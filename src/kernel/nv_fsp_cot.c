@@ -1408,6 +1408,12 @@ out:
  *                  580.178.04's FMC + its own GspRmBoot, nonWprHeapSize
  *                  0x230000, pmuReservedSize 0x1920000 at +0xF4, COT
  *                  frtsVidmem 0x1C00000 / 1 MiB, args-page target 2
+ *   '60'           T-A (2026-11-28): before the COT, stage the WPR2 pair the
+ *                  way 580.178.04 does -- LO, 328 ms, HI, 856 KiB window --
+ *                  and log both read-backs.  One question, one variable: does
+ *                  the FSP keep a host-written window?  The word it must move
+ *                  is MAILBOX0 off 0x0B/0x824
+ *                  (docs/nv-vendor-gsp-timeline.md section 1).
  */
 static int rm_cfg(int *mode) {
   struct file f;
@@ -2459,6 +2465,32 @@ int nv_fsp_rm_boot(struct nv_dev *d) {
       uart_puts("=0x");
       uart_print_hex(ld32(a, (uint32_t)(i * 4)));
     }
+    pe();
+  }
+
+  /* ---- 7b. T-A: the vendor's two-phase WPR2 staging (mode 60) ------------- *
+   * docs/nv-vendor-gsp-timeline.md section 1: 580.178.04 writes WPR2_LO, then
+   * WPR2_HI 328 ms later, and only then boots the firmware; its window there
+   * is 856 KiB.  This driver has never written that pair -- grep says 0 write
+   * sites in the tree; on the FSP path the FSP computes it from the COT heap
+   * params.  Mode 60 asks exactly one question with one variable: does the FSP
+   * keep a host-written window, or overwrite it from its own params?  The word
+   * it must move is MAILBOX0 off 0x0000000B / 0x00000824.  If it does not
+   * move, items 1-3 of that timeline are architectural, not candidate tests. */
+  if (mode == 60) {
+    uint64_t base = nv_dma_bus(&m_image) & ~0xFFULL; /* 256-byte units */
+    uint32_t ta_lo = (uint32_t)(base >> 8);
+    uint32_t ta_hi = ta_lo + (uint32_t)((856u * 1024u) >> 8);
+    pkv("ta_pre_lo", nv_rd32(d, 0x1FA824u));
+    pkv("ta_pre_hi", nv_rd32(d, 0x1FA828u));
+    nv_wr32(d, 0x1FA824u, ta_lo);
+    pkv("ta_lo_rb", nv_rd32(d, 0x1FA824u));
+    cot_wait_us(d, 328000); /* their own gap, sampled */
+    nv_wr32(d, 0x1FA828u, ta_hi);
+    pkv("ta_hi_rb", nv_rd32(d, 0x1FA828u));
+    p("ta win lo=");
+    uart_print_hex(ta_lo);
+    pkv(" hi", ta_hi);
     pe();
   }
 
