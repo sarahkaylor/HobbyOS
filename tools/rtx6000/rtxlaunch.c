@@ -35,6 +35,10 @@
 #define RTX_WINEDEBUG "err+all,fixme-all"
 #endif
 
+#ifndef RTX_WINE_CPUS
+#define RTX_WINE_CPUS "8"
+#endif
+
 static char g_nfs_ip[64];
 
 static void log_line(const char *tag, const char *msg) {
@@ -229,7 +233,7 @@ static int run_cp2077(void) {
     "WINEDLLOVERRIDES=d3d12,d3d12core,dxgi=n",
     "WINEDEBUG=" RTX_WINEDEBUG,
     "HOME=/EXT",
-    "WINE_CPU_TOPOLOGY=16",
+    "WINE_CPU_TOPOLOGY=" RTX_WINE_CPUS,
     NULL
   };
   char *av[] = {
@@ -279,7 +283,8 @@ int main(int argc, char **argv) {
     rc = run_cp2077();
   } else if (strcmp(mode, "all") == 0) {
     rc = run_probes();
-    if (rc == 0 && file_exists("/NFS/RimWorldLinux.x86_64"))
+    if (rc == 0 && (file_exists("/NFS/RimWorldLinux") ||
+                    file_exists("/NFS/RimWorldLinux.x86_64")))
       rc = run_rimworld();
     if (rc == 0 && file_exists("/GAME/bin/x64/Cyberpunk2077.exe"))
       rc = run_cp2077();
