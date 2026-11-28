@@ -585,7 +585,10 @@ vendor source plus an untested reset boundary (`t_72dc36b2`) — not a measureme
 There is **no host-loadable SEC2 on GB202** and no GB202 `booter_load`
 (`0x840000` answers `0xBADF4100` in 7/7 fields; `BooterLoadUcode` ships only for
 TU102/TU116/GA100/GA102/AD102), so **no HobbyOS-authored code has ever executed on
-GB202's security processor.**
+GB202's security processor.** *(Decoder note 2026-11-28: `0xBADF4100` is the
+device-in-reset / decoupler fence, so those 7/7 reads are not evidence that the
+address does not decode — `docs/nv-vendor-gsp-timeline.md` 2.4. The conclusion
+above rests on there being no blob in either firmware source, not on the read.)*
 
 **Do not re-spend boots on:** the heap pair, `fbSize`, `frtsSize`,
 `gspRmDescTarget`, the FRTS object or any `frtsVidmemOffset`, signature/ELF/boot-image

@@ -2687,6 +2687,8 @@ static void nv_verdict_instant(struct nv_dev *d, uint32_t fbase, uint64_t landin
       uart_puts("(READ-FAILED)");
     else if (nv_flcn_read_class(pio_val[i]) == NV_FLCN_RD_FENCED)
       uart_puts("(FENCED)");
+    else if (nv_flcn_read_class(pio_val[i]) == NV_FLCN_RD_IN_RESET)
+      uart_puts("(DEVICE-IN-RESET)");
     else if (nv_flcn_read_class(pio_val[i]) == NV_FLCN_RD_SEC_MARKER)
       uart_puts("(SEC-MARKER)");
     else if (have_want && pio_val[i] == want)
@@ -2880,11 +2882,21 @@ static void nv_launch_sweep(struct nv_dev *d, uint32_t fbase, uint32_t stale,
     uart_print_hex(g_sw.ev[i].from);
     uart_puts(" -> ");
     uart_print_hex(g_sw.ev[i].to);
-    uart_puts(nv_flcn_read_class(g_sw.ev[i].to) == NV_FLCN_RD_FENCED
-                  ? " (FENCED)\n"
-                  : (nv_flcn_read_class(g_sw.ev[i].from) == NV_FLCN_RD_FENCED
-                         ? " (REAL: out of the fence)\n"
-                         : "\n"));
+    {
+      /* Name the whole-BAR fence separately from the per-window one: a row
+       * that lands on 0xBADF4100 is "the device was in reset" (no register
+       * answered), not "the engine halted" (0xBADF5620). */
+      int cls_to = nv_flcn_read_class(g_sw.ev[i].to);
+      int cls_from = nv_flcn_read_class(g_sw.ev[i].from);
+      if (cls_to == NV_FLCN_RD_IN_RESET || cls_from == NV_FLCN_RD_IN_RESET)
+        uart_puts(" (DEVICE-IN-RESET)\n");
+      else
+        uart_puts(cls_to == NV_FLCN_RD_FENCED
+                      ? " (FENCED)\n"
+                      : (cls_from == NV_FLCN_RD_FENCED
+                             ? " (REAL: out of the fence)\n"
+                             : "\n"));
+    }
   }
   for (int i = 0; i < g_sw.ndm; i++) {
     uart_puts("[NV-SWEEP] ");

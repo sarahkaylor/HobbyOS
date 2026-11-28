@@ -704,8 +704,10 @@ VM 300 `stopped`, `pgrep -c qemu-system-x86` = **0** on r1 and on this worker.
 4. **There is no GB202 ACR blob to enumerate.** No `BooterLoadUcode`,
    `BooterUnloadUcode` or `Sec2Bl` for GB100/GB202 exists in **any** of the 15
    tags' generated trees, in linux-firmware, or in either `.run`; GB202 exposes
-   no SEC2 window (`0x840000` = `0xBADF4100` 7/7, measured `t_67f09feb`), and its
-   FSP is started by BootFSM out of chip reset and **cannot be staged**.
+   no SEC2 window our reads could see (`0x840000` = `0xBADF4100` 7/7, measured
+   `t_67f09feb` — the device-in-reset fence, i.e. the decoupler refused, not
+   proof the address does not decode: `docs/nv-vendor-gsp-timeline.md` 2.4), and
+   its FSP is started by BootFSM out of chip reset and **cannot be staged**.
 5. **The one boot that was left has been spent, and it answered:** the
    `615.78.08` FMC (`5b74fefd…`) with its own boot image (`37159b4b…`), on the
    COT that yields `0x0B`, ends **`0x824` / `0x14DC = 0x12000824` at 150 ms**
@@ -1015,7 +1017,7 @@ Evidence for each clause:
 | **boot image** **container form** | no — it changes a *different* code | no | `rm55` (`BLB.BIN` → `0x1C`) |
 | GSP-RM **signature** | no | no | `rm53` (`0x1D`) |
 | radix3 **ELF** | no | no | `rm54` (`0x02`) |
-| **ACR / SEC2** | no — no blob exists, no window accepts one | no | `t_67f09feb`: `0x840000` = `0xBADF4100` 7/7, gate `0xAD00BC` = `0xFF` |
+| **ACR / SEC2** | no — no blob exists, no window accepts one | no | `t_67f09feb`: `0x840000` = `0xBADF4100` 7/7 (device-in-reset fence, not "does not decode" — `docs/nv-vendor-gsp-timeline.md` 2.4), gate `0xAD00BC` = `0xFF` |
 | **FSP** | no — in-chip, BootFSM-started, not stageable | no | `kern_fsp_gb202.c`, no FSP image in any tag |
 | descriptor / COT **fields** | no (each measured) | no (each measured) | `docs/gb202-rm-parked.md` §5, 20 rows |
 

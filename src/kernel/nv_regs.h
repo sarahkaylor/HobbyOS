@@ -61,12 +61,41 @@
  *               0x110000, 0x111000 and 0x840000 windows read it before a driver
  *               initialises them (299 of 326 sampled offsets).
  *   0xBADF5720  "exists but not readable here", after the fence lifted.
+ *   0xBADF4100  the device-in-reset fence.  MEASURED 2026-11-28 on GB202 against
+ *               the vendor driver 580.178.04 (docs/nv-vendor-gsp-timeline.md
+ *               section 2.4, raw rows in docs/nv-vendor-timeline/
+ *               2026-11-28-5090-vendor-bringup.csv): in the one ~2 ms sample
+ *               where the driver re-asserts reset, MB0, MB1, CPUCTL, 0x409604,
+ *               0x840094 and 0x840000 ALL read this word together, and held a
+ *               real value or 0xBADF5620 immediately before and after that
+ *               instant (0x409604: 0x1008000B -> 0xBADF4100 -> 0x1008000B; the
+ *               sampler writes changes only).  The PFB WPR2 pair,
+ *               sampled in the same loop, kept 0x07F42000/0x07F42E00 -- the lock
+ *               is per target, which is why a per-window occurrence cannot be
+ *               read as "no engine".  So it is the BAR0 decoupler refusing the
+ *               access for an instant, NOT a per-address decode failure: the
+ *               read returned no register content, and the word says nothing
+ *               about whether an engine exists at the address.  NVIDIA's own
+ *               gate reads it the same way: _kfspIsGspTargetMaskReleased
+ *               compares with a 0xFFFFFF00 mask against 0xBADF4100, i.e. "the
+ *               GSP target mask is not released".  A byte-copied stale name
+ *               called it a "block sentinel" ("the part does not decode this
+ *               address"); that inference is retired -- see nv_is_in_reset().
  *
  * Consequence for this driver: a fenced window means "do not touch it yet", not
  * "no engine here", and it is never a reason to fail a probe. */
 #define NV_REG_UNREADABLE 0xBADF5040u
 #define NV_REG_FENCED 0xBADF5620u
-#define NV_REG_BLOCK_SENTINEL 0xBADF4100u /* the part does not decode this address */
+/* Whole-BAR reset / decoupler fence.  Two measured occurrences, one cause:
+ *   (a) every sampled register in the SAME sample at reset re-assert (vendor
+ *       timeline above) -- the device is in reset;
+ *   (b) a per-window occurrence on GB202 under this driver (0x840000/0x110000/
+ *       0x10A000 answer it while 0x8F0000, THERM and the fuses answer data):
+ *       the decoupler holds *that* target mask closed while the rest of the BAR
+ *       answers, which is why it cannot be read as "the address does not decode".
+ * Either way the read returned no data: a window that answers this is BLOCKED,
+ * not proven absent, and the honest report is "re-probe after the fence lifts". */
+#define NV_REG_IN_RESET 0xBADF4100u
 /* MEASURED r2a: the falcon's PIO *code* port answers this at every IMEM
  * address, secure bit set or not, on a card whose DMEM port answers real data
  * in the same run.  "DEAD SEC1" is the same class of answer as 0xBADF5620 --
@@ -87,12 +116,14 @@ static inline int nv_is_badf(uint32_t v) {
  * "unreadable" because a fenced window is the state our own boot writes into,
  * while an unreadable register is simply not ours to read. */
 static inline int nv_is_fenced(uint32_t v) { return v == NV_REG_FENCED; }
-/* Block sentinel: the part does not decode this address at all (GB202's
- * 0x10A000/0x110000/0x840000).  Distinct from fenced: there is no engine here
- * for a start bit to reach, so it is never "do not touch it yet". */
-static inline int nv_is_block_sentinel(uint32_t v) {
-  return v == NV_REG_BLOCK_SENTINEL;
-}
+/* Device-in-reset / decoupler-locked: the read returned the whole-BAR fence,
+ * so there is no register content to interpret.  Distinct from fenced
+ * (0xBADF5620, a per-window "not initialised yet") and from unreadable
+ * (0xBADF5040, a normal answer for privileged registers): this one means the
+ * device could not answer at all, so it is never evidence about what lives at
+ * the address.  Equality on purpose -- a 0xBADF prefix test would swallow
+ * 0xBADF5040, which was measured as a real PC before a start. */
+static inline int nv_is_in_reset(uint32_t v) { return v == NV_REG_IN_RESET; }
 
 /* ---- PBUS: host/bus glue, BAR0 + 0x100000 (pbus.rst) -------------------
  * CONTRADICTED on AD102 (measured): 0x100100 and 0x100140 both read the

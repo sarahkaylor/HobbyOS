@@ -9,6 +9,12 @@ Sentinels are the driver's own (src/kernel/nv_regs.h):
   0xBADF5040 = unreadable-by-design (a normal answer; the card renders with it)
   0xBADF5620 = fenced / not initialised
   0xBADF5720 = exists but not readable here, after a fence lifted
+  0xBADF4100 = device-in-reset fence (BAR0 decoupler refused: no register
+               content, so it is NOT data and NOT "the address does not
+               decode"; measured 2026-11-28 in
+               ../nv-vendor-timeline/2026-11-28-5090-vendor-bringup.csv, where
+               six registers answered it in one sample and TOP_409604 read
+               0x1008000B one sample either side)
   0xFFFFFFFF = absent
 Anything else is data.
 
@@ -25,7 +31,8 @@ DEF = os.path.join(HERE, "..", "..", "..", "docs", "nv-gsp-reference-evidence")
 EV = sys.argv[1] if len(sys.argv) > 1 else os.path.normpath(DEF)
 
 SENT = {0xBADF5040: "unreadable-by-design", 0xBADF5620: "fenced",
-        0xBADF5720: "exists-not-readable", 0xFFFFFFFF: "absent"}
+        0xBADF5720: "exists-not-readable", 0xBADF4100: "device-in-reset",
+        0xFFFFFFFF: "absent"}
 
 WINDOWS = [
     ("PMC (boot/intr/enable)", 0x000000, 0x001000),

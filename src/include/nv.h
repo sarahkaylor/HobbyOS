@@ -73,8 +73,12 @@ struct nv_falcon {
  *                   PFSP is this: version 4.76 published in scratch, ctl fenced.
  *   FENCED          answered 0xBADF5620 without decoding: a real engine, never
  *                   initialised -- "do not touch it yet".
- *   BLOCK_SENTINEL  answered 0xBADF4100 at every probed word: the part does not
- *                   decode this address, so there is no engine here at all.
+ *   IN_RESET        answered 0xBADF4100 at every probed word: the device-level
+ *                   reset fence (docs/nv-vendor-gsp-timeline.md 2.4).  The reads
+ *                   returned no register content, so this state says NOTHING
+ *                   about whether an engine exists here -- it is never "the part
+ *                   does not decode this address" and never "there is no engine";
+ *                   the window has to be probed again after the fence lifts.
  *   UNREADABLE      answered the generic 0xBADF5040: exists or not, this host
  *                   may not read it.  Never a reason to fail a probe.
  *   ABSENT          all ones: nothing answers.
@@ -85,7 +89,7 @@ enum nv_falcon_state {
   NV_FALCON_ST_ABSENT = 0,
   NV_FALCON_ST_PRESENT = 1,
   NV_FALCON_ST_FENCED = 2,
-  NV_FALCON_ST_BLOCK_SENTINEL = 3,
+  NV_FALCON_ST_IN_RESET = 3,
   NV_FALCON_ST_UNREADABLE = 4,
   NV_FALCON_ST_UNKNOWN = 5,
   NV_FALCON_ST_CTL_FENCED = 6,

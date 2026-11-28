@@ -253,7 +253,7 @@ up. Full tables: `docs/nv-gsp-reference.md`; raw dumps in
 
 | assumption | measured | correction now in the code |
 |---|---|---|
-| `0xBADF....` = engine absent | `0xBADF5040` persists at `PMC_INTR_0`/`PMC_INTR_EN_0`/`PBUS_INTR_0` **while the card renders Vulkan** | three sentinels with three meanings (`NV_REG_UNREADABLE`, `NV_REG_FENCED`, `NV_REG_…720`); `pmc intr=…` no longer prints "poison" for a healthy card |
+| `0xBADF....` = engine absent | `0xBADF5040` persists at `PMC_INTR_0`/`PMC_INTR_EN_0`/`PBUS_INTR_0` **while the card renders Vulkan** | sentinels with separate meanings (`NV_REG_UNREADABLE`, `NV_REG_FENCED`, `NV_REG_…720`, and `NV_REG_IN_RESET` for `0xBADF4100` — the device-in-reset fence, `docs/nv-vendor-gsp-timeline.md` 2.4, not "the address does not decode"); `pmc intr=…` no longer prints "poison" for a healthy card |
 | a sentinel window has no engine | SEC2 at `0x840000` reads the fence word pre-init and falcon-shaped afterwards (`0,0,0x10,0x01000000`) | `struct nv_falcon.fenced`; the log says `fenced`, and only `0xffffffff` still says `absent` |
 | `0x111388` bit 7 = RISC-V ACTIVE | `0x00000010` with GSP-RM running — **bit 4**, same bit as falcon `UC_CTRL.STOPPED` | nothing gates on bit 7; the probe logs the raw word |
 | WPR2 live check at `0x1FA824/28`, "nonzero hi" | hi is `0` in **both** states — a dead word | the probe now reports `0x1FA804/08` (the pair that moves) with a three-way verdict, and calls the result a *signature*, not "WPR2 is up": whether that pair is WPR2 is still open (§8) |

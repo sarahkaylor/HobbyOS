@@ -296,7 +296,9 @@ static void test_nv_flcn_store_encodings(void) {
   ASSERT(nv_flcn_store_name(NV_FLCN_STORE_V_COUNT)[0] == '?');
 }
 
-/* A read is not a value: three of the words this window returns are sentinels.
+/* A read is not a value: four of the words this window returns are sentinels
+ * (0xBADF5620 per-window fence, 0xBADF4100 device-in-reset fence, 0xDEAD5EC1
+ * secure code port, all-ones dead bus).
  * The near-miss matters most -- 0xBADF5040 was measured as a real PC before a
  * start, so anything that classifies by the 0xBADF prefix throws away real
  * state, and anything that treats a sentinel as data invents some. */
@@ -304,12 +306,15 @@ static void test_nv_flcn_read_class(void) {
   uart_puts("  Running test_nv_flcn_read_class...\n");
   tests_run++;
   EXPECT_EQ(nv_flcn_read_class(0xBADF5620u), NV_FLCN_RD_FENCED);
+  EXPECT_EQ(nv_flcn_read_class(0xBADF4100u), NV_FLCN_RD_IN_RESET);
   EXPECT_EQ(nv_flcn_read_class(0xDEAD5EC1u), NV_FLCN_RD_SEC_MARKER);
   EXPECT_EQ(nv_flcn_read_class(0xffffffffu), NV_FLCN_RD_DEAD);
   EXPECT_EQ(nv_flcn_read_class(0u), NV_FLCN_RD_REAL);
   EXPECT_EQ(nv_flcn_read_class(0x10u), NV_FLCN_RD_REAL);
   EXPECT_EQ(nv_flcn_read_class(0xBADF5040u), NV_FLCN_RD_REAL);
   EXPECT_EQ(nv_flcn_read_class(0xBADF5621u), NV_FLCN_RD_REAL);
+  /* The whole-BAR fence is exact: 0xBADF4101 was never measured. */
+  EXPECT_EQ(nv_flcn_read_class(0xBADF4101u), NV_FLCN_RD_REAL);
 }
 
 /* A landing buffer prefilled with a word that is also in the image cannot tell

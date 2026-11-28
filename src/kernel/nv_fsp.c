@@ -536,10 +536,10 @@ static void region_shape(struct nv_dev *d, uint32_t base, uint32_t lo,
     if (words > 0 && v != prev) transitions++;
     prev = v;
     words++;
-    if (v != NV_REG_BLOCK_SENTINEL && v != NV_REG_UNREADABLE &&
+    if (v != NV_REG_IN_RESET && v != NV_REG_UNREADABLE &&
         v != NV_REG_FENCED)
       readable++;
-    if (v != NV_REG_BLOCK_SENTINEL && v != NV_REG_UNREADABLE && shown < 12) {
+    if (v != NV_REG_IN_RESET && v != NV_REG_UNREADABLE && shown < 12) {
       uart_puts("[NV-GB202FSP] shape off=");
       uart_print_hex(base + off);
       uart_puts(" v=");

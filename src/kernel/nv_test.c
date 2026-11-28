@@ -74,6 +74,12 @@ struct fake_gpu {
   uint32_t eng[NV_ENG_PROBE_REGS];
   uint32_t tpc[NV_ENG_MAX_GPC];
   uint32_t eng_absent;
+  /* PFSP at 0x8F0000: the three words nv_pfsp_probe classifies.  `pfsp_reset`
+   * models a device that answers the whole-BAR fence (0xBADF4100) on every
+   * PFSP word -- the state the vendor timeline catches for one sample at reset
+   * re-assert -- so the classification can be pinned without a card. */
+  uint32_t pfsp_caps, pfsp_caps2, pfsp_ctl;
+  uint32_t pfsp_reset;
 };
 
 static struct fake_gpu fg;
@@ -158,6 +164,19 @@ static uint32_t fake_rd32(void *ctx, uint32_t off) {
         uint32_t idx = fg.code_ptr[fi]++;
         return idx < FAKE_IMEM_WORDS ? fg.imem[fi][idx] : 0xffffffffu;
       }
+    default: return 0;
+    }
+  }
+  /* The PFSP window is not one of the three falcon windows the switch above
+   * covers, so it is answered here.  A device answering the whole-BAR fence
+   * (0xBADF4100) makes EVERY word of it fence -- that is what the vendor
+   * timeline caught at reset re-assert, and what nv_pfsp_probe must name. */
+  if (off >= NV_FALCON_FSP_BASE && off < NV_FALCON_FSP_BASE + 0x1000u) {
+    if (fg.pfsp_reset) return NV_REG_IN_RESET;
+    switch (off - NV_FALCON_FSP_BASE) {
+    case NV_FALCON_UC_CAPS: return fg.pfsp_caps;
+    case NV_FALCON_UC_CAPS2: return fg.pfsp_caps2;
+    case NV_FALCON_UC_CTRL: return fg.pfsp_ctl;
     default: return 0;
     }
   }
@@ -1042,6 +1061,39 @@ static void test_nv_info_fill(void) {
   ASSERT(info.name[0] == 'A' && info.name[1] == 'D');
 }
 
+/* 0xBADF4100 is the whole-BAR fence, not "this address does not decode".
+ * MEASURED 2026-11-28 against the vendor driver (docs/nv-vendor-gsp-timeline.md
+ * 2.4): one ~2 ms sample at reset re-assert puts it on MB0, MB1, CPUCTL,
+ * 0x409604, 0x840094 and 0x840000 together.  A probe that lands in it has
+ * learned nothing about the window, so the row must say device-in-reset -- and
+ * a single forbidden word in an otherwise readable window must keep the old,
+ * weaker classification. */
+static void test_nv_falcon_device_in_reset(void) {
+  uart_puts("  Running test_nv_falcon_device_in_reset...\n");
+  tests_run++;
+  /* Equality on the measured word: 0xBADF5040 was measured as a REAL PC before
+   * a start, so no 0xBADF-prefix test may be used here. */
+  EXPECT_EQ(nv_is_in_reset(NV_REG_IN_RESET), 1);
+  EXPECT_EQ(nv_is_in_reset(NV_REG_FENCED), 0);
+  EXPECT_EQ(nv_is_in_reset(NV_REG_UNREADABLE), 0);
+  EXPECT_EQ(nv_is_in_reset(NV_REG_IN_RESET + 1u), 0);
+  /* Every PFSP word answering the fence: the state is "device in reset", not
+   * "no engine here" and not "absent". */
+  struct nv_dev *d = fake_attach();
+  fg.pfsp_reset = 1;
+  ASSERT(nv_falcon_probe_all(d) == 0); /* PMU + GSP are still present */
+  EXPECT_EQ((int)d->pfsp_state, (int)NV_FALCON_ST_IN_RESET);
+  EXPECT_EQ(nv_falcon_state_name(d->pfsp_state)[0] == 'd', 1);
+  /* Only the identity word fences while the version word still decodes: the
+   * window is unreadable, NOT "the device was in reset". */
+  struct nv_dev *d2 = fake_attach();
+  fg.pfsp_caps = NV_REG_IN_RESET;
+  fg.pfsp_caps2 = 5;
+  fg.pfsp_ctl = NV_FALCON_UC_CTRL_STOPPED;
+  ASSERT(nv_falcon_probe_all(d2) == 0);
+  EXPECT_EQ((int)d2->pfsp_state, (int)NV_FALCON_ST_UNREADABLE);
+}
+
 void nv_test_suite(void) {
   uart_puts("[NV] unit suite\n");
   test_nv_identify_ad102();
@@ -1057,6 +1109,7 @@ void nv_test_suite(void) {
   test_nv_gsp_probe_reports_wpr2();
   test_nv_gsp_probe_wpr_verdicts();
   test_nv_falcon_fenced_vs_absent();
+  test_nv_falcon_device_in_reset();
   test_nv_engine_probe_absent();
   test_nv_engine_probe_fenced();
   test_nv_engine_probe_topology();

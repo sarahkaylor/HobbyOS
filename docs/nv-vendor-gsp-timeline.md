@@ -45,7 +45,12 @@ the init was triggered at `t≈3000 ms`, so subtract ~3 s for init-relative time
   signature verdict, measured at the same point by four separate containers.
 - It does **not** yet say which of the four differences matters. It ranks them: (2) and (3)
   are cheap one-boot tests on GB202, (1) needs a second window in our allocator, (4) is a
-  decoder fix that costs nothing and should be done regardless.
+  decoder fix that costs nothing and should be done regardless — **done 2026-11-28 under
+  `t_7f691e14`**: `0xBADF4100` is now `NV_REG_IN_RESET` + `nv_is_in_reset()` in
+  `src/kernel/nv_regs.h`, `NV_FALCON_ST_IN_RESET` in `src/include/nv.h`, and
+  `NV_FLCN_RD_IN_RESET` in `src/include/nv_flcn.h`; the "the part does not decode this
+  address" reading is retired, and `tools/nv/no-rm/fence_map.py` labels the word
+  `device-in-reset` instead of `data`.
 - The 1.29 s teardown is `nvidia-smi`'s exit path, not a bring-up step; a second capture with
   a client held open would separate "init" from "cleanup". The steady state is already known
   from the earlier snapshot: `WPR2 = [0x07E73200, 0x07F49200)`, `0x14DC = 0`.

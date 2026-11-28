@@ -316,7 +316,7 @@ or a 620-generation FSP, neither of which is obtainable on this box.
 | a second COT in the running state is a fresh attempt | `rm42` | every step `cot_error=0`, `m0` stays `0x0B` |
 | `0x5` is a descriptor refusal | `t_a1c5bdd8` | `0x1C` is the refusal set; `0x5` is "descriptor read, later gate" |
 | `0x14DC` can be read from a 570-generation FMC | `fh58`, all eight `t_0936a17f` boots | `reg=0x14dc=0x0` in every `fmcerr` row |
-| GB202 has a host-loadable SEC2 / a vendor `booter_load` | `t_67f09feb` (AD102-independent finding, GB202) | `0x840000` = `0xBADF4100` in 7/7 fields; `0xAD00BC` = `0xFF` SUCCESS; no `gb202/sec2` in linux-firmware, no GB100/GB202 `BooterLoadUcode` in the vendor bindata |
+| GB202 has a host-loadable SEC2 / a vendor `booter_load` | `t_67f09feb` (AD102-independent finding, GB202) | `0x840000` = `0xBADF4100` in 7/7 fields (the device-in-reset fence: the decoupler refused, it does not say the address fails to decode — `docs/nv-vendor-gsp-timeline.md` 2.4); `0xAD00BC` = `0xFF` SUCCESS; no `gb202/sec2` in linux-firmware, no GB100/GB202 `BooterLoadUcode` in the vendor bindata |
 
 Not in this table, because it is *not* ruled out: **the meaning of `0x0B`**. It
 is not in `flcnretval.h` (which defines nothing below `0x10`), it is not an FSP
@@ -357,8 +357,9 @@ that sentence and worth keeping narrow:
   measured; "it was started *by this boot*" is vendor source plus an untested
   reset boundary.
 * There is **no host-loadable SEC2 on GB202** and no GB202 `booter_load`:
-  `0x840000` answers `0xBADF4100` in 7/7 fields, the AD102 gate address
-  `0x840094` is dead there, and neither linux-firmware (`nvidia/gb202/gsp/{bootloader,fmc,gsp}`
+  `0x840000` answers `0xBADF4100` in 7/7 fields (the device-in-reset fence, so
+  those reads are not evidence about decoding — `docs/nv-vendor-gsp-timeline.md`
+  2.4), the AD102 gate address `0x840094` is dead there, and neither linux-firmware (`nvidia/gb202/gsp/{bootloader,fmc,gsp}`
   only) nor the vendor bindata (`BooterLoadUcode` exists only for
   TU102/TU116/GA100/GA102/AD102) ships one. So **no HobbyOS-authored code has
   ever executed on GB202's security processor** — the vendor's firmware does, and

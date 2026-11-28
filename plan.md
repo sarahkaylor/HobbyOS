@@ -172,7 +172,12 @@ EFI ROM removed (`+0x14E00` above `0xFC00`).
 
 1. **A masked read is not evidence.** Reads beyond the readable blocks return
    `0xBADF5620`, whose bit 4 is clear — "not halted" and "unreadable" look
-   identical. Use a channel that can answer, or judge by effect.
+   identical. Use a channel that can answer, or judge by effect. The
+   device-in-reset fence `0xBADF4100` is the same trap in another word: it took
+   six registers in one sampled instant at reset re-assert while `0x409604`
+   read `0x1008000B` before and after it
+   (`docs/nv-vendor-gsp-timeline.md` 2.4), so it says "the device did not
+   answer", never "the address does not decode" and never "the value is zero".
 2. **Prefill anything whose zero means success.** Bitten twice, in two registers.
 3. **Hex arithmetic belongs in a test, not a comment.** Every "the document must
    be wrong" so far was my own subtraction slip.

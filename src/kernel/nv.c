@@ -251,7 +251,7 @@ const char *nv_falcon_state_name(uint32_t state) {
   case NV_FALCON_ST_PRESENT: return "present";
   case NV_FALCON_ST_CTL_FENCED: return "ctl-fenced";
   case NV_FALCON_ST_FENCED: return "fenced";
-  case NV_FALCON_ST_BLOCK_SENTINEL: return "block-sentinel";
+  case NV_FALCON_ST_IN_RESET: return "device-in-reset";
   case NV_FALCON_ST_UNREADABLE: return "unreadable";
   case NV_FALCON_ST_ABSENT: return "absent";
   default: return "not-a-falcon";
@@ -261,7 +261,12 @@ const char *nv_falcon_state_name(uint32_t state) {
 /* How a window answered, from the three words every probe reads.  The order of
  * the tests is the order of the facts:
  *   - all ones              -> absent (nothing answers)
- *   - 0xBADF4100 everywhere -> the part does not decode this address
+ *   - 0xBADF4100 everywhere -> the device was in reset when these reads were
+ *                              made (the whole-BAR decoupler fence, not a
+ *                              decode failure: docs/nv-vendor-gsp-timeline.md
+ *                              2.4).  Says nothing about what lives at the
+ *                              address, so it is NOT "absent" and NOT "no
+ *                              engine" -- it is a probe that has to be repeated.
  *   - a version 3..6        -> decodes: present when the CONTROL word is
  *                              readable, ctl-fenced when it is not
  *   - 0xBADF5620            -> fenced: a real engine, not initialised yet
@@ -273,9 +278,12 @@ static uint32_t nv_falcon_classify(uint32_t caps, uint32_t caps2,
   int decodes = !nv_is_badf(caps) && !nv_is_badf(caps2) && ver >= 3 && ver <= 6;
   if (caps == 0xffffffffu && caps2 == 0xffffffffu && ctl == 0xffffffffu)
     return NV_FALCON_ST_ABSENT;
-  if (nv_is_block_sentinel(caps) && nv_is_block_sentinel(caps2) &&
-      nv_is_block_sentinel(ctl))
-    return NV_FALCON_ST_BLOCK_SENTINEL;
+  /* All three words in the SAME fence is the device-level one: a per-window
+   * fence (0xBADF5620) has never been measured on three unrelated words at
+   * once, and the vendor timeline shows this word taking every register at
+   * once.  One word alone keeps the old, weaker classification below. */
+  if (nv_is_in_reset(caps) && nv_is_in_reset(caps2) && nv_is_in_reset(ctl))
+    return NV_FALCON_ST_IN_RESET;
   if (decodes)
     return (nv_is_badf(ctl) || ctl == 0xffffffffu) ? NV_FALCON_ST_CTL_FENCED
                                                    : NV_FALCON_ST_PRESENT;
@@ -444,12 +452,19 @@ int nv_bringup(struct nv_dev *d) {
   if ((rc = nv_falcon_probe_all(d)) != 0) {
     d->failed_stage = NV_STATE_FALCON;
     /* GB202 (measured 2026-11-24/25): all three falcon windows answer the
-     * block sentinel 0xBADF4100 at boot -- the addresses are not decoded on
-     * this part -- so no falcon in this array is "present" and bring-up cannot
-     * continue.  The PFSP at 0x8F0000 decoded and is already running (its row
-     * above carries the version), but it is not in this array and has no write
-     * path, so it does not make the stage succeed: what this driver would need
-     * next is the RM's message protocol, not a start bit.
+     * whole-BAR fence 0xBADF4100 at boot, so no falcon in this array is
+     * "present" and bring-up cannot continue.  CORRECTED 2026-11-28: that word
+     * is the device-in-reset / decoupler fence (docs/nv-vendor-gsp-timeline.md
+     * 2.4), NOT "the part does not decode these addresses" -- the reads simply
+     * returned no register content, so this row proves the windows were
+     * BLOCKED, not that no engine exists there.  (On that boot the PFSP at
+     * 0x8F0000, THERM and the fuses answered real data in the same runs, so the
+     * fence was per-target for this driver, not a device still in reset.)
+     * Deciding the windows needs a re-probe once the target mask is released;
+     * until then the honest report is this stage's failure plus the reads
+     * below.  The PFSP is not in this array and has no write path, so it does
+     * not make the stage succeed: what this driver would need next is the RM's
+     * message protocol, not a start bit.
      * The stages below only READ -- WPR2/MOVES in PFB, the VBIOS, and the
      * firmware files -- so on a part whose falcon visibility differs they are
      * the only rows that say what state it is in.  Report the stage as failed

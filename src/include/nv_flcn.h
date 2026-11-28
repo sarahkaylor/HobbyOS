@@ -219,15 +219,18 @@ const char *nv_flcn_store_name(int variant);
 
 /* ---- what a falcon read answered ---------------------------------------
  *
- * Three of the values this window returns are not data: 0xBADF5620 is the
- * inaccessibility signature, 0xDEAD5EC1 is the code port's answer for a secure
- * page, and all-ones is a dead bus.  0xBADF5040 looks like the fence word and
- * is NOT it (measured as PC 0xBADF5040 before a start), so equality is the only
- * test that works: a mask would classify real state as a fence.
+ * Four of the values this window returns are not data: 0xBADF5620 is the
+ * inaccessibility signature, 0xBADF4100 is the device-in-reset / decoupler
+ * fence measured across the whole BAR at reset re-assert (docs/
+ * nv-vendor-gsp-timeline.md 2.4), 0xDEAD5EC1 is the code port's answer for a
+ * secure page, and all-ones is a dead bus.  0xBADF5040 looks like the fence
+ * word and is NOT it (measured as PC 0xBADF5040 before a start), so equality is
+ * the only test that works: a mask would classify real state as a fence.
  */
 enum {
   NV_FLCN_RD_REAL = 0,
   NV_FLCN_RD_FENCED,
+  NV_FLCN_RD_IN_RESET,
   NV_FLCN_RD_SEC_MARKER,
   NV_FLCN_RD_DEAD
 };

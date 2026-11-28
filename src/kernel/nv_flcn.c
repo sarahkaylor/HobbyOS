@@ -79,11 +79,13 @@ const char *nv_flcn_store_name(int variant) {
 /* ---- 2c. classifying a read -------------------------------------------- */
 
 int nv_flcn_read_class(uint32_t v) {
-  /* The two sentinels are byte-copied here rather than pulled from nv_regs.h:
+  /* The sentinels are byte-copied here rather than pulled from nv_regs.h:
    * this TU stays free of the register map so the unit tier can drive it on
    * either port without a BAR0 in sight.  The values are the measured ones
-   * (docs/nvidia-driver.md 5.5 / round 2's log rows). */
+   * (docs/nvidia-driver.md 5.5 / round 2's log rows, and the device-in-reset
+   * fence from docs/nv-vendor-gsp-timeline.md 2.4). */
   if (v == 0xBADF5620u) return NV_FLCN_RD_FENCED;
+  if (v == 0xBADF4100u) return NV_FLCN_RD_IN_RESET;
   if (v == 0xDEAD5EC1u) return NV_FLCN_RD_SEC_MARKER;
   if (v == 0xffffffffu) return NV_FLCN_RD_DEAD;
   return NV_FLCN_RD_REAL;
