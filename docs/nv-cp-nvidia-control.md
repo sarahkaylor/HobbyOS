@@ -10,15 +10,17 @@ driver?* — which the project had never had for either NVIDIA part.
 
 | card | BDF | guest driver | preset / resolution | average | min | max | frames / time |
 |---|---|---|---|---|---|---|---|
-| **RTX 5090** (GB202 `10de:2b85`) | `41:00` | 580.178.04 **open** module; the game reports `Nvidia v 58099 [r62115_v0.9.3]` | Low, 1280×720, VSync off, FSR off, RT off | **171.61 fps** | 125.03 | 231.21 | 11,028 / 64.26 s |
-| **RTX 4090** (AD102 `10de:2684`) | `01:00` | 580.178.04; game reports the same driver string | Low, 1280×720, VSync off, FSR off, RT off | **172.05 fps** | 126.98 | 228.89 | 11,056 / 64.26 s |
+| **RTX 5090** (GB202 `10de:2b85`) | `41:00` | 580.178.04 **open** module; the game reports `Nvidia v 58099 [r62115_v0.9.3]` | Low, 1280×720, VSync off, **FSR 2.1 Auto (upscaled to 720p)**, RT off | **171.61 fps** | 125.03 | 231.21 | 11,028 / 64.26 s |
+| **RTX 4090** (AD102 `10de:2684`) | `01:00` | 580.178.04; game reports the same driver string | Low, 1280×720, VSync off, **FSR 2.1 Auto (upscaled to 720p)**, RT off | **172.05 fps** | 126.98 | 228.89 | 11,056 / 64.26 s |
 
 Guest: Ubuntu 24.04, kernel 6.8.0-147, VM 315 (a clone of the 580.178.04 reference guest),
 16 GiB, 8 vCPU. The guest reports `osName = Windows 10 Pro` because Proton presents that;
 the host is Linux and the game runs under **GE-Proton 11-14**.
 
-Evidence: `summary.json` for each run (attached to card `t_4f0b2c11`), plus the results-screen
-screenshots.
+Evidence: `summary.json` for each run (attached to card `t_b0e83555`), plus the results-screen
+screenshots. Both files carry `"FSR2Enabled": true`, `"upscalingType": 2`, `"FSR2Quality": 0`,
+and the 4090's results screen prints "AMD FidelityFX Super Resolution 2.1: Auto" — the rows
+above are upscaled output fps, not native-720p fps.
 
 ## 2. What the two numbers say — and do not
 
@@ -31,6 +33,12 @@ screenshots.
 - It is **not** comparable to the Venus/virgl rows (29.19 avg on an AMD host) or to the
   host-native RADV control (139.41 avg): different renderer, different stack, different part.
   It sits beside them as a vendor-driver reference on NVIDIA silicon.
+- **These two rows are not like-for-like with rows captured at FSR off.** Resolution Scaling
+  was `AMD FidelityFX Super Resolution 2.1: Auto` (`"FSR2Enabled": true`, `"upscalingType": 2`,
+  `"FSR2Quality": 0`), so the internal render target was below 1280×720 and upscaled to it.
+  `docs/cp-bench.md`'s HobbyOS row (29.19 avg) is captured with Resolution Scaling **Off**.
+  Quoting 172.05/171.61 against a FSR-off row would credit the upscaler's whole worth to the
+  comparison; a matched NVIDIA-side row at FSR 2.1 Off is still owed.
 
 ## 3. How it was run (reproduce)
 
