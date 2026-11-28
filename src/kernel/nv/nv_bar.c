@@ -1,0 +1,352 @@
+/*
+ * nv_bar.c - BAR2 kernel VRAM mapping and BAR1 WC user mapping for AD102.
+ *
+ * - BAR2 (PCI BAR2/3, 32 MiB WC PAT4, halved to 16 MiB for driver use):
+ *   Provides direct WC kernel CPU access to VRAM objects (instmem, page
+ *   tables, etc.) using a 5-level BAR2 VMM bound via GSP-RM UPDATE_BAR_PDE.
+ *   Bootstraps page tables via PRAMIN (NV_PBUS_BAR0_WINDOW).
+ *
+ * - BAR1 (PCI BAR1, 256 MiB+ WC PAT4):
+ *   Maps VRAM GEM BOs into the BAR1 aperture via BAR1 VMM (wrapping GSP-RM's
+ *   bar1_pde_base or standalone PDB), then maps the BAR1 CPU physical range
+ *   into user address spaces with PAT4 Write-Combining (mode 1).
+ */
+
+#ifdef __x86_64__
+
+#include "nv_core.h"
+#include "errno.h"
+#include "process.h"
+#include "vm.h"
+#include "lock.h"
+#include "frame.h"
+#include "kmem.h"
+
+extern void uart_puts(const char *s);
+extern void uart_print_hex(uint64_t v);
+extern void print_int(int v);
+
+/* PRAMIN-backed PT ops for BAR1/BAR2 VMMs (page tables live in VRAM). */
+static uint64_t bar_vram_alloc_pt(void *ctx, int *is_sysmem) {
+  (void)ctx;
+  uint64_t phys = 0;
+  if (nv_vram_alloc(NV_PAGE_4K, NV_PAGE_4K, &phys) != 0)
+    return 0;
+  if (is_sysmem) *is_sysmem = 0;
+  return phys;
+}
+
+static void bar_vram_free_pt(void *ctx, uint64_t phys, int is_sysmem) {
+  (void)ctx;
+  (void)is_sysmem;
+  if (phys)
+    nv_vram_free(phys, NV_PAGE_4K);
+}
+
+static void bar_vram_write64(void *ctx, uint64_t pt_phys, int is_sysmem,
+                             uint32_t off, uint64_t val) {
+  (void)ctx;
+  if (is_sysmem) {
+    *(volatile uint64_t *)((uint8_t *)phys_to_virt(pt_phys) + off) = val;
+  } else {
+    nv_pramin_write(pt_phys + off, &val, sizeof(val));
+  }
+}
+
+static uint64_t bar_vram_read64(void *ctx, uint64_t pt_phys, int is_sysmem,
+                                uint32_t off) {
+  (void)ctx;
+  if (is_sysmem)
+    return *(volatile uint64_t *)((uint8_t *)phys_to_virt(pt_phys) + off);
+  uint64_t val = 0;
+  nv_pramin_read(pt_phys + off, &val, sizeof(val));
+  return val;
+}
+
+static void bar_vram_zero_pt(void *ctx, uint64_t pt_phys, int is_sysmem) {
+  (void)ctx;
+  if (is_sysmem) {
+    volatile uint64_t *p = (volatile uint64_t *)phys_to_virt(pt_phys);
+    for (int i = 0; i < 512; i++) p[i] = 0;
+  } else {
+    nv_pramin_zero(pt_phys, NV_PAGE_4K);
+  }
+}
+
+static void bar_flush_tlb(void *ctx, uint64_t pdb_phys, int is_sysmem, int is_bar) {
+  (void)ctx;
+  nv_mmu_hw_flush_pdb(pdb_phys, is_sysmem, is_bar);
+}
+
+static const struct nv_vmm_pt_ops g_bar_vram_ops = {
+  .alloc_pt = bar_vram_alloc_pt,
+  .free_pt = bar_vram_free_pt,
+  .write64 = bar_vram_write64,
+  .read64 = bar_vram_read64,
+  .zero_pt = bar_vram_zero_pt,
+  .flush_tlb = bar_flush_tlb,
+};
+
+/* ---- BAR2 Kernel Mapper (16 MiB = 4096 x 4 KiB slots) -------------------- */
+#define NV_BAR2_MAX_BYTES  (16ULL << 20)
+#define NV_BAR2_SLOTS      (NV_BAR2_MAX_BYTES >> 12) /* 4096 */
+#define NV_BAR2_WORDS      (NV_BAR2_SLOTS / 64)
+
+/* ---- BAR1 User Aperture (256 MiB managed in 64 KiB chunks = 4096 chunks) - */
+#define NV_BAR1_MANAGED_BYTES (256ULL << 20)
+#define NV_BAR1_CHUNKS        (NV_BAR1_MANAGED_BYTES >> 16) /* 4096 */
+#define NV_BAR1_WORDS         (NV_BAR1_CHUNKS / 64)
+
+static struct {
+  spinlock_t lock;
+  int initialized;
+  struct nv_vmm bar2_vmm;
+  uint64_t bar2_limit;
+  uint64_t bar2_bmp[NV_BAR2_WORDS];
+
+  struct nv_vmm bar1_vmm;
+  uint64_t bar1_limit;
+  uint64_t bar1_bmp[NV_BAR1_WORDS];
+} g_bar;
+
+static int bmp_alloc_run(uint64_t *bmp, uint32_t total_bits, uint32_t count,
+                         uint32_t *start_out) {
+  uint32_t run = 0, run_start = 0;
+  for (uint32_t i = 0; i < total_bits; i++) {
+    uint32_t w = i >> 6, b = i & 63;
+    if ((bmp[w] & (1ULL << b)) == 0) {
+      if (run == 0) run_start = i;
+      run++;
+      if (run == count) {
+        for (uint32_t k = 0; k < count; k++) {
+          uint32_t idx = run_start + k;
+          bmp[idx >> 6] |= (1ULL << (idx & 63));
+        }
+        *start_out = run_start;
+        return 0;
+      }
+    } else {
+      run = 0;
+    }
+  }
+  return -ENOSPC;
+}
+
+static void bmp_free_run(uint64_t *bmp, uint32_t total_bits, uint32_t start,
+                         uint32_t count) {
+  for (uint32_t k = 0; k < count; k++) {
+    uint32_t idx = start + k;
+    if (idx >= total_bits) break;
+    bmp[idx >> 6] &= ~(1ULL << (idx & 63));
+  }
+}
+
+int nv_bar_init(void) {
+  const struct nv_hw_info *hw = nv_get_hw_info();
+  if (!hw || !hw->ready)
+    return -ENODEV;
+
+  spinlock_init(&g_bar.lock);
+
+  /* BAR2 setup (halve 32 MiB to 16 MiB for driver, matching r535_bar_new_) */
+  uint64_t b2_lim = hw->bar2_size ? (hw->bar2_size >> 1) : NV_BAR2_MAX_BYTES;
+  if (b2_lim > NV_BAR2_MAX_BYTES) b2_lim = NV_BAR2_MAX_BYTES;
+  g_bar.bar2_limit = b2_lim;
+
+  if (hw->gsp_ready && nv_vram_total_bytes() > 0) {
+    /* Allocate BAR2 VMM in VRAM and pre-map page 0 so PD3[0] is valid */
+    if (nv_mmu_create_vmm(&g_bar.bar2_vmm, 1, 0, &g_bar_vram_ops, 0) == 0) {
+      /* Map first 4K to VRAM offset 0 so PD3[0]..SPT exist, then tell GSP */
+      if (nv_mmu_map_range(&g_bar.bar2_vmm, 0, NV_PAGE_4K, NV_PAGE_4K,
+                           NV_MEM_TARGET_VRAM, 0, 0, 0, 0, 0, 1) == 0) {
+        uint64_t pdbe = bar_vram_read64(0, g_bar.bar2_vmm.pdb_phys, 0, 0);
+        (void)nv_gsp_update_bar_pde(2, pdbe, 1);
+        if (hw->bar2_pde_base)
+          nv_mmu_hw_flush_pdb(hw->bar2_pde_base, 0, 1);
+      }
+    }
+
+    /* BAR1 setup: wrap GSP-RM's bar1_pde_base if provided */
+    uint64_t b1_lim = hw->bar1_size ? hw->bar1_size : NV_BAR1_MANAGED_BYTES;
+    if (b1_lim > NV_BAR1_MANAGED_BYTES) b1_lim = NV_BAR1_MANAGED_BYTES;
+    g_bar.bar1_limit = b1_lim;
+
+    if (hw->bar1_pde_base) {
+      nv_mmu_create_vmm_with_pdb(&g_bar.bar1_vmm, hw->bar1_pde_base, 0, 1, 0,
+                                 &g_bar_vram_ops, 0);
+    } else {
+      nv_mmu_create_vmm(&g_bar.bar1_vmm, 1, 0, &g_bar_vram_ops, 0);
+    }
+  }
+
+  g_bar.initialized = 1;
+  return 0;
+}
+
+volatile void *nv_bar2_map(uint64_t vram_phys, uint64_t size,
+                           uint64_t *bar2_off_out) {
+  const struct nv_hw_info *hw = nv_get_hw_info();
+  if (!hw || !hw->bar2 || size == 0)
+    return 0;
+
+  uint64_t aligned_off = vram_phys & (NV_PAGE_4K - 1ULL);
+  uint64_t pa_base = vram_phys - aligned_off;
+  uint64_t total_sz = (size + aligned_off + NV_PAGE_4K - 1ULL) & ~(NV_PAGE_4K - 1ULL);
+  uint32_t npages = (uint32_t)(total_sz >> 12);
+
+  uint64_t fl = spinlock_acquire_irqsave(&g_bar.lock);
+  if (!g_bar.initialized || !g_bar.bar2_vmm.used) {
+    spinlock_release_irqrestore(&g_bar.lock, fl);
+    return 0;
+  }
+
+  uint32_t max_slots = (uint32_t)(g_bar.bar2_limit >> 12);
+  uint32_t slot = 0;
+  /* Reserve slot 0 for flush readback */
+  if (g_bar.bar2_bmp[0] == 0) g_bar.bar2_bmp[0] |= 1ULL;
+  if (bmp_alloc_run(g_bar.bar2_bmp, max_slots, npages, &slot) != 0) {
+    spinlock_release_irqrestore(&g_bar.lock, fl);
+    return 0;
+  }
+
+  uint64_t gpu_va = (uint64_t)slot << 12;
+  int rc = nv_mmu_map_range(&g_bar.bar2_vmm, gpu_va, total_sz, NV_PAGE_4K,
+                            NV_MEM_TARGET_VRAM, pa_base, 0, 0, 0, 0, 1);
+  if (rc != 0) {
+    bmp_free_run(g_bar.bar2_bmp, max_slots, slot, npages);
+    spinlock_release_irqrestore(&g_bar.lock, fl);
+    return 0;
+  }
+  uint64_t pdb = hw->bar2_pde_base ? hw->bar2_pde_base : g_bar.bar2_vmm.pdb_phys;
+  nv_mmu_hw_flush_pdb(pdb, 0, 1);
+  spinlock_release_irqrestore(&g_bar.lock, fl);
+
+  if (bar2_off_out) *bar2_off_out = gpu_va;
+  return (volatile void *)((volatile uint8_t *)hw->bar2 + gpu_va + aligned_off);
+}
+
+void nv_bar2_unmap(uint64_t bar2_off, uint64_t size) {
+  if (size == 0) return;
+  const struct nv_hw_info *hw = nv_get_hw_info();
+  uint64_t total_sz = (size + NV_PAGE_4K - 1ULL) & ~(NV_PAGE_4K - 1ULL);
+  uint32_t slot = (uint32_t)(bar2_off >> 12);
+  uint32_t npages = (uint32_t)(total_sz >> 12);
+
+  uint64_t fl = spinlock_acquire_irqsave(&g_bar.lock);
+  if (g_bar.initialized && g_bar.bar2_vmm.used && slot > 0) {
+    nv_mmu_unmap_range(&g_bar.bar2_vmm, (uint64_t)slot << 12, total_sz);
+    uint64_t pdb = (hw && hw->bar2_pde_base) ? hw->bar2_pde_base : g_bar.bar2_vmm.pdb_phys;
+    nv_mmu_hw_flush_pdb(pdb, 0, 1);
+    bmp_free_run(g_bar.bar2_bmp, (uint32_t)(g_bar.bar2_limit >> 12), slot, npages);
+  }
+  spinlock_release_irqrestore(&g_bar.lock, fl);
+}
+
+void nv_bar2_flush(void) {
+  const struct nv_hw_info *hw = nv_get_hw_info();
+  if (!hw || !hw->bar2) return;
+  __asm__ volatile("sfence" ::: "memory");
+  (void)*(volatile const uint32_t *)hw->bar2;
+}
+
+int nv_bar1_alloc_map(uint64_t vram_phys, uint64_t size,
+                      uint64_t *bar1_off_out, uint64_t *cpu_phys_out) {
+  const struct nv_hw_info *hw = nv_get_hw_info();
+  if (!hw || !hw->ready || !hw->bar1_phys || size == 0)
+    return -ENODEV;
+
+  uint64_t aligned_off = vram_phys & (NV_PAGE_64K - 1ULL);
+  uint64_t pa_base = vram_phys - aligned_off;
+  uint64_t total_sz = (size + aligned_off + NV_PAGE_64K - 1ULL) & ~(NV_PAGE_64K - 1ULL);
+  uint32_t nchunks = (uint32_t)(total_sz >> 16);
+
+  uint64_t fl = spinlock_acquire_irqsave(&g_bar.lock);
+  if (!g_bar.initialized || !g_bar.bar1_vmm.used) {
+    spinlock_release_irqrestore(&g_bar.lock, fl);
+    return -ENODEV;
+  }
+
+  /* If full ReBAR exposes all of VRAM directly in BAR1 and no RM PDE is used,
+   * still allocate in BAR1 VMM if bar1_vmm is active. */
+  uint32_t max_chunks = (uint32_t)(g_bar.bar1_limit >> 16);
+  uint32_t start_chunk = 0;
+  if (bmp_alloc_run(g_bar.bar1_bmp, max_chunks, nchunks, &start_chunk) != 0) {
+    spinlock_release_irqrestore(&g_bar.lock, fl);
+    return -ENOSPC;
+  }
+
+  uint64_t bar1_off = (uint64_t)start_chunk << 16;
+  int rc = nv_mmu_map_range(&g_bar.bar1_vmm, bar1_off, total_sz, NV_PAGE_64K,
+                            NV_MEM_TARGET_VRAM, pa_base, 0, 0, 0, 0, 0);
+  if (rc != 0) {
+    bmp_free_run(g_bar.bar1_bmp, max_chunks, start_chunk, nchunks);
+    spinlock_release_irqrestore(&g_bar.lock, fl);
+    return rc;
+  }
+  nv_mmu_flush_tlb(&g_bar.bar1_vmm);
+  spinlock_release_irqrestore(&g_bar.lock, fl);
+
+  if (bar1_off_out) *bar1_off_out = bar1_off;
+  if (cpu_phys_out) *cpu_phys_out = hw->bar1_phys + bar1_off + aligned_off;
+  return 0;
+}
+
+void nv_bar1_free_unmap(uint64_t bar1_off, uint64_t size) {
+  if (size == 0) return;
+  uint64_t total_sz = (size + NV_PAGE_64K - 1ULL) & ~(NV_PAGE_64K - 1ULL);
+  uint32_t start_chunk = (uint32_t)(bar1_off >> 16);
+  uint32_t nchunks = (uint32_t)(total_sz >> 16);
+
+  uint64_t fl = spinlock_acquire_irqsave(&g_bar.lock);
+  if (g_bar.initialized && g_bar.bar1_vmm.used) {
+    nv_mmu_unmap_range(&g_bar.bar1_vmm, (uint64_t)start_chunk << 16, total_sz);
+    nv_mmu_flush_tlb(&g_bar.bar1_vmm);
+    bmp_free_run(g_bar.bar1_bmp, (uint32_t)(g_bar.bar1_limit >> 16),
+                 start_chunk, nchunks);
+  }
+  spinlock_release_irqrestore(&g_bar.lock, fl);
+}
+
+int nv_bar1_user_map(struct process *grp, uint64_t cpu_phys, uint64_t size,
+                     int cache_mode, uint64_t hint_va, uint32_t map_flags,
+                     uint64_t *va_out) {
+  if (!grp || !grp->as || grp->as->ver != AS_V2 || !va_out || size == 0)
+    return -EINVAL;
+
+  struct addr_space *as = grp->as;
+  uint64_t rlen = (size + 0xFFFULL) & ~0xFFFULL;
+  uint64_t base = 0;
+
+  if (map_flags & VM_MAP_FIXED) {
+    if (!hint_va || (hint_va & 0xFFFULL) || !vm_range_is_user(as, hint_va, rlen))
+      return -EINVAL;
+    (void)vm_munmap_range(grp, hint_va, rlen);
+    if (vm_region_insert(as, hint_va, rlen, VM_PROT_READ | VM_PROT_WRITE,
+                         VMK_FB, VM_MAP_SHARED, 0, 0) != 0)
+      return -ENOMEM;
+    base = hint_va;
+  } else {
+    uint64_t lo = USER_MMAP_BASE_V2, hi = USER_MMAP_LIMIT_V2;
+    if (as->layout == VM_LAYOUT_COMPAT) {
+      lo = 0x700000000000ULL;
+      hi = 0x7f0000000000ULL;
+    }
+    if (vm_region_alloc_hole(as, lo, hi, rlen, VM_PROT_READ | VM_PROT_WRITE,
+                             VMK_FB, VM_MAP_SHARED, 0, 0, &base) != 0)
+      return -ENOMEM;
+  }
+
+  for (uint64_t off = 0; off < rlen; off += 4096ULL) {
+    if (vm_map_page(as, base + off, cpu_phys + off,
+                    VM_PROT_READ | VM_PROT_WRITE, VMK_FB) != 0 ||
+        (cache_mode != 0 && vm_arch_set_cache(as, base + off, cache_mode) != 0)) {
+      vm_munmap_range(grp, base, rlen);
+      return -ENOMEM;
+    }
+  }
+
+  *va_out = base;
+  return 0;
+}
+
+#endif /* __x86_64__ */

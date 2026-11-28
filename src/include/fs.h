@@ -105,7 +105,11 @@ typedef enum {
   /* C4-audio (docs/cp-audio.md): an ALSA node, /dev/snd/controlC0 or
      /dev/snd/pcmC0D0p (linux_snd.c); exists only with a virtio-sound device.
      read/write refuse it, ioctl goes to linux_snd_ioctl(), mmap is refused. */
-  FILE_TYPE_DEVSND
+  FILE_TYPE_DEVSND,
+  /* AD102 DRM /dev/dri/renderD128, /dev/dri/card0, sync_file, PRIME fds
+     plus virtual /dev/dri directory (nv_drm.c / nv_sync.c). */
+  FILE_TYPE_DRM,
+  FILE_TYPE_DRIDIR
 } file_type_t;
 
 struct vm_object;
@@ -210,6 +214,13 @@ struct file {
       void *obj;                   /**< C2-ntsync: struct ns_obj (device or
                                         object); one reference per slot */
     } ntsync;
+    struct {
+      int kind;                    /**< NV_DRM_FD_* sub-kind */
+      void *priv;                  /**< client / sync / prime state */
+    } drm;
+    struct {
+      uint32_t cursor;             /**< /dev/dri directory getdents cursor */
+    } dridir;
   };
   int gidx;                        /**< C1-k5: this slot's global index (the
                                         table is chunked, fs.c gfile) */

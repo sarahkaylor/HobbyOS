@@ -23,6 +23,7 @@
 #include "tmpfs.h" /* cp/sys: the compat /tmp */
 #include "arch/cpu.h" /* C1-k6: get_cpuid for the per-CPU poll cap */
 #include "linux_snd.h" /* C4-audio: /dev/snd ALSA nodes */
+#include "nv_drm.h"    /* AD102 DRM /dev/dri/{renderD128,card0} */
 #include "virtio_snd.h"
 
 /* C1-k5 (docs/cp-k5.md §1): the system-wide open-file table is MAX_GLOBAL_FILES
@@ -883,6 +884,25 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
     } else if (isgpu) {
       f->type = FILE_TYPE_DEVGPU;
       f->open_flags = (uint32_t)flags;
+    } else if (nv_drm_present() &&
+               (fs_streq(rest, "/dri") || fs_streq(rest, "/dri/"))) {
+      f->type = FILE_TYPE_DRIDIR;
+      f->dridir.cursor = 0;
+      f->open_flags = (uint32_t)flags;
+    } else if (nv_drm_present() && fs_streq(rest, "/dri/renderD128")) {
+      int dr = nv_drm_open_node(f, NV_DRM_FD_RENDER, (uint32_t)flags);
+      if (dr < 0) {
+        f->type = FILE_TYPE_EMPTY;
+        f->ref_count = 0;
+        return dr;
+      }
+    } else if (nv_drm_present() && fs_streq(rest, "/dri/card0")) {
+      int dr = nv_drm_open_node(f, NV_DRM_FD_CARD, (uint32_t)flags);
+      if (dr < 0) {
+        f->type = FILE_TYPE_EMPTY;
+        f->ref_count = 0;
+        return dr;
+      }
     } else if (linux_snd_path_minor(filename) >= 0) {
       /* C4-audio (docs/cp-audio.md): ALSA control / playback PCM node; ENOENT
          without a virtio-sound device, EBUSY for a second PCM opener. */
@@ -1796,6 +1816,10 @@ int file_poll_keybit(struct process *p, int fd) {
       f->type == FILE_TYPE_DEVNULL)
     return 64;
   if (f->type == FILE_TYPE_DEVSND) return poll_key_bit(linux_snd_poll_key()); /* C4-audio */
+  if (f->type == FILE_TYPE_DRM) {
+    const void *dk = nv_drm_poll_key(f);
+    return dk ? poll_key_bit(dk) : 64;
+  }
   return 65;
 }
 void fs_poll_cap_note(uint64_t us) {
@@ -1918,6 +1942,13 @@ static int f1_probe_fd(struct process *p, int fd, int *r, int *w, int *e,
        device without a usable INTx line. */
     fs_poll_bloom_note(1ull << poll_key_bit(linux_snd_poll_key()));
     linux_snd_poll_probe(f->snd.minor, r, w, e);
+    return 0;
+  }
+  if (f->type == FILE_TYPE_DRM) {
+    const void *dk = nv_drm_poll_key(f);
+    if (dk) fs_poll_bloom_note(1ull << poll_key_bit(dk));
+    else fs_poll_bloom_note(POLL_KEYLESS_BIT);
+    nv_drm_poll_probe(f, r, w, e);
     return 0;
   }
   if (f->type == FILE_TYPE_SIGNALFD) {
@@ -2389,11 +2420,15 @@ int64_t file_seek(struct process *p, int fd, int64_t offset, int whence,
   } else if (f->type == FILE_TYPE_MEMFD) {
     base = (int64_t)f->memfd.cursor; /* cp/sys: memfds are seekable files */
     size = (int64_t)vm_object_size(f->memfd.obj);
+  } else if (f->type == FILE_TYPE_DRM && f->drm.kind == NV_DRM_FD_PRIME) {
+    /* Mesa/Vulkan queries exported dma-buf size via lseek(fd, 0, SEEK_END). */
+    base = 0;
+    size = nv_drm_file_size(f);
   } else {
     *errp = (f->type == FILE_TYPE_PIPE || f->type == FILE_TYPE_UNIXSOCK ||
              f->type == FILE_TYPE_CONSOLE || f->type == FILE_TYPE_DEVNULL ||
              f->type == FILE_TYPE_DEVFB || f->type == FILE_TYPE_DEVGPU ||
-             f->type == FILE_TYPE_DEVSND)
+             f->type == FILE_TYPE_DEVSND || f->type == FILE_TYPE_DRM)
                 ? ESPIPE : EINVAL;
     return -1;
   }
@@ -2575,6 +2610,21 @@ int file_stat_fd(struct process *p, int fd, struct k_stat *st, int *errp) {
     k_stat_fill(st, K_DEV_DEVFS, 16 + (uint32_t)f->snd.minor, K_S_IFCHR | 0660, 0);
     st->st_rdev = (116u << 8) | (uint32_t)f->snd.minor;
     return 0;
+  case FILE_TYPE_DRM:
+    if (f->drm.kind == NV_DRM_FD_RENDER) {
+      k_stat_fill(st, K_DEV_DEVFS, 226, K_S_IFCHR | 0666, 0);
+      st->st_rdev = (226u << 8) | 128u;
+    } else if (f->drm.kind == NV_DRM_FD_CARD) {
+      k_stat_fill(st, K_DEV_DEVFS, 225, K_S_IFCHR | 0666, 0);
+      st->st_rdev = (226u << 8) | 0u;
+    } else {
+      k_stat_fill(st, K_DEV_DEVFS, (unsigned long)g_fd + 0x200000, 0600,
+                  (long)nv_drm_file_size(f));
+    }
+    return 0;
+  case FILE_TYPE_DRIDIR:
+    k_stat_fill(st, K_DEV_DEVFS, 224, K_S_IFDIR | 0755, 0);
+    return 0;
   case FILE_TYPE_EXT2:
   case FILE_TYPE_EXT2DIR: { /* cp/ext2: the inode's real fields */
     int r = ext2v_fstat(f, st);
@@ -2737,6 +2787,32 @@ int file_getdents64(struct process *p, int fd, void *ubuf, int bufsize) {
     int tr = tmpfs_getdents64(f, ubuf, bufsize);
     ylock_release(&f->lock);
     return tr;
+  }
+  if (f->type == FILE_TYPE_DRIDIR) {
+    static const char *const dri_names[4] = { ".", "..", "card0", "renderD128" };
+    static const uint8_t dri_types[4] = { 4, 4, 2, 2 }; /* DT_DIR, DT_CHR */
+    int used = 0;
+    uint32_t from = f->dridir.cursor;
+    for (uint32_t q = from; q < 4 && used < bufsize; q++) {
+      const char *nm = dri_names[q];
+      int nl = 0;
+      while (nm[nl]) nl++;
+      int reclen = (19 + nl + 1 + 7) & ~7;
+      if (used + reclen > bufsize) break;
+      uint8_t *pb = (uint8_t *)ubuf + used;
+      uint64_t ino = 224u + q;
+      uint64_t off = (uint64_t)(q + 1);
+      for (int k = 0; k < 8; k++) pb[k] = (uint8_t)(ino >> (k * 8));
+      for (int k = 0; k < 8; k++) pb[8 + k] = (uint8_t)(off >> (k * 8));
+      pb[16] = (uint8_t)(reclen & 0xFF);
+      pb[17] = (uint8_t)((reclen >> 8) & 0xFF);
+      pb[18] = dri_types[q];
+      for (int n = 0; n < nl; n++) pb[19 + n] = (uint8_t)nm[n];
+      pb[19 + nl] = 0;
+      used += reclen;
+      f->dridir.cursor = q + 1;
+    }
+    return used;
   }
   if (f->type != FILE_TYPE_FAT16DIR && f->type != FILE_TYPE_PROCFD &&
       f->type != FILE_TYPE_NFSDIR)
@@ -2930,7 +3006,7 @@ int file_fd_is_dir(struct process *p, int fd) {
   if (f->type == FILE_TYPE_EMPTY) return -EBADF;
   return f->type == FILE_TYPE_FAT16DIR || f->type == FILE_TYPE_NFSDIR ||
          f->type == FILE_TYPE_EXT2DIR || f->type == FILE_TYPE_TMPFSDIR ||
-         f->type == FILE_TYPE_PROCFD;
+         f->type == FILE_TYPE_PROCFD || f->type == FILE_TYPE_DRIDIR;
 }
 
 /* cp/ext2b: fchmod/fchown/futimens -- the open-file form of the vfs.h
@@ -2990,6 +3066,22 @@ int file_stat_path(struct process *p, const char *path, struct k_stat *st,
                 K_S_IFCHR | 0644, 0);
     st->st_rdev = fs_streq(path, "/dev/null") ? K_RDEV_NULL : K_RDEV_CONSOLE;
     return 0;
+  }
+  if (nv_drm_present()) {
+    if (fs_streq(path, "/dev/dri")) {
+      k_stat_fill(st, K_DEV_DEVFS, 224, K_S_IFDIR | 0755, 0);
+      return 0;
+    }
+    if (fs_streq(path, "/dev/dri/card0")) {
+      k_stat_fill(st, K_DEV_DEVFS, 225, K_S_IFCHR | 0666, 0);
+      st->st_rdev = (226u << 8) | 0u;
+      return 0;
+    }
+    if (fs_streq(path, "/dev/dri/renderD128")) {
+      k_stat_fill(st, K_DEV_DEVFS, 226, K_S_IFCHR | 0666, 0);
+      st->st_rdev = (226u << 8) | 128u;
+      return 0;
+    }
   }
   /* C4-audio: the ALSA nodes stat() as char 116:minor while the device is up. */
   {
@@ -3161,6 +3253,10 @@ int file_close(struct process *cur, int fd) {
   file_lock_key(f, &lock_key);
   int desc_last = 0;
   int isgpu = (f->type == FILE_TYPE_DEVGPU); /* M1: released after f->lock */
+  int isdrm_dev = (f->type == FILE_TYPE_DRM &&
+                   (f->drm.kind == NV_DRM_FD_RENDER || f->drm.kind == NV_DRM_FD_CARD));
+  int drm_kind = NV_DRM_FD_NONE;
+  void *drm_priv = 0;
   int snd_last = -1; /* C4-audio: ALSA minor whose last reference went away */
 
   /* SEC-OBS-B (security-plan.md observation B): pipe/usock close wakes
@@ -3212,6 +3308,11 @@ int file_close(struct process *cur, int fd) {
       net_socket_close(f->socket.pcb);
     } else if (f->type == FILE_TYPE_DEVSND) {
       snd_last = f->snd.minor;
+    } else if (f->type == FILE_TYPE_DRM) {
+      drm_kind = f->drm.kind;
+      drm_priv = f->drm.priv;
+      f->drm.kind = NV_DRM_FD_NONE;
+      f->drm.priv = 0;
     }
     /* FILE_TYPE_NFS keeps no backend state: nothing to release. */
     f->type = FILE_TYPE_EMPTY;
@@ -3224,6 +3325,15 @@ int file_close(struct process *cur, int fd) {
   /* M1 /dev/gpu: dropping the fd drops the client's context and resources.
    * Outside f->lock (the release path sends control commands). */
   if (isgpu) gpu_abi_release_fd(cur, fd);
+#ifdef __x86_64__
+  if (isdrm_dev) {
+    extern void virtio_gpu_x64_nv_present_release(int pid, int fd, uint32_t handle);
+    virtio_gpu_x64_nv_present_release(cur->pid, fd, 0);
+  }
+#else
+  (void)isdrm_dev;
+#endif
+  if (drm_priv) nv_drm_release_priv(drm_kind, drm_priv);
   /* C4-audio: the device teardown sends control commands: outside f->lock. */
   if (snd_last >= 0) linux_snd_release(snd_last);
 
@@ -3335,6 +3445,8 @@ void fs_close_global(int g_fd) {
   struct usock *uu = 0;
   int bend = 0;
   int snd_last = -1; /* C4-audio */
+  int drm_kind = NV_DRM_FD_NONE;
+  void *drm_priv = 0;
 
   ylock_acquire(&f->lock);
   if (f->type == FILE_TYPE_EMPTY) {
@@ -3374,6 +3486,11 @@ void fs_close_global(int g_fd) {
       net_socket_close(f->socket.pcb);
     } else if (f->type == FILE_TYPE_DEVSND) {
       snd_last = f->snd.minor; /* C4-audio */
+    } else if (f->type == FILE_TYPE_DRM) {
+      drm_kind = f->drm.kind;
+      drm_priv = f->drm.priv;
+      f->drm.kind = NV_DRM_FD_NONE;
+      f->drm.priv = 0;
     }
     f->type = FILE_TYPE_EMPTY;
   }
@@ -3384,6 +3501,7 @@ void fs_close_global(int g_fd) {
   if (pp) pipe_close(pp, bend);
   else if (uu) usock_close(uu, bend);
   if (snd_last >= 0) linux_snd_release(snd_last);
+  if (drm_priv) nv_drm_release_priv(drm_kind, drm_priv);
 }
 
 /**
@@ -4924,6 +5042,48 @@ int file_devsnd_minor(struct process *p, int fd) {
     return -1;
   struct file *f = gfile(gfd);
   return f->type == FILE_TYPE_DEVSND ? f->snd.minor : -1;
+}
+
+int file_is_drm(struct process *p, int fd) {
+  p = process_group(p);
+  if (!p || fd < 0 || fd >= MAX_OPEN_FDS)
+    return 0;
+  int gfd = p->open_fds[fd];
+  if (gfd < 0 || gfd >= MAX_GLOBAL_FILES)
+    return 0;
+  return gfile(gfd)->type == FILE_TYPE_DRM;
+}
+
+int file_drm_install(struct process *cur, int kind, void *priv) {
+  cur = process_group(cur);
+  if (!cur || cur->num_open_fds >= MAX_OPEN_FDS) return -EMFILE;
+  struct file *f = file_alloc();
+  if (!f) return -ENFILE;
+  f->drm.kind = kind;
+  f->drm.priv = priv;
+  f->open_flags = 0x2; /* O_RDWR */
+  f->path[0] = '\0';
+  __atomic_store_n(&f->type, FILE_TYPE_DRM, __ATOMIC_RELEASE);
+  int ufd = fd_install_cloexec(cur, f, 1);
+  if (ufd < 0) {
+    f->drm.priv = 0;
+    f->drm.kind = 0;
+    f->type = FILE_TYPE_EMPTY;
+    f->ref_count = 0;
+    return -EMFILE;
+  }
+  return ufd;
+}
+
+void *file_drm_priv(struct process *p, int fd, int *kind_out) {
+  p = process_group(p);
+  if (!p || fd < 0 || fd >= MAX_OPEN_FDS) return 0;
+  int gfd = p->open_fds[fd];
+  if (gfd < 0 || gfd >= MAX_GLOBAL_FILES) return 0;
+  struct file *f = gfile(gfd);
+  if (__atomic_load_n(&f->type, __ATOMIC_ACQUIRE) != FILE_TYPE_DRM) return 0;
+  if (kind_out) *kind_out = f->drm.kind;
+  return f->drm.priv;
 }
 
 /* fcntl(F_ADD_SEALS/F_GET_SEALS) for memfd (design 4.3, OQ7 minimal set:

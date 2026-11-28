@@ -1,0 +1,87 @@
+/*
+ * nv_core_test.c - Kernel unit test suite for HobbyOS AD102 VRAM buddy
+ * allocator, GART sysmem BOs, 5-level GPU MMU, and 64-bit semaphore/syncobj
+ * state machine. Runs under KERNEL_MODE_UNIT_TEST on x86_64 only.
+ */
+
+#ifdef __x86_64__
+#ifdef KERNEL_MODE_UNIT_TEST
+
+#include "../unit_test.h"
+#include "nv_core.h"
+#include "nv_drm.h"
+#include "frame.h"
+#include "errno.h"
+
+TEST(test_nv_kernel_vram_and_gart) {
+  /* Restore/reset VRAM buddy with synthetic 48 GiB span after tests. */
+  ASSERT(nv_vram_init(0x20000000ULL, 48ULL << 30) == 0);
+  ASSERT(nv_vram_total_bytes() == (48ULL << 30));
+
+  uint64_t p4k = 0, p64k = 0, p2m = 0;
+  ASSERT(nv_vram_alloc(NV_PAGE_4K, NV_PAGE_4K, &p4k) == 0);
+  ASSERT(nv_vram_alloc(NV_PAGE_64K, NV_PAGE_64K, &p64k) == 0);
+  ASSERT(nv_vram_alloc(NV_PAGE_2M, NV_PAGE_2M, &p2m) == 0);
+  ASSERT((p4k & (NV_PAGE_4K - 1)) == 0);
+  ASSERT((p64k & (NV_PAGE_64K - 1)) == 0);
+  ASSERT((p2m & (NV_PAGE_2M - 1)) == 0);
+
+  nv_vram_free(p64k, NV_PAGE_64K);
+  nv_vram_free(p2m, NV_PAGE_2M);
+  nv_vram_free(p4k, NV_PAGE_4K);
+  ASSERT(nv_vram_used_bytes() == 0);
+  nv_vram_reset();
+
+  /* Verify coherent GART sysmem allocator returns frames cleanly with 0 leaks. */
+  int f_before = frame_free_count();
+  struct nv_gart_bo sg;
+  ASSERT(nv_gart_alloc(20 * NV_PAGE_4K, 0, &sg) == 0);
+  ASSERT(sg.npages == 20);
+  ASSERT(nv_gart_page_phys(&sg, 0) != 0);
+  ASSERT(nv_gart_page_phys(&sg, 19) != 0);
+  nv_gart_free(&sg);
+  ASSERT(frame_free_count() == f_before);
+
+  tests_run++;
+}
+
+TEST(test_nv_kernel_mmu_and_sync) {
+  int f_before = frame_free_count();
+
+  struct nv_vmm vmm;
+  ASSERT(nv_mmu_create_vmm(&vmm, 0, 1, 0, 0) == 0);
+  ASSERT(nv_mmu_map_range(&vmm, 0x40000000ULL, 2 * NV_PAGE_64K, NV_PAGE_64K,
+                          NV_MEM_TARGET_VRAM, 0x80000000ULL, 0, 0, 0, 0, 0) == 0);
+  ASSERT(nv_mmu_map_sparse(&vmm, 0x80000000ULL, NV_PAGE_64K) == 0);
+  ASSERT(nv_mmu_unmap_range(&vmm, 0x40000000ULL, 2 * NV_PAGE_64K) == 0);
+  nv_mmu_destroy_vmm(&vmm);
+  ASSERT(frame_free_count() == f_before);
+
+  /* Coherent semaphore + syncobj test */
+  ASSERT(nv_sync_init() == 0);
+  uint64_t sva = 0;
+  uint32_t slot = 0;
+  ASSERT(nv_sync_alloc_sem_slot(&sva, &slot) == 0);
+  struct nv_syncobj_table *tbl = nv_syncobj_table_create();
+  ASSERT(tbl != 0);
+  uint32_t h = 0;
+  ASSERT(nv_sync_ioctl_create(tbl, 0, &h) == 0);
+  ASSERT(nv_sync_attach_fence(tbl, h, 0, slot, 77ULL) == 0);
+  EXPECT_EQ(nv_sync_ioctl_wait(0, tbl, &h, 0, 1, 0, 0, 0, 0), -ETIME);
+  nv_sync_write_sem(slot, 77ULL);
+  nv_sync_on_msi_irq();
+  EXPECT_EQ(nv_sync_ioctl_wait(0, tbl, &h, 0, 1, 0, 0, 0, 0), 0);
+  nv_sync_free_sem_slot(slot);
+  nv_syncobj_table_destroy(tbl);
+
+  tests_run++;
+}
+
+void nv_core_test_suite(void) {
+  uart_puts("\n--- Running NVIDIA M3/M4 Core Unit Tests ---\n");
+  test_nv_kernel_vram_and_gart();
+  test_nv_kernel_mmu_and_sync();
+}
+
+#endif /* KERNEL_MODE_UNIT_TEST */
+#endif /* __x86_64__ */

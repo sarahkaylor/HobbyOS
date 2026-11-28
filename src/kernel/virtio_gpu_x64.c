@@ -1187,7 +1187,7 @@ void virtio_gpu_flush_rects(const struct virtio_gpu_xrect* rects, int count) {
 
   int bga_present = 0;
   uint64_t flags = spinlock_acquire_irqsave(&gpu_lock);
-  if (gpu_mode == VGPU_MODE_VIRTIO && vgpu_so_active) {
+  if ((gpu_mode == VGPU_MODE_VIRTIO || gpu_mode == VGPU_MODE_BGA) && vgpu_so_active) {
     /* P7: a client's blob is on the scanout.  The desktop keeps drawing into
      * the framebuffer; the hand-back transfers all of it. */
     vgpu_so_suppressed++;
@@ -1513,12 +1513,92 @@ static int vgpu_fsctl_flush(const struct virtio_gpu_xrect* rects, int count) {
     vgpu_fs_w = w;
     vgpu_fs_h = h;
     vgpu_so_row("X fullscreen window/size", win, (w << 16) | h);
-    if (vgpu_so_active && gpu_mode == VGPU_MODE_VIRTIO &&
-        (vgpu_so.window != win || vgpu_so.w != w || vgpu_so.h != h))
-      vgpu_restore_desktop_locked("back (X revoked)");
+    if (vgpu_so_active &&
+        (vgpu_so.window != win || vgpu_so.w != w || vgpu_so.h != h)) {
+      int need_bga = (gpu_mode == VGPU_MODE_BGA);
+      if (need_bga) {
+        vgpu_so_active = 0;
+        vgpu_so_restores++;
+      } else {
+        vgpu_restore_desktop_locked("back (X revoked)");
+      }
+      spinlock_release_irqrestore(&gpu_lock, fl);
+      if (need_bga) bga_present_rect(0, 0, GPU_SCREEN_W, GPU_SCREEN_H);
+      return 1;
+    }
   }
   spinlock_release_irqrestore(&gpu_lock, fl);
   return 1;
+}
+
+/* F5 fullscreen scanout grant for /dev/dri DRM_IOCTL_HOBBYOS_PRESENT. */
+int virtio_gpu_x64_nv_present_acquire(int pid, int fd, uint32_t handle,
+                                      uint32_t window, uint32_t w, uint32_t h,
+                                      uint64_t *seq_out,
+                                      volatile uint32_t **fb_out,
+                                      int *is_bga_out,
+                                      uint32_t *fb_w_out,
+                                      uint32_t *fb_h_out) {
+  uint64_t fl = spinlock_acquire_irqsave(&gpu_lock);
+  if (vgpu_fs_window == 0 || window != vgpu_fs_window ||
+      w != vgpu_fs_w || h != vgpu_fs_h) {
+    vgpu_so_refusals++;
+    spinlock_release_irqrestore(&gpu_lock, fl);
+    return -EPERM;
+  }
+  if (vgpu_so_active && (vgpu_so.pid != pid || vgpu_so.fd != fd)) {
+    vgpu_so_refusals++;
+    spinlock_release_irqrestore(&gpu_lock, fl);
+    return -EBUSY;
+  }
+  vgpu_so_active = 1;
+  vgpu_so.pid = pid;
+  vgpu_so.fd = fd;
+  vgpu_so.res_id = handle;
+  vgpu_so.window = window;
+  vgpu_so.w = w;
+  vgpu_so.h = h;
+  *seq_out = ++vgpu_so_seq;
+  int bga = (gpu_mode == VGPU_MODE_BGA && bga_framebuffer_phys != 0) ? 1 : 0;
+  *is_bga_out = bga;
+  *fb_out = bga ? (volatile uint32_t *)phys_to_virt(bga_framebuffer_phys) : framebuffer;
+  *fb_w_out = GPU_SCREEN_W;
+  *fb_h_out = GPU_SCREEN_H;
+  spinlock_release_irqrestore(&gpu_lock, fl);
+  return 0;
+}
+
+void virtio_gpu_x64_nv_present_release(int pid, int fd, uint32_t handle) {
+  int need_bga = 0;
+  uint64_t fl = spinlock_acquire_irqsave(&gpu_lock);
+  if (vgpu_so_active && vgpu_so.pid == pid && vgpu_so.fd == fd &&
+      (handle == 0 || vgpu_so.res_id == handle)) {
+    if (gpu_mode == VGPU_MODE_BGA) {
+      vgpu_so_active = 0;
+      vgpu_so_restores++;
+      need_bga = 1;
+    } else if (gpu_mode == VGPU_MODE_VIRTIO) {
+      vgpu_restore_desktop_locked("back (drm release)");
+    } else {
+      vgpu_so_active = 0;
+    }
+  }
+  spinlock_release_irqrestore(&gpu_lock, fl);
+  if (need_bga)
+    bga_present_rect(0, 0, GPU_SCREEN_W, GPU_SCREEN_H);
+}
+
+void virtio_gpu_x64_nv_present_flush_virtio(uint32_t w, uint32_t h) {
+  uint64_t fl = spinlock_acquire_irqsave(&gpu_lock);
+  if (gpu_mode == VGPU_MODE_VIRTIO) {
+    int32_t cw = (int32_t)(w > GPU_SCREEN_W ? GPU_SCREEN_W : w);
+    int32_t ch = (int32_t)(h > GPU_SCREEN_H ? GPU_SCREEN_H : h);
+    if (cw > 0 && ch > 0) {
+      (void)vgpu_rect_present(0, 0, cw, ch);
+      gpu_isr_ack();
+    }
+  }
+  spinlock_release_irqrestore(&gpu_lock, fl);
 }
 
 void virtio_gpu_x64_scanout_stats(uint64_t* flips, uint32_t* restores, uint32_t* refusals,

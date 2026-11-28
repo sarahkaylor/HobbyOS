@@ -585,6 +585,32 @@ void main(void) {
     linux_snd_init();
   }
 
+#if defined(__x86_64__) && !defined(KERNEL_MODE_UNIT_TEST)
+  /* AD102 GPU + GSP-RM + VRAM/MMU/BAR/Channels/Sync/DRM subsystem.
+   * Safe no-op when no NVIDIA PCIe GPU is attached. */
+  {
+#include "nv_priv.h"
+    extern int nv_vram_init(uint64_t usable_base, uint64_t usable_size);
+    extern int nv_vram_init_regions(const struct nv_fb_region *regs, uint32_t count);
+    extern int nv_bar_init(void);
+    extern int nv_sync_init(void);
+    extern int nv_chan_init_subsystem(void);
+    extern int nv_chan_selftest_ce(void);
+    if (nv_init() == 0) {
+      const struct nv_hw_info *hw = nv_get_hw_info();
+      if (hw) {
+        if (hw->fb_region_nr > 0)
+          (void)nv_vram_init_regions(hw->fb_regions, hw->fb_region_nr);
+        else if (hw->vram_usable_size > 0)
+          (void)nv_vram_init(hw->vram_usable_base, hw->vram_usable_size);
+      }
+      (void)nv_bar_init();
+      (void)nv_sync_init();
+      (void)nv_chan_init_subsystem();
+      (void)nv_chan_selftest_ce();
+    }
+  }
+#endif
 #ifdef __x86_64__
   // Start the Remote PCIe sharing subsystem (RDMA over UDP).
   // Reads opt/pcishare from QEMU fw_cfg; if not present returns immediately.
@@ -594,12 +620,6 @@ void main(void) {
     extern void net_rdma_init(void);
     net_rdma_init();
   }
-#ifndef KERNEL_MODE_UNIT_TEST
-  {
-    extern int nv_init(void);
-    (void)nv_init();
-  }
-#endif
 #endif
 
   // -----------------------------------------------------------------------

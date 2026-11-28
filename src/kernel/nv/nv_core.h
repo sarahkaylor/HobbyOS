@@ -1,0 +1,227 @@
+#ifndef NV_CORE_H
+#define NV_CORE_H
+
+/*
+ * nv_core.h - Internal interfaces for @gpu-core's M3/M4 NVIDIA subsystems:
+ *   - nv_vram.c : 48 GiB VRAM buddy allocator + coherent GART sysmem BOs
+ *   - nv_mmu.c  : 5-level Turing/Ada GPU MMU (4K/64K/2M PTEs + TLB inv)
+ *   - nv_bar.c  : BAR2 kernel mapping & BAR1 WC user mapping
+ *   - nv_chan.c : GSP-backed FIFO channels (0xC56F/0xC76F/0xC86F) & engines
+ *   - nv_sync.c : 64-bit HW semaphore fences, MSI wakeup, DRM syncobjs
+ *   - nv_drm.c  : /dev/dri/renderD128 (+ card0) & HOBBYOS_PRESENT
+ */
+
+#include <stdint.h>
+#include "nv_priv.h"
+
+struct process;
+
+/* ---- Memory targets & page sizes ----------------------------------------- */
+#define NV_MEM_TARGET_VRAM    1
+#define NV_MEM_TARGET_SYSMEM  2
+
+#define NV_PAGE_4K            0x1000ULL
+#define NV_PAGE_64K           0x10000ULL
+#define NV_PAGE_2M            0x200000ULL
+
+/* ---- VRAM Buddy Allocator & GART Sysmem (nv_vram.c) ---------------------- */
+struct nv_gart_bo {
+  uint64_t size;
+  uint64_t npages;
+  int      contig;
+  uint64_t contig_phys;    /* valid when contig != 0 */
+  uint64_t dir_phys;       /* 2-level page directory if npages > 16 && !contig */
+  uint64_t inline_pages[16];
+};
+
+int      nv_vram_init(uint64_t usable_base, uint64_t usable_size);
+int      nv_vram_init_regions(const struct nv_fb_region *regs, uint32_t count);
+void     nv_vram_reset(void);
+int      nv_vram_alloc(uint64_t size, uint64_t align, uint64_t *phys_out);
+void     nv_vram_free(uint64_t phys, uint64_t size);
+uint64_t nv_vram_total_bytes(void);
+uint64_t nv_vram_free_bytes(void);
+uint64_t nv_vram_used_bytes(void);
+
+int      nv_gart_alloc(uint64_t size, int contig, struct nv_gart_bo *bo);
+void     nv_gart_free(struct nv_gart_bo *bo);
+uint64_t nv_gart_page_phys(const struct nv_gart_bo *bo, uint64_t page_idx);
+uint64_t nv_gart_total_bytes(void);
+uint64_t nv_gart_used_bytes(void);
+
+/* ---- 5-level Turing/Ada GPU MMU (nv_mmu.c) ------------------------------- */
+#define NV_MMU_PTE_VALID   (1ULL << 0)
+#define NV_MMU_PTE_VRAM    (0ULL << 1)
+#define NV_MMU_PTE_SYS_COH (2ULL << 1)
+#define NV_MMU_PTE_VOL     (1ULL << 3)
+#define NV_MMU_PTE_PRIV    (1ULL << 5)
+#define NV_MMU_PTE_RO      (1ULL << 6)
+#define NV_MMU_PTE_NO_ATOM (1ULL << 7)
+
+#define NV_MMU_PDE_VRAM    (1ULL << 1)
+#define NV_MMU_PDE_SYS_COH ((2ULL << 1) | (1ULL << 3))
+
+struct nv_vmm_pt_ops {
+  /* Read/write 4K table pages (VRAM via BAR2/PRAMIN or sysmem via DMAP). */
+  uint64_t (*alloc_pt)(void *ctx, int *is_sysmem);
+  void     (*free_pt)(void *ctx, uint64_t phys, int is_sysmem);
+  void     (*write64)(void *ctx, uint64_t pt_phys, int is_sysmem, uint32_t off, uint64_t val);
+  uint64_t (*read64)(void *ctx, uint64_t pt_phys, int is_sysmem, uint32_t off);
+  void     (*zero_pt)(void *ctx, uint64_t pt_phys, int is_sysmem);
+  void     (*flush_tlb)(void *ctx, uint64_t pdb_phys, int is_sysmem, int is_bar);
+};
+
+struct nv_vmm {
+  int      used;
+  int      is_bar;
+  int      sysmem_pts;     /* 1 = page tables live in coherent sysmem */
+  uint64_t pdb_phys;       /* PD3 root physical address */
+  int      pdb_sysmem;
+  uint32_t rm_vaspace_handle;
+  uint32_t rm_client;
+  uint32_t rm_device;
+  uint64_t kernel_managed_addr;
+  uint64_t kernel_managed_size;
+  struct nv_vmm_pt_ops ops;
+  void    *ops_ctx;
+  /* Opaque root node index in nv_mmu's internal table pool */
+  int32_t  root_node;
+};
+
+int  nv_mmu_create_vmm(struct nv_vmm *vmm, int is_bar, int sysmem_pts,
+                       const struct nv_vmm_pt_ops *ops, void *ops_ctx);
+int  nv_mmu_create_vmm_with_pdb(struct nv_vmm *vmm, uint64_t external_pdb_phys,
+                                int pdb_sysmem, int is_bar, int sysmem_pts,
+                                const struct nv_vmm_pt_ops *ops, void *ops_ctx);
+void nv_mmu_destroy_vmm(struct nv_vmm *vmm);
+int  nv_mmu_map_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size,
+                      uint32_t page_size, int target, uint64_t phys_contig,
+                      const struct nv_gart_bo *gart_bo, uint64_t bo_offset,
+                      uint8_t kind, int ro, int priv);
+int  nv_mmu_map_sparse(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size);
+int  nv_mmu_unmap_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size);
+void nv_mmu_flush_tlb(struct nv_vmm *vmm);
+uint64_t nv_mmu_encode_pde(uint64_t pt_phys, int is_sysmem);
+uint64_t nv_mmu_encode_pte(uint64_t phys, int target, uint8_t kind, int ro, int priv);
+void nv_mmu_hw_flush_pdb(uint64_t pdb_phys, int is_sysmem, int is_bar);
+
+/* ---- BAR1/BAR2 Mapping Manager (nv_bar.c) -------------------------------- */
+int            nv_bar_init(void);
+volatile void *nv_bar2_map(uint64_t vram_phys, uint64_t size, uint64_t *bar2_off_out);
+void           nv_bar2_unmap(uint64_t bar2_off, uint64_t size);
+void           nv_bar2_flush(void);
+
+int  nv_bar1_alloc_map(uint64_t vram_phys, uint64_t size, uint64_t *bar1_off_out,
+                       uint64_t *cpu_phys_out);
+void nv_bar1_free_unmap(uint64_t bar1_off, uint64_t size);
+int  nv_bar1_user_map(struct process *grp, uint64_t cpu_phys, uint64_t size,
+                      int cache_mode, uint64_t hint_va, uint32_t map_flags,
+                      uint64_t *va_out);
+
+/* ---- FIFO Channels & Engines (nv_chan.c) --------------------------------- */
+#define NV_SUBCH_HOST 0
+#define NV_SUBCH_3D   0
+#define NV_SUBCH_2D   3
+#define NV_SUBCH_CE   4
+#define NV_SUBCH_COMP 1
+
+#define NV_CHAN_MAX        64
+#define NV_CHAN_GPFIFO_NUM 1024 /* 8 KiB ring */
+
+struct nv_channel {
+  int      used;
+  uint32_t chid;
+  uint32_t hw_chid;
+  uint32_t rm_client;
+  uint32_t rm_device;
+  uint32_t rm_subdevice;
+  uint32_t rm_vaspace;
+  uint32_t rm_tsg;
+  uint32_t rm_chan;
+  uint32_t rm_obj_ce;
+  uint32_t rm_obj_gr;
+  uint32_t rm_obj_comp;
+  uint32_t doorbell_token;
+  uint32_t engine_type;
+
+  struct nv_vmm *vmm;
+
+  /* Instance memory + RAMFC (VRAM or sysmem) */
+  uint64_t inst_phys;
+  uint64_t inst_size;
+  int      inst_sysmem;
+
+  /* Coherent sysmem USERD, GPFIFO, and kernel helper pushbuf */
+  uint64_t userd_phys;
+  uint64_t gpfifo_phys;
+  uint64_t gpfifo_gpu_va;
+  uint64_t kpush_phys;
+  uint64_t kpush_gpu_va;
+  uint64_t mthdbuf_phys;
+
+  uint32_t gpfifo_put;
+  uint32_t kpush_cur;
+  uint64_t next_seqno;
+  uint64_t done_seqno;
+};
+
+int  nv_chan_init_subsystem(void);
+int  nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint, struct nv_channel **out);
+void nv_chan_destroy(struct nv_channel *ch);
+void nv_chan_unbind_vmm(struct nv_vmm *vmm);
+int  nv_chan_alloc_engine_obj(struct nv_channel *ch, uint32_t handle, uint32_t oclass);
+int  nv_chan_free_engine_obj(struct nv_channel *ch, uint32_t handle);
+int  nv_chan_submit(struct nv_channel *ch, const uint64_t *push_vas,
+                    const uint32_t *push_lens, uint32_t push_count,
+                    uint64_t wait_sem_va, uint64_t wait_sem_val,
+                    uint64_t sig_sem_va, uint64_t sig_sem_val,
+                    int trigger_msi, uint64_t *seqno_out);
+int  nv_chan_selftest_ce(void);
+
+/* ---- Hardware Semaphores & Syncobj (nv_sync.c) --------------------------- */
+#define NV_SYNC_SEM_SLOTS   4096
+#define NV_SYNC_SEM_GPU_VA  0x00007FFFE0000000ULL /* kernel-reserved sem VA */
+
+int      nv_sync_init(void);
+int      nv_sync_map_into_vmm(struct nv_vmm *vmm);
+int      nv_sync_alloc_sem_slot(uint64_t *gpu_va_out, uint32_t *slot_out);
+void     nv_sync_free_sem_slot(uint32_t slot);
+uint64_t nv_sync_read_sem(uint32_t slot);
+void     nv_sync_write_sem(uint32_t slot, uint64_t val);
+void     nv_sync_on_msi_irq(void);
+uint64_t nv_sync_irq_count(void);
+int      nv_sync_wait_sem_slot(uint32_t slot, uint64_t target, uint64_t timeout_us);
+
+/* Syncobj / sync_file table per DRM client & global */
+struct nv_syncobj_table;
+struct nv_syncobj_table *nv_syncobj_table_create(void);
+void nv_syncobj_table_destroy(struct nv_syncobj_table *t);
+int  nv_sync_attach_fence(struct nv_syncobj_table *t, uint32_t handle,
+                          uint64_t point, uint32_t sem_slot, uint64_t sem_target);
+int  nv_sync_get_wait_sem(struct nv_syncobj_table *t, uint32_t handle,
+                          uint64_t point, uint64_t *sem_va_out,
+                          uint64_t *sem_val_out, int *already_signaled);
+int  nv_sync_ioctl_create(struct nv_syncobj_table *t, uint32_t flags, uint32_t *handle);
+int  nv_sync_ioctl_destroy(struct nv_syncobj_table *t, uint32_t handle);
+int  nv_sync_ioctl_reset(struct nv_syncobj_table *t, const uint32_t *handles, uint32_t count);
+int  nv_sync_ioctl_signal(struct nv_syncobj_table *t, const uint32_t *handles,
+                          const uint64_t *points, uint32_t count);
+int  nv_sync_ioctl_query(struct nv_syncobj_table *t, const uint32_t *handles,
+                         uint64_t *points, uint32_t count, uint32_t flags);
+int  nv_sync_ioctl_transfer(struct nv_syncobj_table *t, uint32_t src_h, uint64_t src_p,
+                            uint32_t dst_h, uint64_t dst_p, uint32_t flags);
+int  nv_sync_ioctl_wait(struct process *p, struct nv_syncobj_table *t,
+                        const uint32_t *handles, const uint64_t *points,
+                        uint32_t count, int64_t timeout_nsec, uint32_t flags,
+                        int is_timeline, uint32_t *first_sig_out);
+int  nv_sync_ioctl_handle_to_fd(struct process *p, struct nv_syncobj_table *t,
+                                uint32_t handle, uint32_t flags, uint64_t point,
+                                int *fd_out);
+int  nv_sync_ioctl_fd_to_handle(struct process *p, struct nv_syncobj_table *t,
+                                int fd, uint32_t flags, uint64_t point,
+                                uint32_t *handle_out);
+void nv_sync_fd_release(int kind, void *priv);
+void nv_sync_fd_poll(int kind, void *priv, int *r, int *w, int *e);
+const void *nv_sync_poll_key(void);
+
+#endif /* NV_CORE_H */
