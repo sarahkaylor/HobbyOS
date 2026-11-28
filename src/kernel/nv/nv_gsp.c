@@ -1465,11 +1465,13 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
   if (rc < 0)
     return rc;
 
-  /* Reset GSP into RISC-V mode before booter runs. */
+  /* Reset GSP into RISC-V mode before booter runs, and point MAILBOX to libos. */
   rc = nv_falcon_reset_and_enable(NV_FLCN_GSP_BASE, 0);
   if (rc < 0)
     return rc;
   nv_mask32(NV_FLCN_GSP_BASE + 0x1668U, 0x00000111U, 0x00000111U);
+  nv_wr32(NV_FLCN_GSP_BASE + 0x040U, (uint32_t)(g_libos_buf.phys & 0xFFFFFFFFULL));
+  nv_wr32(NV_FLCN_GSP_BASE + 0x044U, (uint32_t)(g_libos_buf.phys >> 32));
   g_nv_hw.ready = 1;
 
   /* Queue initial GSP-RM bootstrap RPCs before starting booter. */
@@ -1498,6 +1500,7 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
   rc = nv_gsp_poll_msg(NV_VGPU_MSG_EVENT_GSP_INIT_DONE, 15000);
   if (rc < 0) {
     uart_puts("[NV] FAIL: timeout/error waiting for GSP_INIT_DONE\n");
+    nv_gsp_rpc_dump_queues();
     return rc;
   }
 
