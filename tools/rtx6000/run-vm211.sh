@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # tools/rtx6000/run-vm211.sh — Parameterized HobbyOS VM 211 (nv-hobbyos)
-# staging, NFS export, disk prep, and test runner.
+# staging, /EXT ext2 image prep (AD102 GSP firmware before NFS mounts),
+# NFS export, disk prep, and test runner.
 #
-# Never hardcodes 10.0.2.2: NFS_SERVER must match the Proxmox bridge IP reachable
-# by VM 211 (e.g., NFS_SERVER=192.168.100.1).
+# Never hardcodes 10.0.2.2: NFS_SERVER must match the host IP reachable by
+# VM 211 (e.g., NFS_SERVER=192.168.0.210).
 #
 # Usage:
-#   NFS_SERVER=<ip> tools/rtx6000/run-vm211.sh [stage|build|export|boot|bench|all]
+#   NFS_SERVER=<ip> tools/rtx6000/run-vm211.sh [stage|cpdata|build|export|boot|bench|all]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -17,17 +18,48 @@ NFS_SERVER="${NFS_SERVER:-}"
 MODE="${RTX_MODE:-probe}"
 VMID="${VMID:-211}"
 EXPORT_DIR="${RTX_EXPORT:-/srv/nfs/rtx6000}"
-GAME_EXPORT="${RTX_GAME_EXPORT:-}"
-RW_EXPORT="${RTX_RW_EXPORT:-}"
+GAME_EXPORT="${RTX_GAME_EXPORT:-/srv/nfs/cp-game}"
+RW_EXPORT="${RTX_RW_EXPORT:-/srv/nfs/rimworld}"
 OUT="${RTX_OUT:-$ROOT/obj/rtx6000}"
 QMP_SOCK="${QMP_SOCK:-/var/run/qemu-server/${VMID}.qmp}"
 DISK_IMG="${DISK_IMG:-$ROOT/disk.img}"
+CPDATA_IMG="${CPDATA_IMG:-$OUT/cpdata-vm211.img}"
+CPDATA_SIZE="${CPDATA_SIZE:-2G}"
+WINE_CPUS="${RTX_WINE_CPUS:-8}"
 
 say() { printf '[vm211] %s\n' "$*"; }
 die() { printf '[vm211] ERROR: %s\n' "$*" >&2; exit 2; }
 
 require_nfs_ip() {
-  [ -n "$NFS_SERVER" ] || die "NFS_SERVER must be set (e.g. NFS_SERVER=192.168.100.1)"
+  [ -n "$NFS_SERVER" ] || die "NFS_SERVER must be set (e.g. NFS_SERVER=192.168.0.210)"
+}
+
+do_stage() {
+  STAGE_DEST="$EXPORT_DIR" bash "$ROOT/tools/rtx6000/stage-ext.sh"
+}
+
+do_cpdata() {
+  # Kernel nv_gsp_init() mounts /EXT from NVMe nsid=2 (cpdata.img) during boot
+  # before userspace or NFS starts, so AD102 GSP firmware MUST live in /EXT/fw
+  # on the ext2 image itself (never committed to git).
+  mkdir -p "$OUT"
+  local EXT_TREE="$OUT/ext-tree"
+  rm -rf "$EXT_TREE"
+  mkdir -p "$EXT_TREE/fw/nvidia/ad102/gsp" "$EXT_TREE/pfx" "$EXT_TREE/vk"
+  local fw_src=""
+  for d in "$EXPORT_DIR/EXT/fw/nvidia/ad102/gsp" "/srv/nfs/staging/fw" "/lib/firmware/nvidia/ad102/gsp"; do
+    if [ -d "$d" ]; then fw_src="$d"; break; fi
+  done
+  [ -n "$fw_src" ] || die "no AD102 GSP firmware directory found for /EXT/fw"
+  cp -Lf "$fw_src"/*.bin "$EXT_TREE/fw/nvidia/ad102/gsp/" 2>/dev/null || \
+    die "missing decompressed *-570.144.bin firmware in $fw_src"
+  if [ -d "$EXPORT_DIR/CP/VK/lib" ]; then
+    cp -aL "$EXPORT_DIR/CP/VK"/* "$EXT_TREE/vk/"
+  fi
+  rm -f "$CPDATA_IMG"
+  truncate -s "$CPDATA_SIZE" "$CPDATA_IMG"
+  mke2fs -q -t ext2 -d "$EXT_TREE" -L EXT "$CPDATA_IMG" || die "mke2fs failed on $CPDATA_IMG"
+  say "built ext2 /EXT image $CPDATA_IMG ($CPDATA_SIZE) with $(ls "$EXT_TREE/fw/nvidia/ad102/gsp" | wc -l) fw blobs"
 }
 
 do_build_launcher() {
@@ -46,6 +78,7 @@ do_build_launcher() {
     -DRTX_EXPORT_CP="\"$EXPORT_DIR\"" \
     -DRTX_EXPORT_GAME="\"$GAME_EXPORT\"" \
     -DRTX_EXPORT_RW="\"$RW_EXPORT\"" \
+    -DRTX_WINE_CPUS="\"$WINE_CPUS\"" \
     -c "$ROOT/tools/rtx6000/rtxlaunch.c" -o "$OUT/rtxlaunch.o"
   ld.lld -T src/user/linker.ld -e _start -o "$OUT/rtxlaunch.elf" "$OUT/rtxlaunch.o" obj/intel/libc.a
   llvm-objcopy -O binary "$OUT/rtxlaunch.elf" "$OUT/RTXLAUNCH.BIN"
@@ -60,10 +93,6 @@ do_build_launcher() {
   mcopy -o -i "$OUT/disk-vm211.img" "$OUT/RTXMODE" ::/RTXMODE
   mcopy -o -i "$OUT/disk-vm211.img" "$OUT/XSTART.TXT" ::/XSTART.TXT
   say "staged $OUT/disk-vm211.img with NFS_SERVER=$NFS_SERVER mode=$MODE"
-}
-
-do_stage() {
-  STAGE_DEST="$EXPORT_DIR" bash "$ROOT/tools/rtx6000/stage-ext.sh"
 }
 
 do_export() {
@@ -89,10 +118,11 @@ do_bench() {
 
 case "$CMD" in
   stage)  do_stage ;;
+  cpdata) do_cpdata ;;
   build)  do_build_launcher ;;
   export) do_export ;;
   boot)   do_boot_proxmox ;;
   bench)  do_bench ;;
-  all)    do_stage; do_build_launcher; do_export; do_boot_proxmox ;;
+  all)    do_stage; do_cpdata; do_build_launcher; do_export; do_boot_proxmox ;;
   *)      die "unknown command '$CMD'" ;;
 esac
