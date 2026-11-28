@@ -13,15 +13,23 @@
 #define NV_VGPU_MSG_FUNCTION_SET_REGISTRY              73U
 #define NV_VGPU_MSG_EVENT_GSP_INIT_DONE                0x1001U
 
-#define NV2080_CTRL_CMD_GPU_GET_FERMI_GPC_INFO         0x20800137U
-#define NV2080_CTRL_CMD_GPU_GET_FERMI_TPC_INFO         0x20800138U
-#define NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE 0x20800A5CU
-#define NV2080_CTRL_CMD_PERF_BOOST                     0x2080200AU
-#define NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE        0x20802068U
+#define NV2080_CTRL_CMD_GPU_GET_FERMI_GPC_INFO           0x20800137U
+#define NV2080_CTRL_CMD_GPU_GET_FERMI_TPC_INFO           0x20800138U
+#define NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE   0x20800A5CU
+#define NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_2X       0x20800A9AU
+#define NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_3X       0x20800AA0U
+#define NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_CLEAR_3X     0x20800AA1U
+#define NV2080_CTRL_CMD_PERF_BOOST                       0x2080200AU
+#define NV2080_CTRL_CMD_PERF_SET_POWERSTATE              0x2080205BU
+#define NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE          0x20802068U
 
-#define NV2080_CTRL_PERF_BOOST_FLAGS_CMD_CLEAR         0x00000000U
-#define NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX  0x00000002U
-#define NV2080_CTRL_PERF_BOOST_DURATION_INFINITE       0xFFFFFFFFU
+#define NV2080_CTRL_PERF_POWER_SOURCE_AC                 0x00000000U
+#define NV_PTRIM_SYS_GPCPLL_COEFF                        0x00137004U
+
+#define NV2080_CTRL_PERF_BOOST_FLAGS_CMD_CLEAR           0x00000000U
+#define NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX    0x00000002U
+#define NV2080_CTRL_PERF_BOOST_DURATION_MAX              3600U
+#define NV2080_CTRL_PERF_BOOST_DURATION_INFINITE         0xFFFFFFFFU
 
 #define GSP_FW_WPR_META_MAGIC    0xDC3AAE21371A60B3ULL
 #define GSP_FW_WPR_META_REVISION 1ULL
@@ -953,6 +961,8 @@ static int send_set_system_info(void) {
     info->PCIRevisionID = g_nv_hw.revision;
     info->bIsPrimary = 0;
     info->bPreserveVideoMemoryAllocations = 0;
+    info->b64bBar0Supported = 1;
+    info->hostPageSize = 4096ULL;
     (void)nv_gsp_rpc_push_reply(info, 2, 0, 0, &err);
   } else {
     struct gsp_system_info_r535 *info = (struct gsp_system_info_r535 *)
@@ -1145,33 +1155,123 @@ int nv_perf_boost(int enable) {
   if (!g_nv_hw.internal_client || !g_nv_hw.internal_subdevice)
     return -19;
 
-  struct {
-    uint32_t flags;
-    uint32_t duration;
-  } boost = {
-      enable ? NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX
-             : NV2080_CTRL_PERF_BOOST_FLAGS_CMD_CLEAR,
-      enable ? NV2080_CTRL_PERF_BOOST_DURATION_INFINITE : 0U,
-  };
+  uint32_t pll_before = nv_rd32(NV_PTRIM_SYS_GPCPLL_COEFF);
+  struct { uint32_t currPstate; } pstate_before = {0}, pstate_after = {0};
+  int prc_before = nv_gsp_rm_ctrl(g_nv_hw.internal_client,
+                                  g_nv_hw.internal_subdevice,
+                                  NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE,
+                                  &pstate_before, sizeof(pstate_before));
 
-  int rc = nv_gsp_rm_ctrl(g_nv_hw.internal_client, g_nv_hw.internal_subdevice,
-                          NV2080_CTRL_CMD_PERF_BOOST, &boost, sizeof(boost));
-  if (rc < 0 && enable) {
-    boost.duration = 3600U;
+  /* Ensure GSP-RM knows power source is AC before requesting max boost. */
+  struct { uint32_t powerState; } pwr = { NV2080_CTRL_PERF_POWER_SOURCE_AC };
+  int ac_rc = nv_gsp_rm_ctrl(g_nv_hw.internal_client, g_nv_hw.internal_subdevice,
+                             NV2080_CTRL_CMD_PERF_SET_POWERSTATE, &pwr,
+                             sizeof(pwr));
+
+  uint32_t used_cmd = 0;
+  int rc = -22;
+
+  if (enable) {
+    struct {
+      uint32_t flags;
+      uint32_t boostDuration;
+      uint32_t gfId;
+      uint8_t  bOverrideInfinite;
+      uint8_t  pad[3];
+    } b3x = {
+        NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX,
+        NV2080_CTRL_PERF_BOOST_DURATION_INFINITE,
+        0U,
+        0U,
+        {0, 0, 0},
+    };
+    used_cmd = NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_3X;
     rc = nv_gsp_rm_ctrl(g_nv_hw.internal_client, g_nv_hw.internal_subdevice,
-                        NV2080_CTRL_CMD_PERF_BOOST, &boost, sizeof(boost));
+                        used_cmd, &b3x, sizeof(b3x));
+    if (rc < 0) {
+      b3x.boostDuration = NV2080_CTRL_PERF_BOOST_DURATION_MAX;
+      rc = nv_gsp_rm_ctrl(g_nv_hw.internal_client, g_nv_hw.internal_subdevice,
+                          used_cmd, &b3x, sizeof(b3x));
+    }
+
+    if (rc < 0) {
+      struct {
+        uint8_t  flags;
+        uint8_t  pad[3];
+        uint32_t duration;
+      } b2x = {
+          (uint8_t)NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX,
+          {0, 0, 0},
+          NV2080_CTRL_PERF_BOOST_DURATION_INFINITE,
+      };
+      used_cmd = NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_2X;
+      rc = nv_gsp_rm_ctrl(g_nv_hw.internal_client, g_nv_hw.internal_subdevice,
+                          used_cmd, &b2x, sizeof(b2x));
+      if (rc < 0) {
+        b2x.duration = NV2080_CTRL_PERF_BOOST_DURATION_MAX;
+        rc = nv_gsp_rm_ctrl(g_nv_hw.internal_client, g_nv_hw.internal_subdevice,
+                            used_cmd, &b2x, sizeof(b2x));
+      }
+    }
+
+    if (rc < 0) {
+      struct {
+        uint32_t flags;
+        uint32_t duration;
+      } boost = {
+          NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX,
+          NV2080_CTRL_PERF_BOOST_DURATION_INFINITE,
+      };
+      used_cmd = NV2080_CTRL_CMD_PERF_BOOST;
+      rc = nv_gsp_rm_ctrl(g_nv_hw.internal_client, g_nv_hw.internal_subdevice,
+                          used_cmd, &boost, sizeof(boost));
+      if (rc < 0) {
+        boost.duration = NV2080_CTRL_PERF_BOOST_DURATION_MAX;
+        rc = nv_gsp_rm_ctrl(g_nv_hw.internal_client, g_nv_hw.internal_subdevice,
+                            used_cmd, &boost, sizeof(boost));
+      }
+    }
+  } else {
+    struct {
+      uint8_t  bIsCudaClient;
+      uint8_t  pad[3];
+      uint32_t gfId;
+    } c3x = {0U, {0, 0, 0}, 0U};
+    used_cmd = NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_CLEAR_3X;
+    rc = nv_gsp_rm_ctrl(g_nv_hw.internal_client, g_nv_hw.internal_subdevice,
+                        used_cmd, &c3x, sizeof(c3x));
+    if (rc < 0) {
+      struct {
+        uint32_t flags;
+        uint32_t duration;
+      } clear_b = {NV2080_CTRL_PERF_BOOST_FLAGS_CMD_CLEAR, 0U};
+      used_cmd = NV2080_CTRL_CMD_PERF_BOOST;
+      rc = nv_gsp_rm_ctrl(g_nv_hw.internal_client, g_nv_hw.internal_subdevice,
+                          used_cmd, &clear_b, sizeof(clear_b));
+    }
   }
 
-  struct { uint32_t currPstate; } pstate = {0};
-  int prc = nv_gsp_rm_ctrl(g_nv_hw.internal_client, g_nv_hw.internal_subdevice,
-                           NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE, &pstate,
-                           sizeof(pstate));
-  uart_puts("[NV] PERF_BOOST rc=");
+  uint32_t pll_after = nv_rd32(NV_PTRIM_SYS_GPCPLL_COEFF);
+  int prc_after = nv_gsp_rm_ctrl(g_nv_hw.internal_client,
+                                 g_nv_hw.internal_subdevice,
+                                 NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE,
+                                 &pstate_after, sizeof(pstate_after));
+  uart_puts("[NV] PERF_BOOST ac_rc=");
+  print_int(ac_rc);
+  uart_puts(" cmd=0x");
+  uart_print_hex(used_cmd);
+  uart_puts(" rc=");
   print_int(rc);
-  if (prc == 0) {
-    uart_puts(" currPstate=0x");
-    uart_print_hex(pstate.currPstate);
+  if (prc_before == 0 && prc_after == 0) {
+    uart_puts(" pstate=0x");
+    uart_print_hex(pstate_before.currPstate);
+    uart_puts("->0x");
+    uart_print_hex(pstate_after.currPstate);
   }
+  uart_puts(" GPCPLL_COEFF=0x");
+  uart_print_hex(pll_before);
+  uart_puts("->0x");
+  uart_print_hex(pll_after);
   uart_puts("\n");
   return rc;
 }

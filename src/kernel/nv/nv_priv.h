@@ -22,7 +22,7 @@
 #define NV_PMC_BOOT_42                 0x000A00U
 #define NV_PBUS_BAR0_WINDOW            0x001700U
 #define NV_PTIMER_TIME_0               0x009400U
-#define NV_PTIMER_TIME_1               0x009404U
+#define NV_PTIMER_TIME_1               0x009410U
 #define NV_PRAMIN_BASE                 0x700000U
 #define NV_PRAMIN_SIZE                 0x100000U
 #define NV_PFB_FBHUB_PCIE_FLUSH_SYSMEM 0x100C80U
