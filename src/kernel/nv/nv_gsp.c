@@ -1141,7 +1141,7 @@ static int fetch_static_info_and_intr(uint64_t heap_addr) {
       uint32_t len = kt->tableLen < 128U ? kt->tableLen : 128U;
       for (uint32_t i = 0; i < len; i++) {
         uint16_t eidx = kt->table[i].engineIdx;
-        if (eidx == 0U /* MC_ENGINE_IDX_GSP */) {
+        if (eidx == 50U /* MC_ENGINE_IDX_GSP */) {
           nv_intr_register_gsp(kt->table[i].vectorStall);
         } else if (kt->table[i].vectorNonStall != 0xFFFFFFFFU && ns_nr < 64U) {
           nonstall_vecs[ns_nr++] = kt->table[i].vectorNonStall;
@@ -1507,6 +1507,32 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
   if (rc < 0) {
     uart_puts("[NV] FAIL: timeout/error waiting for GSP_INIT_DONE\n");
     nv_gsp_rpc_dump_queues();
+    static const struct { const char *name; const struct nv_dma_buf *buf; } logs[3] = {
+        {"LOGINIT", &g_loginit_buf},
+        {"LOGINTR", &g_logintr_buf},
+        {"LOGRM", &g_logrm_buf},
+    };
+    for (int l = 0; l < 3; l++) {
+      if (!logs[l].buf->virt || logs[l].buf->size < 0x1100U)
+        continue;
+      const volatile uint64_t *hdr64 = (const volatile uint64_t *)logs[l].buf->virt;
+      const volatile uint64_t *rec = (const volatile uint64_t *)(logs[l].buf->virt + 0x1000U);
+      uart_puts("[NV] ");
+      uart_puts(logs[l].name);
+      uart_puts(" put=");
+      uart_print_hex(hdr64[0]);
+      uart_puts("\n");
+      for (int w = 0; w < 32; w += 4) {
+        uart_puts("[NV]   +");
+        uart_print_hex((uint64_t)(w * 8));
+        uart_puts(":");
+        for (int k = 0; k < 4; k++) {
+          uart_puts(" ");
+          uart_print_hex(rec[w + k]);
+        }
+        uart_puts("\n");
+      }
+    }
     return rc;
   }
 

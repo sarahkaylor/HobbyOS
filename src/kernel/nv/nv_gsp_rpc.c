@@ -545,8 +545,39 @@ static void handle_async_event(struct nv_gsp_rpc_hdr *rpc) {
   case NV_VGPU_MSG_EVENT_MMU_FAULT_QUEUED:
     uart_puts("[NV] GSP MMU fault queued\n");
     break;
+  case NV_VGPU_MSG_EVENT_UCODE_LIBOS_PRINT:
+    uart_puts("[NV] GSP LIBOS_PRINT len=");
+    print_int((int)payload_len);
+    uart_puts("\n");
+    break;
   default:
     break;
+  }
+}
+
+static void dump_rpc_error_and_drain(struct nv_gsp_rpc_hdr *rpc) {
+  uint32_t plen =
+      (rpc->length > GSP_RPC_HDR_SIZE) ? (rpc->length - GSP_RPC_HDR_SIZE) : 0;
+  uart_puts("[NV] GSP RPC error fn=");
+  print_int((int)rpc->function);
+  uart_puts(" res=0x");
+  uart_print_hex(rpc->rpc_result);
+  uart_puts(" len=");
+  print_int((int)rpc->length);
+  uart_puts(" seq=");
+  print_int((int)rpc->sequence);
+  uart_puts(" resp=0x");
+  uart_print_hex(rpc->rpc_result_private);
+  uart_puts("\n");
+  if (plen) {
+    uint32_t d = (plen > 64U) ? 64U : plen;
+    uart_puts("[NV] GSP RPC payload:");
+    for (uint32_t i = 0; i < d; i++) {
+      static const char hex[] = "0123456789abcdef";
+      char b[4] = {' ', hex[rpc->data[i] >> 4], hex[rpc->data[i] & 0xF], '\0'};
+      uart_puts(b);
+    }
+    uart_puts("\n");
   }
 }
 
@@ -564,13 +595,27 @@ static struct nv_gsp_rpc_hdr *msg_recv_match(uint32_t fn,
     }
 
     if (rpc->rpc_result) {
-      uart_puts("[NV] GSP RPC error fn=");
-      print_int((int)rpc->function);
-      uart_puts(" res=0x");
-      uart_print_hex(rpc->rpc_result);
-      uart_puts("\n");
+      dump_rpc_error_and_drain(rpc);
       int rc = rm_status_to_errno(rpc->rpc_result);
       rpc_free(rpc);
+      /* Drain any queued log/error events still sitting in msgq. */
+      while (g_msgq_rptr && g_msgq_wptr && *g_msgq_rptr != *g_msgq_wptr) {
+        int derr = 0;
+        struct nv_gsp_rpc_hdr *er = msgq_recv_full(0, 50, &derr);
+        if (!er)
+          break;
+        if (er->rpc_result) {
+          dump_rpc_error_and_drain(er);
+        } else {
+          uart_puts("[NV] GSP drained msg fn=");
+          print_int((int)er->function);
+          uart_puts(" len=");
+          print_int((int)er->length);
+          uart_puts("\n");
+          handle_async_event(er);
+        }
+        rpc_free(er);
+      }
       *err_out = rc;
       return 0;
     }
