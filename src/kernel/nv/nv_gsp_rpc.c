@@ -102,6 +102,7 @@ static uint32_t g_rpc_seq;
 
 static volatile uint32_t g_gsp_irq_seq;
 static volatile int32_t g_gsp_waiter_pid;
+static volatile int32_t g_gsp_waiter_cpu = -1;
 static volatile int g_init_done;
 
 static void *rpc_alloc(uint32_t size) {
@@ -175,6 +176,23 @@ void nv_gsp_irq_notify(void) {
   int32_t pid = g_gsp_waiter_pid;
   if (pid > 0)
     process_wakeup(pid);
+
+  int32_t wcpu = g_gsp_waiter_cpu;
+  if (wcpu >= 0 && (uint32_t)wcpu != get_cpuid() && (uint32_t)wcpu < 64U) {
+    volatile uint32_t *icr_hi = (volatile uint32_t *)phys_to_virt(0xFEE00310ULL);
+    volatile uint32_t *icr_lo = (volatile uint32_t *)phys_to_virt(0xFEE00300ULL);
+    uint64_t rf;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(rf)::"memory");
+    *icr_hi = ((uint32_t)wcpu << 24);
+    *icr_lo = 0x00002081U;
+    for (int i = 0; i < 10000; i++) {
+      if ((*icr_lo & (1U << 12)) == 0)
+        break;
+      __asm__ volatile("pause" ::: "memory");
+    }
+    if (rf & 0x200ULL)
+      __asm__ volatile("sti" ::: "memory");
+  }
 }
 
 int nv_gsp_rpc_init(struct nv_dma_buf *shm_buf, uint32_t cmdq_off,
@@ -243,20 +261,24 @@ static int msgq_wait_pages(uint32_t gsp_rpc_len, uint32_t timeout_ms) {
     struct process *cur = current_process();
     if (cur)
       g_gsp_waiter_pid = cur->pid;
+    g_gsp_waiter_cpu = (int32_t)get_cpuid();
     __asm__ volatile("mfence" ::: "memory");
 
     uint32_t used = msgq_used_pages();
     if (used >= needed) {
+      g_gsp_waiter_cpu = -1;
       g_gsp_waiter_pid = 0;
       return (int)used;
     }
 
     if ((timer_get_ms() - start_ms) >= (uint64_t)timeout_ms) {
+      g_gsp_waiter_cpu = -1;
       g_gsp_waiter_pid = 0;
       return -110;
     }
 
     safe_wfi();
+    g_gsp_waiter_cpu = -1;
     g_gsp_waiter_pid = 0;
   }
 }
@@ -341,35 +363,59 @@ static struct nv_gsp_rpc_hdr *msgq_recv_full(uint32_t min_expected_len,
     return 0;
   }
 
-  if (min_expected_len > max_single_rpc) {
-    uint32_t got = first_len;
-    uint32_t remain = min_expected_len - got;
-    while (remain) {
-      rc = msgq_wait_pages(GSP_RPC_HDR_SIZE, timeout_ms);
-      if (rc < 0) {
-        rpc_free(buf);
-        *err_out = rc;
-        return 0;
-      }
-      struct nv_gsp_rpc_hdr *c = (struct nv_gsp_rpc_hdr *)msgq_entry()->data;
-      uint32_t clen = c->length;
-      if (clen <= GSP_RPC_HDR_SIZE || clen > max_single_rpc) {
-        rpc_free(buf);
-        *err_out = -5;
-        return 0;
-      }
-      rc = msgq_recv_one(buf + got, clen, 1, timeout_ms);
-      if (rc < 0) {
-        rpc_free(buf);
-        *err_out = rc;
-        return 0;
-      }
-      uint32_t payload_got = clen - GSP_RPC_HDR_SIZE;
-      got += payload_got;
-      remain = (remain > payload_got) ? (remain - payload_got) : 0;
+  uint32_t got = first_len;
+  uint32_t remain =
+      (min_expected_len > got) ? (min_expected_len - got) : 0U;
+
+  while (remain || (first_len == max_single_rpc && msgq_used_pages() >= 1U)) {
+    if (!remain) {
+      struct nv_gsp_rpc_hdr *next =
+          (struct nv_gsp_rpc_hdr *)msgq_entry()->data;
+      if (next->function != NV_VGPU_MSG_FUNCTION_CONTINUATION_RECORD)
+        break;
     }
-    ((struct nv_gsp_rpc_hdr *)buf)->length = min_expected_len;
+
+    rc = msgq_wait_pages(GSP_RPC_HDR_SIZE, timeout_ms);
+    if (rc < 0) {
+      rpc_free(buf);
+      *err_out = rc;
+      return 0;
+    }
+    struct nv_gsp_rpc_hdr *c = (struct nv_gsp_rpc_hdr *)msgq_entry()->data;
+    uint32_t clen = c->length;
+    if (clen <= GSP_RPC_HDR_SIZE || clen > max_single_rpc) {
+      rpc_free(buf);
+      *err_out = -5;
+      return 0;
+    }
+
+    uint32_t payload_got = clen - GSP_RPC_HDR_SIZE;
+    if (got + payload_got > alloc_sz) {
+      uint32_t new_sz = alloc_sz * 2U;
+      if (new_sz < got + payload_got)
+        new_sz = got + payload_got;
+      uint8_t *nbuf = (uint8_t *)rpc_alloc(new_sz);
+      if (!nbuf) {
+        rpc_free(buf);
+        *err_out = -12;
+        return 0;
+      }
+      memcpy(nbuf, buf, got);
+      rpc_free(buf);
+      buf = nbuf;
+      alloc_sz = new_sz;
+    }
+
+    rc = msgq_recv_one(buf + got, clen, 1, timeout_ms);
+    if (rc < 0) {
+      rpc_free(buf);
+      *err_out = rc;
+      return 0;
+    }
+    got += payload_got;
+    remain = (remain > payload_got) ? (remain - payload_got) : 0U;
   }
+  ((struct nv_gsp_rpc_hdr *)buf)->length = got;
 
   *err_out = 0;
   return (struct nv_gsp_rpc_hdr *)buf;

@@ -716,6 +716,7 @@ static int load_gsp_elf_radix3(const char *ver, uint64_t *fw_size_out) {
   }
 
   uint64_t img_off = 0, img_sz = 0, sig_off = 0, sig_sz = 0;
+  int has_blackwell_sig = 0;
   for (uint16_t i = 0; i < ehdr.e_shnum; i++) {
     uint32_t noff = shdrs[i].sh_name;
     if (noff >= str_sh->sh_size)
@@ -727,8 +728,13 @@ static int load_gsp_elf_radix3(const char *ver, uint64_t *fw_size_out) {
     } else if (nv_streq(sname, ".fwsignature_ad10x")) {
       sig_off = shdrs[i].sh_offset;
       sig_sz = shdrs[i].sh_size;
+    } else if (nv_streq(sname, ".fwsignature_gb10x") ||
+               nv_streq(sname, ".fwsignature_gb20x")) {
+      has_blackwell_sig = 1;
     }
   }
+  if (!ver || !*ver)
+    g_is_r570 = has_blackwell_sig ? 1 : 0;
   nv_dma_free(&str_buf);
   nv_dma_free(&sh_buf);
 
@@ -863,6 +869,11 @@ static int run_booter_on_sec2(struct nv_dma_buf *blob, uint32_t mbox0_in,
   uint32_t dmem_sz = lhdr->os_data_size;
   uint32_t dmem_sign = loc - lhdr->os_data_offset;
   uint32_t boot_addr = lhdr->app[0].offset;
+  if (imem_off != 0U) {
+    uart_puts("[NV] NOTE: sec2 booter app[0].offset=0x");
+    uart_print_hex(imem_off);
+    uart_puts("\n");
+  }
 
   int rc = nv_falcon_reset_and_enable(NV_FLCN_SEC2_BASE, 1);
   if (rc == 0) {

@@ -561,9 +561,13 @@ int nv_fwsec_run_frts(struct nv_vbios_info *vb, uint64_t frts_addr,
   uint32_t frts_err = nv_rd32(0x001400U + (0x0EU * 4U)) >> 16;
   uint32_t wpr2_lo = nv_rd32(NV_PFB_PRI_MMU_WPR2_ADDR_LO);
   uint32_t wpr2_hi = nv_rd32(NV_PFB_PRI_MMU_WPR2_ADDR_HI);
-  if (frts_err) {
+  if (frts_err || wpr2_lo == 0U || wpr2_hi <= wpr2_lo) {
     uart_puts("[NV] FAIL: FWSEC-FRTS status=0x");
     uart_print_hex(frts_err);
+    uart_puts(" WPR2 LO=0x");
+    uart_print_hex(wpr2_lo);
+    uart_puts(" HI=0x");
+    uart_print_hex(wpr2_hi);
     uart_puts("\n");
     return -5;
   }
