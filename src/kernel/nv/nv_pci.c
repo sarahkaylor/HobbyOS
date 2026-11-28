@@ -415,10 +415,30 @@ int nv_pci_probe_and_init(void) {
   cmd |= 0x0006U;
   nv_pci_wr16(fbus, fslot, ffunc, 0x04, cmd);
 
-  /* Probe 64-bit BAR0 (0x10), BAR1 (0x18), BAR3/bar2 (0x20). */
-  probe_bar(fbus, fslot, ffunc, 0x10, &g_nv_hw.bar0_phys, &g_nv_hw.bar0_size);
-  probe_bar(fbus, fslot, ffunc, 0x18, &g_nv_hw.bar1_phys, &g_nv_hw.bar1_size);
-  probe_bar(fbus, fslot, ffunc, 0x20, &g_nv_hw.bar2_phys, &g_nv_hw.bar2_size);
+  /* Walk PCI BARs (0x10..0x24) handling both 32-bit and 64-bit MMIO BARs. */
+  for (uint8_t reg = 0x10U; reg <= 0x24U;) {
+    uint32_t orig_lo = nv_pci_rd32(fbus, fslot, ffunc, reg);
+    if (orig_lo & 1U) {
+      reg = (uint8_t)(reg + 4U);
+      continue;
+    }
+    int is64 = ((orig_lo & 0x06U) == 0x04U);
+    if (is64 && reg > 0x20U)
+      break;
+    uint64_t bphys = 0, bsize = 0;
+    probe_bar(fbus, fslot, ffunc, reg, &bphys, &bsize);
+    if (reg == 0x10U) {
+      g_nv_hw.bar0_phys = bphys;
+      g_nv_hw.bar0_size = bsize;
+    } else if (bphys && !g_nv_hw.bar1_phys) {
+      g_nv_hw.bar1_phys = bphys;
+      g_nv_hw.bar1_size = bsize;
+    } else if (bphys && !g_nv_hw.bar2_phys) {
+      g_nv_hw.bar2_phys = bphys;
+      g_nv_hw.bar2_size = bsize;
+    }
+    reg = (uint8_t)(reg + (is64 ? 8U : 4U));
+  }
 
   if (!g_nv_hw.bar0_phys || !g_nv_hw.bar0_size) {
     uart_puts("[NV] FAIL: BAR0 missing\n");

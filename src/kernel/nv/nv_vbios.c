@@ -120,17 +120,21 @@ static int parse_vbios_images_prom(uint32_t base_off, struct nv_vbios_info *vb) 
 
   uint32_t total = 0;
   uint32_t img_off = 0;
+  uint32_t image0_size = 0;
+  uint32_t imaged_addr = 0;
   for (int idx = 0; idx < 16; idx++) {
-    if (img_off + 0x1000U > max_bytes)
+    if (img_off + 0x200U > max_bytes)
       break;
-    prom_read_dwords(base_off + img_off, buf.virt + img_off, 0x1000U);
+    uint32_t hdr_chunk =
+        (max_bytes - img_off < 0x1000U) ? (max_bytes - img_off) : 0x1000U;
+    prom_read_dwords(base_off + img_off, buf.virt + img_off, hdr_chunk);
 
     uint16_t sig = vb_rd16(buf.virt, img_off);
     if (sig != 0xAA55U && sig != 0xBB77U && sig != 0x4E56U)
       break;
 
     uint16_t pcir_rel = vb_rd16(buf.virt, img_off + 0x18U);
-    if (!pcir_rel || img_off + pcir_rel + 0x18U > img_off + 0x1000U)
+    if (!pcir_rel || img_off + pcir_rel + 0x18U > img_off + hdr_chunk)
       break;
 
     uint32_t pcir_off = img_off + pcir_rel;
@@ -146,7 +150,7 @@ static int parse_vbios_images_prom(uint32_t base_off, struct nv_vbios_info *vb) 
 
     if (image_type != 0x70U) {
       uint32_t npde_off = (pcir_off + pcir_len + 0x0FU) & ~0x0FU;
-      if (npde_off + 0x10U <= img_off + 0x1000U &&
+      if (npde_off + 0x10U <= img_off + hdr_chunk &&
           vb_rd32(buf.virt, npde_off) == 0x4544504EU) {
         image_size = (uint32_t)vb_rd16(buf.virt, npde_off + 0x08U) * 512U;
         last = vb_rd8(buf.virt, npde_off + 0x0AU) & 0x80U;
@@ -158,10 +162,15 @@ static int parse_vbios_images_prom(uint32_t base_off, struct nv_vbios_info *vb) 
     if (image_size == 0 || img_off + image_size > max_bytes)
       break;
 
-    if (image_size > 0x1000U) {
-      uint32_t rem = (image_size - 0x1000U + 3U) & ~3U;
-      prom_read_dwords(base_off + img_off + 0x1000U,
-                       buf.virt + img_off + 0x1000U, rem);
+    if (idx == 0)
+      image0_size = image_size;
+    else if (!imaged_addr && image_type == 0xE0U)
+      imaged_addr = img_off;
+
+    if (image_size > hdr_chunk) {
+      uint32_t rem = (image_size - hdr_chunk + 3U) & ~3U;
+      prom_read_dwords(base_off + img_off + hdr_chunk,
+                       buf.virt + img_off + hdr_chunk, rem);
     }
 
     total = img_off + image_size;
@@ -178,6 +187,8 @@ static int parse_vbios_images_prom(uint32_t base_off, struct nv_vbios_info *vb) 
   vb->data = buf.virt;
   vb->size = total;
   vb->pages = buf.pages;
+  vb->image0_size = image0_size;
+  vb->imaged_addr = imaged_addr;
   return 0;
 }
 
@@ -247,6 +258,8 @@ static int extract_vbios_pramin(struct nv_vbios_info *vb) {
 
   uint32_t total = 0;
   uint32_t img_off = 0;
+  uint32_t image0_size = 0;
+  uint32_t imaged_addr = 0;
   for (int idx = 0; idx < 16; idx++) {
     nv_pramin_read(fb_addr + img_off, buf.virt + img_off, 0x1000U);
     uint16_t isig = vb_rd16(buf.virt, img_off);
@@ -272,6 +285,10 @@ static int extract_vbios_pramin(struct nv_vbios_info *vb) {
     }
     if (!sz || img_off + sz > 0x100000U)
       break;
+    if (idx == 0)
+      image0_size = sz;
+    else if (!imaged_addr && itype == 0xE0U)
+      imaged_addr = img_off;
     if (sz > 0x1000U)
       nv_pramin_read(fb_addr + img_off + 0x1000U, buf.virt + img_off + 0x1000U,
                      sz - 0x1000U);
@@ -289,6 +306,8 @@ static int extract_vbios_pramin(struct nv_vbios_info *vb) {
   vb->data = buf.virt;
   vb->size = total;
   vb->pages = buf.pages;
+  vb->image0_size = image0_size;
+  vb->imaged_addr = imaged_addr;
   return 0;
 }
 
@@ -298,6 +317,34 @@ static int vb_memeq(const uint8_t *a, const uint8_t *b, uint32_t n) {
       return 0;
   }
   return 1;
+}
+
+static uint32_t vb_xlate(const struct nv_vbios_info *vb, uint32_t addr) {
+  if (vb->imaged_addr && addr >= vb->image0_size) {
+    addr -= vb->image0_size;
+    addr += vb->imaged_addr;
+  }
+  return addr;
+}
+
+static void vb_log_geom(const struct nv_vbios_info *vb, uint32_t pmu_raw,
+                        uint32_t pmu_xl, uint32_t desc_raw, uint32_t desc_xl) {
+  uart_puts("size=");
+  print_int((int)vb->size);
+  uart_puts(" img0=0x");
+  uart_print_hex(vb->image0_size);
+  uart_puts(" imgd=0x");
+  uart_print_hex(vb->imaged_addr);
+  uart_puts(" BIT=0x");
+  uart_print_hex(vb->bit_offset);
+  uart_puts(" pmu=0x");
+  uart_print_hex(pmu_raw);
+  uart_puts("->0x");
+  uart_print_hex(pmu_xl);
+  uart_puts(" desc=0x");
+  uart_print_hex(desc_raw);
+  uart_puts("->0x");
+  uart_print_hex(desc_xl);
 }
 
 static int find_bit_and_fwsec(struct nv_vbios_info *vb) {
@@ -311,7 +358,9 @@ static int find_bit_and_fwsec(struct nv_vbios_info *vb) {
     }
   }
   if (!bit_off) {
-    uart_puts("[NV] FAIL: VBIOS BIT header not found\n");
+    uart_puts("[NV] FAIL: VBIOS BIT header not found (");
+    vb_log_geom(vb, 0, 0, 0, 0);
+    uart_puts(")\n");
     return -22;
   }
   vb->bit_offset = bit_off;
@@ -319,6 +368,7 @@ static int find_bit_and_fwsec(struct nv_vbios_info *vb) {
   uint8_t entry_len = vb_rd8(vb->data, bit_off + 9U);
   uint8_t entries = vb_rd8(vb->data, bit_off + 10U);
   uint32_t e = bit_off + 12U;
+  uint32_t pmu_raw = 0;
   uint32_t pmu_tbl = 0;
 
   for (uint8_t i = 0; i < entries && e + 6U <= vb->size; i++, e += entry_len) {
@@ -326,34 +376,46 @@ static int find_bit_and_fwsec(struct nv_vbios_info *vb) {
       uint8_t ver = vb_rd8(vb->data, e + 1U);
       uint16_t len = vb_rd16(vb->data, e + 2U);
       uint16_t off = vb_rd16(vb->data, e + 4U);
-      if (ver == 2 && len >= 4 && (uint32_t)off + 4U <= vb->size)
-        pmu_tbl = vb_rd32(vb->data, off);
+      uint32_t off_xl = vb_xlate(vb, (uint32_t)off);
+      if (ver == 2 && len >= 4 && off_xl + 4U <= vb->size) {
+        pmu_raw = vb_rd32(vb->data, off_xl);
+        pmu_tbl = vb_xlate(vb, pmu_raw);
+      }
       break;
     }
   }
   if (!pmu_tbl || pmu_tbl + 4U > vb->size) {
-    uart_puts("[NV] FAIL: BIT 'p' PMU table not found\n");
+    uart_puts("[NV] FAIL: BIT 'p' PMU table not found (");
+    vb_log_geom(vb, pmu_raw, pmu_tbl, 0, 0);
+    uart_puts(")\n");
     return -22;
   }
 
   uint8_t hdr_len = vb_rd8(vb->data, pmu_tbl + 1U);
   uint8_t rec_len = vb_rd8(vb->data, pmu_tbl + 2U);
   uint8_t rec_cnt = vb_rd8(vb->data, pmu_tbl + 3U);
+  uint32_t last_desc_raw = 0, last_desc_xl = 0;
 
   for (uint8_t i = 0; i < rec_cnt; i++) {
     uint32_t rec = pmu_tbl + hdr_len + (uint32_t)i * rec_len;
     if (rec + 6U > vb->size)
       break;
     if (vb_rd8(vb->data, rec) == 0x85U) {
-      uint32_t desc_off = vb_rd32(vb->data, rec + 2U);
-      if (desc_off + sizeof(struct nv_falcon_ucode_desc_v3) <= vb->size) {
-        vb->fwsec_desc_off = desc_off;
+      last_desc_raw = vb_rd32(vb->data, rec + 2U);
+      last_desc_xl = vb_xlate(vb, last_desc_raw);
+      if (last_desc_xl + sizeof(struct nv_falcon_ucode_desc_v3) <= vb->size) {
+        vb->fwsec_desc_off = last_desc_xl;
+        uart_puts("[NV] VBIOS loaded: ");
+        vb_log_geom(vb, pmu_raw, pmu_tbl, last_desc_raw, last_desc_xl);
+        uart_puts("\n");
         return 0;
       }
     }
   }
 
-  uart_puts("[NV] FAIL: FWSEC PMU entry (0x85) not found in VBIOS\n");
+  uart_puts("[NV] FAIL: FWSEC PMU entry (0x85) not found in VBIOS (");
+  vb_log_geom(vb, pmu_raw, pmu_tbl, last_desc_raw, last_desc_xl);
+  uart_puts(")\n");
   return -22;
 }
 
@@ -373,13 +435,6 @@ int nv_vbios_init(struct nv_vbios_info *vb) {
     return rc;
   }
 
-  uart_puts("[NV] VBIOS loaded: size=");
-  print_int((int)vb->size);
-  uart_puts(" BIT=0x");
-  uart_print_hex(vb->bit_offset);
-  uart_puts(" FWSEC=0x");
-  uart_print_hex(vb->fwsec_desc_off);
-  uart_puts("\n");
   return 0;
 }
 

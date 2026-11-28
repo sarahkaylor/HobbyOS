@@ -51,6 +51,8 @@ struct nv_vbios_info {
   uint8_t *data;
   uint32_t size;
   uint32_t pages;
+  uint32_t image0_size;
+  uint32_t imaged_addr;
   uint32_t bit_offset;
   uint32_t fwsec_desc_off;
 };
