@@ -792,6 +792,24 @@ int nv_gsp_poll_msg(uint32_t fn, uint32_t timeout_ms) {
   return err;
 }
 
+void nv_gsp_rpc_dump_queues(void) {
+  uart_puts("[NV] GSP DIAG: cmdq r/w=");
+  print_int(g_cmdq_rptr ? (int)*g_cmdq_rptr : -1);
+  uart_puts("/");
+  print_int(g_cmdq_wptr ? (int)*g_cmdq_wptr : -1);
+  uart_puts(" msgq r/w=");
+  print_int(g_msgq_rptr ? (int)*g_msgq_rptr : -1);
+  uart_puts("/");
+  print_int(g_msgq_wptr ? (int)*g_msgq_wptr : -1);
+  uart_puts(" mbox0=");
+  uart_print_hex(nv_rd32(NV_FLCN_GSP_BASE + 0x040U));
+  uart_puts(" mbox1=");
+  uart_print_hex(nv_rd32(NV_FLCN_GSP_BASE + 0x044U));
+  uart_puts(" riscv=");
+  uart_print_hex(nv_rd32(NV_FLCN_GSP_BASE + 0x1388U));
+  uart_puts("\n");
+}
+
 /* ---- Public GSP-RM RPC wrappers exposed in nv_priv.h ---- */
 
 struct nv_rpc_alloc_params {
