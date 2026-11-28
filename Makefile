@@ -300,7 +300,7 @@ ifeq ($(ARCH),intel)
   # fxsave64/fxrstor64).  Userland, however, may use the FPU/SSE: the kernel
   # enables CR0.EM/MP/TS + CR4.OSFXSR/OSXMMEXCPT per core and carries each
   # process's 512-byte FXSAVE64 image across context switches (F1.5).
-  CFLAGS = -O2 -Wall -Wextra -g -Isrc/include --target=x86_64-none-elf -ffreestanding -mno-red-zone -mno-sse -mno-sse2 -mno-mmx -mno-avx -fstack-protector-strong -mstack-protector-guard=global
+  CFLAGS = -O2 -Wall -Wextra -g -Isrc/include -Isrc/kernel/nv --target=x86_64-none-elf -ffreestanding -mno-red-zone -mno-sse -mno-sse2 -mno-mmx -mno-avx -fstack-protector-strong -mstack-protector-guard=global
   # Hermetic userland include path (P3).  clang's driver for x86_64-none-elf
   # appends the WORKSTATION's glibc dirs (/usr/include) because the target
   # arch matches the host's; the aarch64 target never gets aarch64 host
@@ -752,9 +752,18 @@ endif
 C_SRCS = $(wildcard $(SRC_DIR)/*.c) $(wildcard $(ARCH_DIR)/*.c)
 ASM_SRCS = $(wildcard $(SRC_DIR)/*.s) $(wildcard $(ARCH_DIR)/*.s)
 
+ifeq ($(ARCH),intel)
+  NV_SRCS = $(wildcard $(SRC_DIR)/nv/*.c)
+  NV_OBJS = $(patsubst $(SRC_DIR)/nv/%.c, $(OBJ_DIR)/nv_%.o, $(NV_SRCS))
+else
+  NV_SRCS =
+  NV_OBJS =
+endif
+
 # Object files corresponding to the source files
 C_OBJS = $(patsubst $(SRC_DIR)/%.c, $(OBJ_DIR)/%.o, $(wildcard $(SRC_DIR)/*.c)) \
-         $(patsubst $(ARCH_DIR)/%.c, $(OBJ_DIR)/%.o, $(wildcard $(ARCH_DIR)/*.c))
+         $(patsubst $(ARCH_DIR)/%.c, $(OBJ_DIR)/%.o, $(wildcard $(ARCH_DIR)/*.c)) \
+         $(NV_OBJS)
 ASM_OBJS = $(patsubst $(SRC_DIR)/%.s, $(OBJ_DIR)/%.o, $(wildcard $(SRC_DIR)/*.s)) \
            $(patsubst $(ARCH_DIR)/%.s, $(OBJ_DIR)/%.o, $(wildcard $(ARCH_DIR)/*.s))
 OBJS = $(ASM_OBJS) $(C_OBJS)
@@ -1051,9 +1060,15 @@ ifeq ($(ARCH),intel)
 endif
 
 # Rule to compile .c files into .o files
-$(OBJ_DIR)/%.o: $(SRC_DIR)/%.c src/include/*.h $(MODE_FILE)
+$(OBJ_DIR)/%.o: $(SRC_DIR)/%.c src/include/*.h $(wildcard $(SRC_DIR)/nv/*.h) $(MODE_FILE)
 	@mkdir -p $(OBJ_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+ifeq ($(ARCH),intel)
+$(OBJ_DIR)/nv_%.o: $(SRC_DIR)/nv/%.c src/include/*.h $(wildcard $(SRC_DIR)/nv/*.h) $(MODE_FILE)
+	@mkdir -p $(OBJ_DIR)
+	$(CC) $(CFLAGS) -I$(SRC_DIR)/nv -c $< -o $@
+endif
 
 # Generated constant: the on-image size of the UNEXPAND_T.BIN fixture.
 # fat16_test asserts this size to prove a long 8.3-truncating name resolves to

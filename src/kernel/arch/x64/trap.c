@@ -5365,6 +5365,11 @@ static void general_interrupt_inner(struct trap_frame *tf) {
       }
       pfstat_tseg(PFR_HRT_SCHED, pf_tsc() - hs3);
     }
+  } else if (tf->vector == 0x50) {
+    /* Native NVIDIA AD102 64-bit MSI interrupt on LAPIC vector 0x50. */
+    lapic_send_eoi();
+    extern void nv_msi_irq_handler(void);
+    nv_msi_irq_handler();
   } else if (tf->vector == 0x82) {
     // P2.2 (S2/OQ5) TLB shootdown IPI: LAPIC-delivered, so EOI first.
     // The handler never schedules and never preempts anything: it may
@@ -6855,6 +6860,8 @@ EXCEPTION_NO_ERR(44);
 EXCEPTION_NO_ERR(45);
 EXCEPTION_NO_ERR(46);
 EXCEPTION_NO_ERR(47);
+// Native NVIDIA AD102 MSI interrupt (0x50)
+EXCEPTION_NO_ERR(80);
 // Yield
 EXCEPTION_NO_ERR(129); // 0x81
 // P2.2 (S2/OQ5): TLB shootdown IPI
@@ -7413,6 +7420,7 @@ void trap_init(void) {
   idt_set_gate(45, (uint64_t)exception_45, 0x08, 0x8E);
   idt_set_gate(46, (uint64_t)exception_46, 0x08, 0x8E);
   idt_set_gate(47, (uint64_t)exception_47, 0x08, 0x8E);
+  idt_set_gate(0x50, (uint64_t)exception_80, 0x08, 0x8E);
 
   // Register software yield interrupt on vector 0x81 (with Ring 3 permissions 0xEE)
   idt_set_gate(129, (uint64_t)exception_129, 0x08, 0xEE);

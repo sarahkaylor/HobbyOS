@@ -466,11 +466,14 @@ static void kmem_map_init(void) {
    that lies inside an earlier window returns that window (ACPI tables and
    BARs are re-probed). */
 #define IOREMAP_WIN_MAX 64
-static struct { uint64_t lo, hi, off; } ioremap_wins[IOREMAP_WIN_MAX];
+static struct { uint64_t lo, hi, off; uint8_t wc; } ioremap_wins[IOREMAP_WIN_MAX];
 static int ioremap_nwins;
 static uint64_t ioremap_next; /* bytes used, 2 MiB multiple */
 
-volatile void *ioremap(uint64_t pa, uint64_t len) {
+/* 2 MiB PDE flags: UC = P|RW|PWT|PCD|PS (0x9B); WC = P|RW|PS|PAT_2M (0x1083,
+ * where PAT bit 12 selects IA32_PAT entry PA4, programmed to 0x01 WC above). */
+static volatile void *ioremap_attr(uint64_t pa, uint64_t len, uint64_t pde_attr,
+                                   uint8_t wc) {
   if (len == 0)
     len = 1;
   uint64_t lo = pa & ~0x1FFFFFULL;
@@ -479,7 +482,8 @@ volatile void *ioremap(uint64_t pa, uint64_t len) {
     return 0;
   uint64_t flags = spinlock_acquire_irqsave(&mmu_lock);
   for (int i = 0; i < ioremap_nwins; i++) {
-    if (lo >= ioremap_wins[i].lo && hi <= ioremap_wins[i].hi) {
+    if (ioremap_wins[i].wc == wc &&
+        lo >= ioremap_wins[i].lo && hi <= ioremap_wins[i].hi) {
       uint64_t va = IOREMAP_BASE + ioremap_wins[i].off + (pa - ioremap_wins[i].lo);
       spinlock_release_irqrestore(&mmu_lock, flags);
       return (volatile void *)(uintptr_t)va;
@@ -499,17 +503,36 @@ volatile void *ioremap(uint64_t pa, uint64_t len) {
         ioremap_pds[i3][k] = 0;
       ioremap_pdpt[i3] = kimg_pa(ioremap_pds[i3]) | X64_KTAB;
     }
-    ioremap_pds[i3][(vo >> 21) & 0x1FF] = (lo + i * 0x200000ULL) | 0x9B;
+    ioremap_pds[i3][(vo >> 21) & 0x1FF] = (lo + i * 0x200000ULL) | pde_attr;
   }
   ioremap_next += n * 0x200000ULL;
   if (ioremap_nwins < IOREMAP_WIN_MAX) {
     ioremap_wins[ioremap_nwins].lo = lo;
     ioremap_wins[ioremap_nwins].hi = hi;
     ioremap_wins[ioremap_nwins].off = off;
+    ioremap_wins[ioremap_nwins].wc = wc;
     ioremap_nwins++;
   }
   spinlock_release_irqrestore(&mmu_lock, flags);
   return (volatile void *)(uintptr_t)(IOREMAP_BASE + off + (pa - lo));
+}
+
+volatile void *ioremap(uint64_t pa, uint64_t len) {
+  return ioremap_attr(pa, len, 0x9BULL, 0);
+}
+
+volatile void *ioremap_wc(uint64_t pa, uint64_t len) {
+  return ioremap_attr(pa, len, 0x1083ULL, 1);
+}
+
+uint64_t x64_ioremap_dbg_pde(uint64_t va) {
+  if (va < IOREMAP_BASE)
+    return 0;
+  uint64_t vo = va - IOREMAP_BASE;
+  uint32_t i3 = (uint32_t)(vo >> 30);
+  if (i3 >= IOREMAP_PDS || !(ioremap_pdpt[i3] & 1))
+    return 0;
+  return ioremap_pds[i3][(vo >> 21) & 0x1FF];
 }
 
 /**

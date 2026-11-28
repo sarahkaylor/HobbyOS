@@ -1,0 +1,93 @@
+#ifndef NV_INTERNAL_H
+#define NV_INTERNAL_H
+
+#include <stdint.h>
+#include "nv_priv.h"
+
+#ifdef __x86_64__
+
+/* Kernel utility forward declarations (defined in arch/x64 or kernel lib). */
+void uart_puts(const char *s);
+void uart_print_hex(uint64_t val);
+void print_int(int val);
+void *memset(void *s, int c, uint64_t n);
+void *memcpy(void *dest, const void *src, uint64_t n);
+
+static inline void nv_udelay(uint64_t us) {
+  extern uint64_t timer_get_us(void);
+  uint64_t start = timer_get_us();
+  while ((timer_get_us() - start) < us)
+    __asm__ volatile("pause");
+}
+
+static inline void nv_mdelay(uint64_t ms) {
+  nv_udelay(ms * 1000ULL);
+}
+
+/* Shared mutable hardware info owned by nv_pci.c */
+extern struct nv_hw_info g_nv_hw;
+
+/* Contiguous physical DMA allocation helpers (backed by frame_alloc_contig) */
+struct nv_dma_buf {
+  uint8_t *virt;
+  uint64_t phys;
+  uint32_t size;
+  uint32_t pages;
+};
+
+int nv_dma_alloc(struct nv_dma_buf *buf, uint32_t size);
+void nv_dma_free(struct nv_dma_buf *buf);
+
+/* PCIe + MSI + IRQ plumbing (nv_pci.c) */
+int nv_pci_probe_and_init(void);
+void nv_intr_register_gsp(uint32_t gsp_stall_vec);
+void nv_intr_register_nonstall_vecs(const uint32_t *vecs, uint32_t count);
+
+/* GSP IRQ completion notification hook (implemented in nv_gsp_rpc.c) */
+void nv_gsp_irq_notify(void);
+
+/* VBIOS extraction & FWSEC descriptor parsing (nv_vbios.c) */
+struct nv_vbios_info {
+  uint8_t *data;
+  uint32_t size;
+  uint32_t pages;
+  uint32_t bit_offset;
+  uint32_t fwsec_desc_off;
+};
+
+int nv_vbios_init(struct nv_vbios_info *vbios);
+void nv_vbios_fini(struct nv_vbios_info *vbios);
+int nv_fwsec_run_frts(struct nv_vbios_info *vbios, uint64_t frts_addr,
+                      uint32_t frts_size);
+
+/* Falcon / SEC2 / GSP hardware helpers (nv_falcon.c) */
+#define NV_FLCN_GSP_BASE   0x110000U
+#define NV_FLCN_SEC2_BASE  0x840000U
+
+#define NV_FLCN_MEM_IMEM   0
+#define NV_FLCN_MEM_DMEM   1
+
+int nv_falcon_reset_and_enable(uint32_t base, int is_sec2);
+int nv_falcon_disable(uint32_t base, int is_sec2);
+int nv_falcon_dma_write(uint32_t base, const void *data, uint64_t phys_base,
+                        uint32_t img_off, int mem_type, uint32_t flcn_off,
+                        uint32_t len, int sec);
+int nv_falcon_boot_hs(uint32_t base, uint32_t addr2_off,
+                      uint32_t dmem_sign, uint16_t engine_id, uint8_t ucode_id,
+                      uint32_t boot_addr, uint32_t mbox0_in, uint32_t mbox1_in,
+                      uint32_t *mbox0_out, uint32_t *mbox1_out, uint32_t timeout_ms);
+int nv_gsp_riscv_active(void);
+
+/* GSP-RM boot & RPC layer (nv_gsp.c / nv_gsp_rpc.c) */
+int nv_gsp_init(struct nv_vbios_info *vbios);
+int nv_gsp_rpc_init(struct nv_dma_buf *shm_buf, uint32_t cmdq_off,
+                    uint32_t msgq_off, uint32_t q_size);
+void *nv_gsp_rpc_get(uint32_t fn, uint32_t payload_len);
+void *nv_gsp_rpc_push_reply(void *payload, int wait_reply, uint32_t expected_len,
+                            uint32_t *actual_len, int *err_out);
+void nv_gsp_rpc_done(void *payload);
+int nv_gsp_poll_msg(uint32_t fn, uint32_t timeout_ms);
+int nv_gsp_seq_core_resume(void);
+
+#endif /* __x86_64__ */
+#endif /* NV_INTERNAL_H */

@@ -594,6 +594,12 @@ void main(void) {
     extern void net_rdma_init(void);
     net_rdma_init();
   }
+#ifndef KERNEL_MODE_UNIT_TEST
+  {
+    extern int nv_init(void);
+    (void)nv_init();
+  }
+#endif
 #endif
 
   // -----------------------------------------------------------------------

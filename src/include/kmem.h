@@ -88,9 +88,16 @@ static inline int kmem_is_dmap(const volatile void *va) {
  * exhausted.  Never unmapped (boot/probe-time windows). */
 volatile void *ioremap(uint64_t pa, uint64_t len);
 
+/* Map [pa, pa+len) Write-Combining (PAT4 = WC on 2 MiB PDEs) in ioremap. */
+volatile void *ioremap_wc(uint64_t pa, uint64_t len);
+
 #else /* ARM: the identity map stays */
 
 static inline void *phys_to_virt(uint64_t pa) { return (void *)(uintptr_t)pa; }
+static inline volatile void *ioremap_wc(uint64_t pa, uint64_t len) {
+  (void)len;
+  return (volatile void *)(uintptr_t)pa;
+}
 static inline uint64_t virt_to_phys(const volatile void *va) {
   return (uint64_t)(uintptr_t)va;
 }
