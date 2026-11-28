@@ -1,0 +1,1381 @@
+/*
+ * nv_drm.c - /dev/dri/renderD128 & /dev/dri/card0 DRM char device with
+ *            Nouveau VM_BIND UAPI for Mesa 26.2.6 NVK + DRM_IOCTL_HOBBYOS_PRESENT
+ *            (fast zero-X-copy fullscreen present under XHOBBY F5 grant).
+ */
+
+#ifdef __x86_64__
+
+#include "nv_core.h"
+#include "nv_drm.h"
+#include "errno.h"
+#include "lock.h"
+#include "frame.h"
+#include "kmem.h"
+#include "process.h"
+#include "vm.h"
+#include "fs.h"
+
+extern void uart_puts(const char *s);
+extern int vm_user_read(struct process *p, uint64_t uaddr, void *kbuf, int len);
+extern int vm_kwrite(struct process *p, uint64_t uaddr, const void *kbuf, int len);
+extern uint64_t timer_get_us(void);
+
+/* F5 fullscreen arbitration hooks in virtio_gpu_x64.c */
+extern int virtio_gpu_x64_nv_present_acquire(int pid, int fd, uint32_t handle,
+                                             uint32_t window, uint32_t w,
+                                             uint32_t h, uint64_t *seq_out,
+                                             volatile uint32_t **fb_out,
+                                             int *is_bga_out,
+                                             uint32_t *fb_w_out,
+                                             uint32_t *fb_h_out);
+extern void virtio_gpu_x64_nv_present_release(int pid, int fd, uint32_t handle);
+extern void virtio_gpu_x64_nv_present_flush_virtio(uint32_t w, uint32_t h);
+
+static void drm_zero(void *dst, uint64_t len) {
+  uint8_t *p = (uint8_t *)dst;
+  for (uint64_t i = 0; i < len; i++) p[i] = 0;
+}
+
+static void drm_copy(void *dst, const void *src, uint64_t len) {
+  uint8_t *d = (uint8_t *)dst;
+  const uint8_t *s = (const uint8_t *)src;
+  for (uint64_t i = 0; i < len; i++) d[i] = s[i];
+}
+
+static int copy_str_to_user(struct process *p, uint64_t uptr, uint64_t *ulen_io,
+                            const char *str) {
+  uint64_t slen = 0;
+  while (str[slen]) slen++;
+  uint64_t cap = *ulen_io;
+  *ulen_io = slen;
+  if (uptr && cap > 0) {
+    uint64_t n = slen < cap ? slen : cap;
+    if (n && vm_kwrite(p, uptr, str, (int)n) != 0)
+      return -EFAULT;
+    if (cap > n) {
+      char z = '\0';
+      if (vm_kwrite(p, uptr + n, &z, 1) != 0)
+        return -EFAULT;
+    }
+  }
+  return 0;
+}
+
+/* ---- Global GEM BO Pool -------------------------------------------------- */
+
+#define NV_DRM_BO_POOL_MAX  2048
+#define NV_DRM_CLIENT_MAX   32
+#define NV_DRM_GEM_MAX      1024
+#define NV_DRM_CHAN_MAX     16
+#define NV_DRM_NVIF_MAX     64
+
+struct nv_gem_bo {
+  uint32_t in_use;
+  int32_t  refs;
+  uint32_t domain;
+  uint32_t tile_mode;
+  uint32_t tile_flags;
+  uint64_t size;
+  uint64_t map_handle;     /* ((bo_idx + 1) << 32) for mmap offset dispatch */
+  uint64_t vram_phys;      /* domain VRAM */
+  uint64_t bar1_off;
+  uint64_t bar1_cpu_phys;
+  uint8_t  bar1_mapped;
+  struct nv_gart_bo gart;  /* domain GART */
+  uint32_t flink_name;
+};
+
+struct nv_nvif_obj {
+  uint32_t in_use;
+  uint64_t object;
+  uint64_t token;
+  uint32_t handle;
+  int32_t  oclass;
+  int32_t  chan_slot;
+};
+
+struct nv_drm_client {
+  uint32_t in_use;
+  int      kind; /* NV_DRM_FD_RENDER or NV_DRM_FD_CARD */
+  int      vm_initialized;
+  struct nv_vmm vmm;
+  struct nv_syncobj_table *syncobjs;
+  uint16_t gem_handles[NV_DRM_GEM_MAX]; /* index+1 into g_bos, 0=free */
+  struct nv_channel *chans[NV_DRM_CHAN_MAX];
+  struct nv_nvif_obj nvif[NV_DRM_NVIF_MAX];
+  uint64_t next_nvif_token;
+};
+
+struct nv_prime_priv {
+  uint32_t in_use;
+  uint32_t bo_idx;
+};
+
+#define NV_PRIME_MAX 256
+
+static struct nv_gem_bo g_bos[NV_DRM_BO_POOL_MAX];
+static struct nv_drm_client g_clients[NV_DRM_CLIENT_MAX];
+static struct nv_prime_priv g_primes[NV_PRIME_MAX];
+static spinlock_t g_drm_lock;
+static uint32_t g_next_flink = 1;
+
+static void bo_get_locked(uint32_t bo_idx) {
+  if (bo_idx > 0 && bo_idx < NV_DRM_BO_POOL_MAX && g_bos[bo_idx].in_use)
+    g_bos[bo_idx].refs++;
+}
+
+static void bo_put_unlocked(uint32_t bo_idx) {
+  if (bo_idx == 0 || bo_idx >= NV_DRM_BO_POOL_MAX) return;
+  struct nv_gem_bo copy;
+  int drop = 0;
+  uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+  if (g_bos[bo_idx].in_use && --g_bos[bo_idx].refs <= 0) {
+    copy = g_bos[bo_idx];
+    drm_zero(&g_bos[bo_idx], sizeof(g_bos[bo_idx]));
+    drop = 1;
+  }
+  spinlock_release_irqrestore(&g_drm_lock, fl);
+
+  if (drop) {
+    if (copy.bar1_mapped)
+      nv_bar1_free_unmap(copy.bar1_off, copy.size);
+    if (copy.vram_phys)
+      nv_vram_free(copy.vram_phys, copy.size);
+    if (copy.gart.npages)
+      nv_gart_free(&copy.gart);
+  }
+}
+
+static uint32_t client_lookup_bo(struct nv_drm_client *c, uint32_t handle) {
+  if (!c || handle == 0 || handle > NV_DRM_GEM_MAX)
+    return 0;
+  uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+  uint32_t idx = c->gem_handles[handle - 1];
+  if (idx && idx < NV_DRM_BO_POOL_MAX && g_bos[idx].in_use)
+    bo_get_locked(idx);
+  else
+    idx = 0;
+  spinlock_release_irqrestore(&g_drm_lock, fl);
+  return idx;
+}
+
+static int client_install_bo(struct nv_drm_client *c, uint32_t bo_idx,
+                             uint32_t *handle_out) {
+  uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+  for (uint32_t i = 0; i < NV_DRM_GEM_MAX; i++) {
+    if (c->gem_handles[i] == 0) {
+      c->gem_handles[i] = (uint16_t)bo_idx;
+      bo_get_locked(bo_idx);
+      *handle_out = i + 1;
+      spinlock_release_irqrestore(&g_drm_lock, fl);
+      return 0;
+    }
+  }
+  spinlock_release_irqrestore(&g_drm_lock, fl);
+  return -ENOSPC;
+}
+
+/* ---- Presence & File Lifecycle ------------------------------------------- */
+
+int nv_drm_present(void) {
+  const struct nv_hw_info *hw = nv_get_hw_info();
+  return (hw && hw->ready) ? 1 : 0;
+}
+
+int nv_drm_open_node(struct file *f, int kind, uint32_t open_flags) {
+  if (!f || !nv_drm_present())
+    return -ENODEV;
+  (void)nv_sync_init();
+  (void)nv_chan_init_subsystem();
+
+  uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+  int slot = -1;
+  for (int i = 0; i < NV_DRM_CLIENT_MAX; i++) {
+    if (!g_clients[i].in_use) {
+      drm_zero(&g_clients[i], sizeof(g_clients[i]));
+      g_clients[i].in_use = 1;
+      g_clients[i].kind = kind;
+      g_clients[i].next_nvif_token = 0x1000ULL;
+      slot = i;
+      break;
+    }
+  }
+  spinlock_release_irqrestore(&g_drm_lock, fl);
+  if (slot < 0)
+    return -ENOSPC;
+
+  struct nv_drm_client *c = &g_clients[slot];
+  c->syncobjs = nv_syncobj_table_create();
+  if (!c->syncobjs) {
+    fl = spinlock_acquire_irqsave(&g_drm_lock);
+    drm_zero(c, sizeof(*c));
+    spinlock_release_irqrestore(&g_drm_lock, fl);
+    return -ENOMEM;
+  }
+
+  f->type = FILE_TYPE_DRM;
+  f->open_flags = open_flags;
+  f->drm.kind = kind;
+  f->drm.priv = c;
+  return 0;
+}
+
+void nv_drm_file_release(struct file *f) {
+  if (!f || f->type != FILE_TYPE_DRM || !f->drm.priv)
+    return;
+  int kind = f->drm.kind;
+  void *priv = f->drm.priv;
+  f->drm.priv = 0;
+  f->drm.kind = NV_DRM_FD_NONE;
+
+  if (kind == NV_DRM_FD_SYNCOBJ || kind == NV_DRM_FD_SYNCFILE) {
+    nv_sync_fd_release(kind, priv);
+    return;
+  }
+
+  if (kind == NV_DRM_FD_PRIME) {
+    struct nv_prime_priv *pp = (struct nv_prime_priv *)priv;
+    uint32_t bo_idx = pp->bo_idx;
+    uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+    drm_zero(pp, sizeof(*pp));
+    spinlock_release_irqrestore(&g_drm_lock, fl);
+    if (bo_idx) bo_put_unlocked(bo_idx);
+    return;
+  }
+
+  struct nv_drm_client *c = (struct nv_drm_client *)priv;
+  for (int i = 0; i < NV_DRM_CHAN_MAX; i++) {
+    if (c->chans[i]) {
+      nv_chan_destroy(c->chans[i]);
+      c->chans[i] = 0;
+    }
+  }
+  for (uint32_t i = 0; i < NV_DRM_GEM_MAX; i++) {
+    if (c->gem_handles[i]) {
+      uint32_t bo_idx = c->gem_handles[i];
+      c->gem_handles[i] = 0;
+      bo_put_unlocked(bo_idx);
+    }
+  }
+  if (c->vm_initialized) {
+    nv_mmu_destroy_vmm(&c->vmm);
+    c->vm_initialized = 0;
+  }
+  if (c->syncobjs) {
+    nv_syncobj_table_destroy(c->syncobjs);
+    c->syncobjs = 0;
+  }
+
+  uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+  drm_zero(c, sizeof(*c));
+  spinlock_release_irqrestore(&g_drm_lock, fl);
+}
+
+int64_t nv_drm_file_size(struct file *f) {
+  if (!f || f->type != FILE_TYPE_DRM || f->drm.kind != NV_DRM_FD_PRIME || !f->drm.priv)
+    return 0;
+  struct nv_prime_priv *pp = (struct nv_prime_priv *)f->drm.priv;
+  uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+  uint64_t sz = (pp->bo_idx && pp->bo_idx < NV_DRM_BO_POOL_MAX && g_bos[pp->bo_idx].in_use)
+                    ? g_bos[pp->bo_idx].size : 0;
+  spinlock_release_irqrestore(&g_drm_lock, fl);
+  return (int64_t)sz;
+}
+
+void nv_drm_poll_probe(struct file *f, int *r, int *w, int *e) {
+  if (!f || f->type != FILE_TYPE_DRM || !f->drm.priv) {
+    if (r) *r = 0;
+    if (w) *w = 0;
+    if (e) *e = 0;
+    return;
+  }
+  if (f->drm.kind == NV_DRM_FD_SYNCOBJ || f->drm.kind == NV_DRM_FD_SYNCFILE) {
+    nv_sync_fd_poll(f->drm.kind, f->drm.priv, r, w, e);
+    return;
+  }
+  if (r) *r = 1;
+  if (w) *w = 0;
+  if (e) *e = 0;
+}
+
+const void *nv_drm_poll_key(struct file *f) {
+  if (!f || f->type != FILE_TYPE_DRM) return 0;
+  if (f->drm.kind == NV_DRM_FD_SYNCOBJ || f->drm.kind == NV_DRM_FD_SYNCFILE)
+    return nv_sync_poll_key();
+  return 0;
+}
+
+/* ---- Core Nouveau / DRM IOCTL Handlers ----------------------------------- */
+
+static int ensure_client_vmm(struct nv_drm_client *c) {
+  if (c->vm_initialized)
+    return 0;
+  if (nv_mmu_create_vmm(&c->vmm, 0, 1, 0, 0) != 0)
+    return -ENOMEM;
+  (void)nv_sync_map_into_vmm(&c->vmm);
+  c->vm_initialized = 1;
+  return 0;
+}
+
+static int handle_drm_version(struct process *p, uint64_t arg) {
+  struct nv_drm_version v;
+  if (vm_user_read(p, arg, &v, sizeof(v)) != 0)
+    return -EFAULT;
+  v.version_major = 1;
+  v.version_minor = 4;
+  v.version_patchlevel = 3;
+  int rc;
+  if ((rc = copy_str_to_user(p, v.name, &v.name_len, "nouveau")) != 0 ||
+      (rc = copy_str_to_user(p, v.date, &v.date_len, "20120801")) != 0 ||
+      (rc = copy_str_to_user(p, v.desc, &v.desc_len, "nVidia Ada AD102")) != 0)
+    return rc;
+  return vm_kwrite(p, arg, &v, sizeof(v)) == 0 ? 0 : -EFAULT;
+}
+
+static int handle_drm_get_cap(struct process *p, uint64_t arg) {
+  struct nv_drm_get_cap gc;
+  if (vm_user_read(p, arg, &gc, sizeof(gc)) != 0)
+    return -EFAULT;
+  switch (gc.capability) {
+  case NV_DRM_CAP_PRIME:               gc.value = NV_DRM_PRIME_CAP_IMPORT | NV_DRM_PRIME_CAP_EXPORT; break;
+  case NV_DRM_CAP_TIMESTAMP_MONOTONIC: gc.value = 1; break;
+  case NV_DRM_CAP_SYNCOBJ:             gc.value = 1; break;
+  case NV_DRM_CAP_SYNCOBJ_TIMELINE:    gc.value = 1; break;
+  case NV_DRM_CAP_DUMB_BUFFER:         gc.value = 0; break;
+  case NV_DRM_CAP_ADDFB2_MODIFIERS:    gc.value = 0; break;
+  case NV_DRM_CAP_CRTC_IN_VBLANK_EVENT:gc.value = 0; break;
+  default:                             return -EINVAL;
+  }
+  return vm_kwrite(p, arg, &gc, sizeof(gc)) == 0 ? 0 : -EFAULT;
+}
+
+static int handle_nouveau_getparam(struct process *p, uint64_t arg) {
+  struct nv_drm_nouveau_getparam gp;
+  if (vm_user_read(p, arg, &gp, sizeof(gp)) != 0)
+    return -EFAULT;
+  const struct nv_hw_info *hw = nv_get_hw_info();
+  if (!hw || !hw->ready) return -ENODEV;
+
+  switch (gp.param) {
+  case NV_NOUVEAU_GETPARAM_PCI_VENDOR:    gp.value = hw->vendor_id ? hw->vendor_id : 0x10deULL; break;
+  case NV_NOUVEAU_GETPARAM_PCI_DEVICE:    gp.value = hw->device_id ? hw->device_id : 0x26b1ULL; break;
+  case NV_NOUVEAU_GETPARAM_BUS_TYPE:      gp.value = 2ULL; break; /* NV_PCIE */
+  case NV_NOUVEAU_GETPARAM_FB_SIZE:       gp.value = nv_vram_total_bytes() ? nv_vram_total_bytes() : hw->vram_total; break;
+  case NV_NOUVEAU_GETPARAM_AGP_SIZE:      gp.value = 0ULL; break;
+  case NV_NOUVEAU_GETPARAM_CHIPSET_ID:    gp.value = hw->chipset ? hw->chipset : 0x192ULL; break;
+  case NV_NOUVEAU_GETPARAM_VM_VRAM_BASE:  gp.value = 0ULL; break;
+  case NV_NOUVEAU_GETPARAM_GRAPH_UNITS: {
+    uint64_t gpc = hw->gpc_count ? hw->gpc_count : 12ULL;
+    uint64_t tpc = hw->tpc_count ? hw->tpc_count : 71ULL;
+    gp.value = (tpc << 8) | (gpc & 0xFFULL);
+    break;
+  }
+  case NV_NOUVEAU_GETPARAM_PTIMER_TIME:   gp.value = nv_ptimer_read(); break;
+  case NV_NOUVEAU_GETPARAM_HAS_BO_USAGE:  gp.value = 1ULL; break;
+  case NV_NOUVEAU_GETPARAM_HAS_PAGEFLIP:  gp.value = 1ULL; break;
+  case NV_NOUVEAU_GETPARAM_EXEC_PUSH_MAX: gp.value = 512ULL; break;
+  case NV_NOUVEAU_GETPARAM_VRAM_BAR_SIZE: gp.value = hw->bar1_size ? hw->bar1_size : (256ULL << 20); break;
+  case NV_NOUVEAU_GETPARAM_VRAM_USED: {
+    uint64_t u = nv_vram_used_bytes();
+    gp.value = u ? u : 0x10000ULL; /* NVK asserts VRAM_USED > 0 */
+    break;
+  }
+  case NV_NOUVEAU_GETPARAM_HAS_VMA_TILEMODE: gp.value = 1ULL; break;
+  default: return -EINVAL;
+  }
+  return vm_kwrite(p, arg, &gp, sizeof(gp)) == 0 ? 0 : -EFAULT;
+}
+
+static void fill_gem_info(uint32_t handle, const struct nv_gem_bo *bo,
+                          struct nv_drm_nouveau_gem_info *info) {
+  info->handle = handle;
+  info->domain = bo->domain;
+  info->size = bo->size;
+  info->offset = 0;
+  info->map_handle = bo->map_handle;
+  info->tile_mode = bo->tile_mode;
+  info->tile_flags = bo->tile_flags;
+}
+
+static int handle_gem_new(struct process *p, struct nv_drm_client *c, uint64_t arg) {
+  struct nv_drm_nouveau_gem_new req;
+  if (vm_user_read(p, arg, &req, sizeof(req)) != 0)
+    return -EFAULT;
+  if (req.info.size == 0)
+    return -EINVAL;
+
+  uint32_t domain = req.info.domain;
+  if (!(domain & (NV_NOUVEAU_GEM_DOMAIN_VRAM | NV_NOUVEAU_GEM_DOMAIN_GART)))
+    domain |= NV_NOUVEAU_GEM_DOMAIN_GART;
+
+  uint64_t align = req.align ? req.align : NV_PAGE_4K;
+  if (align < NV_PAGE_4K) align = NV_PAGE_4K;
+  if ((domain & NV_NOUVEAU_GEM_DOMAIN_VRAM) && align < NV_PAGE_64K && req.info.size >= NV_PAGE_64K)
+    align = NV_PAGE_64K;
+  uint64_t size = (req.info.size + align - 1ULL) & ~(align - 1ULL);
+
+  uint32_t bo_idx = 0;
+  uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+  for (uint32_t i = 1; i < NV_DRM_BO_POOL_MAX; i++) {
+    if (!g_bos[i].in_use) {
+      drm_zero(&g_bos[i], sizeof(g_bos[i]));
+      g_bos[i].in_use = 1;
+      g_bos[i].refs = 1;
+      bo_idx = i;
+      break;
+    }
+  }
+  spinlock_release_irqrestore(&g_drm_lock, fl);
+  if (!bo_idx) return -ENOMEM;
+
+  struct nv_gem_bo *bo = &g_bos[bo_idx];
+  bo->domain = domain;
+  bo->size = size;
+  bo->tile_mode = req.info.tile_mode;
+  bo->tile_flags = req.info.tile_flags;
+  bo->map_handle = ((uint64_t)bo_idx) << 32;
+
+  int rc = 0;
+  if (domain & NV_NOUVEAU_GEM_DOMAIN_VRAM) {
+    rc = nv_vram_alloc(size, align, &bo->vram_phys);
+    if (rc != 0 && (domain & NV_NOUVEAU_GEM_DOMAIN_GART)) {
+      bo->domain = (domain & ~NV_NOUVEAU_GEM_DOMAIN_VRAM) | NV_NOUVEAU_GEM_DOMAIN_GART;
+      rc = nv_gart_alloc(size, 0, &bo->gart);
+    }
+  } else {
+    int contig = (size <= NV_PAGE_64K && !(req.info.tile_flags & NV_NOUVEAU_GEM_TILE_NONCONTIG));
+    rc = nv_gart_alloc(size, contig, &bo->gart);
+  }
+  if (rc != 0) {
+    bo_put_unlocked(bo_idx);
+    return rc;
+  }
+
+  uint32_t handle = 0;
+  rc = client_install_bo(c, bo_idx, &handle);
+  bo_put_unlocked(bo_idx); /* client handle now holds the ref */
+  if (rc != 0) return rc;
+
+  fill_gem_info(handle, bo, &req.info);
+  return vm_kwrite(p, arg, &req, sizeof(req)) == 0 ? 0 : -EFAULT;
+}
+
+static int handle_gem_info(struct process *p, struct nv_drm_client *c, uint64_t arg) {
+  struct nv_drm_nouveau_gem_info info;
+  if (vm_user_read(p, arg, &info, sizeof(info)) != 0)
+    return -EFAULT;
+  uint32_t bo_idx = client_lookup_bo(c, info.handle);
+  if (!bo_idx) return -ENOENT;
+  fill_gem_info(info.handle, &g_bos[bo_idx], &info);
+  bo_put_unlocked(bo_idx);
+  return vm_kwrite(p, arg, &info, sizeof(info)) == 0 ? 0 : -EFAULT;
+}
+
+static int handle_gem_close(struct process *p, struct nv_drm_client *c, uint64_t arg) {
+  struct nv_drm_gem_close gc;
+  if (vm_user_read(p, arg, &gc, sizeof(gc)) != 0)
+    return -EFAULT;
+  if (gc.handle == 0 || gc.handle > NV_DRM_GEM_MAX)
+    return -EINVAL;
+  uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+  uint32_t bo_idx = c->gem_handles[gc.handle - 1];
+  c->gem_handles[gc.handle - 1] = 0;
+  spinlock_release_irqrestore(&g_drm_lock, fl);
+  if (!bo_idx) return -ENOENT;
+  bo_put_unlocked(bo_idx);
+  return 0;
+}
+
+static int handle_vm_init(struct process *p, struct nv_drm_client *c, uint64_t arg) {
+  struct nv_drm_nouveau_vm_init vi;
+  if (vm_user_read(p, arg, &vi, sizeof(vi)) != 0)
+    return -EFAULT;
+  int rc = ensure_client_vmm(c);
+  if (rc != 0) return rc;
+  c->vmm.kernel_managed_addr = vi.kernel_managed_addr;
+  c->vmm.kernel_managed_size = vi.kernel_managed_size;
+  return 0;
+}
+
+/* Helper to copy wait/signal sync arrays and optionally wait before side effects. */
+#define MAX_IOCTL_SYNCS 64
+#define MAX_VM_BIND_OPS 128
+
+static int wait_sync_array(struct process *p, struct nv_drm_client *c,
+                           uint64_t ptr, uint32_t count) {
+  if (count == 0) return 0;
+  if (count > MAX_IOCTL_SYNCS) return -EINVAL;
+  struct nv_drm_nouveau_sync syncs[MAX_IOCTL_SYNCS];
+  if (vm_user_read(p, ptr, syncs, (int)(count * sizeof(syncs[0]))) != 0)
+    return -EFAULT;
+
+  for (uint32_t i = 0; i < count; i++) {
+    uint32_t h = syncs[i].handle;
+    uint64_t pt = ((syncs[i].flags & NV_DRM_NOUVEAU_SYNC_TYPE_MASK) ==
+                   NV_DRM_NOUVEAU_SYNC_TIMELINE_SYNCOBJ)
+                      ? syncs[i].timeline_value : 0ULL;
+    /* Wait forever until satisfied (returns NV_DRM_PARKED if pending). */
+    int rc = nv_sync_ioctl_wait(p, c->syncobjs, &h, &pt, 1,
+                                (int64_t)0x7FFFFFFFFFFFFFFFLL,
+                                NV_DRM_SYNCOBJ_WAIT_FOR_SUBMIT,
+                                pt != 0, 0);
+    if (rc != 0) return rc;
+  }
+  return 0;
+}
+
+static int signal_sync_array(struct process *p, struct nv_drm_client *c,
+                             uint64_t ptr, uint32_t count,
+                             int use_hw_sem, uint32_t sem_slot, uint64_t sem_val) {
+  if (count == 0) return 0;
+  if (count > MAX_IOCTL_SYNCS) return -EINVAL;
+  struct nv_drm_nouveau_sync syncs[MAX_IOCTL_SYNCS];
+  if (vm_user_read(p, ptr, syncs, (int)(count * sizeof(syncs[0]))) != 0)
+    return -EFAULT;
+
+  for (uint32_t i = 0; i < count; i++) {
+    uint32_t h = syncs[i].handle;
+    uint64_t pt = ((syncs[i].flags & NV_DRM_NOUVEAU_SYNC_TYPE_MASK) ==
+                   NV_DRM_NOUVEAU_SYNC_TIMELINE_SYNCOBJ)
+                      ? syncs[i].timeline_value : 0ULL;
+    int rc;
+    if (use_hw_sem)
+      rc = nv_sync_attach_fence(c->syncobjs, h, pt, sem_slot, sem_val);
+    else
+      rc = nv_sync_ioctl_signal(c->syncobjs, &h, &pt, 1);
+    if (rc != 0) return rc;
+  }
+  return 0;
+}
+
+static uint32_t pick_mmu_page_size(uint64_t addr, uint64_t bo_off, uint64_t range,
+                                   const struct nv_gem_bo *bo) {
+  if ((addr & (NV_PAGE_2M - 1ULL)) == 0 && (range & (NV_PAGE_2M - 1ULL)) == 0 &&
+      (bo_off & (NV_PAGE_2M - 1ULL)) == 0 &&
+      ((bo->vram_phys && (bo->vram_phys & (NV_PAGE_2M - 1ULL)) == 0) ||
+       (bo->gart.contig && (bo->gart.contig_phys & (NV_PAGE_2M - 1ULL)) == 0)))
+    return (uint32_t)NV_PAGE_2M;
+
+  if ((addr & (NV_PAGE_64K - 1ULL)) == 0 && (range & (NV_PAGE_64K - 1ULL)) == 0 &&
+      (bo_off & (NV_PAGE_64K - 1ULL)) == 0 &&
+      ((bo->vram_phys && (bo->vram_phys & (NV_PAGE_64K - 1ULL)) == 0) ||
+       (bo->gart.contig && (bo->gart.contig_phys & (NV_PAGE_64K - 1ULL)) == 0)))
+    return (uint32_t)NV_PAGE_64K;
+
+  return (uint32_t)NV_PAGE_4K;
+}
+
+static int handle_vm_bind(struct process *p, struct nv_drm_client *c, uint64_t arg) {
+  struct nv_drm_nouveau_vm_bind vb;
+  if (vm_user_read(p, arg, &vb, sizeof(vb)) != 0)
+    return -EFAULT;
+  if (!c->vm_initialized) {
+    int rc = ensure_client_vmm(c);
+    if (rc != 0) return rc;
+  }
+
+  /* Wait on input fences before mutating GPU page tables (safe for l_park restart). */
+  int rc = wait_sync_array(p, c, vb.wait_ptr, vb.wait_count);
+  if (rc != 0) return rc;
+
+  uint32_t done = 0;
+  int touched = 0;
+  while (done < vb.op_count) {
+    uint32_t batch = vb.op_count - done;
+    if (batch > MAX_VM_BIND_OPS) batch = MAX_VM_BIND_OPS;
+    struct nv_drm_nouveau_vm_bind_op ops[MAX_VM_BIND_OPS];
+    if (vm_user_read(p, vb.op_ptr + (uint64_t)done * sizeof(ops[0]),
+                     ops, (int)(batch * sizeof(ops[0]))) != 0)
+      return -EFAULT;
+
+    for (uint32_t i = 0; i < batch; i++) {
+      const struct nv_drm_nouveau_vm_bind_op *op = &ops[i];
+      if ((op->addr & 0xFFFULL) || (op->range & 0xFFFULL) || op->range == 0)
+        return -EINVAL;
+      if (op->op == NV_DRM_NOUVEAU_VM_BIND_OP_UNMAP) {
+        rc = nv_mmu_unmap_range(&c->vmm, op->addr, op->range);
+        if (rc != 0) return rc;
+        touched = 1;
+      } else if (op->op == NV_DRM_NOUVEAU_VM_BIND_OP_MAP) {
+        if ((op->flags & NV_DRM_NOUVEAU_VM_BIND_SPARSE) || op->handle == 0) {
+          rc = nv_mmu_map_sparse(&c->vmm, op->addr, op->range);
+          if (rc != 0) return rc;
+          touched = 1;
+          continue;
+        }
+        uint32_t bo_idx = client_lookup_bo(c, op->handle);
+        if (!bo_idx) return -ENOENT;
+        struct nv_gem_bo *bo = &g_bos[bo_idx];
+        if (op->bo_offset > bo->size || op->range > bo->size - op->bo_offset) {
+          bo_put_unlocked(bo_idx);
+          return -EINVAL;
+        }
+        uint32_t pg = pick_mmu_page_size(op->addr, op->bo_offset, op->range, bo);
+        uint8_t kind = (uint8_t)(op->flags & 0xFFu);
+        if (bo->vram_phys) {
+          rc = nv_mmu_map_range(&c->vmm, op->addr, op->range, pg,
+                                NV_MEM_TARGET_VRAM, bo->vram_phys + op->bo_offset,
+                                0, 0, kind, 0, 0);
+        } else {
+          rc = nv_mmu_map_range(&c->vmm, op->addr, op->range, pg,
+                                NV_MEM_TARGET_SYSMEM, 0, &bo->gart, op->bo_offset,
+                                kind, 0, 0);
+        }
+        bo_put_unlocked(bo_idx);
+        if (rc != 0) return rc;
+        touched = 1;
+      } else {
+        return -EINVAL;
+      }
+    }
+    done += batch;
+  }
+
+  if (touched)
+    nv_mmu_flush_tlb(&c->vmm);
+
+  return signal_sync_array(p, c, vb.sig_ptr, vb.sig_count, 0, 0, 0);
+}
+
+static int handle_channel_alloc(struct process *p, struct nv_drm_client *c,
+                                uint64_t arg) {
+  struct nv_drm_nouveau_channel_alloc req;
+  if (vm_user_read(p, arg, &req, sizeof(req)) != 0)
+    return -EFAULT;
+  if (ensure_client_vmm(c) != 0)
+    return -ENOMEM;
+
+  int cslot = -1;
+  for (int i = 0; i < NV_DRM_CHAN_MAX; i++) {
+    if (!c->chans[i]) { cslot = i; break; }
+  }
+  if (cslot < 0) return -ENOSPC;
+
+  /* Pick GR engine unless CE explicitly requested. */
+  uint32_t eng_hint = 1; /* NV2080_ENGINE_TYPE_GRAPHICS */
+  if (req.tt_ctxdma_handle == NV_NOUVEAU_FIFO_ENGINE_CE)
+    eng_hint = 0x15; /* NV2080_ENGINE_TYPE_COPY0 */
+
+  struct nv_channel *ch = 0;
+  int rc = nv_chan_create(&c->vmm, eng_hint, &ch);
+  if (rc != 0) return rc;
+
+  c->chans[cslot] = ch;
+  req.channel = cslot + 1;
+  req.pushbuf_domains = NV_NOUVEAU_GEM_DOMAIN_VRAM | NV_NOUVEAU_GEM_DOMAIN_GART;
+  const struct nv_hw_info *hw = nv_get_hw_info();
+  req.nr_subchan = 0;
+  req.subchan[0].handle = 0x9001u;
+  req.subchan[0].grclass = (hw && hw->gr_class) ? hw->gr_class : 0xC997u;
+  req.subchan[1].handle = 0x9002u;
+  req.subchan[1].grclass = (hw && hw->ce_class) ? hw->ce_class : 0xC7B5u;
+  req.nr_subchan = 2;
+
+  return vm_kwrite(p, arg, &req, sizeof(req)) == 0 ? 0 : -EFAULT;
+}
+
+static int handle_channel_free(struct process *p, struct nv_drm_client *c,
+                               uint64_t arg) {
+  struct nv_drm_nouveau_channel_free req;
+  if (vm_user_read(p, arg, &req, sizeof(req)) != 0)
+    return -EFAULT;
+  if (req.channel <= 0 || req.channel > NV_DRM_CHAN_MAX)
+    return -EINVAL;
+  struct nv_channel *ch = c->chans[req.channel - 1];
+  if (!ch) return -ENOENT;
+  c->chans[req.channel - 1] = 0;
+  nv_chan_destroy(ch);
+  return 0;
+}
+
+static int handle_grobj_alloc(struct process *p, struct nv_drm_client *c,
+                              uint64_t arg) {
+  struct nv_drm_nouveau_grobj_alloc req;
+  if (vm_user_read(p, arg, &req, sizeof(req)) != 0)
+    return -EFAULT;
+  if (req.channel <= 0 || req.channel > NV_DRM_CHAN_MAX || !c->chans[req.channel - 1])
+    return -ENOENT;
+  return nv_chan_alloc_engine_obj(c->chans[req.channel - 1], req.handle, req.grclass);
+}
+
+#define MAX_EXEC_PUSHES 512
+
+static int handle_exec(struct process *p, struct nv_drm_client *c, uint64_t arg) {
+  struct nv_drm_nouveau_exec ex;
+  if (vm_user_read(p, arg, &ex, sizeof(ex)) != 0)
+    return -EFAULT;
+  if (ex.channel == 0 || ex.channel > NV_DRM_CHAN_MAX || !c->chans[ex.channel - 1])
+    return -ENOENT;
+  if (ex.push_count > MAX_EXEC_PUSHES || ex.wait_count > MAX_IOCTL_SYNCS ||
+      ex.sig_count > MAX_IOCTL_SYNCS)
+    return -EINVAL;
+
+  struct nv_channel *ch = c->chans[ex.channel - 1];
+
+  /* Resolve wait dependencies: use HW SEM_ACQ when 1 HW sem is pending;
+   * fall back to sync wait before submission for multi/SW dependencies. */
+  uint64_t hw_wait_va = 0, hw_wait_val = 0;
+  if (ex.wait_count > 0) {
+    struct nv_drm_nouveau_sync waits[MAX_IOCTL_SYNCS];
+    if (vm_user_read(p, ex.wait_ptr, waits,
+                     (int)(ex.wait_count * sizeof(waits[0]))) != 0)
+      return -EFAULT;
+    if (ex.wait_count == 1) {
+      uint64_t pt = ((waits[0].flags & NV_DRM_NOUVEAU_SYNC_TYPE_MASK) ==
+                     NV_DRM_NOUVEAU_SYNC_TIMELINE_SYNCOBJ)
+                        ? waits[0].timeline_value : 0ULL;
+      int already = 0;
+      if (nv_sync_get_wait_sem(c->syncobjs, waits[0].handle, pt,
+                               &hw_wait_va, &hw_wait_val, &already) == 0 &&
+          (already || hw_wait_va != 0)) {
+        if (already) { hw_wait_va = 0; hw_wait_val = 0; }
+      } else {
+        int wr = wait_sync_array(p, c, ex.wait_ptr, ex.wait_count);
+        if (wr != 0) return wr;
+      }
+    } else {
+      int wr = wait_sync_array(p, c, ex.wait_ptr, ex.wait_count);
+      if (wr != 0) return wr;
+    }
+  }
+
+  /* Copy up to 512 pushes (8 KiB) via a single 2-page contiguous temp buffer
+   * so kernel stack stays well within 4 KiB. */
+  uint64_t *pvas = 0;
+  uint32_t *plens = 0;
+  uint64_t tmp_pa = 0;
+  if (ex.push_count > 0) {
+    tmp_pa = frame_alloc_contig(2);
+    if (!tmp_pa) return -ENOMEM;
+    uint8_t *tmp_va = (uint8_t *)phys_to_virt(tmp_pa);
+    pvas = (uint64_t *)tmp_va; /* 512 * 8 = 4096 B */
+    plens = (uint32_t *)(tmp_va + 4096); /* 512 * 4 = 2048 B */
+    struct nv_drm_nouveau_exec_push batch[64];
+    uint32_t off = 0;
+    while (off < ex.push_count) {
+      uint32_t n = ex.push_count - off;
+      if (n > 64u) n = 64u;
+      if (vm_user_read(p, ex.push_ptr + (uint64_t)off * sizeof(batch[0]),
+                       batch, (int)(n * sizeof(batch[0]))) != 0) {
+        frame_free(tmp_pa);
+        frame_free(tmp_pa + 4096ULL);
+        return -EFAULT;
+      }
+      for (uint32_t i = 0; i < n; i++) {
+        pvas[off + i] = batch[i].va;
+        plens[off + i] = batch[i].va_len;
+      }
+      off += n;
+    }
+  }
+
+  uint32_t sig_slot = 0;
+  uint64_t sig_va = 0;
+  if (ex.sig_count > 0) {
+    int sr = nv_sync_alloc_sem_slot(&sig_va, &sig_slot);
+    if (sr != 0) {
+      if (tmp_pa) { frame_free(tmp_pa); frame_free(tmp_pa + 4096ULL); }
+      return sr;
+    }
+  }
+
+  int rc = nv_chan_submit(ch, pvas, plens, ex.push_count,
+                          hw_wait_va, hw_wait_val,
+                          sig_va, 1ULL, ex.sig_count > 0 ? 1 : 0, 0);
+  if (tmp_pa) {
+    frame_free(tmp_pa);
+    frame_free(tmp_pa + 4096ULL);
+  }
+  if (rc != 0) {
+    if (sig_slot) nv_sync_free_sem_slot(sig_slot);
+    return rc;
+  }
+
+  if (ex.sig_count > 0) {
+    rc = signal_sync_array(p, c, ex.sig_ptr, ex.sig_count, 1, sig_slot, 1ULL);
+    if (rc != 0) {
+      nv_sync_free_sem_slot(sig_slot);
+      return rc;
+    }
+  }
+  return 0;
+}
+
+static int handle_nvif(struct process *p, struct nv_drm_client *c,
+                       uint32_t sz, uint64_t arg) {
+  if (sz < sizeof(struct nv_nvif_ioctl_v0) || sz > 4096u)
+    return -EINVAL;
+  uint8_t buf[512];
+  if (sz > sizeof(buf)) return -EINVAL;
+  if (vm_user_read(p, arg, buf, (int)sz) != 0)
+    return -EFAULT;
+
+  struct nv_nvif_ioctl_v0 *hdr = (struct nv_nvif_ioctl_v0 *)buf;
+  uint32_t off = (uint32_t)sizeof(*hdr);
+  const struct nv_hw_info *hw = nv_get_hw_info();
+
+  if (hdr->type == NVIF_IOCTL_V0_NEW) {
+    if (sz < off + sizeof(struct nv_nvif_ioctl_new_v0)) return -EINVAL;
+    struct nv_nvif_ioctl_new_v0 *nw = (struct nv_nvif_ioctl_new_v0 *)(buf + off);
+    int free_i = -1;
+    for (int i = 0; i < NV_DRM_NVIF_MAX; i++) {
+      if (!c->nvif[i].in_use) { free_i = i; break; }
+    }
+    if (free_i < 0) return -ENOSPC;
+    c->nvif[free_i].in_use = 1;
+    c->nvif[free_i].object = nw->object;
+    c->nvif[free_i].token = c->next_nvif_token++;
+    c->nvif[free_i].handle = nw->handle;
+    c->nvif[free_i].oclass = nw->oclass;
+    nw->token = c->nvif[free_i].token;
+  } else if (hdr->type == NVIF_IOCTL_V0_DEL) {
+    for (int i = 0; i < NV_DRM_NVIF_MAX; i++) {
+      if (c->nvif[i].in_use && c->nvif[i].object == hdr->object) {
+        drm_zero(&c->nvif[i], sizeof(c->nvif[i]));
+        break;
+      }
+    }
+  } else if (hdr->type == NVIF_IOCTL_V0_SCLASS) {
+    if (sz < off + sizeof(struct nv_nvif_ioctl_sclass_v0)) return -EINVAL;
+    struct nv_nvif_ioctl_sclass_v0 *sc = (struct nv_nvif_ioctl_sclass_v0 *)(buf + off);
+    int32_t cls[5] = {
+      (int32_t)(hw && hw->ce_class ? hw->ce_class : 0xC7B5u),
+      (int32_t)0xA140u, /* KEPLER_INLINE_TO_MEMORY_B */
+      (int32_t)0x902Du, /* FERMI_TWOD_A */
+      (int32_t)(hw && hw->gr_class ? hw->gr_class : 0xC997u),
+      (int32_t)(hw && hw->comp_class ? hw->comp_class : 0xC9C0u),
+    };
+    uint32_t max_entries = (sz - off - (uint32_t)sizeof(*sc)) /
+                           (uint32_t)sizeof(struct nv_nvif_ioctl_sclass_oclass_v0);
+    if (sc->count == 0 || max_entries == 0) {
+      sc->count = 5;
+    } else {
+      uint32_t n = max_entries < 5 ? max_entries : 5;
+      struct nv_nvif_ioctl_sclass_oclass_v0 *arr =
+          (struct nv_nvif_ioctl_sclass_oclass_v0 *)(buf + off + sizeof(*sc));
+      for (uint32_t i = 0; i < n; i++) {
+        arr[i].oclass = cls[i];
+        arr[i].minver = 0;
+        arr[i].maxver = 0;
+      }
+      sc->count = (uint8_t)n;
+    }
+  } else if (hdr->type == NVIF_IOCTL_V0_MTHD) {
+    if (sz < off + sizeof(struct nv_nvif_ioctl_mthd_v0)) return -EINVAL;
+    struct nv_nvif_ioctl_mthd_v0 *mt = (struct nv_nvif_ioctl_mthd_v0 *)(buf + off);
+    uint32_t moff = off + (uint32_t)sizeof(*mt);
+    if (mt->method == NV_NVIF_DEVICE_V0_INFO &&
+        sz >= moff + sizeof(struct nv_nvif_device_info_v0)) {
+      struct nv_nvif_device_info_v0 *di = (struct nv_nvif_device_info_v0 *)(buf + moff);
+      drm_zero(di, sizeof(*di));
+      di->version = 0;
+      di->platform = NV_NVIF_DEVICE_INFO_PCIE;
+      di->chipset = (uint16_t)(hw && hw->chipset ? hw->chipset : 0x192u);
+      di->revision = hw ? hw->revision : 0xA1u;
+      di->family = NV_NVIF_DEVICE_INFO_ADA;
+      di->ram_size = nv_vram_total_bytes();
+      di->ram_user = nv_vram_total_bytes();
+      drm_copy(di->chip, "AD102", 6);
+      drm_copy(di->name, hw && hw->gpu_name[0] ? hw->gpu_name : "RTX 6000 Ada", 13);
+    } else if (mt->method == NV_NVIF_DEVICE_V0_TIME &&
+               sz >= moff + sizeof(struct nv_nvif_device_time_v0)) {
+      struct nv_nvif_device_time_v0 *dt = (struct nv_nvif_device_time_v0 *)(buf + moff);
+      dt->time = nv_ptimer_read();
+    }
+  } else {
+    return -EINVAL;
+  }
+
+  return vm_kwrite(p, arg, buf, (int)sz) == 0 ? 0 : -EFAULT;
+}
+
+static int handle_hobbyos_present(struct process *p, struct nv_drm_client *c,
+                                  int fd, uint64_t arg) {
+  struct drm_hobbyos_present req;
+  if (vm_user_read(p, arg, &req, sizeof(req)) != 0)
+    return -EFAULT;
+
+  int pid = process_group(p)->pid;
+  if (req.handle == 0) {
+    virtio_gpu_x64_nv_present_release(pid, fd, 0);
+    return 0;
+  }
+
+  if (req.width == 0 || req.height == 0 || (req.stride & 3u) != 0 ||
+      req.stride < req.width * 4u)
+    return -EINVAL;
+
+  int swap_rb = 0;
+  if (req.format == NV_DRM_HOBBYOS_PRESENT_FMT_B8G8R8A8 ||
+      req.format == NV_DRM_HOBBYOS_PRESENT_FMT_B8G8R8X8) {
+    swap_rb = 0;
+  } else if (req.format == NV_DRM_HOBBYOS_PRESENT_FMT_R8G8B8A8 ||
+             req.format == NV_DRM_HOBBYOS_PRESENT_FMT_R8G8B8X8) {
+    swap_rb = 1;
+  } else {
+    return -EINVAL;
+  }
+
+  uint32_t bo_idx = client_lookup_bo(c, req.handle);
+  if (!bo_idx) return -ENOENT;
+  struct nv_gem_bo *bo = &g_bos[bo_idx];
+  uint64_t needed = req.offset + (uint64_t)req.height * (uint64_t)req.stride;
+  if (req.offset > bo->size || needed > bo->size || bo->gart.npages == 0) {
+    bo_put_unlocked(bo_idx);
+    return -EINVAL;
+  }
+
+  uint64_t t0 = timer_get_us();
+  uint64_t seq = 0;
+  volatile uint32_t *fb_dst = 0;
+  int is_bga = 0;
+  uint32_t fb_w = 0, fb_h = 0;
+
+  int rc = virtio_gpu_x64_nv_present_acquire(pid, fd, req.handle, req.window,
+                                             req.width, req.height, &seq,
+                                             &fb_dst, &is_bga, &fb_w, &fb_h);
+  if (rc != 0 || !fb_dst) {
+    bo_put_unlocked(bo_idx);
+    return rc ? rc : -ENODEV;
+  }
+  uint64_t t1 = timer_get_us();
+
+  /* Blit linear GART sysmem BO rows straight to LFB with interrupts enabled. */
+  uint32_t copy_w = req.width < fb_w ? req.width : fb_w;
+  uint32_t copy_h = req.height < fb_h ? req.height : fb_h;
+  for (uint32_t y = 0; y < copy_h; y++) {
+    uint64_t row_off = req.offset + (uint64_t)y * req.stride;
+    volatile uint32_t *d = fb_dst + (uint64_t)y * fb_w;
+    uint32_t x = 0;
+    while (x < copy_w) {
+      uint64_t byte_pos = row_off + (uint64_t)x * 4ULL;
+      uint64_t pg_idx = byte_pos >> 12;
+      uint64_t pg_off = byte_pos & 0xFFFULL;
+      uint64_t pg_pa = nv_gart_page_phys(&bo->gart, pg_idx);
+      uint32_t chunk_px = (uint32_t)((4096ULL - pg_off) >> 2);
+      if (chunk_px > copy_w - x) chunk_px = copy_w - x;
+      const uint32_t *s = (const uint32_t *)((uint8_t *)phys_to_virt(pg_pa) + pg_off);
+      if (!swap_rb) {
+        uint32_t i = 0;
+        if ((((uintptr_t)(d + x) & 7u) == 0) && (((uintptr_t)s & 7u) == 0)) {
+          volatile uint64_t *d64 = (volatile uint64_t *)(d + x);
+          const uint64_t *s64 = (const uint64_t *)s;
+          for (; i + 1 < chunk_px; i += 2)
+            d64[i >> 1] = s64[i >> 1];
+        }
+        for (; i < chunk_px; i++)
+          d[x + i] = s[i];
+      } else {
+        for (uint32_t i = 0; i < chunk_px; i++) {
+          uint32_t px = s[i];
+          d[x + i] = (px & 0xFF00FF00U) | ((px & 0xFFU) << 16) | ((px >> 16) & 0xFFU);
+        }
+      }
+      x += chunk_px;
+    }
+  }
+  if (!is_bga)
+    virtio_gpu_x64_nv_present_flush_virtio(copy_w, copy_h);
+
+  uint64_t t2 = timer_get_us();
+  bo_put_unlocked(bo_idx);
+
+  req.seqno = seq;
+  req.set_us = (uint32_t)(t1 - t0);
+  req.flush_us = (uint32_t)(t2 - t1);
+  return vm_kwrite(p, arg, &req, sizeof(req)) == 0 ? 0 : -EFAULT;
+}
+
+static int handle_syncobj_dispatch(struct process *p, struct nv_drm_client *c,
+                                   uint32_t nr, uint32_t ioc_sz, uint64_t arg) {
+  switch (nr) {
+  case NV_DRM_NR_SYNCOBJ_CREATE: {
+    struct nv_drm_syncobj_create sc = {0};
+    uint32_t cp = ioc_sz < sizeof(sc) ? ioc_sz : (uint32_t)sizeof(sc);
+    if (vm_user_read(p, arg, &sc, (int)cp) != 0) return -EFAULT;
+    int rc = nv_sync_ioctl_create(c->syncobjs, sc.flags, &sc.handle);
+    if (rc != 0) return rc;
+    return vm_kwrite(p, arg, &sc, (int)cp) == 0 ? 0 : -EFAULT;
+  }
+  case NV_DRM_NR_SYNCOBJ_DESTROY: {
+    struct nv_drm_syncobj_destroy sd = {0};
+    uint32_t cp = ioc_sz < sizeof(sd) ? ioc_sz : (uint32_t)sizeof(sd);
+    if (vm_user_read(p, arg, &sd, (int)cp) != 0) return -EFAULT;
+    return nv_sync_ioctl_destroy(c->syncobjs, sd.handle);
+  }
+  case NV_DRM_NR_SYNCOBJ_HANDLE_TO_FD: {
+    struct nv_drm_syncobj_handle sh = {0};
+    uint32_t cp = ioc_sz < sizeof(sh) ? ioc_sz : (uint32_t)sizeof(sh);
+    if (vm_user_read(p, arg, &sh, (int)cp) != 0) return -EFAULT;
+    int rc = nv_sync_ioctl_handle_to_fd(p, c->syncobjs, sh.handle, sh.flags,
+                                        sh.point, &sh.fd);
+    if (rc != 0) return rc;
+    return vm_kwrite(p, arg, &sh, (int)cp) == 0 ? 0 : -EFAULT;
+  }
+  case NV_DRM_NR_SYNCOBJ_FD_TO_HANDLE: {
+    struct nv_drm_syncobj_handle sh = {0};
+    uint32_t cp = ioc_sz < sizeof(sh) ? ioc_sz : (uint32_t)sizeof(sh);
+    if (vm_user_read(p, arg, &sh, (int)cp) != 0) return -EFAULT;
+    int rc = nv_sync_ioctl_fd_to_handle(p, c->syncobjs, sh.fd, sh.flags,
+                                        sh.point, &sh.handle);
+    if (rc != 0) return rc;
+    return vm_kwrite(p, arg, &sh, (int)cp) == 0 ? 0 : -EFAULT;
+  }
+  case NV_DRM_NR_SYNCOBJ_WAIT: {
+    struct nv_drm_syncobj_wait sw = {0};
+    uint32_t cp = ioc_sz < sizeof(sw) ? ioc_sz : (uint32_t)sizeof(sw);
+    if (vm_user_read(p, arg, &sw, (int)cp) != 0) return -EFAULT;
+    if (sw.count_handles > 64u) return -EINVAL;
+    uint32_t hs[64];
+    if (sw.count_handles &&
+        vm_user_read(p, sw.handles, hs, (int)(sw.count_handles * 4u)) != 0)
+      return -EFAULT;
+    int rc = nv_sync_ioctl_wait(p, c->syncobjs, hs, 0, sw.count_handles,
+                                sw.timeout_nsec, sw.flags, 0, &sw.first_signaled);
+    if (rc != 0) return rc;
+    return vm_kwrite(p, arg, &sw, (int)cp) == 0 ? 0 : -EFAULT;
+  }
+  case NV_DRM_NR_SYNCOBJ_TIMELINE_WAIT: {
+    struct nv_drm_syncobj_timeline_wait sw = {0};
+    uint32_t cp = ioc_sz < sizeof(sw) ? ioc_sz : (uint32_t)sizeof(sw);
+    if (vm_user_read(p, arg, &sw, (int)cp) != 0) return -EFAULT;
+    if (sw.count_handles > 64u) return -EINVAL;
+    uint32_t hs[64];
+    uint64_t pts[64];
+    if (sw.count_handles) {
+      if (vm_user_read(p, sw.handles, hs, (int)(sw.count_handles * 4u)) != 0)
+        return -EFAULT;
+      if (sw.points &&
+          vm_user_read(p, sw.points, pts, (int)(sw.count_handles * 8u)) != 0)
+        return -EFAULT;
+      if (!sw.points) drm_zero(pts, sw.count_handles * 8u);
+    }
+    int rc = nv_sync_ioctl_wait(p, c->syncobjs, hs, pts, sw.count_handles,
+                                sw.timeout_nsec, sw.flags, 1, &sw.first_signaled);
+    if (rc != 0) return rc;
+    return vm_kwrite(p, arg, &sw, (int)cp) == 0 ? 0 : -EFAULT;
+  }
+  case NV_DRM_NR_SYNCOBJ_RESET:
+  case NV_DRM_NR_SYNCOBJ_SIGNAL: {
+    struct nv_drm_syncobj_array sa = {0};
+    uint32_t cp = ioc_sz < sizeof(sa) ? ioc_sz : (uint32_t)sizeof(sa);
+    if (vm_user_read(p, arg, &sa, (int)cp) != 0) return -EFAULT;
+    if (sa.count_handles > 64u) return -EINVAL;
+    uint32_t hs[64];
+    if (sa.count_handles &&
+        vm_user_read(p, sa.handles, hs, (int)(sa.count_handles * 4u)) != 0)
+      return -EFAULT;
+    return (nr == NV_DRM_NR_SYNCOBJ_RESET)
+               ? nv_sync_ioctl_reset(c->syncobjs, hs, sa.count_handles)
+               : nv_sync_ioctl_signal(c->syncobjs, hs, 0, sa.count_handles);
+  }
+  case NV_DRM_NR_SYNCOBJ_TIMELINE_SIGNAL:
+  case NV_DRM_NR_SYNCOBJ_QUERY: {
+    struct nv_drm_syncobj_timeline_array ta = {0};
+    uint32_t cp = ioc_sz < sizeof(ta) ? ioc_sz : (uint32_t)sizeof(ta);
+    if (vm_user_read(p, arg, &ta, (int)cp) != 0) return -EFAULT;
+    if (ta.count_handles > 64u) return -EINVAL;
+    uint32_t hs[64];
+    uint64_t pts[64];
+    if (ta.count_handles) {
+      if (vm_user_read(p, ta.handles, hs, (int)(ta.count_handles * 4u)) != 0)
+        return -EFAULT;
+      if (ta.points &&
+          vm_user_read(p, ta.points, pts, (int)(ta.count_handles * 8u)) != 0)
+        return -EFAULT;
+      if (!ta.points) drm_zero(pts, ta.count_handles * 8u);
+    }
+    if (nr == NV_DRM_NR_SYNCOBJ_TIMELINE_SIGNAL)
+      return nv_sync_ioctl_signal(c->syncobjs, hs, pts, ta.count_handles);
+    int rc = nv_sync_ioctl_query(c->syncobjs, hs, pts, ta.count_handles, ta.flags);
+    if (rc != 0) return rc;
+    if (ta.count_handles && ta.points &&
+        vm_kwrite(p, ta.points, pts, (int)(ta.count_handles * 8u)) != 0)
+      return -EFAULT;
+    return 0;
+  }
+  case NV_DRM_NR_SYNCOBJ_TRANSFER: {
+    struct nv_drm_syncobj_transfer tr = {0};
+    uint32_t cp = ioc_sz < sizeof(tr) ? ioc_sz : (uint32_t)sizeof(tr);
+    if (vm_user_read(p, arg, &tr, (int)cp) != 0) return -EFAULT;
+    return nv_sync_ioctl_transfer(c->syncobjs, tr.src_handle, tr.src_point,
+                                  tr.dst_handle, tr.dst_point, tr.flags);
+  }
+  default:
+    return -ENOTTY;
+  }
+}
+
+static int handle_prime(struct process *p, struct nv_drm_client *c,
+                        uint32_t nr, uint64_t arg) {
+  struct nv_drm_prime_handle ph;
+  if (vm_user_read(p, arg, &ph, sizeof(ph)) != 0)
+    return -EFAULT;
+
+  if (nr == NV_DRM_NR_PRIME_HANDLE_TO_FD) {
+    uint32_t bo_idx = client_lookup_bo(c, ph.handle);
+    if (!bo_idx) return -ENOENT;
+    uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+    struct nv_prime_priv *pp = 0;
+    for (int i = 0; i < NV_PRIME_MAX; i++) {
+      if (!g_primes[i].in_use) {
+        g_primes[i].in_use = 1;
+        g_primes[i].bo_idx = bo_idx;
+        pp = &g_primes[i];
+        break;
+      }
+    }
+    spinlock_release_irqrestore(&g_drm_lock, fl);
+    if (!pp) {
+      bo_put_unlocked(bo_idx);
+      return -ENOSPC;
+    }
+    int fd = file_drm_install(p, NV_DRM_FD_PRIME, pp);
+    if (fd < 0) {
+      fl = spinlock_acquire_irqsave(&g_drm_lock);
+      drm_zero(pp, sizeof(*pp));
+      spinlock_release_irqrestore(&g_drm_lock, fl);
+      bo_put_unlocked(bo_idx);
+      return fd;
+    }
+    ph.fd = fd;
+    return vm_kwrite(p, arg, &ph, sizeof(ph)) == 0 ? 0 : -EFAULT;
+  }
+
+  /* PRIME_FD_TO_HANDLE */
+  int fkind = 0;
+  struct nv_prime_priv *pp = (struct nv_prime_priv *)file_drm_priv(p, ph.fd, &fkind);
+  if (!pp || fkind != NV_DRM_FD_PRIME)
+    return -EINVAL;
+  uint32_t bo_idx = pp->bo_idx;
+  if (!bo_idx) return -EINVAL;
+
+  int rc = client_install_bo(c, bo_idx, &ph.handle);
+  if (rc != 0) return rc;
+  return vm_kwrite(p, arg, &ph, sizeof(ph)) == 0 ? 0 : -EFAULT;
+}
+
+int nv_drm_ioctl(struct process *p, int fd, unsigned long req, uint64_t arg) {
+  int fkind = 0;
+  void *fpriv = file_drm_priv(p, fd, &fkind);
+  if (!fpriv) return -EBADF;
+
+  uint32_t type = NV_DRM_IOC_TYPE(req);
+  uint32_t nr = NV_DRM_IOC_NR(req);
+  uint32_t sz = NV_DRM_IOC_SIZE(req);
+
+  if (fkind == NV_DRM_FD_SYNCOBJ || fkind == NV_DRM_FD_SYNCFILE)
+    return -ENOTTY;
+  if (fkind == NV_DRM_FD_PRIME)
+    return -ENOTTY;
+  if (type != NV_DRM_IOCTL_BASE)
+    return -ENOTTY;
+
+  struct nv_drm_client *c = (struct nv_drm_client *)fpriv;
+
+  /* Driver-private command range [0x40..0x9f] */
+  if (nr >= NV_DRM_COMMAND_BASE && nr < NV_DRM_COMMAND_END) {
+    uint32_t cnr = nr - NV_DRM_COMMAND_BASE;
+    switch (cnr) {
+    case NV_DRM_NOUVEAU_NR_GETPARAM:      return handle_nouveau_getparam(p, arg);
+    case NV_DRM_NOUVEAU_NR_SETPARAM:      return 0;
+    case NV_DRM_NOUVEAU_NR_CHANNEL_ALLOC: return handle_channel_alloc(p, c, arg);
+    case NV_DRM_NOUVEAU_NR_CHANNEL_FREE:  return handle_channel_free(p, c, arg);
+    case NV_DRM_NOUVEAU_NR_GROBJ_ALLOC:   return handle_grobj_alloc(p, c, arg);
+    case NV_DRM_NOUVEAU_NR_NVIF:          return handle_nvif(p, c, sz, arg);
+    case NV_DRM_NOUVEAU_NR_VM_INIT:       return handle_vm_init(p, c, arg);
+    case NV_DRM_NOUVEAU_NR_VM_BIND:       return handle_vm_bind(p, c, arg);
+    case NV_DRM_NOUVEAU_NR_EXEC:          return handle_exec(p, c, arg);
+    case NV_DRM_NOUVEAU_NR_GET_ZCULL_INFO: {
+      struct nv_drm_nouveau_get_zcull_info zi = {
+        .width_align_pixels = 64,
+        .height_align_pixels = 64,
+        .pixel_squares_by_aliquots = 0x400,
+        .aliquot_total = 0x800,
+        .zcull_region_byte_multiplier = 0x20,
+        .zcull_region_header_size = 0x20,
+        .zcull_subregion_header_size = 0xc0,
+        .subregion_count = 16,
+        .subregion_width_align_pixels = 32,
+        .subregion_height_align_pixels = 32,
+        .ctxsw_size = 0x1000,
+        .ctxsw_align = 0x100,
+      };
+      return vm_kwrite(p, arg, &zi, sizeof(zi)) == 0 ? 0 : -EFAULT;
+    }
+    case NV_DRM_NOUVEAU_NR_GEM_NEW:       return handle_gem_new(p, c, arg);
+    case NV_DRM_NOUVEAU_NR_GEM_PUSHBUF: {
+      struct nv_drm_nouveau_gem_pushbuf pb;
+      if (vm_user_read(p, arg, &pb, sizeof(pb)) != 0) return -EFAULT;
+      if (pb.nr_push == 0) return 0; /* NVK nouveau_ws_context_killed probe */
+      return -EINVAL;
+    }
+    case NV_DRM_NOUVEAU_NR_GEM_CPU_PREP:
+    case NV_DRM_NOUVEAU_NR_GEM_CPU_FINI:  return 0;
+    case NV_DRM_NOUVEAU_NR_GEM_INFO:      return handle_gem_info(p, c, arg);
+    case NV_DRM_NOUVEAU_NR_HOBBYOS_PRESENT: return handle_hobbyos_present(p, c, fd, arg);
+    default:                              return -ENOTTY;
+    }
+  }
+
+  if (nr >= NV_DRM_NR_SYNCOBJ_CREATE && nr <= NV_DRM_NR_SYNCOBJ_EVENTFD)
+    return handle_syncobj_dispatch(p, c, nr, sz, arg);
+
+  switch (nr) {
+  case NV_DRM_NR_VERSION:        return handle_drm_version(p, arg);
+  case NV_DRM_NR_GET_MAGIC:
+  case NV_DRM_NR_GET_UNIQUE:
+  case NV_DRM_NR_SET_CLIENT_CAP:
+  case NV_DRM_NR_SET_MASTER:
+  case NV_DRM_NR_DROP_MASTER:    return 0;
+  case NV_DRM_NR_GET_STATS: {
+    struct nv_drm_stats st;
+    drm_zero(&st, sizeof(st));
+    return vm_kwrite(p, arg, &st, sizeof(st)) == 0 ? 0 : -EFAULT;
+  }
+  case NV_DRM_NR_GET_CAP:        return handle_drm_get_cap(p, arg);
+  case NV_DRM_NR_GEM_CLOSE:      return handle_gem_close(p, c, arg);
+  case NV_DRM_NR_GEM_FLINK: {
+    struct nv_drm_gem_flink gf;
+    if (vm_user_read(p, arg, &gf, sizeof(gf)) != 0) return -EFAULT;
+    uint32_t bo_idx = client_lookup_bo(c, gf.handle);
+    if (!bo_idx) return -ENOENT;
+    uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+    if (!g_bos[bo_idx].flink_name) g_bos[bo_idx].flink_name = g_next_flink++;
+    gf.name = g_bos[bo_idx].flink_name;
+    spinlock_release_irqrestore(&g_drm_lock, fl);
+    bo_put_unlocked(bo_idx);
+    return vm_kwrite(p, arg, &gf, sizeof(gf)) == 0 ? 0 : -EFAULT;
+  }
+  case NV_DRM_NR_GEM_OPEN: {
+    struct nv_drm_gem_open go;
+    if (vm_user_read(p, arg, &go, sizeof(go)) != 0) return -EFAULT;
+    uint32_t found = 0;
+    uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+    for (uint32_t i = 1; i < NV_DRM_BO_POOL_MAX; i++) {
+      if (g_bos[i].in_use && g_bos[i].flink_name == go.name) {
+        found = i;
+        bo_get_locked(i);
+        break;
+      }
+    }
+    spinlock_release_irqrestore(&g_drm_lock, fl);
+    if (!found) return -ENOENT;
+    int rc = client_install_bo(c, found, &go.handle);
+    go.size = g_bos[found].size;
+    bo_put_unlocked(found);
+    if (rc != 0) return rc;
+    return vm_kwrite(p, arg, &go, sizeof(go)) == 0 ? 0 : -EFAULT;
+  }
+  case NV_DRM_NR_PRIME_HANDLE_TO_FD:
+  case NV_DRM_NR_PRIME_FD_TO_HANDLE:
+    return handle_prime(p, c, nr, arg);
+  default:
+    return -ENOTTY;
+  }
+}
+
+/* ---- DRM MMAP (VRAM BAR1 WC PAT4 & Coherent GART Sysmem) ----------------- */
+
+int64_t nv_drm_mmap(struct process *grp, int fd, uint64_t addr, uint64_t len,
+                    uint16_t prot, uint32_t flags, uint64_t offset) {
+  (void)prot;
+  if (!grp || !grp->as || grp->as->ver != AS_V2 || len == 0)
+    return -EINVAL;
+  int fkind = 0;
+  void *fpriv = file_drm_priv(grp, fd, &fkind);
+  if (!fpriv) return -EINVAL;
+
+  uint32_t bo_idx = 0;
+  uint64_t sub_off = 0;
+  if (fkind == NV_DRM_FD_PRIME) {
+    struct nv_prime_priv *pp = (struct nv_prime_priv *)fpriv;
+    bo_idx = pp->bo_idx;
+    sub_off = offset;
+    uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+    if (bo_idx && bo_idx < NV_DRM_BO_POOL_MAX && g_bos[bo_idx].in_use)
+      bo_get_locked(bo_idx);
+    else
+      bo_idx = 0;
+    spinlock_release_irqrestore(&g_drm_lock, fl);
+  } else {
+    bo_idx = (uint32_t)(offset >> 32);
+    sub_off = offset & 0xFFFFFFFFULL;
+    uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+    if (bo_idx && bo_idx < NV_DRM_BO_POOL_MAX && g_bos[bo_idx].in_use)
+      bo_get_locked(bo_idx);
+    else
+      bo_idx = 0;
+    spinlock_release_irqrestore(&g_drm_lock, fl);
+  }
+  if (!bo_idx) return -EINVAL;
+
+  struct nv_gem_bo *bo = &g_bos[bo_idx];
+  uint64_t rlen = (len + 0xFFFULL) & ~0xFFFULL;
+  if (sub_off > bo->size || rlen > bo->size - sub_off) {
+    bo_put_unlocked(bo_idx);
+    return -EINVAL;
+  }
+
+  uint64_t out_va = 0;
+  int rc = 0;
+  if (bo->vram_phys) {
+    if (!bo->bar1_mapped) {
+      rc = nv_bar1_alloc_map(bo->vram_phys, bo->size, &bo->bar1_off,
+                             &bo->bar1_cpu_phys);
+      if (rc == 0) bo->bar1_mapped = 1;
+    }
+    if (rc == 0)
+      rc = nv_bar1_user_map(grp, bo->bar1_cpu_phys + sub_off, rlen, 1 /* PAT4 WC */,
+                            addr, flags, &out_va);
+  } else {
+    struct addr_space *as = grp->as;
+    uint64_t base = 0;
+    if (flags & VM_MAP_FIXED) {
+      if (!addr || (addr & 0xFFFULL) || !vm_range_is_user(as, addr, rlen)) {
+        bo_put_unlocked(bo_idx);
+        return -EINVAL;
+      }
+      (void)vm_munmap_range(grp, addr, rlen);
+      if (vm_region_insert(as, addr, rlen, VM_PROT_READ | VM_PROT_WRITE,
+                           VMK_FB, VM_MAP_SHARED, 0, 0) != 0) {
+        bo_put_unlocked(bo_idx);
+        return -ENOMEM;
+      }
+      base = addr;
+    } else {
+      uint64_t lo = USER_MMAP_BASE_V2, hi = USER_MMAP_LIMIT_V2;
+      if (as->layout == VM_LAYOUT_COMPAT) {
+        lo = 0x700000000000ULL;
+        hi = 0x7f0000000000ULL;
+      }
+      if (vm_region_alloc_hole(as, lo, hi, rlen, VM_PROT_READ | VM_PROT_WRITE,
+                               VMK_FB, VM_MAP_SHARED, 0, 0, &base) != 0) {
+        bo_put_unlocked(bo_idx);
+        return -ENOMEM;
+      }
+    }
+    for (uint64_t off = 0; off < rlen; off += 4096ULL) {
+      uint64_t pa = nv_gart_page_phys(&bo->gart, (sub_off + off) >> 12);
+      if (!pa || vm_map_page(as, base + off, pa, VM_PROT_READ | VM_PROT_WRITE,
+                             VMK_FB) != 0) {
+        vm_munmap_range(grp, base, rlen);
+        bo_put_unlocked(bo_idx);
+        return -ENOMEM;
+      }
+    }
+    out_va = base;
+  }
+
+  bo_put_unlocked(bo_idx);
+  return rc == 0 ? (int64_t)out_va : (int64_t)rc;
+}
+
+void nv_drm_on_munmap(struct process *grp, uint64_t addr, uint64_t len) {
+  (void)grp;
+  (void)addr;
+  (void)len;
+}
+
+#endif /* __x86_64__ */

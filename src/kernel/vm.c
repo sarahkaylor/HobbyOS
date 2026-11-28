@@ -17,7 +17,8 @@
 
 #include "errno.h"
 #include "fat16.h" /* L9 (pagein): positional lazy-IMAGE page fill */
-#include "file_obj.h" /* so-vm lane A: VM_OBJ_FILE page cache */
+#include "file_obj.h"
+#include "nv_drm.h" /* so-vm lane A: VM_OBJ_FILE page cache */
 #include "fb_mmap.h"  /* GB-025 / M3: /dev/fb0 mmap translation */
 #include "frame.h"
 #include "fs.h" /* P2.4 (S4): memfd object lookup for fd-backed mmap */
@@ -5309,6 +5310,8 @@ int64_t vm_mmap(struct process *grp, uint64_t addr, uint64_t len, uint16_t prot,
         return -ENODEV;
       return vm_map_fb(grp, kimg_pa(virtio_gpu_get_framebuffer()));
     }
+    if (file_is_drm(grp, fd))
+      return nv_drm_mmap(grp, fd, addr, len, p, fl2, offset);
     obj = file_memfd_obj(grp, fd);
     if (obj) {
       /* The S4 memfd contract (MAP_SHARED), plus cp/wine2's MAP_PRIVATE:
@@ -5893,6 +5896,7 @@ int vm_munmap_range(struct process *grp, uint64_t addr, uint64_t len) {
   /* C1-k4: zap (the region list still describes the pages), forget the span,
      shoot the other CPUs' TLBs down, and only then release the frames. */
   int rc = vm_unmap_span_jit(as, addr, len, 1);
+  if (rc == 0) nv_drm_on_munmap(grp, addr, len);
   return rc == 0 ? 0 : -EINVAL;
 }
 

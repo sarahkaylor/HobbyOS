@@ -586,6 +586,23 @@ void main(void) {
   }
 
 #ifdef __x86_64__
+  /* AD102 GPU + GSP-RM + VRAM/MMU/BAR/Channels/Sync/DRM subsystem.
+   * Safe no-op when no NVIDIA PCIe GPU is attached. */
+  {
+    extern int nv_init(void);
+    extern int nv_bar_init(void);
+    extern int nv_sync_init(void);
+    extern int nv_chan_init_subsystem(void);
+    extern int nv_chan_selftest_ce(void);
+    if (nv_init() == 0) {
+      (void)nv_bar_init();
+      (void)nv_sync_init();
+      (void)nv_chan_init_subsystem();
+#ifndef KERNEL_MODE_UNIT_TEST
+      (void)nv_chan_selftest_ce();
+#endif
+    }
+  }
   // Start the Remote PCIe sharing subsystem (RDMA over UDP).
   // Reads opt/pcishare from QEMU fw_cfg; if not present returns immediately.
   // If configured as host, spawns the provider loop as a kernel process so

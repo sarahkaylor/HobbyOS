@@ -48,6 +48,7 @@
 #include "errno.h"
 #include "fb_mmap.h" /* GB-025 / M3: FBIOGET_* on /dev/fb0 */
 #include "file_obj.h" /* GB-025 / M3: file_is_devfb(); M1: file_is_devgpu() */
+#include "nv_drm.h"
 #include "ntsync.h"  /* C2-ntsync: /dev/ntsync ioctls */
 #include "gpu_abi.h" /* M1: /dev/gpu GPU_IOC_* surface */
 #include "linux_snd.h" /* C4-audio: /dev/snd ALSA ioctls */
@@ -903,6 +904,11 @@ static int l_fd_ioctl(struct process *p, struct trap_frame *tf) {
        an errno); the ioctl restarts on wake and re-checks its fence. */
     if (gr == GPU_ABI_PARKED) return l_park(p, tf);
     return l_ret(tf, gr);
+  }
+  if (file_is_drm(p, fd)) {
+    int dr = nv_drm_ioctl(p, fd, (unsigned long)req, arg);
+    if (dr == NV_DRM_PARKED) return l_park(p, tf);
+    return l_ret(tf, dr);
   }
   /* C4-audio (docs/cp-audio.md): the ALSA control/PCM request set.  A blocking
      WRITEI/DRAIN parks (LSND_PARKED, never an errno) and restarts on the TX
