@@ -525,6 +525,12 @@ int nv_pci_probe_and_init(void) {
   return 0;
 }
 
+uint32_t nv_pci_read_cfg32(uint8_t off) {
+  if (!g_nv_hw.vendor_id)
+    return 0;
+  return nv_pci_rd32(g_nv_hw.bus, g_nv_hw.slot, g_nv_hw.func, off);
+}
+
 void nv_intr_register_gsp(uint32_t gsp_stall_vec) {
   uint64_t f = spinlock_acquire_irqsave(&nv_intr_lock);
   g_gsp_leaf = (gsp_stall_vec >> 5) & 7U;

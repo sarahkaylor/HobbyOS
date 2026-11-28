@@ -202,6 +202,7 @@ struct nv_acpi_method_data {
     uint32_t tableLen;
     struct { uint32_t a, b, c; } mode[16];
     struct { uint32_t a, b, c; } part[16];
+    struct { uint32_t a, b, c; } state[16];
   } mux;
   struct {
     uint32_t status;
@@ -308,6 +309,8 @@ struct gsp_system_info_r570 {
   uint8_t  bRouteDispIntrsToCPU;
   uint64_t hostPageSize;
 };
+_Static_assert(sizeof(struct gsp_system_info_r570) == 928,
+               "GspSystemInfo r570 must be 928 bytes");
 
 struct fb_region_info_entry {
   uint64_t base __attribute__((aligned(8)));
@@ -462,6 +465,8 @@ struct gsp_static_info_r570 {
   struct { uint32_t a, b, c; } ecidInfo[2];
   struct { uint64_t nonWprHeapOffset, frtsOffset; } fwWprLayoutOffset;
 };
+_Static_assert(sizeof(struct gsp_static_info_r570) == 1656,
+               "GspStaticConfigInfo r570 must be 1656 bytes");
 
 struct packed_registry_entry {
   uint32_t nameOffset;
@@ -958,10 +963,11 @@ static int send_set_system_info(void) {
     info->pciConfigMirrorBase = 0x088000U;
     info->pciConfigMirrorSize = 0x001000U;
     info->PCIDeviceID = ((uint32_t)g_nv_hw.device_id << 16) | g_nv_hw.vendor_id;
+    info->PCISubDeviceID = nv_pci_read_cfg32(0x2CU);
     info->PCIRevisionID = g_nv_hw.revision;
     info->bIsPrimary = 0;
     info->bPreserveVideoMemoryAllocations = 0;
-    info->b64bBar0Supported = 1;
+    info->b64bBar0Supported = 0;
     info->hostPageSize = 4096ULL;
     (void)nv_gsp_rpc_push_reply(info, 2, 0, 0, &err);
   } else {
