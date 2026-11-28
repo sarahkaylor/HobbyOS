@@ -3255,6 +3255,8 @@ int file_close(struct process *cur, int fd) {
   int isgpu = (f->type == FILE_TYPE_DEVGPU); /* M1: released after f->lock */
   int isdrm_dev = (f->type == FILE_TYPE_DRM &&
                    (f->drm.kind == NV_DRM_FD_RENDER || f->drm.kind == NV_DRM_FD_CARD));
+  int drm_kind = NV_DRM_FD_NONE;
+  void *drm_priv = 0;
   int snd_last = -1; /* C4-audio: ALSA minor whose last reference went away */
 
   /* SEC-OBS-B (security-plan.md observation B): pipe/usock close wakes
@@ -3307,7 +3309,10 @@ int file_close(struct process *cur, int fd) {
     } else if (f->type == FILE_TYPE_DEVSND) {
       snd_last = f->snd.minor;
     } else if (f->type == FILE_TYPE_DRM) {
-      nv_drm_file_release(f);
+      drm_kind = f->drm.kind;
+      drm_priv = f->drm.priv;
+      f->drm.kind = NV_DRM_FD_NONE;
+      f->drm.priv = 0;
     }
     /* FILE_TYPE_NFS keeps no backend state: nothing to release. */
     f->type = FILE_TYPE_EMPTY;
@@ -3328,6 +3333,7 @@ int file_close(struct process *cur, int fd) {
 #else
   (void)isdrm_dev;
 #endif
+  if (drm_priv) nv_drm_release_priv(drm_kind, drm_priv);
   /* C4-audio: the device teardown sends control commands: outside f->lock. */
   if (snd_last >= 0) linux_snd_release(snd_last);
 
@@ -3439,6 +3445,8 @@ void fs_close_global(int g_fd) {
   struct usock *uu = 0;
   int bend = 0;
   int snd_last = -1; /* C4-audio */
+  int drm_kind = NV_DRM_FD_NONE;
+  void *drm_priv = 0;
 
   ylock_acquire(&f->lock);
   if (f->type == FILE_TYPE_EMPTY) {
@@ -3479,7 +3487,10 @@ void fs_close_global(int g_fd) {
     } else if (f->type == FILE_TYPE_DEVSND) {
       snd_last = f->snd.minor; /* C4-audio */
     } else if (f->type == FILE_TYPE_DRM) {
-      nv_drm_file_release(f);
+      drm_kind = f->drm.kind;
+      drm_priv = f->drm.priv;
+      f->drm.kind = NV_DRM_FD_NONE;
+      f->drm.priv = 0;
     }
     f->type = FILE_TYPE_EMPTY;
   }
@@ -3490,6 +3501,7 @@ void fs_close_global(int g_fd) {
   if (pp) pipe_close(pp, bend);
   else if (uu) usock_close(uu, bend);
   if (snd_last >= 0) linux_snd_release(snd_last);
+  if (drm_priv) nv_drm_release_priv(drm_kind, drm_priv);
 }
 
 /**

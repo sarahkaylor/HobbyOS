@@ -626,6 +626,7 @@ void *file_drm_priv(struct process *p, int fd, int *kind_out);
 int nv_drm_present(void);
 int nv_drm_open_node(struct file *f, int kind, uint32_t open_flags);
 void nv_drm_file_release(struct file *f);
+void nv_drm_release_priv(int kind, void *priv);
 int nv_drm_ioctl(struct process *p, int fd, unsigned long req, uint64_t arg);
 int64_t nv_drm_mmap(struct process *grp, int fd, uint64_t addr, uint64_t len,
                     uint16_t prot, uint32_t flags, uint64_t offset);
@@ -639,6 +640,7 @@ static inline int nv_drm_open_node(struct file *f, int kind, uint32_t open_flags
   (void)f; (void)kind; (void)open_flags; return -19;
 }
 static inline void nv_drm_file_release(struct file *f) { (void)f; }
+static inline void nv_drm_release_priv(int kind, void *priv) { (void)kind; (void)priv; }
 static inline int nv_drm_ioctl(struct process *p, int fd, unsigned long req, uint64_t arg) {
   (void)p; (void)fd; (void)req; (void)arg; return -19;
 }

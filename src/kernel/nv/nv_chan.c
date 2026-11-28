@@ -422,10 +422,9 @@ int nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint,
   chan_zero(&chpar, sizeof(chpar));
   chpar.gpFifoOffset = ch->gpfifo_gpu_va;
   chpar.gpFifoEntries = NV_CHAN_GPFIFO_NUM;
-  /* USERD index/page fixed = page 0 index 0 (r535_chan_alloc layout). */
-  uint32_t userd_p = ch->hw_chid >> 3;
-  uint32_t userd_i = ch->hw_chid & 7U;
-  chpar.flags = (userd_i << 8) | (userd_p << 12) | (1U << 21);
+  /* Each channel owns a dedicated userd_phys page and writes GPPut at +0x8C,
+   * so bind USERD page=0, index=0 with PAGE_FIXED=1. */
+  chpar.flags = (1U << 21);
   chpar.hVASpace = ch->rm_vaspace;
   chpar.engineType = eng_type;
   chpar.cid = ch->hw_chid;
@@ -559,13 +558,39 @@ int nv_chan_free_engine_obj(struct nv_channel *ch, uint32_t handle) {
 
 static void gpfifo_append(struct chan_slot *cs, uint64_t pb_va, uint32_t bytes) {
   struct nv_channel *ch = &cs->ch;
+  volatile uint32_t *userd = (volatile uint32_t *)cs->userd_va;
+  uint32_t next_put = (ch->gpfifo_put + 1) & (NV_CHAN_GPFIFO_NUM - 1);
+  /* Ensure GPFIFO ring has a free slot before overwriting an unread entry. */
+  for (uint32_t spin = 0; spin < 200000; spin++) {
+    uint32_t gp_get = userd[NV_USERD_GP_GET >> 2] & (NV_CHAN_GPFIFO_NUM - 1);
+    if (next_put != gp_get)
+      break;
+    __asm__ volatile("pause");
+  }
   volatile uint32_t *gp = (volatile uint32_t *)phys_to_virt(ch->gpfifo_phys);
   uint32_t idx = ch->gpfifo_put & (NV_CHAN_GPFIFO_NUM - 1);
   uint32_t w0 = (uint32_t)(pb_va & 0xFFFFFFFFULL);
   uint32_t w1 = (uint32_t)(pb_va >> 32) | ((bytes >> 2) << 10);
   gp[idx * 2 + 0] = w0;
   gp[idx * 2 + 1] = w1;
-  ch->gpfifo_put = (ch->gpfifo_put + 1) & (NV_CHAN_GPFIFO_NUM - 1);
+  ch->gpfifo_put = next_put;
+}
+
+void nv_chan_unbind_vmm(struct nv_vmm *vmm) {
+  if (!vmm || !vmm->rm_vaspace_handle)
+    return;
+  rm_unset_page_dir_params_t up;
+  chan_zero(&up, sizeof(up));
+  up.hVASpace = vmm->rm_vaspace_handle;
+  (void)nv_gsp_rm_ctrl(vmm->rm_client, vmm->rm_device,
+                       NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY,
+                       &up, sizeof(up));
+  (void)nv_gsp_rm_free(vmm->rm_client, vmm->rm_device, vmm->rm_vaspace_handle);
+  (void)nv_gsp_rm_free(vmm->rm_client, vmm->rm_client, vmm->rm_device);
+  (void)nv_gsp_rm_free(vmm->rm_client, 0, vmm->rm_client);
+  vmm->rm_vaspace_handle = 0;
+  vmm->rm_device = 0;
+  vmm->rm_client = 0;
 }
 
 static void chan_doorbell_kick(struct chan_slot *cs) {
@@ -736,13 +761,13 @@ int nv_chan_selftest_ce(void) {
 
   uint32_t *pb = (uint32_t *)phys_to_virt(pb_bo.contig_phys);
   uint32_t nw = 0;
-  /* Subchannel 4 SET_OBJECT = CE handle? On Turing/Ada RM subchannel binding is
-   * inferred from object class or SET_OBJECT (mthd 0x0000 on subch 4). */
+  /* Subchannel 4 SET_OBJECT (mthd 0x0000) binds the allocated RM handle. */
   pb[nw++] = push_hdr_inc(NV_SUBCH_CE, 0x0000U, 1);
-  pb[nw++] = ce_cls;
+  pb[nw++] = hCe;
   nw += ce_emit_copy(&pb[nw], SRC_VA, VRM_VA, 4096U);
   nw += ce_emit_copy(&pb[nw], VRM_VA, DST_VA, 4096U);
 
+  uint64_t msi_before = nv_sync_irq_count();
   uint32_t pb_bytes = nw * 4U;
   rc = nv_chan_submit(ch, &PB_VA, &pb_bytes, 1, 0, 0, sem_va, 0x123456789ABCDEF0ULL, 1, 0);
   if (rc != 0) goto out_sem;
@@ -752,6 +777,7 @@ int nv_chan_selftest_ce(void) {
     uart_puts("[NV M3] selftest TIMEOUT waiting on CE semaphore!\n");
     goto out_sem;
   }
+  uint64_t msi_after = nv_sync_irq_count();
 
   for (uint32_t i = 0; i < 1024; i++) {
     if (dst[i] != src[i]) {
@@ -763,7 +789,9 @@ int nv_chan_selftest_ce(void) {
     }
   }
 
-  uart_puts("[NV M3] Copy Engine DMA Sysmem->VRAM->Sysmem + 64-bit sem PASS\n");
+  uart_puts("[NV M3] Copy Engine DMA Sysmem->VRAM->Sysmem + 64-bit sem PASS (msi_delta=");
+  print_int((int)(msi_after - msi_before));
+  uart_puts(")\n");
   rc = 0;
 
 out_sem:
@@ -779,16 +807,7 @@ out_dst:
 out_src:
   nv_gart_free(&src_bo);
 out_vmm:
-  if (vmm.rm_vaspace_handle) {
-    rm_unset_page_dir_params_t up;
-    chan_zero(&up, sizeof(up));
-    up.hVASpace = vmm.rm_vaspace_handle;
-    nv_gsp_rm_ctrl(vmm.rm_client, vmm.rm_device,
-                   NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY, &up, sizeof(up));
-    nv_gsp_rm_free(vmm.rm_client, vmm.rm_device, vmm.rm_vaspace_handle);
-    nv_gsp_rm_free(vmm.rm_client, vmm.rm_client, vmm.rm_device);
-    nv_gsp_rm_free(vmm.rm_client, 0, vmm.rm_client);
-  }
+  nv_chan_unbind_vmm(&vmm);
   nv_mmu_destroy_vmm(&vmm);
   return rc;
 }

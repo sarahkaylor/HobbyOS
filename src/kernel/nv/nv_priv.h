@@ -32,12 +32,13 @@
 
 /* AD102 VFN (GA100+) interrupt controller offsets (relative to BAR0). */
 #define NV_VFN_INTR_BASE               0xB80000U
-#define NV_VFN_CPU_INTR_TOP(i)         (0xB81000U + 4U * (uint32_t)(i))
-#define NV_VFN_CPU_INTR_TOP_EN_SET     0xB81200U
-#define NV_VFN_CPU_INTR_TOP_EN_CLR     0xB81400U
-#define NV_VFN_CPU_INTR_LEAF(i)        (0xB81000U + 0x20U + 4U * (uint32_t)(i))
-#define NV_VFN_CPU_INTR_LEAF_EN_SET(i) (0xB81200U + 0x20U + 4U * (uint32_t)(i))
-#define NV_VFN_CPU_INTR_LEAF_EN_CLR(i) (0xB81400U + 0x20U + 4U * (uint32_t)(i))
+#define NV_VFN_CPU_INTR_LEAF(i)        (0xB81000U + 4U * (uint32_t)(i))
+#define NV_VFN_CPU_INTR_LEAF_EN_SET(i) (0xB81200U + 4U * (uint32_t)(i))
+#define NV_VFN_CPU_INTR_LEAF_EN_CLR(i) (0xB81400U + 4U * (uint32_t)(i))
+#define NV_VFN_CPU_INTR_TOP            0xB81600U
+#define NV_VFN_CPU_INTR_REARM          0xB81608U
+#define NV_VFN_CPU_INTR_UNARM          0xB81610U
+#define NV_PCI_MSI_REARM               0x088704U
 
 struct nv_fb_region {
   uint64_t base;

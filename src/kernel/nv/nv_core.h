@@ -168,6 +168,7 @@ struct nv_channel {
 int  nv_chan_init_subsystem(void);
 int  nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint, struct nv_channel **out);
 void nv_chan_destroy(struct nv_channel *ch);
+void nv_chan_unbind_vmm(struct nv_vmm *vmm);
 int  nv_chan_alloc_engine_obj(struct nv_channel *ch, uint32_t handle, uint32_t oclass);
 int  nv_chan_free_engine_obj(struct nv_channel *ch, uint32_t handle);
 int  nv_chan_submit(struct nv_channel *ch, const uint64_t *push_vas,
@@ -188,6 +189,7 @@ void     nv_sync_free_sem_slot(uint32_t slot);
 uint64_t nv_sync_read_sem(uint32_t slot);
 void     nv_sync_write_sem(uint32_t slot, uint64_t val);
 void     nv_sync_on_msi_irq(void);
+uint64_t nv_sync_irq_count(void);
 int      nv_sync_wait_sem_slot(uint32_t slot, uint64_t target, uint64_t timeout_us);
 
 /* Syncobj / sync_file table per DRM client & global */

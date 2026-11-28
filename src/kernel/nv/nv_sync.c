@@ -119,6 +119,10 @@ void nv_sync_on_msi_irq(void) {
   waiters_wake_all();
 }
 
+uint64_t nv_sync_irq_count(void) {
+  return __atomic_load_n(&g_sync_irq_seq, __ATOMIC_ACQUIRE);
+}
+
 const void *nv_sync_poll_key(void) {
   return &g_sync_poll_key;
 }
@@ -221,9 +225,6 @@ int nv_sync_wait_sem_slot(uint32_t slot, uint64_t target, uint64_t timeout_us) {
 #else
   uint64_t start_us = timer_get_us();
   for (;;) {
-    if (nv_sync_read_sem(slot) >= target)
-      return 0;
-    nv_msi_irq_handler();
     if (nv_sync_read_sem(slot) >= target)
       return 0;
     uint64_t elapsed = timer_get_us() - start_us;
@@ -874,7 +875,6 @@ int nv_sync_ioctl_wait(struct process *p, struct nv_syncobj_table *t,
   uint64_t dl_us = ((uint64_t)timeout_nsec + 999ULL) / 1000ULL;
   if (dl_us < spin_until) spin_until = dl_us;
   while (timer_get_us() < spin_until) {
-    nv_msi_irq_handler();
     fl = spinlock_acquire_irqsave(&g_obj_lock);
     chk = check_wait_locked(t, handles, points, count, flags, is_timeline,
                             first_sig_out);

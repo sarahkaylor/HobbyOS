@@ -82,6 +82,7 @@ struct nv_gem_bo {
   uint64_t bar1_off;
   uint64_t bar1_cpu_phys;
   uint8_t  bar1_mapped;
+  uint8_t  bar1_mapping;
   struct nv_gart_bo gart;  /* domain GART */
   uint32_t flink_name;
 };
@@ -221,13 +222,9 @@ int nv_drm_open_node(struct file *f, int kind, uint32_t open_flags) {
   return 0;
 }
 
-void nv_drm_file_release(struct file *f) {
-  if (!f || f->type != FILE_TYPE_DRM || !f->drm.priv)
+void nv_drm_release_priv(int kind, void *priv) {
+  if (!priv || kind == NV_DRM_FD_NONE)
     return;
-  int kind = f->drm.kind;
-  void *priv = f->drm.priv;
-  f->drm.priv = 0;
-  f->drm.kind = NV_DRM_FD_NONE;
 
   if (kind == NV_DRM_FD_SYNCOBJ || kind == NV_DRM_FD_SYNCFILE) {
     nv_sync_fd_release(kind, priv);
@@ -259,6 +256,7 @@ void nv_drm_file_release(struct file *f) {
     }
   }
   if (c->vm_initialized) {
+    nv_chan_unbind_vmm(&c->vmm);
     nv_mmu_destroy_vmm(&c->vmm);
     c->vm_initialized = 0;
   }
@@ -270,6 +268,16 @@ void nv_drm_file_release(struct file *f) {
   uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
   drm_zero(c, sizeof(*c));
   spinlock_release_irqrestore(&g_drm_lock, fl);
+}
+
+void nv_drm_file_release(struct file *f) {
+  if (!f || f->type != FILE_TYPE_DRM || !f->drm.priv)
+    return;
+  int kind = f->drm.kind;
+  void *priv = f->drm.priv;
+  f->drm.priv = 0;
+  f->drm.kind = NV_DRM_FD_NONE;
+  nv_drm_release_priv(kind, priv);
 }
 
 int64_t nv_drm_file_size(struct file *f) {
@@ -409,6 +417,8 @@ static int handle_gem_new(struct process *p, struct nv_drm_client *c, uint64_t a
   if (!(domain & (NV_NOUVEAU_GEM_DOMAIN_VRAM | NV_NOUVEAU_GEM_DOMAIN_GART)))
     domain |= NV_NOUVEAU_GEM_DOMAIN_GART;
 
+  if (req.align && (req.align & (req.align - 1u)) != 0)
+    return -EINVAL;
   uint64_t align = req.align ? req.align : NV_PAGE_4K;
   if (align < NV_PAGE_4K) align = NV_PAGE_4K;
   if ((domain & NV_NOUVEAU_GEM_DOMAIN_VRAM) && align < NV_PAGE_64K && req.info.size >= NV_PAGE_64K)
@@ -1321,10 +1331,29 @@ int64_t nv_drm_mmap(struct process *grp, int fd, uint64_t addr, uint64_t len,
   uint64_t out_va = 0;
   int rc = 0;
   if (bo->vram_phys) {
-    if (!bo->bar1_mapped) {
-      rc = nv_bar1_alloc_map(bo->vram_phys, bo->size, &bo->bar1_off,
-                             &bo->bar1_cpu_phys);
-      if (rc == 0) bo->bar1_mapped = 1;
+    for (;;) {
+      uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+      if (bo->bar1_mapped) {
+        spinlock_release_irqrestore(&g_drm_lock, fl);
+        break;
+      }
+      if (!bo->bar1_mapping) {
+        bo->bar1_mapping = 1;
+        spinlock_release_irqrestore(&g_drm_lock, fl);
+        uint64_t b_off = 0, b_cpu = 0;
+        rc = nv_bar1_alloc_map(bo->vram_phys, bo->size, &b_off, &b_cpu);
+        fl = spinlock_acquire_irqsave(&g_drm_lock);
+        if (rc == 0) {
+          bo->bar1_off = b_off;
+          bo->bar1_cpu_phys = b_cpu;
+          bo->bar1_mapped = 1;
+        }
+        bo->bar1_mapping = 0;
+        spinlock_release_irqrestore(&g_drm_lock, fl);
+        break;
+      }
+      spinlock_release_irqrestore(&g_drm_lock, fl);
+      __asm__ volatile("pause");
     }
     if (rc == 0)
       rc = nv_bar1_user_map(grp, bo->bar1_cpu_phys + sub_off, rlen, 1 /* PAT4 WC */,
