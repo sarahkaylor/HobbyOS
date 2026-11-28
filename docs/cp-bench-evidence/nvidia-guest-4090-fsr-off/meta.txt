@@ -1,0 +1,48 @@
+# RTX 4090, Cyberpunk 2077's own benchmark, FSR 2.1 Off — 2026-11-28T20:38Z
+
+One boot of VM 315 (`nvopen-ref`, 8 vCPU, 16 GiB), `hostpci0: 0000:01:00,pcie=1`.
+
+- Host: Proxmox r1. Guest: Ubuntu 24.04, kernel 6.8.0-147, `NVIDIA GeForce RTX 4090`,
+  driver 580.178.04. Game under GE-Proton 11-14, `/mnt/cp` = `/srv/nfs/cp-game` (ro NFS).
+- Prefix `~/compat/1091500`; `UserSettings.json` option `ResolutionScaling` = `"Off"`,
+  `index 0` (chequers do not take QMP clicks; set in the prefix before launch).
+- QMP `input-send-event`: `spc` → `esc` (main menu) → click SETTINGS (159,364) → click
+  GRAPHICS tab (497,36) → `b` → `ret` (Run Benchmark confirm).
+- Benchmark started 20:38:07Z, results screen 20:40Z.
+
+## summary.json (verbatim key lines)
+
+    "presetName": "Custom",
+    "presetLocalizedName": "UI-Settings-Video-QualitySetting-Custom",
+    "textureQualityPresetLocalizedName": "UI-Settings-Video-QualitySetting-Low",
+    "renderWidth": 1280,
+    "renderHeight": 720,
+    "windowMode": 1,
+    "verticalSync": false,
+    "fpsClamp": -1,
+    "averageFps": 170.70486450195313,
+    "minFps": 126.38710021972656,
+    "maxFps": 222.91574096679688,
+    "time": 64.2571029663086,
+    "frameNumber": 10969,
+    "upscalingType": 0,
+    "frameGenerationType": 0,
+    "FSR2Enabled": false,
+    "FSR2Quality": 0,
+    "FSR2Sharpness": 0.5,
+    "FSREnabled": false,
+    "DRSEnabled": false,
+    "rayTracingEnabled": false,
+
+Note on the preset name: the game's Low preset includes FSR 2.1 Auto, so with
+Resolution Scaling Off it labels the combination `Custom` (Texture Quality remains Low).
+Frame Generation Off, VSync off, fps cap off, RT off; `windowMode 1` = windowed borderless.
+
+## Files
+
+- `summary.json` — as written by the game.
+- `results.png` — results screen: Average 170.70 / Min 126.39 / Max 222.92, 10,969 frames,
+  64.26 s; Settings: Preset Custom, Texture Low, 1280x720, Windowed Borderless, VSync No,
+  Max FPS No, Frame Generation No, **Resolution Scaling: No**, Ray Tracing No.
+- `settings-graphics.png` — GRAPHICS tab before the run: Resolution Scaling **Off**,
+  Quick Preset Custom, Texture Quality Low, Ray Tracing Off.
