@@ -20,7 +20,7 @@
 #include <sys/stat.h>
 
 #ifndef RTX_EXPORT_CP
-#define RTX_EXPORT_CP "/srv/nfs/rtx6000"
+#define RTX_EXPORT_CP "/srv/nfs/staging"
 #endif
 
 #ifndef RTX_EXPORT_GAME
