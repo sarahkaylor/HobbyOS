@@ -1507,28 +1507,39 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
   if (rc < 0) {
     uart_puts("[NV] FAIL: timeout/error waiting for GSP_INIT_DONE\n");
     nv_gsp_rpc_dump_queues();
-    static const struct { const char *name; const struct nv_dma_buf *buf; } logs[3] = {
-        {"LOGINIT", &g_loginit_buf},
-        {"LOGINTR", &g_logintr_buf},
-        {"LOGRM", &g_logrm_buf},
+    static const struct {
+      const char *name;
+      const struct nv_dma_buf *buf;
+      uint32_t max_q;
+    } logs[3] = {
+        {"LOGINIT", &g_loginit_buf, 400U},
+        {"LOGINTR", &g_logintr_buf, 128U},
+        {"LOGRM", &g_logrm_buf, 128U},
     };
     for (int l = 0; l < 3; l++) {
-      if (!logs[l].buf->virt || logs[l].buf->size < 0x1100U)
+      if (!logs[l].buf->virt || logs[l].buf->size < 16U)
         continue;
-      const volatile uint64_t *hdr64 = (const volatile uint64_t *)logs[l].buf->virt;
-      const volatile uint64_t *rec = (const volatile uint64_t *)(logs[l].buf->virt + 0x1000U);
+      const volatile uint64_t *hdr64 =
+          (const volatile uint64_t *)logs[l].buf->virt;
+      uint64_t put = hdr64[0];
+      uint64_t cap = (logs[l].buf->size / 8U) - 1U;
+      uint64_t cnt = put < cap ? put : cap;
+      if (cnt > logs[l].max_q)
+        cnt = logs[l].max_q;
       uart_puts("[NV] ");
       uart_puts(logs[l].name);
       uart_puts(" put=");
-      uart_print_hex(hdr64[0]);
+      uart_print_hex(put);
       uart_puts("\n");
-      for (int w = 0; w < 32; w += 4) {
-        uart_puts("[NV]   +");
-        uart_print_hex((uint64_t)(w * 8));
+      for (uint64_t w = 1; w <= cnt; w += 4) {
+        uart_puts("[NV] ");
+        uart_puts(logs[l].name);
+        uart_puts(" +");
+        print_int((int)w);
         uart_puts(":");
-        for (int k = 0; k < 4; k++) {
+        for (uint64_t k = 0; k < 4 && (w + k) <= cnt; k++) {
           uart_puts(" ");
-          uart_print_hex(rec[w + k]);
+          uart_print_hex(hdr64[w + k]);
         }
         uart_puts("\n");
       }
