@@ -1487,6 +1487,19 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
   if (rc < 0)
     return rc;
 
+  /* Flush all DMA/GSP boot buffers so PCIe non-snoop reads never see stale lines. */
+  nv_clflush_range(g_shm_buf.virt, g_shm_buf.size);
+  nv_clflush_range(g_libos_buf.virt, g_libos_buf.size);
+  nv_clflush_range(g_rmargs_buf.virt, g_rmargs_buf.size);
+  nv_clflush_range(g_wpr_meta_buf.virt, g_wpr_meta_buf.size);
+  nv_clflush_range(g_boot_fw_buf.virt, g_boot_fw_buf.size);
+  nv_clflush_range(g_sig_buf.virt, g_sig_buf.size);
+  nv_clflush_range(g_rx3_lvl0.virt, g_rx3_lvl0.size);
+  nv_clflush_range(g_rx3_lvl1.virt, g_rx3_lvl1.size);
+  nv_clflush_range(g_rx3_lvl2.virt, g_rx3_lvl2.size);
+  for (uint32_t pi = 0; pi < g_fw_page_cnt; pi++)
+    nv_clflush_range(phys_to_virt(g_fw_page_phys[pi]), 4096U);
+
   /* M2 Boot SEC2 booter_load with WprMeta physical address. */
   rc = run_booter_on_sec2(&g_booter_load_buf,
                           (uint32_t)(g_wpr_meta_buf.phys & 0xFFFFFFFFULL),
@@ -1507,6 +1520,60 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
   if (rc < 0) {
     uart_puts("[NV] FAIL: timeout/error waiting for GSP_INIT_DONE\n");
     nv_gsp_rpc_dump_queues();
+    if (g_shm_buf.virt && g_shm_buf.size >= 0x43000U) {
+      const volatile uint64_t *ptes = (const volatile uint64_t *)g_shm_buf.virt;
+      const volatile uint64_t *cmd_tx64 = (const volatile uint64_t *)(g_shm_buf.virt + 0x1000U);
+      const volatile uint64_t *cmdq0 = (const volatile uint64_t *)(g_shm_buf.virt + 0x2000U);
+      const volatile uint64_t *msgq0 = (const volatile uint64_t *)(g_shm_buf.virt + 0x42000U);
+      const volatile uint32_t *cmdq0_32 = (const volatile uint32_t *)(g_shm_buf.virt + 0x2000U);
+      uint32_t rpc_len = cmdq0_32[14]; /* offset 48+8 = 56 -> dword 14 */
+      uint32_t msg_len = 48U + rpc_len;
+      uint32_t qwords_chk = (msg_len + 7U) / 8U;
+      if (qwords_chk > 512U)
+        qwords_chk = 512U;
+      uint64_t xsum = 0;
+      for (uint32_t qi = 0; qi < qwords_chk; qi++)
+        xsum ^= cmdq0[qi];
+      uint32_t xsum32 = (uint32_t)(xsum >> 32) ^ (uint32_t)(xsum & 0xFFFFFFFFULL);
+
+      uart_puts("[NV] SHM pa=");
+      uart_print_hex(g_shm_buf.phys);
+      uart_puts(" ptes=");
+      for (int i = 0; i < 4; i++) {
+        uart_puts(i ? "," : "");
+        uart_print_hex(ptes[i]);
+      }
+      uart_puts("\n[NV] cmd_tx:");
+      for (int i = 0; i < 4; i++) {
+        uart_puts(" ");
+        uart_print_hex(cmd_tx64[i]);
+      }
+      uart_puts("\n[NV] cmdq0 csum32=");
+      uart_print_hex(xsum32);
+      uart_puts(" msg_len=");
+      print_int((int)msg_len);
+      uart_puts("\n");
+      for (int w = 0; w < 16; w += 4) {
+        uart_puts("[NV] cmdq0 +");
+        print_int(w);
+        uart_puts(":");
+        for (int k = 0; k < 4; k++) {
+          uart_puts(" ");
+          uart_print_hex(cmdq0[w + k]);
+        }
+        uart_puts("\n");
+      }
+      for (int w = 0; w < 8; w += 4) {
+        uart_puts("[NV] msgq0 +");
+        print_int(w);
+        uart_puts(":");
+        for (int k = 0; k < 4; k++) {
+          uart_puts(" ");
+          uart_print_hex(msgq0[w + k]);
+        }
+        uart_puts("\n");
+      }
+    }
     static const struct {
       const char *name;
       const struct nv_dma_buf *buf;

@@ -24,6 +24,17 @@ static inline void nv_mdelay(uint64_t ms) {
   nv_udelay(ms * 1000ULL);
 }
 
+static inline void nv_clflush_range(const void *ptr, uint64_t len) {
+  if (!ptr || !len)
+    return;
+  uintptr_t p = (uintptr_t)ptr & ~63ULL;
+  uintptr_t end = (uintptr_t)ptr + len;
+  __asm__ volatile("mfence" ::: "memory");
+  for (; p < end; p += 64ULL)
+    __asm__ volatile("clflush (%0)" :: "r"(p) : "memory");
+  __asm__ volatile("mfence" ::: "memory");
+}
+
 /* Shared mutable hardware info owned by nv_pci.c */
 extern struct nv_hw_info g_nv_hw;
 
