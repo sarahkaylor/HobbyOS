@@ -235,6 +235,8 @@ int nv_gsp_rpc_init(struct nv_dma_buf *shm_buf, uint32_t cmdq_off,
   g_cmdq_seq = 0;
   g_rpc_seq = 0;
   g_init_done = 0;
+  nv_clflush_range(g_cmdq_base, GSP_PAGE_SIZE);
+  nv_clflush_range(g_msgq_base, GSP_PAGE_SIZE);
   return 0;
 }
 
@@ -694,6 +696,7 @@ static int cmdq_push_raw(struct nv_gsp_msg_hdr *msg) {
       chunk = rem;
 
     memcpy(cqe, (const uint8_t *)msg + off, chunk);
+    nv_clflush_range(cqe, chunk);
     wptr = (wptr + (chunk / GSP_PAGE_SIZE)) % g_q_cnt;
     off += chunk;
     rem -= chunk;
@@ -701,7 +704,7 @@ static int cmdq_push_raw(struct nv_gsp_msg_hdr *msg) {
 
   __asm__ volatile("mfence" ::: "memory");
   *g_cmdq_wptr = wptr;
-  __asm__ volatile("mfence" ::: "memory");
+  nv_clflush_range((const void *)g_cmdq_wptr, 64U);
 
   nv_wr32(NV_FLCN_GSP_BASE + 0x0C00U, 0x00000000U);
   rpc_free(msg);
