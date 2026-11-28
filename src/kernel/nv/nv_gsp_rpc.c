@@ -183,8 +183,13 @@ void nv_gsp_irq_notify(void) {
     volatile uint32_t *icr_lo = (volatile uint32_t *)phys_to_virt(0xFEE00300ULL);
     uint64_t rf;
     __asm__ volatile("pushfq; popq %0; cli" : "=r"(rf)::"memory");
+    for (int i = 0; i < 100000; i++) {
+      if ((*icr_lo & (1U << 12)) == 0)
+        break;
+      __asm__ volatile("pause" ::: "memory");
+    }
     *icr_hi = ((uint32_t)wcpu << 24);
-    *icr_lo = 0x00002081U;
+    *icr_lo = 0x00000081U;
     for (int i = 0; i < 10000; i++) {
       if ((*icr_lo & (1U << 12)) == 0)
         break;
