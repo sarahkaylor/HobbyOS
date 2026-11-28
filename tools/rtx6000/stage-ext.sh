@@ -89,14 +89,35 @@ fi
 # 5. AD102 GSP firmware blobs (host-only, never committed to git)
 if [ -d "$FW_DIR" ]; then
   fw_count=0
-  for fw in "$FW_DIR"/*.bin*; do
+  for fw in "$FW_DIR"/*.bin; do
     [ -f "$fw" ] || continue
     cp -Lf "$fw" "$DEST/EXT/fw/nvidia/ad102/gsp/"
     fw_count=$((fw_count + 1))
   done
+  if [ "$fw_count" -eq 0 ] && command -v zstd >/dev/null 2>&1; then
+    for fw in "$FW_DIR"/*.bin.zst; do
+      [ -f "$fw" ] || continue
+      base="$(basename "$fw" .zst)"
+      zstd -q -d -f "$fw" -o "$DEST/EXT/fw/nvidia/ad102/gsp/$base"
+      fw_count=$((fw_count + 1))
+    done
+  fi
   say "staged $fw_count GSP firmware blob(s) from $FW_DIR"
 else
   say "note: $FW_DIR not present here (GSP firmware staged separately on target host)"
+fi
+
+# 6. Optional ext2 cpdata.img generation (populates /EXT directly so kernel
+#    nv_gsp_init() sees /EXT/fw/nvidia/ad102/gsp/*-570.144.bin before NFS).
+if [ -n "${STAGE_EXT_IMG:-}" ]; then
+  PATH="/usr/sbin:/sbin:$PATH"
+  command -v mke2fs >/dev/null 2>&1 || die "STAGE_EXT_IMG requires mke2fs (e2fsprogs)"
+  ext_sz="${STAGE_EXT_SIZE:-8G}"
+  rm -f "$STAGE_EXT_IMG"
+  truncate -s "$ext_sz" "$STAGE_EXT_IMG"
+  mke2fs -q -F -t ext2 -b 4096 -I 256 -O ^dir_index -m 0 -L cpdata \
+    -E root_owner=0:0 -d "$DEST/EXT" "$STAGE_EXT_IMG"
+  say "populated ext2 image $STAGE_EXT_IMG ($ext_sz) from $DEST/EXT"
 fi
 
 say "stage-ext complete at $DEST"

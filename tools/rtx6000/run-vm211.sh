@@ -58,7 +58,8 @@ do_cpdata() {
   fi
   rm -f "$CPDATA_IMG"
   truncate -s "$CPDATA_SIZE" "$CPDATA_IMG"
-  mke2fs -q -t ext2 -d "$EXT_TREE" -L EXT "$CPDATA_IMG" || die "mke2fs failed on $CPDATA_IMG"
+  PATH="/usr/sbin:/sbin:$PATH" mke2fs -q -F -t ext2 -b 4096 -I 256 -O ^dir_index -m 0 \
+    -L cpdata -E root_owner=0:0 -d "$EXT_TREE" "$CPDATA_IMG" || die "mke2fs failed on $CPDATA_IMG"
   say "built ext2 /EXT image $CPDATA_IMG ($CPDATA_SIZE) with $(ls "$EXT_TREE/fw/nvidia/ad102/gsp" | wc -l) fw blobs"
 }
 
