@@ -51,12 +51,13 @@ X11_STAGE="$X11W/stage/CP/X11"
 
 mkdir -p "$DEST/CP/VK/lib/dri" "$DEST/CP/VK/share/vulkan/icd.d" \
          "$DEST/CP/X11" "$DEST/CP/P5/dxvk" "$DEST/CP/P5/vkd3d" \
-         "$DEST/EXT/fw/nvidia/ad102/gsp" "$DEST/EXT/pfx"
+         "$DEST/LIB64" "$DEST/EXT/fw/nvidia/ad102/gsp" "$DEST/EXT/pfx"
 
 # 1. Vulkan loader + headers + tools from vk-build (dereferenced, no symlinks)
 if [ -d "$LOADER_STAGE/lib" ]; then
   rsync -aL --delete --exclude='libvulkan_lvp*' "$LOADER_STAGE/" "$DEST/CP/VK/"
 fi
+mkdir -p "$DEST/CP/VK/lib/dri" "$DEST/CP/VK/share/vulkan/icd.d"
 
 # 2. Overlay our cross-built NVK + Zink libraries + ICD JSON
 cp -Lf "$NVK_STAGE/lib/libvulkan_nouveau.so" "$DEST/CP/VK/lib/"
@@ -98,5 +99,18 @@ if [ -d "$FW_DIR" ]; then
 else
   say "note: $FW_DIR not present here (GSP firmware staged separately on target host)"
 fi
+
+# 6. Pinned glibc 2.31 runtime libraries (dereferenced for NFS/FAT staging)
+GLIBC_DIR="$VKW/sysroot-glibc231/lib/x86_64-linux-gnu"
+if [ -d "$GLIBC_DIR" ]; then
+  for lib in libc.so.6 libm.so.6 libpthread.so.0 libdl.so.2 librt.so.1 \
+             libresolv.so.2 libnss_files.so.2 libgcc_s.so.1 ld-linux-x86-64.so.2; do
+    [ -e "$GLIBC_DIR/$lib" ] && cp -Lf "$GLIBC_DIR/$lib" "$DEST/LIB64/$lib"
+  done
+  say "staged glibc 2.31 runtime DSOs into $DEST/LIB64"
+fi
+
+# Ensure all staged files are world-readable for NFS all_squash exports
+chmod -R a+rX "$DEST/CP" "$DEST/LIB64" "$DEST/EXT"
 
 say "stage-ext complete at $DEST"
