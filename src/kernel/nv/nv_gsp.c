@@ -22,6 +22,8 @@
 #define NV2080_CTRL_CMD_PERF_BOOST                       0x2080200AU
 #define NV2080_CTRL_CMD_PERF_SET_POWERSTATE              0x2080205BU
 #define NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE          0x20802068U
+#define NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA   0x20800AFEU
+#define NV2080_CTRL_CMD_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL 0x20800AFFU
 
 #define NV2080_CTRL_PERF_POWER_SOURCE_AC                 0x00000000U
 #define NV_PTRIM_SYS_GPCPLL_COEFF                        0x00137004U
@@ -1196,6 +1198,290 @@ static int fetch_static_info_and_intr(uint64_t heap_addr) {
   return 0;
 }
 
+/* ---- GSP-RM User Shared Data (NV00DE / RUSD) live clock telemetry ---- */
+
+#define NV00DE_RUSD_POLL_CLOCK   0x01ULL
+#define NV00DE_RUSD_POLL_PERF    0x02ULL
+#define NV00DE_RUSD_POLL_MEMORY  0x04ULL
+#define NV00DE_RUSD_POLL_POWER   0x08ULL
+#define NV00DE_RUSD_POLL_THERMAL 0x10ULL
+
+#define RUSD_SEQ_START           0xFF00000000000000ULL
+
+struct nv_rusd_bar1_info {
+  volatile uint64_t ts;
+  uint32_t bar1Size;
+  uint32_t bar1AvailSize;
+};
+
+struct nv_rusd_pma_info {
+  volatile uint64_t ts;
+  uint64_t totalPmaMemory;
+  uint64_t freePmaMemory;
+};
+
+struct nv_rusd_shadow_err {
+  volatile uint64_t ts;
+  uint32_t shadowErrContVal;
+};
+
+struct nv_rusd_gr_info {
+  volatile uint64_t ts;
+  uint8_t bCtxswLoggingEnabled;
+};
+
+struct nv_rusd_clk_public_infos {
+  volatile uint64_t ts;
+  uint32_t targetClkMHz[4]; /* 0=GRAPHICS, 1=MEMORY, 2=VIDEO, 3=SM */
+};
+
+struct nv_rusd_clk_throttle {
+  volatile uint64_t ts;
+  uint32_t reasonMask;
+};
+
+struct nv_rusd_perf_util {
+  volatile uint64_t ts;
+  uint32_t gpuPercentBusy;
+  uint32_t memoryPercentBusy;
+  struct {
+    uint32_t clkPercentBusy;
+    uint32_t samplingPeriodUs;
+  } engUtil[4];
+};
+
+struct nv_rusd_mem_ecc {
+  volatile uint64_t ts;
+  struct {
+    uint64_t correctedVolatile;
+    uint64_t correctedAggregate;
+    uint64_t uncorrectedVolatile;
+    uint64_t uncorrectedAggregate;
+  } count[3];
+};
+
+struct nv_rusd_cur_pstate {
+  volatile uint64_t ts;
+  uint32_t currentPstate;
+};
+
+struct nv_rusd_power_limits {
+  volatile uint64_t ts;
+  uint32_t requestedmW;
+  uint32_t enforcedmW;
+};
+
+struct nv_rusd_temperature {
+  volatile uint64_t ts;
+  int32_t temperature; /* 24.8 fixed-point deg C */
+};
+
+struct nv_rusd_mem_row_remap {
+  volatile uint64_t ts;
+  uint32_t hist[5];
+  uint32_t corrRows;
+  uint32_t uncorrRows;
+  uint8_t isPending;
+  uint8_t hasFailure;
+};
+
+struct nv_rusd_avg_power {
+  volatile uint64_t ts;
+  uint32_t averageGpuPower;
+  uint32_t averageModulePower;
+  uint32_t averageMemoryPower;
+};
+
+struct nv_rusd_inst_power {
+  volatile uint64_t ts;
+  uint32_t instGpuPower;
+  uint32_t instModulePower;
+  uint32_t instCpuPower;
+};
+
+struct nv_rusd_pcie_data {
+  volatile uint64_t ts;
+  uint32_t data[9];
+};
+
+struct nv_rusd_shared_data {
+  struct nv_rusd_bar1_info bar1MemoryInfo __attribute__((aligned(8)));
+  struct nv_rusd_pma_info pmaMemoryInfo __attribute__((aligned(8)));
+  struct nv_rusd_shadow_err shadowErrCont __attribute__((aligned(8)));
+  struct nv_rusd_gr_info grInfo __attribute__((aligned(8)));
+  struct nv_rusd_clk_public_infos clkPublicDomainInfos __attribute__((aligned(8)));
+  struct nv_rusd_clk_throttle clkThrottleReason __attribute__((aligned(8)));
+  struct nv_rusd_perf_util perfDevUtil __attribute__((aligned(8)));
+  struct nv_rusd_mem_ecc memEcc __attribute__((aligned(8)));
+  struct nv_rusd_cur_pstate perfCurrentPstate __attribute__((aligned(8)));
+  struct nv_rusd_power_limits powerLimitGpu __attribute__((aligned(8)));
+  struct nv_rusd_temperature temperatures[2] __attribute__((aligned(8)));
+  struct nv_rusd_mem_row_remap memRowRemap __attribute__((aligned(8)));
+  struct nv_rusd_avg_power avgPowerUsage __attribute__((aligned(8)));
+  struct nv_rusd_inst_power instPowerUsage __attribute__((aligned(8)));
+  struct nv_rusd_pcie_data pciBusData __attribute__((aligned(8)));
+};
+
+_Static_assert(sizeof(struct nv_rusd_shared_data) <= 4096U, "RUSD size");
+_Static_assert(__builtin_offsetof(struct nv_rusd_shared_data,
+                                  clkPublicDomainInfos) == 72U,
+               "RUSD clkPublicDomainInfos offset");
+_Static_assert(__builtin_offsetof(struct nv_rusd_shared_data,
+                                  perfCurrentPstate) == 264U,
+               "RUSD perfCurrentPstate offset");
+_Static_assert(__builtin_offsetof(struct nv_rusd_shared_data,
+                                  avgPowerUsage) == 368U,
+               "RUSD avgPowerUsage offset");
+
+static struct nv_dma_buf g_rusd_buf;
+static int g_rusd_active;
+
+static int rusd_ts_valid(uint64_t ts) {
+  if (ts == 0ULL || ts == ~0ULL)
+    return 0;
+  if (ts >= RUSD_SEQ_START && (ts & 1ULL))
+    return 0;
+  return 1;
+}
+
+static int rusd_read_field(const void *src, void *dst, uint32_t len) {
+  const volatile uint64_t *ts_ptr = (const volatile uint64_t *)src;
+  for (int attempt = 0; attempt < 10; attempt++) {
+    uint64_t ts0 = *ts_ptr;
+    __asm__ volatile("lfence" ::: "memory");
+    if (!rusd_ts_valid(ts0))
+      continue;
+    memcpy(dst, src, len);
+    __asm__ volatile("lfence" ::: "memory");
+    if (ts0 == *ts_ptr)
+      return 1;
+  }
+  return 0;
+}
+
+static int init_rusd_telemetry(void) {
+  if (g_rusd_active)
+    return 0;
+  if (!g_nv_hw.internal_client || !g_nv_hw.internal_subdevice)
+    return -19;
+  if (nv_dma_alloc(&g_rusd_buf, 4096U) < 0)
+    return -12;
+  nv_clflush_range(g_rusd_buf.virt, 4096U);
+
+  struct {
+    uint64_t physAddr;
+  } init_p = { g_rusd_buf.phys };
+  int init_rc = nv_gsp_rm_ctrl(g_nv_hw.internal_client,
+                               g_nv_hw.internal_subdevice,
+                               NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA,
+                               &init_p, sizeof(init_p));
+  if (init_rc < 0) {
+    uart_puts("[NV] RUSD init rc=");
+    print_int(init_rc);
+    uart_puts("\n");
+    return init_rc;
+  }
+
+  struct {
+    uint64_t polledDataMask;
+    uint32_t pollFrequencyMs;
+    uint32_t pad;
+  } poll_p = {
+      NV00DE_RUSD_POLL_CLOCK | NV00DE_RUSD_POLL_PERF |
+          NV00DE_RUSD_POLL_MEMORY | NV00DE_RUSD_POLL_POWER |
+          NV00DE_RUSD_POLL_THERMAL,
+      50U,
+      0U,
+  };
+  int poll_rc = nv_gsp_rm_ctrl(
+      g_nv_hw.internal_client, g_nv_hw.internal_subdevice,
+      NV2080_CTRL_CMD_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL, &poll_p,
+      sizeof(poll_p));
+  uart_puts("[NV] RUSD telemetry init_rc=");
+  print_int(init_rc);
+  uart_puts(" poll_rc=");
+  print_int(poll_rc);
+  uart_puts("\n");
+  if (poll_rc == 0)
+    g_rusd_active = 1;
+  return poll_rc;
+}
+
+int nv_gsp_get_clocks(struct nv_clock_info *out) {
+  if (!out)
+    return -22;
+  memset(out, 0, sizeof(*out));
+  if (!g_rusd_active || !g_rusd_buf.virt)
+    return -19;
+
+  nv_clflush_range(g_rusd_buf.virt, sizeof(struct nv_rusd_shared_data));
+  const struct nv_rusd_shared_data *sd =
+      (const struct nv_rusd_shared_data *)g_rusd_buf.virt;
+
+  struct nv_rusd_clk_public_infos clk;
+  if (rusd_read_field(&sd->clkPublicDomainInfos, &clk, sizeof(clk))) {
+    out->valid = 1;
+    out->gpc_mhz = clk.targetClkMHz[0];
+    out->mclk_mhz = clk.targetClkMHz[1];
+    out->video_mhz = clk.targetClkMHz[2];
+    out->sm_mhz = clk.targetClkMHz[3];
+  }
+
+  struct nv_rusd_cur_pstate pst;
+  if (rusd_read_field(&sd->perfCurrentPstate, &pst, sizeof(pst)))
+    out->pstate = pst.currentPstate;
+
+  struct nv_rusd_clk_throttle thr;
+  if (rusd_read_field(&sd->clkThrottleReason, &thr, sizeof(thr)))
+    out->throttle = thr.reasonMask;
+
+  struct nv_rusd_perf_util util;
+  if (rusd_read_field(&sd->perfDevUtil, &util, sizeof(util))) {
+    out->gpu_busy_pct = util.gpuPercentBusy;
+    out->mem_busy_pct = util.memoryPercentBusy;
+  }
+
+  struct nv_rusd_avg_power pwr;
+  if (rusd_read_field(&sd->avgPowerUsage, &pwr, sizeof(pwr)))
+    out->power_mw = pwr.averageGpuPower;
+
+  struct nv_rusd_temperature temp;
+  if (rusd_read_field(&sd->temperatures[0], &temp, sizeof(temp)))
+    out->temp_c = temp.temperature >> 8;
+
+  return out->valid ? 0 : -11;
+}
+
+void nv_gsp_log_clocks(const char *tag) {
+  struct nv_clock_info ci;
+  int rc = nv_gsp_get_clocks(&ci);
+  if (rc < 0 && rc != -11)
+    return;
+  uart_puts("[NV] CLK(");
+  uart_puts(tag ? tag : "?");
+  uart_puts("): valid=");
+  print_int((int)ci.valid);
+  uart_puts(" pstate=0x");
+  uart_print_hex(ci.pstate);
+  uart_puts(" gpc=");
+  print_int((int)ci.gpc_mhz);
+  uart_puts("MHz mclk=");
+  print_int((int)ci.mclk_mhz);
+  uart_puts("MHz sm=");
+  print_int((int)ci.sm_mhz);
+  uart_puts("MHz vid=");
+  print_int((int)ci.video_mhz);
+  uart_puts("MHz busy=");
+  print_int((int)ci.gpu_busy_pct);
+  uart_puts("% pwr=");
+  print_int((int)ci.power_mw);
+  uart_puts("mW temp=");
+  print_int((int)ci.temp_c);
+  uart_puts("C thr=0x");
+  uart_print_hex(ci.throttle);
+  uart_puts("\n");
+}
+
 int nv_perf_boost(int enable) {
   if (!g_nv_hw.internal_client || !g_nv_hw.internal_subdevice)
     return -19;
@@ -1318,6 +1604,20 @@ int nv_perf_boost(int enable) {
   uart_puts("->0x");
   uart_print_hex(pll_after);
   uart_puts("\n");
+
+  if (g_rusd_active && g_rusd_buf.virt) {
+    const struct nv_rusd_shared_data *sd =
+        (const struct nv_rusd_shared_data *)g_rusd_buf.virt;
+    uint64_t ts0 = sd->clkPublicDomainInfos.ts;
+    for (int t = 0; t < 150; t++) {
+      nv_mdelay(2);
+      nv_clflush_range((const void *)&sd->clkPublicDomainInfos, 32U);
+      uint64_t ts1 = sd->clkPublicDomainInfos.ts;
+      if (rusd_ts_valid(ts1) && ts1 != ts0)
+        break;
+    }
+    nv_gsp_log_clocks(enable ? "boost" : "clear");
+  }
   return rc;
 }
 
@@ -1638,7 +1938,8 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
   nv_dma_free(&g_boot_fw_buf);
   nv_dma_free(&g_libos_buf);
 
-  /* Raise GPU clocks/P-state out of P8 idle. */
+  /* Initialize GSP-RM User Shared Data clock/perf/power telemetry, then boost. */
+  (void)init_rusd_telemetry();
   (void)nv_perf_boost(1);
 
   uart_puts("[NV] GSP-RM READY: ");
@@ -1657,6 +1958,7 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
 }
 
 void nv_gsp_dump_logs(void) {
+  nv_gsp_log_clocks("diag");
   nv_gsp_rpc_dump_queues();
   nv_gsp_drain_events();
   static const struct {

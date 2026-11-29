@@ -107,6 +107,21 @@ struct nv_hw_info {
 
 typedef void (*nv_msi_sync_cb_t)(void);
 
+/* Live clock / P-state / power telemetry populated by GSP-RM RUSD (NV00DE). */
+struct nv_clock_info {
+  uint32_t valid;
+  uint32_t pstate;
+  uint32_t gpc_mhz;
+  uint32_t mclk_mhz;
+  uint32_t video_mhz;
+  uint32_t sm_mhz;
+  uint32_t throttle;
+  uint32_t gpu_busy_pct;
+  uint32_t mem_busy_pct;
+  uint32_t power_mw;
+  int32_t  temp_c;
+};
+
 #ifdef __x86_64__
 
 /* Top-level driver initialization (called from main.c).
@@ -142,6 +157,8 @@ int nv_gsp_update_bar_pde(uint32_t bar_idx, uint64_t entry_val, int page_shift);
 
 /* Clock / P-state control (boosts out of P8 idle to active clocks). */
 int nv_perf_boost(int enable);
+int nv_gsp_get_clocks(struct nv_clock_info *out);
+void nv_gsp_log_clocks(const char *tag);
 
 /* MSI / non-stall interrupt hook for @gpu-core fence/semaphore wakeups. */
 int nv_intr_enable_nonstall(void);
@@ -159,6 +176,8 @@ static inline uint32_t nv_rd32(uint32_t reg) { (void)reg; return 0xFFFFFFFFU; }
 static inline void nv_wr32(uint32_t reg, uint32_t val) { (void)reg; (void)val; }
 static inline uint64_t nv_rd64(uint32_t reg) { (void)reg; return 0xFFFFFFFFFFFFFFFFULL; }
 static inline void nv_wr64(uint32_t reg, uint64_t val) { (void)reg; (void)val; }
+static inline int nv_gsp_get_clocks(struct nv_clock_info *out) { (void)out; return -19; }
+static inline void nv_gsp_log_clocks(const char *tag) { (void)tag; }
 static inline void nv_gsp_dump_logs(void) {}
 
 #endif /* __x86_64__ */
