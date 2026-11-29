@@ -2047,24 +2047,26 @@ int nv_perf_boost(int enable) {
 }
 
 int nv_gsp_init(struct nv_vbios_info *vbios) {
-  static const char *const vers[3] = {"570.144", "535.113.01", ""};
+  static const char *const vers[] = {"570.144", "535.113.01", ""};
+  constexpr int FW_VER_COUNT = (int)(sizeof(vers) / sizeof(vers[0]));
+  constexpr int FW_VER_IDX_R570 = 0;
   const char *chosen_ver = 0;
 
   if (!ext2v_mounted()) {
     uart_puts("[NV] FAIL: /EXT not mounted, cannot load GSP firmware\n");
-    return -19;
+    return NV_ERR_NODEV;
   }
 
-  for (int i = 0; i < 3; i++) {
+  for (int i = 0; i < FW_VER_COUNT; i++) {
     if (load_fw_dma_file("booter_load", vers[i], &g_booter_load_buf) == 0) {
       chosen_ver = vers[i];
-      g_is_r570 = (i == 0);
+      g_is_r570 = (i == FW_VER_IDX_R570);
       break;
     }
   }
   if (!chosen_ver) {
     uart_puts("[NV] FAIL: missing booter_load firmware under /EXT/fw/\n");
-    return -2;
+    return NV_ERR_NOENT;
   }
   nv_strcpy(g_nv_hw.fw_ver, *chosen_ver ? chosen_ver : "custom",
             sizeof(g_nv_hw.fw_ver));
@@ -2073,7 +2075,7 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
   if (load_fw_dma_file("booter_unload", chosen_ver, &g_booter_unload_buf) < 0 ||
       load_fw_dma_file("bootloader", chosen_ver, &bl_raw) < 0) {
     uart_puts("[NV] FAIL: missing booter_unload or bootloader firmware\n");
-    return -2;
+    return NV_ERR_NOENT;
   }
 
   uint64_t elf_fw_size = 0;
@@ -2088,7 +2090,7 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
       (const struct rm_riscv_ucode_desc *)(bl_raw.virt + bl_hdr->header_offset);
   if (nv_dma_alloc(&g_boot_fw_buf, bl_hdr->data_size) < 0) {
     nv_dma_free(&bl_raw);
-    return -12;
+    return NV_ERR_NOMEM;
   }
   memcpy(g_boot_fw_buf.virt, bl_raw.virt + bl_hdr->data_offset, bl_hdr->data_size);
   uint32_t bl_code_off = bl_desc->monitorCodeOffset;
@@ -2097,35 +2099,41 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
   g_boot_app_version = bl_desc->appVersion;
   nv_dma_free(&bl_raw);
 
-  /* Shared cmdq/msgq + PTEs (0x40000 + 0x40000 + PTE pages) */
-  uint32_t q_sz = 0x40000U;
-  uint32_t pte_nr = (q_sz + q_sz) >> 12;
-  pte_nr += (pte_nr * 8U + 4095U) / 4096U;
-  uint32_t pte_sz = (pte_nr * 8U + 4095U) & ~4095U;
+  /*
+   * Shared RPC ring buffer layout:
+   *   [0 .. pte_sz)               self-describing 64-bit PTE array (covers PTEs + cmdq + statq)
+   *   [pte_sz .. pte_sz + q_sz)   host->GSP command queue (256 KiB)
+   *   [pte_sz + q_sz .. end)      GSP->host status/message queue (256 KiB)
+   */
+  uint32_t q_sz = GSP_RPC_QUEUE_SIZE;
+  uint32_t pte_nr = (q_sz + q_sz) >> NV_PAGE_SHIFT;
+  pte_nr += (pte_nr * NV_PTE_SIZE + NV_PAGE_MASK) / NV_PAGE_SIZE;
+  uint32_t pte_sz = (pte_nr * NV_PTE_SIZE + NV_PAGE_MASK) & ~NV_PAGE_MASK;
   if (nv_dma_alloc(&g_shm_buf, pte_sz + q_sz + q_sz) < 0)
-    return -12;
+    return NV_ERR_NOMEM;
 
   uint64_t *shm_ptes = (uint64_t *)g_shm_buf.virt;
   for (uint32_t i = 0; i < pte_nr; i++)
-    shm_ptes[i] = g_shm_buf.phys + ((uint64_t)i << 12);
+    shm_ptes[i] = g_shm_buf.phys + ((uint64_t)i << NV_PAGE_SHIFT);
 
   nv_gsp_rpc_init(&g_shm_buf, pte_sz, pte_sz + q_sz, q_sz);
 
-  /* Libos init args + LOGINIT/LOGINTR/LOGRM + RMARGS */
-  if (nv_dma_alloc(&g_libos_buf, 0x1000U) < 0 ||
-      nv_dma_alloc(&g_loginit_buf, 0x10000U) < 0 ||
-      nv_dma_alloc(&g_logintr_buf, 0x10000U) < 0 ||
-      nv_dma_alloc(&g_logrm_buf, 0x10000U) < 0 ||
-      nv_dma_alloc(&g_rmargs_buf, 0x1000U) < 0 ||
-      nv_dma_alloc(&g_wpr_meta_buf, 0x1000U) < 0)
-    return -12;
+  /* LibOS init args + LOGINIT/LOGINTR/LOGRM (64 KiB each) + RMARGS + WprMeta. */
+  if (nv_dma_alloc(&g_libos_buf, NV_PAGE_SIZE) < 0 ||
+      nv_dma_alloc(&g_loginit_buf, GSP_LIBOS_LOG_BUF_SIZE) < 0 ||
+      nv_dma_alloc(&g_logintr_buf, GSP_LIBOS_LOG_BUF_SIZE) < 0 ||
+      nv_dma_alloc(&g_logrm_buf, GSP_LIBOS_LOG_BUF_SIZE) < 0 ||
+      nv_dma_alloc(&g_rmargs_buf, NV_PAGE_SIZE) < 0 ||
+      nv_dma_alloc(&g_wpr_meta_buf, NV_PAGE_SIZE) < 0)
+    return NV_ERR_NOMEM;
 
-  create_pte_array((uint64_t *)(g_loginit_buf.virt + 8U), g_loginit_buf.phys,
-                   0x10000U);
-  create_pte_array((uint64_t *)(g_logintr_buf.virt + 8U), g_logintr_buf.phys,
-                   0x10000U);
-  create_pte_array((uint64_t *)(g_logrm_buf.virt + 8U), g_logrm_buf.phys,
-                   0x10000U);
+  /* Each LibOS log buffer starts with an 8 B `put` counter followed by its PTEs. */
+  create_pte_array((uint64_t *)(g_loginit_buf.virt + LIBOS_LOG_PTE_ARRAY_OFF),
+                   g_loginit_buf.phys, GSP_LIBOS_LOG_BUF_SIZE);
+  create_pte_array((uint64_t *)(g_logintr_buf.virt + LIBOS_LOG_PTE_ARRAY_OFF),
+                   g_logintr_buf.phys, GSP_LIBOS_LOG_BUF_SIZE);
+  create_pte_array((uint64_t *)(g_logrm_buf.virt + LIBOS_LOG_PTE_ARRAY_OFF),
+                   g_logrm_buf.phys, GSP_LIBOS_LOG_BUF_SIZE);
 
   if (g_is_r570) {
     struct gsp_args_r570 *args = (struct gsp_args_r570 *)g_rmargs_buf.virt;
@@ -2146,58 +2154,72 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
       (struct libos_mem_region_arg *)g_libos_buf.virt;
   largs[0].id8 = libos_id8("LOGINIT");
   largs[0].pa = g_loginit_buf.phys;
-  largs[0].size = 0x10000ULL;
-  largs[0].kind = 1;
-  largs[0].loc = 1;
+  largs[0].size = (uint64_t)GSP_LIBOS_LOG_BUF_SIZE;
+  largs[0].kind = LIBOS_MEM_REGION_CONTIGUOUS;
+  largs[0].loc = LIBOS_MEM_REGION_LOC_SYSMEM;
 
   largs[1].id8 = libos_id8("LOGINTR");
   largs[1].pa = g_logintr_buf.phys;
-  largs[1].size = 0x10000ULL;
-  largs[1].kind = 1;
-  largs[1].loc = 1;
+  largs[1].size = (uint64_t)GSP_LIBOS_LOG_BUF_SIZE;
+  largs[1].kind = LIBOS_MEM_REGION_CONTIGUOUS;
+  largs[1].loc = LIBOS_MEM_REGION_LOC_SYSMEM;
 
   largs[2].id8 = libos_id8("LOGRM");
   largs[2].pa = g_logrm_buf.phys;
-  largs[2].size = 0x10000ULL;
-  largs[2].kind = 1;
-  largs[2].loc = 1;
+  largs[2].size = (uint64_t)GSP_LIBOS_LOG_BUF_SIZE;
+  largs[2].kind = LIBOS_MEM_REGION_CONTIGUOUS;
+  largs[2].loc = LIBOS_MEM_REGION_LOC_SYSMEM;
 
   largs[3].id8 = libos_id8("RMARGS");
   largs[3].pa = g_rmargs_buf.phys;
-  largs[3].size = 0x1000ULL;
-  largs[3].kind = 1;
-  largs[3].loc = 1;
+  largs[3].size = (uint64_t)NV_PAGE_SIZE;
+  largs[3].kind = LIBOS_MEM_REGION_CONTIGUOUS;
+  largs[3].loc = LIBOS_MEM_REGION_LOC_SYSMEM;
 
-  /* Calculate AD102 WPR2 FB layout */
+  /*
+   * Calculate top-of-VRAM WPR2 + GSP firmware heap layout (packed top-down):
+   *   [0 .. nonwpr_addr)       usable VRAM for host/GPU allocations
+   *   [nonwpr_addr .. wpr2)    nonWprHeap (1 MiB)
+   *   [wpr2_addr .. wpr2_end)  WPR2 (hardware-protected region):
+   *       gsp_wpr_meta (1 MiB-aligned base)
+   *       gspFwHeap    (1 MiB-aligned; >= 170 MiB r570 / 84 MiB r535, scales with VRAM)
+   *       gspFw ELF    (64 KiB-aligned .fwimage copied from radix3 by booter_load)
+   *       bootBin      (4 KiB-aligned RISC-V bootloader)
+   *       FRTS         (1 MiB, 128 KiB-aligned; populated by FWSEC-FRTS)
+   *   [vga_base .. fb_size)    VGA workspace (from NV_PDISP_VGA_WORKSPACE_BASE)
+   */
   uint64_t fb_size = g_nv_hw.vram_total;
-  uint64_t vga_base = fb_size - 0x100000ULL;
-  uint32_t vga_reg = nv_rd32(0x625F04U);
-  if (vga_reg & 0x08U) {
-    uint64_t va = (uint64_t)(vga_reg & 0xFFFFFF00U) << 8;
-    vga_base = (va < vga_base) ? (fb_size - 0x20000ULL) : va;
+  uint64_t vga_base = fb_size - NV_VGA_WORKSPACE_DEFAULT_SIZE;
+  uint32_t vga_reg = nv_rd32(NV_PDISP_VGA_WORKSPACE_BASE);
+  if (vga_reg & NV_PDISP_VGA_WORKSPACE_STATUS_VALID) {
+    uint64_t va = (uint64_t)(vga_reg & NV_PDISP_VGA_WORKSPACE_ADDR_MASK)
+                  << NV_PDISP_VGA_WORKSPACE_ADDR_SHIFT;
+    vga_base = (va < vga_base) ? (fb_size - NV_VGA_WORKSPACE_FALLBACK_SIZE) : va;
   }
   uint64_t vga_size = fb_size - vga_base;
 
-  uint64_t frts_size = 0x100000ULL;
-  uint64_t frts_addr = (vga_base & ~0x1FFFFULL) - frts_size;
-  uint64_t boot_addr =
-      (frts_addr - g_boot_fw_buf.size) & ~0xFFFULL;
-  uint64_t elf_addr =
-      (boot_addr - elf_fw_size) & ~0xFFFFULL;
+  uint64_t frts_size = NV_GSP_FRTS_SIZE;
+  uint64_t frts_addr = (vga_base & ~NV_ALIGN_128K_MASK) - frts_size;
+  uint64_t boot_addr = (frts_addr - g_boot_fw_buf.size) & ~NV_ALIGN_4K_MASK;
+  uint64_t elf_addr = (boot_addr - elf_fw_size) & ~NV_ALIGN_64K_MASK;
 
-  uint64_t fb_gb = (fb_size + (1ULL << 30) - 1ULL) >> 30;
-  uint64_t os_carveout = g_is_r570 ? (22ULL << 20) : (20ULL << 20);
-  uint64_t min_mb = g_is_r570 ? 170ULL : 84ULL;
-  uint64_t per_gb = (((96ULL << 10) * fb_gb) + 0xFFFFFULL) & ~0xFFFFFULL;
-  uint64_t cli_alloc = (48ULL << 10) * 2048ULL;
-  uint64_t heap_want = os_carveout + (8ULL << 20) + per_gb + cli_alloc;
-  if (heap_want < (min_mb << 20))
-    heap_want = (min_mb << 20);
+  uint64_t fb_gb = (fb_size + NV_GIB_BYTES - 1ULL) >> NV_GIB_SHIFT;
+  uint64_t os_carveout =
+      g_is_r570 ? NV_GSP_HEAP_OS_CARVEOUT_R570 : NV_GSP_HEAP_OS_CARVEOUT_R535;
+  uint64_t min_heap = g_is_r570 ? NV_GSP_HEAP_MIN_R570 : NV_GSP_HEAP_MIN_R535;
+  uint64_t per_gb =
+      ((NV_GSP_HEAP_PER_GB_VRAM * fb_gb) + NV_ALIGN_1M_MASK) & ~NV_ALIGN_1M_MASK;
+  uint64_t cli_alloc =
+      NV_GSP_HEAP_CLIENT_ALLOC_UNIT * NV_GSP_HEAP_CLIENT_ALLOC_COUNT;
+  uint64_t heap_want = os_carveout + NV_GSP_HEAP_BASE_OVERHEAD + per_gb + cli_alloc;
+  if (heap_want < min_heap)
+    heap_want = min_heap;
 
-  uint64_t heap_addr = (elf_addr - heap_want) & ~0xFFFFFULL;
-  uint64_t heap_size = (elf_addr - heap_addr) & ~0xFFFFFULL;
-  uint64_t wpr2_addr = (heap_addr - sizeof(struct gsp_wpr_meta)) & ~0xFFFFFULL;
-  uint64_t nonwpr_size = 0x100000ULL;
+  uint64_t heap_addr = (elf_addr - heap_want) & ~NV_ALIGN_1M_MASK;
+  uint64_t heap_size = (elf_addr - heap_addr) & ~NV_ALIGN_1M_MASK;
+  uint64_t wpr2_addr =
+      (heap_addr - sizeof(struct gsp_wpr_meta)) & ~NV_ALIGN_1M_MASK;
+  uint64_t nonwpr_size = NV_GSP_NON_WPR_HEAP_SIZE;
   uint64_t nonwpr_addr = wpr2_addr - nonwpr_size;
 
   struct gsp_wpr_meta *meta = (struct gsp_wpr_meta *)g_wpr_meta_buf.virt;
@@ -2222,7 +2244,7 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
   meta->bootBinOffset = boot_addr;
   meta->frtsOffset = frts_addr;
   meta->frtsSize = frts_size;
-  meta->gspFwWprEnd = vga_base & ~0x1FFFFULL;
+  meta->gspFwWprEnd = vga_base & ~NV_ALIGN_128K_MASK;
   meta->fbSize = fb_size;
   meta->vgaWorkspaceOffset = vga_base;
   meta->vgaWorkspaceSize = vga_size;
@@ -2239,21 +2261,29 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
   uart_print_hex(heap_size);
   uart_puts("\n");
 
-  /* M1 WPR2 setup: run FWSEC-FRTS on GSP falcon! */
+  /* Stage M1: run FWSEC-FRTS on GSP Falcon to populate FRTS and establish WPR2. */
   rc = nv_fwsec_run_frts(vbios, frts_addr, (uint32_t)frts_size);
   if (rc < 0)
     return rc;
 
-  /* Reset GSP into RISC-V mode before booter runs, and point MAILBOX to libos. */
+  /*
+   * Stage M2 prep: reset GSP into RISC-V mode (BCR_CTRL) and pass the 64-bit PA
+   * of g_libos_buf (LOGINIT/LOGINTR/LOGRM/RMARGS descriptors) in GSP MAILBOX0/1
+   * before SEC2 booter_load unhalts the GSP RISC-V core.
+   */
   rc = nv_falcon_reset_and_enable(NV_FLCN_GSP_BASE, 0);
   if (rc < 0)
     return rc;
-  nv_mask32(NV_FLCN_GSP_BASE + 0x1668U, 0x00000111U, 0x00000111U);
-  nv_wr32(NV_FLCN_GSP_BASE + 0x040U, (uint32_t)(g_libos_buf.phys & 0xFFFFFFFFULL));
-  nv_wr32(NV_FLCN_GSP_BASE + 0x044U, (uint32_t)(g_libos_buf.phys >> 32));
+  nv_mask32(NV_FLCN_GSP_BASE + NV_PRISCV_RISCV_BCR_CTRL,
+            NV_PRISCV_BCR_CTRL_CORE_SELECT_RISCV,
+            NV_PRISCV_BCR_CTRL_CORE_SELECT_RISCV);
+  nv_wr32(NV_FLCN_GSP_BASE + NV_PFALCON_FALCON_MAILBOX0,
+          (uint32_t)(g_libos_buf.phys & NV_LO32_MASK));
+  nv_wr32(NV_FLCN_GSP_BASE + NV_PFALCON_FALCON_MAILBOX1,
+          (uint32_t)(g_libos_buf.phys >> NV_HI32_SHIFT));
   g_nv_hw.ready = 1;
 
-  /* Queue initial GSP-RM bootstrap RPCs before starting booter. */
+  /* Queue pre-boot GSP-RM bootstrap RPCs into cmdq before starting SEC2 booter. */
   rc = send_set_system_info();
   if (rc == 0)
     rc = send_set_registry();
@@ -2271,53 +2301,68 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
   nv_clflush_range(g_rx3_lvl1.virt, g_rx3_lvl1.size);
   nv_clflush_range(g_rx3_lvl2.virt, g_rx3_lvl2.size);
   for (uint32_t pi = 0; pi < g_fw_page_cnt; pi++)
-    nv_clflush_range(phys_to_virt(g_fw_page_phys[pi]), 4096U);
+    nv_clflush_range(phys_to_virt(g_fw_page_phys[pi]), NV_PAGE_SIZE);
 
-  /* M2 Boot SEC2 booter_load with WprMeta physical address. */
+  /*
+   * Stage M2: execute HS-signed booter_load on SEC2 with GspFwWprMeta PA in
+   * SEC2 MAILBOX0/1. SEC2 verifies .fwsignature_ad10x, copies the radix3 ELF
+   * and bootloader into WPR2, locks WPR2, and starts GSP RISC-V execution.
+   */
   rc = run_booter_on_sec2(&g_booter_load_buf,
-                          (uint32_t)(g_wpr_meta_buf.phys & 0xFFFFFFFFULL),
-                          (uint32_t)(g_wpr_meta_buf.phys >> 32));
+                          (uint32_t)(g_wpr_meta_buf.phys & NV_LO32_MASK),
+                          (uint32_t)(g_wpr_meta_buf.phys >> NV_HI32_SHIFT));
   if (rc < 0) {
     uart_puts("[NV] FAIL: SEC2 booter_load failed\n");
     return rc;
   }
 
-  nv_wr32(NV_FLCN_GSP_BASE + 0x080U, g_boot_app_version);
+  nv_wr32(NV_FLCN_GSP_BASE + NV_PFALCON_FALCON_OS, g_boot_app_version);
   if (!nv_gsp_riscv_active()) {
     uart_puts("[NV] FAIL: GSP RISC-V not active after booter_load\n");
-    return -5;
+    return NV_ERR_IO;
   }
 
   uart_puts("[NV] GSP RISC-V booted, awaiting GSP_INIT_DONE...\n");
-  rc = nv_gsp_poll_msg(NV_VGPU_MSG_EVENT_GSP_INIT_DONE, 15000);
+  rc = nv_gsp_poll_msg(NV_VGPU_MSG_EVENT_GSP_INIT_DONE, GSP_INIT_DONE_TIMEOUT_MS);
   if (rc < 0) {
     uart_puts("[NV] FAIL: timeout/error waiting for GSP_INIT_DONE\n");
     nv_gsp_rpc_dump_queues();
-    if (g_shm_buf.virt && g_shm_buf.size >= 0x43000U) {
+    if (g_shm_buf.virt && g_shm_buf.size >= GSP_SHM_DIAG_MIN_SIZE) {
+      constexpr int DUMP_COLS = 4;
+      constexpr int DUMP_PTE_COUNT = 4;
+      constexpr int DUMP_TX_QWORDS = 4;
+      constexpr int DUMP_CMDQ_QWORDS = 16;
+      constexpr int DUMP_MSGQ_QWORDS = 8;
+
       const volatile uint64_t *ptes = (const volatile uint64_t *)g_shm_buf.virt;
-      const volatile uint64_t *cmd_tx64 = (const volatile uint64_t *)(g_shm_buf.virt + 0x1000U);
-      const volatile uint64_t *cmdq0 = (const volatile uint64_t *)(g_shm_buf.virt + 0x2000U);
-      const volatile uint64_t *msgq0 = (const volatile uint64_t *)(g_shm_buf.virt + 0x42000U);
-      const volatile uint32_t *cmdq0_32 = (const volatile uint32_t *)(g_shm_buf.virt + 0x2000U);
-      uint32_t rpc_len = cmdq0_32[14]; /* offset 48+8 = 56 -> dword 14 */
-      uint32_t msg_len = 48U + rpc_len;
-      uint32_t qwords_chk = (msg_len + 7U) / 8U;
-      if (qwords_chk > 512U)
-        qwords_chk = 512U;
+      const volatile uint64_t *cmd_tx64 =
+          (const volatile uint64_t *)(g_shm_buf.virt + GSP_SHM_CMDQ_TX_HDR_OFF);
+      const volatile uint64_t *cmdq0 =
+          (const volatile uint64_t *)(g_shm_buf.virt + GSP_SHM_CMDQ_MSG0_OFF);
+      const volatile uint64_t *msgq0 =
+          (const volatile uint64_t *)(g_shm_buf.virt + GSP_SHM_MSGQ_MSG0_OFF);
+      const volatile uint32_t *cmdq0_32 =
+          (const volatile uint32_t *)(g_shm_buf.virt + GSP_SHM_CMDQ_MSG0_OFF);
+      uint32_t rpc_len = cmdq0_32[GSP_MSG_RPC_LEN_DWORD_IDX];
+      uint32_t msg_len = GSP_MSG_HDR_BYTES + rpc_len;
+      uint32_t qwords_chk = (msg_len + NV_QWORD_MASK) / NV_QWORD_BYTES;
+      if (qwords_chk > GSP_MSG_DIAG_MAX_QWORDS)
+        qwords_chk = GSP_MSG_DIAG_MAX_QWORDS;
       uint64_t xsum = 0;
       for (uint32_t qi = 0; qi < qwords_chk; qi++)
         xsum ^= cmdq0[qi];
-      uint32_t xsum32 = (uint32_t)(xsum >> 32) ^ (uint32_t)(xsum & 0xFFFFFFFFULL);
+      uint32_t xsum32 = (uint32_t)(xsum >> NV_HI32_SHIFT) ^
+                        (uint32_t)(xsum & NV_LO32_MASK);
 
       uart_puts("[NV] SHM pa=");
       uart_print_hex(g_shm_buf.phys);
       uart_puts(" ptes=");
-      for (int i = 0; i < 4; i++) {
+      for (int i = 0; i < DUMP_PTE_COUNT; i++) {
         uart_puts(i ? "," : "");
         uart_print_hex(ptes[i]);
       }
       uart_puts("\n[NV] cmd_tx:");
-      for (int i = 0; i < 4; i++) {
+      for (int i = 0; i < DUMP_TX_QWORDS; i++) {
         uart_puts(" ");
         uart_print_hex(cmd_tx64[i]);
       }
@@ -2326,21 +2371,21 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
       uart_puts(" msg_len=");
       print_int((int)msg_len);
       uart_puts("\n");
-      for (int w = 0; w < 16; w += 4) {
+      for (int w = 0; w < DUMP_CMDQ_QWORDS; w += DUMP_COLS) {
         uart_puts("[NV] cmdq0 +");
         print_int(w);
         uart_puts(":");
-        for (int k = 0; k < 4; k++) {
+        for (int k = 0; k < DUMP_COLS; k++) {
           uart_puts(" ");
           uart_print_hex(cmdq0[w + k]);
         }
         uart_puts("\n");
       }
-      for (int w = 0; w < 8; w += 4) {
+      for (int w = 0; w < DUMP_MSGQ_QWORDS; w += DUMP_COLS) {
         uart_puts("[NV] msgq0 +");
         print_int(w);
         uart_puts(":");
-        for (int k = 0; k < 4; k++) {
+        for (int k = 0; k < DUMP_COLS; k++) {
           uart_puts(" ");
           uart_print_hex(msgq0[w + k]);
         }
@@ -2368,9 +2413,10 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
   {
     uint32_t lcap = nv_pci_pcie_link_cap();
     uint16_t sta_pre = nv_pci_pcie_link_sta();
-    uint32_t max_spd = lcap & 0xFU;
+    uint32_t max_spd = lcap & PCI_EXP_LNKCAP_MLS_MASK;
     int spd_rc = 0;
-    if (max_spd > 1U && max_spd <= 5U && (sta_pre & 0xFU) < max_spd) {
+    if (max_spd > PCIE_SPEED_GEN1 && max_spd <= PCIE_SPEED_GEN5 &&
+        (uint32_t)(sta_pre & PCI_EXP_LNKSTA_CLS_MASK) < max_spd) {
       struct { uint32_t busSpeed; } sp = { max_spd };
       spd_rc = nv_gsp_rm_ctrl(g_nv_hw.internal_client, g_nv_hw.internal_subdevice,
                               NV2080_CTRL_CMD_BUS_SET_PCIE_SPEED, &sp, sizeof(sp));
@@ -2383,9 +2429,9 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
     uart_puts("->0x");
     uart_print_hex(sta_post);
     uart_puts(" (Gen");
-    print_int((int)(sta_post & 0xFU));
+    print_int((int)(sta_post & PCI_EXP_LNKSTA_CLS_MASK));
     uart_puts("x");
-    print_int((int)((sta_post >> 4) & 0x3FU));
+    print_int((int)((sta_post >> PCI_EXP_LNKSTA_NLW_SHIFT) & PCI_EXP_LNKSTA_NLW_MASK));
     uart_puts(") spd_rc=");
     print_int(spd_rc);
     uart_puts("\n");
@@ -2395,7 +2441,7 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
   uart_puts("[NV] GSP-RM READY: ");
   uart_puts(g_nv_hw.gpu_name);
   uart_puts(" usable_fb=");
-  print_int((int)(g_nv_hw.vram_usable_size >> 20));
+  print_int((int)(g_nv_hw.vram_usable_size >> NV_MIB_SHIFT));
   uart_puts(" MiB GPC=");
   print_int((int)g_nv_hw.gpc_count);
   uart_puts(" TPC=");
@@ -2415,18 +2461,22 @@ void nv_gsp_dump_logs(void) {
     const char *name;
     const struct nv_dma_buf *buf;
     uint32_t max_q;
-  } logs[3] = {
-      {"LOGINIT", &g_loginit_buf, 400U},
-      {"LOGINTR", &g_logintr_buf, 128U},
-      {"LOGRM", &g_logrm_buf, 128U},
+  } logs[] = {
+      {"LOGINIT", &g_loginit_buf, GSP_DUMP_LOGINIT_MAX_QWORDS},
+      {"LOGINTR", &g_logintr_buf, GSP_DUMP_LOG_TAIL_QWORDS},
+      {"LOGRM", &g_logrm_buf, GSP_DUMP_LOG_TAIL_QWORDS},
   };
-  for (int l = 0; l < 3; l++) {
-    if (!logs[l].buf->virt || logs[l].buf->size < 16U)
+  constexpr int LOG_COUNT = (int)(sizeof(logs) / sizeof(logs[0]));
+  constexpr uint64_t DUMP_COLS = 4ULL;
+
+  /* Qword 0 of each LibOS log buffer is the monotonic put index; qwords 1..cap hold entries. */
+  for (int l = 0; l < LOG_COUNT; l++) {
+    if (!logs[l].buf->virt || logs[l].buf->size < GSP_LOG_BUF_MIN_BYTES)
       continue;
     const volatile uint64_t *hdr64 =
         (const volatile uint64_t *)logs[l].buf->virt;
     uint64_t put = hdr64[0];
-    uint64_t cap = (logs[l].buf->size / 8U) - 1U;
+    uint64_t cap = (logs[l].buf->size / NV_QWORD_BYTES) - 1U;
     uint64_t n = put < cap ? put : cap;
     if (n > logs[l].max_q)
       n = logs[l].max_q;
@@ -2438,14 +2488,14 @@ void nv_gsp_dump_logs(void) {
     if (n == 0 || cap == 0)
       continue;
     uint64_t start_seq = (put > n) ? (put - n) : 0ULL;
-    for (uint64_t off = 0; off < n; off += 4) {
+    for (uint64_t off = 0; off < n; off += DUMP_COLS) {
       uint64_t seq_idx = start_seq + off + 1ULL;
       uart_puts("[NV] ");
       uart_puts(logs[l].name);
       uart_puts(" +");
       print_int((int)seq_idx);
       uart_puts(":");
-      for (uint64_t k = 0; k < 4 && (off + k) < n; k++) {
+      for (uint64_t k = 0; k < DUMP_COLS && (off + k) < n; k++) {
         uint64_t slot = ((start_seq + off + k) % cap) + 1ULL;
         uart_puts(" ");
         uart_print_hex(hdr64[slot]);
