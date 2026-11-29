@@ -40,10 +40,16 @@ static void drm_zero(void *dst, uint64_t len) {
   for (uint64_t i = 0; i < len; i++) p[i] = 0;
 }
 
-static void drm_copy(void *dst, const void *src, uint64_t len) {
-  uint8_t *d = (uint8_t *)dst;
-  const uint8_t *s = (const uint8_t *)src;
-  for (uint64_t i = 0; i < len; i++) d[i] = s[i];
+static void drm_copy_cstr(char *dst, uint64_t cap, const char *src) {
+  if (!dst || cap == 0) return;
+  uint64_t i = 0;
+  if (src) {
+    while (i + 1 < cap && src[i] != '\0') {
+      dst[i] = src[i];
+      i++;
+    }
+  }
+  dst[i] = '\0';
 }
 
 static int copy_str_to_user(struct process *p, uint64_t uptr, uint64_t *ulen_io,
@@ -128,16 +134,36 @@ static constexpr uint64_t NV_DRM_DEFAULT_GPC_COUNT     = 12ULL;
 static constexpr uint64_t NV_DRM_DEFAULT_TPC_COUNT     = 71ULL;
 static constexpr uint32_t NV_DRM_GRAPH_UNITS_TPC_SHIFT = 8u;
 static constexpr uint64_t NV_DRM_GRAPH_UNITS_GPC_MASK  = 0xFFULL;
-static constexpr uint64_t NV_DRM_DEFAULT_BAR1_SIZE     = 256ULL << 20;   /* 256 MiB */
 static constexpr uint64_t NV_DRM_MIN_VRAM_USED_REPORT  = NV_PAGE_64K;    /* NVK asserts VRAM_USED > 0 */
 
-/* RM engine type IDs, default engine classes, and initial subchannel handles. */
+/* Known Ada & Blackwell chipset IDs for NVIF DEVICE_V0_INFO chip strings. */
+static constexpr uint32_t NV_DRM_CHIP_AD102            = NV_CHIPSET_AD102;
+static constexpr uint32_t NV_DRM_CHIP_AD103            = 0x193u;
+static constexpr uint32_t NV_DRM_CHIP_AD104            = 0x194u;
+static constexpr uint32_t NV_DRM_CHIP_AD106            = 0x196u;
+static constexpr uint32_t NV_DRM_CHIP_AD107            = 0x197u;
+static constexpr uint32_t NV_DRM_CHIP_GB100            = 0x1A0u;
+static constexpr uint32_t NV_DRM_CHIP_GB102            = 0x1A2u;
+static constexpr uint32_t NV_DRM_CHIP_GB202            = NV_CHIPSET_GB202;
+static constexpr uint32_t NV_DRM_CHIP_GB203            = 0x1B3u;
+static constexpr uint32_t NV_DRM_CHIP_GB205            = 0x1B5u;
+static constexpr uint32_t NV_DRM_CHIP_GB206            = 0x1B6u;
+static constexpr uint32_t NV_DRM_CHIP_GB207            = 0x1B7u;
+
+/* RM engine type IDs, Ada & Blackwell engine classes, and initial subchannel handles. */
 static constexpr uint32_t NV_DRM_ENGINE_GRAPHICS       = 1u;             /* NV2080_ENGINE_TYPE_GRAPHICS */
 static constexpr uint32_t NV_DRM_ENGINE_COPY0          = 0x09u;          /* NV2080_ENGINE_TYPE_COPY0 */
 static constexpr uint32_t NV_DRM_DEFAULT_GR_CLASS      = 0xC997u;        /* ADA_A (3D) */
 static constexpr uint32_t NV_DRM_DEFAULT_CE_CLASS      = 0xC7B5u;        /* AMPERE_DMA_COPY_B */
 static constexpr uint32_t NV_DRM_DEFAULT_COMP_CLASS    = 0xC9C0u;        /* ADA_COMPUTE_A */
+static constexpr uint32_t NV_DRM_BLACKWELL_A_GR_CLASS  = 0xCD97u;        /* BLACKWELL_A */
+static constexpr uint32_t NV_DRM_BLACKWELL_B_GR_CLASS  = 0xCE97u;        /* BLACKWELL_B (GB202 conformant) */
+static constexpr uint32_t NV_DRM_BLACKWELL_A_CE_CLASS  = 0xC9B5u;        /* BLACKWELL_DMA_COPY_A */
+static constexpr uint32_t NV_DRM_BLACKWELL_B_CE_CLASS  = 0xCAB5u;        /* BLACKWELL_DMA_COPY_B */
+static constexpr uint32_t NV_DRM_BLACKWELL_A_COMP_CLASS = 0xCDC0u;       /* BLACKWELL_COMPUTE_A */
+static constexpr uint32_t NV_DRM_BLACKWELL_B_COMP_CLASS = 0xCEC0u;       /* BLACKWELL_COMPUTE_B */
 static constexpr uint32_t NV_DRM_CLASS_I2M_KEPLER      = 0xA140u;        /* KEPLER_INLINE_TO_MEMORY_B */
+static constexpr uint32_t NV_DRM_CLASS_I2M_BLACKWELL   = 0xCD40u;        /* BLACKWELL_INLINE_TO_MEMORY_A */
 static constexpr uint32_t NV_DRM_CLASS_TWOD_FERMI      = 0x902Du;        /* FERMI_TWOD_A */
 static constexpr uint32_t NV_DRM_SUBCH_HANDLE_GR       = 0x9001u;
 static constexpr uint32_t NV_DRM_SUBCH_HANDLE_CE       = 0x9002u;
@@ -468,10 +494,64 @@ const void *nv_drm_poll_key(struct file *f) {
 
 /* ---- Core Nouveau / DRM IOCTL Handlers ----------------------------------- */
 
+static uint32_t drm_gr_class(const struct nv_hw_info *hw) {
+  if (hw && hw->gr_class) return hw->gr_class;
+  if (hw && hw->arch >= NV_ARCH_BLACKWELL) return NV_DRM_BLACKWELL_B_GR_CLASS;
+  if (hw && nv_arch_is_blackwell(hw->arch)) return NV_DRM_BLACKWELL_A_GR_CLASS;
+  return NV_DRM_DEFAULT_GR_CLASS;
+}
+
+static uint32_t drm_ce_class(const struct nv_hw_info *hw) {
+  if (hw && hw->ce_class) return hw->ce_class;
+  if (hw && hw->arch >= NV_ARCH_BLACKWELL) return NV_DRM_BLACKWELL_B_CE_CLASS;
+  if (hw && nv_arch_is_blackwell(hw->arch)) return NV_DRM_BLACKWELL_A_CE_CLASS;
+  return NV_DRM_DEFAULT_CE_CLASS;
+}
+
+static uint32_t drm_comp_class(const struct nv_hw_info *hw) {
+  if (hw && hw->comp_class) return hw->comp_class;
+  if (hw && hw->arch >= NV_ARCH_BLACKWELL) return NV_DRM_BLACKWELL_B_COMP_CLASS;
+  if (hw && nv_arch_is_blackwell(hw->arch)) return NV_DRM_BLACKWELL_A_COMP_CLASS;
+  return NV_DRM_DEFAULT_COMP_CLASS;
+}
+
+static uint32_t drm_i2m_class(const struct nv_hw_info *hw) {
+  if (hw && hw->i2m_class) return hw->i2m_class;
+  if (hw && nv_arch_is_blackwell(hw->arch))
+    return NV_DRM_CLASS_I2M_BLACKWELL;
+  return NV_DRM_CLASS_I2M_KEPLER;
+}
+
+static uint8_t drm_device_family(const struct nv_hw_info *hw) {
+  if (hw && nv_arch_is_blackwell(hw->arch))
+    return NV_NVIF_DEVICE_INFO_BLACKWELL;
+  if (hw && hw->arch == NV_ARCH_HOPPER)
+    return NV_NVIF_DEVICE_INFO_HOPPER;
+  return NV_NVIF_DEVICE_INFO_ADA;
+}
+
+static const char *drm_chip_name(uint32_t chipset) {
+  switch (chipset) {
+  case NV_DRM_CHIP_AD102: return "AD102";
+  case NV_DRM_CHIP_AD103: return "AD103";
+  case NV_DRM_CHIP_AD104: return "AD104";
+  case NV_DRM_CHIP_AD106: return "AD106";
+  case NV_DRM_CHIP_AD107: return "AD107";
+  case NV_DRM_CHIP_GB100: return "GB100";
+  case NV_DRM_CHIP_GB102: return "GB102";
+  case NV_DRM_CHIP_GB202: return "GB202";
+  case NV_DRM_CHIP_GB203: return "GB203";
+  case NV_DRM_CHIP_GB205: return "GB205";
+  case NV_DRM_CHIP_GB206: return "GB206";
+  case NV_DRM_CHIP_GB207: return "GB207";
+  default:                return "AD102";
+  }
+}
+
 static int ensure_client_vmm(struct nv_drm_client *c) {
   if (c->vm_initialized)
     return 0;
-  /* Create a user 5-level GPU VMM with page tables in coherent sysmem (is_bar=0, sysmem_pts=1). */
+  /* Create a user GPU VMM (VER2 5-level on Ada, VER3 6-level on Blackwell) in sysmem. */
   if (nv_mmu_create_vmm(&c->vmm, 0, 1, 0, 0) != 0)
     return -ENOMEM;
   (void)nv_sync_map_into_vmm(&c->vmm);
@@ -489,7 +569,7 @@ static int handle_drm_version(struct process *p, uint64_t arg) {
   int rc;
   if ((rc = copy_str_to_user(p, v.name, &v.name_len, "nouveau")) != 0 ||
       (rc = copy_str_to_user(p, v.date, &v.date_len, "20120801")) != 0 ||
-      (rc = copy_str_to_user(p, v.desc, &v.desc_len, "nVidia Ada AD102")) != 0)
+      (rc = copy_str_to_user(p, v.desc, &v.desc_len, "nVidia Ada/Blackwell")) != 0)
     return rc;
   return vm_kwrite(p, arg, &v, sizeof(v)) == 0 ? 0 : -EFAULT;
 }
@@ -536,7 +616,7 @@ static int handle_nouveau_getparam(struct process *p, uint64_t arg) {
   case NV_NOUVEAU_GETPARAM_HAS_BO_USAGE:  gp.value = 1ULL; break;
   case NV_NOUVEAU_GETPARAM_HAS_PAGEFLIP:  gp.value = 1ULL; break;
   case NV_NOUVEAU_GETPARAM_EXEC_PUSH_MAX: gp.value = (uint64_t)NV_DRM_MAX_EXEC_PUSHES; break;
-  case NV_NOUVEAU_GETPARAM_VRAM_BAR_SIZE: gp.value = hw->bar1_size ? hw->bar1_size : NV_DRM_DEFAULT_BAR1_SIZE; break;
+  case NV_NOUVEAU_GETPARAM_VRAM_BAR_SIZE: gp.value = nv_bar1_managed_bytes(); break;
   case NV_NOUVEAU_GETPARAM_VRAM_USED: {
     uint64_t u = nv_vram_used_bytes();
     gp.value = u ? u : NV_DRM_MIN_VRAM_USED_REPORT;
@@ -957,9 +1037,9 @@ static int handle_channel_alloc(struct process *p, struct nv_drm_client *c,
   const struct nv_hw_info *hw = nv_get_hw_info();
   req.nr_subchan = 0;
   req.subchan[0].handle = NV_DRM_SUBCH_HANDLE_GR;
-  req.subchan[0].grclass = (hw && hw->gr_class) ? hw->gr_class : NV_DRM_DEFAULT_GR_CLASS;
+  req.subchan[0].grclass = drm_gr_class(hw);
   req.subchan[1].handle = NV_DRM_SUBCH_HANDLE_CE;
-  req.subchan[1].grclass = (hw && hw->ce_class) ? hw->ce_class : NV_DRM_DEFAULT_CE_CLASS;
+  req.subchan[1].grclass = drm_ce_class(hw);
   req.nr_subchan = NV_DRM_DEFAULT_NR_SUBCHAN;
 
   return vm_kwrite(p, arg, &req, sizeof(req)) == 0 ? 0 : -EFAULT;
@@ -1312,11 +1392,11 @@ static int handle_nvif(struct process *p, struct nv_drm_client *c,
     if (sz < off + sizeof(struct nv_nvif_ioctl_sclass_v0)) return -EINVAL;
     struct nv_nvif_ioctl_sclass_v0 *sc = (struct nv_nvif_ioctl_sclass_v0 *)(buf + off);
     int32_t cls[NV_DRM_NVIF_SCLASS_COUNT] = {
-      (int32_t)(hw && hw->ce_class ? hw->ce_class : NV_DRM_DEFAULT_CE_CLASS),
-      (int32_t)NV_DRM_CLASS_I2M_KEPLER,
+      (int32_t)drm_ce_class(hw),
+      (int32_t)drm_i2m_class(hw),
       (int32_t)NV_DRM_CLASS_TWOD_FERMI,
-      (int32_t)(hw && hw->gr_class ? hw->gr_class : NV_DRM_DEFAULT_GR_CLASS),
-      (int32_t)(hw && hw->comp_class ? hw->comp_class : NV_DRM_DEFAULT_COMP_CLASS),
+      (int32_t)drm_gr_class(hw),
+      (int32_t)drm_comp_class(hw),
     };
     uint32_t max_entries = (sz - off - (uint32_t)sizeof(*sc)) /
                            (uint32_t)sizeof(struct nv_nvif_ioctl_sclass_oclass_v0);
@@ -1340,19 +1420,21 @@ static int handle_nvif(struct process *p, struct nv_drm_client *c,
     uint32_t moff = off + (uint32_t)sizeof(*mt);
     if (mt->method == NV_NVIF_DEVICE_V0_INFO &&
         sz >= moff + sizeof(struct nv_nvif_device_info_v0)) {
-      constexpr char default_chip[] = "AD102";
-      constexpr char default_name[] = "RTX 6000 Ada";
       struct nv_nvif_device_info_v0 *di = (struct nv_nvif_device_info_v0 *)(buf + moff);
       drm_zero(di, sizeof(*di));
+      uint32_t chipset = (hw && hw->chipset) ? hw->chipset : NV_DRM_DEFAULT_CHIPSET_ID;
+      const char *chip_str = drm_chip_name(chipset);
+      uint64_t usable_vram = nv_vram_total_bytes();
       di->version = 0;
       di->platform = NV_NVIF_DEVICE_INFO_PCIE;
-      di->chipset = (uint16_t)(hw && hw->chipset ? hw->chipset : NV_DRM_DEFAULT_CHIPSET_ID);
+      di->chipset = (uint16_t)chipset;
       di->revision = hw ? hw->revision : NV_DRM_DEFAULT_REVISION;
-      di->family = NV_NVIF_DEVICE_INFO_ADA;
-      di->ram_size = nv_vram_total_bytes();
-      di->ram_user = nv_vram_total_bytes();
-      drm_copy(di->chip, default_chip, sizeof(default_chip));
-      drm_copy(di->name, hw && hw->gpu_name[0] ? hw->gpu_name : default_name, sizeof(default_name));
+      di->family = drm_device_family(hw);
+      di->ram_size = (hw && hw->vram_total) ? hw->vram_total : usable_vram;
+      di->ram_user = usable_vram ? usable_vram : di->ram_size;
+      drm_copy_cstr(di->chip, sizeof(di->chip), chip_str);
+      drm_copy_cstr(di->name, sizeof(di->name),
+                    (hw && hw->gpu_name[0]) ? hw->gpu_name : chip_str);
     } else if (mt->method == NV_NVIF_DEVICE_V0_TIME &&
                sz >= moff + sizeof(struct nv_nvif_device_time_v0)) {
       struct nv_nvif_device_time_v0 *dt = (struct nv_nvif_device_time_v0 *)(buf + moff);
@@ -1705,6 +1787,21 @@ static int nv_drm_ioctl_inner(struct process *p, int fd, unsigned long req,
         .ctxsw_size = NV_DRM_ZCULL_CTXSW_SIZE,
         .ctxsw_align = NV_DRM_ZCULL_CTXSW_ALIGN,
       };
+      struct nv_zcull_info live;
+      if (nv_chan_get_zcull_info(&live) == 0) {
+        zi.width_align_pixels = live.width_align_pixels;
+        zi.height_align_pixels = live.height_align_pixels;
+        zi.pixel_squares_by_aliquots = live.pixel_squares_by_aliquots;
+        zi.aliquot_total = live.aliquot_total;
+        zi.zcull_region_byte_multiplier = live.zcull_region_byte_multiplier;
+        zi.zcull_region_header_size = live.zcull_region_header_size;
+        zi.zcull_subregion_header_size = live.zcull_subregion_header_size;
+        zi.subregion_count = live.subregion_count;
+        zi.subregion_width_align_pixels = live.subregion_width_align_pixels;
+        zi.subregion_height_align_pixels = live.subregion_height_align_pixels;
+        if (live.ctxsw_size) zi.ctxsw_size = live.ctxsw_size;
+        if (live.ctxsw_align) zi.ctxsw_align = live.ctxsw_align;
+      }
       return vm_kwrite(p, arg, &zi, sizeof(zi)) == 0 ? 0 : -EFAULT;
     }
     case NV_DRM_NOUVEAU_NR_GEM_NEW:       return handle_gem_new(p, c, arg);

@@ -1,19 +1,22 @@
 /*
- * nv_bar.c - BAR2 kernel VRAM mapping and BAR1 WC user mapping for AD102.
+ * nv_bar.c - BAR2 kernel VRAM mapping and BAR1 WC user mapping (Ada AD102
+ *            and Blackwell GB202).
  *
  * - BAR2 (PCI BAR2/3, 32 MiB WC PAT4, halved to 16 MiB for driver use):
  *   Provides direct WC kernel CPU access to VRAM objects (instmem, page
  *   tables, etc.). When GSP-RM supplies `bar2_pde_base`, we wrap its
- *   pre-allocated PD3 tree directly instead of allocating a fresh PDB and
- *   overwriting `UPDATE_BAR_PDE`, because GSP-RM already populated the upper
- *   half (`pd3[1]`) and SPTs for its own internal BAR2 accesses. Bootstraps
- *   and updates VRAM page tables via PRAMIN (`NV_PBUS_BAR0_WINDOW`).
+ *   pre-allocated PD3 (VER2) / PD4 (VER3) tree directly instead of allocating
+ *   a fresh PDB and overwriting `UPDATE_BAR_PDE`, because GSP-RM already
+ *   populated the upper half for its own internal BAR2 accesses. Bootstraps
+ *   and updates VRAM page tables via PRAMIN.
  *
- * - BAR1 (PCI BAR1, 256 MiB managed in 64 KiB chunks, WC PAT4):
+ * - BAR1 (PCI BAR1, capped at 256 MiB managed in 64 KiB chunks, WC PAT4):
  *   Allocates contiguous 64 KiB aperture chunks from a flat bitmap (chunk 0
  *   reserved for selftest/flush readback), maps the backing VRAM via 4 KiB
  *   SPT entries with `kind = 6` (generic VRAM), and maps the resulting BAR1
  *   CPU physical range into user address spaces with PAT4 Write-Combining.
+ *   `nv_bar1_managed_bytes()` reports the managed cap to DRM UAPI so ReBAR
+ *   GPUs (32 GiB BAR1 on RTX 4090 / RTX 5090) never overrun the BAR1 bitmap.
  */
 
 #ifdef __x86_64__
@@ -57,19 +60,22 @@ static constexpr uint32_t NV_BAR1_WORDS         = NV_BAR1_CHUNKS / NV_U64_BITS;
 
 static constexpr uint64_t NV_BAR_SLOT0_MASK = 1ULL;
 
-/* ---- Turing/Ada 5-level MMU walk & encoding constants -------------------- */
-static constexpr uint32_t NV_MMU_PD3_SHIFT  = 47U;
-static constexpr uint32_t NV_MMU_PD3_MASK   = 0x3U;
-static constexpr uint32_t NV_MMU_PD2_SHIFT  = 38U;
-static constexpr uint32_t NV_MMU_PD2_MASK   = 0x1FFU;
-static constexpr uint32_t NV_MMU_PD1_SHIFT  = 29U;
-static constexpr uint32_t NV_MMU_PD1_MASK   = 0x1FFU;
-static constexpr uint32_t NV_MMU_PD0_SHIFT  = 21U;
-static constexpr uint32_t NV_MMU_PD0_MASK   = 0xFFU;
-static constexpr uint32_t NV_MMU_LPT_SHIFT  = 16U;
-static constexpr uint32_t NV_MMU_LPT_MASK   = 0x1FU;
-static constexpr uint32_t NV_MMU_SPT_SHIFT  = 12U;
-static constexpr uint32_t NV_MMU_SPT_MASK   = 0x1FFU;
+/* ---- MMU walk & encoding constants (VER2 5-level & VER3 6-level) --------- */
+static constexpr uint32_t NV_MMU_PD4_SHIFT      = 56U;
+static constexpr uint32_t NV_MMU_PD4_MASK       = 0x1U;
+static constexpr uint32_t NV_MMU_PD3_SHIFT      = 47U;
+static constexpr uint32_t NV_MMU_PD3_MASK       = 0x3U;
+static constexpr uint32_t NV_MMU_VER3_PD3_MASK  = 0x1FFU;
+static constexpr uint32_t NV_MMU_PD2_SHIFT      = 38U;
+static constexpr uint32_t NV_MMU_PD2_MASK       = 0x1FFU;
+static constexpr uint32_t NV_MMU_PD1_SHIFT      = 29U;
+static constexpr uint32_t NV_MMU_PD1_MASK       = 0x1FFU;
+static constexpr uint32_t NV_MMU_PD0_SHIFT      = 21U;
+static constexpr uint32_t NV_MMU_PD0_MASK       = 0xFFU;
+static constexpr uint32_t NV_MMU_LPT_SHIFT      = 16U;
+static constexpr uint32_t NV_MMU_LPT_MASK       = 0x1FU;
+static constexpr uint32_t NV_MMU_SPT_SHIFT      = 12U;
+static constexpr uint32_t NV_MMU_SPT_MASK       = 0x1FFU;
 
 static constexpr uint32_t NV_MMU_ENTRY_SIZE     = 8U;
 static constexpr uint32_t NV_MMU_PD0_ENTRY_SIZE = 16U;
@@ -83,22 +89,29 @@ static constexpr uint64_t NV_MMU_PDE_APERTURE_VRAM       = 1ULL;
 static constexpr uint64_t NV_MMU_PDE_ADDR_MASK           = 0x000FFFFFFFFFFFF0ULL;
 static constexpr uint32_t NV_MMU_PDE_ADDR_SHIFT          = 4U;
 
-/* AD102 PTE memory kind 6 = NV_MMU_PTE_KIND_GENERIC_MEMORY (linear/pitch VRAM). */
+/* PTE memory kind 6 = NV_MMU_PTE_KIND_GENERIC_MEMORY (linear/pitch VRAM on TU102..GB202). */
 static constexpr uint8_t  NV_MMU_KIND_GENERIC_VRAM = 6U;
 static constexpr int      NV_MMU_PD3_LEVEL_SHIFT   = 47;
+static constexpr int      NV_MMU_PD4_LEVEL_SHIFT   = 56;
 static constexpr uint32_t NV_BAR_IDX_1             = 1U;
 static constexpr uint32_t NV_BAR_IDX_2             = 2U;
 
-/* ---- AD102 VFN / PBUS / MMU diagnostic registers & instmem offsets ------- */
+/* ---- VFN / PBUS / MMU diagnostic registers & instmem offsets ------------- */
 static constexpr uint32_t NV_UFLUSH_FB_FLUSH         = 0x070000U;
-static constexpr uint32_t NV_VFN_BUS_BAR1_BLOCK      = 0xB80F40U;
-static constexpr uint32_t NV_VFN_BUS_BAR2_BLOCK      = 0xB80F48U;
-static constexpr uint32_t NV_VFN_BUS_BIND_STATUS     = 0xB80F50U;
+static constexpr uint32_t NV_VFN_BUS_BAR1_BLOCK      = 0xB80F40U; /* Ada / pre-Hopper */
+static constexpr uint32_t NV_VFN_BUS_BAR2_BLOCK      = 0xB80F48U; /* Ada / pre-Hopper */
+static constexpr uint32_t NV_VFN_BUS_BIND_STATUS     = 0xB80F50U; /* Ada / pre-Hopper */
+static constexpr uint32_t NV_VFN_BUS_BAR1_BLOCK_LO   = 0xB80F60U; /* Hopper/Blackwell */
+static constexpr uint32_t NV_VFN_BUS_BAR1_BLOCK_HI   = 0xB80F64U; /* Hopper/Blackwell */
+static constexpr uint32_t NV_VFN_BUS_BAR2_BLOCK_LO   = 0xB80F70U; /* Hopper/Blackwell */
+static constexpr uint32_t NV_VFN_BUS_BAR2_BLOCK_HI   = 0xB80F74U; /* Hopper/Blackwell */
 static constexpr uint32_t NV_VFN_MMU_FAULT_ADDR_LO   = 0xB83080U;
 static constexpr uint32_t NV_VFN_MMU_FAULT_INFO      = 0xB83090U;
 static constexpr uint32_t NV_VFN_MMU_FAULT_STATUS    = 0xB83094U;
 static constexpr uint32_t NV_VFN_MMU_INVALIDATE      = 0xB830B0U;
 static constexpr uint32_t NV_BUS_BAR_BLOCK_PTR_MASK  = 0x0FFFFFFFU;
+static constexpr uint64_t NV_BUS_BAR_BLOCK_LO_MASK   = ~NV_PAGE_4K_MASK;
+static constexpr uint32_t NV_BUS_BAR_BLOCK_HI_SHIFT  = 32U;
 
 static constexpr uint64_t NV_INST_PDB_OFF    = 0x200ULL;
 static constexpr uint64_t NV_INST_LIMIT_OFF  = 0x208ULL;
@@ -235,52 +248,84 @@ static uint64_t bar_walk_read(uint64_t pt_phys, int is_sysmem, uint32_t off) {
   return bar_vram_read64(0, pt_phys, is_sysmem, off);
 }
 
+static inline uint64_t bar_pde_addr(uint64_t pde, int mmu_ver, int is_big) {
+  if (mmu_ver == NV_MMU_VER3)
+    return pde & (is_big ? NV_MMU_VER3_ADDR_BIG_MASK : NV_MMU_VER3_ADDR_MASK);
+  return (pde & NV_MMU_PDE_ADDR_MASK) << NV_MMU_PDE_ADDR_SHIFT;
+}
+
+static inline int bar_pde_is_dir(uint64_t entry) {
+  return !(entry & NV_MMU_PTE_VALID) && (entry & NV_MMU_PDE_APERTURE_MASK) != 0ULL;
+}
+
+static inline int bar_pde_is_sysmem(uint64_t entry) {
+  return ((entry >> NV_MMU_PDE_APERTURE_SHIFT) &
+          NV_MMU_PDE_APERTURE_FIELD_MASK) != NV_MMU_PDE_APERTURE_VRAM;
+}
+
 static void bar_dump_vmm_walk(const char *tag, const struct nv_vmm *vmm,
                               uint64_t gpu_va) {
-  uint32_t i3 = (uint32_t)((gpu_va >> NV_MMU_PD3_SHIFT) & NV_MMU_PD3_MASK);
+  int ver = (vmm && vmm->mmu_ver == NV_MMU_VER3) ? NV_MMU_VER3 : NV_MMU_VER2;
+  uint32_t i4 = (uint32_t)((gpu_va >> NV_MMU_PD4_SHIFT) & NV_MMU_PD4_MASK);
+  uint32_t i3 = (uint32_t)((gpu_va >> NV_MMU_PD3_SHIFT) &
+                           (ver == NV_MMU_VER3 ? NV_MMU_VER3_PD3_MASK : NV_MMU_PD3_MASK));
   uint32_t i2 = (uint32_t)((gpu_va >> NV_MMU_PD2_SHIFT) & NV_MMU_PD2_MASK);
   uint32_t i1 = (uint32_t)((gpu_va >> NV_MMU_PD1_SHIFT) & NV_MMU_PD1_MASK);
   uint32_t i0 = (uint32_t)((gpu_va >> NV_MMU_PD0_SHIFT) & NV_MMU_PD0_MASK);
   uint32_t lpti = (uint32_t)((gpu_va >> NV_MMU_LPT_SHIFT) & NV_MMU_LPT_MASK);
   uint32_t spti = (uint32_t)((gpu_va >> NV_MMU_SPT_SHIFT) & NV_MMU_SPT_MASK);
-  uint64_t pd3_e = 0, pd2_e = 0, pd1_e = 0, pd0_w0 = 0, pd0_w1 = 0;
+  uint64_t pd4_e = 0, pd3_e = 0, pd2_e = 0, pd1_e = 0, pd0_w0 = 0, pd0_w1 = 0;
   uint64_t lpt_e = 0, spt_e = 0;
+
   if (vmm && vmm->used && vmm->pdb_phys) {
-    pd3_e = bar_walk_read(vmm->pdb_phys, vmm->pdb_sysmem, i3 * NV_MMU_ENTRY_SIZE);
-    if (!(pd3_e & NV_MMU_PTE_VALID) && (pd3_e & NV_MMU_PDE_APERTURE_MASK)) {
-      uint64_t p2 = (pd3_e & NV_MMU_PDE_ADDR_MASK) << NV_MMU_PDE_ADDR_SHIFT;
-      int sm2 = ((pd3_e >> NV_MMU_PDE_APERTURE_SHIFT) &
-                 NV_MMU_PDE_APERTURE_FIELD_MASK) != NV_MMU_PDE_APERTURE_VRAM;
-      pd2_e = bar_walk_read(p2, sm2, i2 * NV_MMU_ENTRY_SIZE);
-      if (!(pd2_e & NV_MMU_PTE_VALID) && (pd2_e & NV_MMU_PDE_APERTURE_MASK)) {
-        uint64_t p1 = (pd2_e & NV_MMU_PDE_ADDR_MASK) << NV_MMU_PDE_ADDR_SHIFT;
-        int sm1 = ((pd2_e >> NV_MMU_PDE_APERTURE_SHIFT) &
-                   NV_MMU_PDE_APERTURE_FIELD_MASK) != NV_MMU_PDE_APERTURE_VRAM;
-        pd1_e = bar_walk_read(p1, sm1, i1 * NV_MMU_ENTRY_SIZE);
-        if (!(pd1_e & NV_MMU_PTE_VALID) && (pd1_e & NV_MMU_PDE_APERTURE_MASK)) {
-          uint64_t p0 = (pd1_e & NV_MMU_PDE_ADDR_MASK) << NV_MMU_PDE_ADDR_SHIFT;
-          int sm0 = ((pd1_e >> NV_MMU_PDE_APERTURE_SHIFT) &
-                     NV_MMU_PDE_APERTURE_FIELD_MASK) != NV_MMU_PDE_APERTURE_VRAM;
-          pd0_w0 = bar_walk_read(p0, sm0, i0 * NV_MMU_PD0_ENTRY_SIZE + NV_MMU_PD0_LPT_OFF);
-          pd0_w1 = bar_walk_read(p0, sm0, i0 * NV_MMU_PD0_ENTRY_SIZE + NV_MMU_PD0_SPT_OFF);
-          if (!(pd0_w0 & NV_MMU_PTE_VALID) && (pd0_w0 & NV_MMU_PDE_APERTURE_MASK)) {
-            uint64_t lpt = (pd0_w0 & NV_MMU_PDE_ADDR_MASK) << NV_MMU_PDE_ADDR_SHIFT;
-            int sml = ((pd0_w0 >> NV_MMU_PDE_APERTURE_SHIFT) &
-                       NV_MMU_PDE_APERTURE_FIELD_MASK) != NV_MMU_PDE_APERTURE_VRAM;
-            lpt_e = bar_walk_read(lpt, sml, lpti * NV_MMU_ENTRY_SIZE);
-          }
-          if (!(pd0_w1 & NV_MMU_PTE_VALID) && (pd0_w1 & NV_MMU_PDE_APERTURE_MASK)) {
-            uint64_t spt = (pd0_w1 & NV_MMU_PDE_ADDR_MASK) << NV_MMU_PDE_ADDR_SHIFT;
-            int sms = ((pd0_w1 >> NV_MMU_PDE_APERTURE_SHIFT) &
-                       NV_MMU_PDE_APERTURE_FIELD_MASK) != NV_MMU_PDE_APERTURE_VRAM;
-            spt_e = bar_walk_read(spt, sms, spti * NV_MMU_ENTRY_SIZE);
+    uint64_t pd3_p = vmm->pdb_phys;
+    int pd3_sm = vmm->pdb_sysmem;
+    int have_pd3 = 1;
+    if (ver == NV_MMU_VER3) {
+      pd4_e = bar_walk_read(vmm->pdb_phys, vmm->pdb_sysmem, i4 * NV_MMU_ENTRY_SIZE);
+      if (bar_pde_is_dir(pd4_e)) {
+        pd3_p = bar_pde_addr(pd4_e, ver, 0);
+        pd3_sm = bar_pde_is_sysmem(pd4_e);
+      } else {
+        have_pd3 = 0;
+      }
+    }
+    if (have_pd3 && pd3_p) {
+      pd3_e = bar_walk_read(pd3_p, pd3_sm, i3 * NV_MMU_ENTRY_SIZE);
+      if (bar_pde_is_dir(pd3_e)) {
+        uint64_t p2 = bar_pde_addr(pd3_e, ver, 0);
+        int sm2 = bar_pde_is_sysmem(pd3_e);
+        pd2_e = bar_walk_read(p2, sm2, i2 * NV_MMU_ENTRY_SIZE);
+        if (bar_pde_is_dir(pd2_e)) {
+          uint64_t p1 = bar_pde_addr(pd2_e, ver, 0);
+          int sm1 = bar_pde_is_sysmem(pd2_e);
+          pd1_e = bar_walk_read(p1, sm1, i1 * NV_MMU_ENTRY_SIZE);
+          if (bar_pde_is_dir(pd1_e)) {
+            uint64_t p0 = bar_pde_addr(pd1_e, ver, 0);
+            int sm0 = bar_pde_is_sysmem(pd1_e);
+            pd0_w0 = bar_walk_read(p0, sm0, i0 * NV_MMU_PD0_ENTRY_SIZE + NV_MMU_PD0_LPT_OFF);
+            pd0_w1 = bar_walk_read(p0, sm0, i0 * NV_MMU_PD0_ENTRY_SIZE + NV_MMU_PD0_SPT_OFF);
+            if (bar_pde_is_dir(pd0_w0)) {
+              uint64_t lpt = bar_pde_addr(pd0_w0, ver, 1);
+              lpt_e = bar_walk_read(lpt, bar_pde_is_sysmem(pd0_w0),
+                                    lpti * NV_MMU_ENTRY_SIZE);
+            }
+            if (bar_pde_is_dir(pd0_w1)) {
+              uint64_t spt = bar_pde_addr(pd0_w1, ver, 0);
+              spt_e = bar_walk_read(spt, bar_pde_is_sysmem(pd0_w1),
+                                    spti * NV_MMU_ENTRY_SIZE);
+            }
           }
         }
       }
     }
   }
   uart_puts(tag);
+  uart_puts(" v"); print_int(ver);
   uart_puts(" pdb=0x"); uart_print_hex(vmm ? vmm->pdb_phys : 0);
+  if (ver == NV_MMU_VER3) {
+    uart_puts(" pd4=0x"); uart_print_hex(pd4_e);
+  }
   uart_puts(" pd3=0x"); uart_print_hex(pd3_e);
   uart_puts(" pd2=0x"); uart_print_hex(pd2_e);
   uart_puts(" pd1=0x"); uart_print_hex(pd1_e);
@@ -293,9 +338,18 @@ static void bar_dump_vmm_walk(const char *tag, const struct nv_vmm *vmm,
 
 void nv_bar2_dump_debug(uint64_t gpu_va) {
   const struct nv_hw_info *hw = nv_get_hw_info();
-  uint32_t b2blk = nv_rd32(NV_VFN_BUS_BAR2_BLOCK);
-  uint64_t inst_pa =
-      (uint64_t)(b2blk & NV_BUS_BAR_BLOCK_PTR_MASK) << NV_PAGE_4K_SHIFT;
+  int is_ver3 = (g_bar.bar2_vmm.mmu_ver == NV_MMU_VER3);
+  uint32_t b2blk = 0, b2lo = 0, b2hi = 0;
+  uint64_t inst_pa = 0;
+  if (is_ver3) {
+    b2lo = nv_rd32(NV_VFN_BUS_BAR2_BLOCK_LO);
+    b2hi = nv_rd32(NV_VFN_BUS_BAR2_BLOCK_HI);
+    inst_pa = ((uint64_t)b2hi << NV_BUS_BAR_BLOCK_HI_SHIFT) |
+              ((uint64_t)b2lo & NV_BUS_BAR_BLOCK_LO_MASK);
+  } else {
+    b2blk = nv_rd32(NV_VFN_BUS_BAR2_BLOCK);
+    inst_pa = (uint64_t)(b2blk & NV_BUS_BAR_BLOCK_PTR_MASK) << NV_PAGE_4K_SHIFT;
+  }
   uint64_t inst_pdb = 0, inst_lim = 0, inst_2a0 = 0, b2_slot0 = 0;
   if (inst_pa) {
     nv_pramin_read(inst_pa + NV_INST_PDB_OFF, &inst_pdb,
@@ -313,14 +367,26 @@ void nv_bar2_dump_debug(uint64_t gpu_va) {
   uart_puts(" bar2_pde=0x"); uart_print_hex(hw ? hw->bar2_pde_base : 0);
   uart_puts(" b2_slot0=0x"); uart_print_hex(b2_slot0);
   uart_puts(" our_pdb=0x"); uart_print_hex(g_bar.bar2_vmm.pdb_phys);
-  uart_puts("\n[NV BAR2] 0xb80f48=0x"); uart_print_hex(b2blk);
+  if (is_ver3) {
+    uart_puts("\n[NV BAR2] 0xb80f70=0x"); uart_print_hex(b2lo);
+    uart_puts(" 0xb80f74=0x"); uart_print_hex(b2hi);
+  } else {
+    uart_puts("\n[NV BAR2] 0xb80f48=0x"); uart_print_hex(b2blk);
+  }
   uart_puts(" inst_pdb=0x"); uart_print_hex(inst_pdb);
   uart_puts(" inst_208=0x"); uart_print_hex(inst_lim);
   uart_puts(" inst_2a0=0x"); uart_print_hex(inst_2a0);
   uart_puts("\n[NV BAR2] r070000=0x"); uart_print_hex(nv_rd32(NV_UFLUSH_FB_FLUSH));
   uart_puts(" rb830b0=0x"); uart_print_hex(nv_rd32(NV_VFN_MMU_INVALIDATE));
-  uart_puts(" rb80f50=0x"); uart_print_hex(nv_rd32(NV_VFN_BUS_BIND_STATUS));
-  uart_puts(" r100c80=0x"); uart_print_hex(nv_rd32(NV_PFB_FBHUB_PCIE_FLUSH_SYSMEM));
+  if (is_ver3) {
+    uart_puts(" r8a1d58=0x");
+    uart_print_hex(nv_rd32(NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_LO));
+    uart_puts(" r8a1d5c=0x");
+    uart_print_hex(nv_rd32(NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_HI));
+  } else {
+    uart_puts(" rb80f50=0x"); uart_print_hex(nv_rd32(NV_VFN_BUS_BIND_STATUS));
+    uart_puts(" r100c80=0x"); uart_print_hex(nv_rd32(NV_PFB_FBHUB_PCIE_FLUSH_SYSMEM));
+  }
   uart_puts("\n");
   bar_dump_vmm_walk("[NV BAR2] walk", &g_bar.bar2_vmm, gpu_va);
 }
@@ -361,8 +427,13 @@ static int bar1_selftest_slot0(const struct nv_hw_info *hw, uint64_t b1_pa) {
   uart_puts(" rd_pram=0x"); uart_print_hex(rd_pram);
   uart_puts(" rd_pram2=0x"); uart_print_hex(rd_pram2);
   uart_puts(" pa=0x"); uart_print_hex(b1_pa);
-  uart_puts(" r0xb80f40=0x"); uart_print_hex(nv_rd32(NV_VFN_BUS_BAR1_BLOCK));
-  uart_puts(" r0xb80f50=0x"); uart_print_hex(nv_rd32(NV_VFN_BUS_BIND_STATUS));
+  if (g_bar.bar1_vmm.mmu_ver == NV_MMU_VER3) {
+    uart_puts(" r0xb80f60=0x"); uart_print_hex(nv_rd32(NV_VFN_BUS_BAR1_BLOCK_LO));
+    uart_puts(" r0xb80f64=0x"); uart_print_hex(nv_rd32(NV_VFN_BUS_BAR1_BLOCK_HI));
+  } else {
+    uart_puts(" r0xb80f40=0x"); uart_print_hex(nv_rd32(NV_VFN_BUS_BAR1_BLOCK));
+    uart_puts(" r0xb80f50=0x"); uart_print_hex(nv_rd32(NV_VFN_BUS_BIND_STATUS));
+  }
   uart_puts(" flt_st=0x"); uart_print_hex(flt_st);
   uart_puts(" flt_lo=0x"); uart_print_hex(nv_rd32(NV_VFN_MMU_FAULT_ADDR_LO));
   uart_puts(" flt_info=0x"); uart_print_hex(nv_rd32(NV_VFN_MMU_FAULT_INFO));
@@ -407,9 +478,11 @@ int nv_bar_init(void) {
           uint64_t pdb = hw->bar2_pde_base ? hw->bar2_pde_base : g_bar.bar2_vmm.pdb_phys;
           if (!hw->bar2_pde_base) {
             uint64_t pdbe = bar_walk_read(g_bar.bar2_vmm.pdb_phys, 0, 0);
+            int pde_shift = (g_bar.bar2_vmm.mmu_ver == NV_MMU_VER3)
+                                ? NV_MMU_PD4_LEVEL_SHIFT
+                                : NV_MMU_PD3_LEVEL_SHIFT;
             nv_mmu_hw_flush_pdb(g_bar.bar2_vmm.pdb_phys, 0, 1);
-            (void)nv_gsp_update_bar_pde(NV_BAR_IDX_2, pdbe,
-                                        NV_MMU_PD3_LEVEL_SHIFT);
+            (void)nv_gsp_update_bar_pde(NV_BAR_IDX_2, pdbe, pde_shift);
           }
           nv_mmu_hw_flush_pdb(pdb, 0, 1);
           g_bar.initialized = 1;
@@ -437,7 +510,9 @@ int nv_bar_init(void) {
     }
 
     /* BAR1 setup: wrap GSP-RM's bar1_pde_base if provided, else bind a fresh PDB. */
-    uint64_t b1_lim = hw->bar1_size ? hw->bar1_size : NV_BAR1_MANAGED_BYTES;
+    uint64_t b1_lim = hw->bar1_mapped_size
+                          ? hw->bar1_mapped_size
+                          : (hw->bar1_size ? hw->bar1_size : NV_BAR1_MANAGED_BYTES);
     if (b1_lim > NV_BAR1_MANAGED_BYTES) b1_lim = NV_BAR1_MANAGED_BYTES;
     g_bar.bar1_limit = b1_lim;
 
@@ -450,14 +525,16 @@ int nv_bar_init(void) {
       uint64_t b1_test_pa = 0;
       if (nv_vram_alloc(NV_PAGE_64K, NV_PAGE_64K, &b1_test_pa) == 0) {
         if (!hw->bar1_pde_base) {
-          /* Map slot 0 first so pd3[0] is non-zero before UPDATE_BAR_PDE(1). */
+          /* Map slot 0 first so root PDB[0] is non-zero before UPDATE_BAR_PDE(1). */
           (void)nv_mmu_map_range(&g_bar.bar1_vmm, 0, NV_PAGE_64K, NV_PAGE_4K,
                                  NV_MEM_TARGET_VRAM, b1_test_pa, 0, 0,
                                  NV_MMU_KIND_GENERIC_VRAM, 0, 0);
           uint64_t pdbe = bar_walk_read(g_bar.bar1_vmm.pdb_phys, 0, 0);
+          int pde_shift = (g_bar.bar1_vmm.mmu_ver == NV_MMU_VER3)
+                              ? NV_MMU_PD4_LEVEL_SHIFT
+                              : NV_MMU_PD3_LEVEL_SHIFT;
           nv_mmu_hw_flush_pdb(g_bar.bar1_vmm.pdb_phys, 0, 1);
-          (void)nv_gsp_update_bar_pde(NV_BAR_IDX_1, pdbe,
-                                      NV_MMU_PD3_LEVEL_SHIFT);
+          (void)nv_gsp_update_bar_pde(NV_BAR_IDX_1, pdbe, pde_shift);
         }
         (void)bar1_selftest_slot0(hw, b1_test_pa);
       }
@@ -583,6 +660,28 @@ int nv_bar1_alloc_map(uint64_t vram_phys, uint64_t size,
   if (bar1_off_out) *bar1_off_out = bar1_off;
   if (cpu_phys_out) *cpu_phys_out = hw->bar1_phys + bar1_off + aligned_off;
   return 0;
+}
+
+/*
+ * Return the BAR1 aperture size actually managed by `g_bar.bar1_bmp` (capped
+ * at NV_BAR1_MANAGED_BYTES = 256 MiB). On ReBAR GPUs (32 GiB PCI BAR1 on RTX
+ * 4090 / RTX 5090), exposing this managed cap via GETPARAM_VRAM_BAR_SIZE keeps
+ * Mesa NVK from attempting to CPU-map more VRAM than the BAR1 bitmap can back.
+ */
+uint64_t nv_bar1_managed_bytes(void) {
+  if (g_bar.initialized && g_bar.bar1_limit)
+    return g_bar.bar1_limit;
+  const struct nv_hw_info *hw = nv_get_hw_info();
+  uint64_t lim = NV_BAR1_MANAGED_BYTES;
+  if (hw) {
+    if (hw->bar1_mapped_size)
+      lim = hw->bar1_mapped_size;
+    else if (hw->bar1_size)
+      lim = hw->bar1_size;
+  }
+  if (lim > NV_BAR1_MANAGED_BYTES)
+    lim = NV_BAR1_MANAGED_BYTES;
+  return lim;
 }
 
 void nv_bar1_free_unmap(uint64_t bar1_off, uint64_t size) {

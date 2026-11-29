@@ -1,7 +1,8 @@
 /*
- * nv_chan.c - GSP-backed FIFO channels (0xC56F/0xC76F/0xC86F), GPFIFO + USERD
- *             + BAR0 doorbell (0xbb0090), engine object allocation (CE, 3D,
- *             Compute), 64-bit semaphore submit, and M3/M4 self-test.
+ * nv_chan.c - GSP-backed FIFO channels (Ampere/Ada 0xC56F..0xC86F and Blackwell
+ *             0xC96F/0xCA6F), GPFIFO + USERD + BAR0 doorbell (0xbb0090), engine
+ *             object allocation (CE, 3D, Compute), ZCULL info query, 64-bit
+ *             semaphore submit, and M3/M4 self-test.
  */
 
 #ifdef __x86_64__
@@ -25,20 +26,28 @@ static constexpr uint32_t NV01_DEVICE_0           = 0x00000080U;
 static constexpr uint32_t NV20_SUBDEVICE_0        = 0x00002080U;
 static constexpr uint32_t FERMI_VASPACE_A         = 0x000090F1U;
 
-static constexpr uint32_t AMPERE_CHANNEL_GPFIFO_A = 0x0000C56FU;
-static constexpr uint32_t HOPPER_CHANNEL_GPFIFO_A = 0x0000C86FU;
-static constexpr uint32_t AMPERE_DMA_COPY_B       = 0x0000C7B5U;
-static constexpr uint32_t HOPPER_DMA_COPY_A       = 0x0000C8B5U;
-static constexpr uint32_t ADA_A                   = 0x0000C997U;
-static constexpr uint32_t ADA_COMPUTE_A           = 0x0000C9C0U;
+static constexpr uint32_t AMPERE_CHANNEL_GPFIFO_A    = 0x0000C56FU;
+static constexpr uint32_t HOPPER_CHANNEL_GPFIFO_A    = 0x0000C86FU;
+static constexpr uint32_t BLACKWELL_CHANNEL_GPFIFO_A = 0x0000C96FU;
+static constexpr uint32_t BLACKWELL_CHANNEL_GPFIFO_B = 0x0000CA6FU;
+static constexpr uint32_t AMPERE_DMA_COPY_B          = 0x0000C7B5U;
+static constexpr uint32_t HOPPER_DMA_COPY_A          = 0x0000C8B5U;
+static constexpr uint32_t BLACKWELL_DMA_COPY_A       = 0x0000C9B5U;
+static constexpr uint32_t BLACKWELL_DMA_COPY_B       = 0x0000CAB5U;
+static constexpr uint32_t ADA_A                      = 0x0000C997U;
+static constexpr uint32_t BLACKWELL_A                = 0x0000CD97U;
+static constexpr uint32_t BLACKWELL_B                = 0x0000CE97U;
 
-/* Low byte of Copy Engine class IDs (C0B5 / C7B5 / C8B5) identifies DMA_COPY. */
-static constexpr uint32_t NV_CLASS_TYPE_MASK      = 0xFFU;
-static constexpr uint32_t NV_CLASS_TYPE_DMA_COPY  = 0xB5U;
+/* Low byte of NVIDIA engine class IDs identifies engine family across generations. */
+static constexpr uint32_t NV_CLASS_TYPE_MASK         = 0xFFU;
+static constexpr uint32_t NV_CLASS_TYPE_3D           = 0x97U; /* C997 / CD97 / CE97 */
+static constexpr uint32_t NV_CLASS_TYPE_DMA_COPY     = 0xB5U; /* C7B5 / C8B5 / C9B5 / CAB5 */
+static constexpr uint32_t NV_CLASS_TYPE_COMPUTE      = 0xC0U; /* C9C0 / CDC0 / CEC0 */
 
 static constexpr uint32_t NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY                      = 0x00801813U;
 static constexpr uint32_t NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY                    = 0x00801814U;
 static constexpr uint32_t NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE                  = 0x20801112U;
+static constexpr uint32_t NV2080_CTRL_CMD_GR_GET_ZCULL_INFO                           = 0x20801206U;
 static constexpr uint32_t NV2080_CTRL_CMD_CE_GET_FAULT_METHOD_BUFFER_SIZE             = 0x20802A08U;
 static constexpr uint32_t NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO = 0x20800A32U;
 static constexpr uint32_t NV2080_CTRL_CMD_GPU_PROMOTE_CTX                             = 0x2080012BU;
@@ -46,9 +55,19 @@ static constexpr uint32_t NVA06F_CTRL_CMD_GPFIFO_SCHEDULE                       
 static constexpr uint32_t NVA06F_CTRL_CMD_BIND                                        = 0xA06F0104U;
 static constexpr uint32_t NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN                = 0xC36F0108U;
 
+/*
+ * NV2080_ENGINE_TYPE values (passed to channel alloc, BIND, and NVC0B5) vs
+ * RM_ENGINE_TYPE values (returned in FIFO_GET_DEVICE_INFO_TABLE engineData[2]):
+ * GR0 and COPY0..COPY9 share identical IDs (0x01 and 0x09..0x12), whereas
+ * COPY10..COPY19 are 0x13..0x1C in RM_ENGINE_TYPE and 0x34..0x3D in NV2080.
+ */
 static constexpr uint32_t NV2080_ENGINE_TYPE_GRAPHICS = 0x00000001U;
 static constexpr uint32_t NV2080_ENGINE_TYPE_COPY0    = 0x00000009U;
 static constexpr uint32_t NV2080_ENGINE_TYPE_COPY9    = 0x00000012U;
+static constexpr uint32_t NV2080_ENGINE_TYPE_COPY10   = 0x00000034U;
+static constexpr uint32_t NV2080_ENGINE_TYPE_COPY19   = 0x0000003DU;
+static constexpr uint32_t RM_ENGINE_TYPE_COPY10       = 0x00000013U;
+static constexpr uint32_t RM_ENGINE_TYPE_COPY19       = 0x0000001CU;
 
 /*
  * NV0080 engine context IDs and PROMOTE_CTX buffer IDs (OpenRM 535/570).
@@ -57,6 +76,7 @@ static constexpr uint32_t NV2080_ENGINE_TYPE_COPY9    = 0x00000012U;
  * (8 * 26 * 8 B = 1664 B vs 1600 B in 535.113.01).
  */
 static constexpr uint8_t  NV0080_CTX_ID_GRAPHICS                  = 0x00U;
+static constexpr uint8_t  NV0080_CTX_ID_GRAPHICS_ZCULL            = 0x08U;
 static constexpr uint8_t  NV0080_CTX_ID_GRAPHICS_PATCH            = 0x10U;
 static constexpr uint8_t  NV0080_CTX_ID_GRAPHICS_BUNDLE_CB        = 0x11U;
 static constexpr uint8_t  NV0080_CTX_ID_GRAPHICS_PAGEPOOL_GLOBAL  = 0x12U;
@@ -99,9 +119,16 @@ static constexpr uint64_t NV_NS_PER_US       = 1000ULL;
 
 /* Usermode doorbell register (VFN 0xB80000 + usermode window 0x30000 + 0x90). */
 static constexpr uint32_t NV_USERMODE_NOTIFY_CHANNEL_PENDING = 0x00BB0090U;
-/* Doorbell token format (ga100_chan_doorbell_handle): [31:16]=runlist, [15:0]=token. */
+/*
+ * Doorbell token formats:
+ *   Ampere/Ada (ga100_chan_doorbell_handle): [31:16]=runlist, [15:0]=token.
+ *   Blackwell GB20x (gb202/dev_vm.h): bit 30=RUNLIST_DOORBELL_ENABLE,
+ *     [22:16]=runlist_id, [11:0]=vector (chid).
+ */
 static constexpr uint32_t NV_DOORBELL_RUNLIST_SHIFT          = 16U;
 static constexpr uint32_t NV_DOORBELL_TOKEN_MASK             = 0xFFFFU;
+static constexpr uint32_t NV_DOORBELL_GB202_RUNLIST_MASK     = 0x7FU;
+static constexpr uint32_t NV_DOORBELL_RUNLIST_ENABLE         = (1U << 30);
 
 /* USERD ring pointer offsets (GV100/TU102/GA102/AD102). */
 static constexpr uint32_t NV_USERD_GP_GET                    = 0x0088U;
@@ -198,15 +225,18 @@ static constexpr uint32_t RM_NV0000_ALLOC_PARAMS_SIZE_570 = 120U;
 static constexpr uint32_t RM_FIFO_DEV_INFO_TABLE_SIZE     = 3212U;
 static constexpr uint32_t RM_KGR_CTXBUF_INFO_SIZE_535     = 1600U;
 static constexpr uint32_t RM_KGR_CTXBUF_INFO_SIZE_570     = 1664U;
+static constexpr uint32_t RM_GR_ZCULL_INFO_PARAMS_SIZE    = 40U;
 static constexpr uint32_t RM_PROMOTE_CTX_ENTRY_SIZE       = 32U;
 static constexpr uint32_t RM_PROMOTE_CTX_PARAMS_SIZE      = 560U;
 /* 570.144 appends uint32_t tpcConfigID (+ 4 B struct tail alignment = 8 B). */
 static constexpr uint32_t RM_CHAN_ALLOC_PARAMS_535_TRIM   = 8U;
+static constexpr uint32_t NV_GSP_R570_MAJOR_MIN           = 570U;
 
 static constexpr uint32_t RM_CLIENT_KERNEL_PID            = 0xFFFFFFFFU;
 static constexpr uint32_t NV_VASPACE_ALLOC_INDEX_GPU_NEW  = 0U;
 static constexpr uint32_t NV_VASPACE_ALLOC_FLAG_EXT_OWNED = (1U << 3);
-static constexpr uint32_t NV_PD3_NUM_ENTRIES              = 4U;
+static constexpr uint32_t NV_PD3_NUM_ENTRIES              = 4U; /* MMU VER2: 2-bit PD3 [48:47] */
+static constexpr uint32_t NV_PD4_NUM_ENTRIES              = 2U; /* MMU VER3: 1-bit PD4 [56:56] */
 static constexpr uint32_t RM_SET_PD_FLAG_VIDMEM           = 0U;
 static constexpr uint32_t RM_SET_PD_FLAG_SYSMEM_COH       = 1U;
 
@@ -224,6 +254,8 @@ static constexpr uint64_t RM_CHAN_RAMFC_HW_SIZE           = 0x200ULL;
 static constexpr uint32_t NVC0B5_ALLOC_PARAM_VERSION      = 1U;
 
 static constexpr uint32_t NV2080_FIFO_DEV_INFO_MAX_ENTRIES  = 32U;
+static constexpr uint32_t NV_FIFO_DEV_CACHE_MAX             = 64U;
+static constexpr uint32_t NV_FIFO_DEV_MAX_PAGES             = 4U;
 static constexpr uint32_t NV2080_FIFO_ENGINE_DATA_WORDS     = 16U;
 static constexpr uint32_t NV2080_FIFO_MAX_PBDMAS            = 2U;
 static constexpr uint32_t NV2080_FIFO_ENGINE_NAME_LEN       = 16U;
@@ -375,6 +407,22 @@ _Static_assert(sizeof(rm_kgr_ctxbuf_info_params_t) == RM_KGR_CTXBUF_INFO_SIZE_57
                "KGR_GET_CONTEXT_BUFFERS_INFO 570.144 size mismatch");
 
 typedef struct {
+  uint32_t widthAlignPixels;
+  uint32_t heightAlignPixels;
+  uint32_t pixelSquaresByAliquots;
+  uint32_t aliquotTotal;
+  uint32_t zcullRegionByteMultiplier;
+  uint32_t zcullRegionHeaderSize;
+  uint32_t zcullSubregionHeaderSize;
+  uint32_t subregionCount;
+  uint32_t subregionWidthAlignPixels;
+  uint32_t subregionHeightAlignPixels;
+} rm_gr_zcull_info_params_t;
+
+_Static_assert(sizeof(rm_gr_zcull_info_params_t) == RM_GR_ZCULL_INFO_PARAMS_SIZE,
+               "NV2080_CTRL_GR_GET_ZCULL_INFO_PARAMS size mismatch");
+
+typedef struct {
   uint64_t gpuPhysAddr;
   uint64_t gpuVirtAddr;
   uint64_t size;
@@ -486,6 +534,11 @@ struct gr_ctxbuf_desc {
   uint8_t  ro;
 };
 
+struct fifo_dev_cache_entry {
+  uint32_t nv2080_engine_type;
+  uint32_t runlist;
+};
+
 static struct chan_slot g_chans[NV_CHAN_MAX];
 static spinlock_t g_chan_lock;
 static uint32_t g_next_rm_handle = NV_RM_HANDLE_BASE;
@@ -494,6 +547,8 @@ static uint32_t g_default_ce_engine = NV2080_ENGINE_TYPE_COPY0;
 static uint32_t g_gr_ce_engine = NV2080_ENGINE_TYPE_COPY0;
 static int g_chan_subsys_init = 0;
 static rm_fifo_dev_info_table_params_t g_fifo_dev_info;
+static struct fifo_dev_cache_entry g_fifo_devs[NV_FIFO_DEV_CACHE_MAX];
+static uint32_t g_fifo_dev_nr = 0;
 
 static struct gr_ctxbuf_desc g_gr_ctxbufs[NV_GR_MAX_CTXBUFS];
 static uint32_t g_gr_ctxbuf_nr = 0;
@@ -501,7 +556,11 @@ static uint64_t g_gr_global_pas[NV_GR_MAX_CTXBUFS];
 static volatile int g_gr_init_state = GR_INIT_UNINIT;
 static volatile int g_promote_busy = 0;
 static rm_kgr_ctxbuf_info_params_t g_kgr_info_buf;
+static volatile int g_kgr_info_valid = 0;
 static rm_promote_ctx_params_t g_promote_par_buf;
+
+static struct nv_zcull_info g_zcull_cache;
+static volatile int g_zcull_state = GR_INIT_UNINIT;
 
 static void chan_zero(void *dst, uint64_t len) {
   uint8_t *b = (uint8_t *)dst;
@@ -512,8 +571,57 @@ static uint32_t alloc_rm_handle(void) {
   return __atomic_add_fetch(&g_next_rm_handle, 1, __ATOMIC_RELAXED);
 }
 
+static inline int chan_is_blackwell(const struct nv_hw_info *hw) {
+  return hw && nv_arch_is_blackwell(hw->arch);
+}
+
+static inline int chan_is_gb20x(const struct nv_hw_info *hw) {
+  return hw && hw->arch >= NV_ARCH_BLACKWELL;
+}
+
+/* Parse decimal major version from hw->fw_ver (e.g. "570.144" -> 570). */
 static inline int gsp_is_r570(const struct nv_hw_info *hw) {
-  return hw->fw_ver[0] == '5' && hw->fw_ver[1] == '7';
+  if (!hw) return 0;
+  uint32_t major = 0;
+  for (uint32_t i = 0; i < NV_FW_VER_LEN; i++) {
+    char ch = hw->fw_ver[i];
+    if (ch < '0' || ch > '9') break;
+    major = major * 10U + (uint32_t)(ch - '0');
+  }
+  return major >= NV_GSP_R570_MAJOR_MIN;
+}
+
+/* Translate RM_ENGINE_TYPE (from FIFO_GET_DEVICE_INFO_TABLE) to NV2080_ENGINE_TYPE. */
+static inline uint32_t xlat_rm_engine_type(uint32_t rmid) {
+  if (rmid >= RM_ENGINE_TYPE_COPY10 && rmid <= RM_ENGINE_TYPE_COPY19)
+    return NV2080_ENGINE_TYPE_COPY10 + (rmid - RM_ENGINE_TYPE_COPY10);
+  return rmid;
+}
+
+static inline int is_nv2080_copy_engine(uint32_t eng) {
+  return (eng >= NV2080_ENGINE_TYPE_COPY0 && eng <= NV2080_ENGINE_TYPE_COPY9) ||
+         (eng >= NV2080_ENGINE_TYPE_COPY10 && eng <= NV2080_ENGINE_TYPE_COPY19);
+}
+
+static inline uint32_t default_gpfifo_class(const struct nv_hw_info *hw) {
+  if (hw && hw->gpfifo_class) return hw->gpfifo_class;
+  if (chan_is_gb20x(hw)) return BLACKWELL_CHANNEL_GPFIFO_B;
+  if (chan_is_blackwell(hw)) return BLACKWELL_CHANNEL_GPFIFO_A;
+  return AMPERE_CHANNEL_GPFIFO_A;
+}
+
+static inline uint32_t default_gr_class(const struct nv_hw_info *hw) {
+  if (hw && hw->gr_class) return hw->gr_class;
+  if (chan_is_gb20x(hw)) return BLACKWELL_B;
+  if (chan_is_blackwell(hw)) return BLACKWELL_A;
+  return ADA_A;
+}
+
+static inline uint32_t default_ce_class(const struct nv_hw_info *hw) {
+  if (hw && hw->ce_class) return hw->ce_class;
+  if (chan_is_gb20x(hw)) return BLACKWELL_DMA_COPY_B;
+  if (chan_is_blackwell(hw)) return BLACKWELL_DMA_COPY_A;
+  return AMPERE_DMA_COPY_B;
 }
 
 /* Emit a GP-FIFO method packet header (SEC_OP_INC_METHOD = 1). */
@@ -540,50 +648,167 @@ int nv_chan_init_subsystem(void) {
       g_ce_mthdbuf_size = (p.size + NV_PAGE_4K_MASK32) & ~NV_PAGE_4K_MASK32;
     }
 
-    chan_zero(&g_fifo_dev_info, sizeof(g_fifo_dev_info));
-    if (nv_gsp_rm_ctrl(hw->internal_client, hw->internal_subdevice,
-                       NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE,
-                       &g_fifo_dev_info, sizeof(g_fifo_dev_info)) == 0 &&
-        g_fifo_dev_info.numEntries > 0) {
-      uint32_t gr_runlist = NV_RUNLIST_INVALID;
+    /*
+     * Paginate NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE (32 entries/page)
+     * using baseIndex / bMore so GPUs with >32 engine entries (e.g. Blackwell
+     * GB202 with COPY10+ / NVENC / NVJPEG / OFA) do not lose high engines.
+     */
+    g_fifo_dev_nr = 0;
+    uint32_t base_idx = 0;
+    for (uint32_t page = 0;
+         page < NV_FIFO_DEV_MAX_PAGES && g_fifo_dev_nr < NV_FIFO_DEV_CACHE_MAX;
+         page++) {
+      chan_zero(&g_fifo_dev_info, sizeof(g_fifo_dev_info));
+      g_fifo_dev_info.baseIndex = base_idx;
+      if (nv_gsp_rm_ctrl(hw->internal_client, hw->internal_subdevice,
+                         NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE,
+                         &g_fifo_dev_info, sizeof(g_fifo_dev_info)) != 0 ||
+          g_fifo_dev_info.numEntries == 0)
+        break;
       uint32_t n = g_fifo_dev_info.numEntries;
       if (n > NV2080_FIFO_DEV_INFO_MAX_ENTRIES)
         n = NV2080_FIFO_DEV_INFO_MAX_ENTRIES;
-      for (uint32_t i = 0; i < n; i++) {
+      for (uint32_t i = 0; i < n && g_fifo_dev_nr < NV_FIFO_DEV_CACHE_MAX; i++) {
         uint32_t rmid = g_fifo_dev_info.entries[i].engineData[NV2080_ENGINE_INFO_RM_ENGINE_TYPE];
-        if (rmid == NV2080_ENGINE_TYPE_GRAPHICS) {
-          gr_runlist = g_fifo_dev_info.entries[i].engineData[NV2080_ENGINE_INFO_RUNLIST];
+        uint32_t rl = g_fifo_dev_info.entries[i].engineData[NV2080_ENGINE_INFO_RUNLIST];
+        g_fifo_devs[g_fifo_dev_nr].nv2080_engine_type = xlat_rm_engine_type(rmid);
+        g_fifo_devs[g_fifo_dev_nr].runlist = rl;
+        g_fifo_dev_nr++;
+      }
+      if (!g_fifo_dev_info.bMore)
+        break;
+      base_idx += n;
+    }
+
+    if (g_fifo_dev_nr > 0) {
+      uint32_t gr_runlist = NV_RUNLIST_INVALID;
+      for (uint32_t i = 0; i < g_fifo_dev_nr; i++) {
+        if (g_fifo_devs[i].nv2080_engine_type == NV2080_ENGINE_TYPE_GRAPHICS) {
+          gr_runlist = g_fifo_devs[i].runlist;
           break;
         }
       }
       uint32_t first_ce = 0;
       uint32_t async_ce = 0;
-      for (uint32_t i = 0; i < n; i++) {
-        uint32_t rmid = g_fifo_dev_info.entries[i].engineData[NV2080_ENGINE_INFO_RM_ENGINE_TYPE];
-        uint32_t rl = g_fifo_dev_info.entries[i].engineData[NV2080_ENGINE_INFO_RUNLIST];
-        if (rmid >= NV2080_ENGINE_TYPE_COPY0 && rmid <= NV2080_ENGINE_TYPE_COPY9) {
-          if (!first_ce) first_ce = rmid;
-          if (!async_ce && rl != gr_runlist) async_ce = rmid;
+      uint32_t gr_ce = 0;
+      for (uint32_t i = 0; i < g_fifo_dev_nr; i++) {
+        uint32_t eng = g_fifo_devs[i].nv2080_engine_type;
+        uint32_t rl = g_fifo_devs[i].runlist;
+        if (is_nv2080_copy_engine(eng)) {
+          if (!first_ce) first_ce = eng;
+          if (!async_ce && rl != gr_runlist) async_ce = eng;
+          if (!gr_ce && rl == gr_runlist) gr_ce = eng;
         }
       }
       if (async_ce) g_default_ce_engine = async_ce;
       else if (first_ce) g_default_ce_engine = first_ce;
-      uint32_t gr_ce = 0;
-      for (uint32_t i = 0; i < n; i++) {
-        uint32_t rmid = g_fifo_dev_info.entries[i].engineData[NV2080_ENGINE_INFO_RM_ENGINE_TYPE];
-        uint32_t rl = g_fifo_dev_info.entries[i].engineData[NV2080_ENGINE_INFO_RUNLIST];
-        if (rmid >= NV2080_ENGINE_TYPE_COPY0 && rmid <= NV2080_ENGINE_TYPE_COPY9 &&
-            rl == gr_runlist) {
-          gr_ce = rmid;
-          break;
-        }
-      }
       if (gr_ce) g_gr_ce_engine = gr_ce;
       else if (first_ce) g_gr_ce_engine = first_ce;
     }
   }
   __atomic_store_n(&g_chan_subsys_init, 1, __ATOMIC_RELEASE);
   return 0;
+}
+
+static volatile int g_kgr_busy = 0;
+
+static int fetch_kgr_ctxbuf_info_locked(const struct nv_hw_info *hw) {
+  if (__atomic_load_n(&g_kgr_info_valid, __ATOMIC_ACQUIRE))
+    return 0;
+  while (__atomic_exchange_n(&g_kgr_busy, 1, __ATOMIC_ACQUIRE))
+    __asm__ volatile("pause");
+  if (__atomic_load_n(&g_kgr_info_valid, __ATOMIC_ACQUIRE)) {
+    __atomic_store_n(&g_kgr_busy, 0, __ATOMIC_RELEASE);
+    return 0;
+  }
+  chan_zero(&g_kgr_info_buf, sizeof(g_kgr_info_buf));
+  uint32_t kgr_sz = gsp_is_r570(hw)
+                        ? (uint32_t)sizeof(g_kgr_info_buf)
+                        : RM_KGR_CTXBUF_INFO_SIZE_535;
+  int rc = nv_gsp_rm_ctrl(hw->internal_client, hw->internal_subdevice,
+                          NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO,
+                          &g_kgr_info_buf, kgr_sz);
+  if (rc != 0) {
+    uint32_t alt_sz = (kgr_sz == RM_KGR_CTXBUF_INFO_SIZE_570)
+                          ? RM_KGR_CTXBUF_INFO_SIZE_535
+                          : RM_KGR_CTXBUF_INFO_SIZE_570;
+    chan_zero(&g_kgr_info_buf, sizeof(g_kgr_info_buf));
+    rc = nv_gsp_rm_ctrl(hw->internal_client, hw->internal_subdevice,
+                        NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO,
+                        &g_kgr_info_buf, alt_sz);
+  }
+  if (rc == 0)
+    __atomic_store_n(&g_kgr_info_valid, 1, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_kgr_busy, 0, __ATOMIC_RELEASE);
+  return rc;
+}
+
+/*
+ * Query and cache live ZCULL geometry from GSP-RM (matches Linux r570_gr.c):
+ * NV2080_CTRL_CMD_GR_GET_ZCULL_INFO populates tile/aliquot/subregion metrics
+ * and KGR_GET_CONTEXT_BUFFERS_INFO slot 0x08 provides ctxsw_size / ctxsw_align.
+ */
+int nv_chan_get_zcull_info(struct nv_zcull_info *out) {
+  if (!out) return -EINVAL;
+  int st = __atomic_load_n(&g_zcull_state, __ATOMIC_ACQUIRE);
+  if (st == GR_INIT_READY) {
+    *out = g_zcull_cache;
+    return 0;
+  }
+  if (st == GR_INIT_FAILED)
+    return -ENODEV;
+
+  if (__atomic_compare_exchange_n(&g_zcull_state, &st, GR_INIT_BUSY, 0,
+                                  __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+    const struct nv_hw_info *hw = nv_get_hw_info();
+    if (!hw || !hw->gsp_ready || !hw->internal_client || !hw->internal_subdevice) {
+      __atomic_store_n(&g_zcull_state, GR_INIT_FAILED, __ATOMIC_RELEASE);
+      return -ENODEV;
+    }
+
+    rm_gr_zcull_info_params_t zp;
+    chan_zero(&zp, sizeof(zp));
+    int rc = nv_gsp_rm_ctrl(hw->internal_client, hw->internal_subdevice,
+                            NV2080_CTRL_CMD_GR_GET_ZCULL_INFO,
+                            &zp, sizeof(zp));
+    if (rc != 0 || zp.widthAlignPixels == 0 || zp.heightAlignPixels == 0) {
+      __atomic_store_n(&g_zcull_state, GR_INIT_FAILED, __ATOMIC_RELEASE);
+      return rc ? rc : -ENODEV;
+    }
+
+    struct nv_zcull_info info;
+    chan_zero(&info, sizeof(info));
+    info.width_align_pixels = zp.widthAlignPixels;
+    info.height_align_pixels = zp.heightAlignPixels;
+    info.pixel_squares_by_aliquots = zp.pixelSquaresByAliquots;
+    info.aliquot_total = zp.aliquotTotal;
+    info.zcull_region_byte_multiplier = zp.zcullRegionByteMultiplier;
+    info.zcull_region_header_size = zp.zcullRegionHeaderSize;
+    info.zcull_subregion_header_size = zp.zcullSubregionHeaderSize;
+    info.subregion_count = zp.subregionCount;
+    info.subregion_width_align_pixels = zp.subregionWidthAlignPixels;
+    info.subregion_height_align_pixels = zp.subregionHeightAlignPixels;
+
+    if (fetch_kgr_ctxbuf_info_locked(hw) == 0) {
+      rm_gr_ctxbuf_info_t zc =
+          g_kgr_info_buf.engineContextBuffersInfo[0].engine[NV0080_CTX_ID_GRAPHICS_ZCULL];
+      info.ctxsw_size = zc.size;
+      info.ctxsw_align = zc.alignment;
+    }
+
+    g_zcull_cache = info;
+    __atomic_store_n(&g_zcull_state, GR_INIT_READY, __ATOMIC_RELEASE);
+    *out = g_zcull_cache;
+    return 0;
+  }
+
+  while ((st = __atomic_load_n(&g_zcull_state, __ATOMIC_ACQUIRE)) == GR_INIT_BUSY)
+    __asm__ volatile("pause");
+  if (st == GR_INIT_READY) {
+    *out = g_zcull_cache;
+    return 0;
+  }
+  return -ENODEV;
 }
 
 /* Bind an nv_vmm to an external GSP-RM VASpace (client/device/subdev/0x90F1). */
@@ -645,7 +870,8 @@ static int ensure_vmm_rm_vaspace(struct nv_vmm *vmm) {
   rm_set_page_dir_params_t spd;
   chan_zero(&spd, sizeof(spd));
   spd.physAddress = vmm->pdb_phys;
-  spd.numEntries = NV_PD3_NUM_ENTRIES; /* 2-bit PD3 [48:47] */
+  /* MMU VER3 root is 1-bit PD4 (2 entries); MMU VER2 root is 2-bit PD3 (4 entries). */
+  spd.numEntries = (vmm->mmu_ver == NV_MMU_VER3) ? NV_PD4_NUM_ENTRIES : NV_PD3_NUM_ENTRIES;
   spd.flags = vmm->pdb_sysmem ? RM_SET_PD_FLAG_SYSMEM_COH : RM_SET_PD_FLAG_VIDMEM;
   spd.hVASpace = hVas;
   rc = nv_gsp_rm_ctrl(hClient, hDevice, NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY,
@@ -723,7 +949,7 @@ static int alloc_rm_gpfifo_channel(const struct nv_hw_info *hw,
                                    uint64_t userd_phys, int userd_sys,
                                    uint64_t mthdbuf_phys,
                                    uint32_t *gp_cls_out) {
-  uint32_t gp_cls = hw->gpfifo_class ? hw->gpfifo_class : AMPERE_CHANNEL_GPFIFO_A;
+  uint32_t gp_cls = default_gpfifo_class(hw);
   rm_chan_alloc_params_t chpar;
   chan_zero(&chpar, sizeof(chpar));
   chpar.gpFifoOffset = gp_va;
@@ -764,13 +990,21 @@ static int alloc_rm_gpfifo_channel(const struct nv_hw_info *hw,
                           : (uint32_t)(sizeof(chpar) - RM_CHAN_ALLOC_PARAMS_535_TRIM);
   if (gp_cls_out) *gp_cls_out = gp_cls;
   int rc = nv_gsp_rm_alloc(rm_client, rm_device, hChan, gp_cls, &chpar, chpar_sz);
-  if (rc != 0 && gp_cls != AMPERE_CHANNEL_GPFIFO_A) {
-    rc = nv_gsp_rm_alloc(rm_client, rm_device, hChan, AMPERE_CHANNEL_GPFIFO_A,
-                         &chpar, chpar_sz);
-  }
-  if (rc != 0 && gp_cls != HOPPER_CHANNEL_GPFIFO_A) {
-    rc = nv_gsp_rm_alloc(rm_client, rm_device, hChan, HOPPER_CHANNEL_GPFIFO_A,
-                         &chpar, chpar_sz);
+  if (rc != 0) {
+    const uint32_t fallbacks[] = {
+      BLACKWELL_CHANNEL_GPFIFO_B,
+      BLACKWELL_CHANNEL_GPFIFO_A,
+      HOPPER_CHANNEL_GPFIFO_A,
+      AMPERE_CHANNEL_GPFIFO_A,
+    };
+    for (uint32_t i = 0; i < sizeof(fallbacks) / sizeof(fallbacks[0]); i++) {
+      if (fallbacks[i] == gp_cls) continue;
+      rc = nv_gsp_rm_alloc(rm_client, rm_device, hChan, fallbacks[i], &chpar, chpar_sz);
+      if (rc == 0) {
+        if (gp_cls_out) *gp_cls_out = fallbacks[i];
+        break;
+      }
+    }
   }
   return rc;
 }
@@ -1012,22 +1246,7 @@ static int gr_ensure_golden_ctx(void) {
       return -ENODEV;
     }
 
-    chan_zero(&g_kgr_info_buf, sizeof(g_kgr_info_buf));
-    uint32_t kgr_sz = gsp_is_r570(hw)
-                          ? (uint32_t)sizeof(g_kgr_info_buf)
-                          : RM_KGR_CTXBUF_INFO_SIZE_535;
-    int rc = nv_gsp_rm_ctrl(hw->internal_client, hw->internal_subdevice,
-                            NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO,
-                            &g_kgr_info_buf, kgr_sz);
-    if (rc != 0) {
-      uint32_t alt_sz = (kgr_sz == RM_KGR_CTXBUF_INFO_SIZE_570)
-                            ? RM_KGR_CTXBUF_INFO_SIZE_535
-                            : RM_KGR_CTXBUF_INFO_SIZE_570;
-      chan_zero(&g_kgr_info_buf, sizeof(g_kgr_info_buf));
-      rc = nv_gsp_rm_ctrl(hw->internal_client, hw->internal_subdevice,
-                          NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO,
-                          &g_kgr_info_buf, alt_sz);
-    }
+    int rc = fetch_kgr_ctxbuf_info_locked(hw);
     if (rc != 0) {
       uart_puts("[NV M4] KGR_GET_CONTEXT_BUFFERS_INFO FAIL rc="); print_int(rc);
       uart_puts(" fw="); uart_puts(hw->fw_ver);
@@ -1100,11 +1319,12 @@ static int gr_ensure_golden_ctx(void) {
     if (rc != 0) goto golden_destroy_vmm;
 
     hThreed = alloc_rm_handle();
-    uint32_t gr_cls = hw->gr_class ? hw->gr_class : ADA_A;
+    uint32_t gr_cls = default_gr_class(hw);
     rc = nv_gsp_rm_alloc(golden_vmm.rm_client, hGoldenChan, hThreed, gr_cls, 0, 0);
     if (rc != 0) {
       hThreed = 0;
-      uart_puts("[NV M4] golden 0xC997 alloc FAIL rc="); print_int(rc);
+      uart_puts("[NV M4] golden 0x"); uart_print_hex(gr_cls);
+      uart_puts(" alloc FAIL rc="); print_int(rc);
       uart_puts("\n");
       goto golden_destroy_vmm;
     }
@@ -1305,10 +1525,12 @@ int nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint,
   }
 
   /*
-   * Query the work-submit token (doorbell handle). On Ampere/Ada the BAR0
-   * usermode doorbell expects (runlist_id << 16) | (token & 0xFFFF) (per
-   * Nouveau ga100_chan_doorbell_handle); combine runlist_id from the FIFO
-   * device info table whenever RM returns only the 16-bit channel token.
+   * Query the work-submit token (doorbell handle):
+   *   - Ampere/Ada (ga100_chan_doorbell_handle): (runlist_id << 16) | token.
+   *   - Blackwell GB20x (kfifoGenerateWorkSubmitTokenHal_GB202): adds BIT(30)
+   *     (RUNLIST_DOORBELL_ENABLE) with runlist_id in [22:16] and vector in [11:0].
+   * Preserve RM's returned token when complete; fill runlist_id from the
+   * paginated FIFO device table and enforce BIT(30) on GB20x when absent.
    */
   rm_work_submit_token_params_t tok;
   tok.workSubmitToken = ch->hw_chid;
@@ -1321,16 +1543,22 @@ int nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint,
   }
 
   uint32_t rl_id = 0;
-  for (uint32_t e = 0;
-       e < g_fifo_dev_info.numEntries && e < NV2080_FIFO_DEV_INFO_MAX_ENTRIES;
-       e++) {
-    if (g_fifo_dev_info.entries[e].engineData[NV2080_ENGINE_INFO_RM_ENGINE_TYPE] ==
-        ch->engine_type) {
-      rl_id = g_fifo_dev_info.entries[e].engineData[NV2080_ENGINE_INFO_RUNLIST];
+  for (uint32_t e = 0; e < g_fifo_dev_nr; e++) {
+    if (g_fifo_devs[e].nv2080_engine_type == ch->engine_type) {
+      rl_id = g_fifo_devs[e].runlist;
       break;
     }
   }
-  if (rl_id != 0 && (ch->doorbell_token >> NV_DOORBELL_RUNLIST_SHIFT) == 0) {
+  if (chan_is_gb20x(hw)) {
+    if (rl_id != 0 &&
+        (((ch->doorbell_token >> NV_DOORBELL_RUNLIST_SHIFT) &
+          NV_DOORBELL_GB202_RUNLIST_MASK) == 0U)) {
+      ch->doorbell_token = ((rl_id & NV_DOORBELL_GB202_RUNLIST_MASK)
+                            << NV_DOORBELL_RUNLIST_SHIFT) |
+                           (ch->doorbell_token & NV_DOORBELL_TOKEN_MASK);
+    }
+    ch->doorbell_token |= NV_DOORBELL_RUNLIST_ENABLE;
+  } else if (rl_id != 0 && (ch->doorbell_token >> NV_DOORBELL_RUNLIST_SHIFT) == 0U) {
     ch->doorbell_token = (rl_id << NV_DOORBELL_RUNLIST_SHIFT) |
                          (ch->doorbell_token & NV_DOORBELL_TOKEN_MASK);
   }
@@ -1418,8 +1646,7 @@ int nv_chan_alloc_engine_obj(struct nv_channel *ch, uint32_t handle,
       uint32_t engineType;
     } cepar = {
       NVC0B5_ALLOC_PARAM_VERSION,
-      (ch->engine_type >= NV2080_ENGINE_TYPE_COPY0 &&
-       ch->engine_type <= NV2080_ENGINE_TYPE_COPY9)
+      is_nv2080_copy_engine(ch->engine_type)
           ? ch->engine_type
           : g_gr_ce_engine
     };
@@ -1429,10 +1656,10 @@ int nv_chan_alloc_engine_obj(struct nv_channel *ch, uint32_t handle,
     rc = nv_gsp_rm_alloc(ch->rm_client, ch->rm_chan, h, oclass, 0, 0);
   }
   if (rc == 0) {
-    if (oclass == ADA_A) ch->rm_obj_gr = h;
-    else if (oclass == ADA_COMPUTE_A) ch->rm_obj_comp = h;
-    else if ((oclass & NV_CLASS_TYPE_MASK) == NV_CLASS_TYPE_DMA_COPY && !ch->rm_obj_ce)
-      ch->rm_obj_ce = h;
+    uint32_t ctype = oclass & NV_CLASS_TYPE_MASK;
+    if (ctype == NV_CLASS_TYPE_3D && !ch->rm_obj_gr) ch->rm_obj_gr = h;
+    else if (ctype == NV_CLASS_TYPE_COMPUTE && !ch->rm_obj_comp) ch->rm_obj_comp = h;
+    else if (ctype == NV_CLASS_TYPE_DMA_COPY && !ch->rm_obj_ce) ch->rm_obj_ce = h;
     else if (cs->rm_extra_cnt < NV_CHAN_EXTRA_OBJS)
       cs->rm_extra_objs[cs->rm_extra_cnt++] = h;
   }
@@ -1654,7 +1881,7 @@ static uint32_t ce_emit_copy(uint32_t *dst, uint64_t src_va, uint64_t dst_va,
 int nv_chan_selftest_ce(void) {
   const struct nv_hw_info *hw = nv_get_hw_info();
   if (!hw || !hw->ready || !hw->gsp_ready) {
-    uart_puts("[NV M3] selftest skipped (no GSP-ready AD102)\n");
+    uart_puts("[NV M3] selftest skipped (no GSP-ready GPU)\n");
     return -ENODEV;
   }
 
@@ -1716,13 +1943,23 @@ int nv_chan_selftest_ce(void) {
     goto out_vram;
   }
 
-  uint32_t ce_cls = hw->ce_class ? hw->ce_class : AMPERE_DMA_COPY_B;
+  uint32_t ce_cls = default_ce_class(hw);
   uint32_t actual_ce_cls = ce_cls;
   uint32_t hCe = alloc_rm_handle();
   rc = nv_chan_alloc_engine_obj(ch, hCe, ce_cls);
-  if (rc != 0 && ce_cls != HOPPER_DMA_COPY_A) {
-    actual_ce_cls = HOPPER_DMA_COPY_A;
-    rc = nv_chan_alloc_engine_obj(ch, hCe, actual_ce_cls);
+  if (rc != 0) {
+    const uint32_t ce_fallbacks[] = {
+      BLACKWELL_DMA_COPY_B,
+      BLACKWELL_DMA_COPY_A,
+      HOPPER_DMA_COPY_A,
+      AMPERE_DMA_COPY_B,
+    };
+    for (uint32_t i = 0; i < sizeof(ce_fallbacks) / sizeof(ce_fallbacks[0]); i++) {
+      if (ce_fallbacks[i] == ce_cls) continue;
+      actual_ce_cls = ce_fallbacks[i];
+      rc = nv_chan_alloc_engine_obj(ch, hCe, actual_ce_cls);
+      if (rc == 0) break;
+    }
   }
   if (rc != 0) {
     uart_puts("[NV M3] selftest alloc_engine_obj failed rc=");
@@ -1813,7 +2050,7 @@ int nv_chan_selftest_ce(void) {
   print_int((int)lat_us);
   uart_puts(")\n");
 
-  /* M4: Verify GR golden context + channel PROMOTE_CTX + 0xC997 + sem + MSI. */
+  /* M4: Verify GR golden context + channel PROMOTE_CTX + 3D class + sem + MSI. */
   struct nv_gart_bo gr_pb_bo = {0};
   struct nv_channel *gr_ch = 0;
   uint32_t gr_sem_slot = 0;
@@ -1824,11 +2061,12 @@ int nv_chan_selftest_ce(void) {
                        &gr_pb_bo, 0, 0, 0, 0) == 0 &&
       nv_chan_create(&vmm, NV2080_ENGINE_TYPE_GRAPHICS, &gr_ch) == 0 &&
       nv_sync_alloc_sem_slot(&gr_sem_va, &gr_sem_slot) == 0) {
-    uint32_t gr_cls = hw->gr_class ? hw->gr_class : ADA_A;
+    uint32_t gr_cls = default_gr_class(hw);
     uint32_t hGr = alloc_rm_handle();
     rc = nv_chan_alloc_engine_obj(gr_ch, hGr, gr_cls);
     if (rc != 0) {
-      uart_puts("[NV M4] GR selftest alloc 0xC997 FAIL rc="); print_int(rc);
+      uart_puts("[NV M4] GR selftest alloc 0x"); uart_print_hex(gr_cls);
+      uart_puts(" FAIL rc="); print_int(rc);
       uart_puts("\n");
     } else {
       uint32_t *gpb = (uint32_t *)phys_to_virt(gr_pb_bo.contig_phys);
@@ -1847,7 +2085,8 @@ int nv_chan_selftest_ce(void) {
       uint64_t gm1 = nv_sync_irq_count();
       if (rc == 0) {
         uint64_t glat = (gt1 >= gt0) ? ((gt1 - gt0) / NV_NS_PER_US) : 0ULL;
-        uart_puts("[NV M4] GR chan+0xC997+sem PASS (msi_delta=");
+        uart_puts("[NV M4] GR chan+0x"); uart_print_hex(gr_cls);
+        uart_puts("+sem PASS (msi_delta=");
         print_int((int)(gm1 - gm0));
         uart_puts(", latency_us=");
         print_int((int)glat);

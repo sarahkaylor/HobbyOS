@@ -3,11 +3,11 @@
 
 /*
  * nv_core.h - Internal interfaces for the core NVIDIA GPU memory, execution,
- * synchronization, and DRM subsystems:
- *   - nv_vram.c : 48 GiB VRAM buddy allocator + coherent GART sysmem BOs
- *   - nv_mmu.c  : 5-level Turing/Ada GPU MMU (4K/64K/2M PTEs + VFN TLB inv)
+ * synchronization, and DRM subsystems (Ada AD102 & Blackwell GB202):
+ *   - nv_vram.c : Multi-region VRAM buddy allocator (24/32/48 GiB) + GART BOs
+ *   - nv_mmu.c  : GPU MMU (VER2 5-level 49b Ada + VER3 6-level 57b Blackwell)
  *   - nv_bar.c  : BAR2 kernel mapping & BAR1 WC user mapping
- *   - nv_chan.c : GSP-backed FIFO channels (0xC56F) & CE/GR/Compute engines
+ *   - nv_chan.c : GSP-backed FIFO channels (0xC56F/0xCA6F) & CE/GR/Compute
  *   - nv_sync.c : 64-bit HW semaphore fences, MSI wakeup, DRM syncobjs
  *   - nv_drm.c  : /dev/dri/renderD128 (+ card0) & HOBBYOS_PRESENT scanout
  */
@@ -53,11 +53,15 @@ uint64_t nv_gart_page_phys(const struct nv_gart_bo *bo, uint64_t page_idx);
 uint64_t nv_gart_total_bytes(void);
 uint64_t nv_gart_used_bytes(void);
 
-/* ---- 5-level Turing/Ada GPU MMU (nv_mmu.c) ------------------------------- */
+/* ---- GPU MMU: VER2 (5-level 49b Ada) & VER3 (6-level 57b Blackwell) ------ */
+static constexpr int NV_MMU_VER2 = (int)NV_MMU_VER_2; /* Turing/Ampere/Ada: 5-level 49-bit VA */
+static constexpr int NV_MMU_VER3 = (int)NV_MMU_VER_3; /* Hopper/Blackwell:  6-level 57-bit VA */
+
 /*
- * Turing/Ampere/Ada 64-bit PTE/PDE flag bits (matches Linux vmmgp100/vmmtu102).
- * VRAM PTEs leave VOL=0 so textures/RTs cache in AD102's L2; coherent sysmem
- * PTEs set SYS_COH | VOL so PCIe reads/writes stay coherent with host RAM.
+ * MMU VER2 (Turing/Ampere/Ada) 64-bit PTE/PDE flag bits (matches Linux
+ * vmmgp100/vmmtu102). Physical addresses are stored shifted right by 4 bits.
+ * VRAM PTEs leave VOL=0 so textures/RTs cache in L2; coherent sysmem PTEs set
+ * SYS_COH | VOL so PCIe reads/writes stay coherent with host RAM.
  */
 static constexpr uint64_t NV_MMU_PTE_VALID   = (1ULL << 0);
 static constexpr uint64_t NV_MMU_PTE_VRAM    = (0ULL << 1);
@@ -69,6 +73,31 @@ static constexpr uint64_t NV_MMU_PTE_NO_ATOM = (1ULL << 7);
 
 static constexpr uint64_t NV_MMU_PDE_VRAM    = (1ULL << 1);
 static constexpr uint64_t NV_MMU_PDE_SYS_COH = ((2ULL << 1) | (1ULL << 3));
+
+/*
+ * MMU VER3 (Hopper/Blackwell) 64-bit PDE/PTE flag bits (matches Linux
+ * drivers/gpu/drm/nouveau/include/nvhw/ref/gh100/dev_mmu.h & vmmgh100.c).
+ * Unlike VER2, physical addresses are stored UNSHIFTED in bits [51:12]
+ * (or [51:8] for 256-byte aligned LPT tables in PD0 word 0), PCF encodes
+ * caching/RO/PRIV/atomic/sparse attributes, and 4-bit KIND moves to [11:8].
+ */
+static constexpr uint32_t NV_MMU_VER3_PDE_PCF_SHIFT    = 3U;
+static constexpr uint64_t NV_MMU_VER3_PDE_PCF_VRAM     = (2ULL << NV_MMU_VER3_PDE_PCF_SHIFT); /* VALID_CACHED_ATS_NOT_ALLOWED */
+static constexpr uint64_t NV_MMU_VER3_PDE_PCF_SYS_COH  = (1ULL << NV_MMU_VER3_PDE_PCF_SHIFT); /* VALID_UNCACHED_ATS_ALLOWED */
+static constexpr uint64_t NV_MMU_VER3_PDE_PCF_SPARSE   = (1ULL << NV_MMU_VER3_PDE_PCF_SHIFT); /* SPARSE_ATS_ALLOWED (VALID=0, APER=0) */
+static constexpr uint64_t NV_MMU_VER3_PDE_VRAM         = NV_MMU_PDE_VRAM | NV_MMU_VER3_PDE_PCF_VRAM;
+static constexpr uint64_t NV_MMU_VER3_PDE_SYS_COH      = (2ULL << 1) | NV_MMU_VER3_PDE_PCF_SYS_COH;
+
+static constexpr uint32_t NV_MMU_VER3_PTE_PCF_SHIFT    = 3U;
+static constexpr uint64_t NV_MMU_VER3_PTE_PCF_SPARSE   = (1ULL << NV_MMU_VER3_PTE_PCF_SHIFT); /* VALID=0 sparse PTE */
+static constexpr uint64_t NV_MMU_VER3_PTE_PCF_ACD      = 0x10ULL; /* Access Counter Disabled (0x10..0x17) */
+static constexpr uint64_t NV_MMU_VER3_PTE_PCF_RO       = 0x04ULL;
+static constexpr uint64_t NV_MMU_VER3_PTE_PCF_PRIV     = 0x02ULL;
+static constexpr uint64_t NV_MMU_VER3_PTE_PCF_UNCACHED = 0x01ULL;
+static constexpr uint32_t NV_MMU_VER3_PTE_KIND_SHIFT   = 8U;
+static constexpr uint64_t NV_MMU_VER3_PTE_KIND_MASK    = 0xFULL;
+static constexpr uint64_t NV_MMU_VER3_ADDR_MASK        = 0x000FFFFFFFFFF000ULL; /* [51:12] unshifted */
+static constexpr uint64_t NV_MMU_VER3_ADDR_BIG_MASK    = 0x000FFFFFFFFFFF00ULL; /* [51:8] unshifted (LPT) */
 
 struct nv_vmm_pt_ops {
   /* Read/write 4K table pages (VRAM via BAR2/PRAMIN or sysmem via DMAP). */
@@ -84,7 +113,8 @@ struct nv_vmm {
   int      used;
   int      is_bar;
   int      sysmem_pts;     /* 1 = page tables live in coherent sysmem */
-  uint64_t pdb_phys;       /* PD3 root physical address */
+  int      mmu_ver;        /* NV_MMU_VER2 (5-level 49b) or NV_MMU_VER3 (6-level 57b) */
+  uint64_t pdb_phys;       /* PD3 (VER2) or PD4 (VER3) root physical address */
   int      pdb_sysmem;
   uint32_t rm_vaspace_handle;
   uint32_t rm_client;
@@ -104,6 +134,10 @@ int  nv_mmu_create_vmm(struct nv_vmm *vmm, int is_bar, int sysmem_pts,
 int  nv_mmu_create_vmm_with_pdb(struct nv_vmm *vmm, uint64_t external_pdb_phys,
                                 int pdb_sysmem, int is_bar, int sysmem_pts,
                                 const struct nv_vmm_pt_ops *ops, void *ops_ctx);
+int  nv_mmu_create_vmm_ver(struct nv_vmm *vmm, uint64_t external_pdb_phys,
+                           int pdb_sysmem, int is_bar, int sysmem_pts,
+                           int mmu_ver, const struct nv_vmm_pt_ops *ops,
+                           void *ops_ctx);
 void nv_mmu_destroy_vmm(struct nv_vmm *vmm);
 int  nv_mmu_map_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size,
                       uint32_t page_size, int target, uint64_t phys_contig,
@@ -116,6 +150,9 @@ int  nv_mmu_lookup_pte(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t *pte_out,
                        uint64_t *phys_out, uint32_t *page_size_out, int *is_sysmem_out);
 uint64_t nv_mmu_encode_pde(uint64_t pt_phys, int is_sysmem);
 uint64_t nv_mmu_encode_pte(uint64_t phys, int target, uint8_t kind, int ro, int priv);
+uint64_t nv_mmu_encode_pde_ver(int mmu_ver, uint64_t pt_phys, int is_sysmem);
+uint64_t nv_mmu_encode_pte_ver(int mmu_ver, uint64_t phys, int target,
+                               uint8_t kind, int ro, int priv);
 void nv_mmu_hw_flush_pdb(uint64_t pdb_phys, int is_sysmem, int is_bar);
 
 /* ---- BAR1/BAR2 Mapping Manager (nv_bar.c) -------------------------------- */
@@ -128,6 +165,7 @@ void           nv_bar2_dump_debug(uint64_t gpu_va);
 int  nv_bar1_alloc_map(uint64_t vram_phys, uint64_t size, uint64_t *bar1_off_out,
                        uint64_t *cpu_phys_out);
 void nv_bar1_free_unmap(uint64_t bar1_off, uint64_t size);
+uint64_t nv_bar1_managed_bytes(void);
 int  nv_bar1_user_map(struct process *grp, uint64_t cpu_phys, uint64_t size,
                       int cache_mode, uint64_t hint_va, uint32_t map_flags,
                       uint64_t *va_out);
@@ -183,7 +221,24 @@ struct nv_channel {
   uint32_t last_pb_bytes;
 };
 
+/* Hardware ZCULL geometry returned by GSP-RM (NV2080_CTRL_CMD_GR_GET_ZCULL_INFO + KGR). */
+struct nv_zcull_info {
+  uint32_t width_align_pixels;
+  uint32_t height_align_pixels;
+  uint32_t pixel_squares_by_aliquots;
+  uint32_t aliquot_total;
+  uint32_t zcull_region_byte_multiplier;
+  uint32_t zcull_region_header_size;
+  uint32_t zcull_subregion_header_size;
+  uint32_t subregion_count;
+  uint32_t subregion_width_align_pixels;
+  uint32_t subregion_height_align_pixels;
+  uint32_t ctxsw_size;
+  uint32_t ctxsw_align;
+};
+
 int  nv_chan_init_subsystem(void);
+int  nv_chan_get_zcull_info(struct nv_zcull_info *out);
 int  nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint, struct nv_channel **out);
 void nv_chan_destroy(struct nv_channel *ch);
 void nv_chan_unbind_vmm(struct nv_vmm *vmm);

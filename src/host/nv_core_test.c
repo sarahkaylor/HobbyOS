@@ -1,7 +1,8 @@
 /*
- * nv_core_test.c - Host unit tests for HobbyOS AD102 VRAM buddy allocator,
- * 5-level Turing/Ada GPU MMU, 64-bit semaphores + DRM syncobj/timeline,
- * and Linux Nouveau DRM UAPI ABI layouts.
+ * nv_core_test.c - Host unit tests for HobbyOS NVIDIA (Ada AD102 & Blackwell
+ * GB202) VRAM buddy allocator (24/32/48 GiB), GPU MMU (VER2 5-level 49b &
+ * VER3 6-level 57b), 64-bit semaphores + DRM syncobj/timeline, and Linux
+ * Nouveau DRM UAPI ABI layouts.
  */
 
 #include <assert.h>
@@ -33,8 +34,11 @@ static constexpr uint64_t TEST_GIB = 1ULL << 30;
  * PTE/PDE stores (phys >> 4), so for 4K-aligned pages with kind == 0,
  * bits [51:8] hold the 4K PFN: phys == (entry >> 8) << 12.
  */
+static constexpr uint32_t MMU_PD4_SHIFT         = 56U;
+static constexpr uint64_t MMU_PD4_MASK          = 0x1ULL;
 static constexpr uint32_t MMU_PD3_SHIFT         = 47U;
 static constexpr uint64_t MMU_PD3_MASK          = 0x3ULL;
+static constexpr uint64_t MMU_VER3_PD3_MASK     = 0x1FFULL;
 static constexpr uint32_t MMU_PD2_SHIFT         = 38U;
 static constexpr uint64_t MMU_PD2_MASK          = 0x1FFULL;
 static constexpr uint32_t MMU_PD1_SHIFT         = 29U;
@@ -50,6 +54,8 @@ static constexpr uint32_t MMU_PD0_WORD_BIG      = 0U;
 static constexpr uint32_t MMU_PD0_WORD_SMALL    = 1U;
 static constexpr uint32_t MMU_PTE_ADDR_SHIFT    = 8U;
 static constexpr uint64_t MMU_PTE_APERTURE_MASK = 0x6ULL;
+static constexpr uint64_t MMU_VER3_PTE_PCF_MASK = 0x1FULL;
+static constexpr uint8_t  MMU_KIND_GENERIC_VRAM = 6U;
 
 static alignas(HOST_PAGE_SIZE) uint8_t host_frames[HOST_MAX_FRAMES][HOST_PAGE_SIZE];
 static uint8_t host_frame_used[HOST_MAX_FRAMES];
@@ -221,6 +227,61 @@ static void test_vram_buddy_48g(void) {
   printf("[PASS] test_vram_buddy_48g\n");
 }
 
+/*
+ * ---- Test 1b: 24 GiB (RTX 4090) & 32 GiB (RTX 5090) VRAM Buddy ----------
+ * Verifies exact usable-capacity accounting, multi-region layout matching live
+ * RTX 5090 FB regions, and full coalescing across 24 GiB and 32 GiB spans.
+ */
+static void test_vram_buddy_4090_5090(void) {
+  constexpr uint64_t BASE_4090  = 0x10000000ULL;
+  constexpr uint64_t SIZE_24G   = 24ULL * TEST_GIB; /* RTX 4090 AD102 */
+  constexpr uint64_t BLOCK_8G   = 8ULL * TEST_GIB;
+  constexpr uint64_t SIZE_32G   = 32ULL * TEST_GIB; /* RTX 5090 GB202 */
+  constexpr uint64_t BLOCK_16G  = 16ULL * TEST_GIB;
+  constexpr uint64_t GB202_R0_SZ = 0x7E1930000ULL;  /* live RTX 5090 usable FB region 0 */
+  constexpr uint64_t GB202_R0_GUARD = 64ULL * TEST_KIB;
+
+  /* RTX 4090: 24 GiB single span */
+  assert(nv_vram_init(BASE_4090, SIZE_24G) == 0);
+  assert(nv_vram_total_bytes() == SIZE_24G);
+  uint64_t a1 = 0, a2 = 0, a3 = 0;
+  assert(nv_vram_alloc(BLOCK_8G, NV_PAGE_2M, &a1) == 0);
+  assert(nv_vram_alloc(BLOCK_8G, NV_PAGE_2M, &a2) == 0);
+  assert(nv_vram_alloc(NV_PAGE_64K, NV_PAGE_64K, &a3) == 0);
+  assert(a1 != a2 && (a1 & (NV_PAGE_2M - 1)) == 0 && (a2 & (NV_PAGE_2M - 1)) == 0);
+  nv_vram_free(a2, BLOCK_8G);
+  nv_vram_free(a3, NV_PAGE_64K);
+  nv_vram_free(a1, BLOCK_8G);
+  assert(nv_vram_free_bytes() == SIZE_24G);
+  assert(nv_vram_used_bytes() == 0);
+
+  /* RTX 5090: 32 GiB span + live base-0 FB region layout */
+  assert(nv_vram_init(BASE_4090, SIZE_32G) == 0);
+  assert(nv_vram_total_bytes() == SIZE_32G);
+  uint64_t b1 = 0, b2 = 0;
+  assert(nv_vram_alloc(BLOCK_16G, NV_PAGE_2M, &b1) == 0);
+  assert(nv_vram_alloc(BLOCK_8G, NV_PAGE_2M, &b2) == 0);
+  assert(b1 != b2);
+  nv_vram_free(b1, BLOCK_16G);
+  nv_vram_free(b2, BLOCK_8G);
+  assert(nv_vram_used_bytes() == 0);
+
+  struct nv_fb_region gb202_reg = { 0ULL, GB202_R0_SZ };
+  assert(nv_vram_init_regions(&gb202_reg, 1U) == 0);
+  assert(nv_vram_total_bytes() == GB202_R0_SZ - GB202_R0_GUARD);
+  uint64_t c1 = 0, c2 = 0;
+  assert(nv_vram_alloc(BLOCK_8G, NV_PAGE_2M, &c1) == 0);
+  assert(c1 != 0 && (c1 & (NV_PAGE_2M - 1)) == 0);
+  assert(nv_vram_alloc(BLOCK_8G, NV_PAGE_2M, &c2) == 0);
+  assert(c2 != c1);
+  nv_vram_free(c2, BLOCK_8G);
+  nv_vram_free(c1, BLOCK_8G);
+  assert(nv_vram_used_bytes() == 0);
+
+  nv_vram_reset();
+  printf("[PASS] test_vram_buddy_4090_5090\n");
+}
+
 /* ---- Test 2: 5-Level Turing/Ada GPU MMU --------------------------------- */
 static uint64_t walk_pte(const struct nv_vmm *vmm, uint64_t gpu_va, uint32_t page_size) {
   uint32_t i3 = (uint32_t)((gpu_va >> MMU_PD3_SHIFT) & MMU_PD3_MASK);
@@ -334,6 +395,158 @@ static void test_mmu_5level(void) {
   printf("[PASS] test_mmu_5level\n");
 }
 
+/* ---- Test 2b: 6-Level 57-bit Hopper/Blackwell GPU MMU (VER3) ------------ */
+static uint64_t walk_pte_ver3(const struct nv_vmm *vmm, uint64_t gpu_va,
+                              uint32_t page_size) {
+  uint32_t i4 = (uint32_t)((gpu_va >> MMU_PD4_SHIFT) & MMU_PD4_MASK);
+  uint32_t i3 = (uint32_t)((gpu_va >> MMU_PD3_SHIFT) & MMU_VER3_PD3_MASK);
+  uint32_t i2 = (uint32_t)((gpu_va >> MMU_PD2_SHIFT) & MMU_PD2_MASK);
+  uint32_t i1 = (uint32_t)((gpu_va >> MMU_PD1_SHIFT) & MMU_PD1_MASK);
+  uint32_t i0 = (uint32_t)((gpu_va >> MMU_PD0_SHIFT) & MMU_PD0_MASK);
+
+  uint64_t *pd4 = (uint64_t *)nv_host_phys_to_virt(vmm->pdb_phys);
+  uint64_t e4 = pd4[i4];
+  assert((e4 & ~NV_MMU_VER3_ADDR_MASK) == NV_MMU_VER3_PDE_SYS_COH);
+  uint64_t *pd3 = (uint64_t *)nv_host_phys_to_virt(e4 & NV_MMU_VER3_ADDR_MASK);
+  uint64_t e3 = pd3[i3];
+  assert((e3 & ~NV_MMU_VER3_ADDR_MASK) == NV_MMU_VER3_PDE_SYS_COH);
+  uint64_t *pd2 = (uint64_t *)nv_host_phys_to_virt(e3 & NV_MMU_VER3_ADDR_MASK);
+  uint64_t e2 = pd2[i2];
+  assert((e2 & ~NV_MMU_VER3_ADDR_MASK) == NV_MMU_VER3_PDE_SYS_COH);
+  uint64_t *pd1 = (uint64_t *)nv_host_phys_to_virt(e2 & NV_MMU_VER3_ADDR_MASK);
+  uint64_t e1 = pd1[i1];
+  assert((e1 & ~NV_MMU_VER3_ADDR_MASK) == NV_MMU_VER3_PDE_SYS_COH);
+  uint64_t *pd0 = (uint64_t *)nv_host_phys_to_virt(e1 & NV_MMU_VER3_ADDR_MASK);
+
+  if (page_size == NV_PAGE_2M) {
+    return pd0[i0 * MMU_PD0_ENTRY_QWORDS + MMU_PD0_WORD_BIG];
+  } else if (page_size == NV_PAGE_64K) {
+    uint64_t d0 = pd0[i0 * MMU_PD0_ENTRY_QWORDS + MMU_PD0_WORD_BIG];
+    assert((d0 & ~NV_MMU_VER3_ADDR_BIG_MASK) == NV_MMU_VER3_PDE_SYS_COH);
+    uint64_t *lpt = (uint64_t *)nv_host_phys_to_virt(d0 & NV_MMU_VER3_ADDR_BIG_MASK);
+    return lpt[(gpu_va >> MMU_LPT_SHIFT) & MMU_LPT_MASK];
+  } else {
+    uint64_t d1 = pd0[i0 * MMU_PD0_ENTRY_QWORDS + MMU_PD0_WORD_SMALL];
+    assert((d1 & ~NV_MMU_VER3_ADDR_MASK) == NV_MMU_VER3_PDE_SYS_COH);
+    uint64_t *spt = (uint64_t *)nv_host_phys_to_virt(d1 & NV_MMU_VER3_ADDR_MASK);
+    return spt[(gpu_va >> MMU_SPT_SHIFT) & MMU_SPT_MASK];
+  }
+}
+
+/*
+ * Covers Blackwell GB202 / Hopper GH100 MMU VER3 (6-level 57-bit VA):
+ *   - Unshifted PDE/PTE physical address encoding, VER3 PDE PCF (VRAM vs
+ *     coherent sysmem), VER3 PTE PCF (0x10..0x17 ACD encodings), and KIND[11:8].
+ *   - High 57-bit VAs spanning both PD4[1] (bit 56 set) and PD3[256] (bit 55
+ *     set, above VER2's 49-bit ceiling).
+ *   - Dual-PDE 64 KiB RO VRAM + 4 KiB privileged coherent sysmem coexistence.
+ *   - 2 MiB leaf overwrite reclaiming both LPT and SPT tables with zero leaks.
+ *   - Sparse PD0 and 4K SPT VER3 encodings, unmap, and full tree teardown.
+ */
+static void test_mmu_6level_ver3(void) {
+  constexpr uint64_t VA_HI_PD4       = (1ULL << MMU_PD4_SHIFT) + 0x200000000ULL;
+  constexpr uint64_t PA_2M           = 0x700000000ULL; /* > 4 GiB VRAM PA (32 GiB GPU) */
+  constexpr uint64_t VA_HI_PD3       = (1ULL << 55) + 0x100000000ULL; /* PD3[256] */
+  constexpr uint64_t DUAL_64K_SPAN   = 2ULL * NV_PAGE_64K;
+  constexpr uint64_t PA_64K_BASE     = 0x580000000ULL;
+  constexpr uint64_t PA_4K_SYSMEM    = 0x000380012000ULL; /* > 4 GiB sysmem PA */
+  constexpr uint64_t VA_OVERWRITE_2M = VA_HI_PD3 + NV_PAGE_2M;
+  constexpr uint64_t PA_OVERWRITE_2M = 0x600000000ULL;
+  constexpr uint64_t PROBE_OFF       = 0x37000ULL;
+  constexpr uint64_t VA_SPARSE_SUB2M = VA_HI_PD4 + NV_PAGE_2M;
+  constexpr uint64_t VA_SPARSE_2M    = VA_SPARSE_SUB2M + NV_PAGE_2M;
+
+  /* Exact bit-level VER3 PDE/PTE encoding verification (ref/gh100/dev_mmu.h) */
+  assert(nv_mmu_encode_pde_ver(NV_MMU_VER3, PA_2M, 0) == (PA_2M | 0x12ULL));
+  assert(nv_mmu_encode_pde_ver(NV_MMU_VER3, PA_2M, 1) == (PA_2M | 0x0CULL));
+  assert(nv_mmu_encode_pte_ver(NV_MMU_VER3, PA_2M, NV_MEM_TARGET_VRAM,
+                               MMU_KIND_GENERIC_VRAM, 0, 0) == (PA_2M | 0x681ULL));
+  assert(nv_mmu_encode_pte_ver(NV_MMU_VER3, PA_4K_SYSMEM, NV_MEM_TARGET_SYSMEM,
+                               0U, 1, 1) == (PA_4K_SYSMEM | 0xBDULL));
+
+  int start_frames = host_live_frames;
+  host_tlb_flushes = 0;
+
+  struct nv_vmm vmm;
+  assert(nv_mmu_create_vmm_ver(&vmm, 0, 1, 0, 1, NV_MMU_VER3, 0, 0) == 0);
+  assert(vmm.mmu_ver == NV_MMU_VER3);
+  assert(vmm.pdb_phys != 0);
+
+  /* 2 MiB VRAM page at VA bit 56 (PD4[1]) with KIND=6 */
+  assert(nv_mmu_map_range(&vmm, VA_HI_PD4, NV_PAGE_2M, NV_PAGE_2M,
+                          NV_MEM_TARGET_VRAM, PA_2M, 0, 0,
+                          MMU_KIND_GENERIC_VRAM, 0, 0) == 0);
+  uint64_t pte2m = walk_pte_ver3(&vmm, VA_HI_PD4, NV_PAGE_2M);
+  assert((pte2m & NV_MMU_PTE_VALID) != 0);
+  assert((pte2m & NV_MMU_VER3_ADDR_MASK) == PA_2M);
+  assert(((pte2m >> NV_MMU_VER3_PTE_KIND_SHIFT) & NV_MMU_VER3_PTE_KIND_MASK) ==
+         MMU_KIND_GENERIC_VRAM);
+  assert(((pte2m >> NV_MMU_VER3_PTE_PCF_SHIFT) & MMU_VER3_PTE_PCF_MASK) ==
+         NV_MMU_VER3_PTE_PCF_ACD);
+
+  uint64_t lpte = 0, lpa = 0;
+  uint32_t lpg = 0;
+  int lsys = -1;
+  assert(nv_mmu_lookup_pte(&vmm, VA_HI_PD4 + PROBE_OFF, &lpte, &lpa, &lpg, &lsys) == 0);
+  assert(lpte == pte2m && lpa == PA_2M + PROBE_OFF && lpg == NV_PAGE_2M && lsys == 0);
+
+  /* 64 KiB RO VRAM + 4 KiB privileged coherent sysmem in PD3[256] dual-PDE */
+  assert(nv_mmu_map_range(&vmm, VA_HI_PD3, DUAL_64K_SPAN, NV_PAGE_64K,
+                          NV_MEM_TARGET_VRAM, PA_64K_BASE, 0, 0,
+                          MMU_KIND_GENERIC_VRAM, 1, 0) == 0);
+  uint64_t pte64 = walk_pte_ver3(&vmm, VA_HI_PD3 + NV_PAGE_64K, NV_PAGE_64K);
+  assert((pte64 & NV_MMU_PTE_VALID) != 0);
+  assert((pte64 & NV_MMU_VER3_ADDR_MASK) == PA_64K_BASE + NV_PAGE_64K);
+  assert(((pte64 >> NV_MMU_VER3_PTE_PCF_SHIFT) & MMU_VER3_PTE_PCF_MASK) ==
+         (NV_MMU_VER3_PTE_PCF_ACD | NV_MMU_VER3_PTE_PCF_RO));
+  assert(((pte64 >> NV_MMU_VER3_PTE_KIND_SHIFT) & NV_MMU_VER3_PTE_KIND_MASK) ==
+         MMU_KIND_GENERIC_VRAM);
+
+  assert(nv_mmu_map_range(&vmm, VA_HI_PD3 + DUAL_64K_SPAN, NV_PAGE_4K, NV_PAGE_4K,
+                          NV_MEM_TARGET_SYSMEM, PA_4K_SYSMEM, 0, 0, 0, 0, 1) == 0);
+  uint64_t pte4 = walk_pte_ver3(&vmm, VA_HI_PD3 + DUAL_64K_SPAN, NV_PAGE_4K);
+  assert((pte4 & NV_MMU_PTE_VALID) != 0);
+  assert((pte4 & MMU_PTE_APERTURE_MASK) == NV_MMU_PTE_SYS_COH);
+  assert((pte4 & NV_MMU_VER3_ADDR_MASK) == PA_4K_SYSMEM);
+  assert(((pte4 >> NV_MMU_VER3_PTE_PCF_SHIFT) & MMU_VER3_PTE_PCF_MASK) ==
+         (NV_MMU_VER3_PTE_PCF_ACD | NV_MMU_VER3_PTE_PCF_PRIV | NV_MMU_VER3_PTE_PCF_UNCACHED));
+
+  assert(nv_mmu_lookup_pte(&vmm, VA_HI_PD3 + DUAL_64K_SPAN, &lpte, &lpa, &lpg, &lsys) == 0);
+  assert(lpa == PA_4K_SYSMEM && lpg == NV_PAGE_4K && lsys == 1);
+
+  /* Overwrite mixed 4K (SPT) + 64K (LPT) slot with 2M leaf -> frees both tables */
+  assert(nv_mmu_map_range(&vmm, VA_OVERWRITE_2M, NV_PAGE_4K, NV_PAGE_4K,
+                          NV_MEM_TARGET_VRAM, PA_64K_BASE, 0, 0, 0, 0, 0) == 0);
+  assert(nv_mmu_map_range(&vmm, VA_OVERWRITE_2M + NV_PAGE_64K, NV_PAGE_64K, NV_PAGE_64K,
+                          NV_MEM_TARGET_VRAM, PA_64K_BASE + NV_PAGE_64K, 0, 0, 0, 0, 0) == 0);
+  int frames_with_subtables = host_live_frames;
+  assert(nv_mmu_map_range(&vmm, VA_OVERWRITE_2M, NV_PAGE_2M, NV_PAGE_2M,
+                          NV_MEM_TARGET_VRAM, PA_OVERWRITE_2M, 0, 0,
+                          MMU_KIND_GENERIC_VRAM, 0, 0) == 0);
+  assert(host_live_frames == frames_with_subtables - 2);
+  assert(nv_mmu_lookup_pte(&vmm, VA_OVERWRITE_2M + PROBE_OFF, &lpte, &lpa, &lpg, &lsys) == 0);
+  assert(lpg == NV_PAGE_2M && lpa == PA_OVERWRITE_2M + PROBE_OFF && lsys == 0);
+
+  /* Sparse VER3: sub-2M SPT sparse + 2M PD0 sparse */
+  assert(nv_mmu_map_sparse(&vmm, VA_SPARSE_SUB2M, DUAL_64K_SPAN) == 0);
+  assert(walk_pte_ver3(&vmm, VA_SPARSE_SUB2M, NV_PAGE_4K) == NV_MMU_VER3_PTE_PCF_SPARSE);
+  assert(nv_mmu_map_sparse(&vmm, VA_SPARSE_2M, NV_PAGE_2M) == 0);
+  assert(walk_pte_ver3(&vmm, VA_SPARSE_2M, NV_PAGE_2M) == NV_MMU_VER3_PDE_PCF_SPARSE);
+
+  /* Unmap both 4K and 2M sparse entries */
+  assert(nv_mmu_unmap_range(&vmm, VA_HI_PD3 + DUAL_64K_SPAN, NV_PAGE_4K) == 0);
+  assert(walk_pte_ver3(&vmm, VA_HI_PD3 + DUAL_64K_SPAN, NV_PAGE_4K) == 0);
+  assert(nv_mmu_unmap_range(&vmm, VA_SPARSE_2M, NV_PAGE_2M) == 0);
+  assert(walk_pte_ver3(&vmm, VA_SPARSE_2M, NV_PAGE_2M) == 0);
+
+  nv_mmu_flush_tlb(&vmm);
+  assert(host_tlb_flushes == 1);
+
+  nv_mmu_destroy_vmm(&vmm);
+  assert(host_live_frames == start_frames);
+  printf("[PASS] test_mmu_6level_ver3\n");
+}
+
 /*
  * ---- Test 3: Semaphores, Syncobj, Timeline, Transfer & Sync-File --------
  * Covers the full DRM syncobj/timeline state machine:
@@ -430,7 +643,9 @@ static void test_sync_and_syncobj(void) {
 
 int main(void) {
   test_vram_buddy_48g();
+  test_vram_buddy_4090_5090();
   test_mmu_5level();
+  test_mmu_6level_ver3();
   test_sync_and_syncobj();
   printf("ALL nv_core_test PASSED!\n");
   return 0;

@@ -1,6 +1,7 @@
 /*
- * nv_core_test.c - Kernel unit test suite for HobbyOS AD102 VRAM buddy
- * allocator, GART sysmem BOs, 5-level GPU MMU, and 64-bit semaphore/syncobj
+ * nv_core_test.c - Kernel unit test suite for HobbyOS NVIDIA (Ada AD102 &
+ * Blackwell GB202) VRAM buddy allocator (24/32/48 GiB), GART sysmem BOs,
+ * GPU MMU (VER2 5-level & VER3 6-level 57-bit), and 64-bit semaphore/syncobj
  * state machine. Runs under KERNEL_MODE_UNIT_TEST on x86_64 only.
  */
 
@@ -16,11 +17,14 @@
 /* Synthetic VRAM buddy and GART test geometry. */
 static constexpr uint64_t TEST_GIB           = 1ULL << 30;
 static constexpr uint64_t TEST_VRAM_BASE     = 0x20000000ULL;
-static constexpr uint64_t TEST_VRAM_SIZE_48G = 48ULL * TEST_GIB;
+static constexpr uint64_t TEST_VRAM_SIZE_24G = 24ULL * TEST_GIB; /* RTX 4090 */
+static constexpr uint64_t TEST_VRAM_SIZE_32G = 32ULL * TEST_GIB; /* RTX 5090 */
+static constexpr uint64_t TEST_VRAM_SIZE_48G = 48ULL * TEST_GIB; /* RTX 6000 Ada */
+static constexpr uint64_t TEST_VRAM_BLK_8G   = 8ULL * TEST_GIB;
 /* Exceeds NV_GART_INLINE_PAGES (16) to exercise the 2-level SG directory path. */
 static constexpr uint64_t TEST_GART_SG_PAGES = 20ULL;
 
-/* Synthetic 5-level GPU MMU test virtual/physical addresses. */
+/* Synthetic 5-level (VER2) & 6-level 57-bit (VER3) GPU MMU test addresses. */
 static constexpr uint64_t TEST_MMU_VA_64K_SPAN     = 0x40000000ULL;
 static constexpr uint64_t TEST_MMU_64K_SPAN_PAGES  = 2ULL;
 static constexpr uint64_t TEST_MMU_PA_VRAM_BASE    = 0x80000000ULL;
@@ -28,6 +32,11 @@ static constexpr uint64_t TEST_MMU_VA_SPARSE       = 0x80000000ULL;
 static constexpr uint64_t TEST_MMU_VA_2M_OVERWRITE = 0x40200000ULL;
 static constexpr uint64_t TEST_MMU_PA_2M_OVERWRITE = 0x80200000ULL;
 static constexpr uint64_t TEST_MMU_2M_PROBE_OFFSET = 0x13000ULL;
+static constexpr uint64_t TEST_MMU_VER3_VA_PD4_HI  = (1ULL << 56) + 0x40000000ULL;
+static constexpr uint64_t TEST_MMU_VER3_VA_PD3_HI  = (1ULL << 55) + 0x40200000ULL;
+static constexpr uint64_t TEST_MMU_VER3_VA_SPARSE  = (1ULL << 56) + 0x80000000ULL;
+static constexpr uint64_t TEST_MMU_VER3_PA_HI_VRAM = 0x700000000ULL;
+static constexpr uint8_t  TEST_MMU_KIND_GENERIC    = 6U;
 
 /* Synthetic hardware semaphore & timeline syncobj test parameters. */
 static constexpr uint64_t TEST_BIN_SEM_TARGET   = 77ULL;
@@ -59,6 +68,20 @@ TEST(test_nv_kernel_vram_and_gart) {
   nv_vram_free(p2m, NV_PAGE_2M);
   nv_vram_free(p4k, NV_PAGE_4K);
   ASSERT(nv_vram_used_bytes() == 0);
+
+  /* Also validate 24 GiB (RTX 4090) and 32 GiB (RTX 5090) VRAM capacities. */
+  const uint64_t caps[2] = { TEST_VRAM_SIZE_24G, TEST_VRAM_SIZE_32G };
+  for (uint32_t i = 0; i < 2U; i++) {
+    ASSERT(nv_vram_init(TEST_VRAM_BASE, caps[i]) == 0);
+    ASSERT(nv_vram_total_bytes() == caps[i]);
+    uint64_t b1 = 0, b2 = 0;
+    ASSERT(nv_vram_alloc(TEST_VRAM_BLK_8G, NV_PAGE_2M, &b1) == 0);
+    ASSERT(nv_vram_alloc(TEST_VRAM_BLK_8G, NV_PAGE_2M, &b2) == 0);
+    ASSERT(b1 != b2 && (b1 & (NV_PAGE_2M - 1ULL)) == 0);
+    nv_vram_free(b2, TEST_VRAM_BLK_8G);
+    nv_vram_free(b1, TEST_VRAM_BLK_8G);
+    ASSERT(nv_vram_used_bytes() == 0);
+  }
   nv_vram_reset();
 
   /* Verify coherent GART sysmem allocator returns frames cleanly with 0 leaks. */
@@ -191,10 +214,77 @@ TEST(test_nv_kernel_mmu_and_sync) {
   tests_run++;
 }
 
+/*
+ * Invariant 3 (6-level 57-bit Blackwell/Hopper MMU VER3):
+ *   - Encodes unshifted PDE/PTE physical addresses, VER3 PCF, and KIND[11:8].
+ *   - Maps/unmaps 64 KiB, 4 KiB, sparse, and 2 MiB pages at high 57-bit VAs
+ *     spanning PD4[1] (bit 56) and PD3[256] (bit 55, above VER2's 49-bit limit).
+ *   - Overwriting a mixed 4K (SPT) + 64K (LPT) slot with a 2 MiB leaf frees
+ *     both child tables, and nv_mmu_destroy_vmm() reclaims every frame.
+ */
+TEST(test_nv_kernel_mmu_ver3) {
+  int f_before = frame_free_count();
+
+  struct nv_vmm vmm;
+  ASSERT(nv_mmu_create_vmm_ver(&vmm, 0, 1, 0, 1, NV_MMU_VER3, 0, 0) == 0);
+  ASSERT(vmm.mmu_ver == NV_MMU_VER3);
+
+  ASSERT(nv_mmu_map_range(&vmm, TEST_MMU_VER3_VA_PD4_HI,
+                          TEST_MMU_64K_SPAN_PAGES * NV_PAGE_64K, NV_PAGE_64K,
+                          NV_MEM_TARGET_VRAM, TEST_MMU_VER3_PA_HI_VRAM,
+                          0, 0, TEST_MMU_KIND_GENERIC, 0, 0) == 0);
+  ASSERT(nv_mmu_map_sparse(&vmm, TEST_MMU_VER3_VA_SPARSE, NV_PAGE_2M) == 0);
+
+  {
+    uint64_t lpte = 0, lpa = 0;
+    uint32_t lpg = 0;
+    int lsys = -1;
+    ASSERT(nv_mmu_lookup_pte(&vmm, TEST_MMU_VER3_VA_PD4_HI + NV_PAGE_64K,
+                             &lpte, &lpa, &lpg, &lsys) == 0);
+    ASSERT(lpg == (uint32_t)NV_PAGE_64K);
+    ASSERT(lpa == TEST_MMU_VER3_PA_HI_VRAM + NV_PAGE_64K);
+    ASSERT(lsys == 0);
+    ASSERT(((lpte >> NV_MMU_VER3_PTE_KIND_SHIFT) & NV_MMU_VER3_PTE_KIND_MASK) ==
+           TEST_MMU_KIND_GENERIC);
+  }
+
+  /* Overwrite mixed 4K + 64K at PD3[256] with 2 MiB leaf -> zero leaked frames */
+  ASSERT(nv_mmu_map_range(&vmm, TEST_MMU_VER3_VA_PD3_HI, NV_PAGE_4K, NV_PAGE_4K,
+                          NV_MEM_TARGET_VRAM, TEST_MMU_PA_VRAM_BASE,
+                          0, 0, 0, 0, 0) == 0);
+  ASSERT(nv_mmu_map_range(&vmm, TEST_MMU_VER3_VA_PD3_HI + NV_PAGE_64K,
+                          NV_PAGE_64K, NV_PAGE_64K,
+                          NV_MEM_TARGET_VRAM, TEST_MMU_PA_VRAM_BASE + NV_PAGE_64K,
+                          0, 0, TEST_MMU_KIND_GENERIC, 0, 0) == 0);
+  ASSERT(nv_mmu_map_range(&vmm, TEST_MMU_VER3_VA_PD3_HI, NV_PAGE_2M, NV_PAGE_2M,
+                          NV_MEM_TARGET_VRAM, TEST_MMU_VER3_PA_HI_VRAM,
+                          0, 0, TEST_MMU_KIND_GENERIC, 0, 0) == 0);
+  {
+    uint64_t lpte = 0, lpa = 0;
+    uint32_t lpg = 0;
+    int lsys = -1;
+    ASSERT(nv_mmu_lookup_pte(&vmm, TEST_MMU_VER3_VA_PD3_HI + TEST_MMU_2M_PROBE_OFFSET,
+                             &lpte, &lpa, &lpg, &lsys) == 0);
+    ASSERT(lpg == (uint32_t)NV_PAGE_2M);
+    ASSERT(lpa == TEST_MMU_VER3_PA_HI_VRAM + TEST_MMU_2M_PROBE_OFFSET);
+    ASSERT(lsys == 0);
+  }
+
+  ASSERT(nv_mmu_unmap_range(&vmm, TEST_MMU_VER3_VA_PD4_HI,
+                            TEST_MMU_64K_SPAN_PAGES * NV_PAGE_64K) == 0);
+  ASSERT(nv_mmu_unmap_range(&vmm, TEST_MMU_VER3_VA_PD3_HI, NV_PAGE_2M) == 0);
+  ASSERT(nv_mmu_unmap_range(&vmm, TEST_MMU_VER3_VA_SPARSE, NV_PAGE_2M) == 0);
+  nv_mmu_destroy_vmm(&vmm);
+  ASSERT(frame_free_count() == f_before);
+
+  tests_run++;
+}
+
 void nv_core_test_suite(void) {
   uart_puts("\n--- Running NVIDIA M3/M4 Core Unit Tests ---\n");
   test_nv_kernel_vram_and_gart();
   test_nv_kernel_mmu_and_sync();
+  test_nv_kernel_mmu_ver3();
 }
 
 #endif /* KERNEL_MODE_UNIT_TEST */

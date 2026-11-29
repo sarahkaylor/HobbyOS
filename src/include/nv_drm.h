@@ -565,11 +565,13 @@ struct nv_nvif_ioctl_mthd_v0 {
   uint8_t pad02[6];
 };
 
-static constexpr uint32_t NV_NVIF_DEVICE_CLASS    = 0x0080u;
-static constexpr uint8_t  NV_NVIF_DEVICE_V0_INFO  = 0x00u;
-static constexpr uint8_t  NV_NVIF_DEVICE_V0_TIME  = 0x01u;
-static constexpr uint8_t  NV_NVIF_DEVICE_INFO_PCIE = 0x03u;
-static constexpr uint8_t  NV_NVIF_DEVICE_INFO_ADA  = 0x0eu;
+static constexpr uint32_t NV_NVIF_DEVICE_CLASS          = 0x0080u;
+static constexpr uint8_t  NV_NVIF_DEVICE_V0_INFO        = 0x00u;
+static constexpr uint8_t  NV_NVIF_DEVICE_V0_TIME        = 0x01u;
+static constexpr uint8_t  NV_NVIF_DEVICE_INFO_PCIE      = 0x03u;
+static constexpr uint8_t  NV_NVIF_DEVICE_INFO_ADA       = 0x0eu;
+static constexpr uint8_t  NV_NVIF_DEVICE_INFO_HOPPER    = 0x0fu;
+static constexpr uint8_t  NV_NVIF_DEVICE_INFO_BLACKWELL = 0x10u;
 
 struct nv_nvif_device_info_v0 {
   uint8_t  version;

@@ -1,17 +1,27 @@
 /*
- * nv_mmu.c - 5-level Turing/Ampere/Ada (TU102/AD102) GPU MMU implementation.
- *
- * Matches Linux drivers/gpu/drm/nouveau/nvkm/subdev/mmu/{vmmgp100.c,vmmtu102.c}:
- *   - 49-bit virtual address space [48:0]:
+ * nv_mmu.c - NVIDIA GPU MMU supporting both:
+ *   - MMU VER2 (5-level 49-bit VA, Turing/Ampere/Ada TU102/AD102):
  *       PD3 (48:47, 2b =   4 entries x  8 B)  -- Page Directory Base (PDB)
  *       PD2 (46:38, 9b = 512 entries x  8 B)
  *       PD1 (37:29, 9b = 512 entries x  8 B)
  *       PD0 (28:21, 8b = 256 entries x 16 B)  -- dual-word: w0=LPT/2M, w1=SPT
  *       LPT (20:16, 5b =  32 entries x  8 B)  -- 64 KiB large pages (256 B table)
  *       SPT (20:12, 9b = 512 entries x  8 B)  --  4 KiB small pages (4 KiB table)
- *   - PTE/PDE address encoding: (phys >> 4), aperture bits [2:1], VOL bit [3].
- *   - Hardware TLB invalidation via VFN registers 0xb830a0/a4/b0 (tu102_vmm_flush)
- *     ordered after PBUS/FB write flush 0x070000 (g84_bar_flush).
+ *       Descriptor addresses stored as (phys >> 4), KIND in [63:56].
+ *
+ *   - MMU VER3 (6-level 57-bit VA, Hopper/Blackwell GH100/GB202, vmmgh100.c):
+ *       PD4 (56:56, 1b =   2 entries x  8 B)  -- Page Directory Base (PDB)
+ *       PD3 (55:47, 9b = 512 entries x  8 B)
+ *       PD2 (46:38, 9b = 512 entries x  8 B)
+ *       PD1 (37:29, 9b = 512 entries x  8 B)
+ *       PD0 (28:21, 8b = 256 entries x 16 B)  -- dual-word: w0=LPT/2M, w1=SPT
+ *       LPT (20:16, 5b =  32 entries x  8 B)  -- 64 KiB large pages (256 B table)
+ *       SPT (20:12, 9b = 512 entries x  8 B)  --  4 KiB small pages (4 KiB table)
+ *       Descriptor addresses stored UNSHIFTED in [51:12] ([51:8] for LPT PDE),
+ *       PCF in [5:3] (PDE) / [7:3] (PTE), KIND in [11:8].
+ *
+ *   - Hardware TLB invalidation via VFN registers 0xb830a0/a4/b0 (tu102_vmm_flush,
+ *     reused by gh100_vmm) ordered after PBUS/FB write flush 0x070000.
  */
 
 #if defined(__x86_64__) || defined(NV_HOST_TEST)
@@ -32,10 +42,15 @@ extern void *nv_host_phys_to_virt(uint64_t phys);
 #include "lock.h"
 #endif
 
-/* ---- 5-Level Turing/Ampere/Ada VA Layout & Table Geometry ---------------- */
-static constexpr uint32_t NV_MMU_PD3_SHIFT       = 47U; /* VA[48:47]: 4 x 8 B */
-static constexpr uint32_t NV_MMU_PD3_MASK        = 0x3U;
-static constexpr uint32_t NV_MMU_PD3_ENTRIES     = 4U;
+/* ---- VA Layout & Table Geometry (VER2 5-level 49b & VER3 6-level 57b) ---- */
+static constexpr uint32_t NV_MMU_PD4_SHIFT       = 56U; /* VER3 VA[56:56]: 2 x 8 B */
+static constexpr uint32_t NV_MMU_PD4_MASK        = 0x1U;
+static constexpr uint32_t NV_MMU_PD4_ENTRIES     = 2U;
+
+static constexpr uint32_t NV_MMU_PD3_SHIFT       = 47U;
+static constexpr uint32_t NV_MMU_VER2_PD3_MASK   = 0x3U;   /* VER2 VA[48:47]: 4 x 8 B */
+static constexpr uint32_t NV_MMU_VER2_PD3_ENTRIES = 4U;
+static constexpr uint32_t NV_MMU_VER3_PD3_MASK   = 0x1FFU; /* VER3 VA[55:47]: 512 x 8 B */
 
 static constexpr uint32_t NV_MMU_PD2_SHIFT       = 38U; /* VA[46:38]: 512 x 8 B */
 static constexpr uint32_t NV_MMU_PD2_MASK        = 0x1FFU;
@@ -62,10 +77,13 @@ static constexpr uint32_t NV_MMU_PT_ENTRIES      = 512U; /* 4 KiB page / 8 B ent
 static constexpr uint32_t NV_MMU_ENTRY_BYTES     = 8U;
 static constexpr uint32_t NV_MMU_CLFLUSH_STRIDE  = 8U;   /* 64 B cacheline / 8 B u64 */
 
-/* Tree levels walked by mmu_free_level(): PD3=4 -> PD2=3 -> PD1=2 -> PD0=1. */
-static constexpr int      NV_MMU_LVL_PD0         = 1;
-static constexpr int      NV_MMU_LVL_PD3         = 4;
-static constexpr uint32_t NV_MMU_UPPER_LEVELS    = 3U;   /* PD3, PD2, PD1 above PD0 */
+/* Tree levels walked by mmu_free_level(): PD4=5 -> PD3=4 -> PD2=3 -> PD1=2 -> PD0=1. */
+static constexpr int      NV_MMU_LVL_PD0           = 1;
+static constexpr int      NV_MMU_LVL_PD3           = 4;
+static constexpr int      NV_MMU_LVL_PD4           = 5;
+static constexpr uint32_t NV_MMU_VER2_UPPER_LEVELS = 3U; /* PD3, PD2, PD1 above PD0 */
+static constexpr uint32_t NV_MMU_VER3_UPPER_LEVELS = 4U; /* PD4, PD3, PD2, PD1 above PD0 */
+static constexpr uint32_t NV_MMU_MAX_UPPER_LEVELS  = NV_MMU_VER3_UPPER_LEVELS;
 
 /* ---- PDE / PTE Descriptor Encoding --------------------------------------- */
 static constexpr uint32_t NV_MMU_ADDR_SHIFT      = 4U;
@@ -76,13 +94,28 @@ static constexpr uint64_t NV_MMU_PDE_APER_VRAM   = 1ULL; /* PDE aperture: 0=inva
 static constexpr uint64_t NV_MMU_PTE_APER_VRAM   = 0ULL; /* PTE aperture: 0=VRAM, 2=sysmem */
 static constexpr uint32_t NV_MMU_PTE_KIND_SHIFT  = 56U;
 /*
- * PDE child address mask preserves bits [51:4] (physical bits [55:8], i.e.
+ * VER2 PDE child address mask preserves bits [51:4] (physical bits [55:8], i.e.
  * 256-byte alignment) because 32-entry 64 KiB LPT tables are only 256 B
  * (0x100) and RM-owned BAR tables may place LPTs on 256 B boundaries.
  */
 static constexpr uint64_t NV_MMU_PDE_ADDR_MASK   = 0x000FFFFFFFFFFFF0ULL;
-/* PTE frame address mask preserves bits [55:8] (physical bits [59:12], 4 KiB aligned). */
+/* VER2 PTE frame address mask preserves bits [55:8] (physical bits [59:12], 4 KiB aligned). */
 static constexpr uint64_t NV_MMU_PTE_ADDR_MASK   = 0x00FFFFFFFFFFFF00ULL;
+
+static int mmu_default_ver(void) {
+#ifndef NV_HOST_TEST
+  const struct nv_hw_info *hw = nv_get_hw_info();
+  if (hw) {
+    if (hw->mmu_ver == NV_MMU_VER_3)
+      return NV_MMU_VER3;
+    if (hw->mmu_ver == NV_MMU_VER_2)
+      return NV_MMU_VER2;
+    if (nv_arch_is_hopper_plus(hw->arch))
+      return NV_MMU_VER3;
+  }
+#endif
+  return NV_MMU_VER2;
+}
 
 /* ---- Default coherent-sysmem PT ops (fast, direct DMAP access) ----------- */
 static uint64_t sys_alloc_pt(void *ctx, int *is_sysmem) {
@@ -138,8 +171,17 @@ static void default_flush_tlb(void *ctx, uint64_t pdb_phys, int is_sysmem, int i
 }
 
 /* ---- PDE / PTE Encoders & Decoders --------------------------------------- */
-uint64_t nv_mmu_encode_pde(uint64_t pt_phys, int is_sysmem) {
+uint64_t nv_mmu_encode_pde_ver(int mmu_ver, uint64_t pt_phys, int is_sysmem) {
   if (!pt_phys) return 0;
+  if (mmu_ver == NV_MMU_VER3) {
+    /*
+     * VER3 PDEs store physical addresses unshifted in [51:12] ([51:8] for LPT)
+     * alongside aperture [2:1] and PCF [5:3] (cached VRAM / uncached coherent
+     * sysmem, matching Linux gh100_vmm_pde()).
+     */
+    uint64_t v = pt_phys & NV_MMU_VER3_ADDR_BIG_MASK;
+    return v | (is_sysmem ? NV_MMU_VER3_PDE_SYS_COH : NV_MMU_VER3_PDE_VRAM);
+  }
   uint64_t v = (pt_phys >> NV_MMU_ADDR_SHIFT);
   if (is_sysmem)
     v |= NV_MMU_PDE_SYS_COH;
@@ -148,7 +190,26 @@ uint64_t nv_mmu_encode_pde(uint64_t pt_phys, int is_sysmem) {
   return v;
 }
 
-uint64_t nv_mmu_encode_pte(uint64_t phys, int target, uint8_t kind, int ro, int priv) {
+uint64_t nv_mmu_encode_pte_ver(int mmu_ver, uint64_t phys, int target,
+                               uint8_t kind, int ro, int priv) {
+  if (mmu_ver == NV_MMU_VER3) {
+    /*
+     * VER3 PTEs store unshifted 4 KiB-aligned addresses in [51:12], 5-bit PCF
+     * in [7:3] (ACD=1 atomic encodings 0x10..0x17, matching gh100_vmm_valid()),
+     * and 4-bit memory KIND in [11:8].
+     */
+    int vol = (target == NV_MEM_TARGET_SYSMEM);
+    uint64_t pcf = NV_MMU_VER3_PTE_PCF_ACD;
+    if (ro)   pcf |= NV_MMU_VER3_PTE_PCF_RO;
+    if (priv) pcf |= NV_MMU_VER3_PTE_PCF_PRIV;
+    if (vol)  pcf |= NV_MMU_VER3_PTE_PCF_UNCACHED;
+
+    uint64_t v = (phys & NV_MMU_VER3_ADDR_MASK) | NV_MMU_PTE_VALID;
+    v |= vol ? NV_MMU_PTE_SYS_COH : NV_MMU_PTE_VRAM;
+    v |= (pcf << NV_MMU_VER3_PTE_PCF_SHIFT);
+    v |= (((uint64_t)kind & NV_MMU_VER3_PTE_KIND_MASK) << NV_MMU_VER3_PTE_KIND_SHIFT);
+    return v;
+  }
   uint64_t v = (phys >> NV_MMU_ADDR_SHIFT) | NV_MMU_PTE_VALID;
   if (target == NV_MEM_TARGET_SYSMEM)
     v |= NV_MMU_PTE_SYS_COH | NV_MMU_PTE_VOL;
@@ -162,19 +223,43 @@ uint64_t nv_mmu_encode_pte(uint64_t phys, int target, uint8_t kind, int ro, int 
   return v;
 }
 
+uint64_t nv_mmu_encode_pde(uint64_t pt_phys, int is_sysmem) {
+  return nv_mmu_encode_pde_ver(NV_MMU_VER2, pt_phys, is_sysmem);
+}
+
+uint64_t nv_mmu_encode_pte(uint64_t phys, int target, uint8_t kind, int ro, int priv) {
+  return nv_mmu_encode_pte_ver(NV_MMU_VER2, phys, target, kind, ro, priv);
+}
+
 /* A valid directory pointer has VALID=0 (bit 0 distinguishes leaf PTEs) and aperture!=0. */
 static inline int pde_is_valid_dir(uint64_t entry) {
   return !(entry & NV_MMU_PTE_VALID) && ((entry & NV_MMU_APER_MASK) != 0ULL);
 }
 
 /*
- * Decode child table physical address from a PDE. Preserves bits [51:4]
- * (shifted << 4 to physical [55:8]) so 256-byte aligned LPT tables (align=0x100)
- * in RM BAR hierarchies are not truncated to 4 KiB boundaries.
+ * Decode child table physical address from a PDE. Preserves 256-byte alignment
+ * on LPT PDEs (VER2 [51:4] << 4, VER3 unshifted [51:8]) so 256 B LPT tables in
+ * RM-owned BAR hierarchies are not truncated to 4 KiB boundaries.
  */
-static inline uint64_t pde_to_phys(uint64_t pde) {
+static inline uint64_t pde_to_phys_ver(uint64_t pde, int mmu_ver, int is_big) {
   if ((pde & NV_MMU_APER_MASK) == 0ULL) return 0;
+  if (mmu_ver == NV_MMU_VER3)
+    return pde & (is_big ? NV_MMU_VER3_ADDR_BIG_MASK : NV_MMU_VER3_ADDR_MASK);
   return (pde & NV_MMU_PDE_ADDR_MASK) << NV_MMU_ADDR_SHIFT;
+}
+
+static inline uint64_t pte_to_phys_ver(uint64_t pte, int mmu_ver) {
+  if (mmu_ver == NV_MMU_VER3)
+    return pte & NV_MMU_VER3_ADDR_MASK;
+  return (pte & NV_MMU_PTE_ADDR_MASK) << NV_MMU_ADDR_SHIFT;
+}
+
+static inline uint64_t mmu_sparse_pd0_entry(int mmu_ver) {
+  return (mmu_ver == NV_MMU_VER3) ? NV_MMU_VER3_PDE_PCF_SPARSE : NV_MMU_PTE_VOL;
+}
+
+static inline uint64_t mmu_sparse_pte_entry(int mmu_ver) {
+  return (mmu_ver == NV_MMU_VER3) ? NV_MMU_VER3_PTE_PCF_SPARSE : NV_MMU_PTE_VOL;
 }
 
 static inline int pde_is_sysmem(uint64_t pde) {
@@ -261,7 +346,12 @@ void nv_mmu_hw_flush_pdb(uint64_t pdb_phys, int is_sysmem, int is_bar) {
     __asm__ volatile("pause");
   }
 
-  if (is_bar) {
+  /*
+   * Legacy Turing/Ampere/Ada VFN_BAR_BIND_STATUS (0xB80F50) was replaced on
+   * Hopper/Blackwell (MMU VER3) by split BAR1/BAR2_BLOCK_LOW_ADDR registers,
+   * and GSP-RM manages BAR bindings directly (r535_bar wait is a no-op).
+   */
+  if (is_bar && mmu_default_ver() == NV_MMU_VER2) {
     for (uint32_t i = 0; i < NV_VFN_BAR_BIND_POLL_LIMIT; i++) {
       uint32_t bstat = nv_rd32(NV_VFN_BAR_BIND_STATUS);
       if ((bstat & NV_VFN_BAR_BIND_BUSY_MASK) == 0U ||
@@ -294,14 +384,16 @@ static void mmu_fill_default_ops(struct nv_vmm_pt_ops *dst,
   }
 }
 
-int nv_mmu_create_vmm_with_pdb(struct nv_vmm *vmm, uint64_t external_pdb_phys,
-                                int pdb_sysmem, int is_bar, int sysmem_pts,
-                                const struct nv_vmm_pt_ops *ops, void *ops_ctx) {
-  if (!vmm)
+int nv_mmu_create_vmm_ver(struct nv_vmm *vmm, uint64_t external_pdb_phys,
+                          int pdb_sysmem, int is_bar, int sysmem_pts,
+                          int mmu_ver, const struct nv_vmm_pt_ops *ops,
+                          void *ops_ctx) {
+  if (!vmm || (mmu_ver != NV_MMU_VER2 && mmu_ver != NV_MMU_VER3))
     return -EINVAL;
   vmm->used = 1;
   vmm->is_bar = is_bar;
   vmm->sysmem_pts = sysmem_pts;
+  vmm->mmu_ver = mmu_ver;
   vmm->rm_vaspace_handle = 0;
   vmm->rm_client = 0;
   vmm->rm_device = 0;
@@ -330,6 +422,13 @@ int nv_mmu_create_vmm_with_pdb(struct nv_vmm *vmm, uint64_t external_pdb_phys,
   return 0;
 }
 
+int nv_mmu_create_vmm_with_pdb(struct nv_vmm *vmm, uint64_t external_pdb_phys,
+                                int pdb_sysmem, int is_bar, int sysmem_pts,
+                                const struct nv_vmm_pt_ops *ops, void *ops_ctx) {
+  return nv_mmu_create_vmm_ver(vmm, external_pdb_phys, pdb_sysmem, is_bar,
+                               sysmem_pts, mmu_default_ver(), ops, ops_ctx);
+}
+
 int nv_mmu_create_vmm(struct nv_vmm *vmm, int is_bar, int sysmem_pts,
                       const struct nv_vmm_pt_ops *ops, void *ops_ctx) {
   return nv_mmu_create_vmm_with_pdb(vmm, 0, sysmem_pts, is_bar, sysmem_pts,
@@ -345,11 +444,11 @@ static void mmu_free_pd0_subtables(struct nv_vmm *vmm, uint64_t pd0_phys, int pd
                                   off + NV_MMU_PD0_WORD1_OFF);
     /* w0 is LPT PDE if VALID==0 and aperture!=0; w1 is SPT PDE. */
     if (pde_is_valid_dir(w0)) {
-      uint64_t lpt = pde_to_phys(w0);
+      uint64_t lpt = pde_to_phys_ver(w0, vmm->mmu_ver, 1);
       if (lpt) vmm->ops.free_pt(vmm->ops_ctx, lpt, pde_is_sysmem(w0));
     }
     if (pde_is_valid_dir(w1)) {
-      uint64_t spt = pde_to_phys(w1);
+      uint64_t spt = pde_to_phys_ver(w1, vmm->mmu_ver, 0);
       if (spt) vmm->ops.free_pt(vmm->ops_ctx, spt, pde_is_sysmem(w1));
     }
   }
@@ -362,11 +461,19 @@ static void mmu_free_level(struct nv_vmm *vmm, uint64_t pt_phys, int pt_sm, int 
     vmm->ops.free_pt(vmm->ops_ctx, pt_phys, pt_sm);
     return;
   }
-  uint32_t n = (level == NV_MMU_LVL_PD3) ? NV_MMU_PD3_ENTRIES : NV_MMU_PT_ENTRIES;
+  /*
+   * Root entry counts differ by MMU version: VER3 PD4 has 2 entries and PD3
+   * has 512 entries, whereas VER2 PD3 is the root with only 4 entries.
+   */
+  uint32_t n = NV_MMU_PT_ENTRIES;
+  if (level == NV_MMU_LVL_PD4)
+    n = NV_MMU_PD4_ENTRIES;
+  else if (level == NV_MMU_LVL_PD3 && vmm->mmu_ver == NV_MMU_VER2)
+    n = NV_MMU_VER2_PD3_ENTRIES;
   for (uint32_t i = 0; i < n; i++) {
     uint64_t pde = vmm->ops.read64(vmm->ops_ctx, pt_phys, pt_sm, i * NV_MMU_ENTRY_BYTES);
     if (pde_is_valid_dir(pde)) {
-      uint64_t child = pde_to_phys(pde);
+      uint64_t child = pde_to_phys_ver(pde, vmm->mmu_ver, 0);
       if (child) mmu_free_level(vmm, child, pde_is_sysmem(pde), level - 1);
     }
   }
@@ -376,18 +483,21 @@ static void mmu_free_level(struct nv_vmm *vmm, uint64_t pt_phys, int pt_sm, int 
 void nv_mmu_destroy_vmm(struct nv_vmm *vmm) {
   if (!vmm || !vmm->used)
     return;
-  if (vmm->pdb_phys)
-    mmu_free_level(vmm, vmm->pdb_phys, vmm->pdb_sysmem, NV_MMU_LVL_PD3);
+  if (vmm->pdb_phys) {
+    int root_lvl = (vmm->mmu_ver == NV_MMU_VER3) ? NV_MMU_LVL_PD4 : NV_MMU_LVL_PD3;
+    mmu_free_level(vmm, vmm->pdb_phys, vmm->pdb_sysmem, root_lvl);
+  }
   vmm->pdb_phys = 0;
   vmm->used = 0;
 }
 
 /* ---- Page Table Walk & Allocation ---------------------------------------- */
 static int mmu_ensure_child(struct nv_vmm *vmm, uint64_t parent_phys, int parent_sm,
-                            uint32_t off, uint64_t *child_phys, int *child_sm) {
+                            uint32_t off, int is_big,
+                            uint64_t *child_phys, int *child_sm) {
   uint64_t entry = vmm->ops.read64(vmm->ops_ctx, parent_phys, parent_sm, off);
   if (pde_is_valid_dir(entry)) {
-    *child_phys = pde_to_phys(entry);
+    *child_phys = pde_to_phys_ver(entry, vmm->mmu_ver, is_big);
     *child_sm = pde_is_sysmem(entry);
     return 0;
   }
@@ -396,33 +506,49 @@ static int mmu_ensure_child(struct nv_vmm *vmm, uint64_t parent_phys, int parent
   if (!pt)
     return -ENOMEM;
   vmm->ops.zero_pt(vmm->ops_ctx, pt, sm);
-  vmm->ops.write64(vmm->ops_ctx, parent_phys, parent_sm, off, nv_mmu_encode_pde(pt, sm));
+  vmm->ops.write64(vmm->ops_ctx, parent_phys, parent_sm, off,
+                   nv_mmu_encode_pde_ver(vmm->mmu_ver, pt, sm));
   *child_phys = pt;
   *child_sm = sm;
   return 0;
 }
 
-/* Walk PD3 [48:47] -> PD2 [46:38] -> PD1 [37:29] down to the PD0 table. */
+/*
+ * Walk upper directories down to the PD0 table:
+ *   VER2: PD3 [48:47] -> PD2 [46:38] -> PD1 [37:29]
+ *   VER3: PD4 [56:56] -> PD3 [55:47] -> PD2 [46:38] -> PD1 [37:29]
+ */
 static int mmu_walk_to_pd0(struct nv_vmm *vmm, uint64_t va, int create,
                            uint64_t *pd0_phys, int *pd0_sm) {
-  uint32_t i3 = (uint32_t)((va >> NV_MMU_PD3_SHIFT) & NV_MMU_PD3_MASK);
-  uint32_t i2 = (uint32_t)((va >> NV_MMU_PD2_SHIFT) & NV_MMU_PD2_MASK);
-  uint32_t i1 = (uint32_t)((va >> NV_MMU_PD1_SHIFT) & NV_MMU_PD1_MASK);
+  uint32_t idxs[NV_MMU_MAX_UPPER_LEVELS];
+  uint32_t depth;
+
+  if (vmm->mmu_ver == NV_MMU_VER3) {
+    idxs[0] = (uint32_t)((va >> NV_MMU_PD4_SHIFT) & NV_MMU_PD4_MASK);
+    idxs[1] = (uint32_t)((va >> NV_MMU_PD3_SHIFT) & NV_MMU_VER3_PD3_MASK);
+    idxs[2] = (uint32_t)((va >> NV_MMU_PD2_SHIFT) & NV_MMU_PD2_MASK);
+    idxs[3] = (uint32_t)((va >> NV_MMU_PD1_SHIFT) & NV_MMU_PD1_MASK);
+    depth = NV_MMU_VER3_UPPER_LEVELS;
+  } else {
+    idxs[0] = (uint32_t)((va >> NV_MMU_PD3_SHIFT) & NV_MMU_VER2_PD3_MASK);
+    idxs[1] = (uint32_t)((va >> NV_MMU_PD2_SHIFT) & NV_MMU_PD2_MASK);
+    idxs[2] = (uint32_t)((va >> NV_MMU_PD1_SHIFT) & NV_MMU_PD1_MASK);
+    depth = NV_MMU_VER2_UPPER_LEVELS;
+  }
 
   uint64_t cur_p = vmm->pdb_phys;
   int cur_sm = vmm->pdb_sysmem;
 
-  uint32_t idxs[NV_MMU_UPPER_LEVELS] = { i3, i2, i1 };
-  for (uint32_t lvl = 0; lvl < NV_MMU_UPPER_LEVELS; lvl++) {
+  for (uint32_t lvl = 0; lvl < depth; lvl++) {
     uint32_t off = idxs[lvl] * NV_MMU_ENTRY_BYTES;
     if (create) {
-      if (mmu_ensure_child(vmm, cur_p, cur_sm, off, &cur_p, &cur_sm) != 0)
+      if (mmu_ensure_child(vmm, cur_p, cur_sm, off, 0, &cur_p, &cur_sm) != 0)
         return -ENOMEM;
     } else {
       uint64_t e = vmm->ops.read64(vmm->ops_ctx, cur_p, cur_sm, off);
       if (!pde_is_valid_dir(e))
         return -ENOENT;
-      cur_p = pde_to_phys(e);
+      cur_p = pde_to_phys_ver(e, vmm->mmu_ver, 0);
       cur_sm = pde_is_sysmem(e);
       if (!cur_p) return -ENOENT;
     }
@@ -495,7 +621,7 @@ int nv_mmu_map_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size,
         off += NV_PAGE_2M;
         continue;
       }
-      uint64_t pte = nv_mmu_encode_pte(pa, target, kind, ro, priv);
+      uint64_t pte = nv_mmu_encode_pte_ver(vmm->mmu_ver, pa, target, kind, ro, priv);
       uint64_t old0 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
                                       pd0_off + NV_MMU_PD0_WORD0_OFF);
       uint64_t old1 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
@@ -512,11 +638,11 @@ int nv_mmu_map_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size,
        */
       if (!vmm->is_bar) {
         if (pde_is_valid_dir(old0)) {
-          uint64_t t = pde_to_phys(old0);
+          uint64_t t = pde_to_phys_ver(old0, vmm->mmu_ver, 1);
           if (t) vmm->ops.free_pt(vmm->ops_ctx, t, pde_is_sysmem(old0));
         }
         if (pde_is_valid_dir(old1)) {
-          uint64_t t = pde_to_phys(old1);
+          uint64_t t = pde_to_phys_ver(old1, vmm->mmu_ver, 0);
           if (t) vmm->ops.free_pt(vmm->ops_ctx, t, pde_is_sysmem(old1));
         }
       }
@@ -536,16 +662,16 @@ int nv_mmu_map_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size,
       uint64_t lpt_phys = 0;
       int lpt_sm = 0;
       if (mmu_ensure_child(vmm, pd0_phys, pd0_sm, pd0_off + NV_MMU_PD0_WORD0_OFF,
-                           &lpt_phys, &lpt_sm) != 0)
+                           1, &lpt_phys, &lpt_sm) != 0)
         return -ENOMEM;
       uint32_t lpti = (uint32_t)((va >> NV_MMU_LPT_SHIFT) & NV_MMU_LPT_MASK);
-      uint64_t pte = nv_mmu_encode_pte(pa, target, kind, ro, priv);
+      uint64_t pte = nv_mmu_encode_pte_ver(vmm->mmu_ver, pa, target, kind, ro, priv);
       vmm->ops.write64(vmm->ops_ctx, lpt_phys, lpt_sm, lpti * NV_MMU_ENTRY_BYTES, pte);
       /* Clear overlapping 4K SPT slots so pre-existing SPTs do not shadow LPT. */
       uint64_t w1 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
                                     pd0_off + NV_MMU_PD0_WORD1_OFF);
       if (pde_is_valid_dir(w1)) {
-        uint64_t spt_phys = pde_to_phys(w1);
+        uint64_t spt_phys = pde_to_phys_ver(w1, vmm->mmu_ver, 0);
         int spt_sm = pde_is_sysmem(w1);
         uint32_t spti0 = lpti * NV_MMU_SPT_PER_LPT;
         for (uint32_t s = 0; s < NV_MMU_SPT_PER_LPT; s++) {
@@ -562,18 +688,18 @@ int nv_mmu_map_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size,
     uint64_t spt_phys = 0;
     int spt_sm = 0;
     if (mmu_ensure_child(vmm, pd0_phys, pd0_sm, pd0_off + NV_MMU_PD0_WORD1_OFF,
-                         &spt_phys, &spt_sm) != 0)
+                         0, &spt_phys, &spt_sm) != 0)
       return -ENOMEM;
     /*
-     * On Turing/Ada dual-table PD0, hardware checks LPT (word0) before SPT
-     * (word1). Clearing the overlapping 64 KiB LPT slot to 0ULL (not PRIV,
-     * which marks a faulting/sparse non-walkable entry) instructs hardware to
-     * fall through and walk SPT for the 4 KiB translation.
+     * On VER2/VER3 dual-table PD0, hardware checks LPT (word0) before SPT
+     * (word1). Clearing any non-zero overlapping 64 KiB LPT slot (e.g. VER2
+     * PRIV or VER3 NO_VALID_4KB_PAGE) to 0ULL (PCF=INVALID) instructs hardware
+     * to fall through and walk SPT for the 4 KiB translation.
      */
     uint64_t w0 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
                                   pd0_off + NV_MMU_PD0_WORD0_OFF);
     if (pde_is_valid_dir(w0)) {
-      uint64_t lpt_phys = pde_to_phys(w0);
+      uint64_t lpt_phys = pde_to_phys_ver(w0, vmm->mmu_ver, 1);
       int lpt_sm = pde_is_sysmem(w0);
       uint32_t lpti = (uint32_t)((va >> NV_MMU_LPT_SHIFT) & NV_MMU_LPT_MASK);
       uint32_t loff = lpti * NV_MMU_ENTRY_BYTES;
@@ -582,7 +708,7 @@ int nv_mmu_map_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size,
         vmm->ops.write64(vmm->ops_ctx, lpt_phys, lpt_sm, loff, 0ULL);
     }
     uint32_t spti = (uint32_t)((va >> NV_MMU_SPT_SHIFT) & NV_MMU_SPT_MASK);
-    uint64_t pte = nv_mmu_encode_pte(pa, target, kind, ro, priv);
+    uint64_t pte = nv_mmu_encode_pte_ver(vmm->mmu_ver, pa, target, kind, ro, priv);
     vmm->ops.write64(vmm->ops_ctx, spt_phys, spt_sm, spti * NV_MMU_ENTRY_BYTES, pte);
     off += NV_PAGE_4K;
   }
@@ -596,6 +722,9 @@ int nv_mmu_map_sparse(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size) {
   if ((gpu_va & (NV_PAGE_4K - 1ULL)) || (size & (NV_PAGE_4K - 1ULL)))
     return -EINVAL;
 
+  uint64_t sparse_pd0 = mmu_sparse_pd0_entry(vmm->mmu_ver);
+  uint64_t sparse_pte = mmu_sparse_pte_entry(vmm->mmu_ver);
+
   uint64_t off = 0;
   while (off < size) {
     uint64_t va = gpu_va + off;
@@ -608,7 +737,7 @@ int nv_mmu_map_sparse(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size) {
     uint32_t i0 = (uint32_t)((va >> NV_MMU_PD0_SHIFT) & NV_MMU_PD0_MASK);
     uint32_t pd0_off = i0 * NV_MMU_PD0_ENTRY_BYTES;
 
-    /* 2 MiB sparse PDE (VALID=0, VOL=1) when aligned and no existing subtables. */
+    /* 2 MiB sparse PD0 entry when aligned and no existing subtables. */
     if ((va & (NV_PAGE_2M - 1ULL)) == 0 && rem >= NV_PAGE_2M) {
       uint64_t w0 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
                                     pd0_off + NV_MMU_PD0_WORD0_OFF);
@@ -616,7 +745,7 @@ int nv_mmu_map_sparse(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size) {
                                     pd0_off + NV_MMU_PD0_WORD1_OFF);
       if (w0 == 0 && w1 == 0) {
         vmm->ops.write64(vmm->ops_ctx, pd0_phys, pd0_sm,
-                         pd0_off + NV_MMU_PD0_WORD0_OFF, NV_MMU_PTE_VOL);
+                         pd0_off + NV_MMU_PD0_WORD0_OFF, sparse_pd0);
         vmm->ops.write64(vmm->ops_ctx, pd0_phys, pd0_sm,
                          pd0_off + NV_MMU_PD0_WORD1_OFF, 0ULL);
         off += NV_PAGE_2M;
@@ -627,11 +756,21 @@ int nv_mmu_map_sparse(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size) {
     uint64_t spt_phys = 0;
     int spt_sm = 0;
     if (mmu_ensure_child(vmm, pd0_phys, pd0_sm, pd0_off + NV_MMU_PD0_WORD1_OFF,
-                         &spt_phys, &spt_sm) != 0)
+                         0, &spt_phys, &spt_sm) != 0)
       return -ENOMEM;
+    uint64_t w0 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
+                                  pd0_off + NV_MMU_PD0_WORD0_OFF);
+    if (pde_is_valid_dir(w0)) {
+      uint64_t lpt_phys = pde_to_phys_ver(w0, vmm->mmu_ver, 1);
+      int lpt_sm = pde_is_sysmem(w0);
+      uint32_t lpti = (uint32_t)((va >> NV_MMU_LPT_SHIFT) & NV_MMU_LPT_MASK);
+      uint32_t loff = lpti * NV_MMU_ENTRY_BYTES;
+      if (vmm->ops.read64(vmm->ops_ctx, lpt_phys, lpt_sm, loff) != 0ULL)
+        vmm->ops.write64(vmm->ops_ctx, lpt_phys, lpt_sm, loff, 0ULL);
+    }
     uint32_t spti = (uint32_t)((va >> NV_MMU_SPT_SHIFT) & NV_MMU_SPT_MASK);
     vmm->ops.write64(vmm->ops_ctx, spt_phys, spt_sm,
-                     spti * NV_MMU_ENTRY_BYTES, NV_MMU_PTE_VOL);
+                     spti * NV_MMU_ENTRY_BYTES, sparse_pte);
     off += NV_PAGE_4K;
   }
   return 0;
@@ -642,6 +781,8 @@ int nv_mmu_unmap_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size) {
     return -EINVAL;
   if ((gpu_va & (NV_PAGE_4K - 1ULL)) || (size & (NV_PAGE_4K - 1ULL)))
     return -EINVAL;
+
+  uint64_t sparse_pd0 = mmu_sparse_pd0_entry(vmm->mmu_ver);
 
   uint64_t off = 0;
   while (off < size) {
@@ -670,7 +811,7 @@ int nv_mmu_unmap_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size) {
     }
 
     /* Case 1: 2 MiB large PTE or 2 MiB sparse PDE */
-    if (((w0 & NV_MMU_PTE_VALID) || (w0 == NV_MMU_PTE_VOL)) &&
+    if (((w0 & NV_MMU_PTE_VALID) || (w0 == sparse_pd0)) &&
         (va & (NV_PAGE_2M - 1ULL)) == 0 && rem >= NV_PAGE_2M) {
       vmm->ops.write64(vmm->ops_ctx, pd0_phys, pd0_sm,
                        pd0_off + NV_MMU_PD0_WORD0_OFF, 0ULL);
@@ -684,7 +825,7 @@ int nv_mmu_unmap_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size) {
 
     /* Case 2: LPT (64 KiB) */
     if (pde_is_valid_dir(w0)) {
-      uint64_t lpt_phys = pde_to_phys(w0);
+      uint64_t lpt_phys = pde_to_phys_ver(w0, vmm->mmu_ver, 1);
       int lpt_sm = pde_is_sysmem(w0);
       uint32_t lpti = (uint32_t)((va >> NV_MMU_LPT_SHIFT) & NV_MMU_LPT_MASK);
       if ((va & (NV_PAGE_64K - 1ULL)) == 0 && rem >= NV_PAGE_64K) {
@@ -699,7 +840,7 @@ int nv_mmu_unmap_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size) {
 
     /* Case 3: SPT (4 KiB) */
     if (has_spt) {
-      uint64_t spt_phys = pde_to_phys(w1);
+      uint64_t spt_phys = pde_to_phys_ver(w1, vmm->mmu_ver, 0);
       int spt_sm = pde_is_sysmem(w1);
       uint32_t spti = (uint32_t)((va >> NV_MMU_SPT_SHIFT) & NV_MMU_SPT_MASK);
       vmm->ops.write64(vmm->ops_ctx, spt_phys, spt_sm,
@@ -737,7 +878,7 @@ int nv_mmu_lookup_pte(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t *pte_out,
     pg_sz = NV_PAGE_2M;
   } else {
     if (pde_is_valid_dir(w1)) {
-      uint64_t spt_phys = pde_to_phys(w1);
+      uint64_t spt_phys = pde_to_phys_ver(w1, vmm->mmu_ver, 0);
       int spt_sm = pde_is_sysmem(w1);
       uint32_t spti = (uint32_t)((gpu_va >> NV_MMU_SPT_SHIFT) & NV_MMU_SPT_MASK);
       uint64_t sp = vmm->ops.read64(vmm->ops_ctx, spt_phys, spt_sm,
@@ -748,7 +889,7 @@ int nv_mmu_lookup_pte(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t *pte_out,
       }
     }
     if (!pte && pde_is_valid_dir(w0)) {
-      uint64_t lpt_phys = pde_to_phys(w0);
+      uint64_t lpt_phys = pde_to_phys_ver(w0, vmm->mmu_ver, 1);
       int lpt_sm = pde_is_sysmem(w0);
       uint32_t lpti = (uint32_t)((gpu_va >> NV_MMU_LPT_SHIFT) & NV_MMU_LPT_MASK);
       uint64_t lp = vmm->ops.read64(vmm->ops_ctx, lpt_phys, lpt_sm,
@@ -762,7 +903,7 @@ int nv_mmu_lookup_pte(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t *pte_out,
   if (!pte)
     return -ENOENT;
 
-  uint64_t base_pa = (pte & NV_MMU_PTE_ADDR_MASK) << NV_MMU_ADDR_SHIFT;
+  uint64_t base_pa = pte_to_phys_ver(pte, vmm->mmu_ver);
   if (pte_out) *pte_out = pte;
   if (phys_out) *phys_out = (base_pa & ~(pg_sz - 1ULL)) | (gpu_va & (pg_sz - 1ULL));
   if (page_size_out) *page_size_out = (uint32_t)pg_sz;
