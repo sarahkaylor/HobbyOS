@@ -126,6 +126,13 @@ static spinlock_t g_drm_lock;
 static uint32_t g_next_flink = 1;
 static uint32_t g_bo_hint = 1;
 
+static volatile uint64_t g_stat_exec = 0;
+static volatile uint64_t g_stat_mw_hw = 0;
+static volatile uint64_t g_stat_mw_sw = 0;
+static volatile uint64_t g_stat_vmb_2m = 0;
+static volatile uint64_t g_stat_vmb_64k = 0;
+static volatile uint64_t g_stat_vmb_4k = 0;
+
 static void bo_get_locked(uint32_t bo_idx) {
   if (bo_idx > 0 && bo_idx < NV_DRM_BO_POOL_MAX && g_bos[bo_idx].in_use)
     g_bos[bo_idx].refs++;
@@ -440,8 +447,19 @@ static int handle_gem_new(struct process *p, struct nv_drm_client *c, uint64_t a
     return -EINVAL;
   uint64_t align = req.align ? req.align : NV_PAGE_4K;
   if (align < NV_PAGE_4K) align = NV_PAGE_4K;
-  if ((domain & NV_NOUVEAU_GEM_DOMAIN_VRAM) && align < NV_PAGE_64K && req.info.size >= NV_PAGE_64K)
-    align = NV_PAGE_64K;
+  uint64_t vram_fb_align = 0;
+  uint64_t vram_fb_size = 0;
+  if (domain & NV_NOUVEAU_GEM_DOMAIN_VRAM) {
+    if (align < NV_PAGE_2M && req.info.size >= NV_PAGE_2M &&
+        ((req.info.size & (NV_PAGE_2M - 1ULL)) == 0 ||
+         req.info.size >= (8ULL << 20))) {
+      vram_fb_align = (align < NV_PAGE_64K) ? NV_PAGE_64K : align;
+      vram_fb_size = (req.info.size + vram_fb_align - 1ULL) & ~(vram_fb_align - 1ULL);
+      align = NV_PAGE_2M;
+    } else if (align < NV_PAGE_64K && req.info.size >= NV_PAGE_64K) {
+      align = NV_PAGE_64K;
+    }
+  }
   uint64_t size = (req.info.size + align - 1ULL) & ~(align - 1ULL);
 
   uint32_t bo_idx = 0;
@@ -479,7 +497,18 @@ static int handle_gem_new(struct process *p, struct nv_drm_client *c, uint64_t a
   int rc = 0;
   if (domain & NV_NOUVEAU_GEM_DOMAIN_VRAM) {
     rc = nv_vram_alloc(size, align, &bo->vram_phys);
+    if (rc != 0 && vram_fb_align) {
+      rc = nv_vram_alloc(vram_fb_size, vram_fb_align, &bo->vram_phys);
+      if (rc == 0) {
+        size = vram_fb_size;
+        bo->size = size;
+      }
+    }
     if (rc != 0 && (domain & NV_NOUVEAU_GEM_DOMAIN_GART)) {
+      if (vram_fb_size) {
+        size = vram_fb_size;
+        bo->size = size;
+      }
       bo->domain = (domain & ~NV_NOUVEAU_GEM_DOMAIN_VRAM) | NV_NOUVEAU_GEM_DOMAIN_GART;
       rc = nv_gart_alloc(size, 0, &bo->gart);
     }
@@ -555,14 +584,9 @@ static int handle_vm_init(struct process *p, struct nv_drm_client *c, uint64_t a
 #define MAX_IOCTL_SYNCS 64
 #define MAX_VM_BIND_OPS 128
 
-static int wait_sync_array(struct process *p, struct nv_drm_client *c,
-                           uint64_t ptr, uint32_t count) {
-  if (count == 0) return 0;
-  if (count > MAX_IOCTL_SYNCS) return -EINVAL;
-  struct nv_drm_nouveau_sync syncs[MAX_IOCTL_SYNCS];
-  if (vm_user_read(p, ptr, syncs, (int)(count * sizeof(syncs[0]))) != 0)
-    return -EFAULT;
-
+static int wait_sync_entries(struct process *p, struct nv_drm_client *c,
+                             const struct nv_drm_nouveau_sync *syncs,
+                             uint32_t count) {
   for (uint32_t i = 0; i < count; i++) {
     uint32_t h = syncs[i].handle;
     uint64_t pt = ((syncs[i].flags & NV_DRM_NOUVEAU_SYNC_TYPE_MASK) ==
@@ -576,6 +600,16 @@ static int wait_sync_array(struct process *p, struct nv_drm_client *c,
     if (rc != 0) return rc;
   }
   return 0;
+}
+
+static int wait_sync_array(struct process *p, struct nv_drm_client *c,
+                           uint64_t ptr, uint32_t count) {
+  if (count == 0) return 0;
+  if (count > MAX_IOCTL_SYNCS) return -EINVAL;
+  struct nv_drm_nouveau_sync syncs[MAX_IOCTL_SYNCS];
+  if (vm_user_read(p, ptr, syncs, (int)(count * sizeof(syncs[0]))) != 0)
+    return -EFAULT;
+  return wait_sync_entries(p, c, syncs, count);
 }
 
 static int signal_sync_array(struct process *p, struct nv_drm_client *c,
@@ -673,6 +707,12 @@ static int handle_vm_bind(struct process *p, struct nv_drm_client *c, uint64_t a
           return -EINVAL;
         }
         uint32_t pg = pick_mmu_page_size(op->addr, op->bo_offset, op->range, bo);
+        if (pg == NV_PAGE_2M)
+          __atomic_add_fetch(&g_stat_vmb_2m, 1ULL, __ATOMIC_RELAXED);
+        else if (pg == NV_PAGE_64K)
+          __atomic_add_fetch(&g_stat_vmb_64k, 1ULL, __ATOMIC_RELAXED);
+        else
+          __atomic_add_fetch(&g_stat_vmb_4k, 1ULL, __ATOMIC_RELAXED);
         uint8_t kind = (uint8_t)(op->flags & 0xFFu);
         if (bo->vram_phys) {
           rc = nv_mmu_map_range(&c->vmm, op->addr, op->range, pg,
@@ -783,6 +823,22 @@ static int handle_grobj_alloc(struct process *p, struct nv_drm_client *c,
 
 #define MAX_EXEC_PUSHES 512
 
+static void copy_exec_pushes(const struct nv_drm_nouveau_exec_push *batch,
+                             uint32_t n, uint64_t *pvas, uint32_t *plens) {
+  for (uint32_t i = 0; i < n; i++) {
+    if ((batch[i].va >> 40) != 0) {
+      static uint32_t pb_warn_cnt = 0;
+      if (pb_warn_cnt++ < 16u) {
+        uart_puts("[NV DRM] WARN EXEC pb_va>=1TiB: 0x");
+        uart_print_hex(batch[i].va);
+        uart_puts("\n");
+      }
+    }
+    pvas[i] = batch[i].va;
+    plens[i] = batch[i].va_len;
+  }
+}
+
 static int handle_exec(struct process *p, struct nv_drm_client *c, uint64_t arg) {
   struct nv_drm_nouveau_exec ex;
   if (vm_user_read(p, arg, &ex, sizeof(ex)) != 0)
@@ -795,68 +851,86 @@ static int handle_exec(struct process *p, struct nv_drm_client *c, uint64_t arg)
 
   struct nv_channel *ch = c->chans[ex.channel - 1];
 
-  /* Resolve wait dependencies: use HW SEM_ACQ when 1 HW sem is pending;
-   * fall back to sync wait before submission for multi/SW dependencies. */
-  uint64_t hw_wait_va = 0, hw_wait_val = 0;
+  /* Resolve wait dependencies: emit up to NV_CHAN_MAX_HW_WAITS HW SEM_ACQs
+   * on PBDMA; fall back to CPU wait only for unsubmitted/SW waits or >16. */
+  uint64_t hw_wait_vas[NV_CHAN_MAX_HW_WAITS];
+  uint64_t hw_wait_vals[NV_CHAN_MAX_HW_WAITS];
+  uint32_t hw_wait_cnt = 0;
   if (ex.wait_count > 0) {
     struct nv_drm_nouveau_sync waits[MAX_IOCTL_SYNCS];
     if (vm_user_read(p, ex.wait_ptr, waits,
                      (int)(ex.wait_count * sizeof(waits[0]))) != 0)
       return -EFAULT;
-    if (ex.wait_count == 1) {
-      uint64_t pt = ((waits[0].flags & NV_DRM_NOUVEAU_SYNC_TYPE_MASK) ==
-                     NV_DRM_NOUVEAU_SYNC_TIMELINE_SYNCOBJ)
-                        ? waits[0].timeline_value : 0ULL;
-      int already = 0;
-      if (nv_sync_get_wait_sem(c->syncobjs, waits[0].handle, pt,
-                               &hw_wait_va, &hw_wait_val, &already) == 0 &&
-          (already || hw_wait_va != 0)) {
-        if (already) { hw_wait_va = 0; hw_wait_val = 0; }
-      } else {
-        int wr = wait_sync_array(p, c, ex.wait_ptr, ex.wait_count);
-        if (wr != 0) return wr;
+    int all_hw = (ex.wait_count <= NV_CHAN_MAX_HW_WAITS);
+    if (all_hw) {
+      for (uint32_t i = 0; i < ex.wait_count; i++) {
+        uint64_t pt = ((waits[i].flags & NV_DRM_NOUVEAU_SYNC_TYPE_MASK) ==
+                       NV_DRM_NOUVEAU_SYNC_TIMELINE_SYNCOBJ)
+                          ? waits[i].timeline_value : 0ULL;
+        int already = 0;
+        uint64_t sva = 0, sval = 0;
+        if (nv_sync_get_wait_sem(c->syncobjs, waits[i].handle, pt,
+                                 &sva, &sval, &already) == 0 &&
+            (already || sva != 0)) {
+          if (!already) {
+            hw_wait_vas[hw_wait_cnt] = sva;
+            hw_wait_vals[hw_wait_cnt] = sval;
+            hw_wait_cnt++;
+          }
+        } else {
+          all_hw = 0;
+          break;
+        }
       }
+    }
+    if (all_hw) {
+      if (ex.wait_count > 1u)
+        __atomic_add_fetch(&g_stat_mw_hw, 1ULL, __ATOMIC_RELAXED);
     } else {
-      int wr = wait_sync_array(p, c, ex.wait_ptr, ex.wait_count);
+      hw_wait_cnt = 0;
+      if (ex.wait_count > 1u)
+        __atomic_add_fetch(&g_stat_mw_sw, 1ULL, __ATOMIC_RELAXED);
+      int wr = wait_sync_entries(p, c, waits, ex.wait_count);
       if (wr != 0) return wr;
     }
   }
 
-  /* Copy up to 512 pushes (8 KiB) via a single 2-page contiguous temp buffer
-   * so kernel stack stays well within 4 KiB. */
+  /* Fast stack buffer for common <=16-push submits; fall back to 2-page
+   * contiguous temp buffer for larger batches up to 512 pushes. */
+  uint64_t pvas_stk[16];
+  uint32_t plens_stk[16];
   uint64_t *pvas = 0;
   uint32_t *plens = 0;
   uint64_t tmp_pa = 0;
   if (ex.push_count > 0) {
-    tmp_pa = frame_alloc_contig(2);
-    if (!tmp_pa) return -ENOMEM;
-    uint8_t *tmp_va = (uint8_t *)phys_to_virt(tmp_pa);
-    pvas = (uint64_t *)tmp_va; /* 512 * 8 = 4096 B */
-    plens = (uint32_t *)(tmp_va + 4096); /* 512 * 4 = 2048 B */
-    struct nv_drm_nouveau_exec_push batch[64];
-    uint32_t off = 0;
-    while (off < ex.push_count) {
-      uint32_t n = ex.push_count - off;
-      if (n > 64u) n = 64u;
-      if (vm_user_read(p, ex.push_ptr + (uint64_t)off * sizeof(batch[0]),
-                       batch, (int)(n * sizeof(batch[0]))) != 0) {
-        frame_free(tmp_pa);
-        frame_free(tmp_pa + 4096ULL);
+    if (ex.push_count <= 16u) {
+      pvas = pvas_stk;
+      plens = plens_stk;
+      struct nv_drm_nouveau_exec_push batch[16];
+      if (vm_user_read(p, ex.push_ptr, batch,
+                       (int)(ex.push_count * sizeof(batch[0]))) != 0)
         return -EFAULT;
-      }
-      for (uint32_t i = 0; i < n; i++) {
-        if ((batch[i].va >> 40) != 0) {
-          static uint32_t pb_warn_cnt = 0;
-          if (pb_warn_cnt++ < 16u) {
-            uart_puts("[NV DRM] WARN EXEC pb_va>=1TiB: 0x");
-            uart_print_hex(batch[i].va);
-            uart_puts("\n");
-          }
+      copy_exec_pushes(batch, ex.push_count, pvas, plens);
+    } else {
+      tmp_pa = frame_alloc_contig(2);
+      if (!tmp_pa) return -ENOMEM;
+      uint8_t *tmp_va = (uint8_t *)phys_to_virt(tmp_pa);
+      pvas = (uint64_t *)tmp_va; /* 512 * 8 = 4096 B */
+      plens = (uint32_t *)(tmp_va + 4096); /* 512 * 4 = 2048 B */
+      struct nv_drm_nouveau_exec_push batch[64];
+      uint32_t off = 0;
+      while (off < ex.push_count) {
+        uint32_t n = ex.push_count - off;
+        if (n > 64u) n = 64u;
+        if (vm_user_read(p, ex.push_ptr + (uint64_t)off * sizeof(batch[0]),
+                         batch, (int)(n * sizeof(batch[0]))) != 0) {
+          frame_free(tmp_pa);
+          frame_free(tmp_pa + 4096ULL);
+          return -EFAULT;
         }
-        pvas[off + i] = batch[i].va;
-        plens[off + i] = batch[i].va_len;
+        copy_exec_pushes(batch, n, pvas + off, plens + off);
+        off += n;
       }
-      off += n;
     }
   }
 
@@ -871,9 +945,9 @@ static int handle_exec(struct process *p, struct nv_drm_client *c, uint64_t arg)
     }
   }
 
-  int rc = nv_chan_submit(ch, pvas, plens, ex.push_count,
-                          hw_wait_va, hw_wait_val,
-                          sig_va, sig_val, ex.sig_count > 0 ? 1 : 0, 0);
+  int rc = nv_chan_submit_multi(ch, pvas, plens, ex.push_count,
+                                hw_wait_vas, hw_wait_vals, hw_wait_cnt,
+                                sig_va, sig_val, ex.sig_count > 0 ? 1 : 0, 0);
   {
     static uint32_t g_exec_diag_cnt = 0;
     if (g_exec_diag_cnt < 24u) {
@@ -892,7 +966,7 @@ static int handle_exec(struct process *p, struct nv_drm_client *c, uint64_t arg)
       uart_puts(" wc="); uart_print_hex(ex.wait_count);
       uart_puts(" w0="); uart_print_hex(w0.handle);
       uart_puts(":"); uart_print_hex(w0.timeline_value);
-      uart_puts(" hww="); uart_print_hex(hw_wait_va);
+      uart_puts(" hww="); uart_print_hex(hw_wait_cnt ? hw_wait_vas[0] : 0ULL);
       uart_puts(" sc="); uart_print_hex(ex.sig_count);
       uart_puts(" s0="); uart_print_hex(s0.handle);
       uart_puts(":"); uart_print_hex(s0.timeline_value);
@@ -934,14 +1008,22 @@ static int handle_exec(struct process *p, struct nv_drm_client *c, uint64_t arg)
       return rc;
     }
   }
+  __atomic_add_fetch(&g_stat_exec, 1ULL, __ATOMIC_RELAXED);
   if (ex.push_count > 0) {
-    static uint64_t g_last_clk_ns = 0;
-    uint64_t prev = __atomic_load_n(&g_last_clk_ns, __ATOMIC_RELAXED);
-    uint64_t now = nv_ptimer_read();
-    if (now >= prev + 5000000000ULL &&
-        __atomic_compare_exchange_n(&g_last_clk_ns, &prev, now, 0,
+    static uint64_t g_last_clk_us = 0;
+    uint64_t prev = __atomic_load_n(&g_last_clk_us, __ATOMIC_RELAXED);
+    uint64_t now = timer_get_us();
+    if (now >= prev + 5000000ULL &&
+        __atomic_compare_exchange_n(&g_last_clk_us, &prev, now, 0,
                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
       nv_gsp_log_clocks("3d");
+      uart_puts("[NV STAT] exec="); print_int((int)__atomic_load_n(&g_stat_exec, __ATOMIC_RELAXED));
+      uart_puts(" mw_hw="); print_int((int)__atomic_load_n(&g_stat_mw_hw, __ATOMIC_RELAXED));
+      uart_puts(" mw_sw="); print_int((int)__atomic_load_n(&g_stat_mw_sw, __ATOMIC_RELAXED));
+      uart_puts(" vmb_2m="); print_int((int)__atomic_load_n(&g_stat_vmb_2m, __ATOMIC_RELAXED));
+      uart_puts(" vmb_64k="); print_int((int)__atomic_load_n(&g_stat_vmb_64k, __ATOMIC_RELAXED));
+      uart_puts(" vmb_4k="); print_int((int)__atomic_load_n(&g_stat_vmb_4k, __ATOMIC_RELAXED));
+      uart_puts("\n");
     }
   }
   return 0;

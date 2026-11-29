@@ -1038,11 +1038,6 @@ struct l_proc_sysinfo {
 };
 typedef char l_proc_sysinfo_size_assert[sizeof(struct l_proc_sysinfo) == 112 ? 1 : -1];
 
-/* Scratch for the live-process count (see l_proc_sysinfo): static so a sysinfo
-   call never puts 2.8 KiB on the syscall stack. */
-static struct sys_procinfo l_sysinfo_procs[MAX_PROCESSES];
-static spinlock_t l_sysinfo_lock;
-
 static int l_proc_sysinfo(struct process *p, struct trap_frame *tf) {
   uint64_t usi = l_arg(tf, 0);
   if (!usi) return l_ret(tf, -EFAULT);
@@ -1055,14 +1050,9 @@ static int l_proc_sysinfo(struct process *p, struct trap_frame *tf) {
   int freeb = phys_block_free_count();
   si.totalram = (total > 0 ? (uint64_t)total : 0) * blk;
   si.freeram = (freeb > 0 ? (uint64_t)freeb : 0) * blk;
-  /* The live-process count.  A static buffer (64 * 44 B of BSS) rather than
-     2.8 KiB of syscall stack; the lock is a leaf, and process_get_info_list
-     takes proc_lock itself. */
-  uint64_t pflags = spinlock_acquire_irqsave(&l_sysinfo_lock);
-  int n = process_get_info_list(l_sysinfo_procs, MAX_PROCESSES);
-  uint16_t procs = (uint16_t)(n < 0 ? 0 : n);
-  spinlock_release_irqrestore(&l_sysinfo_lock, pflags);
-  si.procs = procs;
+  /* Lockless O(1) live-process count (avoids proc_lock + 512-slot scan). */
+  int n = process_get_live_count();
+  si.procs = (uint16_t)(n < 0 ? 0 : n);
   /* Load averages are not tracked: 0 is "no information", which is what a
      program reading /proc/loadavg tolerates; inventing a value would not. */
   si.mem_unit = 1;

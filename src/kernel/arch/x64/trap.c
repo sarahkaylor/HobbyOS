@@ -1074,7 +1074,6 @@ static void sys_gettime(struct trap_frame *tf) {
   void *tp = (void *)tf->regs[4]; // rsi
   int64_t *sec = (int64_t *)tp;
   int64_t *nsec = sec + 1;
-  uint64_t ms;
 
   if (!tp || !sys_user_range((uint64_t)tp, 16, 1)) {
     tf->regs[0] = -EFAULT;
@@ -1085,29 +1084,25 @@ static void sys_gettime(struct trap_frame *tf) {
      clocks clock_nanosleep now sleeps on. */
   if (clk == 8 || clk == 11) clk = 0;      /* REALTIME_ALARM, TAI */
   else if (clk == 9) clk = 7;              /* BOOTTIME_ALARM */
-  if (clk == 0) {               /* CLOCK_REALTIME */
-    ms = hb_clock_realtime_ms();
-  } else if (clk == 1) {        /* CLOCK_MONOTONIC */
-    extern uint64_t timer_get_ms(void);
-    ms = timer_get_ms();
-  } else if (clk == 4 || clk == 6 || clk == 7) {
-    /* M6/L33: CLOCK_MONOTONIC_RAW (4), CLOCK_MONOTONIC_COARSE (6) and
-       CLOCK_BOOTTIME (7).  All three are the monotonic clock in this kernel
-       (there is no NTP slew to distinguish RAW, no suspend time to add to
-       BOOTTIME, and COARSE differs only in resolution).  Measured: Mono's
-       GC timer asks for clock 6 at domain reset and ABORTS the process on
-       EINVAL ("clock_gettime(CLOCK_MONOTONIC*) failed; errno is 22"). */
-    extern uint64_t timer_get_ms(void);
-    ms = timer_get_ms();
-  } else if (clk == 5) {        /* CLOCK_REALTIME_COARSE */
-    ms = hb_clock_realtime_ms();
-  } else if (clk == 2 || clk == 3 || clk < 0) {
-    /* H7-fault round 3: PROCESS_CPUTIME_ID (2), THREAD_CPUTIME_ID (3) and
-       the dynamic CPU clocks (~id << 3 | type, bit 2 per-thread; type 3 is
-       invalid) of this group or this thread: the rusage totals schedule()
-       keeps (user + system), with the running slice.  They used to be
-       -EINVAL, and a caller that did not check read its own stack
-       (linux_probe_cpus: "65 s" over 2 s of 8 threads, a thread "0"). */
+  if (clk == 1 || clk == 4 || clk == 6 || clk == 7) {
+    /* Monotonic clocks at microsecond resolution via a single TSC division. */
+    extern uint64_t timer_get_us(void);
+    uint64_t us = timer_get_us();
+    *sec = (int64_t)(us / 1000000);
+    *nsec = (int64_t)((us % 1000000) * 1000);
+    tf->regs[0] = 0;
+    return;
+  }
+  if (clk == 0 || clk == 5) {
+    /* Realtime clocks at microsecond resolution via a single division. */
+    extern uint64_t hb_clock_realtime_us(void);
+    uint64_t us = hb_clock_realtime_us();
+    *sec = (int64_t)(us / 1000000);
+    *nsec = (int64_t)((us % 1000000) * 1000);
+    tf->regs[0] = 0;
+    return;
+  }
+  if (clk == 2 || clk == 3 || clk < 0) {
     struct process *cp = current_process();
     struct process *g = cp ? process_group(cp) : 0;
     int thread = clk == 3;
@@ -1132,35 +1127,8 @@ static void sys_gettime(struct trap_frame *tf) {
     *nsec = (int64_t)((us % 1000000) * 1000);
     tf->regs[0] = 0;
     return;
-  } else {
-    tf->regs[0] = -EINVAL;
-    return;
   }
-  if (clk == 0 || clk == 5) {
-    /* C1-k6: CLOCK_REALTIME at microsecond resolution too (Wine's
-       NtQuerySystemTime, which paces NtDelayExecution's select loop). */
-    extern uint64_t hb_clock_realtime_us(void);
-    uint64_t us = hb_clock_realtime_us();
-    *sec = (int64_t)(us / 1000000);
-    *nsec = (int64_t)((us % 1000000) * 1000);
-    tf->regs[0] = 0;
-    return;
-  }
-  if (clk == 1 || clk == 4 || clk == 6 || clk == 7) {
-    /* P8 stop 11 (C6-venus): the monotonic clocks at microsecond resolution
-     * (the TSC timer_get_ms() already floors), not whole milliseconds -- a
-     * Windows game's QueryPerformanceCounter is this clock under Wine, and a
-     * 1 ms QPC makes every interval below 1 ms read as zero. */
-    extern uint64_t timer_get_us(void);
-    uint64_t us = timer_get_us();
-    *sec = (int64_t)(us / 1000000);
-    *nsec = (int64_t)((us % 1000000) * 1000);
-    tf->regs[0] = 0;
-    return;
-  }
-  *sec = (int64_t)(ms / 1000);
-  *nsec = (int64_t)((ms % 1000) * 1000000);
-  tf->regs[0] = 0;
+  tf->regs[0] = -EINVAL;
 }
 
 /* L8 ABI extension (row 88): (struct hb_stackinfo*) -> 0 | -EFAULT.
@@ -3156,7 +3124,7 @@ void sync_lower_handler_c(struct trap_frame *tf) {
         case 186:                            /* gettid() -> this thread's pid */
           tf->regs[0] = (uint64_t)(int64_t)(current_process() ? current_process()->pid : -1);
           return;
-        case 228: syscall_num = SYS_GETTIME; break; /* clock_gettime(clk,ts) */
+        case 228: sys_gettime(tf); return;        /* clock_gettime(clk,ts) */
         case 35:  compat_nanosleep(tf); return;    /* nanosleep(req, rem)   */
         case 230: compat_clock_nanosleep(tf); return; /* clock_nanosleep(clk,fl,req,rem) */
         case 100: {                          /* gettimeofday(timeval*, tz*) */
