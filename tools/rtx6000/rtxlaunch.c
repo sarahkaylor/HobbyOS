@@ -18,6 +18,12 @@
  *                CP/X11/lib:/CP/VK/lib:/LIB64:/RWDSO:/NFS
  *   cp2077     - launch Cyberpunk2077.exe via Wine + vkd3d-proton + NVK + ntsync
  *   all        - probe -> rimworld -> cp2077 sequence
+ *   unload     - invoke SYS_POWEROFF(1) for clean GSP-RM unload only
+ *   poweroff   - invoke SYS_POWEROFF(0) for clean GSP-RM unload + ACPI poweroff
+ *
+ * Optional /RTXAUTOOFF (non-"0") or -DRTX_AUTO_POWEROFF=1 invokes
+ * SYS_POWEROFF(0) after mode completion so Blackwell/Ada GSP-RM unloads
+ * cleanly before VM exit (avoiding dirty stop / PCIe FLR wedges).
  *
  * Strictly obeys HobbyOS's HO_ENV_LEN (512 B), COMPAT_MAX_ENV (24 entries),
  * and vfs_bind() 4-slot table limit.
@@ -49,6 +55,34 @@
 #ifndef RTX_WINE_CPUS
 #define RTX_WINE_CPUS "8"
 #endif
+
+#ifndef RTX_AUTO_POWEROFF
+#define RTX_AUTO_POWEROFF 0
+#endif
+
+enum {
+  RTX_SYS_POWEROFF         = 107,
+  RTX_POWEROFF_ACPI        = 0,
+  RTX_POWEROFF_UNLOAD_ONLY = 1,
+};
+
+static long rtx_sys_poweroff(long op) {
+#ifdef __x86_64__
+  long ret;
+  register long rdi __asm__("rdi") = op;
+  register long rsi __asm__("rsi") = 0;
+  register long rdx __asm__("rdx") = 0;
+  register long r10 __asm__("r10") = 0;
+  __asm__ volatile("syscall\n"
+                   : "=a"(ret)
+                   : "a"((long)RTX_SYS_POWEROFF), "r"(rdi), "r"(rsi), "r"(rdx), "r"(r10)
+                   : "rcx", "r11", "memory");
+  return ret;
+#else
+  (void)op;
+  return -1;
+#endif
+}
 
 static char g_nfs_ip[64];
 
@@ -439,6 +473,25 @@ static void resolve_export_path(const char *cfg_file, const char *fallback,
     out[0] = '\0';
 }
 
+static int should_auto_poweroff(void) {
+  char val[16];
+  if (read_first_line("/RTXAUTOOFF", val, sizeof(val)) == 0)
+    return val[0] != '0';
+  if (file_exists("/RTXAUTOOFF"))
+    return 1;
+  return RTX_AUTO_POWEROFF != 0;
+}
+
+static void maybe_auto_poweroff(void) {
+  if (!should_auto_poweroff())
+    return;
+  log_line("AUTOOFF", "calling SYS_POWEROFF(0) (nv_gsp_unload + ACPI shutdown)");
+  long r = rtx_sys_poweroff(RTX_POWEROFF_ACPI);
+  char msg[64];
+  snprintf(msg, sizeof(msg), "SYS_POWEROFF(0) returned rc=%ld", r);
+  log_line("AUTOOFF", msg);
+}
+
 int main(int argc, char **argv) {
   char mode[64] = "probe";
   if (argc > 1 && argv[1][0])
@@ -447,8 +500,27 @@ int main(int argc, char **argv) {
     read_first_line("/RTXMODE", mode, sizeof(mode));
 
   log_line("START", mode);
-  if (resolve_nfs_ip() != 0)
+
+  if (strcmp(mode, "unload") == 0) {
+    long r = rtx_sys_poweroff(RTX_POWEROFF_UNLOAD_ONLY);
+    char msg[64];
+    snprintf(msg, sizeof(msg), "SYS_POWEROFF(1) unload rc=%ld", r);
+    log_line("POWEROFF", msg);
+    return r == 0 ? 0 : 1;
+  }
+  if (strcmp(mode, "poweroff") == 0) {
+    log_line("POWEROFF", "calling SYS_POWEROFF(0) (nv_gsp_unload + ACPI shutdown)");
+    long r = rtx_sys_poweroff(RTX_POWEROFF_ACPI);
+    char msg[64];
+    snprintf(msg, sizeof(msg), "SYS_POWEROFF(0) returned rc=%ld", r);
+    log_line("POWEROFF", msg);
     return 1;
+  }
+
+  if (resolve_nfs_ip() != 0) {
+    maybe_auto_poweroff();
+    return 1;
+  }
   log_line("NFS", g_nfs_ip);
 
   char export_cp[128], export_game[128], export_rw[128];
@@ -457,8 +529,10 @@ int main(int argc, char **argv) {
   resolve_export_path("/RTXRW", RTX_EXPORT_RW, export_rw, sizeof(export_rw));
 
   check_dev_nodes();
-  if (mount_nfs(export_cp, "/CP") != 0)
+  if (mount_nfs(export_cp, "/CP") != 0) {
+    maybe_auto_poweroff();
     return 2;
+  }
   if (export_game[0])
     mount_nfs(export_game, "/GAME");
   if (export_rw[0])
@@ -495,5 +569,6 @@ int main(int argc, char **argv) {
   }
 
   log_line("DONE", rc == 0 ? "rc=0" : "rc!=0");
+  maybe_auto_poweroff();
   return rc == 0 ? 0 : 1;
 }

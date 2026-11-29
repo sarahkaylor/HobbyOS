@@ -34,6 +34,7 @@ REQUIRED_CHIP="${RTX_REQUIRED_CHIP:-}"
 FW_ROOT="${FW_ROOT:-}"
 BENCH_MIN_FPS="${BENCH_MIN_FPS:-30.0}"
 BENCH_RESULTS_DIR="${BENCH_RESULTS_DIR:-}"
+AUTO_POWEROFF="${RTX_AUTO_POWEROFF:-0}"
 WINE_CPUS="${RTX_WINE_CPUS:-8}"
 VKW="${CP_VK_WORK:-$HOME/cp/vk2-build}"
 [ -d "$VKW/sysroot-glibc231" ] || VKW="$HOME/cp/vk-build"
@@ -186,6 +187,10 @@ do_build_launcher() {
   mcopy -o -i "$DISK_OUT" "$OUT/RTXCP" ::/RTXCP
   [ -n "$GAME_EXPORT" ] && mcopy -o -i "$DISK_OUT" "$OUT/RTXGAME" ::/RTXGAME
   [ -n "$RW_EXPORT" ] && mcopy -o -i "$DISK_OUT" "$OUT/RTXRW" ::/RTXRW
+  if [ "$AUTO_POWEROFF" = "1" ]; then
+    printf '1\n' > "$OUT/RTXAUTOOFF"
+    mcopy -o -i "$DISK_OUT" "$OUT/RTXAUTOOFF" ::/RTXAUTOOFF
+  fi
   mcopy -o -i "$DISK_OUT" "$OUT/XSTART.TXT" ::/XSTART.TXT
 
   local XSCREEN="${RTX_XSCREEN:-}"
