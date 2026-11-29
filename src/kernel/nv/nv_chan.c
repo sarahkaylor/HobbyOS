@@ -474,9 +474,9 @@ int nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint,
   chan_zero(&chpar, sizeof(chpar));
   chpar.gpFifoOffset = ch->gpfifo_gpu_va;
   chpar.gpFifoEntries = NV_CHAN_GPFIFO_NUM;
-  /* Each channel owns a dedicated userd_phys page and writes GPPut at +0x8C,
-   * so bind USERD page=0, index=0 with PAGE_FIXED=1. */
-  chpar.flags = (1U << 21);
+  /* Let GSP-RM allocate any free ChID >= KFIFO_NUM_GSP_RESERVED_CHANNELS
+   * (setting PAGE_FIXED=1 with page=0 forces ChID=0 and fails with 0x51). */
+  chpar.flags = 0;
   chpar.hVASpace = ch->rm_vaspace;
   chpar.engineType = eng_type;
 
@@ -872,16 +872,19 @@ int nv_chan_selftest_ce(void) {
   nw += ce_emit_copy(&pb[nw], VRM_VA, DST_VA, 4096U);
 
   uint64_t msi_before = nv_sync_irq_count();
+  uint64_t t0_ns = nv_ptimer_read();
   uint32_t pb_bytes = nw * 4U;
   rc = nv_chan_submit(ch, &PB_VA, &pb_bytes, 1, 0, 0, sem_va, 0x123456789ABCDEF0ULL, 1, 0);
   if (rc != 0) goto out_sem;
 
   rc = nv_sync_wait_sem_slot(sem_slot, 0x123456789ABCDEF0ULL, 2000000ULL);
+  uint64_t t1_ns = nv_ptimer_read();
   if (rc != 0) {
     uart_puts("[NV M3] selftest TIMEOUT waiting on CE semaphore!\n");
     goto out_sem;
   }
   uint64_t msi_after = nv_sync_irq_count();
+  uint64_t lat_us = (t1_ns >= t0_ns) ? ((t1_ns - t0_ns) / 1000ULL) : 0ULL;
 
   for (uint32_t i = 0; i < 1024; i++) {
     if (dst[i] != src[i]) {
@@ -895,6 +898,8 @@ int nv_chan_selftest_ce(void) {
 
   uart_puts("[NV M3] Copy Engine DMA Sysmem->VRAM->Sysmem + 64-bit sem PASS (msi_delta=");
   print_int((int)(msi_after - msi_before));
+  uart_puts(", latency_us=");
+  print_int((int)lat_us);
   uart_puts(")\n");
   rc = 0;
 
