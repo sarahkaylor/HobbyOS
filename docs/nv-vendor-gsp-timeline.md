@@ -21,13 +21,25 @@ the init was triggered at `t≈3000 ms`, so subtract ~3 s for init-relative time
 | +1.28 s | `MB0` | `0x80000000` | a mailbox write with bit 31 set |
 | +1.29 s | `WPR2_LO` / `WPR2_HI` | `0x7FFFFE00` / `0` | window torn down as `nvidia-smi` exits |
 
+**Units — unresolved, and every extent in this table depends on it.** This table reads the
+pair as *bytes*. The tree disagrees with itself: `src/kernel/nv_gsp.c:1375-1377` computes the
+span as `(hi - lo) * 4` (a **4 KiB** unit), and the mode-60 path reads the same registers as
+**256-byte units** (`src/kernel/nv_fsp_cot.c:1659-1662` carries both readings side by side
+and calls the 256-byte one the "PFB grain"). Only one of the three puts `0x07E73200` inside
+this part's 32 GiB of FB: 256-byte units → **31.62 GiB**; as bytes → 126.4 MiB; 4 KiB units
+→ 541 GiB, outside the part. The same pair is therefore **856 KiB** as bytes, **214 MiB**
+at the 256-byte grain and **3.34 GiB** at 4 KiB. `src/include/nv_gsp_glue.h:160` says as much
+in code — `SPAN` means "decodes; the pair's meaning is unproven". Do not quote an extent from
+this table, or pick a window size for an experiment, until a decoded source (an NVIDIA
+register header, or `drivers/gpu/drm/nouveau`) settles the encoding.
+
 ## 2. The four things this says that our implementation does not do
 
 1. **Two window phases, not one.** Before the real window exists, the vendor writes a
-   **3,584-byte** window at `0x07F42000`–`0x07F42E00` — 0.81 MiB into the region that becomes
-   the real one — and only later the real pair, which is **856 KiB**
-   (`0x07E73200`–`0x07F49200`), not the hundreds of MiB the region size suggests. Ours sets
-   one pair and hands the FSP the big region immediately.
+   **3,584-unit** window at `0x07F42000`–`0x07F42E00` (896 KiB at the 256-byte grain, 0.81 MiB
+   read as bytes; ~207 MiB into the region at the grain, 0.81 MiB in at bytes), and only later
+   the real pair (`0x07E73200`–`0x07F49200`) — whose size depends on the encoding above.
+   Ours sets one pair and hands the FSP the big region immediately.
 2. **`WPR2_LO` then `WPR2_HI` 328 ms apart**, with the pair therefore *half-formed* for a
    third of a second. If the FSP validates the pair at `LO`-write time, a pair written
    back-to-back (or `HI` first) is a different input than the one NVIDIA gives it.
