@@ -52,6 +52,8 @@ void nv_dma_free(struct nv_dma_buf *buf);
 /* PCIe + MSI + IRQ plumbing (nv_pci.c) */
 int nv_pci_probe_and_init(void);
 uint32_t nv_pci_read_cfg32(uint8_t off);
+uint32_t nv_pci_pcie_link_cap(void);
+uint16_t nv_pci_pcie_link_sta(void);
 void nv_intr_register_gsp(uint32_t gsp_stall_vec);
 void nv_intr_register_nonstall_vecs(const uint32_t *vecs, uint32_t count);
 

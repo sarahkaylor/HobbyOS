@@ -22,6 +22,7 @@
 #define NV2080_CTRL_CMD_PERF_BOOST                       0x2080200AU
 #define NV2080_CTRL_CMD_PERF_SET_POWERSTATE              0x2080205BU
 #define NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE          0x20802068U
+#define NV2080_CTRL_CMD_BUS_SET_PCIE_SPEED               0x20801805U
 #define NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA   0x20800AFEU
 #define NV2080_CTRL_CMD_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL 0x20800AFFU
 
@@ -31,6 +32,7 @@
 #define NV2080_CTRL_PERF_BOOST_FLAGS_CMD_CLEAR           0x00000000U
 #define NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX    0x00000002U
 #define NV2080_CTRL_PERF_BOOST_DURATION_MAX              3600U
+#define NV2080_CTRL_PERF_BOOST_DURATION_VALID_MAX        3599U
 #define NV2080_CTRL_PERF_BOOST_DURATION_INFINITE         0xFFFFFFFFU
 
 #define GSP_FW_WPR_META_MAGIC    0xDC3AAE21371A60B3ULL
@@ -973,6 +975,11 @@ static int send_set_system_info(void) {
     info->PCIDeviceID = ((uint32_t)g_nv_hw.device_id << 16) | g_nv_hw.vendor_id;
     info->PCISubDeviceID = nv_pci_read_cfg32(0x2CU);
     info->PCIRevisionID = g_nv_hw.revision;
+    info->pcieConfigRegLinkCap = nv_pci_pcie_link_cap();
+    /* PDB_PROP_CL_PCIE_CONFIG_ACCESSIBLE (0) | ASPM_L0S/L1_DISABLED (8,9) |
+     * PDB_PROP_CL_IS_CHIPSET_IO_COHERENT (32) from chipset.c:clSyncWithGsp. */
+    info->clPdbProperties =
+        (1ULL << 0) | (1ULL << 8) | (1ULL << 9) | (1ULL << 32);
     info->bIsPrimary = 0;
     info->bPreserveVideoMemoryAllocations = 0;
     info->b64bBar0Supported = 0;
@@ -996,16 +1003,23 @@ static int send_set_system_info(void) {
 }
 
 static int send_set_registry(void) {
-  static const char *const keys[3] = {
-      "RMSecBusResetEnable",
-      "RMForcePcieConfigSave",
-      "RMDevidCheckIgnore",
+  static const struct {
+    const char *key;
+    uint32_t val;
+  } kvs[6] = {
+      {"RMSecBusResetEnable", 1U},
+      {"RMForcePcieConfigSave", 1U},
+      {"RMDevidCheckIgnore", 1U},
+      /* Allow Gen2/Gen3/Gen4 + LOCK_AT_LOAD_ENABLE (bit 31) */
+      {"RMPcieLinkSpeed", 0x80000015U},
+      {"RmBootGspRmWithBoostClocks", 1U},
+      {"RMRusdPollingInterval", 100U},
   };
   uint32_t str_len = 0;
-  for (int i = 0; i < 3; i++)
-    str_len += nv_strlen(keys[i]) + 1U;
+  for (int i = 0; i < 6; i++)
+    str_len += nv_strlen(kvs[i].key) + 1U;
   uint32_t tbl_sz = (uint32_t)sizeof(struct packed_registry_table) +
-                    3U * (uint32_t)sizeof(struct packed_registry_entry) + str_len;
+                    6U * (uint32_t)sizeof(struct packed_registry_entry) + str_len;
 
   struct packed_registry_table *tbl = (struct packed_registry_table *)
       nv_gsp_rpc_get(NV_VGPU_MSG_FUNCTION_SET_REGISTRY, tbl_sz);
@@ -1013,16 +1027,16 @@ static int send_set_registry(void) {
     return -12;
 
   tbl->size = tbl_sz;
-  tbl->numEntries = 3U;
+  tbl->numEntries = 6U;
   uint32_t str_off = (uint32_t)sizeof(struct packed_registry_table) +
-                     3U * (uint32_t)sizeof(struct packed_registry_entry);
-  for (int i = 0; i < 3; i++) {
-    uint32_t klen = nv_strlen(keys[i]) + 1U;
+                     6U * (uint32_t)sizeof(struct packed_registry_entry);
+  for (int i = 0; i < 6; i++) {
+    uint32_t klen = nv_strlen(kvs[i].key) + 1U;
     tbl->entries[i].nameOffset = str_off;
     tbl->entries[i].type = 1U; /* REGISTRY_TABLE_ENTRY_TYPE_DWORD */
-    tbl->entries[i].data = 1U;
+    tbl->entries[i].data = kvs[i].val;
     tbl->entries[i].length = 4U;
-    memcpy((uint8_t *)tbl + str_off, keys[i], klen);
+    memcpy((uint8_t *)tbl + str_off, kvs[i].key, klen);
     str_off += klen;
   }
 
@@ -1205,6 +1219,7 @@ static int fetch_static_info_and_intr(uint64_t heap_addr) {
 #define NV00DE_RUSD_POLL_MEMORY  0x04ULL
 #define NV00DE_RUSD_POLL_POWER   0x08ULL
 #define NV00DE_RUSD_POLL_THERMAL 0x10ULL
+#define NV00DE_RUSD_POLL_PCI     0x20ULL
 
 #define RUSD_SEQ_START           0xFF00000000000000ULL
 
@@ -1389,8 +1404,8 @@ static int init_rusd_telemetry(void) {
   } poll_p = {
       NV00DE_RUSD_POLL_CLOCK | NV00DE_RUSD_POLL_PERF |
           NV00DE_RUSD_POLL_MEMORY | NV00DE_RUSD_POLL_POWER |
-          NV00DE_RUSD_POLL_THERMAL,
-      50U,
+          NV00DE_RUSD_POLL_THERMAL | NV00DE_RUSD_POLL_PCI,
+      100U,
       0U,
   };
   int poll_rc = nv_gsp_rm_ctrl(
@@ -1441,63 +1456,43 @@ int nv_gsp_get_clocks(struct nv_clock_info *out) {
     out->mem_busy_pct = util.memoryPercentBusy;
   }
 
-  struct nv_rusd_avg_power pwr;
-  if (rusd_read_field(&sd->avgPowerUsage, &pwr, sizeof(pwr)))
-    out->power_mw = pwr.averageGpuPower;
+  struct nv_rusd_avg_power avg_pwr;
+  struct nv_rusd_inst_power inst_pwr;
+  int got_avg = rusd_read_field(&sd->avgPowerUsage, &avg_pwr, sizeof(avg_pwr));
+  int got_inst = rusd_read_field(&sd->instPowerUsage, &inst_pwr, sizeof(inst_pwr));
+  if (got_inst && inst_pwr.instModulePower)
+    out->power_mw = inst_pwr.instModulePower;
+  else if (got_avg && avg_pwr.averageModulePower)
+    out->power_mw = avg_pwr.averageModulePower;
+  else if (got_inst && inst_pwr.instGpuPower)
+    out->power_mw = inst_pwr.instGpuPower;
+  else if (got_avg && avg_pwr.averageGpuPower)
+    out->power_mw = avg_pwr.averageGpuPower;
+
+  struct nv_rusd_power_limits lim;
+  if (rusd_read_field(&sd->powerLimitGpu, &lim, sizeof(lim)))
+    out->power_limit_mw = lim.enforcedmW ? lim.enforcedmW : lim.requestedmW;
 
   struct nv_rusd_temperature temp;
   if (rusd_read_field(&sd->temperatures[0], &temp, sizeof(temp)))
     out->temp_c = temp.temperature >> 8;
 
+  uint16_t lnk_sta = nv_pci_pcie_link_sta();
+  if (lnk_sta) {
+    out->pcie_gen = (uint32_t)(lnk_sta & 0xFU);
+    out->pcie_width = (uint32_t)((lnk_sta >> 4) & 0x3FU);
+  }
+
   return out->valid ? 0 : -11;
 }
 
-void nv_gsp_log_clocks(const char *tag) {
-  struct nv_clock_info ci;
-  int rc = nv_gsp_get_clocks(&ci);
-  if (rc < 0 && rc != -11)
-    return;
-  uart_puts("[NV] CLK(");
-  uart_puts(tag ? tag : "?");
-  uart_puts("): valid=");
-  print_int((int)ci.valid);
-  uart_puts(" pstate=0x");
-  uart_print_hex(ci.pstate);
-  uart_puts(" gpc=");
-  print_int((int)ci.gpc_mhz);
-  uart_puts("MHz mclk=");
-  print_int((int)ci.mclk_mhz);
-  uart_puts("MHz sm=");
-  print_int((int)ci.sm_mhz);
-  uart_puts("MHz vid=");
-  print_int((int)ci.video_mhz);
-  uart_puts("MHz busy=");
-  print_int((int)ci.gpu_busy_pct);
-  uart_puts("% pwr=");
-  print_int((int)ci.power_mw);
-  uart_puts("mW temp=");
-  print_int((int)ci.temp_c);
-  uart_puts("C thr=0x");
-  uart_print_hex(ci.throttle);
-  uart_puts("\n");
-}
-
-int nv_perf_boost(int enable) {
-  if (!g_nv_hw.internal_client || !g_nv_hw.internal_subdevice)
-    return -19;
-
-  uint32_t pll_before = nv_rd32(NV_PTRIM_SYS_GPCPLL_COEFF);
-  struct { uint32_t currPstate; } pstate_before = {0}, pstate_after = {0};
-  int prc_before = nv_gsp_rm_ctrl(g_nv_hw.internal_client,
-                                  g_nv_hw.internal_subdevice,
-                                  NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE,
-                                  &pstate_before, sizeof(pstate_before));
-
-  /* Ensure GSP-RM knows power source is AC before requesting max boost. */
+static int nv_perf_boost_apply(int enable, uint32_t *used_cmd_out, int *ac_rc_out) {
   struct { uint32_t powerState; } pwr = { NV2080_CTRL_PERF_POWER_SOURCE_AC };
   int ac_rc = nv_gsp_rm_ctrl(g_nv_hw.internal_client, g_nv_hw.internal_subdevice,
                              NV2080_CTRL_CMD_PERF_SET_POWERSTATE, &pwr,
                              sizeof(pwr));
+  if (ac_rc_out)
+    *ac_rc_out = ac_rc;
 
   uint32_t used_cmd = 0;
   int rc = -22;
@@ -1511,7 +1506,7 @@ int nv_perf_boost(int enable) {
       uint8_t  pad[3];
     } b3x = {
         NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX,
-        NV2080_CTRL_PERF_BOOST_DURATION_INFINITE,
+        NV2080_CTRL_PERF_BOOST_DURATION_VALID_MAX,
         0U,
         0U,
         {0, 0, 0},
@@ -1520,7 +1515,7 @@ int nv_perf_boost(int enable) {
     rc = nv_gsp_rm_ctrl(g_nv_hw.internal_client, g_nv_hw.internal_subdevice,
                         used_cmd, &b3x, sizeof(b3x));
     if (rc < 0) {
-      b3x.boostDuration = NV2080_CTRL_PERF_BOOST_DURATION_MAX;
+      b3x.boostDuration = NV2080_CTRL_PERF_BOOST_DURATION_INFINITE;
       rc = nv_gsp_rm_ctrl(g_nv_hw.internal_client, g_nv_hw.internal_subdevice,
                           used_cmd, &b3x, sizeof(b3x));
     }
@@ -1533,13 +1528,13 @@ int nv_perf_boost(int enable) {
       } b2x = {
           (uint8_t)NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX,
           {0, 0, 0},
-          NV2080_CTRL_PERF_BOOST_DURATION_INFINITE,
+          NV2080_CTRL_PERF_BOOST_DURATION_VALID_MAX,
       };
       used_cmd = NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_2X;
       rc = nv_gsp_rm_ctrl(g_nv_hw.internal_client, g_nv_hw.internal_subdevice,
                           used_cmd, &b2x, sizeof(b2x));
       if (rc < 0) {
-        b2x.duration = NV2080_CTRL_PERF_BOOST_DURATION_MAX;
+        b2x.duration = NV2080_CTRL_PERF_BOOST_DURATION_INFINITE;
         rc = nv_gsp_rm_ctrl(g_nv_hw.internal_client, g_nv_hw.internal_subdevice,
                             used_cmd, &b2x, sizeof(b2x));
       }
@@ -1551,16 +1546,11 @@ int nv_perf_boost(int enable) {
         uint32_t duration;
       } boost = {
           NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX,
-          NV2080_CTRL_PERF_BOOST_DURATION_INFINITE,
+          NV2080_CTRL_PERF_BOOST_DURATION_VALID_MAX,
       };
       used_cmd = NV2080_CTRL_CMD_PERF_BOOST;
       rc = nv_gsp_rm_ctrl(g_nv_hw.internal_client, g_nv_hw.internal_subdevice,
                           used_cmd, &boost, sizeof(boost));
-      if (rc < 0) {
-        boost.duration = NV2080_CTRL_PERF_BOOST_DURATION_MAX;
-        rc = nv_gsp_rm_ctrl(g_nv_hw.internal_client, g_nv_hw.internal_subdevice,
-                            used_cmd, &boost, sizeof(boost));
-      }
     }
   } else {
     struct {
@@ -1581,6 +1571,88 @@ int nv_perf_boost(int enable) {
                           used_cmd, &clear_b, sizeof(clear_b));
     }
   }
+
+  if (used_cmd_out)
+    *used_cmd_out = used_cmd;
+  return rc;
+}
+
+void nv_gsp_log_clocks(const char *tag) {
+  struct nv_clock_info ci;
+  int rc = nv_gsp_get_clocks(&ci);
+  if (rc < 0 && rc != -11)
+    return;
+
+  uint32_t bus_gen = 0;
+  if (g_rusd_active && g_rusd_buf.virt) {
+    const struct nv_rusd_shared_data *sd =
+        (const struct nv_rusd_shared_data *)g_rusd_buf.virt;
+    struct nv_rusd_pcie_data pd;
+    if (rusd_read_field(&sd->pciBusData, &pd, sizeof(pd)))
+      bus_gen = pd.data[0];
+  }
+
+  uart_puts("[NV] CLK(");
+  uart_puts(tag ? tag : "?");
+  uart_puts("): valid=");
+  print_int((int)ci.valid);
+  uart_puts(" pstate=0x");
+  uart_print_hex(ci.pstate);
+  uart_puts(" gpc=");
+  print_int((int)ci.gpc_mhz);
+  uart_puts("MHz mclk=");
+  print_int((int)ci.mclk_mhz);
+  uart_puts("MHz sm=");
+  print_int((int)ci.sm_mhz);
+  uart_puts("MHz busy=");
+  print_int((int)ci.gpu_busy_pct);
+  uart_puts("% pwr=");
+  print_int((int)ci.power_mw);
+  uart_puts("mW/");
+  print_int((int)(ci.power_limit_mw / 1000U));
+  uart_puts("W temp=");
+  print_int((int)ci.temp_c);
+  uart_puts("C pcie=Gen");
+  print_int((int)ci.pcie_gen);
+  uart_puts("x");
+  print_int((int)ci.pcie_width);
+  if (bus_gen) {
+    uart_puts(" bus_gen=0x");
+    uart_print_hex(bus_gen);
+  }
+  uart_puts(" thr=0x");
+  uart_print_hex(ci.throttle);
+  uart_puts("\n");
+
+  if (tag && tag[0] == '3' && ci.valid && ci.pstate != 0x1U &&
+      g_nv_hw.internal_client && g_nv_hw.internal_subdevice) {
+    extern uint64_t timer_get_us(void);
+    static uint64_t g_last_rearm_us;
+    uint64_t now = timer_get_us();
+    uint64_t prev = __atomic_load_n(&g_last_rearm_us, __ATOMIC_RELAXED);
+    if (now >= prev + 15000000ULL &&
+        __atomic_compare_exchange_n(&g_last_rearm_us, &prev, now, 0,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+      uint32_t cmd = 0;
+      (void)nv_perf_boost_apply(1, &cmd, 0);
+    }
+  }
+}
+
+int nv_perf_boost(int enable) {
+  if (!g_nv_hw.internal_client || !g_nv_hw.internal_subdevice)
+    return -19;
+
+  uint32_t pll_before = nv_rd32(NV_PTRIM_SYS_GPCPLL_COEFF);
+  struct { uint32_t currPstate; } pstate_before = {0}, pstate_after = {0};
+  int prc_before = nv_gsp_rm_ctrl(g_nv_hw.internal_client,
+                                  g_nv_hw.internal_subdevice,
+                                  NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE,
+                                  &pstate_before, sizeof(pstate_before));
+
+  uint32_t used_cmd = 0;
+  int ac_rc = 0;
+  int rc = nv_perf_boost_apply(enable, &used_cmd, &ac_rc);
 
   uint32_t pll_after = nv_rd32(NV_PTRIM_SYS_GPCPLL_COEFF);
   int prc_after = nv_gsp_rm_ctrl(g_nv_hw.internal_client,
@@ -1938,8 +2010,33 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
   nv_dma_free(&g_boot_fw_buf);
   nv_dma_free(&g_libos_buf);
 
-  /* Initialize GSP-RM User Shared Data clock/perf/power telemetry, then boost. */
+  /* Initialize GSP-RM User Shared Data telemetry, request Gen4 PCIe, then boost. */
   (void)init_rusd_telemetry();
+  {
+    uint32_t lcap = nv_pci_pcie_link_cap();
+    uint16_t sta_pre = nv_pci_pcie_link_sta();
+    uint32_t max_spd = lcap & 0xFU;
+    int spd_rc = 0;
+    if (max_spd > 1U && max_spd <= 5U && (sta_pre & 0xFU) < max_spd) {
+      struct { uint32_t busSpeed; } sp = { max_spd };
+      spd_rc = nv_gsp_rm_ctrl(g_nv_hw.internal_client, g_nv_hw.internal_subdevice,
+                              NV2080_CTRL_CMD_BUS_SET_PCIE_SPEED, &sp, sizeof(sp));
+    }
+    uint16_t sta_post = nv_pci_pcie_link_sta();
+    uart_puts("[NV] PCIe link cap=0x");
+    uart_print_hex(lcap);
+    uart_puts(" sta=0x");
+    uart_print_hex(sta_pre);
+    uart_puts("->0x");
+    uart_print_hex(sta_post);
+    uart_puts(" (Gen");
+    print_int((int)(sta_post & 0xFU));
+    uart_puts("x");
+    print_int((int)((sta_post >> 4) & 0x3FU));
+    uart_puts(") spd_rc=");
+    print_int(spd_rc);
+    uart_puts("\n");
+  }
   (void)nv_perf_boost(1);
 
   uart_puts("[NV] GSP-RM READY: ");

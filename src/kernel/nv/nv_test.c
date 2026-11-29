@@ -41,6 +41,8 @@ static void test_nv_no_device_safe(void) {
     EXPECT_EQ(rc, -19);
     struct nv_clock_info ci;
     EXPECT_EQ(nv_gsp_get_clocks(&ci), -19);
+    EXPECT_EQ(ci.pcie_gen, 0U);
+    EXPECT_EQ(ci.power_limit_mw, 0U);
     nv_gsp_log_clocks("uninit");
     nv_msi_irq_handler(); /* Must be a safe no-op when uninitialized */
   }
