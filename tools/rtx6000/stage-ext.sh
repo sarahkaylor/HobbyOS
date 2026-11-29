@@ -40,7 +40,7 @@ X11_INC="$X11W/destdir/CP/X11/include"
 [ -d "$X11_INC" ] || X11_INC="$X11_STAGE/include"
 
 [ -f "$NVK_STAGE/lib/libvulkan_nouveau.so" ] || die "missing NVK build ($NVK_STAGE); run tools/mesa/nvk/build.sh"
-[ -f "$NVK_STAGE/lib/libGL.so.1" ] || die "missing Zink libGL.so.1 ($NVK_STAGE)"
+[ -f "$NVK_STAGE/lib/libGL.so.1" ] || echo "[stage-ext] note: no Zink libGL.so.1 (NVK-only build); skipping GL staging"
 [ -d "$X11_STAGE/lib" ] || die "missing X11 stage ($X11_STAGE)"
 
 mkdir -p "$DEST/CP/VK/lib/dri" "$DEST/CP/VK/share/vulkan/icd.d" \
@@ -55,10 +55,10 @@ mkdir -p "$DEST/CP/VK/bin" "$DEST/CP/VK/lib/dri" "$DEST/CP/VK/share/vulkan/icd.d
 
 # 2. Overlay our cross-built NVK + Zink libraries + ICD JSON
 cp -Lf "$NVK_STAGE/lib/libvulkan_nouveau.so" "$DEST/CP/VK/lib/"
-cp -Lf "$NVK_STAGE/lib/libGL.so.1" "$DEST/CP/VK/lib/"
-cp -Lf "$NVK_STAGE/lib/libGLX.so.0" "$DEST/CP/VK/lib/"
-cp -Lf "$NVK_STAGE"/lib/libgallium-*.so "$DEST/CP/VK/lib/"
-cp -Lf "$NVK_STAGE"/lib/dri/*.so "$DEST/CP/VK/lib/dri/"
+[ -f "$NVK_STAGE/lib/libGL.so.1" ] && cp -Lf "$NVK_STAGE/lib/libGL.so.1" "$DEST/CP/VK/lib/" || true
+[ -f "$NVK_STAGE/lib/libGLX.so.0" ] && cp -Lf "$NVK_STAGE/lib/libGLX.so.0" "$DEST/CP/VK/lib/" || true
+cp -Lf "$NVK_STAGE"/lib/libgallium-*.so "$DEST/CP/VK/lib/" 2>/dev/null || true
+cp -Lf "$NVK_STAGE"/lib/dri/*.so "$DEST/CP/VK/lib/dri/" 2>/dev/null || true
 cp -f "$NVK_STAGE/share/vulkan/icd.d/nouveau_icd.x86_64.json" "$DEST/CP/VK/share/vulkan/icd.d/"
 rm -f "$DEST/CP/VK/share/vulkan/icd.d/lvp_icd"* 2>/dev/null || true
 
@@ -81,7 +81,7 @@ if [ -f "$ROOT/src/user/cp/vkenum.c" ] && [ -f "$ROOT/src/user/cp/vkcubex.c" ] &
   say "built & staged glibc 2.31 vkenum + vkcubex"
 fi
 
-if [ -f "$ROOT/src/user/gl_probe.c" ] && [ -f "$SYS/lib/x86_64-linux-gnu/libc-2.31.so" ] && [ -d "$X11_INC" ]; then
+if [ -f "$ROOT/src/user/gl_probe.c" ] && [ -f "$SYS/lib/x86_64-linux-gnu/libc-2.31.so" ] && [ -d "$X11_INC" ] && [ -f "$NVK_STAGE/include/GL/gl.h" ]; then
   DLIB="$SYS/usr/lib/x86_64-linux-gnu"
   LDIR="$SYS/lib/x86_64-linux-gnu"
   clang --target=x86_64-linux-gnu -fuse-ld=lld \

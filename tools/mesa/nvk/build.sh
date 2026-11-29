@@ -185,6 +185,7 @@ do_clc() {
     -Dinstall-mesa-clc=true -Dinstall-precomp-compiler=true \
     -Dmesa-clc=enabled -Dprecomp-compiler=enabled \
     -Dbuild-tests=false -Dvideo-codecs= -Dvulkan-layers= \
+    -Dshared-llvm=disabled -Dcpp_rtti=false \
     > "$NVK_WORK/clc.log" 2>&1 || { tail -40 "$NVK_WORK/clc.log"; die "clc configure failed"; }
   ninja -C "$B_CLC" -j"$JOBS" >> "$NVK_WORK/clc.log" 2>&1 || { tail -40 "$NVK_WORK/clc.log"; die "clc build failed"; }
   meson install -C "$B_CLC" >> "$NVK_WORK/clc.log" 2>&1 || { tail -20 "$NVK_WORK/clc.log"; die "clc install failed"; }
@@ -256,9 +257,9 @@ EOF
     -Dcpp_rtti=false \
     -Dplatforms=x11 \
     -Dvulkan-drivers=nouveau \
-    -Dgallium-drivers=zink \
-    -Dglx=dri -Dglvnd=disabled \
-    -Dopengl=true -Dgles1=disabled -Dgles2=enabled -Degl=disabled -Dgbm=disabled \
+    -Dgallium-drivers=${NVK_GALLIUM:-zink} \
+    -Dglx=${NVK_GLX:-dri} -Dglvnd=disabled \
+    -Dopengl=${NVK_OPENGL:-true} -Dgles1=disabled -Dgles2=${NVK_GLES2:-enabled} -Degl=disabled -Dgbm=disabled \
     -Dllvm=disabled -Dmesa-clc=system \
     -Dshader-cache=enabled -Dzlib=enabled -Dzstd=disabled -Dexpat=disabled -Dxmlconfig=disabled \
     -Dvalgrind=disabled -Dlibunwind=disabled -Dlmsensors=disabled \

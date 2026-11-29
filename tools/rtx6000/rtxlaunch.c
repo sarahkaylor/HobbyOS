@@ -320,37 +320,50 @@ static void dump_tail_log(const char *path, const char *tag) {
 }
 
 static int run_rimworld(void) {
-  const char *rw = file_exists("/NFS/RimWorldLinux") ? "/NFS/RimWorldLinux"
-                 : file_exists("/NFS/RimWorldLinux.x86_64") ? "/NFS/RimWorldLinux.x86_64"
-                 : NULL;
-  if (!rw) {
-    log_line("RIMWORLD", "/NFS/RimWorldLinux not found");
+  /* This card's desktop image has no NIC: the game tree is on /EXT (ext2) when
+   * present, else the historical NFS mount at /NFS. */
+  const char *root = file_exists("/EXT/RimWorld/RimWorldLinux") ? "/EXT/RimWorld"
+                   : file_exists("/NFS/RimWorldLinux") ? "/NFS"
+                   : file_exists("/NFS/RimWorldLinux.x86_64") ? "/NFS"
+                   : NULL;
+  if (!root) {
+    log_line("RIMWORLD", "no game tree at /EXT/RimWorld or /NFS");
     return -1;
   }
+  char rw[96];
+  snprintf(rw, sizeof(rw), "%s/%s", root,
+           file_exists("/EXT/RimWorld/RimWorldLinux") || file_exists("/NFS/RimWorldLinux")
+             ? "RimWorldLinux" : "RimWorldLinux.x86_64");
   mkdir("/EXT/rwhome");
   mkdir("/EXT/rwhome/.config");
   mkdir("/EXT/rwhome/.config/unity3d");
   const int have_rwdso = file_exists("/EXT/rwdso/UnityPlayer.so");
-  const char *mono_dir = file_exists("/EXT/rwdso/libmono-native.so")
-                           ? "/EXT/rwdso"
-                           : "/NFS/RimWorldLinux_Data/MonoBleedingEdge/x86_64";
+  char mono_dir[128];
+  snprintf(mono_dir, sizeof(mono_dir), "%s/RimWorldLinux_Data/MonoBleedingEdge/x86_64", root);
+  if (file_exists("/EXT/rwdso/libmono-native.so"))
+    snprintf(mono_dir, sizeof(mono_dir), "%s", "/EXT/rwdso");
   if (!file_exists("/usr/lib/libmono-native.so") && file_exists(mono_dir))
     vfs_bind("/usr/lib", mono_dir);
-  if (file_exists("/EXT/rwmanaged"))
-    vfs_bind("/NFS/RimWorldLinux_Data/Managed", "/EXT/rwmanaged");
-  chdir("/NFS");
+  if (file_exists("/EXT/rwmanaged")) {
+    char mgd[128];
+    snprintf(mgd, sizeof(mgd), "%s/RimWorldLinux_Data/Managed", root);
+    vfs_bind(mgd, "/EXT/rwmanaged");
+  }
+  chdir(root);
 
-  char e_up[64], e_dso[80];
+  char e_up[160], e_dso[160], e_ld[256];
   snprintf(e_up, sizeof(e_up), "RW_UNITYPLAYER=%s",
-           have_rwdso ? "/EXT/rwdso/UnityPlayer.so" : "/NFS/UnityPlayer.so");
-  snprintf(e_dso, sizeof(e_dso), "RW_DSO_DIR=%s",
-           have_rwdso ? "/EXT/rwdso" : "/NFS/RimWorldLinux_Data/MonoBleedingEdge/x86_64");
+           have_rwdso ? "/EXT/rwdso/UnityPlayer.so" : (file_exists("/NFS/UnityPlayer.so") ? "/NFS/UnityPlayer.so" : "/EXT/RimWorld/UnityPlayer.so"));
+  snprintf(e_dso, sizeof(e_dso), "RW_DSO_DIR=%s", mono_dir);
+  snprintf(e_ld, sizeof(e_ld),
+           "LD_LIBRARY_PATH=/CP/X11/lib:/CP/VK/lib:/LIB64:/EXT/rwdso:%s/RimWorldLinux_Data/Plugins:%s",
+           root, root);
   /* Real CP/X11 libs MUST precede /LIB64 so Zink Kopper gets libxcb+X11-xcb
    * instead of xcompat's pipe shim, speaking directly to XHOBBY on :0.
    * Keep strictly under HO_ENV_LEN (512 B) / 24 vars. */
   char *rw_env[] = {
     "DISPLAY=:0",
-    "LD_LIBRARY_PATH=/CP/X11/lib:/CP/VK/lib:/CP/LIB64:/LIB64:/EXT/rwdso:/NFS/RimWorldLinux_Data/Plugins:/NFS",
+    e_ld,
     "VK_ICD_FILENAMES=/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json",
     "MESA_LOADER_DRIVER_OVERRIDE=zink",
     "LIBGL_DRIVERS_PATH=/CP/VK/lib/dri",
@@ -364,7 +377,7 @@ static int run_rimworld(void) {
     NULL
   };
   char *av[] = {
-    (char *)rw,
+    rw,
     "-screen-fullscreen", "1",
     "-force-glcore",
     "-logFile", "/EXT/Player.log",
