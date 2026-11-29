@@ -101,6 +101,7 @@ void *nv_gsp_rpc_push_reply(void *payload, int wait_reply, uint32_t expected_len
                             uint32_t *actual_len, int *err_out);
 void nv_gsp_rpc_done(void *payload);
 int nv_gsp_poll_msg(uint32_t fn, uint32_t timeout_ms);
+void nv_gsp_drain_events(void);
 void nv_gsp_rpc_dump_queues(void);
 int nv_gsp_seq_core_resume(void);
 
