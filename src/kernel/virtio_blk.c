@@ -1770,9 +1770,17 @@ int virtio_blk_init(void) {
     /* And the physical page really is the controller: read CAP through the
        identity map of the window's own physical address and compare with the
        register file.  Equal means "this RAM frame would have been the NVMe
-       BAR", which is what the old pool (extent 1 = 0x80000000..) handed out. */
+       BAR", which is what the old pool (extent 1 = 0x80000000..) handed out.
+       Skip when OVMF places the 64-bit NVMe BAR above 4 GiB (e.g. alongside
+       a 32 GiB ReBAR GPU where PCI MMIO lands far above DMAP), since normal
+       NVMe MMIO always uses the ioremap()'d nvme_regs pointer. */
+    static const uint64_t NVME_DMAP_ALIAS_LIMIT = 0x100000000ULL;
     uart_puts(" alias_read=");
-    uart_print_hex(*(volatile uint32_t *)phys_to_virt(win));
+    if (win < NVME_DMAP_ALIAS_LIMIT) {
+      uart_print_hex(*(volatile uint32_t *)phys_to_virt(win));
+    } else {
+      uart_puts("n/a(hi64)");
+    }
     uart_puts(" cap=");
     uart_print_hex(nvme_regs[0]);
     uart_puts(" hole_allocs=");
