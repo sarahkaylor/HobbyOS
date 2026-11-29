@@ -107,16 +107,20 @@ hb_pstats_present(int mode, int refused)
    uint64_t n_sub = __atomic_exchange_n(&hb_pstats_g.cnt[HB_PS_SUB], 0, __ATOMIC_RELAXED);
    uint64_t n_wait = __atomic_exchange_n(&hb_pstats_g.cnt[HB_PS_WAIT], 0, __ATOMIC_RELAXED);
    uint64_t n_flip = __atomic_exchange_n(&hb_pstats_g.cnt[HB_PS_FLIP], 0, __ATOMIC_RELAXED);
+   uint64_t c_q = __atomic_exchange_n(&hb_pstats_g.cyc[HB_PS_ACQ], 0, __ATOMIC_RELAXED);
+   uint64_t n_q = __atomic_exchange_n(&hb_pstats_g.cnt[HB_PS_ACQ], 0, __ATOMIC_RELAXED);
    double secs = (double)dt / 1e9;
    double fps = secs > 0.0 ? (double)frames / secs : 0.0;
    const char *path = (sc && !pi) ? "scanout" : (sc ? "mixed" : "x11");
    fprintf(stderr,
-           "[HBP] pid=%d n=%llu fps=%.1f path=%s sub=%llu/%llu wait=%llu/%llu flip=%llu/%llu scanout=%llu putimage=%llu refused=%llu\n",
+           "[HBP] pid=%d n=%llu fps=%.1f path=%s sub=%llu/%llu wait=%llu/%llu qwait=%llu/%llu flip=%llu/%llu scanout=%llu putimage=%llu refused=%llu\n",
            (int)getpid(), (unsigned long long)frames, fps, path,
            (unsigned long long)(n_sub ? c_sub / (n_sub * 1000ull) : 0ull),
            (unsigned long long)n_sub,
            (unsigned long long)(n_wait ? c_wait / (n_wait * 1000ull) : 0ull),
            (unsigned long long)n_wait,
+           (unsigned long long)(n_q ? c_q / (n_q * 1000ull) : 0ull),
+           (unsigned long long)n_q,
            (unsigned long long)(n_flip ? c_flip / (n_flip * 1000ull) : 0ull),
            (unsigned long long)n_flip,
            (unsigned long long)sc, (unsigned long long)pi, (unsigned long long)rf);

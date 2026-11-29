@@ -482,6 +482,194 @@ x11_present_to_x11_sw(struct x11_swapchain *chain, uint32_t image_index)
         """      if (assume_forward_progress && chain->special_event) {""",
         "wsi_common_x11.c guard special_event wait",
     )
+    patch_wsi_async_present(src)
+
+
+def patch_wsi_async_present(src):
+    """HB_ASYNC_PRESENT: triple-buffered asynchronous sw/scanout present.
+
+    HobbyOS runs the WSI in sw mode (BUFFER_BLIT + DRM_IOCTL_HOBBYOS_PRESENT).
+    Upstream then waits for the blit fence on the *application* thread and our
+    earlier patch also presented synchronously on it, so CPU frame N+1 never
+    overlapped GPU frame N.  For IMMEDIATE/MAILBOX swapchains with >= 3 images
+    we hand the image to Mesa's existing x11_manage_present_queue thread, which
+    waits for the fence, scans out, signals present-wait and returns the image
+    to the acquire queue.  FIFO stays synchronous (gl_probe exact checks).
+    """
+    ws = os.path.join(src, "src/vulkan/wsi")
+    x11p = os.path.join(ws, "wsi_common_x11.c")
+    replace_once(
+        os.path.join(ws, "wsi_common_private.h"),
+        """   VkSemaphore present_id_timeline;
+   bool present_wait_enabled;
+""",
+        """   VkSemaphore present_id_timeline;
+   bool present_wait_enabled;
+   /* HB_ASYNC_PRESENT: sw present runs on the x11 queue-manager thread */
+   bool hb_async_present;
+""",
+        "wsi_common_private.h hb_async_present",
+    )
+    replace_once(
+        os.path.join(ws, "wsi_common.c"),
+        """      if (wsi->sw) {
+         const uint64_t hb_tw = hb_tsc();""",
+        """      if (wsi->sw && !swapchain->hb_async_present) {
+         const uint64_t hb_tw = hb_tsc();""",
+        "wsi_common.c skip app-thread fence wait for async present",
+    )
+    replace_once(
+        x11p,
+        """   if (chain->base.wsi->sw && !chain->has_mit_shm &&
+       (hb_getenv("HB_WSI_SYNC_PRESENT") != NULL ||""",
+        """   if (chain->base.wsi->sw && !chain->has_mit_shm && !chain->base.hb_async_present &&
+       (hb_getenv("HB_WSI_SYNC_PRESENT") != NULL ||""",
+        "wsi_common_x11.c queue_present async bypass",
+    )
+    replace_once(
+        x11p,
+        """      if (result < 0)
+         break;
+
+      VkPresentModeKHR present_mode = chain->images[image_index].present_mode;""",
+        """      if (result < 0)
+         break;
+
+      if (chain->base.hb_async_present) {
+         /* HB_ASYNC_PRESENT: wait for the blit off the app thread, scan out,
+          * signal present-wait and hand the image back to the acquire queue. */
+         const uint64_t hb_tq = hb_tsc();
+         result = chain->base.wsi->WaitForFences(chain->base.device, 1,
+                                                 &chain->base.fences[image_index],
+                                                 true, UINT64_MAX);
+         hb_pstats_add(HB_PS_ACQ, hb_tsc() - hb_tq);
+         if (result != VK_SUCCESS) {
+            result = VK_ERROR_OUT_OF_DATE_KHR;
+            break;
+         }
+         mtx_lock(&chain->thread_state_lock);
+         if (chain->status < 0) {
+            result = chain->status;
+            mtx_unlock(&chain->thread_state_lock);
+            break;
+         }
+         result = x11_present_to_x11_sw(chain, image_index);
+         if (result < 0)
+            x11_swapchain_notify_error(chain, result);
+         result = x11_swapchain_result(chain, result);
+         mtx_unlock(&chain->thread_state_lock);
+         if (result < 0)
+            break;
+         continue;
+      }
+
+      VkPresentModeKHR present_mode = chain->images[image_index].present_mode;""",
+        "wsi_common_x11.c async present in queue manager",
+    )
+    replace_once(
+        x11p,
+        """   chain->has_reliable_msc = !wsi_conn->is_xwayland;
+""",
+        """   chain->has_reliable_msc = !wsi_conn->is_xwayland;
+   {
+      /* HB_ASYNC_PRESENT: HobbyOS sw/scanout swapchains (>= 3 images,
+       * IMMEDIATE/MAILBOX) present from the queue-manager thread.
+       * HB_WSI_ASYNC_PRESENT=0/1 overrides, HB_WSI_SYNC_PRESENT forces sync. */
+      const char *hb_ae = hb_getenv("HB_WSI_ASYNC_PRESENT");
+      const bool hb_on = hb_ae ? (hb_ae[0] != '0')
+                               : (access("/sys/class/drm", F_OK) != 0);
+      chain->base.hb_async_present =
+         hb_on && wsi_device->sw && !chain->has_mit_shm &&
+         !chain->base.image_info.explicit_sync &&
+         chain->base.image_count >= 3 &&
+         (present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR ||
+          present_mode == VK_PRESENT_MODE_MAILBOX_KHR) &&
+         hb_getenv("HB_WSI_SYNC_PRESENT") == NULL;
+      if (chain->base.hb_async_present)
+         fprintf(stderr, "[HBNVK] async present: images=%u mode=%d\\n",
+                 chain->base.image_count, (int)present_mode);
+   }
+""",
+        "wsi_common_x11.c async present enable",
+    )
+
+
+HB_LARGE_PAGE_HELPER = """
+/* HB_LARGE_PAGE_ALIGN: align VRAM BOs and GPU VAs to 2 MiB / 64 KiB so the
+ * kernel can map them with large PTEs (default on when /sys/class/drm is
+ * absent, i.e. HobbyOS; HB_NVK_LARGE_PAGES=0/1 overrides). */
+#include <stdlib.h>
+#include <unistd.h>
+static inline bool
+hb_nvk_large_pages(void)
+{
+   static int cached = -1;
+   int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+   if (v < 0) {
+      const char *e = getenv("HB_NVK_LARGE_PAGES");
+      if (e && *e)
+         v = (e[0] != '0');
+      else
+         v = (access("/sys/class/drm", F_OK) != 0);
+      __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+   }
+   return v != 0;
+}
+
+/* BO alignment: 2 MiB for >= 8 MiB or 2 MiB multiples, else 64 KiB. */
+static inline uint64_t
+hb_nvk_bo_large_align(uint64_t size_B)
+{
+   if (size_B >= (8ull << 20) ||
+       (size_B >= (2ull << 20) && (size_B & ((2ull << 20) - 1)) == 0))
+      return 2ull << 20;
+   if (size_B >= (64ull << 10))
+      return 64ull << 10;
+   return 0;
+}
+
+/* VA alignment costs nothing but address space. */
+static inline uint64_t
+hb_nvk_va_large_align(uint64_t size_B)
+{
+   if (size_B >= (2ull << 20))
+      return 2ull << 20;
+   if (size_B >= (64ull << 10))
+      return 64ull << 10;
+   return 0;
+}
+"""
+
+
+def patch_nvk_large_pages(src):
+    d = os.path.join(src, "src/nouveau/vulkan/nvkmd/nouveau")
+    memp = os.path.join(d, "nvkmd_nouveau_mem.c")
+    vap = os.path.join(d, "nvkmd_nouveau_va.c")
+    for p in (memp, vap):
+        replace_once(p, '#include "vk_log.h"\n',
+                     '#include "vk_log.h"\n' + HB_LARGE_PAGE_HELPER,
+                     f"{os.path.basename(p)} large-page helper")
+    replace_once(
+        memp,
+        """   align_B = MAX2(align_B, dev->base.pdev->bind_align_B);
+   size_B = align64(size_B, align_B);""",
+        """   align_B = MAX2(align_B, dev->base.pdev->bind_align_B);
+   if ((domains & NOUVEAU_WS_BO_VRAM) && hb_nvk_large_pages())
+      align_B = MAX2(align_B, hb_nvk_bo_large_align(size_B));
+   size_B = align64(size_B, align_B);""",
+        "nvkmd_nouveau_mem.c 2M/64K VRAM BO alignment",
+    )
+    replace_once(
+        vap,
+        """   result = alloc_heap_addr(dev, log_obj, flags, size_B, align_B,
+                            fixed_addr, &va->base.addr);""",
+        """   uint64_t hb_addr_align_B = align_B;
+   if (!(flags & NVKMD_VA_ALLOC_FIXED) && hb_nvk_large_pages())
+      hb_addr_align_B = MAX2(hb_addr_align_B, hb_nvk_va_large_align(size_B));
+   result = alloc_heap_addr(dev, log_obj, flags, size_B, hb_addr_align_B,
+                            fixed_addr, &va->base.addr);""",
+        "nvkmd_nouveau_va.c 2M/64K VA alignment",
+    )
 
 
 def patch_nvk_wsi(src):
@@ -1554,6 +1742,7 @@ def main():
     patch_zink_kopper(src)
     patch_wsi(src)
     patch_nvk_wsi(src)
+    patch_nvk_large_pages(src)
     patch_vk_log(src)
     patch_glx_client_only(src)
     patch_libdrm_if_present(src)
