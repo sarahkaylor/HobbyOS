@@ -776,6 +776,10 @@ static int cot_cfg(int *bad_hash_mode) {
 /*  the probe                                                               */
 /* ------------------------------------------------------------------------ */
 
+/* Defined with the RM rung below: /RM.CFG is staged only if it exists and has
+ * bytes (fat16_open would create it). */
+static int rm_cfg_staged(void);
+
 /* The layout has to be the vendor's, byte for byte: the payload is memset to
  * zero and then poked through these offsets, so a drift in either number is a
  * COT the FSP would read as garbage. */
@@ -818,14 +822,24 @@ int nv_fsp_cot_probe(struct nv_dev *d) {
     return 0;
   }
 
-  /* /RM.CFG turns this boot into the GSP-RM rung: the same COT transport, one
-   * message, with the boot params page populated (WPR meta + GSP-RM image +
-   * libos/RMARGS + the publish block's address).  One boot, one COT. */
+  /* Which launch rung this chipset has.  A row with no booter role has no SEC2
+   * stage to run: on that part the FMC is the launcher (the FSP authenticates
+   * the FMC and the FMC loads the RM into WPR2), so the RM rung IS the boot
+   * path rather than an experiment.  /RM.CFG still selects it on a chipset
+   * that does have a booter (the AD102 bisects), and the row says which of the
+   * two reasons chose it. */
   {
-    struct file rf;
-    if (fat16_open("RM.CFG", &rf) == 0) {
-      fat16_close(&rf);
-      return nv_fsp_rm_boot(d);
+    int cfg = rm_cfg_staged();
+    if (cfg || !row->booter[0]) {
+      p("rung=gsp-rm launcher=fmc chosen-by=");
+      p(cfg ? "/RM.CFG" : "row(no booter role)");
+      p(" chip=");
+      uart_puts(row->chip);
+      p(" fmc=");
+      uart_puts(row->fmc);
+      p(" -- this part has no booter_load, so the host has no SEC2 write to "
+        "make; the FMC is started by the FSP under an authenticated COT\n");
+      return nv_fsp_rm_boot_by_row(d);
     }
   }
 
@@ -1425,12 +1439,28 @@ out:
  *                  0x230000, pmuReservedSize 0x1920000 at +0xF4, COT
  *                  frtsVidmem 0x1C00000 / 1 MiB, args-page target 2
  */
+/* Is /RM.CFG present AND non-empty?
+ *
+ * fat16_open() CREATES the file when it is absent, so "open succeeded" is not
+ * "the operator staged a mode" -- measured this boot: the probe's old
+ * `fat16_open("RM.CFG") == 0` gate fired on an image with no RM.CFG, created an
+ * empty one, read mode 1 out of it, and the row said chosen-by=/RM.CFG.  The
+ * question here is the file's EXISTENCE and its size, so it is resolved, not
+ * opened. */
+static int rm_cfg_staged(void) {
+  struct fat16_dir_entry e;
+  uint32_t sec = 0, off = 0;
+  if (fat16_resolve_path("RM.CFG", &e, &sec, &off) != 0 || sec == 0) return 0;
+  return e.file_size > 0;
+}
+
 static int rm_cfg(int *mode) {
   struct file f;
   char buf[32];
   int n, m = 0, seen = 0;
   if (!mode) return 0;
   *mode = 1;
+  if (!rm_cfg_staged()) return 0;
   if (fat16_open("RM.CFG", &f) != 0) return 0;
   n = fat16_read(&f, buf, sizeof buf - 1);
   fat16_close(&f);
@@ -1890,6 +1920,10 @@ static void rm_log_zeroed_row(void) {
                           : "ACCEPTED -- decoder is wrong\n");
 }
 
+/* Set by nv_fsp_rm_boot_by_row(): this run is the chipset's boot path, not a
+ * /RM.CFG experiment, so the mode comes from the row (see the mode table). */
+static int s_row_launch;
+
 int nv_fsp_rm_boot(struct nv_dev *d) {
   const uint32_t base = d ? d->pfsp_base : 0;
   struct nv_dma_map m_image, m_frts, m_args, m_cot, m_bootimg, m_sig, m_wprm,
@@ -1922,7 +1956,19 @@ int nv_fsp_rm_boot(struct nv_dev *d) {
 
   if (!d) return -EINVAL;
   if (!base) return -ENODEV;
-  if (!rm_cfg(&mode)) return -ENOENT;
+  /* /RM.CFG picks one experiment mode.  Without it a row-selected launch (a
+   * chipset with no booter role -- the FMC is its launcher) uses mode 70: the
+   * row's own boot chain, which is its loader as the boot image with the
+   * 570.144 geometry mode 12 measured (0xB200/0xA00), plus the FRTS pair every
+   * normal vendor boot sends (64 MiB offset / 1 MiB size).  Both halves are
+   * measured constants, not guesses; the row says which mode ran. */
+  {
+    int have_cfg = rm_cfg(&mode);
+    if (!have_cfg) {
+      if (!s_row_launch) return -ENOENT;
+      mode = 70;
+    }
+  }
   /* The chipset's own set, from the same row nv_gsp.c's stage 2 uses.  This
    * path used to open GSPRM.BIN/GSPRM.SIG/FMC.BIN regardless of the card: with
    * both sets staged, "GSPRM.BIN" is the 4090's container, so a 5090 boot would
@@ -1934,8 +1980,16 @@ int nv_fsp_rm_boot(struct nv_dev *d) {
     p(" -- no COT sent\nverdict=no-fw-row\n");
     return 0;
   }
-  if (mode == 12 || mode == 55) {
-    bl_name = "BLB.BIN";
+  if (mode == 12 || mode == 55 || mode == 70) {
+    /* Mode 70 is the row-selected launch: the chipset's OWN bootloader file,
+     * handed over as the IMAGE the metadata block describes, not as the nvfw
+     * container it is stored in.  (A container handed over whole puts 0x6C
+     * bytes of header in front of the image, so every offset the descriptor
+     * names is off by that much and the FMC's descriptor check refuses with
+     * MAILBOX0=0x1C -- measured four5090b.)  The geometry is the one mode 12
+     * measured for this exact build: manifest@0/0xA00, monitorData@0xA00,
+     * monitorCode@0xB200/0x25800.  Modes 12/55 use the harness copy BLB.BIN. */
+    bl_name = (mode == 70) ? row->loader : "BLB.BIN";
     bl_want = RM_BLB_BYTES;
     bl_code = RM_BLB_CODE_OFF;
     bl_data = RM_BLB_DATA_OFF;
@@ -2042,6 +2096,20 @@ int nv_fsp_rm_boot(struct nv_dev *d) {
     nv_fw_release(&fmc);
     return 0;
   }
+  /* The container's own section list, not the file name: an FMC is an ELF32
+   * whose sections ARE the COT's four auth fields, and the sizes are what the
+   * FSP checks (48/96/97 on GB202 -- the 384-byte set is AD102's).  There is
+   * no .fwversion section in an FMC container, so the version it carries is
+   * the role's file name; the RM's .fwversion is printed by the firmware rows.
+   * Both are quoted here so the log says which object was launched. */
+  p("fmc ");
+  pki("bytes", (int)fmc.size);
+  p(" sections=image,hash,signature,publickey");
+  pki(" image", (int)sec.image_len);
+  pki(" hash", (int)sec.hash_len);
+  pki(" signature", (int)sec.sig_len);
+  pki(" publickey", (int)sec.key_len);
+  pe();
   pki("fmc image bytes", (int)sec.image_len);
   pkv(" fmc img_d0", ld32(sec.image, 0));
   pkv(" img_d1", ld32(sec.image, 4));
@@ -2095,7 +2163,40 @@ int nv_fsp_rm_boot(struct nv_dev *d) {
     pki("sig bytes", (int)sig.size);
     pe();
   }
-  if (nv_fw_load_blob(bl_name, &bootimg) != 0 || bootimg.size != bl_want) {
+  if (nv_fw_load_blob(bl_name, &bootimg) != 0) {
+    p("load ");
+    uart_puts(bl_name);
+    p(" failed -- no COT sent\nverdict=no-bootimg-file\n");
+    if (mode != 3 && mode != 6) { nv_fw_release(&gsprm); nv_fw_release(&sig); }
+    nv_fw_release(&fmc);
+    return 0;
+  }
+  if (mode == 70) {
+    /* The row's loader is an nvfw container; the metadata block wants the IMAGE
+     * inside it, with the descriptor's offsets relative to that image.  This is
+     * the ADA path's rule (bl_hdr->data_offset/data_size) applied to the same
+     * file: one container, one data region, no second address.  Handing the
+     * container over whole is what produced MAILBOX0=0x1C in four5090b. */
+    struct nv_fw_container c;
+    if (bootimg.size != RM_BLB_BYTES ||
+        nv_fw_container_parse(bootimg.buf, bootimg.size, &c) != 0) {
+      p("loader is not the 570.144 nvfw container -- no COT sent\n"
+        "verdict=no-bootimg-container\n");
+      if (mode != 3 && mode != 6) { nv_fw_release(&gsprm); nv_fw_release(&sig); }
+      nv_fw_release(&fmc);
+      nv_fw_release(&bootimg);
+      return 0;
+    }
+    p("bootimg container data_off=");
+    uart_print_hex(c.data_off);
+    p(" data_size=");
+    uart_print_hex(c.data_size);
+    p(" -> image only (offsets are relative to it)\n");
+    nv_fw_slide_down(bootimg.buf, bootimg.size, c.data_off, c.data_size);
+    bootimg.size = c.data_size;
+    bl_want = c.data_size;
+  }
+  if (bootimg.size != bl_want) {
     p("load ");
     uart_puts(bl_name);
     p(" failed (wrong size for this mode) -- no COT sent\n"
@@ -2561,7 +2662,8 @@ int nv_fsp_rm_boot(struct nv_dev *d) {
                        mode == 50 || mode == 51 || mode == 52 ||
                        mode == 53 || mode == 54 || mode == 55 ||
                        mode == 56 || mode == 57 || mode == 58 || mode == 59 ||
-                       mode == 63 || mode == 64 || mode == 65 || mode == 66) ? 0x4000000ULL : 0;
+                       mode == 63 || mode == 64 || mode == 65 || mode == 66 ||
+                       mode == 70) ? 0x4000000ULL : 0;
       if (mode == 36 || mode == 37 || mode == 38) fvid = 0x0B000000ULL;   /* 176 MiB: inside the zero gap */
       /* Mode 67: the vendor's own pair.  0x1C00000 is what its arithmetic
        * produces with the pmuReservedSize this same boot puts in the
@@ -2579,7 +2681,7 @@ int nv_fsp_rm_boot(struct nv_dev *d) {
                                     mode == 53 || mode == 54 || mode == 55 ||
                                     mode == 56 || mode == 57 || mode == 58 || mode == 59 ||
                                     mode == 63 || mode == 64 || mode == 65 ||
-                                    mode == 66 || mode == 67) ? 0x100000u : 0);
+                                    mode == 66 || mode == 67 || mode == 70) ? 0x100000u : 0);
     for (uint32_t i = 0; i < NV_COT_HASH_BYTES; i++)
       c[NV_COT_OFF_HASH + i] = sec.hash[i];
     for (uint32_t i = 0; i < NV_COT_PKEY_BYTES; i++)
@@ -3440,6 +3542,16 @@ out_files:
   return 0;
 }
 
+/* The row-selected launch: same rung, mode from the chipset.  A chipset whose
+ * role row has no booter has the FMC as its launcher, so this is its boot path
+ * -- there is no second, "experimental" variant of the same COT to run. */
+int nv_fsp_rm_boot_by_row(struct nv_dev *d) {
+  s_row_launch = 1;
+  int rc = nv_fsp_rm_boot(d);
+  s_row_launch = 0;
+  return rc;
+}
+
 #else /* the COT probe is x86-64 hardware code; other arches need the symbol */
 
 #include "errno.h"
@@ -3447,6 +3559,11 @@ out_files:
 struct nv_dev;
 
 int nv_fsp_cot_probe(struct nv_dev *d) {
+  (void)d;
+  return -ENODEV;
+}
+
+int nv_fsp_rm_boot_by_row(struct nv_dev *d) {
   (void)d;
   return -ENODEV;
 }

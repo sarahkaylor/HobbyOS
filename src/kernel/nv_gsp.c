@@ -43,6 +43,12 @@
  *                                                 link waits for RM's header,
  *                                                 and the send/doorbell with it
  *    9 GSP_INIT_DONE over RPC                     not started
+ *
+ *  GB202 (0x1B2) has none of stages 5-7: there is no booter_load for the part
+ *  and no SEC2 window to run it on.  Its launcher is the FSP/FMC, reached
+ *  through one authenticated COT (nv_fsp_cot.c / nv_fsp_rm_boot), and that
+ *  rung owns stages 4-9 there.  The firmware rows select it from the chipset's
+ *  nv_fw_rows[] entry, never from a file name.
  * ========================================================================== */
 
 #ifdef __x86_64__
@@ -6202,8 +6208,22 @@ int nv_gsp_firmware_check(struct nv_dev *d) {
     d->radix3 = tree;
   }
 
-  /* ---- stage 5: start the booter on SEC2 --------------------------------
-   * Everything above this line is memory work.  This is the first stage that
+  /* ---- stage 5: the launch stage ----------------------------------------
+   * AD102's launcher is booter_load on SEC2, and that is what the code below
+   * starts.  A chipset whose row has no booter role has no such object: on
+   * GB202 the FSP authenticates the FMC and the FMC loads this same radix3
+   * image, so the launch is the COT rung ([NV-FSPRM] rows, sent by
+   * nv_fsp_rm_boot() earlier in this boot) and there is no SEC2 write to make.
+   * Say which stage is the launch here instead of printing a skipped AD102
+   * stage as if the card had failed it. */
+  if (!row->booter[0]) {
+    uart_puts("[NV-GSP] stage5 launch=fmc chip=");
+    uart_puts(row->chip);
+    uart_puts(" (row has no booter role: no booter_load exists for this part, "
+              "so the SEC2 stage is not attempted; the FMC is the launcher and "
+              "the [NV-FSPRM] rows quote the container that was sent)\n");
+  }
+  /* Everything above this line is memory work.  This is the first stage that
    * writes to the card, and it is the one the metadata block was built for.
    * The trees, the image and the block all stay resident until it returns. */
   /* 2026-11-29: read-only decoupler census.  Every boot since the vendor guest

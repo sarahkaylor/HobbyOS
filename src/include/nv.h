@@ -290,6 +290,11 @@ int nv_fsp_channel_probe(struct nv_dev *d);
  * harness; see docs/gb202-rm-objects.md. */
 int nv_fsp_cot_probe(struct nv_dev *d);
 
+/* The row-selected launch: same rung, mode from the chipset instead of from
+ * /RM.CFG.  This is what a chipset with no booter role (GB202) calls -- the FMC
+ * is its launcher, so the rung is the boot path rather than an experiment. */
+int nv_fsp_rm_boot_by_row(struct nv_dev *d);
+
 /* Pure pieces of that probe (unit tier): the write-sentinel verdict, the EMEM
  * autoincrement decode, and the caps-query packet's three dwords. */
 int nv_fsp_wr_verdict(uint32_t orig, uint32_t sent, uint32_t rb);
