@@ -59,6 +59,7 @@ static struct nv_gart_bo g_sem_bo;
 static volatile uint64_t *g_sem_virt = 0;
 static uint64_t g_sem_bitmap[SEM_BITMAP_WORDS];
 static uint32_t g_sem_refs[NV_SYNC_SEM_SLOTS];
+static uint64_t g_sem_seq[NV_SYNC_SEM_SLOTS];
 static spinlock_t g_sem_lock;
 static spinlock_t g_obj_lock;
 static uint32_t g_sync_initialized = 0;
@@ -217,6 +218,7 @@ int nv_sync_init(void) {
 
   sync_zero(g_sem_bitmap, sizeof(g_sem_bitmap));
   sync_zero(g_sem_refs, sizeof(g_sem_refs));
+  sync_zero(g_sem_seq, sizeof(g_sem_seq));
 #ifdef NV_HOST_TEST
   sync_zero(host_sem_pool, sizeof(host_sem_pool));
   g_sem_virt = host_sem_pool;
@@ -254,7 +256,8 @@ int nv_sync_map_into_vmm(struct nv_vmm *vmm) {
 
 static void sync_gc_all_locked(void);
 
-int nv_sync_alloc_sem_slot(uint64_t *gpu_va_out, uint32_t *slot_out) {
+static int sem_slot_alloc_internal(uint64_t *gpu_va_out, uint32_t *slot_out,
+                                   uint64_t *target_out, int monotonic) {
   if (!g_sync_initialized) {
     int r = nv_sync_init();
     if (r != 0) return r;
@@ -268,10 +271,21 @@ int nv_sync_alloc_sem_slot(uint64_t *gpu_va_out, uint32_t *slot_out) {
         uint32_t slot = w * 64u + bit;
         g_sem_bitmap[w] |= (1ULL << bit);
         g_sem_refs[slot] = 1U;
-        spinlock_release_irqrestore(&g_sem_lock, fl);
-        __atomic_store_n(&g_sem_virt[slot], 0ULL, __ATOMIC_RELEASE);
+        uint64_t target = 1ULL;
+        if (monotonic) {
+          uint64_t cur = __atomic_load_n(&g_sem_virt[slot], __ATOMIC_ACQUIRE);
+          uint64_t base = (g_sem_seq[slot] > cur) ? g_sem_seq[slot] : cur;
+          target = base + 1ULL;
+          g_sem_seq[slot] = target;
+          spinlock_release_irqrestore(&g_sem_lock, fl);
+        } else {
+          g_sem_seq[slot] = 0ULL;
+          spinlock_release_irqrestore(&g_sem_lock, fl);
+          __atomic_store_n(&g_sem_virt[slot], 0ULL, __ATOMIC_RELEASE);
+        }
         if (gpu_va_out) *gpu_va_out = NV_SYNC_SEM_GPU_VA + (uint64_t)slot * 8ULL;
         if (slot_out) *slot_out = slot;
+        if (target_out) *target_out = target;
         return 0;
       }
     }
@@ -290,6 +304,15 @@ int nv_sync_alloc_sem_slot(uint64_t *gpu_va_out, uint32_t *slot_out) {
   }
 #endif
   return -ENOSPC;
+}
+
+int nv_sync_alloc_sem_slot(uint64_t *gpu_va_out, uint32_t *slot_out) {
+  return sem_slot_alloc_internal(gpu_va_out, slot_out, 0, 0);
+}
+
+int nv_sync_alloc_sem_seq(uint64_t *gpu_va_out, uint32_t *slot_out,
+                          uint64_t *target_out) {
+  return sem_slot_alloc_internal(gpu_va_out, slot_out, target_out, 1);
 }
 
 static void sem_slot_ref(uint32_t slot) {

@@ -193,6 +193,8 @@ void nv_chan_dump_active_debug(void);
 int      nv_sync_init(void);
 int      nv_sync_map_into_vmm(struct nv_vmm *vmm);
 int      nv_sync_alloc_sem_slot(uint64_t *gpu_va_out, uint32_t *slot_out);
+int      nv_sync_alloc_sem_seq(uint64_t *gpu_va_out, uint32_t *slot_out,
+                               uint64_t *target_out);
 void     nv_sync_free_sem_slot(uint32_t slot);
 uint64_t nv_sync_read_sem(uint32_t slot);
 void     nv_sync_write_sem(uint32_t slot, uint64_t val);
