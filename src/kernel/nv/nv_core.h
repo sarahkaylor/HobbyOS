@@ -172,6 +172,8 @@ struct nv_channel {
   uint32_t last_pb_bytes;
 };
 
+#define NV_CHAN_MAX_HW_WAITS 16U
+
 int  nv_chan_init_subsystem(void);
 int  nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint, struct nv_channel **out);
 void nv_chan_destroy(struct nv_channel *ch);
@@ -183,6 +185,12 @@ int  nv_chan_submit(struct nv_channel *ch, const uint64_t *push_vas,
                     uint64_t wait_sem_va, uint64_t wait_sem_val,
                     uint64_t sig_sem_va, uint64_t sig_sem_val,
                     int trigger_msi, uint64_t *seqno_out);
+int  nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
+                          const uint32_t *push_lens, uint32_t push_count,
+                          const uint64_t *wait_sem_vas,
+                          const uint64_t *wait_sem_vals, uint32_t wait_count,
+                          uint64_t sig_sem_va, uint64_t sig_sem_val,
+                          int trigger_msi, uint64_t *seqno_out);
 int  nv_chan_selftest_ce(void);
 void nv_chan_dump_active_debug(void);
 

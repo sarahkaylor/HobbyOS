@@ -1297,7 +1297,8 @@ static void chan_doorbell_kick(struct chan_slot *cs) {
   __asm__ volatile("sfence" ::: "memory");
   userd[NV_USERD_GP_PUT >> 2] = ch->gpfifo_put;
   __asm__ volatile("sfence" ::: "memory");
-  (void)userd[0]; /* flush BAR2 posted write if userd is in VRAM */
+  if (!cs->userd_sys_bo.contig_phys)
+    (void)userd[0]; /* flush BAR2 posted write if userd is in VRAM */
   nv_wr32(NV_USERMODE_NOTIFY_CHANNEL_PENDING, ch->doorbell_token);
 }
 
@@ -1315,27 +1316,36 @@ static uint64_t kpush_emit_words(struct chan_slot *cs, const uint32_t *words,
   return ch->kpush_gpu_va + (uint64_t)start * 4ULL;
 }
 
-int nv_chan_submit(struct nv_channel *ch, const uint64_t *push_vas,
-                   const uint32_t *push_lens, uint32_t push_count,
-                   uint64_t wait_sem_va, uint64_t wait_sem_val,
-                   uint64_t sig_sem_va, uint64_t sig_sem_val,
-                   int trigger_msi, uint64_t *seqno_out) {
-  if (!ch || !ch->used) return -EINVAL;
+int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
+                         const uint32_t *push_lens, uint32_t push_count,
+                         const uint64_t *wait_sem_vas,
+                         const uint64_t *wait_sem_vals, uint32_t wait_count,
+                         uint64_t sig_sem_va, uint64_t sig_sem_val,
+                         int trigger_msi, uint64_t *seqno_out) {
+  if (!ch || !ch->used || wait_count > NV_CHAN_MAX_HW_WAITS) return -EINVAL;
   struct chan_slot *cs = (struct chan_slot *)ch;
 
   uint64_t fl = spinlock_acquire_irqsave(&g_chan_lock);
 
-  /* 1. Optional 64-bit hardware semaphore acquire before user pushbufs. */
-  if (wait_sem_va != 0) {
-    uint32_t w[6];
-    w[0] = push_hdr_inc(NV_SUBCH_HOST, NVC36F_SEM_ADDR_LO, 5);
-    w[1] = (uint32_t)(wait_sem_va & 0xFFFFFFFFULL);
-    w[2] = (uint32_t)(wait_sem_va >> 32);
-    w[3] = (uint32_t)(wait_sem_val & 0xFFFFFFFFULL);
-    w[4] = (uint32_t)(wait_sem_val >> 32);
-    w[5] = NVC36F_SEM_OP_ACQ_STRICT_GEQ | NVC36F_SEM_PAYLOAD_64BIT;
-    uint64_t pb = kpush_emit_words(cs, w, 6);
-    gpfifo_append(cs, pb, 24);
+  /* 1. Optional batched 64-bit hardware semaphore acquires before pushbufs. */
+  if (wait_count > 0 && wait_sem_vas && wait_sem_vals) {
+    uint32_t w[NV_CHAN_MAX_HW_WAITS * 6U];
+    uint32_t nw = 0;
+    for (uint32_t i = 0; i < wait_count; i++) {
+      uint64_t va = wait_sem_vas[i];
+      if (!va) continue;
+      uint64_t val = wait_sem_vals[i];
+      w[nw++] = push_hdr_inc(NV_SUBCH_HOST, NVC36F_SEM_ADDR_LO, 5);
+      w[nw++] = (uint32_t)(va & 0xFFFFFFFFULL);
+      w[nw++] = (uint32_t)(va >> 32);
+      w[nw++] = (uint32_t)(val & 0xFFFFFFFFULL);
+      w[nw++] = (uint32_t)(val >> 32);
+      w[nw++] = NVC36F_SEM_OP_ACQ_STRICT_GEQ | NVC36F_SEM_PAYLOAD_64BIT;
+    }
+    if (nw > 0) {
+      uint64_t pb = kpush_emit_words(cs, w, nw);
+      gpfifo_append(cs, pb, nw * 4U);
+    }
   }
 
   /* 2. User command pushbuffers. */
@@ -1374,6 +1384,17 @@ int nv_chan_submit(struct nv_channel *ch, const uint64_t *push_vas,
 
   if (seqno_out) *seqno_out = seq;
   return 0;
+}
+
+int nv_chan_submit(struct nv_channel *ch, const uint64_t *push_vas,
+                   const uint32_t *push_lens, uint32_t push_count,
+                   uint64_t wait_sem_va, uint64_t wait_sem_val,
+                   uint64_t sig_sem_va, uint64_t sig_sem_val,
+                   int trigger_msi, uint64_t *seqno_out) {
+  return nv_chan_submit_multi(ch, push_vas, push_lens, push_count,
+                              &wait_sem_va, &wait_sem_val,
+                              wait_sem_va != 0 ? 1U : 0U,
+                              sig_sem_va, sig_sem_val, trigger_msi, seqno_out);
 }
 
 /* ---- M3 Kernel Self-Test: Copy Engine Sysmem -> VRAM -> Sysmem + MSI ---- */

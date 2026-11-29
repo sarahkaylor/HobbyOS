@@ -360,6 +360,23 @@ static void process_fdt_alloc(void) {
 }
 #endif
 
+static volatile int g_live_proc_count = 0;
+
+static inline void proc_set_free_locked(struct process *q) {
+  if (q->state != PROC_STATE_FREE && !q->is_thread) {
+    if (__atomic_sub_fetch(&g_live_proc_count, 1, __ATOMIC_RELAXED) < 0)
+      __atomic_store_n(&g_live_proc_count, 0, __ATOMIC_RELAXED);
+  }
+  q->state = PROC_STATE_FREE;
+}
+
+static inline void proc_alloc_leader_locked(struct process *q) {
+  if (q->state == PROC_STATE_FREE)
+    __atomic_add_fetch(&g_live_proc_count, 1, __ATOMIC_RELAXED);
+  q->is_thread = 0;
+  q->state = PROC_STATE_ALLOCATED;
+}
+
 // ---------------------------------------------------------------------------
 // Process Init
 // ---------------------------------------------------------------------------
@@ -369,6 +386,7 @@ static void process_fdt_alloc(void) {
  */
 void process_init(void) {
   spinlock_init(&proc_lock);
+  __atomic_store_n(&g_live_proc_count, 0, __ATOMIC_RELAXED);
 /* IRQ class: the timer tick takes it from the scheduler (see lock.h).  This
    is exactly the lock that must stay an irqsave spinlock. */
   lock_register(&proc_lock, "proc_lock", LOCK_RANK_PROC, LOCK_CLASS_IRQ);
@@ -730,7 +748,7 @@ static int proc_reap_parked_locked(void) {
           par->state != PROC_STATE_EXITED)
         continue; /* live parent: keep its zombie for waitpid() */
       proc_release_mem_locked(q);
-      q->state = PROC_STATE_FREE;
+      proc_set_free_locked(q);
       q->exit_status = 0;
       n++;
     } else if (q->state == PROC_STATE_THREAD_DONE) {
@@ -741,7 +759,7 @@ static int proc_reap_parked_locked(void) {
         continue;
       if (!q->is_thread && (q->phys_block_idx >= 0 || q->as))
         proc_release_mem_locked(q);
-      q->state = PROC_STATE_FREE;
+      proc_set_free_locked(q);
       n++;
     } else if (q->state == PROC_STATE_FREE && !q->is_thread &&
                (q->as || q->phys_block_idx >= 0)) {
@@ -1121,7 +1139,7 @@ static void reap_deliver_locked(struct process *grp) {
     }
     proc_mark_ready(parent);
     /* Deliver the reap: the anchor's PCB slot is now reusable. */
-    grp->state = PROC_STATE_FREE;
+    proc_set_free_locked(grp);
     grp->exit_status = 0;
   }
   /* D5.4/D8.3: SIGCHLD pending on the parent group so both routes (GLib
@@ -1198,7 +1216,7 @@ static void group_teardown(struct process *grp, uint64_t code) {
     struct process *ch = &proc_table[i];
     if (!ch->is_thread && ch->parent_pid == grp->pid &&
         ch->state == PROC_STATE_EXITED) {
-      ch->state = PROC_STATE_FREE;
+      proc_set_free_locked(ch);
       ch->exit_status = 0;
     }
   }
@@ -1260,7 +1278,7 @@ static int thread_alloc_slot_locked(void) {
       /* Defensive: a leader tombstone must not leak its block/AS. */
       proc_release_mem_locked(q);
     }
-    q->state = PROC_STATE_FREE;
+    proc_set_free_locked(q);
     pid_cursor = i;
     return i;
   }
@@ -1310,10 +1328,10 @@ static int phys_block_alloc_locked(void) {
          exactly like the v1 phys_blocks_used[] path did. */
       int idx2 = q->phys_block_idx;
       q->phys_block_idx = -1;
-      q->state = PROC_STATE_FREE;
+      proc_set_free_locked(q);
       return idx2;
     }
-    q->state = PROC_STATE_FREE;
+    proc_set_free_locked(q);
   }
   return -1;
 }
@@ -1414,7 +1432,7 @@ static int process_create_internal_ver(int ver) {
       if (proc_table[i].phys_block_idx >= 0 || proc_table[i].as)
         proc_release_mem_locked(&proc_table[i]);
       pid = i;
-      proc_table[i].state = PROC_STATE_ALLOCATED;
+      proc_alloc_leader_locked(&proc_table[i]);
       /* GB-068 probe: -1 distinguishes "never called the kernel" from
          "syscall 0", which 0 could not.  Not context[] -- zeroing the whole
          register context was measured to change nothing (68 -> 58 records of
@@ -1450,9 +1468,9 @@ static int process_create_internal_ver(int ver) {
           par->state != PROC_STATE_EXITED)
         continue; /* live parent: keep its zombie */
       proc_release_mem_locked(q);
-      q->state = PROC_STATE_FREE;
+      proc_set_free_locked(q);
       pid = i;
-      proc_table[i].state = PROC_STATE_ALLOCATED;
+      proc_alloc_leader_locked(&proc_table[i]);
     }
     /* P1 (design section 1): THREAD_DONE slots are reusable only once the
        thread is off every CPU; a leader's slot additionally requires every
@@ -1466,9 +1484,9 @@ static int process_create_internal_ver(int ver) {
         continue;
       if (!q->is_thread && (q->phys_block_idx >= 0 || q->as))
         proc_release_mem_locked(q);
-      q->state = PROC_STATE_FREE;
+      proc_set_free_locked(q);
       pid = i;
-      proc_table[i].state = PROC_STATE_ALLOCATED;
+      proc_alloc_leader_locked(&proc_table[i]);
     }
     if (pid >= 0)
       pid_cursor = pid;
@@ -1522,7 +1540,7 @@ static int process_create_internal_ver(int ver) {
     block_idx = phys_block_alloc_locked();
 
   if (ver == AS_V1 && block_idx < 0) {
-    proc_table[pid].state = PROC_STATE_FREE;
+    proc_set_free_locked(&proc_table[pid]);
     uart_puts("[KERNEL] process_create: no free physical memory blocks!\n");
     /* Diagnostic: who is pinning the pool?  Rate-limited to the first few
        exhaustion events so a sustained leak does not flood the console. */
@@ -1714,7 +1732,7 @@ static int process_create_internal_ver(int ver) {
     if (!as) {
       gb217_noas++;
       uint64_t f2 = spinlock_acquire_irqsave(&proc_lock);
-      p->state = PROC_STATE_FREE;
+      proc_set_free_locked(p);
       spinlock_release_irqrestore(&proc_lock, f2);
       uart_puts("[KERNEL] process_create_v2: no address space!\n");
       return -1;
@@ -3550,7 +3568,7 @@ void process_exit(struct trap_frame *tf) {
   if (cur->is_kernel_process) {
     /* Kernel tasks keep the legacy path: FREE + block release, no groups. */
     uint64_t kflags = spinlock_acquire_irqsave(&proc_lock);
-    cur->state = PROC_STATE_FREE;
+    proc_set_free_locked(cur);
     proc_release_mem_locked(cur);
     spinlock_release_irqrestore(&proc_lock, kflags);
     schedule(tf, 0);
@@ -7879,6 +7897,11 @@ int process_get_info_list(struct sys_procinfo* list, int max_procs) {
   }
   spinlock_release_irqrestore(&proc_lock, flags);
   return count;
+}
+
+int process_get_live_count(void) {
+  int n = __atomic_load_n(&g_live_proc_count, __ATOMIC_ACQUIRE);
+  return n > 0 ? n : 0;
 }
 
 int process_get_num_cpus(void) {
