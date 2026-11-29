@@ -4,33 +4,69 @@
 #include <stdint.h>
 
 /*
- * nv_priv.h - Shared kernel interface for the native NVIDIA AD102
- * (RTX 6000 Ada, 10de:26b1) hardware bring-up and GSP-RM driver.
+ * nv_priv.h - Shared kernel interface for the native NVIDIA Ada (AD102: RTX
+ * 6000 Ada, RTX 4090) and Blackwell (GB202: RTX 5090) bring-up and GSP-RM
+ * driver.
  *
- * Bridges the low-level PCIe/VBIOS/Falcon/GSP-RM subsystem with the upper
+ * Bridges the low-level PCIe/VBIOS/FSP/Falcon/GSP-RM subsystem with the upper
  * VRAM/MMU/channel/sync/DRM layer. x86_64-only at runtime; compiles cleanly
  * as inline -ENODEV stubs on ARM64.
  */
 
 static constexpr uint16_t NV_VENDOR_NVIDIA         = 0x10DEU;
 static constexpr uint16_t NV_DEV_AD102_RTX6000_ADA = 0x26B1U;
+static constexpr uint16_t NV_DEV_AD102_RTX4090     = 0x2684U;
+static constexpr uint16_t NV_DEV_GB202_RTX5090     = 0x2B85U;
 static constexpr uint8_t  NV_MSI_VECTOR            = 0x50U;
+
+/*
+ * PMC_BOOT_42 architecture and chipset IDs.
+ * Note: NVIDIA arch IDs are NOT monotonic with feature generation — Hopper
+ * (0x180) < Ada (0x190) < Blackwell GB10x (0x1A0) < GB20x (0x1B0). Always use
+ * nv_arch_is_hopper_plus() instead of `arch >= NV_ARCH_HOPPER`.
+ */
+static constexpr uint32_t NV_ARCH_HOPPER          = 0x180U;
+static constexpr uint32_t NV_ARCH_ADA             = 0x190U;
+static constexpr uint32_t NV_ARCH_BLACKWELL_GB100 = 0x1A0U;
+static constexpr uint32_t NV_ARCH_BLACKWELL       = 0x1B0U;
+
+static constexpr uint32_t NV_CHIPSET_AD102        = 0x192U;
+static constexpr uint32_t NV_CHIPSET_GB202        = 0x1B2U;
+
+static constexpr uint8_t  NV_MMU_VER_2            = 2U; /* Turing/Ampere/Ada 5-level 49-bit VA */
+static constexpr uint8_t  NV_MMU_VER_3            = 3U; /* Hopper/Blackwell 6-level 57-bit VA */
+
+static inline int nv_arch_is_hopper_plus(uint32_t arch) {
+  return arch == NV_ARCH_HOPPER || arch >= NV_ARCH_BLACKWELL_GB100;
+}
+
+static inline int nv_arch_is_blackwell(uint32_t arch) {
+  return arch >= NV_ARCH_BLACKWELL_GB100;
+}
 
 static constexpr uint32_t NV_FB_REGION_MAX = 16U;
 static constexpr uint32_t NV_FW_VER_LEN    = 32U;
 static constexpr uint32_t NV_GPU_NAME_LEN  = 64U;
 
-/* Common AD102 BAR0 register offsets shared across GSP and GPU-core layers. */
+/* Common Ada/Blackwell BAR0 register offsets shared across GSP and GPU-core layers. */
 static constexpr uint32_t NV_PMC_BOOT_0                  = 0x000000U;
 static constexpr uint32_t NV_PMC_BOOT_42                 = 0x000A00U;
 static constexpr uint32_t NV_PBUS_BAR0_WINDOW            = 0x001700U;
+/* Hopper/Blackwell relocated PRAMIN BAR0 window register (bits [21:0], 64 KiB shift). */
+static constexpr uint32_t NV_XAL_EP_BAR0_WINDOW          = 0x10FD40U;
 /* PTIMER is a 56-bit nanosecond counter split across 0x9400 (lo) and 0x9410 (hi). */
 static constexpr uint32_t NV_PTIMER_TIME_0               = 0x009400U;
 static constexpr uint32_t NV_PTIMER_TIME_1               = 0x009410U;
-/* PRAMIN maps a 1 MiB sliding window of BAR0 directly into physical VRAM via BAR0_WINDOW. */
+/* Hopper/Blackwell PCI config space MMIO mirror (replaced legacy 0x088000). */
+static constexpr uint32_t NV_EP_PCFGM_BASE               = 0x092000U;
+static constexpr uint32_t NV_EP_PCFGM_SIZE               = 0x001000U;
+/* PRAMIN maps a 1 MiB sliding window of BAR0 directly into physical VRAM. */
 static constexpr uint32_t NV_PRAMIN_BASE                 = 0x700000U;
 static constexpr uint32_t NV_PRAMIN_SIZE                 = 0x100000U;
 static constexpr uint32_t NV_PFB_FBHUB_PCIE_FLUSH_SYSMEM = 0x100C80U;
+/* GB202 FBHUB sysmem flush page physical address registers (raw unshifted 64-bit PA). */
+static constexpr uint32_t NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_LO = 0x8A1D58U;
+static constexpr uint32_t NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_HI = 0x8A1D5CU;
 static constexpr uint32_t NV_PFB_PRI_MMU_LOCAL_MEM_RANGE = 0x100CE0U;
 static constexpr uint32_t NV_PFB_PRI_MMU_WPR2_ADDR_LO    = 0x1FA824U;
 static constexpr uint32_t NV_PFB_PRI_MMU_WPR2_ADDR_HI    = 0x1FA828U;
@@ -79,11 +115,12 @@ struct nv_hw_info {
 
   uint64_t bar0_phys;
   uint64_t bar0_size;
-  volatile void *bar0; /* 16 MiB Uncacheable (UC) register space via ioremap() */
+  volatile void *bar0; /* 16 MiB (Ada) or 64 MiB (Blackwell) UC register space */
 
   uint64_t bar1_phys;
-  uint64_t bar1_size;
-  volatile void *bar1; /* 256 MiB Write-Combining (PAT4 WC) VRAM aperture */
+  uint64_t bar1_size;        /* Full PCI BAR1 aperture (e.g. 256 MiB or 32 GiB ReBAR) */
+  uint64_t bar1_mapped_size; /* Kernel ioremap_wc window (capped <= 256 MiB) */
+  volatile void *bar1;       /* Write-Combining (PAT4 WC) kernel BAR1 window */
 
   uint64_t bar2_phys;  /* 64-bit BAR3 at PCI config offsets 0x1C..0x20 */
   uint64_t bar2_size;
@@ -98,19 +135,21 @@ struct nv_hw_info {
   uint64_t bar1_pde_base;
   uint64_t bar2_pde_base;
 
-  uint32_t chipset;     /* e.g. 0x192 for AD102 */
-  uint32_t arch;        /* e.g. 0x190 for Ada */
+  uint32_t chipset;     /* e.g. 0x192 (AD102) or 0x1B2 (GB202) */
+  uint32_t arch;        /* e.g. 0x190 (Ada) or 0x1B0 (Blackwell) */
+  uint8_t  mmu_ver;     /* NV_MMU_VER_2 (Ada 49-bit) or NV_MMU_VER_3 (Blackwell 57-bit) */
   uint32_t gpc_count;
   uint32_t tpc_count;
   uint32_t fbp_count;
   uint64_t ptimer_freq; /* Hz (normally 1,000,000,000 Hz) */
 
-  /* Engine object classes populated from static info / AD10x defaults */
-  uint32_t gpfifo_class;   /* 0xC56F (AMPERE_CHANNEL_GPFIFO_A) */
-  uint32_t usermode_class; /* 0xC561 (AMPERE_USERMODE_A) */
-  uint32_t ce_class;       /* 0xC7B5 (AMPERE_DMA_COPY_B) */
-  uint32_t gr_class;       /* 0xC997 (ADA_A 3D graphics) */
-  uint32_t comp_class;     /* 0xC9C0 (ADA_COMPUTE_A) */
+  /* Engine object classes populated from architecture defaults (AD10x / GB20x) */
+  uint32_t gpfifo_class;   /* 0xC56F (AD10x) / 0xCA6F (GB20x) */
+  uint32_t usermode_class; /* 0xC561 (AD10x) / 0xC761 (GB20x) */
+  uint32_t ce_class;       /* 0xC7B5 (AD10x) / 0xCAB5 (GB20x) */
+  uint32_t gr_class;       /* 0xC997 (AD10x) / 0xCE97 (GB20x) */
+  uint32_t comp_class;     /* 0xC9C0 (AD10x) / 0xCEC0 (GB20x) */
+  uint32_t i2m_class;      /* 0xA140 (AD10x) / 0xCD40 (GB20x) */
 
   /* Internal GSP-RM root handles allocated during M2 boot */
   uint32_t internal_client;

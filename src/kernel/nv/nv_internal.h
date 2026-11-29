@@ -8,7 +8,8 @@
 
 /*
  * nv_internal.h - Private declarations shared among the low-level hardware
- * bring-up modules (nv_pci.c, nv_vbios.c, nv_falcon.c, nv_gsp.c, nv_gsp_rpc.c).
+ * bring-up modules (nv_pci.c, nv_vbios.c, nv_falcon.c, nv_fsp.c, nv_gsp.c,
+ * nv_gsp_rpc.c).
  */
 
 static constexpr uint64_t NV_US_PER_MS          = 1000ULL;
@@ -67,6 +68,8 @@ int nv_pci_probe_and_init(void);
 uint32_t nv_pci_read_cfg32(uint8_t off);
 uint32_t nv_pci_pcie_link_cap(void);
 uint16_t nv_pci_pcie_link_sta(void);
+uint32_t nv_pci_cfg_mirror_base(void);
+uint32_t nv_pci_cfg_mirror_size(void);
 void nv_intr_register_gsp(uint32_t gsp_stall_vec);
 void nv_intr_register_nonstall_vecs(const uint32_t *vecs, uint32_t count);
 
@@ -107,6 +110,21 @@ int nv_falcon_boot_hs(uint32_t base, uint32_t addr2_off,
                       uint32_t boot_addr, uint32_t mbox0_in, uint32_t mbox1_in,
                       uint32_t *mbox0_out, uint32_t *mbox1_out, uint32_t timeout_ms);
 int nv_gsp_riscv_active(void);
+
+/* Hopper/Blackwell FSP (Foundation Security Processor) COT boot (nv_fsp.c) */
+static constexpr uint32_t NV_FSP_COT_HASH_SIZE_BYTES      = 48U;  /* SHA-384 */
+static constexpr uint32_t NV_FSP_COT_PKEY_SIZE_GH100      = 384U; /* RSA-3K */
+static constexpr uint32_t NV_FSP_COT_SIG_SIZE_GH100       = 384U; /* RSA-3K */
+static constexpr uint32_t NV_FSP_COT_PKEY_SIZE_BLACKWELL  = 97U;  /* ECDSA P-384 */
+static constexpr uint32_t NV_FSP_COT_SIG_SIZE_BLACKWELL   = 96U;  /* ECDSA P-384 */
+
+int nv_fsp_wait_secure_boot(void);
+int nv_fsp_verify_fmc_sizes(uint32_t hash_len, uint32_t pkey_len, uint32_t sig_len);
+int nv_fsp_boot_gsp_fmc(uint64_t boot_args_phys, uint32_t rsvd_size,
+                        uint64_t fmc_img_phys, const uint8_t *hash,
+                        uint32_t hash_len, const uint8_t *pkey,
+                        uint32_t pkey_len, const uint8_t *sig,
+                        uint32_t sig_len);
 
 /* GSP-RM boot & RPC layer (nv_gsp.c / nv_gsp_rpc.c) */
 int nv_gsp_init(struct nv_vbios_info *vbios);

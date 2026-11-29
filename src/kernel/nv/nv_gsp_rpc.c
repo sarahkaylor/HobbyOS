@@ -1,6 +1,6 @@
 /*
  * nv_gsp_rpc.c - Shared-memory ring transport and synchronous RPC layer for
- *                NVIDIA AD102 GSP-RM (r535 / r570).
+ *                NVIDIA Ada (AD102) and Blackwell (GB202) GSP-RM (r535 / r570).
  *
  * Transport overview:
  *   - Two lock-free page-granular circular queues live in DMA-coherent shared
@@ -71,6 +71,8 @@ static constexpr uint32_t NV_VGPU_MSG_EVENT_OS_ERROR_LOG                = 0x1006
 static constexpr uint32_t NV_VGPU_MSG_EVENT_UCODE_LIBOS_PRINT           = 0x100CU;
 static constexpr uint32_t NV_VGPU_MSG_EVENT_PERF_BRIDGELESS_INFO_UPDATE = 0x100FU;
 static constexpr uint32_t NV_VGPU_MSG_EVENT_GSP_SEND_USER_SHARED_DATA   = 0x101BU;
+static constexpr uint32_t NV_VGPU_MSG_EVENT_GSP_LOCKDOWN_NOTICE         = 0x101CU;
+static constexpr uint32_t NV_VGPU_MSG_EVENT_GSP_POST_NOCAT_RECORD       = 0x1020U;
 
 /* ---- GSP RM status codes mapped to kernel -errno ------------------------- */
 static constexpr uint32_t NV_RM_OK                = 0x00U;
@@ -736,6 +738,8 @@ static void handle_async_event(struct nv_gsp_rpc_hdr *rpc) {
   case NV_VGPU_MSG_EVENT_RC_TRIGGERED:
   case NV_VGPU_MSG_EVENT_PERF_BRIDGELESS_INFO_UPDATE:
   case NV_VGPU_MSG_EVENT_GSP_SEND_USER_SHARED_DATA:
+  case NV_VGPU_MSG_EVENT_GSP_LOCKDOWN_NOTICE:
+  case NV_VGPU_MSG_EVENT_GSP_POST_NOCAT_RECORD:
   default:
     break;
   }
