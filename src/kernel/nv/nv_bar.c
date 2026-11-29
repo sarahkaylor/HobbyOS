@@ -280,28 +280,39 @@ int nv_bar_init(void) {
     /* Use coherent host RAM PTs (sysmem_pts=1, clflush+sfence) for BAR2 VMM to
      * isolate PRAMIN/L2 VRAM PT coherence while GSP-RM keeps bar2_pde_base in VRAM. */
     if (nv_mmu_create_vmm(&g_bar.bar2_vmm, 1, 1, 0, 0) == 0) {
-      /* Map first 4K to VRAM offset 0 so PD3[0]..SPT exist, then tell GSP */
-      if (nv_mmu_map_range(&g_bar.bar2_vmm, 0, NV_PAGE_4K, NV_PAGE_4K,
-                           NV_MEM_TARGET_VRAM, 0, 0, 0, 0, 0, 1) == 0) {
-        uint64_t pdbe = bar_walk_read(g_bar.bar2_vmm.pdb_phys, g_bar.bar2_vmm.pdb_sysmem, 0);
-        nv_mmu_hw_flush_pdb(g_bar.bar2_vmm.pdb_phys, g_bar.bar2_vmm.pdb_sysmem, 1);
-        int brc = nv_gsp_update_bar_pde(2, pdbe, 47);
-        if (brc != 0) {
-          uart_puts("[NV BAR] update_bar_pde(2) failed rc=");
-          print_int(brc);
-          uart_puts("\n");
-        }
-        if (hw->bar2_pde_base)
-          nv_mmu_hw_flush_pdb(hw->bar2_pde_base, 0, 1);
-        g_bar.initialized = 1;
-        nv_bar2_dump_debug(0);
-        if (hw->bar2) {
-          uint32_t bar2_rd0 = *(volatile uint32_t *)hw->bar2;
-          uart_puts("[NV BAR2] rd0=0x"); uart_print_hex(bar2_rd0);
-          uart_puts(" flt_st=0x"); uart_print_hex(nv_rd32(0xB83094U));
-          uart_puts(" flt_lo=0x"); uart_print_hex(nv_rd32(0xB83080U));
-          uart_puts(" flt_info=0x"); uart_print_hex(nv_rd32(0xB83090U));
-          uart_puts("\n");
+      uint64_t test_pa = 0;
+      if (nv_vram_alloc(NV_PAGE_4K, NV_PAGE_4K, &test_pa) == 0) {
+        uint32_t magic = 0xCAFEBABEU, magic_rb = 0;
+        nv_pramin_write(test_pa, &magic, sizeof(magic));
+        nv_pramin_read(test_pa, &magic_rb, sizeof(magic_rb));
+        (void)magic_rb;
+        /* Map slot 0 to a real usable VRAM page with priv=0 (matching r535). */
+        if (nv_mmu_map_range(&g_bar.bar2_vmm, 0, NV_PAGE_4K, NV_PAGE_4K,
+                             NV_MEM_TARGET_VRAM, test_pa, 0, 0, 0, 0, 0) == 0) {
+          uint64_t pdbe = bar_walk_read(g_bar.bar2_vmm.pdb_phys, g_bar.bar2_vmm.pdb_sysmem, 0);
+          nv_mmu_hw_flush_pdb(g_bar.bar2_vmm.pdb_phys, g_bar.bar2_vmm.pdb_sysmem, 1);
+          int brc = nv_gsp_update_bar_pde(2, pdbe, 47);
+          if (brc != 0) {
+            uart_puts("[NV BAR] update_bar_pde(2) failed rc=");
+            print_int(brc);
+            uart_puts("\n");
+          }
+          if (hw->bar2_pde_base)
+            nv_mmu_hw_flush_pdb(hw->bar2_pde_base, 0, 1);
+          g_bar.initialized = 1;
+          nv_bar2_dump_debug(0);
+          if (hw->bar2) {
+            uint32_t bar2_rd0 = *(volatile uint32_t *)hw->bar2;
+            uart_puts("[NV BAR2] test_pa=0x"); uart_print_hex(test_pa);
+            uart_puts(" rd0=0x"); uart_print_hex(bar2_rd0);
+            uart_puts(" flt_st=0x"); uart_print_hex(nv_rd32(0xB83094U));
+            uart_puts(" flt_lo=0x"); uart_print_hex(nv_rd32(0xB83080U));
+            uart_puts(" flt_info=0x"); uart_print_hex(nv_rd32(0xB83090U));
+            uart_puts(" gsp_110040=0x"); uart_print_hex(nv_rd32(0x110040U));
+            uart_puts(" gsp_110044=0x"); uart_print_hex(nv_rd32(0x110044U));
+            uart_puts(" gsp_111388=0x"); uart_print_hex(nv_rd32(0x111388U));
+            uart_puts("\n");
+          }
         }
       }
     }
@@ -351,7 +362,7 @@ volatile void *nv_bar2_map(uint64_t vram_phys, uint64_t size,
 
   uint64_t gpu_va = (uint64_t)slot << 12;
   int rc = nv_mmu_map_range(&g_bar.bar2_vmm, gpu_va, total_sz, NV_PAGE_4K,
-                            NV_MEM_TARGET_VRAM, pa_base, 0, 0, 0, 0, 1);
+                            NV_MEM_TARGET_VRAM, pa_base, 0, 0, 0, 0, 0);
   if (rc != 0) {
     bmp_free_run(g_bar.bar2_bmp, max_slots, slot, npages);
     spinlock_release_irqrestore(&g_bar.lock, fl);
