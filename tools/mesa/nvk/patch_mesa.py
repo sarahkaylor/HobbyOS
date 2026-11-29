@@ -301,20 +301,25 @@ hb_wsi_common_queue_present(const struct wsi_device *wsi,
 {""",
         "wsi_common.c queue_present timing",
     )
-    replace_once(
-        os.path.join(ws, "wsi_common.c"),
-        """      if (wsi->sw) {
+    with open(os.path.join(ws, "wsi_common.c"), "r", encoding="utf-8") as f:
+        wsic_text = f.read()
+    if "hb_wait_cyc += hb_tsc() - hb_tw;" not in wsic_text:
+        replace_once(
+            os.path.join(ws, "wsi_common.c"),
+            """      if (wsi->sw) {
          wsi->WaitForFences(vk_device_to_handle(dev),
                             1, &swapchain->fences[image_index], true, ~0ull);
       }""",
-        """      if (wsi->sw) {
+            """      if (wsi->sw) {
          const uint64_t hb_tw = hb_tsc();
          wsi->WaitForFences(vk_device_to_handle(dev),
                             1, &swapchain->fences[image_index], true, ~0ull);
          hb_wait_cyc += hb_tsc() - hb_tw;
       }""",
-        "wsi_common.c sw fence wait timing",
-    )
+            "wsi_common.c sw fence wait timing",
+        )
+    else:
+        print("patch_mesa: already applied [wsi_common.c sw fence wait timing] in src/vulkan/wsi/wsi_common.c")
 
     x11p = os.path.join(ws, "wsi_common_x11.c")
     replace_once(
@@ -458,11 +463,14 @@ x11_present_to_x11_sw(struct x11_swapchain *chain, uint32_t image_index)
 #endif""",
         "wsi_common_x11.c guard present_query_capabilities",
     )
-    replace_once(
-        x11p,
-        """   wsi_queue_push(&chain->present_queue, image_index);
+    with open(x11p, "r", encoding="utf-8") as f:
+        x11_text = f.read()
+    if "HB_WSI_SYNC_PRESENT" not in x11_text:
+        replace_once(
+            x11p,
+            """   wsi_queue_push(&chain->present_queue, image_index);
    return x11_swapchain_read_status_atomic(chain);""",
-        """   if (chain->base.wsi->sw && !chain->has_mit_shm &&
+            """   if (chain->base.wsi->sw && !chain->has_mit_shm &&
        (hb_getenv("HB_WSI_SYNC_PRESENT") != NULL ||
         access("/sys/class/drm", F_OK) != 0)) {
       mtx_lock(&chain->thread_state_lock);
@@ -474,8 +482,10 @@ x11_present_to_x11_sw(struct x11_swapchain *chain, uint32_t image_index)
 
    wsi_queue_push(&chain->present_queue, image_index);
    return x11_swapchain_read_status_atomic(chain);""",
-        "wsi_common_x11.c synchronous sw queue_present",
-    )
+            "wsi_common_x11.c synchronous sw queue_present",
+        )
+    else:
+        print("patch_mesa: already applied [wsi_common_x11.c synchronous sw queue_present] in src/vulkan/wsi/wsi_common_x11.c")
     replace_once(
         x11p,
         """      if (assume_forward_progress) {""",

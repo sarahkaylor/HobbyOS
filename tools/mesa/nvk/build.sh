@@ -219,6 +219,7 @@ do_configure() {
 
   local NF="$NVK_WORK/meson-native.ini"
   local ELF_INC="$SYS_EXTRA/root/usr/include"
+  local CPU_ARCH="${NVK_CPU_ARCH:-x86-64-v3}"
   local LIBDRM_PC="$SYS_EXTRA/pc:$X11PC:$SYS/usr/lib/x86_64-linux-gnu/pkgconfig"
   local RPATH_FLAGS="'-L$X11DEV/lib', '-Wl,-rpath-link,$X11DEV/lib', '-Wl,--disable-new-dtags', '-Wl,-rpath,/CP/X11/lib:/CP/VK/lib', '-Wl,-z,nodelete'"
 
@@ -233,8 +234,9 @@ mesa_clc = '$HOST_TOOLS/bin/mesa_clc'
 vtn_bindgen2 = '$HOST_TOOLS/bin/vtn_bindgen2'
 
 [built-in options]
-c_args = ['-g1', '-I$ELF_INC']
-cpp_args = ['-g1', '-I$ELF_INC']
+c_args = ['-g1', '-march=$CPU_ARCH', '-I$ELF_INC']
+cpp_args = ['-g1', '-march=$CPU_ARCH', '-I$ELF_INC']
+rust_args = ['-C', 'target-cpu=$CPU_ARCH']
 c_link_args = ['-fuse-ld=lld', '-Wl,--build-id=sha1', '$SHIM_OBJ', '-Wl,--exclude-libs,libdrm.a:libelf.a:libhbz.a', $RPATH_FLAGS]
 cpp_link_args = ['-fuse-ld=lld', '-Wl,--build-id=sha1', '$SHIM_OBJ', '-stdlib=libc++', '-L$LCXX/lib', '-static-libgcc', '-Wl,--as-needed', '-Wl,--exclude-libs,libc++.a:libc++abi.a:libunwind.a:libdrm.a:libelf.a:libhbz.a', '-lpthread', $RPATH_FLAGS]
 
