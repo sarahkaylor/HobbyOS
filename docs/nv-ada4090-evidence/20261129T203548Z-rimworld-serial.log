@@ -1,0 +1,1429 @@
+[2J[001;001H[=3h[2J[001;001H[2J[001;001H[8;042;160t[2J[001;001H[2J[001;001H[8;056;240t[2J[001;001HBdsDxe: loading Boot0002 "UEFI QEMU NVMe Ctrl 1234 1" from PciRoot(0x0)/Pci(0x2,0x0)/Pci(0x0,0x0)/NVMe(0x1,00-00-00-00-00-00-00-00)
+BdsDxe: starting Boot0002 "UEFI QEMU NVMe Ctrl 1234 1" from PciRoot(0x0)/Pci(0x2,0x0)/Pci(0x0,0x0)/NVMe(0x1,00-00-00-00-00-00-00-00)
+[001;001H[001;001H[UART] lock @ 0x00000000732eebc0
+[CONS] line-atomic console: diag=off (build default)
+Booting AArch64 OS...
+[FPU] xsave=1 xcr0=0x7 size=832 mxcsr_mask=0x2FFFF
+[PVTLB] KVM steal time + PV TLB flush: on
+[DMAP] base=0xFFFF800000000000 ioremap=0xFFFF808000000000 alias=ok
+[MEMMAP] src=multiboot multiboot_rc=0 entries=18 e820_rc=0 e820_entries=4 e820_ram_in_map=0
+[MEMMAP]   0x0000000000000000-0x0000000000030000 type=1
+[MEMMAP]   0x0000000000030000-0x0000000000050000 type=2
+[MEMMAP]   0x0000000000050000-0x000000000009F000 type=1
+[MEMMAP]   0x000000000009F000-0x00000000000A0000 type=2
+[MEMMAP]   0x0000000000100000-0x0000000000812000 type=1
+[MEMMAP]   0x0000000000812000-0x0000000000813000 type=2
+[MEMMAP]   0x0000000000813000-0x000000007BCE6000 type=1
+[MEMMAP]   0x000000007BCE6000-0x000000007BDE6000 type=2
+[MEMMAP]   0x000000007BDE6000-0x000000007BEE6000 type=2
+[MEMMAP]   0x000000007BEE6000-0x000000007BF66000 type=2
+[MEMMAP]   0x000000007BF66000-0x000000007BF78000 type=3
+[MEMMAP]   0x000000007BF78000-0x000000007BFF8000 type=4
+[MEMMAP]   0x000000007BFF8000-0x000000007C000000 type=1
+[MEMMAP]   0x000000007C000000-0x0000000080000000 type=2
+[MEMMAP]   0x00000000E0000000-0x00000000F0000000 type=2
+[MEMMAP]   0x00000000FEFFC000-0x00000000FF000000 type=2
+[MEMMAP]   0x0000000100000000-0x0000000480000000 type=1
+[MEMMAP]   0x000000FD00000000-0x0000010000000000 type=2
+[MEMMAP]   e820 0x00000000FEFFC000-0x00000000FF000000 type=2
+[MEMMAP]   e820 0x000000FD00000000-0x0000010000000000 type=2
+[MEMMAP]   e820 0x0000000000000000-0x0000000080000000 type=1
+[MEMMAP]   e820 0x0000000100000000-0x0000000480000000 type=1
+[DMAP] ram above 8 GiB mapped_mib=10240 ranges=1
+MMU Initialized: Page Tables setup securely.
+VirtIO GPU: virtio-pci
+VirtIO GPU successfully initialized.
+Original CCB: 0x0000000000000047
+Modified CCB: 0x0000000000000047
+[INPUT] PS/2 mouse: IntelliMouse (wheel, 4-byte)
+[INPUT] vmmouse absolute pointer enabled
+VirtIO Input devices successfully initialized.
+[FRAME] hi ext=0x0x0000000200000000-0x0x0000000480000000 ram=1
+[FRAME] ram ext0=1 ext1=1
+[FRAME] frames=3997696 total_mib=15616 ext0=0x0x0000000020000000-0x0x0000000070000000 ext1=0x0x0000000100000000-0x0x0000000200000000 extents=3 hi_mib=10240 reserved=0
+[KERNEL] Activating secondary cores via LAPIC IPIs...
+[KERNEL] smp_init: copying trampoline code...
+[KERNEL] smp_init: trampoline copied.
+[KERNEL] smp_init: Sending INIT IPI to core 1...
+[KERNEL] smp_init: Waiting after INIT IPI...
+[KERNEL] smp_init: Sending STARTUP IPI...
+[KERNEL] smp_init: Waiting for core to acknowledge...
+start_scheduler called on CPU 1
+[KERNEL] Core 1 power-on acknowledged.
+[KERNEL] smp_init: Sending INIT IPI to core 2...
+[KERNEL] smp_init: Waiting after INIT IPI...
+[KERNEL] smp_init: Sending STARTUP IPI...
+[KERNEL] smp_init: Waiting for core to acknowledge...
+start_scheduler called on CPU 2
+[KERNEL] Core 2 power-on acknowledged.
+[KERNEL] smp_init: Sending INIT IPI to core 3...
+[KERNEL] smp_init: Waiting after INIT IPI...
+[KERNEL] smp_init: Sending STARTUP IPI...
+[KERNEL] smp_init: Waiting for core to acknowledge...
+start_scheduler called on CPU 3
+[KERNEL] Core 3 power-on acknowledged.
+[KERNEL] smp_init: Sending INIT IPI to core 4...
+[KERNEL] smp_init: Waiting after INIT IPI...
+[KERNEL] smp_init: Sending STARTUP IPI...
+[KERNEL] smp_init: Waiting for core to acknowledge...
+start_scheduler called on CPU 4
+[KERNEL] Core 4 power-on acknowledged.
+[KERNEL] smp_init: Sending INIT IPI to core 5...
+[KERNEL] smp_init: Waiting after INIT IPI...
+[KERNEL] smp_init: Sending STARTUP IPI...
+[KERNEL] smp_init: Waiting for core to acknowledge...
+start_scheduler called on CPU 5
+[KERNEL] Core 5 power-on acknowledged.
+[KERNEL] smp_init: Sending INIT IPI to core 6...
+[KERNEL] smp_init: Waiting after INIT IPI...
+[KERNEL] smp_init: Sending STARTUP IPI...
+[KERNEL] smp_init: Waiting for core to acknowledge...
+start_scheduler called on CPU 6
+[KERNEL] Core 6 power-on acknowledged.
+[KERNEL] smp_init: Sending INIT IPI to core 7...
+[KERNEL] smp_init: Waiting after INIT IPI...
+[KERNEL] smp_init: Sending STARTUP IPI...
+[KERNEL] smp_init: Waiting for core to acknowledge...
+start_scheduler called on CPU 7
+[KERNEL] Core 7 power-on acknowledged.
+[NFSIO] bytes=0x0x0000000000000000 rpcs=0x0x0000000000000000 ms=0x0x0000000000000000
+[KERNEL] LAPIC timer rate: 63563 counts/ms, TSC rate: 4200307 ticks/ms (PIT-counter calibrated)
+Found NVMe controller on PCI bus!
+PCI Config Space of NVMe:
+0x0000000000101B36 0x0000000000100007 0x0000000001080202 0x0000000000000000 
+0x0000000083000004 0x0000000000000000 0x0000000000000000 0x0000000000000000 
+0x0000000000000000 0x0000000000000000 0x0000000000000000 0x0000000011001AF4 
+0x0000000000000000 0x0000000000000040 0x0000000000000000 0x000000000000010B 
+NVMe BAR0 Phys: 0x0000000083000000 (Mapped to Virtual: 0xFFFF808000200000)
+[BLKQ] mmio win=0x0000000083000000-0x0000000083200000 bar_in_pool=0 alias_read=0x000000000F0107FF cap=0x000000000F0107FF hole_allocs=0
+Resetting controller, waiting for CSTS.RDY = 0...
+Controller reset complete!
+Enabling controller... CC=0x0000000000460001 CSTS=0x0000000000000001
+Controller enabled successfully!
+[BLKI] nvme ioq depth=16 sq_tail=0 cq_head=0 phase=1 sq_db=0xFFFF808000201008 cq_db=0xFFFF80800020100C create=0
+[BLKQ] ns nsid=1 nsze=0x0000000000200000 lbads=9 flbas=0 vid=0x0x0000000000001B36/0x0x0000000000001AF4
+[BLKQ] mmio cc=0x0000000000460001 csts=0x0000000000000001 intms=0x0000000000000000 intmc=0x0000000000000000 asqt=0 acqh=0 was_cc=0x0000000000000000 was_csts=0x0000000000000000 n=1 cpu=0 ms=7033
+[BLKD] data disk nsid=2 sectors=0x0000000000600000
+NVMe driver initialized successfully!
+VirtIO Block successfully initialized.
+[BLKQ] mmio cc=0x0000000000460001 csts=0x0000000000000001 intms=0x0000000000000000 intmc=0x0000000000000000 asqt=1 acqh=1 was_cc=0x0000000000460001 was_csts=0x0000000000000001 n=2 cpu=0 ms=7043
+[FAT16] FAT resident in RAM
+FAT-16 filesystem successfully initialized.
+[BLKD] ns2 multi-block commands: up to 1024 sectors (mdts=7)
+Inside process_create: acquiring lock...
+Inside process_create: lock released. pid=1 block_idx=1
+Inside process_create: clearing memory at 0x0000000022000000
+Inside process_create: kmemset done.
+[EXT2] mounted /EXT bs=4096 blocks=786432 free=560733 inodes=196608 ifree=194557 groups=24 isz=256 rw filetype large_file
+[VIRTIO_NET] Legacy VirtIO network device not found!
+VirtIO Network initialization failed!
+[NV] PCI GPU candidate 0x0000000000020000 dev=0x2684 (GeForce RTX 4090)
+[NV] board GeForce RTX 4090: FB_SIZE(0x1183A4)=24564 MiB, table=24564 MiB OK
+[NV] MSI armed: vec=0x50 lapic=0 64-bit
+[NV] AD102 mapped: BAR0=0x0000000080000000 BAR1=0x0000380800000000 BAR3=0x0000381000000000 chipset=0x0x0000000000000192 VRAM=24564 MiB
+[NV] VBIOS loaded: size=613888 img0=0x0x000000000000FC00 imgd=0x0x0000000000024A00 BIT=0x0x00000000000001B0 pmu=0x0x0000000000080DE8->0x0x0000000000095BE8 desc=0x0x000000000002F03C->0x0x0000000000043E3C
+[BLKTOKW] waits=1024 halts=0 ipis=0 mean_us=0 max_us=1 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=1024,0,0,0,0,0
+[NV] WPR2 layout: nonwpr=0x00000005F0900000 wpr2=0x00000005F0A00000 heap=0x00000005F0B00000 heap_sz=0x000000000AA00000
+[NV] FWSEC-FRTS OK: WPR2 LO=0x0x0000000005FF2000 HI=0x0x0000000005FF2E00
+[NV] HS fuse engid=0x0x0000000000000001 ucode=3 hdr_fuse_ver=1 pmu@824100=0x0000000000000001 sec2@824140=0x0000000000000001 gsp@824180=0x0000000000000001 fpf@8241C0=0x0000000000000001
+[NV] HS signature slot=0 of 2 (fuse=0x0000000000000001)
+[NV] NOTE: sec2 booter app[0].offset=0x0x0000000000000100
+[NV] GSP RISC-V booted, awaiting GSP_INIT_DONE...
+[NV] GSP LIBOS_PRINT len=24
+[NV] GSP LIBOS_PRINT len=32
+[NV] BAR PDBs: bar1=0x00000005EF0BA000 bar2=0x00000005F0892000 b2blk=0x00000000C05F0891
+[NV] FB region 0: base=0x0000000006120000 size=0x00000005E5130000
+[NV] INTR tableLen=26 gsp_stall=155 nonstall=9
+[NV] RUSD telemetry init_rc=0 poll_rc=0
+[NV] PCIe link cap=0x0x0000000000457904 sta=0x0x0000000000001104->0x0x0000000000001104 (Gen4x16) spd_rc=0
+[NV] PERF_BOOST ac_rc=0 cmd=0x0x0000000020800AA0 rc=0 pstate=0x0x0000000000000001->0x0x0000000000000001 GPCPLL_COEFF=0x0x0000000000014201->0x0x0000000000014201
+[NV] CLK(boost): valid=1 pstate=0x0x0000000000000001 gpc=2625MHz mclk=10501MHz sm=2625MHz busy=0% pwr=0mW/450W temp=26C pcie=Gen4x16 bus_gen=0x0x0000000000333000 thr=0x0x0000000000000001
+[NV] GSP-RM READY: NVIDIA GeForce RTX 4090 usable_fb=24145 MiB GPC=11 TPC=64 fw=570.144
+[NV BAR] BAR2 ok rd0=0x0x00000000CAFEBABE flt_st=0x0
+[NV BAR] BAR1 ok wr=0x1BADB002 rd_b1=0x0x000000001BADB002 rd_pram=0x0x000000001BADB002 flt_st=0x0
+[NV M3] Running Copy Engine DMA Sysmem->VRAM->Sysmem self-test...
+[NV M3] chan ready eng=11 tok=0x0x0000000000010001 ce=0x0x000000000000C7B5
+[NV M3] Copy Engine DMA Sysmem->VRAM->Sysmem + 64-bit sem PASS (msi_delta=2, latency_us=16)
+[NV M4] GR golden ctx ready (bufs=9)
+[NV M4] GR chan+0xC997+sem PASS (msi_delta=2, latency_us=160)
+[RDMA] Remote PCIe sharing is INACTIVE (no startup parameter).
+
+--- Parallel Program Loading ---
+Mode: DESKTOP (icewm) - Launching X session...
+[WAVE-TRY] XSESSION.BIN
+Loading program for scheduler (v2 AS): XSESSION.BIN
+Inside process_create: acquiring lock...
+Inside process_create: lock released. pid=2 block_idx=-1
+/XSESSION.BIN
+v2 loader: image mapped (lazy), bytes=81160 pages=20 first=in elap=9ms
+v2 loader: PID=2 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[ARRIVED] XSESSION.BIN rc>0
+start_scheduler called on CPU 0
+[XSESS] IceWM session launcher starting
+[XSESS] WARN /dev/null did not land on fd 0 (got 3)
+[XSESS] children's stdout/stderr relayed to the console (pipe fd 9)
+[XSESS] dir ok: /tmp
+[XSESS] dir created: /tmp/.X11-unix
+Inside process_create: acquiring lock...
+Inside process_create: lock released. pid=3 block_idx=2
+Inside process_create: clearing memory at 0x0000000024000000
+Inside process_create: kmemset done.
+Loading program for scheduler (v2 AS): /XHOBBY.BIN
+Inside process_create: acquiring lock...
+Inside process_create: lock released. pid=4 block_idx=-1
+/XHOBBY.BIN
+[BLKTOKW] waits=2048 halts=0 ipis=0 mean_us=0 max_us=1 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=2048,0,0,0,0,0
+v2 loader: image mapped (lazy), bytes=2756168 pages=673 first=in elap=342ms
+v2 loader: PID=4 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[IMGPRF] pid=4 start: pages=673 batch=128
+[XSESS] spawned /XHOBBY.BIN pid=4
+[XSESS] waiting for /tmp/.X11-unix/X0 (named AF_UNIX connect probe)
+[XSESS] server ready after ~0 ms
+[BLOCKHOLD] site=schedule pc=0x70002392 extra=0x1 cpu=4
+Loading program for scheduler (v2 AS): /ICEWMBG.BIN
+/ICEWMBG.BIN
+[IMGPRF] pid=4 done: pages=673 mapped=470 skipped=203 batches=6 stop=0 ms=4
+/X11/US.XKM
+[BLKTOKW] waits=3072 halts=2 ipis=1 mean_us=1 max_us=3036 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=3070,0,1,1,0,0
+v2 loader: image mapped (lazy), bytes=3703912 pages=905 first=in elap=461ms
+v2 loader: PID=7 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[IMGPRF] pid=7 start: pages=905 batch=128
+[XSESS] spawned /ICEWMBG.BIN pid=7
+Loading program for scheduler (v2 AS): /ICEWM.BIN
+/ICEWM.BIN
+[PUBS] n=4096 exec=1204 xzero=66 file_xzero=66 anon_xzero=0 xunv=0 idc=0 idf=0 | img xzero=48 xunv=0 | img_pf xzero=18 xunv=0
+[IMGPRF] pid=7 done: pages=905 mapped=802 skipped=103 batches=8 stop=0 ms=7
+/ICEWM/preferences
+/ICEWM/theme
+/ICEWM/preferences
+/ICEWM/themes/icedesert/default.theme
+[KERNEL] Process 7: /ICEWMBG.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=7 last_user_pc=0x1000257627 code=0x0
+[BLKTOKW] waits=4096 halts=6 ipis=3 mean_us=1 max_us=3036 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=4090,1,2,3,0,0
+v2 loader: image mapped (lazy), bytes=4828008 pages=1179 first=in elap=604ms
+v2 loader: PID=10 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[IMGPRF] pid=10 start: pages=1179 batch=128
+[XSESS] spawned /ICEWM.BIN pid=10
+/ICEWM/preferences
+Loading program for scheduler (v2 AS): /XEYESR.BIN
+/ICEWM/theme
+/XEYESR.BIN
+[IMGPRF] pid=10 done: pages=1179 mapped=1011 skipped=168 batches=10 stop=0 ms=6
+/ICEWM/preferences
+/ICEWM/themes/icedesert/default.theme
+/ICEWM/keys
+/ICEWM/themes/icedesert/closeA.xpm
+/ICEWM/themes/icedesert/closeI.xpm
+/ICEWM/themes/icedesert/closeO.xpm
+/ICEWM/themes/icedesert/maximizeA.xpm
+/ICEWM/themes/icedesert/maximizeI.xpm
+/ICEWM/themes/icedesert/maximizeO.xpm
+/ICEWM/themes/icedesert/menuButtonA.xpm
+/ICEWM/themes/icedesert/menuButtonI.xpm
+/ICEWM/themes/icedesert/menuButtonO.xpm
+/ICEWM/themes/icedesert/minimizeA.xpm
+/ICEWM/themes/icedesert/minimizeI.xpm
+/ICEWM/themes/icedesert/minimizeO.xpm
+/ICEWM/themes/icedesert/restoreA.xpm
+/ICEWM/themes/icedesert/restoreI.xpm
+/ICEWM/themes/icedesert/restoreO.xpm
+/ICEWM/themes/icedesert/titleAB.xpm
+/ICEWM/themes/icedesert/titleAT.xpm
+/ICEWM/themes/icedesert/titleIB.xpm
+/ICEWM/themes/icedesert/titleIT.xpm
+/ICEWM/taskbar/COLLAPSE.XPM
+/ICEWM/taskbar/DESKTOP.XPM
+/ICEWM/taskbar/EXPAND.XPM
+/ICEWM/taskbar/START.XPM
+/ICEWM/taskbar/WINDOWS.XPM
+/ICEWM/mailbox/ERRMAIL.XPM
+/ICEWM/mailbox/MAIL.XPM
+/ICEWM/mailbox/NEWMAIL.XPM
+/ICEWM/mailbox/NOMAIL.XPM
+/ICEWM/mailbox/unreadmail.xpm
+/ICEWM/ledclock/A.XPM
+/ICEWM/ledclock/COLON.XPM
+/ICEWM/ledclock/DOT.XPM
+/ICEWM/ledclock/M.XPM
+/ICEWM/ledclock/N0.XPM
+/ICEWM/ledclock/N1.XPM
+/ICEWM/ledclock/N2.XPM
+/ICEWM/ledclock/N3.XPM
+/ICEWM/ledclock/N4.XPM
+/ICEWM/ledclock/N5.XPM
+/ICEWM/ledclock/N6.XPM
+/ICEWM/ledclock/N7.XPM
+/ICEWM/ledclock/N8.XPM
+/ICEWM/ledclock/N9.XPM
+/ICEWM/ledclock/P.XPM
+/ICEWM/ledclock/PERCENT.XPM
+/ICEWM/ledclock/SLASH.XPM
+/ICEWM/ledclock/SPACE.XPM
+[P7] scanout X fullscreen window/size 4194479 125830200 seq=0
+[P7] scanout X fullscreen window/size 0 0 seq=0
+[WAITPID] ECHILD caller=10 /ICEWM.BIN want=-1 children=0 (further ECHILD diagnostics for this process are suppressed)
+/X11/FONTS.CNF
+/X11/FONTS/DJVMONBI.TTF
+/X11/FONTS/DJVMONBI.TTF
+/X11/FONTS/DJVMONBI.TTF
+/X11/FONTS/DJVMONO.TTF
+/X11/FONTS/DJVMONO.TTF
+/X11/FONTS/DJVMONO.TTF
+/X11/FONTS/DJVMONOB.TTF
+/X11/FONTS/DJVMONOB.TTF
+/X11/FONTS/DJVMONOB.TTF
+/X11/FONTS/DJVMONOI.TTF
+/X11/FONTS/DJVMONOI.TTF
+/X11/FONTS/DJVMONOI.TTF
+/X11/FONTS/DJVSANBI.TTF
+[BLKTOKW] waits=5120 halts=130 ipis=83 mean_us=21 max_us=6090 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=4990,8,59,63,0,0
+/X11/FONTS/DJVSANBI.TTF
+/X11/FONTS/DJVSANBI.TTF
+/X11/FONTS/DJVSANS.TTF
+/X11/FONTS/DJVSANS.TTF
+/X11/FONTS/DJVSANS.TTF
+/X11/FONTS/DJVSANSB.TTF
+/X11/FONTS/DJVSANSB.TTF
+/X11/FONTS/DJVSANSB.TTF
+/X11/FONTS/DJVSANSI.TTF
+/X11/FONTS/DJVSANSI.TTF
+/X11/FONTS/DJVSANSI.TTF
+/X11/FONTS/DJVSCND.TTF
+/X11/FONTS/DJVSCND.TTF
+/X11/FONTS/DJVSCND.TTF
+/X11/FONTS/DJVSCNDB.TTF
+/X11/FONTS/DJVSCNDB.TTF
+/X11/FONTS/DJVSCNDB.TTF
+/X11/FONTS/DJVSERBI.TTF
+/X11/FONTS/DJVSERBI.TTF
+/X11/FONTS/DJVSERBI.TTF
+/X11/FONTS/DJVSERFB.TTF
+/X11/FONTS/DJVSERFB.TTF
+/X11/FONTS/DJVSERFB.TTF
+/X11/FONTS/DJVSERFI.TTF
+v2 loader: image mapped (lazy), bytes=1113336 pages=272 first=in elap=306ms
+v2 loader: PID=13 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[XSESS] spawned /XEYESR.BIN pid=13
+[APP] XEYES started
+/XSTART.TXT
+[XSESS] XSTART: /RTXLAUNCH.BIN
+Loading program for scheduler (v2 AS): /RTXLAUNCH.BIN
+/RTXLAUNCH.BIN
+/X11/FONTS/DJVSERFI.TTF
+/X11/FONTS/DJVSERFI.TTF
+/X11/FONTS/DJVSERIF.TTF
+[BLKTOKW] waits=6144 halts=163 ipis=129 mean_us=29 max_us=9565 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=5981,9,75,79,0,0
+/X11/FONTS/DJVSERIF.TTF
+/X11/FONTS/DJVSERIF.TTF
+/X11/FONTS/LICENSE.TXT
+/TMP/FCCACHE/CACHEDIR.TAG.TMP-kaAz8C
+/TMP/FCCACHE/CACHEDIR.TAG.NEW
+/TMP/FCCACHE/CACHEDIR.TAG.NEW new=/TMP/FCCACHE/CACHEDIR.TAG
+/TMP/FCCACHE/d129258b8fb6c48f6c0317f05e005000-x86_64.cache-12.TMP-laAz8C
+/TMP/FCCACHE/d129258b8fb6c48f6c0317f05e005000-x86_64.cache-12.NEW
+/TMP/FCCACHE/d129258b8fb6c48f6c0317f05e005000-x86_64.cache-12.NEW new=/TMP/FCCACHE/d129258b8fb6c48f6c0317f05e005000-x86_64.cache-12
+v2 loader: image mapped (lazy), bytes=113496 pages=28 first=in elap=53ms
+/X11/FONTS/DJVMONO.TTF
+v2 loader: PID=15 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[XSESS] spawned /RTXLAUNCH.BIN pid=15
+[XSESS] XSTART: spawned 1 program(s)
+[XSESS] session running
+[AS-TD] tgid=7 nr=3 res=950
+[XSESS] background pid=7 exited status=0
+[OPN] path=/NFSSERVER flags=0 nfds=3
+[X] hobbyos: screen 1 depth 8 PseudoColor (:0.1) 640x400 (fb 1920x1080 pitch 1920 px)
+[X] hobbyos: two screens: :0.0 depth 24, :0.1 depth 8 PseudoColor
+[X] hobbyos: fullscreen window 0x0 0x0
+[X] hobbyos: fullscreen window 0x4000af 1920x1080
+[X] hobbyos: fullscreen window 0x0 0x0
+[X] [RTX] START rimworld
+[X] [RTX] NFS 192.168.10.174
+[X] [RTX] DEV /dev/dri/renderD128 present
+[X] [RTX] DEV /dev/dri/card0 present
+[X] [RTX] DEV /dev/ntsync absent
+Loading program for scheduler (v2 AS): /EXT/RimWorld/RimWorldLinux
+[X] [RTX] DEV /lib64/ld-linux-x86-64.so.2 present
+[X] [RTX] BEGIN RimWorld
+/ICEWM/toolbar
+elf loader: interpreter /lib64/ld-linux-x86-64.so.2 mapped
+/ICEWM/icons/app_16x16.xpm
+elf loader: PT_INTERP mapped: interp_base=0x1008000000 exe_base=0x1000000000 exe_entry=0x100002F820 start=0x1008001100
+[LCOMPAT] argv argc=6 a0=/EXT/RimWorld/RimWorldLinux a1=-screen-fullscreen a2=1 execfn=/EXT/RimWorld/RimWorldLinux
+/ICEWM/icons/folder_16x16.xpm
+auxv: AT_PAGESZ=0x1000
+auxv: AT_PHDR=0x1000000040
+auxv: AT_ENTRY=0x100002F820
+auxv: AT_BASE=0x1008000000
+v2 loader: PID=17 entry=0x1008001100 sp=0x1800000000 resident=685 tables=9 abi=0x1 native=0 interp=0x1008000000
+/LIB64/libc.so.6
+so cache: file (cluster=20150 size=2029592) now shared by refs=3
+[PIN] off=0x00000000001EC000 size=0x00000000001EF818
+[POK] off=0x00000000001EC000 n=full
+[PIN] off=0x00000000001EA000 size=0x00000000001EF818
+[POK] off=0x00000000001EA000 n=full
+[COW] va=0x00000010801ED000 r.base=0x00000010801EA000+0x0000000000006000 prot=3 flags=18 kind=7 ooff=0x00000000001E7000 leaf=0x000000020C3E4000 obj=0x000000020C3E4000 src=pagecache
+[PIN] off=0x0000000000000000 size=0x00000000001EF818
+[POK] off=0x0000000000000000 n=full
+[PIN] off=0x0000000000017000 size=0x00000000001EF818
+[POK] off=0x0000000000017000 n=full
+/LIB64/libpthread.so.0
+[PIN] off=0x000000000001D000 size=0x0000000000026628
+[POK] off=0x000000000001D000 n=full
+[PIN] off=0x000000000001C000 size=0x0000000000026628
+[POK] off=0x000000000001C000 n=full
+[COW] va=0x0000001080211000 r.base=0x0000001080211000+0x0000000000002000 prot=3 flags=18 kind=7 ooff=0x000000000001C000 leaf=0x000000020A7FB000 obj=0x000000020A7FB000 src=pagecache
+/ICEWM/icons/xload_16x16.xpm
+[PIN] off=0x0000000000000000 size=0x0000000000026628
+[POK] off=0x0000000000000000 n=full
+[PIN] off=0x0000000000004000 size=0x0000000000026628
+[POK] off=0x0000000000004000 n=full
+/LIB64/libdl.so.2
+[PIN] off=0x0000000000004000 size=0x00000000000049A0
+[POK] off=0x0000000000004000 n=short
+[PIN] off=0x0000000000003000 size=0x00000000000049A0
+[POK] off=0x0000000000003000 n=full
+[COW] va=0x000000108021B000 r.base=0x000000108021B000+0x0000000000002000 prot=3 flags=18 kind=7 ooff=0x0000000000003000 leaf=0x000000020C8BC000 obj=0x000000020C8BC000 src=pagecache
+[PIN] off=0x0000000000000000 size=0x00000000000049A0
+[POK] off=0x0000000000000000 n=full
+[PIN] off=0x0000000000019000 size=0x00000000001EF818
+[POK] off=0x0000000000019000 n=full
+[PIN] off=0x00000000001EB000 size=0x00000000001EF818
+[POK] off=0x00000000001EB000 n=full
+[COW] va=0x00000010801EE000 r.base=0x00000010801EA000+0x0000000000006000 prot=3 flags=18 kind=7 ooff=0x00000000001E7000 leaf=0x000000020CB81000 obj=0x000000020CB81000 src=pagecache
+[PIN] off=0x00000000001E7000 size=0x00000000001EF818
+[POK] off=0x00000000001E7000 n=full
+[PIN] off=0x000000000001A000 size=0x00000000001EF818
+[POK] off=0x000000000001A000 n=full
+[PIN] off=0x00000000001E8000 size=0x00000000001EF818
+[POK] off=0x00000000001E8000 n=full
+[PIN] off=0x000000000001B000 size=0x00000000001EF818
+[POK] off=0x000000000001B000 n=full
+[PIN] off=0x000000000001C000 size=0x00000000001EF818
+[POK] off=0x000000000001C000 n=full
+[PIN] off=0x00000000001E9000 size=0x00000000001EF818
+[POK] off=0x00000000001E9000 n=full
+[PIN] off=0x000000000001D000 size=0x00000000001EF818
+[POK] off=0x000000000001D000 n=full
+[PIN] off=0x000000000001E000 size=0x00000000001EF818
+[POK] off=0x000000000001E000 n=full
+/X11/FONTS/DJVSANSB.TTF
+[PIN] off=0x000000000001F000 size=0x00000000001EF818
+[POK] off=0x000000000001F000 n=full
+[PIN] off=0x0000000000020000 size=0x00000000001EF818
+[POK] off=0x0000000000020000 n=full
+/X11/FONTS/DJVSANS.TTF
+[PIN] off=0x0000000000018000 size=0x00000000001EF818
+[POK] off=0x0000000000018000 n=full
+[PFE] rip=0x00000010800A2480 page=0x00000010800A2000 base=0x0000001080024000+0x0000000000178000 prot=5 kind=7 flags=18 ooff=0x0000000000022000 obj=0x000000007294C720 objsz=0x00000000001EF818 present=0
+[PBI] verify off=0x0xA0000 probe_buf=0x0x20E477000 src=0x0x20E477000 dst=0x0x20E475000 frame=2155639/2155637 ver_nz=3509 ver_sum=0x0x5A5A4 src_nz=3509 dst_nz=3509 dst_sum=0x0x5A5A4 same=1 buf=1 off=1 ver=1 pub=1
+[PFE] rip=0x00000010800A1780 page=0x00000010800A1000 base=0x0000001080024000+0x0000000000178000 prot=5 kind=7 flags=18 ooff=0x0000000000022000 obj=0x000000007294C720 objsz=0x00000000001EF818 present=0
+[PBI] verify off=0x0x9F000 probe_buf=0x0x20E77A000 src=0x0x20E77A000 dst=0x0x20E778000 frame=2156410/2156408 ver_nz=3435 ver_sum=0x0x5B20C src_nz=3435 dst_nz=3435 dst_sum=0x0x5B20C same=1 buf=1 off=1 ver=1 pub=1
+[PFE] rip=0x00000010800A3C50 page=0x00000010800A3000 base=0x0000001080024000+0x0000000000178000 prot=5 kind=7 flags=18 ooff=0x0000000000022000 obj=0x000000007294C720 objsz=0x00000000001EF818 present=0
+[PBI] verify off=0x0xA1000 probe_buf=0x0x20E95D000 src=0x0x20E95D000 dst=0x0x20E95B000 frame=2156893/2156891 ver_nz=3665 ver_sum=0x0x60D37 src_nz=3665 dst_nz=3665 dst_sum=0x0x60D37 same=1 buf=1 off=1 ver=1 pub=1
+[PFE] rip=0x00000010800BECE0 page=0x00000010800BE000 base=0x0000001080024000+0x0000000000178000 prot=5 kind=7 flags=18 ooff=0x0000000000022000 obj=0x000000007294C720 objsz=0x00000000001EF818 present=0
+[PBI] verify off=0x0xBC000 probe_buf=0x0x20EC60000 src=0x0x20EC60000 dst=0x0x20EC5E000 frame=2157664/2157662 ver_nz=3449 ver_sum=0x0x61FC1 src_nz=3449 dst_nz=3449 dst_sum=0x0x61FC1 same=1 buf=1 off=1 ver=1 pub=1
+[PFE] rip=0x00000010800BFF50 page=0x00000010800BF000 base=0x0000001080024000+0x0000000000178000 prot=5 kind=7 flags=18 ooff=0x0000000000022000 obj=0x000000007294C720 objsz=0x00000000001EF818 present=0
+[PBI] verify off=0x0xBD000 probe_buf=0x0x20EF3D000 src=0x0x20EF3D000 dst=0x0x20EF3B000 frame=2158397/2158395 ver_nz=3510 ver_sum=0x0x5C5A2 src_nz=3510 dst_nz=3510 dst_sum=0x0x5C5A2 same=1 buf=1 off=1 ver=1 pub=1
+[PFE] rip=0x00000010800AABB0 page=0x00000010800AA000 base=0x0000001080024000+0x0000000000178000 prot=5 kind=7 flags=18 ooff=0x0000000000022000 obj=0x000000007294C720 objsz=0x00000000001EF818 present=0
+[PBI] verify off=0x0xA8000 probe_buf=0x0x20F222000 src=0x0x20F222000 dst=0x0x20F220000 frame=2159138/2159136 ver_nz=3668 ver_sum=0x0x6BA5C src_nz=3668 dst_nz=3668 dst_sum=0x0x6BA5C same=1 buf=1 off=1 ver=1 pub=1
+[MPROT] a=0x10801EA000 len=0x4000 prot=1 rc=0 r=0x10801EA000+0x4000 rprot=1
+[MPROT] a=0x108021B000 len=0x1000 prot=1 rc=0 r=0x108021B000+0x1000 rprot=1
+[MPROT] a=0x1080211000 len=0x1000 prot=1 rc=0 r=0x1080211000+0x1000 rprot=1
+[PFE] rip=0x00000010801FA000 page=0x00000010801FA000 base=0x00000010801FA000+0x0000000000011000 prot=5 kind=7 flags=18 ooff=0x0000000000006000 obj=0x000000007294C7A0 objsz=0x0000000000026628 present=0
+[PBI] verify off=0x0x6000 probe_buf=0x0x20F609000 src=0x0x20F609000 dst=0x0x20F607000 frame=2160137/2160135 ver_nz=3289 ver_sum=0x0x68333 src_nz=3289 dst_nz=3289 dst_sum=0x0x68333 same=1 buf=1 off=1 ver=1 pub=1
+[PFE] rip=0x0000001080208430 page=0x0000001080208000 base=0x00000010801FA000+0x0000000000011000 prot=5 kind=7 flags=18 ooff=0x0000000000006000 obj=0x000000007294C7A0 objsz=0x0000000000026628 present=0
+[PBI] verify off=0x0x14000 probe_buf=0x0x20F74C000 src=0x0x20F74C000 dst=0x0x20F74A000 frame=2160460/2160458 ver_nz=3274 ver_sum=0x0x58B5A src_nz=3274 dst_nz=3274 dst_sum=0x0x58B5A same=1 buf=1 off=1 ver=1 pub=1
+[PFE] rip=0x0000001080115F80 page=0x0000001080115000 base=0x0000001080024000+0x0000000000178000 prot=5 kind=7 flags=18 ooff=0x0000000000022000 obj=0x000000007294C720 objsz=0x00000000001EF818 present=0
+[PBI] verify off=0x0x113000 probe_buf=0x0x20F94F000 src=0x0x20F94F000 dst=0x0x20F94D000 frame=2160975/2160973 ver_nz=3438 ver_sum=0x0x5EAA3 src_nz=3438 dst_nz=3438 dst_sum=0x0x5EAA3 same=1 buf=1 off=1 ver=1 pub=1
+[PFE] rip=0x00000010801FB000 page=0x00000010801FB000 base=0x00000010801FA000+0x0000000000011000 prot=5 kind=7 flags=18 ooff=0x0000000000006000 obj=0x000000007294C7A0 objsz=0x0000000000026628 present=0
+[PBI] verify off=0x0x7000 probe_buf=0x0x20FC92000 src=0x0x20FC92000 dst=0x0x20FC90000 frame=2161810/2161808 ver_nz=3321 ver_sum=0x0x5CB2D src_nz=3321 dst_nz=3321 dst_sum=0x0x5CB2D same=1 buf=1 off=1 ver=1 pub=1
+[PFE] rip=0x00000010800966D0 page=0x0000001080096000 base=0x0000001080024000+0x0000000000178000 prot=5 kind=7 flags=18 ooff=0x0000000000022000 obj=0x000000007294C720 objsz=0x00000000001EF818 present=0
+[PBI] verify off=0x0x94000 probe_buf=0x0x20FF15000 src=0x0x20FF15000 dst=0x0x20FF13000 frame=2162453/2162451 ver_nz=3442 ver_sum=0x0x5D9B6 src_nz=3442 dst_nz=3442 dst_sum=0x0x5D9B6 same=1 buf=1 off=1 ver=1 pub=1
+[PFE] rip=0x000000108020A130 page=0x000000108020A000 base=0x00000010801FA000+0x0000000000011000 prot=5 kind=7 flags=18 ooff=0x0000000000006000 obj=0x000000007294C7A0 objsz=0x0000000000026628 present=0
+[PBI] verify off=0x0x16000 probe_buf=0x0x21015A000 src=0x0x21015A000 dst=0x0x210158000 frame=2163034/2163032 ver_nz=1095 ver_sum=0x0x20349 src_nz=1095 dst_nz=1095 dst_sum=0x0x20349 same=1 buf=1 off=1 ver=1 pub=1
+[PFE] rip=0x0000001080025F00 page=0x0000001080025000 base=0x0000001080024000+0x0000000000178000 prot=5 kind=7 flags=18 ooff=0x0000000000022000 obj=0x000000007294C720 objsz=0x00000000001EF818 present=0
+[PFE] rip=0x00000010801211A0 page=0x0000001080121000 base=0x0000001080024000+0x0000000000178000 prot=5 kind=7 flags=18 ooff=0x0000000000022000 obj=0x000000007294C720 objsz=0x00000000001EF818 present=0
+[PFE] rip=0x00000010800245E0 page=0x0000001080024000 base=0x0000001080024000+0x0000000000178000 prot=5 kind=7 flags=18 ooff=0x0000000000022000 obj=0x000000007294C720 objsz=0x00000000001EF818 present=0
+[PFE] rip=0x000000108018A730 page=0x000000108018A000 base=0x0000001080024000+0x0000000000178000 prot=5 kind=7 flags=18 ooff=0x0000000000022000 obj=0x000000007294C720 objsz=0x00000000001EF818 present=0
+[PFE] rip=0x0000001080036500 page=0x0000001080036000 base=0x0000001080024000+0x0000000000178000 prot=5 kind=7 flags=18 ooff=0x0000000000022000 obj=0x000000007294C720 objsz=0x00000000001EF818 present=0
+[PFE] rip=0x0000001080218000 page=0x0000001080218000 base=0x0000001080218000+0x0000000000002000 prot=5 kind=7 flags=18 ooff=0x0000000000001000 obj=0x000000007294C820 objsz=0x00000000000049A0 present=0
+[PFE] rip=0x0000001080219150 page=0x0000001080219000 base=0x0000001080218000+0x0000000000002000 prot=5 kind=7 flags=18 ooff=0x0000000000001000 obj=0x000000007294C820 objsz=0x00000000000049A0 present=0
+[PFE] rip=0x0000001080048DE0 page=0x0000001080048000 base=0x0000001080024000+0x0000000000178000 prot=5 kind=7 flags=18 ooff=0x0000000000022000 obj=0x000000007294C720 objsz=0x00000000001EF818 present=0
+[PFE] rip=0x0000001080026000 page=0x0000001080026000 base=0x0000001080024000+0x0000000000178000 prot=5 kind=7 flags=18 ooff=0x0000000000022000 obj=0x000000007294C720 objsz=0x00000000001EF818 present=0
+[PFE] rip=0x00000010801FEFC0 page=0x00000010801FE000 base=0x00000010801FA000+0x0000000000011000 prot=5 kind=7 flags=18 ooff=0x0000000000006000 obj=0x000000007294C7A0 objsz=0x0000000000026628 present=0
+[PFE] rip=0x00000010801FF058 page=0x00000010801FF000 base=0x00000010801FA000+0x0000000000011000 prot=5 kind=7 flags=18 ooff=0x0000000000006000 obj=0x000000007294C7A0 objsz=0x0000000000026628 present=0
+[PFE] rip=0x0000001080205580 page=0x0000001080205000 base=0x00000010801FA000+0x0000000000011000 prot=5 kind=7 flags=18 ooff=0x0000000000006000 obj=0x000000007294C7A0 objsz=0x0000000000026628 present=0
+/ICEWM/icons/icewm_16x16.png
+[X] [RWMAIN] AD-9 PlayerMain launcher start argc=6
+[X] [RWMAIN] sigaltstack sp=0x1080220000 size=65536 rc=0
+[X] [RWMAIN] sigdump armed mods=5
+[X] [MTX] enabled=0 main_tid=17
+[LMMAP] big pid=19 base=0x0x1080A31000 len=0x0x8000000 prot=0 flags=0x0x4022
+[LCOMPAT] readlink exe pid=17 bufsz=4095 -> 27
+[WB] wrote=0 failed=0 skipped=1 nowrite=0
+[WB] wrote=0 failed=0 skipped=1 nowrite=0
+[X] [RWMAIN] /proc/self/exe = /EXT/RimWorld/RimWorldLinux
+[X] [RWMAIN] data dir = /EXT/RimWorld/RimWorldLinux_Data
+[X] [RWMAIN] RW_DSO_DIR = /EXT/RimWorld/RimWorldLinux_Data/MonoBleedingEdge/x86_64
+[X] [RWMAIN] UnityPlayer.so from RW_UNITYPLAYER
+[X] [RWMAIN] dlopen(/EXT/RimWorld/UnityPlayer.so, RTLD_NOW|RTLD_GLOBAL)
+[COW] va=0x0000001082988000 r.base=0x0000001082908000+0x00000000000A4000 prot=3 flags=18 kind=7 ooff=0x0000000001ED7000 leaf=0x0000000210523000 obj=0x0000000210523000 src=pagecache
+/LIB64/libm.so.6
+[COW] va=0x0000001082BFF000 r.base=0x0000001082BFF000+0x0000000000002000 prot=3 flags=18 kind=7 ooff=0x000000000014C000 leaf=0x0000000210532000 obj=0x0000000210532000 src=pagecache
+/LIB64/librt.so.1
+[COW] va=0x0000001082C09000 r.base=0x0000001082C09000+0x0000000000002000 prot=3 flags=18 kind=7 ooff=0x0000000000007000 leaf=0x000000021053F000 obj=0x000000021053F000 src=pagecache
+/LIB64/libgcc_s.so.1
+[COW] va=0x0000001082C24000 r.base=0x0000001082C24000+0x0000000000002000 prot=3 flags=18 kind=7 ooff=0x0000000000018000 leaf=0x000000021054B000 obj=0x000000021054B000 src=pagecache
+[MPROT] a=0x1082C24000 len=0x1000 prot=1 rc=0 r=0x1082C24000+0x1000 rprot=1
+[MPROT] a=0x1082C09000 len=0x1000 prot=1 rc=0 r=0x1082C09000+0x1000 rprot=1
+[MPROT] a=0x1082BFF000 len=0x1000 prot=1 rc=0 r=0x1082BFF000+0x1000 rprot=1
+[MPROT] a=0x1082908000 len=0x86000 prot=1 rc=0 r=0x1082908000+0x86000 rprot=1
+[BLKTOKW] waits=7168 halts=229 ipis=208 mean_us=36 max_us=21401 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=6939,25,111,90,3,0
+[PUBS] n=8192 exec=3096 xzero=81 file_xzero=81 anon_xzero=0 xunv=0 idc=172 idf=0 | img xzero=62 xunv=0 | img_pf xzero=19 xunv=0
+[X] [MTX] first-lock m=0x10829b5900 pid=17 v=0 from=0x1081390f63
+[X] [MTX] first-lock m=0x10829b5900 pid=17 v=0 from=0x1081390f63
+[LMMAP] big pid=17 base=0x0x1088000000 len=0x0x1FFFF000 prot=0 flags=0x0x22
+[X] [MTX] first-lock m=0x10829c1c80 pid=17 v=0 from=0x108138d7bb
+[WB] wrote=0 failed=0 skipped=1 nowrite=0
+[WB] wrote=0 failed=0 skipped=1 nowrite=0
+[TXT] n=512 bad=0
+[BLKTOKW] waits=8192 halts=229 ipis=208 mean_us=32 max_us=21401 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=7963,25,111,90,3,0
+[X] [RWMAIN] UnityPlayer.so handle=0x1040000480
+[X] [IFUNC] memcpy=0x108018d910
+[X] [IFUNC] strlen=0x108018a900
+[X] [IFUNC] memcmp=0x1080186ef0
+[X] [IFUNC] memmove=0x108018d910
+[X] [RWMAIN] PlayerMain=0x10818948b0 argc=6 — calling
+[LMMAP] big pid=17 base=0x0x10A0000000 len=0x0x1FFFF000 prot=0 flags=0x0x22
+[FTMO] pid=17 cmd=0 abs=0 rt=0 to=100000000 now=11709
+[LMMAP] big pid=20 base=0x0x10B0000000 len=0x0x8000000 prot=0 flags=0x0x4022
+[LMMAP] big pid=20 base=0x0x10B4000000 len=0x0x1FFFF000 prot=0 flags=0x0x22
+[FTMO] pid=17 cmd=0 abs=0 rt=0 to=100000000 now=11713
+[FTMO] pid=20 cmd=0 abs=0 rt=0 to=100000000 now=11714
+[LCOMPAT] readlink exe pid=17 bufsz=4095 -> 27
+[LMMAP] big pid=17 base=0x0x10D0000000 len=0x0x1FFFF000 prot=0 flags=0x0x22
+[LMMAP] big pid=17 base=0x0x10E0000000 len=0x0x1FFFF000 prot=0 flags=0x0x22
+[LMMAP] big pid=17 base=0x0x10F0000000 len=0x0x1FFFF000 prot=0 flags=0x0x22
+[LMMAP] big pid=17 base=0x0x1100000000 len=0x0x1FFFF000 prot=0 flags=0x0x22
+[LMMAP] big pid=17 base=0x0x1110000000 len=0x0x1FFFF000 prot=0 flags=0x0x22
+[X] [UnityMemory] Configuration Parameters - Can be set up in boot.config
+[X]     "memorysetup-bucket-allocator-granularity=16"
+[X]     "memorysetup-bucket-allocator-bucket-count=8"
+[X]     "memorysetup-bucket-allocator-block-size=4194304"
+[X]     "memorysetup-bucket-allocator-block-count=1"
+[X]     "memorysetup-main-allocator-block-size=16777216"
+[X]     "memorysetup-thread-allocator-block-size=16777216"
+[X]     "memorysetup-gfx-main-allocator-block-size=16777216"
+[X]     "memorysetup-gfx-thread-allocator-block-size=16777216"
+[X]     "memorysetup-cache-allocator-block-size=4194304"
+[X]     "memorysetup-typetree-allocator-block-size=2097152"
+[X]     "memorysetup-profiler-bucket-allocator-granularity=16"
+[X]     "memorysetup-profiler-bucket-allocator-bucket-count=8"
+[X]     "memorysetup-profiler-bucket-allocator-block-size=4194304"
+[X]     "memorysetup-profiler-bucket-allocator-block-count=1"
+[X]     "memorysetup-profiler-allocator-block-size=16777216"
+[X]     "memorysetup-profiler-editor-allocator-block-size=1048576"
+[X]     "memorysetup-temp-allocator-size-main=4194304"
+[X]     "memorysetup-job-temp-allocator-block-size=2097152"
+[X]     "memorysetup-job-temp-allocator-block-size-background=1048576"
+[X]     "memorysetup-job-temp-allocator-reduction-small-platforms=262144"
+[X]     "memorysetup-allocator-temp-initial-block-size-main=262144"
+[X]     "memorysetup-allocator-temp-initial-block-size-worker=262144"
+[X]     "memorysetup-temp-allocator-size-background-worker=32768"
+[X]     "memorysetup-temp-allocator-size-job-worker=262144"
+[X]     "memorysetup-temp-allocator-size-preload-manager=262144"
+[X]     "memorysetup-temp-allocator-size-nav-mesh-worker=65536"
+[X]     "memorysetup-temp-allocator-size-audio-worker=65536"
+[X]     "memorysetup-temp-allocator-size-cloud-worker=32768"
+[X]     "memorysetup-temp-allocator-size-gfx=262144"
+[X] PlayerPrefs - Creating folder: /EXT/rwhome/.config/unity3d/unknown
+[X] PlayerPrefs - Creating folder: /EXT/rwhome/.config/unity3d/unknown/unknown
+[X] Unable to load player prefs
+[X] [RWMAIN] dlopen FAILED libdbus-1.so.3: libdbus-1.so.3: cannot open shared object file: No such file or directory
+[LMMAP] big pid=21 base=0x0x10B4000000 len=0x0x4000000 prot=0 flags=0x0x4022
+/CP/X11/lib/libX11.so.6
+[COW] va=0x0000001083D6F000 r.base=0x0000001083D67000+0x0000000000009000 prot=3 flags=18 kind=7 ooff=0x0000000000158000 leaf=0x0000000211263000 obj=0x0000000211263000 src=pagecache
+/CP/X11/lib/libxcb.so.1
+[COW] va=0x0000001083D9D000 r.base=0x0000001083D98000+0x0000000000006000 prot=3 flags=18 kind=7 ooff=0x0000000000034000 leaf=0x000000021126E000 obj=0x000000021126E000 src=pagecache
+/CP/X11/lib/libXau.so.6
+[COW] va=0x0000001083DA3000 r.base=0x0000001083DA3000+0x0000000000001000 prot=3 flags=18 kind=7 ooff=0x0000000000005000 leaf=0x0000000211278000 obj=0x0000000211278000 src=pagecache
+[MPROT] a=0x1083DA1000 len=0x1000 prot=1 rc=0 r=0x1083DA1000+0x1000 rprot=1
+[MPROT] a=0x1083D96000 len=0x1000 prot=1 rc=0 r=0x1083D96000+0x1000 rprot=1
+[MPROT] a=0x1083D61000 len=0x3000 prot=1 rc=0 r=0x1083CCE000+0x96000 rprot=1
+/CP/X11/lib/libXext.so.6
+[COW] va=0x0000001083DB8000 r.base=0x0000001083DB7000+0x0000000000002000 prot=3 flags=18 kind=7 ooff=0x0000000000015000 leaf=0x00000002112F4000 obj=0x00000002112F4000 src=pagecache
+[MPROT] a=0x1083DB5000 len=0x1000 prot=1 rc=0 r=0x1083DB5000+0x1000 rprot=1
+/CP/X11/lib/libXcursor.so.1
+[COW] va=0x0000001083DC7000 r.base=0x0000001083DC7000+0x0000000000001000 prot=3 flags=18 kind=7 ooff=0x000000000000F000 leaf=0x000000021130B000 obj=0x000000021130B000 src=pagecache
+/CP/X11/lib/libXrender.so.1
+[COW] va=0x0000001083DD4000 r.base=0x0000001083DD4000+0x0000000000001000 prot=3 flags=18 kind=7 ooff=0x000000000000C000 leaf=0x0000000211313000 obj=0x0000000211313000 src=pagecache
+/CP/X11/lib/libXfixes.so.3
+[COW] va=0x0000001083DDD000 r.base=0x0000001083DDD000+0x0000000000001000 prot=3 flags=18 kind=7 ooff=0x0000000000008000 leaf=0x000000021131A000 obj=0x000000021131A000 src=pagecache
+[MPROT] a=0x1083DDB000 len=0x1000 prot=1 rc=0 r=0x1083DDB000+0x1000 rprot=1
+[MPROT] a=0x1083DD2000 len=0x1000 prot=1 rc=0 r=0x1083DD2000+0x1000 rprot=1
+[MPROT] a=0x1083DC5000 len=0x1000 prot=1 rc=0 r=0x1083DC5000+0x1000 rprot=1
+/CP/X11/lib/libXinerama.so.1
+[COW] va=0x0000001083DE3000 r.base=0x0000001083DE1000+0x0000000000003000 prot=3 flags=18 kind=7 ooff=0x0000000000002000 leaf=0x0000000211340000 obj=0x0000000211340000 src=pagecache
+[MPROT] a=0x1083DE1000 len=0x1000 prot=1 rc=0 r=0x1083DE1000+0x1000 rprot=1
+[X] [RWMAIN] dlopen FAILED libXi.so.6: libXi.so.6: cannot open shared object file: No such file or directory
+/CP/X11/lib/libXrandr.so.2
+[COW] va=0x0000001083DF0000 r.base=0x0000001083DF0000+0x0000000000001000 prot=3 flags=18 kind=7 ooff=0x000000000000C000 leaf=0x0000000211350000 obj=0x0000000211350000 src=pagecache
+[MPROT] a=0x1083DEE000 len=0x1000 prot=1 rc=0 r=0x1083DEE000+0x1000 rprot=1
+[X] [RWMAIN] dlopen FAILED libXss.so.1: libXss.so.1: cannot open shared object file: No such file or directory
+[X] [RWMAIN] dlopen FAILED libXxf86vm.so.1: libXxf86vm.so.1: cannot open shared object file: No such file or directory
+[X] [RWMAIN] dlsym FAILED XMissingExtension: /CP/X11/lib/libX11.so.6: undefined symbol: XMissingExtension
+[X] [RWMAIN] dlsym FAILED _XMissingExtension: /CP/X11/lib/libX11.so.6: undefined symbol: _XMissingExtension
+[X] [RWMAIN] dlsym FAILED XFixesCreatePointerBarrier: /CP/X11/lib/libX11.so.6: undefined symbol: XFixesCreatePointerBarrier
+[X] [RWMAIN] dlsym FAILED _XFixesCreatePointerBarrier: /CP/X11/lib/libX11.so.6: undefined symbol: _XFixesCreatePointerBarrier
+[X] [RWMAIN] dlsym FAILED XFixesCreatePointerBarrier: /CP/X11/lib/libXext.so.6: undefined symbol: XFixesCreatePointerBarrier
+[X] [RWMAIN] dlsym FAILED _XFixesCreatePointerBarrier: /CP/X11/lib/libXext.so.6: undefined symbol: _XFixesCreatePointerBarrier
+[X] [RWMAIN] dlsym FAILED XFixesDestroyPointerBarrier: /CP/X11/lib/libX11.so.6: undefined symbol: XFixesDestroyPointerBarrier
+[X] [RWMAIN] dlsym FAILED _XFixesDestroyPointerBarrier: /CP/X11/lib/libX11.so.6: undefined symbol: _XFixesDestroyPointerBarrier
+[X] [RWMAIN] dlsym FAILED XFixesDestroyPointerBarrier: /CP/X11/lib/libXext.so.6: undefined symbol: XFixesDestroyPointerBarrier
+[X] [RWMAIN] dlsym FAILED _XFixesDestroyPointerBarrier: /CP/X11/lib/libXext.so.6: undefined symbol: _XFixesDestroyPointerBarrier
+[X] [RWMAIN] dlsym FAILED XIBarrierReleasePointer: /CP/X11/lib/libX11.so.6: undefined symbol: XIBarrierReleasePointer
+[X] [RWMAIN] dlsym FAILED _XIBarrierReleasePointer: /CP/X11/lib/libX11.so.6: undefined symbol: _XIBarrierReleasePointer
+[X] [RWMAIN] dlsym FAILED XIBarrierReleasePointer: /CP/X11/lib/libXext.so.6: undefined symbol: XIBarrierReleasePointer
+[X] [RWMAIN] dlsym FAILED _XIBarrierReleasePointer: /CP/X11/lib/libXext.so.6: undefined symbol: _XIBarrierReleasePointer
+[X] [RWMAIN] dlsym FAILED XIBarrierReleasePointer: /CP/X11/lib/libXcursor.so.1: undefined symbol: XIBarrierReleasePointer
+[X] [RWMAIN] dlsym FAILED _XIBarrierReleasePointer: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XIBarrierReleasePointer
+[X] [RWMAIN] dlsym FAILED XIBarrierReleasePointer: /CP/X11/lib/libXinerama.so.1: undefined symbol: XIBarrierReleasePointer
+[X] [RWMAIN] dlsym FAILED _XIBarrierReleasePointer: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XIBarrierReleasePointer
+[X] [RWMAIN] dlsym FAILED XIBarrierReleasePointer: /CP/X11/lib/libXrandr.so.2: undefined symbol: XIBarrierReleasePointer
+[X] [RWMAIN] dlsym FAILED _XIBarrierReleasePointer: /CP/X11/lib/libXrandr.so.2: undefined symbol: _XIBarrierReleasePointer
+[X] [RWMAIN] dlsym FAILED XFixesQueryVersion: /CP/X11/lib/libX11.so.6: undefined symbol: XFixesQueryVersion
+[X] [RWMAIN] dlsym FAILED _XFixesQueryVersion: /CP/X11/lib/libX11.so.6: undefined symbol: _XFixesQueryVersion
+[X] [RWMAIN] dlsym FAILED XFixesQueryVersion: /CP/X11/lib/libXext.so.6: undefined symbol: XFixesQueryVersion
+[X] [RWMAIN] dlsym FAILED _XFixesQueryVersion: /CP/X11/lib/libXext.so.6: undefined symbol: _XFixesQueryVersion
+[X] [RWMAIN] dlsym FAILED XShmAttach: /CP/X11/lib/libX11.so.6: undefined symbol: XShmAttach
+[X] [RWMAIN] dlsym FAILED _XShmAttach: /CP/X11/lib/libX11.so.6: undefined symbol: _XShmAttach
+[X] [RWMAIN] dlsym FAILED XShmDetach: /CP/X11/lib/libX11.so.6: undefined symbol: XShmDetach
+[X] [RWMAIN] dlsym FAILED _XShmDetach: /CP/X11/lib/libX11.so.6: undefined symbol: _XShmDetach
+[X] [RWMAIN] dlsym FAILED XShmPutImage: /CP/X11/lib/libX11.so.6: undefined symbol: XShmPutImage
+[X] [RWMAIN] dlsym FAILED _XShmPutImage: /CP/X11/lib/libX11.so.6: undefined symbol: _XShmPutImage
+[X] [RWMAIN] dlsym FAILED XShmCreateImage: /CP/X11/lib/libX11.so.6: undefined symbol: XShmCreateImage
+[X] [RWMAIN] dlsym FAILED _XShmCreateImage: /CP/X11/lib/libX11.so.6: undefined symbol: _XShmCreateImage
+[X] [RWMAIN] dlsym FAILED XShmCreatePixmap: /CP/X11/lib/libX11.so.6: undefined symbol: XShmCreatePixmap
+[X] [RWMAIN] dlsym FAILED _XShmCreatePixmap: /CP/X11/lib/libX11.so.6: undefined symbol: _XShmCreatePixmap
+[X] [RWMAIN] dlsym FAILED XShmQueryExtension: /CP/X11/lib/libX11.so.6: undefined symbol: XShmQueryExtension
+[X] [RWMAIN] dlsym FAILED _XShmQueryExtension: /CP/X11/lib/libX11.so.6: undefined symbol: _XShmQueryExtension
+[X] [RWMAIN] dlsym FAILED XcursorImageCreate: /CP/X11/lib/libX11.so.6: undefined symbol: XcursorImageCreate
+[X] [RWMAIN] dlsym FAILED _XcursorImageCreate: /CP/X11/lib/libX11.so.6: undefined symbol: _XcursorImageCreate
+[X] [RWMAIN] dlsym FAILED XcursorImageCreate: /CP/X11/lib/libXext.so.6: undefined symbol: XcursorImageCreate
+[X] [RWMAIN] dlsym FAILED _XcursorImageCreate: /CP/X11/lib/libXext.so.6: undefined symbol: _XcursorImageCreate
+[X] [RWMAIN] dlsym FAILED XcursorImageDestroy: /CP/X11/lib/libX11.so.6: undefined symbol: XcursorImageDestroy
+[X] [RWMAIN] dlsym FAILED _XcursorImageDestroy: /CP/X11/lib/libX11.so.6: undefined symbol: _XcursorImageDestroy
+[X] [RWMAIN] dlsym FAILED XcursorImageDestroy: /CP/X11/lib/libXext.so.6: undefined symbol: XcursorImageDestroy
+[X] [RWMAIN] dlsym FAILED _XcursorImageDestroy: /CP/X11/lib/libXext.so.6: undefined symbol: _XcursorImageDestroy
+[X] [RWMAIN] dlsym FAILED XcursorImageLoadCursor: /CP/X11/lib/libX11.so.6: undefined symbol: XcursorImageLoadCursor
+[X] [RWMAIN] dlsym FAILED _XcursorImageLoadCursor: /CP/X11/lib/libX11.so.6: undefined symbol: _XcursorImageLoadCursor
+[THRS] pid=17 live=4 gt=4 hw=4 slots=11/511 regs=132 anon=35 anon_mib=2265 big_mib=255 stk=1 res_mib=12 pk_mib=12 /EXT/RimWorld/RimWorldLinux
+[X] [RWMAIN] dlsym FAILED XcursorImageLoadCursor: /CP/X11/lib/libXext.so.6: undefined symbol: XcursorImageLoadCursor
+[BLKTOKW] waits=9129 halts=231 ipis=210 mean_us=28 max_us=21401 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=8898,26,112,90,3,0
+[X] [RWMAIN] dlsym FAILED _XcursorImageLoadCursor: /CP/X11/lib/libXext.so.6: undefined symbol: _XcursorImageLoadCursor
+[THRW] pid=17 ticks=500 run=0.10 ready=0.00 futex=0.07 blk 230:0.07 1:0.00 kern=0.06 trap=0.05 /EXT/RimWorld/RimWorldLinux
+[X] [RWMAIN] dlsym FAILED XdbeQueryExtension: /CP/X11/lib/libX11.so.6: undefined symbol: XdbeQueryExtension
+[THRWK] pid=17 ksys 257:0.00 9:0.00 10:0.00
+[X] [RWMAIN] dlsym FAILED _XdbeQueryExtension: /CP/X11/lib/libX11.so.6: undefined symbol: _XdbeQueryExtension
+[THRWT] pid=17 top 17:10/0/6/5(257=0,10=0) 19:0/0/0/0(9=0) 20:0/0/0/0(9=0)
+[X] [RWMAIN] dlsym FAILED XdbeAllocateBackBufferName: /CP/X11/lib/libX11.so.6: undefined symbol: XdbeAllocateBackBufferName
+[X] [RWMAIN] dlsym FAILED _XdbeAllocateBackBufferName: /CP/X11/lib/libX11.so.6: undefined symbol: _XdbeAllocateBackBufferName
+[X] [RWMAIN] dlsym FAILED XdbeDeallocateBackBufferName: /CP/X11/lib/libX11.so.6: undefined symbol: XdbeDeallocateBackBufferName
+[X] [RWMAIN] dlsym FAILED _XdbeDeallocateBackBufferName: /CP/X11/lib/libX11.so.6: undefined symbol: _XdbeDeallocateBackBufferName
+[X] [RWMAIN] dlsym FAILED XdbeSwapBuffers: /CP/X11/lib/libX11.so.6: undefined symbol: XdbeSwapBuffers
+[X] [RWMAIN] dlsym FAILED _XdbeSwapBuffers: /CP/X11/lib/libX11.so.6: undefined symbol: _XdbeSwapBuffers
+[X] [RWMAIN] dlsym FAILED XdbeBeginIdiom: /CP/X11/lib/libX11.so.6: undefined symbol: XdbeBeginIdiom
+[X] [RWMAIN] dlsym FAILED _XdbeBeginIdiom: /CP/X11/lib/libX11.so.6: undefined symbol: _XdbeBeginIdiom
+[X] [RWMAIN] dlsym FAILED XdbeEndIdiom: /CP/X11/lib/libX11.so.6: undefined symbol: XdbeEndIdiom
+[X] [RWMAIN] dlsym FAILED _XdbeEndIdiom: /CP/X11/lib/libX11.so.6: undefined symbol: _XdbeEndIdiom
+[X] [RWMAIN] dlsym FAILED XdbeGetVisualInfo: /CP/X11/lib/libX11.so.6: undefined symbol: XdbeGetVisualInfo
+[X] [RWMAIN] dlsym FAILED _XdbeGetVisualInfo: /CP/X11/lib/libX11.so.6: undefined symbol: _XdbeGetVisualInfo
+[X] [RWMAIN] dlsym FAILED XdbeFreeVisualInfo: /CP/X11/lib/libX11.so.6: undefined symbol: XdbeFreeVisualInfo
+[X] [RWMAIN] dlsym FAILED _XdbeFreeVisualInfo: /CP/X11/lib/libX11.so.6: undefined symbol: _XdbeFreeVisualInfo
+[X] [RWMAIN] dlsym FAILED XdbeGetBackBufferAttributes: /CP/X11/lib/libX11.so.6: undefined symbol: XdbeGetBackBufferAttributes
+[X] [RWMAIN] dlsym FAILED _XdbeGetBackBufferAttributes: /CP/X11/lib/libX11.so.6: undefined symbol: _XdbeGetBackBufferAttributes
+[X] [RWMAIN] dlsym FAILED XineramaIsActive: /CP/X11/lib/libX11.so.6: undefined symbol: XineramaIsActive
+[X] [RWMAIN] dlsym FAILED _XineramaIsActive: /CP/X11/lib/libX11.so.6: undefined symbol: _XineramaIsActive
+[X] [RWMAIN] dlsym FAILED XineramaIsActive: /CP/X11/lib/libXext.so.6: undefined symbol: XineramaIsActive
+[X] [RWMAIN] dlsym FAILED _XineramaIsActive: /CP/X11/lib/libXext.so.6: undefined symbol: _XineramaIsActive
+[X] [RWMAIN] dlsym FAILED XineramaIsActive: /CP/X11/lib/libXcursor.so.1: undefined symbol: XineramaIsActive
+[X] [RWMAIN] dlsym FAILED _XineramaIsActive: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XineramaIsActive
+[X] [RWMAIN] dlsym FAILED XineramaQueryExtension: /CP/X11/lib/libX11.so.6: undefined symbol: XineramaQueryExtension
+[X] [RWMAIN] dlsym FAILED _XineramaQueryExtension: /CP/X11/lib/libX11.so.6: undefined symbol: _XineramaQueryExtension
+[X] [RWMAIN] dlsym FAILED XineramaQueryExtension: /CP/X11/lib/libXext.so.6: undefined symbol: XineramaQueryExtension
+[X] [RWMAIN] dlsym FAILED _XineramaQueryExtension: /CP/X11/lib/libXext.so.6: undefined symbol: _XineramaQueryExtension
+[X] [RWMAIN] dlsym FAILED XineramaQueryExtension: /CP/X11/lib/libXcursor.so.1: undefined symbol: XineramaQueryExtension
+[X] [RWMAIN] dlsym FAILED _XineramaQueryExtension: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XineramaQueryExtension
+[X] [RWMAIN] dlsym FAILED XineramaQueryVersion: /CP/X11/lib/libX11.so.6: undefined symbol: XineramaQueryVersion
+[X] [RWMAIN] dlsym FAILED _XineramaQueryVersion: /CP/X11/lib/libX11.so.6: undefined symbol: _XineramaQueryVersion
+[X] [RWMAIN] dlsym FAILED XineramaQueryVersion: /CP/X11/lib/libXext.so.6: undefined symbol: XineramaQueryVersion
+[X] [RWMAIN] dlsym FAILED _XineramaQueryVersion: /CP/X11/lib/libXext.so.6: undefined symbol: _XineramaQueryVersion
+[X] [RWMAIN] dlsym FAILED XineramaQueryVersion: /CP/X11/lib/libXcursor.so.1: undefined symbol: XineramaQueryVersion
+[X] [RWMAIN] dlsym FAILED _XineramaQueryVersion: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XineramaQueryVersion
+[X] [RWMAIN] dlsym FAILED XineramaQueryScreens: /CP/X11/lib/libX11.so.6: undefined symbol: XineramaQueryScreens
+[X] [RWMAIN] dlsym FAILED _XineramaQueryScreens: /CP/X11/lib/libX11.so.6: undefined symbol: _XineramaQueryScreens
+[X] [RWMAIN] dlsym FAILED XineramaQueryScreens: /CP/X11/lib/libXext.so.6: undefined symbol: XineramaQueryScreens
+[X] [RWMAIN] dlsym FAILED _XineramaQueryScreens: /CP/X11/lib/libXext.so.6: undefined symbol: _XineramaQueryScreens
+[X] [RWMAIN] dlsym FAILED XineramaQueryScreens: /CP/X11/lib/libXcursor.so.1: undefined symbol: XineramaQueryScreens
+[X] [RWMAIN] dlsym FAILED _XineramaQueryScreens: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XineramaQueryScreens
+[X] [RWMAIN] dlsym FAILED XIQueryDevice: /CP/X11/lib/libX11.so.6: undefined symbol: XIQueryDevice
+[X] [RWMAIN] dlsym FAILED _XIQueryDevice: /CP/X11/lib/libX11.so.6: undefined symbol: _XIQueryDevice
+[X] [RWMAIN] dlsym FAILED XIQueryDevice: /CP/X11/lib/libXext.so.6: undefined symbol: XIQueryDevice
+[X] [RWMAIN] dlsym FAILED _XIQueryDevice: /CP/X11/lib/libXext.so.6: undefined symbol: _XIQueryDevice
+[X] [RWMAIN] dlsym FAILED XIQueryDevice: /CP/X11/lib/libXcursor.so.1: undefined symbol: XIQueryDevice
+[X] [RWMAIN] dlsym FAILED _XIQueryDevice: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XIQueryDevice
+[X] [RWMAIN] dlsym FAILED XIQueryDevice: /CP/X11/lib/libXinerama.so.1: undefined symbol: XIQueryDevice
+[X] [RWMAIN] dlsym FAILED _XIQueryDevice: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XIQueryDevice
+[X] [RWMAIN] dlsym FAILED XIQueryDevice: /CP/X11/lib/libXrandr.so.2: undefined symbol: XIQueryDevice
+[X] [RWMAIN] dlsym FAILED _XIQueryDevice: /CP/X11/lib/libXrandr.so.2: undefined symbol: _XIQueryDevice
+[X] [RWMAIN] dlsym FAILED XIFreeDeviceInfo: /CP/X11/lib/libX11.so.6: undefined symbol: XIFreeDeviceInfo
+[X] [RWMAIN] dlsym FAILED _XIFreeDeviceInfo: /CP/X11/lib/libX11.so.6: undefined symbol: _XIFreeDeviceInfo
+[X] [RWMAIN] dlsym FAILED XIFreeDeviceInfo: /CP/X11/lib/libXext.so.6: undefined symbol: XIFreeDeviceInfo
+[X] [RWMAIN] dlsym FAILED _XIFreeDeviceInfo: /CP/X11/lib/libXext.so.6: undefined symbol: _XIFreeDeviceInfo
+[X] [RWMAIN] dlsym FAILED XIFreeDeviceInfo: /CP/X11/lib/libXcursor.so.1: undefined symbol: XIFreeDeviceInfo
+[X] [RWMAIN] dlsym FAILED _XIFreeDeviceInfo: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XIFreeDeviceInfo
+[X] [RWMAIN] dlsym FAILED XIFreeDeviceInfo: /CP/X11/lib/libXinerama.so.1: undefined symbol: XIFreeDeviceInfo
+[X] [RWMAIN] dlsym FAILED _XIFreeDeviceInfo: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XIFreeDeviceInfo
+[X] [RWMAIN] dlsym FAILED XIFreeDeviceInfo: /CP/X11/lib/libXrandr.so.2: undefined symbol: XIFreeDeviceInfo
+[X] [RWMAIN] dlsym FAILED _XIFreeDeviceInfo: /CP/X11/lib/libXrandr.so.2: undefined symbol: _XIFreeDeviceInfo
+[X] [RWMAIN] dlsym FAILED XISelectEvents: /CP/X11/lib/libX11.so.6: undefined symbol: XISelectEvents
+[X] [RWMAIN] dlsym FAILED _XISelectEvents: /CP/X11/lib/libX11.so.6: undefined symbol: _XISelectEvents
+[X] [RWMAIN] dlsym FAILED XISelectEvents: /CP/X11/lib/libXext.so.6: undefined symbol: XISelectEvents
+[X] [RWMAIN] dlsym FAILED _XISelectEvents: /CP/X11/lib/libXext.so.6: undefined symbol: _XISelectEvents
+[X] [RWMAIN] dlsym FAILED XISelectEvents: /CP/X11/lib/libXcursor.so.1: undefined symbol: XISelectEvents
+[X] [RWMAIN] dlsym FAILED _XISelectEvents: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XISelectEvents
+[X] [RWMAIN] dlsym FAILED XISelectEvents: /CP/X11/lib/libXinerama.so.1: undefined symbol: XISelectEvents
+[X] [RWMAIN] dlsym FAILED _XISelectEvents: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XISelectEvents
+[X] [RWMAIN] dlsym FAILED XISelectEvents: /CP/X11/lib/libXrandr.so.2: undefined symbol: XISelectEvents
+[X] [RWMAIN] dlsym FAILED _XISelectEvents: /CP/X11/lib/libXrandr.so.2: undefined symbol: _XISelectEvents
+[X] [RWMAIN] dlsym FAILED XIGrabTouchBegin: /CP/X11/lib/libX11.so.6: undefined symbol: XIGrabTouchBegin
+[X] [RWMAIN] dlsym FAILED _XIGrabTouchBegin: /CP/X11/lib/libX11.so.6: undefined symbol: _XIGrabTouchBegin
+[X] [RWMAIN] dlsym FAILED XIGrabTouchBegin: /CP/X11/lib/libXext.so.6: undefined symbol: XIGrabTouchBegin
+[X] [RWMAIN] dlsym FAILED _XIGrabTouchBegin: /CP/X11/lib/libXext.so.6: undefined symbol: _XIGrabTouchBegin
+[X] [RWMAIN] dlsym FAILED XIGrabTouchBegin: /CP/X11/lib/libXcursor.so.1: undefined symbol: XIGrabTouchBegin
+[X] [RWMAIN] dlsym FAILED _XIGrabTouchBegin: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XIGrabTouchBegin
+[X] [RWMAIN] dlsym FAILED XIGrabTouchBegin: /CP/X11/lib/libXinerama.so.1: undefined symbol: XIGrabTouchBegin
+[X] [RWMAIN] dlsym FAILED _XIGrabTouchBegin: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XIGrabTouchBegin
+[X] [RWMAIN] dlsym FAILED XIGrabTouchBegin: /CP/X11/lib/libXrandr.so.2: undefined symbol: XIGrabTouchBegin
+[X] [RWMAIN] dlsym FAILED _XIGrabTouchBegin: /CP/X11/lib/libXrandr.so.2: undefined symbol: _XIGrabTouchBegin
+[X] [RWMAIN] dlsym FAILED XIUngrabTouchBegin: /CP/X11/lib/libX11.so.6: undefined symbol: XIUngrabTouchBegin
+[X] [RWMAIN] dlsym FAILED _XIUngrabTouchBegin: /CP/X11/lib/libX11.so.6: undefined symbol: _XIUngrabTouchBegin
+[X] [RWMAIN] dlsym FAILED XIUngrabTouchBegin: /CP/X11/lib/libXext.so.6: undefined symbol: XIUngrabTouchBegin
+[X] [RWMAIN] dlsym FAILED _XIUngrabTouchBegin: /CP/X11/lib/libXext.so.6: undefined symbol: _XIUngrabTouchBegin
+[X] [RWMAIN] dlsym FAILED XIUngrabTouchBegin: /CP/X11/lib/libXcursor.so.1: undefined symbol: XIUngrabTouchBegin
+[X] [RWMAIN] dlsym FAILED _XIUngrabTouchBegin: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XIUngrabTouchBegin
+[X] [RWMAIN] dlsym FAILED XIUngrabTouchBegin: /CP/X11/lib/libXinerama.so.1: undefined symbol: XIUngrabTouchBegin
+[X] [RWMAIN] dlsym FAILED _XIUngrabTouchBegin: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XIUngrabTouchBegin
+[X] [RWMAIN] dlsym FAILED XIUngrabTouchBegin: /CP/X11/lib/libXrandr.so.2: undefined symbol: XIUngrabTouchBegin
+[X] [RWMAIN] dlsym FAILED _XIUngrabTouchBegin: /CP/X11/lib/libXrandr.so.2: undefined symbol: _XIUngrabTouchBegin
+[X] [RWMAIN] dlsym FAILED XIQueryVersion: /CP/X11/lib/libX11.so.6: undefined symbol: XIQueryVersion
+[X] [RWMAIN] dlsym FAILED _XIQueryVersion: /CP/X11/lib/libX11.so.6: undefined symbol: _XIQueryVersion
+[X] [RWMAIN] dlsym FAILED XIQueryVersion: /CP/X11/lib/libXext.so.6: undefined symbol: XIQueryVersion
+[X] [RWMAIN] dlsym FAILED _XIQueryVersion: /CP/X11/lib/libXext.so.6: undefined symbol: _XIQueryVersion
+[X] [RWMAIN] dlsym FAILED XIQueryVersion: /CP/X11/lib/libXcursor.so.1: undefined symbol: XIQueryVersion
+[X] [RWMAIN] dlsym FAILED _XIQueryVersion: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XIQueryVersion
+[X] [RWMAIN] dlsym FAILED XIQueryVersion: /CP/X11/lib/libXinerama.so.1: undefined symbol: XIQueryVersion
+[X] [RWMAIN] dlsym FAILED _XIQueryVersion: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XIQueryVersion
+[X] [RWMAIN] dlsym FAILED XIQueryVersion: /CP/X11/lib/libXrandr.so.2: undefined symbol: XIQueryVersion
+[X] [RWMAIN] dlsym FAILED _XIQueryVersion: /CP/X11/lib/libXrandr.so.2: undefined symbol: _XIQueryVersion
+[X] [RWMAIN] dlsym FAILED XIGetSelectedEvents: /CP/X11/lib/libX11.so.6: undefined symbol: XIGetSelectedEvents
+[X] [RWMAIN] dlsym FAILED _XIGetSelectedEvents: /CP/X11/lib/libX11.so.6: undefined symbol: _XIGetSelectedEvents
+[X] [RWMAIN] dlsym FAILED XIGetSelectedEvents: /CP/X11/lib/libXext.so.6: undefined symbol: XIGetSelectedEvents
+[X] [RWMAIN] dlsym FAILED _XIGetSelectedEvents: /CP/X11/lib/libXext.so.6: undefined symbol: _XIGetSelectedEvents
+[X] [RWMAIN] dlsym FAILED XIGetSelectedEvents: /CP/X11/lib/libXcursor.so.1: undefined symbol: XIGetSelectedEvents
+[X] [RWMAIN] dlsym FAILED _XIGetSelectedEvents: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XIGetSelectedEvents
+[X] [RWMAIN] dlsym FAILED XIGetSelectedEvents: /CP/X11/lib/libXinerama.so.1: undefined symbol: XIGetSelectedEvents
+[X] [RWMAIN] dlsym FAILED _XIGetSelectedEvents: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XIGetSelectedEvents
+[X] [RWMAIN] dlsym FAILED XIGetSelectedEvents: /CP/X11/lib/libXrandr.so.2: undefined symbol: XIGetSelectedEvents
+[X] [RWMAIN] dlsym FAILED _XIGetSelectedEvents: /CP/X11/lib/libXrandr.so.2: undefined symbol: _XIGetSelectedEvents
+[X] [RWMAIN] dlsym FAILED XRRQueryVersion: /CP/X11/lib/libX11.so.6: undefined symbol: XRRQueryVersion
+[X] [RWMAIN] dlsym FAILED _XRRQueryVersion: /CP/X11/lib/libX11.so.6: undefined symbol: _XRRQueryVersion
+[X] [RWMAIN] dlsym FAILED XRRQueryVersion: /CP/X11/lib/libXext.so.6: undefined symbol: XRRQueryVersion
+[X] [RWMAIN] dlsym FAILED _XRRQueryVersion: /CP/X11/lib/libXext.so.6: undefined symbol: _XRRQueryVersion
+[X] [RWMAIN] dlsym FAILED XRRQueryVersion: /CP/X11/lib/libXcursor.so.1: undefined symbol: XRRQueryVersion
+[X] [RWMAIN] dlsym FAILED _XRRQueryVersion: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XRRQueryVersion
+[X] [RWMAIN] dlsym FAILED XRRQueryVersion: /CP/X11/lib/libXinerama.so.1: undefined symbol: XRRQueryVersion
+[X] [RWMAIN] dlsym FAILED _XRRQueryVersion: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XRRQueryVersion
+[X] [RWMAIN] dlsym FAILED XRRGetScreenInfo: /CP/X11/lib/libX11.so.6: undefined symbol: XRRGetScreenInfo
+[X] [RWMAIN] dlsym FAILED _XRRGetScreenInfo: /CP/X11/lib/libX11.so.6: undefined symbol: _XRRGetScreenInfo
+[X] [RWMAIN] dlsym FAILED XRRGetScreenInfo: /CP/X11/lib/libXext.so.6: undefined symbol: XRRGetScreenInfo
+[X] [RWMAIN] dlsym FAILED _XRRGetScreenInfo: /CP/X11/lib/libXext.so.6: undefined symbol: _XRRGetScreenInfo
+[X] [RWMAIN] dlsym FAILED XRRGetScreenInfo: /CP/X11/lib/libXcursor.so.1: undefined symbol: XRRGetScreenInfo
+[X] [RWMAIN] dlsym FAILED _XRRGetScreenInfo: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XRRGetScreenInfo
+[X] [RWMAIN] dlsym FAILED XRRGetScreenInfo: /CP/X11/lib/libXinerama.so.1: undefined symbol: XRRGetScreenInfo
+[X] [RWMAIN] dlsym FAILED _XRRGetScreenInfo: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XRRGetScreenInfo
+[X] [RWMAIN] dlsym FAILED XRRConfigCurrentConfiguration: /CP/X11/lib/libX11.so.6: undefined symbol: XRRConfigCurrentConfiguration
+[X] [RWMAIN] dlsym FAILED _XRRConfigCurrentConfiguration: /CP/X11/lib/libX11.so.6: undefined symbol: _XRRConfigCurrentConfiguration
+[X] [RWMAIN] dlsym FAILED XRRConfigCurrentConfiguration: /CP/X11/lib/libXext.so.6: undefined symbol: XRRConfigCurrentConfiguration
+[X] [RWMAIN] dlsym FAILED _XRRConfigCurrentConfiguration: /CP/X11/lib/libXext.so.6: undefined symbol: _XRRConfigCurrentConfiguration
+[X] [RWMAIN] dlsym FAILED XRRConfigCurrentConfiguration: /CP/X11/lib/libXcursor.so.1: undefined symbol: XRRConfigCurrentConfiguration
+[X] [RWMAIN] dlsym FAILED _XRRConfigCurrentConfiguration: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XRRConfigCurrentConfiguration
+[X] [RWMAIN] dlsym FAILED XRRConfigCurrentConfiguration: /CP/X11/lib/libXinerama.so.1: undefined symbol: XRRConfigCurrentConfiguration
+[X] [RWMAIN] dlsym FAILED _XRRConfigCurrentConfiguration: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XRRConfigCurrentConfiguration
+[X] [RWMAIN] dlsym FAILED XRRConfigCurrentRate: /CP/X11/lib/libX11.so.6: undefined symbol: XRRConfigCurrentRate
+[X] [RWMAIN] dlsym FAILED _XRRConfigCurrentRate: /CP/X11/lib/libX11.so.6: undefined symbol: _XRRConfigCurrentRate
+[X] [RWMAIN] dlsym FAILED XRRConfigCurrentRate: /CP/X11/lib/libXext.so.6: undefined symbol: XRRConfigCurrentRate
+[X] [RWMAIN] dlsym FAILED _XRRConfigCurrentRate: /CP/X11/lib/libXext.so.6: undefined symbol: _XRRConfigCurrentRate
+[X] [RWMAIN] dlsym FAILED XRRConfigCurrentRate: /CP/X11/lib/libXcursor.so.1: undefined symbol: XRRConfigCurrentRate
+[X] [RWMAIN] dlsym FAILED _XRRConfigCurrentRate: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XRRConfigCurrentRate
+[X] [RWMAIN] dlsym FAILED XRRConfigCurrentRate: /CP/X11/lib/libXinerama.so.1: undefined symbol: XRRConfigCurrentRate
+[X] [RWMAIN] dlsym FAILED _XRRConfigCurrentRate: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XRRConfigCurrentRate
+[X] [RWMAIN] dlsym FAILED XRRConfigRates: /CP/X11/lib/libX11.so.6: undefined symbol: XRRConfigRates
+[X] [RWMAIN] dlsym FAILED _XRRConfigRates: /CP/X11/lib/libX11.so.6: undefined symbol: _XRRConfigRates
+[X] [RWMAIN] dlsym FAILED XRRConfigRates: /CP/X11/lib/libXext.so.6: undefined symbol: XRRConfigRates
+[X] [RWMAIN] dlsym FAILED _XRRConfigRates: /CP/X11/lib/libXext.so.6: undefined symbol: _XRRConfigRates
+[X] [RWMAIN] dlsym FAILED XRRConfigRates: /CP/X11/lib/libXcursor.so.1: undefined symbol: XRRConfigRates
+[X] [RWMAIN] dlsym FAILED _XRRConfigRates: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XRRConfigRates
+[X] [RWMAIN] dlsym FAILED XRRConfigRates: /CP/X11/lib/libXinerama.so.1: undefined symbol: XRRConfigRates
+[X] [RWMAIN] dlsym FAILED _XRRConfigRates: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XRRConfigRates
+[X] [RWMAIN] dlsym FAILED XRRConfigSizes: /CP/X11/lib/libX11.so.6: undefined symbol: XRRConfigSizes
+[X] [RWMAIN] dlsym FAILED _XRRConfigSizes: /CP/X11/lib/libX11.so.6: undefined symbol: _XRRConfigSizes
+[X] [RWMAIN] dlsym FAILED XRRConfigSizes: /CP/X11/lib/libXext.so.6: undefined symbol: XRRConfigSizes
+[X] [RWMAIN] dlsym FAILED _XRRConfigSizes: /CP/X11/lib/libXext.so.6: undefined symbol: _XRRConfigSizes
+[X] [RWMAIN] dlsym FAILED XRRConfigSizes: /CP/X11/lib/libXcursor.so.1: undefined symbol: XRRConfigSizes
+[X] [RWMAIN] dlsym FAILED _XRRConfigSizes: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XRRConfigSizes
+[X] [RWMAIN] dlsym FAILED XRRConfigSizes: /CP/X11/lib/libXinerama.so.1: undefined symbol: XRRConfigSizes
+[X] [RWMAIN] dlsym FAILED _XRRConfigSizes: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XRRConfigSizes
+[X] [RWMAIN] dlsym FAILED XRRSetScreenConfigAndRate: /CP/X11/lib/libX11.so.6: undefined symbol: XRRSetScreenConfigAndRate
+[X] [RWMAIN] dlsym FAILED _XRRSetScreenConfigAndRate: /CP/X11/lib/libX11.so.6: undefined symbol: _XRRSetScreenConfigAndRate
+[X] [RWMAIN] dlsym FAILED XRRSetScreenConfigAndRate: /CP/X11/lib/libXext.so.6: undefined symbol: XRRSetScreenConfigAndRate
+[X] [RWMAIN] dlsym FAILED _XRRSetScreenConfigAndRate: /CP/X11/lib/libXext.so.6: undefined symbol: _XRRSetScreenConfigAndRate
+[X] [RWMAIN] dlsym FAILED XRRSetScreenConfigAndRate: /CP/X11/lib/libXcursor.so.1: undefined symbol: XRRSetScreenConfigAndRate
+[X] [RWMAIN] dlsym FAILED _XRRSetScreenConfigAndRate: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XRRSetScreenConfigAndRate
+[X] [RWMAIN] dlsym FAILED XRRSetScreenConfigAndRate: /CP/X11/lib/libXinerama.so.1: undefined symbol: XRRSetScreenConfigAndRate
+[X] [RWMAIN] dlsym FAILED _XRRSetScreenConfigAndRate: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XRRSetScreenConfigAndRate
+[X] [RWMAIN] dlsym FAILED XRRFreeScreenConfigInfo: /CP/X11/lib/libX11.so.6: undefined symbol: XRRFreeScreenConfigInfo
+[X] [RWMAIN] dlsym FAILED _XRRFreeScreenConfigInfo: /CP/X11/lib/libX11.so.6: undefined symbol: _XRRFreeScreenConfigInfo
+[X] [RWMAIN] dlsym FAILED XRRFreeScreenConfigInfo: /CP/X11/lib/libXext.so.6: undefined symbol: XRRFreeScreenConfigInfo
+[X] [RWMAIN] dlsym FAILED _XRRFreeScreenConfigInfo: /CP/X11/lib/libXext.so.6: undefined symbol: _XRRFreeScreenConfigInfo
+[X] [RWMAIN] dlsym FAILED XRRFreeScreenConfigInfo: /CP/X11/lib/libXcursor.so.1: undefined symbol: XRRFreeScreenConfigInfo
+[X] [RWMAIN] dlsym FAILED _XRRFreeScreenConfigInfo: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XRRFreeScreenConfigInfo
+[X] [RWMAIN] dlsym FAILED XRRFreeScreenConfigInfo: /CP/X11/lib/libXinerama.so.1: undefined symbol: XRRFreeScreenConfigInfo
+[X] [RWMAIN] dlsym FAILED _XRRFreeScreenConfigInfo: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XRRFreeScreenConfigInfo
+[X] [RWMAIN] dlsym FAILED XRRSetScreenSize: /CP/X11/lib/libX11.so.6: undefined symbol: XRRSetScreenSize
+[X] [RWMAIN] dlsym FAILED _XRRSetScreenSize: /CP/X11/lib/libX11.so.6: undefined symbol: _XRRSetScreenSize
+[X] [RWMAIN] dlsym FAILED XRRSetScreenSize: /CP/X11/lib/libXext.so.6: undefined symbol: XRRSetScreenSize
+[X] [RWMAIN] dlsym FAILED _XRRSetScreenSize: /CP/X11/lib/libXext.so.6: undefined symbol: _XRRSetScreenSize
+[X] [RWMAIN] dlsym FAILED XRRSetScreenSize: /CP/X11/lib/libXcursor.so.1: undefined symbol: XRRSetScreenSize
+[X] [RWMAIN] dlsym FAILED _XRRSetScreenSize: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XRRSetScreenSize
+[X] [RWMAIN] dlsym FAILED XRRSetScreenSize: /CP/X11/lib/libXinerama.so.1: undefined symbol: XRRSetScreenSize
+[X] [RWMAIN] dlsym FAILED _XRRSetScreenSize: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XRRSetScreenSize
+[X] [RWMAIN] dlsym FAILED XRRGetScreenSizeRange: /CP/X11/lib/libX11.so.6: undefined symbol: XRRGetScreenSizeRange
+[X] [RWMAIN] dlsym FAILED _XRRGetScreenSizeRange: /CP/X11/lib/libX11.so.6: undefined symbol: _XRRGetScreenSizeRange
+[X] [RWMAIN] dlsym FAILED XRRGetScreenSizeRange: /CP/X11/lib/libXext.so.6: undefined symbol: XRRGetScreenSizeRange
+[X] [RWMAIN] dlsym FAILED _XRRGetScreenSizeRange: /CP/X11/lib/libXext.so.6: undefined symbol: _XRRGetScreenSizeRange
+[X] [RWMAIN] dlsym FAILED XRRGetScreenSizeRange: /CP/X11/lib/libXcursor.so.1: undefined symbol: XRRGetScreenSizeRange
+[X] [RWMAIN] dlsym FAILED _XRRGetScreenSizeRange: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XRRGetScreenSizeRange
+[X] [RWMAIN] dlsym FAILED XRRGetScreenSizeRange: /CP/X11/lib/libXinerama.so.1: undefined symbol: XRRGetScreenSizeRange
+[X] [RWMAIN] dlsym FAILED _XRRGetScreenSizeRange: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XRRGetScreenSizeRange
+[X] [RWMAIN] dlsym FAILED XRRGetScreenResources: /CP/X11/lib/libX11.so.6: undefined symbol: XRRGetScreenResources
+[X] [RWMAIN] dlsym FAILED _XRRGetScreenResources: /CP/X11/lib/libX11.so.6: undefined symbol: _XRRGetScreenResources
+[X] [RWMAIN] dlsym FAILED XRRGetScreenResources: /CP/X11/lib/libXext.so.6: undefined symbol: XRRGetScreenResources
+[X] [RWMAIN] dlsym FAILED _XRRGetScreenResources: /CP/X11/lib/libXext.so.6: undefined symbol: _XRRGetScreenResources
+[X] [RWMAIN] dlsym FAILED XRRGetScreenResources: /CP/X11/lib/libXcursor.so.1: undefined symbol: XRRGetScreenResources
+[X] [RWMAIN] dlsym FAILED _XRRGetScreenResources: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XRRGetScreenResources
+[X] [RWMAIN] dlsym FAILED XRRGetScreenResources: /CP/X11/lib/libXinerama.so.1: undefined symbol: XRRGetScreenResources
+[X] [RWMAIN] dlsym FAILED _XRRGetScreenResources: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XRRGetScreenResources
+[X] [RWMAIN] dlsym FAILED XRRGetScreenResourcesCurrent: /CP/X11/lib/libX11.so.6: undefined symbol: XRRGetScreenResourcesCurrent
+[X] [RWMAIN] dlsym FAILED _XRRGetScreenResourcesCurrent: /CP/X11/lib/libX11.so.6: undefined symbol: _XRRGetScreenResourcesCurrent
+[X] [RWMAIN] dlsym FAILED XRRGetScreenResourcesCurrent: /CP/X11/lib/libXext.so.6: undefined symbol: XRRGetScreenResourcesCurrent
+[X] [RWMAIN] dlsym FAILED _XRRGetScreenResourcesCurrent: /CP/X11/lib/libXext.so.6: undefined symbol: _XRRGetScreenResourcesCurrent
+[X] [RWMAIN] dlsym FAILED XRRGetScreenResourcesCurrent: /CP/X11/lib/libXcursor.so.1: undefined symbol: XRRGetScreenResourcesCurrent
+[X] [RWMAIN] dlsym FAILED _XRRGetScreenResourcesCurrent: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XRRGetScreenResourcesCurrent
+[X] [RWMAIN] dlsym FAILED XRRGetScreenResourcesCurrent: /CP/X11/lib/libXinerama.so.1: undefined symbol: XRRGetScreenResourcesCurrent
+[X] [RWMAIN] dlsym FAILED _XRRGetScreenResourcesCurrent: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XRRGetScreenResourcesCurrent
+[X] [RWMAIN] dlsym FAILED XRRFreeScreenResources: /CP/X11/lib/libX11.so.6: undefined symbol: XRRFreeScreenResources
+[X] [RWMAIN] dlsym FAILED _XRRFreeScreenResources: /CP/X11/lib/libX11.so.6: undefined symbol: _XRRFreeScreenResources
+[X] [RWMAIN] dlsym FAILED XRRFreeScreenResources: /CP/X11/lib/libXext.so.6: undefined symbol: XRRFreeScreenResources
+[X] [RWMAIN] dlsym FAILED _XRRFreeScreenResources: /CP/X11/lib/libXext.so.6: undefined symbol: _XRRFreeScreenResources
+[X] [RWMAIN] dlsym FAILED XRRFreeScreenResources: /CP/X11/lib/libXcursor.so.1: undefined symbol: XRRFreeScreenResources
+[X] [RWMAIN] dlsym FAILED _XRRFreeScreenResources: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XRRFreeScreenResources
+[X] [RWMAIN] dlsym FAILED XRRFreeScreenResources: /CP/X11/lib/libXinerama.so.1: undefined symbol: XRRFreeScreenResources
+[X] [RWMAIN] dlsym FAILED _XRRFreeScreenResources: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XRRFreeScreenResources
+[X] [RWMAIN] dlsym FAILED XRRGetOutputInfo: /CP/X11/lib/libX11.so.6: undefined symbol: XRRGetOutputInfo
+[X] [RWMAIN] dlsym FAILED _XRRGetOutputInfo: /CP/X11/lib/libX11.so.6: undefined symbol: _XRRGetOutputInfo
+[X] [RWMAIN] dlsym FAILED XRRGetOutputInfo: /CP/X11/lib/libXext.so.6: undefined symbol: XRRGetOutputInfo
+[X] [RWMAIN] dlsym FAILED _XRRGetOutputInfo: /CP/X11/lib/libXext.so.6: undefined symbol: _XRRGetOutputInfo
+[X] [RWMAIN] dlsym FAILED XRRGetOutputInfo: /CP/X11/lib/libXcursor.so.1: undefined symbol: XRRGetOutputInfo
+[X] [RWMAIN] dlsym FAILED _XRRGetOutputInfo: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XRRGetOutputInfo
+[X] [RWMAIN] dlsym FAILED XRRGetOutputInfo: /CP/X11/lib/libXinerama.so.1: undefined symbol: XRRGetOutputInfo
+[X] [RWMAIN] dlsym FAILED _XRRGetOutputInfo: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XRRGetOutputInfo
+[X] [RWMAIN] dlsym FAILED XRRFreeOutputInfo: /CP/X11/lib/libX11.so.6: undefined symbol: XRRFreeOutputInfo
+[X] [RWMAIN] dlsym FAILED _XRRFreeOutputInfo: /CP/X11/lib/libX11.so.6: undefined symbol: _XRRFreeOutputInfo
+[X] [RWMAIN] dlsym FAILED XRRFreeOutputInfo: /CP/X11/lib/libXext.so.6: undefined symbol: XRRFreeOutputInfo
+[X] [RWMAIN] dlsym FAILED _XRRFreeOutputInfo: /CP/X11/lib/libXext.so.6: undefined symbol: _XRRFreeOutputInfo
+[X] [RWMAIN] dlsym FAILED XRRFreeOutputInfo: /CP/X11/lib/libXcursor.so.1: undefined symbol: XRRFreeOutputInfo
+[X] [RWMAIN] dlsym FAILED _XRRFreeOutputInfo: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XRRFreeOutputInfo
+[X] [RWMAIN] dlsym FAILED XRRFreeOutputInfo: /CP/X11/lib/libXinerama.so.1: undefined symbol: XRRFreeOutputInfo
+[X] [RWMAIN] dlsym FAILED _XRRFreeOutputInfo: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XRRFreeOutputInfo
+[X] [RWMAIN] dlsym FAILED XRRGetCrtcInfo: /CP/X11/lib/libX11.so.6: undefined symbol: XRRGetCrtcInfo
+[X] [RWMAIN] dlsym FAILED _XRRGetCrtcInfo: /CP/X11/lib/libX11.so.6: undefined symbol: _XRRGetCrtcInfo
+[X] [RWMAIN] dlsym FAILED XRRGetCrtcInfo: /CP/X11/lib/libXext.so.6: undefined symbol: XRRGetCrtcInfo
+[X] [RWMAIN] dlsym FAILED _XRRGetCrtcInfo: /CP/X11/lib/libXext.so.6: undefined symbol: _XRRGetCrtcInfo
+[X] [RWMAIN] dlsym FAILED XRRGetCrtcInfo: /CP/X11/lib/libXcursor.so.1: undefined symbol: XRRGetCrtcInfo
+[X] [RWMAIN] dlsym FAILED _XRRGetCrtcInfo: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XRRGetCrtcInfo
+[X] [RWMAIN] dlsym FAILED XRRGetCrtcInfo: /CP/X11/lib/libXinerama.so.1: undefined symbol: XRRGetCrtcInfo
+[X] [RWMAIN] dlsym FAILED _XRRGetCrtcInfo: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XRRGetCrtcInfo
+[X] [RWMAIN] dlsym FAILED XRRFreeCrtcInfo: /CP/X11/lib/libX11.so.6: undefined symbol: XRRFreeCrtcInfo
+[X] [RWMAIN] dlsym FAILED _XRRFreeCrtcInfo: /CP/X11/lib/libX11.so.6: undefined symbol: _XRRFreeCrtcInfo
+[X] [RWMAIN] dlsym FAILED XRRFreeCrtcInfo: /CP/X11/lib/libXext.so.6: undefined symbol: XRRFreeCrtcInfo
+[X] [RWMAIN] dlsym FAILED _XRRFreeCrtcInfo: /CP/X11/lib/libXext.so.6: undefined symbol: _XRRFreeCrtcInfo
+[X] [RWMAIN] dlsym FAILED XRRFreeCrtcInfo: /CP/X11/lib/libXcursor.so.1: undefined symbol: XRRFreeCrtcInfo
+[X] [RWMAIN] dlsym FAILED _XRRFreeCrtcInfo: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XRRFreeCrtcInfo
+[X] [RWMAIN] dlsym FAILED XRRFreeCrtcInfo: /CP/X11/lib/libXinerama.so.1: undefined symbol: XRRFreeCrtcInfo
+[X] [RWMAIN] dlsym FAILED _XRRFreeCrtcInfo: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XRRFreeCrtcInfo
+[X] [RWMAIN] dlsym FAILED XRRSetCrtcConfig: /CP/X11/lib/libX11.so.6: undefined symbol: XRRSetCrtcConfig
+[X] [RWMAIN] dlsym FAILED _XRRSetCrtcConfig: /CP/X11/lib/libX11.so.6: undefined symbol: _XRRSetCrtcConfig
+[X] [RWMAIN] dlsym FAILED XRRSetCrtcConfig: /CP/X11/lib/libXext.so.6: undefined symbol: XRRSetCrtcConfig
+[X] [RWMAIN] dlsym FAILED _XRRSetCrtcConfig: /CP/X11/lib/libXext.so.6: undefined symbol: _XRRSetCrtcConfig
+[X] [RWMAIN] dlsym FAILED XRRSetCrtcConfig: /CP/X11/lib/libXcursor.so.1: undefined symbol: XRRSetCrtcConfig
+[X] [RWMAIN] dlsym FAILED _XRRSetCrtcConfig: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XRRSetCrtcConfig
+[X] [RWMAIN] dlsym FAILED XRRSetCrtcConfig: /CP/X11/lib/libXinerama.so.1: undefined symbol: XRRSetCrtcConfig
+[X] [RWMAIN] dlsym FAILED _XRRSetCrtcConfig: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XRRSetCrtcConfig
+[X] [RWMAIN] dlsym FAILED XRRListOutputProperties: /CP/X11/lib/libX11.so.6: undefined symbol: XRRListOutputProperties
+[X] [RWMAIN] dlsym FAILED _XRRListOutputProperties: /CP/X11/lib/libX11.so.6: undefined symbol: _XRRListOutputProperties
+[X] [RWMAIN] dlsym FAILED XRRListOutputProperties: /CP/X11/lib/libXext.so.6: undefined symbol: XRRListOutputProperties
+[X] [RWMAIN] dlsym FAILED _XRRListOutputProperties: /CP/X11/lib/libXext.so.6: undefined symbol: _XRRListOutputProperties
+[X] [RWMAIN] dlsym FAILED XRRListOutputProperties: /CP/X11/lib/libXcursor.so.1: undefined symbol: XRRListOutputProperties
+[X] [RWMAIN] dlsym FAILED _XRRListOutputProperties: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XRRListOutputProperties
+[X] [RWMAIN] dlsym FAILED XRRListOutputProperties: /CP/X11/lib/libXinerama.so.1: undefined symbol: XRRListOutputProperties
+[X] [RWMAIN] dlsym FAILED _XRRListOutputProperties: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XRRListOutputProperties
+[X] [RWMAIN] dlsym FAILED XRRQueryOutputProperty: /CP/X11/lib/libX11.so.6: undefined symbol: XRRQueryOutputProperty
+[X] [RWMAIN] dlsym FAILED _XRRQueryOutputProperty: /CP/X11/lib/libX11.so.6: undefined symbol: _XRRQueryOutputProperty
+[X] [RWMAIN] dlsym FAILED XRRQueryOutputProperty: /CP/X11/lib/libXext.so.6: undefined symbol: XRRQueryOutputProperty
+[X] [RWMAIN] dlsym FAILED _XRRQueryOutputProperty: /CP/X11/lib/libXext.so.6: undefined symbol: _XRRQueryOutputProperty
+[X] [RWMAIN] dlsym FAILED XRRQueryOutputProperty: /CP/X11/lib/libXcursor.so.1: undefined symbol: XRRQueryOutputProperty
+[X] [RWMAIN] dlsym FAILED _XRRQueryOutputProperty: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XRRQueryOutputProperty
+[X] [RWMAIN] dlsym FAILED XRRQueryOutputProperty: /CP/X11/lib/libXinerama.so.1: undefined symbol: XRRQueryOutputProperty
+[X] [RWMAIN] dlsym FAILED _XRRQueryOutputProperty: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XRRQueryOutputProperty
+[X] [RWMAIN] dlsym FAILED XRRGetOutputProperty: /CP/X11/lib/libX11.so.6: undefined symbol: XRRGetOutputProperty
+[X] [RWMAIN] dlsym FAILED _XRRGetOutputProperty: /CP/X11/lib/libX11.so.6: undefined symbol: _XRRGetOutputProperty
+[X] [RWMAIN] dlsym FAILED XRRGetOutputProperty: /CP/X11/lib/libXext.so.6: undefined symbol: XRRGetOutputProperty
+[X] [RWMAIN] dlsym FAILED _XRRGetOutputProperty: /CP/X11/lib/libXext.so.6: undefined symbol: _XRRGetOutputProperty
+[X] [RWMAIN] dlsym FAILED XRRGetOutputProperty: /CP/X11/lib/libXcursor.so.1: undefined symbol: XRRGetOutputProperty
+[X] [RWMAIN] dlsym FAILED _XRRGetOutputProperty: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XRRGetOutputProperty
+[X] [RWMAIN] dlsym FAILED XRRGetOutputProperty: /CP/X11/lib/libXinerama.so.1: undefined symbol: XRRGetOutputProperty
+[X] [RWMAIN] dlsym FAILED _XRRGetOutputProperty: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XRRGetOutputProperty
+[X] [RWMAIN] dlsym FAILED XRRGetOutputPrimary: /CP/X11/lib/libX11.so.6: undefined symbol: XRRGetOutputPrimary
+[X] [RWMAIN] dlsym FAILED _XRRGetOutputPrimary: /CP/X11/lib/libX11.so.6: undefined symbol: _XRRGetOutputPrimary
+[X] [RWMAIN] dlsym FAILED XRRGetOutputPrimary: /CP/X11/lib/libXext.so.6: undefined symbol: XRRGetOutputPrimary
+[X] [RWMAIN] dlsym FAILED _XRRGetOutputPrimary: /CP/X11/lib/libXext.so.6: undefined symbol: _XRRGetOutputPrimary
+[X] [RWMAIN] dlsym FAILED XRRGetOutputPrimary: /CP/X11/lib/libXcursor.so.1: undefined symbol: XRRGetOutputPrimary
+[X] [RWMAIN] dlsym FAILED _XRRGetOutputPrimary: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XRRGetOutputPrimary
+[X] [RWMAIN] dlsym FAILED XRRGetOutputPrimary: /CP/X11/lib/libXinerama.so.1: undefined symbol: XRRGetOutputPrimary
+[X] [RWMAIN] dlsym FAILED _XRRGetOutputPrimary: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XRRGetOutputPrimary
+[X] [RWMAIN] dlsym FAILED XRRGetCrtcTransform: /CP/X11/lib/libX11.so.6: undefined symbol: XRRGetCrtcTransform
+[X] [RWMAIN] dlsym FAILED _XRRGetCrtcTransform: /CP/X11/lib/libX11.so.6: undefined symbol: _XRRGetCrtcTransform
+[X] [RWMAIN] dlsym FAILED XRRGetCrtcTransform: /CP/X11/lib/libXext.so.6: undefined symbol: XRRGetCrtcTransform
+[X] [RWMAIN] dlsym FAILED _XRRGetCrtcTransform: /CP/X11/lib/libXext.so.6: undefined symbol: _XRRGetCrtcTransform
+[X] [RWMAIN] dlsym FAILED XRRGetCrtcTransform: /CP/X11/lib/libXcursor.so.1: undefined symbol: XRRGetCrtcTransform
+[X] [RWMAIN] dlsym FAILED _XRRGetCrtcTransform: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XRRGetCrtcTransform
+[X] [RWMAIN] dlsym FAILED XRRGetCrtcTransform: /CP/X11/lib/libXinerama.so.1: undefined symbol: XRRGetCrtcTransform
+[X] [RWMAIN] dlsym FAILED _XRRGetCrtcTransform: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XRRGetCrtcTransform
+[X] [RWMAIN] dlsym FAILED XScreenSaverQueryExtension: /CP/X11/lib/libX11.so.6: undefined symbol: XScreenSaverQueryExtension
+[X] [RWMAIN] dlsym FAILED _XScreenSaverQueryExtension: /CP/X11/lib/libX11.so.6: undefined symbol: _XScreenSaverQueryExtension
+[X] [RWMAIN] dlsym FAILED XScreenSaverQueryExtension: /CP/X11/lib/libXext.so.6: undefined symbol: XScreenSaverQueryExtension
+[X] [RWMAIN] dlsym FAILED _XScreenSaverQueryExtension: /CP/X11/lib/libXext.so.6: undefined symbol: _XScreenSaverQueryExtension
+[X] [RWMAIN] dlsym FAILED XScreenSaverQueryExtension: /CP/X11/lib/libXcursor.so.1: undefined symbol: XScreenSaverQueryExtension
+[X] [RWMAIN] dlsym FAILED _XScreenSaverQueryExtension: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XScreenSaverQueryExtension
+[X] [RWMAIN] dlsym FAILED XScreenSaverQueryExtension: /CP/X11/lib/libXinerama.so.1: undefined symbol: XScreenSaverQueryExtension
+[X] [RWMAIN] dlsym FAILED _XScreenSaverQueryExtension: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XScreenSaverQueryExtension
+[X] [RWMAIN] dlsym FAILED XScreenSaverQueryExtension: /CP/X11/lib/libXrandr.so.2: undefined symbol: XScreenSaverQueryExtension
+[X] [RWMAIN] dlsym FAILED _XScreenSaverQueryExtension: /CP/X11/lib/libXrandr.so.2: undefined symbol: _XScreenSaverQueryExtension
+[X] [RWMAIN] dlsym FAILED XScreenSaverQueryVersion: /CP/X11/lib/libX11.so.6: undefined symbol: XScreenSaverQueryVersion
+[X] [RWMAIN] dlsym FAILED _XScreenSaverQueryVersion: /CP/X11/lib/libX11.so.6: undefined symbol: _XScreenSaverQueryVersion
+[X] [RWMAIN] dlsym FAILED XScreenSaverQueryVersion: /CP/X11/lib/libXext.so.6: undefined symbol: XScreenSaverQueryVersion
+[X] [RWMAIN] dlsym FAILED _XScreenSaverQueryVersion: /CP/X11/lib/libXext.so.6: undefined symbol: _XScreenSaverQueryVersion
+[X] [RWMAIN] dlsym FAILED XScreenSaverQueryVersion: /CP/X11/lib/libXcursor.so.1: undefined symbol: XScreenSaverQueryVersion
+[X] [RWMAIN] dlsym FAILED _XScreenSaverQueryVersion: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XScreenSaverQueryVersion
+[X] [RWMAIN] dlsym FAILED XScreenSaverQueryVersion: /CP/X11/lib/libXinerama.so.1: undefined symbol: XScreenSaverQueryVersion
+[X] [RWMAIN] dlsym FAILED _XScreenSaverQueryVersion: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XScreenSaverQueryVersion
+[X] [RWMAIN] dlsym FAILED XScreenSaverQueryVersion: /CP/X11/lib/libXrandr.so.2: undefined symbol: XScreenSaverQueryVersion
+[X] [RWMAIN] dlsym FAILED _XScreenSaverQueryVersion: /CP/X11/lib/libXrandr.so.2: undefined symbol: _XScreenSaverQueryVersion
+[X] [RWMAIN] dlsym FAILED XScreenSaverSuspend: /CP/X11/lib/libX11.so.6: undefined symbol: XScreenSaverSuspend
+[X] [RWMAIN] dlsym FAILED _XScreenSaverSuspend: /CP/X11/lib/libX11.so.6: undefined symbol: _XScreenSaverSuspend
+[X] [RWMAIN] dlsym FAILED XScreenSaverSuspend: /CP/X11/lib/libXext.so.6: undefined symbol: XScreenSaverSuspend
+[X] [RWMAIN] dlsym FAILED _XScreenSaverSuspend: /CP/X11/lib/libXext.so.6: undefined symbol: _XScreenSaverSuspend
+[X] [RWMAIN] dlsym FAILED XScreenSaverSuspend: /CP/X11/lib/libXcursor.so.1: undefined symbol: XScreenSaverSuspend
+[X] [RWMAIN] dlsym FAILED _XScreenSaverSuspend: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XScreenSaverSuspend
+[X] [RWMAIN] dlsym FAILED XScreenSaverSuspend: /CP/X11/lib/libXinerama.so.1: undefined symbol: XScreenSaverSuspend
+[X] [RWMAIN] dlsym FAILED _XScreenSaverSuspend: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XScreenSaverSuspend
+[X] [RWMAIN] dlsym FAILED XScreenSaverSuspend: /CP/X11/lib/libXrandr.so.2: undefined symbol: XScreenSaverSuspend
+[X] [RWMAIN] dlsym FAILED _XScreenSaverSuspend: /CP/X11/lib/libXrandr.so.2: undefined symbol: _XScreenSaverSuspend
+[X] [RWMAIN] dlsym FAILED XShapeCombineMask: /CP/X11/lib/libX11.so.6: undefined symbol: XShapeCombineMask
+[X] [RWMAIN] dlsym FAILED _XShapeCombineMask: /CP/X11/lib/libX11.so.6: undefined symbol: _XShapeCombineMask
+[X] [RWMAIN] dlsym FAILED XF86VidModeGetAllModeLines: /CP/X11/lib/libX11.so.6: undefined symbol: XF86VidModeGetAllModeLines
+[X] [RWMAIN] dlsym FAILED _XF86VidModeGetAllModeLines: /CP/X11/lib/libX11.so.6: undefined symbol: _XF86VidModeGetAllModeLines
+[X] [RWMAIN] dlsym FAILED XF86VidModeGetAllModeLines: /CP/X11/lib/libXext.so.6: undefined symbol: XF86VidModeGetAllModeLines
+[X] [RWMAIN] dlsym FAILED _XF86VidModeGetAllModeLines: /CP/X11/lib/libXext.so.6: undefined symbol: _XF86VidModeGetAllModeLines
+[X] [RWMAIN] dlsym FAILED XF86VidModeGetAllModeLines: /CP/X11/lib/libXcursor.so.1: undefined symbol: XF86VidModeGetAllModeLines
+[X] [RWMAIN] dlsym FAILED _XF86VidModeGetAllModeLines: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XF86VidModeGetAllModeLines
+[X] [RWMAIN] dlsym FAILED XF86VidModeGetAllModeLines: /CP/X11/lib/libXinerama.so.1: undefined symbol: XF86VidModeGetAllModeLines
+[X] [RWMAIN] dlsym FAILED _XF86VidModeGetAllModeLines: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XF86VidModeGetAllModeLines
+[X] [RWMAIN] dlsym FAILED XF86VidModeGetAllModeLines: /CP/X11/lib/libXrandr.so.2: undefined symbol: XF86VidModeGetAllModeLines
+[X] [RWMAIN] dlsym FAILED _XF86VidModeGetAllModeLines: /CP/X11/lib/libXrandr.so.2: undefined symbol: _XF86VidModeGetAllModeLines
+[X] [RWMAIN] dlsym FAILED XF86VidModeGetModeLine: /CP/X11/lib/libX11.so.6: undefined symbol: XF86VidModeGetModeLine
+[X] [RWMAIN] dlsym FAILED _XF86VidModeGetModeLine: /CP/X11/lib/libX11.so.6: undefined symbol: _XF86VidModeGetModeLine
+[X] [RWMAIN] dlsym FAILED XF86VidModeGetModeLine: /CP/X11/lib/libXext.so.6: undefined symbol: XF86VidModeGetModeLine
+[X] [RWMAIN] dlsym FAILED _XF86VidModeGetModeLine: /CP/X11/lib/libXext.so.6: undefined symbol: _XF86VidModeGetModeLine
+[X] [RWMAIN] dlsym FAILED XF86VidModeGetModeLine: /CP/X11/lib/libXcursor.so.1: undefined symbol: XF86VidModeGetModeLine
+[X] [RWMAIN] dlsym FAILED _XF86VidModeGetModeLine: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XF86VidModeGetModeLine
+[X] [RWMAIN] dlsym FAILED XF86VidModeGetModeLine: /CP/X11/lib/libXinerama.so.1: undefined symbol: XF86VidModeGetModeLine
+[X] [RWMAIN] dlsym FAILED _XF86VidModeGetModeLine: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XF86VidModeGetModeLine
+[X] [RWMAIN] dlsym FAILED XF86VidModeGetModeLine: /CP/X11/lib/libXrandr.so.2: undefined symbol: XF86VidModeGetModeLine
+[X] [RWMAIN] dlsym FAILED _XF86VidModeGetModeLine: /CP/X11/lib/libXrandr.so.2: undefined symbol: _XF86VidModeGetModeLine
+[X] [RWMAIN] dlsym FAILED XF86VidModeGetViewPort: /CP/X11/lib/libX11.so.6: undefined symbol: XF86VidModeGetViewPort
+[X] [RWMAIN] dlsym FAILED _XF86VidModeGetViewPort: /CP/X11/lib/libX11.so.6: undefined symbol: _XF86VidModeGetViewPort
+[X] [RWMAIN] dlsym FAILED XF86VidModeGetViewPort: /CP/X11/lib/libXext.so.6: undefined symbol: XF86VidModeGetViewPort
+[X] [RWMAIN] dlsym FAILED _XF86VidModeGetViewPort: /CP/X11/lib/libXext.so.6: undefined symbol: _XF86VidModeGetViewPort
+[X] [RWMAIN] dlsym FAILED XF86VidModeGetViewPort: /CP/X11/lib/libXcursor.so.1: undefined symbol: XF86VidModeGetViewPort
+[X] [RWMAIN] dlsym FAILED _XF86VidModeGetViewPort: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XF86VidModeGetViewPort
+[X] [RWMAIN] dlsym FAILED XF86VidModeGetViewPort: /CP/X11/lib/libXinerama.so.1: undefined symbol: XF86VidModeGetViewPort
+[X] [RWMAIN] dlsym FAILED _XF86VidModeGetViewPort: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XF86VidModeGetViewPort
+[X] [RWMAIN] dlsym FAILED XF86VidModeGetViewPort: /CP/X11/lib/libXrandr.so.2: undefined symbol: XF86VidModeGetViewPort
+[X] [RWMAIN] dlsym FAILED _XF86VidModeGetViewPort: /CP/X11/lib/libXrandr.so.2: undefined symbol: _XF86VidModeGetViewPort
+[X] [RWMAIN] dlsym FAILED XF86VidModeQueryExtension: /CP/X11/lib/libX11.so.6: undefined symbol: XF86VidModeQueryExtension
+[X] [RWMAIN] dlsym FAILED _XF86VidModeQueryExtension: /CP/X11/lib/libX11.so.6: undefined symbol: _XF86VidModeQueryExtension
+[X] [RWMAIN] dlsym FAILED XF86VidModeQueryExtension: /CP/X11/lib/libXext.so.6: undefined symbol: XF86VidModeQueryExtension
+[X] [RWMAIN] dlsym FAILED _XF86VidModeQueryExtension: /CP/X11/lib/libXext.so.6: undefined symbol: _XF86VidModeQueryExtension
+[X] [RWMAIN] dlsym FAILED XF86VidModeQueryExtension: /CP/X11/lib/libXcursor.so.1: undefined symbol: XF86VidModeQueryExtension
+[X] [RWMAIN] dlsym FAILED _XF86VidModeQueryExtension: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XF86VidModeQueryExtension
+[X] [RWMAIN] dlsym FAILED XF86VidModeQueryExtension: /CP/X11/lib/libXinerama.so.1: undefined symbol: XF86VidModeQueryExtension
+[X] [RWMAIN] dlsym FAILED _XF86VidModeQueryExtension: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XF86VidModeQueryExtension
+[X] [RWMAIN] dlsym FAILED XF86VidModeQueryExtension: /CP/X11/lib/libXrandr.so.2: undefined symbol: XF86VidModeQueryExtension
+[X] [RWMAIN] dlsym FAILED _XF86VidModeQueryExtension: /CP/X11/lib/libXrandr.so.2: undefined symbol: _XF86VidModeQueryExtension
+[X] [RWMAIN] dlsym FAILED XF86VidModeQueryVersion: /CP/X11/lib/libX11.so.6: undefined symbol: XF86VidModeQueryVersion
+[X] [RWMAIN] dlsym FAILED _XF86VidModeQueryVersion: /CP/X11/lib/libX11.so.6: undefined symbol: _XF86VidModeQueryVersion
+[X] [RWMAIN] dlsym FAILED XF86VidModeQueryVersion: /CP/X11/lib/libXext.so.6: undefined symbol: XF86VidModeQueryVersion
+[X] [RWMAIN] dlsym FAILED _XF86VidModeQueryVersion: /CP/X11/lib/libXext.so.6: undefined symbol: _XF86VidModeQueryVersion
+[X] [RWMAIN] dlsym FAILED XF86VidModeQueryVersion: /CP/X11/lib/libXcursor.so.1: undefined symbol: XF86VidModeQueryVersion
+[X] [RWMAIN] dlsym FAILED _XF86VidModeQueryVersion: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XF86VidModeQueryVersion
+[X] [RWMAIN] dlsym FAILED XF86VidModeQueryVersion: /CP/X11/lib/libXinerama.so.1: undefined symbol: XF86VidModeQueryVersion
+[X] [RWMAIN] dlsym FAILED _XF86VidModeQueryVersion: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XF86VidModeQueryVersion
+[X] [RWMAIN] dlsym FAILED XF86VidModeQueryVersion: /CP/X11/lib/libXrandr.so.2: undefined symbol: XF86VidModeQueryVersion
+[X] [RWMAIN] dlsym FAILED _XF86VidModeQueryVersion: /CP/X11/lib/libXrandr.so.2: undefined symbol: _XF86VidModeQueryVersion
+[X] [RWMAIN] dlsym FAILED XF86VidModeSwitchToMode: /CP/X11/lib/libX11.so.6: undefined symbol: XF86VidModeSwitchToMode
+[X] [RWMAIN] dlsym FAILED _XF86VidModeSwitchToMode: /CP/X11/lib/libX11.so.6: undefined symbol: _XF86VidModeSwitchToMode
+[X] [RWMAIN] dlsym FAILED XF86VidModeSwitchToMode: /CP/X11/lib/libXext.so.6: undefined symbol: XF86VidModeSwitchToMode
+[X] [RWMAIN] dlsym FAILED _XF86VidModeSwitchToMode: /CP/X11/lib/libXext.so.6: undefined symbol: _XF86VidModeSwitchToMode
+[X] [RWMAIN] dlsym FAILED XF86VidModeSwitchToMode: /CP/X11/lib/libXcursor.so.1: undefined symbol: XF86VidModeSwitchToMode
+[X] [RWMAIN] dlsym FAILED _XF86VidModeSwitchToMode: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XF86VidModeSwitchToMode
+[X] [RWMAIN] dlsym FAILED XF86VidModeSwitchToMode: /CP/X11/lib/libXinerama.so.1: undefined symbol: XF86VidModeSwitchToMode
+[X] [RWMAIN] dlsym FAILED _XF86VidModeSwitchToMode: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XF86VidModeSwitchToMode
+[X] [RWMAIN] dlsym FAILED XF86VidModeSwitchToMode: /CP/X11/lib/libXrandr.so.2: undefined symbol: XF86VidModeSwitchToMode
+[X] [RWMAIN] dlsym FAILED _XF86VidModeSwitchToMode: /CP/X11/lib/libXrandr.so.2: undefined symbol: _XF86VidModeSwitchToMode
+[X] [RWMAIN] dlsym FAILED XF86VidModeLockModeSwitch: /CP/X11/lib/libX11.so.6: undefined symbol: XF86VidModeLockModeSwitch
+[X] [RWMAIN] dlsym FAILED _XF86VidModeLockModeSwitch: /CP/X11/lib/libX11.so.6: undefined symbol: _XF86VidModeLockModeSwitch
+[X] [RWMAIN] dlsym FAILED XF86VidModeLockModeSwitch: /CP/X11/lib/libXext.so.6: undefined symbol: XF86VidModeLockModeSwitch
+[X] [RWMAIN] dlsym FAILED _XF86VidModeLockModeSwitch: /CP/X11/lib/libXext.so.6: undefined symbol: _XF86VidModeLockModeSwitch
+[X] [RWMAIN] dlsym FAILED XF86VidModeLockModeSwitch: /CP/X11/lib/libXcursor.so.1: undefined symbol: XF86VidModeLockModeSwitch
+[X] [RWMAIN] dlsym FAILED _XF86VidModeLockModeSwitch: /CP/X11/lib/libXcursor.so.1: undefined symbol: _XF86VidModeLockModeSwitch
+[X] [RWMAIN] dlsym FAILED XF86VidModeLockModeSwitch: /CP/X11/lib/libXinerama.so.1: undefined symbol: XF86VidModeLockModeSwitch
+[X] [RWMAIN] dlsym FAILED _XF86VidModeLockModeSwitch: /CP/X11/lib/libXinerama.so.1: undefined symbol: _XF86VidModeLockModeSwitch
+[X] [RWMAIN] dlsym FAILED XF86VidModeLockModeSwitch: /CP/X11/lib/libXrandr.so.2: undefined symbol: XF86VidModeLockModeSwitch
+[X] [RWMAIN] dlsym FAILED _XF86VidModeLockModeSwitch: /CP/X11/lib/libXrandr.so.2: undefined symbol: _XF86VidModeLockModeSwitch
+[BLKTOKW] waits=9216 halts=231 ipis=210 mean_us=28 max_us=21401 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=8985,26,112,90,3,0
+/LIB64/libudev.so.1
+[X] [RWMAIN] dlsym FAILED udev_device_get_action: /EXT/RimWorld/RimWorldLinux: undefined symbol: udev_device_get_action
+[X] [RWMAIN] dlsym FAILED _udev_device_get_action: /EXT/RimWorld/RimWorldLinux: undefined symbol: _udev_device_get_action
+[MPROT] a=0x1083DF4000 len=0x1000 prot=1 rc=0 r=0x1083DF4000+0x1000 rprot=1
+[MPROT] a=0x10883A6000 len=0x1FF000 prot=0 rc=0 r=0x10883A6000+0x1FF000 rprot=0
+[COW] va=0x00000010885AE000 r.base=0x00000010885A5000+0x000000000000C000 prot=3 flags=18 kind=7 ooff=0x00000000003A5000 leaf=0x0000000211438000 obj=0x0000000211438000 src=pagecache
+/LIB64/libz.so.1
+[COW] va=0x0000001083E0F000 r.base=0x0000001083E0F000+0x0000000000002000 prot=3 flags=18 kind=7 ooff=0x0000000000017000 leaf=0x0000000211427000 obj=0x0000000211427000 src=pagecache
+[MPROT] a=0x1083E0F000 len=0x2000 prot=1 rc=0 r=0x1083E0F000+0x2000 rprot=1
+[MPROT] a=0x10885A5000 len=0xA000 prot=1 rc=0 r=0x10885A5000+0xA000 rprot=1
+[TXT] n=1024 bad=0
+[JITA] claim base=0x10B8000000 size=0x8000000 anchor=0x1083E12000 gap=0x8000000
+[JITV] pid=17 n=0 hint=0x0 base=0x10B8000000 len=0x10000 d=0xB8000000 src=arena
+[JITS] n=1 first=0x10B8000000 last=0x10B8000000 span=0x0 span_mb=0
+[JIT] pid=17 hint=0x0 base=0x0x10B8000000 len=0x0x10000
+[LNR] path=/proc routed=0 rel=(null)
+[BLKTOKW] waits=10240 halts=231 ipis=210 mean_us=25 max_us=21401 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=10009,26,112,90,3,0
+[JITV] pid=17 n=1 hint=0x0 base=0x10B8010000 len=0x10000 d=0xB8010000 src=arena
+[JIT] pid=17 hint=0x0 base=0x0x10B8010000 len=0x0x10000
+[LMMAP] big pid=22 base=0x0x1120000000 len=0x0x8000000 prot=0 flags=0x0x4022
+/LIB64/libnss_files.so.2
+[COW] va=0x0000001083F86000 r.base=0x0000001083F86000+0x0000000000002000 prot=3 flags=18 kind=7 ooff=0x000000000000B000 leaf=0x0000000211FF6000 obj=0x0000000211FF6000 src=pagecache
+[MPROT] a=0x1083F86000 len=0x1000 prot=1 rc=0 r=0x1083F86000+0x1000 rprot=1
+[TXT] n=1536 bad=0
+[PUBS] n=12288 exec=4586 xzero=81 file_xzero=81 anon_xzero=4 xunv=0 idc=1658 idf=0 | fault_anon xzero=4 xunv=0 | img xzero=62 xunv=0 | img_pf xzero=19 xunv=0
+[COW] va=0x0000001083FBB000 r.base=0x0000001083FBB000+0x0000000000002000 prot=3 flags=18 kind=7 ooff=0x000000000002B000 leaf=0x000000021235A000 obj=0x000000021235A000 src=pagecache
+[MPROT] a=0x1083FBB000 len=0x2000 prot=1 rc=0 r=0x1083FBB000+0x2000 rprot=1
+[COW] va=0x0000001088E8D000 r.base=0x0000001088E8C000+0x0000000000003000 prot=3 flags=18 kind=7 ooff=0x000000000004F000 leaf=0x0000000212404000 obj=0x0000000212404000 src=pagecache
+[MPROT] a=0x1088E8C000 len=0x2000 prot=1 rc=0 r=0x1088E8C000+0x2000 rprot=1
+[FTMO] pid=17 cmd=0 abs=0 rt=0 to=100000000 now=12679
+[LMMAP] big pid=23 base=0x0x1124000000 len=0x0x4000000 prot=0 flags=0x0x4022
+[LMMAP] big pid=23 base=0x0x1128000000 len=0x0x1FFFF000 prot=0 flags=0x0x22
+[FTMO] pid=23 cmd=0 abs=0 rt=0 to=100000000 now=12682
+[FTMO] pid=17 cmd=0 abs=0 rt=0 to=100000000 now=12683
+[LMMAP] big pid=24 base=0x0x1140000000 len=0x0x8000000 prot=0 flags=0x0x4022
+[LMMAP] big pid=24 base=0x0x1144000000 len=0x0x1FFFF000 prot=0 flags=0x0x22
+[FTMO] pid=24 cmd=0 abs=0 rt=0 to=100000000 now=12685
+[FTMO] pid=17 cmd=0 abs=0 rt=0 to=100000000 now=12685
+[LMMAP] big pid=25 base=0x0x1144000000 len=0x0x4000000 prot=0 flags=0x0x4022
+[FTMO] pid=25 cmd=0 abs=0 rt=0 to=100000000 now=12688
+[FTMO] pid=17 cmd=0 abs=0 rt=0 to=100000000 now=12688
+[LMMAP] big pid=26 base=0x0x1160000000 len=0x0x8000000 prot=0 flags=0x0x4022
+[FTMO] pid=26 cmd=0 abs=0 rt=0 to=100000000 now=12690
+[FTMO] pid=17 cmd=0 abs=0 rt=0 to=100000000 now=12690
+[LMMAP] big pid=27 base=0x0x1164000000 len=0x0x4000000 prot=0 flags=0x0x4022
+[LMMAP] big pid=28 base=0x0x1168000000 len=0x0x8000000 prot=0 flags=0x0x4022
+[LMMAP] big pid=29 base=0x0x116C000000 len=0x0x4000000 prot=0 flags=0x0x4022
+[LMMAP] big pid=30 base=0x0x1170000000 len=0x0x8000000 prot=0 flags=0x0x4022
+[LMMAP] big pid=31 base=0x0x1174000000 len=0x0x4000000 prot=0 flags=0x0x4022
+[LMMAP] big pid=32 base=0x0x1178000000 len=0x0x8000000 prot=0 flags=0x0x4022
+[BLKTOKW] waits=11264 halts=231 ipis=210 mean_us=23 max_us=21401 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=11033,26,112,90,3,0
+[TXT] n=2048 bad=0
+[PBI] verify off=0x0x14A8000 probe_buf=0x0x212DA9000 src=0x0x212DA9000 dst=0x0x212DA6000 frame=2174377/2174374 ver_nz=3669 ver_sum=0x0x656F7 src_nz=3669 dst_nz=3669 dst_sum=0x0x656F7 same=1 buf=1 off=1 ver=1 pub=1
+/CP/VK/lib/libGL.so.1
+/CP/VK/lib/libgallium-26.2.6.so
+/CP/X11/lib/libxcb-glx.so.0
+[COW] va=0x0000001083FD7000 r.base=0x0000001083FD6000+0x0000000000003000 prot=3 flags=18 kind=7 ooff=0x0000000000016000 leaf=0x0000000212E6B000 obj=0x0000000212E6B000 src=pagecache
+/CP/X11/lib/libX11-xcb.so.1
+[COW] va=0x0000001083FDE000 r.base=0x0000001083FDC000+0x0000000000003000 prot=3 flags=18 kind=7 ooff=0x0000000000002000 leaf=0x0000000212E77000 obj=0x0000000212E77000 src=pagecache
+/CP/X11/lib/libxcb-shm.so.0
+/CP/X11/lib/libxcb-dri3.so.0
+/CP/X11/lib/libxcb-present.so.0
+/CP/X11/lib/libxcb-xfixes.so.0
+/CP/X11/lib/libxcb-sync.so.1
+/CP/X11/lib/libxshmfence.so.1
+[MPROT] a=0x108FF4C000 len=0x1000 prot=1 rc=0 r=0x108FF4C000+0x1000 rprot=1
+[MPROT] a=0x108FF47000 len=0x1000 prot=1 rc=0 r=0x108FF46000+0x2000 rprot=1
+[MPROT] a=0x108FF40000 len=0x1000 prot=1 rc=0 r=0x108FF3F000+0x2000 rprot=1
+[MPROT] a=0x1083FED000 len=0x1000 prot=1 rc=0 r=0x1083FED000+0x1000 rprot=1
+[MPROT] a=0x1083FE8000 len=0x1000 prot=1 rc=0 r=0x1083FE8000+0x1000 rprot=1
+[MPROT] a=0x1083FE2000 len=0x1000 prot=1 rc=0 r=0x1083FE2000+0x1000 rprot=1
+[MPROT] a=0x1083FDC000 len=0x1000 prot=1 rc=0 r=0x1083FDC000+0x1000 rprot=1
+[MPROT] a=0x1083FD6000 len=0x2000 prot=1 rc=0 r=0x1083FD6000+0x2000 rprot=1
+[BLKTOKW] waits=12288 halts=231 ipis=210 mean_us=21 max_us=21401 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=12057,26,112,90,3,0
+[MPROT] a=0x112BBD7000 len=0x7B000 prot=1 rc=0 r=0x112BBD7000+0x7B000 rprot=1
+[MPROT] a=0x108FF31000 len=0x6000 prot=1 rc=0 r=0x108FF31000+0x6000 rprot=1
+[LCOMPAT] readlink exe pid=17 bufsz=4095 -> 27
+[LNR] path=/sys/devices/system/cpu routed=0 rel=(null)
+/CP/VK/lib/libvulkan.so.1
+[MPROT] a=0x108FFE4000 len=0x3000 prot=1 rc=0 r=0x108FFE4000+0x3000 rprot=1
+[LNR] path=/etc/xdg/vulkan/implicit_layer.d routed=0 rel=(null)
+[LNR] path=/CP/VK/etc/vulkan/implicit_layer.d routed=0 rel=(null)
+[LNR] path=/etc/vulkan/implicit_layer.d routed=0 rel=(null)
+[LNR] path=/CP/VK/share/vulkan/implicit_layer.d routed=0 rel=(null)
+[LNR] path=/usr/local/share/vulkan/implicit_layer.d routed=0 rel=(null)
+[LNR] path=/usr/share/vulkan/implicit_layer.d routed=0 rel=(null)
+[LCOMPAT] readlink exe pid=17 bufsz=1024 -> 27
+[LNR] path=/etc/xdg/vulkan/implicit_layer.d routed=0 rel=(null)
+[LNR] path=/CP/VK/etc/vulkan/implicit_layer.d routed=0 rel=(null)
+[LNR] path=/etc/vulkan/implicit_layer.d routed=0 rel=(null)
+[LNR] path=/CP/VK/share/vulkan/implicit_layer.d routed=0 rel=(null)
+[LNR] path=/usr/local/share/vulkan/implicit_layer.d routed=0 rel=(null)
+[LNR] path=/usr/share/vulkan/implicit_layer.d routed=0 rel=(null)
+[LCOMPAT] readlink exe pid=17 bufsz=1024 -> 27
+/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json
+/CP/VK/lib/libvulkan_nouveau.so
+/CP/X11/lib/libxcb-randr.so.0
+[MPROT] a=0x112CCFB000 len=0x1000 prot=1 rc=0 r=0x112CCF8000+0x4000 rprot=1
+[MPROT] a=0x112CC74000 len=0x72000 prot=1 rc=0 r=0x112CC74000+0x72000 rprot=1
+/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json
+[LNR] path=/etc/xdg/vulkan/implicit_layer.d routed=0 rel=(null)
+[LNR] path=/CP/VK/etc/vulkan/implicit_layer.d routed=0 rel=(null)
+[LNR] path=/etc/vulkan/implicit_layer.d routed=0 rel=(null)
+[LNR] path=/CP/VK/share/vulkan/implicit_layer.d routed=0 rel=(null)
+[LNR] path=/usr/local/share/vulkan/implicit_layer.d routed=0 rel=(null)
+[LNR] path=/usr/share/vulkan/implicit_layer.d routed=0 rel=(null)
+[LCOMPAT] readlink exe pid=17 bufsz=1024 -> 27
+[LNR] path=/etc/xdg/vulkan/implicit_layer.d routed=0 rel=(null)
+[LNR] path=/CP/VK/etc/vulkan/implicit_layer.d routed=0 rel=(null)
+[LNR] path=/etc/vulkan/implicit_layer.d routed=0 rel=(null)
+[LNR] path=/CP/VK/share/vulkan/implicit_layer.d routed=0 rel=(null)
+[LCOMPAT] readlink exe pid=17 bufsz=1024 -> 27
+/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json
+[LCOMPAT] readlink exe pid=17 bufsz=1024 -> 27
+[LCOMPAT] readlink exe pid=17 bufsz=1024 -> 27
+[LCOMPAT] readlink exe pid=17 bufsz=1024 -> 27
+[LCOMPAT] readlink exe pid=17 bufsz=1024 -> 27
+[LCOMPAT] readlink exe pid=17 bufsz=1024 -> 27
+/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json
+[NV NVIF NEW #0x0000000000000001] route=0x0000000000000000 tok=0x0000000000000000 obj=0x0000001040245B60 h=0x0000000000000000 cls=0x0000000000000080 cs=0xFFFFFFFFFFFFFFFF
+[NV NVIF NEW #0x0000000000000002] route=0x00000000000000FF tok=0x0000000000000001 obj=0x0000001040245C7C h=0x00000000C1E00001 cls=0x000000000000C7B5 cs=0x0000000000000000
+[NV NVIF NEW #0x0000000000000003] route=0x00000000000000FF tok=0x0000000000000001 obj=0x0000001040245C7E h=0x00000000BEF0902D cls=0x000000000000902D cs=0x0000000000000000
+[NV NVIF NEW #0x0000000000000004] route=0x00000000000000FF tok=0x0000000000000001 obj=0x0000001040245C80 h=0x00000000BEF0003D cls=0x000000000000C997 cs=0x0000000000000000
+[NV NVIF NEW #0x0000000000000005] route=0x00000000000000FF tok=0x0000000000000001 obj=0x0000001040245C82 h=0x00000000BEF0323F cls=0x000000000000A140 cs=0x0000000000000000
+[NV NVIF NEW #0x0000000000000006] route=0x00000000000000FF tok=0x0000000000000001 obj=0x0000001040245C84 h=0x00000000BEF000C0 cls=0x000000000000C9C0 cs=0x0000000000000000
+[BLKTOKW] waits=13312 halts=231 ipis=210 mean_us=19 max_us=21401 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=13081,26,112,90,3,0
+[LCOMPAT] ENOSYS nr=285 name=/EXT/RimWorld/RimWorldLinux pid=17 rip=0x1080115196 rdi=0xC
+[NV NVIF NEW #0x0000000000000007] route=0x0000000000000000 tok=0x0000000000000000 obj=0x000000104028B240 h=0x0000000000000000 cls=0x0000000000000080 cs=0xFFFFFFFFFFFFFFFF
+[NV NVIF NEW #0x0000000000000008] route=0x00000000000000FF tok=0x0000000000000001 obj=0x00000010402499EC h=0x00000000C1E00002 cls=0x000000000000C7B5 cs=0x0000000000000000
+[NV NVIF NEW #0x0000000000000009] route=0x00000000000000FF tok=0x0000000000000001 obj=0x00000010402499EE h=0x00000000BEF0902D cls=0x000000000000902D cs=0x0000000000000000
+[NV NVIF NEW #0x000000000000000A] route=0x00000000000000FF tok=0x0000000000000001 obj=0x00000010402499F0 h=0x00000000BEF0003D cls=0x000000000000C997 cs=0x0000000000000000
+[NV NVIF NEW #0x000000000000000B] route=0x00000000000000FF tok=0x0000000000000001 obj=0x00000010402499F2 h=0x00000000BEF0323F cls=0x000000000000A140 cs=0x0000000000000000
+[NV NVIF NEW #0x000000000000000C] route=0x00000000000000FF tok=0x0000000000000001 obj=0x00000010402499F4 h=0x00000000BEF000C0 cls=0x000000000000C9C0 cs=0x0000000000000000
+[NV NVIF NEW #0x000000000000000D] route=0x00000000000000FF tok=0x0000000000000001 obj=0x00000010402499EC h=0x00000000C1E00003 cls=0x000000000000C7B5 cs=0x0000000000000000
+[NV NVIF NEW #0x000000000000000E] route=0x00000000000000FF tok=0x0000000000000002 obj=0x000000104028E63C h=0x00000000C1E00004 cls=0x000000000000C7B5 cs=0x0000000000000001
+[NV NVIF NEW #0x000000000000000F] route=0x00000000000000FF tok=0x0000000000000002 obj=0x000000104028E640 h=0x00000000BEF1003D cls=0x000000000000C997 cs=0x0000000000000001
+[NV NVIF NEW #0x0000000000000010] route=0x00000000000000FF tok=0x0000000000000002 obj=0x000000104028E644 h=0x00000000BEF100C0 cls=0x000000000000C9C0 cs=0x0000000000000001
+[NV EXEC #0x0000000000000001] ch=0x0000000000000002 eng=0x0000000000000001 np=0x0000000000000001 pb0=0x0000003FFFF20000 len0=0x000000000000418C wc=0x0000000000000000 w0=0x0000000000000000:0x0000000000000000 hww=0x0000000000000000 sc=0x0000000000000001 s0=0x0000000000000004:0x0000000000000001 slot=0x0000000000000001 sva=0x0000000030000008
+[NV] CLK(3d): valid=1 pstate=0x0x0000000000000001 gpc=2625MHz mclk=10501MHz sm=2625MHz busy=0% pwr=72435mW/450W temp=29C pcie=Gen4x16 bus_gen=0x0x0000000000333000 thr=0x0x0000000000000001
+[NV STAT] exec=1 mw_hw=0 mw_sw=0 vmb_2m=0 vmb_64k=13 vmb_4k=2
+[PUBS] n=16384 exec=5405 xzero=81 file_xzero=81 anon_xzero=4 xunv=0 idc=2477 idf=0 | fault_anon xzero=4 xunv=0 | img xzero=62 xunv=0 | img_pf xzero=19 xunv=0
+[P7] scanout X fullscreen window/size 8388611 125830200 seq=0
+[X] hobbyos: fullscreen window 0x800003 1920x1080
+[TXT] n=2560 bad=0
+[TXT] n=3072 bad=0
+[BLKTOKW] waits=14336 halts=233 ipis=215 mean_us=18 max_us=21401 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=14103,26,114,90,3,0
+[NV EXEC #0x0000000000000002] ch=0x0000000000000002 eng=0x0000000000000001 np=0x0000000000000001 pb0=0x0000003FFFF2418C len0=0x0000000000000050 wc=0x0000000000000000 w0=0x0000000000000000:0x0000000000000000 hww=0x0000000000000000 sc=0x0000000000000001 s0=0x0000000000000004:0x0000000000000002 slot=0x0000000000000002 sva=0x0000000030000010
+[NV EXEC #0x0000000000000003] ch=0x0000000000000002 eng=0x0000000000000001 np=0x0000000000000001 pb0=0x0000003FFFF00000 len0=0x0000000000000058 wc=0x0000000000000000 w0=0x0000000000000000:0x0000000000000000 hww=0x0000000000000000 sc=0x0000000000000001 s0=0x0000000000000007:0x0000000000000001 slot=0x0000000000000001 sva=0x0000000030000008
+/LIB64/libpulse-simple.so.0
+[MPROT] a=0x108FFEB000 len=0x1000 prot=1 rc=0 r=0x108FFEB000+0x1000 rprot=1
+/LIB64/libasound.so.2
+[MPROT] a=0x108FFEA000 len=0x1000 prot=1 rc=0 r=0x108FFEA000+0x1000 rprot=1
+/LIB64/libasound.so.2
+[MPROT] a=0x108FFEA000 len=0x1000 prot=1 rc=0 r=0x108FFEA000+0x1000 rprot=1
+/LIB64/libasound.so.2
+[MPROT] a=0x108FFEA000 len=0x1000 prot=1 rc=0 r=0x108FFEA000+0x1000 rprot=1
+/LIB64/libpulse-simple.so.0
+/LIB64/libasound.so.2
+/LIB64/libasound.so.2
+/LIB64/libasound.so.2
+[PUBS] n=20480 exec=6430 xzero=81 file_xzero=81 anon_xzero=4 xunv=0 idc=3502 idf=0 | fault_anon xzero=4 xunv=0 | img xzero=62 xunv=0 | img_pf xzero=19 xunv=0
+[BLKTOKW] waits=15360 halts=309 ipis=346 mean_us=19 max_us=21401 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=15051,29,187,90,3,0
+[SGS] pid=22 sig=30 st=8 susp=0 inh=0 pend=0x20000000 dir=0x20000000 mask=0x0
+[SGPS] pid=22 sig=30 ipc=0x1080206452 susp=0 st=3
+[SIGSP] pid=22 mask=0xFFFFFFFE7F7BBED9 pend=0x0 inh=1
+[SGS] pid=22 sig=24 st=5 susp=1 inh=1 pend=0x800000 dir=0x800000 mask=0xFFFFFFFE7F7BBED9
+[SIGW] pid=22 sig=24 wait_ms=1
+[SGPS] pid=22 sig=24 ipc=0x108004548A susp=0 st=3
+[SGY] pid=22 sig=24 rip=0x108004548A
+[TXT] n=3584 bad=0
+[JITV] pid=17 n=2 hint=0x10B8020000 base=0x10B8020000 len=0x10000 d=0xB8020000 src=arena
+[JIT] pid=17 hint=0x10B8020000 base=0x0x10B8020000 len=0x0x10000
+[SGS] pid=22 sig=30 st=8 susp=0 inh=0 pend=0x20000000 dir=0x20000000 mask=0x0
+[SGPS] pid=22 sig=30 ipc=0x1080206452 susp=0 st=3
+[SIGSP] pid=22 mask=0xFFFFFFFE7F7BBED9 pend=0x0 inh=1
+[SGS] pid=22 sig=24 st=5 susp=1 inh=1 pend=0x800000 dir=0x800000 mask=0xFFFFFFFE7F7BBED9
+[SIGW] pid=22 sig=24 wait_ms=2
+[SGPS] pid=22 sig=24 ipc=0x108004548A susp=0 st=3
+[SGY] pid=22 sig=24 rip=0x108004548A
+[SGS] pid=22 sig=30 st=8 susp=0 inh=0 pend=0x20000000 dir=0x20000000 mask=0x0
+[SGPS] pid=22 sig=30 ipc=0x1080206452 susp=0 st=3
+[SIGSP] pid=22 mask=0xFFFFFFFE7F7BBED9 pend=0x0 inh=1
+[SGS] pid=22 sig=24 st=5 susp=1 inh=1 pend=0x800000 dir=0x800000 mask=0xFFFFFFFE7F7BBED9
+[SIGW] pid=22 sig=24 wait_ms=1
+[SGPS] pid=22 sig=24 ipc=0x108004548A susp=0 st=3
+[SGY] pid=22 sig=24 rip=0x108004548A
+[SGS] pid=22 sig=30 st=8 susp=0 inh=0 pend=0x20000000 dir=0x20000000 mask=0x0
+[SGPS] pid=22 sig=30 ipc=0x1080206452 susp=0 st=3
+[SGS] pid=22 sig=24 st=5 susp=1 inh=1 pend=0x800000 dir=0x800000 mask=0xFFFFFFFE7F7BBED9
+[SIGW] pid=22 sig=24 wait_ms=1
+[SGPS] pid=22 sig=24 ipc=0x108004548A susp=0 st=3
+[SGY] pid=22 sig=24 rip=0x108004548A
+[SGS] pid=22 sig=30 st=8 susp=0 inh=0 pend=0x20000000 dir=0x20000000 mask=0x0
+[SGS] pid=22 sig=24 st=5 susp=1 inh=1 pend=0x800000 dir=0x800000 mask=0xFFFFFFFE7F7BBED9
+[SIGW] pid=22 sig=24 wait_ms=1
+[SGY] pid=22 sig=24 rip=0x108004548A
+[PUBS] n=24576 exec=6568 xzero=81 file_xzero=81 anon_xzero=30 xunv=0 idc=3614 idf=0 | fault_anon xzero=30 xunv=0 | img xzero=62 xunv=0 | img_pf xzero=19 xunv=0
+[PUBS] n=28672 exec=6568 xzero=81 file_xzero=81 anon_xzero=30 xunv=0 idc=3614 idf=0 | fault_anon xzero=30 xunv=0 | img xzero=62 xunv=0 | img_pf xzero=19 xunv=0
+[PUBS] n=32768 exec=6623 xzero=81 file_xzero=81 anon_xzero=31 xunv=0 idc=3668 idf=0 | fault_anon xzero=31 xunv=0 | img xzero=62 xunv=0 | img_pf xzero=19 xunv=0
+[BLKTOKW] waits=16384 halts=309 ipis=346 mean_us=17 max_us=21401 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=16075,29,187,90,3,0
+[SGS] pid=22 sig=30 st=8 susp=0 inh=0 pend=0x20000000 dir=0x20000000 mask=0x0
+[SGS] pid=22 sig=24 st=5 susp=1 inh=1 pend=0x800000 dir=0x800000 mask=0xFFFFFFFE7F7BBED9
+[SIGW] pid=22 sig=24 wait_ms=2
+[SGY] pid=22 sig=24 rip=0x108004548A
+[JITV] pid=17 n=3 hint=0x10B8030000 base=0x10B8030000 len=0x10000 d=0xB8030000 src=arena
+[JIT] pid=17 hint=0x10B8030000 base=0x0x10B8030000 len=0x0x10000
+[SGS] pid=23 sig=30 st=3 susp=0 inh=0 pend=0x20000000 dir=0x20000000 mask=0x0
+[FB] tid=23 key=0x10E009F100 sig=30 pend=0x0 mask=0x0 -> EINTR before park
+[SGPS] pid=23 sig=30 ipc=0x108011A95D susp=0 st=3
+[SIGSP] pid=23 mask=0xFFFFFFFE7F7BBED9 pend=0x0 inh=1
+[SGS] pid=23 sig=24 st=5 susp=1 inh=1 pend=0x800000 dir=0x800000 mask=0xFFFFFFFE7F7BBED9
+[SIGW] pid=23 sig=24 wait_ms=1
+[SGPS] pid=23 sig=24 ipc=0x108004548A susp=0 st=3
+[SIGW] pid=22 sig=24 wait_ms=4
+[SGY] pid=22 sig=24 rip=0x108004548A
+[SGY] pid=23 sig=24 rip=0x108004548A
+[NV EXEC #0x0000000000000004] ch=0x0000000000000002 eng=0x0000000000000001 np=0x0000000000000001 pb0=0x0000003FFFE20000 len0=0x0000000000000434 wc=0x0000000000000000 w0=0x0000000000000000:0x0000000000000000 hww=0x0000000000000000 sc=0x0000000000000001 s0=0x0000000000000007:0x0000000000000002 slot=0x0000000000000003 sva=0x0000000030000018
+[PUBS] n=36864 exec=6689 xzero=81 file_xzero=81 anon_xzero=44 xunv=0 idc=3721 idf=0 | fault_anon xzero=44 xunv=0 | img xzero=62 xunv=0 | img_pf xzero=19 xunv=0
+[NV EXEC #0x0000000000000005] ch=0x0000000000000002 eng=0x0000000000000001 np=0x0000000000000001 pb0=0x0000003FF7BD0000 len0=0x0000000000000058 wc=0x0000000000000000 w0=0x0000000000000000:0x0000000000000000 hww=0x0000000000000000 sc=0x0000000000000001 s0=0x0000000000000007:0x0000000000000003 slot=0x0000000000000001 sva=0x0000000030000008
+[NV EXEC #0x0000000000000006] ch=0x0000000000000002 eng=0x0000000000000001 np=0x0000000000000002 pb0=0x0000003FFB3F0000 len0=0x0000000000000040 wc=0x0000000000000000 w0=0x0000000000000000:0x0000000000000000 hww=0x0000000000000000 sc=0x0000000000000001 s0=0x0000000000000007:0x0000000000000004 slot=0x0000000000000003 sva=0x0000000030000018
+[SGS] pid=17 sig=30 st=8 susp=0 inh=0 pend=0x20000000 dir=0x20000000 mask=0x0
+[SGPS] pid=17 sig=30 ipc=0x108011A95D susp=0 st=3
+[SGS] pid=23 sig=30 st=8 susp=0 inh=0 pend=0x20000000 dir=0x20000000 mask=0x0
+[SGPS] pid=23 sig=30 ipc=0x108011A95D susp=0 st=3
+[SIGSP] pid=17 mask=0xFFFFFFFE7F7BBED9 pend=0x0 inh=1
+[SIGSP] pid=23 mask=0xFFFFFFFE7F7BBED9 pend=0x0 inh=1
+[SGS] pid=17 sig=24 st=5 susp=1 inh=1 pend=0x800000 dir=0x800000 mask=0xFFFFFFFE7F7BBED9
+[SIGW] pid=17 sig=24 wait_ms=3
+[SGS] pid=23 sig=24 st=5 susp=1 inh=1 pend=0x800000 dir=0x800000 mask=0xFFFFFFFE7F7BBED9
+[SIGW] pid=23 sig=24 wait_ms=4
+[SGPS] pid=17 sig=24 ipc=0x108004548A susp=0 st=3
+[SIGW] pid=22 sig=24 wait_ms=5
+[SGPS] pid=23 sig=24 ipc=0x108004548A susp=0 st=3
+[SGY] pid=22 sig=24 rip=0x108004548A
+[SGY] pid=17 sig=24 rip=0x108004548A
+[SGY] pid=23 sig=24 rip=0x108004548A
+[SGS] pid=55 sig=30 st=8 susp=0 inh=0 pend=0x20000000 dir=0x20000000 mask=0x0
+[SGPS] pid=55 sig=30 ipc=0x108011A95D susp=0 st=3
+[SGS] pid=23 sig=30 st=8 susp=0 inh=0 pend=0x20000000 dir=0x20000000 mask=0x0
+[SGPS] pid=23 sig=30 ipc=0x108011A95D susp=0 st=3
+[SIGSP] pid=55 mask=0xFFFFFFFE7F7BBED9 pend=0x0 inh=1
+[SIGSP] pid=23 mask=0xFFFFFFFE7F7BBED9 pend=0x0 inh=1
+[SGS] pid=55 sig=24 st=5 susp=1 inh=1 pend=0x800000 dir=0x800000 mask=0xFFFFFFFE7F7BBED9
+[SIGW] pid=55 sig=24 wait_ms=3
+[SGPS] pid=55 sig=24 ipc=0x108004548A susp=0 st=3
+[SGS] pid=23 sig=24 st=5 susp=1 inh=1 pend=0x800000 dir=0x800000 mask=0xFFFFFFFE7F7BBED9
+[SIGW] pid=23 sig=24 wait_ms=4
+[SGY] pid=55 sig=24 rip=0x108004548A
+[SIGW] pid=22 sig=24 wait_ms=6
+[SGPS] pid=23 sig=24 ipc=0x108004548A susp=0 st=3
+[SGY] pid=23 sig=24 rip=0x108004548A
+[KERNEL] pid=17 (/EXT/RimWorld/RimWorldLinux) memory fault VA=0x0000000000000000 PC=0x0000000000000000 rw=rx in=HOLE region=NONE rsp=0x00000017FFFFB318 live=38 inH=0 cr3frame=0x000000020B25C000 asroot=0x000000020B25C000 sys=228 ret=0x0000000000000000 rbx=0x0000001040327550 rdi=0x0000001040036F10 rsi=0x0000000000000000 rbp=0x0000000000000000 rbp0=<unreadable> -> killed
+[SIGDUMP] pid=17 tgid=17 nm=/EXT/RimWorld/RimWorldLinux rip=0x0000000000000000 rsp=0x00000017FFFFB318 cs=0x000000000000001B vec=14 err=0x0000000000000014 cr2=0x0000000000000000
+[SGPR] rax=0x0000001040327550 rbx=0x0000001040327550 rcx=0x0000000000000001 rdx=0x0000000000800003
+[SGPR] rsi=0x0000000000000000 rdi=0x0000001040036F10 rbp=0x0000000000000000 r8=0x00000017FFFFB320
+[SGPR] r9=0x0000001082A57360 r10=0x0000000000000000 r11=0x0000000000200246 r12=0x0000001040327450
+[SGPR] r13=0x0000000000000000 r14=0x0000001040036F10 r15=0x00000010400364F0
+[STK-100] 0x0000000000000000 0x0000001083D7EAFC 0x0000000000000001 0x0000000000000000 0x0000001040031700 0x00000000000003BC 0x0000001040036EE0 0x0000001040327450 0x0000000000000000 0x0000000000000000 0x0000001083C570D6 0x0000001040036EE0 0x000000100000A23F 0x0000000000000028 0x000000100000AE08 0x0000000000000001
+[STK-80] 0x0000001040036EE0 0x0000001040327450 0x0000000000000000 0x0000001083C68119 0x0000000000000001 0x0000000000000000 0x000000100000AE08 0x0000001040035B80 0x0000001040036F10 0x0000001040327450 0x0000000000000000 0x0000000000000000 0x00000010400364F0 0x0000000000000000 0x0000001083C68119 0x0000001082A570D8
+[SLOT-50] va=0x00000017FFFFB2C8 val=0x000000100000AE08 ==rsp=0 off=0x00000007FFFF0510
+[STK+00] 0x000000108237F0BA 0x0000000080000000 0x000000108237E645 0x0000001040036F10 0x0000001082324BC5 0x00000AA800000400 0x0000000000000001 0x000003BC00000000 0x0000000000000000 0x000000104003F5D0 0x00000010400364F0 0x0000001040327450 0x00000017FFFFB558 0x0000000000000000 0x000000108235D335 0x0000000000000007
+[SREG] va=0x00000017FFFFB318 base=0x00000017FF809000 len=0x00000000007F7000 off=0x00000000007F2318 prot=3 kind=stack
+[SREG] va=0x00000017FFFFB218 base=0x00000017FF809000 len=0x00000000007F7000 off=0x00000000007F2218 prot=3 kind=stack
+[SREG] va=0x00000017FFFFA318 base=0x00000017FF809000 len=0x00000000007F7000 off=0x00000000007F1318 prot=3 kind=stack
+[SREG] va=0x0000000000000000 region=NONE
+[SREG2F] probes=256 mapped=0 (window 0x2F000000..0x30000000)
+[SIGSIG] trapframe_images=0 first_cs_off=+0x0000000000000000
+[SRESUME] pid=17 hit=1 dist=0x0000000000000018 age_ms=30
+[LCOMPAT] fault sig=11 pid=17 tgid=17 tls=0x108021D740 live_fs=0x0x108021D740
+[SIGX] pid=17 tid=17 tgid=17 sig=11 code=1 addr=0x0x0 ipc=0x0x0 rsp=0x0x1083F75A38 h=0x0x10000067E0 alt=1 live=38
+[PANIC-SINK-VIOLATION] panic_puts from a returning path (suppressed=1)
+[BADIRET] about to return to an implausible user RIP=0x0000000000000000 cs=0x000000000000001B rsp=0x00000017FFFFB318 eflags=0x0000000000210246 cpu=0x0000000000000001
+[KERNEL] pid=17 (/EXT/RimWorld/RimWorldLinux) memory fault VA=0x0000000000000000 PC=0x0000000000000000 rw=rx in=HOLE region=NONE rsp=0x00000017FFFFB318 live=38 inH=0 cr3frame=0x000000020B25C000 asroot=0x000000020B25C000 sys=15 ret=0x000000000000003A rbx=0x0000001040327550 rdi=0x0000001040036F10 rsi=0x0000000000000000 rbp=0x0000000000000000 rbp0=<unreadable> -> killed
+[SIGDUMP] pid=17 tgid=17 nm=/EXT/RimWorld/RimWorldLinux rip=0x0000000000000000 rsp=0x00000017FFFFB318 cs=0x000000000000001B vec=14 err=0x0000000000000014 cr2=0x0000000000000000
+[SGPR] rax=0x0000001040327550 rbx=0x0000001040327550 rcx=0x0000000000000001 rdx=0x0000000000800003
+[SGPR] rsi=0x0000000000000000 rdi=0x0000001040036F10 rbp=0x0000000000000000 r8=0x00000017FFFFB320
+[SGPR] r9=0x0000001082A57360 r10=0x0000000000000000 r11=0x0000000000200246 r12=0x0000001040327450
+[SGPR] r13=0x0000000000000000 r14=0x0000001040036F10 r15=0x00000010400364F0
+[STK-100] 0x0000000000000000 0x0000001083D7EAFC 0x0000000000000001 0x0000000000000000 0x0000001040031700 0x00000000000003BC 0x0000001040036EE0 0x0000001040327450 0x0000000000000000 0x0000000000000000 0x0000001083C570D6 0x0000001040036EE0 0x000000100000A23F 0x0000000000000028 0x000000100000AE08 0x0000000000000001
+[STK-80] 0x0000001040036EE0 0x0000001040327450 0x0000000000000000 0x0000001083C68119 0x0000000000000001 0x0000000000000000 0x000000100000AE08 0x0000001040035B80 0x0000001040036F10 0x0000001040327450 0x0000000000000000 0x0000000000000000 0x00000010400364F0 0x0000000000000000 0x0000001083C68119 0x0000001082A570D8
+[SLOT-50] va=0x00000017FFFFB2C8 val=0x000000100000AE08 ==rsp=0 off=0x00000007FFFF0510
+[STK+00] 0x000000108237F0BA 0x0000000080000000 0x000000108237E645 0x0000001040036F10 0x0000001082324BC5 0x00000AA800000400 0x0000000000000001 0x000003BC00000000 0x0000000000000000 0x000000104003F5D0 0x00000010400364F0 0x0000001040327450 0x00000017FFFFB558 0x0000000000000000 0x000000108235D335 0x0000000000000007
+[SREG] va=0x00000017FFFFB318 base=0x00000017FF809000 len=0x00000000007F7000 off=0x00000000007F2318 prot=3 kind=stack
+[SREG] va=0x00000017FFFFB218 base=0x00000017FF809000 len=0x00000000007F7000 off=0x00000000007F2218 prot=3 kind=stack
+[SREG] va=0x00000017FFFFA318 base=0x00000017FF809000 len=0x00000000007F7000 off=0x00000000007F1318 prot=3 kind=stack
+[SREG] va=0x0000000000000000 region=NONE
+[SREG2F] probes=256 mapped=0 (window 0x2F000000..0x30000000)
+[SIGSIG] trapframe_images=0 first_cs_off=+0x0000000000000000
+[SRESUME] pid=17 hit=1 dist=0x0000000000000018 age_ms=65
+[LCOMPAT] fault sig=11 pid=17 tgid=17 tls=0x108021D740 live_fs=0x0x108021D740
+[LCOMPAT] fault-no-handler pid=17 sig=11 ipc=0x0x0 rsp=0x0x17FFFFB318 vec=14 cr2=0x0x0 live=38 -> default action
+[KERNEL] Process 17: /EXT/RimWorld/RimWorldLinux exited unexpectedly or gracefully.
+[EXITPC] pid=17 last_user_pc=0x1080045099 code=0x4000000B
+[P7] scanout X fullscreen window/size 4194660 125830200 seq=0
+[X] hobbyos: fullscreen window 0x400164 1920x1080
+[P7] scanout X fullscreen window/size 0 0 seq=0
+[X] hobbyos: fullscreen window 0x0 0x0
+[X] [RTX] END RimWorld pid=17 exit=0xb
+[X] [RTX] RW_PLAYER_LOG --- log head ---
+[KERNEL] Process 15: /RTXLAUNCH.BIN exited unexpectedly or gracefully.
+[X] [RWMAIN] dlsym FAILED mono_gc_set_heap_verifier_callback: /EXT/RimWorld/RimWorldLinux_Data/MonoBleedingEdge/x86_64/libmonobdwgc-2.0.so: undefined symbol: mono_gc_set_heap_verifier_callback
+[EXITPC] pid=15 last_user_pc=0x1000002A3F code=0x1
+[X] [RWMAIN] dlsym FAILED mono_gc_set_heap_validate_frequency: /EXT/RimWorld/RimWorldLinux_Data/MonoBleedingEdge/x86_64/libmonobdwgc-2.0.so: undefined symbol: mono_gc_set_heap_validate_frequency
+[AS-TD] tgid=17 nr=395 res=41921
+[X] Mono path[0] = '/EXT/RimWorld/RimWorldLinux_Data/Managed'
+[X] Mo
+[X] [RTX] DONE rc!=0
+[AS-TD] tgid=15 nr=3 res=39
+[XSESS] child pid=15 exited status=1
+[THRW] pid=17 ticks=500 run=0.46 ready=0.01 futex=10.51 blk 1:0.09 230:0.52 7:0.00 130:0.00 kern=0.40 trap=0.32 /EXT/RimWorld/RimWorldLinux
+[THRWK] pid=17 ksys 10:0.00 9:0.03 257:0.00 89:0.00 16:0.02 0:0.00 3:0.00 234:0.00 202:0.00
+[THRWT] pid=17 top 17:42/1/36/31(10=0,9=0,257=0,89=0) 52:2/0/2/0(9=2) 23:0/0/0/0
+[BLKTOKW] waits=16961 halts=320 ipis=369 mean_us=17 max_us=21401 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=16641,30,197,90,3,0
+[NFSIO] bytes=0x0x0000000000000000 rpcs=0x0x0000000000000000 ms=0x0x0000000000007530
+[WATCHDOG] console silent for more than 20s
+  [NFSIO] bytes=0x0x0000000000000000 rpcs=0x0x0000000000000000 uptime_ms=0x0x000000000000c352
+  CPU0 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=4 resume_sp=0x00000017fffffcc8 age_ms=6 syscall=76
+  CPU1 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=10 resume_sp=0x00000017fffffb48 age_ms=6 syscall=67
+  CPU2 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=4 resume_sp=0x00000017fffffcc8 age_ms=0 syscall=76
+  CPU3 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=2 resume_sp=0x00000017fffffd78 age_ms=-4 syscall=76
+  CPU4 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=10 resume_sp=0x00000017fffffb48 age_ms=-4 syscall=67
+  CPU5 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=2 resume_sp=0x00000017fffffd78 age_ms=-4 syscall=76
+  CPU6 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=4 resume_sp=0x00000017fffffcc8 age_ms=-4 syscall=76
+  CPU7 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=4 resume_sp=0x00000017fffffcc8 age_ms=-4 syscall=76
+  CSTK cpu1: 0x000000007003244a 0x0000000070031684 0x000000007003244a 0x0000000070032425 0x000000007000ed39 0x0000000070022057 0x0000000070046a6d 0x0000000070046d69 0x00000000700498ae 0x0000000070022057 0x0000000070046a6d 0x0000000070046d69 0x0000000070046d69 0x000000007001987d 0x00000000700188a6 0x000000007000c8ed
+  CDATA cpu1 cur~=0x0000000073d31df8: 0x000000007000c8ed 0x00000001000081a4 0x0000000000000000 0x0000000000000000 0x6b0c8d0b6b0c8d0b 0x000000006b0c8d0b 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x616c502f5458452f
+  CSTK cpu3: 0x000000007003244a 0x0000000070032425 0x0000000070031684 0x000000007003244a 0x0000000070032425 0x000000007002af8e 0x0000000070022057 0x00000000700188a6 0x0000000070019819 0x000000007001404c 0x000000007000ed39 0x000000007000e27d 0x000000007002e4a8 0x000000007002f7f8 0x000000007001b5fa 0x000000007002ef16
+  CDATA cpu3 cur~=0x0000000073d11638: 0x000000007002ef16 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x656d2f636f72702f 0x632f006f666e696d 0x7665642f30647261
+  CSTK cpu4: 0x000000007007398a 0x0000000070076951 0x000000007005ecbd 0x0000000070046a6d 0x0000000070046d69 0x00000000700498ae 0x0000000070031684 0x000000007003244a 0x0000000070032425 0x000000007002af8e 0x0000000070007a9a 0x0000000070022057 0x0000000070022057 0x000000007001baa8 0x000000007001baa8 0x0000000070019819
+  CDATA cpu4 cur~=0x0000000073d01e70: 0x0000000070019819 0x00000000700932ae 0x00000000fffffffe 0x000000007009838e 0x0000000073d01eb0 0x00000000700990fe 0x00000000fffffffe 0x00000000fffffffe 0x0000000073d023f0 0x00000000700e6b68 0xffffffff6b0be59e 0x0000003100000000
+  CSTK cpu5: 0x000000007007398a 0x0000000070076951 0x000000007005ecbd 0x0000000070046a6d 0x00000000700735a8 0x00000000700498ae 0x000000007003244a 0x0000000070032425 0x0000000070031684 0x000000007003244a 0x0000000070032425 0x000000007000725a 0x000000007000ed39 0x00000000700076a8 0x0000000070046a6d 0x0000000070022057
+  CDATA cpu5 cur~=0x0000000073cf2258: 0x0000000070022057 0x0000000000000008 0x000000021b02d000 0x0000000000000000 0x00001000000932ae 0xffff808000400000 0x0000000073bdc2d8 0x0000000073cf22b0 0x0000000073bdc2d8 0x06ebcb05a021c629 0x0000000073bdc2d8 0x00000005ef0b7000
+  CSTK cpu6: 0x000000007007398a 0x0000000070076951 0x000000007005ecbd 0x0000000070046a6d 0x0000000070046d69 0x00000000700498ae 0x000000007003244a 0x0000000070032425 0x000000007003ef85 0x0000000070031684 0x000000007003244a 0x0000000070032425 0x00000000700498ae 0x00000000700073ef 0x0000000070007a9a 0x000000007002af8e
+  CDATA cpu6 cur~=0x0000000073ce20b8: 0x000000007002af8e 0x000000000000027f 0x0000000000000000 0x0000000000000000 0x0002ffff00001fb3 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x0000000000000000
+  CSTK cpu7: 0x000000007003244a 0x000000007003ef85 0x0000000070031684 0x000000007003244a 0x0000000070032425 0x0000000070022057 0x0000000070022057 0x000000007001baa8 0x000000007001b615 0x000000007001404c 0x0000000070049a9b 0x0000000070049a9b 0x000000007001b5fa 0x000000007002e4a8 0x000000007002f7f8 0x000000007001bfc2
+  CDATA cpu7 cur~=0x0000000073cd1508: 0x000000007001bfc2 0x0000000073cd18f0 0x0000000073cd2300 0x0000000073cd2ce0 0x0000000070ea8180 0x0000000000000400 0x00000000ffffffff 0x0000000073cd2170 0x00000000700ef746 0x73cd190100000003 0x0000000000000000 0x0000000000000000
+[CONS] lines=815 user=543 forced=0 broken=0 raw=0 stale=0 evicted=0 split=0 usurped=0 stalls=3 stolen_ms=968 diag-off: pub=6876 mr=382 futex=0 alive=0 resume=18 blkd=10 pecow=0 anonf=6 pf=0 (CP_DIAG=all to print)
+[NFSIO] bytes=0x0x0000000000000000 rpcs=0x0x0000000000000000 ms=0x0x0000000000013882
+[WATCHDOG] console silent for more than 20s
+  [NFSIO] bytes=0x0x0000000000000000 rpcs=0x0x0000000000000000 uptime_ms=0x0x00000000000186a3
+  CPU0 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=2 resume_sp=0x00000017fffffd78 age_ms=4 syscall=76
+  CPU1 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=4 resume_sp=0x00000017fffffcc8 age_ms=4 syscall=76
+  CPU2 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=2 resume_sp=0x00000017fffffd78 age_ms=4 syscall=76
+  CPU3 rip=0x000000100000696d rflags=0x0000000000000246 vec=128 err=0x0000000000000000 cr2=0x00000010818f5dc0 pid=2 resume_pid=2 resume_sp=0x00000017fffffd78 age_ms=-6 syscall=76
+  CPU4 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=2 resume_sp=0x00000017fffffd78 age_ms=-6 syscall=76
+  CPU5 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=4 resume_sp=0x00000017fffffcc8 age_ms=0 syscall=76
+  CPU6 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=2 resume_sp=0x00000017fffffd78 age_ms=-6 syscall=76
+  CPU7 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=2 resume_sp=0x00000017fffffd78 age_ms=-6 syscall=76
+  CSTK cpu1: 0x000000007003244a 0x0000000070032425 0x0000000070031684 0x000000007003244a 0x0000000070032425 0x000000007000ed39 0x0000000070022057 0x0000000070046a6d 0x0000000070046d69 0x00000000700498ae 0x0000000070022057 0x0000000070046a6d 0x0000000070046d69 0x0000000070046d69 0x000000007001987d 0x00000000700188a6
+  CDATA cpu1 cur~=0x0000000073d31e98: 0x00000000700188a6 0x000181a40001e002 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x6b0c8d0b6b0c8d0b 0x000010006b0c8d0b 0x6172752f7665642f 0x000000006d6f646e 0x610072656b72616d 0x686361635f726564 0x0000000000070065
+  CSTK cpu2: 0x000000007003244a 0x0000000070032425 0x0000000070031684 0x000000007003244a 0x0000000070032425 0x0000000070075c64 0x0000000070022057 0x000000007002af8e 0x0000000070006def 0x000000007000ed39 0x0000000070049a9b 0x000000007002e546 0x000000007002f8c7 0x000000007002f3e8 0x000000007002f8c7 0x00000000700073ef
+  CDATA cpu2 cur~=0x0000000073d21448: 0x00000000700073ef 0x0000000000000233 0x0000000000000232 0x0000000000001000 0xffff80021738f000 0x00000000000b8000 0xffff80021738f000 0x0000000000000000 0x00000000702320b0 0xa438000000000786 0x0000001850915d7d 0x0000000020545845
+  CSTK cpu3: 0x000000007003244a 0x0000000070032425 0x000000007003ef85 0x0000000070031684 0x000000007003244a 0x0000000070032425 0x000000007002af8e 0x0000000070022057 0x00000000700188a6 0x0000000070019819 0x000000007001404c 0x000000007000ed39 0x000000007000e27d 0x000000007002e4a8 0x000000007002f7f8 0x000000007001b5fa
+  CDATA cpu3 cur~=0x0000000073d116d8: 0x000000007001b5fa 0x000000000000000a 0x0000000073d117c0 0x0000000073d117c4 0x0007c92000000009 0x317836315f707061 0x0000006d70782e36 0x0000000073d1160d 0x0000000000000001 0x0000000000000002 0x0000000070093202 0x00000000705132f0
+  CSTK cpu4: 0x000000007007398a 0x0000000070076951 0x000000007005ecbd 0x0000000070046a6d 0x0000000070046d69 0x00000000700498ae 0x0000000070031684 0x000000007003244a 0x0000000070032425 0x000000007002af8e 0x0000000070007a9a 0x0000000070022057 0x0000000070022057 0x000000007001baa8 0x000000007001baa8 0x0000000070019819
+  CDATA cpu4 cur~=0x0000000073d01e70: 0x0000000070019819 0x00000000700932ae 0x00000000fffffffe 0x000000007009838e 0x0000000073d01eb0 0x00000000700990fe 0x00000000fffffffe 0x00000000fffffffe 0x0000000073d023f0 0x00000000700e6b68 0xffffffff6b0be59e 0x0000003100000000
+  CSTK cpu6: 0x000000007007398a 0x0000000070076951 0x000000007005ecbd 0x0000000070046a6d 0x0000000070046d69 0x00000000700498ae 0x000000007003244a 0x0000000070031684 0x000000007003244a 0x0000000070032425 0x00000000700498ae 0x00000000700073ef 0x0000000070007a9a 0x000000007002af8e 0x00000000700188a6 0x000000007000c8ed
+  CDATA cpu6 cur~=0x0000000073ce1df8: 0x000000007000c8ed 0x00000001000081fd 0x000003e8000003e8 0x0000000000065a9d 0x6b0c8cfd6b0be59e 0x00000000690e9c01 0x0000000000000338 0x000162ba000162b9 0x000162bc000162bb 0x000162be000162bd 0x000162c0000162bf 0x000162c2000162c1
+  CSTK cpu7: 0x000000007003244a 0x0000000070032425 0x0000000070031684 0x000000007003244a 0x0000000070032425 0x0000000070022057 0x0000000070022057 0x000000007001baa8 0x000000007001b615 0x000000007001404c 0x0000000070049a9b 0x0000000070049a9b 0x000000007001b5fa 0x000000007002e4a8 0x000000007002f7f8 0x000000007001bfc2
+  CDATA cpu7 cur~=0x0000000073cd1508: 0x000000007001bfc2 0x0000000073cd18f0 0x0000000073cd2300 0x0000000073cd2ce0 0x0000000070ea8180 0x0000000000000400 0x00000000ffffffff 0x0000000073cd2170 0x00000000700ef746 0x73cd190100000003 0x0000000000000000 0x0000000000000000
+[CONS] lines=839 user=543 forced=0 broken=0 raw=0 stale=0 evicted=0 split=0 usurped=0 stalls=3 stolen_ms=968 diag-off: pub=6876 mr=382 futex=0 alive=0 resume=18 blkd=22 pecow=0 anonf=6 pf=0 (CP_DIAG=all to print)
+[NFSIO] bytes=0x0x0000000000000000 rpcs=0x0x0000000000000000 ms=0x0x000000000001fbd4
+[WATCHDOG] console silent for more than 20s
+  [NFSIO] bytes=0x0x0000000000000000 rpcs=0x0x0000000000000000 uptime_ms=0x0x00000000000249fa
+  CPU0 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=4 resume_sp=0x00000017fffffcc8 age_ms=-1 syscall=76
+  CPU1 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=10 resume_sp=0x00000017fffffb48 age_ms=-1 syscall=67
+  CPU2 rip=0x0000001000212fdd rflags=0x0000000000000246 vec=128 err=0x0000000000000000 cr2=0x0000001000015ad0 pid=4 resume_pid=4 resume_sp=0x00000017fffffcc8 age_ms=-1 syscall=76
+  CPU3 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=10 resume_sp=0x00000017fffffb48 age_ms=-1 syscall=67
+  CPU4 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=4 resume_sp=0x00000017fffffcc8 age_ms=-1 syscall=76
+  CPU5 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=10 resume_sp=0x00000017fffffb48 age_ms=-1 syscall=67
+  CPU6 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=10 resume_sp=0x00000017fffffb48 age_ms=-11 syscall=67
+  CPU7 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=2 resume_sp=0x00000017fffffd78 age_ms=0 syscall=76
+  CSTK cpu1: 0x0000000070031684 0x000000007003244a 0x0000000070032425 0x000000007000ed39 0x0000000070022057 0x0000000070046a6d 0x0000000070046d69 0x00000000700498ae 0x0000000070022057 0x0000000070046a6d 0x0000000070046d69 0x0000000070046d69 0x000000007001987d 0x00000000700188a6 0x000000007000c8ed 0x0000000070006def
+  CDATA cpu1 cur~=0x0000000073d31da8: 0x0000000070006def 0x0007800100000000 0x00007dfd00078002 0x0000000100001ffd 0x06ebcb05a021c629 0x0000000073d31ea0 0x0000000073d334e8 0x00000000702320b0 0x000000000001e002 0x0000000073d31e90 0x000000007000c8ed 0x00000001000081a4
+  CSTK cpu2: 0x000000007003244a 0x0000000070031684 0x000000007003244a 0x0000000070032425 0x0000000070075c64 0x0000000070022057 0x000000007002af8e 0x0000000070006def 0x000000007000ed39 0x0000000070049a9b 0x000000007002e546 0x000000007002f8c7 0x000000007002f3e8 0x000000007002f8c7 0x00000000700073ef 0x0000000070007a9a
+  CDATA cpu2 cur~=0x0000000073d21408: 0x0000000070007a9a 0x6877722f5458452f 0x6e6f632e2f656d6f 0x74696e752f676966 0x6e6b6e752f643379 0x6e6b6e752f6e776f 0x666572702f6e776f 0x0000007374650073 0x00000000700073ef 0x0000000000000233 0x0000000000000232 0x0000000000001000
+  CSTK cpu3: 0x0000000070031684 0x000000007003244a 0x0000000070032425 0x000000007002af8e 0x0000000070022057 0x00000000700188a6 0x0000000070019819 0x000000007001404c 0x000000007000ed39 0x000000007000e27d 0x000000007002e4a8 0x000000007002f7f8 0x000000007001b5fa 0x000000007002ef16 0x000000007002f7f8 0x000000007001b615
+  CDATA cpu3 cur~=0x0000000073d11578: 0x000000007001b615 0x30317e5449525753 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x00000000636f7270 0x00000000705132f0 0x0000000073d115d0 0x0000000070131f83 0x0000000000000019 0x000000007051b6a0 0x0000000073d115e0
+  CSTK cpu4: 0x000000007007398a 0x0000000070076951 0x000000007005ecbd 0x0000000070046a6d 0x0000000070046d69 0x00000000700498ae 0x000000007003244a 0x0000000070031684 0x000000007003244a 0x0000000070032425 0x000000007002af8e 0x0000000070007a9a 0x0000000070022057 0x0000000070022057 0x000000007001baa8 0x000000007001baa8
+  CDATA cpu4 cur~=0x0000000073d02098: 0x000000007001baa8 0x0000000170aa50e0 0x000000000000000d 0x0000000073d02498 0x0000000073d0249c 0x0000000073d024e0 0x0000000073d024a0 0x0000000073d02110 0x000000007009838e 0x0000000000000000 0x0000000000000000 0x694c646c726f576d
+  CSTK cpu5: 0x000000007007398a 0x0000000070076951 0x000000007005ecbd 0x0000000070046a6d 0x00000000700735a8 0x00000000700498ae 0x000000007003f2f2 0x000000007003f387 0x0000000070031684 0x000000007003244a 0x0000000070032425 0x000000007000725a 0x000000007000ed39 0x00000000700076a8 0x0000000070046a6d 0x0000000070022057
+  CDATA cpu5 cur~=0x0000000073cf2258: 0x0000000070022057 0x0000000000000008 0x000000021b02d000 0x0000000000000000 0x00001000000932ae 0xffff808000400000 0x0000000073bdc2d8 0x0000000073cf22b0 0x0000000073bdc2d8 0x06ebcb05a021c629 0x0000000073bdc2d8 0x00000005ef0b7000
+  CSTK cpu6: 0x000000007007398a 0x0000000070076951 0x000000007005ecbd 0x0000000070046a6d 0x0000000070046d69 0x00000000700498ae 0x000000007003244a 0x0000000070031684 0x000000007003244a 0x0000000070032425 0x00000000700498ae 0x00000000700073ef 0x0000000070007a9a 0x000000007002af8e 0x00000000700188a6 0x000000007000c8ed
+  CDATA cpu6 cur~=0x0000000073ce1df8: 0x000000007000c8ed 0x00000001000081fd 0x000003e8000003e8 0x0000000000065a9d 0x6b0c8cfd6b0be59e 0x00000000690e9c01 0x0000000000000338 0x000162ba000162b9 0x000162bc000162bb 0x000162be000162bd 0x000162c0000162bf 0x000162c2000162c1
+[FUTR] t=156s ops=14336 d=2048 rate=22/s dt=90800ms keys=0x10400026F8:0w46k,0x1040001630:0w452k,0x1040006A40:0w4k
+[CONS] lines=864 user=543 forced=0 broken=0 raw=0 stale=0 evicted=0 split=0 usurped=0 stalls=3 stolen_ms=968 diag-off: pub=6876 mr=382 futex=0 alive=0 resume=18 blkd=34 pecow=0 anonf=6 pf=0 (CP_DIAG=all to print)
+[NFSIO] bytes=0x0x0000000000000000 rpcs=0x0x0000000000000000 ms=0x0x000000000002bf2b
+[WATCHDOG] console silent for more than 20s
+  [NFSIO] bytes=0x0x0000000000000000 rpcs=0x0x0000000000000000 uptime_ms=0x0x0000000000030d4d
+  CPU0 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=10 resume_sp=0x00000017fffffb48 age_ms=0 syscall=67
+  CPU1 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=4 resume_sp=0x00000017fffffcc8 age_ms=10 syscall=76
+  CPU2 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=4 resume_sp=0x00000017fffffcc8 age_ms=10 syscall=76
+  CPU3 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=4 resume_sp=0x00000017fffffcc8 age_ms=10 syscall=76
+  CPU4 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=4 resume_sp=0x00000017fffffcc8 age_ms=10 syscall=76
+  CPU5 rip=0x0000001000212fdd rflags=0x0000000000000246 vec=128 err=0x0000000000000000 cr2=0x00000010814ed5c0 pid=4 resume_pid=4 resume_sp=0x00000017fffffcc8 age_ms=-8 syscall=76
+  CPU6 rip=0x0000001000212fdd rflags=0x0000000000000246 vec=128 err=0x0000000000000000 cr2=0x0000001041434988 pid=4 resume_pid=4 resume_sp=0x00000017fffffcc8 age_ms=-8 syscall=76
+  CPU7 rip=0x000000007012fa4c rflags=0x0000000000000286 pid=-1 resume_pid=10 resume_sp=0x00000017fffffb48 age_ms=10 syscall=67
+  CSTK cpu5: 0x000000007007398a 0x0000000070076951 0x000000007005ecbd 0x0000000070046a6d 0x00000000700735a8 0x00000000700498ae 0x000000007003244a 0x0000000070031684 0x000000007003244a 0x0000000070032425 0x000000007000725a 0x000000007000ed39 0x00000000700076a8 0x0000000070046a6d 0x0000000070022057 0x0000000070022057
+  CDATA cpu5 cur~=0x0000000073cf21f8: 0x0000000070022057 0x0000000000000003 0x000000021b030000 0x0000000000000000 0x00001000700932ae 0x06ebcb05a021c629 0x000000021b02d000 0x0000000000000000 0x0000000000000008 0x0000000000000000 0x0000000073cf24d0 0x0000000073cf24b0
+  CSTK cpu6: 0x000000007007398a 0x0000000070076951 0x000000007005ecbd 0x0000000070046a6d 0x0000000070046d69 0x00000000700498ae 0x000000007003244a 0x000000007003ef85 0x0000000070031684 0x000000007003244a 0x0000000070032425 0x00000000700498ae 0x00000000700073ef 0x0000000070007a9a 0x000000007002af8e 0x00000000700188a6
+  CDATA cpu6 cur~=0x0000000073ce1e98: 0x00000000700188a6 0x000181fd0000078a 0x000003e8000003e8 0x0000000000065a9d 0x0000000000000338 0x690e9c016b0be59e 0x000010006b0c8cfd 0x000007880000078a 0x0000000f726181fd 0x6d6165747362696c 0x006f732e6970615f 0x73006f732e006174
+  CSTK cpu7: 0x0000000070031684 0x000000007003244a 0x0000000070032425 0x0000000070022057 0x0000000070022057 0x000000007001baa8 0x000000007001b615 0x000000007001404c 0x0000000070049a9b 0x0000000070049a9b 0x000000007001b5fa 0x000000007002e4a8 0x000000007002f7f8 0x000000007001bfc2 0x0000000070008f5d 0x000000007001282c
+  CDATA cpu7 cur~=0x0000000073cd11c8: 0x000000007001282c 0x000000000000000b 0x0000000073cd1bac 0x0000000073cd12d0 0x0000000070008f5d 0x0000000000000000 0x0000000000000001 0x0000000073cd1730 0x0000000b00000000 0x0001000100040202 0x0000000070093202 0x0000000073304cb0
+[ORPHAN-WAIT] slot=1 pid=1 name=ext2flush parent=-1 wake_ms=215321 waited_ms=60000 -- blocked past the wave budget with no possible waker: excluded from the wave-end predicate (the slot is NOT reaped)
