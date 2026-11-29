@@ -843,6 +843,31 @@ int nv_gsp_poll_msg(uint32_t fn, uint32_t timeout_ms) {
   return err;
 }
 
+void nv_gsp_drain_events(void) {
+  if (!g_msgq_rptr || !g_msgq_wptr)
+    return;
+  ylock_acquire(&g_rpc_lock);
+  for (int i = 0; i < 32 && *g_msgq_rptr != *g_msgq_wptr; i++) {
+    int err = 0;
+    struct nv_gsp_rpc_hdr *er = msgq_recv_full(0, 50, &err);
+    if (!er)
+      break;
+    uart_puts("[NV] GSP async event fn=");
+    print_int((int)er->function);
+    uart_puts(" len=");
+    print_int((int)er->length);
+    uart_puts(" res=0x");
+    uart_print_hex(er->rpc_result);
+    uart_puts("\n");
+    if (er->rpc_result)
+      dump_rpc_error_and_drain(er);
+    else
+      handle_async_event(er);
+    rpc_free(er);
+  }
+  ylock_release(&g_rpc_lock);
+}
+
 void nv_gsp_rpc_dump_queues(void) {
   uart_puts("[NV] GSP DIAG: cmdq r/w=");
   print_int(g_cmdq_rptr ? (int)*g_cmdq_rptr : -1);

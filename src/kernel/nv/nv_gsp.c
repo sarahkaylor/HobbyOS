@@ -1657,6 +1657,8 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
 }
 
 void nv_gsp_dump_logs(void) {
+  nv_gsp_rpc_dump_queues();
+  nv_gsp_drain_events();
   static const struct {
     const char *name;
     const struct nv_dma_buf *buf;
