@@ -931,6 +931,20 @@ int nv_gsp_rm_alloc(uint32_t hClient, uint32_t hParent, uint32_t hObject,
       memcpy(params, rep->params, params_len);
     nv_gsp_rpc_done(rep);
   }
+  if (err != 0) {
+    static int alloc_err_dumps;
+    if (alloc_err_dumps < 2) {
+      alloc_err_dumps++;
+      uart_puts("[NV] GSP_RM_ALLOC FAIL class=");
+      uart_print_hex(hClass);
+      uart_puts(" obj=");
+      uart_print_hex(hObject);
+      uart_puts(" err=");
+      print_int(err);
+      uart_puts("\n");
+      nv_gsp_dump_logs();
+    }
+  }
   return err;
 }
 

@@ -148,6 +148,9 @@ int nv_intr_enable_nonstall(void);
 void nv_msi_register_sync_cb(nv_msi_sync_cb_t cb);
 void nv_msi_irq_handler(void);
 
+/* Diagnostic LibOS log dump (LOGINIT/LOGINTR/LOGRM put + tail qwords). */
+void nv_gsp_dump_logs(void);
+
 #else /* !__x86_64__ */
 
 static inline int nv_init(void) { return -19; }
@@ -156,6 +159,7 @@ static inline uint32_t nv_rd32(uint32_t reg) { (void)reg; return 0xFFFFFFFFU; }
 static inline void nv_wr32(uint32_t reg, uint32_t val) { (void)reg; (void)val; }
 static inline uint64_t nv_rd64(uint32_t reg) { (void)reg; return 0xFFFFFFFFFFFFFFFFULL; }
 static inline void nv_wr64(uint32_t reg, uint64_t val) { (void)reg; (void)val; }
+static inline void nv_gsp_dump_logs(void) {}
 
 #endif /* __x86_64__ */
 
