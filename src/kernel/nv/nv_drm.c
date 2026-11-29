@@ -708,6 +708,10 @@ static int handle_channel_free(struct process *p, struct nv_drm_client *c,
     return -EINVAL;
   struct nv_channel *ch = c->chans[req.channel - 1];
   if (!ch) return -ENOENT;
+  for (int i = 0; i < NV_DRM_NVIF_MAX; i++) {
+    if (c->nvif[i].in_use && c->nvif[i].chan_slot == (req.channel - 1))
+      c->nvif[i].chan_slot = -1;
+  }
   c->chans[req.channel - 1] = 0;
   nv_chan_destroy(ch);
   return 0;
@@ -855,16 +859,48 @@ static int handle_nvif(struct process *p, struct nv_drm_client *c,
       if (!c->nvif[i].in_use) { free_i = i; break; }
     }
     if (free_i < 0) return -ENOSPC;
+
+    int32_t chan_slot = -1;
+    uint32_t rm_h = nw->handle;
+    if (hdr->route == NVIF_IOCTL_V0_ROUTE_HIDDEN) {
+      if (hdr->token == 0 || hdr->token > NV_DRM_CHAN_MAX ||
+          !c->chans[hdr->token - 1])
+        return -ENOENT;
+      chan_slot = (int32_t)(hdr->token - 1);
+      if (rm_h == 0) {
+        static uint32_t g_next_nvif_rm_h = 0xC1E00000U;
+        rm_h = __atomic_add_fetch(&g_next_nvif_rm_h, 1, __ATOMIC_RELAXED);
+        if (rm_h == 0) rm_h = 0xC1E00001U;
+      }
+      int rc = nv_chan_alloc_engine_obj(c->chans[chan_slot], rm_h,
+                                        (uint32_t)nw->oclass);
+      if (rc != 0) {
+        uart_puts("[NV DRM] NVIF_NEW engine FAIL ch=0x");
+        uart_print_hex(hdr->token);
+        uart_puts(" oclass=0x"); uart_print_hex((uint32_t)nw->oclass);
+        uart_puts(" h=0x"); uart_print_hex(rm_h);
+        uart_puts(" rc=-0x"); uart_print_hex((uint64_t)(-rc));
+        uart_puts("\n");
+        return rc;
+      }
+    }
+
     c->nvif[free_i].in_use = 1;
     c->nvif[free_i].object = nw->object;
     c->nvif[free_i].token = c->next_nvif_token++;
-    c->nvif[free_i].handle = nw->handle;
+    c->nvif[free_i].handle = rm_h;
     c->nvif[free_i].oclass = nw->oclass;
+    c->nvif[free_i].chan_slot = chan_slot;
     nw->token = c->nvif[free_i].token;
   } else if (hdr->type == NVIF_IOCTL_V0_DEL) {
     for (int i = 0; i < NV_DRM_NVIF_MAX; i++) {
       if (c->nvif[i].in_use && c->nvif[i].object == hdr->object) {
+        int32_t cs = c->nvif[i].chan_slot;
+        uint32_t rm_h = c->nvif[i].handle;
         drm_zero(&c->nvif[i], sizeof(c->nvif[i]));
+        c->nvif[i].chan_slot = -1;
+        if (cs >= 0 && cs < NV_DRM_CHAN_MAX && c->chans[cs] && rm_h)
+          (void)nv_chan_free_engine_obj(c->chans[cs], rm_h);
         break;
       }
     }
