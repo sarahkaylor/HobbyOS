@@ -783,6 +783,22 @@ static int handle_grobj_alloc(struct process *p, struct nv_drm_client *c,
 
 #define MAX_EXEC_PUSHES 512
 
+static void copy_exec_pushes(const struct nv_drm_nouveau_exec_push *batch,
+                             uint32_t n, uint64_t *pvas, uint32_t *plens) {
+  for (uint32_t i = 0; i < n; i++) {
+    if ((batch[i].va >> 40) != 0) {
+      static uint32_t pb_warn_cnt = 0;
+      if (pb_warn_cnt++ < 16u) {
+        uart_puts("[NV DRM] WARN EXEC pb_va>=1TiB: 0x");
+        uart_print_hex(batch[i].va);
+        uart_puts("\n");
+      }
+    }
+    pvas[i] = batch[i].va;
+    plens[i] = batch[i].va_len;
+  }
+}
+
 static int handle_exec(struct process *p, struct nv_drm_client *c, uint64_t arg) {
   struct nv_drm_nouveau_exec ex;
   if (vm_user_read(p, arg, &ex, sizeof(ex)) != 0)
@@ -822,41 +838,42 @@ static int handle_exec(struct process *p, struct nv_drm_client *c, uint64_t arg)
     }
   }
 
-  /* Copy up to 512 pushes (8 KiB) via a single 2-page contiguous temp buffer
-   * so kernel stack stays well within 4 KiB. */
+  /* Fast stack buffer for common <=16-push submits; fall back to 2-page
+   * contiguous temp buffer for larger batches up to 512 pushes. */
+  uint64_t pvas_stk[16];
+  uint32_t plens_stk[16];
   uint64_t *pvas = 0;
   uint32_t *plens = 0;
   uint64_t tmp_pa = 0;
   if (ex.push_count > 0) {
-    tmp_pa = frame_alloc_contig(2);
-    if (!tmp_pa) return -ENOMEM;
-    uint8_t *tmp_va = (uint8_t *)phys_to_virt(tmp_pa);
-    pvas = (uint64_t *)tmp_va; /* 512 * 8 = 4096 B */
-    plens = (uint32_t *)(tmp_va + 4096); /* 512 * 4 = 2048 B */
-    struct nv_drm_nouveau_exec_push batch[64];
-    uint32_t off = 0;
-    while (off < ex.push_count) {
-      uint32_t n = ex.push_count - off;
-      if (n > 64u) n = 64u;
-      if (vm_user_read(p, ex.push_ptr + (uint64_t)off * sizeof(batch[0]),
-                       batch, (int)(n * sizeof(batch[0]))) != 0) {
-        frame_free(tmp_pa);
-        frame_free(tmp_pa + 4096ULL);
+    if (ex.push_count <= 16u) {
+      pvas = pvas_stk;
+      plens = plens_stk;
+      struct nv_drm_nouveau_exec_push batch[16];
+      if (vm_user_read(p, ex.push_ptr, batch,
+                       (int)(ex.push_count * sizeof(batch[0]))) != 0)
         return -EFAULT;
-      }
-      for (uint32_t i = 0; i < n; i++) {
-        if ((batch[i].va >> 40) != 0) {
-          static uint32_t pb_warn_cnt = 0;
-          if (pb_warn_cnt++ < 16u) {
-            uart_puts("[NV DRM] WARN EXEC pb_va>=1TiB: 0x");
-            uart_print_hex(batch[i].va);
-            uart_puts("\n");
-          }
+      copy_exec_pushes(batch, ex.push_count, pvas, plens);
+    } else {
+      tmp_pa = frame_alloc_contig(2);
+      if (!tmp_pa) return -ENOMEM;
+      uint8_t *tmp_va = (uint8_t *)phys_to_virt(tmp_pa);
+      pvas = (uint64_t *)tmp_va; /* 512 * 8 = 4096 B */
+      plens = (uint32_t *)(tmp_va + 4096); /* 512 * 4 = 2048 B */
+      struct nv_drm_nouveau_exec_push batch[64];
+      uint32_t off = 0;
+      while (off < ex.push_count) {
+        uint32_t n = ex.push_count - off;
+        if (n > 64u) n = 64u;
+        if (vm_user_read(p, ex.push_ptr + (uint64_t)off * sizeof(batch[0]),
+                         batch, (int)(n * sizeof(batch[0]))) != 0) {
+          frame_free(tmp_pa);
+          frame_free(tmp_pa + 4096ULL);
+          return -EFAULT;
         }
-        pvas[off + i] = batch[i].va;
-        plens[off + i] = batch[i].va_len;
+        copy_exec_pushes(batch, n, pvas + off, plens + off);
+        off += n;
       }
-      off += n;
     }
   }
 
@@ -935,11 +952,11 @@ static int handle_exec(struct process *p, struct nv_drm_client *c, uint64_t arg)
     }
   }
   if (ex.push_count > 0) {
-    static uint64_t g_last_clk_ns = 0;
-    uint64_t prev = __atomic_load_n(&g_last_clk_ns, __ATOMIC_RELAXED);
-    uint64_t now = nv_ptimer_read();
-    if (now >= prev + 5000000000ULL &&
-        __atomic_compare_exchange_n(&g_last_clk_ns, &prev, now, 0,
+    static uint64_t g_last_clk_us = 0;
+    uint64_t prev = __atomic_load_n(&g_last_clk_us, __ATOMIC_RELAXED);
+    uint64_t now = timer_get_us();
+    if (now >= prev + 5000000ULL &&
+        __atomic_compare_exchange_n(&g_last_clk_us, &prev, now, 0,
                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
       nv_gsp_log_clocks("3d");
     }
