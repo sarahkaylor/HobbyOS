@@ -1,21 +1,32 @@
 #ifdef __x86_64__
 
 /*
- * nv_gsp.c - NVIDIA AD102 (RTX 6000 Ada) GSP-RM firmware boot, bootstrap RPCs,
- * RUSD live telemetry, and P-state / PCIe Gen4 performance management.
+ * nv_gsp.c - NVIDIA Ada (AD102: RTX 6000 Ada, RTX 4090) and Blackwell (GB202:
+ * RTX 5090) GSP-RM firmware boot, bootstrap RPCs, RUSD live telemetry, and
+ * P-state / PCIe Gen4-Gen5 performance management.
  *
- * Boot pipeline overview:
+ * Ada boot pipeline:
  *   1. Stream gsp-<ver>.bin ELF (.fwimage -> scattered 4 KiB pages indexed by
  *      a 3-level radix3 page table; .fwsignature_ad10x -> 256 B-aligned DMA buf)
  *      plus booter_load, booter_unload, and RISC-V bootloader blobs from /EXT.
- *   2. Compute top-of-VRAM WPR2 layout (VGA workspace, FRTS, bootloader, ELF,
- *      GSP heap, GspFwWprMeta, non-WPR heap) and run FWSEC-FRTS on GSP Falcon.
+ *   2. Compute top-of-VRAM WPR2 layout and run FWSEC-FRTS on GSP Falcon.
  *   3. Switch GSP to RISC-V mode, hand g_libos_buf.phys via GSP MAILBOX0/1,
  *      queue pre-boot RPCs (SET_SYSTEM_INFO, SET_REGISTRY), clflush DMA memory.
  *   4. Run HS-signed booter_load on SEC2 with g_wpr_meta_buf.phys; SEC2 copies
  *      firmware into WPR2, verifies signatures, locks WPR2, and starts GSP.
- *   5. Wait for GSP_INIT_DONE, fetch static GPU/BAR/IRQ tables, arm MSIs,
- *      start RUSD telemetry, negotiate PCIe Gen4, and apply P0 perf boost.
+ *
+ * Blackwell (GB202) boot pipeline (upstream Linux nouveau gh100/gb202):
+ *   1. Wait for FSP ROM secure boot complete (NV_THERM_I2CS_SCRATCH == 0xFF).
+ *   2. Load gsp-570.144.bin (.fwimage -> radix3 + .fwsignature_gb20x),
+ *      bootloader-570.144.bin, and fmc-570.144.bin (ELF32 image/hash/pkey/sig).
+ *   3. Populate GspFwWprMeta sizes only (ACR computes FB offsets) and
+ *      GSP_FMC_BOOT_PARAMS, queue pre-boot RPCs, and clflush all DMA memory.
+ *   4. Send MCTP/NVDM COT v2 message to FSP to authenticate and boot GSP-FMC,
+ *      poll GSP Falcon lockdown release, then await GSP_INIT_DONE.
+ *
+ * Common post-boot pipeline:
+ *   5. Wait for GSP_INIT_DONE, fetch static GPU/BAR/IRQ/WPR tables, arm MSIs,
+ *      start RUSD telemetry, negotiate PCIe Gen4/Gen5, and apply P0 perf boost.
  */
 
 #include "nv_priv.h"
@@ -126,6 +137,8 @@ static constexpr uint32_t NV_PFALCON_FALCON_IRQSCLR_SWGEN0          = 0x00000040
 static constexpr uint32_t NV_PFALCON_FALCON_MAILBOX0                = 0x0040U;
 static constexpr uint32_t NV_PFALCON_FALCON_MAILBOX1                = 0x0044U;
 static constexpr uint32_t NV_PFALCON_FALCON_OS                      = 0x0080U;
+static constexpr uint32_t NV_PFALCON_FALCON_HWCFG2                  = 0x00F4U;
+static constexpr uint32_t NV_PFALCON_HWCFG2_RISCV_BR_LOCKDOWN       = 1U << 13;
 static constexpr uint32_t NV_PFALCON_FALCON_CPUCTL                  = 0x0100U;
 static constexpr uint32_t NV_PFALCON_FALCON_CPUCTL_STARTCPU         = 0x00000002U;
 static constexpr uint32_t NV_PFALCON_FALCON_CPUCTL_ALIAS_EN         = 0x00000040U;
@@ -156,7 +169,14 @@ static constexpr uint8_t  NV_ELF_MAG0               = 0x7FU;
 static constexpr uint8_t  NV_ELF_MAG1               = 'E';
 static constexpr uint8_t  NV_ELF_MAG2               = 'L';
 static constexpr uint8_t  NV_ELF_MAG3               = 'F';
+static constexpr uint8_t  NV_ELF_CLASS_32           = 1U;
 static constexpr uint8_t  NV_ELF_CLASS_64           = 2U;
+static constexpr uint32_t NV_ELF_SHT_PROGBITS       = 1U;
+static constexpr uint32_t NV_ELF_SHT_STRTAB         = 3U;
+static constexpr uint32_t NV_CRC32_POLY_REV         = 0xEDB88320U;
+static constexpr uint32_t NV_CRC32_INIT             = 0xFFFFFFFFU;
+static constexpr uint32_t NV_GSP_FMC_MAX_PKEY_BYTES = 384U;
+static constexpr uint32_t NV_GSP_FMC_MAX_SIG_BYTES  = 384U;
 
 static constexpr uint32_t RADIX3_PTES_PER_PAGE      = NV_PAGE_SIZE / NV_PTE_SIZE; /* 512 */
 static constexpr uint32_t RADIX3_MAX_LEAF_PAGES     =
@@ -207,10 +227,13 @@ static constexpr uint32_t NV_REG_DWORD_SIZE                   = 4U;
 static constexpr uint32_t NV_REG_PCIE_SPEED_ALLOW_GEN2        = 0x00000001U;
 static constexpr uint32_t NV_REG_PCIE_SPEED_ALLOW_GEN3        = 0x00000004U;
 static constexpr uint32_t NV_REG_PCIE_SPEED_ALLOW_GEN4        = 0x00000010U;
+static constexpr uint32_t NV_REG_PCIE_SPEED_ALLOW_GEN5        = 0x00000040U;
 static constexpr uint32_t NV_REG_PCIE_SPEED_LOCK_AT_LOAD      = 0x80000000U;
 static constexpr uint32_t NV_REG_PCIE_LINK_SPEED_GEN4_LOCK    =
     NV_REG_PCIE_SPEED_LOCK_AT_LOAD | NV_REG_PCIE_SPEED_ALLOW_GEN4 |
     NV_REG_PCIE_SPEED_ALLOW_GEN3 | NV_REG_PCIE_SPEED_ALLOW_GEN2;
+static constexpr uint32_t NV_REG_PCIE_LINK_SPEED_GEN5_LOCK    =
+    NV_REG_PCIE_LINK_SPEED_GEN4_LOCK | NV_REG_PCIE_SPEED_ALLOW_GEN5;
 static constexpr uint32_t NV_RUSD_POLL_INTERVAL_MS            = 100U;
 
 /* LibOS init arguments, RPC queue sizing, and top-of-VRAM WPR2 layout parameters. */
@@ -224,10 +247,17 @@ static constexpr uint32_t GSP_LIBOS_LOG_BUF_SIZE              = 0x10000U; /* 64 
 static constexpr uint64_t NV_VGA_WORKSPACE_DEFAULT_SIZE       = 0x100000ULL; /* 1 MiB */
 static constexpr uint64_t NV_VGA_WORKSPACE_FALLBACK_SIZE      = 0x020000ULL; /* 128 KiB */
 static constexpr uint64_t NV_GSP_FRTS_SIZE                    = 0x100000ULL; /* 1 MiB */
-static constexpr uint64_t NV_GSP_NON_WPR_HEAP_SIZE            = 0x100000ULL; /* 1 MiB */
+static constexpr uint64_t NV_GSP_NON_WPR_HEAP_SIZE            = 0x100000ULL; /* 1 MiB (Ada) */
+static constexpr uint64_t NV_GSP_NON_WPR_HEAP_SIZE_GH100      = 0x200000ULL; /* 2 MiB (GH100/GB10x) */
+static constexpr uint64_t NV_GSP_NON_WPR_HEAP_SIZE_GB20X      = 0x220000ULL; /* 2.125 MiB (GB20x) */
+/* r570_wpr_libos3_gb20x: ALIGN(0x800000 + 0x1000000 + 0x1000, 0x20000) = 0x1820000 */
+static constexpr uint32_t NV_GSP_PMU_RSVD_SIZE_BLACKWELL      = 0x1820000U;
+static constexpr uint32_t NV_GSP_FSP_RSVD_ALIGN               = 0x200000U; /* 2 MiB */
+static constexpr uint32_t NV_GSP_FSP_RSVD_ALIGN_MASK          = NV_GSP_FSP_RSVD_ALIGN - 1U;
 static constexpr uint64_t NV_GSP_HEAP_OS_CARVEOUT_R570        = 22ULL << NV_MIB_SHIFT;
 static constexpr uint64_t NV_GSP_HEAP_OS_CARVEOUT_R535        = 20ULL << NV_MIB_SHIFT;
 static constexpr uint64_t NV_GSP_HEAP_BASE_OVERHEAD           = 8ULL << NV_MIB_SHIFT;
+static constexpr uint64_t NV_GSP_HEAP_BASE_OVERHEAD_GH100     = 14ULL << NV_MIB_SHIFT;
 static constexpr uint64_t NV_GSP_HEAP_MIN_R570                = 170ULL << NV_MIB_SHIFT;
 static constexpr uint64_t NV_GSP_HEAP_MIN_R535                = 84ULL << NV_MIB_SHIFT;
 static constexpr uint64_t NV_GSP_HEAP_PER_GB_VRAM             = 96ULL << NV_KIB_SHIFT;
@@ -238,6 +268,10 @@ static constexpr uint64_t NV_GSP_HEAP_CLIENT_ALLOC_COUNT      = 2048ULL;
 static constexpr uint32_t NV_SEC2_BOOTER_TIMEOUT_MS           = 5000U;
 static constexpr int      NV_GSP_HANDOFF_POLL_TRIES           = 200000; /* 200k * 10 us = 2 s */
 static constexpr uint64_t NV_GSP_HANDOFF_POLL_DELAY_US        = 10ULL;
+static constexpr uint32_t NV_GSP_FMC_LOCKDOWN_TIMEOUT_MS      = 4000U;
+static constexpr uint64_t NV_GSP_FMC_POLL_STEP_MS             = 1ULL;
+static constexpr uint32_t NV_GSP_PRI_LOCKDOWN_MASK            = 0xFFFFFF00U;
+static constexpr uint32_t NV_GSP_PRI_LOCKDOWN_VAL             = 0xBADF4100U;
 static constexpr uint32_t GSP_INIT_DONE_TIMEOUT_MS            = 15000U;
 static constexpr uint64_t NV_BOOST_REARM_MIN_INTERVAL_US      = 15000000ULL; /* 15 s */
 static constexpr char     NV_CLK_TAG_3D_PREFIX                = '3';
@@ -734,6 +768,77 @@ struct intr_kernel_table_params {
   struct { uint8_t s, e; } subtreeMap[NV_INTR_SUBTREE_MAP_MAX];
 };
 
+/*
+ * Hopper/Blackwell GSP-FMC boot parameter handoff structure passed via
+ * NVDM_PAYLOAD_COT.gspBootArgsSysmemOffset (exact 80-byte OpenRM 570.144 ABI).
+ */
+static constexpr uint32_t GSP_DMA_TARGET_COHERENT_SYSTEM    = 1U;
+static constexpr uint32_t GSP_DMA_TARGET_NONCOHERENT_SYSTEM = 2U;
+static constexpr uint32_t GSP_FMC_BOOT_PARAMS_ABI_SIZE      = 80U;
+static constexpr uint32_t GSP_FMC_BOOT_RM_PARAMS_OFF        = 8U;
+static constexpr uint32_t GSP_FMC_RM_PARAMS_OFF             = 40U;
+
+struct gsp_fmc_boot_params {
+  struct {
+    uint32_t regkeys;
+  } initParams;
+  struct {
+    uint32_t target;
+    uint32_t gspRmDescSize;
+    uint64_t gspRmDescOffset;
+    uint64_t wprCarveoutOffset;
+    uint32_t wprCarveoutSize;
+    uint8_t  bIsGspRmBoot;
+  } bootGspRmParams;
+  struct {
+    uint32_t target;
+    uint64_t bootArgsOffset;
+  } gspRmParams;
+  struct {
+    uint32_t target;
+    uint64_t payloadBufferOffset;
+    uint32_t payloadBufferSize;
+  } gspSpdmParams;
+};
+_Static_assert(sizeof(struct gsp_fmc_boot_params) == GSP_FMC_BOOT_PARAMS_ABI_SIZE,
+               "GSP_FMC_BOOT_PARAMS must be 80 bytes");
+_Static_assert(__builtin_offsetof(struct gsp_fmc_boot_params, bootGspRmParams) ==
+                   GSP_FMC_BOOT_RM_PARAMS_OFF,
+               "GSP_FMC_BOOT_PARAMS.bootGspRmParams offset must be 8");
+_Static_assert(__builtin_offsetof(struct gsp_fmc_boot_params, gspRmParams) ==
+                   GSP_FMC_RM_PARAMS_OFF,
+               "GSP_FMC_BOOT_PARAMS.gspRmParams offset must be 40");
+
+struct elf32_ehdr_nv {
+  uint8_t  e_ident[NV_ELF_NIDENT];
+  uint16_t e_type;
+  uint16_t e_machine;
+  uint32_t e_version;
+  uint32_t e_entry;
+  uint32_t e_phoff;
+  uint32_t e_shoff;
+  uint32_t e_flags;
+  uint16_t e_ehsize;
+  uint16_t e_phentsize;
+  uint16_t e_phnum;
+  uint16_t e_shentsize;
+  uint16_t e_shnum;
+  uint16_t e_shstrndx;
+};
+
+struct elf32_shdr_nv {
+  uint32_t sh_name;
+  uint32_t sh_type;
+  uint32_t sh_flags;
+  uint32_t sh_addr;
+  uint32_t sh_offset;
+  uint32_t sh_size;
+  uint32_t sh_link;
+  uint32_t sh_info;
+  uint32_t sh_addralign;
+  uint32_t sh_entsize;
+};
+
 struct elf64_ehdr_nv {
   uint8_t  e_ident[NV_ELF_NIDENT];
   uint16_t e_type;
@@ -781,6 +886,8 @@ static struct nv_dma_buf g_rx3_lvl1;
 static struct nv_dma_buf g_rx3_lvl2;
 static struct nv_dma_buf g_booter_load_buf;
 static struct nv_dma_buf g_booter_unload_buf;
+static struct nv_dma_buf g_fmc_fw_buf;
+static struct nv_dma_buf g_fmc_args_buf;
 static uint64_t *g_fw_page_phys;
 static uint32_t g_fw_page_cnt;
 static uint32_t g_fw_page_tbl_pages;
@@ -840,34 +947,67 @@ static int fls32_gsp(uint32_t x) {
   return r;
 }
 
+static const char *nv_fw_chip_dir(void) {
+  if (g_nv_hw.arch == NV_ARCH_BLACKWELL)
+    return "gb202";
+  if (g_nv_hw.arch == NV_ARCH_BLACKWELL_GB100)
+    return "gb100";
+  if (g_nv_hw.arch == NV_ARCH_HOPPER)
+    return "gh100";
+  return "ad102";
+}
+
+static const char *nv_fw_sig_section(void) {
+  if (g_nv_hw.arch == NV_ARCH_BLACKWELL)
+    return ".fwsignature_gb20x";
+  if (g_nv_hw.arch == NV_ARCH_BLACKWELL_GB100)
+    return ".fwsignature_gb10x";
+  if (g_nv_hw.arch == NV_ARCH_HOPPER)
+    return ".fwsignature_gh100";
+  return ".fwsignature_ad10x";
+}
+
+static uint32_t nv_crc32_le(const uint8_t *data, uint32_t len) {
+  uint32_t crc = NV_CRC32_INIT;
+  for (uint32_t i = 0; i < len; i++) {
+    crc ^= data[i];
+    for (uint32_t b = 0; b < NV_BITS_PER_BYTE; b++)
+      crc = (crc >> 1) ^ ((crc & 1U) ? NV_CRC32_POLY_REV : 0U);
+  }
+  return crc ^ NV_CRC32_INIT;
+}
+
+static uint32_t path_append(char *dst, uint32_t pos, uint32_t cap, const char *s) {
+  while (*s && pos + 1U < cap)
+    dst[pos++] = *s++;
+  return pos;
+}
+
 static int open_fw_file(const char *stem, const char *ver, struct file *f_out,
                         uint64_t *size_out) {
-  static const char *const prefixes[] = {
-      "/EXT/fw/nvidia/ad102/gsp/",
-      "/EXT/fw/ad102/gsp/",
-      "/EXT/fw/",
-  };
-  constexpr int PREFIX_COUNT = (int)(sizeof(prefixes) / sizeof(prefixes[0]));
+  const char *chip = nv_fw_chip_dir();
+  static constexpr int PREFIX_COUNT = 3;
   char path[VFS_PATH_MAX];
   for (int p = 0; p < PREFIX_COUNT; p++) {
     memset(f_out, 0, sizeof(*f_out));
     uint32_t n = 0;
-    const char *pre = prefixes[p];
-    while (*pre && n + 1 < sizeof(path))
-      path[n++] = *pre++;
-    const char *s = stem;
-    while (*s && n + 1 < sizeof(path))
-      path[n++] = *s++;
-    if (ver && *ver) {
-      if (n + 1 < sizeof(path))
-        path[n++] = '-';
-      const char *v = ver;
-      while (*v && n + 1 < sizeof(path))
-        path[n++] = *v++;
+    if (p == 0) {
+      n = path_append(path, n, sizeof(path), "/EXT/fw/nvidia/");
+      n = path_append(path, n, sizeof(path), chip);
+      n = path_append(path, n, sizeof(path), "/gsp/");
+    } else if (p == 1) {
+      n = path_append(path, n, sizeof(path), "/EXT/fw/");
+      n = path_append(path, n, sizeof(path), chip);
+      n = path_append(path, n, sizeof(path), "/gsp/");
+    } else {
+      n = path_append(path, n, sizeof(path), "/EXT/fw/");
     }
-    const char *ext = ".bin";
-    while (*ext && n + 1 < sizeof(path))
-      path[n++] = *ext++;
+    n = path_append(path, n, sizeof(path), stem);
+    if (ver && *ver) {
+      n = path_append(path, n, sizeof(path), "-");
+      n = path_append(path, n, sizeof(path), ver);
+    }
+    n = path_append(path, n, sizeof(path), ".bin");
     path[n] = '\0';
 
     if (ext2v_open(path, 0, 0, f_out) == 0) {
@@ -984,6 +1124,7 @@ static int load_gsp_elf_radix3(const char *ver, uint64_t *fw_size_out) {
 
   uint64_t img_off = 0, img_sz = 0, sig_off = 0, sig_sz = 0;
   int has_blackwell_sig = 0;
+  const char *want_sig = nv_fw_sig_section();
   for (uint16_t i = 0; i < ehdr.e_shnum; i++) {
     uint32_t noff = shdrs[i].sh_name;
     if (noff >= str_sh->sh_size)
@@ -992,21 +1133,24 @@ static int load_gsp_elf_radix3(const char *ver, uint64_t *fw_size_out) {
     if (nv_streq(sname, ".fwimage")) {
       img_off = shdrs[i].sh_offset;
       img_sz = shdrs[i].sh_size;
-    } else if (nv_streq(sname, ".fwsignature_ad10x")) {
+    } else if (nv_streq(sname, want_sig)) {
       sig_off = shdrs[i].sh_offset;
       sig_sz = shdrs[i].sh_size;
-    } else if (nv_streq(sname, ".fwsignature_gb10x") ||
-               nv_streq(sname, ".fwsignature_gb20x")) {
+    }
+    if (nv_streq(sname, ".fwsignature_gb10x") ||
+        nv_streq(sname, ".fwsignature_gb20x")) {
       has_blackwell_sig = 1;
     }
   }
   if (!ver || !*ver)
-    g_is_r570 = has_blackwell_sig ? 1 : 0;
+    g_is_r570 = (has_blackwell_sig || nv_arch_is_hopper_plus(g_nv_hw.arch)) ? 1 : 0;
   nv_dma_free(&str_buf);
   nv_dma_free(&sh_buf);
 
   if (!img_sz || !sig_sz) {
-    uart_puts("[NV] FAIL: ELF missing .fwimage or .fwsignature_ad10x\n");
+    uart_puts("[NV] FAIL: ELF missing .fwimage or ");
+    uart_puts(want_sig);
+    uart_puts("\n");
     ext2v_close(&f);
     return NV_ERR_INVAL;
   }
@@ -1077,6 +1221,172 @@ static int load_gsp_elf_radix3(const char *ver, uint64_t *fw_size_out) {
 
   ext2v_close(&f);
   *fw_size_out = img_sz;
+  return 0;
+}
+
+struct nv_fmc_auth {
+  uint8_t  hash[NV_FSP_COT_HASH_SIZE_BYTES];
+  uint32_t hash_len;
+  uint8_t  pkey[NV_GSP_FMC_MAX_PKEY_BYTES];
+  uint32_t pkey_len;
+  uint8_t  sig[NV_GSP_FMC_MAX_SIG_BYTES];
+  uint32_t sig_len;
+};
+
+/*
+ * Parse a Hopper/Blackwell ELF32 GSP-FMC firmware bundle (fmc-<ver>.bin),
+ * validate section bounds and any non-zero sh_info CRC32 checksums, verify
+ * auth section lengths against the active FSP COT version, and copy the
+ * "image" section into contiguous DMA memory (`g_fmc_fw_buf`).
+ */
+static int load_fmc_elf32(const struct nv_dma_buf *raw, struct nv_fmc_auth *auth) {
+  if (!raw || !raw->virt || raw->size < sizeof(struct elf32_ehdr_nv) || !auth)
+    return NV_ERR_INVAL;
+  memset(auth, 0, sizeof(*auth));
+
+  struct elf32_ehdr_nv ehdr;
+  memcpy(&ehdr, raw->virt, sizeof(ehdr));
+  if (ehdr.e_ident[NV_ELF_EI_MAG0] != NV_ELF_MAG0 ||
+      ehdr.e_ident[NV_ELF_EI_MAG1] != NV_ELF_MAG1 ||
+      ehdr.e_ident[NV_ELF_EI_MAG2] != NV_ELF_MAG2 ||
+      ehdr.e_ident[NV_ELF_EI_MAG3] != NV_ELF_MAG3 ||
+      ehdr.e_ident[NV_ELF_EI_CLASS] != NV_ELF_CLASS_32 ||
+      ehdr.e_shentsize != sizeof(struct elf32_shdr_nv) ||
+      ehdr.e_shnum < 2U || ehdr.e_shstrndx >= ehdr.e_shnum) {
+    uart_puts("[NV] FAIL: invalid FMC ELF32 header\n");
+    return NV_ERR_INVAL;
+  }
+
+  uint64_t sh_end = (uint64_t)ehdr.e_shoff +
+                    (uint64_t)ehdr.e_shnum * (uint64_t)ehdr.e_shentsize;
+  if (sh_end > (uint64_t)raw->size) {
+    uart_puts("[NV] FAIL: FMC ELF32 section table out of bounds\n");
+    return NV_ERR_INVAL;
+  }
+
+  struct elf32_shdr_nv str_sh;
+  memcpy(&str_sh,
+         raw->virt + ehdr.e_shoff + (uint32_t)ehdr.e_shstrndx * ehdr.e_shentsize,
+         sizeof(str_sh));
+  if (str_sh.sh_type != NV_ELF_SHT_STRTAB ||
+      (uint64_t)str_sh.sh_offset + (uint64_t)str_sh.sh_size > (uint64_t)raw->size) {
+    uart_puts("[NV] FAIL: FMC ELF32 string table invalid\n");
+    return NV_ERR_INVAL;
+  }
+
+  const uint8_t *img_ptr = 0;
+  uint32_t img_len = 0;
+  const uint8_t *hash_ptr = 0;
+  const uint8_t *pkey_ptr = 0;
+  const uint8_t *sig_ptr = 0;
+
+  for (uint16_t i = 1U; i < ehdr.e_shnum; i++) {
+    struct elf32_shdr_nv sh;
+    memcpy(&sh, raw->virt + ehdr.e_shoff + (uint32_t)i * ehdr.e_shentsize,
+           sizeof(sh));
+    if ((uint64_t)sh.sh_offset < sh_end ||
+        (uint64_t)sh.sh_offset + (uint64_t)sh.sh_size > (uint64_t)raw->size) {
+      uart_puts("[NV] FAIL: FMC ELF32 section bounds invalid\n");
+      return NV_ERR_INVAL;
+    }
+    if (sh.sh_info != 0U) {
+      uint32_t crc = nv_crc32_le(raw->virt + sh.sh_offset, sh.sh_size);
+      if (crc != sh.sh_info) {
+        uart_puts("[NV] FAIL: FMC ELF32 CRC32 mismatch\n");
+        return NV_ERR_INVAL;
+      }
+    }
+    if (i == ehdr.e_shstrndx || sh.sh_type != NV_ELF_SHT_PROGBITS)
+      continue;
+    if (sh.sh_name >= str_sh.sh_size)
+      continue;
+
+    const char *sname = (const char *)(raw->virt + str_sh.sh_offset + sh.sh_name);
+    if (nv_streq(sname, "image")) {
+      img_ptr = raw->virt + sh.sh_offset;
+      img_len = sh.sh_size;
+    } else if (nv_streq(sname, "hash")) {
+      hash_ptr = raw->virt + sh.sh_offset;
+      auth->hash_len = sh.sh_size;
+    } else if (nv_streq(sname, "publickey")) {
+      pkey_ptr = raw->virt + sh.sh_offset;
+      auth->pkey_len = sh.sh_size;
+    } else if (nv_streq(sname, "signature")) {
+      sig_ptr = raw->virt + sh.sh_offset;
+      auth->sig_len = sh.sh_size;
+    }
+  }
+
+  if (!img_ptr || !img_len || !hash_ptr || !pkey_ptr || !sig_ptr) {
+    uart_puts("[NV] FAIL: FMC ELF32 missing image/hash/publickey/signature\n");
+    return NV_ERR_INVAL;
+  }
+  if (!nv_fsp_verify_fmc_sizes(auth->hash_len, auth->pkey_len, auth->sig_len) ||
+      auth->hash_len > sizeof(auth->hash) ||
+      auth->pkey_len > sizeof(auth->pkey) ||
+      auth->sig_len > sizeof(auth->sig)) {
+    uart_puts("[NV] FAIL: FMC auth section size mismatch\n");
+    return NV_ERR_INVAL;
+  }
+
+  if (nv_dma_alloc(&g_fmc_fw_buf, img_len) < 0)
+    return NV_ERR_NOMEM;
+  memcpy(g_fmc_fw_buf.virt, img_ptr, img_len);
+  memcpy(auth->hash, hash_ptr, auth->hash_len);
+  memcpy(auth->pkey, pkey_ptr, auth->pkey_len);
+  memcpy(auth->sig, sig_ptr, auth->sig_len);
+  return 0;
+}
+
+/*
+ * Poll GSP Falcon MAILBOX0 and HWCFG2.RISCV_BR_PRIV_LOCKDOWN after FSP COT
+ * launch until GSP-FMC finishes verifying WPR2 and unlocks BAR0 access
+ * (mirrors upstream gh100_gsp_lockdown_released).
+ */
+static int wait_gsp_lockdown_released(uint64_t fmc_args_phys) {
+  uint32_t mbox0 = 0;
+  int released = 0;
+  for (uint32_t t = 0; t <= NV_GSP_FMC_LOCKDOWN_TIMEOUT_MS; t++) {
+    mbox0 = nv_rd32(NV_FLCN_GSP_BASE + NV_PFALCON_FALCON_MAILBOX0);
+    if (mbox0 != 0U &&
+        (mbox0 & NV_GSP_PRI_LOCKDOWN_MASK) == NV_GSP_PRI_LOCKDOWN_VAL) {
+      nv_mdelay(NV_GSP_FMC_POLL_STEP_MS);
+      continue;
+    }
+    if (mbox0 != 0U) {
+      uint32_t mbox1 = nv_rd32(NV_FLCN_GSP_BASE + NV_PFALCON_FALCON_MAILBOX1);
+      uint64_t mb = ((uint64_t)mbox1 << NV_HI32_SHIFT) | (uint64_t)mbox0;
+      if (mb != fmc_args_phys) {
+        released = 1;
+        break;
+      }
+    }
+    uint32_t hwcfg2 = nv_rd32(NV_FLCN_GSP_BASE + NV_PFALCON_FALCON_HWCFG2);
+    if ((hwcfg2 & NV_PFALCON_HWCFG2_RISCV_BR_LOCKDOWN) == 0U) {
+      released = 1;
+      break;
+    }
+    nv_mdelay(NV_GSP_FMC_POLL_STEP_MS);
+  }
+
+  if (!released) {
+    uart_puts("[NV] FAIL: GSP-FMC boot timed out mbox0=0x");
+    uart_print_hex(mbox0);
+    uart_puts(" hwcfg2=0x");
+    uart_print_hex(nv_rd32(NV_FLCN_GSP_BASE + NV_PFALCON_FALCON_HWCFG2));
+    uart_puts("\n");
+    return NV_ERR_TIMEDOUT;
+  }
+  if (mbox0 != 0U) {
+    uart_puts("[NV] FAIL: GSP-FMC boot failed mbox0=0x");
+    uart_print_hex(mbox0);
+    uart_puts(" mbox1=0x");
+    uart_print_hex(nv_rd32(NV_FLCN_GSP_BASE + NV_PFALCON_FALCON_MAILBOX1));
+    uart_puts("\n");
+    return NV_ERR_IO;
+  }
+
+  uart_puts("[NV] GSP-FMC lockdown released\n");
   return 0;
 }
 
@@ -1251,8 +1561,8 @@ static int send_set_system_info(void) {
     info->gpuPhysInstAddr = g_nv_hw.bar2_phys;
     info->nvDomainBusDeviceFunc = bdf;
     info->maxUserVa = NV_HOST_MAX_USER_VA;
-    info->pciConfigMirrorBase = NV_PCI_CFG_MIRROR_BASE;
-    info->pciConfigMirrorSize = NV_PCI_CFG_MIRROR_SIZE;
+    info->pciConfigMirrorBase = nv_pci_cfg_mirror_base();
+    info->pciConfigMirrorSize = nv_pci_cfg_mirror_size();
     info->PCIDeviceID =
         ((uint32_t)g_nv_hw.device_id << NV_PCI_DEVID_SHIFT) | g_nv_hw.vendor_id;
     info->PCISubDeviceID = nv_pci_read_cfg32(NV_PCI_CFG_SUBSYS_ID_OFF);
@@ -1293,14 +1603,18 @@ static int send_set_system_info(void) {
  *   - RMRusdPollingInterval: sets RUSD telemetry refresh cadence (100 ms).
  */
 static int send_set_registry(void) {
-  static const struct {
+  uint32_t max_spd = nv_pci_pcie_link_cap() & PCI_EXP_LNKCAP_MLS_MASK;
+  uint32_t pcie_speed_val = (max_spd >= PCIE_SPEED_GEN5)
+                                ? NV_REG_PCIE_LINK_SPEED_GEN5_LOCK
+                                : NV_REG_PCIE_LINK_SPEED_GEN4_LOCK;
+  const struct {
     const char *key;
     uint32_t val;
   } kvs[] = {
       {"RMSecBusResetEnable", 1U},
       {"RMForcePcieConfigSave", 1U},
       {"RMDevidCheckIgnore", 1U},
-      {"RMPcieLinkSpeed", NV_REG_PCIE_LINK_SPEED_GEN4_LOCK},
+      {"RMPcieLinkSpeed", pcie_speed_val},
       {"RmBootGspRmWithBoostClocks", 1U},
       {"RMRusdPollingInterval", NV_RUSD_POLL_INTERVAL_MS},
   };
@@ -1419,6 +1733,18 @@ static int fetch_static_info_and_intr(uint64_t heap_addr) {
     g_nv_hw.fbp_count = popcount32((uint32_t)s->fbp_mask) +
                         popcount32((uint32_t)(s->fbp_mask >> NV_HI32_SHIFT));
     nv_strcpy(g_nv_hw.gpu_name, s->gpuNameString, sizeof(g_nv_hw.gpu_name));
+    /* On Hopper/Blackwell, ACR assigns WPR2/nonWprHeap offsets and reports them here. */
+    if (heap_addr == 0ULL && s->fwWprLayoutOffset.nonWprHeapOffset != 0ULL) {
+      heap_addr = s->fwWprLayoutOffset.nonWprHeapOffset;
+      g_nv_hw.fw_heap_base = heap_addr;
+      g_nv_hw.fw_heap_size =
+          (g_nv_hw.vram_total > heap_addr) ? (g_nv_hw.vram_total - heap_addr) : 0ULL;
+      uart_puts("[NV] ACR WPR layout: nonwpr=");
+      uart_print_hex(s->fwWprLayoutOffset.nonWprHeapOffset);
+      uart_puts(" frts=");
+      uart_print_hex(s->fwWprLayoutOffset.frtsOffset);
+      uart_puts("\n");
+    }
     record_fb_regions(&s->fbRegionInfoParams, heap_addr);
     nv_gsp_rpc_done(rep);
 
@@ -2047,39 +2373,80 @@ int nv_perf_boost(int enable) {
 }
 
 int nv_gsp_init(struct nv_vbios_info *vbios) {
-  static const char *const vers[] = {"570.144", "535.113.01", ""};
-  constexpr int FW_VER_COUNT = (int)(sizeof(vers) / sizeof(vers[0]));
+  static const char *const ada_vers[] = {"570.144", "535.113.01", ""};
+  static const char *const fsp_vers[] = {"570.144", ""};
+  constexpr int ADA_VER_COUNT = (int)(sizeof(ada_vers) / sizeof(ada_vers[0]));
+  constexpr int FSP_VER_COUNT = (int)(sizeof(fsp_vers) / sizeof(fsp_vers[0]));
   constexpr int FW_VER_IDX_R570 = 0;
+
+  const int is_fsp_boot = nv_arch_is_hopper_plus(g_nv_hw.arch);
   const char *chosen_ver = 0;
+  struct nv_fmc_auth fmc_auth;
+  memset(&fmc_auth, 0, sizeof(fmc_auth));
 
   if (!ext2v_mounted()) {
     uart_puts("[NV] FAIL: /EXT not mounted, cannot load GSP firmware\n");
     return NV_ERR_NODEV;
   }
 
-  for (int i = 0; i < FW_VER_COUNT; i++) {
-    if (load_fw_dma_file("booter_load", vers[i], &g_booter_load_buf) == 0) {
-      chosen_ver = vers[i];
-      g_is_r570 = (i == FW_VER_IDX_R570);
-      break;
+  int rc = 0;
+  if (is_fsp_boot) {
+    /*
+     * Hopper/Blackwell: wait for the FSP internal root-of-trust ROM to finish
+     * secure boot, then load fmc-<ver>.bin (ELF32 image + SHA-384/ECDSA auth).
+     */
+    rc = nv_fsp_wait_secure_boot();
+    if (rc < 0)
+      return rc;
+
+    struct nv_dma_buf fmc_raw;
+    memset(&fmc_raw, 0, sizeof(fmc_raw));
+    for (int i = 0; i < FSP_VER_COUNT; i++) {
+      if (load_fw_dma_file("fmc", fsp_vers[i], &fmc_raw) == 0) {
+        chosen_ver = fsp_vers[i];
+        g_is_r570 = 1;
+        break;
+      }
     }
-  }
-  if (!chosen_ver) {
-    uart_puts("[NV] FAIL: missing booter_load firmware under /EXT/fw/\n");
-    return NV_ERR_NOENT;
+    if (!chosen_ver) {
+      uart_puts("[NV] FAIL: missing fmc firmware under /EXT/fw/nvidia/");
+      uart_puts(nv_fw_chip_dir());
+      uart_puts("/gsp/\n");
+      return NV_ERR_NOENT;
+    }
+    rc = load_fmc_elf32(&fmc_raw, &fmc_auth);
+    nv_dma_free(&fmc_raw);
+    if (rc < 0)
+      return rc;
+  } else {
+    for (int i = 0; i < ADA_VER_COUNT; i++) {
+      if (load_fw_dma_file("booter_load", ada_vers[i], &g_booter_load_buf) == 0) {
+        chosen_ver = ada_vers[i];
+        g_is_r570 = (i == FW_VER_IDX_R570);
+        break;
+      }
+    }
+    if (!chosen_ver) {
+      uart_puts("[NV] FAIL: missing booter_load firmware under /EXT/fw/\n");
+      return NV_ERR_NOENT;
+    }
   }
   nv_strcpy(g_nv_hw.fw_ver, *chosen_ver ? chosen_ver : "custom",
             sizeof(g_nv_hw.fw_ver));
 
   struct nv_dma_buf bl_raw;
-  if (load_fw_dma_file("booter_unload", chosen_ver, &g_booter_unload_buf) < 0 ||
-      load_fw_dma_file("bootloader", chosen_ver, &bl_raw) < 0) {
-    uart_puts("[NV] FAIL: missing booter_unload or bootloader firmware\n");
+  if (!is_fsp_boot &&
+      load_fw_dma_file("booter_unload", chosen_ver, &g_booter_unload_buf) < 0) {
+    uart_puts("[NV] FAIL: missing booter_unload firmware\n");
+    return NV_ERR_NOENT;
+  }
+  if (load_fw_dma_file("bootloader", chosen_ver, &bl_raw) < 0) {
+    uart_puts("[NV] FAIL: missing bootloader firmware\n");
     return NV_ERR_NOENT;
   }
 
   uint64_t elf_fw_size = 0;
-  int rc = load_gsp_elf_radix3(chosen_ver, &elf_fw_size);
+  rc = load_gsp_elf_radix3(chosen_ver, &elf_fw_size);
   if (rc < 0) {
     nv_dma_free(&bl_raw);
     return rc;
@@ -2176,51 +2543,20 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
   largs[3].kind = LIBOS_MEM_REGION_CONTIGUOUS;
   largs[3].loc = LIBOS_MEM_REGION_LOC_SYSMEM;
 
-  /*
-   * Calculate top-of-VRAM WPR2 + GSP firmware heap layout (packed top-down):
-   *   [0 .. nonwpr_addr)       usable VRAM for host/GPU allocations
-   *   [nonwpr_addr .. wpr2)    nonWprHeap (1 MiB)
-   *   [wpr2_addr .. wpr2_end)  WPR2 (hardware-protected region):
-   *       gsp_wpr_meta (1 MiB-aligned base)
-   *       gspFwHeap    (1 MiB-aligned; >= 170 MiB r570 / 84 MiB r535, scales with VRAM)
-   *       gspFw ELF    (64 KiB-aligned .fwimage copied from radix3 by booter_load)
-   *       bootBin      (4 KiB-aligned RISC-V bootloader)
-   *       FRTS         (1 MiB, 128 KiB-aligned; populated by FWSEC-FRTS)
-   *   [vga_base .. fb_size)    VGA workspace (from NV_PDISP_VGA_WORKSPACE_BASE)
-   */
   uint64_t fb_size = g_nv_hw.vram_total;
-  uint64_t vga_base = fb_size - NV_VGA_WORKSPACE_DEFAULT_SIZE;
-  uint32_t vga_reg = nv_rd32(NV_PDISP_VGA_WORKSPACE_BASE);
-  if (vga_reg & NV_PDISP_VGA_WORKSPACE_STATUS_VALID) {
-    uint64_t va = (uint64_t)(vga_reg & NV_PDISP_VGA_WORKSPACE_ADDR_MASK)
-                  << NV_PDISP_VGA_WORKSPACE_ADDR_SHIFT;
-    vga_base = (va < vga_base) ? (fb_size - NV_VGA_WORKSPACE_FALLBACK_SIZE) : va;
-  }
-  uint64_t vga_size = fb_size - vga_base;
-
-  uint64_t frts_size = NV_GSP_FRTS_SIZE;
-  uint64_t frts_addr = (vga_base & ~NV_ALIGN_128K_MASK) - frts_size;
-  uint64_t boot_addr = (frts_addr - g_boot_fw_buf.size) & ~NV_ALIGN_4K_MASK;
-  uint64_t elf_addr = (boot_addr - elf_fw_size) & ~NV_ALIGN_64K_MASK;
-
   uint64_t fb_gb = (fb_size + NV_GIB_BYTES - 1ULL) >> NV_GIB_SHIFT;
   uint64_t os_carveout =
       g_is_r570 ? NV_GSP_HEAP_OS_CARVEOUT_R570 : NV_GSP_HEAP_OS_CARVEOUT_R535;
+  uint64_t base_overhead =
+      is_fsp_boot ? NV_GSP_HEAP_BASE_OVERHEAD_GH100 : NV_GSP_HEAP_BASE_OVERHEAD;
   uint64_t min_heap = g_is_r570 ? NV_GSP_HEAP_MIN_R570 : NV_GSP_HEAP_MIN_R535;
   uint64_t per_gb =
       ((NV_GSP_HEAP_PER_GB_VRAM * fb_gb) + NV_ALIGN_1M_MASK) & ~NV_ALIGN_1M_MASK;
   uint64_t cli_alloc =
       NV_GSP_HEAP_CLIENT_ALLOC_UNIT * NV_GSP_HEAP_CLIENT_ALLOC_COUNT;
-  uint64_t heap_want = os_carveout + NV_GSP_HEAP_BASE_OVERHEAD + per_gb + cli_alloc;
+  uint64_t heap_want = os_carveout + base_overhead + per_gb + cli_alloc;
   if (heap_want < min_heap)
     heap_want = min_heap;
-
-  uint64_t heap_addr = (elf_addr - heap_want) & ~NV_ALIGN_1M_MASK;
-  uint64_t heap_size = (elf_addr - heap_addr) & ~NV_ALIGN_1M_MASK;
-  uint64_t wpr2_addr =
-      (heap_addr - sizeof(struct gsp_wpr_meta)) & ~NV_ALIGN_1M_MASK;
-  uint64_t nonwpr_size = NV_GSP_NON_WPR_HEAP_SIZE;
-  uint64_t nonwpr_addr = wpr2_addr - nonwpr_size;
 
   struct gsp_wpr_meta *meta = (struct gsp_wpr_meta *)g_wpr_meta_buf.virt;
   meta->magic = GSP_FW_WPR_META_MAGIC;
@@ -2234,91 +2570,197 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
   meta->bootloaderManifestOffset = bl_manifest_off;
   meta->sysmemAddrOfSignature = g_sig_buf.phys;
   meta->sizeOfSignature = g_sig_buf.size;
-  meta->gspFwRsvdStart = nonwpr_addr;
-  meta->nonWprHeapOffset = nonwpr_addr;
-  meta->nonWprHeapSize = nonwpr_size;
-  meta->gspFwWprStart = wpr2_addr;
-  meta->gspFwHeapOffset = heap_addr;
-  meta->gspFwHeapSize = heap_size;
-  meta->gspFwOffset = elf_addr;
-  meta->bootBinOffset = boot_addr;
-  meta->frtsOffset = frts_addr;
-  meta->frtsSize = frts_size;
-  meta->gspFwWprEnd = vga_base & ~NV_ALIGN_128K_MASK;
-  meta->fbSize = fb_size;
-  meta->vgaWorkspaceOffset = vga_base;
-  meta->vgaWorkspaceSize = vga_size;
 
-  g_nv_hw.fw_heap_base = nonwpr_addr;
-  g_nv_hw.fw_heap_size = fb_size - nonwpr_addr;
-  uart_puts("[NV] WPR2 layout: nonwpr=");
-  uart_print_hex(nonwpr_addr);
-  uart_puts(" wpr2=");
-  uart_print_hex(wpr2_addr);
-  uart_puts(" heap=");
-  uart_print_hex(heap_addr);
-  uart_puts(" heap_sz=");
-  uart_print_hex(heap_size);
-  uart_puts("\n");
+  uint64_t nonwpr_addr = 0ULL;
 
-  /* Stage M1: run FWSEC-FRTS on GSP Falcon to populate FRTS and establish WPR2. */
-  rc = nv_fwsec_run_frts(vbios, frts_addr, (uint32_t)frts_size);
-  if (rc < 0)
-    return rc;
+  if (is_fsp_boot) {
+    /*
+     * Hopper/Blackwell (offset_set_by_acr = true): host supplies only region
+     * sizes in GspFwWprMeta; FSP + GSP-FMC/ACR dynamically place WPR2, FRTS,
+     * and nonWprHeap near the top of VRAM and return final offsets in
+     * GspStaticConfigInfo.fwWprLayoutOffset.
+     */
+    uint64_t nonwpr_size = (g_nv_hw.arch == NV_ARCH_BLACKWELL)
+                               ? NV_GSP_NON_WPR_HEAP_SIZE_GB20X
+                               : NV_GSP_NON_WPR_HEAP_SIZE_GH100;
+    uint32_t pmu_rsvd_size =
+        nv_arch_is_blackwell(g_nv_hw.arch) ? NV_GSP_PMU_RSVD_SIZE_BLACKWELL : 0U;
 
-  /*
-   * Stage M2 prep: reset GSP into RISC-V mode (BCR_CTRL) and pass the 64-bit PA
-   * of g_libos_buf (LOGINIT/LOGINTR/LOGRM/RMARGS descriptors) in GSP MAILBOX0/1
-   * before SEC2 booter_load unhalts the GSP RISC-V core.
-   */
-  rc = nv_falcon_reset_and_enable(NV_FLCN_GSP_BASE, 0);
-  if (rc < 0)
-    return rc;
-  nv_mask32(NV_FLCN_GSP_BASE + NV_PRISCV_RISCV_BCR_CTRL,
-            NV_PRISCV_BCR_CTRL_CORE_SELECT_RISCV,
-            NV_PRISCV_BCR_CTRL_CORE_SELECT_RISCV);
-  nv_wr32(NV_FLCN_GSP_BASE + NV_PFALCON_FALCON_MAILBOX0,
-          (uint32_t)(g_libos_buf.phys & NV_LO32_MASK));
-  nv_wr32(NV_FLCN_GSP_BASE + NV_PFALCON_FALCON_MAILBOX1,
-          (uint32_t)(g_libos_buf.phys >> NV_HI32_SHIFT));
-  g_nv_hw.ready = 1;
+    meta->nonWprHeapSize = nonwpr_size;
+    meta->gspFwHeapSize = heap_want;
+    meta->frtsSize = NV_GSP_FRTS_SIZE;
+    meta->vgaWorkspaceSize = NV_VGA_WORKSPACE_FALLBACK_SIZE;
+    meta->pmuReservedSize = pmu_rsvd_size;
 
-  /* Queue pre-boot GSP-RM bootstrap RPCs into cmdq before starting SEC2 booter. */
-  rc = send_set_system_info();
-  if (rc == 0)
-    rc = send_set_registry();
-  if (rc < 0)
-    return rc;
+    if (nv_dma_alloc(&g_fmc_args_buf, (uint32_t)sizeof(struct gsp_fmc_boot_params)) < 0)
+      return NV_ERR_NOMEM;
+    struct gsp_fmc_boot_params *fmc_args =
+        (struct gsp_fmc_boot_params *)g_fmc_args_buf.virt;
+    fmc_args->bootGspRmParams.target = GSP_DMA_TARGET_COHERENT_SYSTEM;
+    fmc_args->bootGspRmParams.gspRmDescSize = (uint32_t)sizeof(struct gsp_wpr_meta);
+    fmc_args->bootGspRmParams.gspRmDescOffset = g_wpr_meta_buf.phys;
+    fmc_args->bootGspRmParams.bIsGspRmBoot = 1U;
+    fmc_args->gspRmParams.target = GSP_DMA_TARGET_NONCOHERENT_SYSTEM;
+    fmc_args->gspRmParams.bootArgsOffset = g_libos_buf.phys;
 
-  /* Flush all DMA/GSP boot buffers so PCIe non-snoop reads never see stale lines. */
-  nv_clflush_range(g_shm_buf.virt, g_shm_buf.size);
-  nv_clflush_range(g_libos_buf.virt, g_libos_buf.size);
-  nv_clflush_range(g_rmargs_buf.virt, g_rmargs_buf.size);
-  nv_clflush_range(g_wpr_meta_buf.virt, g_wpr_meta_buf.size);
-  nv_clflush_range(g_boot_fw_buf.virt, g_boot_fw_buf.size);
-  nv_clflush_range(g_sig_buf.virt, g_sig_buf.size);
-  nv_clflush_range(g_rx3_lvl0.virt, g_rx3_lvl0.size);
-  nv_clflush_range(g_rx3_lvl1.virt, g_rx3_lvl1.size);
-  nv_clflush_range(g_rx3_lvl2.virt, g_rx3_lvl2.size);
-  for (uint32_t pi = 0; pi < g_fw_page_cnt; pi++)
-    nv_clflush_range(phys_to_virt(g_fw_page_phys[pi]), NV_PAGE_SIZE);
+    /* Queue pre-boot GSP-RM bootstrap RPCs into cmdq before starting GSP-FMC. */
+    rc = send_set_system_info();
+    if (rc == 0)
+      rc = send_set_registry();
+    if (rc < 0)
+      return rc;
 
-  /*
-   * Stage M2: execute HS-signed booter_load on SEC2 with GspFwWprMeta PA in
-   * SEC2 MAILBOX0/1. SEC2 verifies .fwsignature_ad10x, copies the radix3 ELF
-   * and bootloader into WPR2, locks WPR2, and starts GSP RISC-V execution.
-   */
-  rc = run_booter_on_sec2(&g_booter_load_buf,
-                          (uint32_t)(g_wpr_meta_buf.phys & NV_LO32_MASK),
-                          (uint32_t)(g_wpr_meta_buf.phys >> NV_HI32_SHIFT));
-  if (rc < 0) {
-    uart_puts("[NV] FAIL: SEC2 booter_load failed\n");
-    return rc;
+    /* Flush all DMA/GSP boot buffers so PCIe non-snoop reads never see stale lines. */
+    nv_clflush_range(g_shm_buf.virt, g_shm_buf.size);
+    nv_clflush_range(g_libos_buf.virt, g_libos_buf.size);
+    nv_clflush_range(g_rmargs_buf.virt, g_rmargs_buf.size);
+    nv_clflush_range(g_wpr_meta_buf.virt, g_wpr_meta_buf.size);
+    nv_clflush_range(g_boot_fw_buf.virt, g_boot_fw_buf.size);
+    nv_clflush_range(g_sig_buf.virt, g_sig_buf.size);
+    nv_clflush_range(g_fmc_fw_buf.virt, g_fmc_fw_buf.size);
+    nv_clflush_range(g_fmc_args_buf.virt, g_fmc_args_buf.size);
+    nv_clflush_range(g_rx3_lvl0.virt, g_rx3_lvl0.size);
+    nv_clflush_range(g_rx3_lvl1.virt, g_rx3_lvl1.size);
+    nv_clflush_range(g_rx3_lvl2.virt, g_rx3_lvl2.size);
+    for (uint32_t pi = 0; pi < g_fw_page_cnt; pi++)
+      nv_clflush_range(phys_to_virt(g_fw_page_phys[pi]), NV_PAGE_SIZE);
+
+    uint32_t rsvd_size = (uint32_t)nonwpr_size;
+    if (pmu_rsvd_size)
+      rsvd_size = (rsvd_size + pmu_rsvd_size + NV_GSP_FSP_RSVD_ALIGN_MASK) &
+                  ~NV_GSP_FSP_RSVD_ALIGN_MASK;
+
+    rc = nv_fsp_boot_gsp_fmc(g_fmc_args_buf.phys, rsvd_size, g_fmc_fw_buf.phys,
+                             fmc_auth.hash, fmc_auth.hash_len, fmc_auth.pkey,
+                             fmc_auth.pkey_len, fmc_auth.sig, fmc_auth.sig_len);
+    if (rc < 0)
+      return rc;
+
+    rc = wait_gsp_lockdown_released(g_fmc_args_buf.phys);
+    if (rc < 0)
+      return rc;
+    g_nv_hw.ready = 1;
+  } else {
+    /*
+     * Ada (AD102): calculate top-of-VRAM WPR2 + GSP firmware heap layout
+     * (packed top-down):
+     *   [0 .. nonwpr_addr)       usable VRAM for host/GPU allocations
+     *   [nonwpr_addr .. wpr2)    nonWprHeap (1 MiB)
+     *   [wpr2_addr .. wpr2_end)  WPR2 (hardware-protected region):
+     *       gsp_wpr_meta (1 MiB-aligned base)
+     *       gspFwHeap    (1 MiB-aligned; >= 170 MiB r570 / 84 MiB r535)
+     *       gspFw ELF    (64 KiB-aligned .fwimage copied by booter_load)
+     *       bootBin      (4 KiB-aligned RISC-V bootloader)
+     *       FRTS         (1 MiB, 128 KiB-aligned; populated by FWSEC-FRTS)
+     *   [vga_base .. fb_size)    VGA workspace (from NV_PDISP_VGA_WORKSPACE_BASE)
+     */
+    uint64_t vga_base = fb_size - NV_VGA_WORKSPACE_DEFAULT_SIZE;
+    uint32_t vga_reg = nv_rd32(NV_PDISP_VGA_WORKSPACE_BASE);
+    if (vga_reg & NV_PDISP_VGA_WORKSPACE_STATUS_VALID) {
+      uint64_t va = (uint64_t)(vga_reg & NV_PDISP_VGA_WORKSPACE_ADDR_MASK)
+                    << NV_PDISP_VGA_WORKSPACE_ADDR_SHIFT;
+      vga_base = (va < vga_base) ? (fb_size - NV_VGA_WORKSPACE_FALLBACK_SIZE) : va;
+    }
+    uint64_t vga_size = fb_size - vga_base;
+
+    uint64_t frts_size = NV_GSP_FRTS_SIZE;
+    uint64_t frts_addr = (vga_base & ~NV_ALIGN_128K_MASK) - frts_size;
+    uint64_t boot_addr = (frts_addr - g_boot_fw_buf.size) & ~NV_ALIGN_4K_MASK;
+    uint64_t elf_addr = (boot_addr - elf_fw_size) & ~NV_ALIGN_64K_MASK;
+
+    uint64_t heap_addr = (elf_addr - heap_want) & ~NV_ALIGN_1M_MASK;
+    uint64_t heap_size = (elf_addr - heap_addr) & ~NV_ALIGN_1M_MASK;
+    uint64_t wpr2_addr =
+        (heap_addr - sizeof(struct gsp_wpr_meta)) & ~NV_ALIGN_1M_MASK;
+    uint64_t nonwpr_size = NV_GSP_NON_WPR_HEAP_SIZE;
+    nonwpr_addr = wpr2_addr - nonwpr_size;
+
+    meta->gspFwRsvdStart = nonwpr_addr;
+    meta->nonWprHeapOffset = nonwpr_addr;
+    meta->nonWprHeapSize = nonwpr_size;
+    meta->gspFwWprStart = wpr2_addr;
+    meta->gspFwHeapOffset = heap_addr;
+    meta->gspFwHeapSize = heap_size;
+    meta->gspFwOffset = elf_addr;
+    meta->bootBinOffset = boot_addr;
+    meta->frtsOffset = frts_addr;
+    meta->frtsSize = frts_size;
+    meta->gspFwWprEnd = vga_base & ~NV_ALIGN_128K_MASK;
+    meta->fbSize = fb_size;
+    meta->vgaWorkspaceOffset = vga_base;
+    meta->vgaWorkspaceSize = vga_size;
+
+    g_nv_hw.fw_heap_base = nonwpr_addr;
+    g_nv_hw.fw_heap_size = fb_size - nonwpr_addr;
+    uart_puts("[NV] WPR2 layout: nonwpr=");
+    uart_print_hex(nonwpr_addr);
+    uart_puts(" wpr2=");
+    uart_print_hex(wpr2_addr);
+    uart_puts(" heap=");
+    uart_print_hex(heap_addr);
+    uart_puts(" heap_sz=");
+    uart_print_hex(heap_size);
+    uart_puts("\n");
+
+    /* Stage M1: run FWSEC-FRTS on GSP Falcon to populate FRTS and establish WPR2. */
+    rc = nv_fwsec_run_frts(vbios, frts_addr, (uint32_t)frts_size);
+    if (rc < 0)
+      return rc;
+
+    /*
+     * Stage M2 prep: reset GSP into RISC-V mode (BCR_CTRL) and pass the 64-bit PA
+     * of g_libos_buf (LOGINIT/LOGINTR/LOGRM/RMARGS descriptors) in GSP MAILBOX0/1
+     * before SEC2 booter_load unhalts the GSP RISC-V core.
+     */
+    rc = nv_falcon_reset_and_enable(NV_FLCN_GSP_BASE, 0);
+    if (rc < 0)
+      return rc;
+    nv_mask32(NV_FLCN_GSP_BASE + NV_PRISCV_RISCV_BCR_CTRL,
+              NV_PRISCV_BCR_CTRL_CORE_SELECT_RISCV,
+              NV_PRISCV_BCR_CTRL_CORE_SELECT_RISCV);
+    nv_wr32(NV_FLCN_GSP_BASE + NV_PFALCON_FALCON_MAILBOX0,
+            (uint32_t)(g_libos_buf.phys & NV_LO32_MASK));
+    nv_wr32(NV_FLCN_GSP_BASE + NV_PFALCON_FALCON_MAILBOX1,
+            (uint32_t)(g_libos_buf.phys >> NV_HI32_SHIFT));
+    g_nv_hw.ready = 1;
+
+    /* Queue pre-boot GSP-RM bootstrap RPCs into cmdq before starting SEC2 booter. */
+    rc = send_set_system_info();
+    if (rc == 0)
+      rc = send_set_registry();
+    if (rc < 0)
+      return rc;
+
+    /* Flush all DMA/GSP boot buffers so PCIe non-snoop reads never see stale lines. */
+    nv_clflush_range(g_shm_buf.virt, g_shm_buf.size);
+    nv_clflush_range(g_libos_buf.virt, g_libos_buf.size);
+    nv_clflush_range(g_rmargs_buf.virt, g_rmargs_buf.size);
+    nv_clflush_range(g_wpr_meta_buf.virt, g_wpr_meta_buf.size);
+    nv_clflush_range(g_boot_fw_buf.virt, g_boot_fw_buf.size);
+    nv_clflush_range(g_sig_buf.virt, g_sig_buf.size);
+    nv_clflush_range(g_rx3_lvl0.virt, g_rx3_lvl0.size);
+    nv_clflush_range(g_rx3_lvl1.virt, g_rx3_lvl1.size);
+    nv_clflush_range(g_rx3_lvl2.virt, g_rx3_lvl2.size);
+    for (uint32_t pi = 0; pi < g_fw_page_cnt; pi++)
+      nv_clflush_range(phys_to_virt(g_fw_page_phys[pi]), NV_PAGE_SIZE);
+
+    /*
+     * Stage M2: execute HS-signed booter_load on SEC2 with GspFwWprMeta PA in
+     * SEC2 MAILBOX0/1. SEC2 verifies .fwsignature_ad10x, copies the radix3 ELF
+     * and bootloader into WPR2, locks WPR2, and starts GSP RISC-V execution.
+     */
+    rc = run_booter_on_sec2(&g_booter_load_buf,
+                            (uint32_t)(g_wpr_meta_buf.phys & NV_LO32_MASK),
+                            (uint32_t)(g_wpr_meta_buf.phys >> NV_HI32_SHIFT));
+    if (rc < 0) {
+      uart_puts("[NV] FAIL: SEC2 booter_load failed\n");
+      return rc;
+    }
   }
 
   nv_wr32(NV_FLCN_GSP_BASE + NV_PFALCON_FALCON_OS, g_boot_app_version);
   if (!nv_gsp_riscv_active()) {
-    uart_puts("[NV] FAIL: GSP RISC-V not active after booter_load\n");
+    uart_puts("[NV] FAIL: GSP RISC-V not active after boot\n");
     return NV_ERR_IO;
   }
 
@@ -2407,6 +2849,8 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
   /* Release transient boot/fw buffers no longer referenced by GSP-RM. */
   nv_dma_free(&g_boot_fw_buf);
   nv_dma_free(&g_libos_buf);
+  nv_dma_free(&g_fmc_fw_buf);
+  nv_dma_free(&g_fmc_args_buf);
 
   /* Initialize GSP-RM User Shared Data telemetry, request Gen4 PCIe, then boost. */
   (void)init_rusd_telemetry();
@@ -2509,6 +2953,10 @@ int nv_init(void) {
   int rc = nv_pci_probe_and_init();
   if (rc < 0)
     return rc;
+
+  /* Hopper/Blackwell boot GSP-FMC via FSP Chain-of-Trust without VBIOS FWSEC. */
+  if (nv_arch_is_hopper_plus(g_nv_hw.arch))
+    return nv_gsp_init(0);
 
   struct nv_vbios_info vbios;
   rc = nv_vbios_init(&vbios);

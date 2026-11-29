@@ -14,6 +14,7 @@ static constexpr uint64_t X64_PDE_2M_FLAGS_MASK = 0x1FFFULL;
 /* 2 MiB PDE attribute bits: UC = P|RW|PWT|PCD|PS; WC = P|RW|PS|PAT_2M (PAT4=WC). */
 static constexpr uint64_t X64_PDE_2M_UC_FLAGS   = 0x009BULL;
 static constexpr uint64_t X64_PDE_2M_WC_FLAGS   = 0x1083ULL;
+static constexpr uint32_t NV_TEST_ADA_PCFGM     = 0x088000U;
 
 extern uint64_t x64_ioremap_dbg_pde(uint64_t va);
 
@@ -55,10 +56,59 @@ static void test_nv_no_device_safe(void) {
   }
 }
 
+/* Verify arch classification (Hopper 0x180 < Ada 0x190 < Blackwell 0x1A0/0x1B0)
+ * and Blackwell vs Ada PCI mirror / FSP COT auth size selection. */
+static void test_nv_arch_and_fsp_contracts(void) {
+  tests_run++;
+  uart_puts("  Running test_nv_arch_and_fsp_contracts...\n");
+
+  EXPECT_EQ(nv_arch_is_hopper_plus(NV_ARCH_ADA), 0);
+  EXPECT_EQ(nv_arch_is_hopper_plus(NV_ARCH_HOPPER), 1);
+  EXPECT_EQ(nv_arch_is_hopper_plus(NV_ARCH_BLACKWELL_GB100), 1);
+  EXPECT_EQ(nv_arch_is_hopper_plus(NV_ARCH_BLACKWELL), 1);
+
+  EXPECT_EQ(nv_arch_is_blackwell(NV_ARCH_ADA), 0);
+  EXPECT_EQ(nv_arch_is_blackwell(NV_ARCH_HOPPER), 0);
+  EXPECT_EQ(nv_arch_is_blackwell(NV_ARCH_BLACKWELL_GB100), 1);
+  EXPECT_EQ(nv_arch_is_blackwell(NV_ARCH_BLACKWELL), 1);
+
+  if (!g_nv_hw.ready) {
+    uint32_t saved_arch = g_nv_hw.arch;
+
+    g_nv_hw.arch = NV_ARCH_ADA;
+    EXPECT_EQ(nv_pci_cfg_mirror_base(), NV_TEST_ADA_PCFGM);
+
+    g_nv_hw.arch = NV_ARCH_BLACKWELL;
+    EXPECT_EQ(nv_pci_cfg_mirror_base(), NV_EP_PCFGM_BASE);
+    EXPECT_EQ(nv_fsp_verify_fmc_sizes(NV_FSP_COT_HASH_SIZE_BYTES,
+                                      NV_FSP_COT_PKEY_SIZE_BLACKWELL,
+                                      NV_FSP_COT_SIG_SIZE_BLACKWELL),
+              1);
+    EXPECT_EQ(nv_fsp_verify_fmc_sizes(NV_FSP_COT_HASH_SIZE_BYTES,
+                                      NV_FSP_COT_PKEY_SIZE_GH100,
+                                      NV_FSP_COT_SIG_SIZE_GH100),
+              0);
+
+    g_nv_hw.arch = NV_ARCH_HOPPER;
+    EXPECT_EQ(nv_pci_cfg_mirror_base(), NV_EP_PCFGM_BASE);
+    EXPECT_EQ(nv_fsp_verify_fmc_sizes(NV_FSP_COT_HASH_SIZE_BYTES,
+                                      NV_FSP_COT_PKEY_SIZE_GH100,
+                                      NV_FSP_COT_SIG_SIZE_GH100),
+              1);
+    EXPECT_EQ(nv_fsp_verify_fmc_sizes(NV_FSP_COT_HASH_SIZE_BYTES,
+                                      NV_FSP_COT_PKEY_SIZE_BLACKWELL,
+                                      NV_FSP_COT_SIG_SIZE_BLACKWELL),
+              0);
+
+    g_nv_hw.arch = saved_arch;
+  }
+}
+
 void nv_test_suite(void) {
-  uart_puts("\n=== NVIDIA AD102 Driver Unit Tests ===\n");
+  uart_puts("\n=== NVIDIA Ada/Blackwell Driver Unit Tests ===\n");
   test_ioremap_wc_pat4();
   test_nv_no_device_safe();
+  test_nv_arch_and_fsp_contracts();
 }
 
 #endif /* KERNEL_MODE_UNIT_TEST */

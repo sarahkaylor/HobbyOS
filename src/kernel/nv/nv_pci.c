@@ -45,12 +45,18 @@ static constexpr uint8_t  PCI_CFG_VENDOR_ID    = 0x00U;
 static constexpr uint8_t  PCI_CFG_COMMAND      = 0x04U;
 static constexpr uint8_t  PCI_CFG_STATUS       = 0x06U;
 static constexpr uint8_t  PCI_CFG_REVISION_ID  = 0x08U;
+static constexpr uint8_t  PCI_CFG_CLASS_REV    = 0x08U;
 static constexpr uint8_t  PCI_CFG_HEADER_TYPE  = 0x0EU;
 static constexpr uint8_t  PCI_CFG_BAR0         = 0x10U;
 static constexpr uint8_t  PCI_CFG_BAR4         = 0x20U;
 static constexpr uint8_t  PCI_CFG_BAR5         = 0x24U;
 static constexpr uint8_t  PCI_CFG_CAP_PTR      = 0x34U;
 static constexpr uint8_t  PCI_HDR_MULTIFUNC    = 0x80U;
+static constexpr uint32_t PCI_CLASS_BASE_SHIFT = 24U;
+static constexpr uint32_t PCI_CLASS_SUB_SHIFT  = 16U;
+static constexpr uint8_t  PCI_CLASS_DISPLAY    = 0x03U;
+static constexpr uint8_t  PCI_SUBCLASS_VGA     = 0x00U;
+static constexpr uint8_t  PCI_SUBCLASS_3D      = 0x02U;
 static constexpr uint16_t PCI_CMD_IO_SPACE     = 0x0001U;
 static constexpr uint16_t PCI_CMD_MEM_SPACE    = 0x0002U;
 static constexpr uint16_t PCI_CMD_BUS_MASTER   = 0x0004U;
@@ -105,15 +111,18 @@ static constexpr uint32_t X64_LAPIC_ID_SHIFT      = 24U;
 static constexpr uint32_t X64_MSI_ADDR_BASE       = 0xFEE00000U;
 static constexpr uint32_t X64_MSI_ADDR_DEST_SHIFT = 12U;
 
-/* AD102 BAR mapping caps, MMIO sentinel, PRAMIN windowing, and chip ID fields. */
+/* Ada/Blackwell BAR mapping caps, MMIO sentinel, PRAMIN windowing, and chip ID fields. */
 static constexpr uint32_t NV_MMIO_BAD_RD32              = 0xFFFFFFFFU;
+static constexpr uint64_t NV_BAR0_MAP_CAP_BYTES         = 256ULL << NV_MIB_SHIFT;
 static constexpr uint64_t NV_BAR1_MAP_CAP_BYTES         = 256ULL << NV_MIB_SHIFT;
 static constexpr uint64_t NV_BAR2_MAP_CAP_BYTES         = 32ULL << NV_MIB_SHIFT;
 static constexpr uint64_t NV_PRAMIN_WIN_INVALID         = ~0ULL;
 static constexpr uint32_t NV_PRAMIN_WIN_SHIFT           = 16U;
 static constexpr uint64_t NV_PRAMIN_WIN_OFF_MASK        = (1ULL << NV_PRAMIN_WIN_SHIFT) - 1ULL;
 static constexpr uint64_t NV_PRAMIN_WIN_BASE_MASK       = 0x00FFFFFFULL;
+static constexpr uint64_t NV_XAL_PRAMIN_WIN_BASE_MASK   = 0x003FFFFFULL; /* bits [21:0] */
 static constexpr uint32_t NV_PBUS_PCI_CFG_MIRROR        = 0x088000U;
+static constexpr uint32_t NV_PBUS_PCI_CFG_MIRROR_SIZE   = 0x001000U;
 static constexpr uint32_t NV_FB_SIZE_MB_REG             = 0x1183A4U;
 static constexpr uint64_t NV_PTIMER_FREQ_HZ             = 1000000000ULL;
 static constexpr uint32_t NV_PMC_BOOT_42_CHIPSET_SHIFT  = 20U;
@@ -122,12 +131,24 @@ static constexpr uint32_t NV_PMC_BOOT_42_ARCH_SHIFT     = 24U;
 static constexpr uint32_t NV_PMC_BOOT_42_ARCH_MASK      = 0x1FU;
 static constexpr uint32_t NV_PMC_BOOT_42_ARCH_OUT_SHIFT = 4U;
 
-/* AD10x hardware engine class defaults (confirmed from open-gpu / nouveau ad10x.c). */
-static constexpr uint32_t NV_CLASS_AMPERE_USERMODE_A       = 0xC561U;
-static constexpr uint32_t NV_CLASS_AMPERE_CHANNEL_GPFIFO_A = 0xC56FU;
-static constexpr uint32_t NV_CLASS_AMPERE_DMA_COPY_B       = 0xC7B5U;
-static constexpr uint32_t NV_CLASS_ADA_A                   = 0xC997U;
-static constexpr uint32_t NV_CLASS_ADA_COMPUTE_A           = 0xC9C0U;
+/* Hardware engine class defaults (confirmed from upstream nouveau ad10x.c & gb20x.c). */
+static constexpr uint32_t NV_CLASS_KEPLER_INLINE_TO_MEM_B      = 0xA140U;
+static constexpr uint32_t NV_CLASS_AMPERE_USERMODE_A           = 0xC561U;
+static constexpr uint32_t NV_CLASS_AMPERE_CHANNEL_GPFIFO_A     = 0xC56FU;
+static constexpr uint32_t NV_CLASS_AMPERE_DMA_COPY_B           = 0xC7B5U;
+static constexpr uint32_t NV_CLASS_ADA_A                       = 0xC997U;
+static constexpr uint32_t NV_CLASS_ADA_COMPUTE_A               = 0xC9C0U;
+
+static constexpr uint32_t NV_CLASS_BLACKWELL_USERMODE_A        = 0xC761U;
+static constexpr uint32_t NV_CLASS_BLACKWELL_CHANNEL_GPFIFO_A  = 0xC96FU;
+static constexpr uint32_t NV_CLASS_BLACKWELL_CHANNEL_GPFIFO_B  = 0xCA6FU;
+static constexpr uint32_t NV_CLASS_BLACKWELL_DMA_COPY_A        = 0xC9B5U;
+static constexpr uint32_t NV_CLASS_BLACKWELL_DMA_COPY_B        = 0xCAB5U;
+static constexpr uint32_t NV_CLASS_BLACKWELL_INLINE_TO_MEM_A   = 0xCD40U;
+static constexpr uint32_t NV_CLASS_BLACKWELL_A                 = 0xCD97U;
+static constexpr uint32_t NV_CLASS_BLACKWELL_B                 = 0xCE97U;
+static constexpr uint32_t NV_CLASS_BLACKWELL_COMPUTE_A         = 0xCDC0U;
+static constexpr uint32_t NV_CLASS_BLACKWELL_COMPUTE_B         = 0xCEC0U;
 
 /* VFN interrupt tree geometry and GSP Falcon/RISC-V interrupt registers. */
 static constexpr uint32_t NV_VFN_INTR_LEAF_COUNT     = 8U;
@@ -165,6 +186,7 @@ static uint32_t g_nonstall_mask[NV_VFN_INTR_LEAF_COUNT];
 static nv_msi_sync_cb_t g_msi_sync_cb;
 static uint8_t g_pcie_cap_off;
 static uint32_t g_pcie_link_cap;
+static struct nv_dma_buf g_fb_flush_page;
 
 __attribute__((weak)) void nv_sync_on_msi_irq(void);
 
@@ -303,15 +325,40 @@ uint64_t nv_ptimer_read(void) {
 
 /*
  * PRAMIN maps a 1 MiB sliding window at BAR0 + NV_PRAMIN_BASE directly into
- * physical VRAM, stepped in 64 KiB units via NV_PBUS_BAR0_WINDOW (bits [23:0]
- * = fb_offset >> 16, target bits [25:24] = 0 for VID_MEM). After reprogramming
- * the window we perform a flush readback so subsequent BAR0 accesses target
- * the new VRAM slice, and restore the saved window before releasing the lock.
+ * physical VRAM, stepped in 64 KiB units via NV_PBUS_BAR0_WINDOW (0x001700 on
+ * Ada, bits [23:0]) or NV_XAL_EP_BAR0_WINDOW (0x10FD40 on Hopper/Blackwell,
+ * bits [21:0]). After reprogramming the window we perform a flush readback so
+ * subsequent BAR0 accesses target the new VRAM slice, and restore the saved
+ * window before releasing the lock.
  */
+static inline uint32_t nv_pramin_win_reg(void) {
+  return nv_arch_is_hopper_plus(g_nv_hw.arch)
+             ? NV_XAL_EP_BAR0_WINDOW
+             : NV_PBUS_BAR0_WINDOW;
+}
+
+static inline uint64_t nv_pramin_win_mask(void) {
+  return nv_arch_is_hopper_plus(g_nv_hw.arch)
+             ? NV_XAL_PRAMIN_WIN_BASE_MASK
+             : NV_PRAMIN_WIN_BASE_MASK;
+}
+
+/*
+ * Legacy PCI config MSI rearm (0x088704) is required on Ada/pre-Hopper GPUs;
+ * Hopper and Blackwell handle MSI rearm via the VFN top-level interrupt ACK
+ * alone (gh100_pci_msi_rearm is a no-op, and 0x088000 is no longer PCFGM).
+ */
+static inline void nv_pci_msi_rearm_if_needed(void) {
+  if (!nv_arch_is_hopper_plus(g_nv_hw.arch))
+    nv_wr32(NV_PCI_MSI_REARM, 0);
+}
+
 void nv_pramin_write(uint64_t fb_offset, const void *src, uint32_t len) {
   const uint8_t *p = (const uint8_t *)src;
+  uint32_t win_reg = nv_pramin_win_reg();
+  uint64_t win_mask = nv_pramin_win_mask();
   spinlock_acquire(&nv_pramin_lock);
-  uint32_t saved_win = nv_rd32(NV_PBUS_BAR0_WINDOW);
+  uint32_t saved_win = nv_rd32(win_reg);
   uint64_t cur_win = NV_PRAMIN_WIN_INVALID;
   uint32_t pos = 0;
 
@@ -320,8 +367,8 @@ void nv_pramin_write(uint64_t fb_offset, const void *src, uint32_t len) {
     uint64_t win = off >> NV_PRAMIN_WIN_SHIFT;
     uint32_t woff = (uint32_t)(off & NV_PRAMIN_WIN_OFF_MASK);
     if (win != cur_win) {
-      nv_wr32(NV_PBUS_BAR0_WINDOW, (uint32_t)(win & NV_PRAMIN_WIN_BASE_MASK));
-      (void)nv_rd32(NV_PBUS_BAR0_WINDOW);
+      nv_wr32(win_reg, (uint32_t)(win & win_mask));
+      (void)nv_rd32(win_reg);
       cur_win = win;
     }
     if ((woff & DWORD_ALIGN_MASK) == 0 && (len - pos) >= DWORD_BYTES) {
@@ -341,14 +388,16 @@ void nv_pramin_write(uint64_t fb_offset, const void *src, uint32_t len) {
     }
   }
 
-  nv_wr32(NV_PBUS_BAR0_WINDOW, saved_win);
+  nv_wr32(win_reg, saved_win);
   spinlock_release(&nv_pramin_lock);
 }
 
 void nv_pramin_read(uint64_t fb_offset, void *dst, uint32_t len) {
   uint8_t *p = (uint8_t *)dst;
+  uint32_t win_reg = nv_pramin_win_reg();
+  uint64_t win_mask = nv_pramin_win_mask();
   spinlock_acquire(&nv_pramin_lock);
-  uint32_t saved_win = nv_rd32(NV_PBUS_BAR0_WINDOW);
+  uint32_t saved_win = nv_rd32(win_reg);
   uint64_t cur_win = NV_PRAMIN_WIN_INVALID;
   uint32_t pos = 0;
 
@@ -357,8 +406,8 @@ void nv_pramin_read(uint64_t fb_offset, void *dst, uint32_t len) {
     uint64_t win = off >> NV_PRAMIN_WIN_SHIFT;
     uint32_t woff = (uint32_t)(off & NV_PRAMIN_WIN_OFF_MASK);
     if (win != cur_win) {
-      nv_wr32(NV_PBUS_BAR0_WINDOW, (uint32_t)(win & NV_PRAMIN_WIN_BASE_MASK));
-      (void)nv_rd32(NV_PBUS_BAR0_WINDOW);
+      nv_wr32(win_reg, (uint32_t)(win & win_mask));
+      (void)nv_rd32(win_reg);
       cur_win = win;
     }
     if ((woff & DWORD_ALIGN_MASK) == 0 && (len - pos) >= DWORD_BYTES) {
@@ -375,13 +424,15 @@ void nv_pramin_read(uint64_t fb_offset, void *dst, uint32_t len) {
     }
   }
 
-  nv_wr32(NV_PBUS_BAR0_WINDOW, saved_win);
+  nv_wr32(win_reg, saved_win);
   spinlock_release(&nv_pramin_lock);
 }
 
 void nv_pramin_zero(uint64_t fb_offset, uint64_t len) {
+  uint32_t win_reg = nv_pramin_win_reg();
+  uint64_t win_mask = nv_pramin_win_mask();
   spinlock_acquire(&nv_pramin_lock);
-  uint32_t saved_win = nv_rd32(NV_PBUS_BAR0_WINDOW);
+  uint32_t saved_win = nv_rd32(win_reg);
   uint64_t cur_win = NV_PRAMIN_WIN_INVALID;
   uint64_t pos = 0;
 
@@ -390,8 +441,8 @@ void nv_pramin_zero(uint64_t fb_offset, uint64_t len) {
     uint64_t win = off >> NV_PRAMIN_WIN_SHIFT;
     uint32_t woff = (uint32_t)(off & NV_PRAMIN_WIN_OFF_MASK);
     if (win != cur_win) {
-      nv_wr32(NV_PBUS_BAR0_WINDOW, (uint32_t)(win & NV_PRAMIN_WIN_BASE_MASK));
-      (void)nv_rd32(NV_PBUS_BAR0_WINDOW);
+      nv_wr32(win_reg, (uint32_t)(win & win_mask));
+      (void)nv_rd32(win_reg);
       cur_win = win;
     }
     if ((woff & DWORD_ALIGN_MASK) == 0 && (len - pos) >= DWORD_BYTES) {
@@ -407,7 +458,7 @@ void nv_pramin_zero(uint64_t fb_offset, uint64_t len) {
     }
   }
 
-  nv_wr32(NV_PBUS_BAR0_WINDOW, saved_win);
+  nv_wr32(win_reg, saved_win);
   spinlock_release(&nv_pramin_lock);
 }
 
@@ -517,6 +568,41 @@ static int setup_pci_msi(uint8_t bus, uint8_t slot, uint8_t func) {
   return 0;
 }
 
+static int nv_is_known_gpu_dev_id(uint16_t dev) {
+  return dev == NV_DEV_AD102_RTX6000_ADA || dev == NV_DEV_AD102_RTX4090 ||
+         dev == NV_DEV_GB202_RTX5090;
+}
+
+static void nv_init_arch_classes(void) {
+  if (g_nv_hw.arch == NV_ARCH_BLACKWELL) {
+    /* GB20x (e.g. RTX 5090): MMU VER3 57-bit VA + BLACKWELL_B conformant classes. */
+    g_nv_hw.mmu_ver        = NV_MMU_VER_3;
+    g_nv_hw.usermode_class = NV_CLASS_BLACKWELL_USERMODE_A;
+    g_nv_hw.gpfifo_class   = NV_CLASS_BLACKWELL_CHANNEL_GPFIFO_B;
+    g_nv_hw.ce_class       = NV_CLASS_BLACKWELL_DMA_COPY_B;
+    g_nv_hw.gr_class       = NV_CLASS_BLACKWELL_B;
+    g_nv_hw.comp_class     = NV_CLASS_BLACKWELL_COMPUTE_B;
+    g_nv_hw.i2m_class      = NV_CLASS_BLACKWELL_INLINE_TO_MEM_A;
+  } else if (g_nv_hw.arch == NV_ARCH_BLACKWELL_GB100) {
+    g_nv_hw.mmu_ver        = NV_MMU_VER_3;
+    g_nv_hw.usermode_class = NV_CLASS_BLACKWELL_USERMODE_A;
+    g_nv_hw.gpfifo_class   = NV_CLASS_BLACKWELL_CHANNEL_GPFIFO_A;
+    g_nv_hw.ce_class       = NV_CLASS_BLACKWELL_DMA_COPY_A;
+    g_nv_hw.gr_class       = NV_CLASS_BLACKWELL_A;
+    g_nv_hw.comp_class     = NV_CLASS_BLACKWELL_COMPUTE_A;
+    g_nv_hw.i2m_class      = NV_CLASS_BLACKWELL_INLINE_TO_MEM_A;
+  } else {
+    /* Ada (AD102: RTX 6000 Ada, RTX 4090): MMU VER2 49-bit VA + AD10x classes. */
+    g_nv_hw.mmu_ver        = NV_MMU_VER_2;
+    g_nv_hw.usermode_class = NV_CLASS_AMPERE_USERMODE_A;
+    g_nv_hw.gpfifo_class   = NV_CLASS_AMPERE_CHANNEL_GPFIFO_A;
+    g_nv_hw.ce_class       = NV_CLASS_AMPERE_DMA_COPY_B;
+    g_nv_hw.gr_class       = NV_CLASS_ADA_A;
+    g_nv_hw.comp_class     = NV_CLASS_ADA_COMPUTE_A;
+    g_nv_hw.i2m_class      = NV_CLASS_KEPLER_INLINE_TO_MEM_B;
+  }
+}
+
 int nv_pci_probe_and_init(void) {
   spinlock_init(&nv_pci_cfg_lock);
   spinlock_init(&nv_pramin_lock);
@@ -527,11 +613,18 @@ int nv_pci_probe_and_init(void) {
                 LOCK_CLASS_PROCESS);
   lock_register(&nv_intr_lock, "nv_intr", LOCK_RANK_BACKEND, LOCK_CLASS_IRQ);
   int found = 0;
+  int found_known = 0;
   uint8_t fbus = 0, fslot = 0, ffunc = 0;
   uint16_t fdev = 0;
 
-  for (int bus = 0; bus < PCI_MAX_BUS && !found; bus++) {
-    for (int slot = 0; slot < PCI_MAX_SLOT && !found; slot++) {
+  /*
+   * Scan PCI for an NVIDIA display controller (Base Class 0x03, Subclass VGA
+   * 0x00 or 3D 0x02) so companion HDA audio/USB functions are ignored. Prefer
+   * explicitly known Ada/Blackwell IDs (6000 Ada, 4090, 5090), falling back to
+   * the first NVIDIA display controller whose PMC_BOOT_42 arch is supported.
+   */
+  for (int bus = 0; bus < PCI_MAX_BUS && !found_known; bus++) {
+    for (int slot = 0; slot < PCI_MAX_SLOT && !found_known; slot++) {
       uint32_t id0 = nv_pci_rd32((uint8_t)bus, (uint8_t)slot, 0, PCI_CFG_VENDOR_ID);
       uint16_t ven0 = (uint16_t)(id0 & MASK_U16);
       if (ven0 == PCI_VENDOR_INVALID)
@@ -545,19 +638,34 @@ int nv_pci_probe_and_init(void) {
                                         PCI_CFG_VENDOR_ID);
         uint16_t ven = (uint16_t)(id & MASK_U16);
         uint16_t dev = (uint16_t)(id >> PCI_DEV_ID_SHIFT);
-        if (ven == NV_VENDOR_NVIDIA) {
-          uart_puts("[NV] PCI GPU candidate ");
-          uart_print_hex(((uint64_t)bus << BYTE_SHIFT_2) |
-                         ((uint64_t)slot << BYTE_SHIFT_1) | (uint64_t)func);
-          uart_puts(" dev=0x");
-          uart_print_hex(dev);
-          uart_puts("\n");
-          if (dev == NV_DEV_AD102_RTX6000_ADA) {
-            fbus = (uint8_t)bus;
-            fslot = (uint8_t)slot;
-            ffunc = (uint8_t)func;
-            fdev = dev;
-            found = 1;
+        if (ven != NV_VENDOR_NVIDIA)
+          continue;
+
+        uint32_t class_rev = nv_pci_rd32((uint8_t)bus, (uint8_t)slot, (uint8_t)func,
+                                         PCI_CFG_CLASS_REV);
+        uint8_t base_cls = (uint8_t)((class_rev >> PCI_CLASS_BASE_SHIFT) & MASK_U8);
+        uint8_t sub_cls  = (uint8_t)((class_rev >> PCI_CLASS_SUB_SHIFT) & MASK_U8);
+        if (base_cls != PCI_CLASS_DISPLAY ||
+            (sub_cls != PCI_SUBCLASS_VGA && sub_cls != PCI_SUBCLASS_3D))
+          continue;
+
+        uart_puts("[NV] PCI GPU candidate ");
+        uart_print_hex(((uint64_t)bus << BYTE_SHIFT_2) |
+                       ((uint64_t)slot << BYTE_SHIFT_1) | (uint64_t)func);
+        uart_puts(" dev=0x");
+        uart_print_hex(dev);
+        uart_puts(" cls=0x");
+        uart_print_hex(((uint64_t)base_cls << BYTE_SHIFT_1) | sub_cls);
+        uart_puts("\n");
+
+        if (!found || nv_is_known_gpu_dev_id(dev)) {
+          fbus = (uint8_t)bus;
+          fslot = (uint8_t)slot;
+          ffunc = (uint8_t)func;
+          fdev = dev;
+          found = 1;
+          if (nv_is_known_gpu_dev_id(dev)) {
+            found_known = 1;
             break;
           }
         }
@@ -595,10 +703,10 @@ int nv_pci_probe_and_init(void) {
   nv_pci_wr16(fbus, fslot, ffunc, PCI_CFG_COMMAND, cmd);
 
   /*
-   * Walk PCI BARs (0x10..0x24): on AD102, BAR0 (MMIO registers) is 32-bit at
-   * 0x10, so the two 64-bit VRAM apertures land at PCI BAR1 (0x14..0x18,
-   * stored in bar1_*) and PCI BAR3 (0x1C..0x20, conventionally named bar2_*
-   * by NVIDIA/Nouveau for the kernel instmem/VRAM window).
+   * Walk PCI BARs (0x10..0x24): BAR0 (16 MiB on AD102, 64 MiB on GB202) is
+   * 32-bit MMIO at 0x10; the two 64-bit VRAM apertures land at PCI BAR1
+   * (0x14..0x18, stored in bar1_*, 256 MiB or 32 GiB with ReBAR) and PCI BAR3
+   * (0x1C..0x20, conventionally named bar2_* for the 32 MiB kernel window).
    */
   for (uint8_t reg = PCI_CFG_BAR0; reg <= PCI_CFG_BAR5;) {
     uint32_t orig_lo = nv_pci_rd32(fbus, fslot, ffunc, reg);
@@ -624,8 +732,9 @@ int nv_pci_probe_and_init(void) {
     reg = (uint8_t)(reg + (is64 ? PCI_BAR_STRIDE_64 : PCI_BAR_STRIDE_32));
   }
 
-  if (!g_nv_hw.bar0_phys || !g_nv_hw.bar0_size) {
-    uart_puts("[NV] FAIL: BAR0 missing\n");
+  if (!g_nv_hw.bar0_phys || !g_nv_hw.bar0_size ||
+      g_nv_hw.bar0_size > NV_BAR0_MAP_CAP_BYTES) {
+    uart_puts("[NV] FAIL: BAR0 missing or out of bounds\n");
     return NV_ERR_NODEV;
   }
 
@@ -637,11 +746,13 @@ int nv_pci_probe_and_init(void) {
   }
 
   if (g_nv_hw.bar1_phys && g_nv_hw.bar1_size) {
+    /* Cap kernel ioremap_wc to 256 MiB even when ReBAR exposes a 32 GiB BAR1. */
     uint64_t map_sz = g_nv_hw.bar1_size > NV_BAR1_MAP_CAP_BYTES
                           ? NV_BAR1_MAP_CAP_BYTES
                           : g_nv_hw.bar1_size;
     g_bar1 = (volatile uint8_t *)ioremap_wc(g_nv_hw.bar1_phys, map_sz);
     g_nv_hw.bar1 = (volatile void *)g_bar1;
+    g_nv_hw.bar1_mapped_size = map_sz;
     if (!g_bar1) {
       uart_puts("[NV] FAIL: ioremap_wc BAR1 failed\n");
       return NV_ERR_NOMEM;
@@ -673,14 +784,36 @@ int nv_pci_probe_and_init(void) {
   g_nv_hw.arch =
       ((boot42 >> NV_PMC_BOOT_42_ARCH_SHIFT) & NV_PMC_BOOT_42_ARCH_MASK)
       << NV_PMC_BOOT_42_ARCH_OUT_SHIFT;
+  if (g_nv_hw.arch != NV_ARCH_ADA && g_nv_hw.arch != NV_ARCH_BLACKWELL &&
+      g_nv_hw.arch != NV_ARCH_BLACKWELL_GB100) {
+    uart_puts("[NV] Unsupported NVIDIA GPU arch=0x");
+    uart_print_hex(g_nv_hw.arch);
+    uart_puts(" chipset=0x");
+    uart_print_hex(g_nv_hw.chipset);
+    uart_puts("\n");
+    return NV_ERR_NODEV;
+  }
+
   g_nv_hw.vram_total = (uint64_t)nv_rd32(NV_FB_SIZE_MB_REG) << NV_MIB_SHIFT;
   g_nv_hw.ptimer_freq = NV_PTIMER_FREQ_HZ;
+  nv_init_arch_classes();
 
-  g_nv_hw.usermode_class = NV_CLASS_AMPERE_USERMODE_A;
-  g_nv_hw.gpfifo_class = NV_CLASS_AMPERE_CHANNEL_GPFIFO_A;
-  g_nv_hw.ce_class = NV_CLASS_AMPERE_DMA_COPY_B;
-  g_nv_hw.gr_class = NV_CLASS_ADA_A;
-  g_nv_hw.comp_class = NV_CLASS_ADA_COMPUTE_A;
+  /*
+   * On Blackwell GB20x, initialize the FBHUB PCIe sysmem flush page before
+   * FSP/GSP bring-up (mirrors Linux nouveau gb202_fb_sysmem_flush_page_init).
+   * Unlike GH100, GB202 takes the raw unshifted 64-bit physical address.
+   */
+  if (g_nv_hw.arch == NV_ARCH_BLACKWELL) {
+    if (nv_dma_alloc(&g_fb_flush_page, FRAME_SIZE) < 0) {
+      uart_puts("[NV] FAIL: could not allocate GB202 FB sysmem flush page\n");
+      return NV_ERR_NOMEM;
+    }
+    nv_clflush_range(g_fb_flush_page.virt, FRAME_SIZE);
+    nv_wr32(NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_HI,
+            (uint32_t)(g_fb_flush_page.phys >> DWORD_BITS));
+    nv_wr32(NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_LO,
+            (uint32_t)(g_fb_flush_page.phys & MASK_U32));
+  }
 
   int rc = setup_pci_msi(fbus, fslot, ffunc);
   if (rc < 0)
@@ -691,23 +824,35 @@ int nv_pci_probe_and_init(void) {
     g_pcie_link_cap =
         nv_pci_rd32(fbus, fslot, ffunc, (uint8_t)(g_pcie_cap_off + PCI_EXP_LNKCAP_OFF));
 
-  /* Clear and arm the 8-leaf VFN interrupt tree, then rearm PCI MSI assertion. */
+  /* Clear and arm the 8-leaf VFN interrupt tree, then rearm PCI MSI if legacy. */
   nv_wr32(NV_VFN_CPU_INTR_UNARM, NV_VFN_INTR_TREE_MASK);
   for (uint32_t i = 0; i < NV_VFN_INTR_LEAF_COUNT; i++) {
     nv_wr32(NV_VFN_CPU_INTR_LEAF_EN_CLR(i), MASK_U32);
     nv_wr32(NV_VFN_CPU_INTR_LEAF(i), MASK_U32);
   }
   nv_wr32(NV_VFN_CPU_INTR_REARM, NV_VFN_INTR_TREE_MASK);
-  nv_wr32(NV_PCI_MSI_REARM, 0);
+  nv_pci_msi_rearm_if_needed();
 
-  uart_puts("[NV] AD102 mapped: BAR0=");
-  uart_print_hex(g_nv_hw.bar0_phys);
-  uart_puts(" BAR1=");
-  uart_print_hex(g_nv_hw.bar1_phys);
-  uart_puts(" BAR3=");
-  uart_print_hex(g_nv_hw.bar2_phys);
+  uart_puts("[NV] GPU mapped: dev=0x");
+  uart_print_hex(g_nv_hw.device_id);
+  uart_puts(" arch=0x");
+  uart_print_hex(g_nv_hw.arch);
   uart_puts(" chipset=0x");
   uart_print_hex(g_nv_hw.chipset);
+  uart_puts(" mmu=v");
+  print_int((int)g_nv_hw.mmu_ver);
+  uart_puts(" BAR0=");
+  uart_print_hex(g_nv_hw.bar0_phys);
+  uart_puts("(");
+  print_int((int)(g_nv_hw.bar0_size >> NV_MIB_SHIFT));
+  uart_puts("M) BAR1=");
+  uart_print_hex(g_nv_hw.bar1_phys);
+  uart_puts("(");
+  print_int((int)(g_nv_hw.bar1_size >> NV_MIB_SHIFT));
+  uart_puts("M,map=");
+  print_int((int)(g_nv_hw.bar1_mapped_size >> NV_MIB_SHIFT));
+  uart_puts("M) BAR3=");
+  uart_print_hex(g_nv_hw.bar2_phys);
   uart_puts(" VRAM=");
   print_int((int)(g_nv_hw.vram_total >> NV_MIB_SHIFT));
   uart_puts(" MiB\n");
@@ -725,19 +870,32 @@ uint32_t nv_pci_pcie_link_cap(void) {
   return g_pcie_link_cap;
 }
 
+uint32_t nv_pci_cfg_mirror_base(void) {
+  return nv_arch_is_hopper_plus(g_nv_hw.arch)
+             ? NV_EP_PCFGM_BASE
+             : NV_PBUS_PCI_CFG_MIRROR;
+}
+
+uint32_t nv_pci_cfg_mirror_size(void) {
+  return nv_arch_is_hopper_plus(g_nv_hw.arch)
+             ? NV_EP_PCFGM_SIZE
+             : NV_PBUS_PCI_CFG_MIRROR_SIZE;
+}
+
 /*
- * BAR0 + 0x088000 (NV_PBUS_PCI_CFG_MIRROR) mirrors the GPU's 256-byte PCI
- * configuration space into MMIO. Reading Link Status via this mirror avoids
- * acquiring nv_pci_cfg_lock and slow 0xCF8/0xCFC port I/O once BAR0 is live;
- * we validate the mirrored Vendor ID at +0x00 before trusting it and fall back
- * to legacy PCI config reads otherwise.
+ * BAR0 + pci_cfg_mirror (0x088000 on Ada, 0x092000 NV_EP_PCFGM on Blackwell)
+ * mirrors the GPU's PCI configuration space into MMIO. Reading Link Status via
+ * this mirror avoids acquiring nv_pci_cfg_lock and slow 0xCF8/0xCFC port I/O
+ * once BAR0 is live; we validate the mirrored Vendor ID at +0x00 before
+ * trusting it and fall back to legacy PCI config reads otherwise.
  */
 uint16_t nv_pci_pcie_link_sta(void) {
   if (!g_pcie_cap_off)
     return 0;
-  if (g_bar0 && (nv_rd32(NV_PBUS_PCI_CFG_MIRROR) & MASK_U16) == NV_VENDOR_NVIDIA) {
+  uint32_t cfg_base = nv_pci_cfg_mirror_base();
+  if (g_bar0 && (nv_rd32(cfg_base) & MASK_U16) == NV_VENDOR_NVIDIA) {
     uint32_t lcs =
-        nv_rd32(NV_PBUS_PCI_CFG_MIRROR + (uint32_t)g_pcie_cap_off + PCI_EXP_LNKCTL_LNKSTA_OFF);
+        nv_rd32(cfg_base + (uint32_t)g_pcie_cap_off + PCI_EXP_LNKCTL_LNKSTA_OFF);
     return (uint16_t)(lcs >> PCI_EXP_LNKSTA_SHIFT);
   }
   if (!g_nv_hw.vendor_id)
@@ -753,7 +911,7 @@ void nv_intr_register_gsp(uint32_t gsp_stall_vec) {
   g_gsp_intr_armed = 1;
   nv_wr32(NV_VFN_CPU_INTR_LEAF_EN_SET(g_gsp_leaf), g_gsp_bit);
   nv_wr32(NV_VFN_CPU_INTR_REARM, NV_VFN_INTR_TREE_MASK);
-  nv_wr32(NV_PCI_MSI_REARM, 0);
+  nv_pci_msi_rearm_if_needed();
   spinlock_release_irqrestore(&nv_intr_lock, f);
 }
 
@@ -777,7 +935,7 @@ int nv_intr_enable_nonstall(void) {
       nv_wr32(NV_VFN_CPU_INTR_LEAF_EN_SET(i), g_nonstall_mask[i]);
   }
   nv_wr32(NV_VFN_CPU_INTR_REARM, NV_VFN_INTR_TREE_MASK);
-  nv_wr32(NV_PCI_MSI_REARM, 0);
+  nv_pci_msi_rearm_if_needed();
   spinlock_release_irqrestore(&nv_intr_lock, f);
   return 0;
 }
@@ -839,7 +997,7 @@ void nv_msi_irq_handler(void) {
   }
 
   nv_wr32(NV_VFN_CPU_INTR_REARM, NV_VFN_INTR_TREE_MASK);
-  nv_wr32(NV_PCI_MSI_REARM, 0);
+  nv_pci_msi_rearm_if_needed();
 
   if (gsp_event)
     nv_gsp_irq_notify();
