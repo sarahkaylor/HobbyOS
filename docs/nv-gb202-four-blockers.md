@@ -143,6 +143,19 @@ untouched.  The next question is whether the RM needs longer than the 27 s sampl
 descriptor does not carry.  That is a boot with a longer window and a second probe, not a
 proof of anything.
 
+## The unit tier
+
+`TOOLS_SKIP=1 SKIP_KVM=1 ./run_unit_tests_intel.sh` on the tip that produced the boot
+(`58471ba0`, before the tier log was committed): **625 run, 2 failed**, and both are the
+pre-existing reds this lane already documented at `c6a8c4c7`
+(`src/kernel/nv_test.c:439 fg.nwrites == 0`, `:601 trail[0] == 0x110048`) — the PMU reset
+writes added by `c6a8c4c7` did not touch that file.  The tier log is
+`evidence/nv/four5090-four-blockers-tier-intel.log`.
+
+The tier did catch one of this card's own edits, which is why it ran: with the switch gone,
+`0x172` (GA102) has no role row, so the chipset lookup answers `-ENOTSUP` rather than the
+old `-ENOENT`; commit `58471ba0` records the corrected expectation.
+
 ## Provenance
 
 Every boot below is the `fwroles-boot.sh` window: one flock, the image sha verified on r1
