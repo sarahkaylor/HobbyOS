@@ -35,6 +35,8 @@ extern void print_int(int v);
 #define NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY 0x00801814U
 #define NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE 0x20801112U
 #define NV2080_CTRL_CMD_CE_GET_FAULT_METHOD_BUFFER_SIZE 0x20802A08U
+#define NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO 0x20800A32U
+#define NV2080_CTRL_CMD_GPU_PROMOTE_CTX         0x2080012BU
 #define NVA06F_CTRL_CMD_GPFIFO_SCHEDULE         0xA06F0103U
 #define NVA06F_CTRL_CMD_BIND                    0xA06F0104U
 #define NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN 0xC36F0108U
@@ -42,6 +44,30 @@ extern void print_int(int v);
 #define NV2080_ENGINE_TYPE_GRAPHICS             0x00000001U
 #define NV2080_ENGINE_TYPE_COPY0                0x00000009U
 #define NV2080_ENGINE_TYPE_COPY9                0x00000012U
+
+/* NV0080 engine context IDs and PROMOTE_CTX buffer IDs (OpenRM 535/570) */
+#define NV0080_CTX_ID_GRAPHICS                  0x00U
+#define NV0080_CTX_ID_GRAPHICS_PATCH            0x10U
+#define NV0080_CTX_ID_GRAPHICS_BUNDLE_CB        0x11U
+#define NV0080_CTX_ID_GRAPHICS_PAGEPOOL_GLOBAL  0x12U
+#define NV0080_CTX_ID_GRAPHICS_ATTRIBUTE_CB     0x13U
+#define NV0080_CTX_ID_GRAPHICS_RTV_CB_GLOBAL    0x14U
+#define NV0080_CTX_ID_GRAPHICS_FECS_EVENT       0x17U
+#define NV0080_CTX_ID_GRAPHICS_PRIV_ACCESS_MAP  0x18U
+#define NV0080_CTX_ID_COUNT                     0x19U
+#define NV2080_CTRL_INTERNAL_GR_MAX_ENGINES     8U
+
+#define NV2080_PROMOTE_BUF_MAIN                         0U
+#define NV2080_PROMOTE_BUF_PATCH                        2U
+#define NV2080_PROMOTE_BUF_BUNDLE_CB                    3U
+#define NV2080_PROMOTE_BUF_PAGEPOOL                     4U
+#define NV2080_PROMOTE_BUF_ATTRIBUTE_CB                 5U
+#define NV2080_PROMOTE_BUF_RTV_CB_GLOBAL                6U
+#define NV2080_PROMOTE_BUF_FECS_EVENT                   9U
+#define NV2080_PROMOTE_BUF_PRIV_ACCESS_MAP              10U
+#define NV2080_PROMOTE_BUF_UNRESTRICTED_PRIV_ACCESS_MAP 11U
+#define NV_GR_MAX_CTXBUFS                               12U
+#define NV2080_PROMOTE_CTX_MAX_ENTRIES                  16U
 
 #define NV_USERMODE_NOTIFY_CHANNEL_PENDING      0x00BB0090U /* 0xB80000 + 0x30000 + 0x90 */
 
@@ -203,6 +229,52 @@ typedef struct {
   uint32_t size;
 } rm_ce_mthdbuf_size_params_t;
 
+typedef struct {
+  uint32_t size;
+  uint32_t alignment;
+} rm_gr_ctxbuf_info_t;
+
+typedef struct {
+  rm_gr_ctxbuf_info_t engine[NV0080_CTX_ID_COUNT];
+} rm_gr_engine_ctxbufs_t;
+
+typedef struct {
+  rm_gr_engine_ctxbufs_t engineContextBuffersInfo[NV2080_CTRL_INTERNAL_GR_MAX_ENGINES];
+} rm_kgr_ctxbuf_info_params_t;
+
+_Static_assert(sizeof(rm_kgr_ctxbuf_info_params_t) == 1600,
+               "KGR_GET_CONTEXT_BUFFERS_INFO size mismatch");
+
+typedef struct {
+  uint64_t gpuPhysAddr;
+  uint64_t gpuVirtAddr;
+  uint64_t size;
+  uint32_t physAttr;
+  uint16_t bufferId;
+  uint8_t  bInitialize;
+  uint8_t  bNonmapped;
+} rm_promote_ctx_buf_entry_t;
+
+_Static_assert(sizeof(rm_promote_ctx_buf_entry_t) == 32,
+               "PROMOTE_CTX_BUFFER_ENTRY size mismatch");
+
+typedef struct {
+  uint32_t engineType;
+  uint32_t hClient;
+  uint32_t ChID;
+  uint32_t hChanClient;
+  uint32_t hObject;
+  uint32_t hVirtMemory;
+  uint64_t virtAddress;
+  uint64_t size;
+  uint32_t entryCount;
+  uint32_t _pad0;
+  rm_promote_ctx_buf_entry_t promoteEntry[NV2080_PROMOTE_CTX_MAX_ENTRIES];
+} rm_promote_ctx_params_t;
+
+_Static_assert(sizeof(rm_promote_ctx_params_t) == 560,
+               "PROMOTE_CTX_PARAMS size mismatch");
+
 /* ---- Static Channel Pool & Lock ----------------------------------------- */
 
 #define NV_CHAN_INST_SIZE   0x1000ULL
@@ -211,6 +283,7 @@ typedef struct {
 #define NV_CHAN_KPUSH_BYTES 0x4000ULL                   /* 16 KiB */
 #define NV_CHAN_RESERVE_VA  0x0000000020000000ULL       /* kernel-helper VA base */
 #define NV_CHAN_VA_STRIDE   0x10000ULL                  /* 64 KiB per channel */
+#define NV_CHAN_EXTRA_OBJS  8
 
 struct chan_slot {
   struct nv_channel ch;
@@ -220,6 +293,24 @@ struct chan_slot {
   struct nv_gart_bo inst_sys_bo;  /* fallback if VRAM disabled */
   volatile void *userd_va;
   uint64_t       userd_bar2_off;
+  uint32_t       rm_extra_objs[NV_CHAN_EXTRA_OBJS];
+  uint32_t       rm_extra_cnt;
+  int            gr_promoted;
+  uint64_t       gr_vas[NV_GR_MAX_CTXBUFS];
+  uint64_t       gr_map_sizes[NV_GR_MAX_CTXBUFS];
+  uint64_t       gr_local_pas[NV_GR_MAX_CTXBUFS];
+  uint64_t       gr_local_sizes[NV_GR_MAX_CTXBUFS];
+};
+
+struct gr_ctxbuf_desc {
+  uint32_t size;
+  uint64_t alloc_size;
+  uint32_t buffer_id;
+  uint8_t  page_shift;
+  uint8_t  align_shift;
+  uint8_t  global;
+  uint8_t  init;
+  uint8_t  ro;
 };
 
 static struct chan_slot g_chans[NV_CHAN_MAX];
@@ -227,8 +318,17 @@ static spinlock_t g_chan_lock;
 static uint32_t g_next_rm_handle = 0xC1D00100U;
 static uint32_t g_ce_mthdbuf_size = 0x10000U; /* 64 KiB fallback */
 static uint32_t g_default_ce_engine = NV2080_ENGINE_TYPE_COPY0;
+static uint32_t g_gr_ce_engine = NV2080_ENGINE_TYPE_COPY0;
 static int g_chan_subsys_init = 0;
 static rm_fifo_dev_info_table_params_t g_fifo_dev_info;
+
+static struct gr_ctxbuf_desc g_gr_ctxbufs[NV_GR_MAX_CTXBUFS];
+static uint32_t g_gr_ctxbuf_nr = 0;
+static uint64_t g_gr_global_pas[NV_GR_MAX_CTXBUFS];
+static volatile int g_gr_init_state = 0; /* 0=uninit, 1=busy, 2=ready, -1=failed */
+static volatile int g_promote_busy = 0;
+static rm_kgr_ctxbuf_info_params_t g_kgr_info_buf;
+static rm_promote_ctx_params_t g_promote_par_buf;
 
 static void chan_zero(void *dst, uint64_t len) {
   uint8_t *b = (uint8_t *)dst;
@@ -289,6 +389,18 @@ int nv_chan_init_subsystem(void) {
       }
       if (async_ce) g_default_ce_engine = async_ce;
       else if (first_ce) g_default_ce_engine = first_ce;
+      uint32_t gr_ce = 0;
+      for (uint32_t i = 0; i < n; i++) {
+        uint32_t rmid = g_fifo_dev_info.entries[i].engineData[NV2080_ENGINE_INFO_RM_ENGINE_TYPE];
+        uint32_t rl = g_fifo_dev_info.entries[i].engineData[NV2080_ENGINE_INFO_RUNLIST];
+        if (rmid >= NV2080_ENGINE_TYPE_COPY0 && rmid <= NV2080_ENGINE_TYPE_COPY9 &&
+            rl == gr_runlist) {
+          gr_ce = rmid;
+          break;
+        }
+      }
+      if (gr_ce) g_gr_ce_engine = gr_ce;
+      else if (first_ce) g_gr_ce_engine = first_ce;
     }
   }
   __atomic_store_n(&g_chan_subsys_init, 1, __ATOMIC_RELEASE);
@@ -365,11 +477,410 @@ static int ensure_vmm_rm_vaspace(struct nv_vmm *vmm) {
 
   vmm->rm_client = hClient;
   vmm->rm_device = hDevice;
+  vmm->rm_subdevice = hSubdev;
   vmm->rm_vaspace_handle = hVas;
-  /* Save subdevice handle inside kernel_managed_addr low bits? No, re-use or
-   * allocate channel directly under hDevice; TSG goes under hDevice! */
-  (void)hSubdev;
   return 0;
+}
+
+/* ---- GR Golden Context & Channel Promotion (r535_gr.c / 570.144) -------- */
+
+static uint8_t pow2_ceil_shift(uint32_t v) {
+  if (v <= 1U) return 0;
+  return (uint8_t)(32 - __builtin_clz(v - 1U));
+}
+
+static uint64_t vmm_alloc_ctx_va(struct nv_vmm *vmm, uint64_t align_bytes,
+                                 uint64_t map_size) {
+  uint64_t fl = spinlock_acquire_irqsave(&g_chan_lock);
+  if (vmm->gr_va_next == 0) {
+    if (vmm->kernel_managed_size >= 0x10000000ULL &&
+        vmm->kernel_managed_addr >= 0x40000000ULL &&
+        vmm->kernel_managed_addr + 0x10000000ULL <= (1ULL << 40)) {
+      vmm->gr_va_next = vmm->kernel_managed_addr;
+    } else {
+      vmm->gr_va_next = 0x0000000040000000ULL;
+    }
+  }
+  uint64_t va = (vmm->gr_va_next + align_bytes - 1ULL) & ~(align_bytes - 1ULL);
+  uint64_t end = va + map_size;
+  if (end <= (1ULL << 40))
+    vmm->gr_va_next = end;
+  else
+    va = 0;
+  spinlock_release_irqrestore(&g_chan_lock, fl);
+  return va;
+}
+
+static int alloc_rm_gpfifo_channel(const struct nv_hw_info *hw,
+                                   uint32_t rm_client, uint32_t rm_device,
+                                   uint32_t rm_vaspace, uint32_t hChan,
+                                   uint32_t eng_type, uint64_t gp_va,
+                                   uint32_t gp_entries, uint64_t inst_phys,
+                                   uint64_t inst_size, int inst_sys,
+                                   uint64_t userd_phys, int userd_sys,
+                                   uint64_t mthdbuf_phys,
+                                   uint32_t *gp_cls_out) {
+  uint32_t gp_cls = hw->gpfifo_class ? hw->gpfifo_class : AMPERE_CHANNEL_GPFIFO_A;
+  rm_chan_alloc_params_t chpar;
+  chan_zero(&chpar, sizeof(chpar));
+  chpar.gpFifoOffset = gp_va;
+  chpar.gpFifoEntries = gp_entries;
+  /* Let GSP-RM allocate any free ChID >= KFIFO_NUM_GSP_RESERVED_CHANNELS
+   * (setting PAGE_FIXED=1 with page=0 forces ChID=0 and fails with 0x51). */
+  chpar.flags = 0;
+  chpar.hVASpace = rm_vaspace;
+  chpar.engineType = eng_type;
+
+  chpar.instanceMem.base = inst_phys;
+  chpar.instanceMem.size = inst_size;
+  chpar.instanceMem.addressSpace = inst_sys ? 1U : 2U;
+  chpar.instanceMem.cacheAttrib = inst_sys ? 0U : 1U;
+
+  chpar.userdMem.base = userd_phys;
+  chpar.userdMem.size = 0x200ULL;
+  chpar.userdMem.addressSpace = userd_sys ? 1U : 2U;
+  chpar.userdMem.cacheAttrib = userd_sys ? 0U : 1U;
+
+  chpar.ramfcMem.base = inst_phys;
+  chpar.ramfcMem.size = 0x200ULL;
+  chpar.ramfcMem.addressSpace = chpar.instanceMem.addressSpace;
+  chpar.ramfcMem.cacheAttrib = chpar.instanceMem.cacheAttrib;
+
+  chpar.mthdbufMem.base = mthdbuf_phys;
+  chpar.mthdbufMem.size = g_ce_mthdbuf_size;
+  chpar.mthdbufMem.addressSpace = 1U;
+  chpar.mthdbufMem.cacheAttrib = 0U;
+
+  /* INTERNALFLAGS: PRIVILEGE=USER(0), ERROR_NOTIFIER=NONE(1<<2), ECC=NONE(1<<4). */
+  chpar.internalFlags = (1U << 2) | (1U << 4);
+
+  uint32_t chpar_sz = (hw->fw_ver[0] == '5' && hw->fw_ver[1] == '7')
+                          ? (uint32_t)sizeof(chpar)
+                          : (uint32_t)(sizeof(chpar) - 8U);
+  if (gp_cls_out) *gp_cls_out = gp_cls;
+  int rc = nv_gsp_rm_alloc(rm_client, rm_device, hChan, gp_cls, &chpar, chpar_sz);
+  if (rc != 0 && gp_cls != AMPERE_CHANNEL_GPFIFO_A) {
+    rc = nv_gsp_rm_alloc(rm_client, rm_device, hChan, AMPERE_CHANNEL_GPFIFO_A,
+                         &chpar, chpar_sz);
+  }
+  if (rc != 0 && gp_cls != HOPPER_CHANNEL_GPFIFO_A) {
+    rc = nv_gsp_rm_alloc(rm_client, rm_device, hChan, HOPPER_CHANNEL_GPFIFO_A,
+                         &chpar, chpar_sz);
+  }
+  return rc;
+}
+
+static void gr_record_ctxbuf_info(uint32_t eng_id, uint32_t raw_size) {
+  static const struct {
+    uint8_t id0;
+    uint8_t id1;
+    uint8_t global;
+    uint8_t init;
+    uint8_t ro;
+  } map[] = {
+    { NV0080_CTX_ID_GRAPHICS,                 NV2080_PROMOTE_BUF_MAIN,          0, 1, 0 },
+    { NV0080_CTX_ID_GRAPHICS_PATCH,           NV2080_PROMOTE_BUF_PATCH,         0, 1, 0 },
+    { NV0080_CTX_ID_GRAPHICS_BUNDLE_CB,       NV2080_PROMOTE_BUF_BUNDLE_CB,     1, 0, 0 },
+    { NV0080_CTX_ID_GRAPHICS_PAGEPOOL_GLOBAL, NV2080_PROMOTE_BUF_PAGEPOOL,      1, 0, 0 },
+    { NV0080_CTX_ID_GRAPHICS_ATTRIBUTE_CB,    NV2080_PROMOTE_BUF_ATTRIBUTE_CB,  1, 0, 0 },
+    { NV0080_CTX_ID_GRAPHICS_RTV_CB_GLOBAL,   NV2080_PROMOTE_BUF_RTV_CB_GLOBAL, 1, 0, 0 },
+    { NV0080_CTX_ID_GRAPHICS_FECS_EVENT,      NV2080_PROMOTE_BUF_FECS_EVENT,    1, 1, 0 },
+    { NV0080_CTX_ID_GRAPHICS_PRIV_ACCESS_MAP, NV2080_PROMOTE_BUF_PRIV_ACCESS_MAP, 1, 1, 1 },
+  };
+  int found = -1;
+  for (uint32_t k = 0; k < sizeof(map) / sizeof(map[0]); k++) {
+    if (map[k].id0 == eng_id) { found = (int)k; break; }
+  }
+  if (found < 0 || g_gr_ctxbuf_nr >= NV_GR_MAX_CTXBUFS)
+    return;
+
+  uint32_t sz = raw_size;
+  if (map[found].id1 == NV2080_PROMOTE_BUF_MAIN)
+    sz = ((sz + 0xFFFU) & ~0xFFFU) + 64U * 0x1000U; /* per-subctx headers */
+  if (sz == 0)
+    return;
+
+  uint8_t pg = 12;
+  if (sz >= (1U << 21)) pg = 21;
+  else if (sz >= (1U << 16)) pg = 16;
+
+  uint8_t al = (map[found].id1 == NV2080_PROMOTE_BUF_ATTRIBUTE_CB)
+                   ? pow2_ceil_shift(sz) : pg;
+  if (al < pg) al = pg;
+
+  uint64_t pg_bytes = 1ULL << pg;
+  uint64_t alloc_sz = ((uint64_t)sz + pg_bytes - 1ULL) & ~(pg_bytes - 1ULL);
+
+  struct gr_ctxbuf_desc *d = &g_gr_ctxbufs[g_gr_ctxbuf_nr++];
+  d->size = sz;
+  d->alloc_size = alloc_sz;
+  d->buffer_id = map[found].id1;
+  d->page_shift = pg;
+  d->align_shift = al;
+  d->global = map[found].global;
+  d->init = map[found].init;
+  d->ro = map[found].ro;
+
+  if (map[found].id1 == NV2080_PROMOTE_BUF_PRIV_ACCESS_MAP &&
+      g_gr_ctxbuf_nr < NV_GR_MAX_CTXBUFS) {
+    struct gr_ctxbuf_desc *u = &g_gr_ctxbufs[g_gr_ctxbuf_nr++];
+    *u = *d;
+    u->buffer_id = NV2080_PROMOTE_BUF_UNRESTRICTED_PRIV_ACCESS_MAP;
+  }
+}
+
+static void gr_cleanup_channel_ctx(struct nv_vmm *vmm, uint64_t *vas,
+                                   uint64_t *map_szs, uint64_t *local_pas,
+                                   uint64_t *local_szs) {
+  for (int i = (int)g_gr_ctxbuf_nr - 1; i >= 0; i--) {
+    if (vas && vas[i] && map_szs && map_szs[i] && vmm) {
+      nv_mmu_unmap_range(vmm, vas[i], map_szs[i]);
+      vas[i] = 0;
+      map_szs[i] = 0;
+    }
+    if (local_pas && local_pas[i] && local_szs && local_szs[i]) {
+      nv_vram_free(local_pas[i], local_szs[i]);
+      local_pas[i] = 0;
+      local_szs[i] = 0;
+    }
+  }
+}
+
+static int gr_promote_ctx_common(int golden, struct nv_vmm *vmm,
+                                 uint32_t rm_client, uint32_t rm_subdev,
+                                 uint32_t hChan, struct chan_slot *cs_opt,
+                                 uint64_t *golden_vas, uint64_t *golden_map_szs) {
+  rm_promote_ctx_buf_entry_t entries[NV_GR_MAX_CTXBUFS];
+  chan_zero(entries, sizeof(entries));
+  uint32_t ecnt = 0;
+  uint64_t *vas = cs_opt ? cs_opt->gr_vas : golden_vas;
+  uint64_t *map_szs = cs_opt ? cs_opt->gr_map_sizes : golden_map_szs;
+  uint64_t *local_pas = cs_opt ? cs_opt->gr_local_pas : 0;
+  uint64_t *local_szs = cs_opt ? cs_opt->gr_local_sizes : 0;
+  int rc = 0;
+
+  for (uint32_t i = 0; i < g_gr_ctxbuf_nr; i++) {
+    const struct gr_ctxbuf_desc *d = &g_gr_ctxbufs[i];
+    int alloc = golden || !d->global;
+    if (!alloc && d->buffer_id == NV2080_PROMOTE_BUF_UNRESTRICTED_PRIV_ACCESS_MAP)
+      continue;
+
+    uint64_t pa = 0;
+    if (alloc) {
+      rc = nv_vram_alloc(d->alloc_size, 1ULL << d->page_shift, &pa);
+      if (rc != 0 || pa == 0) {
+        rc = rc ? rc : -ENOMEM;
+        goto fail_map;
+      }
+      if (d->init)
+        nv_pramin_zero(pa, d->alloc_size);
+      if (golden) {
+        g_gr_global_pas[i] = pa;
+      } else if (local_pas && local_szs) {
+        local_pas[i] = pa;
+        local_szs[i] = d->alloc_size;
+      }
+    } else {
+      pa = g_gr_global_pas[i];
+      if (!pa) {
+        rc = -ENODEV;
+        goto fail_map;
+      }
+    }
+
+    uint8_t b_nonmapped = (alloc && d->buffer_id == NV2080_PROMOTE_BUF_PRIV_ACCESS_MAP)
+                              ? 1U : 0U;
+    uint8_t b_init = (d->init && alloc) ? 1U : 0U;
+    uint64_t va = 0;
+
+    if (!b_nonmapped) {
+      va = vmm_alloc_ctx_va(vmm, 1ULL << d->align_shift, d->alloc_size);
+      if (!va) {
+        rc = -ENOMEM;
+        goto fail_map;
+      }
+      rc = nv_mmu_map_range(vmm, va, d->alloc_size, (uint32_t)(1ULL << d->page_shift),
+                            NV_MEM_TARGET_VRAM, pa, 0, 0, 0, d->ro, 1 /* priv=1 */);
+      if (rc != 0)
+        goto fail_map;
+      if (vas && map_szs) {
+        vas[i] = va;
+        map_szs[i] = d->alloc_size;
+      }
+    }
+
+    rm_promote_ctx_buf_entry_t *e = &entries[ecnt++];
+    e->bufferId = (uint16_t)d->buffer_id;
+    e->bInitialize = b_init;
+    e->bNonmapped = b_nonmapped;
+    e->gpuVirtAddr = va;
+    if (b_init) {
+      e->gpuPhysAddr = pa;
+      e->size = d->size;
+      e->physAttr = 4U; /* VIDMEM */
+    }
+  }
+
+  nv_mmu_flush_tlb(vmm);
+
+  while (__atomic_exchange_n(&g_promote_busy, 1, __ATOMIC_ACQUIRE))
+    __asm__ volatile("pause");
+  chan_zero(&g_promote_par_buf, sizeof(g_promote_par_buf));
+  g_promote_par_buf.engineType = NV2080_ENGINE_TYPE_GRAPHICS;
+  g_promote_par_buf.hChanClient = rm_client;
+  g_promote_par_buf.hObject = hChan;
+  g_promote_par_buf.entryCount = ecnt;
+  for (uint32_t i = 0; i < ecnt; i++)
+    g_promote_par_buf.promoteEntry[i] = entries[i];
+  rc = nv_gsp_rm_ctrl(rm_client, rm_subdev, NV2080_CTRL_CMD_GPU_PROMOTE_CTX,
+                      &g_promote_par_buf, sizeof(g_promote_par_buf));
+  __atomic_store_n(&g_promote_busy, 0, __ATOMIC_RELEASE);
+
+  if (rc != 0) {
+    uart_puts("[NV M4] PROMOTE_CTX FAIL rc="); print_int(rc);
+    uart_puts(" golden="); print_int(golden);
+    uart_puts(" entries="); print_int((int)ecnt);
+    uart_puts("\n");
+    goto fail_map;
+  }
+  return 0;
+
+fail_map:
+  if (cs_opt)
+    gr_cleanup_channel_ctx(vmm, vas, map_szs, local_pas, local_szs);
+  return rc;
+}
+
+static int gr_ensure_golden_ctx(void) {
+  int st = __atomic_load_n(&g_gr_init_state, __ATOMIC_ACQUIRE);
+  if (st == 2) return 0;
+  if (st == -1) return -EIO;
+
+  if (__atomic_compare_exchange_n(&g_gr_init_state, &st, 1, 0,
+                                  __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+    const struct nv_hw_info *hw = nv_get_hw_info();
+    if (!hw || !hw->gsp_ready || !hw->internal_client || !hw->internal_subdevice) {
+      __atomic_store_n(&g_gr_init_state, -1, __ATOMIC_RELEASE);
+      return -ENODEV;
+    }
+
+    chan_zero(&g_kgr_info_buf, sizeof(g_kgr_info_buf));
+    int rc = nv_gsp_rm_ctrl(hw->internal_client, hw->internal_subdevice,
+                            NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO,
+                            &g_kgr_info_buf, sizeof(g_kgr_info_buf));
+    if (rc != 0) {
+      uart_puts("[NV M4] KGR_GET_CONTEXT_BUFFERS_INFO FAIL rc="); print_int(rc);
+      uart_puts("\n");
+      __atomic_store_n(&g_gr_init_state, -1, __ATOMIC_RELEASE);
+      return rc;
+    }
+
+    g_gr_ctxbuf_nr = 0;
+    chan_zero(g_gr_ctxbufs, sizeof(g_gr_ctxbufs));
+    chan_zero(g_gr_global_pas, sizeof(g_gr_global_pas));
+    for (uint32_t i = 0; i < NV0080_CTX_ID_COUNT; i++) {
+      gr_record_ctxbuf_info(i, g_kgr_info_buf.engineContextBuffersInfo[0].engine[i].size);
+    }
+    if (g_gr_ctxbuf_nr == 0) {
+      __atomic_store_n(&g_gr_init_state, -1, __ATOMIC_RELEASE);
+      return -ENOENT;
+    }
+
+    struct nv_vmm golden_vmm;
+    struct nv_gart_bo g_ring = {0}, g_mthd = {0};
+    uint64_t g_inst = 0, g_userd = 0;
+    uint32_t hGoldenChan = 0, hThreed = 0;
+    uint64_t g_vas[NV_GR_MAX_CTXBUFS];
+    uint64_t g_map_szs[NV_GR_MAX_CTXBUFS];
+    chan_zero(g_vas, sizeof(g_vas));
+    chan_zero(g_map_szs, sizeof(g_map_szs));
+
+    rc = nv_mmu_create_vmm(&golden_vmm, 0, 1, 0, 0);
+    if (rc != 0) goto golden_fail;
+    rc = ensure_vmm_rm_vaspace(&golden_vmm);
+    if (rc != 0) goto golden_destroy_vmm;
+
+    rc = nv_gart_alloc(NV_CHAN_GPFIFO_BYTES, 1, &g_ring);
+    if (rc != 0) goto golden_destroy_vmm;
+    rc = nv_mmu_map_range(&golden_vmm, NV_CHAN_RESERVE_VA, NV_CHAN_GPFIFO_BYTES,
+                          NV_PAGE_4K, NV_MEM_TARGET_SYSMEM, g_ring.contig_phys,
+                          &g_ring, 0, 0, 0, 0);
+    if (rc != 0) goto golden_destroy_vmm;
+
+    rc = nv_gart_alloc(g_ce_mthdbuf_size, 1, &g_mthd);
+    if (rc != 0) goto golden_destroy_vmm;
+    rc = nv_vram_alloc(NV_CHAN_INST_SIZE, NV_PAGE_4K, &g_inst);
+    if (rc != 0) goto golden_destroy_vmm;
+    nv_pramin_zero(g_inst, NV_CHAN_INST_SIZE);
+    rc = nv_vram_alloc(NV_CHAN_USERD_SIZE, NV_PAGE_4K, &g_userd);
+    if (rc != 0) goto golden_destroy_vmm;
+    nv_pramin_zero(g_userd, NV_CHAN_USERD_SIZE);
+
+    hGoldenChan = alloc_rm_handle();
+    rc = alloc_rm_gpfifo_channel(hw, golden_vmm.rm_client, golden_vmm.rm_device,
+                                 golden_vmm.rm_vaspace_handle, hGoldenChan,
+                                 NV2080_ENGINE_TYPE_GRAPHICS, NV_CHAN_RESERVE_VA,
+                                 NV_CHAN_GPFIFO_NUM, g_inst, NV_CHAN_INST_SIZE, 0,
+                                 g_userd, 0, g_mthd.contig_phys, 0);
+    if (rc != 0) {
+      hGoldenChan = 0;
+      uart_puts("[NV M4] golden chan alloc FAIL rc="); print_int(rc);
+      uart_puts("\n");
+      goto golden_destroy_vmm;
+    }
+
+    rc = gr_promote_ctx_common(1, &golden_vmm, golden_vmm.rm_client,
+                               golden_vmm.rm_subdevice, hGoldenChan, 0,
+                               g_vas, g_map_szs);
+    if (rc != 0) goto golden_destroy_vmm;
+
+    hThreed = alloc_rm_handle();
+    uint32_t gr_cls = hw->gr_class ? hw->gr_class : ADA_A;
+    rc = nv_gsp_rm_alloc(golden_vmm.rm_client, hGoldenChan, hThreed, gr_cls, 0, 0);
+    if (rc != 0) {
+      hThreed = 0;
+      uart_puts("[NV M4] golden 0xC997 alloc FAIL rc="); print_int(rc);
+      uart_puts("\n");
+      goto golden_destroy_vmm;
+    }
+    (void)nv_gsp_rm_free(golden_vmm.rm_client, hGoldenChan, hThreed);
+    hThreed = 0;
+
+    uart_puts("[NV M4] GR golden ctx ready (bufs="); print_int((int)g_gr_ctxbuf_nr);
+    uart_puts(")\n");
+
+golden_destroy_vmm:
+    if (hThreed) (void)nv_gsp_rm_free(golden_vmm.rm_client, hGoldenChan, hThreed);
+    if (hGoldenChan) (void)nv_gsp_rm_free(golden_vmm.rm_client, golden_vmm.rm_device, hGoldenChan);
+    gr_cleanup_channel_ctx(&golden_vmm, g_vas, g_map_szs, 0, 0);
+    if (golden_vmm.used) {
+      nv_mmu_unmap_range(&golden_vmm, NV_CHAN_RESERVE_VA, NV_CHAN_GPFIFO_BYTES);
+      nv_chan_unbind_vmm(&golden_vmm);
+      nv_mmu_destroy_vmm(&golden_vmm);
+    }
+    if (g_userd) nv_vram_free(g_userd, NV_CHAN_USERD_SIZE);
+    if (g_inst) nv_vram_free(g_inst, NV_CHAN_INST_SIZE);
+    if (g_mthd.contig_phys) nv_gart_free(&g_mthd);
+    if (g_ring.contig_phys) nv_gart_free(&g_ring);
+    if (rc == 0) {
+      __atomic_store_n(&g_gr_init_state, 2, __ATOMIC_RELEASE);
+      return 0;
+    }
+
+golden_fail:
+    for (uint32_t i = 0; i < g_gr_ctxbuf_nr; i++) {
+      if (g_gr_global_pas[i]) {
+        nv_vram_free(g_gr_global_pas[i], g_gr_ctxbufs[i].alloc_size);
+        g_gr_global_pas[i] = 0;
+      }
+    }
+    __atomic_store_n(&g_gr_init_state, -1, __ATOMIC_RELEASE);
+    return rc ? rc : -EIO;
+  }
+
+  while ((st = __atomic_load_n(&g_gr_init_state, __ATOMIC_ACQUIRE)) == 1)
+    __asm__ volatile("pause");
+  return st == 2 ? 0 : -EIO;
 }
 
 /* ---- Channel Creation & Destruction ------------------------------------- */
@@ -409,6 +920,7 @@ int nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint,
   ch->vmm = vmm;
   ch->rm_client = vmm->rm_client;
   ch->rm_device = vmm->rm_device;
+  ch->rm_subdevice = vmm->rm_subdevice;
   ch->rm_vaspace = vmm->rm_vaspace_handle;
 
   /* Pick NV2080 engine type (Copy Engine vs Graphics). */
@@ -416,6 +928,11 @@ int nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint,
   if (eng_type == NV2080_ENGINE_TYPE_COPY0)
     eng_type = g_default_ce_engine;
   ch->engine_type = eng_type;
+
+  if (eng_type == NV2080_ENGINE_TYPE_GRAPHICS) {
+    rc = gr_ensure_golden_ctx();
+    if (rc != 0) goto fail;
+  }
 
   /* Allocate coherent sysmem ring BO: GPFIFO (8K) + kpush (16K) = 24K. */
   rc = nv_gart_alloc(NV_CHAN_GPFIFO_BYTES + NV_CHAN_KPUSH_BYTES, 1, &cs->ring_bo);
@@ -469,55 +986,15 @@ int nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint,
    * (no KEPLER_CHANNEL_GROUP_A / TSG wrapper). */
   ch->rm_tsg = 0;
   ch->rm_chan = alloc_rm_handle();
-  uint32_t gp_cls = hw->gpfifo_class ? hw->gpfifo_class : AMPERE_CHANNEL_GPFIFO_A;
-  rm_chan_alloc_params_t chpar;
-  chan_zero(&chpar, sizeof(chpar));
-  chpar.gpFifoOffset = ch->gpfifo_gpu_va;
-  chpar.gpFifoEntries = NV_CHAN_GPFIFO_NUM;
-  /* Let GSP-RM allocate any free ChID >= KFIFO_NUM_GSP_RESERVED_CHANNELS
-   * (setting PAGE_FIXED=1 with page=0 forces ChID=0 and fails with 0x51). */
-  chpar.flags = 0;
-  chpar.hVASpace = ch->rm_vaspace;
-  chpar.engineType = eng_type;
-
-  chpar.instanceMem.base = ch->inst_phys;
-  chpar.instanceMem.size = ch->inst_size;
-  chpar.instanceMem.addressSpace = ch->inst_sysmem ? 1U : 2U;
-  chpar.instanceMem.cacheAttrib = ch->inst_sysmem ? 0U : 1U;
-
-  chpar.userdMem.base = ch->userd_phys;
-  chpar.userdMem.size = 0x200ULL;
-  chpar.userdMem.addressSpace = cs->userd_sys_bo.contig_phys ? 1U : 2U;
-  chpar.userdMem.cacheAttrib = cs->userd_sys_bo.contig_phys ? 0U : 1U;
-
-  chpar.ramfcMem.base = ch->inst_phys;
-  chpar.ramfcMem.size = 0x200ULL;
-  chpar.ramfcMem.addressSpace = chpar.instanceMem.addressSpace;
-  chpar.ramfcMem.cacheAttrib = chpar.instanceMem.cacheAttrib;
-
-  chpar.mthdbufMem.base = ch->mthdbuf_phys;
-  chpar.mthdbufMem.size = g_ce_mthdbuf_size;
-  chpar.mthdbufMem.addressSpace = 1U; /* sysmem coherent */
-  chpar.mthdbufMem.cacheAttrib = 0U;
-
-  /* INTERNALFLAGS: PRIVILEGE=USER(0), ERROR_NOTIFIER=NONE(1<<2), ECC=NONE(1<<4). */
-  chpar.internalFlags = (1U << 2) | (1U << 4);
-
-  /* sizeof(chpar) is 368B (360B + 4B tpcConfigID + 4B trailing align pad). */
-  uint32_t chpar_sz = (hw->fw_ver[0] == '5' && hw->fw_ver[1] == '7')
-                          ? (uint32_t)sizeof(chpar)
-                          : (uint32_t)(sizeof(chpar) - 8U);
-  rc = nv_gsp_rm_alloc(ch->rm_client, ch->rm_device, ch->rm_chan, gp_cls,
-                       &chpar, chpar_sz);
-  if (rc != 0 && gp_cls != AMPERE_CHANNEL_GPFIFO_A) {
-    rc = nv_gsp_rm_alloc(ch->rm_client, ch->rm_device, ch->rm_chan,
-                         AMPERE_CHANNEL_GPFIFO_A, &chpar, chpar_sz);
-  }
-  if (rc != 0 && gp_cls != HOPPER_CHANNEL_GPFIFO_A) {
-    rc = nv_gsp_rm_alloc(ch->rm_client, ch->rm_device, ch->rm_chan,
-                         HOPPER_CHANNEL_GPFIFO_A, &chpar, chpar_sz);
-  }
+  uint32_t gp_cls = 0;
+  rc = alloc_rm_gpfifo_channel(hw, ch->rm_client, ch->rm_device, ch->rm_vaspace,
+                               ch->rm_chan, eng_type, ch->gpfifo_gpu_va,
+                               NV_CHAN_GPFIFO_NUM, ch->inst_phys, ch->inst_size,
+                               ch->inst_sysmem, ch->userd_phys,
+                               cs->userd_sys_bo.contig_phys != 0,
+                               ch->mthdbuf_phys, &gp_cls);
   if (rc != 0) {
+    ch->rm_chan = 0;
     uart_puts("[NV M3] chan_alloc FAIL rc="); print_int(rc);
     uart_puts(" ce_eng=0x"); uart_print_hex(eng_type);
     uart_puts(" def_ce=0x"); uart_print_hex(g_default_ce_engine);
@@ -532,7 +1009,6 @@ int nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint,
     uart_puts(" gpfifo=0x"); uart_print_hex(ch->gpfifo_phys);
     uart_puts(" gp_va=0x"); uart_print_hex(ch->gpfifo_gpu_va);
     uart_puts(" cls=0x"); uart_print_hex(gp_cls);
-    uart_puts(" sz="); print_int((int)chpar_sz);
     uart_puts("\n");
     goto fail;
   }
@@ -584,6 +1060,15 @@ int nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint,
   if (rl_id != 0 && (ch->doorbell_token >> 16) == 0)
     ch->doorbell_token = (rl_id << 16) | (ch->doorbell_token & 0xFFFFU);
 
+  /* Promote GR context buffers (MAIN + 64*4K subctx, PATCH, global ctxbufs)
+   * with priv=1 before any 3D/Compute object alloc or pushbuffer submit. */
+  if (eng_type == NV2080_ENGINE_TYPE_GRAPHICS) {
+    rc = gr_promote_ctx_common(0, vmm, ch->rm_client, ch->rm_subdevice,
+                               ch->rm_chan, cs, 0, 0);
+    if (rc != 0) goto fail;
+    cs->gr_promoted = 1;
+  }
+
   *out = ch;
   return 0;
 
@@ -596,10 +1081,18 @@ void nv_chan_destroy(struct nv_channel *ch) {
   if (!ch || !ch->used) return;
   struct chan_slot *cs = (struct chan_slot *)ch;
 
+  for (uint32_t i = 0; i < cs->rm_extra_cnt && i < NV_CHAN_EXTRA_OBJS; i++) {
+    if (cs->rm_extra_objs[i])
+      nv_gsp_rm_free(ch->rm_client, ch->rm_chan, cs->rm_extra_objs[i]);
+  }
   if (ch->rm_obj_ce) nv_gsp_rm_free(ch->rm_client, ch->rm_chan, ch->rm_obj_ce);
   if (ch->rm_obj_gr) nv_gsp_rm_free(ch->rm_client, ch->rm_chan, ch->rm_obj_gr);
   if (ch->rm_obj_comp) nv_gsp_rm_free(ch->rm_client, ch->rm_chan, ch->rm_obj_comp);
   if (ch->rm_chan) nv_gsp_rm_free(ch->rm_client, ch->rm_device, ch->rm_chan);
+
+  /* Unmap GR ctxbufs AFTER ch->rm_chan is freed per r535_gr_chan_dtor. */
+  gr_cleanup_channel_ctx(ch->vmm, cs->gr_vas, cs->gr_map_sizes,
+                         cs->gr_local_pas, cs->gr_local_sizes);
 
   if (ch->vmm && ch->gpfifo_gpu_va)
     nv_mmu_unmap_range(ch->vmm, ch->gpfifo_gpu_va,
@@ -629,6 +1122,7 @@ int nv_chan_alloc_engine_obj(struct nv_channel *ch, uint32_t handle,
                              uint32_t oclass) {
   if (!ch || !ch->used || !ch->rm_chan || !handle)
     return -EINVAL;
+  struct chan_slot *cs = (struct chan_slot *)ch;
   uint32_t h = handle;
   int rc;
   if ((oclass & 0xFFU) == 0xB5U) {
@@ -641,7 +1135,7 @@ int nv_chan_alloc_engine_obj(struct nv_channel *ch, uint32_t handle,
       (ch->engine_type >= NV2080_ENGINE_TYPE_COPY0 &&
        ch->engine_type <= NV2080_ENGINE_TYPE_COPY9)
           ? ch->engine_type
-          : NV2080_ENGINE_TYPE_COPY0
+          : g_gr_ce_engine
     };
     rc = nv_gsp_rm_alloc(ch->rm_client, ch->rm_chan, h, oclass,
                          &cepar, (uint32_t)sizeof(cepar));
@@ -651,7 +1145,9 @@ int nv_chan_alloc_engine_obj(struct nv_channel *ch, uint32_t handle,
   if (rc == 0) {
     if (oclass == ADA_A) ch->rm_obj_gr = h;
     else if (oclass == ADA_COMPUTE_A) ch->rm_obj_comp = h;
-    else ch->rm_obj_ce = h;
+    else if ((oclass & 0xFFU) == 0xB5U && !ch->rm_obj_ce) ch->rm_obj_ce = h;
+    else if (cs->rm_extra_cnt < NV_CHAN_EXTRA_OBJS)
+      cs->rm_extra_objs[cs->rm_extra_cnt++] = h;
   }
   return rc;
 }
@@ -659,10 +1155,14 @@ int nv_chan_alloc_engine_obj(struct nv_channel *ch, uint32_t handle,
 int nv_chan_free_engine_obj(struct nv_channel *ch, uint32_t handle) {
   if (!ch || !ch->used || !ch->rm_chan || !handle)
     return -EINVAL;
+  struct chan_slot *cs = (struct chan_slot *)ch;
   int rc = nv_gsp_rm_free(ch->rm_client, ch->rm_chan, handle);
   if (ch->rm_obj_gr == handle) ch->rm_obj_gr = 0;
   if (ch->rm_obj_comp == handle) ch->rm_obj_comp = 0;
   if (ch->rm_obj_ce == handle) ch->rm_obj_ce = 0;
+  for (uint32_t i = 0; i < cs->rm_extra_cnt && i < NV_CHAN_EXTRA_OBJS; i++) {
+    if (cs->rm_extra_objs[i] == handle) cs->rm_extra_objs[i] = 0;
+  }
   return rc;
 }
 
@@ -670,6 +1170,15 @@ int nv_chan_free_engine_obj(struct nv_channel *ch, uint32_t handle) {
 
 static void gpfifo_append(struct chan_slot *cs, uint64_t pb_va, uint32_t bytes) {
   struct nv_channel *ch = &cs->ch;
+  if ((pb_va >> 40) != 0) {
+    static uint32_t hi_va_warns = 0;
+    if (hi_va_warns++ < 16U) {
+      uart_puts("[NV WARN] GP_ENTRY pb_va>=1TiB truncated! va=0x");
+      uart_print_hex(pb_va);
+      uart_puts(" chid="); print_int((int)ch->chid);
+      uart_puts("\n");
+    }
+  }
   volatile uint32_t *userd = (volatile uint32_t *)cs->userd_va;
   uint32_t next_put = (ch->gpfifo_put + 1) & (NV_CHAN_GPFIFO_NUM - 1);
   /* Ensure GPFIFO ring has a free slot before overwriting an unread entry. */
@@ -698,9 +1207,12 @@ void nv_chan_unbind_vmm(struct nv_vmm *vmm) {
                        NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY,
                        &up, sizeof(up));
   (void)nv_gsp_rm_free(vmm->rm_client, vmm->rm_device, vmm->rm_vaspace_handle);
+  if (vmm->rm_subdevice)
+    (void)nv_gsp_rm_free(vmm->rm_client, vmm->rm_device, vmm->rm_subdevice);
   (void)nv_gsp_rm_free(vmm->rm_client, vmm->rm_client, vmm->rm_device);
   (void)nv_gsp_rm_free(vmm->rm_client, 0, vmm->rm_client);
   vmm->rm_vaspace_handle = 0;
+  vmm->rm_subdevice = 0;
   vmm->rm_device = 0;
   vmm->rm_client = 0;
 }
@@ -755,8 +1267,11 @@ int nv_chan_submit(struct nv_channel *ch, const uint64_t *push_vas,
 
   /* 2. User command pushbuffers. */
   for (uint32_t i = 0; i < push_count; i++) {
-    if (push_lens && push_lens[i] > 0)
+    if (push_lens && push_lens[i] > 0) {
+      ch->last_pb_va = push_vas[i];
+      ch->last_pb_bytes = push_lens[i];
       gpfifo_append(cs, push_vas[i], push_lens[i]);
+    }
   }
 
   /* 3. Optional 64-bit WFI semaphore release + non-stall MSI interrupt. */
@@ -961,7 +1476,63 @@ int nv_chan_selftest_ce(void) {
   uart_puts(", latency_us=");
   print_int((int)lat_us);
   uart_puts(")\n");
-  rc = 0;
+
+  /* M4: Verify GR golden context + channel PROMOTE_CTX + 0xC997 + sem + MSI. */
+  struct nv_gart_bo gr_pb_bo = {0};
+  struct nv_channel *gr_ch = 0;
+  uint32_t gr_sem_slot = 0;
+  uint64_t gr_sem_va = 0;
+  const uint64_t GR_PB_VA = 0x10400000ULL;
+  if (nv_gart_alloc(NV_PAGE_4K, 1, &gr_pb_bo) == 0 &&
+      nv_mmu_map_range(&vmm, GR_PB_VA, NV_PAGE_4K, NV_PAGE_4K,
+                       NV_MEM_TARGET_SYSMEM, gr_pb_bo.contig_phys,
+                       &gr_pb_bo, 0, 0, 0, 0) == 0 &&
+      nv_chan_create(&vmm, NV2080_ENGINE_TYPE_GRAPHICS, &gr_ch) == 0 &&
+      nv_sync_alloc_sem_slot(&gr_sem_va, &gr_sem_slot) == 0) {
+    uint32_t gr_cls = hw->gr_class ? hw->gr_class : ADA_A;
+    uint32_t hGr = alloc_rm_handle();
+    rc = nv_chan_alloc_engine_obj(gr_ch, hGr, gr_cls);
+    if (rc != 0) {
+      uart_puts("[NV M4] GR selftest alloc 0xC997 FAIL rc="); print_int(rc);
+      uart_puts("\n");
+    } else {
+      uint32_t *gpb = (uint32_t *)phys_to_virt(gr_pb_bo.contig_phys);
+      gpb[0] = push_hdr_inc(NV_SUBCH_3D, 0x0000U, 1);
+      gpb[1] = gr_cls;
+      nv_mmu_flush_tlb(&vmm);
+
+      uint64_t gm0 = nv_sync_irq_count();
+      uint64_t gt0 = nv_ptimer_read();
+      uint32_t gpb_bytes = 8U;
+      rc = nv_chan_submit(gr_ch, &GR_PB_VA, &gpb_bytes, 1, 0, 0,
+                          gr_sem_va, 0xCAFE000000000001ULL, 1, 0);
+      if (rc == 0)
+        rc = nv_sync_wait_sem_slot(gr_sem_slot, 0xCAFE000000000001ULL, 2000000ULL);
+      uint64_t gt1 = nv_ptimer_read();
+      uint64_t gm1 = nv_sync_irq_count();
+      if (rc == 0) {
+        uint64_t glat = (gt1 >= gt0) ? ((gt1 - gt0) / 1000ULL) : 0ULL;
+        uart_puts("[NV M4] GR chan+0xC997+sem PASS (msi_delta=");
+        print_int((int)(gm1 - gm0));
+        uart_puts(", latency_us=");
+        print_int((int)glat);
+        uart_puts(")\n");
+      } else {
+        uart_puts("[NV M4] GR selftest TIMEOUT/FAIL rc="); print_int(rc);
+        uart_puts("\n");
+        nv_chan_dump_active_debug();
+      }
+    }
+  } else {
+    rc = rc ? rc : -EIO;
+    uart_puts("[NV M4] GR selftest setup FAIL rc="); print_int(rc); uart_puts("\n");
+  }
+  if (gr_sem_slot) nv_sync_free_sem_slot(gr_sem_slot);
+  if (gr_ch) nv_chan_destroy(gr_ch);
+  if (gr_pb_bo.contig_phys) {
+    nv_mmu_unmap_range(&vmm, GR_PB_VA, NV_PAGE_4K);
+    nv_gart_free(&gr_pb_bo);
+  }
 
 out_sem:
   nv_sync_free_sem_slot(sem_slot);
@@ -979,6 +1550,41 @@ out_vmm:
   nv_chan_unbind_vmm(&vmm);
   nv_mmu_destroy_vmm(&vmm);
   return rc;
+}
+
+void nv_chan_dump_active_debug(void) {
+  for (int i = 0; i < NV_CHAN_MAX; i++) {
+    if (!g_chans[i].ch.used) continue;
+    struct chan_slot *cs = &g_chans[i];
+    struct nv_channel *ch = &cs->ch;
+    volatile uint32_t *u = (volatile uint32_t *)cs->userd_va;
+    uint32_t bget = u ? u[NV_USERD_GP_GET >> 2] : 0xDEAD0000U;
+    uint32_t bput = u ? u[NV_USERD_GP_PUT >> 2] : 0xDEAD0000U;
+    uint32_t pget = 0xDEAD0001U, pput = 0xDEAD0001U;
+    if (!cs->userd_sys_bo.contig_phys && ch->userd_phys) {
+      nv_pramin_read(ch->userd_phys + NV_USERD_GP_GET, &pget, 4);
+      nv_pramin_read(ch->userd_phys + NV_USERD_GP_PUT, &pput, 4);
+    }
+    uart_puts("[NV DIAG] ch="); print_int((int)ch->chid);
+    uart_puts(" eng=0x"); uart_print_hex(ch->engine_type);
+    uart_puts(" tok=0x"); uart_print_hex(ch->doorbell_token);
+    uart_puts(" sw_put="); print_int((int)ch->gpfifo_put);
+    uart_puts(" gp_get=0x"); uart_print_hex(bget);
+    uart_puts(" gp_put=0x"); uart_print_hex(bput);
+    if (!cs->userd_sys_bo.contig_phys) {
+      uart_puts(" pram_get=0x"); uart_print_hex(pget);
+      uart_puts(" pram_put=0x"); uart_print_hex(pput);
+    }
+    uart_puts(" last_pb=0x"); uart_print_hex(ch->last_pb_va);
+    uart_puts(" len="); print_int((int)ch->last_pb_bytes);
+    uart_puts("\n");
+  }
+  uart_puts("[NV DIAG] MMU fault status=0x"); uart_print_hex(nv_rd32(0xB83094U));
+  uart_puts(" lo=0x"); uart_print_hex(nv_rd32(0xB83080U));
+  uart_puts(" hi=0x"); uart_print_hex(nv_rd32(0xB83084U));
+  uart_puts(" info=0x"); uart_print_hex(nv_rd32(0xB83090U));
+  uart_puts("\n");
+  nv_gsp_dump_logs();
 }
 
 #endif /* __x86_64__ */

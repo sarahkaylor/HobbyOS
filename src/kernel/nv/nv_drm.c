@@ -17,6 +17,7 @@
 #include "fs.h"
 
 extern void uart_puts(const char *s);
+extern void uart_print_hex(uint64_t v);
 extern int vm_user_read(struct process *p, uint64_t uaddr, void *kbuf, int len);
 extern int vm_kwrite(struct process *p, uint64_t uaddr, const void *kbuf, int len);
 extern uint64_t timer_get_us(void);
@@ -505,6 +506,11 @@ static int handle_vm_init(struct process *p, struct nv_drm_client *c, uint64_t a
   if (rc != 0) return rc;
   c->vmm.kernel_managed_addr = vi.kernel_managed_addr;
   c->vmm.kernel_managed_size = vi.kernel_managed_size;
+  if (vi.kernel_managed_size >= 0x10000000ULL &&
+      vi.kernel_managed_addr >= 0x40000000ULL &&
+      vi.kernel_managed_addr + 0x10000000ULL <= (1ULL << 40)) {
+    c->vmm.gr_va_next = vi.kernel_managed_addr;
+  }
   return 0;
 }
 
@@ -603,6 +609,14 @@ static int handle_vm_bind(struct process *p, struct nv_drm_client *c, uint64_t a
       const struct nv_drm_nouveau_vm_bind_op *op = &ops[i];
       if ((op->addr & 0xFFFULL) || (op->range & 0xFFFULL) || op->range == 0)
         return -EINVAL;
+      if (op->op == NV_DRM_NOUVEAU_VM_BIND_OP_MAP && (op->addr >> 40) != 0) {
+        static uint32_t vb_hi_warn = 0;
+        if (vb_hi_warn++ < 8u) {
+          uart_puts("[NV DRM] NOTE VM_BIND addr>=1TiB: 0x");
+          uart_print_hex(op->addr);
+          uart_puts("\n");
+        }
+      }
       if (op->op == NV_DRM_NOUVEAU_VM_BIND_OP_UNMAP) {
         rc = nv_mmu_unmap_range(&c->vmm, op->addr, op->range);
         if (rc != 0) return rc;
@@ -773,6 +787,14 @@ static int handle_exec(struct process *p, struct nv_drm_client *c, uint64_t arg)
         return -EFAULT;
       }
       for (uint32_t i = 0; i < n; i++) {
+        if ((batch[i].va >> 40) != 0) {
+          static uint32_t pb_warn_cnt = 0;
+          if (pb_warn_cnt++ < 16u) {
+            uart_puts("[NV DRM] WARN EXEC pb_va>=1TiB: 0x");
+            uart_print_hex(batch[i].va);
+            uart_puts("\n");
+          }
+        }
         pvas[off + i] = batch[i].va;
         plens[off + i] = batch[i].va_len;
       }
@@ -1281,6 +1303,31 @@ int nv_drm_ioctl(struct process *p, int fd, unsigned long req, uint64_t arg) {
   case NV_DRM_NR_PRIME_HANDLE_TO_FD:
   case NV_DRM_NR_PRIME_FD_TO_HANDLE:
     return handle_prime(p, c, nr, arg);
+  case NV_DRM_NR_MODE_GETRESOURCES: {
+    struct nv_drm_mode_card_res res;
+    drm_zero(&res, sizeof(res));
+    uint32_t cp = sz < sizeof(res) ? sz : (uint32_t)sizeof(res);
+    if (cp && vm_user_read(p, arg, &res, (int)cp) != 0)
+      return -EFAULT;
+    res.count_fbs = 0;
+    res.count_crtcs = 0;
+    res.count_connectors = 0;
+    res.count_encoders = 0;
+    res.min_width = 0;
+    res.max_width = 16384;
+    res.min_height = 0;
+    res.max_height = 16384;
+    return vm_kwrite(p, arg, &res, (int)cp) == 0 ? 0 : -EFAULT;
+  }
+  case NV_DRM_NR_MODE_GETPLANERESOURCES: {
+    struct nv_drm_mode_get_plane_res pres;
+    drm_zero(&pres, sizeof(pres));
+    uint32_t cp = sz < sizeof(pres) ? sz : (uint32_t)sizeof(pres);
+    if (cp && vm_user_read(p, arg, &pres, (int)cp) != 0)
+      return -EFAULT;
+    pres.count_planes = 0;
+    return vm_kwrite(p, arg, &pres, (int)cp) == 0 ? 0 : -EFAULT;
+  }
   default:
     return -ENOTTY;
   }

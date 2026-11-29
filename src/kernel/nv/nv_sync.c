@@ -39,6 +39,9 @@ static inline void spinlock_release_irqrestore(spinlock_t *l, uint64_t f) {
 #include "process.h"
 #include "fs.h"
 extern uint64_t timer_get_us(void);
+extern void uart_puts(const char *s);
+extern void uart_print_hex(uint64_t v);
+extern void print_int(int v);
 #endif
 
 /* Zero helper avoiding external libc dependencies in bare-metal kernel. */
@@ -63,8 +66,87 @@ static volatile uint64_t g_sync_irq_seq = 0;
 /* Waiter registration table for MSI / SW-signal wakeups. */
 #define MAX_SYNC_WAITERS 128
 #ifndef NV_HOST_TEST
+struct sync_wait_state {
+  int      pid;
+  int64_t  timeout_nsec;
+  uint64_t start_us;
+  uint64_t last_seen_us;
+  uint8_t  logged_stall;
+};
+
 static int g_waiter_pids[MAX_SYNC_WAITERS];
+static struct sync_wait_state g_wait_states[MAX_SYNC_WAITERS];
 static spinlock_t g_waiter_lock;
+
+static void wait_state_enter(int pid, int64_t timeout_nsec, uint64_t now_us,
+                             int *is_restart_out, uint64_t *elapsed_us_out) {
+  *is_restart_out = 0;
+  *elapsed_us_out = 0;
+  if (pid <= 0) return;
+
+  uint64_t fl = spinlock_acquire_irqsave(&g_waiter_lock);
+  int match = -1, free_i = -1, oldest = 0;
+  for (int i = 0; i < MAX_SYNC_WAITERS; i++) {
+    if (g_wait_states[i].pid == pid) {
+      match = i;
+      break;
+    }
+    if (g_wait_states[i].pid == 0 && free_i < 0)
+      free_i = i;
+    if (g_wait_states[i].last_seen_us < g_wait_states[oldest].last_seen_us)
+      oldest = i;
+  }
+
+  if (match >= 0) {
+    struct sync_wait_state *st = &g_wait_states[match];
+    if (st->timeout_nsec == timeout_nsec && now_us >= st->last_seen_us &&
+        (now_us - st->last_seen_us) < 250000ULL) {
+      st->last_seen_us = now_us;
+      *is_restart_out = 1;
+      *elapsed_us_out = now_us - st->start_us;
+      spinlock_release_irqrestore(&g_waiter_lock, fl);
+      return;
+    }
+    free_i = match;
+  }
+
+  if (free_i < 0) free_i = oldest;
+  g_wait_states[free_i].pid = pid;
+  g_wait_states[free_i].timeout_nsec = timeout_nsec;
+  g_wait_states[free_i].start_us = now_us;
+  g_wait_states[free_i].last_seen_us = now_us;
+  g_wait_states[free_i].logged_stall = 0;
+  spinlock_release_irqrestore(&g_waiter_lock, fl);
+}
+
+static int wait_state_should_log_stall(int pid, uint64_t now_us) {
+  if (pid <= 0) return 0;
+  int do_log = 0;
+  uint64_t fl = spinlock_acquire_irqsave(&g_waiter_lock);
+  for (int i = 0; i < MAX_SYNC_WAITERS; i++) {
+    if (g_wait_states[i].pid == pid) {
+      if (!g_wait_states[i].logged_stall &&
+          now_us >= g_wait_states[i].start_us &&
+          (now_us - g_wait_states[i].start_us) >= 5000000ULL) {
+        g_wait_states[i].logged_stall = 1;
+        do_log = 1;
+      }
+      break;
+    }
+  }
+  spinlock_release_irqrestore(&g_waiter_lock, fl);
+  return do_log;
+}
+
+static void wait_state_clear(int pid) {
+  if (pid <= 0) return;
+  uint64_t fl = spinlock_acquire_irqsave(&g_waiter_lock);
+  for (int i = 0; i < MAX_SYNC_WAITERS; i++) {
+    if (g_wait_states[i].pid == pid)
+      sync_zero(&g_wait_states[i], sizeof(g_wait_states[i]));
+  }
+  spinlock_release_irqrestore(&g_waiter_lock, fl);
+}
 
 static void waiter_add(int pid) {
   if (pid <= 0) return;
@@ -832,6 +914,45 @@ static int check_wait_locked(struct nv_syncobj_table *t, const uint32_t *handles
   return 0;
 }
 
+#ifndef NV_HOST_TEST
+static void sync_log_pending_locked(struct nv_syncobj_table *t,
+                                    const uint32_t *handles,
+                                    const uint64_t *points, uint32_t count,
+                                    int is_timeline) {
+  for (uint32_t i = 0; i < count && i < 4u; i++) {
+    struct nv_syncobj_entry *so = syncobj_lookup_locked(t, handles[i]);
+    if (!so) continue;
+    uint64_t pt = (is_timeline && points) ? points[i] : 0ULL;
+    int32_t fidx = so->fence_idx;
+    if (so->is_timeline && pt > 0) {
+      int32_t cur = so->tl_head;
+      fidx = 0;
+      while (cur > 0) {
+        if (g_tl_nodes[cur].point >= pt) {
+          fidx = g_tl_nodes[cur].fence_idx;
+          break;
+        }
+        cur = g_tl_nodes[cur].next_idx;
+      }
+    }
+    uart_puts("  sync["); print_int((int)i);
+    uart_puts("] h="); print_int((int)handles[i]);
+    uart_puts(" pt=0x"); uart_print_hex(pt);
+    if (fidx > 0 && fidx < NV_FENCE_POOL_MAX && g_fences[fidx].in_use &&
+        g_fences[fidx].is_hw) {
+      uint32_t slot = g_fences[fidx].sem_slot;
+      uart_puts(" slot="); print_int((int)slot);
+      uart_puts(" sem=0x"); uart_print_hex(nv_sync_read_sem(slot));
+      uart_puts(" target=0x"); uart_print_hex(g_fences[fidx].sem_target);
+    } else {
+      uart_puts(" sw="); print_int((int)so->sw_signaled);
+      uart_puts(" fidx="); print_int((int)fidx);
+    }
+    uart_puts("\n");
+  }
+}
+#endif
+
 int nv_sync_ioctl_wait(struct process *p, struct nv_syncobj_table *t,
                        const uint32_t *handles, const uint64_t *points,
                        uint32_t count, int64_t timeout_nsec, uint32_t flags,
@@ -842,12 +963,19 @@ int nv_sync_ioctl_wait(struct process *p, struct nv_syncobj_table *t,
     return 0;
   }
 
+#ifndef NV_HOST_TEST
+  int pid = p ? p->pid : 0;
+#endif
   uint64_t fl = spinlock_acquire_irqsave(&g_obj_lock);
   int chk = check_wait_locked(t, handles, points, count, flags, is_timeline,
                               first_sig_out);
   spinlock_release_irqrestore(&g_obj_lock, fl);
-  if (chk != 0)
+  if (chk != 0) {
+#ifndef NV_HOST_TEST
+    wait_state_clear(pid);
+#endif
     return chk > 0 ? 0 : chk;
+  }
 
 #ifdef NV_HOST_TEST
   (void)p;
@@ -865,45 +993,72 @@ int nv_sync_ioctl_wait(struct process *p, struct nv_syncobj_table *t,
   return -ETIME;
 #else
   /* Kernel: CLOCK_MONOTONIC is timer_get_us() * 1000. */
-  uint64_t now_ns = timer_get_us() * 1000ULL;
-  if (timeout_nsec <= 0 || (uint64_t)timeout_nsec <= now_ns)
+  uint64_t now_us = timer_get_us();
+  uint64_t now_ns = now_us * 1000ULL;
+  if (timeout_nsec <= 0 || (uint64_t)timeout_nsec <= now_ns) {
+    wait_state_clear(pid);
     return -ETIME;
-
-  /* Short kick-poll (up to 40 us) to drain an immediate hardware completion
-   * without incurring a full scheduler park/wake round-trip. */
-  uint64_t spin_until = timer_get_us() + 40ULL;
-  uint64_t dl_us = ((uint64_t)timeout_nsec + 999ULL) / 1000ULL;
-  if (dl_us < spin_until) spin_until = dl_us;
-  while (timer_get_us() < spin_until) {
-    fl = spinlock_acquire_irqsave(&g_obj_lock);
-    chk = check_wait_locked(t, handles, points, count, flags, is_timeline,
-                            first_sig_out);
-    spinlock_release_irqrestore(&g_obj_lock, fl);
-    if (chk != 0)
-      return chk > 0 ? 0 : chk;
-    for (int k = 0; k < 200; k++) __asm__ volatile("pause");
   }
 
-  now_ns = timer_get_us() * 1000ULL;
-  if ((uint64_t)timeout_nsec <= now_ns)
-    return -ETIME;
+  int is_restart = 0;
+  uint64_t elapsed_us = 0;
+  wait_state_enter(pid, timeout_nsec, now_us, &is_restart, &elapsed_us);
 
-  /* Park via HobbyOS's l_park restart convention. Register waiter BEFORE
-   * re-checking condition to prevent lost wakeups. */
-  waiter_add(p ? p->pid : 0);
+  uint64_t dl_us = ((uint64_t)timeout_nsec + 999ULL) / 1000ULL;
+  if (!is_restart) {
+    /* Short kick-poll (up to 200 us) to drain an immediate completion without
+     * incurring a scheduler park/wake round-trip. */
+    uint64_t spin_until = now_us + 200ULL;
+    if (dl_us < spin_until) spin_until = dl_us;
+    while (timer_get_us() < spin_until) {
+      fl = spinlock_acquire_irqsave(&g_obj_lock);
+      chk = check_wait_locked(t, handles, points, count, flags, is_timeline,
+                              first_sig_out);
+      spinlock_release_irqrestore(&g_obj_lock, fl);
+      if (chk != 0) {
+        wait_state_clear(pid);
+        return chk > 0 ? 0 : chk;
+      }
+      for (int k = 0; k < 200; k++) __asm__ volatile("pause");
+    }
+    now_us = timer_get_us();
+  }
+
+  if (elapsed_us >= 5000000ULL && wait_state_should_log_stall(pid, now_us)) {
+    uart_puts("[NV SYNC] wait STALL >5s pid="); print_int(pid);
+    uart_puts(" msi_cnt="); print_int((int)nv_sync_irq_count());
+    uart_puts("\n");
+    fl = spinlock_acquire_irqsave(&g_obj_lock);
+    sync_log_pending_locked(t, handles, points, count, is_timeline);
+    spinlock_release_irqrestore(&g_obj_lock, fl);
+    nv_chan_dump_active_debug();
+  }
+
+  now_ns = now_us * 1000ULL;
+  if ((uint64_t)timeout_nsec <= now_ns) {
+    wait_state_clear(pid);
+    return -ETIME;
+  }
+
+  /* Park via HobbyOS's l_park restart convention with a short 2 ms bounded
+   * wakeup deadline so a coalesced/missed MSI never deadlocks a wait. */
+  waiter_add(pid);
   fl = spinlock_acquire_irqsave(&g_obj_lock);
   chk = check_wait_locked(t, handles, points, count, flags, is_timeline,
                           first_sig_out);
   spinlock_release_irqrestore(&g_obj_lock, fl);
   if (chk != 0) {
-    waiter_del(p ? p->pid : 0);
+    waiter_del(pid);
+    wait_state_clear(pid);
     return chk > 0 ? 0 : chk;
   }
 
   if (p) {
+    uint64_t wake_us = timer_get_us() + 2000ULL;
+    if (dl_us < wake_us) wake_us = dl_us;
     uint64_t pfl = spinlock_acquire_irqsave(&proc_lock);
     if (process_park_ok_locked(p)) {
-      proc_set_deadline_us(p, dl_us);
+      proc_set_deadline_us(p, wake_us);
       p->state = PROC_STATE_BLOCKED;
     }
     spinlock_release_irqrestore(&proc_lock, pfl);
