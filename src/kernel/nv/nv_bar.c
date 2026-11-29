@@ -160,7 +160,7 @@ int nv_bar_init(void) {
       if (nv_mmu_map_range(&g_bar.bar2_vmm, 0, NV_PAGE_4K, NV_PAGE_4K,
                            NV_MEM_TARGET_VRAM, 0, 0, 0, 0, 0, 1) == 0) {
         uint64_t pdbe = bar_vram_read64(0, g_bar.bar2_vmm.pdb_phys, 0, 0);
-        (void)nv_gsp_update_bar_pde(2, pdbe, 1);
+        (void)nv_gsp_update_bar_pde(2, pdbe, 47);
         if (hw->bar2_pde_base)
           nv_mmu_hw_flush_pdb(hw->bar2_pde_base, 0, 1);
       }
