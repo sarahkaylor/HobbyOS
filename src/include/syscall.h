@@ -278,8 +278,14 @@
  *   all -> -errno on failure. */
 #define SYS_SHM           (106)
 
+/* Clean GPU GSP-RM unload and optional VM poweroff (prevents Blackwell FLR
+ * wedge on abrupt hypervisor VM stop):
+ *   SYS_POWEROFF (op): op=0 unload GSP-RM + ACPI/PSCI poweroff (noreturn)
+ *                      op=1 unload GSP-RM only -> 0 | -errno */
+#define SYS_POWEROFF      (107)
+
 /* Highest defined syscall number. Dispatch tables are sized SYS_MAX + 1.
  * 90/91 were the next FREE numbers above the previous SYS_MAX (89). */
-#define SYS_MAX           (106)
+#define SYS_MAX           (107)
 
 #endif /* SYSCALL_H */

@@ -774,6 +774,9 @@ void main(void) {
   scheduler_started = 1;
   start_scheduler();
 
+#ifdef __x86_64__
+  (void)nv_gsp_unload();
+#endif
   uart_puts("System halt.\n");
   extern void halt(void);
   halt();

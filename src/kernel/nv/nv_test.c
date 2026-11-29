@@ -53,6 +53,8 @@ static void test_nv_no_device_safe(void) {
     EXPECT_EQ(ci.power_limit_mw, 0U);
     nv_gsp_log_clocks("uninit");
     nv_msi_irq_handler(); /* Must be a safe no-op when uninitialized */
+    EXPECT_EQ(nv_gsp_unload(), 0); /* Safe idempotent no-op without a GPU */
+    EXPECT_EQ(nv_gsp_unload(), 0);
   }
 }
 

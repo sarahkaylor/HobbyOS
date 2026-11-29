@@ -3254,6 +3254,26 @@ void sync_lower_handler_c(struct trap_frame *tf) {
         case 11:  syscall_num = SYS_MUNMAP;     break;  /* munmap(addr,len) */
         case 10:  syscall_num = SYS_MPROTECT;   break;  /* mprotect(...)    */
         case 12:  syscall_num = SYS_BRK;        break;  /* brk(addr)        */
+        case 169: {
+          /* Linux reboot(magic1, magic2, cmd, arg): cleanly unload NVIDIA
+           * GSP-RM before QEMU ACPI S5 poweroff so Blackwell GPUs do not wedge
+           * on hypervisor teardown. */
+          static const uint32_t L_REBOOT_MAGIC1   = 0xFEE1DEADU;
+          static const uint32_t L_REBOOT_POWEROFF = 0x4321FEDCU;
+          static const uint32_t L_REBOOT_HALT     = 0xCDEF0123U;
+          uint32_t magic1 = (uint32_t)tf->regs[5]; /* rdi */
+          uint32_t cmd    = (uint32_t)tf->regs[3]; /* rdx */
+          if (magic1 == L_REBOOT_MAGIC1 &&
+              (cmd == L_REBOOT_POWEROFF || cmd == L_REBOOT_HALT)) {
+            extern int nv_gsp_unload(void);
+            extern void halt(void);
+            (void)nv_gsp_unload();
+            uart_puts("[SYS] Linux reboot(POWER_OFF) -> halting VM\n");
+            halt();
+          }
+          tf->regs[0] = (uint64_t)(int64_t)(-22); /* -EINVAL */
+          return;
+        }
         /* GB-019 (ioctl subset, real request dispatch).  Linux ioctl(16): regs[5]=rdi
            =fd, regs[4]=rsi=request, regs[3]=rdx=arg.  This is a genuine dispatch on
            the request number, and every non-ENOTTY outcome is falsifiable:
@@ -3533,6 +3553,20 @@ void sync_lower_handler_c(struct trap_frame *tf) {
     extern int64_t hb_shm_native(struct process *, int, uint64_t, uint64_t, uint64_t);
     tf->regs[0] = (uint64_t)hb_shm_native(current_process(), (int)tf->regs[5],
                                           tf->regs[4], tf->regs[3], tf->regs[9]);
+  } else if (syscall_num == SYS_POWEROFF) {
+    extern int nv_gsp_unload(void);
+    extern void halt(void);
+    uint64_t op = tf->regs[5]; /* rdi: 0=unload+poweroff, 1=unload-only */
+    if (op == 1ULL) {
+      tf->regs[0] = (uint64_t)(int64_t)nv_gsp_unload();
+    } else if (op == 0ULL) {
+      (void)nv_gsp_unload();
+      uart_puts("[SYS] SYS_POWEROFF -> halting VM\n");
+      halt();
+      tf->regs[0] = 0;
+    } else {
+      tf->regs[0] = (uint64_t)(int64_t)(-EINVAL);
+    }
   } else {
     uart_puts("Unknown System Call Invoked!\n");
     tf->regs[0] = -ENOSYS;

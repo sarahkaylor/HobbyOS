@@ -70,10 +70,19 @@ static constexpr uint64_t NV_ALIGN_128K_MASK  = 0x1FFFFULL;
 static constexpr uint64_t NV_ALIGN_1M_MASK    = 0xFFFFFULL;
 
 /* GSP-RM vGPU RPC message functions and event IDs (r535 / r570.144). */
-static constexpr uint32_t NV_VGPU_MSG_FUNCTION_GET_GSP_STATIC_INFO = 65U;
-static constexpr uint32_t NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO = 72U;
-static constexpr uint32_t NV_VGPU_MSG_FUNCTION_SET_REGISTRY        = 73U;
-static constexpr uint32_t NV_VGPU_MSG_EVENT_GSP_INIT_DONE          = 0x1001U;
+static constexpr uint32_t NV_VGPU_MSG_FUNCTION_UNLOADING_GUEST_DRIVER = 47U;
+static constexpr uint32_t NV_VGPU_MSG_FUNCTION_GET_GSP_STATIC_INFO    = 65U;
+static constexpr uint32_t NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO    = 72U;
+static constexpr uint32_t NV_VGPU_MSG_FUNCTION_SET_REGISTRY           = 73U;
+static constexpr uint32_t NV_VGPU_MSG_EVENT_GSP_INIT_DONE             = 0x1001U;
+
+/* Clean GSP-RM unload constants (upstream r535_gsp_fini / gh100_gsp_fini / tu102_gsp_fini). */
+static constexpr uint32_t NV2080_CTRL_GPU_SET_POWER_STATE_GPU_LEVEL_0 = 0x00000000U;
+static constexpr uint32_t NV_GSP_LIBOS_PROCESSOR_SUSPENDED            = 0x80000000U;
+static constexpr int      NV_GSP_UNLOAD_SUSPEND_TIMEOUT_MS            = 2000;
+static constexpr int      NV_GSP_UNLOAD_HALT_TIMEOUT_MS               = 4000;
+static constexpr uint32_t NV_BOOTER_UNLOAD_MBOX_NORMAL                = 0x000000FFU;
+static constexpr uint32_t NV_RPC_UNLOAD_STRUCT_SIZE                   = 8U;
 
 /* nv_gsp_rpc_push_reply() wait_reply modes (see nv_gsp_rpc.c). */
 static constexpr int GSP_RPC_WAIT_REPLY     = 1; /* Synchronous RPC: wait for reply */
@@ -219,6 +228,7 @@ static constexpr uint16_t PCI_EXP_LNKSTA_CLS_MASK             = 0x000FU;
 static constexpr uint32_t PCI_EXP_LNKSTA_NLW_SHIFT            = 4U;
 static constexpr uint16_t PCI_EXP_LNKSTA_NLW_MASK             = 0x003FU;
 static constexpr uint32_t PCIE_SPEED_GEN1                     = 1U;
+static constexpr uint32_t PCIE_SPEED_GEN4                     = 4U;
 static constexpr uint32_t PCIE_SPEED_GEN5                     = 5U;
 
 /* SET_REGISTRY DWORD entry encoding and RMPcieLinkSpeed bitflags. */
@@ -891,6 +901,17 @@ static struct nv_dma_buf g_fmc_args_buf;
 static uint64_t *g_fw_page_phys;
 static uint32_t g_fw_page_cnt;
 static uint32_t g_fw_page_tbl_pages;
+static int g_gsp_unloaded;
+
+/* OpenRM rpc_unloading_guest_driver_v1F_07 wire payload (8 bytes). */
+struct rpc_unloading_guest_driver {
+  uint8_t  bInPMTransition;
+  uint8_t  bGc6Entering;
+  uint8_t  pad[2];
+  uint32_t newLevel;
+};
+_Static_assert(sizeof(struct rpc_unloading_guest_driver) == NV_RPC_UNLOAD_STRUCT_SIZE,
+               "rpc_unloading_guest_driver must be 8 bytes");
 
 static uint32_t nv_strlen(const char *s) {
   uint32_t n = 0;
@@ -2383,6 +2404,7 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
   const char *chosen_ver = 0;
   struct nv_fmc_auth fmc_auth;
   memset(&fmc_auth, 0, sizeof(fmc_auth));
+  __atomic_store_n(&g_gsp_unloaded, 0, __ATOMIC_RELEASE);
 
   if (!ext2v_mounted()) {
     uart_puts("[NV] FAIL: /EXT not mounted, cannot load GSP firmware\n");
@@ -2391,6 +2413,19 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
 
   int rc = 0;
   if (is_fsp_boot) {
+    /*
+     * Mirror OpenRM _kgspBootGspRm: fail fast if WPR2 is still locked up from
+     * an unclean prior shutdown rather than sending an FSP COT command into a
+     * non-idle GPU.
+     */
+    uint32_t wpr2_hi = nv_rd32(NV_PFB_PRI_MMU_WPR2_ADDR_HI);
+    if (wpr2_hi != 0U) {
+      uart_puts("[NV] FAIL: WPR2 already up (0x");
+      uart_print_hex(wpr2_hi);
+      uart_puts(") — GPU needs clean nv_gsp_unload() or SBR\n");
+      return NV_ERR_IO;
+    }
+
     /*
      * Hopper/Blackwell: wait for the FSP internal root-of-trust ROM to finish
      * secure boot, then load fmc-<ver>.bin (ELF32 image + SHA-384/ECDSA auth).
@@ -2864,6 +2899,13 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
       struct { uint32_t busSpeed; } sp = { max_spd };
       spd_rc = nv_gsp_rm_ctrl(g_nv_hw.internal_client, g_nv_hw.internal_subdevice,
                               NV2080_CTRL_CMD_BUS_SET_PCIE_SPEED, &sp, sizeof(sp));
+      /* If a Gen5 GPU sits in a Gen4 slot and was still below Gen4, step down to Gen4. */
+      if (spd_rc < 0 && max_spd == PCIE_SPEED_GEN5 &&
+          (uint32_t)(nv_pci_pcie_link_sta() & PCI_EXP_LNKSTA_CLS_MASK) < PCIE_SPEED_GEN4) {
+        sp.busSpeed = PCIE_SPEED_GEN4;
+        spd_rc = nv_gsp_rm_ctrl(g_nv_hw.internal_client, g_nv_hw.internal_subdevice,
+                                NV2080_CTRL_CMD_BUS_SET_PCIE_SPEED, &sp, sizeof(sp));
+      }
     }
     uint16_t sta_post = nv_pci_pcie_link_sta();
     uart_puts("[NV] PCIe link cap=0x");
@@ -2947,6 +2989,95 @@ void nv_gsp_dump_logs(void) {
       uart_puts("\n");
     }
   }
+}
+
+/*
+ * Cleanly unload GSP-RM and quiesce PCIe/VFN before VM poweroff or reset.
+ *
+ * Mirrors upstream Linux nouveau r535_gsp_fini() + gh100_gsp_fini() (Blackwell/
+ * Hopper) and tu102_gsp_fini() (Ada), plus OpenRM kgspUnloadRm_IMPL():
+ *   1. Send NV_VGPU_MSG_FUNCTION_UNLOADING_GUEST_DRIVER (fn=47, normal unload).
+ *   2. Wait for LIBOS_INTERRUPT_PROCESSOR_SUSPENDED in GSP MAILBOX0 (0x80000000).
+ *   3. On Hopper/Blackwell: wait for GSP RISC-V CPUCTL.HALTED == 1 so ACR and
+ *      GSP-FMC finish teardown and clear WPR2 (no SEC2 booter_unload needed).
+ *      On Ada: reset GSP Falcon and execute SEC2 booter_unload(0xFF, 0xFF) if
+ *      WPR2_ADDR_HI is still non-zero.
+ *   4. Unarm VFN, disable PCI MSI, and clear PCI Bus Master via nv_pci_quiesce().
+ *
+ * Idempotent and safe to call even when no NVIDIA GPU is attached.
+ */
+int nv_gsp_unload(void) {
+  if (!g_nv_hw.gsp_ready && !g_nv_hw.ready)
+    return 0;
+  if (__atomic_exchange_n(&g_gsp_unloaded, 1, __ATOMIC_ACQ_REL) != 0)
+    return 0;
+
+  const int is_hopper_plus = nv_arch_is_hopper_plus(g_nv_hw.arch);
+  int rpc_rc = 0;
+  uint32_t mbox0 = 0;
+  int halted = 0;
+
+  if (g_nv_hw.gsp_ready) {
+    struct rpc_unloading_guest_driver *rpc =
+        (struct rpc_unloading_guest_driver *)nv_gsp_rpc_get(
+            NV_VGPU_MSG_FUNCTION_UNLOADING_GUEST_DRIVER, sizeof(*rpc));
+    if (rpc) {
+      rpc->bInPMTransition = 0;
+      rpc->bGc6Entering = 0;
+      rpc->newLevel = NV2080_CTRL_GPU_SET_POWER_STATE_GPU_LEVEL_0;
+      void *rep = nv_gsp_rpc_push_reply(rpc, GSP_RPC_WAIT_REPLY, 0, 0, &rpc_rc);
+      if (rep)
+        nv_gsp_rpc_done(rep);
+    } else {
+      rpc_rc = NV_ERR_NOMEM;
+    }
+
+    for (int t = 0; t < NV_GSP_UNLOAD_SUSPEND_TIMEOUT_MS; t++) {
+      mbox0 = nv_rd32(NV_FLCN_GSP_BASE + NV_PFALCON_FALCON_MAILBOX0);
+      if (mbox0 == NV_GSP_LIBOS_PROCESSOR_SUSPENDED)
+        break;
+      nv_mdelay(1ULL);
+    }
+
+    if (is_hopper_plus) {
+      for (int t = 0; t < NV_GSP_UNLOAD_HALT_TIMEOUT_MS; t++) {
+        if (nv_gsp_riscv_halted()) {
+          halted = 1;
+          break;
+        }
+        nv_mdelay(1ULL);
+      }
+    } else {
+      (void)nv_falcon_reset_and_enable(NV_FLCN_GSP_BASE, 0);
+      if (nv_rd32(NV_PFB_PRI_MMU_WPR2_ADDR_HI) != 0U && g_booter_unload_buf.virt) {
+        (void)run_booter_on_sec2(&g_booter_unload_buf,
+                                 NV_BOOTER_UNLOAD_MBOX_NORMAL,
+                                 NV_BOOTER_UNLOAD_MBOX_NORMAL);
+      }
+      halted = 1;
+    }
+  }
+
+  uint32_t wpr2_hi = nv_rd32(NV_PFB_PRI_MMU_WPR2_ADDR_HI);
+  nv_pci_quiesce();
+  g_nv_hw.gsp_ready = 0;
+  g_nv_hw.ready = 0;
+
+  uart_puts("[NV] GSP-RM UNLOADED (rpc_rc=");
+  print_int(rpc_rc);
+  uart_puts(" mbox0=");
+  uart_print_hex(mbox0);
+  uart_puts(" halted=");
+  print_int(halted);
+  uart_puts(" wpr2_hi=");
+  uart_print_hex(wpr2_hi);
+  uart_puts(")\n");
+
+  if (rpc_rc < 0)
+    return rpc_rc;
+  if (is_hopper_plus && !halted)
+    return NV_ERR_TIMEDOUT;
+  return (wpr2_hi == 0U) ? 0 : NV_ERR_IO;
 }
 
 int nv_init(void) {

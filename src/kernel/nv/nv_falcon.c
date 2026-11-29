@@ -37,6 +37,7 @@ static constexpr uint32_t NV_RISCV_BCR_CTRL_OFF      = 0x668U;
 static constexpr uint32_t NV_RISCV_BCR_CORE_FALCON     = 0x00000000U;
 static constexpr uint32_t NV_RISCV_BCR_VALID           = 0x00000001U;
 static constexpr uint32_t NV_RISCV_BCR_CORE_RISCV      = 0x00000010U;
+static constexpr uint32_t NV_RISCV_CPUCTL_HALTED       = 0x00000010U;
 static constexpr uint32_t NV_RISCV_CPUCTL_ACTIVE_STAT  = 0x00000080U;
 
 static constexpr uint32_t NV_FLCN_HWCFG2_MEM_SCRUBBING = 0x00001000U;
@@ -259,6 +260,11 @@ int nv_falcon_boot_hs(uint32_t base, uint32_t addr2_off,
 int nv_gsp_riscv_active(void) {
   return (nv_rd32(NV_FLCN_GSP_BASE + NV_FLCN_ADDR2_OFF + NV_RISCV_CPUCTL_OFF) &
           NV_RISCV_CPUCTL_ACTIVE_STAT) != 0U;
+}
+
+int nv_gsp_riscv_halted(void) {
+  return (nv_rd32(NV_FLCN_GSP_BASE + NV_FLCN_ADDR2_OFF + NV_RISCV_CPUCTL_OFF) &
+          NV_RISCV_CPUCTL_HALTED) != 0U;
 }
 
 #endif /* __x86_64__ */
