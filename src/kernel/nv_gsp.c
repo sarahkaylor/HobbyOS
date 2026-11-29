@@ -6031,6 +6031,53 @@ int nv_gsp_firmware_check(struct nv_dev *d) {
    * Everything above this line is memory work.  This is the first stage that
    * writes to the card, and it is the one the metadata block was built for.
    * The trees, the image and the block all stay resident until it returns. */
+  /* 2026-11-29: read-only decoupler census.  Every boot since the vendor guest
+   * answers 0xBADF4100 (privErrTargetLocked) on the GSP falcon, and the lock
+   * survives PERST# and a host reboot, so the first question is what the
+   * priv-ring words actually hold before anyone writes them.  These are the
+   * five registers nouveau's gf100_privring_init programs (mask 0x122310,
+   * targets 0x12232C/30/34, mask 0x122348) plus PMC_ENABLE.  Read-only. */
+  {
+    const uint32_t dec_regs[6] = {0x000200u, 0x122310u, 0x12232Cu,
+                                  0x122330u, 0x122334u, 0x122348u};
+    uart_puts("[NV-DEC] census");
+    for (int i = 0; i < 6; i++) {
+      uart_puts(" r");
+      uart_print_hex(dec_regs[i]);
+      uart_puts("=");
+      uart_print_hex(nv_rd32(d, dec_regs[i]));
+    }
+    uart_puts("\n");
+  }
+  /* The ring must be programmed before the falcon windows decode: these are
+   * nouveau's gf100_privring_init writes, unchanged (mask 0x122310 to 0x800,
+   * three targets to 0x00100064, mask 0x122348 to 0x100).  The census above
+   * showed 0x12232C/30/34 and 0x122348 answering all-ones and 0x122310 holding
+   * 0x16, i.e. the ring was never programmed on this boot.  If the writes land,
+   * the GSP falcon's CAPS2 should stop answering the decoupler code. */
+  nv_wr32(d, 0x122310u, (nv_rd32(d, 0x122310u) & ~0x0003ffffu) | 0x00000800u);
+  nv_wr32(d, 0x12232Cu, 0x00100064u);
+  nv_wr32(d, 0x122330u, 0x00100064u);
+  nv_wr32(d, 0x122334u, 0x00100064u);
+  nv_wr32(d, 0x122348u, (nv_rd32(d, 0x122348u) & ~0x0003ffffu) | 0x00000100u);
+  {
+    uint32_t c2 = nv_rd32(d, NV_FALCON_GSP_BASE + NV_FALCON_UC_CAPS2);
+    int ver = (int)NV_FALCON_CAPS2_VERSION(c2);
+    uart_puts("[NV-DEC] after ring writes caps2=");
+    uart_print_hex(c2);
+    uart_puts(" ver=");
+    print_int(ver);
+    if (!d->falcon[NV_FALCON_IDX_GSP].present && c2 != 0xffffffffu &&
+        !nv_is_badf(c2) && ver >= 3 && ver <= 6) {
+      d->falcon[NV_FALCON_IDX_GSP].present = 1;
+      d->falcon[NV_FALCON_IDX_GSP].caps2 = c2;
+      d->falcon[NV_FALCON_IDX_GSP].fenced = 0;
+      d->falcon_mask |= 1u << NV_FALCON_IDX_GSP;
+      uart_puts(" gsp_present=1\n");
+    } else {
+      uart_puts(" gsp_present=0\n");
+    }
+  }
   nv_gsp_map_windows(d);
   (void)nv_gsp_write_lands(d);
   /* Work package B (the fuse check) runs here: read-only, and it decides
