@@ -159,6 +159,11 @@ rsync -aL --delete "$X11_STAGE/" "$DEST/CP/X11/"
 if [ -d "$WINE/bin" ]; then
   mkdir -p "$DEST/CP/WINE"
   rsync -aL --delete "$WINE/" "$DEST/CP/WINE/"
+  # Guard against accidentally staging a headless Wine build without X11/Vulkan drivers
+  [ -f "$DEST/CP/WINE/lib/wine/x86_64-unix/winex11.so" ] || \
+    die "staged Wine lacks winex11.so (headless build; stage wine-cp2 with X11+Vulkan)"
+  [ -f "$DEST/CP/WINE/lib/wine/x86_64-unix/winevulkan.so" ] || \
+    die "staged Wine lacks winevulkan.so (stage wine-cp2 with Vulkan support)"
 fi
 if [ -d "$PE" ]; then
   for d in dxvk/d3d11.dll dxvk/dxgi.dll dxvk/d3d10core.dll vkd3d/d3d12.dll vkd3d/d3d12core.dll; do
