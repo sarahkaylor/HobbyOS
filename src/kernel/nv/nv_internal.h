@@ -70,6 +70,7 @@ uint32_t nv_pci_pcie_link_cap(void);
 uint16_t nv_pci_pcie_link_sta(void);
 uint32_t nv_pci_cfg_mirror_base(void);
 uint32_t nv_pci_cfg_mirror_size(void);
+void nv_pci_quiesce(void);
 void nv_intr_register_gsp(uint32_t gsp_stall_vec);
 void nv_intr_register_nonstall_vecs(const uint32_t *vecs, uint32_t count);
 
@@ -110,6 +111,7 @@ int nv_falcon_boot_hs(uint32_t base, uint32_t addr2_off,
                       uint32_t boot_addr, uint32_t mbox0_in, uint32_t mbox1_in,
                       uint32_t *mbox0_out, uint32_t *mbox1_out, uint32_t timeout_ms);
 int nv_gsp_riscv_active(void);
+int nv_gsp_riscv_halted(void);
 
 /* Hopper/Blackwell FSP (Foundation Security Processor) COT boot (nv_fsp.c) */
 static constexpr uint32_t NV_FSP_COT_HASH_SIZE_BYTES      = 48U;  /* SHA-384 */

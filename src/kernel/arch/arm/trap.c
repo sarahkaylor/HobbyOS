@@ -2358,6 +2358,18 @@ void sync_lower_handler_c(struct trap_frame *tf) {
       extern int64_t hb_shm_native(struct process *, int, uint64_t, uint64_t, uint64_t);
       tf->regs[0] = (uint64_t)hb_shm_native(current_process(), (int)tf->regs[0],
                                             tf->regs[1], tf->regs[2], tf->regs[3]);
+    } else if (syscall_num == SYS_POWEROFF) {
+      extern void halt(void);
+      uint64_t op = tf->regs[0]; /* x0: 0=poweroff, 1=GPU unload no-op on ARM */
+      if (op == 1ULL) {
+        tf->regs[0] = 0;
+      } else if (op == 0ULL) {
+        uart_puts("[SYS] SYS_POWEROFF -> halting VM\n");
+        halt();
+        tf->regs[0] = 0;
+      } else {
+        tf->regs[0] = (uint64_t)(int64_t)(-EINVAL);
+      }
     } else {
       uart_puts("Unknown System Call Invoked!\n");
       tf->regs[0] = -ENOSYS;

@@ -184,6 +184,7 @@ static uint32_t g_gsp_bit;
 static int g_gsp_intr_armed;
 static uint32_t g_nonstall_mask[NV_VFN_INTR_LEAF_COUNT];
 static nv_msi_sync_cb_t g_msi_sync_cb;
+static uint8_t g_msi_cap_off;
 static uint8_t g_pcie_cap_off;
 static uint32_t g_pcie_link_cap;
 static struct nv_dma_buf g_fb_flush_page;
@@ -531,6 +532,7 @@ static int setup_pci_msi(uint8_t bus, uint8_t slot, uint8_t func) {
     uart_puts("[NV] FAIL: PCI MSI capability (0x05) missing\n");
     return NV_ERR_NODEV;
   }
+  g_msi_cap_off = msi_cap;
 
   uint32_t bsp_lapic_id =
       (*(volatile uint32_t *)phys_to_virt(X64_LAPIC_ID_REG_PHYS)) >> X64_LAPIC_ID_SHIFT;
@@ -944,6 +946,44 @@ void nv_msi_register_sync_cb(nv_msi_sync_cb_t cb) {
   uint64_t f = spinlock_acquire_irqsave(&nv_intr_lock);
   g_msi_sync_cb = cb;
   spinlock_release_irqrestore(&nv_intr_lock, f);
+}
+
+/*
+ * Quiesce the GPU's VFN interrupt tree, disable PCI MSI delivery, and clear
+ * PCI Bus Master so the device emits no stray DMA or MSI writes while the VM
+ * tears down after nv_gsp_unload(). Leaves BAR0 MMIO decode enabled for final
+ * register diagnostics.
+ */
+void nv_pci_quiesce(void) {
+  if (!g_bar0)
+    return;
+
+  uint64_t f = spinlock_acquire_irqsave(&nv_intr_lock);
+  g_gsp_intr_armed = 0;
+  g_msi_sync_cb = 0;
+  for (uint32_t i = 0; i < NV_VFN_INTR_LEAF_COUNT; i++)
+    g_nonstall_mask[i] = 0;
+
+  nv_wr32(NV_VFN_CPU_INTR_UNARM, NV_VFN_INTR_TREE_MASK);
+  for (uint32_t i = 0; i < NV_VFN_INTR_LEAF_COUNT; i++) {
+    nv_wr32(NV_VFN_CPU_INTR_LEAF_EN_CLR(i), MASK_U32);
+    nv_wr32(NV_VFN_CPU_INTR_LEAF(i), MASK_U32);
+  }
+  spinlock_release_irqrestore(&nv_intr_lock, f);
+
+  if (g_msi_cap_off) {
+    uint8_t ctl_off = (uint8_t)(g_msi_cap_off + PCI_MSI_CTL_OFF);
+    uint16_t ctl = nv_pci_rd16(g_nv_hw.bus, g_nv_hw.slot, g_nv_hw.func, ctl_off);
+    if (ctl & PCI_MSI_CTL_ENABLE)
+      nv_pci_wr16(g_nv_hw.bus, g_nv_hw.slot, g_nv_hw.func, ctl_off,
+                  (uint16_t)(ctl & ~(uint32_t)PCI_MSI_CTL_ENABLE));
+  }
+
+  uint16_t cmd = nv_pci_rd16(g_nv_hw.bus, g_nv_hw.slot, g_nv_hw.func, PCI_CFG_COMMAND);
+  if (cmd & PCI_CMD_BUS_MASTER) {
+    cmd = (uint16_t)((cmd & ~(uint32_t)PCI_CMD_BUS_MASTER) | PCI_CMD_INTX_DISABLE);
+    nv_pci_wr16(g_nv_hw.bus, g_nv_hw.slot, g_nv_hw.func, PCI_CFG_COMMAND, cmd);
+  }
 }
 
 /*

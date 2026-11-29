@@ -190,6 +190,12 @@ struct nv_clock_info {
  * Safe no-op (returns -ENODEV) when no supported NVIDIA GPU is present. */
 int nv_init(void);
 
+/* Cleanly unload GSP-RM (UNLOADING_GUEST_DRIVER RPC, RISC-V halt / WPR2
+ * teardown, and PCI MSI/Bus-Master quiesce) before VM shutdown or reset so
+ * Blackwell/Ada GPUs never wedge on VFIO FLR. Safe idempotent no-op when no
+ * GPU is initialized or already unloaded. */
+int nv_gsp_unload(void);
+
 /* Read-only hardware descriptor snapshot. */
 const struct nv_hw_info *nv_get_hw_info(void);
 
@@ -240,6 +246,7 @@ static constexpr uint32_t NV_PRIV_STUB_BAD_RD32 = 0xFFFFFFFFU;
 static constexpr uint64_t NV_PRIV_STUB_BAD_RD64 = 0xFFFFFFFFFFFFFFFFULL;
 
 static inline int nv_init(void) { return NV_PRIV_STUB_ENODEV; }
+static inline int nv_gsp_unload(void) { return 0; }
 static inline const struct nv_hw_info *nv_get_hw_info(void) { return 0; }
 static inline uint32_t nv_rd32(uint32_t reg) { (void)reg; return NV_PRIV_STUB_BAD_RD32; }
 static inline void nv_wr32(uint32_t reg, uint32_t val) { (void)reg; (void)val; }
