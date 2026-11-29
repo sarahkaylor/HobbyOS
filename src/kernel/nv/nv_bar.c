@@ -49,7 +49,9 @@ static void bar_vram_write64(void *ctx, uint64_t pt_phys, int is_sysmem,
   if (is_sysmem) {
     *(volatile uint64_t *)((uint8_t *)phys_to_virt(pt_phys) + off) = val;
   } else {
+    uint64_t rb = 0;
     nv_pramin_write(pt_phys + off, &val, sizeof(val));
+    nv_pramin_read(pt_phys + off, &rb, sizeof(rb)); /* flush posted PRAMIN write */
   }
 }
 
@@ -141,6 +143,59 @@ static void bmp_free_run(uint64_t *bmp, uint32_t total_bits, uint32_t start,
   }
 }
 
+void nv_bar2_dump_debug(uint64_t gpu_va) {
+  const struct nv_hw_info *hw = nv_get_hw_info();
+  uint32_t b2blk = nv_rd32(0xb80f48U);
+  uint64_t inst_pa = (uint64_t)(b2blk & 0x0FFFFFFFU) << 12;
+  uint64_t inst_pdb = 0, inst_lim = 0, b2_slot0 = 0;
+  if (inst_pa) {
+    nv_pramin_read(inst_pa + 0x200ULL, &inst_pdb, 8);
+    nv_pramin_read(inst_pa + 0x208ULL, &inst_lim, 8);
+  }
+  if (hw && hw->bar2_pde_base)
+    nv_pramin_read(hw->bar2_pde_base, &b2_slot0, 8);
+
+  uint32_t i3 = (uint32_t)((gpu_va >> 47) & 0x3U);
+  uint32_t i2 = (uint32_t)((gpu_va >> 38) & 0x1FFU);
+  uint32_t i1 = (uint32_t)((gpu_va >> 29) & 0x1FFU);
+  uint32_t i0 = (uint32_t)((gpu_va >> 21) & 0xFFU);
+  uint32_t spti = (uint32_t)((gpu_va >> 12) & 0x1FFU);
+  uint64_t pd3_e = 0, pd2_e = 0, pd1_e = 0, pd0_w1 = 0, spt_e = 0;
+  if (g_bar.bar2_vmm.used && g_bar.bar2_vmm.pdb_phys) {
+    pd3_e = bar_vram_read64(0, g_bar.bar2_vmm.pdb_phys, g_bar.bar2_vmm.pdb_sysmem, i3 * 8U);
+    if (!(pd3_e & 1ULL) && (pd3_e & 6ULL)) {
+      uint64_t p2 = (pd3_e >> 8) << 12;
+      pd2_e = bar_vram_read64(0, p2, 0, i2 * 8U);
+      if (!(pd2_e & 1ULL) && (pd2_e & 6ULL)) {
+        uint64_t p1 = (pd2_e >> 8) << 12;
+        pd1_e = bar_vram_read64(0, p1, 0, i1 * 8U);
+        if (!(pd1_e & 1ULL) && (pd1_e & 6ULL)) {
+          uint64_t p0 = (pd1_e >> 8) << 12;
+          pd0_w1 = bar_vram_read64(0, p0, 0, i0 * 16U + 8U);
+          if (!(pd0_w1 & 1ULL) && (pd0_w1 & 6ULL)) {
+            uint64_t spt = (pd0_w1 >> 8) << 12;
+            spt_e = bar_vram_read64(0, spt, 0, spti * 8U);
+          }
+        }
+      }
+    }
+  }
+  uart_puts("[NV BAR2] va=0x"); uart_print_hex(gpu_va);
+  uart_puts(" bar1_pde=0x"); uart_print_hex(hw ? hw->bar1_pde_base : 0);
+  uart_puts(" bar2_pde=0x"); uart_print_hex(hw ? hw->bar2_pde_base : 0);
+  uart_puts(" b2_slot0=0x"); uart_print_hex(b2_slot0);
+  uart_puts(" our_pdb=0x"); uart_print_hex(g_bar.bar2_vmm.pdb_phys);
+  uart_puts("\n[NV BAR2] 0xb80f48=0x"); uart_print_hex(b2blk);
+  uart_puts(" inst_pdb=0x"); uart_print_hex(inst_pdb);
+  uart_puts(" inst_208=0x"); uart_print_hex(inst_lim);
+  uart_puts("\n[NV BAR2] walk pd3=0x"); uart_print_hex(pd3_e);
+  uart_puts(" pd2=0x"); uart_print_hex(pd2_e);
+  uart_puts(" pd1=0x"); uart_print_hex(pd1_e);
+  uart_puts(" pd0_w1=0x"); uart_print_hex(pd0_w1);
+  uart_puts(" spt=0x"); uart_print_hex(spt_e);
+  uart_puts("\n");
+}
+
 int nv_bar_init(void) {
   const struct nv_hw_info *hw = nv_get_hw_info();
   if (!hw || !hw->ready)
@@ -168,6 +223,16 @@ int nv_bar_init(void) {
         }
         if (hw->bar2_pde_base)
           nv_mmu_hw_flush_pdb(hw->bar2_pde_base, 0, 1);
+        g_bar.initialized = 1;
+        nv_bar2_dump_debug(0);
+        if (hw->bar2) {
+          uint32_t bar2_rd0 = *(volatile uint32_t *)hw->bar2;
+          uart_puts("[NV BAR2] rd0=0x"); uart_print_hex(bar2_rd0);
+          uart_puts(" flt_st=0x"); uart_print_hex(nv_rd32(0xB83094U));
+          uart_puts(" flt_lo=0x"); uart_print_hex(nv_rd32(0xB83080U));
+          uart_puts(" flt_info=0x"); uart_print_hex(nv_rd32(0xB83090U));
+          uart_puts("\n");
+        }
       }
     }
 
