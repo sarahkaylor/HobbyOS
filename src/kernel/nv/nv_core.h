@@ -80,8 +80,10 @@ struct nv_vmm {
   uint32_t rm_vaspace_handle;
   uint32_t rm_client;
   uint32_t rm_device;
+  uint32_t rm_subdevice;
   uint64_t kernel_managed_addr;
   uint64_t kernel_managed_size;
+  uint64_t gr_va_next;
   struct nv_vmm_pt_ops ops;
   void    *ops_ctx;
   /* Opaque root node index in nv_mmu's internal table pool */
@@ -164,6 +166,8 @@ struct nv_channel {
   uint32_t kpush_cur;
   uint64_t next_seqno;
   uint64_t done_seqno;
+  uint64_t last_pb_va;
+  uint32_t last_pb_bytes;
 };
 
 int  nv_chan_init_subsystem(void);
@@ -178,6 +182,7 @@ int  nv_chan_submit(struct nv_channel *ch, const uint64_t *push_vas,
                     uint64_t sig_sem_va, uint64_t sig_sem_val,
                     int trigger_msi, uint64_t *seqno_out);
 int  nv_chan_selftest_ce(void);
+void nv_chan_dump_active_debug(void);
 
 /* ---- Hardware Semaphores & Syncobj (nv_sync.c) --------------------------- */
 #define NV_SYNC_SEM_SLOTS   4096

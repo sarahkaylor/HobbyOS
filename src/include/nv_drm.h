@@ -61,6 +61,8 @@
 #define NV_DRM_NR_DROP_MASTER           0x1fu
 #define NV_DRM_NR_PRIME_HANDLE_TO_FD    0x2du
 #define NV_DRM_NR_PRIME_FD_TO_HANDLE    0x2eu
+#define NV_DRM_NR_MODE_GETRESOURCES     0xa0u
+#define NV_DRM_NR_MODE_GETPLANERESOURCES 0xb5u
 #define NV_DRM_NR_SYNCOBJ_CREATE        0xbfu
 #define NV_DRM_NR_SYNCOBJ_DESTROY       0xc0u
 #define NV_DRM_NR_SYNCOBJ_HANDLE_TO_FD  0xc1u
@@ -126,6 +128,27 @@ struct nv_drm_set_version {
   int32_t drm_di_minor;
   int32_t drm_dd_major;
   int32_t drm_dd_minor;
+};
+
+struct nv_drm_mode_card_res {
+  uint64_t fb_id_ptr;
+  uint64_t crtc_id_ptr;
+  uint64_t connector_id_ptr;
+  uint64_t encoder_id_ptr;
+  uint32_t count_fbs;
+  uint32_t count_crtcs;
+  uint32_t count_connectors;
+  uint32_t count_encoders;
+  uint32_t min_width;
+  uint32_t max_width;
+  uint32_t min_height;
+  uint32_t max_height;
+};
+
+struct nv_drm_mode_get_plane_res {
+  uint64_t plane_id_ptr;
+  uint32_t count_planes;
+  uint32_t _pad0;
 };
 
 struct nv_drm_gem_close {
@@ -590,6 +613,8 @@ struct drm_hobbyos_present {
 /* ABI size & ioctl encoding assertions */
 _Static_assert(sizeof(struct nv_drm_version) == 64, "drm_version size");
 _Static_assert(sizeof(struct nv_drm_stats) == 248, "drm_stats size");
+_Static_assert(sizeof(struct nv_drm_mode_card_res) == 64, "drm_mode_card_res size");
+_Static_assert(sizeof(struct nv_drm_mode_get_plane_res) == 16, "drm_mode_get_plane_res size");
 _Static_assert(sizeof(struct nv_drm_syncobj_handle) == 24, "drm_syncobj_handle size");
 _Static_assert(sizeof(struct nv_drm_syncobj_wait) == 40, "drm_syncobj_wait size");
 _Static_assert(sizeof(struct nv_drm_syncobj_timeline_wait) == 48, "drm_syncobj_timeline_wait size");
