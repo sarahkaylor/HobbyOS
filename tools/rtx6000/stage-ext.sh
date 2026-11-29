@@ -62,11 +62,24 @@ cp -Lf "$NVK_STAGE"/lib/dri/*.so "$DEST/CP/VK/lib/dri/"
 cp -f "$NVK_STAGE/share/vulkan/icd.d/nouveau_icd.x86_64.json" "$DEST/CP/VK/share/vulkan/icd.d/"
 rm -f "$DEST/CP/VK/share/vulkan/icd.d/lvp_icd"* 2>/dev/null || true
 
-# 2b. Build & stage glibc 2.31 M4 probes (gl_probe + vulkaninfo) if missing
+# 2b. Build & stage glibc 2.31 M4 probes (vkenum, vkcubex, gl_probe, vulkaninfo)
 SYS="$VKW/sysroot-glibc231"
 LCXX="$VKW/libcxx"
 PROBE_DIR="$NVK_WORK/probes"
 mkdir -p "$PROBE_DIR"
+
+if [ -f "$ROOT/src/user/cp/vkenum.c" ] && [ -f "$ROOT/src/user/cp/vkcubex.c" ] && \
+   [ -d "$VKW/vulkan-headers/include" ] && [ -f "$SYS/lib/x86_64-linux-gnu/libc-2.31.so" ]; then
+  CF=(--sysroot="$SYS" -O2 -g -Wall -Wextra -fPIE -pie
+      -I"$VKW/vulkan-headers/include" -I"$ROOT/src/user/cp"
+      -fuse-ld=lld -Wl,--disable-new-dtags,-rpath,/CP/X11/lib:/CP/VK/lib -Wl,--build-id=sha1)
+  clang "${CF[@]}" -o "$PROBE_DIR/vkenum" "$ROOT/src/user/cp/vkenum.c" -ldl
+  clang "${CF[@]}" -I"$X11_INC" -L"$X11_STAGE/lib" -Wl,-rpath-link,"$X11_STAGE/lib" \
+    -o "$PROBE_DIR/vkcubex" "$ROOT/src/user/cp/vkcubex.c" "$X11_STAGE/lib/libxcb.so.1" -ldl -lm
+  cp -f "$PROBE_DIR/vkenum" "$DEST/CP/VK/bin/vkenum"
+  cp -f "$PROBE_DIR/vkcubex" "$DEST/CP/VK/bin/vkcubex"
+  say "built & staged glibc 2.31 vkenum + vkcubex"
+fi
 
 if [ -f "$ROOT/src/user/gl_probe.c" ] && [ -f "$SYS/lib/x86_64-linux-gnu/libc-2.31.so" ] && [ -d "$X11_INC" ]; then
   DLIB="$SYS/usr/lib/x86_64-linux-gnu"
