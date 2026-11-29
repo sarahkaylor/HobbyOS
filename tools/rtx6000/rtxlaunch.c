@@ -34,7 +34,7 @@
 #endif
 
 #ifndef RTX_WINEDEBUG
-#define RTX_WINEDEBUG "err+all,fixme-all"
+#define RTX_WINEDEBUG "fixme-all,+fps"
 #endif
 
 #ifndef RTX_WINE_CPUS
@@ -396,7 +396,8 @@ static int run_cp2077(void) {
     "WINEPREFIX=/EXT/pfx",
     wine_ld,
     "VK_ICD_FILENAMES=/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json",
-    "WINEDLLOVERRIDES=d3d12,d3d12core,dxgi,d3d11=n;mscoree,mshtml=;winemenubuilder.exe=d",
+    "MESA_VK_WSI_PRESENT_MODE=immediate",
+    "WINEDLLOVERRIDES=d3d12,d3d12core,dxgi,d3d11=n;mscoree,mshtml=;winemenubuilder=d",
     "WINEDEBUG=" RTX_WINEDEBUG,
     "VKD3D_SHADER_CACHE_PATH=C:\\vc",
     "MESA_SHADER_CACHE_DIR=/EXT/mc",
@@ -405,7 +406,6 @@ static int run_cp2077(void) {
     "HOME=/EXT",
     "USER=root",
     wine_path,
-    "WINE_CPU_TOPOLOGY=" RTX_WINE_CPUS,
     NULL
   };
   char *av[] = {
