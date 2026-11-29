@@ -83,6 +83,8 @@ do_build_launcher() {
     -DRTX_EXPORT_GAME="\"$GAME_EXPORT\"" \
     -DRTX_EXPORT_RW="\"$RW_EXPORT\"" \
     -DRTX_WINE_CPUS="\"$WINE_CPUS\"" \
+    ${RTX_VKD3D_CONFIG+-DRTX_VKD3D_CONFIG="\"$RTX_VKD3D_CONFIG\""} \
+    ${RTX_WINEDEBUG+-DRTX_WINEDEBUG="\"$RTX_WINEDEBUG\""} \
     -c "$ROOT/tools/rtx6000/rtxlaunch.c" -o "$OUT/rtxlaunch.o"
   ld.lld -T src/user/linker.ld -e _start -o "$OUT/rtxlaunch.elf" "$OUT/rtxlaunch.o" obj/intel/libc.a
   llvm-objcopy -O binary "$OUT/rtxlaunch.elf" "$OUT/RTXLAUNCH.BIN"
