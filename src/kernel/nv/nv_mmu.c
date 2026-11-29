@@ -45,12 +45,21 @@ static void sys_free_pt(void *ctx, uint64_t phys, int is_sysmem) {
   if (phys) frame_free(phys);
 }
 
+static inline void nv_clflush_line(const volatile void *p) {
+#ifndef NV_HOST_TEST
+  __asm__ volatile("clflush (%0)" :: "r"(p) : "memory");
+#else
+  (void)p;
+#endif
+}
+
 static void sys_write64(void *ctx, uint64_t pt_phys, int is_sysmem,
                         uint32_t off, uint64_t val) {
   (void)ctx;
   (void)is_sysmem;
   volatile uint64_t *p = (volatile uint64_t *)((uint8_t *)phys_to_virt(pt_phys) + off);
   *p = val;
+  nv_clflush_line(p);
 }
 
 static uint64_t sys_read64(void *ctx, uint64_t pt_phys, int is_sysmem,
@@ -66,6 +75,7 @@ static void sys_zero_pt(void *ctx, uint64_t pt_phys, int is_sysmem) {
   (void)is_sysmem;
   volatile uint64_t *p = (volatile uint64_t *)phys_to_virt(pt_phys);
   for (int i = 0; i < 512; i++) p[i] = 0;
+  for (int i = 0; i < 512; i += 8) nv_clflush_line(&p[i]);
 }
 
 static void default_flush_tlb(void *ctx, uint64_t pdb_phys, int is_sysmem, int is_bar) {
@@ -148,16 +158,16 @@ void nv_mmu_hw_flush_pdb(uint64_t pdb_phys, int is_sysmem, int is_bar) {
     __asm__ volatile("pause");
   }
 
-  /* Also issue PRI MMU invalidate (gp100_vmm_invalidate_pdb + gf100_vmm_invalidate)
-   * when PRI 0x100c80 is accessible (not GSP-poisoned), so BAR/HUB TLBs are
-   * invalidated even if VFN 0xb830b0 is gated. */
+  /* Also issue PRI MMU invalidate (0x100cb8/cec + NV_PFB_PRI_MMU_INVALIDATE
+   * 0x100cb0) when PRI 0x100c80 is accessible (not GSP-poisoned). */
   uint32_t mmu_st = nv_rd32(0x100c80u);
   if ((mmu_st & 0xFFF00000u) != 0xBAD00000u && (mmu_st & 0x00FF0000u) != 0) {
     nv_wr32(0x100cb8u, (uint32_t)(pdb_lo & 0xFFFFFFFFu));
     nv_wr32(0x100cecu, (uint32_t)(pdb_lo >> 32));
-    nv_wr32(0x100cbcu, 0x80000000u | type);
+    nv_wr32(0x100cb0u, 0x80000000u | type);
     for (int i = 0; i < 200000; i++) {
-      if (nv_rd32(0x100c80u) & 0x00008000u)
+      uint32_t v = nv_rd32(0x100cb0u);
+      if (!(v & 0x80000000u) || (v & 0xFFF00000u) == 0xBAD00000u)
         break;
       __asm__ volatile("pause");
     }
