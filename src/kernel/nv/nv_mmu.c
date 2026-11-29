@@ -110,7 +110,8 @@ uint64_t nv_mmu_encode_pte(uint64_t phys, int target, uint8_t kind, int ro, int 
 
 static inline uint64_t pde_to_phys(uint64_t pde) {
   if ((pde & (3ULL << 1)) == 0) return 0;
-  return (pde >> 8) << 12;
+  /* Preserve bits [51:4] -> 256-byte aligned child tables (LPT align=0x100). */
+  return (pde & 0x000FFFFFFFFFFFF0ULL) << 4;
 }
 
 static inline int pde_is_sysmem(uint64_t pde) {
@@ -409,6 +410,17 @@ int nv_mmu_map_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size,
       uint32_t lpti = (uint32_t)((va >> 16) & 0x1Fu);
       uint64_t pte = nv_mmu_encode_pte(pa, target, kind, ro, priv);
       vmm->ops.write64(vmm->ops_ctx, lpt_phys, lpt_sm, lpti * 8u, pte);
+      /* Clear overlapping 4K SPT slots so pre-existing SPTs do not shadow LPT. */
+      uint64_t w1 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm, pd0_off + 8u);
+      if (!(w1 & NV_MMU_PTE_VALID) && (w1 & (3ULL << 1))) {
+        uint64_t spt_phys = pde_to_phys(w1);
+        int spt_sm = pde_is_sysmem(w1);
+        uint32_t spti0 = lpti * 16u;
+        for (uint32_t s = 0; s < 16u; s++) {
+          if (vmm->ops.read64(vmm->ops_ctx, spt_phys, spt_sm, (spti0 + s) * 8u) != 0ULL)
+            vmm->ops.write64(vmm->ops_ctx, spt_phys, spt_sm, (spti0 + s) * 8u, 0ULL);
+        }
+      }
       off += NV_PAGE_64K;
       continue;
     }
@@ -418,15 +430,15 @@ int nv_mmu_map_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size,
     int spt_sm = 0;
     if (mmu_ensure_child(vmm, pd0_phys, pd0_sm, pd0_off + 8u, &spt_phys, &spt_sm) != 0)
       return -ENOMEM;
-    /* If LPT exists in word 0, mark corresponding 64K LPT slot invalid+PRIV so MMU uses SPT */
+    /* Clear overlapping 64K LPT slot to 0ULL (not PRIV) so MMU walks SPT. */
     uint64_t w0 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm, pd0_off + 0u);
     if (!(w0 & NV_MMU_PTE_VALID) && (w0 & (3ULL << 1))) {
       uint64_t lpt_phys = pde_to_phys(w0);
       int lpt_sm = pde_is_sysmem(w0);
       uint32_t lpti = (uint32_t)((va >> 16) & 0x1Fu);
       uint64_t lpte = vmm->ops.read64(vmm->ops_ctx, lpt_phys, lpt_sm, lpti * 8u);
-      if (lpte & NV_MMU_PTE_VALID)
-        vmm->ops.write64(vmm->ops_ctx, lpt_phys, lpt_sm, lpti * 8u, NV_MMU_PTE_PRIV);
+      if (lpte != 0ULL)
+        vmm->ops.write64(vmm->ops_ctx, lpt_phys, lpt_sm, lpti * 8u, 0ULL);
     }
     uint32_t spti = (uint32_t)((va >> 12) & 0x1FFu);
     uint64_t pte = nv_mmu_encode_pte(pa, target, kind, ro, priv);

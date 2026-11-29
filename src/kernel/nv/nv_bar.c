@@ -162,25 +162,25 @@ static void bar_dump_vmm_walk(const char *tag, const struct nv_vmm *vmm,
   if (vmm && vmm->used && vmm->pdb_phys) {
     pd3_e = bar_walk_read(vmm->pdb_phys, vmm->pdb_sysmem, i3 * 8U);
     if (!(pd3_e & 1ULL) && (pd3_e & 6ULL)) {
-      uint64_t p2 = (pd3_e >> 8) << 12;
+      uint64_t p2 = (pd3_e & 0x000FFFFFFFFFFFF0ULL) << 4;
       int sm2 = ((pd3_e >> 1) & 3ULL) != 1ULL;
       pd2_e = bar_walk_read(p2, sm2, i2 * 8U);
       if (!(pd2_e & 1ULL) && (pd2_e & 6ULL)) {
-        uint64_t p1 = (pd2_e >> 8) << 12;
+        uint64_t p1 = (pd2_e & 0x000FFFFFFFFFFFF0ULL) << 4;
         int sm1 = ((pd2_e >> 1) & 3ULL) != 1ULL;
         pd1_e = bar_walk_read(p1, sm1, i1 * 8U);
         if (!(pd1_e & 1ULL) && (pd1_e & 6ULL)) {
-          uint64_t p0 = (pd1_e >> 8) << 12;
+          uint64_t p0 = (pd1_e & 0x000FFFFFFFFFFFF0ULL) << 4;
           int sm0 = ((pd1_e >> 1) & 3ULL) != 1ULL;
           pd0_w0 = bar_walk_read(p0, sm0, i0 * 16U + 0U);
           pd0_w1 = bar_walk_read(p0, sm0, i0 * 16U + 8U);
           if (!(pd0_w0 & 1ULL) && (pd0_w0 & 6ULL)) {
-            uint64_t lpt = (pd0_w0 >> 8) << 12;
+            uint64_t lpt = (pd0_w0 & 0x000FFFFFFFFFFFF0ULL) << 4;
             int sml = ((pd0_w0 >> 1) & 3ULL) != 1ULL;
             lpt_e = bar_walk_read(lpt, sml, lpti * 8U);
           }
           if (!(pd0_w1 & 1ULL) && (pd0_w1 & 6ULL)) {
-            uint64_t spt = (pd0_w1 >> 8) << 12;
+            uint64_t spt = (pd0_w1 & 0x000FFFFFFFFFFFF0ULL) << 4;
             int sms = ((pd0_w1 >> 1) & 3ULL) != 1ULL;
             spt_e = bar_walk_read(spt, sms, spti * 8U);
           }
@@ -342,27 +342,18 @@ int nv_bar_init(void) {
                                                   &g_bar_vram_ops, 0) == 0)
                     : (nv_mmu_create_vmm(&g_bar.bar1_vmm, 1, 0, &g_bar_vram_ops, 0) == 0);
     if (b1_ok) {
-      if (!hw->bar1_pde_base) {
-        uint64_t pdbe = bar_walk_read(g_bar.bar1_vmm.pdb_phys, 0, 0);
-        nv_mmu_hw_flush_pdb(g_bar.bar1_vmm.pdb_phys, 0, 1);
-        (void)nv_gsp_update_bar_pde(1, pdbe, 47);
-      }
       g_bar.bar1_bmp[0] |= 1ULL; /* reserve chunk 0 [0, 64 KiB) for BAR1 selftest */
       uint64_t b1_test_pa = 0;
       if (nv_vram_alloc(NV_PAGE_64K, NV_PAGE_64K, &b1_test_pa) == 0) {
-        if (bar1_selftest_slot0(hw, b1_test_pa) != 0 && hw->bar1_pde_base) {
-          /* Retry with a fresh driver-owned BAR1 PDB bound via UPDATE_BAR_PDE(1). */
-          struct nv_vmm fresh_b1;
-          if (nv_mmu_create_vmm(&fresh_b1, 1, 0, &g_bar_vram_ops, 0) == 0) {
-            g_bar.bar1_vmm = fresh_b1;
-            uint64_t pdbe = bar_walk_read(g_bar.bar1_vmm.pdb_phys, 0, 0);
-            nv_mmu_hw_flush_pdb(g_bar.bar1_vmm.pdb_phys, 0, 1);
-            int urc = nv_gsp_update_bar_pde(1, pdbe, 47);
-            uart_puts("[NV BAR1] fallback UPDATE_BAR_PDE(1) rc="); print_int(urc);
-            uart_puts("\n");
-            (void)bar1_selftest_slot0(hw, b1_test_pa);
-          }
+        if (!hw->bar1_pde_base) {
+          /* Map slot 0 first so pd3[0] is non-zero before UPDATE_BAR_PDE(1). */
+          (void)nv_mmu_map_range(&g_bar.bar1_vmm, 0, NV_PAGE_64K, NV_PAGE_4K,
+                                 NV_MEM_TARGET_VRAM, b1_test_pa, 0, 0, 6, 0, 0);
+          uint64_t pdbe = bar_walk_read(g_bar.bar1_vmm.pdb_phys, 0, 0);
+          nv_mmu_hw_flush_pdb(g_bar.bar1_vmm.pdb_phys, 0, 1);
+          (void)nv_gsp_update_bar_pde(1, pdbe, 47);
         }
+        (void)bar1_selftest_slot0(hw, b1_test_pa);
       }
     }
   }
