@@ -659,12 +659,15 @@ static int cmdq_push_raw(struct nv_gsp_msg_hdr *msg) {
   msg->checksum = 0;
   msg->sequence = g_cmdq_seq++;
   msg->elem_count = aligned_len / GSP_PAGE_SIZE;
+  __asm__ volatile("" ::: "memory");
 
-  const uint64_t *p64 = (const uint64_t *)msg;
-  const uint64_t *end64 = (const uint64_t *)((const uint8_t *)msg + aligned_len);
+  const uint8_t *raw = (const uint8_t *)msg;
   uint64_t csum = 0;
-  while (p64 < end64)
-    csum ^= *p64++;
+  for (uint32_t c_off = 0; c_off < aligned_len; c_off += 8U) {
+    uint64_t qw = 0;
+    memcpy(&qw, raw + c_off, 8U);
+    csum ^= qw;
+  }
   msg->checksum = (uint32_t)(csum >> 32) ^ (uint32_t)(csum & 0xFFFFFFFFULL);
 
   uint32_t wptr = *g_cmdq_wptr;
