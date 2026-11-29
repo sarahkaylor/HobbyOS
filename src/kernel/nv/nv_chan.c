@@ -209,7 +209,7 @@ typedef struct {
 #define NV_CHAN_USERD_SIZE  0x1000ULL
 #define NV_CHAN_GPFIFO_BYTES (NV_CHAN_GPFIFO_NUM * 8ULL) /* 8 KiB */
 #define NV_CHAN_KPUSH_BYTES 0x4000ULL                   /* 16 KiB */
-#define NV_CHAN_RESERVE_VA  0x00007FFFD0000000ULL       /* kernel-helper VA base */
+#define NV_CHAN_RESERVE_VA  0x0000000020000000ULL       /* kernel-helper VA base */
 #define NV_CHAN_VA_STRIDE   0x10000ULL                  /* 64 KiB per channel */
 
 struct chan_slot {
@@ -668,7 +668,7 @@ static void gpfifo_append(struct chan_slot *cs, uint64_t pb_va, uint32_t bytes) 
   volatile uint32_t *gp = (volatile uint32_t *)phys_to_virt(ch->gpfifo_phys);
   uint32_t idx = ch->gpfifo_put & (NV_CHAN_GPFIFO_NUM - 1);
   uint32_t w0 = (uint32_t)(pb_va & 0xFFFFFFFFULL);
-  uint32_t w1 = (uint32_t)(pb_va >> 32) | ((bytes >> 2) << 10);
+  uint32_t w1 = ((uint32_t)(pb_va >> 32) & 0xFFU) | ((bytes >> 2) << 10);
   gp[idx * 2 + 0] = w0;
   gp[idx * 2 + 1] = w1;
   ch->gpfifo_put = next_put;
@@ -924,7 +924,58 @@ int nv_chan_selftest_ce(void) {
     uart_puts(" lo=0x"); uart_print_hex(nv_rd32(0xB83080U));
     uart_puts(" hi=0x"); uart_print_hex(nv_rd32(0xB83084U));
     uart_puts(" info=0x"); uart_print_hex(nv_rd32(0xB83090U));
+    uart_puts("\n[NV M3] ADDRS pdb=0x"); uart_print_hex(vmm.pdb_phys);
+    uart_puts(" gp=0x"); uart_print_hex(ch->gpfifo_phys);
+    uart_puts(" pb=0x"); uart_print_hex(pb_bo.contig_phys);
+    uart_puts(" src=0x"); uart_print_hex(src_bo.contig_phys);
+    uart_puts(" dst=0x"); uart_print_hex(dst_bo.contig_phys);
+    uart_puts(" inst=0x"); uart_print_hex(ch->inst_phys);
+    uart_puts(" userd=0x"); uart_print_hex(ch->userd_phys);
+    uart_puts(" vram=0x"); uart_print_hex(vram_pa);
+    uart_puts("\n[NV M3] rB65000=0x"); uart_print_hex(nv_rd32(0xB65000U));
+    uint32_t rl_id = 0, rl_pri = 0;
+    for (uint32_t e = 0; e < g_fifo_dev_info.numEntries && e < NV2080_FIFO_DEV_INFO_MAX_ENTRIES; e++) {
+      if (g_fifo_dev_info.entries[e].engineData[NV2080_ENGINE_INFO_RM_ENGINE_TYPE] == ch->engine_type) {
+        rl_id = g_fifo_dev_info.entries[e].engineData[NV2080_ENGINE_INFO_RUNLIST];
+        rl_pri = g_fifo_dev_info.entries[e].engineData[11]; /* RUNLIST_PRI_BASE */
+        uart_puts(" engData[0..15]=");
+        for (int k = 0; k < 16; k++) {
+          uart_puts(" 0x"); uart_print_hex(g_fifo_dev_info.entries[e].engineData[k]);
+        }
+        break;
+      }
+    }
+    if (rl_pri) {
+      uart_puts("\n[NV M3] RL_PRI+88..98=");
+      for (uint32_t off = 0x088U; off <= 0x098U; off += 4U) {
+        uart_puts(" 0x"); uart_print_hex(nv_rd32(rl_pri + off));
+      }
+    }
+    uint32_t ramfc[64];
+    chan_zero(ramfc, sizeof(ramfc));
+    if (!ch->inst_sysmem) {
+      nv_pramin_read(ch->inst_phys, ramfc, sizeof(ramfc));
+    } else {
+      volatile const uint32_t *ip = (volatile const uint32_t *)phys_to_virt(ch->inst_phys);
+      for (int k = 0; k < 64; k++) ramfc[k] = ip[k];
+    }
+    uart_puts("\n[NV M3] RAMFC 48/4c/88/8c/e4/e8/f4/f8=0x");
+    uart_print_hex(ramfc[0x48 >> 2]); uart_puts(" 0x"); uart_print_hex(ramfc[0x4c >> 2]);
+    uart_puts(" 0x"); uart_print_hex(ramfc[0x88 >> 2]); uart_puts(" 0x"); uart_print_hex(ramfc[0x8c >> 2]);
+    uart_puts(" 0x"); uart_print_hex(ramfc[0xe4 >> 2]); uart_puts(" 0x"); uart_print_hex(ramfc[0xe8 >> 2]);
+    uart_puts(" 0x"); uart_print_hex(ramfc[0xf4 >> 2]); uart_puts(" 0x"); uart_print_hex(ramfc[0xf8 >> 2]);
     uart_puts("\n");
+    uint32_t rchid = ramfc[0xe8 >> 2] ? ramfc[0xe8 >> 2] : (ch->doorbell_token & 0xFFFFU);
+    uint32_t alt_tok = (rl_id << 16) | (rchid & 0xFFFFU);
+    if (alt_tok != ch->doorbell_token) {
+      uart_puts("[NV M3] Retrying alt doorbell tok=0x"); uart_print_hex(alt_tok); uart_puts("\n");
+      nv_wr32(NV_USERMODE_NOTIFY_CHANNEL_PENDING, alt_tok);
+      int rc2 = nv_sync_wait_sem_slot(sem_slot, 0x123456789ABCDEF0ULL, 200000ULL);
+      uart_puts("[NV M3] alt_tok rc="); print_int(rc2);
+      uart_puts(" sem=0x"); uart_print_hex(nv_sync_read_sem(sem_slot));
+      uart_puts(" bar2_get=0x"); uart_print_hex(u ? u[NV_USERD_GP_GET >> 2] : 0xDEAD0000U);
+      uart_puts("\n");
+    }
     nv_bar2_dump_debug(cs->userd_bar2_off);
     nv_gsp_dump_logs();
     goto out_sem;

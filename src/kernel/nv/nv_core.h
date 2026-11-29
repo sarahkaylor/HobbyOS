@@ -181,7 +181,7 @@ int  nv_chan_selftest_ce(void);
 
 /* ---- Hardware Semaphores & Syncobj (nv_sync.c) --------------------------- */
 #define NV_SYNC_SEM_SLOTS   4096
-#define NV_SYNC_SEM_GPU_VA  0x00007FFFE0000000ULL /* kernel-reserved sem VA */
+#define NV_SYNC_SEM_GPU_VA  0x0000000030000000ULL /* kernel-reserved sem VA */
 
 int      nv_sync_init(void);
 int      nv_sync_map_into_vmm(struct nv_vmm *vmm);
