@@ -54,6 +54,23 @@ TEST(test_nv_kernel_mmu_and_sync) {
                           NV_MEM_TARGET_VRAM, 0x80000000ULL, 0, 0, 0, 0, 0) == 0);
   ASSERT(nv_mmu_map_sparse(&vmm, 0x80000000ULL, NV_PAGE_64K) == 0);
   ASSERT(nv_mmu_unmap_range(&vmm, 0x40000000ULL, 2 * NV_PAGE_64K) == 0);
+  /* A 2M leaf over an existing 4K/64K span must free the old SPT/LPT (no
+     page-table leak) and translate the whole span as one 2M page. */
+  ASSERT(nv_mmu_map_range(&vmm, 0x40200000ULL, NV_PAGE_4K, NV_PAGE_4K,
+                          NV_MEM_TARGET_VRAM, 0x80000000ULL, 0, 0, 0, 0, 0) == 0);
+  ASSERT(nv_mmu_map_range(&vmm, 0x40210000ULL, NV_PAGE_64K, NV_PAGE_64K,
+                          NV_MEM_TARGET_VRAM, 0x80010000ULL, 0, 0, 0, 0, 0) == 0);
+  ASSERT(nv_mmu_map_range(&vmm, 0x40200000ULL, NV_PAGE_2M, NV_PAGE_2M,
+                          NV_MEM_TARGET_VRAM, 0x80200000ULL, 0, 0, 0, 0, 0) == 0);
+  {
+    uint64_t lpte = 0, lpa = 0;
+    uint32_t lpg = 0;
+    int lsys = 0;
+    ASSERT(nv_mmu_lookup_pte(&vmm, 0x40213000ULL, &lpte, &lpa, &lpg, &lsys) == 0);
+    ASSERT(lpg == (uint32_t)NV_PAGE_2M);
+    ASSERT(lpa == 0x80213000ULL);
+  }
+  ASSERT(nv_mmu_unmap_range(&vmm, 0x40200000ULL, NV_PAGE_2M) == 0);
   nv_mmu_destroy_vmm(&vmm);
   ASSERT(frame_free_count() == f_before);
 

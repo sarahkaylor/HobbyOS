@@ -528,6 +528,23 @@ void mmu_init_core_with_id(uint32_t cpu) {
     __asm__ volatile("wrmsr" : : "a"(lo), "d"(hi), "c"(0xC0000080));
   }
 
+  /* M6 perf audit: CR0.CD (bit 30) / CR0.NW (bit 29) are set by INIT/RESET
+     and nothing on the boot or AP trampoline path cleared them.  With an
+     assigned (non-coherent-DMA) device the hypervisor may honour a guest
+     CD=1, i.e. run that core's memory uncached.  Clear both on every core,
+     exactly like Linux's trampoline CR0_STATE; log once per core if set. */
+  {
+    uint64_t cr0;
+    __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
+    const uint64_t cdnw = (1ULL << 30) | (1ULL << 29);
+    if (cr0 & cdnw) {
+      __asm__ volatile("mov %0, %%cr0" : : "r"(cr0 & ~cdnw) : "memory");
+      uart_puts("[CPU] cpu=");
+      print_int((int)cpu);
+      uart_puts(" CR0.CD/NW were set -> cleared (caches on)\n");
+    }
+  }
+
   /* P6 (docs/gpu-abi.md §10.4): IA32_PAT entry 4 becomes write-combining on
      every core (identically, before any WC leaf exists).  Entries 0-3 keep
      their power-on WB/WT/UC-/UC, and nothing else sets the 4 KiB PAT bit

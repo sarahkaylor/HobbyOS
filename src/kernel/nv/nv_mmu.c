@@ -388,8 +388,22 @@ int nv_mmu_map_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size,
         continue;
       }
       uint64_t pte = nv_mmu_encode_pte(pa, target, kind, ro, priv);
+      uint64_t old0 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm, pd0_off + 0u);
+      uint64_t old1 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm, pd0_off + 8u);
       vmm->ops.write64(vmm->ops_ctx, pd0_phys, pd0_sm, pd0_off + 0u, pte);
       vmm->ops.write64(vmm->ops_ctx, pd0_phys, pd0_sm, pd0_off + 8u, 0ULL);
+      /* The 2M leaf replaces the whole PDE span: release any LPT/SPT that
+       * previously hung off it (our own tables only, never RM BAR tables). */
+      if (!vmm->is_bar) {
+        if (!(old0 & NV_MMU_PTE_VALID) && (old0 & (3ULL << 1))) {
+          uint64_t t = pde_to_phys(old0);
+          if (t) vmm->ops.free_pt(vmm->ops_ctx, t, pde_is_sysmem(old0));
+        }
+        if (!(old1 & NV_MMU_PTE_VALID) && (old1 & (3ULL << 1))) {
+          uint64_t t = pde_to_phys(old1);
+          if (t) vmm->ops.free_pt(vmm->ops_ctx, t, pde_is_sysmem(old1));
+        }
+      }
       off += NV_PAGE_2M;
       continue;
     }
@@ -513,6 +527,13 @@ int nv_mmu_unmap_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size) {
     uint64_t w0 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm, pd0_off + 0u);
     uint64_t w1 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm, pd0_off + 8u);
 
+    /* Nothing mapped under this PDE: skip straight to the next 2 MiB. */
+    if (w0 == 0 && w1 == 0) {
+      uint64_t step = NV_PAGE_2M - (va & (NV_PAGE_2M - 1ULL));
+      off += (step < rem) ? step : rem;
+      continue;
+    }
+
     /* Case 1: 2 MiB large PTE or 2 MiB sparse PDE */
     if (((w0 & NV_MMU_PTE_VALID) || (w0 == NV_MMU_PTE_VOL)) &&
         (va & (NV_PAGE_2M - 1ULL)) == 0 && rem >= NV_PAGE_2M) {
@@ -522,6 +543,8 @@ int nv_mmu_unmap_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size) {
       continue;
     }
 
+    int has_spt = !(w1 & NV_MMU_PTE_VALID) && (w1 & (3ULL << 1));
+
     /* Case 2: LPT (64 KiB) */
     if (!(w0 & NV_MMU_PTE_VALID) && (w0 & (3ULL << 1))) {
       uint64_t lpt_phys = pde_to_phys(w0);
@@ -529,11 +552,15 @@ int nv_mmu_unmap_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size) {
       uint32_t lpti = (uint32_t)((va >> 16) & 0x1Fu);
       if ((va & (NV_PAGE_64K - 1ULL)) == 0 && rem >= NV_PAGE_64K) {
         vmm->ops.write64(vmm->ops_ctx, lpt_phys, lpt_sm, lpti * 8u, 0ULL);
+        if (!has_spt) {
+          off += NV_PAGE_64K; /* no SPT behind it: whole 64K slot done */
+          continue;
+        }
       }
     }
 
     /* Case 3: SPT (4 KiB) */
-    if (!(w1 & NV_MMU_PTE_VALID) && (w1 & (3ULL << 1))) {
+    if (has_spt) {
       uint64_t spt_phys = pde_to_phys(w1);
       int spt_sm = pde_is_sysmem(w1);
       uint32_t spti = (uint32_t)((va >> 12) & 0x1FFu);
