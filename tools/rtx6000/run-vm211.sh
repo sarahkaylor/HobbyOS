@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # tools/rtx6000/run-vm211.sh — Parameterized HobbyOS VM 211 (nv-hobbyos)
 # staging, /EXT ext2 image prep (AD102 GSP firmware before NFS mounts),
-# NFS export, disk prep, and test runner.
+# NFS export, disk prep (incl. /LIB64, /lib64/ld-linux-x86-64.so.2, M4 probes),
+# and test runner.
 #
 # Never hardcodes 10.0.2.2: NFS_SERVER must match the host IP reachable by
 # VM 211 (e.g., NFS_SERVER=192.168.0.210).
@@ -26,6 +27,8 @@ DISK_IMG="${DISK_IMG:-$ROOT/disk.img}"
 CPDATA_IMG="${CPDATA_IMG:-$OUT/cpdata-vm211.img}"
 CPDATA_SIZE="${CPDATA_SIZE:-2G}"
 WINE_CPUS="${RTX_WINE_CPUS:-8}"
+VKW="${CP_VK_WORK:-$HOME/cp/vk2-build}"
+[ -d "$VKW/sysroot-glibc231" ] || VKW="$HOME/cp/vk-build"
 
 say() { printf '[vm211] %s\n' "$*"; }
 die() { printf '[vm211] ERROR: %s\n' "$*" >&2; exit 2; }
@@ -66,7 +69,7 @@ do_cpdata() {
 do_build_launcher() {
   require_nfs_ip
   mkdir -p "$OUT"
-  make ARCH=intel hobbyos.elf disk.img obj/intel/libc.a
+  make ARCH=intel BROWSER_SKIP=1 TOOLS_SKIP=1 hobbyos.elf disk.img obj/intel/libc.a
   local RESINC
   RESINC="$(clang -print-resource-dir)/include"
   local UCFLAGS=(
@@ -84,7 +87,7 @@ do_build_launcher() {
   ld.lld -T src/user/linker.ld -e _start -o "$OUT/rtxlaunch.elf" "$OUT/rtxlaunch.o" obj/intel/libc.a
   llvm-objcopy -O binary "$OUT/rtxlaunch.elf" "$OUT/RTXLAUNCH.BIN"
 
-  # Inject /RTXLAUNCH.BIN, /NFSSERVER, /RTXMODE, and /XSTART.TXT onto disk copy
+  # Inject /RTXLAUNCH.BIN, /NFSSERVER, /RTXMODE, /XSTART.TXT, and glibc 2.31 ld+libs
   cp -f "$DISK_IMG" "$OUT/disk-vm211.img"
   printf '%s\n' "$NFS_SERVER" > "$OUT/NFSSERVER"
   printf '%s\n' "$MODE" > "$OUT/RTXMODE"
@@ -93,6 +96,26 @@ do_build_launcher() {
   mcopy -o -i "$OUT/disk-vm211.img" "$OUT/NFSSERVER" ::/NFSSERVER
   mcopy -o -i "$OUT/disk-vm211.img" "$OUT/RTXMODE" ::/RTXMODE
   mcopy -o -i "$OUT/disk-vm211.img" "$OUT/XSTART.TXT" ::/XSTART.TXT
+
+  local LDIR="$VKW/sysroot-glibc231/lib/x86_64-linux-gnu"
+  if [ -d "$LDIR" ]; then
+    mmd -i "$OUT/disk-vm211.img" ::/lib64 ::/LIB64 2>/dev/null || true
+    mcopy -o -i "$OUT/disk-vm211.img" "$LDIR/ld-2.31.so" ::/lib64/ld-linux-x86-64.so.2
+    for pair in "libc-2.31.so:libc.so.6" "libm-2.31.so:libm.so.6" \
+                "libpthread-2.31.so:libpthread.so.0" "libdl-2.31.so:libdl.so.2" \
+                "librt-2.31.so:librt.so.1" "libgcc_s.so.1:libgcc_s.so.1"; do
+      local src="${pair%%:*}" dst="${pair##*:}"
+      [ -f "$LDIR/$src" ] && mcopy -o -i "$OUT/disk-vm211.img" "$LDIR/$src" "::/LIB64/$dst"
+    done
+  fi
+  if [ -d "$EXPORT_DIR/CP/VK/bin" ]; then
+    for pair in "vkenum:VKENUM.ELF" "vulkaninfo:VULKANINFO.ELF" \
+                "vkcubex:VKCUBEX.ELF" "gl_probe:GLPROBE.ELF"; do
+      local src="${pair%%:*}" dst="${pair##*:}"
+      [ -f "$EXPORT_DIR/CP/VK/bin/$src" ] && \
+        mcopy -o -i "$OUT/disk-vm211.img" "$EXPORT_DIR/CP/VK/bin/$src" "::/$dst"
+    done
+  fi
   say "staged $OUT/disk-vm211.img with NFS_SERVER=$NFS_SERVER mode=$MODE"
 }
 

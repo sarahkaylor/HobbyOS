@@ -1,24 +1,16 @@
 #!/usr/bin/env bash
 # tools/rtx6000/stage-ext.sh — Stage NVK + Zink + Wine + vkd3d-proton + DXVK +
-# X11 + glibc 2.31 + PE probes + optional ad102 GSP firmware onto an ext2/NFS
-# staging tree for VM 211 (nv-hobbyos) or VM 210 validation.
+# X11 + glibc 2.31 + M4 probes (vkenum, vulkaninfo, vkcubex, gl_probe, PE probes)
+# + optional ad102 GSP firmware onto an ext2/NFS staging tree for VM 211.
 #
 # Never commits firmware or game binaries; copies from host-local caches only.
-#
-# Env:
-#   STAGE_DEST    destination directory (required, e.g. /srv/nfs/rtx6000 or mnt)
-#   NVK_WORK      NVK+Zink build workspace (default ~/cp/nvk-build)
-#   CP_VK_WORK    Vulkan loader + glibc 2.31 workspace (default ~/cp/vk-build)
-#   CP_X11_WORK   X11 stage workspace (default ~/cp/x11-build)
-#   CP_WINE_STAGE Wine 11.0 stage with winex11+winevulkan (default ~/cp/wine-stage/CP/WINE)
-#   CP_P5_PE      DXVK + vkd3d-proton PE DLLs (default ~/cp/vk2-pe)
-#   PE_OUT        Compiled PE probes dir (default obj/cp-p5/pe)
-#   FW_DIR        Host NVIDIA ad102 GSP firmware dir (default /lib/firmware/nvidia/ad102/gsp)
-#   STAGE_EXT_IMG Optional ext2 disk image to populate /EXT via e2tools/debugfs or mount
 set -euo pipefail
 
 DEST="${STAGE_DEST:-${1:-}}"
 [ -n "$DEST" ] || { echo "Usage: STAGE_DEST=/path/to/stage $0" >&2; exit 2; }
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 NVK_WORK="${NVK_WORK:-$HOME/cp/nvk-build}"
 VKW="${CP_VK_WORK:-$HOME/cp/vk2-build}"
@@ -44,6 +36,8 @@ NVK_STAGE="$NVK_WORK/stage/CP/VK"
 LOADER_STAGE="$VKW/stage-x11/CP/VK"
 X11_STAGE="$X11W/stage/CP/X11"
 [ -d "$X11_STAGE/lib" ] || X11_STAGE="$X11W/destdir/CP/X11"
+X11_INC="$X11W/destdir/CP/X11/include"
+[ -d "$X11_INC" ] || X11_INC="$X11_STAGE/include"
 
 [ -f "$NVK_STAGE/lib/libvulkan_nouveau.so" ] || die "missing NVK build ($NVK_STAGE); run tools/mesa/nvk/build.sh"
 [ -f "$NVK_STAGE/lib/libGL.so.1" ] || die "missing Zink libGL.so.1 ($NVK_STAGE)"
@@ -57,7 +51,7 @@ mkdir -p "$DEST/CP/VK/lib/dri" "$DEST/CP/VK/share/vulkan/icd.d" \
 if [ -d "$LOADER_STAGE/lib" ]; then
   rsync -aL --delete --exclude='libvulkan_lvp*' "$LOADER_STAGE/" "$DEST/CP/VK/"
 fi
-mkdir -p "$DEST/CP/VK/lib/dri" "$DEST/CP/VK/share/vulkan/icd.d"
+mkdir -p "$DEST/CP/VK/bin" "$DEST/CP/VK/lib/dri" "$DEST/CP/VK/share/vulkan/icd.d"
 
 # 2. Overlay our cross-built NVK + Zink libraries + ICD JSON
 cp -Lf "$NVK_STAGE/lib/libvulkan_nouveau.so" "$DEST/CP/VK/lib/"
@@ -68,17 +62,83 @@ cp -Lf "$NVK_STAGE"/lib/dri/*.so "$DEST/CP/VK/lib/dri/"
 cp -f "$NVK_STAGE/share/vulkan/icd.d/nouveau_icd.x86_64.json" "$DEST/CP/VK/share/vulkan/icd.d/"
 rm -f "$DEST/CP/VK/share/vulkan/icd.d/lvp_icd"* 2>/dev/null || true
 
+# 2b. Build & stage glibc 2.31 M4 probes (gl_probe + vulkaninfo) if missing
+SYS="$VKW/sysroot-glibc231"
+LCXX="$VKW/libcxx"
+PROBE_DIR="$NVK_WORK/probes"
+mkdir -p "$PROBE_DIR"
+
+if [ -f "$ROOT/src/user/gl_probe.c" ] && [ -f "$SYS/lib/x86_64-linux-gnu/libc-2.31.so" ] && [ -d "$X11_INC" ]; then
+  DLIB="$SYS/usr/lib/x86_64-linux-gnu"
+  LDIR="$SYS/lib/x86_64-linux-gnu"
+  clang --target=x86_64-linux-gnu -fuse-ld=lld \
+    -isystem "$SYS/usr/include" -isystem "$SYS/usr/include/x86_64-linux-gnu" \
+    -isystem "$NVK_STAGE/include" -isystem "$X11_INC" \
+    -O2 -std=gnu11 -fPIE -pie -nostdlib -nostartfiles \
+    -o "$PROBE_DIR/gl_probe" "$ROOT/src/user/gl_probe.c" \
+    "$DLIB/Scrt1.o" "$DLIB/crti.o" "$X11_STAGE/lib/libX11.so.6" \
+    -Wl,--no-as-needed "$LDIR/libdl-2.31.so" "$LDIR/libm-2.31.so" "$LDIR/libpthread-2.31.so" \
+    -Wl,--as-needed "$DLIB/libc_nonshared.a" "$LDIR/libc-2.31.so" "$DLIB/crtn.o" \
+    -Wl,--allow-shlib-undefined -Wl,--dynamic-linker=/lib64/ld-linux-x86-64.so.2 \
+    -Wl,--disable-new-dtags -Wl,-rpath,/CP/X11/lib:/CP/VK/lib \
+    -Wl,-rpath-link,"$LDIR" -Wl,--build-id=none
+  cp -f "$PROBE_DIR/gl_probe" "$DEST/CP/VK/bin/gl_probe"
+  say "built & staged glibc 2.31 gl_probe"
+fi
+
+VT_TAR="$VKW/dl/Vulkan-Tools-1.4.363.0.tar.gz"
+VT_SRC="$NVK_WORK/src/Vulkan-Tools-vulkan-sdk-1.4.363.0"
+if [ ! -x "$PROBE_DIR/vulkaninfo" ] && [ -d "$LCXX/lib" ] && command -v cmake >/dev/null 2>&1; then
+  if [ ! -f "$VT_TAR" ] && command -v curl >/dev/null 2>&1; then
+    curl -fsSL https://github.com/KhronosGroup/Vulkan-Tools/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz -o "$VT_TAR" || true
+  fi
+  if [ -f "$VT_TAR" ] && [ ! -d "$VT_SRC" ]; then
+    mkdir -p "$(dirname "$VT_SRC")"
+    tar -xf "$VT_TAR" -C "$(dirname "$VT_SRC")"
+  fi
+  if [ -d "$VT_SRC" ] && [ -d "$VKW/vulkan-headers/share/cmake/VulkanHeaders" ]; then
+    rm -rf "$NVK_WORK/build-vtools"
+    PKG_CONFIG_LIBDIR="$X11W/pc" PKG_CONFIG_PATH= \
+    cmake -B "$NVK_WORK/build-vtools" -S "$VT_SRC" -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+      -DCMAKE_SYSROOT="$SYS" \
+      -DCMAKE_C_FLAGS="-O2" \
+      -DCMAKE_CXX_FLAGS="-O2 -stdlib=libc++ -nostdinc++ -isystem $LCXX/include/c++/v1 -I$X11_INC" \
+      -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld -stdlib=libc++ -L$LCXX/lib -static-libgcc -Wl,--as-needed -Wl,--exclude-libs,libc++.a:libc++abi.a:libunwind.a -Wl,--disable-new-dtags -Wl,-rpath,/CP/X11/lib:/CP/VK/lib -L$X11_STAGE/lib -Wl,-rpath-link,$X11_STAGE/lib" \
+      -DCMAKE_PREFIX_PATH="$X11_STAGE;$VKW/vulkan-headers" \
+      -DCMAKE_IGNORE_PREFIX_PATH="/usr/lib/x86_64-linux-gnu;/lib/x86_64-linux-gnu" \
+      -DVulkanHeaders_DIR="$VKW/vulkan-headers/share/cmake/VulkanHeaders" \
+      -DXCB_LIBRARIES="$X11_STAGE/lib/libxcb.so.1" -DXCB_INCLUDE_DIRS="$X11_INC" \
+      -DX11_X11_LIB="$X11_STAGE/lib/libX11.so.6" -DX11_X11_INCLUDE_PATH="$X11_INC" \
+      -DBUILD_CUBE=OFF -DBUILD_ICD=OFF -DBUILD_VULKANINFO=ON \
+      -DBUILD_WSI_XCB_SUPPORT=ON -DBUILD_WSI_XLIB_SUPPORT=ON \
+      -DBUILD_WSI_WAYLAND_SUPPORT=OFF -DBUILD_WSI_DIRECTFB_SUPPORT=OFF
+    ninja -C "$NVK_WORK/build-vtools" vulkaninfo
+    cp -f "$NVK_WORK/build-vtools/vulkaninfo/vulkaninfo" "$PROBE_DIR/vulkaninfo"
+    llvm-strip --strip-debug "$PROBE_DIR/vulkaninfo" 2>/dev/null || true
+  fi
+fi
+if [ -x "$PROBE_DIR/vulkaninfo" ]; then
+  cp -f "$PROBE_DIR/vulkaninfo" "$DEST/CP/VK/bin/vulkaninfo"
+  say "staged glibc 2.31 vulkaninfo"
+fi
+
 # 3. X11 client libraries (dereferenced)
 rsync -aL --delete "$X11_STAGE/" "$DEST/CP/X11/"
 
-# 4. Wine + DXVK + vkd3d-proton + PE probes (optional if staging minimal VK/GL)
+# 4. Wine + DXVK + vkd3d-proton + PE probes
 if [ -d "$WINE/bin" ]; then
   mkdir -p "$DEST/CP/WINE"
   rsync -aL --delete "$WINE/" "$DEST/CP/WINE/"
 fi
 if [ -d "$PE" ]; then
   for d in dxvk/d3d11.dll dxvk/dxgi.dll dxvk/d3d10core.dll vkd3d/d3d12.dll vkd3d/d3d12core.dll; do
-    [ -f "$PE/$d" ] && cp -Lf "$PE/$d" "$DEST/CP/P5/$d"
+    if [ -f "$PE/$d" ]; then
+      cp -Lf "$PE/$d" "$DEST/CP/P5/$d"
+      # Also place DLLs directly beside PE probe EXEs for Wine native DLL search
+      cp -Lf "$PE/$d" "$DEST/CP/P5/$(basename "$d")"
+    fi
   done
 fi
 if [ -d "$PE_OUT" ]; then
