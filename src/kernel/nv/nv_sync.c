@@ -58,6 +58,7 @@ static void sync_zero(void *dst, uint64_t n) {
 static struct nv_gart_bo g_sem_bo;
 static volatile uint64_t *g_sem_virt = 0;
 static uint64_t g_sem_bitmap[SEM_BITMAP_WORDS];
+static uint32_t g_sem_refs[NV_SYNC_SEM_SLOTS];
 static spinlock_t g_sem_lock;
 static uint32_t g_sync_initialized = 0;
 static int g_sync_poll_key = 0;
@@ -214,6 +215,7 @@ int nv_sync_init(void) {
     return 0;
 
   sync_zero(g_sem_bitmap, sizeof(g_sem_bitmap));
+  sync_zero(g_sem_refs, sizeof(g_sem_refs));
 #ifdef NV_HOST_TEST
   sync_zero(host_sem_pool, sizeof(host_sem_pool));
   g_sem_virt = host_sem_pool;
@@ -261,6 +263,7 @@ int nv_sync_alloc_sem_slot(uint64_t *gpu_va_out, uint32_t *slot_out) {
       uint32_t bit = (uint32_t)__builtin_ctzll(free_mask);
       uint32_t slot = w * 64u + bit;
       g_sem_bitmap[w] |= (1ULL << bit);
+      g_sem_refs[slot] = 1U;
       spinlock_release_irqrestore(&g_sem_lock, fl);
       __atomic_store_n(&g_sem_virt[slot], 0ULL, __ATOMIC_RELEASE);
       if (gpu_va_out) *gpu_va_out = NV_SYNC_SEM_GPU_VA + (uint64_t)slot * 8ULL;
@@ -269,14 +272,39 @@ int nv_sync_alloc_sem_slot(uint64_t *gpu_va_out, uint32_t *slot_out) {
     }
   }
   spinlock_release_irqrestore(&g_sem_lock, fl);
+#ifndef NV_HOST_TEST
+  {
+    static uint32_t sem_oom_logged = 0;
+    if (sem_oom_logged++ < 8u)
+      uart_puts("[NV SYNC] sem_slot pool exhausted (-ENOSPC)\n");
+  }
+#endif
   return -ENOSPC;
+}
+
+static void sem_slot_ref(uint32_t slot) {
+  if (slot == 0 || slot >= NV_SYNC_SEM_SLOTS)
+    return;
+  uint64_t fl = spinlock_acquire_irqsave(&g_sem_lock);
+  if (g_sem_refs[slot] > 0) {
+    g_sem_refs[slot]++;
+  } else {
+    g_sem_bitmap[slot / 64u] |= (1ULL << (slot % 64u));
+    g_sem_refs[slot] = 1U;
+  }
+  spinlock_release_irqrestore(&g_sem_lock, fl);
 }
 
 void nv_sync_free_sem_slot(uint32_t slot) {
   if (slot == 0 || slot >= NV_SYNC_SEM_SLOTS)
     return;
   uint64_t fl = spinlock_acquire_irqsave(&g_sem_lock);
-  g_sem_bitmap[slot / 64u] &= ~(1ULL << (slot % 64u));
+  if (g_sem_refs[slot] > 1U) {
+    g_sem_refs[slot]--;
+  } else {
+    g_sem_refs[slot] = 0U;
+    g_sem_bitmap[slot / 64u] &= ~(1ULL << (slot % 64u));
+  }
   spinlock_release_irqrestore(&g_sem_lock, fl);
 }
 
@@ -377,6 +405,13 @@ static int32_t fence_alloc_locked(int is_hw, uint32_t slot, uint64_t target,
       return i;
     }
   }
+#ifndef NV_HOST_TEST
+  {
+    static uint32_t fence_oom_logged = 0;
+    if (fence_oom_logged++ < 8u)
+      uart_puts("[NV SYNC] fence pool exhausted\n");
+  }
+#endif
   return -1;
 }
 
@@ -421,6 +456,13 @@ static int32_t tl_node_alloc_locked(uint64_t point, int32_t fidx) {
       return i;
     }
   }
+#ifndef NV_HOST_TEST
+  {
+    static uint32_t tl_oom_logged = 0;
+    if (tl_oom_logged++ < 8u)
+      uart_puts("[NV SYNC] tl_node pool exhausted\n");
+  }
+#endif
   return -1;
 }
 
@@ -554,11 +596,14 @@ int nv_sync_attach_fence(struct nv_syncobj_table *t, uint32_t handle,
     spinlock_release_irqrestore(&g_obj_lock, fl);
     return -ENOENT;
   }
-  int32_t fidx = fence_alloc_locked(1, sem_slot, sem_target, 0, 0);
+  int owns_slot = (sem_slot > 0 && sem_slot < NV_SYNC_SEM_SLOTS) ? 1 : 0;
+  int32_t fidx = fence_alloc_locked(1, sem_slot, sem_target, 0, owns_slot);
   if (fidx < 0) {
     spinlock_release_irqrestore(&g_obj_lock, fl);
     return -ENOMEM;
   }
+  if (owns_slot)
+    sem_slot_ref(sem_slot);
   int rc = tl_insert_locked(so, point, fidx);
   fence_put_locked(fidx); /* ownership transferred to so/tl_node */
   spinlock_release_irqrestore(&g_obj_lock, fl);
@@ -637,6 +682,12 @@ int nv_sync_ioctl_create(struct nv_syncobj_table *t, uint32_t flags,
   }
   if (free_h < 0) {
     spinlock_release_irqrestore(&g_obj_lock, fl);
+#ifndef NV_HOST_TEST
+    {
+      static uint32_t so_h_oom = 0;
+      if (so_h_oom++ < 8u) uart_puts("[NV SYNC] per-client syncobj table full (-ENOSPC)\n");
+    }
+#endif
     return -ENOSPC;
   }
   uint32_t idx = 0;
@@ -645,6 +696,12 @@ int nv_sync_ioctl_create(struct nv_syncobj_table *t, uint32_t flags,
   }
   if (!idx) {
     spinlock_release_irqrestore(&g_obj_lock, fl);
+#ifndef NV_HOST_TEST
+    {
+      static uint32_t so_g_oom = 0;
+      if (so_g_oom++ < 8u) uart_puts("[NV SYNC] global syncobj pool full (-ENOMEM)\n");
+    }
+#endif
     return -ENOMEM;
   }
   sync_zero(&g_syncobjs[idx], sizeof(g_syncobjs[idx]));
@@ -1036,6 +1093,18 @@ int nv_sync_ioctl_wait(struct process *p, struct nv_syncobj_table *t,
 
   now_ns = now_us * 1000ULL;
   if ((uint64_t)timeout_nsec <= now_ns) {
+    if (elapsed_us >= 1000ULL) {
+      static uint32_t to_log_cnt = 0;
+      if (to_log_cnt++ < 16u) {
+        uart_puts("[NV SYNC] wait TIMEOUT pid="); print_int(pid);
+        uart_puts(" elapsed_us="); print_int((int)elapsed_us);
+        uart_puts(" msi_cnt="); print_int((int)nv_sync_irq_count());
+        uart_puts("\n");
+        fl = spinlock_acquire_irqsave(&g_obj_lock);
+        sync_log_pending_locked(t, handles, points, count, is_timeline);
+        spinlock_release_irqrestore(&g_obj_lock, fl);
+      }
+    }
     wait_state_clear(pid);
     return -ETIME;
   }
