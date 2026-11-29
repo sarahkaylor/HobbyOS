@@ -853,10 +853,13 @@ int nv_chan_selftest_ce(void) {
   }
 
   uint32_t ce_cls = hw->ce_class ? hw->ce_class : AMPERE_DMA_COPY_B;
+  uint32_t actual_ce_cls = ce_cls;
   uint32_t hCe = alloc_rm_handle();
   rc = nv_chan_alloc_engine_obj(ch, hCe, ce_cls);
-  if (rc != 0 && ce_cls != HOPPER_DMA_COPY_A)
-    rc = nv_chan_alloc_engine_obj(ch, hCe, HOPPER_DMA_COPY_A);
+  if (rc != 0 && ce_cls != HOPPER_DMA_COPY_A) {
+    actual_ce_cls = HOPPER_DMA_COPY_A;
+    rc = nv_chan_alloc_engine_obj(ch, hCe, actual_ce_cls);
+  }
   if (rc != 0) {
     uart_puts("[NV M3] selftest alloc_engine_obj failed rc=");
     print_int(rc);
@@ -877,16 +880,18 @@ int nv_chan_selftest_ce(void) {
   uart_puts(" tok=0x");
   uart_print_hex(ch->doorbell_token);
   uart_puts(" ce=0x");
-  uart_print_hex(ce_cls);
+  uart_print_hex(actual_ce_cls);
   uart_puts("\n");
 
   uint32_t *pb = (uint32_t *)phys_to_virt(pb_bo.contig_phys);
   uint32_t nw = 0;
-  /* Subchannel 4 SET_OBJECT (mthd 0x0000) binds the allocated RM handle. */
+  /* Subchannel 4 SET_OBJECT (mthd 0x0000) NVCLASS expects 16-bit class ID. */
   pb[nw++] = push_hdr_inc(NV_SUBCH_CE, 0x0000U, 1);
-  pb[nw++] = hCe;
+  pb[nw++] = actual_ce_cls;
   nw += ce_emit_copy(&pb[nw], SRC_VA, VRM_VA, 4096U);
   nw += ce_emit_copy(&pb[nw], VRM_VA, DST_VA, 4096U);
+
+  nv_mmu_flush_tlb(&vmm);
 
   uint64_t msi_before = nv_sync_irq_count();
   uint64_t t0_ns = nv_ptimer_read();
@@ -897,7 +902,30 @@ int nv_chan_selftest_ce(void) {
   rc = nv_sync_wait_sem_slot(sem_slot, 0x123456789ABCDEF0ULL, 2000000ULL);
   uint64_t t1_ns = nv_ptimer_read();
   if (rc != 0) {
+    struct chan_slot *cs = (struct chan_slot *)ch;
+    volatile uint32_t *u = (volatile uint32_t *)cs->userd_va;
+    uint32_t bar2_get = u ? u[NV_USERD_GP_GET >> 2] : 0xDEAD0000U;
+    uint32_t bar2_put = u ? u[NV_USERD_GP_PUT >> 2] : 0xDEAD0000U;
+    uint32_t pram_get = 0xDEAD0001U, pram_put = 0xDEAD0001U;
+    if (!cs->userd_sys_bo.contig_phys) {
+      nv_pramin_read(ch->userd_phys + NV_USERD_GP_GET, &pram_get, 4);
+      nv_pramin_read(ch->userd_phys + NV_USERD_GP_PUT, &pram_put, 4);
+    }
     uart_puts("[NV M3] selftest TIMEOUT waiting on CE semaphore!\n");
+    uart_puts("[NV M3] DIAG userd_sys="); print_int(cs->userd_sys_bo.contig_phys != 0);
+    uart_puts(" gp_put_sw="); print_int((int)ch->gpfifo_put);
+    uart_puts(" bar2_get=0x"); uart_print_hex(bar2_get);
+    uart_puts(" bar2_put=0x"); uart_print_hex(bar2_put);
+    uart_puts(" pram_get=0x"); uart_print_hex(pram_get);
+    uart_puts(" pram_put=0x"); uart_print_hex(pram_put);
+    uart_puts(" sem=0x"); uart_print_hex(nv_sync_read_sem(sem_slot));
+    uart_puts(" irq_cnt="); print_int((int)nv_sync_irq_count());
+    uart_puts("\n[NV M3] MMU fault status=0x"); uart_print_hex(nv_rd32(0xB83094U));
+    uart_puts(" lo=0x"); uart_print_hex(nv_rd32(0xB83080U));
+    uart_puts(" hi=0x"); uart_print_hex(nv_rd32(0xB83084U));
+    uart_puts(" info=0x"); uart_print_hex(nv_rd32(0xB83090U));
+    uart_puts("\n");
+    nv_gsp_dump_logs();
     goto out_sem;
   }
   uint64_t msi_after = nv_sync_irq_count();

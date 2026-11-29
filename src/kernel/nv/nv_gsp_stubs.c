@@ -118,4 +118,7 @@ __attribute__((weak)) void nv_msi_register_sync_cb(nv_msi_sync_cb_t cb) {
 __attribute__((weak)) void nv_msi_irq_handler(void) {
 }
 
+__attribute__((weak)) void nv_gsp_dump_logs(void) {
+}
+
 #endif /* __x86_64__ */

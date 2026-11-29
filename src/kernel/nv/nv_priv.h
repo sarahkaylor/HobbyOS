@@ -139,6 +139,7 @@ int nv_gsp_rm_free(uint32_t hClient, uint32_t hParent, uint32_t hObject);
 /* Update BAR1 or BAR2 PDE root entry value via GSP RPC (`entry_val` is the
  * formatted 64-bit PDE entry, e.g. `(pd2_phys >> 4) | 0x2`). */
 int nv_gsp_update_bar_pde(uint32_t bar_idx, uint64_t entry_val, int page_shift);
+void nv_gsp_dump_logs(void);
 
 /* Clock / P-state control (boosts out of P8 idle to active clocks). */
 int nv_perf_boost(int enable);
@@ -156,6 +157,7 @@ static inline uint32_t nv_rd32(uint32_t reg) { (void)reg; return 0xFFFFFFFFU; }
 static inline void nv_wr32(uint32_t reg, uint32_t val) { (void)reg; (void)val; }
 static inline uint64_t nv_rd64(uint32_t reg) { (void)reg; return 0xFFFFFFFFFFFFFFFFULL; }
 static inline void nv_wr64(uint32_t reg, uint64_t val) { (void)reg; (void)val; }
+static inline void nv_gsp_dump_logs(void) {}
 
 #endif /* __x86_64__ */
 
