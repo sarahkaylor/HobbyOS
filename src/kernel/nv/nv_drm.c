@@ -665,7 +665,7 @@ static int handle_channel_alloc(struct process *p, struct nv_drm_client *c,
   /* Pick GR engine unless CE explicitly requested. */
   uint32_t eng_hint = 1; /* NV2080_ENGINE_TYPE_GRAPHICS */
   if (req.tt_ctxdma_handle == NV_NOUVEAU_FIFO_ENGINE_CE)
-    eng_hint = 0x15; /* NV2080_ENGINE_TYPE_COPY0 */
+    eng_hint = 0x09U; /* NV2080_ENGINE_TYPE_COPY0 */
 
   struct nv_channel *ch = 0;
   int rc = nv_chan_create(&c->vmm, eng_hint, &ch);

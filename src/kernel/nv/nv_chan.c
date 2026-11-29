@@ -16,13 +16,13 @@ extern void uart_puts(const char *s);
 extern void uart_print_hex(uint64_t v);
 extern void print_int(int v);
 
-/* ---- OpenRM 535.113.01 Parameter Structures & Class IDs ----------------- */
+/* ---- OpenRM 535.113.01 / 570.144 Parameter Structures & Class IDs ------- */
 
+#define NV01_ROOT                               0x00000000U
 #define NV01_ROOT_CLIENT                        0x00000041U
 #define NV01_DEVICE_0                           0x00000080U
 #define NV20_SUBDEVICE_0                        0x00002080U
 #define FERMI_VASPACE_A                         0x000090F1U
-#define KEPLER_CHANNEL_GROUP_A                  0x0000A06CU
 
 #define AMPERE_CHANNEL_GPFIFO_A                 0x0000C56FU
 #define HOPPER_CHANNEL_GPFIFO_A                 0x0000C86FU
@@ -40,7 +40,8 @@ extern void print_int(int v);
 #define NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN 0xC36F0108U
 
 #define NV2080_ENGINE_TYPE_GRAPHICS             0x00000001U
-#define NV2080_ENGINE_TYPE_COPY0                0x00000015U
+#define NV2080_ENGINE_TYPE_COPY0                0x00000009U
+#define NV2080_ENGINE_TYPE_COPY9                0x00000012U
 
 #define NV_USERMODE_NOTIFY_CHANNEL_PENDING      0x00BB0090U /* 0xB80000 + 0x30000 + 0x90 */
 
@@ -71,11 +72,18 @@ extern void print_int(int v);
 #define NVA0B5_LINE_LENGTH_IN                   0x0418U
 #define NVA0B5_LINE_COUNT                       0x041CU
 
+/* OpenRM NV_PROC_NAME_MAX_LENGTH = 100. 535.113.01 = 108B; 570.144 adds
+ * NV_DECLARE_ALIGNED(NvP64 pOsPidInfo, 8) = 120B (4B pad before u64). */
 typedef struct {
   uint32_t hClient;
   uint32_t processID;
-  char     processName[64];
+  char     processName[100];
+  uint32_t _pad0;
+  uint64_t pOsPidInfo;
 } rm_nv0000_alloc_params_t;
+
+_Static_assert(sizeof(rm_nv0000_alloc_params_t) == 120,
+               "NV0000_ALLOC_PARAMETERS 570.144 size mismatch");
 
 typedef struct {
   uint32_t deviceId;
@@ -118,14 +126,28 @@ typedef struct {
   uint32_t subDeviceId;
 } rm_unset_page_dir_params_t;
 
+#define NV2080_FIFO_DEV_INFO_MAX_ENTRIES 32
+#define NV2080_ENGINE_INFO_RM_ENGINE_TYPE 2
+#define NV2080_ENGINE_INFO_RUNLIST        3
+
 typedef struct {
-  uint32_t hObjectError;
-  uint32_t hObjectBuffer;
-  uint32_t gpFifoOffset_unused;
-  uint32_t engineType;
-  uint32_t flags;
-  uint32_t hVASpace;
-} rm_tsg_alloc_params_t;
+  uint32_t engineData[16];
+  uint32_t pbdmaIds[2];
+  uint32_t pbdmaFaultIds[2];
+  uint32_t numPbdmas;
+  char     engineName[16];
+} rm_fifo_dev_entry_t;
+
+typedef struct {
+  uint32_t            baseIndex;
+  uint32_t            numEntries;
+  uint8_t             bMore;
+  uint8_t             _pad[3];
+  rm_fifo_dev_entry_t entries[NV2080_FIFO_DEV_INFO_MAX_ENTRIES];
+} rm_fifo_dev_info_table_params_t;
+
+_Static_assert(sizeof(rm_fifo_dev_info_table_params_t) == 3212,
+               "NV2080_CTRL_FIFO_GET_DEVICE_INFO_TABLE_PARAMS size mismatch");
 
 typedef struct {
   uint64_t base;
@@ -202,9 +224,11 @@ struct chan_slot {
 
 static struct chan_slot g_chans[NV_CHAN_MAX];
 static spinlock_t g_chan_lock;
-static uint32_t g_next_rm_handle = 0xC1000100U;
+static uint32_t g_next_rm_handle = 0xC1D00100U;
 static uint32_t g_ce_mthdbuf_size = 0x10000U; /* 64 KiB fallback */
+static uint32_t g_default_ce_engine = NV2080_ENGINE_TYPE_COPY0;
 static int g_chan_subsys_init = 0;
+static rm_fifo_dev_info_table_params_t g_fifo_dev_info;
 
 static void chan_zero(void *dst, uint64_t len) {
   uint8_t *b = (uint8_t *)dst;
@@ -236,6 +260,36 @@ int nv_chan_init_subsystem(void) {
                        &p, sizeof(p)) == 0 && p.size >= 0x1000U) {
       g_ce_mthdbuf_size = (p.size + 0xFFFU) & ~0xFFFU;
     }
+
+    chan_zero(&g_fifo_dev_info, sizeof(g_fifo_dev_info));
+    if (nv_gsp_rm_ctrl(hw->internal_client, hw->internal_subdevice,
+                       NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE,
+                       &g_fifo_dev_info, sizeof(g_fifo_dev_info)) == 0 &&
+        g_fifo_dev_info.numEntries > 0) {
+      uint32_t gr_runlist = 0xFFFFFFFFU;
+      uint32_t n = g_fifo_dev_info.numEntries;
+      if (n > NV2080_FIFO_DEV_INFO_MAX_ENTRIES)
+        n = NV2080_FIFO_DEV_INFO_MAX_ENTRIES;
+      for (uint32_t i = 0; i < n; i++) {
+        uint32_t rmid = g_fifo_dev_info.entries[i].engineData[NV2080_ENGINE_INFO_RM_ENGINE_TYPE];
+        if (rmid == NV2080_ENGINE_TYPE_GRAPHICS) {
+          gr_runlist = g_fifo_dev_info.entries[i].engineData[NV2080_ENGINE_INFO_RUNLIST];
+          break;
+        }
+      }
+      uint32_t first_ce = 0;
+      uint32_t async_ce = 0;
+      for (uint32_t i = 0; i < n; i++) {
+        uint32_t rmid = g_fifo_dev_info.entries[i].engineData[NV2080_ENGINE_INFO_RM_ENGINE_TYPE];
+        uint32_t rl = g_fifo_dev_info.entries[i].engineData[NV2080_ENGINE_INFO_RUNLIST];
+        if (rmid >= NV2080_ENGINE_TYPE_COPY0 && rmid <= NV2080_ENGINE_TYPE_COPY9) {
+          if (!first_ce) first_ce = rmid;
+          if (!async_ce && rl != gr_runlist) async_ce = rmid;
+        }
+      }
+      if (async_ce) g_default_ce_engine = async_ce;
+      else if (first_ce) g_default_ce_engine = first_ce;
+    }
   }
   __atomic_store_n(&g_chan_subsys_init, 1, __ATOMIC_RELEASE);
   return 0;
@@ -253,7 +307,11 @@ static int ensure_vmm_rm_vaspace(struct nv_vmm *vmm) {
   rm_nv0000_alloc_params_t cpar;
   chan_zero(&cpar, sizeof(cpar));
   cpar.hClient = hClient;
-  int rc = nv_gsp_rm_alloc(0, 0, hClient, NV01_ROOT_CLIENT, &cpar, sizeof(cpar));
+  cpar.processID = 0xFFFFFFFFU; /* ~0U per OpenRM r535/r570 client_ctor */
+  uint32_t cpar_sz = (hw->fw_ver[0] == '5' && hw->fw_ver[1] == '7')
+                         ? (uint32_t)sizeof(cpar)
+                         : 108U;
+  int rc = nv_gsp_rm_alloc(hClient, hClient, hClient, NV01_ROOT, &cpar, cpar_sz);
   if (rc != 0) return rc;
 
   uint32_t hDevice = alloc_rm_handle();
@@ -355,6 +413,8 @@ int nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint,
 
   /* Pick NV2080 engine type (Copy Engine vs Graphics). */
   uint32_t eng_type = engine_hint ? engine_hint : NV2080_ENGINE_TYPE_GRAPHICS;
+  if (eng_type == NV2080_ENGINE_TYPE_COPY0)
+    eng_type = g_default_ce_engine;
   ch->engine_type = eng_type;
 
   /* Allocate coherent sysmem ring BO: GPFIFO (8K) + kpush (16K) = 24K. */
@@ -405,19 +465,11 @@ int nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint,
     cs->userd_va = (volatile void *)phys_to_virt(ch->userd_phys);
   }
 
-  /* Allocate KEPLER_CHANNEL_GROUP_A (TSG) under device. */
-  ch->rm_tsg = alloc_rm_handle();
-  rm_tsg_alloc_params_t tpar;
-  chan_zero(&tpar, sizeof(tpar));
-  tpar.engineType = eng_type;
-  tpar.hVASpace = ch->rm_vaspace;
-  rc = nv_gsp_rm_alloc(ch->rm_client, ch->rm_device, ch->rm_tsg,
-                       KEPLER_CHANNEL_GROUP_A, &tpar, sizeof(tpar));
-  if (rc != 0) goto fail;
-
-  /* Allocate GPFIFO channel object under TSG (or device). */
+  /* In OpenRM r535/r570, the GPFIFO channel allocates directly under hDevice
+   * (no KEPLER_CHANNEL_GROUP_A / TSG wrapper). */
+  ch->rm_tsg = 0;
   ch->rm_chan = alloc_rm_handle();
-  uint32_t gp_cls = hw->gpfifo_class ? hw->gpfifo_class : HOPPER_CHANNEL_GPFIFO_A;
+  uint32_t gp_cls = hw->gpfifo_class ? hw->gpfifo_class : AMPERE_CHANNEL_GPFIFO_A;
   rm_chan_alloc_params_t chpar;
   chan_zero(&chpar, sizeof(chpar));
   chpar.gpFifoOffset = ch->gpfifo_gpu_va;
@@ -427,7 +479,6 @@ int nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint,
   chpar.flags = (1U << 21);
   chpar.hVASpace = ch->rm_vaspace;
   chpar.engineType = eng_type;
-  chpar.cid = ch->hw_chid;
 
   chpar.instanceMem.base = ch->inst_phys;
   chpar.instanceMem.size = ch->inst_size;
@@ -455,11 +506,15 @@ int nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint,
   uint32_t chpar_sz = (hw->fw_ver[0] == '5' && hw->fw_ver[1] == '7')
                           ? (uint32_t)sizeof(chpar)
                           : (uint32_t)(sizeof(chpar) - sizeof(uint32_t));
-  rc = nv_gsp_rm_alloc(ch->rm_client, ch->rm_tsg, ch->rm_chan, gp_cls,
+  rc = nv_gsp_rm_alloc(ch->rm_client, ch->rm_device, ch->rm_chan, gp_cls,
                        &chpar, chpar_sz);
   if (rc != 0 && gp_cls != AMPERE_CHANNEL_GPFIFO_A) {
-    rc = nv_gsp_rm_alloc(ch->rm_client, ch->rm_tsg, ch->rm_chan,
+    rc = nv_gsp_rm_alloc(ch->rm_client, ch->rm_device, ch->rm_chan,
                          AMPERE_CHANNEL_GPFIFO_A, &chpar, chpar_sz);
+  }
+  if (rc != 0 && gp_cls != HOPPER_CHANNEL_GPFIFO_A) {
+    rc = nv_gsp_rm_alloc(ch->rm_client, ch->rm_device, ch->rm_chan,
+                         HOPPER_CHANNEL_GPFIFO_A, &chpar, chpar_sz);
   }
   if (rc != 0) goto fail;
 
@@ -503,8 +558,7 @@ void nv_chan_destroy(struct nv_channel *ch) {
   if (ch->rm_obj_ce) nv_gsp_rm_free(ch->rm_client, ch->rm_chan, ch->rm_obj_ce);
   if (ch->rm_obj_gr) nv_gsp_rm_free(ch->rm_client, ch->rm_chan, ch->rm_obj_gr);
   if (ch->rm_obj_comp) nv_gsp_rm_free(ch->rm_client, ch->rm_chan, ch->rm_obj_comp);
-  if (ch->rm_chan) nv_gsp_rm_free(ch->rm_client, ch->rm_tsg, ch->rm_chan);
-  if (ch->rm_tsg) nv_gsp_rm_free(ch->rm_client, ch->rm_device, ch->rm_tsg);
+  if (ch->rm_chan) nv_gsp_rm_free(ch->rm_client, ch->rm_device, ch->rm_chan);
 
   if (ch->vmm && ch->gpfifo_gpu_va)
     nv_mmu_unmap_range(ch->vmm, ch->gpfifo_gpu_va,
@@ -747,17 +801,40 @@ int nv_chan_selftest_ce(void) {
   }
 
   rc = nv_chan_create(&vmm, NV2080_ENGINE_TYPE_COPY0, &ch);
-  if (rc != 0) goto out_vram;
+  if (rc != 0) {
+    uart_puts("[NV M3] selftest nv_chan_create failed rc=");
+    print_int(rc);
+    uart_puts("\n");
+    goto out_vram;
+  }
 
   uint32_t ce_cls = hw->ce_class ? hw->ce_class : AMPERE_DMA_COPY_B;
   uint32_t hCe = alloc_rm_handle();
   rc = nv_chan_alloc_engine_obj(ch, hCe, ce_cls);
   if (rc != 0 && ce_cls != HOPPER_DMA_COPY_A)
     rc = nv_chan_alloc_engine_obj(ch, hCe, HOPPER_DMA_COPY_A);
-  if (rc != 0) goto out_ch;
+  if (rc != 0) {
+    uart_puts("[NV M3] selftest alloc_engine_obj failed rc=");
+    print_int(rc);
+    uart_puts("\n");
+    goto out_ch;
+  }
 
   rc = nv_sync_alloc_sem_slot(&sem_va, &sem_slot);
-  if (rc != 0) goto out_ch;
+  if (rc != 0) {
+    uart_puts("[NV M3] selftest alloc_sem_slot failed rc=");
+    print_int(rc);
+    uart_puts("\n");
+    goto out_ch;
+  }
+
+  uart_puts("[NV M3] chan ready eng=");
+  print_int((int)ch->engine_type);
+  uart_puts(" tok=0x");
+  uart_print_hex(ch->doorbell_token);
+  uart_puts(" ce=0x");
+  uart_print_hex(ce_cls);
+  uart_puts("\n");
 
   uint32_t *pb = (uint32_t *)phys_to_virt(pb_bo.contig_phys);
   uint32_t nw = 0;
