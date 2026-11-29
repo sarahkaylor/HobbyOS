@@ -589,6 +589,781 @@ hb_synth_render_device(void)
     print(f"patch_mesa: applied [libdrm HobbyOS renderD128 discovery] in {os.path.relpath(target)}")
 
 
+def patch_vk_log(src):
+    p = os.path.join(src, "src/vulkan/runtime/vk_log.c")
+    with open(p, "r", encoding="utf-8") as f:
+        t = f.read()
+    if "HB_NVK_ERR_LOG" in t:
+        print("patch_mesa: vk_log.c already patched")
+        return
+
+    helper = (
+        "#include <unistd.h>\n"
+        "#include <stdlib.h>\n"
+        "#include <stdio.h>\n\n"
+        "/* HB_NVK_ERR_LOG: always mirror Vulkan error logs to stderr on HobbyOS */\n"
+        "static inline int hb_nvk_err_log_enabled(void)\n"
+        "{\n"
+        "   static int cached = -1;\n"
+        "   if (cached < 0)\n"
+        "      cached = (getenv(\"NVK_LOG_ERRORS\") != NULL ||\n"
+        "                access(\"/sys/class/drm\", F_OK) != 0) ? 1 : 0;\n"
+        "   return cached;\n"
+        "}\n"
+    )
+    t = t.replace('#include "util/log.h"\n', '#include "util/log.h"\n' + helper, 1)
+
+    old_dbg_guard = """#if !MESA_DEBUG
+   if (unlikely(!instance) ||
+       (likely(!instance->enable_debug_logging) &&
+        likely(list_is_empty(&instance->debug_utils.callbacks)) &&
+        likely(list_is_empty(&instance->debug_report.callbacks))))
+      return;
+#endif"""
+    new_dbg_guard = """#if !MESA_DEBUG
+   const bool hb_force_err =
+      (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) &&
+      hb_nvk_err_log_enabled();
+   if (!hb_force_err &&
+       (unlikely(!instance) ||
+        (likely(!instance->enable_debug_logging) &&
+         likely(list_is_empty(&instance->debug_utils.callbacks)) &&
+         likely(list_is_empty(&instance->debug_report.callbacks)))))
+      return;
+#endif"""
+    assert t.count(old_dbg_guard) == 1, "vk_log.c MESA_DEBUG guard not found"
+    t = t.replace(old_dbg_guard, new_dbg_guard, 1)
+
+    old_msg_id = '   char *message_idname = ralloc_asprintf(NULL, "%s:%d", file, line);\n'
+    new_msg_id = (
+        '   char *message_idname = ralloc_asprintf(NULL, "%s:%d", file, line);\n'
+        '   if ((severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) &&\n'
+        '       hb_nvk_err_log_enabled()) {\n'
+        '      fprintf(stderr, "[NVK_ERR] %s: %s\\n", message_idname, message);\n'
+        '      fflush(stderr);\n'
+        '   }\n'
+    )
+    assert t.count(old_msg_id) == 1, "vk_log.c message_idname not found"
+    t = t.replace(old_msg_id, new_msg_id, 1)
+
+    old_errv_body = """   if (format) {
+      char *message = ralloc_vasprintf(NULL, format, va);
+
+      if (object) {
+         __vk_log(VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
+                  VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT,
+                  VK_LOG_OBJS(object), file, line,
+                  "%s (%s)", message, error_str);
+      } else {
+         __vk_log(VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
+                  VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT,
+                  VK_LOG_NO_OBJS(instance), file, line,
+                  "%s (%s)", message, error_str);
+      }
+
+      ralloc_free(message);
+   } else {
+      if (object) {
+         __vk_log(VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
+                  VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT,
+                  VK_LOG_OBJS(object), file, line,
+                  "%s", error_str);
+      } else {
+         __vk_log(VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
+                  VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT,
+                  VK_LOG_NO_OBJS(instance), file, line,
+                  "%s", error_str);
+      }
+   }"""
+    new_errv_body = """   if (format) {
+      char *message = ralloc_vasprintf(NULL, format, va);
+      if (error < 0 && hb_nvk_err_log_enabled()) {
+         fprintf(stderr, "[NVK_ERR] %s:%d: %s (%s)\\n",
+                 file, line, message ? message : "", error_str);
+         fflush(stderr);
+      }
+
+      if (object) {
+         __vk_log(VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
+                  VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT,
+                  VK_LOG_OBJS(object), file, line,
+                  "%s (%s)", message, error_str);
+      } else {
+         __vk_log(VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
+                  VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT,
+                  VK_LOG_NO_OBJS(instance), file, line,
+                  "%s (%s)", message, error_str);
+      }
+
+      ralloc_free(message);
+   } else {
+      if (error < 0 && hb_nvk_err_log_enabled()) {
+         fprintf(stderr, "[NVK_ERR] %s:%d: %s\\n", file, line, error_str);
+         fflush(stderr);
+      }
+      if (object) {
+         __vk_log(VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
+                  VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT,
+                  VK_LOG_OBJS(object), file, line,
+                  "%s", error_str);
+      } else {
+         __vk_log(VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
+                  VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT,
+                  VK_LOG_NO_OBJS(instance), file, line,
+                  "%s", error_str);
+      }
+   }"""
+    assert t.count(old_errv_body) == 1, "vk_log.c __vk_errorv body not found"
+    t = t.replace(old_errv_body, new_errv_body, 1)
+
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(t)
+    print("patch_mesa: applied [vk_log stderr echo on HobbyOS]")
+
+
+def patch_glx_client_only(src):
+    # 1. src/glx/glxclient.h: add no_server_glx flag to struct glx_display
+    replace_once(
+        os.path.join(src, "src/glx/glxclient.h"),
+        "   int minorVersion;\n   /*@} */",
+        "   int minorVersion;\n   /*@} */\n   bool no_server_glx;",
+        "glxclient.h no_server_glx field",
+    )
+
+    # 2. src/glx/glxext.c: allow client-side GLX (Kopper/Zink) when X server lacks GLX extension
+    p_ext = os.path.join(src, "src/glx/glxext.c")
+    with open(p_ext, "r", encoding="utf-8") as f:
+        te = f.read()
+    if "HB_CLIENT_ONLY_GLX" not in te:
+        old_scr_init = """   psc->drawable_vtable = &glx_protocol_drawable_vtable;
+
+   if (!getVisualConfigs(psc, priv, screen))
+      return GL_FALSE;
+
+   if (!getFBConfigs(psc, priv, screen))
+      return GL_FALSE;"""
+        new_scr_init = """   psc->drawable_vtable = &glx_protocol_drawable_vtable;
+
+   if (priv->no_server_glx) {
+      psc->serverGLXexts = strdup(
+         "GLX_ARB_create_context GLX_ARB_create_context_profile "
+         "GLX_EXT_no_config_context GLX_ARB_multisample "
+         "GLX_EXT_framebuffer_sRGB GLX_MESA_swap_control "
+         "GLX_EXT_swap_control GLX_SGI_swap_control GLX_EXT_buffer_age");
+      psc->serverGLXvendor = strdup("Mesa Project and HobbyOS");
+      psc->serverGLXversion = strdup("1.4");
+      psc->visuals = NULL;
+      psc->configs = NULL;
+      return GL_TRUE;
+   }
+
+   if (!getVisualConfigs(psc, priv, screen))
+      return GL_FALSE;
+
+   if (!getFBConfigs(psc, priv, screen))
+      return GL_FALSE;"""
+        assert te.count(old_scr_init) == 1, "glxext.c glx_screen_init not found"
+        te = te.replace(old_scr_init, new_scr_init, 1)
+
+        old_init = """   codes = XInitExtension(dpy, __glXExtensionName);
+   if (!codes) {
+      free(dpyPriv);
+      return NULL;
+   }
+
+   dpyPriv->codes = *codes;
+   dpyPriv->dpy = dpy;
+
+   /* This GLX implementation requires GLX 1.3 */
+   if (!QueryVersion(dpy, dpyPriv->codes.major_opcode,
+\t\t     &majorVersion, &dpyPriv->minorVersion)
+       || (majorVersion != 1)
+       || (majorVersion == 1 && dpyPriv->minorVersion < 3)) {
+      free(dpyPriv);
+      return NULL;
+   }
+
+   for (i = 0; i < __GLX_NUMBER_EVENTS; i++) {
+      XESetWireToEvent(dpy, dpyPriv->codes.first_event + i, __glXWireToEvent);
+      XESetEventToWire(dpy, dpyPriv->codes.first_event + i, __glXEventToWire);
+   }
+
+   XESetCloseDisplay(dpy, dpyPriv->codes.extension, __glXCloseDisplay);
+   XESetErrorString (dpy, dpyPriv->codes.extension, __glXErrorString);"""
+        new_init = """   /* HB_CLIENT_ONLY_GLX: synthesize client-side GLX when XHOBBY lacks GLX ext */
+   codes = XInitExtension(dpy, __glXExtensionName);
+   if (!codes) {
+      const bool hb_client_glx =
+         (access("/sys/class/drm", F_OK) != 0) ||
+         debug_get_bool_option("HB_NO_SERVER_GLX", false);
+      if (!hb_client_glx) {
+         free(dpyPriv);
+         return NULL;
+      }
+      codes = XAddExtension(dpy);
+      if (!codes) {
+         free(dpyPriv);
+         return NULL;
+      }
+      dpyPriv->codes = *codes;
+      dpyPriv->codes.major_opcode = 0;
+      dpyPriv->no_server_glx = true;
+      dpyPriv->dpy = dpy;
+      dpyPriv->minorVersion = 4;
+   } else {
+      dpyPriv->codes = *codes;
+      dpyPriv->dpy = dpy;
+
+      /* This GLX implementation requires GLX 1.3 */
+      if (!QueryVersion(dpy, dpyPriv->codes.major_opcode,
+\t\t        &majorVersion, &dpyPriv->minorVersion)
+          || (majorVersion != 1)
+          || (majorVersion == 1 && dpyPriv->minorVersion < 3)) {
+         free(dpyPriv);
+         return NULL;
+      }
+
+      for (i = 0; i < __GLX_NUMBER_EVENTS; i++) {
+         XESetWireToEvent(dpy, dpyPriv->codes.first_event + i, __glXWireToEvent);
+         XESetEventToWire(dpy, dpyPriv->codes.first_event + i, __glXEventToWire);
+      }
+      XESetErrorString (dpy, dpyPriv->codes.extension, __glXErrorString);
+   }
+
+   XESetCloseDisplay(dpy, dpyPriv->codes.extension, __glXCloseDisplay);"""
+        assert te.count(old_init) == 1, "glxext.c __glXInitialize block not found"
+        te = te.replace(old_init, new_init, 1)
+
+        te = te.replace(
+            '   const bool hb_no_dri3_ok = access("/sys/class/drm", F_OK) != 0 ||\n'
+            '      debug_get_bool_option("LIBGL_KOPPER_DRI2", false);',
+            '   const bool hb_no_dri3_ok = dpyPriv->no_server_glx ||\n'
+            '      access("/sys/class/drm", F_OK) != 0 ||\n'
+            '      debug_get_bool_option("LIBGL_KOPPER_DRI2", false);',
+            1,
+        )
+
+        old_ci = "   glxSendClientInfo(dpyPriv, -1);\n"
+        new_ci = "   if (!dpyPriv->no_server_glx)\n      glxSendClientInfo(dpyPriv, -1);\n"
+        assert te.count(old_ci) == 1, "glxext.c glxSendClientInfo not found"
+        te = te.replace(old_ci, new_ci, 1)
+
+        with open(p_ext, "w", encoding="utf-8") as f:
+            f.write(te)
+        print("patch_mesa: applied [glxext client-side GLX]")
+
+    # 3. src/glx/dri_common.c: synthesize glx_config lists from driver_configs when no_server_glx
+    p_dri = os.path.join(src, "src/glx/dri_common.c")
+    with open(p_dri, "r", encoding="utf-8") as f:
+        td = f.read()
+    if "hb_build_configs_from_dri" not in td:
+        helper_dri = """
+static int
+hb_glx_visual_type(int cls)
+{
+   switch (cls) {
+   case TrueColor:   return GLX_TRUE_COLOR;
+   case DirectColor: return GLX_DIRECT_COLOR;
+   case PseudoColor: return GLX_PSEUDO_COLOR;
+   case StaticColor: return GLX_STATIC_COLOR;
+   case GrayScale:   return GLX_GRAY_SCALE;
+   case StaticGray:  return GLX_STATIC_GRAY;
+   default:          return GLX_TRUE_COLOR;
+   }
+}
+
+static struct glx_config *
+hb_dri_config_to_glx(const struct dri_config *dc, const XVisualInfo *vis,
+                     int screen, int fbid, const struct dri_config *dri_ref)
+{
+   __GLXDRIconfigPrivate *driConfig = calloc(1, sizeof *driConfig);
+   if (!driConfig)
+      return NULL;
+   struct glx_config *m = &driConfig->base;
+   unsigned int attrib, value;
+   int i = 0;
+
+   m->visualID = vis ? (GLint)vis->visualid : GLX_DONT_CARE;
+   m->visualType = vis ? hb_glx_visual_type(vis->class) : GLX_DONT_CARE;
+   m->visualRating = GLX_NONE;
+   m->transparentPixel = GLX_NONE;
+   m->transparentRed = GLX_DONT_CARE;
+   m->transparentGreen = GLX_DONT_CARE;
+   m->transparentBlue = GLX_DONT_CARE;
+   m->transparentAlpha = GLX_DONT_CARE;
+   m->transparentIndex = GLX_DONT_CARE;
+   m->xRenderable = GL_TRUE;
+   m->drawableType = GLX_WINDOW_BIT | GLX_PIXMAP_BIT | GLX_PBUFFER_BIT;
+   m->fbconfigID = fbid;
+   m->screen = screen;
+   m->bindToTextureRgb = GLX_DONT_CARE;
+   m->bindToTextureRgba = GLX_DONT_CARE;
+   m->bindToMipmapTexture = GLX_DONT_CARE;
+   m->bindToTextureTargets = GLX_DONT_CARE;
+   m->yInverted = GLX_DONT_CARE;
+   m->sRGBCapable = GL_FALSE;
+   m->maxPbufferWidth = 4096;
+   m->maxPbufferHeight = 4096;
+   m->maxPbufferPixels = 4096 * 4096;
+
+   while (driIndexConfigAttrib(dc, i++, &attrib, &value)) {
+      bool mapped = false;
+      for (unsigned j = 0; j < ARRAY_SIZE(attribMap); j++) {
+         if (attribMap[j].attrib == attrib) {
+            *(unsigned int *)((char *)m + attribMap[j].offset) = value;
+            mapped = true;
+            break;
+         }
+      }
+      if (mapped)
+         continue;
+      switch (attrib) {
+      case __DRI_ATTRIB_RENDER_TYPE:
+         m->renderType = 0;
+         if (value & __DRI_ATTRIB_RGBA_BIT)
+            m->renderType |= GLX_RGBA_BIT;
+         if (value & __DRI_ATTRIB_COLOR_INDEX_BIT)
+            m->renderType |= GLX_COLOR_INDEX_BIT;
+         if (value & __DRI_ATTRIB_FLOAT_BIT)
+            m->renderType |= GLX_RGBA_FLOAT_BIT_ARB;
+         if (value & __DRI_ATTRIB_UNSIGNED_FLOAT_BIT)
+            m->renderType |= GLX_RGBA_UNSIGNED_FLOAT_BIT_EXT;
+         break;
+      case __DRI_ATTRIB_CONFIG_CAVEAT:
+         if (value & __DRI_ATTRIB_NON_CONFORMANT_CONFIG)
+            m->visualRating = GLX_NON_CONFORMANT_CONFIG;
+         else if (value & __DRI_ATTRIB_SLOW_BIT)
+            m->visualRating = GLX_SLOW_CONFIG;
+         else
+            m->visualRating = GLX_NONE;
+         break;
+      case __DRI_ATTRIB_BIND_TO_TEXTURE_TARGETS:
+         m->bindToTextureTargets = 0;
+         if (value & __DRI_ATTRIB_TEXTURE_1D_BIT)
+            m->bindToTextureTargets |= GLX_TEXTURE_1D_BIT_EXT;
+         if (value & __DRI_ATTRIB_TEXTURE_2D_BIT)
+            m->bindToTextureTargets |= GLX_TEXTURE_2D_BIT_EXT;
+         if (value & __DRI_ATTRIB_TEXTURE_RECTANGLE_BIT)
+            m->bindToTextureTargets |= GLX_TEXTURE_RECTANGLE_BIT_EXT;
+         break;
+      default:
+         break;
+      }
+   }
+
+   if (vis) {
+      m->redMask = vis->red_mask;
+      m->greenMask = vis->green_mask;
+      m->blueMask = vis->blue_mask;
+      m->alphaMask = (m->alphaBits && vis->depth == 32) ? 0xff000000U : 0;
+   }
+   driConfig->driConfig = dri_ref;
+   return &driConfig->base;
+}
+
+static void
+hb_build_configs_from_dri(Display *dpy, int screen,
+                          const struct dri_config **driConfigs,
+                          struct glx_config **configs_out,
+                          struct glx_config **visuals_out)
+{
+   XVisualInfo tmpl = { .screen = screen };
+   int nvis = 0;
+   XVisualInfo *vinfo = XGetVisualInfo(dpy, VisualScreenMask, &tmpl, &nvis);
+   XVisualInfo vis_list[16];
+   int n_tc = 0;
+   VisualID def_vid = XVisualIDFromVisual(DefaultVisual(dpy, screen));
+   bool have_depth24 = false, have_depth32 = false;
+
+   if (vinfo && nvis > 0) {
+      for (int pass = 0; pass < 2 && n_tc < 16; pass++) {
+         for (int i = 0; i < nvis && n_tc < 16; i++) {
+            if (vinfo[i].class != TrueColor ||
+                (vinfo[i].depth != 24 && vinfo[i].depth != 32))
+               continue;
+            if ((pass == 0) != (vinfo[i].visualid == def_vid))
+               continue;
+            vis_list[n_tc++] = vinfo[i];
+            if (vinfo[i].depth == 24)
+               have_depth24 = true;
+            if (vinfo[i].depth == 32)
+               have_depth32 = true;
+         }
+      }
+      if (n_tc == 0) {
+         for (int i = 0; i < nvis; i++) {
+            if (vinfo[i].visualid == def_vid) {
+               vis_list[n_tc++] = vinfo[i];
+               break;
+            }
+         }
+         if (n_tc == 0)
+            vis_list[n_tc++] = vinfo[0];
+      }
+   }
+
+   struct glx_config cfg_head = { .next = NULL }, *cfg_tail = &cfg_head;
+   struct glx_config vis_head = { .next = NULL }, *vis_tail = &vis_head;
+   int fbid = 1;
+
+   for (int v = 0; v < n_tc; v++) {
+      const XVisualInfo *vis = &vis_list[v];
+      bool added_vis = false;
+      const struct dri_config *best_dc = NULL;
+
+      for (int i = 0; driConfigs[i]; i++) {
+         struct glx_config *probe =
+            hb_dri_config_to_glx(driConfigs[i], vis, screen, 0, driConfigs[i]);
+         if (!probe)
+            continue;
+         bool keep = (probe->renderType & GLX_RGBA_BIT) &&
+                     probe->redBits == 8 && probe->greenBits == 8 &&
+                     probe->blueBits == 8 &&
+                     (probe->alphaBits == 8 || probe->alphaBits == 0);
+         if (keep && have_depth24 && have_depth32) {
+            if (vis->depth == 24 && probe->alphaBits != 0)
+               keep = false;
+            if (vis->depth == 32 && probe->alphaBits != 8)
+               keep = false;
+         }
+         if (keep) {
+            if (!best_dc ||
+                (probe->doubleBufferMode && probe->depthBits == 24 &&
+                 probe->stencilBits == 8 && probe->samples == 0 &&
+                 !probe->sRGBCapable &&
+                 (probe->alphaBits == 8 || !have_depth32))) {
+               best_dc = driConfigs[i];
+            }
+            probe->fbconfigID = fbid++;
+            cfg_tail->next = probe;
+            cfg_tail = probe;
+         } else {
+            free(probe);
+         }
+      }
+
+      if (best_dc) {
+         struct glx_config *vc =
+            hb_dri_config_to_glx(best_dc, vis, screen, fbid++, best_dc);
+         if (vc) {
+            vis_tail->next = vc;
+            vis_tail = vc;
+            added_vis = true;
+         }
+      }
+      (void)added_vis;
+   }
+
+   if (vinfo)
+      XFree(vinfo);
+
+   *configs_out = cfg_head.next;
+   *visuals_out = vis_head.next;
+}
+"""
+        old_conv_call = """   configs = driConvertConfigs(psc->configs, driver_configs);
+   visuals = driConvertConfigs(psc->visuals, driver_configs);"""
+        new_conv_call = """   if (priv->no_server_glx) {
+      hb_build_configs_from_dri(priv->dpy, screen, driver_configs, &configs, &visuals);
+   } else {
+      configs = driConvertConfigs(psc->configs, driver_configs);
+      visuals = driConvertConfigs(psc->visuals, driver_configs);
+   }"""
+        assert td.count(old_conv_call) == 1, "dri_common.c driConvertConfigs call not found"
+        anchor = "struct glx_config *\ndriConvertConfigs("
+        assert td.count(anchor) == 1, "dri_common.c driConvertConfigs anchor not found"
+        td = td.replace(anchor, helper_dri + "\n" + anchor, 1)
+        td = td.replace(old_conv_call, new_conv_call, 1)
+        with open(p_dri, "w", encoding="utf-8") as f:
+            f.write(td)
+        print("patch_mesa: applied [dri_common client-side config builder]")
+
+    # 4. src/glx/glxcmds.c: guard wire requests when no_server_glx
+    p_cmds = os.path.join(src, "src/glx/glxcmds.c")
+    with open(p_cmds, "r", encoding="utf-8") as f:
+        tc = f.read()
+    if "HB_GLXCMDS_NO_SERVER" not in tc:
+        tc = tc.replace(
+            "   gc->majorOpcode = __glXSetupForCommand(psc->display->dpy);\n"
+            "   if (!gc->majorOpcode)\n"
+            "      return False;",
+            "   /* HB_GLXCMDS_NO_SERVER */\n"
+            "   gc->majorOpcode = __glXSetupForCommand(psc->display->dpy);\n"
+            "   if (!gc->majorOpcode && !psc->display->no_server_glx)\n"
+            "      return False;",
+            1,
+        )
+        old_isdir = """   c = XGetXCBConnection(dpy);
+   reply = xcb_glx_is_direct_reply(c, xcb_glx_is_direct(c, contextID), &err);"""
+        new_isdir = """   {
+      struct glx_display *hb_priv = __glXInitialize(dpy);
+      if (hb_priv && hb_priv->no_server_glx) {
+         if (error)
+            *error = False;
+         return True;
+      }
+   }
+
+   c = XGetXCBConnection(dpy);
+   reply = xcb_glx_is_direct_reply(c, xcb_glx_is_direct(c, contextID), &err);"""
+        assert tc.count(old_isdir) == 1, "glxcmds.c __glXIsDirect not found"
+        tc = tc.replace(old_isdir, new_isdir, 1)
+
+        old_createctx = """   LockDisplay(dpy);
+   switch (code) {"""
+        new_createctx = """   if (psc->display->no_server_glx) {
+      gc->xid = XAllocID(dpy);
+      gc->share_xid = shareList ? shareList->xid : None;
+      gc->imported = GL_FALSE;
+      return (GLXContext) gc;
+   }
+
+   LockDisplay(dpy);
+   switch (code) {"""
+        assert tc.count(old_createctx) == 1, "glxcmds.c CreateContext not found"
+        tc = tc.replace(old_createctx, new_createctx, 1)
+
+        old_dest = """static void
+glx_send_destroy_context(Display *dpy, XID xid)
+{
+   CARD8 opcode = __glXSetupForCommand(dpy);"""
+        new_dest = """static void
+glx_send_destroy_context(Display *dpy, XID xid)
+{
+   struct glx_display *hb_priv = __glXInitialize(dpy);
+   if (!hb_priv || hb_priv->no_server_glx)
+      return;
+   CARD8 opcode = __glXSetupForCommand(dpy);"""
+        assert tc.count(old_dest) == 1, "glxcmds.c glx_send_destroy_context not found"
+        tc = tc.replace(old_dest, new_dest, 1)
+
+        old_qext = """   rv = XQueryExtension(dpy, GLX_EXTENSION_NAME, &major_op, &evb, &erb);
+   if (rv) {"""
+        new_qext = """   rv = XQueryExtension(dpy, GLX_EXTENSION_NAME, &major_op, &evb, &erb);
+   if (!rv) {
+      struct glx_display *hb_priv = __glXInitialize(dpy);
+      if (hb_priv && hb_priv->no_server_glx) {
+         if (errorBase)
+            *errorBase = 0;
+         if (eventBase)
+            *eventBase = 0;
+         return True;
+      }
+   }
+   if (rv) {"""
+        assert tc.count(old_qext) == 1, "glxcmds.c glXQueryExtension not found"
+        tc = tc.replace(old_qext, new_qext, 1)
+
+        old_qextstr = """   if (!psc->effectiveGLXexts) {
+      if (!psc->serverGLXexts) {
+         psc->serverGLXexts =
+            __glXQueryServerString(dpy, screen, GLX_EXTENSIONS);
+      }"""
+        new_qextstr = """   if (!psc->effectiveGLXexts) {
+      if (!psc->serverGLXexts && !priv->no_server_glx) {
+         psc->serverGLXexts =
+            __glXQueryServerString(dpy, screen, GLX_EXTENSIONS);
+      }"""
+        assert tc.count(old_qextstr) == 1, "glxcmds.c glXQueryExtensionsString not found"
+        tc = tc.replace(old_qextstr, new_qextstr, 1)
+
+        old_qsrv = """   if (*str == NULL) {
+      *str = __glXQueryServerString(dpy, screen, name);
+   }"""
+        new_qsrv = """   if (*str == NULL) {
+      *str = priv->no_server_glx ? strdup("") : __glXQueryServerString(dpy, screen, name);
+   }"""
+        assert tc.count(old_qsrv) == 1, "glxcmds.c glXQueryServerString not found"
+        tc = tc.replace(old_qsrv, new_qsrv, 1)
+
+        with open(p_cmds, "w", encoding="utf-8") as f:
+            f.write(tc)
+        print("patch_mesa: applied [glxcmds no_server_glx guards]")
+
+    # 5. src/glx/create_context.c: skip wire X_GLXCreateContextAttribsARB when no_server_glx
+    p_cc = os.path.join(src, "src/glx/create_context.c")
+    with open(p_cc, "r", encoding="utf-8") as f:
+        tcc = f.read()
+    if "HB_NO_SERVER_GLX_CC" not in tcc:
+        old_cc = """   xid = xcb_generate_id(c);
+   share_xid = (share != NULL) ? share->xid : 0;"""
+        new_cc = """   /* HB_NO_SERVER_GLX_CC */
+   xid = xcb_generate_id(c);
+   share_xid = (share != NULL) ? share->xid : 0;
+   if (psc->display->no_server_glx) {
+      gc->xid = xid;
+      gc->share_xid = share_xid;
+      free(attrib_list);
+      return (GLXContext) gc;
+   }"""
+        assert tcc.count(old_cc) == 1, "create_context.c xcb_generate_id not found"
+        tcc = tcc.replace(old_cc, new_cc, 1)
+        with open(p_cc, "w", encoding="utf-8") as f:
+            f.write(tcc)
+        print("patch_mesa: applied [create_context no_server_glx guard]")
+
+    # 6. src/glx/glx_pbuffer.c: skip wire drawable requests when no_server_glx
+    p_pb = os.path.join(src, "src/glx/glx_pbuffer.c")
+    with open(p_pb, "r", encoding="utf-8") as f:
+        tp = f.read()
+    if "HB_NO_SERVER_GLX_PB" not in tp:
+        old_chg = """   opcode = __glXSetupForCommand(dpy);
+   if (!opcode)
+      return;
+
+   LockDisplay(dpy);
+
+   xGLXChangeDrawableAttributesReq *req;"""
+        new_chg = """   /* HB_NO_SERVER_GLX_PB */
+   if (!priv->no_server_glx) {
+      opcode = __glXSetupForCommand(dpy);
+      if (!opcode)
+         return;
+
+      LockDisplay(dpy);
+
+      xGLXChangeDrawableAttributesReq *req;"""
+        assert tp.count(old_chg) == 1, "glx_pbuffer.c ChangeDrawableAttribute start not found"
+        tp = tp.replace(old_chg, new_chg, 1)
+
+        old_chg_end = """   (void) memcpy(output, attribs, sizeof(CARD32) * 2 * num_attribs);
+
+   UnlockDisplay(dpy);
+   SyncHandle();"""
+        new_chg_end = """      (void) memcpy(output, attribs, sizeof(CARD32) * 2 * num_attribs);
+
+      UnlockDisplay(dpy);
+      SyncHandle();
+   }"""
+        assert tp.count(old_chg_end) == 1, "glx_pbuffer.c ChangeDrawableAttribute end not found"
+        tp = tp.replace(old_chg_end, new_chg_end, 1)
+
+        old_qattr_op = """   opcode = __glXSetupForCommand(dpy);
+   if (!opcode)
+      return 0;"""
+        new_qattr_op = """   if (!priv->no_server_glx) {
+      opcode = __glXSetupForCommand(dpy);
+      if (!opcode)
+         return 0;
+   }"""
+        assert tp.count(old_qattr_op) == 1, "glx_pbuffer.c GetDrawableAttribute opcode not found"
+        tp = tp.replace(old_qattr_op, new_qattr_op, 1)
+
+        old_qattr_lock = """   LockDisplay(dpy);
+
+   xGLXGetDrawableAttributesReq *req;"""
+        new_qattr_lock = """   if (priv->no_server_glx) {
+      if (pdraw && attribute == GLX_FBCONFIG_ID) {
+         xcb_connection_t *conn = XGetXCBConnection(dpy);
+         if (conn) {
+            xcb_get_window_attributes_cookie_t cookie =
+               xcb_get_window_attributes(conn, pdraw->xDrawable);
+            xcb_get_window_attributes_reply_t *attr =
+               xcb_get_window_attributes_reply(conn, cookie, NULL);
+            if (attr) {
+               struct glx_config *conf =
+                  glx_config_find_visual(pdraw->psc->configs, attr->visual);
+               free(attr);
+               if (conf) {
+                  *value = conf->fbconfigID;
+                  return 1;
+               }
+            }
+         }
+      }
+      return 0;
+   }
+
+   LockDisplay(dpy);
+
+   xGLXGetDrawableAttributesReq *req;"""
+        assert tp.count(old_qattr_lock) == 1, "glx_pbuffer.c GetDrawableAttribute lock not found"
+        tp = tp.replace(old_qattr_lock, new_qattr_lock, 1)
+
+        old_pdest = """   opcode = __glXSetupForCommand(dpy);
+   if (!opcode)
+      return;
+
+   LockDisplay(dpy);
+
+   GetReq(GLXDestroyPbuffer, req);"""
+        new_pdest = """   struct glx_display *hb_priv = __glXInitialize(dpy);
+   if (!hb_priv || hb_priv->no_server_glx)
+      return;
+
+   opcode = __glXSetupForCommand(dpy);
+   if (!opcode)
+      return;
+
+   LockDisplay(dpy);
+
+   GetReq(GLXDestroyPbuffer, req);"""
+        assert tp.count(old_pdest) == 1, "glx_pbuffer.c protocolDestroyDrawable not found"
+        tp = tp.replace(old_pdest, new_pdest, 1)
+
+        old_cdraw = """   opcode = __glXSetupForCommand(dpy);
+   if (!opcode)
+      return None;
+
+   /* Only window/pixmap drawables carry a client-side struct glx_drawable
+    * (used to keep track of swap-buffer event serial numbers). */
+   if (type != GLX_PBUFFER_BIT) {
+      glxDraw = malloc(sizeof(*glxDraw));
+      if (!glxDraw)
+         return None;
+   }
+
+   LockDisplay(dpy);"""
+        new_cdraw = """   struct glx_display *hb_priv = __glXInitialize(dpy);
+   if (!hb_priv)
+      return None;
+
+   if (!hb_priv->no_server_glx) {
+      opcode = __glXSetupForCommand(dpy);
+      if (!opcode)
+         return None;
+   }
+
+   /* Only window/pixmap drawables carry a client-side struct glx_drawable
+    * (used to keep track of swap-buffer event serial numbers). */
+   if (type != GLX_PBUFFER_BIT) {
+      glxDraw = malloc(sizeof(*glxDraw));
+      if (!glxDraw)
+         return None;
+   }
+
+   if (hb_priv->no_server_glx) {
+      xid = XAllocID(dpy);
+      if (type == GLX_PBUFFER_BIT)
+         destroyCode = X_GLXDestroyPbuffer;
+      else if (type == GLX_WINDOW_BIT)
+         destroyCode = X_GLXDestroyWindow;
+      else
+         destroyCode = X_GLXDestroyPixmap;
+   } else {
+      LockDisplay(dpy);"""
+        assert tp.count(old_cdraw) == 1, "glx_pbuffer.c CreateDrawable start not found"
+        tp = tp.replace(old_cdraw, new_cdraw, 1)
+
+        old_cdraw_end = """   if (attrib_list)
+      memcpy(data, attrib_list, 8 * i);
+
+   UnlockDisplay(dpy);
+   SyncHandle();"""
+        new_cdraw_end = """      if (attrib_list)
+         memcpy(data, attrib_list, 8 * i);
+
+      UnlockDisplay(dpy);
+      SyncHandle();
+   }"""
+        assert tp.count(old_cdraw_end) == 1, "glx_pbuffer.c CreateDrawable end not found"
+        tp = tp.replace(old_cdraw_end, new_cdraw_end, 1)
+
+        with open(p_pb, "w", encoding="utf-8") as f:
+            f.write(tp)
+        print("patch_mesa: applied [glx_pbuffer no_server_glx guards]")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", required=True, help="Unpacked Mesa 26.2.6 source dir")
@@ -600,6 +1375,8 @@ def main():
     patch_kopper(src)
     patch_wsi(src)
     patch_nvk_wsi(src)
+    patch_vk_log(src)
+    patch_glx_client_only(src)
     patch_libdrm_if_present(src)
 
 
