@@ -372,16 +372,21 @@ int nv_fw_elf_sig_lookup(const struct nv_fw_elf *e, const char *engine,
 
 int nv_fw_elf_sig_for_chipset(const struct nv_fw_elf *e, uint32_t chipset,
                               const struct nv_fw_section **out) {
-  /* Only checked pairs.  An unknown chipset is refused rather than mapped by
-   * range: picking the wrong signature section fails authentication on the
-   * real card with no host-visible reason (docs/nv-gsp-firmware.md §5). */
-  const char *engine = 0;
-  switch (chipset) {
-  case 0x192: engine = "ad10x"; break; /* AD102, the card this lane targets */
-  case 0x172: engine = "ga10x"; break; /* GA102, the image's own directory */
-  default: return -ENOTSUP;
-  }
-  return nv_fw_elf_sig_lookup(e, engine, out);
+  /* The section name is the chipset's OWN role row -- the same table the
+   * launch path reads -- so the two cannot disagree about which build this
+   * card authenticates.  Before this, the switch here and the row table were
+   * two parallel statements of the same fact and GB202 was in only one of
+   * them: 0x1B2 fell through to -ENOTSUP while nv_fw_rows[] already named
+   * .fwsignature_gb20x.
+   *
+   * A chipset with no row has no staged set, so there is no name to look up
+   * and it is refused; picking one by range is the silent authentication
+   * failure docs/nv-gsp-firmware.md §5 rules out.  A row whose section the
+   * image does not carry is -ENOENT: the row is right and this file is the
+   * other card's build. */
+  const struct nv_fw_row *row = nv_fw_row_for_chipset(chipset);
+  if (!row) return -ENOTSUP;
+  return nv_fw_elf_sig_by_name(e, row->sig, out);
 }
 
 /* ---- 3b. the firmware role table ------------------------------------- *

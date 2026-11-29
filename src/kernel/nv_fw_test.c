@@ -411,6 +411,11 @@ static void test_nv_fw_elf_sections(void) {
   const struct nv_fw_section *p = 0;
   ASSERT(nv_fw_elf_sig_for_chipset(&e, 0x192, &p) == 0);
   ASSERT(p == &e.sig[0]);
+  /* The GB202 row exists and names .fwsignature_gb20x; this synthetic image
+   * carries only the AD102 section, so the answer is "right row, other card's
+   * build" -- by NAME (the row), not by a range guess.  This is the pair that
+   * used to be -ENOTSUP for 0x1B2 before the row table was the only source. */
+  EXPECT_EQ(nv_fw_elf_sig_for_chipset(&e, 0x1B2, &p), -ENOENT);
   /* An image with no GA10x signature says so; it does not pick another. */
   EXPECT_EQ(nv_fw_elf_sig_for_chipset(&e, 0x172, &p), -ENOENT);
   /* And an unverified chipset is refused outright. */

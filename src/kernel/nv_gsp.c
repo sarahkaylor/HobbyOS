@@ -5937,6 +5937,32 @@ int nv_gsp_firmware_check(struct nv_dev *d) {
     }
     if (nseen == 0) uart_puts("none-in-first-1MiB");
   }
+  /* Item 1's row: the CHIPSET-keyed lookup, exercised from the same bytes the
+   * launch will hand over.  `src=row` says the name came from nv_fw_rows[]; a
+   * chipset with no row prints `no-row` and the launch refuses rather than
+   * picking another part's section. */
+  {
+    const struct nv_fw_section *cs = 0;
+    int crc = nv_fw_elf_sig_for_chipset(&elf, d->chipset, &cs);
+    uart_puts("\n[NV-FW] sig chipset=");
+    uart_print_hex(d->chipset);
+    uart_puts(" row=");
+    uart_puts(row->sig);
+    uart_puts(" rc=");
+    print_int(crc);
+    if (crc == 0 && cs) {
+      uart_puts(" section=");
+      uart_puts(cs->name);
+      uart_puts(" off=");
+      uart_print_hex(cs->off);
+      uart_puts(" size=");
+      uart_print_hex(cs->size);
+      uart_puts(" src=row");
+    } else {
+      uart_puts(crc == -ENOENT ? " section=absent-in-this-image src=row"
+                               : " section=none src=no-row");
+    }
+  }
   /* The row's claim, checked against the container just parsed: the named
    * signature section, and the per-engine RM module its name implies.  This is
    * the row in the log, not the file name: two containers can share a file

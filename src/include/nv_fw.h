@@ -183,11 +183,15 @@ int nv_fw_elf_sections(const uint8_t *buf, uint32_t len,
 int nv_fw_elf_sig_lookup(const struct nv_fw_elf *e, const char *engine,
                          const struct nv_fw_section **out);
 
-/* The same, keyed by the chipset number decoded from PMC_BOOT_0.  Only the
- * pairs that have been checked against a real card are in the table (0x192
- * AD102 -> ad10x, 0x172 GA102 -> ga10x); every other chipset returns
- * -ENOTSUP rather than a plausible-looking guess, because the wrong signature
- * section is a silent authentication failure on the real hardware. */
+/* The same, keyed by the chipset number decoded from PMC_BOOT_0, resolved
+ * through `nv_fw_rows[]` -- the row's `sig` member IS the section name, so the
+ * chipset table has one statement of "which build authenticates here" instead
+ * of one here and one in the launch path (they disagreed for 0x1B2: the row
+ * named .fwsignature_gb20x, this function answered -ENOTSUP).
+ *
+ *   - chipset with no row            -> -ENOTSUP (no staged set; never guessed)
+ *   - row whose section is absent    -> -ENOENT (right row, other card's build)
+ *   - found                          -> 0 and *out points into the map       */
 int nv_fw_elf_sig_for_chipset(const struct nv_fw_elf *e, uint32_t chipset,
                               const struct nv_fw_section **out);
 
