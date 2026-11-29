@@ -108,6 +108,15 @@ do_build_launcher() {
       [ -f "$LDIR/$src" ] && mcopy -o -i "$OUT/disk-vm211.img" "$LDIR/$src" "::/LIB64/$dst"
     done
   fi
+  for extra in libz.so.1 libudev.so.1 libasound.so.2 libpulse.so.0 libpulse-simple.so.0 \
+               libnss_files.so.2 libresolv.so.2; do
+    [ -f "$EXPORT_DIR/LIB64/$extra" ] && \
+      mcopy -o -i "$OUT/disk-vm211.img" "$EXPORT_DIR/LIB64/$extra" "::/LIB64/$extra"
+  done
+  if [ -f "$EXPORT_DIR/LIB64/libz.so.1" ]; then
+    mmd -i "$OUT/disk-vm211.img" ::/lib ::/lib/x86_64-linux-gnu 2>/dev/null || true
+    mcopy -o -i "$OUT/disk-vm211.img" "$EXPORT_DIR/LIB64/libz.so.1" "::/lib/x86_64-linux-gnu/libz.so.1"
+  fi
   if [ -d "$EXPORT_DIR/CP/VK/bin" ]; then
     for pair in "vkenum:VKENUM.ELF" "vulkaninfo:VULKANINFO.ELF" \
                 "vkcubex:VKCUBEX.ELF" "gl_probe:GLPROBE.ELF"; do

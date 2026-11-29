@@ -300,6 +300,21 @@ static int run_probes(void) {
   return bad;
 }
 
+static void dump_tail_log(const char *path, const char *tag) {
+  int fd = open(path, O_RDONLY);
+  if (fd < 0)
+    return;
+  char buf[4096];
+  ssize_t n = read(fd, buf, sizeof(buf) - 1);
+  if (n > 0) {
+    buf[n] = '\0';
+    log_line(tag, "--- log head ---");
+    write(1, buf, (size_t)n);
+    write(1, "\n", 1);
+  }
+  close(fd);
+}
+
 static int run_rimworld(void) {
   const char *rw = file_exists("/NFS/RimWorldLinux") ? "/NFS/RimWorldLinux"
                  : file_exists("/NFS/RimWorldLinux.x86_64") ? "/NFS/RimWorldLinux.x86_64"
@@ -308,26 +323,52 @@ static int run_rimworld(void) {
     log_line("RIMWORLD", "/NFS/RimWorldLinux not found");
     return -1;
   }
+  mkdir("/EXT/rwhome");
+  mkdir("/EXT/rwhome/.config");
+  mkdir("/EXT/rwhome/.config/unity3d");
+  const int have_rwdso = file_exists("/EXT/rwdso/UnityPlayer.so");
+  const char *mono_dir = file_exists("/EXT/rwdso/libmono-native.so")
+                           ? "/EXT/rwdso"
+                           : "/NFS/RimWorldLinux_Data/MonoBleedingEdge/x86_64";
+  if (!file_exists("/usr/lib/libmono-native.so") && file_exists(mono_dir))
+    vfs_bind("/usr/lib", mono_dir);
   if (file_exists("/EXT/rwmanaged"))
     vfs_bind("/NFS/RimWorldLinux_Data/Managed", "/EXT/rwmanaged");
+  chdir("/NFS");
+
+  char e_up[64], e_dso[80];
+  snprintf(e_up, sizeof(e_up), "RW_UNITYPLAYER=%s",
+           have_rwdso ? "/EXT/rwdso/UnityPlayer.so" : "/NFS/UnityPlayer.so");
+  snprintf(e_dso, sizeof(e_dso), "RW_DSO_DIR=%s",
+           have_rwdso ? "/EXT/rwdso" : "/NFS/RimWorldLinux_Data/MonoBleedingEdge/x86_64");
   /* Real CP/X11 libs MUST precede /LIB64 so Zink Kopper gets libxcb+X11-xcb
-   * instead of xcompat's pipe shim, speaking directly to XHOBBY on :0. */
+   * instead of xcompat's pipe shim, speaking directly to XHOBBY on :0.
+   * Keep strictly under HO_ENV_LEN (512 B) / 24 vars. */
   char *rw_env[] = {
     "DISPLAY=:0",
-    "LD_LIBRARY_PATH=/CP/X11/lib:/CP/VK/lib:/LIB64:/RWDSO:/NFS",
+    "LD_LIBRARY_PATH=/CP/X11/lib:/CP/VK/lib:/CP/LIB64:/LIB64:/EXT/rwdso:/NFS/RimWorldLinux_Data/Plugins:/NFS",
     "VK_ICD_FILENAMES=/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json",
     "MESA_LOADER_DRIVER_OVERRIDE=zink",
     "LIBGL_DRIVERS_PATH=/CP/VK/lib/dri",
-    "HOME=/EXT",
+    "vblank_mode=0",
+    "MESA_VK_WSI_PRESENT_MODE=immediate",
+    "SDL_VIDEODRIVER=x11",
+    "LC_ALL=C",
+    e_up,
+    e_dso,
+    "HOME=/EXT/rwhome",
     NULL
   };
   char *av[] = {
     (char *)rw,
     "-screen-fullscreen", "1",
     "-force-glcore",
+    "-logFile", "/EXT/Player.log",
     NULL
   };
-  return run_wait(rw, av, rw_env, "RimWorld");
+  int rc = run_wait(rw, av, rw_env, "RimWorld");
+  dump_tail_log("/EXT/Player.log", "RW_PLAYER_LOG");
+  return rc;
 }
 
 static int run_cp2077(void) {
@@ -336,29 +377,34 @@ static int run_cp2077(void) {
     log_line("CP2077", "Cyberpunk2077.exe not found under /GAME");
     return -1;
   }
+  mkdir("/EXT/mc");
+  mkdir("/EXT/pfx/drive_c/vc");
+  chdir("/GAME/bin/x64");
   const char *wine_dir = file_exists("/CP/CP/WINE/bin/wine") ? "/CP/CP/WINE" : "/CP/WINE";
-  char wine_bin[96], wine_path[96], wine_ld[128], wine_dll[96], e_loader[96], e_server[96];
+  char wine_bin[96], wine_path[96], wine_ld[128], e_loader[96];
   snprintf(wine_bin, sizeof(wine_bin), "%s/bin/wine", wine_dir);
   snprintf(e_loader, sizeof(e_loader), "WINELOADER=%s", wine_bin);
-  snprintf(e_server, sizeof(e_server), "WINESERVER=%s/bin/wineserver", wine_dir);
-  snprintf(wine_path, sizeof(wine_path), "PATH=%s/bin:/bin", wine_dir);
+  snprintf(wine_path, sizeof(wine_path), "PATH=%s/bin", wine_dir);
   snprintf(wine_ld, sizeof(wine_ld),
            "LD_LIBRARY_PATH=/CP/X11/lib:/CP/VK/lib:/LIB64:%s/lib:%s/lib/wine/x86_64-unix",
            wine_dir, wine_dir);
-  snprintf(wine_dll, sizeof(wine_dll), "WINEDLLPATH=%s/lib/wine", wine_dir);
-  /* Compact environment strictly under HO_ENV_LEN (512 B) */
+  /* Compact environment strictly under HO_ENV_LEN (512 B) / 24 entries; Wine
+   * derives WINESERVER & WINEDLLPATH from WINELOADER's bin dir. */
   char *cp_env[] = {
     "DISPLAY=:0",
     e_loader,
-    e_server,
-    wine_dll,
-    wine_path,
+    "WINEPREFIX=/EXT/pfx",
     wine_ld,
     "VK_ICD_FILENAMES=/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json",
-    "WINEPREFIX=/EXT/pfx",
-    "WINEDLLOVERRIDES=d3d12,d3d12core,dxgi=n,b;mscoree,mshtml=;winemenubuilder.exe=d",
+    "WINEDLLOVERRIDES=d3d12,d3d12core,dxgi,d3d11=n;mscoree,mshtml=;winemenubuilder.exe=d",
     "WINEDEBUG=" RTX_WINEDEBUG,
+    "VKD3D_SHADER_CACHE_PATH=C:\\vc",
+    "MESA_SHADER_CACHE_DIR=/EXT/mc",
+    "DXVK_LOG_PATH=none",
+    "SteamAppId=1091500",
     "HOME=/EXT",
+    "USER=root",
+    wine_path,
     "WINE_CPU_TOPOLOGY=" RTX_WINE_CPUS,
     NULL
   };
