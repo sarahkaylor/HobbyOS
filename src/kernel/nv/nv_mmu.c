@@ -158,21 +158,6 @@ void nv_mmu_hw_flush_pdb(uint64_t pdb_phys, int is_sysmem, int is_bar) {
     __asm__ volatile("pause");
   }
 
-  /* Also issue PRI MMU invalidate (0x100cb8/cec + NV_PFB_PRI_MMU_INVALIDATE
-   * 0x100cb0) when PRI 0x100c80 is accessible (not GSP-poisoned). */
-  uint32_t mmu_st = nv_rd32(0x100c80u);
-  if ((mmu_st & 0xFFF00000u) != 0xBAD00000u && (mmu_st & 0x00FF0000u) != 0) {
-    nv_wr32(0x100cb8u, (uint32_t)(pdb_lo & 0xFFFFFFFFu));
-    nv_wr32(0x100cecu, (uint32_t)(pdb_lo >> 32));
-    nv_wr32(0x100cb0u, 0x80000000u | type);
-    for (int i = 0; i < 200000; i++) {
-      uint32_t v = nv_rd32(0x100cb0u);
-      if (!(v & 0x80000000u) || (v & 0xFFF00000u) == 0xBAD00000u)
-        break;
-      __asm__ volatile("pause");
-    }
-  }
-
   if (is_bar) {
     for (int i = 0; i < 200000; i++) {
       uint32_t bstat = nv_rd32(0xb80f50u);
