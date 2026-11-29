@@ -2,13 +2,14 @@
 #define NV_CORE_H
 
 /*
- * nv_core.h - Internal interfaces for @gpu-core's M3/M4 NVIDIA subsystems:
+ * nv_core.h - Internal interfaces for the core NVIDIA GPU memory, execution,
+ * synchronization, and DRM subsystems:
  *   - nv_vram.c : 48 GiB VRAM buddy allocator + coherent GART sysmem BOs
- *   - nv_mmu.c  : 5-level Turing/Ada GPU MMU (4K/64K/2M PTEs + TLB inv)
+ *   - nv_mmu.c  : 5-level Turing/Ada GPU MMU (4K/64K/2M PTEs + VFN TLB inv)
  *   - nv_bar.c  : BAR2 kernel mapping & BAR1 WC user mapping
- *   - nv_chan.c : GSP-backed FIFO channels (0xC56F/0xC76F/0xC86F) & engines
+ *   - nv_chan.c : GSP-backed FIFO channels (0xC56F) & CE/GR/Compute engines
  *   - nv_sync.c : 64-bit HW semaphore fences, MSI wakeup, DRM syncobjs
- *   - nv_drm.c  : /dev/dri/renderD128 (+ card0) & HOBBYOS_PRESENT
+ *   - nv_drm.c  : /dev/dri/renderD128 (+ card0) & HOBBYOS_PRESENT scanout
  */
 
 #include <stdint.h>
@@ -16,13 +17,16 @@
 
 struct process;
 
-/* ---- Memory targets & page sizes ----------------------------------------- */
-#define NV_MEM_TARGET_VRAM    1
-#define NV_MEM_TARGET_SYSMEM  2
+/* ---- Memory targets & GPU MMU page sizes --------------------------------- */
+static constexpr int NV_MEM_TARGET_VRAM   = 1;
+static constexpr int NV_MEM_TARGET_SYSMEM = 2;
 
-#define NV_PAGE_4K            0x1000ULL
-#define NV_PAGE_64K           0x10000ULL
-#define NV_PAGE_2M            0x200000ULL
+static constexpr uint64_t NV_PAGE_4K  = 0x1000ULL;
+static constexpr uint64_t NV_PAGE_64K = 0x10000ULL;
+static constexpr uint64_t NV_PAGE_2M  = 0x200000ULL;
+
+/* Small GART BOs (<= 64 KiB) store page physical addresses inline to avoid a dir page. */
+static constexpr uint32_t NV_GART_INLINE_PAGES = 16U;
 
 /* ---- VRAM Buddy Allocator & GART Sysmem (nv_vram.c) ---------------------- */
 struct nv_gart_bo {
@@ -30,8 +34,8 @@ struct nv_gart_bo {
   uint64_t npages;
   int      contig;
   uint64_t contig_phys;    /* valid when contig != 0 */
-  uint64_t dir_phys;       /* 2-level page directory if npages > 16 && !contig */
-  uint64_t inline_pages[16];
+  uint64_t dir_phys;       /* 2-level page directory if npages > NV_GART_INLINE_PAGES && !contig */
+  uint64_t inline_pages[NV_GART_INLINE_PAGES];
 };
 
 int      nv_vram_init(uint64_t usable_base, uint64_t usable_size);
@@ -50,16 +54,21 @@ uint64_t nv_gart_total_bytes(void);
 uint64_t nv_gart_used_bytes(void);
 
 /* ---- 5-level Turing/Ada GPU MMU (nv_mmu.c) ------------------------------- */
-#define NV_MMU_PTE_VALID   (1ULL << 0)
-#define NV_MMU_PTE_VRAM    (0ULL << 1)
-#define NV_MMU_PTE_SYS_COH (2ULL << 1)
-#define NV_MMU_PTE_VOL     (1ULL << 3)
-#define NV_MMU_PTE_PRIV    (1ULL << 5)
-#define NV_MMU_PTE_RO      (1ULL << 6)
-#define NV_MMU_PTE_NO_ATOM (1ULL << 7)
+/*
+ * Turing/Ampere/Ada 64-bit PTE/PDE flag bits (matches Linux vmmgp100/vmmtu102).
+ * VRAM PTEs leave VOL=0 so textures/RTs cache in AD102's L2; coherent sysmem
+ * PTEs set SYS_COH | VOL so PCIe reads/writes stay coherent with host RAM.
+ */
+static constexpr uint64_t NV_MMU_PTE_VALID   = (1ULL << 0);
+static constexpr uint64_t NV_MMU_PTE_VRAM    = (0ULL << 1);
+static constexpr uint64_t NV_MMU_PTE_SYS_COH = (2ULL << 1);
+static constexpr uint64_t NV_MMU_PTE_VOL     = (1ULL << 3);
+static constexpr uint64_t NV_MMU_PTE_PRIV    = (1ULL << 5);
+static constexpr uint64_t NV_MMU_PTE_RO      = (1ULL << 6);
+static constexpr uint64_t NV_MMU_PTE_NO_ATOM = (1ULL << 7);
 
-#define NV_MMU_PDE_VRAM    (1ULL << 1)
-#define NV_MMU_PDE_SYS_COH ((2ULL << 1) | (1ULL << 3))
+static constexpr uint64_t NV_MMU_PDE_VRAM    = (1ULL << 1);
+static constexpr uint64_t NV_MMU_PDE_SYS_COH = ((2ULL << 1) | (1ULL << 3));
 
 struct nv_vmm_pt_ops {
   /* Read/write 4K table pages (VRAM via BAR2/PRAMIN or sysmem via DMAP). */
@@ -124,14 +133,16 @@ int  nv_bar1_user_map(struct process *grp, uint64_t cpu_phys, uint64_t size,
                       uint64_t *va_out);
 
 /* ---- FIFO Channels & Engines (nv_chan.c) --------------------------------- */
-#define NV_SUBCH_HOST 0
-#define NV_SUBCH_3D   0
-#define NV_SUBCH_2D   3
-#define NV_SUBCH_CE   4
-#define NV_SUBCH_COMP 1
+/* Fixed NVIDIA hardware subchannel assignments shared with Mesa NVK. */
+static constexpr uint32_t NV_SUBCH_HOST = 0U;
+static constexpr uint32_t NV_SUBCH_3D   = 0U;
+static constexpr uint32_t NV_SUBCH_COMP = 1U;
+static constexpr uint32_t NV_SUBCH_2D   = 3U;
+static constexpr uint32_t NV_SUBCH_CE   = 4U;
 
-#define NV_CHAN_MAX        64
-#define NV_CHAN_GPFIFO_NUM 1024 /* 8 KiB ring */
+static constexpr uint32_t NV_CHAN_MAX          = 64U;
+static constexpr uint32_t NV_CHAN_GPFIFO_NUM   = 1024U; /* 1024 x 8B = 8 KiB ring */
+static constexpr uint32_t NV_CHAN_MAX_HW_WAITS = 16U;   /* Max batched HW SEM_ACQ waits per submit */
 
 struct nv_channel {
   int      used;
@@ -172,8 +183,6 @@ struct nv_channel {
   uint32_t last_pb_bytes;
 };
 
-#define NV_CHAN_MAX_HW_WAITS 16U
-
 int  nv_chan_init_subsystem(void);
 int  nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint, struct nv_channel **out);
 void nv_chan_destroy(struct nv_channel *ch);
@@ -195,8 +204,13 @@ int  nv_chan_selftest_ce(void);
 void nv_chan_dump_active_debug(void);
 
 /* ---- Hardware Semaphores & Syncobj (nv_sync.c) --------------------------- */
-#define NV_SYNC_SEM_SLOTS   4096
-#define NV_SYNC_SEM_GPU_VA  0x0000000030000000ULL /* kernel-reserved sem VA */
+static constexpr uint32_t NV_SYNC_SEM_SLOTS  = 4096U;
+/*
+ * Kernel-reserved GPU virtual address for the 64-bit hardware semaphore page
+ * table mapping. Placed below 4 GiB so 40-bit channel GP_ENTRY / semaphore
+ * addresses never wrap and never collide with NVK's high userspace VA heap.
+ */
+static constexpr uint64_t NV_SYNC_SEM_GPU_VA = 0x0000000030000000ULL;
 
 int      nv_sync_init(void);
 int      nv_sync_map_into_vmm(struct nv_vmm *vmm);

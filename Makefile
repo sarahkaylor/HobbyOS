@@ -1063,10 +1063,16 @@ $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c src/include/*.h $(wildcard $(SRC_DIR)/nv/*.h) $(M
 	@mkdir -p $(OBJ_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
+# C23 (-std=gnu23) enables `constexpr` constant declarations in the NVIDIA
+# driver headers (`nv_drm.h`, `nv_priv.h`, `nv_core.h`, `nv_internal.h`) and
+# translation units. Kernel files that include `nv_drm.h` or `nv_priv.h` on
+# either architecture also compile with `-std=gnu23`.
+$(OBJ_DIR)/fs.o $(OBJ_DIR)/linux_compat_fd.o $(OBJ_DIR)/vm.o $(OBJ_DIR)/main.o: CFLAGS += -std=gnu23
+
 ifeq ($(ARCH),intel)
 $(OBJ_DIR)/nv_%.o: $(SRC_DIR)/nv/%.c $(wildcard $(SRC_DIR)/nv/*.h) src/include/*.h $(MODE_FILE)
 	@mkdir -p $(OBJ_DIR)
-	$(CC) $(CFLAGS) -fno-strict-aliasing -I$(SRC_DIR)/nv -c $< -o $@
+	$(CC) $(CFLAGS) -std=gnu23 -fno-strict-aliasing -I$(SRC_DIR)/nv -c $< -o $@
 endif
 
 # Generated constant: the on-image size of the UNEXPAND_T.BIN fixture.
@@ -3820,7 +3826,7 @@ $(WD_SILENCE_TEST): src/host/wd_silence_test.c src/include/wd_silence.h
 
 NV_CORE_TEST = nv_core_test_host
 $(NV_CORE_TEST): src/host/nv_core_test.c src/kernel/nv/nv_vram.c src/kernel/nv/nv_mmu.c src/kernel/nv/nv_sync.c src/kernel/nv/nv_core.h src/kernel/nv/nv_priv.h src/include/nv_drm.h src/include/errno.h
-	$(HOST_CC) -Isrc/include -Isrc/kernel/nv $(HOST_CFLAGS) -DNV_HOST_TEST src/host/nv_core_test.c src/kernel/nv/nv_vram.c src/kernel/nv/nv_mmu.c src/kernel/nv/nv_sync.c -o $@
+	$(HOST_CC) -std=gnu23 -Isrc/include -Isrc/kernel/nv $(HOST_CFLAGS) -DNV_HOST_TEST src/host/nv_core_test.c src/kernel/nv/nv_vram.c src/kernel/nv/nv_mmu.c src/kernel/nv/nv_sync.c -o $@
 
 # H4-kglitch (docs/cp-kglitch.md §1): the wire lock with real threads, one per
 # CPU, and a holder stalled mid-row (a whole-guest host stall, a short and a

@@ -6,6 +6,15 @@
 
 #ifdef __x86_64__
 
+/*
+ * nv_internal.h - Private declarations shared among the low-level hardware
+ * bring-up modules (nv_pci.c, nv_vbios.c, nv_falcon.c, nv_gsp.c, nv_gsp_rpc.c).
+ */
+
+static constexpr uint64_t NV_US_PER_MS          = 1000ULL;
+static constexpr uint64_t NV_CPU_CACHELINE_SIZE = 64ULL;
+static constexpr uint64_t NV_CPU_CACHELINE_MASK = NV_CPU_CACHELINE_SIZE - 1ULL;
+
 /* Kernel utility forward declarations (defined in arch/x64 or kernel lib). */
 void uart_puts(const char *s);
 void uart_print_hex(uint64_t val);
@@ -21,16 +30,20 @@ static inline void nv_udelay(uint64_t us) {
 }
 
 static inline void nv_mdelay(uint64_t ms) {
-  nv_udelay(ms * 1000ULL);
+  nv_udelay(ms * NV_US_PER_MS);
 }
 
+/*
+ * Flush CPU cache lines covering a host DMA buffer to system memory so the
+ * GPU / GSP RISC-V core observes updated descriptors even on non-snooped paths.
+ */
 static inline void nv_clflush_range(const void *ptr, uint64_t len) {
   if (!ptr || !len)
     return;
-  uintptr_t p = (uintptr_t)ptr & ~63ULL;
+  uintptr_t p = (uintptr_t)ptr & ~NV_CPU_CACHELINE_MASK;
   uintptr_t end = (uintptr_t)ptr + len;
   __asm__ volatile("mfence" ::: "memory");
-  for (; p < end; p += 64ULL)
+  for (; p < end; p += NV_CPU_CACHELINE_SIZE)
     __asm__ volatile("clflush (%0)" :: "r"(p) : "memory");
   __asm__ volatile("mfence" ::: "memory");
 }
@@ -65,6 +78,7 @@ struct nv_vbios_info {
   uint8_t *data;
   uint32_t size;
   uint32_t pages;
+  /* Multi-image PROM ROM translation: offsets >= image0_size live at imaged_addr. */
   uint32_t image0_size;
   uint32_t imaged_addr;
   uint32_t bit_offset;
@@ -76,12 +90,12 @@ void nv_vbios_fini(struct nv_vbios_info *vbios);
 int nv_fwsec_run_frts(struct nv_vbios_info *vbios, uint64_t frts_addr,
                       uint32_t frts_size);
 
-/* Falcon / SEC2 / GSP hardware helpers (nv_falcon.c) */
-#define NV_FLCN_GSP_BASE   0x110000U
-#define NV_FLCN_SEC2_BASE  0x840000U
+/* Falcon / SEC2 / GSP hardware register bases (BAR0-relative) and memory types */
+static constexpr uint32_t NV_FLCN_GSP_BASE  = 0x110000U;
+static constexpr uint32_t NV_FLCN_SEC2_BASE = 0x840000U;
 
-#define NV_FLCN_MEM_IMEM   0
-#define NV_FLCN_MEM_DMEM   1
+static constexpr int NV_FLCN_MEM_IMEM = 0;
+static constexpr int NV_FLCN_MEM_DMEM = 1;
 
 int nv_falcon_reset_and_enable(uint32_t base, int is_sec2);
 int nv_falcon_disable(uint32_t base, int is_sec2);

@@ -18,6 +18,9 @@
 #include "arch/cpu.h"
 #include "lock.h"
 #include "blk_cache.h"
+#ifdef __x86_64__
+#include "nv_priv.h"
+#endif
 
 void virtio_blk_handle_irq(void);
 extern int virtio_blk_irq;
@@ -589,7 +592,6 @@ void main(void) {
   /* AD102 GPU + GSP-RM + VRAM/MMU/BAR/Channels/Sync/DRM subsystem.
    * Safe no-op when no NVIDIA PCIe GPU is attached. */
   {
-#include "nv_priv.h"
     extern int nv_vram_init(uint64_t usable_base, uint64_t usable_size);
     extern int nv_vram_init_regions(const struct nv_fb_region *regs, uint32_t count);
     extern int nv_bar_init(void);

@@ -1,5 +1,23 @@
 #ifdef __x86_64__
 
+/*
+ * nv_gsp.c - NVIDIA AD102 (RTX 6000 Ada) GSP-RM firmware boot, bootstrap RPCs,
+ * RUSD live telemetry, and P-state / PCIe Gen4 performance management.
+ *
+ * Boot pipeline overview:
+ *   1. Stream gsp-<ver>.bin ELF (.fwimage -> scattered 4 KiB pages indexed by
+ *      a 3-level radix3 page table; .fwsignature_ad10x -> 256 B-aligned DMA buf)
+ *      plus booter_load, booter_unload, and RISC-V bootloader blobs from /EXT.
+ *   2. Compute top-of-VRAM WPR2 layout (VGA workspace, FRTS, bootloader, ELF,
+ *      GSP heap, GspFwWprMeta, non-WPR heap) and run FWSEC-FRTS on GSP Falcon.
+ *   3. Switch GSP to RISC-V mode, hand g_libos_buf.phys via GSP MAILBOX0/1,
+ *      queue pre-boot RPCs (SET_SYSTEM_INFO, SET_REGISTRY), clflush DMA memory.
+ *   4. Run HS-signed booter_load on SEC2 with g_wpr_meta_buf.phys; SEC2 copies
+ *      firmware into WPR2, verifies signatures, locks WPR2, and starts GSP.
+ *   5. Wait for GSP_INIT_DONE, fetch static GPU/BAR/IRQ tables, arm MSIs,
+ *      start RUSD telemetry, negotiate PCIe Gen4, and apply P0 perf boost.
+ */
+
 #include "nv_priv.h"
 #include "nv_internal.h"
 #include "ext2_vfs.h"
@@ -8,35 +26,233 @@
 #include "kmem.h"
 #include "vfs.h"
 
-#define NV_VGPU_MSG_FUNCTION_GET_GSP_STATIC_INFO       65U
-#define NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO       72U
-#define NV_VGPU_MSG_FUNCTION_SET_REGISTRY              73U
-#define NV_VGPU_MSG_EVENT_GSP_INIT_DONE                0x1001U
+/* Negative POSIX errno codes used across the bare-metal NV kernel subsystem. */
+static constexpr int NV_ERR_NOENT    = -2;
+static constexpr int NV_ERR_IO       = -5;
+static constexpr int NV_ERR_AGAIN    = -11;
+static constexpr int NV_ERR_NOMEM    = -12;
+static constexpr int NV_ERR_NODEV    = -19;
+static constexpr int NV_ERR_INVAL    = -22;
+static constexpr int NV_ERR_TIMEDOUT = -110;
 
-#define NV2080_CTRL_CMD_GPU_GET_FERMI_GPC_INFO           0x20800137U
-#define NV2080_CTRL_CMD_GPU_GET_FERMI_TPC_INFO           0x20800138U
-#define NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE   0x20800A5CU
-#define NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_2X       0x20800A9AU
-#define NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_3X       0x20800AA0U
-#define NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_CLEAR_3X     0x20800AA1U
-#define NV2080_CTRL_CMD_PERF_BOOST                       0x2080200AU
-#define NV2080_CTRL_CMD_PERF_SET_POWERSTATE              0x2080205BU
-#define NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE          0x20802068U
-#define NV2080_CTRL_CMD_BUS_SET_PCIE_SPEED               0x20801805U
-#define NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA   0x20800AFEU
-#define NV2080_CTRL_CMD_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL 0x20800AFFU
+/* Common architectural sizes, bit shifts, and alignment masks. */
+static constexpr uint32_t NV_PAGE_SHIFT       = 12U;
+static constexpr uint32_t NV_PAGE_SIZE        = 1U << NV_PAGE_SHIFT;      /* 4 KiB */
+static constexpr uint32_t NV_PAGE_MASK        = NV_PAGE_SIZE - 1U;
+static constexpr uint32_t NV_PTE_SIZE         = 8U;                       /* 64-bit phys addr */
+static constexpr uint32_t NV_QWORD_BYTES      = 8U;
+static constexpr uint32_t NV_QWORD_MASK       = NV_QWORD_BYTES - 1U;
+static constexpr uint32_t NV_DMA_256B_ALIGN   = 256U;                     /* Falcon DMA granularity */
+static constexpr uint32_t NV_DMA_256B_MASK    = NV_DMA_256B_ALIGN - 1U;
+static constexpr uint32_t NV_BITS_PER_BYTE    = 8U;
+static constexpr uint32_t NV_HI32_SHIFT       = 32U;
+static constexpr uint64_t NV_LO32_MASK        = 0xFFFFFFFFULL;
+static constexpr uint32_t NV_KIB_SHIFT        = 10U;
+static constexpr uint32_t NV_MIB_SHIFT        = 20U;
+static constexpr uint32_t NV_GIB_SHIFT        = 30U;
+static constexpr uint64_t NV_GIB_BYTES        = 1ULL << NV_GIB_SHIFT;
+static constexpr uint32_t NV_MW_PER_WATT      = 1000U;
 
-#define NV2080_CTRL_PERF_POWER_SOURCE_AC                 0x00000000U
-#define NV_PTRIM_SYS_GPCPLL_COEFF                        0x00137004U
+static constexpr uint64_t NV_ALIGN_4K_MASK    = 0xFFFULL;
+static constexpr uint64_t NV_ALIGN_64K_MASK   = 0xFFFFULL;
+static constexpr uint64_t NV_ALIGN_128K_MASK  = 0x1FFFFULL;
+static constexpr uint64_t NV_ALIGN_1M_MASK    = 0xFFFFFULL;
 
-#define NV2080_CTRL_PERF_BOOST_FLAGS_CMD_CLEAR           0x00000000U
-#define NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX    0x00000002U
-#define NV2080_CTRL_PERF_BOOST_DURATION_MAX              3600U
-#define NV2080_CTRL_PERF_BOOST_DURATION_VALID_MAX        3599U
-#define NV2080_CTRL_PERF_BOOST_DURATION_INFINITE         0xFFFFFFFFU
+/* GSP-RM vGPU RPC message functions and event IDs (r535 / r570.144). */
+static constexpr uint32_t NV_VGPU_MSG_FUNCTION_GET_GSP_STATIC_INFO = 65U;
+static constexpr uint32_t NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO = 72U;
+static constexpr uint32_t NV_VGPU_MSG_FUNCTION_SET_REGISTRY        = 73U;
+static constexpr uint32_t NV_VGPU_MSG_EVENT_GSP_INIT_DONE          = 0x1001U;
 
-#define GSP_FW_WPR_META_MAGIC    0xDC3AAE21371A60B3ULL
-#define GSP_FW_WPR_META_REVISION 1ULL
+/* nv_gsp_rpc_push_reply() wait_reply modes (see nv_gsp_rpc.c). */
+static constexpr int GSP_RPC_WAIT_REPLY     = 1; /* Synchronous RPC: wait for reply */
+static constexpr int GSP_RPC_PUSH_BOOTSTRAP = 2; /* Pre-boot enqueue: sequence=0, no wait */
+
+/* GSP-RM internal subdevice (NV2080) control command opcodes. */
+static constexpr uint32_t NV2080_CTRL_CMD_GPU_GET_FERMI_GPC_INFO                = 0x20800137U;
+static constexpr uint32_t NV2080_CTRL_CMD_GPU_GET_FERMI_TPC_INFO                = 0x20800138U;
+static constexpr uint32_t NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE        = 0x20800A5CU;
+static constexpr uint32_t NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_2X            = 0x20800A9AU;
+static constexpr uint32_t NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_3X            = 0x20800AA0U;
+static constexpr uint32_t NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_CLEAR_3X          = 0x20800AA1U;
+static constexpr uint32_t NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA        = 0x20800AFEU;
+static constexpr uint32_t NV2080_CTRL_CMD_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL = 0x20800AFFU;
+static constexpr uint32_t NV2080_CTRL_CMD_BUS_SET_PCIE_SPEED                    = 0x20801805U;
+static constexpr uint32_t NV2080_CTRL_CMD_PERF_BOOST                            = 0x2080200AU;
+static constexpr uint32_t NV2080_CTRL_CMD_PERF_SET_POWERSTATE                   = 0x2080205BU;
+static constexpr uint32_t NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE               = 0x20802068U;
+
+/* Power-source, P-state, and perf-boost control parameters. */
+static constexpr uint32_t NV2080_CTRL_PERF_POWER_SOURCE_AC               = 0x00000000U;
+static constexpr uint32_t NV2080_CTRL_PERF_PSTATES_P0                    = 0x00000001U;
+static constexpr uint32_t NV2080_CTRL_PERF_BOOST_FLAGS_CMD_CLEAR         = 0x00000000U;
+static constexpr uint32_t NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX  = 0x00000002U;
+/*
+ * OpenRM's BOOST_SET_3X validator enforces a strict `< NV2080_CTRL_PERF_BOOST_DURATION_MAX`
+ * check (3600 s), rejecting 3600 with NV_ERR_INVALID_ARGUMENT; 3599 s is the largest
+ * accepted finite duration before falling back to INFINITE.
+ */
+static constexpr uint32_t NV2080_CTRL_PERF_BOOST_DURATION_MAX            = 3600U;
+static constexpr uint32_t NV2080_CTRL_PERF_BOOST_DURATION_VALID_MAX      =
+    NV2080_CTRL_PERF_BOOST_DURATION_MAX - 1U;
+static constexpr uint32_t NV2080_CTRL_PERF_BOOST_DURATION_INFINITE       = 0xFFFFFFFFU;
+
+/* GspFwWprMeta signature and structure version checked by SEC2 booter_load. */
+static constexpr uint64_t GSP_FW_WPR_META_MAGIC    = 0xDC3AAE21371A60B3ULL;
+static constexpr uint64_t GSP_FW_WPR_META_REVISION = 1ULL;
+
+/* BAR0 registers outside nv_priv.h used during GSP boot, telemetry, and clock checks. */
+static constexpr uint32_t NV_PTRIM_SYS_GPCPLL_COEFF                 = 0x00137004U;
+static constexpr uint32_t NV_PGC6_BSI_SECURE_SCRATCH_14             = 0x001180F8U;
+static constexpr uint32_t NV_PGC6_BSI_SCRATCH14_STAGE3_HANDOFF      = 0x04000000U; /* bit 26 */
+static constexpr uint32_t NV_PDISP_VGA_WORKSPACE_BASE               = 0x00625F04U;
+static constexpr uint32_t NV_PDISP_VGA_WORKSPACE_STATUS_VALID       = 0x00000008U;
+static constexpr uint32_t NV_PDISP_VGA_WORKSPACE_ADDR_MASK          = 0xFFFFFF00U;
+static constexpr uint32_t NV_PDISP_VGA_WORKSPACE_ADDR_SHIFT         = 8U;
+static constexpr uint32_t NV_VFN_BAR2_BLOCK                         = 0x00B80F48U;
+
+/* FPF anti-rollback fuse bases (stride 4 B per ucode_id - 1) and Falcon engine IDs. */
+static constexpr uint32_t NV_FLCN_ENGINE_ID_PMU                     = 0x00000001U;
+static constexpr uint32_t NV_FLCN_ENGINE_ID_SEC2                    = 0x00000004U;
+static constexpr uint32_t NV_FLCN_ENGINE_ID_GSP                     = 0x00000400U;
+static constexpr uint32_t NV_FUSE_OPT_FPF_SEC2_UCODE1_VER           = 0x00824100U;
+static constexpr uint32_t NV_FUSE_OPT_FPF_PMU_UCODE1_VER            = 0x00824140U;
+static constexpr uint32_t NV_FUSE_OPT_FPF_GSP_UCODE1_VER            = 0x008241C0U;
+static constexpr uint32_t NV_FUSE_UCODE_VER_STRIDE                  = 4U;
+
+/* Falcon / RISC-V / FBIF register offsets relative to NV_FLCN_{GSP,SEC2}_BASE. */
+static constexpr uint32_t NV_PFALCON_FALCON_IRQSCLR                 = 0x0004U;
+static constexpr uint32_t NV_PFALCON_FALCON_IRQSCLR_SWGEN0          = 0x00000040U;
+static constexpr uint32_t NV_PFALCON_FALCON_MAILBOX0                = 0x0040U;
+static constexpr uint32_t NV_PFALCON_FALCON_MAILBOX1                = 0x0044U;
+static constexpr uint32_t NV_PFALCON_FALCON_OS                      = 0x0080U;
+static constexpr uint32_t NV_PFALCON_FALCON_CPUCTL                  = 0x0100U;
+static constexpr uint32_t NV_PFALCON_FALCON_CPUCTL_STARTCPU         = 0x00000002U;
+static constexpr uint32_t NV_PFALCON_FALCON_CPUCTL_ALIAS_EN         = 0x00000040U;
+static constexpr uint32_t NV_PFALCON_FALCON_DMACTL                  = 0x010CU;
+static constexpr uint32_t NV_PFALCON_FALCON_CPUCTL_ALIAS            = 0x0130U;
+static constexpr uint32_t NV_PFALCON_FBIF_TRANSCFG0                 = 0x0600U;
+static constexpr uint32_t NV_PFALCON_FBIF_TRANSCFG_PHYS_MASK        = 0x00010007U;
+/* TARGET=COHERENT_SYSMEM (1) | MEM_TYPE=PHYSICAL (4) */
+static constexpr uint32_t NV_PFALCON_FBIF_TRANSCFG_COH_SYSMEM_PHYS  = 0x00000005U;
+static constexpr uint32_t NV_PFALCON_FBIF_CTL                       = 0x0624U;
+static constexpr uint32_t NV_PFALCON_FBIF_CTL_ALLOW_PHYS_NO_CTX     = 0x00000080U;
+static constexpr uint32_t NV_FLCN_ADDR2_OFFSET                      = 0x1000U;
+/* NV_PRISCV_RISCV_BCR_CTRL (addr2 + 0x668): VALID (0) | CORE_SELECT_RISCV (4) | BRFETCH (8). */
+static constexpr uint32_t NV_PRISCV_RISCV_BCR_CTRL                  = 0x1668U;
+static constexpr uint32_t NV_PRISCV_BCR_CTRL_CORE_SELECT_RISCV      = 0x00000111U;
+
+/* Firmware I/O, ELF parsing, radix3 page tree, and HS metadata indices. */
+static constexpr uint64_t NV_FW_MAX_FILE_SIZE       = 32ULL << NV_MIB_SHIFT; /* 32 MiB */
+static constexpr uint32_t NV_FW_READ_CHUNK_SIZE     = 65536U;                /* 64 KiB */
+static constexpr uint64_t NV_ELF_SHSTRTAB_MAX_SIZE  = 65536ULL;
+static constexpr uint32_t NV_ELF_NIDENT             = 16U;
+static constexpr uint32_t NV_ELF_EI_MAG0            = 0U;
+static constexpr uint32_t NV_ELF_EI_MAG1            = 1U;
+static constexpr uint32_t NV_ELF_EI_MAG2            = 2U;
+static constexpr uint32_t NV_ELF_EI_MAG3            = 3U;
+static constexpr uint32_t NV_ELF_EI_CLASS           = 4U;
+static constexpr uint8_t  NV_ELF_MAG0               = 0x7FU;
+static constexpr uint8_t  NV_ELF_MAG1               = 'E';
+static constexpr uint8_t  NV_ELF_MAG2               = 'L';
+static constexpr uint8_t  NV_ELF_MAG3               = 'F';
+static constexpr uint8_t  NV_ELF_CLASS_64           = 2U;
+
+static constexpr uint32_t RADIX3_PTES_PER_PAGE      = NV_PAGE_SIZE / NV_PTE_SIZE; /* 512 */
+static constexpr uint32_t RADIX3_MAX_LEAF_PAGES     =
+    RADIX3_PTES_PER_PAGE * RADIX3_PTES_PER_PAGE; /* 262,144 pages = 1 GiB max ELF */
+
+static constexpr uint32_t NVFW_HS_META_FUSE_VER_IDX  = 0U;
+static constexpr uint32_t NVFW_HS_META_ENGINE_ID_IDX = 1U;
+static constexpr uint32_t NVFW_HS_META_UCODE_ID_IDX  = 2U;
+
+/* GSP-RM ABI sizes, offsets, and table limits. */
+static constexpr uint32_t GSP_WPR_META_ABI_SIZE               = 256U;
+static constexpr uint32_t GSP_SYSINFO_R570_ABI_SIZE           = 928U;
+static constexpr uint32_t GSP_STATIC_INFO_R570_ABI_SIZE       = 1656U;
+static constexpr uint32_t GSP_STATIC_INFO_R570_BAR1_PDE_OFF   = 1536U;
+static constexpr uint32_t GSP_STATIC_INFO_R570_BAR2_PDE_OFF   = 1544U;
+static constexpr uint32_t GSP_STATIC_INFO_R570_CLIENT_OFF     = 1600U;
+static constexpr uint32_t GSP_MAX_GPCS                        = 32U;
+static constexpr uint32_t NV_INTR_KERNEL_TABLE_MAX            = 128U;
+static constexpr uint32_t NV_INTR_SUBTREE_MAP_MAX             = 7U;
+static constexpr uint32_t NV_INTR_VECTOR_INVALID              = 0xFFFFFFFFU;
+static constexpr uint16_t MC_ENGINE_IDX_GSP                   = 50U;
+
+/* GspSystemInfo, PCIe link capability/status, and SET_REGISTRY constants. */
+static constexpr uint32_t NV_PCI_BDF_BUS_SHIFT                = 8U;
+static constexpr uint32_t NV_PCI_BDF_SLOT_SHIFT               = 3U;
+static constexpr uint32_t NV_PCI_DEVID_SHIFT                  = 16U;
+static constexpr uint8_t  NV_PCI_CFG_SUBSYS_ID_OFF            = 0x2CU;
+static constexpr uint64_t NV_HOST_MAX_USER_VA                 = 0x00007FFFFFFFFFFFULL;
+static constexpr uint32_t NV_PCI_CFG_MIRROR_BASE              = 0x088000U;
+static constexpr uint32_t NV_PCI_CFG_MIRROR_SIZE              = 0x001000U;
+/* Chipset PDB properties (OpenRM chipset.c:clSyncWithGsp). */
+static constexpr uint64_t NV_CL_PDB_PCIE_CONFIG_ACCESSIBLE    = 1ULL << 0;
+static constexpr uint64_t NV_CL_PDB_ASPM_L0S_DISABLED         = 1ULL << 8;
+static constexpr uint64_t NV_CL_PDB_ASPM_L1_DISABLED          = 1ULL << 9;
+static constexpr uint64_t NV_CL_PDB_CHIPSET_IO_COHERENT       = 1ULL << 32;
+
+/* PCIe Express Link Capabilities (MLS) and Link Status (CLS / NLW) masks. */
+static constexpr uint32_t PCI_EXP_LNKCAP_MLS_MASK             = 0x000FU;
+static constexpr uint16_t PCI_EXP_LNKSTA_CLS_MASK             = 0x000FU;
+static constexpr uint32_t PCI_EXP_LNKSTA_NLW_SHIFT            = 4U;
+static constexpr uint16_t PCI_EXP_LNKSTA_NLW_MASK             = 0x003FU;
+static constexpr uint32_t PCIE_SPEED_GEN1                     = 1U;
+static constexpr uint32_t PCIE_SPEED_GEN5                     = 5U;
+
+/* SET_REGISTRY DWORD entry encoding and RMPcieLinkSpeed bitflags. */
+static constexpr uint8_t  NV_REG_ENTRY_TYPE_DWORD             = 1U;
+static constexpr uint32_t NV_REG_DWORD_SIZE                   = 4U;
+static constexpr uint32_t NV_REG_PCIE_SPEED_ALLOW_GEN2        = 0x00000001U;
+static constexpr uint32_t NV_REG_PCIE_SPEED_ALLOW_GEN3        = 0x00000004U;
+static constexpr uint32_t NV_REG_PCIE_SPEED_ALLOW_GEN4        = 0x00000010U;
+static constexpr uint32_t NV_REG_PCIE_SPEED_LOCK_AT_LOAD      = 0x80000000U;
+static constexpr uint32_t NV_REG_PCIE_LINK_SPEED_GEN4_LOCK    =
+    NV_REG_PCIE_SPEED_LOCK_AT_LOAD | NV_REG_PCIE_SPEED_ALLOW_GEN4 |
+    NV_REG_PCIE_SPEED_ALLOW_GEN3 | NV_REG_PCIE_SPEED_ALLOW_GEN2;
+static constexpr uint32_t NV_RUSD_POLL_INTERVAL_MS            = 100U;
+
+/* LibOS init arguments, RPC queue sizing, and top-of-VRAM WPR2 layout parameters. */
+static constexpr int      LIBOS_ID8_MAX_CHARS                 = 8;
+static constexpr uint8_t  LIBOS_MEM_REGION_CONTIGUOUS         = 1U;
+static constexpr uint8_t  LIBOS_MEM_REGION_LOC_SYSMEM         = 1U;
+static constexpr uint32_t LIBOS_LOG_PTE_ARRAY_OFF             = 8U; /* after 64-bit put head */
+static constexpr uint32_t GSP_RPC_QUEUE_SIZE                  = 0x40000U; /* 256 KiB per ring */
+static constexpr uint32_t GSP_LIBOS_LOG_BUF_SIZE              = 0x10000U; /* 64 KiB per log */
+
+static constexpr uint64_t NV_VGA_WORKSPACE_DEFAULT_SIZE       = 0x100000ULL; /* 1 MiB */
+static constexpr uint64_t NV_VGA_WORKSPACE_FALLBACK_SIZE      = 0x020000ULL; /* 128 KiB */
+static constexpr uint64_t NV_GSP_FRTS_SIZE                    = 0x100000ULL; /* 1 MiB */
+static constexpr uint64_t NV_GSP_NON_WPR_HEAP_SIZE            = 0x100000ULL; /* 1 MiB */
+static constexpr uint64_t NV_GSP_HEAP_OS_CARVEOUT_R570        = 22ULL << NV_MIB_SHIFT;
+static constexpr uint64_t NV_GSP_HEAP_OS_CARVEOUT_R535        = 20ULL << NV_MIB_SHIFT;
+static constexpr uint64_t NV_GSP_HEAP_BASE_OVERHEAD           = 8ULL << NV_MIB_SHIFT;
+static constexpr uint64_t NV_GSP_HEAP_MIN_R570                = 170ULL << NV_MIB_SHIFT;
+static constexpr uint64_t NV_GSP_HEAP_MIN_R535                = 84ULL << NV_MIB_SHIFT;
+static constexpr uint64_t NV_GSP_HEAP_PER_GB_VRAM             = 96ULL << NV_KIB_SHIFT;
+static constexpr uint64_t NV_GSP_HEAP_CLIENT_ALLOC_UNIT       = 48ULL << NV_KIB_SHIFT;
+static constexpr uint64_t NV_GSP_HEAP_CLIENT_ALLOC_COUNT      = 2048ULL;
+
+/* Polling limits, timeouts, and diagnostic dump constants. */
+static constexpr uint32_t NV_SEC2_BOOTER_TIMEOUT_MS           = 5000U;
+static constexpr int      NV_GSP_HANDOFF_POLL_TRIES           = 200000; /* 200k * 10 us = 2 s */
+static constexpr uint64_t NV_GSP_HANDOFF_POLL_DELAY_US        = 10ULL;
+static constexpr uint32_t GSP_INIT_DONE_TIMEOUT_MS            = 15000U;
+static constexpr uint64_t NV_BOOST_REARM_MIN_INTERVAL_US      = 15000000ULL; /* 15 s */
+static constexpr char     NV_CLK_TAG_3D_PREFIX                = '3';
+
+/* Diagnostic dump offsets into g_shm_buf when GSP_INIT_DONE times out. */
+static constexpr uint32_t GSP_SHM_CMDQ_TX_HDR_OFF             = 0x01000U;
+static constexpr uint32_t GSP_SHM_CMDQ_MSG0_OFF               = 0x02000U;
+static constexpr uint32_t GSP_SHM_MSGQ_MSG0_OFF               = 0x42000U;
+static constexpr uint32_t GSP_SHM_DIAG_MIN_SIZE               = 0x43000U;
+static constexpr uint32_t GSP_MSG_HDR_BYTES                   = 48U;
+static constexpr uint32_t GSP_MSG_RPC_LEN_DWORD_IDX           = 14U; /* (48 + 8) / 4 */
+static constexpr uint32_t GSP_MSG_DIAG_MAX_QWORDS             = 512U;
+static constexpr uint32_t GSP_DUMP_LOGINIT_MAX_QWORDS         = 400U;
+static constexpr uint32_t GSP_DUMP_LOG_TAIL_QWORDS            = 128U;
+static constexpr uint32_t GSP_LOG_BUF_MIN_BYTES               = 2U * NV_QWORD_BYTES;
 
 struct nvfw_bin_hdr {
   uint32_t bin_magic;
@@ -97,6 +313,10 @@ struct rm_riscv_ucode_desc {
   uint32_t bSignedAsCode;
 };
 
+/*
+ * 256-byte WPR2 metadata handoff structure shared between the host driver,
+ * SEC2 HS booter_load, and GSP-RM (OpenRM GspFwWprMeta, revision 1).
+ */
 struct gsp_wpr_meta {
   uint64_t magic;
   uint64_t revision;
@@ -138,7 +358,8 @@ struct gsp_wpr_meta {
   uint32_t pmuReservedSize;
   uint64_t verified;
 };
-_Static_assert(sizeof(struct gsp_wpr_meta) == 256, "GspFwWprMeta must be 256 bytes");
+_Static_assert(sizeof(struct gsp_wpr_meta) == GSP_WPR_META_ABI_SIZE,
+               "GspFwWprMeta must be 256 bytes");
 
 struct libos_mem_region_arg {
   uint64_t id8;
@@ -263,6 +484,12 @@ struct gsp_system_info_r535 {
   struct nv_vf_info gspVFInfo;
 };
 
+/*
+ * OpenRM 570.144 GspSystemInfo RPC payload (exact 928-byte wire ABI).
+ * Compared to r535, r570 adds PCI IDs, pcieConfigRegLinkCap, clPdbProperties
+ * flags, feature booleans, and hostPageSize — pcieConfigRegLinkCap and
+ * clPdbProperties are critical for PCIe Gen4 negotiation and coherent sysmem.
+ */
 struct gsp_system_info_r570 {
   uint64_t gpuPhysAddr;
   uint64_t gpuPhysFbAddr;
@@ -313,7 +540,7 @@ struct gsp_system_info_r570 {
   uint8_t  bRouteDispIntrsToCPU;
   uint64_t hostPageSize;
 };
-_Static_assert(sizeof(struct gsp_system_info_r570) == 928,
+_Static_assert(sizeof(struct gsp_system_info_r570) == GSP_SYSINFO_R570_ABI_SIZE,
                "GspSystemInfo r570 must be 928 bytes");
 
 struct fb_region_info_entry {
@@ -329,15 +556,15 @@ struct fb_region_info_entry {
 
 struct fb_region_info_params {
   uint32_t numFBRegions;
-  struct fb_region_info_entry fbRegion[16] __attribute__((aligned(8)));
+  struct fb_region_info_entry fbRegion[NV_FB_REGION_MAX] __attribute__((aligned(8)));
 };
 
 struct gsp_static_info_r535 {
   uint8_t  grCapsBits[23];
   struct { uint32_t index, flags, length; uint8_t data[256]; } gidInfo;
   struct { uint32_t gpcMask; } gpcInfo;
-  struct { uint32_t gpcId, tpcMask; } tpcInfo[32];
-  struct { uint32_t gpcId, zcullMask; } zcullInfo[32];
+  struct { uint32_t gpcId, tpcMask; } tpcInfo[GSP_MAX_GPCS];
+  struct { uint32_t gpcId, zcullMask; } zcullInfo[GSP_MAX_GPCS];
   struct {
     uint32_t BoardID;
     char chipSKU[4];
@@ -469,13 +696,16 @@ struct gsp_static_info_r570 {
   struct { uint32_t a, b, c; } ecidInfo[2];
   struct { uint64_t nonWprHeapOffset, frtsOffset; } fwWprLayoutOffset;
 };
-_Static_assert(sizeof(struct gsp_static_info_r570) == 1656,
+_Static_assert(sizeof(struct gsp_static_info_r570) == GSP_STATIC_INFO_R570_ABI_SIZE,
                "GspStaticConfigInfo r570 must be 1656 bytes");
-_Static_assert(__builtin_offsetof(struct gsp_static_info_r570, bar1PdeBase) == 1536,
+_Static_assert(__builtin_offsetof(struct gsp_static_info_r570, bar1PdeBase) ==
+                   GSP_STATIC_INFO_R570_BAR1_PDE_OFF,
                "bar1PdeBase offset must be 1536");
-_Static_assert(__builtin_offsetof(struct gsp_static_info_r570, bar2PdeBase) == 1544,
+_Static_assert(__builtin_offsetof(struct gsp_static_info_r570, bar2PdeBase) ==
+                   GSP_STATIC_INFO_R570_BAR2_PDE_OFF,
                "bar2PdeBase offset must be 1544");
-_Static_assert(__builtin_offsetof(struct gsp_static_info_r570, hInternalClient) == 1600,
+_Static_assert(__builtin_offsetof(struct gsp_static_info_r570, hInternalClient) ==
+                   GSP_STATIC_INFO_R570_CLIENT_OFF,
                "hInternalClient offset must be 1600");
 
 struct packed_registry_entry {
@@ -500,12 +730,12 @@ struct intr_kernel_table_entry {
 
 struct intr_kernel_table_params {
   uint32_t tableLen;
-  struct intr_kernel_table_entry table[128];
-  struct { uint8_t s, e; } subtreeMap[7];
+  struct intr_kernel_table_entry table[NV_INTR_KERNEL_TABLE_MAX];
+  struct { uint8_t s, e; } subtreeMap[NV_INTR_SUBTREE_MAP_MAX];
 };
 
 struct elf64_ehdr_nv {
-  uint8_t  e_ident[16];
+  uint8_t  e_ident[NV_ELF_NIDENT];
   uint16_t e_type;
   uint16_t e_machine;
   uint32_t e_version;
@@ -581,15 +811,15 @@ static int nv_streq(const char *a, const char *b) {
 
 static uint64_t libos_id8(const char *name) {
   uint64_t id = 0;
-  for (int i = 0; i < 8 && name[i]; i++)
-    id = (id << 8) | (uint8_t)name[i];
+  for (int i = 0; i < LIBOS_ID8_MAX_CHARS && name[i]; i++)
+    id = (id << NV_BITS_PER_BYTE) | (uint8_t)name[i];
   return id;
 }
 
 static void create_pte_array(uint64_t *ptes, uint64_t phys, uint32_t size) {
-  uint32_t n = (size + 4095U) / 4096U;
+  uint32_t n = (size + NV_PAGE_MASK) / NV_PAGE_SIZE;
   for (uint32_t i = 0; i < n; i++)
-    ptes[i] = phys + ((uint64_t)i << 12);
+    ptes[i] = phys + ((uint64_t)i << NV_PAGE_SHIFT);
 }
 
 static uint32_t popcount32(uint32_t x) {
@@ -617,8 +847,9 @@ static int open_fw_file(const char *stem, const char *ver, struct file *f_out,
       "/EXT/fw/ad102/gsp/",
       "/EXT/fw/",
   };
+  constexpr int PREFIX_COUNT = (int)(sizeof(prefixes) / sizeof(prefixes[0]));
   char path[VFS_PATH_MAX];
-  for (int p = 0; p < 3; p++) {
+  for (int p = 0; p < PREFIX_COUNT; p++) {
     memset(f_out, 0, sizeof(*f_out));
     uint32_t n = 0;
     const char *pre = prefixes[p];
@@ -648,7 +879,7 @@ static int open_fw_file(const char *stem, const char *ver, struct file *f_out,
       ext2v_close(f_out);
     }
   }
-  return -2;
+  return NV_ERR_NOENT;
 }
 
 static int load_fw_dma_file(const char *stem, const char *ver,
@@ -658,9 +889,9 @@ static int load_fw_dma_file(const char *stem, const char *ver,
   int rc = open_fw_file(stem, ver, &f, &sz);
   if (rc < 0)
     return rc;
-  if (sz == 0 || sz > 32ULL * 1024ULL * 1024ULL) {
+  if (sz == 0 || sz > NV_FW_MAX_FILE_SIZE) {
     ext2v_close(&f);
-    return -22;
+    return NV_ERR_INVAL;
   }
   rc = nv_dma_alloc(out, (uint32_t)sz);
   if (rc < 0) {
@@ -669,12 +900,14 @@ static int load_fw_dma_file(const char *stem, const char *ver,
   }
   uint64_t off = 0;
   while (off < sz) {
-    uint32_t want = (sz - off > 65536ULL) ? 65536U : (uint32_t)(sz - off);
+    uint32_t want = (sz - off > (uint64_t)NV_FW_READ_CHUNK_SIZE)
+                        ? NV_FW_READ_CHUNK_SIZE
+                        : (uint32_t)(sz - off);
     int r = ext2v_pread(&f, out->virt + off, (int)want, (int64_t)off);
     if (r <= 0) {
       nv_dma_free(out);
       ext2v_close(&f);
-      return -5;
+      return NV_ERR_IO;
     }
     off += (uint64_t)r;
   }
@@ -682,7 +915,16 @@ static int load_fw_dma_file(const char *stem, const char *ver,
   return 0;
 }
 
-/* Stream .fwimage (many 4K pages -> radix3) + .fwsignature_ad10x directly from ext2. */
+/*
+ * Stream the GSP firmware ELF directly from /EXT into a 3-level radix3 page tree
+ * expected by SEC2 booter_load (GspFwWprMeta.sysmemAddrOfRadix3Elf):
+ *   g_rx3_lvl0 (1 page) -> single 64-bit PA pointing to g_rx3_lvl1
+ *   g_rx3_lvl1 (1 page) -> up to 512 64-bit PAs pointing to g_rx3_lvl2 pages
+ *   g_rx3_lvl2 (N pages) -> 64-bit PAs of scattered 4 KiB frames holding .fwimage
+ *
+ * Also extracts .fwsignature_ad10x (256 B-aligned for Falcon DMA) and probes for
+ * Blackwell signature sections to auto-detect r570 vs r535 when no version is pinned.
+ */
 static int load_gsp_elf_radix3(const char *ver, uint64_t *fw_size_out) {
   struct file f;
   uint64_t elf_sz = 0;
@@ -693,49 +935,51 @@ static int load_gsp_elf_radix3(const char *ver, uint64_t *fw_size_out) {
   struct elf64_ehdr_nv ehdr;
   if (ext2v_pread(&f, &ehdr, sizeof(ehdr), 0) != (int)sizeof(ehdr)) {
     ext2v_close(&f);
-    return -5;
+    return NV_ERR_IO;
   }
-  if (ehdr.e_ident[0] != 0x7FU || ehdr.e_ident[1] != 'E' ||
-      ehdr.e_ident[2] != 'L' || ehdr.e_ident[3] != 'F' ||
-      ehdr.e_ident[4] != 2U || ehdr.e_shnum == 0 ||
-      ehdr.e_shstrndx >= ehdr.e_shnum) {
+  if (ehdr.e_ident[NV_ELF_EI_MAG0] != NV_ELF_MAG0 ||
+      ehdr.e_ident[NV_ELF_EI_MAG1] != NV_ELF_MAG1 ||
+      ehdr.e_ident[NV_ELF_EI_MAG2] != NV_ELF_MAG2 ||
+      ehdr.e_ident[NV_ELF_EI_MAG3] != NV_ELF_MAG3 ||
+      ehdr.e_ident[NV_ELF_EI_CLASS] != NV_ELF_CLASS_64 ||
+      ehdr.e_shnum == 0 || ehdr.e_shstrndx >= ehdr.e_shnum) {
     ext2v_close(&f);
-    return -22;
+    return NV_ERR_INVAL;
   }
 
   uint32_t shtab_sz = (uint32_t)ehdr.e_shnum * (uint32_t)sizeof(struct elf64_shdr_nv);
   struct nv_dma_buf sh_buf;
   if (nv_dma_alloc(&sh_buf, shtab_sz) < 0) {
     ext2v_close(&f);
-    return -12;
+    return NV_ERR_NOMEM;
   }
   if (ext2v_pread(&f, sh_buf.virt, (int)shtab_sz, (int64_t)ehdr.e_shoff) !=
       (int)shtab_sz) {
     nv_dma_free(&sh_buf);
     ext2v_close(&f);
-    return -5;
+    return NV_ERR_IO;
   }
 
   const struct elf64_shdr_nv *shdrs = (const struct elf64_shdr_nv *)sh_buf.virt;
   const struct elf64_shdr_nv *str_sh = &shdrs[ehdr.e_shstrndx];
-  if (str_sh->sh_size == 0 || str_sh->sh_size > 65536ULL) {
+  if (str_sh->sh_size == 0 || str_sh->sh_size > NV_ELF_SHSTRTAB_MAX_SIZE) {
     nv_dma_free(&sh_buf);
     ext2v_close(&f);
-    return -22;
+    return NV_ERR_INVAL;
   }
 
   struct nv_dma_buf str_buf;
   if (nv_dma_alloc(&str_buf, (uint32_t)str_sh->sh_size + 1U) < 0) {
     nv_dma_free(&sh_buf);
     ext2v_close(&f);
-    return -12;
+    return NV_ERR_NOMEM;
   }
   if (ext2v_pread(&f, str_buf.virt, (int)str_sh->sh_size,
                   (int64_t)str_sh->sh_offset) != (int)str_sh->sh_size) {
     nv_dma_free(&str_buf);
     nv_dma_free(&sh_buf);
     ext2v_close(&f);
-    return -5;
+    return NV_ERR_IO;
   }
 
   uint64_t img_off = 0, img_sz = 0, sig_off = 0, sig_sz = 0;
@@ -764,69 +1008,69 @@ static int load_gsp_elf_radix3(const char *ver, uint64_t *fw_size_out) {
   if (!img_sz || !sig_sz) {
     uart_puts("[NV] FAIL: ELF missing .fwimage or .fwsignature_ad10x\n");
     ext2v_close(&f);
-    return -22;
+    return NV_ERR_INVAL;
   }
 
-  /* Read .fwsignature_ad10x */
-  uint32_t sig_alloc = ((uint32_t)sig_sz + 255U) & ~255U;
+  /* Read .fwsignature_ad10x into a 256 B-aligned DMA buffer. */
+  uint32_t sig_alloc = ((uint32_t)sig_sz + NV_DMA_256B_MASK) & ~NV_DMA_256B_MASK;
   if (nv_dma_alloc(&g_sig_buf, sig_alloc) < 0) {
     ext2v_close(&f);
-    return -12;
+    return NV_ERR_NOMEM;
   }
   if (ext2v_pread(&f, g_sig_buf.virt, (int)sig_sz, (int64_t)sig_off) !=
       (int)sig_sz) {
     ext2v_close(&f);
-    return -5;
+    return NV_ERR_IO;
   }
   g_sig_buf.size = sig_alloc;
 
-  /* Stream .fwimage page by page into individual 4K frames + radix3 lvl2/1/0. */
-  uint32_t npages = (uint32_t)((img_sz + 4095ULL) / 4096ULL);
-  if (npages > 512U * 512U) {
+  /* Stream .fwimage page by page into individual 4 KiB frames + radix3 lvl2/1/0. */
+  uint32_t npages = (uint32_t)((img_sz + (uint64_t)NV_PAGE_MASK) / (uint64_t)NV_PAGE_SIZE);
+  if (npages > RADIX3_MAX_LEAF_PAGES) {
     ext2v_close(&f);
-    return -22;
+    return NV_ERR_INVAL;
   }
 
-  uint32_t lvl2_sz = (((npages * 8U) + 4095U) & ~4095U);
-  if (nv_dma_alloc(&g_rx3_lvl0, 4096U) < 0 ||
-      nv_dma_alloc(&g_rx3_lvl1, 4096U) < 0 ||
+  uint32_t lvl2_sz = (((npages * NV_PTE_SIZE) + NV_PAGE_MASK) & ~NV_PAGE_MASK);
+  if (nv_dma_alloc(&g_rx3_lvl0, NV_PAGE_SIZE) < 0 ||
+      nv_dma_alloc(&g_rx3_lvl1, NV_PAGE_SIZE) < 0 ||
       nv_dma_alloc(&g_rx3_lvl2, lvl2_sz) < 0) {
     ext2v_close(&f);
-    return -12;
+    return NV_ERR_NOMEM;
   }
 
-  g_fw_page_tbl_pages = (npages * 8U + 4095U) / 4096U;
+  g_fw_page_tbl_pages = (npages * NV_PTE_SIZE + NV_PAGE_MASK) / NV_PAGE_SIZE;
   uint64_t pa_tbl_phys = frame_alloc_contig((int)g_fw_page_tbl_pages);
   if (!pa_tbl_phys) {
     ext2v_close(&f);
-    return -12;
+    return NV_ERR_NOMEM;
   }
   g_fw_page_phys = (uint64_t *)phys_to_virt(pa_tbl_phys);
   g_fw_page_cnt = 0;
 
   *(uint64_t *)g_rx3_lvl0.virt = g_rx3_lvl1.phys;
   uint64_t *lvl1_ptes = (uint64_t *)g_rx3_lvl1.virt;
-  uint32_t lvl2_pages = lvl2_sz / 4096U;
+  uint32_t lvl2_pages = lvl2_sz / NV_PAGE_SIZE;
   for (uint32_t i = 0; i < lvl2_pages; i++)
-    lvl1_ptes[i] = g_rx3_lvl2.phys + ((uint64_t)i << 12);
+    lvl1_ptes[i] = g_rx3_lvl2.phys + ((uint64_t)i << NV_PAGE_SHIFT);
 
   uint64_t *lvl2_ptes = (uint64_t *)g_rx3_lvl2.virt;
   for (uint32_t i = 0; i < npages; i++) {
     uint64_t pa = frame_alloc();
     if (!pa) {
       ext2v_close(&f);
-      return -12;
+      return NV_ERR_NOMEM;
     }
     g_fw_page_phys[g_fw_page_cnt++] = pa;
     uint8_t *dst = (uint8_t *)phys_to_virt(pa);
-    uint64_t foff = img_off + ((uint64_t)i << 12);
-    uint64_t rem = img_sz - ((uint64_t)i << 12);
-    uint32_t want = (rem > 4096ULL) ? 4096U : (uint32_t)rem;
-    if (want < 4096U)
-      memset(dst, 0, 4096U);
+    uint64_t foff = img_off + ((uint64_t)i << NV_PAGE_SHIFT);
+    uint64_t rem = img_sz - ((uint64_t)i << NV_PAGE_SHIFT);
+    uint32_t want = (rem > (uint64_t)NV_PAGE_SIZE) ? NV_PAGE_SIZE : (uint32_t)rem;
+    if (want < NV_PAGE_SIZE)
+      memset(dst, 0, NV_PAGE_SIZE);
     if (ext2v_pread(&f, dst, (int)want, (int64_t)foff) != (int)want) {
       ext2v_close(&f);
-      return -5;
+      return NV_ERR_IO;
     }
     lvl2_ptes[i] = pa;
   }
@@ -836,6 +1080,14 @@ static int load_gsp_elf_radix3(const char *ver, uint64_t *fw_size_out) {
   return 0;
 }
 
+/*
+ * Load and execute an HS-signed booter binary (booter_load / booter_unload) on SEC2.
+ *
+ * Selects the production signature matching the GPU's FPF rollback fuse
+ * (ga100_flcn_fw_signature), patches it into DMEM at patch_loc, configures SEC2
+ * FBIF for contextless physical coherent sysmem DMA, uploads secure IMEM and
+ * DMEM, and launches HS execution with mbox0_in/mbox1_in (GspFwWprMeta PA).
+ */
 static int run_booter_on_sec2(struct nv_dma_buf *blob, uint32_t mbox0_in,
                               uint32_t mbox1_in) {
   const struct nvfw_bin_hdr *hdr = (const struct nvfw_bin_hdr *)blob->virt;
@@ -850,37 +1102,40 @@ static int run_booter_on_sec2(struct nv_dma_buf *blob, uint32_t mbox0_in,
   uint32_t cnt = *(const uint32_t *)(blob->virt + hshdr->num_sig);
   uint32_t sig_size = cnt ? (hshdr->sig_prod_size / cnt) : 0;
 
-  uint32_t fuse_ver = meta[0];
-  uint32_t engine_id = meta[1];
-  uint32_t ucode_id = meta[2];
+  uint32_t fuse_ver = meta[NVFW_HS_META_FUSE_VER_IDX];
+  uint32_t engine_id = meta[NVFW_HS_META_ENGINE_ID_IDX];
+  uint32_t ucode_id = meta[NVFW_HS_META_UCODE_ID_IDX];
 
   struct nv_dma_buf fw_img;
-  uint32_t alloc_sz = (hdr->data_size + 255U) & ~255U;
+  uint32_t alloc_sz = (hdr->data_size + NV_DMA_256B_MASK) & ~NV_DMA_256B_MASK;
   if (nv_dma_alloc(&fw_img, alloc_sz) < 0)
-    return -12;
+    return NV_ERR_NOMEM;
   memcpy(fw_img.virt, blob->virt + hdr->data_offset, hdr->data_size);
 
-  /* ga100_flcn_fw_signature */
+  /* Select production signature index from hardware FPF fuse version (ga100_flcn_fw_signature). */
   uint32_t reg_fuse = 0;
-  if (engine_id & 0x00000001U)
-    reg_fuse = nv_rd32(0x824140U + (ucode_id - 1U) * 4U);
-  else if (engine_id & 0x00000004U)
-    reg_fuse = nv_rd32(0x824100U + (ucode_id - 1U) * 4U);
-  else if (engine_id & 0x00000400U)
-    reg_fuse = nv_rd32(0x8241C0U + (ucode_id - 1U) * 4U);
+  if (engine_id & NV_FLCN_ENGINE_ID_PMU)
+    reg_fuse = nv_rd32(NV_FUSE_OPT_FPF_PMU_UCODE1_VER +
+                       (ucode_id - 1U) * NV_FUSE_UCODE_VER_STRIDE);
+  else if (engine_id & NV_FLCN_ENGINE_ID_SEC2)
+    reg_fuse = nv_rd32(NV_FUSE_OPT_FPF_SEC2_UCODE1_VER +
+                       (ucode_id - 1U) * NV_FUSE_UCODE_VER_STRIDE);
+  else if (engine_id & NV_FLCN_ENGINE_ID_GSP)
+    reg_fuse = nv_rd32(NV_FUSE_OPT_FPF_GSP_UCODE1_VER +
+                       (ucode_id - 1U) * NV_FUSE_UCODE_VER_STRIDE);
 
   int idx = (int)cnt - 1;
   if (reg_fuse) {
     uint32_t rver = (uint32_t)fls32_gsp(reg_fuse);
     if (fuse_ver < rver) {
       nv_dma_free(&fw_img);
-      return -22;
+      return NV_ERR_INVAL;
     }
     idx = (int)(fuse_ver - rver);
   }
   if (idx < 0 || (uint32_t)idx >= cnt) {
     nv_dma_free(&fw_img);
-    return -22;
+    return NV_ERR_INVAL;
   }
 
   uint32_t src_sig = hshdr->sig_prod_offset + sig_off + (uint32_t)idx * sig_size;
@@ -900,9 +1155,14 @@ static int run_booter_on_sec2(struct nv_dma_buf *blob, uint32_t mbox0_in,
 
   int rc = nv_falcon_reset_and_enable(NV_FLCN_SEC2_BASE, 1);
   if (rc == 0) {
-    nv_mask32(NV_FLCN_SEC2_BASE + 0x624U, 0x00000080U, 0x00000080U);
-    nv_wr32(NV_FLCN_SEC2_BASE + 0x10CU, 0);
-    nv_mask32(NV_FLCN_SEC2_BASE + 0x600U, 0x00010007U, 0x00000005U);
+    /* Allow physical coherent sysmem DMA without a Falcon context block. */
+    nv_mask32(NV_FLCN_SEC2_BASE + NV_PFALCON_FBIF_CTL,
+              NV_PFALCON_FBIF_CTL_ALLOW_PHYS_NO_CTX,
+              NV_PFALCON_FBIF_CTL_ALLOW_PHYS_NO_CTX);
+    nv_wr32(NV_FLCN_SEC2_BASE + NV_PFALCON_FALCON_DMACTL, 0);
+    nv_mask32(NV_FLCN_SEC2_BASE + NV_PFALCON_FBIF_TRANSCFG0,
+              NV_PFALCON_FBIF_TRANSCFG_PHYS_MASK,
+              NV_PFALCON_FBIF_TRANSCFG_COH_SYSMEM_PHYS);
     rc = nv_falcon_dma_write(NV_FLCN_SEC2_BASE, fw_img.virt, fw_img.phys,
                              imem_off, NV_FLCN_MEM_IMEM, 0, imem_sz, 1);
   }
@@ -912,51 +1172,72 @@ static int run_booter_on_sec2(struct nv_dma_buf *blob, uint32_t mbox0_in,
   }
   if (rc == 0) {
     uint32_t m0 = 0, m1 = 0;
-    rc = nv_falcon_boot_hs(NV_FLCN_SEC2_BASE, 0x1000U, dmem_sign,
+    rc = nv_falcon_boot_hs(NV_FLCN_SEC2_BASE, NV_FLCN_ADDR2_OFFSET, dmem_sign,
                            (uint16_t)engine_id, (uint8_t)ucode_id, boot_addr,
-                           mbox0_in, mbox1_in, &m0, &m1, 5000);
+                           mbox0_in, mbox1_in, &m0, &m1, NV_SEC2_BOOTER_TIMEOUT_MS);
   }
 
   nv_dma_free(&fw_img);
   return rc;
 }
 
+/*
+ * GSP sequencer CORE_RESUME step: reset GSP back to RISC-V mode, hand
+ * g_libos_buf.phys to the RISC-V bootrom via GSP FALCON_MAILBOX0/1 (lo/hi 32),
+ * kick SEC2 to complete stage-3 handoff (signaled by BSI_SECURE_SCRATCH_14
+ * bit 26), verify SEC2 MAILBOX0 == 0, and restore FALCON_OS app version.
+ */
 int nv_gsp_seq_core_resume(void) {
   int rc = nv_falcon_reset_and_enable(NV_FLCN_GSP_BASE, 0);
   if (rc < 0)
     return rc;
-  nv_mask32(NV_FLCN_GSP_BASE + 0x1668U, 0x00000111U, 0x00000111U);
+  nv_mask32(NV_FLCN_GSP_BASE + NV_PRISCV_RISCV_BCR_CTRL,
+            NV_PRISCV_BCR_CTRL_CORE_SELECT_RISCV,
+            NV_PRISCV_BCR_CTRL_CORE_SELECT_RISCV);
 
-  nv_wr32(NV_FLCN_GSP_BASE + 0x040U, (uint32_t)(g_libos_buf.phys & 0xFFFFFFFFULL));
-  nv_wr32(NV_FLCN_GSP_BASE + 0x044U, (uint32_t)(g_libos_buf.phys >> 32));
+  /* Pass 64-bit PA of LIBOS_MEMORY_REGION_INIT_ARGUMENTS in GSP MAILBOX0/1. */
+  nv_wr32(NV_FLCN_GSP_BASE + NV_PFALCON_FALCON_MAILBOX0,
+          (uint32_t)(g_libos_buf.phys & NV_LO32_MASK));
+  nv_wr32(NV_FLCN_GSP_BASE + NV_PFALCON_FALCON_MAILBOX1,
+          (uint32_t)(g_libos_buf.phys >> NV_HI32_SHIFT));
 
-  /* Start SEC2 */
-  if (nv_rd32(NV_FLCN_SEC2_BASE + 0x100U) & 0x00000040U)
-    nv_wr32(NV_FLCN_SEC2_BASE + 0x130U, 0x00000002U);
+  /* Start SEC2 via CPUCTL_ALIAS when ALIAS_EN is set, otherwise direct CPUCTL. */
+  if (nv_rd32(NV_FLCN_SEC2_BASE + NV_PFALCON_FALCON_CPUCTL) &
+      NV_PFALCON_FALCON_CPUCTL_ALIAS_EN)
+    nv_wr32(NV_FLCN_SEC2_BASE + NV_PFALCON_FALCON_CPUCTL_ALIAS,
+            NV_PFALCON_FALCON_CPUCTL_STARTCPU);
   else
-    nv_wr32(NV_FLCN_SEC2_BASE + 0x100U, 0x00000002U);
+    nv_wr32(NV_FLCN_SEC2_BASE + NV_PFALCON_FALCON_CPUCTL,
+            NV_PFALCON_FALCON_CPUCTL_STARTCPU);
 
   int ready = 0;
-  for (int i = 0; i < 200000; i++) {
-    if (nv_rd32(0x1180F8U) & 0x04000000U) {
+  for (int i = 0; i < NV_GSP_HANDOFF_POLL_TRIES; i++) {
+    if (nv_rd32(NV_PGC6_BSI_SECURE_SCRATCH_14) & NV_PGC6_BSI_SCRATCH14_STAGE3_HANDOFF) {
       ready = 1;
       break;
     }
-    nv_udelay(10);
+    nv_udelay(NV_GSP_HANDOFF_POLL_DELAY_US);
   }
   if (!ready)
-    return -110;
+    return NV_ERR_TIMEDOUT;
 
-  uint32_t mbox0 = nv_rd32(NV_FLCN_SEC2_BASE + 0x040U);
+  uint32_t mbox0 = nv_rd32(NV_FLCN_SEC2_BASE + NV_PFALCON_FALCON_MAILBOX0);
   if (mbox0)
-    return -5;
+    return NV_ERR_IO;
 
-  nv_wr32(NV_FLCN_GSP_BASE + 0x080U, g_boot_app_version);
-  return nv_gsp_riscv_active() ? 0 : -5;
+  nv_wr32(NV_FLCN_GSP_BASE + NV_PFALCON_FALCON_OS, g_boot_app_version);
+  return nv_gsp_riscv_active() ? 0 : NV_ERR_IO;
 }
 
+/*
+ * Enqueue pre-boot GSP_SET_SYSTEM_INFO (sequence=0, no reply wait).
+ * On r570 (928-byte GspSystemInfo), pcieConfigRegLinkCap informs GSP-RM of the
+ * link's max PCIe generation/width for Gen4 upshift, and clPdbProperties marks
+ * PCIe config accessible, ASPM L0s/L1 disabled, and chipset I/O coherent.
+ */
 static int send_set_system_info(void) {
-  uint64_t bdf = ((uint64_t)g_nv_hw.bus << 8) | ((uint64_t)g_nv_hw.slot << 3) |
+  uint64_t bdf = ((uint64_t)g_nv_hw.bus << NV_PCI_BDF_BUS_SHIFT) |
+                 ((uint64_t)g_nv_hw.slot << NV_PCI_BDF_SLOT_SHIFT) |
                  g_nv_hw.func;
   int err = 0;
 
@@ -964,84 +1245,95 @@ static int send_set_system_info(void) {
     struct gsp_system_info_r570 *info = (struct gsp_system_info_r570 *)
         nv_gsp_rpc_get(NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO, sizeof(*info));
     if (!info)
-      return -12;
+      return NV_ERR_NOMEM;
     info->gpuPhysAddr = g_nv_hw.bar0_phys;
     info->gpuPhysFbAddr = g_nv_hw.bar1_phys;
     info->gpuPhysInstAddr = g_nv_hw.bar2_phys;
     info->nvDomainBusDeviceFunc = bdf;
-    info->maxUserVa = 0x00007FFFFFFFFFFFULL;
-    info->pciConfigMirrorBase = 0x088000U;
-    info->pciConfigMirrorSize = 0x001000U;
-    info->PCIDeviceID = ((uint32_t)g_nv_hw.device_id << 16) | g_nv_hw.vendor_id;
-    info->PCISubDeviceID = nv_pci_read_cfg32(0x2CU);
+    info->maxUserVa = NV_HOST_MAX_USER_VA;
+    info->pciConfigMirrorBase = NV_PCI_CFG_MIRROR_BASE;
+    info->pciConfigMirrorSize = NV_PCI_CFG_MIRROR_SIZE;
+    info->PCIDeviceID =
+        ((uint32_t)g_nv_hw.device_id << NV_PCI_DEVID_SHIFT) | g_nv_hw.vendor_id;
+    info->PCISubDeviceID = nv_pci_read_cfg32(NV_PCI_CFG_SUBSYS_ID_OFF);
     info->PCIRevisionID = g_nv_hw.revision;
     info->pcieConfigRegLinkCap = nv_pci_pcie_link_cap();
-    /* PDB_PROP_CL_PCIE_CONFIG_ACCESSIBLE (0) | ASPM_L0S/L1_DISABLED (8,9) |
-     * PDB_PROP_CL_IS_CHIPSET_IO_COHERENT (32) from chipset.c:clSyncWithGsp. */
-    info->clPdbProperties =
-        (1ULL << 0) | (1ULL << 8) | (1ULL << 9) | (1ULL << 32);
+    info->clPdbProperties = NV_CL_PDB_PCIE_CONFIG_ACCESSIBLE |
+                            NV_CL_PDB_ASPM_L0S_DISABLED |
+                            NV_CL_PDB_ASPM_L1_DISABLED |
+                            NV_CL_PDB_CHIPSET_IO_COHERENT;
     info->bIsPrimary = 0;
     info->bPreserveVideoMemoryAllocations = 0;
     info->b64bBar0Supported = 0;
-    info->hostPageSize = 4096ULL;
-    (void)nv_gsp_rpc_push_reply(info, 2, 0, 0, &err);
+    info->hostPageSize = (uint64_t)NV_PAGE_SIZE;
+    (void)nv_gsp_rpc_push_reply(info, GSP_RPC_PUSH_BOOTSTRAP, 0, 0, &err);
   } else {
     struct gsp_system_info_r535 *info = (struct gsp_system_info_r535 *)
         nv_gsp_rpc_get(NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO, sizeof(*info));
     if (!info)
-      return -12;
+      return NV_ERR_NOMEM;
     info->gpuPhysAddr = g_nv_hw.bar0_phys;
     info->gpuPhysFbAddr = g_nv_hw.bar1_phys;
     info->gpuPhysInstAddr = g_nv_hw.bar2_phys;
     info->nvDomainBusDeviceFunc = bdf;
-    info->maxUserVa = 0x00007FFFFFFFFFFFULL;
-    info->pciConfigMirrorBase = 0x088000U;
-    info->pciConfigMirrorSize = 0x001000U;
-    (void)nv_gsp_rpc_push_reply(info, 2, 0, 0, &err);
+    info->maxUserVa = NV_HOST_MAX_USER_VA;
+    info->pciConfigMirrorBase = NV_PCI_CFG_MIRROR_BASE;
+    info->pciConfigMirrorSize = NV_PCI_CFG_MIRROR_SIZE;
+    (void)nv_gsp_rpc_push_reply(info, GSP_RPC_PUSH_BOOTSTRAP, 0, 0, &err);
   }
   return err;
 }
 
+/*
+ * Enqueue pre-boot SET_REGISTRY DWORD table consumed by GSP-RM during init:
+ *   - RMPcieLinkSpeed: enables Gen2/Gen3/Gen4 link transitions and locks speed
+ *     control at load (bit 31) so GSP-RM allows upshifting out of Gen1.
+ *   - RmBootGspRmWithBoostClocks: requests active boost clocks during init
+ *     instead of pinning the GPU in idle P8 clocks.
+ *   - RMRusdPollingInterval: sets RUSD telemetry refresh cadence (100 ms).
+ */
 static int send_set_registry(void) {
   static const struct {
     const char *key;
     uint32_t val;
-  } kvs[6] = {
+  } kvs[] = {
       {"RMSecBusResetEnable", 1U},
       {"RMForcePcieConfigSave", 1U},
       {"RMDevidCheckIgnore", 1U},
-      /* Allow Gen2/Gen3/Gen4 + LOCK_AT_LOAD_ENABLE (bit 31) */
-      {"RMPcieLinkSpeed", 0x80000015U},
+      {"RMPcieLinkSpeed", NV_REG_PCIE_LINK_SPEED_GEN4_LOCK},
       {"RmBootGspRmWithBoostClocks", 1U},
-      {"RMRusdPollingInterval", 100U},
+      {"RMRusdPollingInterval", NV_RUSD_POLL_INTERVAL_MS},
   };
+  constexpr uint32_t KV_COUNT = (uint32_t)(sizeof(kvs) / sizeof(kvs[0]));
+
   uint32_t str_len = 0;
-  for (int i = 0; i < 6; i++)
+  for (uint32_t i = 0; i < KV_COUNT; i++)
     str_len += nv_strlen(kvs[i].key) + 1U;
   uint32_t tbl_sz = (uint32_t)sizeof(struct packed_registry_table) +
-                    6U * (uint32_t)sizeof(struct packed_registry_entry) + str_len;
+                    KV_COUNT * (uint32_t)sizeof(struct packed_registry_entry) +
+                    str_len;
 
   struct packed_registry_table *tbl = (struct packed_registry_table *)
       nv_gsp_rpc_get(NV_VGPU_MSG_FUNCTION_SET_REGISTRY, tbl_sz);
   if (!tbl)
-    return -12;
+    return NV_ERR_NOMEM;
 
   tbl->size = tbl_sz;
-  tbl->numEntries = 6U;
+  tbl->numEntries = KV_COUNT;
   uint32_t str_off = (uint32_t)sizeof(struct packed_registry_table) +
-                     6U * (uint32_t)sizeof(struct packed_registry_entry);
-  for (int i = 0; i < 6; i++) {
+                     KV_COUNT * (uint32_t)sizeof(struct packed_registry_entry);
+  for (uint32_t i = 0; i < KV_COUNT; i++) {
     uint32_t klen = nv_strlen(kvs[i].key) + 1U;
     tbl->entries[i].nameOffset = str_off;
-    tbl->entries[i].type = 1U; /* REGISTRY_TABLE_ENTRY_TYPE_DWORD */
+    tbl->entries[i].type = NV_REG_ENTRY_TYPE_DWORD;
     tbl->entries[i].data = kvs[i].val;
-    tbl->entries[i].length = 4U;
+    tbl->entries[i].length = NV_REG_DWORD_SIZE;
     memcpy((uint8_t *)tbl + str_off, kvs[i].key, klen);
     str_off += klen;
   }
 
   int err = 0;
-  (void)nv_gsp_rpc_push_reply(tbl, 2, 0, 0, &err);
+  (void)nv_gsp_rpc_push_reply(tbl, GSP_RPC_PUSH_BOOTSTRAP, 0, 0, &err);
   return err;
 }
 
@@ -1101,14 +1393,14 @@ static int fetch_static_info_and_intr(uint64_t heap_addr) {
                                  ? (uint32_t)sizeof(struct gsp_static_info_r570)
                                  : (uint32_t)sizeof(struct gsp_static_info_r535));
   if (!req)
-    return -12;
+    return NV_ERR_NOMEM;
 
   int err = 0;
   uint32_t expect = g_is_r570 ? (uint32_t)sizeof(struct gsp_static_info_r570)
                               : (uint32_t)sizeof(struct gsp_static_info_r535);
-  void *rep = nv_gsp_rpc_push_reply(req, 1, expect, 0, &err);
+  void *rep = nv_gsp_rpc_push_reply(req, GSP_RPC_WAIT_REPLY, expect, 0, &err);
   if (!rep)
-    return err ? err : -5;
+    return err ? err : NV_ERR_IO;
 
   if (g_is_r570) {
     const struct gsp_static_info_r570 *s = (const struct gsp_static_info_r570 *)rep;
@@ -1122,23 +1414,23 @@ static int fetch_static_info_and_intr(uint64_t heap_addr) {
     uart_puts(" bar2=");
     uart_print_hex(g_nv_hw.bar2_pde_base);
     uart_puts(" b2blk=");
-    uart_print_hex(nv_rd32(0xB80F48U));
+    uart_print_hex(nv_rd32(NV_VFN_BAR2_BLOCK));
     uart_puts("\n");
     g_nv_hw.fbp_count = popcount32((uint32_t)s->fbp_mask) +
-                        popcount32((uint32_t)(s->fbp_mask >> 32));
+                        popcount32((uint32_t)(s->fbp_mask >> NV_HI32_SHIFT));
     nv_strcpy(g_nv_hw.gpu_name, s->gpuNameString, sizeof(g_nv_hw.gpu_name));
     record_fb_regions(&s->fbRegionInfoParams, heap_addr);
     nv_gsp_rpc_done(rep);
 
-    /* Query GPC + TPC masks via internal RM controls on r570 */
+    /* Query GPC + TPC masks via internal RM controls on r570. */
     struct { uint32_t gpcMask; } gpc_p = {0};
     if (nv_gsp_rm_ctrl(g_nv_hw.internal_client, g_nv_hw.internal_subdevice,
                        NV2080_CTRL_CMD_GPU_GET_FERMI_GPC_INFO, &gpc_p,
                        sizeof(gpc_p)) == 0) {
-      for (int g = 0; g < 32; g++) {
+      for (uint32_t g = 0; g < GSP_MAX_GPCS; g++) {
         if (gpc_p.gpcMask & (1U << g)) {
           g_nv_hw.gpc_count++;
-          struct { uint32_t gpcId, tpcMask; } tpc_p = {(uint32_t)g, 0};
+          struct { uint32_t gpcId, tpcMask; } tpc_p = {g, 0};
           if (nv_gsp_rm_ctrl(g_nv_hw.internal_client,
                              g_nv_hw.internal_subdevice,
                              NV2080_CTRL_CMD_GPU_GET_FERMI_TPC_INFO, &tpc_p,
@@ -1159,12 +1451,12 @@ static int fetch_static_info_and_intr(uint64_t heap_addr) {
     uart_puts(" bar2=");
     uart_print_hex(g_nv_hw.bar2_pde_base);
     uart_puts(" b2blk=");
-    uart_print_hex(nv_rd32(0xB80F48U));
+    uart_print_hex(nv_rd32(NV_VFN_BAR2_BLOCK));
     uart_puts("\n");
     g_nv_hw.fbp_count = popcount32(s->fbp_mask);
     nv_strcpy(g_nv_hw.gpu_name, s->gpuNameString, sizeof(g_nv_hw.gpu_name));
     record_fb_regions(&s->fbRegionInfoParams, heap_addr);
-    for (int g = 0; g < 32; g++) {
+    for (uint32_t g = 0; g < GSP_MAX_GPCS; g++) {
       if (s->gpcInfo.gpcMask & (1U << g)) {
         g_nv_hw.gpc_count++;
         g_nv_hw.tpc_count += popcount32(s->tpcInfo[g].tpcMask);
@@ -1181,17 +1473,20 @@ static int fetch_static_info_and_intr(uint64_t heap_addr) {
     if (nv_gsp_rm_ctrl(g_nv_hw.internal_client, g_nv_hw.internal_subdevice,
                        NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE, kt,
                        sizeof(*kt)) == 0) {
-      uint32_t nonstall_vecs[128];
+      uint32_t nonstall_vecs[NV_INTR_KERNEL_TABLE_MAX];
       uint32_t ns_nr = 0;
-      uint32_t gsp_stall = 0xFFFFFFFFU;
-      uint32_t len = kt->tableLen < 128U ? kt->tableLen : 128U;
+      uint32_t gsp_stall = NV_INTR_VECTOR_INVALID;
+      uint32_t len = kt->tableLen < NV_INTR_KERNEL_TABLE_MAX
+                         ? kt->tableLen
+                         : NV_INTR_KERNEL_TABLE_MAX;
       for (uint32_t i = 0; i < len; i++) {
         uint16_t eidx = kt->table[i].engineIdx;
-        if (eidx == 50U /* MC_ENGINE_IDX_GSP */) {
+        if (eidx == MC_ENGINE_IDX_GSP) {
           gsp_stall = kt->table[i].vectorStall;
           nv_intr_register_gsp(gsp_stall);
         }
-        if (kt->table[i].vectorNonStall != 0xFFFFFFFFU && ns_nr < 128U) {
+        if (kt->table[i].vectorNonStall != NV_INTR_VECTOR_INVALID &&
+            ns_nr < NV_INTR_KERNEL_TABLE_MAX) {
           nonstall_vecs[ns_nr++] = kt->table[i].vectorNonStall;
         }
       }
@@ -1204,7 +1499,9 @@ static int fetch_static_info_and_intr(uint64_t heap_addr) {
       uart_puts(" nonstall=");
       print_int((int)ns_nr);
       uart_puts("\n");
-      nv_wr32(NV_FLCN_GSP_BASE + 0x0004U, 0x00000040U);
+      /* Clear latched GSP SWGEN0 interrupt so subsequent msgq notifications fire. */
+      nv_wr32(NV_FLCN_GSP_BASE + NV_PFALCON_FALCON_IRQSCLR,
+              NV_PFALCON_FALCON_IRQSCLR_SWGEN0);
     }
     nv_dma_free(&ktbl_buf);
   }
@@ -1212,16 +1509,54 @@ static int fetch_static_info_and_intr(uint64_t heap_addr) {
   return 0;
 }
 
-/* ---- GSP-RM User Shared Data (NV00DE / RUSD) live clock telemetry ---- */
+/*
+ * ---- GSP-RM User Shared Data (NV00DE / RUSD) live telemetry ----
+ *
+ * GSP-RM periodically DMA-writes clock, P-state, utilization, power, thermal,
+ * and PCIe telemetry into a host-allocated 4 KiB page (g_rusd_buf). Each record
+ * begins with a 64-bit seqlock timestamp `ts`:
+ *   - 0 or ~0ULL: record not yet populated
+ *   - >= RUSD_SEQ_START with bit 0 set: GSP writer in progress (torn read)
+ * Readers flush cache lines covering the shared page (for non-snooped DMA),
+ * read `ts`, copy the record, and verify `ts` is valid and unchanged.
+ */
 
-#define NV00DE_RUSD_POLL_CLOCK   0x01ULL
-#define NV00DE_RUSD_POLL_PERF    0x02ULL
-#define NV00DE_RUSD_POLL_MEMORY  0x04ULL
-#define NV00DE_RUSD_POLL_POWER   0x08ULL
-#define NV00DE_RUSD_POLL_THERMAL 0x10ULL
-#define NV00DE_RUSD_POLL_PCI     0x20ULL
+static constexpr uint64_t NV00DE_RUSD_POLL_CLOCK   = 0x01ULL;
+static constexpr uint64_t NV00DE_RUSD_POLL_PERF    = 0x02ULL;
+static constexpr uint64_t NV00DE_RUSD_POLL_MEMORY  = 0x04ULL;
+static constexpr uint64_t NV00DE_RUSD_POLL_POWER   = 0x08ULL;
+static constexpr uint64_t NV00DE_RUSD_POLL_THERMAL = 0x10ULL;
+static constexpr uint64_t NV00DE_RUSD_POLL_PCI     = 0x20ULL;
+static constexpr uint64_t NV00DE_RUSD_POLL_ALL     =
+    NV00DE_RUSD_POLL_CLOCK | NV00DE_RUSD_POLL_PERF | NV00DE_RUSD_POLL_MEMORY |
+    NV00DE_RUSD_POLL_POWER | NV00DE_RUSD_POLL_THERMAL | NV00DE_RUSD_POLL_PCI;
 
-#define RUSD_SEQ_START           0xFF00000000000000ULL
+static constexpr uint64_t RUSD_SEQ_START           = 0xFF00000000000000ULL;
+static constexpr uint64_t RUSD_TS_UNSET_ALL_ONES   = ~0ULL;
+static constexpr uint64_t RUSD_TS_WRITER_ACTIVE    = 1ULL;
+static constexpr int      RUSD_SEQLOCK_MAX_RETRIES = 10;
+
+static constexpr uint32_t RUSD_CLK_DOMAIN_COUNT    = 4U;
+static constexpr uint32_t RUSD_CLK_IDX_GRAPHICS    = 0U;
+static constexpr uint32_t RUSD_CLK_IDX_MEMORY      = 1U;
+static constexpr uint32_t RUSD_CLK_IDX_VIDEO       = 2U;
+static constexpr uint32_t RUSD_CLK_IDX_SM          = 3U;
+static constexpr uint32_t RUSD_ENG_UTIL_COUNT      = 4U;
+static constexpr uint32_t RUSD_ECC_UNIT_COUNT      = 3U;
+static constexpr uint32_t RUSD_TEMP_SENSOR_COUNT   = 2U;
+static constexpr uint32_t RUSD_TEMP_IDX_GPU        = 0U;
+static constexpr int      RUSD_TEMP_FIXED_FRAC_BITS = 8; /* 24.8 signed deg C */
+static constexpr uint32_t RUSD_ROW_REMAP_HIST_LEN  = 5U;
+static constexpr uint32_t RUSD_PCIE_DATA_WORDS     = 9U;
+static constexpr uint32_t RUSD_PCIE_DATA_IDX_GEN   = 0U;
+
+static constexpr uint32_t RUSD_OFF_CLK_PUBLIC_INFOS = 72U;
+static constexpr uint32_t RUSD_OFF_PERF_CUR_PSTATE  = 264U;
+static constexpr uint32_t RUSD_OFF_AVG_POWER_USAGE  = 368U;
+
+static constexpr int      RUSD_BOOST_WAIT_POLLS     = 150; /* 150 * 2 ms = 300 ms */
+static constexpr uint64_t RUSD_BOOST_WAIT_STEP_MS   = 2ULL;
+static constexpr uint32_t RUSD_CLK_CLFLUSH_BYTES    = 32U;
 
 struct nv_rusd_bar1_info {
   volatile uint64_t ts;
@@ -1247,7 +1582,7 @@ struct nv_rusd_gr_info {
 
 struct nv_rusd_clk_public_infos {
   volatile uint64_t ts;
-  uint32_t targetClkMHz[4]; /* 0=GRAPHICS, 1=MEMORY, 2=VIDEO, 3=SM */
+  uint32_t targetClkMHz[RUSD_CLK_DOMAIN_COUNT]; /* 0=GRAPHICS, 1=MEMORY, 2=VIDEO, 3=SM */
 };
 
 struct nv_rusd_clk_throttle {
@@ -1262,7 +1597,7 @@ struct nv_rusd_perf_util {
   struct {
     uint32_t clkPercentBusy;
     uint32_t samplingPeriodUs;
-  } engUtil[4];
+  } engUtil[RUSD_ENG_UTIL_COUNT];
 };
 
 struct nv_rusd_mem_ecc {
@@ -1272,7 +1607,7 @@ struct nv_rusd_mem_ecc {
     uint64_t correctedAggregate;
     uint64_t uncorrectedVolatile;
     uint64_t uncorrectedAggregate;
-  } count[3];
+  } count[RUSD_ECC_UNIT_COUNT];
 };
 
 struct nv_rusd_cur_pstate {
@@ -1293,7 +1628,7 @@ struct nv_rusd_temperature {
 
 struct nv_rusd_mem_row_remap {
   volatile uint64_t ts;
-  uint32_t hist[5];
+  uint32_t hist[RUSD_ROW_REMAP_HIST_LEN];
   uint32_t corrRows;
   uint32_t uncorrRows;
   uint8_t isPending;
@@ -1316,7 +1651,7 @@ struct nv_rusd_inst_power {
 
 struct nv_rusd_pcie_data {
   volatile uint64_t ts;
-  uint32_t data[9];
+  uint32_t data[RUSD_PCIE_DATA_WORDS];
 };
 
 struct nv_rusd_shared_data {
@@ -1330,38 +1665,38 @@ struct nv_rusd_shared_data {
   struct nv_rusd_mem_ecc memEcc __attribute__((aligned(8)));
   struct nv_rusd_cur_pstate perfCurrentPstate __attribute__((aligned(8)));
   struct nv_rusd_power_limits powerLimitGpu __attribute__((aligned(8)));
-  struct nv_rusd_temperature temperatures[2] __attribute__((aligned(8)));
+  struct nv_rusd_temperature temperatures[RUSD_TEMP_SENSOR_COUNT] __attribute__((aligned(8)));
   struct nv_rusd_mem_row_remap memRowRemap __attribute__((aligned(8)));
   struct nv_rusd_avg_power avgPowerUsage __attribute__((aligned(8)));
   struct nv_rusd_inst_power instPowerUsage __attribute__((aligned(8)));
   struct nv_rusd_pcie_data pciBusData __attribute__((aligned(8)));
 };
 
-_Static_assert(sizeof(struct nv_rusd_shared_data) <= 4096U, "RUSD size");
+_Static_assert(sizeof(struct nv_rusd_shared_data) <= NV_PAGE_SIZE, "RUSD size");
 _Static_assert(__builtin_offsetof(struct nv_rusd_shared_data,
-                                  clkPublicDomainInfos) == 72U,
+                                  clkPublicDomainInfos) == RUSD_OFF_CLK_PUBLIC_INFOS,
                "RUSD clkPublicDomainInfos offset");
 _Static_assert(__builtin_offsetof(struct nv_rusd_shared_data,
-                                  perfCurrentPstate) == 264U,
+                                  perfCurrentPstate) == RUSD_OFF_PERF_CUR_PSTATE,
                "RUSD perfCurrentPstate offset");
 _Static_assert(__builtin_offsetof(struct nv_rusd_shared_data,
-                                  avgPowerUsage) == 368U,
+                                  avgPowerUsage) == RUSD_OFF_AVG_POWER_USAGE,
                "RUSD avgPowerUsage offset");
 
 static struct nv_dma_buf g_rusd_buf;
 static int g_rusd_active;
 
 static int rusd_ts_valid(uint64_t ts) {
-  if (ts == 0ULL || ts == ~0ULL)
+  if (ts == 0ULL || ts == RUSD_TS_UNSET_ALL_ONES)
     return 0;
-  if (ts >= RUSD_SEQ_START && (ts & 1ULL))
+  if (ts >= RUSD_SEQ_START && (ts & RUSD_TS_WRITER_ACTIVE))
     return 0;
   return 1;
 }
 
 static int rusd_read_field(const void *src, void *dst, uint32_t len) {
   const volatile uint64_t *ts_ptr = (const volatile uint64_t *)src;
-  for (int attempt = 0; attempt < 10; attempt++) {
+  for (int attempt = 0; attempt < RUSD_SEQLOCK_MAX_RETRIES; attempt++) {
     uint64_t ts0 = *ts_ptr;
     __asm__ volatile("lfence" ::: "memory");
     if (!rusd_ts_valid(ts0))
@@ -1378,10 +1713,10 @@ static int init_rusd_telemetry(void) {
   if (g_rusd_active)
     return 0;
   if (!g_nv_hw.internal_client || !g_nv_hw.internal_subdevice)
-    return -19;
-  if (nv_dma_alloc(&g_rusd_buf, 4096U) < 0)
-    return -12;
-  nv_clflush_range(g_rusd_buf.virt, 4096U);
+    return NV_ERR_NODEV;
+  if (nv_dma_alloc(&g_rusd_buf, NV_PAGE_SIZE) < 0)
+    return NV_ERR_NOMEM;
+  nv_clflush_range(g_rusd_buf.virt, NV_PAGE_SIZE);
 
   struct {
     uint64_t physAddr;
@@ -1402,10 +1737,8 @@ static int init_rusd_telemetry(void) {
     uint32_t pollFrequencyMs;
     uint32_t pad;
   } poll_p = {
-      NV00DE_RUSD_POLL_CLOCK | NV00DE_RUSD_POLL_PERF |
-          NV00DE_RUSD_POLL_MEMORY | NV00DE_RUSD_POLL_POWER |
-          NV00DE_RUSD_POLL_THERMAL | NV00DE_RUSD_POLL_PCI,
-      100U,
+      NV00DE_RUSD_POLL_ALL,
+      NV_RUSD_POLL_INTERVAL_MS,
       0U,
   };
   int poll_rc = nv_gsp_rm_ctrl(
@@ -1424,10 +1757,10 @@ static int init_rusd_telemetry(void) {
 
 int nv_gsp_get_clocks(struct nv_clock_info *out) {
   if (!out)
-    return -22;
+    return NV_ERR_INVAL;
   memset(out, 0, sizeof(*out));
   if (!g_rusd_active || !g_rusd_buf.virt)
-    return -19;
+    return NV_ERR_NODEV;
 
   nv_clflush_range(g_rusd_buf.virt, sizeof(struct nv_rusd_shared_data));
   const struct nv_rusd_shared_data *sd =
@@ -1436,10 +1769,10 @@ int nv_gsp_get_clocks(struct nv_clock_info *out) {
   struct nv_rusd_clk_public_infos clk;
   if (rusd_read_field(&sd->clkPublicDomainInfos, &clk, sizeof(clk))) {
     out->valid = 1;
-    out->gpc_mhz = clk.targetClkMHz[0];
-    out->mclk_mhz = clk.targetClkMHz[1];
-    out->video_mhz = clk.targetClkMHz[2];
-    out->sm_mhz = clk.targetClkMHz[3];
+    out->gpc_mhz = clk.targetClkMHz[RUSD_CLK_IDX_GRAPHICS];
+    out->mclk_mhz = clk.targetClkMHz[RUSD_CLK_IDX_MEMORY];
+    out->video_mhz = clk.targetClkMHz[RUSD_CLK_IDX_VIDEO];
+    out->sm_mhz = clk.targetClkMHz[RUSD_CLK_IDX_SM];
   }
 
   struct nv_rusd_cur_pstate pst;
@@ -1456,6 +1789,11 @@ int nv_gsp_get_clocks(struct nv_clock_info *out) {
     out->mem_busy_pct = util.memoryPercentBusy;
   }
 
+  /*
+   * Ada workstation cards (e.g. RTX 6000 Ada) report total board/module power
+   * in instModulePower/averageModulePower while leaving the legacy GPU-only
+   * fields at zero, so prefer module power before falling back to GPU power.
+   */
   struct nv_rusd_avg_power avg_pwr;
   struct nv_rusd_inst_power inst_pwr;
   int got_avg = rusd_read_field(&sd->avgPowerUsage, &avg_pwr, sizeof(avg_pwr));
@@ -1474,18 +1812,25 @@ int nv_gsp_get_clocks(struct nv_clock_info *out) {
     out->power_limit_mw = lim.enforcedmW ? lim.enforcedmW : lim.requestedmW;
 
   struct nv_rusd_temperature temp;
-  if (rusd_read_field(&sd->temperatures[0], &temp, sizeof(temp)))
-    out->temp_c = temp.temperature >> 8;
+  if (rusd_read_field(&sd->temperatures[RUSD_TEMP_IDX_GPU], &temp, sizeof(temp)))
+    out->temp_c = temp.temperature >> RUSD_TEMP_FIXED_FRAC_BITS;
 
   uint16_t lnk_sta = nv_pci_pcie_link_sta();
   if (lnk_sta) {
-    out->pcie_gen = (uint32_t)(lnk_sta & 0xFU);
-    out->pcie_width = (uint32_t)((lnk_sta >> 4) & 0x3FU);
+    out->pcie_gen = (uint32_t)(lnk_sta & PCI_EXP_LNKSTA_CLS_MASK);
+    out->pcie_width =
+        (uint32_t)((lnk_sta >> PCI_EXP_LNKSTA_NLW_SHIFT) & PCI_EXP_LNKSTA_NLW_MASK);
   }
 
-  return out->valid ? 0 : -11;
+  return out->valid ? 0 : NV_ERR_AGAIN;
 }
 
+/*
+ * Assert AC power state and apply (or clear) a P0 performance boost via GSP-RM.
+ * Tries BOOST_SET_3X first with boostDuration=3599 s (OpenRM strictly requires
+ * `< 3600`), then retries with INFINITE, falling back to BOOST_SET_2X and the
+ * legacy PERF_BOOST control if older firmware rejects 3X.
+ */
 static int nv_perf_boost_apply(int enable, uint32_t *used_cmd_out, int *ac_rc_out) {
   struct { uint32_t powerState; } pwr = { NV2080_CTRL_PERF_POWER_SOURCE_AC };
   int ac_rc = nv_gsp_rm_ctrl(g_nv_hw.internal_client, g_nv_hw.internal_subdevice,
@@ -1495,7 +1840,7 @@ static int nv_perf_boost_apply(int enable, uint32_t *used_cmd_out, int *ac_rc_ou
     *ac_rc_out = ac_rc;
 
   uint32_t used_cmd = 0;
-  int rc = -22;
+  int rc = NV_ERR_INVAL;
 
   if (enable) {
     struct {
@@ -1580,7 +1925,7 @@ static int nv_perf_boost_apply(int enable, uint32_t *used_cmd_out, int *ac_rc_ou
 void nv_gsp_log_clocks(const char *tag) {
   struct nv_clock_info ci;
   int rc = nv_gsp_get_clocks(&ci);
-  if (rc < 0 && rc != -11)
+  if (rc < 0 && rc != NV_ERR_AGAIN)
     return;
 
   uint32_t bus_gen = 0;
@@ -1589,7 +1934,7 @@ void nv_gsp_log_clocks(const char *tag) {
         (const struct nv_rusd_shared_data *)g_rusd_buf.virt;
     struct nv_rusd_pcie_data pd;
     if (rusd_read_field(&sd->pciBusData, &pd, sizeof(pd)))
-      bus_gen = pd.data[0];
+      bus_gen = pd.data[RUSD_PCIE_DATA_IDX_GEN];
   }
 
   uart_puts("[NV] CLK(");
@@ -1609,7 +1954,7 @@ void nv_gsp_log_clocks(const char *tag) {
   uart_puts("% pwr=");
   print_int((int)ci.power_mw);
   uart_puts("mW/");
-  print_int((int)(ci.power_limit_mw / 1000U));
+  print_int((int)(ci.power_limit_mw / NV_MW_PER_WATT));
   uart_puts("W temp=");
   print_int((int)ci.temp_c);
   uart_puts("C pcie=Gen");
@@ -1624,13 +1969,20 @@ void nv_gsp_log_clocks(const char *tag) {
   uart_print_hex(ci.throttle);
   uart_puts("\n");
 
-  if (tag && tag[0] == '3' && ci.valid && ci.pstate != 0x1U &&
+  /*
+   * During 3D workload telemetry (tags starting with '3'), re-arm P0 perf boost
+   * if the GPU has dropped out of P0 (e.g. boost window expired). Lockless
+   * relaxed CAS rate-limits re-arming to once per 15 s without introducing a
+   * logging lock that could contend or deadlock across concurrent callers.
+   */
+  if (tag && tag[0] == NV_CLK_TAG_3D_PREFIX && ci.valid &&
+      ci.pstate != NV2080_CTRL_PERF_PSTATES_P0 &&
       g_nv_hw.internal_client && g_nv_hw.internal_subdevice) {
     extern uint64_t timer_get_us(void);
     static uint64_t g_last_rearm_us;
     uint64_t now = timer_get_us();
     uint64_t prev = __atomic_load_n(&g_last_rearm_us, __ATOMIC_RELAXED);
-    if (now >= prev + 15000000ULL &&
+    if (now >= prev + NV_BOOST_REARM_MIN_INTERVAL_US &&
         __atomic_compare_exchange_n(&g_last_rearm_us, &prev, now, 0,
                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
       uint32_t cmd = 0;
@@ -1641,7 +1993,7 @@ void nv_gsp_log_clocks(const char *tag) {
 
 int nv_perf_boost(int enable) {
   if (!g_nv_hw.internal_client || !g_nv_hw.internal_subdevice)
-    return -19;
+    return NV_ERR_NODEV;
 
   uint32_t pll_before = nv_rd32(NV_PTRIM_SYS_GPCPLL_COEFF);
   struct { uint32_t currPstate; } pstate_before = {0}, pstate_after = {0};
@@ -1681,9 +2033,10 @@ int nv_perf_boost(int enable) {
     const struct nv_rusd_shared_data *sd =
         (const struct nv_rusd_shared_data *)g_rusd_buf.virt;
     uint64_t ts0 = sd->clkPublicDomainInfos.ts;
-    for (int t = 0; t < 150; t++) {
-      nv_mdelay(2);
-      nv_clflush_range((const void *)&sd->clkPublicDomainInfos, 32U);
+    for (int t = 0; t < RUSD_BOOST_WAIT_POLLS; t++) {
+      nv_mdelay(RUSD_BOOST_WAIT_STEP_MS);
+      nv_clflush_range((const void *)&sd->clkPublicDomainInfos,
+                       RUSD_CLK_CLFLUSH_BYTES);
       uint64_t ts1 = sd->clkPublicDomainInfos.ts;
       if (rusd_ts_valid(ts1) && ts1 != ts0)
         break;

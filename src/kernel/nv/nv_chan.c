@@ -1,7 +1,7 @@
 /*
  * nv_chan.c - GSP-backed FIFO channels (0xC56F/0xC76F/0xC86F), GPFIFO + USERD
  *             + BAR0 doorbell (0xbb0090), engine object allocation (CE, 3D,
- *             Compute), 64-bit semaphore submit, and M3 Copy Engine self-test.
+ *             Compute), 64-bit semaphore submit, and M3/M4 self-test.
  */
 
 #ifdef __x86_64__
@@ -16,99 +16,232 @@ extern void uart_puts(const char *s);
 extern void uart_print_hex(uint64_t v);
 extern void print_int(int v);
 
-/* ---- OpenRM 535.113.01 / 570.144 Parameter Structures & Class IDs ------- */
+/* ---- OpenRM 535.113.01 / 570.144 Class IDs & Control Opcodes ------------ */
 
-#define NV01_ROOT                               0x00000000U
-#define NV01_ROOT_CLIENT                        0x00000041U
-#define NV01_DEVICE_0                           0x00000080U
-#define NV20_SUBDEVICE_0                        0x00002080U
-#define FERMI_VASPACE_A                         0x000090F1U
+static constexpr uint32_t NV01_ROOT               = 0x00000000U;
+[[maybe_unused]]
+static constexpr uint32_t NV01_ROOT_CLIENT        = 0x00000041U;
+static constexpr uint32_t NV01_DEVICE_0           = 0x00000080U;
+static constexpr uint32_t NV20_SUBDEVICE_0        = 0x00002080U;
+static constexpr uint32_t FERMI_VASPACE_A         = 0x000090F1U;
 
-#define AMPERE_CHANNEL_GPFIFO_A                 0x0000C56FU
-#define HOPPER_CHANNEL_GPFIFO_A                 0x0000C86FU
-#define AMPERE_DMA_COPY_B                       0x0000C7B5U
-#define HOPPER_DMA_COPY_A                       0x0000C8B5U
-#define ADA_A                                   0x0000C997U
-#define ADA_COMPUTE_A                           0x0000C9C0U
+static constexpr uint32_t AMPERE_CHANNEL_GPFIFO_A = 0x0000C56FU;
+static constexpr uint32_t HOPPER_CHANNEL_GPFIFO_A = 0x0000C86FU;
+static constexpr uint32_t AMPERE_DMA_COPY_B       = 0x0000C7B5U;
+static constexpr uint32_t HOPPER_DMA_COPY_A       = 0x0000C8B5U;
+static constexpr uint32_t ADA_A                   = 0x0000C997U;
+static constexpr uint32_t ADA_COMPUTE_A           = 0x0000C9C0U;
 
-#define NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY   0x00801813U
-#define NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY 0x00801814U
-#define NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE 0x20801112U
-#define NV2080_CTRL_CMD_CE_GET_FAULT_METHOD_BUFFER_SIZE 0x20802A08U
-#define NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO 0x20800A32U
-#define NV2080_CTRL_CMD_GPU_PROMOTE_CTX         0x2080012BU
-#define NVA06F_CTRL_CMD_GPFIFO_SCHEDULE         0xA06F0103U
-#define NVA06F_CTRL_CMD_BIND                    0xA06F0104U
-#define NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN 0xC36F0108U
+/* Low byte of Copy Engine class IDs (C0B5 / C7B5 / C8B5) identifies DMA_COPY. */
+static constexpr uint32_t NV_CLASS_TYPE_MASK      = 0xFFU;
+static constexpr uint32_t NV_CLASS_TYPE_DMA_COPY  = 0xB5U;
 
-#define NV2080_ENGINE_TYPE_GRAPHICS             0x00000001U
-#define NV2080_ENGINE_TYPE_COPY0                0x00000009U
-#define NV2080_ENGINE_TYPE_COPY9                0x00000012U
+static constexpr uint32_t NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY                      = 0x00801813U;
+static constexpr uint32_t NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY                    = 0x00801814U;
+static constexpr uint32_t NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE                  = 0x20801112U;
+static constexpr uint32_t NV2080_CTRL_CMD_CE_GET_FAULT_METHOD_BUFFER_SIZE             = 0x20802A08U;
+static constexpr uint32_t NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO = 0x20800A32U;
+static constexpr uint32_t NV2080_CTRL_CMD_GPU_PROMOTE_CTX                             = 0x2080012BU;
+static constexpr uint32_t NVA06F_CTRL_CMD_GPFIFO_SCHEDULE                             = 0xA06F0103U;
+static constexpr uint32_t NVA06F_CTRL_CMD_BIND                                        = 0xA06F0104U;
+static constexpr uint32_t NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN                = 0xC36F0108U;
 
-/* NV0080 engine context IDs and PROMOTE_CTX buffer IDs (OpenRM 535/570) */
-#define NV0080_CTX_ID_GRAPHICS                  0x00U
-#define NV0080_CTX_ID_GRAPHICS_PATCH            0x10U
-#define NV0080_CTX_ID_GRAPHICS_BUNDLE_CB        0x11U
-#define NV0080_CTX_ID_GRAPHICS_PAGEPOOL_GLOBAL  0x12U
-#define NV0080_CTX_ID_GRAPHICS_ATTRIBUTE_CB     0x13U
-#define NV0080_CTX_ID_GRAPHICS_RTV_CB_GLOBAL    0x14U
-#define NV0080_CTX_ID_GRAPHICS_FECS_EVENT       0x17U
-#define NV0080_CTX_ID_GRAPHICS_PRIV_ACCESS_MAP  0x18U
-#define NV0080_CTX_ID_COUNT                     0x1AU
-#define NV2080_CTRL_INTERNAL_GR_MAX_ENGINES     8U
+static constexpr uint32_t NV2080_ENGINE_TYPE_GRAPHICS = 0x00000001U;
+static constexpr uint32_t NV2080_ENGINE_TYPE_COPY0    = 0x00000009U;
+static constexpr uint32_t NV2080_ENGINE_TYPE_COPY9    = 0x00000012U;
 
-#define NV2080_PROMOTE_BUF_MAIN                         0U
-#define NV2080_PROMOTE_BUF_PATCH                        2U
-#define NV2080_PROMOTE_BUF_BUNDLE_CB                    3U
-#define NV2080_PROMOTE_BUF_PAGEPOOL                     4U
-#define NV2080_PROMOTE_BUF_ATTRIBUTE_CB                 5U
-#define NV2080_PROMOTE_BUF_RTV_CB_GLOBAL                6U
-#define NV2080_PROMOTE_BUF_FECS_EVENT                   9U
-#define NV2080_PROMOTE_BUF_PRIV_ACCESS_MAP              10U
-#define NV2080_PROMOTE_BUF_UNRESTRICTED_PRIV_ACCESS_MAP 11U
-#define NV_GR_MAX_CTXBUFS                               12U
-#define NV2080_PROMOTE_CTX_MAX_ENTRIES                  16U
+/*
+ * NV0080 engine context IDs and PROMOTE_CTX buffer IDs (OpenRM 535/570).
+ * OpenRM 570.144 expanded NV0080_CTX_ID_COUNT from 0x19 (25) to 0x1A (26)
+ * entries per GR engine across NV2080_CTRL_INTERNAL_GR_MAX_ENGINES (8) engines
+ * (8 * 26 * 8 B = 1664 B vs 1600 B in 535.113.01).
+ */
+static constexpr uint8_t  NV0080_CTX_ID_GRAPHICS                  = 0x00U;
+static constexpr uint8_t  NV0080_CTX_ID_GRAPHICS_PATCH            = 0x10U;
+static constexpr uint8_t  NV0080_CTX_ID_GRAPHICS_BUNDLE_CB        = 0x11U;
+static constexpr uint8_t  NV0080_CTX_ID_GRAPHICS_PAGEPOOL_GLOBAL  = 0x12U;
+static constexpr uint8_t  NV0080_CTX_ID_GRAPHICS_ATTRIBUTE_CB     = 0x13U;
+static constexpr uint8_t  NV0080_CTX_ID_GRAPHICS_RTV_CB_GLOBAL    = 0x14U;
+static constexpr uint8_t  NV0080_CTX_ID_GRAPHICS_FECS_EVENT       = 0x17U;
+static constexpr uint8_t  NV0080_CTX_ID_GRAPHICS_PRIV_ACCESS_MAP  = 0x18U;
+static constexpr uint32_t NV0080_CTX_ID_COUNT                     = 0x1AU;
+static constexpr uint32_t NV2080_CTRL_INTERNAL_GR_MAX_ENGINES     = 8U;
 
-#define NV_USERMODE_NOTIFY_CHANNEL_PENDING      0x00BB0090U /* 0xB80000 + 0x30000 + 0x90 */
+static constexpr uint8_t  NV2080_PROMOTE_BUF_MAIN                         = 0U;
+static constexpr uint8_t  NV2080_PROMOTE_BUF_PATCH                        = 2U;
+static constexpr uint8_t  NV2080_PROMOTE_BUF_BUNDLE_CB                    = 3U;
+static constexpr uint8_t  NV2080_PROMOTE_BUF_PAGEPOOL                     = 4U;
+static constexpr uint8_t  NV2080_PROMOTE_BUF_ATTRIBUTE_CB                 = 5U;
+static constexpr uint8_t  NV2080_PROMOTE_BUF_RTV_CB_GLOBAL                = 6U;
+static constexpr uint8_t  NV2080_PROMOTE_BUF_FECS_EVENT                   = 9U;
+static constexpr uint8_t  NV2080_PROMOTE_BUF_PRIV_ACCESS_MAP              = 10U;
+static constexpr uint8_t  NV2080_PROMOTE_BUF_UNRESTRICTED_PRIV_ACCESS_MAP = 11U;
+static constexpr uint32_t NV_GR_MAX_CTXBUFS                               = 12U;
+static constexpr uint32_t NV2080_PROMOTE_CTX_MAX_ENTRIES                  = 16U;
+static constexpr uint32_t NV_GR_SUBCTX_HEADER_COUNT                       = 64U;
+static constexpr uint32_t NV_GR_GOLDEN_GPFIFO_ENTRIES                     = 512U;
+static constexpr uint32_t RM_PROMOTE_PHYS_ATTR_VIDMEM                     = 4U;
 
-/* USERD offsets (GV100/TU102/GA102/AD102) */
-#define NV_USERD_GP_GET                         0x0088U
-#define NV_USERD_GP_PUT                         0x008CU
+/* ---- Common Scalar Bit/Word Constants ----------------------------------- */
 
-/* NVC36F / Ampere Host methods (subchannel 0) */
-#define NVC36F_NON_STALL_INTERRUPT              0x0020U
-#define NVC36F_SEM_ADDR_LO                      0x005CU
-#define NVC36F_SEM_ADDR_HI                      0x0060U
-#define NVC36F_SEM_PAYLOAD_LO                   0x0064U
-#define NVC36F_SEM_PAYLOAD_HI                   0x0068U
-#define NVC36F_SEM_EXECUTE                      0x006CU
-#define NVC36F_SEM_OP_RELEASE                   0x00000001U
-#define NVC36F_SEM_OP_ACQ_STRICT_GEQ            0x00000002U
-#define NVC36F_SEM_RELEASE_WFI_EN               (1U << 20)
-#define NVC36F_SEM_PAYLOAD_64BIT                (1U << 24)
+static constexpr uint32_t NV_DWORD_BYTES     = 4U;
+static constexpr uint32_t NV_DWORD_SHIFT     = 2U;
+static constexpr uint64_t NV_U32_MASK        = 0xFFFFFFFFULL;
+static constexpr uint32_t NV_HI32_SHIFT      = 32U;
+static constexpr uint32_t NV_U32_BITS        = 32U;
+static constexpr uint32_t NV_PAGE_4K_MASK32  = 0xFFFU;
+static constexpr uint8_t  NV_PAGE_SHIFT_4K   = 12U;
+static constexpr uint8_t  NV_PAGE_SHIFT_64K  = 16U;
+static constexpr uint8_t  NV_PAGE_SHIFT_2M   = 21U;
+static constexpr uint64_t NV_NS_PER_US       = 1000ULL;
 
-/* NVA0B5 / C7B5 / C8B5 Copy Engine methods (subchannel 4) */
-#define NVA0B5_LAUNCH_DMA                       0x0300U
-#define NVA0B5_OFFSET_IN_UPPER                  0x0400U
-#define NVA0B5_OFFSET_IN_LOWER                  0x0404U
-#define NVA0B5_OFFSET_OUT_UPPER                 0x0408U
-#define NVA0B5_OFFSET_OUT_LOWER                 0x040CU
-#define NVA0B5_PITCH_IN                         0x0410U
-#define NVA0B5_PITCH_OUT                        0x0414U
-#define NVA0B5_LINE_LENGTH_IN                   0x0418U
-#define NVA0B5_LINE_COUNT                       0x041CU
+/* ---- BAR0 Doorbell, USERD, GPFIFO & Pushbuffer Method Constants --------- */
+
+/* Usermode doorbell register (VFN 0xB80000 + usermode window 0x30000 + 0x90). */
+static constexpr uint32_t NV_USERMODE_NOTIFY_CHANNEL_PENDING = 0x00BB0090U;
+/* Doorbell token format (ga100_chan_doorbell_handle): [31:16]=runlist, [15:0]=token. */
+static constexpr uint32_t NV_DOORBELL_RUNLIST_SHIFT          = 16U;
+static constexpr uint32_t NV_DOORBELL_TOKEN_MASK             = 0xFFFFU;
+
+/* USERD ring pointer offsets (GV100/TU102/GA102/AD102). */
+static constexpr uint32_t NV_USERD_GP_GET                    = 0x0088U;
+static constexpr uint32_t NV_USERD_GP_PUT                    = 0x008CU;
+
+/* Pushbuffer method header fields (SEC_OP_INC_METHOD = 1). */
+static constexpr uint32_t NV_PUSH_SEC_OP_INC_METHOD          = 1U;
+static constexpr uint32_t NV_PUSH_SEC_OP_SHIFT               = 29U;
+static constexpr uint32_t NV_PUSH_COUNT_MASK                 = 0x1FFFU;
+static constexpr uint32_t NV_PUSH_COUNT_SHIFT                = 16U;
+static constexpr uint32_t NV_PUSH_SUBCH_MASK                 = 0x7U;
+static constexpr uint32_t NV_PUSH_SUBCH_SHIFT                = 13U;
+static constexpr uint32_t NV_PUSH_METHOD_MASK                = 0xFFFU;
+
+/* 64-bit GPFIFO entry encoding: w0=VA[31:0], w1=VA[39:32] | (dwords << 10). */
+static constexpr uint32_t NV_GP_ENTRY_WORDS                  = 2U;
+static constexpr uint32_t NV_GP_ENTRY_VA_BITS                = 40U;
+static constexpr uint32_t NV_GP_ENTRY1_HI_VA_MASK            = 0xFFU;
+static constexpr uint32_t NV_GP_ENTRY1_LEN_SHIFT             = 10U;
+static constexpr uint32_t NV_GP_ENTRY1_LEN_MASK              = 0x1FFFFFU;
+static constexpr uint32_t NV_GPFIFO_SPACE_POLL_LIMIT         = 200000U;
+static constexpr uint32_t NV_GP_HI_VA_WARN_LIMIT             = 16U;
+
+/*
+ * NVC36F / NVC56F Host methods (subchannel 0).
+ * Note: NVC56F_SET_OBJECT (0x0000) on Volta/Turing/Ampere/Ada takes the
+ * 16-bit engine class ID directly (not an RM object handle) because hardware
+ * binds engine classes per subchannel without legacy hash-table handle lookup.
+ */
+static constexpr uint32_t NVC56F_SET_OBJECT                  = 0x0000U;
+static constexpr uint32_t NVC36F_NON_STALL_INTERRUPT         = 0x0020U;
+static constexpr uint32_t NVC36F_SEM_ADDR_LO                 = 0x005CU;
+static constexpr uint32_t NVC36F_SEM_ADDR_HI                 = 0x0060U;
+static constexpr uint32_t NVC36F_SEM_PAYLOAD_LO              = 0x0064U;
+static constexpr uint32_t NVC36F_SEM_PAYLOAD_HI              = 0x0068U;
+static constexpr uint32_t NVC36F_SEM_EXECUTE                 = 0x006CU;
+static constexpr uint32_t NVC36F_SEM_INC_COUNT               =
+    ((NVC36F_SEM_EXECUTE - NVC36F_SEM_ADDR_LO) / NV_DWORD_BYTES) + 1U;
+static constexpr uint32_t NVC36F_SEM_PKT_WORDS               = 1U + NVC36F_SEM_INC_COUNT;
+static constexpr uint32_t NVC36F_MSI_INC_COUNT               = 1U;
+static constexpr uint32_t NVC36F_MSI_PKT_WORDS               = 1U + NVC36F_MSI_INC_COUNT;
+static constexpr uint32_t NVC36F_SIG_MSI_MAX_WORDS           =
+    NVC36F_SEM_PKT_WORDS + NVC36F_MSI_PKT_WORDS;
+
+_Static_assert(NVC36F_SEM_ADDR_HI    == NVC36F_SEM_ADDR_LO + 4U &&
+               NVC36F_SEM_PAYLOAD_LO == NVC36F_SEM_ADDR_LO + 8U &&
+               NVC36F_SEM_PAYLOAD_HI == NVC36F_SEM_ADDR_LO + 12U &&
+               NVC36F_SEM_EXECUTE    == NVC36F_SEM_ADDR_LO + 16U &&
+               NVC36F_SEM_INC_COUNT  == 5U,
+               "NVC36F semaphore methods must remain contiguous for INC_METHOD");
+
+static constexpr uint32_t NVC36F_SEM_OP_RELEASE              = 0x00000001U;
+static constexpr uint32_t NVC36F_SEM_OP_ACQ_STRICT_GEQ       = 0x00000002U;
+static constexpr uint32_t NVC36F_SEM_RELEASE_WFI_EN          = (1U << 20);
+static constexpr uint32_t NVC36F_SEM_PAYLOAD_64BIT           = (1U << 24);
+
+/* NVA0B5 / C7B5 / C8B5 Copy Engine methods (subchannel 4). */
+static constexpr uint32_t NVA0B5_LAUNCH_DMA                  = 0x0300U;
+static constexpr uint32_t NVA0B5_LAUNCH_DMA_NON_PIPELINED    = 2U;
+static constexpr uint32_t NVA0B5_LAUNCH_DMA_FLUSH_EN         = (1U << 2);
+static constexpr uint32_t NVA0B5_LAUNCH_DMA_SRC_PITCH        = (1U << 7);
+static constexpr uint32_t NVA0B5_LAUNCH_DMA_DST_PITCH        = (1U << 8);
+
+static constexpr uint32_t NVA0B5_OFFSET_IN_UPPER             = 0x0400U;
+static constexpr uint32_t NVA0B5_OFFSET_IN_LOWER             = 0x0404U;
+static constexpr uint32_t NVA0B5_OFFSET_OUT_UPPER            = 0x0408U;
+static constexpr uint32_t NVA0B5_OFFSET_OUT_LOWER            = 0x040CU;
+static constexpr uint32_t NVA0B5_PITCH_IN                    = 0x0410U;
+static constexpr uint32_t NVA0B5_PITCH_OUT                   = 0x0414U;
+static constexpr uint32_t NVA0B5_LINE_LENGTH_IN              = 0x0418U;
+static constexpr uint32_t NVA0B5_LINE_COUNT                  = 0x041CU;
+static constexpr uint32_t NVA0B5_DMA_SETUP_INC_COUNT         =
+    ((NVA0B5_LINE_COUNT - NVA0B5_OFFSET_IN_UPPER) / NV_DWORD_BYTES) + 1U;
+
+_Static_assert(NVA0B5_OFFSET_IN_LOWER  == NVA0B5_OFFSET_IN_UPPER + 4U &&
+               NVA0B5_OFFSET_OUT_UPPER == NVA0B5_OFFSET_IN_UPPER + 8U &&
+               NVA0B5_OFFSET_OUT_LOWER == NVA0B5_OFFSET_IN_UPPER + 12U &&
+               NVA0B5_PITCH_IN         == NVA0B5_OFFSET_IN_UPPER + 16U &&
+               NVA0B5_PITCH_OUT        == NVA0B5_OFFSET_IN_UPPER + 20U &&
+               NVA0B5_LINE_LENGTH_IN   == NVA0B5_OFFSET_IN_UPPER + 24U &&
+               NVA0B5_LINE_COUNT       == NVA0B5_OFFSET_IN_UPPER + 28U &&
+               NVA0B5_DMA_SETUP_INC_COUNT == 8U,
+               "NVA0B5 DMA setup methods must remain contiguous for INC_METHOD");
+
+/* ---- OpenRM Parameter ABI Sizes, Flags & Struct Definitions ------------- */
+
+static constexpr uint32_t NV_PROC_NAME_MAX_LENGTH         = 100U;
+static constexpr uint32_t NV_MAX_SUBDEVICES               = 8U;
+static constexpr uint32_t RM_CHAN_CRYPTO_IV_WORDS         = 3U;
+static constexpr uint32_t RM_CHAN_HMAC_NONCE_WORDS        = 8U;
+
+static constexpr uint32_t RM_NV0000_ALLOC_PARAMS_SIZE_535 = 108U;
+static constexpr uint32_t RM_NV0000_ALLOC_PARAMS_SIZE_570 = 120U;
+static constexpr uint32_t RM_FIFO_DEV_INFO_TABLE_SIZE     = 3212U;
+static constexpr uint32_t RM_KGR_CTXBUF_INFO_SIZE_535     = 1600U;
+static constexpr uint32_t RM_KGR_CTXBUF_INFO_SIZE_570     = 1664U;
+static constexpr uint32_t RM_PROMOTE_CTX_ENTRY_SIZE       = 32U;
+static constexpr uint32_t RM_PROMOTE_CTX_PARAMS_SIZE      = 560U;
+/* 570.144 appends uint32_t tpcConfigID (+ 4 B struct tail alignment = 8 B). */
+static constexpr uint32_t RM_CHAN_ALLOC_PARAMS_535_TRIM   = 8U;
+
+static constexpr uint32_t RM_CLIENT_KERNEL_PID            = 0xFFFFFFFFU;
+static constexpr uint32_t NV_VASPACE_ALLOC_INDEX_GPU_NEW  = 0U;
+static constexpr uint32_t NV_VASPACE_ALLOC_FLAG_EXT_OWNED = (1U << 3);
+static constexpr uint32_t NV_PD3_NUM_ENTRIES              = 4U;
+static constexpr uint32_t RM_SET_PD_FLAG_VIDMEM           = 0U;
+static constexpr uint32_t RM_SET_PD_FLAG_SYSMEM_COH       = 1U;
+
+static constexpr uint32_t RM_CHAN_FLAG_PRIVILEGED         = (1U << 5);
+static constexpr uint32_t RM_CHAN_IFLAG_PRIV_USER         = 0U;
+static constexpr uint32_t RM_CHAN_IFLAG_PRIV_ADMIN        = 1U;
+static constexpr uint32_t RM_CHAN_IFLAG_ERROR_NONE        = (1U << 2);
+static constexpr uint32_t RM_CHAN_IFLAG_ECC_ERROR_NONE    = (1U << 4);
+static constexpr uint32_t RM_MEM_ADDR_SPACE_SYSMEM        = 1U;
+static constexpr uint32_t RM_MEM_ADDR_SPACE_VIDMEM        = 2U;
+static constexpr uint32_t RM_MEM_CACHE_CACHED             = 0U;
+static constexpr uint32_t RM_MEM_CACHE_UNCACHED           = 1U;
+static constexpr uint64_t RM_CHAN_USERD_HW_SIZE           = 0x200ULL;
+static constexpr uint64_t RM_CHAN_RAMFC_HW_SIZE           = 0x200ULL;
+static constexpr uint32_t NVC0B5_ALLOC_PARAM_VERSION      = 1U;
+
+static constexpr uint32_t NV2080_FIFO_DEV_INFO_MAX_ENTRIES  = 32U;
+static constexpr uint32_t NV2080_FIFO_ENGINE_DATA_WORDS     = 16U;
+static constexpr uint32_t NV2080_FIFO_MAX_PBDMAS            = 2U;
+static constexpr uint32_t NV2080_FIFO_ENGINE_NAME_LEN       = 16U;
+static constexpr uint32_t NV2080_ENGINE_INFO_RM_ENGINE_TYPE = 2U;
+static constexpr uint32_t NV2080_ENGINE_INFO_RUNLIST        = 3U;
+static constexpr uint32_t NV_RUNLIST_INVALID                = 0xFFFFFFFFU;
 
 /* OpenRM NV_PROC_NAME_MAX_LENGTH = 100. 535.113.01 = 108B; 570.144 adds
  * NV_DECLARE_ALIGNED(NvP64 pOsPidInfo, 8) = 120B (4B pad before u64). */
 typedef struct {
   uint32_t hClient;
   uint32_t processID;
-  char     processName[100];
+  char     processName[NV_PROC_NAME_MAX_LENGTH];
   uint32_t _pad0;
   uint64_t pOsPidInfo;
 } rm_nv0000_alloc_params_t;
 
-_Static_assert(sizeof(rm_nv0000_alloc_params_t) == 120,
+_Static_assert(sizeof(rm_nv0000_alloc_params_t) == RM_NV0000_ALLOC_PARAMS_SIZE_570,
                "NV0000_ALLOC_PARAMETERS 570.144 size mismatch");
 
 typedef struct {
@@ -152,16 +285,12 @@ typedef struct {
   uint32_t subDeviceId;
 } rm_unset_page_dir_params_t;
 
-#define NV2080_FIFO_DEV_INFO_MAX_ENTRIES 32
-#define NV2080_ENGINE_INFO_RM_ENGINE_TYPE 2
-#define NV2080_ENGINE_INFO_RUNLIST        3
-
 typedef struct {
-  uint32_t engineData[16];
-  uint32_t pbdmaIds[2];
-  uint32_t pbdmaFaultIds[2];
+  uint32_t engineData[NV2080_FIFO_ENGINE_DATA_WORDS];
+  uint32_t pbdmaIds[NV2080_FIFO_MAX_PBDMAS];
+  uint32_t pbdmaFaultIds[NV2080_FIFO_MAX_PBDMAS];
   uint32_t numPbdmas;
-  char     engineName[16];
+  char     engineName[NV2080_FIFO_ENGINE_NAME_LEN];
 } rm_fifo_dev_entry_t;
 
 typedef struct {
@@ -172,7 +301,7 @@ typedef struct {
   rm_fifo_dev_entry_t entries[NV2080_FIFO_DEV_INFO_MAX_ENTRIES];
 } rm_fifo_dev_info_table_params_t;
 
-_Static_assert(sizeof(rm_fifo_dev_info_table_params_t) == 3212,
+_Static_assert(sizeof(rm_fifo_dev_info_table_params_t) == RM_FIFO_DEV_INFO_TABLE_SIZE,
                "NV2080_CTRL_FIFO_GET_DEVICE_INFO_TABLE_PARAMS size mismatch");
 
 typedef struct {
@@ -190,8 +319,8 @@ typedef struct {
   uint32_t flags;
   uint32_t hContextShare;
   uint32_t hVASpace;
-  uint32_t hUserdMemory[8];
-  uint64_t userdOffset[8];
+  uint32_t hUserdMemory[NV_MAX_SUBDEVICES];
+  uint64_t userdOffset[NV_MAX_SUBDEVICES];
   uint32_t engineType;
   uint32_t cid;
   uint32_t subDeviceId;
@@ -206,10 +335,10 @@ typedef struct {
   rm_mem_desc_params_t eccErrorNotifierMem;
   uint32_t ProcessID;
   uint32_t SubProcessID;
-  uint32_t encryptIv[3];
-  uint32_t decryptIv[3];
-  uint32_t hmacNonce[8];
-  uint32_t tpcConfigID; /* 570.144+ trailing field (+4 bytes) */
+  uint32_t encryptIv[RM_CHAN_CRYPTO_IV_WORDS];
+  uint32_t decryptIv[RM_CHAN_CRYPTO_IV_WORDS];
+  uint32_t hmacNonce[RM_CHAN_HMAC_NONCE_WORDS];
+  uint32_t tpcConfigID; /* 570.144+ trailing field (+4 bytes, +8 with align) */
 } rm_chan_alloc_params_t;
 
 typedef struct {
@@ -242,7 +371,7 @@ typedef struct {
   rm_gr_engine_ctxbufs_t engineContextBuffersInfo[NV2080_CTRL_INTERNAL_GR_MAX_ENGINES];
 } rm_kgr_ctxbuf_info_params_t;
 
-_Static_assert(sizeof(rm_kgr_ctxbuf_info_params_t) == 1664,
+_Static_assert(sizeof(rm_kgr_ctxbuf_info_params_t) == RM_KGR_CTXBUF_INFO_SIZE_570,
                "KGR_GET_CONTEXT_BUFFERS_INFO 570.144 size mismatch");
 
 typedef struct {
@@ -255,7 +384,7 @@ typedef struct {
   uint8_t  bNonmapped;
 } rm_promote_ctx_buf_entry_t;
 
-_Static_assert(sizeof(rm_promote_ctx_buf_entry_t) == 32,
+_Static_assert(sizeof(rm_promote_ctx_buf_entry_t) == RM_PROMOTE_CTX_ENTRY_SIZE,
                "PROMOTE_CTX_BUFFER_ENTRY size mismatch");
 
 typedef struct {
@@ -272,23 +401,67 @@ typedef struct {
   rm_promote_ctx_buf_entry_t promoteEntry[NV2080_PROMOTE_CTX_MAX_ENTRIES];
 } rm_promote_ctx_params_t;
 
-_Static_assert(sizeof(rm_promote_ctx_params_t) == 560,
+_Static_assert(sizeof(rm_promote_ctx_params_t) == RM_PROMOTE_CTX_PARAMS_SIZE,
                "PROMOTE_CTX_PARAMS size mismatch");
 
-/* ---- Static Channel Pool & Lock ----------------------------------------- */
+/* ---- Static Channel Pool, VA Reservations & Diagnostics ----------------- */
 
-#define NV_CHAN_INST_SIZE   0x1000ULL
-#define NV_CHAN_USERD_SIZE  0x1000ULL
-#define NV_CHAN_GPFIFO_BYTES (NV_CHAN_GPFIFO_NUM * 8ULL) /* 8 KiB */
-#define NV_CHAN_KPUSH_BYTES 0x4000ULL                   /* 16 KiB */
-#define NV_CHAN_RESERVE_VA  0x0000000020000000ULL       /* kernel-helper VA base */
-#define NV_CHAN_VA_STRIDE   0x10000ULL                  /* 64 KiB per channel */
-#define NV_CHAN_EXTRA_OBJS  8
+static constexpr uint64_t NV_CHAN_INST_SIZE          = 0x1000ULL;
+static constexpr uint64_t NV_CHAN_USERD_SIZE         = 0x1000ULL;
+static constexpr uint64_t NV_CHAN_GPFIFO_ENTRY_BYTES = 8ULL;
+static constexpr uint64_t NV_CHAN_GPFIFO_BYTES       =
+    (uint64_t)NV_CHAN_GPFIFO_NUM * NV_CHAN_GPFIFO_ENTRY_BYTES; /* 8 KiB */
+static constexpr uint64_t NV_CHAN_KPUSH_BYTES        = 0x4000ULL; /* 16 KiB */
+/*
+ * Kernel-managed channel GPFIFO + kpush VA window starts at 512 MiB (well below
+ * 4 GiB, with semaphore pool at 768 MiB and GR ctx buffers starting at 1 GiB).
+ * Keeping channel/kpush/GPFIFO VAs below 4 GiB keeps them outside Mesa NVK's
+ * high userspace VA heap and guarantees GP_ENTRY addresses fit comfortably
+ * within the hardware's 40-bit (1 TiB) GP_ENTRY VA field without truncation.
+ */
+static constexpr uint64_t NV_CHAN_RESERVE_VA         = 0x0000000020000000ULL;
+static constexpr uint64_t NV_CHAN_VA_STRIDE          = 0x10000ULL; /* 64 KiB per channel */
+static constexpr uint32_t NV_CHAN_EXTRA_OBJS         = 8U;
+static constexpr uint32_t NV_CHAN_HW_CHID_BASE       = 16U; /* clear of GSP reserved ChIDs */
+static constexpr uint64_t NV_CHAN_MIN_VRAM_BYTES     = 0x100000ULL;
+static constexpr uint32_t NV_RM_HANDLE_BASE          = 0xC1D00100U;
+static constexpr uint32_t NV_CE_MTHDBUF_DEFAULT_SIZE = 0x10000U; /* 64 KiB fallback */
+
+static constexpr uint64_t NV_GR_CTX_VA_WINDOW_MIN    = 0x10000000ULL; /* 256 MiB */
+static constexpr uint64_t NV_GR_CTX_VA_DEFAULT_BASE  = 0x0000000040000000ULL; /* 1 GiB */
+static constexpr uint64_t NV_GPU_VA_40BIT_LIMIT      = (1ULL << NV_GP_ENTRY_VA_BITS);
+
+static constexpr int      GR_INIT_UNINIT             = 0;
+static constexpr int      GR_INIT_BUSY               = 1;
+static constexpr int      GR_INIT_READY              = 2;
+static constexpr int      GR_INIT_FAILED             = -1;
+
+static constexpr uint32_t NV_CHAN_ERR_LOG_LIMIT      = 8U;
+static constexpr uint32_t NV_CHAN_GSP_DUMP_LIMIT     = 2U;
+
+/* Diagnostic & fault BAR0 registers for timeout / hang dumps. */
+static constexpr uint32_t NV_PFIFO_INTR_0            = 0x002100U;
+static constexpr uint32_t NV_PGRAPH_INTR             = 0x400100U;
+static constexpr uint32_t NV_PGRAPH_STATUS           = 0x400700U;
+static constexpr uint32_t NV_VFN_MMU_FAULT_ADDR_LO   = 0xB83080U;
+static constexpr uint32_t NV_VFN_MMU_FAULT_ADDR_HI   = 0xB83084U;
+static constexpr uint32_t NV_VFN_MMU_FAULT_INFO      = 0xB83090U;
+static constexpr uint32_t NV_VFN_MMU_FAULT_STATUS    = 0xB83094U;
+
+static constexpr uint32_t NV_DIAG_SENTINEL_NO_USERD  = 0xDEAD0000U;
+static constexpr uint32_t NV_DIAG_SENTINEL_NO_PRAMIN = 0xDEAD0001U;
+static constexpr uint32_t NV_DIAG_SEM_DUMP_COUNT     = 12U;
+static constexpr uint32_t NV_DIAG_GP_TAIL_COUNT      = 8U;
+static constexpr uint32_t NV_DIAG_GP_ACTIVE_COUNT    = 12U;
+static constexpr uint32_t NV_DIAG_GP_PEEK_ENTRIES    = 3U;
+static constexpr uint32_t NV_DIAG_GP_PEEK_DWORDS     = 12U;
+static constexpr uint32_t NV_DIAG_PB_DUMP_DWORDS     = 24U;
+static constexpr uint32_t NV_DIAG_KPUSH_TAIL_DWORDS  = 16U;
 
 struct chan_slot {
   struct nv_channel ch;
-  struct nv_gart_bo ring_bo;  /* GPFIFO (8K) + kpush (16K) */
-  struct nv_gart_bo mthd_bo;  /* CE fault method buffer (sysmem) */
+  struct nv_gart_bo ring_bo;      /* GPFIFO (8K) + kpush (16K) */
+  struct nv_gart_bo mthd_bo;      /* CE fault method buffer (sysmem) */
   struct nv_gart_bo userd_sys_bo; /* fallback if VRAM disabled */
   struct nv_gart_bo inst_sys_bo;  /* fallback if VRAM disabled */
   volatile void *userd_va;
@@ -315,8 +488,8 @@ struct gr_ctxbuf_desc {
 
 static struct chan_slot g_chans[NV_CHAN_MAX];
 static spinlock_t g_chan_lock;
-static uint32_t g_next_rm_handle = 0xC1D00100U;
-static uint32_t g_ce_mthdbuf_size = 0x10000U; /* 64 KiB fallback */
+static uint32_t g_next_rm_handle = NV_RM_HANDLE_BASE;
+static uint32_t g_ce_mthdbuf_size = NV_CE_MTHDBUF_DEFAULT_SIZE;
 static uint32_t g_default_ce_engine = NV2080_ENGINE_TYPE_COPY0;
 static uint32_t g_gr_ce_engine = NV2080_ENGINE_TYPE_COPY0;
 static int g_chan_subsys_init = 0;
@@ -325,7 +498,7 @@ static rm_fifo_dev_info_table_params_t g_fifo_dev_info;
 static struct gr_ctxbuf_desc g_gr_ctxbufs[NV_GR_MAX_CTXBUFS];
 static uint32_t g_gr_ctxbuf_nr = 0;
 static uint64_t g_gr_global_pas[NV_GR_MAX_CTXBUFS];
-static volatile int g_gr_init_state = 0; /* 0=uninit, 1=busy, 2=ready, -1=failed */
+static volatile int g_gr_init_state = GR_INIT_UNINIT;
 static volatile int g_promote_busy = 0;
 static rm_kgr_ctxbuf_info_params_t g_kgr_info_buf;
 static rm_promote_ctx_params_t g_promote_par_buf;
@@ -339,10 +512,16 @@ static uint32_t alloc_rm_handle(void) {
   return __atomic_add_fetch(&g_next_rm_handle, 1, __ATOMIC_RELAXED);
 }
 
+static inline int gsp_is_r570(const struct nv_hw_info *hw) {
+  return hw->fw_ver[0] == '5' && hw->fw_ver[1] == '7';
+}
+
 /* Emit a GP-FIFO method packet header (SEC_OP_INC_METHOD = 1). */
 static inline uint32_t push_hdr_inc(uint32_t subc, uint32_t mthd, uint32_t count) {
-  return (1U << 29) | ((count & 0x1FFFU) << 16) | ((subc & 7U) << 13) |
-         ((mthd >> 2) & 0xFFFU);
+  return (NV_PUSH_SEC_OP_INC_METHOD << NV_PUSH_SEC_OP_SHIFT) |
+         ((count & NV_PUSH_COUNT_MASK) << NV_PUSH_COUNT_SHIFT) |
+         ((subc & NV_PUSH_SUBCH_MASK) << NV_PUSH_SUBCH_SHIFT) |
+         ((mthd >> NV_DWORD_SHIFT) & NV_PUSH_METHOD_MASK);
 }
 
 /* ---- Subsystem Initialization ------------------------------------------- */
@@ -357,8 +536,8 @@ int nv_chan_init_subsystem(void) {
     chan_zero(&p, sizeof(p));
     if (nv_gsp_rm_ctrl(hw->internal_client, hw->internal_subdevice,
                        NV2080_CTRL_CMD_CE_GET_FAULT_METHOD_BUFFER_SIZE,
-                       &p, sizeof(p)) == 0 && p.size >= 0x1000U) {
-      g_ce_mthdbuf_size = (p.size + 0xFFFU) & ~0xFFFU;
+                       &p, sizeof(p)) == 0 && p.size >= (uint32_t)NV_PAGE_4K) {
+      g_ce_mthdbuf_size = (p.size + NV_PAGE_4K_MASK32) & ~NV_PAGE_4K_MASK32;
     }
 
     chan_zero(&g_fifo_dev_info, sizeof(g_fifo_dev_info));
@@ -366,7 +545,7 @@ int nv_chan_init_subsystem(void) {
                        NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE,
                        &g_fifo_dev_info, sizeof(g_fifo_dev_info)) == 0 &&
         g_fifo_dev_info.numEntries > 0) {
-      uint32_t gr_runlist = 0xFFFFFFFFU;
+      uint32_t gr_runlist = NV_RUNLIST_INVALID;
       uint32_t n = g_fifo_dev_info.numEntries;
       if (n > NV2080_FIFO_DEV_INFO_MAX_ENTRIES)
         n = NV2080_FIFO_DEV_INFO_MAX_ENTRIES;
@@ -419,10 +598,10 @@ static int ensure_vmm_rm_vaspace(struct nv_vmm *vmm) {
   rm_nv0000_alloc_params_t cpar;
   chan_zero(&cpar, sizeof(cpar));
   cpar.hClient = hClient;
-  cpar.processID = 0xFFFFFFFFU; /* ~0U per OpenRM r535/r570 client_ctor */
-  uint32_t cpar_sz = (hw->fw_ver[0] == '5' && hw->fw_ver[1] == '7')
+  cpar.processID = RM_CLIENT_KERNEL_PID; /* ~0U per OpenRM r535/r570 client_ctor */
+  uint32_t cpar_sz = gsp_is_r570(hw)
                          ? (uint32_t)sizeof(cpar)
-                         : 108U;
+                         : RM_NV0000_ALLOC_PARAMS_SIZE_535;
   const char *fail_step = 0;
   int rc = nv_gsp_rm_alloc(hClient, hClient, hClient, NV01_ROOT, &cpar, cpar_sz);
   if (rc != 0) { fail_step = "NV01_ROOT"; goto log_fail; }
@@ -452,8 +631,8 @@ static int ensure_vmm_rm_vaspace(struct nv_vmm *vmm) {
   uint32_t hVas = alloc_rm_handle();
   rm_vaspace_alloc_params_t vpar;
   chan_zero(&vpar, sizeof(vpar));
-  vpar.index = 0; /* NV_VASPACE_ALLOCATION_INDEX_GPU_NEW */
-  vpar.flags = (1U << 3); /* IS_EXTERNALLY_OWNED */
+  vpar.index = NV_VASPACE_ALLOC_INDEX_GPU_NEW;
+  vpar.flags = NV_VASPACE_ALLOC_FLAG_EXT_OWNED;
   rc = nv_gsp_rm_alloc(hClient, hDevice, hVas, FERMI_VASPACE_A, &vpar, sizeof(vpar));
   if (rc != 0) {
     nv_gsp_rm_free(hClient, hDevice, hSubdev);
@@ -466,8 +645,8 @@ static int ensure_vmm_rm_vaspace(struct nv_vmm *vmm) {
   rm_set_page_dir_params_t spd;
   chan_zero(&spd, sizeof(spd));
   spd.physAddress = vmm->pdb_phys;
-  spd.numEntries = 4; /* 2-bit PD3 [48:47] */
-  spd.flags = vmm->pdb_sysmem ? 1U : 0U; /* 1=SYSMEM_COH, 0=VIDMEM */
+  spd.numEntries = NV_PD3_NUM_ENTRIES; /* 2-bit PD3 [48:47] */
+  spd.flags = vmm->pdb_sysmem ? RM_SET_PD_FLAG_SYSMEM_COH : RM_SET_PD_FLAG_VIDMEM;
   spd.hVASpace = hVas;
   rc = nv_gsp_rm_ctrl(hClient, hDevice, NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY,
                       &spd, sizeof(spd));
@@ -489,13 +668,13 @@ static int ensure_vmm_rm_vaspace(struct nv_vmm *vmm) {
 log_fail:
   {
     static uint32_t vas_fail_cnt = 0;
-    if (vas_fail_cnt++ < 8u) {
+    if (vas_fail_cnt++ < NV_CHAN_ERR_LOG_LIMIT) {
       uart_puts("[NV CHAN] ensure_vmm_rm_vaspace FAIL step=");
       uart_puts(fail_step ? fail_step : "?");
       uart_puts(" rc="); print_int(rc);
       uart_puts(" pdb=0x"); uart_print_hex(vmm->pdb_phys);
       uart_puts("\n");
-      if (vas_fail_cnt <= 2u) nv_gsp_dump_logs();
+      if (vas_fail_cnt <= NV_CHAN_GSP_DUMP_LIMIT) nv_gsp_dump_logs();
     }
   }
   return rc;
@@ -505,24 +684,29 @@ log_fail:
 
 static uint8_t pow2_ceil_shift(uint32_t v) {
   if (v <= 1U) return 0;
-  return (uint8_t)(32 - __builtin_clz(v - 1U));
+  return (uint8_t)(NV_U32_BITS - (uint32_t)__builtin_clz(v - 1U));
 }
 
+/*
+ * Bump-allocate GPU VA space for GR context buffers inside the kernel-managed
+ * window (defaulting to 1 GiB, above channel/semaphore reservations and capped
+ * below the 40-bit / 1 TiB hardware VA limit).
+ */
 static uint64_t vmm_alloc_ctx_va(struct nv_vmm *vmm, uint64_t align_bytes,
                                  uint64_t map_size) {
   uint64_t fl = spinlock_acquire_irqsave(&g_chan_lock);
   if (vmm->gr_va_next == 0) {
-    if (vmm->kernel_managed_size >= 0x10000000ULL &&
-        vmm->kernel_managed_addr >= 0x40000000ULL &&
-        vmm->kernel_managed_addr + 0x10000000ULL <= (1ULL << 40)) {
+    if (vmm->kernel_managed_size >= NV_GR_CTX_VA_WINDOW_MIN &&
+        vmm->kernel_managed_addr >= NV_GR_CTX_VA_DEFAULT_BASE &&
+        vmm->kernel_managed_addr + NV_GR_CTX_VA_WINDOW_MIN <= NV_GPU_VA_40BIT_LIMIT) {
       vmm->gr_va_next = vmm->kernel_managed_addr;
     } else {
-      vmm->gr_va_next = 0x0000000040000000ULL;
+      vmm->gr_va_next = NV_GR_CTX_VA_DEFAULT_BASE;
     }
   }
   uint64_t va = (vmm->gr_va_next + align_bytes - 1ULL) & ~(align_bytes - 1ULL);
   uint64_t end = va + map_size;
-  if (end <= (1ULL << 40))
+  if (end <= NV_GPU_VA_40BIT_LIMIT)
     vmm->gr_va_next = end;
   else
     va = 0;
@@ -546,37 +730,38 @@ static int alloc_rm_gpfifo_channel(const struct nv_hw_info *hw,
   chpar.gpFifoEntries = gp_entries;
   /* Let GSP-RM allocate any free ChID >= KFIFO_NUM_GSP_RESERVED_CHANNELS
    * (setting PAGE_FIXED=1 with page=0 forces ChID=0 and fails with 0x51).
-   * Golden GR channel sets PRIVILEGED_CHANNEL_TRUE (bit 5). */
-  chpar.flags = priv ? (1U << 5) : 0U;
+   * Golden GR channel sets PRIVILEGED_CHANNEL_TRUE (bit 5) so RM permits
+   * initializing shared global GR context buffers during PROMOTE_CTX. */
+  chpar.flags = priv ? RM_CHAN_FLAG_PRIVILEGED : 0U;
   chpar.hVASpace = rm_vaspace;
   chpar.engineType = eng_type;
 
   chpar.instanceMem.base = inst_phys;
   chpar.instanceMem.size = inst_size;
-  chpar.instanceMem.addressSpace = inst_sys ? 1U : 2U;
-  chpar.instanceMem.cacheAttrib = inst_sys ? 0U : 1U;
+  chpar.instanceMem.addressSpace = inst_sys ? RM_MEM_ADDR_SPACE_SYSMEM : RM_MEM_ADDR_SPACE_VIDMEM;
+  chpar.instanceMem.cacheAttrib = inst_sys ? RM_MEM_CACHE_CACHED : RM_MEM_CACHE_UNCACHED;
 
   chpar.userdMem.base = userd_phys;
-  chpar.userdMem.size = 0x200ULL;
-  chpar.userdMem.addressSpace = userd_sys ? 1U : 2U;
-  chpar.userdMem.cacheAttrib = userd_sys ? 0U : 1U;
+  chpar.userdMem.size = RM_CHAN_USERD_HW_SIZE;
+  chpar.userdMem.addressSpace = userd_sys ? RM_MEM_ADDR_SPACE_SYSMEM : RM_MEM_ADDR_SPACE_VIDMEM;
+  chpar.userdMem.cacheAttrib = userd_sys ? RM_MEM_CACHE_CACHED : RM_MEM_CACHE_UNCACHED;
 
   chpar.ramfcMem.base = inst_phys;
-  chpar.ramfcMem.size = 0x200ULL;
+  chpar.ramfcMem.size = RM_CHAN_RAMFC_HW_SIZE;
   chpar.ramfcMem.addressSpace = chpar.instanceMem.addressSpace;
   chpar.ramfcMem.cacheAttrib = chpar.instanceMem.cacheAttrib;
 
   chpar.mthdbufMem.base = mthdbuf_phys;
   chpar.mthdbufMem.size = g_ce_mthdbuf_size;
-  chpar.mthdbufMem.addressSpace = 1U;
-  chpar.mthdbufMem.cacheAttrib = 0U;
+  chpar.mthdbufMem.addressSpace = RM_MEM_ADDR_SPACE_SYSMEM;
+  chpar.mthdbufMem.cacheAttrib = RM_MEM_CACHE_CACHED;
 
-  /* INTERNALFLAGS: PRIVILEGE=ADMIN(1) or USER(0), ERROR=NONE(1<<2), ECC=NONE(1<<4). */
-  chpar.internalFlags = (priv ? 1U : 0U) | (1U << 2) | (1U << 4);
+  chpar.internalFlags = (priv ? RM_CHAN_IFLAG_PRIV_ADMIN : RM_CHAN_IFLAG_PRIV_USER) |
+                        RM_CHAN_IFLAG_ERROR_NONE | RM_CHAN_IFLAG_ECC_ERROR_NONE;
 
-  uint32_t chpar_sz = (hw->fw_ver[0] == '5' && hw->fw_ver[1] == '7')
+  uint32_t chpar_sz = gsp_is_r570(hw)
                           ? (uint32_t)sizeof(chpar)
-                          : (uint32_t)(sizeof(chpar) - 8U);
+                          : (uint32_t)(sizeof(chpar) - RM_CHAN_ALLOC_PARAMS_535_TRIM);
   if (gp_cls_out) *gp_cls_out = gp_cls;
   int rc = nv_gsp_rm_alloc(rm_client, rm_device, hChan, gp_cls, &chpar, chpar_sz);
   if (rc != 0 && gp_cls != AMPERE_CHANNEL_GPFIFO_A) {
@@ -598,13 +783,13 @@ static void gr_record_ctxbuf_info(uint32_t eng_id, uint32_t raw_size) {
     uint8_t init;
     uint8_t ro;
   } map[] = {
-    { NV0080_CTX_ID_GRAPHICS,                 NV2080_PROMOTE_BUF_MAIN,          0, 1, 0 },
-    { NV0080_CTX_ID_GRAPHICS_PATCH,           NV2080_PROMOTE_BUF_PATCH,         0, 1, 0 },
-    { NV0080_CTX_ID_GRAPHICS_BUNDLE_CB,       NV2080_PROMOTE_BUF_BUNDLE_CB,     1, 0, 0 },
-    { NV0080_CTX_ID_GRAPHICS_PAGEPOOL_GLOBAL, NV2080_PROMOTE_BUF_PAGEPOOL,      1, 0, 0 },
-    { NV0080_CTX_ID_GRAPHICS_ATTRIBUTE_CB,    NV2080_PROMOTE_BUF_ATTRIBUTE_CB,  1, 0, 0 },
-    { NV0080_CTX_ID_GRAPHICS_RTV_CB_GLOBAL,   NV2080_PROMOTE_BUF_RTV_CB_GLOBAL, 1, 0, 0 },
-    { NV0080_CTX_ID_GRAPHICS_FECS_EVENT,      NV2080_PROMOTE_BUF_FECS_EVENT,    1, 1, 0 },
+    { NV0080_CTX_ID_GRAPHICS,                 NV2080_PROMOTE_BUF_MAIN,            0, 1, 0 },
+    { NV0080_CTX_ID_GRAPHICS_PATCH,           NV2080_PROMOTE_BUF_PATCH,           0, 1, 0 },
+    { NV0080_CTX_ID_GRAPHICS_BUNDLE_CB,       NV2080_PROMOTE_BUF_BUNDLE_CB,       1, 0, 0 },
+    { NV0080_CTX_ID_GRAPHICS_PAGEPOOL_GLOBAL, NV2080_PROMOTE_BUF_PAGEPOOL,        1, 0, 0 },
+    { NV0080_CTX_ID_GRAPHICS_ATTRIBUTE_CB,    NV2080_PROMOTE_BUF_ATTRIBUTE_CB,    1, 0, 0 },
+    { NV0080_CTX_ID_GRAPHICS_RTV_CB_GLOBAL,   NV2080_PROMOTE_BUF_RTV_CB_GLOBAL,   1, 0, 0 },
+    { NV0080_CTX_ID_GRAPHICS_FECS_EVENT,      NV2080_PROMOTE_BUF_FECS_EVENT,      1, 1, 0 },
     { NV0080_CTX_ID_GRAPHICS_PRIV_ACCESS_MAP, NV2080_PROMOTE_BUF_PRIV_ACCESS_MAP, 1, 1, 1 },
   };
   int found = -1;
@@ -615,14 +800,17 @@ static void gr_record_ctxbuf_info(uint32_t eng_id, uint32_t raw_size) {
     return;
 
   uint32_t sz = raw_size;
-  if (map[found].id1 == NV2080_PROMOTE_BUF_MAIN)
-    sz = ((sz + 0xFFFU) & ~0xFFFU) + 64U * 0x1000U; /* per-subctx headers */
+  if (map[found].id1 == NV2080_PROMOTE_BUF_MAIN) {
+    /* MAIN ctxbuf needs 64 x 4 KiB trailing pages for per-subcontext headers. */
+    sz = ((sz + NV_PAGE_4K_MASK32) & ~NV_PAGE_4K_MASK32) +
+         NV_GR_SUBCTX_HEADER_COUNT * (uint32_t)NV_PAGE_4K;
+  }
   if (sz == 0)
     return;
 
-  uint8_t pg = 12;
-  if (sz >= (1U << 21)) pg = 21;
-  else if (sz >= (1U << 16)) pg = 16;
+  uint8_t pg = NV_PAGE_SHIFT_4K;
+  if (sz >= (uint32_t)NV_PAGE_2M) pg = NV_PAGE_SHIFT_2M;
+  else if (sz >= (uint32_t)NV_PAGE_64K) pg = NV_PAGE_SHIFT_64K;
 
   uint8_t al = (map[found].id1 == NV2080_PROMOTE_BUF_ATTRIBUTE_CB)
                    ? pow2_ceil_shift(sz) : pg;
@@ -643,6 +831,7 @@ static void gr_record_ctxbuf_info(uint32_t eng_id, uint32_t raw_size) {
 
   if (map[found].id1 == NV2080_PROMOTE_BUF_PRIV_ACCESS_MAP &&
       g_gr_ctxbuf_nr < NV_GR_MAX_CTXBUFS) {
+    /* Golden ctx also promotes an identical UNRESTRICTED_PRIV_ACCESS_MAP entry. */
     struct gr_ctxbuf_desc *u = &g_gr_ctxbufs[g_gr_ctxbuf_nr++];
     *u = *d;
     u->buffer_id = NV2080_PROMOTE_BUF_UNRESTRICTED_PRIV_ACCESS_MAP;
@@ -708,6 +897,7 @@ static int gr_promote_ctx_common(int golden, struct nv_vmm *vmm,
       }
     }
 
+    /* During golden allocation, PRIV_ACCESS_MAP is initialized physically only (bNonmapped=1). */
     uint8_t b_nonmapped = (alloc && d->buffer_id == NV2080_PROMOTE_BUF_PRIV_ACCESS_MAP)
                               ? 1U : 0U;
     uint8_t b_init = (d->init && alloc) ? 1U : 0U;
@@ -737,7 +927,7 @@ static int gr_promote_ctx_common(int golden, struct nv_vmm *vmm,
     if (b_init) {
       e->gpuPhysAddr = pa;
       e->size = d->size;
-      e->physAttr = 4U; /* VIDMEM */
+      e->physAttr = RM_PROMOTE_PHYS_ATTR_VIDMEM;
     }
   }
 
@@ -796,27 +986,43 @@ fail_map:
   return rc;
 }
 
+/*
+ * One-time GSP-RM Graphics golden context initialization (matches Nouveau
+ * r535_gr.c):
+ *   1. Query KGR_GET_CONTEXT_BUFFERS_INFO (1664 B on 570.144 with 0x1A entries
+ *      per engine, 1600 B on 535.113.01; retries alternate size on mismatch).
+ *   2. Allocate a temporary privileged channel (RM_CHAN_FLAG_PRIVILEGED +
+ *      RM_CHAN_IFLAG_PRIV_ADMIN) so GSP-RM permits creating global GR buffers.
+ *   3. Call NVA06F_CTRL_CMD_BIND BEFORE GPU_PROMOTE_CTX so RM initializes the
+ *      channel's GR engine context block that PROMOTE_CTX populates.
+ *   4. Allocate and free one 3D class object (ADA_A / 0xC997) on the golden
+ *      channel to capture the hardware golden context image; keep the shared
+ *      global buffer PAs in g_gr_global_pas[] for all subsequent GR channels.
+ */
 static int gr_ensure_golden_ctx(void) {
   int st = __atomic_load_n(&g_gr_init_state, __ATOMIC_ACQUIRE);
-  if (st == 2) return 0;
-  if (st == -1) return -EIO;
+  if (st == GR_INIT_READY) return 0;
+  if (st == GR_INIT_FAILED) return -EIO;
 
-  if (__atomic_compare_exchange_n(&g_gr_init_state, &st, 1, 0,
+  if (__atomic_compare_exchange_n(&g_gr_init_state, &st, GR_INIT_BUSY, 0,
                                   __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
     const struct nv_hw_info *hw = nv_get_hw_info();
     if (!hw || !hw->gsp_ready || !hw->internal_client || !hw->internal_subdevice) {
-      __atomic_store_n(&g_gr_init_state, -1, __ATOMIC_RELEASE);
+      __atomic_store_n(&g_gr_init_state, GR_INIT_FAILED, __ATOMIC_RELEASE);
       return -ENODEV;
     }
 
     chan_zero(&g_kgr_info_buf, sizeof(g_kgr_info_buf));
-    uint32_t kgr_sz = (hw->fw_ver[0] == '5' && hw->fw_ver[1] == '7')
-                          ? (uint32_t)sizeof(g_kgr_info_buf) : 1600U;
+    uint32_t kgr_sz = gsp_is_r570(hw)
+                          ? (uint32_t)sizeof(g_kgr_info_buf)
+                          : RM_KGR_CTXBUF_INFO_SIZE_535;
     int rc = nv_gsp_rm_ctrl(hw->internal_client, hw->internal_subdevice,
                             NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO,
                             &g_kgr_info_buf, kgr_sz);
     if (rc != 0) {
-      uint32_t alt_sz = (kgr_sz == 1664U) ? 1600U : 1664U;
+      uint32_t alt_sz = (kgr_sz == RM_KGR_CTXBUF_INFO_SIZE_570)
+                            ? RM_KGR_CTXBUF_INFO_SIZE_535
+                            : RM_KGR_CTXBUF_INFO_SIZE_570;
       chan_zero(&g_kgr_info_buf, sizeof(g_kgr_info_buf));
       rc = nv_gsp_rm_ctrl(hw->internal_client, hw->internal_subdevice,
                           NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO,
@@ -826,7 +1032,7 @@ static int gr_ensure_golden_ctx(void) {
       uart_puts("[NV M4] KGR_GET_CONTEXT_BUFFERS_INFO FAIL rc="); print_int(rc);
       uart_puts(" fw="); uart_puts(hw->fw_ver);
       uart_puts("\n");
-      __atomic_store_n(&g_gr_init_state, -1, __ATOMIC_RELEASE);
+      __atomic_store_n(&g_gr_init_state, GR_INIT_FAILED, __ATOMIC_RELEASE);
       return rc;
     }
 
@@ -837,7 +1043,7 @@ static int gr_ensure_golden_ctx(void) {
       gr_record_ctxbuf_info(i, g_kgr_info_buf.engineContextBuffersInfo[0].engine[i].size);
     }
     if (g_gr_ctxbuf_nr == 0) {
-      __atomic_store_n(&g_gr_init_state, -1, __ATOMIC_RELEASE);
+      __atomic_store_n(&g_gr_init_state, GR_INIT_FAILED, __ATOMIC_RELEASE);
       return -ENOENT;
     }
 
@@ -869,7 +1075,7 @@ static int gr_ensure_golden_ctx(void) {
     rc = alloc_rm_gpfifo_channel(hw, golden_vmm.rm_client, golden_vmm.rm_device,
                                  golden_vmm.rm_vaspace_handle, hGoldenChan,
                                  NV2080_ENGINE_TYPE_GRAPHICS, 1 /* priv */,
-                                 0ULL, 512U,
+                                 0ULL, NV_GR_GOLDEN_GPFIFO_ENTRIES,
                                  g_inst, NV_CHAN_INST_SIZE, 0,
                                  g_userd, 0, g_mthd.contig_phys, 0);
     if (rc != 0) {
@@ -920,7 +1126,7 @@ golden_destroy_vmm:
     if (g_inst) nv_vram_free(g_inst, NV_CHAN_INST_SIZE);
     if (g_mthd.contig_phys) nv_gart_free(&g_mthd);
     if (rc == 0) {
-      __atomic_store_n(&g_gr_init_state, 2, __ATOMIC_RELEASE);
+      __atomic_store_n(&g_gr_init_state, GR_INIT_READY, __ATOMIC_RELEASE);
       return 0;
     }
 
@@ -931,13 +1137,13 @@ golden_fail:
         g_gr_global_pas[i] = 0;
       }
     }
-    __atomic_store_n(&g_gr_init_state, -1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_gr_init_state, GR_INIT_FAILED, __ATOMIC_RELEASE);
     return rc ? rc : -EIO;
   }
 
-  while ((st = __atomic_load_n(&g_gr_init_state, __ATOMIC_ACQUIRE)) == 1)
+  while ((st = __atomic_load_n(&g_gr_init_state, __ATOMIC_ACQUIRE)) == GR_INIT_BUSY)
     __asm__ volatile("pause");
-  return st == 2 ? 0 : -EIO;
+  return st == GR_INIT_READY ? 0 : -EIO;
 }
 
 /* ---- Channel Creation & Destruction ------------------------------------- */
@@ -959,20 +1165,21 @@ int nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint,
 
   uint64_t fl = spinlock_acquire_irqsave(&g_chan_lock);
   int slot_idx = -1;
-  for (int i = 0; i < NV_CHAN_MAX; i++) {
+  for (uint32_t i = 0; i < NV_CHAN_MAX; i++) {
     if (!g_chans[i].ch.used) {
       chan_zero(&g_chans[i], sizeof(g_chans[i]));
       g_chans[i].ch.used = 1;
-      g_chans[i].ch.chid = (uint32_t)(i + 1);
-      g_chans[i].ch.hw_chid = (uint32_t)(16 + i); /* stay clear of RM rsvd chids */
-      slot_idx = i;
+      g_chans[i].ch.chid = i + 1U;
+      g_chans[i].ch.hw_chid = NV_CHAN_HW_CHID_BASE + i; /* stay clear of RM rsvd chids */
+      slot_idx = (int)i;
       break;
     }
   }
   spinlock_release_irqrestore(&g_chan_lock, fl);
   if (slot_idx < 0) {
     static uint32_t chan_full_cnt = 0;
-    if (chan_full_cnt++ < 8u) uart_puts("[NV CHAN] g_chans pool full (-ENOSPC)\n");
+    if (chan_full_cnt++ < NV_CHAN_ERR_LOG_LIMIT)
+      uart_puts("[NV CHAN] g_chans pool full (-ENOSPC)\n");
     return -ENOSPC;
   }
 
@@ -1015,7 +1222,7 @@ int nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint,
   ch->mthdbuf_phys = cs->mthd_bo.contig_phys;
 
   /* Allocate instance memory (4K) & USERD (4K) in VRAM if possible. */
-  if (nv_vram_total_bytes() >= 0x100000ULL &&
+  if (nv_vram_total_bytes() >= NV_CHAN_MIN_VRAM_BYTES &&
       nv_vram_alloc(NV_CHAN_INST_SIZE, NV_PAGE_4K, &ch->inst_phys) == 0) {
     ch->inst_size = NV_CHAN_INST_SIZE;
     ch->inst_sysmem = 0;
@@ -1097,8 +1304,12 @@ int nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint,
     goto fail;
   }
 
-  /* Query work submit token (doorbell handle), combining runlist ID into bits
-   * [31:16] per ga100_chan_doorbell_handle when RM omits it. */
+  /*
+   * Query the work-submit token (doorbell handle). On Ampere/Ada the BAR0
+   * usermode doorbell expects (runlist_id << 16) | (token & 0xFFFF) (per
+   * Nouveau ga100_chan_doorbell_handle); combine runlist_id from the FIFO
+   * device info table whenever RM returns only the 16-bit channel token.
+   */
   rm_work_submit_token_params_t tok;
   tok.workSubmitToken = ch->hw_chid;
   if (nv_gsp_rm_ctrl(ch->rm_client, ch->rm_chan,
@@ -1119,11 +1330,13 @@ int nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint,
       break;
     }
   }
-  if (rl_id != 0 && (ch->doorbell_token >> 16) == 0)
-    ch->doorbell_token = (rl_id << 16) | (ch->doorbell_token & 0xFFFFU);
+  if (rl_id != 0 && (ch->doorbell_token >> NV_DOORBELL_RUNLIST_SHIFT) == 0) {
+    ch->doorbell_token = (rl_id << NV_DOORBELL_RUNLIST_SHIFT) |
+                         (ch->doorbell_token & NV_DOORBELL_TOKEN_MASK);
+  }
 
   /* Promote GR context buffers (MAIN + 64*4K subctx, PATCH, global ctxbufs)
-   * with priv=1 before any 3D/Compute object alloc or pushbuffer submit. */
+   * with priv=1 after BIND and before any 3D/Compute object alloc or submit. */
   if (eng_type == NV2080_ENGINE_TYPE_GRAPHICS) {
     rc = gr_promote_ctx_common(0, vmm, ch->rm_client, ch->rm_subdevice,
                                ch->rm_chan, cs, 0, 0);
@@ -1137,13 +1350,13 @@ int nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint,
 fail:
   {
     static uint32_t chan_fail_cnt = 0;
-    if (chan_fail_cnt++ < 8u) {
+    if (chan_fail_cnt++ < NV_CHAN_ERR_LOG_LIMIT) {
       uart_puts("[NV CHAN] create FAIL chid="); print_int((int)ch->chid);
       uart_puts(" eng=0x"); uart_print_hex(eng_type);
       uart_puts(" rc="); print_int(rc);
       uart_puts(" gr_st="); print_int(__atomic_load_n(&g_gr_init_state, __ATOMIC_ACQUIRE));
       uart_puts("\n");
-      if (chan_fail_cnt <= 2u) nv_gsp_dump_logs();
+      if (chan_fail_cnt <= NV_CHAN_GSP_DUMP_LIMIT) nv_gsp_dump_logs();
     }
   }
   nv_chan_destroy(ch);
@@ -1198,13 +1411,13 @@ int nv_chan_alloc_engine_obj(struct nv_channel *ch, uint32_t handle,
   struct chan_slot *cs = (struct chan_slot *)ch;
   uint32_t h = handle;
   int rc;
-  if ((oclass & 0xFFU) == 0xB5U) {
+  if ((oclass & NV_CLASS_TYPE_MASK) == NV_CLASS_TYPE_DMA_COPY) {
     /* NVC0B5_ALLOCATION_PARAMETERS (8 bytes) */
     struct {
       uint32_t version;
       uint32_t engineType;
     } cepar = {
-      1U,
+      NVC0B5_ALLOC_PARAM_VERSION,
       (ch->engine_type >= NV2080_ENGINE_TYPE_COPY0 &&
        ch->engine_type <= NV2080_ENGINE_TYPE_COPY9)
           ? ch->engine_type
@@ -1218,7 +1431,8 @@ int nv_chan_alloc_engine_obj(struct nv_channel *ch, uint32_t handle,
   if (rc == 0) {
     if (oclass == ADA_A) ch->rm_obj_gr = h;
     else if (oclass == ADA_COMPUTE_A) ch->rm_obj_comp = h;
-    else if ((oclass & 0xFFU) == 0xB5U && !ch->rm_obj_ce) ch->rm_obj_ce = h;
+    else if ((oclass & NV_CLASS_TYPE_MASK) == NV_CLASS_TYPE_DMA_COPY && !ch->rm_obj_ce)
+      ch->rm_obj_ce = h;
     else if (cs->rm_extra_cnt < NV_CHAN_EXTRA_OBJS)
       cs->rm_extra_objs[cs->rm_extra_cnt++] = h;
   }
@@ -1243,9 +1457,9 @@ int nv_chan_free_engine_obj(struct nv_channel *ch, uint32_t handle) {
 
 static void gpfifo_append(struct chan_slot *cs, uint64_t pb_va, uint32_t bytes) {
   struct nv_channel *ch = &cs->ch;
-  if ((pb_va >> 40) != 0) {
+  if ((pb_va >> NV_GP_ENTRY_VA_BITS) != 0) {
     static uint32_t hi_va_warns = 0;
-    if (hi_va_warns++ < 16U) {
+    if (hi_va_warns++ < NV_GP_HI_VA_WARN_LIMIT) {
       uart_puts("[NV WARN] GP_ENTRY pb_va>=1TiB truncated! va=0x");
       uart_print_hex(pb_va);
       uart_puts(" chid="); print_int((int)ch->chid);
@@ -1253,20 +1467,22 @@ static void gpfifo_append(struct chan_slot *cs, uint64_t pb_va, uint32_t bytes) 
     }
   }
   volatile uint32_t *userd = (volatile uint32_t *)cs->userd_va;
-  uint32_t next_put = (ch->gpfifo_put + 1) & (NV_CHAN_GPFIFO_NUM - 1);
+  uint32_t next_put = (ch->gpfifo_put + 1U) & (NV_CHAN_GPFIFO_NUM - 1U);
   /* Ensure GPFIFO ring has a free slot before overwriting an unread entry. */
-  for (uint32_t spin = 0; spin < 200000; spin++) {
-    uint32_t gp_get = userd[NV_USERD_GP_GET >> 2] & (NV_CHAN_GPFIFO_NUM - 1);
+  for (uint32_t spin = 0; spin < NV_GPFIFO_SPACE_POLL_LIMIT; spin++) {
+    uint32_t gp_get = userd[NV_USERD_GP_GET >> NV_DWORD_SHIFT] & (NV_CHAN_GPFIFO_NUM - 1U);
     if (next_put != gp_get)
       break;
     __asm__ volatile("pause");
   }
   volatile uint32_t *gp = (volatile uint32_t *)phys_to_virt(ch->gpfifo_phys);
-  uint32_t idx = ch->gpfifo_put & (NV_CHAN_GPFIFO_NUM - 1);
-  uint32_t w0 = (uint32_t)(pb_va & 0xFFFFFFFFULL);
-  uint32_t w1 = ((uint32_t)(pb_va >> 32) & 0xFFU) | ((bytes >> 2) << 10);
-  gp[idx * 2 + 0] = w0;
-  gp[idx * 2 + 1] = w1;
+  uint32_t idx = ch->gpfifo_put & (NV_CHAN_GPFIFO_NUM - 1U);
+  /* GP_ENTRY0: VA[31:0]. GP_ENTRY1: VA[39:32] in [7:0], dword len in [30:10]. */
+  uint32_t w0 = (uint32_t)(pb_va & NV_U32_MASK);
+  uint32_t w1 = ((uint32_t)(pb_va >> NV_HI32_SHIFT) & NV_GP_ENTRY1_HI_VA_MASK) |
+                ((bytes >> NV_DWORD_SHIFT) << NV_GP_ENTRY1_LEN_SHIFT);
+  gp[idx * NV_GP_ENTRY_WORDS + 0U] = w0;
+  gp[idx * NV_GP_ENTRY_WORDS + 1U] = w1;
   ch->gpfifo_put = next_put;
 }
 
@@ -1290,22 +1506,28 @@ void nv_chan_unbind_vmm(struct nv_vmm *vmm) {
   vmm->rm_client = 0;
 }
 
+/*
+ * Commit updated GP_PUT to USERD and ring the BAR0 usermode doorbell.
+ * When USERD lives in VRAM (BAR2 WC mapping), issue a dummy read-back from
+ * userd[0] after sfence to flush the PCIe posted write out of the WC buffer
+ * before the BAR0 doorbell write arrives at the GPU host frontend.
+ */
 static void chan_doorbell_kick(struct chan_slot *cs) {
   struct nv_channel *ch = &cs->ch;
   volatile uint32_t *userd = (volatile uint32_t *)cs->userd_va;
 
   __asm__ volatile("sfence" ::: "memory");
-  userd[NV_USERD_GP_PUT >> 2] = ch->gpfifo_put;
+  userd[NV_USERD_GP_PUT >> NV_DWORD_SHIFT] = ch->gpfifo_put;
   __asm__ volatile("sfence" ::: "memory");
   if (!cs->userd_sys_bo.contig_phys)
-    (void)userd[0]; /* flush BAR2 posted write if userd is in VRAM */
+    (void)userd[0];
   nv_wr32(NV_USERMODE_NOTIFY_CHANNEL_PENDING, ch->doorbell_token);
 }
 
 static uint64_t kpush_emit_words(struct chan_slot *cs, const uint32_t *words,
                                  uint32_t nwords) {
   struct nv_channel *ch = &cs->ch;
-  uint32_t max_words = (uint32_t)(NV_CHAN_KPUSH_BYTES / 4ULL);
+  uint32_t max_words = (uint32_t)(NV_CHAN_KPUSH_BYTES / (uint64_t)NV_DWORD_BYTES);
   if (ch->kpush_cur + nwords > max_words)
     ch->kpush_cur = 0;
   uint32_t start = ch->kpush_cur;
@@ -1313,9 +1535,19 @@ static uint64_t kpush_emit_words(struct chan_slot *cs, const uint32_t *words,
   for (uint32_t i = 0; i < nwords; i++)
     dst[start + i] = words[i];
   ch->kpush_cur += nwords;
-  return ch->kpush_gpu_va + (uint64_t)start * 4ULL;
+  return ch->kpush_gpu_va + (uint64_t)start * (uint64_t)NV_DWORD_BYTES;
 }
 
+/*
+ * Submit user pushbuffers bracketed by kernel-emitted host semaphore packets:
+ *   1. Pre-submit: pack up to NV_CHAN_MAX_HW_WAITS (16) 64-bit ACQ_STRICT_GEQ
+ *      waits into one kpush GP_ENTRY (INC_METHOD from NVC36F_SEM_ADDR_LO for
+ *      5 contiguous dwords: ADDR_LO, ADDR_HI, PAYLOAD_LO, PAYLOAD_HI, EXECUTE).
+ *   2. User pushbuffers appended verbatim as GP_ENTRYs.
+ *   3. Post-submit: pack optional 64-bit RELEASE | WFI_EN (wait-for-idle before
+ *      signaling) and optional NVC36F_NON_STALL_INTERRUPT (payload 0) to raise
+ *      a non-stall MSI waking CPU waiters, then ring the BAR0 doorbell.
+ */
 int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
                          const uint32_t *push_lens, uint32_t push_count,
                          const uint64_t *wait_sem_vas,
@@ -1329,22 +1561,22 @@ int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
 
   /* 1. Optional batched 64-bit hardware semaphore acquires before pushbufs. */
   if (wait_count > 0 && wait_sem_vas && wait_sem_vals) {
-    uint32_t w[NV_CHAN_MAX_HW_WAITS * 6U];
+    uint32_t w[NV_CHAN_MAX_HW_WAITS * NVC36F_SEM_PKT_WORDS];
     uint32_t nw = 0;
     for (uint32_t i = 0; i < wait_count; i++) {
       uint64_t va = wait_sem_vas[i];
       if (!va) continue;
       uint64_t val = wait_sem_vals[i];
-      w[nw++] = push_hdr_inc(NV_SUBCH_HOST, NVC36F_SEM_ADDR_LO, 5);
-      w[nw++] = (uint32_t)(va & 0xFFFFFFFFULL);
-      w[nw++] = (uint32_t)(va >> 32);
-      w[nw++] = (uint32_t)(val & 0xFFFFFFFFULL);
-      w[nw++] = (uint32_t)(val >> 32);
+      w[nw++] = push_hdr_inc(NV_SUBCH_HOST, NVC36F_SEM_ADDR_LO, NVC36F_SEM_INC_COUNT);
+      w[nw++] = (uint32_t)(va & NV_U32_MASK);
+      w[nw++] = (uint32_t)(va >> NV_HI32_SHIFT);
+      w[nw++] = (uint32_t)(val & NV_U32_MASK);
+      w[nw++] = (uint32_t)(val >> NV_HI32_SHIFT);
       w[nw++] = NVC36F_SEM_OP_ACQ_STRICT_GEQ | NVC36F_SEM_PAYLOAD_64BIT;
     }
     if (nw > 0) {
       uint64_t pb = kpush_emit_words(cs, w, nw);
-      gpfifo_append(cs, pb, nw * 4U);
+      gpfifo_append(cs, pb, nw * NV_DWORD_BYTES);
     }
   }
 
@@ -1359,23 +1591,23 @@ int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
 
   /* 3. Optional 64-bit WFI semaphore release + non-stall MSI interrupt. */
   if (sig_sem_va != 0 || trigger_msi) {
-    uint32_t w[8];
+    uint32_t w[NVC36F_SIG_MSI_MAX_WORDS];
     uint32_t nw = 0;
     if (sig_sem_va != 0) {
-      w[nw++] = push_hdr_inc(NV_SUBCH_HOST, NVC36F_SEM_ADDR_LO, 5);
-      w[nw++] = (uint32_t)(sig_sem_va & 0xFFFFFFFFULL);
-      w[nw++] = (uint32_t)(sig_sem_va >> 32);
-      w[nw++] = (uint32_t)(sig_sem_val & 0xFFFFFFFFULL);
-      w[nw++] = (uint32_t)(sig_sem_val >> 32);
+      w[nw++] = push_hdr_inc(NV_SUBCH_HOST, NVC36F_SEM_ADDR_LO, NVC36F_SEM_INC_COUNT);
+      w[nw++] = (uint32_t)(sig_sem_va & NV_U32_MASK);
+      w[nw++] = (uint32_t)(sig_sem_va >> NV_HI32_SHIFT);
+      w[nw++] = (uint32_t)(sig_sem_val & NV_U32_MASK);
+      w[nw++] = (uint32_t)(sig_sem_val >> NV_HI32_SHIFT);
       w[nw++] = NVC36F_SEM_OP_RELEASE | NVC36F_SEM_RELEASE_WFI_EN |
                 NVC36F_SEM_PAYLOAD_64BIT;
     }
     if (trigger_msi) {
-      w[nw++] = push_hdr_inc(NV_SUBCH_HOST, NVC36F_NON_STALL_INTERRUPT, 1);
+      w[nw++] = push_hdr_inc(NV_SUBCH_HOST, NVC36F_NON_STALL_INTERRUPT, NVC36F_MSI_INC_COUNT);
       w[nw++] = 0;
     }
     uint64_t pb = kpush_emit_words(cs, w, nw);
-    gpfifo_append(cs, pb, nw * 4U);
+    gpfifo_append(cs, pb, nw * NV_DWORD_BYTES);
   }
 
   uint64_t seq = ++ch->next_seqno;
@@ -1402,19 +1634,20 @@ int nv_chan_submit(struct nv_channel *ch, const uint64_t *push_vas,
 static uint32_t ce_emit_copy(uint32_t *dst, uint64_t src_va, uint64_t dst_va,
                              uint32_t bytes) {
   uint32_t n = 0;
-  /* OFFSET_IN_UPPER/LOWER, OFFSET_OUT_UPPER/LOWER, PITCH_IN/OUT, LINE_LENGTH_IN, LINE_COUNT */
-  dst[n++] = push_hdr_inc(NV_SUBCH_CE, NVA0B5_OFFSET_IN_UPPER, 8);
-  dst[n++] = (uint32_t)(src_va >> 32);
-  dst[n++] = (uint32_t)(src_va & 0xFFFFFFFFULL);
-  dst[n++] = (uint32_t)(dst_va >> 32);
-  dst[n++] = (uint32_t)(dst_va & 0xFFFFFFFFULL);
+  /* Contiguous INC_METHOD block: OFFSET_IN_UPPER/LOWER, OFFSET_OUT_UPPER/LOWER,
+   * PITCH_IN/OUT, LINE_LENGTH_IN, LINE_COUNT. */
+  dst[n++] = push_hdr_inc(NV_SUBCH_CE, NVA0B5_OFFSET_IN_UPPER, NVA0B5_DMA_SETUP_INC_COUNT);
+  dst[n++] = (uint32_t)(src_va >> NV_HI32_SHIFT);
+  dst[n++] = (uint32_t)(src_va & NV_U32_MASK);
+  dst[n++] = (uint32_t)(dst_va >> NV_HI32_SHIFT);
+  dst[n++] = (uint32_t)(dst_va & NV_U32_MASK);
   dst[n++] = bytes;
   dst[n++] = bytes;
   dst[n++] = bytes;
-  dst[n++] = 1;
-  /* LAUNCH_DMA: NON_PIPELINED(2) | FLUSH_ENABLE(1<<2) | SRC_PITCH(1<<7) | DST_PITCH(1<<8) */
-  dst[n++] = push_hdr_inc(NV_SUBCH_CE, NVA0B5_LAUNCH_DMA, 1);
-  dst[n++] = 2U | (1U << 2) | (1U << 7) | (1U << 8);
+  dst[n++] = 1U; /* LINE_COUNT = 1 (1D linear copy) */
+  dst[n++] = push_hdr_inc(NV_SUBCH_CE, NVA0B5_LAUNCH_DMA, 1U);
+  dst[n++] = NVA0B5_LAUNCH_DMA_NON_PIPELINED | NVA0B5_LAUNCH_DMA_FLUSH_EN |
+             NVA0B5_LAUNCH_DMA_SRC_PITCH | NVA0B5_LAUNCH_DMA_DST_PITCH;
   return n;
 }
 
@@ -1445,10 +1678,18 @@ int nv_chan_selftest_ce(void) {
   if (nv_gart_alloc(NV_PAGE_4K, 1, &pb_bo) != 0) goto out_dst;
   if (nv_vram_alloc(NV_PAGE_4K, NV_PAGE_4K, &vram_pa) != 0) goto out_pb;
 
-  const uint64_t SRC_VA = 0x10000000ULL;
-  const uint64_t DST_VA = 0x10100000ULL;
-  const uint64_t VRM_VA = 0x10200000ULL;
-  const uint64_t PB_VA  = 0x10300000ULL;
+  constexpr uint64_t SRC_VA              = 0x10000000ULL;
+  constexpr uint64_t DST_VA              = 0x10100000ULL;
+  constexpr uint64_t VRM_VA              = 0x10200000ULL;
+  constexpr uint64_t PB_VA               = 0x10300000ULL;
+  constexpr uint64_t GR_PB_VA            = 0x10400000ULL;
+  constexpr uint32_t TEST_DWORDS         = (uint32_t)(NV_PAGE_4K / (uint64_t)NV_DWORD_BYTES);
+  constexpr uint32_t TEST_PATTERN_BASE   = 0xA55A0000U;
+  constexpr uint32_t TEST_PATTERN_STRIDE = 0x01010101U;
+  constexpr uint64_t CE_SEM_TARGET       = 0x123456789ABCDEF0ULL;
+  constexpr uint64_t GR_SEM_TARGET       = 0xCAFE000000000001ULL;
+  constexpr uint64_t SELFTEST_TIMEOUT_US = 2000000ULL;
+  constexpr uint32_t GR_PB_WORDS         = 2U;
 
   if ((rc = nv_mmu_map_range(&vmm, SRC_VA, NV_PAGE_4K, NV_PAGE_4K,
                              NV_MEM_TARGET_SYSMEM, src_bo.contig_phys, &src_bo, 0, 0, 0, 0)) != 0 ||
@@ -1462,8 +1703,8 @@ int nv_chan_selftest_ce(void) {
 
   volatile uint32_t *src = (volatile uint32_t *)phys_to_virt(src_bo.contig_phys);
   volatile uint32_t *dst = (volatile uint32_t *)phys_to_virt(dst_bo.contig_phys);
-  for (uint32_t i = 0; i < 1024; i++) {
-    src[i] = 0xA55A0000U ^ (i * 0x01010101U);
+  for (uint32_t i = 0; i < TEST_DWORDS; i++) {
+    src[i] = TEST_PATTERN_BASE ^ (i * TEST_PATTERN_STRIDE);
     dst[i] = 0;
   }
 
@@ -1508,31 +1749,32 @@ int nv_chan_selftest_ce(void) {
 
   uint32_t *pb = (uint32_t *)phys_to_virt(pb_bo.contig_phys);
   uint32_t nw = 0;
-  /* Subchannel 4 SET_OBJECT (mthd 0x0000) NVCLASS expects 16-bit class ID. */
-  pb[nw++] = push_hdr_inc(NV_SUBCH_CE, 0x0000U, 1);
+  /* Subchannel 4 SET_OBJECT (0x0000) takes the 16-bit engine class ID (not hCe). */
+  pb[nw++] = push_hdr_inc(NV_SUBCH_CE, NVC56F_SET_OBJECT, 1U);
   pb[nw++] = actual_ce_cls;
-  nw += ce_emit_copy(&pb[nw], SRC_VA, VRM_VA, 4096U);
-  nw += ce_emit_copy(&pb[nw], VRM_VA, DST_VA, 4096U);
+  nw += ce_emit_copy(&pb[nw], SRC_VA, VRM_VA, (uint32_t)NV_PAGE_4K);
+  nw += ce_emit_copy(&pb[nw], VRM_VA, DST_VA, (uint32_t)NV_PAGE_4K);
 
   nv_mmu_flush_tlb(&vmm);
 
   uint64_t msi_before = nv_sync_irq_count();
   uint64_t t0_ns = nv_ptimer_read();
-  uint32_t pb_bytes = nw * 4U;
-  rc = nv_chan_submit(ch, &PB_VA, &pb_bytes, 1, 0, 0, sem_va, 0x123456789ABCDEF0ULL, 1, 0);
+  uint32_t pb_bytes = nw * NV_DWORD_BYTES;
+  rc = nv_chan_submit(ch, &PB_VA, &pb_bytes, 1, 0, 0, sem_va, CE_SEM_TARGET, 1, 0);
   if (rc != 0) goto out_sem;
 
-  rc = nv_sync_wait_sem_slot(sem_slot, 0x123456789ABCDEF0ULL, 2000000ULL);
+  rc = nv_sync_wait_sem_slot(sem_slot, CE_SEM_TARGET, SELFTEST_TIMEOUT_US);
   uint64_t t1_ns = nv_ptimer_read();
   if (rc != 0) {
     struct chan_slot *cs = (struct chan_slot *)ch;
     volatile uint32_t *u = (volatile uint32_t *)cs->userd_va;
-    uint32_t bar2_get = u ? u[NV_USERD_GP_GET >> 2] : 0xDEAD0000U;
-    uint32_t bar2_put = u ? u[NV_USERD_GP_PUT >> 2] : 0xDEAD0000U;
-    uint32_t pram_get = 0xDEAD0001U, pram_put = 0xDEAD0001U;
+    uint32_t bar2_get = u ? u[NV_USERD_GP_GET >> NV_DWORD_SHIFT] : NV_DIAG_SENTINEL_NO_USERD;
+    uint32_t bar2_put = u ? u[NV_USERD_GP_PUT >> NV_DWORD_SHIFT] : NV_DIAG_SENTINEL_NO_USERD;
+    uint32_t pram_get = NV_DIAG_SENTINEL_NO_PRAMIN;
+    uint32_t pram_put = NV_DIAG_SENTINEL_NO_PRAMIN;
     if (!cs->userd_sys_bo.contig_phys) {
-      nv_pramin_read(ch->userd_phys + NV_USERD_GP_GET, &pram_get, 4);
-      nv_pramin_read(ch->userd_phys + NV_USERD_GP_PUT, &pram_put, 4);
+      nv_pramin_read(ch->userd_phys + NV_USERD_GP_GET, &pram_get, NV_DWORD_BYTES);
+      nv_pramin_read(ch->userd_phys + NV_USERD_GP_PUT, &pram_put, NV_DWORD_BYTES);
     }
     uart_puts("[NV M3] selftest TIMEOUT waiting on CE semaphore!\n");
     uart_puts("[NV M3] DIAG userd_sys="); print_int(cs->userd_sys_bo.contig_phys != 0);
@@ -1543,19 +1785,19 @@ int nv_chan_selftest_ce(void) {
     uart_puts(" pram_put=0x"); uart_print_hex(pram_put);
     uart_puts(" sem=0x"); uart_print_hex(nv_sync_read_sem(sem_slot));
     uart_puts(" irq_cnt="); print_int((int)nv_sync_irq_count());
-    uart_puts("\n[NV M3] MMU fault status=0x"); uart_print_hex(nv_rd32(0xB83094U));
-    uart_puts(" lo=0x"); uart_print_hex(nv_rd32(0xB83080U));
-    uart_puts(" hi=0x"); uart_print_hex(nv_rd32(0xB83084U));
-    uart_puts(" info=0x"); uart_print_hex(nv_rd32(0xB83090U));
+    uart_puts("\n[NV M3] MMU fault status=0x"); uart_print_hex(nv_rd32(NV_VFN_MMU_FAULT_STATUS));
+    uart_puts(" lo=0x"); uart_print_hex(nv_rd32(NV_VFN_MMU_FAULT_ADDR_LO));
+    uart_puts(" hi=0x"); uart_print_hex(nv_rd32(NV_VFN_MMU_FAULT_ADDR_HI));
+    uart_puts(" info=0x"); uart_print_hex(nv_rd32(NV_VFN_MMU_FAULT_INFO));
     uart_puts("\n");
     nv_bar2_dump_debug(cs->userd_bar2_off);
     nv_gsp_dump_logs();
     goto out_sem;
   }
   uint64_t msi_after = nv_sync_irq_count();
-  uint64_t lat_us = (t1_ns >= t0_ns) ? ((t1_ns - t0_ns) / 1000ULL) : 0ULL;
+  uint64_t lat_us = (t1_ns >= t0_ns) ? ((t1_ns - t0_ns) / NV_NS_PER_US) : 0ULL;
 
-  for (uint32_t i = 0; i < 1024; i++) {
+  for (uint32_t i = 0; i < TEST_DWORDS; i++) {
     if (dst[i] != src[i]) {
       uart_puts("[NV M3] selftest DATA MISMATCH at dword ");
       print_int((int)i);
@@ -1576,7 +1818,6 @@ int nv_chan_selftest_ce(void) {
   struct nv_channel *gr_ch = 0;
   uint32_t gr_sem_slot = 0;
   uint64_t gr_sem_va = 0;
-  const uint64_t GR_PB_VA = 0x10400000ULL;
   if (nv_gart_alloc(NV_PAGE_4K, 1, &gr_pb_bo) == 0 &&
       nv_mmu_map_range(&vmm, GR_PB_VA, NV_PAGE_4K, NV_PAGE_4K,
                        NV_MEM_TARGET_SYSMEM, gr_pb_bo.contig_phys,
@@ -1591,21 +1832,21 @@ int nv_chan_selftest_ce(void) {
       uart_puts("\n");
     } else {
       uint32_t *gpb = (uint32_t *)phys_to_virt(gr_pb_bo.contig_phys);
-      gpb[0] = push_hdr_inc(NV_SUBCH_3D, 0x0000U, 1);
+      gpb[0] = push_hdr_inc(NV_SUBCH_3D, NVC56F_SET_OBJECT, 1U);
       gpb[1] = gr_cls;
       nv_mmu_flush_tlb(&vmm);
 
       uint64_t gm0 = nv_sync_irq_count();
       uint64_t gt0 = nv_ptimer_read();
-      uint32_t gpb_bytes = 8U;
+      uint32_t gpb_bytes = GR_PB_WORDS * NV_DWORD_BYTES;
       rc = nv_chan_submit(gr_ch, &GR_PB_VA, &gpb_bytes, 1, 0, 0,
-                          gr_sem_va, 0xCAFE000000000001ULL, 1, 0);
+                          gr_sem_va, GR_SEM_TARGET, 1, 0);
       if (rc == 0)
-        rc = nv_sync_wait_sem_slot(gr_sem_slot, 0xCAFE000000000001ULL, 2000000ULL);
+        rc = nv_sync_wait_sem_slot(gr_sem_slot, GR_SEM_TARGET, SELFTEST_TIMEOUT_US);
       uint64_t gt1 = nv_ptimer_read();
       uint64_t gm1 = nv_sync_irq_count();
       if (rc == 0) {
-        uint64_t glat = (gt1 >= gt0) ? ((gt1 - gt0) / 1000ULL) : 0ULL;
+        uint64_t glat = (gt1 >= gt0) ? ((gt1 - gt0) / NV_NS_PER_US) : 0ULL;
         uart_puts("[NV M4] GR chan+0xC997+sem PASS (msi_delta=");
         print_int((int)(gm1 - gm0));
         uart_puts(", latency_us=");
@@ -1648,23 +1889,24 @@ out_vmm:
 
 void nv_chan_dump_active_debug(void) {
   uart_puts("[NV DIAG] sems[1..12]:");
-  for (uint32_t s = 1; s <= 12U; s++) {
+  for (uint32_t s = 1; s <= NV_DIAG_SEM_DUMP_COUNT; s++) {
     uart_puts(" "); print_int((int)s);
     uart_puts("=0x"); uart_print_hex(nv_sync_read_sem(s));
   }
   uart_puts("\n");
 
-  for (int i = 0; i < NV_CHAN_MAX; i++) {
+  for (uint32_t i = 0; i < NV_CHAN_MAX; i++) {
     if (!g_chans[i].ch.used) continue;
     struct chan_slot *cs = &g_chans[i];
     struct nv_channel *ch = &cs->ch;
     volatile uint32_t *u = (volatile uint32_t *)cs->userd_va;
-    uint32_t bget = u ? u[NV_USERD_GP_GET >> 2] : 0xDEAD0000U;
-    uint32_t bput = u ? u[NV_USERD_GP_PUT >> 2] : 0xDEAD0000U;
-    uint32_t pget = 0xDEAD0001U, pput = 0xDEAD0001U;
+    uint32_t bget = u ? u[NV_USERD_GP_GET >> NV_DWORD_SHIFT] : NV_DIAG_SENTINEL_NO_USERD;
+    uint32_t bput = u ? u[NV_USERD_GP_PUT >> NV_DWORD_SHIFT] : NV_DIAG_SENTINEL_NO_USERD;
+    uint32_t pget = NV_DIAG_SENTINEL_NO_PRAMIN;
+    uint32_t pput = NV_DIAG_SENTINEL_NO_PRAMIN;
     if (!cs->userd_sys_bo.contig_phys && ch->userd_phys) {
-      nv_pramin_read(ch->userd_phys + NV_USERD_GP_GET, &pget, 4);
-      nv_pramin_read(ch->userd_phys + NV_USERD_GP_PUT, &pput, 4);
+      nv_pramin_read(ch->userd_phys + NV_USERD_GP_GET, &pget, NV_DWORD_BYTES);
+      nv_pramin_read(ch->userd_phys + NV_USERD_GP_PUT, &pput, NV_DWORD_BYTES);
     }
     uart_puts("[NV DIAG] ch="); print_int((int)ch->chid);
     uart_puts(" eng=0x"); uart_print_hex(ch->engine_type);
@@ -1683,32 +1925,34 @@ void nv_chan_dump_active_debug(void) {
     volatile uint32_t *gp = (volatile uint32_t *)phys_to_virt(ch->gpfifo_phys);
     uint32_t gstart = (bget < NV_CHAN_GPFIFO_NUM && bget != bput)
                           ? bget
-                          : ((ch->gpfifo_put > 8U) ? (ch->gpfifo_put - 8U) : 0U);
-    uint32_t ngp = (bget < NV_CHAN_GPFIFO_NUM && bget != bput) ? 12U : 8U;
+                          : ((ch->gpfifo_put > NV_DIAG_GP_TAIL_COUNT)
+                                 ? (ch->gpfifo_put - NV_DIAG_GP_TAIL_COUNT) : 0U);
+    uint32_t ngp = (bget < NV_CHAN_GPFIFO_NUM && bget != bput)
+                       ? NV_DIAG_GP_ACTIVE_COUNT : NV_DIAG_GP_TAIL_COUNT;
     for (uint32_t k = 0; k < ngp; k++) {
       uint32_t g = (gstart + k) & (NV_CHAN_GPFIFO_NUM - 1U);
       if (bget != bput && g == (bput & (NV_CHAN_GPFIFO_NUM - 1U)))
         break;
-      uint32_t w0 = gp[g * 2 + 0];
-      uint32_t w1 = gp[g * 2 + 1];
-      uint64_t gva = ((uint64_t)(w1 & 0xFFU) << 32) | (uint64_t)w0;
-      uint32_t gbytes = ((w1 >> 10) & 0x1FFFFFU) << 2;
+      uint32_t w0 = gp[g * NV_GP_ENTRY_WORDS + 0U];
+      uint32_t w1 = gp[g * NV_GP_ENTRY_WORDS + 1U];
+      uint64_t gva = ((uint64_t)(w1 & NV_GP_ENTRY1_HI_VA_MASK) << NV_HI32_SHIFT) | (uint64_t)w0;
+      uint32_t gbytes = ((w1 >> NV_GP_ENTRY1_LEN_SHIFT) & NV_GP_ENTRY1_LEN_MASK) << NV_DWORD_SHIFT;
       uart_puts("  gp["); uart_print_hex(g);
       uart_puts("] va=0x"); uart_print_hex(gva);
       uart_puts(" len="); print_int((int)gbytes);
-      if (ch->vmm && k < 3U && gva && gbytes >= 4U) {
+      if (ch->vmm && k < NV_DIAG_GP_PEEK_ENTRIES && gva && gbytes >= NV_DWORD_BYTES) {
         uint64_t epte = 0, epa = 0;
         uint32_t epg = 0;
         int esys = 0;
         if (nv_mmu_lookup_pte(ch->vmm, gva, &epte, &epa, &epg, &esys) == 0) {
-          uint32_t ndw = gbytes >> 2;
-          if (ndw > 12U) ndw = 12U;
-          uint32_t dw[12] = {0};
+          uint32_t ndw = gbytes >> NV_DWORD_SHIFT;
+          if (ndw > NV_DIAG_GP_PEEK_DWORDS) ndw = NV_DIAG_GP_PEEK_DWORDS;
+          uint32_t dw[NV_DIAG_GP_PEEK_DWORDS] = {0};
           if (esys) {
             volatile uint32_t *vp = (volatile uint32_t *)phys_to_virt(epa);
             for (uint32_t d = 0; d < ndw; d++) dw[d] = vp[d];
           } else {
-            nv_pramin_read(epa, dw, ndw * 4U);
+            nv_pramin_read(epa, dw, ndw * NV_DWORD_BYTES);
           }
           uart_puts(" dw:");
           for (uint32_t d = 0; d < ndw; d++) {
@@ -1741,15 +1985,15 @@ void nv_chan_dump_active_debug(void) {
         uart_puts(" pg=0x"); uart_print_hex(ppg);
         uart_puts(" sys="); print_int(psys);
         if (prc == 0) {
-          uint32_t dw[24] = {0};
+          uint32_t dw[NV_DIAG_PB_DUMP_DWORDS] = {0};
           if (psys) {
             volatile uint32_t *vp = (volatile uint32_t *)phys_to_virt(ppa);
-            for (int k = 0; k < 24; k++) dw[k] = vp[k];
+            for (uint32_t k = 0; k < NV_DIAG_PB_DUMP_DWORDS; k++) dw[k] = vp[k];
           } else {
             nv_pramin_read(ppa, dw, sizeof(dw));
           }
           uart_puts(" pb_dw:");
-          for (int k = 0; k < 24; k++) {
+          for (uint32_t k = 0; k < NV_DIAG_PB_DUMP_DWORDS; k++) {
             uart_puts(" "); uart_print_hex(dw[k]);
           }
         }
@@ -1758,21 +2002,24 @@ void nv_chan_dump_active_debug(void) {
     }
 
     volatile uint32_t *kp = (volatile uint32_t *)phys_to_virt(ch->kpush_phys);
-    uint32_t kstart = (ch->kpush_cur > 16U) ? (ch->kpush_cur - 16U) : 0U;
+    uint32_t kstart = (ch->kpush_cur > NV_DIAG_KPUSH_TAIL_DWORDS)
+                          ? (ch->kpush_cur - NV_DIAG_KPUSH_TAIL_DWORDS) : 0U;
     uart_puts("  kpush["); print_int((int)kstart);
     uart_puts(".."); print_int((int)ch->kpush_cur); uart_puts("]:");
-    for (uint32_t k = kstart; k < ch->kpush_cur && k < (uint32_t)(NV_CHAN_KPUSH_BYTES / 4ULL); k++) {
+    for (uint32_t k = kstart;
+         k < ch->kpush_cur && k < (uint32_t)(NV_CHAN_KPUSH_BYTES / (uint64_t)NV_DWORD_BYTES);
+         k++) {
       uart_puts(" "); uart_print_hex(kp[k]);
     }
     uart_puts("\n");
   }
-  uart_puts("[NV DIAG] PFIFO_INTR=0x"); uart_print_hex(nv_rd32(0x002100U));
-  uart_puts(" PGRAPH_INTR=0x"); uart_print_hex(nv_rd32(0x400100U));
-  uart_puts(" PGRAPH_STATUS=0x"); uart_print_hex(nv_rd32(0x400700U));
-  uart_puts(" MMU fault status=0x"); uart_print_hex(nv_rd32(0xB83094U));
-  uart_puts(" lo=0x"); uart_print_hex(nv_rd32(0xB83080U));
-  uart_puts(" hi=0x"); uart_print_hex(nv_rd32(0xB83084U));
-  uart_puts(" info=0x"); uart_print_hex(nv_rd32(0xB83090U));
+  uart_puts("[NV DIAG] PFIFO_INTR=0x"); uart_print_hex(nv_rd32(NV_PFIFO_INTR_0));
+  uart_puts(" PGRAPH_INTR=0x"); uart_print_hex(nv_rd32(NV_PGRAPH_INTR));
+  uart_puts(" PGRAPH_STATUS=0x"); uart_print_hex(nv_rd32(NV_PGRAPH_STATUS));
+  uart_puts(" MMU fault status=0x"); uart_print_hex(nv_rd32(NV_VFN_MMU_FAULT_STATUS));
+  uart_puts(" lo=0x"); uart_print_hex(nv_rd32(NV_VFN_MMU_FAULT_ADDR_LO));
+  uart_puts(" hi=0x"); uart_print_hex(nv_rd32(NV_VFN_MMU_FAULT_ADDR_HI));
+  uart_puts(" info=0x"); uart_print_hex(nv_rd32(NV_VFN_MMU_FAULT_INFO));
   uart_puts("\n");
   nv_gsp_dump_logs();
 }

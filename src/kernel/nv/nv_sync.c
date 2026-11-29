@@ -4,6 +4,10 @@
  *
  * Compiles for both HobbyOS x86_64 kernel (__x86_64__) and host unit tests
  * (NV_HOST_TEST).
+ *
+ * Locking discipline:
+ *   g_obj_lock -> g_sem_lock (never acquire g_obj_lock while holding g_sem_lock).
+ *   g_waiter_lock is a leaf lock (never nested with g_obj_lock or g_sem_lock).
  */
 
 #if defined(__x86_64__) || defined(NV_HOST_TEST)
@@ -12,16 +16,23 @@
 #include "nv_drm.h"
 #include "errno.h"
 
+/* Shared time conversion constant used by both host and kernel wait loops. */
+static constexpr uint64_t NV_SYNC_NS_PER_US = 1000ULL;
+
 #ifdef NV_HOST_TEST
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
+static constexpr uint64_t HOST_NS_PER_SEC   = 1000000000ULL;
+/* Synthetic fd base for host unit tests (no kernel file_drm_install table). */
+static constexpr int      HOST_SYNC_FD_BASE = 1000;
+
 static uint64_t host_sem_pool[NV_SYNC_SEM_SLOTS];
 static uint64_t host_now_ns(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+  return (uint64_t)ts.tv_sec * HOST_NS_PER_SEC + (uint64_t)ts.tv_nsec;
 }
 typedef volatile int spinlock_t;
 static inline uint64_t spinlock_acquire_irqsave(spinlock_t *l) {
@@ -51,14 +62,33 @@ static void sync_zero(void *dst, uint64_t n) {
 }
 
 /* ---- Global 64-bit Hardware Semaphore Pool (coherent sysmem) ------------- */
+/*
+ * All GPU hardware fences share a single physically contiguous coherent sysmem
+ * pool of NV_SYNC_SEM_SLOTS (4096) 64-bit slots mapped at NV_SYNC_SEM_GPU_VA
+ * into every client VMM. Slot 0 is reserved as an invalid sentinel.
+ *
+ * Allocators retry once (SYNC_ALLOC_PASSES = 2) after running eager GC so
+ * already-signaled fences and their semaphore slots are reclaimed on demand
+ * without requiring explicit userspace RESET/QUERY calls.
+ */
+static constexpr uint64_t SEM_SLOT_STRIDE_BYTES     = sizeof(uint64_t);
+static constexpr uint64_t SEM_POOL_BYTES            =
+    (uint64_t)NV_SYNC_SEM_SLOTS * SEM_SLOT_STRIDE_BYTES;
+static constexpr uint32_t SEM_BITMAP_BITS_PER_WORD  = 64U;
+static constexpr uint32_t SEM_BITMAP_WORDS          =
+    NV_SYNC_SEM_SLOTS / SEM_BITMAP_BITS_PER_WORD;
+static constexpr uint64_t SEM_SLOT_SENTINEL_MASK    = 1ULL;
+static constexpr int      SYNC_ALLOC_PASSES         = 2;
 
-#define SEM_POOL_BYTES ((uint64_t)NV_SYNC_SEM_SLOTS * sizeof(uint64_t))
-#define SEM_BITMAP_WORDS (NV_SYNC_SEM_SLOTS / 64)
+static inline uint64_t sem_slot_gpu_va(uint32_t slot) {
+  return NV_SYNC_SEM_GPU_VA + (uint64_t)slot * SEM_SLOT_STRIDE_BYTES;
+}
 
 static struct nv_gart_bo g_sem_bo;
 static volatile uint64_t *g_sem_virt = 0;
 static uint64_t g_sem_bitmap[SEM_BITMAP_WORDS];
 static uint32_t g_sem_refs[NV_SYNC_SEM_SLOTS];
+/* Highest monotonic release target ever issued per slot (never decremented). */
 static uint64_t g_sem_seq[NV_SYNC_SEM_SLOTS];
 static spinlock_t g_sem_lock;
 static spinlock_t g_obj_lock;
@@ -66,9 +96,29 @@ static uint32_t g_sync_initialized = 0;
 static int g_sync_poll_key = 0;
 static volatile uint64_t g_sync_irq_seq = 0;
 
-/* Waiter registration table for MSI / SW-signal wakeups. */
-#define MAX_SYNC_WAITERS 128
+/*
+ * Waiter registration table and restartable wait-state tracker.
+ *
+ * Blocking syncobj waits use HobbyOS's NV_DRM_PARKED restartable-syscall model:
+ * a thread registers its PID in g_waiter_pids[], arms a bounded fallback timer
+ * (SYNC_WAIT_PARK_WAKE_US = 2 ms) alongside MSI/SW wakeups, and returns
+ * NV_DRM_PARKED so the syscall dispatcher re-enters nv_sync_ioctl_wait() upon
+ * wakeup. g_wait_states[] preserves per-PID wait start time across restarts
+ * (matched within SYNC_WAIT_RESTART_WINDOW_US = 250 ms) so only the first entry
+ * runs the short kick-poll and cumulative stall/timeout diagnostics stay exact.
+ */
 #ifndef NV_HOST_TEST
+static constexpr int      MAX_SYNC_WAITERS             = 128;
+static constexpr uint64_t SYNC_WAIT_RESTART_WINDOW_US  = 250000ULL;
+static constexpr uint64_t SYNC_WAIT_STALL_LOG_US       = 5000000ULL;
+static constexpr uint64_t SYNC_WAIT_KICK_POLL_US       = 200ULL;
+static constexpr uint64_t SYNC_WAIT_PARK_WAKE_US       = 2000ULL;
+static constexpr uint64_t SYNC_WAIT_TIMEOUT_LOG_MIN_US = 1000ULL;
+static constexpr int      SYNC_POLL_PAUSE_ITERS        = 200;
+static constexpr uint32_t SYNC_OOM_LOG_LIMIT           = 8U;
+static constexpr uint32_t SYNC_TIMEOUT_LOG_LIMIT       = 16U;
+static constexpr uint32_t SYNC_LOG_MAX_HANDLES         = 4U;
+
 struct sync_wait_state {
   int      pid;
   int64_t  timeout_nsec;
@@ -103,7 +153,7 @@ static void wait_state_enter(int pid, int64_t timeout_nsec, uint64_t now_us,
   if (match >= 0) {
     struct sync_wait_state *st = &g_wait_states[match];
     if (st->timeout_nsec == timeout_nsec && now_us >= st->last_seen_us &&
-        (now_us - st->last_seen_us) < 250000ULL) {
+        (now_us - st->last_seen_us) < SYNC_WAIT_RESTART_WINDOW_US) {
       st->last_seen_us = now_us;
       *is_restart_out = 1;
       *elapsed_us_out = now_us - st->start_us;
@@ -130,7 +180,7 @@ static int wait_state_should_log_stall(int pid, uint64_t now_us) {
     if (g_wait_states[i].pid == pid) {
       if (!g_wait_states[i].logged_stall &&
           now_us >= g_wait_states[i].start_us &&
-          (now_us - g_wait_states[i].start_us) >= 5000000ULL) {
+          (now_us - g_wait_states[i].start_us) >= SYNC_WAIT_STALL_LOG_US) {
         g_wait_states[i].logged_stall = 1;
         do_log = 1;
       }
@@ -238,7 +288,7 @@ int nv_sync_init(void) {
 #endif
 
   /* Reserve slot 0 as invalid sentinel so slot > 0 is valid. */
-  g_sem_bitmap[0] = 1ULL;
+  g_sem_bitmap[0] = SEM_SLOT_SENTINEL_MASK;
   __atomic_store_n(&g_sync_initialized, 1, __ATOMIC_RELEASE);
   return 0;
 }
@@ -256,19 +306,34 @@ int nv_sync_map_into_vmm(struct nv_vmm *vmm) {
 
 static void sync_gc_all_locked(void);
 
+/*
+ * Allocate a 64-bit hardware semaphore slot from the coherent sysmem pool.
+ *
+ * When monotonic != 0 (nv_sync_alloc_sem_seq, used for all real GPU submits):
+ *   The target is computed as max(g_sem_seq[slot], g_sem_virt[slot]) + 1 and
+ *   g_sem_virt[slot] is NEVER zeroed on reuse. This eliminates a TOCTOU race
+ *   where a slot is freed and immediately recycled while an in-flight GPU
+ *   ACQ_STRICT_GEQ or concurrent CPU wait is still observing the prior fence's
+ *   target: because the memory value only advances monotonically, older waiters
+ *   always see >= T_old while the new submission strictly awaits >= T_new > cur.
+ *
+ * When monotonic == 0 (nv_sync_alloc_sem_slot, legacy / unit-test mode):
+ *   Resets both g_sem_seq[slot] and g_sem_virt[slot] to 0 for callers that
+ *   supply explicit arbitrary release values.
+ */
 static int sem_slot_alloc_internal(uint64_t *gpu_va_out, uint32_t *slot_out,
                                    uint64_t *target_out, int monotonic) {
   if (!g_sync_initialized) {
     int r = nv_sync_init();
     if (r != 0) return r;
   }
-  for (int pass = 0; pass < 2; pass++) {
+  for (int pass = 0; pass < SYNC_ALLOC_PASSES; pass++) {
     uint64_t fl = spinlock_acquire_irqsave(&g_sem_lock);
     for (uint32_t w = 0; w < SEM_BITMAP_WORDS; w++) {
       uint64_t free_mask = ~g_sem_bitmap[w];
       if (free_mask) {
         uint32_t bit = (uint32_t)__builtin_ctzll(free_mask);
-        uint32_t slot = w * 64u + bit;
+        uint32_t slot = w * SEM_BITMAP_BITS_PER_WORD + bit;
         g_sem_bitmap[w] |= (1ULL << bit);
         g_sem_refs[slot] = 1U;
         uint64_t target = 1ULL;
@@ -283,7 +348,7 @@ static int sem_slot_alloc_internal(uint64_t *gpu_va_out, uint32_t *slot_out,
           spinlock_release_irqrestore(&g_sem_lock, fl);
           __atomic_store_n(&g_sem_virt[slot], 0ULL, __ATOMIC_RELEASE);
         }
-        if (gpu_va_out) *gpu_va_out = NV_SYNC_SEM_GPU_VA + (uint64_t)slot * 8ULL;
+        if (gpu_va_out) *gpu_va_out = sem_slot_gpu_va(slot);
         if (slot_out) *slot_out = slot;
         if (target_out) *target_out = target;
         return 0;
@@ -291,6 +356,7 @@ static int sem_slot_alloc_internal(uint64_t *gpu_va_out, uint32_t *slot_out,
     }
     spinlock_release_irqrestore(&g_sem_lock, fl);
     if (pass == 0) {
+      /* Pass 0 exhausted: release g_sem_lock first to respect g_obj_lock -> g_sem_lock order. */
       uint64_t ofl = spinlock_acquire_irqsave(&g_obj_lock);
       sync_gc_all_locked();
       spinlock_release_irqrestore(&g_obj_lock, ofl);
@@ -299,7 +365,7 @@ static int sem_slot_alloc_internal(uint64_t *gpu_va_out, uint32_t *slot_out,
 #ifndef NV_HOST_TEST
   {
     static uint32_t sem_oom_logged = 0;
-    if (sem_oom_logged++ < 8u)
+    if (sem_oom_logged++ < SYNC_OOM_LOG_LIMIT)
       uart_puts("[NV SYNC] sem_slot pool exhausted (-ENOSPC)\n");
   }
 #endif
@@ -322,7 +388,8 @@ static void sem_slot_ref(uint32_t slot) {
   if (g_sem_refs[slot] > 0) {
     g_sem_refs[slot]++;
   } else {
-    g_sem_bitmap[slot / 64u] |= (1ULL << (slot % 64u));
+    g_sem_bitmap[slot / SEM_BITMAP_BITS_PER_WORD] |=
+        (1ULL << (slot % SEM_BITMAP_BITS_PER_WORD));
     g_sem_refs[slot] = 1U;
   }
   spinlock_release_irqrestore(&g_sem_lock, fl);
@@ -336,7 +403,8 @@ void nv_sync_free_sem_slot(uint32_t slot) {
     g_sem_refs[slot]--;
   } else {
     g_sem_refs[slot] = 0U;
-    g_sem_bitmap[slot / 64u] &= ~(1ULL << (slot % 64u));
+    g_sem_bitmap[slot / SEM_BITMAP_BITS_PER_WORD] &=
+        ~(1ULL << (slot % SEM_BITMAP_BITS_PER_WORD));
   }
   spinlock_release_irqrestore(&g_sem_lock, fl);
 }
@@ -362,7 +430,7 @@ int nv_sync_wait_sem_slot(uint32_t slot, uint64_t target, uint64_t timeout_us) {
   for (;;) {
     if (nv_sync_read_sem(slot) >= target)
       return 0;
-    if ((host_now_ns() - start) / 1000ULL >= timeout_us)
+    if ((host_now_ns() - start) / NV_SYNC_NS_PER_US >= timeout_us)
       return -ETIME;
   }
 #else
@@ -373,17 +441,38 @@ int nv_sync_wait_sem_slot(uint32_t slot, uint64_t target, uint64_t timeout_us) {
     uint64_t elapsed = timer_get_us() - start_us;
     if (elapsed >= timeout_us)
       return -ETIME;
-    for (int i = 0; i < 200; i++)
+    for (int i = 0; i < SYNC_POLL_PAUSE_ITERS; i++)
       __asm__ volatile("pause");
   }
 #endif
 }
 
 /* ---- Refcounted Fence Pool & Timeline Chains ------------------------------ */
-
-#define NV_FENCE_POOL_MAX 8192
-#define NV_TL_POOL_MAX    8192
-#define NV_SYNCOBJ_MAX    1024 /* per client DRM fd; fits in 1x 4K page */
+/*
+ * Global fixed-size pools protected by g_obj_lock (index 0 is reserved as an
+ * empty/null sentinel in g_fences, g_tl_nodes, and g_syncobjs):
+ *   - g_fences[8192]: refcounted HW/SW fences. A single HW fence may be shared
+ *     simultaneously by a binary or timeline syncobj, a transfer target, and
+ *     exported sync_file fds. Dropping the final ref releases its owned HW
+ *     semaphore slot via nv_sync_free_sem_slot().
+ *   - g_tl_nodes[8192]: ascending point-sorted chain nodes attached to timeline
+ *     syncobjs above max_signaled_pt.
+ *   - g_syncobjs[2048]: global syncobj entries shared across clients via
+ *     handle_to_fd / fd_to_handle.
+ *   - nv_syncobj_table: per-client DRM fd handle table (1024 x 4 B = 4 KiB,
+ *     fits in a single frame_alloc_zeroed() page).
+ *
+ * When g_fences or g_tl_nodes fills on pass 0, allocators trigger eager GC
+ * (sync_gc_all_locked) to retire any already-signaled HW fences into pure
+ * sw_signaled / max_signaled_pt state before retrying on pass 1.
+ */
+static constexpr int32_t  NV_FENCE_POOL_MAX        = 8192;
+static constexpr int32_t  NV_TL_POOL_MAX           = 8192;
+static constexpr uint32_t NV_SYNCOBJ_MAX           = 1024U; /* per client DRM fd; fits in 1x 4K page */
+static constexpr uint32_t NV_SYNCOBJ_POOL_MAX      = 2048U;
+static constexpr int      NV_SYNC_FD_MAX           = 256;
+static constexpr int      NV_SYNC_FD_KIND_SYNCOBJ  = 1;
+static constexpr int      NV_SYNC_FD_KIND_SYNCFILE = 2;
 
 struct nv_hw_fence {
   uint32_t in_use;
@@ -402,6 +491,14 @@ struct nv_tl_node {
   int32_t  next_idx;  /* sorted ascending by point */
 };
 
+/*
+ * Dual-mode syncobj state:
+ *   - Binary mode (point == 0, is_timeline == 0): either sw_signaled == 1,
+ *     holding a single fence_idx > 0, or empty/unsubmitted.
+ *   - Timeline mode (is_timeline == 1 once any point > 0 is attached/signaled):
+ *     all points <= max_signaled_pt are signaled; pending points > max_signaled_pt
+ *     live in the ascending-sorted tl_head linked list in g_tl_nodes[].
+ */
 struct nv_syncobj_entry {
   uint32_t in_use;
   uint32_t refs;
@@ -412,15 +509,9 @@ struct nv_syncobj_entry {
   int32_t  tl_head;     /* head in g_tl_nodes */
 };
 
-#define NV_SYNCOBJ_POOL_MAX 2048
-
 struct nv_syncobj_table {
   uint32_t handles[NV_SYNCOBJ_MAX]; /* index+1 into g_syncobjs, 0 = empty */
 };
-
-#define NV_SYNC_FD_MAX 256
-#define NV_SYNC_FD_KIND_SYNCOBJ  1
-#define NV_SYNC_FD_KIND_SYNCFILE 2
 
 struct nv_sync_fd_priv {
   uint32_t in_use;
@@ -438,7 +529,7 @@ static struct nv_sync_fd_priv g_sync_fds[NV_SYNC_FD_MAX];
 /* Locked helpers (must hold g_obj_lock). */
 static int32_t fence_alloc_locked(int is_hw, uint32_t slot, uint64_t target,
                                   int signaled, int owns_slot) {
-  for (int pass = 0; pass < 2; pass++) {
+  for (int pass = 0; pass < SYNC_ALLOC_PASSES; pass++) {
     for (int32_t i = 1; i < NV_FENCE_POOL_MAX; i++) {
       if (!g_fences[i].in_use) {
         g_fences[i].in_use = 1;
@@ -456,7 +547,7 @@ static int32_t fence_alloc_locked(int is_hw, uint32_t slot, uint64_t target,
 #ifndef NV_HOST_TEST
   {
     static uint32_t fence_oom_logged = 0;
-    if (fence_oom_logged++ < 8u) {
+    if (fence_oom_logged++ < SYNC_OOM_LOG_LIMIT) {
       int n_so = 0, n_tl = 0, n_fd = 0;
       for (uint32_t i = 1; i < NV_SYNCOBJ_POOL_MAX; i++)
         if (g_syncobjs[i].in_use) n_so++;
@@ -504,7 +595,7 @@ static int fence_signaled_locked(int32_t idx) {
 }
 
 static int32_t tl_node_alloc_locked(uint64_t point, int32_t fidx) {
-  for (int pass = 0; pass < 2; pass++) {
+  for (int pass = 0; pass < SYNC_ALLOC_PASSES; pass++) {
     for (int32_t i = 1; i < NV_TL_POOL_MAX; i++) {
       if (!g_tl_nodes[i].in_use) {
         g_tl_nodes[i].in_use = 1;
@@ -520,7 +611,7 @@ static int32_t tl_node_alloc_locked(uint64_t point, int32_t fidx) {
 #ifndef NV_HOST_TEST
   {
     static uint32_t tl_oom_logged = 0;
-    if (tl_oom_logged++ < 8u)
+    if (tl_oom_logged++ < SYNC_OOM_LOG_LIMIT)
       uart_puts("[NV SYNC] tl_node pool exhausted\n");
   }
 #endif
@@ -733,7 +824,7 @@ int nv_sync_get_wait_sem(struct nv_syncobj_table *t, uint32_t handle,
     }
     if (so->fence_idx > 0 && g_fences[so->fence_idx].is_hw) {
       if (sem_va_out)
-        *sem_va_out = NV_SYNC_SEM_GPU_VA + (uint64_t)g_fences[so->fence_idx].sem_slot * 8ULL;
+        *sem_va_out = sem_slot_gpu_va(g_fences[so->fence_idx].sem_slot);
       if (sem_val_out) *sem_val_out = g_fences[so->fence_idx].sem_target;
       spinlock_release_irqrestore(&g_obj_lock, fl);
       return 0;
@@ -756,7 +847,7 @@ int nv_sync_get_wait_sem(struct nv_syncobj_table *t, uint32_t handle,
         *already_signaled = 1;
       } else if (g_fences[n->fence_idx].is_hw) {
         if (sem_va_out)
-          *sem_va_out = NV_SYNC_SEM_GPU_VA + (uint64_t)g_fences[n->fence_idx].sem_slot * 8ULL;
+          *sem_va_out = sem_slot_gpu_va(g_fences[n->fence_idx].sem_slot);
         if (sem_val_out) *sem_val_out = g_fences[n->fence_idx].sem_target;
       }
       spinlock_release_irqrestore(&g_obj_lock, fl);
@@ -777,15 +868,16 @@ int nv_sync_ioctl_create(struct nv_syncobj_table *t, uint32_t flags,
 
   uint64_t fl = spinlock_acquire_irqsave(&g_obj_lock);
   int free_h = -1;
-  for (int i = 0; i < NV_SYNCOBJ_MAX; i++) {
-    if (t->handles[i] == 0) { free_h = i; break; }
+  for (uint32_t i = 0; i < NV_SYNCOBJ_MAX; i++) {
+    if (t->handles[i] == 0) { free_h = (int)i; break; }
   }
   if (free_h < 0) {
     spinlock_release_irqrestore(&g_obj_lock, fl);
 #ifndef NV_HOST_TEST
     {
       static uint32_t so_h_oom = 0;
-      if (so_h_oom++ < 8u) uart_puts("[NV SYNC] per-client syncobj table full (-ENOSPC)\n");
+      if (so_h_oom++ < SYNC_OOM_LOG_LIMIT)
+        uart_puts("[NV SYNC] per-client syncobj table full (-ENOSPC)\n");
     }
 #endif
     return -ENOSPC;
@@ -799,7 +891,8 @@ int nv_sync_ioctl_create(struct nv_syncobj_table *t, uint32_t flags,
 #ifndef NV_HOST_TEST
     {
       static uint32_t so_g_oom = 0;
-      if (so_g_oom++ < 8u) uart_puts("[NV SYNC] global syncobj pool full (-ENOMEM)\n");
+      if (so_g_oom++ < SYNC_OOM_LOG_LIMIT)
+        uart_puts("[NV SYNC] global syncobj pool full (-ENOMEM)\n");
     }
 #endif
     return -ENOMEM;
@@ -1000,7 +1093,21 @@ int nv_sync_ioctl_transfer(struct nv_syncobj_table *t, uint32_t src_h,
   return rc;
 }
 
-/* Check wait satisfaction under g_obj_lock. Returns 1 if satisfied, 0 if pending, <0 error. */
+/*
+ * Evaluate DRM syncobj wait satisfaction under g_obj_lock.
+ * Returns 1 if satisfied, 0 if still pending, or < 0 on error (-ENOENT/-EINVAL).
+ *
+ * Semantics (matching Linux drm_syncobj_array_wait_timeout):
+ *   - WAIT_ALL: every entry must be satisfied (default without WAIT_ALL is
+ *     wait-any, returning immediately with *first_sig_out set on the first match).
+ *   - WAIT_FOR_SUBMIT: allows waiting on an empty binary syncobj (point == 0,
+ *     no attached fence and not sw_signaled) instead of failing with -EINVAL;
+ *     timeline waits always tolerate unsubmitted future points.
+ *   - WAIT_AVAILABLE: satisfied as soon as a fence is materialized at or above
+ *     the requested point, even before the GPU signals that fence.
+ *   - Binary HW fences discovered as signaled are eagerly retired to sw_signaled
+ *     so their fence/semaphore slots return to the pools immediately.
+ */
 static int check_wait_locked(struct nv_syncobj_table *t, const uint32_t *handles,
                              const uint64_t *points, uint32_t count,
                              uint32_t flags, int is_timeline,
@@ -1082,7 +1189,7 @@ static void sync_log_pending_locked(struct nv_syncobj_table *t,
                                     const uint32_t *handles,
                                     const uint64_t *points, uint32_t count,
                                     int is_timeline) {
-  for (uint32_t i = 0; i < count && i < 4u; i++) {
+  for (uint32_t i = 0; i < count && i < SYNC_LOG_MAX_HANDLES; i++) {
     struct nv_syncobj_entry *so = syncobj_lookup_locked(t, handles[i]);
     if (!so) continue;
     uint64_t pt = (is_timeline && points) ? points[i] : 0ULL;
@@ -1155,9 +1262,9 @@ int nv_sync_ioctl_wait(struct process *p, struct nv_syncobj_table *t,
   }
   return -ETIME;
 #else
-  /* Kernel: CLOCK_MONOTONIC is timer_get_us() * 1000. */
+  /* Kernel: CLOCK_MONOTONIC is timer_get_us() * NV_SYNC_NS_PER_US. */
   uint64_t now_us = timer_get_us();
-  uint64_t now_ns = now_us * 1000ULL;
+  uint64_t now_ns = now_us * NV_SYNC_NS_PER_US;
   if (timeout_nsec <= 0 || (uint64_t)timeout_nsec <= now_ns) {
     wait_state_clear(pid);
     return -ETIME;
@@ -1167,11 +1274,12 @@ int nv_sync_ioctl_wait(struct process *p, struct nv_syncobj_table *t,
   uint64_t elapsed_us = 0;
   wait_state_enter(pid, timeout_nsec, now_us, &is_restart, &elapsed_us);
 
-  uint64_t dl_us = ((uint64_t)timeout_nsec + 999ULL) / 1000ULL;
+  uint64_t dl_us =
+      ((uint64_t)timeout_nsec + (NV_SYNC_NS_PER_US - 1ULL)) / NV_SYNC_NS_PER_US;
   if (!is_restart) {
-    /* Short kick-poll (up to 200 us) to drain an immediate completion without
-     * incurring a scheduler park/wake round-trip. */
-    uint64_t spin_until = now_us + 200ULL;
+    /* Short kick-poll (up to 200 us) on initial entry to drain an immediate
+     * completion without incurring a scheduler park/wake round-trip. */
+    uint64_t spin_until = now_us + SYNC_WAIT_KICK_POLL_US;
     if (dl_us < spin_until) spin_until = dl_us;
     while (timer_get_us() < spin_until) {
       fl = spinlock_acquire_irqsave(&g_obj_lock);
@@ -1182,12 +1290,13 @@ int nv_sync_ioctl_wait(struct process *p, struct nv_syncobj_table *t,
         wait_state_clear(pid);
         return chk > 0 ? 0 : chk;
       }
-      for (int k = 0; k < 200; k++) __asm__ volatile("pause");
+      for (int k = 0; k < SYNC_POLL_PAUSE_ITERS; k++) __asm__ volatile("pause");
     }
     now_us = timer_get_us();
   }
 
-  if (elapsed_us >= 5000000ULL && wait_state_should_log_stall(pid, now_us)) {
+  if (elapsed_us >= SYNC_WAIT_STALL_LOG_US &&
+      wait_state_should_log_stall(pid, now_us)) {
     uart_puts("[NV SYNC] wait STALL >5s pid="); print_int(pid);
     uart_puts(" msi_cnt="); print_int((int)nv_sync_irq_count());
     uart_puts("\n");
@@ -1197,11 +1306,11 @@ int nv_sync_ioctl_wait(struct process *p, struct nv_syncobj_table *t,
     nv_chan_dump_active_debug();
   }
 
-  now_ns = now_us * 1000ULL;
+  now_ns = now_us * NV_SYNC_NS_PER_US;
   if ((uint64_t)timeout_nsec <= now_ns) {
-    if (elapsed_us >= 1000ULL) {
+    if (elapsed_us >= SYNC_WAIT_TIMEOUT_LOG_MIN_US) {
       static uint32_t to_log_cnt = 0;
-      if (to_log_cnt++ < 16u) {
+      if (to_log_cnt++ < SYNC_TIMEOUT_LOG_LIMIT) {
         uart_puts("[NV SYNC] wait TIMEOUT pid="); print_int(pid);
         uart_puts(" elapsed_us="); print_int((int)elapsed_us);
         uart_puts(" msi_cnt="); print_int((int)nv_sync_irq_count());
@@ -1215,8 +1324,15 @@ int nv_sync_ioctl_wait(struct process *p, struct nv_syncobj_table *t,
     return -ETIME;
   }
 
-  /* Park via HobbyOS's l_park restart convention with a short 2 ms bounded
-   * wakeup deadline so a coalesced/missed MSI never deadlocks a wait. */
+  /*
+   * Park via HobbyOS's NV_DRM_PARKED restart convention:
+   *   1. Register pid BEFORE re-checking check_wait_locked() so a concurrent
+   *      MSI IRQ or SW signal cannot slip into the window and lose a wakeup.
+   *   2. Arm a bounded 2 ms fallback timer (SYNC_WAIT_PARK_WAKE_US) clamped to
+   *      the caller's deadline so a coalesced/missed MSI never deadlocks a wait.
+   *   3. Return NV_DRM_PARKED so the syscall layer rewinds user RIP and
+   *      re-invokes the wait ioctl when woken by MSI or the fallback timer.
+   */
   waiter_add(pid);
   fl = spinlock_acquire_irqsave(&g_obj_lock);
   chk = check_wait_locked(t, handles, points, count, flags, is_timeline,
@@ -1229,7 +1345,7 @@ int nv_sync_ioctl_wait(struct process *p, struct nv_syncobj_table *t,
   }
 
   if (p) {
-    uint64_t wake_us = timer_get_us() + 2000ULL;
+    uint64_t wake_us = timer_get_us() + SYNC_WAIT_PARK_WAKE_US;
     if (dl_us < wake_us) wake_us = dl_us;
     uint64_t pfl = spinlock_acquire_irqsave(&proc_lock);
     if (process_park_ok_locked(p)) {
@@ -1242,7 +1358,21 @@ int nv_sync_ioctl_wait(struct process *p, struct nv_syncobj_table *t,
 #endif
 }
 
-/* ---- Sync File / Shared Syncobj FD Export & Import ----------------------- */
+/* ---- Sync File / Shared Syncobj FD Export, Import & Poll ----------------- */
+/*
+ * Supports both Linux DRM handle<->fd modes:
+ *   - Shared syncobj fd (NV_SYNC_FD_KIND_SYNCOBJ / NV_DRM_FD_SYNCOBJ):
+ *     increments g_syncobjs[sidx].refs so importing creates a new handle
+ *     sharing live state across clients or processes.
+ *   - Immutable sync_file fd (NV_SYNC_FD_KIND_SYNCFILE / NV_DRM_FD_SYNCFILE):
+ *     snapshots the fence (via fence_get_locked) or sw_signaled state at a
+ *     specific binary/timeline point; importing installs that snapshot into
+ *     the caller's existing destination handle/point.
+ *
+ * Readiness integrates with poll/epoll via nv_sync_fd_poll() (readable once
+ * signaled) and nv_sync_poll_key(), notified on every waiters_wake_all() from
+ * MSI IRQs, SW signals, fence attaches, and transfers.
+ */
 
 static struct nv_sync_fd_priv *sync_fd_alloc_locked(int kind) {
   for (int i = 0; i < NV_SYNC_FD_MAX; i++) {
@@ -1324,7 +1454,7 @@ int nv_sync_ioctl_handle_to_fd(struct process *p, struct nv_syncobj_table *t,
   spinlock_release_irqrestore(&g_obj_lock, fl);
 
 #ifdef NV_HOST_TEST
-  *fd_out = 1000 + (int)(priv - g_sync_fds);
+  *fd_out = HOST_SYNC_FD_BASE + (int)(priv - g_sync_fds);
   return 0;
 #else
   int drm_kind = export_sf ? NV_DRM_FD_SYNCFILE : NV_DRM_FD_SYNCOBJ;
@@ -1347,8 +1477,9 @@ int nv_sync_ioctl_fd_to_handle(struct process *p, struct nv_syncobj_table *t,
 
 #ifdef NV_HOST_TEST
   (void)p;
-  if (fd < 1000 || fd >= 1000 + NV_SYNC_FD_MAX) return -EBADF;
-  priv = &g_sync_fds[fd - 1000];
+  if (fd < HOST_SYNC_FD_BASE || fd >= HOST_SYNC_FD_BASE + NV_SYNC_FD_MAX)
+    return -EBADF;
+  priv = &g_sync_fds[fd - HOST_SYNC_FD_BASE];
   if (!priv->in_use) return -EBADF;
 #else
   int fkind = 0;
@@ -1394,8 +1525,8 @@ int nv_sync_ioctl_fd_to_handle(struct process *p, struct nv_syncobj_table *t,
     return -EINVAL;
   }
   int free_h = -1;
-  for (int i = 0; i < NV_SYNCOBJ_MAX; i++) {
-    if (t->handles[i] == 0) { free_h = i; break; }
+  for (uint32_t i = 0; i < NV_SYNCOBJ_MAX; i++) {
+    if (t->handles[i] == 0) { free_h = (int)i; break; }
   }
   if (free_h < 0) {
     spinlock_release_irqrestore(&g_obj_lock, fl);
