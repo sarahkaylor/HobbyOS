@@ -862,8 +862,9 @@ static int handle_exec(struct process *p, struct nv_drm_client *c, uint64_t arg)
 
   uint32_t sig_slot = 0;
   uint64_t sig_va = 0;
+  uint64_t sig_val = 1ULL;
   if (ex.sig_count > 0) {
-    int sr = nv_sync_alloc_sem_slot(&sig_va, &sig_slot);
+    int sr = nv_sync_alloc_sem_seq(&sig_va, &sig_slot, &sig_val);
     if (sr != 0) {
       if (tmp_pa) { frame_free(tmp_pa); frame_free(tmp_pa + 4096ULL); }
       return sr;
@@ -872,7 +873,7 @@ static int handle_exec(struct process *p, struct nv_drm_client *c, uint64_t arg)
 
   int rc = nv_chan_submit(ch, pvas, plens, ex.push_count,
                           hw_wait_va, hw_wait_val,
-                          sig_va, 1ULL, ex.sig_count > 0 ? 1 : 0, 0);
+                          sig_va, sig_val, ex.sig_count > 0 ? 1 : 0, 0);
   {
     static uint32_t g_exec_diag_cnt = 0;
     if (g_exec_diag_cnt < 24u) {
@@ -919,7 +920,7 @@ static int handle_exec(struct process *p, struct nv_drm_client *c, uint64_t arg)
   }
 
   if (ex.sig_count > 0) {
-    rc = signal_sync_array(p, c, ex.sig_ptr, ex.sig_count, 1, sig_slot, 1ULL);
+    rc = signal_sync_array(p, c, ex.sig_ptr, ex.sig_count, 1, sig_slot, sig_val);
     /* Each attached syncobj fence now holds its own ref on sig_slot. */
     if (sig_slot) nv_sync_free_sem_slot(sig_slot);
     if (rc != 0) {

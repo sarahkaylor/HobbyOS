@@ -1660,15 +1660,41 @@ void nv_chan_dump_active_debug(void) {
     uart_puts("\n");
 
     volatile uint32_t *gp = (volatile uint32_t *)phys_to_virt(ch->gpfifo_phys);
-    uint32_t ngp = ch->gpfifo_put < 16U ? ch->gpfifo_put : 16U;
-    for (uint32_t g = 0; g < ngp; g++) {
+    uint32_t gstart = (bget < NV_CHAN_GPFIFO_NUM && bget != bput)
+                          ? bget
+                          : ((ch->gpfifo_put > 8U) ? (ch->gpfifo_put - 8U) : 0U);
+    uint32_t ngp = (bget < NV_CHAN_GPFIFO_NUM && bget != bput) ? 12U : 8U;
+    for (uint32_t k = 0; k < ngp; k++) {
+      uint32_t g = (gstart + k) & (NV_CHAN_GPFIFO_NUM - 1U);
+      if (bget != bput && g == (bput & (NV_CHAN_GPFIFO_NUM - 1U)))
+        break;
       uint32_t w0 = gp[g * 2 + 0];
       uint32_t w1 = gp[g * 2 + 1];
       uint64_t gva = ((uint64_t)(w1 & 0xFFU) << 32) | (uint64_t)w0;
       uint32_t gbytes = ((w1 >> 10) & 0x1FFFFFU) << 2;
-      uart_puts("  gp["); print_int((int)g);
+      uart_puts("  gp["); uart_print_hex(g);
       uart_puts("] va=0x"); uart_print_hex(gva);
       uart_puts(" len="); print_int((int)gbytes);
+      if (ch->vmm && k < 3U && gva && gbytes >= 4U) {
+        uint64_t epte = 0, epa = 0;
+        uint32_t epg = 0;
+        int esys = 0;
+        if (nv_mmu_lookup_pte(ch->vmm, gva, &epte, &epa, &epg, &esys) == 0) {
+          uint32_t ndw = gbytes >> 2;
+          if (ndw > 12U) ndw = 12U;
+          uint32_t dw[12] = {0};
+          if (esys) {
+            volatile uint32_t *vp = (volatile uint32_t *)phys_to_virt(epa);
+            for (uint32_t d = 0; d < ndw; d++) dw[d] = vp[d];
+          } else {
+            nv_pramin_read(epa, dw, ndw * 4U);
+          }
+          uart_puts(" dw:");
+          for (uint32_t d = 0; d < ndw; d++) {
+            uart_puts(" "); uart_print_hex(dw[d]);
+          }
+        }
+      }
       uart_puts("\n");
     }
 

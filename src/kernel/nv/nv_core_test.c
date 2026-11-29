@@ -99,6 +99,20 @@ TEST(test_nv_kernel_mmu_and_sync) {
     ASSERT(qpt == 16ULL);
     nv_syncobj_table_destroy(tl_tbl);
   }
+  /* Verify monotonic sem_seq never resets g_sem_virt[slot] to 0 on reuse. */
+  {
+    uint64_t sva_m = 0, t1 = 0, t2 = 0;
+    uint32_t s1 = 0, s2 = 0;
+    ASSERT(nv_sync_alloc_sem_seq(&sva_m, &s1, &t1) == 0);
+    ASSERT(t1 >= 1ULL);
+    nv_sync_write_sem(s1, t1);
+    nv_sync_free_sem_slot(s1);
+    ASSERT(nv_sync_alloc_sem_seq(&sva_m, &s2, &t2) == 0);
+    ASSERT(s2 == s1);
+    ASSERT(t2 > t1);
+    ASSERT(nv_sync_read_sem(s2) == t1);
+    nv_sync_free_sem_slot(s2);
+  }
 
   tests_run++;
 }
