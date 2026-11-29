@@ -250,26 +250,24 @@ int nv_bar_init(void) {
           }
           nv_mmu_hw_flush_pdb(pdb, 0, 1);
           g_bar.initialized = 1;
-          nv_bar2_dump_debug(0);
 
           if (hw->bar2) {
             uint32_t bar2_rd0 = *(volatile uint32_t *)hw->bar2;
-            uint32_t pmc0 = nv_rd32(0x0U);
-            uint32_t pst2 = 0;
-            int prc_post = -19;
-            if (hw->internal_client && hw->internal_subdevice)
-              prc_post = nv_gsp_rm_ctrl(hw->internal_client, hw->internal_subdevice,
-                                        0x20802068U, &pst2, sizeof(pst2));
-            uart_puts("[NV BAR2] magic_rb=0x"); uart_print_hex(magic_rb);
-            uart_puts(" test_pa=0x"); uart_print_hex(test_pa);
-            uart_puts(" rd0=0x"); uart_print_hex(bar2_rd0);
-            uart_puts(" pmc0=0x"); uart_print_hex(pmc0);
-            uart_puts(" flt_st=0x"); uart_print_hex(nv_rd32(0xB83094U));
-            uart_puts(" flt_lo=0x"); uart_print_hex(nv_rd32(0xB83080U));
-            uart_puts(" flt_info=0x"); uart_print_hex(nv_rd32(0xB83090U));
-            uart_puts(" post_rc="); print_int(prc_post);
-            uart_puts(" pst2=0x"); uart_print_hex(pst2);
-            uart_puts("\n");
+            uint32_t flt_st = nv_rd32(0xB83094U);
+            if (bar2_rd0 == magic_rb && flt_st == 0) {
+              uart_puts("[NV BAR] BAR2 ok rd0=0x");
+              uart_print_hex(bar2_rd0);
+              uart_puts(" flt_st=0x0\n");
+            } else {
+              nv_bar2_dump_debug(0);
+              uart_puts("[NV BAR2] magic_rb=0x"); uart_print_hex(magic_rb);
+              uart_puts(" test_pa=0x"); uart_print_hex(test_pa);
+              uart_puts(" rd0=0x"); uart_print_hex(bar2_rd0);
+              uart_puts(" flt_st=0x"); uart_print_hex(flt_st);
+              uart_puts(" flt_lo=0x"); uart_print_hex(nv_rd32(0xB83080U));
+              uart_puts(" flt_info=0x"); uart_print_hex(nv_rd32(0xB83090U));
+              uart_puts("\n");
+            }
           }
         }
       }
