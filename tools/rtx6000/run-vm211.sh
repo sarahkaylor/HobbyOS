@@ -97,6 +97,21 @@ do_build_launcher() {
   mcopy -o -i "$OUT/disk-vm211.img" "$OUT/RTXMODE" ::/RTXMODE
   mcopy -o -i "$OUT/disk-vm211.img" "$OUT/XSTART.TXT" ::/XSTART.TXT
 
+  local XSCREEN="${RTX_XSCREEN:-}"
+  if [ -z "$XSCREEN" ] && [ "$MODE" = "cp2077" ]; then
+    XSCREEN="1280x720"
+  fi
+  if [ -n "$XSCREEN" ]; then
+    rm -f "$OUT/XSESSION.ENV"
+    mcopy -o -i "$OUT/disk-vm211.img" ::/X11/XSESSION.ENV "$OUT/XSESSION.ENV" 2>/dev/null || : > "$OUT/XSESSION.ENV"
+    grep -v -E '^(HB_SECOND_SCREEN|HB_SCREEN_SIZE)=' "$OUT/XSESSION.ENV" > "$OUT/XSESSION.ENV.tmp" || true
+    mv "$OUT/XSESSION.ENV.tmp" "$OUT/XSESSION.ENV"
+    printf 'HB_SECOND_SCREEN=0\nHB_SCREEN_SIZE=%s\n' "$XSCREEN" >> "$OUT/XSESSION.ENV"
+    mmd -i "$OUT/disk-vm211.img" ::/X11 2>/dev/null || true
+    mcopy -o -i "$OUT/disk-vm211.img" "$OUT/XSESSION.ENV" ::/X11/XSESSION.ENV
+    say "staged ::/X11/XSESSION.ENV with HB_SECOND_SCREEN=0 HB_SCREEN_SIZE=$XSCREEN"
+  fi
+
   local LDIR="$VKW/sysroot-glibc231/lib/x86_64-linux-gnu"
   if [ -d "$LDIR" ]; then
     mmd -i "$OUT/disk-vm211.img" ::/lib64 ::/LIB64 2>/dev/null || true
