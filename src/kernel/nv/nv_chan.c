@@ -616,7 +616,24 @@ int nv_chan_alloc_engine_obj(struct nv_channel *ch, uint32_t handle,
   if (!ch || !ch->used || !ch->rm_chan || !handle)
     return -EINVAL;
   uint32_t h = handle;
-  int rc = nv_gsp_rm_alloc(ch->rm_client, ch->rm_chan, h, oclass, 0, 0);
+  int rc;
+  if ((oclass & 0xFFU) == 0xB5U) {
+    /* NVC0B5_ALLOCATION_PARAMETERS (8 bytes) */
+    struct {
+      uint32_t version;
+      uint32_t engineType;
+    } cepar = {
+      1U,
+      (ch->engine_type >= NV2080_ENGINE_TYPE_COPY0 &&
+       ch->engine_type <= NV2080_ENGINE_TYPE_COPY9)
+          ? ch->engine_type
+          : NV2080_ENGINE_TYPE_COPY0
+    };
+    rc = nv_gsp_rm_alloc(ch->rm_client, ch->rm_chan, h, oclass,
+                         &cepar, (uint32_t)sizeof(cepar));
+  } else {
+    rc = nv_gsp_rm_alloc(ch->rm_client, ch->rm_chan, h, oclass, 0, 0);
+  }
   if (rc == 0) {
     if (oclass == ADA_A) ch->rm_obj_gr = h;
     else if (oclass == ADA_COMPUTE_A) ch->rm_obj_comp = h;
