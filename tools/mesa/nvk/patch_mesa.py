@@ -403,6 +403,30 @@ x11_present_to_x11_sw(struct x11_swapchain *chain, uint32_t image_index)
 #endif""",
         "wsi_common_x11.c guard present_query_capabilities",
     )
+    replace_once(
+        x11p,
+        """   wsi_queue_push(&chain->present_queue, image_index);
+   return x11_swapchain_read_status_atomic(chain);""",
+        """   if (chain->base.wsi->sw && !chain->has_mit_shm &&
+       (hb_getenv("HB_WSI_SYNC_PRESENT") != NULL ||
+        access("/sys/class/drm", F_OK) != 0)) {
+      mtx_lock(&chain->thread_state_lock);
+      VkResult res = x11_present_to_x11_sw(chain, image_index);
+      res = x11_swapchain_result(chain, res);
+      mtx_unlock(&chain->thread_state_lock);
+      return res;
+   }
+
+   wsi_queue_push(&chain->present_queue, image_index);
+   return x11_swapchain_read_status_atomic(chain);""",
+        "wsi_common_x11.c synchronous sw queue_present",
+    )
+    replace_once(
+        x11p,
+        """      if (assume_forward_progress) {""",
+        """      if (assume_forward_progress && chain->special_event) {""",
+        "wsi_common_x11.c guard special_event wait",
+    )
 
 
 def patch_nvk_wsi(src):
