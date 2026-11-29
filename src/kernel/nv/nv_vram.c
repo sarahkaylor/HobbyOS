@@ -339,6 +339,14 @@ int nv_vram_init_regions(const struct nv_fb_region *regs, uint32_t count) {
   for (uint32_t i = 0; i < count; i++) {
     uint64_t base = regs[i].base;
     uint64_t size = regs[i].size;
+    /* Never hand out VRAM physical offset 0 so phys==0 remains a valid sentinel. */
+    if (base < NV_VRAM_CHUNK_SIZE) {
+      uint64_t skip = NV_VRAM_CHUNK_SIZE - base;
+      if (size <= skip)
+        continue;
+      base = NV_VRAM_CHUNK_SIZE;
+      size -= skip;
+    }
     if (size < NV_VRAM_CHUNK_SIZE)
       continue;
     uint64_t top = base + size;

@@ -503,9 +503,10 @@ int nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint,
   /* INTERNALFLAGS: PRIVILEGE=USER(0), ERROR_NOTIFIER=NONE(1<<2), ECC=NONE(1<<4). */
   chpar.internalFlags = (1U << 2) | (1U << 4);
 
+  /* sizeof(chpar) is 368B (360B + 4B tpcConfigID + 4B trailing align pad). */
   uint32_t chpar_sz = (hw->fw_ver[0] == '5' && hw->fw_ver[1] == '7')
                           ? (uint32_t)sizeof(chpar)
-                          : (uint32_t)(sizeof(chpar) - sizeof(uint32_t));
+                          : (uint32_t)(sizeof(chpar) - 8U);
   rc = nv_gsp_rm_alloc(ch->rm_client, ch->rm_device, ch->rm_chan, gp_cls,
                        &chpar, chpar_sz);
   if (rc != 0 && gp_cls != AMPERE_CHANNEL_GPFIFO_A) {
@@ -516,21 +517,47 @@ int nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint,
     rc = nv_gsp_rm_alloc(ch->rm_client, ch->rm_device, ch->rm_chan,
                          HOPPER_CHANNEL_GPFIFO_A, &chpar, chpar_sz);
   }
-  if (rc != 0) goto fail;
+  if (rc != 0) {
+    uart_puts("[NV M3] chan_alloc FAIL rc="); print_int(rc);
+    uart_puts(" ce_eng=0x"); uart_print_hex(eng_type);
+    uart_puts(" def_ce=0x"); uart_print_hex(g_default_ce_engine);
+    uart_puts(" mthdbuf_sz=0x"); uart_print_hex(g_ce_mthdbuf_size);
+    uart_puts(" pdb=0x"); uart_print_hex(vmm->pdb_phys);
+    uart_puts(" pdb_sys="); print_int(vmm->pdb_sysmem);
+    uart_puts(" inst=0x"); uart_print_hex(ch->inst_phys);
+    uart_puts(" inst_sys="); print_int(ch->inst_sysmem);
+    uart_puts(" userd=0x"); uart_print_hex(ch->userd_phys);
+    uart_puts(" userd_sys="); print_int(cs->userd_sys_bo.contig_phys != 0);
+    uart_puts(" mthdbuf=0x"); uart_print_hex(ch->mthdbuf_phys);
+    uart_puts(" gpfifo=0x"); uart_print_hex(ch->gpfifo_phys);
+    uart_puts(" gp_va=0x"); uart_print_hex(ch->gpfifo_gpu_va);
+    uart_puts(" cls=0x"); uart_print_hex(gp_cls);
+    uart_puts(" sz="); print_int((int)chpar_sz);
+    uart_puts("\n");
+    goto fail;
+  }
 
   /* Bind channel to engine and enable scheduling. */
   rm_bind_params_t bpar;
   bpar.engineType = eng_type;
   rc = nv_gsp_rm_ctrl(ch->rm_client, ch->rm_chan, NVA06F_CTRL_CMD_BIND,
                       &bpar, sizeof(bpar));
-  if (rc != 0) goto fail;
+  if (rc != 0) {
+    uart_puts("[NV M3] NVA06F_CTRL_CMD_BIND FAIL rc="); print_int(rc);
+    uart_puts(" eng=0x"); uart_print_hex(eng_type); uart_puts("\n");
+    goto fail;
+  }
 
   rm_schedule_params_t spar;
   spar.bEnable = 1;
   spar.bSkipSubmit = 0;
   rc = nv_gsp_rm_ctrl(ch->rm_client, ch->rm_chan, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE,
                       &spar, sizeof(spar));
-  if (rc != 0) goto fail;
+  if (rc != 0) {
+    uart_puts("[NV M3] NVA06F_CTRL_CMD_GPFIFO_SCHEDULE FAIL rc="); print_int(rc);
+    uart_puts("\n");
+    goto fail;
+  }
 
   /* Query work submit token (doorbell handle), falling back to hw_chid. */
   rm_work_submit_token_params_t tok;

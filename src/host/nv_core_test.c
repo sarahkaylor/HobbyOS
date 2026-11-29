@@ -140,10 +140,18 @@ static void test_vram_buddy_48g(void) {
   nv_vram_free(b1, 16ULL << 30);
   nv_vram_free(b2, 16ULL << 30);
 
+  /* Ensure offset 0 is never handed out when base==0. */
+  assert(nv_vram_init(0ULL, 1ULL << 20) == 0);
+  assert(nv_vram_total_bytes() == (1ULL << 20) - (64ULL << 10));
+  uint64_t nz = 0;
+  assert(nv_vram_alloc(NV_PAGE_4K, NV_PAGE_4K, &nz) == 0);
+  assert(nz != 0);
+  nv_vram_free(nz, NV_PAGE_4K);
+
   /* Multi-region test (split around carveout) */
   struct nv_fb_region regs[2] = {
-    { 0x000000000ULL, 16ULL << 30 },
     { 0x400000000ULL, 16ULL << 30 },
+    { 0x800000000ULL, 16ULL << 30 },
   };
   assert(nv_vram_init_regions(regs, 2) == 0);
   assert(nv_vram_total_bytes() == (32ULL << 30));
