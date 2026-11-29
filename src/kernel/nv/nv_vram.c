@@ -1,6 +1,9 @@
 /*
- * nv_vram.c - 48 GiB VRAM buddy allocator (4K / 64K / 2M+ aligned) and
- * coherent GART system-memory BO allocator for AD102 (RTX 6000 Ada).
+ * nv_vram.c - VRAM buddy allocator (4K / 64K / 2M+ aligned) and coherent GART
+ * system-memory BO allocator for AD102 boards (RTX 6000 Ada 48 GiB, RTX 4090
+ * 24 GiB).  The span is never assumed: nv_vram_init_regions() is seeded from
+ * the usable FB extents GSP-RM reports, so the same allocator covers either
+ * board (and any future AD102 size up to the 64 GiB cap below).
  *
  * Design:
  *   - Multi-region two-tier buddy allocator covering up to 64 GiB of VRAM:
@@ -382,8 +385,10 @@ void nv_vram_reset(void) {
 /*
  * Seed the buddy allocator from one or more disjoint usable FB regions
  * reported by GSP-RM (e.g. split around reserved firmware/display carveouts on
- * 48 GiB AD102). The first 64 KiB chunk `[0, NV_VRAM_CHUNK_SIZE)` is always
- * excluded so `phys == 0` stays reserved as a null/unallocated sentinel.
+ * a 48 GiB RTX 6000 Ada or a 24 GiB RTX 4090 -- the size comes from the
+ * regions, never from this file). The first 64 KiB chunk
+ * `[0, NV_VRAM_CHUNK_SIZE)` is always excluded so `phys == 0` stays reserved
+ * as a null/unallocated sentinel.
  */
 int nv_vram_init_regions(const struct nv_fb_region *regs, uint32_t count) {
   if (!regs || count == 0)

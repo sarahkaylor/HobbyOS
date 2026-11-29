@@ -4,7 +4,8 @@
 /*
  * nv_core.h - Internal interfaces for the core NVIDIA GPU memory, execution,
  * synchronization, and DRM subsystems:
- *   - nv_vram.c : 48 GiB VRAM buddy allocator + coherent GART sysmem BOs
+ *   - nv_vram.c : VRAM buddy allocator (up to 64 GiB span) + coherent GART
+ *                 sysmem BOs
  *   - nv_mmu.c  : 5-level Turing/Ada GPU MMU (4K/64K/2M PTEs + VFN TLB inv)
  *   - nv_bar.c  : BAR2 kernel mapping & BAR1 WC user mapping
  *   - nv_chan.c : GSP-backed FIFO channels (0xC56F) & CE/GR/Compute engines

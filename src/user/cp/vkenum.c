@@ -96,8 +96,10 @@ int main(void) {
     vk_row("    maxImageDimension2D = %u, maxPushConstantsSize = %u, maxBoundDescriptorSets = %u",
            p->limits.maxImageDimension2D, p->limits.maxPushConstantsSize,
            p->limits.maxBoundDescriptorSets);
+    /* Any NVIDIA discrete part counts as "saw a GPU"; do not pin this probe
+     * to one board's PCI Device ID (0x26b1 vs 0x2684 are both AD102). */
     if (strstr(p->deviceName, "llvmpipe") || strstr(p->deviceName, "NVK") ||
-        (p->vendorID == 0x10de && p->deviceID == 0x26b1) ||
+        p->vendorID == 0x10de ||
         p->deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
       saw_gpu = 1;
 
