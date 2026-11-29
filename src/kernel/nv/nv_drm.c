@@ -67,9 +67,9 @@ static int copy_str_to_user(struct process *p, uint64_t uptr, uint64_t *ulen_io,
 
 /* ---- Global GEM BO Pool -------------------------------------------------- */
 
-#define NV_DRM_BO_POOL_MAX  2048
+#define NV_DRM_BO_POOL_MAX  32768 /* fits in uint16_t gem_handles[] */
 #define NV_DRM_CLIENT_MAX   32
-#define NV_DRM_GEM_MAX      1024
+#define NV_DRM_GEM_MAX      16384
 #define NV_DRM_CHAN_MAX     16
 #define NV_DRM_NVIF_MAX     64
 
@@ -106,6 +106,7 @@ struct nv_drm_client {
   struct nv_vmm vmm;
   struct nv_syncobj_table *syncobjs;
   uint16_t gem_handles[NV_DRM_GEM_MAX]; /* index+1 into g_bos, 0=free */
+  uint32_t gem_hint;
   struct nv_channel *chans[NV_DRM_CHAN_MAX];
   struct nv_nvif_obj nvif[NV_DRM_NVIF_MAX];
   uint64_t next_nvif_token;
@@ -123,6 +124,7 @@ static struct nv_drm_client g_clients[NV_DRM_CLIENT_MAX];
 static struct nv_prime_priv g_primes[NV_PRIME_MAX];
 static spinlock_t g_drm_lock;
 static uint32_t g_next_flink = 1;
+static uint32_t g_bo_hint = 1;
 
 static void bo_get_locked(uint32_t bo_idx) {
   if (bo_idx > 0 && bo_idx < NV_DRM_BO_POOL_MAX && g_bos[bo_idx].in_use)
@@ -167,9 +169,12 @@ static uint32_t client_lookup_bo(struct nv_drm_client *c, uint32_t handle) {
 static int client_install_bo(struct nv_drm_client *c, uint32_t bo_idx,
                              uint32_t *handle_out) {
   uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
-  for (uint32_t i = 0; i < NV_DRM_GEM_MAX; i++) {
+  uint32_t start = c->gem_hint % NV_DRM_GEM_MAX;
+  for (uint32_t n = 0; n < NV_DRM_GEM_MAX; n++) {
+    uint32_t i = (start + n) % NV_DRM_GEM_MAX;
     if (c->gem_handles[i] == 0) {
       c->gem_handles[i] = (uint16_t)bo_idx;
+      c->gem_hint = (i + 1u) % NV_DRM_GEM_MAX;
       bo_get_locked(bo_idx);
       *handle_out = i + 1;
       spinlock_release_irqrestore(&g_drm_lock, fl);
@@ -177,6 +182,13 @@ static int client_install_bo(struct nv_drm_client *c, uint32_t bo_idx,
     }
   }
   spinlock_release_irqrestore(&g_drm_lock, fl);
+  {
+    static uint32_t gem_full_cnt = 0;
+    if (gem_full_cnt++ < 8u) {
+      uart_puts("[NV DRM] client gem_handles full (max=");
+      print_int(NV_DRM_GEM_MAX); uart_puts(")\n");
+    }
+  }
   return -ENOSPC;
 }
 
@@ -434,17 +446,28 @@ static int handle_gem_new(struct process *p, struct nv_drm_client *c, uint64_t a
 
   uint32_t bo_idx = 0;
   uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
-  for (uint32_t i = 1; i < NV_DRM_BO_POOL_MAX; i++) {
+  uint32_t span = NV_DRM_BO_POOL_MAX - 1u;
+  uint32_t start = (g_bo_hint >= 1u && g_bo_hint < NV_DRM_BO_POOL_MAX) ? (g_bo_hint - 1u) : 0u;
+  for (uint32_t n = 0; n < span; n++) {
+    uint32_t i = 1u + ((start + n) % span);
     if (!g_bos[i].in_use) {
       drm_zero(&g_bos[i], sizeof(g_bos[i]));
       g_bos[i].in_use = 1;
       g_bos[i].refs = 1;
       bo_idx = i;
+      g_bo_hint = 1u + (i % span);
       break;
     }
   }
   spinlock_release_irqrestore(&g_drm_lock, fl);
-  if (!bo_idx) return -ENOMEM;
+  if (!bo_idx) {
+    static uint32_t bo_full_cnt = 0;
+    if (bo_full_cnt++ < 8u) {
+      uart_puts("[NV DRM] GEM_NEW g_bos pool full (max=");
+      print_int(NV_DRM_BO_POOL_MAX); uart_puts(")\n");
+    }
+    return -ENOMEM;
+  }
 
   struct nv_gem_bo *bo = &g_bos[bo_idx];
   bo->domain = domain;
@@ -465,6 +488,14 @@ static int handle_gem_new(struct process *p, struct nv_drm_client *c, uint64_t a
     rc = nv_gart_alloc(size, contig, &bo->gart);
   }
   if (rc != 0) {
+    static uint32_t alloc_fail_cnt = 0;
+    if (alloc_fail_cnt++ < 16u) {
+      uart_puts("[NV DRM] GEM_NEW alloc FAIL dom=0x"); uart_print_hex(domain);
+      uart_puts(" sz=0x"); uart_print_hex(size);
+      uart_puts(" rc="); print_int(rc);
+      uart_puts(" vram_free=0x"); uart_print_hex(nv_vram_free_bytes());
+      uart_puts("\n");
+    }
     bo_put_unlocked(bo_idx);
     return rc;
   }

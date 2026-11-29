@@ -360,7 +360,7 @@ int nv_sync_wait_sem_slot(uint32_t slot, uint64_t target, uint64_t timeout_us) {
 
 #define NV_FENCE_POOL_MAX 8192
 #define NV_TL_POOL_MAX    8192
-#define NV_SYNCOBJ_MAX    512 /* per client DRM fd */
+#define NV_SYNCOBJ_MAX    1024 /* per client DRM fd; fits in 1x 4K page */
 
 struct nv_hw_fence {
   uint32_t in_use;
@@ -389,7 +389,7 @@ struct nv_syncobj_entry {
   int32_t  tl_head;     /* head in g_tl_nodes */
 };
 
-#define NV_SYNCOBJ_POOL_MAX 1024
+#define NV_SYNCOBJ_POOL_MAX 2048
 
 struct nv_syncobj_table {
   uint32_t handles[NV_SYNCOBJ_MAX]; /* index+1 into g_syncobjs, 0 = empty */
