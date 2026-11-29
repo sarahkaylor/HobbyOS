@@ -110,6 +110,7 @@ int            nv_bar_init(void);
 volatile void *nv_bar2_map(uint64_t vram_phys, uint64_t size, uint64_t *bar2_off_out);
 void           nv_bar2_unmap(uint64_t bar2_off, uint64_t size);
 void           nv_bar2_flush(void);
+void           nv_bar2_dump_debug(uint64_t gpu_va);
 
 int  nv_bar1_alloc_map(uint64_t vram_phys, uint64_t size, uint64_t *bar1_off_out,
                        uint64_t *cpu_phys_out);

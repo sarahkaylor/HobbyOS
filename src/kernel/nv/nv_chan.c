@@ -925,6 +925,7 @@ int nv_chan_selftest_ce(void) {
     uart_puts(" hi=0x"); uart_print_hex(nv_rd32(0xB83084U));
     uart_puts(" info=0x"); uart_print_hex(nv_rd32(0xB83090U));
     uart_puts("\n");
+    nv_bar2_dump_debug(cs->userd_bar2_off);
     nv_gsp_dump_logs();
     goto out_sem;
   }
