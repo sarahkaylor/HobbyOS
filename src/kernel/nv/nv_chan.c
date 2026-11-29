@@ -514,7 +514,7 @@ static uint64_t vmm_alloc_ctx_va(struct nv_vmm *vmm, uint64_t align_bytes,
 static int alloc_rm_gpfifo_channel(const struct nv_hw_info *hw,
                                    uint32_t rm_client, uint32_t rm_device,
                                    uint32_t rm_vaspace, uint32_t hChan,
-                                   uint32_t eng_type, uint64_t gp_va,
+                                   uint32_t eng_type, int priv, uint64_t gp_va,
                                    uint32_t gp_entries, uint64_t inst_phys,
                                    uint64_t inst_size, int inst_sys,
                                    uint64_t userd_phys, int userd_sys,
@@ -526,8 +526,9 @@ static int alloc_rm_gpfifo_channel(const struct nv_hw_info *hw,
   chpar.gpFifoOffset = gp_va;
   chpar.gpFifoEntries = gp_entries;
   /* Let GSP-RM allocate any free ChID >= KFIFO_NUM_GSP_RESERVED_CHANNELS
-   * (setting PAGE_FIXED=1 with page=0 forces ChID=0 and fails with 0x51). */
-  chpar.flags = 0;
+   * (setting PAGE_FIXED=1 with page=0 forces ChID=0 and fails with 0x51).
+   * Golden GR channel sets PRIVILEGED_CHANNEL_TRUE (bit 5). */
+  chpar.flags = priv ? (1U << 5) : 0U;
   chpar.hVASpace = rm_vaspace;
   chpar.engineType = eng_type;
 
@@ -551,8 +552,8 @@ static int alloc_rm_gpfifo_channel(const struct nv_hw_info *hw,
   chpar.mthdbufMem.addressSpace = 1U;
   chpar.mthdbufMem.cacheAttrib = 0U;
 
-  /* INTERNALFLAGS: PRIVILEGE=USER(0), ERROR_NOTIFIER=NONE(1<<2), ECC=NONE(1<<4). */
-  chpar.internalFlags = (1U << 2) | (1U << 4);
+  /* INTERNALFLAGS: PRIVILEGE=ADMIN(1) or USER(0), ERROR=NONE(1<<2), ECC=NONE(1<<4). */
+  chpar.internalFlags = (priv ? 1U : 0U) | (1U << 2) | (1U << 4);
 
   uint32_t chpar_sz = (hw->fw_ver[0] == '5' && hw->fw_ver[1] == '7')
                           ? (uint32_t)sizeof(chpar)
@@ -740,7 +741,20 @@ static int gr_promote_ctx_common(int golden, struct nv_vmm *vmm,
     uart_puts("[NV M4] PROMOTE_CTX FAIL rc="); print_int(rc);
     uart_puts(" golden="); print_int(golden);
     uart_puts(" entries="); print_int((int)ecnt);
+    uart_puts(" cli=0x"); uart_print_hex(rm_client);
+    uart_puts(" sub=0x"); uart_print_hex(rm_subdev);
+    uart_puts(" chan=0x"); uart_print_hex(hChan);
     uart_puts("\n");
+    for (uint32_t i = 0; i < ecnt; i++) {
+      uart_puts("  entry["); print_int((int)i);
+      uart_puts("] id="); print_int((int)entries[i].bufferId);
+      uart_puts(" va=0x"); uart_print_hex(entries[i].gpuVirtAddr);
+      uart_puts(" pa=0x"); uart_print_hex(entries[i].gpuPhysAddr);
+      uart_puts(" sz=0x"); uart_print_hex(entries[i].size);
+      uart_puts(" init="); print_int((int)entries[i].bInitialize);
+      uart_puts(" nm="); print_int((int)entries[i].bNonmapped);
+      uart_puts("\n");
+    }
     goto fail_map;
   }
   return 0;
@@ -797,6 +811,7 @@ static int gr_ensure_golden_ctx(void) {
     }
 
     struct nv_vmm golden_vmm;
+    chan_zero(&golden_vmm, sizeof(golden_vmm));
     struct nv_gart_bo g_ring = {0}, g_mthd = {0};
     uint64_t g_inst = 0, g_userd = 0;
     uint32_t hGoldenChan = 0, hThreed = 0;
@@ -829,8 +844,9 @@ static int gr_ensure_golden_ctx(void) {
     hGoldenChan = alloc_rm_handle();
     rc = alloc_rm_gpfifo_channel(hw, golden_vmm.rm_client, golden_vmm.rm_device,
                                  golden_vmm.rm_vaspace_handle, hGoldenChan,
-                                 NV2080_ENGINE_TYPE_GRAPHICS, NV_CHAN_RESERVE_VA,
-                                 NV_CHAN_GPFIFO_NUM, g_inst, NV_CHAN_INST_SIZE, 0,
+                                 NV2080_ENGINE_TYPE_GRAPHICS, 1 /* priv */,
+                                 NV_CHAN_RESERVE_VA, NV_CHAN_GPFIFO_NUM,
+                                 g_inst, NV_CHAN_INST_SIZE, 0,
                                  g_userd, 0, g_mthd.contig_phys, 0);
     if (rc != 0) {
       hGoldenChan = 0;
@@ -998,8 +1014,9 @@ int nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint,
   ch->rm_chan = alloc_rm_handle();
   uint32_t gp_cls = 0;
   rc = alloc_rm_gpfifo_channel(hw, ch->rm_client, ch->rm_device, ch->rm_vaspace,
-                               ch->rm_chan, eng_type, ch->gpfifo_gpu_va,
-                               NV_CHAN_GPFIFO_NUM, ch->inst_phys, ch->inst_size,
+                               ch->rm_chan, eng_type, 0 /* priv */,
+                               ch->gpfifo_gpu_va, NV_CHAN_GPFIFO_NUM,
+                               ch->inst_phys, ch->inst_size,
                                ch->inst_sysmem, ch->userd_phys,
                                cs->userd_sys_bo.contig_phys != 0,
                                ch->mthdbuf_phys, &gp_cls);

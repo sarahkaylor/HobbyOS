@@ -201,8 +201,10 @@ int nv_mmu_create_vmm_with_pdb(struct nv_vmm *vmm, uint64_t external_pdb_phys,
   vmm->rm_vaspace_handle = 0;
   vmm->rm_client = 0;
   vmm->rm_device = 0;
+  vmm->rm_subdevice = 0;
   vmm->kernel_managed_addr = 0;
   vmm->kernel_managed_size = 0;
+  vmm->gr_va_next = 0;
   vmm->ops_ctx = ops_ctx;
   vmm->root_node = 0;
   mmu_fill_default_ops(&vmm->ops, ops);
