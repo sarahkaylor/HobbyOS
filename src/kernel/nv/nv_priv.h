@@ -139,6 +139,7 @@ int nv_gsp_rm_free(uint32_t hClient, uint32_t hParent, uint32_t hObject);
 /* Update BAR1 or BAR2 PDE entry via GSP RPC (`entry_val` = 64-bit PDBE as in
  * r535/bar.c, e.g. `(pd_phys >> 4) | 0x2`; `page_shift` = 12 if <= 1 else passed value). */
 int nv_gsp_update_bar_pde(uint32_t bar_idx, uint64_t entry_val, int page_shift);
+void nv_gsp_dump_logs(void);
 
 /* Clock / P-state control (boosts out of P8 idle to active clocks). */
 int nv_perf_boost(int enable);
