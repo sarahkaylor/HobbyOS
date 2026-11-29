@@ -1062,6 +1062,15 @@ static void record_fb_regions(const struct fb_region_info_params *info,
 
   g_nv_hw.vram_usable_base = best_base;
   g_nv_hw.vram_usable_size = best_size;
+  for (uint32_t i = 0; i < g_nv_hw.fb_region_nr; i++) {
+    uart_puts("[NV] FB region ");
+    print_int((int)i);
+    uart_puts(": base=");
+    uart_print_hex(g_nv_hw.fb_regions[i].base);
+    uart_puts(" size=");
+    uart_print_hex(g_nv_hw.fb_regions[i].size);
+    uart_puts("\n");
+  }
 }
 
 static int fetch_static_info_and_intr(uint64_t heap_addr) {
@@ -1465,6 +1474,15 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
 
   g_nv_hw.fw_heap_base = nonwpr_addr;
   g_nv_hw.fw_heap_size = fb_size - nonwpr_addr;
+  uart_puts("[NV] WPR2 layout: nonwpr=");
+  uart_print_hex(nonwpr_addr);
+  uart_puts(" wpr2=");
+  uart_print_hex(wpr2_addr);
+  uart_puts(" heap=");
+  uart_print_hex(heap_addr);
+  uart_puts(" heap_sz=");
+  uart_print_hex(heap_size);
+  uart_puts("\n");
 
   /* M1 WPR2 setup: run FWSEC-FRTS on GSP falcon! */
   rc = nv_fwsec_run_frts(vbios, frts_addr, (uint32_t)frts_size);
@@ -1574,43 +1592,7 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
         uart_puts("\n");
       }
     }
-    static const struct {
-      const char *name;
-      const struct nv_dma_buf *buf;
-      uint32_t max_q;
-    } logs[3] = {
-        {"LOGINIT", &g_loginit_buf, 400U},
-        {"LOGINTR", &g_logintr_buf, 128U},
-        {"LOGRM", &g_logrm_buf, 128U},
-    };
-    for (int l = 0; l < 3; l++) {
-      if (!logs[l].buf->virt || logs[l].buf->size < 16U)
-        continue;
-      const volatile uint64_t *hdr64 =
-          (const volatile uint64_t *)logs[l].buf->virt;
-      uint64_t put = hdr64[0];
-      uint64_t cap = (logs[l].buf->size / 8U) - 1U;
-      uint64_t cnt = put < cap ? put : cap;
-      if (cnt > logs[l].max_q)
-        cnt = logs[l].max_q;
-      uart_puts("[NV] ");
-      uart_puts(logs[l].name);
-      uart_puts(" put=");
-      uart_print_hex(put);
-      uart_puts("\n");
-      for (uint64_t w = 1; w <= cnt; w += 4) {
-        uart_puts("[NV] ");
-        uart_puts(logs[l].name);
-        uart_puts(" +");
-        print_int((int)w);
-        uart_puts(":");
-        for (uint64_t k = 0; k < 4 && (w + k) <= cnt; k++) {
-          uart_puts(" ");
-          uart_print_hex(hdr64[w + k]);
-        }
-        uart_puts("\n");
-      }
-    }
+    nv_gsp_dump_logs();
     return rc;
   }
 
@@ -1642,6 +1624,51 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
   uart_puts("\n");
 
   return 0;
+}
+
+void nv_gsp_dump_logs(void) {
+  static const struct {
+    const char *name;
+    const struct nv_dma_buf *buf;
+    uint32_t max_q;
+  } logs[3] = {
+      {"LOGINIT", &g_loginit_buf, 400U},
+      {"LOGINTR", &g_logintr_buf, 128U},
+      {"LOGRM", &g_logrm_buf, 128U},
+  };
+  for (int l = 0; l < 3; l++) {
+    if (!logs[l].buf->virt || logs[l].buf->size < 16U)
+      continue;
+    const volatile uint64_t *hdr64 =
+        (const volatile uint64_t *)logs[l].buf->virt;
+    uint64_t put = hdr64[0];
+    uint64_t cap = (logs[l].buf->size / 8U) - 1U;
+    uint64_t n = put < cap ? put : cap;
+    if (n > logs[l].max_q)
+      n = logs[l].max_q;
+    uart_puts("[NV] ");
+    uart_puts(logs[l].name);
+    uart_puts(" put=");
+    uart_print_hex(put);
+    uart_puts("\n");
+    if (n == 0 || cap == 0)
+      continue;
+    uint64_t start_seq = (put > n) ? (put - n) : 0ULL;
+    for (uint64_t off = 0; off < n; off += 4) {
+      uint64_t seq_idx = start_seq + off + 1ULL;
+      uart_puts("[NV] ");
+      uart_puts(logs[l].name);
+      uart_puts(" +");
+      print_int((int)seq_idx);
+      uart_puts(":");
+      for (uint64_t k = 0; k < 4 && (off + k) < n; k++) {
+        uint64_t slot = ((start_seq + off + k) % cap) + 1ULL;
+        uart_puts(" ");
+        uart_print_hex(hdr64[slot]);
+      }
+      uart_puts("\n");
+    }
+  }
 }
 
 int nv_init(void) {
