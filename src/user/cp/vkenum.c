@@ -72,7 +72,7 @@ int main(void) {
   vk_row("Devices:");
   vk_row("========");
 
-  int saw_llvmpipe = 0;
+  int saw_gpu = 0;
   for (uint32_t d = 0; d < ndev; d++) {
     VkPhysicalDeviceDriverProperties drv = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
     VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &drv};
@@ -96,7 +96,10 @@ int main(void) {
     vk_row("    maxImageDimension2D = %u, maxPushConstantsSize = %u, maxBoundDescriptorSets = %u",
            p->limits.maxImageDimension2D, p->limits.maxPushConstantsSize,
            p->limits.maxBoundDescriptorSets);
-    if (strstr(p->deviceName, "llvmpipe")) saw_llvmpipe = 1;
+    if (strstr(p->deviceName, "llvmpipe") || strstr(p->deviceName, "NVK") ||
+        (p->vendorID == 0x10de && p->deviceID == 0x26b1) ||
+        p->deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+      saw_gpu = 1;
 
     VkPhysicalDeviceMemoryProperties mp;
     vkGetPhysicalDeviceMemoryProperties(devs[d], &mp);
@@ -167,8 +170,8 @@ int main(void) {
   vkDestroyInstance(inst, NULL);
   free(devs);
   free(ie);
-  if (!saw_llvmpipe) {
-    vk_row("FAIL no physical device named llvmpipe");
+  if (!saw_gpu) {
+    vk_row("FAIL no supported Vulkan physical device (llvmpipe or discrete/NVK GPU)");
     vk_row("done rc=1");
     return 1;
   }

@@ -263,7 +263,7 @@ static void plat_open(uint32_t *pW, uint32_t *pH) {
                       XCB_WINDOW_CLASS_INPUT_OUTPUT, scr->root_visual,
                       XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK, vals);
   }
-  const char *title = "vkcube (lavapipe, X11 WSI)";
+  const char *title = "vkcube (HobbyOS X11 WSI)";
   xcb_change_property(xc, XCB_PROP_MODE_REPLACE, xwin, XCB_ATOM_WM_NAME, XCB_ATOM_STRING, 8,
                       (uint32_t)strlen(title), title);
   xcb_atom_t protos = atom("WM_PROTOCOLS");
