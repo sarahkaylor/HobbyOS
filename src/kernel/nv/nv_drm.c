@@ -118,14 +118,17 @@ static constexpr int32_t  NV_DRM_VERSION_MAJOR         = 1;
 static constexpr int32_t  NV_DRM_VERSION_MINOR         = 4;
 static constexpr int32_t  NV_DRM_VERSION_PATCH         = 3;
 
-/* Default AD102 (RTX 6000 Ada) hardware fallbacks when hw_info fields are 0. */
+/* Default AD102 hardware fallbacks when hw_info fields are 0.  The board row
+ * (nv_priv.h NV_AD102_BOARD_TABLE, selected by the PCI Device ID the probe
+ * accepted) supplies the per-board ones: name, FB size, GPC/TPC. */
 static constexpr uint64_t NV_DRM_BUS_TYPE_PCIE         = 2ULL;           /* NV_PCIE */
 static constexpr uint64_t NV_DRM_DEFAULT_VENDOR_ID     = NV_VENDOR_NVIDIA;
-static constexpr uint64_t NV_DRM_DEFAULT_DEVICE_ID     = NV_DEV_AD102_RTX6000_ADA;
-static constexpr uint32_t NV_DRM_DEFAULT_CHIPSET_ID    = 0x192u;         /* AD102 */
+static constexpr uint32_t NV_DRM_DEFAULT_CHIPSET_ID    = NV_CHIPSET_AD102;
 static constexpr uint8_t  NV_DRM_DEFAULT_REVISION      = 0xA1u;
-static constexpr uint64_t NV_DRM_DEFAULT_GPC_COUNT     = 12ULL;
-static constexpr uint64_t NV_DRM_DEFAULT_TPC_COUNT     = 71ULL;
+/* AD102 full-chip maxima, used only when neither GSP static info nor the board
+ * row has a count (12 GPC x 12 SM = 144 SM = 72 TPC). */
+static constexpr uint64_t NV_DRM_AD102_FULL_GPC_COUNT  = 12ULL;
+static constexpr uint64_t NV_DRM_AD102_FULL_TPC_COUNT  = 72ULL;
 static constexpr uint32_t NV_DRM_GRAPH_UNITS_TPC_SHIFT = 8u;
 static constexpr uint64_t NV_DRM_GRAPH_UNITS_GPC_MASK  = 0xFFULL;
 static constexpr uint64_t NV_DRM_DEFAULT_BAR1_SIZE     = 256ULL << 20;   /* 256 MiB */
@@ -155,7 +158,28 @@ static constexpr uint32_t NV_DRM_NVIF_SCLASS_COUNT     = 5u;
 static constexpr int64_t  NV_DRM_WAIT_INFINITE_NS      = 0x7FFFFFFFFFFFFFFFLL;
 static constexpr uint64_t NV_DRM_TELEMETRY_INTERVAL_US = 5000000ULL;     /* 5 s */
 
-/* AD102 ZCULL geometry returned by NV_DRM_NOUVEAU_NR_GET_ZCULL_INFO. */
+/*
+ * AD102 ZCULL geometry returned by NV_DRM_NOUVEAU_NR_GET_ZCULL_INFO.
+ *
+ * These are *chip* values, not board values: both AD102 boards (RTX 6000 Ada
+ * and RTX 4090) report PMC_BOOT_42 chipset 0x192 and run the same ZCULL block,
+ * so a per-board split here would be a bug.  Each number is the AD102 GR
+ * class's ZCULL descriptor as nouveau exposes it to NVK:
+ *   width/height_align_pixels     64   ZCULL tile granularity (surface align)
+ *   pixel_squares_by_aliquots   0x400   1024 pixels per aliquot
+ *   aliquot_total               0x800   2048 aliquots per subregion
+ *   region_byte_multiplier      0x20    32 B per aliquot
+ *   region_header_size          0x20
+ *   subregion_header_size       0xC0
+ *   subregion_count               16
+ *   subregion width/height align  32
+ *   ctxsw_size 0x1000 / ctxsw_align 0x100
+ * None of these is read from a PCI register or a VBIOS field on this part --
+ * they are the chip's fixed geometry, and the check that they are right is
+ * NVK's own ZCULL/occlusion-query self-test, not a boot-time register read.
+ * If a future AD102 board ever reports different ZCULL values, that is a chip
+ * respin (different chipset id), not a board row.
+ */
 static constexpr uint32_t NV_DRM_ZCULL_WIDTH_ALIGN        = 64u;
 static constexpr uint32_t NV_DRM_ZCULL_HEIGHT_ALIGN       = 64u;
 static constexpr uint32_t NV_DRM_ZCULL_PIXELS_PER_ALIQUOT = 0x400u;
@@ -511,24 +535,41 @@ static int handle_drm_get_cap(struct process *p, uint64_t arg) {
   return vm_kwrite(p, arg, &gc, sizeof(gc)) == 0 ? 0 : -EFAULT;
 }
 
+/*
+ * The board row for the part the probe accepted.  hw->device_id is the PCI
+ * Device ID read in nv_pci_probe_and_init(), so this file never names a board
+ * (RTX 6000 Ada vs RTX 4090 vs the next AD102 card): the row carries the name,
+ * FB size and GPC/TPC that board was measured with.
+ */
+static const struct nv_ad102_board *nv_drm_board(const struct nv_hw_info *hw) {
+  return hw ? nv_board_lookup(hw->device_id) : 0;
+}
+
 static int handle_nouveau_getparam(struct process *p, uint64_t arg) {
   struct nv_drm_nouveau_getparam gp;
   if (vm_user_read(p, arg, &gp, sizeof(gp)) != 0)
     return -EFAULT;
   const struct nv_hw_info *hw = nv_get_hw_info();
   if (!hw || !hw->ready) return -ENODEV;
+  const struct nv_ad102_board *board = nv_drm_board(hw);
 
   switch (gp.param) {
   case NV_NOUVEAU_GETPARAM_PCI_VENDOR:    gp.value = hw->vendor_id ? hw->vendor_id : NV_DRM_DEFAULT_VENDOR_ID; break;
-  case NV_NOUVEAU_GETPARAM_PCI_DEVICE:    gp.value = hw->device_id ? hw->device_id : NV_DRM_DEFAULT_DEVICE_ID; break;
+  case NV_NOUVEAU_GETPARAM_PCI_DEVICE:    gp.value = hw->device_id ? hw->device_id : (board ? board->device_id : 0); break;
   case NV_NOUVEAU_GETPARAM_BUS_TYPE:      gp.value = NV_DRM_BUS_TYPE_PCIE; break;
   case NV_NOUVEAU_GETPARAM_FB_SIZE:       gp.value = nv_vram_total_bytes() ? nv_vram_total_bytes() : hw->vram_total; break;
   case NV_NOUVEAU_GETPARAM_AGP_SIZE:      gp.value = 0ULL; break;
   case NV_NOUVEAU_GETPARAM_CHIPSET_ID:    gp.value = hw->chipset ? hw->chipset : (uint64_t)NV_DRM_DEFAULT_CHIPSET_ID; break;
   case NV_NOUVEAU_GETPARAM_VM_VRAM_BASE:  gp.value = 0ULL; break;
   case NV_NOUVEAU_GETPARAM_GRAPH_UNITS: {
-    uint64_t gpc = hw->gpc_count ? hw->gpc_count : NV_DRM_DEFAULT_GPC_COUNT;
-    uint64_t tpc = hw->tpc_count ? hw->tpc_count : NV_DRM_DEFAULT_TPC_COUNT;
+    /* GSP static info first (hw->gpc_count/tpc_count), then the board row,
+     * then the AD102 full-chip maxima. */
+    uint64_t gpc = hw->gpc_count ? hw->gpc_count
+                    : (board && board->gpc_count ? board->gpc_count
+                                                 : NV_DRM_AD102_FULL_GPC_COUNT);
+    uint64_t tpc = hw->tpc_count ? hw->tpc_count
+                    : (board && board->tpc_count ? board->tpc_count
+                                                 : NV_DRM_AD102_FULL_TPC_COUNT);
     gp.value = (tpc << NV_DRM_GRAPH_UNITS_TPC_SHIFT) | (gpc & NV_DRM_GRAPH_UNITS_GPC_MASK);
     break;
   }
@@ -1341,7 +1382,11 @@ static int handle_nvif(struct process *p, struct nv_drm_client *c,
     if (mt->method == NV_NVIF_DEVICE_V0_INFO &&
         sz >= moff + sizeof(struct nv_nvif_device_info_v0)) {
       constexpr char default_chip[] = "AD102";
-      constexpr char default_name[] = "RTX 6000 Ada";
+      const struct nv_ad102_board *dev_board = nv_drm_board(hw);
+      /* Pre-GSP fallback: the board row's name.  As soon as GSP-RM answers,
+       * hw->gpu_name (static info gpuNameString) wins and is the card's own
+       * marketing name ("NVIDIA GeForce RTX 4090" / "... RTX 6000 Ada"). */
+      constexpr char default_unknown[] = "AD102";
       struct nv_nvif_device_info_v0 *di = (struct nv_nvif_device_info_v0 *)(buf + moff);
       drm_zero(di, sizeof(*di));
       di->version = 0;
@@ -1352,7 +1397,10 @@ static int handle_nvif(struct process *p, struct nv_drm_client *c,
       di->ram_size = nv_vram_total_bytes();
       di->ram_user = nv_vram_total_bytes();
       drm_copy(di->chip, default_chip, sizeof(default_chip));
-      drm_copy(di->name, hw && hw->gpu_name[0] ? hw->gpu_name : default_name, sizeof(default_name));
+      drm_copy(di->name,
+               hw && hw->gpu_name[0] ? hw->gpu_name
+                                     : (dev_board ? dev_board->name : default_unknown),
+               sizeof(di->name));
     } else if (mt->method == NV_NVIF_DEVICE_V0_TIME &&
                sz >= moff + sizeof(struct nv_nvif_device_time_v0)) {
       struct nv_nvif_device_time_v0 *dt = (struct nv_nvif_device_time_v0 *)(buf + moff);

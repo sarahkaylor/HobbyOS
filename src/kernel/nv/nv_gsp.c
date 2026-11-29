@@ -1,7 +1,7 @@
 #ifdef __x86_64__
 
 /*
- * nv_gsp.c - NVIDIA AD102 (RTX 6000 Ada) GSP-RM firmware boot, bootstrap RPCs,
+ * nv_gsp.c - NVIDIA AD102 (RTX 6000 Ada / RTX 4090) GSP-RM firmware boot, bootstrap RPCs,
  * RUSD live telemetry, and P-state / PCIe Gen4 performance management.
  *
  * Boot pipeline overview:
@@ -111,7 +111,16 @@ static constexpr uint32_t NV_PDISP_VGA_WORKSPACE_ADDR_MASK          = 0xFFFFFF00
 static constexpr uint32_t NV_PDISP_VGA_WORKSPACE_ADDR_SHIFT         = 8U;
 static constexpr uint32_t NV_VFN_BAR2_BLOCK                         = 0x00B80F48U;
 
-/* FPF anti-rollback fuse bases (stride 4 B per ucode_id - 1) and Falcon engine IDs. */
+/* FPF anti-rollback fuse bases (stride 4 B per ucode_id - 1) and Falcon engine IDs.
+ *
+ * WARNING: these three addresses are NOT the ones NVIDIA's dev_fuse.h gives the
+ * same names (that header has PMU=0x824100, SEC2=0x824140, GSP=0x824180 and
+ * reserves 0x8241C0 for the generic FPF block).  The mapping below is what the
+ * booter bring-up was measured with on AD102 and is kept byte-for-byte so a
+ * board change cannot silently move the signature slot; run_booter_on_sec2()
+ * prints all four blocks ([NV] HS fuse ...) on every boot, so the next card can
+ * see whether this mapping still reads the live block instead of trusting it.
+ */
 static constexpr uint32_t NV_FLCN_ENGINE_ID_PMU                     = 0x00000001U;
 static constexpr uint32_t NV_FLCN_ENGINE_ID_SEC2                    = 0x00000004U;
 static constexpr uint32_t NV_FLCN_ENGINE_ID_GSP                     = 0x00000400U;
@@ -1112,6 +1121,41 @@ static int run_booter_on_sec2(struct nv_dma_buf *blob, uint32_t mbox0_in,
     return NV_ERR_NOMEM;
   memcpy(fw_img.virt, blob->virt + hdr->data_offset, hdr->data_size);
 
+  /*
+   * Signature-slot fuse provenance.  The blob's hash header carries
+   * engine_id/ucode_id, and the signature slot index is derived from the
+   * ucode-version fuse of that engine (ga100_flcn_fw_signature).  The four
+   * candidate FPF blocks are read and printed here, at the address NVIDIA's
+   * dev_fuse.h gives each one, so a wrong base is visible in the boot log
+   * rather than inferred from a booter failure:
+   *
+   *   NV_FUSE_OPT_FPF_PMU_UCODE1_VERSION  = 0x824100 + (id-1)*4
+   *   NV_FUSE_OPT_FPF_SEC2_UCODE1_VERSION = 0x824140 + (id-1)*4
+   *   NV_FUSE_OPT_FPF_GSP_UCODE1_VERSION  = 0x824180 + (id-1)*4
+   *   0x8241C0 = the generic FPF version block, NOT a ucode1 block
+   *
+   * Measured on AD102 (t_7c890c1e): the SEC2 block at 0x824140 reads 1 for
+   * ucode ids 1..13, and with numSigs=2 / fuseVer=1 that yields slot 0.
+   */
+  {
+    uint32_t fid = ucode_id ? (ucode_id - 1U) : 0U;
+    uart_puts("[NV] HS fuse engid=0x");
+    uart_print_hex(engine_id);
+    uart_puts(" ucode=");
+    print_int((int)ucode_id);
+    uart_puts(" hdr_fuse_ver=");
+    print_int((int)fuse_ver);
+    uart_puts(" pmu@824100=");
+    uart_print_hex(nv_rd32(0x00824100U + fid * NV_FUSE_UCODE_VER_STRIDE));
+    uart_puts(" sec2@824140=");
+    uart_print_hex(nv_rd32(0x00824140U + fid * NV_FUSE_UCODE_VER_STRIDE));
+    uart_puts(" gsp@824180=");
+    uart_print_hex(nv_rd32(0x00824180U + fid * NV_FUSE_UCODE_VER_STRIDE));
+    uart_puts(" fpf@8241C0=");
+    uart_print_hex(nv_rd32(0x008241C0U));
+    uart_puts("\n");
+  }
+
   /* Select production signature index from hardware FPF fuse version (ga100_flcn_fw_signature). */
   uint32_t reg_fuse = 0;
   if (engine_id & NV_FLCN_ENGINE_ID_PMU)
@@ -1137,6 +1181,13 @@ static int run_booter_on_sec2(struct nv_dma_buf *blob, uint32_t mbox0_in,
     nv_dma_free(&fw_img);
     return NV_ERR_INVAL;
   }
+  uart_puts("[NV] HS signature slot=");
+  print_int(idx);
+  uart_puts(" of ");
+  print_int((int)cnt);
+  uart_puts(" (fuse=");
+  uart_print_hex(reg_fuse);
+  uart_puts(")\n");
 
   uint32_t src_sig = hshdr->sig_prod_offset + sig_off + (uint32_t)idx * sig_size;
   memcpy(fw_img.virt + loc, blob->virt + src_sig, sig_size);
@@ -1755,6 +1806,18 @@ static int init_rusd_telemetry(void) {
   return poll_rc;
 }
 
+/*
+ * Live clocks / P-state / utilisation / power come from GSP-RM's RUSD shared
+ * data (NV00DE, the "user shared data" page GSP-RM publishes into system
+ * memory), never from the VBIOS or from a PCI BAR register:
+ *   gpc/mclk/video/sm MHz  clkPublicDomainInfos.targetClkMHz[]
+ *   pstate                 perfCurrentPstate.currentPstate
+ *   throttle               clkThrottleReason.reasonMask
+ *   busy %                 perfDevUtil.gpuPercentBusy / memoryPercentBusy
+ *   power mW               instPowerUsage / avgPowerUsage (see below)
+ * That makes the values board-independent by construction; the only board
+ * difference is which of the power fields is populated (next comment).
+ */
 int nv_gsp_get_clocks(struct nv_clock_info *out) {
   if (!out)
     return NV_ERR_INVAL;
@@ -1790,9 +1853,13 @@ int nv_gsp_get_clocks(struct nv_clock_info *out) {
   }
 
   /*
-   * Ada workstation cards (e.g. RTX 6000 Ada) report total board/module power
-   * in instModulePower/averageModulePower while leaving the legacy GPU-only
-   * fields at zero, so prefer module power before falling back to GPU power.
+   * Ada cards report total board/module power in instModulePower/
+   * averageModulePower while leaving the legacy GPU-only fields at zero on
+   * the workstation part (RTX 6000 Ada, 300 W module); a GeForce RTX 4090
+   * board reports its 450 W TBP through the same module fields.  Prefer
+   * module power, then fall back to GPU power, so neither board reads 0 mW.
+   * Source: GSP-RM RUSD instPowerUsage/averagePowerUsage (NV00DE), not the
+   * VBIOS power table.
    */
   struct nv_rusd_avg_power avg_pwr;
   struct nv_rusd_inst_power inst_pwr;

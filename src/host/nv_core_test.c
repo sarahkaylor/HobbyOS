@@ -118,7 +118,9 @@ void nv_mmu_hw_flush_pdb(uint64_t pdb_phys, int is_sysmem, int is_bar) {
 /*
  * ---- Test 1: 48 GiB VRAM Buddy Allocator & GART Sysmem BOs --------------
  * Covers:
- *   - 48 GiB (RTX 6000 Ada) buddy initialization and byte accounting.
+ *   - 48 GiB synthetic span (the largest AD102 board, RTX 6000 Ada; the
+ *     allocator itself is seeded from GSP-RM's usable regions at runtime, so
+ *     the 24 GiB RTX 4090 span exercises the same code path).
  *   - Natural alignment for 4 KiB, 64 KiB, 2 MiB, and 16 GiB allocations,
  *     plus non-power-of-two exact tail-trim (3 x 64 KiB).
  *   - Full buddy coalescing across scrambled-order frees, verified by
@@ -129,7 +131,7 @@ void nv_mmu_hw_flush_pdb(uint64_t pdb_phys, int is_sysmem, int is_bar) {
  */
 static void test_vram_buddy_48g(void) {
   constexpr uint64_t BASE               = 0x10000000ULL;
-  constexpr uint64_t SIZE               = 48ULL * TEST_GIB; /* 48 GiB RTX 6000 Ada */
+  constexpr uint64_t SIZE               = 48ULL * TEST_GIB; /* synthetic AD102 span */
   constexpr uint64_t TAIL_TRIM_SIZE     = 3ULL * NV_PAGE_64K;
   constexpr uint64_t BLOCK_16G          = 16ULL * TEST_GIB;
   constexpr uint64_t GART_SG_PAGES      = 20ULL; /* > NV_GART_INLINE_PAGES (16) */

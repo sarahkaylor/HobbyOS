@@ -105,6 +105,58 @@ static constexpr uint32_t X64_LAPIC_ID_SHIFT      = 24U;
 static constexpr uint32_t X64_MSI_ADDR_BASE       = 0xFEE00000U;
 static constexpr uint32_t X64_MSI_ADDR_DEST_SHIFT = 12U;
 
+/* AD102 board table.  Keyed by PCI Device ID (PCI config 0x00, bits 31:16).
+ *
+ *   RTX 6000 Ada: 12 GPC / 71 TPC enabled, 48 GB.  49140 MiB is the total
+ *                 nvidia-smi reports for that board; its 0x1183A4 read was
+ *                 not taken in this tree, and follows the same
+ *                 register==nvidia-smi-total convention measured on the 4090.
+ *                 If it does not, the boot row prints MISMATCH and the row is
+ *                 corrected from that board's own read.
+ *   GeForce RTX 4090: 11 GPC / 64 TPC enabled, 24 GB -- 24564 MiB read from
+ *                 FB-size register 0x1183A4 on r1 01:00, 2026-11-29, equal to
+ *                 nvidia-smi's "Total"; GPC/TPC equal the GSP static info
+ *                 counts (gpc=11 tpc=64) reported in the same boot.
+ *
+ * A row's fb_mb is checked against the live register read on every boot (see
+ * the "[NV] board ..." row) so a wrong row is visible, not inferred. */
+static const struct nv_ad102_board g_ad102_boards[] = {
+    {NV_DEV_AD102_RTX6000_ADA, 49140U, 12U, 71U, "RTX 6000 Ada"},
+    {NV_DEV_AD102_RTX_4090, 24564U, 11U, 64U, "GeForce RTX 4090"},
+};
+static constexpr uint32_t NV_AD102_BOARD_COUNT =
+    (uint32_t)(sizeof(g_ad102_boards) / sizeof(g_ad102_boards[0]));
+
+/* Four-digit hex for the PCI Device ID.  uart_print_hex() always prints
+ * "0x" + 16 digits, which makes the candidate row read "dev=0x0x000...2684";
+ * the probe row is quoted by the card, so print "0x2684" here. */
+static void print_hex16(uint16_t v) {
+  static const char hx[] = "0123456789ABCDEF";
+  char out[8];
+  out[0] = '0';
+  out[1] = 'x';
+  out[2] = hx[(v >> 12) & 0xF];
+  out[3] = hx[(v >> 8) & 0xF];
+  out[4] = hx[(v >> 4) & 0xF];
+  out[5] = hx[v & 0xF];
+  out[6] = '\0';
+  uart_puts(out);
+}
+
+static const struct nv_ad102_board *nv_ad102_board_by_id(uint16_t dev) {
+  for (uint32_t i = 0; i < NV_AD102_BOARD_COUNT; i++) {
+    if (g_ad102_boards[i].device_id == dev)
+      return &g_ad102_boards[i];
+  }
+  return 0;
+}
+
+/* Non-static wrapper: nv_drm.c resolves the same row for the Nouveau UAPI
+ * (device id, name, GPC/TPC) from its own translation unit. */
+const struct nv_ad102_board *nv_board_lookup(uint16_t dev) {
+  return nv_ad102_board_by_id(dev);
+}
+
 /* AD102 BAR mapping caps, MMIO sentinel, PRAMIN windowing, and chip ID fields. */
 static constexpr uint32_t NV_MMIO_BAD_RD32              = 0xFFFFFFFFU;
 static constexpr uint64_t NV_BAR1_MAP_CAP_BYTES         = 256ULL << NV_MIB_SHIFT;
@@ -529,6 +581,7 @@ int nv_pci_probe_and_init(void) {
   int found = 0;
   uint8_t fbus = 0, fslot = 0, ffunc = 0;
   uint16_t fdev = 0;
+  const struct nv_ad102_board *fboard = 0;
 
   for (int bus = 0; bus < PCI_MAX_BUS && !found; bus++) {
     for (int slot = 0; slot < PCI_MAX_SLOT && !found; slot++) {
@@ -546,17 +599,26 @@ int nv_pci_probe_and_init(void) {
         uint16_t ven = (uint16_t)(id & MASK_U16);
         uint16_t dev = (uint16_t)(id >> PCI_DEV_ID_SHIFT);
         if (ven == NV_VENDOR_NVIDIA) {
+          const struct nv_ad102_board *cand = nv_ad102_board_by_id(dev);
           uart_puts("[NV] PCI GPU candidate ");
           uart_print_hex(((uint64_t)bus << BYTE_SHIFT_2) |
                          ((uint64_t)slot << BYTE_SHIFT_1) | (uint64_t)func);
-          uart_puts(" dev=0x");
-          uart_print_hex(dev);
+          uart_puts(" dev=");
+          print_hex16(dev);
+          if (cand) {
+            uart_puts(" (");
+            uart_puts(cand->name);
+            uart_puts(")");
+          } else {
+            uart_puts(" (not an AD102 board in nv_priv.h)");
+          }
           uart_puts("\n");
-          if (dev == NV_DEV_AD102_RTX6000_ADA) {
+          if (cand) {
             fbus = (uint8_t)bus;
             fslot = (uint8_t)slot;
             ffunc = (uint8_t)func;
             fdev = dev;
+            fboard = cand;
             found = 1;
             break;
           }
@@ -675,6 +737,31 @@ int nv_pci_probe_and_init(void) {
       << NV_PMC_BOOT_42_ARCH_OUT_SHIFT;
   g_nv_hw.vram_total = (uint64_t)nv_rd32(NV_FB_SIZE_MB_REG) << NV_MIB_SHIFT;
   g_nv_hw.ptimer_freq = NV_PTIMER_FREQ_HZ;
+
+  /*
+   * Cross-check the board table against the part that actually answered:
+   * PMC_BOOT_42 chipset (0x192 = AD102) and the FB-size register 0x1183A4.
+   * Both are read, never assumed; a mismatch means the row the Device ID
+   * selected describes a different board, and every board-derived expectation
+   * (24 vs 48 GB address space, WPR2 placement, DRM name) is suspect.  Print
+   * it instead of inferring it.
+   */
+  if (fboard) {
+    uint32_t fb_mb = (uint32_t)(g_nv_hw.vram_total >> NV_MIB_SHIFT);
+    uart_puts("[NV] board ");
+    uart_puts(fboard->name);
+    if (g_nv_hw.chipset != NV_CHIPSET_AD102) {
+      uart_puts(" WARN chipset=0x");
+      uart_print_hex(g_nv_hw.chipset);
+      uart_puts(" (not AD102 0x192)");
+    }
+    uart_puts(": FB_SIZE(0x1183A4)=");
+    print_int((int)fb_mb);
+    uart_puts(" MiB, table=");
+    print_int((int)fboard->fb_mb);
+    uart_puts(" MiB ");
+    uart_puts(fb_mb == (uint32_t)fboard->fb_mb ? "OK\n" : "MISMATCH\n");
+  }
 
   g_nv_hw.usermode_class = NV_CLASS_AMPERE_USERMODE_A;
   g_nv_hw.gpfifo_class = NV_CLASS_AMPERE_CHANNEL_GPFIFO_A;

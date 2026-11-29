@@ -842,11 +842,24 @@ hb_synth_render_device(void)
    pbus->bus = 1;
    pbus->dev = 0;
    pbus->func = 0;
-   /* RTX 6000 Ada PCI IDs (matching @gpu-core /dev/dri/renderD128) */
+   /* PCI identity of the synthesized device.  libdrm only needs *a* PCI
+    * identity to hand NVK a node; NVK then learns chipset/device id from the
+    * kernel through nouveau GETPARAM, so this must not be used to claim a
+    * board.  Default is AD102 10de:26b1 (the part this fallback was written
+    * for); HB_PCI_DEVICE_ID overrides it (e.g. 0x2684 for an RTX 4090) so a
+    * non-6000-Ada board is never reported under the wrong ID. */
    pdev->vendor_id = 0x10de;
    pdev->device_id = 0x26b1;
+   {
+      const char *hb_id = getenv("HB_PCI_DEVICE_ID");
+      if (hb_id && hb_id[0])
+         pdev->device_id = (uint16_t)strtoul(hb_id, NULL, 0);
+      const char *hb_sub = getenv("HB_PCI_SUBSYSTEM_ID");
+      if (hb_sub && hb_sub[0])
+         pdev->subdevice_id = (uint16_t)strtoul(hb_sub, NULL, 0);
+   }
    pdev->subvendor_id = 0x10de;
-   pdev->subdevice_id = 0x16a2;
+   pdev->subdevice_id = pdev->subdevice_id ? pdev->subdevice_id : 0x16a2;
    pdev->revision_id = 0xa1;
    dev->nodes = nodes;
    dev->bustype = DRM_BUS_PCI;

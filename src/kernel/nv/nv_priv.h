@@ -5,7 +5,8 @@
 
 /*
  * nv_priv.h - Shared kernel interface for the native NVIDIA AD102
- * (RTX 6000 Ada, 10de:26b1) hardware bring-up and GSP-RM driver.
+ * (RTX 6000 Ada 10de:26b1, GeForce RTX 4090 10de:2684) hardware bring-up and
+ * GSP-RM driver.
  *
  * Bridges the low-level PCIe/VBIOS/Falcon/GSP-RM subsystem with the upper
  * VRAM/MMU/channel/sync/DRM layer. x86_64-only at runtime; compiles cleanly
@@ -14,7 +15,42 @@
 
 static constexpr uint16_t NV_VENDOR_NVIDIA         = 0x10DEU;
 static constexpr uint16_t NV_DEV_AD102_RTX6000_ADA = 0x26B1U;
+static constexpr uint16_t NV_DEV_AD102_RTX_4090    = 0x2684U;
+static constexpr uint16_t NV_CHIPSET_AD102         = 0x192U;
 static constexpr uint8_t  NV_MSI_VECTOR            = 0x50U;
+
+/*
+ * AD102 board table (defined in nv_pci.c).  AD102 is one chip (PMC_BOOT_42
+ * chipset 0x192, read in nv_pci_probe_and_init()) shared by several boards;
+ * everything that differs between them is one row here, and every field is
+ * also readable at runtime so a wrong expectation is printed instead of
+ * inferred:
+ *
+ *   device_id   PCI config space offset 0x00, bits 31:16 (10de:xxxx), the only
+ *               field the probe gate uses.
+ *   fb_mb       value of the FB-size register 0x1183A4 (MiB), which
+ *               nv_pci_probe_and_init() reads into hw->vram_total, and the
+ *               number the board's own tools report (nvidia-smi "Total").
+ *               Measured, not derived: the RTX 4090 row is the 0x1183A4 read
+ *               from r1 01:00 on 2026-11-29 (24564 = nvidia-smi's total).
+ *               A wrong row prints MISMATCH on the next boot of that part.
+ *   gpc_count / tpc_count
+ *               pre-GSP fallback for NV_NOUVEAU_GETPARAM_GRAPH_UNITS.  Once
+ *               GSP-RM is up hw->gpc_count/hw->tpc_count come from GSP static
+ *               info (gpcInfo[].tpcMask popcount, nv_gsp.c) and win.
+ *   name        pre-GSP fallback for NV_NVIF_DEVICE_V0_INFO.name; replaced by
+ *               GSP static info gpuNameString as soon as GSP-RM answers.
+ *
+ * Keep this a table (lookup by device_id), not a chain of ifs: a new AD102
+ * board is one row plus the numbers quoted from its own register read.
+ */
+struct nv_ad102_board {
+  uint16_t    device_id;
+  uint16_t    fb_mb;
+  uint16_t    gpc_count;
+  uint16_t    tpc_count;
+  const char *name;
+};
 
 static constexpr uint32_t NV_FB_REGION_MAX = 16U;
 static constexpr uint32_t NV_FW_VER_LEN    = 32U;
@@ -146,6 +182,10 @@ struct nv_clock_info {
 };
 
 #ifdef __x86_64__
+
+/* Board row for a PCI Device ID, or NULL when the part is not an AD102 board
+ * this driver knows (the probe gate then refuses it).  Defined in nv_pci.c. */
+const struct nv_ad102_board *nv_board_lookup(uint16_t dev);
 
 /* Top-level driver initialization (called from main.c).
  * Safe no-op (returns -ENODEV) when no supported NVIDIA GPU is present. */
