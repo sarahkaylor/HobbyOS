@@ -103,6 +103,8 @@ int  nv_mmu_map_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size,
 int  nv_mmu_map_sparse(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size);
 int  nv_mmu_unmap_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size);
 void nv_mmu_flush_tlb(struct nv_vmm *vmm);
+int  nv_mmu_lookup_pte(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t *pte_out,
+                       uint64_t *phys_out, uint32_t *page_size_out, int *is_sysmem_out);
 uint64_t nv_mmu_encode_pde(uint64_t pt_phys, int is_sysmem);
 uint64_t nv_mmu_encode_pte(uint64_t phys, int target, uint8_t kind, int ro, int priv);
 void nv_mmu_hw_flush_pdb(uint64_t pdb_phys, int is_sysmem, int is_bar);
