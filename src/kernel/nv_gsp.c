@@ -1489,18 +1489,18 @@ int nv_gsp_probe(struct nv_dev *d) {
  * is checkable against a pinned digest.
  *
  * Names are 8.3 on purpose: the image is FAT16 and the native path resolver does
- * not read long-name entries, so deploy.sh stages the canonical NVIDIA filenames
- * under role names (BOOTER.BIN = booter_load, LOADER.BIN = bootloader,
- * GSPRM.BIN = the RM image). */
+ * not read long-name entries.  They are also per chipset, so both sets are
+ * staged side by side and one image boots either card; the row in nv_fw.c is
+ * the only place these names exist (tools/nv/nvfw-stage.sh stages from it). */
 #define NV_FW_SAMPLE_BYTES (64u * 1024u)
 /* Usable FB on this card, from the reference driver's own report (nvidia-smi
  * total 24564 MiB).  Reading it from the card's strap instead is a TODO: the
  * value is only a layout input, and a wrong one fails at the booter rather than
  * corrupting anything, so it is logged next to every computed address. */
 #define NV_AD102_FB_SIZE 0x5FF400000ULL
-#define NV_FW_BOOTER "BOOTER.BIN"
-#define NV_FW_LOADER "LOADER.BIN"
-#define NV_FW_RM "GSPRM.BIN"
+/* The file names this stage opens are the chipset's row in src/kernel/nv_fw.c
+ * (nv_fw_row_for_chipset), not literals here: one image carries both the
+ * AD102 and the GB202 set, and the chipset decides which one is opened. */
 
 static int nv_gsp_load_one(struct nv_dev *d, const char *name, int parse_hs,
                            uint32_t *out_size, uint8_t out_sha[8]) {
@@ -5737,16 +5737,52 @@ int nv_gsp_firmware_check(struct nv_dev *d) {
   int rc = 0;
   /* The VBIOS first: FWSEC's ucode lives there, and the probe is read-only. */
   (void)nv_vbios_probe(d);
+  /* Which firmware set this card gets.  The choice is the chipset decoded from
+   * PMC_BOOT_0 -- not a file name and not the PCI id -- so one image carrying
+   * both sets boots either card.  Printed before anything is opened, so a log
+   * always answers "which set, and why" even when a load fails. */
+  const struct nv_fw_row *row = nv_fw_row_for_chipset(d->chipset);
+  uart_puts("[NV-FW] row chipset=");
+  uart_print_hex(d->chipset);
+  if (!row) {
+    uart_puts(" none (no staged set for this chipset; refusing rather than "
+              "opening another card's role names)\n");
+    return -ENOTSUP;
+  }
+  uart_puts(" chip=");
+  uart_puts(row->chip);
+  uart_puts(" loader=");
+  uart_puts(row->loader);
+  uart_puts(" booter=");
+  uart_puts(row->booter[0] ? row->booter : "none");
+  uart_puts(" fmc=");
+  uart_puts(row->fmc[0] ? row->fmc : "none");
+  uart_puts(" rm=");
+  uart_puts(row->rm);
+  uart_puts(" sig=");
+  uart_puts(row->sig);
+  uart_puts(" (keyed by PMC_BOOT_0 chipset; 8.3 names, one set per chipset)\n");
+
   /* The booter must stay resident: SEC2 DMAs out of these frames, and patches
-   * the signature into them before the transfer. */
+   * the signature into them before the transfer.  A chipset whose row has no
+   * booter role skips the load and says so: the file name is not the reason,
+   * the row is. */
   struct nv_fw_blob booter;
-  int bldrc = nv_fw_load_blob(NV_FW_BOOTER, &booter);
-  if (bldrc == 0) {
+  int bldrc = -ENOENT;
+  if (!row->booter[0]) {
+    uart_puts("[NV-FW] booter skipped: this chipset's row has no booter role "
+              "(the FSP authenticates the FMC instead; no booter_load exists "
+              "for ");
+    uart_puts(row->chip);
+    uart_puts(")\n");
+  } else if ((bldrc = nv_fw_load_blob(row->booter, &booter)) == 0) {
     struct nv_fw_container bc;
     struct nv_fw_hs bhs;
     if (nv_fw_container_parse(booter.buf, booter.size, &bc) == 0 &&
         nv_fw_hs_parse(&bc, &bhs) == 0) {
-      uart_puts("[NV-GSP] fw BOOTER.BIN bytes=");
+      uart_puts("[NV-GSP] fw ");
+      uart_puts(row->booter);
+      uart_puts(" bytes=");
       print_int((int)booter.size);
       uart_puts(" phys=");
       uart_print_hex(booter.map.phys);
@@ -5762,21 +5798,25 @@ int nv_gsp_firmware_check(struct nv_dev *d) {
       d->booter_bus = nv_fw_blob_bus(&booter);
       d->booter_size = booter.size;
     } else {
-      uart_puts("[NV-GSP] fw BOOTER.BIN parse FAILED\n");
+      uart_puts("[NV-GSP] fw ");
+      uart_puts(row->booter);
+      uart_puts(" parse FAILED\n");
     }
   } else {
-    uart_puts("[NV-GSP] fw BOOTER.BIN load FAILED rc=");
+    uart_puts("[NV-GSP] fw ");
+    uart_puts(row->booter);
+    uart_puts(" load FAILED rc=");
     print_int(bldrc);
     uart_puts("\n");
   }
   uint32_t lsize = 0;
   uint8_t lhash[8] = {0};
-  (void)nv_gsp_load_one(d, NV_FW_LOADER, 0, &lsize, lhash);
+  (void)nv_gsp_load_one(d, row->loader, 0, &lsize, lhash);
   /* The bootloader stays resident: the metadata block points at its data region
    * (0x8000 bytes at file offset 0x6C), so freeing it before the block is built
    * would describe a buffer somebody else now owns. */
   struct nv_fw_blob loader;
-  int ldr_rc = nv_fw_load_blob(NV_FW_LOADER, &loader);
+  int ldr_rc = nv_fw_load_blob(row->loader, &loader);
   /* The bootloader's data region is a BUS address too: the metadata block hands
    * SEC2 `loader_bus + 0x6C` and the booter DMAs 0x8000 bytes out of it, so the
    * value has to be the one nv_dma_bus() issued.  0 when the load failed -- the
@@ -5789,9 +5829,9 @@ int nv_gsp_firmware_check(struct nv_dev *d) {
    * work -- no MMIO -- which is why it runs on every boot and reports numbers a
    * reviewer can check against the file. */
   struct nv_fw_blob rm;
-  int lrc = nv_fw_load_blob(NV_FW_RM, &rm);
+  int lrc = nv_fw_load_blob(row->rm, &rm);
   uart_puts("[NV-GSP] fw ");
-  uart_puts(NV_FW_RM);
+  uart_puts(row->rm);
   if (lrc != 0) {
     uart_puts(" load FAILED rc=");
     print_int(lrc);
@@ -5827,6 +5867,98 @@ int nv_gsp_firmware_check(struct nv_dev *d) {
     uart_puts(" elf FAILED (not a relocatable image)\n");
     nv_fw_release(&rm);
     return rc;
+  }
+  /* The container's own identity, quoted before the row is used to choose
+   * anything from it: the version string and the signature-section table come
+   * out of the staged bytes, so "the right set" is answered by the file, and
+   * the row is then checked against it. */
+  uart_puts("\n[NV-FW] rm version=");
+  for (uint32_t i = 0; i < elf.fwversion.size; i++) {
+    char c = (char)rm.buf[elf.fwversion.off + i];
+    if (c < 0x20 || c > 0x7e) break; /* NUL-padded: stop at the string end */
+    char one[2];
+    one[0] = c;
+    one[1] = 0;
+    uart_puts(one);
+  }
+  uart_puts(" nsig=");
+  print_int((int)elf.nsig);
+  uart_puts(" sigs=");
+  for (uint32_t i = 0; i < elf.nsig && i < NV_FW_SIG_MAX; i++) {
+    if (i) uart_puts(",");
+    uart_puts(elf.sig[i].name);
+  }
+  /* The per-engine RM modules the payload itself names.  They live inside
+   * .fwimage (not as ELF sections), in a manifest near its head, so this is a
+   * bounded byte scan -- the same window nv_fw_elf_has_module uses.  Printed
+   * because the difference between the two staged containers is a module name:
+   * the AD102 build carries kernel_ga10x.elf, the GB202 one kernel_gb20x.elf. */
+  uart_puts("\n[NV-FW] rm kernels=");
+  {
+    const char *pfx = "kernel_";
+    const char *sfx = ".elf";
+    char seen[8][24];
+    uint32_t nseen = 0;
+    const uint8_t *hay = rm.buf + elf.fwimage.off;
+    uint32_t win = (uint32_t)elf.fwimage.size;
+    if (win > 1024u * 1024u) win = 1024u * 1024u;
+    for (uint32_t p = 0; p + 16 <= win && nseen < 8; p++) {
+      if (hay[p] != (uint8_t)'k') continue;
+      uint32_t q = 0;
+      while (pfx[q] && p + q < win && hay[p + q] == (uint8_t)pfx[q]) q++;
+      if (pfx[q]) continue;
+      /* characters of the engine name, then ".elf" */
+      uint32_t n = 0, at = p + q;
+      while (at + n < win && n < 16 && hay[at + n] != '.' &&
+             ((hay[at + n] >= 'a' && hay[at + n] <= 'z') ||
+              (hay[at + n] >= '0' && hay[at + n] <= '9') || hay[at + n] == '_'))
+        n++;
+      if (n == 0 || at + n + 4 > win) continue;
+      uint32_t k = 0;
+      while (sfx[k] && hay[at + n + k] == (uint8_t)sfx[k]) k++;
+      if (sfx[k]) continue;
+      /* one name, whole */
+      uint32_t total = (uint32_t)(q + n + 4);
+      char name[24];
+      if (total >= sizeof name) continue;
+      for (uint32_t i = 0; i < total; i++) name[i] = (char)hay[p + i];
+      name[total] = 0;
+      int dup = 0;
+      for (uint32_t i = 0; i < nseen; i++) {
+        uint32_t j = 0;
+        while (seen[i][j] && seen[i][j] == name[j]) j++;
+        if (!seen[i][j] && !name[j]) { dup = 1; break; }
+      }
+      if (dup) continue;
+      for (uint32_t i = 0; i <= total; i++) seen[nseen][i] = name[i];
+      nseen++;
+      if (nseen > 1) uart_puts(",");
+      uart_puts(name);
+    }
+    if (nseen == 0) uart_puts("none-in-first-1MiB");
+  }
+  /* The row's claim, checked against the container just parsed: the named
+   * signature section, and the per-engine RM module its name implies.  This is
+   * the row in the log, not the file name: two containers can share a file
+   * name (they did) and only these two words say which build is staged. */
+  {
+    int has_sig = nv_fw_elf_has_sig(&elf, row->sig);
+    int has_mod = nv_fw_elf_has_module(rm.buf, rm.size, &elf, row->sig);
+    /* The engine is the section name without its ".fwsignature_" prefix. */
+    const char *eng = row->sig;
+    uint32_t k = 0;
+    while (eng[k]) k++;
+    if (k > 13) eng = eng + 13;
+    uart_puts("\n[NV-FW] check chip=");
+    uart_puts(row->chip);
+    uart_puts(" sig=");
+    uart_puts(row->sig);
+    uart_puts(" present=");
+    print_int(has_sig);
+    uart_puts(" module=kernel_");
+    uart_puts(eng);
+    uart_puts(".elf=");
+    uart_puts(has_mod == 1 ? "present" : (has_mod == 0 ? "absent" : "error"));
   }
   uart_puts(" fwimage off=");
   uart_print_hex(elf.fwimage.off);
@@ -5945,24 +6077,23 @@ int nv_gsp_firmware_check(struct nv_dev *d) {
        * mapping, so the published address is img_bus + sig_off.  Found by name,
        * because picking the wrong section fails authentication with no
        * host-visible reason. */
+      /* The signature section the row names.  Found by exact name, not by an
+       * "ad10x" substring: the 535 container also carries
+       * .fwsignature_cc_gh100/.fwsignature_gh100/.fwsignature_ga10x, and the
+       * 580 GB202 container carries seven engine sections -- a substring match
+       * picked ad10x on a GB202 boot (measured 2026-11-28), which is exactly
+       * the failure this row removes. */
       uint32_t sig_off = 0, sig_size = 0;
-      for (uint32_t i = 0; i < elf.nsig && i < NV_FW_SIG_MAX; i++) {
-        const char *n = elf.sig[i].name;
-        /* "ad10x" substring check without string.h. */
-        for (uint32_t k = 0; n[k]; k++) {
-          if (n[k] == 'a' && n[k + 1] == 'd' && n[k + 2] == '1' &&
-              n[k + 3] == '0' && n[k + 4] == 'x') {
-            sig_off = elf.sig[i].off;
-            sig_size = elf.sig[i].size;
-            break;
-          }
-        }
-        if (sig_off) break;
+      const struct nv_fw_section *rowsec = 0;
+      if (nv_fw_elf_sig_by_name(&elf, row->sig, &rowsec) == 0) {
+        sig_off = rowsec->off;
+        sig_size = rowsec->size;
       }
       m.sysmem_addr_signature = sig_off ? (img_bus + sig_off) : 0;
       m.size_signature = sig_size;
       uart_puts("[NV-GSP] meta sig ");
-      uart_puts(sig_off ? "ad10x at " : "NOT FOUND (authentication will fail) ");
+      uart_puts(row->sig);
+      uart_puts(sig_off ? " at " : " NOT FOUND (authentication will fail) ");
       uart_print_hex(m.sysmem_addr_signature);
       uart_puts("\n");
       m.gsp_fw_rsvd_start = lay.non_wpr_heap_offset;

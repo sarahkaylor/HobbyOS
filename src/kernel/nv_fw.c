@@ -47,11 +47,13 @@
  *  6. unverified: nv_fw_wpr_base()'s alignment and top-down placement rule.
  *     From the doc, not from a register dump.  Also unverified for hardware:
  *     the WPR2 register set itself (docs/nv-gsp-firmware.md §5 item 1).
- *  7. unverified: which signature section a chipset selects.  Only
- *     AD102 (0x192) -> .fwsignature_ad10x and GA102 (0x172) ->
- *     .fwsignature_ga10x are in the table, both from directory/engine names
- *     rather than from a boot.  The image also carries .fwsignature_gh100 and
- *     .fwsignature_cc_gh100; what selects those is not established here.
+ *  7. unverified: which signature section a chipset selects.  The role table
+ *     below answers it per chipset (0x192 AD102 -> .fwsignature_ad10x, 0x1B2
+ *     GB202 -> .fwsignature_gb20x, 0x172 GA102 -> .fwsignature_ga10x); the
+ *     engine names come from the containers' own section tables, and the
+ *     loader prints what it found instead of trusting the row alone.  The
+ *     image also carries .fwsignature_gh100 and .fwsignature_cc_gh100; what
+ *     selects those is still not established here.
  *  8. Not a layout question but a cost one: hashing the 38 MB RM image with
  *     this byte-oriented SHA-256 under TCG takes seconds.  Verify it once at
  *     load, not per boot stage.
@@ -380,6 +382,140 @@ int nv_fw_elf_sig_for_chipset(const struct nv_fw_elf *e, uint32_t chipset,
   default: return -ENOTSUP;
   }
   return nv_fw_elf_sig_lookup(e, engine, out);
+}
+
+/* ---- 3b. the firmware role table ------------------------------------- *
+ *
+ * One row per chipset, and the row -- not the file name -- is what the launch
+ * paths read.  Two properties are deliberate:
+ *
+ *   - the names are 8.3, because the image is FAT16 and the kernel's path
+ *     resolver does not read long-name entries;
+ *   - the names are per chipset, so both sets are staged side by side and the
+ *     same image boots either card.  A single set of names (what this code
+ *     did before) makes the 5090 load the 4090's container silently.
+ *
+ * The chipsets are the ones this lane has measured: 0x192 (AD102, the 4090)
+ * and 0x1B2 (GB202, the 5090), both decoded from PMC_BOOT_0.  Anything else
+ * gets no row and a refusal at the call site.
+ */
+static const struct nv_fw_row nv_fw_rows[] = {
+    /* AD102: booter_load + bootloader + RM.  linux-firmware ships no fmc for
+     * this chipset -- Ada's boot chain has no FSP stage -- so the fmc role is
+     * empty rather than pointed at something that does not exist. */
+    {0x192, "AD102", NV_FW_NAME_AD102_LOADER, NV_FW_NAME_AD102_BOOTER, "",
+     NV_FW_NAME_AD102_RM, NV_FW_NAME_AD102_SIG},
+    /* GB202: bootloader + FMC + RM and NO booter_load (verified: no
+     * gb202/gsp/booter_load-*.bin exists in any tag this lane has).  The FSP
+     * authenticates the FMC; the booter role is empty on purpose. */
+    {0x1B2, "GB202", NV_FW_NAME_GB202_LOADER, "", NV_FW_NAME_GB202_FMC,
+     NV_FW_NAME_GB202_RM, NV_FW_NAME_GB202_SIG},
+};
+
+const struct nv_fw_row *nv_fw_row_for_chipset(uint32_t chipset) {
+  for (unsigned i = 0; i < sizeof nv_fw_rows / sizeof nv_fw_rows[0]; i++)
+    if (nv_fw_rows[i].chipset == chipset) return &nv_fw_rows[i];
+  return 0;
+}
+
+/* 8.3 legality: stem 1..8 chars, '.', extension 1..3 chars, all upper-case
+ * A-Z or 0-9.  The signature-section name is not a FAT name and is checked
+ * only for the .fwsignature_ prefix. */
+static int fw_name_83_ok(const char *n) {
+  if (!n) return 1; /* an absent role has no name to check */
+  uint32_t stem = 0, ext = 0;
+  while (n[stem]) {
+    char c = n[stem];
+    if (c == '.') break;
+    if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) return 0;
+    stem++;
+    if (stem > 8) return 0;
+  }
+  if (n[stem] != '.' || stem == 0) return 0;
+  for (const char *p = n + stem + 1; *p; p++) {
+    if (!((*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9'))) return 0;
+    ext++;
+    if (ext > 3) return 0;
+  }
+  return ext >= 1;
+}
+
+int nv_fw_row_names_83(const struct nv_fw_row *r) {
+  if (!r) return 0;
+  if (!fw_name_83_ok(r->loader[0] ? r->loader : 0) ||
+      !fw_name_83_ok(r->booter[0] ? r->booter : 0) ||
+      !fw_name_83_ok(r->fmc[0] ? r->fmc : 0) ||
+      !fw_name_83_ok(r->rm[0] ? r->rm : 0))
+    return 0;
+  return r->sig[0] && fw_startswith(r->sig, ".fwsignature_");
+}
+
+int nv_fw_elf_sig_by_name(const struct nv_fw_elf *e, const char *section,
+                          const struct nv_fw_section **out) {
+  if (!e || !section || !out) return -EINVAL;
+  for (uint32_t i = 0; i < e->nsig && i < NV_FW_SIG_MAX; i++) {
+    if (fw_streq(e->sig[i].name, section)) {
+      *out = &e->sig[i];
+      return 0;
+    }
+  }
+  return -ENOENT;
+}
+
+int nv_fw_elf_has_sig(const struct nv_fw_elf *e, const char *sig_section) {
+  const struct nv_fw_section *s = 0;
+  int rc = nv_fw_elf_sig_by_name(e, sig_section, &s);
+  return rc == 0 ? 1 : (rc == -ENOENT ? 0 : rc);
+}
+
+/* "kernel_<engine>.elf" inside .fwimage.  The engine is the signature
+ * section's suffix, because that is the name the container's own table
+ * pairs with it: .fwsignature_gb20x <-> kernel_gb20x.elf.  The modules are
+ * not ELF sections of the container (they live inside .fwimage as named
+ * sub-images), so this is a bounded byte search over the payload, not a
+ * section lookup -- and the answer is still the staged bytes'.
+ *
+ * Bounded to the first MiB on purpose: the module table sits at the head of
+ * .fwimage (measured: .fwimage offset 15952/447152 in
+ * gsp_ga10x-580.178.04.bin for kernel_gb20x.elf, and 11400/221296 in
+ * gsp-535.113.01.bin for kernel_ga10x.elf), and a byte loop over the whole
+ * 75 MB payload under TCG costs minutes -- the same cost the SHA comment in
+ * nv_gsp.c already refuses to pay per boot. */
+#define NV_FW_MODULE_SCAN_BYTES (1024u * 1024u)
+
+int nv_fw_elf_has_module(const uint8_t *buf, uint32_t len,
+                         const struct nv_fw_elf *e, const char *sig_section) {
+  if (!buf || !e || !sig_section) return -EINVAL;
+  const char *pfx = ".fwsignature_";
+  uint32_t i = 0;
+  while (pfx[i]) i++;
+  uint32_t elen = 0;
+  while (sig_section[i + elen]) elen++;
+  if (elen == 0) return -EINVAL;
+
+  char needle[NV_FW_SECTION_NAME_MAX];
+  const char *k = "kernel_";
+  uint32_t n = 0;
+  while (*k && n + 1 < NV_FW_SECTION_NAME_MAX) needle[n++] = *k++;
+  for (uint32_t j = 0; j < elen && n + 1 < NV_FW_SECTION_NAME_MAX; j++)
+    needle[n++] = sig_section[i + j];
+  const char *suffix = ".elf";
+  while (*suffix && n + 1 < NV_FW_SECTION_NAME_MAX) needle[n++] = *suffix++;
+  needle[n] = 0;
+
+  uint64_t off = e->fwimage.off;
+  uint64_t size = e->fwimage.size;
+  if (off > len || size > len - off) return -EINVAL;
+  uint32_t win = (uint32_t)size;
+  if (win > NV_FW_MODULE_SCAN_BYTES) win = NV_FW_MODULE_SCAN_BYTES;
+  const uint8_t *hay = buf + off;
+  for (uint32_t p = 0; p + n <= win; p++) {
+    if (hay[p] != (uint8_t)needle[0]) continue;
+    uint32_t q = 1;
+    while (q < n && hay[p + q] == (uint8_t)needle[q]) q++;
+    if (q == n) return 1;
+  }
+  return 0;
 }
 
 /* ---- 4. WPR metadata -------------------------------------------------- */
@@ -817,7 +953,14 @@ int nv_fw_load_blob(const char *name, struct nv_fw_blob *out) {
     return -ENOENT;
   if (e.attr & 0x10) return -EISDIR;
   if (e.file_size == 0) return -EINVAL;
-  if (e.file_size > 0x4000000u) return -EINVAL; /* 64 MiB: not a firmware blob */
+  /* The size cap is a "this is not a firmware blob" guard, not a bound on the
+   * RM image: 64 MiB was enough while the staged container was the 535 GA10x
+   * build (38,061,600 B), and it refused the 580.178.04 GB202 container
+   * (75,028,464 B) with -EINVAL on the first GB202 boot that asked for it
+   * (measured 2026-11-29, evidence/nv/fwroles-fwroles5090.log.miss:
+   * `[NV-GSP] fw GB2RM.BIN load FAILED rc=-22`).  128 MiB is the measured
+   * largest set plus room, and still refuses a disk image or archive. */
+  if (e.file_size > 0x8000000u) return -EINVAL; /* 128 MiB: not a firmware blob */
 
   uint32_t pages = (e.file_size + FRAME_SIZE - 1) / FRAME_SIZE;
   /* One nv_dma mapping for the whole file: the frames the CPU reads through

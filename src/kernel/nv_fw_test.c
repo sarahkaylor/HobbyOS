@@ -418,6 +418,101 @@ static void test_nv_fw_elf_sections(void) {
   EXPECT_EQ(nv_fw_elf_sig_lookup(&e, "ga10x", &p), -ENOENT);
 }
 
+/* The role table is the selection: a card's chipset names its own set, and
+ * the set's names are 8.3 (the image's resolver cannot see a long name). */
+static void test_nv_fw_rows(void) {
+  uart_puts("  Running test_nv_fw_rows...\n");
+  tests_run++;
+
+  const struct nv_fw_row *ada = nv_fw_row_for_chipset(0x192);
+  ASSERT(ada != 0);
+  EXPECT_EQ((int)ada->chipset, 0x192);
+  ASSERT(ada->chip[0] == 'A');
+  ASSERT(ada->loader[0] && ada->booter[0] && ada->rm[0]);
+  /* Ada's chain has no FSP stage, so there is no FMC role -- and the row says
+   * so instead of pointing at a file that does not exist. */
+  EXPECT_EQ((int)(ada->fmc[0] != 0), 0);
+
+  const struct nv_fw_row *gb = nv_fw_row_for_chipset(0x1B2);
+  ASSERT(gb != 0);
+  EXPECT_EQ((int)gb->chipset, 0x1B2);
+  ASSERT(gb->chip[0] == 'G');
+  ASSERT(gb->loader[0] && gb->fmc[0] && gb->rm[0]);
+  /* There is no booter_load for GB202 in any tag this lane has. */
+  EXPECT_EQ((int)(gb->booter[0] != 0), 0);
+
+  /* The two sets are different files, or one card boots the other's image.
+   * Compared name by name: both RM names start with 'G' (GSPRM / GB2RM), so a
+   * first-character check would pass on the bug it is meant to catch. */
+  {
+    const char *a = ada->rm, *b = gb->rm;
+    uint32_t i = 0;
+    while (a[i] && a[i] == b[i]) i++;
+    EXPECT_EQ(a[i] == b[i], 0); /* differ before either ends */
+  }
+  {
+    const char *a = ada->loader, *b = gb->loader;
+    uint32_t i = 0;
+    while (a[i] && a[i] == b[i]) i++;
+    EXPECT_EQ(a[i] == b[i], 0);
+  }
+
+  /* Both rows are legal 8.3 names, and so is the signature section. */
+  EXPECT_EQ(nv_fw_row_names_83(ada), 1);
+  EXPECT_EQ(nv_fw_row_names_83(gb), 1);
+  EXPECT_EQ(nv_fw_row_names_83(0), 0);
+
+  /* An unmeasured chipset gets no row; it does not get a neighbour's. */
+  EXPECT_EQ((int)(nv_fw_row_for_chipset(0x172) != 0), 0); /* GA102: no set */
+  EXPECT_EQ((int)(nv_fw_row_for_chipset(0) != 0), 0);
+
+  /* The macro spellings the staging script reads out of the header are the
+   * strings the kernel compares against, and they are 8.3. */
+  EXPECT_EQ(NV_FW_NAME_AD102_RM[0], 'G');
+  EXPECT_EQ(NV_FW_NAME_GB202_RM[0], 'G');
+  EXPECT_EQ(NV_FW_NAME_GB202_SIG[0], '.');
+}
+
+/* The row's signature section, by exact name -- and the engine module its name
+ * implies, found in .fwimage.  Both come from the staged container. */
+static void test_nv_fw_elf_row_checks(void) {
+  uart_puts("  Running test_nv_fw_elf_row_checks...\n");
+  tests_run++;
+  static uint8_t buf[0x200];
+  uint32_t len = build_elf(buf);
+  struct nv_fw_elf e;
+  ASSERT(nv_fw_elf_sections(buf, len, &e) == 0);
+
+  /* The 580.178.04 GB202 container has ten signature sections; a cap below
+   * that silently truncates what the parser reports (measured: nsig=8 on a
+   * 10-section file).  This is the guard for that regression. */
+  EXPECT_EQ(NV_FW_SIG_MAX >= 10, 1);
+
+  const struct nv_fw_section *p = 0;
+  ASSERT(nv_fw_elf_sig_by_name(&e, ".fwsignature_ad10x", &p) == 0);
+  ASSERT(p == &e.sig[0]);
+  EXPECT_EQ(nv_fw_elf_sig_by_name(&e, ".fwsignature_gb20x", &p), -ENOENT);
+  EXPECT_EQ(nv_fw_elf_sig_by_name(&e, ".fwsignature", &p), -ENOENT);
+  EXPECT_EQ(nv_fw_elf_sig_by_name(0, ".fwsignature_ad10x", &p), -EINVAL);
+
+  EXPECT_EQ(nv_fw_elf_has_sig(&e, ".fwsignature_ad10x"), 1);
+  EXPECT_EQ(nv_fw_elf_has_sig(&e, ".fwsignature_gb20x"), 0);
+  EXPECT_EQ(nv_fw_elf_has_sig(0, ".fwsignature_ad10x"), -EINVAL);
+
+  /* .fwimage is 16 bytes of 0xC3 in this fixture: no module name at all. */
+  EXPECT_EQ(nv_fw_elf_has_module(buf, len, &e, ".fwsignature_ad10x"), 0);
+
+  /* "kernel_ad10x.elf" is exactly 16 bytes, so it fills the fixture's
+   * .fwimage -- which is how the real containers name their per-engine RM
+   * module inside the payload. */
+  const char *mod = "kernel_ad10x.elf";
+  for (uint32_t i = 0; i < 16; i++) buf[ELF_FWIMAGE_OFF + i] = (uint8_t)mod[i];
+  EXPECT_EQ(nv_fw_elf_has_module(buf, len, &e, ".fwsignature_ad10x"), 1);
+  /* The other card's engine is not present, and the answer is the bytes'. */
+  EXPECT_EQ(nv_fw_elf_has_module(buf, len, &e, ".fwsignature_gb20x"), 0);
+  EXPECT_EQ(nv_fw_elf_has_module(0, len, &e, ".fwsignature_ad10x"), -EINVAL);
+}
+
 static void test_nv_fw_elf_reject(void) {
   uart_puts("  Running test_nv_fw_elf_reject...\n");
   tests_run++;
@@ -869,6 +964,8 @@ void nv_fw_test_suite(void) {
   test_nv_fw_hs_reject_size_mismatch();
   test_nv_fw_hs_reject_bad_offsets();
   test_nv_fw_elf_sections();
+  test_nv_fw_rows();
+  test_nv_fw_elf_row_checks();
   test_nv_fw_elf_reject();
   test_nv_fw_wpr_meta_roundtrip();
   test_nv_fw_wpr_meta_errors();

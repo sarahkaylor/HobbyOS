@@ -29,10 +29,14 @@ tools/nv/sec2-boot-lane.sh <count> <tag>
 | `<count>` | boots to run. **`0` is the dry run**: preflight, staging, and read-back verification, with no r1 call at all. |
 | `<tag>` | names the serial logs `evidence/nv/<tag>{a,b,…}.log`. |
 
-The four firmware roles are staged from the tree: `BOOTER.BIN` (the named
-container), `LOADER.BIN`, `GSPRM.BIN`, `UNLOAD.BIN`. A missing optional file
-prints `WARNING: <role> not staged: no file at '<path>'` instead of silently
-leaving the previous boot's file in the image.
+The firmware roles are staged from the tree by `tools/nv/nvfw-stage.sh`, which
+reads the names out of `src/include/nv_fw.h` and stages **both** chipsets' sets
+so one image boots either card (docs/nv-fw-roles.md): the AD102 set is
+`BOOTER.BIN` (the named container), `LOADER.BIN`, `GSPRM.BIN`; the GB202 set is
+`GB2LOAD.BIN`, `GB2FMC.BIN`, `GB2RM.BIN`.  `UNLOAD.BIN` is no longer staged by
+this lane (nothing loads it).  A missing source file is a refusal, not a
+warning: a boot with half a set is what the staging step exists to prevent.
+`booter_unload` is not a role in the chipset table.
 
 ## 2. What it prints, and what each row means
 

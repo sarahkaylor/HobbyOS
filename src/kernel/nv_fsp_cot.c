@@ -807,6 +807,17 @@ int nv_fsp_cot_probe(struct nv_dev *d) {
   if (!base) return -ENODEV;
   if (!cot_cfg(&bad_hash_mode)) return -ENOENT;
 
+  /* The FMC comes from the chipset's row, like every other role: the COT rung
+   * used to open FMC.BIN on any card, and with both sets staged that name is
+   * the other card's file. */
+  const struct nv_fw_row *row = nv_fw_row_for_chipset(d->chipset);
+  if (!row || !row->fmc[0]) {
+    p("no FMC role for chipset ");
+    uart_print_hex(d->chipset);
+    p(" -- no COT sent\nverdict=no-fmc-role\n");
+    return 0;
+  }
+
   /* /RM.CFG turns this boot into the GSP-RM rung: the same COT transport, one
    * message, with the boot params page populated (WPR meta + GSP-RM image +
    * libos/RMARGS + the publish block's address).  One boot, one COT. */
@@ -825,8 +836,11 @@ int nv_fsp_cot_probe(struct nv_dev *d) {
   sec.image = sec.hash = sec.sig = sec.key = 0;
   sec.image_len = sec.hash_len = sec.sig_len = sec.key_len = 0;
 
-  p("start gsp=cot nvdm=0x14 file=/NVIDIA/GSP/FMC.BIN"
-    " (linux-firmware gb202/gsp/fmc-570.144.bin)\n");
+  p("start gsp=cot nvdm=0x14 file=/NVIDIA/GSP/");
+  uart_puts(row->fmc);
+  p(" (row chip=");
+  uart_puts(row->chip);
+  p(", nv_fw_row_for_chipset)\n");
 
   /* ---- A. the state this boot starts from ------------------------------ */
   pkv("pre therm-boot-complete", nv_rd32(d, 0x00AD00BCu));
@@ -838,9 +852,11 @@ int nv_fsp_cot_probe(struct nv_dev *d) {
   (void)cot_gsp_shape(d, "pre");
 
   /* ---- B. the FMC file -------------------------------------------------- */
-  got = nv_fw_load_blob("FMC.BIN", &fmc);
+  got = nv_fw_load_blob(row->fmc, &fmc);
   if (got != 0) {
-    p("load FMC.BIN rc=");
+    p("load ");
+    uart_puts(row->fmc);
+    p(" rc=");
     print_int(got);
     p(" -- no COT sent\n");
     p("verdict=no-cot-file\n");
@@ -1907,6 +1923,17 @@ int nv_fsp_rm_boot(struct nv_dev *d) {
   if (!d) return -EINVAL;
   if (!base) return -ENODEV;
   if (!rm_cfg(&mode)) return -ENOENT;
+  /* The chipset's own set, from the same row nv_gsp.c's stage 2 uses.  This
+   * path used to open GSPRM.BIN/GSPRM.SIG/FMC.BIN regardless of the card: with
+   * both sets staged, "GSPRM.BIN" is the 4090's container, so a 5090 boot would
+   * hand the ACR the wrong RM image and the log would say nothing about it. */
+  const struct nv_fw_row *row = nv_fw_row_for_chipset(d->chipset);
+  if (!row) {
+    p("no firmware row for chipset ");
+    uart_print_hex(d->chipset);
+    p(" -- no COT sent\nverdict=no-fw-row\n");
+    return 0;
+  }
   if (mode == 12 || mode == 55) {
     bl_name = "BLB.BIN";
     bl_want = RM_BLB_BYTES;
@@ -1940,9 +1967,19 @@ int nv_fsp_rm_boot(struct nv_dev *d) {
 
   rm_p("start gsp=rm mode=");
   print_int(mode);
-  p(" files=/NVIDIA/GSP/{FMC.BIN,BOOTIMG.BIN,GSPRM.BIN,GSPRM.SIG}"
-    " (mode 63/64/66: FMC615.BIN,BOOT615.BIN; mode 65/67: FMCV.BIN,"
-    "BOOTIMG.BIN)\n");
+  p(" files=/NVIDIA/GSP/{");
+  uart_puts(row->fmc[0] ? row->fmc : "-");
+  p(",");
+  uart_puts(bl_name);
+  p(",");
+  uart_puts(row->rm);
+  p(",");
+  uart_puts(row->sig);
+  p("} (chip=");
+  uart_puts(row->chip);
+  p(" from nv_fw_row_for_chipset; mode 63/64/66 overrides the FMC with"
+    " FMC615.BIN and the boot image with BOOT615.BIN; modes 13/65/67 override"
+    " the FMC with FMCV.BIN)\n");
   pkv("pre therm-boot-complete", nv_rd32(d, 0x00AD00BCu));
   pkv(" fsp-ucode-ver", nv_rd32(d, base + 0x334u));
   pe();
@@ -1971,10 +2008,19 @@ int nv_fsp_rm_boot(struct nv_dev *d) {
    * for the blob that actually exists.  Firmware images are *.BIN and stay
    * out of git; the fw/ staging dir and the recipe are what is preserved. */
   {
+    /* The row's FMC for every mode except the three that name a specific
+     * experiment container.  A chipset whose row has no FMC role (AD102) is a
+     * refusal, not a fallback: opening another card's file is the bug this row
+     * removes. */
     const char *fmc_name = (mode == 13) ? "FMCV.BIN"
                          : (mode == 63 || mode == 64 || mode == 66) ? "FMC615.BIN"
                          : (mode == 65 || mode == 67) ? "FMCV.BIN"
-                                                       : "FMC.BIN";
+                                                       : (row->fmc[0] ? row->fmc : 0);
+    if (!fmc_name) {
+      p(" no FMC role in this chipset's row -- no COT sent\n"
+        "verdict=no-fmc-role\n");
+      return 0;
+    }
     if (nv_fw_load_blob(fmc_name, &fmc) != 0) {
       p("load ");
       uart_puts(fmc_name);
@@ -2003,8 +2049,10 @@ int nv_fsp_rm_boot(struct nv_dev *d) {
 
   /* ---- 2. the three GSP-RM-side artifacts ------------------------------- */
   if (mode != 3 && mode != 6) {
-    if (nv_fw_load_blob("GSPRM.BIN", &gsprm) != 0) {
-      p("load GSPRM.BIN failed (the 63.5 MB .fwimage) -- no COT sent\n"
+    if (nv_fw_load_blob(row->rm, &gsprm) != 0) {
+      p("load ");
+      uart_puts(row->rm);
+      p(" failed (the RM ELF container) -- no COT sent\n"
         "verdict=no-gsprm-file\n");
       nv_fw_release(&fmc);
       return 0;
@@ -2012,13 +2060,38 @@ int nv_fsp_rm_boot(struct nv_dev *d) {
     pki("gsprm bytes", (int)gsprm.size);
     pkv(" bus", nv_fw_blob_bus(&gsprm));
     pe();
-    if (nv_fw_load_blob("GSPRM.SIG", &sig) != 0) {
-      p("load GSPRM.SIG failed (.fwsignature_gb20x) -- no COT sent\n"
-        "verdict=no-gsprm-sig-file\n");
+    /* The signature is the row's section INSIDE the container that was just
+     * loaded, not a second staged file: a copy of that section can drift from
+     * the image it authenticates, and the container is the thing the ACR is
+     * handed.  It is copied into its own frame so the release path below is
+     * unchanged. */
+    struct nv_fw_elf relf;
+    const struct nv_fw_section *rsig = 0;
+    if (nv_fw_elf_sections(gsprm.buf, gsprm.size, &relf) != 0 ||
+        nv_fw_elf_sig_by_name(&relf, row->sig, &rsig) != 0 || !rsig) {
+      p("the RM container has no ");
+      uart_puts(row->sig);
+      p(" section -- no COT sent\nverdict=no-gsprm-sig-section\n");
       nv_fw_release(&gsprm);
       nv_fw_release(&fmc);
       return 0;
     }
+    p(" sig section=");
+    uart_puts(rsig->name);
+    pkv(" off", rsig->off);
+    pkv(" size", rsig->size);
+    pe();
+    if (nv_dma_alloc(NV_DMA_PAGE, &sig.map) != 0) {
+      p("dma sig: no run -- no COT sent\nverdict=no-cot-nomem\n");
+      nv_fw_release(&gsprm);
+      nv_fw_release(&fmc);
+      return 0;
+    }
+    sig.buf = (uint8_t *)phys_to_virt(sig.map.phys);
+    sig.size = rsig->size;
+    sig.pages = sig.map.pages;
+    for (uint32_t k = 0; k < rsig->size; k++)
+      sig.buf[k] = gsprm.buf[rsig->off + k];
     pki("sig bytes", (int)sig.size);
     pe();
   }

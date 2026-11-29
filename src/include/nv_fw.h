@@ -140,7 +140,12 @@ int nv_fw_hs_parse(const struct nv_fw_container *c, struct nv_fw_hs *out);
 /* ---- 3. the RISC-V ET_REL RM image ------------------------------------ */
 
 #define NV_FW_SECTION_NAME_MAX 32
-#define NV_FW_SIG_MAX 8
+/* Ten, not eight: the 580.178.04 GB202 container carries ten .fwsignature_*
+ * sections (gb20y, cc_gb20x, gb20x, cc_gb10x, gb10y, gb10x, cc_gh100, gh100,
+ * ad10x, ga10x), and an 8-entry cap silently truncated the last two from the
+ * parsed list -- so a boot log's "sigs=" row under-reported the container it
+ * had just read (measured 2026-11-29: `nsig=8` on a 10-section file). */
+#define NV_FW_SIG_MAX 12
 
 struct nv_fw_section {
   char name[NV_FW_SECTION_NAME_MAX]; /* NUL-terminated, truncated if longer */
@@ -185,6 +190,70 @@ int nv_fw_elf_sig_lookup(const struct nv_fw_elf *e, const char *engine,
  * section is a silent authentication failure on the real hardware. */
 int nv_fw_elf_sig_for_chipset(const struct nv_fw_elf *e, uint32_t chipset,
                               const struct nv_fw_section **out);
+
+/* The section with this exact name among the .fwsignature_* sections,
+ * ".fwsignature_" prefix included.  This is what a role row names, so the
+ * selection is a name the table states rather than a substring the caller
+ * looks for. */
+int nv_fw_elf_sig_by_name(const struct nv_fw_elf *e, const char *section,
+                          const struct nv_fw_section **out);
+
+/* ---- 3b. the firmware role table, keyed by chipset -------------------- */
+
+/* The 8.3 names the two staged sets use.  One set per chipset, so the same
+ * image boots either card: the FAT16 resolver does not read long-name entries,
+ * and the loader picks a set by the chipset in PMC_BOOT_0, never by a file
+ * name.  The names are macros (not literals at the call sites) so
+ * tools/nv/nvfw-stage.sh can read them out of this header and stage exactly
+ * what the kernel will open.  Constraint: stem 1..8 and extension 1..3,
+ * upper-case A-Z/0-9 -- the unit tier asserts it (nv_fw_row_names_83). */
+#define NV_FW_NAME_AD102_LOADER "LOADER.BIN"  /* bootloader-535.113.01.bin */
+#define NV_FW_NAME_AD102_BOOTER "BOOTER.BIN"  /* booter_load-535.113.01.bin */
+#define NV_FW_NAME_AD102_RM     "GSPRM.BIN"   /* gsp-535.113.01.bin */
+#define NV_FW_NAME_AD102_SIG    ".fwsignature_ad10x"
+#define NV_FW_NAME_GB202_LOADER "GB2LOAD.BIN" /* bootloader-570.144.bin */
+#define NV_FW_NAME_GB202_FMC    "GB2FMC.BIN"  /* fmc-570.144.bin */
+#define NV_FW_NAME_GB202_RM     "GB2RM.BIN"   /* gsp_ga10x-580.178.04.bin */
+#define NV_FW_NAME_GB202_SIG    ".fwsignature_gb20x"
+
+/* One chipset's complete set: every file the launch paths load, by role.  An
+ * empty name means this chipset's path has no such role (AD102 has a
+ * booter_load and no FMC container; GB202 is the reverse -- the FSP loads the
+ * FMC, and there is no GB202 booter_load in linux-firmware).
+ *
+ * Fixed char arrays, not const char*: a static table of pointers is a link
+ * address hazard on the ARM image (every word needs an R_AARCH64_RELATIVE at
+ * boot, and tools/kernel_reloc_audit.py refuses a folded table that is not in
+ * its audited inventory -- this table was the `NEW nv_fw_rows 10 word(s)` row
+ * on 2026-11-29).  Arrays keep the table relocation-free and still const. */
+#define NV_FW_NAME_MAX 13 /* 8.3: 8 + '.' + 3 + NUL */
+
+struct nv_fw_row {
+  uint32_t chipset;   /* PMC_BOOT_0 chipset field */
+  char chip[8];       /* the row's own label, printed in the log */
+  char loader[NV_FW_NAME_MAX]; /* bootloader: the GSP's second-stage loader */
+  char booter[NV_FW_NAME_MAX]; /* booter_load, SEC2's job on AD102; "" = none */
+  char fmc[NV_FW_NAME_MAX];    /* FMC container for the FSP/COT path; "" = none */
+  char rm[NV_FW_NAME_MAX];     /* the GSP-RM ELF container */
+  char sig[NV_FW_SECTION_NAME_MAX]; /* .fwsignature_<engine> inside `rm` */
+};
+
+/* 0 when this chipset has no staged set.  A caller prints the refusal and
+ * stops: falling back to another chipset's row is the bug this table exists
+ * to make impossible (docs/nv-gsp-firmware.md §5). */
+const struct nv_fw_row *nv_fw_row_for_chipset(uint32_t chipset);
+
+/* 1 when every non-null name in the row is 8.3-legal, 0 otherwise. */
+int nv_fw_row_names_83(const struct nv_fw_row *r);
+
+/* The container's own answer to "is this the right set": does the ELF carry
+ * the row's signature section, and does .fwimage embed the per-engine RM
+ * module named after it ("kernel_<engine>.elf")?  1 present, 0 absent,
+ * -EINVAL on bad arguments.  Both read the staged bytes, never the file
+ * name. */
+int nv_fw_elf_has_sig(const struct nv_fw_elf *e, const char *sig_section);
+int nv_fw_elf_has_module(const uint8_t *buf, uint32_t len,
+                         const struct nv_fw_elf *e, const char *sig_section);
 
 /* ---- 4. the WPR metadata block ---------------------------------------- */
 

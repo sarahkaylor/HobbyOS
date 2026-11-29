@@ -100,7 +100,13 @@ if [ -z "$EXPECT" ] && [ "$COUNT" -gt 0 ]; then
   say "WARNING: no NV_EXPECT_BOOTER_SHA256: this boot asserts what it staged, but nothing pinned it to a candidate"
 fi
 
-# ---- 2. stage, then prove the image holds those bytes ---------------------
+# ---- 2. stage BOTH chipset sets, then prove the image holds those bytes ---
+# One staging path for both cards: tools/nv/nvfw-stage.sh reads the role names
+# out of src/include/nv_fw.h (the kernel's chipset table) and stages the AD102
+# and GB202 sets side by side.  This lane boots the 4090 in VM 300, but the
+# image it uploads is the same image the 5090 lane boots in VM 313 -- staging
+# only the AD102 set here is how the 5090 would end up running the 4090's
+# container under the same 8.3 name.
 if [ ! -f disk.img ]; then
   if [ "$COUNT" -gt 0 ]; then
     say "FATAL: no disk.img: build it first (make ARCH=intel MODE=test LO_ON_DISK= TOOLS_SKIP=1 -j8 disk.img)"
@@ -111,19 +117,8 @@ if [ ! -f disk.img ]; then
   exit 0
 fi
 
-mmd -i disk.img ::/NVIDIA 2>/dev/null || true
-mmd -i disk.img ::/NVIDIA/GSP 2>/dev/null || true
-stage() { # <path> <8.3 name> <what was looked for>
-  [ -f "$1" ] || { say "WARNING: $2 not staged: no file at '${1:-${3:-<none>}}'"; return 0; }
-  mcopy -o -i disk.img "$1" "::/NVIDIA/GSP/$2" || { say "FATAL: mcopy $1 -> $2 failed"; exit 1; }
-}
-stage "$BOOTER" BOOTER.BIN "NV_BOOTER_FILE"
-stage "$(ls third_party/nvfw/ad102/gsp/bootloader-*.bin 2>/dev/null | head -1)" LOADER.BIN \
-      "third_party/nvfw/ad102/gsp/bootloader-*.bin"
-stage "$(ls third_party/nvfw/ga102/gsp/gsp-*.bin 2>/dev/null | head -1)" GSPRM.BIN \
-      "third_party/nvfw/ga102/gsp/gsp-*.bin"
-stage "$(ls third_party/nvfw/ad102/gsp/booter_unload-*.bin 2>/dev/null | head -1)" UNLOAD.BIN \
-      "third_party/nvfw/ad102/gsp/booter_unload-*.bin"
+"$HERE/tools/nv/nvfw-stage.sh" disk.img --ad102-booter "$BOOTER" || {
+  say "FATAL: nvfw-stage.sh failed; not booting half a set"; exit 1; }
 say "firmware staged: $(mdir -i disk.img ::/NVIDIA/GSP/ 2>/dev/null | grep -c BIN) file(s)"
 
 mdir -i disk.img ::/NVIDIA/GSP/ 2>/dev/null | grep -q BOOTER || {
