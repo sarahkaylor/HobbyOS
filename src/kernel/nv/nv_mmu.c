@@ -534,4 +534,58 @@ int nv_mmu_unmap_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size) {
   return 0;
 }
 
+int nv_mmu_lookup_pte(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t *pte_out,
+                      uint64_t *phys_out, uint32_t *page_size_out,
+                      int *is_sysmem_out) {
+  if (!vmm || !vmm->used)
+    return -EINVAL;
+
+  uint64_t pd0_phys = 0;
+  int pd0_sm = 0;
+  if (mmu_walk_to_pd0(vmm, gpu_va, 0, &pd0_phys, &pd0_sm) != 0)
+    return -ENOENT;
+
+  uint32_t i0 = (uint32_t)((gpu_va >> 21) & 0xFFu);
+  uint32_t pd0_off = i0 * 16u;
+  uint64_t w0 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm, pd0_off + 0u);
+  uint64_t w1 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm, pd0_off + 8u);
+
+  uint64_t pte = 0;
+  uint64_t pg_sz = 0;
+  if (w0 & NV_MMU_PTE_VALID) {
+    pte = w0;
+    pg_sz = NV_PAGE_2M;
+  } else {
+    if (!(w1 & NV_MMU_PTE_VALID) && (w1 & (3ULL << 1))) {
+      uint64_t spt_phys = pde_to_phys(w1);
+      int spt_sm = pde_is_sysmem(w1);
+      uint32_t spti = (uint32_t)((gpu_va >> 12) & 0x1FFu);
+      uint64_t sp = vmm->ops.read64(vmm->ops_ctx, spt_phys, spt_sm, spti * 8u);
+      if (sp & NV_MMU_PTE_VALID) {
+        pte = sp;
+        pg_sz = NV_PAGE_4K;
+      }
+    }
+    if (!pte && !(w0 & NV_MMU_PTE_VALID) && (w0 & (3ULL << 1))) {
+      uint64_t lpt_phys = pde_to_phys(w0);
+      int lpt_sm = pde_is_sysmem(w0);
+      uint32_t lpti = (uint32_t)((gpu_va >> 16) & 0x1Fu);
+      uint64_t lp = vmm->ops.read64(vmm->ops_ctx, lpt_phys, lpt_sm, lpti * 8u);
+      if (lp & NV_MMU_PTE_VALID) {
+        pte = lp;
+        pg_sz = NV_PAGE_64K;
+      }
+    }
+  }
+  if (!pte)
+    return -ENOENT;
+
+  uint64_t base_pa = (pte & 0x00FFFFFFFFFFFF00ULL) << 4;
+  if (pte_out) *pte_out = pte;
+  if (phys_out) *phys_out = (base_pa & ~(pg_sz - 1ULL)) | (gpu_va & (pg_sz - 1ULL));
+  if (page_size_out) *page_size_out = (uint32_t)pg_sz;
+  if (is_sysmem_out) *is_sysmem_out = (((pte >> 1) & 3ULL) != 0ULL) ? 1 : 0;
+  return 0;
+}
+
 #endif /* __x86_64__ || NV_HOST_TEST */

@@ -1592,6 +1592,13 @@ out_vmm:
 }
 
 void nv_chan_dump_active_debug(void) {
+  uart_puts("[NV DIAG] sems[1..12]:");
+  for (uint32_t s = 1; s <= 12U; s++) {
+    uart_puts(" "); print_int((int)s);
+    uart_puts("=0x"); uart_print_hex(nv_sync_read_sem(s));
+  }
+  uart_puts("\n");
+
   for (int i = 0; i < NV_CHAN_MAX; i++) {
     if (!g_chans[i].ch.used) continue;
     struct chan_slot *cs = &g_chans[i];
@@ -1617,8 +1624,71 @@ void nv_chan_dump_active_debug(void) {
     uart_puts(" last_pb=0x"); uart_print_hex(ch->last_pb_va);
     uart_puts(" len="); print_int((int)ch->last_pb_bytes);
     uart_puts("\n");
+
+    volatile uint32_t *gp = (volatile uint32_t *)phys_to_virt(ch->gpfifo_phys);
+    uint32_t ngp = ch->gpfifo_put < 16U ? ch->gpfifo_put : 16U;
+    for (uint32_t g = 0; g < ngp; g++) {
+      uint32_t w0 = gp[g * 2 + 0];
+      uint32_t w1 = gp[g * 2 + 1];
+      uint64_t gva = ((uint64_t)(w1 & 0xFFU) << 32) | (uint64_t)w0;
+      uint32_t gbytes = ((w1 >> 10) & 0x1FFFFFU) << 2;
+      uart_puts("  gp["); print_int((int)g);
+      uart_puts("] va=0x"); uart_print_hex(gva);
+      uart_puts(" len="); print_int((int)gbytes);
+      uart_puts("\n");
+    }
+
+    if (ch->vmm) {
+      uint64_t spte = 0, spa = 0;
+      uint32_t spg = 0;
+      int ssys = 0;
+      int src = nv_mmu_lookup_pte(ch->vmm, NV_SYNC_SEM_GPU_VA, &spte, &spa, &spg, &ssys);
+      uart_puts("  sem_pte rc="); print_int(src);
+      uart_puts(" pte=0x"); uart_print_hex(spte);
+      uart_puts(" pa=0x"); uart_print_hex(spa);
+      uart_puts(" sys="); print_int(ssys);
+      uart_puts("\n");
+
+      if (ch->last_pb_va) {
+        uint64_t ppte = 0, ppa = 0;
+        uint32_t ppg = 0;
+        int psys = 0;
+        int prc = nv_mmu_lookup_pte(ch->vmm, ch->last_pb_va, &ppte, &ppa, &ppg, &psys);
+        uart_puts("  pb_pte rc="); print_int(prc);
+        uart_puts(" pte=0x"); uart_print_hex(ppte);
+        uart_puts(" pa=0x"); uart_print_hex(ppa);
+        uart_puts(" pg=0x"); uart_print_hex(ppg);
+        uart_puts(" sys="); print_int(psys);
+        if (prc == 0) {
+          uint32_t dw[8] = {0};
+          if (psys) {
+            volatile uint32_t *vp = (volatile uint32_t *)phys_to_virt(ppa);
+            for (int k = 0; k < 8; k++) dw[k] = vp[k];
+          } else {
+            nv_pramin_read(ppa, dw, sizeof(dw));
+          }
+          uart_puts(" pb_dw:");
+          for (int k = 0; k < 8; k++) {
+            uart_puts(" "); uart_print_hex(dw[k]);
+          }
+        }
+        uart_puts("\n");
+      }
+    }
+
+    volatile uint32_t *kp = (volatile uint32_t *)phys_to_virt(ch->kpush_phys);
+    uint32_t kstart = (ch->kpush_cur > 16U) ? (ch->kpush_cur - 16U) : 0U;
+    uart_puts("  kpush["); print_int((int)kstart);
+    uart_puts(".."); print_int((int)ch->kpush_cur); uart_puts("]:");
+    for (uint32_t k = kstart; k < ch->kpush_cur && k < (uint32_t)(NV_CHAN_KPUSH_BYTES / 4ULL); k++) {
+      uart_puts(" "); uart_print_hex(kp[k]);
+    }
+    uart_puts("\n");
   }
-  uart_puts("[NV DIAG] MMU fault status=0x"); uart_print_hex(nv_rd32(0xB83094U));
+  uart_puts("[NV DIAG] PFIFO_INTR=0x"); uart_print_hex(nv_rd32(0x002100U));
+  uart_puts(" PGRAPH_INTR=0x"); uart_print_hex(nv_rd32(0x400100U));
+  uart_puts(" PGRAPH_STATUS=0x"); uart_print_hex(nv_rd32(0x400700U));
+  uart_puts(" MMU fault status=0x"); uart_print_hex(nv_rd32(0xB83094U));
   uart_puts(" lo=0x"); uart_print_hex(nv_rd32(0xB83080U));
   uart_puts(" hi=0x"); uart_print_hex(nv_rd32(0xB83084U));
   uart_puts(" info=0x"); uart_print_hex(nv_rd32(0xB83090U));

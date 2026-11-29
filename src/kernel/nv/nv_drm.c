@@ -819,6 +819,33 @@ static int handle_exec(struct process *p, struct nv_drm_client *c, uint64_t arg)
   int rc = nv_chan_submit(ch, pvas, plens, ex.push_count,
                           hw_wait_va, hw_wait_val,
                           sig_va, 1ULL, ex.sig_count > 0 ? 1 : 0, 0);
+  {
+    static uint32_t g_exec_diag_cnt = 0;
+    if (g_exec_diag_cnt < 24u) {
+      g_exec_diag_cnt++;
+      struct nv_drm_nouveau_sync w0 = {0}, s0 = {0};
+      if (ex.wait_count > 0)
+        (void)vm_user_read(p, ex.wait_ptr, &w0, sizeof(w0));
+      if (ex.sig_count > 0)
+        (void)vm_user_read(p, ex.sig_ptr, &s0, sizeof(s0));
+      uart_puts("[NV EXEC #"); uart_print_hex(g_exec_diag_cnt);
+      uart_puts("] ch="); uart_print_hex(ch->chid);
+      uart_puts(" eng="); uart_print_hex(ch->engine_type);
+      uart_puts(" np="); uart_print_hex(ex.push_count);
+      uart_puts(" pb0="); uart_print_hex((ex.push_count && pvas) ? pvas[0] : 0ULL);
+      uart_puts(" len0="); uart_print_hex((ex.push_count && plens) ? plens[0] : 0U);
+      uart_puts(" wc="); uart_print_hex(ex.wait_count);
+      uart_puts(" w0="); uart_print_hex(w0.handle);
+      uart_puts(":"); uart_print_hex(w0.timeline_value);
+      uart_puts(" hww="); uart_print_hex(hw_wait_va);
+      uart_puts(" sc="); uart_print_hex(ex.sig_count);
+      uart_puts(" s0="); uart_print_hex(s0.handle);
+      uart_puts(":"); uart_print_hex(s0.timeline_value);
+      uart_puts(" slot="); uart_print_hex(sig_slot);
+      uart_puts(" sva="); uart_print_hex(sig_va);
+      uart_puts("\n");
+    }
+  }
   if (tmp_pa) {
     frame_free(tmp_pa);
     frame_free(tmp_pa + 4096ULL);
@@ -892,6 +919,20 @@ static int handle_nvif(struct process *p, struct nv_drm_client *c,
     c->nvif[free_i].oclass = nw->oclass;
     c->nvif[free_i].chan_slot = chan_slot;
     nw->token = c->nvif[free_i].token;
+    {
+      static uint32_t g_nvif_diag_cnt = 0;
+      if (g_nvif_diag_cnt < 16u) {
+        g_nvif_diag_cnt++;
+        uart_puts("[NV NVIF NEW #"); uart_print_hex(g_nvif_diag_cnt);
+        uart_puts("] route="); uart_print_hex(hdr->route);
+        uart_puts(" tok="); uart_print_hex(hdr->token);
+        uart_puts(" obj="); uart_print_hex(nw->object);
+        uart_puts(" h="); uart_print_hex(rm_h);
+        uart_puts(" cls="); uart_print_hex((uint32_t)nw->oclass);
+        uart_puts(" cs="); uart_print_hex((uint64_t)(int64_t)chan_slot);
+        uart_puts("\n");
+      }
+    }
   } else if (hdr->type == NVIF_IOCTL_V0_DEL) {
     for (int i = 0; i < NV_DRM_NVIF_MAX; i++) {
       if (c->nvif[i].in_use && c->nvif[i].object == hdr->object) {
