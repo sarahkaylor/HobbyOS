@@ -1660,15 +1660,15 @@ void nv_chan_dump_active_debug(void) {
         uart_puts(" pg=0x"); uart_print_hex(ppg);
         uart_puts(" sys="); print_int(psys);
         if (prc == 0) {
-          uint32_t dw[8] = {0};
+          uint32_t dw[24] = {0};
           if (psys) {
             volatile uint32_t *vp = (volatile uint32_t *)phys_to_virt(ppa);
-            for (int k = 0; k < 8; k++) dw[k] = vp[k];
+            for (int k = 0; k < 24; k++) dw[k] = vp[k];
           } else {
             nv_pramin_read(ppa, dw, sizeof(dw));
           }
           uart_puts(" pb_dw:");
-          for (int k = 0; k < 8; k++) {
+          for (int k = 0; k < 24; k++) {
             uart_puts(" "); uart_print_hex(dw[k]);
           }
         }
