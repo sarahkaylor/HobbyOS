@@ -1067,7 +1067,7 @@ $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c src/include/*.h $(wildcard $(SRC_DIR)/nv/*.h) $(M
 ifeq ($(ARCH),intel)
 $(OBJ_DIR)/nv_%.o: $(SRC_DIR)/nv/%.c src/include/*.h $(wildcard $(SRC_DIR)/nv/*.h) $(MODE_FILE)
 	@mkdir -p $(OBJ_DIR)
-	$(CC) $(CFLAGS) -I$(SRC_DIR)/nv -c $< -o $@
+	$(CC) $(CFLAGS) -fno-strict-aliasing -I$(SRC_DIR)/nv -c $< -o $@
 endif
 
 # Generated constant: the on-image size of the UNEXPAND_T.BIN fixture.
