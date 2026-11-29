@@ -746,15 +746,27 @@ static int gr_promote_ctx_common(int golden, struct nv_vmm *vmm,
     uart_puts(" chan=0x"); uart_print_hex(hChan);
     uart_puts("\n");
     for (uint32_t i = 0; i < ecnt; i++) {
-      uart_puts("  entry["); print_int((int)i);
+      uart_puts("  e["); print_int((int)i);
       uart_puts("] id="); print_int((int)entries[i].bufferId);
       uart_puts(" va=0x"); uart_print_hex(entries[i].gpuVirtAddr);
       uart_puts(" pa=0x"); uart_print_hex(entries[i].gpuPhysAddr);
       uart_puts(" sz=0x"); uart_print_hex(entries[i].size);
+      uart_puts(" attr="); print_int((int)entries[i].physAttr);
       uart_puts(" init="); print_int((int)entries[i].bInitialize);
       uart_puts(" nm="); print_int((int)entries[i].bNonmapped);
       uart_puts("\n");
     }
+    for (uint32_t i = 0; i < NV0080_CTX_ID_COUNT; i++) {
+      uint32_t ks = g_kgr_info_buf.engineContextBuffersInfo[0].engine[i].size;
+      uint32_t ka = g_kgr_info_buf.engineContextBuffersInfo[0].engine[i].alignment;
+      if (ks || ka) {
+        uart_puts("  kgr["); print_int((int)i);
+        uart_puts("] sz=0x"); uart_print_hex(ks);
+        uart_puts(" al=0x"); uart_print_hex(ka);
+        uart_puts("\n");
+      }
+    }
+    nv_gsp_dump_logs();
     goto fail_map;
   }
   return 0;
@@ -802,7 +814,7 @@ static int gr_ensure_golden_ctx(void) {
     g_gr_ctxbuf_nr = 0;
     chan_zero(g_gr_ctxbufs, sizeof(g_gr_ctxbufs));
     chan_zero(g_gr_global_pas, sizeof(g_gr_global_pas));
-    for (uint32_t i = 0; i < 0x19U; i++) {
+    for (uint32_t i = 0; i < NV0080_CTX_ID_COUNT; i++) {
       gr_record_ctxbuf_info(i, g_kgr_info_buf.engineContextBuffersInfo[0].engine[i].size);
     }
     if (g_gr_ctxbuf_nr == 0) {
@@ -812,7 +824,7 @@ static int gr_ensure_golden_ctx(void) {
 
     struct nv_vmm golden_vmm;
     chan_zero(&golden_vmm, sizeof(golden_vmm));
-    struct nv_gart_bo g_ring = {0}, g_mthd = {0};
+    struct nv_gart_bo g_mthd = {0};
     uint64_t g_inst = 0, g_userd = 0;
     uint32_t hGoldenChan = 0, hThreed = 0;
     uint64_t g_vas[NV_GR_MAX_CTXBUFS];
@@ -823,13 +835,6 @@ static int gr_ensure_golden_ctx(void) {
     rc = nv_mmu_create_vmm(&golden_vmm, 0, 1, 0, 0);
     if (rc != 0) goto golden_fail;
     rc = ensure_vmm_rm_vaspace(&golden_vmm);
-    if (rc != 0) goto golden_destroy_vmm;
-
-    rc = nv_gart_alloc(NV_CHAN_GPFIFO_BYTES, 1, &g_ring);
-    if (rc != 0) goto golden_destroy_vmm;
-    rc = nv_mmu_map_range(&golden_vmm, NV_CHAN_RESERVE_VA, NV_CHAN_GPFIFO_BYTES,
-                          NV_PAGE_4K, NV_MEM_TARGET_SYSMEM, g_ring.contig_phys,
-                          &g_ring, 0, 0, 0, 0);
     if (rc != 0) goto golden_destroy_vmm;
 
     rc = nv_gart_alloc(g_ce_mthdbuf_size, 1, &g_mthd);
@@ -845,13 +850,22 @@ static int gr_ensure_golden_ctx(void) {
     rc = alloc_rm_gpfifo_channel(hw, golden_vmm.rm_client, golden_vmm.rm_device,
                                  golden_vmm.rm_vaspace_handle, hGoldenChan,
                                  NV2080_ENGINE_TYPE_GRAPHICS, 1 /* priv */,
-                                 NV_CHAN_RESERVE_VA, NV_CHAN_GPFIFO_NUM,
+                                 0ULL, 512U,
                                  g_inst, NV_CHAN_INST_SIZE, 0,
                                  g_userd, 0, g_mthd.contig_phys, 0);
     if (rc != 0) {
       hGoldenChan = 0;
       uart_puts("[NV M4] golden chan alloc FAIL rc="); print_int(rc);
       uart_puts("\n");
+      goto golden_destroy_vmm;
+    }
+
+    rm_bind_params_t gbpar;
+    gbpar.engineType = NV2080_ENGINE_TYPE_GRAPHICS;
+    rc = nv_gsp_rm_ctrl(golden_vmm.rm_client, hGoldenChan, NVA06F_CTRL_CMD_BIND,
+                        &gbpar, sizeof(gbpar));
+    if (rc != 0) {
+      uart_puts("[NV M4] golden BIND FAIL rc="); print_int(rc); uart_puts("\n");
       goto golden_destroy_vmm;
     }
 
@@ -880,14 +894,12 @@ golden_destroy_vmm:
     if (hGoldenChan) (void)nv_gsp_rm_free(golden_vmm.rm_client, golden_vmm.rm_device, hGoldenChan);
     gr_cleanup_channel_ctx(&golden_vmm, g_vas, g_map_szs, 0, 0);
     if (golden_vmm.used) {
-      nv_mmu_unmap_range(&golden_vmm, NV_CHAN_RESERVE_VA, NV_CHAN_GPFIFO_BYTES);
       nv_chan_unbind_vmm(&golden_vmm);
       nv_mmu_destroy_vmm(&golden_vmm);
     }
     if (g_userd) nv_vram_free(g_userd, NV_CHAN_USERD_SIZE);
     if (g_inst) nv_vram_free(g_inst, NV_CHAN_INST_SIZE);
     if (g_mthd.contig_phys) nv_gart_free(&g_mthd);
-    if (g_ring.contig_phys) nv_gart_free(&g_ring);
     if (rc == 0) {
       __atomic_store_n(&g_gr_init_state, 2, __ATOMIC_RELEASE);
       return 0;
