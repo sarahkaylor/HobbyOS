@@ -147,10 +147,11 @@ void nv_bar2_dump_debug(uint64_t gpu_va) {
   const struct nv_hw_info *hw = nv_get_hw_info();
   uint32_t b2blk = nv_rd32(0xb80f48U);
   uint64_t inst_pa = (uint64_t)(b2blk & 0x0FFFFFFFU) << 12;
-  uint64_t inst_pdb = 0, inst_lim = 0, b2_slot0 = 0;
+  uint64_t inst_pdb = 0, inst_lim = 0, inst_2a0 = 0, b2_slot0 = 0;
   if (inst_pa) {
     nv_pramin_read(inst_pa + 0x200ULL, &inst_pdb, 8);
     nv_pramin_read(inst_pa + 0x208ULL, &inst_lim, 8);
+    nv_pramin_read(inst_pa + 0x2a0ULL, &inst_2a0, 8);
   }
   if (hw && hw->bar2_pde_base)
     nv_pramin_read(hw->bar2_pde_base, &b2_slot0, 8);
@@ -160,7 +161,7 @@ void nv_bar2_dump_debug(uint64_t gpu_va) {
   uint32_t i1 = (uint32_t)((gpu_va >> 29) & 0x1FFU);
   uint32_t i0 = (uint32_t)((gpu_va >> 21) & 0xFFU);
   uint32_t spti = (uint32_t)((gpu_va >> 12) & 0x1FFU);
-  uint64_t pd3_e = 0, pd2_e = 0, pd1_e = 0, pd0_w1 = 0, spt_e = 0;
+  uint64_t pd3_e = 0, pd2_e = 0, pd1_e = 0, pd0_w0 = 0, pd0_w1 = 0, spt_e = 0;
   if (g_bar.bar2_vmm.used && g_bar.bar2_vmm.pdb_phys) {
     pd3_e = bar_vram_read64(0, g_bar.bar2_vmm.pdb_phys, g_bar.bar2_vmm.pdb_sysmem, i3 * 8U);
     if (!(pd3_e & 1ULL) && (pd3_e & 6ULL)) {
@@ -171,6 +172,7 @@ void nv_bar2_dump_debug(uint64_t gpu_va) {
         pd1_e = bar_vram_read64(0, p1, 0, i1 * 8U);
         if (!(pd1_e & 1ULL) && (pd1_e & 6ULL)) {
           uint64_t p0 = (pd1_e >> 8) << 12;
+          pd0_w0 = bar_vram_read64(0, p0, 0, i0 * 16U + 0U);
           pd0_w1 = bar_vram_read64(0, p0, 0, i0 * 16U + 8U);
           if (!(pd0_w1 & 1ULL) && (pd0_w1 & 6ULL)) {
             uint64_t spt = (pd0_w1 >> 8) << 12;
@@ -188,9 +190,15 @@ void nv_bar2_dump_debug(uint64_t gpu_va) {
   uart_puts("\n[NV BAR2] 0xb80f48=0x"); uart_print_hex(b2blk);
   uart_puts(" inst_pdb=0x"); uart_print_hex(inst_pdb);
   uart_puts(" inst_208=0x"); uart_print_hex(inst_lim);
+  uart_puts(" inst_2a0=0x"); uart_print_hex(inst_2a0);
+  uart_puts("\n[NV BAR2] r070000=0x"); uart_print_hex(nv_rd32(0x070000U));
+  uart_puts(" rb830b0=0x"); uart_print_hex(nv_rd32(0xb830b0U));
+  uart_puts(" rb80f50=0x"); uart_print_hex(nv_rd32(0xb80f50U));
+  uart_puts(" r100c80=0x"); uart_print_hex(nv_rd32(0x100c80U));
   uart_puts("\n[NV BAR2] walk pd3=0x"); uart_print_hex(pd3_e);
   uart_puts(" pd2=0x"); uart_print_hex(pd2_e);
   uart_puts(" pd1=0x"); uart_print_hex(pd1_e);
+  uart_puts(" pd0_w0=0x"); uart_print_hex(pd0_w0);
   uart_puts(" pd0_w1=0x"); uart_print_hex(pd0_w1);
   uart_puts(" spt=0x"); uart_print_hex(spt_e);
   uart_puts("\n");
@@ -215,6 +223,7 @@ int nv_bar_init(void) {
       if (nv_mmu_map_range(&g_bar.bar2_vmm, 0, NV_PAGE_4K, NV_PAGE_4K,
                            NV_MEM_TARGET_VRAM, 0, 0, 0, 0, 0, 1) == 0) {
         uint64_t pdbe = bar_vram_read64(0, g_bar.bar2_vmm.pdb_phys, 0, 0);
+        nv_mmu_hw_flush_pdb(g_bar.bar2_vmm.pdb_phys, 0, 1);
         int brc = nv_gsp_update_bar_pde(2, pdbe, 47);
         if (brc != 0) {
           uart_puts("[NV BAR] update_bar_pde(2) failed rc=");

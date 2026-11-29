@@ -107,12 +107,28 @@ static inline int pde_is_sysmem(uint64_t pde) {
   return ((pde >> 1) & 3ULL) != 1ULL;
 }
 
-/* ---- Hardware TLB Invalidation (tu102_vmm_flush) ------------------------- */
+/* ---- Hardware TLB Invalidation (tu102_vmm_flush + g84_bar_flush) --------- */
 #ifndef NV_HOST_TEST
+static void nv_fb_flush_wait(void) {
+  /* g84_bar_flush: flush PBUS/PRAMIN/XBAR writes through L2/FB before MMU walk. */
+  nv_wr32(0x070000U, 0x00000001U);
+  for (int i = 0; i < 2000000; i++) {
+    uint32_t v = nv_rd32(0x070000U);
+    if ((v & 0x00000002U) == 0 || (v & 0xFFF00000U) == 0xBAD00000U)
+      break;
+    __asm__ volatile("pause");
+  }
+}
+
 void nv_mmu_hw_flush_pdb(uint64_t pdb_phys, int is_sysmem, int is_bar) {
   const struct nv_hw_info *hw = nv_get_hw_info();
   if (!hw || !hw->ready || !hw->bar0 || !pdb_phys)
     return;
+
+  if (!is_sysmem || is_bar)
+    nv_fb_flush_wait();
+  else
+    __asm__ volatile("sfence" ::: "memory");
 
   uint32_t type = 0x00000001u; /* PAGE_ALL */
   if (is_bar)
@@ -126,10 +142,34 @@ void nv_mmu_hw_flush_pdb(uint64_t pdb_phys, int is_sysmem, int is_bar) {
   nv_wr32(0xb830a4u, (uint32_t)(pdb_lo >> 32));
   nv_wr32(0xb830b0u, 0x80000000u | type);
 
-  for (int i = 0; i < 200000; i++) {
+  for (int i = 0; i < 2000000; i++) {
     if (!(nv_rd32(0xb830b0u) & 0x80000000u))
       break;
     __asm__ volatile("pause");
+  }
+
+  /* Also issue PRI MMU invalidate (gp100_vmm_invalidate_pdb + gf100_vmm_invalidate)
+   * when PRI 0x100c80 is accessible (not GSP-poisoned), so BAR/HUB TLBs are
+   * invalidated even if VFN 0xb830b0 is gated. */
+  uint32_t mmu_st = nv_rd32(0x100c80u);
+  if ((mmu_st & 0xFFF00000u) != 0xBAD00000u && (mmu_st & 0x00FF0000u) != 0) {
+    nv_wr32(0x100cb8u, (uint32_t)(pdb_lo & 0xFFFFFFFFu));
+    nv_wr32(0x100cecu, (uint32_t)(pdb_lo >> 32));
+    nv_wr32(0x100cbcu, 0x80000000u | type);
+    for (int i = 0; i < 200000; i++) {
+      if (nv_rd32(0x100c80u) & 0x00008000u)
+        break;
+      __asm__ volatile("pause");
+    }
+  }
+
+  if (is_bar) {
+    for (int i = 0; i < 200000; i++) {
+      uint32_t bstat = nv_rd32(0xb80f50u);
+      if ((bstat & 0x0000000Cu) == 0 || (bstat & 0xFFF00000u) == 0xBAD00000u)
+        break;
+      __asm__ volatile("pause");
+    }
   }
 }
 #endif
