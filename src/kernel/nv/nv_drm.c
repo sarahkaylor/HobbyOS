@@ -513,8 +513,12 @@ static int handle_gem_new(struct process *p, struct nv_drm_client *c, uint64_t a
       rc = nv_gart_alloc(size, 0, &bo->gart);
     }
   } else {
-    int contig = (size <= NV_PAGE_64K && !(req.info.tile_flags & NV_NOUVEAU_GEM_TILE_NONCONTIG));
+    /* Up to 2 MiB: try physically contiguous (64K-aligned) so SYSMEM upload
+     * heaps can use 64K PTEs; fall back to scatter pages seamlessly. */
+    int contig = (size <= NV_PAGE_2M && !(req.info.tile_flags & NV_NOUVEAU_GEM_TILE_NONCONTIG));
     rc = nv_gart_alloc(size, contig, &bo->gart);
+    if (rc != 0 && contig)
+      rc = nv_gart_alloc(size, 0, &bo->gart);
   }
   if (rc != 0) {
     static uint32_t alloc_fail_cnt = 0;
@@ -636,21 +640,59 @@ static int signal_sync_array(struct process *p, struct nv_drm_client *c,
   return 0;
 }
 
-static uint32_t pick_mmu_page_size(uint64_t addr, uint64_t bo_off, uint64_t range,
-                                   const struct nv_gem_bo *bo) {
-  if ((addr & (NV_PAGE_2M - 1ULL)) == 0 && (range & (NV_PAGE_2M - 1ULL)) == 0 &&
-      (bo_off & (NV_PAGE_2M - 1ULL)) == 0 &&
-      ((bo->vram_phys && (bo->vram_phys & (NV_PAGE_2M - 1ULL)) == 0) ||
-       (bo->gart.contig && (bo->gart.contig_phys & (NV_PAGE_2M - 1ULL)) == 0)))
-    return (uint32_t)NV_PAGE_2M;
-
-  if ((addr & (NV_PAGE_64K - 1ULL)) == 0 && (range & (NV_PAGE_64K - 1ULL)) == 0 &&
-      (bo_off & (NV_PAGE_64K - 1ULL)) == 0 &&
-      ((bo->vram_phys && (bo->vram_phys & (NV_PAGE_64K - 1ULL)) == 0) ||
-       (bo->gart.contig && (bo->gart.contig_phys & (NV_PAGE_64K - 1ULL)) == 0)))
-    return (uint32_t)NV_PAGE_64K;
-
-  return (uint32_t)NV_PAGE_4K;
+/* Map a BO range chunk-by-chunk at the largest page size where VA, PA and the
+ * remaining length all align (4K head -> 64K -> 2M body -> 64K -> 4K tail),
+ * instead of dropping a whole multi-MB bind to 4K for one unaligned edge. */
+static int vm_bind_map_bo_chunked(struct nv_drm_client *c, uint64_t va,
+                                  uint64_t boff, uint64_t rem,
+                                  const struct nv_gem_bo *bo, uint8_t kind) {
+  const uint64_t M2 = NV_PAGE_2M - 1ULL, K64 = NV_PAGE_64K - 1ULL;
+  int is_vram = bo->vram_phys != 0;
+  int pa_known = is_vram || bo->gart.contig;
+  uint64_t pa_base = is_vram ? bo->vram_phys
+                             : (bo->gart.contig ? bo->gart.contig_phys : 0);
+  while (rem) {
+    /* Scatter GART: nv_mmu_map_range re-checks physical contiguity per large
+     * page and drops to 4K itself, so optimistically let PA track VA. */
+    uint64_t pa = pa_known ? pa_base + boff : va;
+    uint64_t len;
+    uint32_t pg;
+    if (((va | pa) & M2) == 0 && rem >= NV_PAGE_2M) {
+      pg = (uint32_t)NV_PAGE_2M;
+      len = rem & ~M2;
+    } else if (((va | pa) & K64) == 0 && rem >= NV_PAGE_64K) {
+      pg = (uint32_t)NV_PAGE_64K;
+      len = rem & ~K64;
+      if (((va ^ pa) & M2) == 0) {
+        uint64_t to2m = NV_PAGE_2M - (va & M2);
+        if (to2m < len) len = to2m;
+      }
+    } else {
+      pg = (uint32_t)NV_PAGE_4K;
+      len = rem;
+      if (((va ^ pa) & K64) == 0) {
+        uint64_t to64 = NV_PAGE_64K - (va & K64);
+        if (to64 < len) len = to64;
+      }
+    }
+    int rc = is_vram
+                 ? nv_mmu_map_range(&c->vmm, va, len, pg, NV_MEM_TARGET_VRAM, pa,
+                                    0, 0, kind, 0, 0)
+                 : nv_mmu_map_range(&c->vmm, va, len, pg, NV_MEM_TARGET_SYSMEM, 0,
+                                    &bo->gart, boff, kind, 0, 0);
+    if (rc != 0) return rc;
+    uint32_t spg = pa_known ? pg : (uint32_t)NV_PAGE_4K;
+    if (spg == NV_PAGE_2M)
+      __atomic_add_fetch(&g_stat_vmb_2m, 1ULL, __ATOMIC_RELAXED);
+    else if (spg == NV_PAGE_64K)
+      __atomic_add_fetch(&g_stat_vmb_64k, 1ULL, __ATOMIC_RELAXED);
+    else
+      __atomic_add_fetch(&g_stat_vmb_4k, 1ULL, __ATOMIC_RELAXED);
+    va += len;
+    boff += len;
+    rem -= len;
+  }
+  return 0;
 }
 
 static int handle_vm_bind(struct process *p, struct nv_drm_client *c, uint64_t arg) {
@@ -706,23 +748,8 @@ static int handle_vm_bind(struct process *p, struct nv_drm_client *c, uint64_t a
           bo_put_unlocked(bo_idx);
           return -EINVAL;
         }
-        uint32_t pg = pick_mmu_page_size(op->addr, op->bo_offset, op->range, bo);
-        if (pg == NV_PAGE_2M)
-          __atomic_add_fetch(&g_stat_vmb_2m, 1ULL, __ATOMIC_RELAXED);
-        else if (pg == NV_PAGE_64K)
-          __atomic_add_fetch(&g_stat_vmb_64k, 1ULL, __ATOMIC_RELAXED);
-        else
-          __atomic_add_fetch(&g_stat_vmb_4k, 1ULL, __ATOMIC_RELAXED);
         uint8_t kind = (uint8_t)(op->flags & 0xFFu);
-        if (bo->vram_phys) {
-          rc = nv_mmu_map_range(&c->vmm, op->addr, op->range, pg,
-                                NV_MEM_TARGET_VRAM, bo->vram_phys + op->bo_offset,
-                                0, 0, kind, 0, 0);
-        } else {
-          rc = nv_mmu_map_range(&c->vmm, op->addr, op->range, pg,
-                                NV_MEM_TARGET_SYSMEM, 0, &bo->gart, op->bo_offset,
-                                kind, 0, 0);
-        }
+        rc = vm_bind_map_bo_chunked(c, op->addr, op->bo_offset, op->range, bo, kind);
         bo_put_unlocked(bo_idx);
         if (rc != 0) return rc;
         touched = 1;

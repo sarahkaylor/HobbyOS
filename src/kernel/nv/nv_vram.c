@@ -516,9 +516,31 @@ int nv_gart_alloc(uint64_t size, int contig, struct nv_gart_bo *bo) {
     bo->inline_pages[i] = 0;
 
   if (contig) {
-    uint64_t phys = frame_alloc_contig((int)npages);
+    uint64_t phys = 0;
+#ifndef NV_HOST_TEST
+    if (npages >= 16 && npages <= 512) {
+      /* 64K-align runs of >= 64 KiB so they can use 64K GPU PTEs: take 15
+       * spare frames, then return the unaligned head and tail. */
+      uint64_t extra = 15;
+      uint64_t raw = frame_alloc_contig((int)(npages + extra));
+      if (raw) {
+        uint64_t al = (raw + 0xFFFFULL) & ~0xFFFFULL;
+        for (uint64_t p = raw; p < al; p += 4096ULL)
+          frame_free(p);
+        for (uint64_t p = al + (npages << 12); p < raw + ((npages + extra) << 12);
+             p += 4096ULL)
+          frame_free(p);
+        phys = al;
+      }
+    }
+#endif
     if (!phys)
+      phys = frame_alloc_contig((int)npages);
+    if (!phys) {
+      bo->npages = 0;
+      bo->size = 0;
       return -ENOMEM;
+    }
     zero_phys_pages(phys, npages);
     bo->contig_phys = phys;
   } else if (npages <= 16) {
