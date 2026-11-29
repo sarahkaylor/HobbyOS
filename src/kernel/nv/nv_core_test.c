@@ -80,6 +80,25 @@ TEST(test_nv_kernel_mmu_and_sync) {
     ASSERT(slot2 == slot);
     nv_sync_free_sem_slot(slot2);
   }
+  /* Verify eager timeline fence retirement across many signaled points. */
+  {
+    struct nv_syncobj_table *tl_tbl = nv_syncobj_table_create();
+    ASSERT(tl_tbl != 0);
+    uint32_t th = 0;
+    ASSERT(nv_sync_ioctl_create(tl_tbl, 0, &th) == 0);
+    for (uint64_t pt = 1; pt <= 16; pt++) {
+      uint64_t pva = 0;
+      uint32_t pslot = 0;
+      ASSERT(nv_sync_alloc_sem_slot(&pva, &pslot) == 0);
+      ASSERT(nv_sync_attach_fence(tl_tbl, th, pt, pslot, 1ULL) == 0);
+      nv_sync_free_sem_slot(pslot);
+      nv_sync_write_sem(pslot, 1ULL);
+    }
+    uint64_t qpt = 0;
+    ASSERT(nv_sync_ioctl_query(tl_tbl, &th, &qpt, 1, 0) == 0);
+    ASSERT(qpt == 16ULL);
+    nv_syncobj_table_destroy(tl_tbl);
+  }
 
   tests_run++;
 }

@@ -1084,13 +1084,15 @@ static int handle_hobbyos_present(struct process *p, struct nv_drm_client *c,
                                              req.width, req.height, &seq,
                                              &fb_dst, &is_bga, &fb_w, &fb_h);
   if (rc != 0 || !fb_dst) {
-    static uint32_t pres_err = 0;
-    if (pres_err++ < 16u) {
-      uart_puts("[NV DRM] PRESENT acquire FAIL pid="); print_int(pid);
-      uart_puts(" h="); print_int((int)req.handle);
-      uart_puts(" win=0x"); uart_print_hex(req.window);
-      uart_puts(" rc="); print_int(rc);
-      uart_puts(" fb="); print_int(fb_dst != 0); uart_puts("\n");
+    if (rc != -EPERM) {
+      static uint32_t pres_err = 0;
+      if (pres_err++ < 16u) {
+        uart_puts("[NV DRM] PRESENT acquire FAIL pid="); print_int(pid);
+        uart_puts(" h="); print_int((int)req.handle);
+        uart_puts(" win=0x"); uart_print_hex(req.window);
+        uart_puts(" rc="); print_int(rc);
+        uart_puts(" fb="); print_int(fb_dst != 0); uart_puts("\n");
+      }
     }
     bo_put_unlocked(bo_idx);
     return rc ? rc : -ENODEV;
@@ -1463,6 +1465,9 @@ int nv_drm_ioctl(struct process *p, int fd, unsigned long req, uint64_t arg) {
   if (rc < 0 && rc != NV_DRM_PARKED) {
     uint32_t nr = NV_DRM_IOC_NR(req);
     int skip = (nr == NV_DRM_NR_GET_CAP && rc == -EINVAL) ||
+               (nr == (NV_DRM_COMMAND_BASE + NV_DRM_NOUVEAU_NR_HOBBYOS_PRESENT) &&
+                rc == -EPERM) ||
+               (nr == 0x11u && rc == -ENOTTY) ||
                ((nr == NV_DRM_NR_SYNCOBJ_WAIT ||
                  nr == NV_DRM_NR_SYNCOBJ_TIMELINE_WAIT) &&
                 rc == -ETIME);
