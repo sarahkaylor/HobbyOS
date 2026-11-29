@@ -120,6 +120,9 @@ struct nv_clock_info {
   uint32_t mem_busy_pct;
   uint32_t power_mw;
   int32_t  temp_c;
+  uint32_t pcie_gen;
+  uint32_t pcie_width;
+  uint32_t power_limit_mw;
 };
 
 #ifdef __x86_64__

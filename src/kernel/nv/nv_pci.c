@@ -21,6 +21,8 @@ static uint32_t g_gsp_bit;
 static int g_gsp_intr_armed;
 static uint32_t g_nonstall_mask[8];
 static nv_msi_sync_cb_t g_msi_sync_cb;
+static uint8_t g_pcie_cap_off;
+static uint32_t g_pcie_link_cap;
 
 __attribute__((weak)) void nv_sync_on_msi_irq(void);
 
@@ -501,6 +503,11 @@ int nv_pci_probe_and_init(void) {
   if (rc < 0)
     return rc;
 
+  g_pcie_cap_off = find_pci_cap(fbus, fslot, ffunc, 0x10U);
+  if (g_pcie_cap_off)
+    g_pcie_link_cap =
+        nv_pci_rd32(fbus, fslot, ffunc, (uint8_t)(g_pcie_cap_off + 0x0CU));
+
   /* Arm VFN interrupt tree cleanly at base level and rearm PCI MSI. */
   nv_wr32(NV_VFN_CPU_INTR_UNARM, 0x0000000FU);
   for (uint32_t i = 0; i < 8; i++) {
@@ -529,6 +536,23 @@ uint32_t nv_pci_read_cfg32(uint8_t off) {
   if (!g_nv_hw.vendor_id)
     return 0;
   return nv_pci_rd32(g_nv_hw.bus, g_nv_hw.slot, g_nv_hw.func, off);
+}
+
+uint32_t nv_pci_pcie_link_cap(void) {
+  return g_pcie_link_cap;
+}
+
+uint16_t nv_pci_pcie_link_sta(void) {
+  if (!g_pcie_cap_off)
+    return 0;
+  if (g_bar0 && (nv_rd32(0x088000U) & 0xFFFFU) == NV_VENDOR_NVIDIA) {
+    uint32_t lcs = nv_rd32(0x088000U + (uint32_t)g_pcie_cap_off + 0x10U);
+    return (uint16_t)(lcs >> 16);
+  }
+  if (!g_nv_hw.vendor_id)
+    return 0;
+  return nv_pci_rd16(g_nv_hw.bus, g_nv_hw.slot, g_nv_hw.func,
+                     (uint8_t)(g_pcie_cap_off + 0x12U));
 }
 
 void nv_intr_register_gsp(uint32_t gsp_stall_vec) {
