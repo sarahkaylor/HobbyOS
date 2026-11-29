@@ -60,6 +60,14 @@ if [ -d "$LOADER_STAGE/lib" ]; then
 fi
 mkdir -p "$DEST/CP/VK/bin" "$DEST/CP/VK/lib/dri" "$DEST/CP/VK/share/vulkan/icd.d"
 
+# Guard against accidentally staging a headless libvulkan.so.1 without X11 WSI
+if [ -f "$DEST/CP/VK/lib/libvulkan.so.1" ]; then
+  nm -D --defined-only "$DEST/CP/VK/lib/libvulkan.so.1" | grep -q ' vkCreateXcbSurfaceKHR$' || \
+    die "staged libvulkan.so.1 lacks vkCreateXcbSurfaceKHR (headless loader; use X11-WSI stage-x11)"
+  nm -D --defined-only "$DEST/CP/VK/lib/libvulkan.so.1" | grep -q ' vkCreateXlibSurfaceKHR$' || \
+    die "staged libvulkan.so.1 lacks vkCreateXlibSurfaceKHR (headless loader; use X11-WSI stage-x11)"
+fi
+
 # 2. Overlay our cross-built NVK + Zink libraries + ICD JSON
 cp -Lf "$NVK_STAGE/lib/libvulkan_nouveau.so" "$DEST/CP/VK/lib/"
 cp -Lf "$NVK_STAGE/lib/libGL.so.1" "$DEST/CP/VK/lib/"
