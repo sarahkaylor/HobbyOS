@@ -1012,6 +1012,18 @@ int nv_gsp_update_bar_pde(uint32_t bar_idx, uint64_t pde_phys, int is_pde3) {
   if (!g_nv_hw.gsp_ready && !g_init_done)
     return -19;
 
+  uint64_t b2_pre[2] = {0, 0};
+  uint64_t inst_pdb = 0;
+  uint32_t b2blk_pre = 0;
+  if (bar_idx == 2U) {
+    b2blk_pre = nv_rd32(0xB80F48U);
+    uint64_t inst_pa = (uint64_t)(b2blk_pre & 0x0FFFFFFFU) << 12;
+    if (inst_pa)
+      nv_pramin_read(inst_pa + 0x200ULL, &inst_pdb, 8U);
+    if (g_nv_hw.bar2_pde_base)
+      nv_pramin_read(g_nv_hw.bar2_pde_base, b2_pre, sizeof(b2_pre));
+  }
+
   struct nv_rpc_update_bar_pde *req =
       (struct nv_rpc_update_bar_pde *)nv_gsp_rpc_get(
           NV_VGPU_MSG_FUNCTION_UPDATE_BAR_PDE, (uint32_t)sizeof(*req));
@@ -1026,6 +1038,30 @@ int nv_gsp_update_bar_pde(uint32_t bar_idx, uint64_t pde_phys, int is_pde3) {
   void *rep = nv_gsp_rpc_push_reply(req, 1, 0, 0, &err);
   if (rep)
     nv_gsp_rpc_done(rep);
+
+  if (bar_idx == 2U) {
+    uint32_t b2blk_post = nv_rd32(0xB80F48U);
+    uint64_t b2_post[2] = {0, 0};
+    if (g_nv_hw.bar2_pde_base)
+      nv_pramin_read(g_nv_hw.bar2_pde_base, b2_post, sizeof(b2_post));
+    uart_puts("[NV] UPDATE_BAR2_PDE rc=");
+    print_int(err);
+    uart_puts(" val=");
+    uart_print_hex(pde_phys);
+    uart_puts(" shift=");
+    print_int((int)((is_pde3 > 1) ? is_pde3 : 12));
+    uart_puts(" b2blk=");
+    uart_print_hex(b2blk_pre);
+    uart_puts("->");
+    uart_print_hex(b2blk_post);
+    uart_puts(" inst_pdb=");
+    uart_print_hex(inst_pdb);
+    uart_puts(" pde_base[0]=");
+    uart_print_hex(b2_pre[0]);
+    uart_puts("->");
+    uart_print_hex(b2_post[0]);
+    uart_puts("\n");
+  }
   return err;
 }
 

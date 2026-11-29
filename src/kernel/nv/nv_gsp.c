@@ -467,6 +467,12 @@ struct gsp_static_info_r570 {
 };
 _Static_assert(sizeof(struct gsp_static_info_r570) == 1656,
                "GspStaticConfigInfo r570 must be 1656 bytes");
+_Static_assert(__builtin_offsetof(struct gsp_static_info_r570, bar1PdeBase) == 1536,
+               "bar1PdeBase offset must be 1536");
+_Static_assert(__builtin_offsetof(struct gsp_static_info_r570, bar2PdeBase) == 1544,
+               "bar2PdeBase offset must be 1544");
+_Static_assert(__builtin_offsetof(struct gsp_static_info_r570, hInternalClient) == 1600,
+               "hInternalClient offset must be 1600");
 
 struct packed_registry_entry {
   uint32_t nameOffset;
@@ -1095,6 +1101,13 @@ static int fetch_static_info_and_intr(uint64_t heap_addr) {
     g_nv_hw.internal_subdevice = s->hInternalSubdevice;
     g_nv_hw.bar1_pde_base = s->bar1PdeBase;
     g_nv_hw.bar2_pde_base = s->bar2PdeBase;
+    uart_puts("[NV] BAR PDBs: bar1=");
+    uart_print_hex(g_nv_hw.bar1_pde_base);
+    uart_puts(" bar2=");
+    uart_print_hex(g_nv_hw.bar2_pde_base);
+    uart_puts(" b2blk=");
+    uart_print_hex(nv_rd32(0xB80F48U));
+    uart_puts("\n");
     g_nv_hw.fbp_count = popcount32((uint32_t)s->fbp_mask) +
                         popcount32((uint32_t)(s->fbp_mask >> 32));
     nv_strcpy(g_nv_hw.gpu_name, s->gpuNameString, sizeof(g_nv_hw.gpu_name));
@@ -1125,6 +1138,13 @@ static int fetch_static_info_and_intr(uint64_t heap_addr) {
     g_nv_hw.internal_subdevice = s->hInternalSubdevice;
     g_nv_hw.bar1_pde_base = s->bar1PdeBase;
     g_nv_hw.bar2_pde_base = s->bar2PdeBase;
+    uart_puts("[NV] BAR PDBs: bar1=");
+    uart_print_hex(g_nv_hw.bar1_pde_base);
+    uart_puts(" bar2=");
+    uart_print_hex(g_nv_hw.bar2_pde_base);
+    uart_puts(" b2blk=");
+    uart_print_hex(nv_rd32(0xB80F48U));
+    uart_puts("\n");
     g_nv_hw.fbp_count = popcount32(s->fbp_mask);
     nv_strcpy(g_nv_hw.gpu_name, s->gpuNameString, sizeof(g_nv_hw.gpu_name));
     record_fb_regions(&s->fbRegionInfoParams, heap_addr);
