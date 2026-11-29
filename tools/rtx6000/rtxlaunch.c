@@ -5,15 +5,17 @@
  *   2. Else falls back to -DRTX_NFS_SERVER="..." if provided at compile time.
  *
  * Modes (selected via argv[1] or /RTXMODE):
- *   probe      - run /CP/VK + GL Zink + NVK + ntsync + vkd3d-proton probes:
- *                VKENUM, VKCUBEX, GL_PROBE, and Wine vkcube.exe / d3d12tri.exe
+ *   probe      - run Gate M4 probes on VM 211:
+ *                  vkenum, vulkaninfo --summary, vkcubex (windowed + fs scanout),
+ *                  gl_probe (Zink GL 4.6), Wine session warm-up (wineboot -i,
+ *                  vkcube.exe --idle/--winprobe), vkcube.exe, d3d12tri.exe
  *   rimworld   - launch RimWorld directly against XHOBBY (DISPLAY=:0) using
- *                CP/X11/lib:/CP/VK/lib:/LIB64:/RWDSO:/NFS so Zink GLX + NVK
- *                presents via DRM_IOCTL_HOBBYOS_PRESENT without HBHOST.BIN
+ *                CP/X11/lib:/CP/VK/lib:/LIB64:/RWDSO:/NFS
  *   cp2077     - launch Cyberpunk2077.exe via Wine + vkd3d-proton + NVK + ntsync
  *   all        - probe -> rimworld -> cp2077 sequence
  *
- * Strictly obeys HobbyOS's HO_ENV_LEN (512 B) and COMPAT_MAX_ENV (24 entries).
+ * Strictly obeys HobbyOS's HO_ENV_LEN (512 B), COMPAT_MAX_ENV (24 entries),
+ * and vfs_bind() 4-slot table limit.
  */
 #include "libc.h"
 #include <fcntl.h>
@@ -96,6 +98,12 @@ static int file_exists(const char *p) {
   return stat(p, &st) == 0;
 }
 
+static const char *pick_first(const char *a, const char *b) {
+  if (a && file_exists(a)) return a;
+  if (b && file_exists(b)) return b;
+  return NULL;
+}
+
 static size_t env_total_bytes(char *const envp[]) {
   size_t total = 0;
   for (int i = 0; envp && envp[i]; i++)
@@ -103,8 +111,7 @@ static size_t env_total_bytes(char *const envp[]) {
   return total;
 }
 
-static int run_wait(const char *path, char *const argv[], char *const envp[],
-                    const char *log_label) {
+static int check_env(char *const envp[], const char *log_label) {
   size_t eb = env_total_bytes(envp);
   int ec = 0;
   while (envp && envp[ec]) ec++;
@@ -115,6 +122,14 @@ static int run_wait(const char *path, char *const argv[], char *const envp[],
     log_line("ERROR", msg);
     return -1;
   }
+  return 0;
+}
+
+static int run_wait(const char *path, char *const argv[], char *const envp[],
+                    const char *log_label) {
+  if (check_env(envp, log_label) != 0)
+    return -1;
+  log_line("BEGIN", log_label);
   const int fdmap[3][2] = {{0, 0}, {1, 1}, {2, 2}};
   int pid = spawn_ex(path, argv, envp, fdmap, 3);
   if (pid < 0) {
@@ -127,7 +142,7 @@ static int run_wait(const char *path, char *const argv[], char *const envp[],
   waitpid(pid, &st, 0);
   char msg[128];
   snprintf(msg, sizeof(msg), "%s pid=%d exit=0x%x", log_label, pid, st);
-  log_line("WAIT", msg);
+  log_line("END", msg);
   return st;
 }
 
@@ -138,6 +153,94 @@ static void check_dev_nodes(void) {
                                                 : "/dev/dri/card0 absent");
   log_line("DEV", file_exists("/dev/ntsync") ? "/dev/ntsync present"
                                              : "/dev/ntsync absent");
+  log_line("DEV", file_exists("/lib64/ld-linux-x86-64.so.2")
+                      ? "/lib64/ld-linux-x86-64.so.2 present"
+                      : "/lib64/ld-linux-x86-64.so.2 MISSING");
+}
+
+static int run_wine_probes(void) {
+  const char *wine_dir = file_exists("/CP/CP/WINE/bin/wine") ? "/CP/CP/WINE" : "/CP/WINE";
+  const char *p5_dir = file_exists("/CP/CP/P5/d3d12tri.exe") ? "/CP/CP/P5" : "/CP/P5";
+  const char *z_p5 = file_exists("/CP/CP/P5/d3d12tri.exe") ? "Z:\\CP\\CP\\P5" : "Z:\\CP\\P5";
+
+  char wine_bin[96], ws_bin[96];
+  snprintf(wine_bin, sizeof(wine_bin), "%s/bin/wine", wine_dir);
+  snprintf(ws_bin, sizeof(ws_bin), "%s/bin/wineserver", wine_dir);
+  if (!file_exists(wine_bin)) {
+    log_line("WINE", "wine binary missing, skipping PE probes");
+    return 0;
+  }
+
+  char e_loader[96], e_server[96], e_dllpath[96], e_ld[160], e_path[96];
+  snprintf(e_loader, sizeof(e_loader), "WINELOADER=%s", wine_bin);
+  snprintf(e_server, sizeof(e_server), "WINESERVER=%s", ws_bin);
+  snprintf(e_dllpath, sizeof(e_dllpath), "WINEDLLPATH=%s/lib/wine", wine_dir);
+  snprintf(e_ld, sizeof(e_ld),
+           "LD_LIBRARY_PATH=/CP/X11/lib:/CP/VK/lib:/LIB64:%s/lib:%s/lib/wine/x86_64-unix",
+           wine_dir, wine_dir);
+  snprintf(e_path, sizeof(e_path), "PATH=%s/bin:/bin", wine_dir);
+
+  /* Compact Wine env (same DLL overrides as winep5.c, <= 510 B total) */
+  char *w_env[] = {
+    "DISPLAY=:0",
+    e_loader,
+    e_server,
+    "WINEPREFIX=/tmp/pfx",
+    e_dllpath,
+    e_ld,
+    "WINEDLLOVERRIDES=d3d12,d3d12core,d3d11,dxgi=n,b;mscoree,mshtml=;winemenubuilder.exe=d",
+    "WINEDEBUG=" RTX_WINEDEBUG,
+    "HOME=/tmp",
+    e_path,
+    "VK_ICD_FILENAMES=/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json",
+    NULL
+  };
+
+  /* 1. Initialize Wine prefix without waiting on explorer dialog */
+  char *a_boot[] = {"wineboot", "-i", NULL};
+  run_wait(wine_bin, a_boot, w_env, "wineboot");
+
+  char vkcube_z[128], d3d12_z[128], vkcube_ux[128], d3d12_ux[128];
+  snprintf(vkcube_z, sizeof(vkcube_z), "%s\\vkcube.exe", z_p5);
+  snprintf(d3d12_z, sizeof(d3d12_z), "%s\\d3d12tri.exe", z_p5);
+  snprintf(vkcube_ux, sizeof(vkcube_ux), "%s/vkcube.exe", p5_dir);
+  snprintf(d3d12_ux, sizeof(d3d12_ux), "%s/d3d12tri.exe", p5_dir);
+
+  /* 2. Session keepalive + winprobe warm-up so explorer/winex11 load cleanly */
+  int keep_pid = -1;
+  if (file_exists(vkcube_ux) && check_env(w_env, "keepalive") == 0) {
+    char *a_idle[] = {"wine", vkcube_z, "--idle", "600", NULL};
+    const int fdmap[3][2] = {{0, 0}, {1, 1}, {2, 2}};
+    keep_pid = spawn_ex(wine_bin, a_idle, w_env, fdmap, 3);
+    int warm = 0;
+    for (int t = 1; t <= 8 && !warm; t++) {
+      char *a_wp[] = {"wine", vkcube_z, "--winprobe", NULL};
+      if (run_wait(wine_bin, a_wp, w_env, "winprobe") == 0) warm = 1;
+      else usleep(2000000);
+    }
+    log_line("WINE", warm ? "winex11 display driver loaded" : "winprobe warning (continuing)");
+  }
+
+  int bad = 0;
+  if (file_exists(vkcube_ux)) {
+    char *av[] = {"wine", vkcube_z, "15", "640", "480", NULL};
+    if (run_wait(wine_bin, av, w_env, "vkcube.exe") != 0) bad = 1;
+  }
+  if (file_exists(d3d12_ux)) {
+    char *av[] = {"wine", d3d12_z, "15", "640", "480", NULL};
+    if (run_wait(wine_bin, av, w_env, "d3d12tri.exe") != 0) bad = 1;
+  }
+
+  if (keep_pid > 0) {
+    kill(keep_pid, 9);
+    int st = 0;
+    waitpid(keep_pid, &st, 0);
+  }
+  if (file_exists(ws_bin)) {
+    char *a_k[] = {"wineserver", "-k", NULL};
+    run_wait(ws_bin, a_k, w_env, "wineserver-k");
+  }
+  return bad;
 }
 
 static int run_probes(void) {
@@ -149,15 +252,35 @@ static int run_probes(void) {
     "HOME=/EXT",
     NULL
   };
-  if (file_exists("/VKENUM.ELF")) {
-    char *av[] = {"/VKENUM.ELF", NULL};
-    if (run_wait("/VKENUM.ELF", av, vk_env, "VKENUM") != 0) bad = 1;
+  const char *vkenum = pick_first("/CP/VK/bin/vkenum", "/VKENUM.ELF");
+  if (vkenum) {
+    char *av[] = {(char *)vkenum, NULL};
+    if (run_wait(vkenum, av, vk_env, "VKENUM") != 0) bad = 1;
+  } else {
+    log_line("WARN", "vkenum probe missing");
   }
-  if (file_exists("/VKCUBEX.ELF")) {
-    char *av[] = {"/VKCUBEX.ELF", "--frames", "120", NULL};
-    if (run_wait("/VKCUBEX.ELF", av, vk_env, "VKCUBEX") != 0) bad = 1;
+
+  const char *vkinfo = pick_first("/CP/VK/bin/vulkaninfo", "/VULKANINFO.ELF");
+  if (vkinfo) {
+    char *av[] = {(char *)vkinfo, "--summary", NULL};
+    if (run_wait(vkinfo, av, vk_env, "VULKANINFO") != 0) bad = 1;
+  } else {
+    log_line("WARN", "vulkaninfo probe missing");
   }
-  if (file_exists("/GLPROBE.ELF")) {
+
+  const char *vkcubex = pick_first("/CP/VK/bin/vkcubex", "/VKCUBEX.ELF");
+  if (vkcubex) {
+    /* Windowed then fullscreen (exercises DRM_IOCTL_HOBBYOS_PRESENT zero-X-copy scanout) */
+    char *av_win[] = {(char *)vkcubex, "12", "640", "480", "fifo", NULL};
+    if (run_wait(vkcubex, av_win, vk_env, "VKCUBEX_WIN") != 0) bad = 1;
+    char *av_fs[] = {(char *)vkcubex, "12", "fs", "0", "immediate", NULL};
+    if (run_wait(vkcubex, av_fs, vk_env, "VKCUBEX_FS") != 0) bad = 1;
+  } else {
+    log_line("WARN", "vkcubex probe missing");
+  }
+
+  const char *glprobe = pick_first("/CP/VK/bin/gl_probe", "/GLPROBE.ELF");
+  if (glprobe) {
     char *gl_env[] = {
       "DISPLAY=:0",
       "LD_LIBRARY_PATH=/CP/X11/lib:/CP/VK/lib:/LIB64",
@@ -166,24 +289,14 @@ static int run_probes(void) {
       "LIBGL_DRIVERS_PATH=/CP/VK/lib/dri",
       NULL
     };
-    char *av[] = {"/GLPROBE.ELF", NULL};
-    if (run_wait("/GLPROBE.ELF", av, gl_env, "GLPROBE") != 0) bad = 1;
+    char *av[] = {(char *)glprobe, NULL};
+    if (run_wait(glprobe, av, gl_env, "GLPROBE") != 0) bad = 1;
+  } else {
+    log_line("WARN", "gl_probe missing");
   }
-  if (file_exists("/CP/WINE/bin/wine") && file_exists("/CP/P5/d3d12tri.exe")) {
-    char *w_env[] = {
-      "DISPLAY=:0",
-      "PATH=/CP/WINE/bin:/bin",
-      "LD_LIBRARY_PATH=/CP/X11/lib:/CP/VK/lib:/LIB64:/CP/WINE/lib",
-      "VK_ICD_FILENAMES=/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json",
-      "WINEPREFIX=/EXT/pfx",
-      "WINEDLLPATH=/CP/WINE/lib/wine",
-      "WINEDEBUG=" RTX_WINEDEBUG,
-      "HOME=/EXT",
-      NULL
-    };
-    char *av[] = {"/CP/WINE/bin/wine", "/CP/P5/d3d12tri.exe", NULL};
-    if (run_wait("/CP/WINE/bin/wine", av, w_env, "d3d12tri.exe") != 0) bad = 1;
-  }
+
+  if (run_wine_probes() != 0)
+    bad = 1;
   return bad;
 }
 
@@ -223,27 +336,40 @@ static int run_cp2077(void) {
     log_line("CP2077", "Cyberpunk2077.exe not found under /GAME");
     return -1;
   }
+  const char *wine_dir = file_exists("/CP/CP/WINE/bin/wine") ? "/CP/CP/WINE" : "/CP/WINE";
+  char wine_bin[96], wine_path[96], wine_ld[128], wine_dll[96], e_loader[96], e_server[96];
+  snprintf(wine_bin, sizeof(wine_bin), "%s/bin/wine", wine_dir);
+  snprintf(e_loader, sizeof(e_loader), "WINELOADER=%s", wine_bin);
+  snprintf(e_server, sizeof(e_server), "WINESERVER=%s/bin/wineserver", wine_dir);
+  snprintf(wine_path, sizeof(wine_path), "PATH=%s/bin:/bin", wine_dir);
+  snprintf(wine_ld, sizeof(wine_ld),
+           "LD_LIBRARY_PATH=/CP/X11/lib:/CP/VK/lib:/LIB64:%s/lib:%s/lib/wine/x86_64-unix",
+           wine_dir, wine_dir);
+  snprintf(wine_dll, sizeof(wine_dll), "WINEDLLPATH=%s/lib/wine", wine_dir);
   /* Compact environment strictly under HO_ENV_LEN (512 B) */
   char *cp_env[] = {
     "DISPLAY=:0",
-    "PATH=/CP/WINE/bin:/bin",
-    "LD_LIBRARY_PATH=/CP/X11/lib:/CP/VK/lib:/LIB64:/CP/WINE/lib",
+    e_loader,
+    e_server,
+    wine_dll,
+    wine_path,
+    wine_ld,
     "VK_ICD_FILENAMES=/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json",
     "WINEPREFIX=/EXT/pfx",
-    "WINEDLLOVERRIDES=d3d12,d3d12core,dxgi=n",
+    "WINEDLLOVERRIDES=d3d12,d3d12core,dxgi=n,b;mscoree,mshtml=;winemenubuilder.exe=d",
     "WINEDEBUG=" RTX_WINEDEBUG,
     "HOME=/EXT",
     "WINE_CPU_TOPOLOGY=" RTX_WINE_CPUS,
     NULL
   };
   char *av[] = {
-    "/CP/WINE/bin/wine",
+    wine_bin,
     exe,
     "--launcher-skip",
     "-intro-skip",
     NULL
   };
-  return run_wait("/CP/WINE/bin/wine", av, cp_env, "Cyberpunk2077");
+  return run_wait(wine_bin, av, cp_env, "Cyberpunk2077");
 }
 
 int main(int argc, char **argv) {
@@ -266,13 +392,16 @@ int main(int argc, char **argv) {
   if (RTX_EXPORT_RW[0])
     mount_nfs(RTX_EXPORT_RW, "/NFS");
 
-  /* Bind /CP/VK and /CP/X11 if caller expects canonical paths, and /EXT/fw */
+  /* Keep vfs_bind strictly within HobbyOS's 4-entry table:
+   * 1-2: /CP/VK & /CP/X11 (for hardcoded RPATH & ICD library_path)
+   * 3:   /LIB64 if missing from root FAT disk
+   * (Slot 4 reserved for RimWorld /NFS/RimWorldLinux_Data/Managed) */
   if (file_exists("/CP/CP/VK/lib/libvulkan_nouveau.so")) {
     vfs_bind("/CP/VK", "/CP/CP/VK");
     vfs_bind("/CP/X11", "/CP/CP/X11");
-    vfs_bind("/CP/WINE", "/CP/CP/WINE");
-    vfs_bind("/CP/P5", "/CP/CP/P5");
   }
+  if (!file_exists("/LIB64/libc.so.6") && file_exists("/CP/LIB64/libc.so.6"))
+    vfs_bind("/LIB64", "/CP/LIB64");
 
   int rc = 0;
   if (strcmp(mode, "probe") == 0) {
