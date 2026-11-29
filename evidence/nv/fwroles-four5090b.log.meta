@@ -1,0 +1,3 @@
+# tools/nv/fwroles-boot.sh 2026-11-29T18:42:25Z
+# PROV vmid=313 image_sha256=73fe581d63cfe6c149e639fb6b08959e894c59b3085bffa49af7293067da5b40 remote_sha256=73fe581d63cfe6c149e639fb6b08959e894c59b3085bffa49af7293067da5b40 image_match=1 PROV serial_inode=5898272 capture=/root/hobbyos5090/serial.capture.four5090b.log bytes=125314 pattern_seen=1 qm_after=stopped PROV vm=313 image=disk.img tag=four5090b utc=2026-11-29T18:42:24Z 
+# local sha256 of the kept capture: de62aada22b32660e248aea68890502986b99a813b4cf7fbdf4cf0cbe3285b87

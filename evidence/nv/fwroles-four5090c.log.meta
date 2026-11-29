@@ -1,0 +1,3 @@
+# tools/nv/fwroles-boot.sh 2026-11-29T18:48:19Z
+# PROV vmid=313 image_sha256=18733dbd72a3e855b0c78dc1fd8c04cc438b88eda9f191a382067677db169769 remote_sha256=18733dbd72a3e855b0c78dc1fd8c04cc438b88eda9f191a382067677db169769 image_match=1 PROV serial_inode=5898272 capture=/root/hobbyos5090/serial.capture.four5090c.log bytes=110485 pattern_seen=1 qm_after=stopped PROV vm=313 image=/home/nvcard/.hermes/profiles/nv-card/cache/scratch/disk-570rm.img tag=four5090c utc=2026-11-29T18:48:18Z 
+# local sha256 of the kept capture: f3043e74e2107890229ea7fce854a81be87912f77af173f66985e469cdc5cf4f

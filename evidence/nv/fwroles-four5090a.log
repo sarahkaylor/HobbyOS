@@ -1,0 +1,3027 @@
+[2J[001;001H[=3h[2J[001;001H[2J[001;001H[8;042;160t[2J[001;001H[2J[001;001H[8;056;240t[2J[001;001HBdsDxe: loading Boot0002 "UEFI QEMU NVMe Ctrl 1234 1" from PciRoot(0x0)/Pci(0x2,0x0)/Pci(0x0,0x0)/NVMe(0x1,00-00-00-00-00-00-00-00)
+BdsDxe: starting Boot0002 "UEFI QEMU NVMe Ctrl 1234 1" from PciRoot(0x0)/Pci(0x2,0x0)/Pci(0x0,0x0)/NVMe(0x1,00-00-00-00-00-00-00-00)
+[001;001H[001;001H[UART] lock @ 0x00000000732ef200
+[CONS] line-atomic console: diag=pf (build default)
+Booting AArch64 OS...
+[FPU] xsave=1 xcr0=0x7 size=832 mxcsr_mask=0x2FFFF
+[PVTLB] KVM steal time + PV TLB flush: on
+[DMAP] base=0xFFFF800000000000 ioremap=0xFFFF808000000000 alias=ok
+[MEMMAP] src=multiboot multiboot_rc=0 entries=18 e820_rc=0 e820_entries=4 e820_ram_in_map=0
+[MEMMAP]   0x0000000000000000-0x0000000000030000 type=1
+[MEMMAP]   0x0000000000030000-0x0000000000050000 type=2
+[MEMMAP]   0x0000000000050000-0x000000000009F000 type=1
+[MEMMAP]   0x000000000009F000-0x00000000000A0000 type=2
+[MEMMAP]   0x0000000000100000-0x0000000000812000 type=1
+[MEMMAP]   0x0000000000812000-0x0000000000813000 type=2
+[MEMMAP]   0x0000000000813000-0x000000007BCE6000 type=1
+[MEMMAP]   0x000000007BCE6000-0x000000007BDE6000 type=2
+[MEMMAP]   0x000000007BDE6000-0x000000007BEE6000 type=2
+[MEMMAP]   0x000000007BEE6000-0x000000007BF66000 type=2
+[MEMMAP]   0x000000007BF66000-0x000000007BF78000 type=3
+[MEMMAP]   0x000000007BF78000-0x000000007BFF8000 type=4
+[MEMMAP]   0x000000007BFF8000-0x000000007C000000 type=1
+[MEMMAP]   0x000000007C000000-0x0000000080000000 type=2
+[MEMMAP]   0x00000000E0000000-0x00000000F0000000 type=2
+[MEMMAP]   0x00000000FEFFC000-0x00000000FF000000 type=2
+[MEMMAP]   0x0000000100000000-0x0000000480000000 type=1
+[MEMMAP]   0x000000FD00000000-0x0000010000000000 type=2
+[MEMMAP]   e820 0x00000000FEFFC000-0x00000000FF000000 type=2
+[MEMMAP]   e820 0x000000FD00000000-0x0000010000000000 type=2
+[MEMMAP]   e820 0x0000000000000000-0x0000000080000000 type=1
+[MEMMAP]   e820 0x0000000100000000-0x0000000480000000 type=1
+[DMAP] ram above 8 GiB mapped_mib=10240 ranges=1
+MMU Initialized: Page Tables setup securely.
+VirtIO GPU: virtio-pci
+VirtIO GPU successfully initialized.
+Original CCB: 0x0000000000000047
+Modified CCB: 0x0000000000000047
+[INPUT] PS/2 mouse: IntelliMouse (wheel, 4-byte)
+[INPUT] vmmouse absolute pointer enabled
+VirtIO Input devices successfully initialized.
+[FRAME] hi ext=0x0x0000000200000000-0x0x0000000480000000 ram=1
+[FRAME] ram ext0=1 ext1=1
+[FRAME] frames=3997696 total_mib=15616 ext0=0x0x0000000020000000-0x0x0000000070000000 ext1=0x0x0000000100000000-0x0x0000000200000000 extents=3 hi_mib=10240 reserved=0
+[KERNEL] Activating secondary cores via LAPIC IPIs...
+[KERNEL] smp_init: copying trampoline code...
+[KERNEL] smp_init: trampoline copied.
+[KERNEL] smp_init: Sending INIT IPI to core 1...
+[KERNEL] smp_init: Waiting after INIT IPI...
+[KERNEL] smp_init: Sending STARTUP IPI...
+[KERNEL] smp_init: Waiting for core to acknowledge...
+start_scheduler called on CPU 1
+[KERNEL] Core 1 power-on acknowledged.
+[KERNEL] smp_init: Sending INIT IPI to core 2...
+[KERNEL] smp_init: Waiting after INIT IPI...
+[KERNEL] smp_init: Sending STARTUP IPI...
+[KERNEL] smp_init: Waiting for core to acknowledge...
+start_scheduler called on CPU 2
+[KERNEL] Core 2 power-on acknowledged.
+[KERNEL] smp_init: Sending INIT IPI to core 3...
+[KERNEL] smp_init: Waiting after INIT IPI...
+[KERNEL] smp_init: Sending STARTUP IPI...
+[KERNEL] smp_init: Waiting for core to acknowledge...
+start_scheduler called on CPU 3
+[KERNEL] Core 3 power-on acknowledged.
+[KERNEL] smp_init: Sending INIT IPI to core 4...
+[KERNEL] smp_init: Waiting after INIT IPI...
+[KERNEL] smp_init: Sending STARTUP IPI...
+[KERNEL] smp_init: Waiting for core to acknowledge...
+start_scheduler called on CPU 4
+[KERNEL] Core 4 power-on acknowledged.
+[KERNEL] smp_init: Sending INIT IPI to core 5...
+[KERNEL] smp_init: Waiting after INIT IPI...
+[KERNEL] smp_init: Sending STARTUP IPI...
+[KERNEL] smp_init: Waiting for core to acknowledge...
+start_scheduler called on CPU 5
+[KERNEL] Core 5 power-on acknowledged.
+[KERNEL] smp_init: Sending INIT IPI to core 6...
+[KERNEL] smp_init: Waiting after INIT IPI...
+[KERNEL] smp_init: Sending STARTUP IPI...
+[KERNEL] smp_init: Waiting for core to acknowledge...
+start_scheduler called on CPU 6
+[KERNEL] Core 6 power-on acknowledged.
+[KERNEL] smp_init: Sending INIT IPI to core 7...
+[KERNEL] smp_init: Waiting after INIT IPI...
+[KERNEL] smp_init: Sending STARTUP IPI...
+[KERNEL] smp_init: Waiting for core to acknowledge...
+start_scheduler called on CPU 7
+[KERNEL] Core 7 power-on acknowledged.
+[NFSIO] bytes=0x0x0000000000000000 rpcs=0x0x0000000000000000 ms=0x0x0000000000000000
+[KERNEL] LAPIC timer rate: 63561 counts/ms, TSC rate: 4200256 ticks/ms (PIT-counter calibrated)
+Found NVMe controller on PCI bus!
+PCI Config Space of NVMe:
+0x0000000000101B36 0x0000000000100007 0x0000000001080202 0x0000000000000000 
+0x0000000086000004 0x0000000000000000 0x0000000000000000 0x0000000000000000 
+0x0000000000000000 0x0000000000000000 0x0000000000000000 0x0000000011001AF4 
+0x0000000000000000 0x0000000000000040 0x0000000000000000 0x000000000000010B 
+NVMe BAR0 Phys: 0x0000000086000000 (Mapped to Virtual: 0xFFFF808000200000)
+[BLKQ] mmio win=0x0000000086000000-0x0000000086200000 bar_in_pool=0 alias_read=0x000000000F0107FF cap=0x000000000F0107FF hole_allocs=0
+Resetting controller, waiting for CSTS.RDY = 0...
+Controller reset complete!
+Enabling controller... CC=0x0000000000460001 CSTS=0x0000000000000001
+[BLKQ] mmio cc=0x0000000000460001 csts=0x0000000000000001 intms=0x0000000000000000 intmc=0x0000000000000000 asqt=0 acqh=0 was_cc=0x0000000000000000 was_csts=0x0000000000000000 n=1 cpu=0 ms=7286
+Controller enabled successfully!
+[BLKI] nvme ioq depth=16 sq_tail=0 cq_head=0 phase=1 sq_db=0xFFFF808000201008 cq_db=0xFFFF80800020100C create=0
+[BLKQ] ns nsid=1 nsze=0x0000000000200000 lbads=9 flbas=0 vid=0x0x0000000000001B36/0x0x0000000000001AF4
+NVMe driver initialized successfully!
+VirtIO Block successfully initialized.
+[BLKQ] mmio cc=0x0000000000460001 csts=0x0000000000000001 intms=0x0000000000000000 intmc=0x0000000000000000 asqt=1 acqh=1 was_cc=0x0000000000460001 was_csts=0x0000000000000001 n=2 cpu=0 ms=7295
+[FAT16] FAT resident in RAM
+FAT-16 filesystem successfully initialized.
+[VIRTIO_NET] Legacy VirtIO network device not found!
+VirtIO Network initialization failed!
+[RDMA] Remote PCIe sharing is INACTIVE (no startup parameter).
+[ACPI] fw_cfg rsdp addr=0x0000000020445352 size=20
+[ACPI] no valid RSDP in the first 1 MiB of low memory
+[ACPI] fw_cfg rsdp addr=0x0000000020445352 size=20
+[ACPI] no valid RSDP in the first 1 MiB of low memory
+[PCI] transport=legacy-cf8 base=0x0000000000000CF8 (no MCFG)
+[NV] found 0x00000000000010DE:0x0000000000002B85 at 2:0.0 subsys 0x00000000000010DE:0x0000000000002057
+[PCI] 2:0.0 vendor=0x00000000000010DE device=0x0000000000002B85 class=3:0:0 hdr=0x0000000000000080 subsys=0x00000000000010DE:0x0000000000002057
+[PCI]   bar0 base=0x0000000080000000 size=0x0000000004000000 mem
+[PCI]   bar1 base=0x0000380800000000 size=0x0000000800000000 mem 64bit prefetch
+[PCI]   bar3 base=0x0000381000000000 size=0x0000000002000000 mem 64bit prefetch
+[PCI]   bar5 base=0x0000000000007000 size=0x0000000000000080 io
+[PCI]   msix table_size=9 bar=0 offset=0x0000000000B90000 table=0x0000000080B90000 pba=0x0000000080BA0000
+[PCI]   msi capable
+[PCI]   pcie capable
+[NV] bar1 window mapped 0x0000000040000000 of 0x0000000800000000 bytes
+[NV] id boot0=0x000000001B2000A1 boot1=0x0000000000000000 chipset=0x00000000000001B2 gpu=GB202 stepping=161 gsp=required
+[NV] pmc enable=0x0000000040000000 intr=0x000000000080CB88 pbus_intr=0x00000000BADF1100 (timer not gated by PMC_ENABLE on this chip)
+[NV] ptimer t0=0x18EC97D67E581760 t1=0x18EC97D67EA45440 dticks=0x00000000004C3CE0 dus=0x0000000000001388 hz~999MHz
+[NV] pmu_reset pre_caps2=0x00000000BADF4100 post_caps2=0x00000000BADF4100
+[NV] pmc_enable=0x0000000040000000 ->0x0000000050000000 (bit28 set: the vendor's 0x50000000)
+[NV-BLK] census pmu base=0x000000000010A000 caps=0x00000000BADF4100 caps2=0x00000000BADF4100 ctl=0x00000000BADF4100 busy=0x00000000BADF4100 => fenced/unreadable (in-reset) -- not in-reset
+[NV-BLK] census gsp base=0x0000000000110000 caps=0x00000000BADF4100 caps2=0x00000000BADF4100 ctl=0x00000000BADF4100 busy=0x00000000BADF4100 => fenced/unreadable (in-reset) -- not in-reset
+[NV-BLK] census sec2 base=0x0000000000840000 caps=0x00000000BADF4100 caps2=0x00000000BADF4100 ctl=0x00000000BADF4100 busy=0x00000000BADF4100 => fenced/unreadable (in-reset) -- not in-reset
+[NV-BLK] census pfsp base=0x00000000008F0000 caps=0x0000000080420100 caps2=0x00000000F2101136 ctl=0x00000000BADF5620 busy=0x00000000BADF5620 => decodes (ctl-fenced)
+[NV-BLK] decision mixed: not every block answered the in-reset code; the per-block rows are the answer and no blanket verdict is claimed
+[NV] falcon pmu base=0x000000000010A000 ver=0 caps=0x00000000BADF4100 caps2=0x00000000BADF4100 ctl=0x00000000BADF4100 busy=0x00000000BADF4100 fenced
+[NV] falcon gsp base=0x0000000000110000 ver=0 caps=0x00000000BADF4100 caps2=0x00000000BADF4100 ctl=0x00000000BADF4100 busy=0x00000000BADF4100 fenced
+[NV] falcon sec2 base=0x0000000000840000 ver=0 caps=0x00000000BADF4100 caps2=0x00000000BADF4100 ctl=0x00000000BADF4100 busy=0x00000000BADF4100 fenced
+[NV-PFSP] base=0x00000000008F0000 ver=6 state=ctl-fenced caps=0x0000000080420100 caps2=0x00000000F2101136 ctl=0x00000000BADF5620 busy=0x00000000BADF5620 ucode=0x000000000000044C version=4.76 g2=0x000000000000009F,0x0000000000000000,0x0000000000000000,0x000000000000000A g3=0x0000000000000009,0x000000000000044C,0x0000000000000000,0x0000000000000000
+/FSPCH.CFG
+[NV-GB202FSP] start base=0x00000000008F0000 variant=map+packet map=kern_fsp_nvoc.c binds GB202->*_GH100; EMEMC/EMEMD/QUEUE/MSGQ at +0x2AC0/+0x2C00/+0x2C80
+[NV-GB202FSP] rd off=0x0000000000AD00BC name=fsp_boot_complete v=0x00000000000000FF
+[NV-GB202FSP] rd off=0x00000000008F0334 name=ucode_ver v=0x000000000000044C
+[NV-GB202FSP] rd off=0x00000000008F0320 name=scratch_g2_0 v=0x000000000000009F
+[NV-GB202FSP] rd off=0x00000000008F032C name=scratch_g2_3 v=0x000000000000000A
+[NV-GB202FSP] rd off=0x00000000008F0108 name=caps v=0x0000000080420100
+[NV-GB202FSP] rd off=0x00000000008F012C name=caps2 v=0x00000000F2101136
+[NV-GB202FSP] rd off=0x00000000008F0100 name=ctl v=0x00000000BADF5620
+[NV-GB202FSP] rd off=0x00000000008F004C name=busy v=0x00000000BADF5620
+[NV-GB202FSP] rd off=0x00000000008F0240 name=sec_mode v=0x00000000BADF5620
+[NV-GB202FSP] shape off=0x00000000008F2A00 v=0x0000000000000000
+[NV-GB202FSP] shape off=0x00000000008F2A24 v=0x000000000000007F
+[NV-GB202FSP] shape off=0x00000000008F2A48 v=0x0000000000000011
+[NV-GB202FSP] shape off=0x00000000008F2A4C v=0x0000000000000000
+[NV-GB202FSP] shape off=0x00000000008F2A50 v=0x0000000000000000
+[NV-GB202FSP] shape off=0x00000000008F2A54 v=0x0000000000000000
+[NV-GB202FSP] shape off=0x00000000008F2A58 v=0x0000000000000000
+[NV-GB202FSP] shape off=0x00000000008F2A5C v=0x0000000000000000
+[NV-GB202FSP] shape off=0x00000000008F2A60 v=0x0000000000000000
+[NV-GB202FSP] shape off=0x00000000008F2A64 v=0x0000000000000000
+[NV-GB202FSP] shape off=0x00000000008F2A68 v=0x0000000000000000
+[NV-GB202FSP] shape off=0x00000000008F2A6C v=0x0000000000000000
+[NV-GB202FSP] shape lo=0x00000000008F2A00 hi=0x00000000008F2D00 words=192 not-a-sentinel=158 transitions=38 first=0x0000000000000000 verdict=decodes
+[NV-GB202FSP] rd off=0x00000000008F2C00 name=queue_head0 v=0x0000000000000000
+[NV-GB202FSP] rd off=0x00000000008F2C04 name=queue_tail0 v=0x0000000000000000
+[NV-GB202FSP] rd off=0x00000000008F2C80 name=msgq_head0 v=0x0000000000000000
+[NV-GB202FSP] rd off=0x00000000008F2C84 name=msgq_tail0 v=0x0000000000000000
+[NV-GB202FSP] rd off=0x00000000008F2AC0 name=ememc0 v=0x000000000200001C
+[NV-GB202FSP] rd off=0x00000000008F2AC4 name=ememd0 v=0x0000000000000000
+[NV-GB202FSP] wr off=0x00000000008F2AC0 name=ememc0 orig=0x0000000002000020 sent=0x0000000001000044 rb=0x0000000001000044 verdict=landed rb2=0x0000000002000020 restored=ok
+[NV-GB202FSP] wr off=0x00000000008F0040 name=mailbox0 orig=0x0000000000000000 sent=0x00000000A5A51234 rb=0x00000000A5A51234 verdict=landed rb2=0x0000000000000000 restored=ok
+[NV-GB202FSP] wr off=0x00000000008F0044 name=mailbox1 orig=0x0000000000000000 sent=0x00000000A5A51234 rb=0x00000000A5A51234 verdict=landed rb2=0x0000000000000000 restored=ok
+[NV-GB202FSP] wr off=0x00000000008F032C name=scratch_g2_3 orig=0x000000000000000A sent=0x00000000A5A51234 rb=0x000000000000000A verdict=dropped rb2=0x000000000000000A restored=ok
+[NV-GB202FSP] wr off=0x00000000008F2C80 name=msgq0 orig=0x0000000000000000 sent=0x0000000000000004 rb=0x0000000000000004 verdict=landed rb2=0x0000000000000000 restored=ok
+[NV-GB202FSP] wr off=0x00000000008F2C84 name=msgq0 orig=0x0000000000000000 sent=0x0000000000000004 rb=0x0000000000000004 verdict=landed rb2=0x0000000000000000 restored=ok
+[NV-GB202FSP] wr off=0x00000000008F2C00 name=queue0 orig=0x0000000000000000 sent=0x0000000000000004 rb=0x0000000000000004 verdict=landed rb2=0x0000000000000000 restored=ok
+[NV-GB202FSP] wr off=0x00000000008F2C04 name=queue0 orig=0x0000000000000000 sent=0x0000000000000004 rb=0x0000000000000004 verdict=landed rb2=0x0000000000000000 restored=ok
+[NV-GB202FSP] later qh=0x0000000000000000 qt=0x0000000000000000 mh=0x0000000000000000 mt=0x0000000000000000 g2_3=0x000000000000000A (after 50 ms of PTIMER)
+[NV-GB202FSP] send pre t_us=0 qh=0x0000000000000000 qt=0x0000000000000000 mh=0x0000000000000000 mt=0x0000000000000000
+[NV-GB202FSP] send idle=yes (kfspCanSendPacket_GH100: QUEUE_HEAD==TAIL and MSGQ_HEAD==MSGQ_TAIL)
+[NV-GB202FSP] send ememc wr=0x0000000001000000 rb=0x0000000001000000 offs=0
+[NV-GB202FSP] send ememd words=3 off_start=0 off_end=3 advanced=3 verdict=autoincrement-ok (the port's own counter, the vendor HAL's NV_ASSERT)
+[NV-GB202FSP] send qt=0x0000000000000008 qh=0x0000000000000000 (read back after the HEAD write, which is the interrupt)
+[NV-GB202FSP] tl t_us=0 qh=0x0000000000000000 qt=0x0000000000000008 mh=0x0000000000000000 mt=0x0000000000000014
+[NV-GB202FSP] tl t_us=50 qh=0x0000000000000000 qt=0x0000000000000008 mh=0x0000000000000000 mt=0x0000000000000014
+[NV-GB202FSP] tl t_us=200 qh=0x0000000000000000 qt=0x0000000000000008 mh=0x0000000000000000 mt=0x0000000000000014
+[NV-GB202FSP] tl t_us=1000 qh=0x0000000000000000 qt=0x0000000000000008 mh=0x0000000000000000 mt=0x0000000000000014
+[NV-GB202FSP] tl t_us=5000 qh=0x0000000000000000 qt=0x0000000000000008 mh=0x0000000000000000 mt=0x0000000000000014
+[NV-GB202FSP] tl t_us=20000 qh=0x0000000000000000 qt=0x0000000000000008 mh=0x0000000000000000 mt=0x0000000000000014
+[NV-GB202FSP] tl t_us=100000 qh=0x0000000000000000 qt=0x0000000000000008 mh=0x0000000000000000 mt=0x0000000000000014
+[NV-GB202FSP] tl t_us=300000 qh=0x0000000000000000 qt=0x0000000000000008 mh=0x0000000000000000 mt=0x0000000000000014
+[NV-GB202FSP] preack qh=0x0000000000000000 qt=0x0000000000000008 tail_written=0x0000000000000008 head_acked=no first_resp_us=0
+[NV-GB202FSP] recv head=0x0000000000000000 tail=0x0000000000000014 size=24 dwords=6 (MSGQ_HEAD!=MSGQ_TAIL: the SP moved a word of its own)
+[NV-GB202FSP] recv ememc=0x0000000002000000
+[NV-GB202FSP] recv i=0 v=0x00000000C0000000
+[NV-GB202FSP] recv i=1 v=0x000000001510DE7E
+[NV-GB202FSP] recv i=2 v=0x0000000000000001
+[NV-GB202FSP] recv i=3 v=0x0000000000000016
+[NV-GB202FSP] recv i=4 v=0x0000000000000000
+[NV-GB202FSP] recv i=5 v=0x0000000000000020
+[NV-GB202FSP] recv ememc_end=0x0000000002000018
+[NV-GB202FSP] postack qh=0x0000000000000000 qt=0x0000000000000000 idle=yes idle_us=200
+[NV-GB202FSP] second resp_us=50 (a second request over the same channel)
+[NV-GB202FSP] second head=0x0000000000000000 tail=0x0000000000000014 size=24 dwords=6 (MSGQ_HEAD!=MSGQ_TAIL: the SP moved a word of its own)
+[NV-GB202FSP] second ememc=0x0000000002000000
+[NV-GB202FSP] second i=0 v=0x00000000C0000000
+[NV-GB202FSP] second i=1 v=0x000000001510DE7E
+[NV-GB202FSP] second i=2 v=0x0000000000000001
+[NV-GB202FSP] second i=3 v=0x0000000000000016
+[NV-GB202FSP] second i=4 v=0x0000000000000000
+[NV-GB202FSP] second i=5 v=0x0000000000000020
+[NV-GB202FSP] second ememc_end=0x0000000002000018
+[NV-GB202FSP] second postack qh=0x0000000000000000 qt=0x0000000000000000
+[NV-GB202FSP] verdict=sp-answered consumed=1 answered=1 autoinc=1 resp_dwords=6
+[NV-GB202FSP] end qh=0x0000000000000000 qt=0x0000000000000000 mh=0x0000000000000000 mt=0x0000000000000000
+/COT.CFG
+/RM.CFG
+[NV-FSPCOT] rung=gsp-rm launcher=fmc chosen-by=[NV-FSPCOT] /RM.CFG[NV-FSPCOT]  chip=GB202[NV-FSPCOT]  fmc=GB2FMC.BIN[NV-FSPCOT]  -- this part has no booter_load, so the host has no SEC2 write to make; the FMC is started by the FSP under an authenticated COT
+/RM.CFG
+[NV-FSPRM] start gsp=rm mode=1[NV-FSPCOT]  files=/NVIDIA/GSP/{GB2FMC.BIN[NV-FSPCOT] ,BOOTIMG.BIN[NV-FSPCOT] ,GB2RM.BIN[NV-FSPCOT] ,.fwsignature_gb20x[NV-FSPCOT] } (chip=GB202[NV-FSPCOT]  from nv_fw_row_for_chipset; mode 63/64/66 overrides the FMC with FMC615.BIN and the boot image with BOOT615.BIN; modes 13/65/67 override the FMC with FMCV.BIN)
+pre therm-boot-complete=0x00000000000000FF fsp-ucode-ver=0x000000000000044C
+[NV-FSPCOT] gsp pre hwcfg2=0x00000000BADF4100 m0=0x00000000BADF4100 m1=0x00000000BADF4100 cpuctl=0x00000000BADF4100 rvctl=0x00000000BADF4100 rpc=0x00000000BADF4100 fmccode=0x00000000BADF4100 fmcdata=0x00000000BADF4100 pkc=0x00000000BADF4100 dmacfg=0x00000000BADF4100 gmb0=0x00000000BADF4100
+[NV-DMA] map phys=0x0000000204C0B000 bus=0x0000000204C0B000 pages=49 identity=1
+[NV-FSPCOT] fmc bytes=199820[NV-FSPCOT]  sections=image,hash,signature,publickey image=199240 hash=48 signature=96 publickey=97
+fmc image bytes=199240 fmc img_d0=0x0000000000480403 img_d1=0x0000000000030A00
+[NV-DMA] map phys=0x0000000204C6D000 bus=0x0000000204C6D000 pages=18318 identity=1
+[BLKTOKW] waits=603 halts=0 ipis=0 mean_us=0 max_us=1 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=603,0,0,0,0,0
+[BLKTOKW] waits=681 halts=0 ipis=0 mean_us=0 max_us=1 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=681,0,0,0,0,0
+gsprm bytes=75028464 bus=0x0000000204C6D000
+[NV-FSPCOT]  sig section=.fwsignature_gb20x off=0x000000000478506F size=0x0000000000001000
+[NV-DMA] map phys=0x000000020DB89000 bus=0x000000020DB89000 pages=1 identity=1
+sig bytes=4096
+[NV-FSPCOT] load BOOTIMG.BIN[NV-FSPCOT]  failed (wrong size for this mode) -- no COT sent
+verdict=no-bootimg-file
+[NV-DMA] unmap phys=0x0000000204C6D000 pages=18318
+[NV-DMA] unmap phys=0x000000020DB89000 pages=1
+[NV-DMA] unmap phys=0x0000000204C0B000 pages=49
+[NV-GSP] probe wpr2 lo=0x000000007FFFFE00 hi=0x0000000000000000 readprot=0x000000000884CB8F (LO/HI are a start/END pair in 4 KiB units)
+[NV-GSP] probe wpr2 span_kib=0x0000000000000000 verdict=hi-is-zero (region not established); still: the booter builds it, the host never writes these.
+[NV-GSP] probe moves a=0x000000007FFFF000 b=0x0000000000000000 (this pair changes across init; identity unexplained)
+[NV-GSP] no gsp window (not-present): the falcon window does not decode on this part, so the falcon-side words are not readable; the WPR2/MOVES rows above are PFB reads and stand
+[NV-VBIOS] expansion rom bar=0x00000000FFF80000 (disabled; using the PROM aperture)
+[NV-VBIOS] prom[0]=0x0000000000000E4C fixed0=0x00000000FFC00E4C
+[NV-VBIOS] pci rom image sig=0x0000000000000E4C NOT 0xAA55 (scan may be wrong)
+[NV-VBIOS] BIT at=0x0000000000038DF0 hdr=12 stride=6 entries=20
+[NV-VBIOS] token70 ver=2 table_ptr=0x00000000FFFFFFFF[NV-VBIOS] images: img0=0x0000000001257800 efi=0x000000000175BE00 b2=0x00000000029B3600 type2=0x0000000000000000 shift=0x000000000175BE00
+[NV-VBIOS] image chain does not validate; refusing to translate pointers with a guessed shift
+[NV-FW] row chipset=0x00000000000001B2 chip=GB202 loader=GB2LOAD.BIN booter=none fmc=GB2FMC.BIN rm=GB2RM.BIN sig=.fwsignature_gb20x (keyed by PMC_BOOT_0 chipset; 8.3 names, one set per chipset)
+[NV-FW] booter skipped: this chipset's row has no booter role (the FSP authenticates the FMC instead; no booter_load exists for GB202)
+[NV-DMA] map phys=0x000000020DB89000 bus=0x000000020DB89000 pages=50 identity=1
+[NV-GSP] fw GB2LOAD.BIN bytes=200812 phys=0x000000020DB89000 bus=0x000000020DB89000 head=2396a219 tail=aa693aa5 hash_us=380992
+[NV-DMA] unmap phys=0x000000020DB89000 pages=50
+[NV-DMA] map phys=0x000000020DBED000 bus=0x000000020DBED000 pages=50 identity=1
+[NV-DMA] map phys=0x000000020DC1F000 bus=0x000000020DC1F000 pages=18318 identity=1
+[NV-GSP] fw GB2RM.BIN bytes=75028464 phys=0x000000020DC1F000 bus=0x000000020DC1F000 head=46288950 tail=04453b38
+[NV-FW] caps bytes=75028464 blob_max=134217728 blob=within nsig=10 sig_max=12 sigs=within
+[NV-FW] rm version=580.178.04 nsig=10 sigs=.fwsignature_gb20y,.fwsignature_cc_gb20x,.fwsignature_gb20x,.fwsignature_cc_gb10x,.fwsignature_gb10y,.fwsignature_gb10x,.fwsignature_cc_gh100,.fwsignature_gh100,.fwsignature_ad10x,.fwsignature_ga10x
+[NV-FW] rm kernels=kernel_gb10y.elf,kernel_gb20y.elf,kernel_gb20x.elf,kernel_gh100.elf,kernel_ga10x.elf,kernel_gb10x.elf
+[NV-FW] sig chipset=0x00000000000001B2 row=.fwsignature_gb20x rc=0 section=.fwsignature_gb20x off=0x000000000478506F size=0x0000000000001000 src=row
+[NV-FW] check chip=GB202 sig=.fwsignature_gb20x present=1 module=kernel_gb20x.elf=present fwimage off=0x0000000000000040 size=0x0000000004783000 sigs=10
+[NV-GSP] sig[0] .fwsignature_gb20y off=0x000000000478306F size=0x0000000000001000
+[NV-GSP] sig[1] .fwsignature_cc_gb20x off=0x000000000478406F size=0x0000000000001000
+[NV-GSP] sig[2] .fwsignature_gb20x off=0x000000000478506F size=0x0000000000001000
+[NV-GSP] sig[3] .fwsignature_cc_gb10x off=0x000000000478606F size=0x0000000000001000
+[NV-GSP] sig[4] .fwsignature_gb10y off=0x000000000478706F size=0x0000000000001000
+[NV-GSP] sig[5] .fwsignature_gb10x off=0x000000000478806F size=0x0000000000001000
+[NV-GSP] sig[6] .fwsignature_cc_gh100 off=0x000000000478906F size=0x0000000000001000
+[NV-GSP] sig[7] .fwsignature_gh100 off=0x000000000478A06F size=0x0000000000001000
+[NV-GSP] sig[8] .fwsignature_ad10x off=0x000000000478B06F size=0x0000000000001000
+[NV-GSP] sig[9] .fwsignature_ga10x off=0x000000000478C06F size=0x0000000000001000
+[NV-GSP] radix3 slide .fwimage down by 0x0000000000000040 inside its own frames (no second 38 MB buffer)
+
+[NV-GSP] layout start=0x00000005F8700000 end=0x00000005FE400000 heap=0x0000000001375000
+[NV-GSP] layout image=0x00000005F9B75000 bootbin=0x00000005FE2F8000 frts=0x00000005FE300000 (every field matches the contract's AD102 table)
+[NV-DMA] map phys=0x00000002123AD000 bus=0x00000002123AD000 pages=38 identity=1
+
+[NV-GSP] radix3 root_bus=0x00000002123AD000 pages=38 maps 18307 image pages at bus=0x000000020DC1F000 phys=0x000000020DC1F000 (stage 3)
+[NV-GSP] meta sig .fwsignature_gb20x at 0x00000002123A406F
+[NV-DMA] map phys=0x00000002123D3000 bus=0x00000002123D3000 pages=1 identity=1
+[NV-GSP] meta 256B magic ok wpr=0x00000005F8700000..0x00000005FE400000 radix3=0x00000002123AD000 elf=0x0000000004783000 verified=0 block_phys=0x00000002123D3000 block_bus=0x00000002123D3000
+[NV-GSP] stage5 launch=fmc chip=GB202 (row has no booter role: no booter_load exists for this part, so the SEC2 stage is not attempted; the FMC is the launcher and the [NV-FSPRM] rows quote the container that was sent)
+[NV-DEC] census r0x0000000000000200=0x0000000050000000 r0x0000000000122310=0x0000000000000016 r0x000000000012232C=0x00000000FFFFFFFF r0x0000000000122330=0x00000000FFFFFFFF r0x0000000000122334=0x00000000FFFFFFFF r0x0000000000122348=0x00000000FFFFFFFF
+[NV-DEC] post-pmc caps2=0x00000000BADF4100 ver=0 gsp_present=0
+[NV-MAP] one char per 64B block, F=fence word -=all ones .=a read
+[NV-MAP] gsp 0x110000 ................................................................
+[NV-MAP] sec2 0x840000 ................................................................
+[NV-MAP] pmu 0x10A000 ................................................................
+[NV-PROBE] write-lands baseline=0x00000000BADF4100/0x00000000BADF4100 wrote 0xa5a51234 -> 0x00000000BADF4100 wrote 0x5a5a4321 -> 0x00000000BADF4100 restored=0x00000000BADF4100
+[NV-PROBE] verdict=UNEXPECTED (neither a landing nor a zero): do not build on this register
+[NV-DMA] map phys=0x00000002123D4000 bus=0x00000002123D4000 pages=129 identity=1
+[NV-RPC] stage=block bus=0x00000002123D4000 phys=0x00000002123D4000 pages=129 pte0=0x00000002123D4000 pte128=0x0000000212454000 identity=1
+[NV-DMA] map phys=0x0000000212455000 bus=0x0000000212455000 pages=1 identity=1
+[NV-DMA] map phys=0x0000000212456000 bus=0x0000000212456000 pages=1 identity=1
+[NV-DMA] map phys=0x0000000212457000 bus=0x0000000212457000 pages=3 identity=1
+[NV-ARG] stage=args bus=0x0000000212455000 phys=0x0000000212455000 magic=0x0000000020505347 size=0x00000000000000C8
+[NV-ARG] stage=args mq sharedMemPhysAddr=0x00000002123D4000 pte0=0x00000002123D4000 equal=1
+[NV-ARG] stage=args mq cmd=0x0000000000001000 stat=0x0000000000041000 hdr=0x0000000000000030 min=0x0000000000001000 max=0x0000000000010000 halign=0x0000000000000004 ealign=0x000000000000000C pte_count=129
+[NV-ARG] stage=args crosscheck=OK (the page in memory describes the block this boot built)
+[NV-ARG] stage=libos bus=0x0000000212456000 phys=0x0000000212456000 entries=4
+[NV-ARG] stage=libos[0] id=LOGINIT. pa=0x0000000212457000 size=0x0000000000001000 kind=1 loc=1
+[NV-ARG] stage=libos[1] id=LOGINTR. pa=0x0000000212458000 size=0x0000000000001000 kind=1 loc=1
+[NV-ARG] stage=libos[2] id=LOGRM... pa=0x0000000212459000 size=0x0000000000001000 kind=1 loc=1
+[NV-ARG] stage=libos[3] id=RMARGS.. pa=0x0000000212455000 size=0x0000000000001000 kind=1 loc=1
+[NV-ARG] stage=log[0] pa=0x0000000212457000 size=0x0000000000001000 put=0x00000002123D4000 hdr=valid prefix=INIT version=0x0000000000000002
+[NV-ARG] stage=log[1] pa=0x0000000212458000 size=0x0000000000001000 put=0x00000002123D4000 hdr=valid prefix=INTR version=0x0000000000000002
+[NV-ARG] stage=log[2] pa=0x0000000212459000 size=0x0000000000001000 put=0x00000002123D4000 hdr=valid prefix=RM version=0x0000000000000002
+[NV-ARG] stage=mailbox0 bus=0x0000000212456000 lo=0x0000000012456000 hi=0x0000000000000002 readback=0xBADF4100BADF4100 (a state fact, not a firmware ack: nothing gates on it)
+[NV-RPC] stage=publish base=0x00000002123D4000 pages=129 programmed=0x00000002123D4000 args=0x0000000212455000 libos=0x0000000212456000 mailbox_read=0xBADF4100BADF4100 match=1
+[NV-ARG] stage=status bus=0x00000002123D4000 off=0x0000000000041000 zero=8/8 w0=0x0000000000000000 w1=0x0000000000000000 w2=0x0000000000000000 w3=0x0000000000000000 w4=0x0000000000000000 w5=0x0000000000000000 w6=0x0000000000000000 w7=0x0000000000000000 (publishing did not counterfeit the peer's first write)
+[NV-RPC] stage=link linked=0 peer=none (status header still zero: RM has not started; doorbell withheld, doorbells=0)
+[NV-RPC] stage=link bus=0x00000002123D4000 linked=0 swapped=1 wr=0 rd=0 prd=0 pw=0 txseq=0 rxseq=0
+[NV-RPC] peer=none
+[NV-DMA] unmap phys=0x00000002123AD000 pages=38
+[NV-DMA] unmap phys=0x000000020DC1F000 pages=18318
+[NV-DMA] unmap phys=0x000000020DBED000 pages=50
+[NV] state=timer chip=GB202 bar0=0x0000000080000000 bar0size=0x0000000004000000 bar1=0x0000380800000000 bar1size=0x0000000800000000 bar3=0x0000381000000000 bar3size=0x0000000002000000 falcons=0x0000000000000000 vec=0 gsp=required
+[PCI] msix enabled bus=2 slot=0 func=0 vector=160
+[NV] msix table programmed vec=160 entries=9 (function masked until GSP owns interrupts)
+
+--- Parallel Program Loading ---
+Mode: TEST - Running automated tests...
+Inside process_create: acquiring lock...
+Inside process_create: lock released. pid=1 block_idx=1
+Inside process_create: clearing memory at 0x0000000022000000
+Inside process_create: kmemset done.
+[GB-032] SDL test-app exec: SKIP (GB-013 compat exec leg not open; app + static-PIE ELF props proven on host by sdl_test_app_test_host)
+start_scheduler called on CPU 0
+/WAVE.CFG
+[WAVE-TRY] SUBPRB.BIN
+Loading program for scheduler (v2 AS): SUBPRB.BIN
+Inside process_create: acquiring lock...
+Inside process_create: lock released. pid=2 block_idx=-1
+/SUBPRB.BIN
+v2 loader: image mapped (lazy), bytes=68536 pages=17 first=in elap=8ms
+v2 loader: PID=2 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[ARRIVED] SUBPRB.BIN rc>0
+[WAVE-TRY] SHTEST.BIN
+Loading program for scheduler (v2 AS): SHTEST.BIN
+Inside process_create: acquiring lock...
+[PFK] t=18404 dt=0 n=1 us=11 kmode=0 rep=0 img=1/11/11
+Inside process_create: lock released. pid=3 block_idx=-1
+[PFH] t=18404 all=0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0 file=0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+/SHTEST.BIN
+[PFL] t=18404 lw=0/0 lh=0/0 vml=28/w=1/0@1256/h=6/1@498 zero=30/9/0 fresh=0/0 shoot=0/0/0/cpus=0 warm=36 zp=0/27/0
+[PFI] t=18404 pf=1/11/11 tmr=0/0/0 ipi=0/0/0 oth=0/0/0
+[PFR] t=18404 t32_cons=1124/210/2 t32_sample=1124/544/12 t32_rest=1124/117580/61163 t32_census=2/2669/1339
+[PFT] t=18404 top=2:11:0:SUBPRB.BIN
+[SUBPRB] start
+A mkdir /SUB1 r=0 errno=0 
+A mkdir /SUB1/SUB2 r=0 errno=0 
+A chdir r=0 errno=0  cwd="/SUB1/SUB2"
+/SUB1/SUB2/nested.txt
+B create fd=3 errno=0 wrote=14 
+/SUB1/SUB2/nested.txt
+B reread fd=3 errno=0 got=14  data="probe-content\n"
+/SUB1/SUB2/nested.txt
+C abs fd=3 errno=0 got=14 
+Inside process_create: acquiring lock...
+Inside process_create: lock released. pid=4 block_idx=2
+Inside process_create: clearing memory at 0x0000000024000000
+Inside process_create: kmemset done.
+[WAVE-TRY] CAT.BIN
+Loading program for scheduler (v2 AS): CAT.BIN
+[GB095-FD] CAT.BIN stderr_fd=-1 pipeinstall=0 fd2=0xFFFFFFFFFFFFFFFF
+/CAT.BIN
+v2 loader: image mapped (lazy), bytes=71512 pages=18 first=in elap=23ms
+v2 loader: PID=3 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[ARRIVED] SHTEST.BIN rc>0
+[WAVE-TRY] SHTEST2.BIN
+Loading program for scheduler (v2 AS): SHTEST2.BIN
+Shell Integration Test Starting...
+/SHTEST2.BIN
+[WAVE-TRY] SH.BIN
+Loading program for scheduler (v2 AS): SH.BIN
+[GB095-FD] SH.BIN stderr_fd=8 pipeinstall=1 fd2=0x7
+/SH.BIN
+v2 loader: image mapped (lazy), bytes=59080 pages=15 first=in elap=9ms
+v2 loader: PID=5 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[ARRIVED] CAT.BIN rc>0
+/SUB1/SUB2/nested.txt
+D spawn pid=5 
+[W0] CAT linux=entered-main:main-returned
+[KERNEL] Process 5: CAT.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=5 last_user_pc=0x10000008EF code=0x0
+[AS-TD] tgid=5 nr=3 res=23
+[ROOTFREE] every64 td=1 self=0 onroot=0 unsafe=0 deferred=0 drained=0 parked=0 leaked=0 wait_max_us=0 cons=0 irq=0 sw=0 stale=0 idle=0 thr=0 other=0
+D cat got=14  out="probe-content\n" code=0 
+E start
+/TEMP.TXT
+E create fd=3 wrote=13 
+[WAVE-TRY] /MV.BIN
+Loading program for scheduler (v2 AS): /MV.BIN
+[GB095-FD] /MV.BIN stderr_fd=-1 pipeinstall=0 fd2=0xFFFFFFFFFFFFFFFF
+/MV.BIN
+v2 loader: image mapped (lazy), bytes=227112 pages=56 first=in elap=38ms
+v2 loader: PID=8 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[ARRIVED] SH.BIN rc>0
+[ASCLONE] begin srcnr=3 srcres=23 dstnr=0 free=3934871
+[FORKT] pid=3 clone_us=846 regions=3 resident=23 batches=4 max_hold_us=11
+[TEST] Initial prompt read successfully.
+[TEST] Sending 'help' command...
+[TEST] 'help' output validated successfully.
+[TEST] Sending 'cd /home' command...
+[TEST] 'cd' prompt update validated successfully.
+[TEST] Sending 'cat SHTEST.TXT' command...
+/CAT.BIN
+/CAT.BIN
+[FORKT] pid=8 clone_us=22 regions=3 resident=44 batches=5 max_hold_us=7
+/CAT.BIN
+[AS-TD] tgid=12 nr=3 res=44
+v2 loader: image mapped (lazy), bytes=59080 pages=15 first=in elap=0ms
+/home/SHTEST.TXT
+[KERNEL] Process 12: cat exited unexpectedly or gracefully.
+[EXITPC] pid=12 last_user_pc=0x10000008EF code=0x0
+[TEST] 'cat' file output validated successfully.
+v2 loader: image mapped (lazy), bytes=58632 pages=15 first=in elap=17ms
+[TEST] Sending piped 'cat SHTEST.TXT | grep line' command...
+v2 loader: PID=10 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+/TEMP.TXT new=/TEMP2.TXT
+[AS-TD] tgid=12 nr=3 res=23
+/CAT.BIN
+v2 loader: image mapped (lazy), bytes=66344 pages=17 first=in elap=55ms
+[ARRIVED] /MV.BIN rc>0
+[KERNEL] Process 10: /MV.BIN exited unexpectedly or gracefully.
+[BLKTOKW] waits=1024 halts=17 ipis=7 mean_us=103 max_us=37389 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=1007,0,5,9,3,0
+v2 loader: PID=6 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+Shell Advanced Utilities Integration Test Starting...
+[EXITPC] pid=10 last_user_pc=0x100000074F code=0x0
+/GREP.BIN
+/CAT.BIN
+[ARRIVED] SHTEST2.BIN rc>0
+[WAVE-TRY] SH.BIN
+E spawn 0 /MV.BIN pid=10  code=0 
+/GREP.BIN
+[AS-TD] tgid=10 nr=3 res=20
+[WAVE-TRY] SHTEST3.BIN
+Loading program for scheduler (v2 AS): SH.BIN
+/CAT.BIN
+[WAVE-TRY] /CP.BIN
+Loading program for scheduler (v2 AS): SHTEST3.BIN
+/GREP.BIN
+[GB095-FD] SH.BIN stderr_fd=8 pipeinstall=1 fd2=0xF
+[AS-TD] tgid=16 nr=3 res=46
+Loading program for scheduler (v2 AS): /CP.BIN
+/SHTEST3.BIN
+[AS-TD] tgid=18 nr=3 res=46
+/SH.BIN
+v2 loader: image mapped (lazy), bytes=59080 pages=15 first=in elap=0ms
+[GB095-FD] /CP.BIN stderr_fd=-1 pipeinstall=0 fd2=0xFFFFFFFFFFFFFFFF
+v2 loader: image mapped (lazy), bytes=227112 pages=56 first=in elap=0ms
+/home/SHTEST.TXT
+/CP.BIN
+v2 loader: PID=19 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[KERNEL] Process 16: cat exited unexpectedly or gracefully.
+[ARRIVED] SH.BIN rc>0
+[EXITPC] pid=16 last_user_pc=0x10000008EF code=0x0
+[TEST2] Initial prompt read successfully.
+[KERNEL] Process 13: SH.BIN exited unexpectedly or gracefully.
+[TEST2] Testing 'ps'...
+[EXITPC] pid=13 last_user_pc=0x100001095F code=0x0
+/PS.BIN
+/PS.BIN
+/PS.BIN
+v2 loader: image mapped (lazy), bytes=58840 pages=15 first=in elap=15ms
+[KERNEL] Process 23: ps exited unexpectedly or gracefully.
+[EXITPC] pid=23 last_user_pc=0x10000007AF code=0x0
+[TEST2] 'ps' validated successfully.
+[TEST2] Testing 'free'...
+/FREE.BIN
+/FREE.BIN
+/FREE.BIN
+v2 loader: image mapped (lazy), bytes=58664 pages=15 first=in elap=26ms
+[KERNEL] Process 24: free exited unexpectedly or gracefully.
+[EXITPC] pid=24 last_user_pc=0x100000073F code=0x0
+[TEST2] 'free' validated successfully.
+[TEST2] Testing 'uptime'...
+v2 loader: image mapped (lazy), bytes=221112 pages=54 first=in elap=62ms
+/UPTIME.BIN
+[KERNEL] Process 18: grep exited unexpectedly or gracefully.
+/UPTIME.BIN
+[EXITPC] pid=18 last_user_pc=0x1000016D5F code=0x0
+v2 loader: image mapped (lazy), bytes=58856 pages=15 first=in elap=34ms
+[KERNEL] Process 14: SH.BIN exited unexpectedly or gracefully.
+/UPTIME.BIN
+v2 loader: PID=21 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[EXITPC] pid=14 last_user_pc=0x100001095F code=0x0
+[ARRIVED] /CP.BIN rc>0
+[TEST] Piped command output validated successfully.
+/TEMP2.TXT
+[TEST] Sending 'echo hello' command...
+/TEMP3.TXT
+[TEST] 'echo' command validated successfully.
+[TEST] Sending 'clear' command...
+[TEST] 'clear' command validated successfully.
+[TEST] Sending 'echo redirected > OUT.TXT' command...
+/home/OUT.TXT
+v2 loader: image mapped (lazy), bytes=58680 pages=15 first=in elap=16ms
+[KERNEL] Process 25: uptime exited unexpectedly or gracefully.
+[EXITPC] pid=25 last_user_pc=0x100000076F code=0x0
+[TEST2] 'uptime' validated successfully.
+[TEST2] Testing 'ifconfig'...
+[TEST] Redirection command sent.
+/IFCONFIG.BIN
+[TEST] Sending 'cat OUT.TXT' command...
+[KERNEL] Process 21: /CP.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=21 last_user_pc=0x100000081F code=0x0
+E spawn 1 /CP.BIN pid=21  code=0 
+/CAT.BIN
+/IFCONFIG.BIN
+[WAVE-TRY] /RM.BIN
+/CAT.BIN
+/IFCONFIG.BIN
+Loading program for scheduler (v2 AS): /RM.BIN
+/CAT.BIN
+[GB095-FD] /RM.BIN stderr_fd=-1 pipeinstall=0 fd2=0xFFFFFFFFFFFFFFFF
+v2 loader: image mapped (lazy), bytes=59080 pages=15 first=in elap=0ms
+/RM.BIN
+/home/OUT.TXT
+[KERNEL] Process 28: cat exited unexpectedly or gracefully.
+[EXITPC] pid=28 last_user_pc=0x10000008EF code=0x0
+[TEST] Redirection content validated successfully.
+[TEST] Sending 'cat SHTEST.TXT > OUT2.TXT' (external redirect)...
+/home/OUT2.TXT
+/CAT.BIN
+/CAT.BIN
+/CAT.BIN
+v2 loader: image mapped (lazy), bytes=59080 pages=15 first=in elap=0ms
+/home/SHTEST.TXT
+[KERNEL] Process 30: cat exited unexpectedly or gracefully.
+[EXITPC] pid=30 last_user_pc=0x10000008EF code=0x0
+v2 loader: image mapped (lazy), bytes=58984 pages=15 first=in elap=16ms
+/home/OUT6.TXT
+[KERNEL] Process 27: ifconfig exited unexpectedly or gracefully.
+[EXITPC] pid=27 last_user_pc=0x100000085F code=0x0
+[TEST2] 'ifconfig' validated successfully.
+[TEST2] Testing touch, mv, cp, rm, cat...
+/TEMP.TXT
+/home/OUT2.TXT
+/MV.BIN
+/home/OUT6.TXT
+/MV.BIN
+/MV.BIN
+v2 loader: image mapped (lazy), bytes=58632 pages=15 first=in elap=0ms
+[TEST] DIRECT-ext-cat PASS
+v2 loader: image mapped (lazy), bytes=66472 pages=17 first=in elap=124ms
+/TEMP.TXT new=/TEMP2.TXT
+[TEST] DIRECT-bultin-echo PASS
+v2 loader: PID=20 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+/WC.BIN
+Shell Folders & Subdirectories Integration Test Starting...
+[KERNEL] Process 31: mv exited unexpectedly or gracefully.
+[ARRIVED] SHTEST3.BIN rc>0
+[WAVE-TRY] SH.BIN
+[EXITPC] pid=31 last_user_pc=0x100000074F code=0x0
+[WAVE-TRY] CONSOLE.BIN
+Loading program for scheduler (v2 AS): SH.BIN
+/WC.BIN
+Loading program for scheduler (v2 AS): CONSOLE.BIN
+/CP.BIN
+[GB095-FD] SH.BIN stderr_fd=8 pipeinstall=1 fd2=0x12
+/WC.BIN
+/CONSOLE.BIN
+/CP.BIN
+/SH.BIN
+/CP.BIN
+v2 loader: image mapped (lazy), bytes=58856 pages=15 first=in elap=0ms
+v2 loader: image mapped (lazy), bytes=227112 pages=56 first=in elap=0ms
+/TEMP2.TXT
+v2 loader: PID=33 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+/TEMP3.TXT
+[ARRIVED] SH.BIN rc>0
+[read_until] MATCHED: '=== Welcome to HobbyOS Shell ===
+Type 'help' to see available builtins and syntax.
+
+user@hobbyos:/$ '
+[TEST3] Initial prompt read successfully.
+[TEST3] Creating directory /SUB1...
+[KERNEL] Process 36: cp exited unexpectedly or gracefully.
+[EXITPC] pid=36 last_user_pc=0x100000081F code=0x0
+v2 loader: image mapped (lazy), bytes=114424 pages=28 first=in elap=22ms
+/RM.BIN
+/MKDIR.BIN
+/home/OUT2.TXT
+/RM.BIN
+/MKDIR.BIN
+[KERNEL] Process 34: wc exited unexpectedly or gracefully.
+/RM.BIN
+[EXITPC] pid=34 last_user_pc=0x100000142F code=0x0
+[TEST] Sending 'cat SHTEST.TXT > OUT7.TXT 2>&1' (2>&1 dup)...
+v2 loader: image mapped (lazy), bytes=58648 pages=15 first=in elap=2ms
+/MKDIR.BIN
+/home/OUT7.TXT
+[KERNEL] Process 38: rm exited unexpectedly or gracefully.
+[EXITPC] pid=38 last_user_pc=0x100000076F code=0x0
+v2 loader: image mapped (lazy), bytes=58648 pages=15 first=in elap=9ms
+/CAT.BIN
+/CAT.BIN
+[KERNEL] Process 39: mkdir exited unexpectedly or gracefully.
+/CAT.BIN
+/CAT.BIN
+[EXITPC] pid=39 last_user_pc=0x100000075F code=0x1
+/CAT.BIN
+/CAT.BIN
+[read_until] MATCHED: 'mkdir /SUB1
+v2 loader: image mapped (lazy), bytes=59080 pages=15 first=in elap=0ms
+v2 loader: image mapped (lazy), bytes=59080 pages=15 first=in elap=0ms
+mkdir: cannot create directory /SUB1
+/home/SHTEST.TXT
+/TEMP3.TXT
+user@hobbyos:/$ '
+/LS.BIN
+/LS.BIN
+/LS.BIN
+[KERNEL] Process 41: cat exited unexpectedly or gracefully.
+[EXITPC] pid=41 last_user_pc=0x10000008EF code=0x0
+[TEST2] File operations validated successfully.
+[TEST2] Testing sort, uniq, wc...
+/SORT.BIN
+/SORT.BIN
+/SORT.BIN
+v2 loader: image mapped (lazy), bytes=58648 pages=15 first=in elap=85ms
+v2 loader: PID=29 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[ARRIVED] /RM.BIN rc>0
+rm: cannot remove TEMP2.TXT
+v2 loader: image mapped (lazy), bytes=58936 pages=15 first=in elap=21ms
+[KERNEL] Process 29: /RM.BIN exited unexpectedly or gracefully.
+[KERNEL] Process 40: cat exited unexpectedly or gracefully.
+[EXITPC] pid=29 last_user_pc=0x100000076F code=0x0
+[EXITPC] pid=40 last_user_pc=0x10000008EF code=0x0
+E spawn 2 /RM.BIN pid=29  code=0 
+v2 loader: image mapped (lazy), bytes=75816 pages=19 first=in elap=19ms
+/WC.BIN
+[WAVE-TRY] /CAT.BIN
+/SORT.TXT
+/WC.BIN
+Loading program for scheduler (v2 AS): /CAT.BIN
+/WC.BIN
+[KERNEL] Process 43: sort exited unexpectedly or gracefully.
+[GB095-FD] /CAT.BIN stderr_fd=-1 pipeinstall=0 fd2=0xFFFFFFFFFFFFFFFF
+v2 loader: image mapped (lazy), bytes=114424 pages=28 first=in elap=1ms
+[EXITPC] pid=43 last_user_pc=0x1000000A6F code=0x0
+[KERNEL] Process 42: ls exited unexpectedly or gracefully.
+/CAT.BIN
+v2 loader: image mapped (lazy), bytes=58904 pages=15 first=in elap=49ms
+/home/OUT7.TXT
+/UNIQ.BIN
+/SORT.BIN
+[EXITPC] pid=42 last_user_pc=0x100000087F code=0x0
+v2 loader: image mapped (lazy), bytes=59080 pages=15 first=in elap=0ms
+v2 loader: PID=35 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[KERNEL] Process 45: wc exited unexpectedly or gracefully.
+/UNIQ.BIN
+/SORT.BIN
+
+v2 loader: PID=46 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[ARRIVED] CONSOLE.BIN rc>0
+[EXITPC] pid=45 last_user_pc=0x100000142F code=0x0
+==============================
+/UNIQ.BIN
+/SORT.BIN
+[read_until] MATCHED: 'MTEST.BIN
+/TEMP3.TXT
+[ARRIVED] /CAT.BIN rc>0
+[WAVE-TRY] MEMTEST.BIN
+Hello from isolated EL0 Space!
+v2 loader: image mapped (lazy), bytes=75816 pages=19 first=in elap=0ms
+- 133064 TSORT_T.BIN
+file_content
+Loading program for scheduler (v2 AS): MEMTEST.BIN
+==============================
+/SORT.TXT
+- 64840 EXPAND_T.BIN
+[W0] CAT linux=entered-main:main-returned
+/MEMTEST.BIN
+[KERNEL] Process 50: sort exited unexpectedly or gracefully.
+- 64872 UNEXPAND_T.BIN
+Computation finished. Exiting.
+[KERNEL] Process 46: /CAT.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=50 last_user_pc=0x1000000A6F code=0x0
+- 50872 FATBIG_T.BIN
+[KERNEL] Process 35: CONSOLE.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=46 last_user_pc=0x10000008EF code=0x0
+[KERNEL] Process 47: SH.BIN exited unexpectedly or gracefully.
+- 50136 STAGE4K_T.BIN
+[EXITPC] pid=35 last_user_pc=0x10000007AF code=0x0
+E spawn 3 /CAT.BIN pid=46  code=0 
+v2 loader: image mapped (lazy), bytes=59144 pages=15 first=in elap=13ms
+[EXITPC] pid=47 last_user_pc=0x100001095F code=0x0
+- 24 longfilename.txt
+E read 0 /TEMP.TXT fd=-1 errno=2 
+[KERNEL] Process 49: uniq exited unexpectedly or gracefully.
+- 25 longfilename2.txt
+E read 1 /TEMP2.TXT fd=-1 errno=2 
+[EXITPC] pid=49 last_user_pc=0x100000095F code=0x0
+- 21 longfil~1.txt
+/TEMP3.TXT
+[KERNEL] Process 48: SH.BIN exited unexpectedly or gracefully.
+- 61272 LFN_T.BIN
+E read 2 /TEMP3.TXT fd=3 errno=0  n=13  data="file_content\n"
+[EXITPC] pid=48 last_user_pc=0x100001095F code=0x0
+- 65960 CKSUM_T.BIN
+[SUBPRB] done
+- 65064 MD5SUM_T.BIN
+/WC.BIN
+[KERNEL] Process 2: SUBPRB.BIN exited unexpectedly or gracefully.
+- 183272 TAC.BIN
+/WC.BIN
+[EXITPC] pid=2 last_user_pc=0x100000229F code=0x0
+- 292856 TACTEST.BIN
+/WC.BIN
+- 118392 CMP.BIN
+v2 loader: image mapped (lazy), bytes=58904 pages=15 first=in elap=13ms
+v2 loader: image mapped (lazy), bytes=114424 pages=28 first=in elap=0ms
+- 109880 CMPTEST.BIN
+v2 loader: PID=51 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+/SORT.TXT
+- 144712 REGTEST.BIN
+[ARRIVED] MEMTEST.BIN rc>0
+
+[KERNEL] Process 52: wc exited unexpectedly or gracefully.
+- 72808 SEDTEST.BIN
+==============================
+[WAVE-TRY] FILEIO.BIN
+[EXITPC] pid=52 last_user_pc=0x100000142F code=0x0
+- 72744 GREPTEST.BIN
+HobbyOS User Program - Memory Test
+Loading program for scheduler (v2 AS): FILEIO.BIN
+[TEST2] Text processing utilities validated successfully.
+- 68536 SUBPRB.BIN
+==============================
+/FILEIO.BIN
+[TEST2] Testing ping...
+- 121736 PIPEPRB.BIN
+Test 1: Writing to user space (should work):
+/PING.BIN
+- 109976 LKSTEST.BIN
+✓ Write to user space successful
+/PING.BIN
+- 75816 SORT.BIN
+Test 2: Attempting to write to kernel space (should fail):
+- 59144 UNIQ.BIN
+/PING.BIN
+[KERNEL] pid=51 (MEMTEST.BIN) memory fault VA=0x0000000040000000 PC=0x0000001000000051 rw=w  in=HOLE region=NONE rsp=0x00000017FFFFFFE0 live=1 inH=0 cr3frame=0x000000021225B000 asroot=0x000000021225B000 sys=1 ret=0x000000000000003B rbx=0x0000001000000700 rdi=0x000000100000E380 rsi=0x000000000000003B rbp=0x00000017FFFFFFF0 rbp0=0x0000000000000000 ret=0x0000000000000000 -> killed
+- 59416 PING.BIN
+[KERNEL] Process 51: MEMTEST.BIN exited unexpectedly or gracefully.
+- 59240 NC.BIN
+[EXITPC] pid=51 last_user_pc=0x1000000CB6 code=0x4000000B
+- 58984 IFCONFIG.BIN
+- 66344 SHTEST2.BIN
+- 58648 MKDIR.BIN
+- 66472 SHTEST3.BIN
+- 75200 PONG.BIN
+- 60616 FBPROBE.BIN
+- 82896 MILLIPED.BIN
+- 896664 DOOM.BIN
+- 75576 DOOML.BIN
+- 28795076 DOOM1.WAD
+- 76320 STARDUST.BIN
+- 100832 FILES.BIN
+- 79248 CALC.BIN
+- 116680 XCALC.BIN
+- 132168 ANTFARM.BIN
+v2 loader: image mapped (lazy), bytes=59416 pages=15 first=in elap=13ms
+- 107128 XEYES.BIN
+[VIRTIO_NET] Error: io_base is 0!
+- 109016 XNIBBLER.BIN
+- 84144 CLOCK.BIN
+- 82400 SYSMON.BIN
+- 111936 HEX.BIN
+- 99792 TASKS.BIN
+- 86416 FIND.BIN
+- 218592 DIFF.BIN
+- 88512 NOTES.BIN
+- 76304 UNIT.BIN
+- 425016 NANO.BIN
+- 133544 XCRYPT.BIN
+- 178040 NES.BIN
+- 179304 MKFSFAT.BIN
+- 35399680 SRC.TAR
+- 6334 BUILD_KERNEL.SH
+- 59944 MONITOR.BIN
+- 60456 MONITORT.BIN
+- 318224 ICUSMK.BIN
+- 194 SHTEST.TXT
+- 0 TEST1.TXT
+- 0 TEST2.TXT
+- 0 TEST3.TXT
+- 0 TEST4.TXT
+- 20 SORT.TXT
+- 4096 STAGE4K.BIN
+- 27976 LDHOBBY.SO
+- 350984 LIBC.SO
+- 7856 HDYN.BIN
+- 7072 LSDYN.BIN
+- 7568 CATDYN.BIN
+v2 loader: image mapped (lazy), bytes=59176 pages=15 first=in elap=27ms
+d 0 NVIDIA
+v2 loader: PID=53 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+- 0 FSPCH.CFG
+
+[ARRIVED] FILEIO.BIN rc>0
+- 0 COT.CFG
+[FILEIO TEST] Starting File I/O Tests...
+[WAVE-TRY] BLKTEST.BIN
+- 0 RM.CFG
+/TEST.TXT
+Loading program for scheduler (v2 AS): BLKTEST.BIN
+- 0 WAVE.CFG
+[FILEIO TEST] Opened TEST.TXT successfully.
+/BLKTEST.BIN
+d 0 SUB1
+- 13 TEMP3.TXT
+[W0] LS linux=entered-main:main-returned
+user@hobbyos:/$ '
+[TEST3] SUB1 creation verified via ls -l /.
+[TEST3] Changing directory to /SUB1...
+[FILEIO TEST] Wrote data to file.
+[read_until] MATCHED: 'cd /SUB1
+[FILEIO TEST] Closed file.
+user@hobbyos:/SUB1$ '
+[TEST3] Creating relative directory SUB2...
+/TEST.TXT
+[FILEIO TEST] Reopened TEST.TXT for reading.
+/MKDIR.BIN
+[FILEIO TEST] Read data: Hello HobbyOS Filesystem!
+/MKDIR.BIN
+[FILEIO TEST] File I/O Tests Complete. Exiting.
+/MKDIR.BIN
+[KERNEL] Process 53: FILEIO.BIN exited unexpectedly or gracefully.
+v2 loader: image mapped (lazy), bytes=58648 pages=15 first=in elap=0ms
+[EXITPC] pid=53 last_user_pc=0x10000007CF code=0x0
+[KERNEL] Process 56: mkdir exited unexpectedly or gracefully.
+[EXITPC] pid=56 last_user_pc=0x100000075F code=0x1
+[read_until] MATCHED: 'mkdir SUB2
+mkdir: cannot create directory SUB2
+user@hobbyos:/SUB1$ '
+/LS.BIN
+/LS.BIN
+/LS.BIN
+v2 loader: image mapped (lazy), bytes=58936 pages=15 first=in elap=0ms
+[KERNEL] Process 57: ls exited unexpectedly or gracefully.
+[EXITPC] pid=57 last_user_pc=0x100000087F code=0x0
+[read_until] MATCHED: 'ls -l
+d 0 .
+d 0 ..
+d 0 SUB2
+[W0] LS linux=entered-main:main-returned
+user@hobbyos:/SUB1$ '
+[TEST3] SUB2 listed inside /SUB1.
+[TEST3] Entering SUB2...
+[read_until] MATCHED: 'cd SUB2
+user@hobbyos:/SUB1/SUB2$ '
+[TEST3] Writing nested file...
+/SUB1/SUB2/nested.txt
+[read_until] MATCHED: 'echo nested_content_val > nested.txt
+user@hobbyos:/SUB1/SUB2$ '
+[TEST3] Reading nested file...
+/CAT.BIN
+/CAT.BIN
+/CAT.BIN
+v2 loader: image mapped (lazy), bytes=59080 pages=15 first=in elap=0ms
+/SUB1/SUB2/nested.txt
+v2 loader: image mapped (lazy), bytes=87240 pages=22 first=in elap=21ms
+[KERNEL] Process 58: cat exited unexpectedly or gracefully.
+v2 loader: PID=55 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[EXITPC] pid=58 last_user_pc=0x10000008EF code=0x0
+[ARRIVED] BLKTEST.BIN rc>0
+BLKTEST: block-cache in-OS integration test
+[read_until] MATCHED: 'cat nested.txt
+[WAVE-TRY] FATBIG_T.BIN
+BLKTEST cache: present
+nested_content_val
+Loading program for scheduler (v2 AS): FATBIG_T.BIN
+  BLKTEST cache live (sysinfo(9)): PASS
+user@hobbyos:/SUB1/SUB2$ '
+/FATBIG_T.BIN
+BLKTEST P1: 512 KiB integrity (write + varied-chunk read-back)
+[TEST3] Verifying file attributes of nested.txt...
+/BLKT1.TXT
+/LS.BIN
+/LS.BIN
+/LS.BIN
+[ROOTFREE] every64 td=65 self=0 onroot=0 unsafe=0 deferred=0 drained=0 parked=0 leaked=0 wait_max_us=0 cons=0 irq=0 sw=0 stale=0 idle=0 thr=0 other=0
+v2 loader: image mapped (lazy), bytes=58936 pages=15 first=in elap=0ms
+[KERNEL] Process 60: ls exited unexpectedly or gracefully.
+[EXITPC] pid=60 last_user_pc=0x100000087F code=0x0
+[read_until] MATCHED: 'ls -l
+d 0 .
+d 0 ..
+- 19 NESTED.TXT
+[W0] LS linux=entered-main:main-returned
+user@hobbyos:/SUB1/SUB2$ '
+[TEST3] Returning to root directory...
+[read_until] MATCHED: 'cd /
+user@hobbyos:/$ '
+[TEST3] Reading absolute path nested file from root...
+/CAT.BIN
+/CAT.BIN
+/CAT.BIN
+v2 loader: image mapped (lazy), bytes=59080 pages=15 first=in elap=0ms
+/SUB1/SUB2/nested.txt
+[KERNEL] Process 61: cat exited unexpectedly or gracefully.
+[BLKTOKW] waits=2048 halts=327 ipis=759 mean_us=315 max_us=43491 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=1721,71,162,77,17,0
+[EXITPC] pid=61 last_user_pc=0x10000008EF code=0x0
+[read_until] MATCHED: 'cat /SUB1/SUB2/nested.txt
+nested_content_val
+user@hobbyos:/$ '
+[TEST3] Deleting nested file...
+/RM.BIN
+/RM.BIN
+/RM.BIN
+v2 loader: image mapped (lazy), bytes=58648 pages=15 first=in elap=0ms
+[KERNEL] Process 62: rm exited unexpectedly or gracefully.
+[EXITPC] pid=62 last_user_pc=0x100000076F code=0x0
+[read_until] MATCHED: 'rm /SUB1/SUB2/nested.txt
+user@hobbyos:/$ '
+/LS.BIN
+/LS.BIN
+/LS.BIN
+v2 loader: image mapped (lazy), bytes=58936 pages=15 first=in elap=0ms
+[KERNEL] Process 63: ls exited unexpectedly or gracefully.
+[EXITPC] pid=63 last_user_pc=0x100000087F code=0x0
+[read_until] MATCHED: 'ls -l /SUB1/SUB2
+d 0 .
+d 0 ..
+[W0] LS linux=entered-main:main-returned
+user@hobbyos:/$ '
+[TEST3] Closing shell input pipe...
+[KERNEL] Process 33: SH.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=33 last_user_pc=0x100001095F code=0x0
+
+==================================
+  SUBDIRECTORY INTEGRATION PASSED  
+==================================
+[KERNEL] Process 20: SHTEST3.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=20 last_user_pc=0x1000001D8F code=0x0
+[BLKTOKW] waits=3072 halts=337 ipis=812 mean_us=234 max_us=48318 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=2735,71,168,79,19,0
+[KERNEL] Process 37: SHTEST3.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=37 last_user_pc=0x1000001D8F code=0x0
+[BLKTOKW] waits=4096 halts=337 ipis=812 mean_us=175 max_us=48318 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=3759,71,168,79,19,0
+  BLKTEST P1 write 512 KiB: PASS
+/BLKT1.TXT
+v2 loader: image mapped (lazy), bytes=50872 pages=13 first=in elap=196ms
+v2 loader: PID=59 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[ARRIVED] FATBIG_T.BIN rc>0
+[WAVE-TRY] STAGE4K_T.BIN
+
+Loading program for scheduler (v2 AS): STAGE4K_T.BIN
+[FATBIG] >1 MiB fat16 create/write/reopen round-trip
+/STAGE4K_T.BIN
+/BIGFILE.BIN
+[BLKTOKW] waits=5120 halts=377 ipis=1135 mean_us=173 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=4743,74,187,95,21,0
+v2 loader: image mapped (lazy), bytes=50136 pages=13 first=in elap=85ms
+v2 loader: PID=64 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[ARRIVED] STAGE4K_T.BIN rc>0
+[WAVE-TRY] LFN_T.BIN
+/STAGE4K.BIN
+Loading program for scheduler (v2 AS): LFN_T.BIN
+[STAGE4K] PASS size == 4096
+/LFN_T.BIN
+[STAGE4K] PASS read full 4096 bytes
+[STAGE4K] PASS byte-exact content (0 mismatches)
+[STAGE4K] ALL PASSED
+[KERNEL] Process 64: STAGE4K_T.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=64 last_user_pc=0x1000000A5F code=0x0
+  BLKTEST P1 chunk 512: PASS
+/BLKT1.TXT
+  BLKTEST P1 chunk 4096: PASS
+[BLKTOKW] waits=6144 halts=509 ipis=2177 mean_us=169 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=5635,97,257,132,23,0
+/BLKT1.TXT
+  BLKTEST P1 chunk 3333: PASS
+/BLKT1.TXT
+  BLKTEST P1 chunk 65536: PASS
+  BLKTEST P1 cold (first) read ms=150
+BLKTEST P2: hit accounting + cold/warm timing
+/BLKT1.TXT
+  BLKTEST P2 sectors=1024 hits_delta=1045 target=921 misses_delta=4
+  BLKTEST P2 warm re-read hits >= 90% of file sectors: PASS
+  BLKTEST P2 cold_ms=150 warm_ms=2 speedup_x100=7500
+  BLKTEST P2 warm read not pathologically slower than cold: PASS
+BLKTEST P3: 3 readers + 1 writer over /BLKT1.TXT + /BLKT2.TXT
+/BLKT2.TXT
+/BLKT1.TXT
+/BLKT1.TXT
+/BLKT1.TXT
+/BLKT2.TXT
+/BLKT1.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT1.TXT
+/BLKT1.TXT
+/BLKT1.TXT
+/BLKT1.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT1.TXT
+/BLKT1.TXT
+/BLKT1.TXT
+/BLKT1.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT1.TXT
+/BLKT1.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT1.TXT
+/BLKT1.TXT
+/BLKT2.TXT
+/BLKT1.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT1.TXT
+/BLKT1.TXT
+/BLKT1.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT1.TXT
+/BLKT2.TXT
+/BLKT1.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT1.TXT
+/BLKT1.TXT
+/BLKT1.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+  BLKTEST P3 [reader] slot uniform 7/8
+/BLKT1.TXT
+/BLKT2.TXT
+[KERNEL] Process 66: BLKTEST.BIN exited unexpectedly or gracefully.
+/BLKT2.TXT
+/BLKT2.TXT
+[EXITPC] pid=66 last_user_pc=0x1000006D6F code=0x0
+/BLKT1.TXT
+  BLKTEST P3 [reader] slot uniform 7/8
+  BLKTEST P3 child exited cleanly (0): PASS
+[KERNEL] Process 67: BLKTEST.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=67 last_user_pc=0x1000006D6F code=0x0
+/BLKT2.TXT
+  BLKTEST P3 child exited cleanly (1): PASS
+/BLKT2.TXT
+/BLKT1.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+  BLKTEST P3 [reader] slot uniform 6/8
+/BLKT2.TXT
+[KERNEL] Process 68: BLKTEST.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=68 last_user_pc=0x1000006D6F code=0x0
+  BLKTEST P3 child exited cleanly (2): PASS
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+[BLKTOKW] waits=7168 halts=862 ipis=3701 mean_us=173 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=6306,303,357,176,26,0
+/BLKT2.TXT
+/BLKT2.TXT
+v2 loader: image mapped (lazy), bytes=61272 pages=15 first=in elap=93ms
+v2 loader: PID=65 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+/BLKT2.TXT
+[ARRIVED] LFN_T.BIN rc>0
+[WAVE-TRY] HEAPTEST.BIN
+Loading program for scheduler (v2 AS): HEAPTEST.BIN
+/HEAPTEST.BIN
+/BLKT2.TXT
+
+[LFN] VFAT long-name build-payload verification
+/src/kernel/program_loader.c
+[LFN] PASS payload deep path src/kernel/program_loader.c
+/BLKT2.TXT
+/src/user_include/graphics/window.h
+[LFN] PASS long dir + nested src/user_include/graphics/window.h
+/src/llvm-project-21.1.8.src-EXAMPLE.c
+[LFN] PASS 30+ char component llvm-project-21.1.8.src-EXAMPLE.c
+/BLKT2.TXT
+/third_party/libcxx-21.1.8/src/llvm-project-21.1.8.src/libcxx/include/upper_bound.h
+[LFN] PASS deep nested libcxx-style path upper_bound.h
+/BLKT2.TXT
+/SRC/KERNEL/PROGRAM_LOADER.C
+[LFN] PASS case-insensitive path /SRC/KERNEL/PROGRAM_LOADER.C
+/longfilename.txt
+[LFN] PASS collision longfilename.txt
+/longfilename2.txt
+[LFN] PASS collision longfilename2.txt
+/BLKT2.TXT
+/longfil~1.txt
+[LFN] PASS collision longfil~1.txt
+[LFN] PASS read_dir /src/kernel lists program_loader.c
+[LFN] PASS read_dir / lists longfilename.txt
+[LFN] PASS read_dir / lists longfilename2.txt
+/BLKT2.TXT
+[LFN] PASS read_dir /src shows 30+ char name (31-char syscall cap)
+/lfn_newfile_created.txt
+/BLKT2.TXT
+/BLKT2.TXT
+/lfn_newfile_created.txt
+[LFN] PASS create+reopen long-name file in-OS
+/BLKT2.TXT
+[LFN] PASS created long-name file listed with long name
+/BLKT2.TXT
+/LFN_NEWF.TXT
+[LFN] PASS 8.3 alias of in-OS long name resolves
+/LFN_NEWFILE_CREATED.TXT
+[LFN] PASS mixed-case reopen of created long name
+/BLKT2.TXT
+/lfn_rename_src.txt
+/BLKT2.TXT
+/lfn_rename_src.txt new=/lfn_rename_dst.txt
+/BLKT2.TXT
+[LFN] PASS rename long name to long name rc
+/lfn_rename_dst.txt
+[LFN] PASS rename: new long name resolves with content
+[BLKTOKW] waits=8192 halts=1201 ipis=4885 mean_us=175 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=6991,515,444,213,29,0
+[LFN] PASS rename: old long name no longer listed
+/BLKT2.TXT
+[LFN] PASS rename: new long name listed with long name
+/BLKT2.TXT
+/lfn_long_dir_created/INNER.TXT
+/BLKT2.TXT
+/lfn_long_dir_created/INNER.TXT
+[LFN] PASS mkdir long dir + create file inside
+[LFN] PASS long dir listed with long name
+/BLKT2.TXT
+[LFN] PASS unlink long-name file rc
+[LFN] PASS unlinked long-name file not listed
+/BLKT2.TXT
+[LFN] PASS reopen-after-unlink fails (ENOENT)
+[LFN] ALL PASSED
+[KERNEL] Process 65: LFN_T.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=65 last_user_pc=0x1000002EFF code=0x0
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+v2 loader: image mapped (lazy), bytes=61384 pages=15 first=in elap=108ms
+v2 loader: PID=70 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+/BLKT2.TXT
+[ARRIVED] HEAPTEST.BIN rc>0
+[WAVE-TRY] SPAWN.BIN
+Loading program for scheduler (v2 AS): SPAWN.BIN
+/SPAWN.BIN
+
+--- Heap Test Started ---
+Allocating 1MB...
+Successfully allocated 1MB
+Verified 1MB writes
+Allocating 50MB...
+Successfully allocated 50MB
+Verified 50MB writes (start and end)
+Freeing 1MB...
+Allocating 2MB (should reuse space)...
+Successfully allocated 2MB
+--- Realloc Section ---
+REALLOC: all checks PASSED
+--- Phase 4: memory syscalls ---
+sbrk growth verified
+mmap 1MB write/readback verified
+mmap non-overlap verified
+munmap OK
+PHASE4 MEM: all checks PASSED
+--- Heap Test Completed ---
+[KERNEL] Process 70: HEAPTEST.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=70 last_user_pc=0x1000000C1F code=0x0
+/BLKT2.TXT
+[BLKTOKW] waits=9216 halts=1414 ipis=5821 mean_us=172 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=7802,632,508,243,31,0
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+[BLKTOKW] waits=10240 halts=1507 ipis=6609 mean_us=167 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=8733,647,570,257,33,0
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+[BLKTOKW] waits=11264 halts=1618 ipis=7372 mean_us=164 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=9646,664,642,278,34,0
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+[BLKTOKW] waits=12288 halts=1693 ipis=7978 mean_us=160 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=10595,677,688,291,37,0
+/BLKT2.TXT
+v2 loader: image mapped (lazy), bytes=59048 pages=15 first=in elap=154ms
+v2 loader: PID=71 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[ARRIVED] SPAWN.BIN rc>0
+[WAVE-TRY] FORKTEST.BIN
+Loading program for scheduler (v2 AS): FORKTEST.BIN
+Spawn Test: Starting...
+/FORKTEST.BIN
+/BLKT2.TXT
+Spawn Test: Spawning CONSOLE.BIN...
+[WAVE-TRY] CONSOLE.BIN
+Loading program for scheduler (v2 AS): CONSOLE.BIN
+[GB095-FD] CONSOLE.BIN stderr_fd=-1 pipeinstall=0 fd2=0xFFFFFFFFFFFFFFFF
+/CONSOLE.BIN
+/BLKT2.TXT
+v2 loader: image mapped (lazy), bytes=58904 pages=15 first=in elap=0ms
+v2 loader: PID=74 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[ARRIVED] CONSOLE.BIN rc>0
+Spawn Test: Successfully spawned CONSOLE.BIN with PID=74
+
+Spawn Test: Finished. Exiting.
+==============================
+[KERNEL] Process 71: SPAWN.BIN exited unexpectedly or gracefully.
+Hello from isolated EL0 Space!
+[EXITPC] pid=71 last_user_pc=0x100000085F code=0x0
+==============================
+Computation finished. Exiting.
+/BLKT2.TXT
+[KERNEL] Process 74: CONSOLE.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=74 last_user_pc=0x10000007AF code=0x0
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+[BLKTOKW] waits=13312 halts=1780 ipis=8647 mean_us=157 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=11532,687,740,312,41,0
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+[BLKTOKW] waits=14336 halts=1886 ipis=9617 mean_us=155 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=12450,699,808,337,42,0
+/BLKT2.TXT
+v2 loader: image mapped (lazy), bytes=60056 pages=15 first=in elap=114ms
+[KERNEL] Process 54: ping exited unexpectedly or gracefully.
+v2 loader: PID=72 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+
+[EXITPC] pid=54 last_user_pc=0x10000009FF code=0x0
+/BLKT2.TXT
+[ARRIVED] FORKTEST.BIN rc>0
+==============================
+[WAVE-TRY] SMPTEST.BIN
+HobbyOS Fork Test
+Loading program for scheduler (v2 AS): SMPTEST.BIN
+==============================
+/SMPTEST.BIN
+[FORK TEST] Calling fork()...
+[FORK TEST] Parent: child PID = 76
+[FORK TEST] Child: I am the forked child!
+[FORK TEST] Parent tick 0
+[FORK TEST] Child tick 0
+[FORK TEST] Parent tick 1
+[FORK TEST] Child tick 1
+[FORK TEST] Parent tick 2
+[FORK TEST] Child tick 2
+[FORK TEST] Parent tick 3
+/BLKT2.TXT
+[FORK TEST] Child tick 3
+[FORK TEST] Parent tick 4
+[FORK TEST] Child tick 4
+[FORK TEST] Parent exiting.
+[KERNEL] Process 72: FORKTEST.BIN exited unexpectedly or gracefully.
+[FORK TEST] Child exiting.
+[EXITPC] pid=72 last_user_pc=0x1000000BBF code=0x0
+[KERNEL] Process 76: FORKTEST.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=76 last_user_pc=0x1000000BBF code=0x0
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+[BLKTOKW] waits=15360 halts=1987 ipis=10455 mean_us=154 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=13373,716,872,354,45,0
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+[BLKTOKW] waits=16384 halts=2087 ipis=11174 mean_us=153 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=14297,733,929,378,47,0
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+v2 loader: image mapped (lazy), bytes=63576 pages=16 first=in elap=144ms
+v2 loader: PID=75 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+--- HobbyOS concurrency soak (lock-scope) ---
+[ARRIVED] SMPTEST.BIN rc>0
+[CSTEST] wait phase=0 workers=1
+[WAVE-TRY] PIPETEST.BIN
+Loading program for scheduler (v2 AS): PIPETEST.BIN
+/CSTEST0.TMP
+/PIPETEST.BIN
+/BLKT2.TXT
+/BLKT2.TXT
+/CSTEST0.TMP
+/BLKT2.TXT
+/CSTEST0.TMP
+/BLKT2.TXT
+/BLKT2.TXT
+/CSTEST0.TMP
+/BLKT2.TXT
+/CSTEST0.TMP
+/CSTEST0.TMP
+/BLKT2.TXT
+[BLKTOKW] waits=17408 halts=2386 ipis=12300 mean_us=152 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=15022,928,1002,408,48,0
+/CSTEST0.TMP
+/BLKT2.TXT
+/CSTEST0.TMP
+/BLKT2.TXT
+/CSTEST0.TMP
+/BLKT2.TXT
+/BLKT2.TXT
+/CSTEST0.TMP
+/BLKT2.TXT
+/CSTEST0.TMP
+/BLKT2.TXT
+/BLKT2.TXT
+/CSTEST0.TMP
+/CSTEST0.TMP
+/BLKT2.TXT
+/BLKT2.TXT
+/CSTEST0.TMP
+/BLKT2.TXT
+/CSTEST0.TMP
+/CSTEST0.TMP
+[CSTEST] worker=0 ops=8
+[KERNEL] Process 77: SMPTEST.BIN exited unexpectedly or gracefully.
+/BLKT2.TXT
+[EXITPC] pid=77 last_user_pc=0x100000183F code=0x0
+[CSTEST] phase=0 workers=1 ok=1 iters=8 ms=<1
+[CSTEST] wait phase=1 workers=2
+/CSTEST0.TMP
+/CSTEST1.TMP
+/CSTEST0.TMP
+/CSTEST0.TMP
+[BLKTOKW] waits=18432 halts=3058 ipis=14173 mean_us=156 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=15374,1453,1104,452,49,0
+/CSTEST0.TMP
+/CSTEST0.TMP
+v2 loader: image mapped (lazy), bytes=59176 pages=15 first=in elap=105ms
+v2 loader: PID=78 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[ARRIVED] PIPETEST.BIN rc>0
+[WAVE-TRY] GRAPHICS.BIN
+Loading program for scheduler (v2 AS): GRAPHICS.BIN
+Pipe Test Starting...
+/GRAPHICS.BIN
+After pipe call
+Fork returned: UNKNOWN_VALUE: 0x0000000000000052
+Fork returned: 0
+Parent: closing read end
+Child: closing write end
+Parent: writing...
+Child: reading...
+Parent: closing write end
+Child: read returned
+Parent exiting
+Child got data!
+[KERNEL] Process 78: PIPETEST.BIN exited unexpectedly or gracefully.
+SUCCESS
+[EXITPC] pid=78 last_user_pc=0x100000084F code=0x0
+Child exiting
+[KERNEL] Process 82: PIPETEST.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=82 last_user_pc=0x100000084F code=0x0
+/CSTEST0.TMP
+/CSTEST1.TMP
+/CSTEST0.TMP
+/CSTEST0.TMP
+/CSTEST0.TMP
+/CSTEST0.TMP
+/CSTEST0.TMP
+/CSTEST0.TMP
+/CSTEST1.TMP
+/CSTEST0.TMP
+/CSTEST0.TMP
+/CSTEST0.TMP
+/CSTEST0.TMP
+[BLKTOKW] waits=19456 halts=4013 ipis=17042 mean_us=161 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=15443,2193,1284,482,54,0
+[CSTEST] worker=0 ops=8
+[KERNEL] Process 79: SMPTEST.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=79 last_user_pc=0x100000183F code=0x0
+/BLKT2.TXT
+/CSTEST1.TMP
+/CSTEST1.TMP
+/CSTEST1.TMP
+/CSTEST1.TMP
+/CSTEST1.TMP
+/CSTEST1.TMP
+/CSTEST1.TMP
+/CSTEST1.TMP
+/CSTEST1.TMP
+/CSTEST1.TMP
+/CSTEST1.TMP
+/CSTEST1.TMP
+[FATBIG] PASS write full 2 MiB
+/BIGFILE.BIN
+[FATBIG] PASS reopen size == 2 MiB
+[FATBIG] PASS tail read 4096 bytes
+[FATBIG] PASS tail checksum clean
+[FATBIG] ALL PASSED
+[KERNEL] Process 59: FATBIG_T.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=59 last_user_pc=0x1000000C9F code=0x0
+/CSTEST1.TMP
+/BLKT2.TXT
+[CSTEST] worker=1 ops=8
+[KERNEL] Process 80: SMPTEST.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=80 last_user_pc=0x100000183F code=0x0
+/BLKT2.TXT
+[CSTEST] phase=1 workers=2 ok=2 iters=8 ms=<1
+/CSTEST0.TMP
+/CSTEST1.TMP
+/CSTEST2.TMP
+[CSTEST] wait phase=2 workers=4
+/CSTEST3.TMP
+[BLKTOKW] waits=20480 halts=4914 ipis=19057 mean_us=167 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=15566,2983,1365,508,58,0
+/CSTEST0.TMP
+/CSTEST3.TMP
+/CSTEST3.TMP
+/CSTEST0.TMP
+v2 loader: image mapped (lazy), bytes=61904 pages=16 first=in elap=77ms
+v2 loader: PID=81 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[ARRIVED] GRAPHICS.BIN rc>0
+[WAVE-TRY] WSRF_T.BIN
+Loading program for scheduler (v2 AS): WSRF_T.BIN
+/WSRF_T.BIN
+Graphics Test Program Started
+Graphics initialized. Drawing...
+/CSTEST3.TMP
+Graphics Validation: SUCCESS (Pixel matches expected color)
+Validating new graphics primitives...
+  PASS: line startpoint
+  PASS: line midpoint
+/CSTEST0.TMP
+  PASS: line endpoint
+  PASS: fill_circle center
+  PASS: fill_circle east edge
+  PASS: fill_circle north edge
+  PASS: draw_circle rim
+  PASS: draw_circle hollow
+/CSTEST3.TMP
+/CSTEST0.TMP
+  PASS: gradient top
+  PASS: gradient bottom
+  PASS: clip blocks outside
+  PASS: clip allows inside
+  PASS: scaled text drew pixels
+Graphics Validation: SUCCESS (Pixel matches expected color)
+GRAPHICS ALL TESTS PASSED
+[KERNEL] Process 81: GRAPHICS.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=81 last_user_pc=0x1000000DFF code=0x0
+[FATW] CONC path=/CSTEST2.TMP busy=2 n=48
+/CSTEST3.TMP
+/CSTEST3.TMP
+/CSTEST2.TMP
+/CSTEST2.TMP
+/CSTEST3.TMP
+/CSTEST0.TMP
+/CSTEST3.TMP
+/CSTEST2.TMP
+/BLKT2.TXT
+/CSTEST3.TMP
+/CSTEST2.TMP
+/CSTEST3.TMP
+/CSTEST0.TMP
+/CSTEST2.TMP
+/CSTEST2.TMP
+/CSTEST3.TMP
+/CSTEST3.TMP
+/CSTEST2.TMP
+/CSTEST2.TMP
+/CSTEST3.TMP
+[BLKTOKW] waits=21504 halts=5908 ipis=22465 mean_us=176 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=15596,3676,1612,552,68,0
+/CSTEST1.TMP
+/CSTEST0.TMP
+/CSTEST3.TMP
+/CSTEST0.TMP
+[FATW] CONC path=/CSTEST2.TMP busy=2 n=48
+/CSTEST3.TMP
+[CSTEST] worker=3 ops=8
+[KERNEL] Process 86: SMPTEST.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=86 last_user_pc=0x100000183F code=0x0
+/CSTEST2.TMP
+/CSTEST0.TMP
+/BLKT2.TXT
+/CSTEST2.TMP
+/CSTEST0.TMP
+[FATW] CONC path=/CSTEST2.TMP busy=2 n=48
+/CSTEST2.TMP
+/CSTEST0.TMP
+/BLKT2.TXT
+/CSTEST2.TMP
+/CSTEST0.TMP
+[FATW] CONC path=/CSTEST2.TMP busy=2 n=48
+/CSTEST2.TMP
+/BLKT2.TXT
+/CSTEST0.TMP
+/CSTEST2.TMP
+/CSTEST0.TMP
+[FATW] CONC path=/CSTEST2.TMP busy=2 n=48
+/CSTEST1.TMP
+/CSTEST2.TMP
+/CSTEST0.TMP
+/BLKT2.TXT
+[CSTEST] worker=2 ops=8
+[KERNEL] Process 85: SMPTEST.BIN exited unexpectedly or gracefully.
+[CSTEST] worker=0 ops=8
+[EXITPC] pid=85 last_user_pc=0x100000183F code=0x0
+[KERNEL] Process 83: SMPTEST.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=83 last_user_pc=0x100000183F code=0x0
+/CSTEST1.TMP
+/BLKT2.TXT
+/CSTEST1.TMP
+/BLKT2.TXT
+/CSTEST1.TMP
+/BLKT2.TXT
+/CSTEST1.TMP
+/BLKT2.TXT
+/CSTEST1.TMP
+/CSTEST1.TMP
+/BLKT2.TXT
+[BLKTOKW] waits=22528 halts=6576 ipis=24567 mean_us=180 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=15952,4148,1752,606,70,0
+/CSTEST1.TMP
+/BLKT2.TXT
+/CSTEST1.TMP
+/CSTEST1.TMP
+/BLKT2.TXT
+/CSTEST1.TMP
+/BLKT2.TXT
+/BLKT2.TXT
+/CSTEST1.TMP
+/BLKT2.TXT
+/CSTEST1.TMP
+/CSTEST1.TMP
+/BLKT2.TXT
+[CSTEST] worker=1 ops=8
+[KERNEL] Process 84: SMPTEST.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=84 last_user_pc=0x100000183F code=0x0
+[CSTEST] phase=2 workers=4 ok=4 iters=8 ms=<1
+[CSTEST] wait phase=3 workers=8
+/BLKT2.TXT
+/CSTEST5.TMP
+/CSTEST0.TMP
+/CSTEST1.TMP
+/CSTEST2.TMP
+/CSTEST6.TMP
+/CSTEST0.TMP
+/CSTEST0.TMP
+/CSTEST6.TMP
+/CSTEST6.TMP
+/CSTEST7.TMP
+/CSTEST6.TMP
+/CSTEST4.TMP
+/CSTEST3.TMP
+/CSTEST1.TMP
+/CSTEST6.TMP
+/CSTEST7.TMP
+/CSTEST7.TMP
+[BLKTOKW] waits=23552 halts=7226 ipis=28069 mean_us=186 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=16326,4601,1879,671,75,0
+/CSTEST6.TMP
+/CSTEST1.TMP
+/CSTEST6.TMP
+/CSTEST7.TMP
+/CSTEST2.TMP
+/CSTEST7.TMP
+/CSTEST6.TMP
+/CSTEST7.TMP
+/CSTEST0.TMP
+/CSTEST6.TMP
+/CSTEST7.TMP
+/CSTEST5.TMP
+/CSTEST6.TMP
+/CSTEST6.TMP
+/CSTEST7.TMP
+/CSTEST7.TMP
+/CSTEST1.TMP
+/CSTEST6.TMP
+/CSTEST6.TMP
+/CSTEST7.TMP
+/CSTEST7.TMP
+/CSTEST6.TMP
+/CSTEST2.TMP
+/CSTEST6.TMP
+/CSTEST7.TMP
+/CSTEST7.TMP
+/CSTEST1.TMP
+/CSTEST6.TMP
+[CSTEST] worker=6 ops=8
+[KERNEL] Process 94: SMPTEST.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=94 last_user_pc=0x100000183F code=0x0
+/BLKT2.TXT
+[FATW] CONC path=/CSTEST2.TMP busy=2 n=48
+[BLKTOKW] waits=24576 halts=8241 ipis=33675 mean_us=200 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=16335,5351,2050,753,87,0
+/CSTEST7.TMP
+/CSTEST3.TMP
+/CSTEST1.TMP
+/CSTEST5.TMP
+/CSTEST0.TMP
+/CSTEST3.TMP
+/CSTEST5.TMP
+/CSTEST0.TMP
+/CSTEST2.TMP
+/CSTEST5.TMP
+/CSTEST0.TMP
+/CSTEST4.TMP
+/CSTEST1.TMP
+/CSTEST5.TMP
+/CSTEST0.TMP
+/CSTEST5.TMP
+/CSTEST0.TMP
+/CSTEST2.TMP
+/CSTEST0.TMP
+/CSTEST0.TMP
+/BLKT2.TXT
+/CSTEST2.TMP
+/CSTEST7.TMP
+/CSTEST2.TMP
+/CSTEST0.TMP
+/CSTEST1.TMP
+/CSTEST0.TMP
+[FATW] CONC path=/CSTEST2.TMP busy=2 n=48
+/CSTEST1.TMP
+/CSTEST5.TMP
+[BLKTOKW] waits=25600 halts=9161 ipis=38338 mean_us=210 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=16439,6019,2219,828,95,0
+/CSTEST3.TMP
+[PFX] F tid=92 at=20719 us=5021 kind=img va=0x1000006000 io=0 lw=0 lh=0 zero=0 shoot=0 rpc=0 km=0
+/CSTEST2.TMP
+/CSTEST4.TMP
+/CSTEST2.TMP
+/CSTEST1.TMP
+/CSTEST4.TMP
+/CSTEST2.TMP
+/CSTEST7.TMP
+/CSTEST4.TMP
+/CSTEST2.TMP
+/CSTEST2.TMP
+/CSTEST4.TMP
+[CSTEST] worker=7 ops=8
+[KERNEL] Process 95: SMPTEST.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=95 last_user_pc=0x100000183F code=0x0
+/CSTEST2.TMP
+/CSTEST4.TMP
+/CSTEST3.TMP
+/CSTEST2.TMP
+/BLKT2.TXT
+/CSTEST1.TMP
+/CSTEST2.TMP
+/CSTEST4.TMP
+/home/OUT7.TXT
+/CSTEST4.TMP
+[FATW] CONC path=/BLKT2.TXT busy=2 n=4096
+/CSTEST2.TMP
+[CSTEST] worker=2 ops=8
+/CSTEST0.TMP
+/CSTEST0.TMP
+/CSTEST4.TMP
+/CSTEST4.TMP
+[BLKTOKW] waits=26624 halts=10166 ipis=43508 mean_us=220 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=16458,6745,2395,923,103,0
+/CSTEST0.TMP
+/CSTEST4.TMP
+[CSTEST] worker=0 ops=8
+[KERNEL] Process 88: SMPTEST.BIN exited unexpectedly or gracefully.
+[KERNEL] Process 90: SMPTEST.BIN exited unexpectedly or gracefully.
+/CSTEST1.TMP
+[EXITPC] pid=88 last_user_pc=0x100000183F code=0x0
+[EXITPC] pid=90 last_user_pc=0x100000183F code=0x0
+/CSTEST5.TMP
+/CSTEST4.TMP
+/BLKT2.TXT
+/CSTEST3.TMP
+/BLKT2.TXT
+/CSTEST1.TMP
+/BLKT2.TXT
+/CSTEST4.TMP
+/BLKT2.TXT
+/CSTEST4.TMP
+/BLKT2.TXT
+/BLKT2.TXT
+/CSTEST4.TMP
+/BLKT2.TXT
+/CSTEST1.TMP
+/BLKT2.TXT
+/BLKT2.TXT
+[CSTEST] worker=4 ops=8
+[KERNEL] Process 92: SMPTEST.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=92 last_user_pc=0x100000183F code=0x0
+/BLKT2.TXT
+/CSTEST1.TMP
+/CSTEST3.TMP
+/BLKT2.TXT
+/BLKT2.TXT
+/CSTEST1.TMP
+[CSTEST] worker=1 ops=8
+/BLKT2.TXT
+[KERNEL] Process 89: SMPTEST.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=89 last_user_pc=0x100000183F code=0x0
+/CSTEST5.TMP
+/CSTEST3.TMP
+/BLKT2.TXT
+/CSTEST3.TMP
+[BLKTOKW] waits=27648 halts=11129 ipis=47332 mean_us=227 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=16519,7417,2603,1001,108,0
+/BLKT2.TXT
+/BLKT2.TXT
+/CSTEST3.TMP
+/CSTEST5.TMP
+/CSTEST3.TMP
+/BLKT2.TXT
+/BLKT2.TXT
+/CSTEST3.TMP
+/BLKT2.TXT
+/CSTEST3.TMP
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/CSTEST3.TMP
+/CSTEST3.TMP
+/BLKT2.TXT
+/BLKT2.TXT
+/CSTEST5.TMP
+/CSTEST3.TMP
+[CSTEST] worker=3 ops=8
+[KERNEL] Process 91: SMPTEST.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=91 last_user_pc=0x100000183F code=0x0
+/BLKT2.TXT
+/CSTEST5.TMP
+/BLKT2.TXT
+/CAT.BIN
+/BLKT2.TXT
+/CSTEST5.TMP
+/CAT.BIN
+/CAT.BIN
+v2 loader: image mapped (lazy), bytes=59080 pages=15 first=in elap=0ms
+/BLKT2.TXT
+/home/SHTEST.TXT
+/CSTEST5.TMP
+/BLKT2.TXT
+[KERNEL] Process 96: cat exited unexpectedly or gracefully.
+[EXITPC] pid=96 last_user_pc=0x10000008EF code=0x0
+/BLKT2.TXT
+/WC.BIN
+/WC.BIN
+/WC.BIN
+v2 loader: image mapped (lazy), bytes=114424 pages=28 first=in elap=1ms
+/home/OUT7.TXT
+[KERNEL] Process 97: wc exited unexpectedly or gracefully.
+[EXITPC] pid=97 last_user_pc=0x100000142F code=0x0
+/CSTEST5.TMP
+/BLKT2.TXT
+[CSTEST] worker=5 ops=8
+[KERNEL] Process 93: SMPTEST.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=93 last_user_pc=0x100000183F code=0x0
+/BLKT2.TXT
+[CSTEST] phase=3 workers=8 ok=8 iters=8 ms=<1
+[CSTEST] PASS all phases: every worker completed every op under 1/2/4/8-way concurrency
+[KERNEL] Process 75: SMPTEST.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=75 last_user_pc=0x100000183F code=0x0
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+[BLKTOKW] waits=28672 halts=11850 ipis=49317 mean_us=228 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=16822,7967,2732,1037,114,0
+/BLKT2.TXT
+/BLKT2.TXT
+/BLKT2.TXT
+[KERNEL] Process 69: BLKTEST.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=69 last_user_pc=0x1000006D6F code=0x0
+v2 loader: image mapped (lazy), bytes=379360 pages=93 first=in elap=644ms
+  BLKTEST P3 child exited cleanly (3): PASS
+v2 loader: PID=87 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[WSRF_T] wsurf render-confinement tests
+[ARRIVED] WSRF_T.BIN rc>0
+[WAVE-TRY] NETTEST.BIN
+  WSRF_T set-rect-clamp-screen: PASS
+Loading program for scheduler (v2 AS): NETTEST.BIN
+  WSRF_T set-rect-unchanged-returns-0: PASS
+/NETTEST.BIN
+  WSRF_T set-rect-change-returns-1: PASS
+  WSRF_T set-rect-negative-size-empty: PASS
+  WSRF_T set-rect-offscreen-empty: PASS
+  WSRF_T fill-inbounds-corners: PASS
+  WSRF_T fill-maps-to-screen: PASS
+  WSRF_T fill-left-canary: PASS
+  WSRF_T fill-right-canary: PASS
+  WSRF_T fill-top-canary: PASS
+  WSRF_T fill-bottom-canary: PASS
+BLKTEST P4: large allocation with a live cache (informational)
+  WSRF_T fill-fully-outside-noop: PASS
+  BLKTEST P4 allocated MiB=192
+  WSRF_T fill-nonpositive-noop: PASS
+  WSRF_T put-roundtrip: PASS
+  WSRF_T put-outside-noop: PASS
+  WSRF_T get-outside-zero: PASS
+[PUBS] n=4096 exec=738 xzero=95 file_xzero=95 anon_xzero=0 xunv=0 idc=0 idf=0 | img xzero=95 xunv=0
+  WSRF_T get-untouched-canary: PASS
+  WSRF_T frame-edges: PASS
+  WSRF_T frame-interior-clear: PASS
+  WSRF_T frame-outside-canary: PASS
+v2 loader: image mapped (lazy), bytes=59048 pages=15 first=in elap=13ms
+  WSRF_T frame-partial-confined: PASS
+v2 loader: PID=98 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+  WSRF_T blit-copy: PASS
+[PUBS] n=8192 exec=742 xzero=97 file_xzero=97 anon_xzero=0 xunv=0 idc=0 idf=0 | img xzero=97 xunv=0
+[ARRIVED] NETTEST.BIN rc>0
+User net_test starting...
+  WSRF_T blit-confined: PASS
+[PFX] F tid=55 at=21016 us=2161 kind=anon va=0x1041781000 io=0 lw=0 lh=0 zero=0 shoot=0 rpc=0 km=0
+[WAVE-TRY] TIMEOUT.BIN
+Connecting to 1.1.1.1:80...
+  WSRF_T blit-negative-origin-aligned: PASS
+Loading program for scheduler (v2 AS): TIMEOUT.BIN
+[VIRTIO_NET] Error: io_base is 0!
+  WSRF_T blit-larger-source: PASS
+/TIMEOUT.BIN
+  WSRF_T blit-edge-noop: PASS
+  WSRF_T scale-2x2-to-4x4: PASS
+  WSRF_T scale-1:1-identity: PASS
+  WSRF_T scale-noninteger-ratio: PASS
+[PUBS] n=12288 exec=746 xzero=97 file_xzero=97 anon_xzero=0 xunv=0 idc=0 idf=0 | img xzero=97 xunv=0
+  WSRF_T scale-negative-origin: PASS
+  WSRF_T scale-edge-noop: PASS
+  WSRF_T text-pen-advance: PASS
+  WSRF_T text-fg-bg-pixels: PASS
+  WSRF_T text-max-x-stops: PASS
+  WSRF_T text-newline: PASS
+  WSRF_T text-empty: PASS
+  WSRF_T text-null: PASS
+  WSRF_T text-edge-confined: PASS
+  WSRF_T damage-empty: PASS
+[PUBS] n=16384 exec=747 xzero=97 file_xzero=97 anon_xzero=0 xunv=0 idc=0 idf=0 | img xzero=97 xunv=0
+  WSRF_T damage-single-rect: PASS
+  WSRF_T damage-clears: PASS
+  WSRF_T damage-union: PASS
+  WSRF_T damage-union-overlap: PASS
+  WSRF_T damage-put: PASS
+  WSRF_T damage-prereck: PASS
+  WSRF_T damage-set-rect-returns-1: PASS
+  WSRF_T damage-clamped-after-set-rect: PASS
+v2 loader: image mapped (lazy), bytes=58712 pages=15 first=in elap=13ms
+ALL TESTS PASSED SUCCESSFULLY!
+[PUBS] n=20480 exec=748 xzero=97 file_xzero=97 anon_xzero=0 xunv=0 idc=0 idf=0 | img xzero=97 xunv=0
+v2 loader: PID=99 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[KERNEL] Process 87: WSRF_T.BIN exited unexpectedly or gracefully.
+[ARRIVED] TIMEOUT.BIN rc>0
+[EXITPC] pid=87 last_user_pc=0x100000335F code=0x0
+[WAVE-TRY] STRESS.BIN
+User net_timeout_test starting...
+Loading program for scheduler (v2 AS): STRESS.BIN
+Connecting to 10.0.2.16:80 (expecting timeout)...
+/STRESS.BIN
+[PUBS] n=24576 exec=751 xzero=97 file_xzero=97 anon_xzero=0 xunv=0 idc=0 idf=0 | img xzero=97 xunv=0
+[VIRTIO_NET] Error: io_base is 0!
+[PFX] F tid=55 at=21043 us=2026 kind=anon va=0x1045768000 io=0 lw=0 lh=0 zero=0 shoot=0 rpc=0 km=0
+[PUBS] n=28672 exec=752 xzero=97 file_xzero=97 anon_xzero=0 xunv=0 idc=0 idf=0 | img xzero=97 xunv=0
+v2 loader: image mapped (lazy), bytes=65704 pages=17 first=in elap=10ms
+v2 loader: PID=100 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[ARRIVED] STRESS.BIN rc>0
+[WAVE-TRY] MONITORT.BIN
+Loading program for scheduler (v2 AS): MONITORT.BIN
+
+/MONITORT.BIN
+==================================================
+[PUBS] n=32768 exec=756 xzero=98 file_xzero=98 anon_xzero=0 xunv=0 idc=0 idf=0 | img xzero=98 xunv=0
+[STRESS TEST] Initiating multi-process stress test...
+[PFX] F tid=55 at=21057 us=2033 kind=anon va=0x1047753000 io=0 lw=0 lh=0 zero=0 shoot=0 rpc=0 km=0
+==================================================
+[STRESS TEST] Pipes created. Forking 4 worker processes...
+[STRESS TEST] Parent starting coordination ping-pong loop (120 iterations)...
+[STRESS TEST] Progress: Iteration 1/120
+/TEST1.TXT
+/TEST2.TXT
+[PUBS] n=36864 exec=768 xzero=98 file_xzero=98 anon_xzero=0 xunv=0 idc=0 idf=0 | img xzero=98 xunv=0
+[PUBS] n=40960 exec=768 xzero=98 file_xzero=98 anon_xzero=0 xunv=0 idc=0 idf=0 | img xzero=98 xunv=0
+/TEST1.TXT
+/TEST2.TXT
+[PUBS] n=45056 exec=768 xzero=98 file_xzero=98 anon_xzero=0 xunv=0 idc=0 idf=0 | img xzero=98 xunv=0
+/TEST3.TXT
+/TEST4.TXT
+[PUBS] n=49152 exec=771 xzero=98 file_xzero=98 anon_xzero=0 xunv=0 idc=0 idf=0 | img xzero=98 xunv=0
+v2 loader: image mapped (lazy), bytes=60456 pages=15 first=in elap=28ms
+v2 loader: PID=101 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+
+  BLKTEST P4 4 KiB page touch + byte round-trip writable: PASS
+[ARRIVED] MONITORT.BIN rc>0
+========================================
+/TEST4.TXT
+  BLKTEST P4 after hits=219548 misses=158330 fill_ops=6048 raw_sectors=158330 evictions=0 invalidations=1662 entries=19455 passthrough=0
+[WAVE-TRY] NFSTEST.BIN
+System Monitor Test
+/TEST3.TXT
+  BLKTEST P4 evictions_delta=0 entries_delta=57
+Loading program for scheduler (v2 AS): NFSTEST.BIN
+========================================
+ALL TESTS PASSED SUCCESSFULLY!
+/NFSTEST.BIN
+Test 1: sysinfo(2) memory info...
+[KERNEL] Process 55: BLKTEST.BIN exited unexpectedly or gracefully.
+  PASS: total=16374562816 free=16307453952
+/TEST1.TXT
+/TEST2.TXT
+[EXITPC] pid=55 last_user_pc=0x1000006D6F code=0x0
+/TEST3.TXT
+Test 2: sysinfo(5) CPU info...
+  PASS: uptime=21s idle=0s cpus=3
+Test 3: sysinfo(1) uptime...
+  PASS: uptime=21s
+Test 4: CPU usage sanity check...
+  PASS: idle time is sane
+Test 5: Error handling - small buffer...
+  PASS: small buffer rejected
+  PASS: small buffer rejected
+Test 6: Verifying busy time accumulates...
+/TEST1.TXT
+/TEST4.TXT
+/TEST2.TXT
+  PASS: busy time did not decrease
+
+========================================
+ALL MONITOR TESTS PASSED SUCCESSFULLY!
+========================================
+[KERNEL] Process 101: MONITORT.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=101 last_user_pc=0x1000000AAF code=0x0
+/TEST4.TXT
+/TEST3.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST2.TXT
+/TEST1.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST3.TXT
+/TEST2.TXT
+/TEST4.TXT
+[BLKTOKW] waits=29696 halts=12353 ipis=51010 mean_us=228 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=17343,8288,2866,1082,117,0
+/TEST1.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST2.TXT
+/TEST4.TXT
+/TEST3.TXT
+/TEST1.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST4.TXT
+v2 loader: image mapped (lazy), bytes=93976 pages=23 first=in elap=87ms
+v2 loader: PID=106 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[ARRIVED] NFSTEST.BIN rc>0
+[WAVE-TRY] ERRTEST.BIN
+Loading program for scheduler (v2 AS): ERRTEST.BIN
+/ERRTEST.BIN
+[PFX] F tid=106 at=21187 us=3616 kind=img va=0x1000003000 io=0 lw=0 lh=0 zero=0 shoot=0 rpc=0 km=0
+[NFS] nfs_test starting
+/TEST1.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST2.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST2.TXT
+v2 loader: image mapped (lazy), bytes=60840 pages=15 first=in elap=33ms
+v2 loader: PID=107 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+/TEST3.TXT
+[ARRIVED] ERRTEST.BIN rc>0
+  PASS errno starts at 0
+[WAVE-TRY] HELLO.BIN
+  PASS open(missing, 0) -> ENOENT
+Loading program for scheduler (v2 AS): HELLO.BIN
+/ERRNO9.TXT
+/HELLO.BIN
+  PASS open(O_CREAT|O_EXCL) creates
+/TEST4.TXT
+/ERRNO9.TXT
+  PASS second O_CREAT|O_EXCL -> EEXIST
+/ERRNO9.TXT
+/TEST1.TXT
+  PASS re-open of created file works
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+  PASS close(-1) -> EBADF
+[FDR] fail fd=-1 gen=-1 tgid=107 cur=107 why=nofd open_fds=-2 nfd=0
+  PASS read(-1) -> EBADF
+  PASS write(-1) -> EBADF
+  PASS close(31) [never opened] -> EBADF
+  PASS kill(999999,0) -> ESRCH
+[BLKTOKW] waits=30720 halts=12985 ipis=52996 mean_us=228 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=17735,8719,3023,1122,121,0
+  PASS mkdir(ERRTEST) succeeds
+/TEST2.TXT
+  PASS mkdir(ERRTEST) again -> EEXIST
+  PASS chdir(missing) -> ENOENT
+  PASS getcwd(tiny) -> ERANGE
+/TEST4.TXT
+Unknown System Call Invoked!
+  PASS raw syscall 999 -> -ENOSYS
+[ERRNO] ALL TESTS PASSED
+[KERNEL] Process 107: ERRTEST.BIN exited unexpectedly or gracefully.
+/TEST3.TXT
+[EXITPC] pid=107 last_user_pc=0x1000000E2F code=0x0
+/TEST4.TXT
+/TEST1.TXT
+[STRESS TEST] Progress: Iteration 10/120
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST1.TXT
+/TEST4.TXT
+/TEST3.TXT
+/TEST2.TXT
+/TEST4.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST1.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST2.TXT
+/TEST4.TXT
+v2 loader: image mapped (lazy), bytes=49320 pages=13 first=in elap=40ms
+/TEST1.TXT
+/TEST2.TXT
+v2 loader: PID=108 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[ARRIVED] HELLO.BIN rc>0
+[WAVE-TRY] CAT.BIN
+Loading program for scheduler (v2 AS): CAT.BIN
+/CAT.BIN
+/TEST3.TXT
+/TEST1.TXT
+[HELLO] entering main
+[HELLO] argc=1
+[HELLO] argv[0]="HELLO.BIN"
+/TEST4.TXT
+[HELLO] main returned 0
+[W0] HELLO linux=entered-main:main-returned
+[KERNEL] Process 108: HELLO.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=108 last_user_pc=0x10000008FF code=0x0
+/TEST3.TXT
+/TEST4.TXT
+/TEST2.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+v2 loader: image mapped (lazy), bytes=59080 pages=15 first=in elap=0ms
+v2 loader: PID=109 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[ARRIVED] CAT.BIN rc>0
+[WAVE-TRY] LS.BIN
+Loading program for scheduler (v2 AS): LS.BIN
+/LS.BIN
+[FDR] fail fd=0 gen=0 tgid=109 cur=109 why=slot-empty open_fds=-1 nfd=0
+[BLKTOKW] waits=31744 halts=13483 ipis=54549 mean_us=227 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=18261,9061,3147,1148,127,0
+[W0] CAT linux=entered-main:main-returned
+[KERNEL] Process 109: CAT.BIN exited unexpectedly or gracefully.
+/TEST4.TXT
+[EXITPC] pid=109 last_user_pc=0x10000008EF code=0x0
+/TEST2.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST1.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+v2 loader: image mapped (lazy), bytes=58936 pages=15 first=in elap=0ms
+v2 loader: PID=110 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[ARRIVED] LS.BIN rc>0
+[WAVE-TRY] SH.BIN
+Loading program for scheduler (v2 AS): SH.BIN
+/SH.BIN
+EFI
+BOOT
+HOME
+CERTS
+NFS
+MNT
+TESTDIR
+TMP
+GAMES
+TOOLS
+SRC
+third_party
+E2E.TXT
+DRAGME.TXT
+MEMTEST.BIN
+FILEIO.BIN
+CONSOLE.BIN
+FORKTEST.BIN
+HEAPTEST.BIN
+SPAWN.BIN
+GRAPHICS.BIN
+WSRF_T.BIN
+SMPTEST.BIN
+PIPETEST.BIN
+NETTEST.BIN
+TIMEOUT.BIN
+NFSTEST.BIN
+DESKTOP.BIN
+BROWSER.BIN
+HOME.HTM
+TALL.HTM
+DEJAVU.TTF
+EDITOR.BIN
+EDITOR_T.BIN
+APPS_T.BIN
+FILEDIAL.BIN
+DIALOG_T.BIN
+PONG_T.BIN
+STRESS.BIN
+FPU_T.BIN
+GFXBENCH.BIN
+MATH_T.BIN
+ERRTEST.BIN
+SOCK2TST.BIN
+POLLTST.BIN
+POLLBRK.BIN
+/TEST2.TXT
+BLKTEST.BIN
+RANDTST.BIN
+DNSTST.BIN
+NETFIX.BIN
+CXXSMOKE.BIN
+THRD_T.BIN
+/TEST3.TXT
+TLS_T.BIN
+WK1C_T.BIN
+CXX_T.BIN
+RTTI_T.BIN
+IPC_T.BIN
+/TEST4.TXT
+MMTEST.BIN
+SQLTEST.BIN
+TORTURE.BIN
+BIG.BIN
+HELLO.BIN
+SELFHOST.BIN
+SH.BIN
+LS.BIN
+CAT.BIN
+GREP.BIN
+LESS.BIN
+TAIL.BIN
+HEAD.BIN
+SHTEST.BIN
+PS.BIN
+FREE.BIN
+UPTIME.BIN
+NVSMI.BIN
+KILL.BIN
+BASENAME.BIN
+DIRNAME.BIN
+SEQ.BIN
+EXPR.BIN
+TEST.BIN
+CP.BIN
+RM.BIN
+MV.BIN
+TOUCH.BIN
+WC.BIN
+SED.BIN
+MAKE.BIN
+HEDGNU.BIN
+TAILGN.BIN
+CUT.BIN
+TR.BIN
+PASTE.BIN
+FOLD.BIN
+NL.BIN
+COMM.BIN
+TSORT.BIN
+EXPAND.BIN
+UNEXPAND.BIN
+CKSUM.BIN
+MD5SUM.BIN
+PROCCHLD.BIN
+SPAWNEX.BIN
+SIG_T.BIN
+HEDTEST.BIN
+TAILTEST.BIN
+PROCTEST.BIN
+WCTEST.BIN
+CUTTEST.BIN
+TRTEST.BIN
+/TEST4.TXT
+PASTE_T.BIN
+FOLDTEST.BIN
+NLTEST.BIN
+COMMTEST.BIN
+TSORT_T.BIN
+EXPAND_T.BIN
+UNEXPAND_T.BIN
+FATBIG_T.BIN
+STAGE4K_T.BIN
+longfilename.txt
+/TEST1.TXT
+longfilename2.txt
+/TEST1.TXT
+/TEST2.TXT
+longfil~1.txt
+LFN_T.BIN
+CKSUM_T.BIN
+MD5SUM_T.BIN
+TAC.BIN
+TACTEST.BIN
+CMP.BIN
+CMPTEST.BIN
+REGTEST.BIN
+SEDTEST.BIN
+GREPTEST.BIN
+SUBPRB.BIN
+PIPEPRB.BIN
+LKSTEST.BIN
+SORT.BIN
+UNIQ.BIN
+PING.BIN
+NC.BIN
+IFCONFIG.BIN
+SHTEST2.BIN
+MKDIR.BIN
+SHTEST3.BIN
+PONG.BIN
+FBPROBE.BIN
+MILLIPED.BIN
+DOOM.BIN
+DOOML.BIN
+DOOM1.WAD
+STARDUST.BIN
+FILES.BIN
+CALC.BIN
+XCALC.BIN
+ANTFARM.BIN
+/TEST3.TXT
+/TEST4.TXT
+/TEST2.TXT
+XEYES.BIN
+/TEST3.TXT
+XNIBBLER.BIN
+CLOCK.BIN
+SYSMON.BIN
+HEX.BIN
+TASKS.BIN
+FIND.BIN
+DIFF.BIN
+NOTES.BIN
+v2 loader: image mapped (lazy), bytes=227112 pages=56 first=in elap=0ms
+UNIT.BIN
+v2 loader: PID=111 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[W0] SH linux=entered-main:main-returned
+/TEST4.TXT
+[ARRIVED] SH.BIN rc>0
+=== Welcome to HobbyOS Shell ===
+/TEST1.TXT
+NANO.BIN
+[WAVE-TRY] LKSTEST.BIN
+Type 'help' to see available builtins and syntax.
+XCRYPT.BIN
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+Loading program for scheduler (v2 AS): LKSTEST.BIN
+
+NES.BIN
+/LKSTEST.BIN
+[FDR] fail fd=0 gen=0 tgid=111 cur=111 why=slot-empty open_fds=-1 nfd=0
+user@hobbyos:/$ 
+sh: stdin EOF, exiting
+[KERNEL] Process 111: SH.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=111 last_user_pc=0x100001095F code=0x0
+/TEST1.TXT
+MKFSFAT.BIN
+/TEST4.TXT
+/TEST3.TXT
+SRC.TAR
+BUILD_KERNEL.SH
+MONITOR.BIN
+MONITORT.BIN
+ICUSMK.BIN
+SHTEST.TXT
+TEST1.TXT
+TEST2.TXT
+TEST3.TXT
+TEST4.TXT
+SORT.TXT
+STAGE4K.BIN
+LDHOBBY.SO
+LIBC.SO
+HDYN.BIN
+LSDYN.BIN
+CATDYN.BIN
+NVIDIA
+FSPCH.CFG
+COT.CFG
+RM.CFG
+WAVE.CFG
+SUB1
+TEST.TXT
+TEMP3.TXT
+BLKT1.TXT
+BIGFILE.BIN
+BLKT2.TXT
+ERRTEST
+lfn_long_dir_created
+lfn_rename_dst.txt
+/TEST4.TXT
+[W0] LS linux=entered-main:main-returned
+[KERNEL] Process 110: LS.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=110 last_user_pc=0x100000087F code=0x0
+/TEST2.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST1.TXT
+/TEST3.TXT
+[BLKTOKW] waits=32768 halts=14075 ipis=56510 mean_us=228 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=18693,9393,3362,1186,134,0
+/TEST2.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST4.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST1.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST1.TXT
+[STRESS TEST] Progress: Iteration 20/120
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST2.TXT
+/TEST4.TXT
+/TEST3.TXT
+/TEST1.TXT
+/TEST4.TXT
+/TEST1.TXT
+/TEST2.TXT
+[VIRTIO_NET] Error: io_base is 0!
+/TEST4.TXT
+/TEST3.TXT
+/TEST1.TXT
+v2 loader: image mapped (lazy), bytes=109976 pages=27 first=in elap=106ms
+/TEST4.TXT
+/TEST3.TXT
+v2 loader: PID=112 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[LKSTEST] starting
+[BLKTOKW] waits=33792 halts=14677 ipis=58340 mean_us=229 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=19115,9845,3464,1231,137,0
+[ARRIVED] LKSTEST.BIN rc>0
+[VIRTIO_NET] Error: io_base is 0!
+[WAVE-TRY] HEDTEST.BIN
+Loading program for scheduler (v2 AS): HEDTEST.BIN
+/LKSTEST.TXT
+/TEST2.TXT
+/HEDTEST.BIN
+[LKSTEST] PASS open fixture
+[LKSTEST] PASS fstat ok
+[LKSTEST] PASS fstat size
+[LKSTEST] PASS fstat S_ISREG
+[LKSTEST] FAIL fstat mode perms
+[LKSTEST] PASS fstat blocks rounding
+[LKSTEST] PASS fstat nlink
+[LKSTEST] PASS fstat blksize
+/TEST1.TXT
+[LKSTEST] PASS stat ok
+/TEST2.TXT
+[LKSTEST] PASS stat size
+[LKSTEST] PASS stat S_ISREG
+[LKSTEST] PASS st_ino nonzero
+[LKSTEST] PASS fstat identity ok
+[LKSTEST] PASS fstat st_ino == stat st_ino
+[LKSTEST] PASS stat repeat ok
+[LKSTEST] PASS st_ino stable across stats
+/LKSTEST2.TXT
+[LKSTEST] PASS open second fixture
+/TEST1.TXT
+[LKSTEST] PASS fstat second file
+/TEST2.TXT
+[LKSTEST] PASS distinct files -> distinct st_ino
+/TEST3.TXT
+/TEST4.TXT
+[LKSTEST] PASS stat missing -> ENOENT
+[LKSTEST] PASS lseek SEEK_SET 6
+[LKSTEST] PASS lseek SEEK_CUR +5
+[LKSTEST] PASS read 5 @11
+[LKSTEST] PASS read-back 'gamma'
+[LKSTEST] PASS lseek SEEK_END 0
+[LKSTEST] PASS lseek SEEK_END -4
+[LKSTEST] PASS read 4 @27
+[LKSTEST] PASS read-back 'lon\n'
+[LKSTEST] PASS lseek beyond EOF
+[LKSTEST] PASS read past EOF -> 0
+[LKSTEST] PASS lseek bad fd -> EBADF
+[LKSTEST] PASS lseek bad whence -> EINVAL
+/TEST3.TXT
+/LKSTEST.TXT
+[LKSTEST] PASS fopen
+[LKSTEST] PASS ftell init 0
+[LKSTEST] PASS fseek END 0
+[LKSTEST] PASS ftell at END
+[LKSTEST] PASS rewind
+[LKSTEST] PASS fgets line 1
+[LKSTEST] PASS line 1 content
+[LKSTEST] PASS ftell after line 1
+[LKSTEST] PASS fseek SEEK_CUR +5
+[LKSTEST] PASS ftell after +5
+[LKSTEST] PASS fseek SEEK_SET 23
+[LKSTEST] PASS fread 7 @23
+/TEST4.TXT
+[LKSTEST] PASS fread 'epsilon'
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+[LKSTEST] PASS ungetc
+[LKSTEST] PASS ungetc one-slot full (2nd rejected)
+[LKSTEST] PASS fgetc sees pushed back
+[LKSTEST] PASS rewind resets ftell
+[LKSTEST] PASS fclose ok
+[LKSTEST] FAILURES: 1
+[KERNEL] Process 112: LKSTEST.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=112 last_user_pc=0x100000143F code=0x1
+/TEST1.TXT
+/TEST4.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST2.TXT
+/TEST2.TXT
+/TEST1.TXT
+/TEST3.TXT
+/TEST2.TXT
+/TEST4.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST1.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+v2 loader: image mapped (lazy), bytes=63480 pages=16 first=in elap=87ms
+/TEST2.TXT
+v2 loader: PID=113 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+/TEST3.TXT
+/TEST4.TXT
+[HEDTEST] starting
+[ARRIVED] HEDTEST.BIN rc>0
+/HEDTEST.TXT
+[WAVE-TRY] TAILTEST.BIN
+Loading program for scheduler (v2 AS): TAILTEST.BIN
+/TAILTEST.BIN
+[BLKTOKW] waits=34816 halts=15341 ipis=60201 mean_us=229 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=19475,10307,3624,1268,142,0
+/TEST4.TXT
+/HEDTEST2.TXT
+/TEST1.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST2.TXT
+/TEST4.TXT
+/TEST3.TXT
+/TEST1.TXT
+/TEST4.TXT
+/TEST1.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST2.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST4.TXT
+[WAVE-TRY] HEDGNU.BIN
+Loading program for scheduler (v2 AS): HEDGNU.BIN
+[GB095-FD] HEDGNU.BIN stderr_fd=-1 pipeinstall=0 fd2=0xFFFFFFFFFFFFFFFF
+/HEDGNU.BIN
+/TEST4.TXT
+/TEST3.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST2.TXT
+[BLKTOKW] waits=35840 halts=15934 ipis=62030 mean_us=229 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=19906,10730,3751,1306,147,0
+/TEST3.TXT
+v2 loader: image mapped (lazy), bytes=63496 pages=16 first=in elap=57ms
+v2 loader: PID=114 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[ARRIVED] TAILTEST.BIN rc>0
+[WAVE-TRY] PROCTEST.BIN
+Loading program for scheduler (v2 AS): PROCTEST.BIN
+/PROCTEST.BIN
+/TEST4.TXT
+/TEST1.TXT
+[TAILTEST] starting
+/TLTEST1.TXT
+[STRESS TEST] Progress: Iteration 30/120
+/TEST2.TXT
+/TLTEST2.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST1.TXT
+/TEST1.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST4.TXT
+/PING.BIN
+/PING.BIN
+/PING.BIN
+v2 loader: image mapped (lazy), bytes=59416 pages=15 first=in elap=0ms
+[VIRTIO_NET] Error: io_base is 0!
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST1.TXT
+[WAVE-TRY] TAILGN.BIN
+Loading program for scheduler (v2 AS): TAILGN.BIN
+[GB095-FD] TAILGN.BIN stderr_fd=-1 pipeinstall=0 fd2=0xFFFFFFFFFFFFFFFF
+/TEST3.TXT
+/TAILGN.BIN
+/TEST2.TXT
+/TEST4.TXT
+/TEST4.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+[BLKTOKW] waits=36864 halts=16608 ipis=63983 mean_us=233 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=20256,11244,3847,1362,155,0
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST4.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST1.TXT
+/TEST4.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST2.TXT
+/TEST4.TXT
+/TEST3.TXT
+/TEST1.TXT
+/TEST1.TXT
+/TEST3.TXT
+/TEST2.TXT
+/TEST1.TXT
+/TEST4.TXT
+v2 loader: image mapped (lazy), bytes=112856 pages=28 first=in elap=175ms
+/TEST3.TXT
+v2 loader: PID=116 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+/HEDTEST.TXT
+[ARRIVED] HEDGNU.BIN rc>0
+[KERNEL] Process 116: HEDGNU.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=116 last_user_pc=0x10000012AF code=0x0
+[HEDTEST] PASS -n 3
+/TEST4.TXT
+/TEST2.TXT
+v2 loader: image mapped (lazy), bytes=79528 pages=20 first=in elap=185ms
+v2 loader: PID=117 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+/TEST1.TXT
+/TEST2.TXT
+[ARRIVED] PROCTEST.BIN rc>0
+[WAVE-TRY] WCTEST.BIN
+Loading program for scheduler (v2 AS): WCTEST.BIN
+/WCTEST.BIN
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+[PROCTEST] starting
+[PROCTEST] pid=117 ppid=-1
+[PROCTEST] PASS getpid != 0
+[PROCTEST] parent waiting for child 122
+[PROCTEST] PASS child pid != parent
+[PROCTEST] child pre-exec pid=122
+/PROCCHLD.BIN
+/TEST4.TXT
+v2 loader: image mapped (lazy), bytes=74680 pages=19 first=in elap=11ms
+[PROCCHLD] running
+[KERNEL] Process 122: PROCCHLD.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=122 last_user_pc=0x1000000ADF code=0x2A
+[PROCTEST] waitpid returned 122 status=10752
+[PROCTEST] PASS waitpid returns child
+[PROCTEST] PASS WIFEXITED
+[PROCTEST] PASS WEXITSTATUS == 42
+[BLKTOKW] waits=37888 halts=17088 ipis=65548 mean_us=242 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=20800,11524,3983,1411,170,0
+[PROCTEST] PASS fork #2 child id
+/TEST3.TXT
+/TEST4.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST4.TXT
+[WAVE-TRY] HEDGNU.BIN
+Loading program for scheduler (v2 AS): HEDGNU.BIN
+[GB095-FD] HEDGNU.BIN stderr_fd=-1 pipeinstall=0 fd2=0xFFFFFFFFFFFFFFFF
+/HEDGNU.BIN
+/TEST1.TXT
+/TEST4.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST4.TXT
+/TEST2.TXT
+v2 loader: image mapped (lazy), bytes=112856 pages=28 first=in elap=0ms
+v2 loader: PID=125 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[ARRIVED] HEDGNU.BIN rc>0
+/HEDTEST.TXT
+/TEST4.TXT
+[KERNEL] Process 125: HEDGNU.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=125 last_user_pc=0x10000012AF code=0x0
+/TEST3.TXT
+[HEDTEST] PASS -c 6
+/TEST1.TXT
+/TEST3.TXT
+[STRESS TEST] Progress: Iteration 40/120
+/TEST1.TXT
+/TEST2.TXT
+/TEST2.TXT
+/TEST4.TXT
+/TEST1.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST3.TXT
+/TEST2.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST1.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST3.TXT
+/TEST4.TXT
+v2 loader: image mapped (lazy), bytes=63640 pages=16 first=in elap=91ms
+v2 loader: PID=121 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+/TEST1.TXT
+/TEST2.TXT
+[ARRIVED] WCTEST.BIN rc>0
+v2 loader: image mapped (lazy), bytes=125896 pages=31 first=in elap=237ms
+[WAVE-TRY] REGTEST.BIN
+[WCTEST] starting
+v2 loader: PID=120 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+Loading program for scheduler (v2 AS): REGTEST.BIN
+/WCTEST.TXT
+[ARRIVED] TAILGN.BIN rc>0
+/REGTEST.BIN
+[BLKTOKW] waits=38912 halts=17608 ipis=67097 mean_us=244 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=21304,11847,4126,1458,177,0
+/TEST2.TXT
+/WCTEST2.TXT
+/TLTEST1.TXT
+[WAVE-TRY] HEDGNU.BIN
+Loading program for scheduler (v2 AS): HEDGNU.BIN
+[GB095-FD] HEDGNU.BIN stderr_fd=-1 pipeinstall=0 fd2=0xFFFFFFFFFFFFFFFF
+[KERNEL] Process 120: TAILGN.BIN exited unexpectedly or gracefully.
+/HEDGNU.BIN
+[EXITPC] pid=120 last_user_pc=0x100000360F code=0x0
+/TEST3.TXT
+[TAILTEST] PASS -n 3
+/TEST1.TXT
+[WAVE-TRY] WC.BIN
+Loading program for scheduler (v2 AS): WC.BIN
+[GB095-FD] WC.BIN stderr_fd=-1 pipeinstall=0 fd2=0xFFFFFFFFFFFFFFFF
+/TEST4.TXT
+/WC.BIN
+v2 loader: image mapped (lazy), bytes=112856 pages=28 first=in elap=0ms
+/TEST3.TXT
+v2 loader: PID=128 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[ARRIVED] HEDGNU.BIN rc>0
+/HEDTEST.TXT
+[KERNEL] Process 128: HEDGNU.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=128 last_user_pc=0x10000012AF code=0x0
+[HEDTEST] PASS old -2c
+/TEST4.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST4.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST3.TXT
+v2 loader: image mapped (lazy), bytes=114424 pages=28 first=in elap=1ms
+v2 loader: PID=130 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+/TEST4.TXT
+/TEST1.TXT
+/WCTEST.TXT
+[ARRIVED] WC.BIN rc>0
+[WAVE-TRY] TAILGN.BIN
+Loading program for scheduler (v2 AS): TAILGN.BIN
+[GB095-FD] TAILGN.BIN stderr_fd=-1 pipeinstall=0 fd2=0xFFFFFFFFFFFFFFFF
+[KERNEL] Process 130: WC.BIN exited unexpectedly or gracefully.
+/TAILGN.BIN
+/TEST2.TXT
+[EXITPC] pid=130 last_user_pc=0x100000142F code=0x0
+v2 loader: image mapped (lazy), bytes=125896 pages=31 first=in elap=0ms
+[WCTEST] PASS -l -w -c file
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+v2 loader: PID=132 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+/TLTEST1.TXT
+[ARRIVED] TAILGN.BIN rc>0
+[KERNEL] Process 132: TAILGN.BIN exited unexpectedly or gracefully.
+/TEST4.TXT
+[EXITPC] pid=132 last_user_pc=0x100000360F code=0x0
+[WAVE-TRY] WC.BIN
+Loading program for scheduler (v2 AS): WC.BIN
+[GB095-FD] WC.BIN stderr_fd=-1 pipeinstall=0 fd2=0xFFFFFFFFFFFFFFFF
+/WC.BIN
+[ROOTFREE] every64 td=129 self=0 onroot=0 unsafe=0 deferred=0 drained=0 parked=0 leaked=0 wait_max_us=0 cons=0 irq=0 sw=0 stale=0 idle=0 thr=0 other=0
+[TAILTEST] PASS -c 8
+/TEST1.TXT
+[WAVE-TRY] HEDGNU.BIN
+Loading program for scheduler (v2 AS): HEDGNU.BIN
+[GB095-FD] HEDGNU.BIN stderr_fd=-1 pipeinstall=0 fd2=0xFFFFFFFFFFFFFFFF
+/HEDGNU.BIN
+/TEST4.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST1.TXT
+/TEST3.TXT
+/TEST2.TXT
+v2 loader: image mapped (lazy), bytes=114424 pages=28 first=in elap=0ms
+v2 loader: PID=134 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[BLKTOKW] waits=39917 halts=18207 ipis=68874 mean_us=246 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=21710,12259,4263,1502,183,0
+[ARRIVED] WC.BIN rc>0
+[BLKTOKW] waits=39936 halts=18225 ipis=68914 mean_us=246 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=21711,12260,4280,1502,183,0
+/TEST4.TXT
+/TEST1.TXT
+/TEST4.TXT
+/TEST3.TXT
+/WCTEST.TXT
+[KERNEL] Process 134: WC.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=134 last_user_pc=0x100000142F code=0x0
+[WCTEST] PASS -c file
+[WAVE-TRY] WC.BIN
+Loading program for scheduler (v2 AS): WC.BIN
+v2 loader: image mapped (lazy), bytes=112856 pages=28 first=in elap=0ms
+[GB095-FD] WC.BIN stderr_fd=-1 pipeinstall=0 fd2=0xFFFFFFFFFFFFFFFF
+v2 loader: PID=136 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+/WC.BIN
+/TEST2.TXT
+[ARRIVED] HEDGNU.BIN rc>0
+v2 loader: image mapped (lazy), bytes=114424 pages=28 first=in elap=0ms
+/HEDTEST.TXT
+v2 loader: PID=138 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+/HEDTEST2.TXT
+[ARRIVED] WC.BIN rc>0
+/WCTEST.TXT
+[KERNEL] Process 138: WC.BIN exited unexpectedly or gracefully.
+[KERNEL] Process 136: HEDGNU.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=138 last_user_pc=0x100000142F code=0x0
+[EXITPC] pid=136 last_user_pc=0x10000012AF code=0x0
+[WAVE-TRY] TAILGN.BIN
+[WCTEST] PASS -wcL file
+[HEDTEST] PASS multi-file headers
+Loading program for scheduler (v2 AS): TAILGN.BIN
+[WAVE-TRY] WC.BIN
+/TEST2.TXT
+/TEST1.TXT
+[GB095-FD] TAILGN.BIN stderr_fd=-1 pipeinstall=0 fd2=0xFFFFFFFFFFFFFFFF
+Loading program for scheduler (v2 AS): WC.BIN
+/TAILGN.BIN
+[GB095-FD] WC.BIN stderr_fd=-1 pipeinstall=0 fd2=0xFFFFFFFFFFFFFFFF
+/WC.BIN
+/TEST3.TXT
+/TEST2.TXT
+/TEST4.TXT
+/TEST3.TXT
+v2 loader: image mapped (lazy), bytes=125896 pages=31 first=in elap=1ms
+v2 loader: PID=141 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[ARRIVED] TAILGN.BIN rc>0
+/TEST4.TXT
+/TLTEST1.TXT
+[KERNEL] Process 141: TAILGN.BIN exited unexpectedly or gracefully.
+/TEST1.TXT
+[EXITPC] pid=141 last_user_pc=0x100000360F code=0x0
+[TAILTEST] PASS old -2c
+/TEST1.TXT
+/TEST2.TXT
+/TEST3.TXT
+/TEST4.TXT
+v2 loader: image mapped (lazy), bytes=114424 pages=28 first=in elap=1ms
+v2 loader: PID=142 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[ARRIVED] WC.BIN rc>0
+[KERNEL] Process 142: WC.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=142 last_user_pc=0x100000142F code=0x0
+[WCTEST] PASS stdin '-'
+[WAVE-TRY] WC.BIN
+Loading program for scheduler (v2 AS): WC.BIN
+[GB095-FD] WC.BIN stderr_fd=-1 pipeinstall=0 fd2=0xFFFFFFFFFFFFFFFF
+/WC.BIN
+/TEST2.TXT
+/TEST3.TXT
+[WAVE-TRY] HEDGNU.BIN
+Loading program for scheduler (v2 AS): HEDGNU.BIN
+/TEST4.TXT
+/TEST1.TXT
+[GB095-FD] HEDGNU.BIN stderr_fd=-1 pipeinstall=0 fd2=0xFFFFFFFFFFFFFFFF
+/HEDGNU.BIN
+/TEST2.TXT
+/TEST1.TXT
+/TEST3.TXT
+/TEST4.TXT
+/TEST2.TXT
+/TEST3.TXT
+v2 loader: image mapped (lazy), bytes=112856 pages=28 first=in elap=0ms
+v2 loader: PID=146 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+v2 loader: image mapped (lazy), bytes=144712 pages=36 first=in elap=135ms
+[ARRIVED] HEDGNU.BIN rc>0
+v2 loader: PID=127 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[ARRIVED] REGTEST.BIN rc>0
+[WAVE-TRY] SEDTEST.BIN
+Loading program for scheduler (v2 AS): SEDTEST.BIN
+[PFX] F tid=127 at=22273 us=2753 kind=img va=0x1000001000 io=0 lw=0 lh=0 zero=0 shoot=0 rpc=0 km=0
+[KERNEL] Process 146: HEDGNU.BIN exited unexpectedly or gracefully.
+v2 loader: image mapped (lazy), bytes=114424 pages=28 first=in elap=0ms
+/SEDTEST.BIN
+[REGTEST] sysroot GNU regex acceptance test
+[BLKTOKW] waits=40960 halts=18847 ipis=70899 mean_us=249 max_us=81791 hist(<10us,<100us,<1ms,<10ms,<100ms,more)=22113,12660,4431,1564,192,0
+[EXITPC] pid=146 last_user_pc=0x10000012AF code=0x0
+v2 loader: PID=144 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[REGTEST] PASS row 0 ()
+/TEST1.TXT
+/TEST4.TXT
+[HEDTEST] PASS stdin '-' with pipe data
+[ARRIVED] WC.BIN rc>0
+[REGTEST] PASS row 1 (a)
+/WCTEST.TXT
+[WAVE-TRY] TAILGN.BIN
+[HEDTEST] ALL PASSED (5 checks)
+[STRESS TEST] Progress: Iteration 50/120
+[REGTEST] PASS row 2 (a*)
+/WCTEST2.TXT
+Loading program for scheduler (v2 AS): TAILGN.BIN
+[KERNEL] Process 113: HEDTEST.BIN exited unexpectedly or gracefully.
+/TEST1.TXT
+[REGTEST] PASS row 3 (a\+)
+[GB095-FD] TAILGN.BIN stderr_fd=-1 pipeinstall=0 fd2=0xFFFFFFFFFFFFFFFF
+[EXITPC] pid=113 last_user_pc=0x1000000ECF code=0x0
+[REGTEST] PASS row 4 (a\+)
+[KERNEL] Process 144: WC.BIN exited unexpectedly or gracefully.
+/TAILGN.BIN
+[REGTEST] PASS row 5 (a*$)
+[EXITPC] pid=144 last_user_pc=0x100000142F code=0x0
+[REGTEST] PASS row 6 (^$)
+[REGTEST] PASS row 7 (^$)
+[REGTEST] PASS row 8 (a.c)
+/TEST2.TXT
+[REGTEST] PASS row 9 ([[:digit:]]\+)
+/TEST1.TXT
+/TEST3.TXT
+[REGTEST] PASS row 10 (^a.*b$)
+[REGTEST] PASS row 11 (\w\+)
+[REGTEST] PASS row 12 (\s\+)
+/TEST4.TXT
+[REGTEST] PASS row 13 (\<cat\>)
+[REGTEST] PASS row 14 (abc)
+v2 loader: image mapped (lazy), bytes=125896 pages=31 first=in elap=1ms
+[REGTEST] PASS row 15 (\(ab\)\1)
+v2 loader: PID=149 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[REGTEST] PASS row 16 (\(a\|b\)c)
+[ARRIVED] TAILGN.BIN rc>0
+[WCTEST] PASS multi-file total
+[REGTEST] PASS row 17 (\(a\)\(b\))
+[REGTEST] PASS row 18 (x)
+[REGTEST] PASS row 19 ([[:upper:]]\+)
+[REGTEST] PASS row 20 (b$)
+[REGTEST] PASS row 21 (^cd)
+[REGTEST] PASS row 22 (a.b)
+[REGTEST] PASS row 23 (a.b)
+[REGTEST] PASS row 24 (xyz)
+[REGTEST] PASS row 25 (a|b)
+[REGTEST] PASS row 26 ((a|b)+c)
+/TEST2.TXT
+/TLTEST1.TXT
+[REGTEST] PASS row 27 (a{2,3})
+[REGTEST] PASS row 28 (^([0-9]+)-(\w+)$)
+[REGTEST] PASS row 29 ((x)?y)
+[WAVE-TRY] WC.BIN
+[REGTEST] PASS row 30 ([[:xdigit:]]+)
+/TLTEST2.TXT
+Loading program for scheduler (v2 AS): WC.BIN
+[REGTEST] PASS row 31 ((a)|(b))
+[GB095-FD] WC.BIN stderr_fd=-1 pipeinstall=0 fd2=0xFFFFFFFFFFFFFFFF
+[REGTEST] PASS row 32 ((ab)*)
+/WC.BIN
+[REGTEST] PASS row 33 (colou?r)
+[REGTEST] PASS row 34 (a{2,})
+[REGTEST] PASS row 35 ((foo)+)
+[REGTEST] PASS row 36 (\bword\b)
+[REGTEST] PASS row 37 ((a)\1)
+[REGTEST] PASS row 38 (^b+$)
+/TEST4.TXT
+[REGTEST] PASS row 39 ((a)(b*))
+[REGTEST] PASS row 40 ([) regcomp err code
+[KERNEL] Process 149: TAILGN.BIN exited unexpectedly or gracefully.
+[REGTEST] PASS row 41 (\() regcomp err code
+/TEST3.TXT
+[EXITPC] pid=149 last_user_pc=0x100000360F code=0x0
+v2 loader: image mapped (lazy), bytes=114424 pages=28 first=in elap=0ms
+[REGTEST] PASS row 42 (a\{2,1\}) regcomp err code
+/TEST1.TXT
+/TEST2.TXT
+[TAILTEST] PASS multi-file headers
+/TEST3.TXT
+v2 loader: PID=151 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[REGTEST] PASS row 43 ([z-a]) regcomp err code
+[ARRIVED] WC.BIN rc>0
+[REGTEST] PASS row 44 (\) regcomp err code
+[REGTEST] PASS row 45 ((a) regcomp err code
+/TEST4.TXT
+[REGTEST] PASS row 46 (a{2,1}) regcomp err code
+[REGTEST] PASS regerror text
+[REGTEST] PASS regerror length
+[REGTEST] PASS regerror text
+[REGTEST] PASS regerror length
+[REGTEST] PASS regerror text
+[REGTEST] PASS regerror length
+[REGTEST] PASS regerror text
+/TEST3.TXT
+/TEST4.TXT
+[REGTEST] PASS regerror length
+[REGTEST] PASS regerror text
+[REGTEST] PASS regerror length
+[REGTEST] PASS regerror text
+[REGTEST] PASS regerror length
+[REGTEST] PASS re_compile_pattern(a+b)
+[REGTEST] PASS re_search finds a+b at offset 2
+[REGTEST] PASS re_search reports -1 when absent
+[REGTEST] PASS re_compile_pattern(a.b)
+[REGTEST] PASS dot does not match embedded NUL
+[REGTEST] PASS re_compile_pattern(a\0b)
+[REGTEST] PASS literal NUL in pattern matches
+/TEST2.TXT
+/WCTEST2.TXT
+[REGTEST] PASS re_compile_pattern(interval 512)
+[KERNEL] Process 151: WC.BIN exited unexpectedly or gracefully.
+[EXITPC] pid=151 last_user_pc=0x100000142F code=0x0
+[WCTEST] PASS long opts
+[WCTEST] ALL PASSED (6 checks)
+[KERNEL] Process 121: WCTEST.BIN exited unexpectedly or gracefully.
+/TEST1.TXT
+[EXITPC] pid=121 last_user_pc=0x1000000EEF code=0x0
+v2 loader: image mapped (lazy), bytes=72808 pages=18 first=in elap=72ms
+v2 loader: PID=147 entry=0x1000000000 sp=0x1800000000 resident=17 tables=6 abi=0x0 native=0 interp=0x0
+[ARRIVED] SEDTEST.BIN rc>0
+[WAVE-TRY] GREPTEST.BIN
+Loading program for scheduler (v2 AS): GREPTEST.BIN
+/GREPTEST.BIN
+/TEST1.TXT
+/TEST2.TXT
+[REGTEST] PASS re_match over 515-byte input
+[SEDTEST] starting: 59 golden cases from GNU sed 4.8
+/TEST1.TXT
+/SEDT.IN
+/TEST2.TXT
