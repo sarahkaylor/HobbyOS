@@ -1469,12 +1469,12 @@ int main(void) {
   say("[GL] GL_RENDERER : %s\n", ren ? (const char *)ren : "(null)");
   say("[GL] GL_VENDOR   : %s\n", vendor ? (const char *)vendor : "(null)");
   say("[GL] GLSL        : %s\n", sl ? (const char *)sl : "(null)");
-  if (!ver || !strstr((const char *)ver, "3.3")) {
-    say("[GL] FAIL GL_VERSION is not 3.3\n");
+  if (!ver || (!strstr((const char *)ver, "3.3") && !strstr((const char *)ver, "4."))) {
+    say("[GL] FAIL GL_VERSION is neither 3.3 nor 4.x (%s)\n", ver ? (const char *)ver : "(null)");
     g_fail = 1;
   }
-  if (!sl || !strstr((const char *)sl, "3.30")) {
-    say("[GL] FAIL GLSL version is not 3.30\n");
+  if (!sl || (!strstr((const char *)sl, "3.30") && !strstr((const char *)sl, "4."))) {
+    say("[GL] FAIL GLSL version is neither 3.30 nor 4.x (%s)\n", sl ? (const char *)sl : "(null)");
     g_fail = 1;
   }
 
@@ -1650,9 +1650,10 @@ int main(void) {
           memset(&swa2, 0, sizeof swa2);
           swa2.colormap = XCreateColormap(
               d2, RootWindow(d2, vi2->screen), vi2->visual, AllocNone);
+          swa2.border_pixel = 0;
           w2 = XCreateWindow(d2, RootWindow(d2, vi2->screen), 0, 0, 64, 64, 0,
-                             vi2->depth, InputOutput, vi2->visual, CWColormap,
-                             &swa2);
+                             vi2->depth, InputOutput, vi2->visual,
+                             CWBorderPixel | CWColormap, &swa2);
           XMapWindow(d2, w2);
           XSync(d2, False);
           made = x_glXMakeCurrent(d2, w2, c2);
@@ -1738,15 +1739,23 @@ int main(void) {
    *     desktop scans out.  The GL readback above can agree with itself and
    *     still never be presented; this cannot. */
   if (fb_map() == 0) {
+    int abs_x = wa.x, abs_y = wa.y;
+    Window child = None;
+    if (XTranslateCoordinates(dpy, win, root, 0, 0, &abs_x, &abs_y, &child)) {
+      if (abs_x < 0) abs_x = 0;
+      if (abs_y < 0) abs_y = 0;
+      if (abs_x + WIN_W > FB_W) abs_x = FB_W - WIN_W;
+      if (abs_y + WIN_H > FB_H) abs_y = FB_H - WIN_H;
+    }
     int fb_nonbg = 0;
-    uint64_t fbh = fb_hash_rect(wa.x, wa.y, WIN_W, WIN_H, &fb_nonbg, bg);
-    say("[GL] desktop rect %d,%d %dx%d fnv1a64=0x%016llx nonbg=%d/%d\n", wa.x,
-        wa.y, WIN_W, WIN_H, (unsigned long long)fbh, fb_nonbg, WIN_W * WIN_H);
+    uint64_t fbh = fb_hash_rect(abs_x, abs_y, WIN_W, WIN_H, &fb_nonbg, bg);
+    say("[GL] desktop rect %d,%d %dx%d fnv1a64=0x%016llx nonbg=%d/%d\n", abs_x,
+        abs_y, WIN_W, WIN_H, (unsigned long long)fbh, fb_nonbg, WIN_W * WIN_H);
     if (back) {
       say("[GL] frame hashes: desktop=0x%016llx gl=0x%016llx\n",
           (unsigned long long)fbh, (unsigned long long)back_hash);
       int bbox[4], shown = 0;
-      int diff = fb_diff_rect(wa.x, wa.y, WIN_W, WIN_H, back, bbox, &shown);
+      int diff = fb_diff_rect(abs_x, abs_y, WIN_W, WIN_H, back, bbox, &shown);
       say("[GL] pixel diff: %d of %d differ (%.4f%%)\n", diff, WIN_W * WIN_H,
           diff * 100.0 / ((double)WIN_W * WIN_H));
       if (diff) {
@@ -1776,8 +1785,8 @@ int main(void) {
       for (int k = 0; k < 2; k++) {
         int gx = WIN_W * pts[k].fx / 100, gy = WIN_H * pts[k].fy / 100;
         const unsigned char *g = back + ((size_t)gy * WIN_W + gx) * 4;
-        unsigned int same = g_fb[(size_t)(wa.y + (WIN_H - 1 - gy)) * FB_W + wa.x + gx];
-        unsigned int flip = g_fb[(size_t)(wa.y + gy) * FB_W + wa.x + gx];
+        unsigned int same = g_fb[(size_t)(abs_y + (WIN_H - 1 - gy)) * FB_W + abs_x + gx];
+        unsigned int flip = g_fb[(size_t)(abs_y + gy) * FB_W + abs_x + gx];
         say("[GL] px %s (%d,%d): gl=%02x%02x%02x%02x desktop[rowflip]=%08x "
             "desktop[direct]=%08x\n", pts[k].name, gx, gy, g[0], g[1], g[2],
             g[3], same, flip);
@@ -1792,7 +1801,7 @@ int main(void) {
         fprintf(f, "P6\n%d %d\n255\n", dw, dh);
         for (int y = 0; y < dh; y++)
           for (int x = 0; x < dw; x++) {
-            unsigned int v = g_fb[(size_t)(wa.y + y * 4) * FB_W + wa.x + x * 4];
+            unsigned int v = g_fb[(size_t)(abs_y + y * 4) * FB_W + abs_x + x * 4];
             fputc((v >> 16) & 0xff, f);
             fputc((v >> 8) & 0xff, f);
             fputc(v & 0xff, f);

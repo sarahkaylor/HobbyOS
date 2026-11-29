@@ -377,6 +377,32 @@ x11_present_to_x11_sw(struct x11_swapchain *chain, uint32_t image_index)
    }""",
         "wsi_common_x11.c guard present teardown",
     )
+    replace_once(
+        x11p,
+        """#ifdef HAVE_X11_DRM
+   xcb_present_query_capabilities_cookie_t present_query_cookie;
+   xcb_present_query_capabilities_reply_t *present_query_reply;
+   present_query_cookie = xcb_present_query_capabilities(conn, window);
+   present_query_reply = xcb_present_query_capabilities_reply(conn, present_query_cookie, NULL);
+   if (present_query_reply) {
+      present_caps = present_query_reply->capabilities;
+      free(present_query_reply);
+   }
+#endif""",
+        """#ifdef HAVE_X11_DRM
+   if (wsi_conn->has_present) {
+      xcb_present_query_capabilities_cookie_t present_query_cookie;
+      xcb_present_query_capabilities_reply_t *present_query_reply;
+      present_query_cookie = xcb_present_query_capabilities(conn, window);
+      present_query_reply = xcb_present_query_capabilities_reply(conn, present_query_cookie, NULL);
+      if (present_query_reply) {
+         present_caps = present_query_reply->capabilities;
+         free(present_query_reply);
+      }
+   }
+#endif""",
+        "wsi_common_x11.c guard present_query_capabilities",
+    )
 
 
 def patch_nvk_wsi(src):
@@ -1364,6 +1390,79 @@ glx_send_destroy_context(Display *dpy, XID xid)
         print("patch_mesa: applied [glx_pbuffer no_server_glx guards]")
 
 
+def patch_zink_kopper(src):
+    p = os.path.join(src, "src/gallium/drivers/zink/zink_kopper.c")
+    with open(p, "r", encoding="utf-8") as f:
+        t = f.read()
+    if "HB_ZINK_KOPPER_SYNC" in t:
+        print("patch_mesa: zink_kopper.c already patched")
+        return
+
+    hdr_inj = (
+        "#include <stdio.h>\n"
+        "#include <stdlib.h>\n"
+        "#include <unistd.h>\n\n"
+        "/* HB_ZINK_KOPPER_SYNC: run Kopper QueuePresentKHR synchronously on HobbyOS\n"
+        " * so single-frame glXSwapBuffers + XSync completes before return and\n"
+        " * background flush_queue threads do not race non-XInitThreads Xlib apps. */\n"
+        "static inline bool hb_kopper_sync_present(void)\n"
+        "{\n"
+        "   static int cached = -1;\n"
+        "   if (cached < 0)\n"
+        "      cached = (getenv(\"HB_KOPPER_SYNC_PRESENT\") != NULL ||\n"
+        "                access(\"/sys/class/drm\", F_OK) != 0) ? 1 : 0;\n"
+        "   return cached != 0;\n"
+        "}\n"
+    )
+    t = t.replace('#include "zink_kopper.h"\n', '#include "zink_kopper.h"\n' + hdr_inj, 1)
+
+    old_async = """   cdt->async = util_queue_is_initialized(&screen->flush_queue) &&
+                cdt->type != KOPPER_WAYLAND;"""
+    new_async = """   cdt->async = !hb_kopper_sync_present() &&
+                util_queue_is_initialized(&screen->flush_queue) &&
+                cdt->type != KOPPER_WAYLAND;"""
+    assert t.count(old_async) == 1, "zink_kopper.c cdt->async not found"
+    t = t.replace(old_async, new_async, 1)
+
+    old_cs_fail = """   if (error != VK_SUCCESS) {
+      return VK_NULL_HANDLE;
+   }"""
+    new_cs_fail = """   if (error != VK_SUCCESS) {
+      if (hb_kopper_sync_present())
+         fprintf(stderr, "[ZINK_KOPPER] CreateSurface failed error=%d\\n", error);
+      return VK_NULL_HANDLE;
+   }"""
+    assert t.count(old_cs_fail) == 1, "zink_kopper.c CreateSurface fail not found"
+    t = t.replace(old_cs_fail, new_cs_fail, 1)
+
+    old_us_fail = """   if (update_swapchain(screen, cdt, width, height) != VK_SUCCESS)
+      goto out;"""
+    new_us_fail = """   {
+      VkResult us_err = update_swapchain(screen, cdt, width, height);
+      if (us_err != VK_SUCCESS) {
+         if (hb_kopper_sync_present())
+            fprintf(stderr, "[ZINK_KOPPER] update_swapchain(%ux%u) failed err=%d\\n",
+                    width, height, us_err);
+         goto out;
+      }
+   }"""
+    assert t.count(old_us_fail) == 1, "zink_kopper.c update_swapchain fail not found"
+    t = t.replace(old_us_fail, new_us_fail, 1)
+
+    old_qp = """   simple_mtx_lock(&swapchain->lock);
+   VkResult error2 = VKSCR(QueuePresentKHR)(screen->queue, &cpi->info);"""
+    new_qp = """   simple_mtx_lock(&swapchain->lock);
+   VkResult error2 = VKSCR(QueuePresentKHR)(screen->queue, &cpi->info);
+   if (error2 != VK_SUCCESS && hb_kopper_sync_present())
+      fprintf(stderr, "[ZINK_KOPPER] QueuePresentKHR err=%d\\n", error2);"""
+    assert t.count(old_qp) == 1, "zink_kopper.c QueuePresentKHR not found"
+    t = t.replace(old_qp, new_qp, 1)
+
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(t)
+    print("patch_mesa: applied [zink_kopper sync present + diagnostics]")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", required=True, help="Unpacked Mesa 26.2.6 source dir")
@@ -1373,6 +1472,7 @@ def main():
     patch_os_misc(src)
     patch_glx_xxf86vm_and_dri3(src)
     patch_kopper(src)
+    patch_zink_kopper(src)
     patch_wsi(src)
     patch_nvk_wsi(src)
     patch_vk_log(src)
