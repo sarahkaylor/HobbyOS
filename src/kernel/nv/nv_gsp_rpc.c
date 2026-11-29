@@ -921,28 +921,33 @@ int nv_gsp_rm_alloc(uint32_t hClient, uint32_t hParent, uint32_t hObject,
 
   int err = 0;
   uint32_t actual = 0;
+  uint32_t rm_status = 0;
   struct nv_rpc_alloc_params *rep = (struct nv_rpc_alloc_params *)
       nv_gsp_rpc_push_reply(req, 1, (uint32_t)sizeof(*rep), &actual, &err);
   if (rep) {
-    if (rep->status)
-      err = rm_status_to_errno(rep->status);
+    rm_status = rep->status;
+    if (rm_status)
+      err = rm_status_to_errno(rm_status);
     else if (params && params_len &&
              actual >= sizeof(*rep) + params_len)
       memcpy(params, rep->params, params_len);
     nv_gsp_rpc_done(rep);
   }
   if (err != 0) {
-    static int alloc_err_dumps;
-    if (alloc_err_dumps < 2) {
-      alloc_err_dumps++;
+    static int alloc_err_logs;
+    if (alloc_err_logs < 8) {
+      alloc_err_logs++;
       uart_puts("[NV] GSP_RM_ALLOC FAIL class=");
       uart_print_hex(hClass);
       uart_puts(" obj=");
       uart_print_hex(hObject);
+      uart_puts(" rm_status=");
+      uart_print_hex(rm_status);
       uart_puts(" err=");
       print_int(err);
       uart_puts("\n");
-      nv_gsp_dump_logs();
+      if (alloc_err_logs <= 2)
+        nv_gsp_dump_logs();
     }
   }
   return err;
@@ -970,15 +975,32 @@ int nv_gsp_rm_ctrl(uint32_t hClient, uint32_t hObject, uint32_t cmd,
 
   int err = 0;
   uint32_t actual = 0;
+  uint32_t rm_status = 0;
   struct nv_rpc_ctrl_params *rep = (struct nv_rpc_ctrl_params *)
       nv_gsp_rpc_push_reply(req, 1, (uint32_t)sizeof(*rep) + params_len,
                             &actual, &err);
   if (rep) {
-    if (rep->status)
-      err = rm_status_to_errno(rep->status);
+    rm_status = rep->status;
+    if (rm_status)
+      err = rm_status_to_errno(rm_status);
     else if (params && params_len && actual >= sizeof(*rep) + params_len)
       memcpy(params, rep->params, params_len);
     nv_gsp_rpc_done(rep);
+  }
+  if (err != 0) {
+    static int ctrl_err_logs;
+    if (ctrl_err_logs < 16) {
+      ctrl_err_logs++;
+      uart_puts("[NV] GSP_RM_CTRL FAIL cmd=");
+      uart_print_hex(cmd);
+      uart_puts(" obj=");
+      uart_print_hex(hObject);
+      uart_puts(" rm_status=");
+      uart_print_hex(rm_status);
+      uart_puts(" err=");
+      print_int(err);
+      uart_puts("\n");
+    }
   }
   return err;
 }
