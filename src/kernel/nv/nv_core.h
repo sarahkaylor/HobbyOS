@@ -109,13 +109,17 @@ struct nv_vmm_pt_ops {
   void     (*flush_tlb)(void *ctx, uint64_t pdb_phys, int is_sysmem, int is_bar);
 };
 
+static constexpr uint32_t NV_VMM_PD4_SLOTS = 2U; /* VER3 root PD4 has 2 entries (VA[56]) */
+
 struct nv_vmm {
   int      used;
   int      is_bar;
-  int      sysmem_pts;     /* 1 = page tables live in coherent sysmem */
+  int      sysmem_pts;     /* 1 = child page tables live in coherent sysmem */
   int      mmu_ver;        /* NV_MMU_VER2 (5-level 49b) or NV_MMU_VER3 (6-level 57b) */
   uint64_t pdb_phys;       /* PD3 (VER2) or PD4 (VER3) root physical address */
   int      pdb_sysmem;
+  uint64_t pd4_cache[NV_VMM_PD4_SLOTS]; /* Cached VER3 VRAM PD4 entries to avoid PRAMIN walks */
+  uint8_t  pd4_cache_en;
   uint32_t rm_vaspace_handle;
   uint32_t rm_client;
   uint32_t rm_device;

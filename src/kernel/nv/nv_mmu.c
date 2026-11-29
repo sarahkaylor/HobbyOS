@@ -117,7 +117,7 @@ static int mmu_default_ver(void) {
   return NV_MMU_VER2;
 }
 
-/* ---- Default coherent-sysmem PT ops (fast, direct DMAP access) ----------- */
+/* ---- Default PT ops (coherent sysmem via DMAP, VRAM via PRAMIN) ---------- */
 static uint64_t sys_alloc_pt(void *ctx, int *is_sysmem) {
   (void)ctx;
   uint64_t p = frame_alloc_zeroed();
@@ -127,8 +127,16 @@ static uint64_t sys_alloc_pt(void *ctx, int *is_sysmem) {
 
 static void sys_free_pt(void *ctx, uint64_t phys, int is_sysmem) {
   (void)ctx;
+  if (!phys) return;
+#ifndef NV_HOST_TEST
+  if (!is_sysmem) {
+    nv_vram_free(phys, NV_PAGE_4K);
+    return;
+  }
+#else
   (void)is_sysmem;
-  if (phys) frame_free(phys);
+#endif
+  frame_free(phys);
 }
 
 static inline void nv_clflush_line(const volatile void *p) {
@@ -142,7 +150,20 @@ static inline void nv_clflush_line(const volatile void *p) {
 static void sys_write64(void *ctx, uint64_t pt_phys, int is_sysmem,
                         uint32_t off, uint64_t val) {
   (void)ctx;
+#ifndef NV_HOST_TEST
+  if (!is_sysmem) {
+    /*
+     * PRAMIN writes traverse BAR0 as posted PCIe writes; read back immediately
+     * so updated VRAM PDEs (e.g. VER3 root PD4) reach FB before TLB flush.
+     */
+    uint64_t rb = 0;
+    nv_pramin_write(pt_phys + off, &val, (uint32_t)sizeof(val));
+    nv_pramin_read(pt_phys + off, &rb, (uint32_t)sizeof(rb));
+    return;
+  }
+#else
   (void)is_sysmem;
+#endif
   volatile uint64_t *p = (volatile uint64_t *)((uint8_t *)phys_to_virt(pt_phys) + off);
   *p = val;
   nv_clflush_line(p);
@@ -151,14 +172,31 @@ static void sys_write64(void *ctx, uint64_t pt_phys, int is_sysmem,
 static uint64_t sys_read64(void *ctx, uint64_t pt_phys, int is_sysmem,
                            uint32_t off) {
   (void)ctx;
+#ifndef NV_HOST_TEST
+  if (!is_sysmem) {
+    uint64_t val = 0;
+    nv_pramin_read(pt_phys + off, &val, (uint32_t)sizeof(val));
+    return val;
+  }
+#else
   (void)is_sysmem;
+#endif
   volatile uint64_t *p = (volatile uint64_t *)((uint8_t *)phys_to_virt(pt_phys) + off);
   return *p;
 }
 
 static void sys_zero_pt(void *ctx, uint64_t pt_phys, int is_sysmem) {
   (void)ctx;
+#ifndef NV_HOST_TEST
+  if (!is_sysmem) {
+    uint32_t rb = 0;
+    nv_pramin_zero(pt_phys, NV_PAGE_4K);
+    nv_pramin_read(pt_phys, &rb, (uint32_t)sizeof(rb));
+    return;
+  }
+#else
   (void)is_sysmem;
+#endif
   volatile uint64_t *p = (volatile uint64_t *)phys_to_virt(pt_phys);
   for (uint32_t i = 0; i < NV_MMU_PT_ENTRIES; i++) p[i] = 0;
   for (uint32_t i = 0; i < NV_MMU_PT_ENTRIES; i += NV_MMU_CLFLUSH_STRIDE)
@@ -305,6 +343,15 @@ static constexpr uint32_t NV_MMU_FLUSH_POLL_LIMIT       = 2000000U;
 static constexpr uint32_t NV_VFN_BAR_BIND_POLL_LIMIT    = 200000U;
 
 static void nv_fb_flush_wait(void) {
+  if (mmu_default_ver() == NV_MMU_VER3) {
+    /*
+     * NV_PBUS_FB_FLUSH (0x070000) is PRI-poisoned (0xBADF1100) on Hopper and
+     * Blackwell; upstream r535_bar_flush() flushes posted VRAM/BAR writes via
+     * a BAR2 readback once BAR2 is initialized (PRAMIN writes already read back).
+     */
+    nv_bar2_flush();
+    return;
+  }
   /* g84_bar_flush: flush PBUS/PRAMIN/XBAR writes through L2/FB before MMU walk. */
   nv_wr32(NV_PBUS_FB_FLUSH, NV_PBUS_FB_FLUSH_PENDING);
   for (uint32_t i = 0; i < NV_MMU_FLUSH_POLL_LIMIT; i++) {
@@ -321,10 +368,10 @@ void nv_mmu_hw_flush_pdb(uint64_t pdb_phys, int is_sysmem, int is_bar) {
   if (!hw || !hw->ready || !hw->bar0 || !pdb_phys)
     return;
 
+  /* Always order coherent-sysmem PT writes (including VER3 PD3..SPT under VRAM PD4). */
+  __asm__ volatile("sfence" ::: "memory");
   if (!is_sysmem || is_bar)
     nv_fb_flush_wait();
-  else
-    __asm__ volatile("sfence" ::: "memory");
 
   uint32_t type = NV_VFN_MMU_INV_PAGE_ALL;
   if (is_bar)
@@ -394,6 +441,9 @@ int nv_mmu_create_vmm_ver(struct nv_vmm *vmm, uint64_t external_pdb_phys,
   vmm->is_bar = is_bar;
   vmm->sysmem_pts = sysmem_pts;
   vmm->mmu_ver = mmu_ver;
+  vmm->pd4_cache[0] = 0;
+  vmm->pd4_cache[1] = 0;
+  vmm->pd4_cache_en = 0;
   vmm->rm_vaspace_handle = 0;
   vmm->rm_client = 0;
   vmm->rm_device = 0;
@@ -409,7 +459,28 @@ int nv_mmu_create_vmm_ver(struct nv_vmm *vmm, uint64_t external_pdb_phys,
     vmm->pdb_phys = external_pdb_phys;
     vmm->pdb_sysmem = pdb_sysmem;
   } else {
-    int sm = sysmem_pts;
+#ifndef NV_HOST_TEST
+    /*
+     * On Hopper/Blackwell (MMU VER3), allocate the 2-entry root PD4 table in
+     * VRAM so NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY binds APERTURE_VIDMEM
+     * (matching Linux r535_mmu_vaspace_new()), while keeping child PD3..SPT
+     * tables in fast coherent sysmem. Cache the 2 PD4 entries in RAM so hot
+     * walks never incur repeated BAR0 PRAMIN reads.
+     */
+    const struct nv_hw_info *hw = nv_get_hw_info();
+    if (!ops && !is_bar && mmu_ver == NV_MMU_VER3 &&
+        hw && hw->ready && hw->bar0 && nv_vram_total_bytes() > 0) {
+      uint64_t pdb = 0;
+      if (nv_vram_alloc(NV_PAGE_4K, NV_PAGE_4K, &pdb) == 0 && pdb != 0) {
+        vmm->ops.zero_pt(vmm->ops_ctx, pdb, 0);
+        vmm->pdb_phys = pdb;
+        vmm->pdb_sysmem = 0;
+        vmm->pd4_cache_en = 1;
+        return 0;
+      }
+    }
+#endif
+    int sm = pdb_sysmem;
     uint64_t pdb = vmm->ops.alloc_pt(vmm->ops_ctx, &sm);
     if (!pdb) {
       vmm->used = 0;
@@ -418,6 +489,8 @@ int nv_mmu_create_vmm_ver(struct nv_vmm *vmm, uint64_t external_pdb_phys,
     vmm->ops.zero_pt(vmm->ops_ctx, pdb, sm);
     vmm->pdb_phys = pdb;
     vmm->pdb_sysmem = sm;
+    if (!is_bar && mmu_ver == NV_MMU_VER3 && !sm)
+      vmm->pd4_cache_en = 1;
   }
   return 0;
 }
@@ -488,6 +561,9 @@ void nv_mmu_destroy_vmm(struct nv_vmm *vmm) {
     mmu_free_level(vmm, vmm->pdb_phys, vmm->pdb_sysmem, root_lvl);
   }
   vmm->pdb_phys = 0;
+  vmm->pd4_cache[0] = 0;
+  vmm->pd4_cache[1] = 0;
+  vmm->pd4_cache_en = 0;
   vmm->used = 0;
 }
 
@@ -541,6 +617,21 @@ static int mmu_walk_to_pd0(struct nv_vmm *vmm, uint64_t va, int create,
 
   for (uint32_t lvl = 0; lvl < depth; lvl++) {
     uint32_t off = idxs[lvl] * NV_MMU_ENTRY_BYTES;
+    if (lvl == 0U && vmm->pd4_cache_en && vmm->mmu_ver == NV_MMU_VER3) {
+      uint64_t cached = vmm->pd4_cache[idxs[0]];
+      if (pde_is_valid_dir(cached)) {
+        cur_p = pde_to_phys_ver(cached, vmm->mmu_ver, 0);
+        cur_sm = pde_is_sysmem(cached);
+        if (!cur_p) return -ENOENT;
+        continue;
+      }
+      if (!create)
+        return -ENOENT;
+      if (mmu_ensure_child(vmm, cur_p, cur_sm, off, 0, &cur_p, &cur_sm) != 0)
+        return -ENOMEM;
+      vmm->pd4_cache[idxs[0]] = nv_mmu_encode_pde_ver(vmm->mmu_ver, cur_p, cur_sm);
+      continue;
+    }
     if (create) {
       if (mmu_ensure_child(vmm, cur_p, cur_sm, off, 0, &cur_p, &cur_sm) != 0)
         return -ENOMEM;

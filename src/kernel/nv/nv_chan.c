@@ -493,8 +493,42 @@ static constexpr uint32_t NV_PGRAPH_INTR             = 0x400100U;
 static constexpr uint32_t NV_PGRAPH_STATUS           = 0x400700U;
 static constexpr uint32_t NV_VFN_MMU_FAULT_ADDR_LO   = 0xB83080U;
 static constexpr uint32_t NV_VFN_MMU_FAULT_ADDR_HI   = 0xB83084U;
+static constexpr uint32_t NV_VFN_MMU_FAULT_INST_LO   = 0xB83088U;
+static constexpr uint32_t NV_VFN_MMU_FAULT_INST_HI   = 0xB8308CU;
 static constexpr uint32_t NV_VFN_MMU_FAULT_INFO      = 0xB83090U;
 static constexpr uint32_t NV_VFN_MMU_FAULT_STATUS    = 0xB83094U;
+
+/* Blackwell GB202 GRCE mask (dev_ce.h): bits [9:0], reset 0x00F (LCE 0..3). */
+static constexpr uint32_t NV_CE_GRCE_MASK            = 0x001040D8U;
+static constexpr uint32_t NV_CE_GRCE_MASK_VALUE      = 0x000003FFU;
+static constexpr uint32_t NV_PRI_POISON_MASK         = 0xFFF00000U;
+static constexpr uint32_t NV_PRI_POISON_PREFIX       = 0xBAD00000U;
+static constexpr uint32_t NV_COPY_ENGINE_HI_BASE     = 10U;
+
+/*
+ * Channel instance block (RAMIN) PDB & subcontext offsets (Volta..Blackwell):
+ *   0x200..0x207: NV_RAMIN_PAGE_DIR_BASE_LO/HI
+ *   0x208..0x20F: NV_RAMIN_ADR_LIMIT_LO/HI
+ *   0x21C..0x21F: NV_RAMIN_ENABLE_ATS / PASID
+ *   0x298..0x29F: NV_RAMIN_SC_PDB_VALID (64-bit subcontext valid bitmask)
+ *   0x2A0..0x69F: 64 x 16-byte subcontext PDB descriptors (lo, hi, ats, rsvd)
+ */
+static constexpr uint64_t NV_RAMIN_PDB_OFF            = 0x0200ULL;
+static constexpr uint64_t NV_RAMIN_ADR_LIMIT_OFF      = 0x0208ULL;
+static constexpr uint64_t NV_RAMIN_ATS_OFF            = 0x021CULL;
+static constexpr uint64_t NV_RAMIN_SC_PDB_VALID_OFF   = 0x0298ULL;
+static constexpr uint64_t NV_RAMIN_SC_PDB_BASE_OFF    = 0x02A0ULL;
+static constexpr uint32_t NV_RAMIN_SUBCTX_COUNT       = 64U;
+static constexpr uint32_t NV_RAMIN_SUBCTX_DWORDS      = 4U;
+static constexpr uint64_t NV_RAMIN_PDB_TARGET_VIDMEM  = 0ULL;
+static constexpr uint32_t NV_RAMIN_PDB_TARGET_INVALID = 1U;
+static constexpr uint64_t NV_RAMIN_PDB_TARGET_SYS_COH = 2ULL;
+static constexpr uint64_t NV_RAMIN_PDB_VOL            = (1ULL << 2);
+static constexpr uint64_t NV_RAMIN_PDB_USE_VER2_PT    = (1ULL << 10);
+static constexpr uint64_t NV_RAMIN_PDB_BIG_PAGE_64K   = (1ULL << 11);
+static constexpr uint64_t NV_RAMIN_PDB_ADDR_MASK      = ~0xFFFULL;
+static constexpr uint64_t NV_VMM_VER2_VA_LIMIT        = (1ULL << 49) - 1ULL;
+static constexpr uint64_t NV_VMM_VER3_VA_LIMIT        = (1ULL << 57) - 1ULL;
 
 static constexpr uint32_t NV_DIAG_SENTINEL_NO_USERD  = 0xDEAD0000U;
 static constexpr uint32_t NV_DIAG_SENTINEL_NO_PRAMIN = 0xDEAD0001U;
@@ -598,9 +632,79 @@ static inline uint32_t xlat_rm_engine_type(uint32_t rmid) {
   return rmid;
 }
 
+static inline int nv2080_copy_engine_inst(uint32_t eng) {
+  if (eng >= NV2080_ENGINE_TYPE_COPY0 && eng <= NV2080_ENGINE_TYPE_COPY9)
+    return (int)(eng - NV2080_ENGINE_TYPE_COPY0);
+  if (eng >= NV2080_ENGINE_TYPE_COPY10 && eng <= NV2080_ENGINE_TYPE_COPY19)
+    return (int)(NV_COPY_ENGINE_HI_BASE + (eng - NV2080_ENGINE_TYPE_COPY10));
+  return -1;
+}
+
 static inline int is_nv2080_copy_engine(uint32_t eng) {
-  return (eng >= NV2080_ENGINE_TYPE_COPY0 && eng <= NV2080_ENGINE_TYPE_COPY9) ||
-         (eng >= NV2080_ENGINE_TYPE_COPY10 && eng <= NV2080_ENGINE_TYPE_COPY19);
+  return nv2080_copy_engine_inst(eng) >= 0;
+}
+
+/*
+ * Pre-populate a channel's RAMIN instance block PDB & subcontext array
+ * (matching Linux gv100_vmm_join + OpenRM kgmmuInstBlkPageDirBaseGet_GV100)
+ * before sending NV_CHANNEL_ALLOC to GSP-RM.
+ */
+static void chan_join_inst_block(const struct nv_vmm *vmm, uint64_t inst_phys,
+                                 int inst_sysmem) {
+  if (!vmm || !vmm->pdb_phys || !inst_phys)
+    return;
+
+  uint64_t target = vmm->pdb_sysmem
+                        ? (NV_RAMIN_PDB_TARGET_SYS_COH | NV_RAMIN_PDB_VOL)
+                        : NV_RAMIN_PDB_TARGET_VIDMEM;
+  /* Legacy/base PDB at 0x200 sets USE_VER2_PT on VER2 only; subctx 0 at 0x2A0
+   * always sets USE_VER2_PT | BIG_PAGE_64K per kgmmuInstBlkPageDirBaseGet_GV100. */
+  uint64_t base_pdb = (vmm->pdb_phys & NV_RAMIN_PDB_ADDR_MASK) |
+                      target | NV_RAMIN_PDB_BIG_PAGE_64K;
+  if (vmm->mmu_ver == NV_MMU_VER2)
+    base_pdb |= NV_RAMIN_PDB_USE_VER2_PT;
+  uint64_t sc0_pdb = base_pdb | NV_RAMIN_PDB_USE_VER2_PT;
+  uint64_t va_limit = (vmm->mmu_ver == NV_MMU_VER3)
+                          ? NV_VMM_VER3_VA_LIMIT
+                          : NV_VMM_VER2_VA_LIMIT;
+
+  uint64_t hdr[2] = { base_pdb, va_limit };
+  uint32_t ats_val = 0U;
+  uint64_t sc_valid = 1ULL;
+  uint32_t sc_tbl[NV_RAMIN_SUBCTX_COUNT * NV_RAMIN_SUBCTX_DWORDS];
+
+  sc_tbl[0] = (uint32_t)(sc0_pdb & NV_U32_MASK);
+  sc_tbl[1] = (uint32_t)(sc0_pdb >> NV_HI32_SHIFT);
+  sc_tbl[2] = 0U;
+  sc_tbl[3] = 0U;
+  for (uint32_t i = 1U; i < NV_RAMIN_SUBCTX_COUNT; i++) {
+    uint32_t base = i * NV_RAMIN_SUBCTX_DWORDS;
+    sc_tbl[base + 0U] = NV_RAMIN_PDB_TARGET_INVALID;
+    sc_tbl[base + 1U] = NV_RAMIN_PDB_TARGET_INVALID;
+    sc_tbl[base + 2U] = 0U;
+    sc_tbl[base + 3U] = 0U;
+  }
+
+  if (inst_sysmem) {
+    uint8_t *p = (uint8_t *)phys_to_virt(inst_phys);
+    *(volatile uint64_t *)(p + NV_RAMIN_PDB_OFF) = hdr[0];
+    *(volatile uint64_t *)(p + NV_RAMIN_ADR_LIMIT_OFF) = hdr[1];
+    *(volatile uint32_t *)(p + NV_RAMIN_ATS_OFF) = ats_val;
+    *(volatile uint64_t *)(p + NV_RAMIN_SC_PDB_VALID_OFF) = sc_valid;
+    volatile uint32_t *dst = (volatile uint32_t *)(p + NV_RAMIN_SC_PDB_BASE_OFF);
+    for (uint32_t i = 0; i < NV_RAMIN_SUBCTX_COUNT * NV_RAMIN_SUBCTX_DWORDS; i++)
+      dst[i] = sc_tbl[i];
+    __asm__ volatile("sfence" ::: "memory");
+  } else {
+    uint64_t rb = 0;
+    nv_pramin_write(inst_phys + NV_RAMIN_PDB_OFF, hdr, (uint32_t)sizeof(hdr));
+    nv_pramin_write(inst_phys + NV_RAMIN_ATS_OFF, &ats_val, (uint32_t)sizeof(ats_val));
+    nv_pramin_write(inst_phys + NV_RAMIN_SC_PDB_VALID_OFF, &sc_valid,
+                    (uint32_t)sizeof(sc_valid));
+    nv_pramin_write(inst_phys + NV_RAMIN_SC_PDB_BASE_OFF, sc_tbl,
+                    (uint32_t)sizeof(sc_tbl));
+    nv_pramin_read(inst_phys + NV_RAMIN_PDB_OFF, &rb, (uint32_t)sizeof(rb));
+  }
 }
 
 static inline uint32_t default_gpfifo_class(const struct nv_hw_info *hw) {
@@ -688,13 +792,33 @@ int nv_chan_init_subsystem(void) {
           break;
         }
       }
+
+      /*
+       * On Blackwell GB20x (gb202_ce_grce_mask / r535_fifo_runl_ctor), LCE 0..3
+       * are GRCEs (NV_CE_GRCE_MASK = 0x00F). Only the GRCE paired with GR0 on
+       * gr_runlist has a shared PCE; lone GRCEs on separate runlists (COPY1..3)
+       * have no async PCEs and must be skipped so async CE picks LCE 4+ (COPY4).
+       */
+      uint32_t grce_mask = 0U;
+      if (chan_is_gb20x(hw)) {
+        uint32_t raw_grce = nv_rd32(NV_CE_GRCE_MASK);
+        if ((raw_grce & NV_PRI_POISON_MASK) != NV_PRI_POISON_PREFIX)
+          grce_mask = raw_grce & NV_CE_GRCE_MASK_VALUE;
+      }
+
       uint32_t first_ce = 0;
       uint32_t async_ce = 0;
       uint32_t gr_ce = 0;
       for (uint32_t i = 0; i < g_fifo_dev_nr; i++) {
         uint32_t eng = g_fifo_devs[i].nv2080_engine_type;
         uint32_t rl = g_fifo_devs[i].runlist;
-        if (is_nv2080_copy_engine(eng)) {
+        int ce_inst = nv2080_copy_engine_inst(eng);
+        if (ce_inst >= 0) {
+          int is_lone_grce = (ce_inst < (int)NV_U32_BITS) &&
+                             ((grce_mask & (1U << (uint32_t)ce_inst)) != 0U) &&
+                             (rl != gr_runlist);
+          if (is_lone_grce)
+            continue;
           if (!first_ce) first_ce = eng;
           if (!async_ce && rl != gr_runlist) async_ce = eng;
           if (!gr_ce && rl == gr_runlist) gr_ce = eng;
@@ -704,6 +828,14 @@ int nv_chan_init_subsystem(void) {
       else if (first_ce) g_default_ce_engine = first_ce;
       if (gr_ce) g_gr_ce_engine = gr_ce;
       else if (first_ce) g_gr_ce_engine = first_ce;
+
+      uart_puts("[NV CHAN] init devs="); print_int((int)g_fifo_dev_nr);
+      uart_puts(" gr_rl="); print_int((int)gr_runlist);
+      uart_puts(" grce_mask=0x"); uart_print_hex(grce_mask);
+      uart_puts(" def_ce="); print_int((int)g_default_ce_engine);
+      uart_puts(" gr_ce="); print_int((int)g_gr_ce_engine);
+      uart_puts(" mthdbuf=0x"); uart_print_hex(g_ce_mthdbuf_size);
+      uart_puts("\n");
     }
   }
   __atomic_store_n(&g_chan_subsys_init, 1, __ATOMIC_RELEASE);
@@ -1286,6 +1418,8 @@ static int gr_ensure_golden_ctx(void) {
     rc = nv_vram_alloc(NV_CHAN_INST_SIZE, NV_PAGE_4K, &g_inst);
     if (rc != 0) goto golden_destroy_vmm;
     nv_pramin_zero(g_inst, NV_CHAN_INST_SIZE);
+    if (golden_vmm.mmu_ver == NV_MMU_VER3)
+      chan_join_inst_block(&golden_vmm, g_inst, 0);
     rc = nv_vram_alloc(NV_CHAN_USERD_SIZE, NV_PAGE_4K, &g_userd);
     if (rc != 0) goto golden_destroy_vmm;
     nv_pramin_zero(g_userd, NV_CHAN_USERD_SIZE);
@@ -1454,6 +1588,8 @@ int nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint,
     ch->inst_size = NV_CHAN_INST_SIZE;
     ch->inst_sysmem = 1;
   }
+  if (vmm->mmu_ver == NV_MMU_VER3)
+    chan_join_inst_block(vmm, ch->inst_phys, ch->inst_sysmem);
 
   if (!ch->inst_sysmem && nv_vram_alloc(NV_CHAN_USERD_SIZE, NV_PAGE_4K, &ch->userd_phys) == 0) {
     nv_pramin_zero(ch->userd_phys, NV_CHAN_USERD_SIZE);
@@ -2026,7 +2162,37 @@ int nv_chan_selftest_ce(void) {
     uart_puts(" lo=0x"); uart_print_hex(nv_rd32(NV_VFN_MMU_FAULT_ADDR_LO));
     uart_puts(" hi=0x"); uart_print_hex(nv_rd32(NV_VFN_MMU_FAULT_ADDR_HI));
     uart_puts(" info=0x"); uart_print_hex(nv_rd32(NV_VFN_MMU_FAULT_INFO));
+    uart_puts(" finst_lo=0x"); uart_print_hex(nv_rd32(NV_VFN_MMU_FAULT_INST_LO));
+    uart_puts(" finst_hi=0x"); uart_print_hex(nv_rd32(NV_VFN_MMU_FAULT_INST_HI));
     uart_puts("\n");
+    {
+      uint64_t i200 = 0, i208 = 0, i298 = 0, i2a0 = 0, i2a8 = 0;
+      if (!ch->inst_sysmem && ch->inst_phys) {
+        nv_pramin_read(ch->inst_phys + NV_RAMIN_PDB_OFF, &i200, (uint32_t)sizeof(i200));
+        nv_pramin_read(ch->inst_phys + NV_RAMIN_ADR_LIMIT_OFF, &i208, (uint32_t)sizeof(i208));
+        nv_pramin_read(ch->inst_phys + NV_RAMIN_SC_PDB_VALID_OFF, &i298, (uint32_t)sizeof(i298));
+        nv_pramin_read(ch->inst_phys + NV_RAMIN_SC_PDB_BASE_OFF, &i2a0, (uint32_t)sizeof(i2a0));
+        nv_pramin_read(ch->inst_phys + NV_RAMIN_SC_PDB_BASE_OFF + sizeof(uint64_t),
+                       &i2a8, (uint32_t)sizeof(i2a8));
+      }
+      uint64_t gpte = 0, gpa = 0;
+      uint32_t gpg = 0;
+      int gsys = 0;
+      int grc = nv_mmu_lookup_pte(&vmm, ch->gpfifo_gpu_va, &gpte, &gpa, &gpg, &gsys);
+      uart_puts("[NV M3] INST pa=0x"); uart_print_hex(ch->inst_phys);
+      uart_puts(" pdb=0x"); uart_print_hex(vmm.pdb_phys);
+      uart_puts(" pdb_sys="); print_int(vmm.pdb_sysmem);
+      uart_puts(" 200=0x"); uart_print_hex(i200);
+      uart_puts(" 208=0x"); uart_print_hex(i208);
+      uart_puts(" 298=0x"); uart_print_hex(i298);
+      uart_puts(" 2a0=0x"); uart_print_hex(i2a0);
+      uart_puts(" 2a8=0x"); uart_print_hex(i2a8);
+      uart_puts("\n[NV M3] GPFIFO_PTE rc="); print_int(grc);
+      uart_puts(" pte=0x"); uart_print_hex(gpte);
+      uart_puts(" pa=0x"); uart_print_hex(gpa);
+      uart_puts(" sys="); print_int(gsys);
+      uart_puts("\n");
+    }
     nv_bar2_dump_debug(cs->userd_bar2_off);
     nv_gsp_dump_logs();
     goto out_sem;

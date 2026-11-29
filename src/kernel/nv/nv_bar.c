@@ -376,14 +376,15 @@ void nv_bar2_dump_debug(uint64_t gpu_va) {
   uart_puts(" inst_pdb=0x"); uart_print_hex(inst_pdb);
   uart_puts(" inst_208=0x"); uart_print_hex(inst_lim);
   uart_puts(" inst_2a0=0x"); uart_print_hex(inst_2a0);
-  uart_puts("\n[NV BAR2] r070000=0x"); uart_print_hex(nv_rd32(NV_UFLUSH_FB_FLUSH));
-  uart_puts(" rb830b0=0x"); uart_print_hex(nv_rd32(NV_VFN_MMU_INVALIDATE));
   if (is_ver3) {
+    uart_puts("\n[NV BAR2] rb830b0=0x"); uart_print_hex(nv_rd32(NV_VFN_MMU_INVALIDATE));
     uart_puts(" r8a1d58=0x");
     uart_print_hex(nv_rd32(NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_LO));
     uart_puts(" r8a1d5c=0x");
     uart_print_hex(nv_rd32(NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_HI));
   } else {
+    uart_puts("\n[NV BAR2] r070000=0x"); uart_print_hex(nv_rd32(NV_UFLUSH_FB_FLUSH));
+    uart_puts(" rb830b0=0x"); uart_print_hex(nv_rd32(NV_VFN_MMU_INVALIDATE));
     uart_puts(" rb80f50=0x"); uart_print_hex(nv_rd32(NV_VFN_BUS_BIND_STATUS));
     uart_puts(" r100c80=0x"); uart_print_hex(nv_rd32(NV_PFB_FBHUB_PCIE_FLUSH_SYSMEM));
   }
@@ -613,7 +614,7 @@ void nv_bar2_unmap(uint64_t bar2_off, uint64_t size) {
  */
 void nv_bar2_flush(void) {
   const struct nv_hw_info *hw = nv_get_hw_info();
-  if (!hw || !hw->bar2) return;
+  if (!g_bar.initialized || !hw || !hw->bar2) return;
   __asm__ volatile("sfence" ::: "memory");
   (void)*(volatile const uint32_t *)hw->bar2;
 }

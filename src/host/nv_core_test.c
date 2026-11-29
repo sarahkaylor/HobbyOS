@@ -548,6 +548,146 @@ static void test_mmu_6level_ver3(void) {
 }
 
 /*
+ * ---- Test 2c: VER3 Mixed-Aperture (VRAM PD4 + Sysmem PD3..SPT) ----------
+ * Verifies the Blackwell GB202 production VMM layout where root PD4 resides in
+ * VRAM (so SET_PAGE_DIRECTORY uses APERTURE_VIDMEM) while child tables live in
+ * coherent sysmem, and confirms pd4_cache avoids redundant VRAM PD4 reads.
+ */
+struct mixed_pt_ctx {
+  int vram_allocs;
+  int vram_frees;
+  int vram_reads;
+  int vram_writes;
+  int sys_allocs;
+  int sys_frees;
+  int tlb_flushes;
+  int last_flush_sysmem;
+};
+
+static uint64_t mixed_alloc_pt(void *ctx, int *is_sysmem) {
+  struct mixed_pt_ctx *m = (struct mixed_pt_ctx *)ctx;
+  uint64_t p = nv_host_frame_alloc_zeroed();
+  if (!p) return 0;
+  if (is_sysmem && *is_sysmem == 0)
+    m->vram_allocs++;
+  else
+    m->sys_allocs++;
+  return p;
+}
+
+static void mixed_free_pt(void *ctx, uint64_t phys, int is_sysmem) {
+  struct mixed_pt_ctx *m = (struct mixed_pt_ctx *)ctx;
+  if (!phys) return;
+  if (is_sysmem == 0)
+    m->vram_frees++;
+  else
+    m->sys_frees++;
+  nv_host_frame_free(phys);
+}
+
+static void mixed_write64(void *ctx, uint64_t pt_phys, int is_sysmem,
+                          uint32_t off, uint64_t val) {
+  struct mixed_pt_ctx *m = (struct mixed_pt_ctx *)ctx;
+  if (is_sysmem == 0)
+    m->vram_writes++;
+  *(uint64_t *)((uint8_t *)nv_host_phys_to_virt(pt_phys) + off) = val;
+}
+
+static uint64_t mixed_read64(void *ctx, uint64_t pt_phys, int is_sysmem,
+                             uint32_t off) {
+  struct mixed_pt_ctx *m = (struct mixed_pt_ctx *)ctx;
+  if (is_sysmem == 0)
+    m->vram_reads++;
+  return *(uint64_t *)((uint8_t *)nv_host_phys_to_virt(pt_phys) + off);
+}
+
+static void mixed_zero_pt(void *ctx, uint64_t pt_phys, int is_sysmem) {
+  (void)ctx;
+  (void)is_sysmem;
+  memset(nv_host_phys_to_virt(pt_phys), 0, NV_PAGE_4K);
+}
+
+static void mixed_flush_tlb(void *ctx, uint64_t pdb_phys, int is_sysmem,
+                            int is_bar) {
+  struct mixed_pt_ctx *m = (struct mixed_pt_ctx *)ctx;
+  (void)pdb_phys;
+  (void)is_bar;
+  m->tlb_flushes++;
+  m->last_flush_sysmem = is_sysmem;
+}
+
+static void test_mmu_ver3_mixed_vram_pd4(void) {
+  constexpr uint64_t VA_GPFIFO  = 0x20000000ULL;
+  constexpr uint64_t VA_SEM     = 0x30000000ULL;
+  constexpr uint64_t VA_HI_PD4  = (1ULL << MMU_PD4_SHIFT) + 0x40000000ULL;
+  constexpr uint64_t PA_GPFIFO  = 0x204D50000ULL;
+  constexpr uint64_t PA_SEM     = 0x204D60000ULL;
+  constexpr uint64_t PA_VRAM_2M = 0x700000000ULL;
+  constexpr uint32_t MAP_PAGES  = 6U;
+
+  int start_frames = host_live_frames;
+  struct mixed_pt_ctx m = {0};
+  m.last_flush_sysmem = -1;
+  struct nv_vmm_pt_ops ops = {
+    .alloc_pt = mixed_alloc_pt,
+    .free_pt = mixed_free_pt,
+    .write64 = mixed_write64,
+    .read64 = mixed_read64,
+    .zero_pt = mixed_zero_pt,
+    .flush_tlb = mixed_flush_tlb,
+  };
+
+  struct nv_vmm vmm;
+  assert(nv_mmu_create_vmm_ver(&vmm, 0, 0 /* VRAM PD4 */, 0, 1 /* sysmem PTs */,
+                               NV_MMU_VER3, &ops, &m) == 0);
+  assert(vmm.pdb_sysmem == 0);
+  assert(vmm.sysmem_pts == 1);
+  assert(vmm.pd4_cache_en == 1);
+  assert(m.vram_allocs == 1 && m.sys_allocs == 0);
+
+  /* Map 6 x 4 KiB pages at GPFIFO VA + 1 x 4 KiB page at SEM VA (all PD4[0]) */
+  assert(nv_mmu_map_range(&vmm, VA_GPFIFO, (uint64_t)MAP_PAGES * NV_PAGE_4K,
+                          NV_PAGE_4K, NV_MEM_TARGET_SYSMEM, PA_GPFIFO,
+                          0, 0, 0, 0, 0) == 0);
+  assert(nv_mmu_map_range(&vmm, VA_SEM, NV_PAGE_4K, NV_PAGE_4K,
+                          NV_MEM_TARGET_SYSMEM, PA_SEM,
+                          0, 0, 0, 0, 0) == 0);
+  /* PD4[0] should have been read once + written once; subsequent walks use pd4_cache */
+  assert(m.vram_writes == 1 && m.vram_reads == 1);
+
+  /* Map a 2 MiB VRAM page under PD4[1] */
+  assert(nv_mmu_map_range(&vmm, VA_HI_PD4, NV_PAGE_2M, NV_PAGE_2M,
+                          NV_MEM_TARGET_VRAM, PA_VRAM_2M,
+                          0, 0, MMU_KIND_GENERIC_VRAM, 0, 0) == 0);
+  assert(m.vram_writes == 2 && m.vram_reads == 2);
+
+  /* Repeated lookups & unmaps must hit pd4_cache with zero additional VRAM reads */
+  uint64_t lpte = 0, lpa = 0;
+  uint32_t lpg = 0;
+  int lsys = -1;
+  assert(nv_mmu_lookup_pte(&vmm, VA_GPFIFO + 2ULL * NV_PAGE_4K,
+                           &lpte, &lpa, &lpg, &lsys) == 0);
+  assert(lpa == PA_GPFIFO + 2ULL * NV_PAGE_4K && lpg == NV_PAGE_4K && lsys == 1);
+  assert(nv_mmu_lookup_pte(&vmm, VA_SEM, &lpte, &lpa, &lpg, &lsys) == 0);
+  assert(lpa == PA_SEM && lpg == NV_PAGE_4K && lsys == 1);
+  assert(nv_mmu_lookup_pte(&vmm, VA_HI_PD4, &lpte, &lpa, &lpg, &lsys) == 0);
+  assert(lpa == PA_VRAM_2M && lpg == NV_PAGE_2M && lsys == 0);
+  assert(nv_mmu_unmap_range(&vmm, VA_GPFIFO, (uint64_t)MAP_PAGES * NV_PAGE_4K) == 0);
+  assert(m.vram_reads == 2 && m.vram_writes == 2);
+
+  /* Verify TLB flush uses APERTURE_VIDMEM (is_sysmem == 0) */
+  nv_mmu_flush_tlb(&vmm);
+  assert(m.tlb_flushes == 1 && m.last_flush_sysmem == 0);
+
+  /* Teardown must free VRAM PD4 via vram_frees and all child tables via sys_frees */
+  nv_mmu_destroy_vmm(&vmm);
+  assert(m.vram_allocs == 1 && m.vram_frees == 1);
+  assert(m.sys_allocs > 0 && m.sys_frees == m.sys_allocs);
+  assert(host_live_frames == start_frames);
+  printf("[PASS] test_mmu_ver3_mixed_vram_pd4\n");
+}
+
+/*
  * ---- Test 3: Semaphores, Syncobj, Timeline, Transfer & Sync-File --------
  * Covers the full DRM syncobj/timeline state machine:
  *   - 64-bit semaphore slot allocation & NV_SYNC_SEM_GPU_VA stride layout.
@@ -646,6 +786,7 @@ int main(void) {
   test_vram_buddy_4090_5090();
   test_mmu_5level();
   test_mmu_6level_ver3();
+  test_mmu_ver3_mixed_vram_pd4();
   test_sync_and_syncobj();
   printf("ALL nv_core_test PASSED!\n");
   return 0;
