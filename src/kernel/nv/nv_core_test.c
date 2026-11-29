@@ -73,6 +73,13 @@ TEST(test_nv_kernel_mmu_and_sync) {
   EXPECT_EQ(nv_sync_ioctl_wait(0, tbl, &h, 0, 1, 0, 0, 0, 0), 0);
   nv_sync_free_sem_slot(slot);
   nv_syncobj_table_destroy(tbl);
+  {
+    uint64_t sva2 = 0;
+    uint32_t slot2 = 0;
+    ASSERT(nv_sync_alloc_sem_slot(&sva2, &slot2) == 0);
+    ASSERT(slot2 == slot);
+    nv_sync_free_sem_slot(slot2);
+  }
 
   tests_run++;
 }

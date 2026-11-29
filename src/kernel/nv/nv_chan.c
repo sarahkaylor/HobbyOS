@@ -423,8 +423,9 @@ static int ensure_vmm_rm_vaspace(struct nv_vmm *vmm) {
   uint32_t cpar_sz = (hw->fw_ver[0] == '5' && hw->fw_ver[1] == '7')
                          ? (uint32_t)sizeof(cpar)
                          : 108U;
+  const char *fail_step = 0;
   int rc = nv_gsp_rm_alloc(hClient, hClient, hClient, NV01_ROOT, &cpar, cpar_sz);
-  if (rc != 0) return rc;
+  if (rc != 0) { fail_step = "NV01_ROOT"; goto log_fail; }
 
   uint32_t hDevice = alloc_rm_handle();
   rm_nv0080_alloc_params_t dpar;
@@ -433,7 +434,8 @@ static int ensure_vmm_rm_vaspace(struct nv_vmm *vmm) {
   rc = nv_gsp_rm_alloc(hClient, hClient, hDevice, NV01_DEVICE_0, &dpar, sizeof(dpar));
   if (rc != 0) {
     nv_gsp_rm_free(hClient, 0, hClient);
-    return rc;
+    fail_step = "NV01_DEVICE_0";
+    goto log_fail;
   }
 
   uint32_t hSubdev = alloc_rm_handle();
@@ -443,7 +445,8 @@ static int ensure_vmm_rm_vaspace(struct nv_vmm *vmm) {
   if (rc != 0) {
     nv_gsp_rm_free(hClient, hClient, hDevice);
     nv_gsp_rm_free(hClient, 0, hClient);
-    return rc;
+    fail_step = "NV20_SUBDEVICE_0";
+    goto log_fail;
   }
 
   uint32_t hVas = alloc_rm_handle();
@@ -456,7 +459,8 @@ static int ensure_vmm_rm_vaspace(struct nv_vmm *vmm) {
     nv_gsp_rm_free(hClient, hDevice, hSubdev);
     nv_gsp_rm_free(hClient, hClient, hDevice);
     nv_gsp_rm_free(hClient, 0, hClient);
-    return rc;
+    fail_step = "FERMI_VASPACE_A";
+    goto log_fail;
   }
 
   rm_set_page_dir_params_t spd;
@@ -472,7 +476,8 @@ static int ensure_vmm_rm_vaspace(struct nv_vmm *vmm) {
     nv_gsp_rm_free(hClient, hDevice, hSubdev);
     nv_gsp_rm_free(hClient, hClient, hDevice);
     nv_gsp_rm_free(hClient, 0, hClient);
-    return rc;
+    fail_step = "SET_PAGE_DIRECTORY";
+    goto log_fail;
   }
 
   vmm->rm_client = hClient;
@@ -480,6 +485,20 @@ static int ensure_vmm_rm_vaspace(struct nv_vmm *vmm) {
   vmm->rm_subdevice = hSubdev;
   vmm->rm_vaspace_handle = hVas;
   return 0;
+
+log_fail:
+  {
+    static uint32_t vas_fail_cnt = 0;
+    if (vas_fail_cnt++ < 8u) {
+      uart_puts("[NV CHAN] ensure_vmm_rm_vaspace FAIL step=");
+      uart_puts(fail_step ? fail_step : "?");
+      uart_puts(" rc="); print_int(rc);
+      uart_puts(" pdb=0x"); uart_print_hex(vmm->pdb_phys);
+      uart_puts("\n");
+      if (vas_fail_cnt <= 2u) nv_gsp_dump_logs();
+    }
+  }
+  return rc;
 }
 
 /* ---- GR Golden Context & Channel Promotion (r535_gr.c / 570.144) -------- */
@@ -951,7 +970,11 @@ int nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint,
     }
   }
   spinlock_release_irqrestore(&g_chan_lock, fl);
-  if (slot_idx < 0) return -ENOSPC;
+  if (slot_idx < 0) {
+    static uint32_t chan_full_cnt = 0;
+    if (chan_full_cnt++ < 8u) uart_puts("[NV CHAN] g_chans pool full (-ENOSPC)\n");
+    return -ENOSPC;
+  }
 
   struct chan_slot *cs = &g_chans[slot_idx];
   struct nv_channel *ch = &cs->ch;
@@ -1112,6 +1135,17 @@ int nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint,
   return 0;
 
 fail:
+  {
+    static uint32_t chan_fail_cnt = 0;
+    if (chan_fail_cnt++ < 8u) {
+      uart_puts("[NV CHAN] create FAIL chid="); print_int((int)ch->chid);
+      uart_puts(" eng=0x"); uart_print_hex(eng_type);
+      uart_puts(" rc="); print_int(rc);
+      uart_puts(" gr_st="); print_int(__atomic_load_n(&g_gr_init_state, __ATOMIC_ACQUIRE));
+      uart_puts("\n");
+      if (chan_fail_cnt <= 2u) nv_gsp_dump_logs();
+    }
+  }
   nv_chan_destroy(ch);
   return rc ? rc : -EIO;
 }

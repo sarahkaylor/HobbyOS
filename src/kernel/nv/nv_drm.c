@@ -18,6 +18,7 @@
 
 extern void uart_puts(const char *s);
 extern void uart_print_hex(uint64_t v);
+extern void print_int(int v);
 extern int vm_user_read(struct process *p, uint64_t uaddr, void *kbuf, int len);
 extern int vm_kwrite(struct process *p, uint64_t uaddr, const void *kbuf, int len);
 extern uint64_t timer_get_us(void);
@@ -204,8 +205,11 @@ int nv_drm_open_node(struct file *f, int kind, uint32_t open_flags) {
     }
   }
   spinlock_release_irqrestore(&g_drm_lock, fl);
-  if (slot < 0)
+  if (slot < 0) {
+    static uint32_t cli_oom = 0;
+    if (cli_oom++ < 8u) uart_puts("[NV DRM] open_node FAIL: g_clients full (-ENOSPC)\n");
     return -ENOSPC;
+  }
 
   struct nv_drm_client *c = &g_clients[slot];
   c->syncobjs = nv_syncobj_table_create();
@@ -213,6 +217,7 @@ int nv_drm_open_node(struct file *f, int kind, uint32_t open_flags) {
     fl = spinlock_acquire_irqsave(&g_drm_lock);
     drm_zero(c, sizeof(*c));
     spinlock_release_irqrestore(&g_drm_lock, fl);
+    uart_puts("[NV DRM] open_node FAIL: syncobj_table OOM\n");
     return -ENOMEM;
   }
 
@@ -667,14 +672,21 @@ static int handle_channel_alloc(struct process *p, struct nv_drm_client *c,
   struct nv_drm_nouveau_channel_alloc req;
   if (vm_user_read(p, arg, &req, sizeof(req)) != 0)
     return -EFAULT;
-  if (ensure_client_vmm(c) != 0)
-    return -ENOMEM;
+  int vrc = ensure_client_vmm(c);
+  if (vrc != 0) {
+    uart_puts("[NV DRM] CHANNEL_ALLOC ensure_client_vmm FAIL rc=");
+    print_int(vrc); uart_puts("\n");
+    return vrc;
+  }
 
   int cslot = -1;
   for (int i = 0; i < NV_DRM_CHAN_MAX; i++) {
     if (!c->chans[i]) { cslot = i; break; }
   }
-  if (cslot < 0) return -ENOSPC;
+  if (cslot < 0) {
+    uart_puts("[NV DRM] CHANNEL_ALLOC FAIL: client chan table full (-ENOSPC)\n");
+    return -ENOSPC;
+  }
 
   /* Pick GR engine unless CE explicitly requested. */
   uint32_t eng_hint = 1; /* NV2080_ENGINE_TYPE_GRAPHICS */
@@ -683,7 +695,17 @@ static int handle_channel_alloc(struct process *p, struct nv_drm_client *c,
 
   struct nv_channel *ch = 0;
   int rc = nv_chan_create(&c->vmm, eng_hint, &ch);
-  if (rc != 0) return rc;
+  if (rc != 0) {
+    static uint32_t challoc_err = 0;
+    if (challoc_err++ < 16u) {
+      int pid = p ? process_group(p)->pid : 0;
+      uart_puts("[NV DRM] CHANNEL_ALLOC FAIL pid="); print_int(pid);
+      uart_puts(" eng=0x"); uart_print_hex(eng_hint);
+      uart_puts(" rc="); print_int(rc);
+      uart_puts("\n");
+    }
+    return rc;
+  }
 
   c->chans[cslot] = ch;
   req.channel = cslot + 1;
@@ -851,14 +873,31 @@ static int handle_exec(struct process *p, struct nv_drm_client *c, uint64_t arg)
     frame_free(tmp_pa + 4096ULL);
   }
   if (rc != 0) {
+    static uint32_t exec_sub_err = 0;
+    if (exec_sub_err++ < 16u) {
+      int pid = p ? process_group(p)->pid : 0;
+      uart_puts("[NV DRM] EXEC submit FAIL pid="); print_int(pid);
+      uart_puts(" ch="); print_int((int)ch->chid);
+      uart_puts(" np="); print_int((int)ex.push_count);
+      uart_puts(" rc="); print_int(rc); uart_puts("\n");
+      if (exec_sub_err <= 2u) nv_chan_dump_active_debug();
+    }
     if (sig_slot) nv_sync_free_sem_slot(sig_slot);
     return rc;
   }
 
   if (ex.sig_count > 0) {
     rc = signal_sync_array(p, c, ex.sig_ptr, ex.sig_count, 1, sig_slot, 1ULL);
+    /* Each attached syncobj fence now holds its own ref on sig_slot. */
+    if (sig_slot) nv_sync_free_sem_slot(sig_slot);
     if (rc != 0) {
-      nv_sync_free_sem_slot(sig_slot);
+      static uint32_t exec_sig_err = 0;
+      if (exec_sig_err++ < 16u) {
+        int pid = p ? process_group(p)->pid : 0;
+        uart_puts("[NV DRM] EXEC signal_sync FAIL pid="); print_int(pid);
+        uart_puts(" sc="); print_int((int)ex.sig_count);
+        uart_puts(" rc="); print_int(rc); uart_puts("\n");
+      }
       return rc;
     }
   }
@@ -1045,6 +1084,14 @@ static int handle_hobbyos_present(struct process *p, struct nv_drm_client *c,
                                              req.width, req.height, &seq,
                                              &fb_dst, &is_bga, &fb_w, &fb_h);
   if (rc != 0 || !fb_dst) {
+    static uint32_t pres_err = 0;
+    if (pres_err++ < 16u) {
+      uart_puts("[NV DRM] PRESENT acquire FAIL pid="); print_int(pid);
+      uart_puts(" h="); print_int((int)req.handle);
+      uart_puts(" win=0x"); uart_print_hex(req.window);
+      uart_puts(" rc="); print_int(rc);
+      uart_puts(" fb="); print_int(fb_dst != 0); uart_puts("\n");
+    }
     bo_put_unlocked(bo_idx);
     return rc ? rc : -ENODEV;
   }
@@ -1265,7 +1312,8 @@ static int handle_prime(struct process *p, struct nv_drm_client *c,
   return vm_kwrite(p, arg, &ph, sizeof(ph)) == 0 ? 0 : -EFAULT;
 }
 
-int nv_drm_ioctl(struct process *p, int fd, unsigned long req, uint64_t arg) {
+static int nv_drm_ioctl_inner(struct process *p, int fd, unsigned long req,
+                              uint64_t arg) {
   int fkind = 0;
   void *fpriv = file_drm_priv(p, fd, &fkind);
   if (!fpriv) return -EBADF;
@@ -1410,10 +1458,36 @@ int nv_drm_ioctl(struct process *p, int fd, unsigned long req, uint64_t arg) {
   }
 }
 
+int nv_drm_ioctl(struct process *p, int fd, unsigned long req, uint64_t arg) {
+  int rc = nv_drm_ioctl_inner(p, fd, req, arg);
+  if (rc < 0 && rc != NV_DRM_PARKED) {
+    uint32_t nr = NV_DRM_IOC_NR(req);
+    int skip = (nr == NV_DRM_NR_GET_CAP && rc == -EINVAL) ||
+               ((nr == NV_DRM_NR_SYNCOBJ_WAIT ||
+                 nr == NV_DRM_NR_SYNCOBJ_TIMELINE_WAIT) &&
+                rc == -ETIME);
+    if (!skip) {
+      static uint32_t g_ioctl_err_cnt = 0;
+      if (g_ioctl_err_cnt++ < 128u) {
+        int pid = p ? process_group(p)->pid : 0;
+        uart_puts("[NV DRM] ioctl ERR pid="); print_int(pid);
+        uart_puts(" fd="); print_int(fd);
+        uart_puts(" nr=0x"); uart_print_hex(nr);
+        uart_puts(" sz="); print_int((int)NV_DRM_IOC_SIZE(req));
+        uart_puts(" req=0x"); uart_print_hex((uint64_t)req);
+        uart_puts(" rc="); print_int(rc);
+        uart_puts("\n");
+      }
+    }
+  }
+  return rc;
+}
+
 /* ---- DRM MMAP (VRAM BAR1 WC PAT4 & Coherent GART Sysmem) ----------------- */
 
-int64_t nv_drm_mmap(struct process *grp, int fd, uint64_t addr, uint64_t len,
-                    uint16_t prot, uint32_t flags, uint64_t offset) {
+static int64_t nv_drm_mmap_inner(struct process *grp, int fd, uint64_t addr,
+                                 uint64_t len, uint16_t prot, uint32_t flags,
+                                 uint64_t offset) {
   (void)prot;
   if (!grp || !grp->as || grp->as->ver != AS_V2 || len == 0)
     return -EINVAL;
@@ -1523,6 +1597,24 @@ int64_t nv_drm_mmap(struct process *grp, int fd, uint64_t addr, uint64_t len,
 
   bo_put_unlocked(bo_idx);
   return rc == 0 ? (int64_t)out_va : (int64_t)rc;
+}
+
+int64_t nv_drm_mmap(struct process *grp, int fd, uint64_t addr, uint64_t len,
+                    uint16_t prot, uint32_t flags, uint64_t offset) {
+  int64_t r = nv_drm_mmap_inner(grp, fd, addr, len, prot, flags, offset);
+  if (r < 0) {
+    static uint32_t mmap_err_cnt = 0;
+    if (mmap_err_cnt++ < 32u) {
+      int pid = grp ? grp->pid : 0;
+      uart_puts("[NV DRM] MMAP FAIL pid="); print_int(pid);
+      uart_puts(" fd="); print_int(fd);
+      uart_puts(" len=0x"); uart_print_hex(len);
+      uart_puts(" off=0x"); uart_print_hex(offset);
+      uart_puts(" rc="); print_int((int)r);
+      uart_puts("\n");
+    }
+  }
+  return r;
 }
 
 void nv_drm_on_munmap(struct process *grp, uint64_t addr, uint64_t len) {
