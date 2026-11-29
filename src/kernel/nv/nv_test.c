@@ -39,6 +39,9 @@ static void test_nv_no_device_safe(void) {
     /* On standard QEMU without AD102, probe returns -ENODEV (-19) cleanly. */
     int rc = nv_init();
     EXPECT_EQ(rc, -19);
+    struct nv_clock_info ci;
+    EXPECT_EQ(nv_gsp_get_clocks(&ci), -19);
+    nv_gsp_log_clocks("uninit");
     nv_msi_irq_handler(); /* Must be a safe no-op when uninitialized */
   }
 }
