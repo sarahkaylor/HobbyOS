@@ -183,6 +183,39 @@ if [ -d "$GLIBC_DIR" ]; then
   say "staged glibc 2.31 runtime DSOs into $DEST/LIB64"
 fi
 
+# 7. zlib (libz.so.1) built against glibc 2.31 + non-X11 xcompat shims (for RimWorld/Mono)
+ZLIB_TAR="$ROOT/third_party/zlib-1.3.1/zlib-1.3.1.tar.gz"
+ZLIB_SRC="$NVK_WORK/src/zlib-1.3.1"
+if [ ! -f "$PROBE_DIR/libz.so.1" ] && [ -f "$ZLIB_TAR" ] && [ -d "$SYS/usr/include" ]; then
+  rm -rf "$ZLIB_SRC"
+  mkdir -p "$ZLIB_SRC"
+  tar -xzf "$ZLIB_TAR" -C "$ZLIB_SRC" --strip-components=1
+  clang --sysroot="$SYS" -O2 -fPIC -shared -fuse-ld=lld -DZ_HAVE_UNISTD_H \
+    -Wl,-soname,libz.so.1 -Wl,--version-script,"$ZLIB_SRC/zlib.map" \
+    "$ZLIB_SRC"/adler32.c "$ZLIB_SRC"/compress.c "$ZLIB_SRC"/crc32.c \
+    "$ZLIB_SRC"/deflate.c "$ZLIB_SRC"/gzclose.c "$ZLIB_SRC"/gzlib.c \
+    "$ZLIB_SRC"/gzread.c "$ZLIB_SRC"/gzwrite.c "$ZLIB_SRC"/infback.c \
+    "$ZLIB_SRC"/inffast.c "$ZLIB_SRC"/inflate.c "$ZLIB_SRC"/inftrees.c \
+    "$ZLIB_SRC"/trees.c "$ZLIB_SRC"/uncompr.c "$ZLIB_SRC"/zutil.c \
+    -o "$PROBE_DIR/libz.so.1"
+  llvm-strip --strip-debug "$PROBE_DIR/libz.so.1" 2>/dev/null || true
+  say "built glibc 2.31 libz.so.1"
+fi
+if [ -f "$PROBE_DIR/libz.so.1" ]; then
+  cp -f "$PROBE_DIR/libz.so.1" "$DEST/LIB64/libz.so.1"
+  say "staged libz.so.1 into $DEST/LIB64"
+fi
+
+if [ ! -f "$ROOT/obj/xcompat/libudev.so.1" ] && [ -f "$ROOT/src/user/xcompat/Makefile.inc" ]; then
+  make -C "$ROOT" -s ARCH=intel xcompat_dsos >/dev/null 2>&1 || true
+fi
+for xlib in libudev.so.1 libasound.so.2 libpulse.so.0 libpulse-simple.so.0; do
+  if [ -f "$ROOT/obj/xcompat/$xlib" ]; then
+    cp -f "$ROOT/obj/xcompat/$xlib" "$DEST/LIB64/$xlib"
+  fi
+done
+[ -f "$DEST/LIB64/libudev.so.1" ] && say "staged xcompat audio/udev shims into $DEST/LIB64"
+
 # Ensure all staged files are world-readable for NFS all_squash exports
 chmod -R a+rX "$DEST/CP" "$DEST/LIB64" "$DEST/EXT"
 
