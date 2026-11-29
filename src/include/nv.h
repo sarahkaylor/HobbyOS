@@ -73,8 +73,13 @@ struct nv_falcon {
  *                   PFSP is this: version 4.76 published in scratch, ctl fenced.
  *   FENCED          answered 0xBADF5620 without decoding: a real engine, never
  *                   initialised -- "do not touch it yet".
- *   BLOCK_SENTINEL  answered 0xBADF4100 at every probed word: the part does not
- *                   decode this address, so there is no engine here at all.
+ *   IN_RESET        answered 0xBADF4100 at every probed word: the vendor's
+ *                   device-in-reset / decoupler target-locked code.  The window
+ *                   decodes and is HELD, which is why this state is not called
+ *                   "absent": re-probe it after the target is released.  (The
+ *                   enum member keeps its old name, NV_FALCON_ST_BLOCK_SENTINEL,
+ *                   so the many call sites do not move; the printed state name
+ *                   and every comment say in-reset.)
  *   UNREADABLE      answered the generic 0xBADF5040: exists or not, this host
  *                   may not read it.  Never a reason to fail a probe.
  *   ABSENT          all ones: nothing answers.

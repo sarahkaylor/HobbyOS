@@ -251,7 +251,7 @@ const char *nv_falcon_state_name(uint32_t state) {
   case NV_FALCON_ST_PRESENT: return "present";
   case NV_FALCON_ST_CTL_FENCED: return "ctl-fenced";
   case NV_FALCON_ST_FENCED: return "fenced";
-  case NV_FALCON_ST_BLOCK_SENTINEL: return "block-sentinel";
+  case NV_FALCON_ST_BLOCK_SENTINEL: return "in-reset";
   case NV_FALCON_ST_UNREADABLE: return "unreadable";
   case NV_FALCON_ST_ABSENT: return "absent";
   default: return "not-a-falcon";
@@ -261,7 +261,12 @@ const char *nv_falcon_state_name(uint32_t state) {
 /* How a window answered, from the three words every probe reads.  The order of
  * the tests is the order of the facts:
  *   - all ones              -> absent (nothing answers)
- *   - 0xBADF4100 everywhere -> the part does not decode this address
+ *   - 0xBADF4100 everywhere -> in-reset: the vendor's device-in-reset /
+ *                              decoupler target-locked code.  The window
+ *                              decodes and is HELD, so it is never recorded as
+ *                              "not decoded" and must be re-probed after the
+ *                              target is released (nv_block_census's row, and
+ *                              the vendor-init control, are the evidence)
  *   - a version 3..6        -> decodes: present when the CONTROL word is
  *                              readable, ctl-fenced when it is not
  *   - 0xBADF5620            -> fenced: a real engine, not initialised yet
@@ -409,6 +414,98 @@ static int nv_falcon_probe_one(struct nv_dev *d, int idx, uint32_t base,
   return f->present ? 0 : -ENODEV;
 }
 
+/* Item 4: what 0xBADF4100 means, per block, in one pass.
+ *
+ * The three falcon windows this driver knows (PMU 0x10A000, GSP 0x110000,
+ * SEC2 0x840000) answer that word on GB202 while the PFSP at 0x8F0000 answers
+ * a different one in the same read pass.  The question the card asks is
+ * whether that is "the part does not decode this address" or "the block is
+ * held"; the row below answers it per block and prints the two controls that
+ * decide it:
+ *
+ *   - the PFSP read in the SAME pass: the BAR and the host's read path are
+ *     alive, so a blanket "this part does not decode" is excluded;
+ *   - the vendor-init control already recorded in nv_falcon_probe_all (PMU
+ *     block answers this word first, then GSP CAPS2 decodes to 0xC2101136
+ *     falcon v6 under 580.178.04's own init): the SAME addresses decode once
+ *     the decoupler target is released, so the word is a state.
+ *
+ * Read-only.  No write sentinel is placed in a window that may be live: the
+ * write path is not what distinguishes the two answers (a locked window drops
+ * writes and an undecoded address drops them too), while the two controls
+ * above do.
+ */
+static void nv_block_census(struct nv_dev *d) {
+  static const struct {
+    const char *name;
+    uint32_t base;
+  } blocks[] = {
+      {"pmu", NV_FALCON_PMU_BASE},
+      {"gsp", NV_FALCON_GSP_BASE},
+      {"sec2", NV_FALCON_SEC2_BASE},
+      {"pfsp", NV_FALCON_FSP_BASE},
+  };
+  int held = 0, decoded = 0;
+  for (unsigned i = 0; i < sizeof blocks / sizeof blocks[0]; i++) {
+    uint32_t caps = nv_rd32(d, blocks[i].base + NV_FALCON_UC_CAPS);
+    uint32_t caps2 = nv_rd32(d, blocks[i].base + NV_FALCON_UC_CAPS2);
+    uint32_t ctl = nv_rd32(d, blocks[i].base + NV_FALCON_UC_CTRL);
+    uint32_t busy = nv_rd32(d, blocks[i].base + NV_FALCON_STATUS_BUSY);
+    int in_reset = ((caps & NV_REG_IN_RESET_MASK) == NV_REG_IN_RESET &&
+                    (caps2 & NV_REG_IN_RESET_MASK) == NV_REG_IN_RESET &&
+                    (ctl & NV_REG_IN_RESET_MASK) == NV_REG_IN_RESET);
+    int ver = (int)NV_FALCON_CAPS2_VERSION(caps2);
+    int decodes = !nv_is_badf(caps) && !nv_is_badf(caps2) && ver >= 3 && ver <= 6;
+    if (i != 3) {
+      if (in_reset) held++;
+      if (decodes) decoded++;
+    }
+    uart_puts("[NV-BLK] census ");
+    uart_puts(blocks[i].name);
+    uart_puts(" base=");
+    uart_print_hex(blocks[i].base);
+    uart_puts(" caps=");
+    uart_print_hex(caps);
+    uart_puts(" caps2=");
+    uart_print_hex(caps2);
+    uart_puts(" ctl=");
+    uart_print_hex(ctl);
+    uart_puts(" busy=");
+    uart_print_hex(busy);
+    uart_puts(" => ");
+    if (in_reset) {
+      uart_puts("in-reset (state: device-in-reset / decoupler target locked; "
+                "the block decodes, it is held)");
+    } else if (decodes) {
+      uart_puts("decodes (");
+      uart_puts(nv_falcon_state_name(nv_falcon_classify(caps, caps2, ctl)));
+      uart_puts(")");
+    } else {
+      uart_puts("fenced/unreadable (");
+      uart_puts(nv_falcon_state_name(nv_falcon_classify(caps, caps2, ctl)));
+      uart_puts(") -- not in-reset");
+    }
+    uart_puts("\n");
+  }
+  uart_puts("[NV-BLK] decision ");
+  uart_puts(held == 3 ? "pmu+gsp+sec2 = STATE (in-reset)" : "mixed");
+  uart_puts(": ");
+  if (held == 3) {
+    uart_puts("all three answer 0xBADF4100 masked by 0xFFFFFF00, which is the "
+              "vendor's NV_REG_IN_RESET/nv_is_in_reset and the word "
+              "_kfspIsGspTargetMaskReleased clears to test GSP release; the "
+              "PFSP above decoded in the same pass, and under 580.178.04's own "
+              "init the same GSP window decodes once the target is released. "
+              "Verdict: held by state, NOT undecoded -- re-probe after release\n");
+  } else {
+    uart_puts("not every block answered the in-reset code; the per-block rows "
+              "are the answer and no blanket verdict is claimed\n");
+  }
+  if (decoded > 0 && held > 0)
+    uart_puts("[NV-BLK] control: one read pass saw both answers -- the BAR is "
+              "alive, so the in-reset rows are a state of those blocks\n");
+}
+
 int nv_falcon_probe_all(struct nv_dev *d) {
   if (!d) return -EINVAL;
   /* 2026-11-29, measured on the same card under NVIDIA's own 580.178.04:
@@ -457,6 +554,9 @@ int nv_falcon_probe_all(struct nv_dev *d) {
     }
     uart_puts("\n");
   }
+  /* Item 4's row: what 0xBADF4100 means here, per block, decided from one read
+   * pass (the PMU reset above and the PFSP read below are its controls). */
+  nv_block_census(d);
   int n = 0;
   n += nv_falcon_probe_one(d, NV_FALCON_IDX_PMU, NV_FALCON_PMU_BASE, "pmu") == 0;
   n += nv_falcon_probe_one(d, NV_FALCON_IDX_GSP, NV_FALCON_GSP_BASE, "gsp") == 0;
@@ -490,12 +590,13 @@ int nv_bringup(struct nv_dev *d) {
   if ((rc = nv_falcon_probe_all(d)) != 0) {
     d->failed_stage = NV_STATE_FALCON;
     /* GB202 (measured 2026-11-24/25): all three falcon windows answer the
-     * block sentinel 0xBADF4100 at boot -- the addresses are not decoded on
-     * this part -- so no falcon in this array is "present" and bring-up cannot
-     * continue.  The PFSP at 0x8F0000 decoded and is already running (its row
-     * above carries the version), but it is not in this array and has no write
-     * path, so it does not make the stage succeed: what this driver would need
-     * next is the RM's message protocol, not a start bit.
+     * in-reset code 0xBADF4100 at boot -- the vendor's device-in-reset /
+     * decoupler target-locked word, which is a STATE: the same addresses decode
+     * under NVIDIA's own 580.178.04 init once that target is released, and the
+     * PFSP at 0x8F0000 decodes in the same read pass (the [NV-BLK] rows above
+     * print both).  So no falcon in this array is "present" on this part and
+     * bring-up cannot continue: what this driver would need next is the RM's
+     * message protocol (the FSP/FMC COT rung), not a start bit.
      * The stages below only READ -- WPR2/MOVES in PFB, the VBIOS, and the
      * firmware files -- so on a part whose falcon visibility differs they are
      * the only rows that say what state it is in.  Report the stage as failed

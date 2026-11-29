@@ -66,7 +66,29 @@
  * "no engine here", and it is never a reason to fail a probe. */
 #define NV_REG_UNREADABLE 0xBADF5040u
 #define NV_REG_FENCED 0xBADF5620u
-#define NV_REG_BLOCK_SENTINEL 0xBADF4100u /* the part does not decode this address */
+/* 0xBADF4100 is a STATE, not a decode failure.
+ *
+ * This macro used to be called "BLOCK_SENTINEL -- the part does not decode this
+ * address", and that reading is wrong on the one part where it matters.  It is
+ * the vendor's device-in-reset / target-locked code: `NV_REG_IN_RESET`,
+ * `nv_is_in_reset()`, `NV_FALCON_ST_IN_RESET` and `NV_FLCN_RD_IN_RESET` in the
+ * 580.178.04 headers, and `_kfspIsGspTargetMaskReleased` clears exactly this
+ * value with `& 0xFFFFFF00` to ask "is GSP's decoupler target released yet".
+ * Two measurements on 41:00 pin it down (both are in this tree's evidence):
+ *
+ *   - under NVIDIA's own 580.178.04 driver init, the PMU block answers this
+ *     word first and then every window -- GSP CAPS2 included -- decodes again
+ *     (nv.c, the pmu_reset row): same addresses, different answers, so the
+ *     window decodes and was merely held;
+ *   - the live PFSP at 0x8F0000 answers on the same card in the same boot,
+ *     so the BAR is alive while these three blocks answer it.
+ *
+ * A window that answers it must be re-probed after the decoupler is released,
+ * never recorded as absent.  Kept under the old name so the many call sites do
+ * not move in this change; `NV_REG_IN_RESET` is the name to use in new code. */
+#define NV_REG_IN_RESET 0xBADF4100u
+#define NV_REG_IN_RESET_MASK 0xFFFFFF00u /* _kfspIsGspTargetMaskReleased */
+#define NV_REG_BLOCK_SENTINEL NV_REG_IN_RESET
 /* MEASURED r2a: the falcon's PIO *code* port answers this at every IMEM
  * address, secure bit set or not, on a card whose DMEM port answers real data
  * in the same run.  "DEAD SEC1" is the same class of answer as 0xBADF5620 --
