@@ -54,7 +54,7 @@ extern void print_int(int v);
 #define NV0080_CTX_ID_GRAPHICS_RTV_CB_GLOBAL    0x14U
 #define NV0080_CTX_ID_GRAPHICS_FECS_EVENT       0x17U
 #define NV0080_CTX_ID_GRAPHICS_PRIV_ACCESS_MAP  0x18U
-#define NV0080_CTX_ID_COUNT                     0x19U
+#define NV0080_CTX_ID_COUNT                     0x1AU
 #define NV2080_CTRL_INTERNAL_GR_MAX_ENGINES     8U
 
 #define NV2080_PROMOTE_BUF_MAIN                         0U
@@ -242,8 +242,8 @@ typedef struct {
   rm_gr_engine_ctxbufs_t engineContextBuffersInfo[NV2080_CTRL_INTERNAL_GR_MAX_ENGINES];
 } rm_kgr_ctxbuf_info_params_t;
 
-_Static_assert(sizeof(rm_kgr_ctxbuf_info_params_t) == 1600,
-               "KGR_GET_CONTEXT_BUFFERS_INFO size mismatch");
+_Static_assert(sizeof(rm_kgr_ctxbuf_info_params_t) == 1664,
+               "KGR_GET_CONTEXT_BUFFERS_INFO 570.144 size mismatch");
 
 typedef struct {
   uint64_t gpuPhysAddr;
@@ -765,11 +765,21 @@ static int gr_ensure_golden_ctx(void) {
     }
 
     chan_zero(&g_kgr_info_buf, sizeof(g_kgr_info_buf));
+    uint32_t kgr_sz = (hw->fw_ver[0] == '5' && hw->fw_ver[1] == '7')
+                          ? (uint32_t)sizeof(g_kgr_info_buf) : 1600U;
     int rc = nv_gsp_rm_ctrl(hw->internal_client, hw->internal_subdevice,
                             NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO,
-                            &g_kgr_info_buf, sizeof(g_kgr_info_buf));
+                            &g_kgr_info_buf, kgr_sz);
+    if (rc != 0) {
+      uint32_t alt_sz = (kgr_sz == 1664U) ? 1600U : 1664U;
+      chan_zero(&g_kgr_info_buf, sizeof(g_kgr_info_buf));
+      rc = nv_gsp_rm_ctrl(hw->internal_client, hw->internal_subdevice,
+                          NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO,
+                          &g_kgr_info_buf, alt_sz);
+    }
     if (rc != 0) {
       uart_puts("[NV M4] KGR_GET_CONTEXT_BUFFERS_INFO FAIL rc="); print_int(rc);
+      uart_puts(" fw="); uart_puts(hw->fw_ver);
       uart_puts("\n");
       __atomic_store_n(&g_gr_init_state, -1, __ATOMIC_RELEASE);
       return rc;
@@ -778,7 +788,7 @@ static int gr_ensure_golden_ctx(void) {
     g_gr_ctxbuf_nr = 0;
     chan_zero(g_gr_ctxbufs, sizeof(g_gr_ctxbufs));
     chan_zero(g_gr_global_pas, sizeof(g_gr_global_pas));
-    for (uint32_t i = 0; i < NV0080_CTX_ID_COUNT; i++) {
+    for (uint32_t i = 0; i < 0x19U; i++) {
       gr_record_ctxbuf_info(i, g_kgr_info_buf.engineContextBuffersInfo[0].engine[i].size);
     }
     if (g_gr_ctxbuf_nr == 0) {
