@@ -19,6 +19,7 @@
 extern void uart_puts(const char *s);
 extern void uart_print_hex(uint64_t v);
 extern void print_int(int v);
+extern void nv_gsp_log_clocks(const char *tag);
 extern int vm_user_read(struct process *p, uint64_t uaddr, void *kbuf, int len);
 extern int vm_kwrite(struct process *p, uint64_t uaddr, const void *kbuf, int len);
 extern uint64_t timer_get_us(void);
@@ -899,6 +900,16 @@ static int handle_exec(struct process *p, struct nv_drm_client *c, uint64_t arg)
         uart_puts(" rc="); print_int(rc); uart_puts("\n");
       }
       return rc;
+    }
+  }
+  if (ex.push_count > 0) {
+    static uint64_t g_last_clk_ns = 0;
+    uint64_t prev = __atomic_load_n(&g_last_clk_ns, __ATOMIC_RELAXED);
+    uint64_t now = nv_ptimer_read();
+    if (now >= prev + 5000000000ULL &&
+        __atomic_compare_exchange_n(&g_last_clk_ns, &prev, now, 0,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+      nv_gsp_log_clocks("3d");
     }
   }
   return 0;
