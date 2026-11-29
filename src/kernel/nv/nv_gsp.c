@@ -1165,19 +1165,29 @@ static int fetch_static_info_and_intr(uint64_t heap_addr) {
     if (nv_gsp_rm_ctrl(g_nv_hw.internal_client, g_nv_hw.internal_subdevice,
                        NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE, kt,
                        sizeof(*kt)) == 0) {
-      uint32_t nonstall_vecs[64];
+      uint32_t nonstall_vecs[128];
       uint32_t ns_nr = 0;
+      uint32_t gsp_stall = 0xFFFFFFFFU;
       uint32_t len = kt->tableLen < 128U ? kt->tableLen : 128U;
       for (uint32_t i = 0; i < len; i++) {
         uint16_t eidx = kt->table[i].engineIdx;
         if (eidx == 50U /* MC_ENGINE_IDX_GSP */) {
-          nv_intr_register_gsp(kt->table[i].vectorStall);
-        } else if (kt->table[i].vectorNonStall != 0xFFFFFFFFU && ns_nr < 64U) {
+          gsp_stall = kt->table[i].vectorStall;
+          nv_intr_register_gsp(gsp_stall);
+        }
+        if (kt->table[i].vectorNonStall != 0xFFFFFFFFU && ns_nr < 128U) {
           nonstall_vecs[ns_nr++] = kt->table[i].vectorNonStall;
         }
       }
       nv_intr_register_nonstall_vecs(nonstall_vecs, ns_nr);
       nv_intr_enable_nonstall();
+      uart_puts("[NV] INTR tableLen=");
+      print_int((int)kt->tableLen);
+      uart_puts(" gsp_stall=");
+      print_int((int)gsp_stall);
+      uart_puts(" nonstall=");
+      print_int((int)ns_nr);
+      uart_puts("\n");
       nv_wr32(NV_FLCN_GSP_BASE + 0x0004U, 0x00000040U);
     }
     nv_dma_free(&ktbl_buf);
