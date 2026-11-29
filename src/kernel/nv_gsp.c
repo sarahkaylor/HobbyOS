@@ -5868,6 +5868,24 @@ int nv_gsp_firmware_check(struct nv_dev *d) {
     nv_fw_release(&rm);
     return rc;
   }
+  /* Item 2's row: the size and section count this container actually has,
+   * against the two caps the loader enforces.  Both caps were sized for the
+   * 535/GA10x build and each refused this container in turn (64 MiB: rc=-22
+   * before parse; 8 signature slots: `nsig=8` for a ten-section file), so the
+   * row prints the encountered numbers rather than the constant it hopes for.
+   * `verdict=within` is computed from the same values nv_fw_load_blob() and
+   * nv_fw_elf_sections() gate on, and `NV_FW_BLOB_MAX_BYTES` is that guard's
+   * constant (src/include/nv_fw.h), not a copy of it. */
+  uart_puts("\n[NV-FW] caps bytes=");
+  print_int((int)rm.size);
+  uart_puts(" blob_max=");
+  print_int((int)NV_FW_BLOB_MAX_BYTES);
+  uart_puts(rm.size <= NV_FW_BLOB_MAX_BYTES ? " blob=within" : " blob=OVER");
+  uart_puts(" nsig=");
+  print_int((int)elf.nsig);
+  uart_puts(" sig_max=");
+  print_int((int)NV_FW_SIG_MAX);
+  uart_puts(elf.nsig <= NV_FW_SIG_MAX ? " sigs=within" : " sigs=TRUNCATED");
   /* The container's own identity, quoted before the row is used to choose
    * anything from it: the version string and the signature-section table come
    * out of the staged bytes, so "the right set" is answered by the file, and

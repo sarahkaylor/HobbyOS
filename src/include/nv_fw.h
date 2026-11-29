@@ -147,6 +147,13 @@ int nv_fw_hs_parse(const struct nv_fw_container *c, struct nv_fw_hs *out);
  * had just read (measured 2026-11-29: `nsig=8` on a 10-section file). */
 #define NV_FW_SIG_MAX 12
 
+/* The largest blob nv_fw_load_blob() will read, and the "this is not a
+ * firmware blob" guard that refused the 75,028,464-byte GB202 RM container
+ * while it was 64 MiB.  128 MiB is the measured largest set plus room; a disk
+ * image or an archive is still refused.  Printed per boot next to the size
+ * that was encountered, so a cap change is visible in the log that needs it. */
+#define NV_FW_BLOB_MAX_BYTES (128u * 1024u * 1024u)
+
 struct nv_fw_section {
   char name[NV_FW_SECTION_NAME_MAX]; /* NUL-terminated, truncated if longer */
   uint32_t type;

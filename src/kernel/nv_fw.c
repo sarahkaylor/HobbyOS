@@ -964,8 +964,10 @@ int nv_fw_load_blob(const char *name, struct nv_fw_blob *out) {
    * (75,028,464 B) with -EINVAL on the first GB202 boot that asked for it
    * (measured 2026-11-29, evidence/nv/fwroles-fwroles5090.log.miss:
    * `[NV-GSP] fw GB2RM.BIN load FAILED rc=-22`).  128 MiB is the measured
-   * largest set plus room, and still refuses a disk image or archive. */
-  if (e.file_size > 0x8000000u) return -EINVAL; /* 128 MiB: not a firmware blob */
+   * largest set plus room, and still refuses a disk image or archive.  The
+   * value lives in nv_fw.h so the boot row that prints "encountered vs cap"
+   * reads the same constant this guard enforces. */
+  if (e.file_size > NV_FW_BLOB_MAX_BYTES) return -EINVAL;
 
   uint32_t pages = (e.file_size + FRAME_SIZE - 1) / FRAME_SIZE;
   /* One nv_dma mapping for the whole file: the frames the CPU reads through
