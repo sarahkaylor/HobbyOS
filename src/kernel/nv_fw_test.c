@@ -416,8 +416,11 @@ static void test_nv_fw_elf_sections(void) {
    * build" -- by NAME (the row), not by a range guess.  This is the pair that
    * used to be -ENOTSUP for 0x1B2 before the row table was the only source. */
   EXPECT_EQ(nv_fw_elf_sig_for_chipset(&e, 0x1B2, &p), -ENOENT);
-  /* An image with no GA10x signature says so; it does not pick another. */
-  EXPECT_EQ(nv_fw_elf_sig_for_chipset(&e, 0x172, &p), -ENOENT);
+  /* GA102 has no role row in this image (the table stages AD102 and GB202
+   * sets), so the chipset lookup refuses it.  The engine-name form still
+   * answers "this image carries no ga10x section"; the two functions answer
+   * different questions and that is the point of keeping both. */
+  EXPECT_EQ(nv_fw_elf_sig_for_chipset(&e, 0x172, &p), -ENOTSUP);
   /* And an unverified chipset is refused outright. */
   EXPECT_EQ(nv_fw_elf_sig_for_chipset(&e, 0x999, &p), -ENOTSUP);
   EXPECT_EQ(nv_fw_elf_sig_lookup(&e, "ga10x", &p), -ENOENT);
