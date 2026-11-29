@@ -74,17 +74,26 @@ copy_chip_fw() {
   local fw_src=""
   for d in "${candidates[@]}"; do
     [ -d "$d" ] || continue
-    if ls "$d"/*.bin "$d"/*.bin.zst "$d"/*.bin.xz >/dev/null 2>&1; then
+    local has_blob=0
+    for probe in "$d"/*.bin "$d"/*.bin.zst "$d"/*.bin.xz; do
+      if [ -e "$probe" ]; then has_blob=1; break; fi
+    done
+    if [ "$has_blob" -eq 1 ]; then
       fw_src="$d"
       break
     fi
   done
   [ -n "$fw_src" ] || return 0
 
+  local src_real dst_real
+  src_real="$(cd "$fw_src" && pwd -P)"
+  dst_real="$(cd "$dst" && pwd -P)"
   local count=0
   for fw in "$fw_src"/*.bin; do
     [ -e "$fw" ] || continue
-    cp -Lf "$fw" "$dst/"
+    if [ "$src_real" != "$dst_real" ]; then
+      cp -Lf "$fw" "$dst/"
+    fi
     count=$((count + 1))
   done
   if command -v zstd >/dev/null 2>&1; then

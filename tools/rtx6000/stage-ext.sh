@@ -193,7 +193,11 @@ stage_chip_fw() {
   local src=""
   for d in "${candidates[@]}"; do
     [ -d "$d" ] || continue
-    if ls "$d"/*.bin "$d"/*.bin.zst "$d"/*.bin.xz >/dev/null 2>&1; then
+    local has_blob=0
+    for probe in "$d"/*.bin "$d"/*.bin.zst "$d"/*.bin.xz; do
+      if [ -e "$probe" ]; then has_blob=1; break; fi
+    done
+    if [ "$has_blob" -eq 1 ]; then
       src="$d"
       break
     fi
@@ -203,10 +207,15 @@ stage_chip_fw() {
     return 0
   fi
 
+  local src_real dst_real
+  src_real="$(cd "$src" && pwd -P)"
+  dst_real="$(cd "$dst" && pwd -P)"
   local fw_count=0
   for fw in "$src"/*.bin; do
     [ -e "$fw" ] || continue
-    cp -Lf "$fw" "$dst/"
+    if [ "$src_real" != "$dst_real" ]; then
+      cp -Lf "$fw" "$dst/"
+    fi
     fw_count=$((fw_count + 1))
   done
   if command -v zstd >/dev/null 2>&1; then
