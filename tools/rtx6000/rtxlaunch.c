@@ -37,6 +37,10 @@
 #define RTX_WINEDEBUG "fixme-all,+fps"
 #endif
 
+#ifndef RTX_VKD3D_CONFIG
+#define RTX_VKD3D_CONFIG "no_staggered_submit"
+#endif
+
 #ifndef RTX_WINE_CPUS
 #define RTX_WINE_CPUS "8"
 #endif
@@ -377,7 +381,7 @@ static int run_cp2077(void) {
     log_line("CP2077", "Cyberpunk2077.exe not found under /GAME");
     return -1;
   }
-  mkdir("/EXT/mc");
+  mkdir("/EXT/.cache");
   mkdir("/EXT/pfx/drive_c/vc");
   chdir("/GAME/bin/x64");
   const char *wine_dir = file_exists("/CP/CP/WINE/bin/wine") ? "/CP/CP/WINE" : "/CP/WINE";
@@ -389,7 +393,9 @@ static int run_cp2077(void) {
            "LD_LIBRARY_PATH=/CP/X11/lib:/CP/VK/lib:/LIB64:%s/lib:%s/lib/wine/x86_64-unix",
            wine_dir, wine_dir);
   /* Compact environment strictly under HO_ENV_LEN (512 B) / 24 entries; Wine
-   * derives WINESERVER & WINEDLLPATH from WINELOADER's bin dir. */
+   * derives WINESERVER & WINEDLLPATH from WINELOADER's bin dir, and Mesa
+   * writes its shader cache to $HOME/.cache (/EXT/.cache). */
+  const char *vkd3d_cfg = RTX_VKD3D_CONFIG;
   char *cp_env[] = {
     "DISPLAY=:0",
     e_loader,
@@ -400,12 +406,12 @@ static int run_cp2077(void) {
     "WINEDLLOVERRIDES=d3d12,d3d12core,dxgi,d3d11=n;mscoree,mshtml=;winemenubuilder=d",
     "WINEDEBUG=" RTX_WINEDEBUG,
     "VKD3D_SHADER_CACHE_PATH=C:\\vc",
-    "MESA_SHADER_CACHE_DIR=/EXT/mc",
     "DXVK_LOG_PATH=none",
     "SteamAppId=1091500",
     "HOME=/EXT",
     "USER=root",
     wine_path,
+    (vkd3d_cfg[0] != '\0') ? (char *)("VKD3D_CONFIG=" RTX_VKD3D_CONFIG) : NULL,
     NULL
   };
   char *av[] = {

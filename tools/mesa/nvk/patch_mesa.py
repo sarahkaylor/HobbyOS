@@ -58,18 +58,56 @@ def patch_os_misc(src):
     p = os.path.join(src, "src/util/os_misc.c")
     with open(p, "r", encoding="utf-8") as f:
         t = f.read()
-    if "HB_SYSINFO_FALLBACK" in t:
+    if "HB_SYSINFO_CACHE_250MS" in t:
         print("patch_mesa: os_misc.c already patched")
         return
     old_inc = '#include "macros.h"\n'
     if "#include <sys/sysinfo.h>" not in t:
         assert old_inc in t, "os_misc.c macros.h include not found"
-        t = t.replace(old_inc, old_inc + "#if defined(__linux__)\n#include <sys/sysinfo.h> /* HB_SYSINFO_FALLBACK */\n#endif\n", 1)
-    old_fn = """#if DETECT_OS_LINUX
-   char *meminfo = os_read_file("/proc/meminfo", NULL);
-   if (!meminfo)
-      return false;"""
-    new_fn = """#if DETECT_OS_LINUX
+        t = t.replace(old_inc, old_inc + "#if defined(__linux__)\n#include <sys/sysinfo.h> /* HB_SYSINFO_FALLBACK */\n#include <time.h>\n#endif\n", 1)
+    elif "#include <time.h>" not in t:
+        t = t.replace("#include <sys/sysinfo.h> /* HB_SYSINFO_FALLBACK */\n",
+                      "#include <sys/sysinfo.h> /* HB_SYSINFO_FALLBACK */\n#include <time.h>\n", 1)
+
+    helper = """#if DETECT_OS_LINUX
+static inline bool
+hb_cached_sysinfo_avail(uint64_t *size)
+{
+   /* HB_SYSINFO_CACHE_250MS: rate-limit HobbyOS sysinfo() in NVK memory_budget queries */
+   static uint64_t cached_avail = 0;
+   static uint64_t cached_ns = 0;
+   struct timespec ts;
+   uint64_t now_ns = 0;
+   if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+      now_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+   uint64_t prev_ns = __atomic_load_n(&cached_ns, __ATOMIC_RELAXED);
+   uint64_t prev_val = __atomic_load_n(&cached_avail, __ATOMIC_RELAXED);
+   if (prev_val > 0 && now_ns >= prev_ns && (now_ns - prev_ns) < 250000000ULL) {
+      *size = prev_val;
+      return true;
+   }
+   struct sysinfo si;
+   if (sysinfo(&si) == 0 && si.mem_unit > 0) {
+      uint64_t avail = (uint64_t)si.freeram * (uint64_t)si.mem_unit;
+      if (!avail)
+         avail = ((uint64_t)si.totalram * (uint64_t)si.mem_unit) / 2;
+      if (avail > 0) {
+         __atomic_store_n(&cached_avail, avail, __ATOMIC_RELAXED);
+         __atomic_store_n(&cached_ns, now_ns, __ATOMIC_RELAXED);
+      }
+      *size = avail;
+      return avail > 0;
+   }
+   return false;
+}
+#endif
+
+"""
+    fn_sig = "bool\nos_get_available_system_memory(uint64_t *size)\n{\n"
+    assert t.count(fn_sig) == 1, "os_misc.c os_get_available_system_memory signature not found"
+    t = t.replace(fn_sig, helper + fn_sig, 1)
+
+    old_patched = """#if DETECT_OS_LINUX
    char *meminfo = os_read_file("/proc/meminfo", NULL);
    if (!meminfo) {
       /* HB_SYSINFO_FALLBACK: HobbyOS provides sysinfo() without /proc/meminfo */
@@ -83,11 +121,28 @@ def patch_os_misc(src):
       }
       return false;
    }"""
-    assert t.count(old_fn) == 1, "os_misc.c meminfo pattern not found"
-    t = t.replace(old_fn, new_fn, 1)
+    old_clean = """#if DETECT_OS_LINUX
+   char *meminfo = os_read_file("/proc/meminfo", NULL);
+   if (!meminfo)
+      return false;"""
+    new_fn = """#if DETECT_OS_LINUX
+   static int hb_no_meminfo = 0;
+   if (__atomic_load_n(&hb_no_meminfo, __ATOMIC_RELAXED))
+      return hb_cached_sysinfo_avail(size);
+   char *meminfo = os_read_file("/proc/meminfo", NULL);
+   if (!meminfo) {
+      __atomic_store_n(&hb_no_meminfo, 1, __ATOMIC_RELAXED);
+      return hb_cached_sysinfo_avail(size);
+   }"""
+    if old_patched in t:
+        t = t.replace(old_patched, new_fn, 1)
+    elif old_clean in t:
+        t = t.replace(old_clean, new_fn, 1)
+    else:
+        raise AssertionError("os_misc.c meminfo pattern not found")
     with open(p, "w", encoding="utf-8") as f:
         f.write(t)
-    print("patch_mesa: applied [os_misc sysinfo fallback]")
+    print("patch_mesa: applied [os_misc sysinfo 250ms cache]")
 
 
 def patch_glx_xxf86vm_and_dri3(src):

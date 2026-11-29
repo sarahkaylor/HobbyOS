@@ -133,6 +133,39 @@ Version: 0.176
 Libs: $SYS_EXTRA/root/usr/lib/x86_64-linux-gnu/libhbelf.a
 Cflags: -I$SYS_EXTRA/root/usr/include
 EOF
+
+  local ZLIB_TAR="$ROOT/third_party/zlib-1.3.1/zlib-1.3.1.tar.gz"
+  local ZLIB_SRC="$SYS_EXTRA/src/zlib-1.3.1"
+  local ZLIB_A="$SYS_EXTRA/root/usr/lib/x86_64-linux-gnu/libhbz.a"
+  if [ -f "$ZLIB_TAR" ] && [ ! -f "$ZLIB_A" ]; then
+    say "building static -fPIC zlib 1.3.1 into $SYS_EXTRA"
+    rm -rf "$ZLIB_SRC"
+    mkdir -p "$ZLIB_SRC" "$SYS_EXTRA/src/zlib-obj"
+    tar -xzf "$ZLIB_TAR" -C "$ZLIB_SRC" --strip-components=1
+    local zobjs=()
+    for zc in adler32 compress crc32 deflate gzclose gzlib gzread gzwrite \
+              infback inffast inflate inftrees trees uncompr zutil; do
+      local zo="$SYS_EXTRA/src/zlib-obj/${zc}.o"
+      clang --sysroot="$SYS" -O2 -fPIC -DZ_HAVE_UNISTD_H \
+        -c "$ZLIB_SRC/${zc}.c" -o "$zo"
+      zobjs+=("$zo")
+    done
+    llvm-ar rcs "$ZLIB_A" "${zobjs[@]}"
+    cp -f "$ZLIB_SRC/zlib.h" "$ZLIB_SRC/zconf.h" "$SYS_EXTRA/root/usr/include/"
+  fi
+  if [ -f "$ZLIB_A" ]; then
+    cat > "$SYS_EXTRA/pc/zlib.pc" <<EOF
+prefix=$SYS_EXTRA/root/usr
+libdir=$SYS_EXTRA/root/usr/lib/x86_64-linux-gnu
+includedir=$SYS_EXTRA/root/usr/include
+
+Name: zlib
+Description: HobbyOS static -fPIC zlib 1.3.1 for Mesa shader-cache
+Version: 1.3.1
+Libs: $ZLIB_A
+Cflags: -I$SYS_EXTRA/root/usr/include
+EOF
+  fi
   say "sysroot overlay ok ($SYS_EXTRA)"
 }
 
@@ -202,8 +235,8 @@ vtn_bindgen2 = '$HOST_TOOLS/bin/vtn_bindgen2'
 [built-in options]
 c_args = ['-g1', '-I$ELF_INC']
 cpp_args = ['-g1', '-I$ELF_INC']
-c_link_args = ['-fuse-ld=lld', '-Wl,--build-id=sha1', '$SHIM_OBJ', '-Wl,--exclude-libs,libdrm.a:libelf.a', $RPATH_FLAGS]
-cpp_link_args = ['-fuse-ld=lld', '-Wl,--build-id=sha1', '$SHIM_OBJ', '-stdlib=libc++', '-L$LCXX/lib', '-static-libgcc', '-Wl,--as-needed', '-Wl,--exclude-libs,libc++.a:libc++abi.a:libunwind.a:libdrm.a:libelf.a', '-lpthread', $RPATH_FLAGS]
+c_link_args = ['-fuse-ld=lld', '-Wl,--build-id=sha1', '$SHIM_OBJ', '-Wl,--exclude-libs,libdrm.a:libelf.a:libhbz.a', $RPATH_FLAGS]
+cpp_link_args = ['-fuse-ld=lld', '-Wl,--build-id=sha1', '$SHIM_OBJ', '-stdlib=libc++', '-L$LCXX/lib', '-static-libgcc', '-Wl,--as-needed', '-Wl,--exclude-libs,libc++.a:libc++abi.a:libunwind.a:libdrm.a:libelf.a:libhbz.a', '-lpthread', $RPATH_FLAGS]
 
 [properties]
 pkg_config_libdir = '$LIBDRM_PC'
@@ -225,7 +258,7 @@ EOF
     -Dglx=dri -Dglvnd=disabled \
     -Dopengl=true -Dgles1=disabled -Dgles2=enabled -Degl=disabled -Dgbm=disabled \
     -Dllvm=disabled -Dmesa-clc=system \
-    -Dshader-cache=disabled -Dzlib=disabled -Dzstd=disabled -Dexpat=disabled -Dxmlconfig=disabled \
+    -Dshader-cache=enabled -Dzlib=enabled -Dzstd=disabled -Dexpat=disabled -Dxmlconfig=disabled \
     -Dvalgrind=disabled -Dlibunwind=disabled -Dlmsensors=disabled \
     -Dspirv-tools=disabled -Dbuild-tests=false -Dvideo-codecs= -Dtools= -Dvulkan-layers= \
     -Dandroid-libbacktrace=disabled \
