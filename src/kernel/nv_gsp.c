@@ -6049,21 +6049,18 @@ int nv_gsp_firmware_check(struct nv_dev *d) {
     }
     uart_puts("\n");
   }
-  /* The ring must be programmed before the falcon windows decode: these are
-   * nouveau's gf100_privring_init writes, unchanged (mask 0x122310 to 0x800,
-   * three targets to 0x00100064, mask 0x122348 to 0x100).  The census above
-   * showed 0x12232C/30/34 and 0x122348 answering all-ones and 0x122310 holding
-   * 0x16, i.e. the ring was never programmed on this boot.  If the writes land,
-   * the GSP falcon's CAPS2 should stop answering the decoupler code. */
-  nv_wr32(d, 0x122310u, (nv_rd32(d, 0x122310u) & ~0x0003ffffu) | 0x00000800u);
-  nv_wr32(d, 0x12232Cu, 0x00100064u);
-  nv_wr32(d, 0x122330u, 0x00100064u);
-  nv_wr32(d, 0x122334u, 0x00100064u);
-  nv_wr32(d, 0x122348u, (nv_rd32(d, 0x122348u) & ~0x0003ffffu) | 0x00000100u);
+  /* 2026-11-29: the five priv-ring writes that used to sit here are GONE.
+   * The reference measurement decided it: with NVIDIA's own driver running, the
+   * same five words read 0x122310=0x16 and 0x12232C/30/34/0x122348=0xFFFFFFFF
+   * -- exactly what this driver's census reads.  The vendor does not program
+   * them, so writing 0x00100064 into them invented a state neither driver asks
+   * for.  What the vendor *does* differ on is PMC_ENABLE (0x50000000 vs our
+   * 0x40000000), and that is now set before the falcon probe in nv.c.  The row
+   * below stays: it is the check that the GSP window decoded. */
   {
     uint32_t c2 = nv_rd32(d, NV_FALCON_GSP_BASE + NV_FALCON_UC_CAPS2);
     int ver = (int)NV_FALCON_CAPS2_VERSION(c2);
-    uart_puts("[NV-DEC] after ring writes caps2=");
+    uart_puts("[NV-DEC] post-pmc caps2=");
     uart_print_hex(c2);
     uart_puts(" ver=");
     print_int(ver);

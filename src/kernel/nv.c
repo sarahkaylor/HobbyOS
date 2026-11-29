@@ -411,6 +411,52 @@ static int nv_falcon_probe_one(struct nv_dev *d, int idx, uint32_t base,
 
 int nv_falcon_probe_all(struct nv_dev *d) {
   if (!d) return -EINVAL;
+  /* 2026-11-29, measured on the same card under NVIDIA's own 580.178.04:
+   * during its init the PMU block (0x10A000..) goes to 0xBADF4100 first, the
+   * whole chip answers 0xBADF4100 for ~7 ms, and then every window -- including
+   * GSP CAPS2 (0xC2101136, falcon v6) -- decodes again.  A card left locked
+   * (which is what this driver sees at boot: CAPS2 0xBADF4100 on both 5090s) is
+   * therefore a card whose PMU reset was never released.  Assert and release it
+   * here, before the falcons are probed, and log CAPS2 on both sides so the row
+   * is the evidence.  0x10A10C=0 then 0x10A100=2 is nouveau's gm200_devinit
+   * sequence (nvkm_wr32(device, 0x10a10c, 0); nvkm_wr32(device, 0x10a100, 2)). */
+  {
+    uint32_t pre = nv_rd32(d, NV_FALCON_GSP_BASE + NV_FALCON_UC_CAPS2);
+    uint64_t t0 = 0, now = 0;
+    uint64_t hz = d->timer_hz ? d->timer_hz : 1000000000ULL;
+    nv_wr32(d, 0x10A10Cu, 0x00000000u);
+    nv_wr32(d, 0x10A100u, 0x00000002u);
+    if (nv_timer_read(d, &t0) == 0) {
+      for (int i = 0; i < 4000000; i++) {
+        if (nv_timer_read(d, &now) != 0) break;
+        if ((now - t0) * 1000000ULL >= 20000ULL * hz) break;
+      }
+    }
+    nv_wr32(d, 0x10A100u, 0x00000000u);
+    if (nv_timer_read(d, &t0) == 0) {
+      for (int i = 0; i < 4000000; i++) {
+        if (nv_timer_read(d, &now) != 0) break;
+        if ((now - t0) * 1000000ULL >= 20000ULL * hz) break;
+      }
+    }
+    uart_puts("[NV] pmu_reset pre_caps2=");
+    uart_print_hex(pre);
+    uart_puts(" post_caps2=");
+    uart_print_hex(nv_rd32(d, NV_FALCON_GSP_BASE + NV_FALCON_UC_CAPS2));
+    uart_puts("\n");
+  }
+  {
+    uint32_t pmc0 = nv_rd32(d, NV_PMC_ENABLE);
+    uart_puts("[NV] pmc_enable=");
+    uart_print_hex(pmc0);
+    if (!(pmc0 & 0x10000000u)) {
+      nv_wr32(d, NV_PMC_ENABLE, pmc0 | 0x10000000u);
+      uart_puts(" ->");
+      uart_print_hex(nv_rd32(d, NV_PMC_ENABLE));
+      uart_puts(" (bit28 set: the vendor's 0x50000000)");
+    }
+    uart_puts("\n");
+  }
   int n = 0;
   n += nv_falcon_probe_one(d, NV_FALCON_IDX_PMU, NV_FALCON_PMU_BASE, "pmu") == 0;
   n += nv_falcon_probe_one(d, NV_FALCON_IDX_GSP, NV_FALCON_GSP_BASE, "gsp") == 0;
