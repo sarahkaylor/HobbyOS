@@ -139,6 +139,9 @@ Checked line by line; the 4090 boot confirms each on real silicon:
   [NV] HS signature slot=0 of 2 (fuse=0x1)
   ```
 
+  (Both rows are verbatim except that `uart_print_hex`'s 16-digit width is
+  elided; the full lines are in `docs/nv-ada4090-evidence/boot2-…log`.)
+
   On this part all four blocks read `1` for ucode 3, so the slot is 0 either
   way; the row makes a future part where they differ visible instead of
   inferring it. The constants in `nv_gsp.c:116-130` carry an explicit warning
