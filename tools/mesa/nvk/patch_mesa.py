@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Patch unpacked Mesa 26.2.6 source for HobbyOS NVK + Zink + glibc 2.31 compat.
 
-Every patch is safe to run on Linux (VM 210) AND HobbyOS (VM 211): runtime checks
-detect HobbyOS when /sys/class/drm is absent (or HB_SW_WSI=1), keeping native
-DRI3 + sysfs behavior intact on Linux VM 210 while enabling zero-copy
-DRM_IOCTL_HOBBYOS_PRESENT, Zink auto-enable without DRI3, X11 without
-libXxf86vm/Present, sysinfo() RAM fallback, PT_TLS <= 1664, and synthesized
-/dev/dri/renderD128 discovery on HobbyOS VM 211.
+Every patch is safe to run on Linux AND HobbyOS (RTX 4090 AD102, RTX 5090 GB202,
+and RTX 6000 Ada AD102GL): runtime checks detect HobbyOS when /sys/class/drm is
+absent (or HB_SW_WSI=1), keeping native DRI3 + sysfs behavior intact on Linux
+while enabling zero-copy DRM_IOCTL_HOBBYOS_PRESENT, Zink auto-enable without
+DRI3, X11 without libXxf86vm/Present, sysinfo() RAM fallback, PT_TLS <= 1664,
+and dynamic /dev/dri/renderD128 PCI-ID discovery on HobbyOS.
 """
 import argparse
 import os
@@ -795,11 +795,55 @@ def patch_libdrm_if_present(src):
         return
     with open(target, "r", encoding="utf-8") as f:
         t = f.read()
-    if "hb_synth_render_device" in t:
-        print("patch_mesa: xf86drm.c already patched")
+    if "hb_query_nouveau_pci_id" in t:
+        print("patch_mesa: xf86drm.c already patched (dynamic PCI ID)")
         return
 
     synth_helper = """
+struct hb_nouveau_getparam {
+   uint64_t param;
+   uint64_t value;
+};
+
+/* Query PCI vendor/device IDs directly from /dev/dri/renderD128 via Nouveau
+ * GETPARAM so RTX 4090 (0x2684), RTX 5090 (0x2b85), and RTX 6000 Ada (0x26b1)
+ * all report their real PCI IDs to Mesa NVK without hardcoding. */
+static void
+hb_query_nouveau_pci_id(const char *node, uint16_t *vendor_out, uint16_t *device_out)
+{
+   static uint32_t cached_vd = 0; /* (vendor << 16) | device */
+   uint32_t vd = __atomic_load_n(&cached_vd, __ATOMIC_RELAXED);
+   if (vd != 0) {
+      *vendor_out = (uint16_t)(vd >> 16);
+      *device_out = (uint16_t)(vd & 0xFFFFu);
+      return;
+   }
+   int fd = open(node, O_RDWR | O_CLOEXEC);
+   if (fd < 0)
+      return;
+   uint16_t ven = *vendor_out;
+   uint16_t dev = *device_out;
+   int ok = 0;
+   struct hb_nouveau_getparam gp;
+   gp.param = 3ULL; /* NOUVEAU_GETPARAM_PCI_VENDOR */
+   gp.value = 0;
+   if (drmCommandWriteRead(fd, 0x00 /* DRM_NOUVEAU_GETPARAM */, &gp, sizeof(gp)) == 0 &&
+       gp.value > 0 && gp.value <= 0xFFFFULL)
+      ven = (uint16_t)gp.value;
+   gp.param = 4ULL; /* NOUVEAU_GETPARAM_PCI_DEVICE */
+   gp.value = 0;
+   if (drmCommandWriteRead(fd, 0x00 /* DRM_NOUVEAU_GETPARAM */, &gp, sizeof(gp)) == 0 &&
+       gp.value > 0 && gp.value <= 0xFFFFULL) {
+      dev = (uint16_t)gp.value;
+      ok = 1;
+   }
+   close(fd);
+   *vendor_out = ven;
+   *device_out = dev;
+   if (ok)
+      __atomic_store_n(&cached_vd, ((uint32_t)ven << 16) | dev, __ATOMIC_RELAXED);
+}
+
 /* HobbyOS fallback: synthesize /dev/dri/renderD128 drmDevice when /sys/class/drm
  * is absent in HobbyOS userspace. Returns NULL if /dev/dri/renderD128 cannot be
  * opened or does not exist. */
@@ -838,15 +882,18 @@ hb_synth_render_device(void)
       nodes[DRM_NODE_PRIMARY] = pstr;
       dev->available_nodes |= (1 << DRM_NODE_PRIMARY);
    }
+   uint16_t vendor_id = 0x10de;
+   uint16_t device_id = 0x26b1;
+   hb_query_nouveau_pci_id(has_r ? rnode : pnode, &vendor_id, &device_id);
    pbus->domain = 0;
    pbus->bus = 1;
    pbus->dev = 0;
    pbus->func = 0;
-   /* RTX 6000 Ada PCI IDs (matching @gpu-core /dev/dri/renderD128) */
-   pdev->vendor_id = 0x10de;
-   pdev->device_id = 0x26b1;
-   pdev->subvendor_id = 0x10de;
-   pdev->subdevice_id = 0x16a2;
+   pdev->vendor_id = vendor_id;
+   pdev->device_id = device_id;
+   /* g_nv_name_released.h matches (0, 0) for RTX 4090/5090 and (0x16a1, 0x10de) for RTX 6000 Ada */
+   pdev->subvendor_id = (device_id == 0x26b1) ? 0x10de : 0x0000;
+   pdev->subdevice_id = (device_id == 0x26b1) ? 0x16a1 : 0x0000;
    pdev->revision_id = 0xa1;
    dev->nodes = nodes;
    dev->bustype = DRM_BUS_PCI;
@@ -857,6 +904,18 @@ hb_synth_render_device(void)
 """
     anchor = "drm_public int drmGetDeviceFromDevId("
     assert anchor in t, f"{anchor} not found in {target}"
+    if "hb_synth_render_device" in t:
+        # Idempotently upgrade an earlier hardcoded-0x26b1 xf86drm.c patch in place
+        old_pat = re.compile(
+            r"/\* HobbyOS fallback: synthesize /dev/dri/renderD128.*?static drmDevicePtr\s+hb_synth_render_device\(void\)\s*\{.*?\n\}\n",
+            re.S,
+        )
+        t_new, n_rep = old_pat.subn(synth_helper.lstrip("\n"), t, count=1)
+        assert n_rep == 1, f"failed to upgrade legacy hb_synth_render_device in {target}"
+        with open(target, "w", encoding="utf-8") as f:
+            f.write(t_new)
+        print(f"patch_mesa: upgraded [libdrm HobbyOS dynamic PCI ID] in {os.path.relpath(target)}")
+        return
     t = t.replace(anchor, synth_helper + "\n" + anchor, 1)
 
     # Hook drmGetDevices2 early when /sys/class/drm is missing

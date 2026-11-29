@@ -169,12 +169,42 @@ def parse_summary(path):
     }
 
 
+def parse_ocr_results(txt, shot_path):
+    """Parse Cyberpunk 2077 on-screen benchmark results card via OCR."""
+    if not re.search(r"AVERAGE\s+FPS|BENCHMARK\s+RESULTS", txt, re.I):
+        return None
+    def grab(pattern, cast=float):
+        m = re.search(pattern, txt, re.I | re.S)
+        if not m:
+            return None
+        try:
+            return cast(m.group(1))
+        except ValueError:
+            return None
+    avg = grab(r"AVERAGE\s+FPS\D{0,24}([0-9]+(?:\.[0-9]+)?)")
+    if avg is None:
+        return None
+    mn = grab(r"MIN\s+FPS\D{0,24}([0-9]+(?:\.[0-9]+)?)")
+    mx = grab(r"MAX\s+FPS\D{0,24}([0-9]+(?:\.[0-9]+)?)")
+    frames = grab(r"NUMBER\s+OF\s+FRAMES\D{0,24}([0-9]+)", int)
+    return {
+        "path": shot_path,
+        "averageFps": avg,
+        "minFps": mn,
+        "maxFps": mx,
+        "frameCount": frames,
+        "raw": {"ocr": txt},
+    }
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["x11", "qmp"], required=True)
     ap.add_argument("--qmp", help="Path to QMP unix socket (for --mode qmp)")
     ap.add_argument("--results-dir", action="append", default=[],
                     help="Root(s) to scan for benchmarkResults/*/summary.json")
+    ap.add_argument("--ocr-results", action="store_true",
+                    help="Also poll screendump OCR for the results screen when summary.json is inside a guest disk")
     ap.add_argument("--out", default="/tmp/cp2077-bench")
     ap.add_argument("--menu-timeout", type=int, default=240)
     ap.add_argument("--bench-timeout", type=int, default=240)
@@ -274,22 +304,31 @@ def main():
     shot("bench_confirm")
     send("ret")
 
-    # 4. Wait for summary.json (typically ~70-90 s benchmark pass)
+    # 4. Wait for summary.json (or on-screen OCR results card when --ocr-results is set)
     bench_deadline = time.time() + args.bench_timeout
     summary_path = None
+    ocr_res = None
+    use_ocr = args.ocr_results or (args.mode == "qmp" and not args.results_dir)
+    poll_idx = 0
     while time.time() < bench_deadline:
         summary_path = find_latest_summary(args.results_dir, t_start - 5)
         if summary_path:
             break
+        if use_ocr and poll_idx >= 18 and (poll_idx % 2 == 0):
+            sp, stxt = shot("bench_results")
+            ocr_res = parse_ocr_results(stxt, sp)
+            if ocr_res:
+                break
+        poll_idx += 1
         time.sleep(3.0)
 
-    if not summary_path:
+    if not summary_path and not ocr_res:
         shot("bench_timeout")
-        print("[cp2077-bench] ERROR: timed out waiting for benchmarkResults/*/summary.json",
+        print("[cp2077-bench] ERROR: timed out waiting for benchmarkResults/*/summary.json or OCR results",
               file=sys.stderr)
         return 1
 
-    res = parse_summary(summary_path)
+    res = parse_summary(summary_path) if summary_path else ocr_res
     print(f"[cp2077-bench] summary={res['path']} avg={res['averageFps']} "
           f"min={res['minFps']} max={res['maxFps']} frames={res['frameCount']}",
           flush=True)

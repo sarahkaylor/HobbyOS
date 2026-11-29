@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # tools/rtx6000/stage-ext.sh — Stage NVK + Zink + Wine + vkd3d-proton + DXVK +
 # X11 + glibc 2.31 + M4 probes (vkenum, vulkaninfo, vkcubex, gl_probe, PE probes)
-# + optional ad102 GSP firmware onto an ext2/NFS staging tree for VM 211.
+# + multi-GPU GSP firmware (ad102 for RTX 4090/6000 Ada, gb202 for RTX 5090)
+# onto an ext2/NFS staging tree for HobbyOS VMs on r1 and c2.
 #
 # Never commits firmware or game binaries; copies from host-local caches only.
 set -euo pipefail
@@ -17,23 +18,26 @@ VKW="${CP_VK_WORK:-$HOME/cp/vk2-build}"
 [ -d "$VKW/sysroot-glibc231" ] || VKW="$HOME/cp/vk-build"
 X11W="${CP_X11_WORK:-$HOME/cp/x11-build-x2}"
 [ -d "$X11W" ] || X11W="$HOME/cp/x11-build"
-WINE="${CP_WINE_STAGE:-$HOME/cp/wine-cp2/stage/CP/WINE}"
-[ -d "$WINE/bin" ] || WINE="$HOME/cp/wine-stage/CP/WINE"
+WINE="${CP_WINE_STAGE:-}"
+if [ -z "$WINE" ]; then
+  for d in "$HOME/cp/wine-cp2/stage/CP/WINE" \
+           "$HOME/cp/wine-build/stage/CP/WINE" \
+           "$HOME/cp/wine-stage/CP/WINE"; do
+    if [ -d "$d/bin" ]; then WINE="$d"; break; fi
+  done
+  WINE="${WINE:-$HOME/cp/wine-stage/CP/WINE}"
+fi
 PE="${CP_P5_PE:-$HOME/cp/vk2-pe}"
 PE_OUT="${PE_OUT:-obj/cp-p5/pe}"
-FW_DIR="${FW_DIR:-}"
-if [ -z "$FW_DIR" ]; then
-  for d in /srv/nfs/staging/fw /lib/firmware/nvidia/ad102/gsp; do
-    if [ -d "$d" ]; then FW_DIR="$d"; break; fi
-  done
-  FW_DIR="${FW_DIR:-/lib/firmware/nvidia/ad102/gsp}"
-fi
+FW_ROOT="${FW_ROOT:-}"
+STAGE_FW_CHIPS="${STAGE_FW_CHIPS:-ad102 gb202}"
 
 say() { printf '[stage-ext] %s\n' "$*"; }
 die() { printf '[stage-ext] ERROR: %s\n' "$*" >&2; exit 2; }
 
 NVK_STAGE="$NVK_WORK/stage/CP/VK"
 LOADER_STAGE="$VKW/stage-x11/CP/VK"
+[ -d "$LOADER_STAGE/lib" ] || LOADER_STAGE="$VKW/stage/CP/VK"
 X11_STAGE="$X11W/stage/CP/X11"
 [ -d "$X11_STAGE/lib" ] || X11_STAGE="$X11W/destdir/CP/X11"
 X11_INC="$X11W/destdir/CP/X11/include"
@@ -45,7 +49,10 @@ X11_INC="$X11W/destdir/CP/X11/include"
 
 mkdir -p "$DEST/CP/VK/lib/dri" "$DEST/CP/VK/share/vulkan/icd.d" \
          "$DEST/CP/X11" "$DEST/CP/P5/dxvk" "$DEST/CP/P5/vkd3d" \
-         "$DEST/LIB64" "$DEST/EXT/fw/nvidia/ad102/gsp" "$DEST/EXT/pfx"
+         "$DEST/LIB64" "$DEST/EXT/pfx"
+for chip in $STAGE_FW_CHIPS; do
+  mkdir -p "$DEST/EXT/fw/nvidia/$chip/gsp"
+done
 
 # 1. Vulkan loader + headers + tools from vk-build (dereferenced, no symlinks)
 if [ -d "$LOADER_STAGE/lib" ]; then
@@ -160,26 +167,74 @@ if [ -d "$PE_OUT" ]; then
   done
 fi
 
-# 5. AD102 GSP firmware blobs (host-only, never committed to git)
-if [ -d "$FW_DIR" ]; then
-  fw_count=0
-  for fw in "$FW_DIR"/*.bin; do
-    [ -f "$fw" ] || continue
-    cp -Lf "$fw" "$DEST/EXT/fw/nvidia/ad102/gsp/"
+# 5. Multi-GPU GSP firmware blobs (host-only, never committed to git)
+#    Stages decompressed blobs into /EXT/fw/nvidia/{ad102,gb202}/gsp/.
+stage_chip_fw() {
+  local chip="$1"
+  local dst="$DEST/EXT/fw/nvidia/$chip/gsp"
+  mkdir -p "$dst"
+  local candidates=()
+  if [ "$chip" = "ad102" ]; then
+    [ -n "${AD102_FW_DIR:-}" ] && candidates+=("$AD102_FW_DIR")
+    [ -n "${FW_DIR:-}" ] && candidates+=("$FW_DIR")
+  elif [ "$chip" = "gb202" ]; then
+    [ -n "${GB202_FW_DIR:-}" ] && candidates+=("$GB202_FW_DIR")
+  fi
+  [ -n "$FW_ROOT" ] && candidates+=("$FW_ROOT/$chip/gsp" "$FW_ROOT/nvidia/$chip/gsp" "$FW_ROOT/$chip")
+  candidates+=(
+    "/srv/nfs/staging/EXT/fw/nvidia/$chip/gsp"
+    "/srv/nfs/staging/fw/nvidia/$chip/gsp"
+    "/srv/nfs/staging/fw/$chip/gsp"
+    "/srv/nfs/staging/fw/$chip"
+    "/lib/firmware/nvidia/$chip/gsp"
+  )
+  [ "$chip" = "ad102" ] && candidates+=("/srv/nfs/staging/fw")
+
+  local src=""
+  for d in "${candidates[@]}"; do
+    [ -d "$d" ] || continue
+    if ls "$d"/*.bin "$d"/*.bin.zst "$d"/*.bin.xz >/dev/null 2>&1; then
+      src="$d"
+      break
+    fi
+  done
+  if [ -z "$src" ]; then
+    say "note: no $chip GSP firmware directory found here (stage separately on target host)"
+    return 0
+  fi
+
+  local fw_count=0
+  for fw in "$src"/*.bin; do
+    [ -e "$fw" ] || continue
+    cp -Lf "$fw" "$dst/"
     fw_count=$((fw_count + 1))
   done
-  if [ "$fw_count" -eq 0 ] && command -v zstd >/dev/null 2>&1; then
-    for fw in "$FW_DIR"/*.bin.zst; do
-      [ -f "$fw" ] || continue
+  if command -v zstd >/dev/null 2>&1; then
+    for fw in "$src"/*.bin.zst; do
+      [ -e "$fw" ] || continue
+      local base
       base="$(basename "$fw" .zst)"
-      zstd -q -d -f "$fw" -o "$DEST/EXT/fw/nvidia/ad102/gsp/$base"
+      [ -f "$dst/$base" ] && continue
+      zstd -q -d -f "$fw" -o "$dst/$base"
       fw_count=$((fw_count + 1))
     done
   fi
-  say "staged $fw_count GSP firmware blob(s) from $FW_DIR"
-else
-  say "note: $FW_DIR not present here (GSP firmware staged separately on target host)"
-fi
+  if command -v xz >/dev/null 2>&1; then
+    for fw in "$src"/*.bin.xz; do
+      [ -e "$fw" ] || continue
+      local base
+      base="$(basename "$fw" .xz)"
+      [ -f "$dst/$base" ] && continue
+      xz -dc "$fw" > "$dst/$base"
+      fw_count=$((fw_count + 1))
+    done
+  fi
+  say "staged $fw_count $chip GSP firmware blob(s) from $src -> $dst"
+}
+
+for chip in $STAGE_FW_CHIPS; do
+  stage_chip_fw "$chip"
+done
 
 # 6. Pinned glibc 2.31 runtime libraries (dereferenced for NFS/FAT staging)
 GLIBC_DIR="$VKW/sysroot-glibc231/lib/x86_64-linux-gnu"
@@ -227,8 +282,8 @@ done
 # Ensure all staged files are world-readable for NFS all_squash exports
 chmod -R a+rX "$DEST/CP" "$DEST/LIB64" "$DEST/EXT"
 
-# 7. Optional ext2 cpdata.img generation (populates /EXT directly so kernel
-#    nv_gsp_init() sees /EXT/fw/nvidia/ad102/gsp/*-570.144.bin before NFS).
+# 8. Optional ext2 cpdata.img generation (populates /EXT directly so kernel
+#    nv_gsp_init() sees /EXT/fw/nvidia/{ad102,gb202}/gsp/*.bin before NFS).
 if [ -n "${STAGE_EXT_IMG:-}" ]; then
   PATH="/usr/sbin:/sbin:$PATH"
   command -v mke2fs >/dev/null 2>&1 || die "STAGE_EXT_IMG requires mke2fs (e2fsprogs)"

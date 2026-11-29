@@ -245,14 +245,25 @@ pkg_config_libdir = '$LIBDRM_PC'
 EOF
 
   rm -rf "$B"
-  say "configuring Mesa 26.2.6 NVK + Zink (log $NVK_WORK/configure.log)"
-  # Ensure Rust cargo/bindgen stays offline when subprojects/ crates exist locally
-  export CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-true}"
+  say "configuring Mesa 26.2.6 NVK + Zink (CPU_ARCH=$CPU_ARCH, log $NVK_WORK/configure.log)"
+  # Stay offline when subprojects/packagecache is pre-populated; allow downloads
+  # on fresh build hosts unless MESA_WRAP_MODE / CARGO_NET_OFFLINE is explicitly set.
+  local WRAP_MODE="${MESA_WRAP_MODE:-}"
+  if [ -z "$WRAP_MODE" ]; then
+    if [ -d "$SRC/subprojects/packagecache" ] && [ -n "$(ls -A "$SRC/subprojects/packagecache" 2>/dev/null)" ]; then
+      WRAP_MODE="nodownload"
+    else
+      WRAP_MODE="default"
+    fi
+  fi
+  if [ -z "${CARGO_NET_OFFLINE:-}" ]; then
+    [ "$WRAP_MODE" = "nodownload" ] && export CARGO_NET_OFFLINE="true" || export CARGO_NET_OFFLINE="false"
+  fi
   export PATH="$HOST_TOOLS/bin:$PATH"
   PKG_CONFIG_LIBDIR="$LIBDRM_PC" PKG_CONFIG_PATH= \
   meson setup "$B" "$SRC" --native-file "$NF" \
     --prefix="$PREFIX" --libdir=lib --buildtype=release -Db_ndebug=true \
-    --wrap-mode=nodownload -Dallow-fallback-for=libdrm -Dlibdrm:default_library=static \
+    --wrap-mode="$WRAP_MODE" -Dallow-fallback-for=libdrm -Dlibdrm:default_library=static \
     -Dcpp_rtti=false \
     -Dplatforms=x11 \
     -Dvulkan-drivers=nouveau \

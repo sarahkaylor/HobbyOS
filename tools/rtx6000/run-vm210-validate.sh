@@ -1,25 +1,34 @@
 #!/usr/bin/env bash
-# tools/rtx6000/run-vm210-validate.sh — Run native validation on VM 210
-# (nv-dev-ref, Linux + Nouveau + RTX 6000 Ada) using the EXACT cross-built
-# glibc 2.31 Mesa NVK + Zink binaries before moving 0000:21:00 to VM 211.
+# tools/rtx6000/run-vm210-validate.sh — Run native Linux Oracle validation
+# (Linux + Nouveau + RTX 4090 / RTX 5090 / RTX 6000 Ada) using the EXACT
+# cross-built glibc 2.31 Mesa NVK + Zink binaries before booting HobbyOS.
 #
 # Starts an isolated headless Weston+Xwayland session if DISPLAY is absent,
-# runs vulkaninfo (with strace DRM ioctl/sysfs capture), glxinfo (Zink),
-# vkcube, d3d12tri.exe (Wine + vkd3d-proton + ntsync), RimWorld (>=60 FPS),
-# and Cyberpunk 2077 built-in benchmark.
+# captures hardware/kernel telemetry (lspci, lscpu, dmesg), runs vulkaninfo
+# (with strace DRM ioctl/sysfs capture), glxinfo (Zink), vkcube, d3d12tri.exe
+# (Wine + vkd3d-proton + ntsync), RimWorld, and Cyberpunk 2077 benchmark.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+LABEL="${VAL_LABEL:-linux-oracle}"
 NVK_STAGE="${NVK_STAGE:-$HOME/cp/nvk-build/stage/CP/VK}"
 X11_STAGE="${X11_STAGE:-}"
 if [ -z "$X11_STAGE" ]; then
   for d in "$HOME/cp/x11-build-x2/stage/CP/X11" "$HOME/cp/x11-build/stage/CP/X11"; do
     [ -d "$d/lib" ] && { X11_STAGE="$d"; break; }
   done
-  X11_STAGE="${X11_STAGE:-$HOME/cp/x11-build-x2/stage/CP/X11}"
+  X11_STAGE="${X11_STAGE:-$HOME/cp/x11-build/stage/CP/X11}"
 fi
-WINE_STAGE="${WINE_STAGE:-$HOME/cp/wine-cp2/stage/CP/WINE}"
+WINE_STAGE="${WINE_STAGE:-}"
+if [ -z "$WINE_STAGE" ]; then
+  for d in "$HOME/cp/wine-cp2/stage/CP/WINE" \
+           "$HOME/cp/wine-build/stage/CP/WINE" \
+           "$HOME/cp/wine-stage/CP/WINE"; do
+    [ -x "$d/bin/wine" ] && { WINE_STAGE="$d"; break; }
+  done
+  WINE_STAGE="${WINE_STAGE:-$HOME/cp/wine-cp2/stage/CP/WINE}"
+fi
 WINE_BIN="${WINE_BIN:-$WINE_STAGE/bin/wine}"
 [ -x "$WINE_BIN" ] || WINE_BIN="$(command -v wine || true)"
 WINEPREFIX_DIR="${WINEPREFIX:-$HOME/cp_pfx_oracle}"
@@ -28,11 +37,11 @@ RIMWORLD_BIN="${RIMWORLD_BIN:-/srv/nfs/rimworld/RimWorldLinux}"
 CP2077_EXE="${CP2077_EXE:-/srv/nfs/cp-game/bin/x64/Cyberpunk2077.exe}"
 CP2077_RES="${CP2077_RES:-$WINEPREFIX_DIR/drive_c/users}"
 CP2077_MIN_FPS="${CP2077_MIN_FPS:-30.0}"
-OUT="${OUT:-$HOME/cp/vm210-validate}"
+OUT="${OUT:-$HOME/cp/nvk-validate}"
 mkdir -p "$OUT"
 
-say() { printf '[vm210-val] %s\n' "$*"; }
-die() { printf '[vm210-val] ERROR: %s\n' "$*" >&2; exit 2; }
+say() { printf '[%s] %s\n' "$LABEL" "$*"; }
+die() { printf '[%s] ERROR: %s\n' "$LABEL" "$*" >&2; exit 2; }
 
 [ -f "$NVK_STAGE/lib/libvulkan_nouveau.so" ] || die "missing $NVK_STAGE/lib/libvulkan_nouveau.so"
 [ -f "$NVK_STAGE/lib/libGL.so.1" ] || die "missing $NVK_STAGE/lib/libGL.so.1"
@@ -81,6 +90,9 @@ export MESA_LOADER_DRIVER_OVERRIDE=zink
 export __GLX_VENDOR_LIBRARY_NAME=mesa
 
 if [ "${ONLY_CP2077:-0}" != "1" ]; then
+lscpu > "$OUT/lscpu.txt" 2>&1 || true
+lspci -nnvv -d 10de: > "$OUT/lspci-nvidia.txt" 2>&1 || true
+dmesg | grep -iE 'nouveau|nvkm|gsp|fsp|drm|nvidia' > "$OUT/dmesg-gpu.txt" 2>&1 || true
 say "1/5 vulkaninfo --summary (plus strace DRM/sysfs capture)"
 if command -v strace >/dev/null 2>&1; then
   strace -f -v -e abbrev=none -e trace=ioctl,openat,statx,newfstatat,readlinkat,access \
@@ -94,7 +106,8 @@ if command -v strace >/dev/null 2>&1; then
 else
   vulkaninfo --summary | tee "$OUT/vulkaninfo.txt"
 fi
-grep -qiE 'nouveau|NVK|RTX 6000' "$OUT/vulkaninfo.txt" || die "vulkaninfo did not report NVK/RTX 6000"
+grep -qiE 'nouveau|NVK|RTX 4090|RTX 5090|RTX 6000|AD102|GB202|NVIDIA' "$OUT/vulkaninfo.txt" || \
+  die "vulkaninfo did not report NVK / NVIDIA GPU"
 
 say "2/5 glxinfo (Zink over NVK)"
 if command -v glxinfo >/dev/null 2>&1; then
@@ -155,4 +168,4 @@ if [ -f "$CP2077_EXE" ] && [ -n "$WINE_BIN" ]; then
   CP_PID=""
 fi
 
-say "VM 210 validation finished (artifacts in $OUT)"
+say "Linux Oracle validation finished (artifacts in $OUT)"

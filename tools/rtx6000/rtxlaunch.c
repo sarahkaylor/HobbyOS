@@ -1,11 +1,16 @@
-/* tools/rtx6000/rtxlaunch.c — HobbyOS native RTX 6000 Ada launcher (RTXLAUNCH.BIN).
+/* tools/rtx6000/rtxlaunch.c — HobbyOS native multi-GPU launcher (RTXLAUNCH.BIN)
+ * supporting RTX 4090 (AD102), RTX 5090 (GB202 Blackwell), and RTX 6000 Ada
+ * across r1 and c2 without hardcoded IPs or GPU assumptions.
  *
- * Parameterized by NFS server IP (never hardcoded):
- *   1. Reads IPv4 string from /NFSSERVER (written onto disk image by run-vm211.sh)
- *   2. Else falls back to -DRTX_NFS_SERVER="..." if provided at compile time.
+ * Parameterized at runtime via root FAT files (falling back to compile-time -D):
+ *   /NFSSERVER -> NFS server IPv4 (fallback: RTX_NFS_SERVER)
+ *   /RTXMODE   -> probe | rimworld | cp2077 | all (or argv[1])
+ *   /RTXCP     -> staging NFS export path (fallback: RTX_EXPORT_CP)
+ *   /RTXGAME   -> Cyberpunk 2077 NFS export path (fallback: RTX_EXPORT_GAME)
+ *   /RTXRW     -> RimWorld NFS export path (fallback: RTX_EXPORT_RW)
  *
  * Modes (selected via argv[1] or /RTXMODE):
- *   probe      - run Gate M4 probes on VM 211:
+ *   probe      - run Gate M4 probes:
  *                  vkenum, vulkaninfo --summary, vkcubex (windowed + fs scanout),
  *                  gl_probe (Zink GL 4.6), Wine session warm-up (wineboot -i,
  *                  vkcube.exe --idle/--winprobe), vkcube.exe, d3d12tri.exe
@@ -424,6 +429,16 @@ static int run_cp2077(void) {
   return run_wait(wine_bin, av, cp_env, "Cyberpunk2077");
 }
 
+static void resolve_export_path(const char *cfg_file, const char *fallback,
+                                char *out, size_t sz) {
+  if (read_first_line(cfg_file, out, sz) == 0)
+    return;
+  if (fallback && fallback[0])
+    snprintf(out, sz, "%s", fallback);
+  else if (sz > 0)
+    out[0] = '\0';
+}
+
 int main(int argc, char **argv) {
   char mode[64] = "probe";
   if (argc > 1 && argv[1][0])
@@ -436,13 +451,18 @@ int main(int argc, char **argv) {
     return 1;
   log_line("NFS", g_nfs_ip);
 
+  char export_cp[128], export_game[128], export_rw[128];
+  resolve_export_path("/RTXCP", RTX_EXPORT_CP, export_cp, sizeof(export_cp));
+  resolve_export_path("/RTXGAME", RTX_EXPORT_GAME, export_game, sizeof(export_game));
+  resolve_export_path("/RTXRW", RTX_EXPORT_RW, export_rw, sizeof(export_rw));
+
   check_dev_nodes();
-  if (mount_nfs(RTX_EXPORT_CP, "/CP") != 0)
+  if (mount_nfs(export_cp, "/CP") != 0)
     return 2;
-  if (RTX_EXPORT_GAME[0])
-    mount_nfs(RTX_EXPORT_GAME, "/GAME");
-  if (RTX_EXPORT_RW[0])
-    mount_nfs(RTX_EXPORT_RW, "/NFS");
+  if (export_game[0])
+    mount_nfs(export_game, "/GAME");
+  if (export_rw[0])
+    mount_nfs(export_rw, "/NFS");
 
   /* Keep vfs_bind strictly within HobbyOS's 4-entry table:
    * 1-2: /CP/VK & /CP/X11 (for hardcoded RPATH & ICD library_path)
