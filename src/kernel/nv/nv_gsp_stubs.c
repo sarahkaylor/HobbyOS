@@ -121,4 +121,8 @@ __attribute__((weak)) void nv_msi_irq_handler(void) {
 __attribute__((weak)) void nv_gsp_dump_logs(void) {
 }
 
+__attribute__((weak)) void nv_gsp_log_clocks(const char *tag) {
+  (void)tag;
+}
+
 #endif /* __x86_64__ */
