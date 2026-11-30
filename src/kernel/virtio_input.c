@@ -1,6 +1,7 @@
 #include "virtio_input.h"
 #include "evdev.h"
 #include "lock.h"
+#include "errno.h"
 #include "arch/cpu.h"
 
 
@@ -224,6 +225,23 @@ int virtio_input_get_events(struct virtio_input_event *buf, int max_events) {
   flush_pending_abs();
   spinlock_release_irqrestore(&input_lock, flags);
   return count;
+}
+
+int virtio_input_inject_events(const struct virtio_input_event *evs, int count) {
+  if (!evs || count <= 0 || count > 32)
+    return -EINVAL;
+  if (evs[count - 1].type != EV_SYN)
+    return -EINVAL;
+  uint64_t flags = spinlock_acquire_irqsave(&input_lock);
+  flush_pending_abs();
+  if (ring_free() < count) {
+    spinlock_release_irqrestore(&input_lock, flags);
+    return -EAGAIN;
+  }
+  for (int i = 0; i < count; i++)
+    ring_put(evs[i].type, evs[i].code, evs[i].value);
+  spinlock_release_irqrestore(&input_lock, flags);
+  return 0;
 }
 
 /* ---- i8042 setup -------------------------------------------------------- */
@@ -476,6 +494,25 @@ int virtio_input_get_events(struct virtio_input_event *buf, int max_events) {
   }
   spinlock_release_irqrestore(&input_lock, flags);
   return count;
+}
+
+int virtio_input_inject_events(const struct virtio_input_event *evs, int count) {
+  if (!evs || count <= 0 || count > 32)
+    return -EINVAL;
+  if (evs[count - 1].type != EV_SYN)
+    return -EINVAL;
+  uint64_t flags = spinlock_acquire_irqsave(&input_lock);
+  int free_slots = (ring_tail - ring_head - 1 + EVENT_RING_SIZE) % EVENT_RING_SIZE;
+  if (free_slots < count) {
+    spinlock_release_irqrestore(&input_lock, flags);
+    return -EAGAIN;
+  }
+  for (int i = 0; i < count; i++) {
+    event_ring[ring_head] = evs[i];
+    ring_head = (ring_head + 1) % EVENT_RING_SIZE;
+  }
+  spinlock_release_irqrestore(&input_lock, flags);
+  return 0;
 }
 
 int virtio_input_init(void) {

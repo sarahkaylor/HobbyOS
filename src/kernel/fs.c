@@ -25,6 +25,9 @@
 #include "linux_snd.h" /* C4-audio: /dev/snd ALSA nodes */
 #include "nv_drm.h"    /* AD102 DRM /dev/dri/{renderD128,card0} */
 #include "virtio_snd.h"
+#include "hbrdp.h"
+
+#define FILE_TYPE_HBRDP ((file_type_t)(FILE_TYPE_PROCINFO + 1))
 
 /* C1-k5 (docs/cp-k5.md §1): the system-wide open-file table is MAX_GLOBAL_FILES
  * (16384 on x86_64) slots.  One slot is ~1.2 KiB (path[VFS_PATH_MAX]), so a
@@ -1223,6 +1226,17 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
       f->type = FILE_TYPE_DEVSND;
       f->snd.minor = sminor;
       f->open_flags = (uint32_t)flags;
+    } else if (fs_streq(rest, "/hbrdp")) {
+      void *hp = 0;
+      int hr = hbrdp_file_open(f, &hp);
+      if (hr < 0) {
+        f->type = FILE_TYPE_EMPTY;
+        f->ref_count = 0;
+        return hr;
+      }
+      f->type = FILE_TYPE_HBRDP;
+      f->drm.priv = hp;
+      f->open_flags = (uint32_t)flags;
     } else {
       f->type = FILE_TYPE_EMPTY;
       f->ref_count = 0;
@@ -1232,6 +1246,10 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
     dfd = fd_install(cur, f);
     if (dfd == -1) {
       if (f->type == FILE_TYPE_NTSYNC) ntsync_file_release(f); /* C2-ntsync */
+      else if (f->type == FILE_TYPE_HBRDP) {
+        hbrdp_file_release(f->drm.priv);
+        f->drm.priv = 0;
+      }
       f->type = FILE_TYPE_EMPTY;
       f->ref_count = 0;
       return -EMFILE;
@@ -2143,6 +2161,7 @@ int file_poll_keybit(struct process *p, int fd) {
     const void *dk = nv_drm_poll_key(f);
     return dk ? poll_key_bit(dk) : 64;
   }
+  if (f->type == FILE_TYPE_HBRDP) return poll_key_bit(hbrdp_poll_key());
   return 65;
 }
 void fs_poll_cap_note(uint64_t us) {
@@ -2272,6 +2291,11 @@ static int f1_probe_fd(struct process *p, int fd, int *r, int *w, int *e,
     if (dk) fs_poll_bloom_note(1ull << poll_key_bit(dk));
     else fs_poll_bloom_note(POLL_KEYLESS_BIT);
     nv_drm_poll_probe(f, r, w, e);
+    return 0;
+  }
+  if (f->type == FILE_TYPE_HBRDP) {
+    fs_poll_bloom_note(1ull << poll_key_bit(hbrdp_poll_key()));
+    hbrdp_poll_probe(f->drm.priv, r, w, e);
     return 0;
   }
   if (f->type == FILE_TYPE_SIGNALFD) {
@@ -2751,7 +2775,8 @@ int64_t file_seek(struct process *p, int fd, int64_t offset, int whence,
     *errp = (f->type == FILE_TYPE_PIPE || f->type == FILE_TYPE_UNIXSOCK ||
              f->type == FILE_TYPE_CONSOLE || f->type == FILE_TYPE_DEVNULL ||
              f->type == FILE_TYPE_DEVFB || f->type == FILE_TYPE_DEVGPU ||
-             f->type == FILE_TYPE_DEVSND || f->type == FILE_TYPE_DRM)
+             f->type == FILE_TYPE_DEVSND || f->type == FILE_TYPE_DRM ||
+             f->type == FILE_TYPE_HBRDP)
                 ? ESPIPE : EINVAL;
     return -1;
   }
@@ -2852,6 +2877,11 @@ int file_stat_fd(struct process *p, int fd, struct k_stat *st, int *errp) {
   if (g_fd < 0 || g_fd >= MAX_GLOBAL_FILES) { *errp = EBADF; return -1; }
   struct file *f = gfile(g_fd);
   FS_SLOT_CHECK(f);
+  if (f->type == FILE_TYPE_HBRDP) {
+    k_stat_fill(st, K_DEV_DEVFS, 230, K_S_IFCHR | 0666, 0);
+    st->st_rdev = (230u << 8) | 0u;
+    return 0;
+  }
   switch (f->type) {
   case FILE_TYPE_FAT16: {
     k_stat_fill(st, K_DEV_FAT16,
@@ -3399,6 +3429,11 @@ int file_stat_path(struct process *p, const char *path, struct k_stat *st,
     st->st_rdev = fs_streq(path, "/dev/null") ? K_RDEV_NULL : K_RDEV_CONSOLE;
     return 0;
   }
+  if (fs_streq(path, "/dev/hbrdp")) {
+    k_stat_fill(st, K_DEV_DEVFS, 230, K_S_IFCHR | 0666, 0);
+    st->st_rdev = (230u << 8) | 0u;
+    return 0;
+  }
   if (nv_drm_present()) {
     if (fs_streq(path, "/dev/dri")) {
       k_stat_fill(st, K_DEV_DEVFS, 224, K_S_IFDIR | 0755, 0);
@@ -3589,6 +3624,7 @@ int file_close(struct process *cur, int fd) {
                    (f->drm.kind == NV_DRM_FD_RENDER || f->drm.kind == NV_DRM_FD_CARD));
   int drm_kind = NV_DRM_FD_NONE;
   void *drm_priv = 0;
+  void *hbrdp_priv = 0;
   int snd_last = -1; /* C4-audio: ALSA minor whose last reference went away */
 
   /* SEC-OBS-B (security-plan.md observation B): pipe/usock close wakes
@@ -3645,6 +3681,9 @@ int file_close(struct process *cur, int fd) {
       drm_priv = f->drm.priv;
       f->drm.kind = NV_DRM_FD_NONE;
       f->drm.priv = 0;
+    } else if (f->type == FILE_TYPE_HBRDP) {
+      hbrdp_priv = f->drm.priv;
+      f->drm.priv = 0;
     }
     /* FILE_TYPE_NFS keeps no backend state: nothing to release. */
     f->type = FILE_TYPE_EMPTY;
@@ -3666,6 +3705,7 @@ int file_close(struct process *cur, int fd) {
   (void)isdrm_dev;
 #endif
   if (drm_priv) nv_drm_release_priv(drm_kind, drm_priv);
+  if (hbrdp_priv) hbrdp_file_release(hbrdp_priv);
   /* C4-audio: the device teardown sends control commands: outside f->lock. */
   if (snd_last >= 0) linux_snd_release(snd_last);
 
@@ -3779,6 +3819,7 @@ void fs_close_global(int g_fd) {
   int snd_last = -1; /* C4-audio */
   int drm_kind = NV_DRM_FD_NONE;
   void *drm_priv = 0;
+  void *hbrdp_priv = 0;
 
   ylock_acquire(&f->lock);
   if (f->type == FILE_TYPE_EMPTY) {
@@ -3823,6 +3864,9 @@ void fs_close_global(int g_fd) {
       drm_priv = f->drm.priv;
       f->drm.kind = NV_DRM_FD_NONE;
       f->drm.priv = 0;
+    } else if (f->type == FILE_TYPE_HBRDP) {
+      hbrdp_priv = f->drm.priv;
+      f->drm.priv = 0;
     }
     f->type = FILE_TYPE_EMPTY;
   }
@@ -3834,6 +3878,7 @@ void fs_close_global(int g_fd) {
   else if (uu) usock_close(uu, bend);
   if (snd_last >= 0) linux_snd_release(snd_last);
   if (drm_priv) nv_drm_release_priv(drm_kind, drm_priv);
+  if (hbrdp_priv) hbrdp_file_release(hbrdp_priv);
 }
 
 /**
@@ -4289,6 +4334,8 @@ int file_read(struct process *cur, int fd, void *buf, int size, struct trap_fram
     return got * (int)sizeof(struct hb_input_event);
   } else if (f->type == FILE_TYPE_DEVFB) {
     return 0; /* GB-167: no readback of the framebuffer (Linux EINVAL; EOF here) */
+  } else if (f->type == FILE_TYPE_HBRDP) {
+    return -EINVAL; /* /dev/hbrdp uses ioctl + mmap */
   } else if (f->type == FILE_TYPE_CONSOLE) {
     return 0; /* /dev/console has no input source: EOF, like `< /dev/null` */
   } else if (f->type == FILE_TYPE_TIMERFD) {
@@ -4642,6 +4689,8 @@ int file_write(struct process *cur, int fd, const void *buf, int size, struct tr
     return console_write_user(cur, buf, size);
   } else if (f->type == FILE_TYPE_DEVURANDO) {
     return -EINVAL; /* writes to /dev/urandom are not supported (Linux EINVAL) */
+  } else if (f->type == FILE_TYPE_HBRDP) {
+    return -EINVAL; /* /dev/hbrdp uses ioctl + mmap */
   } else if (f->type == FILE_TYPE_FAT16) {
     /* L58: Player.log grows NUL holes (159 bytes, and 22 in one run) that the
      * text around them cannot explain.  Row every write to that one file with
@@ -4801,7 +4850,7 @@ int file_fd_notifies(struct process *p, int fd) {
   int t = gfile(g_fd)->type;
   return t == FILE_TYPE_PIPE || t == FILE_TYPE_UNIXSOCK ||
          t == FILE_TYPE_EVENTFD || t == FILE_TYPE_DEVNULL ||
-         t == FILE_TYPE_SIGNALFD; /* C1-k6: process_signal notifies */
+         t == FILE_TYPE_SIGNALFD || t == FILE_TYPE_HBRDP; /* C1-k6: process_signal notifies */
 }
 
 /**
@@ -5161,6 +5210,8 @@ struct vm_object *file_memfd_obj(struct process *p, int fd) {
     int gfd = g->open_fds[fd];
     if (gfd < 0 || gfd >= MAX_GLOBAL_FILES) return 0;
     struct file *tf = gfile(gfd);
+    if (tf->type == FILE_TYPE_HBRDP)
+      return hbrdp_file_vm_object(tf->drm.priv);
     if (tf->type != FILE_TYPE_TMPFS) return 0;
     return tmpfs_file_obj(tf);
   }
@@ -5386,6 +5437,27 @@ int file_is_drm(struct process *p, int fd) {
   if (gfd < 0 || gfd >= MAX_GLOBAL_FILES)
     return 0;
   return gfile(gfd)->type == FILE_TYPE_DRM;
+}
+
+int file_is_hbrdp(struct process *p, int fd) {
+  p = process_group(p);
+  if (!p || fd < 0 || fd >= MAX_OPEN_FDS)
+    return 0;
+  int gfd = p->open_fds[fd];
+  if (gfd < 0 || gfd >= MAX_GLOBAL_FILES)
+    return 0;
+  return gfile(gfd)->type == FILE_TYPE_HBRDP;
+}
+
+void *file_hbrdp_priv(struct process *p, int fd) {
+  p = process_group(p);
+  if (!p || fd < 0 || fd >= MAX_OPEN_FDS)
+    return 0;
+  int gfd = p->open_fds[fd];
+  if (gfd < 0 || gfd >= MAX_GLOBAL_FILES)
+    return 0;
+  struct file *f = gfile(gfd);
+  return f->type == FILE_TYPE_HBRDP ? f->drm.priv : 0;
 }
 
 int file_drm_install(struct process *cur, int kind, void *priv) {
