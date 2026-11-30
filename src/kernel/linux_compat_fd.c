@@ -71,6 +71,7 @@ _Static_assert(GPU_ABI_PARKED < -4095 && LSND_PARKED < -4095 && GPU_ABI_PARKED !
 #include "timer.h"
 #include "tmpfs.h" /* cp/sys: bind(2) socket inodes in the compat /tmp */
 #include "unix.h"  /* cp/sys: K_UNIX_SUN_LEN / K_UNIX_PATH_MAX */
+#include "net.h"   /* remote IPv4 TCP server / sockopt / shutdown */
 
 /* C1-k4: AF_NETLINK / NETLINK_ROUTE (linux_compat_netlink.c). */
 extern int linux_netlink_is(struct process *p, int fd);
@@ -289,6 +290,21 @@ static int l_fd_bind(struct process *p, struct trap_frame *tf) {
     if (salen < 12 || l_copy_from_user(p, nsa, usa, 12) != 0) return l_ret(tf, -EINVAL);
     return l_ret(tf, linux_netlink_bind(p, fd, nsa, salen));
   }
+  struct socket_pcb *pcb = file_socket_pcb(p, fd);
+  if (pcb) {
+    if (salen < 8 || salen > 128) return l_ret(tf, -EINVAL);
+    if (!usa) return l_ret(tf, -EFAULT);
+    uint8_t ksa[16];
+    int cpy = salen < 16 ? salen : 16;
+    if (l_copy_from_user(p, ksa, usa, (uint64_t)cpy) != 0)
+      return l_ret(tf, -EFAULT);
+    uint16_t fam = (uint16_t)(ksa[0] | ((uint16_t)ksa[1] << 8));
+    if (fam != K_AF_INET) return l_ret(tf, -EAFNOSUPPORT);
+    uint16_t port_host = (uint16_t)(((uint16_t)ksa[2] << 8) | ksa[3]);
+    uint32_t ip_be = (uint32_t)ksa[4] | ((uint32_t)ksa[5] << 8) |
+                     ((uint32_t)ksa[6] << 16) | ((uint32_t)ksa[7] << 24);
+    return l_ret(tf, net_socket_bind(pcb, ip_be, port_host));
+  }
   if (salen > K_UNIX_SUN_LEN) return l_ret(tf, file_bind_user(p, fd, usa, salen));
   uint8_t ksa[K_UNIX_SUN_LEN + 1];
   int klen = salen;
@@ -310,7 +326,11 @@ static int l_fd_bind(struct process *p, struct trap_frame *tf) {
 
 /* listen(fd, backlog). */
 static int l_fd_listen(struct process *p, struct trap_frame *tf) {
-  return l_ret(tf, file_listen(p, (int)l_argi(tf, 0), (int)l_argi(tf, 1)));
+  int fd = (int)l_argi(tf, 0);
+  int backlog = (int)l_argi(tf, 1);
+  struct socket_pcb *pcb = file_socket_pcb(p, fd);
+  if (pcb) return l_ret(tf, net_socket_listen(pcb, backlog));
+  return l_ret(tf, file_listen(p, fd, backlog));
 }
 
 /* accept(43) / accept4(288): (fd, addr, lenp [, flags]). */
@@ -321,8 +341,21 @@ static int l_accept_common(struct process *p, struct trap_frame *tf,
   uint64_t ulenp = l_arg(tf, 2);
 
   if (flags & ~(K_SOCK_NONBLOCK | K_SOCK_CLOEXEC)) return l_ret(tf, -EINVAL);
+  uint32_t orig_cap = 0;
+  int have_cap = (usa && ulenp && l_copy_from_user(p, &orig_cap, ulenp, sizeof orig_cap) == 0 &&
+                  (int32_t)orig_cap >= 0);
   int r = file_accept_user(p, fd, usa, ulenp, flags);
   if (r == -2) return l_park(p, tf);
+  if (r >= 0 && usa && ulenp && have_cap) {
+    struct socket_pcb *sp = file_socket_pcb(p, r);
+    if (sp && sp->peer == 0 && sp->remote_ip != 0) {
+      uint8_t sa[16];
+      if (net_socket_getname(sp, 1, sa) == 0) {
+        uint32_t n = orig_cap < 16u ? orig_cap : 16u;
+        if (n > 0) (void)l_copy_to_user(p, usa, sa, n);
+      }
+    }
+  }
   return l_ret(tf, r);
 }
 
@@ -404,10 +437,30 @@ static int l_fd_connect(struct process *p, struct trap_frame *tf) {
 
 /* getsockname(51) / getpeername(52): (fd, addr, socklen_t *lenp). */
 static int l_fd_sockname(struct process *p, struct trap_frame *tf, int peer) {
-  if (linux_netlink_is(p, (int)l_argi(tf, 0))) /* C1-k4 */
-    return l_ret(tf, l_nl_name_out(p, (int)l_argi(tf, 0), !peer, l_arg(tf, 1), l_arg(tf, 2)));
-  return l_ret(tf, file_sockname_user(p, (int)l_argi(tf, 0), peer,
-                                      l_arg(tf, 1), l_arg(tf, 2)));
+  int fd = (int)l_argi(tf, 0);
+  uint64_t usa = l_arg(tf, 1);
+  uint64_t ulenp = l_arg(tf, 2);
+  if (linux_netlink_is(p, fd)) /* C1-k4 */
+    return l_ret(tf, l_nl_name_out(p, fd, !peer, usa, ulenp));
+  struct socket_pcb *pcb = file_socket_pcb(p, fd);
+  if (pcb) {
+    if (!usa || !ulenp) return l_ret(tf, -EFAULT);
+    uint32_t cap = 0;
+    if (l_copy_from_user(p, &cap, ulenp, sizeof cap) != 0)
+      return l_ret(tf, -EFAULT);
+    if ((int32_t)cap < 0) return l_ret(tf, -EINVAL);
+    uint8_t sa[16];
+    int r = net_socket_getname(pcb, peer, sa);
+    if (r != 0) return l_ret(tf, r);
+    uint32_t n = cap < 16u ? cap : 16u;
+    if (n > 0 && l_copy_to_user(p, usa, sa, n) != 0)
+      return l_ret(tf, -EFAULT);
+    uint32_t full = 16;
+    if (l_copy_to_user(p, ulenp, &full, sizeof full) != 0)
+      return l_ret(tf, -EFAULT);
+    return l_ret(tf, 0);
+  }
+  return l_ret(tf, file_sockname_user(p, fd, peer, usa, ulenp));
 }
 
 static int l_fd_getsockname(struct process *p, struct trap_frame *tf) {
@@ -420,7 +473,11 @@ static int l_fd_getpeername(struct process *p, struct trap_frame *tf) {
 
 /* shutdown(fd, how). */
 static int l_fd_shutdown(struct process *p, struct trap_frame *tf) {
-  return l_ret(tf, file_shutdown(p, (int)l_argi(tf, 0), (int)l_argi(tf, 1)));
+  int fd = (int)l_argi(tf, 0);
+  int how = (int)l_argi(tf, 1);
+  struct socket_pcb *pcb = file_socket_pcb(p, fd);
+  if (pcb) return l_ret(tf, net_socket_shutdown(pcb, how));
+  return l_ret(tf, file_shutdown(p, fd, how));
 }
 
 /* ---- socket options ----------------------------------------------------- */
@@ -445,6 +502,11 @@ static int l_fd_setsockopt(struct process *p, struct trap_frame *tf) {
     int r = l_copy_from_user(p, kbuf, uval, (uint64_t)klen);
     if (r != 0) return l_ret(tf, r);
   }
+  struct socket_pcb *pcb = file_socket_pcb(p, fd);
+  if (pcb) {
+    return l_ret(tf, net_socket_setsockopt(pcb, level, optname,
+                                           klen > 0 ? kbuf : NULL, klen));
+  }
   return l_ret(tf, file_socket_setopt(p, fd, level, optname, kbuf, klen));
 }
 
@@ -467,7 +529,12 @@ static int l_fd_getsockopt(struct process *p, struct trap_frame *tf) {
 
   uint8_t kbuf[L_SOCKOPT_MAX];
   int klen = (int)len;
-  r = file_socket_getopt(p, fd, level, optname, kbuf, &klen);
+  struct socket_pcb *pcb = file_socket_pcb(p, fd);
+  if (pcb) {
+    r = net_socket_getsockopt(pcb, level, optname, kbuf, &klen);
+  } else {
+    r = file_socket_getopt(p, fd, level, optname, kbuf, &klen);
+  }
   if (r != 0) return l_ret(tf, r);
   if (klen < 0) klen = 0;
   if (klen > (int)len) klen = (int)len;

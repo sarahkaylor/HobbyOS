@@ -136,13 +136,14 @@ static uint8_t rx_buffers[NUM_RX_BUFFERS][RX_BUFFER_SIZE] __attribute__((aligned
 static struct virtio_net_hdr rx_hdrs[NUM_RX_BUFFERS] __attribute__((aligned(4096)));
 static struct virtio_net_hdr tx_hdr __attribute__((aligned(4096)));
 
-// Async TX buffer pool — allows fire-and-forget packet sends.
-// Each slot has its own header and data buffer so the device can DMA
-// from them independently without the caller waiting.
-#define NUM_TX_SLOTS 16
+// Async TX buffer pool — sized to match the full 256-descriptor TX ring
+// (128 header+payload descriptor pairs) for sustained >= 150 Mbps bursts.
+#define NUM_TX_SLOTS 128
+#define TX_BUF_SIZE 1536
 static struct virtio_net_hdr tx_hdrs[NUM_TX_SLOTS] __attribute__((aligned(64)));
-static uint8_t tx_buffers[NUM_TX_SLOTS][1500] __attribute__((aligned(64)));
-static uint16_t tx_submit_idx = 0;  // Next slot to submit (wraps at NUM_TX_SLOTS)
+static uint8_t tx_buffers[NUM_TX_SLOTS][TX_BUF_SIZE] __attribute__((aligned(64)));
+static uint16_t tx_submit_idx = 0;  // Next slot to submit
+static uint16_t tx_slots_active = NUM_TX_SLOTS;
 
 static uint16_t rx_ack_used_idx = 0;
 static uint16_t tx_ack_used_idx = 0;
@@ -310,8 +311,18 @@ int virtio_net_init(void) {
   outw(io_base + VIRTIO_PCI_QUEUE_SEL, 1);
   uint16_t tx_qsize = inw(io_base + VIRTIO_PCI_QUEUE_NUM);
   if (tx_qsize == 0) return -1;
+  uint16_t max_tx = tx_qsize / 2;
+  if (max_tx == 0) return -1;
+  if (max_tx > NUM_TX_SLOTS) max_tx = NUM_TX_SLOTS;
+  tx_slots_active = max_tx;
+  /* Suppress TX completion IRQs: virtio_net_send() reclaims slots directly
+     from tx_vq.used.idx, so avoiding per-burst TX IRQ injections eliminates
+     thousands of wasted ISR exits/sec during high-rate TCP streaming. */
+  tx_vq.avail.flags = 1;
   uart_puts("[VIRTIO_NET] TX queue size: ");
   print_int(tx_qsize);
+  uart_puts(" slots=");
+  print_int(tx_slots_active);
   uart_puts(" tx_vq address: ");
   uart_print_hex((uint64_t)&tx_vq);
   uart_puts(" PFN: ");
@@ -357,13 +368,15 @@ int virtio_net_init(void) {
    the last 16 frames), sends dropped after the bounded spin, and the longest
    wait.  net_socket_send's UDP path ignores the drop, so an NFS READ that is
    dropped here is a reply that never comes. */
-int virtio_net_send(const void *buf, uint32_t len) {
-  /*
-  uart_puts("[VIRTIO_NET] Sending packet, len=");
-  print_int(len);
-  uart_puts("...\n");
-  */
+int virtio_net_tx_free(void) {
+  if (io_base == 0 || tx_slots_active == 0) return 0;
+  uint16_t used = *(volatile uint16_t*)&tx_vq.used.idx;
+  uint16_t submit = *(volatile uint16_t*)&tx_submit_idx;
+  uint16_t in_flight = (uint16_t)(submit - used);
+  return (in_flight < tx_slots_active) ? (int)(tx_slots_active - in_flight) : 0;
+}
 
+int virtio_net_send(const void *buf, uint32_t len) {
   uint64_t flags = spinlock_acquire_irqsave(&net_tx_lock);
   if (io_base == 0) {
     uart_puts("[VIRTIO_NET] Error: io_base is 0!\n");
@@ -375,19 +388,14 @@ int virtio_net_send(const void *buf, uint32_t len) {
   // what the device has consumed, freeing slots for reuse.
   tx_ack_used_idx = *(volatile uint16_t*)&tx_vq.used.idx;
 
-  // Check if we have a free TX slot.  With 16 slots and typical
-  // sub-ms device processing, this should almost never block.
-  uint16_t in_flight = tx_submit_idx - tx_ack_used_idx;
-  if (in_flight >= NUM_TX_SLOTS) {
-    // All slots in-flight — spin briefly for device to consume one.
+  uint16_t in_flight = (uint16_t)(tx_submit_idx - tx_ack_used_idx);
+  if (in_flight >= tx_slots_active) {
     extern uint64_t timer_get_us(void);
     uint64_t tw0 = timer_get_us();
     virtio_net_tx_waits++;
-    int spin = 0;
     while (*(volatile uint16_t*)&tx_vq.used.idx == tx_ack_used_idx) {
       __asm__ volatile("pause");
-      if (++spin > 100000) {
-        // Timeout — drop the packet rather than hang.
+      if (timer_get_us() - tw0 > 50000ULL) {
         virtio_net_tx_drops++;
         uint32_t w = (uint32_t)(timer_get_us() - tw0);
         if (w > virtio_net_tx_wait_max_us) virtio_net_tx_wait_max_us = w;
@@ -403,17 +411,29 @@ int virtio_net_send(const void *buf, uint32_t len) {
   }
 
   // Pick our TX slot and copy data into the persistent buffer
-  uint16_t slot = tx_submit_idx % NUM_TX_SLOTS;
+  uint16_t slot = tx_submit_idx % tx_slots_active;
 
-  // Zero the TX header
-  for (int i = 0; i < (int)sizeof(struct virtio_net_hdr); i++) {
-    ((uint8_t*)&tx_hdrs[slot])[i] = 0;
+  // Zero the 10-byte TX header (2-byte aligned)
+  {
+    uint16_t *hp = (uint16_t*)&tx_hdrs[slot];
+    hp[0] = 0; hp[1] = 0; hp[2] = 0; hp[3] = 0; hp[4] = 0;
   }
 
   // Copy payload into our persistent buffer so the caller's stack is safe
-  uint32_t copy_len = len > 1500 ? 1500 : len;
-  for (uint32_t i = 0; i < copy_len; i++) {
-    tx_buffers[slot][i] = ((const uint8_t*)buf)[i];
+  uint32_t copy_len = len > TX_BUF_SIZE ? TX_BUF_SIZE : len;
+  {
+    uint8_t *dst = tx_buffers[slot];
+    const uint8_t *src = (const uint8_t *)buf;
+    uint32_t n = copy_len;
+    if (((uintptr_t)src & 7u) == 0) {
+      while (n >= 8) {
+        *(uint64_t *)dst = *(const uint64_t *)src;
+        dst += 8;
+        src += 8;
+        n -= 8;
+      }
+    }
+    while (n--) *dst++ = *src++;
   }
 
   // Use descriptor pairs: slot*2 = header, slot*2+1 = data
@@ -439,11 +459,10 @@ int virtio_net_send(const void *buf, uint32_t len) {
 
   tx_submit_idx++;
 
-  // Trigger Queue Notify for TX (Queue 1)
-  outw(io_base + VIRTIO_PCI_QUEUE_NOTIFY, 1);
-
-  // Fire-and-forget: do NOT wait for completion.
-  // The device will consume the descriptor asynchronously.
+  // Notify QEMU unless VRING_USED_F_NO_NOTIFY (bit 0) is set.
+  if (!(*(volatile uint16_t *)&tx_vq.used.flags & 1u)) {
+    outw(io_base + VIRTIO_PCI_QUEUE_NOTIFY, 1);
+  }
 
   arch_memory_barrier();
   spinlock_release_irqrestore(&net_tx_lock, flags);
@@ -1075,6 +1094,10 @@ void virtio_net_handle_irq(void) {
 
 int virtio_net_is_active(void) {
   return net_mmio != NULL;
+}
+
+int virtio_net_tx_free(void) {
+  return net_mmio ? NUM_TX_SLOTS : 0;
 }
 
 #endif

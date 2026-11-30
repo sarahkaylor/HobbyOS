@@ -83,12 +83,17 @@ struct tcp_hdr {
 
 enum socket_state {
   SOCKET_CLOSED,
+  SOCKET_LISTEN,
   SOCKET_SYN_SENT,
+  SOCKET_SYN_RCVD,
   SOCKET_ESTABLISHED,
-  SOCKET_FIN_WAIT
+  SOCKET_FIN_WAIT,
+  SOCKET_CLOSE_WAIT,
+  SOCKET_LAST_ACK
 };
 
 #define SOCKET_RX_BUF_SIZE (4 * 1048576)  // 4MB — absorbs burst fire-and-forget DMA sync
+#define SOCKET_TX_BUF_SIZE (256 * 1024)   // 256KB — sliding-window TX retransmit ring
 /* Datagram boundary records per UDP socket.  256 covers a 256-deep NFS
  * read-ahead window and every burst the stack has ever been asked for. */
 #define SOCKET_RX_DGRAM_MAX 256
@@ -111,50 +116,24 @@ struct socket_pcb {
   uint8_t cached_mac[6];
   int mac_cached;  // 1 if cached_mac is valid
 
-  // Receive buffer
-  volatile uint8_t rx_buf[SOCKET_RX_BUF_SIZE];
+  // Receive ring pointers & UDP datagram boundaries (kept before rx_buf/tx_buf
+  // so net_sockets_reserve() zeroes all control state in one memset).
   volatile uint32_t rx_head;
   volatile uint32_t rx_tail;
-  /* UDP datagram boundaries (L35).  handle_udp() pushes one entry per
-   * datagram; a UDP recv() then returns AT MOST ONE datagram instead of
-   * splicing two replies together.  Without this a pipelined NFS client
-   * that leaves N replies in the ring would read reply k's tail + reply
-   * k+1's head as one "message" and fail to parse either.  TCP leaves the
-   * FIFO empty and keeps byte-stream semantics. */
   volatile uint32_t rx_dgram_len[SOCKET_RX_DGRAM_MAX];
   volatile uint32_t rx_dgram_head;
   volatile uint32_t rx_dgram_tail;
-  // N3: RX flow-control diagnostics.  rx_drops counts payload bytes refused
-  // because they were out-of-order (a retransmission hole) or would have
-  // overflowed the ring; post-N3 this is the evidence the producer flow
-  // control (truthful window + contiguous-only store) actually engaged
-  // instead of silently wrapping the ring.
   volatile uint32_t rx_drops;
   volatile uint32_t rx_drop_segments;
 
   // --- Phase F1 (browser.md A.1a) state --------------------------------
-  // O_NONBLOCK as set through fcntl(F_SETFL); a non-blocking connect_fd()
-  // starts the handshake and returns -EINPROGRESS instead of waiting.
   int nonblock;
-  // SO_ERROR: 0 while healthy, else the errno of the failure that ended the
-  // handshake/connection (ETIMEDOUT, ECONNREFUSED, ECONNRESET).  A pending
-  // handshake keeps this at 0 (POSIX: EINPROGRESS is implicit).
   int connect_err;
-  // 1 once a connect() was initiated on this socket (SO_ERROR/select become
-  // meaningful); 0 for a socket that was never connected.
   int connect_started;
-  // TCP handshake retransmission bookkeeping (F1.3): syn_retries counts SYNs
-  // sent, syn_last_ms is the ms timestamp of the last one.
   int syn_retries;
   uint64_t syn_last_ms;
 
-  /* ---- GB-308: loopback peers -------------------------------------------
-   * A stream socket connected to 127.0.0.1 is PAIRED with the pcb that the
-   * listening socket hands to accept().  The data path IS the existing rx
-   * ring, so read/write/EOF behave like the wire path without a TCP stack:
-   * send() pushes into the peer's ring, and close() marks the peer
-   * SOCKET_CLOSED so a parked reader wakes and returns 0 (EOF).  Anything
-   * that is not loopback still leaves through the wire. */
+  /* ---- GB-308: loopback peers & server listener state -------------------- */
   struct socket_pcb *peer;      /* paired end, 0 when not loopback-connected */
   int listening;                /* bound + listen: accepts into lo_q[] */
   uint16_t bound_port;          /* host order; 0 = unbound */
@@ -162,6 +141,36 @@ struct socket_pcb {
   struct socket_pcb *lo_q[16];  /* pcbs awaiting accept() */
   int lo_head, lo_tail;
   int lo_waiter;                /* H4-kglitch K11: pid + 1 parked in accept() */
+
+  /* ---- Remote IPv4 TCP server & sliding-window TX state ------------------ */
+  uint32_t bind_ip;             /* network byte order; 0 = INADDR_ANY */
+  int bind_ip_set;              /* 1 once bind() succeeded */
+  int so_reuseaddr;
+  int so_reuseport;
+  int so_keepalive;
+  int tcp_nodelay;
+  int accepted;                 /* 1 for server-accepted connections */
+  int rx_shutdown;
+  int tx_shutdown;
+  int app_closed;
+  int fin_acked;
+  struct socket_pcb *parent;    /* listener PCB during SOCKET_SYN_RCVD */
+  uint16_t peer_mss;            /* negotiated MSS (clamped <= TCP_MAX_PAYLOAD) */
+  uint8_t snd_wscale;           /* peer window scale shift (for tx_wnd) */
+  uint8_t rcv_wscale;           /* our window scale shift (advertised) */
+
+  uint32_t tx_una;              /* oldest unacknowledged sequence number */
+  uint32_t tx_nxt;              /* next sequence number to transmit */
+  uint32_t tx_write_seq;        /* next sequence number for net_socket_send() */
+  uint32_t tx_wnd;              /* peer's scaled receive window in bytes */
+  uint32_t tx_dup_acks;         /* consecutive duplicate ACKs seen */
+  uint32_t tx_rto_ms;           /* current retransmission timeout in ms */
+  uint32_t tx_rto_retries;      /* consecutive RTO expirations */
+  uint64_t tx_last_sent_ms;     /* timestamp of oldest unacked TX / ZWP */
+
+  // Receive and transmit ring buffers (must remain last in struct socket_pcb)
+  volatile uint8_t rx_buf[SOCKET_RX_BUF_SIZE];
+  uint8_t tx_buf[SOCKET_TX_BUF_SIZE];
 };
 
 /**
@@ -181,6 +190,18 @@ int net_socket_connect_lo(struct socket_pcb *pcb, uint32_t ip_be, uint16_t port_
 int net_socket_accept_lo(struct socket_pcb *pcb, struct socket_pcb **out);
 int net_socket_lo_send(struct socket_pcb *pcb, const void *buf, uint32_t len);
 int net_socket_is_listening_lo(struct socket_pcb *pcb);
+
+/* Remote IPv4 + loopback unified server/options/shutdown APIs. */
+int net_socket_bind(struct socket_pcb *pcb, uint32_t ip_be, uint16_t port_host);
+int net_socket_listen(struct socket_pcb *pcb, int backlog);
+int net_socket_accept(struct socket_pcb *pcb, struct socket_pcb **out);
+int net_socket_getname(struct socket_pcb *pcb, int peer, uint8_t sa_out[16]);
+int net_socket_setsockopt(struct socket_pcb *pcb, int level, int optname,
+                          const void *val, int len);
+int net_socket_getsockopt(struct socket_pcb *pcb, int level, int optname,
+                          void *val, int *len);
+int net_socket_shutdown(struct socket_pcb *pcb, int how);
+void net_socket_tick_all(void);
 
 void net_init(void);
 void net_refresh_mac(void);

@@ -610,6 +610,294 @@ static void test_net_arp_cache_lru(void) {
   net_set_ip(0x0F02000Au, 0x00FFFFFFu, 0x0202000Au);
 }
 
+static void build_remote_tcp_pkt(uint8_t *f, uint32_t src_ip, uint32_t dst_ip,
+                                 uint16_t src_port, uint16_t dst_port,
+                                 uint32_t seq, uint32_t ack, uint8_t flags,
+                                 uint16_t win, const uint8_t *opts,
+                                 uint8_t opt_len, const uint8_t *payload,
+                                 uint32_t plen, uint32_t *out_len) {
+  struct eth_hdr *eth = (struct eth_hdr *)f;
+  struct ipv4_hdr *ip = (struct ipv4_hdr *)(f + sizeof(struct eth_hdr));
+  struct tcp_hdr *tcp = (struct tcp_hdr *)(f + sizeof(struct eth_hdr) +
+                                           sizeof(struct ipv4_hdr));
+  uint8_t *op = (uint8_t *)tcp + sizeof(struct tcp_hdr);
+  uint8_t *p = op + opt_len;
+  for (int i = 0; i < 6; i++) {
+    eth->dst_mac[i] = 0x52;
+    eth->src_mac[i] = (uint8_t)(0xA0 + i);
+  }
+  eth->type = htons(ETH_TYPE_IPV4);
+
+  uint16_t tcp_hlen = (uint16_t)(sizeof(struct tcp_hdr) + opt_len);
+  ip->version = 4;
+  ip->ihl = 5;
+  ip->tos = 0;
+  ip->total_len = htons((uint16_t)(sizeof(struct ipv4_hdr) + tcp_hlen + plen));
+  ip->id = 0;
+  ip->frag_off = 0;
+  ip->ttl = 64;
+  ip->protocol = IP_PROTO_TCP;
+  ip->checksum = 0;
+  ip->src_ip = src_ip;
+  ip->dst_ip = dst_ip;
+
+  tcp->src_port = htons(src_port);
+  tcp->dst_port = htons(dst_port);
+  tcp->seq = htonl(seq);
+  tcp->ack = htonl(ack);
+  tcp->data_offset = (uint8_t)(tcp_hlen / 4u);
+  tcp->reserved = 0;
+  tcp->ns = 0;
+  tcp->fin = (flags & 0x01) ? 1 : 0;
+  tcp->syn = (flags & 0x02) ? 1 : 0;
+  tcp->rst = (flags & 0x04) ? 1 : 0;
+  tcp->psh = (flags & 0x08) ? 1 : 0;
+  tcp->ack_flag = (flags & 0x10) ? 1 : 0;
+  tcp->urg = 0;
+  tcp->ece = 0;
+  tcp->cwr = 0;
+  tcp->window_size = htons(win);
+  tcp->checksum = 0;
+  tcp->urgent_ptr = 0;
+
+  for (uint8_t i = 0; i < opt_len; i++) op[i] = opts[i];
+  for (uint32_t i = 0; i < plen; i++) p[i] = payload[i];
+  *out_len = sizeof(struct eth_hdr) + sizeof(struct ipv4_hdr) + tcp_hlen + plen;
+}
+
+static void test_net_remote_bind_listen_accept(void) {
+  extern uint32_t net_test_syn_rcvd_seq(uint16_t local_port, uint16_t remote_port);
+  extern int net_sockets_in_use(void);
+  extern void net_test_set_tx_suppress(int on);
+  uart_puts("  Running test_net_remote_bind_listen_accept...\n");
+  tests_run++;
+  net_test_set_tx_suppress(1);
+
+  int base_in_use = net_sockets_in_use();
+  uint32_t local = 0x0F32A8C0u;  /* 192.168.50.15 (isolated from slirp 10.0.2.2 RSTs) */
+  uint32_t peer = 0x0232A8C0u;   /* 192.168.50.2 */
+  uint32_t lo_be = htonl(0x7F000001u);
+  net_set_ip(local, 0x00FFFFFFu, peer);
+
+  struct socket_pcb *lp = net_socket_create(IP_PROTO_TCP);
+  struct socket_pcb *dup = net_socket_create(IP_PROTO_TCP);
+  struct socket_pcb *lo_only = net_socket_create(IP_PROTO_TCP);
+  struct socket_pcb *ip_only = net_socket_create(IP_PROTO_TCP);
+  ASSERT(lp != 0 && dup != 0 && lo_only != 0 && ip_only != 0);
+
+  /* Invalid IP refused with EADDRNOTAVAIL; wildcard bind + conflict -> EADDRINUSE */
+  EXPECT_EQ(net_socket_bind(dup, 0x01020304u, 8080), -EADDRNOTAVAIL);
+  EXPECT_EQ(net_socket_bind(lp, 0, 8080), 0);
+  EXPECT_EQ(net_socket_bind(dup, 0, 8080), -EADDRINUSE);
+  EXPECT_EQ(net_socket_bind(dup, local, 8080), -EADDRINUSE);
+
+  /* Distinct non-overlapping IPs on same port succeed; wildcard conflicts */
+  EXPECT_EQ(net_socket_bind(lo_only, lo_be, 8081), 0);
+  EXPECT_EQ(net_socket_bind(ip_only, local, 8081), 0);
+  EXPECT_EQ(net_socket_bind(dup, 0, 8081), -EADDRINUSE);
+  net_socket_close(dup);
+
+  /* Socket options: SO_REUSEADDR, TCP_NODELAY, SO_ACCEPTCONN, SO_DOMAIN */
+  int one = 1, zero = 0, val = 0, vlen = (int)sizeof(int);
+  EXPECT_EQ(net_socket_setsockopt(lp, K_SOL_SOCKET, K_SO_REUSEADDR, &one, 4), 0);
+  EXPECT_EQ(net_socket_getsockopt(lp, K_SOL_SOCKET, K_SO_REUSEADDR, &val, &vlen), 0);
+  EXPECT_EQ(val, 1);
+  EXPECT_EQ(net_socket_setsockopt(lp, K_IPPROTO_TCP, K_TCP_NODELAY, &zero, 4), 0);
+  EXPECT_EQ(net_socket_getsockopt(lp, K_IPPROTO_TCP, K_TCP_NODELAY, &val, &vlen), 0);
+  EXPECT_EQ(val, 0);
+  EXPECT_EQ(net_socket_setsockopt(lp, K_IPPROTO_TCP, K_TCP_NODELAY, &one, 4), 0);
+  EXPECT_EQ(net_socket_getsockopt(lp, K_SOL_SOCKET, K_SO_DOMAIN, &val, &vlen), 0);
+  EXPECT_EQ(val, K_AF_INET);
+
+  EXPECT_EQ(net_socket_listen(lp, 4), 0);
+  EXPECT_EQ(net_socket_getsockopt(lp, K_SOL_SOCKET, K_SO_ACCEPTCONN, &val, &vlen), 0);
+  EXPECT_EQ(val, 1);
+  EXPECT_EQ(net_socket_ready(lp, 0), 0);
+  EXPECT_EQ(net_socket_ready(lp, 1), 0);
+
+  /* getpeername on listener -> -ENOTCONN */
+  uint8_t sa[16];
+  EXPECT_EQ(net_socket_getname(lp, 1, sa), -ENOTCONN);
+  EXPECT_EQ(net_socket_getname(lp, 0, sa), 0);
+  EXPECT_EQ((uint16_t)(((uint16_t)sa[2] << 8) | sa[3]), 8080);
+
+  /* 3-way handshake with MSS=1460 + WindowScale=7 options */
+  uint8_t syn_opts[8] = {2, 4, 0x05, 0xB4, 1, 3, 3, 7};
+  uint8_t pkt[256];
+  uint32_t plen = 0;
+  build_remote_tcp_pkt(pkt, peer, local, 40001, 8080, 50000, 0, 0x02,
+                       64240, syn_opts, 8, NULL, 0, &plen);
+  net_rx_packet(pkt, plen);
+  uint32_t srv_seq = net_test_syn_rcvd_seq(8080, 40001);
+  EXPECT_EQ((srv_seq != 0), 1);
+  EXPECT_EQ(net_socket_ready(lp, 0), 0); /* still in SYN_RCVD */
+
+  /* 3rd ACK completes handshake and wakes accept / POLLIN */
+  build_remote_tcp_pkt(pkt, peer, local, 40001, 8080, 50001, srv_seq, 0x10,
+                       512, NULL, 0, NULL, 0, &plen);
+  net_rx_packet(pkt, plen);
+  EXPECT_EQ(net_socket_ready(lp, 0), 1); /* POLLIN on listener */
+
+  struct socket_pcb *child = NULL;
+  EXPECT_EQ(net_socket_accept(lp, &child), 0);
+  ASSERT(child != NULL);
+  EXPECT_EQ(child->state, SOCKET_ESTABLISHED);
+  EXPECT_EQ(child->remote_ip, peer);
+  EXPECT_EQ(child->remote_port, 40001);
+  EXPECT_EQ(child->peer_mss, 1446);
+  EXPECT_EQ(child->snd_wscale, 7);
+  EXPECT_EQ(child->rcv_wscale, 6);
+  EXPECT_EQ(child->tx_wnd, 512u << 7);
+  EXPECT_EQ(net_socket_ready(child, 1), 1); /* POLLOUT */
+  EXPECT_EQ(net_socket_ready(lp, 0), 0);    /* accept queue drained */
+
+  /* getpeername / getsockname on accepted child */
+  EXPECT_EQ(net_socket_getname(child, 1, sa), 0);
+  EXPECT_EQ((uint16_t)(((uint16_t)sa[2] << 8) | sa[3]), 40001);
+  EXPECT_EQ(sa[4], 192);
+  EXPECT_EQ(sa[7], 2);
+
+  /* Loopback 127.0.0.1 connect to 0.0.0.0:8080 still works */
+  struct socket_pcb *lo_cli = net_socket_create(IP_PROTO_TCP);
+  ASSERT(lo_cli != NULL);
+  EXPECT_EQ(net_socket_connect_lo(lo_cli, lo_be, htons(8080)), 1);
+  EXPECT_EQ(net_socket_ready(lp, 0), 1);
+  struct socket_pcb *lo_srv = NULL;
+  EXPECT_EQ(net_socket_accept(lp, &lo_srv), 0);
+  ASSERT(lo_srv != NULL);
+  EXPECT_EQ(net_socket_lo_send(lo_cli, "hi", 2), 2);
+  char lbuf[4] = {0};
+  EXPECT_EQ(net_socket_recv(lo_srv, lbuf, 4), 2);
+  EXPECT_EQ(lbuf[0], 'h');
+  EXPECT_EQ(lbuf[1], 'i');
+
+  /* Remote SYN to 127.0.0.1-only listener on 8081 is NOT accepted */
+  EXPECT_EQ(net_socket_listen(lo_only, 2), 0);
+  build_remote_tcp_pkt(pkt, peer, local, 40002, 8081, 70000, 0, 0x02,
+                       64240, NULL, 0, NULL, 0, &plen);
+  net_rx_packet(pkt, plen);
+  EXPECT_EQ(net_test_syn_rcvd_seq(8081, 40002), 0u);
+
+  /* Clean close of all sockets leaves zero leaked PCB slots */
+  net_socket_close(lo_cli);
+  net_socket_close(lo_srv);
+  net_socket_close(child);
+  net_socket_close(lp);
+  net_socket_close(lo_only);
+  net_socket_close(ip_only);
+  EXPECT_EQ(net_sockets_in_use(), base_in_use);
+  net_test_set_tx_suppress(0);
+  net_set_ip(0x0F02000Au, 0x00FFFFFFu, 0x0202000Au);
+}
+
+static void test_net_windowed_tx_and_teardown(void) {
+  extern uint32_t net_test_syn_rcvd_seq(uint16_t local_port, uint16_t remote_port);
+  extern int net_sockets_in_use(void);
+  extern void net_test_set_tx_suppress(int on);
+  uart_puts("  Running test_net_windowed_tx_and_teardown...\n");
+  tests_run++;
+  net_test_set_tx_suppress(1);
+
+  int base_in_use = net_sockets_in_use();
+  uint32_t local = 0x0F32A8C0u;  /* 192.168.50.15 */
+  uint32_t peer = 0x0232A8C0u;   /* 192.168.50.2 */
+  net_set_ip(local, 0x00FFFFFFu, peer);
+
+  struct socket_pcb *lp = net_socket_create(IP_PROTO_TCP);
+  ASSERT(lp != NULL);
+  EXPECT_EQ(net_socket_bind(lp, 0, 8443), 0);
+  EXPECT_EQ(net_socket_listen(lp, 4), 0);
+
+  uint8_t pkt[256];
+  uint32_t plen = 0;
+  build_remote_tcp_pkt(pkt, peer, local, 51001, 8443, 1000, 0, 0x02,
+                       2892, NULL, 0, NULL, 0, &plen);
+  net_rx_packet(pkt, plen);
+  uint32_t srv_seq = net_test_syn_rcvd_seq(8443, 51001);
+  ASSERT(srv_seq != 0);
+
+  /* Peer advertises window = 2892 (exactly 2 MSS of 1446) */
+  build_remote_tcp_pkt(pkt, peer, local, 51001, 8443, 1001, srv_seq, 0x10,
+                       2892, NULL, 0, NULL, 0, &plen);
+  net_rx_packet(pkt, plen);
+
+  struct socket_pcb *sp = NULL;
+  EXPECT_EQ(net_socket_accept(lp, &sp), 0);
+  ASSERT(sp != NULL);
+  EXPECT_EQ(sp->tx_wnd, 2892u);
+
+  /* Send 5000 bytes: only 2892 bytes transmitted initially, 2108 queued */
+  static uint8_t tx_data[5000];
+  for (int i = 0; i < 5000; i++) tx_data[i] = (uint8_t)(i & 0xFF);
+  EXPECT_EQ(net_socket_send(sp, tx_data, 5000), 5000);
+  EXPECT_EQ(sp->tx_una, srv_seq);
+  EXPECT_EQ(sp->tx_nxt - sp->tx_una, 2892u);
+  EXPECT_EQ(sp->tx_write_seq - sp->tx_nxt, 2108u);
+
+  /* ACK first 1446 bytes -> tx_una advances and next 1446 bytes pump out */
+  build_remote_tcp_pkt(pkt, peer, local, 51001, 8443, 1001, srv_seq + 1446u,
+                       0x10, 2892, NULL, 0, NULL, 0, &plen);
+  net_rx_packet(pkt, plen);
+  EXPECT_EQ(sp->tx_una, srv_seq + 1446u);
+  EXPECT_EQ(sp->tx_nxt, srv_seq + 2892u + 1446u);
+
+  /* 3 duplicate ACKs -> fast retransmit */
+  for (int d = 0; d < 3; d++) {
+    build_remote_tcp_pkt(pkt, peer, local, 51001, 8443, 1001, srv_seq + 1446u,
+                         0x10, 2892, NULL, 0, NULL, 0, &plen);
+    net_rx_packet(pkt, plen);
+  }
+  EXPECT_EQ(sp->tx_dup_acks, 3u);
+
+  /* RTO backoff check */
+  sp->tx_last_sent_ms = timer_get_ms() - 200u;
+  net_socket_tick(sp);
+  EXPECT_EQ(sp->tx_rto_retries, 1u);
+  EXPECT_EQ(sp->tx_rto_ms, 200u);
+
+  /* ACK transmitted window (4338 bytes) & widen window so final 662B send */
+  build_remote_tcp_pkt(pkt, peer, local, 51001, 8443, 1001, srv_seq + 4338u,
+                       0x10, 65535, NULL, 0, NULL, 0, &plen);
+  net_rx_packet(pkt, plen);
+  EXPECT_EQ(sp->tx_una, srv_seq + 4338u);
+  EXPECT_EQ(sp->tx_nxt, srv_seq + 5000u);
+
+  /* Cumulative ACK for all 5000 bytes resets dup_acks and clears unacked */
+  build_remote_tcp_pkt(pkt, peer, local, 51001, 8443, 1001, srv_seq + 5000u,
+                       0x10, 65535, NULL, 0, NULL, 0, &plen);
+  net_rx_packet(pkt, plen);
+  EXPECT_EQ(sp->tx_una, srv_seq + 5000u);
+  EXPECT_EQ(sp->tx_dup_acks, 0u);
+  EXPECT_EQ(sp->tx_rto_retries, 0u);
+
+  /* Clean FIN teardown + shutdown(SHUT_WR) */
+  EXPECT_EQ(net_socket_shutdown(sp, 1), 0);
+  EXPECT_EQ(sp->state, SOCKET_FIN_WAIT);
+  EXPECT_EQ(net_socket_send(sp, "x", 1), -EPIPE);
+
+  build_remote_tcp_pkt(pkt, peer, local, 51001, 8443, 1001, sp->seq, 0x11,
+                       65535, NULL, 0, NULL, 0, &plen);
+  net_rx_packet(pkt, plen);
+  EXPECT_EQ(sp->state, SOCKET_CLOSED);
+
+  /* Test closing listener with queued unaccepted child doesn't leak PCBs */
+  build_remote_tcp_pkt(pkt, peer, local, 51002, 8443, 2000, 0, 0x02,
+                       65535, NULL, 0, NULL, 0, &plen);
+  net_rx_packet(pkt, plen);
+  uint32_t seq2 = net_test_syn_rcvd_seq(8443, 51002);
+  ASSERT(seq2 != 0);
+  build_remote_tcp_pkt(pkt, peer, local, 51002, 8443, 2001, seq2, 0x10,
+                       65535, NULL, 0, NULL, 0, &plen);
+  net_rx_packet(pkt, plen);
+  EXPECT_EQ(net_socket_ready(lp, 0), 1);
+
+  net_socket_close(sp);
+  net_socket_close(lp);
+  EXPECT_EQ(net_sockets_in_use(), base_in_use);
+  net_test_set_tx_suppress(0);
+  net_set_ip(0x0F02000Au, 0x00FFFFFFu, 0x0202000Au);
+}
+
 void net_test_suite(void) {
   uart_puts("Running net stack tests...\n");
   net_test();
@@ -620,6 +908,8 @@ void net_test_suite(void) {
   test_net_ether_padding();
   test_net_ipv4_reassembly();
   test_net_arp_cache_lru();
+  test_net_remote_bind_listen_accept();
+  test_net_windowed_tx_and_teardown();
 }
 
 #endif
