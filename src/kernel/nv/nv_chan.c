@@ -151,7 +151,8 @@ static constexpr uint32_t NV_GP_ENTRY_VA_BITS                = 40U;
 static constexpr uint32_t NV_GP_ENTRY1_HI_VA_MASK            = 0xFFU;
 static constexpr uint32_t NV_GP_ENTRY1_LEN_SHIFT             = 10U;
 static constexpr uint32_t NV_GP_ENTRY1_LEN_MASK              = 0x1FFFFFU;
-static constexpr uint32_t NV_GPFIFO_SPACE_POLL_LIMIT         = 200000U;
+static constexpr uint64_t NV_GPFIFO_SPACE_TIMEOUT_US         = 100000ULL; /* 100 ms unlocked wait cap */
+static constexpr int      NV_GPFIFO_POLL_PAUSE_ITERS         = 32;
 static constexpr uint32_t NV_GP_HI_VA_WARN_LIMIT             = 16U;
 
 /*
@@ -184,7 +185,7 @@ static constexpr uint32_t NVC36F_SEM_PKT_WORDS               = 1U + NVC36F_SEM_I
 static constexpr uint32_t NVC36F_MSI_INC_COUNT               = 1U;
 static constexpr uint32_t NVC36F_MSI_PKT_WORDS               = 1U + NVC36F_MSI_INC_COUNT;
 static constexpr uint32_t NVC36F_SIG_MSI_MAX_WORDS           =
-    NVC36F_SEM_PKT_WORDS + NVC36F_MEM_OP_PKT_WORDS + NVC36F_MSI_PKT_WORDS;
+    (2U * NVC36F_SEM_PKT_WORDS) + NVC36F_MEM_OP_PKT_WORDS + NVC36F_MSI_PKT_WORDS;
 
 _Static_assert(NVC36F_MEM_OP_B        == NVC36F_MEM_OP_A + 4U &&
                NVC36F_MEM_OP_C        == NVC36F_MEM_OP_A + 8U &&
@@ -477,16 +478,23 @@ static constexpr uint64_t NV_CHAN_USERD_SIZE         = 0x1000ULL;
 static constexpr uint64_t NV_CHAN_GPFIFO_ENTRY_BYTES = 8ULL;
 static constexpr uint64_t NV_CHAN_GPFIFO_BYTES       =
     (uint64_t)NV_CHAN_GPFIFO_NUM * NV_CHAN_GPFIFO_ENTRY_BYTES; /* 8 KiB */
-static constexpr uint64_t NV_CHAN_KPUSH_BYTES        = 0x4000ULL; /* 16 KiB */
 /*
- * Kernel-managed channel GPFIFO + kpush VA window starts at 512 MiB (well below
- * 4 GiB, with semaphore pool at 768 MiB and GR ctx buffers starting at 1 GiB).
- * Keeping channel/kpush/GPFIFO VAs below 4 GiB keeps them outside Mesa NVK's
- * high userspace VA heap and guarantees GP_ENTRY addresses fit comfortably
- * within the hardware's 40-bit (1 TiB) GP_ENTRY VA field without truncation.
+ * Coherent sysmem channel ring layout (exact 64 KiB = NV_CHAN_VA_STRIDE):
+ *   [0x0000..0x2000) : 1024-entry GPFIFO ring (8 KiB)
+ *   [0x2000..0xF000) : kernel helper pushbuffer ring (52 KiB = 13,312 dwords,
+ *                      sizing >530 full submits so kpush never out-wraps GPFIFO)
+ *   [0xF000..0x10000): coherent sysmem GPGet host-semaphore page (4 KiB),
+ *                      replacing deprecated USERD.GPGet (removed in Blackwell
+ *                      clca6f.h) and eliminating BAR2 MMIO reads on Ada too.
  */
+static constexpr uint64_t NV_CHAN_KPUSH_BYTES        = 0xD000ULL; /* 52 KiB */
+static constexpr uint64_t NV_CHAN_GPGET_SEM_BYTES    = 0x1000ULL; /* 4 KiB */
+static constexpr uint64_t NV_CHAN_RING_BYTES         =
+    NV_CHAN_GPFIFO_BYTES + NV_CHAN_KPUSH_BYTES + NV_CHAN_GPGET_SEM_BYTES;
 static constexpr uint64_t NV_CHAN_RESERVE_VA         = 0x0000000020000000ULL;
 static constexpr uint64_t NV_CHAN_VA_STRIDE          = 0x10000ULL; /* 64 KiB per channel */
+_Static_assert(NV_CHAN_RING_BYTES <= NV_CHAN_VA_STRIDE,
+               "Channel ring BO must fit within NV_CHAN_VA_STRIDE");
 static constexpr uint32_t NV_CHAN_EXTRA_OBJS         = 8U;
 static constexpr uint32_t NV_CHAN_HW_CHID_BASE       = 16U; /* clear of GSP reserved ChIDs */
 static constexpr uint64_t NV_CHAN_MIN_VRAM_BYTES     = 0x100000ULL;
@@ -560,13 +568,16 @@ static constexpr uint32_t NV_DIAG_KPUSH_TAIL_DWORDS  = 16U;
 
 struct chan_slot {
   struct nv_channel ch;
-  struct nv_gart_bo ring_bo;      /* GPFIFO (8K) + kpush (16K) */
+  struct nv_gart_bo ring_bo;      /* GPFIFO (8K) + kpush (52K) + gpget_sem (4K) */
   struct nv_gart_bo mthd_bo;      /* CE fault method buffer (sysmem) */
   struct nv_gart_bo userd_sys_bo; /* fallback if VRAM disabled */
   struct nv_gart_bo inst_sys_bo;  /* fallback if VRAM disabled */
   volatile void *userd_va;
   uint64_t       userd_bar2_off;
-  uint32_t       gpfifo_get_cached; /* conservative cached USERD GP_GET */
+  uint64_t       gpget_sem_phys;
+  uint64_t       gpget_sem_gpu_va;
+  volatile uint32_t *gpget_sem_cpu; /* coherent sysmem PBDMA GPGet tracker */
+  uint32_t       gpfifo_get_cached; /* conservative cached GPGet */
   uint32_t       rm_extra_objs[NV_CHAN_EXTRA_OBJS];
   uint32_t       rm_extra_cnt;
   int            gr_promoted;
@@ -1588,16 +1599,19 @@ int nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint,
     if (rc != 0) goto fail;
   }
 
-  /* Allocate coherent sysmem ring BO: GPFIFO (8K) + kpush (16K) = 24K. */
-  rc = nv_gart_alloc(NV_CHAN_GPFIFO_BYTES + NV_CHAN_KPUSH_BYTES, 1, &cs->ring_bo);
+  /* Allocate coherent sysmem ring BO: GPFIFO (8K) + kpush (52K) + gpget_sem (4K) = 64K. */
+  rc = nv_gart_alloc(NV_CHAN_RING_BYTES, 1, &cs->ring_bo);
   if (rc != 0) goto fail;
   ch->gpfifo_phys = cs->ring_bo.contig_phys;
   ch->kpush_phys = cs->ring_bo.contig_phys + NV_CHAN_GPFIFO_BYTES;
+  cs->gpget_sem_phys = ch->kpush_phys + NV_CHAN_KPUSH_BYTES;
   ch->gpfifo_gpu_va = NV_CHAN_RESERVE_VA + (uint64_t)slot_idx * NV_CHAN_VA_STRIDE;
   ch->kpush_gpu_va = ch->gpfifo_gpu_va + NV_CHAN_GPFIFO_BYTES;
+  cs->gpget_sem_gpu_va = ch->kpush_gpu_va + NV_CHAN_KPUSH_BYTES;
+  cs->gpget_sem_cpu = (volatile uint32_t *)phys_to_virt(cs->gpget_sem_phys);
 
   rc = nv_mmu_map_range(vmm, ch->gpfifo_gpu_va,
-                        NV_CHAN_GPFIFO_BYTES + NV_CHAN_KPUSH_BYTES,
+                        NV_CHAN_RING_BYTES,
                         NV_PAGE_4K, NV_MEM_TARGET_SYSMEM, cs->ring_bo.contig_phys,
                         &cs->ring_bo, 0, 0, 0, 0);
   if (rc != 0) goto fail;
@@ -1777,8 +1791,7 @@ void nv_chan_destroy(struct nv_channel *ch) {
                          cs->gr_local_pas, cs->gr_local_sizes);
 
   if (ch->vmm && ch->gpfifo_gpu_va)
-    nv_mmu_unmap_range(ch->vmm, ch->gpfifo_gpu_va,
-                       NV_CHAN_GPFIFO_BYTES + NV_CHAN_KPUSH_BYTES);
+    nv_mmu_unmap_range(ch->vmm, ch->gpfifo_gpu_va, NV_CHAN_RING_BYTES);
 
   if (cs->userd_bar2_off || (cs->userd_va && !cs->userd_sys_bo.contig_phys)) {
     nv_bar2_unmap(cs->userd_bar2_off, NV_CHAN_USERD_SIZE);
@@ -1850,6 +1863,18 @@ int nv_chan_free_engine_obj(struct nv_channel *ch, uint32_t handle) {
 
 /* ---- GPFIFO Entry Emit & Doorbell Kick ---------------------------------- */
 
+static inline uint32_t chan_read_gp_get(const struct chan_slot *cs) {
+  if (!cs->gpget_sem_cpu)
+    return 0U;
+  return __atomic_load_n(cs->gpget_sem_cpu, __ATOMIC_ACQUIRE) &
+         (NV_CHAN_GPFIFO_NUM - 1U);
+}
+
+static inline uint32_t chan_gpfifo_free(const struct nv_channel *ch,
+                                        uint32_t gp_get) {
+  return (gp_get - ch->gpfifo_put - 1U) & (NV_CHAN_GPFIFO_NUM - 1U);
+}
+
 static void gpfifo_append(struct chan_slot *cs, uint64_t pb_va, uint32_t bytes) {
   struct nv_channel *ch = &cs->ch;
   if ((pb_va >> NV_GP_ENTRY_VA_BITS) != 0) {
@@ -1861,40 +1886,15 @@ static void gpfifo_append(struct chan_slot *cs, uint64_t pb_va, uint32_t bytes) 
       uart_puts("\n");
     }
   }
-  uint32_t next_put = (ch->gpfifo_put + 1U) & (NV_CHAN_GPFIFO_NUM - 1U);
-  /*
-   * Fast path: only read hardware USERD GP_GET over PCIe BAR2 when the
-   * software-cached GP_GET says the 1024-entry ring is full. Because GP_GET
-   * only advances monotonically toward GP_PUT, skipping the BAR2 MMIO read
-   * while next_put != gpfifo_get_cached cuts ~20,000+ BAR2 reads/sec during
-   * multi-pushbuf EXECs down to <= 1 per ~1023 entries and shrinks cli time.
-   */
-  if (next_put == cs->gpfifo_get_cached) {
-    extern void vm_arch_tlb_poll(void);
-    uint64_t wt0 = timer_get_ns();
-    volatile uint32_t *userd = (volatile uint32_t *)cs->userd_va;
-    for (uint32_t spin = 0; spin < NV_GPFIFO_SPACE_POLL_LIMIT; spin++) {
-      uint32_t gp_get = userd[NV_USERD_GP_GET >> NV_DWORD_SHIFT] & (NV_CHAN_GPFIFO_NUM - 1U);
-      cs->gpfifo_get_cached = gp_get;
-      if (next_put != gp_get)
-        break;
-      vm_arch_tlb_poll();
-      __asm__ volatile("pause");
-    }
-    uint64_t wt1 = timer_get_ns();
-    __atomic_add_fetch(&g_chan_gpfifo_waits, 1ULL, __ATOMIC_RELAXED);
-    if (wt1 > wt0)
-      __atomic_add_fetch(&g_chan_gpfifo_wait_ns, wt1 - wt0, __ATOMIC_RELAXED);
-  }
-  volatile uint32_t *gp = (volatile uint32_t *)phys_to_virt(ch->gpfifo_phys);
   uint32_t idx = ch->gpfifo_put & (NV_CHAN_GPFIFO_NUM - 1U);
+  volatile uint32_t *gp = (volatile uint32_t *)phys_to_virt(ch->gpfifo_phys);
   /* GP_ENTRY0: VA[31:0]. GP_ENTRY1: VA[39:32] in [7:0], dword len in [30:10]. */
   uint32_t w0 = (uint32_t)(pb_va & NV_U32_MASK);
   uint32_t w1 = ((uint32_t)(pb_va >> NV_HI32_SHIFT) & NV_GP_ENTRY1_HI_VA_MASK) |
                 ((bytes >> NV_DWORD_SHIFT) << NV_GP_ENTRY1_LEN_SHIFT);
   gp[idx * NV_GP_ENTRY_WORDS + 0U] = w0;
   gp[idx * NV_GP_ENTRY_WORDS + 1U] = w1;
-  ch->gpfifo_put = next_put;
+  ch->gpfifo_put = (ch->gpfifo_put + 1U) & (NV_CHAN_GPFIFO_NUM - 1U);
 }
 
 void nv_chan_unbind_vmm(struct nv_vmm *vmm) {
@@ -1957,13 +1957,20 @@ static uint64_t kpush_emit_words(struct chan_slot *cs, const uint32_t *words,
 
 /*
  * Submit user pushbuffers bracketed by kernel-emitted host semaphore packets:
+ *   0. Reserve GPFIFO ring space up front using the coherent sysmem GPGet
+ *      tracker (updated by PBDMA via non-WFI host SEM_EXECUTE(RELEASE),
+ *      matching upstream Linux 7.0 nvif_chanc36f_sem_release because Blackwell
+ *      0xC96F/0xCA6F removed USERD.GPGet at 0x0088). If the ring is genuinely
+ *      full, drop g_chan_lock (restoring IF=1) while waiting so IRQs, console,
+ *      and TLB shootdowns never stall.
  *   1. Pre-submit: pack up to NV_CHAN_MAX_HW_WAITS (16) 64-bit ACQ_STRICT_GEQ
  *      waits into one kpush GP_ENTRY (INC_METHOD from NVC36F_SEM_ADDR_LO for
  *      5 contiguous dwords: ADDR_LO, ADDR_HI, PAYLOAD_LO, PAYLOAD_HI, EXECUTE).
  *   2. User pushbuffers appended verbatim as GP_ENTRYs.
- *   3. Post-submit: pack optional 64-bit RELEASE | WFI_EN (wait-for-idle before
- *      signaling) and optional NVC36F_NON_STALL_INTERRUPT (payload 0) to raise
- *      a non-stall MSI waking CPU waiters, then ring the BAR0 doorbell.
+ *   3. Post-submit: always emit 32-bit non-WFI GPGet semaphore release (so
+ *      PBDMA reclaims GPFIFO entries as soon as it parses this submit), then
+ *      optional 64-bit RELEASE | WFI_EN, SYS_MEMBAR, and NON_STALL_INTERRUPT,
+ *      then ring the BAR0 doorbell.
  */
 int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
                          const uint32_t *push_lens, uint32_t push_count,
@@ -1974,7 +1981,61 @@ int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
   if (!ch || !ch->used || wait_count > NV_CHAN_MAX_HW_WAITS) return -EINVAL;
   struct chan_slot *cs = (struct chan_slot *)ch;
 
+  /* Count exact GP entries required so space is reserved atomically up front. */
+  uint32_t need = 1U; /* Step 3 post-submit kpush (gpget_sem + optional sig/MSI) */
+  if (wait_count > 0 && wait_sem_vas && wait_sem_vals) {
+    for (uint32_t i = 0; i < wait_count; i++) {
+      if (wait_sem_vas[i] != 0ULL) {
+        need++;
+        break;
+      }
+    }
+  }
+  if (push_lens) {
+    for (uint32_t i = 0; i < push_count; i++) {
+      if (push_lens[i] > 0U)
+        need++;
+    }
+  }
+  if (need >= NV_CHAN_GPFIFO_NUM)
+    return -EINVAL;
+
   uint64_t fl = spinlock_acquire_irqsave(&g_chan_lock);
+  if (!ch->used) {
+    spinlock_release_irqrestore(&g_chan_lock, fl);
+    return -EINVAL;
+  }
+
+  /* Ensure `need` free GPFIFO slots; refresh from coherent RAM (~2 ns) first,
+   * and release g_chan_lock (IF=1) if PBDMA genuinely needs time to drain. */
+  if (chan_gpfifo_free(ch, cs->gpfifo_get_cached) < need) {
+    cs->gpfifo_get_cached = chan_read_gp_get(cs);
+    if (chan_gpfifo_free(ch, cs->gpfifo_get_cached) < need) {
+      extern void vm_arch_tlb_poll(void);
+      uint64_t wt0 = timer_get_ns();
+      uint64_t deadline_us = timer_get_us() + NV_GPFIFO_SPACE_TIMEOUT_US;
+      for (;;) {
+        spinlock_release_irqrestore(&g_chan_lock, fl);
+        vm_arch_tlb_poll();
+        for (int k = 0; k < NV_GPFIFO_POLL_PAUSE_ITERS; k++)
+          __asm__ volatile("pause");
+        fl = spinlock_acquire_irqsave(&g_chan_lock);
+        if (!ch->used) {
+          spinlock_release_irqrestore(&g_chan_lock, fl);
+          return -EINVAL;
+        }
+        cs->gpfifo_get_cached = chan_read_gp_get(cs);
+        if (chan_gpfifo_free(ch, cs->gpfifo_get_cached) >= need)
+          break;
+        if (timer_get_us() >= deadline_us)
+          break;
+      }
+      uint64_t wt1 = timer_get_ns();
+      __atomic_add_fetch(&g_chan_gpfifo_waits, 1ULL, __ATOMIC_RELAXED);
+      if (wt1 > wt0)
+        __atomic_add_fetch(&g_chan_gpfifo_wait_ns, wt1 - wt0, __ATOMIC_RELAXED);
+    }
+  }
 
   /* 1. Optional batched 64-bit hardware semaphore acquires before pushbufs. */
   if (wait_count > 0 && wait_sem_vas && wait_sem_vals) {
@@ -2006,10 +2067,19 @@ int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
     }
   }
 
-  /* 3. Optional 64-bit WFI semaphore release + SYS_MEMBAR + non-stall MSI. */
-  if (sig_sem_va != 0 || trigger_msi) {
+  /* 3. Post-submit GPGet release (WFI=DIS) + optional WFI sem + SYS_MEMBAR + MSI. */
+  {
     uint32_t w[NVC36F_SIG_MSI_MAX_WORDS];
     uint32_t nw = 0;
+    uint32_t post_gp_get = (ch->gpfifo_put + 1U) & (NV_CHAN_GPFIFO_NUM - 1U);
+    if (cs->gpget_sem_gpu_va != 0ULL) {
+      w[nw++] = push_hdr_inc(NV_SUBCH_HOST, NVC36F_SEM_ADDR_LO, NVC36F_SEM_INC_COUNT);
+      w[nw++] = (uint32_t)(cs->gpget_sem_gpu_va & NV_U32_MASK);
+      w[nw++] = (uint32_t)(cs->gpget_sem_gpu_va >> NV_HI32_SHIFT);
+      w[nw++] = post_gp_get;
+      w[nw++] = 0U;
+      w[nw++] = NVC36F_SEM_OP_RELEASE; /* 32-bit, WFI=DIS (nvif_chanc36f_sem_release) */
+    }
     if (sig_sem_va != 0) {
       w[nw++] = push_hdr_inc(NV_SUBCH_HOST, NVC36F_SEM_ADDR_LO, NVC36F_SEM_INC_COUNT);
       w[nw++] = (uint32_t)(sig_sem_va & NV_U32_MASK);
@@ -2035,8 +2105,10 @@ int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
       w[nw++] = push_hdr_inc(NV_SUBCH_HOST, NVC36F_NON_STALL_INTERRUPT, NVC36F_MSI_INC_COUNT);
       w[nw++] = 0;
     }
-    uint64_t pb = kpush_emit_words(cs, w, nw);
-    gpfifo_append(cs, pb, nw * NV_DWORD_BYTES);
+    if (nw > 0) {
+      uint64_t pb = kpush_emit_words(cs, w, nw);
+      gpfifo_append(cs, pb, nw * NV_DWORD_BYTES);
+    }
   }
 
   uint64_t seq = ++ch->next_seqno;
@@ -2323,6 +2395,10 @@ int nv_chan_selftest_ce(void) {
   print_int((int)(msi_after - msi_before));
   uart_puts(", latency_us=");
   print_int((int)lat_us);
+  uart_puts(", gpget=");
+  print_int((int)chan_read_gp_get((const struct chan_slot *)ch));
+  uart_puts("/");
+  print_int((int)ch->gpfifo_put);
   uart_puts(")\n");
 
   /* M4: Verify GR golden context + channel PROMOTE_CTX + 3D class + sem + MSI. */
@@ -2428,6 +2504,7 @@ void nv_chan_dump_active_debug(void) {
     uart_puts(" eng=0x"); uart_print_hex(ch->engine_type);
     uart_puts(" tok=0x"); uart_print_hex(ch->doorbell_token);
     uart_puts(" sw_put="); print_int((int)ch->gpfifo_put);
+    uart_puts(" sem_get="); print_int((int)chan_read_gp_get(cs));
     uart_puts(" gp_get=0x"); uart_print_hex(bget);
     uart_puts(" gp_put=0x"); uart_print_hex(bput);
     if (!cs->userd_sys_bo.contig_phys) {
