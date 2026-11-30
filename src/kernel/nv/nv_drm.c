@@ -141,6 +141,7 @@ static constexpr uint64_t NV_DRM_MAP_HANDLE_OFF_MASK   = 0xFFFFFFFFULL;
 static constexpr uint64_t NV_DRM_VRAM_2M_MIN_SIZE      = NV_PAGE_2M;     /* 2 MiB */
 static constexpr uint64_t NV_DRM_VRAM_2M_FORCE_SIZE    = 8ULL << 20;     /* 8 MiB */
 static constexpr uint64_t NV_DRM_GART_CONTIG_MAX_SIZE  = NV_PAGE_2M;     /* 2 MiB */
+static constexpr uint64_t NV_DRM_GART_L2_MIN_SIZE      = 512ULL << 10;   /* 512 KiB */
 
 /* 40-bit GPU virtual address boundary (1 TiB) and kernel-managed VA bounds. */
 static constexpr uint32_t NV_DRM_GPU_VA_BITS           = 40u;
@@ -274,6 +275,7 @@ struct nv_gem_bo {
   uint64_t bar1_cpu_phys;
   uint8_t  bar1_mapped;
   uint8_t  bar1_mapping;
+  uint8_t  l2_cached;
   struct nv_gart_bo gart;  /* domain GART */
   uint32_t flink_name;
 };
@@ -321,6 +323,7 @@ static volatile uint64_t g_stat_vmb_64k = 0;
 static volatile uint64_t g_stat_vmb_4k = 0;
 static volatile uint64_t g_stat_exec_bigp = 0;
 static volatile uint32_t g_stat_exec_maxp = 0;
+static volatile uint64_t g_stat_l2g_bytes = 0;
 static volatile uint32_t g_gart_contig_skip = 0;
 static volatile uint64_t g_ioctl_cnt[NV_DRM_STAT_CATS];
 static volatile uint64_t g_ioctl_ns[NV_DRM_STAT_CATS];
@@ -343,6 +346,8 @@ static void bo_put_unlocked(uint32_t bo_idx) {
   spinlock_release_irqrestore(&g_drm_lock, fl);
 
   if (drop) {
+    if (copy.l2_cached)
+      __atomic_sub_fetch(&g_stat_l2g_bytes, copy.size, __ATOMIC_RELAXED);
     if (copy.bar1_mapped) {
       /* Include sub-64 KiB VRAM offset so straddling < 64 KiB BOs free all chunks. */
       nv_bar1_free_unmap(copy.bar1_off,
@@ -952,11 +957,15 @@ static int signal_sync_array(struct process *p, struct nv_drm_client *c,
  */
 static int vm_bind_map_bo_chunked(struct nv_drm_client *c, uint64_t va,
                                   uint64_t boff, uint64_t rem,
-                                  const struct nv_gem_bo *bo, uint8_t kind) {
+                                  struct nv_gem_bo *bo, uint8_t kind) {
   int is_vram = bo->vram_phys != 0;
   int pa_known = is_vram || bo->gart.contig;
   uint64_t pa_base = is_vram ? bo->vram_phys
                              : (bo->gart.contig ? bo->gart.contig_phys : 0);
+  int use_l2_gart = !is_vram && nv_gart_l2_cached_enabled() &&
+                    (bo->size >= NV_DRM_GART_L2_MIN_SIZE);
+  int sys_tgt = use_l2_gart ? NV_MEM_TARGET_SYSMEM_CACHED
+                            : NV_MEM_TARGET_SYSMEM;
   while (rem) {
     uint64_t pa = pa_known ? pa_base + boff : va;
     uint64_t len;
@@ -979,15 +988,14 @@ static int vm_bind_map_bo_chunked(struct nv_drm_client *c, uint64_t va,
         if (to64 < len) len = to64;
       }
     }
-    int sys_tgt = nv_gart_l2_cached_enabled()
-                      ? NV_MEM_TARGET_SYSMEM_CACHED
-                      : NV_MEM_TARGET_SYSMEM;
     int rc = is_vram
                  ? nv_mmu_map_range(&c->vmm, va, len, pg, NV_MEM_TARGET_VRAM, pa,
                                     0, 0, kind, 0, 0)
                  : nv_mmu_map_range(&c->vmm, va, len, pg, sys_tgt, 0,
                                     &bo->gart, boff, kind, 0, 0);
     if (rc != 0) return rc;
+    if (use_l2_gart && !__atomic_exchange_n(&bo->l2_cached, 1u, __ATOMIC_RELAXED))
+      __atomic_add_fetch(&g_stat_l2g_bytes, bo->size, __ATOMIC_RELAXED);
     uint32_t spg = pa_known ? pg : (uint32_t)NV_PAGE_4K;
     if (spg == NV_PAGE_2M)
       __atomic_add_fetch(&g_stat_vmb_2m, 1ULL, __ATOMIC_RELAXED);
@@ -1169,7 +1177,10 @@ static void copy_exec_pushes(const struct nv_drm_nouveau_exec_push *batch,
       }
     }
     pvas[i] = batch[i].va;
-    plens[i] = batch[i].va_len;
+    plens[i] = (batch[i].va_len & ~NV_CHAN_PUSH_NO_PREFETCH) |
+               ((batch[i].flags & NV_DRM_NOUVEAU_EXEC_PUSH_NO_PREFETCH)
+                    ? NV_CHAN_PUSH_NO_PREFETCH
+                    : 0U);
   }
 }
 
@@ -1234,6 +1245,7 @@ static void drm_log_telemetry_window(void) {
   uart_puts("/"); print_int((int)(dgpw_ns / NV_DRM_NS_PER_US));
   uart_puts("us vram_mib="); print_int((int)(nv_vram_used_bytes() >> 20));
   uart_puts(" gart_mib="); print_int((int)(nv_gart_used_bytes() >> 20));
+  uart_puts(" l2g_mib="); print_int((int)(__atomic_load_n(&g_stat_l2g_bytes, __ATOMIC_RELAXED) >> 20));
   uart_puts(" l2g="); print_int(nv_gart_l2_cached_enabled());
   uart_puts("\n");
 }

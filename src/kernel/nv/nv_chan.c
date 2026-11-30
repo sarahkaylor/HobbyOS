@@ -151,6 +151,7 @@ static constexpr uint32_t NV_GP_ENTRY_VA_BITS                = 40U;
 static constexpr uint32_t NV_GP_ENTRY1_HI_VA_MASK            = 0xFFU;
 static constexpr uint32_t NV_GP_ENTRY1_LEN_SHIFT             = 10U;
 static constexpr uint32_t NV_GP_ENTRY1_LEN_MASK              = 0x1FFFFFU;
+static constexpr uint32_t NV_GP_ENTRY1_SYNC_WAIT             = (1U << 31);
 static constexpr uint64_t NV_GPFIFO_SPACE_TIMEOUT_US         = 100000ULL; /* 100 ms unlocked wait cap */
 static constexpr int      NV_GPFIFO_POLL_PAUSE_ITERS         = 32;
 static constexpr uint32_t NV_GP_HI_VA_WARN_LIMIT             = 16U;
@@ -1906,7 +1907,8 @@ static inline uint32_t chan_gpfifo_free(const struct nv_channel *ch,
   return (gp_get - ch->gpfifo_put - 1U) & (NV_CHAN_GPFIFO_NUM - 1U);
 }
 
-static void gpfifo_append(struct chan_slot *cs, uint64_t pb_va, uint32_t bytes) {
+static void gpfifo_append(struct chan_slot *cs, uint64_t pb_va, uint32_t bytes,
+                          int sync_wait) {
   struct nv_channel *ch = &cs->ch;
   if ((pb_va >> NV_GP_ENTRY_VA_BITS) != 0) {
     static uint32_t hi_va_warns = 0;
@@ -1919,10 +1921,11 @@ static void gpfifo_append(struct chan_slot *cs, uint64_t pb_va, uint32_t bytes) 
   }
   uint32_t idx = ch->gpfifo_put & (NV_CHAN_GPFIFO_NUM - 1U);
   volatile uint32_t *gp = (volatile uint32_t *)phys_to_virt(ch->gpfifo_phys);
-  /* GP_ENTRY0: VA[31:0]. GP_ENTRY1: VA[39:32] in [7:0], dword len in [30:10]. */
+  /* GP_ENTRY0: VA[31:0]. GP_ENTRY1: VA[39:32] in [7:0], dword len in [30:10], SYNC_WAIT in [31]. */
   uint32_t w0 = (uint32_t)(pb_va & NV_U32_MASK);
   uint32_t w1 = ((uint32_t)(pb_va >> NV_HI32_SHIFT) & NV_GP_ENTRY1_HI_VA_MASK) |
-                ((bytes >> NV_DWORD_SHIFT) << NV_GP_ENTRY1_LEN_SHIFT);
+                ((bytes >> NV_DWORD_SHIFT) << NV_GP_ENTRY1_LEN_SHIFT) |
+                (sync_wait ? NV_GP_ENTRY1_SYNC_WAIT : 0U);
   gp[idx * NV_GP_ENTRY_WORDS + 0U] = w0;
   gp[idx * NV_GP_ENTRY_WORDS + 1U] = w1;
   ch->gpfifo_put = (ch->gpfifo_put + 1U) & (NV_CHAN_GPFIFO_NUM - 1U);
@@ -2028,7 +2031,7 @@ int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
     need++;
   if (push_lens) {
     for (uint32_t i = 0; i < push_count; i++) {
-      if (push_lens[i] > 0U)
+      if ((push_lens[i] & ~NV_CHAN_PUSH_NO_PREFETCH) > 0U)
         need++;
     }
   }
@@ -2098,16 +2101,23 @@ int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
     }
     if (nw > 0) {
       uint64_t pb = kpush_emit_words(cs, w, nw);
-      gpfifo_append(cs, pb, nw * NV_DWORD_BYTES);
+      gpfifo_append(cs, pb, nw * NV_DWORD_BYTES, 0);
     }
   }
 
   /* 2. User command pushbuffers. */
+  int first_pb_synced = 0;
   for (uint32_t i = 0; i < push_count; i++) {
-    if (push_lens && push_lens[i] > 0) {
+    if (!push_lens) break;
+    uint32_t raw_len = push_lens[i];
+    uint32_t bytes = raw_len & ~NV_CHAN_PUSH_NO_PREFETCH;
+    if (bytes > 0U) {
+      int sync_wait = ((raw_len & NV_CHAN_PUSH_NO_PREFETCH) != 0U) ||
+                      (l2g && !first_pb_synced);
+      first_pb_synced = 1;
       ch->last_pb_va = push_vas[i];
-      ch->last_pb_bytes = push_lens[i];
-      gpfifo_append(cs, push_vas[i], push_lens[i]);
+      ch->last_pb_bytes = bytes;
+      gpfifo_append(cs, push_vas[i], bytes, sync_wait);
     }
   }
 
@@ -2167,7 +2177,7 @@ int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
     }
     if (nw > 0) {
       uint64_t pb = kpush_emit_words(cs, w, nw);
-      gpfifo_append(cs, pb, nw * NV_DWORD_BYTES);
+      gpfifo_append(cs, pb, nw * NV_DWORD_BYTES, 0);
     }
   }
 

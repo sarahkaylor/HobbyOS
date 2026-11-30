@@ -280,6 +280,8 @@ void nv_chan_dump_active_debug(void);
 int  nv_gart_l2_cached_enabled(void);
 void nv_gart_l2_cached_set(int enable);
 
+static constexpr uint32_t NV_CHAN_PUSH_NO_PREFETCH = (1U << 31);
+
 /* ---- Hardware Semaphores & Syncobj (nv_sync.c) --------------------------- */
 static constexpr uint32_t NV_SYNC_SEM_SLOTS  = 4096U;
 /*
