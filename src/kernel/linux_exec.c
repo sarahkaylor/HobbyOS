@@ -500,9 +500,16 @@ static int lx_stack_block(struct process *p, const struct lx_args *a,
   net_get_random_bytes(rnd, 16);
   if (lx_put(p, rnd_addr, rnd, 16) != 0) return -EFAULT;
 
+  uint64_t vdso_va = vm_map_vdso(p->as);
   uint64_t w[COMPAT_AUXV_WORDS];
   int k = compat_auxv_fill(w, li->phdr, li->phnum, li->interp_base,
                            li->exe_entry, platform_addr, rnd_addr, execfn_addr);
+  if (vdso_va && k >= 2 && k + 2 <= COMPAT_AUXV_WORDS) {
+    w[k - 2] = 33; /* AT_SYSINFO_EHDR */
+    w[k - 1] = vdso_va;
+    w[k++] = 0;
+    w[k++] = 0;
+  }
   uint64_t argc = a->argc;
   uint64_t arrays = (argc + 1) * 8 + (a->envc + 1) * 8;
   uint64_t auxv_top = (rnd_addr - (uint64_t)k * 8) & ~(uint64_t)0xF;

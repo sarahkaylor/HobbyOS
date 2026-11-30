@@ -8,6 +8,7 @@
 #include "display_mode.h"
 #include "setjmp.h"
 #include "timer.h"
+#include "gic.h"
 #include "lock.h"
 #include "arch/cpu.h"
 #include "arch/mmu.h"
@@ -3055,6 +3056,34 @@ void sync_lower_handler_c(struct trap_frame *tf) {
         }
       }
     }
+  } else if (syscall_num == 24) {
+    /* Fast-path Linux sched_yield(24): voluntary no-op without dispatch/FAT hooks. */
+    struct process *sc_fast = current_process();
+    if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI)) {
+      tf->regs[0] = 0;
+      core_in_syscall_pc[get_cpuid()].v = 0;
+      return;
+    }
+  } else if (syscall_num == 98) {
+    /* Fast-path Linux getrusage(98) via lockless vm_copy_fast (zero vm_lock,
+     * zero linux_compat_dispatch/FAT flush overhead; falls through on slow/unmapped
+     * buffers or invalid args). */
+    struct process *sc_fast = current_process();
+    if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI)) {
+      int who = (int)(int64_t)tf->regs[5];
+      uint64_t uru = tf->regs[4];
+      if (uru && (who == 0 || who == -1 || who == 1)) {
+        extern int vm_copy_fast(struct process *p, uint64_t va, void *buf,
+                                int len, int write);
+        struct ho_rusage ru;
+        process_rusage(sc_fast, who, &ru);
+        if (vm_copy_fast(sc_fast, uru, &ru, (int)sizeof(ru), 1) == 0) {
+          tf->regs[0] = 0;
+          core_in_syscall_pc[get_cpuid()].v = 0;
+          return;
+        }
+      }
+    }
   }
   {
     struct process *sc = current_process();
@@ -3784,6 +3813,14 @@ static void watchdog_tick(uint32_t cpu, struct trap_frame *tf) {
   if (cpu_heartbeat_ms[cpu] != now)
     cpu_heartbeat_ms[cpu] = now;
 
+  /* Fast-path high-rate syscalls (vector 0x80): avoid copying the 296-byte
+   * trap_frame on every single syscall when we already stamped this CPU in
+   * the current millisecond and no stall report is due. */
+  if (tf->vector == 0x80 && wd_pc[cpu].seen_ms == now && now < wd_next_report_ms) {
+    wd_pc[cpu].ticks++;
+    return;
+  }
+
   wd_pc[cpu].seen_ms = now;
   wd_pc[cpu].seen_rip = tf->elr;
   /* GB-057: RFLAGS at the last tick.  A core that stops taking timer interrupts
@@ -4020,15 +4057,7 @@ static void watchdog_tick(uint32_t cpu, struct trap_frame *tf) {
   }
 }
 
-/**
- * Sends End of Interrupt (EOI) to this core's LAPIC.
- * Required for LAPIC-delivered vectors (reschedule IPI 0x81, LVT timer):
- * without it the APIC keeps the in-service bit set and silently blocks
- * every further interrupt of that priority class.
- */
-void lapic_send_eoi(void) {
-  *(volatile uint32_t *)phys_to_virt(0xFEE000B0) = 0;
-}
+/* lapic_send_eoi() is implemented in arch/x64/gic.c (x2APIC MSR 0x80B / xAPIC MMIO). */
 
 /* GB-068 (2026-10-19): a fault record must be ONE write.
    `uart_puts` takes uart_lock for the whole string, so assembling the line in
@@ -5260,8 +5289,7 @@ static void general_interrupt_inner(struct trap_frame *tf) {
       }
 
       // Broadcast rescheduling IPI (vector 0x81) to all other cores.
-      // Bit 14 stays clear: it is defined for level-triggered delivery only.
-      *(volatile uint32_t*)phys_to_virt(0xFEE00300) = 0x000C0081;
+      lapic_send_ipi_all_excl_self(0x81u);
 #ifdef PANIC_IPI_TEST
       /* GB-207: fire the two-CPU panic injection once the wave is running
          (a secondary sits in an IF=0 wait before there is a process). */

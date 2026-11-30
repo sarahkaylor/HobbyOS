@@ -4,6 +4,105 @@
 #include "kmem.h"
 
 static volatile uint32_t current_vector[MAX_CPUS];
+static volatile int x2apic_enabled = 0;
+static int x2apic_logged = 0;
+
+#define IA32_APIC_BASE_MSR 0x1Bu
+#define IA32_APIC_BASE_EN  (1ULL << 11)
+#define IA32_APIC_BASE_EXT (1ULL << 10)
+#define X2APIC_MSR_BASE    0x800u
+#define X2APIC_MSR_ID      0x802u
+#define X2APIC_MSR_EOI     0x80Bu
+#define X2APIC_MSR_ICR     0x830u
+#define LAPIC_MMIO_BASE    0xFEE00000ULL
+
+static inline uint64_t apic_rdmsr(uint32_t msr) {
+  uint32_t lo, hi;
+  __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+  return ((uint64_t)hi << 32) | lo;
+}
+
+static inline void apic_wrmsr(uint32_t msr, uint64_t val) {
+  __asm__ volatile("wrmsr" : : "a"((uint32_t)val), "d"((uint32_t)(val >> 32)),
+                   "c"(msr) : "memory");
+}
+
+static int cpu_has_x2apic(void) {
+  uint32_t a = 1, b = 0, c = 0, d = 0;
+  __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+  return (c & (1u << 21)) != 0;
+}
+
+int lapic_is_x2apic(void) {
+  return x2apic_enabled;
+}
+
+uint32_t lapic_read(uint32_t reg_off) {
+  if (__builtin_expect(x2apic_enabled, 1)) {
+    return (uint32_t)apic_rdmsr(X2APIC_MSR_BASE + (reg_off >> 4));
+  }
+  return *(volatile uint32_t *)phys_to_virt(LAPIC_MMIO_BASE + reg_off);
+}
+
+void lapic_write(uint32_t reg_off, uint32_t val) {
+  if (__builtin_expect(x2apic_enabled, 1)) {
+    apic_wrmsr(X2APIC_MSR_BASE + (reg_off >> 4), (uint64_t)val);
+    return;
+  }
+  *(volatile uint32_t *)phys_to_virt(LAPIC_MMIO_BASE + reg_off) = val;
+}
+
+uint32_t lapic_get_id(void) {
+  if (__builtin_expect(x2apic_enabled, 1)) {
+    return (uint32_t)apic_rdmsr(X2APIC_MSR_ID);
+  }
+  return (*(volatile uint32_t *)phys_to_virt(LAPIC_MMIO_BASE + 0x20u)) >> 24;
+}
+
+void lapic_send_eoi(void) {
+  if (__builtin_expect(x2apic_enabled, 1)) {
+    apic_wrmsr(X2APIC_MSR_EOI, 0ULL);
+    return;
+  }
+  *(volatile uint32_t *)phys_to_virt(LAPIC_MMIO_BASE + 0xB0u) = 0;
+}
+
+void lapic_send_ipi(uint32_t dest_apic_id, uint32_t icr_lo) {
+  if (__builtin_expect(x2apic_enabled, 1)) {
+    /* Intel SDM Vol 3A §10.12.9: WRMSR to IA32_X2APIC_ICR is not serializing
+     * with respect to prior memory stores; fence before sending the IPI, and
+     * clear reserved bits 12/13 that legacy xAPIC callers may have set. */
+    uint32_t clean_lo = icr_lo & ~((1u << 12) | (1u << 13));
+    __asm__ volatile("mfence; lfence" ::: "memory");
+    apic_wrmsr(X2APIC_MSR_ICR, ((uint64_t)dest_apic_id << 32) | (uint64_t)clean_lo);
+    return;
+  }
+  volatile uint32_t *mm_hi = (volatile uint32_t *)phys_to_virt(LAPIC_MMIO_BASE + 0x310u);
+  volatile uint32_t *mm_lo = (volatile uint32_t *)phys_to_virt(LAPIC_MMIO_BASE + 0x300u);
+  uint64_t rf;
+  __asm__ volatile("pushfq; popq %0; cli" : "=r"(rf) : : "memory");
+  for (int i = 0; i < 100000; i++) {
+    if ((*mm_lo & (1u << 12)) == 0) break;
+    __asm__ volatile("pause" ::: "memory");
+  }
+  *mm_hi = dest_apic_id << 24;
+  *mm_lo = icr_lo;
+  for (int i = 0; i < 200000; i++) {
+    if ((*mm_lo & (1u << 12)) == 0) break;
+    __asm__ volatile("pause" ::: "memory");
+  }
+  if (rf & 0x200u) __asm__ volatile("sti" ::: "memory");
+}
+
+void lapic_send_ipi_all_excl_self(uint32_t vector) {
+  uint32_t icr_lo = 0x000C0000u | (vector & 0xFFu);
+  if (__builtin_expect(x2apic_enabled, 1)) {
+    __asm__ volatile("mfence; lfence" ::: "memory");
+    apic_wrmsr(X2APIC_MSR_ICR, (uint64_t)icr_lo);
+    return;
+  }
+  *(volatile uint32_t *)phys_to_virt(LAPIC_MMIO_BASE + 0x300u) = icr_lo;
+}
 
 static inline void outb(uint16_t port, uint8_t val) {
   __asm__ volatile("outb %0, %1" : : "a"(val), "Nd"(port));
@@ -48,10 +147,28 @@ void pic_init(void) {
  * them as pending in IRR forever without ever injecting them.
  */
 void gic_init_cpu(void) {
-  volatile uint32_t *svr = (volatile uint32_t *)phys_to_virt(0xFEE000F0);
+  if (cpu_has_x2apic()) {
+    uint64_t base = apic_rdmsr(IA32_APIC_BASE_MSR);
+    if (!(base & IA32_APIC_BASE_EN)) {
+      base |= IA32_APIC_BASE_EN;
+      apic_wrmsr(IA32_APIC_BASE_MSR, base);
+    }
+    if (!(base & IA32_APIC_BASE_EXT)) {
+      base |= IA32_APIC_BASE_EXT;
+      apic_wrmsr(IA32_APIC_BASE_MSR, base);
+    }
+    x2apic_enabled = 1;
+  }
+  if (!x2apic_logged) {
+    x2apic_logged = 1;
+    extern void uart_puts(const char *s);
+    uart_puts(x2apic_enabled ? "[APIC] x2APIC enabled (CPUID.01H:ECX[21]=1)\n"
+                             : "[APIC] xAPIC MMIO mode (no x2APIC CPUID)\n");
+  }
   // Keep the spurious-interrupt vector at 0xFF and set the APIC software
   // enable bit so IPI and LVT-timer delivery actually reaches this core.
-  *svr = (*svr & ~0xFFu) | 0xFFu | 0x100u;
+  uint32_t svr = lapic_read(0xF0u);
+  lapic_write(0xF0u, (svr & ~0xFFu) | 0xFFu | 0x100u);
 }
 
 /**

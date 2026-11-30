@@ -2084,20 +2084,10 @@ static inline void blk_irq_restore(uint64_t fl) {
   else __asm__ volatile("cli" ::: "memory");
 }
 
-/* Directed 0x81 to one CPU (same ICR protocol as process.c resched_cpu);
-   interrupts off around the two ICR writes so an interrupt handler on this
-   CPU cannot interleave its own IPI between them. */
+/* Directed 0x81 to one CPU via x2APIC MSR or xAPIC MMIO (gic.c). */
 static void blk_wake_cpu(uint32_t c) {
-  uint64_t fl = blk_irq_save_off();
-  volatile uint32_t *icr_hi = (volatile uint32_t *)phys_to_virt(0xFEE00310);
-  volatile uint32_t *icr_lo = (volatile uint32_t *)phys_to_virt(0xFEE00300);
-  for (int i = 0; i < 200000 && (*icr_lo & (1u << 12)); i++)
-    __asm__ volatile("pause" ::: "memory");
-  *icr_hi = c << 24;
-  *icr_lo = 0x00002081u; /* fixed, vector 0x81, assert, edge */
-  for (int i = 0; i < 200000 && (*icr_lo & (1u << 12)); i++)
-    __asm__ volatile("pause" ::: "memory");
-  blk_irq_restore(fl);
+  extern void lapic_send_ipi(uint32_t dest_apic_id, uint32_t icr_lo);
+  lapic_send_ipi(c, 0x00000081u);
 }
 
 void blk_token_wait_row(void);

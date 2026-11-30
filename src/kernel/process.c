@@ -17,8 +17,9 @@
 #include "kmem.h"
 #include <stdint.h>
 
-/* --- debugcon (0xE9) parking diagnostic: IRQ-safe port writes only --- */
-#ifdef __x86_64__
+/* --- debugcon (0xE9) parking diagnostic: opt-in only (unconditional 0xE9
+   writes caused ~6,000 QEMU BQL io_exits/s on kernel-thread resumes). --- */
+#if defined(__x86_64__) && defined(DEBUGCON_PARK)
 static void poke8(uint16_t port, uint8_t val) {
   __asm__ volatile("outb %0, %1" : : "a"(val), "Nd"(port) : "memory");
 }
@@ -32,6 +33,8 @@ static void dbgxh(uint64_t v, int nibs) {
 static void dbgpark(uint64_t sp) {
   dbgxc('P'); dbgxc('0'); dbgxc('x'); dbgxh(sp, 16); dbgxc('\n');
 }
+#elif defined(__x86_64__)
+static inline void dbgpark(uint64_t sp) { (void)sp; }
 #endif
 
 extern void uart_puts(const char *s);
@@ -2128,6 +2131,19 @@ static uint64_t sleep_next_us, sleep_full_us;
 uint64_t sched_ready_hint[PROC_HINT_WORDS];
 static uint64_t sched_hint_full_us;
 static uint64_t sched_hint_repairs;
+/* Per-CPU adaptive idle-poll state (KVM haltpoll): when polling == 1, an idle
+ * CPU is actively watching sched_ready_hint[] with IF=1 and picks up newly
+ * READY threads in <1 us without needing an IPI or waking from HLT. */
+static struct {
+  volatile uint32_t polling;
+} __attribute__((aligned(64))) sched_idle_poll[MAX_CPUS];
+
+int sched_has_ready_hint(void) {
+  for (int w = 0; w < PROC_HINT_WORDS; w++)
+    if (__atomic_load_n(&sched_ready_hint[w], __ATOMIC_RELAXED))
+      return 1;
+  return 0;
+}
 static inline int hint_test(const uint64_t *h, int idx) {
   return (int)((h[idx >> 6] >> (idx & 63)) & 1);
 }
@@ -2408,6 +2424,13 @@ int sched_kick_idle_cpus(int n) {
   for (uint32_t c = 0; c < (uint32_t)ncpu && kicked < n; c++) {
     if (c == self) continue;
     if (current_pid_of_cpu(c) < 0) {
+      /* Dekker partner to start_scheduler() haltpoll: proc_mark_ready()
+       * already published sched_ready_hint with SEQ_CST, so a CPU with
+       * polling == 1 will observe it without needing an IPI. */
+      if (__atomic_load_n(&sched_idle_poll[c].polling, __ATOMIC_SEQ_CST)) {
+        kicked++;
+        continue;
+      }
       if (!__atomic_exchange_n(&sched_tpc[c].kick_pending, 1, __ATOMIC_SEQ_CST))
         resched_cpu(c);
       kicked++; /* pending or sent: that CPU will pick */
@@ -2523,6 +2546,9 @@ void schedule(struct trap_frame *tf, int is_yield) {
     return;
   /* C1-k6: a reschedule IPI sent to this CPU is being served now. */
   __atomic_store_n(&sched_tpc[cpu].kick_pending, 0, __ATOMIC_SEQ_CST);
+  /* Clear idle-poll flag before leaving idle (an IRQ may enter schedule()
+   * directly out of the haltpoll spin loop). */
+  __atomic_store_n(&sched_idle_poll[cpu].polling, 0u, __ATOMIC_SEQ_CST);
 
   /* Run the WHOLE switch with interrupts disabled.  The -2/blocking-syscall
      and yield paths enter via `syscall` (IF stays SET), so a timer
@@ -3812,21 +3838,8 @@ static void resched_cpu(uint32_t c) {
     __asm__ volatile("int $0x81" ::: "memory");
     return;
   }
-  volatile uint32_t *icr_hi = (volatile uint32_t *)phys_to_virt(0xFEE00310);
-  volatile uint32_t *icr_lo = (volatile uint32_t *)phys_to_virt(0xFEE00300);
-  /* C1-k6 round 2: interrupts off around the ICR pair, so a send from an
-     interrupt on this CPU (the one-shot's kick) cannot land between the
-     ICR_HIGH and ICR_LOW writes and redirect this IPI. */
-  uint64_t rf;
-  __asm__ volatile("pushfq; popq %0; cli" : "=r"(rf)::"memory");
-  *icr_hi = (uint32_t)(c << 24);
-  *icr_lo = 0x00002081u; /* fixed delivery, vector 0x81, level assert, edge */
-  for (int i = 0; i < 200000; i++) {
-    if ((*icr_lo & (1u << 12)) == 0)
-      break;
-    __asm__ volatile("pause" ::: "memory");
-  }
-  if (rf & 0x200) __asm__ volatile("sti" ::: "memory");
+  extern void lapic_send_ipi(uint32_t dest_apic_id, uint32_t icr_lo);
+  lapic_send_ipi(c, 0x00000081u);
 #endif
 }
 
@@ -3858,6 +3871,8 @@ void sched_wake_idle_cpu(void) {
   for (uint32_t k = 1; k < MAX_CPUS; k++) {
     uint32_t c = (self + k) % MAX_CPUS;
     if (current_pid_of_cpu(c) < 0) {
+      if (__atomic_load_n(&sched_idle_poll[c].polling, __ATOMIC_SEQ_CST))
+        return; /* actively polling sched_ready_hint (Dekker-ordered) */
       if (__atomic_exchange_n(&sched_tpc[c].kick_pending, 1, __ATOMIC_SEQ_CST))
         return; /* that idle CPU is already on its way into schedule() */
       resched_cpu(c);
@@ -6250,6 +6265,31 @@ void process_wakeup(int pid) {
     sched_wake_sync(pid); /* C1-k6 round 2 */
 }
 
+/* Batched wakeup for multi-waiter primitives (e.g., ntsync): flips every
+ * BLOCKED pid in `m` to READY under one proc_lock hold and immediately wakes
+ * idle CPUs (no 30 us sync-wake one-shot delay for cross-core worker bursts). */
+void process_wakeup_mask(const struct pid_mask *m) {
+  if (!m)
+    return;
+  uint64_t flags = spinlock_acquire_irqsave(&proc_lock);
+  int woke = 0;
+  for (int wi = 0; wi < PID_MASK_WORDS; wi++) {
+    uint64_t x = m->w[wi];
+    while (x) {
+      int pid = (wi << 6) + __builtin_ctzll(x);
+      x &= x - 1;
+      if (pid > 0 && pid < MAX_PROCESSES &&
+          proc_table[pid].state == PROC_STATE_BLOCKED) {
+        proc_mark_ready(&proc_table[pid]);
+        woke++;
+      }
+    }
+  }
+  spinlock_release_irqrestore(&proc_lock, flags);
+  if (woke > 0)
+    (void)sched_kick_idle_cpus(woke);
+}
+
 /* C1-k4: poll/select/epoll_wait wakeups (see process.h).  Pollers used to
  * re-scan in 10 ms slices with nothing waking them, so every request a
  * single-threaded event loop (wineserver) served from an idle wait paid up
@@ -6712,6 +6752,7 @@ void start_scheduler(void) {
       static uint32_t fast_idle_pass[MAX_CPUS];
       uint32_t fc = get_cpuid();
       if (fc < MAX_CPUS) { /* C1-k6 round 2: no trap is open in the idle loop */
+        __atomic_store_n(&sched_idle_poll[fc].polling, 0u, __ATOMIC_SEQ_CST);
         sched_tpc[fc].trap_depth = 0;
         sched_tpc[fc].trap_sys = 0;
         if (sched_tpc[fc].defer_slot) sched_sync_flush_ex(1);
@@ -6728,8 +6769,46 @@ void start_scheduler(void) {
         work = 1; /* the full pick scan is due */
       if (!work && fc < MAX_CPUS && cpu_current_pids[fc] < 0 &&
           (++fast_idle_pass[fc] & 63) != 0) {
-        cpu_heartbeat_ms[fc] = timer_get_ms();
+        uint64_t now_ms = timer_get_ms();
+        cpu_heartbeat_ms[fc] = now_ms;
         sched_idle_rounds++; /* the reaper's clock counts these passes too */
+#ifdef __x86_64__
+        /* Adaptive KVM haltpoll: when the machine was active within the last
+         * 5 ms, briefly poll sched_ready_hint[] with IF=1 for up to 50 us
+         * before executing HLT, eliminating halt_exits + IPI round-trips on
+         * microsecond worker bounces while staying 0% CPU when genuinely idle. */
+        uint64_t last_pk = __atomic_load_n(&sched_last_pick_ms, __ATOMIC_RELAXED);
+        if (scheduler_started && now_ms - last_pk <= 5ULL) {
+          __atomic_store_n(&sched_idle_poll[fc].polling, 1u, __ATOMIC_SEQ_CST);
+          interrupts_enable();
+          uint64_t poll_end = nu + 50ULL;
+          int found_work = 0;
+          while (timer_get_us() < poll_end) {
+            for (int w = 0; w < PROC_HINT_WORDS; w++) {
+              if (__atomic_load_n(&sched_ready_hint[w], __ATOMIC_ACQUIRE)) {
+                found_work = 1;
+                break;
+              }
+            }
+            if (found_work) break;
+            __asm__ volatile("pause" ::: "memory");
+          }
+          interrupts_disable();
+          __atomic_store_n(&sched_idle_poll[fc].polling, 0u, __ATOMIC_SEQ_CST);
+          /* Dekker re-check with IF=0 after clearing polling=0 so a waker that
+           * skipped sending an IPI cannot slip into the gap before safe_wfi(). */
+          if (!found_work) {
+            for (int w = 0; w < PROC_HINT_WORDS; w++) {
+              if (__atomic_load_n(&sched_ready_hint[w], __ATOMIC_SEQ_CST)) {
+                found_work = 1;
+                break;
+              }
+            }
+          }
+          if (found_work)
+            continue;
+        }
+#endif
         safe_wfi();
         continue;
       }

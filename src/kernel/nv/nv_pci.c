@@ -5,6 +5,7 @@
 #include "kmem.h"
 #include "frame.h"
 #include "lock.h"
+#include "gic.h"
 
 /* Negative errno values returned by probe/allocation helpers. */
 static constexpr int NV_ERR_IO    = -5;
@@ -105,9 +106,7 @@ static constexpr uint32_t PCI_EXP_LNKCTL_LNKSTA_OFF = 0x10U;
 static constexpr uint8_t  PCI_EXP_LNKSTA_OFF        = 0x12U;
 static constexpr uint32_t PCI_EXP_LNKSTA_SHIFT      = 16U;
 
-/* x86_64 Local APIC MMIO registers used to target MSI delivery at the BSP. */
-static constexpr uint64_t X64_LAPIC_ID_REG_PHYS   = 0xFEE00020ULL;
-static constexpr uint32_t X64_LAPIC_ID_SHIFT      = 24U;
+/* x86_64 Local APIC MSI message address encoding targeting the BSP. */
 static constexpr uint32_t X64_MSI_ADDR_BASE       = 0xFEE00000U;
 static constexpr uint32_t X64_MSI_ADDR_DEST_SHIFT = 12U;
 
@@ -540,8 +539,8 @@ static int setup_pci_msi(uint8_t bus, uint8_t slot, uint8_t func) {
   }
   g_msi_cap_off = msi_cap;
 
-  uint32_t bsp_lapic_id =
-      (*(volatile uint32_t *)phys_to_virt(X64_LAPIC_ID_REG_PHYS)) >> X64_LAPIC_ID_SHIFT;
+  /* Query BSP APIC ID via lapic_get_id() so both x2APIC MSR and xAPIC MMIO work. */
+  uint32_t bsp_lapic_id = lapic_get_id();
   uint16_t ctl = nv_pci_rd16(bus, slot, func, (uint8_t)(msi_cap + PCI_MSI_CTL_OFF));
   int is64 = (ctl & PCI_MSI_CTL_64BIT) != 0;
 

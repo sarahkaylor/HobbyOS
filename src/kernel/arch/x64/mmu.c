@@ -9,6 +9,7 @@
 #include "vm_pfstat.h" /* H7-fault */
 #include "console.h"   /* x64_in_console (H6-09) */
 #include "kline.h"     /* H8-root: [ROOTFREE] / [FREERACE] records */
+#include "gic.h"       /* lapic_send_ipi (x2APIC / xAPIC) */
 
 extern uint32_t get_cpuid(void);
 extern void uart_puts(const char *s);
@@ -1366,10 +1367,7 @@ static volatile uint32_t x64_tlb_lock;
 static volatile uint64_t x64_tlb_timeouts;
 
 static void x64_send_ipi(uint32_t cpu, uint32_t vector) {
-  volatile uint32_t *icr_hi = (volatile uint32_t *)phys_to_virt(0xFEE00000 + 0x310);
-  volatile uint32_t *icr_lo = (volatile uint32_t *)phys_to_virt(0xFEE00000 + 0x300);
-  *icr_hi = cpu << 24; /* APIC id == CPU index (smp.c convention) */
-  *icr_lo = vector;    /* fixed delivery, physical destination, edge */
+  lapic_send_ipi(cpu, vector & 0xFFu);
 }
 
 static inline uint64_t x64_rdtsc(void) {
@@ -1378,9 +1376,11 @@ static inline uint64_t x64_rdtsc(void) {
   return ((uint64_t)hi << 32) | lo;
 }
 
-/* Wait (bounded) for the ICR delivery-status bit: a write while it is set
-   is lost (GB-207 measured the first injection never reaching cpu1). */
+/* Wait (bounded) for the ICR delivery-status bit (no-op in x2APIC mode;
+   xAPIC waits inside lapic_send_ipi as well). */
 static void x64_icr_wait_idle(void) {
+  if (lapic_is_x2apic())
+    return;
   volatile uint32_t *icr_lo = (volatile uint32_t *)phys_to_virt(0xFEE00000 + 0x300);
   for (int spin = 0; spin < 100000; spin++) {
     if ((*icr_lo & (1u << 12)) == 0)

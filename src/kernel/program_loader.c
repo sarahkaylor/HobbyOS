@@ -864,9 +864,10 @@ static int compat_stack_block(struct process *child, int pid, uint64_t start,
    * (argv and DISPLAY arrived); with argc=1 the guest read argv[0] == NULL and
    * an empty environment, and Doom then asked libXau for $HOME and died.
    * Computing argv_base first makes the layout independent of the counts. */
-  uint64_t w[44];                  /* 20 pairs + AT_NULL; see below */
+  uint64_t w[COMPAT_AUXV_WORDS];   /* 20+ pairs + AT_SYSINFO_EHDR + AT_NULL */
   uint64_t rnd_addr = (sp - 16) & ~(uint64_t)0xF;
   uint64_t arrays = (uint64_t)(argc + 1) * 8 + (uint64_t)(envc + 1) * 8;
+  uint64_t vdso_va = vm_map_vdso(child->as);
 
   /* The auxv set is the frozen compat contract (docs/rw-ldso-design.md §3,
    * plan F1).  Every entry is required by real glibc ld.so 2.31:
@@ -893,6 +894,12 @@ static int compat_stack_block(struct process *child, int pid, uint64_t start,
    *                              it. */
   int k = compat_auxv_fill(w, phdr, phnum, interp_base, entry, platform_addr,
                             rnd_addr, execfn_addr);
+  if (vdso_va && k >= 2 && k + 2 <= COMPAT_AUXV_WORDS) {
+    w[k - 2] = 33; /* AT_SYSINFO_EHDR */
+    w[k - 1] = vdso_va;
+    w[k++] = 0;
+    w[k++] = 0;
+  }
 
   /* argv[0] must sit 8 mod 16 (so %rsp = &argc is 16-aligned).  The auxv is
    * derived from envp's end below, so no alignment hole can separate it from

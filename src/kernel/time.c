@@ -104,6 +104,10 @@ uint64_t hb_clock_realtime_ms(void) {
       uint64_t uptime_ms = timer_get_ms();
       hb_rt_base_ms = (epoch_ms > uptime_ms) ? (epoch_ms - uptime_ms) : 0;
       hb_rt_base_ready = 1;
+#ifdef __x86_64__
+      extern void x64_vdso_update_rt(uint64_t rt_base_ms);
+      x64_vdso_update_rt(hb_rt_base_ms);
+#endif
     }
     spinlock_release_irqrestore(&hb_rt_base_lock, flags);
   }

@@ -88,7 +88,7 @@ int elf_loader_read_interp(const char *interp, uint8_t **buf, uint64_t *len,
 /* cp/exec: the compat startup auxv (program_loader.c), the one writer of the
  * frozen auxv contract; spawn and execve(2) both use it.  `w` holds at least
  * COMPAT_AUXV_WORDS words; returns the number written (AT_NULL included). */
-#define COMPAT_AUXV_WORDS 44
+#define COMPAT_AUXV_WORDS 48
 int compat_auxv_fill(uint64_t *w, uint64_t phdr, uint32_t phnum,
                      uint64_t interp_base, uint64_t entry,
                      uint64_t platform_addr, uint64_t rnd_addr,

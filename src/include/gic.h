@@ -27,4 +27,16 @@ uint32_t gic_acknowledge_interrupt(void);
  */
 void gic_end_interrupt(uint32_t intid);
 
+#ifdef __x86_64__
+/* x86_64 Local APIC helpers (transparently use x2APIC MSRs when enabled,
+ * falling back to legacy xAPIC MMIO when CPUID.01H:ECX[21] is absent). */
+int lapic_is_x2apic(void);
+uint32_t lapic_read(uint32_t reg_off);
+void lapic_write(uint32_t reg_off, uint32_t val);
+uint32_t lapic_get_id(void);
+void lapic_send_eoi(void);
+void lapic_send_ipi(uint32_t dest_apic_id, uint32_t icr_lo);
+void lapic_send_ipi_all_excl_self(uint32_t vector);
+#endif
+
 #endif // GIC_H

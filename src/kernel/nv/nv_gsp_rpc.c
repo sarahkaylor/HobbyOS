@@ -26,6 +26,7 @@
 #include "frame.h"
 #include "kmem.h"
 #include "lock.h"
+#include "gic.h"
 #include "timer.h"
 #include "process.h"
 
@@ -122,16 +123,9 @@ static constexpr uint32_t NV_FLCN_RISCV_CPUCTL               = 0x1388U;
 static constexpr uint32_t GSP_CMDQ_DOORBELL_VAL              = 0x00000000U;
 
 /* ---- Local APIC IPI constants for waking cross-CPU RPC waiters ----------- */
-static constexpr uint32_t LAPIC_MAX_CPUS             = 64U;
-static constexpr uint64_t LAPIC_ICR_LO_PHYS          = 0xFEE00300ULL;
-static constexpr uint64_t LAPIC_ICR_HI_PHYS          = 0xFEE00310ULL;
-static constexpr uint32_t LAPIC_ICR_DELIVERY_PENDING = (1U << 12);
-static constexpr uint32_t LAPIC_ICR_DEST_SHIFT       = 24U;
-static constexpr uint32_t LAPIC_IPI_WAKE_VECTOR      = 0x00000081U;
-static constexpr int      LAPIC_ICR_PRE_WAIT_ITERS   = 100000;
-static constexpr int      LAPIC_ICR_POST_WAIT_ITERS  = 10000;
-static constexpr uint64_t X86_RFLAGS_IF              = 0x200ULL;
-static constexpr int32_t  GSP_NO_WAITER_CPU          = -1;
+static constexpr uint32_t LAPIC_MAX_CPUS        = 64U;
+static constexpr uint32_t LAPIC_IPI_WAKE_VECTOR = 0x00000081U;
+static constexpr int32_t  GSP_NO_WAITER_CPU     = -1;
 
 /* ---- Polling, drain, and diagnostic bounds ------------------------------- */
 static constexpr int      GSP_FAST_POLL_ITERS       = 50;
@@ -322,26 +316,7 @@ void nv_gsp_irq_notify(void) {
   int32_t wcpu = g_gsp_waiter_cpu;
   if (wcpu >= 0 && (uint32_t)wcpu != get_cpuid() &&
       (uint32_t)wcpu < LAPIC_MAX_CPUS) {
-    volatile uint32_t *icr_hi =
-        (volatile uint32_t *)phys_to_virt(LAPIC_ICR_HI_PHYS);
-    volatile uint32_t *icr_lo =
-        (volatile uint32_t *)phys_to_virt(LAPIC_ICR_LO_PHYS);
-    uint64_t rf;
-    __asm__ volatile("pushfq; popq %0; cli" : "=r"(rf)::"memory");
-    for (int i = 0; i < LAPIC_ICR_PRE_WAIT_ITERS; i++) {
-      if ((*icr_lo & LAPIC_ICR_DELIVERY_PENDING) == 0)
-        break;
-      __asm__ volatile("pause" ::: "memory");
-    }
-    *icr_hi = ((uint32_t)wcpu << LAPIC_ICR_DEST_SHIFT);
-    *icr_lo = LAPIC_IPI_WAKE_VECTOR;
-    for (int i = 0; i < LAPIC_ICR_POST_WAIT_ITERS; i++) {
-      if ((*icr_lo & LAPIC_ICR_DELIVERY_PENDING) == 0)
-        break;
-      __asm__ volatile("pause" ::: "memory");
-    }
-    if (rf & X86_RFLAGS_IF)
-      __asm__ volatile("sti" ::: "memory");
+    lapic_send_ipi((uint32_t)wcpu, LAPIC_IPI_WAKE_VECTOR);
   }
 }
 

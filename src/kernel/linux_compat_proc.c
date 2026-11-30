@@ -1086,11 +1086,11 @@ static int l_proc_getrusage(struct process *p, struct trap_frame *tf) {
   if (who != L_RUSAGE_SELF && who != L_RUSAGE_CHILDREN && who != 1)
     return l_ret(tf, -EINVAL);
   if (!uru) return l_ret(tf, -EFAULT);
-  if (!l_user_ok(p, uru, sizeof(linux_rusage_t), 1)) return l_ret(tf, -EFAULT);
   struct ho_rusage ru;
   process_rusage(p, who, &ru);
   typedef char ru_size_assert[sizeof ru == 144 ? 1 : -1];
   (void)sizeof(ru_size_assert);
+  /* l_copy_to_user tries lockless vm_copy_fast first and validates on miss. */
   if (l_copy_to_user(p, uru, &ru, sizeof ru) != 0) return l_ret(tf, -EFAULT);
   return l_ret(tf, 0);
 }

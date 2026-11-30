@@ -15,6 +15,7 @@
 
 #include <stdint.h>
 
+#include "console.h" /* CONS_D_PUB gate for periodic [PUBS] summary rows */
 #include "errno.h"
 #include "fat16.h" /* L9 (pagein): positional lazy-IMAGE page fill */
 #include "file_obj.h"
@@ -1902,7 +1903,11 @@ void vm_pub_note(struct addr_space *as, uint64_t va, uint64_t off, uint16_t prot
     vm_pub_rows_printed++;
   }
 
+#ifdef KERNEL_MODE_TEST
   if ((vm_pub_total % 4096) == 0) {
+#else
+  if ((vm_pub_total % 4096) == 0 && (cons_diag_mask & CONS_D_PUB)) {
+#endif
     struct kline kl;
     kl_init(&kl);
     kl_s(&kl, "[PUBS] n=");
@@ -6593,4 +6598,32 @@ int64_t vm_map_fb(struct process *grp, uint64_t fb_phys) {
       return -ENOMEM;
   }
   return (int64_t)USER_FB_BASE_V2;
+}
+
+uint64_t vm_map_vdso(struct addr_space *as) {
+#ifdef __x86_64__
+  if (!as || as->layout != VM_LAYOUT_COMPAT)
+    return 0;
+  extern int x64_vdso_get_pages(uint64_t *vvar_pa, uint64_t *vdso_pa);
+  uint64_t vvar_pa = 0, vdso_pa = 0;
+  if (!x64_vdso_get_pages(&vvar_pa, &vdso_pa))
+    return 0;
+  if (vm_region_find(as, CP_VDSO_VA))
+    return CP_VDSO_VA; /* idempotent */
+  if (vm_region_insert(as, CP_VVAR_VA, FRAME_SIZE, VM_PROT_READ, VMK_FB,
+                       VM_MAP_SHARED, 0, 0) != 0)
+    return 0;
+  if (vm_region_insert(as, CP_VDSO_VA, FRAME_SIZE, VM_PROT_READ | VM_PROT_EXEC,
+                       VMK_FB, VM_MAP_SHARED, 0, 0) != 0)
+    return 0;
+  if (vm_map_page(as, CP_VVAR_VA, vvar_pa, VM_PROT_READ, VMK_FB) != 0)
+    return 0;
+  if (vm_map_page(as, CP_VDSO_VA, vdso_pa, VM_PROT_READ | VM_PROT_EXEC,
+                  VMK_FB) != 0)
+    return 0;
+  return CP_VDSO_VA;
+#else
+  (void)as;
+  return 0;
+#endif
 }

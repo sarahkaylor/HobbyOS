@@ -112,6 +112,7 @@ struct ns_obj {
 struct ns_q {
   uint32_t active;   /* a wait is in progress (queued) */
   uint32_t all;
+  uint32_t spinning; /* 1 while actively polling q->signaled under ns_lock discipline */
   int pid;           /* thread slot */
   uint32_t seq;      /* process_slot_seq(pid) when queued */
   uint32_t owner;
@@ -134,11 +135,18 @@ static int ns_sweep_pending; /* a waker skipped a dead thread's record */
 static uint32_t ns_pages, ns_live, ns_live_max;
 #define NS_MAX_PAGES 2048 /* 2048 x 51 objects = ~104k: well past 16384 files */
 
+/* Per-CPU cache-line-aligned call/park counters (avoids global LOCK XADD
+ * false sharing across 8 cores on every ntsync ioctl). */
+static struct {
+  uint64_t calls;
+  uint64_t call_us;
+  uint32_t parked;
+} __attribute__((aligned(64))) ns_cpu[MAX_CPUS];
+
 /* counters (racy increments are fine: diagnostics) */
 static struct {
-  uint64_t calls, call_us; /* ioctl executions that returned (not parks)
-                              and their summed time in the kernel */
-  uint64_t opens, creates[5], waits_any, waits_all, immediate, parks,
+  uint64_t calls, call_us; /* unused on hot path; summed from ns_cpu[] */
+  uint64_t opens, creates[5], waits_any, waits_all, immediate, spin_hits, parks,
       restarts, timeouts, eintr, ownerdead, alerts, wakes, dead_skips,
       stale_q, sets, releases, unlocks, kills, last_row_ms;
 } ns_st;
@@ -266,8 +274,12 @@ static void ns_consume(struct ns_obj *o, struct ns_q *q) {
 }
 
 static void ns_grant(struct ns_q *q, int32_t index, struct pid_mask *wake) {
-  q->signaled = index;
-  pid_mask_set(wake, q->pid);
+  __atomic_store_n(&q->signaled, index, __ATOMIC_RELEASE);
+  /* If the waiter is actively spinning on q->signaled (still in ns_wait and
+   * not yet PROC_STATE_BLOCKED), it picks up the grant directly without
+   * proc_lock / process_wakeup / IPI overhead. */
+  if (!q->spinning)
+    pid_mask_set(wake, q->pid);
   ns_st.wakes++;
 }
 
@@ -317,19 +329,17 @@ static void ns_obj_changed(struct ns_obj *o, struct pid_mask *wake) {
   ns_try_wake_any_obj(o, wake);
 }
 
-static void ns_wake_drain(struct pid_mask *m) {
-  for (int wi = 0; wi < PID_MASK_WORDS; wi++) {
-    uint64_t x = m->w[wi];
-    while (x) {
-      int pid = (wi << 6) + __builtin_ctzll(x);
-      x &= x - 1;
-      process_wakeup(pid);
-    }
-  }
+static void ns_wake_drain(const struct pid_mask *m) {
+  uint64_t any = 0;
+  for (int wi = 0; wi < PID_MASK_WORDS; wi++) any |= m->w[wi];
+  if (!any) return;
+  extern void process_wakeup_mask(const struct pid_mask *m);
+  process_wakeup_mask(m);
 }
 
 /* Unqueue q and drop its references.  ns_lock held. */
 static void ns_q_teardown_locked(struct ns_q *q) {
+  q->spinning = 0;
   if (!q->active) return;
   for (uint32_t i = 0; i < q->total; i++) {
     struct ns_entry *e = &q->ent[i];
@@ -380,14 +390,19 @@ int ntsync_thread_waiting(const struct process *t) {
 
 /* ---- diagnostics --------------------------------------------------------- */
 static void ns_row_stats(const char *why) {
+  uint64_t tot_calls = 0, tot_us = 0;
+  for (int c = 0; c < MAX_CPUS; c++) {
+    tot_calls += __atomic_load_n(&ns_cpu[c].calls, __ATOMIC_RELAXED);
+    tot_us += __atomic_load_n(&ns_cpu[c].call_us, __ATOMIC_RELAXED);
+  }
   struct kline kl;
   kl_init(&kl);
   kl_s(&kl, "[NTSYNC] ");
   kl_s(&kl, why);
   kl_s(&kl, " calls=");
-  kl_i(&kl, (long)ns_st.calls);
+  kl_i(&kl, (long)tot_calls);
   kl_s(&kl, " ns/call=");
-  kl_i(&kl, ns_st.calls ? (long)(ns_st.call_us * 1000 / ns_st.calls) : 0);
+  kl_i(&kl, tot_calls ? (long)(tot_us * 1000 / tot_calls) : 0);
   kl_s(&kl, " opens=");
   kl_i(&kl, (long)ns_st.opens);
   kl_s(&kl, " sem/mutex/event=");
@@ -406,6 +421,8 @@ static void ns_row_stats(const char *why) {
   kl_i(&kl, (long)ns_st.waits_all);
   kl_s(&kl, " imm=");
   kl_i(&kl, (long)ns_st.immediate);
+  kl_s(&kl, " spins=");
+  kl_i(&kl, (long)ns_st.spin_hits);
   kl_s(&kl, " parks=");
   kl_i(&kl, (long)ns_st.parks);
   kl_s(&kl, " tmo=");
@@ -612,7 +629,6 @@ static int ns_create(struct process *p, struct trap_frame *tf,
    it.  Returns 1 if parked (scheduled away), 0 to look again. */
 /* set by ns_park on this CPU so ntsync_ioctl's accounting skips a park
    (whose "return" is the next thread's) */
-static uint64_t ns_parked_mask;
 static int ns_park(struct process *p, struct trap_frame *tf) {
   if (linux_compat_sig_deliverable(p)) {
     uint64_t pf = spinlock_acquire_irqsave(&proc_lock);
@@ -629,7 +645,7 @@ static int ns_park(struct process *p, struct trap_frame *tf) {
   p->sig_park_nr = 0;
   {
     uint32_t c = get_cpuid();
-    if (c < 64) __atomic_or_fetch(&ns_parked_mask, 1ull << c, __ATOMIC_RELAXED);
+    if (c < MAX_CPUS) ns_cpu[c].parked = 1;
   }
   save_context(p, tf);
   schedule(tf, 0);
@@ -683,7 +699,7 @@ static int ns_is_resume(const struct process *p, uint32_t req, uint64_t arg) {
          q->seq == process_slot_seq(p->pid);
 }
 
-static int ns_wait(struct process *p, struct trap_frame *tf, struct ns_obj *dev,
+static int ns_wait(struct process *p, struct trap_frame *tf, int dev_fd,
                    uint32_t req, uint64_t arg, int resume) {
   int all = req == NTSYNC_IOC_WAIT_ALL_K;
   struct ns_q *q = ns_q_get(p->pid);
@@ -691,6 +707,7 @@ static int ns_wait(struct process *p, struct trap_frame *tf, struct ns_obj *dev,
   uint32_t seq = process_slot_seq(p->pid);
   struct pid_mask wake;
   pid_mask_zero(&wake);
+  int do_spin = 0;
 
   if (!resume) {
     if (q->active) {
@@ -714,28 +731,61 @@ static int ns_wait(struct process *p, struct trap_frame *tf, struct ns_obj *dev,
     if (all) ns_st.waits_all++;
     else ns_st.waits_any++;
 
+    struct ns_obj *objs[NTSYNC_MAX_WAIT_COUNT_K + 1];
+    uint64_t deadline = ns_deadline_us(args.timeout, args.flags);
     uint64_t fl = spinlock_acquire_irqsave(&ns_lock);
+    struct ns_obj *dev = ns_fd_obj_locked(p, dev_fd);
+    if (!dev || dev->type != NS_DEV) {
+      spinlock_release_irqrestore(&ns_lock, fl);
+      return ns_ret(tf, !dev ? -EBADF : -ENOTTY);
+    }
     for (uint32_t i = 0; i < total; i++) {
       struct ns_obj *o = ns_fd_obj_locked(p, fds[i]);
       int bad = !o || o->type == NS_DEV || o->dev != dev;
       if (!bad && all)
         for (uint32_t j = 0; j < i; j++)
-          if (q->ent[j].obj == o) bad = 1;
+          if (objs[j] == o) bad = 1;
       if (bad) {
-        for (uint32_t j = 0; j < i; j++) {
-          ns_obj_put_locked(q->ent[j].obj);
-          q->ent[j].obj = 0;
-        }
         spinlock_release_irqrestore(&ns_lock, fl);
         return ns_ret(tf, -EINVAL);
       }
-      o->refs++;
-      q->ent[i].obj = o;
+      objs[i] = o;
+    }
+
+    /* Zero-queue immediate fast-path for WAIT_ANY: if any object is already
+     * signaled, consume it directly under this single ns_lock hold without
+     * linking q->ent[] onto waitlists or acquiring ns_lock a second time. */
+    if (!all) {
+      for (uint32_t i = 0; i < total; i++) {
+        struct ns_obj *o = objs[i];
+        if (!ns_is_signaled(o, args.owner)) continue;
+        uint32_t od = 0;
+        if (o->type == NS_SEM) {
+          o->sem_count--;
+        } else if (o->type == NS_MUTEX) {
+          if (o->ownerdead) od = 1;
+          o->ownerdead = 0;
+          o->mx_count++;
+          o->mx_owner = args.owner;
+        } else if (o->type == NS_EVENT) {
+          if (!o->ev_manual) o->ev_signaled = 0;
+        }
+        ns_st.immediate++;
+        if (ns_sweep_pending) ns_sweep_dead_locked();
+        spinlock_release_irqrestore(&ns_lock, fl);
+        return ns_done(p, tf, arg, (int32_t)i, od, args.count);
+      }
+    }
+
+    for (uint32_t i = 0; i < total; i++) {
+      objs[i]->refs++;
+      q->ent[i].obj = objs[i];
       q->ent[i].q = q;
       q->ent[i].index = i;
       q->ent[i].queued = 0;
     }
     q->all = (uint32_t)all;
+    q->spinning = 0;
     q->pid = p->pid;
     q->seq = seq;
     q->owner = args.owner;
@@ -745,7 +795,7 @@ static int ns_wait(struct process *p, struct trap_frame *tf, struct ns_obj *dev,
     q->total = total;
     q->req = req;
     q->uargs = arg;
-    q->deadline_us = ns_deadline_us(args.timeout, args.flags);
+    q->deadline_us = deadline;
     q->since_ms = timer_get_ms();
     q->active = 1;
     /* queue, then the initial try-wake (Linux ntsync_wait_any/_all) */
@@ -763,17 +813,51 @@ static int ns_wait(struct process *p, struct trap_frame *tf, struct ns_obj *dev,
       ns_try_wake_all(q, &wake);
       if (q->total > q->count && q->signaled == -1)
         ns_try_wake_any_obj(q->ent[q->count].obj, &wake);
-    } else {
-      for (uint32_t i = 0; i < total && q->signaled == -1; i++)
-        ns_try_wake_any_obj(q->ent[i].obj, &wake);
+      /* we are running: no wake for ourselves */
+      wake.w[p->pid >> 6] &= ~(1ull << (p->pid & 63));
+      if (q->signaled != -1) ns_st.immediate++;
     }
-    /* we are running: no wake for ourselves */
-    wake.w[p->pid >> 6] &= ~(1ull << (p->pid & 63));
-    if (q->signaled != -1) ns_st.immediate++;
+#ifdef __x86_64__
+    /* Adaptive short spin (<= 15 us) for microsecond producer-consumer handoffs
+     * when no other READY thread is waiting for this CPU: avoids proc_lock,
+     * schedule(), HLT, IPI, and syscall RIP rewind on JobSystem bounces. */
+    if (q->signaled == -1) {
+      extern int sched_has_ready_hint(void);
+      uint64_t now_us = timer_get_us();
+      if ((!deadline || deadline > now_us + 20ULL) &&
+          !sched_has_ready_hint() && !linux_compat_sig_deliverable(p)) {
+        q->spinning = 1;
+        do_spin = 1;
+      }
+    }
+#endif
     void *aw[NTSYNC_MAX_WAIT_COUNT_K + 1];
     for (uint32_t i = 0; i < total; i++) aw[i] = q->ent[i].obj;
     spinlock_release_irqrestore(&ns_lock, fl);
-    ns_wake_drain(&wake); /* the try-wake may have satisfied earlier waiters */
+    if (all) ns_wake_drain(&wake);
+    if (do_spin) {
+#ifdef __x86_64__
+      extern int sched_has_ready_hint(void);
+      extern void vm_arch_tlb_poll(void);
+      uint64_t spin_end = timer_get_us() + 15ULL;
+      while (__atomic_load_n(&q->signaled, __ATOMIC_ACQUIRE) == -1) {
+        if (timer_get_us() >= spin_end || sched_has_ready_hint() ||
+            linux_compat_sig_deliverable(p))
+          break;
+        vm_arch_tlb_poll();
+        __asm__ volatile("pause" ::: "memory");
+      }
+      if (__atomic_load_n(&q->signaled, __ATOMIC_ACQUIRE) != -1) {
+        uint64_t fl2 = spinlock_acquire_irqsave(&ns_lock);
+        int32_t sig = q->signaled;
+        uint32_t od = q->ownerdead, cnt = q->count;
+        ns_q_teardown_locked(q);
+        ns_st.spin_hits++;
+        spinlock_release_irqrestore(&ns_lock, fl2);
+        return ns_done(p, tf, arg, sig, od, cnt);
+      }
+#endif
+    }
     away_wait_begin(p, aw, (int)total); /* H4-kglitch: a periodic waiter's absence */
   } else {
     ns_st.restarts++;
@@ -797,6 +881,9 @@ static int ns_wait(struct process *p, struct trap_frame *tf, struct ns_obj *dev,
        between this look and the park (the futex / eventfd rule) */
     int sigp = linux_compat_sig_deliverable(p);
     spinlock_acquire(&ns_lock);
+    /* Clear q->spinning atomically under ns_lock BEFORE testing q->signaled
+     * and setting PROC_STATE_BLOCKED: guarantees zero lost wakeups. */
+    q->spinning = 0;
     if (q->signaled != -1) {
       res = 0;
     } else if (sigp) {
@@ -837,29 +924,42 @@ static int ns_wait(struct process *p, struct trap_frame *tf, struct ns_obj *dev,
   }
 }
 
-static int ns_obj_ioctl(struct process *p, struct trap_frame *tf, struct ns_obj *o,
-                        uint32_t req, uint64_t arg) {
+/* Single-lock object ioctl fast-path: copies small user args before ns_lock,
+ * looks up fd + mutates + sweeps dead waiters under ONE ns_lock hold (was 3),
+ * then drains wakes and copies out result lock-free. */
+static int ns_obj_ioctl_fd(struct process *p, struct trap_frame *tf, int fd,
+                           uint32_t req, uint64_t arg) {
   struct pid_mask wake;
   pid_mask_zero(&wake);
   uint32_t u = 0, prev = 0;
+  uint32_t out[2] = {0, 0};
   struct ntsync_mutex_args_k m = {0, 0};
+  const void *ev_obj = 0;
   int r = 0;
   uint64_t fl;
   switch (req) {
   case NTSYNC_IOC_SEM_RELEASE_K:
     if (l_copy_from_user(p, &u, arg, 4) != 0) return ns_ret(tf, -EFAULT);
     fl = spinlock_acquire_irqsave(&ns_lock);
-    if (o->type != NS_SEM) {
-      r = -EINVAL;
-    } else {
-      prev = o->sem_count;
-      uint32_t sum = prev + u;
-      if (sum < prev || sum > o->sem_max) {
-        r = -EOVERFLOW;
+    {
+      struct ns_obj *o = ns_fd_obj_locked(p, fd);
+      if (!o) {
+        r = -EBADF;
+      } else if (o->type == NS_DEV) {
+        r = -ENOTTY;
+      } else if (o->type != NS_SEM) {
+        r = -EINVAL;
       } else {
-        o->sem_count = sum;
-        ns_obj_changed(o, &wake);
+        prev = o->sem_count;
+        uint32_t sum = prev + u;
+        if (sum < prev || sum > o->sem_max) {
+          r = -EOVERFLOW;
+        } else {
+          o->sem_count = sum;
+          ns_obj_changed(o, &wake);
+        }
       }
+      if (ns_sweep_pending) ns_sweep_dead_locked();
     }
     spinlock_release_irqrestore(&ns_lock, fl);
     ns_wake_drain(&wake);
@@ -872,14 +972,22 @@ static int ns_obj_ioctl(struct process *p, struct trap_frame *tf, struct ns_obj 
     if (l_copy_from_user(p, &m, arg, sizeof m) != 0) return ns_ret(tf, -EFAULT);
     if (!m.owner) return ns_ret(tf, -EINVAL);
     fl = spinlock_acquire_irqsave(&ns_lock);
-    if (o->type != NS_MUTEX) {
-      r = -EINVAL;
-    } else if (o->mx_owner != m.owner) {
-      r = -EPERM;
-    } else {
-      prev = o->mx_count;
-      if (!--o->mx_count) o->mx_owner = 0;
-      ns_obj_changed(o, &wake);
+    {
+      struct ns_obj *o = ns_fd_obj_locked(p, fd);
+      if (!o) {
+        r = -EBADF;
+      } else if (o->type == NS_DEV) {
+        r = -ENOTTY;
+      } else if (o->type != NS_MUTEX) {
+        r = -EINVAL;
+      } else if (o->mx_owner != m.owner) {
+        r = -EPERM;
+      } else {
+        prev = o->mx_count;
+        if (!--o->mx_count) o->mx_owner = 0;
+        ns_obj_changed(o, &wake);
+      }
+      if (ns_sweep_pending) ns_sweep_dead_locked();
     }
     spinlock_release_irqrestore(&ns_lock, fl);
     ns_wake_drain(&wake);
@@ -892,15 +1000,23 @@ static int ns_obj_ioctl(struct process *p, struct trap_frame *tf, struct ns_obj 
     if (l_copy_from_user(p, &u, arg, 4) != 0) return ns_ret(tf, -EFAULT);
     if (!u) return ns_ret(tf, -EINVAL);
     fl = spinlock_acquire_irqsave(&ns_lock);
-    if (o->type != NS_MUTEX) {
-      r = -EINVAL;
-    } else if (o->mx_owner != u) {
-      r = -EPERM;
-    } else {
-      o->ownerdead = 1;
-      o->mx_owner = 0;
-      o->mx_count = 0;
-      ns_obj_changed(o, &wake);
+    {
+      struct ns_obj *o = ns_fd_obj_locked(p, fd);
+      if (!o) {
+        r = -EBADF;
+      } else if (o->type == NS_DEV) {
+        r = -ENOTTY;
+      } else if (o->type != NS_MUTEX) {
+        r = -EINVAL;
+      } else if (o->mx_owner != u) {
+        r = -EPERM;
+      } else {
+        o->ownerdead = 1;
+        o->mx_owner = 0;
+        o->mx_count = 0;
+        ns_obj_changed(o, &wake);
+      }
+      if (ns_sweep_pending) ns_sweep_dead_locked();
     }
     spinlock_release_irqrestore(&ns_lock, fl);
     ns_wake_drain(&wake);
@@ -911,22 +1027,31 @@ static int ns_obj_ioctl(struct process *p, struct trap_frame *tf, struct ns_obj 
   case NTSYNC_IOC_EVENT_RESET_K:
   case NTSYNC_IOC_EVENT_PULSE_K:
     fl = spinlock_acquire_irqsave(&ns_lock);
-    if (o->type != NS_EVENT) {
-      r = -EINVAL;
-    } else {
-      prev = o->ev_signaled;
-      if (req == NTSYNC_IOC_EVENT_RESET_K) {
-        o->ev_signaled = 0;
+    {
+      struct ns_obj *o = ns_fd_obj_locked(p, fd);
+      if (!o) {
+        r = -EBADF;
+      } else if (o->type == NS_DEV) {
+        r = -ENOTTY;
+      } else if (o->type != NS_EVENT) {
+        r = -EINVAL;
       } else {
-        o->ev_signaled = 1;
-        ns_obj_changed(o, &wake);
-        if (req == NTSYNC_IOC_EVENT_PULSE_K) o->ev_signaled = 0;
+        ev_obj = o;
+        prev = o->ev_signaled;
+        if (req == NTSYNC_IOC_EVENT_RESET_K) {
+          o->ev_signaled = 0;
+        } else {
+          o->ev_signaled = 1;
+          ns_obj_changed(o, &wake);
+          if (req == NTSYNC_IOC_EVENT_PULSE_K) o->ev_signaled = 0;
+        }
       }
+      if (ns_sweep_pending) ns_sweep_dead_locked();
     }
     spinlock_release_irqrestore(&ns_lock, fl);
     ns_wake_drain(&wake);
     ns_st.sets++;
-    if (!r && req != NTSYNC_IOC_EVENT_RESET_K) away_clock_set(o); /* H4-kglitch: [AWAY] */
+    if (!r && req != NTSYNC_IOC_EVENT_RESET_K) away_clock_set(ev_obj); /* H4-kglitch: [AWAY] */
     if (r) return ns_ret(tf, r);
     if (l_copy_to_user(p, arg, &prev, 4) != 0) return ns_ret(tf, -EFAULT);
     return ns_ret(tf, 0);
@@ -937,23 +1062,30 @@ static int ns_obj_ioctl(struct process *p, struct trap_frame *tf, struct ns_obj 
     int want = req == NTSYNC_IOC_SEM_READ_K     ? NS_SEM
                : req == NTSYNC_IOC_MUTEX_READ_K ? NS_MUTEX
                                                 : NS_EVENT;
-    uint32_t out[2] = {0, 0};
     fl = spinlock_acquire_irqsave(&ns_lock);
-    if (o->type != want) {
-      r = -EINVAL;
-    } else if (want == NS_SEM) {
-      out[0] = o->sem_count; /* {count, max} */
-      out[1] = o->sem_max;
-    } else if (want == NS_MUTEX) {
-      out[0] = o->mx_owner; /* {owner, count} */
-      out[1] = o->mx_count;
-      if (o->ownerdead) r = -EOWNERDEAD;
-    } else {
-      out[0] = o->ev_manual; /* {manual, signaled} */
-      out[1] = o->ev_signaled;
+    {
+      struct ns_obj *o = ns_fd_obj_locked(p, fd);
+      if (!o) {
+        r = -EBADF;
+      } else if (o->type == NS_DEV) {
+        r = -ENOTTY;
+      } else if (o->type != want) {
+        r = -EINVAL;
+      } else if (want == NS_SEM) {
+        out[0] = o->sem_count; /* {count, max} */
+        out[1] = o->sem_max;
+      } else if (want == NS_MUTEX) {
+        out[0] = o->mx_owner; /* {owner, count} */
+        out[1] = o->mx_count;
+        if (o->ownerdead) r = -EOWNERDEAD;
+      } else {
+        out[0] = o->ev_manual; /* {manual, signaled} */
+        out[1] = o->ev_signaled;
+      }
+      if (ns_sweep_pending) ns_sweep_dead_locked();
     }
     spinlock_release_irqrestore(&ns_lock, fl);
-    if (r == -EINVAL) return ns_ret(tf, r);
+    if (r < 0 && r != -EOWNERDEAD) return ns_ret(tf, r);
     if (l_copy_to_user(p, arg, out, sizeof out) != 0) return ns_ret(tf, -EFAULT);
     return ns_ret(tf, r);
   }
@@ -969,12 +1101,11 @@ int ntsync_ioctl(struct process *p, struct trap_frame *tf, int fd, uint32_t req,
   uint64_t t0 = timer_get_us();
   int r = ns_ioctl(p, tf, fd, req, arg);
   uint32_t c = get_cpuid();
-  uint64_t bit = c < 64 ? 1ull << c : 0;
-  if (bit && (__atomic_load_n(&ns_parked_mask, __ATOMIC_RELAXED) & bit)) {
-    __atomic_and_fetch(&ns_parked_mask, ~bit, __ATOMIC_RELAXED);
-  } else {
-    __atomic_add_fetch(&ns_st.calls, 1, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&ns_st.call_us, timer_get_us() - t0, __ATOMIC_RELAXED);
+  if (c < MAX_CPUS && ns_cpu[c].parked) {
+    ns_cpu[c].parked = 0;
+  } else if (c < MAX_CPUS) {
+    ns_cpu[c].calls++;
+    ns_cpu[c].call_us += timer_get_us() - t0;
   }
   return r;
 }
@@ -983,12 +1114,19 @@ static int ns_ioctl(struct process *p, struct trap_frame *tf, int fd, uint32_t r
                     uint64_t arg) {
   /* a parked wait re-executing: its queued entries pin everything it needs,
      even if the device fd was closed meanwhile (Linux holds the file) */
-  if ((req == NTSYNC_IOC_WAIT_ANY_K || req == NTSYNC_IOC_WAIT_ALL_K) &&
-      ns_is_resume(p, req, arg))
-    return ns_wait(p, tf, 0, req, arg, 1);
+  if (req == NTSYNC_IOC_WAIT_ANY_K || req == NTSYNC_IOC_WAIT_ALL_K) {
+    if (ns_is_resume(p, req, arg))
+      return ns_wait(p, tf, fd, req, arg, 1);
+    return ns_wait(p, tf, fd, req, arg, 0);
+  }
+  /* Hot-path object ioctls: single ns_lock hold, zero outer refcount churn. */
+  if (req != NTSYNC_IOC_CREATE_SEM_K && req != NTSYNC_IOC_CREATE_MUTEX_K &&
+      req != NTSYNC_IOC_CREATE_EVENT_K) {
+    return ns_obj_ioctl_fd(p, tf, fd, req, arg);
+  }
   uint64_t fl = spinlock_acquire_irqsave(&ns_lock);
   struct ns_obj *o = ns_fd_obj_locked(p, fd);
-  if (o) o->refs++; /* held for the call (Linux: the fget of the ioctl) */
+  if (o) o->refs++; /* held for the create call */
   spinlock_release_irqrestore(&ns_lock, fl);
   if (!o) return ns_ret(tf, -EBADF);
   int r;
@@ -1003,21 +1141,12 @@ static int ns_ioctl(struct process *p, struct trap_frame *tf, int fd, uint32_t r
     case NTSYNC_IOC_CREATE_EVENT_K:
       r = ns_create(p, tf, o, NS_EVENT, arg);
       break;
-    case NTSYNC_IOC_WAIT_ANY_K:
-    case NTSYNC_IOC_WAIT_ALL_K:
-      /* the call's device reference must not be held across a park (the
-         thread may never come back): the queued entries pin the objects,
-         and each object pins its device */
-      fl = spinlock_acquire_irqsave(&ns_lock);
-      ns_obj_put_locked(o);
-      spinlock_release_irqrestore(&ns_lock, fl);
-      return ns_wait(p, tf, o, req, arg, 0);
     default:
       r = ns_ret(tf, -ENOTTY);
       break;
     }
   } else {
-    r = ns_obj_ioctl(p, tf, o, req, arg);
+    r = ns_ret(tf, -ENOTTY);
   }
   fl = spinlock_acquire_irqsave(&ns_lock);
   ns_obj_put_locked(o);

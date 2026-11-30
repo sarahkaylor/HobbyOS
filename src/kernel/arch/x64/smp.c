@@ -2,10 +2,7 @@
 #include "process.h"
 #include "arch/cpu.h"
 #include "kmem.h"
-
-#define LAPIC_BASE 0xFEE00000
-#define LAPIC_ICR_LOW  ((volatile uint32_t*)phys_to_virt(LAPIC_BASE + 0x300))
-#define LAPIC_ICR_HIGH ((volatile uint32_t*)phys_to_virt(LAPIC_BASE + 0x310))
+#include "gic.h"
 
 extern uint64_t smp_temp_stack;
 extern uint64_t smp_temp_cpu;
@@ -46,9 +43,8 @@ void smp_init(void) {
     print_int(i);
     uart_puts("...\n");
 
-    // Send INIT IPI to target CPU core i
-    *LAPIC_ICR_HIGH = (i << 24);
-    *LAPIC_ICR_LOW = 0x00004500; // Trigger INIT, Level Assert
+    // Send INIT IPI to target CPU core i (x2APIC or xAPIC via lapic_send_ipi)
+    lapic_send_ipi((uint32_t)i, 0x00004500u); // Trigger INIT, Level Assert
 
     uart_puts("[KERNEL] smp_init: Waiting after INIT IPI...\n");
     // Wait ~10ms for core to receive INIT
@@ -56,8 +52,7 @@ void smp_init(void) {
 
     uart_puts("[KERNEL] smp_init: Sending STARTUP IPI...\n");
     // Send STARTUP IPI with vector 0x07 (targeting physical 0x7000)
-    *LAPIC_ICR_HIGH = (i << 24);
-    *LAPIC_ICR_LOW = 0x00004607; // Vector 0x07 -> 0x7000
+    lapic_send_ipi((uint32_t)i, 0x00000607u); // Vector 0x07 -> 0x7000
 
     uart_puts("[KERNEL] smp_init: Waiting for core to acknowledge...\n");
     // Wait until the secondary core has safely booted and copied parameters

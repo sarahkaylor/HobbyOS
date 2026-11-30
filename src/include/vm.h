@@ -166,6 +166,10 @@
 #define CP_VA_LO 0x10000ULL
 #define CP_VA_HI 0x7ffffffff000ULL
 #define CP_MMAP_TOP 0x7ffff7fff000ULL
+/* Two-page x86_64 Linux vDSO placement inside [CP_MMAP_TOP, CP_VA_HI):
+ * CP_VVAR_VA (RO data) sits immediately below CP_VDSO_VA (RX ELF64 DSO). */
+#define CP_VVAR_VA 0x7ffffeffe000ULL
+#define CP_VDSO_VA 0x7ffffefff000ULL
 #ifndef CP_COMPAT_AS
 #define CP_COMPAT_AS 1
 #endif
@@ -669,6 +673,9 @@ struct addr_space *vm_as_clone(struct addr_space *src, uint64_t tgid);
  * the leaves point at `fb_phys` and are never freed by teardown.
  * Returns the VA or a negative errno. */
 int64_t vm_map_fb(struct process *grp, uint64_t fb_phys);
+/* Map the read-only vvar data page and RX Linux vDSO ELF page into a compat
+ * address space (idempotent). Returns CP_VDSO_VA on success, 0 if unsupported. */
+uint64_t vm_map_vdso(struct addr_space *as);
 int64_t vm_map_fb_obj(struct process *grp, struct vm_object *obj, uint64_t len);
 
 /* --- mmap family v2 (S3; design section 4.1) ------------------------- */
