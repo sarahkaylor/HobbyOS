@@ -76,4 +76,8 @@ struct hbrdp_input_batch {
 
 #endif /* !HBRDP_HAVE_KERNEL_HEADER */
 
+#ifndef HBRDP_MAX_EVENTS
+#define HBRDP_MAX_EVENTS HBRDP_MAX_INPUT_EVENTS
+#endif
+
 #endif /* HBRDP_DEV_H */
