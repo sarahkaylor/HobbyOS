@@ -21,8 +21,9 @@
 struct process;
 
 /* ---- Memory targets & GPU MMU page sizes --------------------------------- */
-static constexpr int NV_MEM_TARGET_VRAM   = 1;
-static constexpr int NV_MEM_TARGET_SYSMEM = 2;
+static constexpr int NV_MEM_TARGET_VRAM          = 1;
+static constexpr int NV_MEM_TARGET_SYSMEM        = 2;
+static constexpr int NV_MEM_TARGET_SYSMEM_CACHED = 3;
 
 static constexpr uint64_t NV_PAGE_4K  = 0x1000ULL;
 static constexpr uint64_t NV_PAGE_64K = 0x10000ULL;
@@ -276,6 +277,8 @@ int  nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
                           int trigger_msi, uint64_t *seqno_out);
 int  nv_chan_selftest_ce(void);
 void nv_chan_dump_active_debug(void);
+int  nv_gart_l2_cached_enabled(void);
+void nv_gart_l2_cached_set(int enable);
 
 /* ---- Hardware Semaphores & Syncobj (nv_sync.c) --------------------------- */
 static constexpr uint32_t NV_SYNC_SEM_SLOTS  = 4096U;

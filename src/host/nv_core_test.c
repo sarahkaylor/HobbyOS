@@ -374,6 +374,23 @@ static void test_mmu_5level(void) {
   assert((pte4 & MMU_PTE_APERTURE_MASK) == NV_MMU_PTE_SYS_COH);
   assert(((pte4 >> MMU_PTE_ADDR_SHIFT) << HOST_PAGE_SHIFT) == PA_4K_SYSMEM);
 
+  /* VER2 L2-cached GART encoding: SYS_COH with VOL=0 (vs SYSMEM SYS_COH|VOL) */
+  uint64_t pte_sys = nv_mmu_encode_pte_ver(NV_MMU_VER2, PA_4K_SYSMEM,
+                                           NV_MEM_TARGET_SYSMEM, 0U, 0, 1);
+  assert((pte_sys & MMU_PTE_APERTURE_MASK) == NV_MMU_PTE_SYS_COH);
+  assert((pte_sys & NV_MMU_PTE_VOL) != 0);
+  uint64_t pte_cached = nv_mmu_encode_pte_ver(NV_MMU_VER2, PA_4K_SYSMEM,
+                                              NV_MEM_TARGET_SYSMEM_CACHED, 0U, 0, 1);
+  assert((pte_cached & MMU_PTE_APERTURE_MASK) == NV_MMU_PTE_SYS_COH);
+  assert((pte_cached & NV_MMU_PTE_VOL) == 0);
+  assert((pte_cached & NV_MMU_PTE_VALID) != 0);
+  assert(nv_mmu_map_range(&vmm, VA_DUAL_BASE + DUAL_64K_SPAN + NV_PAGE_4K,
+                          NV_PAGE_4K, NV_PAGE_4K, NV_MEM_TARGET_SYSMEM_CACHED,
+                          PA_4K_SYSMEM, 0, 0, 0, 0, 1) == 0);
+  uint64_t pte4_c = walk_pte(&vmm, VA_DUAL_BASE + DUAL_64K_SPAN + NV_PAGE_4K, NV_PAGE_4K);
+  assert((pte4_c & MMU_PTE_APERTURE_MASK) == NV_MMU_PTE_SYS_COH);
+  assert((pte4_c & NV_MMU_PTE_VOL) == 0);
+
   /* Sparse mapping: sub-2M goes to 4K SPT (valid=0, VOL=1); 2M goes to PD0 */
   assert(nv_mmu_map_sparse(&vmm, VA_SPARSE_SUB2M, DUAL_64K_SPAN) == 0);
   uint64_t ptesp = walk_pte(&vmm, VA_SPARSE_SUB2M, NV_PAGE_4K);
@@ -462,6 +479,8 @@ static void test_mmu_6level_ver3(void) {
   assert(nv_mmu_encode_pte_ver(NV_MMU_VER3, PA_2M, NV_MEM_TARGET_VRAM,
                                MMU_KIND_GENERIC_VRAM, 0, 0) == (PA_2M | 0x681ULL));
   assert(nv_mmu_encode_pte_ver(NV_MMU_VER3, PA_4K_SYSMEM, NV_MEM_TARGET_SYSMEM,
+                               0U, 1, 1) == (PA_4K_SYSMEM | 0xBDULL));
+  assert(nv_mmu_encode_pte_ver(NV_MMU_VER3, PA_4K_SYSMEM, NV_MEM_TARGET_SYSMEM_CACHED,
                                0U, 1, 1) == (PA_4K_SYSMEM | 0xBDULL));
 
   int start_frames = host_live_frames;

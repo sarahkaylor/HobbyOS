@@ -855,6 +855,7 @@ int current_pid_of_cpu(uint32_t cpu);
  * flipped a thread READY, so it is not left waiting for the 100 Hz tick.
  * Safe to call without proc_lock; no-op when every other CPU is busy. */
 void sched_wake_idle_cpu(void);
+int sched_kick_idle_cpus(int n);
 /* C1-thr: reschedule-IPI the CPU running `pid` in user mode, if any (Linux's
  * kick_process: a signal for a running thread is noticed now, not at its
  * next tick). */

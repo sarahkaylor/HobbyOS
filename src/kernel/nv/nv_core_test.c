@@ -179,6 +179,16 @@ TEST(test_nv_kernel_mmu_and_sync) {
     ASSERT(lpa == TEST_MMU_PA_2M_OVERWRITE + TEST_MMU_2M_PROBE_OFFSET);
   }
   ASSERT(nv_mmu_unmap_range(&vmm, TEST_MMU_VA_2M_OVERWRITE, NV_PAGE_2M) == 0);
+  {
+    uint64_t psys = nv_mmu_encode_pte_ver(NV_MMU_VER2, TEST_MMU_PA_VRAM_BASE,
+                                          NV_MEM_TARGET_SYSMEM, 0U, 0, 0);
+    uint64_t pcch = nv_mmu_encode_pte_ver(NV_MMU_VER2, TEST_MMU_PA_VRAM_BASE,
+                                          NV_MEM_TARGET_SYSMEM_CACHED, 0U, 0, 0);
+    ASSERT((psys & (NV_MMU_PTE_SYS_COH | NV_MMU_PTE_VOL)) ==
+           (NV_MMU_PTE_SYS_COH | NV_MMU_PTE_VOL));
+    ASSERT((pcch & NV_MMU_PTE_SYS_COH) == NV_MMU_PTE_SYS_COH);
+    ASSERT(!(pcch & NV_MMU_PTE_VOL));
+  }
   nv_mmu_destroy_vmm(&vmm);
   ASSERT(frame_free_count() == f_before);
 

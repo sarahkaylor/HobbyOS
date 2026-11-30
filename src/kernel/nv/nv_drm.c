@@ -979,10 +979,13 @@ static int vm_bind_map_bo_chunked(struct nv_drm_client *c, uint64_t va,
         if (to64 < len) len = to64;
       }
     }
+    int sys_tgt = nv_gart_l2_cached_enabled()
+                      ? NV_MEM_TARGET_SYSMEM_CACHED
+                      : NV_MEM_TARGET_SYSMEM;
     int rc = is_vram
                  ? nv_mmu_map_range(&c->vmm, va, len, pg, NV_MEM_TARGET_VRAM, pa,
                                     0, 0, kind, 0, 0)
-                 : nv_mmu_map_range(&c->vmm, va, len, pg, NV_MEM_TARGET_SYSMEM, 0,
+                 : nv_mmu_map_range(&c->vmm, va, len, pg, sys_tgt, 0,
                                     &bo->gart, boff, kind, 0, 0);
     if (rc != 0) return rc;
     uint32_t spg = pa_known ? pg : (uint32_t)NV_PAGE_4K;
@@ -1229,7 +1232,10 @@ static void drm_log_telemetry_window(void) {
   uart_puts(" kick="); print_int((int)kick_us);
   uart_puts("us gpw="); print_int((int)dgpw);
   uart_puts("/"); print_int((int)(dgpw_ns / NV_DRM_NS_PER_US));
-  uart_puts("us\n");
+  uart_puts("us vram_mib="); print_int((int)(nv_vram_used_bytes() >> 20));
+  uart_puts(" gart_mib="); print_int((int)(nv_gart_used_bytes() >> 20));
+  uart_puts(" l2g="); print_int(nv_gart_l2_cached_enabled());
+  uart_puts("\n");
 }
 
 /*

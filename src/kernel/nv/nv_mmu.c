@@ -240,7 +240,7 @@ uint64_t nv_mmu_encode_pte_ver(int mmu_ver, uint64_t phys, int target,
      * in [7:3] (ACD=1 atomic encodings 0x10..0x17, matching gh100_vmm_valid()),
      * and 4-bit memory KIND in [11:8].
      */
-    int vol = (target == NV_MEM_TARGET_SYSMEM);
+    int vol = (target == NV_MEM_TARGET_SYSMEM || target == NV_MEM_TARGET_SYSMEM_CACHED);
     uint64_t pcf = NV_MMU_VER3_PTE_PCF_ACD;
     if (ro)   pcf |= NV_MMU_VER3_PTE_PCF_RO;
     if (priv) pcf |= NV_MMU_VER3_PTE_PCF_PRIV;
@@ -255,6 +255,8 @@ uint64_t nv_mmu_encode_pte_ver(int mmu_ver, uint64_t phys, int target,
   uint64_t v = (phys >> NV_MMU_ADDR_SHIFT) | NV_MMU_PTE_VALID;
   if (target == NV_MEM_TARGET_SYSMEM)
     v |= NV_MMU_PTE_SYS_COH | NV_MMU_PTE_VOL;
+  else if (target == NV_MEM_TARGET_SYSMEM_CACHED)
+    v |= NV_MMU_PTE_SYS_COH;
   else
     v |= NV_MMU_PTE_VRAM;
   if (ro)
@@ -779,7 +781,8 @@ static int nv_mmu_map_range_locked(struct nv_vmm *vmm, uint64_t gpu_va,
     return -EINVAL;
   if ((gpu_va & (page_size - 1ULL)) || (size & (page_size - 1ULL)))
     return -EINVAL;
-  if (target == NV_MEM_TARGET_SYSMEM && !gart_bo && !phys_contig)
+  if ((target == NV_MEM_TARGET_SYSMEM || target == NV_MEM_TARGET_SYSMEM_CACHED) &&
+      !gart_bo && !phys_contig)
     return -EINVAL;
 
   uint64_t cached_pd0_va = NV_MMU_VA_TAG_INVALID;

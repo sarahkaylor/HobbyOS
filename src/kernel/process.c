@@ -2442,8 +2442,8 @@ int sched_kick_idle_cpus(int n) {
   uint32_t self = get_cpuid();
   uint32_t ncpu = smp_init_count();
   if (ncpu == 0 || ncpu > MAX_CPUS) ncpu = MAX_CPUS;
-  for (uint32_t c = 0; c < ncpu && kicked < n; c++) {
-    if (c == self) continue;
+  for (uint32_t k = 1; k < ncpu && kicked < n; k++) {
+    uint32_t c = (self + k) % ncpu;
     if (current_pid_of_cpu(c) < 0) {
       /* Dekker partner to start_scheduler() haltpoll: proc_mark_ready()
        * already published sched_ready_hint with SEQ_CST, so a CPU with
@@ -2452,9 +2452,10 @@ int sched_kick_idle_cpus(int n) {
         kicked++;
         continue;
       }
-      if (!__atomic_exchange_n(&sched_tpc[c].kick_pending, 1, __ATOMIC_SEQ_CST))
-        resched_cpu(c);
-      kicked++; /* pending or sent: that CPU will pick */
+      if (__atomic_exchange_n(&sched_tpc[c].kick_pending, 1, __ATOMIC_SEQ_CST))
+        continue; /* that idle CPU is already on its way into schedule() */
+      resched_cpu(c);
+      kicked++;
     }
   }
   return kicked;
@@ -3903,7 +3904,7 @@ void sched_wake_idle_cpu(void) {
       if (__atomic_load_n(&sched_idle_poll[c].polling, __ATOMIC_SEQ_CST))
         return; /* actively polling sched_ready_hint (Dekker-ordered) */
       if (__atomic_exchange_n(&sched_tpc[c].kick_pending, 1, __ATOMIC_SEQ_CST))
-        return; /* that idle CPU is already on its way into schedule() */
+        continue; /* that idle CPU is already on its way into schedule() */
       resched_cpu(c);
 #ifdef FUTEX_TRACE_CONSOLE
       {

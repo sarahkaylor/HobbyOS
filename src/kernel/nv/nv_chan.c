@@ -174,6 +174,13 @@ static constexpr uint32_t NVC36F_MEM_OP_C_SYS_MEMBAR         = 0x00000000U;
 static constexpr uint32_t NVC36F_MEM_OP_D_OP_SHIFT           = 27U;
 static constexpr uint32_t NVC36F_MEM_OP_D_OP_MEMBAR          =
     0x00000005U << NVC36F_MEM_OP_D_OP_SHIFT;
+static constexpr uint32_t NVC36F_MEM_OP_D_OP_L2_SYSMEM_INVALIDATE =
+    0x0000000EU << NVC36F_MEM_OP_D_OP_SHIFT;
+static constexpr uint32_t NVC36F_MEM_OP_D_OP_L2_FLUSH_DIRTY =
+    0x00000010U << NVC36F_MEM_OP_D_OP_SHIFT;
+static constexpr uint32_t NVC36F_WFI                       = 0x0078U;
+static constexpr uint32_t NVC36F_WFI_SCOPE_ALL             = 0x00000001U;
+static constexpr uint32_t NVC36F_WFI_PKT_WORDS             = 2U;
 static constexpr uint32_t NVC36F_SEM_ADDR_LO                 = 0x005CU;
 static constexpr uint32_t NVC36F_SEM_ADDR_HI                 = 0x0060U;
 static constexpr uint32_t NVC36F_SEM_PAYLOAD_LO              = 0x0064U;
@@ -185,7 +192,8 @@ static constexpr uint32_t NVC36F_SEM_PKT_WORDS               = 1U + NVC36F_SEM_I
 static constexpr uint32_t NVC36F_MSI_INC_COUNT               = 1U;
 static constexpr uint32_t NVC36F_MSI_PKT_WORDS               = 1U + NVC36F_MSI_INC_COUNT;
 static constexpr uint32_t NVC36F_SIG_MSI_MAX_WORDS           =
-    (2U * NVC36F_SEM_PKT_WORDS) + NVC36F_MEM_OP_PKT_WORDS + NVC36F_MSI_PKT_WORDS;
+    (2U * NVC36F_SEM_PKT_WORDS) + NVC36F_WFI_PKT_WORDS +
+    (3U * NVC36F_MEM_OP_PKT_WORDS) + NVC36F_MSI_PKT_WORDS;
 
 _Static_assert(NVC36F_MEM_OP_B        == NVC36F_MEM_OP_A + 4U &&
                NVC36F_MEM_OP_C        == NVC36F_MEM_OP_A + 8U &&
@@ -613,6 +621,16 @@ static int g_chan_subsys_init = 0;
 static rm_fifo_dev_info_table_params_t g_fifo_dev_info;
 static struct fifo_dev_cache_entry g_fifo_devs[NV_FIFO_DEV_CACHE_MAX];
 static uint32_t g_fifo_dev_nr = 0;
+static int g_nv_gart_l2_cached = 0;
+static int g_nv_gart_l2_flush_dirty = 0;
+
+int nv_gart_l2_cached_enabled(void) {
+  return __atomic_load_n(&g_nv_gart_l2_cached, __ATOMIC_ACQUIRE);
+}
+
+void nv_gart_l2_cached_set(int enable) {
+  __atomic_store_n(&g_nv_gart_l2_cached, enable ? 1 : 0, __ATOMIC_RELEASE);
+}
 
 static struct gr_ctxbuf_desc g_gr_ctxbufs[NV_GR_MAX_CTXBUFS];
 static uint32_t g_gr_ctxbuf_nr = 0;
@@ -1995,15 +2013,19 @@ int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
   struct chan_slot *cs = (struct chan_slot *)ch;
 
   /* Count exact GP entries required so space is reserved atomically up front. */
+  int l2g = (push_count > 0U && nv_gart_l2_cached_enabled());
+  int has_hw_waits = 0;
   uint32_t need = 1U; /* Step 3 post-submit kpush (gpget_sem + optional sig/MSI) */
   if (wait_count > 0 && wait_sem_vas && wait_sem_vals) {
     for (uint32_t i = 0; i < wait_count; i++) {
       if (wait_sem_vas[i] != 0ULL) {
-        need++;
+        has_hw_waits = 1;
         break;
       }
     }
   }
+  if (has_hw_waits || l2g)
+    need++;
   if (push_lens) {
     for (uint32_t i = 0; i < push_count; i++) {
       if (push_lens[i] > 0U)
@@ -2050,20 +2072,29 @@ int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
     }
   }
 
-  /* 1. Optional batched 64-bit hardware semaphore acquires before pushbufs. */
-  if (wait_count > 0 && wait_sem_vas && wait_sem_vals) {
-    uint32_t w[NV_CHAN_MAX_HW_WAITS * NVC36F_SEM_PKT_WORDS];
+  /* 1. Optional batched 64-bit hardware semaphore acquires + L2 sysmem invalidate. */
+  if (has_hw_waits || l2g) {
+    uint32_t w[(NV_CHAN_MAX_HW_WAITS * NVC36F_SEM_PKT_WORDS) + NVC36F_MEM_OP_PKT_WORDS];
     uint32_t nw = 0;
-    for (uint32_t i = 0; i < wait_count; i++) {
-      uint64_t va = wait_sem_vas[i];
-      if (!va) continue;
-      uint64_t val = wait_sem_vals[i];
-      w[nw++] = push_hdr_inc(NV_SUBCH_HOST, NVC36F_SEM_ADDR_LO, NVC36F_SEM_INC_COUNT);
-      w[nw++] = (uint32_t)(va & NV_U32_MASK);
-      w[nw++] = (uint32_t)(va >> NV_HI32_SHIFT);
-      w[nw++] = (uint32_t)(val & NV_U32_MASK);
-      w[nw++] = (uint32_t)(val >> NV_HI32_SHIFT);
-      w[nw++] = NVC36F_SEM_OP_ACQ_STRICT_GEQ | NVC36F_SEM_PAYLOAD_64BIT;
+    if (has_hw_waits) {
+      for (uint32_t i = 0; i < wait_count; i++) {
+        uint64_t va = wait_sem_vas[i];
+        if (!va) continue;
+        uint64_t val = wait_sem_vals[i];
+        w[nw++] = push_hdr_inc(NV_SUBCH_HOST, NVC36F_SEM_ADDR_LO, NVC36F_SEM_INC_COUNT);
+        w[nw++] = (uint32_t)(va & NV_U32_MASK);
+        w[nw++] = (uint32_t)(va >> NV_HI32_SHIFT);
+        w[nw++] = (uint32_t)(val & NV_U32_MASK);
+        w[nw++] = (uint32_t)(val >> NV_HI32_SHIFT);
+        w[nw++] = NVC36F_SEM_OP_ACQ_STRICT_GEQ | NVC36F_SEM_PAYLOAD_64BIT;
+      }
+    }
+    if (l2g) {
+      w[nw++] = push_hdr_inc(NV_SUBCH_HOST, NVC36F_MEM_OP_A, NVC36F_MEM_OP_INC_COUNT);
+      w[nw++] = 0U;
+      w[nw++] = 0U;
+      w[nw++] = 0U;
+      w[nw++] = NVC36F_MEM_OP_D_OP_L2_SYSMEM_INVALIDATE;
     }
     if (nw > 0) {
       uint64_t pb = kpush_emit_words(cs, w, nw);
@@ -2080,7 +2111,7 @@ int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
     }
   }
 
-  /* 3. Post-submit GPGet release (WFI=DIS) + optional WFI sem + SYS_MEMBAR + MSI. */
+  /* 3. Post-submit GPGet release (WFI=DIS) + L2 flush + WFI sem + SYS_MEMBAR + MSI. */
   {
     uint32_t w[NVC36F_SIG_MSI_MAX_WORDS];
     uint32_t nw = 0;
@@ -2092,6 +2123,22 @@ int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
       w[nw++] = post_gp_get;
       w[nw++] = 0U;
       w[nw++] = NVC36F_SEM_OP_RELEASE; /* 32-bit, WFI=DIS (nvif_chanc36f_sem_release) */
+    }
+    if (l2g && sig_sem_va != 0) {
+      w[nw++] = push_hdr_inc(NV_SUBCH_HOST, NVC36F_WFI, 1U);
+      w[nw++] = NVC36F_WFI_SCOPE_ALL;
+      if (__atomic_load_n(&g_nv_gart_l2_flush_dirty, __ATOMIC_ACQUIRE)) {
+        w[nw++] = push_hdr_inc(NV_SUBCH_HOST, NVC36F_MEM_OP_A, NVC36F_MEM_OP_INC_COUNT);
+        w[nw++] = 0U;
+        w[nw++] = 0U;
+        w[nw++] = 0U;
+        w[nw++] = NVC36F_MEM_OP_D_OP_L2_FLUSH_DIRTY;
+      }
+      w[nw++] = push_hdr_inc(NV_SUBCH_HOST, NVC36F_MEM_OP_A, NVC36F_MEM_OP_INC_COUNT);
+      w[nw++] = 0U;
+      w[nw++] = 0U;
+      w[nw++] = NVC36F_MEM_OP_C_SYS_MEMBAR;
+      w[nw++] = NVC36F_MEM_OP_D_OP_MEMBAR;
     }
     if (sig_sem_va != 0) {
       w[nw++] = push_hdr_inc(NV_SUBCH_HOST, NVC36F_SEM_ADDR_LO, NVC36F_SEM_INC_COUNT);
@@ -2206,6 +2253,123 @@ static uint64_t chan_wait_msi_or_diag(const struct nv_hw_info *hw,
     uart_puts("\n");
   }
   return cur;
+}
+
+static void chan_probe_gart_l2_cached(struct nv_vmm *vmm, struct nv_channel *ch,
+                                      uint32_t ce_cls, uint64_t pb_va,
+                                      uint32_t *pb, uint64_t sem_va,
+                                      uint32_t sem_slot, uint64_t base_sem,
+                                      const struct nv_gart_bo *src_bo,
+                                      const struct nv_gart_bo *dst_bo,
+                                      uint64_t vrm_va, uint32_t dwords,
+                                      uint32_t pat_base, uint32_t pat_stride,
+                                      uint64_t timeout_us) {
+  constexpr uint64_t SRC_VA_C = 0x10500000ULL;
+  constexpr uint64_t DST_VA_C = 0x10600000ULL;
+
+  if (nv_mmu_map_range(vmm, SRC_VA_C, NV_PAGE_4K, NV_PAGE_4K,
+                       NV_MEM_TARGET_SYSMEM_CACHED, src_bo->contig_phys,
+                       src_bo, 0, 0, 0, 0) != 0) {
+    uart_puts("[NV M3] GART L2-cached map SRC_VA_C failed (auto-fallback=0)\n");
+    return;
+  }
+  if (nv_mmu_map_range(vmm, DST_VA_C, NV_PAGE_4K, NV_PAGE_4K,
+                       NV_MEM_TARGET_SYSMEM_CACHED, dst_bo->contig_phys,
+                       dst_bo, 0, 0, 0, 0) != 0) {
+    nv_mmu_unmap_range(vmm, SRC_VA_C, NV_PAGE_4K);
+    uart_puts("[NV M3] GART L2-cached map DST_VA_C failed (auto-fallback=0)\n");
+    return;
+  }
+
+  uint32_t nw = 0;
+  pb[nw++] = push_hdr_inc(NV_SUBCH_CE, NVC56F_SET_OBJECT, 1U);
+  pb[nw++] = ce_cls;
+  nw += ce_emit_copy(&pb[nw], SRC_VA_C, vrm_va, (uint32_t)NV_PAGE_4K);
+  nw += ce_emit_copy(&pb[nw], vrm_va, DST_VA_C, (uint32_t)NV_PAGE_4K);
+  uint32_t pb_bytes = nw * NV_DWORD_BYTES;
+  nv_mmu_flush_tlb(vmm);
+
+  volatile uint32_t *src = (volatile uint32_t *)phys_to_virt(src_bo->contig_phys);
+  volatile uint32_t *dst = (volatile uint32_t *)phys_to_virt(dst_bo->contig_phys);
+  uint64_t csem = base_sem;
+  int ok = 0;
+
+  for (int mode = 0; mode < 2 && !ok; mode++) {
+    __atomic_store_n(&g_nv_gart_l2_flush_dirty, mode, __ATOMIC_RELEASE);
+    nv_gart_l2_cached_set(1);
+
+    uint32_t bad_cnt[2] = {0, 0};
+    uint32_t first_idx[2] = {0, 0};
+    uint32_t first_got[2] = {0, 0};
+    uint32_t first_exp[2] = {0, 0};
+    int sub_err = 0;
+
+    for (int pass = 0; pass < 2; pass++) {
+      for (uint32_t i = 0; i < dwords; i++) {
+        uint32_t pat = pat_base ^ (i * pat_stride);
+        src[i] = pass ? ~pat : pat;
+        dst[i] = 0U;
+      }
+      uint64_t tgt = ++csem;
+      int rc = nv_chan_submit(ch, &pb_va, &pb_bytes, 1U, 0ULL, 0ULL,
+                              sem_va, tgt, 1, 0);
+      if (rc == 0)
+        rc = nv_sync_wait_sem_slot(sem_slot, tgt, timeout_us);
+      if (rc != 0) {
+        sub_err = rc;
+        break;
+      }
+      for (uint32_t i = 0; i < dwords; i++) {
+        uint32_t pat = pat_base ^ (i * pat_stride);
+        uint32_t exp = pass ? ~pat : pat;
+        uint32_t got = dst[i];
+        if (got != exp) {
+          if (bad_cnt[pass] == 0U) {
+            first_idx[pass] = i;
+            first_got[pass] = got;
+            first_exp[pass] = exp;
+          }
+          bad_cnt[pass]++;
+        }
+      }
+    }
+
+    if (sub_err == 0 && bad_cnt[0] == 0U && bad_cnt[1] == 0U) {
+      uart_puts("[NV M3] GART L2-cached (VOL=0) coherency probe PASS (mode=");
+      uart_puts(mode ? "L2_FLUSH_DIRTY" : "SYS_MEMBAR");
+      uart_puts(")\n");
+      ok = 1;
+    } else {
+      uart_puts("[NV M3] GART L2-cached (VOL=0) probe FAIL mode=");
+      uart_puts(mode ? "L2_FLUSH_DIRTY" : "SYS_MEMBAR");
+      uart_puts(" rc="); print_int(sub_err);
+      uart_puts(" p1_bad="); print_int((int)bad_cnt[0]);
+      if (bad_cnt[0]) {
+        uart_puts("(@"); print_int((int)first_idx[0]);
+        uart_puts(" got=0x"); uart_print_hex(first_got[0]);
+        uart_puts(" exp=0x"); uart_print_hex(first_exp[0]);
+        uart_puts(")");
+      }
+      uart_puts(" p2_bad="); print_int((int)bad_cnt[1]);
+      if (bad_cnt[1]) {
+        uart_puts("(@"); print_int((int)first_idx[1]);
+        uart_puts(" got=0x"); uart_print_hex(first_got[1]);
+        uart_puts(" exp=0x"); uart_print_hex(first_exp[1]);
+        uart_puts(")");
+      }
+      uart_puts("\n");
+    }
+  }
+
+  if (!ok) {
+    nv_gart_l2_cached_set(0);
+    __atomic_store_n(&g_nv_gart_l2_flush_dirty, 0, __ATOMIC_RELEASE);
+    uart_puts("[NV M3] GART L2-cached auto-fallback -> VOL=1 UNCACHED\n");
+  }
+
+  nv_mmu_unmap_range(vmm, DST_VA_C, NV_PAGE_4K);
+  nv_mmu_unmap_range(vmm, SRC_VA_C, NV_PAGE_4K);
+  nv_mmu_flush_tlb(vmm);
 }
 
 int nv_chan_selftest_ce(void) {
@@ -2413,6 +2577,14 @@ int nv_chan_selftest_ce(void) {
   uart_puts("/");
   print_int((int)ch->gpfifo_put);
   uart_puts(")\n");
+
+  if (hw->mmu_ver == NV_MMU_VER_2 || !nv_arch_is_hopper_plus(hw->arch)) {
+    chan_probe_gart_l2_cached(&vmm, ch, actual_ce_cls, PB_VA, pb,
+                              sem_va, sem_slot, CE_SEM_TARGET,
+                              &src_bo, &dst_bo, VRM_VA, TEST_DWORDS,
+                              TEST_PATTERN_BASE, TEST_PATTERN_STRIDE,
+                              SELFTEST_TIMEOUT_US);
+  }
 
   /* M4: Verify GR golden context + channel PROMOTE_CTX + 3D class + sem + MSI. */
   struct nv_gart_bo gr_pb_bo = {0};

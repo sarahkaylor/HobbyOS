@@ -2505,7 +2505,7 @@ static int l_thr_futex(struct process *p, struct trap_frame *tf) {
       extern void sched_wake_sync(int idx);
       sched_wake_sync(ev.woke_pids[0]);
     } else if (woke > 0)
-      sched_wake_idle_cpu();
+      (void)sched_kick_idle_cpus(woke);
 #ifdef RW_FUTXW
     futxw_wake(p, uaddr, val, fx_parked, fx_pre, futxw_word(p, uaddr), woke,
                &ev, tf->elr);
@@ -2583,7 +2583,7 @@ static int l_thr_futex(struct process *p, struct trap_frame *tf) {
     ev.res = moved;
     spinlock_release_irqrestore(&proc_lock, flags);
     if (woke + moved > 0)
-      sched_wake_idle_cpu();
+      (void)sched_kick_idle_cpus(woke > 0 ? woke : 1);
     futex_trace_note(&ev);
     tf->regs[0] = (uint64_t)(int64_t)(woke + moved);
     return 1;
