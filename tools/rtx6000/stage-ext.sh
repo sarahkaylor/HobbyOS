@@ -302,6 +302,26 @@ for xlib in libudev.so.1 libasound.so.2 libpulse.so.0 libpulse-simple.so.0; do
 done
 [ -f "$DEST/LIB64/libudev.so.1" ] && say "staged xcompat audio/udev shims into $DEST/LIB64"
 
+# 7b. HobbyOS Remote Desktop daemon (hbrdpd) + web client assets (/EXT/hbrdp/)
+HBRDP_OUT="$ROOT/src/user/hbrdp/out/hbrdpd"
+if [ -z "${HBRDP_BIN:-}" ] && [ ! -x "$HBRDP_OUT" ] && [ -x "$ROOT/src/user/hbrdp/build.sh" ]; then
+  if [ -f "${DEPS_PREFIX:-/tmp/hbrdp-deps-prefix}/lib/libx264.a" ]; then
+    bash "$ROOT/src/user/hbrdp/build.sh" || true
+  fi
+fi
+HBRDP_SRC="${HBRDP_BIN:-$HBRDP_OUT}"
+if [ -x "$HBRDP_SRC" ]; then
+  mkdir -p "$DEST/EXT/hbrdp"
+  cp -f "$HBRDP_SRC" "$DEST/EXT/hbrdp/hbrdpd"
+  chmod 0755 "$DEST/EXT/hbrdp/hbrdpd"
+  say "staged hbrdpd -> $DEST/EXT/hbrdp/hbrdpd"
+fi
+if [ -d "$ROOT/src/user/hbrdp/www" ]; then
+  mkdir -p "$DEST/EXT/hbrdp/www"
+  rsync -aL --delete "$ROOT/src/user/hbrdp/www/" "$DEST/EXT/hbrdp/www/"
+  say "staged hbrdp web client -> $DEST/EXT/hbrdp/www"
+fi
+
 # Ensure all staged files are world-readable for NFS all_squash exports
 chmod -R a+rX "$DEST/CP" "$DEST/LIB64" "$DEST/EXT"
 

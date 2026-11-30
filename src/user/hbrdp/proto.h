@@ -1,0 +1,194 @@
+/* src/user/hbrdp/proto.h — Locked Contract B wire protocol shared by hbrdpd and web-client.
+ *
+ * All multi-byte integers and IEEE-754 floats on the wire are little-endian
+ * and all wire structs are __attribute__((packed)).
+ */
+#ifndef HBRDP_PROTO_H
+#define HBRDP_PROTO_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Default listen ports (overrideable via CLI flags for testing). */
+#define HBRDP_DEFAULT_HTTP_PORT   8080
+#define HBRDP_DEFAULT_HTTPS_PORT  8443
+
+/* Default persistent paths on HobbyOS. */
+#define HBRDP_DEFAULT_AUTH_DB     "/EXT/hbrdp/auth.db"
+#define HBRDP_DEFAULT_WWW_DIR     "/EXT/hbrdp/www"
+
+/* Auth cookie name & token/hash hex lengths. */
+#define HBRDP_SESSION_COOKIE      "hbrdp_sid"
+#define HBRDP_SID_HEX_LEN         64
+#define HBRDP_SALT_HEX_LEN        32
+#define HBRDP_HASH_HEX_LEN        64
+#define HBRDP_PBKDF2_ITERS        100000
+
+/* Server -> Client message types (hbrdp_ws_hdr.type). */
+enum hbrdp_s2c_type {
+  HBRDP_MSG_VIDEO_FRAME = 1,
+  HBRDP_MSG_HELLO_ACK   = 2,
+  HBRDP_MSG_PONG        = 3,
+  HBRDP_MSG_STATS       = 4,
+};
+
+/* Video codec IDs (hbrdp_ws_hdr.codec / CLIENT_HELLO.pref_codec). */
+enum hbrdp_codec_id {
+  HBRDP_CODEC_AUTO         = 0,
+  HBRDP_CODEC_H264_ANNEXB  = 1,
+  HBRDP_CODEC_MJPEG_SLICES = 2,
+};
+
+/* Video frame flags (hbrdp_ws_hdr.flags). */
+#define HBRDP_FLAG_KEYFRAME  (1u << 0)
+#define HBRDP_FLAG_IS_3D     (1u << 1)
+
+/* Client capability bits (CLIENT_HELLO.caps). */
+#define HBRDP_CAP_WEBCODECS  (1u << 0)
+#define HBRDP_CAP_WASM_SIMD  (1u << 1)
+
+/* Server capability bits (HELLO_ACK.server_caps). */
+#define HBRDP_SCAP_H264      (1u << 0)
+#define HBRDP_SCAP_MJPEG     (1u << 1)
+
+/* Server -> Client 24-byte binary WebSocket frame header. */
+struct __attribute__((packed)) hbrdp_ws_hdr {
+  uint8_t  type;           /* [0]    enum hbrdp_s2c_type */
+  uint8_t  codec;          /* [1]    enum hbrdp_codec_id */
+  uint8_t  flags;          /* [2]    HBRDP_FLAG_* */
+  uint8_t  reserved;       /* [3]    0 */
+  uint32_t seq;            /* [4..7] frame/message sequence */
+  uint16_t width;          /* [8..9]  pixels */
+  uint16_t height;         /* [10..11] pixels */
+  uint64_t capture_ts_us;  /* [12..19] CLOCK_MONOTONIC microseconds */
+  uint32_t payload_len;    /* [20..23] bytes immediately following header */
+};
+
+/* Payload for HBRDP_MSG_HELLO_ACK (8 bytes). */
+struct __attribute__((packed)) hbrdp_hello_ack {
+  uint8_t  codec;            /* [0]    negotiated HBRDP_CODEC_* */
+  uint8_t  target_fps;       /* [1]    negotiated target FPS */
+  uint16_t max_bitrate_mbps; /* [2..3] negotiated max bitrate (Mbps) */
+  uint32_t server_caps;      /* [4..7] HBRDP_SCAP_* */
+};
+
+/* Payload for HBRDP_MSG_PONG (8 bytes). */
+struct __attribute__((packed)) hbrdp_pong_payload {
+  uint64_t client_ts_us;     /* [0..7] echoed from CLIENT_PING */
+};
+
+/* Payload for HBRDP_MSG_STATS (32 bytes). */
+struct __attribute__((packed)) hbrdp_ws_stats {
+  float    server_fps;       /* [0..3] */
+  float    encode_ms;        /* [4..7] */
+  float    capture_fps;      /* [8..11] */
+  float    bitrate_mbps;     /* [12..15] */
+  uint32_t frames_sent;      /* [16..19] */
+  uint32_t input_events;     /* [20..23] */
+  uint8_t  codec;            /* [24] */
+  uint8_t  clients;          /* [25] */
+  uint16_t reserved;         /* [26..27] */
+  uint32_t dropped_frames;   /* [28..31] */
+};
+
+/* Payload prefix for HBRDP_CODEC_MJPEG_SLICES video frames:
+ *   struct hbrdp_mjpeg_slices_hdr hdr;
+ *   uint32_t slice_len[hdr.num_slices];
+ *   uint8_t  jpeg_bytes[sum(slice_len)];
+ * Each slice is an independent baseline JPEG strip of dimensions
+ * width x slice_h (last slice height = height - (num_slices - 1) * slice_h).
+ */
+struct __attribute__((packed)) hbrdp_mjpeg_slices_hdr {
+  uint16_t num_slices;
+  uint16_t slice_h;
+};
+
+/* Client -> Server message types. */
+enum hbrdp_c2s_type {
+  HBRDP_C2S_CLIENT_HELLO     = 0x10,
+  HBRDP_C2S_KEY_EVENT        = 0x11,
+  HBRDP_C2S_MOUSE_ABS        = 0x12,
+  HBRDP_C2S_MOUSE_REL        = 0x13,
+  HBRDP_C2S_MOUSE_BTN        = 0x14,
+  HBRDP_C2S_REQUEST_KEYFRAME = 0x15,
+  HBRDP_C2S_PING             = 0x16,
+};
+
+/* 0x10 CLIENT_HELLO (6 bytes). */
+struct __attribute__((packed)) hbrdp_c2s_hello {
+  uint8_t  type;             /* 0x10 */
+  uint8_t  pref_codec;       /* 0=auto, 1=h264, 2=mjpeg */
+  uint8_t  target_fps;       /* 60..90 */
+  uint16_t max_bitrate_mbps; /* e.g. 25 */
+  uint8_t  caps;             /* bit0=webcodecs, bit1=wasm_simd */
+};
+
+/* 0x11 KEY_EVENT (5 bytes). */
+struct __attribute__((packed)) hbrdp_c2s_key {
+  uint8_t  type;             /* 0x11 */
+  uint16_t linux_keycode;    /* Linux evdev KEY_* */
+  uint8_t  pressed;          /* 1=down, 0=up */
+  uint8_t  pad;
+};
+
+/* 0x12 MOUSE_ABS (7 bytes). */
+struct __attribute__((packed)) hbrdp_c2s_mouse_abs {
+  uint8_t  type;             /* 0x12 */
+  uint16_t x_norm;           /* 0..32767 */
+  uint16_t y_norm;           /* 0..32767 */
+  uint8_t  buttons_mask;     /* bit0=left, bit1=right, bit2=middle, bit3=side, bit4=extra */
+  int8_t   wheel;            /* vertical wheel delta (+up / -down) */
+};
+
+/* 0x13 MOUSE_REL (7 bytes). */
+struct __attribute__((packed)) hbrdp_c2s_mouse_rel {
+  uint8_t  type;             /* 0x13 */
+  int16_t  dx;
+  int16_t  dy;
+  uint8_t  buttons_mask;     /* bit0=left, bit1=right, bit2=middle, bit3=side, bit4=extra */
+  int8_t   wheel;
+};
+
+/* 0x14 MOUSE_BTN (5 bytes). */
+struct __attribute__((packed)) hbrdp_c2s_mouse_btn {
+  uint8_t  type;             /* 0x14 */
+  uint16_t linux_btn_code;   /* BTN_LEFT=0x110, BTN_RIGHT=0x111, BTN_MIDDLE=0x112, etc. */
+  uint8_t  pressed;          /* 1=down, 0=up */
+  uint8_t  pad;
+};
+
+/* 0x15 REQUEST_KEYFRAME (1 byte). */
+struct __attribute__((packed)) hbrdp_c2s_req_keyframe {
+  uint8_t  type;             /* 0x15 */
+};
+
+/* 0x16 PING (9 bytes). */
+struct __attribute__((packed)) hbrdp_c2s_ping {
+  uint8_t  type;             /* 0x16 */
+  uint64_t client_ts_us;
+};
+
+/* Compile-time layout assertions (C11 / C++11). */
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(struct hbrdp_ws_hdr) == 24, "hbrdp_ws_hdr must be 24 bytes");
+_Static_assert(sizeof(struct hbrdp_hello_ack) == 8, "hbrdp_hello_ack must be 8 bytes");
+_Static_assert(sizeof(struct hbrdp_pong_payload) == 8, "hbrdp_pong_payload must be 8 bytes");
+_Static_assert(sizeof(struct hbrdp_ws_stats) == 32, "hbrdp_ws_stats must be 32 bytes");
+_Static_assert(sizeof(struct hbrdp_mjpeg_slices_hdr) == 4, "hbrdp_mjpeg_slices_hdr must be 4 bytes");
+_Static_assert(sizeof(struct hbrdp_c2s_hello) == 6, "hbrdp_c2s_hello must be 6 bytes");
+_Static_assert(sizeof(struct hbrdp_c2s_key) == 5, "hbrdp_c2s_key must be 5 bytes");
+_Static_assert(sizeof(struct hbrdp_c2s_mouse_abs) == 7, "hbrdp_c2s_mouse_abs must be 7 bytes");
+_Static_assert(sizeof(struct hbrdp_c2s_mouse_rel) == 7, "hbrdp_c2s_mouse_rel must be 7 bytes");
+_Static_assert(sizeof(struct hbrdp_c2s_mouse_btn) == 5, "hbrdp_c2s_mouse_btn must be 5 bytes");
+_Static_assert(sizeof(struct hbrdp_c2s_req_keyframe) == 1, "hbrdp_c2s_req_keyframe must be 1 byte");
+_Static_assert(sizeof(struct hbrdp_c2s_ping) == 9, "hbrdp_c2s_ping must be 9 bytes");
+#endif
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* HBRDP_PROTO_H */

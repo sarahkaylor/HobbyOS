@@ -1,0 +1,1343 @@
+/* src/user/hbrdp/http_ws.c — HTTP/HTTPS REST + RFC 6455 WebSocket server. */
+#define _GNU_SOURCE
+#include "http_ws.h"
+#include "auth.h"
+#include "capture.h"
+#include "proto.h"
+#include "tls.h"
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <mbedtls/base64.h>
+#include <mbedtls/sha1.h>
+#include <mbedtls/ssl.h>
+
+#define MAX_WS_CLIENTS 16
+#define CTRL_Q_SIZE    16
+#define HTTP_HDR_MAX   16384
+#define HTTP_BODY_MAX  4096
+#define WS_RX_MAX      65536
+#define WS_GUID        "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+struct hbrdp_enc_pkt {
+  atomic_int refcnt;
+  size_t     ws_len;
+  uint8_t    is_keyframe;
+  uint8_t    ws_bytes[]; /* RFC 6455 header + hbrdp_ws_hdr + payload */
+};
+
+struct ws_client {
+  int                    active;
+  uint8_t                codec;
+  uint8_t                target_fps;
+  uint16_t               max_bitrate_mbps;
+  uint8_t                caps;
+  int                    wakeup_pipe[2];
+  pthread_mutex_t        mu;
+  struct hbrdp_enc_pkt  *ctrl_q[CTRL_Q_SIZE];
+  int                    ctrl_head;
+  int                    ctrl_tail;
+  struct hbrdp_enc_pkt  *pending_video;
+  uint8_t                prev_buttons_mask;
+};
+
+struct hbrdp_srv {
+  struct hbrdp_srv_cfg        cfg;
+  struct hbrdp_tls_server     tls;
+  int                         http_listen_fd;
+  int                         https_listen_fd;
+  atomic_int                  stopping;
+
+  pthread_t                   http_accept_thr;
+  pthread_t                   https_accept_thr;
+  int                         http_thr_started;
+  int                         https_thr_started;
+
+  pthread_mutex_t             clients_mu;
+  pthread_cond_t              clients_cv;
+  struct ws_client            clients[MAX_WS_CLIENTS];
+  int                         num_clients;
+  int                         force_idr;
+  uint32_t                    neg_fps;
+  uint32_t                    neg_bitrate_mbps;
+
+  pthread_mutex_t             stats_mu;
+  struct hbrdp_stats_snapshot stats;
+  atomic_uint_fast64_t        tx_frames;
+  atomic_uint_fast64_t        tx_bytes;
+};
+
+struct conn_ctx {
+  struct hbrdp_srv *srv;
+  int               fd;
+  int               is_tls;
+  mbedtls_ssl_context ssl;
+  char              peer_ip[64];
+};
+
+static uint64_t now_us(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+}
+
+static void set_nonblock(int fd, int on) {
+  int fl = fcntl(fd, F_GETFL, 0);
+  if (fl < 0) return;
+  if (on) fl |= O_NONBLOCK;
+  else fl &= ~O_NONBLOCK;
+  (void)fcntl(fd, F_SETFL, fl);
+}
+
+static struct hbrdp_enc_pkt *pkt_create(uint8_t type, uint8_t codec, uint8_t flags,
+                                        uint32_t seq, uint16_t width, uint16_t height,
+                                        uint64_t capture_ts_us,
+                                        const uint8_t *payload, uint32_t payload_len) {
+  size_t body_len = sizeof(struct hbrdp_ws_hdr) + (size_t)payload_len;
+  size_t ws_hdr_len = 2;
+  if (body_len >= 126 && body_len <= 65535)
+    ws_hdr_len = 4;
+  else if (body_len > 65535)
+    ws_hdr_len = 10;
+
+  size_t total_ws = ws_hdr_len + body_len;
+  struct hbrdp_enc_pkt *p = malloc(sizeof(*p) + total_ws);
+  if (!p) return NULL;
+
+  atomic_init(&p->refcnt, 1);
+  p->ws_len = total_ws;
+  p->is_keyframe = (type == HBRDP_MSG_VIDEO_FRAME && (flags & HBRDP_FLAG_KEYFRAME)) ? 1 : 0;
+
+  uint8_t *w = p->ws_bytes;
+  w[0] = 0x82; /* FIN=1, opcode=binary(2) */
+  if (ws_hdr_len == 2) {
+    w[1] = (uint8_t)body_len;
+  } else if (ws_hdr_len == 4) {
+    w[1] = 126;
+    w[2] = (uint8_t)((body_len >> 8) & 0xff);
+    w[3] = (uint8_t)(body_len & 0xff);
+  } else {
+    w[1] = 127;
+    uint64_t bl = (uint64_t)body_len;
+    for (int i = 0; i < 8; i++)
+      w[2 + i] = (uint8_t)((bl >> ((7 - i) * 8)) & 0xff);
+  }
+
+  struct hbrdp_ws_hdr hdr;
+  hdr.type = type;
+  hdr.codec = codec;
+  hdr.flags = flags;
+  hdr.reserved = 0;
+  hdr.seq = seq;
+  hdr.width = width;
+  hdr.height = height;
+  hdr.capture_ts_us = capture_ts_us;
+  hdr.payload_len = payload_len;
+
+  memcpy(w + ws_hdr_len, &hdr, sizeof(hdr));
+  if (payload_len > 0 && payload)
+    memcpy(w + ws_hdr_len + sizeof(hdr), payload, payload_len);
+  return p;
+}
+
+static struct hbrdp_enc_pkt *pkt_ref(struct hbrdp_enc_pkt *p) {
+  if (p) atomic_fetch_add_explicit(&p->refcnt, 1, memory_order_relaxed);
+  return p;
+}
+
+static void pkt_unref(struct hbrdp_enc_pkt *p) {
+  if (!p) return;
+  if (atomic_fetch_sub_explicit(&p->refcnt, 1, memory_order_acq_rel) == 1)
+    free(p);
+}
+
+static void wake_client(struct ws_client *c) {
+  uint8_t b = 1;
+  ssize_t r = write(c->wakeup_pipe[1], &b, 1);
+  (void)r;
+}
+
+static int queue_ctrl_pkt(struct ws_client *c, struct hbrdp_enc_pkt *p) {
+  if (!p) return -1;
+  pthread_mutex_lock(&c->mu);
+  int next = (c->ctrl_tail + 1) % CTRL_Q_SIZE;
+  if (next == c->ctrl_head) {
+    pthread_mutex_unlock(&c->mu);
+    pkt_unref(p);
+    return -1;
+  }
+  c->ctrl_q[c->ctrl_tail] = p;
+  c->ctrl_tail = next;
+  pthread_mutex_unlock(&c->mu);
+  wake_client(c);
+  return 0;
+}
+
+/* Non-blocking transport read/write wrappers.
+ * Return >0 bytes, 0 on clean EOF, -2 on WANT_READ/WANT_WRITE, -1 on error. */
+static ssize_t conn_nb_read(struct conn_ctx *c, uint8_t *buf, size_t len) {
+  if (!c->is_tls) {
+    ssize_t r = recv(c->fd, buf, len, 0);
+    if (r >= 0) return r;
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return -2;
+    return -1;
+  }
+  int r = mbedtls_ssl_read(&c->ssl, buf, len);
+  if (r > 0) return r;
+  if (r == 0 || r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
+  if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) return -2;
+  return -1;
+}
+
+static ssize_t conn_nb_write(struct conn_ctx *c, const uint8_t *buf, size_t len) {
+  if (!c->is_tls) {
+    ssize_t r = send(c->fd, buf, len, MSG_NOSIGNAL);
+    if (r >= 0) return r;
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return -2;
+    return -1;
+  }
+  int r = mbedtls_ssl_write(&c->ssl, buf, len);
+  if (r >= 0) return r;
+  if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) return -2;
+  return -1;
+}
+
+/* Blocking-with-timeout read/write for HTTP request/response phase. */
+static ssize_t conn_read_tmo(struct conn_ctx *c, uint8_t *buf, size_t len, int timeout_ms) {
+  for (;;) {
+    if (c->is_tls && mbedtls_ssl_get_bytes_avail(&c->ssl) > 0)
+      return conn_nb_read(c, buf, len);
+    ssize_t r = conn_nb_read(c, buf, len);
+    if (r != -2) return r;
+    struct pollfd pfd = { .fd = c->fd, .events = POLLIN };
+    int pr = poll(&pfd, 1, timeout_ms);
+    if (pr <= 0) return -1;
+  }
+}
+
+static int conn_write_all_tmo(struct conn_ctx *c, const uint8_t *buf, size_t len,
+                              int timeout_ms) {
+  size_t off = 0;
+  while (off < len) {
+    ssize_t w = conn_nb_write(c, buf + off, len - off);
+    if (w > 0) {
+      off += (size_t)w;
+      continue;
+    }
+    if (w != -2) return -1;
+    struct pollfd pfd = { .fd = c->fd, .events = POLLOUT };
+    int pr = poll(&pfd, 1, timeout_ms);
+    if (pr <= 0) return -1;
+  }
+  return 0;
+}
+
+static int conn_tls_handshake(struct conn_ctx *c, int timeout_ms) {
+  uint64_t deadline = now_us() + (uint64_t)timeout_ms * 1000ull;
+  for (;;) {
+    int r = mbedtls_ssl_handshake(&c->ssl);
+    if (r == 0) return 0;
+    if (r != MBEDTLS_ERR_SSL_WANT_READ && r != MBEDTLS_ERR_SSL_WANT_WRITE)
+      return -1;
+    uint64_t cur = now_us();
+    if (cur >= deadline) return -1;
+    int rem_ms = (int)((deadline - cur) / 1000ull);
+    if (rem_ms < 1) rem_ms = 1;
+    struct pollfd pfd = {
+      .fd = c->fd,
+      .events = (short)(r == MBEDTLS_ERR_SSL_WANT_WRITE ? POLLOUT : POLLIN),
+    };
+    int pr = poll(&pfd, 1, rem_ms);
+    if (pr <= 0) return -1;
+  }
+}
+
+static int ci_strncasecmp(const char *a, const char *b, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    unsigned char ca = (unsigned char)tolower((unsigned char)a[i]);
+    unsigned char cb = (unsigned char)tolower((unsigned char)b[i]);
+    if (ca != cb) return (int)ca - (int)cb;
+    if (ca == 0) return 0;
+  }
+  return 0;
+}
+
+static const char *find_header(const char *hdrs, const char *name, char *out,
+                               size_t out_cap) {
+  size_t nlen = strlen(name);
+  const char *p = hdrs;
+  while (*p) {
+    const char *eol = strstr(p, "\r\n");
+    if (!eol) break;
+    if (eol == p) break;
+    if ((size_t)(eol - p) > nlen + 1 &&
+        ci_strncasecmp(p, name, nlen) == 0 && p[nlen] == ':') {
+      const char *val = p + nlen + 1;
+      while (val < eol && (*val == ' ' || *val == '\t')) val++;
+      const char *end = eol;
+      while (end > val && (end[-1] == ' ' || end[-1] == '\t')) end--;
+      size_t vlen = (size_t)(end - val);
+      if (vlen >= out_cap) vlen = out_cap - 1;
+      memcpy(out, val, vlen);
+      out[vlen] = '\0';
+      return out;
+    }
+    p = eol + 2;
+  }
+  return NULL;
+}
+
+/* Minimal safe JSON string field extractor: finds `"key":"value"` in flat JSON. */
+static int json_get_string(const char *json, const char *key, char *out,
+                           size_t out_cap) {
+  size_t klen = strlen(key);
+  const char *p = json;
+  while (*p) {
+    if (*p != '"') {
+      p++;
+      continue;
+    }
+    p++;
+    if (strncmp(p, key, klen) == 0 && p[klen] == '"') {
+      p += klen + 1;
+      while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+      if (*p != ':') continue;
+      p++;
+      while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+      if (*p != '"') return -1;
+      p++;
+      size_t o = 0;
+      while (*p && *p != '"') {
+        char ch = *p++;
+        if (ch == '\\') {
+          if (!*p) return -1;
+          char esc = *p++;
+          if (esc == 'n') ch = '\n';
+          else if (esc == 'r') ch = '\r';
+          else if (esc == 't') ch = '\t';
+          else ch = esc;
+        }
+        if (o + 1 < out_cap)
+          out[o++] = ch;
+      }
+      if (*p != '"') return -1;
+      out[o] = '\0';
+      return 0;
+    }
+    while (*p && *p != '"') {
+      if (*p == '\\' && p[1]) p += 2;
+      else p++;
+    }
+    if (*p == '"') p++;
+  }
+  return -1;
+}
+
+static void send_http_json(struct conn_ctx *c, int code, const char *status_text,
+                           const char *extra_hdrs, const char *json_body) {
+  size_t blen = json_body ? strlen(json_body) : 0;
+  char hdr[1024];
+  int hlen = snprintf(hdr, sizeof(hdr),
+                      "HTTP/1.1 %d %s\r\n"
+                      "Content-Type: application/json\r\n"
+                      "Content-Length: %zu\r\n"
+                      "Cache-Control: no-store\r\n"
+                      "Connection: close\r\n"
+                      "%s"
+                      "\r\n",
+                      code, status_text, blen, extra_hdrs ? extra_hdrs : "");
+  if (hlen > 0)
+    (void)conn_write_all_tmo(c, (const uint8_t *)hdr, (size_t)hlen, 5000);
+  if (blen > 0)
+    (void)conn_write_all_tmo(c, (const uint8_t *)json_body, blen, 5000);
+}
+
+static const char *mime_for_path(const char *path) {
+  const char *dot = strrchr(path, '.');
+  if (!dot) return "application/octet-stream";
+  if (strcmp(dot, ".html") == 0 || strcmp(dot, ".htm") == 0)
+    return "text/html; charset=utf-8";
+  if (strcmp(dot, ".js") == 0 || strcmp(dot, ".mjs") == 0)
+    return "application/javascript; charset=utf-8";
+  if (strcmp(dot, ".wasm") == 0)
+    return "application/wasm";
+  if (strcmp(dot, ".css") == 0)
+    return "text/css; charset=utf-8";
+  if (strcmp(dot, ".json") == 0)
+    return "application/json";
+  if (strcmp(dot, ".svg") == 0)
+    return "image/svg+xml";
+  if (strcmp(dot, ".png") == 0)
+    return "image/png";
+  if (strcmp(dot, ".ico") == 0)
+    return "image/x-icon";
+  return "application/octet-stream";
+}
+
+static void serve_static_file(struct conn_ctx *c, const char *req_path) {
+  const char *www = c->srv->cfg.www_dir;
+  if (!www || !www[0]) {
+    send_http_json(c, 404, "Not Found", NULL, "{\"error\":\"www dir not configured\"}");
+    return;
+  }
+
+  /* Strip query string if any. */
+  char clean[256];
+  size_t plen = 0;
+  while (req_path[plen] && req_path[plen] != '?' && plen + 1 < sizeof(clean)) {
+    clean[plen] = req_path[plen];
+    plen++;
+  }
+  clean[plen] = '\0';
+
+  if (strcmp(clean, "/") == 0)
+    snprintf(clean, sizeof(clean), "/index.html");
+
+  /* Reject path traversal or backslashes. */
+  if (clean[0] != '/' || strstr(clean, "..") != NULL || strchr(clean, '\\') != NULL) {
+    send_http_json(c, 403, "Forbidden", NULL, "{\"error\":\"forbidden\"}");
+    return;
+  }
+
+  char full[512];
+  snprintf(full, sizeof(full), "%s%s", www, clean);
+  struct stat st;
+  if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) {
+    send_http_json(c, 404, "Not Found", NULL, "{\"error\":\"not found\"}");
+    return;
+  }
+
+  int fd = open(full, O_RDONLY);
+  if (fd < 0) {
+    send_http_json(c, 404, "Not Found", NULL, "{\"error\":\"open failed\"}");
+    return;
+  }
+
+  char hdr[512];
+  int hlen = snprintf(hdr, sizeof(hdr),
+                      "HTTP/1.1 200 OK\r\n"
+                      "Content-Type: %s\r\n"
+                      "Content-Length: %lld\r\n"
+                      "Cache-Control: no-cache\r\n"
+                      "Connection: close\r\n\r\n",
+                      mime_for_path(full), (long long)st.st_size);
+  if (hlen > 0 && conn_write_all_tmo(c, (const uint8_t *)hdr, (size_t)hlen, 5000) == 0) {
+    uint8_t buf[32768];
+    ssize_t nr;
+    while ((nr = read(fd, buf, sizeof(buf))) > 0) {
+      if (conn_write_all_tmo(c, buf, (size_t)nr, 10000) != 0)
+        break;
+    }
+  }
+  close(fd);
+}
+
+static struct ws_client *register_ws_client(struct hbrdp_srv *srv) {
+  pthread_mutex_lock(&srv->clients_mu);
+  struct ws_client *slot = NULL;
+  for (int i = 0; i < MAX_WS_CLIENTS; i++) {
+    if (!srv->clients[i].active) {
+      slot = &srv->clients[i];
+      break;
+    }
+  }
+  if (!slot) {
+    pthread_mutex_unlock(&srv->clients_mu);
+    return NULL;
+  }
+  if (pipe2(slot->wakeup_pipe, O_NONBLOCK | O_CLOEXEC) != 0) {
+    pthread_mutex_unlock(&srv->clients_mu);
+    return NULL;
+  }
+  pthread_mutex_init(&slot->mu, NULL);
+  slot->active = 1;
+  slot->codec = HBRDP_CODEC_H264_ANNEXB;
+  slot->target_fps = (uint8_t)srv->cfg.target_fps;
+  slot->max_bitrate_mbps = (uint16_t)srv->cfg.bitrate_mbps;
+  slot->caps = HBRDP_CAP_WEBCODECS;
+  slot->ctrl_head = 0;
+  slot->ctrl_tail = 0;
+  slot->pending_video = NULL;
+  slot->prev_buttons_mask = 0;
+
+  srv->num_clients++;
+  srv->force_idr = 1;
+  pthread_cond_broadcast(&srv->clients_cv);
+  pthread_mutex_unlock(&srv->clients_mu);
+  return slot;
+}
+
+static void unregister_ws_client(struct hbrdp_srv *srv, struct ws_client *c) {
+  if (!c) return;
+  pthread_mutex_lock(&srv->clients_mu);
+  c->active = 0;
+  if (srv->num_clients > 0)
+    srv->num_clients--;
+  pthread_cond_broadcast(&srv->clients_cv);
+  pthread_mutex_unlock(&srv->clients_mu);
+
+  pthread_mutex_lock(&c->mu);
+  while (c->ctrl_head != c->ctrl_tail) {
+    pkt_unref(c->ctrl_q[c->ctrl_head]);
+    c->ctrl_q[c->ctrl_head] = NULL;
+    c->ctrl_head = (c->ctrl_head + 1) % CTRL_Q_SIZE;
+  }
+  pkt_unref(c->pending_video);
+  c->pending_video = NULL;
+  pthread_mutex_unlock(&c->mu);
+  pthread_mutex_destroy(&c->mu);
+
+  if (c->wakeup_pipe[0] >= 0) close(c->wakeup_pipe[0]);
+  if (c->wakeup_pipe[1] >= 0) close(c->wakeup_pipe[1]);
+  c->wakeup_pipe[0] = -1;
+  c->wakeup_pipe[1] = -1;
+}
+
+static void handle_c2s_message(struct hbrdp_srv *srv, struct ws_client *wc,
+                               const uint8_t *msg, size_t len) {
+  if (len == 0) return;
+  uint8_t type = msg[0];
+  switch (type) {
+  case HBRDP_C2S_CLIENT_HELLO: {
+    if (len < sizeof(struct hbrdp_c2s_hello)) return;
+    struct hbrdp_c2s_hello h;
+    memcpy(&h, msg, sizeof(h));
+
+    uint8_t chosen = HBRDP_CODEC_H264_ANNEXB;
+    if (h.pref_codec == HBRDP_CODEC_MJPEG_SLICES)
+      chosen = HBRDP_CODEC_MJPEG_SLICES;
+    else if (h.pref_codec == HBRDP_CODEC_H264_ANNEXB)
+      chosen = HBRDP_CODEC_H264_ANNEXB;
+    else /* AUTO */
+      chosen = (h.caps & HBRDP_CAP_WEBCODECS) ? HBRDP_CODEC_H264_ANNEXB
+                                              : HBRDP_CODEC_MJPEG_SLICES;
+
+    uint32_t fps = h.target_fps;
+    if (fps < 15) fps = srv->cfg.target_fps;
+    if (fps > 120) fps = 120;
+
+    uint32_t mbps = h.max_bitrate_mbps;
+    if (mbps < 1) mbps = srv->cfg.bitrate_mbps;
+    if (mbps > 50) mbps = 50;
+
+    pthread_mutex_lock(&srv->clients_mu);
+    wc->codec = chosen;
+    wc->target_fps = (uint8_t)fps;
+    wc->max_bitrate_mbps = (uint16_t)mbps;
+    wc->caps = h.caps;
+    srv->neg_fps = fps;
+    srv->neg_bitrate_mbps = mbps;
+    srv->force_idr = 1;
+    pthread_mutex_unlock(&srv->clients_mu);
+
+    uint32_t w = 0, h_px = 0;
+    hbrdp_cap_get_dims(srv->cfg.cap, &w, &h_px);
+
+    struct hbrdp_hello_ack ack;
+    ack.codec = chosen;
+    ack.target_fps = (uint8_t)fps;
+    ack.max_bitrate_mbps = (uint16_t)mbps;
+    ack.server_caps = HBRDP_SCAP_H264 | HBRDP_SCAP_MJPEG;
+
+    struct hbrdp_enc_pkt *p = pkt_create(HBRDP_MSG_HELLO_ACK, chosen, 0, 0,
+                                         (uint16_t)w, (uint16_t)h_px, now_us(),
+                                         (const uint8_t *)&ack, sizeof(ack));
+    (void)queue_ctrl_pkt(wc, p);
+    break;
+  }
+  case HBRDP_C2S_KEY_EVENT: {
+    if (len < sizeof(struct hbrdp_c2s_key)) return;
+    struct hbrdp_c2s_key k;
+    memcpy(&k, msg, sizeof(k));
+    hbrdp_cap_inject_key(srv->cfg.cap, k.linux_keycode, k.pressed);
+    break;
+  }
+  case HBRDP_C2S_MOUSE_ABS: {
+    if (len < sizeof(struct hbrdp_c2s_mouse_abs)) return;
+    struct hbrdp_c2s_mouse_abs m;
+    memcpy(&m, msg, sizeof(m));
+    hbrdp_cap_inject_mouse_abs(srv->cfg.cap, m.x_norm, m.y_norm,
+                               m.buttons_mask, m.wheel, &wc->prev_buttons_mask);
+    break;
+  }
+  case HBRDP_C2S_MOUSE_REL: {
+    if (len < sizeof(struct hbrdp_c2s_mouse_rel)) return;
+    struct hbrdp_c2s_mouse_rel m;
+    memcpy(&m, msg, sizeof(m));
+    hbrdp_cap_inject_mouse_rel(srv->cfg.cap, m.dx, m.dy, m.buttons_mask,
+                               m.wheel, &wc->prev_buttons_mask);
+    break;
+  }
+  case HBRDP_C2S_MOUSE_BTN: {
+    if (len < sizeof(struct hbrdp_c2s_mouse_btn)) return;
+    struct hbrdp_c2s_mouse_btn m;
+    memcpy(&m, msg, sizeof(m));
+    uint8_t bit = 0;
+    if (m.linux_btn_code == 0x110) bit = (uint8_t)(1u << 0);
+    else if (m.linux_btn_code == 0x111) bit = (uint8_t)(1u << 1);
+    else if (m.linux_btn_code == 0x112) bit = (uint8_t)(1u << 2);
+    else if (m.linux_btn_code == 0x113) bit = (uint8_t)(1u << 3);
+    else if (m.linux_btn_code == 0x114) bit = (uint8_t)(1u << 4);
+    if (bit) {
+      if (m.pressed) wc->prev_buttons_mask |= bit;
+      else wc->prev_buttons_mask &= (uint8_t)~bit;
+    }
+    hbrdp_cap_inject_mouse_btn(srv->cfg.cap, m.linux_btn_code, m.pressed);
+    break;
+  }
+  case HBRDP_C2S_REQUEST_KEYFRAME:
+    pthread_mutex_lock(&srv->clients_mu);
+    srv->force_idr = 1;
+    pthread_mutex_unlock(&srv->clients_mu);
+    break;
+  case HBRDP_C2S_PING: {
+    if (len < sizeof(struct hbrdp_c2s_ping)) return;
+    struct hbrdp_c2s_ping pg;
+    memcpy(&pg, msg, sizeof(pg));
+    struct hbrdp_pong_payload pong = { .client_ts_us = pg.client_ts_us };
+    struct hbrdp_enc_pkt *p = pkt_create(HBRDP_MSG_PONG, wc->codec, 0, 0,
+                                         0, 0, now_us(),
+                                         (const uint8_t *)&pong, sizeof(pong));
+    (void)queue_ctrl_pkt(wc, p);
+    break;
+  }
+  default:
+    break;
+  }
+}
+
+static struct hbrdp_enc_pkt *dequeue_next_pkt(struct ws_client *wc) {
+  struct hbrdp_enc_pkt *p = NULL;
+  pthread_mutex_lock(&wc->mu);
+  if (wc->ctrl_head != wc->ctrl_tail) {
+    p = wc->ctrl_q[wc->ctrl_head];
+    wc->ctrl_q[wc->ctrl_head] = NULL;
+    wc->ctrl_head = (wc->ctrl_head + 1) % CTRL_Q_SIZE;
+  } else if (wc->pending_video) {
+    p = wc->pending_video;
+    wc->pending_video = NULL;
+  }
+  pthread_mutex_unlock(&wc->mu);
+  return p;
+}
+
+static void ws_send_ctrl_raw(struct conn_ctx *c, uint8_t opcode,
+                             const uint8_t *payload, size_t len) {
+  if (len > 125) len = 125;
+  uint8_t buf[127];
+  buf[0] = (uint8_t)(0x80u | (opcode & 0x0fu));
+  buf[1] = (uint8_t)len;
+  if (len > 0 && payload) memcpy(buf + 2, payload, len);
+  (void)conn_write_all_tmo(c, buf, 2 + len, 1000);
+}
+
+static void ws_client_loop(struct conn_ctx *c) {
+  struct hbrdp_srv *srv = c->srv;
+  struct ws_client *wc = register_ws_client(srv);
+  if (!wc) return;
+
+  /* Send immediate HELLO_ACK on connect so client knows stream dims right away. */
+  {
+    uint32_t w = 0, h = 0;
+    hbrdp_cap_get_dims(srv->cfg.cap, &w, &h);
+    struct hbrdp_hello_ack ack = {
+      .codec = wc->codec,
+      .target_fps = wc->target_fps,
+      .max_bitrate_mbps = wc->max_bitrate_mbps,
+      .server_caps = HBRDP_SCAP_H264 | HBRDP_SCAP_MJPEG,
+    };
+    (void)queue_ctrl_pkt(wc, pkt_create(HBRDP_MSG_HELLO_ACK, wc->codec, 0, 0,
+                                        (uint16_t)w, (uint16_t)h, now_us(),
+                                        (const uint8_t *)&ack, sizeof(ack)));
+  }
+
+  uint8_t *rx_buf = malloc(WS_RX_MAX);
+  if (!rx_buf) {
+    unregister_ws_client(srv, wc);
+    return;
+  }
+  size_t rx_len = 0;
+
+  struct hbrdp_enc_pkt *cur_pkt = NULL;
+  size_t cur_off = 0;
+  uint64_t last_stats_us = now_us();
+
+  while (!atomic_load(&srv->stopping)) {
+    if (!cur_pkt) {
+      cur_pkt = dequeue_next_pkt(wc);
+      cur_off = 0;
+    }
+
+    /* Try non-blocking write while we have a packet queued. */
+    int want_write = 0;
+    while (cur_pkt) {
+      ssize_t w = conn_nb_write(c, cur_pkt->ws_bytes + cur_off,
+                                cur_pkt->ws_len - cur_off);
+      if (w > 0) {
+        cur_off += (size_t)w;
+        if (cur_off >= cur_pkt->ws_len) {
+          atomic_fetch_add(&srv->tx_bytes, cur_pkt->ws_len);
+          pkt_unref(cur_pkt);
+          cur_pkt = dequeue_next_pkt(wc);
+          cur_off = 0;
+        }
+        continue;
+      }
+      if (w == -2) {
+        want_write = 1;
+        break;
+      }
+      goto done; /* connection closed/error */
+    }
+
+    /* Drain available RX bytes (including buffered TLS plaintext). */
+    int closed = 0;
+    for (;;) {
+      if (rx_len >= WS_RX_MAX) {
+        closed = 1;
+        break;
+      }
+      ssize_t r = conn_nb_read(c, rx_buf + rx_len, WS_RX_MAX - rx_len);
+      if (r > 0) {
+        rx_len += (size_t)r;
+        /* Parse complete WS frames from rx_buf. */
+        size_t pos = 0;
+        while (rx_len - pos >= 2) {
+          const uint8_t *f = rx_buf + pos;
+          uint8_t b0 = f[0], b1 = f[1];
+          uint8_t opcode = b0 & 0x0fu;
+          int masked = (b1 & 0x80u) != 0;
+          uint64_t plen = b1 & 0x7fu;
+          size_t hlen = 2;
+          if (plen == 126) {
+            if (rx_len - pos < 4) break;
+            plen = ((uint64_t)f[2] << 8) | f[3];
+            hlen = 4;
+          } else if (plen == 127) {
+            if (rx_len - pos < 10) break;
+            plen = 0;
+            for (int i = 0; i < 8; i++)
+              plen = (plen << 8) | f[2 + i];
+            hlen = 10;
+          }
+          if (plen > WS_RX_MAX - 16) {
+            closed = 1;
+            break;
+          }
+          size_t mask_len = masked ? 4 : 0;
+          size_t frame_total = hlen + mask_len + (size_t)plen;
+          if (rx_len - pos < frame_total) break;
+
+          uint8_t *payload = rx_buf + pos + hlen + mask_len;
+          if (masked) {
+            const uint8_t *mk = f + hlen;
+            for (size_t i = 0; i < (size_t)plen; i++)
+              payload[i] ^= mk[i & 3u];
+          }
+
+          if (opcode == 0x08) {
+            ws_send_ctrl_raw(c, 0x08, NULL, 0);
+            closed = 1;
+            break;
+          } else if (opcode == 0x09) {
+            ws_send_ctrl_raw(c, 0x0A, payload, (size_t)plen);
+          } else if (opcode == 0x02 || opcode == 0x00) {
+            handle_c2s_message(srv, wc, payload, (size_t)plen);
+          }
+          pos += frame_total;
+        }
+        if (pos > 0) {
+          if (pos < rx_len)
+            memmove(rx_buf, rx_buf + pos, rx_len - pos);
+          rx_len -= pos;
+        }
+        if (closed) break;
+        if (c->is_tls && mbedtls_ssl_get_bytes_avail(&c->ssl) > 0)
+          continue;
+        continue;
+      }
+      if (r == 0) {
+        closed = 1;
+        break;
+      }
+      break; /* -2 WANT_READ */
+    }
+    if (closed) break;
+
+    /* Periodic STATS packet every 500ms. */
+    uint64_t cur_us = now_us();
+    if (cur_us - last_stats_us >= 500000ull) {
+      last_stats_us = cur_us;
+      struct hbrdp_stats_snapshot snap;
+      pthread_mutex_lock(&srv->stats_mu);
+      snap = srv->stats;
+      pthread_mutex_unlock(&srv->stats_mu);
+
+      struct hbrdp_ws_stats ws_st;
+      memset(&ws_st, 0, sizeof(ws_st));
+      ws_st.server_fps = snap.server_fps;
+      ws_st.encode_ms = snap.encode_ms;
+      ws_st.capture_fps = snap.capture_fps;
+      ws_st.bitrate_mbps = snap.bitrate_mbps;
+      ws_st.frames_sent = (uint32_t)atomic_load(&srv->tx_frames);
+      ws_st.input_events = (uint32_t)hbrdp_cap_input_count(srv->cfg.cap);
+      ws_st.codec = wc->codec;
+      ws_st.clients = (uint8_t)snap.clients;
+      ws_st.dropped_frames = snap.dropped_frames;
+      (void)queue_ctrl_pkt(wc, pkt_create(HBRDP_MSG_STATS, wc->codec, 0, 0,
+                                          snap.width, snap.height, cur_us,
+                                          (const uint8_t *)&ws_st, sizeof(ws_st)));
+      continue;
+    }
+
+    struct pollfd pfds[2] = {
+      { .fd = c->fd, .events = (short)(POLLIN | (want_write ? POLLOUT : 0)) },
+      { .fd = wc->wakeup_pipe[0], .events = POLLIN },
+    };
+    int pr = poll(pfds, 2, 250);
+    if (pr < 0 && errno != EINTR) break;
+    if (pfds[1].revents & POLLIN) {
+      uint8_t drain[64];
+      while (read(wc->wakeup_pipe[0], drain, sizeof(drain)) > 0) {}
+    }
+    if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+      if (!(pfds[0].revents & POLLIN))
+        break;
+    }
+  }
+
+done:
+  pkt_unref(cur_pkt);
+  free(rx_buf);
+  unregister_ws_client(srv, wc);
+}
+
+static void handle_http_connection(struct conn_ctx *c) {
+  struct hbrdp_srv *srv = c->srv;
+  set_nonblock(c->fd, 1);
+
+  if (c->is_tls) {
+    if (conn_tls_handshake(c, 5000) != 0)
+      return;
+  }
+
+  char *req_buf = malloc(HTTP_HDR_MAX + HTTP_BODY_MAX + 1);
+  if (!req_buf) return;
+
+  size_t req_len = 0;
+  char *hdr_end = NULL;
+  while (req_len < HTTP_HDR_MAX) {
+    ssize_t r = conn_read_tmo(c, (uint8_t *)req_buf + req_len,
+                              HTTP_HDR_MAX - req_len, 8000);
+    if (r <= 0) {
+      free(req_buf);
+      return;
+    }
+    req_len += (size_t)r;
+    req_buf[req_len] = '\0';
+    hdr_end = strstr(req_buf, "\r\n\r\n");
+    if (hdr_end) break;
+  }
+  if (!hdr_end) {
+    send_http_json(c, 400, "Bad Request", NULL, "{\"error\":\"bad headers\"}");
+    free(req_buf);
+    return;
+  }
+
+  size_t hdr_bytes = (size_t)(hdr_end - req_buf) + 4;
+  size_t body_have = req_len - hdr_bytes;
+
+  /* Parse request line: METHOD PATH HTTP/1.x */
+  char *line_end = strstr(req_buf, "\r\n");
+  if (!line_end) {
+    free(req_buf);
+    return;
+  }
+  *line_end = '\0';
+  char method[16] = {0}, path[256] = {0};
+  if (sscanf(req_buf, "%15s %255s", method, path) != 2) {
+    send_http_json(c, 400, "Bad Request", NULL, "{\"error\":\"bad request line\"}");
+    free(req_buf);
+    return;
+  }
+  const char *hdrs = line_end + 2;
+
+  /* Read Content-Length body if present. */
+  char cl_str[32] = {0};
+  size_t content_len = 0;
+  if (find_header(hdrs, "Content-Length", cl_str, sizeof(cl_str))) {
+    long v = strtol(cl_str, NULL, 10);
+    if (v > 0 && v <= HTTP_BODY_MAX) content_len = (size_t)v;
+    else if (v > HTTP_BODY_MAX) {
+      send_http_json(c, 413, "Payload Too Large", NULL, "{\"error\":\"body too large\"}");
+      free(req_buf);
+      return;
+    }
+  }
+  char *body = req_buf + hdr_bytes;
+  while (body_have < content_len) {
+    ssize_t r = conn_read_tmo(c, (uint8_t *)body + body_have,
+                              content_len - body_have, 5000);
+    if (r <= 0) {
+      free(req_buf);
+      return;
+    }
+    body_have += (size_t)r;
+  }
+  body[content_len] = '\0';
+
+  char cookie_hdr[512] = {0};
+  find_header(hdrs, "Cookie", cookie_hdr, sizeof(cookie_hdr));
+
+  char authed_user[HBRDP_AUTH_MAX_USER + 1] = {0};
+  int is_authed = hbrdp_auth_check_cookie(cookie_hdr, authed_user,
+                                          sizeof(authed_user));
+
+  /* Strip query string for route matching. */
+  char route[256];
+  snprintf(route, sizeof(route), "%s", path);
+  char *q = strchr(route, '?');
+  if (q) *q = '\0';
+
+  if (strcmp(method, "GET") == 0 && strcmp(route, "/api/auth/status") == 0) {
+    int inited = hbrdp_auth_is_initialized();
+    char jbuf[256];
+    snprintf(jbuf, sizeof(jbuf),
+             "{\"initialized\":%s,\"authenticated\":%s,\"username\":\"%s\"}",
+             inited ? "true" : "false",
+             is_authed ? "true" : "false",
+             is_authed ? authed_user : "");
+    send_http_json(c, 200, "OK", NULL, jbuf);
+  } else if (strcmp(method, "POST") == 0 && strcmp(route, "/api/auth/setup") == 0) {
+    char user[HBRDP_AUTH_MAX_USER + 2] = {0};
+    char pass[HBRDP_AUTH_MAX_PASS + 2] = {0};
+    if (json_get_string(body, "username", user, sizeof(user)) != 0 ||
+        json_get_string(body, "password", pass, sizeof(pass)) != 0) {
+      send_http_json(c, 400, "Bad Request", NULL, "{\"error\":\"missing username or password\"}");
+    } else {
+      char sid[HBRDP_SID_HEX_LEN + 1];
+      int rc = hbrdp_auth_setup(user, pass, sid, sizeof(sid));
+      if (rc == HBRDP_AUTH_OK) {
+        char set_cookie[256], jbuf[192];
+        snprintf(set_cookie, sizeof(set_cookie),
+                 "Set-Cookie: %s=%s; HttpOnly; SameSite=Strict; Path=/\r\n",
+                 HBRDP_SESSION_COOKIE, sid);
+        snprintf(jbuf, sizeof(jbuf), "{\"ok\":true,\"username\":\"%s\"}", user);
+        send_http_json(c, 200, "OK", set_cookie, jbuf);
+      } else if (rc == HBRDP_AUTH_ERR_EXISTS) {
+        send_http_json(c, 409, "Conflict", NULL, "{\"error\":\"already initialized\"}");
+      } else if (rc == HBRDP_AUTH_ERR_INVALID) {
+        send_http_json(c, 400, "Bad Request", NULL, "{\"error\":\"invalid username or password\"}");
+      } else {
+        send_http_json(c, 500, "Internal Server Error", NULL, "{\"error\":\"auth db write failed\"}");
+      }
+    }
+  } else if (strcmp(method, "POST") == 0 && strcmp(route, "/api/auth/login") == 0) {
+    char user[HBRDP_AUTH_MAX_USER + 2] = {0};
+    char pass[HBRDP_AUTH_MAX_PASS + 2] = {0};
+    if (json_get_string(body, "username", user, sizeof(user)) != 0 ||
+        json_get_string(body, "password", pass, sizeof(pass)) != 0) {
+      send_http_json(c, 400, "Bad Request", NULL, "{\"error\":\"missing username or password\"}");
+    } else {
+      char sid[HBRDP_SID_HEX_LEN + 1];
+      int retry_after = 0;
+      int rc = hbrdp_auth_login(user, pass, c->peer_ip, sid, sizeof(sid),
+                                &retry_after);
+      if (rc == HBRDP_AUTH_OK) {
+        char set_cookie[256], jbuf[192];
+        snprintf(set_cookie, sizeof(set_cookie),
+                 "Set-Cookie: %s=%s; HttpOnly; SameSite=Strict; Path=/\r\n",
+                 HBRDP_SESSION_COOKIE, sid);
+        snprintf(jbuf, sizeof(jbuf), "{\"ok\":true,\"username\":\"%s\"}", user);
+        send_http_json(c, 200, "OK", set_cookie, jbuf);
+      } else {
+        char extra[64] = {0};
+        if (retry_after > 0)
+          snprintf(extra, sizeof(extra), "Retry-After: %d\r\n", retry_after);
+        send_http_json(c, 401, "Unauthorized", extra,
+                       rc == HBRDP_AUTH_ERR_THROTTLE
+                         ? "{\"error\":\"too many attempts\"}"
+                         : "{\"error\":\"invalid credentials\"}");
+      }
+    }
+  } else if (strcmp(method, "POST") == 0 && strcmp(route, "/api/auth/logout") == 0) {
+    hbrdp_auth_logout_cookie(cookie_hdr);
+    char clear_cookie[128];
+    snprintf(clear_cookie, sizeof(clear_cookie),
+             "Set-Cookie: %s=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0\r\n",
+             HBRDP_SESSION_COOKIE);
+    send_http_json(c, 200, "OK", clear_cookie, "{\"ok\":true}");
+  } else if (strcmp(method, "GET") == 0 && strcmp(route, "/api/stats") == 0) {
+    if (!is_authed) {
+      send_http_json(c, 401, "Unauthorized", NULL, "{\"error\":\"unauthorized\"}");
+    } else {
+      struct hbrdp_stats_snapshot st;
+      pthread_mutex_lock(&srv->stats_mu);
+      st = srv->stats;
+      pthread_mutex_unlock(&srv->stats_mu);
+
+      uint64_t fs = atomic_load(&srv->tx_frames);
+      uint64_t bs = atomic_load(&srv->tx_bytes);
+      uint64_t evs = hbrdp_cap_input_count(srv->cfg.cap);
+
+      char jbuf[512];
+      snprintf(jbuf, sizeof(jbuf),
+               "{\"server_fps\":%.2f,\"encode_ms\":%.2f,\"capture_fps\":%.2f,"
+               "\"bitrate_mbps\":%.2f,\"codec\":\"%s\",\"width\":%u,\"height\":%u,"
+               "\"frames_sent\":%llu,\"bytes_sent\":%llu,\"clients\":%u,"
+               "\"input_events\":%llu}",
+               st.server_fps, st.encode_ms, st.capture_fps, st.bitrate_mbps,
+               st.codec == HBRDP_CODEC_MJPEG_SLICES ? "mjpeg" : "h264",
+               (unsigned)st.width, (unsigned)st.height,
+               (unsigned long long)fs, (unsigned long long)bs,
+               (unsigned)st.clients, (unsigned long long)evs);
+      send_http_json(c, 200, "OK", NULL, jbuf);
+    }
+  } else if (strcmp(method, "GET") == 0 && strcmp(route, "/ws") == 0) {
+    if (!is_authed) {
+      send_http_json(c, 401, "Unauthorized", NULL, "{\"error\":\"unauthorized\"}");
+    } else {
+      char ws_key[128] = {0};
+      if (!find_header(hdrs, "Sec-WebSocket-Key", ws_key, sizeof(ws_key))) {
+        send_http_json(c, 400, "Bad Request", NULL, "{\"error\":\"missing Sec-WebSocket-Key\"}");
+      } else {
+        char concat[256];
+        snprintf(concat, sizeof(concat), "%s%s", ws_key, WS_GUID);
+        uint8_t sha[20];
+        mbedtls_sha1((const unsigned char *)concat, strlen(concat), sha);
+        unsigned char accept_b64[64];
+        size_t olen = 0;
+        mbedtls_base64_encode(accept_b64, sizeof(accept_b64), &olen, sha, sizeof(sha));
+        accept_b64[olen] = '\0';
+
+        char resp[512];
+        int rlen = snprintf(resp, sizeof(resp),
+                            "HTTP/1.1 101 Switching Protocols\r\n"
+                            "Upgrade: websocket\r\n"
+                            "Connection: Upgrade\r\n"
+                            "Sec-WebSocket-Accept: %s\r\n\r\n",
+                            (char *)accept_b64);
+        if (rlen > 0 && conn_write_all_tmo(c, (const uint8_t *)resp, (size_t)rlen, 5000) == 0) {
+          free(req_buf);
+          ws_client_loop(c);
+          return;
+        }
+      }
+    }
+  } else if (strcmp(method, "GET") == 0) {
+    serve_static_file(c, path);
+  } else {
+    send_http_json(c, 405, "Method Not Allowed", NULL, "{\"error\":\"method not allowed\"}");
+  }
+
+  free(req_buf);
+}
+
+static void *conn_thread_fn(void *arg) {
+  struct conn_ctx *c = (struct conn_ctx *)arg;
+  handle_http_connection(c);
+  if (c->is_tls) {
+    (void)mbedtls_ssl_close_notify(&c->ssl);
+    mbedtls_ssl_free(&c->ssl);
+  }
+  close(c->fd);
+  free(c);
+  return NULL;
+}
+
+static int open_listen_socket(uint16_t port) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return -1;
+
+  int one = 1;
+  (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  addr.sin_port = htons(port);
+
+  if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+    fprintf(stderr, "[hbrdpd] bind(:%u) failed: %s\n", port, strerror(errno));
+    close(fd);
+    return -1;
+  }
+  if (listen(fd, 16) != 0) {
+    fprintf(stderr, "[hbrdpd] listen(:%u) failed: %s\n", port, strerror(errno));
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+struct accept_args {
+  struct hbrdp_srv *srv;
+  int               listen_fd;
+  int               is_tls;
+};
+
+static void *accept_loop_fn(void *arg) {
+  struct accept_args *aa = (struct accept_args *)arg;
+  struct hbrdp_srv *srv = aa->srv;
+  int lfd = aa->listen_fd;
+  int is_tls = aa->is_tls;
+  free(aa);
+
+  while (!atomic_load(&srv->stopping)) {
+    struct pollfd pfd = { .fd = lfd, .events = POLLIN };
+    int pr = poll(&pfd, 1, 250);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (pr == 0 || !(pfd.revents & POLLIN))
+      continue;
+
+    struct sockaddr_in peer;
+    socklen_t plen = sizeof(peer);
+    int cfd = accept(lfd, (struct sockaddr *)&peer, &plen);
+    if (cfd < 0) continue;
+
+    int one = 1;
+    (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+    struct conn_ctx *c = calloc(1, sizeof(*c));
+    if (!c) {
+      close(cfd);
+      continue;
+    }
+    c->srv = srv;
+    c->fd = cfd;
+    c->is_tls = is_tls;
+    inet_ntop(AF_INET, &peer.sin_addr, c->peer_ip, sizeof(c->peer_ip));
+
+    if (is_tls) {
+      mbedtls_ssl_init(&c->ssl);
+      if (mbedtls_ssl_setup(&c->ssl, &srv->tls.conf) != 0) {
+        mbedtls_ssl_free(&c->ssl);
+        close(cfd);
+        free(c);
+        continue;
+      }
+      mbedtls_ssl_set_bio(&c->ssl, &c->fd, hbrdp_tls_bio_send,
+                          hbrdp_tls_bio_recv, NULL);
+    }
+
+    pthread_t tid;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 256 * 1024);
+    if (pthread_create(&tid, &attr, conn_thread_fn, c) != 0) {
+      if (is_tls) mbedtls_ssl_free(&c->ssl);
+      close(cfd);
+      free(c);
+    }
+    pthread_attr_destroy(&attr);
+  }
+  return NULL;
+}
+
+struct hbrdp_srv *hbrdp_srv_start(const struct hbrdp_srv_cfg *cfg) {
+  if (!cfg) return NULL;
+  struct hbrdp_srv *srv = calloc(1, sizeof(*srv));
+  if (!srv) return NULL;
+  srv->cfg = *cfg;
+  srv->http_listen_fd = -1;
+  srv->https_listen_fd = -1;
+  srv->neg_fps = cfg->target_fps ? cfg->target_fps : 90;
+  srv->neg_bitrate_mbps = cfg->bitrate_mbps ? cfg->bitrate_mbps : 20;
+  atomic_init(&srv->stopping, 0);
+  atomic_init(&srv->tx_frames, 0);
+  atomic_init(&srv->tx_bytes, 0);
+
+  pthread_mutex_init(&srv->clients_mu, NULL);
+  pthread_cond_init(&srv->clients_cv, NULL);
+  pthread_mutex_init(&srv->stats_mu, NULL);
+  for (int i = 0; i < MAX_WS_CLIENTS; i++) {
+    srv->clients[i].wakeup_pipe[0] = -1;
+    srv->clients[i].wakeup_pipe[1] = -1;
+  }
+
+  uint32_t w = 0, h = 0;
+  hbrdp_cap_get_dims(cfg->cap, &w, &h);
+  srv->stats.width = (uint16_t)w;
+  srv->stats.height = (uint16_t)h;
+  srv->stats.codec = HBRDP_CODEC_H264_ANNEXB;
+
+  if (cfg->https_port > 0) {
+    if (hbrdp_tls_init(&srv->tls) != 0) {
+      hbrdp_srv_stop(srv);
+      return NULL;
+    }
+    srv->https_listen_fd = open_listen_socket(cfg->https_port);
+    if (srv->https_listen_fd < 0) {
+      hbrdp_srv_stop(srv);
+      return NULL;
+    }
+  }
+
+  if (cfg->http_port > 0) {
+    srv->http_listen_fd = open_listen_socket(cfg->http_port);
+    if (srv->http_listen_fd < 0) {
+      hbrdp_srv_stop(srv);
+      return NULL;
+    }
+  }
+
+  if (srv->http_listen_fd >= 0) {
+    struct accept_args *aa = calloc(1, sizeof(*aa));
+    aa->srv = srv;
+    aa->listen_fd = srv->http_listen_fd;
+    aa->is_tls = 0;
+    if (pthread_create(&srv->http_accept_thr, NULL, accept_loop_fn, aa) == 0)
+      srv->http_thr_started = 1;
+    else
+      free(aa);
+  }
+
+  if (srv->https_listen_fd >= 0) {
+    struct accept_args *aa = calloc(1, sizeof(*aa));
+    aa->srv = srv;
+    aa->listen_fd = srv->https_listen_fd;
+    aa->is_tls = 1;
+    if (pthread_create(&srv->https_accept_thr, NULL, accept_loop_fn, aa) == 0)
+      srv->https_thr_started = 1;
+    else
+      free(aa);
+  }
+
+  return srv;
+}
+
+void hbrdp_srv_stop(struct hbrdp_srv *srv) {
+  if (!srv) return;
+  atomic_store(&srv->stopping, 1);
+
+  pthread_mutex_lock(&srv->clients_mu);
+  pthread_cond_broadcast(&srv->clients_cv);
+  pthread_mutex_unlock(&srv->clients_mu);
+
+  if (srv->http_thr_started)
+    pthread_join(srv->http_accept_thr, NULL);
+  if (srv->https_thr_started)
+    pthread_join(srv->https_accept_thr, NULL);
+
+  if (srv->http_listen_fd >= 0) close(srv->http_listen_fd);
+  if (srv->https_listen_fd >= 0) close(srv->https_listen_fd);
+  if (srv->tls.ready) hbrdp_tls_free(&srv->tls);
+
+  pthread_mutex_destroy(&srv->clients_mu);
+  pthread_cond_destroy(&srv->clients_cv);
+  pthread_mutex_destroy(&srv->stats_mu);
+  free(srv);
+}
+
+int hbrdp_srv_active_codecs(struct hbrdp_srv *srv, int *want_h264,
+                            int *want_mjpeg, int *force_idr,
+                            uint32_t *target_fps_out,
+                            uint32_t *bitrate_mbps_out) {
+  int h264 = 0, mjpeg = 0;
+  pthread_mutex_lock(&srv->clients_mu);
+  int count = srv->num_clients;
+  for (int i = 0; i < MAX_WS_CLIENTS; i++) {
+    if (!srv->clients[i].active) continue;
+    if (srv->clients[i].codec == HBRDP_CODEC_MJPEG_SLICES) mjpeg = 1;
+    else h264 = 1;
+  }
+  if (force_idr) {
+    *force_idr = srv->force_idr;
+    srv->force_idr = 0;
+  }
+  if (target_fps_out) *target_fps_out = srv->neg_fps;
+  if (bitrate_mbps_out) *bitrate_mbps_out = srv->neg_bitrate_mbps;
+  pthread_mutex_unlock(&srv->clients_mu);
+
+  if (want_h264) *want_h264 = h264;
+  if (want_mjpeg) *want_mjpeg = mjpeg;
+  return count;
+}
+
+void hbrdp_srv_broadcast_frame(struct hbrdp_srv *srv, uint8_t codec,
+                               uint8_t flags, uint32_t seq,
+                               uint16_t width, uint16_t height,
+                               uint64_t capture_ts_us,
+                               const uint8_t *payload, uint32_t payload_len) {
+  struct hbrdp_enc_pkt *pkt = pkt_create(HBRDP_MSG_VIDEO_FRAME, codec, flags,
+                                         seq, width, height, capture_ts_us,
+                                         payload, payload_len);
+  if (!pkt) return;
+
+  int delivered = 0;
+  int dropped_key = 0;
+
+  pthread_mutex_lock(&srv->clients_mu);
+  for (int i = 0; i < MAX_WS_CLIENTS; i++) {
+    struct ws_client *c = &srv->clients[i];
+    if (!c->active || c->codec != codec)
+      continue;
+
+    pthread_mutex_lock(&c->mu);
+    if (c->pending_video) {
+      if (c->pending_video->is_keyframe)
+        dropped_key = 1;
+      pkt_unref(c->pending_video);
+    }
+    c->pending_video = pkt_ref(pkt);
+    pthread_mutex_unlock(&c->mu);
+    wake_client(c);
+    delivered++;
+  }
+  if (dropped_key)
+    srv->force_idr = 1;
+  pthread_mutex_unlock(&srv->clients_mu);
+
+  if (delivered > 0)
+    atomic_fetch_add(&srv->tx_frames, 1);
+  pkt_unref(pkt);
+}
+
+void hbrdp_srv_update_stats(struct hbrdp_srv *srv,
+                            const struct hbrdp_stats_snapshot *st) {
+  pthread_mutex_lock(&srv->stats_mu);
+  srv->stats = *st;
+  pthread_mutex_unlock(&srv->stats_mu);
+}
+
+int hbrdp_srv_wait_for_clients(struct hbrdp_srv *srv, int timeout_ms) {
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  ts.tv_sec += timeout_ms / 1000;
+  ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+  if (ts.tv_nsec >= 1000000000L) {
+    ts.tv_sec++;
+    ts.tv_nsec -= 1000000000L;
+  }
+
+  pthread_mutex_lock(&srv->clients_mu);
+  while (srv->num_clients == 0 && !atomic_load(&srv->stopping)) {
+    int rc = pthread_cond_timedwait(&srv->clients_cv, &srv->clients_mu, &ts);
+    if (rc == ETIMEDOUT) break;
+  }
+  int n = srv->num_clients;
+  int stop = atomic_load(&srv->stopping);
+  pthread_mutex_unlock(&srv->clients_mu);
+  if (stop) return 0;
+  return n > 0 ? 1 : -1;
+}

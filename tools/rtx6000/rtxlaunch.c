@@ -87,6 +87,7 @@ static long rtx_sys_poweroff(long op) {
 }
 
 static char g_nfs_ip[64];
+static int  g_hbrdp_pid = -1;
 
 static void log_line(const char *tag, const char *msg) {
   char buf[256];
@@ -510,6 +511,50 @@ static void maybe_auto_poweroff(void) {
   log_line("AUTOOFF", msg);
 }
 
+static void start_hbrdpd_if_enabled(void) {
+  char flag[16];
+  if (read_first_line("/RTXHBRDP", flag, sizeof(flag)) == 0 && flag[0] == '0') {
+    log_line("HBRDP", "disabled via /RTXHBRDP=0");
+    return;
+  }
+  const char *bin = pick_first("/EXT/hbrdp/hbrdpd", "/CP/EXT/hbrdp/hbrdpd");
+  if (!bin)
+    return;
+  const char *www = file_exists("/EXT/hbrdp/www/index.html")
+                      ? "/EXT/hbrdp/www"
+                      : "/CP/EXT/hbrdp/www";
+  char *hbrdp_env[] = {
+    "LD_LIBRARY_PATH=/LIB64:/CP/LIB64",
+    "HOME=/EXT",
+    NULL
+  };
+  if (check_env(hbrdp_env, "hbrdpd") != 0)
+    return;
+  char *hbrdp_av[] = {
+    (char *)bin,
+    "--http-port", "8080",
+    "--https-port", "8443",
+    "--auth-db", "/EXT/hbrdp/auth.db",
+    "--www-dir", (char *)www,
+    NULL
+  };
+  const int fdmap[3][2] = {{0, 0}, {1, 1}, {2, 2}};
+  g_hbrdp_pid = spawn_ex(bin, hbrdp_av, hbrdp_env, fdmap, 3);
+  char msg[128];
+  snprintf(msg, sizeof(msg), "started %s pid=%d (www=%s)", bin, g_hbrdp_pid, www);
+  log_line("HBRDP", msg);
+}
+
+static void stop_hbrdpd(void) {
+  if (g_hbrdp_pid <= 0)
+    return;
+  kill(g_hbrdp_pid, 15);
+  usleep(100000);
+  int st = 0;
+  waitpid(g_hbrdp_pid, &st, 0);
+  g_hbrdp_pid = -1;
+}
+
 int main(int argc, char **argv) {
   char mode[64] = "probe";
   if (argc > 1 && argv[1][0])
@@ -567,9 +612,21 @@ int main(int argc, char **argv) {
   if (!file_exists("/LIB64/libc.so.6") && file_exists("/CP/LIB64/libc.so.6"))
     vfs_bind("/LIB64", "/CP/LIB64");
 
+  start_hbrdpd_if_enabled();
+
   int rc = 0;
   if (strcmp(mode, "probe") == 0) {
     rc = run_probes();
+  } else if (strcmp(mode, "hbrdp") == 0) {
+    if (g_hbrdp_pid > 0) {
+      int st = 0;
+      waitpid(g_hbrdp_pid, &st, 0);
+      g_hbrdp_pid = -1;
+      rc = st;
+    } else {
+      log_line("HBRDP", "hbrdp mode requested but hbrdpd binary missing");
+      rc = 1;
+    }
   } else if (strcmp(mode, "rimworld") == 0) {
     rc = run_rimworld();
   } else if (strcmp(mode, "cp2077") == 0) {
@@ -586,6 +643,7 @@ int main(int argc, char **argv) {
     rc = 2;
   }
 
+  stop_hbrdpd();
   log_line("DONE", rc == 0 ? "rc=0" : "rc!=0");
   maybe_auto_poweroff();
   return rc == 0 ? 0 : 1;

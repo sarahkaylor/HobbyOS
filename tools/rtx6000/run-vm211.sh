@@ -143,6 +143,31 @@ do_cpdata() {
   if [ -d "$EXPORT_DIR/CP/VK/lib" ]; then
     cp -aL "$EXPORT_DIR/CP/VK"/* "$EXT_TREE/vk/"
   fi
+  local hbrdp_bin=""
+  if [ -n "${HBRDP_BIN:-}" ] && [ -x "$HBRDP_BIN" ]; then
+    hbrdp_bin="$HBRDP_BIN"
+  elif [ -x "$EXPORT_DIR/EXT/hbrdp/hbrdpd" ]; then
+    hbrdp_bin="$EXPORT_DIR/EXT/hbrdp/hbrdpd"
+  elif [ -x "$ROOT/src/user/hbrdp/out/hbrdpd" ]; then
+    hbrdp_bin="$ROOT/src/user/hbrdp/out/hbrdpd"
+  fi
+  if [ -n "$hbrdp_bin" ]; then
+    mkdir -p "$EXT_TREE/hbrdp"
+    cp -f "$hbrdp_bin" "$EXT_TREE/hbrdp/hbrdpd"
+    chmod 0755 "$EXT_TREE/hbrdp/hbrdpd"
+    say "staged hbrdpd into /EXT/hbrdp/hbrdpd"
+  fi
+  local hbrdp_www=""
+  if [ -d "$EXPORT_DIR/EXT/hbrdp/www" ]; then
+    hbrdp_www="$EXPORT_DIR/EXT/hbrdp/www"
+  elif [ -d "$ROOT/src/user/hbrdp/www" ]; then
+    hbrdp_www="$ROOT/src/user/hbrdp/www"
+  fi
+  if [ -n "$hbrdp_www" ]; then
+    mkdir -p "$EXT_TREE/hbrdp/www"
+    cp -aL "$hbrdp_www"/. "$EXT_TREE/hbrdp/www/"
+    say "staged hbrdp www assets into /EXT/hbrdp/www"
+  fi
   rm -f "$CPDATA_IMG"
   truncate -s "$CPDATA_SIZE" "$CPDATA_IMG"
   PATH="/usr/sbin:/sbin:$PATH" mke2fs -q -F -t ext2 -b 4096 -I 256 -O ^dir_index -m 0 \
@@ -190,6 +215,10 @@ do_build_launcher() {
   if [ "$AUTO_POWEROFF" = "1" ]; then
     printf '1\n' > "$OUT/RTXAUTOOFF"
     mcopy -o -i "$DISK_OUT" "$OUT/RTXAUTOOFF" ::/RTXAUTOOFF
+  fi
+  if [ -n "${RTX_HBRDP:-}" ]; then
+    printf '%s\n' "$RTX_HBRDP" > "$OUT/RTXHBRDP"
+    mcopy -o -i "$DISK_OUT" "$OUT/RTXHBRDP" ::/RTXHBRDP
   fi
   mcopy -o -i "$DISK_OUT" "$OUT/XSTART.TXT" ::/XSTART.TXT
 
@@ -267,13 +296,50 @@ do_bench() {
     --min-fps "$BENCH_MIN_FPS" "${extra[@]}"
 }
 
+do_inject_hbrdp() {
+  # Update /hbrdp/{hbrdpd,www/*} inside an existing /EXT ext2 image (e.g. cpdata-reg.img)
+  # without wiping /fw or /pfx. Set RESET_AUTH=1 to remove /hbrdp/auth.db for fresh Gate 3.
+  [ -f "$CPDATA_IMG" ] || die "CPDATA_IMG not found at $CPDATA_IMG"
+  local hbrdp_bin="${HBRDP_BIN:-$EXPORT_DIR/EXT/hbrdp/hbrdpd}"
+  [ -x "$hbrdp_bin" ] || hbrdp_bin="$ROOT/src/user/hbrdp/out/hbrdpd"
+  [ -x "$hbrdp_bin" ] || die "missing hbrdpd binary (set HBRDP_BIN or build src/user/hbrdp)"
+  local hbrdp_www="${HBRDP_WWW:-$EXPORT_DIR/EXT/hbrdp/www}"
+  [ -d "$hbrdp_www" ] || hbrdp_www="$ROOT/src/user/hbrdp/www"
+  [ -d "$hbrdp_www" ] || die "missing hbrdp www directory"
+
+  local cmds
+  cmds="$(mktemp)"
+  {
+    echo "mkdir /hbrdp"
+    echo "mkdir /hbrdp/www"
+    echo "rm /hbrdp/hbrdpd"
+    echo "write $hbrdp_bin /hbrdp/hbrdpd"
+    echo "sif /hbrdp/hbrdpd mode 0100755"
+    if [ "${RESET_AUTH:-0}" = "1" ]; then
+      echo "rm /hbrdp/auth.db"
+    fi
+    for f in "$hbrdp_www"/*; do
+      [ -f "$f" ] || continue
+      local bn
+      bn="$(basename "$f")"
+      echo "rm /hbrdp/www/$bn"
+      echo "write $f /hbrdp/www/$bn"
+      echo "sif /hbrdp/www/$bn mode 0100644"
+    done
+  } > "$cmds"
+  PATH="/usr/sbin:/sbin:$PATH" debugfs -w -f "$cmds" "$CPDATA_IMG" >/dev/null
+  rm -f "$cmds"
+  say "injected hbrdpd + www into $CPDATA_IMG (/hbrdp)"
+}
+
 case "$CMD" in
-  stage)  do_stage ;;
-  cpdata) do_cpdata ;;
-  build)  do_build_launcher ;;
-  export) do_export ;;
-  boot)   do_boot_proxmox ;;
-  bench)  do_bench ;;
-  all)    do_stage; do_cpdata; do_build_launcher; do_export; do_boot_proxmox ;;
-  *)      die "unknown command '$CMD'" ;;
+  stage)        do_stage ;;
+  cpdata)       do_cpdata ;;
+  inject-hbrdp) do_inject_hbrdp ;;
+  build)        do_build_launcher ;;
+  export)       do_export ;;
+  boot)         do_boot_proxmox ;;
+  bench)        do_bench ;;
+  all)          do_stage; do_cpdata; do_build_launcher; do_export; do_boot_proxmox ;;
+  *)            die "unknown command '$CMD'" ;;
 esac
