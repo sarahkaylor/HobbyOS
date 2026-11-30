@@ -1122,7 +1122,6 @@ void process_sleep(void);
 
 // Wake up a specific process.
 void process_wakeup(int pid);
-void process_wakeup_mask(const struct pid_mask *m);
 
 /* C1-k4: readiness notification for poll/select/epoll_wait.  Every state
  * change of a pipe, AF_UNIX socket or eventfd calls poll_notify() with no

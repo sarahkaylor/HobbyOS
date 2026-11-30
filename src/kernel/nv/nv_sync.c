@@ -281,18 +281,6 @@ static void waiter_del(int pid) {
   spinlock_release_irqrestore(&g_waiter_lock, fl);
 }
 
-static inline void waiters_wake_snap(const int *snap, int n) {
-  if (n <= 0)
-    return;
-  struct pid_mask wake;
-  pid_mask_zero(&wake);
-  for (int i = 0; i < n; i++) {
-    if (snap[i] > 0 && snap[i] < MAX_PROCESSES)
-      pid_mask_set(&wake, snap[i]);
-  }
-  process_wakeup_mask(&wake);
-}
-
 static void waiters_wake_all(void) {
   int snap[MAX_SYNC_WAITERS];
   int n = 0;
@@ -307,7 +295,8 @@ static void waiters_wake_all(void) {
     __atomic_store_n(&g_waiter_count, 0U, __ATOMIC_RELEASE);
     spinlock_release_irqrestore(&g_waiter_lock, fl);
   }
-  waiters_wake_snap(snap, n);
+  for (int i = 0; i < n; i++)
+    process_wakeup(snap[i]);
   if (__atomic_load_n(&g_sync_fd_live, __ATOMIC_RELAXED) > 0U)
     poll_notify_obj(&g_sync_poll_key);
 }
@@ -339,7 +328,8 @@ static void waiters_wake_syncobj(uint32_t syncobj_idx, int is_attach) {
     __atomic_store_n(&g_waiter_count, rem, __ATOMIC_RELEASE);
     spinlock_release_irqrestore(&g_waiter_lock, fl);
   }
-  waiters_wake_snap(snap, n);
+  for (int i = 0; i < n; i++)
+    process_wakeup(snap[i]);
   if (!is_attach && __atomic_load_n(&g_sync_fd_live, __ATOMIC_RELAXED) > 0U)
     poll_notify_obj(&g_sync_poll_key);
 }
@@ -375,7 +365,8 @@ static void waiters_wake_msi(void) {
     __atomic_store_n(&g_waiter_count, rem, __ATOMIC_RELEASE);
     spinlock_release_irqrestore(&g_waiter_lock, fl);
   }
-  waiters_wake_snap(snap, n);
+  for (int i = 0; i < n; i++)
+    process_wakeup(snap[i]);
   if (__atomic_load_n(&g_sync_fd_live, __ATOMIC_RELAXED) > 0U)
     poll_notify_obj(&g_sync_poll_key);
 }
