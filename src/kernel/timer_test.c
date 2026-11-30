@@ -5,6 +5,7 @@
 #ifdef __x86_64__
 #include "gic.h"
 #include "kmem.h"
+#include "vm.h"
 #include <stdint.h>
 #endif
 
@@ -41,7 +42,16 @@ static void test_x64_lapic_and_vdso(void) {
     tests_failed++;
   }
 
-  /* 2. vDSO ELF64 image & SysV DT_HASH + DT_VERDEF verification. */
+  /* 2. vDSO placement outside Wine preload_info[3] ([0x7ffffe000000, ...)),
+   * plus ELF64 image & SysV DT_HASH + DT_VERDEF verification. */
+  tests_run++;
+  if (CP_VDSO_VA != CP_VVAR_VA + 0x1000ULL ||
+      CP_VVAR_VA <= CP_MMAP_TOP ||
+      CP_VDSO_VA + 0x1000ULL > 0x7ffffe000000ULL) {
+    uart_puts("  FAIL: vDSO VA placement violates Wine preload_info[3] floor\n");
+    tests_failed++;
+  }
+
   tests_run++;
   extern int x64_vdso_get_pages(uint64_t *vvar_pa, uint64_t *vdso_pa);
   uint64_t vvar_pa = 0, vdso_pa = 0;

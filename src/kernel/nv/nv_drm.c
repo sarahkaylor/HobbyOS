@@ -25,6 +25,7 @@ extern int vm_user_read(struct process *p, uint64_t uaddr, void *kbuf, int len);
 extern int vm_kwrite(struct process *p, uint64_t uaddr, const void *kbuf, int len);
 extern uint64_t timer_get_us(void);
 extern uint64_t timer_get_ns(void);
+extern void *memcpy(void *dst, const void *src, unsigned long n);
 
 /* F5 fullscreen arbitration hooks in virtio_gpu_x64.c */
 extern int virtio_gpu_x64_nv_present_acquire(int pid, int fd, uint32_t handle,
@@ -1629,12 +1630,12 @@ static int handle_hobbyos_present(struct process *p, struct nv_drm_client *c,
 
   /* Blit linear GART sysmem BO rows straight to LFB with interrupts enabled.
    * When /dev/hbrdp capture is active on BGA, capture runs at 100% rate into
-   * WB sysmem while the slow PCI BGA LFB blit is rate-limited to every 16th frame. */
+   * WB sysmem while the slow PCI BGA LFB blit is rate-limited to every 64th frame. */
   uint32_t copy_w = req.width < fb_w ? req.width : fb_w;
   uint32_t copy_h = req.height < fb_h ? req.height : fb_h;
   int cap_slot = -1;
   uint32_t *cap_base = hbrdp_begin_3d_slot(copy_w, copy_h, &cap_slot);
-  int skip_bga = (is_bga && cap_slot >= 0 && (seq & 15ULL) != 1ULL);
+  int skip_bga = (is_bga && cap_slot >= 0 && (seq & 63ULL) != 1ULL);
   static constexpr uint32_t NV_DRM_TLB_POLL_MASK = 63U;
   for (uint32_t y = 0; y < copy_h; y++) {
     if ((y & NV_DRM_TLB_POLL_MASK) == 0U && y != 0U)
@@ -1652,17 +1653,8 @@ static int handle_hobbyos_present(struct process *p, struct nv_drm_client *c,
       const uint32_t *s = (const uint32_t *)((uint8_t *)phys_to_virt(pg_pa) + pg_off);
       if (!swap_rb) {
         if (cap_base) {
-          uint32_t *cd = cap_base + (uint64_t)y * copy_w + x;
-          uint32_t ci = 0;
-          if ((((uintptr_t)cd & NV_DRM_PRESENT_QWORD_ALIGN_MASK) == 0) &&
-              (((uintptr_t)s & NV_DRM_PRESENT_QWORD_ALIGN_MASK) == 0)) {
-            uint64_t *cd64 = (uint64_t *)cd;
-            const uint64_t *cs64 = (const uint64_t *)s;
-            for (; ci + 1 < chunk_px; ci += 2)
-              cd64[ci >> 1] = cs64[ci >> 1];
-          }
-          for (; ci < chunk_px; ci++)
-            cd[ci] = s[ci];
+          memcpy(cap_base + (uint64_t)y * copy_w + x, s,
+                 (uint64_t)chunk_px * NV_DRM_PRESENT_BPP);
         } else if (cap_slot >= 0) {
           hbrdp_write_3d_pixels(cap_slot,
                                 ((uint64_t)y * copy_w + x) * NV_DRM_PRESENT_BPP,
