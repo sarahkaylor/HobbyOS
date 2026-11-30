@@ -112,7 +112,7 @@ static constexpr int      MAX_SYNC_WAITERS             = 128;
 static constexpr uint64_t SYNC_WAIT_RESTART_WINDOW_US  = 250000ULL;
 static constexpr uint64_t SYNC_WAIT_STALL_LOG_US       = 5000000ULL;
 static constexpr uint64_t SYNC_WAIT_KICK_POLL_US       = 25ULL;
-static constexpr uint64_t SYNC_WAIT_PARK_WAKE_US       = 2000ULL;
+static constexpr uint64_t SYNC_WAIT_PARK_WAKE_US       = 20000ULL;
 static constexpr uint64_t SYNC_WAIT_TIMEOUT_LOG_MIN_US = 1000ULL;
 static constexpr int      SYNC_POLL_PAUSE_ITERS        = 64;
 static constexpr uint32_t SYNC_OOM_LOG_LIMIT           = 8U;
@@ -155,6 +155,7 @@ static struct sync_waiter g_waiters[MAX_SYNC_WAITERS];
 static uint32_t g_waiter_count = 0;
 static struct sync_wait_state g_wait_states[MAX_SYNC_WAITERS];
 static uint32_t g_wait_state_active = 0;
+static uint8_t g_wait_state_has[MAX_PROCESSES];
 static uint32_t g_sync_fd_live = 0;
 static spinlock_t g_waiter_lock;
 
@@ -193,6 +194,10 @@ static void wait_state_enter(int pid, int64_t timeout_nsec, uint64_t now_us,
   if (free_i < 0) free_i = oldest;
   if (g_wait_states[free_i].pid == 0)
     __atomic_add_fetch(&g_wait_state_active, 1U, __ATOMIC_RELAXED);
+  else if (g_wait_states[free_i].pid > 0 && g_wait_states[free_i].pid < MAX_PROCESSES)
+    __atomic_store_n(&g_wait_state_has[g_wait_states[free_i].pid], 0U, __ATOMIC_RELAXED);
+  if (pid < MAX_PROCESSES)
+    __atomic_store_n(&g_wait_state_has[pid], 1U, __ATOMIC_RELAXED);
   g_wait_states[free_i].pid = pid;
   g_wait_states[free_i].timeout_nsec = timeout_nsec;
   g_wait_states[free_i].start_us = now_us;
@@ -223,6 +228,8 @@ static int wait_state_should_log_stall(int pid, uint64_t now_us) {
 static void wait_state_clear(int pid) {
   if (pid <= 0 || __atomic_load_n(&g_wait_state_active, __ATOMIC_RELAXED) == 0U)
     return;
+  if (pid < MAX_PROCESSES && __atomic_load_n(&g_wait_state_has[pid], __ATOMIC_RELAXED) == 0U)
+    return;
   uint64_t fl = spinlock_acquire_irqsave(&g_waiter_lock);
   for (int i = 0; i < MAX_SYNC_WAITERS; i++) {
     if (g_wait_states[i].pid == pid) {
@@ -231,6 +238,8 @@ static void wait_state_clear(int pid) {
         __atomic_sub_fetch(&g_wait_state_active, 1U, __ATOMIC_RELAXED);
     }
   }
+  if (pid < MAX_PROCESSES)
+    __atomic_store_n(&g_wait_state_has[pid], 0U, __ATOMIC_RELAXED);
   spinlock_release_irqrestore(&g_waiter_lock, fl);
 }
 

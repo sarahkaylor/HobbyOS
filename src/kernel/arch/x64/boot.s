@@ -305,6 +305,10 @@ gdt_start:
     /* Core 7 TSS (16 bytes, index 19, 20) */
     .quad 0x0000000000000000
     .quad 0x0000000000000000
+    /* Core 8..15 TSS (16 bytes each, indices 21..36) */
+    .rept 16
+    .quad 0x0000000000000000
+    .endr
 gdt_end:
 
 gdt_desc:

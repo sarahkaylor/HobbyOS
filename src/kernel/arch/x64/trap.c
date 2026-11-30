@@ -5298,10 +5298,10 @@ static void general_interrupt_inner(struct trap_frame *tf) {
 #endif
     }
 
-    // Per-core LVT-timer ticks arrive here too; always release the LAPIC.
-    // The PIC EOI is the boot core's job alone: a stray EOI from another
-    // core could clear an unrelated in-service PIC interrupt.
-    lapic_send_eoi();
+    // Per-core LVT-timer ticks arrive on APs; CPU 0 receives PIT via 8259
+    // ExtINT with its LVT timer masked, so only APs need a LAPIC EOI here.
+    if (cpu != 0)
+      lapic_send_eoi();
 
     struct process *cur = current_process();
     /* Only the boot core's tick preempts USER-mode contexts.  The AP LVT

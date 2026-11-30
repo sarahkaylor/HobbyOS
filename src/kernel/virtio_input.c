@@ -206,16 +206,28 @@ static void input_drain_nolock(void) {
   }
 }
 
+static uint64_t last_input_irq_ms = 0;
+static uint64_t last_input_poll_ms = 0;
+
 void virtio_input_handle_irq(int irq) {
   (void)irq;
   uint64_t flags = spinlock_acquire_irqsave(&input_lock);
+  last_input_irq_ms = timer_get_ms();
   input_drain_nolock();
   spinlock_release_irqrestore(&input_lock, flags);
 }
 
 int virtio_input_get_events(struct virtio_input_event *buf, int max_events) {
+  uint64_t now_ms = timer_get_ms();
   uint64_t flags = spinlock_acquire_irqsave(&input_lock);
-  input_drain_nolock();
+  /* Drain on every get_events() call while input IRQs are active (keeping
+   * PS/2 + vmmouse bursts ordered), and backstop at 10 Hz when idle instead
+   * of polling 0x5658/0x64 at 168 Hz with zero activity. */
+  if ((now_ms - last_input_irq_ms) < 250ULL ||
+      (now_ms - last_input_poll_ms) >= 100ULL) {
+    last_input_poll_ms = now_ms;
+    input_drain_nolock();
+  }
   int count = 0;
   while (ring_tail != ring_head && count < max_events) {
     buf[count] = event_ring[ring_tail];

@@ -28,7 +28,11 @@
 #else
 #define MAX_PROCESSES 192 // Maximum number of concurrent processes
 #endif
-#define MAX_CPUS 8       // Maximum number of CPU cores supported
+#ifdef __x86_64__
+#define MAX_CPUS 16      // Maximum number of CPU cores supported
+#else
+#define MAX_CPUS 8       // Maximum number of CPU cores supported (ARM BSS budget)
+#endif
 
 _Static_assert(MAX_PROCESSES <= PID_MASK_BITS,
                "MAX_PROCESSES outgrew struct pid_mask; widen PID_MASK_BITS");

@@ -13,11 +13,38 @@ extern void print_int(int val);
 
 volatile int smp_core_ready = 0;
 
+static inline void smp_outw(uint16_t port, uint16_t val) {
+  __asm__ volatile("outw %0, %1" : : "a"(val), "Nd"(port));
+}
+
+static inline uint8_t smp_inb(uint16_t port) {
+  uint8_t v;
+  __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(port));
+  return v;
+}
+
+static int smp_fwcfg_nb_cpus(void) {
+  smp_outw(0x510, 0x0000);
+  uint8_t sig[4];
+  for (int i = 0; i < 4; i++)
+    sig[i] = smp_inb(0x511);
+  if (sig[0] != 'Q' || sig[1] != 'E' || sig[2] != 'M' || sig[3] != 'U')
+    return MAX_CPUS;
+  smp_outw(0x510, 0x0005); /* FW_CFG_NB_CPUS */
+  uint16_t lo = smp_inb(0x511);
+  uint16_t hi = smp_inb(0x511);
+  int nb = (int)(lo | (hi << 8));
+  if (nb < 1 || nb > MAX_CPUS)
+    return MAX_CPUS;
+  return nb;
+}
+
 /**
  * Initializes and powers on secondary CPU cores using standard Local APIC IPIs.
  */
 void smp_init(void) {
   int acked = 1; /* C1-k6: this core plus every AP that acknowledges */
+  int target_cpus = smp_fwcfg_nb_cpus();
   uart_puts("[KERNEL] Activating secondary cores via LAPIC IPIs...\n");
 
   // Copy trampoline code to physical address 0x7000
@@ -33,7 +60,7 @@ void smp_init(void) {
   }
   uart_puts("[KERNEL] smp_init: trampoline copied.\n");
 
-  for (int i = 1; i < MAX_CPUS; i++) {
+  for (int i = 1; i < target_cpus; i++) {
     smp_core_ready = 0;
     // Set stack pointer for the target core: __stack_top - (i * 64KB)
     smp_temp_stack = (uint64_t)&__stack_top - (i * 65536);

@@ -90,8 +90,10 @@ extern void vm_arch_tlb_poll(void);
 static void com1_put(uint8_t c) {
   if (com1_room <= 0) {
     vm_arch_tlb_poll();
-    for (uint32_t spin = 0; !is_transmit_empty() && spin < 10000000u; spin++)
-      __asm__ volatile("pause");
+    for (uint32_t spin = 0; !is_transmit_empty() && spin < 200000u; spin++) {
+      for (int p = 0; p < 64; p++)
+        __asm__ volatile("pause");
+    }
     com1_room = COM1_FIFO;
   }
   outb(COM1_PORT, c);
@@ -137,9 +139,15 @@ uint32_t cons_hw_bytes(uint32_t cpu) {
 void cons_hw_tx(const char *s, int n) {
   uint32_t me = get_cpuid();
   if (me < MAX_CPUS) __atomic_add_fetch(&x64_in_console[me].in, 1, __ATOMIC_SEQ_CST);
-  if (me < MAX_CPUS && n > 0)
-    __atomic_add_fetch(&x64_cons_bytes[me], (uint32_t)n, __ATOMIC_RELAXED);
-  uart_last_activity_ms = timer_get_ms();
+  if (me < MAX_CPUS && n > 0) {
+    uint32_t prev = __atomic_load_n(&x64_cons_bytes[me], __ATOMIC_RELAXED);
+    uint32_t next = prev + (uint32_t)n;
+    __atomic_store_n(&x64_cons_bytes[me], next, __ATOMIC_RELAXED);
+    if ((next & 63u) < (prev & 63u) || n > 1 || s[0] == '\n')
+      uart_last_activity_ms = timer_get_ms();
+  } else {
+    uart_last_activity_ms = timer_get_ms();
+  }
   for (int i = 0; i < n; i++) {
     if (s[i] == '\n')
       com1_put('\r');
