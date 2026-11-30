@@ -128,7 +128,18 @@
   };
   window.__hbrdpMetrics = metrics;
 
-  /* ---- WebGL2 Unified Renderer (RGBA + YUV420->RGB + Async PBO Unique-Frame Probe) ---- */
+  /* ---- WebGL2 Unified Renderer (RGBA + YUV420->RGB + Zero-Stall Unique-Frame Probe) ---- */
+  function fnvStrided(buf) {
+    let h = 2166136261 >>> 0;
+    const len = buf.length;
+    const step = Math.max(1, (len / 8192) | 0);
+    for (let i = 0; i < len; i += step) {
+      h ^= buf[i];
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return h;
+  }
+
   class DesktopRenderer {
     constructor(canvas) {
       this.canvas = canvas;
@@ -144,13 +155,9 @@
       this.texV = null;
       this.vao = null;
 
-      /* Async 4-slot PBO ring for stall-free unique frame detection */
-      this.probeW = 64;
-      this.probeH = 64;
-      this.probeFbo = null;
-      this.probeTex = null;
-      this.pboRing = [];
-      this.pboCursor = 0;
+      /* 1-slot-guarded async VideoFrame.copyTo() probe (zero GL readPixels stall) */
+      this.probeBusy = false;
+      this.probeBuf = null;
       this.lastProbeHash = 0;
       this.onUniqueFrame = null;
 
@@ -233,8 +240,6 @@
       gl.uniform1i(gl.getUniformLocation(this.progYuv, 'uTexY'), 0);
       gl.uniform1i(gl.getUniformLocation(this.progYuv, 'uTexU'), 1);
       gl.uniform1i(gl.getUniformLocation(this.progYuv, 'uTexV'), 2);
-
-      this._initProbeRing();
     }
 
     _compileShader(type, src) {
@@ -282,40 +287,6 @@
       return tex;
     }
 
-    _initProbeRing() {
-      const gl = this.gl;
-      try {
-        this.probeTex = gl.createTexture();
-        gl.bindTexture(gl.TEXTURE_2D, this.probeTex);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, this.probeW, this.probeH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-
-        this.probeFbo = gl.createFramebuffer();
-        gl.bindFramebuffer(gl.FRAMEBUFFER, this.probeFbo);
-        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.probeTex, 0);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-
-        const bufBytes = this.probeW * this.probeH * 4;
-        for (let i = 0; i < 4; i++) {
-          const pbo = gl.createBuffer();
-          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
-          gl.bufferData(gl.PIXEL_PACK_BUFFER, bufBytes, gl.STREAM_READ);
-          this.pboRing.push({
-            pbo,
-            sync: null,
-            pending: false,
-            buf: new Uint32Array(this.probeW * this.probeH),
-            tsMs: 0,
-          });
-        }
-        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-      } catch (_e) {
-        this.probeFbo = null;
-        this.pboRing = [];
-      }
-    }
-
     setSize(w, h) {
       if (w > 0 && h > 0 && (this.canvas.width !== w || this.canvas.height !== h || this.streamW !== w || this.streamH !== h)) {
         this.streamW = w;
@@ -340,79 +311,55 @@
       this.canvas.style.height = `${ch}px`;
     }
 
-    _drainProbes() {
-      const gl = this.gl;
-      if (!gl || this.pboRing.length === 0) return;
-
-      for (let step = 0; step < this.pboRing.length; step++) {
-        const idx = (this.pboCursor + step) % this.pboRing.length;
-        const slot = this.pboRing[idx];
-        if (!slot.pending || !slot.sync) continue;
-        const status = gl.clientWaitSync(slot.sync, 0, 0);
-        if (status === gl.ALREADY_SIGNALED || status === gl.CONDITION_SATISFIED) {
-          gl.deleteSync(slot.sync);
-          slot.sync = null;
-          slot.pending = false;
-
-          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pbo);
-          gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, slot.buf);
-          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-
-          let h = 2166136261 >>> 0;
-          const b = slot.buf;
-          for (let i = 0; i < b.length; i++) {
-            h ^= b[i];
-            h = Math.imul(h, 16777619) >>> 0;
-          }
+    _probeVideoFrameAsync(videoFrame, nowMs) {
+      if (this.probeBusy || typeof videoFrame.copyTo !== 'function') return;
+      let clone = null;
+      try {
+        clone = videoFrame.clone();
+        const need = clone.allocationSize();
+        if (!this.probeBuf || this.probeBuf.byteLength < need) {
+          this.probeBuf = new Uint8Array(need);
+        }
+        const dst = this.probeBuf.subarray(0, need);
+        this.probeBusy = true;
+        clone.copyTo(dst).then(() => {
+          const h = fnvStrided(dst);
           if (h !== this.lastProbeHash) {
             this.lastProbeHash = h;
-            if (this.onUniqueFrame) this.onUniqueFrame(slot.tsMs);
+            if (this.onUniqueFrame) this.onUniqueFrame(nowMs);
           }
-        } else if (status === gl.WAIT_FAILED) {
-          gl.deleteSync(slot.sync);
-          slot.sync = null;
-          slot.pending = false;
+        }).catch(() => {}).finally(() => {
+          this.probeBusy = false;
+          try { clone.close(); } catch (_e) {}
+        });
+      } catch (_e) {
+        this.probeBusy = false;
+        if (clone) {
+          try { clone.close(); } catch (_e2) {}
         }
       }
     }
 
-    _kickProbe(program, nowMs) {
-      const gl = this.gl;
-      if (!gl || !this.probeFbo || this.pboRing.length === 0) return;
-      const slot = this.pboRing[this.pboCursor];
-      if (slot.pending) return;
-
-      this.pboCursor = (this.pboCursor + 1) % this.pboRing.length;
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.probeFbo);
-      gl.viewport(0, 0, this.probeW, this.probeH);
-      gl.useProgram(program);
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pbo);
-      gl.readPixels(0, 0, this.probeW, this.probeH, gl.RGBA, gl.UNSIGNED_BYTE, 0);
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-
-      slot.sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-      slot.pending = true;
-      slot.tsMs = nowMs;
-      gl.flush();
+    _checkPlaneUnique(planeBytes, nowMs) {
+      const h = wasm ? wasm.checksumMemorySlice(planeBytes) : fnvStrided(planeBytes);
+      if (h !== this.lastProbeHash) {
+        this.lastProbeHash = h;
+        if (this.onUniqueFrame) this.onUniqueFrame(nowMs);
+      }
     }
 
     drawVideoFrame(videoFrame, nowMs) {
       const w = videoFrame.displayWidth || videoFrame.codedWidth;
       const h = videoFrame.displayHeight || videoFrame.codedHeight;
       this.setSize(w, h);
+      this._probeVideoFrameAsync(videoFrame, nowMs);
 
       if (!this.gl) {
         this.ctx2d.drawImage(videoFrame, 0, 0, this.canvas.width, this.canvas.height);
-        if (this.onUniqueFrame) this.onUniqueFrame(nowMs);
         return;
       }
 
       const gl = this.gl;
-      this._drainProbes();
-
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.texRgba);
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
@@ -423,15 +370,13 @@
       gl.bindVertexArray(this.vao);
       gl.useProgram(this.progRgba);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-      this._kickProbe(this.progRgba, nowMs);
     }
 
     drawYuv420(w, h, yPlane, uPlane, vPlane, nowMs) {
       this.setSize(w, h);
+      this._checkPlaneUnique(yPlane, nowMs);
       if (!this.gl) return;
       const gl = this.gl;
-      this._drainProbes();
 
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
 
@@ -452,22 +397,18 @@
       gl.bindVertexArray(this.vao);
       gl.useProgram(this.progYuv);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-      this._kickProbe(this.progYuv, nowMs);
     }
 
     drawRgbaBytes(w, h, rgbaBytes, nowMs) {
       this.setSize(w, h);
+      this._checkPlaneUnique(rgbaBytes, nowMs);
       if (!this.gl) {
         const img = new ImageData(new Uint8ClampedArray(rgbaBytes.buffer, rgbaBytes.byteOffset, w * h * 4), w, h);
         this.ctx2d.putImageData(img, 0, 0);
-        if (this.onUniqueFrame) this.onUniqueFrame(nowMs);
         return;
       }
 
       const gl = this.gl;
-      this._drainProbes();
-
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.texRgba);
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
@@ -478,8 +419,6 @@
       gl.bindVertexArray(this.vao);
       gl.useProgram(this.progRgba);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-      this._kickProbe(this.progRgba, nowMs);
     }
   }
 
@@ -1256,12 +1195,12 @@
     el.canvas.focus({ preventScroll: true });
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     e.preventDefault();
-    const mask = e.buttons & 0x1F;
-    lastButtonsMask = mask;
     if (document.pointerLockElement !== el.canvas) {
+      /* Move cursor using prior button mask so MOUSE_BTN owns button transition */
       const { xNorm, yNorm } = computeAbsCoords(e.clientX, e.clientY);
-      sendMouseAbs(xNorm, yNorm, mask, 0);
+      sendMouseAbs(xNorm, yNorm, lastButtonsMask, 0);
     }
+    lastButtonsMask = e.buttons & 0x1F;
     const btnCode = mouseButtonToEvdev(e.button);
     if (btnCode !== 0) {
       pressedMouseBtns.add(btnCode);

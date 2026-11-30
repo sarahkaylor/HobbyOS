@@ -154,6 +154,11 @@
       return typeof this.ex.hbrdp_sw_decode === 'function';
     }
 
+    checksumMemorySlice(subarray) {
+      if (!subarray || subarray.byteLength === 0) return 0;
+      return this.ex.hbrdp_simd_checksum32(subarray.byteOffset, subarray.byteLength) >>> 0;
+    }
+
     decodeSoftware(codec, width, height, payloadLen) {
       if (!this.hasSoftwareDecoder()) return null;
       const needBytes = width * height * 4;
