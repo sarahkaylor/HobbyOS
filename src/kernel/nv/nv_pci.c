@@ -96,10 +96,12 @@ static constexpr uint8_t  PCI_MSI_DATA_32_OFF  = 8U;
 static constexpr uint8_t  PCI_MSI_DATA_64_OFF  = 12U;
 static constexpr uint8_t  PCI_MSI_MASK_32_OFF  = 12U;
 static constexpr uint8_t  PCI_MSI_MASK_64_OFF  = 16U;
-static constexpr uint16_t PCI_MSI_CTL_ENABLE   = 1U;
-static constexpr uint16_t PCI_MSI_CTL_MME_MASK = 7U << 4;
-static constexpr uint16_t PCI_MSI_CTL_64BIT    = 1U << 7;
-static constexpr uint16_t PCI_MSI_CTL_PVM      = 1U << 8;
+static constexpr uint16_t PCI_MSI_CTL_ENABLE        = 1U;
+static constexpr uint16_t PCI_MSI_CTL_MME_MASK      = 7U << 4;
+static constexpr uint16_t PCI_MSI_CTL_64BIT         = 1U << 7;
+static constexpr uint16_t PCI_MSI_CTL_PVM           = 1U << 8;
+/* Per-vector mask: bit 0 = 0 (vector 0 unmasked), bits 1..31 = 1 (unused vectors masked). */
+static constexpr uint32_t PCI_MSI_PVM_VEC0_UNMASKED = 0xFFFFFFFEU;
 
 static constexpr uint8_t  PCI_EXP_LNKCAP_OFF        = 0x0CU;
 static constexpr uint32_t PCI_EXP_LNKCTL_LNKSTA_OFF = 0x10U;
@@ -193,6 +195,10 @@ static uint8_t g_msi_cap_off;
 static uint8_t g_pcie_cap_off;
 static uint32_t g_pcie_link_cap;
 static struct nv_dma_buf g_fb_flush_page;
+static uint64_t g_msi_total;
+static uint64_t g_msi_gsp;
+static uint64_t g_msi_nonstall;
+static uint64_t g_msi_unhandled;
 
 __attribute__((weak)) void nv_sync_on_msi_irq(void);
 
@@ -555,15 +561,24 @@ static int setup_pci_msi(uint8_t bus, uint8_t slot, uint8_t func) {
     nv_pci_wr16(bus, slot, func, (uint8_t)(msi_cap + PCI_MSI_DATA_32_OFF), NV_MSI_VECTOR);
   }
 
-  if (ctl & PCI_MSI_CTL_PVM) {
-    uint8_t mask_off = is64 ? (uint8_t)(msi_cap + PCI_MSI_MASK_64_OFF)
-                            : (uint8_t)(msi_cap + PCI_MSI_MASK_32_OFF);
-    nv_pci_wr32(bus, slot, func, mask_off, 0);
-  }
+  int has_pvm = (ctl & PCI_MSI_CTL_PVM) != 0;
+  uint8_t mask_off = is64 ? (uint8_t)(msi_cap + PCI_MSI_MASK_64_OFF)
+                          : (uint8_t)(msi_cap + PCI_MSI_MASK_32_OFF);
+  if (has_pvm)
+    nv_pci_wr32(bus, slot, func, mask_off, PCI_MSI_PVM_VEC0_UNMASKED);
 
   /* Single MSI vector (MME=0), MSI Enable=1. */
   ctl = (uint16_t)((ctl & ~(uint32_t)PCI_MSI_CTL_MME_MASK) | PCI_MSI_CTL_ENABLE);
   nv_pci_wr16(bus, slot, func, (uint8_t)(msi_cap + PCI_MSI_CTL_OFF), ctl);
+
+  /* Re-write PVM after setting MSI_CTL_ENABLE so QEMU vfio-pci observes vector 0
+   * unmasked once the MSI irqfd is bound (matches Linux pci_msi_setup_msi_irqs). */
+  uint32_t mask_rb = 0;
+  if (has_pvm) {
+    nv_pci_wr32(bus, slot, func, mask_off, PCI_MSI_PVM_VEC0_UNMASKED);
+    mask_rb = nv_pci_rd32(bus, slot, func, mask_off);
+  }
+  uint16_t ctl_rb = nv_pci_rd16(bus, slot, func, (uint8_t)(msi_cap + PCI_MSI_CTL_OFF));
 
   uint16_t cmd = nv_pci_rd16(bus, slot, func, PCI_CFG_COMMAND);
   cmd |= PCI_CMD_INTX_DISABLE;
@@ -571,7 +586,13 @@ static int setup_pci_msi(uint8_t bus, uint8_t slot, uint8_t func) {
 
   uart_puts("[NV] MSI armed: vec=0x50 lapic=");
   print_int((int)bsp_lapic_id);
-  uart_puts(is64 ? " 64-bit\n" : " 32-bit\n");
+  uart_puts(is64 ? " 64-bit ctl=0x" : " 32-bit ctl=0x");
+  uart_print_hex(ctl_rb);
+  if (has_pvm) {
+    uart_puts(" mask=0x");
+    uart_print_hex(mask_rb);
+  }
+  uart_puts("\n");
   return 0;
 }
 
@@ -831,8 +852,8 @@ int nv_pci_probe_and_init(void) {
     g_pcie_link_cap =
         nv_pci_rd32(fbus, fslot, ffunc, (uint8_t)(g_pcie_cap_off + PCI_EXP_LNKCAP_OFF));
 
-  /* Clear and arm the arch-appropriate VFN interrupt tree (8 leaves pre-Hopper,
-   * 16 leaves on Hopper/Blackwell), then rearm PCI MSI if legacy. */
+  /* Quiesce all VFN leaves at probe and keep the tree unarmed until GSP/nonstall
+   * vectors are explicitly registered so the first REARM produces a clean 0->1 edge. */
   uint32_t vfn_leaves = nv_vfn_leaf_count();
   uint32_t vfn_trees = nv_vfn_tree_mask();
   nv_wr32(NV_VFN_CPU_INTR_UNARM, vfn_trees);
@@ -840,7 +861,6 @@ int nv_pci_probe_and_init(void) {
     nv_wr32(NV_VFN_CPU_INTR_LEAF_EN_CLR(i), MASK_U32);
     nv_wr32(NV_VFN_CPU_INTR_LEAF(i), MASK_U32);
   }
-  nv_wr32(NV_VFN_CPU_INTR_REARM, vfn_trees);
   nv_pci_msi_rearm_if_needed();
 
   uart_puts("[NV] GPU mapped: dev=0x");
@@ -924,17 +944,41 @@ uint32_t nv_vfn_tree_mask(void) {
                                               : NV_VFN_INTR_TREE_MASK_ADA;
 }
 
+/*
+ * Compute the VFN top-subtree mask to arm in NV_VFN_CPU_INTR_REARM.
+ * Always arms subtrees 0..3 (0x0F, leaves 0..7, matching Linux 7.0 nouveau
+ * tu102_vfn_intr on Ada and Blackwell GB202 where nonStall is in leaf 0 and
+ * gsp_stall=155 is in leaf 4), and widens into subtrees 4..7 only when a
+ * registered GSP or non-stall vector actually resides in leaves 8..15.
+ */
+static uint32_t nv_vfn_active_tree_mask(void) {
+  uint32_t mask = NV_VFN_INTR_TREE_MASK_ADA;
+  uint32_t leaf_cnt = nv_vfn_leaf_count();
+  if (g_gsp_intr_armed && g_gsp_leaf < leaf_cnt)
+    mask |= 1U << (g_gsp_leaf / NV_VFN_INTR_LEAVES_PER_TOP);
+  for (uint32_t i = NV_VFN_INTR_LEAF_COUNT_ADA; i < leaf_cnt; i++) {
+    if (g_nonstall_mask[i])
+      mask |= 1U << (i / NV_VFN_INTR_LEAVES_PER_TOP);
+  }
+  return mask & nv_vfn_tree_mask();
+}
+
 void nv_intr_register_gsp(uint32_t gsp_stall_vec) {
   uint32_t leaf_cnt = nv_vfn_leaf_count();
   if (gsp_stall_vec == NV_VFN_INTR_VEC_INVALID ||
       gsp_stall_vec >= leaf_cnt * DWORD_BITS)
     return;
+  uint32_t all_trees = nv_vfn_tree_mask();
   uint64_t f = spinlock_acquire_irqsave(&nv_intr_lock);
   g_gsp_leaf = gsp_stall_vec >> NV_VFN_INTR_LEAF_SHIFT;
   g_gsp_bit = 1U << (gsp_stall_vec & NV_VFN_INTR_BIT_MASK);
   g_gsp_intr_armed = 1;
+  /* Unarm, clear stale pending status before enabling (matches Linux
+   * nvkm_intr_allow_locked), then rearm active subtrees for a 0->1 edge. */
+  nv_wr32(NV_VFN_CPU_INTR_UNARM, all_trees);
+  nv_wr32(NV_VFN_CPU_INTR_LEAF(g_gsp_leaf), g_gsp_bit);
   nv_wr32(NV_VFN_CPU_INTR_LEAF_EN_SET(g_gsp_leaf), g_gsp_bit);
-  nv_wr32(NV_VFN_CPU_INTR_REARM, nv_vfn_tree_mask());
+  nv_wr32(NV_VFN_CPU_INTR_REARM, nv_vfn_active_tree_mask());
   nv_pci_msi_rearm_if_needed();
   spinlock_release_irqrestore(&nv_intr_lock, f);
 }
@@ -955,14 +999,48 @@ void nv_intr_register_nonstall_vecs(const uint32_t *vecs, uint32_t count) {
 
 int nv_intr_enable_nonstall(void) {
   uint32_t leaf_cnt = nv_vfn_leaf_count();
+  uint32_t all_trees = nv_vfn_tree_mask();
   uint64_t f = spinlock_acquire_irqsave(&nv_intr_lock);
+  nv_wr32(NV_VFN_CPU_INTR_UNARM, all_trees);
   for (uint32_t i = 0; i < leaf_cnt; i++) {
-    if (g_nonstall_mask[i])
+    uint32_t keep = g_nonstall_mask[i];
+    if (g_gsp_intr_armed && i == g_gsp_leaf)
+      keep |= g_gsp_bit;
+    /* Mask and clear any stray/unregistered leaf bits left by VBIOS or GSP-RM
+     * so an unhandled bit cannot latch NV_VFN_CPU_INTR_TOP high permanently. */
+    uint32_t drop = ~keep;
+    if (drop) {
+      nv_wr32(NV_VFN_CPU_INTR_LEAF_EN_CLR(i), drop);
+      nv_wr32(NV_VFN_CPU_INTR_LEAF(i), drop);
+    }
+    if (g_nonstall_mask[i]) {
+      nv_wr32(NV_VFN_CPU_INTR_LEAF(i), g_nonstall_mask[i]);
       nv_wr32(NV_VFN_CPU_INTR_LEAF_EN_SET(i), g_nonstall_mask[i]);
+    }
   }
-  nv_wr32(NV_VFN_CPU_INTR_REARM, nv_vfn_tree_mask());
+  uint32_t rearm = nv_vfn_active_tree_mask();
+  nv_wr32(NV_VFN_CPU_INTR_REARM, rearm);
   nv_pci_msi_rearm_if_needed();
+  uint32_t ns0 = g_nonstall_mask[0];
+  uint32_t gleaf = g_gsp_leaf;
+  uint64_t tot = __atomic_load_n(&g_msi_total, __ATOMIC_RELAXED);
+  uint64_t gsp = __atomic_load_n(&g_msi_gsp, __ATOMIC_RELAXED);
+  uint64_t nsc = __atomic_load_n(&g_msi_nonstall, __ATOMIC_RELAXED);
   spinlock_release_irqrestore(&nv_intr_lock, f);
+
+  uart_puts("[NV] INTR armed: rearm=0x");
+  uart_print_hex(rearm);
+  uart_puts(" gsp_leaf=");
+  print_int((int)gleaf);
+  uart_puts(" ns0=0x");
+  uart_print_hex(ns0);
+  uart_puts(" msi_so_far=");
+  print_int((int)tot);
+  uart_puts(" (gsp=");
+  print_int((int)gsp);
+  uart_puts(" ns=");
+  print_int((int)nsc);
+  uart_puts(")\n");
   return 0;
 }
 
@@ -1024,12 +1102,14 @@ void nv_msi_irq_handler(void) {
   if (!g_bar0)
     return;
 
+  uint64_t tot = __atomic_add_fetch(&g_msi_total, 1ULL, __ATOMIC_RELAXED);
   uint32_t leaf_cnt = nv_vfn_leaf_count();
-  uint32_t tree_mask = nv_vfn_tree_mask();
-  nv_wr32(NV_VFN_CPU_INTR_UNARM, tree_mask);
+  uint32_t all_trees = nv_vfn_tree_mask();
+  nv_wr32(NV_VFN_CPU_INTR_UNARM, all_trees);
   uint32_t top = nv_rd32(NV_VFN_CPU_INTR_TOP);
   int gsp_event = 0;
   int nonstall_event = 0;
+  int unh_event = 0;
 
   for (uint32_t leaf = 0; leaf < leaf_cnt; leaf++) {
     if (!(top & (1U << (leaf / NV_VFN_INTR_LEAVES_PER_TOP))))
@@ -1061,10 +1141,29 @@ void nv_msi_irq_handler(void) {
     if (ns) {
       nv_wr32(NV_VFN_CPU_INTR_LEAF(leaf), ns);
       nonstall_event = 1;
+      pending &= ~ns;
+    }
+
+    /* Storm/latch guard (matches Linux nvkm_intr): clear and disable any
+     * unhandled pending leaf bits so TOP cannot remain stuck asserted. */
+    if (pending) {
+      nv_wr32(NV_VFN_CPU_INTR_LEAF_EN_CLR(leaf), pending);
+      nv_wr32(NV_VFN_CPU_INTR_LEAF(leaf), pending);
+      unh_event = 1;
     }
   }
 
-  nv_wr32(NV_VFN_CPU_INTR_REARM, tree_mask);
+  uint64_t gsp_cnt = gsp_event
+                         ? __atomic_add_fetch(&g_msi_gsp, 1ULL, __ATOMIC_RELAXED)
+                         : __atomic_load_n(&g_msi_gsp, __ATOMIC_RELAXED);
+  uint64_t ns_cnt = nonstall_event
+                        ? __atomic_add_fetch(&g_msi_nonstall, 1ULL, __ATOMIC_RELAXED)
+                        : __atomic_load_n(&g_msi_nonstall, __ATOMIC_RELAXED);
+  uint64_t unh_cnt = unh_event
+                         ? __atomic_add_fetch(&g_msi_unhandled, 1ULL, __ATOMIC_RELAXED)
+                         : __atomic_load_n(&g_msi_unhandled, __ATOMIC_RELAXED);
+
+  nv_wr32(NV_VFN_CPU_INTR_REARM, nv_vfn_active_tree_mask());
   nv_pci_msi_rearm_if_needed();
 
   if (gsp_event)
@@ -1076,6 +1175,22 @@ void nv_msi_irq_handler(void) {
       cb();
     else if (nv_sync_on_msi_irq)
       nv_sync_on_msi_irq();
+  }
+
+  /* Log at most twice (first IDT 0x50 entry ever + first non-stall MSI) so
+   * Boot #7 proves live hardware MSI delivery without spamming serial. */
+  if (tot == 1ULL || (nonstall_event && ns_cnt == 1ULL)) {
+    uart_puts("[NV] INTR MSI fired: total=");
+    print_int((int)tot);
+    uart_puts(" gsp=");
+    print_int((int)gsp_cnt);
+    uart_puts(" ns=");
+    print_int((int)ns_cnt);
+    uart_puts(" unh=");
+    print_int((int)unh_cnt);
+    uart_puts(" top=0x");
+    uart_print_hex(top);
+    uart_puts("\n");
   }
 }
 
