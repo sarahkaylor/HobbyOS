@@ -51,6 +51,7 @@
 #include "nv_drm.h"
 #include "ntsync.h"  /* C2-ntsync: /dev/ntsync ioctls */
 #include "gpu_abi.h" /* M1: /dev/gpu GPU_IOC_* surface */
+#include "hbrdp.h"   /* Remote desktop /dev/hbrdp ioctls */
 #include "linux_snd.h" /* C4-audio: /dev/snd ALSA ioctls */
 #include "fs.h"
 #include "kline.h"
@@ -62,7 +63,9 @@
 
 /* H4-kglitch: a park sentinel that equals a Linux errno turns that errno into
    an endless restart (C4-audio's -2 == -ENOENT).  Unit test: gpu_abi_m2_test.c. */
-_Static_assert(GPU_ABI_PARKED < -4095 && LSND_PARKED < -4095 && GPU_ABI_PARKED != LSND_PARKED,
+_Static_assert(GPU_ABI_PARKED < -4095 && LSND_PARKED < -4095 && HBRDP_PARKED < -4095 &&
+               GPU_ABI_PARKED != LSND_PARKED && HBRDP_PARKED != GPU_ABI_PARKED &&
+               HBRDP_PARKED != LSND_PARKED,
                "ioctl park sentinels must not be errno values");
 #include "vfs.h"
 #include "frame.h"  /* GB-308: FRAME_SIZE for fsync write-back */
@@ -993,6 +996,11 @@ static int l_fd_ioctl(struct process *p, struct trap_frame *tf) {
     int dr = nv_drm_ioctl(p, fd, (unsigned long)req, arg);
     if (dr == NV_DRM_PARKED) return l_park(p, tf);
     return l_ret(tf, dr);
+  }
+  if (file_is_hbrdp(p, fd)) {
+    int hr = hbrdp_ioctl(p, fd, (unsigned long)req, arg);
+    if (hr == HBRDP_PARKED) return l_park(p, tf);
+    return l_ret(tf, hr);
   }
   /* C4-audio (docs/cp-audio.md): the ALSA control/PCM request set.  A blocking
      WRITEI/DRAIN parks (LSND_PARKED, never an errno) and restarts on the TX
