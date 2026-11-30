@@ -550,8 +550,19 @@ uint64_t nv_vram_used_bytes(void) {
 }
 
 /* ---- Coherent GART System Memory Allocator ------------------------------- */
+static constexpr uint64_t NV_GART_TLB_POLL_MASK = 63ULL; /* service TLB shootdowns every 64 pages */
+
+static inline void nv_vram_tlb_poll(void) {
+#ifndef NV_HOST_TEST
+  extern void vm_arch_tlb_poll(void);
+  vm_arch_tlb_poll();
+#endif
+}
+
 static void zero_phys_pages(uint64_t phys, uint64_t npages) {
   for (uint64_t i = 0; i < npages; i++) {
+    if ((i & NV_GART_TLB_POLL_MASK) == 0ULL && i != 0ULL)
+      nv_vram_tlb_poll();
     volatile uint64_t *p =
         (volatile uint64_t *)phys_to_virt(phys + (i << NV_PAGE_4K_SHIFT));
     for (uint32_t k = 0; k < NV_PAGE_4K_QWORDS; k++)
@@ -650,6 +661,8 @@ int nv_gart_alloc(uint64_t size, int contig, struct nv_gart_bo *bo) {
       uint64_t rem = npages - (l << NV_GART_LEAF_SHIFT);
       uint64_t cnt = rem > NV_GART_LEAF_ENTRIES ? NV_GART_LEAF_ENTRIES : rem;
       for (uint64_t j = 0; j < cnt; j++) {
+        if ((j & NV_GART_TLB_POLL_MASK) == 0ULL)
+          nv_vram_tlb_poll();
         uint64_t p = frame_alloc_zeroed();
         if (!p) {
           nv_gart_free(bo);
@@ -673,8 +686,11 @@ void nv_gart_free(struct nv_gart_bo *bo) {
   uint64_t freed_bytes = bo->size;
   if (bo->contig) {
     if (bo->contig_phys) {
-      for (uint64_t i = 0; i < bo->npages; i++)
+      for (uint64_t i = 0; i < bo->npages; i++) {
+        if ((i & NV_GART_TLB_POLL_MASK) == 0ULL && i != 0ULL)
+          nv_vram_tlb_poll();
         frame_free(bo->contig_phys + (i << NV_PAGE_4K_SHIFT));
+      }
     }
   } else if (bo->npages <= NV_GART_INLINE_PAGES) {
     for (uint64_t i = 0; i < bo->npages; i++) {
@@ -690,6 +706,8 @@ void nv_gart_free(struct nv_gart_bo *bo) {
         continue;
       uint64_t *leaf_va = (uint64_t *)phys_to_virt(dir_va[l]);
       for (uint64_t j = 0; j < NV_GART_LEAF_ENTRIES; j++) {
+        if ((j & NV_GART_TLB_POLL_MASK) == 0ULL)
+          nv_vram_tlb_poll();
         if (leaf_va[j])
           frame_free(leaf_va[j]);
       }

@@ -75,7 +75,16 @@ static constexpr uint32_t NV_MMU_PAGE_4K_SHIFT   = 12U;
 
 static constexpr uint32_t NV_MMU_PT_ENTRIES      = 512U; /* 4 KiB page / 8 B entry */
 static constexpr uint32_t NV_MMU_ENTRY_BYTES     = 8U;
-static constexpr uint32_t NV_MMU_CLFLUSH_STRIDE  = 8U;   /* 64 B cacheline / 8 B u64 */
+static constexpr uint64_t NV_MMU_VA_TAG_INVALID  = ~0ULL;
+static constexpr uint32_t NV_MMU_LPTI_INVALID    = ~0U;
+static constexpr uint32_t NV_MMU_TLB_POLL_MASK   = 63U; /* service remote shootdowns every 64 iters */
+
+static inline void mmu_tlb_poll(void) {
+#ifndef NV_HOST_TEST
+  extern void vm_arch_tlb_poll(void);
+  vm_arch_tlb_poll();
+#endif
+}
 
 /* Tree levels walked by mmu_free_level(): PD4=5 -> PD3=4 -> PD2=3 -> PD1=2 -> PD0=1. */
 static constexpr int      NV_MMU_LVL_PD0           = 1;
@@ -139,14 +148,6 @@ static void sys_free_pt(void *ctx, uint64_t phys, int is_sysmem) {
   frame_free(phys);
 }
 
-static inline void nv_clflush_line(const volatile void *p) {
-#ifndef NV_HOST_TEST
-  __asm__ volatile("clflush (%0)" :: "r"(p) : "memory");
-#else
-  (void)p;
-#endif
-}
-
 static void sys_write64(void *ctx, uint64_t pt_phys, int is_sysmem,
                         uint32_t off, uint64_t val) {
   (void)ctx;
@@ -164,9 +165,13 @@ static void sys_write64(void *ctx, uint64_t pt_phys, int is_sysmem,
 #else
   (void)is_sysmem;
 #endif
+  /*
+   * All sysmem page tables use PCIe coherent snooped memory (SYS_COH), so
+   * x86_64 GPU table walks observe CPU caches directly without per-PTE
+   * clflush; nv_mmu_hw_flush_pdb() issues sfence prior to TLB invalidation.
+   */
   volatile uint64_t *p = (volatile uint64_t *)((uint8_t *)phys_to_virt(pt_phys) + off);
   *p = val;
-  nv_clflush_line(p);
 }
 
 static uint64_t sys_read64(void *ctx, uint64_t pt_phys, int is_sysmem,
@@ -199,8 +204,6 @@ static void sys_zero_pt(void *ctx, uint64_t pt_phys, int is_sysmem) {
 #endif
   volatile uint64_t *p = (volatile uint64_t *)phys_to_virt(pt_phys);
   for (uint32_t i = 0; i < NV_MMU_PT_ENTRIES; i++) p[i] = 0;
-  for (uint32_t i = 0; i < NV_MMU_PT_ENTRIES; i += NV_MMU_CLFLUSH_STRIDE)
-    nv_clflush_line(&p[i]);
 }
 
 static void default_flush_tlb(void *ctx, uint64_t pdb_phys, int is_sysmem, int is_bar) {
@@ -368,9 +371,14 @@ void nv_mmu_hw_flush_pdb(uint64_t pdb_phys, int is_sysmem, int is_bar) {
   if (!hw || !hw->ready || !hw->bar0 || !pdb_phys)
     return;
 
-  /* Always order coherent-sysmem PT writes (including VER3 PD3..SPT under VRAM PD4). */
+  /*
+   * Always order coherent-sysmem PT writes (including VER3 PD3..SPT under VRAM
+   * PD4). For non-BAR user VMMs on VER3, VRAM PD4 writes already perform an
+   * immediate PRAMIN readback in sys_write64(), so only BAR VMMs require an
+   * extra FB/BAR2 flush round-trip before TLB invalidation.
+   */
   __asm__ volatile("sfence" ::: "memory");
-  if (!is_sysmem || is_bar)
+  if (is_bar)
     nv_fb_flush_wait();
 
   uint32_t type = NV_VFN_MMU_INV_PAGE_ALL;
@@ -390,6 +398,8 @@ void nv_mmu_hw_flush_pdb(uint64_t pdb_phys, int is_sysmem, int is_bar) {
   for (uint32_t i = 0; i < NV_MMU_FLUSH_POLL_LIMIT; i++) {
     if (!(nv_rd32(NV_VFN_MMU_INVALIDATE) & NV_VFN_MMU_INV_TRIGGER))
       break;
+    if ((i & NV_MMU_TLB_POLL_MASK) == 0U)
+      mmu_tlb_poll();
     __asm__ volatile("pause");
   }
 
@@ -663,13 +673,29 @@ int nv_mmu_map_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size,
   if (target == NV_MEM_TARGET_SYSMEM && !gart_bo && !phys_contig)
     return -EINVAL;
 
+  uint64_t cached_pd0_va = NV_MMU_VA_TAG_INVALID;
+  uint64_t pd0_phys = 0;
+  int pd0_sm = 0;
+  uint64_t cached_spt_va = NV_MMU_VA_TAG_INVALID;
+  uint64_t cached_spt_phys = 0;
+  int cached_spt_sm = 0;
+  uint64_t cached_lpt_phys = 0;
+  int cached_lpt_sm = 0;
+  uint32_t cached_lpti = NV_MMU_LPTI_INVALID;
+
   uint64_t off = 0;
+  uint32_t iters = 0;
   while (off < size) {
+    if ((++iters & NV_MMU_TLB_POLL_MASK) == 0U)
+      mmu_tlb_poll();
     uint64_t va = gpu_va + off;
-    uint64_t pd0_phys = 0;
-    int pd0_sm = 0;
-    if (mmu_walk_to_pd0(vmm, va, 1, &pd0_phys, &pd0_sm) != 0)
-      return -ENOMEM;
+    uint64_t pd0_tag = va & ~(NV_PAGE_2M - 1ULL);
+    if (pd0_tag != cached_pd0_va) {
+      if (mmu_walk_to_pd0(vmm, va, 1, &pd0_phys, &pd0_sm) != 0)
+        return -ENOMEM;
+      cached_pd0_va = pd0_tag;
+      cached_spt_va = NV_MMU_VA_TAG_INVALID;
+    }
 
     uint32_t i0 = (uint32_t)((va >> NV_MMU_PD0_SHIFT) & NV_MMU_PD0_MASK);
     uint32_t pd0_off = i0 * NV_MMU_PD0_ENTRY_BYTES;
@@ -695,6 +721,7 @@ int nv_mmu_map_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size,
           int rc = nv_mmu_map_range(vmm, va, page_size, NV_PAGE_4K, target, 0,
                                     gart_bo, bo_offset + off, kind, ro, priv);
           if (rc != 0) return rc;
+          cached_spt_va = NV_MMU_VA_TAG_INVALID;
           off += page_size;
           continue;
         }
@@ -709,6 +736,7 @@ int nv_mmu_map_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size,
                                   phys_contig, gart_bo, bo_offset + off,
                                   kind, ro, priv);
         if (rc != 0) return rc;
+        cached_spt_va = NV_MMU_VA_TAG_INVALID;
         off += NV_PAGE_2M;
         continue;
       }
@@ -747,6 +775,7 @@ int nv_mmu_map_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size,
                                   phys_contig, gart_bo, bo_offset + off,
                                   kind, ro, priv);
         if (rc != 0) return rc;
+        cached_spt_va = NV_MMU_VA_TAG_INVALID;
         off += NV_PAGE_64K;
         continue;
       }
@@ -775,40 +804,45 @@ int nv_mmu_map_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size,
       continue;
     }
 
-    /* NV_PAGE_4K (SPT) */
-    uint64_t spt_phys = 0;
-    int spt_sm = 0;
-    if (mmu_ensure_child(vmm, pd0_phys, pd0_sm, pd0_off + NV_MMU_PD0_WORD1_OFF,
-                         0, &spt_phys, &spt_sm) != 0)
-      return -ENOMEM;
-    /*
-     * On VER2/VER3 dual-table PD0, hardware checks LPT (word0) before SPT
-     * (word1). Clearing any non-zero overlapping 64 KiB LPT slot (e.g. VER2
-     * PRIV or VER3 NO_VALID_4KB_PAGE) to 0ULL (PCF=INVALID) instructs hardware
-     * to fall through and walk SPT for the 4 KiB translation.
-     */
-    uint64_t w0 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
-                                  pd0_off + NV_MMU_PD0_WORD0_OFF);
-    if (pde_is_valid_dir(w0)) {
-      uint64_t lpt_phys = pde_to_phys_ver(w0, vmm->mmu_ver, 1);
-      int lpt_sm = pde_is_sysmem(w0);
-      uint32_t lpti = (uint32_t)((va >> NV_MMU_LPT_SHIFT) & NV_MMU_LPT_MASK);
-      uint32_t loff = lpti * NV_MMU_ENTRY_BYTES;
-      uint64_t lpte = vmm->ops.read64(vmm->ops_ctx, lpt_phys, lpt_sm, loff);
-      if (lpte != 0ULL)
-        vmm->ops.write64(vmm->ops_ctx, lpt_phys, lpt_sm, loff, 0ULL);
-    } else if (w0 != 0ULL) {
+    /* NV_PAGE_4K (SPT): reuse cached SPT/LPT handles across the same 2 MiB span. */
+    if (pd0_tag != cached_spt_va) {
+      if (mmu_ensure_child(vmm, pd0_phys, pd0_sm, pd0_off + NV_MMU_PD0_WORD1_OFF,
+                           0, &cached_spt_phys, &cached_spt_sm) != 0)
+        return -ENOMEM;
       /*
-       * A non-directory word0 (e.g. a 2 MiB sparse PDE from RM BAR1 setup or
-       * nv_mmu_map_sparse(), or a stale 2 MiB leaf PTE) short-circuits the SPT
-       * walk in hardware; clear it so hardware translates via SPT word1.
+       * On VER2/VER3 dual-table PD0, hardware checks LPT (word0) before SPT
+       * (word1). Cache any valid LPT pointer for per-64K clearing below, and
+       * clear any non-directory word0 (2 MiB sparse PDE or stale 2 MiB leaf)
+       * so hardware falls through and walks SPT word1.
        */
-      vmm->ops.write64(vmm->ops_ctx, pd0_phys, pd0_sm,
-                       pd0_off + NV_MMU_PD0_WORD0_OFF, 0ULL);
+      uint64_t w0 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
+                                    pd0_off + NV_MMU_PD0_WORD0_OFF);
+      if (pde_is_valid_dir(w0)) {
+        cached_lpt_phys = pde_to_phys_ver(w0, vmm->mmu_ver, 1);
+        cached_lpt_sm = pde_is_sysmem(w0);
+      } else {
+        cached_lpt_phys = 0;
+        cached_lpt_sm = 0;
+        if (w0 != 0ULL)
+          vmm->ops.write64(vmm->ops_ctx, pd0_phys, pd0_sm,
+                           pd0_off + NV_MMU_PD0_WORD0_OFF, 0ULL);
+      }
+      cached_spt_va = pd0_tag;
+      cached_lpti = NV_MMU_LPTI_INVALID;
+    }
+    if (cached_lpt_phys) {
+      uint32_t lpti = (uint32_t)((va >> NV_MMU_LPT_SHIFT) & NV_MMU_LPT_MASK);
+      if (lpti != cached_lpti) {
+        uint32_t loff = lpti * NV_MMU_ENTRY_BYTES;
+        if (vmm->ops.read64(vmm->ops_ctx, cached_lpt_phys, cached_lpt_sm, loff) != 0ULL)
+          vmm->ops.write64(vmm->ops_ctx, cached_lpt_phys, cached_lpt_sm, loff, 0ULL);
+        cached_lpti = lpti;
+      }
     }
     uint32_t spti = (uint32_t)((va >> NV_MMU_SPT_SHIFT) & NV_MMU_SPT_MASK);
     uint64_t pte = nv_mmu_encode_pte_ver(vmm->mmu_ver, pa, target, kind, ro, priv);
-    vmm->ops.write64(vmm->ops_ctx, spt_phys, spt_sm, spti * NV_MMU_ENTRY_BYTES, pte);
+    vmm->ops.write64(vmm->ops_ctx, cached_spt_phys, cached_spt_sm,
+                     spti * NV_MMU_ENTRY_BYTES, pte);
     off += NV_PAGE_4K;
   }
 
@@ -825,7 +859,10 @@ int nv_mmu_map_sparse(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size) {
   uint64_t sparse_pte = mmu_sparse_pte_entry(vmm->mmu_ver);
 
   uint64_t off = 0;
+  uint32_t iters = 0;
   while (off < size) {
+    if ((++iters & NV_MMU_TLB_POLL_MASK) == 0U)
+      mmu_tlb_poll();
     uint64_t va = gpu_va + off;
     uint64_t rem = size - off;
     uint64_t pd0_phys = 0;
@@ -883,24 +920,34 @@ int nv_mmu_unmap_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size) {
 
   uint64_t sparse_pd0 = mmu_sparse_pd0_entry(vmm->mmu_ver);
 
+  uint64_t cached_pd0_va = NV_MMU_VA_TAG_INVALID;
+  uint64_t pd0_phys = 0;
+  int pd0_sm = 0;
+  uint32_t pd0_off = 0;
+  uint64_t w0 = 0, w1 = 0;
+
   uint64_t off = 0;
+  uint32_t iters = 0;
   while (off < size) {
+    if ((++iters & NV_MMU_TLB_POLL_MASK) == 0U)
+      mmu_tlb_poll();
     uint64_t va = gpu_va + off;
     uint64_t rem = size - off;
-    uint64_t pd0_phys = 0;
-    int pd0_sm = 0;
-    if (mmu_walk_to_pd0(vmm, va, 0, &pd0_phys, &pd0_sm) != 0) {
-      uint64_t step = NV_PAGE_2M - (va & (NV_PAGE_2M - 1ULL));
-      off += (step < rem) ? step : rem;
-      continue;
+    uint64_t pd0_tag = va & ~(NV_PAGE_2M - 1ULL);
+    if (pd0_tag != cached_pd0_va) {
+      if (mmu_walk_to_pd0(vmm, va, 0, &pd0_phys, &pd0_sm) != 0) {
+        uint64_t step = NV_PAGE_2M - (va & (NV_PAGE_2M - 1ULL));
+        off += (step < rem) ? step : rem;
+        continue;
+      }
+      uint32_t i0 = (uint32_t)((va >> NV_MMU_PD0_SHIFT) & NV_MMU_PD0_MASK);
+      pd0_off = i0 * NV_MMU_PD0_ENTRY_BYTES;
+      w0 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
+                           pd0_off + NV_MMU_PD0_WORD0_OFF);
+      w1 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
+                           pd0_off + NV_MMU_PD0_WORD1_OFF);
+      cached_pd0_va = pd0_tag;
     }
-
-    uint32_t i0 = (uint32_t)((va >> NV_MMU_PD0_SHIFT) & NV_MMU_PD0_MASK);
-    uint32_t pd0_off = i0 * NV_MMU_PD0_ENTRY_BYTES;
-    uint64_t w0 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
-                                  pd0_off + NV_MMU_PD0_WORD0_OFF);
-    uint64_t w1 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
-                                  pd0_off + NV_MMU_PD0_WORD1_OFF);
 
     /* Nothing mapped under this PDE: skip straight to the next 2 MiB. */
     if (w0 == 0 && w1 == 0) {
@@ -916,6 +963,7 @@ int nv_mmu_unmap_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size) {
                        pd0_off + NV_MMU_PD0_WORD0_OFF, 0ULL);
       vmm->ops.write64(vmm->ops_ctx, pd0_phys, pd0_sm,
                        pd0_off + NV_MMU_PD0_WORD1_OFF, 0ULL);
+      cached_pd0_va = NV_MMU_VA_TAG_INVALID;
       off += NV_PAGE_2M;
       continue;
     }
