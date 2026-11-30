@@ -2178,7 +2178,7 @@ static int l_thr_exit_group(struct process *p, struct trap_frame *tf) {
 static int l_futex_word(struct process *p, uint64_t uaddr, uint32_t *out) {
   if (uaddr & 3)
     return -EINVAL;
-  if (vm_touch(p, uaddr, 4, 0) != 0)
+  if (vm_range_ok(p, uaddr, 4, 0) != 0)
     return -EFAULT;
   *out = *(volatile uint32_t *)uaddr;
   return 0;
@@ -2563,7 +2563,7 @@ static int l_thr_futex(struct process *p, struct trap_frame *tf) {
     uint64_t uaddr2 = l_arg(tf, 4);
     uint32_t val2 = (uint32_t)l_arg(tf, 3);
     uint32_t val3 = (uint32_t)l_arg(tf, 5);
-    if ((uaddr2 & 3) || vm_touch(p, uaddr2, 4, 1) != 0) {
+    if ((uaddr2 & 3) || vm_range_ok(p, uaddr2, 4, 1) != 0) {
       tf->regs[0] = (uint64_t)(int64_t)-EFAULT;
       return 1;
     }
@@ -2714,7 +2714,7 @@ static void l_robust_death(struct process *p, uint64_t word_va, int pi,
                            int pending) {
   if (word_va & 3)
     return;
-  if (vm_touch(p, word_va, 4, 1) != 0)
+  if (vm_range_ok(p, word_va, 4, 1) != 0)
     return;
   for (int tries = 0; tries < 16; tries++) {
     uint32_t w = *(volatile uint32_t *)(uintptr_t)word_va;

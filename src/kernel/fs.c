@@ -744,6 +744,313 @@ static int file_read_maps(struct process *p, struct file *f, char *ubuf,
   return used;
 }
 
+/* ---- Virtual /proc/cpuinfo and /sys/devices/system/{cpu,node} topology --- */
+
+static void pi_s(char *out, int *n, int cap, const char *s) {
+  while (*s && *n < cap - 1) out[(*n)++] = *s++;
+}
+
+static void pi_u(char *out, int *n, int cap, uint64_t v) {
+  char t[24];
+  int k = 0;
+  if (v == 0) t[k++] = '0';
+  while (v && k < 23) { t[k++] = (char)('0' + (v % 10)); v /= 10; }
+  while (k && *n < cap - 1) out[(*n)++] = t[--k];
+}
+
+static void pi_hex_mask(char *out, int *n, int cap, uint32_t mask) {
+  static const char hx[] = "0123456789abcdef";
+  int started = 0;
+  for (int sh = 28; sh >= 0; sh -= 4) {
+    uint32_t d = (mask >> sh) & 0xFu;
+    if (d || started || sh <= 4) {
+      if (*n < cap - 1) out[(*n)++] = hx[d];
+      started = 1;
+    }
+  }
+}
+
+static uint32_t proc_cpu_count(void) {
+#if defined(__x86_64__)
+  extern uint32_t smp_init_count(void);
+  uint32_t n = smp_init_count();
+  if (n < 1) n = 1;
+  if (n > MAX_CPUS) n = MAX_CPUS;
+  return n;
+#else
+  return MAX_CPUS;
+#endif
+}
+
+static int pi_prefix(const char *s, const char *pfx, const char **rest) {
+  while (*pfx) {
+    if (*s != *pfx) return 0;
+    s++; pfx++;
+  }
+  *rest = s;
+  return 1;
+}
+
+static int pi_parse_u32(const char *s, uint32_t *val, const char **end) {
+  if (*s < '0' || *s > '9') return 0;
+  uint32_t v = 0;
+  while (*s >= '0' && *s <= '9') {
+    if (v > 100000u) return 0;
+    v = v * 10u + (uint32_t)(*s - '0');
+    s++;
+  }
+  *val = v;
+  *end = s;
+  return 1;
+}
+
+static void pi_range(char *out, int *n, int cap, uint32_t ncpu) {
+  pi_u(out, n, cap, 0);
+  if (ncpu > 1) {
+    pi_s(out, n, cap, "-");
+    pi_u(out, n, cap, ncpu - 1u);
+  }
+  pi_s(out, n, cap, "\n");
+}
+
+static int proc_sysfs_render(const char *path, char *out, int cap) {
+  if (!path || path[0] != '/') return -1;
+  uint32_t ncpu = proc_cpu_count();
+  uint32_t all_mask = (ncpu >= 32u) ? 0xFFFFFFFFu : ((1u << ncpu) - 1u);
+  int n = 0;
+  const char *r = 0;
+
+  if (pi_prefix(path, "/sys/devices/system/cpu/", &r)) {
+    if (fs_streq(r, "online") || fs_streq(r, "possible") || fs_streq(r, "present")) {
+      pi_range(out, &n, cap, ncpu);
+      out[n] = '\0';
+      return n;
+    }
+    const char *after_cpu = 0;
+    uint32_t cid = 0;
+    if (pi_prefix(r, "cpu", &after_cpu) &&
+        pi_parse_u32(after_cpu, &cid, &r) && cid < ncpu) {
+      const char *leaf = 0;
+      if (pi_prefix(r, "/topology/", &leaf)) {
+        if (fs_streq(leaf, "physical_package_id")) {
+          pi_s(out, &n, cap, "0\n");
+        } else if (fs_streq(leaf, "core_id") ||
+                   fs_streq(leaf, "thread_siblings_list") ||
+                   fs_streq(leaf, "core_cpus_list")) {
+          pi_u(out, &n, cap, cid);
+          pi_s(out, &n, cap, "\n");
+        } else if (fs_streq(leaf, "thread_siblings") ||
+                   fs_streq(leaf, "core_cpus")) {
+          pi_hex_mask(out, &n, cap, 1u << cid);
+          pi_s(out, &n, cap, "\n");
+        } else if (fs_streq(leaf, "core_siblings") ||
+                   fs_streq(leaf, "package_cpus")) {
+          pi_hex_mask(out, &n, cap, all_mask);
+          pi_s(out, &n, cap, "\n");
+        } else if (fs_streq(leaf, "core_siblings_list") ||
+                   fs_streq(leaf, "package_cpus_list")) {
+          pi_range(out, &n, cap, ncpu);
+        } else {
+          return -1;
+        }
+        out[n] = '\0';
+        return n;
+      }
+      const char *after_idx = 0;
+      uint32_t cidx = 0;
+      if (pi_prefix(r, "/cache/index", &after_idx) &&
+          pi_parse_u32(after_idx, &cidx, &r) && cidx < 4u &&
+          r[0] == '/') {
+        leaf = r + 1;
+        static const char *const c_lvl[4]  = {"1\n", "1\n", "2\n", "3\n"};
+        static const char *const c_typ[4]  = {"Data\n", "Instruction\n", "Unified\n", "Unified\n"};
+        static const char *const c_sz[4]   = {"32K\n", "32K\n", "1024K\n", "32768K\n"};
+        static const char *const c_ways[4] = {"8\n", "8\n", "8\n", "16\n"};
+        if (fs_streq(leaf, "level")) {
+          pi_s(out, &n, cap, c_lvl[cidx]);
+        } else if (fs_streq(leaf, "type")) {
+          pi_s(out, &n, cap, c_typ[cidx]);
+        } else if (fs_streq(leaf, "size")) {
+          pi_s(out, &n, cap, c_sz[cidx]);
+        } else if (fs_streq(leaf, "coherency_line_size")) {
+          pi_s(out, &n, cap, "64\n");
+        } else if (fs_streq(leaf, "ways_of_associativity")) {
+          pi_s(out, &n, cap, c_ways[cidx]);
+        } else if (fs_streq(leaf, "shared_cpu_map")) {
+          pi_hex_mask(out, &n, cap, cidx < 3u ? (1u << cid) : all_mask);
+          pi_s(out, &n, cap, "\n");
+        } else if (fs_streq(leaf, "shared_cpu_list")) {
+          if (cidx < 3u) {
+            pi_u(out, &n, cap, cid);
+            pi_s(out, &n, cap, "\n");
+          } else {
+            pi_range(out, &n, cap, ncpu);
+          }
+        } else {
+          return -1;
+        }
+        out[n] = '\0';
+        return n;
+      }
+    }
+    return -1;
+  }
+
+  if (pi_prefix(path, "/sys/devices/system/node/", &r)) {
+    if (fs_streq(r, "online") || fs_streq(r, "possible")) {
+      pi_s(out, &n, cap, "0\n");
+    } else if (fs_streq(r, "node0/cpumap")) {
+      pi_hex_mask(out, &n, cap, all_mask);
+      pi_s(out, &n, cap, "\n");
+    } else if (fs_streq(r, "node0/cpulist")) {
+      pi_range(out, &n, cap, ncpu);
+    } else {
+      return -1;
+    }
+    out[n] = '\0';
+    return n;
+  }
+
+  return -1;
+}
+
+static int proc_info_is_file(const char *path) {
+  if (!path) return 0;
+  if (fs_streq(path, "/proc/cpuinfo")) return 1;
+  char tmp[64];
+  return proc_sysfs_render(path, tmp, (int)sizeof tmp) >= 0;
+}
+
+static int proc_info_is_dir(const char *path) {
+  if (!path || path[0] != '/') return 0;
+  if (fs_streq(path, "/sys") || fs_streq(path, "/sys/devices") ||
+      fs_streq(path, "/sys/devices/system") ||
+      fs_streq(path, "/sys/devices/system/cpu") ||
+      fs_streq(path, "/sys/devices/system/node") ||
+      fs_streq(path, "/sys/devices/system/node/node0"))
+    return 1;
+  const char *r = 0;
+  uint32_t cid = 0, cidx = 0;
+  if (pi_prefix(path, "/sys/devices/system/cpu/cpu", &r) &&
+      pi_parse_u32(r, &cid, &r) && cid < proc_cpu_count()) {
+    if (r[0] == '\0' || fs_streq(r, "/topology") || fs_streq(r, "/cache"))
+      return 1;
+    const char *idxp = 0;
+    if (pi_prefix(r, "/cache/index", &idxp) &&
+        pi_parse_u32(idxp, &cidx, &r) && cidx < 4u && r[0] == '\0')
+      return 1;
+  }
+  return 0;
+}
+
+static int proc_cpuinfo_block(uint32_t idx, uint32_t ncpu, char *out, int cap) {
+  char vendor[16];
+  char brand[52];
+  uint32_t family = 6, model = 0, stepping = 0, mhz = 3000;
+#if defined(__x86_64__)
+  uint32_t a, b, c, d;
+  __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0u));
+  *(uint32_t *)(vendor + 0) = b;
+  *(uint32_t *)(vendor + 4) = d;
+  *(uint32_t *)(vendor + 8) = c;
+  vendor[12] = '\0';
+  __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1u));
+  stepping = a & 0xFu;
+  model = (a >> 4) & 0xFu;
+  family = (a >> 8) & 0xFu;
+  if (family == 0xFu) family += (a >> 20) & 0xFFu;
+  if (family == 6u || family >= 0xFu) model += ((a >> 16) & 0xFu) << 4;
+  uint32_t ext_max = 0;
+  __asm__ volatile("cpuid" : "=a"(ext_max), "=b"(b), "=c"(c), "=d"(d) : "a"(0x80000000u));
+  brand[0] = '\0';
+  if (ext_max >= 0x80000004u) {
+    for (uint32_t leaf = 0; leaf < 3u; leaf++) {
+      __asm__ volatile("cpuid"
+                       : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+                       : "a"(0x80000002u + leaf));
+      *(uint32_t *)(brand + leaf * 16u + 0u) = a;
+      *(uint32_t *)(brand + leaf * 16u + 4u) = b;
+      *(uint32_t *)(brand + leaf * 16u + 8u) = c;
+      *(uint32_t *)(brand + leaf * 16u + 12u) = d;
+    }
+    brand[48] = '\0';
+  }
+  if (brand[0] == '\0') {
+    const char *fb = "HobbyOS x86_64 Processor";
+    int k = 0;
+    while (fb[k] && k < 48) { brand[k] = fb[k]; k++; }
+    brand[k] = '\0';
+  }
+  extern uint64_t timer_tsc_per_ms(void);
+  uint64_t tpm = timer_tsc_per_ms();
+  if (tpm >= 100000u) mhz = (uint32_t)(tpm / 1000u);
+#else
+  const char *v = "ARM";
+  int k = 0;
+  while (v[k]) { vendor[k] = v[k]; k++; }
+  vendor[k] = '\0';
+  const char *fb = "Cortex-A53";
+  k = 0;
+  while (fb[k]) { brand[k] = fb[k]; k++; }
+  brand[k] = '\0';
+#endif
+  const char *btrim = brand;
+  while (*btrim == ' ') btrim++;
+
+  int n = 0;
+  pi_s(out, &n, cap, "processor\t: "); pi_u(out, &n, cap, idx); pi_s(out, &n, cap, "\n");
+  pi_s(out, &n, cap, "vendor_id\t: "); pi_s(out, &n, cap, vendor); pi_s(out, &n, cap, "\n");
+  pi_s(out, &n, cap, "cpu family\t: "); pi_u(out, &n, cap, family); pi_s(out, &n, cap, "\n");
+  pi_s(out, &n, cap, "model\t\t: "); pi_u(out, &n, cap, model); pi_s(out, &n, cap, "\n");
+  pi_s(out, &n, cap, "model name\t: "); pi_s(out, &n, cap, btrim); pi_s(out, &n, cap, "\n");
+  pi_s(out, &n, cap, "stepping\t: "); pi_u(out, &n, cap, stepping); pi_s(out, &n, cap, "\n");
+  pi_s(out, &n, cap, "cpu MHz\t\t: "); pi_u(out, &n, cap, mhz); pi_s(out, &n, cap, ".000\n");
+  pi_s(out, &n, cap, "cache size\t: 1024 KB\n");
+  pi_s(out, &n, cap, "physical id\t: 0\n");
+  pi_s(out, &n, cap, "siblings\t: "); pi_u(out, &n, cap, ncpu); pi_s(out, &n, cap, "\n");
+  pi_s(out, &n, cap, "core id\t\t: "); pi_u(out, &n, cap, idx); pi_s(out, &n, cap, "\n");
+  pi_s(out, &n, cap, "cpu cores\t: "); pi_u(out, &n, cap, ncpu); pi_s(out, &n, cap, "\n");
+  pi_s(out, &n, cap, "apicid\t\t: "); pi_u(out, &n, cap, idx); pi_s(out, &n, cap, "\n");
+  pi_s(out, &n, cap, "initial apicid\t: "); pi_u(out, &n, cap, idx); pi_s(out, &n, cap, "\n");
+  pi_s(out, &n, cap, "fpu\t\t: yes\nfpu_exception\t: yes\ncpuid level\t: 13\nwp\t\t: yes\n");
+  pi_s(out, &n, cap, "flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx lm tsc_known_freq pni pclmulqdq ssse3 fma cx16 sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor avx2 bmi1 bmi2\n");
+  pi_s(out, &n, cap, "bogomips\t: "); pi_u(out, &n, cap, (uint64_t)mhz * 2u); pi_s(out, &n, cap, ".00\n");
+  pi_s(out, &n, cap, "clflush size\t: 64\ncache_alignment\t: 64\naddress sizes\t: 48 bits physical, 48 bits virtual\n\n");
+  out[n] = '\0';
+  return n;
+}
+
+static int file_read_procinfo(struct file *f, char *ubuf, int size) {
+  if (!f || size <= 0) return 0;
+  if (fs_streq(f->path, "/proc/cpuinfo")) {
+    uint32_t ncpu = proc_cpu_count();
+    uint32_t idx = f->maps_cursor >> 10;
+    uint32_t off = f->maps_cursor & 0x3FFu;
+    int used = 0;
+    char blk[768];
+    while (used < size && idx < ncpu) {
+      int n = proc_cpuinfo_block(idx, ncpu, blk, (int)sizeof blk);
+      if (off >= (uint32_t)n) { idx++; off = 0; continue; }
+      int chunk = n - (int)off;
+      if (chunk > size - used) chunk = size - used;
+      for (int k = 0; k < chunk; k++) ubuf[used + k] = blk[off + (uint32_t)k];
+      used += chunk;
+      off += (uint32_t)chunk;
+      if ((int)off >= n) { idx++; off = 0; }
+    }
+    f->maps_cursor = (idx << 10) | (off & 0x3FFu);
+    return used;
+  }
+  char tmp[64];
+  int len = proc_sysfs_render(f->path, tmp, (int)sizeof tmp);
+  if (len <= 0 || f->maps_cursor >= (uint32_t)len) return 0;
+  int rem = len - (int)f->maps_cursor;
+  int chunk = rem < size ? rem : size;
+  for (int k = 0; k < chunk; k++) ubuf[k] = tmp[f->maps_cursor + (uint32_t)k];
+  f->maps_cursor += (uint32_t)chunk;
+  return chunk;
+}
+
 int file_open(struct process *cur, const char *filename, int flags) {
   return file_open_mode(cur, filename, flags, 0666);
 }
@@ -948,6 +1255,22 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
     mpfd = fd_install(cur, f);
     if (mpfd == -1) { f->type = FILE_TYPE_EMPTY; f->ref_count = 0; return -EMFILE; }
     return mpfd;
+  }
+
+  /* Synthetic /proc/cpuinfo and /sys/devices/system/{cpu,node} topology
+     streams so Wine's init_logical_proc_info and glibc get_nprocs observe
+     all online SMP cores instead of failing with 0xc0000002. */
+  if (f->path[0] && proc_info_is_file(f->path)) {
+    if (flags & O_DIRECTORY) {
+      f->type = FILE_TYPE_EMPTY;
+      f->ref_count = 0;
+      return -ENOTDIR;
+    }
+    f->type = FILE_TYPE_PROCINFO;
+    f->maps_cursor = 0;
+    int pifd = fd_install(cur, f);
+    if (pifd == -1) { f->type = FILE_TYPE_EMPTY; f->ref_count = 0; return -EMFILE; }
+    return pifd;
   }
 
   /* GB-020: virtual /proc/self/fd.  `ls /proc/self/fd` / sh readdir over it
@@ -2578,8 +2901,9 @@ int file_stat_fd(struct process *p, int fd, struct k_stat *st, int *errp) {
                 K_S_IFDIR | 0755, 0);
     return 0;
   case FILE_TYPE_PROCMAPS:
-    /* Linux reports the maps file as a 0444 regular file with st_size 0
-       (measured host-side); readers must not size-gate it. */
+  case FILE_TYPE_PROCINFO:
+    /* Linux reports procfs/sysfs text streams as 0444 regular files with
+       st_size 0; readers stream until EOF rather than size-gating. */
     k_stat_fill(st, K_DEV_PROCFS, (unsigned long)g_fd + 1, K_S_IFREG | 0444, 0);
     return 0;
   case FILE_TYPE_CONSOLE:
@@ -3057,6 +3381,14 @@ int file_stat_path(struct process *p, const char *path, struct k_stat *st,
      (the host trace shows access("/proc/self/maps", F_OK) before the open). */
   if (fs_streq(path, "/proc/self/maps")) {
     k_stat_fill(st, K_DEV_PROCFS, 1, K_S_IFREG | 0444, 0);
+    return 0;
+  }
+  if (proc_info_is_file(path)) {
+    k_stat_fill(st, K_DEV_PROCFS, 4, K_S_IFREG | 0444, 0);
+    return 0;
+  }
+  if (proc_info_is_dir(path)) {
+    k_stat_fill(st, K_DEV_PROCFS, 5, K_S_IFDIR | 0555, 0);
     return 0;
   }
   /* M2 stdio: the device nodes exist to stat()/access() too, not only to
@@ -3992,6 +4324,8 @@ int file_read(struct process *cur, int fd, void *buf, int size, struct trap_fram
     return 8;
   } else if (f->type == FILE_TYPE_PROCMAPS) {
     return file_read_maps(cur, f, (char *)buf, size);
+  } else if (f->type == FILE_TYPE_PROCINFO) {
+    return file_read_procinfo(f, (char *)buf, size);
   } else if (f->type == FILE_TYPE_DEVURANDO) {
     if (size <= 0) return 0;
     return net_get_random_bytes(buf, (uint32_t)size); /* never short */

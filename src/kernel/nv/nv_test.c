@@ -14,7 +14,14 @@ static constexpr uint64_t X64_PDE_2M_FLAGS_MASK = 0x1FFFULL;
 /* 2 MiB PDE attribute bits: UC = P|RW|PWT|PCD|PS; WC = P|RW|PS|PAT_2M (PAT4=WC). */
 static constexpr uint64_t X64_PDE_2M_UC_FLAGS   = 0x009BULL;
 static constexpr uint64_t X64_PDE_2M_WC_FLAGS   = 0x1083ULL;
-static constexpr uint32_t NV_TEST_ADA_PCFGM     = 0x088000U;
+static constexpr uint32_t NV_TEST_ADA_PCFGM          = 0x088000U;
+static constexpr uint32_t NV_TEST_VFN_LEAVES_ADA     = 8U;
+static constexpr uint32_t NV_TEST_VFN_LEAVES_HOP     = 16U;
+static constexpr uint32_t NV_TEST_VFN_TREE_MASK_ADA  = 0x0000000FU;
+static constexpr uint32_t NV_TEST_VFN_TREE_MASK_HOP  = 0x000000FFU;
+static constexpr uint32_t NV_TEST_BW_NS_VEC_LO       = 352U;
+static constexpr uint32_t NV_TEST_BW_NS_VEC_HI       = 383U;
+static constexpr uint32_t NV_TEST_BW_NS_VEC_COUNT    = 2U;
 
 extern uint64_t x64_ioremap_dbg_pde(uint64_t va);
 
@@ -79,9 +86,18 @@ static void test_nv_arch_and_fsp_contracts(void) {
 
     g_nv_hw.arch = NV_ARCH_ADA;
     EXPECT_EQ(nv_pci_cfg_mirror_base(), NV_TEST_ADA_PCFGM);
+    EXPECT_EQ(nv_vfn_leaf_count(), NV_TEST_VFN_LEAVES_ADA);
+    EXPECT_EQ(nv_vfn_tree_mask(), NV_TEST_VFN_TREE_MASK_ADA);
 
     g_nv_hw.arch = NV_ARCH_BLACKWELL;
     EXPECT_EQ(nv_pci_cfg_mirror_base(), NV_EP_PCFGM_BASE);
+    EXPECT_EQ(nv_vfn_leaf_count(), NV_TEST_VFN_LEAVES_HOP);
+    EXPECT_EQ(nv_vfn_tree_mask(), NV_TEST_VFN_TREE_MASK_HOP);
+    {
+      const uint32_t bw_vecs[NV_TEST_BW_NS_VEC_COUNT] = {
+          NV_TEST_BW_NS_VEC_LO, NV_TEST_BW_NS_VEC_HI};
+      nv_intr_register_nonstall_vecs(bw_vecs, NV_TEST_BW_NS_VEC_COUNT);
+    }
     EXPECT_EQ(nv_fsp_verify_fmc_sizes(NV_FSP_COT_HASH_SIZE_BYTES,
                                       NV_FSP_COT_PKEY_SIZE_BLACKWELL,
                                       NV_FSP_COT_SIG_SIZE_BLACKWELL),
@@ -93,6 +109,8 @@ static void test_nv_arch_and_fsp_contracts(void) {
 
     g_nv_hw.arch = NV_ARCH_HOPPER;
     EXPECT_EQ(nv_pci_cfg_mirror_base(), NV_EP_PCFGM_BASE);
+    EXPECT_EQ(nv_vfn_leaf_count(), NV_TEST_VFN_LEAVES_HOP);
+    EXPECT_EQ(nv_vfn_tree_mask(), NV_TEST_VFN_TREE_MASK_HOP);
     EXPECT_EQ(nv_fsp_verify_fmc_sizes(NV_FSP_COT_HASH_SIZE_BYTES,
                                       NV_FSP_COT_PKEY_SIZE_GH100,
                                       NV_FSP_COT_SIG_SIZE_GH100),

@@ -70,6 +70,8 @@ uint32_t nv_pci_pcie_link_cap(void);
 uint16_t nv_pci_pcie_link_sta(void);
 uint32_t nv_pci_cfg_mirror_base(void);
 uint32_t nv_pci_cfg_mirror_size(void);
+uint32_t nv_vfn_leaf_count(void);
+uint32_t nv_vfn_tree_mask(void);
 void nv_pci_quiesce(void);
 void nv_intr_register_gsp(uint32_t gsp_stall_vec);
 void nv_intr_register_nonstall_vecs(const uint32_t *vecs, uint32_t count);

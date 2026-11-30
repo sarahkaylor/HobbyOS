@@ -835,6 +835,23 @@ static int l_fd_fadvise64(struct process *p, struct trap_frame *tf) {
   return l_ret(tf, 0);
 }
 
+/* fallocate(285): glibc's posix_fallocate() only runs its userspace write/grow
+ * fallback when the kernel returns -EOPNOTSUPP (NOT -ENOSYS, which glibc
+ * returns straight to callers like Mesa's disk_cache_os.c).  Return -EBADF
+ * for closed descriptors, -EINVAL for negative offset/len, and -EOPNOTSUPP
+ * otherwise so standard fallbacks run cleanly. */
+static int l_fd_fallocate(struct process *p, struct trap_frame *tf) {
+  int fd = (int)l_argi(tf, 0);
+  int64_t offset = l_argi(tf, 2);
+  int64_t len = l_argi(tf, 3);
+  struct process *pg = process_group(p);
+  if (!pg || fd < 0 || fd >= MAX_OPEN_FDS || pg->open_fds[fd] < 0)
+    return l_ret(tf, -EBADF);
+  if (offset < 0 || len <= 0)
+    return l_ret(tf, -EINVAL);
+  return l_ret(tf, -EOPNOTSUPP);
+}
+
 /* ---- ioctl / fcntl ------------------------------------------------------ */
 
 /* ioctl(16).  The honest subset for this surface: the fd-flag requests
@@ -1768,6 +1785,7 @@ const struct l_sysent l_tab_fd[] = { {L_SYS_fsync, l_fd_fsync, "fsync"},
   {L_SYS_pselect6, l_fd_pselect6, "pselect6"},
   {L_SYS_ppoll, l_fd_ppoll, "ppoll"},
   {L_SYS_fadvise64, l_fd_fadvise64, "fadvise64"},
+  {L_SYS_fallocate, l_fd_fallocate, "fallocate"},
   {L_SYS_ioctl, l_fd_ioctl, "ioctl"},
   {L_SYS_fcntl, l_fd_fcntl, "fcntl"},
   /* cp/sys (docs/cp-sys.md): rows Wine reaches */

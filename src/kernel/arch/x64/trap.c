@@ -1085,11 +1085,11 @@ static void sys_gettime(struct trap_frame *tf) {
   if (clk == 8 || clk == 11) clk = 0;      /* REALTIME_ALARM, TAI */
   else if (clk == 9) clk = 7;              /* BOOTTIME_ALARM */
   if (clk == 1 || clk == 4 || clk == 6 || clk == 7) {
-    /* Monotonic clocks at microsecond resolution via a single TSC division. */
-    extern uint64_t timer_get_us(void);
-    uint64_t us = timer_get_us();
-    *sec = (int64_t)(us / 1000000);
-    *nsec = (int64_t)((us % 1000000) * 1000);
+    /* Monotonic clocks at nanosecond resolution via fixed-point TSC mul. */
+    extern uint64_t timer_get_ns(void);
+    uint64_t ns = timer_get_ns();
+    *sec = (int64_t)(ns / 1000000000ULL);
+    *nsec = (int64_t)(ns % 1000000000ULL);
     tf->regs[0] = 0;
     return;
   }
@@ -3023,6 +3023,39 @@ void sync_lower_handler_c(struct trap_frame *tf) {
 
   uint64_t syscall_num = tf->regs[0]; // rax
   core_in_syscall_pc[get_cpuid()].v = (int)syscall_num;
+  /* Fast-path Linux clock_gettime(228) for monotonic/realtime clocks: avoids
+   * sc_arg/sys_ring bookkeeping, linux_compat_dispatch (fat16 flush hooks),
+   * and double page-table walk; falls through on slow/unmapped buffers or
+   * CPUTIME clocks. */
+  if (syscall_num == 228) {
+    struct process *sc_fast = current_process();
+    if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI)) {
+      int clk = (int)tf->regs[5];
+      uint64_t tp = tf->regs[4];
+      if (tp && (clk == 1 || clk == 4 || clk == 6 || clk == 7 ||
+                 clk == 0 || clk == 5)) {
+        extern int vm_copy_fast(struct process *p, uint64_t va, void *buf,
+                                int len, int write);
+        int64_t ts[2];
+        if (clk == 0 || clk == 5) {
+          extern uint64_t hb_clock_realtime_us(void);
+          uint64_t us = hb_clock_realtime_us();
+          ts[0] = (int64_t)(us / 1000000ULL);
+          ts[1] = (int64_t)((us % 1000000ULL) * 1000ULL);
+        } else {
+          extern uint64_t timer_get_ns(void);
+          uint64_t ns = timer_get_ns();
+          ts[0] = (int64_t)(ns / 1000000000ULL);
+          ts[1] = (int64_t)(ns % 1000000000ULL);
+        }
+        if (vm_copy_fast(sc_fast, tp, ts, (int)sizeof(ts), 1) == 0) {
+          tf->regs[0] = 0;
+          core_in_syscall_pc[get_cpuid()].v = 0;
+          return;
+        }
+      }
+    }
+  }
   {
     struct process *sc = current_process();
     if (sc) {

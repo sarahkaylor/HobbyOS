@@ -217,6 +217,7 @@
 #define L_SYS_epoll_pwait 281
 #define L_SYS_signalfd 282
 #define L_SYS_eventfd 284
+#define L_SYS_fallocate 285
 #define L_SYS_eventfd2 290
 #define L_SYS_epoll_create1 291
 #define L_SYS_dup3 292

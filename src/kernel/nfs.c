@@ -81,14 +81,20 @@ volatile uint64_t nfs_io_ops;
 #define NFS_RA_BYTES    (64 * 1024)      /* one window: an aligned block */
 #define NFS_RA_PAGES    (NFS_RA_BYTES / 4096)
 #if defined(__x86_64__)
-#define NFS_RA_WINDOWS  4096             /* 256 MiB at most, frames taken on first use */
+/* 65535 * 64 KiB = ~4 GiB max read cache (uint16_t hnext encodes 1..65535).
+ * Descriptor table (~9.4 MiB) is frame-allocated lazily on first NFS read so
+ * .bss stays tiny and frame_test_suite() sees an untouched pool; falls back
+ * smoothly on smaller VMs and reclaims under <1/8 free RAM pressure. */
+#define NFS_RA_WINDOWS     65535
+#define NFS_RA_WINDOWS_MIN 4096
+#define NFS_RA_HBITS       14            /* 16384 buckets -> avg chain <= 4 at 4 GiB */
 #else
 /* ARM: the window descriptors are .bss (~144 B each), and the ARM kernel's
  * .bss must fit limine's placement window (docs/blk-cache.md section 11):
  * 4096 of them did not link.  256 windows = 16 MiB at most. */
 #define NFS_RA_WINDOWS  256
-#endif
 #define NFS_RA_HBITS    10               /* hash buckets: (fh, block) -> window chain */
+#endif
 #define NFS_RA_SEQ      4                /* windows a sequential miss loads */
 #define NFS_RA_FILL_MAX 16               /* windows one fill may load */
 /* cp/nfs2: was 1 MiB.  Gate P2 run 2 read 223 MB with read()s above 1 MiB
@@ -111,7 +117,14 @@ struct nfs_ra_win {
   uint16_t hb;          /* the bucket it is chained on, + 1 (0: none) */
   uint8_t *buf;         /* NFS_RA_BYTES, allocated by the first fill */
 };
+#if defined(__x86_64__)
+static struct nfs_ra_win *nfs_ra_win;
+static uint32_t nfs_ra_cap;
+static spinlock_t nfs_ra_alloc_lock;
+#else
 static struct nfs_ra_win nfs_ra_win[NFS_RA_WINDOWS];
+static uint32_t nfs_ra_cap = NFS_RA_WINDOWS;
+#endif
 static uint16_t nfs_ra_head[1u << NFS_RA_HBITS]; /* first window, index + 1 */
 static uint32_t nfs_ra_used;  /* windows [0, used) have been handed out */
 static uint32_t nfs_ra_hand;  /* the replacement clock */
@@ -476,6 +489,9 @@ static ylock_t dcache_lock;
 
 void nfs_init(void) {
   for (int i = 0; i < NFS_MAX_MOUNTS; i++) mounts[i].in_use = 0;
+#if defined(__x86_64__)
+  spinlock_init(&nfs_ra_alloc_lock);
+#endif
   ylock_init(&dcache_lock);
   lock_register(&dcache_lock, "nfs_dir_lock", LOCK_RANK_FILE, LOCK_CLASS_PROCESS);
 }
@@ -2246,13 +2262,72 @@ static void nfs_ra_rehash(struct nfs_ra_win *w) {
   nfs_ra_head[b] = self;
 }
 
+#if defined(__x86_64__)
+/* Lazily allocate the x64 window descriptor table from the frame pool so .bss
+ * stays small and frame_test_suite() observes an untouched pool.  Slots are
+ * zero-initialized lazily when nfs_ra_victim() advances nfs_ra_used, keeping
+ * the IRQ-off allocation window microseconds short (no 9.4 MiB memset). */
+static int nfs_ra_ensure(void) {
+  if (__atomic_load_n(&nfs_ra_win, __ATOMIC_ACQUIRE))
+    return 0;
+  uint64_t fl = spinlock_acquire_irqsave(&nfs_ra_alloc_lock);
+  if (nfs_ra_win) {
+    spinlock_release_irqrestore(&nfs_ra_alloc_lock, fl);
+    return 0;
+  }
+  int fr_total = frame_total_count();
+  uint32_t want = (fr_total >= 524288) ? (uint32_t)NFS_RA_WINDOWS
+                : (fr_total >= 131072) ? 16384u
+                                       : (uint32_t)NFS_RA_WINDOWS_MIN;
+  uint64_t pa = 0;
+  while (want >= (uint32_t)NFS_RA_WINDOWS_MIN) {
+    uint64_t bytes = (uint64_t)want * sizeof(struct nfs_ra_win);
+    int npages = (int)((bytes + FRAME_SIZE - 1) / FRAME_SIZE);
+    pa = frame_alloc_contig(npages);
+    if (pa) break;
+    want >>= 1;
+  }
+  if (!pa) {
+    spinlock_release_irqrestore(&nfs_ra_alloc_lock, fl);
+    return -1;
+  }
+  struct nfs_ra_win *tab = (struct nfs_ra_win *)phys_to_virt(pa);
+  nfs_ra_cap = want;
+  __atomic_store_n(&nfs_ra_win, tab, __ATOMIC_RELEASE);
+  spinlock_release_irqrestore(&nfs_ra_alloc_lock, fl);
+  return 0;
+}
+static inline int nfs_ra_ready(void) {
+  return __atomic_load_n(&nfs_ra_win, __ATOMIC_ACQUIRE) != 0;
+}
+#else
+static int nfs_ra_ensure(void) { return 0; }
+static inline int nfs_ra_ready(void) { return 1; }
+#endif
+
 /* A window to (re)fill, never a busy one: a window never used yet while
  * `may_grow` (the frame pool is not short), else the replacement clock
  * (second chance, an approximation of least-recently-used): an invalid
  * window at once, a valid one only after the hand found it unused since its
  * last pass.  Lock held. */
 static struct nfs_ra_win *nfs_ra_victim(int may_grow) {
-  if (may_grow && nfs_ra_used < NFS_RA_WINDOWS) return &nfs_ra_win[nfs_ra_used++];
+  if (may_grow && nfs_ra_used < nfs_ra_cap) {
+    struct nfs_ra_win *w = &nfs_ra_win[nfs_ra_used++];
+    w->valid = 0;
+    w->busy = 0;
+    w->eof = 0;
+    w->m = 0;
+    w->fh.len = 0;
+    w->fhash = 0;
+    w->base = 0;
+    w->len = 0;
+    w->next = 0;
+    w->ref = 0;
+    w->hnext = 0;
+    w->hb = 0;
+    w->buf = 0;
+    return w;
+  }
   for (uint32_t step = 0; nfs_ra_used && step < 2 * nfs_ra_used + 1; step++) {
     struct nfs_ra_win *w = &nfs_ra_win[nfs_ra_hand];
     nfs_ra_hand = (nfs_ra_hand + 1) % nfs_ra_used;
@@ -2270,6 +2345,8 @@ static struct nfs_ra_win *nfs_ra_victim(int may_grow) {
  * than an eighth is (and anyone may call it).  Returns frames freed. */
 #define NFS_RA_SHRINK_MAX 32
 int nfs_ra_shrink(int n) {
+  if (!nfs_ra_ready())
+    return 0;
   uint8_t *bufs[NFS_RA_SHRINK_MAX];
   int k = 0;
   if (n > NFS_RA_SHRINK_MAX) n = NFS_RA_SHRINK_MAX;
@@ -2324,6 +2401,8 @@ static int nfs_ra_serve(struct nfs_ra_win *w, uint32_t at, void *buf,
 static int nfs_ra_try(const struct nfs_mount *m, const struct nfs_fh *fh,
                       uint32_t fhash, uint64_t offset, void *buf, uint32_t len,
                       uint64_t more, int *got) {
+  if (nfs_ra_ensure() != 0)
+    return 0;
   uint64_t base = offset & ~(uint64_t)(NFS_RA_BYTES - 1);
   uint32_t at = (uint32_t)(offset - base);
   struct nfs_ra_win *claim[NFS_RA_FILL_MAX];
@@ -2461,6 +2540,8 @@ static int nfs_ra_read(const struct nfs_mount *m, const struct nfs_fh *fh,
 
 /* Unmount: no window of `m` may serve again, including one being filled. */
 static void nfs_ra_drop_mount(const struct nfs_mount *m) {
+  if (!nfs_ra_ready())
+    return;
   uint64_t fl = spinlock_acquire_irqsave(&nfs_ra_lock);
   nfs_ra.gen++;
   for (uint32_t i = 0; i < nfs_ra_used; i++)

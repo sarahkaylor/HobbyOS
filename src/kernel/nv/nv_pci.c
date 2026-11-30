@@ -150,14 +150,20 @@ static constexpr uint32_t NV_CLASS_BLACKWELL_B                 = 0xCE97U;
 static constexpr uint32_t NV_CLASS_BLACKWELL_COMPUTE_A         = 0xCDC0U;
 static constexpr uint32_t NV_CLASS_BLACKWELL_COMPUTE_B         = 0xCEC0U;
 
-/* VFN interrupt tree geometry and GSP Falcon/RISC-V interrupt registers. */
-static constexpr uint32_t NV_VFN_INTR_LEAF_COUNT     = 8U;
+/*
+ * VFN interrupt tree geometry and GSP Falcon/RISC-V interrupt registers.
+ * Pre-Hopper (Turing/Ampere/Ada) exposes 8 leaves (256 vectors, 4 top
+ * subtrees = 0x0F). Hopper and Blackwell widen the GIN tree to 16 leaves
+ * (512 vectors, 8 subtrees = 0xFF), placing NVC36F_NON_STALL_INTERRUPT
+ * in subtree 5 (leaves 10..11, vectors 320..383).
+ */
+static constexpr uint32_t NV_VFN_INTR_LEAF_COUNT_ADA = 8U;
+static constexpr uint32_t NV_VFN_INTR_LEAF_COUNT_MAX = 16U;
 static constexpr uint32_t NV_VFN_INTR_LEAF_SHIFT     = 5U;
-static constexpr uint32_t NV_VFN_INTR_LEAF_MASK      = NV_VFN_INTR_LEAF_COUNT - 1U;
 static constexpr uint32_t NV_VFN_INTR_BIT_MASK       = 31U;
-static constexpr uint32_t NV_VFN_INTR_VEC_MAX        = NV_VFN_INTR_LEAF_COUNT * DWORD_BITS;
 static constexpr uint32_t NV_VFN_INTR_VEC_INVALID    = 0xFFFFFFFFU;
-static constexpr uint32_t NV_VFN_INTR_TREE_MASK      = 0x0000000FU;
+static constexpr uint32_t NV_VFN_INTR_TREE_MASK_ADA  = 0x0000000FU;
+static constexpr uint32_t NV_VFN_INTR_TREE_MASK_HOP  = 0x000000FFU;
 static constexpr uint32_t NV_VFN_INTR_LEAVES_PER_TOP = 2U;
 
 static constexpr uint32_t NV_FLCN_IRQSCLR_OFF        = 0x0004U;
@@ -182,7 +188,7 @@ static volatile uint8_t *g_bar2;
 static uint32_t g_gsp_leaf;
 static uint32_t g_gsp_bit;
 static int g_gsp_intr_armed;
-static uint32_t g_nonstall_mask[NV_VFN_INTR_LEAF_COUNT];
+static uint32_t g_nonstall_mask[NV_VFN_INTR_LEAF_COUNT_MAX];
 static nv_msi_sync_cb_t g_msi_sync_cb;
 static uint8_t g_msi_cap_off;
 static uint8_t g_pcie_cap_off;
@@ -826,13 +832,16 @@ int nv_pci_probe_and_init(void) {
     g_pcie_link_cap =
         nv_pci_rd32(fbus, fslot, ffunc, (uint8_t)(g_pcie_cap_off + PCI_EXP_LNKCAP_OFF));
 
-  /* Clear and arm the 8-leaf VFN interrupt tree, then rearm PCI MSI if legacy. */
-  nv_wr32(NV_VFN_CPU_INTR_UNARM, NV_VFN_INTR_TREE_MASK);
-  for (uint32_t i = 0; i < NV_VFN_INTR_LEAF_COUNT; i++) {
+  /* Clear and arm the arch-appropriate VFN interrupt tree (8 leaves pre-Hopper,
+   * 16 leaves on Hopper/Blackwell), then rearm PCI MSI if legacy. */
+  uint32_t vfn_leaves = nv_vfn_leaf_count();
+  uint32_t vfn_trees = nv_vfn_tree_mask();
+  nv_wr32(NV_VFN_CPU_INTR_UNARM, vfn_trees);
+  for (uint32_t i = 0; i < vfn_leaves; i++) {
     nv_wr32(NV_VFN_CPU_INTR_LEAF_EN_CLR(i), MASK_U32);
     nv_wr32(NV_VFN_CPU_INTR_LEAF(i), MASK_U32);
   }
-  nv_wr32(NV_VFN_CPU_INTR_REARM, NV_VFN_INTR_TREE_MASK);
+  nv_wr32(NV_VFN_CPU_INTR_REARM, vfn_trees);
   nv_pci_msi_rearm_if_needed();
 
   uart_puts("[NV] GPU mapped: dev=0x");
@@ -906,22 +915,37 @@ uint16_t nv_pci_pcie_link_sta(void) {
                      (uint8_t)(g_pcie_cap_off + PCI_EXP_LNKSTA_OFF));
 }
 
+uint32_t nv_vfn_leaf_count(void) {
+  return nv_arch_is_hopper_plus(g_nv_hw.arch) ? NV_VFN_INTR_LEAF_COUNT_MAX
+                                              : NV_VFN_INTR_LEAF_COUNT_ADA;
+}
+
+uint32_t nv_vfn_tree_mask(void) {
+  return nv_arch_is_hopper_plus(g_nv_hw.arch) ? NV_VFN_INTR_TREE_MASK_HOP
+                                              : NV_VFN_INTR_TREE_MASK_ADA;
+}
+
 void nv_intr_register_gsp(uint32_t gsp_stall_vec) {
+  uint32_t leaf_cnt = nv_vfn_leaf_count();
+  if (gsp_stall_vec == NV_VFN_INTR_VEC_INVALID ||
+      gsp_stall_vec >= leaf_cnt * DWORD_BITS)
+    return;
   uint64_t f = spinlock_acquire_irqsave(&nv_intr_lock);
-  g_gsp_leaf = (gsp_stall_vec >> NV_VFN_INTR_LEAF_SHIFT) & NV_VFN_INTR_LEAF_MASK;
+  g_gsp_leaf = gsp_stall_vec >> NV_VFN_INTR_LEAF_SHIFT;
   g_gsp_bit = 1U << (gsp_stall_vec & NV_VFN_INTR_BIT_MASK);
   g_gsp_intr_armed = 1;
   nv_wr32(NV_VFN_CPU_INTR_LEAF_EN_SET(g_gsp_leaf), g_gsp_bit);
-  nv_wr32(NV_VFN_CPU_INTR_REARM, NV_VFN_INTR_TREE_MASK);
+  nv_wr32(NV_VFN_CPU_INTR_REARM, nv_vfn_tree_mask());
   nv_pci_msi_rearm_if_needed();
   spinlock_release_irqrestore(&nv_intr_lock, f);
 }
 
 void nv_intr_register_nonstall_vecs(const uint32_t *vecs, uint32_t count) {
+  uint32_t vec_max = nv_vfn_leaf_count() * DWORD_BITS;
   uint64_t f = spinlock_acquire_irqsave(&nv_intr_lock);
   for (uint32_t i = 0; i < count; i++) {
     uint32_t v = vecs[i];
-    if (v == NV_VFN_INTR_VEC_INVALID || v >= NV_VFN_INTR_VEC_MAX)
+    if (v == NV_VFN_INTR_VEC_INVALID || v >= vec_max)
       continue;
     uint32_t leaf = v >> NV_VFN_INTR_LEAF_SHIFT;
     uint32_t bit = 1U << (v & NV_VFN_INTR_BIT_MASK);
@@ -931,12 +955,13 @@ void nv_intr_register_nonstall_vecs(const uint32_t *vecs, uint32_t count) {
 }
 
 int nv_intr_enable_nonstall(void) {
+  uint32_t leaf_cnt = nv_vfn_leaf_count();
   uint64_t f = spinlock_acquire_irqsave(&nv_intr_lock);
-  for (uint32_t i = 0; i < NV_VFN_INTR_LEAF_COUNT; i++) {
+  for (uint32_t i = 0; i < leaf_cnt; i++) {
     if (g_nonstall_mask[i])
       nv_wr32(NV_VFN_CPU_INTR_LEAF_EN_SET(i), g_nonstall_mask[i]);
   }
-  nv_wr32(NV_VFN_CPU_INTR_REARM, NV_VFN_INTR_TREE_MASK);
+  nv_wr32(NV_VFN_CPU_INTR_REARM, nv_vfn_tree_mask());
   nv_pci_msi_rearm_if_needed();
   spinlock_release_irqrestore(&nv_intr_lock, f);
   return 0;
@@ -958,14 +983,16 @@ void nv_pci_quiesce(void) {
   if (!g_bar0)
     return;
 
+  uint32_t leaf_cnt = nv_vfn_leaf_count();
+  uint32_t tree_mask = nv_vfn_tree_mask();
   uint64_t f = spinlock_acquire_irqsave(&nv_intr_lock);
   g_gsp_intr_armed = 0;
   g_msi_sync_cb = 0;
-  for (uint32_t i = 0; i < NV_VFN_INTR_LEAF_COUNT; i++)
+  for (uint32_t i = 0; i < NV_VFN_INTR_LEAF_COUNT_MAX; i++)
     g_nonstall_mask[i] = 0;
 
-  nv_wr32(NV_VFN_CPU_INTR_UNARM, NV_VFN_INTR_TREE_MASK);
-  for (uint32_t i = 0; i < NV_VFN_INTR_LEAF_COUNT; i++) {
+  nv_wr32(NV_VFN_CPU_INTR_UNARM, tree_mask);
+  for (uint32_t i = 0; i < leaf_cnt; i++) {
     nv_wr32(NV_VFN_CPU_INTR_LEAF_EN_CLR(i), MASK_U32);
     nv_wr32(NV_VFN_CPU_INTR_LEAF(i), MASK_U32);
   }
@@ -987,23 +1014,25 @@ void nv_pci_quiesce(void) {
 }
 
 /*
- * Top-half MSI handler for IDT vector 0x50. Unarms the 4-bit VFN top tree,
- * checks each pair of VFN leaf registers flagged in NV_VFN_CPU_INTR_TOP,
- * acknowledges GSP stall interrupts (specifically SWGEN0 for RPC completions,
- * plus GSP INTR_RETRIGGER so racing edges re-assert) and non-stall engine
- * fence interrupts, then rearms both VFN and the PCI MSI mirror before
- * invoking completion callbacks.
+ * Top-half MSI handler for IDT vector 0x50. Unarms the arch-appropriate VFN
+ * top subtrees (4 pre-Hopper, 8 on Hopper/Blackwell), checks each pair of VFN
+ * leaf registers flagged in NV_VFN_CPU_INTR_TOP, acknowledges GSP stall
+ * interrupts (SWGEN0 for RPC completions, plus GSP INTR_RETRIGGER so racing
+ * edges re-assert) and non-stall engine fence interrupts, then rearms both
+ * VFN and the PCI MSI mirror before invoking the completion callback once.
  */
 void nv_msi_irq_handler(void) {
   if (!g_bar0)
     return;
 
-  nv_wr32(NV_VFN_CPU_INTR_UNARM, NV_VFN_INTR_TREE_MASK);
+  uint32_t leaf_cnt = nv_vfn_leaf_count();
+  uint32_t tree_mask = nv_vfn_tree_mask();
+  nv_wr32(NV_VFN_CPU_INTR_UNARM, tree_mask);
   uint32_t top = nv_rd32(NV_VFN_CPU_INTR_TOP);
   int gsp_event = 0;
   int nonstall_event = 0;
 
-  for (uint32_t leaf = 0; leaf < NV_VFN_INTR_LEAF_COUNT; leaf++) {
+  for (uint32_t leaf = 0; leaf < leaf_cnt; leaf++) {
     if (!(top & (1U << (leaf / NV_VFN_INTR_LEAVES_PER_TOP))))
       continue;
     uint32_t pending = nv_rd32(NV_VFN_CPU_INTR_LEAF(leaf));
@@ -1036,7 +1065,7 @@ void nv_msi_irq_handler(void) {
     }
   }
 
-  nv_wr32(NV_VFN_CPU_INTR_REARM, NV_VFN_INTR_TREE_MASK);
+  nv_wr32(NV_VFN_CPU_INTR_REARM, tree_mask);
   nv_pci_msi_rearm_if_needed();
 
   if (gsp_event)
@@ -1046,7 +1075,7 @@ void nv_msi_irq_handler(void) {
     nv_msi_sync_cb_t cb = g_msi_sync_cb;
     if (cb)
       cb();
-    if (nv_sync_on_msi_irq)
+    else if (nv_sync_on_msi_irq)
       nv_sync_on_msi_irq();
   }
 }

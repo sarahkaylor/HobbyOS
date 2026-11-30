@@ -1837,6 +1837,11 @@ static int fetch_static_info_and_intr(uint64_t heap_addr) {
           nonstall_vecs[ns_nr++] = kt->table[i].vectorNonStall;
         }
       }
+      uint32_t ns_max = 0;
+      for (uint32_t i = 0; i < ns_nr; i++) {
+        if (nonstall_vecs[i] > ns_max)
+          ns_max = nonstall_vecs[i];
+      }
       nv_intr_register_nonstall_vecs(nonstall_vecs, ns_nr);
       nv_intr_enable_nonstall();
       uart_puts("[NV] INTR tableLen=");
@@ -1845,6 +1850,10 @@ static int fetch_static_info_and_intr(uint64_t heap_addr) {
       print_int((int)gsp_stall);
       uart_puts(" nonstall=");
       print_int((int)ns_nr);
+      uart_puts(" ns_max=");
+      print_int((int)ns_max);
+      uart_puts(" leaves=");
+      print_int((int)nv_vfn_leaf_count());
       uart_puts("\n");
       /* Clear latched GSP SWGEN0 interrupt so subsequent msgq notifications fire. */
       nv_wr32(NV_FLCN_GSP_BASE + NV_PFALCON_FALCON_IRQSCLR,

@@ -2933,7 +2933,11 @@ int vm_touch(struct process *p, uint64_t va, uint64_t len, int write) {
     return -1;
   uint64_t end = va + len - 1;
   int retouch = 0;
+  uint32_t pages = 0;
   for (uint64_t a = va & ~0xFFFULL; a <= end; a += FRAME_SIZE) {
+    if (pages && (pages & 31u) == 0)
+      vm_arch_tlb_poll();
+    pages++;
     vm_zstash_fill(); /* H7-fault: no lock held */
     uint64_t fl = vm_lock_acq(__LINE__);
     struct vm_region *r = vm_region_find(as, a);
@@ -5762,6 +5766,8 @@ static void vtb_drain_tables(struct vm_tlb_batch *b, struct addr_space *as) {
       leaves += vm_arch_pt_drain(w[1 + i], vtb_rel_cb, b);
       vtb_add(b, w[1 + i]);
       tables++;
+      if ((tables & 15) == 0)
+        vm_arch_tlb_poll();
     }
     frame_free(b->ptchain); /* the list page itself: ours, never mapped */
     b->ptchain = next;
@@ -5785,13 +5791,19 @@ static void vtb_finish_site(struct vm_tlb_batch *b, struct addr_space *as, int s
     pfstat_shoot_site(site);
     vm_arch_shootdown(as);
   }
-  for (int i = 0; i < b->n; i++)
+  for (int i = 0; i < b->n; i++) {
     frame_free(b->fr[i]);
+    if ((i & 63) == 63)
+      vm_arch_tlb_poll();
+  }
   while (b->chain) {
     uint64_t *w = (uint64_t *)phys_to_virt(b->chain);
     uint64_t next = w[0];
-    for (int i = 0; i < b->chain_n; i++)
+    for (int i = 0; i < b->chain_n; i++) {
       frame_free(w[1 + i]);
+      if ((i & 63) == 63)
+        vm_arch_tlb_poll();
+    }
     frame_free(b->chain);
     b->chain = next;
     b->chain_n = VTB_PER_PAGE; /* every older page is full */

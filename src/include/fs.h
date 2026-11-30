@@ -109,7 +109,10 @@ typedef enum {
   /* AD102 DRM /dev/dri/renderD128, /dev/dri/card0, sync_file, PRIME fds
      plus virtual /dev/dri directory (nv_drm.c / nv_sync.c). */
   FILE_TYPE_DRM,
-  FILE_TYPE_DRIDIR
+  FILE_TYPE_DRIDIR,
+  /* Virtual /proc/cpuinfo and /sys/devices/system/{cpu,node} topology text
+     streams (reuses f->path + f->maps_cursor).  Appended last: no shifts. */
+  FILE_TYPE_PROCINFO
 } file_type_t;
 
 struct vm_object;

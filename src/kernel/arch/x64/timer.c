@@ -24,6 +24,14 @@ volatile uint32_t lapic_counts_per_ms = 0;
 // IF=0 context (for example a syscall, which enters through an interrupt
 // gate with interrupts off) would never observe time passing.
 static uint64_t tsc_per_ms = 0;
+/* Precomputed fixed-point reciprocals of tsc_per_ms so timer_get_{ns,us,ms}()
+ * run as a single hardware mulq + shift instead of a 40-80 cycle variable divq:
+ *   ns = (tsc * tsc_ns_mul) >> 32   where tsc_ns_mul = (1000000ULL << 32) / tsc_per_ms
+ *   us = (tsc * tsc_us_mul) >> 42   where tsc_us_mul = (1000ULL    << 42) / tsc_per_ms
+ *   ms = (tsc * tsc_ms_mul) >> 52   where tsc_ms_mul = (1ULL       << 52) / tsc_per_ms */
+static uint64_t tsc_ns_mul = 0;
+static uint64_t tsc_us_mul = 0;
+static uint64_t tsc_ms_mul = 0;
 
 static inline uint64_t rdtsc(void) {
   uint32_t lo, hi;
@@ -154,6 +162,15 @@ static void lapic_timer_calibration_tick(void) {
   if (tsc_per_ms > 0 && tsc_per_ms < 700000) {
     tsc_per_ms = 0;
   }
+  if (tsc_per_ms > 0) {
+    tsc_ns_mul = (1000000ULL << 32) / tsc_per_ms;
+    tsc_us_mul = (1000ULL << 42) / tsc_per_ms;
+    tsc_ms_mul = (1ULL << 52) / tsc_per_ms;
+  } else {
+    tsc_ns_mul = 0;
+    tsc_us_mul = 0;
+    tsc_ms_mul = 0;
+  }
   calib_state = 2;
   uart_puts("[KERNEL] LAPIC timer rate: ");
   print_int((int)lapic_counts_per_ms);
@@ -269,10 +286,10 @@ void timer_reload(void) {
  * falls back to the PIT tick count.
  */
 uint64_t timer_get_ms(void) {
-  if (tsc_per_ms == 0) {
+  if (tsc_ms_mul == 0) {
     return timer_ticks * 10;
   }
-  return rdtsc() / tsc_per_ms;
+  return (uint64_t)(((__uint128_t)rdtsc() * tsc_ms_mul) >> 52);
 }
 
 /* Microsecond time base for the NFS RPC/latency instrumentation (L35).
@@ -283,10 +300,17 @@ uint64_t timer_get_ms(void) {
 uint64_t timer_tsc_per_ms(void) { return tsc_per_ms; }
 
 uint64_t timer_get_us(void) {
-  if (tsc_per_ms == 0) {
+  if (tsc_us_mul == 0) {
     return timer_ticks * 10000;
   }
-  return (rdtsc() * 1000) / tsc_per_ms;
+  return (uint64_t)(((__uint128_t)rdtsc() * tsc_us_mul) >> 42);
+}
+
+uint64_t timer_get_ns(void) {
+  if (tsc_ns_mul == 0) {
+    return timer_ticks * 10000000ULL;
+  }
+  return (uint64_t)(((__uint128_t)rdtsc() * tsc_ns_mul) >> 32);
 }
 
 /* Host steal time for this CPU (timer.h).  The number is the KVM paravirtual

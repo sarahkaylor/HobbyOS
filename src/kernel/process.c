@@ -2936,7 +2936,7 @@ void schedule(struct trap_frame *tf, int is_yield) {
       if (proc_table[next].as && !proc_table[next].is_kernel_process &&
           vm_range_is_user(proc_table[next].as, target_sp - 0x1000, 0x1000)) {
         uint64_t lo = (target_sp - 0x1000) & ~0xFFFULL;
-        (void)vm_touch(&proc_table[next], lo, target_sp - lo, /*write=*/1);
+        (void)vm_range_ok(&proc_table[next], lo, target_sp - lo, /*write=*/1);
       }
 #endif
 
@@ -3771,7 +3771,7 @@ int process_user_ok(struct process *p, uint64_t va, uint64_t len, int write) {
     return -1;
   p = process_group(p);
   if (p->as)
-    return vm_touch(p, va, len, write) == 0 ? 0 : -1;
+    return vm_range_ok(p, va, len, write) == 0 ? 0 : -1;
   if (len == 0)
     return 0;
   if (va < USER_VIRT_BASE || len > USER_REGION_SIZE)
@@ -8797,7 +8797,7 @@ int process_futex(struct process *caller, struct trap_frame *tf, uint64_t uaddr,
          v1 processes: grp->user_phys_base is 0 under v2 and the v1 window
          compare rejected every v2 stack address -- every wait returned
          -EFAULT after the flip (THRD_T futex trio). */
-      if (vm_touch(caller, uaddr, 4, 0) != 0)
+      if (vm_range_ok(caller, uaddr, 4, 0) != 0)
         return -EFAULT;
       word = (volatile uint32_t *)uaddr;
     } else {
