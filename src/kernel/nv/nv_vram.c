@@ -599,6 +599,7 @@ int nv_gart_alloc(uint64_t size, int contig, struct nv_gart_bo *bo) {
 
   if (contig) {
     uint64_t phys = 0;
+    int skip_retry = 0;
 #ifndef NV_HOST_TEST
     if (npages >= NV_GART_ALIGN64K_MIN_PAGES &&
         npages <= NV_GART_ALIGN64K_MAX_PAGES) {
@@ -616,10 +617,14 @@ int nv_gart_alloc(uint64_t size, int contig, struct nv_gart_bo *bo) {
              p += NV_PAGE_4K)
           frame_free(p);
         phys = al;
+      } else if (npages > NV_GART_ALIGN64K_MIN_PAGES) {
+        /* Avoid a second full-RAM bitmap scan under IF=0 frame_lock for >64K
+         * optional contiguous GART hints; callers fall back to scattered 4K. */
+        skip_retry = 1;
       }
     }
 #endif
-    if (!phys)
+    if (!phys && !skip_retry)
       phys = frame_alloc_contig((int)npages);
     if (!phys) {
       bo->npages = 0;

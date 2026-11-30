@@ -854,6 +854,69 @@ static void test_sync_and_syncobj(void) {
                             NV_DRM_SYNCOBJ_WAIT_FOR_SUBMIT, 0, 0) == -ETIME);
 
   nv_sync_free_sem_slot(sem_slot);
+
+  /* Batched wait resolution & shared-fence attach with direct sem_slot ref transfer. */
+  {
+    constexpr uint32_t BATCH_INVALID_HANDLE = 999U;
+    constexpr uint64_t BATCH_TL_PT          = 7ULL;
+    uint32_t hb = 0, ht = 0, hemp = 0;
+    assert(nv_sync_ioctl_create(tbl, 0, &hb) == 0);
+    assert(nv_sync_ioctl_create(tbl, 0, &ht) == 0);
+    assert(nv_sync_ioctl_create(tbl, 0, &hemp) == 0);
+
+    /* Error path with transfer_ref=1 must still release the sem_slot (no leak). */
+    uint64_t err_va = 0, err_tgt = 0;
+    uint32_t err_slot = 0;
+    assert(nv_sync_alloc_sem_seq(&err_va, &err_slot, &err_tgt) == 0);
+    uint32_t bad_hs[2] = {hb, BATCH_INVALID_HANDLE};
+    uint64_t bad_pts[2] = {0ULL, 0ULL};
+    assert(nv_sync_attach_fences_batch(tbl, bad_hs, bad_pts, 2U,
+                                       err_slot, err_tgt, 1) == -ENOENT);
+
+    uint64_t bva = 0, btgt = 0;
+    uint32_t bslot = 0;
+    assert(nv_sync_alloc_sem_seq(&bva, &bslot, &btgt) == 0);
+    assert(bslot == err_slot); /* proves err_slot was reclaimed cleanly */
+
+    uint32_t out_hs[2] = {hb, ht};
+    uint64_t out_pts[2] = {0ULL, BATCH_TL_PT};
+    assert(nv_sync_attach_fences_batch(tbl, out_hs, out_pts, 2U,
+                                       bslot, btgt, 1) == 0);
+
+    /* Mix of already-signaled (h_sig) + pending binary (hb) + pending timeline (ht). */
+    uint32_t w_hs[3] = {h_sig, hb, ht};
+    uint64_t w_pts[3] = {0ULL, 0ULL, BATCH_TL_PT};
+    uint64_t out_vas[3] = {0};
+    uint64_t out_vals[3] = {0};
+    uint32_t out_cnt = 0;
+    int all_hw = 0;
+    assert(nv_sync_get_wait_sems_batch(tbl, w_hs, w_pts, 3U,
+                                       out_vas, out_vals, &out_cnt, &all_hw) == 0);
+    assert(all_hw == 1 && out_cnt == 2U);
+    assert(out_vas[0] == bva && out_vals[0] == btgt);
+    assert(out_vas[1] == bva && out_vals[1] == btgt);
+
+    /* Unsubmitted binary in batch forces SW fallback (all_hw == 0). */
+    uint32_t w_sw_hs[2] = {hb, hemp};
+    uint64_t w_sw_pts[2] = {0ULL, 0ULL};
+    assert(nv_sync_get_wait_sems_batch(tbl, w_sw_hs, w_sw_pts, 2U,
+                                       out_vas, out_vals, &out_cnt, &all_hw) == 0);
+    assert(all_hw == 0 && out_cnt == 0U);
+
+    /* Signal GPU sem -> both outputs resolve as already-signaled and release bslot. */
+    nv_sync_write_sem(bslot, btgt);
+    assert(nv_sync_ioctl_wait(0, tbl, &hb, 0, 1, 0, 0, 0, 0) == 0);
+    uint64_t qpt2 = 0;
+    assert(nv_sync_ioctl_query(tbl, &ht, &qpt2, 1, 0) == 0);
+    assert(qpt2 == BATCH_TL_PT);
+
+    uint64_t bva2 = 0, btgt2 = 0;
+    uint32_t bslot2 = 0;
+    assert(nv_sync_alloc_sem_seq(&bva2, &bslot2, &btgt2) == 0);
+    assert(bslot2 == bslot && btgt2 > btgt);
+    nv_sync_free_sem_slot(bslot2);
+  }
+
   nv_syncobj_table_destroy(tbl);
   printf("[PASS] test_sync_and_syncobj\n");
 }
