@@ -296,13 +296,50 @@ do_bench() {
     --min-fps "$BENCH_MIN_FPS" "${extra[@]}"
 }
 
+do_inject_hbrdp() {
+  # Update /hbrdp/{hbrdpd,www/*} inside an existing /EXT ext2 image (e.g. cpdata-reg.img)
+  # without wiping /fw or /pfx. Set RESET_AUTH=1 to remove /hbrdp/auth.db for fresh Gate 3.
+  [ -f "$CPDATA_IMG" ] || die "CPDATA_IMG not found at $CPDATA_IMG"
+  local hbrdp_bin="${HBRDP_BIN:-$EXPORT_DIR/EXT/hbrdp/hbrdpd}"
+  [ -x "$hbrdp_bin" ] || hbrdp_bin="$ROOT/src/user/hbrdp/out/hbrdpd"
+  [ -x "$hbrdp_bin" ] || die "missing hbrdpd binary (set HBRDP_BIN or build src/user/hbrdp)"
+  local hbrdp_www="${HBRDP_WWW:-$EXPORT_DIR/EXT/hbrdp/www}"
+  [ -d "$hbrdp_www" ] || hbrdp_www="$ROOT/src/user/hbrdp/www"
+  [ -d "$hbrdp_www" ] || die "missing hbrdp www directory"
+
+  local cmds
+  cmds="$(mktemp)"
+  {
+    echo "mkdir /hbrdp"
+    echo "mkdir /hbrdp/www"
+    echo "rm /hbrdp/hbrdpd"
+    echo "write $hbrdp_bin /hbrdp/hbrdpd"
+    echo "sif /hbrdp/hbrdpd mode 0100755"
+    if [ "${RESET_AUTH:-0}" = "1" ]; then
+      echo "rm /hbrdp/auth.db"
+    fi
+    for f in "$hbrdp_www"/*; do
+      [ -f "$f" ] || continue
+      local bn
+      bn="$(basename "$f")"
+      echo "rm /hbrdp/www/$bn"
+      echo "write $f /hbrdp/www/$bn"
+      echo "sif /hbrdp/www/$bn mode 0100644"
+    done
+  } > "$cmds"
+  PATH="/usr/sbin:/sbin:$PATH" debugfs -w -f "$cmds" "$CPDATA_IMG" >/dev/null
+  rm -f "$cmds"
+  say "injected hbrdpd + www into $CPDATA_IMG (/hbrdp)"
+}
+
 case "$CMD" in
-  stage)  do_stage ;;
-  cpdata) do_cpdata ;;
-  build)  do_build_launcher ;;
-  export) do_export ;;
-  boot)   do_boot_proxmox ;;
-  bench)  do_bench ;;
-  all)    do_stage; do_cpdata; do_build_launcher; do_export; do_boot_proxmox ;;
-  *)      die "unknown command '$CMD'" ;;
+  stage)        do_stage ;;
+  cpdata)       do_cpdata ;;
+  inject-hbrdp) do_inject_hbrdp ;;
+  build)        do_build_launcher ;;
+  export)       do_export ;;
+  boot)         do_boot_proxmox ;;
+  bench)        do_bench ;;
+  all)          do_stage; do_cpdata; do_build_launcher; do_export; do_boot_proxmox ;;
+  *)            die "unknown command '$CMD'" ;;
 esac

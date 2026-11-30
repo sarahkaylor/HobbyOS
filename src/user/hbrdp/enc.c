@@ -262,10 +262,13 @@ static int open_x264(struct hbrdp_encoder *enc) {
 
   int kbps = (int)(enc->cfg.bitrate_mbps * 1000);
   if (kbps < 1000) kbps = 1000;
+  int vbv_buf = kbps / 20; /* ~50 ms window to prevent IDR spikes stalling TCP TX */
+  if (vbv_buf < 500) vbv_buf = 500;
+  if (vbv_buf > 1500) vbv_buf = 1500;
   p->rc.i_rc_method = X264_RC_ABR;
   p->rc.i_bitrate = kbps;
   p->rc.i_vbv_max_bitrate = kbps;
-  p->rc.i_vbv_buffer_size = kbps / 4;
+  p->rc.i_vbv_buffer_size = vbv_buf;
   p->rc.i_lookahead = 0;
 
   p->vui.i_colorprim = 5;  /* bt470bg */
