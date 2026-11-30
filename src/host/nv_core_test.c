@@ -688,6 +688,83 @@ static void test_mmu_ver3_mixed_vram_pd4(void) {
 }
 
 /*
+ * ---- Test 2d: VER3 ReBAR BAR1 (32 GiB Top-Down 2M + 4K Over Sparse) ------
+ * Exercises the exact Blackwell 32 GiB ReBAR BAR1 MMU geometry (is_bar=1,
+ * all-VRAM page tables): mapping/unmapping/reusing a 128 MiB BO at the top of
+ * 32 GiB BAR1 (0x7F7E00000, PD1[63]) with 2 MiB leaf PTEs allocates zero SPTs,
+ * and mapping a 4 KiB page over a 2 MiB sparse PD0 slot clears word0 so SPT
+ * translation takes effect cleanly.
+ */
+static void test_mmu_ver3_rebar_bar1(void) {
+  constexpr uint64_t BAR1_TOP_128M_VA   = 0x7F7E00000ULL; /* 32 GiB - 130 MiB */
+  constexpr uint64_t BAR1_BO_SIZE_128M  = 128ULL << 20;
+  constexpr uint64_t BAR1_PA_BO1        = 0x400000000ULL;
+  constexpr uint64_t BAR1_PA_BO2        = 0x500000000ULL;
+  constexpr uint64_t BAR1_PROBE_OFF     = 0x03A13000ULL;
+  constexpr uint64_t BAR1_SPARSE_VA     = 0x40000000ULL;
+  constexpr uint64_t BAR1_SPARSE_PA_4K  = 0x12345000ULL;
+  constexpr int      BAR1_VER3_DIR_PTS  = 5; /* PD4 + PD3 + PD2 + PD1 + PD0 */
+
+  int start_frames = host_live_frames;
+  struct mixed_pt_ctx m = {0};
+  struct nv_vmm_pt_ops ops = {
+    .alloc_pt = mixed_alloc_pt,
+    .free_pt = mixed_free_pt,
+    .write64 = mixed_write64,
+    .read64 = mixed_read64,
+    .zero_pt = mixed_zero_pt,
+    .flush_tlb = mixed_flush_tlb,
+  };
+
+  struct nv_vmm bar1;
+  assert(nv_mmu_create_vmm_ver(&bar1, 0, 0, 1 /* is_bar */, 0 /* VRAM PTs */,
+                               NV_MMU_VER3, &ops, &m) == 0);
+
+  /* Map 128 MiB with 2 MiB leaf PTEs near top of 32 GiB BAR1 (zero SPTs). */
+  assert(nv_mmu_map_range(&bar1, BAR1_TOP_128M_VA, BAR1_BO_SIZE_128M, NV_PAGE_2M,
+                          NV_MEM_TARGET_VRAM, BAR1_PA_BO1, 0, 0,
+                          MMU_KIND_GENERIC_VRAM, 0, 0) == 0);
+  assert(m.vram_allocs == BAR1_VER3_DIR_PTS && m.sys_allocs == 0);
+
+  uint64_t lpte = 0, lpa = 0;
+  uint32_t lpg = 0;
+  int lsys = -1;
+  assert(nv_mmu_lookup_pte(&bar1, BAR1_TOP_128M_VA + BAR1_PROBE_OFF,
+                           &lpte, &lpa, &lpg, &lsys) == 0);
+  assert(lpg == (uint32_t)NV_PAGE_2M && lsys == 0);
+  assert(lpa == BAR1_PA_BO1 + BAR1_PROBE_OFF);
+  assert(nv_mmu_lookup_pte(&bar1, BAR1_TOP_128M_VA + BAR1_BO_SIZE_128M - NV_PAGE_4K,
+                           &lpte, &lpa, &lpg, &lsys) == 0);
+  assert(lpa == BAR1_PA_BO1 + BAR1_BO_SIZE_128M - NV_PAGE_4K);
+
+  /* Unmap and remap with a second 128 MiB BO: reuses existing PD0 with 0 allocs. */
+  assert(nv_mmu_unmap_range(&bar1, BAR1_TOP_128M_VA, BAR1_BO_SIZE_128M) == 0);
+  assert(nv_mmu_lookup_pte(&bar1, BAR1_TOP_128M_VA + BAR1_PROBE_OFF,
+                           &lpte, &lpa, &lpg, &lsys) == -ENOENT);
+  assert(nv_mmu_map_range(&bar1, BAR1_TOP_128M_VA, BAR1_BO_SIZE_128M, NV_PAGE_2M,
+                          NV_MEM_TARGET_VRAM, BAR1_PA_BO2, 0, 0,
+                          MMU_KIND_GENERIC_VRAM, 0, 0) == 0);
+  assert(m.vram_allocs == BAR1_VER3_DIR_PTS);
+  assert(nv_mmu_lookup_pte(&bar1, BAR1_TOP_128M_VA + BAR1_PROBE_OFF,
+                           &lpte, &lpa, &lpg, &lsys) == 0);
+  assert(lpa == BAR1_PA_BO2 + BAR1_PROBE_OFF);
+
+  /* Mapping 4 KiB over a 2 MiB sparse PD0 clears word0 so SPT resolves cleanly. */
+  assert(nv_mmu_map_sparse(&bar1, BAR1_SPARSE_VA, NV_PAGE_2M) == 0);
+  assert(nv_mmu_map_range(&bar1, BAR1_SPARSE_VA + NV_PAGE_4K, NV_PAGE_4K,
+                          NV_PAGE_4K, NV_MEM_TARGET_VRAM, BAR1_SPARSE_PA_4K,
+                          0, 0, MMU_KIND_GENERIC_VRAM, 0, 0) == 0);
+  assert(nv_mmu_lookup_pte(&bar1, BAR1_SPARSE_VA + NV_PAGE_4K,
+                           &lpte, &lpa, &lpg, &lsys) == 0);
+  assert(lpg == (uint32_t)NV_PAGE_4K && lpa == BAR1_SPARSE_PA_4K && lsys == 0);
+
+  nv_mmu_destroy_vmm(&bar1);
+  assert(m.vram_frees == m.vram_allocs);
+  assert(host_live_frames == start_frames);
+  printf("[PASS] test_mmu_ver3_rebar_bar1\n");
+}
+
+/*
  * ---- Test 3: Semaphores, Syncobj, Timeline, Transfer & Sync-File --------
  * Covers the full DRM syncobj/timeline state machine:
  *   - 64-bit semaphore slot allocation & NV_SYNC_SEM_GPU_VA stride layout.
@@ -787,6 +864,7 @@ int main(void) {
   test_mmu_5level();
   test_mmu_6level_ver3();
   test_mmu_ver3_mixed_vram_pd4();
+  test_mmu_ver3_rebar_bar1();
   test_sync_and_syncobj();
   printf("ALL nv_core_test PASSED!\n");
   return 0;

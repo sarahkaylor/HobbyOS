@@ -10,13 +10,15 @@
  *   populated the upper half for its own internal BAR2 accesses. Bootstraps
  *   and updates VRAM page tables via PRAMIN.
  *
- * - BAR1 (PCI BAR1, capped at 256 MiB managed in 64 KiB chunks, WC PAT4):
+ * - BAR1 (PCI BAR1, up to 32 GiB ReBAR managed in 64 KiB chunks, WC PAT4):
  *   Allocates contiguous 64 KiB aperture chunks from a flat bitmap (chunk 0
- *   reserved for selftest/flush readback), maps the backing VRAM via 4 KiB
- *   SPT entries with `kind = 6` (generic VRAM), and maps the resulting BAR1
- *   CPU physical range into user address spaces with PAT4 Write-Combining.
- *   `nv_bar1_managed_bytes()` reports the managed cap to DRM UAPI so ReBAR
- *   GPUs (32 GiB BAR1 on RTX 4090 / RTX 5090) never overrun the BAR1 bitmap.
+ *   reserved for selftest/flush readback). Small-BAR GPUs (<= 256 MiB, e.g.
+ *   RTX 6000 Ada) map 4 KiB SPT entries bottom-up with `kind = 6`. ReBAR GPUs
+ *   (> 256 MiB, e.g. 32 GiB on RTX 4090 / RTX 5090) allocate 2 MiB-aligned and
+ *   2 MiB-sized BOs top-down using 2 MiB PD0 leaf PTEs (matching OpenRM's
+ *   `bBar1Force64KBMapping = FALSE` for `bar1SizeMB > 256`) while keeping
+ *   small (< 2 MiB) BOs bottom-up in 4 KiB SPTs. `nv_bar1_managed_bytes()`
+ *   reports the managed aperture size to DRM `GETPARAM_VRAM_BAR_SIZE`.
  */
 
 #ifdef __x86_64__
@@ -52,11 +54,20 @@ static constexpr uint32_t NV_BAR2_SLOTS     =
     (uint32_t)(NV_BAR2_MAX_BYTES >> NV_PAGE_4K_SHIFT);
 static constexpr uint32_t NV_BAR2_WORDS     = NV_BAR2_SLOTS / NV_U64_BITS;
 
-/* ---- BAR1 User Aperture (256 MiB managed in 64 KiB chunks = 4096 chunks) - */
-static constexpr uint64_t NV_BAR1_MANAGED_BYTES = (256ULL << 20);
-static constexpr uint32_t NV_BAR1_CHUNKS        =
-    (uint32_t)(NV_BAR1_MANAGED_BYTES >> NV_PAGE_64K_SHIFT);
-static constexpr uint32_t NV_BAR1_WORDS         = NV_BAR1_CHUNKS / NV_U64_BITS;
+/* ---- BAR1 User Aperture (up to 32 GiB ReBAR managed in 64 KiB chunks) ---- */
+static constexpr uint64_t NV_BAR1_DEFAULT_BYTES     = (256ULL << 20);
+static constexpr uint64_t NV_BAR1_SMALL_BAR_BYTES   = (256ULL << 20);
+static constexpr uint64_t NV_BAR1_MAX_MANAGED_BYTES = (32ULL << 30);
+static constexpr uint32_t NV_BAR1_MAX_CHUNKS        =
+    (uint32_t)(NV_BAR1_MAX_MANAGED_BYTES >> NV_PAGE_64K_SHIFT);
+static constexpr uint32_t NV_BAR1_WORDS             =
+    NV_BAR1_MAX_CHUNKS / NV_U64_BITS;
+static constexpr uint32_t NV_BAR1_CHUNKS_PER_2M     =
+    (uint32_t)(NV_PAGE_2M >> NV_PAGE_64K_SHIFT); /* 32 chunks = half a u64 word */
+static constexpr uint64_t NV_BAR1_HALF_WORD_MASK    = 0xFFFFFFFFULL;
+static constexpr uint64_t NV_PAGE_2M_MASK           = NV_PAGE_2M - 1ULL;
+static constexpr uint32_t NV_BAR1_MIB_SHIFT         = 20U;
+static constexpr uint32_t NV_BAR1_ERR_LOG_LIMIT     = 16U;
 
 static constexpr uint64_t NV_BAR_SLOT0_MASK = 1ULL;
 
@@ -179,7 +190,9 @@ static void bar_vram_zero_pt(void *ctx, uint64_t pt_phys, int is_sysmem) {
     volatile uint64_t *p = (volatile uint64_t *)phys_to_virt(pt_phys);
     for (uint32_t i = 0; i < NV_PAGE_4K_QWORDS; i++) p[i] = 0;
   } else {
+    uint32_t rb = 0;
     nv_pramin_zero(pt_phys, NV_PAGE_4K);
+    nv_pramin_read(pt_phys, &rb, (uint32_t)sizeof(rb));
   }
 }
 
@@ -206,24 +219,94 @@ static struct {
 
   struct nv_vmm bar1_vmm;
   uint64_t bar1_limit;
+  uint32_t bar1_used_chunks;
   uint64_t bar1_bmp[NV_BAR1_WORDS];
 } g_bar;
 
-static int bmp_alloc_run(uint64_t *bmp, uint32_t total_bits, uint32_t count,
-                         uint32_t *start_out) {
-  uint32_t run = 0, run_start = 0;
-  for (uint32_t i = 0; i < total_bits; i++) {
+static void bmp_set_run(uint64_t *bmp, uint32_t start, uint32_t count) {
+  uint32_t i = start;
+  uint32_t end = start + count;
+  while (i < end) {
     uint32_t w = i >> NV_U64_BIT_SHIFT;
     uint32_t b = i & NV_U64_BIT_MASK;
-    if ((bmp[w] & (1ULL << b)) == 0) {
+    uint32_t avail = NV_U64_BITS - b;
+    uint32_t take = (end - i < avail) ? (end - i) : avail;
+    uint64_t mask = (take == NV_U64_BITS) ? ~0ULL : (((1ULL << take) - 1ULL) << b);
+    bmp[w] |= mask;
+    i += take;
+  }
+}
+
+static int bmp_alloc_run(uint64_t *bmp, uint32_t total_bits, uint32_t count,
+                         uint32_t *start_out) {
+  if (count == 0 || count > total_bits)
+    return -ENOSPC;
+  uint32_t run = 0, run_start = 0;
+  uint32_t i = 0;
+  while (i < total_bits) {
+    uint32_t w = i >> NV_U64_BIT_SHIFT;
+    uint32_t b = i & NV_U64_BIT_MASK;
+    uint64_t word = bmp[w];
+    if (b == 0 && word == ~0ULL) {
+      run = 0;
+      i += NV_U64_BITS;
+      continue;
+    }
+    if (b == 0 && word == 0ULL && i + NV_U64_BITS <= total_bits) {
+      if (run == 0) run_start = i;
+      uint32_t need = count - run;
+      if (need <= NV_U64_BITS) {
+        bmp_set_run(bmp, run_start, count);
+        *start_out = run_start;
+        return 0;
+      }
+      run += NV_U64_BITS;
+      i += NV_U64_BITS;
+      continue;
+    }
+    if ((word & (1ULL << b)) == 0ULL) {
       if (run == 0) run_start = i;
       run++;
       if (run == count) {
-        for (uint32_t k = 0; k < count; k++) {
-          uint32_t idx = run_start + k;
-          bmp[idx >> NV_U64_BIT_SHIFT] |= (1ULL << (idx & NV_U64_BIT_MASK));
-        }
+        bmp_set_run(bmp, run_start, count);
         *start_out = run_start;
+        return 0;
+      }
+    } else {
+      run = 0;
+    }
+    i++;
+  }
+  return -ENOSPC;
+}
+
+/*
+ * Top-down 2 MiB-aligned run allocator over `[2 MiB, alloc_chunks * 64 KiB)`.
+ * Because 2 MiB = 32 x 64 KiB chunks = exactly half of a 64-bit bitmap word,
+ * each 2 MiB slot is checked in one 32-bit mask test. Isolating large 2 MiB
+ * BAR1 BOs at the top keeps them cleanly separated from bottom-up 4 KiB SPT
+ * BOs, preventing PD0 leaf-vs-SPT collisions and VRAM SPT page leaks.
+ */
+static int bmp_alloc_run_2m_topdown(uint64_t *bmp, uint32_t alloc_chunks,
+                                    uint32_t count_chunks,
+                                    uint32_t *start_out) {
+  uint32_t need_slots = count_chunks / NV_BAR1_CHUNKS_PER_2M;
+  uint32_t total_slots = alloc_chunks / NV_BAR1_CHUNKS_PER_2M;
+  /* Reserve slot 0 [0, 2 MiB) for selftest chunk 0 and small SPT BOs. */
+  if (need_slots == 0 || total_slots <= 1U || need_slots > total_slots - 1U)
+    return -ENOSPC;
+
+  uint32_t run = 0;
+  for (uint32_t s = total_slots; s-- > 1U; ) {
+    uint32_t w = s >> 1;
+    uint32_t shift = (s & 1U) * NV_BAR1_CHUNKS_PER_2M;
+    uint64_t half = (bmp[w] >> shift) & NV_BAR1_HALF_WORD_MASK;
+    if (half == 0ULL) {
+      run++;
+      if (run == need_slots) {
+        uint32_t start_chunk = s * NV_BAR1_CHUNKS_PER_2M;
+        bmp_set_run(bmp, start_chunk, count_chunks);
+        *start_out = start_chunk;
         return 0;
       }
     } else {
@@ -233,13 +316,26 @@ static int bmp_alloc_run(uint64_t *bmp, uint32_t total_bits, uint32_t count,
   return -ENOSPC;
 }
 
-static void bmp_free_run(uint64_t *bmp, uint32_t total_bits, uint32_t start,
-                         uint32_t count) {
-  for (uint32_t k = 0; k < count; k++) {
-    uint32_t idx = start + k;
-    if (idx >= total_bits) break;
-    bmp[idx >> NV_U64_BIT_SHIFT] &= ~(1ULL << (idx & NV_U64_BIT_MASK));
+static uint32_t bmp_free_run(uint64_t *bmp, uint32_t total_bits, uint32_t start,
+                             uint32_t count) {
+  if (start >= total_bits || count == 0)
+    return 0;
+  if (count > total_bits - start)
+    count = total_bits - start;
+  uint32_t cleared = 0;
+  uint32_t i = start;
+  uint32_t end = start + count;
+  while (i < end) {
+    uint32_t w = i >> NV_U64_BIT_SHIFT;
+    uint32_t b = i & NV_U64_BIT_MASK;
+    uint32_t avail = NV_U64_BITS - b;
+    uint32_t take = (end - i < avail) ? (end - i) : avail;
+    uint64_t mask = (take == NV_U64_BITS) ? ~0ULL : (((1ULL << take) - 1ULL) << b);
+    cleared += (uint32_t)__builtin_popcountll(bmp[w] & mask);
+    bmp[w] &= ~mask;
+    i += take;
   }
+  return cleared;
 }
 
 static uint64_t bar_walk_read(uint64_t pt_phys, int is_sysmem, uint32_t off) {
@@ -420,7 +516,9 @@ static int bar1_selftest_slot0(const struct nv_hw_info *hw, uint64_t b1_pa) {
     uart_print_hex(rd_b1);
     uart_puts(" rd_pram=0x");
     uart_print_hex(rd_pram);
-    uart_puts(" flt_st=0x0\n");
+    uart_puts(" flt_st=0x0 lim=");
+    print_int((int)(g_bar.bar1_limit >> NV_BAR1_MIB_SHIFT));
+    uart_puts("M\n");
     return 0;
   }
 
@@ -510,11 +608,16 @@ int nv_bar_init(void) {
       }
     }
 
-    /* BAR1 setup: wrap GSP-RM's bar1_pde_base if provided, else bind a fresh PDB. */
-    uint64_t b1_lim = hw->bar1_mapped_size
-                          ? hw->bar1_mapped_size
-                          : (hw->bar1_size ? hw->bar1_size : NV_BAR1_MANAGED_BYTES);
-    if (b1_lim > NV_BAR1_MANAGED_BYTES) b1_lim = NV_BAR1_MANAGED_BYTES;
+    /*
+     * BAR1 setup: manage the full PCI BAR1 aperture (up to 32 GiB on ReBAR
+     * RTX 4090 / RTX 5090, or 256 MiB on small-BAR RTX 6000 Ada). Userspace
+     * mmap() maps hw->bar1_phys + bar1_off directly into process page tables,
+     * so BAR1 is NOT bounded by the kernel's 256 MiB ioremap_wc window
+     * (hw->bar1_mapped_size is used only by kernel selftest slot 0 at VA 0).
+     */
+    uint64_t b1_lim = hw->bar1_size ? hw->bar1_size : NV_BAR1_DEFAULT_BYTES;
+    if (b1_lim > NV_BAR1_MAX_MANAGED_BYTES) b1_lim = NV_BAR1_MAX_MANAGED_BYTES;
+    b1_lim &= ~NV_PAGE_64K_MASK;
     g_bar.bar1_limit = b1_lim;
 
     int b1_ok = hw->bar1_pde_base
@@ -523,6 +626,7 @@ int nv_bar_init(void) {
                     : (nv_mmu_create_vmm(&g_bar.bar1_vmm, 1, 0, &g_bar_vram_ops, 0) == 0);
     if (b1_ok) {
       g_bar.bar1_bmp[0] |= NV_BAR_SLOT0_MASK; /* reserve chunk 0 [0, 64 KiB) for BAR1 selftest */
+      g_bar.bar1_used_chunks = 1U;
       uint64_t b1_test_pa = 0;
       if (nv_vram_alloc(NV_PAGE_64K, NV_PAGE_64K, &b1_test_pa) == 0) {
         if (!hw->bar1_pde_base) {
@@ -624,6 +728,8 @@ int nv_bar1_alloc_map(uint64_t vram_phys, uint64_t size,
   const struct nv_hw_info *hw = nv_get_hw_info();
   if (!hw || !hw->ready || !hw->bar1_phys || size == 0)
     return -ENODEV;
+  if (size > NV_BAR1_MAX_MANAGED_BYTES)
+    return -ENOSPC;
 
   uint64_t aligned_off = vram_phys & NV_PAGE_64K_MASK;
   uint64_t pa_base = vram_phys - aligned_off;
@@ -636,22 +742,66 @@ int nv_bar1_alloc_map(uint64_t vram_phys, uint64_t size,
     return -ENODEV;
   }
 
-  /* Reserve chunk 0 [0, 64 KiB) for BAR1 selftest/flush readback, and map
-   * 4K SPT pages with kind=6 so pre-existing RM SPTs are cleanly updated. */
-  if (g_bar.bar1_bmp[0] == 0) g_bar.bar1_bmp[0] |= NV_BAR_SLOT0_MASK;
-  uint32_t max_chunks = (uint32_t)(g_bar.bar1_limit >> NV_PAGE_64K_SHIFT);
-  uint32_t start_chunk = 0;
-  if (bmp_alloc_run(g_bar.bar1_bmp, max_chunks, nchunks, &start_chunk) != 0) {
-    spinlock_release_irqrestore(&g_bar.lock, fl);
-    return -ENOSPC;
+  /* Reserve chunk 0 [0, 64 KiB) for BAR1 selftest/flush readback. */
+  if (g_bar.bar1_bmp[0] == 0) {
+    g_bar.bar1_bmp[0] |= NV_BAR_SLOT0_MASK;
+    if (g_bar.bar1_used_chunks == 0U)
+      g_bar.bar1_used_chunks = 1U;
   }
 
+  uint32_t max_chunks = (uint32_t)(g_bar.bar1_limit >> NV_PAGE_64K_SHIFT);
+  int is_rebar = (g_bar.bar1_limit > NV_BAR1_SMALL_BAR_BYTES);
+  /*
+   * On ReBAR GPUs (> 256 MiB BAR1), hold back the final 2 MiB slot to avoid
+   * host PCIe overfetch at the exact end of BAR1 (OpenRM Bug 529932/525381
+   * WAR), and place 2 MiB-aligned/sized BOs top-down with 2 MiB PD0 leaf PTEs
+   * (512x fewer PRAMIN writes and 0 SPT VRAM pages vs 4 KiB). Small-BAR GPUs
+   * (<= 256 MiB, e.g. RTX 6000 Ada) keep the proven bottom-up 4 KiB SPT path.
+   */
+  uint32_t alloc_chunks = (is_rebar && max_chunks > NV_BAR1_CHUNKS_PER_2M)
+                              ? (max_chunks - NV_BAR1_CHUNKS_PER_2M)
+                              : max_chunks;
+  int use_2m = is_rebar &&
+               ((pa_base & NV_PAGE_2M_MASK) == 0ULL) &&
+               (total_sz >= NV_PAGE_2M) &&
+               ((total_sz & NV_PAGE_2M_MASK) == 0ULL);
+
+  uint32_t start_chunk = 0;
+  int alloc_rc = -ENOSPC;
+  if (use_2m) {
+    alloc_rc = bmp_alloc_run_2m_topdown(g_bar.bar1_bmp, alloc_chunks,
+                                        nchunks, &start_chunk);
+    if (alloc_rc != 0)
+      use_2m = 0;
+  }
+  if (alloc_rc != 0)
+    alloc_rc = bmp_alloc_run(g_bar.bar1_bmp, alloc_chunks, nchunks, &start_chunk);
+  if (alloc_rc != 0) {
+    uint32_t used_c = g_bar.bar1_used_chunks;
+    uint64_t lim = g_bar.bar1_limit;
+    spinlock_release_irqrestore(&g_bar.lock, fl);
+    static uint32_t enospc_log = 0;
+    if (enospc_log++ < NV_BAR1_ERR_LOG_LIMIT) {
+      uart_puts("[NV BAR1] ENOSPC req=0x"); uart_print_hex(total_sz);
+      uart_puts(" used_mb=");
+      print_int((int)(((uint64_t)used_c << NV_PAGE_64K_SHIFT) >> NV_BAR1_MIB_SHIFT));
+      uart_puts(" lim_mb=");
+      print_int((int)(lim >> NV_BAR1_MIB_SHIFT));
+      uart_puts("\n");
+    }
+    return -ENOSPC;
+  }
+  g_bar.bar1_used_chunks += nchunks;
+
   uint64_t bar1_off = (uint64_t)start_chunk << NV_PAGE_64K_SHIFT;
-  int rc = nv_mmu_map_range(&g_bar.bar1_vmm, bar1_off, total_sz, NV_PAGE_4K,
+  uint32_t map_pg = use_2m ? (uint32_t)NV_PAGE_2M : (uint32_t)NV_PAGE_4K;
+  int rc = nv_mmu_map_range(&g_bar.bar1_vmm, bar1_off, total_sz, map_pg,
                             NV_MEM_TARGET_VRAM, pa_base, 0, 0,
                             NV_MMU_KIND_GENERIC_VRAM, 0, 0);
   if (rc != 0) {
-    bmp_free_run(g_bar.bar1_bmp, max_chunks, start_chunk, nchunks);
+    uint32_t freed = bmp_free_run(g_bar.bar1_bmp, max_chunks, start_chunk, nchunks);
+    g_bar.bar1_used_chunks = (g_bar.bar1_used_chunks >= freed)
+                                 ? (g_bar.bar1_used_chunks - freed) : 0U;
     spinlock_release_irqrestore(&g_bar.lock, fl);
     return rc;
   }
@@ -664,25 +814,20 @@ int nv_bar1_alloc_map(uint64_t vram_phys, uint64_t size,
 }
 
 /*
- * Return the BAR1 aperture size actually managed by `g_bar.bar1_bmp` (capped
- * at NV_BAR1_MANAGED_BYTES = 256 MiB). On ReBAR GPUs (32 GiB PCI BAR1 on RTX
- * 4090 / RTX 5090), exposing this managed cap via GETPARAM_VRAM_BAR_SIZE keeps
- * Mesa NVK from attempting to CPU-map more VRAM than the BAR1 bitmap can back.
+ * Return the BAR1 aperture size managed by `g_bar.bar1_bmp` (up to 32 GiB on
+ * ReBAR GPUs like RTX 4090 / RTX 5090, or 256 MiB on small-BAR GPUs like
+ * RTX 6000 Ada), reported to Mesa NVK via GETPARAM_VRAM_BAR_SIZE.
  */
 uint64_t nv_bar1_managed_bytes(void) {
   if (g_bar.initialized && g_bar.bar1_limit)
     return g_bar.bar1_limit;
   const struct nv_hw_info *hw = nv_get_hw_info();
-  uint64_t lim = NV_BAR1_MANAGED_BYTES;
-  if (hw) {
-    if (hw->bar1_mapped_size)
-      lim = hw->bar1_mapped_size;
-    else if (hw->bar1_size)
-      lim = hw->bar1_size;
-  }
-  if (lim > NV_BAR1_MANAGED_BYTES)
-    lim = NV_BAR1_MANAGED_BYTES;
-  return lim;
+  uint64_t lim = NV_BAR1_DEFAULT_BYTES;
+  if (hw && hw->bar1_size)
+    lim = hw->bar1_size;
+  if (lim > NV_BAR1_MAX_MANAGED_BYTES)
+    lim = NV_BAR1_MAX_MANAGED_BYTES;
+  return lim & ~NV_PAGE_64K_MASK;
 }
 
 void nv_bar1_free_unmap(uint64_t bar1_off, uint64_t size) {
@@ -696,8 +841,11 @@ void nv_bar1_free_unmap(uint64_t bar1_off, uint64_t size) {
     nv_mmu_unmap_range(&g_bar.bar1_vmm,
                        (uint64_t)start_chunk << NV_PAGE_64K_SHIFT, total_sz);
     nv_mmu_hw_flush_pdb(g_bar.bar1_vmm.pdb_phys, 0, 1);
-    bmp_free_run(g_bar.bar1_bmp, (uint32_t)(g_bar.bar1_limit >> NV_PAGE_64K_SHIFT),
-                 start_chunk, nchunks);
+    uint32_t freed = bmp_free_run(g_bar.bar1_bmp,
+                                  (uint32_t)(g_bar.bar1_limit >> NV_PAGE_64K_SHIFT),
+                                  start_chunk, nchunks);
+    g_bar.bar1_used_chunks = (g_bar.bar1_used_chunks >= freed)
+                                 ? (g_bar.bar1_used_chunks - freed) : 0U;
   }
   spinlock_release_irqrestore(&g_bar.lock, fl);
 }

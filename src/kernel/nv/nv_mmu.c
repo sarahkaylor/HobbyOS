@@ -797,6 +797,14 @@ int nv_mmu_map_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size,
       uint64_t lpte = vmm->ops.read64(vmm->ops_ctx, lpt_phys, lpt_sm, loff);
       if (lpte != 0ULL)
         vmm->ops.write64(vmm->ops_ctx, lpt_phys, lpt_sm, loff, 0ULL);
+    } else if (w0 != 0ULL) {
+      /*
+       * A non-directory word0 (e.g. a 2 MiB sparse PDE from RM BAR1 setup or
+       * nv_mmu_map_sparse(), or a stale 2 MiB leaf PTE) short-circuits the SPT
+       * walk in hardware; clear it so hardware translates via SPT word1.
+       */
+      vmm->ops.write64(vmm->ops_ctx, pd0_phys, pd0_sm,
+                       pd0_off + NV_MMU_PD0_WORD0_OFF, 0ULL);
     }
     uint32_t spti = (uint32_t)((va >> NV_MMU_SPT_SHIFT) & NV_MMU_SPT_MASK);
     uint64_t pte = nv_mmu_encode_pte_ver(vmm->mmu_ver, pa, target, kind, ro, priv);

@@ -302,8 +302,11 @@ static void bo_put_unlocked(uint32_t bo_idx) {
   spinlock_release_irqrestore(&g_drm_lock, fl);
 
   if (drop) {
-    if (copy.bar1_mapped)
-      nv_bar1_free_unmap(copy.bar1_off, copy.size);
+    if (copy.bar1_mapped) {
+      /* Include sub-64 KiB VRAM offset so straddling < 64 KiB BOs free all chunks. */
+      nv_bar1_free_unmap(copy.bar1_off,
+                         copy.size + (copy.vram_phys & NV_DRM_PAGE_64K_MASK));
+    }
     if (copy.vram_phys)
       nv_vram_free(copy.vram_phys, copy.size);
     if (copy.gart.npages)

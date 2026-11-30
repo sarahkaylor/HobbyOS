@@ -36,6 +36,9 @@ static constexpr uint64_t TEST_MMU_VER3_VA_PD4_HI  = (1ULL << 56) + 0x40000000UL
 static constexpr uint64_t TEST_MMU_VER3_VA_PD3_HI  = (1ULL << 55) + 0x40200000ULL;
 static constexpr uint64_t TEST_MMU_VER3_VA_SPARSE  = (1ULL << 56) + 0x80000000ULL;
 static constexpr uint64_t TEST_MMU_VER3_PA_HI_VRAM = 0x700000000ULL;
+static constexpr uint64_t TEST_BAR1_REBAR_128M_VA  = 0x7F7E00000ULL;
+static constexpr uint64_t TEST_BAR1_REBAR_128M_SZ  = 128ULL << 20;
+static constexpr uint64_t TEST_BAR1_DEFAULT_BYTES  = 256ULL << 20;
 static constexpr uint8_t  TEST_MMU_KIND_GENERIC    = 6U;
 
 /* Synthetic hardware semaphore & timeline syncobj test parameters. */
@@ -273,7 +276,37 @@ TEST(test_nv_kernel_mmu_ver3) {
   ASSERT(nv_mmu_unmap_range(&vmm, TEST_MMU_VER3_VA_PD4_HI,
                             TEST_MMU_64K_SPAN_PAGES * NV_PAGE_64K) == 0);
   ASSERT(nv_mmu_unmap_range(&vmm, TEST_MMU_VER3_VA_PD3_HI, NV_PAGE_2M) == 0);
+  /* Mapping 4 KiB over a 2 MiB sparse PD0 clears word0 so SPT lookup succeeds. */
+  ASSERT(nv_mmu_map_range(&vmm, TEST_MMU_VER3_VA_SPARSE + NV_PAGE_4K,
+                          NV_PAGE_4K, NV_PAGE_4K, NV_MEM_TARGET_VRAM,
+                          TEST_MMU_PA_VRAM_BASE, 0, 0,
+                          TEST_MMU_KIND_GENERIC, 0, 0) == 0);
+  {
+    uint64_t lpte = 0, lpa = 0;
+    uint32_t lpg = 0;
+    int lsys = -1;
+    ASSERT(nv_mmu_lookup_pte(&vmm, TEST_MMU_VER3_VA_SPARSE + NV_PAGE_4K,
+                             &lpte, &lpa, &lpg, &lsys) == 0);
+    ASSERT(lpg == (uint32_t)NV_PAGE_4K && lpa == TEST_MMU_PA_VRAM_BASE);
+  }
   ASSERT(nv_mmu_unmap_range(&vmm, TEST_MMU_VER3_VA_SPARSE, NV_PAGE_2M) == 0);
+
+  /* High ReBAR BAR1 128 MiB 2M span (PD1[63]) maps, translates, and unmaps cleanly. */
+  ASSERT(nv_mmu_map_range(&vmm, TEST_BAR1_REBAR_128M_VA, TEST_BAR1_REBAR_128M_SZ,
+                          NV_PAGE_2M, NV_MEM_TARGET_VRAM, TEST_MMU_VER3_PA_HI_VRAM,
+                          0, 0, TEST_MMU_KIND_GENERIC, 0, 0) == 0);
+  {
+    uint64_t lpte = 0, lpa = 0;
+    uint32_t lpg = 0;
+    int lsys = -1;
+    ASSERT(nv_mmu_lookup_pte(&vmm, TEST_BAR1_REBAR_128M_VA + TEST_MMU_2M_PROBE_OFFSET,
+                             &lpte, &lpa, &lpg, &lsys) == 0);
+    ASSERT(lpg == (uint32_t)NV_PAGE_2M);
+    ASSERT(lpa == TEST_MMU_VER3_PA_HI_VRAM + TEST_MMU_2M_PROBE_OFFSET);
+  }
+  ASSERT(nv_mmu_unmap_range(&vmm, TEST_BAR1_REBAR_128M_VA, TEST_BAR1_REBAR_128M_SZ) == 0);
+  ASSERT(nv_bar1_managed_bytes() == TEST_BAR1_DEFAULT_BYTES);
+
   nv_mmu_destroy_vmm(&vmm);
   ASSERT(frame_free_count() == f_before);
 
