@@ -592,32 +592,56 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  if (resolve_nfs_ip() != 0) {
-    if (!is_app)
-      maybe_auto_poweroff();
-    return 1;
+  check_dev_nodes();
+
+  int bound_cp_local = 0;
+  if (!file_exists("/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json") &&
+      file_exists("/EXT/cp/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json")) {
+    if (vfs_bind("/CP", "/EXT/cp") == 0) {
+      bound_cp_local = 1;
+      log_line("BIND", "/CP -> /EXT/cp (local)");
+    }
   }
-  log_line("NFS", g_nfs_ip);
+  if (!file_exists("/GAME/bin/x64/Cyberpunk2077.exe") &&
+      file_exists("/EXT/game/bin/x64/Cyberpunk2077.exe")) {
+    if (vfs_bind("/GAME", "/EXT/game") == 0)
+      log_line("BIND", "/GAME -> /EXT/game (local)");
+  }
 
   char export_cp[128], export_game[128], export_rw[128];
   resolve_export_path("/RTXCP", RTX_EXPORT_CP, export_cp, sizeof(export_cp));
   resolve_export_path("/RTXGAME", RTX_EXPORT_GAME, export_game, sizeof(export_game));
   resolve_export_path("/RTXRW", RTX_EXPORT_RW, export_rw, sizeof(export_rw));
 
-  check_dev_nodes();
-  if (!file_exists("/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json") &&
-      !file_exists("/CP/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json")) {
-    if (mount_nfs(export_cp, "/CP") != 0) {
-      if (!is_app)
-        maybe_auto_poweroff();
-      return 2;
+  int need_cp = !file_exists("/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json") &&
+                !file_exists("/CP/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json");
+  int need_game = export_game[0] && !file_exists("/GAME/bin/x64/Cyberpunk2077.exe");
+  int need_rw = export_rw[0] && !file_exists("/NFS/RimWorldLinux") &&
+                !file_exists("/NFS/RimWorldLinux.x86_64");
+
+  if (need_cp || need_game || need_rw) {
+    if (resolve_nfs_ip() != 0) {
+      if (need_cp) {
+        if (!is_app)
+          maybe_auto_poweroff();
+        return 1;
+      }
+      log_line("NFS", "resolve failed; continuing with local /CP");
+    } else {
+      log_line("NFS", g_nfs_ip);
+      if (need_cp) {
+        if (mount_nfs(export_cp, "/CP") != 0) {
+          if (!is_app)
+            maybe_auto_poweroff();
+          return 2;
+        }
+      }
+      if (need_game)
+        mount_nfs(export_game, "/GAME");
+      if (need_rw)
+        mount_nfs(export_rw, "/NFS");
     }
   }
-  if (export_game[0] && !file_exists("/GAME/bin/x64/Cyberpunk2077.exe"))
-    mount_nfs(export_game, "/GAME");
-  if (export_rw[0] && !file_exists("/NFS/RimWorldLinux") &&
-      !file_exists("/NFS/RimWorldLinux.x86_64"))
-    mount_nfs(export_rw, "/NFS");
 
   /* Keep vfs_bind strictly within HobbyOS's 4-entry table:
    * 1-2: /CP/VK & /CP/X11 (for hardcoded RPATH & ICD library_path)
@@ -631,8 +655,12 @@ int main(int argc, char **argv) {
       file_exists("/CP/CP/X11/lib/libX11.so.6")) {
     vfs_bind("/CP/X11", "/CP/CP/X11");
   }
-  if (!file_exists("/LIB64/libc.so.6") && file_exists("/CP/LIB64/libc.so.6"))
-    vfs_bind("/LIB64", "/CP/LIB64");
+  if (!file_exists("/LIB64/libc.so.6")) {
+    if (file_exists("/EXT/lib64/libc.so.6"))
+      vfs_bind("/LIB64", "/EXT/lib64");
+    else if (!bound_cp_local && file_exists("/CP/LIB64/libc.so.6"))
+      vfs_bind("/LIB64", "/CP/LIB64");
+  }
 
   if (!is_app)
     start_hbrdpd_if_enabled();
