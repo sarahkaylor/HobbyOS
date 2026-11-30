@@ -272,6 +272,7 @@ struct nv_drm_client {
   uint32_t in_use;
   int      kind; /* NV_DRM_FD_RENDER or NV_DRM_FD_CARD */
   int      vm_initialized;
+  spinlock_t vmm_init_lock;
   struct nv_vmm vmm;
   struct nv_syncobj_table *syncobjs;
   uint16_t gem_handles[NV_DRM_GEM_MAX]; /* 1-based bo_idx into g_bos, 0=free */
@@ -392,6 +393,7 @@ int nv_drm_open_node(struct file *f, int kind, uint32_t open_flags) {
   for (uint32_t i = 0; i < NV_DRM_CLIENT_MAX; i++) {
     if (!g_clients[i].in_use) {
       drm_zero(&g_clients[i], sizeof(g_clients[i]));
+      spinlock_init(&g_clients[i].vmm_init_lock);
       g_clients[i].in_use = 1;
       g_clients[i].kind = kind;
       g_clients[i].next_nvif_token = NV_DRM_NVIF_TOKEN_BASE;
@@ -573,13 +575,21 @@ static const char *drm_chip_name(uint32_t chipset) {
 }
 
 static int ensure_client_vmm(struct nv_drm_client *c) {
-  if (c->vm_initialized)
+  if (__atomic_load_n(&c->vm_initialized, __ATOMIC_ACQUIRE))
     return 0;
+  spinlock_acquire(&c->vmm_init_lock);
+  if (__atomic_load_n(&c->vm_initialized, __ATOMIC_RELAXED)) {
+    spinlock_release(&c->vmm_init_lock);
+    return 0;
+  }
   /* Create a user GPU VMM (VER2 5-level on Ada, VER3 6-level on Blackwell) in sysmem. */
-  if (nv_mmu_create_vmm(&c->vmm, 0, 1, 0, 0) != 0)
+  if (nv_mmu_create_vmm(&c->vmm, 0, 1, 0, 0) != 0) {
+    spinlock_release(&c->vmm_init_lock);
     return -ENOMEM;
+  }
   (void)nv_sync_map_into_vmm(&c->vmm);
-  c->vm_initialized = 1;
+  __atomic_store_n(&c->vm_initialized, 1, __ATOMIC_RELEASE);
+  spinlock_release(&c->vmm_init_lock);
   return 0;
 }
 
@@ -974,9 +984,9 @@ static int handle_vm_bind(struct process *p, struct nv_drm_client *c, uint64_t a
   struct nv_drm_nouveau_vm_bind vb;
   if (vm_user_read(p, arg, &vb, sizeof(vb)) != 0)
     return -EFAULT;
-  if (!c->vm_initialized) {
-    int rc = ensure_client_vmm(c);
-    if (rc != 0) return rc;
+  {
+    int vrc = ensure_client_vmm(c);
+    if (vrc != 0) return vrc;
   }
 
   /* Wait on input fences before mutating GPU page tables (safe for l_park restart). */

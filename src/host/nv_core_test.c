@@ -524,6 +524,8 @@ static void test_mmu_6level_ver3(void) {
                           NV_MEM_TARGET_VRAM, PA_OVERWRITE_2M, 0, 0,
                           MMU_KIND_GENERIC_VRAM, 0, 0) == 0);
   assert(host_live_frames == frames_with_subtables - 2);
+  /* 2M leaf replacement flushes GPU TLB once before freeing replaced child tables. */
+  assert(host_tlb_flushes == 1);
   assert(nv_mmu_lookup_pte(&vmm, VA_OVERWRITE_2M + PROBE_OFF, &lpte, &lpa, &lpg, &lsys) == 0);
   assert(lpg == NV_PAGE_2M && lpa == PA_OVERWRITE_2M + PROBE_OFF && lsys == 0);
 
@@ -540,7 +542,7 @@ static void test_mmu_6level_ver3(void) {
   assert(walk_pte_ver3(&vmm, VA_SPARSE_2M, NV_PAGE_2M) == 0);
 
   nv_mmu_flush_tlb(&vmm);
-  assert(host_tlb_flushes == 1);
+  assert(host_tlb_flushes == 2);
 
   nv_mmu_destroy_vmm(&vmm);
   assert(host_live_frames == start_frames);

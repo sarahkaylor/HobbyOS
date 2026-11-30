@@ -124,7 +124,34 @@ TEST(test_nv_kernel_mmu_and_sync) {
                           TEST_MMU_64K_SPAN_PAGES * NV_PAGE_64K, NV_PAGE_64K,
                           NV_MEM_TARGET_VRAM, TEST_MMU_PA_VRAM_BASE,
                           0, 0, 0, 0, 0) == 0);
-  ASSERT(nv_mmu_map_sparse(&vmm, TEST_MMU_VA_SPARSE, NV_PAGE_64K) == 0);
+  ASSERT(nv_mmu_map_sparse(&vmm, TEST_MMU_VA_SPARSE, NV_PAGE_2M) == 0);
+  ASSERT(nv_mmu_map_range(&vmm, TEST_MMU_VA_SPARSE + NV_PAGE_4K,
+                          NV_PAGE_4K, NV_PAGE_4K, NV_MEM_TARGET_VRAM,
+                          TEST_MMU_PA_VRAM_BASE, 0, 0, 0, 0, 0) == 0);
+  {
+    uint64_t lpte = 0, lpa = 0;
+    uint32_t lpg = 0;
+    int lsys = -1;
+    ASSERT(nv_mmu_lookup_pte(&vmm, TEST_MMU_VA_SPARSE + NV_PAGE_4K,
+                             &lpte, &lpa, &lpg, &lsys) == 0);
+    ASSERT(lpg == (uint32_t)NV_PAGE_4K && lpa == TEST_MMU_PA_VRAM_BASE);
+    EXPECT_EQ(nv_mmu_lookup_pte(&vmm, TEST_MMU_VA_SPARSE,
+                                &lpte, &lpa, &lpg, &lsys), -ENOENT);
+    uint64_t pd3e = vmm.ops.read64(vmm.ops_ctx, vmm.pdb_phys, vmm.pdb_sysmem,
+                                   (uint32_t)(((TEST_MMU_VA_SPARSE >> 47) & 0x3ULL) * 8U));
+    uint64_t pd2e = vmm.ops.read64(vmm.ops_ctx, (pd3e & 0x000FFFFFFFFFFFF0ULL) << 4, 1,
+                                   (uint32_t)(((TEST_MMU_VA_SPARSE >> 38) & 0x1FFULL) * 8U));
+    uint64_t pd1e = vmm.ops.read64(vmm.ops_ctx, (pd2e & 0x000FFFFFFFFFFFF0ULL) << 4, 1,
+                                   (uint32_t)(((TEST_MMU_VA_SPARSE >> 29) & 0x1FFULL) * 8U));
+    uint32_t pd0_off = (uint32_t)(((TEST_MMU_VA_SPARSE >> 21) & 0xFFULL) * 16U);
+    uint64_t pd0_p = (pd1e & 0x000FFFFFFFFFFFF0ULL) << 4;
+    uint64_t w0 = vmm.ops.read64(vmm.ops_ctx, pd0_p, 1, pd0_off + 0U);
+    uint64_t w1 = vmm.ops.read64(vmm.ops_ctx, pd0_p, 1, pd0_off + 8U);
+    ASSERT(w0 == 0ULL && !(w1 & 1ULL) && (w1 & 6ULL) != 0ULL);
+    uint64_t sib = vmm.ops.read64(vmm.ops_ctx, (w1 & 0x000FFFFFFFFFFFF0ULL) << 4, 1, 0U);
+    ASSERT(sib == NV_MMU_PTE_VOL && !(sib & NV_MMU_PTE_VALID));
+  }
+  ASSERT(nv_mmu_unmap_range(&vmm, TEST_MMU_VA_SPARSE, NV_PAGE_2M) == 0);
   ASSERT(nv_mmu_unmap_range(&vmm, TEST_MMU_VA_64K_SPAN,
                             TEST_MMU_64K_SPAN_PAGES * NV_PAGE_64K) == 0);
   /*
@@ -332,7 +359,7 @@ TEST(test_nv_kernel_mmu_ver3) {
   ASSERT(nv_mmu_unmap_range(&vmm, TEST_MMU_VER3_VA_PD4_HI,
                             TEST_MMU_64K_SPAN_PAGES * NV_PAGE_64K) == 0);
   ASSERT(nv_mmu_unmap_range(&vmm, TEST_MMU_VER3_VA_PD3_HI, NV_PAGE_2M) == 0);
-  /* Mapping 4 KiB over a 2 MiB sparse PD0 clears word0 so SPT lookup succeeds. */
+  /* Mapping 4 KiB over a 2 MiB sparse PD0 clears word0 and preserves sparse PTEs on sibling slots. */
   ASSERT(nv_mmu_map_range(&vmm, TEST_MMU_VER3_VA_SPARSE + NV_PAGE_4K,
                           NV_PAGE_4K, NV_PAGE_4K, NV_MEM_TARGET_VRAM,
                           TEST_MMU_PA_VRAM_BASE, 0, 0,
@@ -344,8 +371,57 @@ TEST(test_nv_kernel_mmu_ver3) {
     ASSERT(nv_mmu_lookup_pte(&vmm, TEST_MMU_VER3_VA_SPARSE + NV_PAGE_4K,
                              &lpte, &lpa, &lpg, &lsys) == 0);
     ASSERT(lpg == (uint32_t)NV_PAGE_4K && lpa == TEST_MMU_PA_VRAM_BASE);
+    EXPECT_EQ(nv_mmu_lookup_pte(&vmm, TEST_MMU_VER3_VA_SPARSE,
+                                &lpte, &lpa, &lpg, &lsys), -ENOENT);
+    uint64_t pd4e = vmm.ops.read64(vmm.ops_ctx, vmm.pdb_phys, vmm.pdb_sysmem,
+                                   (uint32_t)(((TEST_MMU_VER3_VA_SPARSE >> 56) & 0x1ULL) * 8U));
+    uint64_t pd3e = vmm.ops.read64(vmm.ops_ctx, pd4e & NV_MMU_VER3_ADDR_MASK, 1,
+                                   (uint32_t)(((TEST_MMU_VER3_VA_SPARSE >> 47) & 0x1FFULL) * 8U));
+    uint64_t pd2e = vmm.ops.read64(vmm.ops_ctx, pd3e & NV_MMU_VER3_ADDR_MASK, 1,
+                                   (uint32_t)(((TEST_MMU_VER3_VA_SPARSE >> 38) & 0x1FFULL) * 8U));
+    uint64_t pd1e = vmm.ops.read64(vmm.ops_ctx, pd2e & NV_MMU_VER3_ADDR_MASK, 1,
+                                   (uint32_t)(((TEST_MMU_VER3_VA_SPARSE >> 29) & 0x1FFULL) * 8U));
+    uint32_t pd0_off = (uint32_t)(((TEST_MMU_VER3_VA_SPARSE >> 21) & 0xFFULL) * 16U);
+    uint64_t pd0_p = pd1e & NV_MMU_VER3_ADDR_MASK;
+    uint64_t w0 = vmm.ops.read64(vmm.ops_ctx, pd0_p, 1, pd0_off + 0U);
+    uint64_t w1 = vmm.ops.read64(vmm.ops_ctx, pd0_p, 1, pd0_off + 8U);
+    ASSERT(w0 == 0ULL && !(w1 & 1ULL) && (w1 & 6ULL) != 0ULL);
+    uint64_t sib = vmm.ops.read64(vmm.ops_ctx, w1 & NV_MMU_VER3_ADDR_MASK, 1, 0U);
+    ASSERT(sib == NV_MMU_VER3_PTE_PCF_SPARSE && !(sib & NV_MMU_PTE_VALID));
   }
   ASSERT(nv_mmu_unmap_range(&vmm, TEST_MMU_VER3_VA_SPARSE, NV_PAGE_2M) == 0);
+
+  /* Mapping 64 KiB over a 2 MiB sparse PD0 splits into LPT preserving sibling sparse entries. */
+  {
+    const uint64_t va_sp64 = TEST_MMU_VER3_VA_SPARSE + NV_PAGE_2M;
+    ASSERT(nv_mmu_map_sparse(&vmm, va_sp64, NV_PAGE_2M) == 0);
+    ASSERT(nv_mmu_map_range(&vmm, va_sp64 + NV_PAGE_64K,
+                            NV_PAGE_64K, NV_PAGE_64K, NV_MEM_TARGET_VRAM,
+                            TEST_MMU_PA_VRAM_BASE, 0, 0,
+                            TEST_MMU_KIND_GENERIC, 0, 0) == 0);
+    uint64_t lpte = 0, lpa = 0;
+    uint32_t lpg = 0;
+    int lsys = -1;
+    ASSERT(nv_mmu_lookup_pte(&vmm, va_sp64 + NV_PAGE_64K,
+                             &lpte, &lpa, &lpg, &lsys) == 0);
+    ASSERT(lpg == (uint32_t)NV_PAGE_64K && lpa == TEST_MMU_PA_VRAM_BASE);
+    EXPECT_EQ(nv_mmu_lookup_pte(&vmm, va_sp64,
+                                &lpte, &lpa, &lpg, &lsys), -ENOENT);
+    uint64_t pd4e = vmm.ops.read64(vmm.ops_ctx, vmm.pdb_phys, vmm.pdb_sysmem,
+                                   (uint32_t)(((va_sp64 >> 56) & 0x1ULL) * 8U));
+    uint64_t pd3e = vmm.ops.read64(vmm.ops_ctx, pd4e & NV_MMU_VER3_ADDR_MASK, 1,
+                                   (uint32_t)(((va_sp64 >> 47) & 0x1FFULL) * 8U));
+    uint64_t pd2e = vmm.ops.read64(vmm.ops_ctx, pd3e & NV_MMU_VER3_ADDR_MASK, 1,
+                                   (uint32_t)(((va_sp64 >> 38) & 0x1FFULL) * 8U));
+    uint64_t pd1e = vmm.ops.read64(vmm.ops_ctx, pd2e & NV_MMU_VER3_ADDR_MASK, 1,
+                                   (uint32_t)(((va_sp64 >> 29) & 0x1FFULL) * 8U));
+    uint32_t pd0_off = (uint32_t)(((va_sp64 >> 21) & 0xFFULL) * 16U);
+    uint64_t w0 = vmm.ops.read64(vmm.ops_ctx, pd1e & NV_MMU_VER3_ADDR_MASK, 1, pd0_off + 0U);
+    ASSERT(!(w0 & 1ULL) && (w0 & 6ULL) != 0ULL);
+    uint64_t sib = vmm.ops.read64(vmm.ops_ctx, w0 & NV_MMU_VER3_ADDR_BIG_MASK, 1, 0U);
+    ASSERT(sib == NV_MMU_VER3_PTE_PCF_SPARSE && !(sib & NV_MMU_PTE_VALID));
+    ASSERT(nv_mmu_unmap_range(&vmm, va_sp64, NV_PAGE_2M) == 0);
+  }
 
   /* High ReBAR BAR1 128 MiB 2M span (PD1[63]) maps, translates, and unmaps cleanly. */
   ASSERT(nv_mmu_map_range(&vmm, TEST_BAR1_REBAR_128M_VA, TEST_BAR1_REBAR_128M_SZ,

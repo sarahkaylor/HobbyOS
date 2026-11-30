@@ -780,8 +780,12 @@ static inline uint32_t push_hdr_inc(uint32_t subc, uint32_t mthd, uint32_t count
 }
 
 /* ---- Subsystem Initialization ------------------------------------------- */
+static ylock_t g_vaspace_lock;
+static volatile int g_vaspace_lock_inited = 0;
 
 int nv_chan_init_subsystem(void) {
+  if (!__atomic_exchange_n(&g_vaspace_lock_inited, 1, __ATOMIC_ACQ_REL))
+    ylock_init(&g_vaspace_lock);
   if (__atomic_load_n(&g_chan_subsys_init, __ATOMIC_ACQUIRE))
     return 0;
 
@@ -989,10 +993,17 @@ int nv_chan_get_zcull_info(struct nv_zcull_info *out) {
 /* Bind an nv_vmm to an external GSP-RM VASpace (client/device/subdev/0x90F1). */
 static int ensure_vmm_rm_vaspace(struct nv_vmm *vmm) {
   if (!vmm) return -EINVAL;
-  if (vmm->rm_vaspace_handle != 0) return 0;
+  if (__atomic_load_n(&vmm->rm_vaspace_handle, __ATOMIC_ACQUIRE) != 0)
+    return 0;
 
   const struct nv_hw_info *hw = nv_get_hw_info();
   if (!hw || !hw->gsp_ready) return -ENODEV;
+
+  ylock_acquire(&g_vaspace_lock);
+  if (__atomic_load_n(&vmm->rm_vaspace_handle, __ATOMIC_RELAXED) != 0) {
+    ylock_release(&g_vaspace_lock);
+    return 0;
+  }
 
   uint32_t hClient = alloc_rm_handle();
   rm_nv0000_alloc_params_t cpar;
@@ -1063,7 +1074,8 @@ static int ensure_vmm_rm_vaspace(struct nv_vmm *vmm) {
   vmm->rm_client = hClient;
   vmm->rm_device = hDevice;
   vmm->rm_subdevice = hSubdev;
-  vmm->rm_vaspace_handle = hVas;
+  __atomic_store_n(&vmm->rm_vaspace_handle, hVas, __ATOMIC_RELEASE);
+  ylock_release(&g_vaspace_lock);
   return 0;
 
 log_fail:
@@ -1078,6 +1090,7 @@ log_fail:
       if (vas_fail_cnt <= NV_CHAN_GSP_DUMP_LIMIT) nv_gsp_dump_logs();
     }
   }
+  ylock_release(&g_vaspace_lock);
   return rc;
 }
 

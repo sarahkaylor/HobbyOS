@@ -14,6 +14,9 @@
 
 #include <stdint.h>
 #include "nv_priv.h"
+#ifndef NV_HOST_TEST
+#include "lock.h"
+#endif
 
 struct process;
 
@@ -131,6 +134,9 @@ struct nv_vmm {
   void    *ops_ctx;
   /* Opaque root node index in nv_mmu's internal table pool */
   int32_t  root_node;
+#ifndef NV_HOST_TEST
+  spinlock_t lock;
+#endif
 };
 
 int  nv_mmu_create_vmm(struct nv_vmm *vmm, int is_bar, int sysmem_pts,
