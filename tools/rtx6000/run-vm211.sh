@@ -143,6 +143,31 @@ do_cpdata() {
   if [ -d "$EXPORT_DIR/CP/VK/lib" ]; then
     cp -aL "$EXPORT_DIR/CP/VK"/* "$EXT_TREE/vk/"
   fi
+  local hbrdp_bin=""
+  if [ -n "${HBRDP_BIN:-}" ] && [ -x "$HBRDP_BIN" ]; then
+    hbrdp_bin="$HBRDP_BIN"
+  elif [ -x "$EXPORT_DIR/EXT/hbrdp/hbrdpd" ]; then
+    hbrdp_bin="$EXPORT_DIR/EXT/hbrdp/hbrdpd"
+  elif [ -x "$ROOT/src/user/hbrdp/out/hbrdpd" ]; then
+    hbrdp_bin="$ROOT/src/user/hbrdp/out/hbrdpd"
+  fi
+  if [ -n "$hbrdp_bin" ]; then
+    mkdir -p "$EXT_TREE/hbrdp"
+    cp -f "$hbrdp_bin" "$EXT_TREE/hbrdp/hbrdpd"
+    chmod 0755 "$EXT_TREE/hbrdp/hbrdpd"
+    say "staged hbrdpd into /EXT/hbrdp/hbrdpd"
+  fi
+  local hbrdp_www=""
+  if [ -d "$EXPORT_DIR/EXT/hbrdp/www" ]; then
+    hbrdp_www="$EXPORT_DIR/EXT/hbrdp/www"
+  elif [ -d "$ROOT/src/user/hbrdp/www" ]; then
+    hbrdp_www="$ROOT/src/user/hbrdp/www"
+  fi
+  if [ -n "$hbrdp_www" ]; then
+    mkdir -p "$EXT_TREE/hbrdp/www"
+    cp -aL "$hbrdp_www"/. "$EXT_TREE/hbrdp/www/"
+    say "staged hbrdp www assets into /EXT/hbrdp/www"
+  fi
   rm -f "$CPDATA_IMG"
   truncate -s "$CPDATA_SIZE" "$CPDATA_IMG"
   PATH="/usr/sbin:/sbin:$PATH" mke2fs -q -F -t ext2 -b 4096 -I 256 -O ^dir_index -m 0 \
@@ -190,6 +215,10 @@ do_build_launcher() {
   if [ "$AUTO_POWEROFF" = "1" ]; then
     printf '1\n' > "$OUT/RTXAUTOOFF"
     mcopy -o -i "$DISK_OUT" "$OUT/RTXAUTOOFF" ::/RTXAUTOOFF
+  fi
+  if [ -n "${RTX_HBRDP:-}" ]; then
+    printf '%s\n' "$RTX_HBRDP" > "$OUT/RTXHBRDP"
+    mcopy -o -i "$DISK_OUT" "$OUT/RTXHBRDP" ::/RTXHBRDP
   fi
   mcopy -o -i "$DISK_OUT" "$OUT/XSTART.TXT" ::/XSTART.TXT
 
