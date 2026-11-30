@@ -2442,8 +2442,8 @@ int sched_kick_idle_cpus(int n) {
   uint32_t self = get_cpuid();
   uint32_t ncpu = smp_init_count();
   if (ncpu == 0 || ncpu > MAX_CPUS) ncpu = MAX_CPUS;
-  for (uint32_t c = 0; c < ncpu && kicked < n; c++) {
-    if (c == self) continue;
+  for (uint32_t k = 1; k < ncpu && kicked < n; k++) {
+    uint32_t c = (self + k) % ncpu;
     if (current_pid_of_cpu(c) < 0) {
       /* Dekker partner to start_scheduler() haltpoll: proc_mark_ready()
        * already published sched_ready_hint with SEQ_CST, so a CPU with
@@ -2452,9 +2452,10 @@ int sched_kick_idle_cpus(int n) {
         kicked++;
         continue;
       }
-      if (!__atomic_exchange_n(&sched_tpc[c].kick_pending, 1, __ATOMIC_SEQ_CST))
-        resched_cpu(c);
-      kicked++; /* pending or sent: that CPU will pick */
+      if (__atomic_exchange_n(&sched_tpc[c].kick_pending, 1, __ATOMIC_SEQ_CST))
+        continue; /* that idle CPU is already on its way into schedule() */
+      resched_cpu(c);
+      kicked++;
     }
   }
   return kicked;
@@ -2920,6 +2921,8 @@ void schedule(struct trap_frame *tf, int is_yield) {
       cpu_heartbeat_ms[cpu] = timer_get_ms();
       __atomic_store_n(&sched_last_pick_ms, cpu_heartbeat_ms[cpu], __ATOMIC_RELAXED);
       proc_table[next].state = PROC_STATE_RUNNING;
+      hint_clear_locked(next);
+      int more_ready = sched_has_ready_hint();
       /* C1-k6 round 2: resuming a context ends every trap this CPU had
          open (the switch never returns through them). */
       sched_tpc[cpu].trap_depth = 0;
@@ -3218,6 +3221,8 @@ void schedule(struct trap_frame *tf, int is_yield) {
       kernel_preempt_reset();
       extern void proclock_iretq_note(void);
       proclock_iretq_note();
+      if (more_ready)
+        sched_wake_idle_cpu();
 #ifdef __x86_64__
       uint64_t enter_rv = enter_user_space(&local_tf, target_sp);
       if (enter_rv == 0) {
@@ -3903,7 +3908,7 @@ void sched_wake_idle_cpu(void) {
       if (__atomic_load_n(&sched_idle_poll[c].polling, __ATOMIC_SEQ_CST))
         return; /* actively polling sched_ready_hint (Dekker-ordered) */
       if (__atomic_exchange_n(&sched_tpc[c].kick_pending, 1, __ATOMIC_SEQ_CST))
-        return; /* that idle CPU is already on its way into schedule() */
+        continue; /* that idle CPU is already on its way into schedule() */
       resched_cpu(c);
 #ifdef FUTEX_TRACE_CONSOLE
       {
@@ -6953,6 +6958,8 @@ void start_scheduler(void) {
       {
         set_current_process_pid(cpu, i);
         proc_table[i].state = PROC_STATE_RUNNING;
+        hint_clear_locked(i);
+        int more_ready = sched_has_ready_hint();
         sched_idle_rounds = 0;
         if (cpu >= 0 && cpu < MAX_CPUS) sched_idle_rounds_cpu[cpu] = 0;
         __atomic_store_n(&sched_last_pick_ms, timer_get_ms(), __ATOMIC_RELAXED);
@@ -7038,6 +7045,8 @@ void start_scheduler(void) {
         kernel_preempt_reset();
         extern void proclock_iretq_note(void);
         proclock_iretq_note();
+        if (more_ready)
+          sched_wake_idle_cpu();
 #ifdef __x86_64__
         uint64_t enter_rv = enter_user_space(&local_tf, target_sp);
         if (enter_rv == 0) {
