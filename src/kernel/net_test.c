@@ -529,6 +529,87 @@ static void test_net_ipv4_reassembly(void) {
   net_socket_close(pcb);
 }
 
+static void build_arp_frame(uint8_t *buf, uint16_t opcode,
+                            uint32_t sender_ip, const uint8_t *sender_mac,
+                            uint32_t target_ip) {
+  struct eth_hdr *eth = (struct eth_hdr *)buf;
+  struct arp_hdr *arp = (struct arp_hdr *)(buf + sizeof(struct eth_hdr));
+  for (int i = 0; i < 6; i++) {
+    eth->dst_mac[i] = 0xFF;
+    eth->src_mac[i] = sender_mac[i];
+    arp->sender_mac[i] = sender_mac[i];
+    arp->target_mac[i] = 0x00;
+  }
+  eth->type = htons(ETH_TYPE_ARP);
+  arp->hw_type = htons(1);
+  arp->proto_type = htons(ETH_TYPE_IPV4);
+  arp->hw_len = 6;
+  arp->proto_len = 4;
+  arp->opcode = htons(opcode);
+  arp->sender_ip = sender_ip;
+  arp->target_ip = target_ip;
+}
+
+static void test_net_arp_cache_lru(void) {
+  extern void arp_cache_update(uint32_t ip, const uint8_t *mac);
+  extern int arp_cache_lookup(uint32_t ip, uint8_t *mac_out);
+
+  uart_puts("  Running test_net_arp_cache_lru...\n");
+  tests_run++;
+
+  uint32_t my_ip = 0x140AA8C0u;    /* 192.168.10.20 */
+  uint32_t mask  = 0x00FFFFFFu;    /* 255.255.255.0 */
+  uint32_t gw    = 0x010AA8C0u;    /* 192.168.10.1 */
+  uint32_t nfs_ip = 0xDC0AA8C0u;   /* 192.168.10.220 */
+  uint32_t other_src = 0x330AA8C0u; /* 192.168.10.51 */
+  uint32_t other_dst = 0x340AA8C0u; /* 192.168.10.52 */
+  net_set_ip(my_ip, mask, gw);
+
+  uint8_t frame[sizeof(struct eth_hdr) + sizeof(struct arp_hdr)];
+  uint8_t got[6];
+
+  /* Unrelated broadcast ARP request on busy /24 must NOT pollute cache. */
+  uint8_t mac_other[6] = {0x02, 0x00, 0x00, 0x00, 0x10, 0x51};
+  build_arp_frame(frame, 1, other_src, mac_other, other_dst);
+  net_rx_packet(frame, (uint32_t)sizeof(frame));
+  EXPECT_EQ(arp_cache_lookup(other_src, got), 0);
+
+  /* ARP reply for our NFS server MUST insert into cache. */
+  uint8_t mac_nfs[6] = {0xBC, 0x24, 0x11, 0x84, 0xC5, 0x6C};
+  build_arp_frame(frame, 2, nfs_ip, mac_nfs, my_ip);
+  net_rx_packet(frame, (uint32_t)sizeof(frame));
+  EXPECT_EQ(arp_cache_lookup(nfs_ip, got), 1);
+  EXPECT_EQ(got[5], 0x6C);
+
+  /* Unrelated broadcast ARP from an already-cached peer refreshes its MAC. */
+  uint8_t mac_nfs_v2[6] = {0xBC, 0x24, 0x11, 0x84, 0xC5, 0x6D};
+  build_arp_frame(frame, 1, nfs_ip, mac_nfs_v2, other_dst);
+  net_rx_packet(frame, (uint32_t)sizeof(frame));
+  EXPECT_EQ(arp_cache_lookup(nfs_ip, got), 1);
+  EXPECT_EQ(got[5], 0x6D);
+
+  /* Insert 150 distinct entries (> 128) while periodically touching nfs_ip;
+   * LRU eviction must retain both nfs_ip and the newest entry, and evict
+   * the oldest cold entry instead of dropping new inserts. */
+  uint32_t cold0 = 0x010BA8C0u; /* 192.168.11.1 */
+  uint32_t newest = 0;
+  for (uint32_t i = 0; i < 150; i++) {
+    uint32_t ip = 0x000BA8C0u | ((i + 1U) << 24);
+    uint8_t mac[6] = {0x02, 0x11, 0x22, 0x33, (uint8_t)(i >> 8), (uint8_t)i};
+    arp_cache_update(ip, mac);
+    newest = ip;
+    if ((i & 31U) == 31U)
+      (void)arp_cache_lookup(nfs_ip, got);
+  }
+  EXPECT_EQ(arp_cache_lookup(nfs_ip, got), 1);
+  EXPECT_EQ(got[5], 0x6D);
+  EXPECT_EQ(arp_cache_lookup(newest, got), 1);
+  EXPECT_EQ(got[5], (uint8_t)149);
+  EXPECT_EQ(arp_cache_lookup(cold0, got), 0);
+
+  net_set_ip(0x0F02000Au, 0x00FFFFFFu, 0x0202000Au);
+}
+
 void net_test_suite(void) {
   uart_puts("Running net stack tests...\n");
   net_test();
@@ -538,6 +619,7 @@ void net_test_suite(void) {
   test_net_getrandom();
   test_net_ether_padding();
   test_net_ipv4_reassembly();
+  test_net_arp_cache_lru();
 }
 
 #endif

@@ -66,14 +66,16 @@ volatile uint32_t rdma_ring_dbg = 0;
 static spinlock_t net_lock;
 static spinlock_t ipr_lock; /* cp/nfs: IPv4 reassembly (ipr_*, below) */
 
-// Simple ARP cache
+// LRU ARP cache sized for busy /24 LANs (avoids dropping NFS server replies)
 struct arp_entry {
   uint32_t ip;
   uint8_t mac[6];
   int valid;
+  uint64_t last_used;
 };
-#define ARP_CACHE_SIZE 16
+#define ARP_CACHE_SIZE 128
 static struct arp_entry arp_cache[ARP_CACHE_SIZE];
+static uint64_t arp_lru_tick = 0;
 
 uint16_t htons(uint16_t v) {
   return (v >> 8) | (v << 8);
@@ -256,7 +258,9 @@ void net_init(void) {
   // Invalidate the ARP cache entries
   for (int i = 0; i < ARP_CACHE_SIZE; i++) {
     arp_cache[i].valid = 0;
+    arp_cache[i].last_used = 0;
   }
+  arp_lru_tick = 0;
 
   // Cache the device's hardware MAC address
   virtio_net_get_mac(local_mac);
@@ -293,21 +297,81 @@ uint32_t net_get_ip(void) {
   return local_ip;
 }
 
+static int arp_mac_is_unicast(const uint8_t *mac) {
+  if (!mac)
+    return 0;
+  /* Reject multicast/broadcast Ethernet addresses (LSB of octet 0 set) and all-zero MACs. */
+  if (mac[0] & 0x01U)
+    return 0;
+  uint8_t any = 0;
+  for (int i = 0; i < 6; i++)
+    any |= mac[i];
+  return any != 0;
+}
+
+static uint64_t arp_next_tick(void) {
+  return __atomic_add_fetch(&arp_lru_tick, 1ULL, __ATOMIC_RELAXED);
+}
+
+/* Refresh an already-cached IP's MAC and LRU timestamp without allocating a slot. */
+static int arp_cache_refresh_existing(uint32_t ip, const uint8_t *mac) {
+  if (ip == 0U || ip == 0xFFFFFFFFU || !arp_mac_is_unicast(mac))
+    return 0;
+  for (int i = 0; i < ARP_CACHE_SIZE; i++) {
+    if (__atomic_load_n(&arp_cache[i].valid, __ATOMIC_ACQUIRE) &&
+        arp_cache[i].ip == ip) {
+      for (int j = 0; j < 6; j++)
+        arp_cache[i].mac[j] = mac[j];
+      arp_cache[i].last_used = arp_next_tick();
+      return 1;
+    }
+  }
+  return 0;
+}
+
+int arp_cache_lookup(uint32_t ip, uint8_t *mac_out) {
+  for (int i = 0; i < ARP_CACHE_SIZE; i++) {
+    if (__atomic_load_n(&arp_cache[i].valid, __ATOMIC_ACQUIRE) &&
+        arp_cache[i].ip == ip) {
+      if (mac_out) {
+        for (int j = 0; j < 6; j++)
+          mac_out[j] = arp_cache[i].mac[j];
+      }
+      arp_cache[i].last_used = arp_next_tick();
+      return 1;
+    }
+  }
+  return 0;
+}
+
 void arp_cache_update(uint32_t ip, const uint8_t* mac) {
+  if (ip == 0U || ip == 0xFFFFFFFFU || !arp_mac_is_unicast(mac))
+    return;
+  if (arp_cache_refresh_existing(ip, mac))
+    return;
+
+  int victim = -1;
+  uint64_t oldest_tick = ~0ULL;
   for (int i = 0; i < ARP_CACHE_SIZE; i++) {
-    if (arp_cache[i].valid && arp_cache[i].ip == ip) {
-      for (int j=0; j<6; j++) arp_cache[i].mac[j] = mac[j];
-      return;
+    if (!__atomic_load_n(&arp_cache[i].valid, __ATOMIC_ACQUIRE)) {
+      victim = i;
+      break;
+    }
+    if (arp_cache[i].last_used < oldest_tick) {
+      oldest_tick = arp_cache[i].last_used;
+      victim = i;
     }
   }
-  for (int i = 0; i < ARP_CACHE_SIZE; i++) {
-    if (!arp_cache[i].valid) {
-      arp_cache[i].ip = ip;
-      for (int j=0; j<6; j++) arp_cache[i].mac[j] = mac[j];
-      arp_cache[i].valid = 1;
-      return;
-    }
-  }
+  if (victim < 0)
+    victim = 0;
+
+  /* Clear valid before mutating ip/mac so lockless readers never observe a torn entry. */
+  __atomic_store_n(&arp_cache[victim].valid, 0, __ATOMIC_RELEASE);
+  arp_cache[victim].ip = ip;
+  for (int j = 0; j < 6; j++)
+    arp_cache[victim].mac[j] = mac[j];
+  arp_cache[victim].last_used = arp_next_tick();
+  __atomic_store_n(&arp_cache[victim].valid, 1, __ATOMIC_RELEASE);
 }
 
 void net_arp_request(uint32_t target_ip);
@@ -363,13 +427,9 @@ static int arp_resolve(uint32_t ip, uint8_t* mac_out) {
     }
   }
 
-  // Fast path: check if already in cache
-  for (int i = 0; i < ARP_CACHE_SIZE; i++) {
-    if (arp_cache[i].valid && arp_cache[i].ip == ip) {
-      for (int j=0; j<6; j++) mac_out[j] = arp_cache[i].mac[j];
-      return 1;
-    }
-  }
+  // Fast path: check if already in cache (also refreshes LRU timestamp)
+  if (arp_cache_lookup(ip, mac_out))
+    return 1;
 
   // Slow path: send ARP request and wait for reply.
   // NOTE: We cannot call virtio_net_poll_rx() here because it would cause
@@ -394,12 +454,8 @@ static int arp_resolve(uint32_t ip, uint8_t* mac_out) {
       }
 
       // Check cache again
-      for (int i = 0; i < ARP_CACHE_SIZE; i++) {
-        if (arp_cache[i].valid && arp_cache[i].ip == ip) {
-          for (int j=0; j<6; j++) mac_out[j] = arp_cache[i].mac[j];
-          return 1;
-        }
-      }
+      if (arp_cache_lookup(ip, mac_out))
+        return 1;
     }
   }
 
@@ -423,9 +479,21 @@ static void handle_arp(uint8_t* packet, uint32_t len) {
   */
 
   if (ntohs(arp->hw_type) == 1 && ntohs(arp->proto_type) == ETH_TYPE_IPV4) {
-    arp_cache_update(arp->sender_ip, arp->sender_mac);
+    uint16_t opcode = ntohs(arp->opcode);
+    int is_for_us = (local_ip != 0U && arp->target_ip == local_ip);
+    /*
+     * RFC 826 cache hygiene: always refresh existing cached peers on any valid
+     * ARP frame, but only insert new entries for ARP replies (opcode=2) or ARP
+     * requests explicitly targeting our local_ip so unrelated broadcast ARP
+     * chatter on busy /24 LANs never pollutes or thrashes the cache.
+     */
+    if (opcode == 2 || is_for_us) {
+      arp_cache_update(arp->sender_ip, arp->sender_mac);
+    } else {
+      (void)arp_cache_refresh_existing(arp->sender_ip, arp->sender_mac);
+    }
 
-    if (ntohs(arp->opcode) == 1 && arp->target_ip == local_ip) { // Request for us
+    if (opcode == 1 && is_for_us) { // Request for us
       uint8_t reply[sizeof(struct eth_hdr) + sizeof(struct arp_hdr)];
       struct eth_hdr* eth_out = (struct eth_hdr*)reply;
       struct arp_hdr* arp_out = (struct arp_hdr*)(reply + sizeof(struct eth_hdr));
@@ -955,7 +1023,16 @@ void net_rx_packet(uint8_t* packet, uint32_t len) {
   } else if (ntohs(eth->type) == ETH_TYPE_IPV4) {
     if (len < sizeof(struct eth_hdr) + sizeof(struct ipv4_hdr)) return;
     struct ipv4_hdr* ip = (struct ipv4_hdr*)(packet + sizeof(struct eth_hdr));
-    arp_cache_update(ip->src_ip, eth->src_mac);
+    /* Only learn new ARP entries from IPv4 frames addressed to us from our own
+     * subnet; refresh existing peers otherwise so LAN multicast/broadcast
+     * chatter (mDNS/SSDP/NetBIOS) and off-subnet traffic never pollute ARP. */
+    if ((local_ip == 0U || ip->dst_ip == local_ip) &&
+        (local_ip == 0U || local_netmask == 0U ||
+         (ip->src_ip & local_netmask) == (local_ip & local_netmask))) {
+      arp_cache_update(ip->src_ip, eth->src_mac);
+    } else {
+      (void)arp_cache_refresh_existing(ip->src_ip, eth->src_mac);
+    }
 
     /* Ethernet frames shorter than the 60-byte IEEE minimum are padded
      * with zeroes by the producer (QEMU slirp pads every 54-byte header
