@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>HobbyOS Remote Desktop</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- Loading State -->
+  <div id="screen-loading" class="auth-screen">
+    <div class="auth-card">
+      <div class="brand-badge">HBRDP</div>
+      <h1>HobbyOS Remote Desktop</h1>
+      <p class="subtitle">Connecting to streaming daemon&hellip;</p>
+      <div id="loading-error" class="error-banner hidden"></div>
+    </div>
+  </div>
+
+  <!-- First-Access Setup Screen -->
+  <div id="screen-setup" class="auth-screen hidden">
+    <form id="setup-form" class="auth-card" novalidate>
+      <div class="brand-badge">FIRST-TIME SETUP</div>
+      <h1>Create Remote Access Account</h1>
+      <p class="subtitle">Set credentials for remote desktop access. Stored hashed on HobbyOS.</p>
+      <label class="field">
+        <span>Username</span>
+        <input id="setup-username" type="text" autocomplete="username" required minlength="1" maxlength="64" placeholder="admin">
+      </label>
+      <label class="field">
+        <span>Password</span>
+        <input id="setup-password" type="password" autocomplete="new-password" required minlength="1" maxlength="128" placeholder="Enter password">
+      </label>
+      <label class="field">
+        <span>Confirm Password</span>
+        <input id="setup-confirm" type="password" autocomplete="new-password" required minlength="1" maxlength="128" placeholder="Repeat password">
+      </label>
+      <div id="setup-error" class="error-banner hidden" role="alert"></div>
+      <button id="setup-submit" type="submit" class="btn-primary">Initialize &amp; Connect</button>
+    </form>
+  </div>
+
+  <!-- Login Screen -->
+  <div id="screen-login" class="auth-screen hidden">
+    <form id="login-form" class="auth-card" novalidate>
+      <div class="brand-badge">HBRDP</div>
+      <h1>Sign In</h1>
+      <p class="subtitle">Authenticate to stream the HobbyOS desktop.</p>
+      <label class="field">
+        <span>Username</span>
+        <input id="login-username" type="text" autocomplete="username" required placeholder="Username">
+      </label>
+      <label class="field">
+        <span>Password</span>
+        <input id="login-password" type="password" autocomplete="current-password" required placeholder="Password">
+      </label>
+      <div id="login-error" class="error-banner hidden" role="alert"></div>
+      <button id="login-submit" type="submit" class="btn-primary">Sign In</button>
+    </form>
+  </div>
+
+  <!-- Fullscreen Remote Desktop Viewport -->
+  <div id="screen-desktop" class="desktop-screen hidden">
+    <div id="viewport-container">
+      <canvas id="desktop-canvas" tabindex="0" width="1280" height="720"></canvas>
+    </div>
+
+    <!-- Collapsible Telemetry HUD -->
+    <div id="hud" class="hud">
+      <div class="hud-header">
+        <button id="hud-toggle" type="button" class="hud-pill" title="Toggle HUD (Ctrl+Alt+H)">
+          <span id="hud-dot" class="status-dot"></span>
+          <span id="hud-title">HBRDP</span>
+          <span id="hud-mini-fps" class="mono">0 FPS</span>
+        </button>
+      </div>
+      <div id="hud-body" class="hud-body">
+        <div class="hud-metrics">
+          <div class="metric"><span class="label">Status</span><span id="hud-status" class="val">Connecting</span></div>
+          <div class="metric"><span class="label">Engine</span><span id="hud-engine" class="val mono">-</span></div>
+          <div class="metric"><span class="label">Codec</span><span id="hud-codec" class="val mono">-</span></div>
+          <div class="metric"><span class="label">FPS (uniq)</span><span id="hud-fps" class="val mono">0.0 (0.0)</span></div>
+          <div class="metric"><span class="label">Decode</span><span id="hud-decode" class="val mono">0.0 ms</span></div>
+          <div class="metric"><span class="label">RTT</span><span id="hud-rtt" class="val mono">- ms</span></div>
+          <div class="metric"><span class="label">Bitrate</span><span id="hud-bitrate" class="val mono">0.0 Mbps</span></div>
+          <div class="metric"><span class="label">Res</span><span id="hud-res" class="val mono">-</span></div>
+        </div>
+        <div class="hud-actions">
+          <button id="btn-pointer-lock" type="button" class="hud-btn">Pointer Lock</button>
+          <button id="btn-fullscreen" type="button" class="hud-btn">Fullscreen</button>
+          <button id="btn-codec-toggle" type="button" class="hud-btn">Codec: Auto</button>
+          <button id="btn-engine-toggle" type="button" class="hud-btn">Engine: Auto</button>
+          <button id="btn-keyframe" type="button" class="hud-btn">Keyframe</button>
+          <button id="btn-logout" type="button" class="hud-btn hud-btn-danger">Logout</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="decoder.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
