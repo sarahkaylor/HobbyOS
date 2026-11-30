@@ -42,13 +42,14 @@ static void test_x64_lapic_and_vdso(void) {
     tests_failed++;
   }
 
-  /* 2. vDSO placement outside Wine preload_info[3] ([0x7ffffe000000, ...)),
-   * plus ELF64 image & SysV DT_HASH + DT_VERDEF verification. */
+  /* 2. vDSO high-VA placement strictly above Windows x64 user_space_limit /
+   * Wine preload_info[3] (0x7fffffff0000) and within CP_VA_HI, plus ELF64
+   * image & SysV DT_HASH + DT_VERDEF verification. */
   tests_run++;
-  if (CP_VDSO_VA != CP_VVAR_VA + 0x1000ULL ||
-      CP_VVAR_VA <= CP_MMAP_TOP ||
-      CP_VDSO_VA + 0x1000ULL > 0x7ffffe000000ULL) {
-    uart_puts("  FAIL: vDSO VA placement violates Wine preload_info[3] floor\n");
+  if (CP_VVAR_VA < 0x7fffffff0000ULL ||
+      CP_VDSO_VA != CP_VVAR_VA + 0x1000ULL ||
+      CP_VDSO_VA + 0x1000ULL > CP_VA_HI) {
+    uart_puts("  FAIL: vDSO VA placement violates [0x7fffffff0000, CP_VA_HI) bounds\n");
     tests_failed++;
   }
 
