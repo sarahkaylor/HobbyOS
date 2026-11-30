@@ -163,18 +163,7 @@ struct hbrdp_cap_ctx *hbrdp_cap_open(const struct hbrdp_cap_cfg *cfg) {
     return NULL;
   }
 
-  ctx->map_base = mmap(NULL, ctx->info.map_size, PROT_READ, MAP_SHARED,
-                       ctx->fd, 0);
-  if (ctx->map_base == MAP_FAILED) {
-    fprintf(stderr, "[hbrdpd] mmap(/dev/hbrdp, %u) failed: %s\n",
-            ctx->info.map_size, strerror(errno));
-    ctx->map_base = NULL;
-    close(ctx->fd);
-    pthread_mutex_destroy(&ctx->input_mu);
-    free(ctx);
-    return NULL;
-  }
-
+  /* ring_obj is allocated on HBRDP_IOC_START_CAPTURE; mmap happens in hbrdp_cap_start(). */
   return ctx;
 }
 
@@ -205,6 +194,22 @@ int hbrdp_cap_start(struct hbrdp_cap_ctx *ctx) {
               strerror(errno));
       return -1;
     }
+    if (ioctl(ctx->fd, HBRDP_IOC_GET_INFO, &ctx->info) != 0 ||
+        ctx->info.map_size == 0 || ctx->info.num_slots == 0) {
+      fprintf(stderr, "[hbrdpd] HBRDP_IOC_GET_INFO after START failed: %s\n",
+              strerror(errno));
+      (void)ioctl(ctx->fd, HBRDP_IOC_STOP_CAPTURE);
+      return -1;
+    }
+    ctx->map_base = mmap(NULL, ctx->info.map_size, PROT_READ, MAP_SHARED,
+                         ctx->fd, 0);
+    if (ctx->map_base == MAP_FAILED) {
+      fprintf(stderr, "[hbrdpd] mmap(/dev/hbrdp, %u) failed: %s\n",
+              ctx->info.map_size, strerror(errno));
+      ctx->map_base = NULL;
+      (void)ioctl(ctx->fd, HBRDP_IOC_STOP_CAPTURE);
+      return -1;
+    }
   } else {
     ctx->mock_next_ns = now_ns();
   }
@@ -214,8 +219,14 @@ int hbrdp_cap_start(struct hbrdp_cap_ctx *ctx) {
 
 void hbrdp_cap_stop(struct hbrdp_cap_ctx *ctx) {
   if (!ctx || !ctx->started) return;
-  if (!ctx->cfg.mock_mode && ctx->fd >= 0)
-    (void)ioctl(ctx->fd, HBRDP_IOC_STOP_CAPTURE);
+  if (!ctx->cfg.mock_mode) {
+    if (ctx->map_base) {
+      munmap(ctx->map_base, ctx->info.map_size);
+      ctx->map_base = NULL;
+    }
+    if (ctx->fd >= 0)
+      (void)ioctl(ctx->fd, HBRDP_IOC_STOP_CAPTURE);
+  }
   ctx->started = 0;
 }
 
@@ -291,7 +302,7 @@ int hbrdp_cap_wait_frame(struct hbrdp_cap_ctx *ctx, uint64_t last_seq,
       return 0;
     return -1;
   }
-  if (req.slot_idx >= ctx->info.num_slots || req.seq == last_seq)
+  if (!ctx->map_base || req.slot_idx >= ctx->info.num_slots || req.seq == last_seq)
     return 0;
 
   out->bgra = ctx->map_base + (size_t)req.slot_idx * (size_t)ctx->info.slot_size;
