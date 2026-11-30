@@ -88,6 +88,7 @@ static long rtx_sys_poweroff(long op) {
 
 static char g_nfs_ip[64];
 static int  g_hbrdp_pid = -1;
+static const char *const HBRDP_LOCK_PATH = "/tmp/hbrdpd.active";
 
 static void log_line(const char *tag, const char *msg) {
   char buf[256];
@@ -517,6 +518,10 @@ static void start_hbrdpd_if_enabled(void) {
     log_line("HBRDP", "disabled via /RTXHBRDP=0");
     return;
   }
+  if (file_exists(HBRDP_LOCK_PATH)) {
+    log_line("HBRDP", "already active; reusing existing hbrdpd");
+    return;
+  }
   const char *bin = pick_first("/EXT/hbrdp/hbrdpd", "/CP/EXT/hbrdp/hbrdpd");
   if (!bin)
     return;
@@ -540,6 +545,11 @@ static void start_hbrdpd_if_enabled(void) {
   };
   const int fdmap[3][2] = {{0, 0}, {1, 1}, {2, 2}};
   g_hbrdp_pid = spawn_ex(bin, hbrdp_av, hbrdp_env, fdmap, 3);
+  if (g_hbrdp_pid > 0) {
+    int fd = open(HBRDP_LOCK_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0)
+      close(fd);
+  }
   char msg[128];
   snprintf(msg, sizeof(msg), "started %s pid=%d (www=%s)", bin, g_hbrdp_pid, www);
   log_line("HBRDP", msg);
@@ -553,6 +563,7 @@ static void stop_hbrdpd(void) {
   int st = 0;
   waitpid(g_hbrdp_pid, &st, 0);
   g_hbrdp_pid = -1;
+  unlink(HBRDP_LOCK_PATH);
 }
 
 int main(int argc, char **argv) {
@@ -563,6 +574,7 @@ int main(int argc, char **argv) {
     read_first_line("/RTXMODE", mode, sizeof(mode));
 
   log_line("START", mode);
+  int is_app = (strcmp(mode, "cp2077-app") == 0 || strcmp(mode, "rimworld-app") == 0);
 
   if (strcmp(mode, "unload") == 0) {
     long r = rtx_sys_poweroff(RTX_POWEROFF_UNLOAD_ONLY);
@@ -581,7 +593,8 @@ int main(int argc, char **argv) {
   }
 
   if (resolve_nfs_ip() != 0) {
-    maybe_auto_poweroff();
+    if (!is_app)
+      maybe_auto_poweroff();
     return 1;
   }
   log_line("NFS", g_nfs_ip);
@@ -592,27 +605,37 @@ int main(int argc, char **argv) {
   resolve_export_path("/RTXRW", RTX_EXPORT_RW, export_rw, sizeof(export_rw));
 
   check_dev_nodes();
-  if (mount_nfs(export_cp, "/CP") != 0) {
-    maybe_auto_poweroff();
-    return 2;
+  if (!file_exists("/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json") &&
+      !file_exists("/CP/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json")) {
+    if (mount_nfs(export_cp, "/CP") != 0) {
+      if (!is_app)
+        maybe_auto_poweroff();
+      return 2;
+    }
   }
-  if (export_game[0])
+  if (export_game[0] && !file_exists("/GAME/bin/x64/Cyberpunk2077.exe"))
     mount_nfs(export_game, "/GAME");
-  if (export_rw[0])
+  if (export_rw[0] && !file_exists("/NFS/RimWorldLinux") &&
+      !file_exists("/NFS/RimWorldLinux.x86_64"))
     mount_nfs(export_rw, "/NFS");
 
   /* Keep vfs_bind strictly within HobbyOS's 4-entry table:
    * 1-2: /CP/VK & /CP/X11 (for hardcoded RPATH & ICD library_path)
    * 3:   /LIB64 if missing from root FAT disk
    * (Slot 4 reserved for RimWorld /NFS/RimWorldLinux_Data/Managed) */
-  if (file_exists("/CP/CP/VK/lib/libvulkan_nouveau.so")) {
+  if (!file_exists("/CP/VK/lib/libvulkan_nouveau.so") &&
+      file_exists("/CP/CP/VK/lib/libvulkan_nouveau.so")) {
     vfs_bind("/CP/VK", "/CP/CP/VK");
+  }
+  if (!file_exists("/CP/X11/lib/libX11.so.6") &&
+      file_exists("/CP/CP/X11/lib/libX11.so.6")) {
     vfs_bind("/CP/X11", "/CP/CP/X11");
   }
   if (!file_exists("/LIB64/libc.so.6") && file_exists("/CP/LIB64/libc.so.6"))
     vfs_bind("/LIB64", "/CP/LIB64");
 
-  start_hbrdpd_if_enabled();
+  if (!is_app)
+    start_hbrdpd_if_enabled();
 
   int rc = 0;
   if (strcmp(mode, "probe") == 0) {
@@ -627,9 +650,9 @@ int main(int argc, char **argv) {
       log_line("HBRDP", "hbrdp mode requested but hbrdpd binary missing");
       rc = 1;
     }
-  } else if (strcmp(mode, "rimworld") == 0) {
+  } else if (strcmp(mode, "rimworld") == 0 || strcmp(mode, "rimworld-app") == 0) {
     rc = run_rimworld();
-  } else if (strcmp(mode, "cp2077") == 0) {
+  } else if (strcmp(mode, "cp2077") == 0 || strcmp(mode, "cp2077-app") == 0) {
     rc = run_cp2077();
   } else if (strcmp(mode, "all") == 0) {
     rc = run_probes();
@@ -643,8 +666,12 @@ int main(int argc, char **argv) {
     rc = 2;
   }
 
-  stop_hbrdpd();
-  log_line("DONE", rc == 0 ? "rc=0" : "rc!=0");
-  maybe_auto_poweroff();
+  if (!is_app) {
+    stop_hbrdpd();
+    log_line("DONE", rc == 0 ? "rc=0" : "rc!=0");
+    maybe_auto_poweroff();
+  } else {
+    log_line("DONE", rc == 0 ? "app rc=0" : "app rc!=0");
+  }
   return rc == 0 ? 0 : 1;
 }

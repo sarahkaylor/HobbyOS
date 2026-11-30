@@ -237,6 +237,31 @@ do_build_launcher() {
     say "staged ::/X11/XSESSION.ENV with HB_SECOND_SCREEN=0 HB_SCREEN_SIZE=$XSCREEN"
   fi
 
+  if [ "$MODE" = "hbrdp" ] || [ "${RTX_DESKTOP_APPS:-0}" = "1" ]; then
+    rm -f "$OUT/toolbar" "$OUT/menu"
+    mcopy -o -i "$DISK_OUT" ::/ICEWM/toolbar "$OUT/toolbar" </dev/null 2>/dev/null || : > "$OUT/toolbar"
+    if ! grep -q 'cp2077-app' "$OUT/toolbar"; then
+      {
+        echo 'prog "Cyberpunk 2077" app /RTXLAUNCH.BIN cp2077-app'
+        cat "$OUT/toolbar"
+        echo 'prog "Poweroff" app /RTXLAUNCH.BIN poweroff'
+      } > "$OUT/toolbar.tmp"
+      mv "$OUT/toolbar.tmp" "$OUT/toolbar"
+      mcopy -o -i "$DISK_OUT" "$OUT/toolbar" ::/ICEWM/toolbar </dev/null
+    fi
+    mcopy -o -i "$DISK_OUT" ::/ICEWM/menu "$OUT/menu" </dev/null 2>/dev/null || : > "$OUT/menu"
+    if ! grep -q 'cp2077-app' "$OUT/menu"; then
+      {
+        echo 'prog "Cyberpunk 2077" app /RTXLAUNCH.BIN cp2077-app'
+        cat "$OUT/menu"
+        echo 'prog "Poweroff" app /RTXLAUNCH.BIN poweroff'
+      } > "$OUT/menu.tmp"
+      mv "$OUT/menu.tmp" "$OUT/menu"
+      mcopy -o -i "$DISK_OUT" "$OUT/menu" ::/ICEWM/menu </dev/null
+    fi
+    say "staged Cyberpunk 2077 & Poweroff IceWM desktop entries"
+  fi
+
   local LDIR="$VKW/sysroot-glibc231/lib/x86_64-linux-gnu"
   if [ -d "$LDIR" ]; then
     mmd -i "$DISK_OUT" ::/lib64 ::/LIB64 2>/dev/null || true
