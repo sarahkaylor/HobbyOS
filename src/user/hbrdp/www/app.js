@@ -508,6 +508,7 @@
   const pressedKeys = new Set();
   const pressedMouseBtns = new Set();
   let lastButtonsMask = 0;
+  let skipNextRelMove = false;
 
   /* ---- Helpers ---- */
   function showScreen(name) {
@@ -771,8 +772,8 @@
         return;
       }
 
-      if (videoDecoder.decodeQueueSize > 6) {
-        /* Backpressure recovery: flush and ask for fresh IDR rather than corrupting P-chain */
+      if (videoDecoder.decodeQueueSize >= 3) {
+        /* Backpressure recovery: wait for fresh IDR rather than building latency or corrupting P-chain */
         waitingForKeyframe = true;
         sendRequestKeyframe();
         return;
@@ -1112,6 +1113,11 @@
     const locked = document.pointerLockElement === el.canvas;
     el.btnPointerLock.classList.toggle('active', locked);
     el.btnPointerLock.textContent = locked ? 'Unlock Mouse' : 'Pointer Lock';
+    if (locked) {
+      skipNextRelMove = true;
+    } else {
+      releaseAllInputs();
+    }
   });
 
   el.btnFullscreen.addEventListener('click', (e) => {
@@ -1126,6 +1132,13 @@
   document.addEventListener('fullscreenchange', () => {
     const fs = Boolean(document.fullscreenElement);
     el.btnFullscreen.classList.toggle('active', fs);
+    if (navigator.keyboard && typeof navigator.keyboard.lock === 'function') {
+      if (fs) {
+        navigator.keyboard.lock(['Escape', 'Tab']).catch(() => {});
+      } else if (typeof navigator.keyboard.unlock === 'function') {
+        navigator.keyboard.unlock();
+      }
+    }
     renderer.fitToViewport();
   });
 
@@ -1225,6 +1238,10 @@
     if (document.pointerLockElement === el.canvas) {
       const dx = e.movementX || 0;
       const dy = e.movementY || 0;
+      if (skipNextRelMove) {
+        skipNextRelMove = false;
+        if (Math.abs(dx) > 400 || Math.abs(dy) > 400) return;
+      }
       if (dx !== 0 || dy !== 0) {
         sendMouseRel(dx, dy, mask, 0);
       }
