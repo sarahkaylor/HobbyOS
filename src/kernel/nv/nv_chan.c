@@ -16,6 +16,8 @@
 extern void uart_puts(const char *s);
 extern void uart_print_hex(uint64_t v);
 extern void print_int(int v);
+extern uint64_t timer_get_us(void);
+extern uint64_t timer_get_ns(void);
 
 /* ---- OpenRM 535.113.01 / 570.144 Class IDs & Control Opcodes ------------ */
 
@@ -160,6 +162,17 @@ static constexpr uint32_t NV_GP_HI_VA_WARN_LIMIT             = 16U;
  */
 static constexpr uint32_t NVC56F_SET_OBJECT                  = 0x0000U;
 static constexpr uint32_t NVC36F_NON_STALL_INTERRUPT         = 0x0020U;
+static constexpr uint32_t NVC36F_MEM_OP_A                    = 0x0028U;
+static constexpr uint32_t NVC36F_MEM_OP_B                    = 0x002CU;
+static constexpr uint32_t NVC36F_MEM_OP_C                    = 0x0030U;
+static constexpr uint32_t NVC36F_MEM_OP_D                    = 0x0034U;
+static constexpr uint32_t NVC36F_MEM_OP_INC_COUNT            =
+    ((NVC36F_MEM_OP_D - NVC36F_MEM_OP_A) / NV_DWORD_BYTES) + 1U;
+static constexpr uint32_t NVC36F_MEM_OP_PKT_WORDS            = 1U + NVC36F_MEM_OP_INC_COUNT;
+static constexpr uint32_t NVC36F_MEM_OP_C_SYS_MEMBAR         = 0x00000000U;
+static constexpr uint32_t NVC36F_MEM_OP_D_OP_SHIFT           = 27U;
+static constexpr uint32_t NVC36F_MEM_OP_D_OP_MEMBAR          =
+    0x00000005U << NVC36F_MEM_OP_D_OP_SHIFT;
 static constexpr uint32_t NVC36F_SEM_ADDR_LO                 = 0x005CU;
 static constexpr uint32_t NVC36F_SEM_ADDR_HI                 = 0x0060U;
 static constexpr uint32_t NVC36F_SEM_PAYLOAD_LO              = 0x0064U;
@@ -171,8 +184,13 @@ static constexpr uint32_t NVC36F_SEM_PKT_WORDS               = 1U + NVC36F_SEM_I
 static constexpr uint32_t NVC36F_MSI_INC_COUNT               = 1U;
 static constexpr uint32_t NVC36F_MSI_PKT_WORDS               = 1U + NVC36F_MSI_INC_COUNT;
 static constexpr uint32_t NVC36F_SIG_MSI_MAX_WORDS           =
-    NVC36F_SEM_PKT_WORDS + NVC36F_MSI_PKT_WORDS;
+    NVC36F_SEM_PKT_WORDS + NVC36F_MEM_OP_PKT_WORDS + NVC36F_MSI_PKT_WORDS;
 
+_Static_assert(NVC36F_MEM_OP_B        == NVC36F_MEM_OP_A + 4U &&
+               NVC36F_MEM_OP_C        == NVC36F_MEM_OP_A + 8U &&
+               NVC36F_MEM_OP_D        == NVC36F_MEM_OP_A + 12U &&
+               NVC36F_MEM_OP_INC_COUNT == 4U,
+               "NVC36F MEM_OP_A..D methods must remain contiguous for INC_METHOD");
 _Static_assert(NVC36F_SEM_ADDR_HI    == NVC36F_SEM_ADDR_LO + 4U &&
                NVC36F_SEM_PAYLOAD_LO == NVC36F_SEM_ADDR_LO + 8U &&
                NVC36F_SEM_PAYLOAD_HI == NVC36F_SEM_ADDR_LO + 12U &&
@@ -596,6 +614,19 @@ static rm_promote_ctx_params_t g_promote_par_buf;
 
 static struct nv_zcull_info g_zcull_cache;
 static volatile int g_zcull_state = GR_INIT_UNINIT;
+
+static volatile uint64_t g_chan_submit_cnt = 0;
+static volatile uint64_t g_chan_gpfifo_waits = 0;
+static volatile uint64_t g_chan_gpfifo_wait_ns = 0;
+static volatile uint64_t g_chan_kick_ns = 0;
+
+void nv_chan_get_stats(struct nv_chan_stats *out) {
+  if (!out) return;
+  out->submit_cnt = __atomic_load_n(&g_chan_submit_cnt, __ATOMIC_RELAXED);
+  out->gpfifo_waits = __atomic_load_n(&g_chan_gpfifo_waits, __ATOMIC_RELAXED);
+  out->gpfifo_wait_ns = __atomic_load_n(&g_chan_gpfifo_wait_ns, __ATOMIC_RELAXED);
+  out->kick_ns = __atomic_load_n(&g_chan_kick_ns, __ATOMIC_RELAXED);
+}
 
 static void chan_zero(void *dst, uint64_t len) {
   uint8_t *b = (uint8_t *)dst;
@@ -1840,6 +1871,7 @@ static void gpfifo_append(struct chan_slot *cs, uint64_t pb_va, uint32_t bytes) 
    */
   if (next_put == cs->gpfifo_get_cached) {
     extern void vm_arch_tlb_poll(void);
+    uint64_t wt0 = timer_get_ns();
     volatile uint32_t *userd = (volatile uint32_t *)cs->userd_va;
     for (uint32_t spin = 0; spin < NV_GPFIFO_SPACE_POLL_LIMIT; spin++) {
       uint32_t gp_get = userd[NV_USERD_GP_GET >> NV_DWORD_SHIFT] & (NV_CHAN_GPFIFO_NUM - 1U);
@@ -1849,6 +1881,10 @@ static void gpfifo_append(struct chan_slot *cs, uint64_t pb_va, uint32_t bytes) 
       vm_arch_tlb_poll();
       __asm__ volatile("pause");
     }
+    uint64_t wt1 = timer_get_ns();
+    __atomic_add_fetch(&g_chan_gpfifo_waits, 1ULL, __ATOMIC_RELAXED);
+    if (wt1 > wt0)
+      __atomic_add_fetch(&g_chan_gpfifo_wait_ns, wt1 - wt0, __ATOMIC_RELAXED);
   }
   volatile uint32_t *gp = (volatile uint32_t *)phys_to_virt(ch->gpfifo_phys);
   uint32_t idx = ch->gpfifo_put & (NV_CHAN_GPFIFO_NUM - 1U);
@@ -1890,6 +1926,7 @@ void nv_chan_unbind_vmm(struct nv_vmm *vmm) {
 static void chan_doorbell_kick(struct chan_slot *cs) {
   struct nv_channel *ch = &cs->ch;
   volatile uint32_t *userd = (volatile uint32_t *)cs->userd_va;
+  uint64_t kt0 = timer_get_ns();
 
   __asm__ volatile("sfence" ::: "memory");
   userd[NV_USERD_GP_PUT >> NV_DWORD_SHIFT] = ch->gpfifo_put;
@@ -1897,6 +1934,11 @@ static void chan_doorbell_kick(struct chan_slot *cs) {
   if (!cs->userd_sys_bo.contig_phys)
     (void)userd[0];
   nv_wr32(NV_USERMODE_NOTIFY_CHANNEL_PENDING, ch->doorbell_token);
+
+  uint64_t kt1 = timer_get_ns();
+  __atomic_add_fetch(&g_chan_submit_cnt, 1ULL, __ATOMIC_RELAXED);
+  if (kt1 > kt0)
+    __atomic_add_fetch(&g_chan_kick_ns, kt1 - kt0, __ATOMIC_RELAXED);
 }
 
 static uint64_t kpush_emit_words(struct chan_slot *cs, const uint32_t *words,
@@ -1964,7 +2006,7 @@ int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
     }
   }
 
-  /* 3. Optional 64-bit WFI semaphore release + non-stall MSI interrupt. */
+  /* 3. Optional 64-bit WFI semaphore release + SYS_MEMBAR + non-stall MSI. */
   if (sig_sem_va != 0 || trigger_msi) {
     uint32_t w[NVC36F_SIG_MSI_MAX_WORDS];
     uint32_t nw = 0;
@@ -1978,6 +2020,18 @@ int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
                 NVC36F_SEM_PAYLOAD_64BIT;
     }
     if (trigger_msi) {
+      /*
+       * Order coherent sysmem semaphore writes globally before raising the
+       * non-stall interrupt (matches upstream Linux gv100_fence_emit32()), so
+       * CPU MSI handlers always observe the updated semaphore payload.
+       */
+      if (sig_sem_va != 0) {
+        w[nw++] = push_hdr_inc(NV_SUBCH_HOST, NVC36F_MEM_OP_A, NVC36F_MEM_OP_INC_COUNT);
+        w[nw++] = 0U;
+        w[nw++] = 0U;
+        w[nw++] = NVC36F_MEM_OP_C_SYS_MEMBAR;
+        w[nw++] = NVC36F_MEM_OP_D_OP_MEMBAR;
+      }
       w[nw++] = push_hdr_inc(NV_SUBCH_HOST, NVC36F_NON_STALL_INTERRUPT, NVC36F_MSI_INC_COUNT);
       w[nw++] = 0;
     }
@@ -2024,6 +2078,49 @@ static uint32_t ce_emit_copy(uint32_t *dst, uint64_t src_va, uint64_t dst_va,
   dst[n++] = NVA0B5_LAUNCH_DMA_NON_PIPELINED | NVA0B5_LAUNCH_DMA_FLUSH_EN |
              NVA0B5_LAUNCH_DMA_SRC_PITCH | NVA0B5_LAUNCH_DMA_DST_PITCH;
   return n;
+}
+
+/*
+ * Wait briefly (up to 1 ms) for the non-stall MSI to arrive after the coherent
+ * sysmem semaphore becomes visible to the CPU, avoiding a false msi_delta=0 on
+ * fast PCIe completions. If no MSI arrives, dump VFN TOP/REARM and any active
+ * leaf pending/enable masks to pinpoint where delivery stalled.
+ */
+static uint64_t chan_wait_msi_or_diag(const struct nv_hw_info *hw,
+                                      const char *tag, uint64_t msi_before) {
+  static constexpr uint64_t SELFTEST_MSI_SETTLE_US = 1000ULL;
+  static constexpr uint32_t VFN_LEAVES_ADA         = 8U;
+  static constexpr uint32_t VFN_LEAVES_HOPPER_PLUS = 16U;
+  static constexpr int      MSI_POLL_PAUSE_ITERS   = 32;
+
+  uint64_t t0 = timer_get_us();
+  uint64_t cur = nv_sync_irq_count();
+  while (cur == msi_before && (timer_get_us() - t0) < SELFTEST_MSI_SETTLE_US) {
+    for (int i = 0; i < MSI_POLL_PAUSE_ITERS; i++)
+      __asm__ volatile("pause");
+    cur = nv_sync_irq_count();
+  }
+  if (cur == msi_before && hw && hw->bar0) {
+    uint32_t leaves = nv_arch_is_hopper_plus(hw->arch)
+                          ? VFN_LEAVES_HOPPER_PLUS
+                          : VFN_LEAVES_ADA;
+    uint32_t top = nv_rd32(NV_VFN_CPU_INTR_TOP);
+    uint32_t top_en = nv_rd32(NV_VFN_CPU_INTR_REARM);
+    uart_puts(tag);
+    uart_puts(" VFN MSI=0 top=0x"); uart_print_hex(top);
+    uart_puts(" en=0x"); uart_print_hex(top_en);
+    for (uint32_t i = 0; i < leaves; i++) {
+      uint32_t pend = nv_rd32(NV_VFN_CPU_INTR_LEAF(i));
+      uint32_t len = nv_rd32(NV_VFN_CPU_INTR_LEAF_EN_SET(i));
+      if (pend || len) {
+        uart_puts(" L"); print_int((int)i);
+        uart_puts("=0x"); uart_print_hex(pend);
+        uart_puts("/0x"); uart_print_hex(len);
+      }
+    }
+    uart_puts("\n");
+  }
+  return cur;
 }
 
 int nv_chan_selftest_ce(void) {
@@ -2209,7 +2306,7 @@ int nv_chan_selftest_ce(void) {
     nv_gsp_dump_logs();
     goto out_sem;
   }
-  uint64_t msi_after = nv_sync_irq_count();
+  uint64_t msi_after = chan_wait_msi_or_diag(hw, "[NV M3]", msi_before);
   uint64_t lat_us = (t1_ns >= t0_ns) ? ((t1_ns - t0_ns) / NV_NS_PER_US) : 0ULL;
 
   for (uint32_t i = 0; i < TEST_DWORDS; i++) {
@@ -2260,7 +2357,9 @@ int nv_chan_selftest_ce(void) {
       if (rc == 0)
         rc = nv_sync_wait_sem_slot(gr_sem_slot, GR_SEM_TARGET, SELFTEST_TIMEOUT_US);
       uint64_t gt1 = nv_ptimer_read();
-      uint64_t gm1 = nv_sync_irq_count();
+      uint64_t gm1 = (rc == 0)
+                         ? chan_wait_msi_or_diag(hw, "[NV M4]", gm0)
+                         : nv_sync_irq_count();
       if (rc == 0) {
         uint64_t glat = (gt1 >= gt0) ? ((gt1 - gt0) / NV_NS_PER_US) : 0ULL;
         uart_puts("[NV M4] GR chan+0x"); uart_print_hex(gr_cls);

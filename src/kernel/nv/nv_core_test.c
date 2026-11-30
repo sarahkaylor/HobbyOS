@@ -214,6 +214,62 @@ TEST(test_nv_kernel_mmu_and_sync) {
     nv_sync_free_sem_slot(s2);
   }
 
+  /* Verify batched EXEC wait resolution and shared-fence transfer_ref attach. */
+  {
+    static constexpr uint32_t TEST_BAD_HANDLE = 999U;
+    static constexpr uint64_t TEST_BATCH_PT   = 9ULL;
+    struct nv_syncobj_table *bt = nv_syncobj_table_create();
+    ASSERT(bt != 0);
+    uint32_t hsig = 0, hb = 0, ht = 0, hemp = 0;
+    ASSERT(nv_sync_ioctl_create(bt, NV_DRM_SYNCOBJ_CREATE_SIGNALED, &hsig) == 0);
+    ASSERT(nv_sync_ioctl_create(bt, 0, &hb) == 0);
+    ASSERT(nv_sync_ioctl_create(bt, 0, &ht) == 0);
+    ASSERT(nv_sync_ioctl_create(bt, 0, &hemp) == 0);
+
+    uint64_t eva = 0, etgt = 0;
+    uint32_t eslot = 0;
+    ASSERT(nv_sync_alloc_sem_seq(&eva, &eslot, &etgt) == 0);
+    uint32_t bad_h[2] = {hb, TEST_BAD_HANDLE};
+    uint64_t bad_p[2] = {0ULL, 0ULL};
+    EXPECT_EQ(nv_sync_attach_fences_batch(bt, bad_h, bad_p, 2U, eslot, etgt, 1), -ENOENT);
+
+    uint64_t bva = 0, btgt = 0;
+    uint32_t bslot = 0;
+    ASSERT(nv_sync_alloc_sem_seq(&bva, &bslot, &btgt) == 0);
+    ASSERT(bslot == eslot);
+    uint32_t oh[2] = {hb, ht};
+    uint64_t op[2] = {0ULL, TEST_BATCH_PT};
+    ASSERT(nv_sync_attach_fences_batch(bt, oh, op, 2U, bslot, btgt, 1) == 0);
+
+    uint32_t wh[3] = {hsig, hb, ht};
+    uint64_t wp[3] = {0ULL, 0ULL, TEST_BATCH_PT};
+    uint64_t ovas[3] = {0}, ovals[3] = {0};
+    uint32_t ocnt = 0;
+    int all_hw = 0;
+    ASSERT(nv_sync_get_wait_sems_batch(bt, wh, wp, 3U, ovas, ovals, &ocnt, &all_hw) == 0);
+    ASSERT(all_hw == 1 && ocnt == 2U);
+    ASSERT(ovas[0] == bva && ovals[0] == btgt);
+    ASSERT(ovas[1] == bva && ovals[1] == btgt);
+
+    uint32_t swh[2] = {hb, hemp};
+    uint64_t swp[2] = {0ULL, 0ULL};
+    ASSERT(nv_sync_get_wait_sems_batch(bt, swh, swp, 2U, ovas, ovals, &ocnt, &all_hw) == 0);
+    ASSERT(all_hw == 0 && ocnt == 0U);
+
+    nv_sync_write_sem(bslot, btgt);
+    EXPECT_EQ(nv_sync_ioctl_wait(0, bt, &hb, 0, 1, 0, 0, 0, 0), 0);
+    uint64_t qpt = 0;
+    ASSERT(nv_sync_ioctl_query(bt, &ht, &qpt, 1, 0) == 0);
+    ASSERT(qpt == TEST_BATCH_PT);
+    nv_syncobj_table_destroy(bt);
+
+    uint64_t bva2 = 0, btgt2 = 0;
+    uint32_t bslot2 = 0;
+    ASSERT(nv_sync_alloc_sem_seq(&bva2, &bslot2, &btgt2) == 0);
+    ASSERT(bslot2 == bslot && btgt2 > btgt);
+    nv_sync_free_sem_slot(bslot2);
+  }
+
   tests_run++;
 }
 

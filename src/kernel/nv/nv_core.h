@@ -241,8 +241,17 @@ struct nv_zcull_info {
   uint32_t ctxsw_align;
 };
 
+/* Lightweight channel submission telemetry (exposed to [NV STAT] / [NV IOCTL]). */
+struct nv_chan_stats {
+  uint64_t submit_cnt;
+  uint64_t gpfifo_waits;
+  uint64_t gpfifo_wait_ns;
+  uint64_t kick_ns;
+};
+
 int  nv_chan_init_subsystem(void);
 int  nv_chan_get_zcull_info(struct nv_zcull_info *out);
+void nv_chan_get_stats(struct nv_chan_stats *out);
 int  nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint, struct nv_channel **out);
 void nv_chan_destroy(struct nv_channel *ch);
 void nv_chan_unbind_vmm(struct nv_vmm *vmm);
@@ -289,9 +298,19 @@ struct nv_syncobj_table *nv_syncobj_table_create(void);
 void nv_syncobj_table_destroy(struct nv_syncobj_table *t);
 int  nv_sync_attach_fence(struct nv_syncobj_table *t, uint32_t handle,
                           uint64_t point, uint32_t sem_slot, uint64_t sem_target);
+int  nv_sync_attach_fences_batch(struct nv_syncobj_table *t,
+                                 const uint32_t *handles,
+                                 const uint64_t *points, uint32_t count,
+                                 uint32_t sem_slot, uint64_t sem_target,
+                                 int transfer_ref);
 int  nv_sync_get_wait_sem(struct nv_syncobj_table *t, uint32_t handle,
                           uint64_t point, uint64_t *sem_va_out,
                           uint64_t *sem_val_out, int *already_signaled);
+int  nv_sync_get_wait_sems_batch(struct nv_syncobj_table *t,
+                                 const uint32_t *handles,
+                                 const uint64_t *points, uint32_t count,
+                                 uint64_t *out_vas, uint64_t *out_vals,
+                                 uint32_t *out_cnt, int *all_hw_out);
 int  nv_sync_ioctl_create(struct nv_syncobj_table *t, uint32_t flags, uint32_t *handle);
 int  nv_sync_ioctl_destroy(struct nv_syncobj_table *t, uint32_t handle);
 int  nv_sync_ioctl_reset(struct nv_syncobj_table *t, const uint32_t *handles, uint32_t count);

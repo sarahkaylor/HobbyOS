@@ -919,68 +919,123 @@ void nv_syncobj_table_destroy(struct nv_syncobj_table *t) {
 #endif
 }
 
-int nv_sync_attach_fence(struct nv_syncobj_table *t, uint32_t handle,
-                         uint64_t point, uint32_t sem_slot, uint64_t sem_target) {
-  if (!t) return -EINVAL;
-  uint64_t fl = spinlock_acquire_irqsave(&g_obj_lock);
-  struct nv_syncobj_entry *so = syncobj_lookup_locked(t, handle);
-  if (!so) {
-    spinlock_release_irqrestore(&g_obj_lock, fl);
-    return -ENOENT;
-  }
-  uint32_t sidx = t->handles[handle - 1];
-  if (point > 0)
-    tl_gc_locked(so);
+static constexpr uint32_t NV_SYNC_BATCH_WAKE_MAX = 64U;
+
+int nv_sync_attach_fences_batch(struct nv_syncobj_table *t,
+                                const uint32_t *handles,
+                                const uint64_t *points, uint32_t count,
+                                uint32_t sem_slot, uint64_t sem_target,
+                                int transfer_ref) {
   int owns_slot = (sem_slot > 0 && sem_slot < NV_SYNC_SEM_SLOTS) ? 1 : 0;
+  if (!t || (count > 0 && !handles)) {
+    if (transfer_ref && owns_slot)
+      nv_sync_free_sem_slot(sem_slot);
+    return -EINVAL;
+  }
+  if (count == 0) {
+    if (transfer_ref && owns_slot)
+      nv_sync_free_sem_slot(sem_slot);
+    return 0;
+  }
+
+  uint32_t wake_sidxs[NV_SYNC_BATCH_WAKE_MAX];
+  uint32_t wake_cnt = 0;
+  int wake_overflow = 0;
+
+  uint64_t fl = spinlock_acquire_irqsave(&g_obj_lock);
+  for (uint32_t i = 0; i < count; i++) {
+    if (!syncobj_lookup_locked(t, handles[i])) {
+      spinlock_release_irqrestore(&g_obj_lock, fl);
+      if (transfer_ref && owns_slot)
+        nv_sync_free_sem_slot(sem_slot);
+      return -ENOENT;
+    }
+  }
+
+  /* Allocate one shared HW fence for all output syncobjs in this batch. */
   int32_t fidx = fence_alloc_locked(1, sem_slot, sem_target, 0, owns_slot);
   if (fidx < 0) {
     spinlock_release_irqrestore(&g_obj_lock, fl);
+    if (transfer_ref && owns_slot)
+      nv_sync_free_sem_slot(sem_slot);
     return -ENOMEM;
   }
-  if (owns_slot)
+  /* When transfer_ref != 0, fidx adopts the caller's initial sem_slot ref. */
+  if (owns_slot && !transfer_ref)
     sem_slot_ref(sem_slot);
-  int rc = tl_insert_locked(so, point, fidx);
-  fence_put_locked(fidx); /* ownership transferred to so/tl_node */
+
+  int rc = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    uint32_t h = handles[i];
+    uint64_t pt = points ? points[i] : 0ULL;
+    struct nv_syncobj_entry *so = syncobj_lookup_locked(t, h);
+    uint32_t sidx = t->handles[h - 1];
+    if (pt > 0)
+      tl_gc_locked(so);
+    rc = tl_insert_locked(so, pt, fidx);
+    if (rc != 0)
+      break;
+    int dup = 0;
+    for (uint32_t j = 0; j < wake_cnt; j++) {
+      if (wake_sidxs[j] == sidx) {
+        dup = 1;
+        break;
+      }
+    }
+    if (!dup) {
+      if (wake_cnt < NV_SYNC_BATCH_WAKE_MAX)
+        wake_sidxs[wake_cnt++] = sidx;
+      else
+        wake_overflow = 1;
+    }
+  }
+  /* Drop local creation ref; attached syncobjs/nodes keep fidx (and sem_slot) alive,
+   * or free sem_slot automatically if nothing attached before an error. */
+  fence_put_locked(fidx);
   spinlock_release_irqrestore(&g_obj_lock, fl);
-  waiters_wake_syncobj(sidx, 1);
+
+  if (wake_overflow) {
+    waiters_wake_all();
+  } else {
+    for (uint32_t i = 0; i < wake_cnt; i++)
+      waiters_wake_syncobj(wake_sidxs[i], 1);
+  }
   return rc;
 }
 
-int nv_sync_get_wait_sem(struct nv_syncobj_table *t, uint32_t handle,
-                         uint64_t point, uint64_t *sem_va_out,
-                         uint64_t *sem_val_out, int *already_signaled) {
-  if (!t || !already_signaled) return -EINVAL;
+int nv_sync_attach_fence(struct nv_syncobj_table *t, uint32_t handle,
+                         uint64_t point, uint32_t sem_slot, uint64_t sem_target) {
+  return nv_sync_attach_fences_batch(t, &handle, &point, 1U,
+                                     sem_slot, sem_target, 0);
+}
+
+static int sync_get_wait_sem_locked(struct nv_syncobj_table *t, uint32_t handle,
+                                    uint64_t point, uint64_t *sem_va_out,
+                                    uint64_t *sem_val_out, int *already_signaled) {
   *already_signaled = 0;
   if (sem_va_out) *sem_va_out = 0;
   if (sem_val_out) *sem_val_out = 0;
 
-  uint64_t fl = spinlock_acquire_irqsave(&g_obj_lock);
   struct nv_syncobj_entry *so = syncobj_lookup_locked(t, handle);
-  if (!so) {
-    spinlock_release_irqrestore(&g_obj_lock, fl);
+  if (!so)
     return -ENOENT;
-  }
   if (point == 0) {
     if (so->sw_signaled || (so->fence_idx > 0 && fence_signaled_locked(so->fence_idx))) {
       *already_signaled = 1;
-      spinlock_release_irqrestore(&g_obj_lock, fl);
       return 0;
     }
     if (so->fence_idx > 0 && g_fences[so->fence_idx].is_hw) {
       if (sem_va_out)
         *sem_va_out = sem_slot_gpu_va(g_fences[so->fence_idx].sem_slot);
       if (sem_val_out) *sem_val_out = g_fences[so->fence_idx].sem_target;
-      spinlock_release_irqrestore(&g_obj_lock, fl);
       return 0;
     }
-    spinlock_release_irqrestore(&g_obj_lock, fl);
     return -EINVAL;
   }
 
   tl_gc_locked(so);
   if (point <= so->max_signaled_pt) {
     *already_signaled = 1;
-    spinlock_release_irqrestore(&g_obj_lock, fl);
     return 0;
   }
   int32_t cur = so->tl_head;
@@ -994,12 +1049,58 @@ int nv_sync_get_wait_sem(struct nv_syncobj_table *t, uint32_t handle,
           *sem_va_out = sem_slot_gpu_va(g_fences[n->fence_idx].sem_slot);
         if (sem_val_out) *sem_val_out = g_fences[n->fence_idx].sem_target;
       }
-      spinlock_release_irqrestore(&g_obj_lock, fl);
       return 0;
     }
     cur = n->next_idx;
   }
+  return 0;
+}
+
+int nv_sync_get_wait_sem(struct nv_syncobj_table *t, uint32_t handle,
+                         uint64_t point, uint64_t *sem_va_out,
+                         uint64_t *sem_val_out, int *already_signaled) {
+  if (!t || !already_signaled) return -EINVAL;
+  uint64_t fl = spinlock_acquire_irqsave(&g_obj_lock);
+  int rc = sync_get_wait_sem_locked(t, handle, point, sem_va_out, sem_val_out,
+                                    already_signaled);
   spinlock_release_irqrestore(&g_obj_lock, fl);
+  return rc;
+}
+
+int nv_sync_get_wait_sems_batch(struct nv_syncobj_table *t,
+                                const uint32_t *handles,
+                                const uint64_t *points, uint32_t count,
+                                uint64_t *out_vas, uint64_t *out_vals,
+                                uint32_t *out_cnt, int *all_hw_out) {
+  if (!t || !out_cnt || !all_hw_out ||
+      (count > 0 && (!handles || !out_vas || !out_vals)))
+    return -EINVAL;
+  *out_cnt = 0;
+  *all_hw_out = 1;
+  if (count == 0)
+    return 0;
+
+  uint32_t hw_cnt = 0;
+  uint64_t fl = spinlock_acquire_irqsave(&g_obj_lock);
+  for (uint32_t i = 0; i < count; i++) {
+    uint64_t pt = points ? points[i] : 0ULL;
+    uint64_t sva = 0, sval = 0;
+    int already = 0;
+    if (sync_get_wait_sem_locked(t, handles[i], pt, &sva, &sval, &already) == 0 &&
+        (already || sva != 0)) {
+      if (!already) {
+        out_vas[hw_cnt] = sva;
+        out_vals[hw_cnt] = sval;
+        hw_cnt++;
+      }
+    } else {
+      *all_hw_out = 0;
+      hw_cnt = 0;
+      break;
+    }
+  }
+  spinlock_release_irqrestore(&g_obj_lock, fl);
+  *out_cnt = hw_cnt;
   return 0;
 }
 
