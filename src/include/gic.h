@@ -37,6 +37,7 @@ uint32_t lapic_get_id(void);
 void lapic_send_eoi(void);
 void lapic_send_ipi(uint32_t dest_apic_id, uint32_t icr_lo);
 void lapic_send_ipi_all_excl_self(uint32_t vector);
+void kvm_pv_eoi_stats_drain(uint64_t *fast_out, uint64_t *slow_out);
 #endif
 
 #endif // GIC_H

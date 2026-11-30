@@ -860,15 +860,14 @@ static int ns_wait(struct process *p, struct trap_frame *tf, int dev_fd,
       if (q->signaled != -1) ns_st.immediate++;
     }
 #ifdef __x86_64__
-    /* Adaptive short spin (<= 20 us) for microsecond producer-consumer handoffs
-     * when no READY thread is starved of a CPU: avoids proc_lock, schedule(),
-     * HLT, IPI, and syscall RIP rewind on JobSystem/render bounces. */
+    /* Adaptive short spin (<= 8 us) for microsecond producer-consumer handoffs
+     * only when no READY thread is waiting for a CPU: avoids spinning up
+     * workers or starving threads while keeping uncontended bounces fast. */
     if (q->signaled == -1) {
       extern int sched_has_ready_hint(void);
-      extern int sched_has_idle_cpu(void);
       if (!now_us) now_us = timer_get_us();
-      if ((!deadline || deadline > now_us + 25ULL) &&
-          (!sched_has_ready_hint() || sched_has_idle_cpu()) &&
+      if ((!deadline || deadline > now_us + 8ULL) &&
+          !sched_has_ready_hint() &&
           !linux_compat_sig_deliverable(p)) {
         q->spinning = 1;
         do_spin = 1;
@@ -882,12 +881,11 @@ static int ns_wait(struct process *p, struct trap_frame *tf, int dev_fd,
     if (do_spin) {
 #ifdef __x86_64__
       extern int sched_has_ready_hint(void);
-      extern int sched_has_idle_cpu(void);
       extern void vm_arch_tlb_poll(void);
-      uint64_t spin_end = now_us + 20ULL;
+      uint64_t spin_end = now_us + 8ULL;
       while (__atomic_load_n(&q->signaled, __ATOMIC_ACQUIRE) == -1) {
         if (timer_get_us() >= spin_end ||
-            (sched_has_ready_hint() && !sched_has_idle_cpu()) ||
+            sched_has_ready_hint() ||
             linux_compat_sig_deliverable(p))
           break;
         vm_arch_tlb_poll();

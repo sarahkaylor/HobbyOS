@@ -15,6 +15,33 @@ static int x2apic_logged = 0;
 #define X2APIC_MSR_EOI     0x80Bu
 #define X2APIC_MSR_ICR     0x830u
 #define LAPIC_MMIO_BASE    0xFEE00000ULL
+#define MSR_KVM_PV_EOI_EN  0x4b564d04u
+#define KVM_FEATURE_PV_EOI (1u << 6)
+
+/* Per-CPU KVM PV-EOI shared state (cache-line isolated to prevent cross-CPU
+ * bouncing; 4B+ aligned normal RAM physical address written to MSR). */
+static struct {
+  volatile uint32_t word;
+  uint8_t enabled;
+  uint64_t fast;
+  uint64_t slow;
+} __attribute__((aligned(64))) kvm_pv_eoi_cpu[MAX_CPUS];
+
+static volatile int kvm_pv_eoi_supported = -1;
+static int kvm_pv_eoi_logged = 0;
+
+static int cpu_has_kvm_pv_eoi(void) {
+  uint32_t a, b, c, d;
+  __asm__ volatile("cpuid"
+                   : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+                   : "a"(0x40000000u), "c"(0u));
+  if (b != 0x4b4d564bu || c != 0x564b4d56u || d != 0x4du || a < 0x40000001u)
+    return 0;
+  __asm__ volatile("cpuid"
+                   : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+                   : "a"(0x40000001u), "c"(0u));
+  return (a & KVM_FEATURE_PV_EOI) != 0;
+}
 
 static inline uint64_t apic_rdmsr(uint32_t msr) {
   uint32_t lo, hi;
@@ -60,11 +87,37 @@ uint32_t lapic_get_id(void) {
 }
 
 void lapic_send_eoi(void) {
+  uint32_t c = get_cpuid();
+  if (__builtin_expect(c < MAX_CPUS && kvm_pv_eoi_cpu[c].enabled, 1)) {
+    uint8_t old_bit = 0;
+    __asm__ volatile("lock btrl $0, %1; setc %0"
+                     : "=q"(old_bit), "+m"(kvm_pv_eoi_cpu[c].word)
+                     :
+                     : "cc", "memory");
+    if (old_bit) {
+      kvm_pv_eoi_cpu[c].fast++;
+      return;
+    }
+    kvm_pv_eoi_cpu[c].slow++;
+  }
   if (__builtin_expect(x2apic_enabled, 1)) {
     apic_wrmsr(X2APIC_MSR_EOI, 0ULL);
     return;
   }
   *(volatile uint32_t *)phys_to_virt(LAPIC_MMIO_BASE + 0xB0u) = 0;
+}
+
+void kvm_pv_eoi_stats_drain(uint64_t *fast_out, uint64_t *slow_out) {
+  static uint64_t prev_fast, prev_slow;
+  uint64_t tf = 0, ts = 0;
+  for (uint32_t c = 0; c < MAX_CPUS; c++) {
+    tf += __atomic_load_n(&kvm_pv_eoi_cpu[c].fast, __ATOMIC_RELAXED);
+    ts += __atomic_load_n(&kvm_pv_eoi_cpu[c].slow, __ATOMIC_RELAXED);
+  }
+  if (fast_out) *fast_out = tf - prev_fast;
+  if (slow_out) *slow_out = ts - prev_slow;
+  prev_fast = tf;
+  prev_slow = ts;
 }
 
 void lapic_send_ipi(uint32_t dest_apic_id, uint32_t icr_lo) {
@@ -169,6 +222,25 @@ void gic_init_cpu(void) {
   // enable bit so IPI and LVT-timer delivery actually reaches this core.
   uint32_t svr = lapic_read(0xF0u);
   lapic_write(0xF0u, (svr & ~0xFFu) | 0xFFu | 0x100u);
+
+  if (kvm_pv_eoi_supported < 0)
+    kvm_pv_eoi_supported = cpu_has_kvm_pv_eoi();
+  if (!kvm_pv_eoi_logged) {
+    kvm_pv_eoi_logged = 1;
+    if (kvm_pv_eoi_supported) {
+      extern void uart_puts(const char *s);
+      uart_puts("[KVM] PV-EOI enabled (CPUID.40000001H:EAX[6]=1)\n");
+    }
+  }
+  if (kvm_pv_eoi_supported) {
+    uint32_t c = get_cpuid();
+    if (c < MAX_CPUS) {
+      kvm_pv_eoi_cpu[c].word = 0;
+      uint64_t pa = kimg_pa(&kvm_pv_eoi_cpu[c].word);
+      apic_wrmsr(MSR_KVM_PV_EOI_EN, (pa & ~3ULL) | 1ULL);
+      kvm_pv_eoi_cpu[c].enabled = 1;
+    }
+  }
 }
 
 /**
