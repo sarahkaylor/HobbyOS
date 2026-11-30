@@ -145,6 +145,67 @@ hb_cached_sysinfo_avail(uint64_t *size)
     print("patch_mesa: applied [os_misc sysinfo 250ms cache]")
 
 
+def patch_disk_cache_os(src):
+    p = os.path.join(src, "src/util/disk_cache_os.c")
+    with open(p, "r", encoding="utf-8") as f:
+        t = f.read()
+    if "HB_DISK_CACHE_FALLOCATE" in t:
+        print("patch_mesa: disk_cache_os.c already patched")
+        return
+
+    old_falloc = """      int ret = posix_fallocate(fd, 0, size);
+      if (ret != 0) {
+         if (ret == EOPNOTSUPP) {
+            if (ftruncate(fd, size) == -1)
+               goto path_fail;
+         } else {
+            goto path_fail;
+         }
+      }"""
+    new_falloc = """      /* HB_DISK_CACHE_FALLOCATE: glibc 2.31 posix_fallocate() returns ENOSYS
+       * directly without falling back when the kernel lacks SYS_fallocate
+       * (285). Fall back to ftruncate() on EOPNOTSUPP / ENOSYS / EINVAL so
+       * HobbyOS populates and persists mesa_shader_cache/index + XX/* blobs. */
+      int ret = posix_fallocate(fd, 0, size);
+      if (ret != 0) {
+         if (ret == EOPNOTSUPP || ret == ENOSYS || ret == EINVAL) {
+            if (ftruncate(fd, size) == -1)
+               goto path_fail;
+         } else {
+            goto path_fail;
+         }
+      }"""
+    assert t.count(old_falloc) == 1, "disk_cache_os.c posix_fallocate block not found"
+    t = t.replace(old_falloc, new_falloc, 1)
+
+    old_mmap = """   cache->index_mmap = mmap(reserve + page_size, size, PROT_READ | PROT_WRITE,
+                            MAP_SHARED | MAP_FIXED, fd, 0);
+   if (cache->index_mmap == MAP_FAILED) {
+      munmap(reserve, reserve_size);
+      goto path_fail;
+   }"""
+    new_mmap = """   cache->index_mmap = mmap(reserve + page_size, size, PROT_READ | PROT_WRITE,
+                            MAP_SHARED | MAP_FIXED, fd, 0);
+   if (cache->index_mmap == MAP_FAILED && access("/sys/class/drm", F_OK) != 0) {
+      /* HobbyOS fallback when cache lives on a non-MAP_SHARED fs (e.g. /tmp) */
+      cache->index_mmap = mmap(reserve + page_size, size, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+   }
+   if (cache->index_mmap == MAP_FAILED) {
+      if (access("/sys/class/drm", F_OK) != 0)
+         fprintf(stderr, "[HBNVK] disk_cache index mmap failed path=%s errno=%d\\n",
+                 path, errno);
+      munmap(reserve, reserve_size);
+      goto path_fail;
+   }"""
+    assert t.count(old_mmap) == 1, "disk_cache_os.c index_mmap block not found"
+    t = t.replace(old_mmap, new_mmap, 1)
+
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(t)
+    print("patch_mesa: applied [disk_cache_os posix_fallocate ENOSYS -> ftruncate fallback]")
+
+
 def patch_glx_xxf86vm_and_dri3(src):
     # 1. Top-level meson.build: make xxf86vm optional
     replace_once(
@@ -1806,6 +1867,7 @@ def main():
     src = os.path.abspath(args.src)
     patch_u_debug(src)
     patch_os_misc(src)
+    patch_disk_cache_os(src)
     patch_glx_xxf86vm_and_dri3(src)
     patch_kopper(src)
     patch_zink_kopper(src)
