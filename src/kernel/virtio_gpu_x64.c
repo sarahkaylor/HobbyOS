@@ -49,6 +49,7 @@
 #include "arch/cpu.h"
 #include "kmem.h"
 #include "errno.h"
+#include "hbrdp.h"
 
 /* R6: mode constants live in display_mode.h (single shared definition). */
 #define GPU_SCREEN_W DISPLAY_WIDTH
@@ -1144,6 +1145,46 @@ int virtio_gpu_flush_args_ok(const struct virtio_gpu_xrect* rects, int count) {
 static int vgpu_fsctl_flush(const struct virtio_gpu_xrect* rects, int count);
 static int vgpu_so_active;
 static uint64_t vgpu_so_suppressed;
+static uint32_t vgpu_fs_window, vgpu_fs_w, vgpu_fs_h;
+
+void virtio_gpu_x64_active_content_size(uint32_t *w_out, uint32_t *h_out) {
+  uint32_t fw = __atomic_load_n(&vgpu_fs_w, __ATOMIC_RELAXED);
+  uint32_t fh = __atomic_load_n(&vgpu_fs_h, __ATOMIC_RELAXED);
+  if (fw > 0 && fh > 0 && fw <= GPU_SCREEN_W && fh <= GPU_SCREEN_H) {
+    if (w_out) *w_out = fw;
+    if (h_out) *h_out = fh;
+    return;
+  }
+  /* When XHOBBY runs with HB_SCREEN_SIZE=1280x720, hbPresentFull clears all
+   * pixels outside (0..1279, 0..719) to 0x00000000 while drawing inside. */
+  if (GPU_SCREEN_W > 1280 && GPU_SCREEN_H > 720) {
+    static const uint32_t outer_pts[8][2] = {
+      {1280, 0}, {1280, 360}, {1280, 719}, {1919, 1079},
+      {0, 720}, {640, 720}, {100, 1065}, {640, 1065}
+    };
+    static const uint32_t inner_pts[4][2] = {
+      {10, 10}, {640, 360}, {100, 705}, {640, 705}
+    };
+    int outer_zero = 1;
+    for (int i = 0; i < 8; i++) {
+      if (framebuffer[(uint64_t)outer_pts[i][1] * GPU_SCREEN_W + outer_pts[i][0]] != 0) {
+        outer_zero = 0;
+        break;
+      }
+    }
+    if (outer_zero) {
+      for (int i = 0; i < 4; i++) {
+        if (framebuffer[(uint64_t)inner_pts[i][1] * GPU_SCREEN_W + inner_pts[i][0]] != 0) {
+          if (w_out) *w_out = 1280;
+          if (h_out) *h_out = 720;
+          return;
+        }
+      }
+    }
+  }
+  if (w_out) *w_out = GPU_SCREEN_W;
+  if (h_out) *h_out = GPU_SCREEN_H;
+}
 
 void virtio_gpu_flush_rects(const struct virtio_gpu_xrect* rects, int count) {
   if (!rects || count <= 0) return;
@@ -1186,25 +1227,52 @@ void virtio_gpu_flush_rects(const struct virtio_gpu_xrect* rects, int count) {
 #endif /* WD_X64_FLUSH_PROBE */
 
   int bga_present = 0;
+  int hbrdp_cap = 0;
   uint64_t flags = spinlock_acquire_irqsave(&gpu_lock);
   if ((gpu_mode == VGPU_MODE_VIRTIO || gpu_mode == VGPU_MODE_BGA) && vgpu_so_active) {
     /* P7: a client's blob is on the scanout.  The desktop keeps drawing into
      * the framebuffer; the hand-back transfers all of it. */
     vgpu_so_suppressed++;
-  } else if (gpu_mode == VGPU_MODE_VIRTIO) {
+  } else {
+    hbrdp_cap = (!vgpu_so_active && hbrdp_capture_active()) ? 1 : 0;
+    if (gpu_mode == VGPU_MODE_VIRTIO) {
+      for (int i = 0; i < count; i++) {
+        int32_t x, y, w, h;
+        if (!virtio_gpu_x64_clamp_rect(rects[i].x, rects[i].y, rects[i].w, rects[i].h,
+                                       &x, &y, &w, &h))
+          continue;
+        if (vgpu_rect_present(x, y, w, h) != 0) break;
+      }
+      gpu_isr_ack();
+    } else if (gpu_mode == VGPU_MODE_BGA) {
+      /* Decided under the lock, done outside it (see below). */
+      bga_present = 1;
+    }
+  }
+  spinlock_release_irqrestore(&gpu_lock, flags);
+
+  if (hbrdp_cap) {
+    int32_t min_x = GPU_SCREEN_W, min_y = GPU_SCREEN_H;
+    int32_t max_x = 0, max_y = 0;
     for (int i = 0; i < count; i++) {
       int32_t x, y, w, h;
       if (!virtio_gpu_x64_clamp_rect(rects[i].x, rects[i].y, rects[i].w, rects[i].h,
                                      &x, &y, &w, &h))
         continue;
-      if (vgpu_rect_present(x, y, w, h) != 0) break;
+      if (x < min_x) min_x = x;
+      if (y < min_y) min_y = y;
+      if (x + w > max_x) max_x = x + w;
+      if (y + h > max_y) max_y = y + h;
     }
-    gpu_isr_ack();
-  } else if (gpu_mode == VGPU_MODE_BGA) {
-    /* Decided under the lock, done outside it (see below). */
-    bga_present = 1;
+    if (max_x > min_x && max_y > min_y) {
+      uint32_t cw = GPU_SCREEN_W, ch = GPU_SCREEN_H;
+      virtio_gpu_x64_active_content_size(&cw, &ch);
+      hbrdp_capture_fb_rects(framebuffer, cw, ch,
+                             (uint32_t)min_x, (uint32_t)min_y,
+                             (uint32_t)(max_x - min_x),
+                             (uint32_t)(max_y - min_y));
+    }
   }
-  spinlock_release_irqrestore(&gpu_lock, flags);
 
   /* The BGA copy runs with interrupts ENABLED.
    *
@@ -1263,7 +1331,6 @@ struct vgpu_so_owner {
   uint32_t res_id, window, w, h;
 };
 static struct vgpu_so_owner vgpu_so;
-static uint32_t vgpu_fs_window, vgpu_fs_w, vgpu_fs_h; /* the X server's report */
 static uint64_t vgpu_so_seq;
 static uint32_t vgpu_so_restores, vgpu_so_refusals, vgpu_so_rows;
 
@@ -1497,6 +1564,11 @@ int virtio_gpu_x64_scanout_release(int pid, int fd, uint32_t res_id) {
     did = 1;
   }
   spinlock_release_irqrestore(&gpu_lock, fl);
+  if (did && hbrdp_capture_active()) {
+    uint32_t cw = GPU_SCREEN_W, ch = GPU_SCREEN_H;
+    virtio_gpu_x64_active_content_size(&cw, &ch);
+    hbrdp_capture_fb_rects(framebuffer, cw, ch, 0, 0, cw, ch);
+  }
   return did;
 }
 
@@ -1524,6 +1596,11 @@ static int vgpu_fsctl_flush(const struct virtio_gpu_xrect* rects, int count) {
       }
       spinlock_release_irqrestore(&gpu_lock, fl);
       if (need_bga) bga_present_rect(0, 0, GPU_SCREEN_W, GPU_SCREEN_H);
+      if (hbrdp_capture_active()) {
+        uint32_t cw = GPU_SCREEN_W, ch = GPU_SCREEN_H;
+        virtio_gpu_x64_active_content_size(&cw, &ch);
+        hbrdp_capture_fb_rects(framebuffer, cw, ch, 0, 0, cw, ch);
+      }
       return 1;
     }
   }
@@ -1570,9 +1647,11 @@ int virtio_gpu_x64_nv_present_acquire(int pid, int fd, uint32_t handle,
 
 void virtio_gpu_x64_nv_present_release(int pid, int fd, uint32_t handle) {
   int need_bga = 0;
+  int restored = 0;
   uint64_t fl = spinlock_acquire_irqsave(&gpu_lock);
   if (vgpu_so_active && vgpu_so.pid == pid && vgpu_so.fd == fd &&
       (handle == 0 || vgpu_so.res_id == handle)) {
+    restored = 1;
     if (gpu_mode == VGPU_MODE_BGA) {
       vgpu_so_active = 0;
       vgpu_so_restores++;
@@ -1586,6 +1665,11 @@ void virtio_gpu_x64_nv_present_release(int pid, int fd, uint32_t handle) {
   spinlock_release_irqrestore(&gpu_lock, fl);
   if (need_bga)
     bga_present_rect(0, 0, GPU_SCREEN_W, GPU_SCREEN_H);
+  if (restored && hbrdp_capture_active()) {
+    uint32_t cw = GPU_SCREEN_W, ch = GPU_SCREEN_H;
+    virtio_gpu_x64_active_content_size(&cw, &ch);
+    hbrdp_capture_fb_rects(framebuffer, cw, ch, 0, 0, cw, ch);
+  }
 }
 
 void virtio_gpu_x64_nv_present_flush_virtio(uint32_t w, uint32_t h) {

@@ -15,6 +15,7 @@
 #include "process.h"
 #include "vm.h"
 #include "fs.h"
+#include "hbrdp.h"
 
 extern void uart_puts(const char *s);
 extern void uart_print_hex(uint64_t v);
@@ -1629,6 +1630,8 @@ static int handle_hobbyos_present(struct process *p, struct nv_drm_client *c,
   /* Blit linear GART sysmem BO rows straight to LFB with interrupts enabled. */
   uint32_t copy_w = req.width < fb_w ? req.width : fb_w;
   uint32_t copy_h = req.height < fb_h ? req.height : fb_h;
+  int cap_slot = -1;
+  uint32_t *cap_base = hbrdp_begin_3d_slot(copy_w, copy_h, &cap_slot);
   static constexpr uint32_t NV_DRM_TLB_POLL_MASK = 63U;
   for (uint32_t y = 0; y < copy_h; y++) {
     if ((y & NV_DRM_TLB_POLL_MASK) == 0U && y != 0U)
@@ -1645,6 +1648,23 @@ static int handle_hobbyos_present(struct process *p, struct nv_drm_client *c,
       if (chunk_px > copy_w - x) chunk_px = copy_w - x;
       const uint32_t *s = (const uint32_t *)((uint8_t *)phys_to_virt(pg_pa) + pg_off);
       if (!swap_rb) {
+        if (cap_base) {
+          uint32_t *cd = cap_base + (uint64_t)y * copy_w + x;
+          uint32_t ci = 0;
+          if ((((uintptr_t)cd & NV_DRM_PRESENT_QWORD_ALIGN_MASK) == 0) &&
+              (((uintptr_t)s & NV_DRM_PRESENT_QWORD_ALIGN_MASK) == 0)) {
+            uint64_t *cd64 = (uint64_t *)cd;
+            const uint64_t *cs64 = (const uint64_t *)s;
+            for (; ci + 1 < chunk_px; ci += 2)
+              cd64[ci >> 1] = cs64[ci >> 1];
+          }
+          for (; ci < chunk_px; ci++)
+            cd[ci] = s[ci];
+        } else if (cap_slot >= 0) {
+          hbrdp_write_3d_pixels(cap_slot,
+                                ((uint64_t)y * copy_w + x) * NV_DRM_PRESENT_BPP,
+                                s, chunk_px, 0);
+        }
         uint32_t i = 0;
         /* Coalesce pairs of 32-bit pixels into 64-bit stores when both sides are 8B-aligned. */
         if ((((uintptr_t)(d + x) & NV_DRM_PRESENT_QWORD_ALIGN_MASK) == 0) &&
@@ -1657,16 +1677,26 @@ static int handle_hobbyos_present(struct process *p, struct nv_drm_client *c,
         for (; i < chunk_px; i++)
           d[x + i] = s[i];
       } else {
+        uint32_t *cd = cap_base ? (cap_base + (uint64_t)y * copy_w + x) : 0;
         for (uint32_t i = 0; i < chunk_px; i++) {
           uint32_t px = s[i];
-          d[x + i] = (px & NV_DRM_PIXEL_GA_MASK) |
-                     ((px & NV_DRM_PIXEL_CH_MASK) << NV_DRM_PIXEL_RB_SHIFT) |
-                     ((px >> NV_DRM_PIXEL_RB_SHIFT) & NV_DRM_PIXEL_CH_MASK);
+          uint32_t sw = (px & NV_DRM_PIXEL_GA_MASK) |
+                        ((px & NV_DRM_PIXEL_CH_MASK) << NV_DRM_PIXEL_RB_SHIFT) |
+                        ((px >> NV_DRM_PIXEL_RB_SHIFT) & NV_DRM_PIXEL_CH_MASK);
+          d[x + i] = sw;
+          if (cd) cd[i] = sw;
+        }
+        if (!cd && cap_slot >= 0) {
+          hbrdp_write_3d_pixels(cap_slot,
+                                ((uint64_t)y * copy_w + x) * NV_DRM_PRESENT_BPP,
+                                s, chunk_px, 1);
         }
       }
       x += chunk_px;
     }
   }
+  if (cap_slot >= 0)
+    hbrdp_commit_3d_slot(cap_slot, copy_w, copy_h, timer_get_us() * 1000ULL);
   if (!is_bga)
     virtio_gpu_x64_nv_present_flush_virtio(copy_w, copy_h);
 
