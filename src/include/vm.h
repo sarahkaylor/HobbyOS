@@ -166,10 +166,12 @@
 #define CP_VA_LO 0x10000ULL
 #define CP_VA_HI 0x7ffffffff000ULL
 #define CP_MMAP_TOP 0x7ffff7fff000ULL
-/* Two-page x86_64 Linux vDSO placement inside [CP_MMAP_TOP, CP_VA_HI):
- * CP_VVAR_VA (RO data) sits immediately below CP_VDSO_VA (RX ELF64 DSO). */
-#define CP_VVAR_VA 0x7ffffeffe000ULL
-#define CP_VDSO_VA 0x7ffffefff000ULL
+/* Two-page x86_64 Linux vDSO placement inside [CP_MMAP_TOP, 0x7ffffe000000):
+ * [CP_MMAP_TOP (0x7ffff7fff000), 0x7ffffe000000) avoids Wine wine-preloader's
+ * preload_info[3] ([0x7ffffe000000, 0x7fffffff0000)) so AT_SYSINFO_EHDR stays
+ * intact. CP_VVAR_VA (RO data) sits immediately below CP_VDSO_VA (RX ELF64 DSO). */
+#define CP_VVAR_VA 0x7ffff8000000ULL
+#define CP_VDSO_VA 0x7ffff8001000ULL
 #ifndef CP_COMPAT_AS
 #define CP_COMPAT_AS 1
 #endif

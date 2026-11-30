@@ -860,13 +860,13 @@ static int ns_wait(struct process *p, struct trap_frame *tf, int dev_fd,
       if (q->signaled != -1) ns_st.immediate++;
     }
 #ifdef __x86_64__
-    /* Adaptive short spin (<= 8 us) for microsecond producer-consumer handoffs
-     * only when no READY thread is waiting for a CPU: avoids spinning up
-     * workers or starving threads while keeping uncontended bounces fast. */
-    if (q->signaled == -1) {
+    /* Adaptive short spin (<= 4 us, single-object only) for microsecond
+     * producer-consumer handoffs when no READY thread is waiting for a CPU:
+     * avoids spinning up multi-object waits or starving workers. */
+    if (q->signaled == -1 && total == 1 && !all) {
       extern int sched_has_ready_hint(void);
       if (!now_us) now_us = timer_get_us();
-      if ((!deadline || deadline > now_us + 8ULL) &&
+      if ((!deadline || deadline > now_us + 4ULL) &&
           !sched_has_ready_hint() &&
           !linux_compat_sig_deliverable(p)) {
         q->spinning = 1;
@@ -882,7 +882,7 @@ static int ns_wait(struct process *p, struct trap_frame *tf, int dev_fd,
 #ifdef __x86_64__
       extern int sched_has_ready_hint(void);
       extern void vm_arch_tlb_poll(void);
-      uint64_t spin_end = now_us + 8ULL;
+      uint64_t spin_end = now_us + 4ULL;
       while (__atomic_load_n(&q->signaled, __ATOMIC_ACQUIRE) == -1) {
         if (timer_get_us() >= spin_end ||
             sched_has_ready_hint() ||

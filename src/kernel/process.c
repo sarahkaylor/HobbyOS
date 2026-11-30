@@ -2137,6 +2137,9 @@ static uint64_t sched_hint_repairs;
 static struct {
   volatile uint32_t polling;
 } __attribute__((aligned(64))) sched_idle_poll[MAX_CPUS];
+#ifdef __x86_64__
+static volatile uint32_t sched_idle_poll_cnt = 0;
+#endif
 
 int sched_has_ready_hint(void) {
   for (int w = 0; w < PROC_HINT_WORDS; w++)
@@ -2282,18 +2285,6 @@ int sched_hrt_fire(void) {
 /* C1-k6 round 2: wake slot `idx` (already READY) the sync way, see above. */
 void sched_wake_sync(int idx) {
   uint32_t cpu = get_cpuid();
-#ifdef __x86_64__
-  /* If an online idle CPU is already halt-polling sched_ready_hint[], it
-   * observes the READY slot in <1 us without any timer arm or IPI exit. */
-  uint32_t ncpu = smp_init_count();
-  if (ncpu == 0 || ncpu > MAX_CPUS) ncpu = MAX_CPUS;
-  for (uint32_t c = 0; c < ncpu; c++) {
-    if (c != cpu && current_pid_of_cpu(c) < 0 &&
-        __atomic_load_n(&sched_idle_poll[c].polling, __ATOMIC_SEQ_CST)) {
-      return;
-    }
-  }
-#endif
   if (idx >= 0 && idx < MAX_PROCESSES && cpu < MAX_CPUS &&
       sched_tpc[cpu].trap_depth == 1 && sched_tpc[cpu].trap_sys &&
       __atomic_load_n(&sched_tpc[cpu].defer_slot, __ATOMIC_RELAXED) == 0) {
@@ -6868,34 +6859,47 @@ void start_scheduler(void) {
         uint64_t last_pk = __atomic_load_n(&sched_last_pick_ms, __ATOMIC_RELAXED);
         uint64_t poll_win = 50ULL;
         if (scheduler_started && now_ms - last_pk <= 5ULL) {
-          __atomic_store_n(&sched_idle_poll[fc].polling, 1u, __ATOMIC_SEQ_CST);
-          interrupts_enable();
-          uint64_t poll_end = nu + poll_win;
-          int found_work = 0;
-          while (timer_get_us() < poll_end) {
-            for (int w = 0; w < PROC_HINT_WORDS; w++) {
-              if (__atomic_load_n(&sched_ready_hint[w], __ATOMIC_ACQUIRE)) {
-                found_work = 1;
-                break;
-              }
-            }
-            if (found_work) break;
-            __asm__ volatile("pause" ::: "memory");
-          }
-          interrupts_disable();
-          __atomic_store_n(&sched_idle_poll[fc].polling, 0u, __ATOMIC_SEQ_CST);
-          /* Dekker re-check with IF=0 after clearing polling=0 so a waker that
-           * skipped sending an IPI cannot slip into the gap before safe_wfi(). */
-          if (!found_work) {
-            for (int w = 0; w < PROC_HINT_WORDS; w++) {
-              if (__atomic_load_n(&sched_ready_hint[w], __ATOMIC_SEQ_CST)) {
-                found_work = 1;
-                break;
-              }
+          int got_poll = 0;
+          uint32_t cur_cnt = __atomic_load_n(&sched_idle_poll_cnt, __ATOMIC_RELAXED);
+          while (cur_cnt < 2u) {
+            if (__atomic_compare_exchange_n(&sched_idle_poll_cnt, &cur_cnt,
+                                            cur_cnt + 1u, 1,
+                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+              got_poll = 1;
+              break;
             }
           }
-          if (found_work)
-            continue;
+          if (got_poll) {
+            __atomic_store_n(&sched_idle_poll[fc].polling, 1u, __ATOMIC_SEQ_CST);
+            interrupts_enable();
+            uint64_t poll_end = nu + poll_win;
+            int found_work = 0;
+            while (timer_get_us() < poll_end) {
+              for (int w = 0; w < PROC_HINT_WORDS; w++) {
+                if (__atomic_load_n(&sched_ready_hint[w], __ATOMIC_ACQUIRE)) {
+                  found_work = 1;
+                  break;
+                }
+              }
+              if (found_work) break;
+              __asm__ volatile("pause" ::: "memory");
+            }
+            interrupts_disable();
+            __atomic_store_n(&sched_idle_poll[fc].polling, 0u, __ATOMIC_SEQ_CST);
+            __atomic_sub_fetch(&sched_idle_poll_cnt, 1u, __ATOMIC_RELEASE);
+            /* Dekker re-check with IF=0 after clearing polling=0 so a waker that
+             * skipped sending an IPI cannot slip into the gap before safe_wfi(). */
+            if (!found_work) {
+              for (int w = 0; w < PROC_HINT_WORDS; w++) {
+                if (__atomic_load_n(&sched_ready_hint[w], __ATOMIC_SEQ_CST)) {
+                  found_work = 1;
+                  break;
+                }
+              }
+            }
+            if (found_work)
+              continue;
+          }
         }
 #endif
         safe_wfi();

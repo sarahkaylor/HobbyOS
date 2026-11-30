@@ -6621,6 +6621,10 @@ uint64_t vm_map_vdso(struct addr_space *as) {
   if (vm_map_page(as, CP_VDSO_VA, vdso_pa, VM_PROT_READ | VM_PROT_EXEC,
                   VMK_FB) != 0)
     return 0;
+  /* Anchor CLOCK_REALTIME base eagerly so g_vvar_page->rt_valid == 1 before
+   * the first userspace vDSO CLOCK_REALTIME / CLOCK_REALTIME_COARSE call. */
+  extern uint64_t hb_clock_realtime_ms(void);
+  (void)hb_clock_realtime_ms();
   return CP_VDSO_VA;
 #else
   (void)as;

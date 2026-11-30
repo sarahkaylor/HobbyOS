@@ -3095,25 +3095,13 @@ void sync_lower_handler_c(struct trap_frame *tf) {
       }
     }
   } else if (syscall_num == 24) {
-    /* Fast-path Linux sched_yield(24): voluntary no-op when nothing else is
-     * runnable; when sched_has_ready_hint() is set, yield via schedule() so
-     * spinning loops never starve runnable workers. */
+    /* Fast-path Linux sched_yield(24): pure voluntary no-op without
+     * dispatch/FAT hooks (avoids starving main thread via schedule()). */
     struct process *sc_fast = current_process();
     if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI)) {
-      extern int sched_has_ready_hint(void);
       if (sc_cpu < MAX_CPUS) cp_fast_cpu[sc_cpu].fast_24++;
-      if (!sched_has_ready_hint()) {
-        tf->regs[0] = 0;
-        if (sc_cpu < MAX_CPUS) core_in_syscall_pc[sc_cpu].v = 0;
-        return;
-      }
       tf->regs[0] = 0;
-      sc_fast->in_sys = 1;
-      sc_fast->last_syscall = 24;
-      schedule(tf, 1);
-      process_signal_trap_exit(tf);
-      uint32_t rc = get_cpuid();
-      if (rc < MAX_CPUS) core_in_syscall_pc[rc].v = 0;
+      if (sc_cpu < MAX_CPUS) core_in_syscall_pc[sc_cpu].v = 0;
       return;
     }
   } else if (syscall_num == 98) {
