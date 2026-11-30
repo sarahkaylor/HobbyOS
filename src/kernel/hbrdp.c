@@ -150,6 +150,7 @@ static inline struct process *current_process(void) {
 #include "display_mode.h"
 #include "errno.h"
 #include "frame.h"
+#include "kline.h"
 #include "kmem.h"
 #include "lock.h"
 #include "process.h"
@@ -465,9 +466,11 @@ static int hbrdp_alloc_ring_object(struct vm_object **obj_out,
   }
 #else
   uint32_t slot_pages = slot_sz >> 12;
+  uint32_t contig_slots = 0;
   for (uint32_t s = 0; s < HBRDP_NUM_SLOTS; s++) {
     uint64_t cpa = frame_alloc_contig((int)slot_pages);
     if (cpa) {
+      contig_slots++;
       contig_out[s] = (uint32_t *)phys_to_virt(cpa);
       for (uint32_t p = 0; p < slot_pages; p++) {
         uint64_t pa = cpa + (uint64_t)p * 4096ULL;
@@ -495,6 +498,24 @@ static int hbrdp_alloc_ring_object(struct vm_object **obj_out,
           return -ENOMEM;
         }
       }
+    }
+  }
+  {
+    static int ring_logged = 0;
+    if (!ring_logged) {
+      ring_logged = 1;
+      struct kline kl;
+      kl_init(&kl);
+      kl_s(&kl, "[HBRDP] ring allocated: slots=");
+      kl_i(&kl, HBRDP_NUM_SLOTS);
+      kl_s(&kl, " contig=");
+      kl_i(&kl, (long)contig_slots);
+      kl_s(&kl, "/");
+      kl_i(&kl, HBRDP_NUM_SLOTS);
+      kl_s(&kl, " slot_bytes=");
+      kl_i(&kl, (long)slot_sz);
+      kl_c(&kl, '\n');
+      kl_emit(&kl);
     }
   }
 #endif

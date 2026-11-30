@@ -27,6 +27,25 @@ extern uint64_t timer_get_us(void);
 extern uint64_t timer_get_ns(void);
 extern void *memcpy(void *dst, const void *src, unsigned long n);
 
+static inline void nv_copy_pixels_fast(uint32_t *dst, const uint32_t *src,
+                                       uint32_t px_count) {
+#ifdef __x86_64__
+  uint64_t qwords = (uint64_t)(px_count >> 1);
+  if (qwords) {
+    uint32_t *d = dst;
+    const uint32_t *s = src;
+    __asm__ volatile("rep movsq"
+                     : "+D"(d), "+S"(s), "+c"(qwords)
+                     :
+                     : "memory");
+  }
+  if (px_count & 1U)
+    dst[px_count - 1U] = src[px_count - 1U];
+#else
+  memcpy(dst, src, (uint64_t)px_count * NV_DRM_PRESENT_BPP);
+#endif
+}
+
 /* F5 fullscreen arbitration hooks in virtio_gpu_x64.c */
 extern int virtio_gpu_x64_nv_present_acquire(int pid, int fd, uint32_t handle,
                                              uint32_t window, uint32_t w,
@@ -1663,8 +1682,7 @@ static int handle_hobbyos_present(struct process *p, struct nv_drm_client *c,
       const uint32_t *s = (const uint32_t *)((uint8_t *)phys_to_virt(pg_pa) + pg_off);
       if (!swap_rb) {
         if (cap_base) {
-          memcpy(cap_base + (uint64_t)y * copy_w + x, s,
-                 (uint64_t)chunk_px * NV_DRM_PRESENT_BPP);
+          nv_copy_pixels_fast(cap_base + (uint64_t)y * copy_w + x, s, chunk_px);
         } else if (cap_slot >= 0) {
           hbrdp_write_3d_pixels(cap_slot,
                                 ((uint64_t)y * copy_w + x) * NV_DRM_PRESENT_BPP,
