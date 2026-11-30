@@ -341,10 +341,24 @@ uint64_t timer_steal_us(void) {
  * the one-shot is now armed for deadline_us. */
 #define HRT_VECTOR_X64 0x84u
 static uint8_t hrt_lvt_ready[MAX_CPUS];
+static uint64_t hrt_lapic_deadline_us[MAX_CPUS];
+
+void hrt_arch_fired(uint32_t cpu) {
+  if (cpu < MAX_CPUS) hrt_lapic_deadline_us[cpu] = 0;
+}
+
 int hrt_arch_arm_us(uint64_t deadline_us, uint64_t now_us) {
   if (!lapic_cnt_per_ms_exact || deadline_us <= now_us) return 0;
   uint32_t cpu = get_cpuid();
   if (cpu >= MAX_CPUS) return 0;
+  uint64_t armed = hrt_lapic_deadline_us[cpu];
+  /* Coalesce redundant LAPIC TIC_INIT MSR writes: if already armed for <=
+   * deadline_us (or within 250 us for >= 250 us waits), skip the VM-exit. */
+  if (armed > now_us &&
+      (armed <= deadline_us ||
+       (deadline_us >= now_us + 250ULL && armed <= deadline_us + 250ULL))) {
+    return 1;
+  }
   uint64_t span = deadline_us - now_us;
   uint64_t count = (span * lapic_cnt_per_ms_exact + 999) / 1000;
   if (count == 0) count = 1;
@@ -355,6 +369,7 @@ int hrt_arch_arm_us(uint64_t deadline_us, uint64_t now_us) {
     lapic_write(LAPIC_REG_LVT_TIMER, HRT_VECTOR_X64);   /* one-shot, unmasked */
     hrt_lvt_ready[cpu] = 1;
   }
+  hrt_lapic_deadline_us[cpu] = deadline_us;
   lapic_write(LAPIC_REG_TIC_INIT, (uint32_t)count);     /* (re)starts the countdown */
   return 1;
 }

@@ -2539,6 +2539,12 @@ void ru_resume_user(void) {
   if (!c)
     return;
   c->in_sys = 0;
+#ifdef __x86_64__
+  {
+    extern void trap_cpu_clear_last_vec(uint32_t cpu);
+    trap_cpu_clear_last_vec(get_cpuid());
+  }
+#endif
   if (!c->ru_kin_us)
     return;
   uint32_t cpu = get_cpuid();
@@ -5262,6 +5268,7 @@ struct cpw_group {
 };
 /* per thread: its in-kernel ticks by last syscall, top 4 */
 #define CPW_TKS 6
+#define CPW_KVECS 8
 /* H7-fault round 3 (H7-08): the sampler's window, live (written every tick
  * by the PIT IRQ) and a snapshot taken at the 5 s boundary, which the census
  * task prints outside the interrupt (census_task below). */
@@ -5269,6 +5276,7 @@ struct cpw_state {
   struct cpw_group g[CPW_GROUPS];
   uint16_t run[MAX_PROCESSES], ready[MAX_PROCESSES], kern[MAX_PROCESSES], ktrap[MAX_PROCESSES];
   struct { int16_t nr; uint16_t n; } tks[MAX_PROCESSES][CPW_TKS];
+  struct { uint16_t vec; uint16_t n; } ktrap_vecs[CPW_KVECS];
   uint32_t ticks;
 };
 static struct cpw_state cpw_live, cpw_snap;
@@ -5391,6 +5399,18 @@ void cp_wait_sample(int emit) {
         g->ktrap++;
         if (cpw_kern[i] < 0xFFFF) cpw_kern[i]++;
         if (cpw_ktrap[i] < 0xFFFF) cpw_ktrap[i]++;
+        extern uint32_t trap_cpu_last_vec(uint32_t cpu);
+        uint32_t kv = trap_cpu_last_vec((uint32_t)oncpu);
+        int kvi;
+        for (kvi = 0; kvi < CPW_KVECS; kvi++) {
+          if (cpw_live.ktrap_vecs[kvi].n && cpw_live.ktrap_vecs[kvi].vec == (uint16_t)kv) break;
+          if (!cpw_live.ktrap_vecs[kvi].n) {
+            cpw_live.ktrap_vecs[kvi].vec = (uint16_t)kv;
+            break;
+          }
+        }
+        if (kvi < CPW_KVECS && cpw_live.ktrap_vecs[kvi].n < 0xFFFF)
+          cpw_live.ktrap_vecs[kvi].n++;
       } else if (kin) {
         /* in a syscall right now: name it by the syscall */
         g->kern++;
@@ -5549,6 +5569,40 @@ static void cpw_emit(struct cpw_state *S) {
       census_yield_point();
     }
   }
+  if (census_task_on) {
+    extern void trap_fast_stats_drain(uint64_t *, uint64_t *, uint64_t *, uint64_t *);
+    extern void kvm_pv_eoi_stats_drain(uint64_t *, uint64_t *);
+    uint64_t f228 = 0, f24 = 0, f98 = 0, f16 = 0, pvf = 0, pvs = 0;
+    trap_fast_stats_drain(&f228, &f24, &f98, &f16);
+    kvm_pv_eoi_stats_drain(&pvf, &pvs);
+    uint32_t ktot = 0;
+    for (int kvi = 0; kvi < CPW_KVECS; kvi++) ktot += S->ktrap_vecs[kvi].n;
+    if (f228 || f24 || f98 || f16 || pvf || pvs || ktot) {
+      struct kline kl;
+      kl_init(&kl);
+      kl_s(&kl, "[SYSCALL-FAST] f228="); kl_i(&kl, (long)f228);
+      kl_s(&kl, " f24="); kl_i(&kl, (long)f24);
+      kl_s(&kl, " f98="); kl_i(&kl, (long)f98);
+      kl_s(&kl, " f16ns="); kl_i(&kl, (long)f16);
+      kl_s(&kl, " pveoi="); kl_i(&kl, (long)pvf);
+      kl_c(&kl, '/'); kl_i(&kl, (long)pvs);
+      kl_s(&kl, " ktrap=");
+      if (!ktot) {
+        kl_c(&kl, '0');
+      } else {
+        int first_kv = 1;
+        for (int kvi = 0; kvi < CPW_KVECS; kvi++) {
+          if (!S->ktrap_vecs[kvi].n) continue;
+          if (!first_kv) kl_c(&kl, ',');
+          first_kv = 0;
+          kl_hex(&kl, S->ktrap_vecs[kvi].vec);
+          kl_c(&kl, ':');
+          kl_i(&kl, (long)S->ktrap_vecs[kvi].n);
+        }
+      }
+      cpw_end(&kl);
+    }
+  }
 #undef cpw_g
 #undef cpw_run
 #undef cpw_ready
@@ -5580,6 +5634,8 @@ static void cpw_reset(void) {
     cpw_run[i] = cpw_ready[i] = cpw_kern[i] = cpw_ktrap[i] = 0;
     for (int k = 0; k < CPW_TKS; k++) cpw_tks[i][k].n = 0, cpw_tks[i][k].nr = 0;
   }
+  for (int kvi = 0; kvi < CPW_KVECS; kvi++)
+    cpw_live.ktrap_vecs[kvi].vec = 0, cpw_live.ktrap_vecs[kvi].n = 0;
   cpw_ticks = 0;
 }
 
@@ -6810,8 +6866,7 @@ void start_scheduler(void) {
          * before executing HLT, eliminating halt_exits + IPI round-trips on
          * microsecond worker bounces while staying 0% CPU when genuinely idle. */
         uint64_t last_pk = __atomic_load_n(&sched_last_pick_ms, __ATOMIC_RELAXED);
-        extern int vm_arch_is_kvm(void);
-        uint64_t poll_win = vm_arch_is_kvm() ? 120ULL : 50ULL;
+        uint64_t poll_win = 50ULL;
         if (scheduler_started && now_ms - last_pk <= 5ULL) {
           __atomic_store_n(&sched_idle_poll[fc].polling, 1u, __ATOMIC_SEQ_CST);
           interrupts_enable();

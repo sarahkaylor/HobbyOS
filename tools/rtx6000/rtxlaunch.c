@@ -51,7 +51,7 @@
 #endif
 
 #ifndef RTX_VKD3D_CONFIG
-#define RTX_VKD3D_CONFIG "no_staggered_submit"
+#define RTX_VKD3D_CONFIG ""
 #endif
 
 #ifndef RTX_WINE_CPUS

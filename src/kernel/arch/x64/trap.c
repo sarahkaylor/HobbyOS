@@ -39,6 +39,7 @@
 #include "errno.h"
 #include "linux_uname.h"   /* GB-016: linux_fill_utsname + linux_utsname_t */
 #include "linux_compat.h"  /* compat handler-table dispatch + [LCOMPAT] tracer */
+#include "ntsync.h"        /* C2-ntsync direct ioctl fast-path */
 #include "vfs.h"
 #include "vm.h"
 #include "frame.h"
@@ -2778,6 +2779,41 @@ static struct { volatile int v; } __attribute__((aligned(64))) core_in_syscall_p
  * syscall from a fault or an interrupt by its CPU's entry here. */
 int cp_core_in_syscall(uint32_t cpu) { return cpu < MAX_CPUS ? core_in_syscall_pc[cpu].v : 0; }
 
+/* Per-CPU fast-syscall counters and active trap vector for [SYSCALL-FAST]
+ * and [THRW] ktrap attribution (one cache line per CPU, zero atomics). */
+static struct {
+  uint64_t fast_228;
+  uint64_t fast_24;
+  uint64_t fast_98;
+  uint64_t fast_16_ntsync;
+  volatile uint32_t last_vec;
+} __attribute__((aligned(64))) cp_fast_cpu[MAX_CPUS];
+
+uint32_t trap_cpu_last_vec(uint32_t cpu) {
+  return cpu < MAX_CPUS ? __atomic_load_n(&cp_fast_cpu[cpu].last_vec, __ATOMIC_RELAXED) : 0;
+}
+
+void trap_cpu_clear_last_vec(uint32_t cpu) {
+  if (cpu < MAX_CPUS)
+    __atomic_store_n(&cp_fast_cpu[cpu].last_vec, 0u, __ATOMIC_RELAXED);
+}
+
+void trap_fast_stats_drain(uint64_t *f228, uint64_t *f24, uint64_t *f98, uint64_t *f16) {
+  static uint64_t p228, p24, p98, p16;
+  uint64_t s228 = 0, s24 = 0, s98 = 0, s16 = 0;
+  for (uint32_t c = 0; c < MAX_CPUS; c++) {
+    s228 += __atomic_load_n(&cp_fast_cpu[c].fast_228, __ATOMIC_RELAXED);
+    s24  += __atomic_load_n(&cp_fast_cpu[c].fast_24,  __ATOMIC_RELAXED);
+    s98  += __atomic_load_n(&cp_fast_cpu[c].fast_98,  __ATOMIC_RELAXED);
+    s16  += __atomic_load_n(&cp_fast_cpu[c].fast_16_ntsync, __ATOMIC_RELAXED);
+  }
+  if (f228) *f228 = s228 - p228;
+  if (f24)  *f24  = s24  - p24;
+  if (f98)  *f98  = s98  - p98;
+  if (f16)  *f16  = s16  - p16;
+  p228 = s228; p24 = s24; p98 = s98; p16 = s16;
+}
+
 /* L73: name the kernel path that dereferenced a user VA.
  *
  * The L72 ladder died at t~560 s on a kernel-mode #PF with cr2=0x11CB280000 --
@@ -3023,7 +3059,8 @@ void sync_lower_handler_c(struct trap_frame *tf) {
   }
 
   uint64_t syscall_num = tf->regs[0]; // rax
-  core_in_syscall_pc[get_cpuid()].v = (int)syscall_num;
+  uint32_t sc_cpu = get_cpuid();
+  if (sc_cpu < MAX_CPUS) core_in_syscall_pc[sc_cpu].v = (int)syscall_num;
   /* Fast-path Linux clock_gettime(228) for monotonic/realtime clocks: avoids
    * sc_arg/sys_ring bookkeeping, linux_compat_dispatch (fat16 flush hooks),
    * and double page-table walk; falls through on slow/unmapped buffers or
@@ -3050,18 +3087,33 @@ void sync_lower_handler_c(struct trap_frame *tf) {
           ts[1] = (int64_t)(ns % 1000000000ULL);
         }
         if (vm_copy_fast(sc_fast, tp, ts, (int)sizeof(ts), 1) == 0) {
+          if (sc_cpu < MAX_CPUS) cp_fast_cpu[sc_cpu].fast_228++;
           tf->regs[0] = 0;
-          core_in_syscall_pc[get_cpuid()].v = 0;
+          if (sc_cpu < MAX_CPUS) core_in_syscall_pc[sc_cpu].v = 0;
           return;
         }
       }
     }
   } else if (syscall_num == 24) {
-    /* Fast-path Linux sched_yield(24): voluntary no-op without dispatch/FAT hooks. */
+    /* Fast-path Linux sched_yield(24): voluntary no-op when nothing else is
+     * runnable; when sched_has_ready_hint() is set, yield via schedule() so
+     * spinning loops never starve runnable workers. */
     struct process *sc_fast = current_process();
     if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI)) {
+      extern int sched_has_ready_hint(void);
+      if (sc_cpu < MAX_CPUS) cp_fast_cpu[sc_cpu].fast_24++;
+      if (!sched_has_ready_hint()) {
+        tf->regs[0] = 0;
+        if (sc_cpu < MAX_CPUS) core_in_syscall_pc[sc_cpu].v = 0;
+        return;
+      }
       tf->regs[0] = 0;
-      core_in_syscall_pc[get_cpuid()].v = 0;
+      sc_fast->in_sys = 1;
+      sc_fast->last_syscall = 24;
+      schedule(tf, 1);
+      process_signal_trap_exit(tf);
+      uint32_t rc = get_cpuid();
+      if (rc < MAX_CPUS) core_in_syscall_pc[rc].v = 0;
       return;
     }
   } else if (syscall_num == 98) {
@@ -3078,8 +3130,29 @@ void sync_lower_handler_c(struct trap_frame *tf) {
         struct ho_rusage ru;
         process_rusage(sc_fast, who, &ru);
         if (vm_copy_fast(sc_fast, uru, &ru, (int)sizeof(ru), 1) == 0) {
+          if (sc_cpu < MAX_CPUS) cp_fast_cpu[sc_cpu].fast_98++;
           tf->regs[0] = 0;
-          core_in_syscall_pc[get_cpuid()].v = 0;
+          if (sc_cpu < MAX_CPUS) core_in_syscall_pc[sc_cpu].v = 0;
+          return;
+        }
+      }
+    }
+  } else if (syscall_num == 16) {
+    /* Direct top-of-syscall fast-path for /dev/ntsync ioctl(16): bypasses
+     * sc_arg copy, sys_ring, linux_compat_dispatch, FAT flush hooks, and
+     * l_fd_ioctl switch while preserving in_sys/last_syscall for [THRW]. */
+    struct process *sc_fast = current_process();
+    if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI)) {
+      int fd = (int)(int64_t)tf->regs[5];
+      uint32_t req = (uint32_t)tf->regs[4];
+      if (((req >> 8) & 0xFFu) == 'N' && file_is_ntsync(sc_fast, fd)) {
+        if (sc_cpu < MAX_CPUS) cp_fast_cpu[sc_cpu].fast_16_ntsync++;
+        sc_fast->in_sys = 1;
+        sc_fast->last_syscall = 16;
+        if (ntsync_ioctl(sc_fast, tf, fd, req, tf->regs[3])) {
+          process_signal_trap_exit(tf);
+          uint32_t rc = get_cpuid();
+          if (rc < MAX_CPUS) core_in_syscall_pc[rc].v = 0;
           return;
         }
       }
@@ -4952,7 +5025,10 @@ void general_interrupt_handler(struct trap_frame *tf) {
      sched_wake_sync defers a wake only inside a user thread's own syscall). */
   extern void sched_sync_flush(void);
   uint32_t tcpu = get_cpuid();
+  uint32_t prev_vec = 0;
   if (tcpu < MAX_CPUS) {
+    prev_vec = cp_fast_cpu[tcpu].last_vec;
+    cp_fast_cpu[tcpu].last_vec = (uint32_t)tf->vector;
     if (sched_tpc[tcpu].trap_depth++ == 0) sched_tpc[tcpu].trap_sys = from_user && tf->vector == 0x80;
   }
   /* Always-on lock audit: an IRQ handler must never try to park on a ylock_t,
@@ -4970,6 +5046,7 @@ void general_interrupt_handler(struct trap_frame *tf) {
   /* C1-k6 round 2: back to the interrupted context on this CPU; a wake the
      syscall deferred and no park consumed gets its IPI now. */
   if (tcpu < MAX_CPUS && tcpu == get_cpuid()) {
+    cp_fast_cpu[tcpu].last_vec = prev_vec;
     if (--sched_tpc[tcpu].trap_depth <= 0) {
       sched_tpc[tcpu].trap_depth = 0;
       sched_tpc[tcpu].trap_sys = 0;
@@ -5394,6 +5471,8 @@ static void general_interrupt_inner(struct trap_frame *tf) {
        0x81 rule above).  The woken slot is this CPU's next pick. */
     uint64_t hs0 = pf_tsc(); /* H7-fault round 2 (H7-08): [PFR] segments */
     lapic_send_eoi();
+    extern void hrt_arch_fired(uint32_t cpu);
+    hrt_arch_fired(cpu);
     extern int sched_hrt_fire(void);
     extern int sched_kick_idle_cpus(int n);
     extern void sched_sync_flush_ex(int now_ipi);
