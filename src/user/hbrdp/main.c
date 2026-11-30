@@ -269,6 +269,8 @@ int main(int argc, char **argv) {
     int wrc = hbrdp_cap_wait_frame(cap, last_seq, 100, &fr);
     int got_new = (wrc == 1);
     if (got_new) {
+      if (fr.width != last_w || fr.height != last_h)
+        force_idr = 1;
       last_seq = fr.seq;
       last_w = fr.width;
       last_h = fr.height;
@@ -276,9 +278,8 @@ int main(int argc, char **argv) {
       win_cap_frames++;
 
       uint64_t e0 = mono_us();
-      hbrdp_enc_load_bgra(enc, fr.bgra, (int)fr.stride, fr.width, fr.height,
-                          want_h264 || !have_cached_frame,
-                          want_mjpeg || !have_cached_frame);
+      /* Stage both I420 and BGRA so idle-screen codec switches use the latest frame. */
+      hbrdp_enc_load_bgra(enc, fr.bgra, (int)fr.stride, fr.width, fr.height, 1, 1);
       hbrdp_cap_release_frame(cap, &fr);
       have_cached_frame = 1;
       win_enc_us += mono_us() - e0;

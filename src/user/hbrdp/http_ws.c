@@ -587,6 +587,16 @@ static void handle_c2s_message(struct hbrdp_srv *srv, struct ws_client *wc,
     if (len < sizeof(struct hbrdp_c2s_mouse_btn)) return;
     struct hbrdp_c2s_mouse_btn m;
     memcpy(&m, msg, sizeof(m));
+    uint8_t bit = 0;
+    if (m.linux_btn_code == 0x110) bit = (uint8_t)(1u << 0);
+    else if (m.linux_btn_code == 0x111) bit = (uint8_t)(1u << 1);
+    else if (m.linux_btn_code == 0x112) bit = (uint8_t)(1u << 2);
+    else if (m.linux_btn_code == 0x113) bit = (uint8_t)(1u << 3);
+    else if (m.linux_btn_code == 0x114) bit = (uint8_t)(1u << 4);
+    if (bit) {
+      if (m.pressed) wc->prev_buttons_mask |= bit;
+      else wc->prev_buttons_mask &= (uint8_t)~bit;
+    }
     hbrdp_cap_inject_mouse_btn(srv->cfg.cap, m.linux_btn_code, m.pressed);
     break;
   }
