@@ -265,9 +265,11 @@ void gic_end_interrupt(uint32_t intid) {
 
   uint32_t cpu = get_cpuid();
   uint32_t vec = current_vector[cpu];
+  if (vec < 32 || vec > 47)
+    return;
 
   // If vector is on Slave PIC (IRQs 8-15 are vectors 40-47)
-  if (vec >= 40 && vec <= 47) {
+  if (vec >= 40) {
     outb(0xA0, 0x20); // Send EOI to Slave
   }
   outb(0x20, 0x20);     // Send EOI to Master

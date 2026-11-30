@@ -227,6 +227,8 @@ void virtio_gpu_health_tick(void) {
   }
 }
 
+static volatile uint32_t *bga_lfb_wc = 0;
+
 /* Probe + program the Bochs VGA (PCI 1234:1111) at the shared desktop
  * mode (GPU_SCREEN_W x GPU_SCREEN_H x 32, display_mode.h) with LFB.
  * Returns 0 on success. */
@@ -248,6 +250,10 @@ static int bga_setup(void) {
 
   if (!found || bga_framebuffer_phys == 0) return -1;
 
+  bga_lfb_wc = (volatile uint32_t *)ioremap_wc(
+      (uint64_t)bga_framebuffer_phys,
+      (uint64_t)GPU_SCREEN_W * (uint64_t)GPU_SCREEN_H * 4ULL);
+
   bga_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
   bga_write(VBE_DISPI_INDEX_XRES, GPU_SCREEN_W);
   bga_write(VBE_DISPI_INDEX_YRES, GPU_SCREEN_H);
@@ -258,12 +264,14 @@ static int bga_setup(void) {
 
 /* Row-wise copy of one clamped rect into the BGA linear framebuffer. */
 static void bga_present_rect(int32_t x, int32_t y, int32_t w, int32_t h) {
-  volatile uint32_t* dst = (volatile uint32_t*)phys_to_virt(bga_framebuffer_phys);
+  volatile uint32_t* dst = bga_lfb_wc ? bga_lfb_wc : (volatile uint32_t*)phys_to_virt(bga_framebuffer_phys);
   for (int32_t row = 0; row < h; row++) {
     const uint32_t* s = framebuffer + (uint64_t)(y + row) * GPU_SCREEN_W + (uint64_t)x;
     volatile uint32_t* d = dst + (uint64_t)(y + row) * GPU_SCREEN_W + (uint64_t)x;
     for (int32_t col = 0; col < w; col++) d[col] = s[col];
   }
+  if (bga_lfb_wc)
+    __asm__ volatile("sfence" ::: "memory");
 }
 
 /* ------------------------------------------------------------------ */
@@ -1638,7 +1646,7 @@ int virtio_gpu_x64_nv_present_acquire(int pid, int fd, uint32_t handle,
   *seq_out = ++vgpu_so_seq;
   int bga = (gpu_mode == VGPU_MODE_BGA && bga_framebuffer_phys != 0) ? 1 : 0;
   *is_bga_out = bga;
-  *fb_out = bga ? (volatile uint32_t *)phys_to_virt(bga_framebuffer_phys) : framebuffer;
+  *fb_out = bga ? (bga_lfb_wc ? bga_lfb_wc : (volatile uint32_t *)phys_to_virt(bga_framebuffer_phys)) : framebuffer;
   *fb_w_out = GPU_SCREEN_W;
   *fb_h_out = GPU_SCREEN_H;
   spinlock_release_irqrestore(&gpu_lock, fl);

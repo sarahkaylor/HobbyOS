@@ -1627,17 +1627,20 @@ static int handle_hobbyos_present(struct process *p, struct nv_drm_client *c,
   }
   uint64_t t1 = timer_get_us();
 
-  /* Blit linear GART sysmem BO rows straight to LFB with interrupts enabled. */
+  /* Blit linear GART sysmem BO rows straight to LFB with interrupts enabled.
+   * When /dev/hbrdp capture is active on BGA, capture runs at 100% rate into
+   * WB sysmem while the slow PCI BGA LFB blit is rate-limited to every 16th frame. */
   uint32_t copy_w = req.width < fb_w ? req.width : fb_w;
   uint32_t copy_h = req.height < fb_h ? req.height : fb_h;
   int cap_slot = -1;
   uint32_t *cap_base = hbrdp_begin_3d_slot(copy_w, copy_h, &cap_slot);
+  int skip_bga = (is_bga && cap_slot >= 0 && (seq & 15ULL) != 1ULL);
   static constexpr uint32_t NV_DRM_TLB_POLL_MASK = 63U;
   for (uint32_t y = 0; y < copy_h; y++) {
     if ((y & NV_DRM_TLB_POLL_MASK) == 0U && y != 0U)
       vm_arch_tlb_poll();
     uint64_t row_off = req.offset + (uint64_t)y * req.stride;
-    volatile uint32_t *d = fb_dst + (uint64_t)y * fb_w;
+    volatile uint32_t *d = skip_bga ? 0 : (fb_dst + (uint64_t)y * fb_w);
     uint32_t x = 0;
     while (x < copy_w) {
       uint64_t byte_pos = row_off + (uint64_t)x * NV_DRM_PRESENT_BPP;
@@ -1665,26 +1668,44 @@ static int handle_hobbyos_present(struct process *p, struct nv_drm_client *c,
                                 ((uint64_t)y * copy_w + x) * NV_DRM_PRESENT_BPP,
                                 s, chunk_px, 0);
         }
-        uint32_t i = 0;
-        /* Coalesce pairs of 32-bit pixels into 64-bit stores when both sides are 8B-aligned. */
-        if ((((uintptr_t)(d + x) & NV_DRM_PRESENT_QWORD_ALIGN_MASK) == 0) &&
-            (((uintptr_t)s & NV_DRM_PRESENT_QWORD_ALIGN_MASK) == 0)) {
-          volatile uint64_t *d64 = (volatile uint64_t *)(d + x);
-          const uint64_t *s64 = (const uint64_t *)s;
-          for (; i + 1 < chunk_px; i += 2)
-            d64[i >> 1] = s64[i >> 1];
+        if (d) {
+          uint32_t i = 0;
+          /* Coalesce pairs of 32-bit pixels into 64-bit stores when both sides are 8B-aligned. */
+          if ((((uintptr_t)(d + x) & NV_DRM_PRESENT_QWORD_ALIGN_MASK) == 0) &&
+              (((uintptr_t)s & NV_DRM_PRESENT_QWORD_ALIGN_MASK) == 0)) {
+            volatile uint64_t *d64 = (volatile uint64_t *)(d + x);
+            const uint64_t *s64 = (const uint64_t *)s;
+            for (; i + 1 < chunk_px; i += 2)
+              d64[i >> 1] = s64[i >> 1];
+          }
+          for (; i < chunk_px; i++)
+            d[x + i] = s[i];
         }
-        for (; i < chunk_px; i++)
-          d[x + i] = s[i];
       } else {
         uint32_t *cd = cap_base ? (cap_base + (uint64_t)y * copy_w + x) : 0;
-        for (uint32_t i = 0; i < chunk_px; i++) {
-          uint32_t px = s[i];
-          uint32_t sw = (px & NV_DRM_PIXEL_GA_MASK) |
-                        ((px & NV_DRM_PIXEL_CH_MASK) << NV_DRM_PIXEL_RB_SHIFT) |
-                        ((px >> NV_DRM_PIXEL_RB_SHIFT) & NV_DRM_PIXEL_CH_MASK);
-          d[x + i] = sw;
-          if (cd) cd[i] = sw;
+        if (d && cd) {
+          for (uint32_t i = 0; i < chunk_px; i++) {
+            uint32_t px = s[i];
+            uint32_t sw = (px & NV_DRM_PIXEL_GA_MASK) |
+                          ((px & NV_DRM_PIXEL_CH_MASK) << NV_DRM_PIXEL_RB_SHIFT) |
+                          ((px >> NV_DRM_PIXEL_RB_SHIFT) & NV_DRM_PIXEL_CH_MASK);
+            d[x + i] = sw;
+            cd[i] = sw;
+          }
+        } else if (d) {
+          for (uint32_t i = 0; i < chunk_px; i++) {
+            uint32_t px = s[i];
+            d[x + i] = (px & NV_DRM_PIXEL_GA_MASK) |
+                       ((px & NV_DRM_PIXEL_CH_MASK) << NV_DRM_PIXEL_RB_SHIFT) |
+                       ((px >> NV_DRM_PIXEL_RB_SHIFT) & NV_DRM_PIXEL_CH_MASK);
+          }
+        } else if (cd) {
+          for (uint32_t i = 0; i < chunk_px; i++) {
+            uint32_t px = s[i];
+            cd[i] = (px & NV_DRM_PIXEL_GA_MASK) |
+                    ((px & NV_DRM_PIXEL_CH_MASK) << NV_DRM_PIXEL_RB_SHIFT) |
+                    ((px >> NV_DRM_PIXEL_RB_SHIFT) & NV_DRM_PIXEL_CH_MASK);
+          }
         }
         if (!cd && cap_slot >= 0) {
           hbrdp_write_3d_pixels(cap_slot,
@@ -1695,6 +1716,8 @@ static int handle_hobbyos_present(struct process *p, struct nv_drm_client *c,
       x += chunk_px;
     }
   }
+  if (!skip_bga && is_bga)
+    __asm__ volatile("sfence" ::: "memory");
   if (cap_slot >= 0)
     hbrdp_commit_3d_slot(cap_slot, copy_w, copy_h, timer_get_us() * 1000ULL);
   if (!is_bga)

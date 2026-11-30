@@ -2144,6 +2144,18 @@ int sched_has_ready_hint(void) {
       return 1;
   return 0;
 }
+
+int sched_has_idle_cpu(void) {
+#ifdef __x86_64__
+  uint32_t ncpu = smp_init_count();
+  if (ncpu == 0 || ncpu > MAX_CPUS) ncpu = MAX_CPUS;
+  for (uint32_t c = 0; c < ncpu; c++) {
+    if (cpu_current_pids[c] < 0)
+      return 1;
+  }
+#endif
+  return 0;
+}
 static inline int hint_test(const uint64_t *h, int idx) {
   return (int)((h[idx >> 6] >> (idx & 63)) & 1);
 }
@@ -2237,7 +2249,13 @@ int sched_hrt_fire(void) {
   uint64_t now = timer_get_us();
   int first = -1;
   uint64_t next = 0;
-  int woke = process_check_sleeping_us(now, &first, &next);
+  int woke = 0;
+  if ((sleep_next_us && now >= sleep_next_us) ||
+      now - sleep_full_us >= 10000 || now < sleep_full_us) {
+    woke = process_check_sleeping_us(now, &first, &next);
+  } else {
+    next = sleep_next_us;
+  }
   {
     /* The Linux timer table (itimer, POSIX timers, timerfd) shares the
        one-shots; trap.c runs its tick after this returns. */
@@ -2264,6 +2282,18 @@ int sched_hrt_fire(void) {
 /* C1-k6 round 2: wake slot `idx` (already READY) the sync way, see above. */
 void sched_wake_sync(int idx) {
   uint32_t cpu = get_cpuid();
+#ifdef __x86_64__
+  /* If an online idle CPU is already halt-polling sched_ready_hint[], it
+   * observes the READY slot in <1 us without any timer arm or IPI exit. */
+  uint32_t ncpu = smp_init_count();
+  if (ncpu == 0 || ncpu > MAX_CPUS) ncpu = MAX_CPUS;
+  for (uint32_t c = 0; c < ncpu; c++) {
+    if (c != cpu && current_pid_of_cpu(c) < 0 &&
+        __atomic_load_n(&sched_idle_poll[c].polling, __ATOMIC_SEQ_CST)) {
+      return;
+    }
+  }
+#endif
   if (idx >= 0 && idx < MAX_PROCESSES && cpu < MAX_CPUS &&
       sched_tpc[cpu].trap_depth == 1 && sched_tpc[cpu].trap_sys &&
       __atomic_load_n(&sched_tpc[cpu].defer_slot, __ATOMIC_RELAXED) == 0) {
@@ -2419,9 +2449,9 @@ int sched_kick_idle_cpus(int n) {
 #ifdef __x86_64__
   int kicked = 0;
   uint32_t self = get_cpuid();
-  int ncpu = process_get_num_cpus();
-  if (ncpu <= 0 || ncpu > MAX_CPUS) ncpu = MAX_CPUS;
-  for (uint32_t c = 0; c < (uint32_t)ncpu && kicked < n; c++) {
+  uint32_t ncpu = smp_init_count();
+  if (ncpu == 0 || ncpu > MAX_CPUS) ncpu = MAX_CPUS;
+  for (uint32_t c = 0; c < ncpu && kicked < n; c++) {
     if (c == self) continue;
     if (current_pid_of_cpu(c) < 0) {
       /* Dekker partner to start_scheduler() haltpoll: proc_mark_ready()
@@ -3868,8 +3898,10 @@ void sched_wake_idle_cpu(void) {
   if (!scheduler_started)
     return;
   uint32_t self = get_cpuid();
-  for (uint32_t k = 1; k < MAX_CPUS; k++) {
-    uint32_t c = (self + k) % MAX_CPUS;
+  uint32_t ncpu = smp_init_count();
+  if (ncpu == 0 || ncpu > MAX_CPUS) ncpu = MAX_CPUS;
+  for (uint32_t k = 1; k < ncpu; k++) {
+    uint32_t c = (self + k) % ncpu;
     if (current_pid_of_cpu(c) < 0) {
       if (__atomic_load_n(&sched_idle_poll[c].polling, __ATOMIC_SEQ_CST))
         return; /* actively polling sched_ready_hint (Dekker-ordered) */
@@ -6778,10 +6810,12 @@ void start_scheduler(void) {
          * before executing HLT, eliminating halt_exits + IPI round-trips on
          * microsecond worker bounces while staying 0% CPU when genuinely idle. */
         uint64_t last_pk = __atomic_load_n(&sched_last_pick_ms, __ATOMIC_RELAXED);
+        extern int vm_arch_is_kvm(void);
+        uint64_t poll_win = vm_arch_is_kvm() ? 120ULL : 50ULL;
         if (scheduler_started && now_ms - last_pk <= 5ULL) {
           __atomic_store_n(&sched_idle_poll[fc].polling, 1u, __ATOMIC_SEQ_CST);
           interrupts_enable();
-          uint64_t poll_end = nu + 50ULL;
+          uint64_t poll_end = nu + poll_win;
           int found_work = 0;
           while (timer_get_us() < poll_end) {
             for (int w = 0; w < PROC_HINT_WORDS; w++) {

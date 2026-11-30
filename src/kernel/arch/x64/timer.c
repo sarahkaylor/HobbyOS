@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include "kmem.h"
 #include "gic.h"
+#include "process.h"
 
 static volatile uint64_t timer_ticks = 0;
 
@@ -227,6 +228,7 @@ void timer_init(void) {
        its own one-shot (masked) to finish the LAPIC rate census. */
     lapic_write(LAPIC_REG_TIC_INIT, 0u);
     lapic_write(LAPIC_REG_LVT_TIMER, 32u | (1u << 16)); // vec 32, masked
+    lapic_send_eoi(); // drain any pre-boot LAPIC timer vector pending from OVMF
 
     // Unmask PIT timer interrupt locally
     extern void gic_enable_interrupt(uint32_t intid);
@@ -338,11 +340,11 @@ uint64_t timer_steal_us(void) {
  * the 0x81 IPI does.  Divide-by-16, the calibration's divider.  Returns 1 if
  * the one-shot is now armed for deadline_us. */
 #define HRT_VECTOR_X64 0x84u
-static uint8_t hrt_lvt_ready[8];
+static uint8_t hrt_lvt_ready[MAX_CPUS];
 int hrt_arch_arm_us(uint64_t deadline_us, uint64_t now_us) {
   if (!lapic_cnt_per_ms_exact || deadline_us <= now_us) return 0;
   uint32_t cpu = get_cpuid();
-  if (cpu >= 8) return 0;
+  if (cpu >= MAX_CPUS) return 0;
   uint64_t span = deadline_us - now_us;
   uint64_t count = (span * lapic_cnt_per_ms_exact + 999) / 1000;
   if (count == 0) count = 1;

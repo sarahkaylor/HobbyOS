@@ -127,28 +127,35 @@ static uint64_t away_elapsed(uint64_t now, const struct away_clock *c) {
 
 /* Called for every NTSYNC EVENT_SET / PULSE (racy counters: a diagnostic). */
 void away_clock_set(const void *obj) {
+  if (!obj || away_rows >= AWAY_ROWS)
+    return;
   uint64_t now = timer_get_ms();
+  int h = (int)(((uintptr_t)obj >> 5) & (AWAY_CLOCKS - 1));
   int slot = -1, empty = -1, victim = -1;
-  uint64_t vrate = ~0ull;
-  for (int i = 0; i < AWAY_CLOCKS; i++) {
-    struct away_clock *c = &away_clk[i];
-    if (c->obj == obj) {
-      slot = i;
-      break;
-    }
-    if (!c->obj) {
-      if (empty < 0) empty = i;
-      continue;
-    }
-    if (c->is_clock)
-      continue;
-    /* the eviction candidate: the lowest set rate so far in its window (an
-       entry evicted for being young -- its count restarts with every 1 s
-       window -- would never become a clock while the game churns events) */
-    uint64_t rate = (uint64_t)c->sets * 1000u / (away_elapsed(now, c) + 1);
-    if (rate < vrate) {
-      vrate = rate;
-      victim = i;
+  if (away_clk[h].obj == obj) {
+    slot = h;
+  } else {
+    uint64_t vrate = ~0ull;
+    for (int i = 0; i < AWAY_CLOCKS; i++) {
+      struct away_clock *c = &away_clk[i];
+      if (c->obj == obj) {
+        slot = i;
+        break;
+      }
+      if (!c->obj) {
+        if (empty < 0) empty = i;
+        continue;
+      }
+      if (c->is_clock)
+        continue;
+      /* the eviction candidate: the lowest set rate so far in its window (an
+         entry evicted for being young -- its count restarts with every 1 s
+         window -- would never become a clock while the game churns events) */
+      uint64_t rate = (uint64_t)c->sets * 1000u / (away_elapsed(now, c) + 1);
+      if (rate < vrate) {
+        vrate = rate;
+        victim = i;
+      }
     }
   }
   if (slot < 0) slot = empty >= 0 ? empty : victim;

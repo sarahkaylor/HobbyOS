@@ -47,7 +47,7 @@ SECTIONS
 
     /* Stack top */
     . = ALIGN(16);
-    . = . + 0x80000; /* Allocate 512KB stack (64KB per core for 8 cores) */
+    . = . + 0x100000; /* Allocate 1MB stack (64KB per core for 16 cores) */
     __stack_top = .;
 }
 
