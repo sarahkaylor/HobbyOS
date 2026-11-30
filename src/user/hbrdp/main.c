@@ -65,7 +65,7 @@ static int run_benchmark(struct hbrdp_cap_ctx *cap, struct hbrdp_encoder *enc,
     last_seq = fr.seq;
 
     uint64_t e0 = mono_us();
-    hbrdp_enc_load_bgra(enc, fr.bgra, (int)fr.stride, fr.width, fr.height);
+    hbrdp_enc_load_bgra(enc, fr.bgra, (int)fr.stride, fr.width, fr.height, 1, 0);
     hbrdp_cap_release_frame(cap, &fr);
 
     struct hbrdp_enc_out out;
@@ -276,7 +276,9 @@ int main(int argc, char **argv) {
       win_cap_frames++;
 
       uint64_t e0 = mono_us();
-      hbrdp_enc_load_bgra(enc, fr.bgra, (int)fr.stride, fr.width, fr.height);
+      hbrdp_enc_load_bgra(enc, fr.bgra, (int)fr.stride, fr.width, fr.height,
+                          want_h264 || !have_cached_frame,
+                          want_mjpeg || !have_cached_frame);
       hbrdp_cap_release_frame(cap, &fr);
       have_cached_frame = 1;
       win_enc_us += mono_us() - e0;

@@ -196,7 +196,7 @@ static int test_encoders_and_throughput(void) {
     struct hbrdp_cap_frame fr;
     CHECK(hbrdp_cap_wait_frame(cap, last_seq, 1000, &fr) == 1, "mock wait frame");
     last_seq = fr.seq;
-    CHECK(hbrdp_enc_load_bgra(enc, fr.bgra, (int)fr.stride, fr.width, fr.height) == 0,
+    CHECK(hbrdp_enc_load_bgra(enc, fr.bgra, (int)fr.stride, fr.width, fr.height, 1, i == 0) == 0,
           "load bgra");
     struct hbrdp_enc_out out;
     CHECK(hbrdp_enc_encode_h264(enc, fr.timestamp_us, i == 0, &out) == 0,

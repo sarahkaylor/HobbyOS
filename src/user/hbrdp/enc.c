@@ -22,6 +22,11 @@ struct hbrdp_encoder {
   int      v_stride;
   size_t   yuv_alloc;
 
+  /* Staged BGRA copy for full-range JFIF MJPEG slices. */
+  uint8_t *bgra_buf;
+  int      bgra_stride;
+  size_t   bgra_alloc;
+
   /* x264 state */
   x264_t       *x264;
   x264_param_t  x264_param;
@@ -309,6 +314,19 @@ static int alloc_yuv_buffers(struct hbrdp_encoder *enc, uint32_t w, uint32_t h) 
   enc->v_stride = uvs;
   enc->u_buf = enc->y_buf + y_sz;
   enc->v_buf = enc->u_buf + u_sz;
+
+  int bs = (int)(((w * 4u) + 63u) & ~63u);
+  size_t b_sz = (size_t)bs * (size_t)h + 64u;
+  if (b_sz > enc->bgra_alloc) {
+    free(enc->bgra_buf);
+    enc->bgra_buf = aligned_alloc(64, b_sz);
+    if (!enc->bgra_buf) {
+      enc->bgra_alloc = 0;
+      return -1;
+    }
+    enc->bgra_alloc = b_sz;
+  }
+  enc->bgra_stride = bs;
   return 0;
 }
 
@@ -361,6 +379,7 @@ void hbrdp_enc_destroy(struct hbrdp_encoder *enc) {
   if (enc->x264) x264_encoder_close(enc->x264);
   if (enc->tj) tjDestroy(enc->tj);
   free(enc->y_buf);
+  free(enc->bgra_buf);
   free(enc->h264_buf);
   free(enc->mjpeg_buf);
   free(enc->slice_tmp);
@@ -390,18 +409,32 @@ int hbrdp_enc_reconfigure(struct hbrdp_encoder *enc, uint32_t width, uint32_t he
 }
 
 int hbrdp_enc_load_bgra(struct hbrdp_encoder *enc, const uint8_t *bgra,
-                        int bgra_stride, uint32_t width, uint32_t height) {
+                        int bgra_stride, uint32_t width, uint32_t height,
+                        int need_i420, int need_bgra) {
   if (!enc || !bgra) return -1;
   if (width != enc->cfg.width || height != enc->cfg.height) {
     if (hbrdp_enc_reconfigure(enc, width, height, enc->cfg.fps,
                               enc->cfg.bitrate_mbps) != 0)
       return -1;
   }
-  hbrdp_bgra_to_i420_avx2(bgra, bgra_stride,
-                          enc->y_buf, enc->y_stride,
-                          enc->u_buf, enc->u_stride,
-                          enc->v_buf, enc->v_stride,
-                          (int)width, (int)height);
+  if (need_i420) {
+    hbrdp_bgra_to_i420_avx2(bgra, bgra_stride,
+                            enc->y_buf, enc->y_stride,
+                            enc->u_buf, enc->u_stride,
+                            enc->v_buf, enc->v_stride,
+                            (int)width, (int)height);
+  }
+  if (need_bgra) {
+    size_t row_bytes = (size_t)width * 4u;
+    if (bgra_stride == enc->bgra_stride && (size_t)bgra_stride == row_bytes) {
+      memcpy(enc->bgra_buf, bgra, row_bytes * (size_t)height);
+    } else {
+      for (uint32_t r = 0; r < height; r++) {
+        memcpy(enc->bgra_buf + (size_t)r * (size_t)enc->bgra_stride,
+               bgra + (size_t)r * (size_t)bgra_stride, row_bytes);
+      }
+    }
+  }
   return 0;
 }
 
@@ -469,19 +502,15 @@ int hbrdp_enc_encode_mjpeg(struct hbrdp_encoder *enc, struct hbrdp_enc_out *out)
     uint32_t cur_h = h - y_off;
     if (cur_h > slice_h) cur_h = slice_h;
 
-    const unsigned char *planes[3] = {
-      enc->y_buf + (size_t)y_off * (size_t)enc->y_stride,
-      enc->u_buf + (size_t)(y_off >> 1) * (size_t)enc->u_stride,
-      enc->v_buf + (size_t)(y_off >> 1) * (size_t)enc->v_stride,
-    };
-    int strides[3] = { enc->y_stride, enc->u_stride, enc->v_stride };
+    const unsigned char *src_bgra =
+        enc->bgra_buf + (size_t)y_off * (size_t)enc->bgra_stride;
 
     unsigned char *dst = enc->slice_tmp;
     unsigned long jpeg_sz = (unsigned long)enc->slice_tmp_cap;
-    int rc = tjCompressFromYUVPlanes(enc->tj, planes, (int)w, strides, (int)cur_h,
-                                     TJSAMP_420, &dst, &jpeg_sz,
-                                     (int)enc->cfg.jpeg_quality,
-                                     TJFLAG_FASTDCT | TJFLAG_NOREALLOC);
+    int rc = tjCompress2(enc->tj, src_bgra, (int)w, enc->bgra_stride, (int)cur_h,
+                         TJPF_BGRA, &dst, &jpeg_sz, TJSAMP_420,
+                         (int)enc->cfg.jpeg_quality,
+                         TJFLAG_FASTDCT | TJFLAG_NOREALLOC);
     if (rc != 0)
       return -1;
 

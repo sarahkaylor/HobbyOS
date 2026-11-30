@@ -43,11 +43,12 @@ void hbrdp_enc_destroy(struct hbrdp_encoder *enc);
 int hbrdp_enc_reconfigure(struct hbrdp_encoder *enc, uint32_t width, uint32_t height,
                           uint32_t fps, uint32_t bitrate_mbps);
 
-/* Convert one BGRA frame into internal aligned I420 buffers.
- * Call this while holding/pinning the capture slot, then release the slot
- * immediately before calling encode_h264 / encode_mjpeg. */
+/* Convert/stage one BGRA frame into internal aligned buffers (I420 for H.264,
+ * BGRA copy for full-range JFIF MJPEG). Call while holding the capture slot,
+ * then release the slot immediately before encoding. */
 int hbrdp_enc_load_bgra(struct hbrdp_encoder *enc, const uint8_t *bgra,
-                        int bgra_stride, uint32_t width, uint32_t height);
+                        int bgra_stride, uint32_t width, uint32_t height,
+                        int need_i420, int need_bgra);
 
 /* Encode the loaded I420 frame to H.264 Annex-B (valid until next encode call). */
 int hbrdp_enc_encode_h264(struct hbrdp_encoder *enc, uint64_t pts_us,
