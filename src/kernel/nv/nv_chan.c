@@ -548,6 +548,7 @@ struct chan_slot {
   struct nv_gart_bo inst_sys_bo;  /* fallback if VRAM disabled */
   volatile void *userd_va;
   uint64_t       userd_bar2_off;
+  uint32_t       gpfifo_get_cached; /* conservative cached USERD GP_GET */
   uint32_t       rm_extra_objs[NV_CHAN_EXTRA_OBJS];
   uint32_t       rm_extra_cnt;
   int            gr_promoted;
@@ -1829,14 +1830,25 @@ static void gpfifo_append(struct chan_slot *cs, uint64_t pb_va, uint32_t bytes) 
       uart_puts("\n");
     }
   }
-  volatile uint32_t *userd = (volatile uint32_t *)cs->userd_va;
   uint32_t next_put = (ch->gpfifo_put + 1U) & (NV_CHAN_GPFIFO_NUM - 1U);
-  /* Ensure GPFIFO ring has a free slot before overwriting an unread entry. */
-  for (uint32_t spin = 0; spin < NV_GPFIFO_SPACE_POLL_LIMIT; spin++) {
-    uint32_t gp_get = userd[NV_USERD_GP_GET >> NV_DWORD_SHIFT] & (NV_CHAN_GPFIFO_NUM - 1U);
-    if (next_put != gp_get)
-      break;
-    __asm__ volatile("pause");
+  /*
+   * Fast path: only read hardware USERD GP_GET over PCIe BAR2 when the
+   * software-cached GP_GET says the 1024-entry ring is full. Because GP_GET
+   * only advances monotonically toward GP_PUT, skipping the BAR2 MMIO read
+   * while next_put != gpfifo_get_cached cuts ~20,000+ BAR2 reads/sec during
+   * multi-pushbuf EXECs down to <= 1 per ~1023 entries and shrinks cli time.
+   */
+  if (next_put == cs->gpfifo_get_cached) {
+    extern void vm_arch_tlb_poll(void);
+    volatile uint32_t *userd = (volatile uint32_t *)cs->userd_va;
+    for (uint32_t spin = 0; spin < NV_GPFIFO_SPACE_POLL_LIMIT; spin++) {
+      uint32_t gp_get = userd[NV_USERD_GP_GET >> NV_DWORD_SHIFT] & (NV_CHAN_GPFIFO_NUM - 1U);
+      cs->gpfifo_get_cached = gp_get;
+      if (next_put != gp_get)
+        break;
+      vm_arch_tlb_poll();
+      __asm__ volatile("pause");
+    }
   }
   volatile uint32_t *gp = (volatile uint32_t *)phys_to_virt(ch->gpfifo_phys);
   uint32_t idx = ch->gpfifo_put & (NV_CHAN_GPFIFO_NUM - 1U);

@@ -886,6 +886,8 @@ int nv_bar1_user_map(struct process *grp, uint64_t cpu_phys, uint64_t size,
   }
 
   for (uint64_t off = 0; off < rlen; off += NV_PAGE_4K) {
+    if (((off >> NV_PAGE_4K_SHIFT) & NV_U64_BIT_MASK) == 0ULL && off != 0ULL)
+      vm_arch_tlb_poll();
     if (vm_map_page(as, base + off, cpu_phys + off,
                     VM_PROT_READ | VM_PROT_WRITE, VMK_FB) != 0 ||
         (cache_mode != 0 && vm_arch_set_cache(as, base + off, cache_mode) != 0)) {

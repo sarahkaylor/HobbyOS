@@ -83,7 +83,7 @@ static constexpr uint32_t NV_DRM_PRIME_MAX         = 256u;
 static constexpr uint32_t NV_DRM_MAX_IOCTL_SYNCS   = 64u;
 static constexpr uint32_t NV_DRM_MAX_VM_BIND_OPS   = 128u;
 static constexpr uint32_t NV_DRM_MAX_EXEC_PUSHES   = 512u;
-static constexpr uint32_t NV_DRM_EXEC_STACK_PUSHES = 16u;    /* stack fast-path before frame_alloc_contig */
+static constexpr uint32_t NV_DRM_EXEC_STACK_PUSHES = 64u;    /* stack fast-path before frame_alloc_contig */
 static constexpr uint32_t NV_DRM_EXEC_TMP_PAGES    = 2u;     /* page 0: 512x8B VAs, page 1: 512x4B lens */
 static constexpr uint32_t NV_DRM_EXEC_COPY_BATCH   = 64u;    /* userspace copy chunk for >16-push execs */
 
@@ -1527,7 +1527,10 @@ static int handle_hobbyos_present(struct process *p, struct nv_drm_client *c,
   /* Blit linear GART sysmem BO rows straight to LFB with interrupts enabled. */
   uint32_t copy_w = req.width < fb_w ? req.width : fb_w;
   uint32_t copy_h = req.height < fb_h ? req.height : fb_h;
+  static constexpr uint32_t NV_DRM_TLB_POLL_MASK = 63U;
   for (uint32_t y = 0; y < copy_h; y++) {
+    if ((y & NV_DRM_TLB_POLL_MASK) == 0U && y != 0U)
+      vm_arch_tlb_poll();
     uint64_t row_off = req.offset + (uint64_t)y * req.stride;
     volatile uint32_t *d = fb_dst + (uint64_t)y * fb_w;
     uint32_t x = 0;
@@ -2043,7 +2046,10 @@ static int64_t nv_drm_mmap_inner(struct process *grp, int fd, uint64_t addr,
         return -ENOMEM;
       }
     }
+    static constexpr uint64_t NV_DRM_MMAP_TLB_POLL_MASK = 63ULL;
     for (uint64_t off = 0; off < rlen; off += NV_PAGE_4K) {
+      if (((off >> NV_DRM_PAGE_4K_SHIFT) & NV_DRM_MMAP_TLB_POLL_MASK) == 0ULL && off != 0ULL)
+        vm_arch_tlb_poll();
       uint64_t pa = nv_gart_page_phys(&bo->gart, (sub_off + off) >> NV_DRM_PAGE_4K_SHIFT);
       if (!pa || vm_map_page(as, base + off, pa, VM_PROT_READ | VM_PROT_WRITE,
                              VMK_FB) != 0) {

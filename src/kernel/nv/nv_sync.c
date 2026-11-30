@@ -111,13 +111,37 @@ static volatile uint64_t g_sync_irq_seq = 0;
 static constexpr int      MAX_SYNC_WAITERS             = 128;
 static constexpr uint64_t SYNC_WAIT_RESTART_WINDOW_US  = 250000ULL;
 static constexpr uint64_t SYNC_WAIT_STALL_LOG_US       = 5000000ULL;
-static constexpr uint64_t SYNC_WAIT_KICK_POLL_US       = 200ULL;
+static constexpr uint64_t SYNC_WAIT_KICK_POLL_US       = 25ULL;
 static constexpr uint64_t SYNC_WAIT_PARK_WAKE_US       = 2000ULL;
 static constexpr uint64_t SYNC_WAIT_TIMEOUT_LOG_MIN_US = 1000ULL;
-static constexpr int      SYNC_POLL_PAUSE_ITERS        = 200;
+static constexpr int      SYNC_POLL_PAUSE_ITERS        = 64;
 static constexpr uint32_t SYNC_OOM_LOG_LIMIT           = 8U;
 static constexpr uint32_t SYNC_TIMEOUT_LOG_LIMIT       = 16U;
 static constexpr uint32_t SYNC_LOG_MAX_HANDLES         = 4U;
+
+/*
+ * Waiter hint describing what event can satisfy a parked syncobj wait:
+ *   - syncobj_idx > 0: single-handle wait watching this global syncobj slot
+ *     (0 means multi-handle wait, woken conservatively on any event).
+ *   - sem_slot > 0: active GPU HW semaphore slot & target value so MSI IRQs
+ *     wake only waiters whose semaphore actually reached sem_target.
+ *   - wake_on_attach != 0: waiter needs wakeup when a new fence is attached
+ *     (WAIT_FOR_SUBMIT on unsubmitted point, WAIT_AVAILABLE, binary/multi-wait).
+ */
+struct sync_wait_hint {
+  uint32_t syncobj_idx;
+  uint32_t sem_slot;
+  uint64_t sem_target;
+  uint8_t  wake_on_attach;
+};
+
+struct sync_waiter {
+  int      pid;
+  uint32_t syncobj_idx;
+  uint32_t sem_slot;
+  uint64_t sem_target;
+  uint8_t  wake_on_attach;
+};
 
 struct sync_wait_state {
   int      pid;
@@ -127,8 +151,11 @@ struct sync_wait_state {
   uint8_t  logged_stall;
 };
 
-static int g_waiter_pids[MAX_SYNC_WAITERS];
+static struct sync_waiter g_waiters[MAX_SYNC_WAITERS];
+static uint32_t g_waiter_count = 0;
 static struct sync_wait_state g_wait_states[MAX_SYNC_WAITERS];
+static uint32_t g_wait_state_active = 0;
+static uint32_t g_sync_fd_live = 0;
 static spinlock_t g_waiter_lock;
 
 static void wait_state_enter(int pid, int64_t timeout_nsec, uint64_t now_us,
@@ -164,6 +191,8 @@ static void wait_state_enter(int pid, int64_t timeout_nsec, uint64_t now_us,
   }
 
   if (free_i < 0) free_i = oldest;
+  if (g_wait_states[free_i].pid == 0)
+    __atomic_add_fetch(&g_wait_state_active, 1U, __ATOMIC_RELAXED);
   g_wait_states[free_i].pid = pid;
   g_wait_states[free_i].timeout_nsec = timeout_nsec;
   g_wait_states[free_i].start_us = now_us;
@@ -192,39 +221,53 @@ static int wait_state_should_log_stall(int pid, uint64_t now_us) {
 }
 
 static void wait_state_clear(int pid) {
-  if (pid <= 0) return;
+  if (pid <= 0 || __atomic_load_n(&g_wait_state_active, __ATOMIC_RELAXED) == 0U)
+    return;
   uint64_t fl = spinlock_acquire_irqsave(&g_waiter_lock);
   for (int i = 0; i < MAX_SYNC_WAITERS; i++) {
-    if (g_wait_states[i].pid == pid)
+    if (g_wait_states[i].pid == pid) {
       sync_zero(&g_wait_states[i], sizeof(g_wait_states[i]));
+      if (g_wait_state_active > 0U)
+        __atomic_sub_fetch(&g_wait_state_active, 1U, __ATOMIC_RELAXED);
+    }
   }
   spinlock_release_irqrestore(&g_waiter_lock, fl);
 }
 
-static void waiter_add(int pid) {
+static void waiter_add(int pid, const struct sync_wait_hint *h) {
   if (pid <= 0) return;
   uint64_t fl = spinlock_acquire_irqsave(&g_waiter_lock);
+  int slot = -1;
   for (int i = 0; i < MAX_SYNC_WAITERS; i++) {
-    if (g_waiter_pids[i] == pid) {
-      spinlock_release_irqrestore(&g_waiter_lock, fl);
-      return;
-    }
-  }
-  for (int i = 0; i < MAX_SYNC_WAITERS; i++) {
-    if (!g_waiter_pids[i]) {
-      g_waiter_pids[i] = pid;
+    if (g_waiters[i].pid == pid) {
+      slot = i;
       break;
     }
+    if (g_waiters[i].pid == 0 && slot < 0)
+      slot = i;
+  }
+  if (slot >= 0) {
+    if (g_waiters[slot].pid == 0)
+      __atomic_add_fetch(&g_waiter_count, 1U, __ATOMIC_RELEASE);
+    g_waiters[slot].pid = pid;
+    g_waiters[slot].syncobj_idx = h ? h->syncobj_idx : 0U;
+    g_waiters[slot].sem_slot = h ? h->sem_slot : 0U;
+    g_waiters[slot].sem_target = h ? h->sem_target : 0ULL;
+    g_waiters[slot].wake_on_attach = h ? h->wake_on_attach : 1U;
   }
   spinlock_release_irqrestore(&g_waiter_lock, fl);
 }
 
 static void waiter_del(int pid) {
-  if (pid <= 0) return;
+  if (pid <= 0 || __atomic_load_n(&g_waiter_count, __ATOMIC_ACQUIRE) == 0U)
+    return;
   uint64_t fl = spinlock_acquire_irqsave(&g_waiter_lock);
   for (int i = 0; i < MAX_SYNC_WAITERS; i++) {
-    if (g_waiter_pids[i] == pid)
-      g_waiter_pids[i] = 0;
+    if (g_waiters[i].pid == pid) {
+      sync_zero(&g_waiters[i], sizeof(g_waiters[i]));
+      if (g_waiter_count > 0U)
+        __atomic_sub_fetch(&g_waiter_count, 1U, __ATOMIC_RELEASE);
+    }
   }
   spinlock_release_irqrestore(&g_waiter_lock, fl);
 }
@@ -232,26 +275,111 @@ static void waiter_del(int pid) {
 static void waiters_wake_all(void) {
   int snap[MAX_SYNC_WAITERS];
   int n = 0;
-  uint64_t fl = spinlock_acquire_irqsave(&g_waiter_lock);
-  for (int i = 0; i < MAX_SYNC_WAITERS; i++) {
-    if (g_waiter_pids[i]) {
-      snap[n++] = g_waiter_pids[i];
-      g_waiter_pids[i] = 0;
+  if (__atomic_load_n(&g_waiter_count, __ATOMIC_ACQUIRE) > 0U) {
+    uint64_t fl = spinlock_acquire_irqsave(&g_waiter_lock);
+    for (int i = 0; i < MAX_SYNC_WAITERS; i++) {
+      if (g_waiters[i].pid) {
+        snap[n++] = g_waiters[i].pid;
+        sync_zero(&g_waiters[i], sizeof(g_waiters[i]));
+      }
     }
+    __atomic_store_n(&g_waiter_count, 0U, __ATOMIC_RELEASE);
+    spinlock_release_irqrestore(&g_waiter_lock, fl);
   }
-  spinlock_release_irqrestore(&g_waiter_lock, fl);
-
   for (int i = 0; i < n; i++)
     process_wakeup(snap[i]);
-  poll_notify_obj(&g_sync_poll_key);
+  if (__atomic_load_n(&g_sync_fd_live, __ATOMIC_RELAXED) > 0U)
+    poll_notify_obj(&g_sync_poll_key);
+}
+
+/*
+ * Wake only parked waiters targeting `syncobj_idx` (or multi-handle waiters
+ * with syncobj_idx == 0). When `is_attach != 0` (EXEC attaching a new fence),
+ * skip waiters that already have an active HW fence and did not request
+ * WAIT_AVAILABLE, avoiding thundering-herd wakeups on every GPU submit.
+ */
+static void waiters_wake_syncobj(uint32_t syncobj_idx, int is_attach) {
+  int snap[MAX_SYNC_WAITERS];
+  int n = 0;
+  if (__atomic_load_n(&g_waiter_count, __ATOMIC_ACQUIRE) > 0U) {
+    uint64_t fl = spinlock_acquire_irqsave(&g_waiter_lock);
+    uint32_t rem = 0;
+    for (int i = 0; i < MAX_SYNC_WAITERS; i++) {
+      struct sync_waiter *w = &g_waiters[i];
+      if (!w->pid) continue;
+      int match = (w->syncobj_idx == 0U || w->syncobj_idx == syncobj_idx) &&
+                  (!is_attach || w->wake_on_attach != 0U);
+      if (match) {
+        snap[n++] = w->pid;
+        sync_zero(w, sizeof(*w));
+      } else {
+        rem++;
+      }
+    }
+    __atomic_store_n(&g_waiter_count, rem, __ATOMIC_RELEASE);
+    spinlock_release_irqrestore(&g_waiter_lock, fl);
+  }
+  for (int i = 0; i < n; i++)
+    process_wakeup(snap[i]);
+  if (!is_attach && __atomic_load_n(&g_sync_fd_live, __ATOMIC_RELAXED) > 0U)
+    poll_notify_obj(&g_sync_poll_key);
+}
+
+/*
+ * Wake only parked waiters whose watched GPU HW semaphore reached its target
+ * (or multi-handle waiters with syncobj_idx == 0). Runs from non-stall MSI IRQ
+ * and nv_sync_write_sem() without touching g_obj_lock.
+ */
+static void waiters_wake_msi(void) {
+  int snap[MAX_SYNC_WAITERS];
+  int n = 0;
+  if (__atomic_load_n(&g_waiter_count, __ATOMIC_ACQUIRE) > 0U) {
+    uint64_t fl = spinlock_acquire_irqsave(&g_waiter_lock);
+    uint32_t rem = 0;
+    for (int i = 0; i < MAX_SYNC_WAITERS; i++) {
+      struct sync_waiter *w = &g_waiters[i];
+      if (!w->pid) continue;
+      int wake = 0;
+      if (w->sem_slot != 0U) {
+        if (nv_sync_read_sem(w->sem_slot) >= w->sem_target)
+          wake = 1;
+      } else if (w->syncobj_idx == 0U) {
+        wake = 1; /* Multi-handle wait: wake conservatively on MSI */
+      }
+      if (wake) {
+        snap[n++] = w->pid;
+        sync_zero(w, sizeof(*w));
+      } else {
+        rem++;
+      }
+    }
+    __atomic_store_n(&g_waiter_count, rem, __ATOMIC_RELEASE);
+    spinlock_release_irqrestore(&g_waiter_lock, fl);
+  }
+  for (int i = 0; i < n; i++)
+    process_wakeup(snap[i]);
+  if (__atomic_load_n(&g_sync_fd_live, __ATOMIC_RELAXED) > 0U)
+    poll_notify_obj(&g_sync_poll_key);
 }
 #else
+struct sync_wait_hint {
+  uint32_t syncobj_idx;
+  uint32_t sem_slot;
+  uint64_t sem_target;
+  uint8_t  wake_on_attach;
+};
+static uint32_t g_sync_fd_live = 0;
 static void waiters_wake_all(void) {}
+static void waiters_wake_syncobj(uint32_t syncobj_idx, int is_attach) {
+  (void)syncobj_idx;
+  (void)is_attach;
+}
+static void waiters_wake_msi(void) {}
 #endif
 
 void nv_sync_on_msi_irq(void) {
   __atomic_add_fetch(&g_sync_irq_seq, 1, __ATOMIC_RELEASE);
-  waiters_wake_all();
+  waiters_wake_msi();
 }
 
 uint64_t nv_sync_irq_count(void) {
@@ -419,7 +547,7 @@ void nv_sync_write_sem(uint32_t slot, uint64_t val) {
   if (!g_sem_virt || slot >= NV_SYNC_SEM_SLOTS)
     return;
   __atomic_store_n(&g_sem_virt[slot], val, __ATOMIC_RELEASE);
-  waiters_wake_all();
+  waiters_wake_msi();
 }
 
 int nv_sync_wait_sem_slot(uint32_t slot, uint64_t target, uint64_t timeout_us) {
@@ -525,12 +653,19 @@ static struct nv_hw_fence g_fences[NV_FENCE_POOL_MAX];
 static struct nv_tl_node g_tl_nodes[NV_TL_POOL_MAX];
 static struct nv_syncobj_entry g_syncobjs[NV_SYNCOBJ_POOL_MAX];
 static struct nv_sync_fd_priv g_sync_fds[NV_SYNC_FD_MAX];
+static int32_t g_fence_hint = 1;
+static int32_t g_tl_hint = 1;
+static uint32_t g_syncobj_hint = 1U;
 
 /* Locked helpers (must hold g_obj_lock). */
 static int32_t fence_alloc_locked(int is_hw, uint32_t slot, uint64_t target,
                                   int signaled, int owns_slot) {
+  int32_t span = NV_FENCE_POOL_MAX - 1;
   for (int pass = 0; pass < SYNC_ALLOC_PASSES; pass++) {
-    for (int32_t i = 1; i < NV_FENCE_POOL_MAX; i++) {
+    int32_t start = (g_fence_hint >= 1 && g_fence_hint < NV_FENCE_POOL_MAX)
+                        ? (g_fence_hint - 1) : 0;
+    for (int32_t n = 0; n < span; n++) {
+      int32_t i = 1 + ((start + n) % span);
       if (!g_fences[i].in_use) {
         g_fences[i].in_use = 1;
         g_fences[i].refs = 1;
@@ -539,6 +674,7 @@ static int32_t fence_alloc_locked(int is_hw, uint32_t slot, uint64_t target,
         g_fences[i].owns_slot = (uint8_t)(owns_slot ? 1 : 0);
         g_fences[i].sem_slot = slot;
         g_fences[i].sem_target = target;
+        g_fence_hint = 1 + (i % span);
         return i;
       }
     }
@@ -576,6 +712,7 @@ static void fence_put_locked(int32_t idx) {
     uint32_t slot = g_fences[idx].sem_slot;
     int owns = g_fences[idx].owns_slot;
     sync_zero(&g_fences[idx], sizeof(g_fences[idx]));
+    g_fence_hint = idx;
     if (owns && slot)
       nv_sync_free_sem_slot(slot);
   }
@@ -595,13 +732,18 @@ static int fence_signaled_locked(int32_t idx) {
 }
 
 static int32_t tl_node_alloc_locked(uint64_t point, int32_t fidx) {
+  int32_t span = NV_TL_POOL_MAX - 1;
   for (int pass = 0; pass < SYNC_ALLOC_PASSES; pass++) {
-    for (int32_t i = 1; i < NV_TL_POOL_MAX; i++) {
+    int32_t start = (g_tl_hint >= 1 && g_tl_hint < NV_TL_POOL_MAX)
+                        ? (g_tl_hint - 1) : 0;
+    for (int32_t n = 0; n < span; n++) {
+      int32_t i = 1 + ((start + n) % span);
       if (!g_tl_nodes[i].in_use) {
         g_tl_nodes[i].in_use = 1;
         g_tl_nodes[i].point = point;
         g_tl_nodes[i].fence_idx = fidx;
         g_tl_nodes[i].next_idx = 0;
+        g_tl_hint = 1 + (i % span);
         if (fidx > 0) fence_get_locked(fidx);
         return i;
       }
@@ -646,6 +788,7 @@ static void tl_gc_locked(struct nv_syncobj_entry *so) {
     if (n->fence_idx > 0)
       fence_put_locked(n->fence_idx);
     sync_zero(&g_tl_nodes[old], sizeof(g_tl_nodes[old]));
+    g_tl_hint = old;
   }
 }
 
@@ -785,6 +928,7 @@ int nv_sync_attach_fence(struct nv_syncobj_table *t, uint32_t handle,
     spinlock_release_irqrestore(&g_obj_lock, fl);
     return -ENOENT;
   }
+  uint32_t sidx = t->handles[handle - 1];
   if (point > 0)
     tl_gc_locked(so);
   int owns_slot = (sem_slot > 0 && sem_slot < NV_SYNC_SEM_SLOTS) ? 1 : 0;
@@ -798,7 +942,7 @@ int nv_sync_attach_fence(struct nv_syncobj_table *t, uint32_t handle,
   int rc = tl_insert_locked(so, point, fidx);
   fence_put_locked(fidx); /* ownership transferred to so/tl_node */
   spinlock_release_irqrestore(&g_obj_lock, fl);
-  waiters_wake_all();
+  waiters_wake_syncobj(sidx, 1);
   return rc;
 }
 
@@ -883,8 +1027,16 @@ int nv_sync_ioctl_create(struct nv_syncobj_table *t, uint32_t flags,
     return -ENOSPC;
   }
   uint32_t idx = 0;
-  for (uint32_t k = 1; k < NV_SYNCOBJ_POOL_MAX; k++) {
-    if (!g_syncobjs[k].in_use) { idx = k; break; }
+  uint32_t span = NV_SYNCOBJ_POOL_MAX - 1U;
+  uint32_t start = (g_syncobj_hint >= 1U && g_syncobj_hint < NV_SYNCOBJ_POOL_MAX)
+                       ? (g_syncobj_hint - 1U) : 0U;
+  for (uint32_t n = 0; n < span; n++) {
+    uint32_t k = 1U + ((start + n) % span);
+    if (!g_syncobjs[k].in_use) {
+      idx = k;
+      g_syncobj_hint = 1U + (k % span);
+      break;
+    }
   }
   if (!idx) {
     spinlock_release_irqrestore(&g_obj_lock, fl);
@@ -974,8 +1126,12 @@ int nv_sync_ioctl_signal(struct nv_syncobj_table *t, const uint32_t *handles,
       tl_gc_locked(so);
     }
   }
+  uint32_t single_sidx = (count == 1U) ? t->handles[handles[0] - 1] : 0U;
   spinlock_release_irqrestore(&g_obj_lock, fl);
-  waiters_wake_all();
+  if (single_sidx != 0U)
+    waiters_wake_syncobj(single_sidx, 0);
+  else if (count > 0U)
+    waiters_wake_all();
   return 0;
 }
 
@@ -1088,8 +1244,9 @@ int nv_sync_ioctl_transfer(struct nv_syncobj_table *t, uint32_t src_h,
       rc = tl_insert_locked(dst, dst_p, fidx);
     }
   }
+  uint32_t dst_sidx = t->handles[dst_h - 1];
   spinlock_release_irqrestore(&g_obj_lock, fl);
-  if (rc == 0) waiters_wake_all();
+  if (rc == 0) waiters_wake_syncobj(dst_sidx, 0);
   return rc;
 }
 
@@ -1111,10 +1268,18 @@ int nv_sync_ioctl_transfer(struct nv_syncobj_table *t, uint32_t src_h,
 static int check_wait_locked(struct nv_syncobj_table *t, const uint32_t *handles,
                              const uint64_t *points, uint32_t count,
                              uint32_t flags, int is_timeline,
-                             uint32_t *first_sig_out) {
+                             uint32_t *first_sig_out,
+                             struct sync_wait_hint *hint_out) {
   int wait_all = (flags & NV_DRM_SYNCOBJ_WAIT_ALL) != 0;
   int wait_avail = (flags & NV_DRM_SYNCOBJ_WAIT_AVAILABLE) != 0;
   int for_submit = (flags & NV_DRM_SYNCOBJ_WAIT_FOR_SUBMIT) != 0;
+
+  if (hint_out) {
+    hint_out->syncobj_idx = 0U;
+    hint_out->sem_slot = 0U;
+    hint_out->sem_target = 0ULL;
+    hint_out->wake_on_attach = 1U;
+  }
 
   uint32_t num_sig = 0;
   uint32_t first_idx = 0;
@@ -1125,6 +1290,8 @@ static int check_wait_locked(struct nv_syncobj_table *t, const uint32_t *handles
     if (!so) return -ENOENT;
     uint64_t pt = (is_timeline && points) ? points[i] : 0;
     int sat = 0;
+    int32_t pending_fidx = 0;
+    uint8_t pending_wake_attach = 1U;
 
     if (pt == 0) {
       if (so->sw_signaled) {
@@ -1137,6 +1304,8 @@ static int check_wait_locked(struct nv_syncobj_table *t, const uint32_t *handles
           sat = 1;
         } else if (wait_avail) {
           sat = 1;
+        } else {
+          pending_fidx = so->fence_idx;
         }
       } else {
         if (!for_submit && !is_timeline)
@@ -1152,12 +1321,28 @@ static int check_wait_locked(struct nv_syncobj_table *t, const uint32_t *handles
         while (cur > 0) {
           if (g_tl_nodes[cur].point >= pt) {
             if (wait_avail || g_tl_nodes[cur].fence_idx == 0 ||
-                fence_signaled_locked(g_tl_nodes[cur].fence_idx))
+                fence_signaled_locked(g_tl_nodes[cur].fence_idx)) {
               sat = 1;
+            } else {
+              pending_fidx = g_tl_nodes[cur].fence_idx;
+              /* Exact point already materialized with a HW fence: new attaches
+               * to higher points on this timeline cannot satisfy `pt`. */
+              if (g_tl_nodes[cur].point == pt)
+                pending_wake_attach = 0U;
+            }
             break;
           }
           cur = g_tl_nodes[cur].next_idx;
         }
+      }
+    }
+
+    if (!sat && hint_out && count == 1U) {
+      hint_out->syncobj_idx = t->handles[handles[0] - 1];
+      hint_out->wake_on_attach = pending_wake_attach;
+      if (pending_fidx > 0 && g_fences[pending_fidx].is_hw) {
+        hint_out->sem_slot = g_fences[pending_fidx].sem_slot;
+        hint_out->sem_target = g_fences[pending_fidx].sem_target;
       }
     }
 
@@ -1236,9 +1421,10 @@ int nv_sync_ioctl_wait(struct process *p, struct nv_syncobj_table *t,
 #ifndef NV_HOST_TEST
   int pid = p ? p->pid : 0;
 #endif
+  struct sync_wait_hint hint;
   uint64_t fl = spinlock_acquire_irqsave(&g_obj_lock);
   int chk = check_wait_locked(t, handles, points, count, flags, is_timeline,
-                              first_sig_out);
+                              first_sig_out, &hint);
   spinlock_release_irqrestore(&g_obj_lock, fl);
   if (chk != 0) {
 #ifndef NV_HOST_TEST
@@ -1249,13 +1435,14 @@ int nv_sync_ioctl_wait(struct process *p, struct nv_syncobj_table *t,
 
 #ifdef NV_HOST_TEST
   (void)p;
+  (void)hint;
   uint64_t now_ns = host_now_ns();
   if (timeout_nsec <= 0 || (uint64_t)timeout_nsec <= now_ns)
     return -ETIME;
   while (host_now_ns() < (uint64_t)timeout_nsec) {
     fl = spinlock_acquire_irqsave(&g_obj_lock);
     chk = check_wait_locked(t, handles, points, count, flags, is_timeline,
-                            first_sig_out);
+                            first_sig_out, 0);
     spinlock_release_irqrestore(&g_obj_lock, fl);
     if (chk != 0)
       return chk > 0 ? 0 : chk;
@@ -1276,21 +1463,32 @@ int nv_sync_ioctl_wait(struct process *p, struct nv_syncobj_table *t,
 
   uint64_t dl_us =
       ((uint64_t)timeout_nsec + (NV_SYNC_NS_PER_US - 1ULL)) / NV_SYNC_NS_PER_US;
-  if (!is_restart) {
-    /* Short kick-poll (up to 200 us) on initial entry to drain an immediate
-     * completion without incurring a scheduler park/wake round-trip. */
+  if (!is_restart && hint.sem_slot != 0U) {
+    /*
+     * Short lock-free kick-poll (up to 25 us) ONLY when waiting on an active
+     * GPU HW semaphore, reading g_sem_virt directly without touching g_obj_lock.
+     * Unsubmitted CPU-side waits (sem_slot == 0) park immediately so submitter
+     * threads are never starved of CPU or g_obj_lock.
+     */
     uint64_t spin_until = now_us + SYNC_WAIT_KICK_POLL_US;
     if (dl_us < spin_until) spin_until = dl_us;
     while (timer_get_us() < spin_until) {
-      fl = spinlock_acquire_irqsave(&g_obj_lock);
-      chk = check_wait_locked(t, handles, points, count, flags, is_timeline,
-                              first_sig_out);
-      spinlock_release_irqrestore(&g_obj_lock, fl);
-      if (chk != 0) {
-        wait_state_clear(pid);
-        return chk > 0 ? 0 : chk;
+      if (nv_sync_read_sem(hint.sem_slot) >= hint.sem_target) {
+        fl = spinlock_acquire_irqsave(&g_obj_lock);
+        chk = check_wait_locked(t, handles, points, count, flags, is_timeline,
+                                first_sig_out, &hint);
+        spinlock_release_irqrestore(&g_obj_lock, fl);
+        if (chk != 0) {
+          wait_state_clear(pid);
+          return chk > 0 ? 0 : chk;
+        }
+        break;
       }
       for (int k = 0; k < SYNC_POLL_PAUSE_ITERS; k++) __asm__ volatile("pause");
+      {
+        extern void vm_arch_tlb_poll(void);
+        vm_arch_tlb_poll();
+      }
     }
     now_us = timer_get_us();
   }
@@ -1326,22 +1524,42 @@ int nv_sync_ioctl_wait(struct process *p, struct nv_syncobj_table *t,
 
   /*
    * Park via HobbyOS's NV_DRM_PARKED restart convention:
-   *   1. Register pid BEFORE re-checking check_wait_locked() so a concurrent
-   *      MSI IRQ or SW signal cannot slip into the window and lose a wakeup.
-   *   2. Arm a bounded 2 ms fallback timer (SYNC_WAIT_PARK_WAKE_US) clamped to
-   *      the caller's deadline so a coalesced/missed MSI never deadlocks a wait.
-   *   3. Return NV_DRM_PARKED so the syscall layer rewinds user RIP and
-   *      re-invokes the wait ioctl when woken by MSI or the fallback timer.
+   *   1. Register targeted waiter metadata BEFORE re-checking check_wait_locked()
+   *      so a concurrent MSI IRQ, fence attach, or SW signal cannot slip into
+   *      the window and lose a wakeup.
+   *   2. If a concurrent attach materialized a new HW semaphore between the two
+   *      checks, refresh the waiter entry with the new (sem_slot, sem_target)
+   *      and verify it has not already signaled before parking.
+   *   3. Arm a bounded 2 ms fallback timer (SYNC_WAIT_PARK_WAKE_US) clamped to
+   *      the caller's deadline as a belt-and-suspenders safety net.
    */
-  waiter_add(pid);
+  waiter_add(pid, &hint);
+  struct sync_wait_hint hint2;
   fl = spinlock_acquire_irqsave(&g_obj_lock);
   chk = check_wait_locked(t, handles, points, count, flags, is_timeline,
-                          first_sig_out);
+                          first_sig_out, &hint2);
   spinlock_release_irqrestore(&g_obj_lock, fl);
   if (chk != 0) {
     waiter_del(pid);
     wait_state_clear(pid);
     return chk > 0 ? 0 : chk;
+  }
+  if (hint2.syncobj_idx != hint.syncobj_idx || hint2.sem_slot != hint.sem_slot ||
+      hint2.sem_target != hint.sem_target ||
+      hint2.wake_on_attach != hint.wake_on_attach) {
+    waiter_add(pid, &hint2);
+    if (hint2.sem_slot != 0U &&
+        nv_sync_read_sem(hint2.sem_slot) >= hint2.sem_target) {
+      fl = spinlock_acquire_irqsave(&g_obj_lock);
+      chk = check_wait_locked(t, handles, points, count, flags, is_timeline,
+                              first_sig_out, 0);
+      spinlock_release_irqrestore(&g_obj_lock, fl);
+      if (chk != 0) {
+        waiter_del(pid);
+        wait_state_clear(pid);
+        return chk > 0 ? 0 : chk;
+      }
+    }
   }
 
   if (p) {
@@ -1380,10 +1598,17 @@ static struct nv_sync_fd_priv *sync_fd_alloc_locked(int kind) {
       sync_zero(&g_sync_fds[i], sizeof(g_sync_fds[i]));
       g_sync_fds[i].in_use = 1;
       g_sync_fds[i].kind = kind;
+      __atomic_add_fetch(&g_sync_fd_live, 1U, __ATOMIC_RELAXED);
       return &g_sync_fds[i];
     }
   }
   return 0;
+}
+
+static void sync_fd_abort_locked(struct nv_sync_fd_priv *priv) {
+  priv->in_use = 0;
+  if (g_sync_fd_live > 0U)
+    __atomic_sub_fetch(&g_sync_fd_live, 1U, __ATOMIC_RELAXED);
 }
 
 int nv_sync_ioctl_handle_to_fd(struct process *p, struct nv_syncobj_table *t,
@@ -1415,7 +1640,7 @@ int nv_sync_ioctl_handle_to_fd(struct process *p, struct nv_syncobj_table *t,
         priv->fence_idx = so->fence_idx;
         fence_get_locked(priv->fence_idx);
       } else {
-        priv->in_use = 0;
+        sync_fd_abort_locked(priv);
         spinlock_release_irqrestore(&g_obj_lock, fl);
         return -EINVAL;
       }
@@ -1440,7 +1665,7 @@ int nv_sync_ioctl_handle_to_fd(struct process *p, struct nv_syncobj_table *t,
           cur = g_tl_nodes[cur].next_idx;
         }
         if (!found) {
-          priv->in_use = 0;
+          sync_fd_abort_locked(priv);
           spinlock_release_irqrestore(&g_obj_lock, fl);
           return -EINVAL;
         }
@@ -1514,8 +1739,9 @@ int nv_sync_ioctl_fd_to_handle(struct process *p, struct nv_syncobj_table *t,
         rc = tl_insert_locked(dst, point, priv->fence_idx);
       }
     }
+    uint32_t dst_sidx = t->handles[*handle_out - 1];
     spinlock_release_irqrestore(&g_obj_lock, fl);
-    waiters_wake_all();
+    waiters_wake_syncobj(dst_sidx, 0);
     return rc;
   }
 
@@ -1549,6 +1775,8 @@ void nv_sync_fd_release(int kind, void *p_priv) {
   else if (priv->kind == NV_SYNC_FD_KIND_SYNCFILE && priv->fence_idx > 0)
     fence_put_locked(priv->fence_idx);
   sync_zero(priv, sizeof(*priv));
+  if (g_sync_fd_live > 0U)
+    __atomic_sub_fetch(&g_sync_fd_live, 1U, __ATOMIC_RELAXED);
   spinlock_release_irqrestore(&g_obj_lock, fl);
 }
 
