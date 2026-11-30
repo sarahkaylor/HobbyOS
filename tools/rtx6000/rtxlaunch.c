@@ -8,6 +8,8 @@
  *   /RTXCP     -> staging NFS export path (fallback: RTX_EXPORT_CP)
  *   /RTXGAME   -> Cyberpunk 2077 NFS export path (fallback: RTX_EXPORT_GAME)
  *   /RTXRW     -> RimWorld NFS export path (fallback: RTX_EXPORT_RW)
+ *   /RTXVKD3D  -> VKD3D_CONFIG override ("none"/"-" clears; fallback: RTX_VKD3D_CONFIG)
+ *   /RTXWINEDBG -> WINEDEBUG override (fallback: RTX_WINEDEBUG)
  *
  * Modes (selected via argv[1] or /RTXMODE):
  *   probe      - run Gate M4 probes:
@@ -45,11 +47,11 @@
 #endif
 
 #ifndef RTX_WINEDEBUG
-#define RTX_WINEDEBUG "fixme-all,+fps"
+#define RTX_WINEDEBUG "-all"
 #endif
 
 #ifndef RTX_VKD3D_CONFIG
-#define RTX_VKD3D_CONFIG "no_staggered_submit"
+#define RTX_VKD3D_CONFIG ""
 #endif
 
 #ifndef RTX_WINE_CPUS
@@ -195,7 +197,7 @@ static void check_dev_nodes(void) {
   log_line("DEV", file_exists("/dev/dri/card0") ? "/dev/dri/card0 present"
                                                 : "/dev/dri/card0 absent");
   log_line("DEV", file_exists("/dev/ntsync") ? "/dev/ntsync present"
-                                             : "/dev/ntsync absent");
+                                             : "/dev/ntsync (linux-compat)");
   log_line("DEV", file_exists("/lib64/ld-linux-x86-64.so.2")
                       ? "/lib64/ld-linux-x86-64.so.2 present"
                       : "/lib64/ld-linux-x86-64.so.2 MISSING");
@@ -434,7 +436,23 @@ static int run_cp2077(void) {
   /* Compact environment strictly under HO_ENV_LEN (512 B) / 24 entries; Wine
    * derives WINESERVER & WINEDLLPATH from WINELOADER's bin dir, and Mesa
    * writes its shader cache to $HOME/.cache (/EXT/.cache). */
-  const char *vkd3d_cfg = RTX_VKD3D_CONFIG;
+  char wdbg_val[48], e_wdbg[64];
+  if (read_first_line("/RTXWINEDBG", wdbg_val, sizeof(wdbg_val)) != 0)
+    snprintf(wdbg_val, sizeof(wdbg_val), "%s", RTX_WINEDEBUG);
+  snprintf(e_wdbg, sizeof(e_wdbg), "WINEDEBUG=%s", wdbg_val);
+
+  char vkd3d_val[64], e_vkd3d[80];
+  if (read_first_line("/RTXVKD3D", vkd3d_val, sizeof(vkd3d_val)) == 0) {
+    if (strcmp(vkd3d_val, "none") == 0 || strcmp(vkd3d_val, "-") == 0)
+      vkd3d_val[0] = '\0';
+  } else {
+    snprintf(vkd3d_val, sizeof(vkd3d_val), "%s", RTX_VKD3D_CONFIG);
+  }
+  if (vkd3d_val[0] != '\0')
+    snprintf(e_vkd3d, sizeof(e_vkd3d), "VKD3D_CONFIG=%s", vkd3d_val);
+  else
+    e_vkd3d[0] = '\0';
+
   char *cp_env[] = {
     "DISPLAY=:0",
     e_loader,
@@ -443,14 +461,14 @@ static int run_cp2077(void) {
     "VK_ICD_FILENAMES=/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json",
     "MESA_VK_WSI_PRESENT_MODE=immediate",
     "WINEDLLOVERRIDES=d3d12,d3d12core,dxgi,d3d11=n;mscoree,mshtml=;winemenubuilder=d",
-    "WINEDEBUG=" RTX_WINEDEBUG,
+    e_wdbg,
     "VKD3D_SHADER_CACHE_PATH=C:\\vc",
     "DXVK_LOG_PATH=none",
     "SteamAppId=1091500",
     "HOME=/EXT",
     "USER=root",
     wine_path,
-    (vkd3d_cfg[0] != '\0') ? (char *)("VKD3D_CONFIG=" RTX_VKD3D_CONFIG) : NULL,
+    (e_vkd3d[0] != '\0') ? e_vkd3d : NULL,
     NULL
   };
   char *av[] = {
