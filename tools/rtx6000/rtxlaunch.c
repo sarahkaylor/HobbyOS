@@ -505,6 +505,7 @@ static int should_auto_poweroff(void) {
 static void maybe_auto_poweroff(void) {
   if (!should_auto_poweroff())
     return;
+  unlink(HBRDP_LOCK_PATH);
   log_line("AUTOOFF", "calling SYS_POWEROFF(0) (nv_gsp_unload + ACPI shutdown)");
   long r = rtx_sys_poweroff(RTX_POWEROFF_ACPI);
   char msg[64];
@@ -519,8 +520,18 @@ static void start_hbrdpd_if_enabled(void) {
     return;
   }
   if (file_exists(HBRDP_LOCK_PATH)) {
-    log_line("HBRDP", "already active; reusing existing hbrdpd");
-    return;
+    char pid_s[32];
+    int old_pid = 0;
+    if (read_first_line(HBRDP_LOCK_PATH, pid_s, sizeof(pid_s)) == 0) {
+      for (int i = 0; pid_s[i] >= '0' && pid_s[i] <= '9'; i++)
+        old_pid = old_pid * 10 + (pid_s[i] - '0');
+    }
+    if (old_pid > 0 && old_pid != getpid() && kill(old_pid, 0) == 0) {
+      log_line("HBRDP", "already active; reusing existing hbrdpd");
+      return;
+    }
+    log_line("HBRDP", "removing stale /tmp/hbrdpd.active");
+    unlink(HBRDP_LOCK_PATH);
   }
   const char *bin = pick_first("/EXT/hbrdp/hbrdpd", "/CP/EXT/hbrdp/hbrdpd");
   if (!bin)
@@ -547,8 +558,15 @@ static void start_hbrdpd_if_enabled(void) {
   g_hbrdp_pid = spawn_ex(bin, hbrdp_av, hbrdp_env, fdmap, 3);
   if (g_hbrdp_pid > 0) {
     int fd = open(HBRDP_LOCK_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd >= 0)
+    if (fd >= 0) {
+      char pid_s[32];
+      int n = snprintf(pid_s, sizeof(pid_s), "%d\n", g_hbrdp_pid);
+      if (n > 0) {
+        ssize_t nw = write(fd, pid_s, (size_t)n);
+        (void)nw;
+      }
       close(fd);
+    }
   }
   char msg[128];
   snprintf(msg, sizeof(msg), "started %s pid=%d (www=%s)", bin, g_hbrdp_pid, www);
@@ -584,6 +602,7 @@ int main(int argc, char **argv) {
     return r == 0 ? 0 : 1;
   }
   if (strcmp(mode, "poweroff") == 0) {
+    unlink(HBRDP_LOCK_PATH);
     log_line("POWEROFF", "calling SYS_POWEROFF(0) (nv_gsp_unload + ACPI shutdown)");
     long r = rtx_sys_poweroff(RTX_POWEROFF_ACPI);
     char msg[64];
@@ -673,6 +692,7 @@ int main(int argc, char **argv) {
       int st = 0;
       waitpid(g_hbrdp_pid, &st, 0);
       g_hbrdp_pid = -1;
+      unlink(HBRDP_LOCK_PATH);
       rc = st;
     } else {
       log_line("HBRDP", "hbrdp mode requested but hbrdpd binary missing");
