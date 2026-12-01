@@ -2830,34 +2830,38 @@ void sched_enqueue_ready(struct process *p) {
       target = lc;
   }
 
-  /* 2. Spread fresh tasks (last_cpu < 0) or queued overflow to an idle
-   *    allowed CPU with an empty runqueue. */
-  uint32_t self = get_cpuid();
+  /* 2 & 3. Spread fresh tasks (last_cpu < 0) or queued overflow across online
+   * allowed CPUs only, rotating by (self + 1 + pid) % n_allow so offline
+   * trailing CPUs (e.g. 8..15 when SMP=8, MAX_CPUS=16) never alias onto CPU 0. */
   if (target < 0) {
-    for (uint32_t k = 0; k < MAX_CPUS; k++) {
-      uint32_t c = (self + 1 + k) % MAX_CPUS;
-      if (!(allowed & (1ULL << c))) continue;
-      if (__atomic_load_n(&cpu_current_pids[c], __ATOMIC_RELAXED) < 0 &&
-          __atomic_load_n(&rq[c].nr_running, __ATOMIC_RELAXED) == 0) {
-        target = (int)c;
-        break;
-      }
+    uint8_t allow_list[MAX_CPUS];
+    uint32_t n_allow = 0;
+    for (uint32_t c = 0; c < MAX_CPUS; c++) {
+      if (allowed & (1ULL << c))
+        allow_list[n_allow++] = (uint8_t)c;
     }
-  }
-
-  /* 3. All allowed CPUs busy: rotate start by (self + 1 + pid) so newly
-   *    forked tasks spread across distinct CPUs even when nr_running == 0. */
-  if (target < 0) {
-    uint32_t best_nr = ~0u;
-    uint32_t start = self + 1u + (uint32_t)p->pid;
-    for (uint32_t k = 0; k < MAX_CPUS; k++) {
-      uint32_t c = (start + k) % MAX_CPUS;
-      if (!(allowed & (1ULL << c))) continue;
-      uint32_t nr = __atomic_load_n(&rq[c].nr_running, __ATOMIC_RELAXED);
-      if (nr < best_nr) {
-        best_nr = nr;
-        target = (int)c;
-        if (nr == 0) break;
+    if (n_allow > 0) {
+      uint32_t self = get_cpuid();
+      uint32_t rot = (self + 1u + (uint32_t)p->pid) % n_allow;
+      for (uint32_t k = 0; k < n_allow; k++) {
+        uint32_t c = allow_list[(rot + k) % n_allow];
+        if (__atomic_load_n(&cpu_current_pids[c], __ATOMIC_RELAXED) < 0 &&
+            __atomic_load_n(&rq[c].nr_running, __ATOMIC_RELAXED) == 0) {
+          target = (int)c;
+          break;
+        }
+      }
+      if (target < 0) {
+        uint32_t best_nr = ~0u;
+        for (uint32_t k = 0; k < n_allow; k++) {
+          uint32_t c = allow_list[(rot + k) % n_allow];
+          uint32_t nr = __atomic_load_n(&rq[c].nr_running, __ATOMIC_RELAXED);
+          if (nr < best_nr) {
+            best_nr = nr;
+            target = (int)c;
+            if (nr == 0) break;
+          }
+        }
       }
     }
   }
