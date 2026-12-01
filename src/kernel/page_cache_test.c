@@ -153,8 +153,8 @@ static void test_pcache_read_mmap_reuse_fat16(void) {
   tests_run++;
   uart_puts("  Running test_pcache_read_mmap_reuse_fat16...\n");
 
-  const char *fname = "/PCTST1.DAT";
-  (void)fat16_unlink(fname);
+  const char *fname = (fat16_part_offset() > 0) ? "/boot/PCTST1.DAT" : "/PCTST1.DAT";
+  (void)vfs_unlink(fname);
   blk_cache_flush_all();
   file_obj_invalidate_all();
 
@@ -226,7 +226,7 @@ static void test_pcache_read_mmap_reuse_fat16(void) {
   vm_as_teardown(p2.as);
   file_obj_invalidate_all();
   blk_cache_flush_all();
-  (void)fat16_unlink(fname);
+  (void)vfs_unlink(fname);
   (void)free_baseline;
 }
 
@@ -371,6 +371,10 @@ static void test_pcache_eviction_and_reclaim(void) {
   ASSERT(mock_fs_alloc() == 0);
   uint32_t mid = pcache_mount_id(&g_mock_mnt);
   (void)pcache_invalidate_mount(mid, 1);
+  if (ext2v_root_mount())
+    (void)pcache_invalidate_mount(pcache_mount_id(ext2v_root_mount()), 0);
+  (void)pcache_invalidate_mount(PCACHE_DOM_FAT16, 0);
+  (void)pcache_evict_pages((uint64_t)-1);
   int free0 = frame_free_count();
 
   uint64_t fkey = ++g_mock_key_seq;
@@ -443,6 +447,10 @@ static void test_pcache_concurrent_coalesce_and_blk(void) {
   ASSERT(mock_fs_alloc() == 0);
   uint32_t mid = pcache_mount_id(&g_mock_mnt);
   (void)pcache_invalidate_mount(mid, 1);
+  if (ext2v_root_mount())
+    (void)pcache_invalidate_mount(pcache_mount_id(ext2v_root_mount()), 0);
+  (void)pcache_invalidate_mount(PCACHE_DOM_FAT16, 0);
+  (void)pcache_evict_pages((uint64_t)-1);
   int free0 = frame_free_count();
 
   g_mock_fs->disk[0][0] = 0x5A;
