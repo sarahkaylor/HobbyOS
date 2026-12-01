@@ -2819,13 +2819,16 @@ void sched_enqueue_ready(struct process *p) {
 
   int target = -1;
   int lc = p->last_cpu;
-  if (lc >= 0 && lc < MAX_CPUS && (allowed & (1ULL << (uint32_t)lc))) {
-    int lc_idle = (__atomic_load_n(&cpu_current_pids[lc], __ATOMIC_RELAXED) < 0);
-    uint32_t lc_nr = __atomic_load_n(&rq[lc].nr_running, __ATOMIC_RELAXED);
-    if (lc_idle || lc_nr <= 1)
-      target = lc;
+  int lc_valid = (lc >= 0 && lc < MAX_CPUS && (allowed & (1ULL << (uint32_t)lc)));
+
+  /* 1. Cache-hot last_cpu only when it is currently idle with an empty runqueue. */
+  if (lc_valid &&
+      __atomic_load_n(&cpu_current_pids[lc], __ATOMIC_RELAXED) < 0 &&
+      __atomic_load_n(&rq[lc].nr_running, __ATOMIC_RELAXED) == 0) {
+    target = lc;
   }
 
+  /* 2. Otherwise spread to any idle allowed CPU with an empty runqueue. */
   if (target < 0) {
     uint32_t self = get_cpuid();
     for (uint32_t k = 0; k < MAX_CPUS; k++) {
@@ -2837,6 +2840,13 @@ void sched_enqueue_ready(struct process *p) {
         break;
       }
     }
+  }
+
+  /* 3. All allowed CPUs busy: stick to last_cpu if lightly loaded (<= 1),
+   *    else pick the least-loaded allowed CPU. */
+  if (target < 0 && lc_valid &&
+      __atomic_load_n(&rq[lc].nr_running, __ATOMIC_RELAXED) <= 1) {
+    target = lc;
   }
 
   if (target < 0) {
@@ -2982,6 +2992,17 @@ static int sched_can_pick_on_cpu(int idx, uint32_t cpu) {
   return 1;
 }
 
+/* Caller MUST hold rq[qcpu].lock. Claim CPU ownership BEFORE clearing rq_cpu
+ * so no concurrent sched_finish_outgoing() sees READY + rq_cpu == -1 unclaimed. */
+static int sched_claim_picked_locked(uint32_t cpu, int qcpu, int idx) {
+  struct process *p = &proc_table[idx];
+  set_current_process_pid(cpu, idx);
+  rq_remove_locked(qcpu, p);
+  __atomic_store_n(&p->state, PROC_STATE_RUNNING, __ATOMIC_RELEASE);
+  p->last_cpu = (int8_t)cpu;
+  return idx;
+}
+
 int sched_pick_next(uint32_t cpu, int hrt_boost) {
   if (cpu >= MAX_CPUS)
     return -1;
@@ -3003,10 +3024,7 @@ int sched_pick_next(uint32_t cpu, int hrt_boost) {
       if (bcpu >= 0 && bcpu < MAX_CPUS) {
         uint64_t bf = spinlock_acquire_irqsave(&rq[bcpu].lock);
         if (bp->rq_cpu == bcpu && sched_can_pick_on_cpu(hrt_boost, cpu)) {
-          rq_remove_locked(bcpu, bp);
-          set_current_process_pid(cpu, hrt_boost);
-          __atomic_store_n(&bp->state, PROC_STATE_RUNNING, __ATOMIC_RELEASE);
-          bp->last_cpu = (int8_t)cpu;
+          sched_claim_picked_locked(cpu, bcpu, hrt_boost);
           spinlock_release_irqrestore(&rq[bcpu].lock, bf);
           return hrt_boost;
         }
@@ -3032,10 +3050,7 @@ int sched_pick_next(uint32_t cpu, int hrt_boost) {
       }
       if (h >= 0 && (uint32_t)(epoch - proc_table[h].enqueued_epoch) >= SCHED_AGING_THRESHOLD) {
         if (sched_can_pick_on_cpu(h, cpu)) {
-          rq_remove_locked((int)cpu, &proc_table[h]);
-          set_current_process_pid(cpu, h);
-          __atomic_store_n(&proc_table[h].state, PROC_STATE_RUNNING, __ATOMIC_RELEASE);
-          proc_table[h].last_cpu = (int8_t)cpu;
+          sched_claim_picked_locked(cpu, (int)cpu, h);
           spinlock_release_irqrestore(&rq[cpu].lock, rqf);
           return h;
         }
@@ -3055,10 +3070,7 @@ int sched_pick_next(uint32_t cpu, int hrt_boost) {
           continue;
         }
         if (sched_can_pick_on_cpu(idx, cpu)) {
-          rq_remove_locked((int)cpu, &proc_table[idx]);
-          set_current_process_pid(cpu, idx);
-          __atomic_store_n(&proc_table[idx].state, PROC_STATE_RUNNING, __ATOMIC_RELEASE);
-          proc_table[idx].last_cpu = (int8_t)cpu;
+          sched_claim_picked_locked(cpu, (int)cpu, idx);
           spinlock_release_irqrestore(&rq[cpu].lock, rqf);
           return idx;
         }
@@ -3102,10 +3114,7 @@ int sched_pick_next(uint32_t cpu, int hrt_boost) {
           continue;
         }
         if (sched_can_pick_on_cpu(idx, cpu)) {
-          rq_remove_locked(best_v, &proc_table[idx]);
-          set_current_process_pid(cpu, idx);
-          __atomic_store_n(&proc_table[idx].state, PROC_STATE_RUNNING, __ATOMIC_RELEASE);
-          proc_table[idx].last_cpu = (int8_t)cpu;
+          sched_claim_picked_locked(cpu, best_v, idx);
           spinlock_release_irqrestore(&rq[best_v].lock, vf);
           return idx;
         }
@@ -3367,11 +3376,21 @@ static void sched_resume_task(uint32_t cpu, int next, int ru_prev, int ru_vol) {
   resume_returned_halt(proc_table[next].pid, &local_tf);
 }
 
+static inline int8_t sched_wait_rq_settled(struct process *p) {
+  int8_t rc = __atomic_load_n(&p->rq_cpu, __ATOMIC_SEQ_CST);
+  while (rc == -2) {
+    cpu_relax();
+    rc = __atomic_load_n(&p->rq_cpu, __ATOMIC_SEQ_CST);
+  }
+  return rc;
+}
+
 /* Finalize an outgoing task on `cpu` after save_context():
  * transition RUNNING -> READY (when `was_running`), enqueue while
  * cpu_current_pids[cpu] still pins the slot so no concurrent waker/picker
- * can double-run it, then drop `cpu`'s claim, kick any idle remote CPU
- * holding the READY task, and return any sleep deadline for parked slots. */
+ * can double-run it, then drop `cpu`'s claim, repair/enqueue if a late
+ * direct state=READY transition occurred, kick any idle remote CPU holding
+ * the READY task, and return any sleep deadline for parked slots. */
 uint64_t sched_finish_outgoing(struct process *cur, uint32_t cpu, int was_running) {
   int cur_st;
   if (was_running) {
@@ -3387,29 +3406,43 @@ uint64_t sched_finish_outgoing(struct process *cur, uint32_t cpu, int was_runnin
   }
 
   uint64_t park_d = 0;
-  if (cur_st == PROC_STATE_READY) {
-    int8_t rc = __atomic_load_n(&cur->rq_cpu, __ATOMIC_SEQ_CST);
-    while (rc == -2) {
-      cpu_relax();
-      rc = __atomic_load_n(&cur->rq_cpu, __ATOMIC_SEQ_CST);
+  for (;;) {
+    if (cur_st == PROC_STATE_READY) {
+      int8_t rc = sched_wait_rq_settled(cur);
+      if (rc < 0) {
+        uint64_t om = sched_online_mask();
+        uint64_t allowed = __atomic_load_n(&cur->cpu_affinity, __ATOMIC_RELAXED) & om;
+        if (!allowed) allowed = om;
+        if (allowed & (1ULL << cpu))
+          sched_enqueue_on_cpu(cur, (int)cpu);
+        else
+          sched_enqueue_ready(cur);
+      }
+      break;
     }
-    if (rc < 0) {
-      uint64_t om = sched_online_mask();
-      uint64_t allowed = __atomic_load_n(&cur->cpu_affinity, __ATOMIC_RELAXED) & om;
-      if (!allowed) allowed = om;
-      if (allowed & (1ULL << cpu))
-        sched_enqueue_on_cpu(cur, (int)cpu);
-      else
-        sched_enqueue_ready(cur);
+    if (cur_st == PROC_STATE_BLOCKED || cur_st == PROC_STATE_FUTEX) {
+      park_d = proc_deadline_us(cur);
     }
-  } else if (cur_st == PROC_STATE_BLOCKED || cur_st == PROC_STATE_FUTEX) {
-    park_d = proc_deadline_us(cur);
+    int st2 = __atomic_load_n(&cur->state, __ATOMIC_SEQ_CST);
+    if (st2 == cur_st)
+      break;
+    cur_st = st2;
   }
 
   set_current_process_pid(cpu, -1);
 
   if (__atomic_load_n(&cur->state, __ATOMIC_SEQ_CST) == PROC_STATE_READY) {
-    int8_t rc2 = __atomic_load_n(&cur->rq_cpu, __ATOMIC_ACQUIRE);
+    int8_t rc2 = sched_wait_rq_settled(cur);
+    if (rc2 == -1) {
+      uint64_t pf = spinlock_acquire_irqsave(&proc_lock);
+      if (__atomic_load_n(&cur->state, __ATOMIC_SEQ_CST) == PROC_STATE_READY &&
+          __atomic_load_n(&cur->rq_cpu, __ATOMIC_SEQ_CST) == -1 &&
+          !process_still_running(cur->pid)) {
+        sched_enqueue_ready(cur);
+      }
+      spinlock_release_irqrestore(&proc_lock, pf);
+      rc2 = sched_wait_rq_settled(cur);
+    }
     if (rc2 >= 0 && rc2 != (int8_t)cpu && rc2 < MAX_CPUS &&
         __atomic_load_n(&cpu_current_pids[rc2], __ATOMIC_SEQ_CST) < 0) {
       sched_kick_cpu((uint32_t)rc2);
@@ -4008,7 +4041,7 @@ int process_others_alive(int self) {
       continue;
     int st = __atomic_load_n(&proc_table[i].state, __ATOMIC_RELAXED);
     if (st != PROC_STATE_FREE && st != PROC_STATE_EXITED &&
-        st != PROC_STATE_THREAD_DONE)
+        st != PROC_STATE_ALLOCATED && st != PROC_STATE_THREAD_DONE)
       return 1;
   }
   int n = 0;
@@ -4018,7 +4051,7 @@ int process_others_alive(int self) {
       continue;
     int st = proc_table[i].state;
     if (st != PROC_STATE_FREE && st != PROC_STATE_EXITED &&
-        st != PROC_STATE_THREAD_DONE) {
+        st != PROC_STATE_ALLOCATED && st != PROC_STATE_THREAD_DONE) {
       n++;
       break;
     }
@@ -7162,6 +7195,10 @@ void start_scheduler(void) {
           }
         }
 #endif
+        /* Clear any stale kick_pending before entering safe_wfi() so future
+         * sched_kick_cpu() calls cannot be dropped while this CPU sleeps. */
+        if (fc < MAX_CPUS)
+          __atomic_store_n(&sched_tpc[fc].kick_pending, 0, __ATOMIC_SEQ_CST);
         safe_wfi();
         /* x64 safe_wfi() returns with IF=1; re-disable immediately so the next
          * loop iteration never enters sched_pick_next/sched_resume_task with IF=1. */
@@ -8170,6 +8207,11 @@ void start_scheduler(void) {
     /* GB-057: any idle entry must not still hold a claim -- see
        idle_claim_check() for why this is called at every park site. */
     idle_claim_check();
+    {
+      uint32_t kc = get_cpuid();
+      if (kc < MAX_CPUS)
+        __atomic_store_n(&sched_tpc[kc].kick_pending, 0, __ATOMIC_SEQ_CST);
+    }
     // Track idle time: record entry, WFI, accumulate on wake
     uint64_t idle_start = timer_get_ms();
     safe_wfi();

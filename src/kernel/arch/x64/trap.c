@@ -5547,6 +5547,10 @@ static void general_interrupt_inner(struct trap_frame *tf) {
     // Reschedule/yield IPI. Release the LAPIC first: this vector is
     // LAPIC-delivered and would wedge at this priority without an EOI.
     lapic_send_eoi();
+    /* IPI has been delivered; clear kick_pending even if a non-preemptible
+     * guard below skips schedule() so future kicks are not stranded. */
+    if (cpu < MAX_CPUS)
+      __atomic_store_n(&sched_tpc[cpu].kick_pending, 0, __ATOMIC_SEQ_CST);
     /* Never preempt a USER process while it is inside its syscall
        (kernel mode, CS&3==0).  Its live kernel-mode continuation — the
        syscall handler's frames on THIS CPU's kernel stack — cannot be
@@ -5564,7 +5568,8 @@ static void general_interrupt_inner(struct trap_frame *tf) {
     }
     if (ipicur && ipicur->is_kernel_process) {
       extern int blk_token_is_held_by(int pid);
-      if (blk_token_is_held_by(ipicur->pid)) {
+      extern int lock_audit_held_depth(void);
+      if (blk_token_is_held_by(ipicur->pid) || lock_audit_held_depth() > 0) {
         return;
       }
     }

@@ -1622,6 +1622,33 @@ static void test_sched_outgoing_claim_held_until_enqueued(void) {
   qcpu = (uint32_t)p->rq_cpu;
   EXPECT_EQ(sched_pick_next(qcpu, -1), pid);
   set_current_process_pid(qcpu, -1);
+
+  /* Case C (Bug B): sched_enqueue_ready() must spread to an idle allowed CPU
+   * instead of piling onto a busy last_cpu, and prefer last_cpu when idle. */
+  if ((sched_online_mask() & ~1ULL) != 0) {
+    int busy_pid = process_create();
+    EXPECT_EQ((busy_pid > 0), 1);
+    set_current_process_pid(0, busy_pid);
+    p->last_cpu = 0;
+    p->state = PROC_STATE_READY;
+    p->rq_cpu = -1;
+    sched_enqueue_ready(p);
+    EXPECT_EQ((p->rq_cpu > 0), 1);
+    EXPECT_EQ((p->rq_cpu < MAX_CPUS), 1);
+    qcpu = (uint32_t)p->rq_cpu;
+    EXPECT_EQ(sched_pick_next(qcpu, -1), pid);
+    set_current_process_pid(qcpu, -1);
+    set_current_process_pid(0, -1);
+    process_free(busy_pid);
+  }
+  /* When last_cpu is idle with an empty runqueue, keep cache affinity. */
+  p->last_cpu = 0;
+  p->state = PROC_STATE_READY;
+  p->rq_cpu = -1;
+  sched_enqueue_ready(p);
+  EXPECT_EQ((int)p->rq_cpu, 0);
+  EXPECT_EQ(sched_pick_next(0, -1), pid);
+  set_current_process_pid(0, -1);
   process_free(pid);
 
 #ifdef __x86_64__
