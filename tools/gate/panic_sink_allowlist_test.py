@@ -43,7 +43,7 @@ ALLOW = {
 
     # ---- RETURNING paths: these are the GB-097 residue, not an endorsement ----
     "src/kernel/main.c": (9, "hex/decimal helpers -- RETURN (GB-097 residue; 11->9 in f89a8177)"),
-    "src/kernel/process.c": (39, "resume-RETURNED / spawn diagnostics -- RETURN (GB-097 residue)"),
+    "src/kernel/process.c": (33, "resume-RETURNED / spawn diagnostics -- RETURN (GB-097 residue; 39->33 via sched_resume_task deduplication)"),
 }
 
 # (x64 mmu.c's 7 FREERACE references went in H8-root: the row is a kline
