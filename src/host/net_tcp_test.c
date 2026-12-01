@@ -19,9 +19,50 @@
 
 #define FRAME_H
 #define FRAME_SIZE 4096u
+struct host_frame_blk {
+  uint64_t base;
+  uint32_t nframes;
+  uint32_t rem;
+};
+#define HOST_BLK_MAX 2048
+static struct host_frame_blk host_blks[HOST_BLK_MAX];
+static uint32_t host_frames_live = 0;
+
 static uint64_t frame_alloc_contig(int nframes) {
+  if (nframes <= 0) return 0;
   void *p = calloc((size_t)nframes, FRAME_SIZE);
-  return (uint64_t)(uintptr_t)p;
+  if (!p) return 0;
+  uint64_t addr = (uint64_t)(uintptr_t)p;
+  for (int i = 0; i < HOST_BLK_MAX; i++) {
+    if (host_blks[i].rem == 0) {
+      host_blks[i].base = addr;
+      host_blks[i].nframes = (uint32_t)nframes;
+      host_blks[i].rem = (uint32_t)nframes;
+      host_frames_live += (uint32_t)nframes;
+      return addr;
+    }
+  }
+  free(p);
+  return 0;
+}
+
+static void frame_free(uint64_t phys) {
+  for (int i = 0; i < HOST_BLK_MAX; i++) {
+    if (host_blks[i].rem > 0) {
+      uint64_t lo = host_blks[i].base;
+      uint64_t hi = lo + (uint64_t)host_blks[i].nframes * FRAME_SIZE;
+      if (phys >= lo && phys < hi) {
+        host_blks[i].rem--;
+        host_frames_live--;
+        if (host_blks[i].rem == 0) {
+          free((void *)(uintptr_t)host_blks[i].base);
+          host_blks[i].base = 0;
+          host_blks[i].nframes = 0;
+        }
+        return;
+      }
+    }
+  }
 }
 
 #define KMEM_H
@@ -31,11 +72,11 @@ static inline void *phys_to_virt(uint64_t phys) {
 
 #define KLINE_H
 struct kline { char buf[256]; int len; };
-static inline void kl_init(struct kline *k) { k->len = 0; k->buf[0] = 0; }
-static inline void kl_s(struct kline *k, const char *s) { (void)k; (void)s; }
-static inline void kl_i(struct kline *k, long v) { (void)k; (void)v; }
-static inline void kl_c(struct kline *k, char c) { (void)k; (void)c; }
-static inline void kl_emit(struct kline *k) { (void)k; }
+__attribute__((unused)) static inline void kl_init(struct kline *k) { k->len = 0; k->buf[0] = 0; }
+__attribute__((unused)) static inline void kl_s(struct kline *k, const char *s) { (void)k; (void)s; }
+__attribute__((unused)) static inline void kl_i(struct kline *k, long v) { (void)k; (void)v; }
+__attribute__((unused)) static inline void kl_c(struct kline *k, char c) { (void)k; (void)c; }
+__attribute__((unused)) static inline void kl_emit(struct kline *k) { (void)k; }
 
 #define LOCK_H
 typedef struct { volatile int locked; } spinlock_t;
@@ -71,6 +112,7 @@ static inline void proc_set_deadline_us(struct process *p, uint64_t dl) { (void)
 #define NET_RDMA_H
 #define RDMA_OP_WRITE_REQ 3
 struct rdma_packet { uint32_t op; uint8_t pad[60]; };
+__attribute__((unused)) static int g_rdma_active = 0;
 static inline void net_rdma_fast_write(const struct rdma_packet *p) { (void)p; }
 
 #define ARCH_CPU_H
@@ -395,10 +437,10 @@ static void test_burst_tx_and_loss_recovery(void) {
   int sent = net_socket_send(sp, tx_buf_src, BURST_SIZE);
   CHECK(sent == BURST_SIZE, "net_socket_send sent full 512 KiB");
 
-  /* Drain any final ACKs / RTO */
-  for (int t = 0; t < 20 && sp->tx_una != sp->tx_write_seq; t++) {
+  /* Drain any final ACKs (10ms RTT ticks so spurious RTOs don't fire every ACK) */
+  for (int t = 0; t < 128 && sp->tx_una != sp->tx_write_seq; t++) {
     sim_wfi_ack_pump();
-    host_now_ms += 150;
+    host_now_ms += 10;
     net_socket_tick(sp);
   }
   sim_wfi_ack_pump();
@@ -418,10 +460,520 @@ static void test_burst_tx_and_loss_recovery(void) {
   CHECK(net_sockets_in_use() == 0, "all PCBs freed after burst test");
 }
 
+static void test_dynamic_socket_scaling_and_zero_leak(void) {
+  printf("-- test_dynamic_socket_scaling_and_zero_leak\n");
+  cap_reset();
+  CHECK(host_frames_live == 0, "0 frame allocations before first socket");
+  CHECK(net_sockets_in_use() == 0, "0 sockets in use initially");
+
+  /* Scale to MAX_SOCKETS (64 on arm64, 256 on x86_64) simultaneously */
+  struct socket_pcb *pcbs[MAX_SOCKETS];
+  for (int i = 0; i < MAX_SOCKETS; i++) {
+    int proto = (i & 1) ? IP_PROTO_UDP : IP_PROTO_TCP;
+    pcbs[i] = net_socket_create(proto);
+    if (!pcbs[i]) {
+      CHECK(0, "allocated MAX_SOCKETS pcbs");
+      break;
+    }
+    if (proto == IP_PROTO_UDP) {
+      CHECK(pcbs[i]->tx_buf == NULL && pcbs[i]->tx_buf_size == 0, "UDP skips tx_buf");
+    }
+    CHECK(pcbs[i]->rx_buf != NULL && pcbs[i]->rx_buf_size == NET_DEFAULT_RX_BUF,
+          "default 64 KiB rx_buf");
+  }
+  CHECK(net_sockets_in_use() == MAX_SOCKETS, "all MAX_SOCKETS active");
+  CHECK(net_socket_create(IP_PROTO_TCP) == NULL, "MAX_SOCKETS+1 returns NULL");
+
+  /* Listeners skip tx_buf */
+  CHECK(net_socket_bind(pcbs[0], 0, 9100) == 0, "bind listener 9100");
+  CHECK(net_socket_listen(pcbs[0], 4) == 0, "listen 9100");
+  CHECK(pcbs[0]->tx_buf == NULL && pcbs[0]->rx_buf == NULL, "listener frees rx/tx bufs");
+
+  /* SO_RCVBUF / SO_SNDBUF clamp [4096, 4 MiB] and resize */
+  int v = 512;
+  int vlen = (int)sizeof(v);
+  CHECK(net_socket_setsockopt(pcbs[2], NET_SOL_SOCKET, NET_SO_RCVBUF, &v, 4) == 0, "SO_RCVBUF min clamp");
+  CHECK(net_socket_getsockopt(pcbs[2], NET_SOL_SOCKET, NET_SO_RCVBUF, &v, &vlen) == 0 && v == 4096,
+        "SO_RCVBUF clamped to 4096");
+  v = 16 * 1024 * 1024;
+  CHECK(net_socket_setsockopt(pcbs[2], NET_SOL_SOCKET, NET_SO_RCVBUF, &v, 4) == 0, "SO_RCVBUF max clamp");
+  CHECK(net_socket_getsockopt(pcbs[2], NET_SOL_SOCKET, NET_SO_RCVBUF, &v, &vlen) == 0 &&
+        v == (int)NET_MAX_SOCK_BUF, "SO_RCVBUF clamped to 4 MiB");
+
+  v = 128 * 1024;
+  CHECK(net_socket_setsockopt(pcbs[2], NET_SOL_SOCKET, NET_SO_SNDBUF, &v, 4) == 0, "SO_SNDBUF 128K");
+  CHECK(net_socket_getsockopt(pcbs[2], NET_SOL_SOCKET, NET_SO_SNDBUF, &v, &vlen) == 0 &&
+        v == 128 * 1024, "SO_SNDBUF reports 128K");
+
+  /* RDMA port 7777 & NFS port 2049 auto-preserve 4 MiB RX ring */
+  CHECK(net_socket_connect_start(pcbs[1], htonl(0x0A000202u), 2049) == 0, "NFS UDP connect");
+  CHECK(pcbs[1]->rx_buf_size == SOCKET_RX_BUF_SIZE, "NFS UDP auto-preserved 4 MiB RX");
+  CHECK(net_socket_set_bufsize(pcbs[3], 64 * 1024, 0) == 0, "net_socket_set_bufsize 64K");
+  CHECK(net_socket_sendto(pcbs[3], "rdma", 4, htonl(0x0A000210u), 7777) == 4, "RDMA UDP sendto 7777");
+  CHECK(pcbs[3]->rx_buf_size == SOCKET_RX_BUF_SIZE, "RDMA port 7777 auto-preserved 4 MiB RX");
+
+  for (int i = 0; i < MAX_SOCKETS; i++) {
+    net_socket_close(pcbs[i]);
+  }
+  CHECK(net_sockets_in_use() == 0, "0 sockets in use after closing all");
+  CHECK(host_frames_live == 0, "0 frame leaks after closing MAX_SOCKETS");
+
+  /* Churn >64 create/close cycles */
+  for (int c = 0; c < 128; c++) {
+    struct socket_pcb *p = net_socket_create(IP_PROTO_TCP);
+    CHECK(p != NULL, "churn socket created");
+    net_socket_close(p);
+  }
+  CHECK(host_frames_live == 0, "0 frame leaks after 128 churn cycles");
+}
+
+static void test_congestion_control_reno_cubic_rtt(void) {
+  printf("-- test_congestion_control_reno_cubic_rtt\n");
+  cap_reset();
+  CHECK(icbrt64(0) == 0 && icbrt64(1) == 1 && icbrt64(7) == 1 && icbrt64(8) == 2 &&
+        icbrt64(27) == 3 && icbrt64(1000000000ULL) == 1000ULL &&
+        icbrt64(~0ULL) == 2642245ULL,
+        "icbrt64 exact across boundary values");
+
+  uint32_t my_ip = htonl(0xC0A800D3u);
+  uint32_t cli_ip = htonl(0xC0A800D2u);
+  net_set_ip(my_ip, htonl(0xFFFFFF00u), htonl(0xC0A80001u));
+
+  struct socket_pcb *lp = net_socket_create(IP_PROTO_TCP);
+  CHECK(net_socket_bind(lp, 0, 9200) == 0, "bind 9200");
+  CHECK(net_socket_listen(lp, 4) == 0, "listen 9200");
+
+  /* Test TCP_CONGESTION default cubic, switch to reno, reject invalid */
+  char algo[16] = {0};
+  int alen = (int)sizeof(algo);
+  CHECK(net_socket_getsockopt(lp, NET_IPPROTO_TCP, NET_TCP_CONGESTION, algo, &alen) == 0 &&
+        strcmp(algo, "cubic") == 0, "default cc_algo is cubic");
+  CHECK(net_socket_setsockopt(lp, NET_IPPROTO_TCP, NET_TCP_CONGESTION, "reno", 4) == 0,
+        "set TCP_CONGESTION=reno");
+  alen = (int)sizeof(algo);
+  CHECK(net_socket_getsockopt(lp, NET_IPPROTO_TCP, NET_TCP_CONGESTION, algo, &alen) == 0 &&
+        strcmp(algo, "reno") == 0, "getsockopt TCP_CONGESTION=reno");
+  CHECK(net_socket_setsockopt(lp, NET_IPPROTO_TCP, NET_TCP_CONGESTION, "invalid", 7) == -ENOENT,
+        "invalid TCP_CONGESTION rejected with ENOENT");
+
+  /* Establish Reno connection */
+  inject_tcp(cli_ip, my_ip, 53001, 9200, 1000, 0, 0x02, 65535, NULL, 0, NULL, 0);
+  struct cap_frame cf;
+  CHECK(cap_pop(&cf) == 1, "SYN|ACK sent");
+  uint32_t isn = ntohl(((struct tcp_hdr *)(cf.data + sizeof(struct eth_hdr) +
+                                           sizeof(struct ipv4_hdr)))->seq);
+  inject_tcp(cli_ip, my_ip, 53001, 9200, 1001, isn + 1, 0x10, 65535, NULL, 0, NULL, 0);
+  struct socket_pcb *sp = NULL;
+  CHECK(net_socket_accept(lp, &sp) == 0 && sp != NULL, "accepted reno conn");
+  CHECK(sp->cwnd == 10u * TCP_MAX_PAYLOAD, "RFC 6928 IW == 10*MSS (14460)");
+  CHECK(sp->cc_state == TCP_CA_OPEN && sp->cc_algo == TCP_CC_RENO, "Reno OPEN state");
+
+  /* Send 20 KiB: initial cwnd=14460 limits initial TX to 10 segments (14460 B) */
+  uint8_t buf[20 * 1024];
+  memset(buf, 0x5A, sizeof(buf));
+  net_socket_set_nonblock(sp, 1);
+  CHECK(net_socket_send(sp, buf, sizeof(buf)) == (int)sizeof(buf), "queued 20 KiB");
+  CHECK(sp->tx_nxt - sp->tx_una == 14460u, "effective window clamped by cwnd (14460)");
+  CHECK(sp->rtt_measuring == 1, "RTT measurement armed on new TX");
+
+  /* Advance 25ms and ACK 2*MSS -> RFC 6298 RTT updated + Slow Start grows cwnd by 2*MSS */
+  host_now_ms += 25;
+  inject_tcp(cli_ip, my_ip, 53001, 9200, 1001, isn + 1 + 2u * TCP_MAX_PAYLOAD,
+             0x10, 65535, NULL, 0, NULL, 0);
+  CHECK(sp->rtt_valid == 1 && sp->srtt_us >= 24000u && sp->srtt_us <= 26000u,
+        "RFC 6298 SRTT measured ~25ms");
+  CHECK(sp->cwnd > 14460u, "Slow start grew cwnd");
+
+  /* 3 dup ACKs -> Fast Recovery + Karn's rule clears rtt_measuring */
+  uint32_t cur_una = sp->tx_una;
+  uint32_t prev_srtt = sp->srtt_us;
+  uint32_t pre_flight = sp->tx_nxt - sp->tx_una;
+  for (int d = 0; d < 3; d++) {
+    inject_tcp(cli_ip, my_ip, 53001, 9200, 1001, cur_una, 0x10, 65535, NULL, 0, NULL, 0);
+  }
+  CHECK(sp->cc_state == TCP_CA_RECOVERY, "3 dup ACKs entered TCP_CA_RECOVERY");
+  CHECK(sp->rtt_measuring == 0, "Karn's algorithm cleared rtt_measuring on retransmit");
+  uint32_t expected_ssth = pre_flight / 2u;
+  if (expected_ssth < 2u * TCP_MAX_PAYLOAD) expected_ssth = 2u * TCP_MAX_PAYLOAD;
+  CHECK(sp->ssthresh == expected_ssth, "Reno ssthresh = max(flight/2, 2*MSS)");
+  CHECK(sp->cwnd == expected_ssth + 3u * TCP_MAX_PAYLOAD, "Reno recovery cwnd = ssthresh + 3*MSS");
+
+  /* NewReno Partial ACK (< recover_seq): stays in RECOVERY and retransmits next unacked */
+  cap_reset();
+  host_now_ms += 100;
+  inject_tcp(cli_ip, my_ip, 53001, 9200, 1001, cur_una + TCP_MAX_PAYLOAD,
+             0x10, 65535, NULL, 0, NULL, 0);
+  CHECK(sp->cc_state == TCP_CA_RECOVERY, "Partial ACK stays in TCP_CA_RECOVERY");
+  CHECK(sp->srtt_us == prev_srtt, "Karn's algorithm: partial ACK did not corrupt SRTT");
+  CHECK(cap_pop(&cf) == 1, "Partial ACK triggered immediate retransmit");
+
+  /* Full ACK (>= recover_seq) exits RECOVERY */
+  inject_tcp(cli_ip, my_ip, 53001, 9200, 1001, sp->recover_seq, 0x10, 65535, NULL, 0, NULL, 0);
+  CHECK(sp->cc_state == TCP_CA_OPEN, "Full ACK exited TCP_CA_RECOVERY");
+
+  /* RTO expiration -> TCP_CA_LOSS, cwnd = MSS, exponential backoff */
+  uint32_t old_rto = sp->tx_rto_ms;
+  sp->tx_last_sent_ms = timer_get_ms() - old_rto - 10;
+  net_socket_tick(sp);
+  CHECK(sp->cc_state == TCP_CA_LOSS, "RTO entered TCP_CA_LOSS");
+  CHECK(sp->cwnd == TCP_MAX_PAYLOAD, "RTO reset cwnd = 1*MSS");
+  CHECK(sp->tx_rto_ms >= old_rto * 2u || sp->tx_rto_ms == TCP_RTO_MAX_MS,
+        "RTO doubled with exponential backoff");
+
+  net_socket_close(sp);
+  net_socket_close(lp);
+
+  /* CUBIC test: 30% reduction + cubic growth past W_max */
+  cap_reset();
+  struct socket_pcb *lp2 = net_socket_create(IP_PROTO_TCP);
+  CHECK(net_socket_bind(lp2, 0, 9201) == 0 && net_socket_listen(lp2, 4) == 0, "listen 9201");
+  inject_tcp(cli_ip, my_ip, 53002, 9201, 2000, 0, 0x02, 65535, NULL, 0, NULL, 0);
+  CHECK(cap_pop(&cf) == 1, "CUBIC SYN|ACK");
+  uint32_t isn2 = ntohl(((struct tcp_hdr *)(cf.data + sizeof(struct eth_hdr) +
+                                            sizeof(struct ipv4_hdr)))->seq);
+  inject_tcp(cli_ip, my_ip, 53002, 9201, 2001, isn2 + 1, 0x10, 65535, NULL, 0, NULL, 0);
+  struct socket_pcb *cp = NULL;
+  CHECK(net_socket_accept(lp2, &cp) == 0 && cp != NULL, "accepted cubic conn");
+  if (cp) {
+    CHECK(cp->cc_algo == TCP_CC_CUBIC, "CUBIC is default");
+    cp->cwnd = 20u * TCP_MAX_PAYLOAD;
+    cp->ssthresh = 10u * TCP_MAX_PAYLOAD;
+    cp->tx_nxt = cp->tx_una + 10u * TCP_MAX_PAYLOAD;
+    for (int d = 0; d < 3; d++) {
+      inject_tcp(cli_ip, my_ip, 53002, 9201, 2001, cp->tx_una, 0x10, 65535, NULL, 0, NULL, 0);
+    }
+    CHECK(cp->cc_state == TCP_CA_RECOVERY, "CUBIC entered recovery");
+    CHECK(cp->ssthresh == (20u * TCP_MAX_PAYLOAD * 7u) / 10u, "CUBIC beta=0.7 reduction");
+    CHECK(cp->cubic_k_ms > 0, "CUBIC K computed via icbrt64");
+    net_socket_close(cp);
+  }
+  net_socket_close(lp2);
+  CHECK(host_frames_live == 0, "0 frame leaks after CC tests");
+}
+
+static void test_tcp_ooo_reassembly(void) {
+  printf("-- test_tcp_ooo_reassembly\n");
+  cap_reset();
+  uint32_t my_ip = htonl(0xC0A800D3u);
+  uint32_t cli_ip = htonl(0xC0A800D2u);
+  net_set_ip(my_ip, htonl(0xFFFFFF00u), htonl(0xC0A80001u));
+
+  struct socket_pcb *lp = net_socket_create(IP_PROTO_TCP);
+  CHECK(net_socket_bind(lp, 0, 9202) == 0 && net_socket_listen(lp, 4) == 0, "listen 9202");
+  inject_tcp(cli_ip, my_ip, 53003, 9202, 10000, 0, 0x02, 65535, NULL, 0, NULL, 0);
+  struct cap_frame cf;
+  CHECK(cap_pop(&cf) == 1, "OOO SYN|ACK");
+  uint32_t isn = ntohl(((struct tcp_hdr *)(cf.data + sizeof(struct eth_hdr) +
+                                           sizeof(struct ipv4_hdr)))->seq);
+  inject_tcp(cli_ip, my_ip, 53003, 9202, 10001, isn + 1, 0x10, 65535, NULL, 0, NULL, 0);
+  struct socket_pcb *sp = NULL;
+  CHECK(net_socket_accept(lp, &sp) == 0 && sp != NULL, "accepted OOO conn");
+
+  uint8_t s1[100], s2[100], s3[100];
+  for (int i = 0; i < 100; i++) {
+    s1[i] = (uint8_t)('A' + (i % 26));
+    s2[i] = (uint8_t)('a' + (i % 26));
+    s3[i] = (uint8_t)('0' + (i % 10));
+  }
+
+  /* Deliver s2 and s3 out-of-order before s1 */
+  inject_tcp(cli_ip, my_ip, 53003, 9202, 10101, isn + 1, 0x18, 65535, NULL, 0, s2, 100);
+  inject_tcp(cli_ip, my_ip, 53003, 9202, 10201, isn + 1, 0x18, 65535, NULL, 0, s3, 100);
+  CHECK(net_socket_available(sp) == 0, "OOO bytes held until gap fills");
+  CHECK(sp->rx_drops == 0, "OOO segments buffered without dropping");
+  CHECK(sp->ack == 10001u, "ACK stays at gap edge 10001");
+
+  /* Deliver missing s1 -> drains s1 + s2 + s3 contiguously */
+  inject_tcp(cli_ip, my_ip, 53003, 9202, 10001, isn + 1, 0x18, 65535, NULL, 0, s1, 100);
+  CHECK(net_socket_available(sp) == 300, "all 300 bytes contiguous once gap closes");
+  CHECK(sp->ack == 10301u, "ACK advanced across all 3 segments");
+
+  uint8_t got[300];
+  CHECK(net_socket_recv(sp, got, sizeof(got)) == 300, "recv returns 300 bytes");
+  CHECK(memcmp(got, s1, 100) == 0 && memcmp(got + 100, s2, 100) == 0 &&
+        memcmp(got + 200, s3, 100) == 0, "reassembled OOO payload intact");
+
+  net_socket_close(sp);
+  net_socket_close(lp);
+  CHECK(host_frames_live == 0, "0 frame leaks after OOO test");
+}
+
+static void inject_icmpv6(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
+                          const uint8_t src_mac[6], const uint8_t *l4, uint16_t l4_len) {
+  uint8_t pkt[1500];
+  struct eth_hdr *eth = (struct eth_hdr *)pkt;
+  struct ipv6_hdr *ip6 = (struct ipv6_hdr *)(pkt + sizeof(struct eth_hdr));
+  memcpy(eth->dst_mac, host_mac, 6);
+  memcpy(eth->src_mac, src_mac, 6);
+  eth->type = htons(ETH_TYPE_IPV6);
+  ip6->vtc_flow = htonl(0x60000000u);
+  ip6->payload_len = htons(l4_len);
+  ip6->next_hdr = IP_PROTO_ICMPV6;
+  ip6->hop_limit = 255;
+  memcpy(ip6->src_ip, src_ip6, 16);
+  memcpy(ip6->dst_ip, dst_ip6, 16);
+  memcpy(pkt + sizeof(struct eth_hdr) + sizeof(struct ipv6_hdr), l4, l4_len);
+  struct icmpv6_hdr *ic = (struct icmpv6_hdr *)(pkt + sizeof(struct eth_hdr) + sizeof(struct ipv6_hdr));
+  ic->checksum = 0;
+  ic->checksum = ipv6_checksum(src_ip6, dst_ip6, IP_PROTO_ICMPV6, ic, l4_len);
+  net_rx_packet(pkt, (uint32_t)(sizeof(struct eth_hdr) + sizeof(struct ipv6_hdr) + l4_len));
+}
+
+static void inject_tcp6(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
+                        const uint8_t src_mac[6], uint16_t src_port, uint16_t dst_port,
+                        uint32_t seq, uint32_t ack, uint8_t flags, uint16_t win,
+                        const uint8_t *payload, uint32_t plen) {
+  uint8_t pkt[1500];
+  struct eth_hdr *eth = (struct eth_hdr *)pkt;
+  struct ipv6_hdr *ip6 = (struct ipv6_hdr *)(pkt + sizeof(struct eth_hdr));
+  struct tcp_hdr *tcp = (struct tcp_hdr *)(pkt + sizeof(struct eth_hdr) + sizeof(struct ipv6_hdr));
+  memcpy(eth->dst_mac, host_mac, 6);
+  memcpy(eth->src_mac, src_mac, 6);
+  eth->type = htons(ETH_TYPE_IPV6);
+  uint16_t l4_len = (uint16_t)(sizeof(struct tcp_hdr) + plen);
+  ip6->vtc_flow = htonl(0x60000000u);
+  ip6->payload_len = htons(l4_len);
+  ip6->next_hdr = IP_PROTO_TCP;
+  ip6->hop_limit = 64;
+  memcpy(ip6->src_ip, src_ip6, 16);
+  memcpy(ip6->dst_ip, dst_ip6, 16);
+  fill_tcp_header(tcp, src_port, dst_port, seq, ack, flags, win, sizeof(struct tcp_hdr));
+  if (plen > 0 && payload) memcpy((uint8_t *)tcp + sizeof(struct tcp_hdr), payload, plen);
+  tcp->checksum = ipv6_checksum(src_ip6, dst_ip6, IP_PROTO_TCP, tcp, l4_len);
+  net_rx_packet(pkt, (uint32_t)(sizeof(struct eth_hdr) + sizeof(struct ipv6_hdr) + l4_len));
+}
+
+static void test_ipv6_ndp_slaac_icmpv6(void) {
+  printf("-- test_ipv6_ndp_slaac_icmpv6\n");
+  cap_reset();
+
+  /* Link-local fe80:: EUI-64 derived from host_mac {52,54,00,12,34,56} */
+  uint8_t ll[16] = {0};
+  CHECK(net_get_ipv6_ll(ll) == 0, "link-local IPv6 configured");
+  CHECK(ll[0] == 0xFE && ll[1] == 0x80 && ll[8] == (0x52 ^ 0x02) &&
+        ll[11] == 0xFF && ll[12] == 0xFE && ll[15] == 0x56,
+        "EUI-64 interface ID matches MAC");
+
+  /* ::1 ping6 loopback */
+  uint8_t lo6[16] = {0};
+  lo6[15] = 1;
+  CHECK(net_ping6(lo6, 1, 1, 100) >= 0, "net_ping6(::1) succeeds");
+
+  /* Router Solicitation emission */
+  net_send_rs();
+  struct cap_frame cf;
+  CHECK(cap_pop(&cf) == 1, "net_send_rs emitted frame");
+  struct eth_hdr *rs_eth = (struct eth_hdr *)cf.data;
+  struct ipv6_hdr *rs_ip6 = (struct ipv6_hdr *)(cf.data + sizeof(struct eth_hdr));
+  struct icmpv6_hdr *rs_ic = (struct icmpv6_hdr *)(cf.data + sizeof(struct eth_hdr) + sizeof(struct ipv6_hdr));
+  CHECK(ntohs(rs_eth->type) == ETH_TYPE_IPV6 && rs_eth->dst_mac[0] == 0x33 &&
+        rs_eth->dst_mac[1] == 0x33 && rs_eth->dst_mac[5] == 2,
+        "RS sent to ff02::2 multicast MAC 33:33:00:00:00:02");
+  CHECK(rs_ip6->next_hdr == IP_PROTO_ICMPV6 && rs_ic->type == ICMPV6_RS, "RS type=133");
+
+  /* RA SLAAC prefix 2001:db8:1::/64 */
+  uint8_t rtr_ll[16] = {0xFE,0x80,0,0,0,0,0,0, 0x02,0,0,0xFF,0xFE,0,0,1};
+  uint8_t rtr_mac[6] = {0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01};
+  uint8_t ra[16 + 8 + 32];
+  memset(ra, 0, sizeof(ra));
+  struct icmpv6_hdr *ric = (struct icmpv6_hdr *)ra;
+  ric->type = ICMPV6_RA;
+  ric->ra.cur_hop_limit = 64;
+  ric->ra.router_lifetime = htons(1800);
+  struct ndp_opt_lladdr *sopt = (struct ndp_opt_lladdr *)(ra + 16);
+  sopt->type = NDP_OPT_SRC_LLADDR;
+  sopt->len = 1;
+  memcpy(sopt->mac, rtr_mac, 6);
+  struct ndp_opt_prefix_info *popt = (struct ndp_opt_prefix_info *)(ra + 24);
+  popt->type = NDP_OPT_PREFIX_INFO;
+  popt->len = 4;
+  popt->prefix_len = 64;
+  popt->flags = 0xC0; /* L + A */
+  popt->valid_lifetime = htonl(86400);
+  popt->preferred_lifetime = htonl(14400);
+  popt->prefix[0] = 0x20; popt->prefix[1] = 0x01;
+  popt->prefix[2] = 0x0D; popt->prefix[3] = 0xB8;
+  popt->prefix[5] = 0x01;
+  uint8_t all_nodes[16] = {0xFF,0x02,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+  inject_icmpv6(rtr_ll, all_nodes, rtr_mac, ra, sizeof(ra));
+
+  uint8_t g6[16] = {0};
+  CHECK(net_get_ipv6(g6) == 0 && g6[0] == 0x20 && g6[1] == 0x01 && g6[3] == 0xB8 &&
+        g6[8] == ll[8] && g6[15] == ll[15], "SLAAC auto-configured global IPv6 address");
+
+  /* NDP Neighbor Solicitation to solicited-node multicast -> NA reply */
+  uint8_t peer_ll[16] = {0xFE,0x80,0,0,0,0,0,0, 0x02,0x11,0x22,0xFF,0xFE,0x33,0x44,0x55};
+  uint8_t peer_mac[6] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55};
+  uint8_t sol_dst[16];
+  ip6_make_solnode_mcast(ll, sol_dst);
+  uint8_t ns[32];
+  memset(ns, 0, sizeof(ns));
+  ns[0] = ICMPV6_NS;
+  memcpy(ns + 8, ll, 16);
+  ns[24] = NDP_OPT_SRC_LLADDR;
+  ns[25] = 1;
+  memcpy(ns + 26, peer_mac, 6);
+  inject_icmpv6(peer_ll, sol_dst, peer_mac, ns, sizeof(ns));
+  CHECK(cap_pop(&cf) == 1, "NDP NS triggered NA reply");
+  struct icmpv6_hdr *na_ic = (struct icmpv6_hdr *)(cf.data + sizeof(struct eth_hdr) + sizeof(struct ipv6_hdr));
+  CHECK(na_ic->type == ICMPV6_NA && memcmp((uint8_t *)na_ic + 8, ll, 16) == 0,
+        "NA carries target link-local");
+  uint8_t got_mac[6] = {0};
+  CHECK(ndp_cache_lookup(peer_ll, got_mac) == 1 && memcmp(got_mac, peer_mac, 6) == 0,
+        "NDP cache learned peer from NS SRC_LLADDR");
+
+  /* ICMPv6 Echo Request -> Echo Reply */
+  uint8_t echo[16];
+  memset(echo, 0, sizeof(echo));
+  struct icmpv6_hdr *eic = (struct icmpv6_hdr *)echo;
+  eic->type = ICMPV6_ECHO_REQ;
+  eic->echo.id = htons(0x1234);
+  eic->echo.seq = htons(7);
+  memcpy(echo + 8, "PING6OK!", 8);
+  inject_icmpv6(peer_ll, ll, peer_mac, echo, sizeof(echo));
+  CHECK(cap_pop(&cf) == 1, "ICMPv6 Echo Request emitted Echo Reply");
+  struct icmpv6_hdr *eric = (struct icmpv6_hdr *)(cf.data + sizeof(struct eth_hdr) + sizeof(struct ipv6_hdr));
+  CHECK(eric->type == ICMPV6_ECHO_REPLY && ntohs(eric->echo.id) == 0x1234 &&
+        ntohs(eric->echo.seq) == 7 && memcmp((uint8_t *)eric + 8, "PING6OK!", 8) == 0,
+        "ICMPv6 Echo Reply matches id/seq/payload");
+
+  /* 128-entry LRU NDP Neighbor Cache eviction */
+  uint8_t cold0[16] = {0xFE,0x80,0,0,0,0,0,0, 0,0,0,0,0,0,1,1};
+  for (int i = 0; i < 150; i++) {
+    uint8_t ip[16] = {0xFE,0x80,0,0,0,0,0,0, 0,0,0,0,0,0,1,(uint8_t)(i + 1)};
+    uint8_t mac[6] = {0x02,0x22,0x33,0x44,(uint8_t)(i >> 8),(uint8_t)i};
+    ndp_cache_update(ip, mac);
+    if ((i & 31) == 31) (void)ndp_cache_lookup(peer_ll, got_mac);
+  }
+  CHECK(ndp_cache_lookup(peer_ll, got_mac) == 1, "hot NDP entry retained");
+  CHECK(ndp_cache_lookup(cold0, got_mac) == 0, "coldest NDP entry evicted past 128");
+}
+
+static void test_ipv6_tcp_udp_wire_and_dual_stack(void) {
+  printf("-- test_ipv6_tcp_udp_wire_and_dual_stack\n");
+  cap_reset();
+  uint8_t lo6[16] = {0};
+  lo6[15] = 1;
+  uint8_t any6[16] = {0};
+
+  /* ::1 TCPv6 loopback bind/listen/connect/accept/send/recv + getname6 */
+  struct socket_pcb *lp = net_socket_create_family(NET_AF_INET6, IP_PROTO_TCP);
+  CHECK(lp != NULL && lp->family == NET_AF_INET6, "AF_INET6 TCP socket created");
+  CHECK(net_socket_bind6(lp, lo6, 7001) == 0, "bind6(::1:7001)");
+  CHECK(net_socket_listen(lp, 4) == 0, "listen6(7001)");
+
+  struct socket_pcb *cli = net_socket_create_family(NET_AF_INET6, IP_PROTO_TCP);
+  CHECK(net_socket_connect6(cli, lo6, 7001) == 0, "connect6(::1:7001)");
+  struct socket_pcb *srv = NULL;
+  CHECK(net_socket_accept(lp, &srv) == 0 && srv != NULL, "accept6(::1)");
+  uint8_t sa6[28];
+  CHECK(net_socket_getname6(srv, 1, sa6) == 0 && sa6[0] == NET_AF_INET6 &&
+        memcmp(sa6 + 8, lo6, 16) == 0, "getname6 peer == ::1");
+  CHECK(net_socket_send(cli, "hello-v6", 8) == 8, "send over ::1 TCPv6");
+  char rbuf[16] = {0};
+  CHECK(net_socket_recv(srv, rbuf, sizeof(rbuf)) == 8 &&
+        memcmp(rbuf, "hello-v6", 8) == 0, "recv over ::1 TCPv6");
+  net_socket_close(cli);
+  net_socket_close(srv);
+  net_socket_close(lp);
+
+  /* Dual-stack :: listener (IPV6_V6ONLY=0) accepts IPv4 127.0.0.1 and ::ffff:a.b.c.d */
+  struct socket_pcb *ds = net_socket_create_family(NET_AF_INET6, IP_PROTO_TCP);
+  int v6only = 0;
+  int vlen = (int)sizeof(v6only);
+  CHECK(net_socket_getsockopt(ds, NET_IPPROTO_IPV6, NET_IPV6_V6ONLY, &v6only, &vlen) == 0 &&
+        v6only == 0, "default IPV6_V6ONLY == 0");
+  CHECK(net_socket_bind6(ds, any6, 7002) == 0 && net_socket_listen(ds, 4) == 0,
+        "dual-stack bind6(::7002) + listen");
+  struct socket_pcb *c4 = net_socket_create_family(NET_AF_INET, IP_PROTO_TCP);
+  CHECK(net_socket_connect_lo(c4, htonl(0x7F000001u), htons(7002)) == 1,
+        "IPv4 127.0.0.1 connected to dual-stack :: listener");
+  struct socket_pcb *s4 = NULL;
+  CHECK(net_socket_accept(ds, &s4) == 0 && s4 != NULL, "dual-stack accepted IPv4 peer");
+  CHECK(net_socket_getname6(s4, 1, sa6) == 0 && sa6[18] == 0xFF && sa6[19] == 0xFF &&
+        sa6[20] == 127 && sa6[23] == 1, "getpeername returns ::ffff:127.0.0.1");
+  net_socket_close(c4);
+  net_socket_close(s4);
+  net_socket_close(ds);
+
+  /* IPV6_V6ONLY=1 rejects ::ffff:127.0.0.1 connect and IPv4 lo_connect */
+  struct socket_pcb *v6only_lp = net_socket_create_family(NET_AF_INET6, IP_PROTO_TCP);
+  v6only = 1;
+  CHECK(net_socket_setsockopt(v6only_lp, NET_IPPROTO_IPV6, NET_IPV6_V6ONLY, &v6only, 4) == 0,
+        "set IPV6_V6ONLY=1");
+  CHECK(net_socket_bind6(v6only_lp, any6, 7003) == 0 && net_socket_listen(v6only_lp, 4) == 0,
+        "v6only bind6(::7003) + listen");
+  struct socket_pcb *c4_rej = net_socket_create_family(NET_AF_INET, IP_PROTO_TCP);
+  CHECK(net_socket_connect_lo(c4_rej, htonl(0x7F000001u), htons(7003)) == -ECONNREFUSED,
+        "IPV6_V6ONLY=1 rejects IPv4 loopback connect");
+  struct socket_pcb *c6_rej = net_socket_create_family(NET_AF_INET6, IP_PROTO_TCP);
+  CHECK(net_socket_setsockopt(c6_rej, NET_IPPROTO_IPV6, NET_IPV6_V6ONLY, &v6only, 4) == 0,
+        "client IPV6_V6ONLY=1");
+  uint8_t v4map[16] = {0,0,0,0,0,0,0,0,0,0,0xFF,0xFF,127,0,0,1};
+  CHECK(net_socket_connect6(c6_rej, v4map, 7003) < 0,
+        "IPV6_V6ONLY=1 client rejects ::ffff:127.0.0.1");
+  net_socket_close(c6_rej);
+  net_socket_close(c4_rej);
+  net_socket_close(v6only_lp);
+
+  /* Wire UDPv6 & Wire TCPv6 (TCP6_MAX_PAYLOAD = 1426) */
+  uint8_t ll[16];
+  net_get_ipv6_ll(ll);
+  uint8_t peer_ll[16] = {0xFE,0x80,0,0,0,0,0,0, 0x02,0x11,0x22,0xFF,0xFE,0x33,0x44,0x55};
+  uint8_t peer_mac[6] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55};
+  ndp_cache_update(peer_ll, peer_mac);
+
+  struct socket_pcb *u6 = net_socket_create_family(NET_AF_INET6, IP_PROTO_UDP);
+  CHECK(net_socket_sendto6(u6, "UDPv6!", 6, peer_ll, 9999) == 6, "wire UDPv6 sendto6");
+  struct cap_frame cf;
+  CHECK(cap_pop(&cf) == 1, "wire UDPv6 frame emitted");
+  struct ipv6_hdr *u6_ip = (struct ipv6_hdr *)(cf.data + sizeof(struct eth_hdr));
+  struct udp_hdr *u6_uh = (struct udp_hdr *)(cf.data + sizeof(struct eth_hdr) + sizeof(struct ipv6_hdr));
+  CHECK(u6_ip->next_hdr == IP_PROTO_UDP && ntohs(u6_uh->dst_port) == 9999 &&
+        ipv6_checksum(u6_ip->src_ip, u6_ip->dst_ip, IP_PROTO_UDP, u6_uh, ntohs(u6_uh->length)) == 0,
+        "wire UDPv6 checksum & headers valid");
+  net_socket_close(u6);
+
+  struct socket_pcb *lp6 = net_socket_create_family(NET_AF_INET6, IP_PROTO_TCP);
+  CHECK(net_socket_bind6(lp6, any6, 7443) == 0 && net_socket_listen(lp6, 4) == 0,
+        "wire TCPv6 listener");
+  inject_tcp6(peer_ll, ll, peer_mac, 55001, 7443, 8000, 0, 0x02, 65535, NULL, 0);
+  CHECK(cap_pop(&cf) == 1, "wire TCPv6 SYN|ACK emitted");
+  struct ipv6_hdr *t6_ip = (struct ipv6_hdr *)(cf.data + sizeof(struct eth_hdr));
+  struct tcp_hdr *t6_th = (struct tcp_hdr *)(cf.data + sizeof(struct eth_hdr) + sizeof(struct ipv6_hdr));
+  CHECK(t6_ip->next_hdr == IP_PROTO_TCP && t6_th->syn == 1 && t6_th->ack_flag == 1 &&
+        ipv6_checksum(t6_ip->src_ip, t6_ip->dst_ip, IP_PROTO_TCP, t6_th, ntohs(t6_ip->payload_len)) == 0,
+        "wire TCPv6 SYN|ACK checksum valid");
+  uint32_t srv_isn = ntohl(t6_th->seq);
+  inject_tcp6(peer_ll, ll, peer_mac, 55001, 7443, 8001, srv_isn + 1, 0x10, 65535, NULL, 0);
+  struct socket_pcb *sp6 = NULL;
+  CHECK(net_socket_accept(lp6, &sp6) == 0 && sp6 != NULL &&
+        sp6->peer_mss == TCP6_MAX_PAYLOAD && sp6->is_ipv6_wire == 1,
+        "accepted wire TCPv6 with TCP6_MAX_PAYLOAD=1426");
+
+  const uint8_t msg6[] = "TCPv6 wire payload";
+  inject_tcp6(peer_ll, ll, peer_mac, 55001, 7443, 8001, srv_isn + 1, 0x18, 65535,
+              msg6, sizeof(msg6) - 1);
+  char got6[32] = {0};
+  CHECK(net_socket_recv(sp6, got6, sizeof(got6)) == (int)(sizeof(msg6) - 1) &&
+        memcmp(got6, msg6, sizeof(msg6) - 1) == 0, "wire TCPv6 data received");
+  CHECK(net_socket_send(sp6, "OK6", 3) == 3, "wire TCPv6 data sent");
+  CHECK(cap_pop(&cf) == 1, "wire TCPv6 data frame captured");
+
+  net_socket_close(sp6);
+  net_socket_close(lp6);
+  CHECK(host_frames_live == 0, "0 frame leaks after IPv6 tests");
+}
+
 int main(void) {
   net_init();
+  test_dynamic_socket_scaling_and_zero_leak();
   test_bind_listen_accept_wire();
   test_burst_tx_and_loss_recovery();
+  test_congestion_control_reno_cubic_rtt();
+  test_tcp_ooo_reassembly();
+  test_ipv6_ndp_slaac_icmpv6();
+  test_ipv6_tcp_udp_wire_and_dual_stack();
   printf("\nnet_tcp_test_host: %d checks, %d failed\n", checks_run, checks_failed);
   return checks_failed ? 1 : 0;
 }

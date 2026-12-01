@@ -207,6 +207,22 @@ static int l_fd_socket(struct process *p, struct trap_frame *tf) {
   int protocol = (int)l_argi(tf, 2);
   if (domain == 16 /* AF_NETLINK */)
     return l_ret(tf, linux_netlink_socket(p, type, protocol));
+  if (domain == NET_AF_INET6 || domain == K_AF_INET) {
+    int base_type = type & ~(K_SOCK_NONBLOCK | K_SOCK_CLOEXEC);
+    int fd = file_socket(p, K_AF_INET, base_type, protocol);
+    if (fd >= 0) {
+      if (domain == NET_AF_INET6) {
+        struct socket_pcb *pcb = file_socket_pcb(p, fd);
+        if (pcb) {
+          pcb->family = NET_AF_INET6;
+          if (pcb->protocol == IP_PROTO_TCP) pcb->peer_mss = TCP6_MAX_PAYLOAD;
+        }
+      }
+      if (type & K_SOCK_NONBLOCK) (void)file_fcntl(p, fd, K_F_SETFL, K_O_NONBLOCK);
+      if (type & K_SOCK_CLOEXEC) (void)file_fcntl(p, fd, K_F_SETFD, K_FD_CLOEXEC);
+    }
+    return l_ret(tf, fd);
+  }
   return l_ret(tf, file_socket(p, domain, type, protocol));
 }
 
@@ -297,12 +313,18 @@ static int l_fd_bind(struct process *p, struct trap_frame *tf) {
   if (pcb) {
     if (salen < 8 || salen > 128) return l_ret(tf, -EINVAL);
     if (!usa) return l_ret(tf, -EFAULT);
-    uint8_t ksa[16];
-    int cpy = salen < 16 ? salen : 16;
+    uint8_t ksa[28];
+    int cpy = salen < 28 ? salen : 28;
     if (l_copy_from_user(p, ksa, usa, (uint64_t)cpy) != 0)
       return l_ret(tf, -EFAULT);
     uint16_t fam = (uint16_t)(ksa[0] | ((uint16_t)ksa[1] << 8));
+    if (fam == NET_AF_INET6) {
+      if (salen < 28) return l_ret(tf, -EINVAL);
+      uint16_t port_host = (uint16_t)(((uint16_t)ksa[2] << 8) | ksa[3]);
+      return l_ret(tf, net_socket_bind6(pcb, ksa + 8, port_host));
+    }
     if (fam != K_AF_INET) return l_ret(tf, -EAFNOSUPPORT);
+    if (pcb->family == NET_AF_INET6) return l_ret(tf, -EINVAL);
     uint16_t port_host = (uint16_t)(((uint16_t)ksa[2] << 8) | ksa[3]);
     uint32_t ip_be = (uint32_t)ksa[4] | ((uint32_t)ksa[5] << 8) |
                      ((uint32_t)ksa[6] << 16) | ((uint32_t)ksa[7] << 24);
@@ -351,7 +373,15 @@ static int l_accept_common(struct process *p, struct trap_frame *tf,
   if (r == -2) return l_park(p, tf);
   if (r >= 0 && usa && ulenp && have_cap) {
     struct socket_pcb *sp = file_socket_pcb(p, r);
-    if (sp && sp->peer == 0 && sp->remote_ip != 0) {
+    if (sp && sp->family == NET_AF_INET6) {
+      uint8_t sa6[28];
+      if (net_socket_getname6(sp, 1, sa6) == 0) {
+        uint32_t n = orig_cap < 28u ? orig_cap : 28u;
+        if (n > 0) (void)l_copy_to_user(p, usa, sa6, n);
+        uint32_t full = 28;
+        (void)l_copy_to_user(p, ulenp, &full, sizeof full);
+      }
+    } else if (sp && sp->peer == 0 && sp->remote_ip != 0) {
       uint8_t sa[16];
       if (net_socket_getname(sp, 1, sa) == 0) {
         uint32_t n = orig_cap < 16u ? orig_cap : 16u;
@@ -394,6 +424,19 @@ static int l_connect(struct process *p, int fd, uint64_t usa, int salen,
       is_unix = 1;
   }
   if (!is_unix) {
+    struct socket_pcb *pcb = file_socket_pcb(p, fd);
+    if (pcb && salen >= 2 && usa) {
+      uint8_t fam[2];
+      if (l_copy_from_user(p, fam, usa, 2) != 0) return -EFAULT;
+      uint16_t af = (uint16_t)(fam[0] | ((uint16_t)fam[1] << 8));
+      if (af == NET_AF_INET6) {
+        if (salen < 28) return -EINVAL;
+        uint8_t ksa6[28];
+        if (l_copy_from_user(p, ksa6, usa, 28) != 0) return -EFAULT;
+        uint16_t port_host = (uint16_t)(((uint16_t)ksa6[2] << 8) | ksa6[3]);
+        return net_socket_connect6(pcb, ksa6 + 8, port_host);
+      }
+    }
     /* H4-kglitch round 2 (K10): only unix connect needs the non-blocking
        probe below (its -2 is ambiguous).  Forcing O_NONBLOCK on an AF_INET
        socket made a BLOCKING TCP connect return EINPROGRESS (fs.c
@@ -452,6 +495,18 @@ static int l_fd_sockname(struct process *p, struct trap_frame *tf, int peer) {
     if (l_copy_from_user(p, &cap, ulenp, sizeof cap) != 0)
       return l_ret(tf, -EFAULT);
     if ((int32_t)cap < 0) return l_ret(tf, -EINVAL);
+    if (pcb->family == NET_AF_INET6) {
+      uint8_t sa6[28];
+      int r = net_socket_getname6(pcb, peer, sa6);
+      if (r != 0) return l_ret(tf, r);
+      uint32_t n = cap < 28u ? cap : 28u;
+      if (n > 0 && l_copy_to_user(p, usa, sa6, n) != 0)
+        return l_ret(tf, -EFAULT);
+      uint32_t full = 28;
+      if (l_copy_to_user(p, ulenp, &full, sizeof full) != 0)
+        return l_ret(tf, -EFAULT);
+      return l_ret(tf, 0);
+    }
     uint8_t sa[16];
     int r = net_socket_getname(pcb, peer, sa);
     if (r != 0) return l_ret(tf, r);
@@ -575,13 +630,40 @@ static int l_fd_sendto(struct process *p, struct trap_frame *tf) {
     return l_ret(tf, linux_netlink_send(p, fd, nreq, n));
   }
   if (flags & ~(K_MSG_DONTWAIT | K_MSG_NOSIGNAL)) return l_ret(tf, -EOPNOTSUPP);
-  if (udest != 0 && dlen > 0) return l_ret(tf, -EOPNOTSUPP);
   if (len > 0 && !l_user_ok(p, ubuf, (uint64_t)len, 0))
     return l_ret(tf, -EFAULT);
 
   int issock = l_is_socket(p, fd);
   if (issock < 0) return l_ret(tf, -EBADF);
   if (issock == 0) return l_ret(tf, -ENOTSOCK);
+
+  if (udest != 0 && dlen > 0) {
+    struct socket_pcb *pcb = file_socket_pcb(p, fd);
+    if (!pcb) return l_ret(tf, -EOPNOTSUPP);
+    if (pcb->protocol == IP_PROTO_UDP) {
+      if (dlen < 8 || dlen > 128) return l_ret(tf, -EINVAL);
+      uint8_t ksa[28];
+      int cpy = dlen < 28 ? (int)dlen : 28;
+      if (l_copy_from_user(p, ksa, udest, (uint64_t)cpy) != 0)
+        return l_ret(tf, -EFAULT);
+      uint16_t fam = (uint16_t)(ksa[0] | ((uint16_t)ksa[1] << 8));
+      if (len > UDP_MAX_PAYLOAD) return l_ret(tf, -EMSGSIZE);
+      uint8_t kpay[1500];
+      if (len > 0 && l_copy_from_user(p, kpay, ubuf, (uint64_t)len) != 0)
+        return l_ret(tf, -EFAULT);
+      uint16_t port_host = (uint16_t)(((uint16_t)ksa[2] << 8) | ksa[3]);
+      if (fam == NET_AF_INET6) {
+        if (dlen < 28) return l_ret(tf, -EINVAL);
+        return l_ret(tf, net_socket_sendto6(pcb, kpay, (uint32_t)len, ksa + 8, port_host));
+      }
+      if (fam == K_AF_INET) {
+        uint32_t ip_be = (uint32_t)ksa[4] | ((uint32_t)ksa[5] << 8) |
+                         ((uint32_t)ksa[6] << 16) | ((uint32_t)ksa[7] << 24);
+        return l_ret(tf, net_socket_sendto(pcb, kpay, (uint32_t)len, ip_be, port_host));
+      }
+      return l_ret(tf, -EAFNOSUPPORT);
+    }
+  }
 
   int saved = -1;
   if (flags & K_MSG_DONTWAIT) {
@@ -627,7 +709,51 @@ static int l_fd_recvfrom(struct process *p, struct trap_frame *tf) {
     /* Best effort, like Linux for a connected socket: the peer's name.  A
      * socket with no peer leaves the address untouched. */
     if (linux_netlink_is(p, fd)) (void)l_nl_name_out(p, fd, 0, usrc, ulenp); /* C1-k4 */
-    else (void)file_sockname_user(p, fd, 1, usrc, ulenp);
+    else {
+      struct socket_pcb *pcb = file_socket_pcb(p, fd);
+      if (pcb && pcb->family == NET_AF_INET6) {
+        uint32_t cap = 0;
+        if (l_copy_from_user(p, &cap, ulenp, sizeof cap) == 0 && (int32_t)cap >= 0) {
+          uint8_t sa6[28];
+          int got_name = 0;
+          if (pcb->protocol == IP_PROTO_UDP && pcb->last_rx_port != 0) {
+            for (int i = 0; i < 28; i++) sa6[i] = 0;
+            sa6[0] = NET_AF_INET6;
+            sa6[2] = (uint8_t)(pcb->last_rx_port >> 8);
+            sa6[3] = (uint8_t)(pcb->last_rx_port & 0xFF);
+            for (int i = 0; i < 16; i++) sa6[8 + i] = pcb->last_rx_ip6[i];
+            got_name = 1;
+          } else if (net_socket_getname6(pcb, 1, sa6) == 0) {
+            got_name = 1;
+          }
+          if (got_name) {
+            uint32_t n = cap < 28u ? cap : 28u;
+            if (n > 0) (void)l_copy_to_user(p, usrc, sa6, n);
+            uint32_t full = 28;
+            (void)l_copy_to_user(p, ulenp, &full, sizeof full);
+          }
+        }
+      } else if (pcb && pcb->protocol == IP_PROTO_UDP && pcb->last_rx_port != 0) {
+        uint32_t cap = 0;
+        if (l_copy_from_user(p, &cap, ulenp, sizeof cap) == 0 && (int32_t)cap >= 0) {
+          uint8_t sa[16];
+          for (int i = 0; i < 16; i++) sa[i] = 0;
+          sa[0] = NET_AF_INET;
+          sa[2] = (uint8_t)(pcb->last_rx_port >> 8);
+          sa[3] = (uint8_t)(pcb->last_rx_port & 0xFF);
+          sa[4] = (uint8_t)(pcb->last_rx_ip & 0xFF);
+          sa[5] = (uint8_t)((pcb->last_rx_ip >> 8) & 0xFF);
+          sa[6] = (uint8_t)((pcb->last_rx_ip >> 16) & 0xFF);
+          sa[7] = (uint8_t)((pcb->last_rx_ip >> 24) & 0xFF);
+          uint32_t n = cap < 16u ? cap : 16u;
+          if (n > 0) (void)l_copy_to_user(p, usrc, sa, n);
+          uint32_t full = 16;
+          (void)l_copy_to_user(p, ulenp, &full, sizeof full);
+        }
+      } else {
+        (void)file_sockname_user(p, fd, 1, usrc, ulenp);
+      }
+    }
   }
   return l_ret(tf, r);
 }

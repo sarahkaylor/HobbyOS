@@ -2,6 +2,7 @@
 
 #include "unit_test.h"
 #include "net.h"
+#include "frame.h"
 #include "fs.h"
 #include "process.h"
 #include "timer.h"
@@ -898,6 +899,271 @@ static void test_net_windowed_tx_and_teardown(void) {
   net_set_ip(0x0F02000Au, 0x00FFFFFFu, 0x0202000Au);
 }
 
+static void test_net_dynamic_slab_and_zero_leak(void) {
+  extern void net_test_set_tx_suppress(int on);
+  uart_puts("  Running test_net_dynamic_slab_and_zero_leak...\n");
+  tests_run++;
+  net_test_set_tx_suppress(1);
+
+  int base_in_use = net_sockets_in_use();
+  int base_free = frame_free_count();
+  int cap = MAX_SOCKETS - base_in_use;
+  if (cap > 64) cap = 64;
+  ASSERT(cap >= 60);
+
+  static struct socket_pcb *pcbs[MAX_SOCKETS];
+  int created = 0;
+  for (int i = 0; i < cap; i++) {
+    int proto = (i & 1) ? IP_PROTO_UDP : IP_PROTO_TCP;
+    pcbs[i] = net_socket_create(proto);
+    ASSERT(pcbs[i] != 0);
+    created++;
+    if (proto == IP_PROTO_UDP) {
+      EXPECT_EQ((pcbs[i]->tx_buf == 0), 1);
+      EXPECT_EQ(pcbs[i]->tx_buf_size, 0u);
+    }
+    EXPECT_EQ(pcbs[i]->rx_buf_size, (uint32_t)NET_DEFAULT_RX_BUF);
+  }
+  EXPECT_EQ(net_sockets_in_use(), base_in_use + created);
+
+  /* Listener skips tx_buf and frees rx_buf */
+  EXPECT_EQ(net_socket_bind(pcbs[0], 0, 9300), 0);
+  EXPECT_EQ(net_socket_listen(pcbs[0], 4), 0);
+  EXPECT_EQ((pcbs[0]->tx_buf == 0), 1);
+  EXPECT_EQ((pcbs[0]->rx_buf == 0), 1);
+
+  /* SO_RCVBUF / SO_SNDBUF clamp [4096, 4 MiB] */
+  int v = 512, vlen = (int)sizeof(v);
+  EXPECT_EQ(net_socket_setsockopt(pcbs[2], 1 /* SOL_SOCKET */, 8 /* SO_RCVBUF */, &v, 4), 0);
+  EXPECT_EQ(net_socket_getsockopt(pcbs[2], 1, 8, &v, &vlen), 0);
+  EXPECT_EQ(v, 4096);
+  v = 16 * 1024 * 1024;
+  EXPECT_EQ(net_socket_setsockopt(pcbs[2], 1, 8, &v, 4), 0);
+  EXPECT_EQ(net_socket_getsockopt(pcbs[2], 1, 8, &v, &vlen), 0);
+  EXPECT_EQ(v, (int)NET_MAX_SOCK_BUF);
+
+  /* RDMA 7777 & NFS 2049 auto-preserve 4 MiB RX ring */
+  EXPECT_EQ(net_socket_connect_start(pcbs[1], htonl(0x0A000202u), 2049), 0);
+  EXPECT_EQ(pcbs[1]->rx_buf_size, (uint32_t)SOCKET_RX_BUF_SIZE);
+  EXPECT_EQ(net_socket_set_bufsize(pcbs[3], 64 * 1024, 0), 0);
+  EXPECT_EQ(pcbs[3]->rx_buf_size, 65536u);
+  EXPECT_EQ(net_socket_connect_start(pcbs[3], htonl(0x0A000210u), 7777), 0);
+  EXPECT_EQ(pcbs[3]->rx_buf_size, (uint32_t)SOCKET_RX_BUF_SIZE);
+
+  for (int i = 0; i < created; i++) {
+    net_socket_close(pcbs[i]);
+  }
+  EXPECT_EQ(net_sockets_in_use(), base_in_use);
+  EXPECT_EQ(frame_free_count(), base_free);
+  net_test_set_tx_suppress(0);
+}
+
+static void test_net_cc_reno_cubic_and_ooo(void) {
+  extern uint32_t net_test_syn_rcvd_seq(uint16_t local_port, uint16_t remote_port);
+  extern void net_test_set_tx_suppress(int on);
+  uart_puts("  Running test_net_cc_reno_cubic_and_ooo...\n");
+  tests_run++;
+  net_test_set_tx_suppress(1);
+
+  int base_free = frame_free_count();
+  uint32_t local = 0x0F32A8C0u;
+  uint32_t peer = 0x0232A8C0u;
+  net_set_ip(local, 0x00FFFFFFu, peer);
+
+  struct socket_pcb *lp = net_socket_create(IP_PROTO_TCP);
+  ASSERT(lp != 0);
+  EXPECT_EQ(net_socket_bind(lp, 0, 9301), 0);
+  EXPECT_EQ(net_socket_listen(lp, 4), 0);
+
+  char algo[16] = {0};
+  int alen = (int)sizeof(algo);
+  EXPECT_EQ(net_socket_getsockopt(lp, K_IPPROTO_TCP, 13 /* TCP_CONGESTION */, algo, &alen), 0);
+  EXPECT_EQ(algo[0], 'c');
+  EXPECT_EQ(net_socket_setsockopt(lp, K_IPPROTO_TCP, 13, "reno", 4), 0);
+  alen = (int)sizeof(algo);
+  EXPECT_EQ(net_socket_getsockopt(lp, K_IPPROTO_TCP, 13, algo, &alen), 0);
+  EXPECT_EQ(algo[0], 'r');
+  EXPECT_EQ(net_socket_setsockopt(lp, K_IPPROTO_TCP, 13, "nope", 4), -ENOENT);
+
+  uint8_t pkt[256];
+  uint32_t plen = 0;
+  build_remote_tcp_pkt(pkt, peer, local, 52001, 9301, 1000, 0, 0x02, 65535, NULL, 0, NULL, 0, &plen);
+  net_rx_packet(pkt, plen);
+  uint32_t srv_seq = net_test_syn_rcvd_seq(9301, 52001);
+  ASSERT(srv_seq != 0);
+  build_remote_tcp_pkt(pkt, peer, local, 52001, 9301, 1001, srv_seq, 0x10, 65535, NULL, 0, NULL, 0, &plen);
+  net_rx_packet(pkt, plen);
+
+  struct socket_pcb *sp = NULL;
+  EXPECT_EQ(net_socket_accept(lp, &sp), 0);
+  ASSERT(sp != NULL);
+  EXPECT_EQ(sp->cwnd, 10u * TCP_MAX_PAYLOAD);
+  EXPECT_EQ(sp->cc_algo, (uint8_t)TCP_CC_RENO);
+
+  static uint8_t data[20480];
+  for (int i = 0; i < 20480; i++) data[i] = (uint8_t)(i & 0xFF);
+  EXPECT_EQ(net_socket_send(sp, data, sizeof(data)), (int)sizeof(data));
+  EXPECT_EQ(sp->tx_nxt - sp->tx_una, 10u * TCP_MAX_PAYLOAD);
+
+  /* 3 dup ACKs -> TCP_CA_RECOVERY */
+  for (int d = 0; d < 3; d++) {
+    build_remote_tcp_pkt(pkt, peer, local, 52001, 9301, 1001, srv_seq, 0x10, 65535, NULL, 0, NULL, 0, &plen);
+    net_rx_packet(pkt, plen);
+  }
+  EXPECT_EQ(sp->cc_state, (uint8_t)TCP_CA_RECOVERY);
+  EXPECT_EQ(sp->ssthresh, 5u * TCP_MAX_PAYLOAD);
+
+  /* Partial ACK stays in RECOVERY */
+  build_remote_tcp_pkt(pkt, peer, local, 52001, 9301, 1001, srv_seq + TCP_MAX_PAYLOAD,
+                       0x10, 65535, NULL, 0, NULL, 0, &plen);
+  net_rx_packet(pkt, plen);
+  EXPECT_EQ(sp->cc_state, (uint8_t)TCP_CA_RECOVERY);
+
+  /* Full ACK exits RECOVERY */
+  build_remote_tcp_pkt(pkt, peer, local, 52001, 9301, 1001, sp->recover_seq,
+                       0x10, 65535, NULL, 0, NULL, 0, &plen);
+  net_rx_packet(pkt, plen);
+  EXPECT_EQ(sp->cc_state, (uint8_t)TCP_CA_OPEN);
+
+  /* RTO -> TCP_CA_LOSS */
+  sp->tx_last_sent_ms = timer_get_ms() - 500u;
+  net_socket_tick(sp);
+  EXPECT_EQ(sp->cc_state, (uint8_t)TCP_CA_LOSS);
+  EXPECT_EQ(sp->cwnd, (uint32_t)TCP_MAX_PAYLOAD);
+
+  /* OOO TCP RX reassembly */
+  uint8_t s1[40], s2[40];
+  for (int i = 0; i < 40; i++) { s1[i] = (uint8_t)('A' + (i % 26)); s2[i] = (uint8_t)('0' + (i % 10)); }
+  build_remote_tcp_pkt(pkt, peer, local, 52001, 9301, 1041, sp->seq, 0x18, 65535, NULL, 0, s2, 40, &plen);
+  net_rx_packet(pkt, plen);
+  EXPECT_EQ(net_socket_available(sp), 0);
+  build_remote_tcp_pkt(pkt, peer, local, 52001, 9301, 1001, sp->seq, 0x18, 65535, NULL, 0, s1, 40, &plen);
+  net_rx_packet(pkt, plen);
+  EXPECT_EQ(net_socket_available(sp), 80);
+  uint8_t rbuf[80];
+  EXPECT_EQ(net_socket_recv(sp, rbuf, 80), 80);
+  EXPECT_EQ(rbuf[0], 'A');
+  EXPECT_EQ(rbuf[40], '0');
+
+  net_socket_close(sp);
+  net_socket_close(lp);
+  EXPECT_EQ(frame_free_count(), base_free);
+  net_test_set_tx_suppress(0);
+  net_set_ip(0x0F02000Au, 0x00FFFFFFu, 0x0202000Au);
+}
+
+static void build_kernel_icmpv6_pkt(uint8_t *f, const uint8_t src[16], const uint8_t dst[16],
+                                    const uint8_t *l4, uint16_t l4_len, uint32_t *out_len) {
+  struct eth_hdr *eth = (struct eth_hdr *)f;
+  struct ipv6_hdr *ip6 = (struct ipv6_hdr *)(f + sizeof(struct eth_hdr));
+  for (int i = 0; i < 6; i++) { eth->dst_mac[i] = 0x52; eth->src_mac[i] = (uint8_t)(0xB0 + i); }
+  eth->type = htons(ETH_TYPE_IPV6);
+  ip6->vtc_flow = htonl(0x60000000u);
+  ip6->payload_len = htons(l4_len);
+  ip6->next_hdr = IP_PROTO_ICMPV6;
+  ip6->hop_limit = 255;
+  for (int i = 0; i < 16; i++) { ip6->src_ip[i] = src[i]; ip6->dst_ip[i] = dst[i]; }
+  uint8_t *dst_l4 = f + sizeof(struct eth_hdr) + sizeof(struct ipv6_hdr);
+  for (uint16_t i = 0; i < l4_len; i++) dst_l4[i] = l4[i];
+  struct icmpv6_hdr *ic = (struct icmpv6_hdr *)dst_l4;
+  ic->checksum = 0;
+  ic->checksum = ipv6_checksum(src, dst, IP_PROTO_ICMPV6, ic, l4_len);
+  *out_len = (uint32_t)(sizeof(struct eth_hdr) + sizeof(struct ipv6_hdr) + l4_len);
+}
+
+static void test_net_ipv6_ndp_icmpv6_dualstack(void) {
+  extern void net_test_set_tx_suppress(int on);
+  uart_puts("  Running test_net_ipv6_ndp_icmpv6_dualstack...\n");
+  tests_run++;
+  net_test_set_tx_suppress(1);
+
+  int base_free = frame_free_count();
+  uint8_t ll[16] = {0};
+  EXPECT_EQ(net_get_ipv6_ll(ll), 0);
+  EXPECT_EQ(ll[0], 0xFE);
+  EXPECT_EQ(ll[1], 0x80);
+
+  uint8_t lo6[16] = {0};
+  lo6[15] = 1;
+  EXPECT_EQ((net_ping6(lo6, 1, 1, 50) >= 0), 1);
+
+  /* RA SLAAC */
+  uint8_t rtr_ll[16] = {0xFE,0x80,0,0,0,0,0,0, 0x02,0,0,0xFF,0xFE,0,0,1};
+  uint8_t all_nodes[16] = {0xFF,0x02,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+  uint8_t ra[16 + 8 + 32];
+  for (unsigned i = 0; i < sizeof(ra); i++) ra[i] = 0;
+  struct icmpv6_hdr *ric = (struct icmpv6_hdr *)ra;
+  ric->type = ICMPV6_RA;
+  ric->ra.cur_hop_limit = 64;
+  ric->ra.router_lifetime = htons(1800);
+  ra[16] = NDP_OPT_SRC_LLADDR; ra[17] = 1;
+  ra[18] = 0x02; ra[19] = 0x10; ra[20] = 0x20; ra[21] = 0x30; ra[22] = 0x40; ra[23] = 0x01;
+  struct ndp_opt_prefix_info *popt = (struct ndp_opt_prefix_info *)(ra + 24);
+  popt->type = NDP_OPT_PREFIX_INFO;
+  popt->len = 4;
+  popt->prefix_len = 64;
+  popt->flags = 0xC0;
+  popt->valid_lifetime = htonl(86400);
+  popt->prefix[0] = 0x20; popt->prefix[1] = 0x01; popt->prefix[2] = 0x0D; popt->prefix[3] = 0xB8;
+  uint8_t pkt[256];
+  uint32_t plen = 0;
+  build_kernel_icmpv6_pkt(pkt, rtr_ll, all_nodes, ra, sizeof(ra), &plen);
+  net_rx_packet(pkt, plen);
+  uint8_t g6[16] = {0};
+  EXPECT_EQ(net_get_ipv6(g6), 0);
+  EXPECT_EQ(g6[0], 0x20);
+  EXPECT_EQ(g6[3], 0xB8);
+
+  /* NDP cache LRU eviction > 128 */
+  uint8_t mac_got[6] = {0};
+  EXPECT_EQ(ndp_cache_lookup(rtr_ll, mac_got), 1);
+  uint8_t cold0[16] = {0xFE,0x80,0,0,0,0,0,0, 0,0,0,0,0,0,2,1};
+  for (int i = 0; i < 150; i++) {
+    uint8_t ip[16] = {0xFE,0x80,0,0,0,0,0,0, 0,0,0,0,0,0,2,(uint8_t)(i + 1)};
+    uint8_t mac[6] = {0x02,0x44,0x55,0x66,(uint8_t)(i >> 8),(uint8_t)i};
+    ndp_cache_update(ip, mac);
+    if ((i & 31) == 31) (void)ndp_cache_lookup(rtr_ll, mac_got);
+  }
+  EXPECT_EQ(ndp_cache_lookup(rtr_ll, mac_got), 1);
+  EXPECT_EQ(ndp_cache_lookup(cold0, mac_got), 0);
+
+  /* ::1 TCPv6 & dual-stack ::ffff:127.0.0.1 */
+  uint8_t any6[16] = {0};
+  struct socket_pcb *lp = net_socket_create_family(NET_AF_INET6, IP_PROTO_TCP);
+  ASSERT(lp != NULL);
+  EXPECT_EQ(net_socket_bind6(lp, any6, 9302), 0);
+  EXPECT_EQ(net_socket_listen(lp, 4), 0);
+
+  struct socket_pcb *c6 = net_socket_create_family(NET_AF_INET6, IP_PROTO_TCP);
+  EXPECT_EQ(net_socket_connect6(c6, lo6, 9302), 0);
+  struct socket_pcb *s6 = NULL;
+  EXPECT_EQ(net_socket_accept(lp, &s6), 0);
+  ASSERT(s6 != NULL);
+  EXPECT_EQ(net_socket_send(c6, "v6", 2), 2);
+  char b6[4] = {0};
+  EXPECT_EQ(net_socket_recv(s6, b6, 4), 2);
+  EXPECT_EQ(b6[0], 'v');
+  EXPECT_EQ(b6[1], '6');
+
+  struct socket_pcb *c4 = net_socket_create_family(NET_AF_INET, IP_PROTO_TCP);
+  EXPECT_EQ(net_socket_connect_lo(c4, htonl(0x7F000001u), htons(9302)), 1);
+  struct socket_pcb *s4 = NULL;
+  EXPECT_EQ(net_socket_accept(lp, &s4), 0);
+  ASSERT(s4 != NULL);
+  uint8_t sa6[28];
+  EXPECT_EQ(net_socket_getname6(s4, 1, sa6), 0);
+  EXPECT_EQ(sa6[18], 0xFF);
+  EXPECT_EQ(sa6[20], 127);
+
+  net_socket_close(c6);
+  net_socket_close(s6);
+  net_socket_close(c4);
+  net_socket_close(s4);
+  net_socket_close(lp);
+  EXPECT_EQ(frame_free_count(), base_free);
+  net_test_set_tx_suppress(0);
+}
+
 void net_test_suite(void) {
   uart_puts("Running net stack tests...\n");
   net_test();
@@ -910,6 +1176,9 @@ void net_test_suite(void) {
   test_net_arp_cache_lru();
   test_net_remote_bind_listen_accept();
   test_net_windowed_tx_and_teardown();
+  test_net_dynamic_slab_and_zero_leak();
+  test_net_cc_reno_cubic_and_ooo();
+  test_net_ipv6_ndp_icmpv6_dualstack();
 }
 
 #endif
