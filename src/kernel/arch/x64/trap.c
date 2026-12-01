@@ -5450,6 +5450,15 @@ static void general_interrupt_inner(struct trap_frame *tf) {
     if (ipicur && !ipicur->is_kernel_process && (tf->cs & 3) != 3) {
       return;
     }
+    if (kernel_preempt_count() != 0) {
+      return;
+    }
+    if (ipicur && ipicur->is_kernel_process) {
+      extern int blk_token_is_held_by(int pid);
+      if (blk_token_is_held_by(ipicur->pid)) {
+        return;
+      }
+    }
     schedule(tf, 1);
   } else if (tf->vector == 0x84) {
     /* C1-k6 (docs/cp-k6.md §1): this CPU's high-resolution one-shot.

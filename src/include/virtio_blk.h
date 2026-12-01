@@ -154,6 +154,11 @@ int blk_data_rw_vec(uint64_t sector, void *const *bufs, uint32_t nbuf,
 /* cp/ext2w diagnostics: namespace-2 commands issued and sectors moved. */
 void blk_data_stats(uint64_t *cmds, uint64_t *sectors, uint32_t *max_sectors);
 
+/* Returns 1 if `pid` currently owns the shared block-request token (`blk_tok`),
+ * 0 otherwise (always 0 on ARM). Used to avoid preempting the active disk
+ * token holder onto a CPU pool where waiters spin unpreemptably. */
+int blk_token_is_held_by(int pid);
+
 #ifdef KERNEL_MODE_UNIT_TEST
 /**
  * M6/L69 test seam (unit tier only): make the device reproduce QEMU's aborted

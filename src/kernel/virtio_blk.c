@@ -2222,6 +2222,14 @@ static void blk_token_release(void) {
   }
 }
 
+int blk_token_is_held_by(int pid) {
+  if (pid < 0) return 0;
+  return (__atomic_load_n(&blk_in_use, __ATOMIC_ACQUIRE) &&
+          __atomic_load_n(&blk_tok_pid, __ATOMIC_ACQUIRE) == (int32_t)pid)
+             ? 1
+             : 0;
+}
+
 /* L78: bounded token wait (see the prototype).  It polls with a pause until
  * the deadline (cp-fat: it used to halt after ~200 polls, and a halt whose
  * wake never comes has no deadline at all); a kernel-thread caller stays
@@ -3104,4 +3112,5 @@ void blk_data_stats(uint64_t *cmds, uint64_t *sectors, uint32_t *max_sectors) {
 /* cp-fat: the ARM transport has no shared token holder to name. */
 void blk_token_diag_row(const char *why) { (void)why; }
 void blk_token_wait_row(void) {}
+int blk_token_is_held_by(int pid) { (void)pid; return 0; }
 #endif
