@@ -1532,10 +1532,13 @@ static void *x11_thread_fn(void *arg) {
     if (pfds[0].revents & (POLLIN | POLLERR | POLLHUP)) {
       for (;;) {
         uint8_t pkt[32];
-        ssize_t peek = recv(x.fd, pkt, 1, MSG_PEEK);
-        if (peek < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+        ssize_t r0;
+        do {
+          r0 = recv(x.fd, pkt, 1, 0);
+        } while (r0 < 0 && errno == EINTR);
+        if (r0 < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
           break;
-        if (peek <= 0 || x11_read_exact(&x, pkt, 32, 1000) != 0) {
+        if (r0 <= 0 || x11_read_exact(&x, pkt + 1, 31, 1000) != 0) {
           /* X11 server disconnected -> clean up and reconnect later. */
           x11_close_conn(&x);
           pthread_mutex_lock(&b->mu);
