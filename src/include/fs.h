@@ -145,6 +145,7 @@ struct file {
      inside that region's rendered line.  A line is < 192 bytes by
      construction, so 8 bits are enough. */
   uint32_t maps_cursor;
+  struct vfs_mount *vfs_mnt;       /**< VFS mount serving this fd (NULL for virtual/IPC fds) */
   union {
     struct {
       struct fat16_dir_entry entry; /**< FAT16 directory entry copy */
@@ -491,6 +492,7 @@ void file_locks_release_pid(int pid);
  * with zero fill, shrinks by freeing whole trailing clusters.  Returns 0
  * or -errno (EBADF/ESPIPE/EINVAL/ENOSPC). */
 int file_ftruncate(struct process *p, int fd, int64_t length);
+int file_fsync(struct process *p, int fd);
 
 /* SYS_SELECT engine (F1.2).  Returns the number of ready descriptors with
  * the masks rewritten to hold only the ready fds; 0 on timeout; -2 when the

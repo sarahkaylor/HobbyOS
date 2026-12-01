@@ -1,4 +1,5 @@
 #include "fs.h"
+#include "vfs.h"
 #include "virtio_blk.h"
 #include "blk_cache.h"
 #include "frame.h"
@@ -1795,6 +1796,10 @@ int fat16_unlink(const char* filename) {
     return -1;
   }
   ylock_release(&fat_lock);
+  {
+    struct vfs_mount *m = vfs_resolve_mount("/", 0);
+    if (m && m->type == VFS_FS_FAT16) vfs_dcache_invalidate_path(m, abs_path);
+  }
   return 0;
 }
 
@@ -1911,6 +1916,10 @@ int fat16_rmdir(const char *path) {
      plus any that spill into the previous sector). */
   int r = lfn_del_entry(sector, offset);
   ylock_release(&fat_lock);
+  if (r == 0) {
+    struct vfs_mount *m = vfs_resolve_mount("/", 0);
+    if (m && m->type == VFS_FS_FAT16) vfs_dcache_invalidate_path(m, abs_path);
+  }
   return r == 0 ? 0 : -EIO;
 }
 
@@ -2098,6 +2107,10 @@ int fat16_rename(const char* oldname, const char* newname) {
         return -1;
       }
       ylock_release(&fat_lock);
+      {
+        struct vfs_mount *m = vfs_resolve_mount("/", 0);
+        if (m && m->type == VFS_FS_FAT16) vfs_dcache_invalidate_mount(m);
+      }
       return 0;
     }
     ylock_release(&fat_lock);
@@ -2132,6 +2145,10 @@ int fat16_rename(const char* oldname, const char* newname) {
       }
       ylock_release(&fat_lock);
       return -1;
+    }
+    {
+      struct vfs_mount *m = vfs_resolve_mount("/", 0);
+      if (m && m->type == VFS_FS_FAT16) vfs_dcache_invalidate_mount(m);
     }
     return 0;
   }
@@ -2189,6 +2206,10 @@ int fat16_rename(const char* oldname, const char* newname) {
 
   if (is_dir) {
     (void)update_dotdot(entry.start_cluster, new_parent.start_cluster);
+  }
+  {
+    struct vfs_mount *m = vfs_resolve_mount("/", 0);
+    if (m && m->type == VFS_FS_FAT16) vfs_dcache_invalidate_mount(m);
   }
   return 0;
 }
@@ -2283,6 +2304,10 @@ int fat16_mkdir(const char *path) {
     }
   }
 
+  {
+    struct vfs_mount *m = vfs_resolve_mount("/", 0);
+    if (m && m->type == VFS_FS_FAT16) vfs_dcache_invalidate_path(m, abs_path);
+  }
   return 0;
 }
 
@@ -3630,4 +3655,496 @@ int fat16_getdents64(struct file *f, int start_index, void *ubuf, int bufsize) {
   ylock_release(&fat_lock);
   f->fat16.cursor = current_idx; /* resume position for a subsequent call */
   return used;
+}
+
+/* ==================================================================== */
+/* Unified VFS ops adapter for FAT16                                    */
+/* ==================================================================== */
+
+#ifndef O_CREAT
+#define O_CREAT     0x40
+#define O_EXCL      0x80
+#define O_TRUNC     0x200
+#endif
+#ifndef O_DIRECTORY
+#define O_DIRECTORY 0x10000
+#endif
+
+#ifndef K_DEV_FAT16
+#define K_DEV_FAT16 0x00000101u
+#endif
+
+static void fat16_stat_fill(struct k_stat *st, unsigned long dev,
+                            unsigned long ino, unsigned long mode, long size) {
+  st->st_dev = dev;
+  st->st_ino = ino;
+  st->st_mode = mode;
+  st->st_nlink = 1;
+  st->st_uid = 0;
+  st->st_gid = 0;
+  st->st_rdev = 0;
+  st->st_size = size;
+  st->st_blksize = 512;
+  st->st_blocks = (size + 511) / 512;
+  st->st_atime = st->st_mtime = st->st_ctime = 0;
+}
+
+static unsigned long fat16_vfs_synth_ino(uint32_t dir_sector,
+                                         uint32_t dir_offset) {
+  return ((unsigned long)dir_sector << 4) | (dir_offset & 0xF);
+}
+
+static void fat16_vfs_scpy(char *dst, int cap, const char *src) {
+  if (!dst || cap <= 0) return;
+  int i = 0;
+  if (src) {
+    while (src[i] && i < cap - 1) {
+      dst[i] = src[i];
+      i++;
+    }
+  }
+  dst[i] = '\0';
+}
+
+static int fat16_vfs_open(struct vfs_mount *mnt, const char *rel, int flags,
+                          int mode, struct file *f, char *redir,
+                          int redir_cap) {
+  (void)mnt;
+  (void)mode;
+  (void)redir;
+  (void)redir_cap;
+  if (!rel || !f) return -EINVAL;
+
+  if (flags & O_DIRECTORY) {
+    if (fat16_open_dir(rel, f) != 0) return -ENOENT;
+    f->open_flags = (uint32_t)flags;
+    return 0;
+  }
+
+  struct fat16_dir_entry probe_entry;
+  int exists = (fat16_resolve_path(rel, &probe_entry, 0, 0) == 0);
+
+  if (!exists && !(flags & O_CREAT)) return -ENOENT;
+
+  if (exists && (probe_entry.attr & 0x10)) {
+    if ((flags & 3) || (flags & (O_CREAT | O_EXCL | O_TRUNC))) return -EISDIR;
+    if (fat16_open_dir(rel, f) != 0) return -ENOENT;
+    f->open_flags = (uint32_t)flags;
+    return 0;
+  }
+
+  int orc = fat16_open_ex(rel, f,
+                          ((flags & O_CREAT) && (flags & O_EXCL)) ? 1 : 0);
+  if (orc == -2) return -EEXIST;
+  if (orc != 0) return -ENOENT;
+
+  f->open_flags = (uint32_t)flags;
+  if (exists && (flags & O_TRUNC)) {
+    (void)fat16_truncate(f);
+  }
+  return 0;
+}
+
+static int fat16_vfs_close(struct vfs_mount *mnt, struct file *f) {
+  (void)mnt;
+  if (!f) return -EBADF;
+  if (f->type == FILE_TYPE_FAT16) return fat16_close(f);
+  return 0;
+}
+
+static int fat16_vfs_read(struct vfs_mount *mnt, struct file *f, void *buf,
+                          int size) {
+  (void)mnt;
+  if (!f) return -EBADF;
+  if (f->type == FILE_TYPE_FAT16DIR) return -EISDIR;
+  if (f->type != FILE_TYPE_FAT16) return -EBADF;
+  return fat16_read(f, buf, size);
+}
+
+static int fat16_vfs_write(struct vfs_mount *mnt, struct file *f,
+                           const void *buf, int size) {
+  (void)mnt;
+  if (!f) return -EBADF;
+  if (f->type == FILE_TYPE_FAT16DIR) return -EISDIR;
+  if (f->type != FILE_TYPE_FAT16) return -EBADF;
+  {
+    const char *pp = f->path;
+    int is_log = 0;
+    if (pp[0] == '/' && pp[1] == 'R' && pp[2] == 'W' && pp[3] == '_' &&
+        pp[4] == 'H' && pp[5] == 'O' && pp[6] == 'M' && pp[7] == 'E' &&
+        pp[8] == '/' && pp[9] == 'P' && pp[10] == 'l' && pp[11] == 'a' &&
+        pp[12] == 'y' && pp[13] == 'e' && pp[14] == 'r')
+      is_log = 1;
+    if (is_log) {
+      static int fl_rows;
+      if (fl_rows < 400) {
+        fl_rows++;
+        const uint8_t *b8 = (const uint8_t *)buf;
+        int allz = 1;
+        for (int i = 0; i < size; i++) {
+          if (b8[i]) { allz = 0; break; }
+        }
+        struct kline kl;
+        kl_init(&kl);
+        kl_s(&kl, "[FLOG] off=");
+        kl_i(&kl, (long)f->fat16.cursor);
+        kl_s(&kl, " n=");
+        kl_i(&kl, size);
+        kl_s(&kl, " allzero=");
+        kl_i(&kl, allz);
+        kl_s(&kl, " head=");
+        for (int i = 0; i < 12 && i < size; i++) {
+          char hx[3];
+          const char *H = "0123456789abcdef";
+          uint8_t v = b8[i];
+          hx[0] = H[v >> 4];
+          hx[1] = H[v & 15];
+          hx[2] = 0;
+          kl_s(&kl, hx);
+        }
+        kl_c(&kl, '\n');
+        kl_emit(&kl);
+      }
+    }
+  }
+  int wr = fat16_write(f, buf, size);
+  if (wr > 0 && f->fat16.cursor >= (uint32_t)wr) {
+    file_obj_note_write(f->fat16.entry.start_cluster,
+                        f->fat16.cursor - (uint32_t)wr, (uint32_t)wr,
+                        f->fat16.entry.file_size);
+  }
+  if (wr > 0) file_obj_invalidate_all();
+  return wr;
+}
+
+static int fat16_vfs_stat(struct vfs_mount *mnt, const char *rel, int follow,
+                          struct k_stat *st, char *redir, int redir_cap) {
+  (void)mnt;
+  (void)follow;
+  (void)redir;
+  (void)redir_cap;
+  if (!rel || !st) return -EINVAL;
+  struct fat16_dir_entry entry;
+  uint32_t sector = 0, offset = 0;
+  if (fat16_resolve_path(rel, &entry, &sector, &offset) != 0)
+    return -ENOENT;
+  fat16_stat_fill(st, K_DEV_FAT16, fat16_vfs_synth_ino(sector, offset),
+                  (entry.attr & 0x10) ? (K_S_IFDIR | 0755) : (K_S_IFREG | 0755),
+                  entry.file_size);
+  long ts = (long)fat16_entry_epoch(&entry);
+  st->st_atime = st->st_mtime = st->st_ctime = ts;
+  return 0;
+}
+
+static int fat16_vfs_fstat(struct vfs_mount *mnt, struct file *f,
+                           struct k_stat *st) {
+  (void)mnt;
+  if (!f || !st) return -EBADF;
+  if (f->type == FILE_TYPE_FAT16DIR) {
+    fat16_stat_fill(st, K_DEV_FAT16,
+                    fat16_vfs_synth_ino(f->fat16.dir_sector, f->fat16.dir_offset),
+                    K_S_IFDIR | 0755, 0);
+    return 0;
+  }
+  if (f->type != FILE_TYPE_FAT16) return -EBADF;
+  fat16_stat_fill(st, K_DEV_FAT16,
+                  fat16_vfs_synth_ino(f->fat16.dir_sector, f->fat16.dir_offset),
+                  (f->fat16.entry.attr & 0x10) ? (K_S_IFDIR | 0755)
+                                               : (K_S_IFREG | 0755),
+                  f->fat16.entry.file_size);
+  long ts = (long)fat16_entry_epoch(&f->fat16.entry);
+  st->st_atime = st->st_mtime = st->st_ctime = ts;
+  return 0;
+}
+
+static int fat16_vfs_setattr(struct vfs_mount *mnt, const char *rel, int follow,
+                             const struct vfs_setattr *sa, char *redir,
+                             int redir_cap) {
+  (void)mnt;
+  (void)follow;
+  (void)redir;
+  (void)redir_cap;
+  if (!rel || !sa) return -EINVAL;
+  struct fat16_dir_entry entry;
+  if (fat16_resolve_path(rel, &entry, 0, 0) != 0) return -ENOENT;
+  if ((sa->valid & VFS_SA_UID) && sa->uid != 0) return -EPERM;
+  if ((sa->valid & VFS_SA_GID) && sa->gid != 0) return -EPERM;
+  return 0;
+}
+
+static int fat16_vfs_fsetattr(struct vfs_mount *mnt, struct file *f,
+                              const struct vfs_setattr *sa) {
+  (void)mnt;
+  if (!f || !sa) return -EBADF;
+  if ((sa->valid & VFS_SA_UID) && sa->uid != 0) return -EPERM;
+  if ((sa->valid & VFS_SA_GID) && sa->gid != 0) return -EPERM;
+  return 0;
+}
+
+static int fat16_vfs_access(struct vfs_mount *mnt, const char *rel, int mode,
+                            int follow, char *redir, int redir_cap) {
+  (void)mnt;
+  (void)mode;
+  (void)follow;
+  (void)redir;
+  (void)redir_cap;
+  if (!rel) return -EINVAL;
+  struct fat16_dir_entry entry;
+  if (fat16_resolve_path(rel, &entry, 0, 0) != 0) return -ENOENT;
+  return 0;
+}
+
+static int fat16_vfs_mkdir(struct vfs_mount *mnt, const char *rel, int mode,
+                           char *redir, int redir_cap) {
+  (void)mnt;
+  (void)mode;
+  (void)redir;
+  (void)redir_cap;
+  if (!rel) return -EINVAL;
+  struct fat16_dir_entry tmp;
+  if (fat16_resolve_path(rel, &tmp, 0, 0) == 0) return -EEXIST;
+  struct fat16_dir_entry parent;
+  char last[64];
+  if (fat16_resolve_parent(rel, &parent, last) != 0) return -ENOENT;
+  if (!(parent.attr & 0x10)) return -ENOTDIR;
+  return fat16_mkdir(rel) == 0 ? 0 : -EIO;
+}
+
+static int fat16_vfs_rmdir(struct vfs_mount *mnt, const char *rel,
+                           char *redir, int redir_cap) {
+  (void)mnt;
+  (void)redir;
+  (void)redir_cap;
+  if (!rel) return -EINVAL;
+  return fat16_rmdir(rel);
+}
+
+static int fat16_vfs_unlink(struct vfs_mount *mnt, const char *rel,
+                            char *redir, int redir_cap) {
+  (void)mnt;
+  (void)redir;
+  (void)redir_cap;
+  if (!rel) return -EINVAL;
+  struct fat16_dir_entry entry;
+  if (fat16_resolve_path(rel, &entry, 0, 0) != 0) return -ENOENT;
+  if (entry.attr & 0x10) return -EISDIR;
+  return fat16_unlink(rel) == 0 ? 0 : -EIO;
+}
+
+static int fat16_vfs_rename(struct vfs_mount *mnt, const char *old_rel,
+                            const char *new_rel, int flags) {
+  (void)mnt;
+  if (!old_rel || !new_rel) return -EINVAL;
+  if (flags != 0) return -EINVAL;
+  struct fat16_dir_entry entry;
+  if (fat16_resolve_path(old_rel, &entry, 0, 0) != 0) return -ENOENT;
+  return fat16_rename(old_rel, new_rel) == 0 ? 0 : -EIO;
+}
+
+static int fat16_vfs_link(struct vfs_mount *mnt, const char *old_rel,
+                          const char *new_rel) {
+  (void)mnt;
+  (void)old_rel;
+  (void)new_rel;
+  return -EPERM;
+}
+
+static int fat16_vfs_symlink(struct vfs_mount *mnt, const char *target,
+                             const char *link_rel, char *redir,
+                             int redir_cap) {
+  (void)mnt;
+  (void)target;
+  (void)link_rel;
+  (void)redir;
+  (void)redir_cap;
+  return -EPERM;
+}
+
+static int fat16_vfs_readlink(struct vfs_mount *mnt, const char *rel, char *buf,
+                              int cap, int *len_out, char *redir,
+                              int redir_cap) {
+  (void)mnt;
+  (void)rel;
+  (void)buf;
+  (void)cap;
+  (void)len_out;
+  (void)redir;
+  (void)redir_cap;
+  return -EINVAL;
+}
+
+static int fat16_vfs_truncate(struct vfs_mount *mnt, const char *rel,
+                              int64_t len, char *redir, int redir_cap) {
+  (void)mnt;
+  (void)redir;
+  (void)redir_cap;
+  if (!rel) return -EINVAL;
+  if (len < 0 || len > 0xFFFFFFFFLL) return -EINVAL;
+  struct fat16_dir_entry entry;
+  if (fat16_resolve_path(rel, &entry, 0, 0) != 0) return -ENOENT;
+  if (entry.attr & 0x10) return -EISDIR;
+
+  struct file tmp;
+  volatile uint8_t *zf = (volatile uint8_t *)&tmp;
+  for (unsigned i = 0; i < sizeof tmp; i++) zf[i] = 0;
+  fat16_vfs_scpy(tmp.path, sizeof tmp.path, rel);
+  if (fat16_open_ex(rel, &tmp, 0) != 0) return -EIO;
+  int r = fat16_truncate_to(&tmp, (uint32_t)len);
+  (void)fat16_close(&tmp);
+  return r == 0 ? 0 : -EIO;
+}
+
+static int fat16_vfs_ftruncate(struct vfs_mount *mnt, struct file *f,
+                               int64_t len) {
+  (void)mnt;
+  if (!f) return -EBADF;
+  if (f->type == FILE_TYPE_FAT16DIR) return -EISDIR;
+  if (f->type != FILE_TYPE_FAT16) return -EINVAL;
+  if (len < 0 || len > 0xFFFFFFFFLL) return -EINVAL;
+  ylock_acquire(&f->lock);
+  int r = fat16_truncate_to(f, (uint32_t)len);
+  ylock_release(&f->lock);
+  return r == 0 ? 0 : -EIO;
+}
+
+static int fat16_vfs_fsync(struct vfs_mount *mnt, struct file *f) {
+  (void)mnt;
+  if (!f) return -EBADF;
+  if (f->type == FILE_TYPE_FAT16) return fat16_sync_entry(f);
+  return 0;
+}
+
+static int fat16_vfs_getdents64(struct vfs_mount *mnt, struct file *f,
+                                void *ubuf, int bufsize) {
+  (void)mnt;
+  if (!f || !ubuf || bufsize < 0) return -EINVAL;
+  if (f->type != FILE_TYPE_FAT16DIR) return -ENOTDIR;
+  int rc = fat16_getdents64(f, f->fat16.cursor, ubuf, bufsize);
+  return rc < 0 ? -EIO : rc;
+}
+
+static int fat16_vfs_read_dir(struct vfs_mount *mnt, const char *rel,
+                              int index, char *name, int ncap, uint8_t *attr,
+                              uint32_t *size, char *redir, int redir_cap) {
+  (void)mnt;
+  (void)redir;
+  (void)redir_cap;
+  if (!rel || !name || ncap <= 0) return -EINVAL;
+  char tmp[64];
+  tmp[0] = '\0';
+  int rc = fat16_read_dir(rel, index, tmp, attr, size);
+  if (rc != 0) return rc;
+  fat16_vfs_scpy(name, ncap, tmp);
+  return 0;
+}
+
+static int fat16_vfs_chdir(struct vfs_mount *mnt, const char *rel,
+                           char *out_abs, int out_cap, char *redir,
+                           int redir_cap) {
+  (void)mnt;
+  (void)redir;
+  (void)redir_cap;
+  if (!rel) return -EINVAL;
+  struct fat16_dir_entry entry;
+  if (fat16_resolve_path(rel, &entry, 0, 0) != 0) return -ENOENT;
+  if (!(entry.attr & 0x10)) return -ENOTDIR;
+  if (out_abs && out_cap > 0) fat16_vfs_scpy(out_abs, out_cap, rel);
+  return 0;
+}
+
+static int fat16_vfs_statfs(struct vfs_mount *mnt, const char *rel,
+                            struct vfs_statfs *out) {
+  (void)mnt;
+  (void)rel;
+  if (!out) return -EINVAL;
+  uint64_t tot = 0, fr = 0;
+  if (fat16_stats(&tot, &fr) != 0) return -EIO;
+  uint64_t bs = cluster_size ? cluster_size : 512u;
+  out->f_type = 0x4d44u; /* MSDOS_SUPER_MAGIC */
+  out->bsize = bs;
+  out->blocks = tot / bs;
+  out->bfree = fr / bs;
+  out->bavail = fr / bs;
+  out->files = bpb_root_dir_entries;
+  out->ffree = 0;
+  out->fsid = 0x4641543136ULL;
+  out->namelen = 255;
+  out->flags = 0;
+  return 0;
+}
+
+static int fat16_vfs_read_image(struct vfs_mount *mnt, const char *rel,
+                                uint8_t **buf_out, uint32_t *size_out,
+                                uint32_t *pages_out, uint32_t max, char *redir,
+                                int redir_cap) {
+  (void)mnt;
+  (void)redir;
+  (void)redir_cap;
+  if (!rel || !buf_out || !size_out || !pages_out) return -EINVAL;
+  struct fat16_dir_entry e;
+  uint32_t sec = 0, eoff = 0;
+  if (fat16_resolve_path(rel, &e, &sec, &eoff) != 0 || sec == 0 ||
+      (e.attr & 0x10) || e.file_size == 0 ||
+      (max && e.file_size > max)) {
+    return -ENOENT;
+  }
+  uint32_t pg = (e.file_size + FRAME_SIZE - 1) / FRAME_SIZE;
+  uint64_t b = frame_alloc_contig((int)pg);
+  if (!b) return -ENOMEM;
+  if (fat16_read_direct_pos(e.start_cluster, e.file_size, b,
+                            (int)e.file_size, 0) != (int)e.file_size) {
+    for (uint32_t i = 0; i < pg; i++)
+      frame_free(b + (uint64_t)i * FRAME_SIZE);
+    return -EIO;
+  }
+  *buf_out = (uint8_t *)phys_to_virt(b);
+  *size_out = e.file_size;
+  *pages_out = pg;
+  return 0;
+}
+
+/* Runtime-initialized so ARM64 flat-binary relocation never leaves stale
+ * link-time function pointers in .rodata. */
+static struct vfs_fs_ops fat16_vfs_ops_rt;
+static volatile int fat16_vfs_ops_ready;
+
+const struct vfs_fs_ops *fat16_get_vfs_ops(void) {
+  if (!__atomic_load_n(&fat16_vfs_ops_ready, __ATOMIC_ACQUIRE)) {
+    static volatile int init_lock;
+    while (__atomic_exchange_n(&init_lock, 1, __ATOMIC_ACQUIRE)) {}
+    if (!fat16_vfs_ops_ready) {
+      fat16_vfs_ops_rt.unmount    = 0;
+      fat16_vfs_ops_rt.open       = fat16_vfs_open;
+      fat16_vfs_ops_rt.close      = fat16_vfs_close;
+      fat16_vfs_ops_rt.read       = fat16_vfs_read;
+      fat16_vfs_ops_rt.write      = fat16_vfs_write;
+      fat16_vfs_ops_rt.pread      = 0;
+      fat16_vfs_ops_rt.pwrite     = 0;
+      fat16_vfs_ops_rt.stat       = fat16_vfs_stat;
+      fat16_vfs_ops_rt.fstat      = fat16_vfs_fstat;
+      fat16_vfs_ops_rt.setattr    = fat16_vfs_setattr;
+      fat16_vfs_ops_rt.fsetattr   = fat16_vfs_fsetattr;
+      fat16_vfs_ops_rt.access     = fat16_vfs_access;
+      fat16_vfs_ops_rt.mkdir      = fat16_vfs_mkdir;
+      fat16_vfs_ops_rt.rmdir      = fat16_vfs_rmdir;
+      fat16_vfs_ops_rt.unlink     = fat16_vfs_unlink;
+      fat16_vfs_ops_rt.rename     = fat16_vfs_rename;
+      fat16_vfs_ops_rt.link       = fat16_vfs_link;
+      fat16_vfs_ops_rt.symlink    = fat16_vfs_symlink;
+      fat16_vfs_ops_rt.readlink   = fat16_vfs_readlink;
+      fat16_vfs_ops_rt.truncate   = fat16_vfs_truncate;
+      fat16_vfs_ops_rt.ftruncate  = fat16_vfs_ftruncate;
+      fat16_vfs_ops_rt.fsync      = fat16_vfs_fsync;
+      fat16_vfs_ops_rt.getdents64 = fat16_vfs_getdents64;
+      fat16_vfs_ops_rt.read_dir   = fat16_vfs_read_dir;
+      fat16_vfs_ops_rt.chdir      = fat16_vfs_chdir;
+      fat16_vfs_ops_rt.statfs     = fat16_vfs_statfs;
+      fat16_vfs_ops_rt.read_image = fat16_vfs_read_image;
+      fat16_vfs_ops_rt.read_page  = 0;
+      fat16_vfs_ops_rt.write_page = 0;
+      __atomic_store_n(&fat16_vfs_ops_ready, 1, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&init_lock, 0, __ATOMIC_RELEASE);
+  }
+  return &fat16_vfs_ops_rt;
 }

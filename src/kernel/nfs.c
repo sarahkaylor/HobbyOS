@@ -17,6 +17,9 @@
  */
 
 #include "nfs.h"
+#include "vfs.h"
+#include "fs.h"
+#include "errno.h"
 #include "net.h"
 #include "kline.h"
 #include "lock.h"
@@ -486,9 +489,14 @@ static int rpc_call_hard(const struct nfs_mount *m, uint32_t proc,
                          int body_cap, const uint8_t **body, int *body_len);
 
 static ylock_t dcache_lock;
+static struct vfs_mount *nfs_vfs_mnts[NFS_MAX_MOUNTS];
+static const struct vfs_fs_ops *nfs_get_vfs_ops(void);
 
 void nfs_init(void) {
-  for (int i = 0; i < NFS_MAX_MOUNTS; i++) mounts[i].in_use = 0;
+  for (int i = 0; i < NFS_MAX_MOUNTS; i++) {
+    mounts[i].in_use = 0;
+    nfs_vfs_mnts[i] = 0;
+  }
 #if defined(__x86_64__)
   spinlock_init(&nfs_ra_alloc_lock);
 #endif
@@ -990,6 +998,10 @@ int nfs_mount_add(const char *source, const char *point) {
     kl_emit(&kl);
   }
 
+  nfs_vfs_mnts[slot] = vfs_mount_register(VFS_FS_NFS, m->point, m->source,
+                                          VFS_MNT_RO | VFS_MNT_CI,
+                                          nfs_get_vfs_ops(), m);
+
   uart_puts("[NFS] mounted ");
   uart_puts(m->source);
   uart_puts(" at ");
@@ -1040,6 +1052,10 @@ int nfs_mount_remove(const char *point) {
     }
     mounts[i].short_val = 0;
     mounts[i].short_n = 0;
+    if (nfs_vfs_mnts[i]) {
+      (void)vfs_mount_unregister(nfs_vfs_mnts[i]);
+      nfs_vfs_mnts[i] = 0;
+    }
     dir_cache_invalidate_all();
     uart_puts("[NFS] unmounted ");
     uart_puts(point);
@@ -2855,4 +2871,779 @@ int nfs_list_dir_locked(const struct nfs_mount *m, const char *rel, int index,
   if (attr_out) *attr_out = dcache.attrs[index];
   if (size_out) *size_out = dcache.sizes[index];
   return 0;
+}
+
+
+/* ==================================================================== */
+/* struct vfs_fs_ops backend implementation                             */
+/* ==================================================================== */
+
+#define K_DEV_NFS_ID 0x00000202u
+#define NFS_SB_MAGIC 0x6969u
+
+static unsigned long nfs_vfs_synth_ino(const struct nfs_fh *fh) {
+  unsigned long h = 0;
+  for (uint32_t i = 0; i < fh->len && i < sizeof fh->data; i++) {
+    h = (h << 5) - h + fh->data[i];
+  }
+  return h;
+}
+
+static int nfs_mount_index(const struct nfs_mount *m) {
+  for (int i = 0; i < NFS_MAX_MOUNTS; i++) {
+    if (&mounts[i] == m) return i;
+  }
+  return -1;
+}
+
+/* ---- L76: per-directory getdents census & per-file read cache -------- */
+
+#define L76_DIRS 48
+struct l76_dir {
+  char rel[64];
+  unsigned fresh, calls, ents, dup;
+  int total;
+};
+static struct l76_dir l76_dirs[L76_DIRS];
+
+static struct l76_dir *l76_dir_slot(const char *rel) {
+  struct l76_dir *empty = 0;
+  struct l76_dir *lru = 0;
+  for (int i = 0; i < L76_DIRS; i++) {
+    if (l76_dirs[i].rel[0] && n_streq(l76_dirs[i].rel, rel))
+      return &l76_dirs[i];
+    if (!l76_dirs[i].rel[0] && !empty) empty = &l76_dirs[i];
+    if (!lru || (l76_dirs[i].calls + l76_dirs[i].fresh) <
+                    (lru->calls + lru->fresh))
+      lru = &l76_dirs[i];
+  }
+  if (!empty) empty = lru;
+  if (empty) {
+    n_strcpy(empty->rel, (int)sizeof empty->rel, rel);
+    empty->fresh = empty->calls = empty->ents = empty->dup = 0;
+    empty->total = 0;
+  }
+  return empty;
+}
+
+static void l76_dir_note(const char *rel, uint32_t from, uint32_t to,
+                         int total, unsigned dup) {
+  struct l76_dir *e = l76_dir_slot(rel);
+  if (!e) return;
+  if (from == 0) e->fresh++;
+  e->calls++;
+  e->ents += to - from;
+  e->total = total;
+  e->dup += dup;
+}
+
+void rw_gdc_dump(void) {
+  for (int i = 0; i < L76_DIRS; i++) {
+    struct l76_dir *e = &l76_dirs[i];
+    if (!e->rel[0] || (!e->calls && !e->fresh && !e->dup)) continue;
+    struct kline kl;
+    kl_init(&kl);
+    kl_s(&kl, "[GDC] rel=");
+    kl_s(&kl, e->rel);
+    kl_s(&kl, " fresh=");
+    kl_i(&kl, (long)e->fresh);
+    kl_s(&kl, " calls=");
+    kl_i(&kl, (long)e->calls);
+    kl_s(&kl, " ents=");
+    kl_i(&kl, (long)e->ents);
+    kl_s(&kl, " total=");
+    kl_i(&kl, (long)e->total);
+    if (e->dup) {
+      kl_s(&kl, " dup=");
+      kl_i(&kl, (long)e->dup);
+    }
+    kl_c(&kl, '\n');
+    kl_emit(&kl);
+    e->fresh = e->calls = e->ents = e->dup = 0;
+  }
+}
+
+#define L76_RDF 24
+struct l76_rdf {
+  char path[56];
+  unsigned reads;
+  unsigned long long bytes;
+  uint32_t last_off, last_len;
+};
+static struct l76_rdf l76_rdf[L76_RDF];
+static unsigned l76_rc_stat[4];
+
+static void l76_rd_note(const char *path, uint32_t off, int len) {
+  struct l76_rdf *e = 0, *lru = 0;
+  for (int i = 0; i < L76_RDF; i++) {
+    if (l76_rdf[i].path[0] && n_streq(l76_rdf[i].path, path)) {
+      e = &l76_rdf[i];
+      break;
+    }
+    if (!l76_rdf[i].path[0] && !e) e = &l76_rdf[i];
+    if (!lru || l76_rdf[i].reads < lru->reads) lru = &l76_rdf[i];
+  }
+  if (!e) {
+    e = lru;
+    if (!e) return;
+    e->path[0] = 0;
+    e->reads = 0;
+    e->bytes = 0;
+  }
+  if (!e->path[0]) n_strcpy(e->path, (int)sizeof e->path, path);
+  e->reads++;
+  e->bytes += (unsigned)len;
+  e->last_off = off;
+  e->last_len = (uint32_t)len;
+}
+
+void rw_rdf_dump(void) {
+  {
+    struct kline kc;
+    kl_init(&kc);
+    kl_s(&kc, "[RAC] bc_hit=");
+    kl_i(&kc, (long)l76_rc_stat[0]);
+    kl_s(&kc, " ra_hit=");
+    kl_i(&kc, (long)l76_rc_stat[1]);
+    kl_s(&kc, " ra_fill=");
+    kl_i(&kc, (long)l76_rc_stat[2]);
+    kl_s(&kc, " direct=");
+    kl_i(&kc, (long)l76_rc_stat[3]);
+    kl_c(&kc, '\n');
+    kl_emit(&kc);
+    for (int i = 0; i < 4; i++) l76_rc_stat[i] = 0;
+  }
+  for (int i = 0; i < L76_RDF; i++) {
+    struct l76_rdf *e = &l76_rdf[i];
+    if (!e->path[0] || !e->reads) continue;
+    struct kline kl;
+    kl_init(&kl);
+    kl_s(&kl, "[RDF] path=");
+    kl_s(&kl, e->path);
+    kl_s(&kl, " reads=");
+    kl_i(&kl, (long)e->reads);
+    kl_s(&kl, " bytes=");
+    kl_i(&kl, (long)e->bytes);
+    kl_s(&kl, " off=");
+    kl_i(&kl, (long)e->last_off);
+    kl_s(&kl, " len=");
+    kl_i(&kl, (long)e->last_len);
+    kl_c(&kl, '\n');
+    kl_emit(&kl);
+    e->reads = 0;
+    e->bytes = 0;
+  }
+}
+
+#define L76_PAGE     4096
+#define L76_RA_SLOTS 4
+#define L76_RA_BYTES (64 * 1024)
+#define L76_BC_SLOTS 32
+
+struct l76_ra {
+  int used, filling, mount;
+  struct nfs_fh fh;
+  uint64_t base;
+  uint32_t len;
+  uint8_t data[L76_RA_BYTES];
+};
+static struct l76_ra l76_ra[L76_RA_SLOTS];
+
+struct l76_bc {
+  int used, mount;
+  struct nfs_fh fh;
+  uint64_t off;
+  uint8_t data[L76_PAGE];
+};
+static struct l76_bc l76_bc[L76_BC_SLOTS];
+static spinlock_t l76_rc_lock;
+static volatile int l76_rc_inited;
+
+static int l76_fh_eq(const struct nfs_fh *a, const struct nfs_fh *b) {
+  if (a->len != b->len) return 0;
+  for (uint32_t i = 0; i < a->len; i++)
+    if (a->data[i] != b->data[i]) return 0;
+  return 1;
+}
+
+static int l76_nfs_read(const struct nfs_mount *m, struct file *f,
+                        uint64_t off, void *buf, uint32_t want) {
+  uint8_t *dst = (uint8_t *)buf;
+  const int mnt = f->nfs.mount_idx;
+  if (!__atomic_load_n(&l76_rc_inited, __ATOMIC_ACQUIRE)) {
+    spinlock_init(&l76_rc_lock);
+    __atomic_store_n(&l76_rc_inited, 1, __ATOMIC_RELEASE);
+  }
+  int got;
+  if (want == L76_PAGE && (off & (L76_PAGE - 1)) == 0) {
+    spinlock_acquire(&l76_rc_lock);
+    for (int i = 0; i < L76_BC_SLOTS; i++) {
+      struct l76_bc *b = &l76_bc[i];
+      if (b->used && b->mount == mnt && b->off == off &&
+          l76_fh_eq(&b->fh, &f->nfs.fh)) {
+        for (uint32_t k = 0; k < want; k++) dst[k] = b->data[k];
+        spinlock_release(&l76_rc_lock);
+        l76_rc_stat[0]++;
+        return (int)want;
+      }
+    }
+    spinlock_release(&l76_rc_lock);
+  }
+  {
+    spinlock_acquire(&l76_rc_lock);
+    for (int i = 0; i < L76_RA_SLOTS; i++) {
+      struct l76_ra *r = &l76_ra[i];
+      if (r->used && !r->filling && r->mount == mnt &&
+          l76_fh_eq(&r->fh, &f->nfs.fh) && off >= r->base &&
+          off + want <= r->base + r->len) {
+        uint32_t at = (uint32_t)(off - r->base);
+        for (uint32_t k = 0; k < want; k++) dst[k] = r->data[at + k];
+        spinlock_release(&l76_rc_lock);
+        l76_rc_stat[1]++;
+        return (int)want;
+      }
+    }
+    spinlock_release(&l76_rc_lock);
+  }
+  if (f->nfs.ra_seq >= 1 && f->nfs.ra_next == off && want <= 16384) {
+    struct l76_ra *slot = 0;
+    spinlock_acquire(&l76_rc_lock);
+    for (int i = 0; i < L76_RA_SLOTS; i++) {
+      if (!l76_ra[i].filling) {
+        slot = &l76_ra[i];
+        slot->filling = 1;
+        break;
+      }
+    }
+    spinlock_release(&l76_rc_lock);
+    if (slot) {
+      uint64_t base = off & ~(uint64_t)(L76_PAGE - 1);
+      uint64_t remain = f->nfs.size > base ? f->nfs.size - base : 0;
+      uint32_t len = remain < L76_RA_BYTES ? (uint32_t)remain : L76_RA_BYTES;
+      if (len >= want) {
+        got = nfs_read_file(m, &f->nfs.fh, base, slot->data, len);
+        spinlock_acquire(&l76_rc_lock);
+        if (got > 0) {
+          slot->mount = mnt;
+          slot->fh = f->nfs.fh;
+          slot->base = base;
+          slot->len = (uint32_t)got;
+          slot->used = 1;
+        } else {
+          slot->used = 0;
+        }
+        int served = got >= (int)want;
+        if (served) {
+          uint32_t at = (uint32_t)(off - base);
+          for (uint32_t k = 0; k < want; k++) dst[k] = slot->data[at + k];
+          l76_rc_stat[2]++;
+        }
+        slot->filling = 0;
+        spinlock_release(&l76_rc_lock);
+        if (served) return (int)want;
+      } else {
+        spinlock_acquire(&l76_rc_lock);
+        slot->filling = 0;
+        spinlock_release(&l76_rc_lock);
+      }
+    }
+  }
+  l76_rc_stat[3]++;
+  got = nfs_read_file(m, &f->nfs.fh, off, buf, want);
+  if (got == L76_PAGE && (off & (L76_PAGE - 1)) == 0) {
+    spinlock_acquire(&l76_rc_lock);
+    struct l76_bc *b = 0;
+    for (int i = 0; i < L76_BC_SLOTS; i++) {
+      if (!l76_bc[i].used) { b = &l76_bc[i]; break; }
+      if (l76_bc[i].mount == mnt && l76_bc[i].off == off &&
+          l76_fh_eq(&l76_bc[i].fh, &f->nfs.fh)) { b = &l76_bc[i]; break; }
+    }
+    if (!b) {
+      static unsigned bc_at;
+      b = &l76_bc[bc_at++ % L76_BC_SLOTS];
+    }
+    b->mount = mnt;
+    b->fh = f->nfs.fh;
+    b->off = off;
+    for (int k = 0; k < L76_PAGE; k++) b->data[k] = dst[k];
+    b->used = 1;
+    spinlock_release(&l76_rc_lock);
+  }
+  return got;
+}
+
+static int nfs_vfs_unmount(struct vfs_mount *mnt) {
+  if (!mnt || !mnt->fs_data) return -EINVAL;
+  const struct nfs_mount *m = (const struct nfs_mount *)mnt->fs_data;
+  return nfs_mount_remove(m->point);
+}
+
+static int nfs_vfs_open(struct vfs_mount *mnt, const char *rel, int flags,
+                        int mode, struct file *f, char *redir, int redir_cap) {
+  (void)mode;
+  (void)redir;
+  (void)redir_cap;
+  if (!mnt || !mnt->fs_data || !rel || !f) return -ENOENT;
+  const struct nfs_mount *m = (const struct nfs_mount *)mnt->fs_data;
+  int midx = nfs_mount_index(m);
+  if (midx < 0 || !m->in_use) return -ENOENT;
+
+  struct nfs_attr attr;
+  struct nfs_fh fh;
+  fh.len = 0;
+  if (nfs_lookup(m, rel, &fh, &attr) != 0) {
+    return (flags & 0x40 /* O_CREAT */) ? -EROFS : -ENOENT;
+  }
+
+  if ((flags & 0x10000 /* O_DIRECTORY */) && attr.type != NF3DIR)
+    return -ENOTDIR;
+
+  if (attr.type == NF3DIR) {
+    if ((flags & 0x3) != 0) return -EISDIR;
+    f->type = FILE_TYPE_NFSDIR;
+    f->nfs.fh = fh;
+    f->nfs.size = 0;
+    f->nfs.cursor = 0;
+    f->nfs.ra_next = 0;
+    f->nfs.ra_seq = 0;
+    f->nfs.is_dir = 1;
+    f->nfs.mount_idx = midx;
+    f->vfs_mnt = mnt;
+    return 0;
+  }
+
+  if ((flags & 0x3) != 0 || (flags & 0x200 /* O_TRUNC */)) return -EROFS;
+
+  /* L58: XML open census */
+  {
+    int rl = n_strlen(rel);
+    if (rl > 4 && rel[rl - 4] == '.' &&
+        (rel[rl - 3] == 'x' || rel[rl - 3] == 'X') &&
+        (rel[rl - 2] == 'm' || rel[rl - 2] == 'M') &&
+        (rel[rl - 1] == 'l' || rel[rl - 1] == 'L')) {
+      static int xo_rows;
+      if (xo_rows < 2400) {
+        xo_rows++;
+        struct kline kl;
+        kl_init(&kl);
+        kl_s(&kl, "[XO] ");
+        kl_s(&kl, rel);
+        kl_c(&kl, '\n');
+        kl_emit(&kl);
+      } else if (xo_rows == 2400) {
+        xo_rows++;
+        struct kline kl;
+        kl_init(&kl);
+        kl_s(&kl, "[XO] CAPPED at 2400\n");
+        kl_emit(&kl);
+      }
+    }
+  }
+
+  f->type = FILE_TYPE_NFS;
+  f->nfs.fh = fh;
+  f->nfs.size = attr.size;
+  f->nfs.cursor = 0;
+  f->nfs.ra_next = 0;
+  f->nfs.ra_seq = 0;
+  f->nfs.is_dir = 0;
+  f->nfs.mount_idx = midx;
+  f->vfs_mnt = mnt;
+  return 0;
+}
+
+static int nfs_vfs_close(struct vfs_mount *mnt, struct file *f) {
+  (void)mnt;
+  (void)f;
+  return 0;
+}
+
+static int nfs_vfs_read(struct vfs_mount *mnt, struct file *f, void *buf,
+                        int size) {
+  (void)mnt;
+  if (f->type == FILE_TYPE_NFSDIR || f->nfs.is_dir) return -EISDIR;
+  if (size <= 0) return 0;
+  const struct nfs_mount *m = nfs_mount_at(f->nfs.mount_idx);
+  if (!m) return -EIO;
+  uint64_t left = f->nfs.size > f->nfs.cursor ? f->nfs.size - f->nfs.cursor : 0;
+  uint32_t want = (uint32_t)size;
+  if ((uint64_t)want > left) want = (uint32_t)left;
+  if (want == 0) return 0;
+  int got = l76_nfs_read(m, f, f->nfs.cursor, buf, want);
+  if (got < 0) return -EIO;
+  if (got > 0) {
+    f->nfs.cursor += (uint64_t)got;
+    if (f->nfs.ra_next == f->nfs.cursor - (uint64_t)got &&
+        f->nfs.ra_next != 0)
+      f->nfs.ra_seq++;
+    else
+      f->nfs.ra_seq = 0;
+    f->nfs.ra_next = f->nfs.cursor;
+    l76_rd_note(f->path, (uint32_t)(f->nfs.cursor - (uint32_t)got), got);
+  }
+  return got;
+}
+
+static int nfs_vfs_write(struct vfs_mount *mnt, struct file *f,
+                         const void *buf, int size) {
+  (void)mnt;
+  (void)f;
+  (void)buf;
+  (void)size;
+  return -EROFS;
+}
+
+static int nfs_vfs_stat(struct vfs_mount *mnt, const char *rel, int follow,
+                        struct k_stat *st, char *redir, int redir_cap) {
+  (void)follow;
+  (void)redir;
+  (void)redir_cap;
+  if (!mnt || !mnt->fs_data || !st) return -ENOENT;
+  const struct nfs_mount *m = (const struct nfs_mount *)mnt->fs_data;
+  struct nfs_attr a;
+  struct nfs_fh fh;
+  fh.len = 0;
+  if (!m->in_use || nfs_lookup(m, rel, &fh, &a) != 0) return -ENOENT;
+
+  st->st_dev = K_DEV_NFS_ID;
+  st->st_ino = nfs_vfs_synth_ino(&fh);
+  st->st_mode = (a.type == NF3DIR) ? (K_S_IFDIR | 0755) : (K_S_IFREG | 0644);
+  st->st_nlink = 1;
+  st->st_uid = 0;
+  st->st_gid = 0;
+  st->st_rdev = 0;
+  st->st_size = (long)a.size;
+  st->st_blksize = 512;
+  st->st_blocks = (long)((a.size + 511) / 512);
+  st->st_atime = (long)a.atime;
+  st->st_mtime = (long)a.mtime;
+  st->st_ctime = (long)a.ctime;
+  return 0;
+}
+
+static int nfs_vfs_fstat(struct vfs_mount *mnt, struct file *f,
+                         struct k_stat *st) {
+  (void)mnt;
+  if (!f || !st) return -EBADF;
+  st->st_dev = K_DEV_NFS_ID;
+  st->st_ino = nfs_vfs_synth_ino(&f->nfs.fh);
+  st->st_mode = (f->type == FILE_TYPE_NFSDIR || f->nfs.is_dir)
+                    ? (K_S_IFDIR | 0755)
+                    : (K_S_IFREG | 0644);
+  st->st_nlink = 1;
+  st->st_uid = 0;
+  st->st_gid = 0;
+  st->st_rdev = 0;
+  st->st_size = (long)f->nfs.size;
+  st->st_blksize = 512;
+  st->st_blocks = (long)((f->nfs.size + 511) / 512);
+  st->st_atime = st->st_mtime = st->st_ctime = 0;
+  const struct nfs_mount *m = nfs_mount_at(f->nfs.mount_idx);
+  struct nfs_attr a;
+  if (m && f->nfs.fh.len && nfs_getattr_cached(m, &f->nfs.fh, &a) == 0) {
+    st->st_atime = (long)a.atime;
+    st->st_mtime = (long)a.mtime;
+    st->st_ctime = (long)a.ctime;
+  }
+  return 0;
+}
+
+static int nfs_vfs_setattr(struct vfs_mount *mnt, const char *rel, int follow,
+                           const struct vfs_setattr *sa, char *redir,
+                           int redir_cap) {
+  (void)sa;
+  struct k_stat st;
+  int rc = nfs_vfs_stat(mnt, rel, follow, &st, redir, redir_cap);
+  if (rc != 0) return rc;
+  return -EROFS;
+}
+
+static int nfs_vfs_fsetattr(struct vfs_mount *mnt, struct file *f,
+                            const struct vfs_setattr *sa) {
+  (void)mnt;
+  (void)f;
+  (void)sa;
+  return -EROFS;
+}
+
+static int nfs_vfs_access(struct vfs_mount *mnt, const char *rel, int mode,
+                          int follow, char *redir, int redir_cap) {
+  struct k_stat st;
+  int rc = nfs_vfs_stat(mnt, rel, follow, &st, redir, redir_cap);
+  if (rc != 0) return rc;
+  if (mode & 2) return -EROFS;
+  return 0;
+}
+
+static int nfs_vfs_ro_path(struct vfs_mount *mnt, const char *rel,
+                           char *redir, int redir_cap) {
+  (void)mnt;
+  (void)rel;
+  (void)redir;
+  (void)redir_cap;
+  return -EROFS;
+}
+
+static int nfs_vfs_mkdir(struct vfs_mount *mnt, const char *rel, int mode,
+                         char *redir, int redir_cap) {
+  (void)mode;
+  return nfs_vfs_ro_path(mnt, rel, redir, redir_cap);
+}
+
+static int nfs_vfs_rename(struct vfs_mount *mnt, const char *old_rel,
+                          const char *new_rel, int flags) {
+  (void)mnt;
+  (void)old_rel;
+  (void)new_rel;
+  (void)flags;
+  return -EROFS;
+}
+
+static int nfs_vfs_link(struct vfs_mount *mnt, const char *old_rel,
+                        const char *new_rel) {
+  (void)mnt;
+  (void)old_rel;
+  (void)new_rel;
+  return -EROFS;
+}
+
+static int nfs_vfs_symlink(struct vfs_mount *mnt, const char *target,
+                           const char *link_rel, char *redir, int redir_cap) {
+  (void)target;
+  return nfs_vfs_ro_path(mnt, link_rel, redir, redir_cap);
+}
+
+static int nfs_vfs_readlink(struct vfs_mount *mnt, const char *rel, char *buf,
+                            int cap, int *len_out, char *redir, int redir_cap) {
+  (void)mnt;
+  (void)rel;
+  (void)buf;
+  (void)cap;
+  (void)len_out;
+  (void)redir;
+  (void)redir_cap;
+  return -EINVAL;
+}
+
+static int nfs_vfs_truncate(struct vfs_mount *mnt, const char *rel, int64_t len,
+                            char *redir, int redir_cap) {
+  (void)len;
+  return nfs_vfs_ro_path(mnt, rel, redir, redir_cap);
+}
+
+static int nfs_vfs_ftruncate(struct vfs_mount *mnt, struct file *f,
+                             int64_t len) {
+  (void)mnt;
+  (void)f;
+  (void)len;
+  return -EROFS;
+}
+
+static int nfs_vfs_fsync(struct vfs_mount *mnt, struct file *f) {
+  (void)mnt;
+  (void)f;
+  return 0;
+}
+
+static int nfs_vfs_getdents64(struct vfs_mount *mnt, struct file *f,
+                              void *ubuf, int bufsize) {
+  if (!mnt || !mnt->fs_data || !f || !ubuf || bufsize <= 0) return -EINVAL;
+  if (f->type != FILE_TYPE_NFSDIR) return -ENOTDIR;
+  const struct nfs_mount *m = (const struct nfs_mount *)mnt->fs_data;
+  const char *rel = 0;
+  if (!f->path[0] || vfs_rel_from_mount(mnt, f->path, &rel) != 0) return -EIO;
+
+  nfs_dir_lock();
+  int total = nfs_dir_entries_locked(m, rel);
+  if (total < 0) {
+    nfs_dir_unlock();
+    return -EIO;
+  }
+  if ((long)f->nfs.cursor >= total) {
+    nfs_dir_unlock();
+    return 0;
+  }
+  int used = 0;
+  uint32_t idx = (uint32_t)f->nfs.cursor;
+  uint32_t start_idx = idx;
+  unsigned dup_hits = 0;
+  char dup_last[4][NFS_NAME_MAX];
+  int dup_last_n = 0;
+  for (int q = 0; q < 4; q++) dup_last[q][0] = 0;
+
+  for (;;) {
+    char nm[NFS_NAME_MAX];
+    uint8_t attr = 0;
+    uint32_t sz = 0;
+    if (nfs_list_dir_locked(m, rel, (int)idx, nm, sizeof nm, &attr, &sz) != 0)
+      break;
+    int nlen = n_strlen(nm);
+    for (int q = 0; q < dup_last_n; q++)
+      if (n_streq(dup_last[q], nm)) dup_hits++;
+    if (dup_last_n < 4) {
+      n_strcpy(dup_last[dup_last_n++], NFS_NAME_MAX, nm);
+    } else {
+      for (int q = 0; q < 3; q++)
+        n_strcpy(dup_last[q], NFS_NAME_MAX, dup_last[q + 1]);
+      n_strcpy(dup_last[3], NFS_NAME_MAX, nm);
+    }
+    int reclen = (19 + nlen + 1 + 7) & ~7;
+    if (used + reclen > bufsize) break;
+    uint8_t *pb = (uint8_t *)ubuf + used;
+    uint64_t ino = 0x4E4600000000ULL + (uint64_t)idx + 1;
+    uint64_t off = (uint64_t)idx + 1;
+    for (int k = 0; k < 8; k++) pb[k] = (uint8_t)(ino >> (k * 8));
+    for (int k = 0; k < 8; k++) pb[8 + k] = (uint8_t)(off >> (k * 8));
+    pb[16] = (uint8_t)(reclen & 0xFF);
+    pb[17] = (uint8_t)((reclen >> 8) & 0xFF);
+    pb[18] = (attr & 0x10) ? 4 : 8;
+    for (int n = 0; n < nlen; n++) pb[19 + n] = (uint8_t)nm[n];
+    pb[19 + nlen] = 0;
+    used += reclen;
+    idx++;
+  }
+  nfs_dir_unlock();
+  f->nfs.cursor = idx;
+  l76_dir_note(rel, start_idx, idx, total, dup_hits);
+  return used > 0 ? used : -EIO;
+}
+
+static int nfs_vfs_read_dir(struct vfs_mount *mnt, const char *rel, int index,
+                            char *name, int ncap, uint8_t *attr,
+                            uint32_t *size, char *redir, int redir_cap) {
+  (void)redir;
+  (void)redir_cap;
+  if (!mnt || !mnt->fs_data) return -1;
+  return nfs_list_dir((const struct nfs_mount *)mnt->fs_data, rel, index, name,
+                      ncap, attr, size);
+}
+
+static int nfs_vfs_chdir(struct vfs_mount *mnt, const char *rel, char *out_abs,
+                         int out_cap, char *redir, int redir_cap) {
+  (void)redir;
+  (void)redir_cap;
+  if (!mnt || !mnt->fs_data || !out_abs || out_cap <= 0) return -1;
+  const struct nfs_mount *m = (const struct nfs_mount *)mnt->fs_data;
+  if (nfs_is_dir(m, rel) != 1) return -1;
+  n_strcpy(out_abs, out_cap, mnt->mountpoint);
+  if (rel && rel[0] && !(rel[0] == '/' && rel[1] == '\0'))
+    n_str_append(out_abs, out_cap, rel);
+  return 0;
+}
+
+static int nfs_vfs_statfs(struct vfs_mount *mnt, const char *rel,
+                          struct vfs_statfs *out) {
+  if (!mnt || !mnt->fs_data || !out) return -1;
+  const struct nfs_mount *m = (const struct nfs_mount *)mnt->fs_data;
+  uint64_t total = 0, avail = 0;
+  if (nfs_statfs(m, rel, &total, &avail) != 0) return -1;
+  out->f_type = NFS_SB_MAGIC;
+  out->bsize = 4096;
+  out->blocks = total / 4096;
+  out->bfree = avail / 4096;
+  out->bavail = avail / 4096;
+  out->files = 0;
+  out->ffree = 0;
+  out->fsid = K_DEV_NFS_ID;
+  out->namelen = NFS_NAME_MAX;
+  out->flags = 1; /* ST_RDONLY */
+  return 0;
+}
+
+static int nfs_vfs_read_image(struct vfs_mount *mnt, const char *rel,
+                              uint8_t **buf_out, uint32_t *size_out,
+                              uint32_t *pages_out, uint32_t max,
+                              char *redir, int redir_cap) {
+  (void)redir;
+  (void)redir_cap;
+  if (!mnt || !mnt->fs_data || !buf_out || !size_out || !pages_out) return -1;
+  const struct nfs_mount *m = (const struct nfs_mount *)mnt->fs_data;
+  struct nfs_fh fh;
+  struct nfs_attr attr;
+  if (nfs_lookup(m, rel, &fh, &attr) != 0) return -ENOENT;
+  if (attr.type == NF3DIR) return -EISDIR;
+  if (attr.size == 0 || attr.size > max) return -ENOEXEC;
+  uint32_t size = (uint32_t)attr.size;
+  uint32_t pages = (size + FRAME_SIZE - 1) / FRAME_SIZE;
+  uint64_t buf = frame_alloc_contig((int)pages);
+  if (!buf) return -ENOMEM;
+  uint32_t off = 0;
+  while (off < size) {
+    int got = nfs_read_file(m, &fh, off, phys_to_virt(buf + off), size - off);
+    if (got <= 0) {
+      for (uint32_t i = 0; i < pages; i++)
+        frame_free(buf + (uint64_t)i * FRAME_SIZE);
+      return -EIO;
+    }
+    off += (uint32_t)got;
+  }
+  *buf_out = (uint8_t *)phys_to_virt(buf);
+  *size_out = size;
+  *pages_out = pages;
+  return 0;
+}
+
+static int nfs_vfs_read_page(struct vfs_mount *mnt, struct vfs_vnode *vn,
+                             uint64_t off, void *page_buf) {
+  if (!mnt || !mnt->fs_data || !vn || !vn->fs_priv || !page_buf) return -EINVAL;
+  const struct nfs_mount *m = (const struct nfs_mount *)mnt->fs_data;
+  const struct nfs_fh *fh = (const struct nfs_fh *)vn->fs_priv;
+  int got = nfs_read_file(m, fh, off, page_buf, FRAME_SIZE);
+  if (got < 0) return -EIO;
+  uint8_t *p = (uint8_t *)page_buf;
+  for (int i = got; i < FRAME_SIZE; i++) p[i] = 0;
+  return got;
+}
+
+static int nfs_vfs_write_page(struct vfs_mount *mnt, struct vfs_vnode *vn,
+                              uint64_t off, const void *page_buf) {
+  (void)mnt;
+  (void)vn;
+  (void)off;
+  (void)page_buf;
+  return -EROFS;
+}
+
+static struct vfs_fs_ops nfs_vfs_ops_rt;
+static volatile int nfs_vfs_ops_ready;
+
+static const struct vfs_fs_ops *nfs_get_vfs_ops(void) {
+  if (!__atomic_load_n(&nfs_vfs_ops_ready, __ATOMIC_ACQUIRE)) {
+    static volatile int init_lock;
+    while (__atomic_exchange_n(&init_lock, 1, __ATOMIC_ACQUIRE)) {}
+    if (!nfs_vfs_ops_ready) {
+      nfs_vfs_ops_rt.unmount    = nfs_vfs_unmount;
+      nfs_vfs_ops_rt.open       = nfs_vfs_open;
+      nfs_vfs_ops_rt.close      = nfs_vfs_close;
+      nfs_vfs_ops_rt.read       = nfs_vfs_read;
+      nfs_vfs_ops_rt.write      = nfs_vfs_write;
+      nfs_vfs_ops_rt.pread      = 0;
+      nfs_vfs_ops_rt.pwrite     = 0;
+      nfs_vfs_ops_rt.stat       = nfs_vfs_stat;
+      nfs_vfs_ops_rt.fstat      = nfs_vfs_fstat;
+      nfs_vfs_ops_rt.setattr    = nfs_vfs_setattr;
+      nfs_vfs_ops_rt.fsetattr   = nfs_vfs_fsetattr;
+      nfs_vfs_ops_rt.access     = nfs_vfs_access;
+      nfs_vfs_ops_rt.mkdir      = nfs_vfs_mkdir;
+      nfs_vfs_ops_rt.rmdir      = nfs_vfs_ro_path;
+      nfs_vfs_ops_rt.unlink     = nfs_vfs_ro_path;
+      nfs_vfs_ops_rt.rename     = nfs_vfs_rename;
+      nfs_vfs_ops_rt.link       = nfs_vfs_link;
+      nfs_vfs_ops_rt.symlink    = nfs_vfs_symlink;
+      nfs_vfs_ops_rt.readlink   = nfs_vfs_readlink;
+      nfs_vfs_ops_rt.truncate   = nfs_vfs_truncate;
+      nfs_vfs_ops_rt.ftruncate  = nfs_vfs_ftruncate;
+      nfs_vfs_ops_rt.fsync      = nfs_vfs_fsync;
+      nfs_vfs_ops_rt.getdents64 = nfs_vfs_getdents64;
+      nfs_vfs_ops_rt.read_dir   = nfs_vfs_read_dir;
+      nfs_vfs_ops_rt.chdir      = nfs_vfs_chdir;
+      nfs_vfs_ops_rt.statfs     = nfs_vfs_statfs;
+      nfs_vfs_ops_rt.read_image = nfs_vfs_read_image;
+      nfs_vfs_ops_rt.read_page  = nfs_vfs_read_page;
+      nfs_vfs_ops_rt.write_page = nfs_vfs_write_page;
+      __atomic_store_n(&nfs_vfs_ops_ready, 1, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&init_lock, 0, __ATOMIC_RELEASE);
+  }
+  return &nfs_vfs_ops_rt;
 }

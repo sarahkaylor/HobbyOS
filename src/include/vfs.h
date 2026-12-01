@@ -28,6 +28,143 @@
  * The process cwd and /proc/self/exe path (struct process.cwd/exe_path) hold
  * the same VFS_PATH_MAX since cp/exec (PROC_PATH_MAX, process.h). */
 #define VFS_PATH_MAX 1024
+#define VFS_MAX_MOUNTS 16
+#define VFS_MAX_SYMLINK_HOPS 40
+
+/* Cross-mount symlink redirect sentinel (matches EXT2_EXTERNAL / TMPFS_EXTERNAL). */
+#define VFS_REDIRECT 1
+
+/* Mount flags for struct vfs_mount.flags */
+#define VFS_MNT_RO         0x01u /* read-only filesystem mount */
+#define VFS_MNT_LINUX_ONLY 0x02u /* visible only to PROC_FLAG_LINUX_ABI processes */
+#define VFS_MNT_CI         0x04u /* case-insensitive mountpoint/dentry matching */
+
+enum vfs_fs_type {
+  VFS_FS_FAT16 = 1,
+  VFS_FS_EXT2  = 2,
+  VFS_FS_TMPFS = 3,
+  VFS_FS_NFS   = 4
+};
+
+struct file;
+struct k_stat;
+struct vm_object;
+struct vfs_mount;
+struct vfs_setattr;
+
+struct vfs_statfs {
+  uint64_t f_type;
+  uint64_t bsize;
+  uint64_t blocks;
+  uint64_t bfree;
+  uint64_t bavail;
+  uint64_t files;
+  uint64_t ffree;
+  uint64_t fsid;
+  uint64_t namelen;
+  uint64_t flags;
+};
+
+struct vfs_vnode {
+  struct vfs_mount *mnt;
+  uint64_t ino;
+  uint32_t mode;
+  uint32_t uid;
+  uint32_t gid;
+  uint64_t size;
+  int64_t atime;
+  int64_t mtime;
+  int64_t ctime;
+  uint32_t nlink;
+  volatile int32_t ref_count;
+  void *fs_priv;
+  struct vm_object *page_cache;
+};
+
+/* Common filesystem operations contract.
+ * Path-based ops receive (mnt, rel, ...) where `rel` is canonical relative to
+ * the mountpoint ("/" for the mount root itself).  Ops that follow symlinks
+ * return VFS_REDIRECT (1) with `redir` populated with a canonical absolute
+ * path when a symlink leads outside `mnt`.
+ * readlink uses `len_out` so a 1-byte target ("/") never collides with
+ * VFS_REDIRECT (1). */
+struct vfs_fs_ops {
+  int (*unmount)(struct vfs_mount *mnt);
+  int (*open)(struct vfs_mount *mnt, const char *rel, int flags, int mode,
+              struct file *f, char *redir, int redir_cap);
+  int (*close)(struct vfs_mount *mnt, struct file *f);
+  int (*read)(struct vfs_mount *mnt, struct file *f, void *buf, int size);
+  int (*write)(struct vfs_mount *mnt, struct file *f, const void *buf, int size);
+  int (*pread)(struct vfs_mount *mnt, struct file *f, void *buf, int size,
+               int64_t off);
+  int (*pwrite)(struct vfs_mount *mnt, struct file *f, const void *buf, int size,
+                int64_t off);
+  int (*stat)(struct vfs_mount *mnt, const char *rel, int follow,
+              struct k_stat *st, char *redir, int redir_cap);
+  int (*fstat)(struct vfs_mount *mnt, struct file *f, struct k_stat *st);
+  int (*setattr)(struct vfs_mount *mnt, const char *rel, int follow,
+                 const struct vfs_setattr *sa, char *redir, int redir_cap);
+  int (*fsetattr)(struct vfs_mount *mnt, struct file *f,
+                  const struct vfs_setattr *sa);
+  int (*access)(struct vfs_mount *mnt, const char *rel, int mode, int follow,
+                char *redir, int redir_cap);
+  int (*mkdir)(struct vfs_mount *mnt, const char *rel, int mode,
+               char *redir, int redir_cap);
+  int (*rmdir)(struct vfs_mount *mnt, const char *rel,
+               char *redir, int redir_cap);
+  int (*unlink)(struct vfs_mount *mnt, const char *rel,
+                char *redir, int redir_cap);
+  int (*rename)(struct vfs_mount *mnt, const char *old_rel,
+                const char *new_rel, int flags);
+  int (*link)(struct vfs_mount *mnt, const char *old_rel, const char *new_rel);
+  int (*symlink)(struct vfs_mount *mnt, const char *target,
+                 const char *link_rel, char *redir, int redir_cap);
+  int (*readlink)(struct vfs_mount *mnt, const char *rel, char *buf, int cap,
+                  int *len_out, char *redir, int redir_cap);
+  int (*truncate)(struct vfs_mount *mnt, const char *rel, int64_t len,
+                  char *redir, int redir_cap);
+  int (*ftruncate)(struct vfs_mount *mnt, struct file *f, int64_t len);
+  int (*fsync)(struct vfs_mount *mnt, struct file *f);
+  int (*getdents64)(struct vfs_mount *mnt, struct file *f, void *ubuf,
+                    int bufsize);
+  int (*read_dir)(struct vfs_mount *mnt, const char *rel, int index,
+                  char *name, int ncap, uint8_t *attr, uint32_t *size,
+                  char *redir, int redir_cap);
+  int (*chdir)(struct vfs_mount *mnt, const char *rel, char *out_abs,
+               int out_cap, char *redir, int redir_cap);
+  int (*statfs)(struct vfs_mount *mnt, const char *rel,
+                struct vfs_statfs *out);
+  int (*read_image)(struct vfs_mount *mnt, const char *rel, uint8_t **buf_out,
+                    uint32_t *size_out, uint32_t *pages_out, uint32_t max,
+                    char *redir, int redir_cap);
+  int (*read_page)(struct vfs_mount *mnt, struct vfs_vnode *vn, uint64_t off,
+                   void *page_buf);
+  int (*write_page)(struct vfs_mount *mnt, struct vfs_vnode *vn, uint64_t off,
+                    const void *page_buf);
+};
+
+struct vfs_mount {
+  int id;
+  int active;
+  uint32_t flags;
+  enum vfs_fs_type type;
+  char mountpoint[256];
+  char source[128];
+  const struct vfs_fs_ops *ops;
+  void *fs_data;
+  uint64_t gen;
+};
+
+struct vfs_cache_stats {
+  uint64_t hits;
+  uint64_t misses;
+  uint64_t neg_hits;
+  uint64_t inserts;
+  uint64_t evictions;
+  uint64_t invalidations;
+  uint32_t capacity;
+  uint32_t live;
+};
 
 /* Kernel-facing mount info for sysinfo(8). */
 struct vfs_mountinfo {
@@ -37,6 +174,32 @@ struct vfs_mountinfo {
 };
 
 void vfs_init(void);
+void vfs_cache_init(void);
+void vfs_cache_stats(struct vfs_cache_stats *out);
+
+/* Unified mount table management & longest-prefix resolution. */
+struct vfs_mount *vfs_mount_register(enum vfs_fs_type type,
+                                     const char *mountpoint,
+                                     const char *source, uint32_t flags,
+                                     const struct vfs_fs_ops *ops,
+                                     void *fs_data);
+int vfs_mount_unregister(struct vfs_mount *mnt);
+struct vfs_mount *vfs_resolve_mount(const char *abs, const char **rel);
+struct vfs_mount *vfs_mount_by_id(int id);
+struct vfs_mount *vfs_mount_at(int idx);
+int vfs_rel_from_mount(const struct vfs_mount *mnt, const char *abs,
+                       const char **rel_out);
+
+/* Dentry cache operations & invalidation hooks. */
+int vfs_dcache_lookup(struct vfs_mount *mnt, const char *rel, int follow,
+                      struct k_stat *st_out, int *neg_out);
+void vfs_dcache_insert(struct vfs_mount *mnt, const char *rel, int follow,
+                       const struct k_stat *st, int is_neg);
+void vfs_dcache_invalidate_path(struct vfs_mount *mnt, const char *rel);
+void vfs_dcache_invalidate_ino(struct vfs_mount *mnt, uint64_t ino);
+void vfs_dcache_invalidate_mount(struct vfs_mount *mnt);
+void vfs_dcache_invalidate_file(struct vfs_mount *mnt, const char *abs_path);
+void vfs_dcache_flush(void);
 
 /* Canonicalise `path` against the current process cwd ("." / ".." / "//"
  * collapsed) into `out`.  Always yields an absolute path starting with '/'. */
@@ -52,13 +215,26 @@ int vfs_umount(const char *target);                      /* 0 / -1 */
 int vfs_mount_count(void);
 int vfs_mount_info(int idx, struct vfs_mountinfo *out);
 
-/* Path operations dispatched between FAT16 and NFS. */
+/* Path operations dispatched through the unified VFS mount table. */
+int vfs_open(const char *path, int flags, int mode, struct file *f);
+int vfs_stat(const char *path, int follow, struct k_stat *st);
+int vfs_access(const char *path, int mode, int follow);
 int vfs_chdir(const char *path, char *out_new_cwd, int cap);
 int vfs_read_dir(const char *path, int index, char *name, int ncap,
                  uint8_t *attr, uint32_t *size);
 int vfs_unlink(const char *path);
+int vfs_rmdir(const char *path);
 int vfs_rename(const char *oldp, const char *newp);
+int vfs_rename_flags(const char *oldp, const char *newp, int flags);
+int vfs_link(const char *oldp, const char *newp);
+int vfs_symlink(const char *target, const char *linkpath);
+int vfs_readlink(const char *path, char *buf, int cap);
+int vfs_truncate(const char *path, int64_t len);
 int vfs_mkdir(const char *path);
+int vfs_mkdir_mode(const char *path, int mode);
+int vfs_statfs_path(const char *path, struct vfs_statfs *out);
+int vfs_read_image(const char *path, uint8_t **buf_out, uint32_t *size_out,
+                   uint32_t *pages_out, uint32_t max);
 
 /* Statistics for the filesystem holding the current cwd. */
 int vfs_stats(uint64_t *total, uint64_t *free_bytes);

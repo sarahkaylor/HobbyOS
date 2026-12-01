@@ -215,6 +215,7 @@ static struct file *file_alloc(void) {
            invariants in file_read/file_write/file_close/stat, so an abandoned
            slot can only ever halt loudly, never corrupt. */
         f->type = FILE_TYPE_UNINIT;
+        f->vfs_mnt = 0;
         /* C1-k4: a recycled slot must not hand its last occupant's status
            flags (O_NONBLOCK above all) to the next file -- pipe reads and
            writes honour O_NONBLOCK now. */
@@ -1330,267 +1331,24 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
   /* cp/sys: /tmp for a compat process is the tmpfs (tmpfs.h).  A symlink in
    * it that leaves /tmp hands back the redirected path, which then takes the
    * ext2 / FAT16 / NFS routes below. */
-  char tredir[VFS_PATH_MAX];
-  if (f->path[0] && tmpfs_owns(f->path)) {
-    fs_copy_path(tredir, f->path);
-    int tr = tmpfs_open(tredir, flags, mode, f);
-    if (tr == 0) {
-      int tfd = fd_install(cur, f);
-      if (tfd == -1) {
-        tmpfs_close(f);
-        f->type = FILE_TYPE_EMPTY;
-        f->ref_count = 0;
-        return -EMFILE;
-      }
-      return tfd;
-    }
-    if (tr != TMPFS_EXTERNAL) {
-      f->type = FILE_TYPE_EMPTY;
-      f->ref_count = 0;
-      return tr < 0 ? tr : -EIO;
-    }
-    fs_copy_path(f->path, tredir);
-    filename = f->path;
-  }
-
-  char e2redir[VFS_PATH_MAX];
-  if (f->path[0] && ext2v_owns(f->path)) {
-    fs_copy_path(e2redir, f->path);
-    int er = ext2v_open(e2redir, flags, mode, f);
-    if (er == 0) {
-      fs_copy_path(f->path, e2redir);
-      int efd = fd_install(cur, f);
-      if (efd == -1) {
-        ext2v_close(f);
-        f->type = FILE_TYPE_EMPTY;
-        f->ref_count = 0;
-        return -EMFILE;
-      }
-      return efd;
-    }
-    if (er != EXT2_EXTERNAL) {
-      f->type = FILE_TYPE_EMPTY;
-      f->ref_count = 0;
-      return er < 0 ? er : -EIO;
-    }
-    fs_copy_path(f->path, e2redir);
-    filename = e2redir;
-  }
-
-  if (flags & O_DIRECTORY) {
-    {
-      int nmidx = -1;
-      const char *nrel = 0;
-      int routed = 0, lrc = -1, ltype = -1;
-      if (f->path[0]) {
-        routed = vfs_route(f->path, &nmidx, &nrel);
-        /* L58: name the routing result even when the lookup never runs. */
-        {
-          static int l58r;
-          if (l58r < 24) {
-            l58r++;
-            struct kline kr;
-            kl_init(&kr);
-            kl_s(&kr, "[LNR] path=");
-            kl_s(&kr, f->path);
-            kl_s(&kr, " routed=");
-            kl_i(&kr, routed);
-            kl_s(&kr, " rel=");
-            kl_s(&kr, nrel ? nrel : "(null)");
-            kl_c(&kr, '\n');
-            kl_emit(&kr);
-          }
-        }
-        if (routed && nrel) {
-          const struct nfs_mount *nm = nfs_mount_at(nmidx);
-          struct nfs_attr na;
-          struct nfs_fh nfh;
-          nfh.len = 0;
-          if (nm) {
-            lrc = nfs_lookup(nm, nrel, &nfh, &na);
-            if (lrc == 0) ltype = (int)na.type;
-          }
-          /* One bounded row per O_DIRECTORY open.  "open() says ENOENT" is
-             four different bugs (not routed, lookup failed, not a dir, fd
-             table full) and they are indistinguishable from the caller. */
-          {
-            static int l54_rows;
-            if (l54_rows < 64) {
-              l54_rows++;
-              struct kline kl;
-              kl_init(&kl);
-              kl_s(&kl, "[LNFSD] path=");
-              kl_s(&kl, f->path);
-              kl_s(&kl, " routed=");
-              kl_i(&kl, routed);
-              kl_s(&kl, " midx=");
-              kl_i(&kl, nmidx);
-              kl_s(&kl, " rel=");
-              kl_s(&kl, nrel ? nrel : "(null)");
-              kl_s(&kl, " lrc=");
-              kl_i(&kl, lrc);
-              kl_s(&kl, " type=");
-              kl_i(&kl, ltype);
-              kl_c(&kl, '\n');
-              kl_emit(&kl);
-            }
-          }
-          if (lrc == 0 && ltype == NF3DIR) {
-            f->type = FILE_TYPE_NFSDIR;
-            f->nfs.fh = nfh;
-            f->nfs.size = 0;
-            f->nfs.cursor = 0;          /* getdents resume index */
-            f->nfs.is_dir = 1;
-            f->nfs.mount_idx = nmidx;
-            int ndfd = -1;
-            ndfd = fd_install(cur, f);
-            if (ndfd == -1) {
-              f->type = FILE_TYPE_EMPTY;
-              f->ref_count = 0;
-              return -EMFILE;
-            }
-            return ndfd;
-          }
-        }
-      }
-    }
-    if (fat16_open_dir(filename, f) != 0) {
-      f->type = FILE_TYPE_EMPTY;
-      f->ref_count = 0;
-      return -ENOENT;
-    }
-    int dfd = -1;
-    dfd = fd_install(cur, f);
-    if (dfd == -1) {
-      f->type = FILE_TYPE_EMPTY;
-      f->ref_count = 0;
-      return -EMFILE;
-    }
-    return dfd;
-  }
-
-  /* Paths under an NFS mount are opened by the NFS client; everything
-   * else falls through to FAT-16. */
-  int routed = vfs_open_routed(filename, f);
-  if (routed < 0) {
+  /* Dispatch regular files & directories through the unified kernel VFS. */
+  int orc = vfs_open(f->path[0] ? f->path : filename, flags, mode, f);
+  if (orc != 0) {
+    f->vfs_mnt = 0;
     f->type = FILE_TYPE_EMPTY;
     f->ref_count = 0;
-    return -ENOENT;
+    return orc;
   }
-  if (routed == 1 && f->nfs.is_dir) {
-    /* A directory opened WITHOUT O_DIRECTORY.  Linux allows that open and
-       fails read(2) with EISDIR; keep the fd a directory so getdents64 works
-       and file_read refuses the data path.  No extra lookup: vfs_open_routed
-       already fetched fattr3. */
-    f->type = FILE_TYPE_NFSDIR;
-    f->nfs.size = 0;
-    f->nfs.cursor = 0;
-  }
-  if (routed == 0) {
-    /* POSIX open(): a missing file only comes into existence with
-       O_CREAT; O_CREAT|O_EXCL refuses to touch an existing one.
-       The existence probe must honour the process cwd: fat16_open
-       below resolves relative paths itself, so comparing result
-       codes against a root-relative lookup made every relative
-       open of an existing file in a subdirectory fail with
-       ENOENT. */
-    struct fat16_dir_entry probe_entry;
-    char abs[VFS_PATH_MAX]; /* cp/ext2b: was 256 */
-    int exists = 0;
-    if (vfs_abs_path(filename, abs, sizeof abs) == 0) {
-      exists = (fat16_resolve_path(abs, &probe_entry, 0, 0) == 0);
-    }
-
-    if (!exists && !(flags & O_CREAT)) {
-      f->type = FILE_TYPE_EMPTY;
-      f->ref_count = 0;
-      return -ENOENT;
-    }
-    /* cp/sys: a FAT directory opened WITHOUT O_DIRECTORY (the NFS branch
-       above already does this).  Linux allows open(dir, O_RDONLY) and only
-       read(2) fails; Wine's server does exactly that to pin its config dir,
-       `config_dir_fd = open(".", O_RDONLY)` (server/request.c:634), and later
-       fchdir()s back to it.  A write-mode open of a directory is EISDIR.
-       Linux-ABI processes only: native callers keep their exact behaviour. */
-    if (exists && (probe_entry.attr & 0x10) /* ATTR_DIRECTORY */ &&
-        !(flags & O_CREAT) && (cur->abi_flags & PROC_FLAG_LINUX_ABI)) {
-      if ((flags & 0x3) != 0) {
-        f->type = FILE_TYPE_EMPTY;
-        f->ref_count = 0;
-        return -EISDIR;
-      }
-      if (fat16_open_dir(filename, f) != 0) {
-        f->type = FILE_TYPE_EMPTY;
-        f->ref_count = 0;
-        return -ENOENT;
-      }
-      int ddfd = fd_install(cur, f);
-      if (ddfd == -1) {
-        f->type = FILE_TYPE_EMPTY;
-        f->ref_count = 0;
-        return -EMFILE;
-      }
-      return ddfd;
-    }
-    /* SEC-1: O_CREAT|O_EXCL must be decided atomically against concurrent
-       creators, so it is enforced inside fat16_open_ex (one fat_lock
-       critical section covers existence check + slot claim), not by this
-       probe.  The probe above stays as the cheap ENOENT fast path only. */
-    /* GB-308: open(dir, O_RDONLY) is legal POSIX and Linux honours it —
-       read(2) then answers EISDIR, and a caller that only wants a dirfd for
-       getdents64 works.  The JDK's Files.list() opens the directory with
-       plain O_RDONLY and enumerates it, and this VFS answered ENOENT for an
-       entry the probe had just resolved as a directory, so EVERY listing
-       failed with NoSuchFileException (measured: "/", "/JDK", "/C", "/JDKTMP",
-       all of them).  Only O_DIRECTORY reached fat16_open_dir before. */
-    if (exists && (probe_entry.attr & 0x10)) {
-      /* A directory cannot be created-then-opened, truncated, or written
-         through; Linux says EISDIR for each of those. */
-      if ((flags & 3) || (flags & (O_CREAT | O_EXCL | O_TRUNC))) {
-        f->type = FILE_TYPE_EMPTY;
-        f->ref_count = 0;
-        return -EISDIR;
-      }
-      if (fat16_open_dir(filename, f) != 0) {
-        f->type = FILE_TYPE_EMPTY;
-        f->ref_count = 0;
-        return -ENOENT;
-      }
-      f->open_flags = (uint32_t)flags;
-      goto opened; /* same tail as a regular open: install the fd */
-    }
-    int orc = fat16_open_ex(filename, f,
-                            (flags & O_CREAT) && (flags & O_EXCL) ? 1 : 0);
-    if (orc == -2) {
-      f->type = FILE_TYPE_EMPTY;
-      f->ref_count = 0;
-      return -EEXIST;
-    }
-    if (orc != 0) {
-      f->type = FILE_TYPE_EMPTY;
-      f->ref_count = 0;
-      return -ENOENT;
-    }
-    /* L59: fat16_open_ex defines open_flags = 0 on every handle it hands back
-       (a bare `struct file` on a test's stack would otherwise leak a random
-       O_APPEND bit).  The VFS's own word is authoritative, so re-apply it
-       here — one line, one place, immediately after the only call that can
-       reset it. */
-    f->open_flags = (uint32_t)flags;
-    if (exists && (flags & O_TRUNC)) {
-      (void)fat16_truncate(f);
-    }
-  }
-
-opened:
-  if (routed == 1) nfs_selfcheck(f);
-  int fd = -1;
-  fd = fd_install(cur, f);
-
+  if (f->type == FILE_TYPE_NFS) nfs_selfcheck(f);
+  int fd = fd_install(cur, f);
   if (fd == -1) {
-    if (f->type == FILE_TYPE_FAT16) fat16_close(f);
+    if (f->vfs_mnt && f->vfs_mnt->ops && f->vfs_mnt->ops->close) {
+      (void)f->vfs_mnt->ops->close(f->vfs_mnt, f);
+    }
+    f->vfs_mnt = 0;
     f->type = FILE_TYPE_EMPTY;
     f->ref_count = 0;
+    return -EMFILE;
   }
 
   return fd;
@@ -2004,16 +1762,24 @@ int file_ftruncate(struct process *p, int fd, int64_t length) {
     /* cp/sys: serialised against memfd read/write (tmpfs object I/O). */
     return tmpfs_obj_truncate(f->memfd.obj, (uint64_t)length);
   }
-  if (f->type == FILE_TYPE_TMPFS || f->type == FILE_TYPE_TMPFSDIR)
-    return tmpfs_ftruncate(f, length); /* cp/sys */
-  if (f->type == FILE_TYPE_EXT2 || f->type == FILE_TYPE_EXT2DIR)
-    return ext2v_ftruncate(f, length); /* cp/ext2 */
-  if (f->type != FILE_TYPE_FAT16) return -EINVAL;
-  if (length < 0 || length > 0xFFFFFFFFLL) return -EINVAL;
-  ylock_acquire(&f->lock);
-  int r = fat16_truncate_to(f, (uint32_t)length);
-  ylock_release(&f->lock);
-  return r == 0 ? 0 : -EIO;
+  if (f->vfs_mnt && f->vfs_mnt->ops && f->vfs_mnt->ops->ftruncate) {
+    int r = f->vfs_mnt->ops->ftruncate(f->vfs_mnt, f, length);
+    if (r == 0) vfs_dcache_invalidate_file(f->vfs_mnt, f->path);
+    return r;
+  }
+  return -EINVAL;
+}
+
+int file_fsync(struct process *p, int fd) {
+  p = process_group(p);
+  if (!p || fd < 0 || fd >= MAX_OPEN_FDS) return -EBADF;
+  int g_fd = p->open_fds[fd];
+  if (g_fd < 0 || g_fd >= MAX_GLOBAL_FILES) return -EBADF;
+  struct file *f = gfile(g_fd);
+  FS_SLOT_CHECK(f);
+  if (f->vfs_mnt && f->vfs_mnt->ops && f->vfs_mnt->ops->fsync)
+    return f->vfs_mnt->ops->fsync(f->vfs_mnt, f);
+  return -EINVAL;
 }
 
 /* P4 (§6): F_GETFD/F_SETFD are handled on the fd_cloexec mask for every fd
@@ -2738,32 +2504,9 @@ int64_t file_seek(struct process *p, int fd, int64_t offset, int whence,
   FS_SLOT_CHECK(f);
 
   int64_t base, size;
-  if (f->type == FILE_TYPE_FAT16) {
-    base = f->fat16.cursor;
-    size = f->fat16.entry.file_size;
-  } else if (f->type == FILE_TYPE_NFS) {
-    base = f->nfs.cursor;
-    size = f->nfs.size;
-  } else if (f->type == FILE_TYPE_FAT16DIR || f->type == FILE_TYPE_PROCFD) {
-    /* L54: Linux allows lseek on a directory fd (SEEK_SET/CUR move the
-       getdents resume point, SEEK_END is 0).  .NET's enumerator probes the
-       directory with lseek; answering EINVAL made DirectoryInfo.GetDirectories
-       throw IOException("Invalid argument") on /NFS/Data. */
+  if (f->type == FILE_TYPE_PROCFD) {
     base = f->fat16.cursor;
     size = 0;
-  } else if (f->type == FILE_TYPE_NFSDIR) {
-    base = f->nfs.cursor;
-    size = 0;
-  } else if (f->type == FILE_TYPE_EXT2 || f->type == FILE_TYPE_EXT2DIR) {
-    /* cp/ext2: 64-bit offsets (files > 4 GiB); a directory's position is
-       the getdents byte offset, SEEK_END on it is 0 like NFS/FAT dirs. */
-    base = (int64_t)f->ext2.cursor;
-    size = ext2v_size(f);
-    if (size < 0) { *errp = EIO; return -1; }
-  } else if (f->type == FILE_TYPE_TMPFS || f->type == FILE_TYPE_TMPFSDIR) {
-    base = (int64_t)f->tmpfs.cursor; /* cp/sys */
-    size = tmpfs_size(f);
-    if (size < 0) { *errp = EBADF; return -1; }
   } else if (f->type == FILE_TYPE_MEMFD) {
     base = (int64_t)f->memfd.cursor; /* cp/sys: memfds are seekable files */
     size = (int64_t)vm_object_size(f->memfd.obj);
@@ -2771,6 +2514,21 @@ int64_t file_seek(struct process *p, int fd, int64_t offset, int whence,
     /* Mesa/Vulkan queries exported dma-buf size via lseek(fd, 0, SEEK_END). */
     base = 0;
     size = nv_drm_file_size(f);
+  } else if (f->vfs_mnt && f->vfs_mnt->ops && f->vfs_mnt->ops->fstat) {
+    struct k_stat kst;
+    int sr = f->vfs_mnt->ops->fstat(f->vfs_mnt, f, &kst);
+    if (sr != 0) { *errp = -sr; return -1; }
+    size = ((kst.st_mode & K_S_IFMT) == K_S_IFDIR) ? 0 : (int64_t)kst.st_size;
+    if (f->type == FILE_TYPE_FAT16 || f->type == FILE_TYPE_FAT16DIR)
+      base = f->fat16.cursor;
+    else if (f->type == FILE_TYPE_EXT2 || f->type == FILE_TYPE_EXT2DIR)
+      base = (int64_t)f->ext2.cursor;
+    else if (f->type == FILE_TYPE_TMPFS || f->type == FILE_TYPE_TMPFSDIR)
+      base = (int64_t)f->tmpfs.cursor;
+    else if (f->type == FILE_TYPE_NFS || f->type == FILE_TYPE_NFSDIR)
+      base = (int64_t)f->nfs.cursor;
+    else
+      base = (int64_t)f->ext2.cursor;
   } else {
     *errp = (f->type == FILE_TYPE_PIPE || f->type == FILE_TYPE_UNIXSOCK ||
              f->type == FILE_TYPE_CONSOLE || f->type == FILE_TYPE_DEVNULL ||
@@ -2791,18 +2549,17 @@ int64_t file_seek(struct process *p, int fd, int64_t offset, int whence,
   if (newpos < 0) { *errp = EINVAL; return -1; }
 
   ylock_acquire(&f->lock);
-  if (f->type == FILE_TYPE_FAT16)
+  if (f->type == FILE_TYPE_FAT16 || f->type == FILE_TYPE_FAT16DIR ||
+      f->type == FILE_TYPE_PROCFD)
     f->fat16.cursor = (uint32_t)newpos;
-  else if (f->type == FILE_TYPE_FAT16DIR || f->type == FILE_TYPE_PROCFD)
-    f->fat16.cursor = (uint32_t)newpos;
-  else if (f->type == FILE_TYPE_EXT2 || f->type == FILE_TYPE_EXT2DIR)
-    f->ext2.cursor = (uint64_t)newpos;
   else if (f->type == FILE_TYPE_TMPFS || f->type == FILE_TYPE_TMPFSDIR)
     f->tmpfs.cursor = (uint64_t)newpos;
   else if (f->type == FILE_TYPE_MEMFD)
     f->memfd.cursor = (uint64_t)newpos;
+  else if (f->type == FILE_TYPE_NFS || f->type == FILE_TYPE_NFSDIR)
+    f->nfs.cursor = (uint64_t)newpos;
   else
-    f->nfs.cursor = (uint64_t)newpos; /* cp/nfs2: files > 4 GiB */
+    f->ext2.cursor = (uint64_t)newpos;
   ylock_release(&f->lock);
   *errp = 0;
   return newpos;
@@ -2882,36 +2639,12 @@ int file_stat_fd(struct process *p, int fd, struct k_stat *st, int *errp) {
     st->st_rdev = (230u << 8) | 0u;
     return 0;
   }
+  if (f->vfs_mnt && f->vfs_mnt->ops && f->vfs_mnt->ops->fstat) {
+    int r = f->vfs_mnt->ops->fstat(f->vfs_mnt, f, st);
+    if (r) { *errp = -r; return -1; }
+    return 0;
+  }
   switch (f->type) {
-  case FILE_TYPE_FAT16: {
-    k_stat_fill(st, K_DEV_FAT16,
-                fat16_synth_ino(f->fat16.dir_sector, f->fat16.dir_offset),
-                (f->fat16.entry.attr & 0x10)
-                    ? (K_S_IFDIR | 0755) : (K_S_IFREG | 0755),
-                f->fat16.entry.file_size);
-    /* w10-fstime: report the dirent's real RTC timestamp (UTC).  FAT has
-       no atime; use the modify time for all three (matches sysinfo/time). */
-    long ts = (long)fat16_entry_epoch(&f->fat16.entry);
-    st->st_atime = st->st_mtime = st->st_ctime = ts;
-    return 0;
-  }
-  case FILE_TYPE_NFS:
-  case FILE_TYPE_NFSDIR: {
-    k_stat_fill(st, K_DEV_NFS, nfs_synth_ino(&f->nfs.fh),
-                (f->type == FILE_TYPE_NFSDIR || f->nfs.is_dir)
-                    ? (K_S_IFDIR | 0755) : (K_S_IFREG | 0644),
-                f->nfs.size);
-    /* cp/nfs2: the server's times (they were 0).  The attributes the open's
-       LOOKUP returned are cached for 3 s, so this is usually no RPC. */
-    const struct nfs_mount *m = nfs_mount_at(f->nfs.mount_idx);
-    struct nfs_attr a;
-    if (m && f->nfs.fh.len && nfs_getattr_cached(m, &f->nfs.fh, &a) == 0) {
-      st->st_atime = (long)a.atime;
-      st->st_mtime = (long)a.mtime;
-      st->st_ctime = (long)a.ctime;
-    }
-    return 0;
-  }
   /* Anonymous objects: Linux gives each pipe/socket its own inode on its own
      pseudo-filesystem.  Deriving the inode from the global slot keeps two
      distinct pipes from reporting the same (dev, ino) pair — the property a
@@ -2924,11 +2657,6 @@ int file_stat_fd(struct process *p, int fd, struct k_stat *st, int *errp) {
     return 0;
   case FILE_TYPE_UNIXSOCK: /* P4: F_GETFD-probing tools stat caches use this */
     k_stat_fill(st, K_DEV_SOCK, (unsigned long)g_fd + 1, K_S_IFSOCK | 0600, 0);
-    return 0;
-  case FILE_TYPE_FAT16DIR: /* GB-020: a directory fd stats as a directory */
-    k_stat_fill(st, K_DEV_FAT16,
-                fat16_synth_ino(f->fat16.dir_sector, f->fat16.dir_offset),
-                K_S_IFDIR | 0755, 0);
     return 0;
   case FILE_TYPE_PROCMAPS:
   case FILE_TYPE_PROCINFO:
@@ -2979,18 +2707,6 @@ int file_stat_fd(struct process *p, int fd, struct k_stat *st, int *errp) {
   case FILE_TYPE_DRIDIR:
     k_stat_fill(st, K_DEV_DEVFS, 224, K_S_IFDIR | 0755, 0);
     return 0;
-  case FILE_TYPE_EXT2:
-  case FILE_TYPE_EXT2DIR: { /* cp/ext2: the inode's real fields */
-    int r = ext2v_fstat(f, st);
-    if (r) { *errp = -r; return -1; }
-    return 0;
-  }
-  case FILE_TYPE_TMPFS:
-  case FILE_TYPE_TMPFSDIR: { /* cp/sys */
-    int r = tmpfs_fstat(f, st);
-    if (r) { *errp = -r; return -1; }
-    return 0;
-  }
   case FILE_TYPE_MEMFD:
     /* cp/sys: Linux reports a memfd as a 0777 regular file of its size. */
     k_stat_fill(st, K_DEV_TMPFS, (unsigned long)g_fd + 0x100000,
@@ -3041,89 +2757,7 @@ int file_path_of(struct process *p, int fd, char *out, int cap) {
  *   total  = entries the directory holds (from the READDIRPLUS cache)
  *   dup    = a name repeated inside one listing (a real enumeration loop)
  */
-#define L76_DIRS 48
-struct l76_dir {
-  char rel[64];
-  unsigned fresh, calls, ents, dup;
-  int total;
-};
-static struct l76_dir l76_dirs[L76_DIRS];
-
-static struct l76_dir *l76_dir_slot(const char *rel) {
-  struct l76_dir *empty = 0;
-  struct l76_dir *lru = 0;
-  for (int i = 0; i < L76_DIRS; i++) {
-    if (l76_dirs[i].rel[0] && fs_streq(l76_dirs[i].rel, rel))
-      return &l76_dirs[i];
-    if (!l76_dirs[i].rel[0] && !empty)
-      empty = &l76_dirs[i];
-    /* The table fills during the load (one slot per def folder).  Without
-       eviction the *end state* -- the dirs that matter for this lane -- could
-       never get a slot.  Evict the least active entry of this window. */
-    if (!lru || (l76_dirs[i].calls + l76_dirs[i].fresh) <
-                    (lru->calls + lru->fresh))
-      lru = &l76_dirs[i];
-  }
-  if (!empty)
-    empty = lru;
-  if (empty) {
-    int i = 0;
-    while (rel[i] && i < (int)sizeof empty->rel - 1) {
-      empty->rel[i] = rel[i];
-      i++;
-    }
-    empty->rel[i] = 0;
-    empty->fresh = empty->calls = empty->ents = empty->dup = 0;
-    empty->total = 0;
-  }
-  return empty;
-}
-
-static void l76_dir_note(const char *rel, uint32_t from, uint32_t to,
-                         int total, unsigned dup) {
-  struct l76_dir *e = l76_dir_slot(rel);
-  if (!e)
-    return;
-  if (from == 0)
-    e->fresh++;
-  e->calls++;
-  e->ents += to - from;
-  e->total = total;
-  e->dup += dup;
-}
-
-/* Called from the futex rate row (any thread, no fs lock held): print the
- * window and reset the counters.  A directory with no activity in the window
- * prints nothing, so the steady state is a handful of rows. */
-void rw_gdc_dump(void) {
-  for (int i = 0; i < L76_DIRS; i++) {
-    struct l76_dir *e = &l76_dirs[i];
-    if (!e->rel[0] || (!e->calls && !e->fresh && !e->dup))
-      continue;
-    struct kline kl;
-    kl_init(&kl);
-    kl_s(&kl, "[GDC] rel=");
-    kl_s(&kl, e->rel);
-    kl_s(&kl, " fresh=");
-    kl_i(&kl, (long)e->fresh);
-    kl_s(&kl, " calls=");
-    kl_i(&kl, (long)e->calls);
-    kl_s(&kl, " ents=");
-    kl_i(&kl, (long)e->ents);
-    kl_s(&kl, " total=");
-    kl_i(&kl, (long)e->total);
-    if (e->dup) {
-      kl_s(&kl, " dup=");
-      kl_i(&kl, (long)e->dup);
-    }
-    kl_c(&kl, '\n');
-    kl_emit(&kl);
-    e->fresh = e->calls = e->ents = e->dup = 0;
-  }
-}
-
-/* GB-020: getdents64 over an open directory fd (FILE_TYPE_FAT16DIR or
- * the virtual FILE_TYPE_PROCFD self-fd directory). */
+/* GB-020: getdents64 over an open directory fd. */
 int file_getdents64(struct process *p, int fd, void *ubuf, int bufsize) {
   p = process_group(p); /* P1 (D7): the fd table is group state */
   if (!p || fd < 0 || fd >= MAX_OPEN_FDS) return -EBADF;
@@ -3131,17 +2765,6 @@ int file_getdents64(struct process *p, int fd, void *ubuf, int bufsize) {
   if (g_fd < 0 || g_fd >= MAX_GLOBAL_FILES) return -EBADF;
   struct file *f = gfile(g_fd);
   FS_SLOT_CHECK(f);
-  if (f->type == FILE_TYPE_EXT2DIR) { /* cp/ext2 */
-    if (!ubuf || bufsize <= 0) return -EINVAL;
-    return ext2v_getdents64(f, ubuf, bufsize); /* cp/ext2w: no f->lock (file_read) */
-  }
-  if (f->type == FILE_TYPE_TMPFSDIR) { /* cp/sys */
-    if (!ubuf || bufsize <= 0) return -EINVAL;
-    ylock_acquire(&f->lock);
-    int tr = tmpfs_getdents64(f, ubuf, bufsize);
-    ylock_release(&f->lock);
-    return tr;
-  }
   if (f->type == FILE_TYPE_DRIDIR) {
     static const char *const dri_names[4] = { ".", "..", "card0", "renderD128" };
     static const uint8_t dri_types[4] = { 4, 4, 2, 2 }; /* DT_DIR, DT_CHR */
@@ -3168,142 +2791,8 @@ int file_getdents64(struct process *p, int fd, void *ubuf, int bufsize) {
     }
     return used;
   }
-  if (f->type != FILE_TYPE_FAT16DIR && f->type != FILE_TYPE_PROCFD &&
-      f->type != FILE_TYPE_NFSDIR)
-    return -ENOTDIR;
-  if (!ubuf || bufsize <= 0) return -EINVAL;
-
-  /* L54: NFS directory enumeration.  nfs_list_dir() owns a one-directory
-     cache and READDIRPLUS parsing; this loop only packs its entries into
-     Linux dirent64 records.  The resume index lives in f->nfs.cursor, the
-     same role f->fat16.cursor plays for a FAT directory. */
-  if (f->type == FILE_TYPE_NFSDIR) {
-    int midx = -1;
-    const char *rel = 0;
-    if (!f->path[0] || !vfs_route(f->path, &midx, &rel)) return -EIO;
-    const struct nfs_mount *m = nfs_mount_at(midx);
-    if (!m) return -EIO;
-    /* End of directory must be 0, not -EIO: nfs_list_dir() uses -1 for both
-       "past the end" and "RPC error", and .NET's FileSystemEnumerator reads
-       once more after the last entry.  Ask for the count explicitly.
-       H2-early: the count and every entry below come from ONE fill of the
-       shared listing cache: nfs_dir_lock is held to the end of this branch
-       (another lister of another directory used to refill it in between). */
-    nfs_dir_lock();
-    int total = nfs_dir_entries_locked(m, rel);
-    if (total < 0) { nfs_dir_unlock(); return -EIO; }
-    if ((long)f->nfs.cursor >= total) { nfs_dir_unlock(); return 0; }
-    int used = 0;
-    uint32_t idx = f->nfs.cursor;
-    uint32_t start_idx = idx;
-    int first_rc = 7777;
-    /* L76: duplicates are detected inside ONE listing only (a name from the
-       previous directory is not a loop). */
-    unsigned dup_hits = 0;
-    char dup_last[4][NFS_NAME_MAX];
-    int dup_last_n = 0;
-    for (int q = 0; q < 4; q++) dup_last[q][0] = 0;
-    /* L58: one row per directory the game starts reading (and per empty
-     * listing), so "the subtree was never entered" and "the subtree listed
-     * but returned nothing" are different rows. */
-    if (start_idx == 0) {
-      static int gdt_rows;
-      if (gdt_rows < 400) {
-        gdt_rows++;
-        struct kline kl;
-        kl_init(&kl);
-        kl_s(&kl, "[GDT] rel=");
-        kl_s(&kl, rel);
-        kl_s(&kl, " total=");
-        kl_i(&kl, total);
-        kl_s(&kl, " path=");
-        kl_s(&kl, f->path);
-        kl_c(&kl, '\n');
-        kl_emit(&kl);
-      }
-    }
-    for (;;) {
-      char nm[NFS_NAME_MAX];
-      uint8_t attr = 0;
-      uint32_t sz = 0;
-      int grc = nfs_list_dir_locked(m, rel, (int)idx, nm, sizeof nm, &attr, &sz);
-      if (idx == start_idx) first_rc = grc;
-      if (grc != 0)
-        break;
-      int nlen = 0;
-      while (nm[nlen]) nlen++;
-      /* L76: a duplicate name inside one listing is an enumeration loop that
-         no counter above can see (the count is right, the set is wrong). */
-      for (int q = 0; q < dup_last_n; q++)
-        if (fs_streq(dup_last[q], nm)) dup_hits++;
-      if (dup_last_n < 4) {
-        int ci = 0;
-        while (nm[ci] && ci < NFS_NAME_MAX - 1) {
-          dup_last[dup_last_n][ci] = nm[ci];
-          ci++;
-        }
-        dup_last[dup_last_n][ci] = 0;
-        dup_last_n++;
-      } else {
-        for (int q = 0; q < 3; q++) {
-          int ci = 0;
-          while (dup_last[q + 1][ci] && ci < NFS_NAME_MAX - 1) {
-            dup_last[q][ci] = dup_last[q + 1][ci];
-            ci++;
-          }
-          dup_last[q][ci] = 0;
-        }
-        int ci = 0;
-        while (nm[ci] && ci < NFS_NAME_MAX - 1) {
-          dup_last[3][ci] = nm[ci];
-          ci++;
-        }
-        dup_last[3][ci] = 0;
-      }
-      int reclen = (19 + nlen + 1 + 7) & ~7;
-      if (used + reclen > bufsize) break;
-      uint8_t *pb = (uint8_t *)ubuf + used;
-      uint64_t ino = 0x4E4600000000ULL + (uint64_t)idx + 1;
-      uint64_t off = (uint64_t)idx + 1;
-      for (int k = 0; k < 8; k++) pb[k] = (uint8_t)(ino >> (k * 8));
-      for (int k = 0; k < 8; k++) pb[8 + k] = (uint8_t)(off >> (k * 8));
-      pb[16] = (uint8_t)(reclen & 0xFF);
-      pb[17] = (uint8_t)((reclen >> 8) & 0xFF);
-      pb[18] = (attr & 0x10) ? 4 : 8;   /* DT_DIR / DT_REG */
-      for (int n = 0; n < nlen; n++) pb[19 + n] = (uint8_t)nm[n];
-      pb[19 + nlen] = 0;
-      used += reclen;
-      idx++;
-    }
-    nfs_dir_unlock();
-    f->nfs.cursor = idx;
-    l76_dir_note(rel, start_idx, idx, total, dup_hits);
-    {
-      static int lgd_rows;
-      if (lgd_rows < 4) {
-        lgd_rows++;
-        struct kline kl;
-        kl_init(&kl);
-        kl_s(&kl, "[LGD] path=");
-        kl_s(&kl, f->path);
-        kl_s(&kl, " rel=");
-        kl_s(&kl, rel);
-        kl_s(&kl, " from=");
-        kl_i(&kl, (long)start_idx);
-        kl_s(&kl, " first_rc=");
-        kl_i(&kl, first_rc);
-        kl_s(&kl, " n=");
-        kl_i(&kl, (long)(idx - start_idx));
-        kl_s(&kl, " used=");
-        kl_i(&kl, used);
-        kl_c(&kl, '\n');
-        kl_emit(&kl);
-      }
-    }
-    return used > 0 ? used : -EIO;
-  }
-
   if (f->type == FILE_TYPE_PROCFD) {
+    if (!ubuf || bufsize <= 0) return -EINVAL;
     /* /proc/<pid>/fd: list this process's open user fds (0..n).  Reuses the
        same dirent64 record layout the FAT16 path emits. */
     int used = 0;
@@ -3332,10 +2821,10 @@ int file_getdents64(struct process *p, int fd, void *ubuf, int bufsize) {
     }
     return used;
   }
-
-  int rc = fat16_getdents64(f, f->fat16.cursor, ubuf, bufsize);
-  if (rc < 0) return -EIO;
-  return rc;
+  if (!ubuf || bufsize <= 0) return -EINVAL;
+  if (f->vfs_mnt && f->vfs_mnt->ops && f->vfs_mnt->ops->getdents64)
+    return f->vfs_mnt->ops->getdents64(f->vfs_mnt, f, ubuf, bufsize);
+  return -ENOTDIR;
 }
 
 /* cp/ext2: 1 when `fd` is an open file/directory on the /EXT volume, 0 when
@@ -3485,87 +2974,11 @@ int file_stat_path(struct process *p, const char *path, struct k_stat *st,
     k_stat_fill(st, K_DEV_PROCFS, 3, K_S_IFLNK | 0777, n);
     return 0;
   }
-  /* cp/ext2b: VFS_PATH_MAX, not 256 -- ext2v_stat() rewrites this buffer with
-     the resolved path and assumes VFS_PATH_MAX bytes (ext2_vfs.h). */
-  char abs[VFS_PATH_MAX];
-  if (vfs_abs_path(path, abs, sizeof abs) != 0) { *errp = ENAMETOOLONG; return -1; }
-  /* cp/sys: the compat /tmp (follows symlinks; one that leaves /tmp
-     continues with the redirected path). */
-  if (tmpfs_owns(abs)) {
-    int r = tmpfs_stat(abs, 1, st);
-    if (r != TMPFS_EXTERNAL) {
-      if (r) { *errp = -r; return -1; }
-      return 0;
-    }
-  }
-  /* cp/ext2: stat(2) follows symlinks; one that leaves the volume continues
-     with the redirected path below. */
-  if (ext2v_owns(abs)) {
-    int r = ext2v_stat(abs, 1, st);
-    if (r != EXT2_EXTERNAL) {
-      if (r) { *errp = -r; return -1; }
-      return 0;
-    }
-  }
-  /* Paths under an NFS mount: answer from the server's fattr3.  Before this,
-     stat()/lstat() of anything on /NFS was ENOENT because only FAT16 was
-     consulted — realpath() of the launcher's own path needs it (AD-9). */
-  int midx = -1;
-  const char *rel = 0;
-  if (vfs_route(abs, &midx, &rel)) {
-    const struct nfs_mount *m = nfs_mount_at(midx);
-    struct nfs_attr a;
-    struct nfs_fh fh;
-    fh.len = 0;
-    if (!m || nfs_lookup(m, rel, &fh, &a) != 0) {
-      *errp = ENOENT;
-      return -1;
-    }
-    /* The file handle is the server-side identity, and file_stat_fd() folds
-       the SAME handle for the same file — so stat(path) and fstat(fd) agree.
-       Leaving this at 0 made every NFS file report (dev=0, ino=0), which is
-       exactly the pair glibc's dlopen uses to decide "already loaded": two
-       different NFS DSOs answered the same link map. */
-    k_stat_fill(st, K_DEV_NFS, nfs_synth_ino(&fh),
-                (a.type == NF3DIR) ? (K_S_IFDIR | 0755)
-                                   : (K_S_IFREG | 0644),
-                (long)a.size);
-    st->st_atime = (long)a.atime;  /* cp/nfs2: the server's times, not 0 */
-    st->st_mtime = (long)a.mtime;
-    st->st_ctime = (long)a.ctime;
-    /* M6/L31: the engine's JSON probe, as stat() sees it. */
-    {
-      const char *t = "ScriptingAssemblies.json";
-      int tl = 0, pl = 0, hit = 1;
-      while (t[tl]) tl++;
-      while (abs[pl]) pl++;
-      if (pl < tl) hit = 0;
-      for (int i = 0; hit && i < tl; i++)
-        if (abs[pl - tl + i] != t[i]) hit = 0;
-      if (hit) {
-        struct kline kl; kl_init(&kl);
-        kl_s(&kl, "[XSTAT] size="); kl_i(&kl, (long)a.size);
-        kl_s(&kl, " type="); kl_i(&kl, (long)a.type);
-        kl_c(&kl, '\n'); kl_emit(&kl);
-      }
-    }
-    return 0;
-  }
-  struct fat16_dir_entry entry;
-  uint32_t sector = 0, offset = 0;
-  if (fat16_resolve_path(abs, &entry, &sector, &offset) != 0) {
-    *errp = ENOENT;
+  int rc = vfs_stat(path, 1, st);
+  if (rc != 0) {
+    *errp = -rc;
     return -1;
   }
-  /* GB-308: exec bits, matching Linux's vfat (mode=0777 & ~umask) and the
-   * fd-based fill above.  This is the site file_stat_path() uses, so it decides
-   * what access(X_OK) and Files.isExecutable() report. */
-  k_stat_fill(st, K_DEV_FAT16, fat16_synth_ino(sector, offset),
-              (entry.attr & 0x10) ? (K_S_IFDIR | 0755) : (K_S_IFREG | 0755),
-              entry.file_size);
-  /* w10-fstime: real RTC timestamp from the dirent (UTC; no FAT atime). */
-  long ts = (long)fat16_entry_epoch(&entry);
-  st->st_atime = st->st_mtime = st->st_ctime = ts;
   return 0;
 }
 
@@ -3658,12 +3071,11 @@ int file_close(struct process *cur, int fd) {
     } else if (f->type == FILE_TYPE_EPOLL) {
       extern void lt_epoll_release(int slot);
       lt_epoll_release(f->epollfd.slot);
-    } else if (f->type == FILE_TYPE_FAT16) {
-      fat16_close(f);
-    } else if (f->type == FILE_TYPE_EXT2 || f->type == FILE_TYPE_EXT2DIR) {
-      ext2v_close(f); /* cp/ext2: drops the inode ref (frees an orphan) */
-    } else if (f->type == FILE_TYPE_TMPFS || f->type == FILE_TYPE_TMPFSDIR) {
-      tmpfs_close(f); /* cp/sys: frees an unlinked node at its last close */
+    } else if (f->vfs_mnt) {
+      if (f->vfs_mnt->ops && f->vfs_mnt->ops->close) {
+        (void)f->vfs_mnt->ops->close(f->vfs_mnt, f);
+      }
+      f->vfs_mnt = 0;
     } else if (f->type == FILE_TYPE_EVENTFD) {
       extern void l_eventfd_release(int slot);
       l_eventfd_release(f->eventfd.slot);
@@ -3841,12 +3253,11 @@ void fs_close_global(int g_fd) {
   int desc_last = 0;
   if (f->ref_count == 0) {
     desc_last = 1;
-    if (f->type == FILE_TYPE_FAT16) {
-      fat16_close(f);
-    } else if (f->type == FILE_TYPE_EXT2 || f->type == FILE_TYPE_EXT2DIR) {
-      ext2v_close(f); /* cp/ext2 */
-    } else if (f->type == FILE_TYPE_TMPFS || f->type == FILE_TYPE_TMPFSDIR) {
-      tmpfs_close(f); /* cp/sys */
+    if (f->vfs_mnt) {
+      if (f->vfs_mnt->ops && f->vfs_mnt->ops->close) {
+        (void)f->vfs_mnt->ops->close(f->vfs_mnt, f);
+      }
+      f->vfs_mnt = 0;
     } else if (f->type == FILE_TYPE_EVENTFD) {
       extern void l_eventfd_release(int slot);
       l_eventfd_release(f->eventfd.slot);
@@ -3900,248 +3311,6 @@ void fs_close_global(int g_fd) {
  * only way to say WHICH file is to count reads per path.  A per-read row
  * would be 36 rows/s for 20 minutes; a windowed table is a handful of rows.
  */
-#define L76_RDF 24
-struct l76_rdf {
-  char path[56];
-  unsigned reads;
-  unsigned long long bytes;
-  uint32_t last_off, last_len;
-};
-static struct l76_rdf l76_rdf[L76_RDF];
-/* L76 read cache counters: bc_hit, ra_hit, ra_fill, direct (reset per row). */
-static unsigned l76_rc_stat[4];
-
-static void l76_rd_note(const char *path, uint32_t off, int len) {
-  struct l76_rdf *e = 0, *lru = 0;
-  for (int i = 0; i < L76_RDF; i++) {
-    if (l76_rdf[i].path[0] && fs_streq(l76_rdf[i].path, path)) { e = &l76_rdf[i]; break; }
-    if (!l76_rdf[i].path[0] && !e) e = &l76_rdf[i];
-    if (!lru || l76_rdf[i].reads < lru->reads) lru = &l76_rdf[i];
-  }
-  if (!e) {
-    e = lru;
-    if (!e) return;
-    e->path[0] = 0;
-    e->reads = 0;
-    e->bytes = 0;
-  }
-  if (!e->path[0]) {
-    int i = 0;
-    while (path[i] && i < (int)sizeof e->path - 1) { e->path[i] = path[i]; i++; }
-    e->path[i] = 0;
-  }
-  e->reads++;
-  e->bytes += (unsigned)len;
-  e->last_off = off;
-  e->last_len = (uint32_t)len;
-}
-
-void rw_rdf_dump(void) {
-  {
-    struct kline kc;
-    kl_init(&kc);
-    kl_s(&kc, "[RAC] bc_hit=");
-    kl_i(&kc, (long)l76_rc_stat[0]);
-    kl_s(&kc, " ra_hit=");
-    kl_i(&kc, (long)l76_rc_stat[1]);
-    kl_s(&kc, " ra_fill=");
-    kl_i(&kc, (long)l76_rc_stat[2]);
-    kl_s(&kc, " direct=");
-    kl_i(&kc, (long)l76_rc_stat[3]);
-    kl_c(&kc, '\n');
-    kl_emit(&kc);
-    for (int i = 0; i < 4; i++) l76_rc_stat[i] = 0;
-  }
-  for (int i = 0; i < L76_RDF; i++) {
-    struct l76_rdf *e = &l76_rdf[i];
-    if (!e->path[0] || !e->reads)
-      continue;
-    struct kline kl;
-    kl_init(&kl);
-    kl_s(&kl, "[RDF] path=");
-    kl_s(&kl, e->path);
-    kl_s(&kl, " reads=");
-    kl_i(&kl, (long)e->reads);
-    kl_s(&kl, " bytes=");
-    kl_i(&kl, (long)e->bytes);
-    kl_s(&kl, " off=");
-    kl_i(&kl, (long)e->last_off);
-    kl_s(&kl, " len=");
-    kl_i(&kl, (long)e->last_len);
-    kl_c(&kl, '\n');
-    kl_emit(&kl);
-    e->reads = 0;
-    e->bytes = 0;
-  }
-}
-
-/* ---- L76: NFS read-ahead window + page cache --------------------------
- *
- * Measured (L76 §1, S1): the plateau moves one 4 KiB page per handshake round
- * and the whole run averages ~127 KiB/s of NFS READ traffic, while the same
- * transport does ~5 MB/s when a read is large enough to keep the pipeline
- * full.  The cost is therefore per-request latency: every 4 KiB read pays a
- * round trip of its own (3 RPCs, one RTT), and the texture path does tens of
- * thousands of them.
- *
- * Two mechanisms, both inside the read path and both invisible to the caller:
- *
- *   RA  a *sequential* read (the fd's previous read ended exactly here) pulls
- *       a 64 KiB window in one pipelined nfs_read_file() (48 RPCs, 16 deep,
- *       ~3 RTTs) and the following reads are memcpy from that window.  A
- *       random-access file never trips it: seq is only incremented when the
- *       previous read ended at this offset.
- *   BC  a 32-slot page cache for whole aligned 4 KiB reads -- the bundle
- *       header/index blocks Unity re-reads per asset.
- *
- * Correctness: the cache is keyed by (mount, file handle, offset), the data is
- * written before `len`/`used` under the lock, and a slot being filled is
- * marked `filling` so a reader never copies a half-filled window.
- */
-#define L76_PAGE 4096
-#define L76_RA_SLOTS 4
-#define L76_RA_BYTES (64 * 1024)
-#define L76_BC_SLOTS 32
-
-struct l76_ra {
-  int used, filling, mount;
-  struct nfs_fh fh;
-  uint64_t base;             /* cp/nfs2: 64-bit file offsets */
-  uint32_t len;
-  uint8_t data[L76_RA_BYTES];
-};
-static struct l76_ra l76_ra[L76_RA_SLOTS];
-struct l76_bc {
-  int used, mount;
-  struct nfs_fh fh;
-  uint64_t off;
-  uint8_t data[L76_PAGE];
-};
-static struct l76_bc l76_bc[L76_BC_SLOTS];
-static spinlock_t l76_rc_lock;
-static int l76_rc_inited;
-
-static int l76_fh_eq(const struct nfs_fh *a, const struct nfs_fh *b) {
-  if (a->len != b->len) return 0;
-  for (uint32_t i = 0; i < a->len; i++)
-    if (a->data[i] != b->data[i]) return 0;
-  return 1;
-}
-
-static int l76_nfs_read(const struct nfs_mount *m, struct file *f,
-                        uint64_t off, void *buf, uint32_t want) {
-  uint8_t *dst = (uint8_t *)buf;
-  const int mnt = f->nfs.mount_idx;
-  if (!l76_rc_inited) {
-    spinlock_init(&l76_rc_lock);
-    l76_rc_inited = 1;
-  }
-  int got;
-  /* 1. page cache */
-  if (want == L76_PAGE && (off & (L76_PAGE - 1)) == 0) {
-    uint64_t fl = spinlock_acquire_irqsave(&l76_rc_lock);
-    for (int i = 0; i < L76_BC_SLOTS; i++) {
-      struct l76_bc *b = &l76_bc[i];
-      if (b->used && b->mount == mnt && b->off == off &&
-          l76_fh_eq(&b->fh, &f->nfs.fh)) {
-        for (uint32_t k = 0; k < want; k++) dst[k] = b->data[k];
-        spinlock_release_irqrestore(&l76_rc_lock, fl);
-        l76_rc_stat[0]++;
-        return (int)want;
-      }
-    }
-    spinlock_release_irqrestore(&l76_rc_lock, fl);
-  }
-  /* 2. read-ahead window */
-  {
-    uint64_t fl = spinlock_acquire_irqsave(&l76_rc_lock);
-    for (int i = 0; i < L76_RA_SLOTS; i++) {
-      struct l76_ra *r = &l76_ra[i];
-      if (r->used && !r->filling && r->mount == mnt &&
-          l76_fh_eq(&r->fh, &f->nfs.fh) && off >= r->base &&
-          off + want <= r->base + r->len) {
-        uint32_t at = (uint32_t)(off - r->base);
-        for (uint32_t k = 0; k < want; k++) dst[k] = r->data[at + k];
-        spinlock_release_irqrestore(&l76_rc_lock, fl);
-        l76_rc_stat[1]++;
-        return (int)want;
-      }
-    }
-    spinlock_release_irqrestore(&l76_rc_lock, fl);
-  }
-  /* 3. sequential: fill a window in one pipelined read */
-  if (f->nfs.ra_seq >= 1 && f->nfs.ra_next == off && want <= 16384) {
-    struct l76_ra *slot = 0;
-    uint64_t fl = spinlock_acquire_irqsave(&l76_rc_lock);
-    for (int i = 0; i < L76_RA_SLOTS; i++) {
-      if (!l76_ra[i].filling) {
-        slot = &l76_ra[i];
-        slot->filling = 1;
-        break;
-      }
-    }
-    spinlock_release_irqrestore(&l76_rc_lock, fl);
-    if (slot) {
-      uint64_t base = off & ~(uint64_t)(L76_PAGE - 1);
-      uint64_t remain = f->nfs.size > base ? f->nfs.size - base : 0;
-      uint32_t len = remain < L76_RA_BYTES ? (uint32_t)remain : L76_RA_BYTES;
-      if (len >= want) {
-        got = nfs_read_file(m, &f->nfs.fh, base, slot->data, len);
-        fl = spinlock_acquire_irqsave(&l76_rc_lock);
-        if (got > 0) {
-          slot->mount = mnt;
-          slot->fh = f->nfs.fh;
-          slot->base = base;
-          slot->len = (uint32_t)got;
-          slot->used = 1;
-        } else {
-          slot->used = 0;
-        }
-        /* Copy while the slot is still ours: releasing the lock first would
-           let another thread evict this slot mid-copy and hand the caller a
-           window from a different file. */
-        int served = got >= (int)want;
-        if (served) {
-          uint32_t at = (uint32_t)(off - base);
-          for (uint32_t k = 0; k < want; k++) dst[k] = slot->data[at + k];
-          l76_rc_stat[2]++;
-        }
-        slot->filling = 0;
-        spinlock_release_irqrestore(&l76_rc_lock, fl);
-        if (served)
-          return (int)want;
-      } else {
-        fl = spinlock_acquire_irqsave(&l76_rc_lock);
-        slot->filling = 0;
-        spinlock_release_irqrestore(&l76_rc_lock, fl);
-      }
-    }
-  }
-  /* 4. direct read */
-  l76_rc_stat[3]++;
-  got = nfs_read_file(m, &f->nfs.fh, off, buf, want);
-  if (got == L76_PAGE && (off & (L76_PAGE - 1)) == 0) {
-    uint64_t fl = spinlock_acquire_irqsave(&l76_rc_lock);
-    struct l76_bc *b = 0;
-    for (int i = 0; i < L76_BC_SLOTS; i++) {
-      if (!l76_bc[i].used) { b = &l76_bc[i]; break; }
-      if (l76_bc[i].mount == mnt && l76_bc[i].off == off &&
-          l76_fh_eq(&l76_bc[i].fh, &f->nfs.fh)) { b = &l76_bc[i]; break; }
-    }
-    if (!b) {
-      static unsigned bc_at;
-      b = &l76_bc[bc_at++ % L76_BC_SLOTS];
-    }
-    b->mount = mnt;
-    b->fh = f->nfs.fh;
-    b->off = off;
-    for (int k = 0; k < L76_PAGE; k++) b->data[k] = dst[k];
-    b->used = 1;
-    spinlock_release_irqrestore(&l76_rc_lock, fl);
-  }
-  return got;
-}
-
 /* ---- reads into a USER buffer -------------------------------------------
  *
  * file_read() writes its bytes straight into the pointer it is handed, and
@@ -4215,14 +3384,14 @@ int file_pread_user(struct process *p, int fd, uint64_t ubuf, int64_t n,
   int err = 0;
   int r = 0;
   int li = f1_pos_index(pg, fd);
-  /* cp/ext2w (C8 stop 6): ext2 reads at `off` directly -- no pos_lock, no
-     cursor juggling, no lock held while the caller's memory is written. */
-  if (li >= 0 && gfile(li)->type == FILE_TYPE_EXT2) {
+  if (li >= 0 && gfile(li)->vfs_mnt && gfile(li)->vfs_mnt->ops &&
+      gfile(li)->vfs_mnt->ops->pread) {
     if (n > 0x7FFFFFFF) n = 0x7FFFFFFF;
     /* the destination materialized writable first, as file_read_user does
        (-EFAULT for a hole instead of a kernel-mode fault in the copy) */
     if (n > 0 && p->as && vm_range_ok(p, ubuf, (uint64_t)n, 1) != 0) return -EFAULT;
-    return ext2v_pread(gfile(li), (void *)(uintptr_t)ubuf, (int)n, off);
+    return gfile(li)->vfs_mnt->ops->pread(gfile(li)->vfs_mnt, gfile(li),
+                                          (void *)(uintptr_t)ubuf, (int)n, off);
   }
   ylock_t *plk = (li >= 0) ? &gfile(li)->pos_lock : 0;
   if (plk) ylock_acquire(plk);
@@ -4248,10 +3417,15 @@ int file_pwrite_user(struct process *p, int fd, uint64_t ubuf, int64_t n,
   int err = 0;
   int r = 0;
   int li = f1_pos_index(pg, fd);
-  if (li >= 0 && gfile(li)->type == FILE_TYPE_EXT2) { /* cp/ext2w: see pread */
+  if (li >= 0 && gfile(li)->vfs_mnt && gfile(li)->vfs_mnt->ops &&
+      gfile(li)->vfs_mnt->ops->pwrite) {
     if (n > 0x7FFFFFFF) n = 0x7FFFFFFF;
     if (n > 0 && p->as && vm_range_ok(p, ubuf, (uint64_t)n, 0) != 0) return -EFAULT;
-    return ext2v_pwrite(gfile(li), (const void *)(uintptr_t)ubuf, (int)n, off);
+    int wr = gfile(li)->vfs_mnt->ops->pwrite(gfile(li)->vfs_mnt, gfile(li),
+                                             (const void *)(uintptr_t)ubuf,
+                                             (int)n, off);
+    if (wr > 0) vfs_dcache_invalidate_file(gfile(li)->vfs_mnt, gfile(li)->path);
+    return wr;
   }
   ylock_t *plk = (li >= 0) ? &gfile(li)->pos_lock : 0;
   if (plk) ylock_acquire(plk);
@@ -4376,21 +3550,6 @@ int file_read(struct process *cur, int fd, void *buf, int size, struct trap_fram
   } else if (f->type == FILE_TYPE_DEVURANDO) {
     if (size <= 0) return 0;
     return net_get_random_bytes(buf, (uint32_t)size); /* never short */
-  } else if (f->type == FILE_TYPE_FAT16) {
-    return fat16_read(f, buf, size);
-  } else if (f->type == FILE_TYPE_EXT2 || f->type == FILE_TYPE_EXT2DIR) {
-    /* cp/ext2w (C8 stop 6): NO f->lock here.  ext2v_read copies to the
-       caller's memory with no lock held -- a fault there may park the thread
-       (the rewound-syscall park) or kill it, and a ylock held across that is
-       never released (measured: [MUTEX-SELF] on this f->lock in
-       linux_probe_e2fault).  The cursor is read and advanced under
-       ext2_lock, chunk by chunk. */
-    return ext2v_read(f, buf, size);
-  } else if (f->type == FILE_TYPE_TMPFS || f->type == FILE_TYPE_TMPFSDIR) {
-    ylock_acquire(&f->lock); /* cp/sys: per-description cursor */
-    int tr = tmpfs_read(f, buf, size);
-    ylock_release(&f->lock);
-    return tr;
   } else if (f->type == FILE_TYPE_MEMFD) {
     /* cp/sys: a memfd reads its object exactly as a tmpfs file does. */
     ylock_acquire(&f->lock);
@@ -4404,111 +3563,13 @@ int file_read(struct process *cur, int fd, void *buf, int size, struct trap_fram
   } else if (f->type == FILE_TYPE_SIGNALFD) {
     extern int l_signalfd_read(struct file *f, void *buf, int size);
     return l_signalfd_read(f, buf, size); /* C1-k6 */
-  } else if (f->type == FILE_TYPE_NFS) {
-    if (f->nfs.is_dir) return -1;               /* use read_dir for dirs */
-    if (size <= 0) return 0;
-    const struct nfs_mount *m = nfs_mount_at(f->nfs.mount_idx);
-    if (!m) {
-      fd_ev_dump(cur, fd, "nfs-nomount");
-      return -EIO;   /* L57: an I/O failure is not EBADF */
-    }
-    uint64_t left = f->nfs.size > f->nfs.cursor
-                        ? f->nfs.size - f->nfs.cursor : 0;
-    uint32_t want = (uint32_t)size;
-    if ((uint64_t)want > left) want = (uint32_t)left;
-    if (want == 0) return 0;
-    /* L76: cache + sequential read-ahead live behind this call. */
-    int got = l76_nfs_read(m, f, f->nfs.cursor, buf, want);
-    if (got < 0) {
-      /* L57: the fd is ALIVE here (we just resolved it, and its type is NFS);
-         the failure is the transport's.  Reporting -1 made trap.c turn it
-         into EBADF, which Mono renders as "Invalid handle to path" -- a
-         transport failure wearing a descriptor fault's clothes. */
+  } else if (f->vfs_mnt && f->vfs_mnt->ops && f->vfs_mnt->ops->read) {
+    int rr = f->vfs_mnt->ops->read(f->vfs_mnt, f, buf, size);
+    if (f->type == FILE_TYPE_NFS && rr == -EIO) {
       fd_ev_note(FDEV_FAIL, cur, fd, g_fd, f->path);
       fd_ev_dump(cur, fd, "nfs-read");
-      return -EIO;
     }
-    /* M6/L31: the ScriptingAssemblies.json read, one row per call. */
-    {
-      const char *t = "ScriptingAssemblies.json";
-      int hit = 1, tl = 0, pl = 0;
-      while (t[tl]) tl++;
-      while (f->path[pl]) pl++;
-      if (pl < tl) hit = 0;
-      for (int i = 0; hit && i < tl; i++)
-        if (f->path[pl - tl + i] != t[i]) hit = 0;
-      if (hit) {
-        struct kline kl; kl_init(&kl);
-        kl_s(&kl, "[XREAD] want="); kl_i(&kl, (long)want);
-        kl_s(&kl, " got="); kl_i(&kl, (long)got);
-        kl_s(&kl, " cur="); kl_i(&kl, (long)f->nfs.cursor);
-        kl_s(&kl, " size="); kl_i(&kl, (long)f->nfs.size);
-        kl_c(&kl, '\n'); kl_emit(&kl);
-      }
-    }
-#ifdef CP_XCMP
-    /* C6-venus (P8 stop 11): the game dies right after opening its input
-     * config XMLs (/r6/config/*.xml) on Venus only.  For those files, hash
-     * what this read returned and the same range read straight from the
-     * server (no cache), one bounded row per read. */
-    if (got > 0) {
-      const char *p = f->path;
-      int pl = 0, cfg = 0;
-      while (p[pl]) pl++;
-      for (int i = 0; i + 11 <= pl; i++)
-        if (p[i] == '/' && p[i + 1] == 'r' && p[i + 2] == '6' && p[i + 3] == '/' &&
-            p[i + 4] == 'c' && p[i + 5] == 'o' && p[i + 6] == 'n' && p[i + 7] == 'f' &&
-            p[i + 8] == 'i' && p[i + 9] == 'g' && p[i + 10] == '/') cfg = 1;
-      static int xcmp_rows;
-      if (cfg && pl > 4 && p[pl - 4] == '.' && p[pl - 1] == 'l' && xcmp_rows < 200) {
-        xcmp_rows++;
-        static uint8_t xb[4096];
-        static ylock_t xlk;
-        static int xlk_init;
-        if (!xlk_init) { ylock_init(&xlk); xlk_init = 1; }
-        unsigned long long h1 = 1469598103934665603ULL, h2 = h1;
-        const uint8_t *src = (const uint8_t *)buf;
-        for (int i = 0; i < got; i++) { h1 ^= src[i]; h1 *= 1099511628211ULL; }
-        long dgot = 0, mism = -1;
-        ylock_acquire(&xlk);
-        while (dgot < got) {
-          uint32_t w = (uint32_t)(got - dgot) > 4096 ? 4096 : (uint32_t)(got - dgot);
-          int g2 = nfs_read_file(m, &f->nfs.fh, f->nfs.cursor + (uint64_t)dgot, xb, w);
-          if (g2 <= 0) break;
-          for (int i = 0; i < g2; i++) {
-            h2 ^= xb[i]; h2 *= 1099511628211ULL;
-            if (mism < 0 && xb[i] != src[dgot + i]) mism = dgot + i;
-          }
-          dgot += g2;
-        }
-        ylock_release(&xlk);
-        struct kline kl; kl_init(&kl);
-        kl_s(&kl, "[XCMP] off="); kl_i(&kl, (long)f->nfs.cursor);
-        kl_s(&kl, " want="); kl_i(&kl, (long)want);
-        kl_s(&kl, " got="); kl_i(&kl, (long)got);
-        kl_s(&kl, " size="); kl_i(&kl, (long)f->nfs.size);
-        kl_s(&kl, " direct="); kl_i(&kl, dgot);
-        kl_s(&kl, " fnv=0x"); kl_hex(&kl, (unsigned long)h1);
-        kl_s(&kl, " dfnv=0x"); kl_hex(&kl, (unsigned long)h2);
-        kl_s(&kl, " first_diff="); kl_i(&kl, mism);
-        kl_s(&kl, " tid="); kl_i(&kl, cur ? (long)cur->pid : -1L);
-        kl_s(&kl, " "); kl_s(&kl, p);
-        kl_c(&kl, '\n'); kl_emit(&kl);
-      }
-    }
-#endif /* CP_XCMP */
-    if (got > 0) f->nfs.cursor += (uint64_t)got;
-    /* L76: sequential detection for the read-ahead window. */
-    if (got > 0) {
-      if (f->nfs.ra_next == f->nfs.cursor - (uint64_t)got &&
-          f->nfs.ra_next != 0)
-        f->nfs.ra_seq++;
-      else
-        f->nfs.ra_seq = 0;
-      f->nfs.ra_next = f->nfs.cursor;
-      l76_rd_note(f->path, (uint32_t)(f->nfs.cursor - (uint32_t)got), got);
-    }
-    return got;
+    return rr;
   } else if (f->type == FILE_TYPE_PIPE) {
     if (f->pipe.end != 0) return -1; // Read end only
     (void)tf;
@@ -4691,70 +3752,6 @@ int file_write(struct process *cur, int fd, const void *buf, int size, struct tr
     return -EINVAL; /* writes to /dev/urandom are not supported (Linux EINVAL) */
   } else if (f->type == FILE_TYPE_HBRDP) {
     return -EINVAL; /* /dev/hbrdp uses ioctl + mmap */
-  } else if (f->type == FILE_TYPE_FAT16) {
-    /* L58: Player.log grows NUL holes (159 bytes, and 22 in one run) that the
-     * text around them cannot explain.  Row every write to that one file with
-     * its file offset, length and whether the payload is all zero, so "a zero
-     * write was issued" and "the cursor jumped" are different rows. */
-    {
-      const char *pp = f->path;
-      int is_log = 0;
-      if (pp[0] == '/' && pp[1] == 'R' && pp[2] == 'W' && pp[3] == '_' &&
-          pp[4] == 'H' && pp[5] == 'O' && pp[6] == 'M' && pp[7] == 'E' &&
-          pp[8] == '/' && pp[9] == 'P' && pp[10] == 'l' && pp[11] == 'a' &&
-          pp[12] == 'y' && pp[13] == 'e' && pp[14] == 'r')
-        is_log = 1;
-      if (is_log) {
-        static int fl_rows;
-        if (fl_rows < 400) {
-          fl_rows++;
-          const uint8_t *b8 = (const uint8_t *)buf;
-          int allz = 1;
-          for (int i = 0; i < size; i++) if (b8[i]) { allz = 0; break; }
-          struct kline kl;
-          kl_init(&kl);
-          kl_s(&kl, "[FLOG] off=");
-          kl_i(&kl, (long)f->fat16.cursor);
-          kl_s(&kl, " n=");
-          kl_i(&kl, size);
-          kl_s(&kl, " allzero=");
-          kl_i(&kl, allz);
-          kl_s(&kl, " head=");
-          for (int i = 0; i < 12 && i < size; i++) {
-            char hx[3];
-            const char *H = "0123456789abcdef";
-            uint8_t v = b8[i];
-            hx[0] = H[v >> 4]; hx[1] = H[v & 15]; hx[2] = 0;
-            kl_s(&kl, hx);
-          }
-          kl_c(&kl, '\n');
-          kl_emit(&kl);
-        }
-      }
-    }
-    int wr = fat16_write(f, buf, size);
-    /* cp/pfx: mappings that already hold pages of this file see the bytes
-       (MAP_SHARED, and MAP_PRIVATE pages not yet written by the mapper).
-       The cursor has advanced past them (O_APPEND moved it to EOF first). */
-    if (wr > 0 && f->fat16.cursor >= (uint32_t)wr)
-      file_obj_note_write(f->fat16.entry.start_cluster, f->fat16.cursor - (uint32_t)wr,
-                          (uint32_t)wr, f->fat16.entry.file_size);
-    /* so-vm lane A (CROSS-LANE, additive): an in-place write changes the
-       bytes behind (start_cluster, file_size), so the VM_OBJ_FILE page
-       cache must drop its frames — otherwise a rebuilt DSO would keep
-       serving its old text to every mapping.  Over-invalidation only costs
-       a re-read; the object (and any live mapping) stays alive on its own
-       references. */
-    if (wr > 0)
-      file_obj_invalidate_all();
-    return wr;
-  } else if (f->type == FILE_TYPE_EXT2 || f->type == FILE_TYPE_EXT2DIR) {
-    return ext2v_write(f, buf, size); /* cp/ext2w: no f->lock (see file_read) */
-  } else if (f->type == FILE_TYPE_TMPFS || f->type == FILE_TYPE_TMPFSDIR) {
-    ylock_acquire(&f->lock); /* cp/sys */
-    int tw = tmpfs_write(f, buf, size);
-    ylock_release(&f->lock);
-    return tw;
   } else if (f->type == FILE_TYPE_MEMFD) {
     ylock_acquire(&f->lock); /* cp/sys: memfd write grows its object */
     int mw = tmpfs_obj_write(f->memfd.obj, f->memfd.cursor, buf, size);
@@ -4764,8 +3761,10 @@ int file_write(struct process *cur, int fd, const void *buf, int size, struct tr
   } else if (f->type == FILE_TYPE_EVENTFD) {
     extern int l_eventfd_write(struct file *f, const void *buf, int size);
     return l_eventfd_write(f, buf, size);
-  } else if (f->type == FILE_TYPE_NFS) {
-    return -1;      /* NFS mounts are read-only */
+  } else if (f->vfs_mnt && f->vfs_mnt->ops && f->vfs_mnt->ops->write) {
+    int wr = f->vfs_mnt->ops->write(f->vfs_mnt, f, buf, size);
+    if (wr > 0) vfs_dcache_invalidate_file(f->vfs_mnt, f->path);
+    return wr;
   } else if (f->type == FILE_TYPE_PIPE) {
     if (f->pipe.end != 1) {
       uart_puts("file_write: wrong pipe end: ");
@@ -5112,75 +4111,12 @@ int fs_read_image(const char *path, uint8_t **buf_out, uint32_t *size_out,
 
   char abs[VFS_PATH_MAX];
   if (vfs_abs_path(path, abs, sizeof abs) != 0) return -1;
-  /* cp/ext2b: exec from /EXT.  An image reached through a symlink that leaves
-     the volume continues below with the redirected path; a FAT16 target is
-     read here too (the caller's FAT16 loader would reopen the ORIGINAL name,
-     which is not a FAT16 path). */
-  if (ext2v_owns(abs)) {
-    int er = ext2v_read_image(abs, buf_out, size_out, pages_out,
-                              (uint32_t)USER_IMG_SIZE);
-    if (er == 0) return 1;
-    if (er != EXT2_EXTERNAL) return er < 0 ? er : -1;
-    int emidx = -1;
-    const char *erel = 0;
-    if (!vfs_route(abs, &emidx, &erel)) {
-      struct fat16_dir_entry e;
-      uint32_t sec = 0, eoff = 0;
-      if (fat16_resolve_path(abs, &e, &sec, &eoff) != 0 || sec == 0 ||
-          (e.attr & 0x10) || e.file_size == 0 ||
-          (uint64_t)e.file_size > USER_IMG_SIZE)
-        return -ENOENT;
-      uint32_t pg = (e.file_size + FRAME_SIZE - 1) / FRAME_SIZE;
-      uint64_t b = frame_alloc_contig((int)pg);
-      if (!b) return -ENOMEM;
-      if (fat16_read_direct_pos(e.start_cluster, e.file_size, b,
-                                (int)e.file_size, 0) != (int)e.file_size) {
-        for (uint32_t i = 0; i < pg; i++) frame_free(b + (uint64_t)i * FRAME_SIZE);
-        return -EIO;
-      }
-      *buf_out = (uint8_t *)phys_to_virt(b);
-      *size_out = e.file_size;
-      *pages_out = pg;
-      return 1;
-    }
-  }
-  int midx = -1;
-  const char *rel = 0;
-  if (!vfs_route(abs, &midx, &rel)) return 0;    /* FAT16 handles it */
+  struct vfs_mount *mnt = vfs_resolve_mount(abs, 0);
+  if (mnt && mnt->type == VFS_FS_FAT16) return 0; /* FAT16 keeps legacy cluster loader */
 
-  struct file f;
-  if (vfs_open_routed(abs, &f) != 1) return -1;
-  if (f.nfs.is_dir) return -1;
-
-  uint32_t size = f.nfs.size;
-  if (size == 0 || (uint64_t)size > USER_IMG_SIZE) return -1;
-  const struct nfs_mount *m = nfs_mount_at(midx);
-  if (!m) return -1;
-
-  uint32_t pages = (size + FRAME_SIZE - 1) / FRAME_SIZE;
-  uint64_t buf = frame_alloc_contig((int)pages);
-  if (!buf) return -1;
-
-  uint32_t off = 0;
-  while (off < size) {
-    /* L35: hand the rest of the image to nfs_read_file in one call — it
-     * splits the request into rsize-sized READs and pipelines them.  The old
-     * 1 KiB clamp here serialized every exec image read at one RPC per
-     * millisecond-plus. */
-    int got = nfs_read_file(m, &f.nfs.fh, off,
-                            phys_to_virt(buf + off), size - off);
-    if (got <= 0) {
-      for (uint32_t i = 0; i < pages; i++)
-        frame_free(buf + (uint64_t)i * FRAME_SIZE);
-      return -1;
-    }
-    off += (uint32_t)got;
-  }
-
-  *buf_out = (uint8_t *)phys_to_virt(buf);
-  *size_out = size;
-  *pages_out = pages;
-  return 1;
+  int rc = vfs_read_image(abs, buf_out, size_out, pages_out,
+                          (uint32_t)USER_IMG_SIZE);
+  return rc == 0 ? 1 : (rc < 0 ? rc : -1);
 }
 
 /* cp/ext2b: an ELF interpreter (PT_INTERP) stored on /EXT.  1 = read (the

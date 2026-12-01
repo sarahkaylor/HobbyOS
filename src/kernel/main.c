@@ -557,6 +557,10 @@ void main(void) {
      they assert on. */
 #ifndef KERNEL_MODE_UNIT_TEST
   blk_cache_init();
+  {
+    extern void vfs_cache_init(void);
+    vfs_cache_init();
+  }
 #endif
 
   if (fat16_init() != 0) {

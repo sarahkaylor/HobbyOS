@@ -2,6 +2,7 @@
 
 #include "unit_test.h"
 #include "blk_cache.h"
+#include "vfs.h"
 #include "lock.h" /* lock-scope gate: see the end of run_all_unit_tests */
 
 /* Longest single IRQ-off window the unit tier tolerates.  4x the measured
@@ -49,6 +50,7 @@ void run_all_unit_tests(void) {
      trap/virtio_blk and everything after run with the cache live for
      integration coverage, and the blk-cache suites below verify it. */
   blk_cache_init();
+  vfs_cache_init();
 
   process_test_suite();
   program_loader_test_suite();
@@ -73,6 +75,7 @@ void run_all_unit_tests(void) {
   net_test_suite();
   net_rdma_test_suite();
   nfs_test_suite();
+  vfs_test_suite();
   timer_test_suite();
   smp_test_suite();
   time_test_suite();
