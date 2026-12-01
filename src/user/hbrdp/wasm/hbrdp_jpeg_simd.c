@@ -634,3 +634,66 @@ int32_t hbrdp_mjpeg_slices_decode(uint32_t width, uint32_t height,
 
     return 1; /* planar YUV420 */
 }
+
+/* Decodes HBRDP_FLAG_PARTIAL MJPEG dirty-rect payload directly in-place into
+ * the persistent planar YUV420 canvas in out_buf:
+ *   struct hbrdp_mjpeg_rects_hdr { uint16_t num_rects, reserved; }
+ *   struct hbrdp_mjpeg_rect_entry[num_rects] { uint16_t x, y, w, h; uint32_t jpeg_len; }
+ *   uint8_t jpeg_bytes[sum(jpeg_len)]
+ * Writes up to max_rects (x, y, w, h) tuples into out_rects (4x uint16 each).
+ * Returns num_rects (> 0) on success, < 0 on error. */
+int32_t hbrdp_mjpeg_rects_decode(uint32_t width, uint32_t height,
+                                 const uint8_t* payload, uint32_t payload_len,
+                                 uint8_t* out_buf, uint32_t out_cap,
+                                 uint16_t* out_rects, uint32_t max_rects) {
+    if (!payload || !out_buf || width == 0 || height == 0 || payload_len < 4u) return -1;
+    if ((width & 1u) || (height & 1u)) return -2;
+
+    uint32_t y_len = width * height;
+    uint32_t uv_stride = width >> 1;
+    uint32_t uv_len = uv_stride * (height >> 1);
+    if (out_cap < y_len + uv_len * 2u) return -3;
+
+    uint16_t num_rects = le16(payload);
+    if (num_rects == 0 || num_rects > 16u) return -4;
+
+    uint32_t hdr_bytes = 4u + (uint32_t)num_rects * 12u;
+    if (payload_len < hdr_bytes) return -5;
+
+    uint8_t* y_plane = out_buf;
+    uint8_t* u_plane = out_buf + y_len;
+    uint8_t* v_plane = out_buf + y_len + uv_len;
+
+    uint32_t cur_off = hdr_bytes;
+    for (uint16_t i = 0; i < num_rects; i++) {
+        const uint8_t* ent = payload + 4u + (uint32_t)i * 12u;
+        uint16_t rx = le16(ent + 0);
+        uint16_t ry = le16(ent + 2);
+        uint16_t rw = le16(ent + 4);
+        uint16_t rh = le16(ent + 6);
+        uint32_t jlen = le32(ent + 8);
+
+        if ((rx & 1u) || (ry & 1u) || rw == 0 || rh == 0) return -6;
+        if ((uint32_t)rx + rw > width || (uint32_t)ry + rh > height) return -7;
+        if (jlen == 0 || cur_off + jlen > payload_len) return -8;
+
+        uint8_t* ry_ptr = y_plane + (uint32_t)ry * width + rx;
+        uint8_t* ru_ptr = u_plane + ((uint32_t)ry >> 1) * uv_stride + ((uint32_t)rx >> 1);
+        uint8_t* rv_ptr = v_plane + ((uint32_t)ry >> 1) * uv_stride + ((uint32_t)rx >> 1);
+        int rc = decode_jpeg_into_yuv420(payload + cur_off, jlen,
+                                         ry_ptr, ru_ptr, rv_ptr,
+                                         width, uv_stride, rw, rh,
+                                         NULL, NULL);
+        if (rc != 0) return rc;
+        cur_off += jlen;
+
+        if (out_rects && i < max_rects) {
+            out_rects[i * 4u + 0u] = rx;
+            out_rects[i * 4u + 1u] = ry;
+            out_rects[i * 4u + 2u] = rw;
+            out_rects[i * 4u + 3u] = rh;
+        }
+    }
+
+    return (int32_t)num_rects;
+}

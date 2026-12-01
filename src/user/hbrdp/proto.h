@@ -43,16 +43,26 @@ enum hbrdp_codec_id {
 };
 
 /* Video frame flags (hbrdp_ws_hdr.flags). */
-#define HBRDP_FLAG_KEYFRAME  (1u << 0)
-#define HBRDP_FLAG_IS_3D     (1u << 1)
+#define HBRDP_FLAG_KEYFRAME   (1u << 0)
+#define HBRDP_FLAG_IS_3D      (1u << 1)
+/* Capture / Dirty-Rect / Zero-Copy flags (Locked Contract B). */
+#define HBRDP_FLAG_PARTIAL    (1u << 2) /* MJPEG partial dirty-rect payload */
+#define HBRDP_FLAG_ZERO_COPY  (1u << 3) /* telemetry: ZC BO or GPU CE capture */
 
-/* Client capability bits (CLIENT_HELLO.caps). */
-#define HBRDP_CAP_WEBCODECS  (1u << 0)
-#define HBRDP_CAP_WASM_SIMD  (1u << 1)
+/* Client capability bits (CLIENT_HELLO.caps, uint8_t). */
+#define HBRDP_CAP_WEBCODECS   (1u << 0)
+#define HBRDP_CAP_WASM_SIMD   (1u << 1)
+/* Bits 2..3 reserved for audio-eng, bits 4..5 reserved for qol-eng. */
+#define HBRDP_CAP_DIRTY_RECTS (1u << 6)
 
-/* Server capability bits (HELLO_ACK.server_caps). */
-#define HBRDP_SCAP_H264      (1u << 0)
-#define HBRDP_SCAP_MJPEG     (1u << 1)
+/* Server capability bits (HELLO_ACK.server_caps, uint32_t). */
+#define HBRDP_SCAP_H264        (1u << 0)
+#define HBRDP_SCAP_MJPEG       (1u << 1)
+/* Bits 2..3 reserved for audio-eng, bits 4..5 reserved for qol-eng. */
+#define HBRDP_SCAP_DIRTY_RECTS (1u << 6)
+#define HBRDP_SCAP_ZERO_COPY   (1u << 7)
+#define HBRDP_SCAP_GPU_CE      (1u << 8)
+#define HBRDP_SCAP_NVENC_HW    (1u << 9)
 
 /* Server -> Client 24-byte binary WebSocket frame header. */
 struct __attribute__((packed)) hbrdp_ws_hdr {
@@ -104,6 +114,26 @@ struct __attribute__((packed)) hbrdp_ws_stats {
 struct __attribute__((packed)) hbrdp_mjpeg_slices_hdr {
   uint16_t num_slices;
   uint16_t slice_h;
+};
+
+/* Payload prefix for HBRDP_CODEC_MJPEG_SLICES when HBRDP_FLAG_PARTIAL is set:
+ *   struct hbrdp_mjpeg_rects_hdr  hdr;
+ *   struct hbrdp_mjpeg_rect_entry entries[hdr.num_rects];
+ *   uint8_t                       jpeg_bytes[sum(entries[i].jpeg_len)];
+ * Each rect is a baseline YUV420 JPEG of dimensions (w x h) placed at (x, y)
+ * in the persistent frame canvas (x, y even; aligned to 16px MCU boundaries).
+ */
+struct __attribute__((packed)) hbrdp_mjpeg_rects_hdr {
+  uint16_t num_rects;
+  uint16_t reserved;
+};
+
+struct __attribute__((packed)) hbrdp_mjpeg_rect_entry {
+  uint16_t x;
+  uint16_t y;
+  uint16_t w;
+  uint16_t h;
+  uint32_t jpeg_len;
 };
 
 /* Client -> Server message types. */
@@ -178,6 +208,8 @@ _Static_assert(sizeof(struct hbrdp_hello_ack) == 8, "hbrdp_hello_ack must be 8 b
 _Static_assert(sizeof(struct hbrdp_pong_payload) == 8, "hbrdp_pong_payload must be 8 bytes");
 _Static_assert(sizeof(struct hbrdp_ws_stats) == 32, "hbrdp_ws_stats must be 32 bytes");
 _Static_assert(sizeof(struct hbrdp_mjpeg_slices_hdr) == 4, "hbrdp_mjpeg_slices_hdr must be 4 bytes");
+_Static_assert(sizeof(struct hbrdp_mjpeg_rects_hdr) == 4, "hbrdp_mjpeg_rects_hdr must be 4 bytes");
+_Static_assert(sizeof(struct hbrdp_mjpeg_rect_entry) == 12, "hbrdp_mjpeg_rect_entry must be 12 bytes");
 _Static_assert(sizeof(struct hbrdp_c2s_hello) == 6, "hbrdp_c2s_hello must be 6 bytes");
 _Static_assert(sizeof(struct hbrdp_c2s_key) == 5, "hbrdp_c2s_key must be 5 bytes");
 _Static_assert(sizeof(struct hbrdp_c2s_mouse_abs) == 7, "hbrdp_c2s_mouse_abs must be 7 bytes");

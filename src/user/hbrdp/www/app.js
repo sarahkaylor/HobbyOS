@@ -13,6 +13,8 @@
 
   const FLAG_KEYFRAME = 1 << 0;
   const FLAG_IS_3D = 1 << 1;
+  const FLAG_PARTIAL = 1 << 2;
+  const FLAG_ZERO_COPY = 1 << 3;
 
   const OP_CLIENT_HELLO = 0x10;
   const OP_KEY_EVENT = 0x11;
@@ -24,6 +26,7 @@
 
   const CAP_WEBCODECS = 1 << 0;
   const CAP_WASM_SIMD = 1 << 1;
+  const CAP_DIRTY_RECTS = 1 << 6;
 
   const ABS_MAX = 32767;
 
@@ -125,6 +128,8 @@
     serverFps: 0,
     encodeMs: 0,
     droppedFrames: 0,
+    partialFrames: 0,
+    zeroCopyFrames: 0,
   };
   window.__hbrdpMetrics = metrics;
 
@@ -154,6 +159,8 @@
       this.texU = null;
       this.texV = null;
       this.vao = null;
+      this.yuvAllocatedW = 0;
+      this.yuvAllocatedH = 0;
 
       /* 1-slot-guarded async VideoFrame.copyTo() probe (zero GL readPixels stall) */
       this.probeBusy = false;
@@ -379,6 +386,9 @@
       const gl = this.gl;
 
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+      gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+      gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
 
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.texY);
@@ -391,6 +401,63 @@
       gl.activeTexture(gl.TEXTURE2);
       gl.bindTexture(gl.TEXTURE_2D, this.texV);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, w >>> 1, h >>> 1, 0, gl.RED, gl.UNSIGNED_BYTE, vPlane);
+
+      this.yuvAllocatedW = w;
+      this.yuvAllocatedH = h;
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+      gl.bindVertexArray(this.vao);
+      gl.useProgram(this.progYuv);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
+
+    drawYuv420Dirty(w, h, yPlane, uPlane, vPlane, rects, nowMs) {
+      if (!this.gl || this.yuvAllocatedW !== w || this.yuvAllocatedH !== h ||
+          !rects || rects.length === 0) {
+        this.drawYuv420(w, h, yPlane, uPlane, vPlane, nowMs);
+        return;
+      }
+      this.setSize(w, h);
+      this._checkPlaneUnique(yPlane, nowMs);
+      const gl = this.gl;
+      const uvW = w >>> 1;
+
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      for (let i = 0; i < rects.length; i++) {
+        const r = rects[i];
+        if (r.w <= 0 || r.h <= 0) continue;
+
+        /* Y plane sub-rect upload */
+        gl.pixelStorei(gl.UNPACK_ROW_LENGTH, w);
+        gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, r.x);
+        gl.pixelStorei(gl.UNPACK_SKIP_ROWS, r.y);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.texY);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, r.x, r.y, r.w, r.h, gl.RED, gl.UNSIGNED_BYTE, yPlane);
+
+        /* U & V plane sub-rect uploads */
+        const ux = r.x >>> 1;
+        const uy = r.y >>> 1;
+        const uw = (r.w + 1) >>> 1;
+        const uh = (r.h + 1) >>> 1;
+        gl.pixelStorei(gl.UNPACK_ROW_LENGTH, uvW);
+        gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, ux);
+        gl.pixelStorei(gl.UNPACK_SKIP_ROWS, uy);
+
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, this.texU);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, ux, uy, uw, uh, gl.RED, gl.UNSIGNED_BYTE, uPlane);
+
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, this.texV);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, ux, uy, uw, uh, gl.RED, gl.UNSIGNED_BYTE, vPlane);
+      }
+
+      /* Reset unpack state for subsequent full-frame uploads. */
+      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+      gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+      gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, this.canvas.width, this.canvas.height);
@@ -539,7 +606,9 @@
     if (pref === CODEC_AUTO && enginePref === 'wasm-simd') {
       pref = CODEC_MJPEG;
     }
-    const caps = (wantWebCodecs ? CAP_WEBCODECS : 0) | (wasm && wasm.simdEnabled ? CAP_WASM_SIMD : 0);
+    const caps = (wantWebCodecs ? CAP_WEBCODECS : 0) |
+                 (wasm && wasm.simdEnabled ? CAP_WASM_SIMD : 0) |
+                 CAP_DIRTY_RECTS;
     dv.setUint8(0, OP_CLIENT_HELLO);
     dv.setUint8(1, pref);
     dv.setUint8(2, 90);
@@ -760,21 +829,32 @@
     metrics.decoderEngine = 'WASM-SIMD';
     metrics.width = hdr.width;
     metrics.height = hdr.height;
+    if ((hdr.flags & FLAG_ZERO_COPY) !== 0) metrics.zeroCopyFrames += 1;
 
     if (!wasm.hasSoftwareDecoder()) return;
+    const isPartial = (hdr.flags & FLAG_PARTIAL) !== 0;
     const t0 = performance.now();
-    const sw = wasm.decodeSoftware(CODEC_MJPEG, hdr.width, hdr.height, hdr.payloadLen);
+    const sw = (isPartial && typeof wasm.decodeSoftwarePartial === 'function')
+      ? wasm.decodeSoftwarePartial(CODEC_MJPEG, hdr.width, hdr.height, hdr.payloadLen)
+      : wasm.decodeSoftware(CODEC_MJPEG, hdr.width, hdr.height, hdr.payloadLen);
     const t1 = performance.now();
-    if (sw) {
-      const decMs = Math.max(0.01, t1 - t0);
-      wasm.recordStat(hdr.seq, t1, decMs, hdr.payloadLen + 24, 1);
-      if (sw.format === 'yuv420') {
-        renderer.drawYuv420(sw.width, sw.height, sw.y, sw.u, sw.v, t1);
-      } else if (sw.format === 'rgba') {
-        renderer.drawRgbaBytes(sw.width, sw.height, sw.rgba, t1);
-      }
-      recordRenderedFrame(t1, hdr.seq);
+    if (!sw) {
+      if (isPartial) sendRequestKeyframe();
+      return;
     }
+    const decMs = Math.max(0.01, t1 - t0);
+    wasm.recordStat(hdr.seq, t1, decMs, hdr.payloadLen + 24, isPartial ? 0 : 1);
+    if (sw.format === 'yuv420') {
+      if (isPartial && sw.rects) {
+        metrics.partialFrames += 1;
+        renderer.drawYuv420Dirty(sw.width, sw.height, sw.y, sw.u, sw.v, sw.rects, t1);
+      } else {
+        renderer.drawYuv420(sw.width, sw.height, sw.y, sw.u, sw.v, t1);
+      }
+    } else if (sw.format === 'rgba') {
+      renderer.drawRgbaBytes(sw.width, sw.height, sw.rgba, t1);
+    }
+    recordRenderedFrame(t1, hdr.seq);
   }
 
   function handleWsBinary(arrayBuffer) {
@@ -785,6 +865,7 @@
 
     if (hdr.type === MSG_VIDEO_FRAME) {
       if (hdr.codec === CODEC_H264) {
+        if ((hdr.flags & FLAG_ZERO_COPY) !== 0) metrics.zeroCopyFrames += 1;
         handleH264Frame(hdr, nowMs);
       } else if (hdr.codec === CODEC_MJPEG) {
         handleMjpegFrame(hdr, nowMs);

@@ -70,6 +70,8 @@ static constexpr uint32_t NV2080_ENGINE_TYPE_COPY10   = 0x00000034U;
 static constexpr uint32_t NV2080_ENGINE_TYPE_COPY19   = 0x0000003DU;
 static constexpr uint32_t RM_ENGINE_TYPE_COPY10       = 0x00000013U;
 static constexpr uint32_t RM_ENGINE_TYPE_COPY19       = 0x0000001CU;
+static constexpr uint32_t RM_ENGINE_TYPE_NVENC0       = 0x00000025U;
+static constexpr uint32_t RM_ENGINE_TYPE_NVENC3       = 0x00000028U;
 
 /*
  * NV0080 engine context IDs and PROMOTE_CTX buffer IDs (OpenRM 535/570).
@@ -618,6 +620,11 @@ static uint32_t g_next_rm_handle = NV_RM_HANDLE_BASE;
 static uint32_t g_ce_mthdbuf_size = NV_CE_MTHDBUF_DEFAULT_SIZE;
 static uint32_t g_default_ce_engine = NV2080_ENGINE_TYPE_COPY0;
 static uint32_t g_gr_ce_engine = NV2080_ENGINE_TYPE_COPY0;
+static uint32_t g_nvenc_engine_count = 0U;
+
+uint32_t nv_chan_nvenc_count(void) {
+  return __atomic_load_n(&g_nvenc_engine_count, __ATOMIC_ACQUIRE);
+}
 static int g_chan_subsys_init = 0;
 static rm_fifo_dev_info_table_params_t g_fifo_dev_info;
 static struct fifo_dev_cache_entry g_fifo_devs[NV_FIFO_DEV_CACHE_MAX];
@@ -841,6 +848,8 @@ int nv_chan_init_subsystem(void) {
       for (uint32_t i = 0; i < n && g_fifo_dev_nr < NV_FIFO_DEV_CACHE_MAX; i++) {
         uint32_t rmid = g_fifo_dev_info.entries[i].engineData[NV2080_ENGINE_INFO_RM_ENGINE_TYPE];
         uint32_t rl = g_fifo_dev_info.entries[i].engineData[NV2080_ENGINE_INFO_RUNLIST];
+        if (rmid >= RM_ENGINE_TYPE_NVENC0 && rmid <= RM_ENGINE_TYPE_NVENC3)
+          g_nvenc_engine_count++;
         g_fifo_devs[g_fifo_dev_nr].nv2080_engine_type = xlat_rm_engine_type(rmid);
         g_fifo_devs[g_fifo_dev_nr].runlist = rl;
         g_fifo_dev_nr++;
@@ -900,11 +909,13 @@ int nv_chan_init_subsystem(void) {
       uart_puts(" grce_mask=0x"); uart_print_hex(grce_mask);
       uart_puts(" def_ce="); print_int((int)g_default_ce_engine);
       uart_puts(" gr_ce="); print_int((int)g_gr_ce_engine);
+      uart_puts(" nvenc="); print_int((int)g_nvenc_engine_count);
       uart_puts(" mthdbuf=0x"); uart_print_hex(g_ce_mthdbuf_size);
       uart_puts("\n");
     }
   }
   __atomic_store_n(&g_chan_subsys_init, 1, __ATOMIC_RELEASE);
+  nv_drm_register_hbrdp();
   return 0;
 }
 

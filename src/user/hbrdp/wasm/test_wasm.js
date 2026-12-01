@@ -164,5 +164,61 @@ function buildPacket(type, codec, flags, seq, w, h, tsUs, payload) {
   assert.ok(sw.y[12 * 16 + 4] >= 130 && sw.y[12 * 16 + 4] <= 160);
   assert.ok(sw.v[6 * 8 + 2] <= 70);
 
+  /* 5. WASM SIMD Partial Dirty-Rect MJPEG decode (HBRDP_FLAG_PARTIAL) */
+  const redJpg = mjpegSlices.subarray(12, 12 + 634);   /* 16x8 red JPEG */
+  const grnJpg = mjpegSlices.subarray(12 + 634, 12 + 634 + 634); /* 16x8 green JPEG */
+
+  /* Overwrite ONLY bottom half (0, 8, 16, 8) with red -> both halves should now be red */
+  const partial1 = new Uint8Array(4 + 12 + redJpg.length);
+  const pdv1 = new DataView(partial1.buffer);
+  pdv1.setUint16(0, 1, true); /* num_rects = 1 */
+  pdv1.setUint16(2, 0, true); /* reserved */
+  pdv1.setUint16(4, 0, true); /* x = 0 */
+  pdv1.setUint16(6, 8, true); /* y = 8 */
+  pdv1.setUint16(8, 16, true); /* w = 16 */
+  pdv1.setUint16(10, 8, true); /* h = 8 */
+  pdv1.setUint32(12, redJpg.length, true);
+  partial1.set(redJpg, 16);
+
+  const pktPart1 = buildPacket(1, 2, 1 << 2, 103, 16, 16, 22222, partial1);
+  const pLen1 = dec.copyPacket(pktPart1.buffer);
+  const pHdr1 = dec.parseHeader(pLen1);
+  assert.strictEqual(pHdr1.flags, 1 << 2);
+  const swP1 = dec.decodeSoftwarePartial(2, 16, 16, pHdr1.payloadLen);
+  assert.ok(swP1 && swP1.format === 'yuv420');
+  assert.strictEqual(swP1.rects.length, 1);
+  assert.deepStrictEqual(swP1.rects[0], { x: 0, y: 8, w: 16, h: 8 });
+  /* Top preserved red, bottom updated to red */
+  assert.ok(swP1.v[2 * 8 + 2] >= 200);
+  assert.ok(swP1.v[6 * 8 + 2] >= 200);
+
+  /* Overwrite ONLY top half (0, 0, 16, 8) with green -> top green, bottom preserved red */
+  const partial2 = new Uint8Array(4 + 12 + grnJpg.length);
+  const pdv2 = new DataView(partial2.buffer);
+  pdv2.setUint16(0, 1, true);
+  pdv2.setUint16(2, 0, true);
+  pdv2.setUint16(4, 0, true);
+  pdv2.setUint16(6, 0, true);
+  pdv2.setUint16(8, 16, true);
+  pdv2.setUint16(10, 8, true);
+  pdv2.setUint32(12, grnJpg.length, true);
+  partial2.set(grnJpg, 16);
+
+  const pktPart2 = buildPacket(1, 2, 1 << 2, 104, 16, 16, 33333, partial2);
+  const pLen2 = dec.copyPacket(pktPart2.buffer);
+  const pHdr2 = dec.parseHeader(pLen2);
+  const swP2 = dec.decodeSoftwarePartial(2, 16, 16, pHdr2.payloadLen);
+  assert.ok(swP2 && swP2.rects.length === 1);
+  assert.ok(swP2.v[2 * 8 + 2] <= 70);  /* top is now green */
+  assert.ok(swP2.v[6 * 8 + 2] >= 200); /* bottom stayed red */
+
+  /* Reject out-of-bounds partial rect */
+  const badPart = new Uint8Array(partial2);
+  new DataView(badPart.buffer).setUint16(4, 8, true); /* x=8, w=16 > 16 */
+  const pktBad = buildPacket(1, 2, 1 << 2, 105, 16, 16, 44444, badPart);
+  const bLen = dec.copyPacket(pktBad.buffer);
+  const bHdr = dec.parseHeader(bLen);
+  assert.strictEqual(dec.decodeSoftwarePartial(2, 16, 16, bHdr.payloadLen), null);
+
   console.log('ALL WASM SIMD TESTS PASSED');
 })();

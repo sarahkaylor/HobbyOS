@@ -74,6 +74,78 @@ struct hbrdp_input_batch {
 #define HBRDP_IOC_RELEASE_FRAME _IOW(HBRDP_IOC_MAGIC, 5, uint32_t)
 #define HBRDP_IOC_INJECT_EVENTS _IOW(HBRDP_IOC_MAGIC, 6, struct hbrdp_input_batch)
 
+/* --- Capture / Dirty-Rect / Zero-Copy Extensions (ioctls 10..13u) ------- */
+#define HBRDP_MAX_DIRTY_RECTS    16u
+#define HBRDP_TILE_SIZE          64u
+#define HBRDP_TILE_WORDS         8u
+
+#define HBRDP_WAIT_F_ALLOW_ZC    (1u << 0)
+#define HBRDP_WAIT_F_FORCE_CUR   (1u << 1)
+#define HBRDP_WAIT_F_PREFER_CE   (1u << 2)
+
+#define HBRDP_FFLAG_FULL_FRAME   (1u << 0)
+#define HBRDP_FFLAG_ZERO_COPY_BO (1u << 1)
+#define HBRDP_FFLAG_GPU_CE_DMA   (1u << 2)
+#define HBRDP_FFLAG_RGBA_ORDER   (1u << 3)
+
+#define HBRDP_KCAP_DIRTY_RECTS   (1u << 0)
+#define HBRDP_KCAP_ZC_BO         (1u << 1)
+#define HBRDP_KCAP_GPU_CE_DMA    (1u << 2)
+#define HBRDP_KCAP_NVENC_HW      (1u << 3)
+
+struct hbrdp_rect {
+  uint16_t x;
+  uint16_t y;
+  uint16_t w;
+  uint16_t h;
+};
+
+struct hbrdp_frame_ex {
+  uint64_t last_seq;
+  uint32_t timeout_ms;
+  uint32_t wait_flags;
+  uint64_t seq;
+  uint64_t timestamp_ns;
+  uint32_t slot_idx;
+  uint32_t width;
+  uint32_t height;
+  uint32_t stride;
+  uint32_t format;
+  uint32_t is_3d;
+  uint32_t frame_flags;
+  uint32_t zc_bo_size;
+  uint64_t zc_bo_id;
+  uint32_t zc_bo_offset;
+  uint16_t rect_count;
+  uint8_t  tile_cols;
+  uint8_t  tile_rows;
+  struct hbrdp_rect rects[HBRDP_MAX_DIRTY_RECTS];
+  uint64_t tile_mask[HBRDP_TILE_WORDS];
+};
+
+struct hbrdp_export_bo {
+  uint64_t bo_id;
+  int32_t  fd;
+  uint32_t size;
+};
+
+struct hbrdp_release_bo {
+  uint64_t bo_id;
+  uint64_t reserved;
+};
+
+struct hbrdp_cap_caps {
+  uint32_t caps;
+  uint32_t tile_size;
+  uint32_t max_rects;
+  uint32_t reserved;
+};
+
+#define HBRDP_IOC_WAIT_FRAME_EX _IOWR(HBRDP_IOC_MAGIC, 10, struct hbrdp_frame_ex)
+#define HBRDP_IOC_EXPORT_BO     _IOWR(HBRDP_IOC_MAGIC, 11, struct hbrdp_export_bo)
+#define HBRDP_IOC_GET_CAPS      _IOR(HBRDP_IOC_MAGIC, 12, struct hbrdp_cap_caps)
+#define HBRDP_IOC_RELEASE_BO    _IOW(HBRDP_IOC_MAGIC, 13, struct hbrdp_release_bo)
+
 #endif /* !HBRDP_HAVE_KERNEL_HEADER */
 
 #ifndef HBRDP_MAX_EVENTS

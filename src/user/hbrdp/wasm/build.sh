@@ -41,6 +41,7 @@ EXPORTS=(
   -Wl,--export=hbrdp_simd_bgra_to_rgba
   -Wl,--export=hbrdp_simd_checksum32
   -Wl,--export=hbrdp_sw_decode
+  -Wl,--export=hbrdp_sw_decode_partial
 )
 
 "$CLANG" \

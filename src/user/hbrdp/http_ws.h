@@ -30,6 +30,12 @@ struct hbrdp_stats_snapshot {
   uint32_t clients;
   uint64_t input_events;
   uint32_t dropped_frames;
+  /* Dirty-rect & zero-copy telemetry */
+  uint64_t skipped_frames;
+  uint64_t partial_frames;
+  uint64_t zc_frames;
+  uint64_t ce_frames;
+  float    dirty_pct;
 };
 
 struct hbrdp_srv;
@@ -42,6 +48,10 @@ int  hbrdp_srv_active_codecs(struct hbrdp_srv *srv, int *want_h264,
                              int *want_mjpeg, int *force_idr,
                              uint32_t *target_fps_out,
                              uint32_t *bitrate_mbps_out);
+/* Query whether all active MJPEG clients support partial dirty-rect frames
+ * and whether any MJPEG client currently requires a full refresh frame. */
+void hbrdp_srv_mjpeg_dirty_mode(struct hbrdp_srv *srv, int *all_partial_ok,
+                                int *need_full_mjpeg);
 void hbrdp_srv_broadcast_frame(struct hbrdp_srv *srv, uint8_t codec,
                                uint8_t flags, uint32_t seq,
                                uint16_t width, uint16_t height,

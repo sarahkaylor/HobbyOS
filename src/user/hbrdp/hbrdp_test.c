@@ -34,6 +34,8 @@ static int test_proto_layout(void) {
   CHECK(sizeof(struct hbrdp_pong_payload) == 8, "pong == 8");
   CHECK(sizeof(struct hbrdp_ws_stats) == 32, "ws_stats == 32");
   CHECK(sizeof(struct hbrdp_mjpeg_slices_hdr) == 4, "mjpeg_slices_hdr == 4");
+  CHECK(sizeof(struct hbrdp_mjpeg_rects_hdr) == 4, "mjpeg_rects_hdr == 4");
+  CHECK(sizeof(struct hbrdp_mjpeg_rect_entry) == 12, "mjpeg_rect_entry == 12");
   CHECK(sizeof(struct hbrdp_c2s_hello) == 6, "c2s_hello == 6");
   CHECK(sizeof(struct hbrdp_c2s_key) == 5, "c2s_key == 5");
   CHECK(sizeof(struct hbrdp_c2s_mouse_abs) == 7, "c2s_mouse_abs == 7");
@@ -147,6 +149,28 @@ static int test_avx2_bgra_to_i420(void) {
     CHECK(memcmp(u_ref, u_avx, (size_t)(w / 2) * (size_t)(h / 2)) == 0, "U plane bit-exact");
     CHECK(memcmp(v_ref, v_avx, (size_t)(w / 2) * (size_t)(h / 2)) == 0, "V plane bit-exact");
 
+    /* Also verify zero-cost AVX2 RGBA->I420 produces bit-exact output vs R/B-swapped BGRA */
+    uint8_t *rgba = malloc((size_t)stride * (size_t)h);
+    CHECK(rgba != NULL, "alloc rgba");
+    for (int row = 0; row < h; row++) {
+      const uint8_t *s = bgra + (size_t)row * (size_t)stride;
+      uint8_t *dst = rgba + (size_t)row * (size_t)stride;
+      for (int col = 0; col < w; col++) {
+        dst[col * 4 + 0] = s[col * 4 + 2]; /* R */
+        dst[col * 4 + 1] = s[col * 4 + 1]; /* G */
+        dst[col * 4 + 2] = s[col * 4 + 0]; /* B */
+        dst[col * 4 + 3] = s[col * 4 + 3]; /* A */
+      }
+    }
+    memset(y_avx, 0, (size_t)w * (size_t)h);
+    memset(u_avx, 0, (size_t)(w / 2) * (size_t)(h / 2));
+    memset(v_avx, 0, (size_t)(w / 2) * (size_t)(h / 2));
+    hbrdp_rgba_to_i420_avx2(rgba, stride, y_avx, w, u_avx, w / 2, v_avx, w / 2, w, h);
+    CHECK(memcmp(y_ref, y_avx, (size_t)w * (size_t)h) == 0, "RGBA Y bit-exact");
+    CHECK(memcmp(u_ref, u_avx, (size_t)(w / 2) * (size_t)(h / 2)) == 0, "RGBA U bit-exact");
+    CHECK(memcmp(v_ref, v_avx, (size_t)(w / 2) * (size_t)(h / 2)) == 0, "RGBA V bit-exact");
+    free(rgba);
+
     free(bgra);
     free(y_ref); free(u_ref); free(v_ref);
     free(y_avx); free(u_avx); free(v_avx);
@@ -246,10 +270,105 @@ static int test_encoders_and_throughput(void) {
   return 0;
 }
 
+static int test_dirty_rect_and_partial_encode(void) {
+  printf("[test] dirty-rect coalescing, inline AVX2 diff, idle skip & partial MJPEG...\n");
+
+  /* 1. dirty_rect.c unit checks */
+  struct hbrdp_dirty_set ds;
+  memset(&ds, 0, sizeof(ds));
+  hbrdp_dirty_add_rect(&ds, 5, 7, 20, 20);
+  hbrdp_dirty_add_rect(&ds, 24, 10, 30, 25); /* overlaps after 16px align -> merges */
+  hbrdp_dirty_add_rect(&ds, 500, 300, 32, 32);
+  hbrdp_dirty_normalize(&ds, 1280, 720, 16u, 75u);
+  CHECK(!ds.is_full && ds.count == 2, "normalized coalesced to 2 disjoint rects");
+  for (uint32_t i = 0; i < ds.count; i++) {
+    CHECK((ds.rects[i].x & 15u) == 0 && (ds.rects[i].y & 15u) == 0, "16px origin align");
+    CHECK((ds.rects[i].w & 15u) == 0 && (ds.rects[i].h & 15u) == 0, "16px size align");
+  }
+
+  /* 2. Partial desktop encode + idle skip + partial MJPEG container validation */
+  const uint32_t w = 1280, h = 720, stride = w * 4u;
+  uint8_t *fb = aligned_alloc(64, (size_t)stride * h);
+  CHECK(fb != NULL, "alloc desktop fb");
+  memset(fb, 0x40, (size_t)stride * h);
+
+  struct hbrdp_enc_cfg ecfg = {
+    .width = w, .height = h, .fps = 60, .bitrate_mbps = 15,
+    .jpeg_quality = 80, .mjpeg_slices = 4,
+  };
+  struct hbrdp_encoder *enc = hbrdp_enc_create(&ecfg);
+  CHECK(enc != NULL, "enc create");
+
+  /* Frame 0: full desktop seed */
+  struct hbrdp_dirty_set full_ds;
+  hbrdp_dirty_set_full(&full_ds, w, h);
+  struct hbrdp_load_result lr;
+  CHECK(hbrdp_enc_load_dirty(enc, fb, (int)stride, w, h, 0, 0, &full_ds, 1, 1, &lr) == 0,
+        "load full desktop");
+  CHECK(lr.any_changed == 1 && lr.used_partial == 0, "cold frame is full");
+  struct hbrdp_enc_out hout, jout;
+  CHECK(hbrdp_enc_encode_h264(enc, 1000, 1, &hout) == 0 && hout.len > 0, "h264 idr");
+  int is_part = 0;
+  CHECK(hbrdp_enc_encode_mjpeg_dirty(enc, 1, &jout, &is_part) == 0 && is_part == 0,
+        "cold mjpeg is full slices");
+  size_t full_mjpeg_len = jout.len;
+
+  /* Frame 1: pixel-identical re-flush of (128,128,64,64) -> idle skip! */
+  struct hbrdp_dirty_set pds;
+  memset(&pds, 0, sizeof(pds));
+  hbrdp_dirty_add_rect(&pds, 128, 128, 64, 64);
+  CHECK(hbrdp_enc_load_dirty(enc, fb, (int)stride, w, h, 0, 0, &pds, 1, 1, &lr) == 0,
+        "load identical rect");
+  CHECK(lr.used_partial == 1 && lr.any_changed == 0 && lr.dirty_mbs == 0,
+        "pixel-identical rect detected for idle skip");
+  CHECK(lr.csc_pixels == 64u * 64u, "only 64x64 pixels converted");
+
+  /* Frame 2: mutate (256, 256, 64, 64) -> partial H.264 mb_info + partial MJPEG! */
+  for (uint32_t y = 256; y < 320; y++) {
+    uint32_t *row = (uint32_t *)(fb + (size_t)y * stride);
+    for (uint32_t x = 256; x < 320; x++)
+      row[x] = 0xFF22CCEEu;
+  }
+  memset(&pds, 0, sizeof(pds));
+  hbrdp_dirty_add_rect(&pds, 256, 256, 64, 64);
+  CHECK(hbrdp_enc_load_dirty(enc, fb, (int)stride, w, h, 0, 0, &pds, 1, 1, &lr) == 0,
+        "load mutated rect");
+  CHECK(lr.used_partial == 1 && lr.any_changed == 1 && lr.dirty_mbs == 16u,
+        "exact 4x4=16 changed MBs detected");
+  CHECK(hbrdp_enc_encode_h264(enc, 2000, 0, &hout) == 0 && hout.len > 0 && !hout.is_keyframe,
+        "partial P-frame with X264_MBINFO_CONSTANT encodes cleanly");
+
+  CHECK(hbrdp_enc_encode_mjpeg_dirty(enc, 1, &jout, &is_part) == 0 && is_part == 1,
+        "partial MJPEG emitted");
+  CHECK(jout.len < full_mjpeg_len / 4u, "partial MJPEG dramatically smaller than full frame");
+
+  struct hbrdp_mjpeg_rects_hdr rh;
+  memcpy(&rh, jout.data, sizeof(rh));
+  CHECK(rh.num_rects == 1, "1 partial rect");
+  struct hbrdp_mjpeg_rect_entry re;
+  memcpy(&re, jout.data + sizeof(rh), sizeof(re));
+  CHECK(re.x == 256 && re.y == 256 && re.w == 64 && re.h == 64 && re.jpeg_len > 0,
+        "partial rect coords match");
+
+  tjhandle tjd = tjInitDecompress();
+  CHECK(tjd != NULL, "tjInitDecompress");
+  int jw = 0, jh = 0, js = 0, jc = 0;
+  const uint8_t *jblob = jout.data + sizeof(rh) + sizeof(re);
+  CHECK(tjDecompressHeader3(tjd, jblob, re.jpeg_len, &jw, &jh, &js, &jc) == 0,
+        "partial JPEG header valid");
+  CHECK(jw == 64 && jh == 64, "partial JPEG dims 64x64");
+  tjDestroy(tjd);
+
+  hbrdp_enc_destroy(enc);
+  free(fb);
+  return 0;
+}
+
 int main(void) {
   if (test_proto_layout() != 0) return 1;
   if (test_auth_lifecycle() != 0) return 1;
   if (test_avx2_bgra_to_i420() != 0) return 1;
+  if (test_dirty_rect_and_partial_encode() != 0) return 1;
   if (test_encoders_and_throughput() != 0) return 1;
   printf("ALL hbrdp_test CHECKS PASSED\n");
   return 0;

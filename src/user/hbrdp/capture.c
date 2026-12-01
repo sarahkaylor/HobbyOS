@@ -40,12 +40,28 @@
 #define BTN_EXTRA  0x114
 #endif
 
+#define ZC_BO_CACHE_SIZE 8
+
+struct zc_bo_cache_entry {
+  uint64_t bo_id;
+  int      fd;
+  uint8_t *map;
+  uint32_t size;
+  uint64_t lru;
+};
+
 struct hbrdp_cap_ctx {
   struct hbrdp_cap_cfg cfg;
   int                  fd;
   struct hbrdp_info    info;
+  uint32_t             kcaps;
+  int                  has_wait_ex;
   uint8_t             *map_base;
   int                  started;
+
+  /* Zero-copy PRIME BO mmap LRU cache */
+  struct zc_bo_cache_entry zc_cache[ZC_BO_CACHE_SIZE];
+  uint64_t                 zc_lru_clock;
 
   /* Mock mode state */
   uint8_t             *mock_fb;
@@ -58,6 +74,85 @@ struct hbrdp_cap_ctx {
   pthread_mutex_t      input_mu;
   uint64_t             input_events;
 };
+
+static void zc_cache_init(struct hbrdp_cap_ctx *ctx) {
+  for (int i = 0; i < ZC_BO_CACHE_SIZE; i++) {
+    ctx->zc_cache[i].bo_id = 0;
+    ctx->zc_cache[i].fd = -1;
+    ctx->zc_cache[i].map = NULL;
+    ctx->zc_cache[i].size = 0;
+    ctx->zc_cache[i].lru = 0;
+  }
+}
+
+static void zc_cache_flush(struct hbrdp_cap_ctx *ctx) {
+  for (int i = 0; i < ZC_BO_CACHE_SIZE; i++) {
+    /* Always munmap BEFORE closing prime_fd so kernel BO backing stays pinned. */
+    if (ctx->zc_cache[i].map) {
+      munmap(ctx->zc_cache[i].map, ctx->zc_cache[i].size);
+      ctx->zc_cache[i].map = NULL;
+    }
+    if (ctx->zc_cache[i].fd >= 0) {
+      close(ctx->zc_cache[i].fd);
+      ctx->zc_cache[i].fd = -1;
+    }
+    ctx->zc_cache[i].bo_id = 0;
+    ctx->zc_cache[i].size = 0;
+    ctx->zc_cache[i].lru = 0;
+  }
+}
+
+static uint8_t *zc_cache_get(struct hbrdp_cap_ctx *ctx, uint64_t bo_id,
+                             uint32_t *size_out) {
+  if (!ctx || bo_id == 0 || ctx->fd < 0) return NULL;
+  int victim = 0;
+  uint64_t oldest = UINT64_MAX;
+  for (int i = 0; i < ZC_BO_CACHE_SIZE; i++) {
+    if (ctx->zc_cache[i].bo_id == bo_id && ctx->zc_cache[i].map != NULL) {
+      ctx->zc_cache[i].lru = ++ctx->zc_lru_clock;
+      if (size_out) *size_out = ctx->zc_cache[i].size;
+      return ctx->zc_cache[i].map;
+    }
+    if (ctx->zc_cache[i].bo_id == 0) {
+      victim = i;
+      oldest = 0;
+    } else if (ctx->zc_cache[i].lru < oldest) {
+      oldest = ctx->zc_cache[i].lru;
+      victim = i;
+    }
+  }
+
+  struct hbrdp_export_bo eb;
+  memset(&eb, 0, sizeof(eb));
+  eb.bo_id = bo_id;
+  eb.fd = -1;
+  if (ioctl(ctx->fd, HBRDP_IOC_EXPORT_BO, &eb) != 0 || eb.fd < 0 || eb.size == 0)
+    return NULL;
+
+  void *m = mmap(NULL, eb.size, PROT_READ, MAP_SHARED, eb.fd, 0);
+  if (m == MAP_FAILED) {
+    close(eb.fd);
+    return NULL;
+  }
+
+  /* Evict victim only after the new mapping succeeded. */
+  if (ctx->zc_cache[victim].map) {
+    munmap(ctx->zc_cache[victim].map, ctx->zc_cache[victim].size);
+    ctx->zc_cache[victim].map = NULL;
+  }
+  if (ctx->zc_cache[victim].fd >= 0) {
+    close(ctx->zc_cache[victim].fd);
+    ctx->zc_cache[victim].fd = -1;
+  }
+
+  ctx->zc_cache[victim].bo_id = bo_id;
+  ctx->zc_cache[victim].fd = eb.fd;
+  ctx->zc_cache[victim].map = (uint8_t *)m;
+  ctx->zc_cache[victim].size = eb.size;
+  ctx->zc_cache[victim].lru = ++ctx->zc_lru_clock;
+  if (size_out) *size_out = eb.size;
+  return ctx->zc_cache[victim].map;
+}
 
 static uint64_t now_ns(void) {
   struct timespec ts;
@@ -109,6 +204,7 @@ struct hbrdp_cap_ctx *hbrdp_cap_open(const struct hbrdp_cap_cfg *cfg) {
   if (!ctx) return NULL;
   ctx->cfg = *cfg;
   ctx->fd = -1;
+  zc_cache_init(ctx);
   pthread_mutex_init(&ctx->input_mu, NULL);
 
   if (cfg->mock_mode) {
@@ -124,6 +220,8 @@ struct hbrdp_cap_ctx *hbrdp_cap_open(const struct hbrdp_cap_cfg *cfg) {
     ctx->info.num_slots = 1;
     ctx->info.slot_size = ctx->info.stride * h;
     ctx->info.map_size = ctx->info.slot_size;
+    ctx->kcaps = HBRDP_KCAP_DIRTY_RECTS;
+    ctx->has_wait_ex = 1;
     ctx->mock_stride = ctx->info.stride;
     ctx->mock_fb = aligned_alloc(64, (size_t)ctx->mock_stride * h + 64u);
     if (!ctx->mock_fb) {
@@ -163,6 +261,17 @@ struct hbrdp_cap_ctx *hbrdp_cap_open(const struct hbrdp_cap_cfg *cfg) {
     return NULL;
   }
 
+  /* Probe kernel dirty-rect / zero-copy / CE capabilities (graceful fallback on older kernel). */
+  struct hbrdp_cap_caps kcaps;
+  memset(&kcaps, 0, sizeof(kcaps));
+  if (ioctl(ctx->fd, HBRDP_IOC_GET_CAPS, &kcaps) == 0) {
+    ctx->kcaps = kcaps.caps;
+    ctx->has_wait_ex = 1;
+  } else {
+    ctx->kcaps = 0;
+    ctx->has_wait_ex = 0;
+  }
+
   /* ring_obj is allocated on HBRDP_IOC_START_CAPTURE; mmap happens in hbrdp_cap_start(). */
   return ctx;
 }
@@ -170,6 +279,7 @@ struct hbrdp_cap_ctx *hbrdp_cap_open(const struct hbrdp_cap_cfg *cfg) {
 void hbrdp_cap_close(struct hbrdp_cap_ctx *ctx) {
   if (!ctx) return;
   hbrdp_cap_stop(ctx);
+  zc_cache_flush(ctx);
   if (ctx->map_base)
     munmap(ctx->map_base, ctx->info.map_size);
   if (ctx->fd >= 0)
@@ -183,6 +293,10 @@ void hbrdp_cap_get_dims(struct hbrdp_cap_ctx *ctx, uint32_t *w, uint32_t *h) {
   if (!ctx) return;
   if (w) *w = ctx->info.width;
   if (h) *h = ctx->info.height;
+}
+
+uint32_t hbrdp_cap_get_kcaps(struct hbrdp_cap_ctx *ctx) {
+  return ctx ? ctx->kcaps : 0u;
 }
 
 int hbrdp_cap_start(struct hbrdp_cap_ctx *ctx) {
@@ -220,6 +334,7 @@ int hbrdp_cap_start(struct hbrdp_cap_ctx *ctx) {
 void hbrdp_cap_stop(struct hbrdp_cap_ctx *ctx) {
   if (!ctx || !ctx->started) return;
   if (!ctx->cfg.mock_mode) {
+    zc_cache_flush(ctx);
     if (ctx->map_base) {
       munmap(ctx->map_base, ctx->info.map_size);
       ctx->map_base = NULL;
@@ -230,15 +345,18 @@ void hbrdp_cap_stop(struct hbrdp_cap_ctx *ctx) {
   ctx->started = 0;
 }
 
-int hbrdp_cap_wait_frame(struct hbrdp_cap_ctx *ctx, uint64_t last_seq,
-                         uint32_t timeout_ms, struct hbrdp_cap_frame *out) {
+int hbrdp_cap_wait_frame_ex(struct hbrdp_cap_ctx *ctx, uint64_t last_seq,
+                            uint32_t timeout_ms, int force_cur,
+                            struct hbrdp_cap_frame *out) {
   if (!ctx || !out) return -1;
+  memset(out, 0, sizeof(*out));
+  out->slot_idx = -1;
 
   if (ctx->cfg.mock_mode) {
     uint32_t fps = ctx->cfg.mock_fps ? ctx->cfg.mock_fps : 90;
     uint64_t period_ns = 1000000000ull / fps;
     uint64_t cur = now_ns();
-    if (cur < ctx->mock_next_ns) {
+    if (!force_cur && cur < ctx->mock_next_ns) {
       uint64_t wait_ns = ctx->mock_next_ns - cur;
       uint64_t max_ns = (uint64_t)timeout_ms * 1000000ull;
       if (timeout_ms > 0 && wait_ns > max_ns) {
@@ -256,29 +374,67 @@ int hbrdp_cap_wait_frame(struct hbrdp_cap_ctx *ctx, uint64_t last_seq,
       nanosleep(&ts, NULL);
       cur = now_ns();
     }
-    ctx->mock_next_ns += period_ns;
-    if (ctx->mock_next_ns + period_ns * 4 < cur)
-      ctx->mock_next_ns = cur + period_ns;
+    if (!force_cur) {
+      ctx->mock_next_ns += period_ns;
+      if (ctx->mock_next_ns + period_ns * 4 < cur)
+        ctx->mock_next_ns = cur + period_ns;
+    }
 
     uint32_t w = ctx->info.width;
     uint32_t h = ctx->info.height;
-    uint32_t bw = 128, bh = 128;
-    restore_bg_rect(ctx->mock_fb, w, h, ctx->mock_stride,
-                    ctx->prev_box_x, ctx->prev_box_y, bw, bh);
+    uint64_t seq = force_cur && ctx->mock_seq > 0 ? ctx->mock_seq : ++ctx->mock_seq;
 
-    uint64_t seq = ++ctx->mock_seq;
-    uint32_t bx = (uint32_t)((seq * 11u) % (w - bw));
-    uint32_t by = (uint32_t)((seq * 7u) % (h - bh));
-    uint32_t color = 0xFF000000u |
-                     (uint32_t)(((seq * 23u) & 0xff) << 16) |
-                     (uint32_t)(((seq * 53u + 80u) & 0xff) << 8) |
-                     (uint32_t)((seq * 97u + 160u) & 0xff);
-    fill_rect_bgra(ctx->mock_fb, ctx->mock_stride, bx, by, bw, bh, color);
-    /* Top telemetry bar reflecting frame sequence */
-    fill_rect_bgra(ctx->mock_fb, ctx->mock_stride, (uint32_t)((seq * 16u) % (w - 32u)),
-                   8, 32, 16, 0xFFFFFFFFu);
-    ctx->prev_box_x = bx;
-    ctx->prev_box_y = by;
+    if (ctx->cfg.mock_desktop) {
+      /* Realistic partial-damage desktop mode: 64x64 cursor/caret + periodic idle frames. */
+      uint32_t bw = 64, bh = 64;
+      if (seq == 1 || force_cur) {
+        fill_rect_bgra(ctx->mock_fb, ctx->mock_stride, 64, 64, bw, bh, 0xFF33CCFFu);
+        ctx->prev_box_x = 64;
+        ctx->prev_box_y = 64;
+        hbrdp_dirty_set_full(&out->dirty, w, h);
+        out->frame_flags = HBRDP_FFLAG_FULL_FRAME;
+      } else if ((seq % 4u) == 0u) {
+        /* Simulated idle re-flush: dirty rect reported but pixels unchanged. */
+        hbrdp_dirty_add_rect(&out->dirty, ctx->prev_box_x, ctx->prev_box_y, bw, bh);
+        out->frame_flags = 0;
+      } else {
+        uint32_t old_x = ctx->prev_box_x, old_y = ctx->prev_box_y;
+        restore_bg_rect(ctx->mock_fb, w, h, ctx->mock_stride, old_x, old_y, bw, bh);
+        uint32_t bx = (uint32_t)(((seq * 16u) % (w - bw)) & ~15u);
+        uint32_t by = (uint32_t)(((seq * 16u) % (h - bh)) & ~15u);
+        uint32_t color = 0xFF000000u |
+                         (uint32_t)(((seq * 37u) & 0xff) << 16) |
+                         (uint32_t)(((seq * 71u + 40u) & 0xff) << 8) |
+                         (uint32_t)((seq * 113u + 120u) & 0xff);
+        fill_rect_bgra(ctx->mock_fb, ctx->mock_stride, bx, by, bw, bh, color);
+        ctx->prev_box_x = bx;
+        ctx->prev_box_y = by;
+        hbrdp_dirty_add_rect(&out->dirty, old_x, old_y, bw, bh);
+        hbrdp_dirty_add_rect(&out->dirty, bx, by, bw, bh);
+        out->frame_flags = 0;
+      }
+      out->is_3d = 0;
+    } else {
+      uint32_t bw = 128, bh = 128;
+      if (!force_cur || seq == 1) {
+        restore_bg_rect(ctx->mock_fb, w, h, ctx->mock_stride,
+                        ctx->prev_box_x, ctx->prev_box_y, bw, bh);
+        uint32_t bx = (uint32_t)((seq * 11u) % (w - bw));
+        uint32_t by = (uint32_t)((seq * 7u) % (h - bh));
+        uint32_t color = 0xFF000000u |
+                         (uint32_t)(((seq * 23u) & 0xff) << 16) |
+                         (uint32_t)(((seq * 53u + 80u) & 0xff) << 8) |
+                         (uint32_t)((seq * 97u + 160u) & 0xff);
+        fill_rect_bgra(ctx->mock_fb, ctx->mock_stride, bx, by, bw, bh, color);
+        fill_rect_bgra(ctx->mock_fb, ctx->mock_stride, (uint32_t)((seq * 16u) % (w - 32u)),
+                       8, 32, 16, 0xFFFFFFFFu);
+        ctx->prev_box_x = bx;
+        ctx->prev_box_y = by;
+      }
+      hbrdp_dirty_set_full(&out->dirty, w, h);
+      out->frame_flags = HBRDP_FFLAG_FULL_FRAME;
+      out->is_3d = 1;
+    }
 
     out->bgra = ctx->mock_fb;
     out->width = w;
@@ -287,8 +443,87 @@ int hbrdp_cap_wait_frame(struct hbrdp_cap_ctx *ctx, uint64_t last_seq,
     out->seq = seq;
     out->timestamp_us = cur / 1000ull;
     out->slot_idx = -1;
-    out->is_3d = 1;
     return 1;
+  }
+
+  if (ctx->has_wait_ex) {
+    struct hbrdp_frame_ex req;
+    memset(&req, 0, sizeof(req));
+    req.last_seq = last_seq;
+    req.timeout_ms = timeout_ms;
+    if (!ctx->cfg.disable_zc && !ctx->cfg.prefer_ce)
+      req.wait_flags |= HBRDP_WAIT_F_ALLOW_ZC;
+    if (ctx->cfg.prefer_ce)
+      req.wait_flags |= HBRDP_WAIT_F_PREFER_CE;
+    if (force_cur)
+      req.wait_flags |= HBRDP_WAIT_F_FORCE_CUR;
+
+    int rc = ioctl(ctx->fd, HBRDP_IOC_WAIT_FRAME_EX, &req);
+    if (rc != 0) {
+      if (errno == EAGAIN || errno == ETIMEDOUT || errno == EINTR)
+        return 0;
+      if (errno == ENOTTY) {
+        ctx->has_wait_ex = 0;
+        /* Fall through to legacy HBRDP_IOC_WAIT_FRAME below. */
+      } else {
+        return -1;
+      }
+    } else {
+      if (!force_cur && req.seq == last_seq)
+        return 0;
+      uint32_t w = req.width ? req.width : ctx->info.width;
+      uint32_t h = req.height ? req.height : ctx->info.height;
+      uint32_t stride = req.stride ? req.stride : ctx->info.stride;
+
+      out->width = w;
+      out->height = h;
+      out->stride = stride;
+      out->seq = req.seq;
+      out->timestamp_us = req.timestamp_ns / 1000ull;
+      out->is_3d = req.is_3d ? 1 : 0;
+      out->frame_flags = req.frame_flags;
+      out->is_rgba = (req.frame_flags & HBRDP_FFLAG_RGBA_ORDER) ? 1 : 0;
+      out->is_gpu_ce = (req.frame_flags & HBRDP_FFLAG_GPU_CE_DMA) ? 1 : 0;
+
+      if (req.frame_flags & HBRDP_FFLAG_ZERO_COPY_BO) {
+        uint32_t map_sz = 0;
+        uint8_t *base = zc_cache_get(ctx, req.zc_bo_id, &map_sz);
+        if (!base ||
+            (uint64_t)req.zc_bo_offset + (uint64_t)h * (uint64_t)stride > (uint64_t)map_sz) {
+          struct hbrdp_release_bo rb = { .bo_id = req.zc_bo_id, .reserved = 0 };
+          (void)ioctl(ctx->fd, HBRDP_IOC_RELEASE_BO, &rb);
+          return 0;
+        }
+        out->bgra = base + req.zc_bo_offset;
+        out->slot_idx = -1;
+        out->is_zero_copy = 1;
+        out->zc_bo_id = req.zc_bo_id;
+        hbrdp_dirty_set_full(&out->dirty, w, h);
+        return 1;
+      }
+
+      if (!ctx->map_base || req.slot_idx >= ctx->info.num_slots)
+        return 0;
+      out->bgra = ctx->map_base + (size_t)req.slot_idx * (size_t)ctx->info.slot_size;
+      out->slot_idx = (int)req.slot_idx;
+
+      if ((req.frame_flags & HBRDP_FFLAG_FULL_FRAME) || req.is_3d) {
+        hbrdp_dirty_set_full(&out->dirty, w, h);
+      } else if (req.rect_count > 0) {
+        uint32_t n = req.rect_count;
+        if (n > HBRDP_MAX_DIRTY_RECTS) n = HBRDP_MAX_DIRTY_RECTS;
+        for (uint32_t i = 0; i < n; i++) {
+          hbrdp_dirty_add_rect(&out->dirty,
+                               req.rects[i].x, req.rects[i].y,
+                               req.rects[i].w, req.rects[i].h);
+        }
+      } else {
+        hbrdp_dirty_from_tile_mask(&out->dirty, req.tile_mask,
+                                   req.tile_cols, req.tile_rows,
+                                   HBRDP_TILE_SIZE, w, h);
+      }
+      return 1;
+    }
   }
 
   struct hbrdp_frame_req req;
@@ -305,20 +540,36 @@ int hbrdp_cap_wait_frame(struct hbrdp_cap_ctx *ctx, uint64_t last_seq,
   if (!ctx->map_base || req.slot_idx >= ctx->info.num_slots || req.seq == last_seq)
     return 0;
 
+  uint32_t w = req.width ? req.width : ctx->info.width;
+  uint32_t h = req.height ? req.height : ctx->info.height;
   out->bgra = ctx->map_base + (size_t)req.slot_idx * (size_t)ctx->info.slot_size;
-  out->width = req.width ? req.width : ctx->info.width;
-  out->height = req.height ? req.height : ctx->info.height;
+  out->width = w;
+  out->height = h;
   out->stride = req.stride ? req.stride : ctx->info.stride;
   out->seq = req.seq;
   out->timestamp_us = req.timestamp_ns / 1000ull;
   out->slot_idx = (int)req.slot_idx;
   out->is_3d = req.is_3d ? 1 : 0;
+  out->frame_flags = HBRDP_FFLAG_FULL_FRAME;
+  hbrdp_dirty_set_full(&out->dirty, w, h);
   return 1;
+}
+
+int hbrdp_cap_wait_frame(struct hbrdp_cap_ctx *ctx, uint64_t last_seq,
+                         uint32_t timeout_ms, struct hbrdp_cap_frame *out) {
+  return hbrdp_cap_wait_frame_ex(ctx, last_seq, timeout_ms, 0, out);
 }
 
 void hbrdp_cap_release_frame(struct hbrdp_cap_ctx *ctx,
                              const struct hbrdp_cap_frame *frame) {
-  if (!ctx || !frame || ctx->cfg.mock_mode || frame->slot_idx < 0)
+  if (!ctx || !frame || ctx->cfg.mock_mode)
+    return;
+  if (frame->is_zero_copy && frame->zc_bo_id != 0) {
+    struct hbrdp_release_bo rb = { .bo_id = frame->zc_bo_id, .reserved = 0 };
+    (void)ioctl(ctx->fd, HBRDP_IOC_RELEASE_BO, &rb);
+    return;
+  }
+  if (frame->slot_idx < 0)
     return;
   uint32_t slot = (uint32_t)frame->slot_idx;
   (void)ioctl(ctx->fd, HBRDP_IOC_RELEASE_FRAME, &slot);

@@ -518,6 +518,10 @@ uint32_t hbrdp_simd_checksum32(const uint8_t* buf, uint32_t len) {
 extern int32_t hbrdp_mjpeg_slices_decode(uint32_t width, uint32_t height,
                                          const uint8_t* payload, uint32_t payload_len,
                                          uint8_t* out_buf, uint32_t out_cap);
+extern int32_t hbrdp_mjpeg_rects_decode(uint32_t width, uint32_t height,
+                                        const uint8_t* payload, uint32_t payload_len,
+                                        uint8_t* out_buf, uint32_t out_cap,
+                                        uint16_t* out_rects, uint32_t max_rects);
 
 /* Software fallback decoder entry point:
  * codec == 2 (MJPEG_SLICES): decodes multi-slice JPEG into planar YUV420 (returns 1).
@@ -528,6 +532,21 @@ int32_t hbrdp_sw_decode(uint32_t codec, uint32_t width, uint32_t height,
                         uint8_t* out_buf, uint32_t out_cap) {
     if (codec == 2u) {
         return hbrdp_mjpeg_slices_decode(width, height, payload, payload_len, out_buf, out_cap);
+    }
+    return -100;
+}
+
+/* Partial dirty-rect MJPEG decoder entry point:
+ * Decodes dirty rects in-place into persistent YUV420 canvas in out_buf.
+ * Returns number of decoded rects (> 0) on success, < 0 on error. */
+WASM_EXPORT
+int32_t hbrdp_sw_decode_partial(uint32_t codec, uint32_t width, uint32_t height,
+                                const uint8_t* payload, uint32_t payload_len,
+                                uint8_t* out_buf, uint32_t out_cap,
+                                uint16_t* out_rects, uint32_t max_rects) {
+    if (codec == 2u) {
+        return hbrdp_mjpeg_rects_decode(width, height, payload, payload_len,
+                                        out_buf, out_cap, out_rects, max_rects);
     }
     return -100;
 }

@@ -3,6 +3,7 @@
 #include "auth.h"
 #include "capture.h"
 #include "enc.h"
+#include "hbrdp_dev.h"
 #include "http_ws.h"
 #include "proto.h"
 
@@ -40,8 +41,11 @@ static void usage(const char *argv0) {
           "  --bitrate <mbps>       Target bitrate Mbps (default 20)\n"
           "  --jpeg-quality <1..100> MJPEG slice quality (default 80)\n"
           "  --mock-capture         Synthetic animated 1280x720@90fps source\n"
+          "  --mock-desktop         With --mock-capture, simulate partial dirty-rect desktop\n"
           "  --mock-width <w>       Mock capture width (default 1280)\n"
           "  --mock-height <h>      Mock capture height (default 720)\n"
+          "  --gpu-ce-copy          Prefer RTX Copy Engine DMA into ring slots\n"
+          "  --no-zero-copy         Disable direct zero-copy GPU BO export\n"
           "  --log-input            Log received input events (mock mode)\n"
           "  --bench-frames <n>     Run N-frame encode benchmark and exit\n"
           "  --pidfile <path>       Write daemon PID to file\n",
@@ -57,6 +61,10 @@ static int run_benchmark(struct hbrdp_cap_ctx *cap, struct hbrdp_encoder *enc,
   uint64_t total_h264_bytes = 0;
   uint64_t total_enc_us = 0;
   uint64_t last_seq = 0;
+  uint32_t skipped = 0;
+  uint32_t partial = 0;
+  uint64_t dirty_mb_sum = 0;
+  uint64_t total_mb_sum = 0;
 
   for (uint32_t i = 0; i < frames; i++) {
     struct hbrdp_cap_frame fr;
@@ -65,8 +73,20 @@ static int run_benchmark(struct hbrdp_cap_ctx *cap, struct hbrdp_encoder *enc,
     last_seq = fr.seq;
 
     uint64_t e0 = mono_us();
-    hbrdp_enc_load_bgra(enc, fr.bgra, (int)fr.stride, fr.width, fr.height, 1, 0);
+    struct hbrdp_load_result lr;
+    hbrdp_enc_load_dirty(enc, fr.bgra, (int)fr.stride, fr.width, fr.height,
+                         fr.is_rgba, fr.is_3d, &fr.dirty, 1, 0, &lr);
     hbrdp_cap_release_frame(cap, &fr);
+
+    if (lr.used_partial) partial++;
+    dirty_mb_sum += lr.dirty_mbs;
+    total_mb_sum += lr.total_mbs;
+
+    if (!lr.any_changed && i > 0) {
+      skipped++;
+      total_enc_us += mono_us() - e0;
+      continue;
+    }
 
     struct hbrdp_enc_out out;
     if (hbrdp_enc_encode_h264(enc, fr.timestamp_us, i == 0, &out) == 0)
@@ -79,9 +99,10 @@ static int run_benchmark(struct hbrdp_cap_ctx *cap, struct hbrdp_encoder *enc,
   double fps = sec > 0.0 ? (double)frames / sec : 0.0;
   double avg_enc_ms = frames > 0 ? ((double)total_enc_us / 1000.0) / frames : 0.0;
   double mbps = sec > 0.0 ? ((double)total_h264_bytes * 8.0) / (sec * 1e6) : 0.0;
+  double dirty_pct = total_mb_sum > 0 ? (100.0 * (double)dirty_mb_sum / (double)total_mb_sum) : 100.0;
 
-  printf("BENCH frames=%u wall=%.3fs fps=%.2f avg_encode_ms=%.3f bitrate=%.2fMbps\n",
-         frames, sec, fps, avg_enc_ms, mbps);
+  printf("BENCH frames=%u wall=%.3fs fps=%.2f avg_encode_ms=%.3f bitrate=%.2fMbps skipped=%u partial=%u dirty_pct=%.1f%%\n",
+         frames, sec, fps, avg_enc_ms, mbps, skipped, partial, dirty_pct);
   hbrdp_cap_stop(cap);
   return 0;
 }
@@ -95,11 +116,20 @@ int main(int argc, char **argv) {
   uint32_t bitrate = 20;
   uint32_t jpeg_quality = 80;
   int mock_capture = 0;
+  int mock_desktop = 0;
+  int prefer_ce = 0;
+  int disable_zc = 0;
   uint32_t mock_w = 1280;
   uint32_t mock_h = 720;
   int log_input = 0;
   uint32_t bench_frames = 0;
   const char *pidfile = NULL;
+
+  enum {
+    OPT_MOCK_DESKTOP = 1000,
+    OPT_GPU_CE_COPY  = 1001,
+    OPT_NO_ZERO_COPY = 1002,
+  };
 
   static const struct option long_opts[] = {
     {"http-port",    required_argument, NULL, 'p'},
@@ -110,8 +140,11 @@ int main(int argc, char **argv) {
     {"bitrate",      required_argument, NULL, 'b'},
     {"jpeg-quality", required_argument, NULL, 'q'},
     {"mock-capture", no_argument,       NULL, 'm'},
+    {"mock-desktop", no_argument,       NULL, OPT_MOCK_DESKTOP},
     {"mock-width",   required_argument, NULL, 'W'},
     {"mock-height",  required_argument, NULL, 'H'},
+    {"gpu-ce-copy",  no_argument,       NULL, OPT_GPU_CE_COPY},
+    {"no-zero-copy", no_argument,       NULL, OPT_NO_ZERO_COPY},
     {"log-input",    no_argument,       NULL, 'l'},
     {"bench-frames", required_argument, NULL, 'B'},
     {"pidfile",      required_argument, NULL, 'P'},
@@ -131,8 +164,11 @@ int main(int argc, char **argv) {
     case 'b': bitrate = (uint32_t)atoi(optarg); break;
     case 'q': jpeg_quality = (uint32_t)atoi(optarg); break;
     case 'm': mock_capture = 1; break;
+    case OPT_MOCK_DESKTOP: mock_desktop = 1; break;
     case 'W': mock_w = (uint32_t)atoi(optarg); break;
     case 'H': mock_h = (uint32_t)atoi(optarg); break;
+    case OPT_GPU_CE_COPY: prefer_ce = 1; break;
+    case OPT_NO_ZERO_COPY: disable_zc = 1; break;
     case 'l': log_input = 1; break;
     case 'B': bench_frames = (uint32_t)atoi(optarg); break;
     case 'P': pidfile = optarg; break;
@@ -157,6 +193,9 @@ int main(int argc, char **argv) {
     .mock_height = mock_h,
     .mock_fps = bench_frames ? 1000 : fps,
     .log_input = log_input,
+    .mock_desktop = mock_desktop,
+    .prefer_ce = prefer_ce,
+    .disable_zc = disable_zc,
   };
   struct hbrdp_cap_ctx *cap = hbrdp_cap_open(&cap_cfg);
   if (!cap) {
@@ -217,9 +256,16 @@ int main(int argc, char **argv) {
     }
   }
 
-  printf("[hbrdpd] listening http=:%u https=:%u (%ux%u @ %ufps, %uMbps, %s, auth=%s, www=%s)\n",
+  uint32_t kcaps = hbrdp_cap_get_kcaps(cap);
+  printf("[hbrdpd] listening http=:%u https=:%u (%ux%u @ %ufps, %uMbps, %s, "
+         "kcaps=0x%x[dirty=%u zc=%u ce=%u nvenc=%u], auth=%s, www=%s)\n",
          http_port, https_port, w, h, fps, bitrate,
-         mock_capture ? "mock-capture" : "/dev/hbrdp",
+         mock_capture ? (mock_desktop ? "mock-desktop" : "mock-capture") : "/dev/hbrdp",
+         kcaps,
+         (kcaps & HBRDP_KCAP_DIRTY_RECTS) ? 1u : 0u,
+         (kcaps & HBRDP_KCAP_ZC_BO) ? 1u : 0u,
+         (kcaps & HBRDP_KCAP_GPU_CE_DMA) ? 1u : 0u,
+         (kcaps & HBRDP_KCAP_NVENC_HW) ? 1u : 0u,
          auth_db, www_dir);
   fflush(stdout);
 
@@ -229,13 +275,20 @@ int main(int argc, char **argv) {
   uint32_t out_seq = 0;
   uint32_t last_w = w, last_h = h;
   int last_is_3d = 0;
+  int last_is_zc = 0;
 
-  /* Rolling 1-second stats window. */
+  /* Rolling 500ms stats window + cumulative dirty/ZC counters. */
   uint64_t win_start_us = mono_us();
   uint32_t win_cap_frames = 0;
   uint32_t win_enc_frames = 0;
   uint64_t win_enc_us = 0;
   uint64_t win_bytes = 0;
+  uint64_t win_dirty_mbs = 0;
+  uint64_t win_total_mbs = 0;
+  uint64_t total_skipped_frames = 0;
+  uint64_t total_partial_frames = 0;
+  uint64_t total_zc_frames = 0;
+  uint64_t total_ce_frames = 0;
 
   while (!atomic_load(&g_quit)) {
     int want_h264 = 0, want_mjpeg = 0, force_idr = 0;
@@ -246,6 +299,21 @@ int main(int argc, char **argv) {
       if (capturing) {
         hbrdp_cap_stop(cap);
         capturing = 0;
+        float dirty_pct = win_total_mbs > 0
+            ? (float)(100.0 * (double)win_dirty_mbs / (double)win_total_mbs)
+            : 0.0f;
+        struct hbrdp_stats_snapshot snap = {
+          .codec = want_h264 ? HBRDP_CODEC_H264_ANNEXB : HBRDP_CODEC_MJPEG_SLICES,
+          .width = (uint16_t)last_w,
+          .height = (uint16_t)last_h,
+          .clients = 0,
+          .skipped_frames = total_skipped_frames,
+          .partial_frames = total_partial_frames,
+          .zc_frames = total_zc_frames,
+          .ce_frames = total_ce_frames,
+          .dirty_pct = dirty_pct,
+        };
+        hbrdp_srv_update_stats(srv, &snap);
       }
       (void)hbrdp_srv_wait_for_clients(srv, 500);
       win_start_us = mono_us();
@@ -253,6 +321,8 @@ int main(int argc, char **argv) {
       win_enc_frames = 0;
       win_enc_us = 0;
       win_bytes = 0;
+      win_dirty_mbs = 0;
+      win_total_mbs = 0;
       continue;
     }
 
@@ -265,25 +335,61 @@ int main(int argc, char **argv) {
       force_idr = 1;
     }
 
+    int mjpeg_all_partial = 0, mjpeg_need_full = 0;
+    if (want_mjpeg)
+      hbrdp_srv_mjpeg_dirty_mode(srv, &mjpeg_all_partial, &mjpeg_need_full);
+
     struct hbrdp_cap_frame fr;
-    int wrc = hbrdp_cap_wait_frame(cap, last_seq, 100, &fr);
+    int wrc = hbrdp_cap_wait_frame_ex(cap, last_seq, 100, 0, &fr);
     int got_new = (wrc == 1);
-    if (got_new) {
-      if (fr.width != last_w || fr.height != last_h)
+
+    /* If an MJPEG client connected or switched codecs while desktop is idle and
+     * we skipped copying bgra_buf during H.264-only streaming, fetch current frame. */
+    if (!got_new && want_mjpeg && !hbrdp_enc_has_bgra(enc)) {
+      if (hbrdp_cap_wait_frame_ex(cap, last_seq, 50, 1, &fr) == 1) {
+        got_new = 1;
         force_idr = 1;
+        mjpeg_need_full = 1;
+      }
+    }
+
+    struct hbrdp_load_result load_res;
+    memset(&load_res, 0, sizeof(load_res));
+    load_res.any_changed = 1;
+
+    if (got_new) {
+      if (fr.width != last_w || fr.height != last_h) {
+        force_idr = 1;
+        mjpeg_need_full = 1;
+      }
       last_seq = fr.seq;
       last_w = fr.width;
       last_h = fr.height;
       last_is_3d = fr.is_3d;
+      last_is_zc = (fr.is_zero_copy || fr.is_gpu_ce) ? 1 : 0;
       win_cap_frames++;
+      if (fr.is_zero_copy) total_zc_frames++;
+      if (fr.is_gpu_ce) total_ce_frames++;
 
       uint64_t e0 = mono_us();
-      /* Stage both I420 and BGRA so idle-screen codec switches use the latest frame. */
-      hbrdp_enc_load_bgra(enc, fr.bgra, (int)fr.stride, fr.width, fr.height, 1, 1);
+      /* Only stage buffers actually required by connected clients (0 BGRA copy for H.264-only!). */
+      hbrdp_enc_load_dirty(enc, fr.bgra, (int)fr.stride, fr.width, fr.height,
+                           fr.is_rgba, fr.is_3d, &fr.dirty,
+                           want_h264, want_mjpeg, &load_res);
+      /* Release GPU BO / ring slot immediately after CSC (<1ms pin duration). */
       hbrdp_cap_release_frame(cap, &fr);
       have_cached_frame = 1;
       win_enc_us += mono_us() - e0;
-    } else if (!have_cached_frame || !force_idr) {
+      win_dirty_mbs += load_res.dirty_mbs;
+      win_total_mbs += load_res.total_mbs;
+      if (load_res.used_partial) total_partial_frames++;
+
+      /* Idle / pixel-identical frame skip: emit 0 bytes when nothing changed. */
+      if (!load_res.any_changed && !force_idr && !(want_mjpeg && mjpeg_need_full)) {
+        total_skipped_frames++;
+        goto update_stats;
+      }
+    } else if (!have_cached_frame || (!force_idr && !(want_mjpeg && mjpeg_need_full))) {
       /* Nothing new and no keyframe requested on idle screen. */
       continue;
     }
@@ -299,7 +405,8 @@ int main(int argc, char **argv) {
       if (hbrdp_enc_encode_h264(enc, ts_us, force_idr, &out) == 0 && out.len > 0) {
         win_enc_us += mono_us() - e0;
         uint8_t flags = (out.is_keyframe ? HBRDP_FLAG_KEYFRAME : 0) |
-                        (last_is_3d ? HBRDP_FLAG_IS_3D : 0);
+                        (last_is_3d ? HBRDP_FLAG_IS_3D : 0) |
+                        (last_is_zc ? HBRDP_FLAG_ZERO_COPY : 0);
         hbrdp_srv_broadcast_frame(srv, HBRDP_CODEC_H264_ANNEXB, flags, seq_id,
                                   (uint16_t)last_w, (uint16_t)last_h, ts_us,
                                   out.data, (uint32_t)out.len);
@@ -308,12 +415,18 @@ int main(int argc, char **argv) {
       }
     }
 
-    if (want_mjpeg) {
+    if (want_mjpeg && hbrdp_enc_has_bgra(enc)) {
       uint64_t e0 = mono_us();
       struct hbrdp_enc_out out;
-      if (hbrdp_enc_encode_mjpeg(enc, &out) == 0 && out.len > 0) {
+      int allow_partial = (!force_idr && mjpeg_all_partial && !mjpeg_need_full &&
+                           !last_is_3d && got_new);
+      int is_partial = 0;
+      if (hbrdp_enc_encode_mjpeg_dirty(enc, allow_partial, &out, &is_partial) == 0 &&
+          out.len > 0) {
         win_enc_us += mono_us() - e0;
-        uint8_t flags = HBRDP_FLAG_KEYFRAME | (last_is_3d ? HBRDP_FLAG_IS_3D : 0);
+        uint8_t flags = (is_partial ? HBRDP_FLAG_PARTIAL : HBRDP_FLAG_KEYFRAME) |
+                        (last_is_3d ? HBRDP_FLAG_IS_3D : 0) |
+                        (last_is_zc ? HBRDP_FLAG_ZERO_COPY : 0);
         hbrdp_srv_broadcast_frame(srv, HBRDP_CODEC_MJPEG_SLICES, flags, seq_id,
                                   (uint16_t)last_w, (uint16_t)last_h, ts_us,
                                   out.data, (uint32_t)out.len);
@@ -324,9 +437,13 @@ int main(int argc, char **argv) {
       }
     }
 
+update_stats:;
     uint64_t now = mono_us();
     if (now - win_start_us >= 500000ull) {
       double dt = (double)(now - win_start_us) / 1e6;
+      float dirty_pct = win_total_mbs > 0
+          ? (float)(100.0 * (double)win_dirty_mbs / (double)win_total_mbs)
+          : 0.0f;
       struct hbrdp_stats_snapshot snap = {
         .server_fps = (float)((double)win_enc_frames / dt),
         .encode_ms = win_enc_frames ? (float)(((double)win_enc_us / 1000.0) / win_enc_frames) : 0.0f,
@@ -336,6 +453,11 @@ int main(int argc, char **argv) {
         .width = (uint16_t)last_w,
         .height = (uint16_t)last_h,
         .clients = (uint32_t)n_clients,
+        .skipped_frames = total_skipped_frames,
+        .partial_frames = total_partial_frames,
+        .zc_frames = total_zc_frames,
+        .ce_frames = total_ce_frames,
+        .dirty_pct = dirty_pct,
       };
       hbrdp_srv_update_stats(srv, &snap);
       win_start_us = now;
@@ -343,6 +465,8 @@ int main(int argc, char **argv) {
       win_enc_frames = 0;
       win_enc_us = 0;
       win_bytes = 0;
+      win_dirty_mbs = 0;
+      win_total_mbs = 0;
     }
   }
 

@@ -3,6 +3,7 @@
 #include "http_ws.h"
 #include "auth.h"
 #include "capture.h"
+#include "hbrdp_dev.h"
 #include "proto.h"
 #include "tls.h"
 
@@ -38,6 +39,7 @@ struct hbrdp_enc_pkt {
   atomic_int refcnt;
   size_t     ws_len;
   uint8_t    is_keyframe;
+  uint8_t    is_partial;
   uint8_t    ws_bytes[]; /* RFC 6455 header + hbrdp_ws_hdr + payload */
 };
 
@@ -47,6 +49,7 @@ struct ws_client {
   uint8_t                target_fps;
   uint16_t               max_bitrate_mbps;
   uint8_t                caps;
+  int                    need_full_mjpeg;
   int                    wakeup_pipe[2];
   pthread_mutex_t        mu;
   struct hbrdp_enc_pkt  *ctrl_q[CTRL_Q_SIZE];
@@ -122,6 +125,7 @@ static struct hbrdp_enc_pkt *pkt_create(uint8_t type, uint8_t codec, uint8_t fla
   atomic_init(&p->refcnt, 1);
   p->ws_len = total_ws;
   p->is_keyframe = (type == HBRDP_MSG_VIDEO_FRAME && (flags & HBRDP_FLAG_KEYFRAME)) ? 1 : 0;
+  p->is_partial  = (type == HBRDP_MSG_VIDEO_FRAME && (flags & HBRDP_FLAG_PARTIAL)) ? 1 : 0;
 
   uint8_t *w = p->ws_bytes;
   w[0] = 0x82; /* FIN=1, opcode=binary(2) */
@@ -447,6 +451,17 @@ static void serve_static_file(struct conn_ctx *c, const char *req_path) {
   close(fd);
 }
 
+static uint32_t srv_compute_server_caps(struct hbrdp_srv *srv) {
+  uint32_t scaps = HBRDP_SCAP_H264 | HBRDP_SCAP_MJPEG | HBRDP_SCAP_DIRTY_RECTS;
+  if (srv && srv->cfg.cap) {
+    uint32_t kc = hbrdp_cap_get_kcaps(srv->cfg.cap);
+    if (kc & HBRDP_KCAP_ZC_BO)      scaps |= HBRDP_SCAP_ZERO_COPY;
+    if (kc & HBRDP_KCAP_GPU_CE_DMA) scaps |= HBRDP_SCAP_GPU_CE;
+    if (kc & HBRDP_KCAP_NVENC_HW)   scaps |= HBRDP_SCAP_NVENC_HW;
+  }
+  return scaps;
+}
+
 static struct ws_client *register_ws_client(struct hbrdp_srv *srv) {
   pthread_mutex_lock(&srv->clients_mu);
   struct ws_client *slot = NULL;
@@ -470,6 +485,7 @@ static struct ws_client *register_ws_client(struct hbrdp_srv *srv) {
   slot->target_fps = (uint8_t)srv->cfg.target_fps;
   slot->max_bitrate_mbps = (uint16_t)srv->cfg.bitrate_mbps;
   slot->caps = HBRDP_CAP_WEBCODECS;
+  slot->need_full_mjpeg = 1;
   slot->ctrl_head = 0;
   slot->ctrl_tail = 0;
   slot->pending_video = NULL;
@@ -540,6 +556,7 @@ static void handle_c2s_message(struct hbrdp_srv *srv, struct ws_client *wc,
     wc->target_fps = (uint8_t)fps;
     wc->max_bitrate_mbps = (uint16_t)mbps;
     wc->caps = h.caps;
+    wc->need_full_mjpeg = 1;
     srv->neg_fps = fps;
     srv->neg_bitrate_mbps = mbps;
     srv->force_idr = 1;
@@ -552,7 +569,7 @@ static void handle_c2s_message(struct hbrdp_srv *srv, struct ws_client *wc,
     ack.codec = chosen;
     ack.target_fps = (uint8_t)fps;
     ack.max_bitrate_mbps = (uint16_t)mbps;
-    ack.server_caps = HBRDP_SCAP_H264 | HBRDP_SCAP_MJPEG;
+    ack.server_caps = srv_compute_server_caps(srv);
 
     struct hbrdp_enc_pkt *p = pkt_create(HBRDP_MSG_HELLO_ACK, chosen, 0, 0,
                                          (uint16_t)w, (uint16_t)h_px, now_us(),
@@ -602,6 +619,7 @@ static void handle_c2s_message(struct hbrdp_srv *srv, struct ws_client *wc,
   }
   case HBRDP_C2S_REQUEST_KEYFRAME:
     pthread_mutex_lock(&srv->clients_mu);
+    wc->need_full_mjpeg = 1;
     srv->force_idr = 1;
     pthread_mutex_unlock(&srv->clients_mu);
     break;
@@ -659,7 +677,7 @@ static void ws_client_loop(struct conn_ctx *c) {
       .codec = wc->codec,
       .target_fps = wc->target_fps,
       .max_bitrate_mbps = wc->max_bitrate_mbps,
-      .server_caps = HBRDP_SCAP_H264 | HBRDP_SCAP_MJPEG,
+      .server_caps = srv_compute_server_caps(srv),
     };
     (void)queue_ctrl_pkt(wc, pkt_create(HBRDP_MSG_HELLO_ACK, wc->codec, 0, 0,
                                         (uint16_t)w, (uint16_t)h, now_us(),
@@ -995,17 +1013,24 @@ static void handle_http_connection(struct conn_ctx *c) {
       uint64_t bs = atomic_load(&srv->tx_bytes);
       uint64_t evs = hbrdp_cap_input_count(srv->cfg.cap);
 
-      char jbuf[512];
+      char jbuf[768];
       snprintf(jbuf, sizeof(jbuf),
                "{\"server_fps\":%.2f,\"encode_ms\":%.2f,\"capture_fps\":%.2f,"
                "\"bitrate_mbps\":%.2f,\"codec\":\"%s\",\"width\":%u,\"height\":%u,"
                "\"frames_sent\":%llu,\"bytes_sent\":%llu,\"clients\":%u,"
-               "\"input_events\":%llu}",
+               "\"input_events\":%llu,\"skipped_frames\":%llu,"
+               "\"partial_frames\":%llu,\"zc_frames\":%llu,\"ce_frames\":%llu,"
+               "\"dirty_pct\":%.1f}",
                st.server_fps, st.encode_ms, st.capture_fps, st.bitrate_mbps,
                st.codec == HBRDP_CODEC_MJPEG_SLICES ? "mjpeg" : "h264",
                (unsigned)st.width, (unsigned)st.height,
                (unsigned long long)fs, (unsigned long long)bs,
-               (unsigned)st.clients, (unsigned long long)evs);
+               (unsigned)st.clients, (unsigned long long)evs,
+               (unsigned long long)st.skipped_frames,
+               (unsigned long long)st.partial_frames,
+               (unsigned long long)st.zc_frames,
+               (unsigned long long)st.ce_frames,
+               st.dirty_pct);
       send_http_json(c, 200, "OK", NULL, jbuf);
     }
   } else if (strcmp(method, "GET") == 0 && strcmp(route, "/ws") == 0) {
@@ -1274,6 +1299,27 @@ int hbrdp_srv_active_codecs(struct hbrdp_srv *srv, int *want_h264,
   return count;
 }
 
+void hbrdp_srv_mjpeg_dirty_mode(struct hbrdp_srv *srv, int *all_partial_ok,
+                                int *need_full_mjpeg) {
+  int mjpeg_cnt = 0;
+  int all_ok = 1;
+  int need_full = 0;
+  pthread_mutex_lock(&srv->clients_mu);
+  for (int i = 0; i < MAX_WS_CLIENTS; i++) {
+    struct ws_client *c = &srv->clients[i];
+    if (!c->active || c->codec != HBRDP_CODEC_MJPEG_SLICES)
+      continue;
+    mjpeg_cnt++;
+    if (!(c->caps & HBRDP_CAP_DIRTY_RECTS))
+      all_ok = 0;
+    if (c->need_full_mjpeg)
+      need_full = 1;
+  }
+  pthread_mutex_unlock(&srv->clients_mu);
+  if (all_partial_ok) *all_partial_ok = (mjpeg_cnt > 0 && all_ok) ? 1 : 0;
+  if (need_full_mjpeg) *need_full_mjpeg = (mjpeg_cnt > 0 && need_full) ? 1 : 0;
+}
+
 void hbrdp_srv_broadcast_frame(struct hbrdp_srv *srv, uint8_t codec,
                                uint8_t flags, uint32_t seq,
                                uint16_t width, uint16_t height,
@@ -1286,20 +1332,29 @@ void hbrdp_srv_broadcast_frame(struct hbrdp_srv *srv, uint8_t codec,
 
   int delivered = 0;
   int dropped_key = 0;
+  int is_partial = (codec == HBRDP_CODEC_MJPEG_SLICES &&
+                    (flags & HBRDP_FLAG_PARTIAL)) ? 1 : 0;
+  int is_full_mjpeg = (codec == HBRDP_CODEC_MJPEG_SLICES && !is_partial) ? 1 : 0;
 
   pthread_mutex_lock(&srv->clients_mu);
   for (int i = 0; i < MAX_WS_CLIENTS; i++) {
     struct ws_client *c = &srv->clients[i];
     if (!c->active || c->codec != codec)
       continue;
+    if (is_partial && (!(c->caps & HBRDP_CAP_DIRTY_RECTS) || c->need_full_mjpeg))
+      continue;
 
     pthread_mutex_lock(&c->mu);
     if (c->pending_video) {
       if (c->pending_video->is_keyframe)
         dropped_key = 1;
+      if (c->pending_video->is_partial)
+        c->need_full_mjpeg = 1;
       pkt_unref(c->pending_video);
     }
     c->pending_video = pkt_ref(pkt);
+    if (is_full_mjpeg)
+      c->need_full_mjpeg = 0;
     pthread_mutex_unlock(&c->mu);
     wake_client(c);
     delivered++;

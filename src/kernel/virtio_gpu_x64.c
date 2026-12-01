@@ -1260,25 +1260,23 @@ void virtio_gpu_flush_rects(const struct virtio_gpu_xrect* rects, int count) {
   spinlock_release_irqrestore(&gpu_lock, flags);
 
   if (hbrdp_cap) {
-    int32_t min_x = GPU_SCREEN_W, min_y = GPU_SCREEN_H;
-    int32_t max_x = 0, max_y = 0;
-    for (int i = 0; i < count; i++) {
+    struct hbrdp_rect hrects[32];
+    uint32_t hcnt = 0;
+    for (int i = 0; i < count && hcnt < 32u; i++) {
       int32_t x, y, w, h;
       if (!virtio_gpu_x64_clamp_rect(rects[i].x, rects[i].y, rects[i].w, rects[i].h,
                                      &x, &y, &w, &h))
         continue;
-      if (x < min_x) min_x = x;
-      if (y < min_y) min_y = y;
-      if (x + w > max_x) max_x = x + w;
-      if (y + h > max_y) max_y = y + h;
+      hrects[hcnt].x = (uint16_t)x;
+      hrects[hcnt].y = (uint16_t)y;
+      hrects[hcnt].w = (uint16_t)w;
+      hrects[hcnt].h = (uint16_t)h;
+      hcnt++;
     }
-    if (max_x > min_x && max_y > min_y) {
+    if (hcnt > 0) {
       uint32_t cw = GPU_SCREEN_W, ch = GPU_SCREEN_H;
       virtio_gpu_x64_active_content_size(&cw, &ch);
-      hbrdp_capture_fb_rects(framebuffer, cw, ch,
-                             (uint32_t)min_x, (uint32_t)min_y,
-                             (uint32_t)(max_x - min_x),
-                             (uint32_t)(max_y - min_y));
+      hbrdp_capture_fb_rects_batch(framebuffer, cw, ch, hrects, hcnt);
     }
   }
 
