@@ -88,10 +88,12 @@ static uint8_t pattern_byte(uint32_t offset) {
   return (uint8_t)((pg * 131u + in_pg * 17u + (pg >> 8)) & 0xFFu);
 }
 
+#define E2R_DIR "/_e2r_tmp"
+
 static void test_symlinks_and_hardlinks(void) {
-  const char *tgt = "/_e2r_tgt.txt";
-  const char *sym = "/_e2r_sym";
-  const char *hrd = "/_e2r_hard";
+  const char *tgt = E2R_DIR "/_e2r_tgt.txt";
+  const char *sym = E2R_DIR "/_e2r_sym";
+  const char *hrd = E2R_DIR "/_e2r_hard";
   const char *payload = "ext2-root-link-payload";
   int plen = slen(payload);
 
@@ -152,7 +154,7 @@ static void test_symlinks_and_hardlinks(void) {
 }
 
 static void test_chmod_stat(void) {
-  const char *p = "/_e2r_perm.txt";
+  const char *p = E2R_DIR "/_e2r_perm.txt";
   unlink(p);
   int ok = (create_file(p, "perm", 4, 0644) == 0);
   struct stat st;
@@ -165,13 +167,15 @@ static void test_chmod_stat(void) {
 }
 
 static void test_long_filename(void) {
-  /* 140-char filename (> 100 chars) in `/` */
-  static char lpath[160];
+  /* 140-char filename (> 100 chars) in ext2 root subdir E2R_DIR */
+  static char lpath[176];
   int idx = 0;
-  lpath[idx++] = '/';
+  const char *dir = E2R_DIR "/";
+  for (int i = 0; dir[i]; i++) lpath[idx++] = dir[i];
   const char *pfx = "_e2r_longname_";
   for (int i = 0; pfx[i]; i++) lpath[idx++] = pfx[i];
-  while (idx < 141) {
+  int name_start = idx - (int)sizeof("_e2r_longname_") + 1;
+  while (idx - name_start < 140) {
     lpath[idx] = (char)('a' + (idx % 26));
     idx++;
   }
@@ -194,7 +198,7 @@ static void test_long_filename(void) {
 }
 
 static void test_sparse_file(void) {
-  const char *p = "/_e2r_sparse.bin";
+  const char *p = E2R_DIR "/_e2r_sparse.bin";
   unlink(p);
 
   int fd = open(p, O_RDWR | O_CREAT | O_TRUNC, 0644);
@@ -231,7 +235,7 @@ static void test_sparse_file(void) {
 }
 
 static void test_unlinked_while_open(void) {
-  const char *p = "/_e2r_uwo.bin";
+  const char *p = E2R_DIR "/_e2r_uwo.bin";
   unlink(p);
 
   int fd = open(p, O_RDWR | O_CREAT | O_TRUNC, 0644);
@@ -259,7 +263,7 @@ static void test_unlinked_while_open(void) {
 }
 
 static void test_large_11mib_rw(void) {
-  const char *p = "/_e2r_11mib.bin";
+  const char *p = E2R_DIR "/_e2r_11mib.bin";
   const uint32_t total = 11u * 1024u * 1024u;
   const uint32_t chunk = sizeof(big_buf);
   unlink(p);
@@ -304,10 +308,12 @@ __attribute__((section(".text._start")))
 void _start(void) {
   print_console("\n[EXT2ROOT] primary ext2 / + ESP /boot verification\n");
 
-  /* Detect whether / is ext2 by probing symlink() support.  On FAT16 root
-   * symlink returns -1 (errno = EPERM), so skip cleanly without failing. */
-  const char *probe_tgt = "/_e2r_probe_t";
-  const char *probe_sym = "/_e2r_probe_s";
+  /* Detect whether / is ext2 by probing symlink() support inside E2R_DIR so
+   * concurrent directory scans on / (e.g., LFN_T.BIN) never see shifting
+   * dirent offsets.  On FAT16 root mkdir/symlink fails with EPERM. */
+  (void)mkdir(E2R_DIR, 0755);
+  const char *probe_tgt = E2R_DIR "/_e2r_probe_t";
+  const char *probe_sym = E2R_DIR "/_e2r_probe_s";
   unlink(probe_sym);
   unlink(probe_tgt);
   if (create_file(probe_tgt, "x", 1, 0644) == 0) {

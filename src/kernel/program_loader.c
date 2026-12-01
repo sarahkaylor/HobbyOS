@@ -1767,6 +1767,9 @@ int process_exec_current(struct trap_frame *tf, const char *path,
     for (vi = 0; new_name && new_name[vi] && vi < 31; vi++)
       cur->name[vi] = new_name[vi];
     cur->name[vi] = '\0';
+    /* The executable path /proc/self/exe answers: `abs` is already resolved
+       against the caller's cwd.  Set on the caller and the group anchor so a
+       thread that exec'd does not leave the leader with the old path. */
     set_exe_path(cur, abs);
     if (grp != cur) set_exe_path(grp, abs);
     for (vi = 0; args && args[vi] && vi < HO_FLAT_ARGS_LEN - 1; vi++)
@@ -1776,23 +1779,49 @@ int process_exec_current(struct trap_frame *tf, const char *path,
     vm_arch_switch(nas);
     grp->heap_brk = USER_HEAP_BASE_V2;
     grp->anon_map_count = 0;
+    /* Exec resets the TLS register state: the incoming image has NOT
+       installed a TLS block, and a fork-inherited foreign TP (the parent
+       shell's image) must not leak into it -- otherwise the new program's
+       lazy __errno_location() sees TP != 0, skips its install, and its
+       first errno store lands at [old image's TLS + offset], a hole in
+       the new image (observed: mkdir killed writing errno=EEXIST at
+       0x100002C3D0 after fork+exec from the shell). */
     grp->tls_base = 0;
 #ifdef __x86_64__
+    /* cp P1: and the user GS base (Linux exec starts the image with gsbase
+       0).  The caller is the running thread, so clear the live
+       KERNEL_GS_BASE as well -- the image is entered from this trap. */
     grp->gs_base = 0;
     (void)process_set_user_gs(cur, 0);
 #endif
+    /* P5 (D3.1-D3.3): the same success-path apply as the v1 tail --
+       environment, signal-state reset, FD_CLOEXEC sweep. */
     process_exec_apply(grp, env, envc);
+    /* P5 (D3-order): install the pre-load marshalled argv[] blob. */
     proc_set_argv_array(grp, argvblob, argc);
     tf->elr = exec_entry;
     grp->context[33] = exec_sp;
+    /* M6/L36: the frame's lr slot must name the NEW image's stack, not the
+       pre-exec stack (restore_context resumes from context[30]; a signal at
+       the first resume would otherwise plant around the old SP). */
     grp->context[30] = grp->context[33];
     arch_set_user_sp(grp->context[33]);
 #ifdef __x86_64__
+    /* GB-068 follow-on, exec flavour: the spawn loader pre-materializes the
+       top USER_MAIN_STK_GUARD of the fresh stack because the x64 resume
+       path runs ON the user stack at CPL0 and cannot demand-page it; the
+       exec path did not.  The exec'd image's start-up frame sits below the
+       argv/env strings, so a big enough environment (the IceWM session's:
+       DISPLAY, FONTCONFIG_FILE, PATH, ...) put RSP on the second page:
+       -d int showed  v=0e cpl=0 SP=17fffff000 CR2=17ffffeff8 -> #DF ->
+       triple fault (`ls` in a shell under HBHOST rebooted the VM). */
     if (vm_touch(grp, USER_MAIN_STK_TOP_V2 - USER_MAIN_STK_GUARD,
                  USER_MAIN_STK_GUARD, /*write=*/1) != 0)
       uart_puts("v2 exec: stack prefault failed\n");
 #endif
     tf->regs[0] = 0;
+    /* L9 (prefetch): same background-load hand-off as the spawn loaders
+       (self-gating; non-fatal when the spawn fails). */
     vm_image_prefetch_autostart(grp->as);
     return 0;
   }

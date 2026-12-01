@@ -2960,7 +2960,7 @@ ifeq ($(ROOT_FS),fat16)
 	$(MMD) -i disk.img ::/boot
 else
 	rm -rf $(ESP_STAGE) $(ROOT_STAGE)
-	mkdir -p $(ESP_STAGE)/EFI/BOOT $(ESP_STAGE)/boot $(ROOT_STAGE)/boot
+	mkdir -p $(ESP_STAGE)/EFI/BOOT $(ESP_STAGE)/boot $(ROOT_STAGE)/boot $(ROOT_STAGE)/_e2r_tmp
 endif
 	$(call STG_MKDIR,/home)
 	# CA roots for the browser's TLS stack (libcurl/mbedTLS): the driver pins
