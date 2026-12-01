@@ -288,3 +288,22 @@ html, body {
 .hud-btn-danger:hover {
   background: rgba(239, 68, 68, 0.25);
 }
+
+/* ---- Audio Controls ---- */
+.hud-audio-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.hud-slider {
+  flex: 1;
+  height: 4px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.hud-btn-warn {
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fde68a;
+}

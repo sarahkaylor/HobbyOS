@@ -1,5 +1,6 @@
 /* src/user/hbrdp/main.c — HobbyOS Remote Desktop streaming & auth daemon (hbrdpd). */
 #define _GNU_SOURCE
+#include "audio.h"
 #include "auth.h"
 #include "capture.h"
 #include "enc.h"
@@ -43,6 +44,10 @@ static void usage(const char *argv0) {
           "  --mock-width <w>       Mock capture width (default 1280)\n"
           "  --mock-height <h>      Mock capture height (default 720)\n"
           "  --log-input            Log received input events (mock mode)\n"
+          "  --no-audio             Disable audio streaming\n"
+          "  --audio-bitrate <kbps> Opus audio bitrate kbps (default 128)\n"
+          "  --mock-audio           Synthesize test sine wave audio (default 440 Hz)\n"
+          "  --mock-audio-hz <hz>   Synthesize test sine wave audio at <hz> Hz\n"
           "  --bench-frames <n>     Run N-frame encode benchmark and exit\n"
           "  --pidfile <path>       Write daemon PID to file\n",
           argv0, HBRDP_DEFAULT_HTTP_PORT, HBRDP_DEFAULT_HTTPS_PORT,
@@ -98,24 +103,39 @@ int main(int argc, char **argv) {
   uint32_t mock_w = 1280;
   uint32_t mock_h = 720;
   int log_input = 0;
+  int no_audio = 0;
+  uint32_t audio_bitrate = HBRDP_AUDIO_DEFAULT_KBPS;
+  int mock_audio = 0;
+  uint32_t mock_audio_hz = 440;
   uint32_t bench_frames = 0;
   const char *pidfile = NULL;
 
+  enum {
+    OPT_NO_AUDIO = 1000,
+    OPT_AUDIO_BITRATE,
+    OPT_MOCK_AUDIO,
+    OPT_MOCK_AUDIO_HZ,
+  };
+
   static const struct option long_opts[] = {
-    {"http-port",    required_argument, NULL, 'p'},
-    {"https-port",   required_argument, NULL, 's'},
-    {"auth-db",      required_argument, NULL, 'a'},
-    {"www-dir",      required_argument, NULL, 'w'},
-    {"fps",          required_argument, NULL, 'f'},
-    {"bitrate",      required_argument, NULL, 'b'},
-    {"jpeg-quality", required_argument, NULL, 'q'},
-    {"mock-capture", no_argument,       NULL, 'm'},
-    {"mock-width",   required_argument, NULL, 'W'},
-    {"mock-height",  required_argument, NULL, 'H'},
-    {"log-input",    no_argument,       NULL, 'l'},
-    {"bench-frames", required_argument, NULL, 'B'},
-    {"pidfile",      required_argument, NULL, 'P'},
-    {"help",         no_argument,       NULL, 'h'},
+    {"http-port",     required_argument, NULL, 'p'},
+    {"https-port",    required_argument, NULL, 's'},
+    {"auth-db",       required_argument, NULL, 'a'},
+    {"www-dir",       required_argument, NULL, 'w'},
+    {"fps",           required_argument, NULL, 'f'},
+    {"bitrate",       required_argument, NULL, 'b'},
+    {"jpeg-quality",  required_argument, NULL, 'q'},
+    {"mock-capture",  no_argument,       NULL, 'm'},
+    {"mock-width",    required_argument, NULL, 'W'},
+    {"mock-height",   required_argument, NULL, 'H'},
+    {"log-input",     no_argument,       NULL, 'l'},
+    {"no-audio",      no_argument,       NULL, OPT_NO_AUDIO},
+    {"audio-bitrate", required_argument, NULL, OPT_AUDIO_BITRATE},
+    {"mock-audio",    no_argument,       NULL, OPT_MOCK_AUDIO},
+    {"mock-audio-hz", required_argument, NULL, OPT_MOCK_AUDIO_HZ},
+    {"bench-frames",  required_argument, NULL, 'B'},
+    {"pidfile",       required_argument, NULL, 'P'},
+    {"help",          no_argument,       NULL, 'h'},
     {NULL, 0, NULL, 0}
   };
 
@@ -134,6 +154,14 @@ int main(int argc, char **argv) {
     case 'W': mock_w = (uint32_t)atoi(optarg); break;
     case 'H': mock_h = (uint32_t)atoi(optarg); break;
     case 'l': log_input = 1; break;
+    case OPT_NO_AUDIO: no_audio = 1; break;
+    case OPT_AUDIO_BITRATE: audio_bitrate = (uint32_t)atoi(optarg); break;
+    case OPT_MOCK_AUDIO: mock_audio = 1; break;
+    case OPT_MOCK_AUDIO_HZ:
+      mock_audio = 1;
+      mock_audio_hz = (uint32_t)atoi(optarg);
+      if (mock_audio_hz < 50u) mock_audio_hz = 440u;
+      break;
     case 'B': bench_frames = (uint32_t)atoi(optarg); break;
     case 'P': pidfile = optarg; break;
     default:
@@ -191,6 +219,7 @@ int main(int argc, char **argv) {
     return brc;
   }
 
+  int audio_on = !no_audio && (!mock_capture || mock_audio);
   struct hbrdp_srv_cfg srv_cfg = {
     .http_port = http_port,
     .https_port = https_port,
@@ -199,6 +228,8 @@ int main(int argc, char **argv) {
     .bitrate_mbps = bitrate,
     .jpeg_quality = jpeg_quality,
     .cap = cap,
+    .audio_enabled = audio_on,
+    .opus_available = hbrdp_audio_has_opus(),
   };
   struct hbrdp_srv *srv = hbrdp_srv_start(&srv_cfg);
   if (!srv) {
@@ -209,6 +240,15 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  struct hbrdp_audio_cfg audio_cfg = {
+    .enabled = audio_on,
+    .mock_mode = mock_audio,
+    .mock_tone_hz = mock_audio_hz,
+    .bitrate_kbps = audio_bitrate,
+    .srv = srv,
+  };
+  struct hbrdp_audio_ctx *audio = hbrdp_audio_start(&audio_cfg);
+
   if (pidfile) {
     FILE *pf = fopen(pidfile, "w");
     if (pf) {
@@ -217,9 +257,10 @@ int main(int argc, char **argv) {
     }
   }
 
-  printf("[hbrdpd] listening http=:%u https=:%u (%ux%u @ %ufps, %uMbps, %s, auth=%s, www=%s)\n",
+  printf("[hbrdpd] listening http=:%u https=:%u (%ux%u @ %ufps, %uMbps, %s, audio=%s, auth=%s, www=%s)\n",
          http_port, https_port, w, h, fps, bitrate,
          mock_capture ? "mock-capture" : "/dev/hbrdp",
+         !audio_on ? "off" : (hbrdp_audio_has_opus() ? "opus+pcm" : "pcm"),
          auth_db, www_dir);
   fflush(stdout);
 
@@ -347,6 +388,7 @@ int main(int argc, char **argv) {
   }
 
   if (capturing) hbrdp_cap_stop(cap);
+  hbrdp_audio_stop(audio);
   hbrdp_srv_stop(srv);
   hbrdp_enc_destroy(enc);
   hbrdp_cap_close(cap);

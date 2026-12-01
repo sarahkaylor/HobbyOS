@@ -85,6 +85,11 @@
           <div class="metric"><span class="label">RTT</span><span id="hud-rtt" class="val mono">- ms</span></div>
           <div class="metric"><span class="label">Bitrate</span><span id="hud-bitrate" class="val mono">0.0 Mbps</span></div>
           <div class="metric"><span class="label">Res</span><span id="hud-res" class="val mono">-</span></div>
+          <div class="metric"><span class="label">Audio</span><span id="hud-audio" class="val mono">Idle</span></div>
+        </div>
+        <div class="hud-audio-bar">
+          <button id="btn-audio-mute" type="button" class="hud-btn">Audio: On</button>
+          <input id="audio-volume" type="range" class="hud-slider" min="0" max="100" value="100" title="Audio Volume">
         </div>
         <div class="hud-actions">
           <button id="btn-pointer-lock" type="button" class="hud-btn">Pointer Lock</button>
@@ -99,6 +104,7 @@
   </div>
 
   <script src="decoder.js"></script>
+  <script src="audio.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

@@ -801,6 +801,7 @@ int hbrdp_file_open(struct file *f, void **priv_out) {
   spinlock_release_irqrestore(&g_hbrdp.lock, fl);
   if (!chosen)
     return -EMFILE;
+  hbrdp_audio_client_init((int)(chosen - g_hbrdp.clients));
   if (priv_out)
     *priv_out = chosen;
   return 0;
@@ -810,6 +811,7 @@ void hbrdp_file_release(void *priv) {
   struct hbrdp_client *c = (struct hbrdp_client *)priv;
   if (!c) return;
   hbrdp_ensure_init();
+  hbrdp_audio_client_release((int)(c - g_hbrdp.clients));
 
   struct vm_object *to_free[HBRDP_MAX_RETIRED_OBJS];
   int free_cnt = 0;
@@ -853,6 +855,8 @@ void hbrdp_poll_probe(void *priv, int *r, int *w, int *e) {
   uint64_t seq = __atomic_load_n(&g_hbrdp.latest_seq, __ATOMIC_ACQUIRE);
   int slot = __atomic_load_n(&g_hbrdp.latest_slot, __ATOMIC_ACQUIRE);
   if (slot >= 0 && seq != 0 && seq != c->last_acked_seq)
+    *r = 1;
+  if (!*r && hbrdp_audio_client_readable((int)(c - g_hbrdp.clients)))
     *r = 1;
 }
 
@@ -1055,6 +1059,12 @@ int hbrdp_ioctl(struct process *p, int fd, unsigned long req, uint64_t arg) {
       return -EFAULT;
     return hbrdp_inject_batch(&batch);
   }
+  /* --- Audio Streaming (Contract A, ioctls 24..27) --- */
+  case HBRDP_IOC_AUDIO_GET_INFO:
+  case HBRDP_IOC_AUDIO_START:
+  case HBRDP_IOC_AUDIO_STOP:
+  case HBRDP_IOC_AUDIO_READ:
+    return hbrdp_audio_ioctl(p, (int)(c - g_hbrdp.clients), (uint32_t)req, arg);
   default:
     return -ENOTTY;
   }
@@ -1062,6 +1072,7 @@ int hbrdp_ioctl(struct process *p, int fd, unsigned long req, uint64_t arg) {
 
 #ifdef HBRDP_HOST_TEST
 void hbrdp_host_reset(void) {
+  hbrdp_audio_host_reset();
   uint64_t fl = spinlock_acquire_irqsave(&g_hbrdp.lock);
   struct vm_object *old = g_hbrdp.ring_obj;
   g_hbrdp.ring_obj = NULL;

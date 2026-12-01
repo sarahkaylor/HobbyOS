@@ -15,6 +15,9 @@ struct hbrdp_srv_cfg {
   uint32_t             bitrate_mbps;
   uint32_t             jpeg_quality;
   struct hbrdp_cap_ctx *cap;
+  /* Audio streaming (Contract B) */
+  int                  audio_enabled;
+  int                  opus_available;
 };
 
 struct hbrdp_stats_snapshot {
@@ -53,5 +56,16 @@ void hbrdp_srv_update_stats(struct hbrdp_srv *srv,
 /* Blocks until at least 1 WS client is connected or stop is requested.
  * Returns 1 if clients > 0, 0 if stopping. */
 int  hbrdp_srv_wait_for_clients(struct hbrdp_srv *srv, int timeout_ms);
+
+/* Audio streaming broadcast & client tracking (Contract B). */
+int  hbrdp_srv_active_audio(struct hbrdp_srv *srv, int *want_opus, int *want_pcm);
+int  hbrdp_srv_wait_for_audio(struct hbrdp_srv *srv, int timeout_ms);
+void hbrdp_srv_broadcast_audio(struct hbrdp_srv *srv, uint8_t audio_codec,
+                               uint8_t flags, uint32_t seq,
+                               uint32_t sample_rate, uint16_t frame_samples,
+                               uint8_t channels, uint64_t capture_ts_us,
+                               const uint8_t *payload, uint32_t payload_len);
+void hbrdp_srv_update_audio_stats(struct hbrdp_srv *srv, float audio_kbps,
+                                  uint8_t audio_codec);
 
 #endif /* HBRDP_HTTP_WS_H */

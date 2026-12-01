@@ -2943,7 +2943,7 @@ int file_stat_path(struct process *p, const char *path, struct k_stat *st,
   /* C4-audio: the ALSA nodes stat() as char 116:minor while the device is up. */
   {
     int sm = linux_snd_path_minor(path);
-    if (sm >= 0 && virtio_snd_present()) {
+    if (sm >= 0 && linux_snd_present()) {
       k_stat_fill(st, K_DEV_DEVFS, 16 + (uint32_t)sm, K_S_IFCHR | 0660, 0);
       st->st_rdev = (116u << 8) | (uint32_t)sm;
       return 0;

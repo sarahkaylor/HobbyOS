@@ -43,14 +43,20 @@ LIBS=(
   "$DEPS_PREFIX/lib/libmbedtls.a"
   "$DEPS_PREFIX/lib/libmbedx509.a"
   "$DEPS_PREFIX/lib/libmbedcrypto.a"
-  -lpthread -lm -ldl
 )
+
+if [ -f "$DEPS_PREFIX/lib/libopus.a" ]; then
+  CFLAGS+=(-DHBRDP_HAVE_OPUS=1)
+  LIBS+=("$DEPS_PREFIX/lib/libopus.a")
+fi
+LIBS+=(-lpthread -lm -ldl)
 
 SRCS=(
   "$HERE/auth.c"
   "$HERE/tls.c"
   "$HERE/enc.c"
   "$HERE/capture.c"
+  "$HERE/audio.c"
   "$HERE/http_ws.c"
 )
 
@@ -58,7 +64,7 @@ SRCS=(
   "${SRCS[@]}" "$HERE/main.c" "${LIBS[@]}" -o "$OUT_DIR/hbrdpd"
 
 "$CC" "${CFLAGS[@]}" "${LDFLAGS[@]}" \
-  "$HERE/auth.c" "$HERE/enc.c" "$HERE/capture.c" "$HERE/hbrdp_test.c" \
+  "$HERE/auth.c" "$HERE/enc.c" "$HERE/capture.c" "$HERE/audio.c" "$HERE/http_ws.c" "$HERE/tls.c" "$HERE/hbrdp_test.c" \
   "${LIBS[@]}" -o "$OUT_DIR/hbrdp_test"
 
 llvm-strip --strip-debug "$OUT_DIR/hbrdpd" 2>/dev/null || true

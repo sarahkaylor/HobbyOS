@@ -128,19 +128,22 @@ class WsReader:
         return opcode, payload
 
 
-def start_daemon(bin_path, http_port, https_port, auth_db, www_dir):
+def start_daemon(bin_path, http_port, https_port, auth_db, www_dir, extra_args=None):
+    cmd = [
+        bin_path,
+        "--mock-capture",
+        "--http-port", str(http_port),
+        "--https-port", str(https_port),
+        "--auth-db", auth_db,
+        "--www-dir", www_dir,
+        "--fps", "90",
+        "--bitrate", "20",
+        "--log-input",
+    ]
+    if extra_args:
+        cmd.extend(extra_args)
     proc = subprocess.Popen(
-        [
-            bin_path,
-            "--mock-capture",
-            "--http-port", str(http_port),
-            "--https-port", str(https_port),
-            "--auth-db", auth_db,
-            "--www-dir", www_dir,
-            "--fps", "90",
-            "--bitrate", "20",
-            "--log-input",
-        ],
+        cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -257,6 +260,7 @@ def main():
         got_hello_ack = False
         h264_frames = 0
         got_keyframe = False
+        legacy_audio_pkts = 0
         t_start = time.time()
         while time.time() - t_start < 1.2:
             op, payload = reader.recv_frame()
@@ -270,6 +274,8 @@ def main():
                 (echo_ts,) = struct.unpack("<Q", body[:8])
                 if echo_ts == ping_ts:
                     got_pong = True
+            elif ftype == 5:
+                legacy_audio_pkts += 1
             elif ftype == 1 and codec == 1:
                 h264_frames += 1
                 assert w == 1280 and h == 720
@@ -280,6 +286,7 @@ def main():
         assert got_hello_ack, "missing HELLO_ACK"
         assert got_pong, "missing PONG"
         assert got_keyframe, "missing H264 keyframe"
+        assert legacy_audio_pkts == 0, f"legacy client received unexpected audio: {legacy_audio_pkts}"
         assert fps_measured >= 70.0, f"WSS H264 FPS too low: {fps_measured:.1f}"
 
         # Switch to MJPEG_SLICES (pref_codec=2)
@@ -308,7 +315,84 @@ def main():
         st, _, data = http_req(https_port, "GET", "/api/stats", cookie=cookie, use_tls=True)
         stats = json.loads(data)
         assert stats["input_events"] >= 7, f"expected input_events >= 7, got {stats}"
-        print(f"E2E MOCK PASS: h264_fps={fps_measured:.1f}, mjpeg_frames={mjpeg_frames}, input_events={stats['input_events']}")
+
+        # 6. End-to-end Audio streaming (--mock-audio-hz 1000): Opus/PCM + frequency + mute
+        proc.terminate()
+        proc.wait(timeout=5)
+        proc = start_daemon(bin_path, http_port, https_port, auth_db, www_dir,
+                            extra_args=["--mock-audio-hz", "1000"])
+        st, hdrs, _ = http_req(https_port, "POST", "/api/auth/login",
+                               body=json.dumps({"username": "sarah", "password": "secret-pw"}),
+                               use_tls=True)
+        assert st == 200
+        cookie = extract_cookie(hdrs)
+
+        code, sock, rest = ws_connect(https_port, cookie=cookie, use_tls=True)
+        assert code == 101
+        reader = WsReader(sock, rest)
+
+        # Advertise WebCodecs + Audio Opus (bit2) + Audio PCM (bit3) -> caps = 0x0D
+        ws_send_binary(sock, struct.pack("<BBHBB", 0x10, 1, 60, 20, 0x0D))
+        server_caps = 0
+        audio_pkts = 0
+        audio_codec_seen = 0
+        t_aud = time.time()
+        while time.time() - t_aud < 0.6:
+            op, payload = reader.recv_frame()
+            if op != 2 or len(payload) < 24:
+                continue
+            ftype, codec, flags, _, seq, w, h, ts, plen = struct.unpack("<BBBB IHH Q I", payload[:24])
+            body = payload[24:24 + plen]
+            if ftype == 2 and len(body) >= 8:
+                _, _, _, server_caps = struct.unpack("<BBHI", body[:8])
+            elif ftype == 5 and len(body) > 8:
+                sr, fsamp, ch, bps = struct.unpack("<IHBB", body[:8])
+                assert sr == 48000 and fsamp == 480 and ch == 2 and bps == 16
+                audio_codec_seen = codec
+                audio_pkts += 1
+        assert (server_caps & (1 << 3)) != 0, f"missing SCAP_AUDIO_PCM in {server_caps:#x}"
+        assert audio_pkts >= 30, f"expected >= 30 audio packets, got {audio_pkts}"
+
+        # Switch to raw PCM via AUDIO_CTL (0x17: flags=1, pref_codec=2) and verify 1000 Hz sine
+        ws_send_binary(sock, struct.pack("<BBBB", 0x17, 1, 2, 0))
+        pcm_left = []
+        t_pcm = time.time()
+        while time.time() - t_pcm < 0.8 and len(pcm_left) < 480 * 20:
+            op, payload = reader.recv_frame()
+            if op != 2 or len(payload) < 24:
+                continue
+            ftype, codec, flags, _, seq, w, h, ts, plen = struct.unpack("<BBBB IHH Q I", payload[:24])
+            if ftype == 5 and codec == 2 and plen == 8 + 1920:
+                samples = struct.unpack("<960h", payload[32:32 + 1920])
+                pcm_left.extend(samples[0::2])
+        assert len(pcm_left) >= 480 * 15, f"expected PCM samples, got {len(pcm_left)}"
+        rms = (sum(s * s for s in pcm_left) / len(pcm_left)) ** 0.5 / 32768.0
+        zc = sum(1 for i in range(1, len(pcm_left)) if pcm_left[i - 1] <= 0 and pcm_left[i] > 0)
+        meas_hz = zc / (len(pcm_left) / 48000.0)
+        assert rms > 0.25, f"PCM RMS too low: {rms:.4f}"
+        assert abs(meas_hz - 1000.0) < 25.0, f"expected ~1000 Hz, got {meas_hz:.1f} Hz"
+
+        # Mute via AUDIO_CTL (0x17: flags=0) and verify audio stops
+        ws_send_binary(sock, struct.pack("<BBBB", 0x17, 0, 0, 0))
+        t_drain = time.time()
+        while time.time() - t_drain < 0.2:
+            reader.recv_frame()
+        muted_audio = 0
+        t_mute = time.time()
+        while time.time() - t_mute < 0.35:
+            op, payload = reader.recv_frame()
+            if op == 2 and len(payload) >= 24 and payload[0] == 5:
+                muted_audio += 1
+        assert muted_audio == 0, f"received {muted_audio} audio packets while muted"
+        sock.close()
+
+        st, _, data = http_req(https_port, "GET", "/api/stats", cookie=cookie, use_tls=True)
+        astats = json.loads(data)
+        assert astats.get("audio_packets", 0) >= 30, f"missing audio_packets in /api/stats: {astats}"
+
+        print(f"E2E MOCK PASS: h264_fps={fps_measured:.1f}, mjpeg_frames={mjpeg_frames}, "
+              f"input_events={stats['input_events']}, audio_codec={audio_codec_seen}, "
+              f"audio_pkts={audio_pkts}, pcm_hz={meas_hz:.1f}")
     finally:
         if proc:
             proc.terminate()
