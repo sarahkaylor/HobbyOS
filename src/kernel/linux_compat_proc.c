@@ -1356,13 +1356,12 @@ static int l_proc_getpriority(struct process *p, struct trap_frame *tf) {
   if (which == L_PRIO_USER) {
     /* Every compat process is uid 0; any other uid owns nothing here. */
     if (who != 0) return l_ret(tf, -ESRCH);
-    return l_ret(tf, L_PRIO_BASE);
+    return l_ret(tf, L_PRIO_BASE - (int)p->nice);
   }
-  /* PRIO_PGRP's `who` is a PGID, and a pgid is the anchor's pid here, so the
-     same resolver answers both.  The value is identical for every target. */
-  (void)l_pcb_of(p, who, &err);
-  if (err != 0) return l_ret(tf, err);
-  return l_ret(tf, L_PRIO_BASE);
+  struct process *t = l_pcb_of(p, who, &err);
+  if (err != 0 || !t) return l_ret(tf, err ? err : -ESRCH);
+  if (which == L_PRIO_PGRP) t = process_group(t);
+  return l_ret(tf, L_PRIO_BASE - (int)t->nice);
 }
 
 static int l_proc_setpriority(struct process *p, struct trap_frame *tf) {
@@ -1374,13 +1373,15 @@ static int l_proc_setpriority(struct process *p, struct trap_frame *tf) {
   if (which < L_PRIO_PROCESS || which > L_PRIO_USER) return l_ret(tf, -EINVAL);
   if (prio < L_NICE_MIN) prio = L_NICE_MIN;
   if (prio > L_NICE_MAX) prio = L_NICE_MAX;
+  struct process *t = p;
   if (which == L_PRIO_USER) {
     if (who != 0) return l_ret(tf, -ESRCH);
   } else {
-    (void)l_pcb_of(p, who, &err);
-    if (err != 0) return l_ret(tf, err);
+    t = l_pcb_of(p, who, &err);
+    if (err != 0 || !t) return l_ret(tf, err ? err : -ESRCH);
+    if (which == L_PRIO_PGRP) t = process_group(t);
   }
-  if (prio < 0) return l_ret(tf, -EPERM);
+  sched_set_nice(t, (int8_t)prio);
   return l_ret(tf, 0);
 }
 
@@ -1457,24 +1458,25 @@ static int l_proc_sched_getaffinity(struct process *p, struct trap_frame *tf) {
 
   if (len < L_CPUMASK_KERNEL_BYTES) return l_ret(tf, -EINVAL);
   if (!umask) return l_ret(tf, -EFAULT);
-  (void)l_pcb_of(p, pid, &err);
-  if (err != 0) return l_ret(tf, err);
+  struct process *t = l_pcb_of(p, pid, &err);
+  if (err != 0 || !t) return l_ret(tf, err ? err : -ESRCH);
 
   uint8_t buf[L_CPUMASK_BYTES];
   l_zero(buf, sizeof buf);
-  /* smp_init_count() is the boot-time truth ("cores that ran
-     trap_init_core_with_id", ids 0..n-1).  process_get_num_cpus() counts
-     cores that have entered the IDLE loop, which lags AP bring-up and made a
-     probe started early report a ONE-CPU machine; it is only the fallback. */
 #if defined(__x86_64__)
   int ncpu = (int)smp_init_count();
 #else
-  int ncpu = 0; /* smp_init_count() is x64-only; the fallback below counts IDLE cores */
+  int ncpu = 0;
 #endif
   if (ncpu <= 0) ncpu = process_get_num_cpus();
   if (ncpu < 1) ncpu = 1;
   if (ncpu > L_CPUMASK_MAX_CPUS) ncpu = L_CPUMASK_MAX_CPUS;
-  for (int i = 0; i < ncpu; i++) buf[i / 8] |= (uint8_t)(1u << (i % 8));
+  uint64_t boot_mask = (ncpu >= 64) ? ~0ULL : ((1ULL << ncpu) - 1ULL);
+  uint64_t online = sched_online_mask() | boot_mask;
+  uint64_t effective = t->cpu_affinity & online;
+  if (effective == 0) effective = online;
+  for (int i = 0; i < L_CPUMASK_KERNEL_BYTES; i++)
+    buf[i] = (uint8_t)((effective >> (i * 8)) & 0xffu);
 
   uint64_t n = len > sizeof buf ? (uint64_t)sizeof buf : len;
   if (l_copy_to_user(p, umask, buf, n) != 0) return l_ret(tf, -EFAULT);
@@ -1495,11 +1497,22 @@ static int l_proc_sched_setaffinity(struct process *p, struct trap_frame *tf) {
   uint64_t mask = 0;
   if (l_copy_from_user(p, &mask, umask, sizeof mask) != 0)
     return l_ret(tf, -EFAULT);
-  if (mask == 0) return l_ret(tf, -EINVAL); /* an empty mask is not a CPU set */
 
   struct process *t = l_pcb_of(p, pid, &err);
-  if (err != 0) return l_ret(tf, err);
-  if (t != p) return l_ret(tf, -EPERM);
+  if (err != 0 || !t) return l_ret(tf, err ? err : -ESRCH);
+
+  int rc = sched_set_affinity(t, mask);
+  if (rc != 0) return l_ret(tf, rc);
+
+  extern volatile int scheduler_started;
+  if (t == p && scheduler_started) {
+    uint32_t cur_cpu = get_cpuid();
+    if (cur_cpu < 64 && !(t->cpu_affinity & (1ULL << cur_cpu))) {
+      tf->regs[0] = 0;
+      schedule(tf, 1);
+      return 1;
+    }
+  }
   return l_ret(tf, 0);
 }
 

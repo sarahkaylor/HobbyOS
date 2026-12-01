@@ -1299,6 +1299,263 @@ static void test_fault_kill_status_nonzero(void) {
  * The invariant that makes this safe: pid is a dense slot index — every
  * proc_table slot has a pcb whose pid equals the slot number, and no
  * lookup succeeds outside [0, MAX_PROCESSES). */
+static void test_sched_rq_layout_and_ranks(void) {
+  tests_run++;
+  uart_puts("  Running test_sched_rq_layout_and_ranks...\n");
+
+  EXPECT_EQ((int)sizeof(struct sched_rq), 64);
+  EXPECT_EQ((int)(((uintptr_t)&rq[0]) & 63), 0);
+  if (MAX_CPUS > 1)
+    EXPECT_EQ((int)(((uintptr_t)&rq[1]) & 63), 0);
+
+  EXPECT_EQ((LOCK_RANK_PROC < LOCK_RANK_RQ), 1);
+  EXPECT_EQ((LOCK_RANK_RQ < LOCK_RANK_FS), 1);
+  EXPECT_EQ(LOCK_RANK_RQ, 15);
+
+  for (int i = 0; i < MAX_CPUS; i++) {
+    EXPECT_EQ(lock_rank(&rq[i].lock), LOCK_RANK_RQ);
+    EXPECT_EQ(lock_class(&rq[i].lock), LOCK_CLASS_IRQ);
+  }
+
+  /* Verify proc_lock -> rq[0].lock nesting produces zero lock-order violations. */
+  int viol_before = lockdbg_violations();
+  uint64_t pf = spinlock_acquire_irqsave(&proc_lock);
+  uint64_t rf = spinlock_acquire_irqsave(&rq[0].lock);
+  spinlock_release_irqrestore(&rq[0].lock, rf);
+  spinlock_release_irqrestore(&proc_lock, pf);
+  EXPECT_EQ(lockdbg_violations(), viol_before);
+}
+
+static void test_sched_enqueue_and_priority_order(void) {
+  tests_run++;
+  uart_puts("  Running test_sched_enqueue_and_priority_order...\n");
+
+  int pid_low = process_create();
+  int pid_mid = process_create();
+  int pid_hi = process_create();
+  EXPECT_EQ((pid_low > 0 && pid_mid > 0 && pid_hi > 0), 1);
+
+  struct process *p_low = process_get_pcb(pid_low);
+  struct process *p_mid = process_get_pcb(pid_mid);
+  struct process *p_hi = process_get_pcb(pid_hi);
+
+  /* Test clamping + nice->prio mapping */
+  sched_set_nice(p_low, 50);
+  EXPECT_EQ((int)p_low->nice, 19);
+  EXPECT_EQ((int)p_low->sched_prio, 7);
+
+  sched_set_nice(p_mid, 0);
+  EXPECT_EQ((int)p_mid->nice, 0);
+  EXPECT_EQ((int)p_mid->sched_prio, 4);
+
+  sched_set_nice(p_hi, -50);
+  EXPECT_EQ((int)p_hi->nice, -20);
+  EXPECT_EQ((int)p_hi->sched_prio, 0);
+
+  EXPECT_EQ(sched_set_affinity(p_low, 1ULL), 0);
+  EXPECT_EQ(sched_set_affinity(p_mid, 1ULL), 0);
+  EXPECT_EQ(sched_set_affinity(p_hi, 1ULL), 0);
+
+  /* Prepare as runnable user slots (avoid [NOAS] filter) */
+  p_low->is_kernel_process = 1;
+  p_mid->is_kernel_process = 1;
+  p_hi->is_kernel_process = 1;
+
+  p_low->state = PROC_STATE_READY;
+  p_mid->state = PROC_STATE_READY;
+  p_hi->state = PROC_STATE_READY;
+
+  /* Enqueue lowest priority first, highest last */
+  sched_enqueue_ready(p_low);
+  sched_enqueue_ready(p_mid);
+  sched_enqueue_ready(p_hi);
+
+  EXPECT_EQ((int)p_low->rq_cpu, 0);
+  EXPECT_EQ((int)p_mid->rq_cpu, 0);
+  EXPECT_EQ((int)p_hi->rq_cpu, 0);
+  EXPECT_EQ((rq[0].nr_running >= 3), 1);
+
+  /* Picks must come out in strict highest-priority order: hi -> mid -> low */
+  EXPECT_EQ(sched_pick_next(0, -1), pid_hi);
+  EXPECT_EQ(sched_pick_next(0, -1), pid_mid);
+  EXPECT_EQ(sched_pick_next(0, -1), pid_low);
+  EXPECT_EQ((int)p_hi->rq_cpu, -1);
+  EXPECT_EQ(p_hi->state, PROC_STATE_RUNNING);
+
+  set_current_process_pid(0, -1);
+  process_free(pid_low);
+  process_free(pid_mid);
+  process_free(pid_hi);
+}
+
+static void test_sched_nice_rebucket_and_aging(void) {
+  tests_run++;
+  uart_puts("  Running test_sched_nice_rebucket_and_aging...\n");
+
+  int pid_a = process_create();
+  int pid_b = process_create();
+  EXPECT_EQ((pid_a > 0 && pid_b > 0), 1);
+
+  struct process *pa = process_get_pcb(pid_a);
+  struct process *pb = process_get_pcb(pid_b);
+  pa->is_kernel_process = 1;
+  pb->is_kernel_process = 1;
+  EXPECT_EQ(sched_set_affinity(pa, 1ULL), 0);
+  EXPECT_EQ(sched_set_affinity(pb, 1ULL), 0);
+
+  /* Queue pa at nice +19 (prio 7), then raise priority while queued */
+  sched_set_nice(pa, 19);
+  pa->state = PROC_STATE_READY;
+  sched_enqueue_ready(pa);
+  EXPECT_EQ((int)pa->rq_cpu, 0);
+  EXPECT_EQ(((rq[0].non_empty_mask & (1u << 7)) != 0), 1);
+
+  sched_set_nice(pa, -15);
+  EXPECT_EQ((int)pa->sched_prio, 1);
+  EXPECT_EQ((int)pa->rq_cpu, 0);
+  EXPECT_EQ(((rq[0].non_empty_mask & (1u << 1)) != 0), 1);
+  EXPECT_EQ(((rq[0].non_empty_mask & (1u << 7)) == 0), 1);
+
+  /* Dequeue pa, reset for aging test: pa=nice +19 (prio 7), pb=nice -20 (prio 0) */
+  sched_dequeue(pa);
+  EXPECT_EQ((int)pa->rq_cpu, -1);
+
+  sched_set_nice(pa, 19);
+  sched_set_nice(pb, -20);
+  pa->state = PROC_STATE_READY;
+  sched_enqueue_ready(pa);
+
+  /* Advance pick_epoch by SCHED_AGING_THRESHOLD - 1 while pa sits in bucket 7;
+   * pb (prio 0) must win each of those picks, then the next pick reaches
+   * SCHED_AGING_THRESHOLD and promotes pa ahead of pb. */
+  for (int i = 0; i < SCHED_AGING_THRESHOLD - 1; i++) {
+    pb->state = PROC_STATE_READY;
+    sched_enqueue_ready(pb);
+    int p = sched_pick_next(0, -1);
+    EXPECT_EQ(p, pid_b);
+  }
+
+  /* Now enqueue pb one more time; aged pa must win to prevent starvation */
+  pb->state = PROC_STATE_READY;
+  sched_enqueue_ready(pb);
+  int winner = sched_pick_next(0, -1);
+  EXPECT_EQ(winner, pid_a);
+
+  /* Drain pb */
+  EXPECT_EQ(sched_pick_next(0, -1), pid_b);
+
+  set_current_process_pid(0, -1);
+  process_free(pid_a);
+  process_free(pid_b);
+}
+
+static void test_sched_affinity_validation_and_steal(void) {
+  tests_run++;
+  uart_puts("  Running test_sched_affinity_validation_and_steal...\n");
+
+  int pid1 = process_create();
+  int pid2 = process_create();
+  int pid3 = process_create();
+  EXPECT_EQ((pid1 > 0 && pid2 > 0 && pid3 > 0), 1);
+
+  struct process *p1 = process_get_pcb(pid1);
+  struct process *p2 = process_get_pcb(pid2);
+  struct process *p3 = process_get_pcb(pid3);
+  p1->is_kernel_process = 1;
+  p2->is_kernel_process = 1;
+  p3->is_kernel_process = 1;
+
+  /* Default affinity is ~0ULL */
+  EXPECT_EQ((p1->cpu_affinity == ~0ULL), 1);
+  EXPECT_EQ((int)p1->nice, 0);
+  EXPECT_EQ((int)p1->sched_prio, 4);
+
+  /* Reject zero mask and off-line CPU masks with -EINVAL */
+  EXPECT_EQ(sched_set_affinity(p1, 0ULL), -EINVAL);
+  uint64_t bad_mask = (MAX_CPUS < 64) ? (1ULL << 63) : 0ULL;
+  if (bad_mask && !(sched_online_mask() & bad_mask))
+    EXPECT_EQ(sched_set_affinity(p1, bad_mask), -EINVAL);
+  EXPECT_EQ((p1->cpu_affinity == ~0ULL), 1);
+
+  /* Simulate tasks queued on rq[1] (p1 at head, p2 middle/allowed on CPU0,
+   * p3 at tail pinned ONLY to CPU1) and verify CPU0 steals p2 from tail-side
+   * without violating affinity or lock ordering. */
+  if (MAX_CPUS >= 2) {
+    uint64_t rf = spinlock_acquire_irqsave(&rq[1].lock);
+    uint8_t b = 4;
+    p1->state = PROC_STATE_READY;
+    p2->state = PROC_STATE_READY;
+    p3->state = PROC_STATE_READY;
+    p1->cpu_affinity = ~0ULL;
+    p2->cpu_affinity = ~0ULL;
+    p3->cpu_affinity = (1ULL << 1);
+
+    struct process *arr[3] = { p1, p2, p3 };
+    for (int idx = 0; idx < 3; idx++) {
+      struct process *q = arr[idx];
+      q->sched_prio = b;
+      q->rq_cpu = 1;
+      q->rq_prev = rq[1].tail[b];
+      q->rq_next = -1;
+      if (rq[1].tail[b] >= 0)
+        process_get_pcb(rq[1].tail[b])->rq_next = (int16_t)q->pid;
+      else
+        rq[1].head[b] = (int16_t)q->pid;
+      rq[1].tail[b] = (int16_t)q->pid;
+      rq[1].non_empty_mask |= (uint8_t)(1u << b);
+      rq[1].nr_running++;
+      __atomic_add_fetch(&sched_total_ready, 1u, __ATOMIC_RELEASE);
+    }
+    spinlock_release_irqrestore(&rq[1].lock, rf);
+
+    /* Ensure rq[0] is empty, then steal from rq[1] */
+    int stolen = sched_pick_next(0, -1);
+    EXPECT_EQ(stolen, pid2);
+    EXPECT_EQ((int)p2->rq_cpu, -1);
+    EXPECT_EQ(p2->state, PROC_STATE_RUNNING);
+    EXPECT_EQ((int)p1->rq_cpu, 1);
+    EXPECT_EQ((int)p3->rq_cpu, 1);
+
+    sched_dequeue(p1);
+    sched_dequeue(p3);
+    EXPECT_EQ((int)p1->rq_cpu, -1);
+    EXPECT_EQ((int)p3->rq_cpu, -1);
+  }
+
+  set_current_process_pid(0, -1);
+  process_free(pid1);
+  process_free(pid2);
+  process_free(pid3);
+}
+
+static void test_sched_thread_inheritance(void) {
+  tests_run++;
+  uart_puts("  Running test_sched_thread_inheritance...\n");
+
+  int pid = process_create();
+  EXPECT_EQ((pid > 0), 1);
+  struct process *p = process_get_pcb(pid);
+  process_set_entry(pid, USER_VIRT_BASE, USER_VIRT_STACK);
+
+  sched_set_nice(p, -10);
+  EXPECT_EQ(sched_set_affinity(p, 1ULL), 0);
+
+  int tid = process_thread_create(p, USER_VIRT_BASE + 0x1000, 0x42,
+                                  USER_VIRT_STACK, 0);
+  EXPECT_EQ((tid > 0), 1);
+  struct process *t = process_get_pcb(tid);
+  EXPECT_EQ((int)t->nice, -10);
+  EXPECT_EQ((int)t->sched_prio, (int)sched_nice_to_prio(-10));
+  EXPECT_EQ((t->cpu_affinity == 1ULL), 1);
+  EXPECT_EQ((t->rq_cpu >= 0), 1);
+
+  /* Cleanly remove from runqueue before freeing parent/thread */
+  sched_dequeue(t);
+  EXPECT_EQ((int)t->rq_cpu, -1);
+  process_free(tid);
+  process_free(pid);
+}
+
 static void test_pid_slot_invariant(void) {
   tests_run++;
   uart_puts("  Running test_pid_slot_invariant...\n");
@@ -1340,6 +1597,11 @@ void process_test_suite(void) {
   test_p5_wait4_rusage();      /* W2-5 (selfhost) */
   test_w2_argv_envelope();     /* W2-10 (selfhost) */
   test_p5_exec_env_and_apply();
+  test_sched_rq_layout_and_ranks();
+  test_sched_enqueue_and_priority_order();
+  test_sched_nice_rebucket_and_aging();
+  test_sched_affinity_validation_and_steal();
+  test_sched_thread_inheritance();
 }
 
 #endif // KERNEL_MODE_UNIT_TEST

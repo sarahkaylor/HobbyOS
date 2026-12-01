@@ -267,6 +267,7 @@ static void test_wave_loader(void *arg) {
   load_and_run_program_in_scheduler("SPAWN.BIN", -1, -1, -1, -1);
   load_and_run_program_in_scheduler("FORKTEST.BIN", -1, -1, -1, -1);
   load_and_run_program_in_scheduler("SMPTEST.BIN", -1, -1, -1, -1);
+  load_and_run_program_in_scheduler("SCHEDTST.BIN", -1, -1, -1, -1);
   load_and_run_program_in_scheduler("PIPETEST.BIN", -1, -1, -1, -1);
   load_and_run_program_in_scheduler("GRAPHICS.BIN", -1, -1, -1, -1);
   /* rp-w: wsurf window-surface render-confinement tests. */

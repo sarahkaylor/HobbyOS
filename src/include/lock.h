@@ -17,6 +17,7 @@
  * Documented order, coarse -> fine:
  *
  *   proc_lock            process table / scheduling state
+ *     rq[i].lock         per-CPU runqueue lock (never nested; never takes proc_lock)
  *     fs_lock            global file-table allocation (never under f->lock)
  *       f->lock          per-file slot lock (claim-then-release at the fd
  *                        layer means proc_lock is NOT held across it)
@@ -325,6 +326,7 @@ void lock_print_report(void);
  * the order documented at the top of this header. */
 enum {
   LOCK_RANK_PROC = 10,    /* proc_lock */
+  LOCK_RANK_RQ = 15,      /* per-CPU runqueue locks rq[i].lock */
   LOCK_RANK_FS = 20,      /* fs_lock (global file table) */
   LOCK_RANK_FILE = 30,    /* per-file f->lock in global_file_table[] */
   LOCK_RANK_BACKEND = 40, /* pipes_lock / unix_pool_lock / net_lock */

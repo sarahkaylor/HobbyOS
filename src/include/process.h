@@ -769,16 +769,57 @@ struct process {
   /* C1-k6 round 2: who sent each pending signal (the sender's tgid), for
      signalfd's ssi_pid. */
   int16_t sig_sender[HO_SIG_MAX];
+  /* Per-CPU runqueue, priority & CPU affinity fields (appended at END). */
+  uint64_t cpu_affinity;
+  int8_t nice;
+  uint8_t sched_prio;
+  int8_t rq_cpu;
+  int8_t last_cpu;
+  int16_t rq_prev;
+  int16_t rq_next;
+  uint32_t enqueued_epoch;
 };
+
+#define SCHED_PRIO_LEVELS 8
+#define SCHED_AGING_THRESHOLD 16
+
+/**
+ * Per-CPU scheduler runqueue.
+ * Protected by its own IRQ-safe spinlock (LOCK_RANK_RQ = 15, LOCK_CLASS_IRQ).
+ * Never hold two rq.locks at once and never acquire proc_lock while holding
+ * an rq.lock.
+ */
+struct sched_rq {
+  spinlock_t lock;
+  int16_t head[SCHED_PRIO_LEVELS];
+  int16_t tail[SCHED_PRIO_LEVELS];
+  uint8_t non_empty_mask;
+  volatile uint32_t nr_running;
+  uint32_t pick_epoch;
+} __attribute__((aligned(64)));
+
+extern struct sched_rq rq[MAX_CPUS];
+extern volatile uint32_t sched_total_ready;
+
+static inline uint8_t sched_nice_to_prio(int8_t nice) {
+  int v = (int)nice;
+  if (v < -20) v = -20;
+  if (v > 19) v = 19;
+  return (uint8_t)((v + 20) / 5);
+}
+
+void sched_enqueue_ready(struct process *p);
+void sched_dequeue(struct process *p);
+int sched_pick_next(uint32_t cpu, int hrt_boost);
+void sched_set_nice(struct process *p, int8_t nice);
+int sched_set_affinity(struct process *p, uint64_t new_mask);
+uint64_t sched_online_mask(void);
 
 /* C1-k6 round 2 (docs/cp-k6.md §12): a 512-bit "maybe READY" hint, one bit
  * per slot (pid == slot).  Every transition to READY goes through
- * proc_mark_ready(), which sets the bit; the scheduler's pick and the idle
- * loop read the eight words instead of the state field of 512 PCBs of
- * ~11 KiB each (512 cache misses under proc_lock on every pick), and clear a
- * bit whose slot is not READY.  A transition that bypasses this helper (a
- * unit test) is caught by the full scan the scheduler still does every
- * 10 ms. */
+ * proc_mark_ready(), which enqueues on the target CPU's runqueue and sets the
+ * hint bit; sched_ready_hint remains as a fallback for callers/tests that
+ * flip state directly without calling proc_mark_ready(). */
 #define PROC_HINT_WORDS ((MAX_PROCESSES + 63) / 64)
 extern uint64_t sched_ready_hint[PROC_HINT_WORDS];
 static inline void proc_hint_ready(int pid) {
@@ -786,12 +827,7 @@ static inline void proc_hint_ready(int pid) {
     __atomic_fetch_or(&sched_ready_hint[pid >> 6], 1ull << (pid & 63),
                       __ATOMIC_SEQ_CST);
 }
-#define proc_mark_ready(p)                                                   \
-  do {                                                                       \
-    struct process *pmr_ = (p);                                              \
-    pmr_->state = PROC_STATE_READY;                                          \
-    proc_hint_ready(pmr_->pid);                                              \
-  } while (0)
+#define proc_mark_ready(p) sched_enqueue_ready(p)
 
 /* C1-k6: set / read a park deadline in microseconds (timer_get_us base). */
 static inline void proc_set_deadline_us(struct process *p, uint64_t us) {
