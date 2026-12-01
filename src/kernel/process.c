@@ -277,6 +277,17 @@ int cpu_current_pids[MAX_CPUS];
 volatile uint64_t cpu_heartbeat_ms[MAX_CPUS];
 spinlock_t proc_lock;
 
+/* Per-CPU runqueues (64-byte aligned, LOCK_RANK_RQ = 15, LOCK_CLASS_IRQ). */
+struct sched_rq rq[MAX_CPUS];
+volatile uint32_t sched_total_ready;
+static volatile uint64_t sched_online_mask_val = 1ULL;
+static const char *const rq_lock_names[MAX_CPUS] = {
+  "rq0", "rq1", "rq2", "rq3", "rq4", "rq5", "rq6", "rq7",
+#if MAX_CPUS > 8
+  "rq8", "rq9", "rq10", "rq11", "rq12", "rq13", "rq14", "rq15",
+#endif
+};
+
 // Per-CPU idle time tracking (aggregated in ms)
 static uint64_t cpu_idle_time[MAX_CPUS];
 
@@ -371,6 +382,7 @@ static inline void proc_set_free_locked(struct process *q) {
       __atomic_store_n(&g_live_proc_count, 0, __ATOMIC_RELAXED);
   }
   q->state = PROC_STATE_FREE;
+  sched_dequeue(q);
 }
 
 static inline void proc_alloc_leader_locked(struct process *q) {
@@ -390,9 +402,25 @@ static inline void proc_alloc_leader_locked(struct process *q) {
 void process_init(void) {
   spinlock_init(&proc_lock);
   __atomic_store_n(&g_live_proc_count, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&sched_total_ready, 0u, __ATOMIC_RELAXED);
+  __atomic_store_n(&sched_online_mask_val, 1ULL, __ATOMIC_RELAXED);
 /* IRQ class: the timer tick takes it from the scheduler (see lock.h).  This
    is exactly the lock that must stay an irqsave spinlock. */
   lock_register(&proc_lock, "proc_lock", LOCK_RANK_PROC, LOCK_CLASS_IRQ);
+  for (int i = 0; i < MAX_CPUS; i++) {
+    spinlock_init(&rq[i].lock);
+    lock_register(&rq[i].lock, rq_lock_names[i], LOCK_RANK_RQ, LOCK_CLASS_IRQ);
+    rq[i].non_empty_mask = 0;
+    rq[i].nr_running = 0;
+    rq[i].pick_epoch = 0;
+    for (int b = 0; b < SCHED_PRIO_LEVELS; b++) {
+      rq[i].head[b] = -1;
+      rq[i].tail[b] = -1;
+    }
+  }
+  for (int w = 0; w < PROC_HINT_WORDS; w++) {
+    __atomic_store_n(&sched_ready_hint[w], 0ull, __ATOMIC_RELAXED);
+  }
   /* P2.2 (design section 2): the frame bitmap is the single source of
      truth for pool state; the 32 MiB block layer is layered on it. */
   frame_init();
@@ -414,6 +442,15 @@ void process_init(void) {
     proc_table[i].gs_base = 0;
     proc_table[i].futex_uaddr = 0;
     proc_table[i].thread_ret = 0;
+    /* Per-CPU runqueue, priority & affinity defaults. */
+    proc_table[i].cpu_affinity = ~0ULL;
+    proc_table[i].nice = 0;
+    proc_table[i].sched_prio = sched_nice_to_prio(0);
+    proc_table[i].rq_cpu = -1;
+    proc_table[i].last_cpu = -1;
+    proc_table[i].rq_prev = -1;
+    proc_table[i].rq_next = -1;
+    proc_table[i].enqueued_epoch = 0;
     /* P5 (D7): signal/env state on every slot ("" env = empty set, no
        pending, all dispositions default). */
     proc_table[i].env[0] = '\0';
@@ -445,9 +482,11 @@ void process_init(void) {
 #endif
 
 void set_current_process_pid(uint32_t cpu, int pid) {
-  cpu_current_pids[cpu] = pid;
+  __atomic_store_n(&cpu_current_pids[cpu], pid, __ATOMIC_SEQ_CST);
 #ifdef __x86_64__
-  cpu_locals[cpu].current_proc = (pid >= 0 && pid < MAX_PROCESSES) ? &proc_table[pid] : 0;
+  struct process *p = (pid >= 0 && pid < MAX_PROCESSES) ? &proc_table[pid] : 0;
+  cpu_locals[cpu].current_proc = p;
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
 #endif
 }
 
@@ -1204,6 +1243,7 @@ static void group_teardown(struct process *grp, uint64_t code) {
   if (block >= 0)
     frame_block_free(block);
   grp->state = PROC_STATE_EXITED;
+  sched_dequeue(grp);
   grp->thread_ret = code;
   /* P2.3 (design section 5.4): a fault kill passes PROCESS_STATUS_SIGNAL
      with the signal number; it lands in the waitpid SIGNAL byte (low
@@ -1628,6 +1668,14 @@ static int process_create_internal_ver(int ver) {
   p->teardown_done = 0;
   p->thread_ret = 0;
   p->as = 0;
+  p->cpu_affinity = ~0ULL;
+  p->nice = 0;
+  p->sched_prio = sched_nice_to_prio(0);
+  p->rq_cpu = -1;
+  p->last_cpu = -1;
+  p->rq_prev = -1;
+  p->rq_next = -1;
+  p->enqueued_epoch = 0;
   {
     /* C1-thr: no compat futex/robust state survives from the slot's last
        occupant (linux_compat_thr_slot_reset). */
@@ -1763,6 +1811,8 @@ static int process_create_kernel_internal(void (*entry)(void*), void *arg) {
   struct process *p = &proc_table[pid];
   p->is_kernel_process = 1;
   p->live_threads = 0; /* P1: kernel tasks have no group ("0 elsewhere") */
+  p->nice = -15;
+  p->sched_prio = sched_nice_to_prio(p->nice);
 
   // Set up EL1t execution context
   p->context[31] = (uint64_t)entry;        // ELR (entry point)
@@ -2130,7 +2180,6 @@ static uint64_t sleep_next_us, sleep_full_us;
    clear: a transition that did not use proc_mark_ready). */
 uint64_t sched_ready_hint[PROC_HINT_WORDS];
 static uint64_t sched_hint_full_us;
-static uint64_t sched_hint_repairs;
 /* Per-CPU adaptive idle-poll state (KVM haltpoll): when polling == 1, an idle
  * CPU is actively watching sched_ready_hint[] with IF=1 and picks up newly
  * READY threads in <1 us without needing an IPI or waking from HLT. */
@@ -2142,6 +2191,8 @@ static volatile uint32_t sched_idle_poll_cnt = 0;
 #endif
 
 int sched_has_ready_hint(void) {
+  if (__atomic_load_n(&sched_total_ready, __ATOMIC_RELAXED) > 0)
+    return 1;
   for (int w = 0; w < PROC_HINT_WORDS; w++)
     if (__atomic_load_n(&sched_ready_hint[w], __ATOMIC_RELAXED))
       return 1;
@@ -2159,33 +2210,10 @@ int sched_has_idle_cpu(void) {
 #endif
   return 0;
 }
-static inline int hint_test(const uint64_t *h, int idx) {
-  return (int)((h[idx >> 6] >> (idx & 63)) & 1);
-}
+
 static inline void hint_clear_locked(int idx) {
   __atomic_fetch_and(&sched_ready_hint[idx >> 6], ~(1ull << (idx & 63)),
                      __ATOMIC_SEQ_CST);
-}
-/* Caller holds proc_lock.  Fills h with the bits to examine: the hint, or
-   every slot when the 10 ms full scan is due. */
-static int sched_hint_snapshot_locked(uint64_t *h, uint64_t now_us) {
-  int full = (now_us - sched_hint_full_us >= 10000) || now_us < sched_hint_full_us;
-  for (int w = 0; w < PROC_HINT_WORDS; w++)
-    h[w] = full ? ~0ull : __atomic_load_n(&sched_ready_hint[w], __ATOMIC_SEQ_CST);
-  if (full) sched_hint_full_us = now_us;
-  return full;
-}
-/* Caller holds proc_lock: slot idx was examined.  Keep the hint exact for
-   it: clear a stale bit, repair a missing one. */
-static inline int hint_check_locked(int idx, int full) {
-  int ready = proc_table[idx].state == PROC_STATE_READY;
-  int bit = hint_test(sched_ready_hint, idx);
-  if (!ready && bit) hint_clear_locked(idx);
-  else if (ready && !bit && full) {
-    proc_hint_ready(idx);
-    sched_hint_repairs++;
-  }
-  return ready;
 }
 
 static int process_check_sleeping_us(uint64_t current_us, int *first,
@@ -2287,6 +2315,7 @@ void sched_wake_sync(int idx) {
   uint32_t cpu = get_cpuid();
   if (idx >= 0 && idx < MAX_PROCESSES && cpu < MAX_CPUS &&
       sched_tpc[cpu].trap_depth == 1 && sched_tpc[cpu].trap_sys &&
+      (__atomic_load_n(&proc_table[idx].cpu_affinity, __ATOMIC_RELAXED) & (1ULL << cpu)) &&
       __atomic_load_n(&sched_tpc[cpu].defer_slot, __ATOMIC_RELAXED) == 0) {
     struct process *c = current_process();
     if (c && !c->is_kernel_process) {
@@ -2509,11 +2538,11 @@ static void ru_charge_locked(struct process *cur, uint32_t cpu) {
   cur->ru_sys_us += sys;
   struct process *g = process_group(cur);
   if (g && g != cur) {
-    g->ru_grp_us += d;
-    g->ru_grp_sys_us += sys;
+    __atomic_add_fetch(&g->ru_grp_us, d, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g->ru_grp_sys_us, sys, __ATOMIC_RELAXED);
   } else {
-    cur->ru_grp_us += d;
-    cur->ru_grp_sys_us += sys;
+    __atomic_add_fetch(&cur->ru_grp_us, d, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&cur->ru_grp_sys_us, sys, __ATOMIC_RELAXED);
   }
 }
 static uint64_t ru_slice_t0_peek(uint32_t cpu) { return ru_slice_t0[cpu]; }
@@ -2554,19 +2583,784 @@ static void ru_count_switch_locked(int pid, int vol) {
   struct process *g = process_group(p);
   if (vol) {
     p->ru_nvcsw++;
-    if (g) g->ru_grp_nvcsw++;
+    if (g) __atomic_add_fetch(&g->ru_grp_nvcsw, 1, __ATOMIC_RELAXED);
   } else {
     p->ru_nivcsw++;
-    if (g) g->ru_grp_nivcsw++;
+    if (g) __atomic_add_fetch(&g->ru_grp_nivcsw, 1, __ATOMIC_RELAXED);
   }
 }
 
+/* ---------------------------------------------------------------------------
+ * Per-CPU Runqueues, Priority, Affinity & Work-Stealing
+ *
+ * Lock ordering (lock.h / lock_order.c):
+ *   LOCK_RANK_PROC (10) < LOCK_RANK_RQ (15) < LOCK_RANK_FS (20)
+ * NEVER hold two rq[c].lock locks simultaneously (always drop own rq[cpu].lock
+ * before locking victim rq[v].lock), and NEVER acquire proc_lock while holding
+ * any rq[c].lock.
+ * ------------------------------------------------------------------------- */
+
+uint64_t sched_online_mask(void) {
+  uint64_t m = __atomic_load_n(&sched_online_mask_val, __ATOMIC_ACQUIRE);
+#ifdef __x86_64__
+  uint32_t n = smp_init_count();
+  if (n > MAX_CPUS) n = MAX_CPUS;
+  if (n > 0) {
+    uint64_t xm = (n >= 64) ? ~0ULL : ((1ULL << n) - 1ULL);
+    m |= xm;
+  }
+#endif
+  if (m == 0) m = 1ULL;
+  return m;
+}
+
+static void sched_kick_cpu(uint32_t c) {
+#ifdef __x86_64__
+  if (!scheduler_started || c >= MAX_CPUS) return;
+  if (c == get_cpuid()) return;
+  if (__atomic_load_n(&sched_idle_poll[c].polling, __ATOMIC_SEQ_CST))
+    return; /* actively polling rq[c].nr_running / sched_total_ready */
+  if (__atomic_exchange_n(&sched_tpc[c].kick_pending, 1, __ATOMIC_SEQ_CST))
+    return; /* that idle CPU is already on its way into schedule() */
+  resched_cpu(c);
+#else
+  (void)c;
+#endif
+}
+
+static void sched_wake_idle_cpu_for(int pid) {
+#ifdef __x86_64__
+  if (!scheduler_started || pid < 0 || pid >= MAX_PROCESSES)
+    return;
+  uint64_t allowed = __atomic_load_n(&proc_table[pid].cpu_affinity, __ATOMIC_RELAXED) &
+                     sched_online_mask();
+  if (!allowed) allowed = sched_online_mask();
+  uint32_t self = get_cpuid();
+  for (uint32_t k = 1; k < MAX_CPUS; k++) {
+    uint32_t c = (self + k) % MAX_CPUS;
+    if (!(allowed & (1ULL << c))) continue;
+    if (current_pid_of_cpu(c) < 0) {
+      sched_kick_cpu(c);
+      return;
+    }
+  }
+#else
+  (void)pid;
+#endif
+}
+
+/* Caller MUST hold rq[c].lock. */
+static void rq_push_tail_locked(int c, struct process *p) {
+  int pid = p->pid;
+  uint8_t pr = p->sched_prio;
+  if (pr >= SCHED_PRIO_LEVELS) pr = SCHED_PRIO_LEVELS - 1;
+  int16_t t = rq[c].tail[pr];
+  p->rq_prev = t;
+  p->rq_next = -1;
+  if (t >= 0) {
+    proc_table[t].rq_next = (int16_t)pid;
+  } else {
+    rq[c].head[pr] = (int16_t)pid;
+    rq[c].non_empty_mask |= (uint8_t)(1u << pr);
+  }
+  rq[c].tail[pr] = (int16_t)pid;
+  p->enqueued_epoch = rq[c].pick_epoch;
+  __atomic_store_n(&p->rq_cpu, (int8_t)c, __ATOMIC_RELEASE);
+  __atomic_add_fetch(&rq[c].nr_running, 1u, __ATOMIC_RELEASE);
+  __atomic_add_fetch(&sched_total_ready, 1u, __ATOMIC_RELEASE);
+  proc_hint_ready(pid);
+}
+
+/* Caller MUST hold rq[c].lock. */
+static void rq_remove_locked(int c, struct process *p) {
+  uint8_t pr = p->sched_prio;
+  if (pr >= SCHED_PRIO_LEVELS) pr = SCHED_PRIO_LEVELS - 1;
+  int16_t prev = p->rq_prev;
+  int16_t next = p->rq_next;
+  if (prev >= 0) {
+    proc_table[prev].rq_next = next;
+  } else {
+    rq[c].head[pr] = next;
+  }
+  if (next >= 0) {
+    proc_table[next].rq_prev = prev;
+  } else {
+    rq[c].tail[pr] = prev;
+  }
+  if (rq[c].head[pr] < 0) {
+    rq[c].non_empty_mask &= (uint8_t)~(1u << pr);
+  }
+  p->rq_prev = -1;
+  p->rq_next = -1;
+  __atomic_store_n(&p->rq_cpu, (int8_t)-1, __ATOMIC_RELEASE);
+  if (rq[c].nr_running > 0)
+    __atomic_sub_fetch(&rq[c].nr_running, 1u, __ATOMIC_RELEASE);
+  uint32_t old = __atomic_load_n(&sched_total_ready, __ATOMIC_RELAXED);
+  while (old > 0 && !__atomic_compare_exchange_n(&sched_total_ready, &old, old - 1u,
+                                                 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+    ;
+  hint_clear_locked(p->pid);
+}
+
+void sched_dequeue(struct process *p) {
+  if (!p || p->pid < 0 || p->pid >= MAX_PROCESSES)
+    return;
+  for (;;) {
+    int8_t c = __atomic_load_n(&p->rq_cpu, __ATOMIC_ACQUIRE);
+    if (c == -1)
+      return;
+    if (c == -2) {
+      cpu_relax();
+      continue;
+    }
+    if (c < 0 || c >= MAX_CPUS) {
+      __atomic_store_n(&p->rq_cpu, (int8_t)-1, __ATOMIC_RELEASE);
+      return;
+    }
+    uint64_t rqf = spinlock_acquire_irqsave(&rq[c].lock);
+    if (p->rq_cpu == c) {
+      rq_remove_locked(c, p);
+      spinlock_release_irqrestore(&rq[c].lock, rqf);
+      return;
+    }
+    spinlock_release_irqrestore(&rq[c].lock, rqf);
+  }
+}
+
+/* Try to reuse an existing runqueue slot when p is already queued (cur_rc >= 0).
+ * Returns 1 if p stays queued on an allowed CPU, 0 if caller should loop/enqueue. */
+static int sched_try_reuse_queued(struct process *p, int8_t cur_rc) {
+  uint64_t rqf = spinlock_acquire_irqsave(&rq[cur_rc].lock);
+  if (p->rq_cpu != cur_rc) {
+    spinlock_release_irqrestore(&rq[cur_rc].lock, rqf);
+    return 0;
+  }
+  __atomic_store_n(&p->state, PROC_STATE_READY, __ATOMIC_RELEASE);
+  proc_hint_ready(p->pid);
+  uint64_t om = sched_online_mask();
+  uint64_t allowed = __atomic_load_n(&p->cpu_affinity, __ATOMIC_RELAXED) & om;
+  if (!allowed) allowed = om;
+  if (allowed & (1ULL << (uint32_t)cur_rc)) {
+    spinlock_release_irqrestore(&rq[cur_rc].lock, rqf);
+    return 1;
+  }
+  rq_remove_locked(cur_rc, p);
+  spinlock_release_irqrestore(&rq[cur_rc].lock, rqf);
+  return 0;
+}
+
+static void sched_enqueue_on_cpu(struct process *p, int target) {
+  if (!p || p->pid < 0 || p->pid >= MAX_PROCESSES)
+    return;
+  if (target < 0 || target >= MAX_CPUS)
+    target = 0;
+  for (;;) {
+    int8_t cur_rc = __atomic_load_n(&p->rq_cpu, __ATOMIC_ACQUIRE);
+    if (cur_rc == -2) {
+      cpu_relax();
+      continue;
+    }
+    if (cur_rc >= 0 && cur_rc < MAX_CPUS) {
+      if (sched_try_reuse_queued(p, cur_rc))
+        return;
+      continue;
+    }
+    int8_t exp = -1;
+    if (__atomic_compare_exchange_n(&p->rq_cpu, &exp, (int8_t)-2, 1,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+      break;
+    }
+  }
+  __atomic_store_n(&p->state, PROC_STATE_READY, __ATOMIC_RELEASE);
+  uint64_t rqf = spinlock_acquire_irqsave(&rq[target].lock);
+  rq_push_tail_locked(target, p);
+  spinlock_release_irqrestore(&rq[target].lock, rqf);
+
+  if (scheduler_started && (uint32_t)target != get_cpuid()) {
+    if (__atomic_load_n(&cpu_current_pids[target], __ATOMIC_SEQ_CST) < 0)
+      sched_kick_cpu((uint32_t)target);
+  }
+}
+
+void sched_enqueue_ready(struct process *p) {
+  if (!p || p->pid < 0 || p->pid >= MAX_PROCESSES)
+    return;
+  for (;;) {
+    int8_t cur_rc = __atomic_load_n(&p->rq_cpu, __ATOMIC_ACQUIRE);
+    if (cur_rc == -2) {
+      cpu_relax();
+      continue;
+    }
+    if (cur_rc >= 0 && cur_rc < MAX_CPUS) {
+      if (sched_try_reuse_queued(p, cur_rc))
+        return;
+      continue;
+    }
+    int8_t exp = -1;
+    if (__atomic_compare_exchange_n(&p->rq_cpu, &exp, (int8_t)-2, 1,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+      break;
+    }
+  }
+
+  __atomic_store_n(&p->state, PROC_STATE_READY, __ATOMIC_RELEASE);
+
+  uint64_t om = sched_online_mask();
+  uint64_t allowed = __atomic_load_n(&p->cpu_affinity, __ATOMIC_RELAXED) & om;
+  if (!allowed) allowed = om;
+
+  int target = -1;
+  int lc = p->last_cpu;
+  if (lc >= 0 && lc < MAX_CPUS && (allowed & (1ULL << (uint32_t)lc))) {
+    int lc_idle = (__atomic_load_n(&cpu_current_pids[lc], __ATOMIC_RELAXED) < 0);
+    uint32_t lc_nr = __atomic_load_n(&rq[lc].nr_running, __ATOMIC_RELAXED);
+    if (lc_idle || lc_nr <= 1)
+      target = lc;
+  }
+
+  if (target < 0) {
+    uint32_t self = get_cpuid();
+    for (uint32_t k = 0; k < MAX_CPUS; k++) {
+      uint32_t c = (self + 1 + k) % MAX_CPUS;
+      if (!(allowed & (1ULL << c))) continue;
+      if (__atomic_load_n(&cpu_current_pids[c], __ATOMIC_RELAXED) < 0 &&
+          __atomic_load_n(&rq[c].nr_running, __ATOMIC_RELAXED) == 0) {
+        target = (int)c;
+        break;
+      }
+    }
+  }
+
+  if (target < 0) {
+    uint32_t best_nr = ~0u;
+    for (uint32_t c = 0; c < MAX_CPUS; c++) {
+      if (!(allowed & (1ULL << c))) continue;
+      uint32_t nr = __atomic_load_n(&rq[c].nr_running, __ATOMIC_RELAXED);
+      if (nr < best_nr) {
+        best_nr = nr;
+        target = (int)c;
+        if (nr == 0) break;
+      }
+    }
+  }
+
+  if (target < 0 || target >= MAX_CPUS)
+    target = 0;
+
+  uint64_t rqf = spinlock_acquire_irqsave(&rq[target].lock);
+  rq_push_tail_locked(target, p);
+  spinlock_release_irqrestore(&rq[target].lock, rqf);
+
+  if (scheduler_started && (uint32_t)target != get_cpuid()) {
+    if (__atomic_load_n(&cpu_current_pids[target], __ATOMIC_SEQ_CST) < 0)
+      sched_kick_cpu((uint32_t)target);
+  }
+}
+
+void sched_set_nice(struct process *t, int8_t nice) {
+  if (!t || t->pid < 0 || t->pid >= MAX_PROCESSES)
+    return;
+  if (nice < -20) nice = -20;
+  if (nice > 19) nice = 19;
+  uint8_t new_prio = sched_nice_to_prio(nice);
+  for (;;) {
+    int8_t c = __atomic_load_n(&t->rq_cpu, __ATOMIC_ACQUIRE);
+    if (c == -2) {
+      cpu_relax();
+      continue;
+    }
+    if (c >= 0 && c < MAX_CPUS) {
+      uint64_t rqf = spinlock_acquire_irqsave(&rq[c].lock);
+      if (t->rq_cpu != c) {
+        spinlock_release_irqrestore(&rq[c].lock, rqf);
+        continue;
+      }
+      if (t->sched_prio != new_prio) {
+        rq_remove_locked(c, t);
+        t->nice = nice;
+        t->sched_prio = new_prio;
+        rq_push_tail_locked(c, t);
+      } else {
+        t->nice = nice;
+      }
+      spinlock_release_irqrestore(&rq[c].lock, rqf);
+      return;
+    }
+    t->nice = nice;
+    __atomic_store_n(&t->sched_prio, new_prio, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&t->rq_cpu, __ATOMIC_SEQ_CST) == -1)
+      return;
+  }
+}
+
+int sched_set_affinity(struct process *t, uint64_t new_mask) {
+  if (!t || t->pid < 0 || t->pid >= MAX_PROCESSES)
+    return -EINVAL;
+  uint64_t om = sched_online_mask();
+  if ((new_mask & om) == 0)
+    return -EINVAL;
+  __atomic_store_n(&t->cpu_affinity, new_mask, __ATOMIC_SEQ_CST);
+
+  /* If queued on a now-disallowed CPU, migrate immediately. */
+  for (;;) {
+    int8_t c = __atomic_load_n(&t->rq_cpu, __ATOMIC_ACQUIRE);
+    if (c == -2) {
+      cpu_relax();
+      continue;
+    }
+    if (c >= 0 && c < MAX_CPUS && !((new_mask & om) & (1ULL << (uint32_t)c))) {
+      uint64_t rqf = spinlock_acquire_irqsave(&rq[c].lock);
+      if (t->rq_cpu != c) {
+        spinlock_release_irqrestore(&rq[c].lock, rqf);
+        continue;
+      }
+      int st = __atomic_load_n(&t->state, __ATOMIC_ACQUIRE);
+      rq_remove_locked(c, t);
+      spinlock_release_irqrestore(&rq[c].lock, rqf);
+      if (st == PROC_STATE_READY)
+        sched_enqueue_ready(t);
+      return 0;
+    }
+    break;
+  }
+
+  /* If currently running on another disallowed CPU, IPI it to migrate. */
+  if (scheduler_started) {
+    uint32_t self = get_cpuid();
+    for (uint32_t c = 0; c < MAX_CPUS; c++) {
+      if (c != self &&
+          __atomic_load_n(&cpu_current_pids[c], __ATOMIC_ACQUIRE) == t->pid &&
+          !((new_mask & om) & (1ULL << c))) {
+        sched_kick_pid_cpu(t->pid);
+        break;
+      }
+    }
+  }
+  return 0;
+}
+
+static int sched_can_pick_on_cpu(int idx, uint32_t cpu) {
+  if (idx < 0 || idx >= MAX_PROCESSES)
+    return 0;
+  struct process *p = &proc_table[idx];
+  if (__atomic_load_n(&p->state, __ATOMIC_ACQUIRE) != PROC_STATE_READY)
+    return 0;
+  if (!(__atomic_load_n(&p->cpu_affinity, __ATOMIC_RELAXED) & (1ULL << cpu)))
+    return 0;
+  /* Claim guard: never pick a READY slot another CPU still claims. */
+  for (uint32_t c2 = 0; c2 < MAX_CPUS; c2++) {
+    if (c2 != cpu && __atomic_load_n(&cpu_current_pids[c2], __ATOMIC_ACQUIRE) == idx)
+      return 0;
+  }
+#ifdef __x86_64__
+  if (p->is_kernel_process && kstack_pin_holder(idx, cpu) >= 0) {
+    __atomic_add_fetch(&kstack_pin_skips, 1, __ATOMIC_RELAXED);
+    return 0;
+  }
+#endif
+  /* GB-057: never pick a broken user slot with no AS and no user_phys_base. */
+  if (!p->is_kernel_process && !p->as && p->user_phys_base == 0)
+    return 0;
+  /* GB-145 ghost detector: skip thread if its group anchor is dead. */
+  if (p->is_thread) {
+    int tg = p->tgid;
+    int dead = (tg <= 0 || tg >= MAX_PROCESSES) ||
+               proc_table[tg].state == PROC_STATE_FREE ||
+               proc_table[tg].state == PROC_STATE_EXITED ||
+               proc_table[tg].state == PROC_STATE_THREAD_DONE;
+    if (dead)
+      return 0;
+  }
+  return 1;
+}
+
+int sched_pick_next(uint32_t cpu, int hrt_boost) {
+  if (cpu >= MAX_CPUS)
+    return -1;
+
+  /* 1. Try boosted wakeup target if allowed on this CPU and at least as high
+   *    priority as any queued local task (never starve higher-prio kernel tasks). */
+  if (hrt_boost >= 0 && hrt_boost < MAX_PROCESSES &&
+      (__atomic_load_n(&proc_table[hrt_boost].cpu_affinity, __ATOMIC_RELAXED) & (1ULL << cpu))) {
+    struct process *bp = &proc_table[hrt_boost];
+    uint8_t local_mask = __atomic_load_n(&rq[cpu].non_empty_mask, __ATOMIC_ACQUIRE);
+    int top_local = local_mask ? __builtin_ctz((unsigned int)local_mask) : SCHED_PRIO_LEVELS;
+    if ((int)__atomic_load_n(&bp->sched_prio, __ATOMIC_RELAXED) <= top_local) {
+      int8_t bcpu;
+      for (;;) {
+        bcpu = __atomic_load_n(&bp->rq_cpu, __ATOMIC_ACQUIRE);
+        if (bcpu != -2) break;
+        cpu_relax();
+      }
+      if (bcpu >= 0 && bcpu < MAX_CPUS) {
+        uint64_t bf = spinlock_acquire_irqsave(&rq[bcpu].lock);
+        if (bp->rq_cpu == bcpu && sched_can_pick_on_cpu(hrt_boost, cpu)) {
+          rq_remove_locked(bcpu, bp);
+          set_current_process_pid(cpu, hrt_boost);
+          __atomic_store_n(&bp->state, PROC_STATE_RUNNING, __ATOMIC_RELEASE);
+          bp->last_cpu = (int8_t)cpu;
+          spinlock_release_irqrestore(&rq[bcpu].lock, bf);
+          return hrt_boost;
+        }
+        spinlock_release_irqrestore(&rq[bcpu].lock, bf);
+      }
+    }
+  }
+
+  /* 2. Local runqueue rq[cpu]. */
+  {
+    uint64_t rqf = spinlock_acquire_irqsave(&rq[cpu].lock);
+    uint32_t epoch = ++rq[cpu].pick_epoch;
+
+    /* Anti-starvation aging: promote any lower-prio bucket whose head waited >= threshold. */
+    for (int b = SCHED_PRIO_LEVELS - 1; b >= 1; b--) {
+      if (!(rq[cpu].non_empty_mask & (1u << b)))
+        continue;
+      int h = rq[cpu].head[b];
+      while (h >= 0 && __atomic_load_n(&proc_table[h].state, __ATOMIC_ACQUIRE) != PROC_STATE_READY) {
+        int nxt = proc_table[h].rq_next;
+        rq_remove_locked((int)cpu, &proc_table[h]);
+        h = nxt;
+      }
+      if (h >= 0 && (uint32_t)(epoch - proc_table[h].enqueued_epoch) >= SCHED_AGING_THRESHOLD) {
+        if (sched_can_pick_on_cpu(h, cpu)) {
+          rq_remove_locked((int)cpu, &proc_table[h]);
+          set_current_process_pid(cpu, h);
+          __atomic_store_n(&proc_table[h].state, PROC_STATE_RUNNING, __ATOMIC_RELEASE);
+          proc_table[h].last_cpu = (int8_t)cpu;
+          spinlock_release_irqrestore(&rq[cpu].lock, rqf);
+          return h;
+        }
+      }
+    }
+
+    /* Normal priority order: bucket 0 (highest) .. 7 (lowest). */
+    for (int b = 0; b < SCHED_PRIO_LEVELS; b++) {
+      if (!(rq[cpu].non_empty_mask & (1u << b)))
+        continue;
+      int idx = rq[cpu].head[b];
+      while (idx >= 0) {
+        int nxt = proc_table[idx].rq_next;
+        if (__atomic_load_n(&proc_table[idx].state, __ATOMIC_ACQUIRE) != PROC_STATE_READY) {
+          rq_remove_locked((int)cpu, &proc_table[idx]);
+          idx = nxt;
+          continue;
+        }
+        if (sched_can_pick_on_cpu(idx, cpu)) {
+          rq_remove_locked((int)cpu, &proc_table[idx]);
+          set_current_process_pid(cpu, idx);
+          __atomic_store_n(&proc_table[idx].state, PROC_STATE_RUNNING, __ATOMIC_RELEASE);
+          proc_table[idx].last_cpu = (int8_t)cpu;
+          spinlock_release_irqrestore(&rq[cpu].lock, rqf);
+          return idx;
+        }
+        idx = nxt;
+      }
+    }
+    spinlock_release_irqrestore(&rq[cpu].lock, rqf);
+  }
+
+  /* 3. Local empty or nothing pickable: drop rq[cpu].lock and work-steal. */
+  if (__atomic_load_n(&sched_total_ready, __ATOMIC_ACQUIRE) == 0)
+    return -1;
+
+  uint32_t tried = (1u << cpu);
+  for (int attempt = 0; attempt < MAX_CPUS - 1; attempt++) {
+    int best_v = -1;
+    uint32_t best_nr = 0;
+    for (int v = 0; v < MAX_CPUS; v++) {
+      if (tried & (1u << (uint32_t)v))
+        continue;
+      uint32_t nr = __atomic_load_n(&rq[v].nr_running, __ATOMIC_RELAXED);
+      if (nr > best_nr) {
+        best_nr = nr;
+        best_v = v;
+      }
+    }
+    if (best_v < 0)
+      break;
+    tried |= (1u << (uint32_t)best_v);
+
+    uint64_t vf = spinlock_acquire_irqsave(&rq[best_v].lock);
+    for (int b = 0; b < SCHED_PRIO_LEVELS; b++) {
+      if (!(rq[best_v].non_empty_mask & (1u << b)))
+        continue;
+      int idx = rq[best_v].tail[b];
+      while (idx >= 0) {
+        int prv = proc_table[idx].rq_prev;
+        if (__atomic_load_n(&proc_table[idx].state, __ATOMIC_ACQUIRE) != PROC_STATE_READY) {
+          rq_remove_locked(best_v, &proc_table[idx]);
+          idx = prv;
+          continue;
+        }
+        if (sched_can_pick_on_cpu(idx, cpu)) {
+          rq_remove_locked(best_v, &proc_table[idx]);
+          set_current_process_pid(cpu, idx);
+          __atomic_store_n(&proc_table[idx].state, PROC_STATE_RUNNING, __ATOMIC_RELEASE);
+          proc_table[idx].last_cpu = (int8_t)cpu;
+          spinlock_release_irqrestore(&rq[best_v].lock, vf);
+          return idx;
+        }
+        idx = prv;
+      }
+    }
+    spinlock_release_irqrestore(&rq[best_v].lock, vf);
+  }
+  return -1;
+}
+
+/* Shared resume path for a task claimed by `cpu` (`next >= 0`).
+ * Returns ONLY on x86_64 if enter_user_space pre-flight fails (enter_rv == 0),
+ * in which case `next` is marked EXITED and `cpu`'s claim is cleared. */
+static void sched_resume_task(uint32_t cpu, int next, int ru_prev, int ru_vol) {
+#ifdef __x86_64__
+  if (cpu_locals[cpu].kstack_pin == (uint64_t)(next + 1))
+    kstack_pin_clear(cpu);
+#endif
+  if (ru_prev >= 0 && next != ru_prev)
+    ru_count_switch_locked(ru_prev, ru_vol);
+  ru_slice_t0[cpu] = timer_get_us();
+  cpu_heartbeat_ms[cpu] = timer_get_ms();
+  __atomic_store_n(&sched_last_pick_ms, cpu_heartbeat_ms[cpu], __ATOMIC_RELAXED);
+  sched_tpc[cpu].trap_depth = 0;
+  sched_tpc[cpu].trap_sys = 0;
+
+  /* GB-057: implausible user frame elr check (diagnostic only). */
+  {
+    extern volatile uint64_t sched_badelr_seen;
+    uint64_t elr = proc_table[next].context[31];
+    int implausible = (elr < 0x1000u) ||
+                      (elr >= 0x70000000u && elr < USER_VA_BASE);
+    if (implausible && elr >= 0x1000u && proc_table[next].as &&
+        vm_region_find(proc_table[next].as, elr))
+      implausible = 0;
+    if (!proc_table[next].is_kernel_process && implausible) {
+      if (sched_badelr_seen < 20) {
+        sched_badelr_seen++;
+        uart_puts("[BADELR] picking a user slot with an implausible frame.elr=");
+        uart_print_hex(elr);
+        uart_puts(" slot=");
+        print_int(next);
+        uart_puts(" pid=");
+        print_int(proc_table[next].pid);
+        uart_puts(" sp=");
+        uart_print_hex(proc_table[next].context[33]);
+        uart_puts(" ");
+        uart_puts(proc_table[next].name);
+        uart_puts("\n");
+      }
+    }
+  }
+
+  struct trap_frame local_tf;
+  restore_context(&proc_table[next], &local_tf);
+
+  extern char __stack_top;
+  uint64_t target_sp = (uint64_t)&__stack_top - cpu * 0x10000 - 4096;
+#ifdef __x86_64__
+  {
+    uint64_t own_sp = proc_table[next].context[33];
+    if (own_sp) target_sp = own_sp;
+  }
+  if (proc_table[next].is_kernel_process) {
+    uint64_t park = proc_table[next].context[33];
+    arch_set_user_sp(park);
+    dbgpark(park);
+  }
+#endif
+  if (proc_table[next].as)
+    vm_arch_switch(proc_table[next].as);
+  else
+    mmu_switch_user_mapping(proc_table[next].user_phys_base);
+
+  interrupts_disable();
+#ifdef __x86_64__
+  if (proc_table[next].as && !proc_table[next].is_kernel_process &&
+      vm_range_is_user(proc_table[next].as, target_sp - 0x1000, 0x1000)) {
+    uint64_t lo = (target_sp - 0x1000) & ~0xFFFULL;
+    (void)vm_range_ok(&proc_table[next], lo, target_sp - lo, /*write=*/1);
+  }
+#endif
+
+  process_signal_resume_deliver(&proc_table[next], &local_tf);
+
+#if defined(__x86_64__)
+  if ((local_tf.cs & 3) == 3) {
+    extern int linux_compat_resume_check(int, uint64_t, uint64_t)
+        __attribute__((weak));
+    if (linux_compat_resume_check)
+      (void)linux_compat_resume_check(proc_table[next].pid, local_tf.lr,
+                                      arch_get_user_sp());
+  }
+#endif
+
+#ifdef __x86_64__
+  extern uint64_t enter_user_space(struct trap_frame *tf, uint64_t target_sp);
+#else
+  extern void enter_user_space(struct trap_frame *tf, uint64_t target_sp);
+#endif
+  extern void resume_mark(int pid, uint64_t target_sp);
+  resume_mark(proc_table[next].pid, target_sp);
+#if defined(__x86_64__)
+  if ((local_tf.cs & 3) == 3) {
+    extern void resume_ring_note(int pid, uint64_t target_sp,
+                                 uint64_t frame_lr);
+    resume_ring_note(proc_table[next].pid, target_sp, local_tf.lr);
+    {
+      static int rc_rows, rc_hits;
+      uint64_t win_hi = target_sp - PROCESS_RESUME_RZ_SKIP;
+      int bad = (win_hi > target_sp - 128) ? 1 : 0;
+      rc_hits += bad;
+      rc_rows++;
+      if (rc_rows <= 8 || (rc_rows & 0xFFFF) == 0) {
+        extern void uart_puts(const char *s);
+        char cb[128];
+        int ci = 0;
+        const char *p1 = "[RESUME-RZ] pid=";
+        while (*p1) cb[ci++] = *p1++;
+        char td[12];
+        int ti = 0, v = proc_table[next].pid;
+        if (v == 0) td[ti++] = '0';
+        while (v > 0 && ti < 11) { td[ti++] = (char)('0' + (v % 10)); v /= 10; }
+        while (ti > 0) cb[ci++] = td[--ti];
+        const char *p2 = " tsp=";
+        while (*p2) cb[ci++] = *p2++;
+        static const char hx3[] = "0123456789ABCDEF";
+        uint64_t u = target_sp;
+        for (int sh = 60; sh >= 0; sh -= 4)
+          cb[ci++] = hx3[(u >> sh) & 0xF];
+        const char *p3 = " win_lo=";
+        while (*p3) cb[ci++] = *p3++;
+        u = target_sp - PROCESS_RESUME_RZ_SKIP - 320;
+        for (int sh = 60; sh >= 0; sh -= 4)
+          cb[ci++] = hx3[(u >> sh) & 0xF];
+        const char *p4 = " win_hi=";
+        while (*p4) cb[ci++] = *p4++;
+        u = win_hi;
+        for (int sh = 60; sh >= 0; sh -= 4)
+          cb[ci++] = hx3[(u >> sh) & 0xF];
+        const char *p5 = " redzone_hit=";
+        while (*p5) cb[ci++] = *p5++;
+        cb[ci++] = bad ? '1' : '0';
+        const char *p6 = " bad_total=";
+        while (*p6) cb[ci++] = *p6++;
+        ti = 0; v = rc_hits;
+        if (v == 0) td[ti++] = '0';
+        while (v > 0 && ti < 11) { td[ti++] = (char)('0' + (v % 10)); v /= 10; }
+        while (ti > 0) cb[ci++] = td[--ti];
+        const char *p7 = " resumes=";
+        while (*p7) cb[ci++] = *p7++;
+        ti = 0; v = rc_rows;
+        if (v == 0) td[ti++] = '0';
+        while (v > 0 && ti < 11) { td[ti++] = (char)('0' + (v % 10)); v /= 10; }
+        while (ti > 0) cb[ci++] = td[--ti];
+        cb[ci++] = '\n';
+        cb[ci] = 0;
+        uart_puts(cb);
+      }
+    }
+  }
+#endif
+  {
+    extern void uart_puts(const char *s);
+    static int spsr_n;
+    if (spsr_n < 5) {
+      spsr_n++;
+      char sb[96];
+      int si = 0;
+      const char *p1 = "[RESUME-SPSR] pid=";
+      while (*p1 && si < 22) sb[si++] = *p1++;
+      char td[12];
+      int ti = 0, v = proc_table[next].pid;
+      if (v == 0) td[ti++] = '0';
+      while (v > 0 && ti < 11) { td[ti++] = (char)('0' + (v % 10)); v /= 10; }
+      while (ti > 0) sb[si++] = td[--ti];
+      const char *p2 = " spsr=0x";
+      while (*p2 && si < 34) sb[si++] = *p2++;
+      static const char hx3[] = "0123456789ABCDEF";
+      for (int sh = 28; sh >= 0 && si < 50; sh -= 4)
+        sb[si++] = hx3[((uint64_t)local_tf.spsr >> sh) & 0xF];
+      const char *p3 = " IF=";
+      while (*p3 && si < 56) sb[si++] = *p3++;
+      sb[si++] = (local_tf.spsr & 0x200) ? '1' : '0';
+      sb[si++] = '\n';
+      sb[si] = 0;
+      uart_puts(sb);
+    }
+    local_tf.spsr = (local_tf.spsr | 0x200) & ~0x10000ULL;
+  }
+  {
+    extern struct vm_region *vm_region_find(struct addr_space *as, uint64_t va);
+    static int rdiag_n;
+    struct addr_space *tas = proc_table[next].as;
+    if (tas && rdiag_n < 5) {
+      uint64_t dv = target_sp - 320;
+      struct vm_region *rr = vm_region_find(tas, dv);
+      rdiag_n++;
+      {
+        extern void uart_puts(const char *s);
+        char rb[120];
+        int ri = 0;
+        const char *p1 = "[RESUME-DIAG] pid=";
+        while (*p1 && ri < 28) rb[ri++] = *p1++;
+        char td[12];
+        int ti = 0, v = proc_table[next].pid;
+        if (v < 0) { rb[ri++] = '-'; v = -v; }
+        if (v == 0) td[ti++] = '0';
+        while (v > 0 && ti < 11) { td[ti++] = (char)('0' + (v % 10)); v /= 10; }
+        while (ti > 0) rb[ri++] = td[--ti];
+        const char *p2 = rr ? " region=yes prot=" : " region=NONE (HOLE)";
+        while (*p2 && ri < 60) rb[ri++] = *p2++;
+        if (rr) {
+          v = (int)rr->prot;
+          char pd[8];
+          int pi = 0;
+          if (v == 0) pd[pi++] = '0';
+          while (v > 0 && pi < 7) { pd[pi++] = (char)('0' + (v % 10)); v /= 10; }
+          while (pi > 0) rb[ri++] = pd[--pi];
+        }
+        const char *p3 = " dest=0x";
+        while (*p3 && ri < 76) rb[ri++] = *p3++;
+        {
+          static const char hx[] = "0123456789ABCDEF";
+          uint64_t x = dv;
+          for (int sh = 60; sh >= 0 && ri < 94; sh -= 4)
+            rb[ri++] = hx[(x >> sh) & 0xF];
+        }
+        if (rr) {
+          const char *p4 = " covers=";
+          while (*p4 && ri < 104) rb[ri++] = *p4++;
+          int cov = (dv >= rr->base && dv + 8 <= rr->base + rr->len);
+          rb[ri++] = cov ? '1' : '0';
+        }
+        rb[ri++] = '\n';
+        rb[ri] = 0;
+        uart_puts(rb);
+      }
+    }
+  }
+  lock_audit_irq_exit();
+  kernel_preempt_reset();
+  extern void proclock_iretq_note(void);
+  proclock_iretq_note();
+#ifdef __x86_64__
+  uint64_t enter_rv = enter_user_space(&local_tf, target_sp);
+  if (enter_rv == 0) {
+    __atomic_store_n(&proc_table[next].state, PROC_STATE_EXITED, __ATOMIC_RELEASE);
+    set_current_process_pid(cpu, -1);
+    return;
+  }
+#else
+  enter_user_space(&local_tf, target_sp);
+#endif
+  resume_returned_halt(proc_table[next].pid, &local_tf);
+}
+
 void schedule(struct trap_frame *tf, int is_yield) {
+  (void)is_yield;
   if (!scheduler_started) return;
 
-  /* Lock-scope audit: this is the point where the thread stops running.  A
-   * spinlock held here is the wedge -- the holder may park and never release,
-   * and every other CPU then queues behind it.  Diagnostic only. */
+  /* Lock-scope audit: this is the point where the thread stops running. */
   lock_audit_block_point("schedule");
 
   uint32_t cpu = get_cpuid();
@@ -2574,49 +3368,31 @@ void schedule(struct trap_frame *tf, int is_yield) {
     return;
   /* C1-k6: a reschedule IPI sent to this CPU is being served now. */
   __atomic_store_n(&sched_tpc[cpu].kick_pending, 0, __ATOMIC_SEQ_CST);
-  /* Clear idle-poll flag before leaving idle (an IRQ may enter schedule()
-   * directly out of the haltpoll spin loop). */
+  /* Clear idle-poll flag before leaving idle. */
   __atomic_store_n(&sched_idle_poll[cpu].polling, 0u, __ATOMIC_SEQ_CST);
 
-  /* Run the WHOLE switch with interrupts disabled.  The -2/blocking-syscall
-     and yield paths enter via `syscall` (IF stays SET), so a timer
-     interrupt landing while enter_user_space is copying the resume frame
-     onto the target's stack re-enters the scheduler on top of the live
-     copy and can smash it (observed: iretq #GP with a garbage
-     RIP/CS/RFLAGS/RSP/SS frame -> silent triple fault, exactly the
-     x64 reboot-loop signature).  IRETQ restores IF from the resumed
-     frame, and every non-switch exit restores flags via irqrestore, so
-     IF=0 through the switch body is safe on all paths. */
+  /* Run the switch with interrupts disabled (see comment on iretq frame safety). */
   interrupts_disable();
 
-  uint64_t flags = spinlock_acquire_irqsave(&proc_lock);
-  int current_pid = cpu_current_pids[cpu];
-  int ru_prev = -1, ru_vol = -1; /* C1-k5: the switch being counted */
+  int current_pid = __atomic_load_n(&cpu_current_pids[cpu], __ATOMIC_ACQUIRE);
+  int ru_prev = -1, ru_vol = -1;
+  int taken_elsewhere = 0;
+  uint64_t park_d = 0;
 
-  if (current_pid >= 0) {
+  if (current_pid >= 0 && current_pid < MAX_PROCESSES) {
     struct process *cur = &proc_table[current_pid];
-    /* If another CPU has already claimed this process (it was set READY
-       by a waker and picked elsewhere while we were still executing the
-       block-to-schedule gap), it is no longer ours: do not touch its
-       state or context, or two CPUs would run and save over each
-       other's frames.  The scan below re-homes this CPU. */
-    int taken_elsewhere = 0;
     for (uint32_t c2 = 0; c2 < MAX_CPUS; c2++) {
-      if (c2 != cpu && cpu_current_pids[c2] == current_pid) {
+      if (c2 != cpu && __atomic_load_n(&cpu_current_pids[c2], __ATOMIC_ACQUIRE) == current_pid) {
         taken_elsewhere = 1;
         break;
       }
     }
 #ifdef __x86_64__
-    /* C6-p7b: this CPU is on the kernel task's own stack from here until
-       enter_user_space leaves it; pin it so no pick resumes the task in
-       that window (see kstack_pin_set).  A task some other CPU already
-       claims is running on this very stack right now: say so. */
     if (cur->is_kernel_process) {
       if (taken_elsewhere) {
         int other = -1;
         for (uint32_t c2 = 0; c2 < MAX_CPUS; c2++)
-          if (c2 != cpu && cpu_current_pids[c2] == current_pid)
+          if (c2 != cpu && __atomic_load_n(&cpu_current_pids[c2], __ATOMIC_ACQUIRE) == current_pid)
             other = (int)c2;
         kstack_share_report("owner", current_pid, other, cpu);
       }
@@ -2624,650 +3400,174 @@ void schedule(struct trap_frame *tf, int is_yield) {
     }
 #endif
     if (!taken_elsewhere) {
-      /* C1-k5: charge the slice ending here; remember whether a switch
-         away would be voluntary (blocked) or involuntary (still runnable). */
       ru_charge_locked(cur, cpu);
       ru_prev = current_pid;
-      if (cur->state == PROC_STATE_RUNNING)
+      int cur_st = __atomic_load_n(&cur->state, __ATOMIC_ACQUIRE);
+      if (cur_st == PROC_STATE_RUNNING)
         ru_vol = 0;
-      else if (cur->state == PROC_STATE_READY || cur->state == PROC_STATE_BLOCKED ||
-               cur->state == PROC_STATE_WAIT_SPAWN || cur->state == PROC_STATE_WAIT_CHILD ||
-               cur->state == PROC_STATE_FUTEX)
+      else if (cur_st == PROC_STATE_READY || cur_st == PROC_STATE_BLOCKED ||
+               cur_st == PROC_STATE_WAIT_SPAWN || cur_st == PROC_STATE_WAIT_CHILD ||
+               cur_st == PROC_STATE_FUTEX)
         ru_vol = 1;
-      if (cur->state == PROC_STATE_RUNNING) {
+
+      if (cur_st == PROC_STATE_RUNNING || cur_st == PROC_STATE_READY ||
+          cur_st == PROC_STATE_BLOCKED || cur_st == PROC_STATE_WAIT_SPAWN ||
+          cur_st == PROC_STATE_WAIT_CHILD || cur_st == PROC_STATE_FUTEX) {
         save_context(cur, tf);
-        proc_mark_ready(cur);
-      } else if (cur->state == PROC_STATE_READY) {
-        /* A wake raced the caller's block-to-schedule gap (the -2/EAGAIN
-           retry path sets BLOCKED, returns to the trap, which then calls
-           schedule(); a concurrent process_wakeup can flip BLOCKED back to
-           READY in that window).  The process is still executing here, so
-           its LIVE trap frame is authoritative: save it, or a resume would
-           restore a stale context and silently replay/skip syscalls
-           (observed: stress ping-pong protocol drift and shell-test
-           validation failures). */
-        save_context(cur, tf);
-      } else if (cur->state == PROC_STATE_BLOCKED || cur->state == PROC_STATE_WAIT_SPAWN
-                 || cur->state == PROC_STATE_WAIT_CHILD
-                 || cur->state == PROC_STATE_FUTEX) {
-        save_context(cur, tf);
+        cur->last_cpu = (int8_t)cpu;
       }
+
+      if (cur_st == PROC_STATE_RUNNING) {
+        int exp = PROC_STATE_RUNNING;
+        if (__atomic_compare_exchange_n(&cur->state, &exp, PROC_STATE_READY,
+                                        0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+          cur_st = PROC_STATE_READY;
+        } else {
+          cur_st = exp;
+        }
+        /* Enqueue while cpu_current_pids[cpu] still pins cur's slot so no
+         * concurrent reaper or picker can double-run or steal pre-push; then
+         * drop our CPU claim and kick remote target if needed. */
+        if (cur_st == PROC_STATE_READY) {
+          int8_t rc = __atomic_load_n(&cur->rq_cpu, __ATOMIC_SEQ_CST);
+          while (rc == -2) {
+            cpu_relax();
+            rc = __atomic_load_n(&cur->rq_cpu, __ATOMIC_SEQ_CST);
+          }
+          if (rc < 0) {
+            uint64_t om = sched_online_mask();
+            uint64_t allowed = __atomic_load_n(&cur->cpu_affinity, __ATOMIC_RELAXED) & om;
+            if (!allowed) allowed = om;
+            if (allowed & (1ULL << cpu))
+              sched_enqueue_on_cpu(cur, (int)cpu);
+            else
+              sched_enqueue_ready(cur);
+          }
+        }
+        set_current_process_pid(cpu, -1);
+        if (cur_st == PROC_STATE_READY) {
+          int8_t rc2 = __atomic_load_n(&cur->rq_cpu, __ATOMIC_ACQUIRE);
+          if (rc2 >= 0 && rc2 != (int8_t)cpu && rc2 < MAX_CPUS &&
+              __atomic_load_n(&cpu_current_pids[rc2], __ATOMIC_SEQ_CST) < 0) {
+            sched_kick_cpu((uint32_t)rc2);
+          }
+        }
+      } else {
+        set_current_process_pid(cpu, -1);
+        cur_st = __atomic_load_n(&cur->state, __ATOMIC_SEQ_CST);
+        if (cur_st == PROC_STATE_READY) {
+          int8_t rc = __atomic_load_n(&cur->rq_cpu, __ATOMIC_SEQ_CST);
+          while (rc == -2) {
+            cpu_relax();
+            rc = __atomic_load_n(&cur->rq_cpu, __ATOMIC_SEQ_CST);
+          }
+          if (rc < 0) {
+            uint64_t om = sched_online_mask();
+            uint64_t allowed = __atomic_load_n(&cur->cpu_affinity, __ATOMIC_RELAXED) & om;
+            if (!allowed) allowed = om;
+            if (allowed & (1ULL << cpu))
+              sched_enqueue_on_cpu(cur, (int)cpu);
+            else
+              sched_enqueue_ready(cur);
+          } else if (rc != (int8_t)cpu && rc < MAX_CPUS &&
+                     __atomic_load_n(&cpu_current_pids[rc], __ATOMIC_SEQ_CST) < 0) {
+            sched_kick_cpu((uint32_t)rc);
+          }
+        } else if (cur_st == PROC_STATE_BLOCKED || cur_st == PROC_STATE_FUTEX) {
+          park_d = proc_deadline_us(cur);
+        }
+      }
+    } else {
+      set_current_process_pid(cpu, -1);
     }
   }
 
+  /* Cover park deadline / expire due sleepers only when actually needed. */
   {
-    /* C1-k6: a thread that parks here with a deadline gets a one-shot
-       covering it (unless some CPU's one-shot already does). */
     uint64_t now_us = timer_get_us();
-    if (current_pid >= 0) {
-      struct process *pk = &proc_table[current_pid];
-      if (pk->state == PROC_STATE_BLOCKED || pk->state == PROC_STATE_FUTEX) {
-        uint64_t d = proc_deadline_us(pk);
-        hrt_cover_locked(cpu, d, now_us);
-        if (d && (!sleep_next_us || d < sleep_next_us)) sleep_next_us = d;
+    uint64_t snx = __atomic_load_n(&sleep_next_us, __ATOMIC_RELAXED);
+    uint64_t sfu = __atomic_load_n(&sleep_full_us, __ATOMIC_RELAXED);
+    if (park_d || (snx && now_us >= snx) ||
+        now_us - sfu >= 10000 || now_us < sfu) {
+      uint64_t pflags = spinlock_acquire_irqsave(&proc_lock);
+      if (park_d) {
+        hrt_cover_locked(cpu, park_d, now_us);
+        if (!sleep_next_us || park_d < sleep_next_us) sleep_next_us = park_d;
       }
+      if ((sleep_next_us && now_us >= sleep_next_us) ||
+          now_us - sleep_full_us >= 10000 || now_us < sleep_full_us)
+        (void)process_check_sleeping_us(now_us, 0, 0);
+      spinlock_release_irqrestore(&proc_lock, pflags);
     }
-    if ((sleep_next_us && now_us >= sleep_next_us) ||
-        now_us - sleep_full_us >= 10000 || now_us < sleep_full_us)
-      (void)process_check_sleeping_us(now_us, 0, 0);
   }
 
-  /* C1-k6 round 2: a deferred sync wake.  If this CPU's thread is parking,
-     the woken slot is this pick (below); otherwise it gets its IPI now. */
+  /* C1-k6 round 2: deferred sync wake (respecting cpu_affinity). */
   {
     int ds = __atomic_exchange_n(&sched_tpc[cpu].defer_slot, 0, __ATOMIC_RELAXED) - 1;
-    if (ds >= 0) {
+    if (ds >= 0 && ds < MAX_PROCESSES) {
+      int cur_st2 = (current_pid >= 0 && current_pid < MAX_PROCESSES)
+                        ? __atomic_load_n(&proc_table[current_pid].state, __ATOMIC_RELAXED)
+                        : PROC_STATE_FREE;
       int parking = current_pid >= 0 &&
-                    proc_table[current_pid].state != PROC_STATE_RUNNING &&
-                    proc_table[current_pid].state != PROC_STATE_READY;
-      if (parking && proc_table[ds].state == PROC_STATE_READY && !hrt_boost_idx[cpu]) {
+                    cur_st2 != PROC_STATE_RUNNING &&
+                    cur_st2 != PROC_STATE_READY;
+      if (parking &&
+          __atomic_load_n(&proc_table[ds].state, __ATOMIC_ACQUIRE) == PROC_STATE_READY &&
+          (__atomic_load_n(&proc_table[ds].cpu_affinity, __ATOMIC_RELAXED) & (1ULL << cpu)) &&
+          !hrt_boost_idx[cpu]) {
         hrt_boost_idx[cpu] = ds + 1;
         sched_sync_local++;
       } else {
         sched_sync_ipi++;
-        sched_wake_idle_cpu();
+        if (__atomic_load_n(&proc_table[ds].state, __ATOMIC_ACQUIRE) == PROC_STATE_READY)
+          sched_wake_idle_cpu_for(ds);
       }
     }
   }
 
-  /* C1-k6: the slot the one-shot just woke on this CPU is tried first. */
+  /* C1-k6: the slot the one-shot / sync-wake just woke on this CPU. */
   int hrt_boost = hrt_boost_idx[cpu] - 1;
   hrt_boost_idx[cpu] = 0;
 
   while (1) {
-    int next = -1;
-    int current_search_pid = (current_pid >= 0) ? current_pid : 0;
-    if (hrt_boost >= 0 && hrt_boost < MAX_PROCESSES &&
-        proc_table[hrt_boost].state == PROC_STATE_READY) {
-      /* the loop starts at current_search_pid + 1 */
-      current_search_pid = (hrt_boost + MAX_PROCESSES - 1) % MAX_PROCESSES;
-    }
+    int next = sched_pick_next(cpu, hrt_boost);
     hrt_boost = -1;
-    uint64_t pick_hint[PROC_HINT_WORDS];
-    int pick_full = sched_hint_snapshot_locked(pick_hint, timer_get_us());
-    for (int i = 1; i <= MAX_PROCESSES; i++) {
-      int idx = (current_search_pid + i) % MAX_PROCESSES;
-      /* C1-k6 round 2: only slots the READY hint names (or all, on the
-         10 ms full scan); the state of every other PCB is not touched. */
-      if (!hint_test(pick_hint, idx) || !hint_check_locked(idx, pick_full))
-        continue;
-      /* GB-057: never pick a BROKEN user slot -- one with no address space AND no
-         physical base to overlay.
-
-         The exec path leaves the exec'ing process with no AS for a long window
-         (teardown + create + image map + region inserts, interrupts enabled), and
-         a pick in that window takes the `else` branch below --
-         mmu_switch_user_mapping with `user_phys_base` (0 for a v2 slot) -- and
-         restores into a frame built for physical 0, which is how a CPU ends up
-         executing at address 7 (probe22: `vector=6 rip=0x0000000000000007 pid=28
-         PIPETEST.BIN`; FORKTEST pid=25 took a wild RIP the same way).
-
-         BOTH conditions are required, and the second one matters: a **v1** process
-         legitimately has `as == 0` with a valid `user_phys_base`, and the overlay
-         branch below is the correct resume path for it.  Skipping on `as == 0`
-         alone would starve the entire native/v1 track -- a fix worse than the bug.
-         Only a slot with neither an AS nor a physical base is unrecoverable.
-
-         Skipping is self-clearing: the exec'ing process is not blocked (it
-         completes on its own CPU), so the slot becomes pickable as soon as its new
-         AS is installed.  Reported (latched) because a silent skip is
-         indistinguishable from a scheduling bug. */
-      if (!proc_table[idx].is_kernel_process && !proc_table[idx].as &&
-          proc_table[idx].user_phys_base == 0) {
-        if (!noas_reported) {
-          noas_reported = 1;
-          uart_puts("[NOAS] skipping USER slot with no address space: slot=");
-          print_int(idx);
-          uart_puts(" pid=");
-          print_int(proc_table[idx].pid);
-          uart_puts(" state=");
-          print_int((int)proc_table[idx].state);
-          uart_puts(" ");
-          uart_puts(proc_table[idx].name);
-          uart_puts(" -- mid-exec AS swap; will be pickable when its AS is back\n");
-        }
-        continue;
-      }
-      /* GB-057: is the frame we are about to hand this process a plausible one?
-
-         The resume sites are interrupt-atomic and that race is documented and
-         handled (a timer tick in the 296-byte window clobbers the copied frame and
-         "the iretq pops garbage"), so a garbage frame surviving to the resume is
-         not that bug -- it is upstream corruption of `context[]`, i.e. the
-         save/restore race the claim guard above describes ("torn cross-process
-         register frames").
-
-         Measured (probe24): SMPTEST.BIN took `vector=6 rip=0x0000000000000007`
-         with `age_ms=219005` and a frame whose stack slots were all zero -- a
-         process resumed into a frame that was never properly written, then stuck
-         for 3.6 minutes before the fault was noticed.
-
-         elr (context[31], the ARM-position field both arches share) is the field
-         that would be wrong: a user process must resume into its own image, so
-         anything below the first page or above the kernel base is nonsense. */
-      {
-        extern volatile uint64_t sched_badelr_seen;
-        uint64_t elr = proc_table[idx].context[31];
-        /* The gap between the x64 kernel's load base and the user VA base is
-           where no legal user entry point can live.  Getting this range wrong is
-           what my first version did: it used the kernel base as the upper bound
-           and so flagged EVERY healthy resume (elr=0x1000000000, the user image
-           base itself), burning the 20-line cap on false positives and going
-           blind exactly when the real one -- elr=0x7 -- occurred.  The same
-           failure mode as the holder reporter's lifetime cap: a noisy instrument
-           with a budget is worse than no instrument. */
-        int implausible = (elr < 0x1000u) ||
-                          (elr >= 0x70000000u && elr < USER_VA_BASE);
-        /* H4-kglitch: a compat (Linux-ABI) process maps below USER_VA_BASE
-           too -- the game's PE image runs at 0x140000000 -- so the band
-           alone flagged every busy PE thread and spent the 20-row budget on
-           healthy resumes.  An elr inside one of the slot's own AS regions is
-           a legal resume (linux_probe_badelr). */
-        if (implausible && elr >= 0x1000u && proc_table[idx].as &&
-            vm_region_find(proc_table[idx].as, elr))
-          implausible = 0;
-        if (!proc_table[idx].is_kernel_process && implausible) {
-          if (sched_badelr_seen < 20) {
-            sched_badelr_seen++;
-            uart_puts("[BADELR] picking a user slot with an implausible frame.elr=");
-            uart_print_hex(elr);
-            uart_puts(" slot=");
-            print_int(idx);
-            uart_puts(" pid=");
-            print_int(proc_table[idx].pid);
-            uart_puts(" sp=");
-            uart_print_hex(proc_table[idx].context[33]);
-            uart_puts(" ");
-            uart_puts(proc_table[idx].name);
-            uart_puts("\n");
-          }
-        }
-      }
-      /* Claim guard (the picking half of `taken_elsewhere` above): a
-         READY process may still be EXECUTING on another CPU -- a waker
-         flipped its parked state back to READY while its owner was still
-         in the block-to-schedule gap and its LIVE trap frame has not been
-         saved yet.  Picking it here would resume a stale context (the
-         owner's older save) while the owner still runs it: that window
-         produced the observed torn cross-process register frames, replayed
-         syscalls with garbage args (e.g. set_tls x0 = small constants) and
-         TPIDR_EL0 = 0 resumes.  Leave such a process to its owner, whose
-         schedule() saves the live frame and re-homes the claim; pick only
-         processes no other CPU currently claims. */
-      int claimed_elsewhere = 0;
-      for (uint32_t c2 = 0; c2 < MAX_CPUS; c2++) {
-        if (c2 != cpu && cpu_current_pids[c2] == idx) {
-          claimed_elsewhere = 1;
-          break;
-        }
-      }
-      if (claimed_elsewhere)
-        continue;
-#ifdef __x86_64__
-      /* C6-p7b: never resume a kernel task while the CPU that gave it up is
-         still on its stack (kstack_pin_set): wait for enter_user_space. */
-      if (proc_table[idx].is_kernel_process && kstack_pin_holder(idx, cpu) >= 0) {
-        kstack_pin_skips++;
-        continue; /* its giver is still on its stack: next pass */
-      }
-#endif
-      /* GB-057: an unresumable slot must be SKIPPED, not resumed.
-
-         A user slot with no address space AND no v1 block cannot be resumed by
-         either branch below: the v2 path needs `as`, the legacy path needs
-         `user_phys_base`, and for a v2 slot that field is 0 by construction
-         (process.c:116 sets it only for v1).  The window is real: the v2 exec
-         path (program_loader.c) clears `grp->as` outside proc_lock for the whole
-         rebuild, because the AS pool is pid-indexed and the replacement cannot
-         exist while the old one does.
-
-         Measured consequence of not guarding here: the CPU took the legacy
-         branch with base 0, installed an overlay for physical address 0, resumed
-         the process into a garbage frame and executed at RIP=0x7 -- #UD, dump,
-         halt, with proc_lock held, which froze all eight CPUs.
-
-         Skipping is the honest failure: the slot cannot run either way, and
-         skipping it leaves a live machine with a report instead of a dead one
-         with a dump.  The report is rate-limited so a persistent window cannot
-         flood the console it is reporting on. */
-      if (!proc_table[idx].is_kernel_process && proc_table[idx].as == 0 &&
-          proc_table[idx].user_phys_base == 0) {
-        static volatile uint32_t unresumable_shouts;
-        if (unresumable_shouts < 8) {
-          extern void panic_puts(const char *s);
-          extern void panic_print_hex(uint64_t v);
-          unresumable_shouts++;
-          panic_puts("[KERNEL] refusing to resume slot ");
-          panic_print_hex((uint64_t)idx);
-          panic_puts(": no address space (v2 exec window?) -- skipped\n");
-        }
-        continue;
-      }
-      /* GB-145 ghost detector: a thread must never be picked when its group
-         anchor is already gone.  A resurrected member (thread_create racing
-         group teardown) still carries the anchor's freed AS; resuming it
-         installs a dangling address space, and the next instruction fetch
-         lands wherever that CR3 maps (measured: NVMe MMIO, KVM emulation
-         failure, guest frozen).  Skip it and say so instead of dying. */
-      if (proc_table[idx].is_thread) {
-        int tg = proc_table[idx].tgid;
-        int dead = (tg <= 0 || tg >= MAX_PROCESSES) ||
-                   proc_table[tg].state == PROC_STATE_FREE ||
-                   proc_table[tg].state == PROC_STATE_EXITED ||
-                   proc_table[tg].state == PROC_STATE_THREAD_DONE;
-        if (dead) {
-          static volatile uint32_t ghost_shouts;
-          if (ghost_shouts < 8) {
-            ghost_shouts++;
-            uart_puts("[GB145-GHOST] skipping thread slot=");
-            print_int(idx);
-            uart_puts(" pid=");
-            print_int(proc_table[idx].pid);
-            uart_puts(" tgid=");
-            print_int(tg);
-            uart_puts(" anchor_state=");
-            print_int((tg > 0 && tg < MAX_PROCESSES) ? (int)proc_table[tg].state : -1);
-            uart_puts("\n");
-          }
-          continue;
-        }
-      }
-      next = idx;
-      break;
-    }
 
     if (next >= 0) {
-      set_current_process_pid(cpu, next);
-#ifdef __x86_64__
-      /* C6-p7b: resuming the pinned task ourselves is the plain yield case
-         (its resume relocates onto its own stack top); not a share. */
-      if (cpu_locals[cpu].kstack_pin == (uint64_t)(next + 1))
-        kstack_pin_clear(cpu);
-#endif
-      /* C1-k5: count the switch away from ru_prev (once), stamp the slice. */
-      if (ru_prev >= 0 && next != ru_prev)
-        ru_count_switch_locked(ru_prev, ru_vol);
+      sched_resume_task(cpu, next, ru_prev, ru_vol);
       ru_prev = -1;
-      ru_slice_t0[cpu] = timer_get_us();
-      /* WK-3 (draft 0008): liveness heartbeat on every claim, not just
-         the idle path.  The heartbeat proves a CPU is alive; the idle
-         reaper wastes a RUNNING slot whose every claimer heartbeat is
-         stale (>= ~2 s).  But the heartbeat was only refreshed when a CPU
-         went IDLE, so a CPU that runs ONE process for a >2 s user-mode
-         stretch never refreshed it, and the reaper could DISPOSE a
-         genuinely running process (caught mid-malloc-ladder on-device).
-         Any CPU actively running or claiming a process proves the OS is
-         alive; refresh here on each claim. */
-      cpu_heartbeat_ms[cpu] = timer_get_ms();
-      __atomic_store_n(&sched_last_pick_ms, cpu_heartbeat_ms[cpu], __ATOMIC_RELAXED);
-      proc_table[next].state = PROC_STATE_RUNNING;
-      /* C1-k6 round 2: resuming a context ends every trap this CPU had
-         open (the switch never returns through them). */
-      sched_tpc[cpu].trap_depth = 0;
-      sched_tpc[cpu].trap_sys = 0;
-      struct trap_frame local_tf;
-      restore_context(&proc_table[next], &local_tf);
-
-      extern char __stack_top;
-      uint64_t target_sp = (uint64_t)&__stack_top - cpu * 0x10000 - 4096;
-#ifdef __x86_64__
-      /* GB-068 FIX: target_sp must be the RESUMED TASK's stack, not this CPU's.
-         It was initialised to the per-CPU kernel stack and only ever
-         `arch_set_user_sp(park)` was called in the kernel branch -- target_sp
-         itself was never reassigned. enter_user_space places the initial
-         argument block at target_sp and points rdi at it, so EVERY process was
-         handed a kernel stack address: measured [WINDUMP] rdi40=0x755DDBC8 with
-         tsp=0x755DDBF0 (rdi = tsp - 0x28) while c33 said the real user stack was
-         0x17FFFFFFF8. The program then dereferenced argv in the kernel stack,
-         which is not mapped in its CR3 -> the memory fault at VA in the 0x755..
-         range with rdi holding a kernel pointer. That is the whole of the
-         "context[31] kernel RIP with user CS" mystery: the frame was fine, the
-         STACK POINTER was not.
-         For a user process context[33] is the user stack top; for a kernel task
-         it is the interrupted RSP. Both cases want the same thing here. */
-      {
-        uint64_t own_sp = proc_table[next].context[33];
-        if (own_sp) target_sp = own_sp;
-      }
-      /* Every kernel task resumes on its OWN stack: context[33] is the
-         interrupted RSP for a preempted task (the frame's RSP slot,
-         saved by save_context) and user_phys_base + USER_REGION_SIZE -
-         0x1000 for a fresh one.  Never park a kernel task on this CPU's
-         per-CPU kernel stack: the next context descending it would
-         overwrite the parked task's live frames. */
-      if (proc_table[next].is_kernel_process) {
-        uint64_t park = proc_table[next].context[33];
-        arch_set_user_sp(park);
-        dbgpark(park);
-      }
-#endif
-      /* P2.2 (S2): a v2 slot switches by AS (TTBR0/CR3 + mode-change
-         flush); a v1 slot keeps the legacy overlay rewrite path. */
-      if (proc_table[next].as)
-        vm_arch_switch(proc_table[next].as);
-      else
-        mmu_switch_user_mapping(proc_table[next].user_phys_base);
-      /* The resume must be interrupt-atomic: the frame window
-         [target_sp-296, target_sp) is copied and iretq'd right here, and a
-         timer tick landing in that window pushes a frame onto the same
-         stack, clobbering the copied window -> the iretq pops garbage (the
-         rare kernel-mode #GP/#PF at the resume tail, exaggerated by the
-         per-core 100 Hz LVT timers).  Release the lock with IF=0 and let
-         the iretq restore the target's own RFLAGS. */
-      interrupts_disable();
-      spinlock_release(&proc_lock);
-#ifdef __x86_64__
-      /* x64 user resume runs ON the user stack at CPL0: enter_user_space
-         copies its frame to [target_sp-320, target_sp-24), moves RSP to
-         target_sp-616 and calls C from there.  A page below the user SP that
-         the process never touched is demand-zero and NOT resident; a #PF
-         with RSP on it cannot be delivered (#DF -> triple fault, the VM
-         resets).  GB-068 pre-faults the top of a FRESH stack (spawn, and now
-         exec); a forked child or a process preempted near a page boundary has
-         the same exposure.  Materialize the window here, outside proc_lock
-         (vm_touch takes vm_lock; it never sleeps for a stack page).
-         Observed: IceWM fork()+exec of HBHOST.BIN reset the VM (icewm.md §9). */
-      if (proc_table[next].as && !proc_table[next].is_kernel_process &&
-          vm_range_is_user(proc_table[next].as, target_sp - 0x1000, 0x1000)) {
-        uint64_t lo = (target_sp - 0x1000) & ~0xFFFULL;
-        (void)vm_range_ok(&proc_table[next], lo, target_sp - lo, /*write=*/1);
-      }
-#endif
-
-      /* P5 S3 (D8.4a/b): the resume boundary — timer-preempt resume of a
-         leader and the restart of a parked slice.  The resumed AS is
-         installed (vm_arch_switch above), so a planted handler frame lands
-         in the right address space; a rewound blocked-park restart defers
-         to its own trap exit (D8.4b). */
-      process_signal_resume_deliver(&proc_table[next], &local_tf);
-
-      /* M6/L36: enter_user_space plants the user RSP from gs:[24] (the
-         per-CPU user_sp[] that restore_context just set from context[33]),
-         NOT from the frame's own lr slot.  A resumed frame whose lr and
-         context[33] disagree therefore re-enters user code on a different
-         stack than the one it was interrupted on -- the exact shape of an
-         8-byte skew at Mono's next trampoline.  Report the disagreement. */
-      /* x64-only: reads the frame's cs, a field only the x86_64 trap_frame
-         has (the aarch64 resume path has no iretq frame to compare). */
-#if defined(__x86_64__)
-      if ((local_tf.cs & 3) == 3) {
-        extern int linux_compat_resume_check(int, uint64_t, uint64_t)
-            __attribute__((weak));
-        if (linux_compat_resume_check)
-          (void)linux_compat_resume_check(proc_table[next].pid, local_tf.lr,
-                                          arch_get_user_sp());
-      }
-#endif /* __x86_64__ */
-
-#ifdef __x86_64__
-      extern uint64_t enter_user_space(struct trap_frame *tf, uint64_t target_sp);
-#else
-      extern void enter_user_space(struct trap_frame *tf, uint64_t target_sp);
-#endif
-      extern void resume_mark(int pid, uint64_t target_sp);
-      resume_mark(proc_table[next].pid, target_sp);
-      /* M6/L37: the user-mode resume writes its 37-qword frame image onto the
-         TASK'S OWN USER STACK at [target_sp-320, target_sp-24).  That window
-         covers 104 of the 128 bytes the psABI reserves below RSP for a leaf
-         function's live data, so every timer preemption silently overwrote a
-         live red-zone local of the interrupted function -- the mechanism that
-         produced `mov -0x50(%rsp),%rdi -> 0x17FFFFB378` (the thread's own SP)
-         in UnityPlayer+0x91b10e.  Rule 51 fixed the signal frame's copy of
-         this bug; this is the resume path's copy of it, which rule 51 did not
-         touch.  The scratch region does NOT have to end at target_sp: iretq
-         takes the resumed RSP from the frame's own RSP slot, so the window can
-         sit below the red zone (see the `lea rdi, [r13 - 448]` note in
-         enter_user_space).  This row records the geometry for every user
-         resume and a counter, so "the writer is always active" is a number,
-         not an inference. */
-      /* x64-only for the same reason: the resume ring window is the iretq
-         frame image enter_user_space writes. */
-#if defined(__x86_64__)
-      if ((local_tf.cs & 3) == 3) {
-        extern void resume_ring_note(int pid, uint64_t target_sp,
-                                     uint64_t frame_lr);
-        resume_ring_note(proc_table[next].pid, target_sp, local_tf.lr);
-        {
-          static int rc_rows, rc_hits;
-          /* Geometry of the window enter_user_space is about to write.  Keep
-             RESUME_RZ_SKIP in sync with the `lea rdi, [r13 - 448]` below
-             (448 = RESUME_RZ_SKIP + 320). */
-          /* The copy is 296 bytes and the iretq stamping writes five more
-             slots up to [rsp+320) == target_sp(-skip), so the window really is
-             [tsp-skip-320, tsp-skip). */
-          uint64_t win_hi = target_sp - PROCESS_RESUME_RZ_SKIP;
-          int bad = (win_hi > target_sp - 128) ? 1 : 0;
-          rc_hits += bad;
-          rc_rows++;
-          if (rc_rows <= 8 || (rc_rows & 0xFFFF) == 0) {
-            extern void uart_puts(const char *s);
-            char cb[128];
-            int ci = 0;
-            const char *p1 = "[RESUME-RZ] pid=";
-            while (*p1) cb[ci++] = *p1++;
-            char td[12];
-            int ti = 0, v = proc_table[next].pid;
-            if (v == 0) td[ti++] = '0';
-            while (v > 0 && ti < 11) { td[ti++] = (char)('0' + (v % 10)); v /= 10; }
-            while (ti > 0) cb[ci++] = td[--ti];
-            const char *p2 = " tsp=";
-            while (*p2) cb[ci++] = *p2++;
-            static const char hx3[] = "0123456789ABCDEF";
-            uint64_t u = target_sp;
-            for (int sh = 60; sh >= 0; sh -= 4)
-              cb[ci++] = hx3[(u >> sh) & 0xF];
-            const char *p3 = " win_lo=";
-            while (*p3) cb[ci++] = *p3++;
-            u = target_sp - PROCESS_RESUME_RZ_SKIP - 320;
-            for (int sh = 60; sh >= 0; sh -= 4)
-              cb[ci++] = hx3[(u >> sh) & 0xF];
-            const char *p4 = " win_hi=";
-            while (*p4) cb[ci++] = *p4++;
-            u = win_hi;
-            for (int sh = 60; sh >= 0; sh -= 4)
-              cb[ci++] = hx3[(u >> sh) & 0xF];
-            const char *p5 = " redzone_hit=";
-            while (*p5) cb[ci++] = *p5++;
-            cb[ci++] = bad ? '1' : '0';
-            const char *p6 = " bad_total=";
-            while (*p6) cb[ci++] = *p6++;
-            ti = 0; v = rc_hits;
-            if (v == 0) td[ti++] = '0';
-            while (v > 0 && ti < 11) { td[ti++] = (char)('0' + (v % 10)); v /= 10; }
-            while (ti > 0) cb[ci++] = td[--ti];
-            const char *p7 = " resumes=";
-            while (*p7) cb[ci++] = *p7++;
-            ti = 0; v = rc_rows;
-            if (v == 0) td[ti++] = '0';
-            while (v > 0 && ti < 11) { td[ti++] = (char)('0' + (v % 10)); v /= 10; }
-            while (ti > 0) cb[ci++] = td[--ti];
-            cb[ci++] = '\n';
-            cb[ci] = 0;
-            uart_puts(cb);
-          }
-        }
-      }
-#endif /* __x86_64__ */
-      /* GB-057: the parked cores were recorded with rflags=0x10046 -- IF (0x200)
-         CLEAR -- in the frame that iretq restores.  A user process resumed with
-         IF=0 can never be preempted by the timer: age_ms climbs for ever, the
-         watchdog cannot see the core, and there is no fault, no lock and no
-         panic to report.  Print the frame's flags and force IF on, because a
-         user-mode resume frame must always allow interrupts. */
-      {
-        extern void uart_puts(const char *s);
-        static int spsr_n;
-        if (spsr_n < 5) {
-          spsr_n++;
-          char sb[96];
-          int si = 0;
-          const char *p1 = "[RESUME-SPSR] pid=";
-          while (*p1 && si < 22) sb[si++] = *p1++;
-          char td[12];
-          int ti = 0, v = proc_table[next].pid;
-          if (v == 0) td[ti++] = '0';
-          while (v > 0 && ti < 11) { td[ti++] = (char)('0' + (v % 10)); v /= 10; }
-          while (ti > 0) sb[si++] = td[--ti];
-          const char *p2 = " spsr=0x";
-          while (*p2 && si < 34) sb[si++] = *p2++;
-          static const char hx3[] = "0123456789ABCDEF";
-          for (int sh = 28; sh >= 0 && si < 50; sh -= 4)
-            sb[si++] = hx3[((uint64_t)local_tf.spsr >> sh) & 0xF];
-          const char *p3 = " IF=";
-          while (*p3 && si < 56) sb[si++] = *p3++;
-          sb[si++] = (local_tf.spsr & 0x200) ? '1' : '0';
-          sb[si++] = '\n';
-          sb[si] = 0;
-          uart_puts(sb);
-        }
-        /* The fix, applied unconditionally: user-mode resume always runs with
-           interrupts enabled.  RF is cleared too -- it suppresses breakpoints and
-           has no business in a restored user frame. */
-        local_tf.spsr = (local_tf.spsr | 0x200) & ~0x10000ULL;
-      }
-      /* GB-057 (measurement only, no behaviour change): the resume copy writes
-         296 bytes to [target_sp-320, target_sp) and that page was measured NOT
-         PRESENT (vec=14 err=0x2 cr2=target_sp-0x140).  The open question is WHY:
-         is there no region covering that address (HOLE), or is the region there
-         with a protection that excludes writes (PROT)?  That distinction decides
-         the fix, and it is one lookup under proc_lock -- which schedule() holds.
-         Capped at 5 reports and emitted as ONE buffered line (GB-097). */
-      {
-        extern struct vm_region *vm_region_find(struct addr_space *as, uint64_t va);
-        static int rdiag_n;
-        struct addr_space *tas = proc_table[next].as;
-        if (tas && rdiag_n < 5) {
-          uint64_t dv = target_sp - 320;
-          struct vm_region *rr = vm_region_find(tas, dv);
-          rdiag_n++;
-          {
-            /* GB-097: panic_puts takes NO lock, so a single buffered write
-               through it is still not atomic -- measured: this very line came
-               out as "[RESUME-3D IbAlGoc]k _piiddx==2- 1r\re" interleaved with
-               process_create's output.  "Build the record, emit it once" only
-               buys atomicity on the LOCKED sink.  This diagnostic can afford to
-               block, so it uses uart_puts. */
-            extern void uart_puts(const char *s);
-            char rb[120];
-            int ri = 0;
-            const char *p1 = "[RESUME-DIAG] pid=";
-            while (*p1 && ri < 28) rb[ri++] = *p1++;
-            char td[12];
-            int ti = 0, v = proc_table[next].pid;
-            if (v < 0) { rb[ri++] = '-'; v = -v; }
-            if (v == 0) td[ti++] = '0';
-            while (v > 0 && ti < 11) { td[ti++] = (char)('0' + (v % 10)); v /= 10; }
-            while (ti > 0) rb[ri++] = td[--ti];
-            const char *p2 = rr ? " region=yes prot=" : " region=NONE (HOLE)";
-            while (*p2 && ri < 60) rb[ri++] = *p2++;
-            if (rr) {
-              v = (int)rr->prot;
-              char pd[8];
-              int pi = 0;
-              if (v == 0) pd[pi++] = '0';
-              while (v > 0 && pi < 7) { pd[pi++] = (char)('0' + (v % 10)); v /= 10; }
-              while (pi > 0) rb[ri++] = pd[--pi];
-            }
-            const char *p3 = " dest=0x";
-            while (*p3 && ri < 76) rb[ri++] = *p3++;
-            {
-              static const char hx[] = "0123456789ABCDEF";
-              uint64_t x = dv;
-              for (int sh = 60; sh >= 0 && ri < 94; sh -= 4)
-                rb[ri++] = hx[(x >> sh) & 0xF];
-            }
-            if (rr) {
-              const char *p4 = " covers=";
-              while (*p4 && ri < 104) rb[ri++] = *p4++;
-              int cov = (dv >= rr->base && dv + 8 <= rr->base + rr->len);
-              rb[ri++] = cov ? '1' : '0';
-            }
-            rb[ri++] = '\n';
-            rb[ri] = 0;
-            uart_puts(rb);
-          }
-        }
-      }
-      /* The incoming context is NOT inside the interrupt handler that may
-      * have called us: that frame belongs to the thread we switch away from.
-      * Clear the per-CPU IRQ-context flag, or the new thread runs with
-      * "in IRQ" stuck on and an ordinary blocking lock looks like a
-      * MUTEX-IN-IRQ defect (observed: a false hit on fat_lock wedged the
-      * integration tier).  The outgoing thread's epilogue clears it again. */
-      lock_audit_irq_exit();
-      /* per-CPU: never hand an open section to the next context */
-      kernel_preempt_reset();
-      extern void proclock_iretq_note(void);
-      proclock_iretq_note();
-#ifdef __x86_64__
-      uint64_t enter_rv = enter_user_space(&local_tf, target_sp);
-      if (enter_rv == 0) {
-        /* GB-245: the in-asm pre-flight refused this resume target (a hole
-           for the frame's CS).  Quarantine the slot and let schedule() pick
-           the next one; the CPU must not iretq into the hole.  proc_lock was
-           released at the resume boundary, so re-take it before continuing. */
-        spinlock_acquire(&proc_lock);
-        proc_table[next].state = PROC_STATE_EXITED;
-        set_current_process_pid(cpu, -1);
-        continue;
-      }
-#else
-      enter_user_space(&local_tf, target_sp);
-#endif
-      /* GB-060 (cheap half): a resume call that returns is a defect --
-         enter_user_space iretqs into the target and must never come back.  The
-         bare `while (1);` that used to be here lost a CPU with no trace at all,
-         which is the same silence that made five GB-057 probe runs look like
-         five different failures.  Report first, through the COM1 raw sink (it
-         takes no lock, so it cannot deadlock the console it is reporting on). */
-      resume_returned_halt(proc_table[next].pid, &local_tf);
+      continue; /* only reached if GB-245 pre-flight refused */
     }
 
-    /* C1-k5: going idle is a switch away from ru_prev too (counted once). */
+    /* Going idle: count the switch away from ru_prev once. */
     if (ru_prev >= 0) {
       ru_count_switch_locked(ru_prev, ru_vol);
       ru_prev = -1;
     }
     ru_slice_t0[cpu] = 0;
 
-    // No ready processes. Check if any are still alive.
-    // GB-057-a: a BLOCKED slot is alive only while it has a possible waker. Stamp
-    // the first observation, exclude after the budget, and say so by name -- a
-    // wave that loses a test silently is worse than a wave that halts.
-    /* GB-179: no READY work left -- reap parked slots here too, so the table
-       drains on the idle path instead of waiting for a spawn.  proc_lock is
-       held; process_still_running() keeps a slot whose CPU has not switched
-       away yet, so the last exit per CPU parks briefly and is freed next round. */
+    uint64_t flags = spinlock_acquire_irqsave(&proc_lock);
+    /* Fallback: catch any READY slot whose caller bypassed proc_mark_ready(). */
+    int repaired = 0;
+    for (int i = 0; i < MAX_PROCESSES; i++) {
+      if (proc_table[i].state == PROC_STATE_READY &&
+          __atomic_load_n(&proc_table[i].rq_cpu, __ATOMIC_ACQUIRE) == -1 &&
+          !process_still_running(i)) {
+        sched_enqueue_ready(&proc_table[i]);
+        repaired = 1;
+      }
+    }
+    if (repaired) {
+      spinlock_release_irqrestore(&proc_lock, flags);
+      continue;
+    }
+
     proc_reap_parked_locked();
     int any_alive = 0;
     {
       uint64_t now_l = timer_get_ms();
       if (now_l == 0)
-        now_l = 1; /* a zero stamp means "never observed", so never stamp zero */
-      /* GB-057 (Coordinator, 2026-10-26): bounded report for [DEADCLAIM] below.
-         A slot excluded every idle iteration would otherwise flood the console
-         it is reporting on; eight lines is enough to name every offender on an
-         8-CPU machine. */
+        now_l = 1;
       static int deadclaim_reported;
       for (int i = 0; i < MAX_PROCESSES; i++) {
         int st = proc_table[i].state;
@@ -3296,31 +3596,13 @@ void schedule(struct trap_frame *tf, int is_yield) {
                   " -- blocked past the wave budget with no possible waker: "
                   "excluded from the wave-end predicate (the slot is NOT reaped)\n");
             }
-            continue; /* cannot make progress, so it is not live work */
+            continue;
           }
         }
         if (proc_table[i].state != PROC_STATE_FREE &&
             proc_table[i].state != PROC_STATE_EXITED &&
             proc_table[i].state != PROC_STATE_ALLOCATED &&
             proc_table[i].state != PROC_STATE_THREAD_DONE) {
-          /* GB-057 (Coordinator, 2026-10-26): a RUNNING slot whose ONLY claimer
-             is a CPU that recorded its own halt can never run again, so counting
-             it as live work makes the wave-end predicate unreachable.  Measured
-             on origin/main a42ade1, intel T3, 8 CPUs: CPUs 2 and 6 each printed
-             `resume call RETURNED (must never happen)` -- the resume path then
-             stopped them via cpu_halt_record() -- and the two slots they still
-             claimed (pids 15 and 20) sat RUNNING for the rest of the run while
-             the other six CPUs idled in safe_wfi.  [IDLESTUCK] showed exactly
-             that: `c2=15/0 c6=20/0 ... c0=-1/3344` (two claim counters frozen at
-             /0, six climbing), and the tier never printed `System halt`.
-
-             This is the same rule GB-060 already applies to LOCKS -- a halted
-             owner's resource is not live -- applied to process slots, and it
-             keys on a POSITIVE record (cpu_halt_record is written immediately
-             before the CPU stops), never on a timeout or a guess.  It cannot
-             cause the probe54 premature halt: a slot with a live claimer, or
-             with no claimer at all, still counts as live work exactly as before.
-             No state is mutated here, so nothing is double-run or reaped. */
           if (proc_table[i].state == PROC_STATE_RUNNING &&
               slot_claimed_only_by_halted_cpus(i)) {
             if (deadclaim_reported < 8) {
@@ -3338,7 +3620,7 @@ void schedule(struct trap_frame *tf, int is_yield) {
                         "halted that CPU)\n");
               db_emit(&dd);
             }
-            continue; /* cannot make progress, so it is not live work */
+            continue;
           }
           any_alive = 1;
           break;
@@ -3346,36 +3628,13 @@ void schedule(struct trap_frame *tf, int is_yield) {
       }
     }
 
-    /* C1-k6 (docs/cp-k6.md §10): the [ALIVE-SET] dump below prints every
-       live slot to the console with proc_lock held -- 150 rows of a running
-       game every 2 s, one outb VM exit per byte, while every other CPU spins
-       on the lock (C9's P9 profile: uart_puts under spin_acquire_raw).  It
-       exists for a machine that has gone quiet; dump only when no CPU has
-       picked any work for 2 s. */
     if (any_alive && !alive_reported &&
         timer_get_ms() - __atomic_load_n(&sched_last_pick_ms, __ATOMIC_RELAXED) < 2000)
       goto alive_dump_done;
     if (any_alive && !alive_reported) {
-      /* GB-063: say WHAT keeps the wave alive, once per idle stretch.
-
-         The predicate below is a negative test -- "anything that is not
-         FREE/EXITED/ALLOCATED/THREAD_DONE is alive" -- so every state added to
-         the enum is silently counted as work by default.  That is how a wave can
-         run 30,179 console lines (probe20) with proc_lock free, no strand and no
-         kernel fault, and still never print `System halt`: a couple of parked
-         slots are enough to keep `!any_alive` false forever.
-
-         This does not change the predicate -- measuring first is the whole point
-         -- it prints the set and annotates the cases that cannot be woken, so the
-         next reader does not need to remember the enum:
-           st: 2=READY 3=RUNNING 4=EXITED 5=BLOCKED 6=WAIT_SPAWN 7=WAIT_CHILD
-               8=FUTEX 9=THREAD_DONE
-         Once per idle stretch (latched, cleared when work is found): probe20
-         printed the same slot 1,185 times with a window-based limiter. */
       alive_reported = 1;
       {
         uint64_t nowms = timer_get_ms();
-        /* GB-057: at most one full dump every 2 s, latch or no latch. */
         if (alive_last_ms != 0 && nowms - alive_last_ms < 2000)
           goto alive_dump_done;
         alive_last_ms = nowms;
@@ -3398,15 +3657,6 @@ void schedule(struct trap_frame *tf, int is_yield) {
         db_s(&d, "  [ALIVE-SET] slot=");
         db_i(&d, i);
         db_s(&d, " pid=");
-        /* CORRECTION (GB-057): I previously wrote here that this block reads
-           without proc_lock and added a double-read `<torn:a/b>` detector on that
-           basis.  That was wrong: schedule() acquires proc_lock at 1360 and the
-           only releases before this point are the pick branch at 1593 (which
-         iretqs and never falls through) and the halt branch at 1740.  So these
-           reads ARE protected, and probe54's `pid=62831` for slot 1 was a REAL
-           value in the table, not a torn read -- which is a more interesting
-           problem (stale or uninitialised slot state), not an instrument defect.
-           Simple reads, because the lock is held. */
         db_i(&d, proc_table[i].pid);
         db_s(&d, " st=");
         db_i(&d, st);
@@ -3414,10 +3664,6 @@ void schedule(struct trap_frame *tf, int is_yield) {
         db_i(&d, proc_table[i].parent_pid);
         db_s(&d, " claimed_by=");
         db_i(&d, claimer);
-        /* L48: where the thread actually is.  A dump that "stops after Full
-           thread dump:" leaves its own thread parked somewhere in libmono and
-           no row said where; the saved user PC plus a module+offset is the
-           one fact that names it (the [TEXIT] mod= walk, rule 97). */
         {
           uint64_t pc48 = proc_table[i].context[31];
           db_s(&d, " pc=");
@@ -3447,13 +3693,6 @@ void schedule(struct trap_frame *tf, int is_yield) {
           db_s(&d, "  <-- RUNNING with NO cpu on it (stale claim)");
 #ifdef __x86_64__
         else if (st == PROC_STATE_RUNNING && claimer >= 0 && claimer < MAX_CPUS) {
-          /* GB-057: the other half of the same contradiction -- RUNNING *with* a
-             cpu claim, where that cpu's own record says it is running something
-             else (or nothing).  Measured ending: two slots marked RUNNING and
-             claimed by cpus 2 and 0 while the machine had produced no output for
-             minutes, and 'resume call RETURNED' never appeared in that log, so the
-             claim itself is the thing that lies.  Printing both sides turns the
-             contradiction into a named record instead of a mystifying quiet stop. */
           uint32_t cl = (uint32_t)claimer;
           int live_pid = (cpu_locals[cl].current_proc)
                              ? cpu_locals[cl].current_proc->pid
@@ -3464,7 +3703,7 @@ void schedule(struct trap_frame *tf, int is_yield) {
             db_s(&d, " (stale claim)");
           }
         }
-#endif /* __x86_64__ */
+#endif
         else if ((st == PROC_STATE_WAIT_SPAWN || st == PROC_STATE_WAIT_CHILD) &&
                  proc_table[i].parent_pid <= 0)
           db_s(&d, "  <-- parked WAIT with no parent to deliver the wake");
@@ -3472,21 +3711,12 @@ void schedule(struct trap_frame *tf, int is_yield) {
         db_emit(&d);
       }
 #ifdef RW_FUTXW
-      /* L49: at the moment the scheduler finds no runnable work, say which
-         thread is parked on which futex key and what that key has seen.  The
-         per-event [FUTXW] rows are capped; this row is not. */
       { extern void futxw_summary(void); futxw_summary(); }
 #endif
     }
   alive_dump_done:;
 
     if (!any_alive) {
-      /* GB-057-b: settle the mechanism before changing the predicate again.  If a
-         halt ever coincides with a slot in ALLOCATED (which the predicate EXCLUDES),
-         then a wave whose only live work is a slot being created declares itself
-         finished -- that is the one premature halt on record (probe54: 443 lines,
-         slot 6 ALLOCATED).  Costs one line per halt and refutes the idea if the
-         counts are all zero. */
       {
         int n_free = 0, n_alloc = 0, n_exit = 0, n_run = 0, n_blk = 0, n_other = 0;
         struct db_buf d2;
@@ -3516,21 +3746,13 @@ void schedule(struct trap_frame *tf, int is_yield) {
         db_emit(&d2);
       }
       set_current_process_pid(cpu, -1);
-      /* P2.2 (S2): no user context will run here; never keep an AS (whose
-         tables are about to be freed) as this CPU's translation. */
       vm_arch_restore_kernel();
       spinlock_release_irqrestore(&proc_lock, flags);
       if (cpu == 0) {
         extern void scheduler_finished(void);
-        /* GB-060: print the end-of-run lock-strand counters here, on CPU 0,
-           before the machine actually halts, so the [LOCKCNT] line is real
-           console output the tier greps (not a hand-derived zero). */
         extern void lock_print_counters(void);
         lock_print_counters();
-        vm_arch_root_report(); /* H8-root: [ROOTFREE] final row */
-        /* Lock-scope audit summary: the test tiers assert BLOCKHOLD/SELF/
-         * CLASSERR are 0 and bound the worst IRQ-off window.  Printed here, on
-         * CPU 0 before the halt, so it is real console output. */
+        vm_arch_root_report();
         lock_print_report();
         scheduler_finished();
       } else {
@@ -3541,21 +3763,18 @@ void schedule(struct trap_frame *tf, int is_yield) {
         halt();
         idle_claim_check();
         while (1) {
-          // Enable IRQs, sleep, then disable. This allows idle cores to actually sleep
-          // and process interrupts rather than spinning endlessly if an interrupt is pending.
           safe_wfi();
         }
       }
       return;
     }
 
-    // Blocked processes exist, but none are READY.
-    // We CANNOT return, because the current process might be BLOCKED.
-    // We must abandon this trap frame and return to the base start_scheduler()
-    // loop so the CPU can sleep cleanly.
     set_current_process_pid(cpu, -1);
-    vm_arch_restore_kernel(); /* P2.2 (S2): back to the kernel table */
+    vm_arch_restore_kernel();
     spinlock_release_irqrestore(&proc_lock, flags);
+
+    if (__atomic_load_n(&rq[cpu].nr_running, __ATOMIC_ACQUIRE) > 0)
+      continue;
 
     extern void kernel_thread_exit_jump(void);
     kernel_thread_exit_jump();
@@ -3652,8 +3871,10 @@ void process_exit(struct trap_frame *tf) {
      "[THREADS] exit_group claim drain timeout" twice for one group).  The
      loser just leaves its CPU; the owner's drain then completes. */
   if (grp->exit_owner && grp->exit_owner != cur->pid) {
-    if (cur != grp)
+    if (cur != grp) {
       cur->state = PROC_STATE_THREAD_DONE;
+      sched_dequeue(cur);
+    }
     cur->futex_uaddr = 0;
     cur->wake_ms = 0;
     spinlock_release_irqrestore(&proc_lock, flags);
@@ -3669,6 +3890,7 @@ void process_exit(struct trap_frame *tf) {
     if (m->tgid != grp->pid)
       continue;
     m->state = PROC_STATE_THREAD_DONE;
+    sched_dequeue(m);
     m->futex_uaddr = 0;
     m->wake_ms = 0;
     file_select_forget(m->pid);
@@ -3710,8 +3932,10 @@ void process_exit(struct trap_frame *tf) {
     cur->futex_uaddr = 0;
     cur->wake_ms = 0;
     if (cur->state != PROC_STATE_THREAD_DONE && cur->state != PROC_STATE_FREE &&
-        cur->state != PROC_STATE_EXITED)
+        cur->state != PROC_STATE_EXITED) {
       cur->state = PROC_STATE_THREAD_DONE;
+      sched_dequeue(cur);
+    }
     spinlock_release_irqrestore(&proc_lock, dflags);
   }
 
@@ -3807,7 +4031,7 @@ void process_free(int pid) {
     return;
   uint64_t flags = spinlock_acquire_irqsave(&proc_lock);
   struct process *p = &proc_table[pid];
-  p->state = PROC_STATE_FREE;
+  proc_set_free_locked(p);
   proc_release_mem_locked(p);
   spinlock_release_irqrestore(&proc_lock, flags);
 }
@@ -3868,6 +4092,8 @@ static void resched_cpu(uint32_t c) {
   }
   extern void lapic_send_ipi(uint32_t dest_apic_id, uint32_t icr_lo);
   lapic_send_ipi(c, 0x00000081u);
+#else
+  (void)c;
 #endif
 }
 
@@ -3892,20 +4118,25 @@ static void resched_cpu(uint32_t c) {
  * state, so a wake that saw it set is picked by that pass.  The search
  * starts after this CPU, so wakes spread over the idle CPUs. */
 void sched_wake_idle_cpu(void) {
-#ifdef __x86_64__
   if (!scheduler_started)
     return;
+  if (__atomic_load_n(&sched_total_ready, __ATOMIC_ACQUIRE) == 0)
+    return;
+#ifdef __x86_64__
   uint32_t self = get_cpuid();
   uint32_t ncpu = smp_init_count();
   if (ncpu == 0 || ncpu > MAX_CPUS) ncpu = MAX_CPUS;
+  uint64_t omask = sched_online_mask();
   for (uint32_t k = 1; k < ncpu; k++) {
     uint32_t c = (self + k) % ncpu;
+    if (!(omask & (1ULL << c)))
+      continue;
     if (current_pid_of_cpu(c) < 0) {
       if (__atomic_load_n(&sched_idle_poll[c].polling, __ATOMIC_SEQ_CST))
-        return; /* actively polling sched_ready_hint (Dekker-ordered) */
+        return; /* actively polling rq / sched_total_ready (Dekker-ordered) */
       if (__atomic_exchange_n(&sched_tpc[c].kick_pending, 1, __ATOMIC_SEQ_CST))
         continue; /* that idle CPU is already on its way into schedule() */
-      resched_cpu(c);
+      sched_kick_cpu(c);
 #ifdef FUTEX_TRACE_CONSOLE
       {
         static int ipi_rows;
@@ -3997,6 +4228,7 @@ void process_kill_group_sig(struct process *p, int sig) {
     kname[kn] = p->name[kn];
   kname[kn] = '\0';
   p->state = PROC_STATE_EXITED;
+  sched_dequeue(p);
   /* Deliver the terminating-signal status (low byte) so a waiting parent
      can reap a kill with a signal-shaped status. */
   p->exit_status = sig & 0x7f;
@@ -4024,6 +4256,7 @@ void process_kill_group_sig(struct process *p, int sig) {
         m->state == PROC_STATE_THREAD_DONE)
       continue;
     m->state = PROC_STATE_THREAD_DONE;
+    sched_dequeue(m);
     m->futex_uaddr = 0;
     m->wake_ms = 0;
     file_select_forget(m->pid);
@@ -4258,6 +4491,7 @@ void process_exec_terminate_siblings(struct process *grp,
         m->state == PROC_STATE_THREAD_DONE)
       continue;
     m->state = PROC_STATE_THREAD_DONE;
+    sched_dequeue(m);
     m->futex_uaddr = 0;
     m->wake_ms = 0;
     file_select_forget(m->pid);
@@ -4325,6 +4559,11 @@ struct process *process_exec_become_leader(struct process *grp,
     grp->fpu_state[i] = cur->fpu_state[i];
   grp->live_threads = 1;
   grp->state = PROC_STATE_RUNNING;
+  sched_dequeue(grp);
+  sched_dequeue(cur);
+  grp->cpu_affinity = cur->cpu_affinity;
+  grp->nice = cur->nice;
+  grp->sched_prio = cur->sched_prio;
   /* Children the thread forked belong to the group (Linux: the thread
      group is the parent). */
   for (int i = 1; i < MAX_PROCESSES; i++)
@@ -5881,6 +6120,7 @@ static int process_wait_common(struct trap_frame *tf, int want_pid,
     struct ho_rusage ru;
     ho_rusage_fill(&ru, p);
     ru_reap_charge_locked(grp, p); /* C1-k5: RUSAGE_CHILDREN */
+    sched_dequeue(p);
     p->state = PROC_STATE_FREE;
     p->exit_status = 0;
     /* GB-159: the child's AS is now deferred out of the exit/kill path.  The
@@ -6237,6 +6477,14 @@ static int process_fork_common(struct trap_frame *tf, int mode) {
   child->tls_base = parent->tls_base;
   /* cp P1: Linux fork copies the caller's GS base too (copy_thread). */
   child->gs_base = parent->gs_base;
+  child->cpu_affinity = parent->cpu_affinity;
+  child->nice = parent->nice;
+  child->sched_prio = parent->sched_prio;
+  child->rq_cpu = -1;
+  child->last_cpu = -1;
+  child->rq_prev = -1;
+  child->rq_next = -1;
+  child->enqueued_epoch = 0;
 
   /* Child inherits the parent's heap top and anonymous mappings (like the
      data segment: fork shares the address-space layout, exec re-sets it). */
@@ -6780,11 +7028,23 @@ void start_scheduler(void) {
   print_int(get_cpuid());
   uart_puts("\n");
 
+  uint32_t cpu_pre = get_cpuid();
+  if (cpu_pre < MAX_CPUS) {
+    __atomic_fetch_or(&sched_online_mask_val, 1ULL << cpu_pre, __ATOMIC_SEQ_CST);
+    if (!__atomic_exchange_n(&cpu_seen[cpu_pre], 1, __ATOMIC_SEQ_CST))
+      __atomic_fetch_add(&cpus_seen_count, 1, __ATOMIC_SEQ_CST);
+  }
+
   while (!scheduler_started) {
     arch_wfe();
   }
 
   uint32_t cpu = get_cpuid();
+  if (cpu < MAX_CPUS) {
+    __atomic_fetch_or(&sched_online_mask_val, 1ULL << cpu, __ATOMIC_SEQ_CST);
+    if (!__atomic_exchange_n(&cpu_seen[cpu], 1, __ATOMIC_SEQ_CST))
+      __atomic_fetch_add(&cpus_seen_count, 1, __ATOMIC_SEQ_CST);
+  }
 
   /* Seed the ownership heartbeats so the lost-owner reaper never sees a
      fresh bank (all zeroes) as 'stale' in the first idle rounds. */
@@ -6840,23 +7100,23 @@ void start_scheduler(void) {
       uint64_t nu = timer_get_us();
       uint64_t snx = __atomic_load_n(&sleep_next_us, __ATOMIC_RELAXED);
       uint64_t sfu = __atomic_load_n(&sleep_full_us, __ATOMIC_RELAXED);
-      int work = (snx && nu >= snx) || nu - sfu >= 10000 || nu < sfu;
-      /* C1-k6 round 2: the READY hint, not 512 PCB state fields */
-      for (int w = 0; !work && w < PROC_HINT_WORDS; w++)
-        if (__atomic_load_n(&sched_ready_hint[w], __ATOMIC_RELAXED))
-          work = 1;
+      int sleep_due = (snx && nu >= snx) || nu - sfu >= 10000 || nu < sfu;
+      /* Check per-CPU runqueue + global ready counter without proc_lock */
+      int rq_work = (fc < MAX_CPUS &&
+                     __atomic_load_n(&rq[fc].nr_running, __ATOMIC_ACQUIRE) > 0) ||
+                    (__atomic_load_n(&sched_total_ready, __ATOMIC_ACQUIRE) > 0);
+      int work = sleep_due || rq_work;
       if (!work && nu - __atomic_load_n(&sched_hint_full_us, __ATOMIC_RELAXED) >= 10000)
-        work = 1; /* the full pick scan is due */
+        work = 1; /* periodic housekeeping */
       if (!work && fc < MAX_CPUS && cpu_current_pids[fc] < 0 &&
           (++fast_idle_pass[fc] & 63) != 0) {
         uint64_t now_ms = timer_get_ms();
         cpu_heartbeat_ms[fc] = now_ms;
         sched_idle_rounds++; /* the reaper's clock counts these passes too */
 #ifdef __x86_64__
-        /* Adaptive KVM haltpoll: when the machine was active within the last
-         * 5 ms, briefly poll sched_ready_hint[] with IF=1 for up to 50 us
-         * before executing HLT, eliminating halt_exits + IPI round-trips on
-         * microsecond worker bounces while staying 0% CPU when genuinely idle. */
+        /* Adaptive KVM haltpoll: briefly poll rq[fc].nr_running and
+         * sched_total_ready with IF=1 for up to 50 us before executing HLT,
+         * without taking proc_lock on idle spins. */
         uint64_t last_pk = __atomic_load_n(&sched_last_pick_ms, __ATOMIC_RELAXED);
         uint64_t poll_win = 50ULL;
         if (scheduler_started && now_ms - last_pk <= 5ULL) {
@@ -6876,13 +7136,11 @@ void start_scheduler(void) {
             uint64_t poll_end = nu + poll_win;
             int found_work = 0;
             while (timer_get_us() < poll_end) {
-              for (int w = 0; w < PROC_HINT_WORDS; w++) {
-                if (__atomic_load_n(&sched_ready_hint[w], __ATOMIC_ACQUIRE)) {
-                  found_work = 1;
-                  break;
-                }
+              if (__atomic_load_n(&rq[fc].nr_running, __ATOMIC_ACQUIRE) > 0 ||
+                  __atomic_load_n(&sched_total_ready, __ATOMIC_ACQUIRE) > 0) {
+                found_work = 1;
+                break;
               }
-              if (found_work) break;
               __asm__ volatile("pause" ::: "memory");
             }
             interrupts_disable();
@@ -6891,12 +7149,9 @@ void start_scheduler(void) {
             /* Dekker re-check with IF=0 after clearing polling=0 so a waker that
              * skipped sending an IPI cannot slip into the gap before safe_wfi(). */
             if (!found_work) {
-              for (int w = 0; w < PROC_HINT_WORDS; w++) {
-                if (__atomic_load_n(&sched_ready_hint[w], __ATOMIC_SEQ_CST)) {
-                  found_work = 1;
-                  break;
-                }
-              }
+              if (__atomic_load_n(&rq[fc].nr_running, __ATOMIC_SEQ_CST) > 0 ||
+                  __atomic_load_n(&sched_total_ready, __ATOMIC_SEQ_CST) > 0)
+                found_work = 1;
             }
             if (found_work)
               continue;
@@ -6907,157 +7162,33 @@ void start_scheduler(void) {
         continue;
       }
     }
-    uint64_t flags = spinlock_acquire_irqsave(&proc_lock);
-    process_check_sleeping();
-    uint64_t idle_hint[PROC_HINT_WORDS];
-    int idle_full = sched_hint_snapshot_locked(idle_hint, timer_get_us());
-    for (int i = 0; i < MAX_PROCESSES; i++) {
-      if (!hint_test(idle_hint, i) || !hint_check_locked(i, idle_full))
-        continue;
-      /* GB-057: same rule as the pick in schedule() -- never hand a frame to a
-         BROKEN user slot (no AS *and* no physical base; a v1 process has `as == 0`
-         with a valid base and must still be picked).  Reported through the same
-         latch so whichever site fires first is the one that speaks. */
-      if (!proc_table[i].is_kernel_process && !proc_table[i].as &&
-          proc_table[i].user_phys_base == 0) {
-        if (!noas_reported) {
-          noas_reported = 1;
-          uart_puts("[NOAS] skipping USER slot with no address space: slot=");
-          print_int(i);
-          uart_puts(" pid=");
-          print_int(proc_table[i].pid);
-          uart_puts(" ");
-          uart_puts(proc_table[i].name);
-          uart_puts(" -- mid-exec AS swap\n");
-        }
-        continue;
+
+    {
+      uint64_t nu2 = timer_get_us();
+      uint64_t snx2 = __atomic_load_n(&sleep_next_us, __ATOMIC_RELAXED);
+      uint64_t sfu2 = __atomic_load_n(&sleep_full_us, __ATOMIC_RELAXED);
+      if ((snx2 && nu2 >= snx2) || nu2 - sfu2 >= 10000 || nu2 < sfu2) {
+        uint64_t sflags = spinlock_acquire_irqsave(&proc_lock);
+        process_check_sleeping();
+        spinlock_release_irqrestore(&proc_lock, sflags);
       }
-      /* Same claim guard as in schedule(): never pick a READY process
-         another CPU still claims (wake raced its block-to-schedule gap;
-         its live frame is not saved yet).  See the long comment there. */
-      int claimed_elsewhere = 0;
-      for (uint32_t c2 = 0; c2 < MAX_CPUS; c2++) {
-        if (c2 != cpu && cpu_current_pids[c2] == i) {
-          claimed_elsewhere = 1;
-          break;
-        }
-      }
-      if (claimed_elsewhere)
-        continue;
-#ifdef __x86_64__
-      /* C6-p7b: same stack-pin rule as schedule()'s pick. */
-      if (proc_table[i].is_kernel_process && kstack_pin_holder(i, cpu) >= 0) {
-        kstack_pin_skips++;
-        continue;
-      }
-#endif
-      {
-        set_current_process_pid(cpu, i);
-        proc_table[i].state = PROC_STATE_RUNNING;
+      if (nu2 - __atomic_load_n(&sched_hint_full_us, __ATOMIC_RELAXED) >= 10000)
+        __atomic_store_n(&sched_hint_full_us, nu2, __ATOMIC_RELAXED);
+    }
+
+    {
+      int next = sched_pick_next((int)cpu, -1);
+      if (next >= 0) {
         sched_idle_rounds = 0;
-        if (cpu >= 0 && cpu < MAX_CPUS) sched_idle_rounds_cpu[cpu] = 0;
-        __atomic_store_n(&sched_last_pick_ms, timer_get_ms(), __ATOMIC_RELAXED);
-        /* GB-057: work was found, so this idle stretch is over -- reset the
-           quiet-dump divider with it.  Without this the divider (which is only
-           meaningful within one stretch) survives the reset, so a long run
-           re-crosses the threshold repeatedly and dumps the whole slot table
-           each time: probe v15 produced 18 dumps (~540 console lines) of a
-           single idle stretch.  One dump per stretch is the intent. */
+        if (cpu < MAX_CPUS) sched_idle_rounds_cpu[cpu] = 0;
         last_quiet_div = 0;
-        /* ...and the parked-WAIT latch with it, for the same reason: the report
-           is per idle stretch, not per window. */
         reap_reported = 0;
-        /* ...and the [ALIVE-SET] latch: a new stretch deserves a fresh report. */
         alive_reported = 0;
         noas_reported = 0;
-
-        if (proc_table[i].as)
-          vm_arch_switch(proc_table[i].as);
-        else
-          /* Reached only by kernel threads now: a user slot with no AS is
-             skipped at the pick site above ([NOAS]), which is the decision point.
-             Keeping the report there rather than here means one instrument in the
-             place that decides, instead of two where one is dead code. */
-          mmu_switch_user_mapping(proc_table[i].user_phys_base);
-
-        extern char __stack_top;
-        uint64_t target_sp = (uint64_t)&__stack_top - cpu * 0x10000 - 4096;
-#ifdef __x86_64__
-        /* GB-068 (same fix as schedule(), second site -- this is the sibling
-           path that kept producing the tsp-0x28 fingerprint after the first one
-           was fixed, and it is why 6 faults survived): target_sp must be the
-           RESUMED TASK's stack. It defaults to this CPU's kernel stack and was
-           never reassigned here either, so enter_user_space put the initial
-           argument block -- and rdi -- on the kernel stack, unmapped in the
-           process's CR3. For a user process context[33] is the user stack top;
-           for a kernel task it is the interrupted RSP. */
-        {
-          uint64_t own_sp = proc_table[i].context[33];
-          if (own_sp) target_sp = own_sp;
-        }
-#endif
-
-        struct trap_frame local_tf;
-        restore_context(&proc_table[i], &local_tf);
-
-#ifdef __x86_64__
-        /* Same parking rule as in schedule(): every kernel task resumes
-           on its own stack (see there). */
-        if (proc_table[i].is_kernel_process) {
-          uint64_t park = proc_table[i].context[33];
-          arch_set_user_sp(park);
-          dbgpark(park);
-        }
-#endif
-
-        /* Same interrupt-atomic resume rule as schedule(): the frame
-           window below target_sp is copied and iretq'd here; a timer tick
-           landing in that window clobbers it (garbage iretq).  Release
-           with IF=0; iretq restores the target's RFLAGS. */
-        interrupts_disable();
-        spinlock_release(&proc_lock);
-        (void)flags;
-
-        /* P5 S3 (D8.4a/b): same resume-boundary delivery as schedule(). */
-        process_signal_resume_deliver(&proc_table[i], &local_tf);
-
-#ifdef __x86_64__
-        extern uint64_t enter_user_space(struct trap_frame *tf, uint64_t target_sp);
-#else
-        extern void enter_user_space(struct trap_frame *tf, uint64_t target_sp);
-#endif
-        extern void resume_mark(int pid, uint64_t target_sp);
-        resume_mark(proc_table[i].pid, target_sp);
-        /* The incoming context is NOT inside the interrupt handler that may
-        * have called us: that frame belongs to the thread we switch away from.
-        * Clear the per-CPU IRQ-context flag, or the new thread runs with
-        * "in IRQ" stuck on and an ordinary blocking lock looks like a
-        * MUTEX-IN-IRQ defect (observed: a false hit on fat_lock wedged the
-        * integration tier).  The outgoing thread's epilogue clears it again. */
-        lock_audit_irq_exit();
-        /* per-CPU: never hand an open section to the next context */
-        kernel_preempt_reset();
-        extern void proclock_iretq_note(void);
-        proclock_iretq_note();
-#ifdef __x86_64__
-        uint64_t enter_rv = enter_user_space(&local_tf, target_sp);
-        if (enter_rv == 0) {
-          /* GB-245: pre-flight refused; quarantine and keep the CPU. */
-          spinlock_acquire(&proc_lock);
-          proc_table[i].state = PROC_STATE_EXITED;
-          set_current_process_pid(cpu, -1);
-          continue;
-        }
-#else
-        enter_user_space(&local_tf, target_sp);
-#endif
-
-        /* Same rule as schedule()'s resume boundary: if this returns, the CPU
-           is lost, so say so before going quiet. */
-        resume_returned_halt(proc_table[i].pid, &local_tf);
+        sched_resume_task((int)cpu, next, -1, -1);
+        continue;
       }
     }
-    spinlock_release_irqrestore(&proc_lock, flags);
 
     /* This core is going idle: it no longer runs any process.  Clear the
        claim so a stale cpu_current_pids can't make a later timer tick on
@@ -7147,6 +7278,11 @@ void start_scheduler(void) {
       int dispose_slot = 0;
       int lw_candidate = 0; /* stale-claim slot this pass (0 = none) */
       for (int k = 1; k < MAX_PROCESSES; k++) {
+        if (proc_table[k].state == PROC_STATE_READY &&
+            proc_table[k].rq_cpu == -1 && !process_still_running(k)) {
+          sched_enqueue_ready(&proc_table[k]);
+          continue;
+        }
         if (proc_table[k].state == PROC_STATE_RUNNING) {
           /* Only reclaim when NO core has this pid in cpu_current_pids at
              all: the wake was consumed but the body never ran, so it
@@ -8030,11 +8166,10 @@ void start_scheduler(void) {
     uint64_t idle_end = timer_get_ms();
     uint32_t cpu = get_cpuid();
     if (cpu < MAX_CPUS) {
-      if (!__atomic_load_n(&cpu_seen[cpu], __ATOMIC_RELAXED)) {
+      if (!__atomic_exchange_n(&cpu_seen[cpu], 1, __ATOMIC_SEQ_CST)) {
         // First time this CPU is seen: record it lock-free so the idle
         // path adds no lock contention to the scheduler/interrupt paths.
-        __atomic_store_n(&cpu_seen[cpu], 1, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&cpus_seen_count, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&cpus_seen_count, 1, __ATOMIC_SEQ_CST);
       }
       if (idle_end > idle_start) {
         cpu_idle_time[cpu] += (idle_end - idle_start);
@@ -8546,6 +8681,15 @@ static struct process *thread_alloc_common(struct process *caller, int *err) {
   /* cp P1: a new thread inherits its creator's user GS base (Linux clone
      copies thread.gsbase); the creator is the caller of this syscall. */
   t->gs_base = caller ? caller->gs_base : 0;
+  struct process *inh = caller ? caller : grp;
+  t->cpu_affinity = inh->cpu_affinity;
+  t->nice = inh->nice;
+  t->sched_prio = inh->sched_prio;
+  t->rq_cpu = -1;
+  t->last_cpu = -1;
+  t->rq_prev = -1;
+  t->rq_next = -1;
+  t->enqueued_epoch = 0;
 
   *err = 0;
   return t;
@@ -8916,8 +9060,10 @@ void process_thread_exit(struct trap_frame *tf, uint64_t retval) {
   /* Keep the caller schedulable until the teardown (if any) is done: a
      timer tick preempting this path must be able to save and later resume
      it (a THREAD_DONE state would abandon the exit path mid-teardown). */
-  if (!last)
+  if (!last) {
     cur->state = PROC_STATE_THREAD_DONE;
+    sched_dequeue(cur);
+  }
   spinlock_release_irqrestore(&proc_lock, flags);
 
   if (last) {
@@ -8929,8 +9075,10 @@ void process_thread_exit(struct trap_frame *tf, uint64_t retval) {
     group_teardown(grp, retval);
     if (cur != grp) {
       uint64_t dflags = spinlock_acquire_irqsave(&proc_lock);
-      if (cur->state != PROC_STATE_FREE && cur->state != PROC_STATE_EXITED)
+      if (cur->state != PROC_STATE_FREE && cur->state != PROC_STATE_EXITED) {
         cur->state = PROC_STATE_THREAD_DONE;
+        sched_dequeue(cur);
+      }
       spinlock_release_irqrestore(&proc_lock, dflags);
     }
   }
