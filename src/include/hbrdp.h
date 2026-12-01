@@ -72,6 +72,15 @@ struct hbrdp_input_batch {
 #define HBRDP_IOC_RELEASE_FRAME HBRDP_IOW(HBRDP_IOC_MAGIC, 5u, uint32_t)
 #define HBRDP_IOC_INJECT_EVENTS HBRDP_IOW(HBRDP_IOC_MAGIC, 6u, struct hbrdp_input_batch)
 
+/* --- QoL Dynamic Resolution Resize (Locked Contract A, ioctl 20) -------- */
+struct hbrdp_content_size {
+  uint32_t width;   /* 0 = auto/reset; else even, [64..DISPLAY_WIDTH] */
+  uint32_t height;  /* 0 = auto/reset; else even, [64..DISPLAY_HEIGHT] */
+};
+
+#define HBRDP_IOC_SET_CONTENT_SIZE \
+  HBRDP_IOW(HBRDP_IOC_MAGIC, 20u, struct hbrdp_content_size)
+
 /* Kernel park sentinel (distinct from Linux errnos and LSND/GPU_ABI_PARKED). */
 #define HBRDP_PARKED (-100002)
 
@@ -89,6 +98,7 @@ void hbrdp_poll_probe(void *priv, int *r, int *w, int *e);
 const void *hbrdp_poll_key(void);
 
 int hbrdp_capture_active(void);
+int hbrdp_get_content_size(uint32_t *w_out, uint32_t *h_out);
 void hbrdp_capture_fb_rects(const uint32_t *fb, uint32_t w, uint32_t h,
                             uint32_t dirty_x, uint32_t dirty_y,
                             uint32_t dirty_w, uint32_t dirty_h);

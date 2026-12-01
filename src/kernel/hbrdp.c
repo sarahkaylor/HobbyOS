@@ -211,6 +211,8 @@ static struct {
   uint32_t active_writers;
   int latest_slot;
   uint64_t latest_seq;
+  uint32_t content_w;
+  uint32_t content_h;
   struct vm_object *retired_objs[HBRDP_MAX_RETIRED_OBJS];
   int retired_count;
   struct hbrdp_client clients[HBRDP_MAX_CLIENTS];
@@ -523,14 +525,26 @@ static int hbrdp_alloc_ring_object(struct vm_object **obj_out,
   return 0;
 }
 
+int hbrdp_get_content_size(uint32_t *w_out, uint32_t *h_out) {
+  uint32_t cw = __atomic_load_n(&g_hbrdp.content_w, __ATOMIC_RELAXED);
+  uint32_t ch = __atomic_load_n(&g_hbrdp.content_h, __ATOMIC_RELAXED);
+  if (cw == 0 || ch == 0 || cw > DISPLAY_WIDTH || ch > DISPLAY_HEIGHT)
+    return 0;
+  if (w_out) *w_out = cw;
+  if (h_out) *h_out = ch;
+  return 1;
+}
+
 static void hbrdp_seed_initial_desktop(void) {
   uint32_t *fb = virtio_gpu_get_framebuffer();
   if (!fb) return;
   uint32_t cw = DISPLAY_WIDTH, ch = DISPLAY_HEIGHT;
+  if (!hbrdp_get_content_size(&cw, &ch)) {
 #if defined(__x86_64__) && !defined(HBRDP_HOST_TEST)
-  extern void virtio_gpu_x64_active_content_size(uint32_t *w_out, uint32_t *h_out);
-  virtio_gpu_x64_active_content_size(&cw, &ch);
+    extern void virtio_gpu_x64_active_content_size(uint32_t *w_out, uint32_t *h_out);
+    virtio_gpu_x64_active_content_size(&cw, &ch);
 #endif
+  }
   hbrdp_capture_fb_rects(fb, cw, ch, 0, 0, cw, ch);
 }
 
@@ -820,6 +834,17 @@ void hbrdp_file_release(void *priv) {
   uint32_t drop = c->started_refs;
   c->started_refs = 0;
   c->used = 0;
+  int any_open = 0;
+  for (int i = 0; i < HBRDP_MAX_CLIENTS; i++) {
+    if (g_hbrdp.clients[i].used) {
+      any_open = 1;
+      break;
+    }
+  }
+  if (!any_open) {
+    __atomic_store_n(&g_hbrdp.content_w, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_hbrdp.content_h, 0, __ATOMIC_RELEASE);
+  }
   if (drop > 0)
     hbrdp_drop_capture_locked(drop, to_free, &free_cnt, &stopped);
   spinlock_release_irqrestore(&g_hbrdp.lock, fl);
@@ -882,6 +907,8 @@ static int hbrdp_inject_batch(const struct hbrdp_input_batch *batch) {
   if (lslot >= 0 && lslot < (int)HBRDP_NUM_SLOTS && g_hbrdp.slot_meta[lslot].width > 0) {
     cw = g_hbrdp.slot_meta[lslot].width;
     ch = g_hbrdp.slot_meta[lslot].height;
+  } else {
+    (void)hbrdp_get_content_size(&cw, &ch);
   }
   spinlock_release_irqrestore(&g_hbrdp.lock, fl);
 
@@ -1055,6 +1082,26 @@ int hbrdp_ioctl(struct process *p, int fd, unsigned long req, uint64_t arg) {
       return -EFAULT;
     return hbrdp_inject_batch(&batch);
   }
+  case HBRDP_IOC_SET_CONTENT_SIZE: {
+    if (!arg) return -EFAULT;
+    struct hbrdp_content_size sz;
+    if (vm_user_read(p, arg, &sz, (int)sizeof(sz)) != 0)
+      return -EFAULT;
+    if (!(sz.width == 0 && sz.height == 0)) {
+      if (sz.width < 64u || sz.height < 64u ||
+          sz.width > DISPLAY_WIDTH || sz.height > DISPLAY_HEIGHT ||
+          (sz.width & 1u) != 0 || (sz.height & 1u) != 0)
+        return -EINVAL;
+    }
+    uint64_t fl = spinlock_acquire_irqsave(&g_hbrdp.lock);
+    __atomic_store_n(&g_hbrdp.content_w, sz.width, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_hbrdp.content_h, sz.height, __ATOMIC_RELEASE);
+    int active = (g_hbrdp.capture_refs > 0 && g_hbrdp.ring_obj != 0) ? 1 : 0;
+    spinlock_release_irqrestore(&g_hbrdp.lock, fl);
+    if (active)
+      hbrdp_seed_initial_desktop();
+    return 0;
+  }
   default:
     return -ENOTTY;
   }
@@ -1071,6 +1118,8 @@ void hbrdp_host_reset(void) {
   g_hbrdp.active_writers = 0;
   g_hbrdp.latest_slot = -1;
   g_hbrdp.latest_seq = 0;
+  g_hbrdp.content_w = 0;
+  g_hbrdp.content_h = 0;
   g_hbrdp.retired_count = 0;
   for (int i = 0; i < (int)HBRDP_NUM_SLOTS; i++) {
     g_hbrdp.slot_contig_virt[i] = NULL;

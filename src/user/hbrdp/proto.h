@@ -19,6 +19,7 @@ extern "C" {
 /* Default persistent paths on HobbyOS. */
 #define HBRDP_DEFAULT_AUTH_DB     "/EXT/hbrdp/auth.db"
 #define HBRDP_DEFAULT_WWW_DIR     "/EXT/hbrdp/www"
+#define HBRDP_DEFAULT_TLS_DIR     "/EXT/hbrdp/certs"
 
 /* Auth cookie name & token/hash hex lengths. */
 #define HBRDP_SESSION_COOKIE      "hbrdp_sid"
@@ -29,10 +30,13 @@ extern "C" {
 
 /* Server -> Client message types (hbrdp_ws_hdr.type). */
 enum hbrdp_s2c_type {
-  HBRDP_MSG_VIDEO_FRAME = 1,
-  HBRDP_MSG_HELLO_ACK   = 2,
-  HBRDP_MSG_PONG        = 3,
-  HBRDP_MSG_STATS       = 4,
+  HBRDP_MSG_VIDEO_FRAME    = 1,
+  HBRDP_MSG_HELLO_ACK      = 2,
+  HBRDP_MSG_PONG           = 3,
+  HBRDP_MSG_STATS          = 4,
+  /* 5 = HBRDP_MSG_AUDIO_FRAME (audio-eng) */
+  HBRDP_MSG_CLIPBOARD      = 6,
+  HBRDP_MSG_DISPLAY_RESIZE = 7,
 };
 
 /* Video codec IDs (hbrdp_ws_hdr.codec / CLIENT_HELLO.pref_codec). */
@@ -49,10 +53,30 @@ enum hbrdp_codec_id {
 /* Client capability bits (CLIENT_HELLO.caps). */
 #define HBRDP_CAP_WEBCODECS  (1u << 0)
 #define HBRDP_CAP_WASM_SIMD  (1u << 1)
+/* bits 2..3 reserved for audio-eng (AUDIO_OPUS, AUDIO_PCM) */
+#define HBRDP_CAP_CLIPBOARD  (1u << 4)
+#define HBRDP_CAP_RESIZE     (1u << 5)
 
 /* Server capability bits (HELLO_ACK.server_caps). */
 #define HBRDP_SCAP_H264      (1u << 0)
 #define HBRDP_SCAP_MJPEG     (1u << 1)
+/* bits 2..3 reserved for audio-eng (AUDIO_OPUS, AUDIO_PCM) */
+#define HBRDP_SCAP_CLIPBOARD (1u << 4)
+#define HBRDP_SCAP_RESIZE    (1u << 5)
+
+/* --- QoL Constants (Clipboard & Dynamic Resize, Locked Contract B) --- */
+#define HBRDP_CLIP_MAX_BYTES     65536u
+#define HBRDP_CLIP_FMT_UTF8      0u
+#define HBRDP_CLIP_SEL_CLIPBOARD 0u
+#define HBRDP_CLIP_SEL_PRIMARY   1u
+
+#define HBRDP_RESIZE_MIN_W       320u
+#define HBRDP_RESIZE_MIN_H       200u
+#define HBRDP_RESIZE_OK          0u
+#define HBRDP_RESIZE_CLAMPED     1u
+#define HBRDP_RESIZE_UNSUPPORTED 2u
+#define HBRDP_RESIZE_FAILED      3u
+#define HBRDP_RESIZE_FLAG_AUTO   (1u << 0)
 
 /* Server -> Client 24-byte binary WebSocket frame header. */
 struct __attribute__((packed)) hbrdp_ws_hdr {
@@ -115,6 +139,9 @@ enum hbrdp_c2s_type {
   HBRDP_C2S_MOUSE_BTN        = 0x14,
   HBRDP_C2S_REQUEST_KEYFRAME = 0x15,
   HBRDP_C2S_PING             = 0x16,
+  /* 0x17 = HBRDP_C2S_AUDIO_CTL (audio-eng) */
+  HBRDP_C2S_CLIPBOARD        = 0x18,
+  HBRDP_C2S_CLIENT_RESIZE    = 0x19,
 };
 
 /* 0x10 CLIENT_HELLO (6 bytes). */
@@ -171,6 +198,46 @@ struct __attribute__((packed)) hbrdp_c2s_ping {
   uint64_t client_ts_us;
 };
 
+/* --- QoL Wire Structs (Locked Contract B) --- */
+
+/* S2C payload for HBRDP_MSG_CLIPBOARD (8-byte header + UTF-8 payload). */
+struct __attribute__((packed)) hbrdp_clip_hdr {
+  uint8_t  format;           /* [0]    HBRDP_CLIP_FMT_UTF8 (0) */
+  uint8_t  selection;        /* [1]    HBRDP_CLIP_SEL_CLIPBOARD (0) | PRIMARY (1) */
+  uint16_t flags;            /* [2..3] reserved (0) */
+  uint32_t clip_seq;         /* [4..7] monotonic server clipboard sequence */
+};
+
+/* S2C payload for HBRDP_MSG_DISPLAY_RESIZE (12 bytes). */
+struct __attribute__((packed)) hbrdp_display_resize_ack {
+  uint16_t req_id;           /* [0..1] echoed from CLIENT_RESIZE (0 if unsolicited) */
+  uint8_t  status;           /* [2]    HBRDP_RESIZE_OK/CLAMPED/UNSUPPORTED/FAILED */
+  uint8_t  flags;            /* [3]    reserved (0) */
+  uint16_t width;            /* [4..5] active desktop width */
+  uint16_t height;           /* [6..7] active desktop height */
+  uint16_t max_width;        /* [8..9] maximum supported width */
+  uint16_t max_height;       /* [10..11] maximum supported height */
+};
+
+/* C2S 0x18 CLIPBOARD (12-byte header + text_len UTF-8 bytes). */
+struct __attribute__((packed)) hbrdp_c2s_clipboard {
+  uint8_t  type;             /* [0]    0x18 HBRDP_C2S_CLIPBOARD */
+  uint8_t  format;           /* [1]    HBRDP_CLIP_FMT_UTF8 (0) */
+  uint8_t  selection;        /* [2]    HBRDP_CLIP_SEL_CLIPBOARD (0) | PRIMARY (1) */
+  uint8_t  flags;            /* [3]    reserved (0) */
+  uint32_t clip_seq;         /* [4..7] client sequence */
+  uint32_t text_len;         /* [8..11] UTF-8 length (<= HBRDP_CLIP_MAX_BYTES) */
+};
+
+/* C2S 0x19 CLIENT_RESIZE (8 bytes). */
+struct __attribute__((packed)) hbrdp_c2s_resize {
+  uint8_t  type;             /* [0]    0x19 HBRDP_C2S_CLIENT_RESIZE */
+  uint8_t  flags;            /* [1]    HBRDP_RESIZE_FLAG_* */
+  uint16_t req_id;           /* [2..3] client correlation ID */
+  uint16_t width;            /* [4..5] requested desktop width */
+  uint16_t height;           /* [6..7] requested desktop height */
+};
+
 /* Compile-time layout assertions (C11 / C++11). */
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(struct hbrdp_ws_hdr) == 24, "hbrdp_ws_hdr must be 24 bytes");
@@ -185,6 +252,10 @@ _Static_assert(sizeof(struct hbrdp_c2s_mouse_rel) == 7, "hbrdp_c2s_mouse_rel mus
 _Static_assert(sizeof(struct hbrdp_c2s_mouse_btn) == 5, "hbrdp_c2s_mouse_btn must be 5 bytes");
 _Static_assert(sizeof(struct hbrdp_c2s_req_keyframe) == 1, "hbrdp_c2s_req_keyframe must be 1 byte");
 _Static_assert(sizeof(struct hbrdp_c2s_ping) == 9, "hbrdp_c2s_ping must be 9 bytes");
+_Static_assert(sizeof(struct hbrdp_clip_hdr) == 8, "hbrdp_clip_hdr must be 8 bytes");
+_Static_assert(sizeof(struct hbrdp_display_resize_ack) == 12, "hbrdp_display_resize_ack must be 12 bytes");
+_Static_assert(sizeof(struct hbrdp_c2s_clipboard) == 12, "hbrdp_c2s_clipboard must be 12 bytes");
+_Static_assert(sizeof(struct hbrdp_c2s_resize) == 8, "hbrdp_c2s_resize must be 8 bytes");
 #endif
 
 #ifdef __cplusplus

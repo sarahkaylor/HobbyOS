@@ -1163,6 +1163,12 @@ void virtio_gpu_x64_active_content_size(uint32_t *w_out, uint32_t *h_out) {
     if (h_out) *h_out = fh;
     return;
   }
+  uint32_t ow = 0, oh = 0;
+  if (hbrdp_get_content_size(&ow, &oh)) {
+    if (w_out) *w_out = ow;
+    if (h_out) *h_out = oh;
+    return;
+  }
   /* When XHOBBY runs with HB_SCREEN_SIZE=1280x720, hbPresentFull clears all
    * pixels outside (0..1279, 0..719) to 0x00000000 while drawing inside. */
   if (GPU_SCREEN_W > 1280 && GPU_SCREEN_H > 720) {

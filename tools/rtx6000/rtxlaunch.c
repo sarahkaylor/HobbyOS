@@ -540,6 +540,7 @@ static void start_hbrdpd_if_enabled(void) {
                       ? "/EXT/hbrdp/www"
                       : "/CP/EXT/hbrdp/www";
   char *hbrdp_env[] = {
+    "DISPLAY=:0",
     "LD_LIBRARY_PATH=/LIB64:/CP/LIB64",
     "HOME=/EXT",
     NULL

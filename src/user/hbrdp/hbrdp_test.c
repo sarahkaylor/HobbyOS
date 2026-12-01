@@ -4,14 +4,19 @@
 #include "capture.h"
 #include "enc.h"
 #include "proto.h"
+#include "tls.h"
+#include "tls_prov.h"
+#include "x11_bridge.h"
 
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
+#include <mbedtls/x509_crt.h>
 #include <turbojpeg.h>
 
 #define CHECK(cond, msg) do { \
@@ -41,6 +46,10 @@ static int test_proto_layout(void) {
   CHECK(sizeof(struct hbrdp_c2s_mouse_btn) == 5, "c2s_mouse_btn == 5");
   CHECK(sizeof(struct hbrdp_c2s_req_keyframe) == 1, "c2s_req_keyframe == 1");
   CHECK(sizeof(struct hbrdp_c2s_ping) == 9, "c2s_ping == 9");
+  CHECK(sizeof(struct hbrdp_clip_hdr) == 8, "clip_hdr == 8");
+  CHECK(sizeof(struct hbrdp_display_resize_ack) == 12, "display_resize_ack == 12");
+  CHECK(sizeof(struct hbrdp_c2s_clipboard) == 12, "c2s_clipboard == 12");
+  CHECK(sizeof(struct hbrdp_c2s_resize) == 8, "c2s_resize == 8");
   return 0;
 }
 
@@ -246,11 +255,206 @@ static int test_encoders_and_throughput(void) {
   return 0;
 }
 
+static int test_tls_provisioning(void) {
+  printf("[test] TLS Local Root CA persistence, dynamic SAN reissue, and BYO certs...\n");
+  char dir[160];
+  snprintf(dir, sizeof(dir), "/tmp/hbrdp_test_tls_%ld", (long)getpid());
+  char p_ca_crt[200], p_ca_key[200], p_srv_crt[200], p_srv_key[200];
+  snprintf(p_ca_crt, sizeof(p_ca_crt), "%s/ca.crt", dir);
+  snprintf(p_ca_key, sizeof(p_ca_key), "%s/ca.key", dir);
+  snprintf(p_srv_crt, sizeof(p_srv_crt), "%s/server.crt", dir);
+  snprintf(p_srv_key, sizeof(p_srv_key), "%s/server.key", dir);
+  unlink(p_ca_crt); unlink(p_ca_key); unlink(p_srv_crt); unlink(p_srv_key);
+  rmdir(dir);
+
+  /* 1. Initial auto-CA generation */
+  struct hbrdp_tls_cfg cfg1;
+  memset(&cfg1, 0, sizeof(cfg1));
+  cfg1.tls_dir = dir;
+  cfg1.https_port = 8443;
+
+  struct hbrdp_tls_material m1;
+  CHECK(hbrdp_tls_provision(&cfg1, &m1) == 0, "provision #1");
+  CHECK(m1.loaded == 1, "m1 loaded");
+  CHECK(strcmp(m1.mode, "auto-ca") == 0, "m1 mode auto-ca");
+  CHECK(m1.ca_pem != NULL && m1.ca_pem_len > 100, "m1 ca_pem present");
+  CHECK(m1.ca_sha256[0] != '\0' && m1.leaf_sha256[0] != '\0', "fingerprints present");
+  CHECK(strcmp(m1.ca_sha256, m1.leaf_sha256) != 0, "CA and leaf certs distinct");
+  CHECK(strstr(m1.info_json, "\"enabled\":true") != NULL, "info_json enabled");
+  CHECK(strstr(m1.info_json, "\"DNS:localhost\"") != NULL, "info_json has localhost SAN");
+  CHECK(strstr(m1.info_json, "\"IP:127.0.0.1\"") != NULL, "info_json has 127.0.0.1 SAN");
+
+  /* Verify leaf against generated CA via mbedTLS X.509 verifier */
+  mbedtls_x509_crt ca_crt;
+  mbedtls_x509_crt_init(&ca_crt);
+  CHECK(mbedtls_x509_crt_parse(&ca_crt, (const unsigned char *)m1.ca_pem,
+                               m1.ca_pem_len + 1) == 0, "parse ca_pem");
+  uint32_t vflags = 0;
+  CHECK(mbedtls_x509_crt_verify(&m1.cert_chain, &ca_crt, NULL, "localhost",
+                                &vflags, NULL, NULL) == 0 && vflags == 0,
+        "leaf verifies against CA for localhost");
+
+  char ca_fp1[96], leaf_fp1[96];
+  snprintf(ca_fp1, sizeof(ca_fp1), "%s", m1.ca_sha256);
+  snprintf(leaf_fp1, sizeof(leaf_fp1), "%s", m1.leaf_sha256);
+  hbrdp_tls_material_free(&m1);
+
+  /* 2. Re-init with same SANs: CA and leaf must both persist unchanged */
+  struct hbrdp_tls_material m2;
+  CHECK(hbrdp_tls_provision(&cfg1, &m2) == 0, "provision #2 (reuse)");
+  CHECK(strcmp(m2.ca_sha256, ca_fp1) == 0, "CA persisted unchanged");
+  CHECK(strcmp(m2.leaf_sha256, leaf_fp1) == 0, "leaf persisted unchanged when SANs match");
+  hbrdp_tls_material_free(&m2);
+
+  /* 3. Add new dynamic SAN (simulates DHCP IP change): CA unchanged, leaf reissued */
+  struct hbrdp_tls_cfg cfg3 = cfg1;
+  cfg3.extra_sans[0] = "198.51.100.42";
+  cfg3.extra_sans[1] = "hobbyos-test.lan";
+  cfg3.extra_san_count = 2;
+
+  struct hbrdp_tls_material m3;
+  CHECK(hbrdp_tls_provision(&cfg3, &m3) == 0, "provision #3 (SAN change)");
+  CHECK(strcmp(m3.ca_sha256, ca_fp1) == 0, "CA stays identical across leaf reissue");
+  CHECK(strcmp(m3.leaf_sha256, leaf_fp1) != 0, "leaf reissued for new SANs");
+  CHECK(strstr(m3.info_json, "\"IP:198.51.100.42\"") != NULL, "new IP SAN in info_json");
+  CHECK(strstr(m3.info_json, "\"DNS:hobbyos-test.lan\"") != NULL, "new DNS SAN in info_json");
+  vflags = 0;
+  CHECK(mbedtls_x509_crt_verify(&m3.cert_chain, &ca_crt, NULL, "hobbyos-test.lan",
+                                &vflags, NULL, NULL) == 0 && vflags == 0,
+        "reissued leaf verifies against ORIGINAL CA for new DNS SAN");
+
+  char leaf_fp3[96];
+  snprintf(leaf_fp3, sizeof(leaf_fp3), "%s", m3.leaf_sha256);
+  hbrdp_tls_material_free(&m3);
+  mbedtls_x509_crt_free(&ca_crt);
+
+  /* 4. Custom BYO cert/key/ca mode via hbrdp_tls_init */
+  struct hbrdp_tls_cfg cfg4;
+  memset(&cfg4, 0, sizeof(cfg4));
+  cfg4.cert_path = p_srv_crt;
+  cfg4.key_path = p_srv_key;
+  cfg4.ca_path = p_ca_crt;
+  cfg4.https_port = 8443;
+
+  struct hbrdp_tls_server tsrv;
+  CHECK(hbrdp_tls_init(&tsrv, &cfg4) == 0, "tls_init BYO mode");
+  size_t ca_len = 0;
+  CHECK(hbrdp_tls_get_ca_pem(&tsrv, &ca_len) != NULL && ca_len > 100, "BYO ca_pem served");
+  const char *ij = hbrdp_tls_get_info_json(&tsrv);
+  CHECK(ij != NULL && strstr(ij, "\"mode\":\"custom\"") != NULL, "BYO mode=custom");
+  CHECK(strcmp(tsrv.mat.leaf_sha256, leaf_fp3) == 0, "BYO leaf matches loaded cert");
+  hbrdp_tls_free(&tsrv);
+
+  unlink(p_ca_crt); unlink(p_ca_key); unlink(p_srv_crt); unlink(p_srv_key);
+  rmdir(dir);
+  return 0;
+}
+
+static int test_qol_clipboard_and_resize(void) {
+  printf("[test] QoL clipboard echo dedup & dynamic mock resize + encoder reconfigure...\n");
+
+  /* Clipboard hash & disabled-X11 cache dedup */
+  uint64_t h1 = hbrdp_clip_hash64("Hello HobbyOS", 13);
+  uint64_t h2 = hbrdp_clip_hash64("Hello HobbyOS", 13);
+  uint64_t h3 = hbrdp_clip_hash64("Hello HobbyOS!", 14);
+  CHECK(h1 == h2 && h1 != h3, "FNV-1a hash determinism");
+
+  struct hbrdp_x11_cfg xcfg;
+  memset(&xcfg, 0, sizeof(xcfg));
+  xcfg.disabled = 1;
+  xcfg.max_width = 1920;
+  xcfg.max_height = 1080;
+  struct hbrdp_x11_bridge *x11 = hbrdp_x11_start(&xcfg);
+  CHECK(x11 != NULL, "disabled x11 bridge start");
+
+  const char *msg1 = "HobbyOS UTF-8 clipboard: \xCE\xB1\xCE\xB2\xCE\xB3";
+  CHECK(hbrdp_x11_set_clipboard(x11, HBRDP_CLIP_SEL_CLIPBOARD, msg1, strlen(msg1)) == 1,
+        "first clipboard set returns changed=1");
+  CHECK(hbrdp_x11_set_clipboard(x11, HBRDP_CLIP_SEL_CLIPBOARD, msg1, strlen(msg1)) == 0,
+        "duplicate clipboard set echo-suppressed (0)");
+  CHECK(hbrdp_x11_set_clipboard(x11, HBRDP_CLIP_SEL_CLIPBOARD, msg1, HBRDP_CLIP_MAX_BYTES + 1) == -1,
+        "oversized clipboard rejected");
+
+  char rbuf[128] = {0};
+  uint64_t rh = 0;
+  size_t rlen = hbrdp_x11_get_clipboard(x11, rbuf, sizeof(rbuf), &rh);
+  CHECK(rlen == strlen(msg1) && strcmp(rbuf, msg1) == 0, "clipboard readback exact");
+  CHECK(rh == hbrdp_clip_hash64(msg1, strlen(msg1)), "clipboard hash exact");
+  CHECK(hbrdp_x11_set_clipboard(x11, HBRDP_CLIP_SEL_CLIPBOARD, "Updated", 7) == 1,
+        "new clipboard text returns changed=1");
+  hbrdp_x11_stop(x11);
+
+  /* Mock capture dynamic resize + H.264/MJPEG reconfigure */
+  struct hbrdp_cap_cfg ccfg = {
+    .mock_mode = 1,
+    .mock_width = 1280,
+    .mock_height = 720,
+    .mock_fps = 1000,
+  };
+  struct hbrdp_cap_ctx *cap = hbrdp_cap_open(&ccfg);
+  CHECK(cap != NULL, "mock cap open");
+  uint32_t mw = 0, mh = 0;
+  hbrdp_cap_get_max_dims(cap, &mw, &mh);
+  CHECK(mw >= 1920 && mh >= 1080, "mock max dims >= 1920x1080");
+  CHECK(hbrdp_cap_start(cap) == 0, "mock cap start");
+
+  struct hbrdp_enc_cfg ecfg = {
+    .width = 1280, .height = 720, .fps = 90,
+    .bitrate_mbps = 20, .jpeg_quality = 80, .mjpeg_slices = 4,
+  };
+  struct hbrdp_encoder *enc = hbrdp_enc_create(&ecfg);
+  CHECK(enc != NULL, "enc create");
+
+  const uint32_t target_dims[3][2] = { {1600, 900}, {800, 600}, {1920, 1080} };
+  uint64_t last_seq = 0;
+  for (int t = 0; t < 3; t++) {
+    uint32_t tw = target_dims[t][0], th = target_dims[t][1];
+    CHECK(hbrdp_cap_set_content_size(cap, tw, th) == 0, "set mock content size");
+    struct hbrdp_cap_frame fr;
+    int got_target = 0;
+    for (int tries = 0; tries < 20; tries++) {
+      CHECK(hbrdp_cap_wait_frame(cap, last_seq, 500, &fr) == 1, "wait resized frame");
+      last_seq = fr.seq;
+      if (fr.width == tw && fr.height == th) {
+        got_target = 1;
+        break;
+      }
+    }
+    CHECK(got_target == 1, "mock capture produced resized frame");
+    CHECK(hbrdp_enc_load_bgra(enc, fr.bgra, (int)fr.stride, fr.width, fr.height, 1, 1) == 0,
+          "enc load resized bgra");
+    struct hbrdp_enc_out hout;
+    CHECK(hbrdp_enc_encode_h264(enc, fr.timestamp_us, 1, &hout) == 0, "encode resized h264");
+    CHECK(hout.is_keyframe == 1 && find_nal(hout.data, hout.len, 7) &&
+          find_nal(hout.data, hout.len, 5), "resized h264 has SPS+IDR");
+
+    struct hbrdp_enc_out jout;
+    CHECK(hbrdp_enc_encode_mjpeg(enc, &jout) == 0, "encode resized mjpeg");
+    struct hbrdp_mjpeg_slices_hdr sh;
+    memcpy(&sh, jout.data, sizeof(sh));
+    uint32_t s0_len = 0;
+    memcpy(&s0_len, jout.data + sizeof(sh), sizeof(s0_len));
+    const uint8_t *jp = jout.data + sizeof(sh) + sh.num_slices * sizeof(uint32_t);
+    tjhandle tjd = tjInitDecompress();
+    CHECK(tjd != NULL, "tjInitDecompress resize");
+    int jw = 0, jh = 0, js = 0, jc = 0;
+    CHECK(tjDecompressHeader3(tjd, jp, s0_len, &jw, &jh, &js, &jc) == 0, "valid resized jpeg");
+    CHECK((uint32_t)jw == tw, "resized jpeg slice width matches target");
+    tjDestroy(tjd);
+  }
+
+  hbrdp_enc_destroy(enc);
+  hbrdp_cap_close(cap);
+  return 0;
+}
+
 int main(void) {
   if (test_proto_layout() != 0) return 1;
   if (test_auth_lifecycle() != 0) return 1;
   if (test_avx2_bgra_to_i420() != 0) return 1;
   if (test_encoders_and_throughput() != 0) return 1;
+  if (test_tls_provisioning() != 0) return 1;
+  if (test_qol_clipboard_and_resize() != 0) return 1;
   printf("ALL hbrdp_test CHECKS PASSED\n");
   return 0;
 }

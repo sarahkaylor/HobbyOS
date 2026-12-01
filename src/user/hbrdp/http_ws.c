@@ -5,6 +5,7 @@
 #include "capture.h"
 #include "proto.h"
 #include "tls.h"
+#include "x11_bridge.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -28,10 +29,10 @@
 #include <mbedtls/ssl.h>
 
 #define MAX_WS_CLIENTS 16
-#define CTRL_Q_SIZE    16
+#define CTRL_Q_SIZE    32
 #define HTTP_HDR_MAX   16384
 #define HTTP_BODY_MAX  4096
-#define WS_RX_MAX      65536
+#define WS_RX_MAX      131072
 #define WS_GUID        "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 struct hbrdp_enc_pkt {
@@ -80,6 +81,9 @@ struct hbrdp_srv {
   struct hbrdp_stats_snapshot stats;
   atomic_uint_fast64_t        tx_frames;
   atomic_uint_fast64_t        tx_bytes;
+
+  pthread_mutex_t             resize_mu;
+  atomic_uint_fast32_t        clip_seq;
 };
 
 struct conn_ctx {
@@ -508,6 +512,87 @@ static void unregister_ws_client(struct hbrdp_srv *srv, struct ws_client *c) {
   c->wakeup_pipe[1] = -1;
 }
 
+static uint32_t srv_compute_caps(struct hbrdp_srv *srv) {
+  uint32_t caps = HBRDP_SCAP_H264 | HBRDP_SCAP_MJPEG | HBRDP_SCAP_CLIPBOARD;
+  if (hbrdp_cap_is_mock(srv->cfg.cap) || srv->cfg.x11 != NULL)
+    caps |= HBRDP_SCAP_RESIZE;
+  return caps;
+}
+
+static void srv_effective_dims(struct hbrdp_srv *srv,
+                               uint16_t *cur_w, uint16_t *cur_h,
+                               uint16_t *max_w, uint16_t *max_h) {
+  uint32_t cw = 0, ch = 0, mw = 0, mh = 0;
+  hbrdp_cap_get_dims(srv->cfg.cap, &cw, &ch);
+  hbrdp_cap_get_max_dims(srv->cfg.cap, &mw, &mh);
+  if (srv->cfg.x11) {
+    uint16_t xw = 0, xh = 0, xmw = 0, xmh = 0;
+    int have_rr = 0;
+    if (hbrdp_x11_get_state(srv->cfg.x11, &xw, &xh, &xmw, &xmh, &have_rr, NULL) && have_rr) {
+      if (xmw > 0 && xmw < mw) mw = xmw;
+      if (xmh > 0 && xmh < mh) mh = xmh;
+    }
+  }
+  if (cur_w) *cur_w = (uint16_t)cw;
+  if (cur_h) *cur_h = (uint16_t)ch;
+  if (max_w) *max_w = (uint16_t)mw;
+  if (max_h) *max_h = (uint16_t)mh;
+}
+
+static struct hbrdp_enc_pkt *make_clipboard_pkt(struct hbrdp_srv *srv,
+                                                uint8_t selection,
+                                                const char *utf8, size_t len) {
+  if (len > HBRDP_CLIP_MAX_BYTES) len = HBRDP_CLIP_MAX_BYTES;
+  size_t plen = sizeof(struct hbrdp_clip_hdr) + len;
+  uint8_t *buf = malloc(plen);
+  if (!buf) return NULL;
+  uint32_t seq = (uint32_t)atomic_fetch_add(&srv->clip_seq, 1) + 1u;
+  struct hbrdp_clip_hdr ch;
+  ch.format = HBRDP_CLIP_FMT_UTF8;
+  ch.selection = selection;
+  ch.flags = 0;
+  ch.clip_seq = seq;
+  memcpy(buf, &ch, sizeof(ch));
+  if (len > 0 && utf8)
+    memcpy(buf + sizeof(ch), utf8, len);
+  struct hbrdp_enc_pkt *pkt = pkt_create(HBRDP_MSG_CLIPBOARD, 0, 0, seq,
+                                         0, 0, now_us(), buf, (uint32_t)plen);
+  free(buf);
+  return pkt;
+}
+
+static struct hbrdp_enc_pkt *make_resize_pkt(uint16_t req_id, uint8_t status,
+                                             uint16_t w, uint16_t h,
+                                             uint16_t max_w, uint16_t max_h) {
+  struct hbrdp_display_resize_ack ack;
+  ack.req_id = req_id;
+  ack.status = status;
+  ack.flags = 0;
+  ack.width = w;
+  ack.height = h;
+  ack.max_width = max_w;
+  ack.max_height = max_h;
+  return pkt_create(HBRDP_MSG_DISPLAY_RESIZE, 0, 0, req_id,
+                    w, h, now_us(), (const uint8_t *)&ack, sizeof(ack));
+}
+
+static void broadcast_clipboard_internal(struct hbrdp_srv *srv,
+                                         struct ws_client *exclude,
+                                         uint8_t selection,
+                                         const char *utf8, size_t len) {
+  struct hbrdp_enc_pkt *pkt = make_clipboard_pkt(srv, selection, utf8, len);
+  if (!pkt) return;
+  pthread_mutex_lock(&srv->clients_mu);
+  for (int i = 0; i < MAX_WS_CLIENTS; i++) {
+    struct ws_client *c = &srv->clients[i];
+    if (!c->active || c == exclude) continue;
+    if (!(c->caps & HBRDP_CAP_CLIPBOARD)) continue;
+    (void)queue_ctrl_pkt(c, pkt_ref(pkt));
+  }
+  pthread_mutex_unlock(&srv->clients_mu);
+  pkt_unref(pkt);
+}
+
 static void handle_c2s_message(struct hbrdp_srv *srv, struct ws_client *wc,
                                const uint8_t *msg, size_t len) {
   if (len == 0) return;
@@ -545,19 +630,36 @@ static void handle_c2s_message(struct hbrdp_srv *srv, struct ws_client *wc,
     srv->force_idr = 1;
     pthread_mutex_unlock(&srv->clients_mu);
 
-    uint32_t w = 0, h_px = 0;
-    hbrdp_cap_get_dims(srv->cfg.cap, &w, &h_px);
+    uint16_t cur_w = 0, cur_h = 0, max_w = 0, max_h = 0;
+    srv_effective_dims(srv, &cur_w, &cur_h, &max_w, &max_h);
 
     struct hbrdp_hello_ack ack;
     ack.codec = chosen;
     ack.target_fps = (uint8_t)fps;
     ack.max_bitrate_mbps = (uint16_t)mbps;
-    ack.server_caps = HBRDP_SCAP_H264 | HBRDP_SCAP_MJPEG;
+    ack.server_caps = srv_compute_caps(srv);
 
     struct hbrdp_enc_pkt *p = pkt_create(HBRDP_MSG_HELLO_ACK, chosen, 0, 0,
-                                         (uint16_t)w, (uint16_t)h_px, now_us(),
+                                         cur_w, cur_h, now_us(),
                                          (const uint8_t *)&ack, sizeof(ack));
     (void)queue_ctrl_pkt(wc, p);
+
+    if (h.caps & HBRDP_CAP_RESIZE) {
+      (void)queue_ctrl_pkt(wc, make_resize_pkt(0, HBRDP_RESIZE_OK,
+                                               cur_w, cur_h, max_w, max_h));
+    }
+    if ((h.caps & HBRDP_CAP_CLIPBOARD) && srv->cfg.x11) {
+      char *cbuf = malloc(HBRDP_CLIP_MAX_BYTES + 1);
+      if (cbuf) {
+        size_t clen = hbrdp_x11_get_clipboard(srv->cfg.x11, cbuf,
+                                              HBRDP_CLIP_MAX_BYTES + 1, NULL);
+        if (clen > 0) {
+          (void)queue_ctrl_pkt(wc, make_clipboard_pkt(srv, HBRDP_CLIP_SEL_CLIPBOARD,
+                                                      cbuf, clen));
+        }
+        free(cbuf);
+      }
+    }
     break;
   }
   case HBRDP_C2S_KEY_EVENT: {
@@ -616,6 +718,85 @@ static void handle_c2s_message(struct hbrdp_srv *srv, struct ws_client *wc,
     (void)queue_ctrl_pkt(wc, p);
     break;
   }
+  case HBRDP_C2S_CLIPBOARD: {
+    if (len < sizeof(struct hbrdp_c2s_clipboard)) return;
+    struct hbrdp_c2s_clipboard ch;
+    memcpy(&ch, msg, sizeof(ch));
+    if (ch.format != HBRDP_CLIP_FMT_UTF8) return;
+    if (ch.text_len > HBRDP_CLIP_MAX_BYTES) return;
+    if (sizeof(ch) + (size_t)ch.text_len > len) return;
+
+    const char *text = (const char *)(msg + sizeof(ch));
+    uint8_t sel = (ch.selection == HBRDP_CLIP_SEL_PRIMARY)
+                    ? HBRDP_CLIP_SEL_PRIMARY
+                    : HBRDP_CLIP_SEL_CLIPBOARD;
+    int changed = 1;
+    if (srv->cfg.x11) {
+      changed = hbrdp_x11_set_clipboard(srv->cfg.x11, sel, text, ch.text_len);
+      if (changed < 0) return;
+    }
+    if (changed > 0)
+      broadcast_clipboard_internal(srv, wc, sel, text, ch.text_len);
+    break;
+  }
+  case HBRDP_C2S_CLIENT_RESIZE: {
+    if (len < sizeof(struct hbrdp_c2s_resize)) return;
+    struct hbrdp_c2s_resize rq;
+    memcpy(&rq, msg, sizeof(rq));
+
+    pthread_mutex_lock(&srv->resize_mu);
+    uint32_t cap_w = 0, cap_h = 0, cap_max_w = 0, cap_max_h = 0;
+    hbrdp_cap_get_dims(srv->cfg.cap, &cap_w, &cap_h);
+    hbrdp_cap_get_max_dims(srv->cfg.cap, &cap_max_w, &cap_max_h);
+
+    uint16_t out_w = (uint16_t)cap_w;
+    uint16_t out_h = (uint16_t)cap_h;
+    uint16_t max_w = (uint16_t)cap_max_w;
+    uint16_t max_h = (uint16_t)cap_max_h;
+    uint8_t status = HBRDP_RESIZE_UNSUPPORTED;
+
+    int x11_rr = 0;
+    if (srv->cfg.x11 &&
+        hbrdp_x11_get_state(srv->cfg.x11, NULL, NULL, NULL, NULL, &x11_rr, NULL) &&
+        x11_rr) {
+      uint16_t x_mw = max_w, x_mh = max_h;
+      int rc = hbrdp_x11_request_resize(srv->cfg.x11, rq.width, rq.height,
+                                        &out_w, &out_h, &x_mw, &x_mh);
+      if (x_mw > 0 && x_mw < max_w) max_w = x_mw;
+      if (x_mh > 0 && x_mh < max_h) max_h = x_mh;
+      status = (uint8_t)rc;
+      if (status == HBRDP_RESIZE_OK || status == HBRDP_RESIZE_CLAMPED) {
+        if (hbrdp_cap_set_content_size(srv->cfg.cap, out_w, out_h) != 0)
+          status = HBRDP_RESIZE_FAILED;
+      }
+    } else if (hbrdp_cap_is_mock(srv->cfg.cap)) {
+      uint32_t w = rq.width;
+      uint32_t h_px = rq.height;
+      if (w < HBRDP_RESIZE_MIN_W) w = HBRDP_RESIZE_MIN_W;
+      if (h_px < HBRDP_RESIZE_MIN_H) h_px = HBRDP_RESIZE_MIN_H;
+      if (w > cap_max_w) w = cap_max_w;
+      if (h_px > cap_max_h) h_px = cap_max_h;
+      w &= ~1u;
+      h_px &= ~1u;
+      if (w < HBRDP_RESIZE_MIN_W) w = HBRDP_RESIZE_MIN_W;
+      if (h_px < HBRDP_RESIZE_MIN_H) h_px = HBRDP_RESIZE_MIN_H;
+      out_w = (uint16_t)w;
+      out_h = (uint16_t)h_px;
+      status = (out_w == rq.width && out_h == rq.height)
+                 ? HBRDP_RESIZE_OK : HBRDP_RESIZE_CLAMPED;
+      if (hbrdp_cap_set_content_size(srv->cfg.cap, out_w, out_h) != 0)
+        status = HBRDP_RESIZE_FAILED;
+    }
+    pthread_mutex_unlock(&srv->resize_mu);
+
+    if (status == HBRDP_RESIZE_OK || status == HBRDP_RESIZE_CLAMPED) {
+      hbrdp_srv_broadcast_resize(srv, rq.req_id, status, out_w, out_h, max_w, max_h);
+    } else {
+      (void)queue_ctrl_pkt(wc, make_resize_pkt(rq.req_id, status,
+                                               out_w, out_h, max_w, max_h));
+    }
+    break;
+  }
   default:
     break;
   }
@@ -659,7 +840,7 @@ static void ws_client_loop(struct conn_ctx *c) {
       .codec = wc->codec,
       .target_fps = wc->target_fps,
       .max_bitrate_mbps = wc->max_bitrate_mbps,
-      .server_caps = HBRDP_SCAP_H264 | HBRDP_SCAP_MJPEG,
+      .server_caps = srv_compute_caps(srv),
     };
     (void)queue_ctrl_pkt(wc, pkt_create(HBRDP_MSG_HELLO_ACK, wc->codec, 0, 0,
                                         (uint16_t)w, (uint16_t)h, now_us(),
@@ -914,7 +1095,34 @@ static void handle_http_connection(struct conn_ctx *c) {
   char *q = strchr(route, '?');
   if (q) *q = '\0';
 
-  if (strcmp(method, "GET") == 0 && strcmp(route, "/api/auth/status") == 0) {
+  if (strcmp(method, "GET") == 0 && strcmp(route, "/ca.crt") == 0) {
+    size_t ca_len = 0;
+    const char *ca_pem = hbrdp_tls_get_ca_pem(&srv->tls, &ca_len);
+    if (!ca_pem || ca_len == 0) {
+      send_http_json(c, 404, "Not Found", NULL, "{\"error\":\"ca certificate unavailable\"}");
+    } else {
+      char hdr[512];
+      int hlen = snprintf(hdr, sizeof(hdr),
+                          "HTTP/1.1 200 OK\r\n"
+                          "Content-Type: application/x-x509-ca-cert\r\n"
+                          "Content-Disposition: attachment; filename=\"hobbyos-hbrdp-ca.crt\"\r\n"
+                          "Content-Length: %zu\r\n"
+                          "Cache-Control: no-cache\r\n"
+                          "Connection: close\r\n\r\n",
+                          ca_len);
+      if (hlen > 0 && conn_write_all_tmo(c, (const uint8_t *)hdr, (size_t)hlen, 5000) == 0)
+        (void)conn_write_all_tmo(c, (const uint8_t *)ca_pem, ca_len, 5000);
+    }
+  } else if (strcmp(method, "GET") == 0 && strcmp(route, "/api/tls/info") == 0) {
+    const char *info = hbrdp_tls_get_info_json(&srv->tls);
+    if (!info || !info[0]) {
+      send_http_json(c, 200, "OK", NULL,
+                     "{\"enabled\":false,\"https_port\":0,\"ca_available\":false,"
+                     "\"mode\":\"disabled\",\"sans\":[]}");
+    } else {
+      send_http_json(c, 200, "OK", NULL, info);
+    }
+  } else if (strcmp(method, "GET") == 0 && strcmp(route, "/api/auth/status") == 0) {
     int inited = hbrdp_auth_is_initialized();
     char jbuf[256];
     snprintf(jbuf, sizeof(jbuf),
@@ -1166,10 +1374,12 @@ struct hbrdp_srv *hbrdp_srv_start(const struct hbrdp_srv_cfg *cfg) {
   atomic_init(&srv->stopping, 0);
   atomic_init(&srv->tx_frames, 0);
   atomic_init(&srv->tx_bytes, 0);
+  atomic_init(&srv->clip_seq, 0);
 
   pthread_mutex_init(&srv->clients_mu, NULL);
   pthread_cond_init(&srv->clients_cv, NULL);
   pthread_mutex_init(&srv->stats_mu, NULL);
+  pthread_mutex_init(&srv->resize_mu, NULL);
   for (int i = 0; i < MAX_WS_CLIENTS; i++) {
     srv->clients[i].wakeup_pipe[0] = -1;
     srv->clients[i].wakeup_pipe[1] = -1;
@@ -1182,7 +1392,9 @@ struct hbrdp_srv *hbrdp_srv_start(const struct hbrdp_srv_cfg *cfg) {
   srv->stats.codec = HBRDP_CODEC_H264_ANNEXB;
 
   if (cfg->https_port > 0) {
-    if (hbrdp_tls_init(&srv->tls) != 0) {
+    struct hbrdp_tls_cfg tcfg = cfg->tls_cfg;
+    tcfg.https_port = cfg->https_port;
+    if (hbrdp_tls_init(&srv->tls, &tcfg) != 0) {
       hbrdp_srv_stop(srv);
       return NULL;
     }
@@ -1231,7 +1443,24 @@ void hbrdp_srv_stop(struct hbrdp_srv *srv) {
   atomic_store(&srv->stopping, 1);
 
   pthread_mutex_lock(&srv->clients_mu);
+  for (int i = 0; i < MAX_WS_CLIENTS; i++) {
+    if (srv->clients[i].active)
+      wake_client(&srv->clients[i]);
+  }
   pthread_cond_broadcast(&srv->clients_cv);
+  if (srv->num_clients > 0) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += 300000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+      ts.tv_sec++;
+      ts.tv_nsec -= 1000000000L;
+    }
+    while (srv->num_clients > 0) {
+      if (pthread_cond_timedwait(&srv->clients_cv, &srv->clients_mu, &ts) == ETIMEDOUT)
+        break;
+    }
+  }
   pthread_mutex_unlock(&srv->clients_mu);
 
   if (srv->http_thr_started)
@@ -1246,6 +1475,7 @@ void hbrdp_srv_stop(struct hbrdp_srv *srv) {
   pthread_mutex_destroy(&srv->clients_mu);
   pthread_cond_destroy(&srv->clients_cv);
   pthread_mutex_destroy(&srv->stats_mu);
+  pthread_mutex_destroy(&srv->resize_mu);
   free(srv);
 }
 
@@ -1340,4 +1570,31 @@ int hbrdp_srv_wait_for_clients(struct hbrdp_srv *srv, int timeout_ms) {
   pthread_mutex_unlock(&srv->clients_mu);
   if (stop) return 0;
   return n > 0 ? 1 : -1;
+}
+
+void hbrdp_srv_broadcast_clipboard(struct hbrdp_srv *srv, uint8_t selection,
+                                   const char *utf8, size_t len) {
+  if (!srv) return;
+  broadcast_clipboard_internal(srv, NULL, selection, utf8, len);
+}
+
+void hbrdp_srv_broadcast_resize(struct hbrdp_srv *srv, uint16_t req_id,
+                                uint8_t status, uint16_t width, uint16_t height,
+                                uint16_t max_w, uint16_t max_h) {
+  if (!srv) return;
+  struct hbrdp_enc_pkt *pkt = make_resize_pkt(req_id, status, width, height,
+                                              max_w, max_h);
+  if (!pkt) return;
+
+  pthread_mutex_lock(&srv->clients_mu);
+  for (int i = 0; i < MAX_WS_CLIENTS; i++) {
+    struct ws_client *c = &srv->clients[i];
+    if (!c->active) continue;
+    if (!(c->caps & HBRDP_CAP_RESIZE)) continue;
+    (void)queue_ctrl_pkt(c, pkt_ref(pkt));
+  }
+  if (status == HBRDP_RESIZE_OK || status == HBRDP_RESIZE_CLAMPED)
+    srv->force_idr = 1;
+  pthread_mutex_unlock(&srv->clients_mu);
+  pkt_unref(pkt);
 }

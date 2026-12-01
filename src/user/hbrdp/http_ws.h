@@ -2,19 +2,25 @@
 #ifndef HBRDP_HTTP_WS_H
 #define HBRDP_HTTP_WS_H
 
+#include <stddef.h>
 #include <stdint.h>
+
+#include "tls_prov.h"
 
 struct hbrdp_cap_ctx;
 struct hbrdp_tls_server;
+struct hbrdp_x11_bridge;
 
 struct hbrdp_srv_cfg {
-  uint16_t             http_port;   /* 0 = disabled, default 8080 */
-  uint16_t             https_port;  /* 0 = disabled, default 8443 */
-  const char          *www_dir;     /* static web root */
-  uint32_t             target_fps;
-  uint32_t             bitrate_mbps;
-  uint32_t             jpeg_quality;
-  struct hbrdp_cap_ctx *cap;
+  uint16_t                 http_port;   /* 0 = disabled, default 8080 */
+  uint16_t                 https_port;  /* 0 = disabled, default 8443 */
+  const char              *www_dir;     /* static web root */
+  uint32_t                 target_fps;
+  uint32_t                 bitrate_mbps;
+  uint32_t                 jpeg_quality;
+  struct hbrdp_cap_ctx    *cap;
+  struct hbrdp_tls_cfg     tls_cfg;
+  struct hbrdp_x11_bridge *x11;
 };
 
 struct hbrdp_stats_snapshot {
@@ -53,5 +59,12 @@ void hbrdp_srv_update_stats(struct hbrdp_srv *srv,
 /* Blocks until at least 1 WS client is connected or stop is requested.
  * Returns 1 if clients > 0, 0 if stopping. */
 int  hbrdp_srv_wait_for_clients(struct hbrdp_srv *srv, int timeout_ms);
+
+/* QoL control broadcasts (thread-safe; called from X11 bridge or handlers). */
+void hbrdp_srv_broadcast_clipboard(struct hbrdp_srv *srv, uint8_t selection,
+                                   const char *utf8, size_t len);
+void hbrdp_srv_broadcast_resize(struct hbrdp_srv *srv, uint16_t req_id,
+                                uint8_t status, uint16_t width, uint16_t height,
+                                uint16_t max_w, uint16_t max_h);
 
 #endif /* HBRDP_HTTP_WS_H */
