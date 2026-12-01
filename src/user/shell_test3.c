@@ -396,9 +396,19 @@ int main(void) {
   print_console("[TEST3] Creating directory /SUB1...\n");
   {
     const char *cmds[] = { "mkdir /SUB1\n", "ls -l /\n" };
-    const char *ndls[] = { "d 0 SUB1" };
-    int rc = run_seq_check(in_p[1], out_p[0], cmds, 2, ndls, 1,
-                           buf, sizeof(buf));
+    int rc = -2;
+    const char *nd0[] = { "d 0 SUB1" };
+    const char *nd4k[] = { "d 4096 SUB1" };
+    /* ext2 directories report st_size=4096, FAT16 reports 0. */
+    struct sys_dirent de;
+    int ext2_dir = (read_dir("/", 0, &de) == 0 && (de.attr & 0x10) && de.size >= 1024);
+    if (!ext2_dir) {
+      for (int di = 0; di < 64 && read_dir("/", di, &de) == 0; di++) {
+        if ((de.attr & 0x10) && de.size >= 1024) { ext2_dir = 1; break; }
+      }
+    }
+    rc = run_seq_check(in_p[1], out_p[0], cmds, 2, ext2_dir ? nd4k : nd0, 1,
+                       buf, sizeof(buf));
     if (rc == -1) {
       print_console("shell_test3: SKIP ls -l / validation (slot pressure)\n");
     } else if (rc != 1) {
@@ -420,8 +430,14 @@ int main(void) {
   print_console("[TEST3] Creating relative directory SUB2...\n");
   {
     const char *cmds[] = { "mkdir SUB2\n", "ls -l\n" };
-    const char *ndls[] = { "d 0 SUB2" };
-    int rc = run_seq_check(in_p[1], out_p[0], cmds, 2, ndls, 1,
+    const char *nd0[] = { "d 0 SUB2" };
+    const char *nd4k[] = { "d 4096 SUB2" };
+    struct sys_dirent de;
+    int ext2_dir = 0;
+    for (int di = 0; di < 64 && read_dir("/", di, &de) == 0; di++) {
+      if ((de.attr & 0x10) && de.size >= 1024) { ext2_dir = 1; break; }
+    }
+    int rc = run_seq_check(in_p[1], out_p[0], cmds, 2, ext2_dir ? nd4k : nd0, 1,
                            buf, sizeof(buf));
     if (rc == -1) {
       print_console("shell_test3: SKIP ls -l /SUB1 validation (slot pressure)\n");
@@ -465,8 +481,15 @@ int main(void) {
   // 9. Verify ls -l shows nested.txt attributes
   print_console("[TEST3] Verifying file attributes of nested.txt...\n");
   {
-    const char *ndls[] = { "- 19 NESTED.TXT" };
-    int rc = run_cmd_check(in_p[1], out_p[0], "ls -l\n", ndls, 1,
+    const char *nd_fat[] = { "- 19 NESTED.TXT" };
+    const char *nd_ext2[] = { "- 19 nested.txt" };
+    struct sys_dirent de;
+    int ext2_dir = 0;
+    for (int di = 0; di < 64 && read_dir("/", di, &de) == 0; di++) {
+      if ((de.attr & 0x10) && de.size >= 1024) { ext2_dir = 1; break; }
+    }
+    int rc = run_cmd_check(in_p[1], out_p[0], "ls -l\n",
+                           ext2_dir ? nd_ext2 : nd_fat, 1,
                            buf, sizeof(buf));
     if (rc == -1) {
       print_console("shell_test3: SKIP attributes of nested.txt (slot pressure)\n");

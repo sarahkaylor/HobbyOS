@@ -72,7 +72,7 @@ if [ -n "${LP_WAVE_EXTRA:-}" ]; then printf '%s\n' "$LP_WAVE_EXTRA" >> "$CFG"; f
 TOOLS_SKIP="${TOOLS_SKIP:-1}"
 # Stage AFTER the tier's disk build (t3_tier regenerates disk.img first; a file
 # copied onto it beforehand is wiped -- the measured "probe tested nothing" mode).
-STAGE="mcopy -o -i \$ROOT/disk.img $ELF ::PROBE.ELF && mcopy -o -i \$ROOT/disk.img $CFG ::WAVE.CFG"
+STAGE="python3 \$ROOT/tools/disk_inject.py put \$ROOT/disk.img $ELF /PROBE.ELF $CFG /WAVE.CFG"
 echo "=== t3_linux_probe: $NAME (deadline ${TIMEOUT_S}s, log $OUT) ==="
 T3_TIMEOUT="$TIMEOUT_S" T3_STAGE="$STAGE" T3_MIN_LINES=1 TOOLS_SKIP="$TOOLS_SKIP" \
   bash "$ROOT/tools/t3_tier.sh" intel > "$OUT" 2>&1

@@ -49,6 +49,7 @@
 #include "startup.h"
 #include "program_loader.h" /* struct elf_load_info + ELF_LOAD_* (lane B) */
 #include "fs.h" /* cp/ext2b: fs_read_ext2_file (PT_INTERP on /EXT) */
+#include "vfs.h"
 
 extern void uart_puts(const char *s);
 
@@ -743,6 +744,61 @@ int elf_loader_read_interp(const char *interp, uint8_t **buf, uint64_t *len,
       *len = esz;
       if (staged) el_copy_name(staged, cap, interp);
       return 0;
+    }
+  }
+  /* Non-FAT16 root mounts (e.g., ext2 "/") resolve interpreters via VFS,
+   * including the bounded compat 8.3 alias fallback if the full path misses. */
+  {
+    struct vfs_mount *root_mnt = vfs_resolve_mount("/", 0);
+    if (root_mnt && root_mnt->type != VFS_FS_FAT16) {
+      uint8_t *vb = 0;
+      uint32_t vsz = 0, vpg = 0;
+      char chosen[64];
+      el_copy_name(chosen, sizeof chosen, interp);
+      int vr = vfs_read_image(interp, &vb, &vsz, &vpg,
+                              (uint32_t)USER_LIB_SLOT_SIZE);
+      if (vr != 0) {
+        const char *base = interp;
+        for (const char *p = interp; *p; p++)
+          if (*p == '/') base = p + 1;
+        if (base[0] && base != interp) {
+          char bpath[72];
+          bpath[0] = '/';
+          el_copy_name(bpath + 1, (int)sizeof bpath - 1, base);
+          vr = vfs_read_image(bpath, &vb, &vsz, &vpg,
+                              (uint32_t)USER_LIB_SLOT_SIZE);
+          if (vr == 0) el_copy_name(chosen, sizeof chosen, base);
+        }
+        if (vr != 0) {
+          for (unsigned i = 0;
+               i < sizeof el_compat_83 / sizeof el_compat_83[0]; i++) {
+            if (el_streq_ci(base, el_compat_83[i].name)) {
+              char apath[32];
+              apath[0] = '/';
+              el_copy_name(apath + 1, (int)sizeof apath - 1,
+                           el_compat_83[i].staged);
+              vr = vfs_read_image(apath, &vb, &vsz, &vpg,
+                                  (uint32_t)USER_LIB_SLOT_SIZE);
+              if (vr == 0)
+                el_copy_name(chosen, sizeof chosen, el_compat_83[i].staged);
+              break;
+            }
+          }
+        }
+      }
+      if (vr == 0) {
+        *buf = vb;
+        *pages = vpg;
+        *len = vsz;
+        if (staged) el_copy_name(staged, cap, chosen);
+        return 0;
+      }
+      if (!quiet_missing)
+        el_msg2("elf loader: first missing DSO ", chosen);
+      uart_puts("elf loader: interpreter '");
+      uart_puts(interp);
+      uart_puts("' not found on root VFS\n");
+      return (vr == -ENOSPC || vr == -ENOMEM) ? vr : -ENOENT;
     }
   }
   char tmp[64];

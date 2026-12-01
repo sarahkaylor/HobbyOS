@@ -87,8 +87,17 @@ static long file_size(const char *path) {
   return sz;
 }
 
-static void check_fixtures(void) {
-  /* 1. The payload shape: deep paths + long basenames written by mcopy. */
+static int has_boot_esp(void) {
+  int fd = open("/boot/boot/limine.conf", O_RDONLY);
+  if (fd >= 0) {
+    close(fd);
+    return 1;
+  }
+  return 0;
+}
+
+static void check_fixtures(int esp) {
+  /* 1. The payload shape: deep paths + long basenames. */
   report("[LFN]", "payload deep path src/kernel/program_loader.c",
          read_expect("/src/kernel/program_loader.c",
                      "L3LFN:program_loader.c:0001\n"));
@@ -107,10 +116,13 @@ static void check_fixtures(void) {
                      "libcxx/include/upper_bound.h",
                      "L3LFN:upper_bound:0020\n"));
 
-  /* 4. Mixed case: all-caps path must reach the lowercase long names. */
-  report("[LFN]", "case-insensitive path /SRC/KERNEL/PROGRAM_LOADER.C",
-         read_expect("/SRC/KERNEL/PROGRAM_LOADER.C",
-                     "L3LFN:program_loader.c:0001\n"));
+  /* 4. Mixed case: on FAT16 root, all-caps reaches lowercase long names;
+     on ext2 root, run the VFAT case-insensitivity check on /boot ESP. */
+  if (!esp) {
+    report("[LFN]", "case-insensitive path /SRC/KERNEL/PROGRAM_LOADER.C",
+           read_expect("/SRC/KERNEL/PROGRAM_LOADER.C",
+                       "L3LFN:program_loader.c:0001\n"));
+  }
 
   /* 5. Collision family: three long names whose 8.3 aliases collide/edge
      must each resolve to their own content. */
@@ -135,7 +147,7 @@ static void check_fixtures(void) {
          dir_has("/src", "llvm-project-21.1.8.src-EXAMPLE"));
 }
 
-static void check_inos_writes(void) {
+static void check_inos_writes(int esp) {
   /* 7. Create a NEW long-name file in-OS (write path), re-open, read back. */
   {
     const char *path = "/lfn_newfile_created.txt";
@@ -153,14 +165,30 @@ static void check_inos_writes(void) {
     report("[LFN]", "created long-name file listed with long name",
            dir_has("/", "lfn_newfile_created.txt"));
 
-    /* 8. Short-name fallback: the SAME file is reachable through the 8.3
-       alias the driver derived for it. */
-    report("[LFN]", "8.3 alias of in-OS long name resolves",
-           read_expect("/LFN_NEWF.TXT", body));
+    if (!esp) {
+      /* 8. Short-name fallback: the SAME file is reachable through the 8.3
+         alias the driver derived for it. */
+      report("[LFN]", "8.3 alias of in-OS long name resolves",
+             read_expect("/LFN_NEWF.TXT", body));
 
-    /* 9. Mixed-case reopen of the same created file. */
-    report("[LFN]", "mixed-case reopen of created long name",
-           read_expect("/LFN_NEWFILE_CREATED.TXT", body));
+      /* 9. Mixed-case reopen of the same created file. */
+      report("[LFN]", "mixed-case reopen of created long name",
+             read_expect("/LFN_NEWFILE_CREATED.TXT", body));
+    } else {
+      /* Run VFAT 8.3-alias + case-insensitivity subtests inside /boot ESP. */
+      const char *epath = "/boot/lfn_vfat_probe.txt";
+      const char *ebody = "L3LFN-esp-vfat-1\n";
+      int efd = open(epath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      if (efd >= 0) {
+        (void)write(efd, ebody, slen(ebody));
+        close(efd);
+      }
+      report("[LFN]", "8.3 alias of in-OS long name resolves (/boot)",
+             read_expect("/boot/LFN_VFAT.TXT", ebody));
+      report("[LFN]", "mixed-case reopen of created long name (/boot)",
+             read_expect("/BOOT/LFN_VFAT_PROBE.TXT", ebody));
+      (void)unlink(epath);
+    }
   }
 
   /* 10. Rename a long name -> new long name; reopen by the new name and
@@ -218,9 +246,10 @@ static void check_inos_writes(void) {
 
 __attribute__((section(".text._start")))
 void _start(void) {
-  print_console("\n[LFN] VFAT long-name build-payload verification\n");
-  check_fixtures();
-  check_inos_writes();
+  int esp = has_boot_esp();
+  print_console("\n[LFN] long-name build-payload verification\n");
+  check_fixtures(esp);
+  check_inos_writes(esp);
   if (failures == 0) {
     print_console("[LFN] ALL PASSED\n");
   } else {

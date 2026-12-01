@@ -191,15 +191,15 @@ def stage(bench):
         "librt-2.31.so": "librt.so.1",
         "libgcc_s.so.1": "libgcc_s.so.1",
     }
-    for d in ("::/LIB64", "::/lib/x86_64-linux-gnu"):
-        run(["mmd", "-i", IMG, d], stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL)
+    inj = os.path.join(ROOT, "tools/disk_inject.py")
+    run(["python3", inj, "mkdir", IMG, "/LIB64", "/lib/x86_64-linux-gnu", "/lib64"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    put_args = []
     for src, dst in glibc.items():
-        run(["mcopy", "-o", "-i", IMG, os.path.join(ldir, src), f"::/LIB64/{dst}"],
-            check=True)
-    run(["mcopy", "-o", "-i", IMG, os.path.join(ldir, "ld-2.31.so"),
-         "::/lib64/ld-linux-x86-64.so.2"], check=True)
-    run(["mcopy", "-o", "-i", IMG, bench, "::BENCH.BIN"], check=True)
+        put_args.extend([os.path.join(ldir, src), f"/LIB64/{dst}"])
+    put_args.extend([os.path.join(ldir, "ld-2.31.so"), "/lib64/ld-linux-x86-64.so.2"])
+    put_args.extend([bench, "/BENCH.BIN"])
+    run(["python3", inj, "put", IMG] + put_args, check=True)
     log("m7: staged ::/BENCH.BIN")
 
 

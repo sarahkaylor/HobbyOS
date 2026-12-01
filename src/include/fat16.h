@@ -24,9 +24,19 @@ uint64_t fat16_entry_epoch(const struct fat16_dir_entry *e);
 
 struct file; // Forward declaration
 
-// Initializes the FAT16 filesystem by reading the boot sector.
+// Initializes the FAT16 filesystem by reading the boot sector at sector 0.
 // Returns 0 on success, or -1 on failure.
 int fat16_init(void);
+
+// Initializes the FAT16 filesystem at a partition offset (`lba`, `nsec` sectors;
+// `nsec == 0` skips the partition length bound check).
+int fat16_init_at(uint64_t lba, uint64_t nsec);
+
+// Returns the partition base LBA passed to fat16_init_at() (0 for raw sector 0).
+uint64_t fat16_part_offset(void);
+
+// Returns 1 if a FAT16 volume has been mounted via fat16_init / fat16_init_at.
+int fat16_is_mounted(void);
 
 // Opens a file from the filesystem into a generic file structure.
 int fat16_open(const char* filename, struct file* f);

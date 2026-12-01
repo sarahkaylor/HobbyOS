@@ -2643,6 +2643,10 @@ void blk_data_stats(uint64_t *cmds, uint64_t *sectors, uint32_t *max_sectors) {
   if (max_sectors) *max_sectors = ns2_max_secs;
 }
 
+uint64_t virtio_blk_sectors(void) {
+  return nvme_id.valid ? nvme_id.nsze : 0;
+}
+
 #else
 
 /* M6/L69: the MMIO transport has no controller reset to announce, so the
@@ -2747,6 +2751,7 @@ static uint8_t blk_status;
 
 static uint8_t* blk_mmio = 0;
 static uint16_t ack_used_idx = 0;
+static uint64_t blk_capacity_sectors = 0;
 int virtio_blk_irq = -1;
 static spinlock_t blk_lock;
 static spinlock_t blk_request_lock;
@@ -2846,6 +2851,10 @@ int virtio_blk_init(void) {
 
   // Driver OK
   status |= 4; reg_write32(VIRTIO_STATUS, status);
+
+  uint32_t cap_lo = reg_read32(0x100);
+  uint32_t cap_hi = reg_read32(0x104);
+  blk_capacity_sectors = ((uint64_t)cap_hi << 32) | (uint64_t)cap_lo;
 
   ack_used_idx = 0;
   return 0;
@@ -3086,7 +3095,26 @@ int virtio_blk_write_sector(uint64_t sector, const void* buf, uint32_t count) {
   return rc;
 }
 
+int virtio_blk_read_part(uint64_t part_lba, uint64_t part_sectors,
+                         uint64_t sector, void *buf, uint32_t count) {
+  if (!buf || count == 0) return -1;
+  if (part_sectors > 0 &&
+      (sector >= part_sectors || (uint64_t)count > part_sectors - sector))
+    return -1;
+  return virtio_blk_read_sector(part_lba + sector, buf, count);
+}
+
+int virtio_blk_write_part(uint64_t part_lba, uint64_t part_sectors,
+                          uint64_t sector, const void *buf, uint32_t count) {
+  if (!buf || count == 0) return -1;
+  if (part_sectors > 0 &&
+      (sector >= part_sectors || (uint64_t)count > part_sectors - sector))
+    return -1;
+  return virtio_blk_write_sector(part_lba + sector, buf, count);
+}
+
 #ifndef __x86_64__
+uint64_t virtio_blk_sectors(void) { return blk_capacity_sectors; }
 /* cp/ext2: the data disk is an x86_64 NVMe namespace (see the x86 section);
  * the ARM virtio-mmio transport is single-device, so ARM has none. */
 int blk_data_present(void) { return 0; }

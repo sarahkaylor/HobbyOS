@@ -70,8 +70,7 @@ fi
 LOG="$ROOT/obj/t3_${ARCH}_nullentry.log"
 : > "$LOG"
 printf '%s\n' "$PROG" > "$ROOT/obj/${ARCH}_nullentry.wave"
-STAGE="mcopy -o -i '$ROOT/disk.img' '$ROOT/obj/$ARCH/$PROG' ::$PROG || true; \
-mcopy -o -i '$ROOT/disk.img' '$ROOT/obj/${ARCH}_nullentry.wave' ::WAVE.CFG || true"
+STAGE="python3 '$ROOT/tools/disk_inject.py' put '$ROOT/disk.img' '$ROOT/obj/$ARCH/$PROG' '/$PROG' '$ROOT/obj/${ARCH}_nullentry.wave' /WAVE.CFG || true"
 
 # The unfixed guest faults and HALTS the CPU but QEMU does not auto-exit (no
 # "System halt" shutdown), so a synchronous tier would idle to its full

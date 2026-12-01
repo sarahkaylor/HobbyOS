@@ -206,21 +206,26 @@ do_build_launcher() {
   printf '%s\n' "$GAME_EXPORT" > "$OUT/RTXGAME"
   printf '%s\n' "$RW_EXPORT" > "$OUT/RTXRW"
   printf '/RTXLAUNCH.BIN %s\n' "$MODE" > "$OUT/XSTART.TXT"
-  mcopy -o -i "$DISK_OUT" "$OUT/RTXLAUNCH.BIN" ::/RTXLAUNCH.BIN
-  mcopy -o -i "$DISK_OUT" "$OUT/NFSSERVER" ::/NFSSERVER
-  mcopy -o -i "$DISK_OUT" "$OUT/RTXMODE" ::/RTXMODE
-  mcopy -o -i "$DISK_OUT" "$OUT/RTXCP" ::/RTXCP
-  [ -n "$GAME_EXPORT" ] && mcopy -o -i "$DISK_OUT" "$OUT/RTXGAME" ::/RTXGAME
-  [ -n "$RW_EXPORT" ] && mcopy -o -i "$DISK_OUT" "$OUT/RTXRW" ::/RTXRW
+  inj_put() { python3 "$ROOT/tools/disk_inject.py" put "$DISK_OUT" "$@"; }
+  inj_mkdir() { python3 "$ROOT/tools/disk_inject.py" mkdir "$DISK_OUT" "$@"; }
+  inj_cat() { python3 "$ROOT/tools/disk_inject.py" cat "$DISK_OUT" "$1" 2>/dev/null; }
+
+  inj_put \
+    "$OUT/RTXLAUNCH.BIN" /RTXLAUNCH.BIN \
+    "$OUT/NFSSERVER" /NFSSERVER \
+    "$OUT/RTXMODE" /RTXMODE \
+    "$OUT/RTXCP" /RTXCP \
+    "$OUT/XSTART.TXT" /XSTART.TXT
+  [ -n "$GAME_EXPORT" ] && inj_put "$OUT/RTXGAME" /RTXGAME
+  [ -n "$RW_EXPORT" ] && inj_put "$OUT/RTXRW" /RTXRW
   if [ "$AUTO_POWEROFF" = "1" ]; then
     printf '1\n' > "$OUT/RTXAUTOOFF"
-    mcopy -o -i "$DISK_OUT" "$OUT/RTXAUTOOFF" ::/RTXAUTOOFF
+    inj_put "$OUT/RTXAUTOOFF" /RTXAUTOOFF
   fi
   if [ -n "${RTX_HBRDP:-}" ]; then
     printf '%s\n' "$RTX_HBRDP" > "$OUT/RTXHBRDP"
-    mcopy -o -i "$DISK_OUT" "$OUT/RTXHBRDP" ::/RTXHBRDP
+    inj_put "$OUT/RTXHBRDP" /RTXHBRDP
   fi
-  mcopy -o -i "$DISK_OUT" "$OUT/XSTART.TXT" ::/XSTART.TXT
 
   local XSCREEN="${RTX_XSCREEN:-}"
   if [ -z "$XSCREEN" ] && [ "$MODE" = "cp2077" ]; then
@@ -228,18 +233,17 @@ do_build_launcher() {
   fi
   if [ -n "$XSCREEN" ]; then
     rm -f "$OUT/XSESSION.ENV"
-    mcopy -o -i "$DISK_OUT" ::/X11/XSESSION.ENV "$OUT/XSESSION.ENV" 2>/dev/null || : > "$OUT/XSESSION.ENV"
+    inj_cat /X11/XSESSION.ENV > "$OUT/XSESSION.ENV" || : > "$OUT/XSESSION.ENV"
     grep -v -E '^(HB_SECOND_SCREEN|HB_SCREEN_SIZE)=' "$OUT/XSESSION.ENV" > "$OUT/XSESSION.ENV.tmp" || true
     mv "$OUT/XSESSION.ENV.tmp" "$OUT/XSESSION.ENV"
     printf 'HB_SECOND_SCREEN=0\nHB_SCREEN_SIZE=%s\n' "$XSCREEN" >> "$OUT/XSESSION.ENV"
-    (mdir -i "$DISK_OUT" ::/X11 </dev/null >/dev/null 2>&1 || mmd -i "$DISK_OUT" ::/X11 </dev/null)
-    mcopy -o -i "$DISK_OUT" "$OUT/XSESSION.ENV" ::/X11/XSESSION.ENV </dev/null
-    say "staged ::/X11/XSESSION.ENV with HB_SECOND_SCREEN=0 HB_SCREEN_SIZE=$XSCREEN"
+    inj_put "$OUT/XSESSION.ENV" /X11/XSESSION.ENV
+    say "staged /X11/XSESSION.ENV with HB_SECOND_SCREEN=0 HB_SCREEN_SIZE=$XSCREEN"
   fi
 
   if [ "$MODE" = "hbrdp" ] || [ "${RTX_DESKTOP_APPS:-0}" = "1" ]; then
     rm -f "$OUT/toolbar" "$OUT/menu"
-    mcopy -o -i "$DISK_OUT" ::/ICEWM/toolbar "$OUT/toolbar" </dev/null 2>/dev/null || : > "$OUT/toolbar"
+    inj_cat /ICEWM/toolbar > "$OUT/toolbar" || : > "$OUT/toolbar"
     if ! grep -q 'cp2077-app' "$OUT/toolbar"; then
       {
         echo 'prog "Cyberpunk 2077" app /RTXLAUNCH.BIN cp2077-app'
@@ -247,9 +251,9 @@ do_build_launcher() {
         echo 'prog "Poweroff" app /RTXLAUNCH.BIN poweroff'
       } > "$OUT/toolbar.tmp"
       mv "$OUT/toolbar.tmp" "$OUT/toolbar"
-      mcopy -o -i "$DISK_OUT" "$OUT/toolbar" ::/ICEWM/toolbar </dev/null
+      inj_put "$OUT/toolbar" /ICEWM/toolbar
     fi
-    mcopy -o -i "$DISK_OUT" ::/ICEWM/menu "$OUT/menu" </dev/null 2>/dev/null || : > "$OUT/menu"
+    inj_cat /ICEWM/menu > "$OUT/menu" || : > "$OUT/menu"
     if ! grep -q 'cp2077-app' "$OUT/menu"; then
       {
         echo 'prog "Cyberpunk 2077" app /RTXLAUNCH.BIN cp2077-app'
@@ -257,39 +261,39 @@ do_build_launcher() {
         echo 'prog "Poweroff" app /RTXLAUNCH.BIN poweroff'
       } > "$OUT/menu.tmp"
       mv "$OUT/menu.tmp" "$OUT/menu"
-      mcopy -o -i "$DISK_OUT" "$OUT/menu" ::/ICEWM/menu </dev/null
+      inj_put "$OUT/menu" /ICEWM/menu
     fi
     say "staged Cyberpunk 2077 & Poweroff IceWM desktop entries"
   fi
 
   local LDIR="$VKW/sysroot-glibc231/lib/x86_64-linux-gnu"
+  local put_args=()
   if [ -d "$LDIR" ]; then
-    mmd -i "$DISK_OUT" ::/lib64 ::/LIB64 2>/dev/null || true
-    mcopy -o -i "$DISK_OUT" "$LDIR/ld-2.31.so" ::/lib64/ld-linux-x86-64.so.2
+    put_args+=("$LDIR/ld-2.31.so" /lib64/ld-linux-x86-64.so.2)
     for pair in "libc-2.31.so:libc.so.6" "libm-2.31.so:libm.so.6" \
                 "libpthread-2.31.so:libpthread.so.0" "libdl-2.31.so:libdl.so.2" \
                 "librt-2.31.so:librt.so.1" "libgcc_s.so.1:libgcc_s.so.1"; do
       local src="${pair%%:*}" dst="${pair##*:}"
-      [ -f "$LDIR/$src" ] && mcopy -o -i "$DISK_OUT" "$LDIR/$src" "::/LIB64/$dst"
+      [ -f "$LDIR/$src" ] && put_args+=("$LDIR/$src" "/LIB64/$dst")
     done
   fi
   for extra in libz.so.1 libudev.so.1 libasound.so.2 libpulse.so.0 libpulse-simple.so.0 \
                libnss_files.so.2 libresolv.so.2; do
     [ -f "$EXPORT_DIR/LIB64/$extra" ] && \
-      mcopy -o -i "$DISK_OUT" "$EXPORT_DIR/LIB64/$extra" "::/LIB64/$extra"
+      put_args+=("$EXPORT_DIR/LIB64/$extra" "/LIB64/$extra")
   done
   if [ -f "$EXPORT_DIR/LIB64/libz.so.1" ]; then
-    mmd -i "$DISK_OUT" ::/lib ::/lib/x86_64-linux-gnu 2>/dev/null || true
-    mcopy -o -i "$DISK_OUT" "$EXPORT_DIR/LIB64/libz.so.1" "::/lib/x86_64-linux-gnu/libz.so.1"
+    put_args+=("$EXPORT_DIR/LIB64/libz.so.1" /lib/x86_64-linux-gnu/libz.so.1)
   fi
   if [ -d "$EXPORT_DIR/CP/VK/bin" ]; then
     for pair in "vkenum:VKENUM.ELF" "vulkaninfo:VULKANINFO.ELF" \
                 "vkcubex:VKCUBEX.ELF" "gl_probe:GLPROBE.ELF"; do
       local src="${pair%%:*}" dst="${pair##*:}"
       [ -f "$EXPORT_DIR/CP/VK/bin/$src" ] && \
-        mcopy -o -i "$DISK_OUT" "$EXPORT_DIR/CP/VK/bin/$src" "::/$dst"
+        put_args+=("$EXPORT_DIR/CP/VK/bin/$src" "/$dst")
     done
   fi
+  [ "${#put_args[@]}" -gt 0 ] && inj_put "${put_args[@]}"
   say "staged $DISK_OUT with NFS_SERVER=$NFS_SERVER mode=$MODE"
 }
 

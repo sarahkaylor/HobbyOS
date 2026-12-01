@@ -1847,6 +1847,109 @@ static void sys_stat(struct trap_frame *tf) {
   }
 }
 
+static int arm_copy_user_str(const char *user, char *kbuf, int cap) {
+  if (!user || !kbuf || cap <= 0) return -EINVAL;
+  struct process *p = current_process();
+  for (int i = 0; i < cap; i++) {
+    char c;
+    if (vm_user_read(p, (uint64_t)(uintptr_t)(user + i), &c, 1) != 0)
+      return -EFAULT;
+    kbuf[i] = c;
+    if (c == '\0') return i;
+  }
+  return -ENAMETOOLONG;
+}
+
+static void sys_lstat(struct trap_frame *tf) {
+  const char *path = (const char *)tf->regs[0];
+  struct k_stat *st = (struct k_stat *)tf->regs[1];
+  char kpath[VFS_PATH_MAX];
+  int plen = arm_copy_user_str(path, kpath, sizeof kpath);
+  if (plen < 0 || !sys_user_range((uint64_t)st, sizeof(struct k_stat), 1)) {
+    tf->regs[0] = (uint64_t)(int64_t)(plen < 0 ? plen : -EFAULT);
+    return;
+  }
+  int rc = vfs_stat(kpath, 0, st);
+  if (rc == 0) {
+    tf->regs[0] = 0;
+  } else {
+    struct process *caller = current_process();
+    int err = 0;
+    extern int file_stat_path(struct process *p, const char *p2,
+                              struct k_stat *st2, int *errp);
+    if (file_stat_path(caller, kpath, st, &err) == 0)
+      tf->regs[0] = 0;
+    else
+      tf->regs[0] = (uint64_t)(int64_t)rc;
+  }
+}
+
+static void sys_link(struct trap_frame *tf) {
+  char kold[VFS_PATH_MAX], knew[VFS_PATH_MAX];
+  int r1 = arm_copy_user_str((const char *)tf->regs[0], kold, sizeof kold);
+  int r2 = arm_copy_user_str((const char *)tf->regs[1], knew, sizeof knew);
+  if (r1 < 0 || r2 < 0) {
+    tf->regs[0] = (uint64_t)(int64_t)(r1 < 0 ? r1 : r2);
+    return;
+  }
+  tf->regs[0] = (uint64_t)(int64_t)vfs_link(kold, knew);
+}
+
+static void sys_symlink(struct trap_frame *tf) {
+  char ktgt[VFS_PATH_MAX], klnk[VFS_PATH_MAX];
+  int r1 = arm_copy_user_str((const char *)tf->regs[0], ktgt, sizeof ktgt);
+  int r2 = arm_copy_user_str((const char *)tf->regs[1], klnk, sizeof klnk);
+  if (r1 < 0 || r2 < 0) {
+    tf->regs[0] = (uint64_t)(int64_t)(r1 < 0 ? r1 : r2);
+    return;
+  }
+  tf->regs[0] = (uint64_t)(int64_t)vfs_symlink(ktgt, klnk);
+}
+
+static void sys_readlink(struct trap_frame *tf) {
+  const char *path = (const char *)tf->regs[0];
+  char *ubuf = (char *)tf->regs[1];
+  uint64_t bufsiz = tf->regs[2];
+  char kpath[VFS_PATH_MAX], kbuf[VFS_PATH_MAX];
+  int r1 = arm_copy_user_str(path, kpath, sizeof kpath);
+  if (r1 < 0) {
+    tf->regs[0] = (uint64_t)(int64_t)r1;
+    return;
+  }
+  if (!ubuf || bufsiz == 0) {
+    tf->regs[0] = (uint64_t)(int64_t)(-EINVAL);
+    return;
+  }
+  int cap = bufsiz > (uint64_t)sizeof(kbuf) ? (int)sizeof(kbuf) : (int)bufsiz;
+  int n = vfs_readlink(kpath, kbuf, cap);
+  if (n < 0) {
+    tf->regs[0] = (uint64_t)(int64_t)n;
+    return;
+  }
+  if (n > 0 && !sys_user_range((uint64_t)ubuf, (uint64_t)n, 1)) {
+    tf->regs[0] = (uint64_t)(int64_t)(-EFAULT);
+    return;
+  }
+  for (int i = 0; i < n; i++) ubuf[i] = kbuf[i];
+  tf->regs[0] = (uint64_t)(int64_t)n;
+}
+
+static void sys_chmod(struct trap_frame *tf) {
+  const char *path = (const char *)tf->regs[0];
+  uint32_t mode = (uint32_t)tf->regs[1] & 07777u;
+  char kpath[VFS_PATH_MAX];
+  int r1 = arm_copy_user_str(path, kpath, sizeof kpath);
+  if (r1 < 0) {
+    tf->regs[0] = (uint64_t)(int64_t)r1;
+    return;
+  }
+  struct vfs_setattr sa;
+  for (unsigned i = 0; i < sizeof sa; i++) ((uint8_t *)&sa)[i] = 0;
+  sa.valid = VFS_SA_MODE;
+  sa.mode = mode;
+  tf->regs[0] = (uint64_t)(int64_t)vfs_setattr_path(kpath, 1, &sa);
+}
+
 static void sys_fstat(struct trap_frame *tf) {
   int fd = (int)tf->regs[0];
   struct k_stat *st = (struct k_stat *)tf->regs[1];
@@ -2358,6 +2461,16 @@ void sync_lower_handler_c(struct trap_frame *tf) {
       extern int64_t hb_shm_native(struct process *, int, uint64_t, uint64_t, uint64_t);
       tf->regs[0] = (uint64_t)hb_shm_native(current_process(), (int)tf->regs[0],
                                             tf->regs[1], tf->regs[2], tf->regs[3]);
+    } else if (syscall_num == SYS_LINK) {
+      sys_link(tf);
+    } else if (syscall_num == SYS_SYMLINK) {
+      sys_symlink(tf);
+    } else if (syscall_num == SYS_READLINK) {
+      sys_readlink(tf);
+    } else if (syscall_num == SYS_CHMOD) {
+      sys_chmod(tf);
+    } else if (syscall_num == SYS_LSTAT) {
+      sys_lstat(tf);
     } else if (syscall_num == SYS_POWEROFF) {
       extern void halt(void);
       uint64_t op = tf->regs[0]; /* x0: 0=poweroff, 1=GPU unload no-op on ARM */

@@ -65,8 +65,16 @@ case ":$PATH:" in
   *:/usr/sbin:*|*:/sbin:*) ;;
   *) PATH="/usr/sbin:/sbin:$PATH"; export PATH ;;
 esac
+for _extra_dir in /opt/homebrew/sbin /opt/homebrew/bin /opt/homebrew/opt/e2fsprogs/sbin "$HOME/Library/Android/sdk/platform-tools" "$HOME/Library/Android/sdk/emulator/bin64"; do
+  [ -d "$_extra_dir" ] && case ":$PATH:" in *:"$_extra_dir":*) ;; *) PATH="$_extra_dir:$PATH" ;; esac
+done
+export PATH
+_req_tools="mkfs.fat mcopy qemu-system-$([ "$ARCH" = intel ] && echo x86_64 || echo aarch64)"
+if [ "${ROOT_FS:-ext2}" != "fat16" ]; then
+  _req_tools="$_req_tools mke2fs"
+fi
 _missing=""
-for _t in mkfs.fat mcopy qemu-system-$([ "$ARCH" = intel ] && echo x86_64 || echo aarch64); do
+for _t in $_req_tools; do
   command -v "$_t" >/dev/null 2>&1 || _missing="$_missing $_t"
 done
 if [ -n "$_missing" ]; then
@@ -274,9 +282,16 @@ echo "=== T3 ($ARCH): build ==="
 # "FAT-16 initialization failed!" and 369 console lines, not as a filesystem bug.
 # Regenerate rather than debug a filesystem that was never mounted.
 if [ -f "$ROOT/disk.img" ]; then
-  BPS=$(od -An -tu2 -j 11 -N 2 "$ROOT/disk.img" 2>/dev/null | tr -d ' ')
-  if [ "$BPS" != "512" ]; then
-    echo "T3_${ARCH}: disk.img BPB is corrupt (bytes/sector='$BPS', want 512) - regenerating the image"
+  SIG=$(od -An -tx1 -j 510 -N 2 "$ROOT/disk.img" 2>/dev/null | tr -d ' \n')
+  KIND=$(python3 "$ROOT/tools/disk_inject.py" probe "$ROOT/disk.img" 2>/dev/null || echo "corrupt")
+  if [ "$SIG" != "55aa" ] || [ "$KIND" = "corrupt" ]; then
+    echo "T3_${ARCH}: disk.img is corrupt (sig='$SIG', kind='$KIND') - regenerating the image"
+    rm -f "$ROOT/disk.img"
+  elif [ "${ROOT_FS:-ext2}" = "fat16" ] && [ "$KIND" != "fat16-raw" ]; then
+    echo "T3_${ARCH}: disk.img is '$KIND' but ROOT_FS=fat16 requested - regenerating"
+    rm -f "$ROOT/disk.img"
+  elif [ "${ROOT_FS:-ext2}" != "fat16" ] && [ "$KIND" = "fat16-raw" ]; then
+    echo "T3_${ARCH}: disk.img is '$KIND' but ROOT_FS=ext2 requested - regenerating"
     rm -f "$ROOT/disk.img"
   fi
 fi

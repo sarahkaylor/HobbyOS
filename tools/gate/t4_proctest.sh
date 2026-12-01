@@ -25,7 +25,7 @@ OUT="${T4_PROCTEST_OUT:-/tmp/t4_proctest.log}"
 [ -f "$BIN" ] || { echo "t4_proctest: FATAL — PROC_TEST.BIN not built ($BIN)"; exit 2; }
 { echo "PROC_TEST.BIN"; } > "$CFG"
 
-STAGE="mcopy -o -i $ROOT/disk.img $BIN ::PROC_TEST.BIN; mcopy -o -i $ROOT/disk.img $CFG ::WAVE.CFG"
+STAGE="python3 $ROOT/tools/disk_inject.py put $ROOT/disk.img $BIN /PROC_TEST.BIN $CFG /WAVE.CFG"
 echo "=== t4_proctest: booting intel guest with PROC_TEST-only manifest ==="
 T3_STAGE="$STAGE" bash "$ROOT/tools/t3_tier.sh" intel > "$OUT" 2>&1
 

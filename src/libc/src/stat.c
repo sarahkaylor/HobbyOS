@@ -89,12 +89,13 @@ mode_t umask(mode_t mask) {
   return old;
 }
 
-/* No permission bits on fat16: report success without changing anything
- * (the common behavior for permissionless filesystems). */
 int chmod(const char *path, mode_t mode) {
-  (void)path;
-  (void)mode;
-  return 0;
+  if (!path) {
+    errno = EINVAL;
+    return -1;
+  }
+  long r = hb_syscall5(SYS_CHMOD, (long)path, (long)mode, 0, 0, 0);
+  return (int)hb_errno_ret(r);
 }
 
 int fchmod(int fd, mode_t mode) {
@@ -115,9 +116,13 @@ int fchown(int fd, uid_t owner, gid_t group) {
   return fstat(fd, &st);
 }
 
-/* No symlinks on this VFS: lstat is stat. */
 int lstat(const char *path, struct stat *buf) {
-  return stat(path, buf);
+  if (!path || !buf) {
+    errno = EINVAL;
+    return -1;
+  }
+  long r = hb_syscall5(SYS_LSTAT, (long)path, (long)buf, 0, 0, 0);
+  return (int)hb_errno_ret(r);
 }
 
 /* access() — over stat(), since SYS_ACCESS has no kernel handler yet.

@@ -28,6 +28,7 @@
 #include <unistd.h>
 
 #include "ext2.h"
+#include "part.h"
 
 static int failures, checks;
 static char tmpdir[256];
@@ -1129,10 +1130,17 @@ static void scenario_corrupt(void) {
   patch_bytes(img, 1024 + 56, zero2, 2);
   CHECK(mount_img(img, 0, 32) == -EINVAL, "bad magic -> EINVAL");
 
-  /* (g) unknown INCOMPAT feature (extents) refuses the mount */
+  /* (g) INCOMPAT_EXTENTS mounts read-only; unknown INCOMPAT (e.g. 64bit) refuses */
   run("cp %s %s", base, img);
   run("%s -w -R 'feature extent' %s >/dev/null 2>&1", debugfs_bin, img);
-  CHECK(mount_img(img, 0, 32) == -ENOTSUP, "INCOMPAT extent -> ENOTSUP");
+  CHECK(mount_img(img, 0, 32) == 0 && FS.ro == 1, "INCOMPAT extent -> ro");
+  umount_img();
+  run("cp %s %s", base, img);
+  {
+    uint8_t bad_incompat[4] = {0x82, 0x00, 0x00, 0x00}; /* FILETYPE | 64BIT */
+    patch_bytes(img, 1024 + 96, bad_incompat, 4);
+  }
+  CHECK(mount_img(img, 0, 32) == -ENOTSUP, "unknown INCOMPAT 64bit -> ENOTSUP");
 
   /* (h) unknown RO_COMPAT feature mounts read-only */
   run("cp %s %s", base, img);
@@ -1430,12 +1438,304 @@ static void scenario_crash(int bs, int ordered, int rounds, int *danger_out, int
   wlog_clear();
 }
 
+/* ---- Host tests for part_probe (MBR/GPT) and ext4 extents ---------------- */
+
+static void h_wr16(uint8_t *p, uint16_t v) {
+  p[0] = (uint8_t)(v & 0xFFu);
+  p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static void h_wr32(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)(v & 0xFFu);
+  p[1] = (uint8_t)((v >> 8) & 0xFFu);
+  p[2] = (uint8_t)((v >> 16) & 0xFFu);
+  p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void h_wr64(uint8_t *p, uint64_t v) {
+  h_wr32(p, (uint32_t)v);
+  h_wr32(p + 4, (uint32_t)(v >> 32));
+}
+
+static uint32_t h_crc32(const uint8_t *buf, size_t len) {
+  uint32_t crc = 0xFFFFFFFFu;
+  for (size_t i = 0; i < len; i++) {
+    crc ^= (uint32_t)buf[i];
+    for (int b = 0; b < 8; b++) {
+      uint32_t mask = -(crc & 1u);
+      crc = (crc >> 1) ^ (0xEDB88320u & mask);
+    }
+  }
+  return ~crc;
+}
+
+struct h_ram {
+  uint8_t *buf;
+  uint64_t nsecs;
+};
+
+static int h_ram_read(void *ctx, uint64_t sec, void *out, uint32_t n) {
+  struct h_ram *r = (struct h_ram *)ctx;
+  if (sec >= r->nsecs || n > r->nsecs - sec) return -1;
+  memcpy(out, r->buf + sec * 512u, (size_t)n * 512u);
+  return 0;
+}
+
+static int h_ram_write(void *ctx, uint64_t sec, const void *in, uint32_t n) {
+  struct h_ram *r = (struct h_ram *)ctx;
+  if (sec >= r->nsecs || n > r->nsecs - sec) return -1;
+  memcpy(r->buf + sec * 512u, in, (size_t)n * 512u);
+  return 0;
+}
+
+static void h_fill_bpb(uint8_t *sec, uint32_t tot) {
+  memset(sec, 0, 512);
+  sec[0] = 0xEB; sec[1] = 0x3C; sec[2] = 0x90;
+  h_wr16(sec + 11, 512);
+  sec[13] = 4;
+  h_wr16(sec + 14, 1);
+  sec[16] = 2;
+  h_wr16(sec + 17, 512);
+  h_wr16(sec + 22, tot < 512u ? 4u : 64u);
+  if (tot <= 65535u) h_wr16(sec + 19, (uint16_t)tot);
+  else h_wr32(sec + 32, tot);
+  sec[510] = 0x55; sec[511] = 0xAA;
+}
+
+static void h_format_ext(uint8_t *img, uint32_t nblks, int extents) {
+  memset(img, 0, (size_t)nblks * 4096u);
+  uint8_t *sb = img + 1024u;
+  h_wr32(sb + 0, 32);
+  h_wr32(sb + 4, nblks);
+  h_wr32(sb + 12, nblks - 7u);
+  h_wr32(sb + 16, 21);
+  h_wr32(sb + 20, 0);
+  h_wr32(sb + 24, 2);
+  h_wr32(sb + 32, nblks);
+  h_wr32(sb + 40, 32);
+  h_wr16(sb + 56, 0xEF53u);
+  h_wr16(sb + 58, 1);
+  h_wr32(sb + 76, 1);
+  h_wr32(sb + 84, 11);
+  h_wr16(sb + 88, 256);
+  h_wr32(sb + 96, EXT2_FEATURE_INCOMPAT_FILETYPE |
+                      (extents ? EXT4_FEATURE_INCOMPAT_EXTENTS : 0u));
+  h_wr32(sb + 100, EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER);
+
+  uint8_t *gd = img + 4096u;
+  h_wr32(gd + 0, 2);
+  h_wr32(gd + 4, 3);
+  h_wr32(gd + 8, 4);
+  h_wr16(gd + 12, (uint16_t)(nblks - 7u));
+  h_wr16(gd + 14, 21);
+  h_wr16(gd + 16, 1);
+  img[2u * 4096u] = 0x7Fu;
+  img[3u * 4096u] = 0xFFu;
+  img[3u * 4096u + 1] = 0x07u;
+
+  uint8_t *r = img + 4u * 4096u + 256u;
+  h_wr16(r + 0, EXT2_S_IFDIR | 0755u);
+  h_wr32(r + 4, 4096u);
+  h_wr16(r + 26, 2);
+  h_wr32(r + 28, 8);
+  h_wr32(r + 40, 6);
+
+  uint8_t *d = img + 6u * 4096u;
+  h_wr32(d + 0, 2); h_wr16(d + 4, 12); d[6] = 1; d[7] = EXT2_FT_DIR; d[8] = '.';
+  h_wr32(d + 12, 2); h_wr16(d + 16, (uint16_t)(4096u - 12u));
+  d[18] = 2; d[19] = EXT2_FT_DIR; d[20] = '.'; d[21] = '.';
+}
+
+static void scenario_part_probe(void) {
+  printf("scenario part_probe (MBR + GPT + raw FAT16)\n");
+  uint32_t nsecs = 1024;
+  uint8_t *disk = calloc(nsecs, 512);
+  CHECK(disk != 0, "calloc disk");
+  if (!disk) return;
+  struct h_ram ram = { disk, nsecs };
+  struct part_table pt;
+
+  /* Raw FAT16 */
+  h_fill_bpb(disk, nsecs);
+  CHECK(part_probe(h_ram_read, &ram, nsecs, &pt) == 0, "raw probe");
+  CHECK(pt.raw_fat16 == 1 && pt.scheme == PART_SCHEME_NONE, "raw_fat16");
+
+  /* MBR */
+  memset(disk, 0, (size_t)nsecs * 512u);
+  disk[510] = 0x55; disk[511] = 0xAA;
+  disk[446 + 4] = PART_MBR_FAT16_LBA;
+  h_wr32(disk + 446 + 8, 64); h_wr32(disk + 446 + 12, 128);
+  disk[446 + 16 + 4] = PART_MBR_LINUX;
+  h_wr32(disk + 446 + 16 + 8, 256); h_wr32(disk + 446 + 16 + 12, 512);
+  h_fill_bpb(disk + 64u * 512u, 128);
+  h_format_ext(disk + 256u * 512u, 64, 0);
+  CHECK(part_probe(h_ram_read, &ram, nsecs, &pt) == 0, "mbr probe");
+  CHECK(pt.scheme == PART_SCHEME_MBR && pt.esp_idx == 0 && pt.root_ext2_idx == 1,
+        "mbr esp+ext2");
+
+  /* GPT */
+  memset(disk, 0, 34u * 512u);
+  disk[510] = 0x55; disk[511] = 0xAA;
+  disk[446 + 4] = PART_MBR_GPT_PMBR;
+  h_wr32(disk + 446 + 8, 1); h_wr32(disk + 446 + 12, nsecs - 1u);
+  static const uint8_t G_ESP[16] = {
+    0x28,0x73,0x2A,0xC1,0x1F,0xF8,0xD2,0x11,0xBA,0x4B,0x00,0xA0,0xC9,0x3E,0xC9,0x3B
+  };
+  static const uint8_t G_LNX[16] = {
+    0xAF,0x3D,0xC6,0x0F,0x83,0x84,0x72,0x47,0x8E,0x79,0x3D,0x69,0xD8,0x47,0x7D,0xE4
+  };
+  uint8_t *ents = disk + 2u * 512u;
+  memcpy(ents, G_ESP, 16);
+  ents[16] = 1;
+  h_wr64(ents + 32, 64); h_wr64(ents + 40, 191);
+  memcpy(ents + 128, G_LNX, 16);
+  ents[128 + 16] = 2;
+  h_wr64(ents + 128 + 32, 256); h_wr64(ents + 128 + 40, 767);
+  uint8_t *hdr = disk + 512u;
+  memcpy(hdr, "EFI PART", 8);
+  h_wr32(hdr + 8, 0x00010000u); h_wr32(hdr + 12, 92);
+  h_wr64(hdr + 24, 1); h_wr64(hdr + 32, nsecs - 1u);
+  h_wr64(hdr + 40, 34); h_wr64(hdr + 48, nsecs - 34u);
+  h_wr64(hdr + 72, 2); h_wr32(hdr + 80, 128); h_wr32(hdr + 84, 128);
+  h_wr32(hdr + 88, h_crc32(ents, 128u * 128u));
+  h_wr32(hdr + 16, h_crc32(hdr, 92));
+  CHECK(part_probe(h_ram_read, &ram, nsecs, &pt) == 0, "gpt probe");
+  CHECK(pt.scheme == PART_SCHEME_GPT && pt.esp_idx == 0 && pt.root_ext2_idx == 1,
+        "gpt esp+ext2");
+
+  hdr[24] ^= 1u;
+  CHECK(part_probe(h_ram_read, &ram, nsecs, &pt) == 0 &&
+        pt.scheme == PART_SCHEME_NONE, "corrupt gpt rejected");
+  free(disk);
+}
+
+static void scenario_ext4_extents_synth(void) {
+  printf("scenario ext4_extents_synth (synthetic extent tree)\n");
+  uint32_t nblks = 64;
+  uint8_t *img = calloc(nblks, 4096);
+  CHECK(img != 0, "calloc ext4");
+  if (!img) return;
+  h_format_ext(img, nblks, 1);
+
+  /* Inode 11: depth-1 extent tree -> index block 10 -> blocks 11,12, hole, unwritten */
+  uint8_t *in11 = img + 4u * 4096u + 10u * 256u;
+  h_wr16(in11 + 0, EXT2_S_IFREG | 0644u);
+  h_wr32(in11 + 4, 4u * 4096u);
+  h_wr16(in11 + 26, 1);
+  h_wr32(in11 + 28, 24);
+  h_wr32(in11 + 32, EXT4_EXTENTS_FL);
+  uint8_t *eh = in11 + 40;
+  h_wr16(eh + 0, EXT4_EXT_MAGIC);
+  h_wr16(eh + 2, 1);
+  h_wr16(eh + 4, 4);
+  h_wr16(eh + 6, 1);
+  h_wr32(eh + 12 + 0, 0);
+  h_wr32(eh + 12 + 4, 10);
+
+  uint8_t *lh = img + 10u * 4096u;
+  h_wr16(lh + 0, EXT4_EXT_MAGIC);
+  h_wr16(lh + 2, 3);
+  h_wr16(lh + 4, 340);
+  h_wr16(lh + 6, 0);
+  h_wr32(lh + 12, 0); h_wr16(lh + 16, 1); h_wr32(lh + 20, 11);
+  h_wr32(lh + 24, 2); h_wr16(lh + 28, 32768u + 1u); h_wr32(lh + 32, 12);
+  h_wr32(lh + 36, 3); h_wr16(lh + 40, 1); h_wr32(lh + 44, 12);
+  memset(img + 11u * 4096u, 'X', 4096);
+  memset(img + 12u * 4096u, 'Y', 4096);
+
+  uint8_t *d = img + 6u * 4096u;
+  h_wr16(d + 16, 12);
+  uint8_t *e3 = d + 24;
+  h_wr32(e3, 11); h_wr16(e3 + 4, (uint16_t)(4096u - 24u));
+  e3[6] = 8; e3[7] = EXT2_FT_REG; memcpy(e3 + 8, "ext4.dat", 8);
+
+  struct h_ram ram = { img, (uint64_t)nblks * 8u };
+  struct ext2_dev dev = { &ram, h_ram_read, h_ram_write, ram.nsecs, 0 };
+  struct ext2_fs fs;
+  memset(&fs, 0, sizeof fs);
+  fs.now = host_now;
+  fs.alloc_buf = host_alloc;
+  fs.cache_cap = 32;
+  CHECK(ext2_mount(&fs, &dev, 0) == 0, "ext4 synth mount");
+  CHECK(fs.ro == 1, "ext4 extents mounts read-only");
+
+  struct ext2_res res;
+  CHECK(ext2_resolve(&fs, "/EXT", "/EXT/ext4.dat", 0, &res) == 0, "resolve ext4.dat");
+  uint8_t buf[4 * 4096];
+  CHECK(ext2_read(&fs, res.ino, 0, buf, sizeof buf) == (int64_t)sizeof buf, "read ext4.dat");
+  CHECK(buf[0] == 'X' && buf[4095] == 'X', "extent 0 data");
+  CHECK(buf[4096] == 0 && buf[8191] == 0, "sparse hole zeros");
+  CHECK(buf[8192] == 0 && buf[12287] == 0, "unwritten extent zeros");
+  CHECK(buf[12288] == 'Y' && buf[16383] == 'Y', "extent 2 data");
+  CHECK(ext2_write(&fs, res.ino, 0, "Z", 1) == -EROFS, "ext4 write refused");
+
+  /* Corrupt magic -> -EIO */
+  h_wr16(lh + 0, 0x1234u);
+  fs.cache[0].valid = 0; /* force re-read through cache? mount fresh */
+  memset(&fs, 0, sizeof fs);
+  fs.now = host_now; fs.alloc_buf = host_alloc; fs.cache_cap = 32;
+  CHECK(ext2_mount(&fs, &dev, 0) == 0, "remount corrupt");
+  CHECK(ext2_read(&fs, 11, 0, buf, 4096) == -EIO, "corrupt extent magic -> EIO");
+  free(img);
+}
+
+static void scenario_ext4_extents_mke2fs(void) {
+  printf("scenario ext4_extents_mke2fs (real mke2fs -t ext4)\n");
+  char stage[300], img[300];
+  snprintf(stage, sizeof stage, "%s/ext4stage", tmpdir);
+  snprintf(img, sizeof img, "%s/ext4.img", tmpdir);
+  run("rm -rf %s %s && mkdir -p %s/sub", stage, img, stage);
+
+  char p1[320], p2[320];
+  snprintf(p1, sizeof p1, "%s/hello.txt", stage);
+  snprintf(p2, sizeof p2, "%s/sub/big.bin", stage);
+  FILE *f1 = fopen(p1, "wb");
+  CHECK(f1 != 0, "create hello.txt");
+  if (f1) { fwrite("ext4-real-hello\n", 1, 16, f1); fclose(f1); }
+
+  uint32_t big_sz = 128u * 1024u;
+  uint8_t *big = malloc(big_sz);
+  CHECK(big != 0, "malloc big");
+  if (big) {
+    for (uint32_t i = 0; i < big_sz; i++) big[i] = (uint8_t)((i * 37u) ^ (i >> 8));
+    FILE *f2 = fopen(p2, "wb");
+    CHECK(f2 != 0, "create big.bin");
+    if (f2) { fwrite(big, 1, big_sz, f2); fclose(f2); }
+  }
+
+  int mkrc = run("%s -q -F -t ext4 -b 4096 -O extents,^64bit,^flex_bg,^metadata_csum,^huge_file,^dir_nlink,^extra_isize -d %s %s 8M",
+                 mke2fs_bin, stage, img);
+  CHECK(mkrc == 0, "mke2fs -t ext4 rc=%d", mkrc);
+  if (mkrc == 0) {
+    CHECK(mount_img(img, 0, 128) == 0, "mount real ext4");
+    CHECK(FS.ro == 1, "real ext4 mounts ro");
+    struct ext2_res res;
+    CHECK(ext2_resolve(&FS, "/EXT", "/EXT/hello.txt", 0, &res) == 0, "resolve hello.txt");
+    char hbuf[32] = {0};
+    CHECK(ext2_read(&FS, res.ino, 0, hbuf, sizeof hbuf) == 16, "read hello.txt");
+    CHECK(memcmp(hbuf, "ext4-real-hello\n", 16) == 0, "hello.txt content");
+    CHECK(ext2_resolve(&FS, "/EXT", "/EXT/sub/big.bin", 0, &res) == 0, "resolve sub/big.bin");
+    uint8_t *got = malloc(big_sz);
+    CHECK(got != 0, "malloc got");
+    if (got && big) {
+      CHECK(ext2_read(&FS, res.ino, 0, got, big_sz) == (int64_t)big_sz, "read big.bin");
+      CHECK(memcmp(got, big, big_sz) == 0, "big.bin byte-exact");
+    }
+    free(got);
+    umount_img();
+  }
+  free(big);
+}
+
 int main(void) {
+  scenario_part_probe();
+  scenario_ext4_extents_synth();
   if (find_tool(mke2fs_bin, sizeof mke2fs_bin, "mke2fs") ||
       find_tool(e2fsck_bin, sizeof e2fsck_bin, "e2fsck") ||
       find_tool(debugfs_bin, sizeof debugfs_bin, "debugfs")) {
-    printf("ext2_test: SKIP (mke2fs/e2fsck/debugfs not found; install e2fsprogs)\n");
-    return 0;
+    printf("ext2_test: %d checks, %d failures (e2fsprogs scenarios SKIPPED on this host)\n",
+           checks, failures);
+    return failures ? 1 : 0;
   }
   snprintf(tmpdir, sizeof tmpdir, "/tmp/cp-ext2-host-XXXXXX");
   if (!mkdtemp(tmpdir)) {
@@ -1457,6 +1757,7 @@ int main(void) {
   scenario_longpath();
   scenario_large_1k();
   scenario_corrupt();
+  scenario_ext4_extents_mke2fs();
   {
     int d1 = 0, d4 = 0, dplain = 0;
     int de = 0;

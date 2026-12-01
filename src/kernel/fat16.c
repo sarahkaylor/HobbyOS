@@ -257,7 +257,13 @@ static void lfn_entry_display(const struct lfn_state *st,
  * Returns:
  *   0 on success, -1 on failure.
  */
-int fat16_init(void) {
+static uint64_t fat_part_lba = 0;
+static uint64_t fat_part_nsecs = 0;
+static int fat_mounted = 0;
+static int fat_locks_inited = 0;
+
+static void fat_locks_init_once(void) {
+  if (fat_locks_inited) return;
   ylock_init(&fat_lock);
 /* PROCESS class + ylock_t: FAT entry points are syscall-side only and the
    critical sections do device I/O, so this lock must never mask IRQs. */
@@ -267,28 +273,61 @@ int fat16_init(void) {
   lock_register(&fat_wr_lock, "fat_wr_lock", LOCK_RANK_FATIO, LOCK_CLASS_PROCESS);
   lock_register(&fat_io_lock, "fat_io_lock", LOCK_RANK_FATIO, LOCK_CLASS_PROCESS);
   spinlock_init(&fat_cache_lock);
+  fat_locks_inited = 1;
+}
+
+uint64_t fat16_part_offset(void) { return fat_part_lba; }
+int fat16_is_mounted(void) { return fat_mounted; }
+
+/**
+ * Initializes the FAT16 filesystem at partition offset `lba` (`nsec` sectors,
+ * or 0 for unbounded). Reads the BPB at `lba` to calculate layout.
+ *
+ * Returns:
+ *   0 on success, -1 on failure.
+ */
+int fat16_init_at(uint64_t lba, uint64_t nsec) {
+  fat_locks_init_once();
   uint8_t buf[SECTOR_SIZE];
-  if (virtio_blk_read_sector(0, buf, 1) != 0) {
+  if (virtio_blk_read_sector(lba, buf, 1) != 0) {
     return -1;
   }
 
   volatile uint8_t* vbuf = (volatile uint8_t*)buf;
-  bpb_bytes_per_sector = vbuf[11] | (vbuf[12] << 8);
-  bpb_sectors_per_cluster = vbuf[13];
-  bpb_reserved_sectors = vbuf[14] | (vbuf[15] << 8);
-  bpb_fat_count = vbuf[16];
-  bpb_root_dir_entries = vbuf[17] | (vbuf[18] << 8);
-  bpb_sectors_per_fat = vbuf[22] | (vbuf[23] << 8);
+  uint16_t bps = vbuf[11] | (vbuf[12] << 8);
+  uint8_t spc = vbuf[13];
+  uint16_t rsvd = vbuf[14] | (vbuf[15] << 8);
+  uint8_t nfats = vbuf[16];
+  uint16_t root_ent = vbuf[17] | (vbuf[18] << 8);
+  uint16_t spf = vbuf[22] | (vbuf[23] << 8);
   uint32_t ts16 = (uint32_t)vbuf[19] | ((uint32_t)vbuf[20] << 8);
   uint32_t ts32 = (uint32_t)vbuf[32] | ((uint32_t)vbuf[33] << 8) |
                   ((uint32_t)vbuf[34] << 16) | ((uint32_t)vbuf[35] << 24);
-  bpb_total_sectors = ts16 ? ts16 : ts32;
+  uint32_t total = ts16 ? ts16 : ts32;
 
-  if (bpb_bytes_per_sector != SECTOR_SIZE) {
+  if (bps != SECTOR_SIZE || spc == 0 || (spc & (spc - 1)) != 0 ||
+      rsvd == 0 || nfats == 0 || root_ent == 0 || spf == 0 || total == 0) {
+    return -1;
+  }
+  uint32_t rdir_secs = (root_ent * 32u + (SECTOR_SIZE - 1)) / SECTOR_SIZE;
+  if (rsvd + (uint32_t)nfats * spf + rdir_secs + spc > total) {
+    return -1;
+  }
+  if (nsec > 0 && (uint64_t)total > nsec) {
     return -1;
   }
 
-  fat_sector = bpb_reserved_sectors;
+  bpb_bytes_per_sector = bps;
+  bpb_sectors_per_cluster = spc;
+  bpb_reserved_sectors = rsvd;
+  bpb_fat_count = nfats;
+  bpb_root_dir_entries = root_ent;
+  bpb_sectors_per_fat = spf;
+  bpb_total_sectors = total;
+
+  fat_part_lba = lba;
+  fat_part_nsecs = nsec ? nsec : (uint64_t)total;
+  fat_sector = (uint32_t)lba + bpb_reserved_sectors;
   root_dir_sector = fat_sector + (bpb_fat_count * bpb_sectors_per_fat);
   root_dir_sectors = (bpb_root_dir_entries * 32 + (SECTOR_SIZE - 1)) / SECTOR_SIZE;
   data_sector = root_dir_sector + root_dir_sectors;
@@ -297,7 +336,12 @@ int fat16_init(void) {
   if (fat_ram_load() != 0)
     return -1;
 
+  fat_mounted = 1;
   return 0;
+}
+
+int fat16_init(void) {
+  return fat16_init_at(0, 0);
 }
 
 /* LOCK-SCOPE GUARD: device I/O must never happen while fat_io_lock is held.
@@ -1740,7 +1784,7 @@ int fat16_read_dir(const char* path, int index, char* out_name, uint8_t* out_att
    leaking 0x0F records. */
 static int lfn_del_entry(uint32_t sector, uint32_t offset) {
   uint8_t buf[SECTOR_SIZE];
-  if (offset == 0 && sector > 0) {
+  if (offset == 0 && sector > fat_part_lba) {
     if (virtio_blk_read_sector(sector - 1, buf, 1) != 0) return -1;
     struct fat16_dir_entry *prev = (struct fat16_dir_entry *)buf;
     for (int k = SECTOR_SIZE / 32 - 1; k >= 0; k--) {
@@ -3461,7 +3505,8 @@ int fat16_stats(uint64_t *out_total, uint64_t *out_free) {
   }
 
   /* Number of clusters in the data area (clusters are numbered from 2). */
-  uint32_t data_sectors = bpb_total_sectors > data_sector ? bpb_total_sectors - data_sector : 0;
+  uint64_t vol_end = fat_part_lba + (uint64_t)bpb_total_sectors;
+  uint32_t data_sectors = vol_end > data_sector ? (uint32_t)(vol_end - data_sector) : 0;
   uint32_t total_clusters = data_sectors / bpb_sectors_per_cluster;
   if (total_clusters > 0xFFF0u) total_clusters = 0xFFF0u; /* FAT16 limit */
 
@@ -3506,10 +3551,10 @@ int fat16_lba_scratch_geom(uint64_t lba, uint64_t *fat_sec, uint32_t *off,
     return 0;
   if (bpb_sectors_per_cluster == 0 || bpb_total_sectors == 0)
     return 0;
-  if (lba < data_sector)
+  uint64_t vol_end = fat_part_lba + (uint64_t)bpb_total_sectors;
+  if (lba < data_sector || lba >= vol_end)
     return 0;
-  uint32_t data_sectors =
-      bpb_total_sectors > data_sector ? bpb_total_sectors - data_sector : 0;
+  uint32_t data_sectors = (uint32_t)(vol_end - data_sector);
   uint32_t total_clusters = data_sectors / bpb_sectors_per_cluster;
   if (total_clusters > 0xFFF0u)
     total_clusters = 0xFFF0u;

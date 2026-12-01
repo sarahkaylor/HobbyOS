@@ -46,9 +46,8 @@ LOG="$ROOT/obj/t3_${ARCH}_pollbrk.log"
 # Boot the tier with the POLLBRK manifest staged AFTER the build (T3_STAGE
 # runs after disk.img regeneration).  The tier's completeness-floor FAIL for a
 # single-program wave is expected and not inspected; we only read the serial.
-STAGE="mcopy -o -i '$ROOT/disk.img' '$ROOT/obj/$ARCH/POLLBRK.BIN' ::POLLBRK.BIN; \
-printf 'POLLBRK.BIN\\n' > '$ROOT/obj/$ARCH/pollbrk.wave'; \
-mcopy -o -i '$ROOT/disk.img' '$ROOT/obj/$ARCH/pollbrk.wave' ::WAVE.CFG"
+STAGE="printf 'POLLBRK.BIN\\n' > '$ROOT/obj/$ARCH/pollbrk.wave'; \
+python3 '$ROOT/tools/disk_inject.py' put '$ROOT/disk.img' '$ROOT/obj/$ARCH/POLLBRK.BIN' /POLLBRK.BIN '$ROOT/obj/$ARCH/pollbrk.wave' /WAVE.CFG"
 
 (cd "$ROOT" && T3_SMP=$SMP T3_LOG="$LOG" T3_STAGE="$STAGE" \
    T3_TIMEOUT=1200 bash tools/t3_tier.sh "$ARCH" > "$ROOT/obj/t3_${ARCH}_pollbrk.tier.out" 2>&1)

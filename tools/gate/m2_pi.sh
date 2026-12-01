@@ -54,8 +54,8 @@ TOOLS_SKIP="${TOOLS_SKIP:-1}" make -C "$ROOT" ARCH=intel MODE=test hobbyos.elf d
   > "$ROOT/obj/m2_pi_build.log" 2>&1 || { echo "m2pi: BUILD FAILED"; tail -30 "$ROOT/obj/m2_pi_build.log"; exit 2; }
 
 echo "=== m2pi: stage runtime + probe ==="
-mmd -i "$IMG" ::/lib64 ::/lib ::/LIB64 ::/lib/x86_64-linux-gnu >/dev/null 2>&1 || true
-stage() { mcopy -o -i "$IMG" "$1" "$2" || { echo "m2pi: mcopy failed $2"; exit 2; }; }
+python3 "$ROOT/tools/disk_inject.py" mkdir "$IMG" /lib64 /lib /LIB64 /lib/x86_64-linux-gnu >/dev/null 2>&1 || true
+stage() { python3 "$ROOT/tools/disk_inject.py" put "$IMG" "$1" "$2" || { echo "m2pi: disk_inject failed $2"; exit 2; }; }
 for pair in ld-2.31.so:ld-linux-x86-64.so.2 libc-2.31.so:libc.so.6 \
             libm-2.31.so:libm.so.6 libpthread-2.31.so:libpthread.so.0 \
             libdl-2.31.so:libdl.so.2 librt-2.31.so:librt.so.1 \

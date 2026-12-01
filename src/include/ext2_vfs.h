@@ -41,6 +41,8 @@ struct vfs_mount *ext2v_mount_dev(const char *mountpoint, const char *source,
                                   const struct ext2_dev *dev, int force_ro,
                                   uint32_t cache_cap, int start_flusher);
 struct vfs_mount *ext2v_ext_mount(void);
+struct vfs_mount *ext2v_init_root(uint64_t part_lba, uint64_t part_nsecs);
+struct vfs_mount *ext2v_root_mount(void);
 
 void ext2v_init(void);
 int ext2v_mounted(void);

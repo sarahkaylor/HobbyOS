@@ -281,12 +281,14 @@ def stage(probe):
     run(["bash", os.path.join(ROOT, "tools/mesa/stage.sh"), IMG], check=True)
     ldir = os.path.join(GPIN, "lib/x86_64-linux-gnu")
 
+    inj = os.path.join(ROOT, "tools/disk_inject.py")
+
     def mmd(p):
-        run(["mmd", "-i", IMG, p], stdout=subprocess.DEVNULL,
+        run(["python3", inj, "mkdir", IMG, p], stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL)
 
     def mc(src, dst):
-        run(["mcopy", "-o", "-i", IMG, src, dst], check=True)
+        run(["python3", inj, "put", IMG, src, dst], check=True)
 
     for d in ("::/LIB64", "::/lib/x86_64-linux-gnu"):
         mmd(d)
@@ -309,7 +311,7 @@ def stage(probe):
     with open(glm, "w") as f:
         f.write(("virgl" if VIRGL else "softpipe") + "\n")
     mc(glm, "::/GLMODE")
-    out = run(["mdir", "-i", IMG, "::/LIB64"], capture_output=True, text=True).stdout
+    out = run(["python3", inj, "ls", IMG, "/LIB64"], capture_output=True, text=True).stdout
     log("m4: ::/LIB64\n" + out.rstrip())
 
 
@@ -528,8 +530,11 @@ def main():
             ppm = os.path.join(BUILD, dst)
             if os.path.exists(ppm):
                 os.remove(ppm)
-            r = subprocess.run(["mcopy", "-o", "-i", IMG, "::/" + name, ppm],
-                               capture_output=True, text=True)
+            r = subprocess.run(["python3", os.path.join(ROOT, "tools/disk_inject.py"), "cat", IMG, "/" + name],
+                               capture_output=True)
+            if r.returncode == 0 and r.stdout:
+                with open(ppm, "wb") as pf:
+                    pf.write(r.stdout)
             if r.returncode == 0 and os.path.exists(ppm):
                 log(f"m4: guest image {name}: {ppm} "
                     f"({os.path.getsize(ppm)} bytes)")

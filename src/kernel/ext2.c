@@ -862,17 +862,132 @@ static uint64_t max_file_size(const struct ext2_fs *fs) {
   return tree < iblk ? tree : iblk;
 }
 
+/* Walk an ext4 extent tree (read-only) for logical block `lblk`. */
+static int bmap_extents(struct ext2_fs *fs, const struct e2i *in, uint64_t lblk,
+                        uint32_t *pblk) {
+  *pblk = 0;
+  if (lblk > 0xFFFFFFFFull) return 0;
+  uint32_t target = (uint32_t)lblk;
+
+  uint8_t root_raw[60];
+  for (int i = 0; i < 15; i++) wr32(root_raw + 4 * i, in->block[i]);
+
+  struct ext2_cbuf *c = 0;
+  const uint8_t *node = root_raw;
+  uint16_t max_cap = 4; /* (60 - 12) / 12 */
+  int depth_expected = -1;
+
+  for (int hop = 0; hop < 6; hop++) {
+    uint16_t magic = rd16(node + 0);
+    uint16_t entries = rd16(node + 2);
+    uint16_t max_ent = rd16(node + 4);
+    uint16_t depth = rd16(node + 6);
+
+    if (magic != EXT4_EXT_MAGIC || max_ent > max_cap || entries > max_ent) {
+      if (c) brelse(c);
+      return corrupt(fs);
+    }
+    if (hop == 0) {
+      if (depth > 5) {
+        if (c) brelse(c);
+        return corrupt(fs);
+      }
+      depth_expected = (int)depth;
+    } else if ((int)depth != depth_expected) {
+      if (c) brelse(c);
+      return corrupt(fs);
+    }
+
+    if (entries == 0) {
+      if (c) brelse(c);
+      *pblk = 0;
+      return 0;
+    }
+
+    int lo = 0, hi = (int)entries - 1, found = -1;
+    while (lo <= hi) {
+      int mid = lo + (hi - lo) / 2;
+      uint32_t blk_key = rd32(node + 12u + (uint32_t)mid * 12u);
+      if (blk_key <= target) {
+        found = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (found < 0) {
+      if (c) brelse(c);
+      *pblk = 0;
+      return 0;
+    }
+
+    const uint8_t *e = node + 12u + (uint32_t)found * 12u;
+    if (depth == 0) {
+      uint32_t ee_block = rd32(e + 0);
+      uint16_t ee_len_raw = rd16(e + 4);
+      uint16_t ee_start_hi = rd16(e + 6);
+      uint32_t ee_start_lo = rd32(e + 8);
+      int unwritten = (ee_len_raw > 32768u);
+      uint32_t ee_len = unwritten ? (ee_len_raw - 32768u) : ee_len_raw;
+
+      if (ee_len == 0 || (uint64_t)(target - ee_block) >= (uint64_t)ee_len) {
+        if (c) brelse(c);
+        *pblk = 0;
+        return 0;
+      }
+      if (unwritten) {
+        if (c) brelse(c);
+        *pblk = 0;
+        return 0;
+      }
+      if (ee_start_hi != 0) {
+        if (c) brelse(c);
+        return corrupt(fs);
+      }
+      uint64_t phys64 = (uint64_t)ee_start_lo + (uint64_t)(target - ee_block);
+      if (phys64 > 0xFFFFFFFFull || !valid_blk(fs, (uint32_t)phys64)) {
+        if (c) brelse(c);
+        return corrupt(fs);
+      }
+      if (c) brelse(c);
+      *pblk = (uint32_t)phys64;
+      return 0;
+    }
+
+    uint32_t child_lo = rd32(e + 4);
+    uint16_t child_hi = rd16(e + 8);
+    if (child_hi != 0 || !valid_blk(fs, child_lo)) {
+      if (c) brelse(c);
+      return corrupt(fs);
+    }
+    if (c) brelse(c);
+    int err = 0;
+    c = bget(fs, child_lo, BG_READ, &err);
+    if (!c) return err;
+    node = c->data;
+    max_cap = (uint16_t)((fs->bs - 12u) / 12u);
+    depth_expected = (int)depth - 1;
+  }
+
+  if (c) brelse(c);
+  return corrupt(fs);
+}
+
 /* Map logical block `lblk` of `in` (a private copy the caller writes back
  * when *idirty).  alloc == 0: a hole maps to *pblk = 0.  *fresh = 1 when the
  * DATA block was just allocated (contents undefined: caller zero-fills). */
 static int bmap(struct ext2_fs *fs, struct e2i *in, uint32_t ino,
                 uint64_t lblk, int alloc, uint32_t *pblk, int *fresh,
                 int *idirty) {
+  *fresh = 0;
+  if (in->flags & EXT4_EXTENTS_FL) {
+    if (alloc) return -EROFS;
+    return bmap_extents(fs, in, lblk, pblk);
+  }
   uint32_t idx[3];
   int depth;
   int slot;
   uint64_t p = fs->ppb;
-  *fresh = 0;
   if (lblk < 12) {
     depth = 0;
     slot = (int)lblk;
@@ -2561,7 +2676,8 @@ int ext2_mount(struct ext2_fs *fs, const struct ext2_dev *dev, int force_ro) {
   fs->feat_ro_disk = fs->feat_ro;
   if (fs->feat_incompat & ~(uint32_t)EXT2_INCOMPAT_SUPP) return -ENOTSUP;
   fs->filetype = (fs->feat_incompat & EXT2_FEATURE_INCOMPAT_FILETYPE) != 0;
-  fs->ro = force_ro || (fs->feat_ro & ~(uint32_t)EXT2_RO_COMPAT_SUPP) != 0;
+  fs->ro = force_ro || (fs->feat_ro & ~(uint32_t)EXT2_RO_COMPAT_SUPP) != 0 ||
+           (fs->feat_incompat & EXT4_FEATURE_INCOMPAT_EXTENTS) != 0;
   /* Geometry plausibility: everything below is trusted by the arithmetic
      in sections 3-4, so it is checked once here. */
   if (fs->inode_size < 128 || fs->inode_size > fs->bs ||
@@ -2654,6 +2770,8 @@ int ext2_describe(const struct ext2_fs *fs, char *out, int cap) {
   p = put_u(out, p, cap, fs->inode_size);
   p = put_s(out, p, cap, fs->ro ? " ro" : " rw");
   p = put_s(out, p, cap, fs->filetype ? " filetype" : "");
+  if (fs->feat_incompat & EXT4_FEATURE_INCOMPAT_EXTENTS)
+    p = put_s(out, p, cap, " extents");
   if (fs->feat_compat & EXT2_FEATURE_COMPAT_DIR_INDEX)
     p = put_s(out, p, cap, " dir_index(linearised-on-write)");
   if (fs->feat_ro & EXT2_FEATURE_RO_COMPAT_LARGE_FILE)

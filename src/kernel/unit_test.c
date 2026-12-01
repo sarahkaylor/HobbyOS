@@ -3,6 +3,8 @@
 #include "unit_test.h"
 #include "blk_cache.h"
 #include "page_cache.h"
+#include "ext2_vfs.h"
+#include "fat16.h"
 #include "vfs.h"
 #include "lock.h" /* lock-scope gate: see the end of run_all_unit_tests */
 
@@ -24,6 +26,14 @@
 int tests_run = 0;
 int tests_failed = 0;
 
+static uint64_t g_def_ext2_lba = 0;
+static uint64_t g_def_ext2_nsecs = 0;
+
+void unit_test_set_deferred_ext2_root(uint64_t lba, uint64_t nsecs) {
+  g_def_ext2_lba = lba;
+  g_def_ext2_nsecs = nsecs;
+}
+
 extern void halt(void); // From boot.s
 
 void run_all_unit_tests(void) {
@@ -36,6 +46,20 @@ void run_all_unit_tests(void) {
      rotating hint starting from zero. */
   frame_test_suite();
   fat16_test_suite();
+  if (g_def_ext2_nsecs > 0) {
+    const char *rel_unused = 0;
+    struct vfs_mount *old_root = vfs_resolve_mount("/", &rel_unused);
+    if (old_root) (void)vfs_mount_unregister(old_root);
+    if (ext2v_init_root(g_def_ext2_lba, g_def_ext2_nsecs)) {
+      uart_puts("[UNIT] ext2 root mounted at '/' (ESP FAT16 at '/boot')\n");
+      if (fat16_is_mounted()) {
+        extern const struct vfs_fs_ops *fat16_get_vfs_ops(void);
+        (void)vfs_mkdir("/boot");
+        (void)vfs_mount_register(VFS_FS_FAT16, "/boot", "fat16_esp", VFS_MNT_CI,
+                                 fat16_get_vfs_ops(), 0);
+      }
+    }
+  }
   locks_test_suite();
   pipe_test_suite();
   unix_test_suite(); /* P4: AF_UNIX pairs, cmsg codec, poll engine */
@@ -79,6 +103,7 @@ void run_all_unit_tests(void) {
   net_rdma_test_suite();
   nfs_test_suite();
   vfs_test_suite();
+  part_test_suite();
   timer_test_suite();
   smp_test_suite();
   time_test_suite();

@@ -68,13 +68,17 @@
 /* Feature bits this driver knows. */
 #define EXT2_FEATURE_COMPAT_DIR_INDEX    0x0020
 #define EXT2_FEATURE_INCOMPAT_FILETYPE   0x0002
+#define EXT4_FEATURE_INCOMPAT_EXTENTS    0x0040
 #define EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER 0x0001
 #define EXT2_FEATURE_RO_COMPAT_LARGE_FILE   0x0002
-#define EXT2_INCOMPAT_SUPP  (EXT2_FEATURE_INCOMPAT_FILETYPE)
+#define EXT2_INCOMPAT_SUPP  (EXT2_FEATURE_INCOMPAT_FILETYPE | \
+                             EXT4_FEATURE_INCOMPAT_EXTENTS)
 #define EXT2_RO_COMPAT_SUPP (EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER | \
                              EXT2_FEATURE_RO_COMPAT_LARGE_FILE)
 
-#define EXT2_INDEX_FL 0x00001000
+#define EXT2_INDEX_FL   0x00001000
+#define EXT4_EXTENTS_FL 0x00080000
+#define EXT4_EXT_MAGIC  0xF30A
 
 /* 512-byte-sector block device.  `rwv` (optional, cp/ext2w) moves `nbuf`
  * buffers of `nsec_each` sectors each to/from consecutive sectors starting

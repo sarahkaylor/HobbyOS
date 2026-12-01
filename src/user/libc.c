@@ -809,13 +809,8 @@ int isatty(int fd) {
 }
 
 long readlink(const char *path, char *buf, unsigned long bufsiz) {
-  (void)path;
-  (void)buf;
-  (void)bufsiz;
-  /* The VFS has no symbolic links; POSIX says EINVAL when the path is
-   * not a link, which is always the case here. */
-  errno = EINVAL;
-  return -1;
+  return errno_ret(
+      ho_syscall4(SYS_READLINK, (long)path, (long)buf, (long)bufsiz, 0));
 }
 
 void _exit(int status) {
@@ -892,21 +887,14 @@ int wait4(int pid, int *status, int options, struct rusage *rusage) {
                                  (long)options, (long)rusage, 0));
 }
 
-/* selfhost W2-7: link/symlink — this VFS has no hard links and no
- * symlinks, so both fail with EPERM (Linux's answer for a filesystem that
- * refuses the operation). */
 int link(const char *oldpath, const char *newpath) {
-  (void)oldpath;
-  (void)newpath;
-  errno = EPERM;
-  return -1;
+  return (int)errno_ret(
+      ho_syscall4(SYS_LINK, (long)oldpath, (long)newpath, 0, 0));
 }
 
 int symlink(const char *target, const char *linkpath) {
-  (void)target;
-  (void)linkpath;
-  errno = EPERM;
-  return -1;
+  return (int)errno_ret(
+      ho_syscall4(SYS_SYMLINK, (long)target, (long)linkpath, 0, 0));
 }
 
 /* setsid — single-session OS: every process is already its own session

@@ -158,12 +158,14 @@ def stage(probes):
     run(["bash", os.path.join(ROOT, "tools/mesa/stage.sh"), IMG], check=True)
     ldir = os.path.join(GPIN, "lib/x86_64-linux-gnu")
 
+    inj = os.path.join(ROOT, "tools/disk_inject.py")
+
     def mmd(p):
-        run(["mmd", "-i", IMG, p], stdout=subprocess.DEVNULL,
+        run(["python3", inj, "mkdir", IMG, p], stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL)
 
     def mc(src, dst):
-        run(["mcopy", "-o", "-i", IMG, src, dst], check=True)
+        run(["python3", inj, "put", IMG, src, dst], check=True)
 
     for d in ("::/LIB64", "::/lib/x86_64-linux-gnu"):
         mmd(d)
