@@ -1811,6 +1811,8 @@ static int process_create_kernel_internal(void (*entry)(void*), void *arg) {
   struct process *p = &proc_table[pid];
   p->is_kernel_process = 1;
   p->live_threads = 0; /* P1: kernel tasks have no group ("0 elsewhere") */
+  p->nice = -15;
+  p->sched_prio = sched_nice_to_prio(p->nice);
 
   // Set up EL1t execution context
   p->context[31] = (uint64_t)entry;        // ELR (entry point)
@@ -2976,27 +2978,32 @@ int sched_pick_next(uint32_t cpu, int hrt_boost) {
   if (cpu >= MAX_CPUS)
     return -1;
 
-  /* 1. Try boosted wakeup target if allowed on this CPU. */
+  /* 1. Try boosted wakeup target if allowed on this CPU and at least as high
+   *    priority as any queued local task (never starve higher-prio kernel tasks). */
   if (hrt_boost >= 0 && hrt_boost < MAX_PROCESSES &&
       (__atomic_load_n(&proc_table[hrt_boost].cpu_affinity, __ATOMIC_RELAXED) & (1ULL << cpu))) {
     struct process *bp = &proc_table[hrt_boost];
-    int8_t bcpu;
-    for (;;) {
-      bcpu = __atomic_load_n(&bp->rq_cpu, __ATOMIC_ACQUIRE);
-      if (bcpu != -2) break;
-      cpu_relax();
-    }
-    if (bcpu >= 0 && bcpu < MAX_CPUS) {
-      uint64_t bf = spinlock_acquire_irqsave(&rq[bcpu].lock);
-      if (bp->rq_cpu == bcpu && sched_can_pick_on_cpu(hrt_boost, cpu)) {
-        rq_remove_locked(bcpu, bp);
-        set_current_process_pid(cpu, hrt_boost);
-        __atomic_store_n(&bp->state, PROC_STATE_RUNNING, __ATOMIC_RELEASE);
-        bp->last_cpu = (int8_t)cpu;
-        spinlock_release_irqrestore(&rq[bcpu].lock, bf);
-        return hrt_boost;
+    uint8_t local_mask = __atomic_load_n(&rq[cpu].non_empty_mask, __ATOMIC_ACQUIRE);
+    int top_local = local_mask ? __builtin_ctz((unsigned int)local_mask) : SCHED_PRIO_LEVELS;
+    if ((int)__atomic_load_n(&bp->sched_prio, __ATOMIC_RELAXED) <= top_local) {
+      int8_t bcpu;
+      for (;;) {
+        bcpu = __atomic_load_n(&bp->rq_cpu, __ATOMIC_ACQUIRE);
+        if (bcpu != -2) break;
+        cpu_relax();
       }
-      spinlock_release_irqrestore(&rq[bcpu].lock, bf);
+      if (bcpu >= 0 && bcpu < MAX_CPUS) {
+        uint64_t bf = spinlock_acquire_irqsave(&rq[bcpu].lock);
+        if (bp->rq_cpu == bcpu && sched_can_pick_on_cpu(hrt_boost, cpu)) {
+          rq_remove_locked(bcpu, bp);
+          set_current_process_pid(cpu, hrt_boost);
+          __atomic_store_n(&bp->state, PROC_STATE_RUNNING, __ATOMIC_RELEASE);
+          bp->last_cpu = (int8_t)cpu;
+          spinlock_release_irqrestore(&rq[bcpu].lock, bf);
+          return hrt_boost;
+        }
+        spinlock_release_irqrestore(&rq[bcpu].lock, bf);
+      }
     }
   }
 

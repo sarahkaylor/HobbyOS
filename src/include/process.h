@@ -781,7 +781,7 @@ struct process {
 };
 
 #define SCHED_PRIO_LEVELS 8
-#define SCHED_AGING_THRESHOLD 16
+#define SCHED_AGING_THRESHOLD 32
 
 /**
  * Per-CPU scheduler runqueue.
