@@ -6,6 +6,8 @@
   const MSG_HELLO_ACK = 2;
   const MSG_PONG = 3;
   const MSG_STATS = 4;
+  const MSG_CLIPBOARD = 6;
+  const MSG_DISPLAY_RESIZE = 7;
 
   const CODEC_AUTO = 0;
   const CODEC_H264 = 1;
@@ -26,6 +28,8 @@
 
   const CAP_WEBCODECS = 1 << 0;
   const CAP_WASM_SIMD = 1 << 1;
+  const CAP_CLIPBOARD = 1 << 4;
+  const CAP_RESIZE = 1 << 5;
   const CAP_DIRTY_RECTS = 1 << 6;
 
   const ABS_MAX = 32767;
@@ -130,6 +134,7 @@
     droppedFrames: 0,
     partialFrames: 0,
     zeroCopyFrames: 0,
+    serverCaps: 0,
   };
   window.__hbrdpMetrics = metrics;
 
@@ -505,6 +510,8 @@
   let videoDecoder = null;
   let decoderConfigured = false;
   let decoderCodecStr = '';
+  let decoderW = 0;
+  let decoderH = 0;
   let waitingForKeyframe = true;
   let frameCounter = 0;
   const frameMetaByTs = new Map();
@@ -608,7 +615,7 @@
     }
     const caps = (wantWebCodecs ? CAP_WEBCODECS : 0) |
                  (wasm && wasm.simdEnabled ? CAP_WASM_SIMD : 0) |
-                 CAP_DIRTY_RECTS;
+                 CAP_CLIPBOARD | CAP_RESIZE | CAP_DIRTY_RECTS;
     dv.setUint8(0, OP_CLIENT_HELLO);
     dv.setUint8(1, pref);
     dv.setUint8(2, 90);
@@ -695,6 +702,8 @@
     videoDecoder = null;
     decoderConfigured = false;
     decoderCodecStr = '';
+    decoderW = 0;
+    decoderH = 0;
     waitingForKeyframe = true;
     frameMetaByTs.clear();
   }
@@ -744,8 +753,19 @@
     metrics.height = hdr.height;
 
     if (engine === 'WebCodecs' && hasWebCodecsSupport()) {
+      const dimsChanged = decoderConfigured && (hdr.width !== decoderW || hdr.height !== decoderH);
+      if (dimsChanged) {
+        resetVideoDecoder();
+      }
+
       const info = wasm.parseH264AnnexB(hdr.payloadLen, true);
       if (!info) return;
+
+      const isKey = info.isKeyframe || (hdr.flags & FLAG_KEYFRAME) !== 0;
+      if (dimsChanged && (!info.avcConfig || !isKey)) {
+        sendRequestKeyframe();
+        return;
+      }
 
       if (info.configChanged || (!decoderConfigured && info.avcConfig)) {
         const dec = ensureVideoDecoder();
@@ -760,6 +780,8 @@
           });
           decoderConfigured = true;
           decoderCodecStr = cStr;
+          decoderW = hdr.width;
+          decoderH = hdr.height;
         }
       }
 
@@ -769,7 +791,6 @@
         return;
       }
 
-      const isKey = info.isKeyframe || (hdr.flags & FLAG_KEYFRAME) !== 0;
       if (waitingForKeyframe && !isKey) {
         return;
       }
@@ -880,6 +901,10 @@
       const negCodec = dv.getUint8(0);
       metrics.codec = negCodec === CODEC_MJPEG ? 'MJPEG' : 'H264';
       metrics.decoderEngine = activeEngineName(negCodec);
+      metrics.serverCaps = dv.getUint32(4, true);
+      if (window.__hbrdpQolHooks && window.__hbrdpQolHooks.onHelloAck) {
+        window.__hbrdpQolHooks.onHelloAck(hdr, metrics.serverCaps);
+      }
       sendRequestKeyframe();
     } else if (hdr.type === MSG_PONG && payload.byteLength >= 8) {
       const sentUs = Number(dv.getBigUint64(0, true));
@@ -890,6 +915,14 @@
       metrics.serverFps = Number(dv.getFloat32(0, true).toFixed(1));
       metrics.encodeMs = Number(dv.getFloat32(4, true).toFixed(2));
       metrics.droppedFrames = dv.getUint32(28, true);
+    } else if (hdr.type === MSG_CLIPBOARD) {
+      if (window.__hbrdpQolHooks && window.__hbrdpQolHooks.onClipboard) {
+        window.__hbrdpQolHooks.onClipboard(hdr, payload);
+      }
+    } else if (hdr.type === MSG_DISPLAY_RESIZE) {
+      if (window.__hbrdpQolHooks && window.__hbrdpQolHooks.onDisplayResize) {
+        window.__hbrdpQolHooks.onDisplayResize(hdr, payload);
+      }
     }
   }
 
@@ -938,6 +971,9 @@
       sendClientHello();
       sendPing();
       pingTimer = setInterval(sendPing, 1000);
+      if (window.__hbrdpQolHooks && window.__hbrdpQolHooks.onWsState) {
+        window.__hbrdpQolHooks.onWsState(true);
+      }
       el.canvas.focus({ preventScroll: true });
     };
 
@@ -953,6 +989,9 @@
 
     ws.onclose = (ev) => {
       metrics.wsConnected = false;
+      if (window.__hbrdpQolHooks && window.__hbrdpQolHooks.onWsState) {
+        window.__hbrdpQolHooks.onWsState(false);
+      }
       releaseAllInputs();
       resetVideoDecoder();
       if (pingTimer) {
@@ -1217,6 +1256,13 @@
       el.hud.classList.toggle('collapsed');
       return;
     }
+    if (e.ctrlKey && e.altKey && e.code === 'KeyC') {
+      e.preventDefault();
+      if (window.__hbrdpQol && window.__hbrdpQol.openClipboardDrawer) {
+        window.__hbrdpQol.openClipboardDrawer();
+      }
+      return;
+    }
     if (!isInputActive()) return;
     const linuxCode = CODE_TO_EVDEV[e.code];
     if (linuxCode === undefined) return;
@@ -1344,6 +1390,15 @@
     hudTimer = setInterval(updateHudNumbers, 250);
     await checkAuthStatus();
   }
+
+  window.__hbrdpApp = {
+    sendBinary,
+    sendRequestKeyframe,
+    returnFocusToCanvas,
+    metrics,
+    el,
+    isConnected: () => Boolean(ws && ws.readyState === WebSocket.OPEN),
+  };
 
   init();
 })();

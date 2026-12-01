@@ -6,6 +6,8 @@
 #include "hbrdp_dev.h"
 #include "http_ws.h"
 #include "proto.h"
+#include "tls_prov.h"
+#include "x11_bridge.h"
 
 #include <getopt.h>
 #include <pthread.h>
@@ -37,6 +39,13 @@ static void usage(const char *argv0) {
           "  --https-port <port>    HTTPS listen port (default %d, 0=disable)\n"
           "  --auth-db <path>       Auth DB file (default %s)\n"
           "  --www-dir <path>       Static web root (default %s)\n"
+          "  --tls-dir <dir>        Persistent TLS CA/leaf dir (default %s)\n"
+          "  --tls-cert <pem>       Custom server certificate/chain PEM\n"
+          "  --tls-key <pem>        Custom server private key PEM\n"
+          "  --tls-ca <pem>         Optional custom CA PEM served at /ca.crt\n"
+          "  --tls-san <ip|dns>     Extra TLS SAN entry (repeatable)\n"
+          "  --display <dpy>        X11 DISPLAY for clipboard/RandR (default $DISPLAY or :0)\n"
+          "  --no-x11               Disable X11 clipboard & RandR bridge\n"
           "  --fps <n>              Target FPS (default 90)\n"
           "  --bitrate <mbps>       Target bitrate Mbps (default 20)\n"
           "  --jpeg-quality <1..100> MJPEG slice quality (default 80)\n"
@@ -50,7 +59,29 @@ static void usage(const char *argv0) {
           "  --bench-frames <n>     Run N-frame encode benchmark and exit\n"
           "  --pidfile <path>       Write daemon PID to file\n",
           argv0, HBRDP_DEFAULT_HTTP_PORT, HBRDP_DEFAULT_HTTPS_PORT,
-          HBRDP_DEFAULT_AUTH_DB, HBRDP_DEFAULT_WWW_DIR);
+          HBRDP_DEFAULT_AUTH_DB, HBRDP_DEFAULT_WWW_DIR, HBRDP_DEFAULT_TLS_DIR);
+}
+
+struct hbrdp_qol_ctx {
+  struct hbrdp_cap_ctx *cap;
+  _Atomic(struct hbrdp_srv *) srv;
+};
+
+static void on_x11_clipboard(void *user, uint8_t selection,
+                             const char *utf8, size_t len) {
+  struct hbrdp_qol_ctx *q = (struct hbrdp_qol_ctx *)user;
+  struct hbrdp_srv *srv = atomic_load(&q->srv);
+  if (srv)
+    hbrdp_srv_broadcast_clipboard(srv, selection, utf8, len);
+}
+
+static void on_x11_resize(void *user, uint16_t width, uint16_t height,
+                          uint16_t max_w, uint16_t max_h) {
+  struct hbrdp_qol_ctx *q = (struct hbrdp_qol_ctx *)user;
+  (void)hbrdp_cap_set_content_size(q->cap, width, height);
+  struct hbrdp_srv *srv = atomic_load(&q->srv);
+  if (srv)
+    hbrdp_srv_broadcast_resize(srv, 0, HBRDP_RESIZE_OK, width, height, max_w, max_h);
 }
 
 static int run_benchmark(struct hbrdp_cap_ctx *cap, struct hbrdp_encoder *enc,
@@ -124,6 +155,24 @@ int main(int argc, char **argv) {
   int log_input = 0;
   uint32_t bench_frames = 0;
   const char *pidfile = NULL;
+  const char *tls_dir_arg = NULL;
+  const char *tls_cert = NULL;
+  const char *tls_key = NULL;
+  const char *tls_ca = NULL;
+  const char *extra_sans[HBRDP_TLS_MAX_EXTRA_SANS];
+  int extra_san_count = 0;
+  const char *display_arg = NULL;
+  int no_x11 = 0;
+
+  enum {
+    OPT_TLS_DIR = 256,
+    OPT_TLS_CERT,
+    OPT_TLS_KEY,
+    OPT_TLS_CA,
+    OPT_TLS_SAN,
+    OPT_DISPLAY,
+    OPT_NO_X11,
+  };
 
   enum {
     OPT_MOCK_DESKTOP = 1000,
@@ -136,6 +185,13 @@ int main(int argc, char **argv) {
     {"https-port",   required_argument, NULL, 's'},
     {"auth-db",      required_argument, NULL, 'a'},
     {"www-dir",      required_argument, NULL, 'w'},
+    {"tls-dir",      required_argument, NULL, OPT_TLS_DIR},
+    {"tls-cert",     required_argument, NULL, OPT_TLS_CERT},
+    {"tls-key",      required_argument, NULL, OPT_TLS_KEY},
+    {"tls-ca",       required_argument, NULL, OPT_TLS_CA},
+    {"tls-san",      required_argument, NULL, OPT_TLS_SAN},
+    {"display",      required_argument, NULL, OPT_DISPLAY},
+    {"no-x11",       no_argument,       NULL, OPT_NO_X11},
     {"fps",          required_argument, NULL, 'f'},
     {"bitrate",      required_argument, NULL, 'b'},
     {"jpeg-quality", required_argument, NULL, 'q'},
@@ -160,6 +216,16 @@ int main(int argc, char **argv) {
     case 's': https_port = (uint16_t)atoi(optarg); break;
     case 'a': auth_db = optarg; break;
     case 'w': www_dir = optarg; break;
+    case OPT_TLS_DIR:  tls_dir_arg = optarg; break;
+    case OPT_TLS_CERT: tls_cert = optarg; break;
+    case OPT_TLS_KEY:  tls_key = optarg; break;
+    case OPT_TLS_CA:   tls_ca = optarg; break;
+    case OPT_TLS_SAN:
+      if (extra_san_count < HBRDP_TLS_MAX_EXTRA_SANS)
+        extra_sans[extra_san_count++] = optarg;
+      break;
+    case OPT_DISPLAY:  display_arg = optarg; break;
+    case OPT_NO_X11:   no_x11 = 1; break;
     case 'f': fps = (uint32_t)atoi(optarg); break;
     case 'b': bitrate = (uint32_t)atoi(optarg); break;
     case 'q': jpeg_quality = (uint32_t)atoi(optarg); break;
@@ -230,23 +296,76 @@ int main(int argc, char **argv) {
     return brc;
   }
 
-  struct hbrdp_srv_cfg srv_cfg = {
-    .http_port = http_port,
-    .https_port = https_port,
-    .www_dir = www_dir,
-    .target_fps = fps,
-    .bitrate_mbps = bitrate,
-    .jpeg_quality = jpeg_quality,
-    .cap = cap,
+  /* Derive default TLS cert dir: explicit --tls-dir, else sibling certs/ of --auth-db. */
+  char derived_tls_dir[512];
+  const char *tls_dir = tls_dir_arg;
+  if (!tls_dir || !tls_dir[0]) {
+    if (strcmp(auth_db, HBRDP_DEFAULT_AUTH_DB) != 0) {
+      const char *slash = strrchr(auth_db, '/');
+      if (slash && slash > auth_db) {
+        size_t dlen = (size_t)(slash - auth_db);
+        if (dlen + 8 < sizeof(derived_tls_dir)) {
+          memcpy(derived_tls_dir, auth_db, dlen);
+          snprintf(derived_tls_dir + dlen, sizeof(derived_tls_dir) - dlen, "/certs");
+          tls_dir = derived_tls_dir;
+        }
+      } else {
+        snprintf(derived_tls_dir, sizeof(derived_tls_dir), "./certs");
+        tls_dir = derived_tls_dir;
+      }
+    } else {
+      tls_dir = HBRDP_DEFAULT_TLS_DIR;
+    }
+  }
+
+  uint32_t max_w = 0, max_h = 0;
+  hbrdp_cap_get_max_dims(cap, &max_w, &max_h);
+
+  struct hbrdp_qol_ctx qol_ctx;
+  qol_ctx.cap = cap;
+  atomic_init(&qol_ctx.srv, NULL);
+
+  int x11_disabled = no_x11 || (mock_capture && display_arg == NULL);
+  struct hbrdp_x11_cfg x11_cfg = {
+    .display = display_arg,
+    .disabled = x11_disabled,
+    .max_width = (uint16_t)max_w,
+    .max_height = (uint16_t)max_h,
+    .on_clipboard = on_x11_clipboard,
+    .on_resize = on_x11_resize,
+    .cb_user = &qol_ctx,
   };
+  struct hbrdp_x11_bridge *x11 = hbrdp_x11_start(&x11_cfg);
+
+  struct hbrdp_srv_cfg srv_cfg;
+  memset(&srv_cfg, 0, sizeof(srv_cfg));
+  srv_cfg.http_port = http_port;
+  srv_cfg.https_port = https_port;
+  srv_cfg.www_dir = www_dir;
+  srv_cfg.target_fps = fps;
+  srv_cfg.bitrate_mbps = bitrate;
+  srv_cfg.jpeg_quality = jpeg_quality;
+  srv_cfg.cap = cap;
+  srv_cfg.x11 = x11;
+  srv_cfg.tls_cfg.tls_dir = tls_dir;
+  srv_cfg.tls_cfg.cert_path = tls_cert;
+  srv_cfg.tls_cfg.key_path = tls_key;
+  srv_cfg.tls_cfg.ca_path = tls_ca;
+  srv_cfg.tls_cfg.https_port = https_port;
+  srv_cfg.tls_cfg.extra_san_count = extra_san_count;
+  for (int i = 0; i < extra_san_count; i++)
+    srv_cfg.tls_cfg.extra_sans[i] = extra_sans[i];
+
   struct hbrdp_srv *srv = hbrdp_srv_start(&srv_cfg);
   if (!srv) {
     fprintf(stderr, "[hbrdpd] failed to start HTTP/HTTPS server\n");
+    hbrdp_x11_stop(x11);
     hbrdp_enc_destroy(enc);
     hbrdp_cap_close(cap);
     hbrdp_auth_shutdown();
     return 1;
   }
+  atomic_store(&qol_ctx.srv, srv);
 
   if (pidfile) {
     FILE *pf = fopen(pidfile, "w");
@@ -470,8 +589,10 @@ update_stats:;
     }
   }
 
+  atomic_store(&qol_ctx.srv, NULL);
   if (capturing) hbrdp_cap_stop(cap);
   hbrdp_srv_stop(srv);
+  hbrdp_x11_stop(x11);
   hbrdp_enc_destroy(enc);
   hbrdp_cap_close(cap);
   hbrdp_auth_shutdown();

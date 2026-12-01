@@ -149,12 +149,22 @@ struct hbrdp_cap_caps {
 #define HBRDP_IOC_GET_CAPS       HBRDP_IOR(HBRDP_IOC_MAGIC, 12u, struct hbrdp_cap_caps)
 #define HBRDP_IOC_RELEASE_BO     HBRDP_IOW(HBRDP_IOC_MAGIC, 13u, struct hbrdp_release_bo)
 
+/* --- QoL Dynamic Resolution Resize (Locked Contract A, ioctl 20) -------- */
+struct hbrdp_content_size {
+  uint32_t width;   /* 0 = auto/reset; else even, [64..DISPLAY_WIDTH] */
+  uint32_t height;  /* 0 = auto/reset; else even, [64..DISPLAY_HEIGHT] */
+};
+
+#define HBRDP_IOC_SET_CONTENT_SIZE \
+  HBRDP_IOW(HBRDP_IOC_MAGIC, 20u, struct hbrdp_content_size)
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(struct hbrdp_rect) == 8, "hbrdp_rect must be 8 bytes");
 _Static_assert(sizeof(struct hbrdp_frame_ex) == 272, "hbrdp_frame_ex must be 272 bytes");
 _Static_assert(sizeof(struct hbrdp_export_bo) == 16, "hbrdp_export_bo must be 16 bytes");
 _Static_assert(sizeof(struct hbrdp_release_bo) == 16, "hbrdp_release_bo must be 16 bytes");
 _Static_assert(sizeof(struct hbrdp_cap_caps) == 16, "hbrdp_cap_caps must be 16 bytes");
+_Static_assert(sizeof(struct hbrdp_content_size) == 8, "hbrdp_content_size must be 8 bytes");
 #endif
 
 /* Kernel park sentinel (distinct from Linux errnos and LSND/GPU_ABI_PARKED). */
@@ -174,6 +184,7 @@ void hbrdp_poll_probe(void *priv, int *r, int *w, int *e);
 const void *hbrdp_poll_key(void);
 
 int hbrdp_capture_active(void);
+int hbrdp_get_content_size(uint32_t *w_out, uint32_t *h_out);
 void hbrdp_capture_fb_rects(const uint32_t *fb, uint32_t w, uint32_t h,
                             uint32_t dirty_x, uint32_t dirty_y,
                             uint32_t dirty_w, uint32_t dirty_h);

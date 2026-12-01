@@ -65,11 +65,20 @@ struct hbrdp_cap_ctx {
 
   /* Mock mode state */
   uint8_t             *mock_fb;
+  uint32_t             mock_max_w;
+  uint32_t             mock_max_h;
   uint32_t             mock_stride;
   uint64_t             mock_seq;
   uint64_t             mock_next_ns;
   uint32_t             prev_box_x;
   uint32_t             prev_box_y;
+
+  pthread_mutex_t      dim_mu;
+  uint32_t             cur_w;
+  uint32_t             cur_h;
+  uint32_t             pending_mock_w;
+  uint32_t             pending_mock_h;
+  int                  mock_bg_dirty;
 
   pthread_mutex_t      input_mu;
   uint64_t             input_events;
@@ -205,6 +214,7 @@ struct hbrdp_cap_ctx *hbrdp_cap_open(const struct hbrdp_cap_cfg *cfg) {
   ctx->cfg = *cfg;
   ctx->fd = -1;
   zc_cache_init(ctx);
+  pthread_mutex_init(&ctx->dim_mu, NULL);
   pthread_mutex_init(&ctx->input_mu, NULL);
 
   if (cfg->mock_mode) {
@@ -212,19 +222,31 @@ struct hbrdp_cap_ctx *hbrdp_cap_open(const struct hbrdp_cap_cfg *cfg) {
     uint32_t h = cfg->mock_height ? cfg->mock_height : 720;
     if (w < 64) w = 64;
     if (h < 64) h = 64;
+    w &= ~1u;
+    h &= ~1u;
+    uint32_t max_w = w > 1920u ? w : 1920u;
+    uint32_t max_h = h > 1080u ? h : 1080u;
     ctx->info.version = HBRDP_ABI_VERSION;
-    ctx->info.width = w;
-    ctx->info.height = h;
-    ctx->info.stride = w * 4u;
+    ctx->info.width = max_w;
+    ctx->info.height = max_h;
+    ctx->info.stride = max_w * 4u;
     ctx->info.format = HBRDP_FMT_BGRA32;
     ctx->info.num_slots = 1;
-    ctx->info.slot_size = ctx->info.stride * h;
+    ctx->info.slot_size = ctx->info.stride * max_h;
     ctx->info.map_size = ctx->info.slot_size;
     ctx->kcaps = HBRDP_KCAP_DIRTY_RECTS;
     ctx->has_wait_ex = 1;
-    ctx->mock_stride = ctx->info.stride;
-    ctx->mock_fb = aligned_alloc(64, (size_t)ctx->mock_stride * h + 64u);
+    ctx->mock_max_w = max_w;
+    ctx->mock_max_h = max_h;
+    ctx->cur_w = w;
+    ctx->cur_h = h;
+    ctx->pending_mock_w = w;
+    ctx->pending_mock_h = h;
+    ctx->mock_stride = w * 4u;
+    ctx->mock_fb = aligned_alloc(64, (size_t)max_w * 4u * (size_t)max_h + 64u);
     if (!ctx->mock_fb) {
+      pthread_mutex_destroy(&ctx->dim_mu);
+      pthread_mutex_destroy(&ctx->input_mu);
       free(ctx);
       return NULL;
     }
@@ -237,6 +259,7 @@ struct hbrdp_cap_ctx *hbrdp_cap_open(const struct hbrdp_cap_cfg *cfg) {
   if (ctx->fd < 0) {
     fprintf(stderr, "[hbrdpd] open(%s) failed: %s\n", HBRDP_DEV_PATH,
             strerror(errno));
+    pthread_mutex_destroy(&ctx->dim_mu);
     pthread_mutex_destroy(&ctx->input_mu);
     free(ctx);
     return NULL;
@@ -246,6 +269,7 @@ struct hbrdp_cap_ctx *hbrdp_cap_open(const struct hbrdp_cap_cfg *cfg) {
     fprintf(stderr, "[hbrdpd] HBRDP_IOC_GET_INFO failed: %s\n",
             strerror(errno));
     close(ctx->fd);
+    pthread_mutex_destroy(&ctx->dim_mu);
     pthread_mutex_destroy(&ctx->input_mu);
     free(ctx);
     return NULL;
@@ -256,6 +280,7 @@ struct hbrdp_cap_ctx *hbrdp_cap_open(const struct hbrdp_cap_cfg *cfg) {
     fprintf(stderr, "[hbrdpd] invalid /dev/hbrdp info (ver=%u slots=%u map=%u)\n",
             ctx->info.version, ctx->info.num_slots, ctx->info.map_size);
     close(ctx->fd);
+    pthread_mutex_destroy(&ctx->dim_mu);
     pthread_mutex_destroy(&ctx->input_mu);
     free(ctx);
     return NULL;
@@ -272,6 +297,8 @@ struct hbrdp_cap_ctx *hbrdp_cap_open(const struct hbrdp_cap_cfg *cfg) {
     ctx->has_wait_ex = 0;
   }
 
+  ctx->cur_w = ctx->info.width;
+  ctx->cur_h = ctx->info.height;
   /* ring_obj is allocated on HBRDP_IOC_START_CAPTURE; mmap happens in hbrdp_cap_start(). */
   return ctx;
 }
@@ -285,14 +312,59 @@ void hbrdp_cap_close(struct hbrdp_cap_ctx *ctx) {
   if (ctx->fd >= 0)
     close(ctx->fd);
   free(ctx->mock_fb);
+  pthread_mutex_destroy(&ctx->dim_mu);
   pthread_mutex_destroy(&ctx->input_mu);
   free(ctx);
 }
 
 void hbrdp_cap_get_dims(struct hbrdp_cap_ctx *ctx, uint32_t *w, uint32_t *h) {
   if (!ctx) return;
-  if (w) *w = ctx->info.width;
-  if (h) *h = ctx->info.height;
+  pthread_mutex_lock(&ctx->dim_mu);
+  if (w) *w = ctx->cur_w ? ctx->cur_w : ctx->info.width;
+  if (h) *h = ctx->cur_h ? ctx->cur_h : ctx->info.height;
+  pthread_mutex_unlock(&ctx->dim_mu);
+}
+
+void hbrdp_cap_get_max_dims(struct hbrdp_cap_ctx *ctx, uint32_t *max_w, uint32_t *max_h) {
+  if (!ctx) return;
+  if (max_w) *max_w = ctx->info.width;
+  if (max_h) *max_h = ctx->info.height;
+}
+
+int hbrdp_cap_is_mock(struct hbrdp_cap_ctx *ctx) {
+  return ctx ? (ctx->cfg.mock_mode ? 1 : 0) : 0;
+}
+
+int hbrdp_cap_set_content_size(struct hbrdp_cap_ctx *ctx, uint32_t w, uint32_t h) {
+  if (!ctx) return -1;
+  uint32_t max_w = ctx->info.width ? ctx->info.width : 1920u;
+  uint32_t max_h = ctx->info.height ? ctx->info.height : 1080u;
+  if (w < 64u || h < 64u || w > max_w || h > max_h || (w & 1u) || (h & 1u))
+    return -1;
+
+  if (ctx->cfg.mock_mode) {
+    pthread_mutex_lock(&ctx->dim_mu);
+    ctx->pending_mock_w = w;
+    ctx->pending_mock_h = h;
+    ctx->cur_w = w;
+    ctx->cur_h = h;
+    ctx->mock_bg_dirty = 1;
+    pthread_mutex_unlock(&ctx->dim_mu);
+    return 0;
+  }
+
+  if (ctx->fd < 0) return -1;
+  struct hbrdp_content_size sz = { .width = w, .height = h };
+  if (ioctl(ctx->fd, HBRDP_IOC_SET_CONTENT_SIZE, &sz) != 0) {
+    fprintf(stderr, "[hbrdpd] HBRDP_IOC_SET_CONTENT_SIZE(%ux%u) failed: %s\n",
+            w, h, strerror(errno));
+    return -1;
+  }
+  pthread_mutex_lock(&ctx->dim_mu);
+  ctx->cur_w = w;
+  ctx->cur_h = h;
+  pthread_mutex_unlock(&ctx->dim_mu);
+  return 0;
 }
 
 uint32_t hbrdp_cap_get_kcaps(struct hbrdp_cap_ctx *ctx) {
@@ -380,17 +452,37 @@ int hbrdp_cap_wait_frame_ex(struct hbrdp_cap_ctx *ctx, uint64_t last_seq,
         ctx->mock_next_ns = cur + period_ns;
     }
 
-    uint32_t w = ctx->info.width;
-    uint32_t h = ctx->info.height;
-    uint64_t seq = force_cur && ctx->mock_seq > 0 ? ctx->mock_seq : ++ctx->mock_seq;
+    uint32_t w = 0, h = 0;
+    int bg_dirty = 0;
+    pthread_mutex_lock(&ctx->dim_mu);
+    w = ctx->pending_mock_w;
+    h = ctx->pending_mock_h;
+    bg_dirty = ctx->mock_bg_dirty;
+    ctx->mock_bg_dirty = 0;
+    pthread_mutex_unlock(&ctx->dim_mu);
+
+    int resized = (bg_dirty || ctx->mock_stride != w * 4u) ? 1 : 0;
+    if (resized) {
+      ctx->mock_stride = w * 4u;
+      draw_mock_bg(ctx->mock_fb, w, h, ctx->mock_stride);
+      ctx->prev_box_x = 0;
+      ctx->prev_box_y = 0;
+    }
+
+    uint64_t seq = (force_cur && !resized && ctx->mock_seq > 0)
+                       ? ctx->mock_seq
+                       : ++ctx->mock_seq;
 
     if (ctx->cfg.mock_desktop) {
       /* Realistic partial-damage desktop mode: 64x64 cursor/caret + periodic idle frames. */
-      uint32_t bw = 64, bh = 64;
-      if (seq == 1 || force_cur) {
-        fill_rect_bgra(ctx->mock_fb, ctx->mock_stride, 64, 64, bw, bh, 0xFF33CCFFu);
-        ctx->prev_box_x = 64;
-        ctx->prev_box_y = 64;
+      uint32_t bw = w >= 128 ? 64u : 32u;
+      uint32_t bh = h >= 128 ? 64u : 32u;
+      if (seq == 1 || force_cur || resized) {
+        uint32_t bx0 = (w > bw + 64u) ? 64u : 0u;
+        uint32_t by0 = (h > bh + 64u) ? 64u : 0u;
+        fill_rect_bgra(ctx->mock_fb, ctx->mock_stride, bx0, by0, bw, bh, 0xFF33CCFFu);
+        ctx->prev_box_x = bx0;
+        ctx->prev_box_y = by0;
         hbrdp_dirty_set_full(&out->dirty, w, h);
         out->frame_flags = HBRDP_FFLAG_FULL_FRAME;
       } else if ((seq % 4u) == 0u) {
@@ -415,10 +507,13 @@ int hbrdp_cap_wait_frame_ex(struct hbrdp_cap_ctx *ctx, uint64_t last_seq,
       }
       out->is_3d = 0;
     } else {
-      uint32_t bw = 128, bh = 128;
-      if (!force_cur || seq == 1) {
-        restore_bg_rect(ctx->mock_fb, w, h, ctx->mock_stride,
-                        ctx->prev_box_x, ctx->prev_box_y, bw, bh);
+      uint32_t bw = w >= 256 ? 128u : 32u;
+      uint32_t bh = h >= 256 ? 128u : 32u;
+      if (!force_cur || seq == 1 || resized) {
+        if (!resized) {
+          restore_bg_rect(ctx->mock_fb, w, h, ctx->mock_stride,
+                          ctx->prev_box_x, ctx->prev_box_y, bw, bh);
+        }
         uint32_t bx = (uint32_t)((seq * 11u) % (w - bw));
         uint32_t by = (uint32_t)((seq * 7u) % (h - bh));
         uint32_t color = 0xFF000000u |
@@ -546,6 +641,10 @@ int hbrdp_cap_wait_frame_ex(struct hbrdp_cap_ctx *ctx, uint64_t last_seq,
   out->width = w;
   out->height = h;
   out->stride = req.stride ? req.stride : ctx->info.stride;
+  pthread_mutex_lock(&ctx->dim_mu);
+  ctx->cur_w = out->width;
+  ctx->cur_h = out->height;
+  pthread_mutex_unlock(&ctx->dim_mu);
   out->seq = req.seq;
   out->timestamp_us = req.timestamp_ns / 1000ull;
   out->slot_idx = (int)req.slot_idx;

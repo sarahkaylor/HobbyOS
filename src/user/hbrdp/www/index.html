@@ -38,6 +38,10 @@
       </label>
       <div id="setup-error" class="error-banner hidden" role="alert"></div>
       <button id="setup-submit" type="submit" class="btn-primary">Initialize &amp; Connect</button>
+      <div class="auth-tls-footer">
+        <button type="button" class="link-btn qol-tls-open">HTTPS &amp; Trust Local CA</button>
+        <a href="/ca.crt" download="hobbyos-hbrdp-ca.crt" class="link-btn">Download CA (.crt)</a>
+      </div>
     </form>
   </div>
 
@@ -57,6 +61,10 @@
       </label>
       <div id="login-error" class="error-banner hidden" role="alert"></div>
       <button id="login-submit" type="submit" class="btn-primary">Sign In</button>
+      <div class="auth-tls-footer">
+        <button type="button" class="link-btn qol-tls-open">HTTPS &amp; Trust Local CA</button>
+        <a href="/ca.crt" download="hobbyos-hbrdp-ca.crt" class="link-btn">Download CA (.crt)</a>
+      </div>
     </form>
   </div>
 
@@ -87,6 +95,9 @@
           <div class="metric"><span class="label">Res</span><span id="hud-res" class="val mono">-</span></div>
         </div>
         <div class="hud-actions">
+          <select id="qol-res-select" class="hud-select" title="Desktop Resolution"></select>
+          <button id="btn-clipboard" type="button" class="hud-btn" title="Clipboard Sync (Ctrl+Alt+C)">Clipboard</button>
+          <button id="btn-tls-info" type="button" class="hud-btn qol-tls-open" title="TLS &amp; Local CA Trust">TLS</button>
           <button id="btn-pointer-lock" type="button" class="hud-btn">Pointer Lock</button>
           <button id="btn-fullscreen" type="button" class="hud-btn">Fullscreen</button>
           <button id="btn-codec-toggle" type="button" class="hud-btn">Codec: Auto</button>
@@ -95,10 +106,61 @@
           <button id="btn-logout" type="button" class="hud-btn hud-btn-danger">Logout</button>
         </div>
       </div>
+
+      <!-- Clipboard Sync Drawer -->
+      <div id="qol-clip-drawer" class="qol-drawer hidden" role="region" aria-label="Clipboard Sync">
+        <div class="qol-drawer-hdr">
+          <span>Clipboard Sync</span>
+          <span id="qol-clip-status" class="qol-muted mono">Idle</span>
+          <button id="qol-clip-close" type="button" class="qol-icon-btn" title="Close">&times;</button>
+        </div>
+        <textarea id="qol-clip-text" class="qol-textarea mono" rows="4" placeholder="Paste or type text to send to HobbyOS desktop, or copy inside HobbyOS to receive here..."></textarea>
+        <div class="qol-drawer-actions">
+          <button id="qol-clip-send" type="button" class="hud-btn active">Send to Desktop</button>
+          <button id="qol-clip-copy" type="button" class="hud-btn">Copy Local</button>
+          <button id="qol-clip-pull" type="button" class="hud-btn">Pull Local</button>
+          <label class="qol-toggle"><input id="qol-clip-auto" type="checkbox" checked> Auto</label>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TLS Certificate Provisioning Modal -->
+  <div id="qol-tls-modal" class="qol-modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="TLS Certificate Trust">
+    <div class="qol-modal">
+      <div class="qol-modal-hdr">
+        <div>
+          <div id="qol-tls-proto-badge" class="brand-badge">TLS</div>
+          <h2>HTTPS &amp; Local CA Trust</h2>
+        </div>
+        <button id="qol-tls-close" type="button" class="qol-icon-btn" title="Close">&times;</button>
+      </div>
+      <p id="qol-tls-summary" class="subtitle">Loading certificate details&hellip;</p>
+      <div class="qol-tls-grid">
+        <div class="metric"><span class="label">Mode</span><span id="qol-tls-mode" class="val mono">-</span></div>
+        <div class="metric"><span class="label">HTTPS Port</span><span id="qol-tls-port" class="val mono">-</span></div>
+        <div class="metric qol-span2"><span class="label">CA SHA-256 Fingerprint</span><span id="qol-tls-ca-fp" class="val mono qol-break">-</span></div>
+        <div class="metric qol-span2"><span class="label">Leaf SHA-256 Fingerprint</span><span id="qol-tls-leaf-fp" class="val mono qol-break">-</span></div>
+        <div class="metric qol-span2"><span class="label">Valid Window (UTC)</span><span id="qol-tls-valid" class="val mono">-</span></div>
+        <div class="metric qol-span2"><span class="label">Subject Alternative Names (SANs)</span><div id="qol-tls-sans" class="qol-san-list"></div></div>
+      </div>
+      <div class="qol-tls-actions">
+        <a id="qol-ca-download" href="/ca.crt" download="hobbyos-hbrdp-ca.crt" class="btn-primary qol-btn-link">Download Local Root CA (.crt)</a>
+        <a id="qol-https-switch" href="#" class="hud-btn hidden">Switch to HTTPS</a>
+      </div>
+      <div class="qol-tls-help">
+        <div class="label">Trust once in Linux Chrome / Chromium (persists across HobbyOS reboots &amp; IP changes):</div>
+        <pre id="qol-tls-cmd" class="qol-cmd mono">certutil -d sql:$HOME/.pki/nssdb -A -t "C,," -n "HobbyOS HBRDP Local CA" -i hobbyos-hbrdp-ca.crt</pre>
+        <div class="qol-drawer-actions">
+          <button id="qol-tls-copy-cmd" type="button" class="hud-btn">Copy Command</button>
+          <span id="qol-tls-copy-msg" class="qol-muted"></span>
+        </div>
+      </div>
     </div>
   </div>
 
   <script src="decoder.js"></script>
   <script src="app.js"></script>
+  <script src="qol.js"></script>
 </body>
 </html>

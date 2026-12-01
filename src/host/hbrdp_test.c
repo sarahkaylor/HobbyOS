@@ -75,6 +75,7 @@ static void test_abi_contract(void) {
   assert(sizeof(struct hbrdp_frame_req) == 80);
   assert(sizeof(struct hbrdp_input_event) == 8);
   assert(sizeof(struct hbrdp_input_batch) == 264);
+  assert(sizeof(struct hbrdp_content_size) == 8);
   assert(HBRDP_PARKED < -4095);
 
   assert(HBRDP_IOC_GET_INFO == ((2u << 30) | (32u << 16) | (0x48u << 8) | 1u));
@@ -83,6 +84,7 @@ static void test_abi_contract(void) {
   assert(HBRDP_IOC_WAIT_FRAME == ((3u << 30) | (80u << 16) | (0x48u << 8) | 4u));
   assert(HBRDP_IOC_RELEASE_FRAME == ((1u << 30) | (4u << 16) | (0x48u << 8) | 5u));
   assert(HBRDP_IOC_INJECT_EVENTS == ((1u << 30) | (264u << 16) | (0x48u << 8) | 6u));
+  assert(HBRDP_IOC_SET_CONTENT_SIZE == ((1u << 30) | (8u << 16) | (0x48u << 8) | 20u));
 }
 
 static void test_lifecycle_and_refcount(void) {
@@ -540,6 +542,86 @@ static void test_zero_copy_bo_lifecycle(void) {
   assert(g_mock_unref_count == 2 && g_mock_last_unref_id == bo2);
 }
 
+static void test_content_size_resize(void) {
+  reset_all();
+  void *priv = NULL;
+  assert(hbrdp_file_open(NULL, &priv) == 0);
+  hbrdp_host_bind_fd(0, priv);
+
+  uint32_t cw = 0, ch = 0;
+  assert(hbrdp_get_content_size(&cw, &ch) == 0);
+
+  /* Reject odd, too-small, or out-of-bounds sizes */
+  struct hbrdp_content_size bad[] = {
+    {63, 64}, {64, 62}, {1281, 720}, {1280, 721},
+    {1922, 1080}, {1920, 1082}, {0, 720}, {1280, 0},
+  };
+  for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+    assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_SET_CONTENT_SIZE,
+                       (uint64_t)(uintptr_t)&bad[i]) == -EINVAL);
+  }
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_SET_CONTENT_SIZE, 0) == -EFAULT);
+
+  /* Paint distinct marker pixels in row 0 and row 899 of 1920x1080 fb */
+  g_fake_fb[0] = 0xFF102030u;
+  g_fake_fb[1599] = 0xFF405060u;
+  g_fake_fb[899u * 1920u + 1599u] = 0xFF708090u;
+
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_START_CAPTURE, 0) == 0);
+  struct hbrdp_frame_req req = {.last_seq = 0, .timeout_ms = 0};
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_WAIT_FRAME, (uint64_t)(uintptr_t)&req) == 0);
+  assert(req.seq == 1 && req.width == 1920 && req.height == 1080);
+
+  /* Dynamically resize desktop capture crop to 1600x900 */
+  struct hbrdp_content_size sz = {1600, 900};
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_SET_CONTENT_SIZE,
+                     (uint64_t)(uintptr_t)&sz) == 0);
+  assert(hbrdp_get_content_size(&cw, &ch) == 1 && cw == 1600 && ch == 900);
+
+  /* Active capture immediately produces a full frame at 1600x900 (stale tiles invalidated) */
+  struct hbrdp_frame_ex ex = {0};
+  ex.last_seq = 1;
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_WAIT_FRAME_EX, (uint64_t)(uintptr_t)&ex) == 0);
+  assert(ex.seq == 2 && ex.width == 1600 && ex.height == 900 && ex.stride == 1600 * 4);
+  assert((ex.frame_flags & HBRDP_FFLAG_FULL_FRAME) != 0);
+  struct vm_object *obj = hbrdp_file_vm_object(priv);
+  uint32_t slot_sz = 1920u * 1080u * 4u;
+  uint32_t *ptr = (uint32_t *)(obj->backing + (uint64_t)ex.slot_idx * slot_sz);
+  assert(ptr[0] == 0xFF102030u);
+  assert(ptr[1599] == 0xFF405060u);
+  assert(ptr[899u * 1600u + 1599u] == 0xFF708090u);
+
+  /* EV_ABS scaling matches 1600x900 active crop inside 1920x1080 glass */
+  g_mock_head = g_mock_tail = 0;
+  struct hbrdp_input_batch abs_b = {0};
+  abs_b.count = 3;
+  abs_b.evs[0] = (struct hbrdp_input_event){EV_ABS, 0, 32767}; /* right edge of 1600 -> 1599 */
+  abs_b.evs[1] = (struct hbrdp_input_event){EV_ABS, 1, 32767}; /* bottom edge of 900 -> 899 */
+  abs_b.evs[2] = (struct hbrdp_input_event){EV_SYN, 0, 0};
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_INJECT_EVENTS, (uint64_t)(uintptr_t)&abs_b) == 0);
+  uint32_t x_px = (g_mock_ring[0].value * 1919u + 16383u) / 32767u;
+  uint32_t y_px = (g_mock_ring[1].value * 1079u + 16383u) / 32767u;
+  assert(x_px == 1599u);
+  assert(y_px == 899u);
+
+  /* Reset to auto (0, 0) restores native 1920x1080 */
+  struct hbrdp_content_size reset_sz = {0, 0};
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_SET_CONTENT_SIZE,
+                     (uint64_t)(uintptr_t)&reset_sz) == 0);
+  assert(hbrdp_get_content_size(&cw, &ch) == 0);
+  req.last_seq = 2;
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_WAIT_FRAME, (uint64_t)(uintptr_t)&req) == 0);
+  assert(req.seq == 3 && req.width == 1920 && req.height == 1080);
+
+  /* Closing last fd also clears any content size override */
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_SET_CONTENT_SIZE,
+                     (uint64_t)(uintptr_t)&sz) == 0);
+  assert(hbrdp_get_content_size(&cw, &ch) == 1);
+  hbrdp_file_release(priv);
+  hbrdp_host_bind_fd(0, NULL);
+  assert(hbrdp_get_content_size(&cw, &ch) == 0);
+}
+
 int main(void) {
   test_abi_contract();
   test_contract_a_extensions();
@@ -548,6 +630,7 @@ int main(void) {
   test_dirty_rect_tile_catchup_and_accumulation();
   test_zero_copy_bo_lifecycle();
   test_input_injection();
+  test_content_size_resize();
   test_mt_no_tear();
   printf("hbrdp_test_host: ALL PASSED\n");
   return 0;

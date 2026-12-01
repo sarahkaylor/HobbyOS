@@ -66,13 +66,19 @@ struct hbrdp_input_batch {
   struct hbrdp_input_event evs[HBRDP_MAX_EVENTS];
 };
 
-#define HBRDP_IOC_MAGIC         'H'
-#define HBRDP_IOC_GET_INFO      _IOR(HBRDP_IOC_MAGIC, 1, struct hbrdp_info)
-#define HBRDP_IOC_START_CAPTURE _IO(HBRDP_IOC_MAGIC, 2)
-#define HBRDP_IOC_STOP_CAPTURE  _IO(HBRDP_IOC_MAGIC, 3)
-#define HBRDP_IOC_WAIT_FRAME    _IOWR(HBRDP_IOC_MAGIC, 4, struct hbrdp_frame_req)
-#define HBRDP_IOC_RELEASE_FRAME _IOW(HBRDP_IOC_MAGIC, 5, uint32_t)
-#define HBRDP_IOC_INJECT_EVENTS _IOW(HBRDP_IOC_MAGIC, 6, struct hbrdp_input_batch)
+struct hbrdp_content_size {
+  uint32_t width;
+  uint32_t height;
+};
+
+#define HBRDP_IOC_MAGIC            'H'
+#define HBRDP_IOC_GET_INFO         _IOR(HBRDP_IOC_MAGIC, 1, struct hbrdp_info)
+#define HBRDP_IOC_START_CAPTURE    _IO(HBRDP_IOC_MAGIC, 2)
+#define HBRDP_IOC_STOP_CAPTURE     _IO(HBRDP_IOC_MAGIC, 3)
+#define HBRDP_IOC_WAIT_FRAME       _IOWR(HBRDP_IOC_MAGIC, 4, struct hbrdp_frame_req)
+#define HBRDP_IOC_RELEASE_FRAME    _IOW(HBRDP_IOC_MAGIC, 5, uint32_t)
+#define HBRDP_IOC_INJECT_EVENTS    _IOW(HBRDP_IOC_MAGIC, 6, struct hbrdp_input_batch)
+#define HBRDP_IOC_SET_CONTENT_SIZE _IOW(HBRDP_IOC_MAGIC, 20, struct hbrdp_content_size)
 
 /* --- Capture / Dirty-Rect / Zero-Copy Extensions (ioctls 10..13u) ------- */
 #define HBRDP_MAX_DIRTY_RECTS    16u
