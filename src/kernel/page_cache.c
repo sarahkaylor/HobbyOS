@@ -79,14 +79,35 @@ static uint64_t st_hit_sectors;
 /* ---- low-level helpers -------------------------------------------------- */
 
 static void pc_copy_bytes(void *dst, const void *src, uint64_t n) {
-  volatile uint8_t *d = (volatile uint8_t *)dst;
-  const volatile uint8_t *s = (const volatile uint8_t *)src;
+  uint8_t *d = (uint8_t *)dst;
+  const uint8_t *s = (const uint8_t *)src;
+  if ((((uintptr_t)d | (uintptr_t)s) & 7u) == 0) {
+    uint64_t *dw = (uint64_t *)d;
+    const uint64_t *sw = (const uint64_t *)s;
+    uint64_t words = n >> 3;
+    for (uint64_t i = 0; i < words; i++)
+      dw[i] = sw[i];
+    uint64_t done = words << 3;
+    for (uint64_t i = done; i < n; i++)
+      d[i] = s[i];
+    return;
+  }
   for (uint64_t i = 0; i < n; i++)
     d[i] = s[i];
 }
 
 static void pc_zero_bytes(void *dst, uint64_t n) {
-  volatile uint8_t *d = (volatile uint8_t *)dst;
+  uint8_t *d = (uint8_t *)dst;
+  if (((uintptr_t)d & 7u) == 0) {
+    uint64_t *dw = (uint64_t *)d;
+    uint64_t words = n >> 3;
+    for (uint64_t i = 0; i < words; i++)
+      dw[i] = 0;
+    uint64_t done = words << 3;
+    for (uint64_t i = done; i < n; i++)
+      d[i] = 0;
+    return;
+  }
   for (uint64_t i = 0; i < n; i++)
     d[i] = 0;
 }
@@ -208,9 +229,13 @@ static int pc_get_or_fill_page(struct vm_object *obj, uint64_t page_idx,
     *was_hit_out = 0;
   if (!obj || !pc_ready)
     return -EINVAL;
-  int rc = pc_ensure_obj_cap(obj, page_idx);
-  if (rc != 0)
-    return rc;
+  int rc = 0;
+  if (page_idx >= (uint64_t)__atomic_load_n(&obj->nr_frames, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&obj->pc_meta, __ATOMIC_ACQUIRE) == 0) {
+    rc = pc_ensure_obj_cap(obj, page_idx);
+    if (rc != 0)
+      return rc;
+  }
 
   uint32_t spin = 0;
   for (;;) {
