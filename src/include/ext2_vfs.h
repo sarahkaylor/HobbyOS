@@ -26,10 +26,21 @@
 #include "ext2.h"
 
 #define EXT2V_MNT "/EXT"
+#define EXT2V_MAX_MOUNTS 8
 
 struct file;
 struct k_stat;
 struct vfs_setattr;
+struct vfs_mount;
+struct vfs_fs_ops;
+
+extern const struct vfs_fs_ops ext2_vfs_ops;
+
+/* Multi-instance ext2 mount API (Requirement 3). */
+struct vfs_mount *ext2v_mount_dev(const char *mountpoint, const char *source,
+                                  const struct ext2_dev *dev, int force_ro,
+                                  uint32_t cache_cap, int start_flusher);
+struct vfs_mount *ext2v_ext_mount(void);
 
 void ext2v_init(void);
 int ext2v_mounted(void);

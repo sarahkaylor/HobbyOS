@@ -1,10 +1,13 @@
 /*
- * ext2_vfs.c - mounts the ext2 data disk at /EXT and adapts the ext2 core
- * (ext2.c) to the kernel's file layer.  Contract: src/include/ext2_vfs.h;
- * design and evidence: docs/cp-ext2.md.
+ * ext2_vfs.c - multi-instance ext2 VFS backend and /EXT compatibility shims.
+ * Contract: src/include/ext2_vfs.h and src/include/vfs.h.
+ *
+ * State for each mounted ext2 filesystem lives in a frame-allocated
+ * struct ext2_mount_ctx attached to mnt->fs_data, supporting >= 4 concurrent
+ * ext2 mounts (EXT2V_MAX_MOUNTS = 8).
  *
  * Kernel constraints: no FP/SIMD, no unaligned wide access (records handed
- * to user space are assembled byte-wise), the single ext2 lock is a ylock
+ * to user space are assembled byte-wise), each mount's lock is a ylock
  * because it is held across device I/O.
  */
 
@@ -25,27 +28,69 @@
 #include "vm.h"
 
 extern uint64_t hb_clock_realtime_ms(void);
+extern uint64_t timer_get_ms(void);
 extern void *memcpy(void *dst, const void *src, size_t n);
+extern int process_create_kernel_nowait(void (*entry)(void *), void *arg);
+extern int process_kill(int pid);
+extern void kernel_exit(void);
+extern void safe_wfi(void);
+extern void process_nap_ms(uint32_t ms);
 
 #define K_DEV_EXT2 0x00000707u
+#define EXT2_MAGIC 0xEF53u
 
-#define O_ACCMODE_ 0x3
-#define O_WRONLY_ 0x1
-#define O_RDWR_ 0x2
-#define O_CREAT_ 0x40
-#define O_EXCL_ 0x80
-#define O_TRUNC_ 0x200
-#define O_APPEND_ 0x400
+#define O_ACCMODE_   0x3
+#define O_WRONLY_    0x1
+#define O_RDWR_      0x2
+#define O_CREAT_     0x40
+#define O_EXCL_      0x80
+#define O_TRUNC_     0x200
+#define O_APPEND_    0x400
 #define O_DIRECTORY_ 0x10000
-#define O_NOFOLLOW_ 0x20000
+#define O_NOFOLLOW_  0x20000
 
-/* The compat class reports umask 022 (l_umask, linux_compat_proc.c); it is a
-   single kernel-wide value there too. */
 #define EXT2V_UMASK 022
+#define EXT2W_HOLD_REPORT_MS 2000u
+#define EXT2W_TIMER_MS       1000u
+#define FG_WORDS 32
+#define EXT2V_BOUNCE_MAX (64u * 1024u)
 
-static struct ext2_fs g_fs;
-static ylock_t g_lock;
-static int g_mounted;
+struct ext2_mount_ctx {
+  struct ext2_fs fs;
+  ylock_t lock;
+  int mounted;
+  int is_ext_obj; /* 1 for the /EXT mount backed by ext2_obj.c */
+  uint32_t dev_id;
+  char mountpoint[256];
+  struct vfs_mount *mnt;
+
+  /* Lock-hold diagnostics */
+  const void *volatile hold_site;
+  volatile uint64_t hold_ms;
+  volatile int hold_pid;
+  volatile int hold_reported;
+
+  /* Write-back flusher state */
+  volatile int flusher;
+  volatile int stop_flusher;
+  volatile int fl_started;
+  volatile int fl_exited;
+  volatile uint64_t dirty_since;
+  uint64_t ncommit_timer, ncommit_sync, ncommit_close, ncommit_press;
+  int flusher_pid;
+  int fl_inside;
+  volatile int fl_last_cpu;
+
+  /* Profiling counters */
+  uint64_t pw_n, pw_pf, pw_lock, pw_core, pw_note, pw_unl;
+  uint64_t sy_n, sy_obj, sy_commit, sy_cmds;
+
+  /* Frame-backed allocation of this context */
+  uint64_t ctx_phys;
+  uint32_t ctx_pages;
+};
+
+static struct vfs_mount *g_ext2_ext_mnt;
 
 /* ---- host services for the core --------------------------------------- */
 
@@ -59,7 +104,6 @@ static int dd_write(void *ctx, uint64_t sector, const void *buf, uint32_t n) {
   return blk_data_write(sector, buf, n);
 }
 
-/* cp/ext2w: a run of blocks in as few NVMe commands as the device allows. */
 static int dd_rwv(void *ctx, uint64_t sector, void *const *bufs, uint32_t nbuf,
                   uint32_t nsec_each, int wr) {
   (void)ctx;
@@ -90,85 +134,15 @@ static void v_copy(char *dst, const char *src, int cap) {
   dst[i] = '\0';
 }
 
-/* cp/ext2w (C8 stop 6): who holds the ext2 lock, from where, since when.
- * A waiter that has spun for EXT2W_HOLD_REPORT_MS prints one row naming the
- * holder's pid and its lock() call site (resolve with addr2line on
- * hobbyos.elf), so a wedge says where the holder entered. */
-#define EXT2W_HOLD_REPORT_MS 2000u
-static const void *volatile g_hold_site;
-static volatile uint64_t g_hold_ms;
-static volatile int g_hold_pid;
-extern uint64_t timer_get_ms(void);
-
-static void lock_note(const void *site) {
-  struct process *c = current_process();
-  g_hold_site = site;
-  g_hold_pid = c ? c->pid : -1;
-  g_hold_ms = timer_get_ms();
-}
-
-static __attribute__((noinline)) void lock(void) {
-  const void *site = __builtin_return_address(0);
-  static volatile int reported;
-  if (!reported && __atomic_load_n(&g_lock.locked, __ATOMIC_ACQUIRE)) {
-    /* held: watch (read-only) before joining ylock_acquire's spin */
-    uint64_t t0 = timer_get_ms();
-    while (__atomic_load_n(&g_lock.locked, __ATOMIC_ACQUIRE) && !reported) {
-      if (timer_get_ms() - t0 >= EXT2W_HOLD_REPORT_MS) {
-        reported = 1;
-        struct kline kl;
-        kl_init(&kl);
-        kl_s(&kl, "[E2W] ext2_lock wait ");
-        kl_i(&kl, (long)(timer_get_ms() - t0));
-        kl_s(&kl, " ms: holder pid=");
-        kl_i(&kl, (long)g_hold_pid);
-        kl_s(&kl, " site=");
-        const void *hs = g_hold_site;
-        uint64_t hv = 0, wv = 0; /* code addresses, printed (no int<->ptr cast) */
-        memcpy(&hv, &hs, sizeof hs);
-        memcpy(&wv, &site, sizeof site);
-        kl_hex(&kl, (unsigned long)hv);
-        kl_s(&kl, " held_ms=");
-        kl_i(&kl, (long)(timer_get_ms() - g_hold_ms));
-        kl_s(&kl, " waiter site=");
-        kl_hex(&kl, (unsigned long)wv);
-        kl_c(&kl, '\n');
-        kl_emit(&kl);
-      }
-      __asm__ volatile("" ::: "memory");
-    }
+static int v_eq(const char *a, const char *b) {
+  int i = 0;
+  while (a[i] && b[i]) {
+    if (a[i] != b[i]) return 0;
+    i++;
   }
-  ylock_acquire(&g_lock);
-  lock_note(site);
+  return a[i] == b[i];
 }
 
-/* ---- cp/ext2w: when the write-back cache is committed (docs/cp-ext2w.md) --
- *
- * A mutating call no longer writes through.  ext2_flush() (the ordered
- * commit) runs at:
- *   - fsync / fdatasync / syncfs / sync              (ext2v_sync)
- *   - the close of a writable file description writes back the file data
- *     (the early-safe class only, no metadata: ext2v_close)
- *   - the flusher, at most EXT2W_TIMER_MS after the cache first got dirty
- *   - cache pressure: more than half the cache dirty at a call boundary
- *   - inside an operation only when no clean or early-writable buffer is
- *     left (ext2.c free_slot), or an allocation needs this batch's frees
- *   - shutdown: the flusher (one task from mount) exits only when nothing
- *     else is alive and the cache is clean, so the halt follows the last
- *     commit.
- * Every commit above except the in-operation one runs under the ext2 lock at
- * a syscall boundary, so it writes a state some syscall sequence produced. */
-#define EXT2W_TIMER_MS 1000u  /* oldest dirty data waits at most ~1 s */
-
-static volatile int g_flusher;          /* 1: a flusher task exists */
-static volatile uint64_t g_dirty_since; /* ms the cache first went dirty, 0 = clean */
-static uint64_t g_ncommit_timer, g_ncommit_sync, g_ncommit_close, g_ncommit_press;
-
-extern int process_create_kernel_nowait(void (*entry)(void *), void *arg);
-extern void kernel_exit(void);
-extern void safe_wfi(void);
-
-/* cp/ext2w profile (cycles): where a write(2) spends its time. */
 static inline uint64_t e2w_tsc(void) {
 #if defined(__x86_64__)
   uint32_t lo, hi;
@@ -178,97 +152,118 @@ static inline uint64_t e2w_tsc(void) {
   return 0;
 #endif
 }
-static uint64_t g_pw_n, g_pw_pf, g_pw_lock, g_pw_core, g_pw_note, g_pw_unl;
-static uint64_t g_sy_n, g_sy_obj, g_sy_commit, g_sy_cmds; /* ext2v_sync profile */
 
-static void e2w_row(const char *why) {
+/* ---- per-context locking and flusher ----------------------------------- */
+
+static void lock_note(struct ext2_mount_ctx *ctx, const void *site) {
+  struct process *c = current_process();
+  ctx->hold_site = site;
+  ctx->hold_pid = c ? c->pid : -1;
+  ctx->hold_ms = timer_get_ms();
+}
+
+static __attribute__((noinline)) void ctx_lock(struct ext2_mount_ctx *ctx) {
+  const void *site = __builtin_return_address(0);
+  if (!ctx->hold_reported &&
+      __atomic_load_n(&ctx->lock.locked, __ATOMIC_ACQUIRE)) {
+    uint64_t t0 = timer_get_ms();
+    while (__atomic_load_n(&ctx->lock.locked, __ATOMIC_ACQUIRE) &&
+           !ctx->hold_reported) {
+      if (timer_get_ms() - t0 >= EXT2W_HOLD_REPORT_MS) {
+        ctx->hold_reported = 1;
+        struct kline kl;
+        kl_init(&kl);
+        kl_s(&kl, "[E2W] ext2_lock wait ");
+        kl_i(&kl, (long)(timer_get_ms() - t0));
+        kl_s(&kl, " ms: holder pid=");
+        kl_i(&kl, (long)ctx->hold_pid);
+        kl_s(&kl, " site=");
+        const void *hs = ctx->hold_site;
+        uint64_t hv = 0, wv = 0;
+        memcpy(&hv, &hs, sizeof hs);
+        memcpy(&wv, &site, sizeof site);
+        kl_hex(&kl, (unsigned long)hv);
+        kl_s(&kl, " held_ms=");
+        kl_i(&kl, (long)(timer_get_ms() - ctx->hold_ms));
+        kl_s(&kl, " waiter site=");
+        kl_hex(&kl, (unsigned long)wv);
+        kl_c(&kl, '\n');
+        kl_emit(&kl);
+      }
+      __asm__ volatile("" ::: "memory");
+    }
+  }
+  ylock_acquire(&ctx->lock);
+  lock_note(ctx, site);
+}
+
+static void e2w_row(struct ext2_mount_ctx *ctx, const char *why) {
   static uint32_t nrows;
-  if (nrows++ >= 16 && (nrows & 63) != 0) return; /* bounded console cost */
+  if (nrows++ >= 16 && (nrows & 63) != 0) return;
   struct kline kl;
   kl_init(&kl);
   kl_s(&kl, "[E2W] ");
   kl_s(&kl, why);
   kl_s(&kl, " commits=");
-  kl_i(&kl, (long)g_fs.st_commits);
+  kl_i(&kl, (long)ctx->fs.st_commits);
   kl_s(&kl, " timer=");
-  kl_i(&kl, (long)g_ncommit_timer);
+  kl_i(&kl, (long)ctx->ncommit_timer);
   kl_s(&kl, " sync=");
-  kl_i(&kl, (long)g_ncommit_sync);
+  kl_i(&kl, (long)ctx->ncommit_sync);
   kl_s(&kl, " closewb=");
-  kl_i(&kl, (long)g_ncommit_close);
+  kl_i(&kl, (long)ctx->ncommit_close);
   kl_s(&kl, " press=");
-  kl_i(&kl, (long)g_ncommit_press);
+  kl_i(&kl, (long)ctx->ncommit_press);
   kl_s(&kl, " midop=");
-  kl_i(&kl, (long)g_fs.st_midop);
+  kl_i(&kl, (long)ctx->fs.st_midop);
   kl_s(&kl, " evictwb=");
-  kl_i(&kl, (long)g_fs.st_evict_wb);
+  kl_i(&kl, (long)ctx->fs.st_evict_wb);
   kl_s(&kl, " blk_w=");
-  kl_i(&kl, (long)g_fs.st_dev_writes);
+  kl_i(&kl, (long)ctx->fs.st_dev_writes);
   kl_s(&kl, " blk_r=");
-  kl_i(&kl, (long)g_fs.st_dev_reads);
+  kl_i(&kl, (long)ctx->fs.st_dev_reads);
   kl_s(&kl, " cmds=");
-  kl_i(&kl, (long)g_fs.st_cmds);
+  kl_i(&kl, (long)ctx->fs.st_cmds);
   kl_s(&kl, " ra=");
-  kl_i(&kl, (long)g_fs.st_ra);
+  kl_i(&kl, (long)ctx->fs.st_ra);
   kl_s(&kl, " nopre=");
-  kl_i(&kl, (long)g_fs.st_nopre);
-  if (g_sy_n) {
+  kl_i(&kl, (long)ctx->fs.st_nopre);
+  if (ctx->sy_n) {
     kl_s(&kl, " sync_n=");
-    kl_i(&kl, (long)g_sy_n);
+    kl_i(&kl, (long)ctx->sy_n);
     kl_s(&kl, " kcyc/sync obj=");
-    kl_i(&kl, (long)(g_sy_obj / g_sy_n / 1000));
+    kl_i(&kl, (long)(ctx->sy_obj / ctx->sy_n / 1000));
     kl_s(&kl, " commit=");
-    kl_i(&kl, (long)(g_sy_commit / g_sy_n / 1000));
+    kl_i(&kl, (long)(ctx->sy_commit / ctx->sy_n / 1000));
     kl_s(&kl, " cmds/sync*10=");
-    kl_i(&kl, (long)(g_sy_cmds * 10 / g_sy_n));
+    kl_i(&kl, (long)(ctx->sy_cmds * 10 / ctx->sy_n));
   }
-  if (g_pw_n) {
+  if (ctx->pw_n) {
     kl_s(&kl, " write_n=");
-    kl_i(&kl, (long)g_pw_n);
+    kl_i(&kl, (long)ctx->pw_n);
     kl_s(&kl, " kcyc/write pf=");
-    kl_i(&kl, (long)(g_pw_pf / g_pw_n / 1000));
+    kl_i(&kl, (long)(ctx->pw_pf / ctx->pw_n / 1000));
     kl_s(&kl, " lock=");
-    kl_i(&kl, (long)(g_pw_lock / g_pw_n / 1000));
+    kl_i(&kl, (long)(ctx->pw_lock / ctx->pw_n / 1000));
     kl_s(&kl, " core=");
-    kl_i(&kl, (long)(g_pw_core / g_pw_n / 1000));
+    kl_i(&kl, (long)(ctx->pw_core / ctx->pw_n / 1000));
     kl_s(&kl, " note=");
-    kl_i(&kl, (long)(g_pw_note / g_pw_n / 1000));
+    kl_i(&kl, (long)(ctx->pw_note / ctx->pw_n / 1000));
     kl_s(&kl, " unlock=");
-    kl_i(&kl, (long)(g_pw_unl / g_pw_n / 1000));
+    kl_i(&kl, (long)(ctx->pw_unl / ctx->pw_n / 1000));
   }
   kl_c(&kl, '\n');
   kl_emit(&kl);
 }
 
-/* Commit under the lock (the caller holds it). */
-static int commit_locked(uint64_t *counter) {
-  if (!ext2_dirty(&g_fs)) return 0;
-  int rc = ext2_flush(&g_fs);
+static int commit_locked(struct ext2_mount_ctx *ctx, uint64_t *counter) {
+  if (!ext2_dirty(&ctx->fs)) return 0;
+  int rc = ext2_flush(&ctx->fs);
   if (counter) (*counter)++;
-  if (rc == 0 && !ext2_dirty(&g_fs)) g_dirty_since = 0;
+  if (rc == 0 && !ext2_dirty(&ctx->fs)) ctx->dirty_since = 0;
   return rc;
 }
 
-/* cp/ext2w (docs/cp-p8.md stops 8/9): ONE long-lived flusher, started at
- * mount, so it is in every process census taken after boot and kernel_exit
- * runs once per boot instead of once per dirty episode (the old per-episode
- * task exited and respawned hundreds of times a session).  It polls every
- * 50 ms with safe_wfi, as the kernel's other driver threads do (a kernel task
- * that parks BLOCKED through arch_yield is the measured L78 stack-smash
- * shape, so it stays READY and is preempted like any task), commits when the
- * oldest dirty buffer is EXT2W_TIMER_MS old, and exits only when the cache is
- * clean and no other process is left -- the end of a wave, so the halt comes
- * after the last commit. */
-static int g_flusher_pid = -1;
-
-/* cp/ext2w3 (reg_gate wedge): the flusher's own stack is watched.  The
- * wedged reg_gate boot panicked "stack smashing detected" with rsp inside
- * this task's stack (0xffff800023ffe718, 0x8b0 under its resume_sp) while
- * the watchdog showed CPU0 AND CPU5 both with pid=1 resume_sp=...efc8: two
- * contexts on one kernel-task stack.  A guard pattern in this frame, checked
- * every poll, and the CPU's current pid while this code runs, turn the next
- * occurrence into a named row instead of a silent canary panic.  Rows are
- * bounded (8). */
 static void flusher_guard_row(const char *why, long a, unsigned long b) {
   static int nrows;
   if (nrows >= 8) return;
@@ -287,10 +282,8 @@ static void flusher_guard_row(const char *why, long a, unsigned long b) {
   kl_emit(&kl);
 }
 
-#define FG_WORDS 32
-static int g_fl_inside;
-static volatile int g_fl_last_cpu = -1;
-static void flusher_guard_check(volatile uint64_t *g) {
+static void flusher_guard_check(struct ext2_mount_ctx *ctx,
+                                volatile uint64_t *g) {
   for (int i = 0; i < FG_WORDS; i++) {
     uint64_t want = 0xE2F1A5E000000000ull ^ (uint64_t)i;
     if (g[i] != want) {
@@ -299,69 +292,69 @@ static void flusher_guard_check(volatile uint64_t *g) {
     }
   }
   struct process *c = current_process();
-  if (!c || c->pid != g_flusher_pid)
-    flusher_guard_row("flusher code running on a CPU whose current pid is", c ? c->pid : -1,
-                      (unsigned long)g_flusher_pid);
+  if (!c || c->pid != ctx->flusher_pid)
+    flusher_guard_row("flusher code running on a CPU whose current pid is",
+                      c ? c->pid : -1, (unsigned long)ctx->flusher_pid);
 }
 
-
 static void flusher_task(void *arg) {
-  (void)arg;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)arg;
+  __atomic_store_n(&ctx->fl_started, 1, __ATOMIC_RELEASE);
   int seen_other = 0;
   volatile uint64_t guard[FG_WORDS];
-  for (int i = 0; i < FG_WORDS; i++) guard[i] = 0xE2F1A5E000000000ull ^ (uint64_t)i;
+  for (int i = 0; i < FG_WORDS; i++)
+    guard[i] = 0xE2F1A5E000000000ull ^ (uint64_t)i;
+
   for (;;) {
-    /* One copy of this loop may run at a time.  A preempted flusher that
-       migrates keeps the count at 1 (it resumes the same iteration); a
-       second CPU running this task at the same time sees 1 here. */
-    int inside = __atomic_fetch_add(&g_fl_inside, 1, __ATOMIC_SEQ_CST);
-    if (inside != 0)
-      flusher_guard_row("flusher loop entered by a second CPU (copies inside)", inside,
-                        (unsigned long)g_fl_last_cpu);
-    g_fl_last_cpu = (int)get_cpuid();
-    flusher_guard_check(guard);
-    uint64_t now = timer_get_ms();
-    uint64_t ds = g_dirty_since;
-    if (ds && now - ds >= EXT2W_TIMER_MS) {
-      lock();
-      (void)commit_locked(&g_ncommit_timer);
-      ylock_release(&g_lock);
+    if (__atomic_load_n(&ctx->stop_flusher, __ATOMIC_ACQUIRE)) {
+      ctx_lock(ctx);
+      (void)commit_locked(ctx, &ctx->ncommit_timer);
+      __atomic_store_n(&ctx->flusher, 0, __ATOMIC_SEQ_CST);
+      ylock_release(&ctx->lock);
+      __atomic_store_n(&ctx->fl_exited, 1, __ATOMIC_RELEASE);
+      kernel_exit();
+      return;
     }
-    int others = process_others_alive(g_flusher_pid);
+    int inside = __atomic_fetch_add(&ctx->fl_inside, 1, __ATOMIC_SEQ_CST);
+    if (inside != 0)
+      flusher_guard_row("flusher loop entered by a second CPU (copies inside)",
+                        inside, (unsigned long)ctx->fl_last_cpu);
+    ctx->fl_last_cpu = (int)get_cpuid();
+    flusher_guard_check(ctx, guard);
+    uint64_t now = timer_get_ms();
+    uint64_t ds = ctx->dirty_since;
+    if (ds && now - ds >= EXT2W_TIMER_MS) {
+      ctx_lock(ctx);
+      (void)commit_locked(ctx, &ctx->ncommit_timer);
+      ylock_release(&ctx->lock);
+    }
+    int others = process_others_alive(ctx->flusher_pid);
     if (others) seen_other = 1;
     if (seen_other && !others) {
-      lock();
-      if (!ext2_dirty(&g_fs)) {
-        g_dirty_since = 0;
-        __atomic_store_n(&g_flusher, 0, __ATOMIC_SEQ_CST);
-        ylock_release(&g_lock);
-        e2w_row("flusher exit (nothing else alive, cache clean)");
-        __atomic_fetch_sub(&g_fl_inside, 1, __ATOMIC_SEQ_CST);
+      ctx_lock(ctx);
+      if (!ext2_dirty(&ctx->fs)) {
+        ctx->dirty_since = 0;
+        __atomic_store_n(&ctx->flusher, 0, __ATOMIC_SEQ_CST);
+        ylock_release(&ctx->lock);
+        e2w_row(ctx, "flusher exit (nothing else alive, cache clean)");
+        __atomic_fetch_sub(&ctx->fl_inside, 1, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&ctx->fl_exited, 1, __ATOMIC_RELEASE);
         kernel_exit();
         return;
       }
-      (void)commit_locked(&g_ncommit_timer);
-      ylock_release(&g_lock);
+      (void)commit_locked(ctx, &ctx->ncommit_timer);
+      ylock_release(&ctx->lock);
     }
-    /* H7-fault round 2 proposal (H7-14): never keep the CPU.  A kernel task
-       is not preempted, so a 50 ms halt loop here held one of the guest's
-       CPUs from every user thread for as long as the volume was mounted
-       (linux_probe_cpus with an ext2 data disk: 6.85 of 8 CPUs).  Halt
-       only while no thread is READY, then give the CPU back. */
-    /* H7-fault round 3 (H7-17): and off the run queue -- a READY flusher is
-       what an idle CPU's pick scan finds first (thrstorm, vmzero: ac0e1fc8):
-       nap the 50 ms BLOCKED with a deadline. */
-    extern void process_nap_ms(uint32_t ms);
     process_nap_ms(50);
-    flusher_guard_check(guard);
-    __atomic_fetch_sub(&g_fl_inside, 1, __ATOMIC_SEQ_CST);
+    flusher_guard_check(ctx, guard);
+    __atomic_fetch_sub(&ctx->fl_inside, 1, __ATOMIC_SEQ_CST);
   }
 }
 
-static int flusher_start(void) {
-  int pid = process_create_kernel_nowait(flusher_task, 0);
+static int flusher_start(struct ext2_mount_ctx *ctx) {
+  int pid = process_create_kernel_nowait(flusher_task, ctx);
   if (pid > 0) {
-    g_flusher_pid = pid;
+    ctx->flusher_pid = pid;
     struct process *fp = process_get_pcb(pid);
     if (fp) {
       const char *nm = "ext2flush";
@@ -373,49 +366,92 @@ static int flusher_start(void) {
   return pid;
 }
 
-/* Release the lock after a call that may have dirtied the cache.  `mutated`
- * is advisory now: the cache's own dirty count decides. */
-static void unlock_flush(int mutated) {
+static void ctx_unlock_flush(struct ext2_mount_ctx *ctx, int mutated) {
   (void)mutated;
   int spawn = 0;
-  if (ext2_dirty(&g_fs)) {
-    /* pressure: keep at least half the cache clean or early-writable */
-    if (g_fs.ndirty > g_fs.cache_cap / 2) (void)commit_locked(&g_ncommit_press);
-    if (ext2_dirty(&g_fs)) {
-      if (!g_dirty_since) g_dirty_since = timer_get_ms();
-      if (!g_flusher) {
-        g_flusher = 1;
+  if (ext2_dirty(&ctx->fs)) {
+    if (ctx->fs.ndirty > ctx->fs.cache_cap / 2)
+      (void)commit_locked(ctx, &ctx->ncommit_press);
+    if (ext2_dirty(&ctx->fs)) {
+      if (!ctx->dirty_since) ctx->dirty_since = timer_get_ms();
+      if (!ctx->flusher && !ctx->stop_flusher) {
+        ctx->flusher = 1;
         spawn = 1;
       }
     }
   }
-  ylock_release(&g_lock);
-  /* the flusher is started at mount; this only covers a failed start */
-  if (spawn && flusher_start() < 0) {
-    /* No task slot: commit now instead of leaving data unscheduled. */
-    lock();
-    (void)commit_locked(&g_ncommit_press);
-    g_flusher = 0;
-    ylock_release(&g_lock);
+  ylock_release(&ctx->lock);
+  if (spawn && flusher_start(ctx) < 0) {
+    ctx_lock(ctx);
+    (void)commit_locked(ctx, &ctx->ncommit_press);
+    ctx->flusher = 0;
+    ylock_release(&ctx->lock);
   }
 }
 
-static void unlock(void) { ylock_release(&g_lock); }
+static void ctx_unlock(struct ext2_mount_ctx *ctx) {
+  ylock_release(&ctx->lock);
+}
 
-/* cp/ext2b: the VM-object glue (ext2_obj.c) runs under the same lock. */
-void ext2v_lock(void) { lock(); }
-void ext2v_unlock(int flush) { unlock_flush(flush); }
-struct ext2_fs *ext2v_fs(void) { return &g_fs; }
+/* ---- path helpers ------------------------------------------------------ */
 
-/* Resolve under the lock.  EXT2_EXTERNAL rewrites `abs`. */
-static int resolve(char *abs, int follow, struct ext2_res *r) {
-  int rc = ext2_resolve(&g_fs, EXT2V_MNT, abs, follow ? EXT2_RES_FOLLOW : 0, r);
-  if (rc == EXT2_EXTERNAL) v_copy(abs, r->path, VFS_PATH_MAX);
+/* Build canonical absolute path from mountpoint + rel. */
+static void ctx_make_abs(const struct ext2_mount_ctx *ctx, const char *rel,
+                         char *abs_out, int cap) {
+  if (ctx->mountpoint[0] == '/' && ctx->mountpoint[1] == '\0') {
+    v_copy(abs_out, (rel && rel[0]) ? rel : "/", cap);
+    return;
+  }
+  v_copy(abs_out, ctx->mountpoint, cap);
+  if (!rel || !rel[0] || (rel[0] == '/' && rel[1] == '\0')) return;
+  int pos = v_len(abs_out);
+  if (rel[0] != '/' && pos < cap - 1) abs_out[pos++] = '/';
+  for (int i = 0; rel[i] && pos < cap - 1; i++) abs_out[pos++] = rel[i];
+  abs_out[pos] = '\0';
+}
+
+/* Resolve `rel` under ctx->lock.  Returns 0, -errno, or VFS_REDIRECT with
+ * `redir` filled. */
+static int ctx_resolve(struct ext2_mount_ctx *ctx, const char *rel, int follow,
+                       struct ext2_res *r, char *redir, int redir_cap) {
+  char abs[VFS_PATH_MAX];
+  ctx_make_abs(ctx, rel, abs, sizeof abs);
+  const char *mnt_arg =
+      (ctx->mountpoint[0] == '/' && ctx->mountpoint[1] == '\0')
+          ? ""
+          : ctx->mountpoint;
+  int rc = ext2_resolve(&ctx->fs, mnt_arg, abs, follow ? EXT2_RES_FOLLOW : 0, r);
+  if (rc == EXT2_EXTERNAL) {
+    if (redir && redir_cap > 0) v_copy(redir, r->path, redir_cap);
+    return VFS_REDIRECT;
+  }
+  /* If a root ext2 mount followed a symlink into a submount (e.g. /EXT or /tmp),
+     redirect to that submount cleanly.  Drop ctx->lock before acquiring
+     vfs_mnt_lock so lock ordering (vfs_mnt_lock < ext2_lock) is preserved. */
+  if (ctx->mnt && ctx->mountpoint[1] == '\0' && !v_eq(r->path, abs)) {
+    char resolved[VFS_PATH_MAX];
+    v_copy(resolved, r->path, sizeof resolved);
+    ctx_unlock(ctx);
+    struct vfs_mount *target_mnt = vfs_resolve_mount(resolved, 0);
+    if (target_mnt && target_mnt != ctx->mnt) {
+      if (redir && redir_cap > 0) v_copy(redir, resolved, redir_cap);
+      ctx_lock(ctx);
+      return VFS_REDIRECT;
+    }
+    ctx_lock(ctx);
+    rc = ext2_resolve(&ctx->fs, mnt_arg, resolved,
+                      follow ? EXT2_RES_FOLLOW : 0, r);
+    if (rc == EXT2_EXTERNAL) {
+      if (redir && redir_cap > 0) v_copy(redir, r->path, redir_cap);
+      return VFS_REDIRECT;
+    }
+  }
   return rc;
 }
 
-static void stat_fill(struct k_stat *st, const struct ext2_stat *es) {
-  st->st_dev = K_DEV_EXT2;
+static void stat_fill(const struct ext2_mount_ctx *ctx, struct k_stat *st,
+                      const struct ext2_stat *es) {
+  st->st_dev = ctx->dev_id;
   st->st_ino = es->ino;
   st->st_mode = es->mode;
   st->st_nlink = es->nlink ? es->nlink : 1;
@@ -425,183 +461,12 @@ static void stat_fill(struct k_stat *st, const struct ext2_stat *es) {
   st->st_size = (long)es->size;
   st->st_blksize = es->blksize;
   st->st_blocks = (long)es->blocks;
-  /* ext2 times are signed 32-bit seconds (cp/ext2b: utimensat can store a
-     pre-1970 time, which must not read back as 2106). */
   st->st_atime = (long)(int32_t)es->atime;
   st->st_mtime = (long)(int32_t)es->mtime;
   st->st_ctime = (long)(int32_t)es->ctime;
 }
 
-/* ---- mount -------------------------------------------------------------- */
-
-void ext2v_init(void) {
-  if (g_mounted || !blk_data_present()) return;
-  ylock_init(&g_lock);
-  lock_register(&g_lock, "ext2_lock", LOCK_RANK_FAT, LOCK_CLASS_PROCESS);
-  struct ext2_dev dev;
-  dev.ctx = 0;
-  dev.read = dd_read;
-  dev.write = dd_write;
-  dev.rwv = dd_rwv;
-  dev.nsectors = blk_data_sectors();
-  g_fs.now = dd_now;
-  g_fs.alloc_buf = dd_alloc;
-  g_fs.cache_cap = 4096; /* 16 MiB of frames, allocated on demand (cp/ext2w) */
-  lock();
-  int rc = ext2_mount(&g_fs, &dev, 0);
-  char desc[160];
-  desc[0] = '\0';
-  if (rc == 0) ext2_describe(&g_fs, desc, sizeof desc);
-  unlock();
-  struct kline kl;
-  kl_init(&kl);
-  if (rc != 0) {
-    kl_s(&kl, "[EXT2] data disk present but NOT mounted: rc=");
-    kl_i(&kl, rc);
-    kl_s(&kl, rc == -ENOTSUP ? " (unsupported INCOMPAT feature)"
-                             : " (not an acceptable ext2 superblock)");
-    kl_c(&kl, '\n');
-    kl_emit(&kl);
-    return;
-  }
-  g_mounted = 1;
-  /* cp/ext2w: the one flusher, from boot (see flusher_task) */
-  g_flusher = 1;
-  if (flusher_start() < 0) g_flusher = 0;
-  kl_s(&kl, "[EXT2] mounted " EXT2V_MNT " ");
-  kl_s(&kl, desc);
-  kl_c(&kl, '\n');
-  kl_emit(&kl);
-  /* Make the mount point visible in FAT listings of "/" (as NFS mounts are).
-     Outside the ext2 lock: fat_lock and ext2_lock share a rank. */
-  (void)fat16_mkdir(EXT2V_MNT);
-}
-
-int ext2v_mounted(void) { return g_mounted; }
-int ext2v_readonly(void) { return g_mounted ? g_fs.ro : 1; }
-
-int ext2v_owns(const char *abs) {
-  if (!g_mounted || !abs) return 0;
-  const char *m = EXT2V_MNT;
-  int i = 0;
-  while (m[i]) {
-    if (abs[i] != m[i]) return 0;
-    i++;
-  }
-  return abs[i] == '\0' || abs[i] == '/';
-}
-
-/* ---- open files --------------------------------------------------------- */
-
-int ext2v_open(char *abs, int flags, int mode, struct file *f) {
-  int acc = flags & O_ACCMODE_;
-  int wants_write = (acc == O_WRONLY_ || acc == O_RDWR_);
-  struct ext2_res r;
-  lock();
-  int mutated = ext2_obj_reap_locked(); /* cp/ext2b */
-  int rc = resolve(abs, !(flags & O_NOFOLLOW_), &r);
-  if (rc == EXT2_EXTERNAL) {
-    if (mutated) (void)ext2_flush(&g_fs);
-    unlock();
-    return EXT2_EXTERNAL;
-  }
-  uint32_t ino = 0;
-  uint16_t imode = 0;
-  if (rc == -ENOENT && r.parent && (flags & O_CREAT_)) {
-    if (g_fs.ro) {
-      unlock();
-      return -EROFS;
-    }
-    rc = ext2_create(&g_fs, r.parent, r.name, r.name_len,
-                     (uint16_t)(mode & ~EXT2V_UMASK & 07777), &ino);
-    mutated = 1;
-    imode = EXT2_S_IFREG;
-    if (rc == 0) {
-      /* the resolved physical path of the new name */
-      int pl = v_len(r.path);
-      if (pl > 0) v_copy(abs, r.path, VFS_PATH_MAX);
-    }
-  } else if (rc == 0) {
-    if ((flags & O_CREAT_) && (flags & O_EXCL_)) rc = -EEXIST;
-    ino = r.ino;
-    imode = r.mode;
-    v_copy(abs, r.path, VFS_PATH_MAX);
-  }
-  if (rc == 0) {
-    uint16_t fmt = imode & EXT2_S_IFMT;
-    if (fmt == EXT2_S_IFLNK) {
-      rc = -ELOOP; /* O_NOFOLLOW on a symlink */
-    } else if (fmt == EXT2_S_IFDIR) {
-      if (wants_write) rc = -EISDIR;
-    } else if (flags & O_DIRECTORY_) {
-      rc = -ENOTDIR;
-    } else if (fmt != EXT2_S_IFREG) {
-      rc = -ENXIO; /* device nodes / fifos on ext2: not modelled */
-    } else if (wants_write && g_fs.ro) {
-      rc = -EROFS;
-    }
-  }
-  if (rc == 0) rc = ext2_iget(&g_fs, ino);
-  if (rc == 0 && (imode & EXT2_S_IFMT) == EXT2_S_IFREG && wants_write &&
-      (flags & O_TRUNC_)) {
-    uint64_t osz = 0;
-    (void)ext2_file_size(&g_fs, ino, &osz);
-    rc = ext2_truncate(&g_fs, ino, 0);
-    mutated = 1;
-    if (rc == 0) ext2_obj_note_truncate_locked(ino, osz, 0); /* cp/ext2b */
-    if (rc) (void)ext2_iput(&g_fs, ino);
-  }
-  unlock_flush(mutated);
-  if (rc) return rc;
-  f->type = ((imode & EXT2_S_IFMT) == EXT2_S_IFDIR) ? FILE_TYPE_EXT2DIR
-                                                    : FILE_TYPE_EXT2;
-  f->ext2.ino = ino;
-  f->ext2.cursor = 0;
-  f->open_flags = (uint32_t)flags;
-  return 0; /* NOT 1: that value is EXT2_EXTERNAL */
-}
-
-void ext2v_close(struct file *f) {
-  if (!g_mounted) return;
-  lock();
-  /* cp/ext2b: a close writes back this file's shared-writable mappings and
-     reaps cache entries no mapping uses any more. */
-  (void)ext2_obj_writeback_locked(f->ext2.ino);
-  (void)ext2_iput(&g_fs, f->ext2.ino);
-  (void)ext2_obj_reap_locked();
-  /* cp/ext2w: the last close of a WRITABLE description writes the cached
-     file data (and every block allocated since the last commit) to the disk
-     -- the class of writes that can never leave the on-disk image worse than
-     the last commit did.  The metadata that points at it (inode, bitmaps,
-     directory entry) follows with the next commit (timer, sync, fsync).  A
-     full commit here would keep the disk mid-commit most of the time under a
-     program that churns small files (measured: the pull-the-plug gate's
-     writer, 600 commits in 2 s, e2fsck found its half-written commit), and
-     docs/cp-ext2w.md section 2 promises e2fsck-clean after a crash at any
-     point between commits.  A read-only close writes nothing. */
-  int acc = f->open_flags & O_ACCMODE_;
-  if (acc == O_WRONLY_ || acc == O_RDWR_) {
-    if (ext2_writeback_early(&g_fs) > 0) g_ncommit_close++;
-  }
-  unlock_flush(1);
-}
-
-/* read/write must never return -2 (the VFS's "would block" marker, which is
-   also -ENOENT) or -1 (mapped to EBADF): fold both into -EIO. */
-static int io_ret(int64_t v) {
-  if (v == -1 || v == -2) return -EIO;
-  if (v > 0x7FFFFFFF) return 0x7FFFFFFF;
-  return (int)v;
-}
-
-/* cp/ext2w (C8 stops 6/9): user memory is never touched while ext2_lock (or,
- * below it, the NVMe token) is held.  A page fault on the caller's buffer
- * under those locks -- a page another thread of the process unmapped or
- * remapped after a prefault, or one backed by a file -- runs a page fill that
- * needs the same lock or the NVMe token: a silent wedge.  So read() and
- * write() move the bytes through a kernel bounce in chunks, the lock held only
- * for the kernel-side copy and the user copy done after it is released. */
-#define EXT2V_BOUNCE_MAX (64u * 1024u)
+/* ---- bounce buffer for user copies outside ctx->lock ------------------- */
 
 struct kbounce {
   uint8_t *p;
@@ -642,8 +507,165 @@ static void kb_put(struct kbounce *kb) {
   kb->phys = 0;
 }
 
-/* `pos` NULL: the description's cursor (read under the lock per chunk). */
-static int ext2v_read_at(struct file *f, void *buf, int size, int64_t *pos) {
+static int io_ret(int64_t v) {
+  if (v == -1 || v == -2) return -EIO;
+  if (v > 0x7FFFFFFF) return 0x7FFFFFFF;
+  return (int)v;
+}
+
+/* ---- vfs_fs_ops implementation ----------------------------------------- */
+
+static void free_ext2_buffers(struct ext2_fs *fs) {
+  for (uint32_t i = 0; i < fs->ncache; i++) {
+    if (fs->cache[i].data) {
+      frame_free(virt_to_phys(fs->cache[i].data));
+      fs->cache[i].data = 0;
+    }
+    if (fs->cache[i].pre) {
+      frame_free(virt_to_phys(fs->cache[i].pre));
+      fs->cache[i].pre = 0;
+    }
+  }
+  for (uint32_t i = 0; i < fs->npre_free; i++) {
+    if (fs->prepool[i]) {
+      frame_free(virt_to_phys(fs->prepool[i]));
+      fs->prepool[i] = 0;
+    }
+  }
+  for (uint32_t i = 0; i < fs->nscratch; i++) {
+    if (fs->scratch[i]) {
+      frame_free(virt_to_phys(fs->scratch[i]));
+      fs->scratch[i] = 0;
+    }
+  }
+}
+
+static int ext2_vfs_unmount(struct vfs_mount *mnt) {
+  if (!mnt || !mnt->fs_data) return -EINVAL;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  if (!ctx->mounted) return -EINVAL;
+
+  __atomic_store_n(&ctx->stop_flusher, 1, __ATOMIC_RELEASE);
+  if (ctx->flusher_pid > 0) {
+    if (!__atomic_load_n(&ctx->fl_started, __ATOMIC_ACQUIRE)) {
+      (void)process_kill(ctx->flusher_pid);
+      __atomic_store_n(&ctx->flusher, 0, __ATOMIC_RELEASE);
+    } else {
+      while (!__atomic_load_n(&ctx->fl_exited, __ATOMIC_ACQUIRE)) {
+        safe_wfi();
+      }
+    }
+  }
+
+  ctx_lock(ctx);
+  if (!ctx->fs.ro) (void)ext2_flush(&ctx->fs);
+  ctx->mounted = 0;
+  ctx_unlock(ctx);
+
+  if (g_ext2_ext_mnt == mnt) g_ext2_ext_mnt = 0;
+  mnt->fs_data = 0;
+  if (mnt->active) (void)vfs_mount_unregister(mnt);
+
+  free_ext2_buffers(&ctx->fs);
+  uint64_t pa = ctx->ctx_phys;
+  uint32_t pages = ctx->ctx_pages;
+  for (uint32_t i = 0; pa && i < pages; i++) {
+    frame_free(pa + (uint64_t)i * FRAME_SIZE);
+  }
+  return 0;
+}
+
+static int ext2_vfs_open(struct vfs_mount *mnt, const char *rel, int flags,
+                         int mode, struct file *f, char *redir, int redir_cap) {
+  if (!mnt || !mnt->fs_data) return -ENODEV;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  int acc = flags & O_ACCMODE_;
+  int wants_write = (acc == O_WRONLY_ || acc == O_RDWR_);
+  struct ext2_res r;
+
+  ctx_lock(ctx);
+  int mutated = ctx->is_ext_obj ? ext2_obj_reap_locked() : 0;
+  int rc = ctx_resolve(ctx, rel, !(flags & O_NOFOLLOW_), &r, redir, redir_cap);
+  if (rc == VFS_REDIRECT) {
+    if (mutated) (void)ext2_flush(&ctx->fs);
+    ctx_unlock(ctx);
+    return VFS_REDIRECT;
+  }
+
+  uint32_t ino = 0;
+  uint16_t imode = 0;
+  if (rc == -ENOENT && r.parent && (flags & O_CREAT_)) {
+    if (ctx->fs.ro) {
+      ctx_unlock(ctx);
+      return -EROFS;
+    }
+    rc = ext2_create(&ctx->fs, r.parent, r.name, r.name_len,
+                     (uint16_t)(mode & ~EXT2V_UMASK & 07777), &ino);
+    mutated = 1;
+    imode = EXT2_S_IFREG;
+    if (rc == 0 && r.path[0]) v_copy(f->path, r.path, VFS_PATH_MAX);
+  } else if (rc == 0) {
+    if ((flags & O_CREAT_) && (flags & O_EXCL_)) rc = -EEXIST;
+    ino = r.ino;
+    imode = r.mode;
+    v_copy(f->path, r.path, VFS_PATH_MAX);
+  }
+
+  if (rc == 0) {
+    uint16_t fmt = imode & EXT2_S_IFMT;
+    if (fmt == EXT2_S_IFLNK) {
+      rc = -ELOOP;
+    } else if (fmt == EXT2_S_IFDIR) {
+      if (wants_write) rc = -EISDIR;
+    } else if (flags & O_DIRECTORY_) {
+      rc = -ENOTDIR;
+    } else if (fmt != EXT2_S_IFREG) {
+      rc = -ENXIO;
+    } else if (wants_write && ctx->fs.ro) {
+      rc = -EROFS;
+    }
+  }
+
+  if (rc == 0) rc = ext2_iget(&ctx->fs, ino);
+  if (rc == 0 && (imode & EXT2_S_IFMT) == EXT2_S_IFREG && wants_write &&
+      (flags & O_TRUNC_)) {
+    uint64_t osz = 0;
+    (void)ext2_file_size(&ctx->fs, ino, &osz);
+    rc = ext2_truncate(&ctx->fs, ino, 0);
+    mutated = 1;
+    if (rc == 0 && ctx->is_ext_obj) ext2_obj_note_truncate_locked(ino, osz, 0);
+    if (rc) (void)ext2_iput(&ctx->fs, ino);
+  }
+  ctx_unlock_flush(ctx, mutated);
+  if (rc) return rc;
+
+  f->type = ((imode & EXT2_S_IFMT) == EXT2_S_IFDIR) ? FILE_TYPE_EXT2DIR
+                                                    : FILE_TYPE_EXT2;
+  f->ext2.ino = ino;
+  f->ext2.cursor = 0;
+  f->open_flags = (uint32_t)flags;
+  f->vfs_mnt = mnt;
+  return 0;
+}
+
+static int ext2_vfs_close(struct vfs_mount *mnt, struct file *f) {
+  if (!mnt || !mnt->fs_data) return 0;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  if (!ctx->mounted) return 0;
+  ctx_lock(ctx);
+  if (ctx->is_ext_obj) (void)ext2_obj_writeback_locked(f->ext2.ino);
+  (void)ext2_iput(&ctx->fs, f->ext2.ino);
+  if (ctx->is_ext_obj) (void)ext2_obj_reap_locked();
+  int acc = f->open_flags & O_ACCMODE_;
+  if (acc == O_WRONLY_ || acc == O_RDWR_) {
+    if (ext2_writeback_early(&ctx->fs) > 0) ctx->ncommit_close++;
+  }
+  ctx_unlock_flush(ctx, 1);
+  return 0;
+}
+
+static int ext2_vfs_read_at(struct ext2_mount_ctx *ctx, struct file *f,
+                            void *buf, int size, int64_t *pos) {
   if ((f->open_flags & O_ACCMODE_) == O_WRONLY_) return -EBADF;
   if (f->type == FILE_TYPE_EXT2DIR) return -EISDIR;
   if (size <= 0) return 0;
@@ -653,18 +675,17 @@ static int ext2v_read_at(struct file *f, void *buf, int size, int64_t *pos) {
   int64_t done = 0, r = 0;
   while (done < size) {
     uint32_t n = (uint32_t)(size - done) < kb.cap ? (uint32_t)(size - done) : kb.cap;
-    lock();
-    /* cp/ext2b: read() sees stores made through a MAP_SHARED mapping. */
-    int wb = ext2_obj_writeback_locked(f->ext2.ino);
+    ctx_lock(ctx);
+    int wb = ctx->is_ext_obj ? ext2_obj_writeback_locked(f->ext2.ino) : 0;
     uint64_t at = pos ? (uint64_t)*pos : f->ext2.cursor;
-    r = ext2_read(&g_fs, f->ext2.ino, at, kb.p, (uint64_t)n);
+    r = ext2_read(&ctx->fs, f->ext2.ino, at, kb.p, (uint64_t)n);
     if (r > 0) {
       if (pos) *pos += r;
       else f->ext2.cursor += (uint64_t)r;
     }
-    unlock_flush(wb > 0);
+    ctx_unlock_flush(ctx, wb > 0);
     if (r <= 0) break;
-    memcpy(dst + done, kb.p, (size_t)r); /* no lock held: a fault is fine */
+    memcpy(dst + done, kb.p, (size_t)r);
     done += r;
     if ((uint64_t)r < n) break;
   }
@@ -673,16 +694,22 @@ static int ext2v_read_at(struct file *f, void *buf, int size, int64_t *pos) {
   return io_ret(r);
 }
 
-int ext2v_read(struct file *f, void *buf, int size) {
-  return ext2v_read_at(f, buf, size, 0);
+static int ext2_vfs_read(struct vfs_mount *mnt, struct file *f, void *buf,
+                         int size) {
+  if (!mnt || !mnt->fs_data) return -EBADF;
+  return ext2_vfs_read_at((struct ext2_mount_ctx *)mnt->fs_data, f, buf, size, 0);
 }
 
-int ext2v_pread(struct file *f, void *buf, int size, int64_t off) {
+static int ext2_vfs_pread(struct vfs_mount *mnt, struct file *f, void *buf,
+                          int size, int64_t off) {
+  if (!mnt || !mnt->fs_data) return -EBADF;
   if (off < 0) return -EINVAL;
-  return ext2v_read_at(f, buf, size, &off);
+  return ext2_vfs_read_at((struct ext2_mount_ctx *)mnt->fs_data, f, buf, size,
+                          &off);
 }
 
-static int ext2v_write_at(struct file *f, const void *buf, int size, int64_t *pos) {
+static int ext2_vfs_write_at(struct ext2_mount_ctx *ctx, struct file *f,
+                             const void *buf, int size, int64_t *pos) {
   int acc = f->open_flags & O_ACCMODE_;
   if (acc != O_WRONLY_ && acc != O_RDWR_) return -EBADF;
   if (f->type == FILE_TYPE_EXT2DIR) return -EISDIR;
@@ -694,30 +721,31 @@ static int ext2v_write_at(struct file *f, const void *buf, int size, int64_t *po
   while (done < size) {
     uint32_t n = (uint32_t)(size - done) < kb.cap ? (uint32_t)(size - done) : kb.cap;
     uint64_t t0 = e2w_tsc();
-    memcpy(kb.p, src + done, n); /* before the lock: a fault is fine */
+    memcpy(kb.p, src + done, n);
     uint64_t t1 = e2w_tsc();
-    lock();
+    ctx_lock(ctx);
     uint64_t t2 = e2w_tsc();
     uint64_t off = pos ? (uint64_t)*pos : f->ext2.cursor;
     uint64_t sz = 0;
-    (void)ext2_file_size(&g_fs, f->ext2.ino, &sz);
-    if (f->open_flags & O_APPEND_) off = sz; /* Linux: pwrite appends too */
-    w = ext2_write(&g_fs, f->ext2.ino, off, kb.p, (uint64_t)n);
+    (void)ext2_file_size(&ctx->fs, f->ext2.ino, &sz);
+    if (f->open_flags & O_APPEND_) off = sz;
+    w = ext2_write(&ctx->fs, f->ext2.ino, off, kb.p, (uint64_t)n);
     uint64_t t3 = e2w_tsc();
     if (w > 0) {
       if (pos) *pos = (int64_t)(off + (uint64_t)w);
       else f->ext2.cursor = off + (uint64_t)w;
-      ext2_obj_note_write_locked(f->ext2.ino, off, (uint64_t)w, sz); /* cp/ext2b */
+      if (ctx->is_ext_obj)
+        ext2_obj_note_write_locked(f->ext2.ino, off, (uint64_t)w, sz);
     }
     uint64_t t4 = e2w_tsc();
-    unlock_flush(1);
+    ctx_unlock_flush(ctx, 1);
     uint64_t t5 = e2w_tsc();
-    g_pw_n++;
-    g_pw_pf += t1 - t0;
-    g_pw_lock += t2 - t1;
-    g_pw_core += t3 - t2;
-    g_pw_note += t4 - t3;
-    g_pw_unl += t5 - t4;
+    ctx->pw_n++;
+    ctx->pw_pf += t1 - t0;
+    ctx->pw_lock += t2 - t1;
+    ctx->pw_core += t3 - t2;
+    ctx->pw_note += t4 - t3;
+    ctx->pw_unl += t5 - t4;
     if (w <= 0) break;
     done += w;
     if ((uint64_t)w < n) break;
@@ -727,79 +755,321 @@ static int ext2v_write_at(struct file *f, const void *buf, int size, int64_t *po
   return io_ret(w);
 }
 
-int ext2v_write(struct file *f, const void *buf, int size) {
-  return ext2v_write_at(f, buf, size, 0);
+static int ext2_vfs_write(struct vfs_mount *mnt, struct file *f,
+                          const void *buf, int size) {
+  if (!mnt || !mnt->fs_data) return -EBADF;
+  return ext2_vfs_write_at((struct ext2_mount_ctx *)mnt->fs_data, f, buf, size,
+                           0);
 }
 
-int ext2v_pwrite(struct file *f, const void *buf, int size, int64_t off) {
+static int ext2_vfs_pwrite(struct vfs_mount *mnt, struct file *f,
+                           const void *buf, int size, int64_t off) {
+  if (!mnt || !mnt->fs_data) return -EBADF;
   if (off < 0) return -EINVAL;
-  return ext2v_write_at(f, buf, size, &off);
+  return ext2_vfs_write_at((struct ext2_mount_ctx *)mnt->fs_data, f, buf, size,
+                           &off);
 }
 
-int64_t ext2v_size(struct file *f) {
-  if (f->type == FILE_TYPE_EXT2DIR) return 0;
-  uint64_t sz = 0;
-  lock();
-  int rc = ext2_file_size(&g_fs, f->ext2.ino, &sz);
-  unlock();
-  return rc ? rc : (int64_t)sz;
+static int ext2_vfs_fstat(struct vfs_mount *mnt, struct file *f,
+                          struct k_stat *st) {
+  if (!mnt || !mnt->fs_data || !st) return -EBADF;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  struct ext2_stat es;
+  ctx_lock(ctx);
+  int rc = ext2_stat(&ctx->fs, f->ext2.ino, &es);
+  ctx_unlock(ctx);
+  if (rc) return rc;
+  stat_fill(ctx, st, &es);
+  return 0;
 }
 
-int ext2v_ftruncate(struct file *f, int64_t len) {
+static int ext2_vfs_stat(struct vfs_mount *mnt, const char *rel, int follow,
+                         struct k_stat *st, char *redir, int redir_cap) {
+  if (!mnt || !mnt->fs_data || !st) return -ENODEV;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  struct ext2_res r;
+  ctx_lock(ctx);
+  int rc = ctx_resolve(ctx, rel, follow, &r, redir, redir_cap);
+  struct ext2_stat es;
+  if (rc == 0) rc = ext2_stat(&ctx->fs, r.ino, &es);
+  ctx_unlock(ctx);
+  if (rc) return rc;
+  stat_fill(ctx, st, &es);
+  return 0;
+}
+
+static void sa_to_attr(const struct vfs_setattr *sa, struct ext2_attr *a) {
+  a->valid = 0;
+  a->mode = sa->mode;
+  a->uid = sa->uid;
+  a->gid = sa->gid;
+  a->atime = sa->atime_sec;
+  a->mtime = sa->mtime_sec;
+  if (sa->valid & VFS_SA_MODE) a->valid |= EXT2_ATTR_MODE;
+  if (sa->valid & VFS_SA_UID) a->valid |= EXT2_ATTR_UID;
+  if (sa->valid & VFS_SA_GID) a->valid |= EXT2_ATTR_GID;
+  if (sa->valid & VFS_SA_ATIME) a->valid |= EXT2_ATTR_ATIME;
+  if (sa->valid & VFS_SA_MTIME) a->valid |= EXT2_ATTR_MTIME;
+  if (sa->valid & VFS_SA_ATIME_NOW) a->valid |= EXT2_ATTR_ATIME_NOW;
+  if (sa->valid & VFS_SA_MTIME_NOW) a->valid |= EXT2_ATTR_MTIME_NOW;
+}
+
+static int ext2_vfs_setattr(struct vfs_mount *mnt, const char *rel, int follow,
+                            const struct vfs_setattr *sa, char *redir,
+                            int redir_cap) {
+  if (!mnt || !mnt->fs_data || !sa) return -EINVAL;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  struct ext2_attr a;
+  sa_to_attr(sa, &a);
+  struct ext2_res r;
+  ctx_lock(ctx);
+  int rc = ctx_resolve(ctx, rel, follow, &r, redir, redir_cap);
+  int mutated = 0;
+  if (rc == 0) {
+    rc = ext2_setattr(&ctx->fs, r.ino, &a);
+    mutated = (a.valid != 0);
+  }
+  ctx_unlock_flush(ctx, mutated);
+  return rc;
+}
+
+static int ext2_vfs_fsetattr(struct vfs_mount *mnt, struct file *f,
+                             const struct vfs_setattr *sa) {
+  if (!mnt || !mnt->fs_data || !sa) return -EINVAL;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  struct ext2_attr a;
+  sa_to_attr(sa, &a);
+  ctx_lock(ctx);
+  int rc = ext2_setattr(&ctx->fs, f->ext2.ino, &a);
+  ctx_unlock_flush(ctx, a.valid != 0);
+  return rc;
+}
+
+static int ext2_vfs_access(struct vfs_mount *mnt, const char *rel, int mode,
+                           int follow, char *redir, int redir_cap) {
+  if (!mnt || !mnt->fs_data) return -ENODEV;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  struct ext2_res r;
+  ctx_lock(ctx);
+  int rc = ctx_resolve(ctx, rel, follow, &r, redir, redir_cap);
+  ctx_unlock(ctx);
+  if (rc) return rc;
+  if ((mode & 2) && ctx->fs.ro) return -EROFS;
+  if ((mode & 1) && (r.mode & EXT2_S_IFMT) != EXT2_S_IFDIR &&
+      !(r.mode & 0111))
+    return -EACCES;
+  return 0;
+}
+
+static int ext2_vfs_mkdir(struct vfs_mount *mnt, const char *rel, int mode,
+                          char *redir, int redir_cap) {
+  if (!mnt || !mnt->fs_data) return -ENODEV;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  struct ext2_res r;
+  ctx_lock(ctx);
+  int rc = ctx_resolve(ctx, rel, 0, &r, redir, redir_cap);
+  int mutated = 0;
+  if (rc == 0) {
+    rc = -EEXIST;
+  } else if (rc == -ENOENT && r.parent) {
+    uint32_t ino;
+    rc = ext2_mkdir(&ctx->fs, r.parent, r.name, r.name_len,
+                    (uint16_t)(mode & ~EXT2V_UMASK & 07777), &ino);
+    mutated = 1;
+  }
+  ctx_unlock_flush(ctx, mutated);
+  return rc;
+}
+
+static int ext2_vfs_rmdir(struct vfs_mount *mnt, const char *rel,
+                          char *redir, int redir_cap) {
+  if (!mnt || !mnt->fs_data) return -ENODEV;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  struct ext2_res r;
+  ctx_lock(ctx);
+  int rc = ctx_resolve(ctx, rel, 0, &r, redir, redir_cap);
+  int mutated = 0;
+  if (rc == 0) {
+    if (r.name_len == 0)
+      rc = -EBUSY;
+    else {
+      rc = ext2_rmdir(&ctx->fs, r.parent, r.name, r.name_len);
+      mutated = 1;
+    }
+  }
+  ctx_unlock_flush(ctx, mutated);
+  return rc;
+}
+
+static int ext2_vfs_unlink(struct vfs_mount *mnt, const char *rel,
+                           char *redir, int redir_cap) {
+  if (!mnt || !mnt->fs_data) return -ENODEV;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  struct ext2_res r;
+  ctx_lock(ctx);
+  int rc = ctx_resolve(ctx, rel, 0, &r, redir, redir_cap);
+  int mutated = 0;
+  if (rc == 0) {
+    if (r.name_len == 0)
+      rc = -EISDIR;
+    else {
+      rc = ext2_unlink(&ctx->fs, r.parent, r.name, r.name_len);
+      if (ctx->is_ext_obj) (void)ext2_obj_reap_locked();
+      mutated = 1;
+    }
+  }
+  ctx_unlock_flush(ctx, mutated);
+  return rc;
+}
+
+static int ext2_vfs_rename(struct vfs_mount *mnt, const char *old_rel,
+                           const char *new_rel, int flags) {
+  if (!mnt || !mnt->fs_data) return -ENODEV;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  struct ext2_res a, b;
+  ctx_lock(ctx);
+  int rc = ctx_resolve(ctx, old_rel, 0, &a, 0, 0);
+  if (rc == 0) {
+    int rb = ctx_resolve(ctx, new_rel, 0, &b, 0, 0);
+    if (rb == VFS_REDIRECT)
+      rc = -EXDEV;
+    else if (rb != 0 && !(rb == -ENOENT && b.parent))
+      rc = rb;
+    else if (rb == 0 && (flags & 1))
+      rc = -EEXIST;
+    else if (a.name_len == 0 || b.name_len == 0)
+      rc = -EBUSY;
+  } else if (rc == VFS_REDIRECT) {
+    rc = -EXDEV;
+  }
+  int mutated = 0;
+  if (rc == 0) {
+    rc = ext2_rename(&ctx->fs, a.parent, a.name, a.name_len, b.parent, b.name,
+                     b.name_len);
+    mutated = 1;
+  }
+  ctx_unlock_flush(ctx, mutated);
+  return rc;
+}
+
+static int ext2_vfs_link(struct vfs_mount *mnt, const char *old_rel,
+                         const char *new_rel) {
+  if (!mnt || !mnt->fs_data) return -ENODEV;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  struct ext2_res a, b;
+  ctx_lock(ctx);
+  int rc = ctx_resolve(ctx, old_rel, 0, &a, 0, 0);
+  if (rc == VFS_REDIRECT) rc = -EXDEV;
+  if (rc == 0) {
+    int rb = ctx_resolve(ctx, new_rel, 0, &b, 0, 0);
+    if (rb == VFS_REDIRECT)
+      rc = -EXDEV;
+    else if (rb == 0)
+      rc = -EEXIST;
+    else if (!(rb == -ENOENT && b.parent))
+      rc = rb;
+  }
+  int mutated = 0;
+  if (rc == 0) {
+    rc = ext2_link(&ctx->fs, a.ino, b.parent, b.name, b.name_len);
+    mutated = 1;
+  }
+  ctx_unlock_flush(ctx, mutated);
+  return rc;
+}
+
+static int ext2_vfs_symlink(struct vfs_mount *mnt, const char *target,
+                            const char *link_rel, char *redir, int redir_cap) {
+  if (!mnt || !mnt->fs_data) return -ENODEV;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  int tl = v_len(target);
+  struct ext2_res r;
+  ctx_lock(ctx);
+  int rc = ctx_resolve(ctx, link_rel, 0, &r, redir, redir_cap);
+  int mutated = 0;
+  if (rc == 0) {
+    rc = -EEXIST;
+  } else if (rc == -ENOENT && r.parent) {
+    uint32_t ino;
+    rc = ext2_symlink(&ctx->fs, r.parent, r.name, r.name_len, target, tl, &ino);
+    mutated = 1;
+  }
+  ctx_unlock_flush(ctx, mutated);
+  return rc;
+}
+
+static int ext2_vfs_readlink(struct vfs_mount *mnt, const char *rel, char *buf,
+                             int cap, int *len_out, char *redir,
+                             int redir_cap) {
+  if (!mnt || !mnt->fs_data || !len_out) return -EINVAL;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  *len_out = 0;
+  struct ext2_res r;
+  ctx_lock(ctx);
+  int rc = ctx_resolve(ctx, rel, 0, &r, redir, redir_cap);
+  if (rc == 0) {
+    int n = ext2_readlink(&ctx->fs, r.ino, buf, cap);
+    if (n < 0) rc = n;
+    else *len_out = n;
+  }
+  ctx_unlock(ctx);
+  return rc;
+}
+
+static int ext2_vfs_truncate(struct vfs_mount *mnt, const char *rel,
+                             int64_t len, char *redir, int redir_cap) {
+  if (!mnt || !mnt->fs_data) return -ENODEV;
+  if (len < 0) return -EINVAL;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  struct ext2_res r;
+  ctx_lock(ctx);
+  int rc = ctx_resolve(ctx, rel, 1, &r, redir, redir_cap);
+  int mutated = 0;
+  if (rc == 0) {
+    uint64_t osz = 0;
+    (void)ext2_file_size(&ctx->fs, r.ino, &osz);
+    rc = ext2_truncate(&ctx->fs, r.ino, (uint64_t)len);
+    if (rc == 0 && ctx->is_ext_obj)
+      ext2_obj_note_truncate_locked(r.ino, osz, (uint64_t)len);
+    mutated = 1;
+  }
+  ctx_unlock_flush(ctx, mutated);
+  return rc;
+}
+
+static int ext2_vfs_ftruncate(struct vfs_mount *mnt, struct file *f,
+                              int64_t len) {
+  if (!mnt || !mnt->fs_data) return -EBADF;
   if (f->type == FILE_TYPE_EXT2DIR) return -EISDIR;
   int acc = f->open_flags & O_ACCMODE_;
-  if (acc != O_WRONLY_ && acc != O_RDWR_) return -EINVAL; /* Linux: EINVAL/EBADF */
+  if (acc != O_WRONLY_ && acc != O_RDWR_) return -EINVAL;
   if (len < 0) return -EINVAL;
-  lock();
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  ctx_lock(ctx);
   uint64_t osz = 0;
-  (void)ext2_file_size(&g_fs, f->ext2.ino, &osz);
-  int rc = ext2_truncate(&g_fs, f->ext2.ino, (uint64_t)len);
-  if (rc == 0) ext2_obj_note_truncate_locked(f->ext2.ino, osz, (uint64_t)len);
-  unlock_flush(1);
+  (void)ext2_file_size(&ctx->fs, f->ext2.ino, &osz);
+  int rc = ext2_truncate(&ctx->fs, f->ext2.ino, (uint64_t)len);
+  if (rc == 0 && ctx->is_ext_obj)
+    ext2_obj_note_truncate_locked(f->ext2.ino, osz, (uint64_t)len);
+  ctx_unlock_flush(ctx, 1);
   return rc;
 }
 
-/* fsync/fdatasync: the whole cache is committed (a superset of the file),
-   but the superblock's free counts wait for the next full commit. */
-int ext2v_fsync(struct file *f) {
+static int ext2_vfs_fsync(struct vfs_mount *mnt, struct file *f) {
   (void)f;
-  if (!g_mounted) return 0;
-  lock();
-  (void)ext2_obj_writeback_locked(0);
-  (void)ext2_obj_reap_locked();
-  int rc = ext2_dirty(&g_fs) ? ext2_flush_file(&g_fs) : 0;
-  g_ncommit_sync++;
-  if (!ext2_dirty(&g_fs)) g_dirty_since = 0;
-  unlock_flush(1); /* a still-dirty superblock: the flusher writes it */
+  if (!mnt || !mnt->fs_data) return 0;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  if (!ctx->mounted) return 0;
+  ctx_lock(ctx);
+  if (ctx->is_ext_obj) {
+    (void)ext2_obj_writeback_locked(0);
+    (void)ext2_obj_reap_locked();
+  }
+  int rc = ext2_dirty(&ctx->fs) ? ext2_flush_file(&ctx->fs) : 0;
+  ctx->ncommit_sync++;
+  if (!ext2_dirty(&ctx->fs)) ctx->dirty_since = 0;
+  ctx_unlock_flush(ctx, 1);
   return rc;
-}
-
-int ext2v_sync(void) {
-  if (!g_mounted) return 0;
-  lock();
-  uint64_t t0 = e2w_tsc();
-  (void)ext2_obj_writeback_locked(0); /* cp/ext2b: mapped stores too */
-  (void)ext2_obj_reap_locked();
-  uint64_t t1 = e2w_tsc(), c0 = g_fs.st_cmds;
-  int rc = commit_locked(&g_ncommit_sync);
-  g_sy_n++;
-  g_sy_obj += t1 - t0;
-  g_sy_commit += e2w_tsc() - t1;
-  g_sy_cmds += g_fs.st_cmds - c0;
-  if (!ext2_dirty(&g_fs)) g_dirty_since = 0;
-  unlock();
-  e2w_row("sync");
-  return rc;
-}
-
-int ext2v_fstat(struct file *f, struct k_stat *st) {
-  struct ext2_stat es;
-  lock();
-  int rc = ext2_stat(&g_fs, f->ext2.ino, &es);
-  unlock();
-  if (rc) return rc;
-  stat_fill(st, &es);
-  return 0;
 }
 
 static uint8_t ft_to_dt(uint8_t ft) {
@@ -815,24 +1085,25 @@ static uint8_t ft_to_dt(uint8_t ft) {
   }
 }
 
-int ext2v_getdents64(struct file *f, void *ubuf, int bufsize) {
+static int ext2_vfs_getdents64(struct vfs_mount *mnt, struct file *f,
+                               void *ubuf, int bufsize) {
+  if (!mnt || !mnt->fs_data) return -EBADF;
   if (f->type != FILE_TYPE_EXT2DIR) return -ENOTDIR;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
   int used = 0;
   char name[EXT2_NAME_MAX + 1];
-  /* cp/ext2w (C8 stops 6/9): records are built in a kernel bounce under the
-     lock and copied to the caller after it is released (ext2v_read). */
   struct kbounce kb;
   kb_get(&kb, bufsize > 0 ? (uint32_t)bufsize : 0);
   int cap = bufsize < (int)kb.cap ? bufsize : (int)kb.cap;
   uint8_t *out = kb.p;
   int err = 0;
-  lock();
+  ctx_lock(ctx);
   for (;;) {
     uint64_t pos = f->ext2.cursor;
     uint32_t ino;
     uint8_t ft;
     int nl;
-    int rc = ext2_readdir(&g_fs, f->ext2.ino, &pos, &ino, &ft, name, &nl);
+    int rc = ext2_readdir(&ctx->fs, f->ext2.ino, &pos, &ino, &ft, name, &nl);
     if (rc < 0) {
       if (!used) err = rc;
       break;
@@ -841,7 +1112,7 @@ int ext2v_getdents64(struct file *f, void *ubuf, int bufsize) {
     int reclen = (19 + nl + 1 + 7) & ~7;
     if (used + reclen > cap) {
       if (used == 0) err = -EINVAL;
-      break; /* f->ext2.cursor not advanced: the entry is returned next call */
+      break;
     }
     uint8_t *pb = out + used;
     uint64_t d_ino = ino, d_off = pos;
@@ -855,191 +1126,23 @@ int ext2v_getdents64(struct file *f, void *ubuf, int bufsize) {
     used += reclen;
     f->ext2.cursor = pos;
   }
-  unlock();
-  if (used > 0) memcpy(ubuf, out, (size_t)used); /* no lock held */
+  ctx_unlock(ctx);
+  if (used > 0) memcpy(ubuf, out, (size_t)used);
   kb_put(&kb);
   return err ? err : used;
 }
 
-/* ---- path operations ---------------------------------------------------- */
-
-int ext2v_stat(char *abs, int follow, struct k_stat *st) {
-  struct ext2_res r;
-  lock();
-  int rc = resolve(abs, follow, &r);
-  struct ext2_stat es;
-  if (rc == 0) rc = ext2_stat(&g_fs, r.ino, &es);
-  unlock();
-  if (rc) return rc;
-  stat_fill(st, &es);
-  return 0;
-}
-
-int ext2v_mkdir(char *abs, int mode) {
-  struct ext2_res r;
-  lock();
-  int rc = resolve(abs, 0, &r);
-  int mutated = 0;
-  if (rc == 0) {
-    rc = -EEXIST;
-  } else if (rc == -ENOENT && r.parent) {
-    uint32_t ino;
-    rc = ext2_mkdir(&g_fs, r.parent, r.name, r.name_len,
-                    (uint16_t)(mode & ~EXT2V_UMASK & 07777), &ino);
-    mutated = 1;
-  }
-  unlock_flush(mutated);
-  return rc;
-}
-
-int ext2v_rmdir(char *abs) {
-  struct ext2_res r;
-  lock();
-  int rc = resolve(abs, 0, &r);
-  int mutated = 0;
-  if (rc == 0) {
-    if (r.name_len == 0)
-      rc = -EBUSY; /* the mount root */
-    else {
-      rc = ext2_rmdir(&g_fs, r.parent, r.name, r.name_len);
-      mutated = 1;
-    }
-  }
-  unlock_flush(mutated);
-  return rc;
-}
-
-int ext2v_unlink(char *abs) {
-  struct ext2_res r;
-  lock();
-  int rc = resolve(abs, 0, &r);
-  int mutated = 0;
-  if (rc == 0) {
-    if (r.name_len == 0)
-      rc = -EISDIR;
-    else {
-      rc = ext2_unlink(&g_fs, r.parent, r.name, r.name_len);
-      (void)ext2_obj_reap_locked(); /* cp/ext2b: an unmapped orphan goes now */
-      mutated = 1;
-    }
-  }
-  unlock_flush(mutated);
-  return rc;
-}
-
-int ext2v_rename(char *from, char *to, int flags) {
-  struct ext2_res a, b;
-  lock();
-  int rc = resolve(from, 0, &a);
-  if (rc == 0) {
-    int rb = ext2_resolve(&g_fs, EXT2V_MNT, to, 0, &b);
-    if (rb == EXT2_EXTERNAL)
-      rc = -EXDEV;
-    else if (rb != 0 && !(rb == -ENOENT && b.parent))
-      rc = rb;
-    else if (rb == 0 && (flags & 1))
-      rc = -EEXIST; /* RENAME_NOREPLACE */
-    else if (a.name_len == 0 || b.name_len == 0)
-      rc = -EBUSY;
-  } else if (rc == EXT2_EXTERNAL) {
-    rc = -EXDEV;
-  }
-  int mutated = 0;
-  if (rc == 0) {
-    rc = ext2_rename(&g_fs, a.parent, a.name, a.name_len, b.parent, b.name,
-                     b.name_len);
-    mutated = 1;
-  }
-  unlock_flush(mutated);
-  return rc;
-}
-
-int ext2v_link(char *from, char *to) {
-  struct ext2_res a, b;
-  lock();
-  int rc = resolve(from, 0, &a);
-  if (rc == EXT2_EXTERNAL) rc = -EXDEV;
-  if (rc == 0) {
-    int rb = ext2_resolve(&g_fs, EXT2V_MNT, to, 0, &b);
-    if (rb == EXT2_EXTERNAL)
-      rc = -EXDEV;
-    else if (rb == 0)
-      rc = -EEXIST;
-    else if (!(rb == -ENOENT && b.parent))
-      rc = rb;
-  }
-  int mutated = 0;
-  if (rc == 0) {
-    rc = ext2_link(&g_fs, a.ino, b.parent, b.name, b.name_len);
-    mutated = 1;
-  }
-  unlock_flush(mutated);
-  return rc;
-}
-
-int ext2v_symlink(const char *target, char *linkpath) {
-  int tl = v_len(target);
-  struct ext2_res r;
-  lock();
-  int rc = resolve(linkpath, 0, &r);
-  int mutated = 0;
-  if (rc == 0) {
-    rc = -EEXIST;
-  } else if (rc == -ENOENT && r.parent) {
-    uint32_t ino;
-    rc = ext2_symlink(&g_fs, r.parent, r.name, r.name_len, target, tl, &ino);
-    mutated = 1;
-  }
-  unlock_flush(mutated);
-  return rc;
-}
-
-int ext2v_readlink(char *abs, char *buf, int cap) {
-  struct ext2_res r;
-  lock();
-  int rc = resolve(abs, 0, &r);
-  if (rc == 0) rc = ext2_readlink(&g_fs, r.ino, buf, cap);
-  else if (rc == EXT2_EXTERNAL) rc = -EINVAL; /* FAT16/NFS hold no symlinks */
-  unlock();
-  return rc; /* a length: 1 is a real answer ("/"), never EXT2_EXTERNAL */
-}
-
-int ext2v_truncate(char *abs, int64_t len) {
-  if (len < 0) return -EINVAL;
-  struct ext2_res r;
-  lock();
-  int rc = resolve(abs, 1, &r);
-  int mutated = 0;
-  if (rc == 0) {
-    uint64_t osz = 0;
-    (void)ext2_file_size(&g_fs, r.ino, &osz);
-    rc = ext2_truncate(&g_fs, r.ino, (uint64_t)len);
-    if (rc == 0) ext2_obj_note_truncate_locked(r.ino, osz, (uint64_t)len);
-    mutated = 1;
-  }
-  unlock_flush(mutated);
-  return rc;
-}
-
-int ext2v_chdir(char *abs) {
-  struct ext2_res r;
-  lock();
-  int rc = resolve(abs, 1, &r);
-  unlock();
-  if (rc) return rc;
-  if ((r.mode & EXT2_S_IFMT) != EXT2_S_IFDIR) return -ENOTDIR;
-  v_copy(abs, r.path, VFS_PATH_MAX);
-  return 0;
-}
-
-int ext2v_read_dir(char *abs, int index, char *name, int ncap, uint8_t *attr,
-                   uint32_t *size) {
+static int ext2_vfs_read_dir(struct vfs_mount *mnt, const char *rel, int index,
+                             char *name, int ncap, uint8_t *attr,
+                             uint32_t *size, char *redir, int redir_cap) {
+  if (!mnt || !mnt->fs_data) return -ENODEV;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
   struct ext2_res r;
   char nm[EXT2_NAME_MAX + 1];
-  lock();
-  int rc = resolve(abs, 1, &r);
+  ctx_lock(ctx);
+  int rc = ctx_resolve(ctx, rel, 1, &r, redir, redir_cap);
   if (rc) {
-    unlock();
+    ctx_unlock(ctx);
     return rc;
   }
   uint64_t pos = 0;
@@ -1048,18 +1151,19 @@ int ext2v_read_dir(char *abs, int index, char *name, int ncap, uint8_t *attr,
     uint32_t ino;
     uint8_t ft;
     int nl;
-    rc = ext2_readdir(&g_fs, r.ino, &pos, &ino, &ft, nm, &nl);
+    rc = ext2_readdir(&ctx->fs, r.ino, &pos, &ino, &ft, nm, &nl);
     if (rc <= 0) {
-      unlock();
+      ctx_unlock(ctx);
       return -1;
     }
-    if ((nl == 1 && nm[0] == '.') || (nl == 2 && nm[0] == '.' && nm[1] == '.'))
+    if ((nl == 1 && nm[0] == '.') ||
+        (nl == 2 && nm[0] == '.' && nm[1] == '.'))
       continue;
     if (seen++ < index) continue;
     struct ext2_stat es;
     es.size = 0;
-    (void)ext2_stat(&g_fs, ino, &es);
-    unlock();
+    (void)ext2_stat(&ctx->fs, ino, &es);
+    ctx_unlock(ctx);
     v_copy(name, nm, ncap);
     if (attr) *attr = (ft == EXT2_FT_DIR) ? 0x10 : 0x20;
     if (size) *size = es.size > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)es.size;
@@ -1067,85 +1171,63 @@ int ext2v_read_dir(char *abs, int index, char *name, int ncap, uint8_t *attr,
   }
 }
 
-int ext2v_statfs(struct ext2_statfs *out) {
-  if (!g_mounted) return -ENODEV;
-  lock();
-  int rc = ext2_statfs(&g_fs, out);
-  unlock();
-  return rc;
-}
-
-/* ---- cp/ext2b: setattr / access ------------------------------------------ */
-
-static void sa_to_attr(const struct vfs_setattr *sa, struct ext2_attr *a) {
-  a->valid = 0;
-  a->mode = sa->mode;
-  a->uid = sa->uid;
-  a->gid = sa->gid;
-  a->atime = sa->atime_sec; /* nanoseconds dropped: ext2 stores seconds */
-  a->mtime = sa->mtime_sec;
-  if (sa->valid & VFS_SA_MODE) a->valid |= EXT2_ATTR_MODE;
-  if (sa->valid & VFS_SA_UID) a->valid |= EXT2_ATTR_UID;
-  if (sa->valid & VFS_SA_GID) a->valid |= EXT2_ATTR_GID;
-  if (sa->valid & VFS_SA_ATIME) a->valid |= EXT2_ATTR_ATIME;
-  if (sa->valid & VFS_SA_MTIME) a->valid |= EXT2_ATTR_MTIME;
-  if (sa->valid & VFS_SA_ATIME_NOW) a->valid |= EXT2_ATTR_ATIME_NOW;
-  if (sa->valid & VFS_SA_MTIME_NOW) a->valid |= EXT2_ATTR_MTIME_NOW;
-}
-
-int ext2v_setattr(char *abs, int follow, const struct vfs_setattr *sa) {
-  struct ext2_attr a;
-  sa_to_attr(sa, &a);
+static int ext2_vfs_chdir(struct vfs_mount *mnt, const char *rel,
+                          char *out_abs, int out_cap,
+                          char *redir, int redir_cap) {
+  if (!mnt || !mnt->fs_data) return -ENODEV;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
   struct ext2_res r;
-  lock();
-  int rc = resolve(abs, follow, &r);
-  int mutated = 0;
-  if (rc == 0) {
-    rc = ext2_setattr(&g_fs, r.ino, &a);
-    mutated = (a.valid != 0);
-  }
-  unlock_flush(mutated);
-  return rc;
-}
-
-int ext2v_fsetattr(struct file *f, const struct vfs_setattr *sa) {
-  struct ext2_attr a;
-  sa_to_attr(sa, &a);
-  lock();
-  int rc = ext2_setattr(&g_fs, f->ext2.ino, &a);
-  unlock_flush(a.valid != 0);
-  return rc;
-}
-
-int ext2v_access(char *abs, int mode, int follow) {
-  struct ext2_res r;
-  lock();
-  int rc = resolve(abs, follow, &r);
-  unlock();
+  ctx_lock(ctx);
+  int rc = ctx_resolve(ctx, rel, 1, &r, redir, redir_cap);
+  ctx_unlock(ctx);
   if (rc) return rc;
-  if ((mode & 2) && g_fs.ro) return -EROFS; /* W_OK */
-  if ((mode & 1) && (r.mode & EXT2_S_IFMT) != EXT2_S_IFDIR &&
-      !(r.mode & 0111))
-    return -EACCES; /* X_OK: root still needs one x bit on a file */
+  if ((r.mode & EXT2_S_IFMT) != EXT2_S_IFDIR) return -ENOTDIR;
+  if (v_len(r.path) >= out_cap) return -ENAMETOOLONG;
+  v_copy(out_abs, r.path, out_cap);
   return 0;
 }
 
-/* ---- cp/ext2b: exec images ------------------------------------------------ */
+static int ext2_vfs_statfs(struct vfs_mount *mnt, const char *rel,
+                           struct vfs_statfs *out) {
+  (void)rel;
+  if (!mnt || !mnt->fs_data || !out) return -ENODEV;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  struct ext2_statfs sf;
+  ctx_lock(ctx);
+  int rc = ext2_statfs(&ctx->fs, &sf);
+  ctx_unlock(ctx);
+  if (rc) return rc;
+  out->f_type = EXT2_MAGIC;
+  out->bsize = sf.bsize;
+  out->blocks = sf.blocks;
+  out->bfree = sf.bfree;
+  out->bavail = sf.bavail;
+  out->files = sf.files;
+  out->ffree = sf.ffree;
+  out->fsid = ctx->dev_id;
+  out->namelen = sf.namelen;
+  out->flags = ctx->fs.ro ? 1 : 0;
+  return 0;
+}
 
-int ext2v_read_image(char *abs, uint8_t **buf_out, uint32_t *size_out,
-                     uint32_t *pages_out, uint32_t max) {
+static int ext2_vfs_read_image(struct vfs_mount *mnt, const char *rel,
+                               uint8_t **buf_out, uint32_t *size_out,
+                               uint32_t *pages_out, uint32_t max,
+                               char *redir, int redir_cap) {
+  if (!mnt || !mnt->fs_data) return -ENODEV;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
   struct ext2_res r;
-  lock();
-  int rc = resolve(abs, 1, &r);
+  ctx_lock(ctx);
+  int rc = ctx_resolve(ctx, rel, 1, &r, redir, redir_cap);
   if (rc) {
-    unlock();
-    return rc; /* EXT2_EXTERNAL: abs now names the target off the volume */
+    ctx_unlock(ctx);
+    return rc;
   }
   if ((r.mode & EXT2_S_IFMT) == EXT2_S_IFDIR) rc = -EISDIR;
   else if ((r.mode & EXT2_S_IFMT) != EXT2_S_IFREG) rc = -EACCES;
-  else if (!(r.mode & 0111)) rc = -EACCES; /* execve: root needs an x bit */
+  else if (!(r.mode & 0111)) rc = -EACCES;
   uint64_t size = 0;
-  if (rc == 0) rc = ext2_file_size(&g_fs, r.ino, &size);
+  if (rc == 0) rc = ext2_file_size(&ctx->fs, r.ino, &size);
   if (rc == 0 && (size == 0 || size > max)) rc = -ENOEXEC;
   uint64_t buf = 0;
   uint32_t pages = 0;
@@ -1155,10 +1237,10 @@ int ext2v_read_image(char *abs, uint8_t **buf_out, uint32_t *size_out,
     if (!buf) rc = -ENOMEM;
   }
   if (rc == 0) {
-    int64_t n = ext2_read(&g_fs, r.ino, 0, phys_to_virt(buf), size);
+    int64_t n = ext2_read(&ctx->fs, r.ino, 0, phys_to_virt(buf), size);
     if (n != (int64_t)size) rc = -EIO;
   }
-  unlock();
+  ctx_unlock(ctx);
   if (rc) {
     for (uint32_t i = 0; buf && i < pages; i++)
       frame_free(buf + (uint64_t)i * FRAME_SIZE);
@@ -1168,4 +1250,530 @@ int ext2v_read_image(char *abs, uint8_t **buf_out, uint32_t *size_out,
   *size_out = (uint32_t)size;
   *pages_out = pages;
   return 0;
+}
+
+static int ext2_vfs_read_page(struct vfs_mount *mnt, struct vfs_vnode *vn,
+                              uint64_t off, void *page_buf) {
+  if (!mnt || !mnt->fs_data || !vn || !page_buf) return -EINVAL;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  ctx_lock(ctx);
+  int64_t n = ext2_read(&ctx->fs, (uint32_t)vn->ino, off, page_buf, FRAME_SIZE);
+  ctx_unlock(ctx);
+  if (n < 0) return (int)n;
+  uint8_t *p = (uint8_t *)page_buf;
+  for (uint32_t i = (uint32_t)n; i < FRAME_SIZE; i++) p[i] = 0;
+  return (int)n;
+}
+
+static int ext2_vfs_write_page(struct vfs_mount *mnt, struct vfs_vnode *vn,
+                               uint64_t off, const void *page_buf) {
+  if (!mnt || !mnt->fs_data || !vn || !page_buf) return -EINVAL;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  if (ctx->fs.ro) return -EROFS;
+  ctx_lock(ctx);
+  int64_t n = ext2_write(&ctx->fs, (uint32_t)vn->ino, off, page_buf, FRAME_SIZE);
+  ctx_unlock_flush(ctx, n > 0);
+  return (int)n;
+}
+
+static struct vfs_fs_ops ext2_vfs_ops_rt;
+static volatile int ext2_vfs_ops_ready;
+
+static const struct vfs_fs_ops *ext2_get_vfs_ops(void) {
+  if (!__atomic_load_n(&ext2_vfs_ops_ready, __ATOMIC_ACQUIRE)) {
+    static volatile int init_lock;
+    while (__atomic_exchange_n(&init_lock, 1, __ATOMIC_ACQUIRE)) {}
+    if (!ext2_vfs_ops_ready) {
+      ext2_vfs_ops_rt.unmount    = ext2_vfs_unmount;
+      ext2_vfs_ops_rt.open       = ext2_vfs_open;
+      ext2_vfs_ops_rt.close      = ext2_vfs_close;
+      ext2_vfs_ops_rt.read       = ext2_vfs_read;
+      ext2_vfs_ops_rt.write      = ext2_vfs_write;
+      ext2_vfs_ops_rt.pread      = ext2_vfs_pread;
+      ext2_vfs_ops_rt.pwrite     = ext2_vfs_pwrite;
+      ext2_vfs_ops_rt.stat       = ext2_vfs_stat;
+      ext2_vfs_ops_rt.fstat      = ext2_vfs_fstat;
+      ext2_vfs_ops_rt.setattr    = ext2_vfs_setattr;
+      ext2_vfs_ops_rt.fsetattr   = ext2_vfs_fsetattr;
+      ext2_vfs_ops_rt.access     = ext2_vfs_access;
+      ext2_vfs_ops_rt.mkdir      = ext2_vfs_mkdir;
+      ext2_vfs_ops_rt.rmdir      = ext2_vfs_rmdir;
+      ext2_vfs_ops_rt.unlink     = ext2_vfs_unlink;
+      ext2_vfs_ops_rt.rename     = ext2_vfs_rename;
+      ext2_vfs_ops_rt.link       = ext2_vfs_link;
+      ext2_vfs_ops_rt.symlink    = ext2_vfs_symlink;
+      ext2_vfs_ops_rt.readlink   = ext2_vfs_readlink;
+      ext2_vfs_ops_rt.truncate   = ext2_vfs_truncate;
+      ext2_vfs_ops_rt.ftruncate  = ext2_vfs_ftruncate;
+      ext2_vfs_ops_rt.fsync      = ext2_vfs_fsync;
+      ext2_vfs_ops_rt.getdents64 = ext2_vfs_getdents64;
+      ext2_vfs_ops_rt.read_dir   = ext2_vfs_read_dir;
+      ext2_vfs_ops_rt.chdir      = ext2_vfs_chdir;
+      ext2_vfs_ops_rt.statfs     = ext2_vfs_statfs;
+      ext2_vfs_ops_rt.read_image = ext2_vfs_read_image;
+      ext2_vfs_ops_rt.read_page  = ext2_vfs_read_page;
+      ext2_vfs_ops_rt.write_page = ext2_vfs_write_page;
+      __atomic_store_n(&ext2_vfs_ops_ready, 1, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&init_lock, 0, __ATOMIC_RELEASE);
+  }
+  return &ext2_vfs_ops_rt;
+}
+
+/* ---- multi-instance mount entry point ---------------------------------- */
+
+struct vfs_mount *ext2v_mount_dev(const char *mountpoint, const char *source,
+                                  const struct ext2_dev *dev, int force_ro,
+                                  uint32_t cache_cap, int start_flusher) {
+  if (!mountpoint || mountpoint[0] != '/' || !dev) return 0;
+
+  uint32_t pages =
+      (uint32_t)((sizeof(struct ext2_mount_ctx) + FRAME_SIZE - 1) / FRAME_SIZE);
+  uint64_t pa = frame_alloc_contig((int)pages);
+  if (!pa) return 0;
+
+  volatile uint8_t *zp = (volatile uint8_t *)phys_to_virt(pa);
+  for (uint64_t i = 0; i < (uint64_t)pages * FRAME_SIZE; i++) zp[i] = 0;
+
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)phys_to_virt(pa);
+  ctx->ctx_phys = pa;
+  ctx->ctx_pages = pages;
+  ctx->flusher_pid = -1;
+  ctx->fl_last_cpu = -1;
+  v_copy(ctx->mountpoint, mountpoint, sizeof ctx->mountpoint);
+  int mlen = v_len(ctx->mountpoint);
+  while (mlen > 1 && ctx->mountpoint[mlen - 1] == '/')
+    ctx->mountpoint[--mlen] = '\0';
+
+  ylock_init(&ctx->lock);
+  lock_register(&ctx->lock, "ext2_lock", LOCK_RANK_FAT, LOCK_CLASS_PROCESS);
+
+  ctx->fs.now = dd_now;
+  ctx->fs.alloc_buf = dd_alloc;
+  ctx->fs.cache_cap = cache_cap ? cache_cap : 4096;
+
+  ctx_lock(ctx);
+  int rc = ext2_mount(&ctx->fs, dev, force_ro);
+  char desc[160];
+  desc[0] = '\0';
+  if (rc == 0) ext2_describe(&ctx->fs, desc, sizeof desc);
+  ctx_unlock(ctx);
+
+  if (rc != 0) {
+    struct kline kl;
+    kl_init(&kl);
+    kl_s(&kl, "[EXT2] disk present for ");
+    kl_s(&kl, ctx->mountpoint);
+    kl_s(&kl, " but NOT mounted: rc=");
+    kl_i(&kl, rc);
+    kl_s(&kl, rc == -ENOTSUP ? " (unsupported INCOMPAT feature)"
+                             : " (not an acceptable ext2 superblock)");
+    kl_c(&kl, '\n');
+    kl_emit(&kl);
+    free_ext2_buffers(&ctx->fs);
+    for (uint32_t i = 0; i < pages; i++)
+      frame_free(pa + (uint64_t)i * FRAME_SIZE);
+    return 0;
+  }
+
+  struct vfs_mount *mnt = vfs_mount_register(
+      VFS_FS_EXT2, ctx->mountpoint, source ? source : "ext2",
+      ctx->fs.ro ? VFS_MNT_RO : 0u, ext2_get_vfs_ops(), ctx);
+  if (!mnt) {
+    ctx_lock(ctx);
+    (void)ext2_flush(&ctx->fs);
+    ctx_unlock(ctx);
+    free_ext2_buffers(&ctx->fs);
+    for (uint32_t i = 0; i < pages; i++)
+      frame_free(pa + (uint64_t)i * FRAME_SIZE);
+    return 0;
+  }
+
+  ctx->mnt = mnt;
+  ctx->mounted = 1;
+  ctx->is_ext_obj = v_eq(ctx->mountpoint, EXT2V_MNT);
+  ctx->dev_id = ctx->is_ext_obj ? K_DEV_EXT2
+                                : (K_DEV_EXT2 + (uint32_t)mnt->id);
+
+  if (start_flusher) {
+    ctx->flusher = 1;
+    if (flusher_start(ctx) < 0) ctx->flusher = 0;
+  }
+
+  struct kline kl;
+  kl_init(&kl);
+  kl_s(&kl, "[EXT2] mounted ");
+  kl_s(&kl, ctx->mountpoint);
+  kl_c(&kl, ' ');
+  kl_s(&kl, desc);
+  kl_c(&kl, '\n');
+  kl_emit(&kl);
+  return mnt;
+}
+
+struct vfs_mount *ext2v_ext_mount(void) {
+  return g_ext2_ext_mnt;
+}
+
+/* ---- /EXT compatibility shims ------------------------------------------ */
+
+static struct ext2_mount_ctx *ext_ctx(void) {
+  return g_ext2_ext_mnt ? (struct ext2_mount_ctx *)g_ext2_ext_mnt->fs_data : 0;
+}
+
+static const char *ext_rel(const char *abs) {
+  if (!abs) return "/";
+  const char *rel = 0;
+  if (g_ext2_ext_mnt && vfs_rel_from_mount(g_ext2_ext_mnt, abs, &rel) == 0)
+    return rel;
+  return abs;
+}
+
+void ext2v_lock(void) {
+  struct ext2_mount_ctx *ctx = ext_ctx();
+  if (ctx) ctx_lock(ctx);
+}
+
+void ext2v_unlock(int flush) {
+  struct ext2_mount_ctx *ctx = ext_ctx();
+  if (ctx) ctx_unlock_flush(ctx, flush);
+}
+
+struct ext2_fs *ext2v_fs(void) {
+  struct ext2_mount_ctx *ctx = ext_ctx();
+  return ctx ? &ctx->fs : 0;
+}
+
+void ext2v_init(void) {
+  if (g_ext2_ext_mnt || !blk_data_present()) return;
+  struct ext2_dev dev;
+  dev.ctx = 0;
+  dev.read = dd_read;
+  dev.write = dd_write;
+  dev.rwv = dd_rwv;
+  dev.nsectors = blk_data_sectors();
+  g_ext2_ext_mnt = ext2v_mount_dev(EXT2V_MNT, "blk_data", &dev, 0, 4096, 1);
+  if (g_ext2_ext_mnt) {
+    (void)fat16_mkdir(EXT2V_MNT);
+  }
+}
+
+int ext2v_mounted(void) {
+  struct ext2_mount_ctx *ctx = ext_ctx();
+  return ctx ? ctx->mounted : 0;
+}
+
+int ext2v_readonly(void) {
+  struct ext2_mount_ctx *ctx = ext_ctx();
+  return (ctx && ctx->mounted) ? ctx->fs.ro : 1;
+}
+
+int ext2v_owns(const char *abs) {
+  struct ext2_mount_ctx *ctx = ext_ctx();
+  if (!ctx || !ctx->mounted || !abs) return 0;
+  const char *m = ctx->mountpoint;
+  int i = 0;
+  while (m[i]) {
+    if (abs[i] != m[i]) return 0;
+    i++;
+  }
+  return abs[i] == '\0' || abs[i] == '/';
+}
+
+int ext2v_open(char *abs, int flags, int mode, struct file *f) {
+  if (!g_ext2_ext_mnt || !abs || !f) return -ENODEV;
+  const char *rel = ext_rel(abs);
+  char redir[VFS_PATH_MAX];
+  redir[0] = '\0';
+  v_copy(f->path, abs, VFS_PATH_MAX);
+  int rc = ext2_vfs_open(g_ext2_ext_mnt, rel, flags, mode, f, redir,
+                         sizeof redir);
+  if (rc == VFS_REDIRECT) {
+    v_copy(abs, redir, VFS_PATH_MAX);
+    return EXT2_EXTERNAL;
+  }
+  if (rc == 0) {
+    v_copy(abs, f->path, VFS_PATH_MAX);
+    if (flags & (O_CREAT_ | O_TRUNC_))
+      vfs_dcache_invalidate_path(g_ext2_ext_mnt, rel);
+  }
+  return rc;
+}
+
+void ext2v_close(struct file *f) {
+  struct vfs_mount *m = (f && f->vfs_mnt) ? f->vfs_mnt : g_ext2_ext_mnt;
+  if (m) (void)ext2_vfs_close(m, f);
+}
+
+int ext2v_read(struct file *f, void *buf, int size) {
+  struct vfs_mount *m = (f && f->vfs_mnt) ? f->vfs_mnt : g_ext2_ext_mnt;
+  return ext2_vfs_read(m, f, buf, size);
+}
+
+int ext2v_pread(struct file *f, void *buf, int size, int64_t off) {
+  struct vfs_mount *m = (f && f->vfs_mnt) ? f->vfs_mnt : g_ext2_ext_mnt;
+  return ext2_vfs_pread(m, f, buf, size, off);
+}
+
+int ext2v_write(struct file *f, const void *buf, int size) {
+  struct vfs_mount *m = (f && f->vfs_mnt) ? f->vfs_mnt : g_ext2_ext_mnt;
+  int r = ext2_vfs_write(m, f, buf, size);
+  if (r > 0 && m) vfs_dcache_invalidate_file(m, f->path);
+  return r;
+}
+
+int ext2v_pwrite(struct file *f, const void *buf, int size, int64_t off) {
+  struct vfs_mount *m = (f && f->vfs_mnt) ? f->vfs_mnt : g_ext2_ext_mnt;
+  int r = ext2_vfs_pwrite(m, f, buf, size, off);
+  if (r > 0 && m) vfs_dcache_invalidate_file(m, f->path);
+  return r;
+}
+
+int64_t ext2v_size(struct file *f) {
+  struct vfs_mount *m = (f && f->vfs_mnt) ? f->vfs_mnt : g_ext2_ext_mnt;
+  if (!m || !m->fs_data) return -ENODEV;
+  if (f->type == FILE_TYPE_EXT2DIR) return 0;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)m->fs_data;
+  uint64_t sz = 0;
+  ctx_lock(ctx);
+  int rc = ext2_file_size(&ctx->fs, f->ext2.ino, &sz);
+  ctx_unlock(ctx);
+  return rc ? rc : (int64_t)sz;
+}
+
+int ext2v_ftruncate(struct file *f, int64_t len) {
+  struct vfs_mount *m = (f && f->vfs_mnt) ? f->vfs_mnt : g_ext2_ext_mnt;
+  int r = ext2_vfs_ftruncate(m, f, len);
+  if (r == 0 && m) vfs_dcache_invalidate_file(m, f->path);
+  return r;
+}
+
+int ext2v_fsync(struct file *f) {
+  struct vfs_mount *m = (f && f->vfs_mnt) ? f->vfs_mnt : g_ext2_ext_mnt;
+  return ext2_vfs_fsync(m, f);
+}
+
+int ext2v_sync(void) {
+  struct ext2_mount_ctx *ctx = ext_ctx();
+  if (!ctx || !ctx->mounted) return 0;
+  ctx_lock(ctx);
+  uint64_t t0 = e2w_tsc();
+  if (ctx->is_ext_obj) {
+    (void)ext2_obj_writeback_locked(0);
+    (void)ext2_obj_reap_locked();
+  }
+  uint64_t t1 = e2w_tsc(), c0 = ctx->fs.st_cmds;
+  int rc = commit_locked(ctx, &ctx->ncommit_sync);
+  ctx->sy_n++;
+  ctx->sy_obj += t1 - t0;
+  ctx->sy_commit += e2w_tsc() - t1;
+  ctx->sy_cmds += ctx->fs.st_cmds - c0;
+  if (!ext2_dirty(&ctx->fs)) ctx->dirty_since = 0;
+  ctx_unlock(ctx);
+  e2w_row(ctx, "sync");
+  return rc;
+}
+
+int ext2v_fstat(struct file *f, struct k_stat *st) {
+  struct vfs_mount *m = (f && f->vfs_mnt) ? f->vfs_mnt : g_ext2_ext_mnt;
+  return ext2_vfs_fstat(m, f, st);
+}
+
+int ext2v_getdents64(struct file *f, void *ubuf, int bufsize) {
+  struct vfs_mount *m = (f && f->vfs_mnt) ? f->vfs_mnt : g_ext2_ext_mnt;
+  return ext2_vfs_getdents64(m, f, ubuf, bufsize);
+}
+
+int ext2v_stat(char *abs, int follow, struct k_stat *st) {
+  if (!g_ext2_ext_mnt || !abs) return -ENODEV;
+  const char *rel = ext_rel(abs);
+  char redir[VFS_PATH_MAX];
+  redir[0] = '\0';
+  int rc = ext2_vfs_stat(g_ext2_ext_mnt, rel, follow, st, redir, sizeof redir);
+  if (rc == VFS_REDIRECT) {
+    v_copy(abs, redir, VFS_PATH_MAX);
+    return EXT2_EXTERNAL;
+  }
+  return rc;
+}
+
+int ext2v_mkdir(char *abs, int mode) {
+  if (!g_ext2_ext_mnt || !abs) return -ENODEV;
+  const char *rel = ext_rel(abs);
+  char redir[VFS_PATH_MAX];
+  redir[0] = '\0';
+  int rc = ext2_vfs_mkdir(g_ext2_ext_mnt, rel, mode, redir, sizeof redir);
+  if (rc == VFS_REDIRECT) {
+    v_copy(abs, redir, VFS_PATH_MAX);
+    return EXT2_EXTERNAL;
+  }
+  if (rc == 0) vfs_dcache_invalidate_path(g_ext2_ext_mnt, rel);
+  return rc;
+}
+
+int ext2v_rmdir(char *abs) {
+  if (!g_ext2_ext_mnt || !abs) return -ENODEV;
+  const char *rel = ext_rel(abs);
+  char redir[VFS_PATH_MAX];
+  redir[0] = '\0';
+  int rc = ext2_vfs_rmdir(g_ext2_ext_mnt, rel, redir, sizeof redir);
+  if (rc == VFS_REDIRECT) {
+    v_copy(abs, redir, VFS_PATH_MAX);
+    return EXT2_EXTERNAL;
+  }
+  if (rc == 0) vfs_dcache_invalidate_path(g_ext2_ext_mnt, rel);
+  return rc;
+}
+
+int ext2v_unlink(char *abs) {
+  if (!g_ext2_ext_mnt || !abs) return -ENODEV;
+  const char *rel = ext_rel(abs);
+  char redir[VFS_PATH_MAX];
+  redir[0] = '\0';
+  int rc = ext2_vfs_unlink(g_ext2_ext_mnt, rel, redir, sizeof redir);
+  if (rc == VFS_REDIRECT) {
+    v_copy(abs, redir, VFS_PATH_MAX);
+    return EXT2_EXTERNAL;
+  }
+  if (rc == 0) vfs_dcache_invalidate_path(g_ext2_ext_mnt, rel);
+  return rc;
+}
+
+int ext2v_rename(char *from, char *to, int flags) {
+  if (!g_ext2_ext_mnt || !from || !to) return -ENODEV;
+  int rc = ext2_vfs_rename(g_ext2_ext_mnt, ext_rel(from), ext_rel(to), flags);
+  if (rc == 0) vfs_dcache_invalidate_mount(g_ext2_ext_mnt);
+  return rc;
+}
+
+int ext2v_link(char *from, char *to) {
+  if (!g_ext2_ext_mnt || !from || !to) return -ENODEV;
+  const char *new_rel = ext_rel(to);
+  int rc = ext2_vfs_link(g_ext2_ext_mnt, ext_rel(from), new_rel);
+  if (rc == 0) vfs_dcache_invalidate_path(g_ext2_ext_mnt, new_rel);
+  return rc;
+}
+
+int ext2v_symlink(const char *target, char *linkpath) {
+  if (!g_ext2_ext_mnt || !linkpath) return -ENODEV;
+  const char *rel = ext_rel(linkpath);
+  char redir[VFS_PATH_MAX];
+  redir[0] = '\0';
+  int rc = ext2_vfs_symlink(g_ext2_ext_mnt, target, rel, redir, sizeof redir);
+  if (rc == VFS_REDIRECT) {
+    v_copy(linkpath, redir, VFS_PATH_MAX);
+    return EXT2_EXTERNAL;
+  }
+  if (rc == 0) vfs_dcache_invalidate_path(g_ext2_ext_mnt, rel);
+  return rc;
+}
+
+int ext2v_readlink(char *abs, char *buf, int cap) {
+  if (!g_ext2_ext_mnt || !abs) return -ENODEV;
+  char redir[VFS_PATH_MAX];
+  redir[0] = '\0';
+  int len_out = 0;
+  int rc = ext2_vfs_readlink(g_ext2_ext_mnt, ext_rel(abs), buf, cap, &len_out,
+                             redir, sizeof redir);
+  if (rc == VFS_REDIRECT) return -EINVAL; /* FAT16/NFS hold no symlinks */
+  return rc == 0 ? len_out : rc;
+}
+
+int ext2v_truncate(char *abs, int64_t len) {
+  if (!g_ext2_ext_mnt || !abs) return -ENODEV;
+  const char *rel = ext_rel(abs);
+  char redir[VFS_PATH_MAX];
+  redir[0] = '\0';
+  int rc = ext2_vfs_truncate(g_ext2_ext_mnt, rel, len, redir, sizeof redir);
+  if (rc == VFS_REDIRECT) {
+    v_copy(abs, redir, VFS_PATH_MAX);
+    return EXT2_EXTERNAL;
+  }
+  if (rc == 0) vfs_dcache_invalidate_path(g_ext2_ext_mnt, rel);
+  return rc;
+}
+
+int ext2v_chdir(char *abs) {
+  if (!g_ext2_ext_mnt || !abs) return -ENODEV;
+  char out[VFS_PATH_MAX], redir[VFS_PATH_MAX];
+  redir[0] = '\0';
+  int rc = ext2_vfs_chdir(g_ext2_ext_mnt, ext_rel(abs), out, sizeof out, redir,
+                          sizeof redir);
+  if (rc == VFS_REDIRECT) {
+    v_copy(abs, redir, VFS_PATH_MAX);
+    return EXT2_EXTERNAL;
+  }
+  if (rc == 0) v_copy(abs, out, VFS_PATH_MAX);
+  return rc;
+}
+
+int ext2v_read_dir(char *abs, int index, char *name, int ncap, uint8_t *attr,
+                   uint32_t *size) {
+  if (!g_ext2_ext_mnt || !abs) return -ENODEV;
+  char redir[VFS_PATH_MAX];
+  redir[0] = '\0';
+  int rc = ext2_vfs_read_dir(g_ext2_ext_mnt, ext_rel(abs), index, name, ncap,
+                             attr, size, redir, sizeof redir);
+  if (rc == VFS_REDIRECT) {
+    v_copy(abs, redir, VFS_PATH_MAX);
+    return EXT2_EXTERNAL;
+  }
+  return rc;
+}
+
+int ext2v_statfs(struct ext2_statfs *out) {
+  struct ext2_mount_ctx *ctx = ext_ctx();
+  if (!ctx || !ctx->mounted) return -ENODEV;
+  ctx_lock(ctx);
+  int rc = ext2_statfs(&ctx->fs, out);
+  ctx_unlock(ctx);
+  return rc;
+}
+
+int ext2v_setattr(char *abs, int follow, const struct vfs_setattr *sa) {
+  if (!g_ext2_ext_mnt || !abs) return -ENODEV;
+  const char *rel = ext_rel(abs);
+  char redir[VFS_PATH_MAX];
+  redir[0] = '\0';
+  int rc = ext2_vfs_setattr(g_ext2_ext_mnt, rel, follow, sa, redir, sizeof redir);
+  if (rc == VFS_REDIRECT) {
+    v_copy(abs, redir, VFS_PATH_MAX);
+    return EXT2_EXTERNAL;
+  }
+  if (rc == 0) vfs_dcache_invalidate_path(g_ext2_ext_mnt, rel);
+  return rc;
+}
+
+int ext2v_fsetattr(struct file *f, const struct vfs_setattr *sa) {
+  struct vfs_mount *m = (f && f->vfs_mnt) ? f->vfs_mnt : g_ext2_ext_mnt;
+  int rc = ext2_vfs_fsetattr(m, f, sa);
+  if (rc == 0 && m) vfs_dcache_invalidate_file(m, f->path);
+  return rc;
+}
+
+int ext2v_access(char *abs, int mode, int follow) {
+  if (!g_ext2_ext_mnt || !abs) return -ENODEV;
+  char redir[VFS_PATH_MAX];
+  redir[0] = '\0';
+  int rc = ext2_vfs_access(g_ext2_ext_mnt, ext_rel(abs), mode, follow, redir,
+                           sizeof redir);
+  if (rc == VFS_REDIRECT) {
+    v_copy(abs, redir, VFS_PATH_MAX);
+    return EXT2_EXTERNAL;
+  }
+  return rc;
+}
+
+int ext2v_read_image(char *abs, uint8_t **buf_out, uint32_t *size_out,
+                     uint32_t *pages_out, uint32_t max) {
+  if (!g_ext2_ext_mnt || !abs) return -ENODEV;
+  char redir[VFS_PATH_MAX];
+  redir[0] = '\0';
+  int rc = ext2_vfs_read_image(g_ext2_ext_mnt, ext_rel(abs), buf_out, size_out,
+                               pages_out, max, redir, sizeof redir);
+  if (rc == VFS_REDIRECT) {
+    v_copy(abs, redir, VFS_PATH_MAX);
+    return EXT2_EXTERNAL;
+  }
+  return rc;
 }

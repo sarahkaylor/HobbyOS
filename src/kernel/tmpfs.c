@@ -103,6 +103,16 @@ static volatile int t_ready;    /* 0 not yet, 1 ready, -1 allocation failed */
 
 static int64_t t_now(void) { return (int64_t)(hb_clock_realtime_ms() / 1000ull); }
 
+static void t_dcache_inv_abs(const char *abs) {
+  struct vfs_mount *m = vfs_resolve_mount(TMPFS_MNT, 0);
+  if (m && m->type == VFS_FS_TMPFS) vfs_dcache_invalidate_file(m, abs);
+}
+
+static void t_dcache_inv_mount(void) {
+  struct vfs_mount *m = vfs_resolve_mount(TMPFS_MNT, 0);
+  if (m && m->type == VFS_FS_TMPFS) vfs_dcache_invalidate_mount(m);
+}
+
 static void t_bzero(void *p, uint64_t n) {
   volatile uint8_t *d = (volatile uint8_t *)p;
   for (uint64_t i = 0; i < n; i++) d[i] = 0;
@@ -642,6 +652,7 @@ int tmpfs_open(char *abs, int flags, int mode, struct file *f) {
     t_bind_file(f, idx, flags & ~(T_O_TMPFILE_BIT | T_O_DIRECTORY));
     f->path[0] = 0; /* unnamed: no /proc/self/fd re-open by path */
     t_lock_release();
+    f->vfs_mnt = vfs_resolve_mount(TMPFS_MNT, 0);
     return 0;
   }
   int follow = !((flags & T_O_CREAT) && (flags & T_O_EXCL)) &&
@@ -681,6 +692,8 @@ out:
     f->path[i] = 0;
   }
   t_lock_release();
+  if (rc == 0) f->vfs_mnt = vfs_resolve_mount(TMPFS_MNT, 0);
+  if (rc == 0 && (flags & (T_O_CREAT | T_O_TRUNC))) t_dcache_inv_abs(abs);
   return rc;
 }
 
@@ -744,6 +757,7 @@ int tmpfs_write(struct file *f, const void *ubuf, int size) {
     }
   }
   t_lock_release();
+  if (r > 0) t_dcache_inv_abs(f->path);
   return r;
 }
 
@@ -765,6 +779,7 @@ int tmpfs_ftruncate(struct file *f, int64_t len) {
   int i = t_file_node(f);
   int r = i < 0 ? -EBADF : t_resize(&T[i], (uint64_t)len);
   t_lock_release();
+  if (r == 0) t_dcache_inv_abs(f->path);
   return r;
 }
 
@@ -907,6 +922,7 @@ int tmpfs_mkdir(char *abs, int mode) {
     }
   }
   t_lock_release();
+  if (rc == 0) t_dcache_inv_abs(abs);
   return rc;
 }
 
@@ -926,6 +942,7 @@ int tmpfs_rmdir(char *abs) {
     }
   }
   t_lock_release();
+  if (rc == 0) t_dcache_inv_abs(abs);
   return rc;
 }
 
@@ -943,6 +960,7 @@ int tmpfs_unlink(char *abs) {
     }
   }
   t_lock_release();
+  if (rc == 0) t_dcache_inv_abs(abs);
   return rc;
 }
 
@@ -998,6 +1016,7 @@ int tmpfs_rename(char *from, char *to, int flags) {
   }
 done:
   t_lock_release();
+  if (rc == 0) t_dcache_inv_mount();
   return rc;
 }
 
@@ -1032,6 +1051,7 @@ int tmpfs_symlink(const char *target, char *linkpath) {
     }
   }
   t_lock_release();
+  if (rc == 0) t_dcache_inv_abs(linkpath);
   return rc;
 }
 
@@ -1071,6 +1091,7 @@ int tmpfs_truncate(char *abs, int64_t len) {
     else rc = t_resize(&T[r.node], (uint64_t)len);
   }
   t_lock_release();
+  if (rc == 0) t_dcache_inv_abs(abs);
   return rc;
 }
 
@@ -1146,6 +1167,7 @@ int tmpfs_setattr(char *abs, int follow, int mask, uint32_t mode,
     else t_apply_attr(&T[r.node], mask, mode, uid, gid, atime, mtime);
   }
   t_lock_release();
+  if (rc == 0) t_dcache_inv_abs(abs);
   return rc;
 }
 
@@ -1155,6 +1177,7 @@ int tmpfs_fsetattr(struct file *f, int mask, uint32_t mode, uint32_t uid,
   int i = t_file_node(f);
   if (i >= 0) t_apply_attr(&T[i], mask, mode, uid, gid, atime, mtime);
   t_lock_release();
+  if (i >= 0) t_dcache_inv_abs(f->path);
   return i < 0 ? -EBADF : 0;
 }
 
@@ -1219,4 +1242,559 @@ int tmpfs_read_image(char *abs, uint8_t **buf_out, uint32_t *size_out,
   *size_out = (uint32_t)size;
   *pages_out = pages;
   return 0;
+}
+
+
+/* ==================================================================== */
+/* struct vfs_fs_ops backend implementation                             */
+/* ==================================================================== */
+
+static void t_make_abs(const struct vfs_mount *mnt, const char *rel,
+                       char *abs_out, int cap) {
+  const char *base = (mnt && mnt->mountpoint[0]) ? mnt->mountpoint : TMPFS_MNT;
+  int pos = 0;
+  while (base[pos] && pos < cap - 1) {
+    abs_out[pos] = base[pos];
+    pos++;
+  }
+  if (rel && rel[0] && !(rel[0] == '/' && rel[1] == '\0')) {
+    if (rel[0] != '/' && pos < cap - 1) abs_out[pos++] = '/';
+    for (int i = 0; rel[i] && pos < cap - 1; i++) abs_out[pos++] = rel[i];
+  }
+  abs_out[pos] = '\0';
+}
+
+static void t_copy_str(char *dst, int cap, const char *src) {
+  int i = 0;
+  for (; src[i] && i < cap - 1; i++) dst[i] = src[i];
+  dst[i] = '\0';
+}
+
+static int tmpfs_vfs_unmount(struct vfs_mount *mnt) {
+  (void)mnt;
+  return 0;
+}
+
+static int tmpfs_vfs_open(struct vfs_mount *mnt, const char *rel, int flags,
+                          int mode, struct file *f, char *redir,
+                          int redir_cap) {
+  char abs[VFS_PATH_MAX];
+  t_make_abs(mnt, rel, abs, sizeof abs);
+  int rc = tmpfs_open(abs, flags, mode, f);
+  if (rc == TMPFS_EXTERNAL) {
+    if (redir && redir_cap > 0) t_copy_str(redir, redir_cap, abs);
+    return VFS_REDIRECT;
+  }
+  if (rc == 0) f->vfs_mnt = mnt;
+  return rc;
+}
+
+static int tmpfs_vfs_close(struct vfs_mount *mnt, struct file *f) {
+  (void)mnt;
+  tmpfs_close(f);
+  return 0;
+}
+
+static int tmpfs_vfs_read(struct vfs_mount *mnt, struct file *f, void *buf,
+                          int size) {
+  (void)mnt;
+  ylock_acquire(&f->lock);
+  int r = tmpfs_read(f, buf, size);
+  ylock_release(&f->lock);
+  return r;
+}
+
+static int tmpfs_vfs_write(struct vfs_mount *mnt, struct file *f,
+                           const void *buf, int size) {
+  (void)mnt;
+  ylock_acquire(&f->lock);
+  int r = tmpfs_write(f, buf, size);
+  ylock_release(&f->lock);
+  return r;
+}
+
+static int tmpfs_vfs_pread(struct vfs_mount *mnt, struct file *f, void *buf,
+                           int size, int64_t off) {
+  (void)mnt;
+  if (off < 0) return -EINVAL;
+  if (f->type == FILE_TYPE_TMPFSDIR) return -EISDIR;
+  if ((f->open_flags & T_O_ACCMODE) == T_O_WRONLY) return -EBADF;
+  if (size <= 0) return 0;
+  if (!T) return -EBADF;
+  t_lock_acquire();
+  int i = t_file_node(f);
+  int r;
+  if (i < 0) {
+    r = -EBADF;
+  } else {
+    struct tnode *n = &T[i];
+    r = t_obj_read_locked(n->obj, n->size, (uint64_t)off,
+                          (uint64_t)(uintptr_t)buf, size);
+    if (r > 0) n->atime = t_now();
+  }
+  t_lock_release();
+  return r;
+}
+
+static int tmpfs_vfs_pwrite(struct vfs_mount *mnt, struct file *f,
+                            const void *buf, int size, int64_t off) {
+  (void)mnt;
+  if (off < 0) return -EINVAL;
+  if (f->type == FILE_TYPE_TMPFSDIR) return -EISDIR;
+  int acc = f->open_flags & T_O_ACCMODE;
+  if (acc != T_O_WRONLY && acc != T_O_RDWR) return -EBADF;
+  if (size <= 0) return 0;
+  if (!T) return -EBADF;
+  t_lock_acquire();
+  int i = t_file_node(f);
+  int r;
+  if (i < 0) {
+    r = -EBADF;
+  } else {
+    struct tnode *n = &T[i];
+    uint64_t at = (f->open_flags & T_O_APPEND) ? n->size : (uint64_t)off;
+    r = 0;
+    if (!n->obj) {
+      n->obj = vm_object_create(VM_OBJ_MEMFD, 0);
+      if (!n->obj) r = -ENOSPC;
+    }
+    if (r == 0)
+      r = t_obj_write_locked(n->obj, at, (uint64_t)(uintptr_t)buf, size);
+    if (r > 0) {
+      n->size = vm_object_size(n->obj);
+      n->mtime = n->ctime = t_now();
+    }
+  }
+  t_lock_release();
+  if (r > 0) t_dcache_inv_abs(f->path);
+  return r;
+}
+
+static int tmpfs_vfs_stat(struct vfs_mount *mnt, const char *rel, int follow,
+                          struct k_stat *st, char *redir, int redir_cap) {
+  char abs[VFS_PATH_MAX];
+  t_make_abs(mnt, rel, abs, sizeof abs);
+  int rc = tmpfs_stat(abs, follow, st);
+  if (rc == TMPFS_EXTERNAL) {
+    if (redir && redir_cap > 0) t_copy_str(redir, redir_cap, abs);
+    return VFS_REDIRECT;
+  }
+  return rc;
+}
+
+static int tmpfs_vfs_fstat(struct vfs_mount *mnt, struct file *f,
+                           struct k_stat *st) {
+  (void)mnt;
+  return tmpfs_fstat(f, st);
+}
+
+static int tmpfs_sa_mask(const struct vfs_setattr *sa, const struct k_stat *cur,
+                         uint32_t *mode, int64_t *at, int64_t *mt) {
+  int64_t now = t_now();
+  int m = 0;
+  *mode = sa->mode & 07777u;
+  if (sa->valid & VFS_SA_MODE) m |= TMPFS_SET_MODE;
+  if (sa->valid & VFS_SA_UID) m |= TMPFS_SET_UID;
+  if (sa->valid & VFS_SA_GID) m |= TMPFS_SET_GID;
+  if ((sa->valid & (VFS_SA_UID | VFS_SA_GID)) &&
+      (cur->st_mode & K_S_IFMT) != K_S_IFDIR) {
+    uint32_t base = (m & TMPFS_SET_MODE) ? *mode : (cur->st_mode & 07777u);
+    uint32_t kill = base & ~(uint32_t)04000;
+    if (kill & 00010) kill &= ~(uint32_t)02000;
+    if (kill != base || (m & TMPFS_SET_MODE)) {
+      *mode = kill;
+      m |= TMPFS_SET_MODE;
+    }
+  }
+  if (sa->valid & (VFS_SA_ATIME | VFS_SA_ATIME_NOW)) m |= TMPFS_SET_ATIME;
+  if (sa->valid & (VFS_SA_MTIME | VFS_SA_MTIME_NOW)) m |= TMPFS_SET_MTIME;
+  *at = (sa->valid & VFS_SA_ATIME_NOW) ? now : sa->atime_sec;
+  *mt = (sa->valid & VFS_SA_MTIME_NOW) ? now : sa->mtime_sec;
+  return m;
+}
+
+static int tmpfs_vfs_setattr(struct vfs_mount *mnt, const char *rel, int follow,
+                             const struct vfs_setattr *sa, char *redir,
+                             int redir_cap) {
+  char abs[VFS_PATH_MAX];
+  t_make_abs(mnt, rel, abs, sizeof abs);
+  struct k_stat cur;
+  int r = tmpfs_stat(abs, follow, &cur);
+  if (r == TMPFS_EXTERNAL) {
+    if (redir && redir_cap > 0) t_copy_str(redir, redir_cap, abs);
+    return VFS_REDIRECT;
+  }
+  if (r != 0) return r;
+  uint32_t mode = 0;
+  int64_t at = 0, mt = 0;
+  int m = tmpfs_sa_mask(sa, &cur, &mode, &at, &mt);
+  if (m == 0) return 0;
+  r = tmpfs_setattr(abs, follow, m, mode, sa->uid, sa->gid, at, mt);
+  if (r == TMPFS_EXTERNAL) {
+    if (redir && redir_cap > 0) t_copy_str(redir, redir_cap, abs);
+    return VFS_REDIRECT;
+  }
+  return r;
+}
+
+static int tmpfs_vfs_fsetattr(struct vfs_mount *mnt, struct file *f,
+                              const struct vfs_setattr *sa) {
+  (void)mnt;
+  struct k_stat cur;
+  int r = tmpfs_fstat(f, &cur);
+  if (r) return r;
+  uint32_t mode = 0;
+  int64_t at = 0, mt = 0;
+  int m = tmpfs_sa_mask(sa, &cur, &mode, &at, &mt);
+  if (m == 0) return 0;
+  return tmpfs_fsetattr(f, m, mode, sa->uid, sa->gid, at, mt);
+}
+
+static int tmpfs_vfs_access(struct vfs_mount *mnt, const char *rel, int mode,
+                            int follow, char *redir, int redir_cap) {
+  (void)follow;
+  char abs[VFS_PATH_MAX];
+  t_make_abs(mnt, rel, abs, sizeof abs);
+  int rc = tmpfs_access(abs, mode);
+  if (rc == TMPFS_EXTERNAL) {
+    if (redir && redir_cap > 0) t_copy_str(redir, redir_cap, abs);
+    return VFS_REDIRECT;
+  }
+  return rc;
+}
+
+static int tmpfs_vfs_mkdir(struct vfs_mount *mnt, const char *rel, int mode,
+                           char *redir, int redir_cap) {
+  char abs[VFS_PATH_MAX];
+  t_make_abs(mnt, rel, abs, sizeof abs);
+  int rc = tmpfs_mkdir(abs, mode);
+  if (rc == TMPFS_EXTERNAL) {
+    if (redir && redir_cap > 0) t_copy_str(redir, redir_cap, abs);
+    return VFS_REDIRECT;
+  }
+  return rc;
+}
+
+static int tmpfs_vfs_rmdir(struct vfs_mount *mnt, const char *rel,
+                           char *redir, int redir_cap) {
+  char abs[VFS_PATH_MAX];
+  t_make_abs(mnt, rel, abs, sizeof abs);
+  int rc = tmpfs_rmdir(abs);
+  if (rc == TMPFS_EXTERNAL) {
+    if (redir && redir_cap > 0) t_copy_str(redir, redir_cap, abs);
+    return VFS_REDIRECT;
+  }
+  return rc;
+}
+
+static int tmpfs_vfs_unlink(struct vfs_mount *mnt, const char *rel,
+                            char *redir, int redir_cap) {
+  char abs[VFS_PATH_MAX];
+  t_make_abs(mnt, rel, abs, sizeof abs);
+  int rc = tmpfs_unlink(abs);
+  if (rc == TMPFS_EXTERNAL) {
+    if (redir && redir_cap > 0) t_copy_str(redir, redir_cap, abs);
+    return VFS_REDIRECT;
+  }
+  return rc;
+}
+
+static int tmpfs_vfs_rename(struct vfs_mount *mnt, const char *old_rel,
+                            const char *new_rel, int flags) {
+  char a[VFS_PATH_MAX], b[VFS_PATH_MAX];
+  t_make_abs(mnt, old_rel, a, sizeof a);
+  t_make_abs(mnt, new_rel, b, sizeof b);
+  return tmpfs_rename(a, b, flags);
+}
+
+static int tmpfs_vfs_link(struct vfs_mount *mnt, const char *old_rel,
+                          const char *new_rel) {
+  char a[VFS_PATH_MAX], b[VFS_PATH_MAX];
+  t_make_abs(mnt, old_rel, a, sizeof a);
+  t_make_abs(mnt, new_rel, b, sizeof b);
+  struct k_stat ks;
+  int rc = tmpfs_stat(a, 0, &ks);
+  if (rc == TMPFS_EXTERNAL) return -EXDEV;
+  if (rc) return rc;
+  rc = tmpfs_stat(b, 0, &ks);
+  if (rc == 0) return -EEXIST;
+  return -EPERM;
+}
+
+static int tmpfs_vfs_symlink(struct vfs_mount *mnt, const char *target,
+                             const char *link_rel, char *redir,
+                             int redir_cap) {
+  char abs[VFS_PATH_MAX];
+  t_make_abs(mnt, link_rel, abs, sizeof abs);
+  int rc = tmpfs_symlink(target, abs);
+  if (rc == TMPFS_EXTERNAL) {
+    if (redir && redir_cap > 0) t_copy_str(redir, redir_cap, abs);
+    return VFS_REDIRECT;
+  }
+  return rc;
+}
+
+static int tmpfs_vfs_readlink(struct vfs_mount *mnt, const char *rel, char *buf,
+                              int cap, int *len_out, char *redir,
+                              int redir_cap) {
+  char abs[VFS_PATH_MAX];
+  t_make_abs(mnt, rel, abs, sizeof abs);
+  int rc = tmpfs_readlink(abs, buf, cap, len_out);
+  if (rc == TMPFS_EXTERNAL) {
+    if (redir && redir_cap > 0) t_copy_str(redir, redir_cap, abs);
+    return VFS_REDIRECT;
+  }
+  return rc;
+}
+
+static int tmpfs_vfs_truncate(struct vfs_mount *mnt, const char *rel,
+                              int64_t len, char *redir, int redir_cap) {
+  char abs[VFS_PATH_MAX];
+  t_make_abs(mnt, rel, abs, sizeof abs);
+  int rc = tmpfs_truncate(abs, len);
+  if (rc == TMPFS_EXTERNAL) {
+    if (redir && redir_cap > 0) t_copy_str(redir, redir_cap, abs);
+    return VFS_REDIRECT;
+  }
+  return rc;
+}
+
+static int tmpfs_vfs_ftruncate(struct vfs_mount *mnt, struct file *f,
+                               int64_t len) {
+  (void)mnt;
+  return tmpfs_ftruncate(f, len);
+}
+
+static int tmpfs_vfs_fsync(struct vfs_mount *mnt, struct file *f) {
+  (void)mnt;
+  (void)f;
+  return 0;
+}
+
+static int tmpfs_vfs_getdents64(struct vfs_mount *mnt, struct file *f,
+                                void *ubuf, int bufsize) {
+  (void)mnt;
+  ylock_acquire(&f->lock);
+  int r = tmpfs_getdents64(f, ubuf, bufsize);
+  ylock_release(&f->lock);
+  return r;
+}
+
+static int tmpfs_vfs_read_dir(struct vfs_mount *mnt, const char *rel, int index,
+                              char *name, int ncap, uint8_t *attr,
+                              uint32_t *size, char *redir, int redir_cap) {
+  if (index < 0 || !name || ncap <= 0) return -1;
+  if (t_init_once() != 0) return -ENOMEM;
+  char abs[VFS_PATH_MAX];
+  t_make_abs(mnt, rel, abs, sizeof abs);
+  t_lock_acquire();
+  struct tres r;
+  int rc = t_walk(abs, 1, &r);
+  if (rc == TMPFS_EXTERNAL) {
+    t_lock_release();
+    if (redir && redir_cap > 0) t_copy_str(redir, redir_cap, abs);
+    return VFS_REDIRECT;
+  }
+  if (rc != 0 || r.node < 0 || T[r.node].type != TMPFS_T_DIR) {
+    t_lock_release();
+    return -1;
+  }
+  int seen = 0;
+  int found = -1;
+  for (int k = 0; k < TMPFS_MAX_NODES; k++) {
+    if (T[k].used && T[k].parent == r.node && k != r.node) {
+      if (seen++ == index) {
+        found = k;
+        break;
+      }
+    }
+  }
+  if (found < 0) {
+    t_lock_release();
+    return -1;
+  }
+  t_copy_str(name, ncap, t_name(&T[found]));
+  if (attr) *attr = (T[found].type == TMPFS_T_DIR) ? 0x10 : 0x20;
+  if (size)
+    *size = T[found].size > 0xFFFFFFFFull ? 0xFFFFFFFFu
+                                          : (uint32_t)T[found].size;
+  t_lock_release();
+  return 0;
+}
+
+static int tmpfs_vfs_chdir(struct vfs_mount *mnt, const char *rel,
+                           char *out_abs, int out_cap,
+                           char *redir, int redir_cap) {
+  char abs[VFS_PATH_MAX];
+  t_make_abs(mnt, rel, abs, sizeof abs);
+  int rc = tmpfs_chdir(abs);
+  if (rc == TMPFS_EXTERNAL) {
+    if (redir && redir_cap > 0) t_copy_str(redir, redir_cap, abs);
+    return VFS_REDIRECT;
+  }
+  if (rc == 0) t_copy_str(out_abs, out_cap, abs);
+  return rc;
+}
+
+static int tmpfs_vfs_statfs(struct vfs_mount *mnt, const char *rel,
+                            struct vfs_statfs *out) {
+  (void)mnt;
+  (void)rel;
+  if (!out) return -EINVAL;
+  struct tmpfs_statfs sf;
+  tmpfs_statfs(&sf);
+  out->f_type = TMPFS_MAGIC;
+  out->bsize = 4096;
+  out->blocks = sf.blocks;
+  out->bfree = sf.bfree;
+  out->bavail = sf.bfree;
+  out->files = sf.files;
+  out->ffree = sf.ffree;
+  out->fsid = K_DEV_TMPFS;
+  out->namelen = sf.namelen;
+  out->flags = 0x20 /* ST_NOSUID */ | 0x2 /* ST_NODEV */;
+  return 0;
+}
+
+static int tmpfs_vfs_read_image(struct vfs_mount *mnt, const char *rel,
+                                uint8_t **buf_out, uint32_t *size_out,
+                                uint32_t *pages_out, uint32_t max,
+                                char *redir, int redir_cap) {
+  char abs[VFS_PATH_MAX];
+  t_make_abs(mnt, rel, abs, sizeof abs);
+  int rc = tmpfs_read_image(abs, buf_out, size_out, pages_out, max);
+  if (rc == TMPFS_EXTERNAL) {
+    if (redir && redir_cap > 0) t_copy_str(redir, redir_cap, abs);
+    return VFS_REDIRECT;
+  }
+  return rc;
+}
+
+static int tmpfs_vfs_read_page(struct vfs_mount *mnt, struct vfs_vnode *vn,
+                               uint64_t off, void *page_buf) {
+  (void)mnt;
+  if (!vn || !page_buf) return -EINVAL;
+  if (t_init_once() != 0) return -ENOMEM;
+  t_lock_acquire();
+  int idx = -1;
+  for (int i = 0; i < TMPFS_MAX_NODES; i++) {
+    if (T[i].used && T[i].ino == vn->ino) {
+      idx = i;
+      break;
+    }
+  }
+  if (idx < 0) {
+    t_lock_release();
+    return -ENOENT;
+  }
+  struct tnode *n = &T[idx];
+  uint64_t fr = n->obj ? vm_object_peek(n->obj, off) : 0;
+  uint8_t *dst = (uint8_t *)page_buf;
+  if (fr) {
+    const uint8_t *src = T_KVA(fr);
+    for (int k = 0; k < FRAME_SIZE; k++) dst[k] = src[k];
+  } else {
+    for (int k = 0; k < FRAME_SIZE; k++) dst[k] = 0;
+  }
+  t_lock_release();
+  return FRAME_SIZE;
+}
+
+static int tmpfs_vfs_write_page(struct vfs_mount *mnt, struct vfs_vnode *vn,
+                                uint64_t off, const void *page_buf) {
+  (void)mnt;
+  if (!vn || !page_buf) return -EINVAL;
+  if (t_init_once() != 0) return -ENOMEM;
+  t_lock_acquire();
+  int idx = -1;
+  for (int i = 0; i < TMPFS_MAX_NODES; i++) {
+    if (T[i].used && T[i].ino == vn->ino) {
+      idx = i;
+      break;
+    }
+  }
+  if (idx < 0) {
+    t_lock_release();
+    return -ENOENT;
+  }
+  struct tnode *n = &T[idx];
+  if (!n->obj) {
+    n->obj = vm_object_create(VM_OBJ_MEMFD, 0);
+    if (!n->obj) {
+      t_lock_release();
+      return -ENOSPC;
+    }
+  }
+  uint64_t end = off + FRAME_SIZE;
+  if (end > vm_object_size(n->obj)) {
+    int tr = vm_object_truncate(n->obj, end);
+    if (tr) {
+      t_lock_release();
+      return tr;
+    }
+  }
+  uint64_t fr = vm_object_peek(n->obj, off);
+  if (!fr) {
+    uint64_t nf = frame_alloc_zeroed();
+    if (!nf) {
+      t_lock_release();
+      return -ENOSPC;
+    }
+    fr = vm_object_install_page(n->obj, off, nf);
+    if (!fr) {
+      t_lock_release();
+      return -ENOSPC;
+    }
+  }
+  uint8_t *dst = T_KVA(fr);
+  const uint8_t *src = (const uint8_t *)page_buf;
+  for (int k = 0; k < FRAME_SIZE; k++) dst[k] = src[k];
+  n->size = vm_object_size(n->obj);
+  n->mtime = n->ctime = t_now();
+  t_lock_release();
+  return FRAME_SIZE;
+}
+
+static struct vfs_fs_ops tmpfs_vfs_ops_rt;
+static volatile int tmpfs_vfs_ops_ready;
+
+const struct vfs_fs_ops *tmpfs_get_vfs_ops(void) {
+  if (!__atomic_load_n(&tmpfs_vfs_ops_ready, __ATOMIC_ACQUIRE)) {
+    static volatile int init_lock;
+    while (__atomic_exchange_n(&init_lock, 1, __ATOMIC_ACQUIRE)) {}
+    if (!tmpfs_vfs_ops_ready) {
+      tmpfs_vfs_ops_rt.unmount    = tmpfs_vfs_unmount;
+      tmpfs_vfs_ops_rt.open       = tmpfs_vfs_open;
+      tmpfs_vfs_ops_rt.close      = tmpfs_vfs_close;
+      tmpfs_vfs_ops_rt.read       = tmpfs_vfs_read;
+      tmpfs_vfs_ops_rt.write      = tmpfs_vfs_write;
+      tmpfs_vfs_ops_rt.pread      = tmpfs_vfs_pread;
+      tmpfs_vfs_ops_rt.pwrite     = tmpfs_vfs_pwrite;
+      tmpfs_vfs_ops_rt.stat       = tmpfs_vfs_stat;
+      tmpfs_vfs_ops_rt.fstat      = tmpfs_vfs_fstat;
+      tmpfs_vfs_ops_rt.setattr    = tmpfs_vfs_setattr;
+      tmpfs_vfs_ops_rt.fsetattr   = tmpfs_vfs_fsetattr;
+      tmpfs_vfs_ops_rt.access     = tmpfs_vfs_access;
+      tmpfs_vfs_ops_rt.mkdir      = tmpfs_vfs_mkdir;
+      tmpfs_vfs_ops_rt.rmdir      = tmpfs_vfs_rmdir;
+      tmpfs_vfs_ops_rt.unlink     = tmpfs_vfs_unlink;
+      tmpfs_vfs_ops_rt.rename     = tmpfs_vfs_rename;
+      tmpfs_vfs_ops_rt.link       = tmpfs_vfs_link;
+      tmpfs_vfs_ops_rt.symlink    = tmpfs_vfs_symlink;
+      tmpfs_vfs_ops_rt.readlink   = tmpfs_vfs_readlink;
+      tmpfs_vfs_ops_rt.truncate   = tmpfs_vfs_truncate;
+      tmpfs_vfs_ops_rt.ftruncate  = tmpfs_vfs_ftruncate;
+      tmpfs_vfs_ops_rt.fsync      = tmpfs_vfs_fsync;
+      tmpfs_vfs_ops_rt.getdents64 = tmpfs_vfs_getdents64;
+      tmpfs_vfs_ops_rt.read_dir   = tmpfs_vfs_read_dir;
+      tmpfs_vfs_ops_rt.chdir      = tmpfs_vfs_chdir;
+      tmpfs_vfs_ops_rt.statfs     = tmpfs_vfs_statfs;
+      tmpfs_vfs_ops_rt.read_image = tmpfs_vfs_read_image;
+      tmpfs_vfs_ops_rt.read_page  = tmpfs_vfs_read_page;
+      tmpfs_vfs_ops_rt.write_page = tmpfs_vfs_write_page;
+      __atomic_store_n(&tmpfs_vfs_ops_ready, 1, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&init_lock, 0, __ATOMIC_RELEASE);
+  }
+  return &tmpfs_vfs_ops_rt;
 }
