@@ -2,6 +2,7 @@
 
 #include "unit_test.h"
 #include "blk_cache.h"
+#include "page_cache.h"
 #include "vfs.h"
 #include "lock.h" /* lock-scope gate: see the end of run_all_unit_tests */
 
@@ -50,6 +51,7 @@ void run_all_unit_tests(void) {
      trap/virtio_blk and everything after run with the cache live for
      integration coverage, and the blk-cache suites below verify it. */
   blk_cache_init();
+  pcache_init();
   vfs_cache_init();
 
   process_test_suite();
@@ -61,6 +63,7 @@ void run_all_unit_tests(void) {
      defined here in blk_cache_test.c after the merge. */
   blk_cache_test_suite();
   vm_test_post_cache_suite();
+  page_cache_test_suite();
   blk_cache_press_suite();
   virtio_gpu_test_suite();
   gpu_abi_m2_test_suite(); /* P6: Venus ABI (docs/gpu-abi.md §10) */

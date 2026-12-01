@@ -18,7 +18,11 @@
 #include "frame.h"
 #include "kline.h"
 #include "lock.h"
+#include "page_cache.h"
+#include "vfs.h"
 #include "vm.h"
+
+extern int ext2v_mnt_file_size(struct vfs_mount *mnt, uint32_t ino, uint64_t *sz);
 
 #define E2O_MAX 256
 
@@ -110,9 +114,34 @@ static int writeback_obj(struct ext2_fs *fs, struct vm_object *o,
 
 /* ---- public ------------------------------------------------------------ */
 
+struct vm_object *ext2_obj_get_mnt(struct vfs_mount *mnt, uint32_t ino,
+                                   uint64_t cap, int wb) {
+  if (ino == 0 || cap == 0 || cap > VM_OBJ_MAX_BYTES) return 0;
+  cap = (cap + FRAME_SIZE - 1) & ~(uint64_t)(FRAME_SIZE - 1);
+  if (!mnt)
+    mnt = ext2v_ext_mount();
+  if (pcache_is_ready() && mnt) {
+    (void)wb;
+    uint64_t fsz = cap;
+    if (ext2v_mnt_file_size(mnt, ino, &fsz) != 0)
+      fsz = cap;
+    uint32_t mid = pcache_mount_id(mnt);
+    struct vm_object *o = pcache_get(mid, (uint64_t)ino, mnt, fsz, VM_OBJ_EXT2, 1);
+    if (!o)
+      return 0;
+    int cap_nf = (int)((cap + FRAME_SIZE - 1) / FRAME_SIZE);
+    if (cap_nf > o->nr_frames)
+      (void)vm_object_grow_cap(o, cap_nf, 1);
+    return o;
+  }
+  return ext2_obj_get(ino, cap, wb);
+}
+
 struct vm_object *ext2_obj_get(uint32_t ino, uint64_t cap, int wb) {
   if (ino == 0 || cap == 0 || cap > VM_OBJ_MAX_BYTES) return 0;
   cap = (cap + FRAME_SIZE - 1) & ~(uint64_t)(FRAME_SIZE - 1);
+  if (pcache_is_ready() && ext2v_ext_mount())
+    return ext2_obj_get_mnt(ext2v_ext_mount(), ino, cap, wb);
   e2o_init_once();
   ext2v_lock();
   int flush = ext2_obj_reap_locked();
@@ -215,6 +244,17 @@ uint64_t ext2_obj_page(struct vm_object *o, uint64_t off, int *err) {
 
 int ext2_obj_read(struct vm_object *o, uint64_t off, uint64_t dst) {
   if (!o || o->kind != VM_OBJ_EXT2 || !dst) return -EIO;
+  if (o->pc_mnt && o->pc_mnt->ops && o->pc_mnt->ops->read_page) {
+    struct vfs_vnode vn;
+    volatile uint8_t *zv = (volatile uint8_t *)&vn;
+    for (unsigned i = 0; i < sizeof(vn); i++) zv[i] = 0;
+    vn.mnt = o->pc_mnt;
+    vn.ino = o->ext2_ino ? o->ext2_ino : o->pc_file_key;
+    vn.size = o->size;
+    int rc = o->pc_mnt->ops->read_page(o->pc_mnt, &vn, off, phys_to_virt(dst));
+    if (rc < 0) return -EIO;
+    return off < o->size ? (int)FRAME_SIZE : 0;
+  }
   ext2v_lock();
   uint64_t size = 0;
   int rc = ext2_file_size(ext2v_fs(), o->ext2_ino, &size);
@@ -330,6 +370,8 @@ int ext2_obj_reap_locked(void) {
 }
 
 void ext2_obj_sync_all(void) {
+  if (pcache_is_ready())
+    (void)pcache_sync_all();
   if (!__atomic_load_n(&e2o_ready, __ATOMIC_ACQUIRE) ||
       !__atomic_load_n(&e2o_nwb, __ATOMIC_ACQUIRE))
     return;

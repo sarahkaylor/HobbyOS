@@ -39,7 +39,12 @@
 #include <stdint.h>
 
 struct vm_object;
+struct vfs_mount;
 
+/* Acquire (or create) the page-cache object for ext2 inode `ino` on `mnt`
+ * (or the default /EXT mount when mnt == 0). */
+struct vm_object *ext2_obj_get_mnt(struct vfs_mount *mnt, uint32_t ino,
+                                   uint64_t cap, int wb);
 /* Get-or-create the object for `ino` with at least `cap` bytes of page
  * capacity; one reference for the caller.  `wb` != 0 marks it for
  * write-back (a MAP_SHARED mapping through a writable fd).  NULL when the

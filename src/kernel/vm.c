@@ -27,6 +27,7 @@
 #include "lock.h"
 #include "nfs.h" /* L54: VM_OBJ_NFS page source */
 #include "ext2_obj.h" /* cp/ext2b: VM_OBJ_EXT2 page source */
+#include "page_cache.h" /* Unified VFS + VM Page Cache */
 #include "process.h"
 #include "virtio_gpu.h" /* GB-025 / M3: the scanout framebuffer address */
 #include "vdisplay.h"   /* L84: a hosted process maps its private surface */
@@ -674,6 +675,10 @@ static int obj_frames_for(int nf) {
   return (int)(((uint64_t)nf * sizeof(uint64_t)) / FRAME_SIZE) + 1;
 }
 
+static int obj_meta_frames_for(int nf) {
+  return (int)(((uint64_t)nf * sizeof(uint32_t)) / FRAME_SIZE) + 1;
+}
+
 struct vm_object *vm_object_create(int kind, uint64_t size) {
   vm_lock_init_once();
   if (size > VM_OBJ_MAX_BYTES)
@@ -714,7 +719,18 @@ struct vm_object *vm_object_create(int kind, uint64_t size) {
   o->nr_frames = nf;
   o->arr_frames = af;
   o->frames = arr;
+  o->file_start_cluster = 0;
+  o->nfs_mount_idx = 0;
+  o->nfs_fh_len = 0;
+  o->ext2_ino = 0;
   o->wgen = 0;
+  o->pc_mount_id = 0;
+  o->pc_file_key = 0;
+  o->pc_mnt = 0;
+  o->pc_meta = 0;
+  o->pc_meta_frames = 0;
+  o->pc_slot = -1;
+  o->pc_dirty_pages = 0;
   vm_lock_rel(flags);
   return o;
 }
@@ -734,6 +750,10 @@ static void vm_object_free_locked(struct vm_object *o) {
     for (int i = 0; i < o->arr_frames; i++)
       frame_free(virt_to_phys(o->frames) + (uint64_t)i * FRAME_SIZE);
   }
+  if (o->pc_meta) {
+    for (int i = 0; i < o->pc_meta_frames; i++)
+      frame_free(virt_to_phys(o->pc_meta) + (uint64_t)i * FRAME_SIZE);
+  }
   o->used = 0;
   o->refs = 0;
   o->kind = 0;
@@ -742,6 +762,13 @@ static void vm_object_free_locked(struct vm_object *o) {
   o->nr_frames = 0;
   o->arr_frames = 0;
   o->frames = 0;
+  o->pc_mount_id = 0;
+  o->pc_file_key = 0;
+  o->pc_mnt = 0;
+  o->pc_meta = 0;
+  o->pc_meta_frames = 0;
+  o->pc_slot = -1;
+  o->pc_dirty_pages = 0;
 }
 
 static void vm_object_ref_locked(struct vm_object *o) {
@@ -784,8 +811,12 @@ void vm_object_unref(struct vm_object *o) {
      [LOCKHEALTH-IRQOFF] worst_lock=vm_lock); a 1 GiB one would be ~5x. */
   uint64_t *arr = o->frames;
   int af = o->arr_frames;
+  uint32_t *marr = o->pc_meta;
+  int maf = o->pc_meta_frames;
   o->frames = 0;
   o->arr_frames = 0;
+  o->pc_meta = 0;
+  o->pc_meta_frames = 0;
   vm_object_free_locked(o); /* no array left: only resets the slot */
   vm_lock_rel(flags);
   if (arr) {
@@ -796,6 +827,8 @@ void vm_object_unref(struct vm_object *o) {
     for (int i = 0; i < af; i++)
       frame_free(virt_to_phys(arr) + (uint64_t)i * FRAME_SIZE);
   }
+  if (marr)
+    pcache_free_meta_arr(marr, maf);
 }
 
 uint64_t vm_object_page_locked(struct vm_object *o, uint64_t off) {
@@ -1016,6 +1049,31 @@ int vm_object_truncate(struct vm_object *o, uint64_t size) {
     o->frames = narr;
     o->arr_frames = naf;
   }
+  if (o->pc_meta) {
+    uint64_t mcap = (uint64_t)o->pc_meta_frames * (FRAME_SIZE / sizeof(uint32_t));
+    if ((uint64_t)nnf > mcap) {
+      int nmf = obj_meta_frames_for(nnf);
+      if (nmf < 2 * o->pc_meta_frames) {
+        int dbl = 2 * o->pc_meta_frames;
+        int maxmf = obj_meta_frames_for((int)VM_OBJ_MAX_FRAMES);
+        nmf = dbl < maxmf ? dbl : maxmf;
+        if (nmf < obj_meta_frames_for(nnf)) nmf = obj_meta_frames_for(nnf);
+      }
+      uint64_t nma = frame_alloc_contig(nmf);
+      if (!nma) {
+        vm_lock_rel(flags);
+        return -ENOMEM;
+      }
+      vm_obj_zero(nma, (uint64_t)nmf * FRAME_SIZE);
+      uint32_t *nm = (uint32_t *)phys_to_virt(nma);
+      for (uint64_t i = 0; i < mcap; i++)
+        nm[i] = o->pc_meta[i];
+      for (int i = 0; i < o->pc_meta_frames; i++)
+        frame_free(virt_to_phys(o->pc_meta) + (uint64_t)i * FRAME_SIZE);
+      o->pc_meta = nm;
+      o->pc_meta_frames = nmf;
+    }
+  }
   int old_nf = o->nr_frames;
   if (nnf >= old_nf) {
     /* Grow.  A frame still parked by a shrink whose second phase has not
@@ -1074,6 +1132,212 @@ uint64_t vm_object_size(struct vm_object *o) {
   uint64_t s = o->used ? o->size : 0;
   vm_lock_rel(flags);
   return s;
+}
+
+int vm_object_grow_cap(struct vm_object *o, int min_nr_frames, int need_meta) {
+  if (!o || min_nr_frames < 0 || (uint64_t)min_nr_frames > VM_OBJ_MAX_FRAMES)
+    return -EINVAL;
+  vm_lock_init_once();
+
+  for (;;) {
+    uint64_t flags = vm_lock_acq(__LINE__);
+    if (!o->used) {
+      vm_lock_rel(flags);
+      return -EINVAL;
+    }
+    uint64_t fcap = o->frames ? (uint64_t)o->arr_frames * (FRAME_SIZE / sizeof(uint64_t)) : 0;
+    uint64_t mcap = o->pc_meta ? (uint64_t)o->pc_meta_frames * (FRAME_SIZE / sizeof(uint32_t)) : 0;
+    int need_f = (uint64_t)min_nr_frames > fcap;
+    int need_m = need_meta && (!o->pc_meta || (uint64_t)min_nr_frames > mcap);
+    if (!need_f && !need_m) {
+      if (min_nr_frames > o->nr_frames)
+        o->nr_frames = min_nr_frames;
+      vm_lock_rel(flags);
+      return 0;
+    }
+    int cur_af = o->arr_frames;
+    int cur_mf = o->pc_meta_frames;
+    vm_lock_rel(flags);
+
+    uint64_t *new_arr = 0;
+    int naf = 0;
+    if (need_f) {
+      int tgt = min_nr_frames > 0 ? min_nr_frames : 1;
+      naf = obj_frames_for(tgt);
+      if (cur_af > 0 && naf < 2 * cur_af) {
+        int maxaf = obj_frames_for((int)VM_OBJ_MAX_FRAMES);
+        int dbl = 2 * cur_af;
+        naf = dbl < maxaf ? dbl : maxaf;
+        if (naf < obj_frames_for(tgt)) naf = obj_frames_for(tgt);
+      }
+      uint64_t na = frame_alloc_contig(naf);
+      if (!na)
+        return -ENOMEM;
+      vm_obj_zero(na, (uint64_t)naf * FRAME_SIZE);
+      new_arr = (uint64_t *)phys_to_virt(na);
+    }
+
+    uint32_t *new_m = 0;
+    int nmf = 0;
+    if (need_m) {
+      int tgt = min_nr_frames > 0 ? min_nr_frames : 1;
+      nmf = obj_meta_frames_for(tgt);
+      if (cur_mf > 0 && nmf < 2 * cur_mf) {
+        int maxmf = obj_meta_frames_for((int)VM_OBJ_MAX_FRAMES);
+        int dbl = 2 * cur_mf;
+        nmf = dbl < maxmf ? dbl : maxmf;
+        if (nmf < obj_meta_frames_for(tgt)) nmf = obj_meta_frames_for(tgt);
+      }
+      uint64_t nma = frame_alloc_contig(nmf);
+      if (!nma) {
+        for (int i = 0; new_arr && i < naf; i++)
+          frame_free(virt_to_phys(new_arr) + (uint64_t)i * FRAME_SIZE);
+        return -ENOMEM;
+      }
+      vm_obj_zero(nma, (uint64_t)nmf * FRAME_SIZE);
+      new_m = (uint32_t *)phys_to_virt(nma);
+    }
+
+    uint64_t *free_arr = 0;
+    int free_af = 0;
+    uint32_t *free_m = 0;
+    int free_mf = 0;
+    flags = vm_lock_acq(__LINE__);
+    if (!o->used) {
+      vm_lock_rel(flags);
+      for (int i = 0; new_arr && i < naf; i++)
+        frame_free(virt_to_phys(new_arr) + (uint64_t)i * FRAME_SIZE);
+      if (new_m)
+        pcache_free_meta_arr(new_m, nmf);
+      return -EINVAL;
+    }
+    fcap = o->frames ? (uint64_t)o->arr_frames * (FRAME_SIZE / sizeof(uint64_t)) : 0;
+    mcap = o->pc_meta ? (uint64_t)o->pc_meta_frames * (FRAME_SIZE / sizeof(uint32_t)) : 0;
+    if (new_arr) {
+      if ((uint64_t)min_nr_frames <= fcap) {
+        free_arr = new_arr;
+        free_af = naf;
+      } else {
+        for (uint64_t i = 0; o->frames && i < fcap; i++)
+          new_arr[i] = o->frames[i];
+        free_arr = o->frames;
+        free_af = o->arr_frames;
+        o->frames = new_arr;
+        o->arr_frames = naf;
+      }
+    }
+    if (new_m) {
+      if (o->pc_meta && (uint64_t)min_nr_frames <= mcap) {
+        free_m = new_m;
+        free_mf = nmf;
+      } else {
+        for (uint64_t i = 0; o->pc_meta && i < mcap; i++)
+          new_m[i] = o->pc_meta[i];
+        free_m = o->pc_meta;
+        free_mf = o->pc_meta_frames;
+        o->pc_meta = new_m;
+        o->pc_meta_frames = nmf;
+      }
+    }
+    if (min_nr_frames > o->nr_frames)
+      o->nr_frames = min_nr_frames;
+    vm_lock_rel(flags);
+
+    for (int i = 0; free_arr && i < free_af; i++)
+      frame_free(virt_to_phys(free_arr) + (uint64_t)i * FRAME_SIZE);
+    if (free_m)
+      pcache_free_meta_arr(free_m, free_mf);
+    return 0;
+  }
+}
+
+void vm_object_set_size(struct vm_object *o, uint64_t size) {
+  if (!o)
+    return;
+  vm_lock_init_once();
+  uint64_t flags = vm_lock_acq(__LINE__);
+  if (o->used) {
+    int nf = (int)((size + FRAME_SIZE - 1) / FRAME_SIZE);
+    if (nf > o->nr_frames) {
+      uint64_t fcap = o->frames ? (uint64_t)o->arr_frames * (FRAME_SIZE / sizeof(uint64_t)) : 0;
+      if ((uint64_t)nf <= fcap)
+        o->nr_frames = nf;
+    }
+    o->size = size;
+  }
+  vm_lock_rel(flags);
+}
+
+int vm_object_page_is_mapped(struct vm_object *o, uint64_t off, uint64_t expected_fr) {
+  if (!o || !expected_fr)
+    return 0;
+  vm_lock_init_once();
+  uint64_t flags = vm_lock_acq(__LINE__);
+  int mapped = 0;
+  if (o->used) {
+    for (int t = 0; t < MAX_PROCESSES && !mapped; t++) {
+      struct addr_space *as = &vm_as_pool[t];
+      if (as->ver != AS_V2 || !as->regions)
+        continue;
+      for (int k = 0; k < as->nr; k++) {
+        struct vm_region *r = &as->regions[k];
+        if (r->obj != o)
+          continue;
+        if (off < r->obj_off || off >= r->obj_off + r->len)
+          continue;
+        uint64_t va = r->base + (off - r->obj_off);
+        uint64_t leaf = 0;
+        if (vm_arch_walk(as, va, &leaf) == 0 &&
+            vm_arch_leaf_phys(leaf) == expected_fr) {
+          mapped = 1;
+          break;
+        }
+      }
+    }
+  }
+  vm_lock_rel(flags);
+  return mapped;
+}
+
+void vm_object_wrprotect_page(struct vm_object *o, uint64_t off, uint64_t expected_fr) {
+  if (!o || !expected_fr)
+    return;
+  vm_lock_init_once();
+  uint64_t touched[(MAX_PROCESSES + 63) / 64];
+  for (unsigned k = 0; k < sizeof touched / sizeof touched[0]; k++)
+    touched[k] = 0;
+  int any = 0;
+  uint64_t flags = vm_lock_acq(__LINE__);
+  if (o->used) {
+    for (int t = 0; t < MAX_PROCESSES; t++) {
+      struct addr_space *as = &vm_as_pool[t];
+      if (as->ver != AS_V2 || !as->regions)
+        continue;
+      for (int k = 0; k < as->nr; k++) {
+        struct vm_region *r = &as->regions[k];
+        if (r->obj != o || (r->flags & VM_MAP_PRIVATE))
+          continue;
+        if (off < r->obj_off || off >= r->obj_off + r->len)
+          continue;
+        uint64_t va = r->base + (off - r->obj_off);
+        uint64_t leaf = 0;
+        if (vm_arch_walk(as, va, &leaf) == 0 &&
+            vm_arch_leaf_phys(leaf) == expected_fr &&
+            vm_arch_leaf_writable(leaf)) {
+          vm_arch_prot(as, va, (uint16_t)(r->prot & ~VM_PROT_WRITE));
+          touched[t / 64] |= 1ULL << (t % 64);
+          any = 1;
+        }
+      }
+    }
+  }
+  vm_lock_rel(flags);
+  if (any) {
+    for (int t = 0; t < MAX_PROCESSES; t++) {
+      if (touched[t / 64] & (1ULL << (t % 64)))
+        vm_arch_shootdown(&vm_as_pool[t]);
+    }
+  }
 }
 
 int vm_object_add_seals(struct vm_object *o, uint64_t seals) {
@@ -2349,7 +2613,7 @@ static uint64_t vm_data_page_rescue(struct vm_object *o, uint64_t off) {
 }
 
 static int vm_file_obj_materialize_once(struct addr_space *as, uint64_t a,
-                                        int cow, int who) {
+                                        int cow, int for_write, int who) {
   struct vm_object *o = 0;
   uint64_t off = 0;
   uint64_t fl = vm_lock_acq(__LINE__);
@@ -2365,14 +2629,28 @@ static int vm_file_obj_materialize_once(struct addr_space *as, uint64_t a,
   off = (a - r->base) + r->obj_off;
   int is_exec = (r->prot & VM_PROT_EXEC) != 0;
   int pub_priv = (r->flags & VM_MAP_PRIVATE) != 0; /* for the row */
+  int within = (off / FRAME_SIZE) < (uint64_t)o->nr_frames;
   vm_object_ref_locked(o); /* hold it across the unlocked disk read */
   vm_lock_rel(fl);
 
   uint64_t t_io = pf_tsc(); /* H7-fault: the page's source, cache or device */
   int src_err = 0; /* cp-pagein: why a 0 source is 0 (-ENOMEM or -EIO) */
-  uint64_t src = (o->kind == VM_OBJ_NFS)    ? nfs_obj_page(o, off, &src_err)
-                 : (o->kind == VM_OBJ_EXT2) ? ext2_obj_page(o, off, &src_err) /* cp/ext2b */
-                                            : file_obj_page(o, off, &src_err);
+  uint64_t src = 0;
+  int used_pcache = 0;
+  if (within) {
+    if (o->pc_slot >= 0) {
+      src_err = pcache_fault_page(o, off / FRAME_SIZE,
+                                  (!pub_priv && for_write), &src);
+      if (src_err == 0 && src)
+        used_pcache = 1;
+      else
+        src = 0;
+    } else {
+      src = (o->kind == VM_OBJ_NFS)    ? nfs_obj_page(o, off, &src_err)
+            : (o->kind == VM_OBJ_EXT2) ? ext2_obj_page(o, off, &src_err) /* cp/ext2b */
+                                       : file_obj_page(o, off, &src_err);
+    }
+  }
   pfstat_io(pf_tsc() - t_io);
   uint64_t priv = 0;
   int beyond_eof = 0;
@@ -2514,6 +2792,10 @@ static int vm_file_obj_materialize_once(struct addr_space *as, uint64_t a,
       /* An object frame in a private region is never handed out writable:
          the first write faults here and becomes a private copy. */
       lp = (uint16_t)(lp & ~VM_PROT_WRITE);
+    } else if (used_pcache && (lp & VM_PROT_WRITE) && !for_write) {
+      /* Clean MAP_SHARED page-cache frame: map read-only first so first store
+         faults and marks PC_PAGE_DIRTY before upgrading to writable. */
+      lp = (uint16_t)(lp & ~VM_PROT_WRITE);
     }
     if (vm_arch_map(as, a, phys, lp, lk) != 0) {
       rc = -ENOMEM;
@@ -2531,6 +2813,8 @@ static int vm_file_obj_materialize_once(struct addr_space *as, uint64_t a,
     }
   }
   vm_lock_rel(fl);
+  if (used_pcache)
+    pcache_unpin_page(o, off / FRAME_SIZE);
 
   if (pub_ok)
     vm_pub_note(as, a, off, pub_prot, pub_priv,
@@ -2620,8 +2904,8 @@ static uint64_t vm_pagein_unpark(void) {
 }
 
 static int vm_file_obj_materialize(struct addr_space *as, uint64_t a,
-                                   int cow, int who) {
-  int rc = vm_file_obj_materialize_once(as, a, cow, who);
+                                   int cow, int for_write, int who) {
+  int rc = vm_file_obj_materialize_once(as, a, cow, for_write, who);
   if (rc != -ENOMEM)
     return rc;
   uint32_t ev = __atomic_add_fetch(&vm_pagein_nomem_n, 1, __ATOMIC_RELAXED);
@@ -2631,9 +2915,9 @@ static int vm_file_obj_materialize(struct addr_space *as, uint64_t a,
     if (round == 1)
       unparked += vm_pagein_unpark();
     else
-      dropped += file_obj_reclaim_unmapped();
+      dropped += file_obj_reclaim_unmapped() + (int)pcache_evict_pages(64);
     rounds = round;
-    rc = vm_file_obj_materialize_once(as, a, cow, who);
+    rc = vm_file_obj_materialize_once(as, a, cow, for_write, who);
   }
   if (rc == -ENOMEM)
     __atomic_add_fetch(&vm_pagein_nomem_failed, 1, __ATOMIC_RELAXED);
@@ -2993,7 +3277,7 @@ int vm_touch(struct process *p, uint64_t va, uint64_t len, int write) {
         int is_exec = (r->prot & VM_PROT_EXEC) != 0;
         int cow = (write || is_exec) && (r->flags & VM_MAP_PRIVATE);
         vm_lock_rel(fl);
-        int mrc = vm_file_obj_materialize(as, a, cow, VM_PW_TOUCH_OBJ);
+        int mrc = vm_file_obj_materialize(as, a, cow, write, VM_PW_TOUCH_OBJ);
         if (mrc != 0)
           return (mrc == -ENOMEM) ? -2 : -1;
         /* C1-pe: look at this page again -- the fill maps nothing when the
@@ -3083,6 +3367,32 @@ int vm_touch(struct process *p, uint64_t va, uint64_t len, int write) {
          stop translating this VA to the object's frame first (V3). */
       vm_lock_rel(fl);
       vm_cow_shootdown(as, p->pid, a, okind, ooff, 1);
+      retouch = 0;
+      continue;
+    } else if (write && r->obj && !(r->flags & VM_MAP_PRIVATE) &&
+               r->obj->pc_slot >= 0 && vm_touch_leaf_ro_locked(as, a)) {
+      struct vm_object *o = r->obj;
+      uint64_t pidx = ((a - r->base) + r->obj_off) / FRAME_SIZE;
+      uint16_t want_prot = r->prot;
+      uint64_t leaf = 0;
+      (void)vm_arch_walk(as, a, &leaf);
+      vm_object_ref_locked(o);
+      vm_lock_rel(fl);
+
+      pcache_mark_dirty(o, pidx);
+
+      fl = vm_lock_acq(__LINE__);
+      struct vm_region *r2 = vm_region_find(as, a);
+      uint64_t leaf2 = 0;
+      if (as->ver == AS_V2 && r2 && r2->obj == o &&
+          !(r2->flags & VM_MAP_PRIVATE) && (r2->prot & VM_PROT_WRITE) &&
+          vm_arch_walk(as, a, &leaf2) == 0 &&
+          vm_arch_leaf_phys(leaf2) == vm_arch_leaf_phys(leaf)) {
+        vm_arch_prot(as, a, want_prot);
+      }
+      vm_lock_rel(fl);
+      vm_arch_flush_va(as, a);
+      vm_object_unref(o);
       retouch = 0;
       continue;
     }
@@ -3962,6 +4272,34 @@ static int vm_handle_fault_body(struct process *grp, uint64_t va, int write,
       return 0; /* retry the instruction against the private copy */
     }
   }
+  if (write && r->obj && !(r->flags & VM_MAP_PRIVATE) &&
+      r->obj->pc_slot >= 0) {
+    uint64_t leaf = 0;
+    if (vm_arch_walk(as, a, &leaf) == 0 && !vm_arch_leaf_writable(leaf)) {
+      struct vm_object *o = r->obj;
+      uint64_t pidx = ((a - r->base) + r->obj_off) / FRAME_SIZE;
+      uint16_t want_prot = r->prot;
+      vm_object_ref_locked(o);
+      vm_lock_rel(fl);
+
+      pcache_mark_dirty(o, pidx);
+
+      fl = vm_lock_acq(__LINE__);
+      struct vm_region *r2 = vm_region_find(as, a);
+      uint64_t leaf2 = 0;
+      if (as->ver == AS_V2 && r2 && r2->obj == o &&
+          !(r2->flags & VM_MAP_PRIVATE) && (r2->prot & VM_PROT_WRITE) &&
+          vm_arch_walk(as, a, &leaf2) == 0 &&
+          vm_arch_leaf_phys(leaf2) == vm_arch_leaf_phys(leaf)) {
+        vm_arch_prot(as, a, want_prot);
+      }
+      vm_fault_resolved(as);
+      vm_lock_rel(fl);
+      vm_arch_flush_va(as, a);
+      vm_object_unref(o);
+      return 0;
+    }
+  }
 
   if (vm_arch_walk(as, a, 0) == 0) {
     /* w5 (iv): the leaf IS present and (checked above) permissive, yet
@@ -4227,7 +4565,7 @@ static int vm_handle_fault_body(struct process *grp, uint64_t va, int write,
                 : r->obj->kind == VM_OBJ_EXT2 ? PFK_EXT2
                                               : PFK_FAT);
     vm_lock_rel(fl);
-    int mrc = vm_file_obj_materialize(as, a, cow, VM_PW_FAULT_OBJ);
+    int mrc = vm_file_obj_materialize(as, a, cow, write, VM_PW_FAULT_OBJ);
     if (mrc != 0) {
       if (mrc == -EIO)
         return vm_page_io_error(as, a, why);
@@ -5264,6 +5602,7 @@ int64_t vm_mmap(struct process *grp, uint64_t addr, uint64_t len, uint16_t prot,
   int file_backed = 0; /* obj carries one reference for this call */
   int nfs_backed = 0;  /* L54: VM_OBJ_NFS instead of VM_OBJ_FILE */
   int ext2_backed = 0; /* cp/ext2b: VM_OBJ_EXT2 */
+  struct vfs_mount *e_mnt = 0;
   uint32_t e_ino = 0;
   uint64_t e_cap = 0;
   int e_wb = 0;
@@ -5354,7 +5693,7 @@ int64_t vm_mmap(struct process *grp, uint64_t addr, uint64_t len, uint16_t prot,
       uint64_t esize = 0;
       uint32_t eoflags = 0;
       if (file_fat16_ident(grp, fd, &f_cluster, &f_size) != 0) {
-        if (file_ext2_ident(grp, fd, &e_ino, &esize, &eoflags) == 0) {
+        if (file_ext2_ident_mnt(grp, fd, &e_mnt, &e_ino, &esize, &eoflags) == 0) {
           ext2_backed = 1; /* cp/ext2b */
         } else {
         /* L54: a regular NFS file maps through the NFS page cache.  Mono's
@@ -5530,7 +5869,7 @@ int64_t vm_mmap(struct process *grp, uint64_t addr, uint64_t len, uint16_t prot,
     }
   }
   if (ext2_backed) {
-    obj = ext2_obj_get(e_ino, e_cap, e_wb); /* cp/ext2b */
+    obj = ext2_obj_get_mnt(e_mnt, e_ino, e_cap, e_wb); /* cp/ext2b */
     if (!obj)
       return -ENOMEM;
   }
@@ -6127,9 +6466,15 @@ int vm_mprotect(struct process *grp, uint64_t addr, uint64_t len, uint16_t prot)
          text PROT_READ, mprotect it PROT_READ|PROT_WRITE for relocations,
          then mprotect it back with no shared text ever dirtied. */
       struct vm_region *mr = vm_region_find(as, a);
+      uint64_t cur_leaf = 0;
+      int have_cur = (vm_arch_walk(as, a, &cur_leaf) == 0);
       if (mr && (lp & VM_PROT_WRITE) && mr->obj &&
           (mr->flags & VM_MAP_PRIVATE) &&
           vm_page_is_obj_frame_locked(as, mr, a, 0))
+        lp = (uint16_t)(lp & ~VM_PROT_WRITE);
+      else if (mr && (lp & VM_PROT_WRITE) && mr->obj &&
+               !(mr->flags & VM_MAP_PRIVATE) && mr->obj->pc_slot >= 0 &&
+               have_cur && !vm_arch_leaf_writable(cur_leaf))
         lp = (uint16_t)(lp & ~VM_PROT_WRITE);
       vm_arch_prot(as, a, lp);
     }
@@ -6441,7 +6786,7 @@ int vm_as_clone_into(struct addr_space *src, struct addr_space *dst) {
           if (objfr && lphys == objfr) {
             phys = objfr; /* same backing frame, shared leaf */
             mkind = VMK_SHARED;
-            if (priv_obj)
+            if (priv_obj || (r.obj->pc_slot >= 0 && !vm_arch_leaf_writable(leaf)))
               mprot = (uint16_t)(mprot & ~VM_PROT_WRITE);
           } else if (!objfr && !priv_obj) {
             phys = vm_object_page_locked(r.obj, (a - r.base) + r.obj_off);

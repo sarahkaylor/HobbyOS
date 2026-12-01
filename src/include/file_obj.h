@@ -56,6 +56,12 @@ int file_nfs_ident(struct process *p, int fd, int *mount_idx,
  * -ENOTSUP for any other fd type.  The page cache is ext2_obj.h. */
 int file_ext2_ident(struct process *p, int fd, uint32_t *ino, uint64_t *size,
                     uint32_t *oflags);
+struct vfs_mount;
+int file_ext2_ident_mnt(struct process *p, int fd, struct vfs_mount **mnt_out,
+                        uint32_t *ino, uint64_t *size, uint32_t *oflags);
+
+/* Exported to page_cache.c: read one page of an NFS object straight into kbuf. */
+int nfs_obj_read_page(struct vm_object *o, uint64_t off, void *page_buf);
 
 /* --- /dev/fb0 (GB-025 / M3, implemented in fs.c) -----------------------
  * 1 when `fd` is the framebuffer node opened from /dev/fb0.  vm_mmap maps

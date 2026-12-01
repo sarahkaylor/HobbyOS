@@ -52,14 +52,29 @@ void blk_cache_init(void);
 /* 1 once blk_cache_init() has run (read-only probe for hot paths). */
 int blk_cache_is_ready(void);
 
+/* Supported device IDs for multi-disk caching. */
+#define BLK_CACHE_DEV_BOOT 0
+#define BLK_CACHE_DEV_DATA 1
+
 /* Read `count` sectors from `sector` into `buf` (count 0 means 1, like the
  * raw driver).  Returns 0 on success, -1 on device error.  This is the
  * function virtio_blk_read_sector() routes to when the cache is ready. */
 int blk_cache_read(uint64_t sector, void *buf, uint32_t count);
 
+/* Device-qualified read/invalidate (dev_id: BLK_CACHE_DEV_BOOT=0 or DATA=1). */
+int blk_cache_read_dev(int dev_id, uint64_t sector, void *buf, uint32_t count);
+
 /* Drop cached copies of [sector, sector+count) (count 0: no-op).  Called
  * by virtio_blk_write_sector() AFTER the device write committed. */
 void blk_cache_invalidate(uint64_t sector, uint32_t count);
+void blk_cache_invalidate_dev(int dev_id, uint64_t sector, uint32_t count);
+
+/* Zero-copy / direct-frame fill helper for unmapped block/page-cache I/O:
+ * serves clean hits from blk_cache if already cached, and reads missing
+ * sectors straight into phys_to_virt(phys_frame) without double-buffering
+ * new entries into blk_cache.  Returns 0 on success, -1 on error. */
+int blk_cache_read_into_frame(int dev_id, uint64_t sector, uint64_t phys_frame,
+                              uint32_t sectors);
 
 /* Reclaim: discard up to `want` cached units, freeing their frames back to
  * the frame allocator.  Returns the number evicted (0 when not ready or
