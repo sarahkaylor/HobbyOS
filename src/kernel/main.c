@@ -18,6 +18,7 @@
 #include "arch/cpu.h"
 #include "lock.h"
 #include "blk_cache.h"
+#include "page_cache.h"
 #ifdef __x86_64__
 #include "nv_priv.h"
 #endif
@@ -558,6 +559,7 @@ void main(void) {
      they assert on. */
 #ifndef KERNEL_MODE_UNIT_TEST
   blk_cache_init();
+  pcache_init();
   {
     extern void vfs_cache_init(void);
     vfs_cache_init();

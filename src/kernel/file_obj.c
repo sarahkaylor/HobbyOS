@@ -22,8 +22,10 @@
 #include "errno.h"
 #include "fat16.h"
 #include "frame.h"
+#include "kmem.h"
 #include "lock.h"
 #include "nfs.h"  /* L54: VM_OBJ_NFS page source */
+#include "page_cache.h"
 #include "vm.h"
 
 extern void uart_print_hex(uint64_t val);
@@ -80,6 +82,17 @@ struct vm_object *file_obj_get(uint16_t start_cluster, uint32_t file_size) {
    * the file has no data yet. */
   if (start_cluster == 0 || file_size == 0 || file_size > VM_OBJ_MAX_BYTES)
     return 0;
+  if (pcache_is_ready()) {
+    struct vm_object *po =
+        pcache_get(PCACHE_DOM_FAT16, (uint64_t)start_cluster, 0,
+                   (uint64_t)file_size, VM_OBJ_FILE, 1);
+    if (po) {
+      po->file_start_cluster = start_cluster;
+      if (po->size != (uint64_t)file_size)
+        (void)pcache_truncate(po, (uint64_t)file_size);
+    }
+    return po;
+  }
   file_obj_init_once();
 
   uint64_t fl = spinlock_acquire_irqsave(&file_obj_lock);
@@ -157,6 +170,14 @@ static void file_obj_drop_locked(int i) {
 }
 
 void file_obj_invalidate(uint16_t start_cluster, uint32_t file_size) {
+  if (pcache_is_ready() && start_cluster) {
+    struct vm_object *po =
+        pcache_lookup(PCACHE_DOM_FAT16, (uint64_t)start_cluster);
+    if (po) {
+      (void)pcache_invalidate_obj(po, 1);
+      vm_object_unref(po);
+    }
+  }
   file_obj_init_once();
   uint64_t fl = spinlock_acquire_irqsave(&file_obj_lock);
   for (int i = 0; i < VM_OBJ_MAX; i++) {
@@ -169,6 +190,8 @@ void file_obj_invalidate(uint16_t start_cluster, uint32_t file_size) {
 }
 
 void file_obj_invalidate_all(void) {
+  if (pcache_is_ready())
+    (void)pcache_invalidate_mount(PCACHE_DOM_FAT16, 1);
   file_obj_init_once();
   uint64_t fl = spinlock_acquire_irqsave(&file_obj_lock);
   for (int i = 0; i < VM_OBJ_MAX; i++) {
@@ -450,12 +473,42 @@ static int nfs_fh_eq(const struct nfs_fh *a, const struct nfs_fh *b) {
   return 1;
 }
 
+static uint64_t nfs_fh_key(const struct nfs_fh *fh) {
+  uint64_t h = 14695981039346656037ULL;
+  for (uint32_t i = 0; i < fh->len; i++) {
+    h ^= (uint64_t)fh->data[i];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
 struct vm_object *nfs_obj_get(int mount_idx, const struct nfs_fh *fh,
                               uint32_t size) {
   if (!fh || fh->len == 0 || fh->len > NFS_FH_MAX || mount_idx < 0)
     return 0;
   if (size == 0 || size > VM_OBJ_MAX_BYTES)
     return 0;
+  if (pcache_is_ready() && mount_idx < 256) {
+    uint32_t dom = PCACHE_DOM_NFS_BASE + (uint32_t)mount_idx;
+    uint64_t fkey = nfs_fh_key(fh);
+    struct vm_object *po =
+        pcache_get(dom, fkey, 0, (uint64_t)size, VM_OBJ_NFS, 1);
+    if (po) {
+      if (po->nfs_fh_len == 0) {
+        po->nfs_mount_idx = (uint8_t)mount_idx;
+        po->nfs_fh_len = (uint8_t)fh->len;
+        for (uint32_t i = 0; i < fh->len; i++)
+          po->nfs_fh[i] = fh->data[i];
+      }
+      struct nfs_fh pfh;
+      pfh.len = po->nfs_fh_len;
+      for (uint32_t i = 0; i < pfh.len && i < NFS_FH_MAX; i++)
+        pfh.data[i] = po->nfs_fh[i];
+      if (po->nfs_mount_idx == (uint8_t)mount_idx && nfs_fh_eq(&pfh, fh))
+        return po;
+      vm_object_unref(po);
+    }
+  }
   nfs_obj_init_once();
 
   uint64_t fl = spinlock_acquire_irqsave(&nfs_obj_lock);
@@ -555,6 +608,43 @@ struct vm_object *nfs_obj_get(int mount_idx, const struct nfs_fh *fh,
   nfs_obj_tab[free_slot].used = 1;
   spinlock_release_irqrestore(&nfs_obj_lock, fl);
   return o;
+}
+
+int nfs_obj_read_page(struct vm_object *o, uint64_t off, void *page_buf) {
+  if (!o || o->kind != VM_OBJ_NFS || !page_buf)
+    return -EINVAL;
+  int midx = (int)o->nfs_mount_idx;
+  uint32_t size = (uint32_t)o->size;
+  struct nfs_fh fh;
+  fh.len = o->nfs_fh_len;
+  if (fh.len == 0 || fh.len > NFS_FH_MAX)
+    return -EIO;
+  for (uint32_t i = 0; i < fh.len; i++)
+    fh.data[i] = o->nfs_fh[i];
+  uint64_t idx = off / FRAME_SIZE;
+  if (idx * FRAME_SIZE >= (uint64_t)size) {
+    volatile uint8_t *p = (volatile uint8_t *)page_buf;
+    for (int i = 0; i < (int)FRAME_SIZE; i++) p[i] = 0;
+    return 0;
+  }
+  const struct nfs_mount *m = nfs_mount_at(midx);
+  if (!m)
+    return -EIO;
+  int n = nfs_read_file(m, &fh, (uint32_t)(idx * FRAME_SIZE), page_buf,
+                        FRAME_SIZE);
+  if (n < 0)
+    return -EIO;
+  int want = (int)FRAME_SIZE;
+  uint64_t left = (uint64_t)size - idx * (uint64_t)FRAME_SIZE;
+  if (left < (uint64_t)want)
+    want = (int)left;
+  if (n < want)
+    return -EIO;
+  volatile uint8_t *p = (volatile uint8_t *)page_buf;
+  for (int i = n; i < (int)FRAME_SIZE; i++)
+    p[i] = 0;
+  __builtin___clear_cache((char *)page_buf, (char *)page_buf + FRAME_SIZE);
+  return 0;
 }
 
 uint64_t nfs_obj_page(struct vm_object *o, uint64_t off, int *err) {
@@ -675,5 +765,7 @@ int file_obj_reclaim_unmapped(void) {
         break;
     }
   }
+  if (pcache_is_ready())
+    dropped += (int)pcache_evict_pages(64);
   return dropped;
 }

@@ -24,6 +24,7 @@
 #include "virtio_blk.h"
 #include "vfs.h"
 #include "ext2_obj.h"
+#include "page_cache.h"
 #include "process.h"
 #include "vm.h"
 
@@ -544,6 +545,11 @@ static int ext2_vfs_unmount(struct vfs_mount *mnt) {
   if (!mnt || !mnt->fs_data) return -EINVAL;
   struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
   if (!ctx->mounted) return -EINVAL;
+  if (pcache_is_ready()) {
+    uint32_t mid = pcache_mount_id(mnt);
+    (void)pcache_sync_mount(mid);
+    (void)pcache_invalidate_mount(mid, 1);
+  }
 
   __atomic_store_n(&ctx->stop_flusher, 1, __ATOMIC_RELEASE);
   if (ctx->flusher_pid > 0) {
@@ -627,17 +633,27 @@ static int ext2_vfs_open(struct vfs_mount *mnt, const char *rel, int flags,
   }
 
   if (rc == 0) rc = ext2_iget(&ctx->fs, ino);
+  int trunc_done = 0;
   if (rc == 0 && (imode & EXT2_S_IFMT) == EXT2_S_IFREG && wants_write &&
       (flags & O_TRUNC_)) {
     uint64_t osz = 0;
     (void)ext2_file_size(&ctx->fs, ino, &osz);
     rc = ext2_truncate(&ctx->fs, ino, 0);
     mutated = 1;
-    if (rc == 0 && ctx->is_ext_obj) ext2_obj_note_truncate_locked(ino, osz, 0);
+    if (rc == 0) trunc_done = 1;
+    if (rc == 0 && ctx->is_ext_obj && !pcache_is_ready())
+      ext2_obj_note_truncate_locked(ino, osz, 0);
     if (rc) (void)ext2_iput(&ctx->fs, ino);
   }
   ctx_unlock_flush(ctx, mutated);
   if (rc) return rc;
+  if (trunc_done && pcache_is_ready()) {
+    struct vm_object *po = pcache_lookup(pcache_mount_id(mnt), (uint64_t)ino);
+    if (po) {
+      (void)pcache_truncate(po, 0);
+      vm_object_unref(po);
+    }
+  }
 
   f->type = ((imode & EXT2_S_IFMT) == EXT2_S_IFDIR) ? FILE_TYPE_EXT2DIR
                                                     : FILE_TYPE_EXT2;
@@ -652,10 +668,19 @@ static int ext2_vfs_close(struct vfs_mount *mnt, struct file *f) {
   if (!mnt || !mnt->fs_data) return 0;
   struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
   if (!ctx->mounted) return 0;
+  if (pcache_is_ready() && f->type == FILE_TYPE_EXT2) {
+    struct vm_object *po =
+        pcache_lookup(pcache_mount_id(mnt), (uint64_t)f->ext2.ino);
+    if (po) {
+      (void)pcache_sync(po);
+      vm_object_unref(po);
+    }
+  }
   ctx_lock(ctx);
-  if (ctx->is_ext_obj) (void)ext2_obj_writeback_locked(f->ext2.ino);
+  if (ctx->is_ext_obj && !pcache_is_ready())
+    (void)ext2_obj_writeback_locked(f->ext2.ino);
   (void)ext2_iput(&ctx->fs, f->ext2.ino);
-  if (ctx->is_ext_obj) (void)ext2_obj_reap_locked();
+  if (ctx->is_ext_obj && !pcache_is_ready()) (void)ext2_obj_reap_locked();
   int acc = f->open_flags & O_ACCMODE_;
   if (acc == O_WRONLY_ || acc == O_RDWR_) {
     if (ext2_writeback_early(&ctx->fs) > 0) ctx->ncommit_close++;
@@ -664,11 +689,40 @@ static int ext2_vfs_close(struct vfs_mount *mnt, struct file *f) {
   return 0;
 }
 
+static struct vm_object *ext2_pcache_get_obj(struct ext2_mount_ctx *ctx,
+                                             struct vfs_mount *mnt,
+                                             uint32_t ino) {
+  uint32_t mid = pcache_mount_id(mnt);
+  struct vm_object *po = pcache_lookup(mid, (uint64_t)ino);
+  if (po)
+    return po;
+  uint64_t fsz = 0;
+  ctx_lock(ctx);
+  int rc = ext2_file_size(&ctx->fs, ino, &fsz);
+  ctx_unlock(ctx);
+  if (rc != 0)
+    return 0;
+  return pcache_get(mid, (uint64_t)ino, mnt, fsz, VM_OBJ_EXT2, 1);
+}
+
 static int ext2_vfs_read_at(struct ext2_mount_ctx *ctx, struct file *f,
                             void *buf, int size, int64_t *pos) {
   if ((f->open_flags & O_ACCMODE_) == O_WRONLY_) return -EBADF;
   if (f->type == FILE_TYPE_EXT2DIR) return -EISDIR;
   if (size <= 0) return 0;
+  if (pcache_is_ready() && ctx->mnt) {
+    struct vm_object *po = ext2_pcache_get_obj(ctx, ctx->mnt, f->ext2.ino);
+    if (po) {
+      uint64_t at = pos ? (uint64_t)*pos : f->ext2.cursor;
+      int64_t r = pcache_read(po, at, buf, (uint64_t)size);
+      if (r > 0) {
+        if (pos) *pos += r;
+        else f->ext2.cursor += (uint64_t)r;
+      }
+      vm_object_unref(po);
+      return io_ret(r);
+    }
+  }
   struct kbounce kb;
   kb_get(&kb, (uint32_t)size);
   uint8_t *dst = (uint8_t *)buf;
@@ -713,7 +767,23 @@ static int ext2_vfs_write_at(struct ext2_mount_ctx *ctx, struct file *f,
   int acc = f->open_flags & O_ACCMODE_;
   if (acc != O_WRONLY_ && acc != O_RDWR_) return -EBADF;
   if (f->type == FILE_TYPE_EXT2DIR) return -EISDIR;
+  if (ctx->fs.ro) return -EROFS;
   if (size <= 0) return 0;
+  if (pcache_is_ready() && ctx->mnt) {
+    struct vm_object *po = ext2_pcache_get_obj(ctx, ctx->mnt, f->ext2.ino);
+    if (po) {
+      uint64_t off = pos ? (uint64_t)*pos : f->ext2.cursor;
+      if (f->open_flags & O_APPEND_)
+        off = pcache_obj_size(po);
+      int64_t w = pcache_write(po, off, buf, (uint64_t)size);
+      if (w > 0) {
+        if (pos) *pos = (int64_t)(off + (uint64_t)w);
+        else f->ext2.cursor = off + (uint64_t)w;
+      }
+      vm_object_unref(po);
+      return io_ret(w);
+    }
+  }
   struct kbounce kb;
   kb_get(&kb, (uint32_t)size);
   const uint8_t *src = (const uint8_t *)buf;
@@ -779,6 +849,11 @@ static int ext2_vfs_fstat(struct vfs_mount *mnt, struct file *f,
   int rc = ext2_stat(&ctx->fs, f->ext2.ino, &es);
   ctx_unlock(ctx);
   if (rc) return rc;
+  uint64_t pc_sz = 0;
+  if (pcache_is_ready() && f->type == FILE_TYPE_EXT2 &&
+      pcache_lookup_size(pcache_mount_id(mnt), (uint64_t)f->ext2.ino, &pc_sz) == 0) {
+    es.size = pc_sz;
+  }
   stat_fill(ctx, st, &es);
   return 0;
 }
@@ -794,6 +869,11 @@ static int ext2_vfs_stat(struct vfs_mount *mnt, const char *rel, int follow,
   if (rc == 0) rc = ext2_stat(&ctx->fs, r.ino, &es);
   ctx_unlock(ctx);
   if (rc) return rc;
+  uint64_t pc_sz = 0;
+  if (pcache_is_ready() && (es.mode & EXT2_S_IFMT) == EXT2_S_IFREG &&
+      pcache_lookup_size(pcache_mount_id(mnt), (uint64_t)r.ino, &pc_sz) == 0) {
+    es.size = pc_sz;
+  }
   stat_fill(ctx, st, &es);
   return 0;
 }
@@ -909,16 +989,26 @@ static int ext2_vfs_unlink(struct vfs_mount *mnt, const char *rel,
   ctx_lock(ctx);
   int rc = ctx_resolve(ctx, rel, 0, &r, redir, redir_cap);
   int mutated = 0;
+  uint32_t dead_ino = 0;
   if (rc == 0) {
     if (r.name_len == 0)
       rc = -EISDIR;
     else {
+      dead_ino = r.ino;
       rc = ext2_unlink(&ctx->fs, r.parent, r.name, r.name_len);
-      if (ctx->is_ext_obj) (void)ext2_obj_reap_locked();
+      if (ctx->is_ext_obj && !pcache_is_ready()) (void)ext2_obj_reap_locked();
       mutated = 1;
     }
   }
   ctx_unlock_flush(ctx, mutated);
+  if (rc == 0 && dead_ino && pcache_is_ready()) {
+    struct vm_object *po =
+        pcache_lookup(pcache_mount_id(mnt), (uint64_t)dead_ino);
+    if (po) {
+      vm_object_unref(po);
+      (void)pcache_invalidate_obj(po, 1);
+    }
+  }
   return rc;
 }
 
@@ -1025,15 +1115,24 @@ static int ext2_vfs_truncate(struct vfs_mount *mnt, const char *rel,
   ctx_lock(ctx);
   int rc = ctx_resolve(ctx, rel, 1, &r, redir, redir_cap);
   int mutated = 0;
+  uint64_t osz = 0;
+  uint32_t tino = 0;
   if (rc == 0) {
-    uint64_t osz = 0;
+    tino = r.ino;
     (void)ext2_file_size(&ctx->fs, r.ino, &osz);
     rc = ext2_truncate(&ctx->fs, r.ino, (uint64_t)len);
-    if (rc == 0 && ctx->is_ext_obj)
+    if (rc == 0 && ctx->is_ext_obj && !pcache_is_ready())
       ext2_obj_note_truncate_locked(r.ino, osz, (uint64_t)len);
     mutated = 1;
   }
   ctx_unlock_flush(ctx, mutated);
+  if (rc == 0 && tino && pcache_is_ready()) {
+    struct vm_object *po = pcache_lookup(pcache_mount_id(mnt), (uint64_t)tino);
+    if (po) {
+      (void)pcache_truncate(po, (uint64_t)len);
+      vm_object_unref(po);
+    }
+  }
   return rc;
 }
 
@@ -1045,23 +1144,43 @@ static int ext2_vfs_ftruncate(struct vfs_mount *mnt, struct file *f,
   if (acc != O_WRONLY_ && acc != O_RDWR_) return -EINVAL;
   if (len < 0) return -EINVAL;
   struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  if (pcache_is_ready()) {
+    struct vm_object *po =
+        pcache_lookup(pcache_mount_id(mnt), (uint64_t)f->ext2.ino);
+    if (po) {
+      (void)pcache_truncate(po, (uint64_t)len);
+      vm_object_unref(po);
+    }
+  }
   ctx_lock(ctx);
   uint64_t osz = 0;
   (void)ext2_file_size(&ctx->fs, f->ext2.ino, &osz);
   int rc = ext2_truncate(&ctx->fs, f->ext2.ino, (uint64_t)len);
-  if (rc == 0 && ctx->is_ext_obj)
+  if (rc == 0 && ctx->is_ext_obj && !pcache_is_ready())
     ext2_obj_note_truncate_locked(f->ext2.ino, osz, (uint64_t)len);
   ctx_unlock_flush(ctx, 1);
   return rc;
 }
 
 static int ext2_vfs_fsync(struct vfs_mount *mnt, struct file *f) {
-  (void)f;
   if (!mnt || !mnt->fs_data) return 0;
   struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
   if (!ctx->mounted) return 0;
+  int wrc = 0;
+  if (pcache_is_ready()) {
+    if (f && f->type == FILE_TYPE_EXT2) {
+      struct vm_object *po =
+          pcache_lookup(pcache_mount_id(mnt), (uint64_t)f->ext2.ino);
+      if (po) {
+        wrc = pcache_sync(po);
+        vm_object_unref(po);
+      }
+    } else {
+      wrc = pcache_sync_mount(pcache_mount_id(mnt));
+    }
+  }
   ctx_lock(ctx);
-  if (ctx->is_ext_obj) {
+  if (ctx->is_ext_obj && !pcache_is_ready()) {
     (void)ext2_obj_writeback_locked(0);
     (void)ext2_obj_reap_locked();
   }
@@ -1069,7 +1188,7 @@ static int ext2_vfs_fsync(struct vfs_mount *mnt, struct file *f) {
   ctx->ncommit_sync++;
   if (!ext2_dirty(&ctx->fs)) ctx->dirty_since = 0;
   ctx_unlock_flush(ctx, 1);
-  return rc;
+  return wrc ? wrc : rc;
 }
 
 static uint8_t ft_to_dt(uint8_t ft) {
@@ -1270,8 +1389,11 @@ static int ext2_vfs_write_page(struct vfs_mount *mnt, struct vfs_vnode *vn,
   if (!mnt || !mnt->fs_data || !vn || !page_buf) return -EINVAL;
   struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
   if (ctx->fs.ro) return -EROFS;
+  if (vn->size <= off) return 0;
+  uint64_t wlen = FRAME_SIZE;
+  if (vn->size - off < wlen) wlen = vn->size - off;
   ctx_lock(ctx);
-  int64_t n = ext2_write(&ctx->fs, (uint32_t)vn->ino, off, page_buf, FRAME_SIZE);
+  int64_t n = ext2_write(&ctx->fs, (uint32_t)vn->ino, off, page_buf, wlen);
   ctx_unlock_flush(ctx, n > 0);
   return (int)n;
 }
@@ -1529,10 +1651,24 @@ int ext2v_pwrite(struct file *f, const void *buf, int size, int64_t off) {
   return r;
 }
 
+int ext2v_mnt_file_size(struct vfs_mount *mnt, uint32_t ino, uint64_t *sz) {
+  if (!mnt || !mnt->fs_data || !sz) return -ENODEV;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  ctx_lock(ctx);
+  int rc = ext2_file_size(&ctx->fs, ino, sz);
+  ctx_unlock(ctx);
+  return rc;
+}
+
 int64_t ext2v_size(struct file *f) {
   struct vfs_mount *m = (f && f->vfs_mnt) ? f->vfs_mnt : g_ext2_ext_mnt;
   if (!m || !m->fs_data) return -ENODEV;
   if (f->type == FILE_TYPE_EXT2DIR) return 0;
+  uint64_t pc_sz = 0;
+  if (pcache_is_ready() &&
+      pcache_lookup_size(pcache_mount_id(m), (uint64_t)f->ext2.ino, &pc_sz) == 0) {
+    return (int64_t)pc_sz;
+  }
   struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)m->fs_data;
   uint64_t sz = 0;
   ctx_lock(ctx);
@@ -1556,9 +1692,11 @@ int ext2v_fsync(struct file *f) {
 int ext2v_sync(void) {
   struct ext2_mount_ctx *ctx = ext_ctx();
   if (!ctx || !ctx->mounted) return 0;
+  if (pcache_is_ready() && ctx->mnt)
+    (void)pcache_sync_mount(pcache_mount_id(ctx->mnt));
   ctx_lock(ctx);
   uint64_t t0 = e2w_tsc();
-  if (ctx->is_ext_obj) {
+  if (ctx->is_ext_obj && !pcache_is_ready()) {
     (void)ext2_obj_writeback_locked(0);
     (void)ext2_obj_reap_locked();
   }

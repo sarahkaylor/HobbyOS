@@ -9,6 +9,7 @@
 #include "kline.h"
 #include "vm.h"       /* cp/ext2w: live mappings follow a truncate */
 #include "file_obj.h"
+#include "page_cache.h"
 
 /* Wall-clock for dirent timestamps (selfhost w10-fstime): the kernel's
  * RTC-anchored REALTIME clock (kernel/time.c — the same clock sysinfo 6
@@ -1800,6 +1801,8 @@ int fat16_unlink(const char* filename) {
     struct vfs_mount *m = vfs_resolve_mount("/", 0);
     if (m && m->type == VFS_FS_FAT16) vfs_dcache_invalidate_path(m, abs_path);
   }
+  if (entry.start_cluster && pcache_is_ready())
+    pcache_drop_key(PCACHE_DOM_FAT16, (uint64_t)entry.start_cluster, 1);
   return 0;
 }
 
@@ -2465,6 +2468,8 @@ int fat16_truncate(struct file* f) {
 
   fat16_sync_entry(f);
   if (had) fat16_mapped_resize(first, 0); /* cp/ext2w */
+  if (first && pcache_is_ready())
+    pcache_drop_key(PCACHE_DOM_FAT16, (uint64_t)first, 1);
   return 0;
 }
 
@@ -2558,6 +2563,14 @@ int fat16_truncate_to(struct file* f, uint32_t new_size) {
     f->fat16.dirty = 1;
     fat16_sync_entry(f);
     fat16_mapped_resize(f->fat16.entry.start_cluster, new_size); /* cp/ext2w */
+    if (pcache_is_ready() && f->fat16.entry.start_cluster) {
+      struct vm_object *po = pcache_lookup(PCACHE_DOM_FAT16,
+                                           (uint64_t)f->fat16.entry.start_cluster);
+      if (po) {
+        (void)pcache_truncate(po, (uint64_t)new_size);
+        vm_object_unref(po);
+      }
+    }
     return 0;
   }
 
@@ -2592,6 +2605,14 @@ int fat16_truncate_to(struct file* f, uint32_t new_size) {
   f->fat16.dirty = 1;
   fat16_sync_entry(f);
   fat16_mapped_resize(f->fat16.entry.start_cluster, new_size); /* cp/ext2w */
+  if (pcache_is_ready() && f->fat16.entry.start_cluster) {
+    struct vm_object *po = pcache_lookup(PCACHE_DOM_FAT16,
+                                         (uint64_t)f->fat16.entry.start_cluster);
+    if (po) {
+      (void)pcache_truncate(po, (uint64_t)new_size);
+      vm_object_unref(po);
+    }
+  }
   return 0;
 }
 
@@ -3752,12 +3773,107 @@ static int fat16_vfs_close(struct vfs_mount *mnt, struct file *f) {
   return 0;
 }
 
+int fat16_pcache_read_page(uint16_t start_cluster, uint32_t file_size,
+                           uint64_t off, void *page_buf) {
+  if (!page_buf)
+    return -EINVAL;
+  volatile uint8_t *dst = (volatile uint8_t *)page_buf;
+  if (start_cluster == 0 || off >= (uint64_t)file_size) {
+    for (uint32_t i = 0; i < FRAME_SIZE; i++) dst[i] = 0;
+    return 0;
+  }
+  uint32_t want = FRAME_SIZE;
+  if ((uint64_t)file_size - off < (uint64_t)want)
+    want = (uint32_t)((uint64_t)file_size - off);
+  uint64_t phys = virt_to_phys(page_buf);
+  int n = fat16_read_direct_pos_raw(start_cluster, file_size, phys,
+                                    (int)FRAME_SIZE, (uint32_t)off);
+  for (int attempt = 0; attempt < 2 && (n < 0 || n < (int)want); attempt++) {
+    int rn = fat16_read_direct_pos_raw(start_cluster, file_size, phys,
+                                       (int)FRAME_SIZE, (uint32_t)off);
+    if (rn > n) n = rn;
+  }
+  if (n < 0 || n < (int)want)
+    return -EIO;
+  for (uint32_t i = (uint32_t)n; i < FRAME_SIZE; i++) dst[i] = 0;
+  __builtin___clear_cache((char *)page_buf, (char *)page_buf + FRAME_SIZE);
+  return 0;
+}
+
+int fat16_pcache_write_page(uint16_t start_cluster, uint32_t file_size,
+                            uint64_t off, const void *page_buf) {
+  if (!page_buf || start_cluster == 0)
+    return -EINVAL;
+  if (off >= (uint64_t)file_size)
+    return 0;
+  uint32_t wlen = FRAME_SIZE;
+  if ((uint64_t)file_size - off < (uint64_t)wlen)
+    wlen = (uint32_t)((uint64_t)file_size - off);
+  const uint8_t *src = (const uint8_t *)page_buf;
+  uint32_t done = 0;
+  while (done < wlen) {
+    uint32_t lba = 0;
+    ylock_acquire(&fat_lock);
+    int rc = fat16_lba_for_pos_locked(start_cluster, (uint32_t)off + done, &lba);
+    ylock_release(&fat_lock);
+    if (rc < 0)
+      return -EIO;
+    uint32_t chunk = SECTOR_SIZE;
+    if (wlen - done < chunk) {
+      chunk = wlen - done;
+      uint8_t sec[SECTOR_SIZE];
+      if (virtio_blk_read_sector(lba, sec, 1) != 0)
+        return -EIO;
+      for (uint32_t i = 0; i < chunk; i++)
+        sec[i] = src[done + i];
+      if (virtio_blk_write_sector(lba, sec, 1) != 0)
+        return -EIO;
+    } else {
+      if (virtio_blk_write_sector(lba, src + done, 1) != 0)
+        return -EIO;
+    }
+    done += chunk;
+  }
+  return 0;
+}
+
+static int fat16_vfs_read_page(struct vfs_mount *mnt, struct vfs_vnode *vn,
+                               uint64_t off, void *page_buf) {
+  (void)mnt;
+  if (!vn) return -EINVAL;
+  return fat16_pcache_read_page((uint16_t)vn->ino, (uint32_t)vn->size, off,
+                                page_buf);
+}
+
+static int fat16_vfs_write_page(struct vfs_mount *mnt, struct vfs_vnode *vn,
+                                uint64_t off, const void *page_buf) {
+  (void)mnt;
+  if (!vn) return -EINVAL;
+  return fat16_pcache_write_page((uint16_t)vn->ino, (uint32_t)vn->size, off,
+                                 page_buf);
+}
+
 static int fat16_vfs_read(struct vfs_mount *mnt, struct file *f, void *buf,
                           int size) {
-  (void)mnt;
   if (!f) return -EBADF;
   if (f->type == FILE_TYPE_FAT16DIR) return -EISDIR;
   if (f->type != FILE_TYPE_FAT16) return -EBADF;
+  if (size <= 0) return 0;
+  if (pcache_is_ready() && f->fat16.entry.start_cluster != 0 &&
+      f->fat16.entry.file_size > 0) {
+    struct vm_object *po =
+        pcache_get(PCACHE_DOM_FAT16, (uint64_t)f->fat16.entry.start_cluster,
+                   mnt, (uint64_t)f->fat16.entry.file_size, VM_OBJ_FILE, 1);
+    if (po) {
+      if ((uint64_t)f->fat16.entry.file_size > pcache_obj_size(po))
+        vm_object_set_size(po, (uint64_t)f->fat16.entry.file_size);
+      int64_t r = pcache_read(po, (uint64_t)f->fat16.cursor, buf, (uint64_t)size);
+      if (r > 0)
+        f->fat16.cursor += (uint32_t)r;
+      vm_object_unref(po);
+      return (int)r;
+    }
+  }
   return fat16_read(f, buf, size);
 }
 
@@ -3809,11 +3925,25 @@ static int fat16_vfs_write(struct vfs_mount *mnt, struct file *f,
   }
   int wr = fat16_write(f, buf, size);
   if (wr > 0 && f->fat16.cursor >= (uint32_t)wr) {
+    uint32_t woff = f->fat16.cursor - (uint32_t)wr;
     file_obj_note_write(f->fat16.entry.start_cluster,
-                        f->fat16.cursor - (uint32_t)wr, (uint32_t)wr,
+                        woff, (uint32_t)wr,
                         f->fat16.entry.file_size);
+    if (pcache_is_ready() && f->fat16.entry.start_cluster != 0) {
+      struct vm_object *po =
+          pcache_lookup(PCACHE_DOM_FAT16, (uint64_t)f->fat16.entry.start_cluster);
+      if (po) {
+        /* Keep canonical page-cache frames coherent with write-through FAT write,
+           then clear dirty bit on synced pages since fat16_write hit disk. */
+        if (f->fat16.entry.file_size > pcache_obj_size(po))
+          vm_object_set_size(po, (uint64_t)f->fat16.entry.file_size);
+        (void)pcache_write(po, (uint64_t)woff, buf, (uint64_t)wr);
+        (void)pcache_sync_range(po, (uint64_t)woff, (uint64_t)wr);
+        vm_object_unref(po);
+      }
+    }
   }
-  if (wr > 0) file_obj_invalidate_all();
+  if (wr > 0 && !pcache_is_ready()) file_obj_invalidate_all();
   return wr;
 }
 
@@ -3928,7 +4058,8 @@ static int fat16_vfs_unlink(struct vfs_mount *mnt, const char *rel,
   struct fat16_dir_entry entry;
   if (fat16_resolve_path(rel, &entry, 0, 0) != 0) return -ENOENT;
   if (entry.attr & 0x10) return -EISDIR;
-  return fat16_unlink(rel) == 0 ? 0 : -EIO;
+  int rc = fat16_unlink(rel);
+  return rc == 0 ? 0 : -EIO;
 }
 
 static int fat16_vfs_rename(struct vfs_mount *mnt, const char *old_rel,
@@ -4140,8 +4271,8 @@ const struct vfs_fs_ops *fat16_get_vfs_ops(void) {
       fat16_vfs_ops_rt.chdir      = fat16_vfs_chdir;
       fat16_vfs_ops_rt.statfs     = fat16_vfs_statfs;
       fat16_vfs_ops_rt.read_image = fat16_vfs_read_image;
-      fat16_vfs_ops_rt.read_page  = 0;
-      fat16_vfs_ops_rt.write_page = 0;
+      fat16_vfs_ops_rt.read_page  = fat16_vfs_read_page;
+      fat16_vfs_ops_rt.write_page = fat16_vfs_write_page;
       __atomic_store_n(&fat16_vfs_ops_ready, 1, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&init_lock, 0, __ATOMIC_RELEASE);

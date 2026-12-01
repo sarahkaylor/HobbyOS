@@ -34,6 +34,7 @@
 #include "blk_cache.h"
 #include "frame.h"
 #include "lock.h"
+#include "page_cache.h"
 #include <stdint.h>
 
 /* Device ops the cache fills through; declared in virtio_blk.h. */
@@ -111,16 +112,28 @@ static uint64_t stat_passthrough;
 
 /* ---------------- small helpers -------------------------------------- */
 
-static uint32_t bucket_of(uint64_t unit) {
-  return (uint32_t)(unit % BLK_CACHE_BUCKETS);
+static uint64_t blk_key(int dev_id, uint64_t unit) {
+  return ((uint64_t)((uint32_t)dev_id & 0xFFu) << 56) |
+         (unit & 0x00FFFFFFFFFFFFFFULL);
 }
 
-/* Find the entry index for `unit` in bucket `b`.  Caller holds bucket
+static int raw_read_dev(int dev_id, uint64_t sector, void *buf, uint32_t count) {
+  if (dev_id == BLK_CACHE_DEV_DATA)
+    return blk_data_read(sector, buf, count);
+  return virtio_blk_read_raw(sector, buf, count);
+}
+
+static uint32_t bucket_of(uint64_t key) {
+  uint64_t dev = key >> 56;
+  return (uint32_t)((key + dev * 1315423911ULL) % BLK_CACHE_BUCKETS);
+}
+
+/* Find the entry index for `key` in bucket `b`.  Caller holds bucket
    lock (or fill_lock plus the bucket lock). */
-static uint32_t bucket_find(uint32_t b, uint64_t unit) {
+static uint32_t bucket_find(uint32_t b, uint64_t key) {
   uint32_t e = bucket_head[b];
   while (e != BLK_CACHE_NIL) {
-    if (entries[e].unit == unit)
+    if (entries[e].unit == key)
       return e;
     e = entries[e].next;
   }
@@ -170,8 +183,8 @@ static uint8_t unit_request_mask(uint64_t unit, uint64_t sector,
 
 /* Raw-read this unit's requested sectors straight into the caller's
    buffer (passthrough: the read must still succeed).  No cache locks. */
-static int raw_read_unit(uint64_t unit, uint64_t sector, uint32_t count,
-                         uint8_t *buf) {
+static int raw_read_unit(int dev_id, uint64_t unit, uint64_t sector,
+                         uint32_t count, uint8_t *buf) {
   uint64_t ustart = unit << 3;
   uint64_t lo = sector > ustart ? sector : ustart;
   uint64_t hi = sector + (uint64_t)count;
@@ -181,7 +194,7 @@ static int raw_read_unit(uint64_t unit, uint64_t sector, uint32_t count,
   if (hi <= lo)
     return 0;
   uint8_t *dst = buf + (lo - sector) * 512;
-  if (virtio_blk_read_raw(lo, dst, (uint32_t)(hi - lo)) != 0)
+  if (raw_read_dev(dev_id, lo, dst, (uint32_t)(hi - lo)) != 0)
     return -1;
   return 0;
 }
@@ -208,13 +221,15 @@ static void copy_requested_sectors(uint64_t unit, uint8_t req, uint64_t frame,
    entry owned by an active fill (fstate != CLEAN) is deliberately NOT
    readable — its frame may be torn mid-DMA — so it counts as missing and
    the caller falls back through the fill/copy machinery. */
-static int unit_has_missing(uint64_t unit, uint64_t sector, uint32_t count) {
+static int unit_has_missing(int dev_id, uint64_t unit, uint64_t sector,
+                            uint32_t count) {
   uint8_t req = unit_request_mask(unit, sector, count);
   if (!req)
     return 0;
-  uint32_t b = bucket_of(unit);
+  uint64_t key = blk_key(dev_id, unit);
+  uint32_t b = bucket_of(key);
   spinlock_acquire(&bucket_locks[b]);
-  uint32_t e = bucket_find(b, unit);
+  uint32_t e = bucket_find(b, key);
   int missing;
   if (e == BLK_CACHE_NIL || entries[e].fstate != BLK_CACHE_ST_CLEAN)
     missing = 1;
@@ -240,6 +255,7 @@ static void blk_cache_note_untrusted(uint64_t unit) {
 /* A pending merged device op over contiguous target frames. */
 struct fill_op {
   int active;
+  int dev_id;
   uint64_t start_sector;
   uint64_t start_addr;
   int n; /* sectors */
@@ -252,8 +268,8 @@ struct fill_op {
 static void close_fill_op(struct fill_op *op, int *run_failed) {
   if (!op->active)
     return;
-  if (virtio_blk_read_raw(op->start_sector, phys_to_virt(op->start_addr),
-                          (uint32_t)op->n) != 0)
+  if (raw_read_dev(op->dev_id, op->start_sector, phys_to_virt(op->start_addr),
+                   (uint32_t)op->n) != 0)
     *run_failed = 1;
   stat_fill_ops += 1;
   stat_raw_sectors += (uint64_t)op->n;
@@ -323,9 +339,10 @@ struct fill_plan_unit {
  *     and free nothing we do not own.
  *
  * The caller's copy pass (blk_cache_read) reads the data out afterwards. */
-static void fill_run_contig(uint64_t u0, uint64_t run_units, uint64_t base,
-                            uint64_t sector, uint32_t count, uint8_t *buf,
-                            int *run_failed, int *call_passthrough) {
+static void fill_run_contig(int dev_id, uint64_t u0, uint64_t run_units,
+                            uint64_t base, uint64_t sector, uint32_t count,
+                            uint8_t *buf, int *run_failed,
+                            int *call_passthrough) {
   (void)buf; /* passthrough units are served by the caller's copy pass */
   uint64_t done = 0;
   while (done < run_units) {
@@ -338,11 +355,12 @@ static void fill_run_contig(uint64_t u0, uint64_t run_units, uint64_t base,
     spinlock_acquire(&fill_lock);
     for (uint64_t i = 0; i < n; i++) {
       uint64_t unit = u0 + done + i;
+      uint64_t key = blk_key(dev_id, unit);
       uint8_t req = unit_request_mask(unit, sector, count);
       uint64_t myframe = base + (done + i) * FRAME_SIZE;
-      uint32_t b = bucket_of(unit);
+      uint32_t b = bucket_of(key);
       spinlock_acquire(&bucket_locks[b]);
-      uint32_t e = bucket_find(b, unit);
+      uint32_t e = bucket_find(b, key);
       if (e != BLK_CACHE_NIL && entries[e].fstate != BLK_CACHE_ST_CLEAN) {
         /* Another fill owns it (in-flight) or is mid-deferral after an
            invalidate: exclude.  Never touch the entry; its DMA may be
@@ -384,7 +402,7 @@ static void fill_run_contig(uint64_t u0, uint64_t run_units, uint64_t base,
         plan[i].req = req;
         continue;
       }
-      entries[e].unit = unit;
+      entries[e].unit = key;
       entries[e].frame = myframe;
       entries[e].valid = 0;
       entries[e].ref = 1;
@@ -413,6 +431,7 @@ static void fill_run_contig(uint64_t u0, uint64_t run_units, uint64_t base,
     uint64_t ep_io = blk_dev_epoch;
     struct fill_op op;
     op.active = 0;
+    op.dev_id = dev_id;
     op.start_sector = 0;
     op.start_addr = 0;
     op.n = 0;
@@ -432,6 +451,7 @@ static void fill_run_contig(uint64_t u0, uint64_t run_units, uint64_t base,
         } else {
           close_fill_op(&op, run_failed);
           op.active = 1;
+          op.dev_id = dev_id;
           op.start_sector = s;
           op.start_addr = addr;
           op.n = 1;
@@ -446,7 +466,8 @@ static void fill_run_contig(uint64_t u0, uint64_t run_units, uint64_t base,
       if (plan[i].act != FILL_PLAN_OWN)
         continue;
       uint64_t unit = u0 + done + i;
-      uint32_t b = bucket_of(unit);
+      uint64_t key = blk_key(dev_id, unit);
+      uint32_t b = bucket_of(key);
       spinlock_acquire(&bucket_locks[b]);
       uint32_t prev = BLK_CACHE_NIL;
       uint32_t e = bucket_head[b];
@@ -510,12 +531,13 @@ static void fill_run_contig(uint64_t u0, uint64_t run_units, uint64_t base,
    passthrough served raw by the copy pass.  Each unit runs its own short
    Phase A / Phase B / Phase C; frames are not guaranteed contiguous
    across units. */
-static void fill_run_fallback(uint64_t u0, uint64_t run_units,
+static void fill_run_fallback(int dev_id, uint64_t u0, uint64_t run_units,
                               uint64_t sector, uint32_t count, uint8_t *buf,
                               int *run_failed, int *call_passthrough) {
   (void)buf; /* passthrough units are served by the caller's copy pass */
   for (uint64_t i = 0; i < run_units; i++) {
     uint64_t unit = u0 + i;
+    uint64_t key = blk_key(dev_id, unit);
     uint8_t req = unit_request_mask(unit, sector, count);
 
     uint64_t frame = frame_alloc(); /* no cache lock held */
@@ -531,9 +553,9 @@ static void fill_run_fallback(uint64_t u0, uint64_t run_units,
     uint64_t target = 0;
     uint8_t missing = 0;
     spinlock_acquire(&fill_lock);
-    uint32_t b = bucket_of(unit);
+    uint32_t b = bucket_of(key);
     spinlock_acquire(&bucket_locks[b]);
-    uint32_t e = bucket_find(b, unit);
+    uint32_t e = bucket_find(b, key);
     if (e != BLK_CACHE_NIL && entries[e].fstate != BLK_CACHE_ST_CLEAN) {
       /* Another fill owns it (in-flight) or is mid-deferral: exclude. */
       spinlock_release(&bucket_locks[b]);
@@ -552,10 +574,7 @@ static void fill_run_fallback(uint64_t u0, uint64_t run_units,
       missing = (uint8_t)(req & ~pre_valid);
       spinlock_release(&bucket_locks[b]);
       frame_free(frame);
-      spinlock_release(&fill_lock); /* WK-7: released in the other two
-                                       Phase-A branches; missing here leaked
-                                       fill_lock -> Phase C self-deadlock
-                                       (fill_run_fallback on intel boot) */
+      spinlock_release(&fill_lock);
     } else {
       e = free_pop();
       if (e == BLK_CACHE_NIL) {
@@ -566,7 +585,7 @@ static void fill_run_fallback(uint64_t u0, uint64_t run_units,
         stat_misses += (uint64_t)popcount8(req);
         continue;
       }
-      entries[e].unit = unit;
+      entries[e].unit = key;
       entries[e].frame = frame;
       entries[e].valid = 0;
       entries[e].ref = 1;
@@ -578,6 +597,7 @@ static void fill_run_fallback(uint64_t u0, uint64_t run_units,
       target = frame;
       missing = req;
       spinlock_release(&bucket_locks[b]);
+      spinlock_release(&fill_lock);
     }
     stat_misses += (uint64_t)popcount8(missing);
 
@@ -585,6 +605,7 @@ static void fill_run_fallback(uint64_t u0, uint64_t run_units,
     uint64_t ep_io = blk_dev_epoch;
     struct fill_op op;
     op.active = 0;
+    op.dev_id = dev_id;
     op.start_sector = 0;
     op.start_addr = 0;
     op.n = 0;
@@ -599,6 +620,7 @@ static void fill_run_fallback(uint64_t u0, uint64_t run_units,
       } else {
         close_fill_op(&op, run_failed);
         op.active = 1;
+        op.dev_id = dev_id;
         op.start_sector = s;
         op.start_addr = addr;
         op.n = 1;
@@ -703,10 +725,10 @@ int blk_cache_is_ready(void) {
   return cache_ready;
 }
 
-int blk_cache_read(uint64_t sector, void *buf, uint32_t count) {
+int blk_cache_read_dev(int dev_id, uint64_t sector, void *buf, uint32_t count) {
   if (!cache_ready) {
     stat_passthrough += 1;
-    return virtio_blk_read_raw(sector, buf, count);
+    return raw_read_dev(dev_id, sector, buf, count);
   }
   if (count == 0)
     count = 1;
@@ -720,9 +742,10 @@ int blk_cache_read(uint64_t sector, void *buf, uint32_t count) {
   int all_valid = 1;
   for (uint64_t u = first_u; u <= last_u; u++) {
     uint8_t req = unit_request_mask(u, sector, count);
-    uint32_t b = bucket_of(u);
+    uint64_t key = blk_key(dev_id, u);
+    uint32_t b = bucket_of(key);
     spinlock_acquire(&bucket_locks[b]);
-    uint32_t e = bucket_find(b, u);
+    uint32_t e = bucket_find(b, key);
     if (e == BLK_CACHE_NIL || entries[e].fstate != BLK_CACHE_ST_CLEAN ||
         (req & ~entries[e].valid) != 0) {
       all_valid = 0;
@@ -736,14 +759,15 @@ int blk_cache_read(uint64_t sector, void *buf, uint32_t count) {
     int res = 0;
     for (uint64_t u = first_u; u <= last_u; u++) {
       uint8_t req = unit_request_mask(u, sector, count);
-      uint32_t b = bucket_of(u);
+      uint64_t key = blk_key(dev_id, u);
+      uint32_t b = bucket_of(key);
       spinlock_acquire(&bucket_locks[b]);
-      uint32_t e = bucket_find(b, u);
+      uint32_t e = bucket_find(b, key);
       if (e == BLK_CACHE_NIL || entries[e].fstate != BLK_CACHE_ST_CLEAN) {
         /* Evicted, invalidated, or fill-owned between the scan and the
            copy: serve it raw. */
         spinlock_release(&bucket_locks[b]);
-        if (raw_read_unit(u, sector, count, (uint8_t *)buf) != 0)
+        if (raw_read_unit(dev_id, u, sector, count, (uint8_t *)buf) != 0)
           res = -1;
         continue;
       }
@@ -760,7 +784,7 @@ int blk_cache_read(uint64_t sector, void *buf, uint32_t count) {
   int call_passthrough = 0;
   uint64_t u = first_u;
   while (u <= last_u) {
-    if (!unit_has_missing(u, sector, count)) {
+    if (!unit_has_missing(dev_id, u, sector, count)) {
       /* Fully valid right now: the copy pass below serves this unit's
          requested sectors straight from its frame.  Count them here — the
          fill runs only account for sectors inside filled runs, and the
@@ -771,14 +795,14 @@ int blk_cache_read(uint64_t sector, void *buf, uint32_t count) {
     }
     uint64_t run_units = 0;
     while (u + run_units <= last_u &&
-           unit_has_missing(u + run_units, sector, count))
+           unit_has_missing(dev_id, u + run_units, sector, count))
       run_units++;
     uint64_t base = frame_alloc_contig((int)run_units);
     if (base != 0) {
-      fill_run_contig(u, run_units, base, sector, count, (uint8_t *)buf,
+      fill_run_contig(dev_id, u, run_units, base, sector, count, (uint8_t *)buf,
                       &run_failed, &call_passthrough);
     } else {
-      fill_run_fallback(u, run_units, sector, count, (uint8_t *)buf,
+      fill_run_fallback(dev_id, u, run_units, sector, count, (uint8_t *)buf,
                         &run_failed, &call_passthrough);
     }
     u += run_units;
@@ -794,13 +818,14 @@ int blk_cache_read(uint64_t sector, void *buf, uint32_t count) {
      read succeeds and never serves torn frame data. */
   for (uint64_t uu = first_u; uu <= last_u; uu++) {
     uint8_t req = unit_request_mask(uu, sector, count);
-    uint32_t b = bucket_of(uu);
+    uint64_t key = blk_key(dev_id, uu);
+    uint32_t b = bucket_of(key);
     spinlock_acquire(&bucket_locks[b]);
-    uint32_t e = bucket_find(b, uu);
+    uint32_t e = bucket_find(b, key);
     if (e == BLK_CACHE_NIL || entries[e].fstate != BLK_CACHE_ST_CLEAN ||
         (req & ~entries[e].valid) != 0) {
       spinlock_release(&bucket_locks[b]);
-      if (raw_read_unit(uu, sector, count, (uint8_t *)buf) != 0)
+      if (raw_read_unit(dev_id, uu, sector, count, (uint8_t *)buf) != 0)
         run_failed = 1;
       continue;
     }
@@ -811,20 +836,65 @@ int blk_cache_read(uint64_t sector, void *buf, uint32_t count) {
   return run_failed ? -1 : 0;
 }
 
-void blk_cache_invalidate(uint64_t sector, uint32_t count) {
+int blk_cache_read(uint64_t sector, void *buf, uint32_t count) {
+  return blk_cache_read_dev(BLK_CACHE_DEV_BOOT, sector, buf, count);
+}
+
+int blk_cache_read_into_frame(int dev_id, uint64_t sector, uint64_t phys_frame,
+                              uint32_t sectors) {
+  if (!phys_frame)
+    return -1;
+  uint32_t count = sectors ? sectors : 1u;
+  uint8_t *dst = (uint8_t *)phys_to_virt(phys_frame);
+  if (!cache_ready) {
+    if (raw_read_dev(dev_id, sector, dst, count) != 0)
+      return -1;
+    stat_raw_sectors += (uint64_t)count;
+    return 0;
+  }
+  uint64_t first_u = sector >> 3;
+  uint64_t last_u = (sector + (uint64_t)count - 1) >> 3;
+  int rc = 0;
+  for (uint64_t u = first_u; u <= last_u; u++) {
+    uint8_t req = unit_request_mask(u, sector, count);
+    if (!req)
+      continue;
+    uint64_t key = blk_key(dev_id, u);
+    uint32_t b = bucket_of(key);
+    spinlock_acquire(&bucket_locks[b]);
+    uint32_t e = bucket_find(b, key);
+    if (e != BLK_CACHE_NIL && entries[e].fstate == BLK_CACHE_ST_CLEAN &&
+        (req & ~entries[e].valid) == 0) {
+      entries[e].ref = 1;
+      copy_requested_sectors(u, req, entries[e].frame, sector, dst);
+      spinlock_release(&bucket_locks[b]);
+      stat_hits += (uint64_t)popcount8(req);
+      continue;
+    }
+    spinlock_release(&bucket_locks[b]);
+    if (raw_read_unit(dev_id, u, sector, count, dst) != 0)
+      rc = -1;
+    else
+      stat_raw_sectors += (uint64_t)popcount8(req);
+  }
+  return rc;
+}
+
+void blk_cache_invalidate_dev(int dev_id, uint64_t sector, uint32_t count) {
   if (!cache_ready || count == 0)
     return;
   uint64_t first = sector >> 3;
   uint64_t last = (sector + (uint64_t)count - 1) >> 3;
   spinlock_acquire(&fill_lock);
   for (uint64_t u = first; u <= last; u++) {
-    uint32_t b = bucket_of(u);
+    uint64_t key = blk_key(dev_id, u);
+    uint32_t b = bucket_of(key);
     spinlock_acquire(&bucket_locks[b]);
     uint32_t prev = BLK_CACHE_NIL;
     uint32_t e = bucket_head[b];
     uint64_t frame = 0;
     while (e != BLK_CACHE_NIL) {
-      if (entries[e].unit == u) {
+      if (entries[e].unit == key) {
         if (entries[e].fstate != BLK_CACHE_ST_CLEAN) {
           /* A fill owns the unit and may be DMAing into its frame right
              now: never unlink/free it here.  Flag it deferred so the
@@ -854,6 +924,10 @@ void blk_cache_invalidate(uint64_t sector, uint32_t count) {
       frame_free(frame); /* fill > frame order (bucket already released) */
   }
   spinlock_release(&fill_lock);
+}
+
+void blk_cache_invalidate(uint64_t sector, uint32_t count) {
+  blk_cache_invalidate_dev(BLK_CACHE_DEV_BOOT, sector, count);
 }
 
 uint64_t blk_cache_evict_pages(uint64_t want) {
@@ -913,7 +987,7 @@ uint64_t blk_cache_flush_all(void) {
 }
 
 void blk_cache_get_stats(struct blk_cache_stats *out) {
-  out->hits = stat_hits;
+  out->hits = stat_hits + pcache_get_hit_sectors();
   out->misses = stat_misses;
   out->fill_ops = stat_fill_ops;
   out->raw_sectors = stat_raw_sectors;

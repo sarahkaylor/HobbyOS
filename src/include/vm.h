@@ -285,6 +285,16 @@ struct vm_object {
      under an older generation is not published (it re-reads), so no fill
      can install bytes from before a write behind the refresh's back. */
   uint32_t wgen;
+  /* Unified Page Cache metadata: canonical (pc_mount_id, pc_file_key),
+     backing VFS mount, per-page state/pin array (frame-backed), and dirty
+     page count. */
+  uint32_t pc_mount_id;
+  uint64_t pc_file_key;
+  struct vfs_mount *pc_mnt;
+  uint32_t *pc_meta;
+  int pc_meta_frames;
+  int pc_slot; /* -1 when not registered in pcache table */
+  uint64_t pc_dirty_pages;
 };
 
 struct vm_region {  /* sorted by base; per AS, under proc_lock */
@@ -657,9 +667,24 @@ int vm_object_file_writers(uint16_t cluster, struct vm_object **out, int max);
  * VM_SEAL_SHRINK/GROW are enforced here (-EPERM). Returns 0 or -errno. */
 int vm_object_truncate(struct vm_object *o, uint64_t size);
 
+/* Unified Page Cache VM integration helpers (defined in vm.c). */
+int vm_object_grow_cap(struct vm_object *o, int min_nr_frames, int need_meta);
+void vm_object_set_size(struct vm_object *o, uint64_t size);
+int vm_object_page_is_mapped(struct vm_object *o, uint64_t off, uint64_t expected_fr);
+void vm_object_wrprotect_page(struct vm_object *o, uint64_t off, uint64_t expected_fr);
+
 uint64_t vm_object_size(struct vm_object *o);
 int vm_object_add_seals(struct vm_object *o, uint64_t seals); /* -EPERM on SEAL */
 uint64_t vm_object_get_seals(struct vm_object *o);
+
+/* Page-cache support helpers implemented in vm.c (never hold pcache_lock). */
+int vm_object_ensure_pc_cap(struct vm_object *o, int min_frames);
+void vm_object_set_size(struct vm_object *o, uint64_t new_size);
+void vm_object_wrprotect_page(struct vm_object *o, uint64_t page_off,
+                              uint64_t expected_fr);
+int vm_object_page_is_mapped(struct vm_object *o, uint64_t page_off,
+                             uint64_t expected_fr);
+int vm_lock_is_held_by_cpu(void);
 
 /* Clone `src`'s regions and resident pages into `dst`, which must be a
  * fresh empty v2 AS (process_create_v2's provisioning / vm_as_create).

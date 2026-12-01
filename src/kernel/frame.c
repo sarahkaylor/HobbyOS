@@ -1,6 +1,7 @@
 #include "frame.h"
 #include "lock.h"
 #include "blk_cache.h"
+#include "page_cache.h"
 #include "vm_pfstat.h" /* H7-fault */
 #include <stdint.h>
 
@@ -430,7 +431,7 @@ uint64_t frame_alloc(void) {
        own locks (never called with frame_lock held); a no-progress evict
        means the cache is empty/not ready — give up.  (blk-cache hooks,
        docs/blk-cache.md section 6.) */
-    if (blk_cache_evict_pages(64) == 0)
+    if (blk_cache_evict_pages(64) == 0 && pcache_evict_pages(64) == 0)
       return 0;
   }
 }
@@ -599,7 +600,8 @@ uint64_t frame_alloc_contig(int n) {
        (frames go back to the pool) and retry; give up when no progress
        (cache empty/not ready).  No cache lock is held here (frame_lock was
        released above), so the eviction cannot self-deadlock. */
-    if (blk_cache_evict_pages((uint64_t)n) == 0)
+    if (blk_cache_evict_pages((uint64_t)n) == 0 &&
+        pcache_evict_pages((uint64_t)n) == 0)
       return 0;
   }
 }
@@ -717,7 +719,8 @@ int frame_block_alloc_first_free(void) {
        blocks (docs/blk-cache.md section 6).  Evict batches until a block
        comes free or the cache empties.  This runs under proc_lock on the
        caller's side, so the batch loop stays tight with an early exit. */
-    if (blk_cache_evict_pages(FRAME_BLOCK_FRAMES) == 0)
+    if (blk_cache_evict_pages(FRAME_BLOCK_FRAMES) == 0 &&
+        pcache_evict_pages(FRAME_BLOCK_FRAMES) == 0)
       return -1;
   }
 }
@@ -767,7 +770,8 @@ int frame_reclaim_to_blocks(int want) {
   if (want <= 0)
     return 1;
   while (frame_phys_block_free_count() < want) {
-    if (blk_cache_evict_pages(FRAME_BLOCK_FRAMES) == 0)
+    if (blk_cache_evict_pages(FRAME_BLOCK_FRAMES) == 0 &&
+        pcache_evict_pages(FRAME_BLOCK_FRAMES) == 0)
       return 0;
   }
   return 1;
@@ -777,7 +781,7 @@ int frame_reclaim_to_free_frames(int want) {
   if (want <= 0)
     return 1;
   while (frame_free_count() < want) {
-    if (blk_cache_evict_pages(1024) == 0)
+    if (blk_cache_evict_pages(1024) == 0 && pcache_evict_pages(1024) == 0)
       return 0;
   }
   return 1;

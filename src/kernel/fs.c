@@ -11,6 +11,7 @@
 #include "vfs_bind.h"
 #include "errno.h"
 #include "file_obj.h" /* so-vm lane A (CROSS-LANE): page-cache invalidation */
+#include "page_cache.h" /* Unified Page Cache */
 #include "timer.h"
 #include "vm.h" /* P2.4 (S4): memfd objects */
 #include "input_node.h"   /* GB-171: evdev record fill for /dev/input/event0 */
@@ -4207,6 +4208,19 @@ int file_open_flags(struct process *p, int fd, uint32_t *out) {
 int file_writeback_fat16(struct process *p, uint16_t cluster, uint32_t size,
                          uint32_t off, const void *kbuf, uint32_t len,
                          struct trap_frame *tf) {
+  if (pcache_is_ready() && cluster != 0) {
+    struct vm_object *po = pcache_lookup(PCACHE_DOM_FAT16, (uint64_t)cluster);
+    if (po) {
+      int dirty = pcache_page_is_dirty(po, off / FRAME_SIZE);
+      if (!dirty) {
+        vm_object_unref(po);
+        return 0; /* clean page: skip unnecessary writeback */
+      }
+      int r = pcache_sync_range(po, off, FRAME_SIZE);
+      vm_object_unref(po);
+      return r;
+    }
+  }
   p = process_group(p);
   if (!p) return -EBADF;
   for (int fd = 0; fd < MAX_OPEN_FDS; fd++) {
@@ -4257,8 +4271,8 @@ int file_nfs_ident(struct process *p, int fd, int *mount_idx,
 /* cp/ext2b: the ext2 sibling of file_nfs_ident -- a REGULAR file on /EXT is
  * identified by its inode; ext2_obj_get() keys the VM_OBJ_EXT2 page cache on
  * it.  `oflags` carries the access mode for mmap's EACCES rules. */
-int file_ext2_ident(struct process *p, int fd, uint32_t *ino, uint64_t *size,
-                    uint32_t *oflags) {
+int file_ext2_ident_mnt(struct process *p, int fd, struct vfs_mount **mnt_out,
+                        uint32_t *ino, uint64_t *size, uint32_t *oflags) {
   p = process_group(p);
   if (!p || fd < 0 || fd >= MAX_OPEN_FDS)
     return -EBADF;
@@ -4271,6 +4285,8 @@ int file_ext2_ident(struct process *p, int fd, uint32_t *ino, uint64_t *size,
   int64_t sz = ext2v_size(f);
   if (sz < 0)
     return (int)sz;
+  if (mnt_out)
+    *mnt_out = f->vfs_mnt;
   if (ino)
     *ino = f->ext2.ino;
   if (size)
@@ -4278,6 +4294,11 @@ int file_ext2_ident(struct process *p, int fd, uint32_t *ino, uint64_t *size,
   if (oflags)
     *oflags = f->open_flags;
   return 0;
+}
+
+int file_ext2_ident(struct process *p, int fd, uint32_t *ino, uint64_t *size,
+                    uint32_t *oflags) {
+  return file_ext2_ident_mnt(p, fd, 0, ino, size, oflags);
 }
 
 /* GB-025 / M3: is `fd` the /dev/fb0 node?  The mmap half (vm_mmap) needs to
