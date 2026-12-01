@@ -1569,6 +1569,71 @@ static void test_pid_slot_invariant(void) {
   EXPECT_EQ((process_get_pcb(MAX_PROCESSES) == 0), 1);
 }
 
+/* Regression test for outgoing-task claim window in schedule() and
+ * scheduler/boot stack frame window in badvec_frame_window():
+ * 1) When a blocking task is concurrently woken to PROC_STATE_READY while
+ *    CPU 0 is still finishing its outgoing switch, CPU 0 must retain
+ *    cpu_current_pids[0] == pid until after enqueueing, blocking any
+ *    remote CPU from double-picking it mid-transition.
+ * 2) On x86_64, badvec_frame_window() must accept CPU 0's boot/scheduler
+ *    stack slice [kernel_stack, kernel_stack + 4096) above RSP0. */
+static void test_sched_outgoing_claim_held_until_enqueued(void) {
+  extern uint64_t sched_finish_outgoing(struct process *cur, uint32_t cpu,
+                                        int was_running);
+  tests_run++;
+  uart_puts("  Running test_sched_outgoing_claim_held_until_enqueued...\n");
+
+  int pid = process_create();
+  EXPECT_EQ((pid > 0), 1);
+  struct process *p = process_get_pcb(pid);
+  p->is_kernel_process = 1;
+  p->cpu_affinity = ~0ULL;
+
+  /* Case A: concurrent waker flipped state to READY without enqueueing yet. */
+  p->state = PROC_STATE_READY;
+  p->rq_cpu = -1;
+  set_current_process_pid(0, pid);
+  if (MAX_CPUS >= 2)
+    EXPECT_EQ(sched_pick_next(1, -1), -1);
+
+  EXPECT_EQ((int)sched_finish_outgoing(p, 0, 0), 0);
+  EXPECT_EQ(cpu_current_pids[0], -1);
+  EXPECT_EQ(p->state, PROC_STATE_READY);
+  EXPECT_EQ((p->rq_cpu >= 0), 1);
+  uint32_t qcpu = (uint32_t)p->rq_cpu;
+  EXPECT_EQ(sched_pick_next(qcpu, -1), pid);
+  if (MAX_CPUS >= 2)
+    EXPECT_EQ(sched_pick_next((qcpu + 1) % MAX_CPUS, -1), -1);
+  set_current_process_pid(qcpu, -1);
+
+  /* Case B: concurrent proc_mark_ready() already enqueued p while CPU 0
+   * still owned it; remote pick must wait until sched_finish_outgoing drops
+   * the claim. */
+  p->state = PROC_STATE_BLOCKED;
+  p->rq_cpu = -1;
+  set_current_process_pid(0, pid);
+  proc_mark_ready(p);
+  EXPECT_EQ((p->rq_cpu >= 0), 1);
+  if (MAX_CPUS >= 2)
+    EXPECT_EQ(sched_pick_next(1, -1), -1);
+
+  EXPECT_EQ((int)sched_finish_outgoing(p, 0, 0), 0);
+  EXPECT_EQ(cpu_current_pids[0], -1);
+  qcpu = (uint32_t)p->rq_cpu;
+  EXPECT_EQ(sched_pick_next(qcpu, -1), pid);
+  set_current_process_pid(qcpu, -1);
+  process_free(pid);
+
+#ifdef __x86_64__
+  extern int badvec_frame_window(uint64_t p);
+  uint64_t ks0 = cpu_locals[0].kernel_stack;
+  if (ks0 != 0) {
+    EXPECT_EQ(badvec_frame_window(ks0 + 0x170ULL), 1);
+    EXPECT_EQ(badvec_frame_window(ks0 + 4096ULL), 0);
+  }
+#endif
+}
+
 void process_test_suite(void) {
   uart_puts("process_test_suite:\n");
   vm_arch_restore_kernel(); /* P1 (S5): v1-context tests run on the kernel table */
@@ -1602,6 +1667,7 @@ void process_test_suite(void) {
   test_sched_nice_rebucket_and_aging();
   test_sched_affinity_validation_and_steal();
   test_sched_thread_inheritance();
+  test_sched_outgoing_claim_held_until_enqueued();
 }
 
 #endif // KERNEL_MODE_UNIT_TEST

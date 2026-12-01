@@ -2190,6 +2190,14 @@ static struct {
 static volatile uint32_t sched_idle_poll_cnt = 0;
 #endif
 
+static inline void sched_idle_poll_clear(uint32_t cpu) {
+  if (__atomic_exchange_n(&sched_idle_poll[cpu].polling, 0u, __ATOMIC_SEQ_CST)) {
+#ifdef __x86_64__
+    __atomic_sub_fetch(&sched_idle_poll_cnt, 1u, __ATOMIC_RELEASE);
+#endif
+  }
+}
+
 int sched_has_ready_hint(void) {
   if (__atomic_load_n(&sched_total_ready, __ATOMIC_RELAXED) > 0)
     return 1;
@@ -3113,6 +3121,9 @@ int sched_pick_next(uint32_t cpu, int hrt_boost) {
  * Returns ONLY on x86_64 if enter_user_space pre-flight fails (enter_rv == 0),
  * in which case `next` is marked EXITED and `cpu`'s claim is cleared. */
 static void sched_resume_task(uint32_t cpu, int next, int ru_prev, int ru_vol) {
+  /* Keep IRQs disabled while cpu_current_pids[cpu] is set on the scheduler/boot
+   * stack until enter_user_space() switches stacks and iretq/eret restores IF. */
+  interrupts_disable();
 #ifdef __x86_64__
   if (cpu_locals[cpu].kstack_pin == (uint64_t)(next + 1))
     kstack_pin_clear(cpu);
@@ -3356,6 +3367,57 @@ static void sched_resume_task(uint32_t cpu, int next, int ru_prev, int ru_vol) {
   resume_returned_halt(proc_table[next].pid, &local_tf);
 }
 
+/* Finalize an outgoing task on `cpu` after save_context():
+ * transition RUNNING -> READY (when `was_running`), enqueue while
+ * cpu_current_pids[cpu] still pins the slot so no concurrent waker/picker
+ * can double-run it, then drop `cpu`'s claim, kick any idle remote CPU
+ * holding the READY task, and return any sleep deadline for parked slots. */
+uint64_t sched_finish_outgoing(struct process *cur, uint32_t cpu, int was_running) {
+  int cur_st;
+  if (was_running) {
+    int exp = PROC_STATE_RUNNING;
+    if (__atomic_compare_exchange_n(&cur->state, &exp, PROC_STATE_READY,
+                                    0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+      cur_st = PROC_STATE_READY;
+    } else {
+      cur_st = exp;
+    }
+  } else {
+    cur_st = __atomic_load_n(&cur->state, __ATOMIC_SEQ_CST);
+  }
+
+  uint64_t park_d = 0;
+  if (cur_st == PROC_STATE_READY) {
+    int8_t rc = __atomic_load_n(&cur->rq_cpu, __ATOMIC_SEQ_CST);
+    while (rc == -2) {
+      cpu_relax();
+      rc = __atomic_load_n(&cur->rq_cpu, __ATOMIC_SEQ_CST);
+    }
+    if (rc < 0) {
+      uint64_t om = sched_online_mask();
+      uint64_t allowed = __atomic_load_n(&cur->cpu_affinity, __ATOMIC_RELAXED) & om;
+      if (!allowed) allowed = om;
+      if (allowed & (1ULL << cpu))
+        sched_enqueue_on_cpu(cur, (int)cpu);
+      else
+        sched_enqueue_ready(cur);
+    }
+  } else if (cur_st == PROC_STATE_BLOCKED || cur_st == PROC_STATE_FUTEX) {
+    park_d = proc_deadline_us(cur);
+  }
+
+  set_current_process_pid(cpu, -1);
+
+  if (__atomic_load_n(&cur->state, __ATOMIC_SEQ_CST) == PROC_STATE_READY) {
+    int8_t rc2 = __atomic_load_n(&cur->rq_cpu, __ATOMIC_ACQUIRE);
+    if (rc2 >= 0 && rc2 != (int8_t)cpu && rc2 < MAX_CPUS &&
+        __atomic_load_n(&cpu_current_pids[rc2], __ATOMIC_SEQ_CST) < 0) {
+      sched_kick_cpu((uint32_t)rc2);
+    }
+  }
+  return park_d;
+}
+
 void schedule(struct trap_frame *tf, int is_yield) {
   (void)is_yield;
   if (!scheduler_started) return;
@@ -3368,8 +3430,9 @@ void schedule(struct trap_frame *tf, int is_yield) {
     return;
   /* C1-k6: a reschedule IPI sent to this CPU is being served now. */
   __atomic_store_n(&sched_tpc[cpu].kick_pending, 0, __ATOMIC_SEQ_CST);
-  /* Clear idle-poll flag before leaving idle. */
-  __atomic_store_n(&sched_idle_poll[cpu].polling, 0u, __ATOMIC_SEQ_CST);
+  /* Clear idle-poll flag before leaving idle, balancing sched_idle_poll_cnt
+   * if an IPI switched this CPU away mid-haltpoll. */
+  sched_idle_poll_clear(cpu);
 
   /* Run the switch with interrupts disabled (see comment on iretq frame safety). */
   interrupts_disable();
@@ -3417,66 +3480,7 @@ void schedule(struct trap_frame *tf, int is_yield) {
         cur->last_cpu = (int8_t)cpu;
       }
 
-      if (cur_st == PROC_STATE_RUNNING) {
-        int exp = PROC_STATE_RUNNING;
-        if (__atomic_compare_exchange_n(&cur->state, &exp, PROC_STATE_READY,
-                                        0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-          cur_st = PROC_STATE_READY;
-        } else {
-          cur_st = exp;
-        }
-        /* Enqueue while cpu_current_pids[cpu] still pins cur's slot so no
-         * concurrent reaper or picker can double-run or steal pre-push; then
-         * drop our CPU claim and kick remote target if needed. */
-        if (cur_st == PROC_STATE_READY) {
-          int8_t rc = __atomic_load_n(&cur->rq_cpu, __ATOMIC_SEQ_CST);
-          while (rc == -2) {
-            cpu_relax();
-            rc = __atomic_load_n(&cur->rq_cpu, __ATOMIC_SEQ_CST);
-          }
-          if (rc < 0) {
-            uint64_t om = sched_online_mask();
-            uint64_t allowed = __atomic_load_n(&cur->cpu_affinity, __ATOMIC_RELAXED) & om;
-            if (!allowed) allowed = om;
-            if (allowed & (1ULL << cpu))
-              sched_enqueue_on_cpu(cur, (int)cpu);
-            else
-              sched_enqueue_ready(cur);
-          }
-        }
-        set_current_process_pid(cpu, -1);
-        if (cur_st == PROC_STATE_READY) {
-          int8_t rc2 = __atomic_load_n(&cur->rq_cpu, __ATOMIC_ACQUIRE);
-          if (rc2 >= 0 && rc2 != (int8_t)cpu && rc2 < MAX_CPUS &&
-              __atomic_load_n(&cpu_current_pids[rc2], __ATOMIC_SEQ_CST) < 0) {
-            sched_kick_cpu((uint32_t)rc2);
-          }
-        }
-      } else {
-        set_current_process_pid(cpu, -1);
-        cur_st = __atomic_load_n(&cur->state, __ATOMIC_SEQ_CST);
-        if (cur_st == PROC_STATE_READY) {
-          int8_t rc = __atomic_load_n(&cur->rq_cpu, __ATOMIC_SEQ_CST);
-          while (rc == -2) {
-            cpu_relax();
-            rc = __atomic_load_n(&cur->rq_cpu, __ATOMIC_SEQ_CST);
-          }
-          if (rc < 0) {
-            uint64_t om = sched_online_mask();
-            uint64_t allowed = __atomic_load_n(&cur->cpu_affinity, __ATOMIC_RELAXED) & om;
-            if (!allowed) allowed = om;
-            if (allowed & (1ULL << cpu))
-              sched_enqueue_on_cpu(cur, (int)cpu);
-            else
-              sched_enqueue_ready(cur);
-          } else if (rc != (int8_t)cpu && rc < MAX_CPUS &&
-                     __atomic_load_n(&cpu_current_pids[rc], __ATOMIC_SEQ_CST) < 0) {
-            sched_kick_cpu((uint32_t)rc);
-          }
-        } else if (cur_st == PROC_STATE_BLOCKED || cur_st == PROC_STATE_FUTEX) {
-          park_d = proc_deadline_us(cur);
-        }
-      }
+      park_d = sched_finish_outgoing(cur, cpu, cur_st == PROC_STATE_RUNNING);
     } else {
       set_current_process_pid(cpu, -1);
     }
@@ -7077,6 +7081,7 @@ void start_scheduler(void) {
     // We must switch back to EL1h (using SP_EL1) and copy the stack pointer over.
     arch_kernel_thread_exit_handler();
     kernel_exit_finish(cpu); /* cp/ext2w: release a dying task's block here */
+    interrupts_disable();
   }
 
   while (1) {
@@ -7092,7 +7097,7 @@ void start_scheduler(void) {
       static uint32_t fast_idle_pass[MAX_CPUS];
       uint32_t fc = get_cpuid();
       if (fc < MAX_CPUS) { /* C1-k6 round 2: no trap is open in the idle loop */
-        __atomic_store_n(&sched_idle_poll[fc].polling, 0u, __ATOMIC_SEQ_CST);
+        sched_idle_poll_clear(fc);
         sched_tpc[fc].trap_depth = 0;
         sched_tpc[fc].trap_sys = 0;
         if (sched_tpc[fc].defer_slot) sched_sync_flush_ex(1);
@@ -7144,8 +7149,7 @@ void start_scheduler(void) {
               __asm__ volatile("pause" ::: "memory");
             }
             interrupts_disable();
-            __atomic_store_n(&sched_idle_poll[fc].polling, 0u, __ATOMIC_SEQ_CST);
-            __atomic_sub_fetch(&sched_idle_poll_cnt, 1u, __ATOMIC_RELEASE);
+            sched_idle_poll_clear(fc);
             /* Dekker re-check with IF=0 after clearing polling=0 so a waker that
              * skipped sending an IPI cannot slip into the gap before safe_wfi(). */
             if (!found_work) {
@@ -7159,6 +7163,9 @@ void start_scheduler(void) {
         }
 #endif
         safe_wfi();
+        /* x64 safe_wfi() returns with IF=1; re-disable immediately so the next
+         * loop iteration never enters sched_pick_next/sched_resume_task with IF=1. */
+        interrupts_disable();
         continue;
       }
     }
@@ -7177,6 +7184,9 @@ void start_scheduler(void) {
     }
 
     {
+      /* Keep IF=0 across sched_pick_next -> sched_resume_task so cpu_current_pids[cpu]
+       * is never populated with interrupts enabled on the boot/scheduler stack. */
+      interrupts_disable();
       int next = sched_pick_next((int)cpu, -1);
       if (next >= 0) {
         sched_idle_rounds = 0;
@@ -8163,6 +8173,7 @@ void start_scheduler(void) {
     // Track idle time: record entry, WFI, accumulate on wake
     uint64_t idle_start = timer_get_ms();
     safe_wfi();
+    interrupts_disable();
     uint64_t idle_end = timer_get_ms();
     uint32_t cpu = get_cpuid();
     if (cpu < MAX_CPUS) {

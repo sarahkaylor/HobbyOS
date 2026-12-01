@@ -4915,9 +4915,18 @@ int badvec_frame_window(uint64_t p) {
     uint64_t top = cpu_locals[c].kernel_stack;
     if (top - DMAP_BASE < DMAP_SIZE)
       top -= DMAP_BASE;
-    if (!top || p > top)
+    if (!top)
       continue;
-    if (p + sizeof(struct trap_frame) > top - 64u * 1024u)
+    /* cpu_locals[c].kernel_stack is &__stack_top - c*64K - 4096 (RSP0 for
+       user->kernel traps); the 4 KiB above it up to &__stack_top - c*64K is
+       this CPU's boot/scheduler stack slice (start_scheduler runs there on
+       CPU 0).  Include the full 64 KiB slice so faults on the scheduler
+       stack still print their trap frame instead of "not-a-frame". */
+    uint64_t slice_top = top + 4096u;
+    if (slice_top < 64u * 1024u)
+      continue;
+    uint64_t slice_bot = slice_top - 64u * 1024u;
+    if (p >= slice_bot && p <= slice_top - sizeof(struct trap_frame))
       return 1;
   }
   return 0;
