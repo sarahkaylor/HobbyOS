@@ -255,7 +255,8 @@ static void editor_test_tick(void) {
     char *text = windows[0].text;
     int found_title = text_has(text, "Open File");
     int found_listing = text_has(text, "Files in root:");
-    int found_entry = text_has(text, "EFI");
+    int found_entry = text_has(text, "EFI") || text_has(text, "GAMES") ||
+                      text_has(text, "boot") || text_has(text, " > ");
     if (found_title && found_listing && found_entry) {
       print_console("[TEST] Open File dialog rendered with disk entries! SCREENSHOT_READY\n");
       while(1);

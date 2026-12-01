@@ -69,7 +69,7 @@
 /* ---- Layout and limits ---- */
 
 #define FS_ATTR_DIR      0x10   /* sys_dirent.attr bit: entry is a directory  */
-#define FS_MAX_ENTRIES   64     /* hard cap on entries read per directory     */
+#define FS_MAX_ENTRIES   512    /* hard cap on entries read per directory     */
 #define FS_VISIBLE       18     /* entry rows on screen                       */
 #define FS_ROW_W         70     /* width of every rendered line, in columns   */
 #define FS_SIZE_COL      10     /* size right-aligned in the last 10 columns  */
