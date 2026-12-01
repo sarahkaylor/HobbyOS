@@ -621,6 +621,10 @@ static void test_congestion_control_reno_cubic_rtt(void) {
         "RTO doubled with exponential backoff");
 
   net_socket_close(sp);
+  /* sp still has 6020 unsent bytes queued: stays orphaned until peer ACK/RST or timeout */
+  CHECK(net_sockets_in_use() == 2, "orphaned CC socket stays alive while TX pending");
+  inject_tcp(cli_ip, my_ip, 53001, 9200, 1001, sp->tx_una, 0x04, 0, NULL, 0, NULL, 0);
+  CHECK(net_sockets_in_use() == 1, "orphaned CC socket freed immediately on peer RST");
   net_socket_close(lp);
 
   /* CUBIC test: 30% reduction + cubic growth past W_max */
@@ -961,8 +965,392 @@ static void test_ipv6_tcp_udp_wire_and_dual_stack(void) {
   CHECK(cap_pop(&cf) == 1, "wire TCPv6 data frame captured");
 
   net_socket_close(sp6);
+  CHECK(cap_pop(&cf) == 1, "wire TCPv6 FIN emitted on close");
+  /* Peer ACKs the 3 data bytes + FIN -> orphaned IPv6 PCB reclaims cleanly */
+  inject_tcp6(peer_ll, ll, peer_mac, 55001, 7443, 8001 + (uint32_t)(sizeof(msg6) - 1),
+              srv_isn + 1 + 3 + 1, 0x11, 65535, NULL, 0);
   net_socket_close(lp6);
   CHECK(host_frames_live == 0, "0 frame leaks after IPv6 tests");
+}
+
+/* Wire capture peer for non-blocking close() large-TX drain verification */
+static struct {
+  int is_v6;
+  uint32_t expected_seq;
+  uint32_t drop_data_seq1;
+  int dropped1;
+  uint32_t drop_data_seq2;
+  int dropped2;
+  int drop_first_fin;
+  int dropped_fin;
+  int fin_seen;
+  uint32_t fin_seq;
+  int fin_ack_seen;
+  uint32_t last_ack_seen;
+  uint8_t *rx_buf;
+  uint32_t rx_cap;
+  uint32_t rx_got;
+} nb_peer;
+
+static int nb_wire_filter(const uint8_t *buf, uint32_t len) {
+  if (len < sizeof(struct eth_hdr)) return 0;
+  const struct eth_hdr *eth = (const struct eth_hdr *)buf;
+  uint16_t et = ntohs(eth->type);
+  const struct tcp_hdr *tcp = NULL;
+  uint32_t plen = 0;
+
+  if (!nb_peer.is_v6 && et == ETH_TYPE_IPV4) {
+    if (len < sizeof(struct eth_hdr) + sizeof(struct ipv4_hdr) + sizeof(struct tcp_hdr))
+      return 0;
+    const struct ipv4_hdr *ip = (const struct ipv4_hdr *)(buf + sizeof(struct eth_hdr));
+    if (ip->protocol != IP_PROTO_TCP) return 0;
+    tcp = (const struct tcp_hdr *)((const uint8_t *)ip + sizeof(struct ipv4_hdr));
+    uint32_t doff = (uint32_t)tcp->data_offset * 4u;
+    uint32_t iplen = ntohs(ip->total_len);
+    if (iplen < sizeof(struct ipv4_hdr) + doff) return 0;
+    plen = iplen - sizeof(struct ipv4_hdr) - doff;
+  } else if (nb_peer.is_v6 && et == ETH_TYPE_IPV6) {
+    if (len < sizeof(struct eth_hdr) + sizeof(struct ipv6_hdr) + sizeof(struct tcp_hdr))
+      return 0;
+    const struct ipv6_hdr *ip6 = (const struct ipv6_hdr *)(buf + sizeof(struct eth_hdr));
+    if (ip6->next_hdr != IP_PROTO_TCP) return 0;
+    tcp = (const struct tcp_hdr *)((const uint8_t *)ip6 + sizeof(struct ipv6_hdr));
+    uint32_t doff = (uint32_t)tcp->data_offset * 4u;
+    uint32_t l4len = ntohs(ip6->payload_len);
+    if (l4len < doff) return 0;
+    plen = l4len - doff;
+  } else {
+    return 0;
+  }
+
+  uint32_t seq = ntohl(tcp->seq);
+  uint32_t doff = (uint32_t)tcp->data_offset * 4u;
+  if (tcp->ack_flag) nb_peer.last_ack_seen = ntohl(tcp->ack);
+
+  if (plen > 0) {
+    if (nb_peer.drop_data_seq1 && seq == nb_peer.drop_data_seq1 && !nb_peer.dropped1) {
+      nb_peer.dropped1 = 1;
+      return 1;
+    }
+    if (nb_peer.drop_data_seq2 && seq == nb_peer.drop_data_seq2 && !nb_peer.dropped2) {
+      nb_peer.dropped2 = 1;
+      return 1;
+    }
+    const uint8_t *pl = (const uint8_t *)tcp + doff;
+    if (seq == nb_peer.expected_seq) {
+      uint32_t copy = plen;
+      if (nb_peer.rx_got + copy <= nb_peer.rx_cap) {
+        memcpy(nb_peer.rx_buf + nb_peer.rx_got, pl, copy);
+      }
+      nb_peer.rx_got += copy;
+      nb_peer.expected_seq += copy;
+    }
+  }
+  if (tcp->fin) {
+    if (nb_peer.drop_first_fin && !nb_peer.dropped_fin) {
+      nb_peer.dropped_fin = 1;
+      return 1;
+    }
+    if (seq + plen == nb_peer.expected_seq && !nb_peer.fin_seen) {
+      nb_peer.fin_seen = 1;
+      nb_peer.fin_seq = seq + plen;
+      nb_peer.expected_seq += 1u;
+    }
+  }
+  return 0;
+}
+
+static void test_nonblock_close_large_tx_and_orphan_reclaim(void) {
+  printf("-- test_nonblock_close_large_tx_and_orphan_reclaim\n");
+  cap_reset();
+  uint32_t my_ip = htonl(0xC0A800D3u);
+  uint32_t cli_ip = htonl(0xC0A800D2u);
+  net_set_ip(my_ip, htonl(0xFFFFFF00u), htonl(0xC0A80001u));
+
+  struct socket_pcb *lp = net_socket_create(IP_PROTO_TCP);
+  CHECK(net_socket_bind(lp, 0, 8444) == 0 && net_socket_listen(lp, 16) == 0,
+        "listen on :8444");
+
+  /* ---- Subtest A: 96 KiB (>64 KiB) non-blocking TCP TX + immediate close()
+   * with middle drop (fast retransmit), tail drop (RTO), and FIN drop (FIN-RTO) ---- */
+  {
+    enum { PAYLOAD_LEN = 96 * 1024 };
+    uint8_t *src = malloc(PAYLOAD_LEN);
+    uint8_t *dst = calloc(1, PAYLOAD_LEN);
+    for (uint32_t i = 0; i < PAYLOAD_LEN; i++) {
+      src[i] = (uint8_t)((i * 73u + (i >> 7) + 19u) & 0xFF);
+    }
+
+    struct cap_frame cf;
+    inject_tcp(cli_ip, my_ip, 54001, 8444, 5000, 0, 0x02, 65535, NULL, 0, NULL, 0);
+    CHECK(cap_pop(&cf) == 1, "Subtest A SYN|ACK sent");
+    uint32_t isn = ntohl(((struct tcp_hdr *)(cf.data + sizeof(struct eth_hdr) +
+                                             sizeof(struct ipv4_hdr)))->seq);
+    inject_tcp(cli_ip, my_ip, 54001, 8444, 5001, isn + 1, 0x10, 65535, NULL, 0, NULL, 0);
+    struct socket_pcb *sp = NULL;
+    CHECK(net_socket_accept(lp, &sp) == 0 && sp != NULL, "Subtest A accepted");
+
+    int sndbuf = 128 * 1024;
+    CHECK(net_socket_setsockopt(sp, NET_SOL_SOCKET, NET_SO_SNDBUF, &sndbuf, 4) == 0,
+          "Subtest A SO_SNDBUF=128KiB");
+    net_socket_set_nonblock(sp, 1);
+
+    memset(&nb_peer, 0, sizeof(nb_peer));
+    nb_peer.expected_seq = isn + 1u;
+    nb_peer.drop_data_seq1 = isn + 1u + 1446u * 20u; /* middle drop */
+    nb_peer.drop_data_seq2 = isn + 1u + 1446u * 67u; /* final tail segment drop */
+    nb_peer.drop_first_fin = 1;                      /* also drop first FIN */
+    nb_peer.rx_buf = dst;
+    nb_peer.rx_cap = PAYLOAD_LEN;
+    host_tx_filter = nb_wire_filter;
+
+    int sent = net_socket_send(sp, src, PAYLOAD_LEN);
+    CHECK(sent == PAYLOAD_LEN, "Subtest A nonblock send queued all 96 KiB");
+    CHECK(sp->tx_nxt - sp->tx_una == 14460u, "initial flight capped at 10*MSS (14460)");
+    CHECK(nb_peer.rx_got == 14460u, "peer initially saw only 14460 B before close()");
+
+    uint64_t t_before_close = host_now_ms;
+    net_socket_close(sp);
+    CHECK(host_now_ms == t_before_close, "non-blocking close() returned without blocking");
+    CHECK(net_sockets_in_use() == 2, "closed socket retained as orphan while draining 96 KiB");
+    CHECK(sp->app_closed == 1 && sp->rx_buf == NULL, "orphan released rx_buf immediately");
+    CHECK(nb_peer.fin_seen == 0 && nb_peer.dropped_fin == 0,
+          "NO premature FIN emitted ahead of remaining 83844 B");
+
+    /* Drive peer ACKs and periodic 20ms kernel TCP ticks until all 96 KiB + FIN arrive */
+    for (int step = 0; step < 300 && !nb_peer.fin_seen; step++) {
+      inject_tcp(cli_ip, my_ip, 54001, 8444, 5001, nb_peer.expected_seq,
+                 0x10, 65535, NULL, 0, NULL, 0);
+      host_now_ms += 20;
+      net_socket_tick_all();
+    }
+
+    CHECK(nb_peer.dropped1 == 1, "Subtest A middle segment drop exercised");
+    CHECK(nb_peer.dropped2 == 1, "Subtest A tail segment drop exercised");
+    CHECK(nb_peer.dropped_fin == 1, "Subtest A FIN drop + FIN-RTO exercised");
+    CHECK(nb_peer.rx_got == PAYLOAD_LEN, "peer received all 98,304 B without truncation");
+    CHECK(memcmp(src, dst, PAYLOAD_LEN) == 0, "96 KiB byte stream 100% bit-exact");
+    CHECK(nb_peer.fin_seen == 1 && nb_peer.fin_seq == isn + 1u + PAYLOAD_LEN,
+          "FIN arrived at exact sequence number after 96 KiB");
+
+    /* Peer ACKs FIN + sends its own FIN -> server ACKs peer FIN and reclaims orphan PCB */
+    nb_peer.last_ack_seen = 0;
+    inject_tcp(cli_ip, my_ip, 54001, 8444, 5001, nb_peer.expected_seq,
+               0x11, 65535, NULL, 0, NULL, 0);
+    CHECK(nb_peer.last_ack_seen == 5002u, "server ACKed peer FIN before freeing orphan");
+    CHECK(net_sockets_in_use() == 1, "orphan PCB reclaimed immediately on FIN-ACK");
+
+    host_tx_filter = NULL;
+    free(src);
+    free(dst);
+  }
+
+  /* ---- Subtest B: /app.js-exact 41,359 B on default 64 KiB tx_buf with peer FIN mid-drain ---- */
+  {
+    enum { APPJS_LEN = 41359 };
+    uint8_t *src = malloc(APPJS_LEN);
+    uint8_t *dst = calloc(1, APPJS_LEN);
+    for (uint32_t i = 0; i < APPJS_LEN; i++) src[i] = (uint8_t)((i * 29u + 7u) & 0xFF);
+
+    cap_reset();
+    struct cap_frame cf;
+    inject_tcp(cli_ip, my_ip, 54002, 8444, 6000, 0, 0x02, 65535, NULL, 0, NULL, 0);
+    CHECK(cap_pop(&cf) == 1, "Subtest B SYN|ACK");
+    uint32_t isn = ntohl(((struct tcp_hdr *)(cf.data + sizeof(struct eth_hdr) +
+                                             sizeof(struct ipv4_hdr)))->seq);
+    inject_tcp(cli_ip, my_ip, 54002, 8444, 6001, isn + 1, 0x10, 65535, NULL, 0, NULL, 0);
+    struct socket_pcb *sp = NULL;
+    CHECK(net_socket_accept(lp, &sp) == 0 && sp != NULL, "Subtest B accepted");
+    net_socket_set_nonblock(sp, 1);
+
+    memset(&nb_peer, 0, sizeof(nb_peer));
+    nb_peer.expected_seq = isn + 1u;
+    nb_peer.rx_buf = dst;
+    nb_peer.rx_cap = APPJS_LEN;
+    host_tx_filter = nb_wire_filter;
+
+    CHECK(net_socket_send(sp, src, APPJS_LEN) == APPJS_LEN, "Subtest B queued 41359 B");
+    net_socket_close(sp);
+    CHECK(net_sockets_in_use() == 2, "Subtest B orphan alive after nonblock close");
+
+    /* Peer sends FIN|ACK half-closing early while only 14460 B have been received */
+    inject_tcp(cli_ip, my_ip, 54002, 8444, 6001, nb_peer.expected_seq,
+               0x11, 65535, NULL, 0, NULL, 0);
+    CHECK(net_sockets_in_use() == 2, "early peer FIN did NOT prematurely free draining orphan");
+    CHECK(nb_peer.last_ack_seen == 6002u, "server ACKed peer half-close FIN");
+
+    for (int step = 0; step < 64 && !nb_peer.fin_seen; step++) {
+      inject_tcp(cli_ip, my_ip, 54002, 8444, 6002, nb_peer.expected_seq,
+                 0x10, 65535, NULL, 0, NULL, 0);
+      host_now_ms += 20;
+      net_socket_tick_all();
+    }
+    CHECK(nb_peer.rx_got == APPJS_LEN && memcmp(src, dst, APPJS_LEN) == 0,
+          "Subtest B delivered all 41359 B despite early peer FIN");
+    CHECK(nb_peer.fin_seen == 1 && nb_peer.fin_seq == isn + 1u + APPJS_LEN,
+          "Subtest B FIN placed at exact end of 41359 B");
+
+    /* Final ACK for our FIN finishes LAST_ACK and frees orphan */
+    inject_tcp(cli_ip, my_ip, 54002, 8444, 6002, nb_peer.expected_seq,
+               0x10, 65535, NULL, 0, NULL, 0);
+    CHECK(net_sockets_in_use() == 1, "Subtest B orphan reclaimed after LAST_ACK FIN-ACK");
+
+    host_tx_filter = NULL;
+    free(src);
+    free(dst);
+  }
+
+  /* ---- Subtest C: Non-blocking shutdown(SHUT_WR) with 40 KiB queued then close() ---- */
+  {
+    enum { SHUT_LEN = 40000 };
+    uint8_t *src = malloc(SHUT_LEN);
+    uint8_t *dst = calloc(1, SHUT_LEN);
+    for (uint32_t i = 0; i < SHUT_LEN; i++) src[i] = (uint8_t)((i * 17u) & 0xFF);
+
+    cap_reset();
+    struct cap_frame cf;
+    inject_tcp(cli_ip, my_ip, 54003, 8444, 7000, 0, 0x02, 65535, NULL, 0, NULL, 0);
+    CHECK(cap_pop(&cf) == 1, "Subtest C SYN|ACK");
+    uint32_t isn = ntohl(((struct tcp_hdr *)(cf.data + sizeof(struct eth_hdr) +
+                                             sizeof(struct ipv4_hdr)))->seq);
+    inject_tcp(cli_ip, my_ip, 54003, 8444, 7001, isn + 1, 0x10, 65535, NULL, 0, NULL, 0);
+    struct socket_pcb *sp = NULL;
+    CHECK(net_socket_accept(lp, &sp) == 0 && sp != NULL, "Subtest C accepted");
+    net_socket_set_nonblock(sp, 1);
+
+    memset(&nb_peer, 0, sizeof(nb_peer));
+    nb_peer.expected_seq = isn + 1u;
+    nb_peer.rx_buf = dst;
+    nb_peer.rx_cap = SHUT_LEN;
+    host_tx_filter = nb_wire_filter;
+
+    CHECK(net_socket_send(sp, src, SHUT_LEN) == SHUT_LEN, "Subtest C queued 40000 B");
+    CHECK(net_socket_shutdown(sp, 1) == 0, "Subtest C shutdown(SHUT_WR) succeeds");
+    CHECK(nb_peer.fin_seen == 0, "Subtest C shutdown(SHUT_WR) did NOT emit premature FIN");
+    CHECK(net_socket_send(sp, "x", 1) == -EPIPE, "send after shutdown(SHUT_WR) returns -EPIPE");
+    CHECK(net_socket_ready(sp, 1) == 1, "POLLOUT set after shutdown(SHUT_WR)");
+
+    net_socket_close(sp);
+    for (int step = 0; step < 64 && !nb_peer.fin_seen; step++) {
+      inject_tcp(cli_ip, my_ip, 54003, 8444, 7001, nb_peer.expected_seq,
+                 0x10, 65535, NULL, 0, NULL, 0);
+      host_now_ms += 20;
+      net_socket_tick_all();
+    }
+    CHECK(nb_peer.rx_got == SHUT_LEN && memcmp(src, dst, SHUT_LEN) == 0,
+          "Subtest C delivered all 40000 B after shutdown(SHUT_WR)+close()");
+    inject_tcp(cli_ip, my_ip, 54003, 8444, 7001, nb_peer.expected_seq,
+               0x10, 65535, NULL, 0, NULL, 0);
+    CHECK(net_sockets_in_use() == 1, "Subtest C orphan reclaimed cleanly");
+
+    host_tx_filter = NULL;
+    free(src);
+    free(dst);
+  }
+
+  /* ---- Subtest D: Abandoned / dead peers -> orphan timeout reclaims ALL PCBs & frames ---- */
+  {
+    cap_reset();
+    uint8_t bulk[24 * 1024];
+    memset(bulk, 0xCC, sizeof(bulk));
+    enum { N_ABANDON = 14 };
+    for (int i = 0; i < N_ABANDON; i++) {
+      cap_reset();
+      uint16_t cport = (uint16_t)(55000 + i);
+      inject_tcp(cli_ip, my_ip, cport, 8444, 8000u + (uint32_t)i * 10u, 0, 0x02,
+                 65535, NULL, 0, NULL, 0);
+      struct cap_frame cf;
+      CHECK(cap_pop(&cf) == 1, "Subtest D SYN|ACK");
+      uint32_t isn = ntohl(((struct tcp_hdr *)(cf.data + sizeof(struct eth_hdr) +
+                                               sizeof(struct ipv4_hdr)))->seq);
+      inject_tcp(cli_ip, my_ip, cport, 8444, 8001u + (uint32_t)i * 10u, isn + 1,
+                 0x10, 65535, NULL, 0, NULL, 0);
+      struct socket_pcb *sp = NULL;
+      CHECK(net_socket_accept(lp, &sp) == 0 && sp != NULL, "Subtest D accepted");
+      net_socket_set_nonblock(sp, 1);
+      CHECK(net_socket_send(sp, bulk, sizeof(bulk)) == (int)sizeof(bulk),
+            "Subtest D queued 24 KiB");
+      net_socket_close(sp);
+    }
+    CHECK(net_sockets_in_use() == 1 + N_ABANDON, "all 14 abandoned sockets orphaned");
+
+    /* Halfway through timeout -> still draining, NOT reaped yet */
+    host_now_ms += TCP_ORPHAN_TIMEOUT_MS / 2u;
+    net_socket_tick_all();
+    CHECK(net_sockets_in_use() == 1 + N_ABANDON, "orphans survive before timeout");
+
+    /* Past TCP_ORPHAN_TIMEOUT_MS -> ALL 14 reaped in tick_all without leaking frames */
+    host_now_ms += TCP_ORPHAN_TIMEOUT_MS;
+    net_socket_tick_all();
+    CHECK(net_sockets_in_use() == 1, "all 14 abandoned orphans reclaimed on timeout");
+  }
+
+  net_socket_close(lp);
+  CHECK(net_sockets_in_use() == 0, "0 sockets after IPv4 nonblock-close suite");
+  CHECK(host_frames_live == 0, "0 frame leaks after IPv4 nonblock-close suite");
+
+  /* ---- Subtest E: IPv6 70 KiB non-blocking TCP close without truncation ---- */
+  {
+    enum { V6_LEN = 70 * 1024 };
+    uint8_t *src = malloc(V6_LEN);
+    uint8_t *dst = calloc(1, V6_LEN);
+    for (uint32_t i = 0; i < V6_LEN; i++) src[i] = (uint8_t)((i * 53u + 3u) & 0xFF);
+
+    cap_reset();
+    uint8_t ll[16], any6[16] = {0};
+    net_get_ipv6_ll(ll);
+    uint8_t peer_ll[16] = {0xFE,0x80,0,0,0,0,0,0, 0x02,0x11,0x22,0xFF,0xFE,0x33,0x44,0x55};
+    uint8_t peer_mac[6] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55};
+    ndp_cache_update(peer_ll, peer_mac);
+
+    struct socket_pcb *lp6 = net_socket_create_family(NET_AF_INET6, IP_PROTO_TCP);
+    CHECK(net_socket_bind6(lp6, any6, 8445) == 0 && net_socket_listen(lp6, 4) == 0,
+          "Subtest E IPv6 listener");
+    inject_tcp6(peer_ll, ll, peer_mac, 56001, 8445, 9000, 0, 0x02, 65535, NULL, 0);
+    struct cap_frame cf;
+    CHECK(cap_pop(&cf) == 1, "Subtest E IPv6 SYN|ACK");
+    uint32_t isn = ntohl(((struct tcp_hdr *)(cf.data + sizeof(struct eth_hdr) +
+                                             sizeof(struct ipv6_hdr)))->seq);
+    inject_tcp6(peer_ll, ll, peer_mac, 56001, 8445, 9001, isn + 1, 0x10, 65535, NULL, 0);
+    struct socket_pcb *sp6 = NULL;
+    CHECK(net_socket_accept(lp6, &sp6) == 0 && sp6 != NULL, "Subtest E IPv6 accepted");
+    int sndbuf = 128 * 1024;
+    CHECK(net_socket_setsockopt(sp6, NET_SOL_SOCKET, NET_SO_SNDBUF, &sndbuf, 4) == 0,
+          "Subtest E IPv6 SO_SNDBUF=128KiB");
+    net_socket_set_nonblock(sp6, 1);
+
+    memset(&nb_peer, 0, sizeof(nb_peer));
+    nb_peer.is_v6 = 1;
+    nb_peer.expected_seq = isn + 1u;
+    nb_peer.rx_buf = dst;
+    nb_peer.rx_cap = V6_LEN;
+    host_tx_filter = nb_wire_filter;
+
+    CHECK(net_socket_send(sp6, src, V6_LEN) == V6_LEN, "Subtest E IPv6 queued 70 KiB");
+    net_socket_close(sp6);
+    CHECK(net_sockets_in_use() == 2, "Subtest E IPv6 socket orphaned while draining");
+
+    for (int step = 0; step < 128 && !nb_peer.fin_seen; step++) {
+      inject_tcp6(peer_ll, ll, peer_mac, 56001, 8445, 9001, nb_peer.expected_seq,
+                  0x10, 65535, NULL, 0);
+      host_now_ms += 20;
+      net_socket_tick_all();
+    }
+    CHECK(nb_peer.rx_got == V6_LEN && memcmp(src, dst, V6_LEN) == 0,
+          "Subtest E IPv6 delivered all 70 KiB intact");
+    CHECK(nb_peer.fin_seen == 1 && nb_peer.fin_seq == isn + 1u + V6_LEN,
+          "Subtest E IPv6 FIN at exact end of 70 KiB");
+    inject_tcp6(peer_ll, ll, peer_mac, 56001, 8445, 9001, nb_peer.expected_seq,
+                0x11, 65535, NULL, 0);
+    CHECK(net_sockets_in_use() == 1, "Subtest E IPv6 orphan reclaimed");
+
+    host_tx_filter = NULL;
+    net_socket_close(lp6);
+    free(src);
+    free(dst);
+  }
+  CHECK(net_sockets_in_use() == 0, "0 sockets after full nonblock-close suite");
+  CHECK(host_frames_live == 0, "0 frame leaks after full nonblock-close suite");
 }
 
 int main(void) {
@@ -974,6 +1362,7 @@ int main(void) {
   test_tcp_ooo_reassembly();
   test_ipv6_ndp_slaac_icmpv6();
   test_ipv6_tcp_udp_wire_and_dual_stack();
+  test_nonblock_close_large_tx_and_orphan_reclaim();
   printf("\nnet_tcp_test_host: %d checks, %d failed\n", checks_run, checks_failed);
   return checks_failed ? 1 : 0;
 }

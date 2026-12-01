@@ -272,9 +272,12 @@ void timer_reload(void) {
      into a timestamped transition with both sides' register values. */
   {
     extern void virtio_blk_watch_mmio(void);
+    extern void net_timer_tick(void);
     extern uint32_t get_cpuid(void);
-    if (get_cpuid() == 0)
+    if (get_cpuid() == 0) {
       virtio_blk_watch_mmio();
+      net_timer_tick();
+    }
   }
   // NOTE: We intentionally do NOT call virtio_net_handle_irq() here.
   // The provider_loop on CPU 0 polls the RX used ring directly via poll_rx.

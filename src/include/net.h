@@ -260,7 +260,10 @@ struct socket_pcb {
   int rx_shutdown;
   int tx_shutdown;
   int app_closed;
+  int fin_pending;
+  int fin_sent;
   int fin_acked;
+  uint64_t close_ms;
   struct socket_pcb *parent;
   uint16_t peer_mss;
   uint8_t snd_wscale;
@@ -341,6 +344,7 @@ int net_socket_getsockopt(struct socket_pcb *pcb, int level, int optname,
                           void *val, int *len);
 int net_socket_shutdown(struct socket_pcb *pcb, int how);
 void net_socket_tick_all(void);
+void net_timer_tick(void);
 
 int net_socket_set_bufsize(struct socket_pcb *pcb, uint32_t rx_size, uint32_t tx_size);
 

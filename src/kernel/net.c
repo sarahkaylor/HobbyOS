@@ -48,6 +48,7 @@ extern void dhcp_rx(uint8_t* packet, uint32_t len);
 #define TCP_RTO_MAX_MS          2000u
 #define TCP_ZWP_MS              200u
 #define TCP_SYN_RCVD_TIMEOUT_MS 5000u
+#define TCP_ORPHAN_TIMEOUT_MS   10000u
 #define TCP_SYN_MAX_RETRIES     4
 #define LO_IP_WIRE              0x7F000001u
 
@@ -56,6 +57,7 @@ static void send_tcp_segment(struct socket_pcb* pcb, uint8_t flags, const void* 
 static void send_tcp_segment_at(struct socket_pcb* pcb, uint8_t flags, uint32_t seq_num, const void* data, uint16_t data_len);
 static int tcp_tx_pump_locked(struct socket_pcb* pcb, int max_segs);
 static void tcp_tx_retransmit_locked(struct socket_pcb* pcb);
+static void tcp_maybe_send_fin_locked(struct socket_pcb* pcb, int force_retransmit);
 static void net_rx_pump(void);
 
 static void net_memcpy(void *dst, const void *src, uint32_t n) {
@@ -158,6 +160,8 @@ struct net_freelist {
 static struct net_pcb_slab pcb_slabs[NET_MAX_SLABS];
 static struct rx_standby_entry rx_standby[NET_RX_STANDBY_MAX];
 static int rx_standby_count = 0;
+static volatile int net_initialized = 0;
+static volatile uint32_t net_slab_nonempty_mask = 0;
 
 static void net_freelist_push(struct net_freelist *fl, uint64_t phys, uint32_t frames) {
   if (!fl || phys == 0 || frames == 0) return;
@@ -296,6 +300,7 @@ static void pcb_collect_free_locked(struct socket_pcb *pcb, struct net_freelist 
       pcb_slabs[s].slots = NULL;
       pcb_slabs[s].phys = 0;
       pcb_slabs[s].frames = 0;
+      net_slab_nonempty_mask &= ~(1u << s);
     }
   }
 }
@@ -347,19 +352,36 @@ static void pcb_reset_fields_locked(struct socket_pcb *pcb, int s, int k,
   tcp_cc_init_locked(pcb);
 }
 
-static void reap_stale_pcbs_locked(uint64_t now_ms, struct net_freelist *fl) {
+static void reap_stale_pcbs_locked(uint64_t now_ms, struct net_freelist *fl,
+                                   int force_oldest_orphan) {
+  struct socket_pcb *oldest_orphan = NULL;
+  uint64_t oldest_age = 0;
+
   for (int s = 0; s < NET_MAX_SLABS; s++) {
-    uint32_t m = pcb_slabs[s].used_mask;
-    if (!pcb_slabs[s].slots || !m) continue;
+    if (!pcb_slabs[s].slots || !pcb_slabs[s].used_mask) continue;
     for (int k = 0; k < NET_SLAB_CHUNK_SLOTS; k++) {
-      if (!(m & (1u << k))) continue;
+      if (!pcb_slabs[s].slots) break;
+      if (!(pcb_slabs[s].used_mask & (1u << k))) continue;
+      if (fl->count + 3 > NET_FREELIST_CAP) return;
       struct socket_pcb *p = &pcb_slabs[s].slots[k];
-      if (p->app_closed ||
-          (p->protocol == IP_PROTO_TCP && p->state == SOCKET_SYN_RCVD &&
-           now_ms - p->syn_last_ms > TCP_SYN_RCVD_TIMEOUT_MS)) {
+      int expired_orphan = p->app_closed &&
+                           (p->state == SOCKET_CLOSED || p->fin_acked ||
+                            (now_ms - p->close_ms >= TCP_ORPHAN_TIMEOUT_MS));
+      int expired_syn = (p->protocol == IP_PROTO_TCP && p->state == SOCKET_SYN_RCVD &&
+                         now_ms - p->syn_last_ms > TCP_SYN_RCVD_TIMEOUT_MS);
+      if (expired_orphan || expired_syn) {
         pcb_collect_free_locked(p, fl);
+      } else if (force_oldest_orphan && p->app_closed) {
+        uint64_t age = now_ms - p->close_ms;
+        if (!oldest_orphan || age >= oldest_age) {
+          oldest_orphan = p;
+          oldest_age = age;
+        }
       }
     }
+  }
+  if (force_oldest_orphan && oldest_orphan && fl->count + 3 <= NET_FREELIST_CAP) {
+    pcb_collect_free_locked(oldest_orphan, fl);
   }
 }
 
@@ -383,7 +405,7 @@ static struct socket_pcb *pcb_alloc_isr_locked(int family, int protocol,
   int s = -1, k = -1;
   struct socket_pcb *pcb = pcb_find_free_slot_locked(&s, &k);
   if (!pcb) {
-    reap_stale_pcbs_locked(timer_get_ms(), fl);
+    reap_stale_pcbs_locked(timer_get_ms(), fl, 0);
     pcb = pcb_find_free_slot_locked(&s, &k);
   }
   if (!pcb) return NULL;
@@ -397,6 +419,7 @@ static struct socket_pcb *pcb_alloc_isr_locked(int family, int protocol,
   rx_standby[rx_standby_count].frames = 0;
 
   pcb_slabs[s].used_mask |= (1u << k);
+  net_slab_nonempty_mask |= (1u << s);
   pcb->cc_algo = TCP_CC_CUBIC;
   pcb_reset_fields_locked(pcb, s, k, family, protocol);
   pcb->rx_buf = rb.virt;
@@ -1037,6 +1060,7 @@ void net_init(void) {
     pcb_slabs[s].used_mask = 0;
   }
   rx_standby_count = 0;
+  net_slab_nonempty_mask = 0;
 
   for (int i = 0; i < ARP_CACHE_SIZE; i++) {
     arp_cache[i].valid = 0;
@@ -1057,6 +1081,7 @@ void net_init(void) {
   local_ip6_ll_valid = 1;
 
   entropy_seed();
+  net_initialized = 1;
 }
 
 void net_refresh_mac(void) {
@@ -2264,7 +2289,7 @@ static int tcp_tx_pump_locked(struct socket_pcb* pcb, int max_segs) {
     uint32_t chunk = (uint32_t)unsent;
     if (chunk > (uint32_t)wnd_rem) chunk = (uint32_t)wnd_rem;
     if (chunk > mss) chunk = mss;
-    if (!pcb->tcp_nodelay && chunk < mss &&
+    if (!pcb->tcp_nodelay && !pcb->fin_pending && chunk < mss &&
         (int32_t)(pcb->tx_nxt - pcb->tx_una) > 0 && chunk == (uint32_t)unsent) {
       break;
     }
@@ -2288,6 +2313,31 @@ static int tcp_tx_pump_locked(struct socket_pcb* pcb, int max_segs) {
   return sent_segs;
 }
 
+static void tcp_maybe_send_fin_locked(struct socket_pcb* pcb, int force_retransmit) {
+  if (!pcb || !pcb->in_use || !pcb->mac_cached) return;
+  if (!pcb->fin_pending || pcb->fin_acked) return;
+  if (pcb->state != SOCKET_FIN_WAIT && pcb->state != SOCKET_LAST_ACK) return;
+  /* Never emit FIN ahead of queued TX payload bytes. */
+  if ((int32_t)(pcb->tx_write_seq - pcb->tx_nxt) > 0) return;
+  if (pcb->fin_sent && !force_retransmit) return;
+#if defined(__x86_64__) && !defined(NET_HOST_TEST)
+  extern int virtio_net_tx_free(void);
+  if (virtio_net_tx_free() <= 0) return;
+#endif
+
+  uint32_t fin_seq = pcb->tx_write_seq;
+  uint32_t fin_end = fin_seq + 1u;
+  send_tcp_segment_at(pcb, 0x11, fin_seq, NULL, 0);
+  pcb->fin_sent = 1;
+  pcb->seq = fin_end;
+  if ((int32_t)(fin_end - pcb->tx_high_seq) > 0) {
+    pcb->tx_high_seq = fin_end;
+  }
+  if (pcb->tx_una == fin_seq) {
+    pcb->tx_last_sent_ms = timer_get_ms();
+  }
+}
+
 static void tcp_tx_check_rto_locked(struct socket_pcb* pcb) {
   if (pcb->state != SOCKET_ESTABLISHED && pcb->state != SOCKET_CLOSE_WAIT &&
       pcb->state != SOCKET_FIN_WAIT && pcb->state != SOCKET_LAST_ACK) {
@@ -2301,7 +2351,11 @@ static void tcp_tx_check_rto_locked(struct socket_pcb* pcb) {
       if (pcb->tx_wnd > 0 && pcb->mac_cached) {
         pcb->tx_nxt = pcb->tx_una;
         pcb->seq = pcb->tx_una;
+        if (pcb->fin_pending && !pcb->fin_acked) {
+          pcb->fin_sent = 0;
+        }
         tcp_tx_pump_locked(pcb, 8);
+        tcp_maybe_send_fin_locked(pcb, 0);
       } else {
         tcp_tx_retransmit_locked(pcb);
       }
@@ -2324,7 +2378,25 @@ static void tcp_tx_check_rto_locked(struct socket_pcb* pcb) {
       send_tcp_segment_at(pcb, 0x10, pcb->tx_una, &b, 1);
       pcb->tx_nxt = pcb->tx_una + 1u;
       pcb->seq = pcb->tx_nxt;
+      if ((int32_t)(pcb->tx_nxt - pcb->tx_high_seq) > 0) {
+        pcb->tx_high_seq = pcb->tx_nxt;
+      }
       pcb->tx_last_sent_ms = now;
+    }
+  } else if (pcb->fin_sent && !pcb->fin_acked &&
+             pcb->tx_una == pcb->tx_write_seq && pcb->mac_cached) {
+    uint32_t rto = pcb->tx_rto_ms ? pcb->tx_rto_ms : TCP_RTO_INIT_MS;
+    if (now - pcb->tx_last_sent_ms >= (uint64_t)rto) {
+      tcp_maybe_send_fin_locked(pcb, 1);
+      pcb->tx_last_sent_ms = now;
+      pcb->tx_rto_ms = rto * 2u;
+      if (pcb->tx_rto_ms > TCP_RTO_MAX_MS) pcb->tx_rto_ms = TCP_RTO_MAX_MS;
+      pcb->tx_rto_retries++;
+      if (pcb->tx_rto_retries > 12) {
+        pcb->connect_err = ETIMEDOUT;
+        pcb->state = SOCKET_CLOSED;
+        pcb->connect_started = 0;
+      }
     }
   }
 }
@@ -2555,34 +2627,46 @@ static void handle_tcp_matched_locked(struct socket_pcb *matched,
       matched->tx_wnd = new_wnd;
       matched->tx_rto_retries = 0;
       if (!matched->rtt_valid) matched->tx_rto_ms = TCP_RTO_INIT_MS;
-      if (matched->tx_una != matched->tx_nxt) {
+      if ((matched->fin_sent || matched->fin_pending) &&
+          seg_ack == matched->tx_write_seq + 1u) {
+        matched->fin_sent = 1;
+        matched->fin_acked = 1;
+      }
+      if (matched->tx_una != matched->tx_nxt ||
+          (matched->fin_sent && !matched->fin_acked)) {
         matched->tx_last_sent_ms = timer_get_ms();
       }
       tcp_cc_on_ack_locked(matched, seg_ack, acked, now_us);
       if (matched->cc_state == TCP_CA_OPEN) matched->tx_dup_acks = 0;
 
       *need_wake_out = 1;
-      if (matched->state == SOCKET_LAST_ACK && seg_ack == matched->seq) {
+      if (matched->state == SOCKET_LAST_ACK && matched->fin_acked) {
         matched->state = SOCKET_CLOSED;
-        if (matched->app_closed) pcb_collect_free_locked(matched, fl);
-      } else if (matched->state == SOCKET_FIN_WAIT && seg_ack == matched->seq) {
-        matched->fin_acked = 1;
       }
       if (matched->in_use &&
-          (matched->state == SOCKET_ESTABLISHED || matched->state == SOCKET_CLOSE_WAIT) &&
-          (int32_t)(matched->tx_write_seq - matched->tx_nxt) > 0 &&
-          new_wnd > 0) {
-        tcp_tx_pump_locked(matched, 8);
+          (matched->state == SOCKET_ESTABLISHED ||
+           matched->state == SOCKET_CLOSE_WAIT ||
+           matched->state == SOCKET_FIN_WAIT ||
+           matched->state == SOCKET_LAST_ACK)) {
+        if ((int32_t)(matched->tx_write_seq - matched->tx_nxt) > 0 && new_wnd > 0) {
+          tcp_tx_pump_locked(matched, 16);
+        }
+        tcp_maybe_send_fin_locked(matched, 0);
       }
     } else if (seg_ack == matched->tx_una) {
       if (new_wnd != matched->tx_wnd) {
         matched->tx_wnd = new_wnd;
         matched->tx_dup_acks = 0;
         *need_wake_out = 1;
-        if ((matched->state == SOCKET_ESTABLISHED || matched->state == SOCKET_CLOSE_WAIT) &&
-            (int32_t)(matched->tx_write_seq - matched->tx_nxt) > 0 &&
+        if ((matched->state == SOCKET_ESTABLISHED ||
+             matched->state == SOCKET_CLOSE_WAIT ||
+             matched->state == SOCKET_FIN_WAIT ||
+             matched->state == SOCKET_LAST_ACK) &&
             new_wnd > 0) {
-          tcp_tx_pump_locked(matched, 8);
+          if ((int32_t)(matched->tx_write_seq - matched->tx_nxt) > 0) {
+            tcp_tx_pump_locked(matched, 16);
+          }
+          tcp_maybe_send_fin_locked(matched, 0);
         }
       } else if (data_len == 0 && !tcp->fin && !tcp->syn &&
                  (int32_t)(matched->tx_nxt - matched->tx_una) > 0) {
@@ -2592,7 +2676,10 @@ static void handle_tcp_matched_locked(struct socket_pcb *matched,
           tcp_tx_retransmit_locked(matched);
         } else if (matched->tx_dup_acks > 3 && matched->cc_state == TCP_CA_RECOVERY) {
           matched->cwnd += tcp_pcb_mss(matched);
-          if (matched->tx_wnd > 0) tcp_tx_pump_locked(matched, 4);
+          if (matched->tx_wnd > 0) {
+            tcp_tx_pump_locked(matched, 4);
+            tcp_maybe_send_fin_locked(matched, 0);
+          }
         }
       }
     }
@@ -2641,21 +2728,36 @@ static void handle_tcp_matched_locked(struct socket_pcb *matched,
     }
   }
 
-  if (matched->in_use && tcp->fin && (seg_seq + data_len == matched->ack)) {
-    matched->ack++;
-    send_ack = 1;
-    *need_wake_out = 1;
-    if (matched->state == SOCKET_ESTABLISHED) {
-      matched->state = SOCKET_CLOSE_WAIT;
-      matched->connect_err = 0;
-    } else if (matched->state == SOCKET_FIN_WAIT) {
-      matched->state = SOCKET_CLOSED;
-      if (matched->app_closed) pcb_collect_free_locked(matched, fl);
+  if (matched->in_use && tcp->fin) {
+    if (seg_seq + data_len == matched->ack) {
+      matched->ack++;
+      send_ack = 1;
+      *need_wake_out = 1;
+      if (matched->state == SOCKET_ESTABLISHED) {
+        matched->state = SOCKET_CLOSE_WAIT;
+        matched->connect_err = 0;
+      } else if (matched->state == SOCKET_FIN_WAIT) {
+        if (matched->fin_acked) {
+          matched->state = SOCKET_CLOSED;
+        } else {
+          /* Peer FIN arrived while our TX data or FIN is still unacked:
+           * move to LAST_ACK (CLOSING) until our FIN is ACKed. */
+          matched->state = SOCKET_LAST_ACK;
+        }
+      }
+    } else if ((int32_t)((seg_seq + data_len) - matched->ack) < 0) {
+      /* Duplicate FIN retransmit from peer: re-ACK without double-advancing. */
+      send_ack = 1;
     }
   }
 
   if (send_ack && matched->in_use && matched->mac_cached) {
     send_tcp_segment(matched, 0x10, NULL, 0);
+  }
+
+  if (matched->in_use && matched->app_closed &&
+      (matched->state == SOCKET_CLOSED || matched->fin_acked)) {
+    pcb_collect_free_locked(matched, fl);
   }
 }
 
@@ -3182,7 +3284,7 @@ struct socket_pcb* net_socket_create_family(int family, int protocol) {
   int s = -1, k = -1;
   pcb = pcb_find_free_slot_locked(&s, &k);
   if (!pcb) {
-    reap_stale_pcbs_locked(timer_get_ms(), &flist);
+    reap_stale_pcbs_locked(timer_get_ms(), &flist, 0);
     pcb = pcb_find_free_slot_locked(&s, &k);
   }
   if (!pcb) {
@@ -3194,6 +3296,10 @@ struct socket_pcb* net_socket_create_family(int family, int protocol) {
     }
   }
   if (!pcb && !need_slab) {
+    reap_stale_pcbs_locked(timer_get_ms(), &flist, 1);
+    pcb = pcb_find_free_slot_locked(&s, &k);
+  }
+  if (!pcb && !need_slab) {
     spinlock_release_irqrestore(&net_lock, fl);
     net_freelist_flush(&flist);
     net_free_buf_frames(rx_p, rx_nf);
@@ -3202,6 +3308,7 @@ struct socket_pcb* net_socket_create_family(int family, int protocol) {
 
   if (pcb) {
     pcb_slabs[s].used_mask |= (1u << k);
+    net_slab_nonempty_mask |= (1u << s);
     pcb->cc_algo = TCP_CC_CUBIC;
     pcb_reset_fields_locked(pcb, s, k, family, protocol);
     pcb->rx_buf = rx_v;
@@ -3253,6 +3360,7 @@ struct socket_pcb* net_socket_create_family(int family, int protocol) {
     return NULL;
   }
   pcb_slabs[s].used_mask |= (1u << k);
+  net_slab_nonempty_mask |= (1u << s);
   pcb->cc_algo = TCP_CC_CUBIC;
   pcb_reset_fields_locked(pcb, s, k, family, protocol);
   pcb->rx_buf = rx_v;
@@ -3294,6 +3402,13 @@ static uint32_t syn_backoff_ms(int retry) {
 static void net_socket_tick_locked(struct socket_pcb* pcb, struct net_freelist *fl) {
   if (!pcb || !pcb->in_use || pcb->protocol != IP_PROTO_TCP) return;
   uint64_t now = timer_get_ms();
+  if (pcb->app_closed) {
+    if (pcb->state == SOCKET_CLOSED || pcb->fin_acked ||
+        (now - pcb->close_ms >= TCP_ORPHAN_TIMEOUT_MS)) {
+      pcb_collect_free_locked(pcb, fl);
+      return;
+    }
+  }
   if (pcb->state == SOCKET_SYN_SENT && pcb->connect_started) {
     if (pcb->syn_retries >= TCP_SYN_MAX_RETRIES) {
       if (now - pcb->syn_last_ms >= syn_backoff_ms(TCP_SYN_MAX_RETRIES)) {
@@ -3319,8 +3434,13 @@ static void net_socket_tick_locked(struct socket_pcb* pcb, struct net_freelist *
     }
   } else if (!pcb->peer) {
     tcp_tx_check_rto_locked(pcb);
-    if (pcb->state == SOCKET_ESTABLISHED || pcb->state == SOCKET_CLOSE_WAIT) {
+    if (pcb->state == SOCKET_ESTABLISHED || pcb->state == SOCKET_CLOSE_WAIT ||
+        pcb->state == SOCKET_FIN_WAIT || pcb->state == SOCKET_LAST_ACK) {
       tcp_tx_pump_locked(pcb, 8);
+      tcp_maybe_send_fin_locked(pcb, 0);
+    }
+    if (pcb->app_closed && (pcb->state == SOCKET_CLOSED || pcb->fin_acked)) {
+      pcb_collect_free_locked(pcb, fl);
     }
   }
 }
@@ -3335,19 +3455,42 @@ void net_socket_tick(struct socket_pcb* pcb) {
 }
 
 void net_socket_tick_all(void) {
+  if (!net_initialized || net_slab_nonempty_mask == 0) return;
   struct net_freelist flist = { .count = 0 };
   uint64_t fl = spinlock_acquire_irqsave(&net_lock);
   for (int s = 0; s < NET_MAX_SLABS; s++) {
-    uint32_t m = pcb_slabs[s].used_mask;
-    if (!pcb_slabs[s].slots || !m) continue;
+    if (!pcb_slabs[s].slots || !pcb_slabs[s].used_mask) continue;
     for (int k = 0; k < NET_SLAB_CHUNK_SLOTS; k++) {
-      if ((m & (1u << k)) && pcb_slabs[s].slots[k].protocol == IP_PROTO_TCP) {
+      if (!pcb_slabs[s].slots) break;
+      if (!(pcb_slabs[s].used_mask & (1u << k))) continue;
+      if (pcb_slabs[s].slots[k].protocol == IP_PROTO_TCP) {
         net_socket_tick_locked(&pcb_slabs[s].slots[k], &flist);
+        if (flist.count >= NET_FREELIST_CAP - 4) {
+          spinlock_release_irqrestore(&net_lock, fl);
+          net_freelist_flush(&flist);
+          fl = spinlock_acquire_irqsave(&net_lock);
+        }
       }
     }
   }
   spinlock_release_irqrestore(&net_lock, fl);
   net_freelist_flush(&flist);
+}
+
+void net_timer_tick(void) {
+  if (!net_initialized || net_slab_nonempty_mask == 0) return;
+#if defined(KERNEL_MODE_UNIT_TEST) || defined(NET_HOST_TEST)
+  if (net_test_tx_suppress) return;
+#endif
+#if defined(__x86_64__) && !defined(NET_HOST_TEST)
+  extern volatile int virtio_net_provider_active;
+  if (virtio_net_provider_active) return;
+#endif
+  static uint64_t last_tick_ms = 0;
+  uint64_t now = timer_get_ms();
+  if (now - last_tick_ms < 20u) return;
+  last_tick_ms = now;
+  net_socket_tick_all();
 }
 
 int net_socket_connect_start(struct socket_pcb* pcb, uint32_t ip, uint16_t port) {
@@ -3613,8 +3756,8 @@ int net_socket_ready(struct socket_pcb* pcb, int for_write) {
         if (pcb->connect_started && pcb->state == SOCKET_CLOSED) return 1;
         return 0;
       }
+      if (pcb->tx_shutdown) return 1;
       if (pcb->state == SOCKET_ESTABLISHED || pcb->state == SOCKET_CLOSE_WAIT) {
-        if (pcb->tx_shutdown) return 1;
         uint32_t tsz = pcb->tx_buf_size ? pcb->tx_buf_size
                                         : (pcb->tx_buf_want ? pcb->tx_buf_want : NET_DEFAULT_TX_BUF);
         uint32_t tx_used = pcb->tx_write_seq - pcb->tx_una;
@@ -4054,32 +4197,6 @@ int net_socket_recv_timeout_st(struct socket_pcb* pcb, void* buf, uint32_t len,
   return (int)to_read;
 }
 
-static void tcp_drain_before_fin(struct socket_pcb *pcb, uint32_t max_ms) {
-  if (!pcb || pcb->protocol != IP_PROTO_TCP || pcb->peer || !pcb->mac_cached)
-    return;
-#if defined(KERNEL_MODE_UNIT_TEST) || defined(NET_HOST_TEST)
-  if (net_test_tx_suppress) return;
-#endif
-  uint64_t t0 = timer_get_ms();
-  while (timer_get_ms() - t0 < max_ms) {
-    uint64_t fl = spinlock_acquire_irqsave(&net_lock);
-    int pending = (pcb->state == SOCKET_ESTABLISHED || pcb->state == SOCKET_CLOSE_WAIT) &&
-                  ((int32_t)(pcb->tx_write_seq - pcb->tx_una) > 0);
-    if (pending) {
-      tcp_tx_check_rto_locked(pcb);
-      tcp_tx_pump_locked(pcb, 16);
-    }
-    spinlock_release_irqrestore(&net_lock, fl);
-    if (!pending) break;
-    net_rx_pump();
-#ifdef KERNEL_MODE_UNIT_TEST
-    cpu_relax();
-#else
-    safe_wfi();
-#endif
-  }
-}
-
 void net_socket_close(struct socket_pcb* pcb) {
   if (!pcb) return;
   int waiter = 0;
@@ -4155,23 +4272,51 @@ void net_socket_close(struct socket_pcb* pcb) {
     return;
   }
 
-  int need_drain = (pcb->protocol == IP_PROTO_TCP && !pcb->nonblock &&
-                    pcb->mac_cached &&
-                    (pcb->state == SOCKET_ESTABLISHED || pcb->state == SOCKET_CLOSE_WAIT) &&
-                    (int32_t)(pcb->tx_write_seq - pcb->tx_una) > 0);
-  spinlock_release_irqrestore(&net_lock, fl);
+  int is_active_tcp = (pcb->protocol == IP_PROTO_TCP && pcb->mac_cached &&
+                       (pcb->state == SOCKET_ESTABLISHED ||
+                        pcb->state == SOCKET_CLOSE_WAIT ||
+                        pcb->state == SOCKET_FIN_WAIT ||
+                        pcb->state == SOCKET_LAST_ACK));
+  int has_pending_tx = is_active_tcp &&
+                       ((int32_t)(pcb->tx_write_seq - pcb->tx_una) > 0);
 
-  if (need_drain) tcp_drain_before_fin(pcb, 500);
-
-  fl = spinlock_acquire_irqsave(&net_lock);
-  if (pcb->in_use && pcb->protocol == IP_PROTO_TCP && pcb->mac_cached &&
-      (pcb->state == SOCKET_ESTABLISHED || pcb->state == SOCKET_CLOSE_WAIT)) {
-    pcb->state = (pcb->state == SOCKET_CLOSE_WAIT) ? SOCKET_LAST_ACK : SOCKET_FIN_WAIT;
-    if (!pcb->tx_shutdown) {
-      pcb->tx_shutdown = 1;
-      send_tcp_segment(pcb, 0x11, NULL, 0);
+  if (is_active_tcp) {
+    pcb->rx_shutdown = 1;
+    pcb->tx_shutdown = 1;
+    pcb->fin_pending = 1;
+    if (pcb->state == SOCKET_ESTABLISHED) {
+      pcb->state = SOCKET_FIN_WAIT;
+    } else if (pcb->state == SOCKET_CLOSE_WAIT) {
+      pcb->state = SOCKET_LAST_ACK;
     }
+    if (has_pending_tx) {
+      /* Asynchronous non-blocking drain: keep the PCB & tx_buf alive as an
+       * orphan in FIN_WAIT / LAST_ACK so ACKs and periodic TCP ticks finish
+       * transmitting all queued bytes, handle retransmits, and emit FIN at
+       * tx_write_seq before freeing.  Reclaim rx_buf immediately since no
+       * application reader remains. */
+      pcb->app_closed = 1;
+      pcb->close_ms = timer_get_ms();
+      if (pcb->rx_buf_phys && pcb->rx_buf_frames) {
+        net_freelist_push(&flist, pcb->rx_buf_phys, pcb->rx_buf_frames);
+        pcb->rx_buf = NULL;
+        pcb->rx_buf_phys = 0;
+        pcb->rx_buf_size = 0;
+        pcb->rx_buf_frames = 0;
+        pcb->rx_head = 0;
+        pcb->rx_tail = 0;
+        for (int i = 0; i < TCP_OOO_SLOTS; i++) pcb->ooo[i].valid = 0;
+      }
+      tcp_tx_pump_locked(pcb, 16);
+      tcp_maybe_send_fin_locked(pcb, 0);
+      spinlock_release_irqrestore(&net_lock, fl);
+      net_freelist_flush(&flist);
+      poll_notify();
+      return;
+    }
+    tcp_maybe_send_fin_locked(pcb, 0);
   }
+
   pcb_collect_free_locked(pcb, &flist);
   spinlock_release_irqrestore(&net_lock, fl);
   net_freelist_flush(&flist);
@@ -4689,7 +4834,7 @@ int net_socket_shutdown(struct socket_pcb *pcb, int how) {
   }
 
   if (pcb->state != SOCKET_ESTABLISHED && pcb->state != SOCKET_CLOSE_WAIT &&
-      pcb->state != SOCKET_FIN_WAIT) {
+      pcb->state != SOCKET_FIN_WAIT && pcb->state != SOCKET_LAST_ACK) {
     spinlock_release_irqrestore(&net_lock, fl);
     return -ENOTCONN;
   }
@@ -4698,31 +4843,27 @@ int net_socket_shutdown(struct socket_pcb *pcb, int how) {
     pcb->rx_shutdown = 1;
     if (pcb->peer) pcb->peer->tx_shutdown = 1;
   }
-  int need_drain = 0;
   if (how == 1 || how == 2) {
     if (!pcb->tx_shutdown) {
       pcb->tx_shutdown = 1;
       if (pcb->peer) {
         pcb->peer->rx_shutdown = 1;
         pcb->peer->state = SOCKET_CLOSED;
-      } else if (pcb->protocol == IP_PROTO_TCP && pcb->mac_cached) {
-        need_drain = ((int32_t)(pcb->tx_write_seq - pcb->tx_una) > 0);
+      } else if (pcb->protocol == IP_PROTO_TCP) {
+        pcb->fin_pending = 1;
+        if (pcb->state == SOCKET_ESTABLISHED) {
+          pcb->state = SOCKET_FIN_WAIT;
+        } else if (pcb->state == SOCKET_CLOSE_WAIT) {
+          pcb->state = SOCKET_LAST_ACK;
+        }
+        if (pcb->mac_cached) {
+          tcp_tx_pump_locked(pcb, 16);
+          tcp_maybe_send_fin_locked(pcb, 0);
+        }
       }
     }
   }
   spinlock_release_irqrestore(&net_lock, fl);
-
-  if (need_drain && !pcb->nonblock) tcp_drain_before_fin(pcb, 250);
-
-  if ((how == 1 || how == 2) && !pcb->peer && pcb->protocol == IP_PROTO_TCP) {
-    fl = spinlock_acquire_irqsave(&net_lock);
-    if (pcb->in_use &&
-        (pcb->state == SOCKET_ESTABLISHED || pcb->state == SOCKET_CLOSE_WAIT)) {
-      pcb->state = (pcb->state == SOCKET_CLOSE_WAIT) ? SOCKET_LAST_ACK : SOCKET_FIN_WAIT;
-      if (pcb->mac_cached) send_tcp_segment(pcb, 0x11, NULL, 0);
-    }
-    spinlock_release_irqrestore(&net_lock, fl);
-  }
 
   poll_notify();
   return 0;

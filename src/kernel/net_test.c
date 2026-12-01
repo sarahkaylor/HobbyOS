@@ -1046,6 +1046,9 @@ static void test_net_cc_reno_cubic_and_ooo(void) {
   EXPECT_EQ(rbuf[40], '0');
 
   net_socket_close(sp);
+  /* sp still has 6020 unsent bytes queued: peer RST frees orphaned PCB */
+  build_remote_tcp_pkt(pkt, peer, local, 52001, 9301, 1081, sp->tx_una, 0x04, 0, NULL, 0, NULL, 0, &plen);
+  net_rx_packet(pkt, plen);
   net_socket_close(lp);
   EXPECT_EQ(frame_free_count(), base_free);
   net_test_set_tx_suppress(0);
@@ -1164,6 +1167,98 @@ static void test_net_ipv6_ndp_icmpv6_dualstack(void) {
   net_test_set_tx_suppress(0);
 }
 
+static void test_net_nonblock_close_drain(void) {
+  extern uint32_t net_test_syn_rcvd_seq(uint16_t local_port, uint16_t remote_port);
+  extern int net_sockets_in_use(void);
+  extern void net_test_set_tx_suppress(int on);
+  uart_puts("  Running test_net_nonblock_close_drain...\n");
+  tests_run++;
+  net_test_set_tx_suppress(1);
+
+  int base_in_use = net_sockets_in_use();
+  int base_free = frame_free_count();
+  uint32_t local = 0x0F32A8C0u;
+  uint32_t peer = 0x0232A8C0u;
+  net_set_ip(local, 0x00FFFFFFu, peer);
+
+  struct socket_pcb *lp = net_socket_create(IP_PROTO_TCP);
+  ASSERT(lp != 0);
+  EXPECT_EQ(net_socket_bind(lp, 0, 9303), 0);
+  EXPECT_EQ(net_socket_listen(lp, 4), 0);
+
+  uint8_t pkt[256];
+  uint32_t plen = 0;
+  build_remote_tcp_pkt(pkt, peer, local, 52101, 9303, 2000, 0, 0x02, 65535, NULL, 0, NULL, 0, &plen);
+  net_rx_packet(pkt, plen);
+  uint32_t srv_seq = net_test_syn_rcvd_seq(9303, 52101);
+  ASSERT(srv_seq != 0);
+  build_remote_tcp_pkt(pkt, peer, local, 52101, 9303, 2001, srv_seq, 0x10, 65535, NULL, 0, NULL, 0, &plen);
+  net_rx_packet(pkt, plen);
+
+  struct socket_pcb *sp = NULL;
+  EXPECT_EQ(net_socket_accept(lp, &sp), 0);
+  ASSERT(sp != NULL);
+
+  int sndbuf = 128 * 1024;
+  EXPECT_EQ(net_socket_setsockopt(sp, K_SOL_SOCKET, 7 /* SO_SNDBUF */, &sndbuf, 4), 0);
+  net_socket_set_nonblock(sp, 1);
+
+  /* Queue 80 KiB (>64 KiB, >>10*MSS) on a non-blocking TCP socket and close immediately */
+  static uint8_t payload[80 * 1024];
+  for (uint32_t i = 0; i < sizeof(payload); i++) payload[i] = (uint8_t)((i * 31u) & 0xFF);
+  EXPECT_EQ(net_socket_send(sp, payload, sizeof(payload)), (int)sizeof(payload));
+  EXPECT_EQ(sp->tx_nxt - sp->tx_una, 10u * TCP_MAX_PAYLOAD);
+
+  net_socket_close(sp);
+  EXPECT_EQ(sp->app_closed, 1);
+  EXPECT_EQ(sp->state, SOCKET_FIN_WAIT);
+  EXPECT_EQ(sp->fin_sent, 0);
+  EXPECT_EQ((sp->rx_buf == 0), 1);
+  EXPECT_EQ(net_sockets_in_use(), base_in_use + 2);
+
+  /* Feed peer ACKs until all 80 KiB are pumped and FIN is emitted at exact end */
+  for (int step = 0; step < 64 && !sp->fin_sent; step++) {
+    uint32_t ack_now = sp->tx_nxt;
+    build_remote_tcp_pkt(pkt, peer, local, 52101, 9303, 2001, ack_now,
+                         0x10, 65535, NULL, 0, NULL, 0, &plen);
+    net_rx_packet(pkt, plen);
+  }
+  EXPECT_EQ(sp->fin_sent, 1);
+  EXPECT_EQ(sp->tx_nxt, srv_seq + (uint32_t)sizeof(payload));
+  EXPECT_EQ(sp->seq, srv_seq + (uint32_t)sizeof(payload) + 1u);
+
+  /* Peer ACKs final data + FIN -> orphan reclaims immediately */
+  build_remote_tcp_pkt(pkt, peer, local, 52101, 9303, 2001,
+                       srv_seq + (uint32_t)sizeof(payload) + 1u,
+                       0x11, 65535, NULL, 0, NULL, 0, &plen);
+  net_rx_packet(pkt, plen);
+  EXPECT_EQ(net_sockets_in_use(), base_in_use + 1);
+
+  /* Dead peer orphan timeout reclamation */
+  build_remote_tcp_pkt(pkt, peer, local, 52102, 9303, 3000, 0, 0x02, 65535, NULL, 0, NULL, 0, &plen);
+  net_rx_packet(pkt, plen);
+  uint32_t srv_seq2 = net_test_syn_rcvd_seq(9303, 52102);
+  ASSERT(srv_seq2 != 0);
+  build_remote_tcp_pkt(pkt, peer, local, 52102, 9303, 3001, srv_seq2, 0x10, 65535, NULL, 0, NULL, 0, &plen);
+  net_rx_packet(pkt, plen);
+  struct socket_pcb *sp2 = NULL;
+  EXPECT_EQ(net_socket_accept(lp, &sp2), 0);
+  ASSERT(sp2 != NULL);
+  net_socket_set_nonblock(sp2, 1);
+  EXPECT_EQ(net_socket_send(sp2, payload, 20480), 20480);
+  net_socket_close(sp2);
+  EXPECT_EQ(net_sockets_in_use(), base_in_use + 2);
+  sp2->close_ms = timer_get_ms() - 15000u;
+  net_socket_tick_all();
+  EXPECT_EQ(net_sockets_in_use(), base_in_use + 1);
+
+  net_socket_close(lp);
+  EXPECT_EQ(net_sockets_in_use(), base_in_use);
+  EXPECT_EQ(frame_free_count(), base_free);
+  net_test_set_tx_suppress(0);
+  net_set_ip(0x0F02000Au, 0x00FFFFFFu, 0x0202000Au);
+}
+
 void net_test_suite(void) {
   uart_puts("Running net stack tests...\n");
   net_test();
@@ -1179,6 +1274,7 @@ void net_test_suite(void) {
   test_net_dynamic_slab_and_zero_leak();
   test_net_cc_reno_cubic_and_ooo();
   test_net_ipv6_ndp_icmpv6_dualstack();
+  test_net_nonblock_close_drain();
 }
 
 #endif

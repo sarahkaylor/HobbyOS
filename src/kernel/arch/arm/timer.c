@@ -41,6 +41,12 @@ void timer_init(void) {
 void timer_reload(void) {
   // Reset the countdown for the next tick
   __asm__ volatile("msr cntp_tval_el0, %0" : : "r"(timer_tick_value));
+  {
+    extern void net_timer_tick(void);
+    extern uint32_t get_cpuid(void);
+    if (get_cpuid() == 0)
+      net_timer_tick();
+  }
 }
 
 /**
