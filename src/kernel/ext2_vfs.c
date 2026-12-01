@@ -426,10 +426,22 @@ static int ctx_resolve(struct ext2_mount_ctx *ctx, const char *rel, int follow,
     return VFS_REDIRECT;
   }
   /* If a root ext2 mount followed a symlink into a submount (e.g. /EXT or /tmp),
-     redirect to that submount cleanly. */
+     redirect to that submount cleanly.  Drop ctx->lock before acquiring
+     vfs_mnt_lock so lock ordering (vfs_mnt_lock < ext2_lock) is preserved. */
   if (ctx->mnt && ctx->mountpoint[1] == '\0' && !v_eq(r->path, abs)) {
-    struct vfs_mount *target_mnt = vfs_resolve_mount(r->path, 0);
+    char resolved[VFS_PATH_MAX];
+    v_copy(resolved, r->path, sizeof resolved);
+    ctx_unlock(ctx);
+    struct vfs_mount *target_mnt = vfs_resolve_mount(resolved, 0);
     if (target_mnt && target_mnt != ctx->mnt) {
+      if (redir && redir_cap > 0) v_copy(redir, resolved, redir_cap);
+      ctx_lock(ctx);
+      return VFS_REDIRECT;
+    }
+    ctx_lock(ctx);
+    rc = ext2_resolve(&ctx->fs, mnt_arg, resolved,
+                      follow ? EXT2_RES_FOLLOW : 0, r);
+    if (rc == EXT2_EXTERNAL) {
       if (redir && redir_cap > 0) v_copy(redir, r->path, redir_cap);
       return VFS_REDIRECT;
     }

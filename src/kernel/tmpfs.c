@@ -651,8 +651,8 @@ int tmpfs_open(char *abs, int flags, int mode, struct file *f) {
     if (idx < 0) { rc = idx; goto out; }
     t_bind_file(f, idx, flags & ~(T_O_TMPFILE_BIT | T_O_DIRECTORY));
     f->path[0] = 0; /* unnamed: no /proc/self/fd re-open by path */
-    f->vfs_mnt = vfs_resolve_mount(TMPFS_MNT, 0);
     t_lock_release();
+    f->vfs_mnt = vfs_resolve_mount(TMPFS_MNT, 0);
     return 0;
   }
   int follow = !((flags & T_O_CREAT) && (flags & T_O_EXCL)) &&
@@ -690,9 +690,9 @@ out:
     int i = 0;
     for (; r.phys[i] && i < VFS_PATH_MAX - 1; i++) f->path[i] = r.phys[i];
     f->path[i] = 0;
-    f->vfs_mnt = vfs_resolve_mount(TMPFS_MNT, 0);
   }
   t_lock_release();
+  if (rc == 0) f->vfs_mnt = vfs_resolve_mount(TMPFS_MNT, 0);
   if (rc == 0 && (flags & (T_O_CREAT | T_O_TRUNC))) t_dcache_inv_abs(abs);
   return rc;
 }
