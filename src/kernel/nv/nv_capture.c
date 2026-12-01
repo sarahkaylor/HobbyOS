@@ -64,13 +64,17 @@ static constexpr uint32_t NV_CAP_REMAP_RGBA_TO_BGRA =
     (0U << 16) | (3U << 20) | (3U << 24);
 
 /* ---- Dedicated Kernel Capture GPU VA Layout ------------------------------ */
-
+/*
+ * Keep clear of channel/sync/GR reserved GPU VAs in this VMM:
+ *   0x20000000ULL: NV_CHAN_RESERVE_VA (GPFIFO + kpush + gpget_sem, nv_chan.c)
+ *   0x30000000ULL: NV_SYNC_SEM_GPU_VA (semaphore pool, nv_core.h)
+ *   0x40000000ULL: NV_GR_CTX_VA_DEFAULT_BASE (GR context window, nv_chan.c)
+ */
 static constexpr uint64_t NV_CAP_PB_VA         = 0x10000000ULL;
 static constexpr uint64_t NV_CAP_TEST_VA       = 0x10100000ULL;
-static constexpr uint64_t NV_CAP_RING_VA_BASE  = 0x20000000ULL;
+static constexpr uint64_t NV_CAP_RING_VA_BASE  = 0x80000000ULL;
 static constexpr uint64_t NV_CAP_SLOT_VA_STRIDE = 0x01000000ULL; /* 16 MiB/slot (> 8.3 MiB) */
-/* NV_SYNC_SEM_GPU_VA sits at 0x30000000ULL (mapped by nv_chan_create). */
-static constexpr uint64_t NV_CAP_SRC_VA_BASE   = 0x40000000ULL;
+static constexpr uint64_t NV_CAP_SRC_VA_BASE   = 0x90000000ULL;
 static constexpr uint64_t NV_CAP_SRC_VA_STRIDE = 0x04000000ULL; /* 64 MiB/BO */
 static constexpr uint32_t NV_CAP_SRC_CACHE_SZ  = 8U;
 

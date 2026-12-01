@@ -85,6 +85,7 @@
 
   let clipSeqTx = 0;
   let lastSyncedText = null;
+  let lastBrowserClipText = null;
   let autoClipSync = true;
   let clipSyncBusy = false;
 
@@ -169,7 +170,17 @@
     clipSyncBusy = true;
     try {
       const text = await navigator.clipboard.readText();
-      if (typeof text === 'string' && text !== lastSyncedText) {
+      if (typeof text !== 'string') return false;
+      const prevBrowser = lastBrowserClipText;
+      lastBrowserClipText = text;
+      if (requireSilentPermission) {
+        if (text === prevBrowser) return false;
+        if (text.length === 0) return false;
+        if (prevBrowser === null && (metrics.clipboardTxCount > 0 || metrics.clipboardRxCount > 0)) {
+          return false;
+        }
+      }
+      if (text !== lastSyncedText) {
         return sendClipboard(text, CLIP_SEL_CLIPBOARD, false);
       }
       if (!requireSilentPermission) setClipStatus('Up to date');
@@ -187,6 +198,7 @@
     if (window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
       try {
         await navigator.clipboard.writeText(val);
+        lastBrowserClipText = val;
         setClipStatus(`Copied ${val.length} ch`);
         if (dom.btnClipboard) dom.btnClipboard.classList.remove('badge-notify');
         return true;
@@ -225,6 +237,7 @@
 
     if (autoClipSync && window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
       navigator.clipboard.writeText(text).then(() => {
+        lastBrowserClipText = text;
         setClipStatus(`Synced ${textBytes.byteLength} B`);
         if (dom.btnClipboard) dom.btnClipboard.classList.remove('badge-notify');
       }).catch(() => {
