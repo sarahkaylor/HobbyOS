@@ -51,6 +51,16 @@ int virtio_blk_read_sector(uint64_t sector, void* buf, uint32_t count);
 int virtio_blk_write_sector(uint64_t sector, const void* buf, uint32_t count);
 
 /**
+ * Disk-0 capacity in 512-byte sectors (0 if unknown / uninitialized),
+ * and partition-offset read/write wrappers bounded by [part_lba, part_lba + part_sectors).
+ */
+uint64_t virtio_blk_sectors(void);
+int virtio_blk_read_part(uint64_t part_lba, uint64_t part_sectors,
+                         uint64_t sector, void *buf, uint32_t count);
+int virtio_blk_write_part(uint64_t part_lba, uint64_t part_sectors,
+                          uint64_t sector, const void *buf, uint32_t count);
+
+/**
  * L67: periodic (5 s) controller-state row.
  *
  * Prints one line with the NVMe registers that a reset changes (CC, CSTS,

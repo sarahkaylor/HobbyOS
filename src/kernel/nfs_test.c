@@ -621,7 +621,7 @@ static void test_vfs_fat_dispatch(void) {
   uint8_t attr = 0;
   uint32_t size = 0;
   int found_sh = 0;
-  for (int i = 0; i < 64; i++) {
+  for (int i = 0; i < 512; i++) {
     if (vfs_read_dir("/", i, name, sizeof name, &attr, &size) != 0) break;
     const char want[] = "SH.BIN";
     int same = 1;

@@ -102,10 +102,8 @@ IMG="$ROOT/disk.img"
 #   /LIB64                 the F3 launcher fallback, every DSO staged
 #                          EXPLICITLY (libdl/librt/libpthread/libm), never
 #                          left to libc.so.6 to imply (lane note, F3).
-mmd -i "$IMG" ::/lib64 ::/lib >/dev/null 2>&1 || true
-mmd -i "$IMG" ::/lib/x86_64-linux-gnu >/dev/null 2>&1 || true
-mmd -i "$IMG" ::/LIB64 >/dev/null 2>&1 || true
-stage() { mcopy -o -i "$IMG" "$1" "$2" || { echo "m1: mcopy failed $2"; exit 2; }; }
+python3 "$ROOT/tools/disk_inject.py" mkdir "$IMG" /lib64 /lib /lib/x86_64-linux-gnu /LIB64 >/dev/null 2>&1 || true
+stage() { python3 "$ROOT/tools/disk_inject.py" put "$IMG" "$1" "$2" || { echo "m1: disk_inject failed $2"; exit 2; }; }
 stage "$LDIR/ld-2.31.so"        ::/lib64/ld-linux-x86-64.so.2
 stage "$LDIR/libc-2.31.so"      ::/lib/x86_64-linux-gnu/libc.so.6
 stage "$LDIR/libm-2.31.so"      ::/lib/x86_64-linux-gnu/libm.so.6

@@ -144,12 +144,14 @@ def stage(client):
     run(["bash", os.path.join(ROOT, "src/user/xcompat/stage.sh"), IMG], check=True)
     ldir = os.path.join(GPIN, "lib/x86_64-linux-gnu")
 
+    inj = os.path.join(ROOT, "tools/disk_inject.py")
+
     def mmd(p):
-        run(["mmd", "-i", IMG, p], stdout=subprocess.DEVNULL,
+        run(["python3", inj, "mkdir", IMG, p], stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL)
 
     def mc(src, dst):
-        run(["mcopy", "-o", "-i", IMG, src, dst], check=True)
+        run(["python3", inj, "put", IMG, src, dst], check=True)
 
     for d in ("::/LIB64", "::/lib/x86_64-linux-gnu"):
         mmd(d)
@@ -166,7 +168,7 @@ def stage(client):
         mc(os.path.join(ldir, src), f"::/LIB64/{dst}")
     mc(os.path.join(ldir, "ld-2.31.so"), "::/lib64/ld-linux-x86-64.so.2")
     mc(client, "::XCLIENT.BIN")
-    out = subprocess.run(["mdir", "-i", IMG, "::/LIB64"], capture_output=True,
+    out = subprocess.run(["python3", inj, "ls", IMG, "/LIB64"], capture_output=True,
                          text=True).stdout
     log("m3: ::/LIB64\n" + out.rstrip())
 

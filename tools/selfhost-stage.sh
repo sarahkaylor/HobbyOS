@@ -159,6 +159,92 @@ TOOL_SPLIT=" "  # list below
 fail() { echo "selfhost-stage: ERROR: $*" >&2; exit 1; }
 warn() { echo "selfhost-stage: WARNING: $*" >&2; }
 
+STAGE_IS_DIR=0
+if [ -d "$IMAGE" ]; then
+  STAGE_IS_DIR=1
+  _stg_map() {
+    local p="${1#::}"
+    p="${p#/}"
+    p="${p%/.}"
+    printf '%s/%s' "$IMAGE" "$p"
+  }
+  mdir() {
+    local rec=0 tgt=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -i) shift 2 ;;
+        -/) rec=1; shift ;;
+        -*) shift ;;
+        *) tgt="$1"; shift ;;
+      esac
+    done
+    local p; p="$(_stg_map "$tgt")"
+    [ -e "$p" ] || return 1
+    if [ "$rec" -eq 1 ]; then
+      find "$p" -type f 2>/dev/null
+    else
+      ls -la "$p" 2>/dev/null
+    fi
+  }
+  mmd() {
+    local args=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -i) shift 2 ;;
+        -*) shift ;;
+        *) args+=("$1"); shift ;;
+      esac
+    done
+    for a in "${args[@]}"; do
+      mkdir -p "$(_stg_map "$a")" || return 1
+    done
+  }
+  mdeltree() {
+    local args=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -i) shift 2 ;;
+        -*) shift ;;
+        *) args+=("$1"); shift ;;
+      esac
+    done
+    for a in "${args[@]}"; do
+      rm -rf "$(_stg_map "$a")" || return 1
+    done
+  }
+  mcopy() {
+    local rec=0 args=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -i) shift 2 ;;
+        -s) rec=1; shift ;;
+        -o|-n|-m|-Q) shift ;;
+        *) args+=("$1"); shift ;;
+      esac
+    done
+    local n=${#args[@]}
+    local dst="${args[$((n-1))]}"
+    local dpath; dpath="$(_stg_map "$dst")"
+    if [ "${args[0]}" = "-" ]; then
+      mkdir -p "$(dirname "$dpath")"
+      cat > "$dpath"
+      return $?
+    fi
+    local i=0
+    while [ "$i" -lt $((n - 1)) ]; do
+      local src="${args[$i]}"
+      if [ "$rec" -eq 1 ] || [ "${dst%/}" != "$dst" ] || [ "${dst%/.}" != "$dst" ]; then
+        mkdir -p "$dpath"
+        cp -R "$src" "$dpath/" || return 1
+      else
+        mkdir -p "$(dirname "$dpath")"
+        cp -f "$src" "$dpath" || return 1
+      fi
+      i=$((i + 1))
+    done
+  }
+fi
+
 # mmkdir_p — create a directory path on the image one component at a time
 # (mtools 4.x mmd does not create parent dirs, and mcopy will not create the
 # destination's parent chain either).
@@ -369,20 +455,24 @@ stage_tools() {
 # --tools: stage /TOOLS only and exit before any /SRC logic (the harness's
 # own -f run owns /SRC; the two payloads are independent).
 if [ "$MODE" = "tools" ]; then
-  [ -f "$IMAGE" ] || fail "image not found: $IMAGE (create it, e.g. truncate -s 256M scratch.img && mkfs.fat -F 16 scratch.img)"
-  for t in mcopy mmd mdir mdeltree; do
-    command -v "$t" >/dev/null 2>&1 || fail "required tool not found: $t"
-  done
+  [ -e "$IMAGE" ] || fail "image not found: $IMAGE (create it, e.g. truncate -s 256M scratch.img && mkfs.fat -F 16 scratch.img)"
+  if [ "$STAGE_IS_DIR" -eq 0 ]; then
+    for t in mcopy mmd mdir mdeltree; do
+      command -v "$t" >/dev/null 2>&1 || fail "required tool not found: $t"
+    done
+  fi
   stage_tools
   echo "selfhost-stage: done"
   exit 0
 fi
 
-for t in mcopy mmd mdir mdeltree; do
-  command -v "$t" >/dev/null 2>&1 || fail "required tool not found: $t"
-done
+if [ "$STAGE_IS_DIR" -eq 0 ]; then
+  for t in mcopy mmd mdir mdeltree; do
+    command -v "$t" >/dev/null 2>&1 || fail "required tool not found: $t"
+  done
+fi
 
-[ -f "$IMAGE" ] || fail "image not found: $IMAGE (create it, e.g. truncate -s 256M scratch.img && mkfs.fat -F 16 scratch.img)"
+[ -e "$IMAGE" ] || fail "image not found: $IMAGE (create it, e.g. truncate -s 256M scratch.img && mkfs.fat -F 16 scratch.img)"
 
 # ---- does /SRC already exist? (mdir returns 0 even on empty, so probe the
 # dir).  NOTE: the disk.img recipe pre-creates ::/src (the L3 LFN fixture
@@ -553,10 +643,12 @@ stage_src() {
 
 # --src: stage the build subset and exit before any full-payload logic.
 if [ "$MODE" = "src" ]; then
-  [ -f "$IMAGE" ] || fail "image not found: $IMAGE (create it, e.g. truncate -s 1G disk.img && mformat -i disk.img ::)"
-  for t in mcopy mmd mdir mdeltree; do
-    command -v "$t" >/dev/null 2>&1 || fail "required tool not found: $t"
-  done
+  [ -e "$IMAGE" ] || fail "image not found: $IMAGE (create it, e.g. truncate -s 1G disk.img && mformat -i disk.img ::)"
+  if [ "$STAGE_IS_DIR" -eq 0 ]; then
+    for t in mcopy mmd mdir mdeltree; do
+      command -v "$t" >/dev/null 2>&1 || fail "required tool not found: $t"
+    done
+  fi
   stage_src
   echo "selfhost-stage: done"
   exit 0

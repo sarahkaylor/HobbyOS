@@ -66,7 +66,7 @@ fi
 # 2. stage + boot via the W0 gate pattern; read console via the T3_LOG contract.
 CFG="$ROOT/tests/fixtures/abi/wave_gb019.cfg"
 printf 'GB019.BIN\n' > "$CFG"
-STAGE="mcopy -o -i $ROOT/disk.img $ELF ::GB019.BIN; mcopy -o -i $ROOT/disk.img $CFG ::WAVE.CFG"
+STAGE="python3 $ROOT/tools/disk_inject.py put $ROOT/disk.img $ELF /GB019.BIN $CFG /WAVE.CFG"
 echo "=== t4_gb019_ioctl: booting $ARCH guest with GB019-only manifest (GB-019-V7) ==="
 T3_STAGE="$STAGE" bash "$ROOT/tools/t3_tier.sh" "$ARCH" > "$OUT" 2>&1
 LOG="$(sed -n 's/^T3_LOG=//p' "$OUT" | tail -1)"

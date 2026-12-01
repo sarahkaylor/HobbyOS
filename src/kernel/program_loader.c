@@ -104,39 +104,63 @@ int load_and_run_program(const char* filename) {
   uart_puts(filename);
   uart_puts("\n");
 
-  struct file f;
-  if (fat16_open(filename, &f) != 0) {
+  int bytes_read = 0;
+  uint8_t *vfs_img = 0;
+  uint32_t vfs_len = 0, vfs_pages = 0;
+  int vfs_rc = fs_read_image(filename, &vfs_img, &vfs_len, &vfs_pages);
+  if (vfs_rc < 0) {
     uart_puts("Failed to locate ");
     uart_puts(filename);
     uart_puts(" on disk image!\n");
     return -1;
   }
+  if (vfs_rc == 1) {
+    if (vfs_len == 0 || vfs_len > (uint32_t)MAX_PROGRAM_SIZE) {
+      for (uint32_t i = 0; i < vfs_pages; i++)
+        frame_free(virt_to_phys(vfs_img) + (uint64_t)i * FRAME_SIZE);
+      uart_puts("Program too large: ");
+      uart_puts(filename);
+      uart_puts("\n");
+      return -1;
+    }
+    volatile uint8_t *dst = (volatile uint8_t *)USER_VIRT_BASE;
+    for (uint32_t i = 0; i < vfs_len; i++) dst[i] = vfs_img[i];
+    for (uint32_t i = 0; i < vfs_pages; i++)
+      frame_free(virt_to_phys(vfs_img) + (uint64_t)i * FRAME_SIZE);
+    bytes_read = (int)vfs_len;
+  } else {
+    struct file f;
+    if (fat16_open(filename, &f) != 0) {
+      uart_puts("Failed to locate ");
+      uart_puts(filename);
+      uart_puts(" on disk image!\n");
+      return -1;
+    }
 
-  if (program_too_large(&f)) {
-    uart_puts("Program too large (");
-    print_int((int)f.fat16.entry.file_size);
-    uart_puts(" bytes > ");
-    print_int((int)MAX_PROGRAM_SIZE);
-    uart_puts("): ");
-    uart_puts(filename);
-    uart_puts("\n");
-    fat16_close(&f);
-    return -1;
-  }
+    if (program_too_large(&f)) {
+      uart_puts("Program too large (");
+      print_int((int)f.fat16.entry.file_size);
+      uart_puts(" bytes > ");
+      print_int((int)MAX_PROGRAM_SIZE);
+      uart_puts("): ");
+      uart_puts(filename);
+      uart_puts("\n");
+      fat16_close(&f);
+      return -1;
+    }
 
-  int bytes_read = fat16_read(&f, (void*)USER_VIRT_BASE, MAX_PROGRAM_SIZE);
-  if (bytes_read <= 0) {
-    uart_puts("Failed to read ");
-    uart_puts(filename);
-    uart_puts(" from disk!\n");
+    bytes_read = fat16_read(&f, (void*)USER_VIRT_BASE, MAX_PROGRAM_SIZE);
     fat16_close(&f);
-    return -1;
+    if (bytes_read <= 0) {
+      uart_puts("Failed to read ");
+      uart_puts(filename);
+      uart_puts(" from disk!\n");
+      return -1;
+    }
   }
 
   // Clean D-cache and invalidate I-cache so the loaded program executes correctly
   __builtin___clear_cache((char*)USER_VIRT_BASE, (char*)USER_VIRT_BASE + bytes_read);
-
-  fat16_close(&f);
 
   if (setjmp(user_exit_context) != 0) {
     interrupts_enable();
@@ -557,6 +581,57 @@ static int v2_map_image(struct addr_space *as, struct file *f, uint32_t fsize) {
     kl_s(&kl, "ms\n");
     kl_emit(&kl);
   }
+  return 0;
+}
+
+/* Map a flat .bin image already read into contiguous VFS frames (`img`,
+ * `img_pages`) at USER_IMG_BASE in `as`. Transfers frame ownership to `as` on
+ * success (returns 0). Returns -1 before mapping any frames, or -2 after
+ * partial map (unmapped tail freed; mapped head freed by vm_as_teardown). */
+static int v2_map_image_buf(struct addr_space *as, uint8_t *img,
+                            uint32_t fsize, uint32_t img_pages) {
+  if (!img || fsize == 0 || fsize > USER_IMG_SIZE) {
+    uart_puts("v2 loader: bad image size ");
+    print_int((int)fsize);
+    uart_puts("\n");
+    return -1;
+  }
+  uint64_t img_len = ((uint64_t)fsize + 0xFFF) & ~0xFFFULL;
+  uint32_t need_pages = (uint32_t)(img_len / FRAME_SIZE);
+  if (need_pages > img_pages) return -1;
+  if (USER_IMG_BASE + img_len > USER_HEAP_BASE_V2) {
+    uart_puts("v2 loader: image span overlaps heap\n");
+    return -1;
+  }
+  if (vm_region_insert(as, USER_IMG_BASE, img_len,
+                       VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXEC, VMK_IMG,
+                       VM_MAP_PRIVATE, 0, 0) != 0) {
+    uart_puts("v2 loader: image region insert failed\n");
+    return -1;
+  }
+  if (fsize < img_len) {
+    volatile uint8_t *zp = (volatile uint8_t *)(img + fsize);
+    uint64_t tail = img_len - fsize;
+    for (uint64_t z = 0; z < tail; z++) zp[z] = 0;
+  }
+  uint64_t base_pa = virt_to_phys(img);
+  for (uint32_t i = 0; i < need_pages; i++) {
+    uint64_t va = USER_IMG_BASE + (uint64_t)i * FRAME_SIZE;
+    uint64_t fr = base_pa + (uint64_t)i * FRAME_SIZE;
+    __builtin___clear_cache((char *)phys_to_virt(fr),
+                            (char *)phys_to_virt(fr) + FRAME_SIZE);
+    if (vm_map_page(as, va, fr,
+                    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXEC, VMK_IMG) != 0) {
+      for (uint32_t j = i; j < img_pages; j++)
+        frame_free(base_pa + (uint64_t)j * FRAME_SIZE);
+      return -2;
+    }
+    vm_pub_note(as, va, (uint64_t)i * FRAME_SIZE,
+                VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXEC, 1,
+                VM_PUB_FILE, fr, 1, VM_PW_ELF);
+  }
+  for (uint32_t j = need_pages; j < img_pages; j++)
+    frame_free(base_pa + (uint64_t)j * FRAME_SIZE);
   return 0;
 }
 
@@ -1317,13 +1392,17 @@ static int load_v2_internal(const char* filename, int stdin_fd, int stdout_fd,
       kl_emit(&k);
     }
   } else if (vfs_rc == 1) {
-    /* A flat .bin is mapped lazily by (start_cluster, size) identity, which
-     * only FAT16 has.  Say so instead of trying an uninitialised struct file. */
-    uart_puts("v2 loader: flat .bin images are FAT16-only (use an ELF on NFS)\n");
-    for (uint32_t i = 0; i < vfs_pages; i++)
-      frame_free(virt_to_phys(vfs_img) + (uint64_t)i * FRAME_SIZE);
-    process_free(pid);
-    return -ENOEXEC;
+    int mrc = v2_map_image_buf(as, vfs_img, fsize, vfs_pages);
+    if (mrc != 0) {
+      if (mrc == -1) {
+        for (uint32_t i = 0; i < vfs_pages; i++)
+          frame_free(virt_to_phys(vfs_img) + (uint64_t)i * FRAME_SIZE);
+      }
+      process_free(pid);
+      return -ENOEXEC;
+    }
+    vfs_img = 0;
+    vfs_pages = 0;
   } else if (v2_map_image(as, &f, fsize) != 0) {
     fat16_close(&f);
     process_free(pid);
@@ -1565,43 +1644,47 @@ int process_exec_current(struct trap_frame *tf, const char *path,
 
   /* Resolve a relative path against the process cwd (which the shell
      keeps as e.g. "/" or "/subdir" — no trailing slash). */
-  char abs[128];
+  char abs[VFS_PATH_MAX];
   int al = 0;
   if (path[0] == '/') {
-    for (al = 0; path[al] && al < 126; al++) abs[al] = path[al];
+    for (al = 0; path[al] && al < VFS_PATH_MAX - 2; al++) abs[al] = path[al];
   } else {
     int cl = 0;
-    for (; grp->cwd[cl] && cl < 96; cl++) abs[cl] = grp->cwd[cl];
+    for (; grp->cwd[cl] && cl < VFS_PATH_MAX - 2; cl++) abs[cl] = grp->cwd[cl];
     if (cl > 0 && abs[cl - 1] != '/') abs[cl++] = '/';
-    for (int pi = 0; path[pi] && cl < 126; pi++, cl++) abs[cl] = path[pi];
+    for (int pi = 0; path[pi] && cl < VFS_PATH_MAX - 2; pi++, cl++) abs[cl] = path[pi];
     al = cl;
   }
   abs[al] = '\0';
 
   struct file f;
-  if (fat16_open(abs, &f) != 0)
-    return -ENOENT;
-  /* w5 (vii): fat16_open creates a zero-size entry on a MISS (D4.4), so
-     a missing image surfaces as file_size == 0.  Fail cleanly BEFORE the
-     v2 exec tears the old AS down -- the old flow reached v2_map_image
-     ("bad image size 0") after teardown and returned -ENOEXEC leaving
-     the process AS-less, so its very next user access killed it and
-     make's per-recipe shell re-exec loop flooded serial (the
-     MISSING-SHELL-WEDGE signature). */
-  if (f.fat16.entry.file_size == 0) {
-    fat16_close(&f);
-    return -ENOENT;
+  uint8_t *vfs_img = 0;
+  uint32_t vfs_len = 0, vfs_pages = 0;
+  int vfs_rc = fs_read_image(abs, &vfs_img, &vfs_len, &vfs_pages);
+  if (vfs_rc < 0)
+    return (vfs_rc == -EACCES || vfs_rc == -ENOEXEC || vfs_rc == -ENOMEM)
+               ? vfs_rc
+               : -ENOENT;
+
+  uint32_t fsize = 0;
+  if (vfs_rc == 1) {
+    fsize = vfs_len;
+  } else {
+    if (fat16_open(abs, &f) != 0)
+      return -ENOENT;
+    fsize = f.fat16.entry.file_size;
+    if (fsize == 0) {
+      fat16_close(&f);
+      return -ENOENT;
+    }
   }
-  /* w5 (i): the exec-size gate must match the loader that will run.
-     v2 exec (grp->as set) loads via v2_map_image, whose own cap is
-     USER_IMG_SIZE (128 MiB); the old flat 1 MiB MAX_PROGRAM_SIZE gate
-     rejected a 126 MB /TOOLS/CLANG.BIN with -ENOEXEC (w4-src S0/S1
-     blocker) even though the same image spawns and runs fine.  The
-     legacy v1 exec (dead post-S5 flip; 32 MiB window over a
-     MAX_PROGRAM_SIZE read) keeps the conservative 1 MiB gate. */
-  if (f.fat16.entry.file_size > (uint32_t)(grp->as ? USER_IMG_SIZE
-                                                   : MAX_PROGRAM_SIZE)) {
-    fat16_close(&f);
+  if (fsize > (uint32_t)(grp->as ? USER_IMG_SIZE : MAX_PROGRAM_SIZE)) {
+    if (vfs_rc == 1) {
+      for (uint32_t i = 0; i < vfs_pages; i++)
+        frame_free(virt_to_phys(vfs_img) + (uint64_t)i * FRAME_SIZE);
+    } else {
+      fat16_close(&f);
+    }
     return -ENOEXEC;
   }
 
@@ -1614,13 +1697,7 @@ int process_exec_current(struct trap_frame *tf, const char *path,
 
   /* P2.5 (S5 flip): v2 exec -- replace the group's AS with a fresh one
      holding the new image (fresh frames at USER_IMG_BASE + the main-stack
-     reserve) and redirect the live trap frame.  The AS pool is
-     pid-indexed, so a second slot is not available while the old AS
-     lives: restore the kernel table, tear the old AS down, rebuild in the
-     same slot.  A failure past that point leaves the group AS-less, which
-     kills it on the next user fault -- the same effective contract as the
-     v1 path below, whose failed read leaves a zeroed image.  Sibling
-     threads keep the old image (documented P1 divergence, as for v1). */
+     reserve) and redirect the live trap frame. */
   if (grp->as) {
     vm_arch_restore_kernel();
     process_vfork_release(grp); /* C1-thr: a vfork child gives the memory back */
@@ -1629,15 +1706,53 @@ int process_exec_current(struct trap_frame *tf, const char *path,
     vm_as_teardown(old);
     struct addr_space *nas = vm_as_create((uint64_t)grp->pid);
     if (!nas) {
-      fat16_close(&f);
+      if (vfs_rc == 1) {
+        for (uint32_t i = 0; i < vfs_pages; i++)
+          frame_free(virt_to_phys(vfs_img) + (uint64_t)i * FRAME_SIZE);
+      } else {
+        fat16_close(&f);
+      }
       return -ENOMEM;
     }
-    if (v2_map_image(nas, &f, f.fat16.entry.file_size) != 0) {
+    uint64_t exec_entry = USER_IMG_BASE;
+    uint64_t exec_sp =
+#ifdef __x86_64__
+        USER_MAIN_STK_TOP_V2 - 8;
+#else
+        USER_MAIN_STK_TOP_V2;
+#endif
+    int is_elf = (vfs_rc == 1 && fsize >= 4 && vfs_img[0] == 0x7f &&
+                  vfs_img[1] == 'E' && vfs_img[2] == 'L' && vfs_img[3] == 'F');
+    if (vfs_rc == 1 && is_elf) {
+      struct elf_load_info elf_info;
+      int erc = elf_loader_load_image(nas, vfs_img, fsize, ELF_LOAD_NATIVE,
+                                      &elf_info);
+      for (uint32_t i = 0; i < vfs_pages; i++)
+        frame_free(virt_to_phys(vfs_img) + (uint64_t)i * FRAME_SIZE);
+      if (erc != 0) {
+        vm_as_teardown(nas);
+        return erc;
+      }
+      exec_entry = elf_info.entry;
+      exec_sp = elf_info.sp;
+    } else if (vfs_rc == 1) {
+      int mrc = v2_map_image_buf(nas, vfs_img, fsize, vfs_pages);
+      if (mrc != 0) {
+        if (mrc == -1) {
+          for (uint32_t i = 0; i < vfs_pages; i++)
+            frame_free(virt_to_phys(vfs_img) + (uint64_t)i * FRAME_SIZE);
+        }
+        vm_as_teardown(nas);
+        return -ENOEXEC;
+      }
+    } else {
+      if (v2_map_image(nas, &f, fsize) != 0) {
+        fat16_close(&f);
+        vm_as_teardown(nas);
+        return -ENOEXEC;
+      }
       fat16_close(&f);
-      vm_as_teardown(nas);
-      return -ENOEXEC;
     }
-    fat16_close(&f);
     if (vm_region_insert(nas, USER_MAIN_STK_LIMIT_V2, USER_MAIN_STK_SIZE,
                          VM_PROT_READ | VM_PROT_WRITE, VMK_STACK,
                          VM_MAP_PRIVATE, 0, 0) != 0) {
@@ -1652,9 +1767,6 @@ int process_exec_current(struct trap_frame *tf, const char *path,
     for (vi = 0; new_name && new_name[vi] && vi < 31; vi++)
       cur->name[vi] = new_name[vi];
     cur->name[vi] = '\0';
-    /* The executable path /proc/self/exe answers: `abs` is already resolved
-       against the caller's cwd.  Set on the caller and the group anchor so a
-       thread that exec'd does not leave the leader with the old path. */
     set_exe_path(cur, abs);
     if (grp != cur) set_exe_path(grp, abs);
     for (vi = 0; args && args[vi] && vi < HO_FLAT_ARGS_LEN - 1; vi++)
@@ -1664,53 +1776,23 @@ int process_exec_current(struct trap_frame *tf, const char *path,
     vm_arch_switch(nas);
     grp->heap_brk = USER_HEAP_BASE_V2;
     grp->anon_map_count = 0;
-    /* Exec resets the TLS register state: the incoming image has NOT
-       installed a TLS block, and a fork-inherited foreign TP (the parent
-       shell's image) must not leak into it -- otherwise the new program's
-       lazy __errno_location() sees TP != 0, skips its install, and its
-       first errno store lands at [old image's TLS + offset], a hole in
-       the new image (observed: mkdir killed writing errno=EEXIST at
-       0x100002C3D0 after fork+exec from the shell). */
     grp->tls_base = 0;
 #ifdef __x86_64__
-    /* cp P1: and the user GS base (Linux exec starts the image with gsbase
-       0).  The caller is the running thread, so clear the live
-       KERNEL_GS_BASE as well -- the image is entered from this trap. */
     grp->gs_base = 0;
     (void)process_set_user_gs(cur, 0);
 #endif
-    /* P5 (D3.1-D3.3): the same success-path apply as the v1 tail --
-       environment, signal-state reset, FD_CLOEXEC sweep. */
     process_exec_apply(grp, env, envc);
-    /* P5 (D3-order): install the pre-load marshalled argv[] blob. */
     proc_set_argv_array(grp, argvblob, argc);
-    tf->elr = USER_IMG_BASE;
-#ifdef __x86_64__
-    grp->context[33] = USER_MAIN_STK_TOP_V2 - 8; /* SysV: 16n+8 at entry */
-#else
-    grp->context[33] = USER_MAIN_STK_TOP_V2;
-#endif
-    /* M6/L36: the frame's lr slot must name the NEW image's stack, not the
-       pre-exec stack (restore_context resumes from context[30]; a signal at
-       the first resume would otherwise plant around the old SP). */
+    tf->elr = exec_entry;
+    grp->context[33] = exec_sp;
     grp->context[30] = grp->context[33];
     arch_set_user_sp(grp->context[33]);
 #ifdef __x86_64__
-    /* GB-068 follow-on, exec flavour: the spawn loader pre-materializes the
-       top USER_MAIN_STK_GUARD of the fresh stack because the x64 resume
-       path runs ON the user stack at CPL0 and cannot demand-page it; the
-       exec path did not.  The exec'd image's start-up frame sits below the
-       argv/env strings, so a big enough environment (the IceWM session's:
-       DISPLAY, FONTCONFIG_FILE, PATH, ...) put RSP on the second page:
-       -d int showed  v=0e cpl=0 SP=17fffff000 CR2=17ffffeff8 -> #DF ->
-       triple fault (`ls` in a shell under HBHOST rebooted the VM). */
     if (vm_touch(grp, USER_MAIN_STK_TOP_V2 - USER_MAIN_STK_GUARD,
                  USER_MAIN_STK_GUARD, /*write=*/1) != 0)
       uart_puts("v2 exec: stack prefault failed\n");
 #endif
     tf->regs[0] = 0;
-    /* L9 (prefetch): same background-load hand-off as the spawn loaders
-       (self-gating; non-fatal when the spawn fails). */
     vm_image_prefetch_autostart(grp->as);
     return 0;
   }
@@ -1724,8 +1806,16 @@ int process_exec_current(struct trap_frame *tf, const char *path,
   for (uint32_t z = 0; z < MAX_PROGRAM_SIZE; z++)
     zp[z] = 0;
 
-  int n = fat16_read(&f, phys_to_virt(base), MAX_PROGRAM_SIZE);
-  fat16_close(&f);
+  int n = 0;
+  if (vfs_rc == 1) {
+    for (uint32_t i = 0; i < vfs_len; i++) zp[i] = vfs_img[i];
+    for (uint32_t i = 0; i < vfs_pages; i++)
+      frame_free(virt_to_phys(vfs_img) + (uint64_t)i * FRAME_SIZE);
+    n = (int)vfs_len;
+  } else {
+    n = fat16_read(&f, phys_to_virt(base), MAX_PROGRAM_SIZE);
+    fat16_close(&f);
+  }
   if (n <= 0)
     return -ENOENT;
   __builtin___clear_cache((char *)phys_to_virt(base), (char *)phys_to_virt(base) + n);

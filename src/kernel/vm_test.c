@@ -953,9 +953,74 @@ static void test_vm_big_object_cost(void) {
 
 /* L9 (prefetch): the eager first page — the entry page is resident right
  * after the loader mapped the image, everything else stays lazy. */
+/* Helper: obtain a >=4 MiB FAT16 file filled with "HO_BIGLOAD_30MB\n".
+ * Uses BIG.BIN when on FAT16 root, or lazily creates /VMBIG.BIN on the
+ * mounted FAT16 ESP when "/" is ext2. */
+static uint16_t vm_big_cluster = 0;
+static uint32_t vm_big_size = 0;
+static int vm_big_created = 0;
+
+static int vm_test_get_big_bin(uint16_t *cluster_out, uint32_t *size_out) {
+  if (vm_big_size >= (4u << 20) && vm_big_cluster != 0) {
+    *cluster_out = vm_big_cluster;
+    *size_out = vm_big_size;
+    return 0;
+  }
+  struct fat16_dir_entry e;
+  if (fat16_resolve_path("BIG.BIN", &e, 0, 0) == 0 &&
+      e.file_size >= (4u << 20)) {
+    vm_big_cluster = e.start_cluster;
+    vm_big_size = e.file_size;
+    *cluster_out = vm_big_cluster;
+    *size_out = vm_big_size;
+    return 0;
+  }
+  struct file f;
+  if (fat16_open("/VMBIG.BIN", &f) != 0) return -1;
+  if (f.fat16.entry.file_size < (4u << 20)) {
+    static uint8_t pat_blk[4096];
+    const char *pat = "HO_BIGLOAD_30MB\n";
+    for (int i = 0; i < 4096; i++) pat_blk[i] = (uint8_t)pat[i & 15];
+    uint32_t target = (4u << 20) + 16384u;
+    uint32_t written = 0;
+    while (written < target) {
+      int w = fat16_write(&f, pat_blk, sizeof pat_blk);
+      if (w != (int)sizeof pat_blk) {
+        fat16_close(&f);
+        return -1;
+      }
+      written += (uint32_t)w;
+    }
+    vm_big_created = 1;
+  }
+  vm_big_cluster = f.fat16.entry.start_cluster;
+  vm_big_size = f.fat16.entry.file_size;
+  fat16_close(&f);
+  *cluster_out = vm_big_cluster;
+  *size_out = vm_big_size;
+  return (vm_big_size >= (4u << 20)) ? 0 : -1;
+}
+
+static void vm_test_cleanup_big_bin(void) {
+  if (vm_big_created) {
+    (void)fat16_unlink("/VMBIG.BIN");
+    vm_big_created = 0;
+  }
+  vm_big_cluster = 0;
+  vm_big_size = 0;
+}
+
 static void test_v2_image_first_page(void) {
   tests_run++;
   uart_puts("  Running test_v2_image_first_page...\n");
+
+  uint16_t b_cluster = 0;
+  uint32_t b_size = 0;
+  if (vm_test_get_big_bin(&b_cluster, &b_size) != 0) {
+    uart_puts("ASSERTION FAILED: BIG.BIN missing from the boot disk\n");
+    tests_failed++;
+    return;
+  }
 
   int free0 = frame_free_count();
   struct addr_space *as = vm_as_create(VM_TEST_TAG + 1);
@@ -963,16 +1028,9 @@ static void test_v2_image_first_page(void) {
   if (!as)
     return;
 
-  struct file f;
-  if (fat16_open("BIG.BIN", &f) != 0) {
-    uart_puts("ASSERTION FAILED: BIG.BIN missing from the boot disk\n");
-    vm_as_teardown(as);
-    return;
-  }
   as->img_active = 1;
-  as->img_file_size = f.fat16.entry.file_size;
-  as->img_start_cluster = f.fat16.entry.start_cluster;
-  fat16_close(&f);
+  as->img_file_size = b_size;
+  as->img_start_cluster = b_cluster;
 
   EXPECT_EQ(vm_region_insert(as, USER_IMG_BASE, 4 * FRAME_SIZE,
                              VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXEC,
@@ -1010,15 +1068,13 @@ static void test_v2_image_prefetch(void) {
   if (!as)
     return;
 
-  struct file f;
-  if (fat16_open("BIG.BIN", &f) != 0) {
+  uint16_t cluster = 0;
+  uint32_t fsize = 0;
+  if (vm_test_get_big_bin(&cluster, &fsize) != 0) {
     uart_puts("ASSERTION FAILED: BIG.BIN missing from the boot disk\n");
     vm_as_teardown(as);
     return;
   }
-  uint32_t fsize = f.fat16.entry.file_size;
-  uint16_t cluster = f.fat16.entry.start_cluster;
-  fat16_close(&f);
   EXPECT_EQ((fsize >= (4u << 20)), 1);
 
   const uint64_t pages = 300; /* 1.2 MB window: 2 full batches + a tail */
@@ -1314,7 +1370,11 @@ static void test_vm_kwrite(void) {
 
 #define VM_FILE_TAG1 60
 #define VM_FILE_TAG2 61
-#define VM_FILE_NAME "/VMOBJ1.DAT"
+#define VM_FILE_FAT "/VMOBJ1.DAT"
+extern struct vfs_mount *ext2v_root_mount(void);
+#define VM_FILE_NAME \
+  ((fat16_part_offset() != 0 && ext2v_root_mount() != 0) ? "/boot/VMOBJ1.DAT" \
+                                                         : "/VMOBJ1.DAT")
 #define VM_FILE_LEN 5000u /* 0x1388: 2 pages, 0x388-byte zero tail past EOF */
 
 static void vm_file_pat(unsigned char *b, int n, uint32_t start) {
@@ -1328,7 +1388,7 @@ static int vm_file_fixture(uint16_t *cluster, uint32_t *size) {
   struct file f;
   for (unsigned i = 0; i < sizeof(f); i++)
     ((unsigned char *)&f)[i] = 0;
-  if (fat16_open(VM_FILE_NAME, &f) != 0)
+  if (fat16_open(VM_FILE_FAT, &f) != 0)
     return -1;
   if (fat16_truncate_to(&f, 0) != 0) {
     fat16_close(&f);
@@ -1353,7 +1413,7 @@ static int vm_file_fixture(uint16_t *cluster, uint32_t *size) {
   struct file g;
   for (unsigned i = 0; i < sizeof(g); i++)
     ((unsigned char *)&g)[i] = 0;
-  if (fat16_open(VM_FILE_NAME, &g) != 0)
+  if (fat16_open(VM_FILE_FAT, &g) != 0)
     return -1;
   *cluster = g.fat16.entry.start_cluster;
   *size = g.fat16.entry.file_size;
@@ -2460,11 +2520,18 @@ static void test_vm_poisoned_cache_page(void) {
     return;
   }
 
-  /* Poison the exact unit page 0 will read: 4 KiB of zeros, valid, CLEAN. */
+  /* Poison every 4 KiB unit covering page 0 (FAT16 ESP uses 2 KiB clusters). */
   uint32_t lba = 0;
   EXPECT_EQ(fat16_test_lba(cluster, 0, &lba), 0);
   static uint8_t zeros[4096];
-  EXPECT_EQ(blk_cache_test_poison(lba, zeros, 4096), 0);
+  uint32_t prev_unit = 0xFFFFFFFFu;
+  for (uint32_t off = 0; off < 4096; off += 512) {
+    uint32_t lu = 0;
+    if (fat16_test_lba(cluster, off, &lu) == 0 && (lu >> 3) != prev_unit) {
+      EXPECT_EQ(blk_cache_test_poison(lu, zeros, 4096), 0);
+      prev_unit = lu >> 3;
+    }
+  }
 
   /* The cache really does answer zeros for that page now.  This is the
      precondition: without it the test would pass on a healthy cache. */
@@ -2541,15 +2608,13 @@ static void test_vm_img_page_eio(void) {
   EXPECT_EQ((as != 0), 1);
   if (!as)
     return;
-  struct file f;
-  if (fat16_open("BIG.BIN", &f) != 0) {
+  uint16_t cluster = 0;
+  uint32_t fsize = 0;
+  if (vm_test_get_big_bin(&cluster, &fsize) != 0) {
     uart_puts("ASSERTION FAILED: BIG.BIN missing from the boot disk\n");
     vm_as_teardown(as);
     return;
   }
-  uint32_t fsize = f.fat16.entry.file_size;
-  uint16_t cluster = f.fat16.entry.start_cluster;
-  fat16_close(&f);
 
   const uint64_t pages = 8;
   EXPECT_EQ(vm_region_insert(as, USER_IMG_BASE, pages * FRAME_SIZE,
@@ -2893,12 +2958,16 @@ static void test_fs_dso_identity_pair(void) {
   tests_run++;
   uart_puts("  Running test_fs_dso_identity_pair...\n");
 
-  static const char *names[2] = {"/VMSOID1.DAT", "/VMSOID2.DAT"};
+  int use_boot = (fat16_part_offset() != 0 && ext2v_root_mount() != 0);
+  const char *fat_names[2] = {"/VMSOID1.DAT", "/VMSOID2.DAT"};
+  const char *names[2] = {
+      use_boot ? "/boot/VMSOID1.DAT" : "/VMSOID1.DAT",
+      use_boot ? "/boot/VMSOID2.DAT" : "/VMSOID2.DAT"};
   struct file f;
   for (int i = 0; i < 2; i++) {
     for (unsigned k = 0; k < sizeof(f); k++)
       ((unsigned char *)&f)[k] = 0;
-    if (fat16_open(names[i], &f) != 0) {
+    if (fat16_open(fat_names[i], &f) != 0) {
       uart_puts("ASSERTION FAILED: identity fixture not creatable\n");
       return;
     }
@@ -2926,16 +2995,6 @@ static void test_fs_dso_identity_pair(void) {
     EXPECT_EQ(file_stat_fd(&p, fd, &sf[i], &e), 0);
     file_close(&p, fd);
   }
-
-  uart_puts("  [FS-ID] ");
-  uart_print_hex((uint64_t)sp[0].st_dev);
-  uart_puts(":");
-  uart_print_hex((uint64_t)sp[0].st_ino);
-  uart_puts(" ");
-  uart_print_hex((uint64_t)sp[1].st_dev);
-  uart_puts(":");
-  uart_print_hex((uint64_t)sp[1].st_ino);
-  uart_puts("\n");
 
   /* Both are regular files on the same volume... */
   EXPECT_EQ((sp[0].st_dev != 0 && sp[0].st_dev == sp[1].st_dev), 1);
@@ -3148,7 +3207,16 @@ static void test_vm_publish_identity(void) {
      corrupted on purpose, and the assertion must refuse it. */
   uint32_t lba0 = 0;
   EXPECT_EQ(fat16_test_lba(cluster, 0, &lba0), 0);
-  EXPECT_EQ(blk_cache_test_poison(lba0, zeros, 4096), 0);
+  {
+    uint32_t prev_u = 0xFFFFFFFFu;
+    for (uint32_t off = 0; off < 4096; off += 512) {
+      uint32_t lu = 0;
+      if (fat16_test_lba(cluster, off, &lu) == 0 && (lu >> 3) != prev_u) {
+        EXPECT_EQ(blk_cache_test_poison(lu, zeros, 4096), 0);
+        prev_u = lu >> 3;
+      }
+    }
+  }
   {
     uint32_t f0 = vm_test_id_fail();
     uint32_t c0 = vm_test_id_checks();
@@ -3194,9 +3262,14 @@ static void test_vm_publish_identity(void) {
                              VM_MAP_PRIVATE, fd2, 0);
         EXPECT_EQ((b2 > 0), 1);
         if (b2 > 0) {
-          uint32_t lbac = 0;
-          EXPECT_EQ(fat16_test_lba(cluster, 0, &lbac), 0);
-          EXPECT_EQ(blk_cache_test_poison(lbac, zeros, 4096), 0);
+          uint32_t prev_uc = 0xFFFFFFFFu;
+          for (uint32_t off = 0; off < 4096; off += 512) {
+            uint32_t luc = 0;
+            if (fat16_test_lba(cluster, off, &luc) == 0 && (luc >> 3) != prev_uc) {
+              EXPECT_EQ(blk_cache_test_poison(luc, zeros, 4096), 0);
+              prev_uc = luc >> 3;
+            }
+          }
           uint32_t f0 = vm_test_id_fail();
           uint32_t c0 = vm_test_id_checks();
           EXPECT_EQ(vm_touch(&q, (uint64_t)b2, 8, 0), 0);
@@ -3281,6 +3354,7 @@ void vm_test_suite(void) {
   test_vm_alloc_hole_atomic(); /* L56: find+reserve is one critical section */
   test_vm_dso_bases_distinct();
   test_fs_dso_identity_pair();
+  vm_test_cleanup_big_bin();
 }
 
 #endif /* KERNEL_MODE_UNIT_TEST */

@@ -63,7 +63,7 @@ fi
 # 2. stage + boot with a one-member manifest, console via the T3_LOG contract.
 CFG="$ROOT/tests/fixtures/abi/wave_gb016.cfg"
 printf 'GB016.BIN\n' > "$CFG"
-STAGE="mcopy -o -i $ROOT/disk.img $ELF ::GB016.BIN; mcopy -o -i $ROOT/disk.img $CFG ::WAVE.CFG"
+STAGE="python3 $ROOT/tools/disk_inject.py put $ROOT/disk.img $ELF /GB016.BIN $CFG /WAVE.CFG"
 echo "=== t4_gb016_uname: booting $ARCH guest with GB016-only manifest ==="
 TOOLS_SKIP=1 T3_STAGE="$STAGE" bash "$ROOT/tools/t3_tier.sh" "$ARCH" > "$OUT" 2>&1
 LOG="$(sed -n 's/^T3_LOG=//p' "$OUT" | tail -1)"

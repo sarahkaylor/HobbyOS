@@ -77,6 +77,7 @@ void net_test_suite(void);
 void net_rdma_test_suite(void);
 void nfs_test_suite(void);
 void vfs_test_suite(void);
+void part_test_suite(void);
 void elf_loader_test_suite(void); /* docs/shared-libs.md lane B */
 void linux_compat_pi_test_suite(void); /* PI futex word state machine */
 

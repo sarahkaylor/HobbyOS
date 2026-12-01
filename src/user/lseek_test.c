@@ -56,7 +56,7 @@ int main(void) {
   print_console("[LKSTEST] starting\n");
 
   /* fixture */
-  int fd = open("/LKSTEST.TXT", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  int fd = open("/LKSTEST.TXT", O_RDWR | O_CREAT | O_TRUNC, 0644);
   CHECK("open fixture", fd >= 0);
   if (fd < 0) { print_console("[LKSTEST] cannot create fixture\n"); return 1; }
   if (write(fd, FIXTURE, FIXLEN) != FIXLEN) failures++;
@@ -66,15 +66,19 @@ int main(void) {
   CHECK("fstat ok", fstat(fd, &st) == 0);
   CHECK("fstat size", st.st_size == FIXLEN);
   CHECK("fstat S_ISREG", S_ISREG(st.st_mode));
-  /* FAT16 has no permission bits: the kernel presents Linux vfat's `mode=`
-   * default for regular files (0755), by fd and by path
-   * (docs/cp-sync.md, docs/cp-ext2b.md).  The open(..., 0644) above is not
-   * stored anywhere, so asserting 0644 here was a tmpfs/NFS assumption --
-   * it had been a standing [LKSTEST] FAIL on every ARM T3 wave. */
-  CHECK("fstat mode perms (vfat 0755)", (st.st_mode & 0777) == 0755);
-  CHECK("fstat blocks rounding", st.st_blocks == 1);
-  CHECK("fstat nlink", st.st_nlink == 1);
-  CHECK("fstat blksize", st.st_blksize == 512);
+  /* ext2 stores real POSIX mode 0644 + 4 KiB blocks (st_blocks == 8), whereas
+   * FAT16 presents vfat 0755 + 512 B blocks (st_blocks == 1). */
+  if (st.st_blksize == 512) {
+    CHECK("fstat mode perms (vfat 0755)", (st.st_mode & 0777) == 0755);
+    CHECK("fstat blocks rounding", st.st_blocks == 1);
+    CHECK("fstat nlink", st.st_nlink == 1);
+    CHECK("fstat blksize", st.st_blksize == 512);
+  } else {
+    CHECK("fstat mode perms (ext2 0644)", (st.st_mode & 0777) == 0644);
+    CHECK("fstat blocks rounding", st.st_blocks >= 1);
+    CHECK("fstat nlink", st.st_nlink == 1);
+    CHECK("fstat blksize", st.st_blksize == 4096);
+  }
 
   /* --- stat(path) --- */
   memset(&st, 0, sizeof st);

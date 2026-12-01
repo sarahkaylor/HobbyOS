@@ -284,8 +284,15 @@
  *                      op=1 unload GSP-RM only -> 0 | -errno */
 #define SYS_POWEROFF      (107)
 
+/* POSIX link/symlink/readlink/chmod/lstat for ext2 root (rows 108..112). */
+#define SYS_LINK          (108) /* (oldpath*, newpath*) -> 0 | -errno */
+#define SYS_SYMLINK       (109) /* (target*, linkpath*) -> 0 | -errno */
+#define SYS_READLINK      (110) /* (path*, buf*, bufsiz) -> len | -errno */
+#define SYS_CHMOD         (111) /* (path*, mode) -> 0 | -errno */
+#define SYS_LSTAT         (112) /* (path*, struct k_stat*) -> 0 | -errno */
+
 /* Highest defined syscall number. Dispatch tables are sized SYS_MAX + 1.
  * 90/91 were the next FREE numbers above the previous SYS_MAX (89). */
-#define SYS_MAX           (107)
+#define SYS_MAX           (112)
 
 #endif /* SYSCALL_H */

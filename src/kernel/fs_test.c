@@ -262,7 +262,7 @@ static void test_fs_ftruncate(void) {
   set_current_process_pid(0, pid);
   struct process *p = current_process();
 
-  int fd = file_open(p, "P6TR.TMP", 0x40 /* O_CREAT */);
+  int fd = file_open(p, "P6TR.TMP", 0x42 /* O_RDWR | O_CREAT */);
   EXPECT_EQ((fd >= 0), 1);
 
   uint8_t out[100];
@@ -307,8 +307,8 @@ static void test_fs_ftruncate(void) {
   EXPECT_EQ(file_ftruncate(p, fd, -1), -EINVAL);
 
   EXPECT_EQ(file_close(p, fd), 0);
-  extern int fat16_unlink(const char *filename);
-  EXPECT_EQ(fat16_unlink("P6TR.TMP"), 0);
+  extern int vfs_unlink(const char *path);
+  EXPECT_EQ(vfs_unlink("/P6TR.TMP"), 0);
 
   set_current_process_pid(0, old_pid);
   process_kill(pid);
@@ -336,8 +336,12 @@ static void test_fs_ftruncate_extend_then_write(void) {
   set_current_process_pid(0, pid);
   struct process *p = current_process();
 
+  /* When FAT16 is mounted at /boot (ext2 root), target /boot/W3FTX.IMG so
+   * raw fat16_open("W3FTX.IMG") below reads back from the same volume. */
+  const char *w3path = fat16_part_offset() > 0 ? "/boot/W3FTX.IMG" : "W3FTX.IMG";
+
   /* mkfs -C: open a fresh image with O_CREAT. */
-  int fd = file_open(p, "W3FTX.IMG", 0x40 /* O_CREAT */);
+  int fd = file_open(p, w3path, 0x42 /* O_RDWR | O_CREAT */);
   EXPECT_EQ(fd >= 0, 1);
 
   /* ftruncate to the target image size (4 KiB in 512-B sectors, cluster
@@ -374,7 +378,7 @@ static void test_fs_ftruncate_extend_then_write(void) {
   /* Close, reopen by path, and read back: persistence across reopen is
      the disk-persistence check (a size kept only in the handle fails). */
   EXPECT_EQ(file_close(p, fd), 0);
-  fd = file_open(p, "W3FTX.IMG", 0);
+  fd = file_open(p, w3path, 0);
   EXPECT_EQ(fd >= 0, 1);
   EXPECT_EQ(file_stat_fd(p, fd, &st, &err), 0);
   EXPECT_EQ((int64_t)st.st_size, IMG_SIZE);

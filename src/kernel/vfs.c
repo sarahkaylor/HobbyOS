@@ -705,7 +705,7 @@ int vfs_mount(const char *source, const char *target) {
   int midx = -1;
   if (vfs_route(abs, &midx, &rel)) return -1;
 
-  (void)fat16_mkdir(abs);
+  (void)vfs_mkdir(abs);
   int rc = nfs_mount_add(source, abs);
   if (rc == 0) {
     struct vfs_mount *root = vfs_resolve_mount("/", &rel);
@@ -964,7 +964,11 @@ int vfs_unlink(const char *path) {
       if (vfs_redirect_step(cur_abs, redir) != 0) return -1;
       continue;
     }
-    if (rc == 0) vfs_dcache_invalidate_path(mnt, rel);
+    if (rc == 0) {
+      vfs_dcache_invalidate_path(mnt, rel);
+      if (mnt->ops && mnt->ops->link)
+        vfs_dcache_invalidate_mount(mnt);
+    }
     return rc == 0 ? 0 : -1;
   }
   return -1;
@@ -1035,7 +1039,10 @@ int vfs_link(const char *oldp, const char *newp) {
 
   int rc = mnt_old->ops->link(mnt_old, rel_old, rel_new);
   if (rc == VFS_REDIRECT) return -EXDEV;
-  if (rc == 0) vfs_dcache_invalidate_path(mnt_old, rel_new);
+  if (rc == 0) {
+    vfs_dcache_invalidate_path(mnt_old, rel_old);
+    vfs_dcache_invalidate_path(mnt_old, rel_new);
+  }
   return rc;
 }
 
@@ -1286,7 +1293,11 @@ int vfs_setattr_path(const char *path, int follow, const struct vfs_setattr *sa)
       if (sr != 0) return sr;
       continue;
     }
-    if (rc == 0) vfs_dcache_invalidate_path(mnt, rel);
+    if (rc == 0) {
+      vfs_dcache_invalidate_path(mnt, rel);
+      if (mnt->ops && mnt->ops->link)
+        vfs_dcache_invalidate_mount(mnt);
+    }
     return rc;
   }
   return -ELOOP;

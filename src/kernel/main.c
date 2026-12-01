@@ -18,9 +18,19 @@
 #include "arch/cpu.h"
 #include "lock.h"
 #include "blk_cache.h"
+#include "part.h"
+#include "ext2_vfs.h"
+#include "vfs.h"
 #ifdef __x86_64__
 #include "nv_priv.h"
 #endif
+
+extern const struct vfs_fs_ops *fat16_get_vfs_ops(void);
+
+static int boot_part_read(void *ctx, uint64_t sector, void *buf, uint32_t count) {
+  (void)ctx;
+  return virtio_blk_read_sector(sector, buf, count);
+}
 
 void virtio_blk_handle_irq(void);
 extern int virtio_blk_irq;
@@ -172,9 +182,16 @@ static void test_wave_loader(void *arg) {
   {
     static char mf[2048];
     struct file mfile;
-    if (fat16_open("WAVE.CFG", &mfile) == 0) {
-      int n = fat16_read(&mfile, mf, sizeof mf - 1);
-      fat16_close(&mfile);
+    volatile uint8_t *zf = (volatile uint8_t *)&mfile;
+    for (unsigned i = 0; i < sizeof mfile; i++) zf[i] = 0;
+    if (vfs_open("/WAVE.CFG", 0, 0, &mfile) == 0) {
+      struct vfs_mount *wm = mfile.vfs_mnt ? mfile.vfs_mnt
+                                           : vfs_resolve_mount("/WAVE.CFG", 0);
+      int n = (wm && wm->ops && wm->ops->read)
+                  ? wm->ops->read(wm, &mfile, mf, sizeof mf - 1)
+                  : 0;
+      if (wm && wm->ops && wm->ops->close)
+        wm->ops->close(wm, &mfile);
       if (n > 0) {
         mf[n] = '\0';
         int dispatched = 0;
@@ -263,6 +280,7 @@ static void test_wave_loader(void *arg) {
      tree with long names, collision family, in-OS create/rename/mkdir/
      unlink of long names.  Spawns nothing. */
   load_and_run_program_in_scheduler("LFN_T.BIN", -1, -1, -1, -1);
+  load_and_run_program_in_scheduler("EXT2ROOT.BIN", -1, -1, -1, -1);
   load_and_run_program_in_scheduler("HEAPTEST.BIN", -1, -1, -1, -1);
   load_and_run_program_in_scheduler("SPAWN.BIN", -1, -1, -1, -1);
   load_and_run_program_in_scheduler("FORKTEST.BIN", -1, -1, -1, -1);
@@ -564,15 +582,71 @@ void main(void) {
   }
 #endif
 
-  if (fat16_init() != 0) {
-    uart_puts("FAT-16 initialization failed!\n");
-    return;
+  struct part_table pt;
+  int probed_ext2_root = 0;
+#ifdef KERNEL_MODE_UNIT_TEST
+  /* Defer mounting ext2 root until unit_test.c after frame_test_suite()
+     and fat16_test_suite(), so frame tests see a pristine free-block pool. */
+  if (part_probe(boot_part_read, 0, virtio_blk_sectors(), &pt) == 0 &&
+      pt.root_ext2_idx >= 0) {
+    extern void unit_test_set_deferred_ext2_root(uint64_t lba, uint64_t nsecs);
+    const struct part_entry *rp = &pt.entries[pt.root_ext2_idx];
+    unit_test_set_deferred_ext2_root(rp->lba_start, rp->lba_count);
+    if (pt.esp_idx >= 0) {
+      const struct part_entry *ep = &pt.entries[pt.esp_idx];
+      if (fat16_init_at(ep->lba_start, ep->lba_count) != 0) {
+        uart_puts("FAT-16 ESP initialization failed!\n");
+        return;
+      }
+      uart_puts("FAT-16 ESP filesystem initialized (unit-test deferred ext2 /).\n");
+    } else if (fat16_init() != 0) {
+      uart_puts("FAT-16 initialization failed!\n");
+      return;
+    }
+  } else {
+    if (fat16_init() != 0) {
+      uart_puts("FAT-16 initialization failed!\n");
+      return;
+    }
+    uart_puts("FAT-16 filesystem successfully initialized.\n");
   }
-  uart_puts("FAT-16 filesystem successfully initialized.\n");
+#else
+  if (part_probe(boot_part_read, 0, virtio_blk_sectors(), &pt) == 0 &&
+      pt.root_ext2_idx >= 0) {
+    const struct part_entry *rp = &pt.entries[pt.root_ext2_idx];
+    if (ext2v_init_root(rp->lba_start, rp->lba_count)) {
+      probed_ext2_root = 1;
+      uart_puts("ext2 root filesystem mounted at '/'.\n");
+      if (pt.esp_idx >= 0) {
+        const struct part_entry *ep = &pt.entries[pt.esp_idx];
+        if (fat16_init_at(ep->lba_start, ep->lba_count) == 0) {
+          uart_puts("FAT-16 ESP filesystem initialized.\n");
+        } else {
+          uart_puts("FAT-16 ESP initialization failed (non-fatal).\n");
+        }
+      }
+    } else {
+      uart_puts("ext2 root initialization failed!\n");
+      return;
+    }
+  } else {
+    if (fat16_init() != 0) {
+      uart_puts("FAT-16 initialization failed!\n");
+      return;
+    }
+    uart_puts("FAT-16 filesystem successfully initialized.\n");
+  }
+#endif
 
-  /* VFS routing table: NFS mounts live on top of the FAT volume. */
-  extern void vfs_init(void);
+  /* VFS routing table: mounts "/" as FAT16 if not already ext2, plus /tmp and /EXT. */
   vfs_init();
+
+  if (probed_ext2_root && fat16_is_mounted()) {
+    (void)vfs_mkdir("/boot");
+    (void)vfs_mount_register(VFS_FS_FAT16, "/boot", "fat16_esp", VFS_MNT_CI,
+                             fat16_get_vfs_ops(), 0);
+    uart_puts("FAT-16 ESP mounted at '/boot'.\n");
+  }
 
   net_init();
   if (virtio_net_init() == 0) {

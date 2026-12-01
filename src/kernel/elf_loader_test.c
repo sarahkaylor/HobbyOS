@@ -36,6 +36,7 @@
 #include "frame.h"
 #include "fat16.h"
 #include "fs.h"
+#include "vfs.h"
 #include "startup.h"
 #include "program_loader.h"
 #include "process.h"
@@ -649,9 +650,22 @@ static int fx_write_file(const char *name, const uint8_t *buf, uint32_t len,
   return 0;
 }
 
+/* VFS write helper with mode 0755 so ext2 "/" images are executable. */
+static int fx_write_vfs(const char *path, const uint8_t *buf, uint32_t len) {
+  struct file f;
+  volatile uint8_t *zf = (volatile uint8_t *)&f;
+  for (unsigned i = 0; i < sizeof f; i++) zf[i] = 0;
+  /* VFS_O_CREAT=0x40, O_WRONLY=1, O_TRUNC=0x200 */
+  if (vfs_open(path, 0x40 | 1 | 0x200, 0755, &f) != 0) return -1;
+  struct vfs_mount *m = f.vfs_mnt ? f.vfs_mnt : vfs_resolve_mount(path, 0);
+  int w = (m && m->ops && m->ops->write) ? m->ops->write(m, &f, buf, (int)len) : -1;
+  if (m && m->ops && m->ops->close) (void)m->ops->close(m, &f);
+  return (w == (int)len) ? 0 : -1;
+}
+
 /* End to end through the real file path: probe the track, refuse the compat
  * face, report a missing interpreter by name, then load executable +
- * interpreter from the FAT16 root and check the same invariants as above. */
+ * interpreter from the root volume and check the same invariants as above. */
 static void test_fs_end_to_end(void) {
   tests_run++;
   uart_puts("  Running test_elf_fs_end_to_end...\n");
@@ -663,8 +677,17 @@ static void test_fs_end_to_end(void) {
   uint32_t plen = fx_build(plain, 3, 0, 0, -1, FX_RELOC_TYPE, FX_ADDEND);
   uint32_t ilen = fx_build(interp, 3, 0, 0, -1, FX_RELOC_TYPE, FX_IADDEND);
 
-  /* No stale interpreter from an earlier run: case 1 must be a real miss. */
-  fat16_unlink("/LDHOBBY.SO");
+  /* Preserve any pre-existing /LDHOBBY.SO on ext2 "/" across the test. */
+  struct vfs_mount *rmnt = vfs_resolve_mount("/", 0);
+  int is_ext2_root = (rmnt && rmnt->type != VFS_FS_FAT16);
+  int had_ldhobby = 0;
+  if (is_ext2_root) {
+    (void)vfs_unlink("/LDHOBBY.BAK");
+    if (vfs_rename("/LDHOBBY.SO", "/LDHOBBY.BAK") == 0) had_ldhobby = 1;
+  } else {
+    /* No stale interpreter from an earlier run: case 1 must be a real miss. */
+    fat16_unlink("/LDHOBBY.SO");
+  }
 
   uint16_t dcl = 0, pcl = 0, icl = 0;
   uint32_t dsz = 0, psz = 0, isz = 0;
@@ -689,8 +712,11 @@ static void test_fs_end_to_end(void) {
   EXPECT_EQ(info.parse_rc, ELF_ERR_INTERP);
   EXPECT_EQ(as->nr, 0);
 
-  /* 3. put the interpreter on the FAT16 root and load for real. */
-  EXPECT_EQ(fx_write_file("/LDHOBBY.SO", interp, ilen, &icl, &isz), 0);
+  /* 3. put the interpreter on the root and load for real. */
+  if (is_ext2_root)
+    EXPECT_EQ(fx_write_vfs("/LDHOBBY.SO", interp, ilen), 0);
+  else
+    EXPECT_EQ(fx_write_file("/LDHOBBY.SO", interp, ilen, &icl, &isz), 0);
   EXPECT_EQ(elf_loader_load(as, dcl, dsz, ELF_LOAD_NATIVE, &info), 0);
   EXPECT_EQ(info.interpreted, 1);
   EXPECT_EQ(info.base == FX_IMG_BASE, 1);
@@ -713,10 +739,17 @@ static void test_fs_end_to_end(void) {
   EXPECT_EQ(va_read_hb_start(as, USER_VA_BASE + USER_START_OFF, &hs), 0);
   EXPECT_EQ(hs.magic, 0);
   vm_as_teardown(as);
+
+  if (is_ext2_root) {
+    (void)fat16_unlink("/ELFDYN.BIN");
+    (void)fat16_unlink("/ELDFLAT.BIN");
+    (void)vfs_unlink("/LDHOBBY.SO");
+    if (had_ldhobby) (void)vfs_rename("/LDHOBBY.BAK", "/LDHOBBY.SO");
+  }
 }
 
 /* The DISPATCH: program_loader's track selection and process_set_entry, on a
- * real boot with the real FAT16 root.  The buffer tests above prove the mapper;
+ * real boot with the real root.  The buffer tests above prove the mapper;
  * this proves what the kernel actually does with a file on disk: which track it
  * picks, what entry/stack the child PCB ends up with, and that a foreign
  * interpreter is still refused (the compat track's behaviour).
@@ -737,13 +770,19 @@ static void test_dispatch_track(void) {
                            FX_RELOC_TYPE, 0);
   uint32_t ilen = fx_build(interp, 3, 0, 0, -1, FX_RELOC_TYPE, FX_IADDEND);
 
-  uint16_t c = 0;
-  uint32_t s = 0;
-  EXPECT_EQ(fx_write_file("/ELFDYN.BIN", dyn, dlen, &c, &s), 0);
-  EXPECT_EQ(fx_write_file("/ELDSTAT.BIN", stat, slen, &c, &s), 0);
-  EXPECT_EQ(fx_write_file("/ELDFOR.BIN", foreign, flen, &c, &s), 0);
+  struct vfs_mount *rmnt = vfs_resolve_mount("/", 0);
+  int is_ext2_root = (rmnt && rmnt->type != VFS_FS_FAT16);
+  int had_ldhobby = 0;
+  if (is_ext2_root) {
+    (void)vfs_unlink("/LDHOBBY.BAK");
+    if (vfs_rename("/LDHOBBY.SO", "/LDHOBBY.BAK") == 0) had_ldhobby = 1;
+  }
+
+  EXPECT_EQ(fx_write_vfs("/ELFDYN.BIN", dyn, dlen), 0);
+  EXPECT_EQ(fx_write_vfs("/ELDSTAT.BIN", stat, slen), 0);
+  EXPECT_EQ(fx_write_vfs("/ELDFOR.BIN", foreign, flen), 0);
   /* the interpreter must exist or the native load is a (correct) -ENOENT */
-  EXPECT_EQ(fx_write_file("/LDHOBBY.SO", interp, ilen, &c, &s), 0);
+  EXPECT_EQ(fx_write_vfs("/LDHOBBY.SO", interp, ilen), 0);
 
   /* 1. PT_INTERP naming /LDHOBBY.SO: the native track.  Entry is
    * interp_base + the interpreter's e_entry, sp is the native convention, and
@@ -791,6 +830,13 @@ static void test_dispatch_track(void) {
     process_kill(cpid);
   }
 #endif
+  if (is_ext2_root) {
+    (void)vfs_unlink("/ELFDYN.BIN");
+    (void)vfs_unlink("/ELDSTAT.BIN");
+    (void)vfs_unlink("/ELDFOR.BIN");
+    (void)vfs_unlink("/LDHOBBY.SO");
+    if (had_ldhobby) (void)vfs_rename("/LDHOBBY.BAK", "/LDHOBBY.SO");
+  }
 }
 
 void elf_loader_test_suite(void) {

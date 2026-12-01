@@ -309,13 +309,13 @@ static int lx_read_file(char *abs, struct lx_image *im) {
       if (r != 0) return r;
       goto got;
     }
+    /* Non-FAT16 VFS mounts (ext2 /, NFS, etc.) route through vfs_read_image. */
     {
-      int midx = -1;
-      const char *rel = 0;
-      if (vfs_route(abs, &midx, &rel)) {
-        int r = fs_read_image(abs, &b, &sz, &pg);
-        if (r == 1) goto got;
-        return -ENOENT; /* the NFS reader reports no errno */
+      struct vfs_mount *mnt = vfs_resolve_mount(abs, 0);
+      if (mnt && mnt->type != VFS_FS_FAT16) {
+        int r = vfs_read_image(abs, &b, &sz, &pg, (uint32_t)USER_IMG_SIZE);
+        if (r != 0) return r;
+        goto got;
       }
     }
     /* FAT16.  fat16_resolve_path never creates (fat16_open does on a miss). */

@@ -91,6 +91,21 @@ struct ext2_mount_ctx {
 };
 
 static struct vfs_mount *g_ext2_ext_mnt;
+static struct vfs_mount *g_ext2_root_mnt;
+static struct {
+  uint64_t lba;
+  uint64_t nsecs;
+} g_root_part;
+
+static int root_part_read(void *ctx, uint64_t sector, void *buf, uint32_t n) {
+  (void)ctx;
+  return virtio_blk_read_part(g_root_part.lba, g_root_part.nsecs, sector, buf, n);
+}
+
+static int root_part_write(void *ctx, uint64_t sector, const void *buf, uint32_t n) {
+  (void)ctx;
+  return virtio_blk_write_part(g_root_part.lba, g_root_part.nsecs, sector, buf, n);
+}
 
 /* ---- host services for the core --------------------------------------- */
 
@@ -339,6 +354,13 @@ static void flusher_task(void *arg) {
         e2w_row(ctx, "flusher exit (nothing else alive, cache clean)");
         __atomic_fetch_sub(&ctx->fl_inside, 1, __ATOMIC_SEQ_CST);
         __atomic_store_n(&ctx->fl_exited, 1, __ATOMIC_RELEASE);
+        interrupts_disable();
+        {
+          struct process *cur = current_process();
+          if (cur)
+            __atomic_store_n(&cur->state, PROC_STATE_EXITED, __ATOMIC_SEQ_CST);
+        }
+        schedule(0, 0);
         kernel_exit();
         return;
       }
@@ -374,10 +396,12 @@ static void ctx_unlock_flush(struct ext2_mount_ctx *ctx, int mutated) {
       (void)commit_locked(ctx, &ctx->ncommit_press);
     if (ext2_dirty(&ctx->fs)) {
       if (!ctx->dirty_since) ctx->dirty_since = timer_get_ms();
+#ifndef KERNEL_MODE_UNIT_TEST
       if (!ctx->flusher && !ctx->stop_flusher) {
         ctx->flusher = 1;
         spawn = 1;
       }
+#endif
     }
   }
   ylock_release(&ctx->lock);
@@ -1415,6 +1439,29 @@ struct vfs_mount *ext2v_ext_mount(void) {
   return g_ext2_ext_mnt;
 }
 
+struct vfs_mount *ext2v_root_mount(void) {
+  return g_ext2_root_mnt;
+}
+
+struct vfs_mount *ext2v_init_root(uint64_t part_lba, uint64_t part_nsecs) {
+  if (g_ext2_root_mnt) return g_ext2_root_mnt;
+  g_root_part.lba = part_lba;
+  g_root_part.nsecs = part_nsecs;
+  struct ext2_dev dev;
+  dev.ctx = 0;
+  dev.read = root_part_read;
+  dev.write = root_part_write;
+  dev.rwv = 0;
+  dev.nsectors = part_nsecs;
+#ifdef KERNEL_MODE_UNIT_TEST
+  int flusher = 0;
+#else
+  int flusher = 1;
+#endif
+  g_ext2_root_mnt = ext2v_mount_dev("/", "disk0p2", &dev, 0, 4096, flusher);
+  return g_ext2_root_mnt;
+}
+
 /* ---- /EXT compatibility shims ------------------------------------------ */
 
 static struct ext2_mount_ctx *ext_ctx(void) {
@@ -1452,10 +1499,13 @@ void ext2v_init(void) {
   dev.write = dd_write;
   dev.rwv = dd_rwv;
   dev.nsectors = blk_data_sectors();
-  g_ext2_ext_mnt = ext2v_mount_dev(EXT2V_MNT, "blk_data", &dev, 0, 4096, 1);
-  if (g_ext2_ext_mnt) {
-    (void)fat16_mkdir(EXT2V_MNT);
-  }
+  (void)vfs_mkdir(EXT2V_MNT);
+#ifdef KERNEL_MODE_UNIT_TEST
+  int flusher = 0;
+#else
+  int flusher = 1;
+#endif
+  g_ext2_ext_mnt = ext2v_mount_dev(EXT2V_MNT, "blk_data", &dev, 0, 4096, flusher);
 }
 
 int ext2v_mounted(void) {

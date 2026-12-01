@@ -37,8 +37,13 @@ GAMES=$(pinned games)
 [ -n "$APPS" ] || { echo "[icewm-menu] ERROR: no pinned_apps in $DESK"; exit 1; }
 
 # Root and /GAMES listings (upper-case 8.3 names, as the kernel reports them).
-ROOT=$("$MDIR" -b -i "$DISK" ::/ 2>/dev/null | sed -n 's|^::/||p' | tr 'a-z' 'A-Z' | sort -u)
-GDIR=$("$MDIR" -b -i "$DISK" ::/GAMES 2>/dev/null | sed -n 's|^::/GAMES/||p' | tr 'a-z' 'A-Z' | sort -u || true)
+if [ -d "$DISK" ]; then
+  ROOT=$(ls -1A "$DISK" 2>/dev/null | tr 'a-z' 'A-Z' | sort -u)
+  GDIR=$(ls -1A "$DISK/GAMES" 2>/dev/null | tr 'a-z' 'A-Z' | sort -u || true)
+else
+  ROOT=$("$MDIR" -b -i "$DISK" ::/ 2>/dev/null | sed -n 's|^::/||p' | tr 'a-z' 'A-Z' | sort -u)
+  GDIR=$("$MDIR" -b -i "$DISK" ::/GAMES 2>/dev/null | sed -n 's|^::/GAMES/||p' | tr 'a-z' 'A-Z' | sort -u || true)
+fi
 on_disk() { printf '%s\n' "$ROOT" | grep -qx "$1"; }
 # IceWM takes the first '_' of a label as the hotkey marker and drops it
 # (APPS_T showed as "APPST"); a leading '_' absorbs that so names keep theirs.

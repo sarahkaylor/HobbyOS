@@ -145,8 +145,7 @@ done
 for p in $ABSENT; do
   ondisk=1
   if [ -n "$IMAGE" ]; then
-    # mdir may not list raw files; treat an explicit absent-check as authoritative
-    ondisk=$(mdir -/ -i "$IMAGE" :: 2>/dev/null | grep -c "${p%%.*}") 
+    ondisk=$(python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/disk_inject.py" ls "$IMAGE" / 2>/dev/null | grep -c "${p%%.*}" || true)
     ondisk=$((ondisk>0?1:0))
   fi
   if [ "$ondisk" = "0" ]; then
