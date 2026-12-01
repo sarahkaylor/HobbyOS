@@ -1623,9 +1623,9 @@ static void test_sched_outgoing_claim_held_until_enqueued(void) {
   EXPECT_EQ(sched_pick_next(qcpu, -1), pid);
   set_current_process_pid(qcpu, -1);
 
-  /* Case C (Bug B): sched_enqueue_ready() must spread to an idle allowed CPU
-   * instead of piling onto a busy last_cpu, and prefer last_cpu when idle. */
-  if ((sched_online_mask() & ~1ULL) != 0) {
+  /* Case C: warm wakeup keeps cache-hot last_cpu when lc_nr <= 1, while fresh
+   * tasks (last_cpu == -1) spread to idle CPUs and rotate when all CPUs are busy. */
+  {
     int busy_pid = process_create();
     EXPECT_EQ((busy_pid > 0), 1);
     set_current_process_pid(0, busy_pid);
@@ -1633,22 +1633,67 @@ static void test_sched_outgoing_claim_held_until_enqueued(void) {
     p->state = PROC_STATE_READY;
     p->rq_cpu = -1;
     sched_enqueue_ready(p);
-    EXPECT_EQ((p->rq_cpu > 0), 1);
-    EXPECT_EQ((p->rq_cpu < MAX_CPUS), 1);
-    qcpu = (uint32_t)p->rq_cpu;
-    EXPECT_EQ(sched_pick_next(qcpu, -1), pid);
-    set_current_process_pid(qcpu, -1);
+    EXPECT_EQ((int)p->rq_cpu, 0);
+    EXPECT_EQ(sched_pick_next(0, -1), pid);
+    set_current_process_pid(0, -1);
+
+    uint64_t om = sched_online_mask();
+    if ((om & ~1ULL) != 0) {
+      /* Fresh task spreads away from busy CPU 0 onto an idle online CPU. */
+      set_current_process_pid(0, busy_pid);
+      p->last_cpu = -1;
+      p->state = PROC_STATE_READY;
+      p->rq_cpu = -1;
+      sched_enqueue_ready(p);
+      EXPECT_EQ((p->rq_cpu > 0), 1);
+      EXPECT_EQ((p->rq_cpu < MAX_CPUS), 1);
+      qcpu = (uint32_t)p->rq_cpu;
+      EXPECT_EQ(sched_pick_next(qcpu, -1), pid);
+      set_current_process_pid(qcpu, -1);
+
+      /* All online CPUs busy with nr_running == 0: adjacent fresh PIDs rotate. */
+      int pid1 = process_create();
+      int pid2 = process_create();
+      EXPECT_EQ((pid1 > 0 && pid2 > 0), 1);
+      struct process *p1 = process_get_pcb(pid1);
+      struct process *p2 = process_get_pcb(pid2);
+      p1->is_kernel_process = 1;
+      p1->cpu_affinity = ~0ULL;
+      p2->is_kernel_process = 1;
+      p2->cpu_affinity = ~0ULL;
+
+      for (uint32_t c = 0; c < MAX_CPUS; c++) {
+        if (om & (1ULL << c))
+          set_current_process_pid(c, busy_pid);
+      }
+      p1->last_cpu = -1;
+      p1->state = PROC_STATE_READY;
+      p1->rq_cpu = -1;
+      sched_enqueue_ready(p1);
+      int c1 = p1->rq_cpu;
+      EXPECT_EQ((c1 >= 0 && c1 < MAX_CPUS), 1);
+      EXPECT_EQ(sched_pick_next((uint32_t)c1, -1), pid1);
+      set_current_process_pid((uint32_t)c1, busy_pid);
+
+      p2->last_cpu = -1;
+      p2->state = PROC_STATE_READY;
+      p2->rq_cpu = -1;
+      sched_enqueue_ready(p2);
+      int c2 = p2->rq_cpu;
+      EXPECT_EQ((c2 >= 0 && c2 < MAX_CPUS), 1);
+      EXPECT_EQ((c2 != c1), 1);
+      EXPECT_EQ(sched_pick_next((uint32_t)c2, -1), pid2);
+
+      for (uint32_t c = 0; c < MAX_CPUS; c++) {
+        if (om & (1ULL << c))
+          set_current_process_pid(c, -1);
+      }
+      process_free(pid1);
+      process_free(pid2);
+    }
     set_current_process_pid(0, -1);
     process_free(busy_pid);
   }
-  /* When last_cpu is idle with an empty runqueue, keep cache affinity. */
-  p->last_cpu = 0;
-  p->state = PROC_STATE_READY;
-  p->rq_cpu = -1;
-  sched_enqueue_ready(p);
-  EXPECT_EQ((int)p->rq_cpu, 0);
-  EXPECT_EQ(sched_pick_next(0, -1), pid);
-  set_current_process_pid(0, -1);
   process_free(pid);
 
 #ifdef __x86_64__

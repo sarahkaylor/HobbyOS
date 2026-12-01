@@ -2821,16 +2821,19 @@ void sched_enqueue_ready(struct process *p) {
   int lc = p->last_cpu;
   int lc_valid = (lc >= 0 && lc < MAX_CPUS && (allowed & (1ULL << (uint32_t)lc)));
 
-  /* 1. Cache-hot last_cpu only when it is currently idle with an empty runqueue. */
-  if (lc_valid &&
-      __atomic_load_n(&cpu_current_pids[lc], __ATOMIC_RELAXED) < 0 &&
-      __atomic_load_n(&rq[lc].nr_running, __ATOMIC_RELAXED) == 0) {
-    target = lc;
+  /* 1. Warm wakeup locality: keep cache-hot tasks on last_cpu when it is
+   *    idle or lightly loaded (<= 1 queued), avoiding cross-CPU IPI bounce. */
+  if (lc_valid) {
+    int lc_idle = (__atomic_load_n(&cpu_current_pids[lc], __ATOMIC_RELAXED) < 0);
+    uint32_t lc_nr = __atomic_load_n(&rq[lc].nr_running, __ATOMIC_RELAXED);
+    if (lc_idle || lc_nr <= 1)
+      target = lc;
   }
 
-  /* 2. Otherwise spread to any idle allowed CPU with an empty runqueue. */
+  /* 2. Spread fresh tasks (last_cpu < 0) or queued overflow to an idle
+   *    allowed CPU with an empty runqueue. */
+  uint32_t self = get_cpuid();
   if (target < 0) {
-    uint32_t self = get_cpuid();
     for (uint32_t k = 0; k < MAX_CPUS; k++) {
       uint32_t c = (self + 1 + k) % MAX_CPUS;
       if (!(allowed & (1ULL << c))) continue;
@@ -2842,16 +2845,13 @@ void sched_enqueue_ready(struct process *p) {
     }
   }
 
-  /* 3. All allowed CPUs busy: stick to last_cpu if lightly loaded (<= 1),
-   *    else pick the least-loaded allowed CPU. */
-  if (target < 0 && lc_valid &&
-      __atomic_load_n(&rq[lc].nr_running, __ATOMIC_RELAXED) <= 1) {
-    target = lc;
-  }
-
+  /* 3. All allowed CPUs busy: rotate start by (self + 1 + pid) so newly
+   *    forked tasks spread across distinct CPUs even when nr_running == 0. */
   if (target < 0) {
     uint32_t best_nr = ~0u;
-    for (uint32_t c = 0; c < MAX_CPUS; c++) {
+    uint32_t start = self + 1u + (uint32_t)p->pid;
+    for (uint32_t k = 0; k < MAX_CPUS; k++) {
+      uint32_t c = (start + k) % MAX_CPUS;
       if (!(allowed & (1ULL << c))) continue;
       uint32_t nr = __atomic_load_n(&rq[c].nr_running, __ATOMIC_RELAXED);
       if (nr < best_nr) {
