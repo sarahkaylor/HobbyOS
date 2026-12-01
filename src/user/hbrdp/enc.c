@@ -493,8 +493,8 @@ int hbrdp_enc_reconfigure(struct hbrdp_encoder *enc, uint32_t width, uint32_t he
   if (fps == 0) fps = enc->cfg.fps;
   if (bitrate_mbps == 0) bitrate_mbps = enc->cfg.bitrate_mbps;
 
-  if (width == enc->cfg.width && height == enc->cfg.height &&
-      fps == enc->cfg.fps && bitrate_mbps == enc->cfg.bitrate_mbps) {
+  int dims_changed = (width != enc->cfg.width || height != enc->cfg.height);
+  if (!dims_changed && fps == enc->cfg.fps && bitrate_mbps == enc->cfg.bitrate_mbps) {
     return 0;
   }
 
@@ -503,8 +503,10 @@ int hbrdp_enc_reconfigure(struct hbrdp_encoder *enc, uint32_t width, uint32_t he
   enc->cfg.fps = fps;
   enc->cfg.bitrate_mbps = bitrate_mbps;
 
-  if (alloc_yuv_buffers(enc, width, height) != 0)
-    return -1;
+  if (dims_changed) {
+    if (alloc_yuv_buffers(enc, width, height) != 0)
+      return -1;
+  }
   return open_x264(enc);
 }
 

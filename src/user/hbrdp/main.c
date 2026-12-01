@@ -1,5 +1,6 @@
 /* src/user/hbrdp/main.c — HobbyOS Remote Desktop streaming & auth daemon (hbrdpd). */
 #define _GNU_SOURCE
+#include "audio.h"
 #include "auth.h"
 #include "capture.h"
 #include "enc.h"
@@ -56,6 +57,10 @@ static void usage(const char *argv0) {
           "  --gpu-ce-copy          Prefer RTX Copy Engine DMA into ring slots\n"
           "  --no-zero-copy         Disable direct zero-copy GPU BO export\n"
           "  --log-input            Log received input events (mock mode)\n"
+          "  --no-audio             Disable audio streaming\n"
+          "  --audio-bitrate <kbps> Opus audio bitrate kbps (default 128)\n"
+          "  --mock-audio           Synthesize test sine wave audio (default 440 Hz)\n"
+          "  --mock-audio-hz <hz>   Synthesize test sine wave audio at <hz> Hz\n"
           "  --bench-frames <n>     Run N-frame encode benchmark and exit\n"
           "  --pidfile <path>       Write daemon PID to file\n",
           argv0, HBRDP_DEFAULT_HTTP_PORT, HBRDP_DEFAULT_HTTPS_PORT,
@@ -153,6 +158,10 @@ int main(int argc, char **argv) {
   uint32_t mock_w = 1280;
   uint32_t mock_h = 720;
   int log_input = 0;
+  int no_audio = 0;
+  uint32_t audio_bitrate = HBRDP_AUDIO_DEFAULT_KBPS;
+  int mock_audio = 0;
+  uint32_t mock_audio_hz = 440;
   uint32_t bench_frames = 0;
   const char *pidfile = NULL;
   const char *tls_dir_arg = NULL;
@@ -172,39 +181,44 @@ int main(int argc, char **argv) {
     OPT_TLS_SAN,
     OPT_DISPLAY,
     OPT_NO_X11,
-  };
-
-  enum {
-    OPT_MOCK_DESKTOP = 1000,
-    OPT_GPU_CE_COPY  = 1001,
-    OPT_NO_ZERO_COPY = 1002,
+    OPT_MOCK_DESKTOP,
+    OPT_GPU_CE_COPY,
+    OPT_NO_ZERO_COPY,
+    OPT_NO_AUDIO,
+    OPT_AUDIO_BITRATE,
+    OPT_MOCK_AUDIO,
+    OPT_MOCK_AUDIO_HZ,
   };
 
   static const struct option long_opts[] = {
-    {"http-port",    required_argument, NULL, 'p'},
-    {"https-port",   required_argument, NULL, 's'},
-    {"auth-db",      required_argument, NULL, 'a'},
-    {"www-dir",      required_argument, NULL, 'w'},
-    {"tls-dir",      required_argument, NULL, OPT_TLS_DIR},
-    {"tls-cert",     required_argument, NULL, OPT_TLS_CERT},
-    {"tls-key",      required_argument, NULL, OPT_TLS_KEY},
-    {"tls-ca",       required_argument, NULL, OPT_TLS_CA},
-    {"tls-san",      required_argument, NULL, OPT_TLS_SAN},
-    {"display",      required_argument, NULL, OPT_DISPLAY},
-    {"no-x11",       no_argument,       NULL, OPT_NO_X11},
-    {"fps",          required_argument, NULL, 'f'},
-    {"bitrate",      required_argument, NULL, 'b'},
-    {"jpeg-quality", required_argument, NULL, 'q'},
-    {"mock-capture", no_argument,       NULL, 'm'},
-    {"mock-desktop", no_argument,       NULL, OPT_MOCK_DESKTOP},
-    {"mock-width",   required_argument, NULL, 'W'},
-    {"mock-height",  required_argument, NULL, 'H'},
-    {"gpu-ce-copy",  no_argument,       NULL, OPT_GPU_CE_COPY},
-    {"no-zero-copy", no_argument,       NULL, OPT_NO_ZERO_COPY},
-    {"log-input",    no_argument,       NULL, 'l'},
-    {"bench-frames", required_argument, NULL, 'B'},
-    {"pidfile",      required_argument, NULL, 'P'},
-    {"help",         no_argument,       NULL, 'h'},
+    {"http-port",     required_argument, NULL, 'p'},
+    {"https-port",    required_argument, NULL, 's'},
+    {"auth-db",       required_argument, NULL, 'a'},
+    {"www-dir",       required_argument, NULL, 'w'},
+    {"tls-dir",       required_argument, NULL, OPT_TLS_DIR},
+    {"tls-cert",      required_argument, NULL, OPT_TLS_CERT},
+    {"tls-key",       required_argument, NULL, OPT_TLS_KEY},
+    {"tls-ca",        required_argument, NULL, OPT_TLS_CA},
+    {"tls-san",       required_argument, NULL, OPT_TLS_SAN},
+    {"display",       required_argument, NULL, OPT_DISPLAY},
+    {"no-x11",        no_argument,       NULL, OPT_NO_X11},
+    {"fps",           required_argument, NULL, 'f'},
+    {"bitrate",       required_argument, NULL, 'b'},
+    {"jpeg-quality",  required_argument, NULL, 'q'},
+    {"mock-capture",  no_argument,       NULL, 'm'},
+    {"mock-desktop",  no_argument,       NULL, OPT_MOCK_DESKTOP},
+    {"mock-width",    required_argument, NULL, 'W'},
+    {"mock-height",   required_argument, NULL, 'H'},
+    {"gpu-ce-copy",   no_argument,       NULL, OPT_GPU_CE_COPY},
+    {"no-zero-copy",  no_argument,       NULL, OPT_NO_ZERO_COPY},
+    {"log-input",     no_argument,       NULL, 'l'},
+    {"no-audio",      no_argument,       NULL, OPT_NO_AUDIO},
+    {"audio-bitrate", required_argument, NULL, OPT_AUDIO_BITRATE},
+    {"mock-audio",    no_argument,       NULL, OPT_MOCK_AUDIO},
+    {"mock-audio-hz", required_argument, NULL, OPT_MOCK_AUDIO_HZ},
+    {"bench-frames",  required_argument, NULL, 'B'},
+    {"pidfile",       required_argument, NULL, 'P'},
+    {"help",          no_argument,       NULL, 'h'},
     {NULL, 0, NULL, 0}
   };
 
@@ -236,6 +250,14 @@ int main(int argc, char **argv) {
     case OPT_GPU_CE_COPY: prefer_ce = 1; break;
     case OPT_NO_ZERO_COPY: disable_zc = 1; break;
     case 'l': log_input = 1; break;
+    case OPT_NO_AUDIO: no_audio = 1; break;
+    case OPT_AUDIO_BITRATE: audio_bitrate = (uint32_t)atoi(optarg); break;
+    case OPT_MOCK_AUDIO: mock_audio = 1; break;
+    case OPT_MOCK_AUDIO_HZ:
+      mock_audio = 1;
+      mock_audio_hz = (uint32_t)atoi(optarg);
+      if (mock_audio_hz < 50u) mock_audio_hz = 440u;
+      break;
     case 'B': bench_frames = (uint32_t)atoi(optarg); break;
     case 'P': pidfile = optarg; break;
     default:
@@ -337,6 +359,8 @@ int main(int argc, char **argv) {
   };
   struct hbrdp_x11_bridge *x11 = hbrdp_x11_start(&x11_cfg);
 
+  int audio_on = !no_audio && (!mock_capture || mock_audio);
+
   struct hbrdp_srv_cfg srv_cfg;
   memset(&srv_cfg, 0, sizeof(srv_cfg));
   srv_cfg.http_port = http_port;
@@ -347,6 +371,8 @@ int main(int argc, char **argv) {
   srv_cfg.jpeg_quality = jpeg_quality;
   srv_cfg.cap = cap;
   srv_cfg.x11 = x11;
+  srv_cfg.audio_enabled = audio_on;
+  srv_cfg.opus_available = hbrdp_audio_has_opus();
   srv_cfg.tls_cfg.tls_dir = tls_dir;
   srv_cfg.tls_cfg.cert_path = tls_cert;
   srv_cfg.tls_cfg.key_path = tls_key;
@@ -367,6 +393,15 @@ int main(int argc, char **argv) {
   }
   atomic_store(&qol_ctx.srv, srv);
 
+  struct hbrdp_audio_cfg audio_cfg = {
+    .enabled = audio_on,
+    .mock_mode = mock_audio,
+    .mock_tone_hz = mock_audio_hz,
+    .bitrate_kbps = audio_bitrate,
+    .srv = srv,
+  };
+  struct hbrdp_audio_ctx *audio = hbrdp_audio_start(&audio_cfg);
+
   if (pidfile) {
     FILE *pf = fopen(pidfile, "w");
     if (pf) {
@@ -377,7 +412,7 @@ int main(int argc, char **argv) {
 
   uint32_t kcaps = hbrdp_cap_get_kcaps(cap);
   printf("[hbrdpd] listening http=:%u https=:%u (%ux%u @ %ufps, %uMbps, %s, "
-         "kcaps=0x%x[dirty=%u zc=%u ce=%u nvenc=%u], auth=%s, www=%s)\n",
+         "kcaps=0x%x[dirty=%u zc=%u ce=%u nvenc=%u], audio=%s, auth=%s, www=%s)\n",
          http_port, https_port, w, h, fps, bitrate,
          mock_capture ? (mock_desktop ? "mock-desktop" : "mock-capture") : "/dev/hbrdp",
          kcaps,
@@ -385,6 +420,7 @@ int main(int argc, char **argv) {
          (kcaps & HBRDP_KCAP_ZC_BO) ? 1u : 0u,
          (kcaps & HBRDP_KCAP_GPU_CE_DMA) ? 1u : 0u,
          (kcaps & HBRDP_KCAP_NVENC_HW) ? 1u : 0u,
+         !audio_on ? "off" : (hbrdp_audio_has_opus() ? "opus+pcm" : "pcm"),
          auth_db, www_dir);
   fflush(stdout);
 
@@ -490,6 +526,8 @@ int main(int argc, char **argv) {
       if (fr.is_zero_copy) total_zc_frames++;
       if (fr.is_gpu_ce) total_ce_frames++;
 
+      (void)hbrdp_enc_reconfigure(enc, last_w, last_h, neg_fps, neg_mbps);
+
       uint64_t e0 = mono_us();
       /* Only stage buffers actually required by connected clients (0 BGRA copy for H.264-only!). */
       hbrdp_enc_load_dirty(enc, fr.bgra, (int)fr.stride, fr.width, fr.height,
@@ -511,9 +549,9 @@ int main(int argc, char **argv) {
     } else if (!have_cached_frame || (!force_idr && !(want_mjpeg && mjpeg_need_full))) {
       /* Nothing new and no keyframe requested on idle screen. */
       continue;
+    } else {
+      (void)hbrdp_enc_reconfigure(enc, last_w, last_h, neg_fps, neg_mbps);
     }
-
-    (void)hbrdp_enc_reconfigure(enc, last_w, last_h, neg_fps, neg_mbps);
 
     uint64_t ts_us = got_new ? fr.timestamp_us : mono_us();
     uint32_t seq_id = ++out_seq;
@@ -591,6 +629,7 @@ update_stats:;
 
   atomic_store(&qol_ctx.srv, NULL);
   if (capturing) hbrdp_cap_stop(cap);
+  hbrdp_audio_stop(audio);
   hbrdp_srv_stop(srv);
   hbrdp_x11_stop(x11);
   hbrdp_enc_destroy(enc);

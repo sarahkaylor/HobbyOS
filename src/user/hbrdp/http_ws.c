@@ -31,6 +31,7 @@
 
 #define MAX_WS_CLIENTS 16
 #define CTRL_Q_SIZE    32
+#define AUDIO_Q_SIZE   16
 #define HTTP_HDR_MAX   16384
 #define HTTP_BODY_MAX  4096
 #define WS_RX_MAX      131072
@@ -58,6 +59,16 @@ struct ws_client {
   int                    ctrl_tail;
   struct hbrdp_enc_pkt  *pending_video;
   uint8_t                prev_buttons_mask;
+  /* Audio streaming state (Contract B) */
+  uint8_t                audio_enabled;
+  uint8_t                audio_codec;
+  uint8_t                audio_pref;
+  uint8_t                audio_ctl_seen;
+  uint8_t                audio_muted;
+  uint8_t                audio_need_discont;
+  struct hbrdp_enc_pkt  *audio_q[AUDIO_Q_SIZE];
+  int                    audio_head;
+  int                    audio_tail;
 };
 
 struct hbrdp_srv {
@@ -82,11 +93,14 @@ struct hbrdp_srv {
 
   pthread_mutex_t             stats_mu;
   struct hbrdp_stats_snapshot stats;
+  float                       audio_kbps;
+  uint8_t                     audio_codec_stat;
   atomic_uint_fast64_t        tx_frames;
   atomic_uint_fast64_t        tx_bytes;
-
   pthread_mutex_t             resize_mu;
   atomic_uint_fast32_t        clip_seq;
+  atomic_uint_fast64_t        tx_audio_packets;
+  atomic_uint_fast64_t        audio_dropped;
 };
 
 struct conn_ctx {
@@ -160,6 +174,67 @@ static struct hbrdp_enc_pkt *pkt_create(uint8_t type, uint8_t codec, uint8_t fla
   memcpy(w + ws_hdr_len, &hdr, sizeof(hdr));
   if (payload_len > 0 && payload)
     memcpy(w + ws_hdr_len + sizeof(hdr), payload, payload_len);
+  return p;
+}
+
+static struct hbrdp_enc_pkt *pkt_create_audio(uint8_t audio_codec, uint8_t flags,
+                                              uint32_t seq, uint32_t sample_rate,
+                                              uint16_t frame_samples, uint8_t channels,
+                                              uint64_t capture_ts_us,
+                                              const uint8_t *payload,
+                                              uint32_t payload_len) {
+  uint32_t total_payload = (uint32_t)sizeof(struct hbrdp_audio_hdr) + payload_len;
+  size_t body_len = sizeof(struct hbrdp_ws_hdr) + (size_t)total_payload;
+  size_t ws_hdr_len = 2;
+  if (body_len >= 126 && body_len <= 65535)
+    ws_hdr_len = 4;
+  else if (body_len > 65535)
+    ws_hdr_len = 10;
+
+  size_t total_ws = ws_hdr_len + body_len;
+  struct hbrdp_enc_pkt *p = malloc(sizeof(*p) + total_ws);
+  if (!p) return NULL;
+
+  atomic_init(&p->refcnt, 1);
+  p->ws_len = total_ws;
+  p->is_keyframe = 0;
+
+  uint8_t *w = p->ws_bytes;
+  w[0] = 0x82; /* FIN=1, opcode=binary(2) */
+  if (ws_hdr_len == 2) {
+    w[1] = (uint8_t)body_len;
+  } else if (ws_hdr_len == 4) {
+    w[1] = 126;
+    w[2] = (uint8_t)((body_len >> 8) & 0xff);
+    w[3] = (uint8_t)(body_len & 0xff);
+  } else {
+    w[1] = 127;
+    uint64_t bl = (uint64_t)body_len;
+    for (int i = 0; i < 8; i++)
+      w[2 + i] = (uint8_t)((bl >> ((7 - i) * 8)) & 0xff);
+  }
+
+  struct hbrdp_ws_hdr hdr;
+  hdr.type = HBRDP_MSG_AUDIO_FRAME;
+  hdr.codec = audio_codec;
+  hdr.flags = flags;
+  hdr.reserved = 0;
+  hdr.seq = seq;
+  hdr.width = 0;
+  hdr.height = 0;
+  hdr.capture_ts_us = capture_ts_us;
+  hdr.payload_len = total_payload;
+
+  struct hbrdp_audio_hdr ahdr;
+  ahdr.sample_rate = sample_rate;
+  ahdr.frame_samples = frame_samples;
+  ahdr.channels = channels;
+  ahdr.bits_per_samp = 16;
+
+  memcpy(w + ws_hdr_len, &hdr, sizeof(hdr));
+  memcpy(w + ws_hdr_len + sizeof(hdr), &ahdr, sizeof(ahdr));
+  if (payload_len > 0 && payload)
+    memcpy(w + ws_hdr_len + sizeof(hdr) + sizeof(ahdr), payload, payload_len);
   return p;
 }
 
@@ -458,6 +533,11 @@ static void serve_static_file(struct conn_ctx *c, const char *req_path) {
 static uint32_t srv_compute_server_caps(struct hbrdp_srv *srv) {
   uint32_t scaps = HBRDP_SCAP_H264 | HBRDP_SCAP_MJPEG |
                    HBRDP_SCAP_DIRTY_RECTS | HBRDP_SCAP_CLIPBOARD;
+  if (srv && srv->cfg.audio_enabled) {
+    scaps |= HBRDP_SCAP_AUDIO_PCM;
+    if (srv->cfg.opus_available)
+      scaps |= HBRDP_SCAP_AUDIO_OPUS;
+  }
   if (srv && srv->cfg.cap) {
     uint32_t kc = hbrdp_cap_get_kcaps(srv->cfg.cap);
     if (kc & HBRDP_KCAP_ZC_BO)      scaps |= HBRDP_SCAP_ZERO_COPY;
@@ -497,6 +577,15 @@ static struct ws_client *register_ws_client(struct hbrdp_srv *srv) {
   slot->ctrl_tail = 0;
   slot->pending_video = NULL;
   slot->prev_buttons_mask = 0;
+  slot->audio_enabled = 0;
+  slot->audio_codec = HBRDP_ACODEC_NONE;
+  slot->audio_pref = 0;
+  slot->audio_ctl_seen = 0;
+  slot->audio_muted = 0;
+  slot->audio_need_discont = 0;
+  slot->audio_head = 0;
+  slot->audio_tail = 0;
+  memset(slot->audio_q, 0, sizeof(slot->audio_q));
 
   srv->num_clients++;
   srv->force_idr = 1;
@@ -509,6 +598,7 @@ static void unregister_ws_client(struct hbrdp_srv *srv, struct ws_client *c) {
   if (!c) return;
   pthread_mutex_lock(&srv->clients_mu);
   c->active = 0;
+  c->audio_enabled = 0;
   if (srv->num_clients > 0)
     srv->num_clients--;
   pthread_cond_broadcast(&srv->clients_cv);
@@ -519,6 +609,11 @@ static void unregister_ws_client(struct hbrdp_srv *srv, struct ws_client *c) {
     pkt_unref(c->ctrl_q[c->ctrl_head]);
     c->ctrl_q[c->ctrl_head] = NULL;
     c->ctrl_head = (c->ctrl_head + 1) % CTRL_Q_SIZE;
+  }
+  while (c->audio_head != c->audio_tail) {
+    pkt_unref(c->audio_q[c->audio_head]);
+    c->audio_q[c->audio_head] = NULL;
+    c->audio_head = (c->audio_head + 1) % AUDIO_Q_SIZE;
   }
   pkt_unref(c->pending_video);
   c->pending_video = NULL;
@@ -605,6 +700,21 @@ static void broadcast_clipboard_internal(struct hbrdp_srv *srv,
   pkt_unref(pkt);
 }
 
+static uint8_t negotiate_audio_codec(const struct hbrdp_srv *srv, uint8_t client_caps,
+                                     uint8_t pref_codec) {
+  if (!srv->cfg.audio_enabled)
+    return HBRDP_ACODEC_NONE;
+  if (pref_codec == HBRDP_ACODEC_PCM_S16LE)
+    return HBRDP_ACODEC_PCM_S16LE;
+  if (pref_codec == HBRDP_ACODEC_OPUS)
+    return srv->cfg.opus_available ? HBRDP_ACODEC_OPUS : HBRDP_ACODEC_PCM_S16LE;
+  if ((client_caps & HBRDP_CAP_AUDIO_OPUS) && srv->cfg.opus_available)
+    return HBRDP_ACODEC_OPUS;
+  if (client_caps & HBRDP_CAP_AUDIO_PCM)
+    return HBRDP_ACODEC_PCM_S16LE;
+  return HBRDP_ACODEC_NONE;
+}
+
 static void handle_c2s_message(struct hbrdp_srv *srv, struct ws_client *wc,
                                const uint8_t *msg, size_t len) {
   if (len == 0) return;
@@ -638,9 +748,13 @@ static void handle_c2s_message(struct hbrdp_srv *srv, struct ws_client *wc,
     wc->max_bitrate_mbps = (uint16_t)mbps;
     wc->caps = h.caps;
     wc->need_full_mjpeg = 1;
+    uint8_t acodec = negotiate_audio_codec(srv, h.caps, wc->audio_pref);
+    wc->audio_codec = acodec;
+    wc->audio_enabled = (acodec != HBRDP_ACODEC_NONE && !wc->audio_muted) ? 1 : 0;
     srv->neg_fps = fps;
     srv->neg_bitrate_mbps = mbps;
     srv->force_idr = 1;
+    pthread_cond_broadcast(&srv->clients_cv);
     pthread_mutex_unlock(&srv->clients_mu);
 
     uint16_t cur_w = 0, cur_h = 0, max_w = 0, max_h = 0;
@@ -811,6 +925,35 @@ static void handle_c2s_message(struct hbrdp_srv *srv, struct ws_client *wc,
     }
     break;
   }
+  case HBRDP_C2S_AUDIO_CTL: {
+    if (len < sizeof(struct hbrdp_c2s_audio_ctl)) return;
+    struct hbrdp_c2s_audio_ctl ctl;
+    memcpy(&ctl, msg, sizeof(ctl));
+    int want_on = (ctl.flags & HBRDP_AUDIO_CTL_ENABLE) ? 1 : 0;
+    pthread_mutex_lock(&srv->clients_mu);
+    wc->audio_ctl_seen = 1;
+    wc->audio_muted = want_on ? 0 : 1;
+    wc->audio_pref = ctl.pref_codec;
+    uint8_t ac = negotiate_audio_codec(srv, wc->caps, ctl.pref_codec);
+    if (ac == HBRDP_ACODEC_NONE && want_on && srv->cfg.audio_enabled)
+      ac = srv->cfg.opus_available ? HBRDP_ACODEC_OPUS : HBRDP_ACODEC_PCM_S16LE;
+    wc->audio_codec = ac;
+    wc->audio_enabled = (want_on && ac != HBRDP_ACODEC_NONE) ? 1 : 0;
+    pthread_mutex_lock(&wc->mu);
+    if (!wc->audio_enabled) {
+      while (wc->audio_head != wc->audio_tail) {
+        pkt_unref(wc->audio_q[wc->audio_head]);
+        wc->audio_q[wc->audio_head] = NULL;
+        wc->audio_head = (wc->audio_head + 1) % AUDIO_Q_SIZE;
+      }
+    } else {
+      wc->audio_need_discont = 1;
+    }
+    pthread_mutex_unlock(&wc->mu);
+    pthread_cond_broadcast(&srv->clients_cv);
+    pthread_mutex_unlock(&srv->clients_mu);
+    break;
+  }
   default:
     break;
   }
@@ -823,6 +966,10 @@ static struct hbrdp_enc_pkt *dequeue_next_pkt(struct ws_client *wc) {
     p = wc->ctrl_q[wc->ctrl_head];
     wc->ctrl_q[wc->ctrl_head] = NULL;
     wc->ctrl_head = (wc->ctrl_head + 1) % CTRL_Q_SIZE;
+  } else if (wc->audio_head != wc->audio_tail) {
+    p = wc->audio_q[wc->audio_head];
+    wc->audio_q[wc->audio_head] = NULL;
+    wc->audio_head = (wc->audio_head + 1) % AUDIO_Q_SIZE;
   } else if (wc->pending_video) {
     p = wc->pending_video;
     wc->pending_video = NULL;
@@ -1209,22 +1356,31 @@ static void handle_http_connection(struct conn_ctx *c) {
       send_http_json(c, 401, "Unauthorized", NULL, "{\"error\":\"unauthorized\"}");
     } else {
       struct hbrdp_stats_snapshot st;
+      float akbps = 0.0f;
+      uint8_t acodec = HBRDP_ACODEC_NONE;
       pthread_mutex_lock(&srv->stats_mu);
       st = srv->stats;
+      akbps = srv->audio_kbps;
+      acodec = srv->audio_codec_stat;
       pthread_mutex_unlock(&srv->stats_mu);
 
       uint64_t fs = atomic_load(&srv->tx_frames);
       uint64_t bs = atomic_load(&srv->tx_bytes);
+      uint64_t ap = atomic_load(&srv->tx_audio_packets);
+      uint64_t ad = atomic_load(&srv->audio_dropped);
       uint64_t evs = hbrdp_cap_input_count(srv->cfg.cap);
 
-      char jbuf[768];
+      const char *ac_name = acodec == HBRDP_ACODEC_OPUS ? "opus" :
+                            acodec == HBRDP_ACODEC_PCM_S16LE ? "pcm" : "none";
+      char jbuf[1024];
       snprintf(jbuf, sizeof(jbuf),
                "{\"server_fps\":%.2f,\"encode_ms\":%.2f,\"capture_fps\":%.2f,"
                "\"bitrate_mbps\":%.2f,\"codec\":\"%s\",\"width\":%u,\"height\":%u,"
                "\"frames_sent\":%llu,\"bytes_sent\":%llu,\"clients\":%u,"
                "\"input_events\":%llu,\"skipped_frames\":%llu,"
                "\"partial_frames\":%llu,\"zc_frames\":%llu,\"ce_frames\":%llu,"
-               "\"dirty_pct\":%.1f}",
+               "\"dirty_pct\":%.1f,\"audio_codec\":\"%s\",\"audio_kbps\":%.1f,"
+               "\"audio_packets\":%llu,\"audio_dropped\":%llu}",
                st.server_fps, st.encode_ms, st.capture_fps, st.bitrate_mbps,
                st.codec == HBRDP_CODEC_MJPEG_SLICES ? "mjpeg" : "h264",
                (unsigned)st.width, (unsigned)st.height,
@@ -1234,7 +1390,8 @@ static void handle_http_connection(struct conn_ctx *c) {
                (unsigned long long)st.partial_frames,
                (unsigned long long)st.zc_frames,
                (unsigned long long)st.ce_frames,
-               st.dirty_pct);
+               st.dirty_pct,
+               ac_name, akbps, (unsigned long long)ap, (unsigned long long)ad);
       send_http_json(c, 200, "OK", NULL, jbuf);
     }
   } else if (strcmp(method, "GET") == 0 && strcmp(route, "/ws") == 0) {
@@ -1396,6 +1553,8 @@ struct hbrdp_srv *hbrdp_srv_start(const struct hbrdp_srv_cfg *cfg) {
   atomic_init(&srv->tx_frames, 0);
   atomic_init(&srv->tx_bytes, 0);
   atomic_init(&srv->clip_seq, 0);
+  atomic_init(&srv->tx_audio_packets, 0);
+  atomic_init(&srv->audio_dropped, 0);
 
   pthread_mutex_init(&srv->clients_mu, NULL);
   pthread_cond_init(&srv->clients_cv, NULL);
@@ -1637,15 +1796,136 @@ void hbrdp_srv_broadcast_resize(struct hbrdp_srv *srv, uint16_t req_id,
                                               max_w, max_h);
   if (!pkt) return;
 
+  int resized = (status == HBRDP_RESIZE_OK || status == HBRDP_RESIZE_CLAMPED);
   pthread_mutex_lock(&srv->clients_mu);
   for (int i = 0; i < MAX_WS_CLIENTS; i++) {
     struct ws_client *c = &srv->clients[i];
     if (!c->active) continue;
+    if (resized) {
+      pthread_mutex_lock(&c->mu);
+      c->need_full_mjpeg = 1;
+      pthread_mutex_unlock(&c->mu);
+    }
     if (!(c->caps & HBRDP_CAP_RESIZE)) continue;
     (void)queue_ctrl_pkt(c, pkt_ref(pkt));
   }
-  if (status == HBRDP_RESIZE_OK || status == HBRDP_RESIZE_CLAMPED)
+  if (resized)
     srv->force_idr = 1;
   pthread_mutex_unlock(&srv->clients_mu);
   pkt_unref(pkt);
+}
+
+/* --- Audio Streaming Broadcast & Client Tracking (Contract B) ----------- */
+
+int hbrdp_srv_active_audio(struct hbrdp_srv *srv, int *want_opus, int *want_pcm) {
+  int opus = 0, pcm = 0, count = 0;
+  pthread_mutex_lock(&srv->clients_mu);
+  for (int i = 0; i < MAX_WS_CLIENTS; i++) {
+    if (!srv->clients[i].active || !srv->clients[i].audio_enabled)
+      continue;
+    if (srv->clients[i].audio_codec == HBRDP_ACODEC_OPUS) {
+      opus = 1;
+      count++;
+    } else if (srv->clients[i].audio_codec == HBRDP_ACODEC_PCM_S16LE) {
+      pcm = 1;
+      count++;
+    }
+  }
+  pthread_mutex_unlock(&srv->clients_mu);
+  if (want_opus) *want_opus = opus;
+  if (want_pcm) *want_pcm = pcm;
+  return count;
+}
+
+int hbrdp_srv_wait_for_audio(struct hbrdp_srv *srv, int timeout_ms) {
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  ts.tv_sec += timeout_ms / 1000;
+  ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+  if (ts.tv_nsec >= 1000000000L) {
+    ts.tv_sec++;
+    ts.tv_nsec -= 1000000000L;
+  }
+
+  pthread_mutex_lock(&srv->clients_mu);
+  for (;;) {
+    int count = 0;
+    for (int i = 0; i < MAX_WS_CLIENTS; i++) {
+      if (srv->clients[i].active && srv->clients[i].audio_enabled)
+        count++;
+    }
+    if (count > 0 || atomic_load(&srv->stopping)) {
+      int stop = atomic_load(&srv->stopping);
+      pthread_mutex_unlock(&srv->clients_mu);
+      if (stop) return 0;
+      return 1;
+    }
+    int rc = pthread_cond_timedwait(&srv->clients_cv, &srv->clients_mu, &ts);
+    if (rc == ETIMEDOUT) {
+      int stop = atomic_load(&srv->stopping);
+      pthread_mutex_unlock(&srv->clients_mu);
+      return stop ? 0 : -1;
+    }
+  }
+}
+
+void hbrdp_srv_broadcast_audio(struct hbrdp_srv *srv, uint8_t audio_codec,
+                               uint8_t flags, uint32_t seq,
+                               uint32_t sample_rate, uint16_t frame_samples,
+                               uint8_t channels, uint64_t capture_ts_us,
+                               const uint8_t *payload, uint32_t payload_len) {
+  struct hbrdp_enc_pkt *pkt = pkt_create_audio(audio_codec, flags, seq,
+                                               sample_rate, frame_samples,
+                                               channels, capture_ts_us,
+                                               payload, payload_len);
+  if (!pkt) return;
+  struct hbrdp_enc_pkt *discont_pkt = NULL;
+
+  int delivered = 0;
+  pthread_mutex_lock(&srv->clients_mu);
+  for (int i = 0; i < MAX_WS_CLIENTS; i++) {
+    struct ws_client *c = &srv->clients[i];
+    if (!c->active || !c->audio_enabled || c->audio_codec != audio_codec)
+      continue;
+
+    pthread_mutex_lock(&c->mu);
+    struct hbrdp_enc_pkt *use_pkt = pkt;
+    if (c->audio_need_discont && !(flags & HBRDP_AFLAG_DISCONT)) {
+      if (!discont_pkt) {
+        discont_pkt = pkt_create_audio(audio_codec, (uint8_t)(flags | HBRDP_AFLAG_DISCONT),
+                                       seq, sample_rate, frame_samples, channels,
+                                       capture_ts_us, payload, payload_len);
+      }
+      if (discont_pkt) use_pkt = discont_pkt;
+    }
+    c->audio_need_discont = 0;
+
+    int next = (c->audio_tail + 1) % AUDIO_Q_SIZE;
+    if (next == c->audio_head) {
+      pkt_unref(c->audio_q[c->audio_head]);
+      c->audio_q[c->audio_head] = NULL;
+      c->audio_head = (c->audio_head + 1) % AUDIO_Q_SIZE;
+      c->audio_need_discont = 1;
+      atomic_fetch_add(&srv->audio_dropped, 1);
+    }
+    c->audio_q[c->audio_tail] = pkt_ref(use_pkt);
+    c->audio_tail = next;
+    pthread_mutex_unlock(&c->mu);
+    wake_client(c);
+    delivered++;
+  }
+  pthread_mutex_unlock(&srv->clients_mu);
+
+  if (delivered > 0)
+    atomic_fetch_add(&srv->tx_audio_packets, 1);
+  pkt_unref(discont_pkt);
+  pkt_unref(pkt);
+}
+
+void hbrdp_srv_update_audio_stats(struct hbrdp_srv *srv, float audio_kbps,
+                                  uint8_t audio_codec) {
+  pthread_mutex_lock(&srv->stats_mu);
+  srv->audio_kbps = audio_kbps;
+  srv->audio_codec_stat = audio_codec;
+  pthread_mutex_unlock(&srv->stats_mu);
 }

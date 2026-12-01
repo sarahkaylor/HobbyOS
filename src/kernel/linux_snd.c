@@ -50,6 +50,31 @@
 #include "pidmask.h"
 #include "kline.h"
 
+#if !defined(LSND_HOST_TEST) || defined(LSND_HOST_WITH_HBRDP)
+#include "hbrdp.h"
+static inline int lsnd_hbrdp_active(void) { return hbrdp_audio_active(); }
+static inline void lsnd_hbrdp_push_nowake(const void *pcm, uint32_t bytes,
+                                          uint32_t rate, uint16_t ch,
+                                          uint64_t ts_ns, int is_virt) {
+  hbrdp_audio_push_nowake(pcm, bytes, rate, ch, HBRDP_AUDIO_FMT_S16LE, ts_ns, is_virt);
+}
+static inline void lsnd_hbrdp_notify_reset(uint32_t rate, uint16_t ch) {
+  hbrdp_audio_notify_reset(rate, ch, HBRDP_AUDIO_FMT_S16LE);
+}
+static inline void lsnd_hbrdp_wake(void) { hbrdp_audio_wake(); }
+#else
+static inline int lsnd_hbrdp_active(void) { return 0; }
+static inline void lsnd_hbrdp_push_nowake(const void *pcm, uint32_t bytes,
+                                          uint32_t rate, uint16_t ch,
+                                          uint64_t ts_ns, int is_virt) {
+  (void)pcm; (void)bytes; (void)rate; (void)ch; (void)ts_ns; (void)is_virt;
+}
+static inline void lsnd_hbrdp_notify_reset(uint32_t rate, uint16_t ch) {
+  (void)rate; (void)ch;
+}
+static inline void lsnd_hbrdp_wake(void) {}
+#endif
+
 #ifndef EBADFD
 #define EBADFD 77
 #endif
@@ -171,6 +196,10 @@ static struct {
   uint32_t z_calls, z_call_all;
   uint64_t z_runs, st_z0;
   uint64_t gap_us, gap_at_us; /* the last service gap > 50 ms while running */
+  /* HBRDP audio tap & virtual ALSA sink pacing (when virtio-sound is absent) */
+  int virt_sink;
+  uint64_t virt_hw_us, virt_hw_rem;
+  int audio_wake_pending;
 } S;
 
 static spinlock_t lsnd_lock;
@@ -232,6 +261,15 @@ void linux_snd_init(void) {
   if (virtio_snd_init() == 0) uart_puts("[SND] ALSA nodes: /dev/snd/controlC0 /dev/snd/pcmC0D0p\n");
 }
 
+int linux_snd_present(void) {
+  if (virtio_snd_present()) return 1;
+#if defined(__x86_64__) || defined(LSND_HOST_TEST)
+  if (lsnd_hbrdp_active()) return 1;
+  if (__atomic_load_n(&S.open, __ATOMIC_ACQUIRE)) return 1;
+#endif
+  return 0;
+}
+
 int linux_snd_path_minor(const char *p) {
   static const char pre[] = "/dev/snd/";
   for (int i = 0; pre[i]; i++)
@@ -257,14 +295,23 @@ static int lsnd_rate_code(uint32_t rate) {
 static void lsnd_caps(struct lsnd_hw_caps *c) {
   struct vsnd_stream_caps vc;
   z(c, sizeof *c);
-  if (virtio_snd_caps(&vc) != 0) return;
-  c->access_mask = 1u << LSND_ACCESS_RW_INTERLEAVED;
-  c->format_mask = (vc.formats & (1ull << VSND_PCM_FMT_S16)) ? (1ull << LSND_FORMAT_S16_LE) : 0;
-  uint32_t ch = 2;
-  if (vc.ch_min > 2 || vc.ch_max < 2) ch = vc.ch_max;
-  c->channels_min = c->channels_max = ch;
-  uint32_t rate = (vc.rates & (1ull << VSND_PCM_RATE_48000)) ? 48000 : 44100;
-  c->rate_min = c->rate_max = rate;
+  if (virtio_snd_caps(&vc) == 0) {
+    c->access_mask = 1u << LSND_ACCESS_RW_INTERLEAVED;
+    c->format_mask = (vc.formats & (1ull << VSND_PCM_FMT_S16)) ? (1ull << LSND_FORMAT_S16_LE) : 0;
+    uint32_t ch = 2;
+    if (vc.ch_min > 2 || vc.ch_max < 2) ch = vc.ch_max;
+    c->channels_min = c->channels_max = ch;
+    uint32_t rate = (vc.rates & (1ull << VSND_PCM_RATE_48000)) ? 48000 : 44100;
+    c->rate_min = c->rate_max = rate;
+  } else if (linux_snd_present()) {
+    /* Virtual HBRDP ALSA sink caps when no hardware virtio-sound is present. */
+    c->access_mask = 1u << LSND_ACCESS_RW_INTERLEAVED;
+    c->format_mask = 1ull << LSND_FORMAT_S16_LE;
+    c->channels_min = c->channels_max = 2;
+    c->rate_min = c->rate_max = 48000;
+  } else {
+    return;
+  }
   c->period_bytes_min = 1024;
   c->period_bytes_max = 65536;
   c->periods_min = 2;
@@ -410,20 +457,33 @@ static uint64_t avail_vis_locked(void) {
 
 static void submit_locked(void) {
   if (S.state != ST_RUNNING && S.state != ST_DRAINING) return;
-  uint64_t ring_pa = kimg_pa(lsnd_ring);
+  uint64_t ring_pa = S.virt_sink ? 0 : kimg_pa(lsnd_ring);
+  int tap = lsnd_hbrdp_active();
   while (S.submit < S.appl) {
     uint64_t pend = S.appl - S.submit;
     uint64_t to_b = S.period - (S.submit % S.period);
     uint64_t n = pend < to_b ? pend : to_b;
-    if (n < to_b && S.state != ST_DRAINING && S.inflight > 0) break; /* wait for a full chunk */
+    if (n < to_b && S.state != ST_DRAINING &&
+        (S.virt_sink ? (S.submit > S.hw) : (S.inflight > 0)))
+      break; /* wait for a full chunk */
     uint64_t off = (S.submit % S.buffer) * S.frame_bytes;
-    int slot = virtio_snd_tx_post(ring_pa + off, (uint32_t)(n * S.frame_bytes));
-    if (slot < 0 || slot >= SLOTS) break;
-    S.slot_epoch[slot] = S.epoch;
-    S.slot_frames[slot] = (uint32_t)n;
-    S.slot_post_us[slot] = timer_get_us();
+    uint32_t chunk_bytes = (uint32_t)(n * S.frame_bytes);
+    uint64_t now_us = timer_get_us();
+    if (!S.virt_sink) {
+      int slot = virtio_snd_tx_post(ring_pa + off, chunk_bytes);
+      if (slot < 0 || slot >= SLOTS) break;
+      S.slot_epoch[slot] = S.epoch;
+      S.slot_frames[slot] = (uint32_t)n;
+      S.slot_post_us[slot] = now_us;
+      S.inflight++;
+    }
+    if (__builtin_expect(tap, 0)) {
+      lsnd_hbrdp_push_nowake(lsnd_ring + off, chunk_bytes,
+                             S.rate, (uint16_t)S.channels,
+                             now_us * 1000ULL, S.virt_sink);
+      S.audio_wake_pending = 1;
+    }
     S.submit += n;
-    S.inflight++;
     S.chunks++;
   }
 }
@@ -560,10 +620,41 @@ static void reap_cb(int slot, uint32_t status, void *ctx) {
   S.dring_fr[k] = S.slot_frames[slot];
 }
 
+/* Virtual HBRDP sink pacing: advance S.hw monotonically at real time. */
+static int virt_sink_advance_locked(uint64_t now) {
+  if (S.state != ST_RUNNING && S.state != ST_DRAINING) return 0;
+  if (!S.virt_hw_us) {
+    S.virt_hw_us = now;
+    return 0;
+  }
+  uint64_t dt = now > S.virt_hw_us ? now - S.virt_hw_us : 0;
+  if (dt == 0) return 0;
+  S.virt_hw_us = now;
+  if (dt > 10000000u) dt = 10000000u;
+  uint64_t r = S.rate ? S.rate : 48000u;
+  uint64_t x = dt * r + S.virt_hw_rem;
+  S.virt_hw_rem = x % 1000000u;
+  uint64_t adv = x / 1000000u;
+  if (adv == 0) return 0;
+  uint64_t max_adv = S.submit > S.hw ? S.submit - S.hw : 0;
+  if (adv > max_adv) adv = max_adv;
+  if (adv == 0) return 0;
+  S.hw += adv;
+  S.frames_done += adv;
+  return 1;
+}
+
 /* Reap completions and keep the device fed.  Returns 1 when anything moved. */
 static int service_locked(void) {
-  int n = virtio_snd_tx_reap(reap_cb, 0);
-  uint64_t now = timer_get_us();
+  int n;
+  uint64_t now;
+  if (S.virt_sink) {
+    now = timer_get_us();
+    n = virt_sink_advance_locked(now);
+  } else {
+    n = virtio_snd_tx_reap(reap_cb, 0);
+    now = timer_get_us();
+  }
   if (n > 0) {
     if (S.hw > S.appl) S.hw = S.appl; /* never: the device returns what we gave it */
   }
@@ -576,7 +667,7 @@ static int service_locked(void) {
     if (S.state == ST_RUNNING) {
       uint64_t q = S.appl - S.hw;
       if (q < S.st_minq) S.st_minq = q;
-      if (S.inflight == 0) S.dry++;
+      if (!S.virt_sink && S.inflight == 0) S.dry++;
       uint64_t d100 = done_within_locked(now, 100000);
       if (d100 > S.st_max100) S.st_max100 = d100;
       stat_row_locked(now);
@@ -596,15 +687,21 @@ void linux_snd_irq(void) {
   if (!lsnd_inited) return;
   uint64_t fl = spinlock_acquire_irqsave(&lsnd_lock);
   int moved = service_locked();
+  int wake_aud = S.audio_wake_pending;
+  S.audio_wake_pending = 0;
   spinlock_release_irqrestore(&lsnd_lock, fl);
   if (moved) lsnd_wake();
+  if (wake_aud) lsnd_hbrdp_wake();
 }
 
 static void service(void) {
   uint64_t fl = spinlock_acquire_irqsave(&lsnd_lock);
   int moved = service_locked();
+  int wake_aud = S.audio_wake_pending;
+  S.audio_wake_pending = 0;
   spinlock_release_irqrestore(&lsnd_lock, fl);
   if (moved) lsnd_wake();
+  if (wake_aud) lsnd_hbrdp_wake();
 }
 
 /* --- open/close ------------------------------------------------------------ */
@@ -612,7 +709,7 @@ static void service(void) {
 int linux_snd_open(int minor, uint32_t flags) {
   (void)flags;
   lsnd_init_once();
-  if (!virtio_snd_present()) return -ENOENT;
+  if (!linux_snd_present()) return -ENOENT;
   if (minor == LSND_MINOR_CONTROL) {
     ylock_acquire(&lsnd_op);
     ctl_open_count++;
@@ -627,6 +724,10 @@ int linux_snd_open(int minor, uint32_t flags) {
   } else {
     uint64_t fl = spinlock_acquire_irqsave(&lsnd_lock);
     S.open = 1;
+    S.virt_sink = !virtio_snd_present();
+    S.virt_hw_us = 0;
+    S.virt_hw_rem = 0;
+    S.audio_wake_pending = 0;
     S.state = ST_OPEN;
     S.hw = S.appl = S.submit = S.vis = S.clk = 0;
     S.epoch++;
@@ -649,8 +750,10 @@ int linux_snd_open(int minor, uint32_t flags) {
 }
 
 static void dev_teardown(void) { /* lsnd_op held */
-  if (S.dev_started) virtio_snd_pcm_cmd(VSND_R_PCM_STOP, 0);
-  if (S.dev_prepared) virtio_snd_pcm_cmd(VSND_R_PCM_RELEASE, 0);
+  if (!S.virt_sink) {
+    if (S.dev_started) virtio_snd_pcm_cmd(VSND_R_PCM_STOP, 0);
+    if (S.dev_prepared) virtio_snd_pcm_cmd(VSND_R_PCM_RELEASE, 0);
+  }
   S.dev_started = S.dev_prepared = 0;
 }
 
@@ -714,12 +817,20 @@ void linux_snd_poll_probe(int minor, int *r, int *w, int *e) {
   *r = *w = *e = 0;
   if (minor != LSND_MINOR_PCM_PLAY || !lsnd_inited) return;
   service();
+  uint64_t cap_us = 0;
   uint64_t fl = spinlock_acquire_irqsave(&lsnd_lock);
   switch (S.state) {
   case ST_PREPARED:
   case ST_RUNNING:
   case ST_PAUSED:
     if (avail_locked() >= S.avail_min) *w = 1;
+    else if (S.virt_sink && S.state == ST_RUNNING) {
+      uint64_t need = S.avail_min - avail_locked();
+      uint64_t rate = S.rate ? S.rate : 48000u;
+      uint64_t wait_us = (need * 1000000ULL + rate - 1u) / rate;
+      if (wait_us < 1000u) wait_us = 1000u;
+      cap_us = timer_get_us() + wait_us;
+    }
     break;
   case ST_DRAINING:
     break;
@@ -729,6 +840,14 @@ void linux_snd_poll_probe(int minor, int *r, int *w, int *e) {
     break;
   }
   spinlock_release_irqrestore(&lsnd_lock, fl);
+#ifndef LSND_HOST_TEST
+  if (cap_us) {
+    extern void fs_poll_cap_note(uint64_t us);
+    fs_poll_cap_note(cap_us);
+  }
+#else
+  (void)cap_us;
+#endif
 }
 
 /* --- control node ------------------------------------------------------------- */
@@ -945,17 +1064,24 @@ static int do_start(void) {
   }
   spinlock_release_irqrestore(&lsnd_lock, fl);
   if (!S.dev_started) {
-    uint32_t st = 0;
-    if (virtio_snd_pcm_cmd(VSND_R_PCM_START, &st) != 0) return -EIO;
+    if (!S.virt_sink) {
+      uint32_t st = 0;
+      if (virtio_snd_pcm_cmd(VSND_R_PCM_START, &st) != 0) return -EIO;
+    }
     S.dev_started = 1;
   }
   fl = spinlock_acquire_irqsave(&lsnd_lock);
   S.state = ST_RUNNING;
   S.trigger_us = timer_get_us();
   if (!S.run_start_us) S.run_start_us = S.trigger_us;
+  S.virt_hw_us = S.trigger_us;
+  S.virt_hw_rem = 0;
   vis_start_locked();
   submit_locked();
+  int wake_aud = S.audio_wake_pending;
+  S.audio_wake_pending = 0;
   spinlock_release_irqrestore(&lsnd_lock, fl);
+  if (wake_aud) lsnd_hbrdp_wake();
   return 0;
 }
 
@@ -1020,17 +1146,19 @@ static int do_hw_params(struct process *p, uint64_t arg, int refine_only) {
     return -EINVAL;
   }
   dev_teardown();
-  uint32_t st = 0;
-  if (virtio_snd_set_params((uint32_t)(buffer * fb), (uint32_t)(period * fb), (uint8_t)ch,
-                            VSND_PCM_FMT_S16, (uint8_t)rc, &st) != 0 ||
-      virtio_snd_pcm_cmd(VSND_R_PCM_PREPARE, &st) != 0) {
-    struct kline kl;
-    kl_init(&kl);
-    kl_s(&kl, "[SND] device SET_PARAMS/PREPARE failed status=");
-    kl_hex(&kl, st);
-    kl_c(&kl, '\n');
-    kl_emit(&kl);
-    return -EIO;
+  if (!S.virt_sink) {
+    uint32_t st = 0;
+    if (virtio_snd_set_params((uint32_t)(buffer * fb), (uint32_t)(period * fb), (uint8_t)ch,
+                              VSND_PCM_FMT_S16, (uint8_t)rc, &st) != 0 ||
+        virtio_snd_pcm_cmd(VSND_R_PCM_PREPARE, &st) != 0) {
+      struct kline kl;
+      kl_init(&kl);
+      kl_s(&kl, "[SND] device SET_PARAMS/PREPARE failed status=");
+      kl_hex(&kl, st);
+      kl_c(&kl, '\n');
+      kl_emit(&kl);
+      return -EIO;
+    }
   }
   S.dev_prepared = 1;
   uint64_t fl = spinlock_acquire_irqsave(&lsnd_lock);
@@ -1047,10 +1175,14 @@ static int do_hw_params(struct process *p, uint64_t arg, int refine_only) {
   S.start_thr = 1;
   S.stop_thr = buffer;
   S.hw = S.appl = S.submit = S.vis = S.clk = 0;
+  S.virt_hw_us = 0;
+  S.virt_hw_rem = 0;
   S.epoch++;
   S.inflight = 0;
   S.state = ST_SETUP;
   spinlock_release_irqrestore(&lsnd_lock, fl);
+  if (lsnd_hbrdp_active())
+    lsnd_hbrdp_notify_reset(rate, (uint16_t)ch);
   struct kline kl;
   kl_init(&kl);
   kl_s(&kl, "[SND] hw_params rate=");
@@ -1209,7 +1341,15 @@ static int do_writei(struct process *p, uint64_t arg, int nonblock) {
   }
   if (av == 0) {
     if (nonblock) return -EAGAIN;
-    uint64_t w = st == ST_RUNNING ? 2 * lsnd_period_us() + 2000 : 100000;
+    uint64_t w;
+    if (S.virt_sink && st == ST_RUNNING) {
+      uint64_t want_fr = frames < S.period ? frames : S.period;
+      uint64_t r_hz = S.rate ? S.rate : 48000u;
+      w = (want_fr * 1000000ULL + r_hz - 1u) / r_hz;
+      if (w < 1000u) w = 1000u;
+    } else {
+      w = st == ST_RUNNING ? 2 * lsnd_period_us() + 2000 : 100000;
+    }
     return lsnd_park(seen, w);
   }
   uint64_t n = frames < av ? frames : av;
@@ -1246,7 +1386,10 @@ static int do_writei(struct process *p, uint64_t arg, int nonblock) {
   }
   if (S.state == ST_PREPARED && S.appl - S.hw >= S.start_thr) need_start = 1;
   submit_locked();
+  int wake_aud = S.audio_wake_pending;
+  S.audio_wake_pending = 0;
   spinlock_release_irqrestore(&lsnd_lock, fl);
+  if (wake_aud) lsnd_hbrdp_wake();
   if (need_start) do_start();
   int64_t res = (int64_t)done;
   cpy(x, &res, 8);
@@ -1272,14 +1415,30 @@ static int do_drain(int nonblock) {
     if (r < 0) return r;
   }
   fl = spinlock_acquire_irqsave(&lsnd_lock);
-  if (S.state == ST_RUNNING || S.state == ST_PAUSED) S.state = ST_DRAINING;
+  if (S.state == ST_RUNNING || S.state == ST_PAUSED) {
+    if (S.state == ST_PAUSED) {
+      S.virt_hw_us = timer_get_us();
+      S.virt_hw_rem = 0;
+    }
+    S.state = ST_DRAINING;
+  }
   submit_locked();
   int done = S.state != ST_DRAINING;
+  uint64_t rem_frames = S.appl > S.hw ? S.appl - S.hw : 0;
   uint32_t seen = __atomic_load_n(&lsnd_seq, __ATOMIC_SEQ_CST);
+  int wake_aud = S.audio_wake_pending;
+  S.audio_wake_pending = 0;
   spinlock_release_irqrestore(&lsnd_lock, fl);
+  if (wake_aud) lsnd_hbrdp_wake();
   if (done) return 0;
   if (nonblock) return -EAGAIN;
-  return lsnd_park(seen, 2 * lsnd_period_us() + 2000);
+  uint64_t w = 2 * lsnd_period_us() + 2000;
+  if (S.virt_sink) {
+    uint64_t r_hz = S.rate ? S.rate : 48000u;
+    uint64_t rw = (rem_frames * 1000000ULL + r_hz - 1u) / r_hz + 1000u;
+    if (rw < w) w = rw;
+  }
+  return lsnd_park(seen, w);
 }
 
 static int pcm_ioctl(struct process *p, uint32_t req, uint64_t arg, int nonblock) {
@@ -1374,7 +1533,10 @@ static int pcm_ioctl(struct process *p, uint32_t req, uint64_t arg, int nonblock
     cpy(b + 80, &S.avail_min, 8);
     int start = S.state == ST_PREPARED && S.appl - S.hw >= S.start_thr && S.appl > S.hw;
     submit_locked();
+    int wake_aud = S.audio_wake_pending;
+    S.audio_wake_pending = 0;
     spinlock_release_irqrestore(&lsnd_lock, fl);
+    if (wake_aud) lsnd_hbrdp_wake();
     if (start) do_start();
     return cout(p, arg, b, sizeof b);
   }
@@ -1390,12 +1552,19 @@ static int pcm_ioctl(struct process *p, uint32_t req, uint64_t arg, int nonblock
     }
     S.hw = S.appl = S.submit = 0;
     S.vis = S.clk = 0;
+    S.virt_hw_us = 0;
+    S.virt_hw_rem = 0;
     S.z_prep_us = timer_get_us();
     S.epoch++;
     S.inflight = 0;
     S.avail_max = 0;
     S.state = ST_PREPARED;
-    spinlock_release_irqrestore(&lsnd_lock, fl);
+    {
+      uint32_t rate_r = S.rate;
+      uint16_t ch_r = (uint16_t)S.channels;
+      spinlock_release_irqrestore(&lsnd_lock, fl);
+      if (lsnd_hbrdp_active()) lsnd_hbrdp_notify_reset(rate_r, ch_r);
+    }
     return 0;
   case PCM_RESET:
     fl = spinlock_acquire_irqsave(&lsnd_lock);
@@ -1409,7 +1578,14 @@ static int pcm_ioctl(struct process *p, uint32_t req, uint64_t arg, int nonblock
     S.appl = S.submit = S.hw;
     if (S.vis > S.hw) S.vis = S.hw;
     if (S.clk > S.hw) S.clk = S.hw;
-    spinlock_release_irqrestore(&lsnd_lock, fl);
+    S.virt_hw_us = timer_get_us();
+    S.virt_hw_rem = 0;
+    {
+      uint32_t rate_r = S.rate;
+      uint16_t ch_r = (uint16_t)S.channels;
+      spinlock_release_irqrestore(&lsnd_lock, fl);
+      if (lsnd_hbrdp_active()) lsnd_hbrdp_notify_reset(rate_r, ch_r);
+    }
     return 0;
   case PCM_START: return do_start();
   case PCM_DROP:
@@ -1422,9 +1598,16 @@ static int pcm_ioctl(struct process *p, uint32_t req, uint64_t arg, int nonblock
       S.state = ST_SETUP;
       S.epoch++;
       S.inflight = 0;
+      S.virt_hw_us = 0;
+      S.virt_hw_rem = 0;
       S.trigger_us = timer_get_us();
     }
-    spinlock_release_irqrestore(&lsnd_lock, fl);
+    {
+      uint32_t rate_r = S.rate;
+      uint16_t ch_r = (uint16_t)S.channels;
+      spinlock_release_irqrestore(&lsnd_lock, fl);
+      if (lsnd_hbrdp_active()) lsnd_hbrdp_notify_reset(rate_r, ch_r);
+    }
     lsnd_wake();
     return 0;
   case PCM_DRAIN: return do_drain(nonblock);
@@ -1435,11 +1618,16 @@ static int pcm_ioctl(struct process *p, uint32_t req, uint64_t arg, int nonblock
     if (push && S.state == ST_RUNNING) S.state = ST_PAUSED;
     else if (!push && S.state == ST_PAUSED) {
       S.state = ST_RUNNING;
+      S.virt_hw_us = timer_get_us();
+      S.virt_hw_rem = 0;
       vis_start_locked();
       submit_locked();
     } else r = -EBADFD;
     S.trigger_us = timer_get_us();
+    int wake_aud = S.audio_wake_pending;
+    S.audio_wake_pending = 0;
     spinlock_release_irqrestore(&lsnd_lock, fl);
+    if (wake_aud) lsnd_hbrdp_wake();
     return r;
   }
   case PCM_XRUN:
@@ -1471,7 +1659,10 @@ static int pcm_ioctl(struct process *p, uint32_t req, uint64_t arg, int nonblock
         submit_locked();
       }
     }
+    int wake_aud = S.audio_wake_pending;
+    S.audio_wake_pending = 0;
     spinlock_release_irqrestore(&lsnd_lock, fl);
+    if (wake_aud) lsnd_hbrdp_wake();
     if (e) return e;
     return cout(p, arg, &moved, 8); /* Linux: 0, the count written back */
   }
@@ -1495,7 +1686,7 @@ static int pcm_ioctl(struct process *p, uint32_t req, uint64_t arg, int nonblock
 
 int linux_snd_ioctl(struct process *p, int minor, uint32_t open_flags, uint32_t req,
                     uint64_t arg) {
-  if (!lsnd_inited || !virtio_snd_present()) return -ENODEV;
+  if (!lsnd_inited || !linux_snd_present()) return -ENODEV;
   lsnd_unpark(current_process());
   ylock_acquire(&lsnd_op);
   int r;

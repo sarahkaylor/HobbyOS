@@ -152,6 +152,51 @@ struct hbrdp_cap_caps {
 #define HBRDP_IOC_GET_CAPS      _IOR(HBRDP_IOC_MAGIC, 12, struct hbrdp_cap_caps)
 #define HBRDP_IOC_RELEASE_BO    _IOW(HBRDP_IOC_MAGIC, 13, struct hbrdp_release_bo)
 
+/* --- Audio Streaming (Locked Contract A, ioctls 24..27) ----------------- */
+#define HBRDP_AUDIO_FMT_S16LE       1u
+#define HBRDP_AUDIO_FMT_F32LE       2u
+#define HBRDP_AUDIO_RING_BYTES      (256u * 1024u)
+
+#define HBRDP_AUDIO_FLAG_DISCONT    (1u << 0)
+#define HBRDP_AUDIO_FLAG_FMT_CHANGE (1u << 1)
+#define HBRDP_AUDIO_FLAG_VIRTUAL    (1u << 2)
+
+#define HBRDP_AUDIO_INFO_HW_VSND    (1u << 0)
+#define HBRDP_AUDIO_INFO_VIRT_SINK  (1u << 1)
+
+struct hbrdp_audio_info {
+  uint32_t version;
+  uint32_t sample_rate;
+  uint16_t channels;
+  uint16_t format;
+  uint32_t ring_bytes;
+  uint32_t flags;
+  uint32_t active_clients;
+  uint64_t total_frames;
+};
+
+struct hbrdp_audio_read {
+  uint64_t buf_ptr;
+  uint32_t buf_bytes;
+  uint32_t min_bytes;
+  uint32_t timeout_ms;
+  uint32_t in_flags;
+  uint32_t bytes_read;
+  uint32_t sample_rate;
+  uint16_t channels;
+  uint16_t format;
+  uint32_t out_flags;
+  uint64_t seq;
+  uint64_t timestamp_ns;
+  uint64_t dropped_bytes;
+};
+
+#define HBRDP_IOC_AUDIO_GET_INFO _IOR(HBRDP_IOC_MAGIC, 24, struct hbrdp_audio_info)
+#define HBRDP_IOC_AUDIO_START    _IO(HBRDP_IOC_MAGIC, 25)
+#define HBRDP_IOC_AUDIO_STOP     _IO(HBRDP_IOC_MAGIC, 26)
+#define HBRDP_IOC_AUDIO_READ     _IOWR(HBRDP_IOC_MAGIC, 27, struct hbrdp_audio_read)
+/* --- End Audio Streaming (Contract A) ----------------------------------- */
+
 #endif /* !HBRDP_HAVE_KERNEL_HEADER */
 
 #ifndef HBRDP_MAX_EVENTS

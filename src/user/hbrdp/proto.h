@@ -34,10 +34,20 @@ enum hbrdp_s2c_type {
   HBRDP_MSG_HELLO_ACK      = 2,
   HBRDP_MSG_PONG           = 3,
   HBRDP_MSG_STATS          = 4,
-  /* 5 = HBRDP_MSG_AUDIO_FRAME (audio-eng) */
+  HBRDP_MSG_AUDIO_FRAME    = 5,
   HBRDP_MSG_CLIPBOARD      = 6,
   HBRDP_MSG_DISPLAY_RESIZE = 7,
 };
+
+/* Audio codec IDs (hbrdp_ws_hdr.codec when type == HBRDP_MSG_AUDIO_FRAME). */
+enum hbrdp_audio_codec_id {
+  HBRDP_ACODEC_NONE      = 0,
+  HBRDP_ACODEC_OPUS      = 1, /* Raw RFC 6716 Opus packet */
+  HBRDP_ACODEC_PCM_S16LE = 2, /* Interleaved signed 16-bit little-endian PCM */
+};
+
+/* Audio frame flags (hbrdp_ws_hdr.flags when type == HBRDP_MSG_AUDIO_FRAME). */
+#define HBRDP_AFLAG_DISCONT  (1u << 0)
 
 /* Video codec IDs (hbrdp_ws_hdr.codec / CLIENT_HELLO.pref_codec). */
 enum hbrdp_codec_id {
@@ -56,7 +66,8 @@ enum hbrdp_codec_id {
 /* Client capability bits (CLIENT_HELLO.caps, uint8_t). */
 #define HBRDP_CAP_WEBCODECS   (1u << 0)
 #define HBRDP_CAP_WASM_SIMD   (1u << 1)
-/* Bits 2..3 reserved for audio-eng (AUDIO_OPUS, AUDIO_PCM). */
+#define HBRDP_CAP_AUDIO_OPUS  (1u << 2)
+#define HBRDP_CAP_AUDIO_PCM   (1u << 3)
 #define HBRDP_CAP_CLIPBOARD   (1u << 4)
 #define HBRDP_CAP_RESIZE      (1u << 5)
 #define HBRDP_CAP_DIRTY_RECTS (1u << 6)
@@ -64,7 +75,8 @@ enum hbrdp_codec_id {
 /* Server capability bits (HELLO_ACK.server_caps, uint32_t). */
 #define HBRDP_SCAP_H264        (1u << 0)
 #define HBRDP_SCAP_MJPEG       (1u << 1)
-/* Bits 2..3 reserved for audio-eng (AUDIO_OPUS, AUDIO_PCM). */
+#define HBRDP_SCAP_AUDIO_OPUS  (1u << 2)
+#define HBRDP_SCAP_AUDIO_PCM   (1u << 3)
 #define HBRDP_SCAP_CLIPBOARD   (1u << 4)
 #define HBRDP_SCAP_RESIZE      (1u << 5)
 #define HBRDP_SCAP_DIRTY_RECTS (1u << 6)
@@ -158,6 +170,15 @@ struct __attribute__((packed)) hbrdp_mjpeg_rect_entry {
   uint32_t jpeg_len;
 };
 
+/* Payload prefix for HBRDP_MSG_AUDIO_FRAME (8 bytes), followed immediately
+ * by (payload_len - 8) bytes of raw Opus packet or interleaved S16LE PCM. */
+struct __attribute__((packed)) hbrdp_audio_hdr {
+  uint32_t sample_rate;   /* [0..3] Hz (e.g. 48000) */
+  uint16_t frame_samples; /* [4..5] samples per channel in this packet (e.g. 480) */
+  uint8_t  channels;      /* [6]    channel count (1 or 2) */
+  uint8_t  bits_per_samp; /* [7]    16 */
+};
+
 /* Client -> Server message types. */
 enum hbrdp_c2s_type {
   HBRDP_C2S_CLIENT_HELLO     = 0x10,
@@ -167,7 +188,7 @@ enum hbrdp_c2s_type {
   HBRDP_C2S_MOUSE_BTN        = 0x14,
   HBRDP_C2S_REQUEST_KEYFRAME = 0x15,
   HBRDP_C2S_PING             = 0x16,
-  /* 0x17 = HBRDP_C2S_AUDIO_CTL (audio-eng) */
+  HBRDP_C2S_AUDIO_CTL        = 0x17,
   HBRDP_C2S_CLIPBOARD        = 0x18,
   HBRDP_C2S_CLIENT_RESIZE    = 0x19,
 };
@@ -226,6 +247,15 @@ struct __attribute__((packed)) hbrdp_c2s_ping {
   uint64_t client_ts_us;
 };
 
+/* 0x17 AUDIO_CTL (4 bytes): client audio enable/mute & codec preference. */
+#define HBRDP_AUDIO_CTL_ENABLE (1u << 0)
+struct __attribute__((packed)) hbrdp_c2s_audio_ctl {
+  uint8_t  type;             /* [0] 0x17 */
+  uint8_t  flags;            /* [1] HBRDP_AUDIO_CTL_* */
+  uint8_t  pref_codec;       /* [2] 0=auto, 1=opus, 2=pcm */
+  uint8_t  reserved;         /* [3] 0 */
+};
+
 /* --- QoL Wire Structs (Locked Contract B) --- */
 
 /* S2C payload for HBRDP_MSG_CLIPBOARD (8-byte header + UTF-8 payload). */
@@ -275,6 +305,7 @@ _Static_assert(sizeof(struct hbrdp_ws_stats) == 32, "hbrdp_ws_stats must be 32 b
 _Static_assert(sizeof(struct hbrdp_mjpeg_slices_hdr) == 4, "hbrdp_mjpeg_slices_hdr must be 4 bytes");
 _Static_assert(sizeof(struct hbrdp_mjpeg_rects_hdr) == 4, "hbrdp_mjpeg_rects_hdr must be 4 bytes");
 _Static_assert(sizeof(struct hbrdp_mjpeg_rect_entry) == 12, "hbrdp_mjpeg_rect_entry must be 12 bytes");
+_Static_assert(sizeof(struct hbrdp_audio_hdr) == 8, "hbrdp_audio_hdr must be 8 bytes");
 _Static_assert(sizeof(struct hbrdp_c2s_hello) == 6, "hbrdp_c2s_hello must be 6 bytes");
 _Static_assert(sizeof(struct hbrdp_c2s_key) == 5, "hbrdp_c2s_key must be 5 bytes");
 _Static_assert(sizeof(struct hbrdp_c2s_mouse_abs) == 7, "hbrdp_c2s_mouse_abs must be 7 bytes");
@@ -282,6 +313,7 @@ _Static_assert(sizeof(struct hbrdp_c2s_mouse_rel) == 7, "hbrdp_c2s_mouse_rel mus
 _Static_assert(sizeof(struct hbrdp_c2s_mouse_btn) == 5, "hbrdp_c2s_mouse_btn must be 5 bytes");
 _Static_assert(sizeof(struct hbrdp_c2s_req_keyframe) == 1, "hbrdp_c2s_req_keyframe must be 1 byte");
 _Static_assert(sizeof(struct hbrdp_c2s_ping) == 9, "hbrdp_c2s_ping must be 9 bytes");
+_Static_assert(sizeof(struct hbrdp_c2s_audio_ctl) == 4, "hbrdp_c2s_audio_ctl must be 4 bytes");
 _Static_assert(sizeof(struct hbrdp_clip_hdr) == 8, "hbrdp_clip_hdr must be 8 bytes");
 _Static_assert(sizeof(struct hbrdp_display_resize_ack) == 12, "hbrdp_display_resize_ack must be 12 bytes");
 _Static_assert(sizeof(struct hbrdp_c2s_clipboard) == 12, "hbrdp_c2s_clipboard must be 12 bytes");

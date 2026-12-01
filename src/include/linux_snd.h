@@ -16,6 +16,8 @@ struct process;
 
 /* "/dev/snd/..." -> minor, or -1 when the path is not an ALSA node. */
 int linux_snd_path_minor(const char *path);
+/* 1 when virtio-sound OR HBRDP virtual ALSA sink is active (0 otherwise). */
+int linux_snd_present(void);
 /* Open-time check: 0, -ENOENT (no device / no such node), -EBUSY (the PCM
  * is single-open). */
 int linux_snd_open(int minor, uint32_t flags);

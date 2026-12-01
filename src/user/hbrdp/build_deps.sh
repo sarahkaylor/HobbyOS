@@ -72,4 +72,29 @@ if [ ! -f "$DEPS_PREFIX/lib/libturbojpeg.a" ]; then
   cmake --install "$BUILD_TMP/lj-build"
 fi
 
+# 4. libopus-1.5.2 (static, low-delay audio streaming codec)
+if [ ! -f "$DEPS_PREFIX/lib/libopus.a" ]; then
+  OPUS_TAR="$BUILD_TMP/opus-1.5.2.tar.gz"
+  OPUS_SHA256="65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1"
+  if [ ! -f "$OPUS_TAR" ]; then
+    curl -fsSL "https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz" -o "$OPUS_TAR"
+  fi
+  echo "$OPUS_SHA256  $OPUS_TAR" | sha256sum -c -
+  rm -rf "$BUILD_TMP/opus-1.5.2" "$BUILD_TMP/opus-build"
+  tar -xzf "$OPUS_TAR" -C "$BUILD_TMP"
+  cmake -S "$BUILD_TMP/opus-1.5.2" -B "$BUILD_TMP/opus-build" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="$DEPS_PREFIX" \
+    -DCMAKE_C_COMPILER=clang \
+    -DCMAKE_SYSROOT="$SYSROOT" \
+    -DCMAKE_C_FLAGS="-O3 -fPIC -mavx2 -mfma" \
+    -DBUILD_SHARED_LIBS=OFF \
+    -DOPUS_BUILD_PROGRAMS=OFF \
+    -DOPUS_BUILD_TESTING=OFF \
+    -DOPUS_INSTALL_PKG_CONFIG_MODULE=OFF \
+    -DOPUS_INSTALL_CMAKE_CONFIG_MODULE=OFF
+  cmake --build "$BUILD_TMP/opus-build" -j"$JOBS"
+  cmake --install "$BUILD_TMP/opus-build"
+fi
+
 echo "[hbrdp] dependencies ready in $DEPS_PREFIX"

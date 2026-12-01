@@ -158,6 +158,52 @@ struct hbrdp_content_size {
 #define HBRDP_IOC_SET_CONTENT_SIZE \
   HBRDP_IOW(HBRDP_IOC_MAGIC, 20u, struct hbrdp_content_size)
 
+/* --- Audio Streaming (Locked Contract A, ioctls 24..27) ----------------- */
+#define HBRDP_AUDIO_FMT_S16LE       1u
+#define HBRDP_AUDIO_FMT_F32LE       2u
+#define HBRDP_AUDIO_RING_BYTES      (256u * 1024u)
+
+/* Flags returned in struct hbrdp_audio_read.out_flags */
+#define HBRDP_AUDIO_FLAG_DISCONT    (1u << 0)
+#define HBRDP_AUDIO_FLAG_FMT_CHANGE (1u << 1)
+#define HBRDP_AUDIO_FLAG_VIRTUAL    (1u << 2)
+
+/* Flags returned in struct hbrdp_audio_info.flags */
+#define HBRDP_AUDIO_INFO_HW_VSND    (1u << 0)
+#define HBRDP_AUDIO_INFO_VIRT_SINK  (1u << 1)
+
+struct hbrdp_audio_info {
+  uint32_t version;
+  uint32_t sample_rate;
+  uint16_t channels;
+  uint16_t format;
+  uint32_t ring_bytes;
+  uint32_t flags;
+  uint32_t active_clients;
+  uint64_t total_frames;
+};
+
+struct hbrdp_audio_read {
+  uint64_t buf_ptr;       /* IN: userspace destination buffer */
+  uint32_t buf_bytes;     /* IN: destination capacity in bytes */
+  uint32_t min_bytes;     /* IN: wake threshold (0 = any available) */
+  uint32_t timeout_ms;    /* IN: 0 = EAGAIN, 0xFFFFFFFF = forever */
+  uint32_t in_flags;      /* IN: reserved (0) */
+  uint32_t bytes_read;    /* OUT: PCM bytes copied to buf_ptr */
+  uint32_t sample_rate;   /* OUT: Hz (e.g. 48000) */
+  uint16_t channels;      /* OUT: channel count (e.g. 2) */
+  uint16_t format;        /* OUT: HBRDP_AUDIO_FMT_* */
+  uint32_t out_flags;     /* OUT: HBRDP_AUDIO_FLAG_* */
+  uint64_t seq;           /* OUT: monotonic audio write sequence */
+  uint64_t timestamp_ns;  /* OUT: CLOCK_MONOTONIC ns of first sample */
+  uint64_t dropped_bytes; /* OUT: cumulative overrun bytes dropped */
+};
+
+#define HBRDP_IOC_AUDIO_GET_INFO HBRDP_IOR(HBRDP_IOC_MAGIC, 24u, struct hbrdp_audio_info)
+#define HBRDP_IOC_AUDIO_START    HBRDP_IO(HBRDP_IOC_MAGIC, 25u)
+#define HBRDP_IOC_AUDIO_STOP     HBRDP_IO(HBRDP_IOC_MAGIC, 26u)
+#define HBRDP_IOC_AUDIO_READ     HBRDP_IOWR(HBRDP_IOC_MAGIC, 27u, struct hbrdp_audio_read)
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(struct hbrdp_rect) == 8, "hbrdp_rect must be 8 bytes");
 _Static_assert(sizeof(struct hbrdp_frame_ex) == 272, "hbrdp_frame_ex must be 272 bytes");
@@ -165,6 +211,8 @@ _Static_assert(sizeof(struct hbrdp_export_bo) == 16, "hbrdp_export_bo must be 16
 _Static_assert(sizeof(struct hbrdp_release_bo) == 16, "hbrdp_release_bo must be 16 bytes");
 _Static_assert(sizeof(struct hbrdp_cap_caps) == 16, "hbrdp_cap_caps must be 16 bytes");
 _Static_assert(sizeof(struct hbrdp_content_size) == 8, "hbrdp_content_size must be 8 bytes");
+_Static_assert(sizeof(struct hbrdp_audio_info) == 32, "hbrdp_audio_info must be 32 bytes");
+_Static_assert(sizeof(struct hbrdp_audio_read) == 64, "hbrdp_audio_read must be 64 bytes");
 #endif
 
 /* Kernel park sentinel (distinct from Linux errnos and LSND/GPU_ABI_PARKED). */
@@ -217,5 +265,23 @@ int  hbrdp_bo_is_pinned(uint64_t bo_id);
 int  hbrdp_publish_zc_bo(uint64_t bo_id, uint32_t bo_offset, uint32_t bo_size,
                          uint32_t w, uint32_t h, uint32_t stride,
                          int is_rgba, uint64_t ts_ns);
+
+/* Audio kernel-internal hooks (src/kernel/hbrdp_audio.c) */
+int  hbrdp_audio_active(void);
+void hbrdp_audio_push_nowake(const void *pcm, uint32_t bytes,
+                             uint32_t sample_rate, uint16_t channels,
+                             uint16_t format, uint64_t ts_ns,
+                             int is_virtual);
+void hbrdp_audio_notify_reset(uint32_t sample_rate, uint16_t channels,
+                              uint16_t format);
+void hbrdp_audio_wake(void);
+void hbrdp_audio_client_init(int client_idx);
+void hbrdp_audio_client_release(int client_idx);
+int  hbrdp_audio_client_readable(int client_idx);
+int  hbrdp_audio_ioctl(struct process *p, int client_idx,
+                       uint32_t req, uint64_t arg);
+#ifdef HBRDP_HOST_TEST
+void hbrdp_audio_host_reset(void);
+#endif
 
 #endif /* HBRDP_H */

@@ -21,6 +21,9 @@ struct hbrdp_srv_cfg {
   struct hbrdp_cap_ctx    *cap;
   struct hbrdp_tls_cfg     tls_cfg;
   struct hbrdp_x11_bridge *x11;
+  /* Audio streaming (Contract B) */
+  int                      audio_enabled;
+  int                      opus_available;
 };
 
 struct hbrdp_stats_snapshot {
@@ -76,5 +79,16 @@ void hbrdp_srv_broadcast_clipboard(struct hbrdp_srv *srv, uint8_t selection,
 void hbrdp_srv_broadcast_resize(struct hbrdp_srv *srv, uint16_t req_id,
                                 uint8_t status, uint16_t width, uint16_t height,
                                 uint16_t max_w, uint16_t max_h);
+
+/* Audio streaming broadcast & client tracking (Contract B). */
+int  hbrdp_srv_active_audio(struct hbrdp_srv *srv, int *want_opus, int *want_pcm);
+int  hbrdp_srv_wait_for_audio(struct hbrdp_srv *srv, int timeout_ms);
+void hbrdp_srv_broadcast_audio(struct hbrdp_srv *srv, uint8_t audio_codec,
+                               uint8_t flags, uint32_t seq,
+                               uint32_t sample_rate, uint16_t frame_samples,
+                               uint8_t channels, uint64_t capture_ts_us,
+                               const uint8_t *payload, uint32_t payload_len);
+void hbrdp_srv_update_audio_stats(struct hbrdp_srv *srv, float audio_kbps,
+                                  uint8_t audio_codec);
 
 #endif /* HBRDP_HTTP_WS_H */

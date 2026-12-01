@@ -6,6 +6,7 @@
   const MSG_HELLO_ACK = 2;
   const MSG_PONG = 3;
   const MSG_STATS = 4;
+  const MSG_AUDIO_FRAME = 5;
   const MSG_CLIPBOARD = 6;
   const MSG_DISPLAY_RESIZE = 7;
 
@@ -25,12 +26,16 @@
   const OP_MOUSE_BTN = 0x14;
   const OP_REQUEST_KEYFRAME = 0x15;
   const OP_PING = 0x16;
+  const OP_AUDIO_CTL = 0x17;
 
   const CAP_WEBCODECS = 1 << 0;
   const CAP_WASM_SIMD = 1 << 1;
+  const CAP_AUDIO_OPUS = 1 << 2;
+  const CAP_AUDIO_PCM = 1 << 3;
   const CAP_CLIPBOARD = 1 << 4;
   const CAP_RESIZE = 1 << 5;
   const CAP_DIRTY_RECTS = 1 << 6;
+  const AUDIO_CTL_ENABLE = 1 << 0;
 
   const ABS_MAX = 32767;
 
@@ -105,6 +110,9 @@
     hudRtt: document.getElementById('hud-rtt'),
     hudBitrate: document.getElementById('hud-bitrate'),
     hudRes: document.getElementById('hud-res'),
+    hudAudio: document.getElementById('hud-audio'),
+    btnAudioMute: document.getElementById('btn-audio-mute'),
+    audioVolume: document.getElementById('audio-volume'),
     btnPointerLock: document.getElementById('btn-pointer-lock'),
     btnFullscreen: document.getElementById('btn-fullscreen'),
     btnCodecToggle: document.getElementById('btn-codec-toggle'),
@@ -135,6 +143,22 @@
     partialFrames: 0,
     zeroCopyFrames: 0,
     serverCaps: 0,
+    /* Audio telemetry (Contract B) */
+    audioCodec: 'none',
+    audioState: 'idle',
+    audioSampleRate: 0,
+    audioChannels: 0,
+    audioPacketsRx: 0,
+    audioFramesDecoded: 0,
+    audioFramesPlayed: 0,
+    audioBufferMs: 0,
+    audioUnderruns: 0,
+    audioOverruns: 0,
+    audioBitrateKbps: 0,
+    audioRmsDb: -100,
+    audioPeakHz: 0,
+    audioMuted: false,
+    audioVolume: 1.0,
   };
   window.__hbrdpMetrics = metrics;
 
@@ -305,6 +329,8 @@
         this.streamH = h;
         this.canvas.width = w;
         this.canvas.height = h;
+        this.yuvAllocatedW = 0;
+        this.yuvAllocatedH = 0;
         this.fitToViewport();
       }
     }
@@ -497,6 +523,7 @@
   /* ---- Application State ---- */
   let wasm = null;
   let renderer = null;
+  let audioPlayer = null;
   let ws = null;
   let reconnectTimer = null;
   let pingTimer = null;
@@ -594,6 +621,30 @@
     el.hudRtt.textContent = metrics.rttMs > 0 ? `${metrics.rttMs.toFixed(2)} ms` : '- ms';
     el.hudBitrate.textContent = `${metrics.bitrateMbps.toFixed(2)} Mbps`;
     el.hudRes.textContent = metrics.width > 0 ? `${metrics.width}x${metrics.height}` : '-';
+
+    if (audioPlayer) {
+      const as = audioPlayer.getStats();
+      Object.assign(metrics, as);
+      if (el.hudAudio) {
+        if (as.audioState === 'playing') {
+          el.hudAudio.textContent = `${as.audioCodec.toUpperCase()} ${as.audioBufferMs.toFixed(0)}ms ${as.audioBitrateKbps.toFixed(0)}k`;
+        } else if (as.audioState === 'suspended') {
+          el.hudAudio.textContent = 'Click to unlock';
+        } else if (as.audioState === 'muted') {
+          el.hudAudio.textContent = 'Muted';
+        } else {
+          el.hudAudio.textContent = 'Idle';
+        }
+      }
+      if (el.btnAudioMute) {
+        const suspended = as.audioState === 'suspended' && !as.audioMuted;
+        el.btnAudioMute.classList.toggle('hud-btn-warn', suspended);
+        el.btnAudioMute.classList.toggle('active', !as.audioMuted && !suspended);
+        el.btnAudioMute.textContent = as.audioMuted
+          ? 'Audio: Muted'
+          : (suspended ? 'Audio: Unlock' : 'Audio: On');
+      }
+    }
   }
 
   /* ---- WebSocket Binary TX ---- */
@@ -605,6 +656,16 @@
     return false;
   }
 
+  function sendAudioCtl(enable, prefCodec = 0) {
+    const buf = new ArrayBuffer(4);
+    const dv = new DataView(buf);
+    dv.setUint8(0, OP_AUDIO_CTL);
+    dv.setUint8(1, enable ? AUDIO_CTL_ENABLE : 0);
+    dv.setUint8(2, prefCodec & 0xFF);
+    dv.setUint8(3, 0);
+    sendBinary(buf);
+  }
+
   function sendClientHello() {
     const buf = new ArrayBuffer(6);
     const dv = new DataView(buf);
@@ -613,8 +674,13 @@
     if (pref === CODEC_AUTO && enginePref === 'wasm-simd') {
       pref = CODEC_MJPEG;
     }
+    const audioCaps = audioPlayer
+      ? ((audioPlayer.caps.opus && !audioPlayer.opusBroken ? CAP_AUDIO_OPUS : 0) |
+         (audioPlayer.caps.pcm ? CAP_AUDIO_PCM : 0))
+      : 0;
     const caps = (wantWebCodecs ? CAP_WEBCODECS : 0) |
                  (wasm && wasm.simdEnabled ? CAP_WASM_SIMD : 0) |
+                 audioCaps |
                  CAP_CLIPBOARD | CAP_RESIZE | CAP_DIRTY_RECTS;
     dv.setUint8(0, OP_CLIENT_HELLO);
     dv.setUint8(1, pref);
@@ -894,6 +960,13 @@
       return;
     }
 
+    if (hdr.type === MSG_AUDIO_FRAME) {
+      if (audioPlayer) {
+        audioPlayer.handlePacket(hdr, wasm.getPayloadSlice(hdr.payloadLen));
+      }
+      return;
+    }
+
     const payload = wasm.getPayloadSlice(hdr.payloadLen);
     const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
 
@@ -920,6 +993,13 @@
         window.__hbrdpQolHooks.onClipboard(hdr, payload);
       }
     } else if (hdr.type === MSG_DISPLAY_RESIZE) {
+      if (payload.byteLength >= 3) {
+        const status = dv.getUint8(2);
+        if ((status === 0 || status === 1) && renderer) {
+          renderer.yuvAllocatedW = 0;
+          renderer.yuvAllocatedH = 0;
+        }
+      }
       if (window.__hbrdpQolHooks && window.__hbrdpQolHooks.onDisplayResize) {
         window.__hbrdpQolHooks.onDisplayResize(hdr, payload);
       }
@@ -938,6 +1018,7 @@
     }
     releaseAllInputs();
     resetVideoDecoder();
+    if (audioPlayer) audioPlayer.reset();
     if (ws) {
       try {
         ws.onclose = null;
@@ -969,6 +1050,9 @@
         wasm.resetStats();
       }
       sendClientHello();
+      if (audioPlayer && (audioPlayer.muted || audioPlayer.prefCodec !== 0)) {
+        sendAudioCtl(!audioPlayer.muted, audioPlayer.prefCodec);
+      }
       sendPing();
       pingTimer = setInterval(sendPing, 1000);
       if (window.__hbrdpQolHooks && window.__hbrdpQolHooks.onWsState) {
@@ -1240,6 +1324,33 @@
     returnFocusToCanvas(e.currentTarget);
   });
 
+  if (el.btnAudioMute) {
+    el.btnAudioMute.addEventListener('click', (e) => {
+      if (audioPlayer) {
+        if (!audioPlayer.muted && audioPlayer.getAudioState() === 'suspended') {
+          audioPlayer.unlock();
+        } else {
+          audioPlayer.setMuted(!audioPlayer.muted);
+        }
+      }
+      returnFocusToCanvas(e.currentTarget);
+    });
+  }
+
+  if (el.audioVolume) {
+    el.audioVolume.addEventListener('input', (e) => {
+      if (!audioPlayer) return;
+      const v = Number(e.target.value) / 100;
+      audioPlayer.setVolume(v);
+      if (v > 0 && audioPlayer.muted) {
+        audioPlayer.setMuted(false);
+      }
+    });
+    el.audioVolume.addEventListener('change', (e) => {
+      returnFocusToCanvas(e.currentTarget);
+    });
+  }
+
   /* ---- Input Passthrough (Keyboard + Abs/Rel Mouse) ---- */
   function isInputActive() {
     return (
@@ -1385,6 +1496,14 @@
       showScreen('loading');
       setAuthError(el.loadingError, `Failed to load WASM SIMD decoder: ${err.message}`);
       return;
+    }
+
+    if (typeof window.HbrdpAudioPlayer === 'function') {
+      audioPlayer = new window.HbrdpAudioPlayer({
+        onAudioCtl: (enable, prefCodec) => sendAudioCtl(enable, prefCodec),
+      });
+      window.__hbrdpAudio = audioPlayer;
+      await audioPlayer.detectCapabilities();
     }
 
     hudTimer = setInterval(updateHudNumbers, 250);
