@@ -49,6 +49,7 @@ LIBS=(
 SRCS=(
   "$HERE/auth.c"
   "$HERE/tls.c"
+  "$HERE/dirty_rect.c"
   "$HERE/enc.c"
   "$HERE/capture.c"
   "$HERE/http_ws.c"
@@ -58,7 +59,7 @@ SRCS=(
   "${SRCS[@]}" "$HERE/main.c" "${LIBS[@]}" -o "$OUT_DIR/hbrdpd"
 
 "$CC" "${CFLAGS[@]}" "${LDFLAGS[@]}" \
-  "$HERE/auth.c" "$HERE/enc.c" "$HERE/capture.c" "$HERE/hbrdp_test.c" \
+  "$HERE/auth.c" "$HERE/dirty_rect.c" "$HERE/enc.c" "$HERE/capture.c" "$HERE/hbrdp_test.c" \
   "${LIBS[@]}" -o "$OUT_DIR/hbrdp_test"
 
 llvm-strip --strip-debug "$OUT_DIR/hbrdpd" 2>/dev/null || true

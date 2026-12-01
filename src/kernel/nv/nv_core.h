@@ -276,6 +276,8 @@ int  nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
                           uint64_t sig_sem_va, uint64_t sig_sem_val,
                           int trigger_msi, uint64_t *seqno_out);
 int  nv_chan_selftest_ce(void);
+uint32_t nv_chan_nvenc_count(void);
+void nv_drm_register_hbrdp(void);
 void nv_chan_dump_active_debug(void);
 int  nv_gart_l2_cached_enabled(void);
 void nv_gart_l2_cached_set(int enable);

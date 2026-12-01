@@ -33,6 +33,7 @@ struct virtio_input_event {
 extern void hbrdp_host_bind_fd(int fd, void *priv);
 extern void hbrdp_host_reset(void);
 extern int hbrdp_host_slot_pins(int slot);
+extern uint64_t hbrdp_host_last_copy_bytes(void);
 
 static uint32_t g_fake_fb[1920 * 1080];
 static int g_poll_notifies = 0;
@@ -348,10 +349,204 @@ static void test_mt_no_tear(void) {
   hbrdp_host_bind_fd(0, NULL);
 }
 
+/* --- Mock GPU ops for Zero-Copy BO lifecycle host tests ----------------- */
+static uint64_t g_mock_last_export_id = 0;
+static uint64_t g_mock_last_unref_id = 0;
+static int g_mock_unref_count = 0;
+static int g_mock_export_count = 0;
+
+static int mock_gpu_export_fd(struct process *p, uint64_t bo_id,
+                              int32_t *fd_out, uint32_t *size_out) {
+  (void)p;
+  g_mock_last_export_id = bo_id;
+  g_mock_export_count++;
+  *fd_out = 42;
+  *size_out = 1280u * 720u * 4u;
+  return 0;
+}
+
+static void mock_gpu_bo_unref(uint64_t bo_id) {
+  g_mock_last_unref_id = bo_id;
+  g_mock_unref_count++;
+}
+
+static uint32_t mock_gpu_get_caps(void) {
+  return HBRDP_KCAP_ZC_BO | HBRDP_KCAP_GPU_CE_DMA | HBRDP_KCAP_NVENC_HW;
+}
+
+static void test_contract_a_extensions(void) {
+  assert(sizeof(struct hbrdp_rect) == 8);
+  assert(sizeof(struct hbrdp_frame_ex) == 272);
+  assert(sizeof(struct hbrdp_export_bo) == 16);
+  assert(sizeof(struct hbrdp_release_bo) == 16);
+  assert(sizeof(struct hbrdp_cap_caps) == 16);
+
+  assert(HBRDP_IOC_WAIT_FRAME_EX == ((3u << 30) | (272u << 16) | (0x48u << 8) | 10u));
+  assert(HBRDP_IOC_EXPORT_BO == ((3u << 30) | (16u << 16) | (0x48u << 8) | 11u));
+  assert(HBRDP_IOC_GET_CAPS == ((2u << 30) | (16u << 16) | (0x48u << 8) | 12u));
+  assert(HBRDP_IOC_RELEASE_BO == ((1u << 30) | (16u << 16) | (0x48u << 8) | 13u));
+}
+
+static void test_dirty_rect_tile_catchup_and_accumulation(void) {
+  reset_all();
+  void *priv = NULL;
+  assert(hbrdp_file_open(NULL, &priv) == 0);
+  hbrdp_host_bind_fd(0, priv);
+
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_START_CAPTURE, 0) == 0);
+  struct vm_object *obj = hbrdp_file_vm_object(priv);
+  assert(obj != NULL);
+  uint32_t slot_sz = 1920u * 1080u * 4u;
+
+  /* Frame 1 (seed): WAIT_FRAME_EX returns full frame */
+  struct hbrdp_frame_ex ex = {0};
+  ex.last_seq = 0;
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_WAIT_FRAME_EX, (uint64_t)(uintptr_t)&ex) == 0);
+  assert(ex.seq == 1);
+  assert((ex.frame_flags & HBRDP_FFLAG_FULL_FRAME) != 0);
+  assert(ex.tile_cols == 30 && ex.tile_rows == 17);
+
+  /* Warm up all 3 ring slots with 2 small updates (slots 1 and 2 start cold -> full copy) */
+  uint32_t rel = ex.slot_idx;
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_RELEASE_FRAME, (uint64_t)(uintptr_t)&rel) == 0);
+
+  struct hbrdp_rect warm = {64, 64, 32, 32};
+  hbrdp_capture_fb_rects_batch(g_fake_fb, 1920, 1080, &warm, 1); /* slot 1 */
+  hbrdp_capture_fb_rects_batch(g_fake_fb, 1920, 1080, &warm, 1); /* slot 2 */
+  /* Consume accumulated frames before testing warm partial copy */
+  ex.last_seq = 1;
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_WAIT_FRAME_EX, (uint64_t)(uintptr_t)&ex) == 0);
+  assert(ex.seq == 3);
+  rel = ex.slot_idx;
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_RELEASE_FRAME, (uint64_t)(uintptr_t)&rel) == 0);
+
+  /* Now all 3 slots are warm! Issue 2 disjoint small rects BEFORE client wakes up. */
+  g_fake_fb[128 * 1920 + 128] = 0xFFCAFE01u;
+  struct hbrdp_rect rA = {128, 128, 32, 32};
+  hbrdp_capture_fb_rects_batch(g_fake_fb, 1920, 1080, &rA, 1);
+  /* Warm slot copy must be <= 64*64*4 (16 KiB) + warmup tile (at most 2 tiles = 32 KiB << 8.3 MiB)! */
+  assert(hbrdp_host_last_copy_bytes() <= 64u * 64u * 4u * 2u);
+
+  g_fake_fb[512 * 1920 + 1024] = 0xFFBEEF02u;
+  struct hbrdp_rect rB = {1024, 512, 48, 48};
+  hbrdp_capture_fb_rects_batch(g_fake_fb, 1920, 1080, &rB, 1);
+  /* Second warm slot catches up both rA and rB (at most 3 tiles = 48 KiB << 8.3 MiB)! */
+  assert(hbrdp_host_last_copy_bytes() <= 64u * 64u * 4u * 3u);
+
+  /* Client wakes up: MUST receive BOTH rA and rB accumulated without losing rA! */
+  memset(&ex, 0, sizeof(ex));
+  ex.last_seq = 3;
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_WAIT_FRAME_EX, (uint64_t)(uintptr_t)&ex) == 0);
+  assert(ex.seq == 5);
+  assert((ex.frame_flags & HBRDP_FFLAG_FULL_FRAME) == 0);
+  assert(ex.rect_count == 2);
+  /* Verify both dirty pixels are coherent in the pinned slot! */
+  uint32_t *slot_ptr = (uint32_t *)(obj->backing + (uint64_t)ex.slot_idx * slot_sz);
+  assert(slot_ptr[128 * 1920 + 128] == 0xFFCAFE01u);
+  assert(slot_ptr[512 * 1920 + 1024] == 0xFFBEEF02u);
+
+  /* FORCE_CUR returns same seq immediately as full frame */
+  memset(&ex, 0, sizeof(ex));
+  ex.last_seq = 5;
+  ex.wait_flags = HBRDP_WAIT_F_FORCE_CUR;
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_WAIT_FRAME_EX, (uint64_t)(uintptr_t)&ex) == 0);
+  assert(ex.seq == 5);
+  assert((ex.frame_flags & HBRDP_FFLAG_FULL_FRAME) != 0);
+
+  hbrdp_file_release(priv);
+  hbrdp_host_bind_fd(0, NULL);
+}
+
+static void test_zero_copy_bo_lifecycle(void) {
+  reset_all();
+  g_mock_last_export_id = 0;
+  g_mock_last_unref_id = 0;
+  g_mock_unref_count = 0;
+  g_mock_export_count = 0;
+
+  struct hbrdp_gpu_ops ops = {
+    .bo_export_fd = mock_gpu_export_fd,
+    .bo_unref = mock_gpu_bo_unref,
+    .get_caps = mock_gpu_get_caps,
+  };
+  hbrdp_register_gpu_ops(&ops);
+
+  void *priv = NULL;
+  assert(hbrdp_file_open(NULL, &priv) == 0);
+  hbrdp_host_bind_fd(0, priv);
+
+  /* GET_CAPS advertises dirty rects + GPU ZC + CE + NVENC probe */
+  struct hbrdp_cap_caps caps = {0};
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_GET_CAPS, (uint64_t)(uintptr_t)&caps) == 0);
+  assert((caps.caps & HBRDP_KCAP_DIRTY_RECTS) != 0);
+  assert((caps.caps & HBRDP_KCAP_ZC_BO) != 0);
+  assert((caps.caps & HBRDP_KCAP_GPU_CE_DMA) != 0);
+  assert((caps.caps & HBRDP_KCAP_NVENC_HW) != 0);
+  assert(caps.tile_size == 64u && caps.max_rects == 16u);
+
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_START_CAPTURE, 0) == 0);
+
+  /* First WAIT_FRAME_EX(ALLOW_ZC) consumes seed frame and enables ZC capture */
+  struct hbrdp_frame_ex ex = {0};
+  ex.wait_flags = HBRDP_WAIT_F_ALLOW_ZC;
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_WAIT_FRAME_EX, (uint64_t)(uintptr_t)&ex) == 0);
+  assert(hbrdp_zc_capture_active() == 1);
+  assert(hbrdp_prefer_ce_active() == 0);
+
+  /* Publish zero-copy RGBA BO #1 */
+  uint64_t bo1 = (1ULL << 32) | 7ULL;
+  assert(hbrdp_publish_zc_bo(bo1, 0, 1280u * 720u * 4u, 1280, 720, 1280 * 4, 1, 99999ULL) == 0);
+  assert(hbrdp_bo_is_pinned(bo1) == 0); /* not yet pinned by client */
+
+  memset(&ex, 0, sizeof(ex));
+  ex.last_seq = 1;
+  ex.wait_flags = HBRDP_WAIT_F_ALLOW_ZC;
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_WAIT_FRAME_EX, (uint64_t)(uintptr_t)&ex) == 0);
+  assert(ex.seq == 2 && ex.is_3d == 1);
+  assert((ex.frame_flags & HBRDP_FFLAG_ZERO_COPY_BO) != 0);
+  assert((ex.frame_flags & HBRDP_FFLAG_RGBA_ORDER) != 0);
+  assert(ex.zc_bo_id == bo1);
+  assert(hbrdp_bo_is_pinned(bo1) == 1);
+
+  /* EXPORT_BO succeeds for active bo1 and rejects unknown bo */
+  struct hbrdp_export_bo eb = { .bo_id = bo1, .fd = -1, .size = 0 };
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_EXPORT_BO, (uint64_t)(uintptr_t)&eb) == 0);
+  assert(eb.fd == 42 && eb.size == 1280u * 720u * 4u && g_mock_export_count == 1);
+
+  struct hbrdp_export_bo eb_bad = { .bo_id = (9ULL << 32) | 99ULL, .fd = -1, .size = 0 };
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_EXPORT_BO, (uint64_t)(uintptr_t)&eb_bad) == -ENOENT);
+
+  /* Publish BO #2 while client still pins BO #1: bo1 must stay alive until RELEASE_BO */
+  uint64_t bo2 = (2ULL << 32) | 8ULL;
+  assert(hbrdp_publish_zc_bo(bo2, 0, 1280u * 720u * 4u, 1280, 720, 1280 * 4, 0, 100000ULL) == 0);
+  assert(g_mock_unref_count == 0);
+
+  struct hbrdp_release_bo rb = { .bo_id = bo1, .reserved = 0 };
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_RELEASE_BO, (uint64_t)(uintptr_t)&rb) == 0);
+  assert(hbrdp_bo_is_pinned(bo1) == 0);
+  assert(g_mock_unref_count == 1 && g_mock_last_unref_id == bo1);
+
+  /* PREFER_CE switches mode cleanly */
+  memset(&ex, 0, sizeof(ex));
+  ex.last_seq = 3;
+  ex.wait_flags = HBRDP_WAIT_F_PREFER_CE;
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_WAIT_FRAME_EX, (uint64_t)(uintptr_t)&ex) == -EAGAIN);
+  assert(hbrdp_prefer_ce_active() == 1);
+  assert(hbrdp_zc_capture_active() == 0);
+
+  /* Releasing client drops bo2 ref cleanly with zero leaks */
+  hbrdp_file_release(priv);
+  hbrdp_host_bind_fd(0, NULL);
+  assert(g_mock_unref_count == 2 && g_mock_last_unref_id == bo2);
+}
+
 int main(void) {
   test_abi_contract();
+  test_contract_a_extensions();
   test_lifecycle_and_refcount();
   test_triple_buffer_pinning_and_3d_swizzle();
+  test_dirty_rect_tile_catchup_and_accumulation();
+  test_zero_copy_bo_lifecycle();
   test_input_injection();
   test_mt_no_tear();
   printf("hbrdp_test_host: ALL PASSED\n");

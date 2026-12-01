@@ -27,6 +27,7 @@
 
 #include "virtio_gpu.h"
 #include "display_mode.h"
+#include "hbrdp.h"
 #include "lock.h"
 #include "kline.h"
 #include "arch/cpu.h"
@@ -582,10 +583,21 @@ void virtio_gpu_flush_rects(const struct virtio_gpu_xrect *rects, int count) {
   if (count > 32)
     count = 32; /* defensive; SYS_FLUSH_FB_RECTS validates 0..32 */
 
+  struct hbrdp_rect hrects[32];
+  uint32_t hcnt = 0;
+  int hbrdp_cap = hbrdp_capture_active();
+
   for (int i = 0; i < count; i++) {
     struct virtio_gpu_xrect r;
     if (!virtio_gpu_rect_clamp(&rects[i], &r))
       continue;
+    if (hbrdp_cap && hcnt < 32u) {
+      hrects[hcnt].x = (uint16_t)r.x;
+      hrects[hcnt].y = (uint16_t)r.y;
+      hrects[hcnt].w = (uint16_t)r.w;
+      hrects[hcnt].h = (uint16_t)r.h;
+      hcnt++;
+    }
 
     struct virtio_gpu_ctrl_hdr resp;
 
@@ -598,7 +610,7 @@ void virtio_gpu_flush_rects(const struct virtio_gpu_xrect *rects, int count) {
     transfer.offset = virtio_gpu_rect_transfer_offset(r.x, r.y);
     transfer.resource_id = 1;
     if (virtio_gpu_do_cmd(&transfer, sizeof(transfer), &resp, sizeof(resp)) != 0)
-      return;
+      break;
 
     struct virtio_gpu_resource_flush flush = {0};
     flush.hdr.type = VIRTIO_GPU_CMD_RESOURCE_FLUSH;
@@ -608,7 +620,11 @@ void virtio_gpu_flush_rects(const struct virtio_gpu_xrect *rects, int count) {
     flush.r.height = (uint32_t)r.h;
     flush.resource_id = 1;
     if (virtio_gpu_do_cmd(&flush, sizeof(flush), &resp, sizeof(resp)) != 0)
-      return;
+      break;
+  }
+
+  if (hbrdp_cap && hcnt > 0) {
+    hbrdp_capture_fb_rects_batch(framebuffer, GPU_FB_W, GPU_FB_H, hrects, hcnt);
   }
 }
 

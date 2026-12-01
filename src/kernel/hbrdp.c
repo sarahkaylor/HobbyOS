@@ -167,6 +167,7 @@ extern int virtio_input_inject_events(const struct virtio_input_event *evs, int 
 #define HBRDP_MAX_RETIRED_OBJS   4
 #define HBRDP_MAX_WAIT_DEADLINES 16
 #define HBRDP_WAIT_SLICE_US      250000ULL
+#define HBRDP_ZC_REF_MAX         16
 
 struct hbrdp_slot_meta {
   uint64_t seq;
@@ -179,6 +180,24 @@ struct hbrdp_slot_meta {
   uint32_t dirty_w;
   uint32_t dirty_h;
   uint32_t is_3d;
+  uint32_t frame_flags;
+};
+
+struct hbrdp_zc_meta {
+  uint64_t seq;
+  uint64_t timestamp_ns;
+  uint64_t bo_id;
+  uint32_t bo_offset;
+  uint32_t bo_size;
+  uint32_t width;
+  uint32_t height;
+  uint32_t stride;
+  uint32_t is_rgba;
+};
+
+struct hbrdp_zc_ref {
+  uint64_t bo_id;
+  uint32_t pins;
 };
 
 struct hbrdp_client {
@@ -186,6 +205,17 @@ struct hbrdp_client {
   int pinned_slot;
   uint32_t started_refs;
   uint64_t last_acked_seq;
+  /* Dirty-rect & zero-copy per-client state */
+  uint64_t pinned_zc_bo_id;
+  uint8_t  has_waited;
+  uint8_t  allow_zc;
+  uint8_t  prefer_ce;
+  uint8_t  dirty_full;
+  uint32_t last_w;
+  uint32_t last_h;
+  uint16_t dirty_rect_count;
+  struct hbrdp_rect dirty_rects[HBRDP_MAX_DIRTY_RECTS];
+  uint64_t dirty_tiles[HBRDP_TILE_WORDS];
 };
 
 struct hbrdp_wait_deadline {
@@ -196,6 +226,8 @@ struct hbrdp_wait_deadline {
   uint64_t last_seq;
   uint64_t deadline_us;
 };
+
+static struct hbrdp_gpu_ops g_gpu_ops;
 
 static struct {
   int init_done;
@@ -208,13 +240,26 @@ static struct {
   struct hbrdp_slot_meta slot_meta[HBRDP_NUM_SLOTS];
   uint32_t slot_pins[HBRDP_NUM_SLOTS];
   uint32_t slot_writing[HBRDP_NUM_SLOTS];
+  uint64_t slot_stale_tiles[HBRDP_NUM_SLOTS][HBRDP_TILE_WORDS];
+  uint32_t slot_last_w[HBRDP_NUM_SLOTS];
+  uint32_t slot_last_h[HBRDP_NUM_SLOTS];
+  uint32_t cur_w;
+  uint32_t cur_h;
   uint32_t active_writers;
   int latest_slot;
+  int latest_is_zc;
   uint64_t latest_seq;
+  struct hbrdp_zc_meta zc_latest;
+  struct hbrdp_zc_ref zc_refs[HBRDP_ZC_REF_MAX];
+  int zc_active;
+  int prefer_ce_active;
   struct vm_object *retired_objs[HBRDP_MAX_RETIRED_OBJS];
   int retired_count;
   struct hbrdp_client clients[HBRDP_MAX_CLIENTS];
   struct hbrdp_wait_deadline wait_deadlines[HBRDP_MAX_WAIT_DEADLINES];
+#ifdef HBRDP_HOST_TEST
+  uint64_t host_last_copy_bytes;
+#endif
 #ifndef HBRDP_HOST_TEST
   struct pid_mask waiters;
   struct pid_mask parked;
@@ -222,6 +267,205 @@ static struct {
 } g_hbrdp = {
   .latest_slot = -1,
 };
+
+/* --- Tile-mask, dirty-rect coalescing & zero-copy BO ref helpers -------- */
+
+static inline uint32_t hbrdp_tile_cols(uint32_t w) {
+  uint32_t c = (w + HBRDP_TILE_SIZE - 1u) / HBRDP_TILE_SIZE;
+  return c > 32u ? 32u : c;
+}
+
+static inline uint32_t hbrdp_tile_rows(uint32_t h) {
+  uint32_t r = (h + HBRDP_TILE_SIZE - 1u) / HBRDP_TILE_SIZE;
+  return r > 32u ? 32u : r;
+}
+
+static void hbrdp_tile_mask_clear(uint64_t mask[HBRDP_TILE_WORDS]) {
+  for (uint32_t i = 0; i < HBRDP_TILE_WORDS; i++) mask[i] = 0ULL;
+}
+
+static void hbrdp_tile_mask_fill_all(uint64_t mask[HBRDP_TILE_WORDS],
+                                     uint32_t w, uint32_t h) {
+  uint32_t total = hbrdp_tile_cols(w) * hbrdp_tile_rows(h);
+  if (total > HBRDP_TILE_WORDS * 64u) total = HBRDP_TILE_WORDS * 64u;
+  for (uint32_t i = 0; i < HBRDP_TILE_WORDS; i++) {
+    uint32_t base = i * 64u;
+    if (base >= total) {
+      mask[i] = 0ULL;
+    } else if (total - base >= 64u) {
+      mask[i] = ~0ULL;
+    } else {
+      mask[i] = (1ULL << (total - base)) - 1ULL;
+    }
+  }
+}
+
+static void hbrdp_tile_mask_set_all_ones(uint64_t mask[HBRDP_TILE_WORDS]) {
+  for (uint32_t i = 0; i < HBRDP_TILE_WORDS; i++) mask[i] = ~0ULL;
+}
+
+static void hbrdp_tile_mask_or(uint64_t dst[HBRDP_TILE_WORDS],
+                               const uint64_t src[HBRDP_TILE_WORDS]) {
+  for (uint32_t i = 0; i < HBRDP_TILE_WORDS; i++) dst[i] |= src[i];
+}
+
+static int hbrdp_tile_mask_is_all(const uint64_t mask[HBRDP_TILE_WORDS],
+                                  uint32_t w, uint32_t h) {
+  uint32_t total = hbrdp_tile_cols(w) * hbrdp_tile_rows(h);
+  if (total == 0) return 1;
+  if (total > HBRDP_TILE_WORDS * 64u) total = HBRDP_TILE_WORDS * 64u;
+  for (uint32_t i = 0; i < HBRDP_TILE_WORDS; i++) {
+    uint32_t base = i * 64u;
+    if (base >= total) break;
+    uint64_t expect = (total - base >= 64u) ? ~0ULL
+                                            : ((1ULL << (total - base)) - 1ULL);
+    if ((mask[i] & expect) != expect) return 0;
+  }
+  return 1;
+}
+
+static void hbrdp_tile_mask_add_rect(uint64_t mask[HBRDP_TILE_WORDS],
+                                     uint32_t w, uint32_t h,
+                                     const struct hbrdp_rect *r) {
+  if (!r || r->w == 0 || r->h == 0 || w == 0 || h == 0) return;
+  uint32_t cols = hbrdp_tile_cols(w);
+  uint32_t rows = hbrdp_tile_rows(h);
+  uint32_t tx0 = r->x / HBRDP_TILE_SIZE;
+  uint32_t ty0 = r->y / HBRDP_TILE_SIZE;
+  uint32_t tx1 = ((uint32_t)r->x + (uint32_t)r->w - 1u) / HBRDP_TILE_SIZE;
+  uint32_t ty1 = ((uint32_t)r->y + (uint32_t)r->h - 1u) / HBRDP_TILE_SIZE;
+  if (tx1 >= cols) tx1 = cols - 1u;
+  if (ty1 >= rows) ty1 = rows - 1u;
+  for (uint32_t ty = ty0; ty <= ty1; ty++) {
+    for (uint32_t tx = tx0; tx <= tx1; tx++) {
+      uint32_t idx = ty * cols + tx;
+      if (idx < HBRDP_TILE_WORDS * 64u)
+        mask[idx >> 6] |= (1ULL << (idx & 63u));
+    }
+  }
+}
+
+static int hbrdp_coalesce_rect_into(struct hbrdp_rect *arr, uint16_t *cnt,
+                                    const struct hbrdp_rect *r) {
+  if (!r || r->w == 0 || r->h == 0) return 1;
+  uint32_t rx0 = r->x, ry0 = r->y;
+  uint32_t rx1 = rx0 + r->w, ry1 = ry0 + r->h;
+  /* Merge with any existing rect that overlaps or sits within 16px margin. */
+  for (uint16_t i = 0; i < *cnt; i++) {
+    uint32_t ax0 = arr[i].x, ay0 = arr[i].y;
+    uint32_t ax1 = ax0 + arr[i].w, ay1 = ay0 + arr[i].h;
+    if (rx0 <= ax1 + 16u && ax0 <= rx1 + 16u &&
+        ry0 <= ay1 + 16u && ay0 <= ry1 + 16u) {
+      uint32_t nx0 = rx0 < ax0 ? rx0 : ax0;
+      uint32_t ny0 = ry0 < ay0 ? ry0 : ay0;
+      uint32_t nx1 = rx1 > ax1 ? rx1 : ax1;
+      uint32_t ny1 = ry1 > ay1 ? ry1 : ay1;
+      arr[i].x = (uint16_t)nx0;
+      arr[i].y = (uint16_t)ny0;
+      arr[i].w = (uint16_t)(nx1 - nx0);
+      arr[i].h = (uint16_t)(ny1 - ny0);
+      return 1;
+    }
+  }
+  if (*cnt < HBRDP_MAX_DIRTY_RECTS) {
+    arr[(*cnt)++] = *r;
+    return 1;
+  }
+  return 0;
+}
+
+static void hbrdp_unref_bo_list(const uint64_t *ids, int n) {
+  void (*unref_fn)(uint64_t) = __atomic_load_n(&g_gpu_ops.bo_unref, __ATOMIC_ACQUIRE);
+  if (!unref_fn) return;
+  for (int i = 0; i < n; i++) {
+    if (ids[i] != 0)
+      unref_fn(ids[i]);
+  }
+}
+
+static int hbrdp_zc_ref_add_locked(uint64_t bo_id, uint64_t *unref_list,
+                                   int *unref_cnt, int unref_cap) {
+  if (bo_id == 0) return -EINVAL;
+  int empty = -1;
+  for (int i = 0; i < HBRDP_ZC_REF_MAX; i++) {
+    if (g_hbrdp.zc_refs[i].pins > 0 && g_hbrdp.zc_refs[i].bo_id == bo_id) {
+      g_hbrdp.zc_refs[i].pins++;
+      /* Table already holds the single GPU ref; drop caller's redundant ref outside lock. */
+      if (*unref_cnt < unref_cap) unref_list[(*unref_cnt)++] = bo_id;
+      return 0;
+    }
+    if (g_hbrdp.zc_refs[i].pins == 0 && empty < 0)
+      empty = i;
+  }
+  if (empty < 0) {
+    if (*unref_cnt < unref_cap) unref_list[(*unref_cnt)++] = bo_id;
+    return -ENOSPC;
+  }
+  g_hbrdp.zc_refs[empty].bo_id = bo_id;
+  g_hbrdp.zc_refs[empty].pins = 1;
+  return 0;
+}
+
+static int hbrdp_zc_ref_pin_existing_locked(uint64_t bo_id) {
+  if (bo_id == 0) return -EINVAL;
+  for (int i = 0; i < HBRDP_ZC_REF_MAX; i++) {
+    if (g_hbrdp.zc_refs[i].pins > 0 && g_hbrdp.zc_refs[i].bo_id == bo_id) {
+      g_hbrdp.zc_refs[i].pins++;
+      return 0;
+    }
+  }
+  return -ENOENT;
+}
+
+static void hbrdp_zc_ref_drop_locked(uint64_t bo_id, uint64_t *unref_list,
+                                     int *unref_cnt, int unref_cap) {
+  if (bo_id == 0) return;
+  for (int i = 0; i < HBRDP_ZC_REF_MAX; i++) {
+    if (g_hbrdp.zc_refs[i].pins > 0 && g_hbrdp.zc_refs[i].bo_id == bo_id) {
+      g_hbrdp.zc_refs[i].pins--;
+      if (g_hbrdp.zc_refs[i].pins == 0) {
+        g_hbrdp.zc_refs[i].bo_id = 0;
+        if (*unref_cnt < unref_cap) unref_list[(*unref_cnt)++] = bo_id;
+      }
+      return;
+    }
+  }
+}
+
+static void hbrdp_unpin_client_zc_locked(struct hbrdp_client *c,
+                                         uint64_t *unref_list,
+                                         int *unref_cnt, int unref_cap) {
+  if (!c || c->pinned_zc_bo_id == 0) return;
+  uint64_t id = c->pinned_zc_bo_id;
+  c->pinned_zc_bo_id = 0;
+  hbrdp_zc_ref_drop_locked(id, unref_list, unref_cnt, unref_cap);
+}
+
+static void hbrdp_clear_zc_latest_locked(uint64_t *unref_list,
+                                         int *unref_cnt, int unref_cap) {
+  if (g_hbrdp.zc_latest.bo_id != 0) {
+    uint64_t old_id = g_hbrdp.zc_latest.bo_id;
+    g_hbrdp.zc_latest.bo_id = 0;
+    g_hbrdp.zc_latest.seq = 0;
+    hbrdp_zc_ref_drop_locked(old_id, unref_list, unref_cnt, unref_cap);
+  }
+  __atomic_store_n(&g_hbrdp.latest_is_zc, 0, __ATOMIC_RELEASE);
+}
+
+static void hbrdp_recompute_modes_locked(void) {
+  uint32_t zc_ok = 0, non_zc = 0, pref_ce = 0;
+  for (int i = 0; i < HBRDP_MAX_CLIENTS; i++) {
+    struct hbrdp_client *c = &g_hbrdp.clients[i];
+    if (!c->used || !c->has_waited) continue;
+    if (c->prefer_ce) pref_ce++;
+    if (c->allow_zc) zc_ok++;
+    else non_zc++;
+  }
+  int zc_on = (g_hbrdp.capture_refs > 0 && zc_ok > 0 && non_zc == 0 && pref_ce == 0) ? 1 : 0;
+  int ce_on = (g_hbrdp.capture_refs > 0 && pref_ce > 0) ? 1 : 0;
+  __atomic_store_n(&g_hbrdp.zc_active, zc_on, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_hbrdp.prefer_ce_active, ce_on, __ATOMIC_RELEASE);
+}
 
 static void hbrdp_ensure_init(void) {
   if (__atomic_load_n(&g_hbrdp.init_done, __ATOMIC_ACQUIRE))
@@ -393,7 +637,9 @@ static void hbrdp_finish_write(int slot, int commit, uint32_t gen,
                                const struct hbrdp_slot_meta *meta) {
   if (slot < 0 || slot >= (int)HBRDP_NUM_SLOTS) return;
   struct vm_object *to_free[HBRDP_MAX_RETIRED_OBJS];
+  uint64_t bo_unref[2];
   int free_cnt = 0;
+  int bo_unref_cnt = 0;
   int do_wake = 0;
 
   uint64_t fl = spinlock_acquire_irqsave(&g_hbrdp.lock);
@@ -402,11 +648,29 @@ static void hbrdp_finish_write(int slot, int commit, uint32_t gen,
   if (g_hbrdp.active_writers > 0)
     g_hbrdp.active_writers--;
 
-  if (commit && meta && gen == g_hbrdp.ring_gen &&
-      g_hbrdp.capture_refs > 0 && g_hbrdp.ring_obj) {
+  if (!commit) {
+    /* Aborted write may have partially clobbered slot; force full refresh next time. */
+    hbrdp_tile_mask_set_all_ones(g_hbrdp.slot_stale_tiles[slot]);
+    g_hbrdp.slot_last_w[slot] = 0;
+    g_hbrdp.slot_last_h[slot] = 0;
+  } else if (meta && gen == g_hbrdp.ring_gen &&
+             g_hbrdp.capture_refs > 0 && g_hbrdp.ring_obj) {
     uint64_t seq = __atomic_add_fetch(&g_hbrdp.latest_seq, 1, __ATOMIC_SEQ_CST);
     g_hbrdp.slot_meta[slot] = *meta;
     g_hbrdp.slot_meta[slot].seq = seq;
+    if (meta->is_3d) {
+      /* 3D overwrite invalidates 2D tile cache for this slot and all clients. */
+      hbrdp_tile_mask_set_all_ones(g_hbrdp.slot_stale_tiles[slot]);
+      g_hbrdp.slot_last_w[slot] = 0;
+      g_hbrdp.slot_last_h[slot] = 0;
+      for (int i = 0; i < HBRDP_MAX_CLIENTS; i++) {
+        if (g_hbrdp.clients[i].used) {
+          g_hbrdp.clients[i].dirty_full = 1;
+          g_hbrdp.clients[i].dirty_rect_count = 0;
+        }
+      }
+    }
+    hbrdp_clear_zc_latest_locked(bo_unref, &bo_unref_cnt, 2);
     __atomic_store_n(&g_hbrdp.latest_slot, slot, __ATOMIC_RELEASE);
     do_wake = 1;
   }
@@ -414,6 +678,7 @@ static void hbrdp_finish_write(int slot, int commit, uint32_t gen,
   spinlock_release_irqrestore(&g_hbrdp.lock, fl);
 
   hbrdp_free_retired_list(to_free, free_cnt);
+  hbrdp_unref_bo_list(bo_unref, bo_unref_cnt);
   if (do_wake)
     hbrdp_wake_waiters();
 }
@@ -541,6 +806,9 @@ static int hbrdp_start_capture(struct hbrdp_client *c) {
     if (g_hbrdp.capture_refs > 0 && g_hbrdp.ring_obj) {
       g_hbrdp.capture_refs++;
       c->started_refs++;
+      c->dirty_full = 1;
+      c->dirty_rect_count = 0;
+      hbrdp_recompute_modes_locked();
       spinlock_release_irqrestore(&g_hbrdp.lock, fl);
       return 0;
     }
@@ -566,11 +834,20 @@ static int hbrdp_start_capture(struct hbrdp_client *c) {
       g_hbrdp.slot_contig_virt[s] = new_contig[s];
       g_hbrdp.slot_pins[s] = 0;
       g_hbrdp.slot_writing[s] = 0;
+      hbrdp_tile_mask_set_all_ones(g_hbrdp.slot_stale_tiles[s]);
+      g_hbrdp.slot_last_w[s] = 0;
+      g_hbrdp.slot_last_h[s] = 0;
     }
+    g_hbrdp.cur_w = 0;
+    g_hbrdp.cur_h = 0;
     g_hbrdp.ring_gen++;
     __atomic_store_n(&g_hbrdp.latest_slot, -1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_hbrdp.latest_is_zc, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_hbrdp.capture_refs, 1, __ATOMIC_RELEASE);
     c->started_refs++;
+    c->dirty_full = 1;
+    c->dirty_rect_count = 0;
+    hbrdp_recompute_modes_locked();
     spinlock_release_irqrestore(&g_hbrdp.lock, fl);
 
     hbrdp_seed_initial_desktop();
@@ -580,7 +857,9 @@ static int hbrdp_start_capture(struct hbrdp_client *c) {
 
 static void hbrdp_drop_capture_locked(uint32_t drop,
                                       struct vm_object **free_now,
-                                      int *free_cnt, int *stopped_out) {
+                                      int *free_cnt, uint64_t *bo_unref,
+                                      int *bo_unref_cnt, int bo_unref_cap,
+                                      int *stopped_out) {
   if (g_hbrdp.capture_refs >= drop)
     __atomic_sub_fetch(&g_hbrdp.capture_refs, drop, __ATOMIC_RELEASE);
   else
@@ -590,18 +869,27 @@ static void hbrdp_drop_capture_locked(uint32_t drop,
     struct vm_object *old = g_hbrdp.ring_obj;
     g_hbrdp.ring_obj = 0;
     g_hbrdp.ring_gen++;
-    for (uint32_t s = 0; s < HBRDP_NUM_SLOTS; s++)
+    for (uint32_t s = 0; s < HBRDP_NUM_SLOTS; s++) {
       g_hbrdp.slot_contig_virt[s] = 0;
+      g_hbrdp.slot_last_w[s] = 0;
+      g_hbrdp.slot_last_h[s] = 0;
+    }
+    g_hbrdp.cur_w = 0;
+    g_hbrdp.cur_h = 0;
     __atomic_store_n(&g_hbrdp.latest_slot, -1, __ATOMIC_RELEASE);
+    hbrdp_clear_zc_latest_locked(bo_unref, bo_unref_cnt, bo_unref_cap);
     hbrdp_retire_obj_locked(old, free_now, free_cnt);
     *stopped_out = 1;
   }
+  hbrdp_recompute_modes_locked();
 }
 
 static int hbrdp_stop_capture_refs(struct hbrdp_client *c, uint32_t drop) {
   if (drop == 0) return 0;
   struct vm_object *to_free[HBRDP_MAX_RETIRED_OBJS];
+  uint64_t bo_unref[4];
   int free_cnt = 0;
+  int bo_unref_cnt = 0;
   int stopped = 0;
 
   uint64_t fl = spinlock_acquire_irqsave(&g_hbrdp.lock);
@@ -610,10 +898,12 @@ static int hbrdp_stop_capture_refs(struct hbrdp_client *c, uint32_t drop) {
     return -EINVAL;
   }
   c->started_refs -= drop;
-  hbrdp_drop_capture_locked(drop, to_free, &free_cnt, &stopped);
+  hbrdp_drop_capture_locked(drop, to_free, &free_cnt, bo_unref, &bo_unref_cnt,
+                            4, &stopped);
   spinlock_release_irqrestore(&g_hbrdp.lock, fl);
 
   hbrdp_free_retired_list(to_free, free_cnt);
+  hbrdp_unref_bo_list(bo_unref, bo_unref_cnt);
   if (stopped)
     hbrdp_wake_waiters();
   return 0;
@@ -666,10 +956,306 @@ static uint64_t hbrdp_deadline_get_or_set(struct process *cur, uint64_t uarg,
 }
 #endif
 
-/* --- Public capture hooks (virtio_gpu_x64.c / nv_drm.c) ----------------- */
+/* --- Public capture hooks (virtio_gpu_x64.c / virtio_gpu.c / nv_drm.c) -- */
 
 int hbrdp_capture_active(void) {
   return __atomic_load_n(&g_hbrdp.capture_refs, __ATOMIC_RELAXED) > 0;
+}
+
+int hbrdp_zc_capture_active(void) {
+  return __atomic_load_n(&g_hbrdp.zc_active, __ATOMIC_RELAXED) != 0;
+}
+
+int hbrdp_prefer_ce_active(void) {
+  return __atomic_load_n(&g_hbrdp.prefer_ce_active, __ATOMIC_RELAXED) != 0;
+}
+
+void hbrdp_register_gpu_ops(const struct hbrdp_gpu_ops *ops) {
+  hbrdp_ensure_init();
+  uint64_t fl = spinlock_acquire_irqsave(&g_hbrdp.lock);
+  if (ops) {
+    g_gpu_ops = *ops;
+  } else {
+    g_gpu_ops.bo_export_fd = 0;
+    g_gpu_ops.bo_unref = 0;
+    g_gpu_ops.get_caps = 0;
+  }
+  spinlock_release_irqrestore(&g_hbrdp.lock, fl);
+}
+
+int hbrdp_bo_is_pinned(uint64_t bo_id) {
+  if (bo_id == 0) return 0;
+  uint64_t fl = spinlock_acquire_irqsave(&g_hbrdp.lock);
+  int pinned = 0;
+  for (int i = 0; i < HBRDP_ZC_REF_MAX; i++) {
+    if (g_hbrdp.zc_refs[i].pins > 0 && g_hbrdp.zc_refs[i].bo_id == bo_id) {
+      uint32_t latest_pin =
+          (g_hbrdp.latest_is_zc && g_hbrdp.zc_latest.bo_id == bo_id) ? 1u : 0u;
+      if (g_hbrdp.zc_refs[i].pins > latest_pin)
+        pinned = 1;
+      break;
+    }
+  }
+  spinlock_release_irqrestore(&g_hbrdp.lock, fl);
+  return pinned;
+}
+
+int hbrdp_publish_zc_bo(uint64_t bo_id, uint32_t bo_offset, uint32_t bo_size,
+                        uint32_t w, uint32_t h, uint32_t stride,
+                        int is_rgba, uint64_t ts_ns) {
+  if (bo_id == 0) return -EINVAL;
+  uint64_t bo_unref[4];
+  int bo_unref_cnt = 0;
+
+  if (!hbrdp_capture_active() || w == 0 || h == 0 ||
+      w > DISPLAY_WIDTH || h > DISPLAY_HEIGHT || stride < w * 4u) {
+    bo_unref[0] = bo_id;
+    hbrdp_unref_bo_list(bo_unref, 1);
+    return -EINVAL;
+  }
+
+  uint64_t fl = spinlock_acquire_irqsave(&g_hbrdp.lock);
+  if (g_hbrdp.capture_refs == 0 || !g_hbrdp.ring_obj || g_hbrdp.allocating) {
+    bo_unref[bo_unref_cnt++] = bo_id;
+    spinlock_release_irqrestore(&g_hbrdp.lock, fl);
+    hbrdp_unref_bo_list(bo_unref, bo_unref_cnt);
+    return -ENODEV;
+  }
+
+  int rc = hbrdp_zc_ref_add_locked(bo_id, bo_unref, &bo_unref_cnt, 4);
+  if (rc != 0) {
+    spinlock_release_irqrestore(&g_hbrdp.lock, fl);
+    hbrdp_unref_bo_list(bo_unref, bo_unref_cnt);
+    return rc;
+  }
+
+  if (g_hbrdp.zc_latest.bo_id != 0) {
+    hbrdp_zc_ref_drop_locked(g_hbrdp.zc_latest.bo_id, bo_unref, &bo_unref_cnt, 4);
+  }
+
+  uint64_t seq = __atomic_add_fetch(&g_hbrdp.latest_seq, 1, __ATOMIC_SEQ_CST);
+  g_hbrdp.zc_latest.seq = seq;
+  g_hbrdp.zc_latest.timestamp_ns = ts_ns;
+  g_hbrdp.zc_latest.bo_id = bo_id;
+  g_hbrdp.zc_latest.bo_offset = bo_offset;
+  g_hbrdp.zc_latest.bo_size = bo_size;
+  g_hbrdp.zc_latest.width = w;
+  g_hbrdp.zc_latest.height = h;
+  g_hbrdp.zc_latest.stride = stride;
+  g_hbrdp.zc_latest.is_rgba = is_rgba ? 1u : 0u;
+  __atomic_store_n(&g_hbrdp.latest_is_zc, 1, __ATOMIC_RELEASE);
+
+  for (uint32_t s = 0; s < HBRDP_NUM_SLOTS; s++) {
+    hbrdp_tile_mask_set_all_ones(g_hbrdp.slot_stale_tiles[s]);
+    g_hbrdp.slot_last_w[s] = 0;
+    g_hbrdp.slot_last_h[s] = 0;
+  }
+  for (int i = 0; i < HBRDP_MAX_CLIENTS; i++) {
+    if (g_hbrdp.clients[i].used) {
+      g_hbrdp.clients[i].dirty_full = 1;
+      g_hbrdp.clients[i].dirty_rect_count = 0;
+    }
+  }
+  spinlock_release_irqrestore(&g_hbrdp.lock, fl);
+
+  hbrdp_unref_bo_list(bo_unref, bo_unref_cnt);
+  hbrdp_wake_waiters();
+  return 0;
+}
+
+void hbrdp_capture_fb_rects_batch(const uint32_t *fb, uint32_t w, uint32_t h,
+                                  const struct hbrdp_rect *rects,
+                                  uint32_t count) {
+  if (!hbrdp_capture_active() || !fb || w == 0 || h == 0)
+    return;
+  if (w > DISPLAY_WIDTH) w = DISPLAY_WIDTH;
+  if (h > DISPLAY_HEIGHT) h = DISPLAY_HEIGHT;
+
+  uint64_t batch_mask[HBRDP_TILE_WORDS];
+  hbrdp_tile_mask_clear(batch_mask);
+
+  struct hbrdp_rect k_rects[HBRDP_MAX_DIRTY_RECTS];
+  uint16_t k_cnt = 0;
+  int batch_full = 0;
+  uint32_t min_x = w, min_y = h, max_x = 0, max_y = 0;
+
+  if (!rects || count == 0) {
+    batch_full = 1;
+    min_x = 0; min_y = 0; max_x = w; max_y = h;
+    hbrdp_tile_mask_fill_all(batch_mask, w, h);
+  } else {
+    uint32_t valid = 0;
+    for (uint32_t i = 0; i < count; i++) {
+      uint32_t rx = rects[i].x;
+      uint32_t ry = rects[i].y;
+      uint32_t rw = rects[i].w;
+      uint32_t rh = rects[i].h;
+      if (rx >= w || ry >= h || rw == 0 || rh == 0) continue;
+      if (rw > w - rx) rw = w - rx;
+      if (rh > h - ry) rh = h - ry;
+      valid++;
+      if (rx < min_x) min_x = rx;
+      if (ry < min_y) min_y = ry;
+      if (rx + rw > max_x) max_x = rx + rw;
+      if (ry + rh > max_y) max_y = ry + rh;
+
+      struct hbrdp_rect cl = {
+        (uint16_t)rx, (uint16_t)ry, (uint16_t)rw, (uint16_t)rh
+      };
+      hbrdp_tile_mask_add_rect(batch_mask, w, h, &cl);
+      if (!batch_full && !hbrdp_coalesce_rect_into(k_rects, &k_cnt, &cl))
+        batch_full = 1;
+    }
+    if (valid == 0)
+      return;
+    if (hbrdp_tile_mask_is_all(batch_mask, w, h))
+      batch_full = 1;
+  }
+
+  uint32_t gen = 0;
+  struct vm_object *obj = 0;
+  uint32_t *contig = 0;
+  uint64_t copy_mask[HBRDP_TILE_WORDS];
+  int copy_all = 1;
+
+  uint64_t fl = spinlock_acquire_irqsave(&g_hbrdp.lock);
+  if (g_hbrdp.capture_refs == 0 || !g_hbrdp.ring_obj || g_hbrdp.allocating) {
+    spinlock_release_irqrestore(&g_hbrdp.lock, fl);
+    return;
+  }
+
+  if (w != g_hbrdp.cur_w || h != g_hbrdp.cur_h) {
+    batch_full = 1;
+    g_hbrdp.cur_w = w;
+    g_hbrdp.cur_h = h;
+    for (uint32_t s = 0; s < HBRDP_NUM_SLOTS; s++) {
+      hbrdp_tile_mask_set_all_ones(g_hbrdp.slot_stale_tiles[s]);
+      g_hbrdp.slot_last_w[s] = 0;
+      g_hbrdp.slot_last_h[s] = 0;
+    }
+  }
+
+  for (uint32_t s = 0; s < HBRDP_NUM_SLOTS; s++) {
+    if (batch_full)
+      hbrdp_tile_mask_set_all_ones(g_hbrdp.slot_stale_tiles[s]);
+    else
+      hbrdp_tile_mask_or(g_hbrdp.slot_stale_tiles[s], batch_mask);
+  }
+
+  for (int ci = 0; ci < HBRDP_MAX_CLIENTS; ci++) {
+    struct hbrdp_client *cl = &g_hbrdp.clients[ci];
+    if (!cl->used) continue;
+    if (batch_full || cl->dirty_full) {
+      cl->dirty_full = 1;
+      cl->dirty_rect_count = 0;
+      hbrdp_tile_mask_fill_all(cl->dirty_tiles, w, h);
+    } else {
+      hbrdp_tile_mask_or(cl->dirty_tiles, batch_mask);
+      for (uint16_t r = 0; r < k_cnt; r++) {
+        if (!hbrdp_coalesce_rect_into(cl->dirty_rects, &cl->dirty_rect_count,
+                                      &k_rects[r])) {
+          cl->dirty_full = 1;
+          cl->dirty_rect_count = 0;
+          break;
+        }
+      }
+    }
+  }
+
+  int slot = hbrdp_acquire_write_slot_locked(&gen, &obj, &contig);
+  if (slot >= 0) {
+    if (g_hbrdp.slot_last_w[slot] != w || g_hbrdp.slot_last_h[slot] != h ||
+        hbrdp_tile_mask_is_all(g_hbrdp.slot_stale_tiles[slot], w, h)) {
+      copy_all = 1;
+    } else {
+      copy_all = 0;
+      for (uint32_t i = 0; i < HBRDP_TILE_WORDS; i++)
+        copy_mask[i] = g_hbrdp.slot_stale_tiles[slot][i];
+    }
+    hbrdp_tile_mask_clear(g_hbrdp.slot_stale_tiles[slot]);
+    g_hbrdp.slot_last_w[slot] = w;
+    g_hbrdp.slot_last_h[slot] = h;
+  }
+  spinlock_release_irqrestore(&g_hbrdp.lock, fl);
+
+  if (slot < 0)
+    return;
+
+  uint64_t copied_bytes = 0;
+  if (copy_all) {
+    if (w == DISPLAY_WIDTH) {
+      hbrdp_write_slot_bytes(slot, obj, contig, 0, fb, w * h, 0);
+    } else {
+      for (uint32_t y = 0; y < h; y++) {
+        hbrdp_write_slot_bytes(slot, obj, contig, (uint64_t)y * w * 4u,
+                               fb + (uint64_t)y * DISPLAY_WIDTH, w, 0);
+      }
+    }
+    copied_bytes = (uint64_t)w * (uint64_t)h * 4ULL;
+  } else {
+    uint32_t cols = hbrdp_tile_cols(w);
+    uint32_t rows = hbrdp_tile_rows(h);
+    for (uint32_t ty = 0; ty < rows; ty++) {
+      uint32_t y0 = ty * HBRDP_TILE_SIZE;
+      uint32_t y1 = y0 + HBRDP_TILE_SIZE;
+      if (y1 > h) y1 = h;
+      uint32_t tx = 0;
+      while (tx < cols) {
+        uint32_t idx = ty * cols + tx;
+        if (idx >= HBRDP_TILE_WORDS * 64u ||
+            ((copy_mask[idx >> 6] >> (idx & 63u)) & 1ULL) == 0ULL) {
+          tx++;
+          continue;
+        }
+        uint32_t tx0 = tx;
+        while (tx < cols) {
+          uint32_t cidx = ty * cols + tx;
+          if (cidx >= HBRDP_TILE_WORDS * 64u ||
+              ((copy_mask[cidx >> 6] >> (cidx & 63u)) & 1ULL) == 0ULL)
+            break;
+          tx++;
+        }
+        uint32_t x0 = tx0 * HBRDP_TILE_SIZE;
+        uint32_t x1 = tx * HBRDP_TILE_SIZE;
+        if (x1 > w) x1 = w;
+        uint32_t run_px = x1 - x0;
+        if (x0 == 0 && x1 == w && w == DISPLAY_WIDTH) {
+          uint32_t band_px = (y1 - y0) * w;
+          hbrdp_write_slot_bytes(slot, obj, contig, (uint64_t)y0 * w * 4u,
+                                 fb + (uint64_t)y0 * DISPLAY_WIDTH, band_px, 0);
+          copied_bytes += (uint64_t)band_px * 4ULL;
+        } else {
+          for (uint32_t y = y0; y < y1; y++) {
+            hbrdp_write_slot_bytes(slot, obj, contig,
+                                   ((uint64_t)y * w + x0) * 4u,
+                                   fb + (uint64_t)y * DISPLAY_WIDTH + x0,
+                                   run_px, 0);
+          }
+          copied_bytes += (uint64_t)(y1 - y0) * (uint64_t)run_px * 4ULL;
+        }
+      }
+    }
+  }
+#ifdef HBRDP_HOST_TEST
+  __atomic_store_n(&g_hbrdp.host_last_copy_bytes, copied_bytes, __ATOMIC_RELEASE);
+#else
+  (void)copied_bytes;
+#endif
+
+  struct hbrdp_slot_meta meta = {
+    .seq = 0,
+    .timestamp_ns = timer_get_us() * 1000ULL,
+    .width = w,
+    .height = h,
+    .stride = w * 4u,
+    .dirty_x = min_x,
+    .dirty_y = min_y,
+    .dirty_w = max_x > min_x ? (max_x - min_x) : w,
+    .dirty_h = max_y > min_y ? (max_y - min_y) : h,
+    .is_3d = 0,
+    .frame_flags = batch_full ? HBRDP_FFLAG_FULL_FRAME : 0u,
+  };
+  hbrdp_finish_write(slot, 1, gen, &meta);
 }
 
 void hbrdp_capture_fb_rects(const uint32_t *fb, uint32_t w, uint32_t h,
@@ -688,38 +1274,10 @@ void hbrdp_capture_fb_rects(const uint32_t *fb, uint32_t w, uint32_t h,
     if (dirty_w > w - dirty_x) dirty_w = w - dirty_x;
     if (dirty_h > h - dirty_y) dirty_h = h - dirty_y;
   }
-
-  uint32_t gen = 0;
-  struct vm_object *obj = 0;
-  uint32_t *contig = 0;
-  uint64_t fl = spinlock_acquire_irqsave(&g_hbrdp.lock);
-  int slot = hbrdp_acquire_write_slot_locked(&gen, &obj, &contig);
-  spinlock_release_irqrestore(&g_hbrdp.lock, fl);
-  if (slot < 0)
-    return;
-
-  if (w == DISPLAY_WIDTH) {
-    hbrdp_write_slot_bytes(slot, obj, contig, 0, fb, w * h, 0);
-  } else {
-    for (uint32_t y = 0; y < h; y++) {
-      hbrdp_write_slot_bytes(slot, obj, contig, (uint64_t)y * w * 4u,
-                             fb + (uint64_t)y * DISPLAY_WIDTH, w, 0);
-    }
-  }
-
-  struct hbrdp_slot_meta meta = {
-    .seq = 0,
-    .timestamp_ns = timer_get_us() * 1000ULL,
-    .width = w,
-    .height = h,
-    .stride = w * 4u,
-    .dirty_x = dirty_x,
-    .dirty_y = dirty_y,
-    .dirty_w = dirty_w,
-    .dirty_h = dirty_h,
-    .is_3d = 0,
+  struct hbrdp_rect r = {
+    (uint16_t)dirty_x, (uint16_t)dirty_y, (uint16_t)dirty_w, (uint16_t)dirty_h
   };
-  hbrdp_finish_write(slot, 1, gen, &meta);
+  hbrdp_capture_fb_rects_batch(fb, w, h, &r, 1);
 }
 
 struct hbrdp_3d_inflight {
@@ -751,6 +1309,22 @@ uint32_t *hbrdp_begin_3d_slot(uint32_t w, uint32_t h, int *slot_out) {
   return contig;
 }
 
+int hbrdp_3d_slot_info(int slot, uint32_t *ring_gen_out,
+                       uint64_t **frames_out, uint32_t *base_page_out,
+                       uint32_t *num_pages_out) {
+  if (slot < 0 || slot >= (int)HBRDP_NUM_SLOTS) return -EINVAL;
+  struct vm_object *obj = g_3d_inflight[slot].obj;
+  if (!obj || !obj->frames) return -ENODEV;
+  uint32_t slot_pages = hbrdp_slot_bytes() >> 12;
+  uint32_t base_page = (uint32_t)slot * slot_pages;
+  if ((int)(base_page + slot_pages) > obj->nr_frames) return -EINVAL;
+  if (ring_gen_out) *ring_gen_out = g_3d_inflight[slot].gen;
+  if (frames_out) *frames_out = obj->frames;
+  if (base_page_out) *base_page_out = base_page;
+  if (num_pages_out) *num_pages_out = slot_pages;
+  return 0;
+}
+
 void hbrdp_write_3d_pixels(int slot, uint64_t byte_off, const uint32_t *src,
                            uint32_t count, int swap_rb) {
   if (slot < 0 || slot >= (int)HBRDP_NUM_SLOTS) return;
@@ -759,7 +1333,8 @@ void hbrdp_write_3d_pixels(int slot, uint64_t byte_off, const uint32_t *src,
                          src, count, swap_rb);
 }
 
-void hbrdp_commit_3d_slot(int slot, uint32_t w, uint32_t h, uint64_t ts_ns) {
+void hbrdp_commit_3d_slot_ex(int slot, uint32_t w, uint32_t h, uint64_t ts_ns,
+                             uint32_t frame_flags) {
   if (slot < 0 || slot >= (int)HBRDP_NUM_SLOTS) return;
   struct hbrdp_slot_meta meta = {
     .seq = 0,
@@ -772,8 +1347,13 @@ void hbrdp_commit_3d_slot(int slot, uint32_t w, uint32_t h, uint64_t ts_ns) {
     .dirty_w = w,
     .dirty_h = h,
     .is_3d = 1,
+    .frame_flags = frame_flags | HBRDP_FFLAG_FULL_FRAME,
   };
   hbrdp_finish_write(slot, 1, g_3d_inflight[slot].gen, &meta);
+}
+
+void hbrdp_commit_3d_slot(int slot, uint32_t w, uint32_t h, uint64_t ts_ns) {
+  hbrdp_commit_3d_slot_ex(slot, w, h, ts_ns, HBRDP_FFLAG_FULL_FRAME);
 }
 
 void hbrdp_abort_3d_slot(int slot) {
@@ -791,10 +1371,11 @@ int hbrdp_file_open(struct file *f, void **priv_out) {
   for (int i = 0; i < HBRDP_MAX_CLIENTS; i++) {
     if (!g_hbrdp.clients[i].used) {
       chosen = &g_hbrdp.clients[i];
+      uint8_t *zb = (uint8_t *)chosen;
+      for (size_t z = 0; z < sizeof(*chosen); z++) zb[z] = 0;
       chosen->used = 1;
       chosen->pinned_slot = -1;
-      chosen->started_refs = 0;
-      chosen->last_acked_seq = 0;
+      chosen->dirty_full = 1;
       break;
     }
   }
@@ -812,19 +1393,29 @@ void hbrdp_file_release(void *priv) {
   hbrdp_ensure_init();
 
   struct vm_object *to_free[HBRDP_MAX_RETIRED_OBJS];
+  uint64_t bo_unref[4];
   int free_cnt = 0;
+  int bo_unref_cnt = 0;
   int stopped = 0;
 
   uint64_t fl = spinlock_acquire_irqsave(&g_hbrdp.lock);
   hbrdp_unpin_client_locked(c);
+  hbrdp_unpin_client_zc_locked(c, bo_unref, &bo_unref_cnt, 4);
   uint32_t drop = c->started_refs;
   c->started_refs = 0;
   c->used = 0;
+  c->has_waited = 0;
+  c->allow_zc = 0;
+  c->prefer_ce = 0;
   if (drop > 0)
-    hbrdp_drop_capture_locked(drop, to_free, &free_cnt, &stopped);
+    hbrdp_drop_capture_locked(drop, to_free, &free_cnt, bo_unref,
+                              &bo_unref_cnt, 4, &stopped);
+  else
+    hbrdp_recompute_modes_locked();
   spinlock_release_irqrestore(&g_hbrdp.lock, fl);
 
   hbrdp_free_retired_list(to_free, free_cnt);
+  hbrdp_unref_bo_list(bo_unref, bo_unref_cnt);
   if (stopped)
     hbrdp_wake_waiters();
   struct process *cur = current_process();
@@ -852,7 +1443,8 @@ void hbrdp_poll_probe(void *priv, int *r, int *w, int *e) {
   if (!c) return;
   uint64_t seq = __atomic_load_n(&g_hbrdp.latest_seq, __ATOMIC_ACQUIRE);
   int slot = __atomic_load_n(&g_hbrdp.latest_slot, __ATOMIC_ACQUIRE);
-  if (slot >= 0 && seq != 0 && seq != c->last_acked_seq)
+  int is_zc = __atomic_load_n(&g_hbrdp.latest_is_zc, __ATOMIC_ACQUIRE);
+  if ((slot >= 0 || is_zc) && seq != 0 && seq != c->last_acked_seq)
     *r = 1;
 }
 
@@ -878,10 +1470,15 @@ static int hbrdp_inject_batch(const struct hbrdp_input_batch *batch) {
 
   uint32_t cw = DISPLAY_WIDTH, ch = DISPLAY_HEIGHT;
   uint64_t fl = spinlock_acquire_irqsave(&g_hbrdp.lock);
-  int lslot = g_hbrdp.latest_slot;
-  if (lslot >= 0 && lslot < (int)HBRDP_NUM_SLOTS && g_hbrdp.slot_meta[lslot].width > 0) {
-    cw = g_hbrdp.slot_meta[lslot].width;
-    ch = g_hbrdp.slot_meta[lslot].height;
+  if (g_hbrdp.latest_is_zc && g_hbrdp.zc_latest.width > 0) {
+    cw = g_hbrdp.zc_latest.width;
+    ch = g_hbrdp.zc_latest.height;
+  } else {
+    int lslot = g_hbrdp.latest_slot;
+    if (lslot >= 0 && lslot < (int)HBRDP_NUM_SLOTS && g_hbrdp.slot_meta[lslot].width > 0) {
+      cw = g_hbrdp.slot_meta[lslot].width;
+      ch = g_hbrdp.slot_meta[lslot].height;
+    }
   }
   spinlock_release_irqrestore(&g_hbrdp.lock, fl);
 
@@ -925,6 +1522,46 @@ static struct hbrdp_client *hbrdp_client_from_fd(struct process *p, int fd) {
 }
 #endif
 
+static int hbrdp_park_waiter(struct process *p, uint64_t arg, uint64_t last_seq,
+                             uint32_t timeout_ms, uint64_t observed_seq) {
+  if (timeout_ms == 0) {
+    hbrdp_deadline_clear(p ? p->pid : 0);
+    return -EAGAIN;
+  }
+#ifdef HBRDP_HOST_TEST
+  (void)arg;
+  (void)last_seq;
+  (void)observed_seq;
+  return -ETIMEDOUT;
+#else
+  struct process *cur = current_process();
+  if (!cur || cur->pid <= 0 || cur->pid >= MAX_PROCESSES)
+    return -EAGAIN;
+
+  uint64_t now = timer_get_us();
+  uint64_t dl_us = hbrdp_deadline_get_or_set(cur, arg, last_seq, timeout_ms, now);
+  if (now >= dl_us) {
+    hbrdp_deadline_clear(cur->pid);
+    return -ETIMEDOUT;
+  }
+
+  uint64_t pf = spinlock_acquire_irqsave(&proc_lock);
+  if (__atomic_load_n(&g_hbrdp.latest_seq, __ATOMIC_SEQ_CST) == observed_seq &&
+      __atomic_load_n(&g_hbrdp.capture_refs, __ATOMIC_SEQ_CST) > 0 &&
+      process_park_ok_locked(cur)) {
+    pid_mask_set(&g_hbrdp.waiters, cur->pid);
+    pid_mask_set(&g_hbrdp.parked, cur->pid);
+    uint64_t wake_at = dl_us;
+    uint64_t cap = now + HBRDP_WAIT_SLICE_US;
+    if (wake_at > cap) wake_at = cap;
+    proc_set_deadline_us(cur, wake_at);
+    cur->state = PROC_STATE_BLOCKED;
+  }
+  spinlock_release_irqrestore(&proc_lock, pf);
+  return HBRDP_PARKED;
+#endif
+}
+
 static int hbrdp_wait_frame(struct process *p, struct hbrdp_client *c,
                             uint64_t arg) {
   if (!arg) return -EFAULT;
@@ -932,21 +1569,35 @@ static int hbrdp_wait_frame(struct process *p, struct hbrdp_client *c,
   if (vm_user_read(p, arg, &req, (int)sizeof(req)) != 0)
     return -EFAULT;
 
+  uint64_t bo_unref[2];
+  int bo_unref_cnt = 0;
+
   uint64_t fl = spinlock_acquire_irqsave(&g_hbrdp.lock);
   hbrdp_unpin_client_locked(c);
+  hbrdp_unpin_client_zc_locked(c, bo_unref, &bo_unref_cnt, 2);
+  c->has_waited = 1;
+  c->allow_zc = 0;
+  c->prefer_ce = 0;
+  hbrdp_recompute_modes_locked();
+
   if (g_hbrdp.capture_refs == 0 || !g_hbrdp.ring_obj) {
     spinlock_release_irqrestore(&g_hbrdp.lock, fl);
+    hbrdp_unref_bo_list(bo_unref, bo_unref_cnt);
     hbrdp_deadline_clear(p ? p->pid : 0);
     return -ENODEV;
   }
 
   int slot = g_hbrdp.latest_slot;
   uint64_t seq = g_hbrdp.latest_seq;
-  if (slot >= 0 && seq != 0 && seq != req.last_seq) {
+  if (slot >= 0 && g_hbrdp.slot_meta[slot].seq != 0 &&
+      g_hbrdp.slot_meta[slot].seq != req.last_seq) {
     const struct hbrdp_slot_meta *m = &g_hbrdp.slot_meta[slot];
     g_hbrdp.slot_pins[slot]++;
     c->pinned_slot = slot;
     c->last_acked_seq = m->seq;
+    c->dirty_full = 0;
+    c->dirty_rect_count = 0;
+    hbrdp_tile_mask_clear(c->dirty_tiles);
 
     req.seq = m->seq;
     req.timestamp_ns = m->timestamp_ns;
@@ -963,46 +1614,219 @@ static int hbrdp_wait_frame(struct process *p, struct hbrdp_client *c,
     req.pad2 = 0;
     spinlock_release_irqrestore(&g_hbrdp.lock, fl);
 
+    hbrdp_unref_bo_list(bo_unref, bo_unref_cnt);
     hbrdp_deadline_clear(p ? p->pid : 0);
     return vm_kwrite(p, arg, &req, (int)sizeof(req)) == 0 ? 0 : -EFAULT;
   }
   spinlock_release_irqrestore(&g_hbrdp.lock, fl);
+  hbrdp_unref_bo_list(bo_unref, bo_unref_cnt);
 
-  if (req.timeout_ms == 0) {
+  return hbrdp_park_waiter(p, arg, req.last_seq, req.timeout_ms, seq);
+}
+
+static int hbrdp_wait_frame_ex(struct process *p, struct hbrdp_client *c,
+                               uint64_t arg) {
+  if (!arg) return -EFAULT;
+  struct hbrdp_frame_ex req;
+  if (vm_user_read(p, arg, &req, (int)sizeof(req)) != 0)
+    return -EFAULT;
+
+  uint32_t wait_flags = req.wait_flags;
+  int allow_zc = (wait_flags & HBRDP_WAIT_F_ALLOW_ZC) != 0;
+  int force_cur = (wait_flags & HBRDP_WAIT_F_FORCE_CUR) != 0;
+  int prefer_ce = (wait_flags & HBRDP_WAIT_F_PREFER_CE) != 0;
+
+  uint64_t bo_unref[2];
+  int bo_unref_cnt = 0;
+
+  uint64_t fl = spinlock_acquire_irqsave(&g_hbrdp.lock);
+  hbrdp_unpin_client_locked(c);
+  hbrdp_unpin_client_zc_locked(c, bo_unref, &bo_unref_cnt, 2);
+  c->has_waited = 1;
+  c->allow_zc = (uint8_t)(allow_zc && !prefer_ce);
+  c->prefer_ce = (uint8_t)prefer_ce;
+  hbrdp_recompute_modes_locked();
+
+  if (g_hbrdp.capture_refs == 0 || !g_hbrdp.ring_obj) {
+    spinlock_release_irqrestore(&g_hbrdp.lock, fl);
+    hbrdp_unref_bo_list(bo_unref, bo_unref_cnt);
     hbrdp_deadline_clear(p ? p->pid : 0);
-    return -EAGAIN;
+    return -ENODEV;
   }
 
-#ifdef HBRDP_HOST_TEST
-  return -ETIMEDOUT;
-#else
-  struct process *cur = current_process();
-  if (!cur || cur->pid <= 0 || cur->pid >= MAX_PROCESSES)
-    return -EAGAIN;
+  uint64_t seq = g_hbrdp.latest_seq;
 
-  uint64_t now = timer_get_us();
-  uint64_t dl_us = hbrdp_deadline_get_or_set(cur, arg, req.last_seq,
-                                             req.timeout_ms, now);
-  if (now >= dl_us) {
-    hbrdp_deadline_clear(cur->pid);
-    return -ETIMEDOUT;
+  /* Path 1: Latest frame is a zero-copy GPU BO and caller accepts ZC. */
+  if (g_hbrdp.latest_is_zc && allow_zc && g_hbrdp.zc_latest.bo_id != 0 &&
+      g_hbrdp.zc_latest.seq != 0 &&
+      (force_cur || g_hbrdp.zc_latest.seq != req.last_seq)) {
+    const struct hbrdp_zc_meta *zm = &g_hbrdp.zc_latest;
+    if (hbrdp_zc_ref_pin_existing_locked(zm->bo_id) == 0) {
+      c->pinned_zc_bo_id = zm->bo_id;
+      c->last_acked_seq = zm->seq;
+      c->last_w = zm->width;
+      c->last_h = zm->height;
+      c->dirty_full = 0;
+      c->dirty_rect_count = 0;
+      hbrdp_tile_mask_clear(c->dirty_tiles);
+
+      req.seq = zm->seq;
+      req.timestamp_ns = zm->timestamp_ns;
+      req.slot_idx = 0;
+      req.width = zm->width;
+      req.height = zm->height;
+      req.stride = zm->stride;
+      req.format = HBRDP_FMT_BGRA32;
+      req.is_3d = 1;
+      req.frame_flags = HBRDP_FFLAG_FULL_FRAME | HBRDP_FFLAG_ZERO_COPY_BO |
+                        (zm->is_rgba ? HBRDP_FFLAG_RGBA_ORDER : 0u);
+      req.zc_bo_size = zm->bo_size;
+      req.zc_bo_id = zm->bo_id;
+      req.zc_bo_offset = zm->bo_offset;
+      req.rect_count = 1;
+      req.tile_cols = (uint8_t)hbrdp_tile_cols(zm->width);
+      req.tile_rows = (uint8_t)hbrdp_tile_rows(zm->height);
+      req.rects[0].x = 0;
+      req.rects[0].y = 0;
+      req.rects[0].w = (uint16_t)zm->width;
+      req.rects[0].h = (uint16_t)zm->height;
+      for (uint32_t i = 1; i < HBRDP_MAX_DIRTY_RECTS; i++)
+        req.rects[i] = (struct hbrdp_rect){0, 0, 0, 0};
+      hbrdp_tile_mask_fill_all(req.tile_mask, zm->width, zm->height);
+      spinlock_release_irqrestore(&g_hbrdp.lock, fl);
+
+      hbrdp_unref_bo_list(bo_unref, bo_unref_cnt);
+      hbrdp_deadline_clear(p ? p->pid : 0);
+      return vm_kwrite(p, arg, &req, (int)sizeof(req)) == 0 ? 0 : -EFAULT;
+    }
   }
 
-  uint64_t pf = spinlock_acquire_irqsave(&proc_lock);
-  if (__atomic_load_n(&g_hbrdp.latest_seq, __ATOMIC_SEQ_CST) == seq &&
-      __atomic_load_n(&g_hbrdp.capture_refs, __ATOMIC_SEQ_CST) > 0 &&
-      process_park_ok_locked(cur)) {
-    pid_mask_set(&g_hbrdp.waiters, cur->pid);
-    pid_mask_set(&g_hbrdp.parked, cur->pid);
-    uint64_t wake_at = dl_us;
-    uint64_t cap = now + HBRDP_WAIT_SLICE_US;
-    if (wake_at > cap) wake_at = cap;
-    proc_set_deadline_us(cur, wake_at);
-    cur->state = PROC_STATE_BLOCKED;
+  /* Path 2: Ring-slot frame (2D desktop with accumulated dirty rects, or 3D/CE). */
+  int slot = g_hbrdp.latest_slot;
+  if ((!g_hbrdp.latest_is_zc || force_cur) && slot >= 0 &&
+      g_hbrdp.slot_meta[slot].seq != 0 &&
+      (force_cur || g_hbrdp.slot_meta[slot].seq != req.last_seq)) {
+    const struct hbrdp_slot_meta *m = &g_hbrdp.slot_meta[slot];
+    g_hbrdp.slot_pins[slot]++;
+    c->pinned_slot = slot;
+
+    int is_full = force_cur || c->dirty_full || m->is_3d ||
+                  c->last_acked_seq == 0 ||
+                  m->width != c->last_w || m->height != c->last_h ||
+                  c->dirty_rect_count == 0;
+
+    req.seq = m->seq;
+    req.timestamp_ns = m->timestamp_ns;
+    req.slot_idx = (uint32_t)slot;
+    req.width = m->width;
+    req.height = m->height;
+    req.stride = m->stride;
+    req.format = HBRDP_FMT_BGRA32;
+    req.is_3d = m->is_3d;
+    req.zc_bo_size = 0;
+    req.zc_bo_id = 0;
+    req.zc_bo_offset = 0;
+    req.tile_cols = (uint8_t)hbrdp_tile_cols(m->width);
+    req.tile_rows = (uint8_t)hbrdp_tile_rows(m->height);
+
+    if (is_full) {
+      req.frame_flags = (m->frame_flags | HBRDP_FFLAG_FULL_FRAME) & ~HBRDP_FFLAG_ZERO_COPY_BO;
+      req.rect_count = 1;
+      req.rects[0].x = 0;
+      req.rects[0].y = 0;
+      req.rects[0].w = (uint16_t)m->width;
+      req.rects[0].h = (uint16_t)m->height;
+      for (uint32_t i = 1; i < HBRDP_MAX_DIRTY_RECTS; i++)
+        req.rects[i] = (struct hbrdp_rect){0, 0, 0, 0};
+      hbrdp_tile_mask_fill_all(req.tile_mask, m->width, m->height);
+    } else {
+      req.frame_flags = m->frame_flags & ~(HBRDP_FFLAG_FULL_FRAME | HBRDP_FFLAG_ZERO_COPY_BO);
+      req.rect_count = c->dirty_rect_count;
+      for (uint32_t i = 0; i < HBRDP_MAX_DIRTY_RECTS; i++) {
+        if (i < c->dirty_rect_count)
+          req.rects[i] = c->dirty_rects[i];
+        else
+          req.rects[i] = (struct hbrdp_rect){0, 0, 0, 0};
+      }
+      for (uint32_t i = 0; i < HBRDP_TILE_WORDS; i++)
+        req.tile_mask[i] = c->dirty_tiles[i];
+    }
+
+    c->last_acked_seq = m->seq;
+    c->last_w = m->width;
+    c->last_h = m->height;
+    c->dirty_full = 0;
+    c->dirty_rect_count = 0;
+    hbrdp_tile_mask_clear(c->dirty_tiles);
+    spinlock_release_irqrestore(&g_hbrdp.lock, fl);
+
+    hbrdp_unref_bo_list(bo_unref, bo_unref_cnt);
+    hbrdp_deadline_clear(p ? p->pid : 0);
+    return vm_kwrite(p, arg, &req, (int)sizeof(req)) == 0 ? 0 : -EFAULT;
   }
-  spinlock_release_irqrestore(&proc_lock, pf);
-  return HBRDP_PARKED;
-#endif
+
+  spinlock_release_irqrestore(&g_hbrdp.lock, fl);
+  hbrdp_unref_bo_list(bo_unref, bo_unref_cnt);
+
+  return hbrdp_park_waiter(p, arg, req.last_seq, req.timeout_ms, seq);
+}
+
+static int hbrdp_export_bo_ioctl(struct process *p, struct hbrdp_client *c,
+                                 uint64_t arg) {
+  (void)c;
+  if (!arg) return -EFAULT;
+  struct hbrdp_export_bo req;
+  if (vm_user_read(p, arg, &req, (int)sizeof(req)) != 0)
+    return -EFAULT;
+  if (req.bo_id == 0)
+    return -EINVAL;
+
+  int (*export_fn)(struct process *, uint64_t, int32_t *, uint32_t *) =
+      __atomic_load_n(&g_gpu_ops.bo_export_fd, __ATOMIC_ACQUIRE);
+  if (!export_fn)
+    return -ENODEV;
+
+  uint64_t fl = spinlock_acquire_irqsave(&g_hbrdp.lock);
+  int rc = hbrdp_zc_ref_pin_existing_locked(req.bo_id);
+  spinlock_release_irqrestore(&g_hbrdp.lock, fl);
+  if (rc != 0)
+    return rc;
+
+  int32_t out_fd = -1;
+  uint32_t out_size = 0;
+  rc = export_fn(p, req.bo_id, &out_fd, &out_size);
+
+  uint64_t bo_unref[2];
+  int bo_unref_cnt = 0;
+  fl = spinlock_acquire_irqsave(&g_hbrdp.lock);
+  hbrdp_zc_ref_drop_locked(req.bo_id, bo_unref, &bo_unref_cnt, 2);
+  spinlock_release_irqrestore(&g_hbrdp.lock, fl);
+  hbrdp_unref_bo_list(bo_unref, bo_unref_cnt);
+
+  if (rc != 0)
+    return rc;
+  req.fd = out_fd;
+  req.size = out_size;
+  return vm_kwrite(p, arg, &req, (int)sizeof(req)) == 0 ? 0 : -EFAULT;
+}
+
+static int hbrdp_release_bo_ioctl(struct process *p, struct hbrdp_client *c,
+                                  uint64_t arg) {
+  if (!arg) return -EFAULT;
+  struct hbrdp_release_bo req;
+  if (vm_user_read(p, arg, &req, (int)sizeof(req)) != 0)
+    return -EFAULT;
+
+  uint64_t bo_unref[2];
+  int bo_unref_cnt = 0;
+  uint64_t fl = spinlock_acquire_irqsave(&g_hbrdp.lock);
+  if (c->pinned_zc_bo_id != 0 &&
+      (req.bo_id == 0 || req.bo_id == c->pinned_zc_bo_id)) {
+    hbrdp_unpin_client_zc_locked(c, bo_unref, &bo_unref_cnt, 2);
+  }
+  spinlock_release_irqrestore(&g_hbrdp.lock, fl);
+  hbrdp_unref_bo_list(bo_unref, bo_unref_cnt);
+  return 0;
 }
 
 int hbrdp_ioctl(struct process *p, int fd, unsigned long req, uint64_t arg) {
@@ -1055,6 +1879,25 @@ int hbrdp_ioctl(struct process *p, int fd, unsigned long req, uint64_t arg) {
       return -EFAULT;
     return hbrdp_inject_batch(&batch);
   }
+  /* --- Capture / Dirty-Rect / Zero-Copy Extensions (ioctls 10..13u) ----- */
+  case HBRDP_IOC_WAIT_FRAME_EX:
+    return hbrdp_wait_frame_ex(p, c, arg);
+  case HBRDP_IOC_EXPORT_BO:
+    return hbrdp_export_bo_ioctl(p, c, arg);
+  case HBRDP_IOC_GET_CAPS: {
+    if (!arg) return -EFAULT;
+    uint32_t (*caps_fn)(void) =
+        __atomic_load_n(&g_gpu_ops.get_caps, __ATOMIC_ACQUIRE);
+    struct hbrdp_cap_caps caps = {
+      .caps = HBRDP_KCAP_DIRTY_RECTS | (caps_fn ? caps_fn() : 0u),
+      .tile_size = HBRDP_TILE_SIZE,
+      .max_rects = HBRDP_MAX_DIRTY_RECTS,
+      .reserved = 0,
+    };
+    return vm_kwrite(p, arg, &caps, (int)sizeof(caps)) == 0 ? 0 : -EFAULT;
+  }
+  case HBRDP_IOC_RELEASE_BO:
+    return hbrdp_release_bo_ioctl(p, c, arg);
   default:
     return -ENOTTY;
   }
@@ -1070,12 +1913,24 @@ void hbrdp_host_reset(void) {
   g_hbrdp.ring_gen = 0;
   g_hbrdp.active_writers = 0;
   g_hbrdp.latest_slot = -1;
+  g_hbrdp.latest_is_zc = 0;
   g_hbrdp.latest_seq = 0;
+  g_hbrdp.cur_w = 0;
+  g_hbrdp.cur_h = 0;
+  g_hbrdp.zc_active = 0;
+  g_hbrdp.prefer_ce_active = 0;
   g_hbrdp.retired_count = 0;
+  g_hbrdp.host_last_copy_bytes = 0;
+  memset(&g_hbrdp.zc_latest, 0, sizeof(g_hbrdp.zc_latest));
+  memset(g_hbrdp.zc_refs, 0, sizeof(g_hbrdp.zc_refs));
+  memset(&g_gpu_ops, 0, sizeof(g_gpu_ops));
   for (int i = 0; i < (int)HBRDP_NUM_SLOTS; i++) {
     g_hbrdp.slot_contig_virt[i] = NULL;
     g_hbrdp.slot_pins[i] = 0;
     g_hbrdp.slot_writing[i] = 0;
+    g_hbrdp.slot_last_w[i] = 0;
+    g_hbrdp.slot_last_h[i] = 0;
+    hbrdp_tile_mask_set_all_ones(g_hbrdp.slot_stale_tiles[i]);
   }
   memset(g_hbrdp.clients, 0, sizeof(g_hbrdp.clients));
   memset(g_hbrdp.wait_deadlines, 0, sizeof(g_hbrdp.wait_deadlines));
@@ -1087,5 +1942,9 @@ void hbrdp_host_reset(void) {
 int hbrdp_host_slot_pins(int slot) {
   if (slot < 0 || slot >= (int)HBRDP_NUM_SLOTS) return -1;
   return (int)g_hbrdp.slot_pins[slot];
+}
+
+uint64_t hbrdp_host_last_copy_bytes(void) {
+  return __atomic_load_n(&g_hbrdp.host_last_copy_bytes, __ATOMIC_ACQUIRE);
 }
 #endif

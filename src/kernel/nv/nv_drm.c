@@ -7,6 +7,7 @@
 #ifdef __x86_64__
 
 #include "nv_core.h"
+#include "nv_capture.h"
 #include "nv_drm.h"
 #include "errno.h"
 #include "lock.h"
@@ -264,6 +265,7 @@ static constexpr uint32_t NV_DRM_LOG_LIMIT_IOCTL_ERR   = 128u;
  */
 struct nv_gem_bo {
   uint32_t in_use;
+  uint32_t gen;            /* monotonic ABA-safe generation for HBRDP bo_id */
   int32_t  refs;
   uint32_t domain;
   uint32_t tile_mode;
@@ -314,6 +316,11 @@ static struct nv_prime_priv g_primes[NV_DRM_PRIME_MAX];
 static spinlock_t g_drm_lock;
 static uint32_t g_next_flink = 1;
 static uint32_t g_bo_hint = 1;
+static uint32_t g_bo_gen = 1;
+
+static inline uint64_t bo_make_id(uint32_t gen, uint32_t bo_idx) {
+  return (((uint64_t)gen) << 32) | (uint64_t)bo_idx;
+}
 
 static volatile uint64_t g_stat_exec = 0;
 static volatile uint64_t g_stat_mw_hw = 0;
@@ -346,6 +353,8 @@ static void bo_put_unlocked(uint32_t bo_idx) {
   spinlock_release_irqrestore(&g_drm_lock, fl);
 
   if (drop) {
+    /* Invalidate CE GPU VA cache before releasing physical backing pages. */
+    nv_capture_on_bo_free(bo_make_id(copy.gen, bo_idx));
     if (copy.l2_cached)
       __atomic_sub_fetch(&g_stat_l2g_bytes, copy.size, __ATOMIC_RELAXED);
     if (copy.bar1_mapped) {
@@ -399,6 +408,81 @@ static int client_install_bo(struct nv_drm_client *c, uint32_t bo_idx,
   return -ENOSPC;
 }
 
+/* ---- HBRDP Zero-Copy BO Export & GPU Capability Hooks -------------------- */
+
+static int nv_drm_hbrdp_export_bo(struct process *p, uint64_t bo_id,
+                                  int32_t *fd_out, uint32_t *size_out) {
+  if (!p || bo_id == 0 || !fd_out || !size_out)
+    return -EINVAL;
+  uint32_t bo_idx = (uint32_t)(bo_id & 0xFFFFFFFFULL);
+  uint32_t gen = (uint32_t)(bo_id >> 32);
+  if (bo_idx == 0 || bo_idx >= NV_DRM_BO_POOL_MAX || gen == 0)
+    return -ENOENT;
+
+  uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+  if (!g_bos[bo_idx].in_use || g_bos[bo_idx].gen != gen ||
+      g_bos[bo_idx].gart.npages == 0) {
+    spinlock_release_irqrestore(&g_drm_lock, fl);
+    return -ENOENT;
+  }
+  struct nv_prime_priv *pp = 0;
+  for (uint32_t i = 0; i < NV_DRM_PRIME_MAX; i++) {
+    if (!g_primes[i].in_use) {
+      g_primes[i].in_use = 1;
+      g_primes[i].bo_idx = bo_idx;
+      pp = &g_primes[i];
+      break;
+    }
+  }
+  if (!pp) {
+    spinlock_release_irqrestore(&g_drm_lock, fl);
+    return -ENOSPC;
+  }
+  bo_get_locked(bo_idx);
+  uint32_t sz = (uint32_t)g_bos[bo_idx].size;
+  spinlock_release_irqrestore(&g_drm_lock, fl);
+
+  int fd = file_drm_install(p, NV_DRM_FD_PRIME, pp);
+  if (fd < 0) {
+    fl = spinlock_acquire_irqsave(&g_drm_lock);
+    drm_zero(pp, sizeof(*pp));
+    spinlock_release_irqrestore(&g_drm_lock, fl);
+    bo_put_unlocked(bo_idx);
+    return fd;
+  }
+  *fd_out = fd;
+  *size_out = sz;
+  return 0;
+}
+
+static void nv_drm_hbrdp_bo_unref(uint64_t bo_id) {
+  uint32_t bo_idx = (uint32_t)(bo_id & 0xFFFFFFFFULL);
+  if (bo_idx > 0 && bo_idx < NV_DRM_BO_POOL_MAX)
+    bo_put_unlocked(bo_idx);
+}
+
+static uint32_t nv_drm_hbrdp_get_caps(void) {
+  if (!nv_drm_present()) return 0u;
+  uint32_t caps = HBRDP_KCAP_ZC_BO;
+  if (nv_capture_is_available())
+    caps |= HBRDP_KCAP_GPU_CE_DMA;
+  if (nv_chan_nvenc_count() > 0u)
+    caps |= HBRDP_KCAP_NVENC_HW;
+  return caps;
+}
+
+void nv_drm_register_hbrdp(void) {
+  static volatile int registered = 0;
+  if (__atomic_exchange_n(&registered, 1, __ATOMIC_ACQ_REL) != 0)
+    return;
+  struct hbrdp_gpu_ops ops = {
+    .bo_export_fd = nv_drm_hbrdp_export_bo,
+    .bo_unref = nv_drm_hbrdp_bo_unref,
+    .get_caps = nv_drm_hbrdp_get_caps,
+  };
+  hbrdp_register_gpu_ops(&ops);
+}
+
 /* ---- Presence & File Lifecycle ------------------------------------------- */
 
 int nv_drm_present(void) {
@@ -411,6 +495,7 @@ int nv_drm_open_node(struct file *f, int kind, uint32_t open_flags) {
     return -ENODEV;
   (void)nv_sync_init();
   (void)nv_chan_init_subsystem();
+  nv_drm_register_hbrdp();
 
   uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
   int slot = -1;
@@ -749,7 +834,10 @@ static int handle_gem_new(struct process *p, struct nv_drm_client *c, uint64_t a
     uint32_t i = 1u + ((start + n) % span);
     if (!g_bos[i].in_use) {
       drm_zero(&g_bos[i], sizeof(g_bos[i]));
+      uint32_t gen = g_bo_gen++;
+      if (gen == 0) gen = g_bo_gen++;
       g_bos[i].in_use = 1;
+      g_bos[i].gen = gen;
       g_bos[i].refs = 1;
       bo_idx = i;
       g_bo_hint = 1u + (i % span);
@@ -1645,7 +1733,10 @@ static int handle_hobbyos_present(struct process *p, struct nv_drm_client *c,
   if (!bo_idx) return -ENOENT;
   struct nv_gem_bo *bo = &g_bos[bo_idx];
   uint64_t needed = req.offset + (uint64_t)req.height * (uint64_t)req.stride;
-  if (req.offset > bo->size || needed > bo->size || bo->gart.npages == 0) {
+  int bo_has_gart = (bo->gart.npages > 0);
+  int bo_has_vram = (bo->vram_phys != 0);
+  if (req.offset > bo->size || needed > bo->size ||
+      (!bo_has_gart && !(bo_has_vram && hbrdp_capture_active() && nv_capture_is_available()))) {
     bo_put_unlocked(bo_idx);
     return -EINVAL;
   }
@@ -1675,90 +1766,146 @@ static int handle_hobbyos_present(struct process *p, struct nv_drm_client *c,
   }
   uint64_t t1 = timer_get_us();
 
-  /* Blit linear GART sysmem BO rows straight to LFB with interrupts enabled.
-   * When /dev/hbrdp capture is active on BGA, capture runs at 100% rate into
-   * WB sysmem while the slow PCI BGA LFB blit is rate-limited to every 64th frame. */
+  /*
+   * HBRDP 3D capture path selection (zero overhead when !hbrdp_capture_active()):
+   *   Tier 1: Zero-Copy Direct GART BO export (0 CPU copy, 0 kernel RB swizzle).
+   *   Tier 2: Async GPU Copy Engine DMA into ring slot (VRAM BOs, --gpu-ce-copy,
+   *           or fallback when BO is still pinned by a slow reader).
+   *   Tier 3: Legacy CPU copy into ring slot.
+   * When capture is active on BGA, slow PCI BGA LFB blits stay rate-limited to
+   * 1/64 frames; with Tier 1/2 active, 63/64 BGA frames skip the CPU loop wholly.
+   */
   uint32_t copy_w = req.width < fb_w ? req.width : fb_w;
   uint32_t copy_h = req.height < fb_h ? req.height : fb_h;
+  uint64_t bo_id = bo_make_id(bo->gen, bo_idx);
   int cap_slot = -1;
-  uint32_t *cap_base = hbrdp_begin_3d_slot(copy_w, copy_h, &cap_slot);
-  int skip_bga = (is_bga && cap_slot >= 0 && (seq & 63ULL) != 1ULL);
-  static constexpr uint32_t NV_DRM_TLB_POLL_MASK = 63U;
-  for (uint32_t y = 0; y < copy_h; y++) {
-    if ((y & NV_DRM_TLB_POLL_MASK) == 0U && y != 0U)
-      vm_arch_tlb_poll();
-    uint64_t row_off = req.offset + (uint64_t)y * req.stride;
-    volatile uint32_t *d = skip_bga ? 0 : (fb_dst + (uint64_t)y * fb_w);
-    uint32_t x = 0;
-    while (x < copy_w) {
-      uint64_t byte_pos = row_off + (uint64_t)x * NV_DRM_PRESENT_BPP;
-      uint64_t pg_idx = byte_pos >> NV_DRM_PAGE_4K_SHIFT;
-      uint64_t pg_off = byte_pos & NV_DRM_PAGE_4K_MASK;
-      uint64_t pg_pa = nv_gart_page_phys(&bo->gart, pg_idx);
-      uint32_t chunk_px = (uint32_t)((NV_PAGE_4K - pg_off) >> NV_DRM_PRESENT_BPP_SHIFT);
-      if (chunk_px > copy_w - x) chunk_px = copy_w - x;
-      const uint32_t *s = (const uint32_t *)((uint8_t *)phys_to_virt(pg_pa) + pg_off);
-      if (!swap_rb) {
-        if (cap_base) {
-          nv_copy_pixels_fast(cap_base + (uint64_t)y * copy_w + x, s, chunk_px);
-        } else if (cap_slot >= 0) {
-          hbrdp_write_3d_pixels(cap_slot,
-                                ((uint64_t)y * copy_w + x) * NV_DRM_PRESENT_BPP,
-                                s, chunk_px, 0);
-        }
-        if (d) {
-          uint32_t i = 0;
-          /* Coalesce pairs of 32-bit pixels into 64-bit stores when both sides are 8B-aligned. */
-          if ((((uintptr_t)(d + x) & NV_DRM_PRESENT_QWORD_ALIGN_MASK) == 0) &&
-              (((uintptr_t)s & NV_DRM_PRESENT_QWORD_ALIGN_MASK) == 0)) {
-            volatile uint64_t *d64 = (volatile uint64_t *)(d + x);
-            const uint64_t *s64 = (const uint64_t *)s;
-            for (; i + 1 < chunk_px; i += 2)
-              d64[i >> 1] = s64[i >> 1];
-          }
-          for (; i < chunk_px; i++)
-            d[x + i] = s[i];
-        }
-      } else {
-        uint32_t *cd = cap_base ? (cap_base + (uint64_t)y * copy_w + x) : 0;
-        if (d && cd) {
-          for (uint32_t i = 0; i < chunk_px; i++) {
-            uint32_t px = s[i];
-            uint32_t sw = (px & NV_DRM_PIXEL_GA_MASK) |
-                          ((px & NV_DRM_PIXEL_CH_MASK) << NV_DRM_PIXEL_RB_SHIFT) |
-                          ((px >> NV_DRM_PIXEL_RB_SHIFT) & NV_DRM_PIXEL_CH_MASK);
-            d[x + i] = sw;
-            cd[i] = sw;
-          }
-        } else if (d) {
-          for (uint32_t i = 0; i < chunk_px; i++) {
-            uint32_t px = s[i];
-            d[x + i] = (px & NV_DRM_PIXEL_GA_MASK) |
-                       ((px & NV_DRM_PIXEL_CH_MASK) << NV_DRM_PIXEL_RB_SHIFT) |
-                       ((px >> NV_DRM_PIXEL_RB_SHIFT) & NV_DRM_PIXEL_CH_MASK);
-          }
-        } else if (cd) {
-          for (uint32_t i = 0; i < chunk_px; i++) {
-            uint32_t px = s[i];
-            cd[i] = (px & NV_DRM_PIXEL_GA_MASK) |
-                    ((px & NV_DRM_PIXEL_CH_MASK) << NV_DRM_PIXEL_RB_SHIFT) |
-                    ((px >> NV_DRM_PIXEL_RB_SHIFT) & NV_DRM_PIXEL_CH_MASK);
-          }
-        }
-        if (!cd && cap_slot >= 0) {
-          hbrdp_write_3d_pixels(cap_slot,
-                                ((uint64_t)y * copy_w + x) * NV_DRM_PRESENT_BPP,
-                                s, chunk_px, 1);
+  uint32_t *cap_base = 0;
+  int hbrdp_done = 0;
+
+  if (hbrdp_capture_active()) {
+    int prefer_ce = hbrdp_prefer_ce_active();
+    int pinned = hbrdp_bo_is_pinned(bo_id);
+
+    if (bo_has_gart && hbrdp_zc_capture_active() && !prefer_ce && !pinned) {
+      uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+      bo_get_locked(bo_idx);
+      spinlock_release_irqrestore(&g_drm_lock, fl);
+      if (hbrdp_publish_zc_bo(bo_id, (uint32_t)req.offset, (uint32_t)bo->size,
+                              copy_w, copy_h, req.stride, swap_rb,
+                              timer_get_us() * NV_DRM_NS_PER_US) == 0) {
+        hbrdp_done = 1;
+      }
+    }
+
+    if (!hbrdp_done && nv_capture_is_available() &&
+        (prefer_ce || !bo_has_gart || pinned)) {
+      cap_base = hbrdp_begin_3d_slot(copy_w, copy_h, &cap_slot);
+      if (cap_slot >= 0) {
+        int used_hw_remap = 0;
+        int ce_rc = nv_capture_copy_bo_to_slot(
+            bo_id, !bo_has_gart, bo->vram_phys, bo_has_gart ? &bo->gart : 0,
+            bo->size, (uint32_t)req.offset, copy_w, copy_h, req.stride,
+            swap_rb, cap_slot, &used_hw_remap);
+        if (ce_rc == 0) {
+          uint32_t fflags = HBRDP_FFLAG_GPU_CE_DMA |
+                            ((swap_rb && !used_hw_remap) ? HBRDP_FFLAG_RGBA_ORDER : 0u);
+          hbrdp_commit_3d_slot_ex(cap_slot, copy_w, copy_h,
+                                  timer_get_us() * NV_DRM_NS_PER_US, fflags);
+          cap_slot = -1;
+          cap_base = 0;
+          hbrdp_done = 1;
+        } else if (!bo_has_gart) {
+          hbrdp_abort_3d_slot(cap_slot);
+          cap_slot = -1;
+          cap_base = 0;
         }
       }
-      x += chunk_px;
+    }
+
+    if (!hbrdp_done && cap_slot < 0 && bo_has_gart) {
+      cap_base = hbrdp_begin_3d_slot(copy_w, copy_h, &cap_slot);
     }
   }
-  if (!skip_bga && is_bga)
+
+  int skip_bga = (is_bga && (hbrdp_done || cap_slot >= 0) && (seq & 63ULL) != 1ULL);
+  static constexpr uint32_t NV_DRM_TLB_POLL_MASK = 63U;
+  if (bo_has_gart && !(skip_bga && hbrdp_done)) {
+    for (uint32_t y = 0; y < copy_h; y++) {
+      if ((y & NV_DRM_TLB_POLL_MASK) == 0U && y != 0U)
+        vm_arch_tlb_poll();
+      uint64_t row_off = req.offset + (uint64_t)y * req.stride;
+      volatile uint32_t *d = skip_bga ? 0 : (fb_dst + (uint64_t)y * fb_w);
+      uint32_t x = 0;
+      while (x < copy_w) {
+        uint64_t byte_pos = row_off + (uint64_t)x * NV_DRM_PRESENT_BPP;
+        uint64_t pg_idx = byte_pos >> NV_DRM_PAGE_4K_SHIFT;
+        uint64_t pg_off = byte_pos & NV_DRM_PAGE_4K_MASK;
+        uint64_t pg_pa = nv_gart_page_phys(&bo->gart, pg_idx);
+        uint32_t chunk_px = (uint32_t)((NV_PAGE_4K - pg_off) >> NV_DRM_PRESENT_BPP_SHIFT);
+        if (chunk_px > copy_w - x) chunk_px = copy_w - x;
+        const uint32_t *s = (const uint32_t *)((uint8_t *)phys_to_virt(pg_pa) + pg_off);
+        if (!swap_rb) {
+          if (cap_base) {
+            nv_copy_pixels_fast(cap_base + (uint64_t)y * copy_w + x, s, chunk_px);
+          } else if (cap_slot >= 0) {
+            hbrdp_write_3d_pixels(cap_slot,
+                                  ((uint64_t)y * copy_w + x) * NV_DRM_PRESENT_BPP,
+                                  s, chunk_px, 0);
+          }
+          if (d) {
+            uint32_t i = 0;
+            /* Coalesce pairs of 32-bit pixels into 64-bit stores when both sides are 8B-aligned. */
+            if ((((uintptr_t)(d + x) & NV_DRM_PRESENT_QWORD_ALIGN_MASK) == 0) &&
+                (((uintptr_t)s & NV_DRM_PRESENT_QWORD_ALIGN_MASK) == 0)) {
+              volatile uint64_t *d64 = (volatile uint64_t *)(d + x);
+              const uint64_t *s64 = (const uint64_t *)s;
+              for (; i + 1 < chunk_px; i += 2)
+                d64[i >> 1] = s64[i >> 1];
+            }
+            for (; i < chunk_px; i++)
+              d[x + i] = s[i];
+          }
+        } else {
+          uint32_t *cd = cap_base ? (cap_base + (uint64_t)y * copy_w + x) : 0;
+          if (d && cd) {
+            for (uint32_t i = 0; i < chunk_px; i++) {
+              uint32_t px = s[i];
+              uint32_t sw = (px & NV_DRM_PIXEL_GA_MASK) |
+                            ((px & NV_DRM_PIXEL_CH_MASK) << NV_DRM_PIXEL_RB_SHIFT) |
+                            ((px >> NV_DRM_PIXEL_RB_SHIFT) & NV_DRM_PIXEL_CH_MASK);
+              d[x + i] = sw;
+              cd[i] = sw;
+            }
+          } else if (d) {
+            for (uint32_t i = 0; i < chunk_px; i++) {
+              uint32_t px = s[i];
+              d[x + i] = (px & NV_DRM_PIXEL_GA_MASK) |
+                         ((px & NV_DRM_PIXEL_CH_MASK) << NV_DRM_PIXEL_RB_SHIFT) |
+                         ((px >> NV_DRM_PIXEL_RB_SHIFT) & NV_DRM_PIXEL_CH_MASK);
+            }
+          } else if (cd) {
+            for (uint32_t i = 0; i < chunk_px; i++) {
+              uint32_t px = s[i];
+              cd[i] = (px & NV_DRM_PIXEL_GA_MASK) |
+                      ((px & NV_DRM_PIXEL_CH_MASK) << NV_DRM_PIXEL_RB_SHIFT) |
+                      ((px >> NV_DRM_PIXEL_RB_SHIFT) & NV_DRM_PIXEL_CH_MASK);
+            }
+          }
+          if (!cd && cap_slot >= 0) {
+            hbrdp_write_3d_pixels(cap_slot,
+                                  ((uint64_t)y * copy_w + x) * NV_DRM_PRESENT_BPP,
+                                  s, chunk_px, 1);
+          }
+        }
+        x += chunk_px;
+      }
+    }
+  }
+  if (!skip_bga && is_bga && bo_has_gart)
     __asm__ volatile("sfence" ::: "memory");
   if (cap_slot >= 0)
-    hbrdp_commit_3d_slot(cap_slot, copy_w, copy_h, timer_get_us() * 1000ULL);
-  if (!is_bga)
+    hbrdp_commit_3d_slot(cap_slot, copy_w, copy_h, timer_get_us() * NV_DRM_NS_PER_US);
+  if (!is_bga && bo_has_gart)
     virtio_gpu_x64_nv_present_flush_virtio(copy_w, copy_h);
 
   uint64_t t2 = timer_get_us();

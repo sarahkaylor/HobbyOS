@@ -17,6 +17,7 @@
       this.hdrOutPtr = this.ex.hbrdp_alloc(64);
       this.h264InfoPtr = this.ex.hbrdp_alloc(64);
       this.statsOutPtr = this.ex.hbrdp_alloc(64);
+      this.rectsOutPtr = this.ex.hbrdp_alloc(128);
 
       this.swOutPtr = 0;
       this.swOutCap = 0;
@@ -200,6 +201,50 @@
         };
       }
       return null;
+    }
+
+    decodeSoftwarePartial(codec, width, height, payloadLen) {
+      if (typeof this.ex.hbrdp_sw_decode_partial !== 'function') return null;
+      const needBytes = width * height * 4;
+      if (needBytes > this.swOutCap) {
+        this.swOutPtr = this.ex.hbrdp_alloc(needBytes);
+        this.swOutCap = needBytes;
+      }
+      const nRects = this.ex.hbrdp_sw_decode_partial(
+        codec,
+        width,
+        height,
+        this.pktPtr + 24,
+        payloadLen,
+        this.swOutPtr,
+        this.swOutCap,
+        this.rectsOutPtr,
+        16
+      );
+      if (nRects <= 0) return null;
+      const u8 = this._u8();
+      const u16 = new Uint16Array(this.memory.buffer);
+      const rBase = this.rectsOutPtr >>> 1;
+      const rects = [];
+      for (let i = 0; i < nRects; i++) {
+        rects.push({
+          x: u16[rBase + i * 4 + 0],
+          y: u16[rBase + i * 4 + 1],
+          w: u16[rBase + i * 4 + 2],
+          h: u16[rBase + i * 4 + 3],
+        });
+      }
+      const yLen = width * height;
+      const uvLen = (width >>> 1) * (height >>> 1);
+      return {
+        format: 'yuv420',
+        width,
+        height,
+        rects,
+        y: u8.subarray(this.swOutPtr, this.swOutPtr + yLen),
+        u: u8.subarray(this.swOutPtr + yLen, this.swOutPtr + yLen + uvLen),
+        v: u8.subarray(this.swOutPtr + yLen + uvLen, this.swOutPtr + yLen + uvLen * 2),
+      };
     }
   }
 

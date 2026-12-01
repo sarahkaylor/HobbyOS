@@ -128,19 +128,22 @@ class WsReader:
         return opcode, payload
 
 
-def start_daemon(bin_path, http_port, https_port, auth_db, www_dir):
+def start_daemon(bin_path, http_port, https_port, auth_db, www_dir, extra_args=None):
+    cmd = [
+        bin_path,
+        "--mock-capture",
+        "--http-port", str(http_port),
+        "--https-port", str(https_port),
+        "--auth-db", auth_db,
+        "--www-dir", www_dir,
+        "--fps", "90",
+        "--bitrate", "20",
+        "--log-input",
+    ]
+    if extra_args:
+        cmd.extend(extra_args)
     proc = subprocess.Popen(
-        [
-            bin_path,
-            "--mock-capture",
-            "--http-port", str(http_port),
-            "--https-port", str(https_port),
-            "--auth-db", auth_db,
-            "--www-dir", www_dir,
-            "--fps", "90",
-            "--bitrate", "20",
-            "--log-input",
-        ],
+        cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -309,6 +312,61 @@ def main():
         stats = json.loads(data)
         assert stats["input_events"] >= 7, f"expected input_events >= 7, got {stats}"
         print(f"E2E MOCK PASS: h264_fps={fps_measured:.1f}, mjpeg_frames={mjpeg_frames}, input_events={stats['input_events']}")
+
+        # 6. Dirty-rect desktop mode (--mock-desktop): verify CAP_DIRTY_RECTS partial MJPEG + idle skip
+        proc.terminate()
+        proc.wait(timeout=5)
+        proc = start_daemon(bin_path, http_port, https_port, auth_db, www_dir,
+                            extra_args=["--mock-desktop"])
+        st, hdrs, _ = http_req(https_port, "POST", "/api/auth/login",
+                               body=json.dumps({"username": "sarah", "password": "secret-pw"}),
+                               use_tls=True)
+        assert st == 200
+        cookie = extract_cookie(hdrs)
+        code, sock, rest = ws_connect(https_port, cookie=cookie, use_tls=True)
+        assert code == 101
+        reader = WsReader(sock, rest)
+        # Advertise WASM_SIMD (bit 1) | DIRTY_RECTS (bit 6 = 0x40) requesting MJPEG (codec=2)
+        ws_send_binary(sock, struct.pack("<BBHBB", 0x10, 2, 60, 15, (1 << 1) | (1 << 6)))
+        full_cnt = 0
+        part_cnt = 0
+        got_scap_dirty = False
+        t_d = time.time()
+        while time.time() - t_d < 0.7 or part_cnt < 10:
+            if time.time() - t_d >= 2.0:
+                break
+            op, payload = reader.recv_frame()
+            if op != 2 or len(payload) < 24:
+                continue
+            ftype, codec, flags, _, seq, w, h, ts, plen = struct.unpack("<BBBB IHH Q I", payload[:24])
+            body = payload[24:24 + plen]
+            if ftype == 2 and len(body) >= 8:
+                _, _, _, scaps = struct.unpack("<BBHI", body[:8])
+                if scaps & (1 << 6):
+                    got_scap_dirty = True
+            elif ftype == 1 and codec == 2:
+                if flags & (1 << 2):  # HBRDP_FLAG_PARTIAL
+                    nrects, _ = struct.unpack("<HH", body[:4])
+                    assert 1 <= nrects <= 16, f"bad nrects {nrects}"
+                    off = 4 + nrects * 12
+                    for ri in range(nrects):
+                        rx, ry, rw, rh, jlen = struct.unpack("<HHHHI", body[4 + ri * 12:16 + ri * 12])
+                        assert rx + rw <= w and ry + rh <= h and jlen > 0
+                        jblob = body[off:off + jlen]
+                        assert jblob[:2] == b"\xff\xd8" and jblob[-2:] == b"\xff\xd9"
+                        off += jlen
+                    part_cnt += 1
+                else:
+                    full_cnt += 1
+        sock.close()
+        assert got_scap_dirty, "HELLO_ACK missing HBRDP_SCAP_DIRTY_RECTS"
+        assert full_cnt >= 1, f"expected >=1 full keyframe, got {full_cnt}"
+        assert part_cnt >= 5, f"expected >=5 partial MJPEG frames, got {part_cnt}"
+        st, _, data = http_req(https_port, "GET", "/api/stats", cookie=cookie, use_tls=True)
+        dstats = json.loads(data)
+        assert dstats.get("skipped_frames", 0) >= 1, f"expected skipped_frames >= 1, got {dstats}"
+        assert dstats.get("partial_frames", 0) >= 5, f"expected partial_frames >= 5, got {dstats}"
+        print(f"E2E DIRTY-RECT PASS: full={full_cnt}, partial={part_cnt}, skipped={dstats['skipped_frames']}, dirty_pct={dstats['dirty_pct']}")
     finally:
         if proc:
             proc.terminate()
