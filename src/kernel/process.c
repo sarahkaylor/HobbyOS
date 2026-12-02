@@ -9858,17 +9858,14 @@ int process_futex(struct process *caller, struct trap_frame *tf, uint64_t uaddr,
   if (uaddr & 3)
     return -EINVAL;
 
+  /* Gate C2/C7: cross-process shared futexes (e.g. DRI3 xshmfence over
+   * MAP_SHARED memfd) key on the backing physical byte address so native
+   * SYS_FUTEX (XHOBBY.BIN) and Linux futex(202) wake each other across ASs. */
+  uint64_t spa = grp->as ? vm_futex_shared_phys(caller, uaddr) : 0;
+
   if (op == 0) {
     volatile uint32_t *word;
     if (grp->as) {
-      /* v2 (S5 flip): the word lives in the caller's address space.  The
-         walk demand-materializes the page; with the trap's TTBR0 still
-         the process AS, the direct read then sees the live mapping (the
-         same "vm_touch + direct access" model as the other user-pointer
-         sites).  The old phys-linear translation below only exists for
-         v1 processes: grp->user_phys_base is 0 under v2 and the v1 window
-         compare rejected every v2 stack address -- every wait returned
-         -EFAULT after the flip (THRD_T futex trio). */
       if (vm_range_ok(caller, uaddr, 4, 0) != 0)
         return -EFAULT;
       word = (volatile uint32_t *)uaddr;
@@ -9893,6 +9890,7 @@ int process_futex(struct process *caller, struct trap_frame *tf, uint64_t uaddr,
       return -ETIMEDOUT;
     }
     caller->futex_uaddr = uaddr;
+    caller->futex_phys = spa;
     caller->wake_ms =
       (timeout_ms < 0) ? 0 : timer_get_ms() + (uint64_t)timeout_ms;
     caller->context[0] = 0;   /* resume value: 0 on wake */
@@ -9903,8 +9901,8 @@ int process_futex(struct process *caller, struct trap_frame *tf, uint64_t uaddr,
       struct futex_ev ev = {0};
       ev.op = FTR_WAIT;
       ev.pid = caller->pid;
-      ev.as = (uint64_t)(uintptr_t)grp->as;
-      ev.uaddr = uaddr;
+      ev.as = spa ? 0 : (uint64_t)(uintptr_t)grp->as;
+      ev.uaddr = spa ? spa : uaddr;
       ev.val = (uint32_t)val;
       ev.bitset = 0xffffffffu;
       ev.timeout_ms = timeout_ms;
@@ -9936,10 +9934,15 @@ int process_futex(struct process *caller, struct trap_frame *tf, uint64_t uaddr,
     uint64_t flags = spinlock_acquire_irqsave(&proc_lock);
     for (int i = 0; i < MAX_PROCESSES && woke < val; i++) {
       struct process *m = &proc_table[i];
-      if (m->state != PROC_STATE_FUTEX || m->tgid != grp->pid ||
-          m->futex_uaddr != uaddr)
+      if (m->state != PROC_STATE_FUTEX)
+        continue;
+      int match = (m->tgid == grp->pid && m->futex_uaddr == uaddr) ||
+                  (spa != 0 && m->futex_phys == spa &&
+                   !(m->abi_flags & PROC_FLAG_LINUX_ABI));
+      if (!match)
         continue;
       m->futex_uaddr = 0;
+      m->futex_phys = 0;
       m->wake_ms = 0;
       m->context[0] = 0; /* resume value: 0 on wake */
       proc_mark_ready(m);
@@ -9949,9 +9952,19 @@ int process_futex(struct process *caller, struct trap_frame *tf, uint64_t uaddr,
       }
       woke++;
     }
+    if (spa != 0 && woke < val) {
+      extern int l_thr_futex_wake_shared_locked(uint64_t phys_addr,
+                                                uint32_t max_wake,
+                                                struct futex_ev *ev)
+          __attribute__((weak));
+      if (l_thr_futex_wake_shared_locked) {
+        woke += l_thr_futex_wake_shared_locked(spa, (uint32_t)(val - woke), &ev);
+      }
+    }
     spinlock_release_irqrestore(&proc_lock, flags);
-    ev.as = (uint64_t)(uintptr_t)grp->as;
-    ev.uaddr = uaddr;
+    if (woke > 0) sched_wake_idle_cpu();
+    ev.as = spa ? 0 : (uint64_t)(uintptr_t)grp->as;
+    ev.uaddr = spa ? spa : uaddr;
     ev.woke = woke;
     ev.woke_pid = woke ? ev.woke_pids[0] : -1;
     futex_trace_note(&ev);

@@ -744,6 +744,11 @@ int vm_mprotect(struct process *grp, uint64_t addr, uint64_t len, uint16_t prot)
  * -> -EINVAL. */
 int vm_madvise(struct process *grp, uint64_t addr, uint64_t len, int advice);
 
+/* Gate C2/C7: resolve a MAP_SHARED user VA to its physical byte address for
+ * cross-process shared futex keying (e.g. DRI3 xshmfence over memfd).
+ * Returns 0 if the address is not in a MAP_SHARED region or unmapped. */
+uint64_t vm_futex_shared_phys(struct process *p, uint64_t uaddr);
+
 /* madvise advice values (design section 4.1; Linux numbers). */
 #define VM_MADV_DONTNEED 4
 #define VM_MADV_FREE 8

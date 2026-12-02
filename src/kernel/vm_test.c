@@ -3428,6 +3428,56 @@ static void test_vm_madv_wipeonfork(void) {
   EXPECT_EQ(frame_free_count(), free0);
 }
 
+/* Gate C2/C7 (DRI3 xshmfence): MAP_SHARED memfd mapped at TWO different VAs
+ * across two distinct address spaces must resolve to the SAME non-zero
+ * physical futex key, while MAP_PRIVATE returns 0. */
+static void test_vm_futex_shared_phys(void) {
+  uart_puts("  Running test_vm_futex_shared_phys...\n");
+  tests_run++;
+
+  int free0 = frame_free_count();
+  struct vm_object *obj = vm_object_create(VM_OBJ_MEMFD, 0x2000);
+  ASSERT(obj != 0);
+
+  struct process p1 = {0}, p2 = {0};
+  p1.pid = 77; p1.tgid = 77;
+  p2.pid = 78; p2.tgid = 78;
+  p1.as = vm_as_create(77);
+  p2.as = vm_as_create(78);
+  ASSERT(p1.as != 0 && p2.as != 0);
+
+  uint64_t va1 = USER_MMAP_BASE_V2 + 0x10000;
+  uint64_t va2 = USER_MMAP_BASE_V2 + 0x50000;
+  uint64_t va_priv = USER_MMAP_BASE_V2 + 0x90000;
+
+  vm_object_ref(obj);
+  EXPECT_EQ(vm_region_insert(p1.as, va1, 0x2000, VM_PROT_READ | VM_PROT_WRITE,
+                             VMK_SHARED, VM_MAP_SHARED, obj, 0), 0);
+  vm_object_ref(obj);
+  EXPECT_EQ(vm_region_insert(p2.as, va2, 0x2000, VM_PROT_READ | VM_PROT_WRITE,
+                             VMK_SHARED, VM_MAP_SHARED, obj, 0), 0);
+  EXPECT_EQ(vm_region_insert(p1.as, va_priv, 0x1000,
+                             VM_PROT_READ | VM_PROT_WRITE, VMK_ANON,
+                             VM_MAP_PRIVATE, 0, 0), 0);
+
+  uint64_t pa1 = vm_futex_shared_phys(&p1, va1 + 0x140);
+  uint64_t pa2 = vm_futex_shared_phys(&p2, va2 + 0x140);
+  uint64_t pa_next = vm_futex_shared_phys(&p2, va2 + 0x144);
+  uint64_t pa_priv = vm_futex_shared_phys(&p1, va_priv + 0x10);
+  uint64_t pa_unmapped = vm_futex_shared_phys(&p1, va1 + 0x8000);
+
+  ASSERT(pa1 != 0);
+  EXPECT_EQ((pa1 == pa2), 1);
+  EXPECT_EQ((pa_next == pa1 + 4), 1);
+  EXPECT_EQ((pa_priv == 0), 1);
+  EXPECT_EQ((pa_unmapped == 0), 1);
+
+  vm_as_teardown(p2.as);
+  vm_as_teardown(p1.as);
+  vm_object_unref(obj);
+  EXPECT_EQ(frame_free_count(), free0);
+}
+
 void vm_test_suite(void) {
   uart_puts("vm_test_suite:\n");
   test_vm_as_lifecycle();
@@ -3444,6 +3494,7 @@ void vm_test_suite(void) {
   test_vm_shared_objects();
   test_vm_as_clone_fork();
   test_vm_madv_wipeonfork();
+  test_vm_futex_shared_phys();
   test_vm_teardown_leak_cycles();
   test_vm_memfd_private_cow();
   test_vm_big_object_cost(); /* cp/pfx */

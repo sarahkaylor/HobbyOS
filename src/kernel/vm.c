@@ -6633,6 +6633,27 @@ void vm_shootdown(struct addr_space *as) {
 
 int vm_frame_used_snapshot(void) { return frame_used_count(); }
 
+uint64_t vm_futex_shared_phys(struct process *p, uint64_t uaddr) {
+  if (!p) return 0;
+  struct process *grp = process_group(p);
+  if (!grp || !grp->as) return 0;
+  uint64_t fl = vm_lock_acq(__LINE__);
+  struct vm_region *r = vm_region_find(grp->as, uaddr);
+  int is_shared = (r && (r->flags & VM_MAP_SHARED));
+  vm_lock_rel(fl);
+  if (!is_shared) return 0;
+  if (vm_range_ok(p, uaddr, 4, 0) != 0) return 0;
+  fl = vm_lock_acq(__LINE__);
+  uint64_t leaf = 0;
+  uint64_t pa = 0;
+  if (vm_arch_walk(grp->as, uaddr & ~(uint64_t)0xFFFull, &leaf) == 0) {
+    uint64_t frame_pa = vm_arch_leaf_phys(leaf);
+    if (frame_pa) pa = frame_pa | (uaddr & 0xFFFull);
+  }
+  vm_lock_rel(fl);
+  return pa;
+}
+
 /* ---------------------------------------------------------------------
  * P2.4 (S4, design sections 5.3/7.3): v2 fork clone + the fb slot.
  * ------------------------------------------------------------------- */

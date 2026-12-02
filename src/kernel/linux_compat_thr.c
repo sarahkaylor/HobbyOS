@@ -1335,6 +1335,7 @@ static int l_futex_wake_locked(struct addr_space *as, uint64_t uaddr,
     l_fx_key_set(s, s->as, 0);
     s->wakes++;
     p->futex_uaddr = 0;
+    p->futex_phys = 0;
     p->wake_ms = 0;
     p->context[0] = 0; /* WAIT returns 0 on wake */
     proc_mark_ready(p);
@@ -1362,15 +1363,27 @@ static int l_futex_wake_locked(struct addr_space *as, uint64_t uaddr,
   return woke;
 }
 
-/* Move up to `nr` waiters from key1 to key2.  Caller holds proc_lock. */
-static int l_futex_requeue_locked(struct addr_space *as, uint64_t uaddr1,
-                                  uint64_t uaddr2, uint32_t nr) {
+/* Gate C2/C7: called by native process_futex(WAKE) under proc_lock to wake
+ * Linux-ABI waiters parked on a shared (MAP_SHARED) physical futex address
+ * (e.g. XHOBBY.BIN waking Chrome/Mesa xshmfence waiters). */
+int l_thr_futex_wake_shared_locked(uint64_t phys_addr, uint32_t max_wake,
+                                   struct futex_ev *ev) {
+  if (!phys_addr || max_wake == 0) return 0;
+  return l_futex_wake_locked(0, phys_addr, max_wake, L_FUTEX_BITSET_MATCH_ANY,
+                             ev);
+}
+
+/* Move up to `nr` waiters from (as1,uaddr1) to (as2,uaddr2).  Caller holds proc_lock. */
+static int l_futex_requeue_locked(struct addr_space *as1, uint64_t uaddr1,
+                                  struct addr_space *as2, uint64_t uaddr2,
+                                  uint32_t nr) {
   int moved = 0;
   for (int i = 1; i < MAX_PROCESSES && (uint32_t)moved < nr; i++) {
-    if (!l_futex_queued_locked(i, as, uaddr1))
+    if (!l_futex_queued_locked(i, as1, uaddr1))
       continue;
-    l_fx_key_set(&l_thr[i], l_thr[i].as, uaddr2);
+    l_fx_key_set(&l_thr[i], as2, uaddr2);
     l_thr[i].owner->futex_uaddr = uaddr2;
+    l_thr[i].owner->futex_phys = (as2 == 0) ? uaddr2 : 0;
     moved++;
   }
   return moved;
@@ -1771,6 +1784,7 @@ static int l_futex_lock_pi(struct process *p, struct trap_frame *tf,
       return -ETIMEDOUT;
     }
     p->futex_uaddr = uaddr;
+    p->futex_phys = 0;
     proc_set_deadline_us(p, (timeout_us < 0) ? 0 : timer_get_us() + (uint64_t)timeout_us);
     p->park_since_ms = timer_get_ms();
     p->context[0] = 0;
@@ -2184,6 +2198,21 @@ static int l_futex_word(struct process *p, uint64_t uaddr, uint32_t *out) {
   return 0;
 }
 
+static void l_futex_resolve_key(struct process *p, int op, uint64_t uaddr,
+                                struct addr_space **key_as,
+                                uint64_t *key_uaddr) {
+  if (!(op & L_FUTEX_PRIVATE_FLAG) && !(uaddr & 3)) {
+    uint64_t spa = vm_futex_shared_phys(p, uaddr);
+    if (spa) {
+      *key_as = 0;
+      *key_uaddr = spa;
+      return;
+    }
+  }
+  *key_as = p->as;
+  *key_uaddr = uaddr;
+}
+
 static int l_thr_futex(struct process *p, struct trap_frame *tf) {
   uint64_t uaddr = l_arg(tf, 0);
   int op = (int)l_arg(tf, 1);
@@ -2192,6 +2221,12 @@ static int l_thr_futex(struct process *p, struct trap_frame *tf) {
   int cmd = op & L_FUTEX_CMD_MASK;
   int realtime = (op & L_FUTEX_CLOCK_REALTIME) != 0;
   struct addr_space *as = p->as;
+  uint64_t key_uaddr = uaddr;
+  if (cmd == L_FUTEX_WAIT || cmd == L_FUTEX_WAIT_BITSET ||
+      cmd == L_FUTEX_WAKE || cmd == L_FUTEX_WAKE_BITSET ||
+      cmd == L_FUTEX_REQUEUE || cmd == L_FUTEX_CMP_REQUEUE) {
+    l_futex_resolve_key(p, op, uaddr, &as, &key_uaddr);
+  }
   int64_t timeout_ms = -1;
   int64_t timeout_us = -1; /* C1-k6: the precise park deadline */
 
@@ -2298,7 +2333,7 @@ static int l_thr_futex(struct process *p, struct trap_frame *tf) {
     /* Compare under the lock: the waker cannot slip between the compare and
        the park, so no wakeup is lost.  C1-k7: count this waiter in its
        bucket first (a full barrier), for the WAKE fast path above. */
-    uint32_t fxb = l_fx_hash(as, uaddr);
+    uint32_t fxb = l_fx_hash(as, key_uaddr);
     __atomic_add_fetch(&l_fx_cnt[fxb], 1u, __ATOMIC_SEQ_CST);
     if (*(volatile uint32_t *)uaddr != val) {
       __atomic_sub_fetch(&l_fx_cnt[fxb], 1u, __ATOMIC_SEQ_CST);
@@ -2360,7 +2395,8 @@ static int l_thr_futex(struct process *p, struct trap_frame *tf) {
       tf->regs[0] = (uint64_t)(int64_t)-ETIMEDOUT;
       return 1;
     }
-    p->futex_uaddr = uaddr;
+    p->futex_uaddr = key_uaddr;
+    p->futex_phys = (as == 0) ? key_uaddr : 0;
     proc_set_deadline_us(p, (timeout_us < 0) ? 0 : timer_get_us() + (uint64_t)timeout_us);
     if ((p->pid == 4 || p->pid == 27) && timeout_ms < 0) {
       /* M6/L44: the infinite park is the one that must be broken by somebody
@@ -2404,7 +2440,7 @@ static int l_thr_futex(struct process *p, struct trap_frame *tf) {
     tf->regs[0] = 0;
     p->park_since_ms = timer_get_ms();
     p->state = PROC_STATE_FUTEX; /* save-set member: context is saved */
-    l_fx_key_set(&l_thr[slot], as, uaddr);
+    l_fx_key_set(&l_thr[slot], as, key_uaddr);
     __atomic_sub_fetch(&l_fx_cnt[fxb], 1u, __ATOMIC_SEQ_CST); /* the pre-count */
     l_thr[slot].bitset = bitset;
     l_thr[slot].waits++;
@@ -2455,15 +2491,17 @@ static int l_thr_futex(struct process *p, struct trap_frame *tf) {
 #if !defined(RW_FUTXW) && !defined(RW_CWV)
     /* C1-k7: nobody counted on this word's bucket -> nobody to wake (see
        l_fx_cnt).  The fence orders the caller's store to the word before
-       the count is read. */
+       the count is read.  Skip fast-return for shared futexes (as == NULL)
+       so native process_futex waiters parked on futex_phys are checked too. */
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&l_fx_cnt[l_fx_hash(as, uaddr)], __ATOMIC_RELAXED) == 0) {
+    if (as != 0 &&
+        __atomic_load_n(&l_fx_cnt[l_fx_hash(as, key_uaddr)], __ATOMIC_RELAXED) == 0) {
       struct futex_ev ev = {0};
       ev.op = FTR_WAKE;
       ev.pid = p->pid;
       ev.rip = tf->elr;
       ev.as = (uint64_t)(uintptr_t)as;
-      ev.uaddr = uaddr;
+      ev.uaddr = key_uaddr;
       ev.val = val;
       ev.bitset = bitset;
       ev.woke = 0;
@@ -2489,9 +2527,30 @@ static int l_thr_futex(struct process *p, struct trap_frame *tf) {
     ev.pid = p->pid;
     ev.rip = tf->elr;
 #ifdef RW_FUTXW
-    int fx_parked = futxw_waiters(as, uaddr);
+    int fx_parked = futxw_waiters(as, key_uaddr);
 #endif
-    int woke = l_futex_wake_locked(as, uaddr, val, bitset, &ev);
+    int woke = l_futex_wake_locked(as, key_uaddr, val, bitset, &ev);
+    if (as == 0 && (uint32_t)woke < val) {
+      /* Gate C2/C7: also wake native HobbyOS process_futex waiters parked
+         on the same MAP_SHARED physical futex word (e.g. XHOBBY.BIN). */
+      for (int i = 0; i < MAX_PROCESSES && (uint32_t)woke < val; i++) {
+        struct process *m = process_get_pcb(i);
+        if (!m || m->state != PROC_STATE_FUTEX) continue;
+        if (m->futex_phys != key_uaddr || (m->abi_flags & PROC_FLAG_LINUX_ABI))
+          continue;
+        m->futex_uaddr = 0;
+        m->futex_phys = 0;
+        m->wake_ms = 0;
+        m->context[0] = 0;
+        proc_mark_ready(m);
+        if (ev.nwoke < 4) {
+          ev.woke_pids[ev.nwoke++] = m->pid;
+        }
+        woke++;
+      }
+      ev.woke = woke;
+      if (woke && ev.woke_pid < 0 && ev.nwoke > 0) ev.woke_pid = ev.woke_pids[0];
+    }
 #ifdef RW_CWV
     {
       struct cwv_key *ck = cwv_key(as, uaddr, 1);
@@ -2567,6 +2626,9 @@ static int l_thr_futex(struct process *p, struct trap_frame *tf) {
       tf->regs[0] = (uint64_t)(int64_t)-EFAULT;
       return 1;
     }
+    struct addr_space *as2 = p->as;
+    uint64_t key_uaddr2 = uaddr2;
+    l_futex_resolve_key(p, op, uaddr2, &as2, &key_uaddr2);
     uint64_t flags = spinlock_acquire_irqsave(&proc_lock);
     if (cmd == L_FUTEX_CMP_REQUEUE && *(volatile uint32_t *)uaddr != val3) {
       spinlock_release_irqrestore(&proc_lock, flags);
@@ -2577,9 +2639,9 @@ static int l_thr_futex(struct process *p, struct trap_frame *tf) {
     ev.op = FTR_REQUEUE;
     ev.pid = p->pid;
     ev.rip = tf->elr;
-    ev.uaddr2 = uaddr2;
-    int woke = l_futex_wake_locked(as, uaddr, val, L_FUTEX_BITSET_MATCH_ANY, &ev);
-    int moved = l_futex_requeue_locked(as, uaddr, uaddr2, val2);
+    ev.uaddr2 = key_uaddr2;
+    int woke = l_futex_wake_locked(as, key_uaddr, val, L_FUTEX_BITSET_MATCH_ANY, &ev);
+    int moved = l_futex_requeue_locked(as, key_uaddr, as2, key_uaddr2, val2);
     ev.res = moved;
     spinlock_release_irqrestore(&proc_lock, flags);
     if (woke + moved > 0)
