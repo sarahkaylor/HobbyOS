@@ -78,6 +78,8 @@ void resume_mark(int pid, uint64_t target_sp) {
  * @param tf Pointer to the trap frame to inspect and print.
  */
 void debug_print_tf(struct trap_frame *tf) {
+  struct process *p = current_process();
+  if (p && (p->abi_flags & PROC_FLAG_LINUX_ABI)) return;
   if (tf->regs[8] == 3) { // SYS_FORK is 3
     /* GB-082: whole-line atomicity.  The old four calls each took uart_lock,
        so on SMP other cores' bytes interleaved between "regs[0] = " and the
@@ -2760,6 +2762,7 @@ static void irq_dispatch_inner(struct trap_frame *tf) {
   process_wake_all_drain();
 
   uint32_t intid = gic_acknowledge_interrupt();
+  if (intid >= 1020) return;
 
   if (intid == TIMER_PPI_INTID) {
     // Timer tick — perform a context switch if the scheduler is active

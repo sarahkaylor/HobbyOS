@@ -1687,6 +1687,7 @@ static void handle_udp(struct ipv4_hdr* ip, uint8_t* packet, uint32_t len) {
 
   uint64_t flags = spinlock_acquire_irqsave(&net_lock);
   int found = 0;
+  int rx_waiter = 0;
   for (int s = 0; s < NET_MAX_SLABS && !found; s++) {
     uint32_t m = pcb_slabs[s].used_mask;
     if (!pcb_slabs[s].slots || !m) continue;
@@ -1705,12 +1706,14 @@ static void handle_udp(struct ipv4_hdr* ip, uint8_t* packet, uint32_t len) {
       }
       udp_deliver_to_pcb_locked(pcb, ip->src_ip, NULL, src_port,
                                 packet + sizeof(struct udp_hdr), data_len);
+      rx_waiter = __atomic_exchange_n(&pcb->rx_waiter, 0, __ATOMIC_SEQ_CST);
       found = 1;
       break;
     }
   }
   if (!found) udp_nosock++;
   spinlock_release_irqrestore(&net_lock, flags);
+  if (rx_waiter > 0) process_wakeup(rx_waiter - 1);
   if (found) poll_notify();
 }
 
@@ -1729,6 +1732,7 @@ static void handle_udp6(struct ipv6_hdr *ip6, uint8_t *packet, uint32_t len) {
 
   uint64_t flags = spinlock_acquire_irqsave(&net_lock);
   int found = 0;
+  int rx_waiter = 0;
   for (int s = 0; s < NET_MAX_SLABS && !found; s++) {
     uint32_t m = pcb_slabs[s].used_mask;
     if (!pcb_slabs[s].slots || !m) continue;
@@ -1742,12 +1746,14 @@ static void handle_udp6(struct ipv6_hdr *ip6, uint8_t *packet, uint32_t len) {
 
       udp_deliver_to_pcb_locked(pcb, 0, ip6->src_ip, src_port,
                                 packet + sizeof(struct udp_hdr), data_len);
+      rx_waiter = __atomic_exchange_n(&pcb->rx_waiter, 0, __ATOMIC_SEQ_CST);
       found = 1;
       break;
     }
   }
   if (!found) udp_nosock++;
   spinlock_release_irqrestore(&net_lock, flags);
+  if (rx_waiter > 0) process_wakeup(rx_waiter - 1);
   if (found) poll_notify();
 }
 
@@ -2512,6 +2518,8 @@ static void handle_tcp_matched_locked(struct socket_pcb *matched,
           (matched->state == SOCKET_SYN_SENT) ? ECONNREFUSED : ECONNRESET;
       matched->state = SOCKET_CLOSED;
       matched->connect_started = 0;
+      if (*waiter_out == 0)
+        *waiter_out = __atomic_exchange_n(&matched->rx_waiter, 0, __ATOMIC_SEQ_CST);
       if (matched->app_closed) pcb_collect_free_locked(matched, fl);
       *need_wake_out = 1;
     }
@@ -2786,6 +2794,10 @@ static void handle_tcp_matched_locked(struct socket_pcb *matched,
 
   if (send_ack && matched->in_use && matched->mac_cached) {
     send_tcp_segment(matched, 0x10, NULL, 0);
+  }
+
+  if (*need_wake_out && *waiter_out == 0) {
+    *waiter_out = __atomic_exchange_n(&matched->rx_waiter, 0, __ATOMIC_SEQ_CST);
   }
 
   if (matched->in_use && matched->app_closed &&
@@ -4131,12 +4143,33 @@ int net_socket_recv(struct socket_pcb* pcb, void* buf, uint32_t len) {
 
   uint64_t start = timer_get_ms();
   while (pcb->rx_head == pcb->rx_tail && !pcb_rx_eof(pcb)) {
-    if (!pcb->peer && !pcb->accepted && timer_get_ms() - start > 5000) {
-      return -1;
-    }
     if (!pcb->peer) {
       net_rx_pump();
       if (pcb->rx_head != pcb->rx_tail || pcb_rx_eof(pcb)) break;
+    }
+#ifndef NET_HOST_TEST
+    struct process *cur = current_process();
+    if (cur && (cur->abi_flags & PROC_FLAG_LINUX_ABI)) {
+      uint64_t pf = spinlock_acquire_irqsave(&proc_lock);
+      __atomic_store_n(&pcb->rx_waiter, cur->pid + 1, __ATOMIC_SEQ_CST);
+      if (__atomic_load_n(&pcb->rx_head, __ATOMIC_SEQ_CST) ==
+              __atomic_load_n(&pcb->rx_tail, __ATOMIC_SEQ_CST) &&
+          !pcb_rx_eof(pcb)) {
+        if (process_park_ok_locked(cur)) {
+          proc_set_deadline_us(cur, timer_get_us() + 10000);
+          cur->state = PROC_STATE_BLOCKED;
+          spinlock_release_irqrestore(&proc_lock, pf);
+          return -2;
+        }
+        spinlock_release_irqrestore(&proc_lock, pf);
+        return -EINTR;
+      }
+      spinlock_release_irqrestore(&proc_lock, pf);
+      continue;
+    }
+#endif
+    if (!pcb->peer && !pcb->accepted && timer_get_ms() - start > 5000) {
+      return -1;
     }
     safe_wfi();
   }
@@ -4211,6 +4244,27 @@ int net_socket_recv_peek(struct socket_pcb* pcb, void* buf, uint32_t len, int no
     if (tcp_unconn) return -ENOTCONN;
     if (tcp_eof) return 0;
     if (is_nb) return -EAGAIN;
+#ifndef NET_HOST_TEST
+    struct process *cur = current_process();
+    if (cur && (cur->abi_flags & PROC_FLAG_LINUX_ABI)) {
+      uint64_t pf = spinlock_acquire_irqsave(&proc_lock);
+      __atomic_store_n(&pcb->rx_waiter, cur->pid + 1, __ATOMIC_SEQ_CST);
+      if (__atomic_load_n(&pcb->rx_head, __ATOMIC_SEQ_CST) ==
+              __atomic_load_n(&pcb->rx_tail, __ATOMIC_SEQ_CST) &&
+          !pcb_rx_eof(pcb)) {
+        if (process_park_ok_locked(cur)) {
+          proc_set_deadline_us(cur, timer_get_us() + 10000);
+          cur->state = PROC_STATE_BLOCKED;
+          spinlock_release_irqrestore(&proc_lock, pf);
+          return -2;
+        }
+        spinlock_release_irqrestore(&proc_lock, pf);
+        return -EINTR;
+      }
+      spinlock_release_irqrestore(&proc_lock, pf);
+      continue;
+    }
+#endif
     if (!pcb->peer && !pcb->accepted && timer_get_ms() - start > 5000) {
       return -EAGAIN;
     }
@@ -4364,9 +4418,13 @@ void net_socket_close(struct socket_pcb* pcb) {
     p->state = SOCKET_CLOSED;
     p->poll_rx_gen++;
     p->poll_tx_gen++;
+    int prw = __atomic_exchange_n(&p->rx_waiter, 0, __ATOMIC_SEQ_CST);
+    int mrw = __atomic_exchange_n(&pcb->rx_waiter, 0, __ATOMIC_SEQ_CST);
     pcb_collect_free_locked(pcb, &flist);
     spinlock_release_irqrestore(&net_lock, fl);
     net_freelist_flush(&flist);
+    if (prw > 0) process_wakeup(prw - 1);
+    if (mrw > 0) process_wakeup(mrw - 1);
     poll_notify();
     return;
   }
@@ -4408,17 +4466,21 @@ void net_socket_close(struct socket_pcb* pcb) {
       }
       tcp_tx_pump_locked(pcb, 16);
       tcp_maybe_send_fin_locked(pcb, 0);
+      int mrw = __atomic_exchange_n(&pcb->rx_waiter, 0, __ATOMIC_SEQ_CST);
       spinlock_release_irqrestore(&net_lock, fl);
       net_freelist_flush(&flist);
+      if (mrw > 0) process_wakeup(mrw - 1);
       poll_notify();
       return;
     }
     tcp_maybe_send_fin_locked(pcb, 0);
   }
 
+  int mrw = __atomic_exchange_n(&pcb->rx_waiter, 0, __ATOMIC_SEQ_CST);
   pcb_collect_free_locked(pcb, &flist);
   spinlock_release_irqrestore(&net_lock, fl);
   net_freelist_flush(&flist);
+  if (mrw > 0) process_wakeup(mrw - 1);
   poll_notify();
 }
 
@@ -4967,8 +5029,12 @@ int net_socket_shutdown(struct socket_pcb *pcb, int how) {
       }
     }
   }
+  int rw1 = __atomic_exchange_n(&pcb->rx_waiter, 0, __ATOMIC_SEQ_CST);
+  int rw2 = pcb->peer ? __atomic_exchange_n(&pcb->peer->rx_waiter, 0, __ATOMIC_SEQ_CST) : 0;
   spinlock_release_irqrestore(&net_lock, fl);
 
+  if (rw1 > 0) process_wakeup(rw1 - 1);
+  if (rw2 > 0) process_wakeup(rw2 - 1);
   poll_notify();
   return 0;
 }
@@ -5101,7 +5167,9 @@ int net_socket_lo_send(struct socket_pcb *pcb, const void *buf, uint32_t len) {
       net_memcpy((void *)&p->rx_buf[0], s + done + first, n - first);
     }
     p->rx_tail += n;
+    int prw = __atomic_exchange_n(&p->rx_waiter, 0, __ATOMIC_SEQ_CST);
     spinlock_release_irqrestore(&net_lock, fl);
+    if (prw > 0) process_wakeup(prw - 1);
     poll_notify();
     done += n;
   }

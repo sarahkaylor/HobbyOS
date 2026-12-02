@@ -1355,6 +1355,22 @@ void linux_ns_on_exit(struct process *grp) {
       ns_chroot_put_locked(t->chroot_id);
       t->chroot_id = 0;
     }
+    /* Also release namespace pool refs held by any secondary threads of this
+       exiting thread group so cloned threads never leak pool refcounts. */
+    for (int i = 1; i < MAX_PROCESSES; i++) {
+      if (i == slot) continue;
+      struct process *m = process_get_pcb(i);
+      if (!m || m->state == PROC_STATE_FREE || m->tgid != slot) continue;
+      struct lns_task *mt = &g_ns_tasks[i];
+      if (!mt->initialized || mt->slot_seq != process_slot_seq(i)) continue;
+      if (mt->user_ns_id > 0) { ns_user_put_locked(mt->user_ns_id); mt->user_ns_id = 0; }
+      if (mt->pid_ns_for_children > 0 && mt->pid_ns_for_children != mt->pid_ns_id)
+        ns_pid_put_locked(mt->pid_ns_for_children);
+      if (mt->pid_ns_id > 0) { ns_pid_put_locked(mt->pid_ns_id); mt->pid_ns_id = 0; }
+      mt->pid_ns_for_children = 0;
+      if (mt->net_ns_id > 0) { ns_net_put_locked(mt->net_ns_id); mt->net_ns_id = 0; }
+      if (mt->chroot_id > 0) { ns_chroot_put_locked(mt->chroot_id); mt->chroot_id = 0; }
+    }
   }
   spinlock_release(&g_ns_lock);
 

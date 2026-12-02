@@ -729,7 +729,9 @@ static int ext2_vfs_open(struct vfs_mount *mnt, const char *rel, int flags,
   }
   ctx_unlock_flush(ctx, mutated);
   if (rc) return rc;
-  if (trunc_done && pcache_is_ready()) {
+  if (created && pcache_is_ready()) {
+    pcache_drop_key(pcache_mount_id(mnt), (uint64_t)ino, 1);
+  } else if (trunc_done && pcache_is_ready()) {
     struct vm_object *po = pcache_lookup(pcache_mount_id(mnt), (uint64_t)ino);
     if (po) {
       (void)pcache_truncate(po, 0);
@@ -764,7 +766,9 @@ static int ext2_vfs_close(struct vfs_mount *mnt, struct file *f) {
                          (ext2_stat(&ctx->fs, f->ext2.ino, &es) != 0 ||
                           es.nlink == 0));
     ctx_unlock(ctx);
-    if (!unlinked_last)
+    if (unlinked_last)
+      pcache_drop_key(pcache_mount_id(mnt), (uint64_t)f->ext2.ino, 1);
+    else
       need_sync = 1;
   }
   if (need_sync) {
@@ -1541,6 +1545,7 @@ static int ext2_vfs_write_page(struct vfs_mount *mnt, struct vfs_vnode *vn,
   ctx_lock(ctx);
   int64_t n = ext2_write(&ctx->fs, (uint32_t)vn->ino, off, page_buf, wlen);
   ctx_unlock_flush(ctx, n > 0);
+  if (n == -ENOENT) return 0; /* inode already deleted; discard stale writeback */
   return (int)n;
 }
 

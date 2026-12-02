@@ -213,7 +213,12 @@
  * view per LoadableXmlAsset while it parses the Core defs; the tree has 1,209
  * XML files, and at 64 the pool was exhausted after 8 files so every later
  * mmap returned ENOMEM ("Could not map file"). */
-#define VM_OBJ_MAX 2048
+/* Multi-tab Chrome (10+ tabs + GPU/Network/Storage/Audio + desktop services)
+ * opens ~1,500+ ext2 page-cache files PLUS hundreds of /dev/shm / memfd
+ * compositor tiles concurrently.  Keeping VM_OBJ_MAX at 8192 while capping
+ * PCACHE_MAX_ENTRIES at 4096 guarantees >=4096 slots for VM_OBJ_MEMFD/tmpfs
+ * even when the ext2 page cache is completely full. */
+#define VM_OBJ_MAX 8192
 /* cp/sys (C1-mmu owns this header; minimal diff, docs/cp-sys.md): 1 GiB,
  * was 64 MiB.  Wine's largest memfd is exactly 64.0 MiB and a GPU buffer
  * mapping reaches 192 MiB (docs/cyberpunk.md §0.2 item 12), so the old cap

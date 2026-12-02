@@ -246,6 +246,7 @@ struct socket_pcb {
   struct socket_pcb *lo_q[16];
   int lo_head, lo_tail;
   int lo_waiter;
+  int rx_waiter; /* blocking recv/recv_peek waiter (pid + 1, 0 = none) */
 
   /* Remote TCP server & sliding-window TX state */
   uint32_t bind_ip;

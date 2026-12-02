@@ -66,25 +66,47 @@ void unix_init(void) {
                 LOCK_CLASS_PROCESS);
 }
 
-/* --- ring memory (frame pool) ------------------------------------------- */
+/* --- ring memory (lazy 4 KiB pages from frame pool) --------------------- */
 
-#define UNIX_RING_FRAMES ((2 * K_UNIX_RING) / FRAME_SIZE)
+#define UNIX_RING_PAGES (K_UNIX_RING / FRAME_SIZE)
+_Static_assert(2 * UNIX_RING_PAGES * sizeof(uint8_t *) <= FRAME_SIZE,
+               "AF_UNIX ring page directory must fit in one 4 KiB frame");
 
-static uint8_t *unix_ring_alloc(void) {
-  uint64_t r = frame_alloc_contig(UNIX_RING_FRAMES);
-  return r ? (uint8_t *)phys_to_virt(r) : 0;
+static uint8_t **unix_ring_alloc(void) {
+  uint64_t r = frame_alloc();
+  if (!r) return 0;
+  uint8_t **dir = (uint8_t **)phys_to_virt(r);
+  for (int i = 0; i < 2 * UNIX_RING_PAGES; i++) dir[i] = 0;
+  return dir;
 }
 
-static void unix_ring_free(uint8_t *base) {
-  if (!base) return;
-  for (int i = 0; i < UNIX_RING_FRAMES; i++)
-    frame_free(virt_to_phys(base) + (uint64_t)i * FRAME_SIZE);
+static void unix_ring_free(uint8_t **dir) {
+  if (!dir) return;
+  for (int i = 0; i < 2 * UNIX_RING_PAGES; i++) {
+    if (dir[i]) frame_free(virt_to_phys(dir[i]));
+  }
+  frame_free(virt_to_phys(dir));
 }
 
-static void usock_attach_rings(struct usock *u, uint8_t *base) {
-  u->ring_base = base;
-  u->chan[0].ring = base;
-  u->chan[1].ring = base ? base + K_UNIX_RING : 0;
+static void usock_attach_rings(struct usock *u, uint8_t **dir) {
+  u->ring_dir = dir;
+  u->chan[0].ring_pg = dir;
+  u->chan[1].ring_pg = dir ? dir + UNIX_RING_PAGES : 0;
+}
+
+static int chan_missing_page(const struct usock_chan *c, uint32_t pos,
+                             uint32_t len) {
+  if (!c->ring_pg) return -1;
+  uint32_t rem = len;
+  while (rem > 0) {
+    uint32_t pg = pos / FRAME_SIZE;
+    if (!c->ring_pg[pg]) return (int)pg;
+    uint32_t step = FRAME_SIZE - (pos % FRAME_SIZE);
+    if (step > rem) step = rem;
+    pos = (pos + step) % K_UNIX_RING;
+    rem -= step;
+  }
+  return -1;
 }
 
 /* Wakes every pid in the mask.  MUST be called with no spinlock held:
@@ -106,9 +128,9 @@ static void drain_wakeup_mask(const struct pid_mask *mask) {
 }
 
 static struct usock *usock_alloc_common(int type, int connected) {
-  /* A connected pair needs its rings now; an unconnected endpoint gets
-   * them at connect() time (listeners never do). */
-  uint8_t *rings = 0;
+  /* A connected pair gets a 4 KiB page directory now; data pages are
+   * allocated lazily on first write (listeners never allocate rings). */
+  uint8_t **rings = 0;
   if (connected) {
     rings = unix_ring_alloc();
     if (!rings) return 0;
@@ -209,7 +231,7 @@ void usock_close(struct usock *u, int end) {
   pid_mask_zero(&wake);
   struct usock *pending[K_UNIX_BACKLOG];
   int npending = 0;
-  uint8_t *free_rings = 0;
+  uint8_t **free_rings = 0;
 
   /* IceWM M1: a bound / listening end 0 owns namespace state that is
    * guarded by unix_name_lock (taken first: name -> usock order).  The
@@ -258,7 +280,7 @@ void usock_close(struct usock *u, int end) {
       drop_chan_queue(&u->chan[end], close_fds, &nclose);
       pid_mask_zero(&u->chan[end].wwait);
       pid_mask_zero(&u->chan[peer].rwait);
-      free_rings = u->ring_base;
+      free_rings = u->ring_dir;
       usock_attach_rings(u, 0);
       u->in_use = 0;
       u->connected = 0;
@@ -597,14 +619,35 @@ static int usock_stream_send(struct usock *u, int end, const struct k_iovec *io,
     int i = 0;
     /* cp/sys: an fd-carrying or explicit-cred send needs a free record slot. */
     int room = !(need_rec && c->mcount >= K_UNIX_MSGS);
+    if (room && total > 0 && c->used < K_UNIX_RING) {
+      uint32_t want = (uint32_t)total;
+      uint32_t free_bytes = K_UNIX_RING - c->used;
+      if (want > free_bytes) want = free_bytes;
+      int mpg = chan_missing_page(c, c->head, want);
+      if (mpg >= 0) {
+        spinlock_release(&u->lock);
+        uint64_t pa = frame_alloc();
+        if (!pa) return -ENOMEM;
+        spinlock_acquire(&u->lock);
+        if (u->in_use && c->ring_pg && !c->ring_pg[mpg]) {
+          c->ring_pg[mpg] = (uint8_t *)phys_to_virt(pa);
+          pa = 0;
+        }
+        spinlock_release(&u->lock);
+        if (pa) frame_free(pa);
+        continue;
+      }
+    }
     while (room && i < total && c->used < K_UNIX_RING) {
       uint32_t free_bytes = K_UNIX_RING - c->used;
       int take = total - i;
       if ((uint32_t)take > free_bytes) take = (int)free_bytes;
       uint32_t head = c->head;
-      uint32_t contig = K_UNIX_RING - head;
+      uint32_t pg = head / FRAME_SIZE;
+      uint32_t pgoff = head % FRAME_SIZE;
+      uint32_t contig = FRAME_SIZE - pgoff;
       if ((uint32_t)take > contig) take = (int)contig;
-      iov_load(io, niov, i, &c->ring[head], take);
+      iov_load(io, niov, i, c->ring_pg[pg] + pgoff, take);
       c->head = (head + (uint32_t)take) % K_UNIX_RING;
       c->used += (uint32_t)take;
       i += take;
@@ -699,9 +742,11 @@ static int usock_stream_recv(struct usock *u, int end, const struct k_iovec *io,
     while (i < limit && rem > 0) {
       int take = limit - i;
       if ((uint32_t)take > rem) take = (int)rem;
-      uint32_t contig = K_UNIX_RING - cur_tail;
+      uint32_t pg = cur_tail / FRAME_SIZE;
+      uint32_t pgoff = cur_tail % FRAME_SIZE;
+      uint32_t contig = FRAME_SIZE - pgoff;
       if ((uint32_t)take > contig) take = (int)contig;
-      iov_store(io, niov, i, &c->ring[cur_tail], take);
+      iov_store(io, niov, i, c->ring_pg[pg] + pgoff, take);
       cur_tail = (cur_tail + (uint32_t)take) % K_UNIX_RING;
       rem -= (uint32_t)take;
       i += take;
@@ -806,14 +851,32 @@ static int usock_msg_send(struct usock *u, int end, const struct k_iovec *io,
       if (r == 1) continue;
       return r;
     }
+    if (total > 0) {
+      int mpg = chan_missing_page(c, c->head, (uint32_t)total);
+      if (mpg >= 0) {
+        spinlock_release(&u->lock);
+        uint64_t pa = frame_alloc();
+        if (!pa) return -ENOMEM;
+        spinlock_acquire(&u->lock);
+        if (u->in_use && c->ring_pg && !c->ring_pg[mpg]) {
+          c->ring_pg[mpg] = (uint8_t *)phys_to_virt(pa);
+          pa = 0;
+        }
+        spinlock_release(&u->lock);
+        if (pa) frame_free(pa);
+        continue;
+      }
+    }
     uint32_t mi = c->mhead;
     int i = 0;
     while (i < total) {
       int take = total - i;
       uint32_t head = c->head;
-      uint32_t contig = K_UNIX_RING - head;
+      uint32_t pg = head / FRAME_SIZE;
+      uint32_t pgoff = head % FRAME_SIZE;
+      uint32_t contig = FRAME_SIZE - pgoff;
       if ((uint32_t)take > contig) take = (int)contig;
-      iov_load(io, niov, i, &c->ring[head], take);
+      iov_load(io, niov, i, c->ring_pg[pg] + pgoff, take);
       c->head = (head + (uint32_t)take) % K_UNIX_RING;
       i += take;
     }
@@ -876,9 +939,11 @@ static int usock_msg_recv(struct usock *u, int end, const struct k_iovec *io,
       uint32_t cur_tail = c->tail;
       while (done < copy) {
         int take = copy - done;
-        uint32_t contig = K_UNIX_RING - cur_tail;
+        uint32_t pg = cur_tail / FRAME_SIZE;
+        uint32_t pgoff = cur_tail % FRAME_SIZE;
+        uint32_t contig = FRAME_SIZE - pgoff;
         if ((uint32_t)take > contig) take = (int)contig;
-        iov_store(io, niov, done, &c->ring[cur_tail], take);
+        iov_store(io, niov, done, c->ring_pg[pg] + pgoff, take);
         cur_tail = (cur_tail + (uint32_t)take) % K_UNIX_RING;
         done += take;
       }
@@ -1368,12 +1433,12 @@ int usock_connect(struct usock *u, int end, const struct usock_name *n,
   if (u->listening) return -EINVAL;
   if (end != 0 || u->connected) return -EISCONN;
 
-  /* Ring memory first, outside every lock (frame allocator). */
-  if (!u->ring_base) {
-    uint8_t *rings = unix_ring_alloc();
+  /* Ring directory first, outside every lock (single 4 KiB frame). */
+  if (!u->ring_dir) {
+    uint8_t **rings = unix_ring_alloc();
     if (!rings) return -ENOBUFS;
     spinlock_acquire(&u->lock);
-    int raced = u->ring_base != 0;
+    int raced = u->ring_dir != 0;
     if (!raced) usock_attach_rings(u, rings);
     spinlock_release(&u->lock);
     if (raced) unix_ring_free(rings);

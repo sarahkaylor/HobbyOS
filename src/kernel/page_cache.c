@@ -30,8 +30,9 @@ extern const struct vfs_fs_ops *fat16_get_vfs_ops(void);
 extern void uart_puts(const char *s);
 extern struct process *current_process(void);
 
-/* Same capacity as VM_OBJ_MAX (2048). */
-#define PCACHE_MAX_ENTRIES VM_OBJ_MAX
+/* Cap page cache below VM_OBJ_MAX (8192) so cached ext2 files can never
+ * starve VM_OBJ_MEMFD / tmpfs /dev/shm shared memory allocations. */
+#define PCACHE_MAX_ENTRIES 4096
 #define PCACHE_BUCKETS     1024u
 #define PCACHE_NIL         0xFFFFFFFFu
 

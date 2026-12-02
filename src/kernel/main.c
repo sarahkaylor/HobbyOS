@@ -67,6 +67,9 @@ void panic_print_hex(uint64_t val);
  */
 void irq_handler_c(struct trap_frame *tf) {
   uint32_t intid = gic_acknowledge_interrupt();
+  if (intid >= 1020) return;
+
+  process_wake_all_drain();
 
   // VirtIO Block IRQ for located slot on virt machine
   if (intid == (uint32_t)virtio_blk_irq) {

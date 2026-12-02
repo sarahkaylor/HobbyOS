@@ -973,6 +973,7 @@ static int l_msg_common(struct process *p, struct trap_frame *tf, int recv) {
         l_nonblock_pop(p, fd, saved);
         if (rr == -1) rr = -EAGAIN;
       }
+      if (rr == -2) return l_park(p, tf);
       if (rr > 0) {
         uint32_t off = 0, rem = (uint32_t)rr;
         for (uint64_t i = 0; i < imh.iovlen && rem > 0; i++) {
