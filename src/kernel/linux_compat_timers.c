@@ -588,13 +588,10 @@ static int l_tmr_delete(struct process *p, struct trap_frame *tf) {
  * The entry array (16 B x 4096 = 64 KiB) is no longer inline: it comes from
  * the frame pool the first time a slot is used and stays with the slot (the
  * static part is ~100 B per instance). */
-#ifdef __x86_64__
+/* Both x86_64 and ARM64 scale epoll to 64 instances x MAX_OPEN_FDS (4096);
+ * entry arrays are frame-pool allocated on first use (~6.4 KiB static BSS). */
 #define LE_MAX 64
 #define LE_FDS MAX_OPEN_FDS
-#else
-#define LE_MAX 8 /* the compat class is x86_64-only; keep ARM's .bss small */
-#define LE_FDS 32
-#endif
 #define LE_ENT_PAGES ((int)((LE_FDS * 16 + 4095) / 4096))
 struct le_ent {
   int fd;

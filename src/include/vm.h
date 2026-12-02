@@ -164,6 +164,10 @@
 #define VM_LAYOUT_NATIVE 0
 #define VM_LAYOUT_COMPAT 1
 #define CP_VA_LO 0x10000ULL
+/* ARM64 compat VA floor: clears the static kernel identity map [0, 18 GiB)
+ * (L0[0] L1[0..17]), leaving [18 GiB, 128 TiB) = 127.98 TiB of 48-bit sparse
+ * user VA for PIE executables, high mmap, and vDSO. */
+#define ARM_COMPAT_VA_LO 0x480000000ULL
 #define CP_VA_HI 0x7ffffffff000ULL
 #define CP_MMAP_TOP 0x7ffff7fff000ULL
 /* Two-page x86_64 Linux vDSO placement inside [0x7fffffff0000, CP_VA_HI):

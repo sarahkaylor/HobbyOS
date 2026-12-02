@@ -1368,14 +1368,13 @@ static int load_v2_internal(const char* filename, int stdin_fd, int stdout_fd,
       lflags = ELF_LOAD_NATIVE;
     else
       lflags = ELF_LOAD_COMPAT_INTERP;
-#if defined(__x86_64__)
     /* P1 (S7, docs/cp-address-space.md open question 3: every Linux-ABI
        process, not only Wine): the compat track gets the compat address
-       space before its image is mapped, so a low-linked ET_EXEC and any low
-       MAP_FIXED are legal.  CP_COMPAT_AS=0 keeps the native layout. */
+       space before its image is mapped, so large sparse 48-bit mappings
+       (and low MAP_FIXED on x86_64) are legal.  CP_COMPAT_AS=0 keeps the
+       native layout. */
     if (CP_COMPAT_AS && native != 1 && vm_as_set_layout(as, VM_LAYOUT_COMPAT) != 0)
       uart_puts("v2 loader: compat layout refused; staying native\n");
-#endif
     struct elf_load_info elf_info;
     int erc = (vfs_rc == 1)
                   ? elf_loader_load_image(as, vfs_img, fsize, lflags, &elf_info)

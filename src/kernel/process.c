@@ -684,7 +684,6 @@ static void kmemset(void *dst, uint8_t val, uint64_t n) {
  * block is a loud halt: a NULL table would fault on the first open.  ARM
  * keeps a static array of its 256-fd tables (192 KiB, the old inline size). */
 #define FDT_SLOT_BYTES ((uint64_t)MAX_OPEN_FDS * sizeof(int))
-#ifdef __x86_64__
 _Static_assert(FDT_SLOT_BYTES * MAX_PROCESSES <= FRAME_BLOCK_SIZE,
                "the fd tables must fit one frame block");
 static int fdt_block = -1; /* the block of the first process_init() */
@@ -704,13 +703,6 @@ static void process_fdt_alloc(void) {
   for (int i = 0; i < MAX_PROCESSES; i++)
     proc_table[i].open_fds = (int *)(void *)(base + (uint64_t)i * FDT_SLOT_BYTES);
 }
-#else
-static int fdt_static[MAX_PROCESSES][MAX_OPEN_FDS];
-static void process_fdt_alloc(void) {
-  for (int i = 0; i < MAX_PROCESSES; i++)
-    proc_table[i].open_fds = fdt_static[i];
-}
-#endif
 
 static volatile int g_live_proc_count = 0;
 
