@@ -143,6 +143,74 @@ void hbrdp_dirty_normalize(struct hbrdp_dirty_set *ds,
   }
 }
 
+static uint64_t rect_union_waste(const struct hbrdp_dirty_rect *a,
+                                 const struct hbrdp_dirty_rect *b) {
+  struct hbrdp_dirty_rect u = rect_union(a, b);
+  uint64_t ua = (uint64_t)u.w * (uint64_t)u.h;
+  uint64_t aa = (uint64_t)a->w * (uint64_t)a->h;
+  uint64_t ba = (uint64_t)b->w * (uint64_t)b->h;
+  return ua > (aa + ba) ? (ua - (aa + ba)) : 0ull;
+}
+
+/* Insert a rect into ds without exploding to is_full on >16 disjoint runs:
+ * try vertical continuation, overlap/nearby merge, else greedy min-waste pair merge. */
+static void dirty_add_rect_bounded(struct hbrdp_dirty_set *ds,
+                                   uint32_t x0, uint32_t y0,
+                                   uint32_t rw, uint32_t rh) {
+  if (!ds || ds->is_full || rw == 0 || rh == 0) return;
+  uint32_t y1 = y0 + rh;
+  /* 1. Exact vertical continuation (same [x0, x0+rw], touching y0). */
+  for (uint32_t i = 0; i < ds->count; i++) {
+    if (ds->rects[i].x == x0 && ds->rects[i].w == rw &&
+        (uint32_t)ds->rects[i].y + ds->rects[i].h == y0) {
+      ds->rects[i].h = (uint16_t)(y1 - ds->rects[i].y);
+      return;
+    }
+  }
+  struct hbrdp_dirty_rect nr = {
+    (uint16_t)x0, (uint16_t)y0, (uint16_t)rw, (uint16_t)rh
+  };
+  /* 2. Overlap or touch existing rect. */
+  for (uint32_t i = 0; i < ds->count; i++) {
+    if (rects_overlap_or_touch(&ds->rects[i], &nr, 0)) {
+      ds->rects[i] = rect_union(&ds->rects[i], &nr);
+      return;
+    }
+  }
+  if (ds->count < HBRDP_DIRTY_MAX_RECTS) {
+    ds->rects[ds->count++] = nr;
+    return;
+  }
+  /* 3. All 16 slots full: merge the pair (existing+nr or existing+existing)
+   * with the smallest added bounding-box waste so sparse updates stay partial. */
+  uint64_t best_waste = UINT64_MAX;
+  int best_i = 0, best_j = -1; /* best_j == -1 means merge nr into rects[best_i] */
+  for (uint32_t i = 0; i < ds->count; i++) {
+    uint64_t w = rect_union_waste(&ds->rects[i], &nr);
+    if (w < best_waste) {
+      best_waste = w;
+      best_i = (int)i;
+      best_j = -1;
+    }
+  }
+  for (uint32_t i = 0; i < ds->count; i++) {
+    for (uint32_t j = i + 1; j < ds->count; j++) {
+      uint64_t w = rect_union_waste(&ds->rects[i], &ds->rects[j]);
+      if (w < best_waste) {
+        best_waste = w;
+        best_i = (int)i;
+        best_j = (int)j;
+      }
+    }
+  }
+  if (best_j < 0) {
+    ds->rects[best_i] = rect_union(&ds->rects[best_i], &nr);
+  } else {
+    ds->rects[best_i] = rect_union(&ds->rects[best_i], &ds->rects[best_j]);
+    ds->rects[best_j] = nr;
+  }
+}
+
 void hbrdp_dirty_from_tile_mask(struct hbrdp_dirty_set *ds,
                                 const uint64_t tile_mask[HBRDP_DIRTY_TILE_WORDS],
                                 uint32_t tile_cols, uint32_t tile_rows,
@@ -177,21 +245,53 @@ void hbrdp_dirty_from_tile_mask(struct hbrdp_dirty_set *ds,
       if (y1 > frame_h) y1 = frame_h;
       if (x1 <= x0 || y1 <= y0) continue;
 
-      /* Try vertical merge with an existing rect sharing exact [x0, x1] and touching y0. */
-      int merged = 0;
-      for (uint32_t i = 0; i < ds->count; i++) {
-        if (ds->rects[i].x == x0 && ds->rects[i].w == (x1 - x0) &&
-            (uint32_t)ds->rects[i].y + ds->rects[i].h == y0) {
-          ds->rects[i].h = (uint16_t)(y1 - ds->rects[i].y);
-          merged = 1;
-          break;
-        }
-      }
-      if (!merged)
-        hbrdp_dirty_add_rect(ds, x0, y0, x1 - x0, y1 - y0);
+      dirty_add_rect_bounded(ds, x0, y0, x1 - x0, y1 - y0);
     }
   }
   hbrdp_dirty_normalize(ds, frame_w, frame_h, 16u, 75u);
+}
+
+void hbrdp_dirty_from_mb_mask(struct hbrdp_dirty_set *ds,
+                              const uint8_t *mb_changed,
+                              uint32_t mb_cols, uint32_t mb_rows,
+                              uint32_t frame_w, uint32_t frame_h,
+                              uint32_t full_thresh_pct) {
+  if (!ds || !mb_changed || mb_cols == 0 || mb_rows == 0 ||
+      frame_w == 0 || frame_h == 0)
+    return;
+  memset(ds, 0, sizeof(*ds));
+
+  for (uint32_t my = 0; my < mb_rows; my++) {
+    const uint8_t *row = mb_changed + (size_t)my * mb_cols;
+    uint32_t mx = 0;
+    while (mx < mb_cols) {
+      if (!row[mx]) {
+        mx++;
+        continue;
+      }
+      uint32_t mx0 = mx;
+      while (mx < mb_cols) {
+        if (row[mx]) {
+          mx++;
+        } else if (mx + 1u < mb_cols && row[mx + 1u]) {
+          /* Bridge a 1-MB (16px) horizontal gap to avoid fragmenting text lines. */
+          mx += 2u;
+        } else {
+          break;
+        }
+      }
+      uint32_t x0 = mx0 << 4;
+      uint32_t y0 = my << 4;
+      uint32_t x1 = mx << 4;
+      uint32_t y1 = (my + 1u) << 4;
+      if (x1 > frame_w) x1 = frame_w;
+      if (y1 > frame_h) y1 = frame_h;
+      if (x1 <= x0 || y1 <= y0) continue;
+
+      dirty_add_rect_bounded(ds, x0, y0, x1 - x0, y1 - y0);
+    }
+  }
+  hbrdp_dirty_normalize(ds, frame_w, frame_h, 16u, full_thresh_pct);
 }
 
 void hbrdp_dirty_filter_by_mb(struct hbrdp_dirty_set *ds,

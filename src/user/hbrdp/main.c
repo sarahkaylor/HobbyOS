@@ -494,8 +494,19 @@ int main(int argc, char **argv) {
     if (want_mjpeg)
       hbrdp_srv_mjpeg_dirty_mode(srv, &mjpeg_all_partial, &mjpeg_need_full);
 
+    int need_immediate = (have_cached_frame &&
+                          (force_idr || (want_mjpeg && mjpeg_need_full)));
+    if (!need_immediate) {
+      /* TX backpressure pacing: overlap encoding N+1 with TCP sending N,
+       * avoiding partial-MJPEG overwrites (full-frame spiral) & H.264 drops. */
+      int wready = hbrdp_srv_wait_video_ready(srv, 50);
+      if (wready == 0) break;
+      if (wready < 0) goto update_stats;
+    }
+
     struct hbrdp_cap_frame fr;
-    int wrc = hbrdp_cap_wait_frame_ex(cap, last_seq, 100, 0, &fr);
+    int wrc = hbrdp_cap_wait_frame_ex(cap, last_seq,
+                                      need_immediate ? 0u : 33u, 0, &fr);
     int got_new = (wrc == 1);
 
     /* If an MJPEG client connected or switched codecs while desktop is idle and

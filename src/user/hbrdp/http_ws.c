@@ -85,6 +85,8 @@ struct hbrdp_srv {
 
   pthread_mutex_t             clients_mu;
   pthread_cond_t              clients_cv;
+  pthread_cond_t              tx_cv;
+  atomic_int                  video_waiters;
   struct ws_client            clients[MAX_WS_CLIENTS];
   int                         num_clients;
   int                         force_idr;
@@ -97,6 +99,7 @@ struct hbrdp_srv {
   uint8_t                     audio_codec_stat;
   atomic_uint_fast64_t        tx_frames;
   atomic_uint_fast64_t        tx_bytes;
+  atomic_uint_fast32_t        dropped_frames;
   pthread_mutex_t             resize_mu;
   atomic_uint_fast32_t        clip_seq;
   atomic_uint_fast64_t        tx_audio_packets;
@@ -123,6 +126,21 @@ static void set_nonblock(int fd, int on) {
   if (on) fl |= O_NONBLOCK;
   else fl &= ~O_NONBLOCK;
   (void)fcntl(fd, F_SETFL, fl);
+}
+
+/* HobbyOS defaults TCP TX buffers to 64 KiB, which stalls 250-600 KiB MJPEG /
+ * H.264 IDR frames across multiple EAGAIN/poll roundtrips.  Setting SO_SNDBUF
+ * on the listening socket lets HobbyOS tcp_accept() inherit the larger buffer
+ * size right from SYN/ACK, and applying it on accepted sockets covers Linux. */
+static void tune_tcp_socket(int fd, int is_client) {
+  int sndbuf = 1024 * 1024;
+  int rcvbuf = 256 * 1024;
+  (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+  (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+  if (is_client) {
+    int one = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+  }
 }
 
 static struct hbrdp_enc_pkt *pkt_create(uint8_t type, uint8_t codec, uint8_t flags,
@@ -590,6 +608,7 @@ static struct ws_client *register_ws_client(struct hbrdp_srv *srv) {
   srv->num_clients++;
   srv->force_idr = 1;
   pthread_cond_broadcast(&srv->clients_cv);
+  pthread_cond_broadcast(&srv->tx_cv);
   pthread_mutex_unlock(&srv->clients_mu);
   return slot;
 }
@@ -602,6 +621,7 @@ static void unregister_ws_client(struct hbrdp_srv *srv, struct ws_client *c) {
   if (srv->num_clients > 0)
     srv->num_clients--;
   pthread_cond_broadcast(&srv->clients_cv);
+  pthread_cond_broadcast(&srv->tx_cv);
   pthread_mutex_unlock(&srv->clients_mu);
 
   pthread_mutex_lock(&c->mu);
@@ -755,6 +775,7 @@ static void handle_c2s_message(struct hbrdp_srv *srv, struct ws_client *wc,
     srv->neg_bitrate_mbps = mbps;
     srv->force_idr = 1;
     pthread_cond_broadcast(&srv->clients_cv);
+    pthread_cond_broadcast(&srv->tx_cv);
     pthread_mutex_unlock(&srv->clients_mu);
 
     uint16_t cur_w = 0, cur_h = 0, max_w = 0, max_h = 0;
@@ -833,6 +854,7 @@ static void handle_c2s_message(struct hbrdp_srv *srv, struct ws_client *wc,
     pthread_mutex_lock(&srv->clients_mu);
     wc->need_full_mjpeg = 1;
     srv->force_idr = 1;
+    pthread_cond_broadcast(&srv->tx_cv);
     pthread_mutex_unlock(&srv->clients_mu);
     break;
   case HBRDP_C2S_PING: {
@@ -959,8 +981,10 @@ static void handle_c2s_message(struct hbrdp_srv *srv, struct ws_client *wc,
   }
 }
 
-static struct hbrdp_enc_pkt *dequeue_next_pkt(struct ws_client *wc) {
+static struct hbrdp_enc_pkt *dequeue_next_pkt(struct hbrdp_srv *srv,
+                                              struct ws_client *wc) {
   struct hbrdp_enc_pkt *p = NULL;
+  int took_video = 0;
   pthread_mutex_lock(&wc->mu);
   if (wc->ctrl_head != wc->ctrl_tail) {
     p = wc->ctrl_q[wc->ctrl_head];
@@ -973,8 +997,20 @@ static struct hbrdp_enc_pkt *dequeue_next_pkt(struct ws_client *wc) {
   } else if (wc->pending_video) {
     p = wc->pending_video;
     wc->pending_video = NULL;
+    took_video = 1;
   }
   pthread_mutex_unlock(&wc->mu);
+
+  if (took_video) {
+    /* Dekker pair with hbrdp_srv_wait_video_ready(): lock order strictly
+     * clients_mu -> c->mu (c->mu is already released above). */
+    atomic_thread_fence(memory_order_seq_cst);
+    if (atomic_load_explicit(&srv->video_waiters, memory_order_seq_cst) > 0) {
+      pthread_mutex_lock(&srv->clients_mu);
+      pthread_cond_broadcast(&srv->tx_cv);
+      pthread_mutex_unlock(&srv->clients_mu);
+    }
+  }
   return p;
 }
 
@@ -1020,35 +1056,12 @@ static void ws_client_loop(struct conn_ctx *c) {
   uint64_t last_stats_us = now_us();
 
   while (!atomic_load(&srv->stopping)) {
-    if (!cur_pkt) {
-      cur_pkt = dequeue_next_pkt(wc);
-      cur_off = 0;
-    }
-
-    /* Try non-blocking write while we have a packet queued. */
-    int want_write = 0;
-    while (cur_pkt) {
-      ssize_t w = conn_nb_write(c, cur_pkt->ws_bytes + cur_off,
-                                cur_pkt->ws_len - cur_off);
-      if (w > 0) {
-        cur_off += (size_t)w;
-        if (cur_off >= cur_pkt->ws_len) {
-          atomic_fetch_add(&srv->tx_bytes, cur_pkt->ws_len);
-          pkt_unref(cur_pkt);
-          cur_pkt = dequeue_next_pkt(wc);
-          cur_off = 0;
-        }
-        continue;
-      }
-      if (w == -2) {
-        want_write = 1;
-        break;
-      }
-      goto done; /* connection closed/error */
-    }
-
-    /* Drain available RX bytes (including buffered TLS plaintext). */
+    /* 1. Drain RX first so interactive input (mouse/clicks/keys) and PINGs are
+     *    never delayed behind large outgoing video frames. Coalesce consecutive
+     *    pure-motion MOUSE_ABS frames within a single RX burst. */
     int closed = 0;
+    int has_pending_move = 0;
+    struct hbrdp_c2s_mouse_abs pending_move;
     for (;;) {
       if (rx_len >= WS_RX_MAX) {
         closed = 1;
@@ -1099,7 +1112,39 @@ static void ws_client_loop(struct conn_ctx *c) {
           } else if (opcode == 0x09) {
             ws_send_ctrl_raw(c, 0x0A, payload, (size_t)plen);
           } else if (opcode == 0x02 || opcode == 0x00) {
-            handle_c2s_message(srv, wc, payload, (size_t)plen);
+            if (plen >= sizeof(struct hbrdp_c2s_mouse_abs) &&
+                payload[0] == HBRDP_C2S_MOUSE_ABS) {
+              struct hbrdp_c2s_mouse_abs m;
+              memcpy(&m, payload, sizeof(m));
+              uint8_t expected_btn = has_pending_move ? pending_move.buttons_mask
+                                                      : wc->prev_buttons_mask;
+              if (m.wheel == 0 && m.buttons_mask == expected_btn) {
+                pending_move = m;
+                has_pending_move = 1;
+              } else {
+                if (has_pending_move) {
+                  hbrdp_cap_inject_mouse_abs(srv->cfg.cap,
+                                             pending_move.x_norm,
+                                             pending_move.y_norm,
+                                             pending_move.buttons_mask,
+                                             pending_move.wheel,
+                                             &wc->prev_buttons_mask);
+                  has_pending_move = 0;
+                }
+                handle_c2s_message(srv, wc, payload, (size_t)plen);
+              }
+            } else {
+              if (has_pending_move) {
+                hbrdp_cap_inject_mouse_abs(srv->cfg.cap,
+                                           pending_move.x_norm,
+                                           pending_move.y_norm,
+                                           pending_move.buttons_mask,
+                                           pending_move.wheel,
+                                           &wc->prev_buttons_mask);
+                has_pending_move = 0;
+              }
+              handle_c2s_message(srv, wc, payload, (size_t)plen);
+            }
           }
           pos += frame_total;
         }
@@ -1119,9 +1164,18 @@ static void ws_client_loop(struct conn_ctx *c) {
       }
       break; /* -2 WANT_READ */
     }
+    if (has_pending_move) {
+      hbrdp_cap_inject_mouse_abs(srv->cfg.cap,
+                                 pending_move.x_norm,
+                                 pending_move.y_norm,
+                                 pending_move.buttons_mask,
+                                 pending_move.wheel,
+                                 &wc->prev_buttons_mask);
+      has_pending_move = 0;
+    }
     if (closed) break;
 
-    /* Periodic STATS packet every 500ms. */
+    /* 2. Periodic STATS packet every 500ms (queued before TX flush). */
     uint64_t cur_us = now_us();
     if (cur_us - last_stats_us >= 500000ull) {
       last_stats_us = cur_us;
@@ -1140,11 +1194,37 @@ static void ws_client_loop(struct conn_ctx *c) {
       ws_st.input_events = (uint32_t)hbrdp_cap_input_count(srv->cfg.cap);
       ws_st.codec = wc->codec;
       ws_st.clients = (uint8_t)snap.clients;
-      ws_st.dropped_frames = snap.dropped_frames;
+      ws_st.dropped_frames = (uint32_t)atomic_load(&srv->dropped_frames);
       (void)queue_ctrl_pkt(wc, pkt_create(HBRDP_MSG_STATS, wc->codec, 0, 0,
                                           snap.width, snap.height, cur_us,
                                           (const uint8_t *)&ws_st, sizeof(ws_st)));
-      continue;
+    }
+
+    /* 3. Non-blocking TX drain (ctrl -> audio -> video). */
+    if (!cur_pkt) {
+      cur_pkt = dequeue_next_pkt(srv, wc);
+      cur_off = 0;
+    }
+
+    int want_write = 0;
+    while (cur_pkt) {
+      ssize_t w = conn_nb_write(c, cur_pkt->ws_bytes + cur_off,
+                                cur_pkt->ws_len - cur_off);
+      if (w > 0) {
+        cur_off += (size_t)w;
+        if (cur_off >= cur_pkt->ws_len) {
+          atomic_fetch_add(&srv->tx_bytes, cur_pkt->ws_len);
+          pkt_unref(cur_pkt);
+          cur_pkt = dequeue_next_pkt(srv, wc);
+          cur_off = 0;
+        }
+        continue;
+      }
+      if (w == -2) {
+        want_write = 1;
+        break;
+      }
+      goto done; /* connection closed/error */
     }
 
     struct pollfd pfds[2] = {
@@ -1366,6 +1446,7 @@ static void handle_http_connection(struct conn_ctx *c) {
 
       uint64_t fs = atomic_load(&srv->tx_frames);
       uint64_t bs = atomic_load(&srv->tx_bytes);
+      uint32_t df = (uint32_t)atomic_load(&srv->dropped_frames);
       uint64_t ap = atomic_load(&srv->tx_audio_packets);
       uint64_t ad = atomic_load(&srv->audio_dropped);
       uint64_t evs = hbrdp_cap_input_count(srv->cfg.cap);
@@ -1377,6 +1458,7 @@ static void handle_http_connection(struct conn_ctx *c) {
                "{\"server_fps\":%.2f,\"encode_ms\":%.2f,\"capture_fps\":%.2f,"
                "\"bitrate_mbps\":%.2f,\"codec\":\"%s\",\"width\":%u,\"height\":%u,"
                "\"frames_sent\":%llu,\"bytes_sent\":%llu,\"clients\":%u,"
+               "\"dropped_frames\":%u,"
                "\"input_events\":%llu,\"skipped_frames\":%llu,"
                "\"partial_frames\":%llu,\"zc_frames\":%llu,\"ce_frames\":%llu,"
                "\"dirty_pct\":%.1f,\"audio_codec\":\"%s\",\"audio_kbps\":%.1f,"
@@ -1385,7 +1467,7 @@ static void handle_http_connection(struct conn_ctx *c) {
                st.codec == HBRDP_CODEC_MJPEG_SLICES ? "mjpeg" : "h264",
                (unsigned)st.width, (unsigned)st.height,
                (unsigned long long)fs, (unsigned long long)bs,
-               (unsigned)st.clients, (unsigned long long)evs,
+               (unsigned)st.clients, (unsigned)df, (unsigned long long)evs,
                (unsigned long long)st.skipped_frames,
                (unsigned long long)st.partial_frames,
                (unsigned long long)st.zc_frames,
@@ -1452,6 +1534,7 @@ static int open_listen_socket(uint16_t port) {
 
   int one = 1;
   (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  tune_tcp_socket(fd, 0);
 
   struct sockaddr_in addr;
   memset(&addr, 0, sizeof(addr));
@@ -1500,8 +1583,7 @@ static void *accept_loop_fn(void *arg) {
     int cfd = accept(lfd, (struct sockaddr *)&peer, &plen);
     if (cfd < 0) continue;
 
-    int one = 1;
-    (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    tune_tcp_socket(cfd, 1);
 
     struct conn_ctx *c = calloc(1, sizeof(*c));
     if (!c) {
@@ -1550,14 +1632,17 @@ struct hbrdp_srv *hbrdp_srv_start(const struct hbrdp_srv_cfg *cfg) {
   srv->neg_fps = cfg->target_fps ? cfg->target_fps : 90;
   srv->neg_bitrate_mbps = cfg->bitrate_mbps ? cfg->bitrate_mbps : 20;
   atomic_init(&srv->stopping, 0);
+  atomic_init(&srv->video_waiters, 0);
   atomic_init(&srv->tx_frames, 0);
   atomic_init(&srv->tx_bytes, 0);
+  atomic_init(&srv->dropped_frames, 0);
   atomic_init(&srv->clip_seq, 0);
   atomic_init(&srv->tx_audio_packets, 0);
   atomic_init(&srv->audio_dropped, 0);
 
   pthread_mutex_init(&srv->clients_mu, NULL);
   pthread_cond_init(&srv->clients_cv, NULL);
+  pthread_cond_init(&srv->tx_cv, NULL);
   pthread_mutex_init(&srv->stats_mu, NULL);
   pthread_mutex_init(&srv->resize_mu, NULL);
   for (int i = 0; i < MAX_WS_CLIENTS; i++) {
@@ -1628,6 +1713,7 @@ void hbrdp_srv_stop(struct hbrdp_srv *srv) {
       wake_client(&srv->clients[i]);
   }
   pthread_cond_broadcast(&srv->clients_cv);
+  pthread_cond_broadcast(&srv->tx_cv);
   if (srv->num_clients > 0) {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
@@ -1654,6 +1740,7 @@ void hbrdp_srv_stop(struct hbrdp_srv *srv) {
 
   pthread_mutex_destroy(&srv->clients_mu);
   pthread_cond_destroy(&srv->clients_cv);
+  pthread_cond_destroy(&srv->tx_cv);
   pthread_mutex_destroy(&srv->stats_mu);
   pthread_mutex_destroy(&srv->resize_mu);
   free(srv);
@@ -1731,7 +1818,10 @@ void hbrdp_srv_broadcast_frame(struct hbrdp_srv *srv, uint8_t codec,
 
     pthread_mutex_lock(&c->mu);
     if (c->pending_video) {
-      if (c->pending_video->is_keyframe)
+      atomic_fetch_add_explicit(&srv->dropped_frames, 1, memory_order_relaxed);
+      /* Any dropped H.264 frame (IDR or P-frame) breaks the reference chain
+       * for WebCodecs VideoDecoder, so trigger a clean IDR on the next frame. */
+      if (c->pending_video->is_keyframe || codec == HBRDP_CODEC_H264_ANNEXB)
         dropped_key = 1;
       if (c->pending_video->is_partial)
         c->need_full_mjpeg = 1;
@@ -1782,6 +1872,60 @@ int hbrdp_srv_wait_for_clients(struct hbrdp_srv *srv, int timeout_ms) {
   return n > 0 ? 1 : -1;
 }
 
+int hbrdp_srv_wait_video_ready(struct hbrdp_srv *srv, int timeout_ms) {
+  if (!srv) return 0;
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  ts.tv_sec += timeout_ms / 1000;
+  ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+  if (ts.tv_nsec >= 1000000000L) {
+    ts.tv_sec++;
+    ts.tv_nsec -= 1000000000L;
+  }
+
+  pthread_mutex_lock(&srv->clients_mu);
+  atomic_fetch_add_explicit(&srv->video_waiters, 1, memory_order_seq_cst);
+  int ret = 1;
+  for (;;) {
+    if (atomic_load(&srv->stopping)) {
+      ret = 0;
+      break;
+    }
+    if (srv->num_clients == 0 || srv->force_idr) {
+      ret = 1;
+      break;
+    }
+    int any_ready = 0;
+    for (int i = 0; i < MAX_WS_CLIENTS; i++) {
+      struct ws_client *c = &srv->clients[i];
+      if (!c->active) continue;
+      if (c->codec == HBRDP_CODEC_MJPEG_SLICES && c->need_full_mjpeg) {
+        any_ready = 1;
+        break;
+      }
+      pthread_mutex_lock(&c->mu);
+      int empty = (c->pending_video == NULL);
+      pthread_mutex_unlock(&c->mu);
+      if (empty) {
+        any_ready = 1;
+        break;
+      }
+    }
+    if (any_ready) {
+      ret = 1;
+      break;
+    }
+    int rc = pthread_cond_timedwait(&srv->tx_cv, &srv->clients_mu, &ts);
+    if (rc == ETIMEDOUT) {
+      ret = atomic_load(&srv->stopping) ? 0 : -1;
+      break;
+    }
+  }
+  atomic_fetch_sub_explicit(&srv->video_waiters, 1, memory_order_relaxed);
+  pthread_mutex_unlock(&srv->clients_mu);
+  return ret;
+}
+
 void hbrdp_srv_broadcast_clipboard(struct hbrdp_srv *srv, uint8_t selection,
                                    const char *utf8, size_t len) {
   if (!srv) return;
@@ -1809,8 +1953,10 @@ void hbrdp_srv_broadcast_resize(struct hbrdp_srv *srv, uint16_t req_id,
     if (!(c->caps & HBRDP_CAP_RESIZE)) continue;
     (void)queue_ctrl_pkt(c, pkt_ref(pkt));
   }
-  if (resized)
+  if (resized) {
     srv->force_idr = 1;
+    pthread_cond_broadcast(&srv->tx_cv);
+  }
   pthread_mutex_unlock(&srv->clients_mu);
   pkt_unref(pkt);
 }

@@ -73,6 +73,13 @@ void hbrdp_srv_update_stats(struct hbrdp_srv *srv,
  * Returns 1 if clients > 0, 0 if stopping. */
 int  hbrdp_srv_wait_for_clients(struct hbrdp_srv *srv, int timeout_ms);
 
+/* TX backpressure pacing: blocks until at least one active WS client has an
+ * empty pending_video slot (or a keyframe/full-refresh/stop is pending), so
+ * encoding frame N+1 overlaps cleanly with TCP transmitting frame N without
+ * overwriting queued partial-MJPEG or H.264 P-frames.
+ * Returns 1 if ready, 0 if stopping, -1 on timeout. */
+int  hbrdp_srv_wait_video_ready(struct hbrdp_srv *srv, int timeout_ms);
+
 /* QoL control broadcasts (thread-safe; called from X11 bridge or handlers). */
 void hbrdp_srv_broadcast_clipboard(struct hbrdp_srv *srv, uint8_t selection,
                                    const char *utf8, size_t len);

@@ -632,11 +632,137 @@ static int test_audio_resampler_and_opus(void) {
   return 0;
 }
 
+static int test_chrome_full_window_diff_and_parallel_mjpeg(void) {
+  printf("[test] Chrome full-window AVX2 diff, sparse tile_mask & 1080p parallel MJPEG...\n");
+
+  /* 1. Sparse >16 runs in tile_mask must stay partial (bounded merge, not is_full). */
+  uint64_t tmask[9];
+  memset(tmask, 0, sizeof(tmask));
+  uint32_t tcols = 30, trows = 17; /* 1920x1080 @ 64px tiles */
+  for (uint32_t i = 0; i < 20; i++) {
+    uint32_t tx = (i * 3u) % tcols;
+    uint32_t ty = (i * 2u) % trows;
+    uint32_t bit = ty * tcols + tx;
+    tmask[bit >> 6] |= (1ull << (bit & 63u));
+  }
+  struct hbrdp_dirty_set tds;
+  hbrdp_dirty_from_tile_mask(&tds, tmask, tcols, trows, 64u, 1920u, 1080u);
+  CHECK(!tds.is_full && tds.count > 0 && tds.count <= HBRDP_DIRTY_MAX_RECTS,
+        "20 sparse tiles stay partial with <=16 rects");
+
+  /* 2. 1920x1080 Chrome-style full-window 2D damage over MJPEG-only path */
+  const uint32_t w = 1920, h = 1080, stride = w * 4u;
+  uint8_t *fb = aligned_alloc(64, (size_t)stride * h);
+  CHECK(fb != NULL, "alloc 1080p fb");
+  for (uint32_t y = 0; y < h; y++) {
+    uint32_t *row = (uint32_t *)(fb + (size_t)y * stride);
+    for (uint32_t x = 0; x < w; x++) {
+      uint8_t r = (uint8_t)((x * 3u + y) & 0xffu);
+      uint8_t g = (uint8_t)((y * 2u + (x >> 2)) & 0xffu);
+      uint8_t b = (uint8_t)(((x ^ y) + 40u) & 0xffu);
+      row[x] = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+    }
+  }
+
+  struct hbrdp_enc_cfg ecfg = {
+    .width = w, .height = h, .fps = 60, .bitrate_mbps = 20,
+    .jpeg_quality = 80, .mjpeg_slices = 4,
+  };
+  struct hbrdp_encoder *enc = hbrdp_enc_create(&ecfg);
+  CHECK(enc != NULL, "create 1080p enc");
+
+  struct hbrdp_dirty_set full_ds;
+  hbrdp_dirty_set_full(&full_ds, w, h);
+  struct hbrdp_load_result lr;
+  struct hbrdp_enc_out jout;
+  int is_part = 0;
+
+  /* Frame 0: cold seed (BGRA only, as on HTTP :8080) */
+  CHECK(hbrdp_enc_load_dirty(enc, fb, (int)stride, w, h, 0, 0, &full_ds, 0, 1, &lr) == 0,
+        "1080p cold load");
+  CHECK(lr.any_changed == 1 && lr.used_partial == 0, "1080p cold is full");
+  CHECK(hbrdp_enc_encode_mjpeg_dirty(enc, 1, &jout, &is_part) == 0 && is_part == 0,
+        "1080p cold mjpeg full");
+  size_t full_len = jout.len;
+  CHECK(full_len > 20000u, "non-trivial 1080p full mjpeg");
+
+  /* Frame 1: pixel-identical full-window damage -> idle skip! */
+  CHECK(hbrdp_enc_load_dirty(enc, fb, (int)stride, w, h, 0, 0, &full_ds, 0, 1, &lr) == 0,
+        "1080p identical full-window load");
+  CHECK(lr.any_changed == 0 && lr.dirty_mbs == 0 && lr.used_partial == 1,
+        "identical full-window 2D frame skipped");
+
+  /* Frame 2: small 128x128 UI update inside full-window PresentPixmap */
+  for (uint32_t y = 160; y < 288; y++) {
+    uint32_t *row = (uint32_t *)(fb + (size_t)y * stride);
+    for (uint32_t x = 320; x < 448; x++)
+      row[x] ^= 0x0055AA33u;
+  }
+  CHECK(hbrdp_enc_load_dirty(enc, fb, (int)stride, w, h, 0, 0, &full_ds, 0, 1, &lr) == 0,
+        "1080p small-change full-window load");
+  CHECK(lr.used_partial == 1 && lr.any_changed == 1 && lr.dirty_mbs == 64u,
+        "exact 8x8=64 changed MBs recovered from full-window damage");
+  CHECK(hbrdp_enc_encode_mjpeg_dirty(enc, 1, &jout, &is_part) == 0 && is_part == 1,
+        "Chrome full-window small change emits partial MJPEG");
+  CHECK(jout.len < full_len / 8u, "partial MJPEG < 1/8 of full 1080p payload");
+
+  /* Frame 3: large tall repaint (1200x400) -> splits into parallel strips */
+  for (uint32_t y = 256; y < 656; y++) {
+    uint32_t *row = (uint32_t *)(fb + (size_t)y * stride);
+    for (uint32_t x = 128; x < 1328; x++)
+      row[x] ^= 0x003377BBu;
+  }
+  CHECK(hbrdp_enc_load_dirty(enc, fb, (int)stride, w, h, 0, 0, &full_ds, 0, 1, &lr) == 0,
+        "1080p large-rect full-window load");
+  CHECK(lr.used_partial == 1 && lr.any_changed == 1, "large repaint still partial");
+  CHECK(hbrdp_enc_encode_mjpeg_dirty(enc, 1, &jout, &is_part) == 0 && is_part == 1,
+        "large repaint emits partial MJPEG");
+  struct hbrdp_mjpeg_rects_hdr rh;
+  memcpy(&rh, jout.data, sizeof(rh));
+  CHECK(rh.num_rects >= 2 && rh.num_rects <= 4,
+        "tall 1200x400 rect split into 2..4 parallel strips");
+
+  tjhandle tjd = tjInitDecompress();
+  CHECK(tjd != NULL, "tjInitDecompress strips");
+  const uint8_t *jp = jout.data + sizeof(rh) +
+                      (size_t)rh.num_rects * sizeof(struct hbrdp_mjpeg_rect_entry);
+  for (uint32_t i = 0; i < rh.num_rects; i++) {
+    struct hbrdp_mjpeg_rect_entry re;
+    memcpy(&re, jout.data + sizeof(rh) + (size_t)i * sizeof(re), sizeof(re));
+    int jw = 0, jh = 0, js = 0, jc = 0;
+    CHECK(tjDecompressHeader3(tjd, jp, re.jpeg_len, &jw, &jh, &js, &jc) == 0,
+          "valid parallel strip jpeg");
+    CHECK(jw == (int)re.w && jh == (int)re.h, "parallel strip dims match");
+    jp += re.jpeg_len;
+  }
+  tjDestroy(tjd);
+
+  /* 3. 1080p 4-worker parallel full-frame MJPEG throughput check */
+  const int N = 30;
+  uint64_t t0 = now_us();
+  size_t mjpeg_bytes = 0;
+  for (int i = 0; i < N; i++) {
+    CHECK(hbrdp_enc_encode_mjpeg(enc, &jout) == 0 && jout.len > 0, "1080p parallel mjpeg");
+    mjpeg_bytes += jout.len;
+  }
+  uint64_t dt_us = now_us() - t0;
+  double mfps = (double)N / ((double)dt_us / 1e6);
+  printf("  -> 1080p 4-worker MJPEG: %d frames in %.2f ms (%.1f FPS, %.2f ms/f, avg %zu B)\n",
+         N, (double)dt_us / 1000.0, mfps, ((double)dt_us / 1000.0) / N,
+         mjpeg_bytes / (size_t)N);
+  CHECK(mfps >= 60.0, "1080p 4-worker MJPEG >= 60 FPS");
+
+  hbrdp_enc_destroy(enc);
+  free(fb);
+  return 0;
+}
+
 int main(void) {
   if (test_proto_layout() != 0) return 1;
   if (test_auth_lifecycle() != 0) return 1;
   if (test_avx2_bgra_to_i420() != 0) return 1;
   if (test_dirty_rect_and_partial_encode() != 0) return 1;
+  if (test_chrome_full_window_diff_and_parallel_mjpeg() != 0) return 1;
   if (test_encoders_and_throughput() != 0) return 1;
   if (test_tls_provisioning() != 0) return 1;
   if (test_qol_clipboard_and_resize() != 0) return 1;

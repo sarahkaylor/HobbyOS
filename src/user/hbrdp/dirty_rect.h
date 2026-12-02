@@ -44,6 +44,15 @@ void hbrdp_dirty_from_tile_mask(struct hbrdp_dirty_set *ds,
                                 uint32_t tile_size,
                                 uint32_t frame_w, uint32_t frame_h);
 
+/* Build up to 16 tight, coalesced 16px-aligned dirty rects from a per-16x16-MB
+ * changed map (1=changed, 0=unchanged). Collapses to full-frame if dirty area
+ * meets full_thresh_pct%. */
+void hbrdp_dirty_from_mb_mask(struct hbrdp_dirty_set *ds,
+                              const uint8_t *mb_changed,
+                              uint32_t mb_cols, uint32_t mb_rows,
+                              uint32_t frame_w, uint32_t frame_h,
+                              uint32_t full_thresh_pct);
+
 /* Filter a normalized rect set down to rects that intersect at least one
  * actually-changed 16x16 macroblock in `mb_changed`. */
 void hbrdp_dirty_filter_by_mb(struct hbrdp_dirty_set *ds,
