@@ -291,8 +291,11 @@
 #define SYS_CHMOD         (111) /* (path*, mode) -> 0 | -errno */
 #define SYS_LSTAT         (112) /* (path*, struct k_stat*) -> 0 | -errno */
 
-/* Highest defined syscall number. Dispatch tables are sized SYS_MAX + 1.
- * 90/91 were the next FREE numbers above the previous SYS_MAX (89). */
-#define SYS_MAX           (112)
+/* System + per-process telemetry snapshot (src/include/sysstat.h).
+ *   SYS_SYSSTAT (struct sys_stat *out, size_t size) -> 0 | -EINVAL | -EFAULT */
+#define SYS_SYSSTAT       (113)
+
+/* Highest defined syscall number. Dispatch tables are sized SYS_MAX + 1. */
+#define SYS_MAX           (113)
 
 #endif /* SYSCALL_H */

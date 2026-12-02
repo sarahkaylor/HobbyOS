@@ -856,8 +856,10 @@ extern int load_and_run_program_in_scheduler(const char *filename, int stdin_fd,
 extern int load_and_run_program_in_scheduler_args(const char *filename, int stdin_fd, int stdout_fd, int stderr_fd, int caller_pid, const char *args);
 extern struct process *process_get_pcb(int pid);
 
+extern int u_strcpy(const char *src, char *dst, int cap);
+
 struct sys_spawn_args {
-  char filename[32];
+  char filename[SYSSTAT_PATH_MAX];
   int stdin_fd;
   int stdout_fd;
   int stderr_fd;
@@ -916,12 +918,10 @@ static void sys_spawn(struct trap_frame *tf) {
 
     struct sys_spawn_args *args = &spawn_args_pool[caller->pid];
 
-    int i = 0;
-    while (filename[i] && i < 31) {
-      args->filename[i] = filename[i];
-      i++;
+    if (!u_strcpy(filename, args->filename, (int)sizeof args->filename)) {
+      tf->regs[0] = -1;
+      return;
     }
-    args->filename[i] = '\0';
 
     args->stdin_fd = stdin_fd;
     args->stdout_fd = stdout_fd;
@@ -951,9 +951,9 @@ static void sys_spawn(struct trap_frame *tf) {
     caller->state = PROC_STATE_WAIT_SPAWN;
     spinlock_release_irqrestore(&proc_lock, flags);
 
-    extern int process_create_kernel_nowait(void (*entry)(void*), void *arg);
     extern uint64_t timer_get_ms(void);
-    int wpid = process_create_kernel_nowait(sys_spawn_worker, args);
+    int wpid = process_create_kernel_nowait_named(sys_spawn_worker, args,
+                                                  "[kspawn]");
     /* GB-057: this used to retry the worker slot for up to ~30 minutes
        (18000 x 100 ms) of HOT SPIN on the calling CPU.  Under the boot
        test wave the process table is legitimately full, and every spawn
@@ -975,9 +975,9 @@ static void sys_spawn(struct trap_frame *tf) {
       for (volatile int spin = 0; spin < 400000; spin++) {
         if (timer_get_ms() - t0 >= 10u) break;
       }
-      wpid = process_create_kernel_nowait(sys_spawn_worker, args);
-      if (wpid >= 0)
-        break;
+      wpid = process_create_kernel_nowait_named(sys_spawn_worker, args,
+                                                "[kspawn]");
+      if (wpid >= 0) break;
       int free_now = process_free_slots();
       uint64_t now = timer_get_ms();
       if (free_now != free_before) {
@@ -1077,12 +1077,10 @@ static void sys_spawn_ex(struct trap_frame *tf) {
   }
 
   struct ho_spawn_ex *ex = &spawn_ex_pool[caller->pid];
-  int i = 0;
-  while (path[i] && i < 31) {
-    ex->filename[i] = path[i];
-    i++;
+  if (!u_strcpy(path, ex->filename, (int)sizeof ex->filename)) {
+    tf->regs[0] = (uint64_t)(int64_t)-EFAULT;
+    return;
   }
-  ex->filename[i] = '\0';
   ex->caller_pid = caller->pid;
   if (proc_marshal_argv(caller, argv, ex->argvblob, (int)sizeof ex->argvblob,
                         &ex->argc) != 0) {
@@ -1117,9 +1115,9 @@ static void sys_spawn_ex(struct trap_frame *tf) {
   caller->state = PROC_STATE_WAIT_SPAWN;
   spinlock_release_irqrestore(&proc_lock, flags);
 
-  extern int process_create_kernel_nowait(void (*entry)(void*), void *arg);
   extern uint64_t timer_get_ms(void);
-  int wpid = process_create_kernel_nowait(sys_spawn_ex_worker, ex);
+  int wpid = process_create_kernel_nowait_named(sys_spawn_ex_worker, ex,
+                                                "[kspawn]");
   /* GB-057: same circular wait as sys_spawn — see the comment there.
      Wait while the free-slot count moves, give up on a stall or budget. */
   uint64_t t_start = timer_get_ms();
@@ -1130,9 +1128,9 @@ static void sys_spawn_ex(struct trap_frame *tf) {
     for (volatile int spin = 0; spin < 400000; spin++) {
       if (timer_get_ms() - t0 >= 10u) break;
     }
-    wpid = process_create_kernel_nowait(sys_spawn_ex_worker, ex);
-    if (wpid >= 0)
-      break;
+    wpid = process_create_kernel_nowait_named(sys_spawn_ex_worker, ex,
+                                              "[kspawn]");
+    if (wpid >= 0) break;
     int free_now = process_free_slots();
     uint64_t now = timer_get_ms();
     if (free_now != free_before) {
@@ -1995,8 +1993,7 @@ static void sys_kill(struct trap_frame *tf) {
   int pid = (int)tf->regs[0];
   int sig = (int)tf->regs[1];
   if (sig == 0) {
-    struct process *p = process_get_pcb(pid);
-    if (p && p->state != PROC_STATE_FREE && p->state != PROC_STATE_EXITED) {
+    if (process_pid_alive(pid)) {
       tf->regs[0] = 0;
     } else {
       tf->regs[0] = -ESRCH;
@@ -2471,6 +2468,9 @@ void sync_lower_handler_c(struct trap_frame *tf) {
       sys_chmod(tf);
     } else if (syscall_num == SYS_LSTAT) {
       sys_lstat(tf);
+    } else if (syscall_num == SYS_SYSSTAT) {
+      tf->regs[0] = (uint64_t)(int64_t)process_sysstat_to_user(
+          current_process(), tf->regs[0], tf->regs[1]);
     } else if (syscall_num == SYS_POWEROFF) {
       extern void halt(void);
       uint64_t op = tf->regs[0]; /* x0: 0=poweroff, 1=GPU unload no-op on ARM */
@@ -2719,6 +2719,7 @@ static void irq_dispatch_inner(struct trap_frame *tf) {
 
   if (intid == TIMER_PPI_INTID) {
     // Timer tick — perform a context switch if the scheduler is active
+    sched_acct_tick();
     struct process *cur = current_process();
     if (cur) {
       timer_reload();

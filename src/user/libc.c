@@ -799,6 +799,10 @@ int sysinfo(int cmd, void *buf, int size) {
   return (int)ho_syscall4(SYS_SYSINFO, (long)cmd, (long)buf, (long)size, 0);
 }
 
+int sysstat(struct sys_stat *out, size_t size) {
+  return (int)errno_ret(ho_syscall4(SYS_SYSSTAT, (long)out, (long)size, 0, 0));
+}
+
 int unlink(const char *filename) {
   return (int)errno_ret(ho_syscall4(SYS_UNLINK, (long)filename, 0, 0, 0));
 }

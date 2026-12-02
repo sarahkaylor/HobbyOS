@@ -33,16 +33,44 @@ _Static_assert(PROC_PATH_MAX == VFS_PATH_MAX,
                "struct process cwd/exe_path must hold a whole VFS path");
 
 void set_exe_path(struct process *p, const char *path) {
-  if (!p || !path) return;
+  if (!p || !path || !path[0]) return;
   const int cap = (int)sizeof p->exe_path;
+  char raw[PROC_PATH_MAX];
   int n = 0;
   if (path[0] != '/') {
     const char *cwd = p->cwd[0] ? p->cwd : "/";
-    for (int i = 0; cwd[i] && n < cap - 2; i++) p->exe_path[n++] = cwd[i];
-    if (n == 0 || p->exe_path[n - 1] != '/') p->exe_path[n++] = '/';
+    for (int i = 0; cwd[i] && n < cap - 2; i++) raw[n++] = cwd[i];
+    if (n == 0 || raw[n - 1] != '/') raw[n++] = '/';
   }
-  for (int i = 0; path[i] && n < cap - 1; i++) p->exe_path[n++] = path[i];
-  p->exe_path[n] = '\0';
+  for (int i = 0; path[i] && n < cap - 1; i++) raw[n++] = path[i];
+  raw[n] = '\0';
+
+  /* Canonicalize: collapse "//", drop ".", resolve "..", always start with '/'. */
+  char *out = p->exe_path;
+  int oi = 0;
+  out[oi++] = '/';
+  int i = 0;
+  while (raw[i]) {
+    while (raw[i] == '/') i++;
+    if (!raw[i]) break;
+    int start = i;
+    while (raw[i] && raw[i] != '/') i++;
+    int len = i - start;
+    if (len == 1 && raw[start] == '.')
+      continue;
+    if (len == 2 && raw[start] == '.' && raw[start + 1] == '.') {
+      if (oi > 1) {
+        while (oi > 1 && out[oi - 1] != '/') oi--;
+        if (oi > 1) oi--;
+      }
+      continue;
+    }
+    if (oi > 1 && oi < cap - 1) out[oi++] = '/';
+    for (int k = 0; k < len && oi < cap - 1; k++)
+      out[oi++] = raw[start + k];
+  }
+  if (oi > 1 && out[oi - 1] == '/') oi--;
+  out[oi] = '\0';
 }
 
 /* Cap on the program image the loader copies into user memory.  A process
@@ -340,6 +368,7 @@ int load_and_run_program_in_scheduler_args(const char* filename, int stdin_fd, i
       child->cwd[0] = '/';
       child->cwd[1] = '\0';
     }
+    set_exe_path(child, filename);
     /* Store the command line BEFORE process_set_entry() makes the child
        runnable: on multicore the child can start on another CPU the moment
        it is scheduled, and crt0 reads its args through its very first

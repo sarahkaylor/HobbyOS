@@ -81,6 +81,7 @@ void irq_handler_c(struct trap_frame *tf) {
   } else if (intid == 30) {
     // Timer PPI
     timer_reload();
+    sched_acct_tick();
     cons_tick(get_cpuid()); /* C0-console: stale partial lines (printing only) */
   }
 
@@ -725,7 +726,7 @@ void main(void) {
      only run once the scheduler is started — which used to happen after
      the inline loads.  As a thread, the loader waits while the rest of
      the suite runs. */
-  process_create_kernel_nowait(test_wave_loader, 0);
+  process_create_kernel_nowait_named(test_wave_loader, 0, "[kwave]");
 #ifdef HB_GB013_EXEC_AVAILABLE
   /* GB-013 compat exec leg merged: load and run the static-PIE SDL test app
      and assert its drawn+echo output.  Wired by the GB-013 executor (no-op
@@ -840,14 +841,23 @@ void main(void) {
      kernel launches the native desktop directly, so the user is never
      left on a black screen. */
   uart_puts("Mode: DESKTOP (icewm) - Launching X session...\n");
-  if (load_and_run_program_in_scheduler("XSESSION.BIN", -1, -1, -1, -1) < 0) {
-    uart_puts("[XSESS] kernel: XSESSION.BIN failed to load; "
-              "launching DESKTOP.BIN\n");
-    load_and_run_program_in_scheduler("DESKTOP.BIN", -1, -1, -1, -1);
+  {
+    int init_pid = load_and_run_program_in_scheduler("XSESSION.BIN", -1, -1, -1, -1);
+    if (init_pid < 0) {
+      uart_puts("[XSESS] kernel: XSESSION.BIN failed to load; "
+                "launching DESKTOP.BIN\n");
+      init_pid = load_and_run_program_in_scheduler("DESKTOP.BIN", -1, -1, -1, -1);
+    }
+    if (init_pid > 0)
+      process_set_protected_init(init_pid);
   }
 #else
   uart_puts("Mode: DESKTOP - Launching desktop...\n");
-  load_and_run_program_in_scheduler("DESKTOP.BIN", -1, -1, -1, -1);
+  {
+    int init_pid = load_and_run_program_in_scheduler("DESKTOP.BIN", -1, -1, -1, -1);
+    if (init_pid > 0)
+      process_set_protected_init(init_pid);
+  }
 #endif
 
   // Join the other cores in the scheduler

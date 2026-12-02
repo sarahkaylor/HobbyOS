@@ -298,6 +298,344 @@ static uint64_t cpu_idle_time[MAX_CPUS];
 static uint8_t cpu_seen[MAX_CPUS];
 static int cpus_seen_count;
 
+/* ---------------------------------------------------------------------------
+ * SMP-safe last-full-1-second window CPU telemetry accounting (SYS_SYSSTAT).
+ * Leaf spinlock `acct_lock`: never acquires proc_lock, rq.lock, vm_lock, or
+ * frame_lock; safe from IRQ and scheduler switch paths.
+ * ------------------------------------------------------------------------- */
+#define ACCT_WINDOW_US 1000000ULL
+
+struct sched_acct_cpu {
+  int32_t run_pid;
+  int32_t run_tgid;
+  uint64_t slice_t0;
+  uint64_t busy_us;
+};
+
+struct sched_acct_proc {
+  uint32_t gen;
+  uint32_t last_pct_x10;
+  uint64_t base_us;
+};
+
+static spinlock_t acct_lock;
+static struct sched_acct_cpu acct_cpu[MAX_CPUS];
+static uint64_t acct_grp_us[MAX_PROCESSES];
+static uint32_t acct_slot_gen[MAX_PROCESSES];
+static struct sched_acct_proc acct_proc[MAX_PROCESSES];
+static volatile uint64_t acct_win_start_us;
+static uint64_t acct_win_seq;
+static uint64_t acct_cpu_base_us[MAX_CPUS];
+static uint32_t acct_cpu_last_pct_x10[MAX_CPUS];
+static int g_protected_init_pid;
+
+static ylock_t sysstat_buf_lock;
+static struct sys_stat *sysstat_stage;
+
+static uint32_t acct_pct_x10(uint64_t delta_us, uint64_t elapsed_us,
+                             uint32_t max_pct_x10) {
+  if (elapsed_us == 0 || delta_us == 0)
+    return 0;
+  while (delta_us > (UINT64_MAX - elapsed_us / 2ULL) / 1000ULL) {
+    delta_us >>= 1;
+    elapsed_us >>= 1;
+    if (elapsed_us == 0)
+      return max_pct_x10;
+  }
+  uint64_t pct = (delta_us * 1000ULL + elapsed_us / 2ULL) / elapsed_us;
+  if (pct > (uint64_t)max_pct_x10)
+    pct = (uint64_t)max_pct_x10;
+  return (uint32_t)pct;
+}
+
+static void acct_init_all(void) {
+  spinlock_init(&acct_lock);
+  ylock_init(&sysstat_buf_lock);
+  sysstat_stage = 0;
+  g_protected_init_pid = 0;
+  __atomic_store_n(&acct_win_start_us, 0ULL, __ATOMIC_RELAXED);
+  acct_win_seq = 0;
+  for (int c = 0; c < MAX_CPUS; c++) {
+    acct_cpu[c].run_pid = -1;
+    acct_cpu[c].run_tgid = -1;
+    acct_cpu[c].slice_t0 = 0;
+    acct_cpu[c].busy_us = 0;
+    acct_cpu_base_us[c] = 0;
+    acct_cpu_last_pct_x10[c] = 0;
+  }
+  for (int i = 0; i < MAX_PROCESSES; i++) {
+    acct_grp_us[i] = 0;
+    acct_slot_gen[i] = 0;
+    acct_proc[i].gen = 0;
+    acct_proc[i].last_pct_x10 = 0;
+    acct_proc[i].base_us = 0;
+  }
+}
+
+static void acct_slot_reset(int pid) {
+  if (pid <= 0 || pid >= MAX_PROCESSES)
+    return;
+  uint64_t f = spinlock_acquire_irqsave(&acct_lock);
+  acct_slot_gen[pid]++;
+  acct_grp_us[pid] = 0;
+  acct_proc[pid].gen = acct_slot_gen[pid];
+  acct_proc[pid].base_us = 0;
+  acct_proc[pid].last_pct_x10 = 0;
+  spinlock_release_irqrestore(&acct_lock, f);
+}
+
+static void acct_rollover_locked(uint64_t now) {
+  uint64_t win_start = acct_win_start_us;
+  if (win_start == 0) {
+    for (int c = 0; c < MAX_CPUS; c++) {
+      if (acct_cpu[c].run_pid >= 0 && acct_cpu[c].slice_t0 > 0 &&
+          now > acct_cpu[c].slice_t0) {
+        uint64_t d = now - acct_cpu[c].slice_t0;
+        acct_cpu[c].busy_us += d;
+        int tg = acct_cpu[c].run_tgid;
+        if (tg > 0 && tg < MAX_PROCESSES)
+          acct_grp_us[tg] += d;
+        acct_cpu[c].slice_t0 = now;
+      }
+      acct_cpu_base_us[c] = acct_cpu[c].busy_us;
+      acct_cpu_last_pct_x10[c] = 0;
+    }
+    for (int i = 1; i < MAX_PROCESSES; i++) {
+      acct_proc[i].gen = acct_slot_gen[i];
+      acct_proc[i].base_us = acct_grp_us[i];
+      acct_proc[i].last_pct_x10 = 0;
+    }
+    __atomic_store_n(&acct_win_start_us, now ? now : 1ULL, __ATOMIC_RELEASE);
+    return;
+  }
+  if (now <= win_start)
+    return;
+  uint64_t elapsed = now - win_start;
+  if (elapsed < ACCT_WINDOW_US)
+    return;
+
+  /* Atomically split every currently-running CPU's in-flight slice at `now`. */
+  for (int c = 0; c < MAX_CPUS; c++) {
+    if (acct_cpu[c].run_pid >= 0 && acct_cpu[c].slice_t0 > 0 &&
+        now > acct_cpu[c].slice_t0) {
+      uint64_t live = now - acct_cpu[c].slice_t0;
+      acct_cpu[c].slice_t0 = now;
+      acct_cpu[c].busy_us += live;
+      int tg = acct_cpu[c].run_tgid;
+      if (tg > 0 && tg < MAX_PROCESSES)
+        acct_grp_us[tg] += live;
+    }
+  }
+
+  uint32_t ncpu = (uint32_t)process_get_num_cpus();
+  if (ncpu == 0) ncpu = 1;
+  if (ncpu > MAX_CPUS) ncpu = MAX_CPUS;
+  uint32_t max_proc_pct = ncpu * 1000u;
+
+  uint64_t total_busy = 0;
+  uint32_t core_q[MAX_CPUS];
+  uint64_t core_r[MAX_CPUS];
+  uint32_t sum_q = 0;
+  for (uint32_t c = 0; c < MAX_CPUS; c++) {
+    uint64_t cur_busy = acct_cpu[c].busy_us;
+    uint64_t delta = (cur_busy >= acct_cpu_base_us[c])
+                         ? (cur_busy - acct_cpu_base_us[c]) : 0;
+    acct_cpu_base_us[c] = cur_busy;
+    if (c >= ncpu) {
+      acct_cpu_last_pct_x10[c] = 0;
+      core_q[c] = 0;
+      core_r[c] = 0;
+      continue;
+    }
+    if (delta > elapsed)
+      delta = elapsed;
+    total_busy += delta;
+    if (delta == elapsed) {
+      core_q[c] = 1000u;
+      core_r[c] = 0;
+    } else if (delta <= (~0ULL) / 1000ULL) {
+      uint64_t num = delta * 1000u;
+      core_q[c] = (uint32_t)(num / elapsed);
+      core_r[c] = num % elapsed;
+    } else {
+      uint64_t d_hi = delta / 1000u;
+      uint64_t e_hi = elapsed / 1000u;
+      if (e_hi == 0) e_hi = 1;
+      core_q[c] = (uint32_t)((d_hi * 1000u) / e_hi);
+      if (core_q[c] > 1000u) core_q[c] = 1000u;
+      core_r[c] = 0;
+    }
+    sum_q += core_q[c];
+  }
+
+  /* Apportion rounding residual via largest-remainder so sum(cpu_pct_x10)
+   * equals the rounded total_busy percentage and never falls below any
+   * migrated process's rounded percentage. */
+  uint32_t want_total = acct_pct_x10(total_busy, elapsed, max_proc_pct);
+  if (want_total > sum_q) {
+    uint32_t need = want_total - sum_q;
+    uint8_t used[MAX_CPUS];
+    for (uint32_t c = 0; c < ncpu; c++)
+      used[c] = 0;
+    for (uint32_t step = 0; step < need; step++) {
+      int best = -1;
+      for (uint32_t c = 0; c < ncpu; c++) {
+        if (used[c] || core_q[c] >= 1000u)
+          continue;
+        if (best < 0 || core_r[c] > core_r[best])
+          best = (int)c;
+      }
+      if (best < 0)
+        break;
+      core_q[best]++;
+      used[best] = 1;
+    }
+  }
+  for (uint32_t c = 0; c < ncpu; c++)
+    acct_cpu_last_pct_x10[c] = core_q[c];
+
+  for (int i = 1; i < MAX_PROCESSES; i++) {
+    uint64_t cur_us = acct_grp_us[i];
+    uint64_t delta;
+    if (acct_proc[i].gen == acct_slot_gen[i]) {
+      delta = (cur_us >= acct_proc[i].base_us)
+                  ? (cur_us - acct_proc[i].base_us) : 0;
+    } else {
+      delta = cur_us;
+      acct_proc[i].gen = acct_slot_gen[i];
+    }
+    acct_proc[i].base_us = cur_us;
+    uint32_t ppct = acct_pct_x10(delta, elapsed, max_proc_pct);
+    if (ppct > want_total)
+      ppct = want_total;
+    acct_proc[i].last_pct_x10 = ppct;
+  }
+
+  __atomic_store_n(&acct_win_start_us, now, __ATOMIC_RELEASE);
+  acct_win_seq++;
+}
+
+static uint64_t acct_switch_out_at(uint32_t cpu, uint64_t now) {
+  if (cpu >= MAX_CPUS)
+    return 0;
+  uint64_t f = spinlock_acquire_irqsave(&acct_lock);
+  if (acct_cpu[cpu].run_pid >= 0 && acct_cpu[cpu].slice_t0 > 0 &&
+      now > acct_cpu[cpu].slice_t0) {
+    uint64_t d = now - acct_cpu[cpu].slice_t0;
+    acct_cpu[cpu].busy_us += d;
+    int tg = acct_cpu[cpu].run_tgid;
+    if (tg > 0 && tg < MAX_PROCESSES)
+      acct_grp_us[tg] += d;
+  }
+  acct_cpu[cpu].run_pid = -1;
+  acct_cpu[cpu].run_tgid = -1;
+  acct_cpu[cpu].slice_t0 = 0;
+  if (acct_win_start_us != 0 && now > acct_win_start_us &&
+      now - acct_win_start_us >= ACCT_WINDOW_US) {
+    acct_rollover_locked(now);
+  }
+  spinlock_release_irqrestore(&acct_lock, f);
+  return now;
+}
+
+static void acct_switch_in_at(uint32_t cpu, int next, int tgid,
+                              int same_as_prev, uint64_t prev_out_t,
+                              uint64_t now) {
+  if (cpu >= MAX_CPUS)
+    return;
+  uint64_t f = spinlock_acquire_irqsave(&acct_lock);
+  if (acct_win_start_us == 0) {
+    acct_rollover_locked(now);
+  } else if (now > acct_win_start_us &&
+             now - acct_win_start_us >= ACCT_WINDOW_US) {
+    acct_rollover_locked(now);
+  }
+  acct_cpu[cpu].run_pid = next;
+  acct_cpu[cpu].run_tgid = tgid;
+  if (same_as_prev && prev_out_t > 0 && now >= prev_out_t) {
+    uint64_t start_t = prev_out_t;
+    if (start_t < acct_win_start_us)
+      start_t = acct_win_start_us;
+    acct_cpu[cpu].slice_t0 = start_t;
+  } else {
+    acct_cpu[cpu].slice_t0 = now ? now : 1ULL;
+  }
+  spinlock_release_irqrestore(&acct_lock, f);
+}
+
+static void acct_update_run_pid(uint32_t cpu, int new_pid, int new_tgid) {
+  if (cpu >= MAX_CPUS)
+    return;
+  uint64_t f = spinlock_acquire_irqsave(&acct_lock);
+  if (acct_cpu[cpu].run_pid >= 0) {
+    acct_cpu[cpu].run_pid = new_pid;
+    acct_cpu[cpu].run_tgid = new_tgid;
+  }
+  spinlock_release_irqrestore(&acct_lock, f);
+}
+
+void process_set_protected_init(int pid) {
+  g_protected_init_pid = pid;
+}
+
+int process_get_protected_init(void) {
+  return g_protected_init_pid;
+}
+
+void process_set_kernel_name(int pid, const char *name) {
+  if (pid <= 0 || pid >= MAX_PROCESSES || !name)
+    return;
+  uint64_t flags = spinlock_acquire_irqsave(&proc_lock);
+  struct process *p = &proc_table[pid];
+  if (p->is_kernel_process && p->state != PROC_STATE_FREE &&
+      p->state != PROC_STATE_EXITED) {
+    int i = 0;
+    for (; i < 31 && name[i]; i++)
+      p->name[i] = name[i];
+    p->name[i] = '\0';
+  }
+  spinlock_release_irqrestore(&proc_lock, flags);
+}
+
+#ifdef KERNEL_MODE_UNIT_TEST
+void sched_acct_test_reset(uint64_t start_us) {
+  uint64_t f = spinlock_acquire_irqsave(&acct_lock);
+  acct_win_seq = 0;
+  __atomic_store_n(&acct_win_start_us, start_us ? start_us : 1ULL,
+                   __ATOMIC_RELEASE);
+  for (int c = 0; c < MAX_CPUS; c++) {
+    acct_cpu[c].run_pid = -1;
+    acct_cpu[c].run_tgid = -1;
+    acct_cpu[c].slice_t0 = 0;
+    acct_cpu[c].busy_us = 0;
+    acct_cpu_base_us[c] = 0;
+    acct_cpu_last_pct_x10[c] = 0;
+  }
+  for (int i = 0; i < MAX_PROCESSES; i++) {
+    acct_grp_us[i] = 0;
+    acct_proc[i].gen = acct_slot_gen[i];
+    acct_proc[i].base_us = 0;
+    acct_proc[i].last_pct_x10 = 0;
+  }
+  spinlock_release_irqrestore(&acct_lock, f);
+}
+
+void sched_acct_test_switch_in(uint32_t cpu, int pid, int tgid,
+                               uint64_t now_us) {
+  acct_switch_in_at(cpu, pid, tgid, 0, 0, now_us);
+}
+
+void sched_acct_test_switch_out(uint32_t cpu, uint64_t now_us) {
+  (void)acct_switch_out_at(cpu, now_us);
+}
+
+void sched_acct_test_rollover(uint64_t now_us) {
+  uint64_t f = spinlock_acquire_irqsave(&acct_lock);
+  acct_rollover_locked(now_us);
+  spinlock_release_irqrestore(&acct_lock, f);
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // Helper: byte-by-byte memory copy (no libc available, avoids SIMD issues)
 // ---------------------------------------------------------------------------
@@ -425,10 +763,12 @@ void process_init(void) {
      truth for pool state; the 32 MiB block layer is layered on it. */
   frame_init();
   process_fdt_alloc();
+  acct_init_all();
   for (int i = 0; i < MAX_PROCESSES; i++) {
     proc_table[i].pid = i;
     proc_table[i].state = PROC_STATE_FREE;
     proc_table[i].parent_pid = -1;
+    proc_table[i].exe_path[0] = '\0';
     proc_table[i].user_l2_table = 0;
     proc_table[i].phys_block_idx = -1;
     proc_table[i].user_phys_base = 0;
@@ -1649,6 +1989,7 @@ static int process_create_internal_ver(int ver) {
   p->eargv[0] = 0;
   p->cwd[0] = '/';
   p->cwd[1] = '\0';
+  p->exe_path[0] = '\0';
   vdisp_pcb_init(p); /* icewm.md §9: no virtual display */
   p->num_open_fds = 0;
   p->wake_ms = 0;
@@ -1727,6 +2068,7 @@ static int process_create_internal_ver(int ver) {
     p->open_fds[i] = -1;
   }
   process_k5_reset(p); /* C1-k5: default RLIMIT_NOFILE, zero rusage */
+  acct_slot_reset(pid);
 
   /* P2.2 (S2): v2 processes demand-commit (S3) and never touch a block;
      the eager 1 MiB + 256 KiB zeroing is the v1 contract only. */
@@ -1804,12 +2146,25 @@ int process_create_v2(void) { return process_create_internal_ver(AS_V2); }
  * Creates a new kernel thread.
  * The thread will run in EL1t and use its dynamically allocated user memory as its stack.
  */
-static int process_create_kernel_internal(void (*entry)(void*), void *arg) {
+static int process_create_kernel_internal(void (*entry)(void*), void *arg,
+                                          const char *name) {
   int pid = process_create();
   if (pid < 0) return -1;
 
   struct process *p = &proc_table[pid];
   p->is_kernel_process = 1;
+  {
+    const char *kn = (name && name[0]) ? name : "[kernel]";
+    const char *kp = "[kernel]";
+    int ki = 0;
+    for (; kn[ki] && ki < 31; ki++)
+      p->name[ki] = kn[ki];
+    p->name[ki] = '\0';
+    int pi = 0;
+    for (; kp[pi] && pi < 31; pi++)
+      p->exe_path[pi] = kp[pi];
+    p->exe_path[pi] = '\0';
+  }
   p->live_threads = 0; /* P1: kernel tasks have no group ("0 elsewhere") */
   p->nice = -15;
   p->sched_prio = sched_nice_to_prio(p->nice);
@@ -1850,12 +2205,22 @@ static int process_create_kernel_internal(void (*entry)(void*), void *arg) {
 }
 
 int process_create_kernel(void (*entry)(void*), void *arg) {
-  return process_create_kernel_internal(entry, arg);
+  return process_create_kernel_internal(entry, arg, 0);
 }
 
 /* Alias kept for syscall-context callers (see process_create). */
 int process_create_kernel_nowait(void (*entry)(void*), void *arg) {
-  return process_create_kernel_internal(entry, arg);
+  return process_create_kernel_internal(entry, arg, 0);
+}
+
+int process_create_kernel_named(void (*entry)(void*), void *arg,
+                                const char *name) {
+  return process_create_kernel_internal(entry, arg, name);
+}
+
+int process_create_kernel_nowait_named(void (*entry)(void*), void *arg,
+                                       const char *name) {
+  return process_create_kernel_internal(entry, arg, name);
 }
 
 void save_context(struct process *p, struct trap_frame *tf) {
@@ -3133,7 +3498,8 @@ int sched_pick_next(uint32_t cpu, int hrt_boost) {
 /* Shared resume path for a task claimed by `cpu` (`next >= 0`).
  * Returns ONLY on x86_64 if enter_user_space pre-flight fails (enter_rv == 0),
  * in which case `next` is marked EXITED and `cpu`'s claim is cleared. */
-static void sched_resume_task(uint32_t cpu, int next, int ru_prev, int ru_vol) {
+static void sched_resume_task(uint32_t cpu, int next, int ru_prev, int ru_vol,
+                              uint64_t acct_out_t) {
   /* Keep IRQs disabled while cpu_current_pids[cpu] is set on the scheduler/boot
    * stack until enter_user_space() switches stacks and iretq/eret restores IF. */
   interrupts_disable();
@@ -3143,7 +3509,11 @@ static void sched_resume_task(uint32_t cpu, int next, int ru_prev, int ru_vol) {
 #endif
   if (ru_prev >= 0 && next != ru_prev)
     ru_count_switch_locked(ru_prev, ru_vol);
-  ru_slice_t0[cpu] = timer_get_us();
+  uint64_t resume_us = timer_get_us();
+  ru_slice_t0[cpu] = resume_us;
+  acct_switch_in_at(cpu, next, proc_table[next].tgid,
+                    (ru_prev >= 0 && next == ru_prev && ru_vol == 0),
+                    acct_out_t, resume_us);
   cpu_heartbeat_ms[cpu] = timer_get_ms();
   __atomic_store_n(&sched_last_pick_ms, cpu_heartbeat_ms[cpu], __ATOMIC_RELAXED);
   sched_tpc[cpu].trap_depth = 0;
@@ -3370,6 +3740,7 @@ static void sched_resume_task(uint32_t cpu, int next, int ru_prev, int ru_vol) {
 #ifdef __x86_64__
   uint64_t enter_rv = enter_user_space(&local_tf, target_sp);
   if (enter_rv == 0) {
+    (void)acct_switch_out_at(cpu, timer_get_us());
     __atomic_store_n(&proc_table[next].state, PROC_STATE_EXITED, __ATOMIC_RELEASE);
     set_current_process_pid(cpu, -1);
     return;
@@ -3476,6 +3847,7 @@ void schedule(struct trap_frame *tf, int is_yield) {
 
   int current_pid = __atomic_load_n(&cpu_current_pids[cpu], __ATOMIC_ACQUIRE);
   int ru_prev = -1, ru_vol = -1;
+  uint64_t acct_out_t = 0;
   int taken_elsewhere = 0;
   uint64_t park_d = 0;
 
@@ -3501,6 +3873,7 @@ void schedule(struct trap_frame *tf, int is_yield) {
 #endif
     if (!taken_elsewhere) {
       ru_charge_locked(cur, cpu);
+      acct_out_t = acct_switch_out_at(cpu, timer_get_us());
       ru_prev = current_pid;
       int cur_st = __atomic_load_n(&cur->state, __ATOMIC_ACQUIRE);
       if (cur_st == PROC_STATE_RUNNING)
@@ -3519,6 +3892,7 @@ void schedule(struct trap_frame *tf, int is_yield) {
 
       park_d = sched_finish_outgoing(cur, cpu, cur_st == PROC_STATE_RUNNING);
     } else {
+      (void)acct_switch_out_at(cpu, timer_get_us());
       set_current_process_pid(cpu, -1);
     }
   }
@@ -3575,8 +3949,9 @@ void schedule(struct trap_frame *tf, int is_yield) {
     hrt_boost = -1;
 
     if (next >= 0) {
-      sched_resume_task(cpu, next, ru_prev, ru_vol);
+      sched_resume_task(cpu, next, ru_prev, ru_vol, acct_out_t);
       ru_prev = -1;
+      acct_out_t = 0;
       continue; /* only reached if GB-245 pre-flight refused */
     }
 
@@ -3585,6 +3960,7 @@ void schedule(struct trap_frame *tf, int is_yield) {
       ru_count_switch_locked(ru_prev, ru_vol);
       ru_prev = -1;
     }
+    acct_out_t = 0;
     ru_slice_t0[cpu] = 0;
 
     uint64_t flags = spinlock_acquire_irqsave(&proc_lock);
@@ -4270,6 +4646,10 @@ void process_kill_group_sig(struct process *p, int sig) {
   kname[kn] = '\0';
   p->state = PROC_STATE_EXITED;
   sched_dequeue(p);
+  p->futex_uaddr = 0;
+  p->wake_ms = 0;
+  p->wake_us = 0;
+  file_select_forget(p->pid);
   /* Deliver the terminating-signal status (low byte) so a waiting parent
      can reap a kill with a signal-shaped status. */
   p->exit_status = sig & 0x7f;
@@ -4300,9 +4680,21 @@ void process_kill_group_sig(struct process *p, int sig) {
     sched_dequeue(m);
     m->futex_uaddr = 0;
     m->wake_ms = 0;
+    m->wake_us = 0;
     file_select_forget(m->pid);
   }
   p->live_threads = 0;
+  /* Reap already-exited children whose parent (this killed group) is now dead. */
+  for (int i = 1; i < MAX_PROCESSES; i++) {
+    struct process *ch = &proc_table[i];
+    if (!ch->is_thread && ch->parent_pid == kpid &&
+        ch->state == PROC_STATE_EXITED &&
+        (!process_still_running(i) || slot_claimed_only_by_halted_cpus(i))) {
+      proc_release_mem_locked(ch);
+      proc_set_free_locked(ch);
+      ch->exit_status = 0;
+    }
+  }
   /* P5 (D9.4/D5.3): run the unified reap delivery so a parent blocked in
      WAIT_CHILD learns of the death immediately -- the confirmed
      third-party-kill wakeup gap this design closes. */
@@ -4617,6 +5009,7 @@ struct process *process_exec_become_leader(struct process *grp,
   cur->live_threads = 0;
   file_select_forget(cur->pid);
   set_current_process_pid(cpu, grp->pid);
+  acct_update_run_pid(cpu, grp->pid, grp->pid);
   spinlock_release_irqrestore(&proc_lock, flags);
   return grp;
 }
@@ -4697,6 +5090,20 @@ int process_signal_directed(int pid, int sig, int directed) {
     }
     spinlock_release_irqrestore(&proc_lock, flags);
     return -ESRCH;
+  }
+  /* Protect kernel threads and the boot desktop/session root process from
+   * external user signals (killing a kernel thread frees its live EL1 stack;
+   * killing the desktop root tears down the entire session). */
+  if (target->is_kernel_process) {
+    spinlock_release_irqrestore(&proc_lock, flags);
+    return -EPERM;
+  }
+  if (g_protected_init_pid > 0 && target->pid == g_protected_init_pid) {
+    struct process *snd = current_process();
+    if (!snd || process_group(snd) != target) {
+      spinlock_release_irqrestore(&proc_lock, flags);
+      return -EPERM;
+    }
   }
   /* M6/L32: every process-directed signal with a resolved target, with the
      disposition the target actually has.  Boehm's GC treats pthread_kill's
@@ -6904,6 +7311,7 @@ void scheduler_finished(void) {
 
 void kernel_thread_exit_jump(void) {
   uint32_t cpu = get_cpuid();
+  (void)acct_switch_out_at(cpu, timer_get_us());
   longjmp(scheduler_return_ctx[cpu], 2);
 }
 
@@ -7087,6 +7495,9 @@ void start_scheduler(void) {
       __atomic_fetch_add(&cpus_seen_count, 1, __ATOMIC_SEQ_CST);
   }
 
+  /* Anchor the first 1-second telemetry window at scheduler start. */
+  sched_acct_tick();
+
   /* Seed the ownership heartbeats so the lost-owner reaper never sees a
      fresh bank (all zeroes) as 'stale' in the first idle rounds. */
   {
@@ -7236,7 +7647,7 @@ void start_scheduler(void) {
         reap_reported = 0;
         alive_reported = 0;
         noas_reported = 0;
-        sched_resume_task((int)cpu, next, -1, -1);
+        sched_resume_task((int)cpu, next, -1, -1, 0);
         continue;
       }
     }
@@ -8284,6 +8695,243 @@ uint64_t process_get_total_idle_ms(void) {
   }
   spinlock_release_irqrestore(&proc_lock, flags);
   return total;
+}
+
+void sched_acct_tick(void) {
+  if (!scheduler_started)
+    return;
+  uint64_t now = timer_get_us();
+  uint64_t ws = __atomic_load_n(&acct_win_start_us, __ATOMIC_ACQUIRE);
+  if (ws != 0 && (now <= ws || now - ws < ACCT_WINDOW_US))
+    return;
+  uint64_t f = spinlock_acquire_irqsave(&acct_lock);
+  acct_rollover_locked(timer_get_us());
+  spinlock_release_irqrestore(&acct_lock, f);
+}
+
+static void copy_cstr(char *dst, uint32_t cap, const char *src) {
+  if (!dst || cap == 0)
+    return;
+  uint32_t i = 0;
+  if (src) {
+    for (; i + 1 < cap && src[i]; i++)
+      dst[i] = src[i];
+  }
+  dst[i] = '\0';
+}
+
+int process_get_sysstat(struct sys_stat *out) {
+  if (!out)
+    return -EINVAL;
+  kmemset(out, 0, sizeof(*out));
+  sched_acct_tick();
+
+  /* Reclaim any off-CPU orphaned zombies / dead threads before reading
+   * physical frame counters so killed orphan memory drops out promptly.
+   * Only runs when called from a live scheduled context (not EL1 unit tests). */
+  if (current_process() != 0) {
+    uint64_t rflags = spinlock_acquire_irqsave(&proc_lock);
+    proc_reap_parked_locked();
+    spinlock_release_irqrestore(&proc_lock, rflags);
+  }
+
+  out->version = SYSSTAT_VERSION;
+  out->uptime_ms = timer_get_ms();
+
+  uint32_t ncpu = (uint32_t)process_get_num_cpus();
+  if (ncpu == 0) ncpu = 1;
+  if (ncpu > SYSSTAT_MAX_CPUS) ncpu = SYSSTAT_MAX_CPUS;
+  out->num_cpus = ncpu;
+
+  {
+    uint64_t total_f = (uint64_t)frame_total_count();
+    int used_i = frame_used_count();
+    uint64_t used_f = used_i > 0 ? (uint64_t)used_i : 0;
+    if (used_f > total_f) used_f = total_f;
+    out->mem_total_bytes = total_f * FRAME_SIZE;
+    out->mem_used_bytes = used_f * FRAME_SIZE;
+    out->mem_free_bytes = (total_f - used_f) * FRAME_SIZE;
+  }
+
+  uint32_t total_procs = 0;
+  uint32_t total_threads = 0;
+  uint32_t count = 0;
+  uint64_t pflags = spinlock_acquire_irqsave(&proc_lock);
+
+  for (int i = 1; i < MAX_PROCESSES; i++) {
+    struct process *p = &proc_table[i];
+    if (p->is_thread)
+      continue;
+    if (p->state == PROC_STATE_ALLOCATED || !process_group_alive_locked(p))
+      continue;
+
+    uint32_t tcnt = 1;
+    int32_t rep_state = p->state;
+    if (!p->is_kernel_process &&
+        (p->live_threads > 1 || p->state == PROC_STATE_THREAD_DONE)) {
+      uint32_t found = 0;
+      int32_t best_st = p->state;
+      for (int j = 1; j < MAX_PROCESSES; j++) {
+        struct process *m = &proc_table[j];
+        if (m->tgid != p->pid)
+          continue;
+        if (m->state == PROC_STATE_FREE || m->state == PROC_STATE_EXITED ||
+            m->state == PROC_STATE_THREAD_DONE || m->state == PROC_STATE_ALLOCATED)
+          continue;
+        found++;
+        if (m->state == PROC_STATE_RUNNING) {
+          best_st = PROC_STATE_RUNNING;
+        } else if (m->state == PROC_STATE_READY && best_st != PROC_STATE_RUNNING) {
+          best_st = PROC_STATE_READY;
+        } else if (best_st == PROC_STATE_THREAD_DONE) {
+          best_st = m->state;
+        }
+      }
+      if (found > 0) {
+        tcnt = found;
+        rep_state = best_st;
+      }
+    }
+
+    total_procs++;
+    total_threads += tcnt;
+
+    if (count < SYSSTAT_MAX_PROCS) {
+      struct sys_proc_stat *ent = &out->procs[count];
+      ent->pid = p->pid;
+      ent->parent_pid = p->parent_pid;
+      ent->state = rep_state;
+      ent->thread_count = tcnt;
+      ent->flags = 0;
+      if (p->is_kernel_process)
+        ent->flags |= SYSSTAT_PF_KERNEL | SYSSTAT_PF_PROTECTED;
+      if (g_protected_init_pid > 0 && p->pid == g_protected_init_pid)
+        ent->flags |= SYSSTAT_PF_PROTECTED;
+      if (p->abi_flags & PROC_FLAG_LINUX_ABI)
+        ent->flags |= SYSSTAT_PF_COMPAT;
+
+      if (p->name[0]) {
+        const char *bn = p->name;
+        for (const char *s = p->name; *s; s++) {
+          if (*s == '/' && s[1] != '\0')
+            bn = s + 1;
+        }
+        copy_cstr(ent->name, SYSSTAT_NAME_MAX, bn);
+      } else if (p->is_kernel_process) {
+        copy_cstr(ent->name, SYSSTAT_NAME_MAX, "[kernel]");
+      } else {
+        ent->name[0] = '\0';
+      }
+
+      if (p->exe_path[0]) {
+        copy_cstr(ent->exe_path, SYSSTAT_PATH_MAX, p->exe_path);
+      } else if (p->is_kernel_process) {
+        copy_cstr(ent->exe_path, SYSSTAT_PATH_MAX, "[kernel]");
+      } else if (p->name[0]) {
+        uint32_t pos = 0;
+        if (p->name[0] != '/')
+          ent->exe_path[pos++] = '/';
+        copy_cstr(ent->exe_path + pos, SYSSTAT_PATH_MAX - pos, p->name);
+      } else {
+        ent->exe_path[0] = '\0';
+      }
+
+      if (p->as) {
+        (void)vm_as_mem_stats(p->as, &ent->mem_bytes, &ent->mem_vsize_bytes);
+      } else if (p->phys_block_idx >= 0) {
+        ent->mem_bytes = USER_REGION_SIZE;
+        ent->mem_vsize_bytes = p->is_kernel_process ? 0 : USER_REGION_SIZE;
+      } else {
+        ent->mem_bytes = 0;
+        ent->mem_vsize_bytes = 0;
+      }
+      count++;
+    }
+  }
+
+  /* Populate CPU telemetry consistently under leaf acct_lock. */
+  {
+    uint64_t af = spinlock_acquire_irqsave(&acct_lock);
+    uint64_t now_us = timer_get_us();
+    out->sample_seq = acct_win_seq;
+    out->cpu_window_valid = (acct_win_seq > 0) ? 1u : 0u;
+    uint32_t total_pct = 0;
+    for (uint32_t c = 0; c < ncpu; c++) {
+      uint32_t cp = (c < MAX_CPUS) ? acct_cpu_last_pct_x10[c] : 0u;
+      if (cp > 1000u) cp = 1000u;
+      out->cpu_pct_x10[c] = cp;
+      total_pct += cp;
+    }
+    out->total_cpu_pct_x10 = total_pct;
+    uint32_t max_proc_pct = ncpu * 1000u;
+    for (uint32_t k = 0; k < count; k++) {
+      int pid = out->procs[k].pid;
+      uint32_t ppct = (acct_proc[pid].gen == acct_slot_gen[pid])
+                          ? acct_proc[pid].last_pct_x10 : 0u;
+      if (ppct > max_proc_pct) ppct = max_proc_pct;
+      out->procs[k].cpu_pct_x10 = ppct;
+      uint64_t ctime = acct_grp_us[pid];
+      for (int c = 0; c < MAX_CPUS; c++) {
+        if (acct_cpu[c].run_pid >= 0 && acct_cpu[c].run_tgid == pid &&
+            acct_cpu[c].slice_t0 > 0 && now_us > acct_cpu[c].slice_t0) {
+          ctime += now_us - acct_cpu[c].slice_t0;
+        }
+      }
+      out->procs[k].cpu_time_us = ctime;
+    }
+    spinlock_release_irqrestore(&acct_lock, af);
+  }
+
+  out->proc_count = count;
+  out->total_proc_count = total_procs;
+  out->thread_total_count = total_threads;
+  spinlock_release_irqrestore(&proc_lock, pflags);
+  return 0;
+}
+
+int process_sysstat_to_user(struct process *caller, uint64_t user_dst,
+                            uint64_t size) {
+  if (!user_dst || size < sizeof(struct sys_stat))
+    return -EINVAL;
+  if (!caller)
+    return -EINVAL;
+  struct process *grp = process_group(caller);
+  if (!grp)
+    return -EINVAL;
+  if (process_user_ok(caller, user_dst, sizeof(struct sys_stat), 1) != 0)
+    return -EFAULT;
+
+  ylock_acquire(&sysstat_buf_lock);
+  if (!sysstat_stage) {
+    int npages = (int)((sizeof(struct sys_stat) + FRAME_SIZE - 1) / FRAME_SIZE);
+    uint64_t phys = frame_alloc_contig(npages);
+    if (!phys) {
+      ylock_release(&sysstat_buf_lock);
+      return -ENOMEM;
+    }
+    sysstat_stage = (struct sys_stat *)phys_to_virt(phys);
+  }
+  int rc = process_get_sysstat(sysstat_stage);
+  if (rc == 0) {
+    if (grp->as) {
+      if (vm_kwrite(grp, user_dst, sysstat_stage,
+                    (int)sizeof(struct sys_stat)) != 0)
+        rc = -EFAULT;
+    } else {
+      if (process_user_ok(caller, user_dst, sizeof(struct sys_stat), 1) != 0) {
+        rc = -EFAULT;
+      } else {
+        uint64_t off = user_dst - USER_VIRT_BASE;
+        volatile uint8_t *dst =
+            (volatile uint8_t *)phys_to_virt(grp->user_phys_base + off);
+        const uint8_t *src = (const uint8_t *)sysstat_stage;
+        for (uint64_t i = 0; i < sizeof(struct sys_stat); i++)
+          dst[i] = src[i];
+      }
+    }
+  }
+  ylock_release(&sysstat_buf_lock);
+  return rc;
 }
 
 /* ------------------------------------------------------------------ */

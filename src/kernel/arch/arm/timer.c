@@ -61,7 +61,9 @@ uint64_t timer_get_ms(void) {
   // Prevent division by zero just in case
   if (freq == 0) return 0;
 
-  return (count * 1000) / freq;
+  uint64_t sec = count / freq;
+  uint64_t rem = count % freq;
+  return sec * 1000ULL + (rem * 1000ULL) / freq;
 }
 
 /**
@@ -74,7 +76,9 @@ uint64_t timer_get_us(void) {
   __asm__ volatile("mrs %0, cntpct_el0" : "=r"(count));
   __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
   if (freq == 0) return 0;
-  return (count * 1000000) / freq;
+  uint64_t sec = count / freq;
+  uint64_t rem = count % freq;
+  return sec * 1000000ULL + (rem * 1000000ULL) / freq;
 }
 
 /* No host steal accounting on ARM: cntpct_el0 is the physical counter of a

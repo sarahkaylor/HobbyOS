@@ -1627,6 +1627,34 @@ int vm_as_census(struct addr_space *as, int *nr, int *anon, int *stack,
   return 0;
 }
 
+int vm_as_mem_stats(struct addr_space *as, uint64_t *rss_bytes_out,
+                    uint64_t *vsize_bytes_out) {
+  if (!as || as->ver != AS_V2) {
+    if (rss_bytes_out) *rss_bytes_out = 0;
+    if (vsize_bytes_out) *vsize_bytes_out = 0;
+    return -1;
+  }
+  uint64_t fl = vm_lock_acq(__LINE__);
+  uint64_t vsize = 0;
+  int64_t fb_frames = 0;
+  int n = as->nr;
+  for (int i = 0; i < n; i++) {
+    const struct vm_region *r = &as->regions[i];
+    vsize += r->len;
+    if (r->kind == VMK_FB) {
+      fb_frames += (int64_t)(r->len / FRAME_SIZE);
+    }
+  }
+  int64_t res = as->resident_frames > 0 ? as->resident_frames : 0;
+  int64_t tbl = as->table_frames > 0 ? as->table_frames : 0;
+  vm_lock_rel(fl);
+  int64_t ram_frames = res - fb_frames;
+  if (ram_frames < 0) ram_frames = 0;
+  if (rss_bytes_out) *rss_bytes_out = (uint64_t)(ram_frames + tbl) * FRAME_SIZE;
+  if (vsize_bytes_out) *vsize_bytes_out = vsize;
+  return 0;
+}
+
 /* M6/L59: the region that begins at or above `va`, when it is within `limit`
  * bytes.  A fault in the hole immediately below a mapped region is either a
  * guard page or a stack that walked past its bottom, and the two numbers that
@@ -5027,7 +5055,8 @@ void vm_image_prefetch_autostart(struct addr_space *as) {
   args->file_size = fsize;
   args->start_cluster = cluster;
 
-  int kpid = process_create_kernel_nowait(v2_image_prefetch_task, args);
+  int kpid = process_create_kernel_nowait_named(v2_image_prefetch_task, args,
+                                                "[kprefetch]");
   if (kpid < 0) {
     uart_puts("[IMGPRF] pid=");
     print_int(pid);

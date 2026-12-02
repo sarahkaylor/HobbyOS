@@ -451,41 +451,42 @@ struct app_case {
   int (*funcheck)(const char *, const char *); /* post-key check (or 0)    */
   const char *what;         /* human-readable functional check description   */
   char quit;                /* in-app quit key; 0 => WM F4 close             */
+  int pixel_mode;           /* 1 => ESC ] X pixel window (no text capture)   */
 };
 
 static const struct app_case APPS[APP_COUNT] = {
   /* 0 */ { "FILES.BIN",   "Files",
     {"Path: ", "m=mounts", "Free: "},
     "\x01", files_check,
-    "down-arrow selection, drag & drop move, Enter opens a .TXT", 0 },
+    "down-arrow selection, drag & drop move, Enter opens a .TXT", 0, 0 },
   /* 1 */ { "CALC.BIN",    "Calculator",
     {"=== Calculator ===", "Memory: "},
-    "2\x04" "3=", calc_check, "2+3= shows \"> 5\"", 0 },
+    "2\x04" "3=", calc_check, "2+3= shows \"> 5\"", 0, 0 },
   /* 2 */ { "CLOCK.BIN",   "Clock",
     {"=== Clock ==="},
-    "", clock_check, "time string HH:MM:SS is rendered", 0 },
+    "", clock_check, "time string HH:MM:SS is rendered", 0, 0 },
   /* 3 */ { "SYSMON.BIN",  "SysMon",
-    {"=== System Monitor ===", "Uptime:", "APPS_T.BIN"},
-    "", 0, 0, 0 },
+    {0, 0, 0},
+    "", 0, 0, 0, 1 },
   /* 4 */ { "HEX.BIN",     "Hex Viewer",
     {"=== Hex Viewer ===", "No file open"},
-    "", 0, 0, 'q' },
+    "", 0, 0, 'q', 0 },
   /* 5 */ { "TASKS.BIN",   "Tasks",
     {"=== Tasks ===", "(no tasks yet - press a to add one)"},
-    "d", tasks_check, "'d' on the empty list shows the status line", 'q' },
+    "d", tasks_check, "'d' on the empty list shows the status line", 'q', 0 },
   /* 6 */ { "FIND.BIN",    "Find",
     {"=== Find ===", "Search: _", "Results: none yet"},
-    "unit\n", find_check, "typing \"unit\" + Enter finds UNIT.BIN", 0 },
+    "unit\n", find_check, "typing \"unit\" + Enter finds UNIT.BIN", 0, 0 },
   /* 7 */ { "DIFF.BIN",    "Diff",
     {"=== Diff ===", "Press Compare to diff"},
-    "c", diff_check, "'c' compare shows the +0/-0 summary", 0 },
+    "c", diff_check, "'c' compare shows the +0/-0 summary", 0, 0 },
   /* 8 */ { "NOTES.BIN",   "Notes",
     {"=== Notes ===", "(no notes - press n to create one)",
     "n=new  e=edit body"},
-   "", 0, 0, 0 },
+   "", 0, 0, 0, 0 },
   /* 9 */ { "UNIT.BIN",    "Unit Converter",
     {"=== Unit Converter ===", "From: 1 [m]      To: [ft]"},
-    "s", unit_check, "'s' swaps FROM/TO units", 0 },
+    "s", unit_check, "'s' swaps FROM/TO units", 0, 0 },
 };
 
 /* ====================================================================== */
@@ -521,6 +522,44 @@ static int fb_window_rendered(const struct window *w) {
     }
   }
   return ink >= 20; /* a couple of 8x8 glyphs worth of lit pixels */
+}
+
+/* Pixel-mode window verification: focused chrome + non-uniform graphical
+ * content (>= 4 distinct colors + rendered THEME_TEXT glyphs). */
+static int fb_pixel_window_rendered(const struct window *w) {
+  if (!w->pixel_mode) return 0;
+  if (graphics_get_pixel(w->x + 4, w->y + 4) != (uint32_t)THEME_SURFACE)
+    return 0;
+  if (graphics_get_pixel(w->x + 4, w->y + 17) != (uint32_t)THEME_ACCENT)
+    return 0;
+  if (graphics_get_pixel(w->x + 5, w->y + 26) != (uint32_t)THEME_SURFACE)
+    return 0;
+  int cx, cy, cw, ch;
+  wm_pixel_content_rect(w, &cx, &cy, &cw, &ch);
+  int x1 = cx + cw;
+  if (x1 > cx + 640) x1 = cx + 640;
+  int y1 = cy + ch;
+  if (y1 > cy + 360) y1 = cy + 360;
+  uint32_t seen[8];
+  int nseen = 0;
+  int ink = 0;
+  for (int y = cy; y < y1; y += 2) {
+    for (int x = cx; x < x1; x += 2) {
+      uint32_t px = graphics_get_pixel(x, y);
+      if (px == (uint32_t)THEME_TEXT) ink++;
+      if (nseen < 8) {
+        int found = 0;
+        for (int k = 0; k < nseen; k++) {
+          if (seen[k] == px) {
+            found = 1;
+            break;
+          }
+        }
+        if (!found) seen[nseen++] = px;
+      }
+    }
+  }
+  return nseen >= 4 && ink >= 10;
 }
 
 /* ====================================================================== */
@@ -695,6 +734,20 @@ static void apps_frame_tick(void) {
         if (!same_str(w->title, APPS[st_app].title)) {
           if (timed_out()) fail("launch", "window title never matched the app's title");
           keepalive_tick();
+          break;
+        }
+        if (APPS[st_app].pixel_mode) {
+          if (!w->pixel_mode) {
+            if (timed_out()) fail("launch", "app never opted into pixel mode");
+            keepalive_tick();
+            break;
+          }
+          if (!fb_pixel_window_rendered(w)) {
+            if (timed_out()) fail("render", "pixel window content not rendered");
+            keepalive_tick();
+            break;
+          }
+          st_stage = ST_QUIT;
           break;
         }
         for (int i = 0; i < 3; i++) {

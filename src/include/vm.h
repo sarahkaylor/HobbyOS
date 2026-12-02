@@ -456,6 +456,9 @@ struct vm_region *vm_region_above(struct addr_space *as, uint64_t va,
 int vm_as_census(struct addr_space *as, int *nr, int *anon, int *stack,
                  uint64_t *anon_bytes, uint64_t *biggest_anon,
                  uint64_t *resident, uint64_t *peak);
+/* Accurate per-AS resident RAM (excluding static VMK_FB mappings) + virtual bytes. */
+int vm_as_mem_stats(struct addr_space *as, uint64_t *rss_bytes_out,
+                    uint64_t *vsize_bytes_out);
 
 /* Split-aware removal of [base, base+len) (idempotent). */
 int vm_region_remove(struct addr_space *as, uint64_t base, uint64_t len);

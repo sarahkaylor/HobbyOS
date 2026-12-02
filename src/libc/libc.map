@@ -581,6 +581,7 @@
     syscall;
     sysconf;
     sysinfo;
+    sysstat;
     tan;
     tanhf;
     time;

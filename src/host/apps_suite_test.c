@@ -194,6 +194,7 @@ static int has(const char *hay, const char *needle) {
 static int starts_with(const char *s, const char *p) {
   return strncmp(s, p, strlen(p)) == 0;
 }
+__attribute__((unused))
 static int line_containing(const char *text, const char *needle,
                            char *out, int cap) {
   const char *p = text;
@@ -354,10 +355,11 @@ static int capture_into(char *out, int cap, void (*fn)(void)) {
 /* ====================================================================== */
 
 /* How a handler's return value maps to "a frame is coming". */
-#define MODE_RC     0   /* 1 == redraw (calc, clock, sysmon, hex, find,  */
+#define MODE_RC     0   /* 1 == redraw (calc, clock, hex, find,          */
 /*             diff, notes, unit)                */
 #define MODE_BITS   1   /* files: FS_ACT_REDRAW == bit 0                 */
 #define MODE_ALWAYS 2   /* tasks: the loop re-renders after every event  */
+#define MODE_PIXEL  3   /* sysmon: ESC ] X pixel-mode graphical window   */
 
 struct app_ops {
   const char *name;         /* short name used in check labels          */
@@ -386,7 +388,20 @@ struct app_ops {
 static int send_files(const struct gui_event *ev)  { return fs_handle_event(&FS, ev); }
 static int send_calc(const struct gui_event *ev)   { return calc_handle_event(ev); }
 static int send_clock(const struct gui_event *ev)  { return clk_handle_event(ev); }
-static int send_sysmon(const struct gui_event *ev) { return sm_handle_event(ev); }
+static int send_sysmon(const struct gui_event *ev) {
+  sm_dirty = 0;
+  if (!ev) return 0;
+  if (ev->type == GUI_EV_ESC) sm_handle_key(SM_KEY_ESC);
+  else if (ev->type == GUI_EV_CHAR) sm_handle_key(ev->ch);
+  else if (ev->type == GUI_EV_UP) sm_handle_key(SM_KEY_UP);
+  else if (ev->type == GUI_EV_DOWN) sm_handle_key(SM_KEY_DOWN);
+  else if (ev->type == GUI_EV_LEFT) sm_handle_key(SM_KEY_LEFT);
+  else if (ev->type == GUI_EV_RIGHT) sm_handle_key(SM_KEY_RIGHT);
+  else if (ev->type == GUI_EV_MENU) sm_handle_menu(ev->menu, ev->item);
+  else if (ev->type == GUI_EV_MOUSE)
+    sm_handle_mouse_press(ev->x, ev->y, ev->button);
+  return sm_dirty;
+}
 static int send_hex(const struct gui_event *ev)    { return hex_handle_event(ev); }
 static int send_tasks(const struct gui_event *ev)  { return tasks_handle_event(&tasks_state, &tasks_list, ev); }
 static int send_find(const struct gui_event *ev)   { return find_handle_event(&FIND, ev); }
@@ -408,7 +423,11 @@ static void render_tasks_now(void) { tasks_render(&tasks_state, &tasks_list); }
 static int rend_files(char *o, int c)  { return fs_render(o, c, &FS); }
 static int rend_calc(char *o, int c)   { return calc_render(o, c); }
 static int rend_clock(char *o, int c)  { return clk_render(o, c); }
-static int rend_sysmon(char *o, int c) { return sm_render(o, c); }
+static int rend_sysmon(char *o, int c) {
+  (void)o;
+  (void)c;
+  return 0;
+}
 static int rend_hex(char *o, int c)    { return hex_render(o, c); }
 static int rend_tasks(char *o, int c)  { return capture_into(o, c, render_tasks_now); }
 static int rend_find(char *o, int c)   { return find_render(o, c, &FIND); }
@@ -429,10 +448,11 @@ static void reset_calc(void) {
 }
 static void reset_clock(void) { clk_init(); }
 static void reset_sysmon(void) {
-  g_list.selected = 0;
-  g_list.top = 0;
-  g_sort_mode = SYSMON_SORT_PID;
-  g_have_prev = 0;
+  sm_reset_state();
+  sm_sysstat_hook = sysstat;
+  sm_kill_hook = kill;
+  sm_self_pid = -1;
+  sm_on_geometry(0, 0, 880, 560);
   sm_refresh();
 }
 static void reset_hex(void) { hex_close_file(); }
@@ -537,15 +557,15 @@ static const struct app_ops APPS[] = { {   /* 0: files */
     "12:00:00", "September 2026",
     2, 0, 1, 1
   },
-  {   /* 3: sysmon */
+  {   /* 3: sysmon (pixel-mode graphical Task Manager) */
     "sysmon", "SysMon", "[APP] SYSMON started\n",
-    "=== System Monitor ===\n",
-    "k=kill  r=refresh  arrows=scroll",
+    "\033]X 880;560~",
+    "\033]P 1~",
     suite_sysmon_main, send_sysmon, reset_sysmon, rend_sysmon, 0,
-    MODE_RC, 'z',
-    "r",
-    "DESKTOP.BIN", "Uptime: 00:00:12",
-    2, 0, 1, 1
+    MODE_PIXEL, 'z',
+    "\033]G 0;0;640;400~\033[E~2\033[D~",
+    "\033]X 880;560~", "\033]F~",
+    0, 1, 0, 0
   },
   {   /* 4: hex */
     "hex", "Hex Viewer", "[APP] HEX started\n",
@@ -730,6 +750,55 @@ static void suite_invariants(const struct app_ops *o) {
   int n1, n2, rc;
   const char *nm = o->name;
 
+  if (o->mode == MODE_PIXEL) {
+    /* Pixel-mode app invariants: deterministic non-uniform pixel frames and
+     * no-op on ESC / unknown key / unknown menu / right click. */
+    const int pw = 640, ph = 400;
+    size_t bytes = (size_t)pw * (size_t)ph * sizeof(uint32_t);
+    uint32_t *p1 = (uint32_t *)malloc(bytes);
+    uint32_t *p2 = (uint32_t *)malloc(bytes);
+    CHECKF(p1 != NULL && p2 != NULL, "[%s] pixel invariant buffers allocated", nm);
+    if (!p1 || !p2) {
+      free(p1);
+      free(p2);
+      return;
+    }
+    o->reset();
+    sm_render_pixels(p1, pw, ph);
+    sm_render_pixels(p2, pw, ph);
+    int non_bg = 0;
+    for (size_t k = 0; k < (size_t)pw * (size_t)ph; k++) {
+      if (p1[k] != p1[0]) non_bg++;
+    }
+    CHECKF(non_bg > 500, "[%s] renders non-uniform graphical pixels", nm);
+    CHECKF(memcmp(p1, p2, bytes) == 0,
+           "[%s] two pixel renders of the same state are byte-identical", nm);
+
+    rc = o->send(&EV_TYPE(GUI_EV_ESC));
+    sm_render_pixels(p2, pw, ph);
+    CHECKF(rc == 0 && memcmp(p1, p2, bytes) == 0,
+           "[%s] ESC leaves pixel view unchanged", nm);
+
+    rc = o->send(&EV_CHAR(o->unknown_ch));
+    sm_render_pixels(p2, pw, ph);
+    CHECKF(rc == 0 && memcmp(p1, p2, bytes) == 0,
+           "[%s] an unknown key leaves pixel view unchanged", nm);
+
+    rc = o->send(&EV_MENU(7, 9));
+    sm_render_pixels(p2, pw, ph);
+    CHECKF(rc == 0 && memcmp(p1, p2, bytes) == 0,
+           "[%s] an unknown menu index leaves pixel view unchanged", nm);
+
+    rc = o->send(&EV_MOUSE(3, 3, 2));
+    sm_render_pixels(p2, pw, ph);
+    CHECKF(rc == 0 && memcmp(p1, p2, bytes) == 0,
+           "[%s] a right click leaves pixel view unchanged", nm);
+
+    free(p1);
+    free(p2);
+    return;
+  }
+
   o->reset();
   n1 = o->render(r1, (int)sizeof r1);
   CHECKF(n1 > 0, "[%s] renders a non-empty screen before any input", nm);
@@ -785,6 +854,33 @@ static void suite_wire(const struct app_ops *o) {
   int off, flen, i;
 
   o->reset();
+  if (o->mode == MODE_PIXEL) {
+    char want_title_sp[128];
+    snprintf(want_title_sp, sizeof want_title_sp, "\033]T %s~", o->title);
+    mock_read_dir_reset();
+    mock_sysinfo_override_reset();
+
+    run_app(o, "\033", &a, 0);
+    run_app(o, "\033", &b, 0);
+
+    CHECKF(has(a.out, want_title_sp),
+           "[%s] startup sets the window title on the wire", nm);
+    CHECKF(has(a.out, o->marker), "[%s] startup prints its console marker", nm);
+    CHECKF(has(a.out, o->banner), "[%s] startup opts into pixel mode", nm);
+    CHECKF(has(a.out, o->legend), "[%s] startup enables pointer events", nm);
+    CHECKF(a.len == b.len && memcmp(a.out, b.out, (size_t)a.len) == 0,
+           "[%s] two identical runs print byte-identical output", nm);
+
+    run_app(o, o->script, &sc, 10);
+    CHECKF(has(sc.out, o->expect0),
+           "[%s] scripted pixel run emits \"%s\"", nm, o->expect0);
+    CHECKF(has(sc.out, o->expect1),
+           "[%s] scripted pixel run flushes frame \"%s\"", nm, o->expect1);
+    CHECKF(WIFEXITED(sc.status) && WEXITSTATUS(sc.status) == 0,
+           "[%s] ESC [ D ~ exits cleanly with status 0", nm);
+    return;
+  }
+
   snprintf(want_title, sizeof want_title, "\033]T%s~", o->title);
 
   /* The mock world is per-app deterministic: a previous app's scripted
@@ -1162,12 +1258,7 @@ static void suite_clock_interaction(void) {
 static int fake_kill_calls = 0;
 static int fake_kill_pid = -1;
 static int fake_kill_sig = -1;
-static int fake_kill_confirm = 1;
 
-static int sysmon_fake_confirm(const char *title, const char *msg) {
-  (void)title; (void)msg;
-  return fake_kill_confirm;
-}
 static int sysmon_fake_kill(int pid, int sig) {
   fake_kill_calls++;
   fake_kill_pid = pid;
@@ -1176,90 +1267,73 @@ static int sysmon_fake_kill(int pid, int sig) {
 }
 
 static void suite_sysmon_interaction(void) {
-  static char out[8192], row[256];
-
-  section("sysmon: injected system values, selection, kill and sort");
+  section("sysmon: graphical telemetry, tabs, sorting, selection & End Task");
   reset_sysmon();
-  sm_render(out, (int)sizeof out);
-  CHECK(has(out, "PID  NAME             STATE"),
-        "sysmon: the process table header is rendered");
-  CHECK(has(out, "DESKTOP.BIN") && has(out, "EDITOR.BIN") && has(out, "SHELL"),
-        "sysmon: lists the injected process table");
-  CHECK(has(out, "Uptime: 00:00:12") && has(out, "CPUs: 4"),
-        "sysmon: shows the injected uptime and CPU count");
-  CHECK(has(out, "Mem: 24.0M/64.0M"),
-        "sysmon: shows the injected memory totals");
-  CHECK(has(out, "CPU ["), "sysmon: draws the CPU bar");
 
-  /* Injection through the compat sysinfo override. */
-  mock_sysinfo_mem_enabled = 1;
-  mock_sysinfo_mem_total = 100ULL * 1024 * 1024;
-  mock_sysinfo_mem_free = 50ULL * 1024 * 1024;
-  sm_refresh();
-  sm_render(out, (int)sizeof out);
-  CHECK(has(out, "Mem: 50.0M/100.0M"),
-        "sysmon: a different injected memory value changes the screen");
-  {
-    char bar[64];
-    gui_bar(bar, SYSMON_BAR_WIDTH, 50);
-    CHECK(has(out, bar), "sysmon: the memory bar reflects the injected 50%");
+  CHECK(sm_have_stat == 1 && sm_online_cpus() >= 4,
+        "sysmon: loads SMP telemetry via sysstat()");
+  CHECK(sm_proc_count > 0, "sysmon: populates live process table");
+  CHECK(sm_active_tab == SM_TAB_PERF,
+        "sysmon: opens on Performance (Resource Graphs) tab");
+
+  /* Switch to Processes tab via key '2' */
+  sm_handle_key('2');
+  CHECK(sm_active_tab == SM_TAB_PROCS,
+        "sysmon: '2' switches to Processes tab");
+
+  /* Navigate with Down arrow & sort by Name */
+  int first_pid = sm_selected_pid();
+  if (sm_proc_count > 1) {
+    sm_handle_key(SM_KEY_DOWN);
+    CHECK(sm_selected == 1 && sm_selected_pid() != first_pid,
+          "sysmon: down arrow moves process selection");
   }
-  mock_sysinfo_mem_enabled = 0;
+  int tracked_pid = sm_selected_pid();
+  sm_set_sort(SM_SORT_NAME, 1);
+  CHECK(sm_sort_col == SM_SORT_NAME && sm_selected_pid() == tracked_pid,
+        "sysmon: sorting by Name preserves selection by PID");
 
-  /* CPU% from two injected samples: 10s elapsed, 0s idle -> 100%. */
-  mock_sysinfo_cpu_enabled = 1;
-  g_have_prev = 0;
-  mock_sysinfo_cpu_uptime = 20000;
-  mock_sysinfo_cpu_idle = 4000;
-  sm_refresh();
-  mock_sysinfo_cpu_uptime = 30000;
-  mock_sysinfo_cpu_idle = 4000;
-  sm_refresh();
-  sm_render(out, (int)sizeof out);
-  CHECK(has(out, "100%"), "sysmon: CPU% comes from two injected samples");
-  mock_sysinfo_override_reset();
-
-  /* Selection via arrows and clicks. */
-  reset_sysmon();
-  sm_handle_event(&EV_TYPE(GUI_EV_DOWN));
-  sm_render(out, (int)sizeof out);
-  CHECK(g_list.selected == 1, "sysmon: the down arrow moves the selection");
-  CHECK(line_containing(out, "EDITOR.BIN", row, sizeof row) && has(row, " <"),
-        "sysmon: the selected row carries the ' <' marker");
-  sm_handle_event(&EV_MOUSE(0, SYSMON_LIST_TOP_ROW + 2, 1));
-  CHECK(g_list.selected == 2, "sysmon: a left click selects the clicked process row");
-
-  /* Kill path through the injected hooks. */
+  /* End Task in-window confirmation flow via injectable kill hook */
   {
-    sysmon_confirm_fn saved_confirm = g_confirm;
-    sysmon_kill_fn saved_kill = g_kill;
-    g_confirm = sysmon_fake_confirm;
-    g_kill = sysmon_fake_kill;
+    sm_kill_fn saved_kill = sm_kill_hook;
+    sm_kill_hook = sysmon_fake_kill;
     fake_kill_calls = 0;
-    fake_kill_confirm = 0;
-    sm_handle_event(&EV_CHAR('k'));
-    CHECK(fake_kill_calls == 0, "sysmon: a declined kill never signals");
-    fake_kill_confirm = 1;
-    sm_handle_event(&EV_CHAR('k'));
-    CHECK(fake_kill_calls == 1 && fake_kill_pid == 3 && fake_kill_sig == 9,
-          "sysmon: a confirmed kill SIGKILLs the selected pid");
-    g_confirm = saved_confirm;
-    g_kill = saved_kill;
+
+    /* Pick a non-protected user process */
+    int target_idx = -1;
+    for (int i = 0; i < sm_proc_count; i++) {
+      const struct sys_proc_stat *p = sm_proc_at(i);
+      if (p && sm_can_end_proc(p, 0)) {
+        target_idx = i;
+        break;
+      }
+    }
+    CHECK(target_idx >= 0, "sysmon: mock process list has a killable process");
+    if (target_idx >= 0) {
+      sm_selected = target_idx;
+      int want_pid = sm_selected_pid();
+      sm_handle_key('k');
+      CHECK(sm_confirm_open == 1 && sm_confirm_pid == want_pid,
+            "sysmon: 'k' opens in-window End Task confirmation");
+      sm_handle_key('n');
+      CHECK(sm_confirm_open == 0 && fake_kill_calls == 0,
+            "sysmon: declining confirmation never signals");
+      sm_handle_key(SM_KEY_DELETE);
+      sm_handle_key('\r');
+      CHECK(sm_confirm_open == 0 && fake_kill_calls == 1 &&
+            fake_kill_pid == want_pid && fake_kill_sig == 9,
+            "sysmon: confirming End Task sends SIGKILL to selected PID");
+    }
+    sm_kill_hook = saved_kill;
   }
 
-  /* Sort toggle keeps the selection and reorders the listing. */
-  reset_sysmon();
-  g_list.selected = 2;                       /* SHELL, last by pid */
-  sm_handle_event(&EV_MENU(0, 2));
-  CHECK(g_sort_mode == SYSMON_SORT_NAME,
-        "sysmon: the Sort menu item flips to name order");
-  sm_render(out, (int)sizeof out);
-  CHECK(has(out, " <"), "sysmon: the selection survives the re-sort");
-  sm_handle_event(&EV_MENU(0, 2));
-  CHECK(g_sort_mode == SYSMON_SORT_PID,
-        "sysmon: a second Sort flips back to pid order");
-  CHECK(sm_handle_event(&EV_MENU(9, 9)) == 0,
-        "sysmon: an unknown menu index is ignored");
+  /* Native menu navigation */
+  sm_handle_menu(0, 0);
+  CHECK(sm_active_tab == SM_TAB_PERF,
+        "sysmon: Monitor > Performance switches back to graphs");
+  sm_handle_menu(9, 9);
+  CHECK(sm_active_tab == SM_TAB_PERF,
+        "sysmon: unknown menu index is ignored");
 }
 
 /* ---- 4. hex ---------------------------------------------------------- */

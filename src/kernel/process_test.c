@@ -8,6 +8,7 @@
 #include "fs.h"
 #include "program_loader.h"
 #include "timer.h"
+#include "frame.h"
 
 extern void uart_puts(const char* s);
 
@@ -1706,6 +1707,342 @@ static void test_sched_outgoing_claim_held_until_enqueued(void) {
 #endif
 }
 
+static int pt_streq(const char *a, const char *b) {
+  if (!a || !b) return 0;
+  while (*a && *b) {
+    if (*a != *b) return 0;
+    a++;
+    b++;
+  }
+  return *a == *b;
+}
+
+static const struct sys_proc_stat *pt_find_proc(const struct sys_stat *st,
+                                                int pid) {
+  for (uint32_t i = 0; i < st->proc_count; i++) {
+    if (st->procs[i].pid == pid)
+      return &st->procs[i];
+  }
+  return 0;
+}
+
+static struct sys_stat *pt_alloc_sysstat(uint64_t *phys_out, int *npages_out) {
+  int np = (int)((sizeof(struct sys_stat) + FRAME_SIZE - 1) / FRAME_SIZE);
+  uint64_t ph = frame_alloc_contig(np);
+  if (phys_out) *phys_out = ph;
+  if (npages_out) *npages_out = np;
+  return ph ? (struct sys_stat *)phys_to_virt(ph) : 0;
+}
+
+static void pt_free_sysstat(uint64_t phys, int npages) {
+  if (!phys) return;
+  for (int i = 0; i < npages; i++)
+    frame_free(phys + (uint64_t)i * FRAME_SIZE);
+}
+
+static void test_sysstat_abi_and_memory(void) {
+  tests_run++;
+  uart_puts("  Running test_sysstat_abi_and_memory...\n");
+
+  EXPECT_EQ((int)sizeof(struct sys_proc_stat), 336);
+  EXPECT_EQ((int)sizeof(struct sys_stat), 43144);
+
+  uint64_t sph = 0;
+  int snp = 0;
+  struct sys_stat *st = pt_alloc_sysstat(&sph, &snp);
+  EXPECT_EQ((st != 0), 1);
+  if (!st) return;
+
+  EXPECT_EQ(process_get_sysstat(st), 0);
+  EXPECT_EQ((int)st->version, (int)SYSSTAT_VERSION);
+  EXPECT_EQ((st->num_cpus >= 4), 1);
+  EXPECT_EQ((st->mem_total_bytes > 0), 1);
+  EXPECT_EQ((st->mem_used_bytes + st->mem_free_bytes == st->mem_total_bytes), 1);
+
+  int pid = process_create_v2();
+  EXPECT_EQ((pid > 0), 1);
+  struct process *p = process_get_pcb(pid);
+  EXPECT_EQ((p != 0 && p->as != 0), 1);
+  p->state = PROC_STATE_READY;
+  p->cwd[0] = '/';
+  p->cwd[1] = 'h';
+  p->cwd[2] = 'o';
+  p->cwd[3] = 'm';
+  p->cwd[4] = 'e';
+  p->cwd[5] = '\0';
+  extern void set_exe_path(struct process *p, const char *path);
+  set_exe_path(p, "./../usr//bin/../SYSMON.BIN");
+  EXPECT_EQ(pt_streq(p->exe_path, "/usr/SYSMON.BIN"), 1);
+
+  /* Baseline RSS of empty AS_V2. */
+  EXPECT_EQ(process_get_sysstat(st), 0);
+  const struct sys_proc_stat *e0 = pt_find_proc(st, pid);
+  EXPECT_EQ((e0 != 0), 1);
+  EXPECT_EQ(pt_streq(e0->exe_path, "/usr/SYSMON.BIN"), 1);
+  uint64_t rss0 = e0 ? e0->mem_bytes : 0;
+
+  /* Map 16 private pages (64 KiB) in HEAP and verify RSS increases by >= 64 KiB. */
+  EXPECT_EQ(vm_region_insert(p->as, USER_HEAP_BASE_V2, 16ULL * FRAME_SIZE,
+                             VM_PROT_READ | VM_PROT_WRITE, VMK_HEAP,
+                             VM_MAP_PRIVATE, 0, 0), 0);
+  for (int i = 0; i < 16; i++) {
+    uint64_t fr = frame_alloc_zeroed();
+    EXPECT_EQ((fr != 0), 1);
+    EXPECT_EQ(vm_map_page(p->as, USER_HEAP_BASE_V2 + (uint64_t)i * FRAME_SIZE,
+                          fr, VM_PROT_READ | VM_PROT_WRITE, VMK_HEAP), 0);
+  }
+  EXPECT_EQ(process_get_sysstat(st), 0);
+  const struct sys_proc_stat *e1 = pt_find_proc(st, pid);
+  EXPECT_EQ((e1 != 0), 1);
+  uint64_t rss1 = e1 ? e1->mem_bytes : 0;
+  EXPECT_EQ((rss1 >= rss0 + 16ULL * FRAME_SIZE), 1);
+
+  /* Mapping a static VMK_FB region must NOT inflate process RAM RSS by USER_FB_SIZE. */
+  EXPECT_EQ(vm_region_insert(p->as, USER_FB_BASE_V2, 1024ULL * FRAME_SIZE,
+                             VM_PROT_READ | VM_PROT_WRITE, VMK_FB,
+                             VM_MAP_SHARED, 0, 0), 0);
+  for (int i = 0; i < 1024; i++) {
+    EXPECT_EQ(vm_map_page(p->as, USER_FB_BASE_V2 + (uint64_t)i * FRAME_SIZE,
+                          0x40000000ULL + (uint64_t)i * FRAME_SIZE,
+                          VM_PROT_READ | VM_PROT_WRITE, VMK_FB), 0);
+  }
+  EXPECT_EQ(process_get_sysstat(st), 0);
+  const struct sys_proc_stat *e2 = pt_find_proc(st, pid);
+  EXPECT_EQ((e2 != 0), 1);
+  uint64_t rss2 = e2 ? e2->mem_bytes : 0;
+  /* Table frames may add at most a few pages; static 4 MiB FB is excluded. */
+  EXPECT_EQ((rss2 < rss1 + 32ULL * FRAME_SIZE), 1);
+
+  /* Slot reuse must clear stale exe_path. */
+  process_free(pid);
+  int pid2 = process_create_v2();
+  EXPECT_EQ((pid2 > 0), 1);
+  struct process *p2 = process_get_pcb(pid2);
+  EXPECT_EQ((p2 != 0 && p2->exe_path[0] == '\0'), 1);
+  process_free(pid2);
+
+  pt_free_sysstat(sph, snp);
+}
+
+static void test_sysstat_cpu_window_math(void) {
+  tests_run++;
+  uart_puts("  Running test_sysstat_cpu_window_math...\n");
+
+  uint64_t sph = 0;
+  int snp = 0;
+  struct sys_stat *st = pt_alloc_sysstat(&sph, &snp);
+  EXPECT_EQ((st != 0), 1);
+  if (!st) return;
+
+  int p1 = process_create_v2();
+  int p2 = process_create_v2();
+  EXPECT_EQ((p1 > 0 && p2 > 0), 1);
+  struct process *pcb1 = process_get_pcb(p1);
+  struct process *pcb2 = process_get_pcb(p2);
+  pcb1->state = PROC_STATE_READY;
+  pcb2->state = PROC_STATE_READY;
+
+  /* Add a secondary thread to group p1 to test 2-core parallel 200% accounting. */
+  int t1 = process_create();
+  EXPECT_EQ((t1 > 0), 1);
+  struct process *tcb1 = process_get_pcb(t1);
+  tcb1->is_thread = 1;
+  tcb1->tgid = p1;
+  tcb1->state = PROC_STATE_READY;
+  pcb1->live_threads = 2;
+
+  /* Start clean at t = 1,000,000 us. */
+  sched_acct_test_reset(1000000ULL);
+  EXPECT_EQ(process_get_sysstat(st), 0);
+  EXPECT_EQ((int)st->cpu_window_valid, 0);
+  EXPECT_EQ((int)st->sample_seq, 0);
+
+  /* Window 1 [1.0s, 2.0s]: cpu0 runs p1 for 500ms, cpu1 runs p2 for 250ms. */
+  sched_acct_test_switch_in(0, p1, p1, 1000000ULL);
+  sched_acct_test_switch_out(0, 1500000ULL);
+  sched_acct_test_switch_in(1, p2, p2, 1000000ULL);
+  sched_acct_test_switch_out(1, 1250000ULL);
+  sched_acct_test_rollover(2000000ULL);
+
+  EXPECT_EQ(process_get_sysstat(st), 0);
+  EXPECT_EQ((int)st->cpu_window_valid, 1);
+  EXPECT_EQ((int)st->sample_seq, 1);
+  EXPECT_EQ((int)st->cpu_pct_x10[0], 500);
+  EXPECT_EQ((int)st->cpu_pct_x10[1], 250);
+  EXPECT_EQ((int)st->cpu_pct_x10[2], 0);
+  EXPECT_EQ((int)st->cpu_pct_x10[3], 0);
+  EXPECT_EQ((int)st->total_cpu_pct_x10, 750);
+  const struct sys_proc_stat *ep1 = pt_find_proc(st, p1);
+  const struct sys_proc_stat *ep2 = pt_find_proc(st, p2);
+  EXPECT_EQ((ep1 != 0 && ep2 != 0), 1);
+  EXPECT_EQ((int)ep1->cpu_pct_x10, 500);
+  EXPECT_EQ((int)ep1->thread_count, 2);
+  EXPECT_EQ((int)ep2->cpu_pct_x10, 250);
+
+  /* Window 2 [2.0s, 3.0s]: p1 + t1 run continuously across boundary on 2 cores -> 200%. */
+  sched_acct_test_switch_in(0, p1, p1, 2000000ULL);
+  sched_acct_test_switch_in(1, t1, p1, 2000000ULL);
+  sched_acct_test_rollover(3000000ULL);
+
+  EXPECT_EQ(process_get_sysstat(st), 0);
+  EXPECT_EQ((int)st->sample_seq, 2);
+  EXPECT_EQ((int)st->cpu_pct_x10[0], 1000);
+  EXPECT_EQ((int)st->cpu_pct_x10[1], 1000);
+  EXPECT_EQ((int)st->total_cpu_pct_x10, 2000);
+  ep1 = pt_find_proc(st, p1);
+  ep2 = pt_find_proc(st, p2);
+  EXPECT_EQ((int)ep1->cpu_pct_x10, 2000);
+  EXPECT_EQ((int)ep2->cpu_pct_x10, 0);
+
+  /* Window 3 [3.0s, 4.0s]: both threads stop at 3.5s -> 50% each = 100% total, no bleed. */
+  sched_acct_test_switch_out(0, 3500000ULL);
+  sched_acct_test_switch_out(1, 3500000ULL);
+  sched_acct_test_rollover(4000000ULL);
+
+  EXPECT_EQ(process_get_sysstat(st), 0);
+  EXPECT_EQ((int)st->sample_seq, 3);
+  EXPECT_EQ((int)st->cpu_pct_x10[0], 500);
+  EXPECT_EQ((int)st->cpu_pct_x10[1], 500);
+  EXPECT_EQ((int)st->total_cpu_pct_x10, 1000);
+  ep1 = pt_find_proc(st, p1);
+  EXPECT_EQ((int)ep1->cpu_pct_x10, 1000);
+
+  /* Window 4 [4.0s, 5.0s]: pure idle -> 0%. */
+  sched_acct_test_rollover(5000000ULL);
+  EXPECT_EQ(process_get_sysstat(st), 0);
+  EXPECT_EQ((int)st->sample_seq, 4);
+  EXPECT_EQ((int)st->total_cpu_pct_x10, 0);
+  ep1 = pt_find_proc(st, p1);
+  EXPECT_EQ((int)ep1->cpu_pct_x10, 0);
+
+  /* Window 5 [5.0s, 6.0s]: 100%-busy process migrates mid-window across 2 cores
+   * with both cores rounding down independently (400.4 + 599.4 tenths = 999.8).
+   * Largest-remainder apportionment must yield total == sum == 1000 >= proc. */
+  sched_acct_test_switch_in(0, p1, p1, 5000000ULL);
+  sched_acct_test_switch_out(0, 5400400ULL);
+  sched_acct_test_switch_in(1, p1, p1, 5400400ULL);
+  sched_acct_test_switch_out(1, 5999800ULL);
+  sched_acct_test_rollover(6000000ULL);
+  EXPECT_EQ(process_get_sysstat(st), 0);
+  EXPECT_EQ((int)st->sample_seq, 5);
+  ep1 = pt_find_proc(st, p1);
+  EXPECT_EQ((ep1 != 0), 1);
+  EXPECT_EQ((int)ep1->cpu_pct_x10, 1000);
+  EXPECT_EQ((int)st->total_cpu_pct_x10, 1000);
+  EXPECT_EQ((int)(st->cpu_pct_x10[0] + st->cpu_pct_x10[1]), 1000);
+  EXPECT_EQ((st->total_cpu_pct_x10 >= ep1->cpu_pct_x10), 1);
+
+  /* Window 6 [6.0s, 7.0s]: 4-core fractional drift (333.4 tenths x 4 = 1333.6
+   * -> 1334; naive per-core rounding would lose 2 tenths at 1332). */
+  if (st->num_cpus >= 4) {
+    for (uint32_t c = 0; c < 4; c++) {
+      sched_acct_test_switch_in(c, p1, p1, 6000000ULL);
+      sched_acct_test_switch_out(c, 6333400ULL);
+    }
+    sched_acct_test_rollover(7000000ULL);
+    EXPECT_EQ(process_get_sysstat(st), 0);
+    EXPECT_EQ((int)st->sample_seq, 6);
+    ep1 = pt_find_proc(st, p1);
+    EXPECT_EQ((int)ep1->cpu_pct_x10, 1334);
+    EXPECT_EQ((int)st->total_cpu_pct_x10, 1334);
+    uint32_t csum = st->cpu_pct_x10[0] + st->cpu_pct_x10[1] +
+                    st->cpu_pct_x10[2] + st->cpu_pct_x10[3];
+    EXPECT_EQ((int)csum, 1334);
+  }
+
+  /* Verify basename stripping in ent->name while preserving full exe_path. */
+  {
+    const char *path = "/XHOBBY.BIN";
+    int k = 0;
+    for (; path[k]; k++) {
+      pcb2->name[k] = path[k];
+      pcb2->exe_path[k] = path[k];
+    }
+    pcb2->name[k] = '\0';
+    pcb2->exe_path[k] = '\0';
+    EXPECT_EQ(process_get_sysstat(st), 0);
+    ep2 = pt_find_proc(st, p2);
+    EXPECT_EQ((ep2 != 0), 1);
+    EXPECT_EQ(pt_streq(ep2->name, "XHOBBY.BIN"), 1);
+    EXPECT_EQ(pt_streq(ep2->exe_path, "/XHOBBY.BIN"), 1);
+  }
+
+  /* Reset accounting and clean up test PCBs. */
+  sched_acct_test_reset(1ULL);
+  tcb1->is_thread = 0;
+  tcb1->tgid = t1;
+  pcb1->live_threads = 1;
+  process_free(t1);
+  process_free(p1);
+  process_free(p2);
+  pt_free_sysstat(sph, snp);
+}
+
+static void test_kill_protection_and_cleanup(void) {
+  tests_run++;
+  uart_puts("  Running test_kill_protection_and_cleanup...\n");
+
+  uint64_t sph = 0;
+  int snp = 0;
+  struct sys_stat *st = pt_alloc_sysstat(&sph, &snp);
+  EXPECT_EQ((st != 0), 1);
+  if (!st) return;
+
+  /* Kernel thread cannot be killed via process_signal(). */
+  int kpid = process_create();
+  EXPECT_EQ((kpid > 0), 1);
+  struct process *kp = process_get_pcb(kpid);
+  kp->is_kernel_process = 1;
+  kp->state = PROC_STATE_READY;
+  process_set_kernel_name(kpid, "[ktest]");
+  kp->exe_path[0] = '\0';
+  EXPECT_EQ(process_signal(kpid, HO_SIGKILL), -EPERM);
+  EXPECT_EQ(kp->state, PROC_STATE_READY);
+
+  EXPECT_EQ(process_get_sysstat(st), 0);
+  const struct sys_proc_stat *ke = pt_find_proc(st, kpid);
+  EXPECT_EQ((ke != 0), 1);
+  EXPECT_EQ((ke->flags & (SYSSTAT_PF_KERNEL | SYSSTAT_PF_PROTECTED)),
+            (SYSSTAT_PF_KERNEL | SYSSTAT_PF_PROTECTED));
+  EXPECT_EQ(pt_streq(ke->exe_path, "[kernel]"), 1);
+
+  /* Protected init process cannot be killed externally via process_signal(). */
+  int ipid = process_create_v2();
+  EXPECT_EQ((ipid > 0), 1);
+  struct process *ip = process_get_pcb(ipid);
+  ip->state = PROC_STATE_READY;
+  process_set_protected_init(ipid);
+  EXPECT_EQ(process_signal(ipid, HO_SIGKILL), -EPERM);
+  EXPECT_EQ(ip->state, PROC_STATE_READY);
+  EXPECT_EQ(process_get_sysstat(st), 0);
+  const struct sys_proc_stat *ie = pt_find_proc(st, ipid);
+  EXPECT_EQ((ie != 0), 1);
+  EXPECT_EQ((ie->flags & SYSSTAT_PF_PROTECTED) != 0, 1);
+  EXPECT_EQ((ie->flags & SYSSTAT_PF_KERNEL) == 0, 1);
+  process_set_protected_init(0);
+
+  /* Normal user process is killed cleanly, wake/futex cleared, removed from sysstat. */
+  int upid = process_create_v2();
+  EXPECT_EQ((upid > 0), 1);
+  struct process *up = process_get_pcb(upid);
+  up->state = PROC_STATE_BLOCKED;
+  up->wake_ms = 999999ULL;
+  up->futex_uaddr = USER_HEAP_BASE_V2;
+  EXPECT_EQ(process_signal(upid, HO_SIGKILL), 0);
+  EXPECT_EQ(up->state, PROC_STATE_EXITED);
+  EXPECT_EQ(up->exit_status, HO_SIGKILL);
+  EXPECT_EQ((int)up->wake_ms, 0);
+  EXPECT_EQ((int)up->futex_uaddr, 0);
+  EXPECT_EQ(process_get_sysstat(st), 0);
+  EXPECT_EQ((pt_find_proc(st, upid) == 0), 1);
+
+  kp->is_kernel_process = 0;
+  process_free(kpid);
+  process_free(ipid);
+  process_free(upid);
+  pt_free_sysstat(sph, snp);
+}
+
 void process_test_suite(void) {
   uart_puts("process_test_suite:\n");
   vm_arch_restore_kernel(); /* P1 (S5): v1-context tests run on the kernel table */
@@ -1740,6 +2077,9 @@ void process_test_suite(void) {
   test_sched_affinity_validation_and_steal();
   test_sched_thread_inheritance();
   test_sched_outgoing_claim_held_until_enqueued();
+  test_sysstat_abi_and_memory();
+  test_sysstat_cpu_window_math();
+  test_kill_protection_and_cleanup();
 }
 
 #endif // KERNEL_MODE_UNIT_TEST

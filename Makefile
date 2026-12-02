@@ -819,6 +819,7 @@ MATH_T_BIN = $(OBJ_DIR)/math_test.bin
 # (pthread.c is archived there) so they exercise the crt0 TLS bootstrap.
 THRD_T_BIN = $(OBJ_DIR)/thrd_test.bin
 TLS_T_BIN = $(OBJ_DIR)/tls_test.bin
+SYSSTAT_T_BIN = $(OBJ_DIR)/sysstat_test.bin
 # F2.2/F2.3: DNS resolver acceptance over the real network stack.
 DNSTST_BIN = $(OBJ_DIR)/dns_test.bin
 # F2.4 (browser.md): minimal C++ runtime acceptance.  CXXSMOKE.BIN is
@@ -1033,7 +1034,7 @@ FIND_BIN = $(OBJ_DIR)/find.bin
 DIFF_BIN = $(OBJ_DIR)/diff.bin
 NOTES_BIN = $(OBJ_DIR)/notes.bin
 UNIT_BIN = $(OBJ_DIR)/unit.bin
-DESKTOP_APP_NAMES = files calc clock sysmon hex tasks find diff notes unit
+DESKTOP_APP_NAMES = files calc clock hex tasks find diff notes unit
 DESKTOP_APP_BINS = $(FILES_BIN) $(CALC_BIN) $(CLOCK_BIN) $(SYSMON_BIN) $(HEX_BIN) $(TASKS_BIN) $(FIND_BIN) $(DIFF_BIN) $(NOTES_BIN) $(UNIT_BIN)
 # Common link objects for GUI applications (libc + allocator + toolkit + dialogs)
 GUI_APP_OBJS = $(OBJ_DIR)/user_libc.o $(OBJ_DIR)/user_malloc.o $(OBJ_DIR)/libc_string.o $(OBJ_DIR)/user_gui.o $(OBJ_DIR)/user_dialog.o $(OBJ_DIR)/user_filedialog.o
@@ -1675,6 +1676,14 @@ $(OBJ_DIR)/tls_test.o: src/user/tls_test.c $(USER_LIBC) $(USER_HDRS) src/libc/cr
 $(TLS_T_BIN): $(OBJ_DIR)/tls_test.o $(OBJ_DIR)/libc.a
 	$(LD) -T src/user/linker.ld -e _start -o $(OBJ_DIR)/tls_test.elf $(OBJ_DIR)/tls_test.o $(OBJ_DIR)/libc.a
 	$(OBJCOPY) -O binary $(OBJ_DIR)/tls_test.elf $(TLS_T_BIN)
+$(OBJ_DIR)/sysstat_test.o: src/user/sysstat_test.c $(USER_LIBC) $(USER_HDRS) src/include/sysstat.h src/libc/crt0.c
+	@mkdir -p $(OBJ_DIR)
+	$(CC) $(USER_CFLAGS) -c $< -o $@
+$(SYSSTAT_T_BIN): $(OBJ_DIR)/sysstat_test.o $(OBJ_DIR)/libc.a
+	$(LD) -T src/user/linker.ld -e _start -o $(OBJ_DIR)/sysstat_test.elf $(OBJ_DIR)/sysstat_test.o $(OBJ_DIR)/libc.a
+	$(OBJCOPY) -O binary $(OBJ_DIR)/sysstat_test.elf $(SYSSTAT_T_BIN)
+$(SYSSTAT_T_BIN): .EXTRA_PREREQS += src/user/linker.ld
+disk.img: $(SYSSTAT_T_BIN)
 
 # L8 WK-1 (WebKit JSC shell libc/OS prerequisites): same crt0 + libc.a link
 # as THRD_T/TLS_T.  WK1C_T.BIN asserts the clocks (SYS_GETTIME row 87),
@@ -2443,6 +2452,15 @@ endef
 
 $(foreach app,$(DESKTOP_APP_NAMES),$(eval $(call DESKTOP_APP_RULE,$(app))))
 
+# --- SysMon: graphical Task Manager (pixel-mode window + wsurf) ---------
+$(OBJ_DIR)/sysmon.o: src/user/sysmon.c src/include/sysstat.h $(USER_HDRS) $(USER_LIBC)
+	@mkdir -p $(OBJ_DIR)
+	$(CC) $(USER_CFLAGS) -c $< -o $@
+
+$(SYSMON_BIN): $(OBJ_DIR)/sysmon.o $(OBJ_DIR)/user_libc.o $(OBJ_DIR)/user_malloc.o $(OBJ_DIR)/libc_string.o $(OBJ_DIR)/user_wsurf.o
+	$(LD) -T src/user/linker.ld -o $(OBJ_DIR)/sysmon.elf $^
+	$(OBJCOPY) -O binary $(OBJ_DIR)/sysmon.elf $(SYSMON_BIN)
+
 # --- xcalc: the X11 support library's reference application -------------
 # Links the library (x11_xlib_*.o, see the rule above) instead of the GUI
 # toolkit; binary lands on disk as /XCALC.BIN (8.3).
@@ -3101,6 +3119,7 @@ endif
 	$(call STG_PUT,$(CXXSMOKE_BIN),/CXXSMOKE.BIN)
 	$(call STG_PUT,$(THRD_T_BIN),/THRD_T.BIN)
 	$(call STG_PUT,$(TLS_T_BIN),/TLS_T.BIN)
+	$(call STG_PUT,$(SYSSTAT_T_BIN),/SYSTAT_T.BIN)
 	$(call STG_PUT,$(WK1C_T_BIN),/WK1C_T.BIN)
 	$(call STG_PUT,$(CXX_T_BIN),/CXX_T.BIN)
 	$(call STG_PUT,$(CXX_RTTI_T_BIN),/RTTI_T.BIN)
@@ -3748,8 +3767,8 @@ obj/host_desktop_input_test.o obj/host_desktop_term_test.o obj/host_nano_term_te
 # sources), so it is built directly from src/host/apps_suite_test.c.
 # Run from a scratch cwd: tasks/notes persist TODO.TXT / NOTES.TXT there.
 APPS_SUITE_TEST = apps_suite_test_host
-$(APPS_SUITE_TEST): src/host/apps_suite_test.c src/host/compat.c src/user/gui.c src/user/dialog.c src/user/filedialog.c $(HOST_TEST_COMMON_DEPS)
-	$(HOST_CC) -Isrc/include $(HOST_CFLAGS) src/host/apps_suite_test.c src/host/compat.c src/user/gui.c src/user/dialog.c src/user/filedialog.c -o $@
+$(APPS_SUITE_TEST): src/host/apps_suite_test.c src/user/sysmon.c src/include/sysstat.h src/host/compat.c src/user/gui.c src/user/dialog.c src/user/filedialog.c src/user/graphics/wsurf.c $(HOST_TEST_COMMON_DEPS)
+	$(HOST_CC) -Isrc/include $(HOST_CFLAGS) src/host/apps_suite_test.c src/host/compat.c src/user/gui.c src/user/dialog.c src/user/filedialog.c src/user/graphics/wsurf.c -o $@
 
 # NFS protocol codecs against real nfsd fixtures (src/host/nfs_fixtures.h,
 # regenerated with tools/capture_nfs_fixtures.py).  Single TU with the kernel
@@ -4632,7 +4651,15 @@ endef
 
 $(foreach app,$(DESKTOP_APP_NAMES),$(eval $(call HOST_APP_TEST_RULE,$(app))))
 
-HOST_APP_TEST_BINS = $(foreach app,$(DESKTOP_APP_NAMES),$(app)_test_host)
+# SysMon graphical Task Manager host test (pixel renderer + wsurf + compat)
+obj/host_sysmon_test.o: src/host/sysmon_test.c src/user/sysmon.c src/include/sysstat.h src/user_include/*.h src/user_include/graphics/*.h $(HOST_TEST_COMMON_DEPS)
+	@mkdir -p obj
+	$(HOST_CC) -Isrc/include $(HOST_CFLAGS) -c $< -o $@
+
+sysmon_test_host: obj/host_sysmon_test.o obj/host_compat.o obj/host_user_graphics_wsurf.o
+	$(HOST_CC) -o $@ $^
+
+HOST_APP_TEST_BINS = $(foreach app,$(DESKTOP_APP_NAMES),$(app)_test_host) sysmon_test_host
 
 # --- T4 differential compat-syscall parity (gaming swarm, ABI worker) ---
 # src/host/t4_parity.sh races the same probe (src/host/t4_compat_probe.c) as

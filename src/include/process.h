@@ -4,6 +4,7 @@
 #include "lock.h"
 #include "trap.h"
 #include "pidmask.h"
+#include "sysstat.h"
 #include <stdint.h>
 
 /* L12 (M2/M7): 64 slots could not hold the measured RimWorld process
@@ -1027,6 +1028,10 @@ int sys_readargv(struct process *p, int idx, char *buf, int size);
 // Create a kernel thread running in EL1t.
 int process_create_kernel(void (*entry)(void*), void *arg);
 int process_create_kernel_nowait(void (*entry)(void*), void *arg);
+int process_create_kernel_named(void (*entry)(void*), void *arg,
+                                const char *name);
+int process_create_kernel_nowait_named(void (*entry)(void*), void *arg,
+                                       const char *name);
 
 /* --- P1 (p1-threads-design.md): threads, futex-lite, TLS register ------ */
 
@@ -1249,6 +1254,22 @@ int process_get_info_list(struct sys_procinfo* list, int max_procs);
 int process_get_live_count(void);
 int process_get_num_cpus(void);
 uint64_t process_get_total_idle_ms(void);
+int process_pid_alive(int pid);
+
+/* SMP last-full-1-second telemetry accounting + SYS_SYSSTAT (113). */
+void sched_acct_tick(void);
+int process_get_sysstat(struct sys_stat *out);
+int process_sysstat_to_user(struct process *caller, uint64_t user_dst,
+                            uint64_t size);
+void process_set_kernel_name(int pid, const char *name);
+void process_set_protected_init(int pid);
+int process_get_protected_init(void);
+#ifdef KERNEL_MODE_UNIT_TEST
+void sched_acct_test_reset(uint64_t start_us);
+void sched_acct_test_switch_in(uint32_t cpu, int pid, int tgid, uint64_t now_us);
+void sched_acct_test_switch_out(uint32_t cpu, uint64_t now_us);
+void sched_acct_test_rollover(uint64_t now_us);
+#endif
 
 /* F1.5 (FPU, ARM64): per-process FPSIMD context (src/kernel/arch/arm/fpu.s).
  * fpu_save captures q0-q31 + FPCR + FPSR into a 528-byte area;
@@ -1417,7 +1438,7 @@ int sys_readenv(struct process *p, int idx, char *buf, int size);
  * (-ENOENT, -ENOEXEC, -EFAULT, -EBADF, -EAGAIN, -ENOMEM). */
 #define HO_SPAWN_EX_MAX_MAP 8
 struct ho_spawn_ex {
-  char filename[32];
+  char filename[SYSSTAT_PATH_MAX];
   int caller_pid;
   char argvblob[HO_EXEC_ARGV_LEN]; /* proc_marshal_argv layout */
   int argc;

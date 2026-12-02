@@ -15,6 +15,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../include/sysstat.h"
 #include "malloc.h"
 /* errno.h (in-tree, src/include) is the errno source on the bare-metal
  * targets. Under HOST_TEST the compiler resolves "errno.h" to glibc's, whose
@@ -279,6 +280,7 @@ extern "C" {
   };
 
   int sysinfo(int cmd, void *buf, int size);
+  int sysstat(struct sys_stat *out, size_t size);
   int unlink(const char *filename);
   int rename(const char *oldname, const char *newname);
 

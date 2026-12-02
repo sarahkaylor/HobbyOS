@@ -1347,7 +1347,7 @@ extern int load_and_run_program_in_scheduler_args(const char *filename, int stdi
 extern struct process *process_get_pcb(int pid);
 
 struct sys_spawn_args {
-  char filename[32];
+  char filename[SYSSTAT_PATH_MAX];
   int stdin_fd;
   int stdout_fd;
   int stderr_fd;
@@ -1393,7 +1393,7 @@ static void sys_spawn(struct trap_frame *tf) {
     return;
   }
 
-  char kfile[32];
+  char kfile[SYSSTAT_PATH_MAX];
   if (u_strcpy((const char *)tf->regs[5], kfile, sizeof kfile)) { /* L73 */
     /* SEC-OBS-A: pid indexes spawn_args_pool; refuse a corrupt/out-of-range
      * pid before writing through it. */
@@ -1404,7 +1404,7 @@ static void sys_spawn(struct trap_frame *tf) {
 
     struct sys_spawn_args *args = &spawn_args_pool[caller->pid];
     int i = 0;
-    while (kfile[i] && i < 31) {
+    while (kfile[i] && i < (int)sizeof(args->filename) - 1) {
       args->filename[i] = kfile[i];
       i++;
     }
@@ -1440,9 +1440,9 @@ static void sys_spawn(struct trap_frame *tf) {
     caller->state = PROC_STATE_WAIT_SPAWN;
     spinlock_release_irqrestore(&proc_lock, flags);
 
-    extern int process_create_kernel_nowait(void (*entry)(void*), void *arg);
     extern uint64_t timer_get_ms(void);
-    int wpid = process_create_kernel_nowait(sys_spawn_worker, args);
+    int wpid = process_create_kernel_nowait_named(sys_spawn_worker, args,
+                                                  "[kspawn]");
     /* GB-057: this used to retry the worker slot for up to ~30 minutes
        (18000 x 100 ms) of HOT SPIN on the calling CPU.  Under the boot
        test wave the process table is legitimately full, and every spawn
@@ -1464,9 +1464,9 @@ static void sys_spawn(struct trap_frame *tf) {
       for (volatile int spin = 0; spin < 400000; spin++) {
         if (timer_get_ms() - t0 >= 10u) break;
       }
-      wpid = process_create_kernel_nowait(sys_spawn_worker, args);
-      if (wpid >= 0)
-        break;
+      wpid = process_create_kernel_nowait_named(sys_spawn_worker, args,
+                                                "[kspawn]");
+      if (wpid >= 0) break;
       int free_now = process_free_slots();
       uint64_t now = timer_get_ms();
       if (free_now != free_before) {
@@ -1546,7 +1546,7 @@ static void sys_spawn_ex(struct trap_frame *tf) {
   }
   /* L73: the path is a user string; copy it through vm_user_read, never with
      a raw NUL scan that can walk off the end of its region. */
-  char kpath[32];
+  char kpath[SYSSTAT_PATH_MAX];
   if (!u_strcpy((const char *)tf->regs[5], kpath, sizeof kpath)) {
     tf->regs[0] = (uint64_t)(int64_t)-EFAULT;
     return;
@@ -1571,7 +1571,7 @@ static void sys_spawn_ex(struct trap_frame *tf) {
 
   struct ho_spawn_ex *ex = &spawn_ex_pool[caller->pid];
   int i = 0;
-  while (kpath[i] && i < 31) {
+  while (kpath[i] && i < (int)sizeof(ex->filename) - 1) {
     ex->filename[i] = kpath[i];
     i++;
   }
@@ -1618,9 +1618,9 @@ static void sys_spawn_ex(struct trap_frame *tf) {
   caller->state = PROC_STATE_WAIT_SPAWN;
   spinlock_release_irqrestore(&proc_lock, flags);
 
-  extern int process_create_kernel_nowait(void (*entry)(void*), void *arg);
   extern uint64_t timer_get_ms(void);
-  int wpid = process_create_kernel_nowait(sys_spawn_ex_worker, ex);
+  int wpid = process_create_kernel_nowait_named(sys_spawn_ex_worker, ex,
+                                                "[kspawn]");
   /* GB-057: same circular wait as sys_spawn — see the comment there.
      Wait while the free-slot count moves, give up on a stall or budget. */
   uint64_t t_start = timer_get_ms();
@@ -1631,9 +1631,9 @@ static void sys_spawn_ex(struct trap_frame *tf) {
     for (volatile int spin = 0; spin < 400000; spin++) {
       if (timer_get_ms() - t0 >= 10u) break;
     }
-    wpid = process_create_kernel_nowait(sys_spawn_ex_worker, ex);
-    if (wpid >= 0)
-      break;
+    wpid = process_create_kernel_nowait_named(sys_spawn_ex_worker, ex,
+                                              "[kspawn]");
+    if (wpid >= 0) break;
     int free_now = process_free_slots();
     uint64_t now = timer_get_ms();
     if (free_now != free_before) {
@@ -2429,8 +2429,7 @@ static void sys_kill(struct trap_frame *tf) {
   int pid = (int)tf->regs[5]; // rdi
   int sig = (int)tf->regs[4]; // rsi
   if (sig == 0) {
-    struct process *p = process_get_pcb(pid);
-    if (p && p->state != PROC_STATE_FREE && p->state != PROC_STATE_EXITED) {
+    if (process_pid_alive(pid)) {
       tf->regs[0] = 0; // rax
     } else {
       tf->regs[0] = -ESRCH;
@@ -3776,6 +3775,9 @@ void sync_lower_handler_c(struct trap_frame *tf) {
     sys_chmod(tf);
   } else if (syscall_num == SYS_LSTAT) {
     sys_lstat(tf);
+  } else if (syscall_num == SYS_SYSSTAT) {
+    tf->regs[0] = (uint64_t)(int64_t)process_sysstat_to_user(
+        current_process(), tf->regs[5], tf->regs[4]);
   } else if (syscall_num == SYS_POWEROFF) {
     extern int nv_gsp_unload(void);
     extern void halt(void);
@@ -5417,6 +5419,7 @@ static void general_interrupt_inner(struct trap_frame *tf) {
     if (cpu == 0) {
       // The PIT is the global time base and is wired to the boot core only.
       timer_reload();
+      sched_acct_tick();
 
       /* M6/L59: 5 s thread census, [THRS] (docs/rimworld-launch-log.md §46).
          The 600 s run climbs in live threads and dies at ~410 s; the curve is

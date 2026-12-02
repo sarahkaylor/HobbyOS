@@ -589,6 +589,18 @@ int mock_sysinfo_mounts_enabled = 0;
 struct sys_mountinfo mock_sysinfo_mounts[8];
 int mock_sysinfo_mount_count = 0;
 
+int mock_sysstat_enabled = 0;
+int mock_sysstat_result = 0;
+struct sys_stat mock_sysstat_data;
+static uint64_t mock_sysstat_seq = 0;
+
+void mock_sysstat_override_reset(void) {
+  mock_sysstat_enabled = 0;
+  mock_sysstat_result = 0;
+  memset(&mock_sysstat_data, 0, sizeof(mock_sysstat_data));
+  mock_sysstat_seq = 0;
+}
+
 void mock_sysinfo_override_reset(void) {
   mock_sysinfo_mem_enabled = 0;
   mock_sysinfo_cpu_enabled = 0;
@@ -600,6 +612,7 @@ void mock_sysinfo_override_reset(void) {
   mock_sysinfo_proc_count = 0;
   mock_sysinfo_mounts_enabled = 0;
   mock_sysinfo_mount_count = 0;
+  mock_sysstat_override_reset();
 }
 
 int sysinfo(int cmd, void *buf, int size) {
@@ -703,6 +716,78 @@ int sysinfo(int cmd, void *buf, int size) {
     return n;
   }
   return -1;
+}
+
+int sysstat(struct sys_stat *out, size_t size) {
+  if (!out || size < sizeof(*out)) {
+    errno = EINVAL;
+    return -1;
+  }
+  if (mock_sysstat_enabled) {
+    if (mock_sysstat_result < 0) {
+      errno = -mock_sysstat_result;
+      return -1;
+    }
+    *out = mock_sysstat_data;
+    return 0;
+  }
+  memset(out, 0, sizeof(*out));
+  mock_sysstat_seq++;
+  out->version = SYSSTAT_VERSION;
+  out->num_cpus = 4;
+  out->cpu_window_valid = 1;
+  out->cpu_pct_x10[0] = 350;
+  out->cpu_pct_x10[1] = 200;
+  out->cpu_pct_x10[2] = 150;
+  out->cpu_pct_x10[3] = 100;
+  out->total_cpu_pct_x10 = 800;
+  out->uptime_ms = 12345;
+  out->sample_seq = mock_sysstat_seq;
+  out->mem_total_bytes = 256ULL * 1024 * 1024;
+  out->mem_used_bytes = 96ULL * 1024 * 1024;
+  out->mem_free_bytes = 160ULL * 1024 * 1024;
+  out->proc_count = 3;
+  out->total_proc_count = 3;
+  out->thread_total_count = 3;
+
+  out->procs[0].pid = 1;
+  out->procs[0].parent_pid = -1;
+  out->procs[0].state = 3;
+  out->procs[0].flags = SYSSTAT_PF_PROTECTED;
+  out->procs[0].thread_count = 1;
+  out->procs[0].cpu_pct_x10 = 250;
+  out->procs[0].cpu_time_us = 3000000ULL;
+  out->procs[0].mem_bytes = 8ULL * 1024 * 1024;
+  out->procs[0].mem_vsize_bytes = 16ULL * 1024 * 1024;
+  snprintf(out->procs[0].name, sizeof(out->procs[0].name), "DESKTOP.BIN");
+  snprintf(out->procs[0].exe_path, sizeof(out->procs[0].exe_path),
+           "/DESKTOP.BIN");
+
+  out->procs[1].pid = 2;
+  out->procs[1].parent_pid = 1;
+  out->procs[1].state = 2;
+  out->procs[1].flags = 0;
+  out->procs[1].thread_count = 1;
+  out->procs[1].cpu_pct_x10 = 400;
+  out->procs[1].cpu_time_us = 1800000ULL;
+  out->procs[1].mem_bytes = 4ULL * 1024 * 1024;
+  out->procs[1].mem_vsize_bytes = 12ULL * 1024 * 1024;
+  snprintf(out->procs[1].name, sizeof(out->procs[1].name), "EDITOR.BIN");
+  snprintf(out->procs[1].exe_path, sizeof(out->procs[1].exe_path),
+           "/EDITOR.BIN");
+
+  out->procs[2].pid = 3;
+  out->procs[2].parent_pid = 1;
+  out->procs[2].state = 5;
+  out->procs[2].flags = 0;
+  out->procs[2].thread_count = 1;
+  out->procs[2].cpu_pct_x10 = 150;
+  out->procs[2].cpu_time_us = 450000ULL;
+  out->procs[2].mem_bytes = 2ULL * 1024 * 1024;
+  out->procs[2].mem_vsize_bytes = 10ULL * 1024 * 1024;
+  snprintf(out->procs[2].name, sizeof(out->procs[2].name), "SH.BIN");
+  snprintf(out->procs[2].exe_path, sizeof(out->procs[2].exe_path), "/SH.BIN");
+  return 0;
 }
 
 /* GB-173: the host desktop tests link desktop.c without libc.c, so the weak
