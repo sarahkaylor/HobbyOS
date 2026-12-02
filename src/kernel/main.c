@@ -42,6 +42,8 @@ extern int virtio_net_irq;
 extern int virtio_gpu_irq;
 void virtio_gpu_handle_irq(void);
 void virtio_gpu_arm_wait_park(void);
+extern int virtio_snd_irq_vector;
+void virtio_snd_handle_irq(void);
 #endif
 extern void smp_init(void);
 extern void mmu_init_core(void);
@@ -74,6 +76,9 @@ void irq_handler_c(struct trap_frame *tf) {
 #ifndef __x86_64__
   } else if (intid == (uint32_t)virtio_gpu_irq) {
     virtio_gpu_handle_irq();
+  } else if (virtio_snd_irq_vector != -1 &&
+             intid == (uint32_t)virtio_snd_irq_vector) {
+    virtio_snd_handle_irq();
 #endif
   } else if (intid >= 48 && intid <= 79) {
     extern void virtio_input_handle_irq(int irq);

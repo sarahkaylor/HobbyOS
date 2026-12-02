@@ -2791,8 +2791,13 @@ static void irq_dispatch_inner(struct trap_frame *tf) {
   } else {
     extern int virtio_net_irq;
     extern void virtio_net_handle_irq(void);
+    extern int virtio_snd_irq_vector;
+    extern void virtio_snd_handle_irq(void);
     if (intid == (uint32_t)virtio_net_irq) {
       virtio_net_handle_irq();
+    } else if (virtio_snd_irq_vector != -1 &&
+               intid == (uint32_t)virtio_snd_irq_vector) {
+      virtio_snd_handle_irq();
     } else if (intid >= 48 && intid <= 79) {
       extern void virtio_input_handle_irq(int irq);
       virtio_input_handle_irq(intid);
