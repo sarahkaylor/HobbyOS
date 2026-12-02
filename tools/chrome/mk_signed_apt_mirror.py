@@ -118,8 +118,13 @@ def synthesize_n_minus_1_deb(src_deb: str, out_deb: str, new_version: str) -> st
             raise RuntimeError("No Version: field in control file")
         with open(ctrl, "w", encoding="utf-8") as f:
             f.write("\n".join(out_lines) + "\n")
-        # Use fast gzip compression so repackaging a 150MB Chrome .deb takes seconds
-        subprocess.run(["dpkg-deb", "-Zgzip", "-z1", "-b", ex, out_deb], check=True)
+        # Use fast gzip compression so repackaging a 150MB Chrome .deb takes seconds;
+        # --root-owner-group keeps root:root ownership when run non-root and DEVNULL keeps stdout clean.
+        subprocess.run(
+            ["dpkg-deb", "--root-owner-group", "-Zgzip", "-z1", "-b", ex, out_deb],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
     return out_deb
 
 
@@ -155,7 +160,11 @@ def make_synthetic_test_deb(out_deb: str, arch: str, version: str) -> None:
         os.chmod(bin_p, 0o755)
         os.symlink("/opt/google/chrome/hobbyos-test-version",
                    os.path.join(pkg, "usr", "bin", "hobbyos-chrome-testpkg"))
-        subprocess.run(["dpkg-deb", "-Zgzip", "-b", pkg, out_deb], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(
+            ["dpkg-deb", "--root-owner-group", "-Zgzip", "-b", pkg, out_deb],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
 
 
 def build_repo(repo_dir: str, gnupghome: str, debs: list[str], arches: list[str], uri_base: str) -> None:
