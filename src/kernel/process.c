@@ -218,7 +218,13 @@ extern void arch_fpu_reset(struct process *p);
 #endif
 
 // Process table
+#ifdef __x86_64__
+/* Gate C2: frame-backed on x86_64 so 2048 PCB slots (~26 MiB) live in a whole
+ * 32 MiB frame-pool block rather than static kernel .bss (CP_KHOLE_HI). */
+static struct process *proc_table;
+#else
 static struct process proc_table[MAX_PROCESSES];
+#endif
 /* GB-217: counted "process_create_v2: no address space" failures. */
 static int gb217_noas;
 
@@ -687,24 +693,62 @@ static void kmemset(void *dst, uint8_t val, uint64_t n) {
 #ifdef __x86_64__
 _Static_assert(FDT_SLOT_BYTES * MAX_PROCESSES <= FRAME_BLOCK_SIZE,
                "the fd tables must fit one frame block");
+_Static_assert((uint64_t)sizeof(struct process) * MAX_PROCESSES <= FRAME_BLOCK_SIZE,
+               "proc_table must fit one frame block");
+_Static_assert((uint64_t)sizeof(struct ho_spawn_ex) * MAX_PROCESSES < FRAME_BLOCK_SIZE,
+               "spawn_ex_pool must fit inside spawn_block");
+static int proc_block = -1;
+static int spawn_block = -1;
 static int fdt_block = -1; /* the block of the first process_init() */
-static void process_fdt_alloc(void) {
-  if (fdt_block >= 0) {
-    uint64_t lo = frame_block_base_phys(fdt_block);
+
+static int process_reserve_or_alloc_block(int *blk_slot, const char *what) {
+  if (*blk_slot >= 0) {
+    uint64_t lo = frame_block_base_phys(*blk_slot);
     frame_reserve_range(lo, lo + FRAME_BLOCK_SIZE);
   } else {
-    fdt_block = frame_block_alloc_first_free();
+    *blk_slot = frame_block_alloc_first_free();
   }
-  if (fdt_block < 0) {
-    uart_puts("[K5] FATAL: no frame block for the per-process fd tables\n");
+  if (*blk_slot < 0) {
+    uart_puts("[C2] FATAL: no frame block for ");
+    uart_puts(what);
+    uart_puts("\n");
     for (;;)
       ;
   }
-  uint8_t *base = (uint8_t *)phys_to_virt(frame_block_base_phys(fdt_block));
+  return *blk_slot;
+}
+
+static void process_tables_alloc(void) {
+  int pb = process_reserve_or_alloc_block(&proc_block, "proc_table");
+  proc_table = (struct process *)phys_to_virt(frame_block_base_phys(pb));
+  kmemset(proc_table, 0, (uint64_t)sizeof(struct process) * MAX_PROCESSES);
+
+  int sb = process_reserve_or_alloc_block(&spawn_block, "spawn pools");
+  uint8_t *sbase = (uint8_t *)phys_to_virt(frame_block_base_phys(sb));
+  kmemset(sbase, 0, FRAME_BLOCK_SIZE);
+  spawn_ex_pool = (struct ho_spawn_ex *)(void *)sbase;
+}
+
+void *process_spawn_args_region(uint64_t bytes) {
+  if (spawn_block < 0) return 0;
+  uint64_t off = ((uint64_t)sizeof(struct ho_spawn_ex) * MAX_PROCESSES + 15ULL) & ~15ULL;
+  if (off + bytes > FRAME_BLOCK_SIZE) {
+    uart_puts("[C2] FATAL: spawn_args_pool exceeds spawn_block\n");
+    for (;;)
+      ;
+  }
+  uint8_t *sbase = (uint8_t *)phys_to_virt(frame_block_base_phys(spawn_block));
+  return (void *)(sbase + off);
+}
+
+static void process_fdt_alloc(void) {
+  int fb = process_reserve_or_alloc_block(&fdt_block, "per-process fd tables");
+  uint8_t *base = (uint8_t *)phys_to_virt(frame_block_base_phys(fb));
   for (int i = 0; i < MAX_PROCESSES; i++)
     proc_table[i].open_fds = (int *)(void *)(base + (uint64_t)i * FDT_SLOT_BYTES);
 }
 #else
+static void process_tables_alloc(void) {}
 static int fdt_static[MAX_PROCESSES][MAX_OPEN_FDS];
 static void process_fdt_alloc(void) {
   for (int i = 0; i < MAX_PROCESSES; i++)
@@ -762,6 +806,7 @@ void process_init(void) {
   /* P2.2 (design section 2): the frame bitmap is the single source of
      truth for pool state; the 32 MiB block layer is layered on it. */
   frame_init();
+  process_tables_alloc();
   process_fdt_alloc();
   acct_init_all();
   for (int i = 0; i < MAX_PROCESSES; i++) {
@@ -7245,7 +7290,7 @@ void process_wake_all_drain(void) {
 }
 
 struct process *process_get_pcb(int pid) {
-  if (pid < 0 || pid >= MAX_PROCESSES)
+  if (!proc_table || pid < 0 || pid >= MAX_PROCESSES)
     return 0;
   return &proc_table[pid];
 }

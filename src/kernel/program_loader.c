@@ -679,12 +679,18 @@ static int v2_map_image_buf(struct addr_space *as, uint8_t *img,
 /* P5 S5 (D4, row 86): the spawn_ex payload + pool (shared by both arch
    trap layers, which marshal the caller's pointers into the caller's slot
    while still in the caller's context; the spawn worker consumes it). */
+#ifdef __x86_64__
+/* Gate C2: backed by spawn_block in process.c so MAX_PROCESSES=2048 stays
+ * out of static kernel .bss. */
+struct ho_spawn_ex *spawn_ex_pool;
+#else
 struct ho_spawn_ex spawn_ex_pool[MAX_PROCESSES];
 /* SEC-OBS-A (security-plan.md observation A): every pool indexed by raw
  * pid must cover the whole PID space; catch any future shrink at compile
  * time rather than as an out-of-bounds write in trap dispatch. */
 _Static_assert(sizeof(spawn_ex_pool) / sizeof(spawn_ex_pool[0]) >= MAX_PROCESSES,
                "pid-indexed spawn_ex_pool must be at least MAX_PROCESSES");
+#endif
 
 /* D4.1: apply the spawn_ex fd semantics to a freshly created child:
    (1) child fd table = parent copy (fs_reopen per open slot -- this is

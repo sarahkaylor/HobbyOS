@@ -1355,10 +1355,19 @@ struct sys_spawn_args {
   char args[HO_FLAT_ARGS_LEN]; /* w5 (vi): flat args cap 1024 */
 };
 
-/* SEC-OBS-A (security-plan.md observation A): indexed by caller->pid, so
- * it MUST be at least the whole PID space; a hardcoded size silently goes
- * out of bounds the day MAX_PROCESSES grows past it. */
-static struct sys_spawn_args spawn_args_pool[MAX_PROCESSES];
+/* SEC-OBS-A + Gate C2: indexed by caller->pid across the full MAX_PROCESSES
+ * space; backed by process.c's spawn_block frame pool so 2048 slots stay out
+ * of static kernel .bss. */
+static struct sys_spawn_args *spawn_args_slot(int pid) {
+  static struct sys_spawn_args *pool;
+  if (!pool) {
+    pool = (struct sys_spawn_args *)process_spawn_args_region(
+        (uint64_t)sizeof(struct sys_spawn_args) * MAX_PROCESSES);
+  }
+  if (!pool || pid < 0 || pid >= MAX_PROCESSES)
+    return 0;
+  return &pool[pid];
+}
 extern void kernel_exit(void);
 
 static void sys_spawn_worker(void *arg) {
@@ -1402,7 +1411,11 @@ static void sys_spawn(struct trap_frame *tf) {
       return;
     }
 
-    struct sys_spawn_args *args = &spawn_args_pool[caller->pid];
+    struct sys_spawn_args *args = spawn_args_slot(caller->pid);
+    if (!args) {
+      tf->regs[0] = -1;
+      return;
+    }
     int i = 0;
     while (kfile[i] && i < (int)sizeof(args->filename) - 1) {
       args->filename[i] = kfile[i];
@@ -1564,7 +1577,7 @@ static void sys_spawn_ex(struct trap_frame *tf) {
 
   /* SEC-OBS-A: pid indexes spawn_ex_pool; refuse a corrupt/out-of-range
    * pid before writing through it. */
-  if (caller->pid < 0 || caller->pid >= MAX_PROCESSES) {
+  if (!spawn_ex_pool || caller->pid < 0 || caller->pid >= MAX_PROCESSES) {
     tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
     return;
   }

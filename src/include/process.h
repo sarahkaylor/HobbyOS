@@ -17,15 +17,14 @@
  * bitmaps are word arrays (src/include/pidmask.h) and slot allocation is a
  * linear scan, so 192 keeps both cheap. */
 #ifdef __x86_64__
-/* C1-k4: 512 on x86_64.  Cyberpunk under Wine runs 173-190 game threads
- * plus ~18 Wine processes (docs/cyberpunk.md §0.2 item 13), and every thread
- * is a slot.  Measured cost (strix, nm of the intel kernel): proc_table
- * 11,776 B/slot, spawn_ex_pool 4,720, spawn_args_pool 1,072, the compat
- * signal tables ~1.6 KiB, the rest small -- about 19 KiB per slot, so
- * 192 -> 512 adds ~6.2 MiB of BSS (docs/cp-k4.md §3).  The ARM build stays
- * at 192: its address spaces use 8-bit ASIDs keyed by tgid (vm_as_create),
- * which a pid >= 256 would alias, and the compat class is x86_64-only. */
-#define MAX_PROCESSES 512 // Maximum number of concurrent processes
+/* Gate C2 (docs/chrome-plan.md §3 Gap 2): 2048 on x86_64.  Chrome with
+ * 15-30 tabs + multi-process architecture + desktop daemons reaches 350-700+
+ * concurrent threads, and every thread occupies a slot.  proc_table, open_fds,
+ * spawn_ex_pool, and spawn_args_pool are backed by whole 32 MiB frame-pool
+ * blocks in process_init() so static kernel .bss actually shrinks below the
+ * 512-slot baseline while staying far beneath CP_KHOLE_HI (linker_x64.ld).
+ * ARM stays at 192: its address spaces use 8-bit ASIDs keyed by tgid. */
+#define MAX_PROCESSES 2048 // Maximum number of concurrent processes
 #else
 #define MAX_PROCESSES 192 // Maximum number of concurrent processes
 #endif
@@ -1449,7 +1448,12 @@ struct ho_spawn_ex {
   int fdmap_n;
 };
 /* One slot per caller pid (same shape as the trap layers' spawn pools). */
+#ifdef __x86_64__
+extern struct ho_spawn_ex *spawn_ex_pool;
+void *process_spawn_args_region(uint64_t bytes);
+#else
 extern struct ho_spawn_ex spawn_ex_pool[];
+#endif
 int load_and_run_spawn_ex(const struct ho_spawn_ex *ex);
 
 /* D10: the SIGPIPE helper for a write to a closed peer.  Applies the

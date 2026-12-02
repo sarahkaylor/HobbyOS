@@ -130,8 +130,12 @@ static void net_wire_send(const void *packet, uint32_t len) {
 
 #define NET_SLAB_CHUNK_SLOTS 16
 #define NET_MAX_SLABS        ((MAX_SOCKETS + NET_SLAB_CHUNK_SLOTS - 1) / NET_SLAB_CHUNK_SLOTS)
+#define NET_SLAB_MASK_WORDS  ((NET_MAX_SLABS + 63) / 64)
 #define NET_RX_STANDBY_MAX   16
 #define NET_FREELIST_CAP     64
+
+_Static_assert(NET_SLAB_CHUNK_SLOTS <= 32, "used_mask is uint32_t");
+_Static_assert(NET_MAX_SLABS <= NET_SLAB_MASK_WORDS * 64, "slab mask overflow");
 
 struct net_pcb_slab {
   struct socket_pcb *slots;
@@ -161,7 +165,29 @@ static struct net_pcb_slab pcb_slabs[NET_MAX_SLABS];
 static struct rx_standby_entry rx_standby[NET_RX_STANDBY_MAX];
 static int rx_standby_count = 0;
 static volatile int net_initialized = 0;
-static volatile uint32_t net_slab_nonempty_mask = 0;
+static volatile uint64_t net_slab_nonempty_mask[NET_SLAB_MASK_WORDS];
+
+static inline void net_slab_set_nonempty(int s) {
+  if (s >= 0 && s < NET_MAX_SLABS)
+    net_slab_nonempty_mask[s >> 6] |= (1ULL << (s & 63));
+}
+
+static inline void net_slab_clear_nonempty(int s) {
+  if (s >= 0 && s < NET_MAX_SLABS)
+    net_slab_nonempty_mask[s >> 6] &= ~(1ULL << (s & 63));
+}
+
+static inline int net_slab_any_nonempty(void) {
+  uint64_t any = 0;
+  for (int i = 0; i < NET_SLAB_MASK_WORDS; i++)
+    any |= net_slab_nonempty_mask[i];
+  return any != 0;
+}
+
+static inline void net_slab_clear_all(void) {
+  for (int i = 0; i < NET_SLAB_MASK_WORDS; i++)
+    net_slab_nonempty_mask[i] = 0;
+}
 
 static void net_freelist_push(struct net_freelist *fl, uint64_t phys, uint32_t frames) {
   if (!fl || phys == 0 || frames == 0) return;
@@ -300,7 +326,7 @@ static void pcb_collect_free_locked(struct socket_pcb *pcb, struct net_freelist 
       pcb_slabs[s].slots = NULL;
       pcb_slabs[s].phys = 0;
       pcb_slabs[s].frames = 0;
-      net_slab_nonempty_mask &= ~(1u << s);
+      net_slab_clear_nonempty(s);
     }
   }
 }
@@ -419,7 +445,7 @@ static struct socket_pcb *pcb_alloc_isr_locked(int family, int protocol,
   rx_standby[rx_standby_count].frames = 0;
 
   pcb_slabs[s].used_mask |= (1u << k);
-  net_slab_nonempty_mask |= (1u << s);
+  net_slab_set_nonempty(s);
   pcb->cc_algo = TCP_CC_CUBIC;
   pcb_reset_fields_locked(pcb, s, k, family, protocol);
   pcb->rx_buf = rb.virt;
@@ -1060,7 +1086,7 @@ void net_init(void) {
     pcb_slabs[s].used_mask = 0;
   }
   rx_standby_count = 0;
-  net_slab_nonempty_mask = 0;
+  net_slab_clear_all();
 
   for (int i = 0; i < ARP_CACHE_SIZE; i++) {
     arp_cache[i].valid = 0;
@@ -3308,7 +3334,7 @@ struct socket_pcb* net_socket_create_family(int family, int protocol) {
 
   if (pcb) {
     pcb_slabs[s].used_mask |= (1u << k);
-    net_slab_nonempty_mask |= (1u << s);
+    net_slab_set_nonempty(s);
     pcb->cc_algo = TCP_CC_CUBIC;
     pcb_reset_fields_locked(pcb, s, k, family, protocol);
     pcb->rx_buf = rx_v;
@@ -3360,7 +3386,7 @@ struct socket_pcb* net_socket_create_family(int family, int protocol) {
     return NULL;
   }
   pcb_slabs[s].used_mask |= (1u << k);
-  net_slab_nonempty_mask |= (1u << s);
+  net_slab_set_nonempty(s);
   pcb->cc_algo = TCP_CC_CUBIC;
   pcb_reset_fields_locked(pcb, s, k, family, protocol);
   pcb->rx_buf = rx_v;
@@ -3455,7 +3481,7 @@ void net_socket_tick(struct socket_pcb* pcb) {
 }
 
 void net_socket_tick_all(void) {
-  if (!net_initialized || net_slab_nonempty_mask == 0) return;
+  if (!net_initialized || !net_slab_any_nonempty()) return;
   struct net_freelist flist = { .count = 0 };
   uint64_t fl = spinlock_acquire_irqsave(&net_lock);
   for (int s = 0; s < NET_MAX_SLABS; s++) {
@@ -3478,7 +3504,7 @@ void net_socket_tick_all(void) {
 }
 
 void net_timer_tick(void) {
-  if (!net_initialized || net_slab_nonempty_mask == 0) return;
+  if (!net_initialized || !net_slab_any_nonempty()) return;
 #if defined(KERNEL_MODE_UNIT_TEST) || defined(NET_HOST_TEST)
   if (net_test_tx_suppress) return;
 #endif

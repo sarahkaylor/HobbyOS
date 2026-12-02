@@ -908,8 +908,16 @@ static void test_net_dynamic_slab_and_zero_leak(void) {
   int base_in_use = net_sockets_in_use();
   int base_free = frame_free_count();
   int cap = MAX_SOCKETS - base_in_use;
+#ifdef __x86_64__
+  /* Gate C2: exercise > 512 concurrent sockets (> 32 slabs, crossing
+   * word boundaries of net_slab_nonempty_mask). */
+  EXPECT_EQ((MAX_SOCKETS >= 2048), 1);
+  if (cap > 600) cap = 600;
+  ASSERT(cap >= 550);
+#else
   if (cap > 64) cap = 64;
   ASSERT(cap >= 60);
+#endif
 
   static struct socket_pcb *pcbs[MAX_SOCKETS];
   int created = 0;
