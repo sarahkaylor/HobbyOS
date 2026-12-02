@@ -389,8 +389,8 @@ static int check_glx(xcb_connection_t *c, uint32_t scr_num)
         return -1;
     }
 
-    printf("xdri3smoke: GLX %u.%u (opcode=%d vendor=mesa visuals=%u fbconfigs=%u pbuf=64x64 ctx=ok) PASS\n",
-           glx_maj, glx_min, glx_opcode, nvis, nfb);
+    printf("xdri3smoke: GLX %u.%u screen=%u (opcode=%d vendor=mesa visuals=%u fbconfigs=%u pbuf=64x64 ctx=ok) PASS\n",
+           glx_maj, glx_min, scr_num, glx_opcode, nvis, nfb);
     return 0;
 }
 
@@ -800,14 +800,20 @@ int main(int argc, char **argv)
         }
     }
 
-    /* 10. GLX 1.4 + GLVND ("mesa") + VisualConfigs + FBConfigs + Pbuffer + Context */
-    if (check_glx(c, (uint32_t)scr_num) != 0) {
-        munmap((void *)fence_word, 4096);
-        close(fence_fd);
-        munmap(px, map_bytes);
-        close(buf_fd);
-        xcb_disconnect(c);
-        return 25;
+    /* 10. GLX 1.4 + GLVND ("mesa") + VisualConfigs + FBConfigs + Pbuffer + Context
+     * across EVERY X11 screen (verifies both :0.0 depth-24 and :0.1 depth-8). */
+    {
+        int nscreens = xcb_setup_roots_length(setup);
+        for (int s = 0; s < nscreens; s++) {
+            if (check_glx(c, (uint32_t)s) != 0) {
+                munmap((void *)fence_word, 4096);
+                close(fence_fd);
+                munmap(px, map_bytes);
+                close(buf_fd);
+                xcb_disconnect(c);
+                return 25;
+            }
+        }
     }
 
     /* Teardown resources cleanly before closing client fds */
