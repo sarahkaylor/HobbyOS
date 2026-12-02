@@ -34,6 +34,7 @@
 #include "libc.h"
 #include "syscall.h"
 #include "xsess_probe.h"
+#include "xsess_services.h"
 #include <poll.h>
 
 /* Console output.  XSESSION's own fds 1/2 become the children's log pipe
@@ -70,7 +71,7 @@ static void xs_print_dec(long v) {
    X client runs must not depend on simulating a menu click, and because a
    Linux-ABI game is launched by path, not hosted inside HBHOST. */
 #define XSESS_START_FILE "/XSTART.TXT"
-#define XSESS_MAX_ARGV 16
+#define XSESS_MAX_ARGV 32
 /* Session switches read from the environment built below (so they can be set
    per disk-image build through /X11/XSESSION.ENV, never recompiled):
      XSESS_NO_WM=1   run the server without IceWM (a depth-8 or full-screen
@@ -144,10 +145,13 @@ static void log_sd(const char *a, long v, const char *b) {
 
 /* ---- environment ---- */
 
-#define XSESS_MAX_ENV 40
+#define XSESS_MAX_ENV 96
 static char *g_env[XSESS_MAX_ENV + 1];
 static int g_nenv;
-static char g_env_file[2048];
+static char g_env_file[4096];
+static char g_env_file_orig[4096];
+static int g_env_file_len;
+static char g_svc_env_file[4096];
 
 static void env_add(char *kv) {
   /* A later KEY= replaces an earlier one (the file overrides the table). */
@@ -168,22 +172,35 @@ static void env_build(void) {
   for (int i = 0; kBaseEnv[i]; i++) env_add((char *)kBaseEnv[i]);
   int fd = open(XSESS_ENV_FILE, O_RDONLY);
   if (fd < 0) return;
-  int n = (int)read(fd, g_env_file, sizeof(g_env_file) - 1);
+  int n = (int)read(fd, g_env_file_orig, sizeof(g_env_file_orig) - 1);
   close(fd);
   if (n <= 0) return;
-  g_env_file[n] = '\0';
-  char *p = g_env_file;
-  int added = 0;
-  while (*p) {
-    char *line = p;
-    while (*p && *p != '\n' && *p != '\r') p++;
-    if (*p) *p++ = '\0';
-    if (line[0] && line[0] != '#') {
-      env_add(line);
-      added++;
-    }
-  }
+  g_env_file_orig[n] = '\0';
+  g_env_file_len = n;
+  memcpy(g_env_file, g_env_file_orig, (size_t)n + 1);
+  int added = xs_parse_env_buf(g_env_file, env_add);
   log_sd("env: ", added, " line(s) from " XSESS_ENV_FILE);
+}
+
+/* Re-apply /X11/XSESSION.ENV overrides after loading service env so explicit
+ * disk-image overrides (e.g. XSESS_NO_WM, VK_ADD_DRIVER_FILES) always win. */
+static void env_reapply_user_file(void) {
+  if (g_env_file_len <= 0) return;
+  memcpy(g_env_file, g_env_file_orig, (size_t)g_env_file_len + 1);
+  (void)xs_parse_env_buf(g_env_file, env_add);
+}
+
+static int env_load_services_file(void) {
+  int fd = open(XSESS_SERVICES_ENV_FILE, O_RDONLY);
+  if (fd < 0) return -1;
+  int n = (int)read(fd, g_svc_env_file, sizeof(g_svc_env_file) - 1);
+  close(fd);
+  if (n <= 0) return -1;
+  g_svc_env_file[n] = '\0';
+  int added = xs_parse_env_buf(g_svc_env_file, env_add);
+  env_reapply_user_file();
+  log_sd("services env: ", added, " line(s) from " XSESS_SERVICES_ENV_FILE);
+  return added;
 }
 
 /* ---- stdio for the session's children ----
@@ -340,8 +357,101 @@ static int env_has(const char *key, const char *val) {
   return 0;
 }
 
+static void stop_child(const char *what, int pid);
+static void describe_exit(const char *what, int pid, int status);
+
+static int path_exists(const char *path) {
+  struct stat st;
+  return stat(path, &st) == 0;
+}
+
+static const char *pick_shell_bin(void) {
+  if (path_exists(XSESS_SHELL_BIN)) return XSESS_SHELL_BIN;
+  return XSESS_SHELL_FALLBACK;
+}
+
+static int probe_sock_or_stat(const char *path) {
+  if (xsess_probe_available()) return xsess_probe_connect(path) == 0;
+  return path_exists(path);
+}
+
+/* Launch Debian 13 desktop services (system+session dbus-daemon,
+ * gnome-keyring-daemon, pulseaudio, dunst, cupsd, cron) when installed on
+ * the ext2 rootfs.  Returns supervisor pid, -1 if skipped/failed, or -2 if
+ * the X server exited while waiting for services (status in *srv_status). */
+static int start_desktop_services(int server, int *srv_status) {
+  if (env_has(XSESS_OPT_NO_SERVICES, "1")) {
+    log_s("desktop services disabled (" XSESS_OPT_NO_SERVICES "=1)");
+    return -1;
+  }
+  if (!path_exists(XSESS_SERVICES_SCRIPT)) {
+    return -1; /* native-only HobbyOS disk: preserve legacy behavior */
+  }
+  const char *sh = pick_shell_bin();
+  if (!path_exists(sh)) {
+    log_ss("WARN desktop services present but shell missing: ", sh);
+    return -1;
+  }
+  ensure_dir("/dev/shm");
+  ensure_dir("/run");
+  ensure_dir("/run/dbus");
+  ensure_dir("/run/user");
+  ensure_dir("/run/user/1000");
+  (void)unlink(XSESS_SERVICES_ENV_FILE);
+
+  char *svc_argv[3];
+  svc_argv[0] = (char *)sh;
+  svc_argv[1] = (char *)XSESS_SERVICES_SCRIPT;
+  svc_argv[2] = NULL;
+  log_s("starting desktop services (dbus, gnome-keyring, pulseaudio, dunst, cupsd)");
+  int svc = start(sh, svc_argv, 0);
+  if (svc < 0) return -1;
+
+  int svc_alive = 1;
+  int env_ready = 0;
+  for (int t = 0; t < XSESS_SERVICES_READY_MS; t += XSESS_POLL_MS) {
+    if (xs_waitpid(server, srv_status, WNOHANG) == server) {
+      stop_child("desktop services", svc);
+      return -2;
+    }
+    int st = 0;
+    if (svc_alive && xs_waitpid(svc, &st, WNOHANG) == svc) {
+      describe_exit("desktop services", svc, st);
+      svc_alive = 0;
+      svc = -1;
+      if (path_exists(XSESS_SERVICES_ENV_FILE)) env_ready = 1;
+      break;
+    }
+    if (path_exists(XSESS_SERVICES_ENV_FILE)) {
+      env_ready = 1;
+      log_sd("desktop services ready after ~", t, " ms");
+      break;
+    }
+    relay_pump(XSESS_POLL_MS);
+  }
+
+  if (env_ready) {
+    (void)env_load_services_file();
+  } else {
+    log_sd("WARN desktop services env did not appear within ",
+           XSESS_SERVICES_READY_MS, " ms (continuing)");
+  }
+
+  int sys_dbus = probe_sock_or_stat(XSESS_DBUS_SYSTEM_SOCK);
+  int ses_dbus = probe_sock_or_stat(XSESS_DBUS_SESSION_SOCK);
+  int pulse_ok = probe_sock_or_stat(XSESS_PULSE_SOCK);
+  print("[XSESS] services status: dbus-system=");
+  print(sys_dbus ? "ok" : "absent");
+  print(" dbus-session=");
+  print(ses_dbus ? "ok" : "absent");
+  print(" pulse=");
+  print(pulse_ok ? "ok" : "absent");
+  print("\n");
+  return svc;
+}
+
 static void start_requested(void) {
-  static char buf[2048];
+  static char buf[4096];
   int fd = open(XSESS_START_FILE, O_RDONLY);
   if (fd < 0) return;
   int n = (int)read(fd, buf, sizeof(buf) - 1);
@@ -351,6 +461,9 @@ static void start_requested(void) {
     return;
   }
   buf[n] = '\0';
+  const char *sh = pick_shell_bin();
+  int have_hobby_helper = path_exists(XSESS_RUN_AS_HOBBY) && path_exists(sh);
+  int drop_disabled = env_has(XSESS_OPT_NO_DROP_PRIVS, "1");
   char *p = buf;
   int spawned = 0;
   while (*p) {
@@ -360,21 +473,18 @@ static void start_requested(void) {
     while (*line == ' ' || *line == '\t') line++;
     if (!*line || *line == '#') continue;
     char *argv[XSESS_MAX_ARGV + 1];
-    int argc = 0;
-    char *q = line;
-    while (*q && argc < XSESS_MAX_ARGV) {
-      while (*q == ' ' || *q == '\t') q++;
-      if (!*q) break;
-      argv[argc++] = q;
-      while (*q && *q != ' ' && *q != '\t') q++;
-      if (*q) *q++ = '\0';
-    }
-    argv[argc] = NULL;
-    if (argc == 0) continue;
+    const char *exec_path = NULL;
+    int argc = xs_prepare_start_argv(line, have_hobby_helper, drop_disabled,
+                                     sh, &exec_path, argv, XSESS_MAX_ARGV + 1);
+    if (argc <= 0 || !exec_path) continue;
     print("[XSESS] XSTART: ");
-    print(line);
+    print(exec_path);
+    if (argc > 1) {
+      print(" ");
+      print(argv[1]);
+    }
     print("\n");
-    if (start(argv[0], argv, 0) >= 0) spawned++;
+    if (start(exec_path, argv, 0) >= 0) spawned++;
   }
   log_sd("XSTART: spawned ", spawned, " program(s)");
 }
@@ -497,6 +607,12 @@ int main(void) {
     fallback("X server never became ready");
   }
 
+  int services = start_desktop_services(server, &status);
+  if (services == -2) {
+    describe_exit("X server died during services startup:", server, status);
+    fallback("X server died while starting desktop services");
+  }
+
   int no_wm = env_has(XSESS_OPT_NO_WM, "1");
   int bg = -1, wm = -1, demo = -1;
   if (no_wm) {
@@ -509,6 +625,7 @@ int main(void) {
     wm = start(kWmPath, kWmArgs, 1);
     if (wm < 0) {
       stop_child("background", bg);
+      stop_child("desktop services", services);
       stop_child("X server", server);
       fallback("window manager could not be started");
     }
@@ -548,6 +665,9 @@ int main(void) {
     } else if (pid == demo) {
       describe_exit("demo client", pid, status);
       demo = -1;
+    } else if (pid == services) {
+      describe_exit("desktop services", pid, status);
+      services = -1;
     } else {
       describe_exit("child", pid, status);
     }
@@ -556,6 +676,7 @@ int main(void) {
   stop_child("demo client", demo);
   stop_child("window manager", wm);
   stop_child("background", bg);
+  stop_child("desktop services", services);
   stop_child("X server", server);
   fallback(why);
   return 0;

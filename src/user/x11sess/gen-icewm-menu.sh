@@ -124,6 +124,9 @@ M="$OUT/menu"
   echo 'separator'
   on_disk XEYESR.BIN && echo 'prog "XEyes (X11)" xload XEYESR.BIN'
   on_disk XCALCR.BIN && echo 'prog "XCalc (X11)" app XCALCR.BIN'
+  if [ -d "$DISK" ] && { [ -x "$DISK/usr/local/bin/hobbyos-launch-chrome" ] || [ -x "$DISK/usr/bin/google-chrome-stable" ]; }; then
+    echo 'prog "Google Chrome" app /usr/local/bin/hobbyos-launch-chrome'
+  fi
   echo 'separator'
   echo 'menufile "Tool bar" folder toolbar'
 } > "$M"
@@ -144,6 +147,9 @@ T="$OUT/toolbar"
   done
   on_disk XFILES.BIN && echo 'prog "Files (X11)" folder XFILES.BIN'
   on_disk SOFFICE.BIN && echo 'prog "LibreOffice" libreoffice SOFFICE.BIN'
+  if [ -d "$DISK" ] && { [ -x "$DISK/usr/local/bin/hobbyos-launch-chrome" ] || [ -x "$DISK/usr/bin/google-chrome-stable" ]; }; then
+    echo 'prog "Google Chrome" app /usr/local/bin/hobbyos-launch-chrome'
+  fi
   on_disk XEYESR.BIN && echo 'prog "XEyes" xload XEYESR.BIN'
   on_disk XCALCR.BIN && echo 'prog "XCalc" app XCALCR.BIN'
 } > "$T"
