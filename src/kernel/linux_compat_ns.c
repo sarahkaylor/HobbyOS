@@ -33,7 +33,7 @@ static int ns_strlen(const char *s) {
   return n;
 }
 
-static int ns_streq(const char *a, const char *b) {
+static __attribute__((unused)) int ns_streq(const char *a, const char *b) {
   if (!a || !b) return 0;
   while (*a && *a == *b) {
     a++;
@@ -42,7 +42,8 @@ static int ns_streq(const char *a, const char *b) {
   return *a == '\0' && *b == '\0';
 }
 
-static int ns_prefix(const char *s, const char *pfx, const char **rest) {
+static __attribute__((unused)) int ns_prefix(const char *s, const char *pfx,
+                                             const char **rest) {
   if (!s || !pfx) return 0;
   while (*pfx) {
     if (*s != *pfx) return 0;
@@ -73,7 +74,8 @@ static void ns_put_c(char *out, int *n, int cap, char c) {
   if (*n < cap - 1) out[(*n)++] = c;
 }
 
-static void ns_put_u64(char *out, int *n, int cap, uint64_t v) {
+static __attribute__((unused)) void ns_put_u64(char *out, int *n, int cap,
+                                               uint64_t v) {
   char tmp[24];
   int k = 0;
   if (v == 0) tmp[k++] = '0';
@@ -96,7 +98,8 @@ static void ns_put_u32_pad10(char *out, int *n, int cap, uint32_t v) {
   while (k && *n < cap - 1) out[(*n)++] = tmp[--k];
 }
 
-static void ns_put_hex16(char *out, int *n, int cap, uint64_t v) {
+static __attribute__((unused)) void ns_put_hex16(char *out, int *n, int cap,
+                                                 uint64_t v) {
   static const char hx[] = "0123456789abcdef";
   for (int sh = 60; sh >= 0; sh -= 4) {
     ns_put_c(out, n, cap, hx[(v >> sh) & 0xFu]);

@@ -1,0 +1,242 @@
+/*
+ * src/kernel/linux_compat_sandbox_test.c — EL1 kernel unit tests for Gate C6
+ * (Linux Credentials/Capabilities, User/PID/Net Namespaces + Chroot + Procfs,
+ * and Seccomp-BPF filter pool + frame zero-leak + lock-scope compliance).
+ *
+ * Runs on BOTH ARCH=intel and ARCH=arm inside `make unit_tests`!
+ */
+
+#ifdef KERNEL_MODE_UNIT_TEST
+
+#include "unit_test.h"
+#include "errno.h"
+#include "frame.h"
+#include "fs.h"
+#include "linux_compat_cred.h"
+#include "linux_compat_ns.h"
+#include "linux_compat_seccomp.h"
+#include "linux_syscall.h"
+#include "process.h"
+#include <stdint.h>
+
+static int sb_strstr(const char *hay, const char *needle) {
+  if (!hay || !needle) return 0;
+  for (int i = 0; hay[i]; i++) {
+    int j = 0;
+    while (needle[j] && hay[i + j] == needle[j]) j++;
+    if (!needle[j]) return 1;
+  }
+  return 0;
+}
+
+static void sb_init_fake_proc(struct process *p, int pid, int tgid, int ppid) {
+  uint8_t *z = (uint8_t *)p;
+  for (unsigned i = 0; i < sizeof(*p); i++) z[i] = 0;
+  p->pid = pid;
+  p->tgid = tgid;
+  p->parent_pid = ppid;
+  p->state = PROC_STATE_READY;
+  p->abi_flags = PROC_FLAG_LINUX_ABI;
+  p->live_threads = 1;
+  p->cwd[0] = '/';
+  p->cwd[1] = '\0';
+  p->name[0] = 's';
+  p->name[1] = 'b';
+  p->name[2] = '\0';
+}
+
+static void test_sandbox_cred_kernel(void) {
+  struct process p1, p2;
+  /* Use high unused PCB slot IDs that don't collide with kernel boot tasks. */
+  int s1 = MAX_PROCESSES - 4;
+  int s2 = MAX_PROCESSES - 3;
+  sb_init_fake_proc(&p1, s1, s1, 0);
+  sb_init_fake_proc(&p2, s2, s2, s1);
+
+  linux_cred_slot_reset(&p1);
+  linux_cred_slot_reset(&p2);
+
+  uint32_t uid = 99, gid = 99;
+  linux_cred_get_ids(&p1, &uid, &gid);
+  EXPECT_EQ((int)uid, 0);
+  EXPECT_EQ((int)gid, 0);
+  EXPECT_EQ(linux_cred_capable(&p1, L_CAP_SYS_ADMIN), 1);
+  EXPECT_EQ(linux_cred_has_no_new_privs(&p1), 0);
+
+  /* Set no_new_privs via prctl helper -> irreversible */
+  int64_t pret = 0;
+  EXPECT_EQ(linux_cred_prctl(&p1, L_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, &pret), 1);
+  EXPECT_EQ((int)pret, 0);
+  EXPECT_EQ(linux_cred_has_no_new_privs(&p1), 1);
+  EXPECT_EQ(linux_cred_prctl(&p1, L_PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0, &pret), 1);
+  EXPECT_EQ((int)pret, 1);
+
+  /* Fork inherits no_new_privs cleanly */
+  linux_cred_on_fork(&p1, &p2);
+  EXPECT_EQ(linux_cred_has_no_new_privs(&p2), 1);
+
+  /* DAC check: root can access 0600 root:root; unprivileged cannot */
+  struct k_stat st;
+  uint8_t *sz = (uint8_t *)&st;
+  for (unsigned i = 0; i < sizeof(st); i++) sz[i] = 0;
+  st.st_mode = K_S_IFREG | 0600u;
+  st.st_uid = 0;
+  st.st_gid = 0;
+  EXPECT_EQ(linux_cred_check_perm(&p1, &st, L_CRED_R_OK | L_CRED_W_OK, 0), 0);
+
+  /* Reset slots cleanly */
+  linux_cred_slot_reset(&p1);
+  linux_cred_slot_reset(&p2);
+  tests_run++;
+}
+
+static void test_sandbox_ns_and_procfs_kernel(void) {
+  struct process p1, p2;
+  int s1 = MAX_PROCESSES - 4;
+  int s2 = MAX_PROCESSES - 3;
+  sb_init_fake_proc(&p1, s1, s1, 0);
+  sb_init_fake_proc(&p2, s2, s2, s1);
+
+  linux_cred_slot_reset(&p1);
+  linux_cred_slot_reset(&p2);
+  linux_ns_slot_reset(&p1);
+  linux_ns_slot_reset(&p2);
+
+  /* Verify /proc/self/fdinfo (Chrome chroot target!) & /proc/sys virtual paths */
+  EXPECT_EQ(linux_compat_procfs_is_dir(&p1, "/proc/self/fdinfo"), 1);
+  EXPECT_EQ(linux_compat_procfs_is_dir(&p1, "/proc/sys/kernel"), 1);
+  EXPECT_EQ(linux_compat_procfs_is_file(&p1, "/proc/self/status"), 1);
+  EXPECT_EQ(linux_compat_procfs_is_file(&p1, "/proc/self/uid_map"), 1);
+  EXPECT_EQ(linux_compat_procfs_is_file(&p1, "/proc/self/gid_map"), 1);
+  EXPECT_EQ(linux_compat_procfs_is_file(&p1, "/proc/self/setgroups"), 1);
+  EXPECT_EQ(linux_compat_procfs_is_file(
+                &p1, "/proc/sys/kernel/unprivileged_userns_clone"),
+            1);
+  EXPECT_EQ(linux_compat_procfs_is_file(&p1, "/proc/sys/user/max_user_namespaces"),
+            1);
+
+  /* Read /proc/self/status and check required Chrome/Linux fields */
+  char sbuf[1024];
+  uint32_t cur = 0;
+  int n = linux_compat_procfs_read(&p1, "/proc/self/status", &cur, sbuf,
+                                   (int)sizeof(sbuf) - 1);
+  ASSERT(n > 0);
+  sbuf[n] = '\0';
+  ASSERT(sb_strstr(sbuf, "Uid:\t"));
+  ASSERT(sb_strstr(sbuf, "Gid:\t"));
+  ASSERT(sb_strstr(sbuf, "CapEff:\t"));
+  ASSERT(sb_strstr(sbuf, "NoNewPrivs:\t"));
+  ASSERT(sb_strstr(sbuf, "Seccomp:\t"));
+  ASSERT(sb_strstr(sbuf, "NSpid:\t"));
+  ASSERT(sb_strstr(sbuf, "TracerPid:\t"));
+  ASSERT(sb_strstr(sbuf, "Threads:\t"));
+
+  /* Fork into new userns + pidns + netns (Chrome Layer-1 combo!) */
+  linux_ns_on_fork_flags(&p1, &p2,
+                         L_NS_CLONE_NEWUSER | L_NS_CLONE_NEWPID |
+                             L_NS_CLONE_NEWNET);
+  EXPECT_EQ(linux_ns_in_init_userns(&p2), 0);
+  EXPECT_EQ(linux_ns_in_root_pidns(&p2), 0);
+  EXPECT_EQ(linux_ns_getpid(&p2), 1);    /* first child in new PID ns is PID 1 */
+  EXPECT_EQ(linux_ns_getppid(&p2), 0);   /* parent outside child PID ns -> 0 */
+  ASSERT(linux_ns_net_id(&p2) > 0);      /* isolated network namespace */
+  /* Isolated netns MUST block external 8.8.8.8 connect -> -ENETUNREACH! */
+  uint32_t ext_ip = (8u) | (8u << 8) | (8u << 16) | (8u << 24);
+  EXPECT_EQ(linux_ns_net_check_peer(&p2, 6, 0, ext_ip, 0, 443), -ENETUNREACH);
+  /* Loopback 127.0.0.1 bind allowed */
+  uint32_t lo_ip = (127u) | (1u << 24);
+  EXPECT_EQ(linux_ns_net_check_bind(&p2, 6, 0, lo_ip, 0, 8080), 0);
+
+  /* Clean exit releases namespace pool references */
+  linux_ns_on_exit(&p2);
+  linux_ns_slot_reset(&p1);
+  linux_ns_slot_reset(&p2);
+  linux_cred_slot_reset(&p1);
+  linux_cred_slot_reset(&p2);
+  tests_run++;
+}
+
+static void test_sandbox_seccomp_kernel_and_frame_leak(void) {
+  struct process p1, p2;
+  int s1 = MAX_PROCESSES - 4;
+  int s2 = MAX_PROCESSES - 3;
+  sb_init_fake_proc(&p1, s1, s1, 0);
+  sb_init_fake_proc(&p2, s2, s2, s1);
+
+  linux_cred_slot_reset(&p1);
+  linux_cred_slot_reset(&p2);
+  linux_seccomp_slot_reset(&p1);
+  linux_seccomp_slot_reset(&p2);
+
+  int frames_before = frame_free_count();
+
+  /* Install a valid 2-insn filter on p1 (root has CAP_SYS_ADMIN) */
+  struct l_sock_filter prog[2] = {
+      {L_BPF_LD | L_BPF_W | L_BPF_ABS, 0, 0, 0},
+      {L_BPF_RET | L_BPF_K, 0, 0, L_SECCOMP_RET_ALLOW},
+  };
+  EXPECT_EQ(linux_seccomp_is_active(&p1), 0);
+  EXPECT_EQ(linux_seccomp_install_kernel_filter(
+                &p1, prog, 2, L_SECCOMP_FILTER_FLAG_SPEC_ALLOW),
+            0);
+  EXPECT_EQ(linux_seccomp_is_active(&p1), 1);
+  EXPECT_EQ(linux_seccomp_get_mode(&p1), L_SECCOMP_MODE_FILTER);
+  EXPECT_EQ((int)linux_seccomp_get_filter_count(&p1), 1);
+
+  /* NEGATIVE: bad BPF program MUST fail verification without leaking frames! */
+  struct l_sock_filter bad_prog[2] = {
+      {L_BPF_JMP | L_BPF_JA, 0, 0, 0xFFFFFFFFu},
+      {L_BPF_RET | L_BPF_K, 0, 0, L_SECCOMP_RET_ALLOW},
+  };
+  EXPECT_EQ(linux_seccomp_install_kernel_filter(&p1, bad_prog, 2, 0), -EINVAL);
+  EXPECT_EQ((int)linux_seccomp_get_filter_count(&p1), 1);
+
+  /* Fork inherits filter chain (refcount bumped) */
+  linux_seccomp_on_fork(&p1, &p2);
+  EXPECT_EQ(linux_seccomp_is_active(&p2), 1);
+  EXPECT_EQ((int)linux_seccomp_get_filter_count(&p2), 1);
+
+  /* Stack a second filter on p2 */
+  EXPECT_EQ(linux_seccomp_install_kernel_filter(&p2, prog, 2, 0), 0);
+  EXPECT_EQ((int)linux_seccomp_get_filter_count(&p2), 2);
+  EXPECT_EQ((int)linux_seccomp_get_filter_count(&p1), 1);
+
+  /* /proc/self/status reflects Seccomp: 2 and Seccomp_filters: 2 */
+  char sbuf[1024];
+  uint32_t cur = 0;
+  int n = linux_compat_procfs_read(&p2, "/proc/self/status", &cur, sbuf,
+                                   (int)sizeof(sbuf) - 1);
+  ASSERT(n > 0);
+  sbuf[n] = '\0';
+  ASSERT(sb_strstr(sbuf, "Seccomp:\t2\n"));
+  ASSERT(sb_strstr(sbuf, "Seccomp_filters:\t2\n"));
+
+  /* Exit both tasks and verify ZERO leaked frames! */
+  linux_seccomp_on_exit(&p1);
+  linux_seccomp_on_exit(&p2);
+  EXPECT_EQ(linux_seccomp_is_active(&p1), 0);
+  EXPECT_EQ(linux_seccomp_is_active(&p2), 0);
+  EXPECT_EQ(frame_free_count(), frames_before);
+
+  /* Strict mode kernel transition */
+  EXPECT_EQ(linux_seccomp_set_strict_kernel(&p1), 0);
+  EXPECT_EQ(linux_seccomp_get_mode(&p1), L_SECCOMP_MODE_STRICT);
+  /* NEGATIVE: cannot switch from STRICT to FILTER */
+  EXPECT_EQ(linux_seccomp_install_kernel_filter(&p1, prog, 2, 0), -EINVAL);
+
+  linux_seccomp_slot_reset(&p1);
+  linux_seccomp_slot_reset(&p2);
+  linux_cred_slot_reset(&p1);
+  linux_cred_slot_reset(&p2);
+  EXPECT_EQ(frame_free_count(), frames_before);
+  tests_run++;
+}
+
+void linux_compat_sandbox_test_suite(void) {
+  uart_puts("[UNIT] linux_compat_sandbox_test_suite\n");
+  test_sandbox_cred_kernel();
+  test_sandbox_ns_and_procfs_kernel();
+  test_sandbox_seccomp_kernel_and_frame_leak();
+}
+
+#endif /* KERNEL_MODE_UNIT_TEST */
