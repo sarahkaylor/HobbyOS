@@ -936,9 +936,65 @@ void linux_ns_on_clone(struct process *creator, struct process *thr) {
   spinlock_release(&g_ns_lock);
 }
 
-int linux_ns_clone_preflight(struct process *parent, uint64_t clone_flags) {
+void linux_ns_on_exec_transfer(struct process *old_cur,
+                               struct process *leader) {
   ns_init_once();
-  if (!parent) return -EINVAL;
+  if (!old_cur || !leader || old_cur == leader) return;
+  int os = ns_slot_of(old_cur);
+  int ls = ns_slot_of(leader);
+  if (os < 0 || ls < 0) return;
+
+  spinlock_acquire(&g_ns_lock);
+  struct lns_task *ot = ns_ensure_locked(old_cur);
+  struct lns_task *lt = ns_ensure_locked(leader);
+  if (ot && lt) {
+    int16_t new_user = ot->user_ns_id;
+    int16_t new_pfc = ot->pid_ns_for_children;
+    int16_t new_net = ot->net_ns_id;
+    int16_t new_chr = ot->chroot_id;
+
+    /* Bump new refs BEFORE dropping leader's old refs so shared IDs stay live. */
+    if (new_user > 0) g_user_ns[new_user].refcount++;
+    if (new_pfc > 0 && new_pfc != lt->pid_ns_id) g_pid_ns[new_pfc].refcount++;
+    if (new_net > 0) g_net_ns[new_net].refcount++;
+    if (new_chr > 0) g_chroots[new_chr].refcount++;
+
+    if (lt->user_ns_id > 0) ns_user_put_locked(lt->user_ns_id);
+    if (lt->pid_ns_for_children > 0 && lt->pid_ns_for_children != lt->pid_ns_id)
+      ns_pid_put_locked(lt->pid_ns_for_children);
+    if (lt->net_ns_id > 0) ns_net_put_locked(lt->net_ns_id);
+    if (lt->chroot_id > 0) ns_chroot_put_locked(lt->chroot_id);
+
+    lt->user_ns_id = new_user;
+    lt->pid_ns_for_children = new_pfc;
+    lt->net_ns_id = new_net;
+    lt->chroot_id = new_chr;
+  }
+  spinlock_release(&g_ns_lock);
+}
+
+static int ns_has_free_user_locked(void) {
+  for (int i = 1; i < LINUX_NS_MAX_USER; i++) {
+    if (!g_user_ns[i].active) return 1;
+  }
+  return 0;
+}
+
+static int ns_has_free_pid_locked(void) {
+  for (int i = 1; i < LINUX_NS_MAX_PID; i++) {
+    if (!g_pid_ns[i].active) return 1;
+  }
+  return 0;
+}
+
+static int ns_has_free_net_locked(void) {
+  for (int i = 1; i < LINUX_NS_MAX_NET; i++) {
+    if (!g_net_ns[i].active) return 1;
+  }
+  return 0;
+}
+
+static int ns_check_clone_privs(struct process *parent, uint64_t clone_flags) {
   int want_user = (clone_flags & L_NS_CLONE_NEWUSER) != 0;
   int want_pid = (clone_flags & L_NS_CLONE_NEWPID) != 0;
   int want_net = (clone_flags & L_NS_CLONE_NEWNET) != 0;
@@ -949,7 +1005,6 @@ int linux_ns_clone_preflight(struct process *parent, uint64_t clone_flags) {
         !(in_init && linux_cred_capable(parent, L_CAP_SYS_ADMIN))) {
       return -EPERM;
     }
-    if (g_active_user_namespaces >= g_max_user_namespaces) return -ENOSPC;
   }
   /* Without CLONE_NEWUSER, creating NEWPID/NEWNET requires CAP_SYS_ADMIN in
      caller's current userns.  With CLONE_NEWUSER, the child gains CAP_SYS_ADMIN
@@ -957,30 +1012,151 @@ int linux_ns_clone_preflight(struct process *parent, uint64_t clone_flags) {
   if ((want_pid || want_net) && !want_user) {
     if (!linux_cred_capable(parent, L_CAP_SYS_ADMIN)) return -EPERM;
   }
-
-  /* If parent's pid_ns_for_children is already dead (init exited), Linux
-     forbids creating any new process in it (-ENOMEM). */
-  int dead = 0;
-  spinlock_acquire(&g_ns_lock);
-  struct lns_task *pt = ns_ensure_locked(parent);
-  if (pt) {
-    int pns = pt->pid_ns_for_children;
-    if (pns > 0 && pns < LINUX_NS_MAX_PID && g_pid_ns[pns].dead) dead = 1;
-  }
-  spinlock_release(&g_ns_lock);
-  if (dead && !want_pid) return -ENOMEM;
   return 0;
 }
 
-void linux_ns_on_fork_flags(struct process *parent, struct process *child,
-                            uint64_t clone_flags) {
+int linux_ns_clone_preflight(struct process *parent, uint64_t clone_flags) {
+  ns_init_once();
+  if (!parent) return -EINVAL;
+  int prc = ns_check_clone_privs(parent, clone_flags);
+  if (prc != 0) return prc;
+
+  int want_user = (clone_flags & L_NS_CLONE_NEWUSER) != 0;
+  int want_pid = (clone_flags & L_NS_CLONE_NEWPID) != 0;
+  int want_net = (clone_flags & L_NS_CLONE_NEWNET) != 0;
+
+  int rc = 0;
+  spinlock_acquire(&g_ns_lock);
+  struct lns_task *pt = ns_ensure_locked(parent);
+  if (!pt) {
+    rc = -EINVAL;
+  } else {
+    int pns = pt->pid_ns_for_children;
+    if (pns > 0 && pns < LINUX_NS_MAX_PID && g_pid_ns[pns].dead && !want_pid) {
+      rc = -ENOMEM;
+    } else if (want_user) {
+      if (pt->user_ns_id < 0 || pt->user_ns_id >= LINUX_NS_MAX_USER ||
+          !g_user_ns[pt->user_ns_id].active) {
+        rc = -EINVAL;
+      } else if (g_user_ns[pt->user_ns_id].level >= 32) {
+        rc = -EUSERS;
+      } else if (g_active_user_namespaces >= g_max_user_namespaces ||
+                 !ns_has_free_user_locked()) {
+        rc = -ENOSPC;
+      }
+    }
+    if (rc == 0 && want_pid) {
+      if (pns < 0 || pns >= LINUX_NS_MAX_PID || !g_pid_ns[pns].active) {
+        rc = -EINVAL;
+      } else if (g_pid_ns[pns].level + 1 >= LINUX_PID_NS_MAX_DEPTH ||
+                 !ns_has_free_pid_locked()) {
+        rc = -ENOSPC;
+      }
+    }
+    if (rc == 0 && want_net) {
+      if (!ns_has_free_net_locked()) rc = -ENOSPC;
+    }
+  }
+  spinlock_release(&g_ns_lock);
+  return rc;
+}
+
+int linux_ns_clone_prepare(struct process *parent, uint64_t clone_flags,
+                           struct linux_ns_prealloc *out) {
+  ns_init_once();
+  if (!parent || !out) return -EINVAL;
+  out->valid = 0;
+  out->consumed = 0;
+  out->want_user = (clone_flags & L_NS_CLONE_NEWUSER) != 0;
+  out->want_pid = (clone_flags & L_NS_CLONE_NEWPID) != 0;
+  out->want_net = (clone_flags & L_NS_CLONE_NEWNET) != 0;
+  out->user_ns_id = 0;
+  out->pid_ns_id = 0;
+  out->net_ns_id = 0;
+
+  int prc = ns_check_clone_privs(parent, clone_flags);
+  if (prc != 0) return prc;
+
+  struct linux_cred pcred;
+  linux_cred_get_snapshot(parent, &pcred);
+
+  int rc = 0;
+  spinlock_acquire(&g_ns_lock);
+  struct lns_task *pt = ns_ensure_locked(parent);
+  if (!pt) {
+    rc = -EINVAL;
+    goto out_unlock;
+  }
+  int pns = pt->pid_ns_for_children;
+  if (pns > 0 && pns < LINUX_NS_MAX_PID && g_pid_ns[pns].dead &&
+      !out->want_pid) {
+    rc = -ENOMEM;
+    goto out_unlock;
+  }
+
+  int eff_user = pt->user_ns_id;
+  if (out->want_user) {
+    int uid = ns_alloc_user_locked(pt->user_ns_id, pcred.euid, pcred.egid);
+    if (uid < 0) {
+      rc = uid;
+      goto out_rollback;
+    }
+    out->user_ns_id = uid;
+    eff_user = uid;
+  }
+  if (out->want_pid) {
+    int pidns = ns_alloc_pid_locked(pt->pid_ns_for_children, eff_user);
+    if (pidns < 0) {
+      rc = pidns;
+      goto out_rollback;
+    }
+    out->pid_ns_id = pidns;
+  }
+  if (out->want_net) {
+    int netid = ns_alloc_net_locked(eff_user);
+    if (netid < 0) {
+      rc = netid;
+      goto out_rollback;
+    }
+    out->net_ns_id = netid;
+  }
+
+  out->valid = 1;
+  goto out_unlock;
+
+out_rollback:
+  if (out->net_ns_id > 0) ns_net_put_locked(out->net_ns_id);
+  if (out->pid_ns_id > 0) ns_pid_put_locked(out->pid_ns_id);
+  if (out->user_ns_id > 0) ns_user_put_locked(out->user_ns_id);
+  out->user_ns_id = 0;
+  out->pid_ns_id = 0;
+  out->net_ns_id = 0;
+out_unlock:
+  spinlock_release(&g_ns_lock);
+  return rc;
+}
+
+void linux_ns_clone_abort(struct linux_ns_prealloc *pa) {
+  ns_init_once();
+  if (!pa || !pa->valid || pa->consumed) return;
+  spinlock_acquire(&g_ns_lock);
+  if (pa->net_ns_id > 0) ns_net_put_locked(pa->net_ns_id);
+  if (pa->pid_ns_id > 0) ns_pid_put_locked(pa->pid_ns_id);
+  if (pa->user_ns_id > 0) ns_user_put_locked(pa->user_ns_id);
+  spinlock_release(&g_ns_lock);
+  pa->user_ns_id = 0;
+  pa->pid_ns_id = 0;
+  pa->net_ns_id = 0;
+  pa->valid = 0;
+}
+
+int linux_ns_on_fork_commit(struct process *parent, struct process *child,
+                            struct linux_ns_prealloc *pa) {
   ns_init_once();
   int ps = ns_slot_of(parent);
   int cs = ns_slot_of(child);
-  if (ps < 0 || cs < 0) return;
+  if (ps < 0 || cs < 0 || !pa || !pa->valid || pa->consumed) return -EINVAL;
   uint32_t cseq = process_slot_seq(cs);
-  struct linux_cred pcred;
-  linux_cred_get_snapshot(parent, &pcred);
   int entered_userns = 0;
 
   spinlock_acquire(&g_ns_lock);
@@ -989,41 +1165,33 @@ void linux_ns_on_fork_flags(struct process *parent, struct process *child,
   if (ct->initialized) ns_task_release_locked(ct);
   if (!pt) {
     ns_task_init_root_locked(ct, cs, cseq);
+    if (pa->net_ns_id > 0) ns_net_put_locked(pa->net_ns_id);
+    if (pa->pid_ns_id > 0) ns_pid_put_locked(pa->pid_ns_id);
+    if (pa->user_ns_id > 0) ns_user_put_locked(pa->user_ns_id);
+    pa->valid = 0;
+    pa->consumed = 1;
     spinlock_release(&g_ns_lock);
-    return;
+    return -EINVAL;
   }
 
   ct->slot_seq = cseq;
   ct->initialized = 1;
 
-  /* 1. User namespace */
-  if (clone_flags & L_NS_CLONE_NEWUSER) {
-    int uid = ns_alloc_user_locked(pt->user_ns_id, pcred.euid, pcred.egid);
-    if (uid > 0) {
-      ct->user_ns_id = (int16_t)uid;
-      entered_userns = 1;
-    } else {
-      ct->user_ns_id = pt->user_ns_id;
-      if (ct->user_ns_id > 0) g_user_ns[ct->user_ns_id].refcount++;
-    }
+  /* 1. User namespace (transfer prealloc ref directly, never fail open) */
+  if (pa->want_user) {
+    ct->user_ns_id = (int16_t)pa->user_ns_id;
+    entered_userns = 1;
   } else {
     ct->user_ns_id = pt->user_ns_id;
     if (ct->user_ns_id > 0) g_user_ns[ct->user_ns_id].refcount++;
   }
 
   /* 2. PID namespace */
-  int target_pid_ns = pt->pid_ns_for_children;
-  if (clone_flags & L_NS_CLONE_NEWPID) {
-    int pidns = ns_alloc_pid_locked(pt->pid_ns_for_children, ct->user_ns_id);
-    if (pidns > 0) {
-      ct->pid_ns_id = (int16_t)pidns;
-      ct->pid_ns_for_children = (int16_t)pidns;
-    } else {
-      ct->pid_ns_id = (int16_t)target_pid_ns;
-      ct->pid_ns_for_children = (int16_t)target_pid_ns;
-      if (target_pid_ns > 0) g_pid_ns[target_pid_ns].refcount++;
-    }
+  if (pa->want_pid) {
+    ct->pid_ns_id = (int16_t)pa->pid_ns_id;
+    ct->pid_ns_for_children = (int16_t)pa->pid_ns_id;
   } else {
+    int target_pid_ns = pt->pid_ns_for_children;
     ct->pid_ns_id = (int16_t)target_pid_ns;
     ct->pid_ns_for_children = (int16_t)target_pid_ns;
     if (target_pid_ns > 0) g_pid_ns[target_pid_ns].refcount++;
@@ -1031,14 +1199,8 @@ void linux_ns_on_fork_flags(struct process *parent, struct process *child,
   ns_assign_pid_chain_locked(ct, cs, ct->pid_ns_id);
 
   /* 3. Network namespace */
-  if (clone_flags & L_NS_CLONE_NEWNET) {
-    int netid = ns_alloc_net_locked(ct->user_ns_id);
-    if (netid > 0) {
-      ct->net_ns_id = (int16_t)netid;
-    } else {
-      ct->net_ns_id = pt->net_ns_id;
-      if (ct->net_ns_id > 0) g_net_ns[ct->net_ns_id].refcount++;
-    }
+  if (pa->want_net) {
+    ct->net_ns_id = (int16_t)pa->net_ns_id;
   } else {
     ct->net_ns_id = pt->net_ns_id;
     if (ct->net_ns_id > 0) g_net_ns[ct->net_ns_id].refcount++;
@@ -1048,12 +1210,28 @@ void linux_ns_on_fork_flags(struct process *parent, struct process *child,
   ct->chroot_id = pt->chroot_id;
   if (ct->chroot_id > 0) g_chroots[ct->chroot_id].refcount++;
 
+  pa->consumed = 1;
+  pa->valid = 0;
+  pa->user_ns_id = 0;
+  pa->pid_ns_id = 0;
+  pa->net_ns_id = 0;
   spinlock_release(&g_ns_lock);
 
   /* Entering a new userns grants full capabilities inside that userns. */
   if (entered_userns) {
     linux_cred_enter_userns(child);
   }
+  return 0;
+}
+
+int linux_ns_on_fork_flags(struct process *parent, struct process *child,
+                           uint64_t clone_flags) {
+  struct linux_ns_prealloc pa;
+  int rc = linux_ns_clone_prepare(parent, clone_flags, &pa);
+  if (rc != 0) return rc;
+  rc = linux_ns_on_fork_commit(parent, child, &pa);
+  if (rc != 0) linux_ns_clone_abort(&pa);
+  return rc;
 }
 
 void linux_ns_on_exit(struct process *grp) {
@@ -1063,25 +1241,40 @@ void linux_ns_on_exit(struct process *grp) {
   int slot = ns_slot_of(grp);
   if (slot < 0) return;
 
-  int victims[64];
+  struct {
+    int pid;
+    uint32_t seq;
+  } victims[64];
   int nvictims = 0;
+  int killed_pns = 0;
+  int scan_from = 1;
 
   spinlock_acquire(&g_ns_lock);
   struct lns_task *t = &g_ns_tasks[slot];
   if (t->initialized && t->slot_seq == process_slot_seq(slot)) {
     int pns = t->pid_ns_id;
     /* PID namespace init (PID 1) exit: mark namespace dead and cascade
-       SIGKILL to every other live member in this PID ns or descendants! */
+       SIGKILL to EVERY live member in this PID ns or descendants (draining
+       all 1..MAX_PROCESSES-1 in 64-entry batches, never silently stopping at 64). */
     if (pns > 0 && pns < LINUX_NS_MAX_PID && g_pid_ns[pns].active &&
         g_pid_ns[pns].init_host_pid == slot && !g_pid_ns[pns].dead) {
       g_pid_ns[pns].dead = 1;
-      for (int i = 1; i < MAX_PROCESSES && nvictims < 64; i++) {
+      killed_pns = pns;
+      while (scan_from < MAX_PROCESSES && nvictims < 64) {
+        int i = scan_from++;
         if (i == slot) continue;
         struct lns_task *mt = &g_ns_tasks[i];
-        if (!mt->initialized || mt->slot_seq != process_slot_seq(i)) continue;
+        uint32_t mseq = process_slot_seq(i);
+        if (!mt->initialized || mt->slot_seq != mseq) continue;
         if (ns_pid_is_ancestor_locked(pns, mt->pid_ns_id)) {
-          victims[nvictims++] = i;
+          victims[nvictims].pid = i;
+          victims[nvictims].seq = mseq;
+          nvictims++;
         }
+      }
+      /* Keep killed_pns slot pinned until all remaining batches finish scanning. */
+      if (scan_from < MAX_PROCESSES) {
+        g_pid_ns[killed_pns].refcount++;
       }
     }
     /* Clear any netns port ownership entries belonging to this dying group. */
@@ -1116,13 +1309,36 @@ void linux_ns_on_exit(struct process *grp) {
   }
   spinlock_release(&g_ns_lock);
 
-  for (int i = 0; i < nvictims; i++) {
-    struct process *vp = process_get_pcb(victims[i]);
-    if (!vp || vp->is_thread) continue;
-    if (vp->state == PROC_STATE_FREE || vp->state == PROC_STATE_EXITED ||
-        vp->state == PROC_STATE_THREAD_DONE)
-      continue;
-    process_kill_group_sig(vp, HO_SIGKILL);
+  for (;;) {
+    for (int i = 0; i < nvictims; i++) {
+      int vpid = victims[i].pid;
+      struct process *vp = process_get_pcb(vpid);
+      if (!vp || vp->is_thread) continue;
+      if (process_slot_seq(vpid) != victims[i].seq) continue;
+      if (vp->state == PROC_STATE_FREE || vp->state == PROC_STATE_EXITED ||
+          vp->state == PROC_STATE_THREAD_DONE)
+        continue;
+      process_kill_group_sig(vp, HO_SIGKILL);
+    }
+    if (!killed_pns || scan_from >= MAX_PROCESSES) break;
+    nvictims = 0;
+    spinlock_acquire(&g_ns_lock);
+    while (scan_from < MAX_PROCESSES && nvictims < 64) {
+      int i = scan_from++;
+      if (i == slot) continue;
+      struct lns_task *mt = &g_ns_tasks[i];
+      uint32_t mseq = process_slot_seq(i);
+      if (!mt->initialized || mt->slot_seq != mseq) continue;
+      if (ns_pid_is_ancestor_locked(killed_pns, mt->pid_ns_id)) {
+        victims[nvictims].pid = i;
+        victims[nvictims].seq = mseq;
+        nvictims++;
+      }
+    }
+    if (scan_from >= MAX_PROCESSES) {
+      ns_pid_put_locked(killed_pns);
+    }
+    spinlock_release(&g_ns_lock);
   }
 }
 
@@ -1818,6 +2034,26 @@ int linux_compat_procfs_read(struct process *p, const char *path,
   return chunk;
 }
 
+/* Linux security/commoncap.c:cap_capable(cred, targ_ns, cap): returns 1 iff
+   writer in `wns` with `wcred` holds `cap_bit` over `targ_ns` (either inside
+   `targ_ns` with cap, owner of an ancestor child of `wns` leading to `targ_ns`,
+   or holds cap in an ancestor userns). */
+static int ns_capable_userns_locked(int wns, const struct linux_cred *wcred,
+                                    int targ_ns, int cap_bit) {
+  int cur = targ_ns;
+  for (int hops = 0; hops < 40 && cur >= 0 && cur < LINUX_NS_MAX_USER; hops++) {
+    if (!g_user_ns[cur].active) return 0;
+    if (cur == wns) return lcred_capable(wcred, cap_bit);
+    if (cur == 0) return 0; /* reached init_user_ns without hitting wns */
+    if (g_user_ns[cur].parent_id == wns &&
+        g_user_ns[cur].owner_kuid == wcred->euid) {
+      return 1;
+    }
+    cur = g_user_ns[cur].parent_id;
+  }
+  return 0;
+}
+
 int linux_compat_procfs_write(struct process *p, const char *path,
                               const void *buf, int size) {
   ns_init_once();
@@ -1851,11 +2087,19 @@ int linux_compat_procfs_write(struct process *p, const char *path,
   }
 
   if (kind == LNS_PROC_SETGROUPS) {
+    struct linux_cred wcred;
+    linux_cred_get_snapshot(p, &wcred);
     spinlock_acquire(&g_ns_lock);
+    struct lns_task *wt = ns_ensure_locked(p);
     struct lns_task *tt = ns_ensure_locked(tgt);
+    int wns = wt ? wt->user_ns_id : 0;
     int uid_ns = tt ? tt->user_ns_id : 0;
     int rc;
     if (uid_ns == 0) {
+      rc = -EPERM;
+    } else if (!ns_capable_userns_locked(wns, &wcred, uid_ns,
+                                         L_CAP_SYS_ADMIN)) {
+      /* Linux proc_setgroups_write: requires ns_capable(ns, CAP_SYS_ADMIN). */
       rc = -EPERM;
     } else {
       rc = lns_setgroups_write(&g_user_ns[uid_ns], kbuf, copy);
@@ -1880,8 +2124,24 @@ int linux_compat_procfs_write(struct process *p, const char *path,
       return -EPERM;
     }
     int pns = g_user_ns[tns].parent_id;
+    /* Linux map_write: writer must hold CAP_SET{U,G}ID over tns (blocks
+       unrelated unprivileged processes from writing /proc/<victim>/uid_map). */
+    if (!ns_capable_userns_locked(wns, &wcred, tns, cap_bit)) {
+      spinlock_release(&g_ns_lock);
+      return -EPERM;
+    }
     int has_cap_in_parent =
-        ns_user_is_ancestor_locked(wns, pns) && lcred_capable(&wcred, cap_bit);
+        ns_capable_userns_locked(wns, &wcred, pns, cap_bit);
+    if (!has_cap_in_parent) {
+      /* Unprivileged single-ID mapping (Linux new_idmap_permitted): writer
+         must live in tns or pns and match the namespace owner's euid/egid. */
+      if ((wns != tns && wns != pns) ||
+          wcred.euid != g_user_ns[tns].owner_kuid ||
+          (is_gid && wcred.egid != g_user_ns[tns].owner_kgid)) {
+        spinlock_release(&g_ns_lock);
+        return -EPERM;
+      }
+    }
     /* Writer's euid/egid in parent_ns coordinates. */
     uint32_t raw_id = is_gid ? wcred.egid : wcred.euid;
     uint32_t id_in_parent =

@@ -530,6 +530,15 @@ void linux_cred_on_clone(struct process *creator, struct process *thr) {
   linux_cred_on_fork(creator, thr);
 }
 
+void linux_cred_on_exec_transfer(struct process *old_cur,
+                                 struct process *leader) {
+  if (!old_cur || !leader || old_cur == leader) return;
+  /* Transfer the calling secondary thread's full credentials (including
+     per-thread no_new_privs!) onto the group leader before linux_cred_on_exec
+     evaluates S_ISUID/S_ISGID. */
+  linux_cred_on_fork(old_cur, leader);
+}
+
 void linux_cred_on_exec(struct process *p, uint32_t file_mode,
                         uint32_t file_uid, uint32_t file_gid) {
   cred_lock_init_once();
@@ -603,6 +612,19 @@ void linux_cred_set_no_new_privs_task(struct process *p) {
   spinlock_acquire(&g_cred_lock);
   struct linux_cred *c = cred_ensure_locked(p);
   if (c) c->no_new_privs = 1;
+  spinlock_release(&g_cred_lock);
+}
+
+void linux_cred_set_no_new_privs_if_seq(struct process *p,
+                                        uint32_t expected_seq) {
+  cred_lock_init_once();
+  int slot = cred_slot_of(p);
+  if (slot < 0) return;
+  spinlock_acquire(&g_cred_lock);
+  if (process_slot_seq(slot) == expected_seq) {
+    struct linux_cred *c = cred_ensure_locked(p);
+    if (c) c->no_new_privs = 1;
+  }
   spinlock_release(&g_cred_lock);
 }
 

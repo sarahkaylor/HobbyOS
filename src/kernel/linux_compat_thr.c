@@ -1865,6 +1865,7 @@ static int l_futex_unlock_pi(struct process *p, struct trap_frame *tf) {
 static struct {
   uint64_t flags;
   uint64_t ctid;
+  struct linux_ns_prealloc ns_pre;
 } l_fork_args[MAX_PROCESSES];
 
 void linux_compat_fork_child(struct process *parent, struct process *child);
@@ -1878,13 +1879,20 @@ void linux_compat_fork_child(struct process *parent, struct process *child) {
   linux_compat_sig_fork(parent, child);
   uint64_t fl = 0;
   uint64_t ctid = 0;
+  int has_pre = 0;
   if (parent->pid > 0 && parent->pid < MAX_PROCESSES) {
     fl = l_fork_args[parent->pid].flags;
     ctid = l_fork_args[parent->pid].ctid;
+    has_pre = l_fork_args[parent->pid].ns_pre.valid;
   }
-  /* Gate C6b: install child's namespaces (and userns caps) BEFORE child runs
-     and BEFORE CLONE_CHILD_SETTID writes the child's virtual tid! */
-  linux_ns_on_fork_flags(parent, child, fl);
+  /* Gate C6b: commit pre-allocated namespaces (and userns caps) BEFORE child
+     runs and BEFORE CLONE_CHILD_SETTID writes the child's virtual tid! */
+  if (has_pre) {
+    (void)linux_ns_on_fork_commit(parent, child,
+                                  &l_fork_args[parent->pid].ns_pre);
+  } else {
+    (void)linux_ns_on_fork_flags(parent, child, 0);
+  }
   /* Gate C6c: inherit parent's seccomp filter chain across fork/clone. */
   linux_seccomp_on_fork(parent, child);
   if ((fl & CLONE_CHILD_SETTID) && ctid) {
@@ -1900,6 +1908,11 @@ static int l_thr_fork(struct process *p, struct trap_frame *tf, uint64_t flags,
                       uint64_t stack, uint64_t ptid, uint64_t ctid) {
   int slot = (p && p->pid > 0 && p->pid < MAX_PROCESSES) ? p->pid : -1;
   if (slot >= 0) {
+    int npre = linux_ns_clone_prepare(p, flags, &l_fork_args[slot].ns_pre);
+    if (npre != 0) {
+      tf->regs[0] = (uint64_t)(int64_t)npre;
+      return 1;
+    }
     l_fork_args[slot].flags = flags;
     l_fork_args[slot].ctid = ctid;
   }
@@ -1907,7 +1920,10 @@ static int l_thr_fork(struct process *p, struct trap_frame *tf, uint64_t flags,
   if (stack) tf->lr = stack;
   int pid = process_fork(tf);
   tf->lr = saved_sp;
-  if (slot >= 0) l_fork_args[slot].flags = 0;
+  if (slot >= 0) {
+    l_fork_args[slot].flags = 0;
+    linux_ns_clone_abort(&l_fork_args[slot].ns_pre);
+  }
   if (pid < 0) {
     tf->regs[0] = (uint64_t)(int64_t)-EAGAIN;
     return 1;
@@ -2049,6 +2065,11 @@ static int l_thr_vfork(struct process *p, struct trap_frame *tf, uint64_t flags,
                        uint64_t stack, uint64_t ptid, uint64_t ctid) {
   int slot = (p && p->pid > 0 && p->pid < MAX_PROCESSES) ? p->pid : -1;
   if (slot >= 0) {
+    int npre = linux_ns_clone_prepare(p, flags, &l_fork_args[slot].ns_pre);
+    if (npre != 0) {
+      tf->regs[0] = (uint64_t)(int64_t)npre;
+      return 1;
+    }
     l_fork_args[slot].flags = flags;
     l_fork_args[slot].ctid = ctid;
   }
@@ -2056,7 +2077,10 @@ static int l_thr_vfork(struct process *p, struct trap_frame *tf, uint64_t flags,
   if (stack) tf->lr = stack;  /* 0 = vfork(2): the child shares this stack */
   int pid = (flags & CLONE_VM) ? process_fork_vm(tf) : process_fork_vfork_copy(tf);
   tf->lr = saved_sp;
-  if (slot >= 0) l_fork_args[slot].flags = 0;
+  if (slot >= 0) {
+    l_fork_args[slot].flags = 0;
+    linux_ns_clone_abort(&l_fork_args[slot].ns_pre);
+  }
   if (pid < 0) {
     tf->regs[0] = (uint64_t)(int64_t)-EAGAIN;
     return 1;
@@ -2204,6 +2228,12 @@ static int l_thr_clone(struct process *p, struct trap_frame *tf) {
   uint64_t tls = l_arg(tf, 4); /* r8 -- Linux's 5th clone argument */
   return l_thr_clone_common(p, tf, flags, flags & L_CLONE_CSIGNAL, stack, ptid,
                             ctid, tls);
+}
+
+/* fork(57) is clone(SIGCHLD, 0): routing through l_thr_clone_common ensures
+   child PID-namespace vpid translation and dead-pidns preflight (-ENOMEM). */
+static int l_thr_fork57(struct process *p, struct trap_frame *tf) {
+  return l_thr_clone_common(p, tf, L_SIGCHLD, L_SIGCHLD, 0, 0, 0, 0);
 }
 
 /* clone3(2) (435): struct clone_args (64..88+ bytes). */
@@ -4910,6 +4940,7 @@ int linux_compat_lost_wake_scan(void) {
 const struct l_sysent l_tab_thr[] = {
     {L_SYS_clone, l_thr_clone, "clone"},
     {L_SYS_clone3, l_thr_clone3, "clone3"},
+    {L_SYS_fork, l_thr_fork57, "fork"},
     {L_SYS_vfork, l_thr_vfork58, "vfork"},
     {L_SYS_HOS_VFORK_WAIT, l_thr_vfork_wait, "hos_vfork_wait"},
     {L_SYS_futex, l_thr_futex, "futex"},

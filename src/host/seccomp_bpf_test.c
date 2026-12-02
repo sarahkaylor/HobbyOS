@@ -474,6 +474,25 @@ static void test_strict_mode_and_action_avail(void) {
   CHECK_EQ(lseccomp_action_avail(L_SECCOMP_RET_LOG), 0, "avail: LOG");
   CHECK_EQ(lseccomp_action_avail(L_SECCOMP_RET_ALLOW), 0, "avail: ALLOW");
   CHECK_EQ(lseccomp_action_avail(0x12340000u), -EOPNOTSUPP, "NEG: bogus action -> -EOPNOTSUPP");
+
+  /* BPF_NEG edge cases including 0x80000000u (must use unsigned 0u - A, no UB). */
+  struct l_sock_filter neg_prog[] = {
+      {L_BPF_LD | L_BPF_W | L_BPF_ABS, 0, 0, 16}, /* args[0] low 32 bits */
+      {L_BPF_ALU | L_BPF_NEG, 0, 0, 0},
+      {L_BPF_RET | L_BPF_A, 0, 0, 0},
+  };
+  CHECK_EQ(lseccomp_verify_bpf(neg_prog, 3), 0, "verify: BPF_NEG prog");
+  struct l_seccomp_data sd;
+  memset(&sd, 0, sizeof(sd));
+  sd.args[0] = 0x80000000ULL;
+  CHECK_EQ(lseccomp_run_bpf(neg_prog, 3, &sd), 0x80000000u,
+           "BPF_NEG(0x80000000) == 0x80000000 (no signed overflow UB)");
+  sd.args[0] = 0ULL;
+  CHECK_EQ(lseccomp_run_bpf(neg_prog, 3, &sd), 0u, "BPF_NEG(0) == 0");
+  sd.args[0] = 1ULL;
+  CHECK_EQ(lseccomp_run_bpf(neg_prog, 3, &sd), 0xffffffffu, "BPF_NEG(1) == 0xffffffff");
+  sd.args[0] = 0xffffffffULL;
+  CHECK_EQ(lseccomp_run_bpf(neg_prog, 3, &sd), 1u, "BPF_NEG(0xffffffff) == 1");
 }
 
 int main(void) {

@@ -281,7 +281,7 @@ uint32_t lseccomp_run_bpf(const struct l_sock_filter *insns, uint32_t len,
       pc++;
       break;
     case L_BPF_ALU | L_BPF_NEG:
-      A = (uint32_t)(-(int32_t)A);
+      A = (uint32_t)(0u - A);
       pc++;
       break;
 
@@ -556,10 +556,11 @@ int linux_seccomp_get_mode(struct process *p) {
   sc_init_once();
   int slot = sc_slot_of(p);
   if (slot < 0) return 0;
-  struct lseccomp_free_item fl[8];
+  struct lseccomp_free_item fl[LINUX_SECCOMP_MAX_CHAIN];
   int nf = 0;
   spinlock_acquire(&g_seccomp_lock);
-  struct lseccomp_task *t = sc_ensure_locked(p, fl, &nf, 8);
+  struct lseccomp_task *t =
+      sc_ensure_locked(p, fl, &nf, LINUX_SECCOMP_MAX_CHAIN);
   int mode = t ? (int)t->mode : 0;
   spinlock_release(&g_seccomp_lock);
   sc_flush_freelist(fl, nf);
@@ -570,10 +571,11 @@ uint32_t linux_seccomp_get_filter_count(struct process *p) {
   sc_init_once();
   int slot = sc_slot_of(p);
   if (slot < 0) return 0;
-  struct lseccomp_free_item fl[8];
+  struct lseccomp_free_item fl[LINUX_SECCOMP_MAX_CHAIN];
   int nf = 0;
   spinlock_acquire(&g_seccomp_lock);
-  struct lseccomp_task *t = sc_ensure_locked(p, fl, &nf, 8);
+  struct lseccomp_task *t =
+      sc_ensure_locked(p, fl, &nf, LINUX_SECCOMP_MAX_CHAIN);
   uint32_t cnt = t ? (uint32_t)t->filter_count : 0u;
   spinlock_release(&g_seccomp_lock);
   sc_flush_freelist(fl, nf);
@@ -671,11 +673,12 @@ int linux_seccomp_set_strict_kernel(struct process *p) {
   if (!p) return -EINVAL;
   int slot = sc_slot_of(p);
   if (slot < 0) return -EINVAL;
-  struct lseccomp_free_item fl[8];
+  struct lseccomp_free_item fl[LINUX_SECCOMP_MAX_CHAIN];
   int nf = 0;
   int rc = 0;
   spinlock_acquire(&g_seccomp_lock);
-  struct lseccomp_task *t = sc_ensure_locked(p, fl, &nf, 8);
+  struct lseccomp_task *t =
+      sc_ensure_locked(p, fl, &nf, LINUX_SECCOMP_MAX_CHAIN);
   if (!t) {
     rc = -EINVAL;
   } else if (t->mode != L_SECCOMP_MODE_DISABLED &&
@@ -736,21 +739,6 @@ int linux_seccomp_install_kernel_filter(struct process *p,
   int want_esrch = (flags & L_SECCOMP_FILTER_FLAG_TSYNC_ESRCH) != 0;
   int caller_nnp = linux_cred_has_no_new_privs(p);
 
-  /* Snapshot sibling threads outside g_seccomp_lock if TSYNC requested. */
-  struct process *siblings[64];
-  int nsib = 0;
-  if (want_tsync) {
-    for (int i = 1; i < MAX_PROCESSES && nsib < 64; i++) {
-      struct process *m = process_get_pcb(i);
-      if (!m || m == p) continue;
-      if (m->state == PROC_STATE_FREE || m->state == PROC_STATE_EXITED ||
-          m->state == PROC_STATE_THREAD_DONE)
-        continue;
-      if (m->tgid != gpid && m->pid != gpid) continue;
-      siblings[nsib++] = m;
-    }
-  }
-
   struct lseccomp_free_item fl[LINUX_SECCOMP_MAX_CHAIN];
   int nf = 0;
   int rc = 0;
@@ -781,15 +769,23 @@ int linux_seccomp_install_kernel_filter(struct process *p,
     goto fail_locked;
   }
 
-  /* TSYNC preflight: verify every sibling's filter chain is an ancestor of p's. */
+  /* TSYNC preflight: scan all 1..MAX_PROCESSES-1 directly under g_seccomp_lock
+     (process_get_pcb is lock-free!) so we never miss >64 threads, never miss
+     concurrently-cloned siblings, and never touch a recycled slot. */
   if (want_tsync) {
-    for (int i = 0; i < nsib; i++) {
+    for (int i = 1; i < MAX_PROCESSES; i++) {
+      struct process *m = process_get_pcb(i);
+      if (!m || m == p) continue;
+      if (m->state == PROC_STATE_FREE || m->state == PROC_STATE_EXITED ||
+          m->state == PROC_STATE_THREAD_DONE)
+        continue;
+      if (m->tgid != gpid && m->pid != gpid) continue;
       struct lseccomp_task *st =
-          sc_ensure_locked(siblings[i], fl, &nf, LINUX_SECCOMP_MAX_CHAIN);
+          sc_ensure_locked(m, fl, &nf, LINUX_SECCOMP_MAX_CHAIN);
       if (!st) continue;
       if (st->mode == L_SECCOMP_MODE_STRICT ||
           !sc_is_ancestor_locked(st->head_id, t->head_id)) {
-        bad_sib = siblings[i];
+        bad_sib = m;
         rc = want_esrch ? -ESRCH : 1; /* positive tid filled after unlock */
         goto fail_locked;
       }
@@ -825,12 +821,21 @@ int linux_seccomp_install_kernel_filter(struct process *p,
   t->filter_count++;
   __atomic_store_n(&g_sc_active[slot], 1, __ATOMIC_RELEASE);
 
-  /* Commit TSYNC across sibling threads atomically under g_seccomp_lock. */
+  /* Commit TSYNC across all sibling threads atomically under g_seccomp_lock.
+     Also propagate no_new_privs under g_cred_lock (rank 66 > seccomp 62) with
+     slot_seq validation so recycled slots can never be touched. */
   if (want_tsync) {
-    for (int i = 0; i < nsib; i++) {
-      int sslot = sc_slot_of(siblings[i]);
-      if (sslot < 0) continue;
-      struct lseccomp_task *st = &g_sc_tasks[sslot];
+    for (int i = 1; i < MAX_PROCESSES; i++) {
+      struct process *m = process_get_pcb(i);
+      if (!m || m == p) continue;
+      if (m->state == PROC_STATE_FREE || m->state == PROC_STATE_EXITED ||
+          m->state == PROC_STATE_THREAD_DONE)
+        continue;
+      if (m->tgid != gpid && m->pid != gpid) continue;
+      uint32_t sseq = process_slot_seq(i);
+      struct lseccomp_task *st =
+          sc_ensure_locked(m, fl, &nf, LINUX_SECCOMP_MAX_CHAIN);
+      if (!st) continue;
       int16_t old_head = st->head_id;
       st->head_id = (int16_t)nid;
       st->mode = L_SECCOMP_MODE_FILTER;
@@ -839,21 +844,15 @@ int linux_seccomp_install_kernel_filter(struct process *p,
       if (old_head >= 0) {
         sc_filter_put_locked(old_head, fl, &nf, LINUX_SECCOMP_MAX_CHAIN);
       }
-      __atomic_store_n(&g_sc_active[sslot], 1, __ATOMIC_RELEASE);
+      __atomic_store_n(&g_sc_active[i], 1, __ATOMIC_RELEASE);
+      if (caller_nnp) {
+        linux_cred_set_no_new_privs_if_seq(m, sseq);
+      }
     }
   }
 
   spinlock_release(&g_seccomp_lock);
   sc_flush_freelist(fl, nf);
-
-  /* Linux TSYNC also propagates no_new_privs to synced siblings! */
-  if (want_tsync && caller_nnp) {
-    for (int i = 0; i < nsib; i++) {
-      int64_t dummy = 0;
-      (void)linux_cred_prctl(siblings[i], L_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0,
-                             &dummy);
-    }
-  }
   return 0;
 
 fail_locked:
@@ -919,14 +918,15 @@ int linux_seccomp_check(struct process *p, struct trap_frame *tf, uint64_t nr) {
 
   /* Evaluate strict mode or filter chain under g_seccomp_lock (all BPF buffers
      are pinned in kernel memory, bounded to <= 32768 insns, zero blocking). */
-  struct lseccomp_free_item fl[8];
+  struct lseccomp_free_item fl[LINUX_SECCOMP_MAX_CHAIN];
   int nf = 0;
   int mode = L_SECCOMP_MODE_DISABLED;
   uint32_t result = L_SECCOMP_RET_ALLOW;
   int should_log = 0;
 
   spinlock_acquire(&g_seccomp_lock);
-  struct lseccomp_task *t = sc_ensure_locked(p, fl, &nf, 8);
+  struct lseccomp_task *t =
+      sc_ensure_locked(p, fl, &nf, LINUX_SECCOMP_MAX_CHAIN);
   if (t) {
     mode = t->mode;
     if (mode == L_SECCOMP_MODE_STRICT) {

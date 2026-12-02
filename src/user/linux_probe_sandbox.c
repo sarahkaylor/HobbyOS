@@ -30,6 +30,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stddef.h>
@@ -38,11 +39,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -323,6 +327,88 @@ static void test_s3_userns(void) {
   check(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) &&
             WEXITSTATUS(st) == 0,
         "S3 unshare(CLONE_NEWUSER) + setgroups(deny) + uid_map/gid_map + write-once");
+
+  /* S3 NEGATIVE: userns CAP_SYS_RESOURCE MUST NOT raise host hard rlim_max */
+  pid = fork();
+  if (pid == 0) {
+    int ok = 1;
+    if (geteuid() == 0) {
+      if (setresgid(1000, 1000, 1000) != 0) ok = 0;
+      if (setresuid(1000, 1000, 1000) != 0) ok = 0;
+    }
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) ok = 0;
+    if (rl.rlim_max >= 128) {
+      rl.rlim_cur = 64;
+      rl.rlim_max = 64;
+      if (setrlimit(RLIMIT_NOFILE, &rl) != 0) ok = 0;
+      if (unshare(CLONE_NEWUSER) != 0) _exit(2);
+      rl.rlim_cur = 64;
+      rl.rlim_max = 128;
+      errno = 0;
+      if (!(setrlimit(RLIMIT_NOFILE, &rl) == -1 && errno == EPERM)) ok = 0;
+    }
+    _exit(ok ? 0 : 1);
+  }
+  st = 0;
+  check(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) &&
+            WEXITSTATUS(st) == 0,
+        "S3 NEG: userns CAP_SYS_RESOURCE cannot raise host hard RLIMIT_NOFILE");
+
+  /* S3 NEGATIVE: unrelated sibling userns MUST NOT write /proc/<victim>/setgroups or uid_map */
+  {
+    int v_ready[2] = {-1, -1}, v_go[2] = {-1, -1};
+    if (pipe(v_ready) == 0 && pipe(v_go) == 0) {
+      pid_t vpid = fork();
+      if (vpid == 0) {
+        close(v_ready[0]);
+        close(v_go[1]);
+        char ch = (unshare(CLONE_NEWUSER) == 0) ? 'R' : 'F';
+        (void)write(v_ready[1], &ch, 1);
+        close(v_ready[1]);
+        char d = 0;
+        (void)read(v_go[0], &d, 1);
+        close(v_go[0]);
+        _exit(0);
+      }
+      close(v_ready[1]);
+      close(v_go[0]);
+      char rch = 0;
+      int vr = (vpid > 0 && read(v_ready[0], &rch, 1) == 1 && rch == 'R');
+      close(v_ready[0]);
+
+      int atk_ok = 0;
+      if (vr) {
+        pid_t apid = fork();
+        if (apid == 0) {
+          close(v_go[1]);
+          int ok = 1;
+          /* Enter a SEPARATE userns (full caps in attacker ns, NOT victim ns) */
+          if (unshare(CLONE_NEWUSER) != 0) _exit(2);
+          char pbuf[64];
+          snprintf(pbuf, sizeof(pbuf), "/proc/%d/setgroups", (int)vpid);
+          int w1 = write_all(pbuf, "deny\n");
+          if (w1 != -EPERM && w1 != -EACCES) ok = 0;
+          snprintf(pbuf, sizeof(pbuf), "/proc/%d/uid_map", (int)vpid);
+          char uline[64];
+          snprintf(uline, sizeof(uline), "0 %u 1\n", (uint32_t)geteuid());
+          int w2 = write_all(pbuf, uline);
+          if (w2 != -EPERM && w2 != -EACCES) ok = 0;
+          _exit(ok ? 0 : 1);
+        }
+        int ast = 0;
+        atk_ok = (apid > 0 && waitpid(apid, &ast, 0) == apid &&
+                  WIFEXITED(ast) && WEXITSTATUS(ast) == 0);
+      }
+      (void)write(v_go[1], "X", 1);
+      close(v_go[1]);
+      if (vpid > 0) (void)waitpid(vpid, NULL, 0);
+      check(atk_ok,
+            "S3 NEG: unrelated userns cannot write /proc/<victim>/{setgroups,uid_map}");
+    } else {
+      check(0, "S3 NEG: cross-proc procfs tamper setup");
+    }
+  }
 }
 
 /* ---- S4 & S5 & S6: CLONE_NEWUSER|CLONE_NEWPID|CLONE_NEWNET + Chrome chroot */
@@ -330,6 +416,11 @@ static void test_s3_userns(void) {
 struct layer1_arg {
   uint32_t orig_uid;
   uint32_t orig_gid;
+  pid_t parent_host_pid;
+  int ready_rd;
+  int ready_wr;
+  int cascade_wr;
+  char host_abs_name[64];
 };
 
 static int layer1_child_fn(void *arg) {
@@ -340,6 +431,12 @@ static int layer1_child_fn(void *arg) {
   if (getpid() != 1) ok = 0;
   if (getppid() != 0) ok = 0;
 
+  /* S4 NEGATIVE: cross-ns kill(parent_host_pid, 0) MUST fail with -ESRCH */
+  if (la->parent_host_pid > 1) {
+    errno = 0;
+    if (!(kill(la->parent_host_pid, 0) == -1 && errno == ESRCH)) ok = 0;
+  }
+
   /* Map self to 0 inside userns (works both as root and as uid=1000!) */
   char line[64];
   (void)write_all("/proc/self/setgroups", "deny\n");
@@ -347,6 +444,35 @@ static int layer1_child_fn(void *arg) {
   (void)write_all("/proc/self/uid_map", line);
   snprintf(line, sizeof(line), "0 %u 1\n", la->orig_gid);
   (void)write_all("/proc/self/gid_map", line);
+
+  /* S4: legacy fork(57) inside child PID ns MUST return vpid 2, and when PID 1
+     exits below, the sleeping grandchild MUST be killed by SIGKILL cascade! */
+#ifdef SYS_fork
+  long gc = syscall(SYS_fork);
+#else
+  long gc = (long)fork();
+#endif
+  if (gc == 0) {
+    close(la->ready_rd);
+    char tag = (getpid() == 2 && getppid() == 1) ? 'G' : 'B';
+    (void)write(la->ready_wr, &tag, 1);
+    close(la->ready_wr);
+    /* Hold la->cascade_wr open while sleeping; PID 1 exit MUST SIGKILL us! */
+    for (;;) {
+      struct timespec ts = {0, 50000000};
+      nanosleep(&ts, NULL);
+    }
+    _exit(0);
+  }
+  close(la->ready_wr);
+  close(la->cascade_wr);
+  if (gc != 2) {
+    ok = 0;
+  } else {
+    char tag = 0;
+    if (read(la->ready_rd, &tag, 1) != 1 || tag != 'G') ok = 0;
+  }
+  close(la->ready_rd);
 
   /* S5 NEGATIVE: external network connect inside isolated netns -> ENETUNREACH */
   int s = socket(AF_INET, SOCK_DGRAM, 0);
@@ -370,6 +496,56 @@ static int layer1_child_fn(void *arg) {
       ok = 0;
     }
     close(s);
+  }
+
+  /* S5 NEGATIVE: CLONE_NEWNET isolates abstract AF_UNIX sockets from host! */
+  {
+    int ucli = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (ucli < 0) {
+      ok = 0;
+    } else {
+      struct sockaddr_un ua;
+      memset(&ua, 0, sizeof(ua));
+      ua.sun_family = AF_UNIX;
+      size_t nlen = strlen(la->host_abs_name);
+      ua.sun_path[0] = '\0';
+      memcpy(ua.sun_path + 1, la->host_abs_name, nlen);
+      socklen_t ulen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + nlen);
+      errno = 0;
+      if (connect(ucli, (struct sockaddr *)&ua, ulen) == 0) ok = 0;
+      close(ucli);
+    }
+    /* Same-netns abstract AF_UNIX bind + getsockname + connect MUST still work */
+    int lsrv = socket(AF_UNIX, SOCK_STREAM, 0);
+    int lcli = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (lsrv < 0 || lcli < 0) {
+      ok = 0;
+    } else {
+      struct sockaddr_un la_un;
+      memset(&la_un, 0, sizeof(la_un));
+      la_un.sun_family = AF_UNIX;
+      const char *lname = "hobbyos_sb_ns_local";
+      size_t ln = strlen(lname);
+      la_un.sun_path[0] = '\0';
+      memcpy(la_un.sun_path + 1, lname, ln);
+      socklen_t llen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + ln);
+      if (bind(lsrv, (struct sockaddr *)&la_un, llen) != 0 ||
+          listen(lsrv, 2) != 0) {
+        ok = 0;
+      } else {
+        struct sockaddr_un chk;
+        socklen_t clen = sizeof(chk);
+        memset(&chk, 0, sizeof(chk));
+        if (getsockname(lsrv, (struct sockaddr *)&chk, &clen) != 0 ||
+            clen != llen || chk.sun_path[0] != '\0' ||
+            memcmp(chk.sun_path + 1, lname, ln) != 0) {
+          ok = 0;
+        }
+        if (connect(lcli, (struct sockaddr *)&la_un, llen) != 0) ok = 0;
+      }
+      close(lcli);
+      close(lsrv);
+    }
   }
 
   /* S6: Chrome's EXACT measured chroot("/proc/self/fdinfo/") + chdir("/") */
@@ -409,14 +585,68 @@ static int layer1_child_fn(void *arg) {
 
 static void test_s4_s5_s6_layer1_clone_and_chroot(void) {
   static char child_stack[65536];
-  struct layer1_arg la = {(uint32_t)geteuid(), (uint32_t)getegid()};
+  int ready_p[2] = {-1, -1};
+  int cascade_p[2] = {-1, -1};
+  if (pipe(ready_p) != 0 || pipe(cascade_p) != 0) {
+    check(0, "S4/S5/S6 setup pipes");
+    return;
+  }
+
+  /* Bind a host abstract AF_UNIX socket to prove CLONE_NEWNET isolates it. */
+  int abs_srv = socket(AF_UNIX, SOCK_STREAM, 0);
+  struct layer1_arg la;
+  memset(&la, 0, sizeof(la));
+  la.orig_uid = (uint32_t)geteuid();
+  la.orig_gid = (uint32_t)getegid();
+  la.parent_host_pid = getpid();
+  la.ready_rd = ready_p[0];
+  la.ready_wr = ready_p[1];
+  la.cascade_wr = cascade_p[1];
+  snprintf(la.host_abs_name, sizeof(la.host_abs_name), "hobbyos_sb_host_%d",
+           (int)getpid());
+  if (abs_srv >= 0) {
+    struct sockaddr_un ha;
+    memset(&ha, 0, sizeof(ha));
+    ha.sun_family = AF_UNIX;
+    size_t nlen = strlen(la.host_abs_name);
+    ha.sun_path[0] = '\0';
+    memcpy(ha.sun_path + 1, la.host_abs_name, nlen);
+    socklen_t hlen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + nlen);
+    (void)bind(abs_srv, (struct sockaddr *)&ha, hlen);
+    (void)listen(abs_srv, 4);
+  }
+
   int flags = CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | SIGCHLD;
   pid_t pid = clone(layer1_child_fn, child_stack + sizeof(child_stack), flags,
                     &la);
+  close(ready_p[0]);
+  close(ready_p[1]);
+  close(cascade_p[1]);
+
   int st = 0;
-  check(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) &&
-            WEXITSTATUS(st) == 0,
-        "S4/S5/S6 CLONE_NEWUSER|NEWPID|NEWNET (pid=1,ppid=0,netns block,chroot /proc/self/fdinfo/ escape blocked)");
+  int child_ok = (pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) &&
+                  WEXITSTATUS(st) == 0);
+  check(child_ok,
+        "S4/S5/S6 CLONE_NEWUSER|NEWPID|NEWNET (pid=1,ppid=0,kill ESRCH,fork57 vpid=2,netns+abs-unix,chroot /proc/self/fdinfo/)");
+
+  /* Verify PID-1 exit cascaded SIGKILL to sleeping grandchild (cascade_p EOF) */
+  int fl = fcntl(cascade_p[0], F_GETFL, 0);
+  if (fl >= 0) (void)fcntl(cascade_p[0], F_SETFL, fl | O_NONBLOCK);
+  int got_eof = 0;
+  for (int tries = 0; tries < 200; tries++) {
+    char b = 0;
+    ssize_t rr = read(cascade_p[0], &b, 1);
+    if (rr == 0) {
+      got_eof = 1;
+      break;
+    }
+    if (rr < 0 && errno != EAGAIN && errno != EWOULDBLOCK) break;
+    struct timespec ts = {0, 10000000}; /* 10ms */
+    nanosleep(&ts, NULL);
+  }
+  close(cascade_p[0]);
+  if (abs_srv >= 0) close(abs_srv);
+  check(got_eof, "S4 NEG: PID-1 exit cascades SIGKILL to namespace grandchild (pipe EOF)");
 }
 
 /* ---- S7: Seccomp-BPF probes, ERRNO, TRAP->SIGSYS rewrite, KILL, STRICT -- */
@@ -446,6 +676,26 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
 #else
   (void)uctx;
 #endif
+}
+
+struct tsync_arg {
+  volatile int ready;
+  volatile int go;
+  volatile int ok;
+};
+
+static void *tsync_thr_fn(void *arg) {
+  struct tsync_arg *a = (struct tsync_arg *)arg;
+  int nnp0 = prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0);
+  __atomic_store_n(&a->ready, 1, __ATOMIC_RELEASE);
+  while (!__atomic_load_n(&a->go, __ATOMIC_ACQUIRE)) {
+    sched_yield();
+  }
+  int nnp1 = prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0);
+  errno = 0;
+  long prio = syscall(SYS_getpriority, 0, 0);
+  a->ok = (nnp0 == 0 && nnp1 == 1 && prio == -1 && errno == EACCES) ? 1 : -1;
+  return NULL;
 }
 
 static void test_s7_seccomp_bpf(void) {
@@ -557,6 +807,54 @@ static void test_s7_seccomp_bpf(void) {
   check(pid > 0 && waitpid(pid, &st, 0) == pid && WIFSIGNALED(st) &&
             WTERMSIG(st) == SIGKILL,
         "S7d NEG: SECCOMP_MODE_STRICT kills disallowed syscall with SIGKILL");
+
+#if defined(__x86_64__)
+  /* 7d2 NEGATIVE: syscall 255 (0xFF = inotify_rm_watch) MUST NOT bypass seccomp! */
+  pid = fork();
+  if (pid == 0) {
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_STRICT, 0, NULL) != 0) _exit(99);
+    (void)syscall(255, 0, 0, 0); /* MUST be killed by SIGKILL, never yield! */
+    _exit(0);
+  }
+  st = 0;
+  check(pid > 0 && waitpid(pid, &st, 0) == pid && WIFSIGNALED(st) &&
+            WTERMSIG(st) == SIGKILL,
+        "S7d2 NEG: syscall 255 (0xFF) does not bypass SECCOMP_MODE_STRICT");
+#endif
+
+  /* 7e: SECCOMP_FILTER_FLAG_TSYNC atomically syncs filter + NNP to sibling thread */
+  pid = fork();
+  if (pid == 0) {
+    int ok = 1;
+    struct tsync_arg ta = {0, 0, 0};
+    pthread_t thr;
+    if (pthread_create(&thr, NULL, tsync_thr_fn, &ta) != 0) _exit(20);
+    while (!__atomic_load_n(&ta.ready, __ATOMIC_ACQUIRE)) {
+      sched_yield();
+    }
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) _exit(21);
+    struct sb_sock_filter filt[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct sb_seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getpriority, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sb_sock_fprog prog = {4, filt};
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC,
+                &prog) != 0)
+      _exit(22);
+    __atomic_store_n(&ta.go, 1, __ATOMIC_RELEASE);
+    if (pthread_join(thr, NULL) != 0) ok = 0;
+    if (ta.ok != 1) ok = 0;
+    errno = 0;
+    long r_self = syscall(SYS_getpriority, 0, 0);
+    if (!(r_self == -1 && errno == EACCES)) ok = 0;
+    _exit(ok ? 0 : 1);
+  }
+  st = 0;
+  check(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) &&
+            WEXITSTATUS(st) == 0,
+        "S7e SECCOMP_FILTER_FLAG_TSYNC syncs filter + NNP to sibling thread");
 }
 
 int main(void) {

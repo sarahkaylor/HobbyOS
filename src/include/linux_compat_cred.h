@@ -176,6 +176,8 @@ struct k_stat;
 void linux_cred_slot_reset(struct process *p);
 void linux_cred_on_fork(struct process *parent, struct process *child);
 void linux_cred_on_clone(struct process *creator, struct process *thr);
+void linux_cred_on_exec_transfer(struct process *old_cur,
+                                 struct process *leader);
 void linux_cred_on_exec(struct process *p, uint32_t file_mode,
                         uint32_t file_uid, uint32_t file_gid);
 void linux_cred_enter_userns(struct process *p);
@@ -188,6 +190,8 @@ int linux_cred_get_snapshot(struct process *p, struct linux_cred *out);
 int linux_cred_capable(struct process *p, int cap);
 int linux_cred_has_no_new_privs(struct process *p);
 void linux_cred_set_no_new_privs_task(struct process *p);
+void linux_cred_set_no_new_privs_if_seq(struct process *p,
+                                        uint32_t expected_seq);
 int linux_cred_check_perm(struct process *p, const struct k_stat *st,
                           int want_rwx, int use_real_ids);
 int linux_cred_open_check(struct process *p, const char *abs_path, int flags);

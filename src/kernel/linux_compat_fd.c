@@ -272,7 +272,35 @@ static int l_unix_sa_prepare(struct process *p, uint64_t usa, int salen,
   if (r) return r;
   *klen = salen;
   uint16_t fam = (uint16_t)(ksa[0] | ((uint16_t)ksa[1] << 8));
-  if (fam != K_AF_UNIX || salen == 2 || ksa[2] == 0) return 0;
+  if (fam != K_AF_UNIX || salen == 2) return 0;
+  if (ksa[2] == 0) {
+    /* Abstract AF_UNIX sockets (\0 + name) are scoped to the caller's network
+       namespace on Linux. Prefix non-init netns names with "\x01NSxxxx:\x01"
+       so a CLONE_NEWNET process cannot connect to host abstract sockets
+       (e.g. @/tmp/.X11-unix/X0). */
+    int nid = linux_ns_net_id(p);
+    if (nid != 0) {
+      static const char hex[] = "0123456789abcdef";
+      uint8_t tag[9];
+      tag[0] = 0x01;
+      tag[1] = 'N';
+      tag[2] = 'S';
+      tag[3] = (uint8_t)hex[(nid >> 12) & 0xF];
+      tag[4] = (uint8_t)hex[(nid >> 8) & 0xF];
+      tag[5] = (uint8_t)hex[(nid >> 4) & 0xF];
+      tag[6] = (uint8_t)hex[nid & 0xF];
+      tag[7] = ':';
+      tag[8] = 0x01;
+      int name_len = salen - 3;
+      if (3 + (int)sizeof(tag) + name_len > K_UNIX_SUN_LEN)
+        return -ENAMETOOLONG;
+      for (int i = name_len - 1; i >= 0; i--)
+        ksa[3 + (int)sizeof(tag) + i] = ksa[3 + i];
+      for (int i = 0; i < (int)sizeof(tag); i++) ksa[3 + i] = tag[i];
+      *klen = salen + (int)sizeof(tag);
+    }
+    return 0;
+  }
   char path[K_UNIX_PATH_MAX + 1];
   int n = 0;
   while (n < salen - 2 && n < K_UNIX_PATH_MAX && ksa[2 + n]) {
@@ -550,7 +578,24 @@ static int l_fd_sockname(struct process *p, struct trap_frame *tf, int peer) {
       return l_ret(tf, -EFAULT);
     return l_ret(tf, 0);
   }
-  return l_ret(tf, file_sockname_user(p, fd, peer, usa, ulenp));
+  int r = file_sockname_user(p, fd, peer, usa, ulenp);
+  if (r == 0 && usa && ulenp && linux_ns_net_id(p) != 0) {
+    uint32_t ulen = 0;
+    uint8_t ksa[K_UNIX_SUN_LEN];
+    if (l_copy_from_user(p, &ulen, ulenp, 4) == 0 && ulen >= 12u) {
+      uint32_t n = ulen < K_UNIX_SUN_LEN ? ulen : K_UNIX_SUN_LEN;
+      if (l_copy_from_user(p, ksa, usa, n) == 0 && ksa[0] == K_AF_UNIX &&
+          ksa[1] == 0 && ksa[2] == 0 && ksa[3] == 0x01 && ksa[4] == 'N' &&
+          ksa[5] == 'S' && ksa[10] == ':' && ksa[11] == 0x01) {
+        uint32_t scopy = n - 9u;
+        for (uint32_t i = 3; i < scopy; i++) ksa[i] = ksa[i + 9u];
+        (void)l_copy_to_user(p, usa, ksa, scopy);
+        uint32_t sfull = ulen - 9u;
+        (void)l_copy_to_user(p, ulenp, &sfull, 4);
+      }
+    }
+  }
+  return l_ret(tf, r);
 }
 
 static int l_fd_getsockname(struct process *p, struct trap_frame *tf) {

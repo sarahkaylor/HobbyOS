@@ -124,11 +124,32 @@ struct trap_frame;
 
 void linux_ns_slot_reset(struct process *p);
 void linux_ns_on_clone(struct process *creator, struct process *thr);
-void linux_ns_on_fork_flags(struct process *parent, struct process *child,
-                            uint64_t clone_flags);
+void linux_ns_on_exec_transfer(struct process *old_cur, struct process *leader);
+int linux_ns_on_fork_flags(struct process *parent, struct process *child,
+                           uint64_t clone_flags);
 void linux_ns_on_exit(struct process *grp);
 
-/* Preflight check before fork/clone with namespace flags (privilege + dead pidns). */
+/* Atomic namespace reservation for fork/clone so pool exhaustion or nesting
+   depth limits NEVER fail open into the parent namespace under SMP races. */
+struct linux_ns_prealloc {
+  int valid;
+  int consumed;
+  int want_user;
+  int want_pid;
+  int want_net;
+  int user_ns_id;
+  int pid_ns_id;
+  int net_ns_id;
+};
+
+int linux_ns_clone_prepare(struct process *parent, uint64_t clone_flags,
+                           struct linux_ns_prealloc *out);
+void linux_ns_clone_abort(struct linux_ns_prealloc *pa);
+int linux_ns_on_fork_commit(struct process *parent, struct process *child,
+                            struct linux_ns_prealloc *pa);
+
+/* Preflight check before fork/clone with namespace flags (privilege, dead pidns,
+   nesting depth, and pool slot availability). */
 int linux_ns_clone_preflight(struct process *parent, uint64_t clone_flags);
 
 /* User namespace ID & capability helpers (called by linux_compat_cred.c). */

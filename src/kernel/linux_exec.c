@@ -775,6 +775,8 @@ int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
   {
     struct process *old_cur = cur;
     cur = process_exec_become_leader(grp, cur);
+    linux_cred_on_exec_transfer(old_cur, cur);
+    linux_ns_on_exec_transfer(old_cur, cur);
     linux_seccomp_on_exec(old_cur, cur);
   }
 

@@ -1046,8 +1046,13 @@ static int l_rlimit_set(struct process *g, int resource, const linux_rlimit_t *n
   int rc = l_rlimit_get(g, resource, &cur);
   if (rc != 0) return rc;
   if (nr->rlim_cur > nr->rlim_max) return -EINVAL;
-  if (nr->rlim_max > cur.rlim_max && !linux_cred_capable(current_process(), L_CAP_SYS_RESOURCE))
-    return -EPERM;
+  {
+    struct process *me = current_process();
+    if (nr->rlim_max > cur.rlim_max &&
+        !(linux_ns_in_init_userns(me) &&
+          linux_cred_capable(me, L_CAP_SYS_RESOURCE)))
+      return -EPERM;
+  }
   if (resource != L_RLIMIT_NOFILE) return 0;
   if (nr->rlim_max > (uint64_t)MAX_OPEN_FDS) return -EPERM;
   if (!g) return -ESRCH;

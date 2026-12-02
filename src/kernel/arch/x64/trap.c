@@ -3276,8 +3276,13 @@ void sync_lower_handler_c(struct trap_frame *tf) {
   }
 
   if (syscall_num == 0xFF) {
-    schedule(tf, 1);
-    return;
+    /* On x86_64 Linux, syscall 255 is inotify_rm_watch; never short-circuit
+       PROC_FLAG_LINUX_ABI tasks before linux_compat_dispatch / seccomp! */
+    struct process *yp = current_process();
+    if (!yp || !(yp->abi_flags & PROC_FLAG_LINUX_ABI)) {
+      schedule(tf, 1);
+      return;
+    }
   }
   /* GB-014 (2026-10-21): route a Linux-ABI process by translating its syscall
      NUMBER to the HobbyOS number, then falling through to the existing handlers.

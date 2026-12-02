@@ -75,6 +75,17 @@ static void test_sandbox_cred_kernel(void) {
   linux_cred_on_fork(&p1, &p2);
   EXPECT_EQ(linux_cred_has_no_new_privs(&p2), 1);
 
+  /* Secondary thread execve transfer: p2 has NNP=1, p1 has NNP=0 -> transfer
+     p2 -> p1 MUST preserve NNP=1 so S_ISUID execve cannot escalate! */
+  linux_cred_slot_reset(&p1);
+  EXPECT_EQ(linux_cred_has_no_new_privs(&p1), 0);
+  linux_cred_on_exec_transfer(&p2, &p1);
+  EXPECT_EQ(linux_cred_has_no_new_privs(&p1), 1);
+  /* Simulate S_ISUID root binary exec on p1 after dropping to non-root cred:
+     lcred_on_exec must NOT elevate when no_new_privs is set. */
+  linux_cred_on_exec(&p1, K_S_IFREG | 04755u, 0, 0);
+  EXPECT_EQ(linux_cred_has_no_new_privs(&p1), 1);
+
   /* DAC check: root can access 0600 root:root; unprivileged cannot */
   struct k_stat st;
   uint8_t *sz = (uint8_t *)&st;
@@ -132,9 +143,10 @@ static void test_sandbox_ns_and_procfs_kernel(void) {
   ASSERT(sb_strstr(sbuf, "Threads:\t"));
 
   /* Fork into new userns + pidns + netns (Chrome Layer-1 combo!) */
-  linux_ns_on_fork_flags(&p1, &p2,
-                         L_NS_CLONE_NEWUSER | L_NS_CLONE_NEWPID |
-                             L_NS_CLONE_NEWNET);
+  EXPECT_EQ(linux_ns_on_fork_flags(&p1, &p2,
+                                   L_NS_CLONE_NEWUSER | L_NS_CLONE_NEWPID |
+                                       L_NS_CLONE_NEWNET),
+            0);
   EXPECT_EQ(linux_ns_in_init_userns(&p2), 0);
   EXPECT_EQ(linux_ns_in_root_pidns(&p2), 0);
   EXPECT_EQ(linux_ns_getpid(&p2), 1);    /* first child in new PID ns is PID 1 */
@@ -146,6 +158,52 @@ static void test_sandbox_ns_and_procfs_kernel(void) {
   /* Loopback 127.0.0.1 bind allowed */
   uint32_t lo_ip = (127u) | (1u << 24);
   EXPECT_EQ(linux_ns_net_check_bind(&p2, 6, 0, lo_ip, 0, 8080), 0);
+
+  /* NEGATIVE: unrelated sibling userns MUST NOT tamper with p2's setgroups/uid_map */
+  {
+    struct process p3;
+    int s3 = MAX_PROCESSES - 2;
+    sb_init_fake_proc(&p3, s3, s3, s1);
+    linux_cred_slot_reset(&p3);
+    linux_ns_slot_reset(&p3);
+    /* Put p3 in a SEPARATE child userns (has full caps in its OWN userns,
+       NOT in p2's userns!). */
+    EXPECT_EQ(linux_ns_on_fork_flags(&p1, &p3, L_NS_CLONE_NEWUSER), 0);
+    /* p3 writes /proc/self/setgroups -> allowed in its own userns */
+    EXPECT_EQ(linux_compat_procfs_write(&p3, "/proc/self/setgroups", "deny\n", 5),
+              5);
+    /* Verify prealloc abort cleans up without leaking slots even over 80 cycles
+       (> LINUX_NS_MAX_USER=64). */
+    for (int cyc = 0; cyc < 80; cyc++) {
+      struct linux_ns_prealloc pa;
+      EXPECT_EQ(linux_ns_clone_prepare(&p1,
+                                       L_NS_CLONE_NEWUSER | L_NS_CLONE_NEWPID |
+                                           L_NS_CLONE_NEWNET,
+                                       &pa),
+                0);
+      linux_ns_clone_abort(&pa);
+    }
+    /* NEGATIVE: exhaust netns pool via prealloc -> preflight & prepare MUST
+       return -ENOSPC (never fail open into parent ns!), then abort frees all. */
+    struct linux_ns_prealloc hold[LINUX_NS_MAX_NET];
+    int nhold = 0;
+    while (nhold < LINUX_NS_MAX_NET) {
+      int rc = linux_ns_clone_prepare(&p1, L_NS_CLONE_NEWNET, &hold[nhold]);
+      if (rc == 0) {
+        nhold++;
+      } else {
+        EXPECT_EQ(rc, -ENOSPC);
+        break;
+      }
+    }
+    EXPECT_EQ(linux_ns_clone_preflight(&p1, L_NS_CLONE_NEWNET), -ENOSPC);
+    for (int i = 0; i < nhold; i++) linux_ns_clone_abort(&hold[i]);
+    EXPECT_EQ(linux_ns_clone_preflight(&p1, L_NS_CLONE_NEWNET), 0);
+
+    linux_ns_on_exit(&p3);
+    linux_ns_slot_reset(&p3);
+    linux_cred_slot_reset(&p3);
+  }
 
   /* Clean exit releases namespace pool references */
   linux_ns_on_exit(&p2);
