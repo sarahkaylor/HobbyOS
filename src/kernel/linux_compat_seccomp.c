@@ -44,30 +44,26 @@
 /* Part 1: Pure Host-Testable cBPF Verifier, Interpreter & Action Precedence */
 /* ========================================================================= */
 
-static uint32_t sc_read_u32_le(const uint8_t *buf, uint32_t off) {
-  return (uint32_t)buf[off + 0] | ((uint32_t)buf[off + 1] << 8) |
-         ((uint32_t)buf[off + 2] << 16) | ((uint32_t)buf[off + 3] << 24);
-}
-
-static uint32_t sc_load_data_word(const struct l_seccomp_data *sd,
-                                  uint32_t off) {
-  /* Explicit byte-wise packing into canonical little-endian seccomp_data
-     layout (no unaligned pointer casts; safe on strict-alignment AArch64). */
-  uint8_t raw[64];
-  uint32_t nr = (uint32_t)sd->nr;
-  uint32_t arch = sd->arch;
-  uint64_t ip = sd->instruction_pointer;
-
-  for (int i = 0; i < 4; i++) raw[0 + i] = (uint8_t)(nr >> (i * 8));
-  for (int i = 0; i < 4; i++) raw[4 + i] = (uint8_t)(arch >> (i * 8));
-  for (int i = 0; i < 8; i++) raw[8 + i] = (uint8_t)(ip >> (i * 8));
-  for (int a = 0; a < 6; a++) {
-    uint64_t v = sd->args[a];
-    for (int i = 0; i < 8; i++)
-      raw[16 + a * 8 + i] = (uint8_t)(v >> (i * 8));
-  }
-  if (off > 60u || (off & 3u) != 0) return 0;
-  return sc_read_u32_le(raw, off);
+/* Pre-pack struct l_seccomp_data into canonical little-endian 32-bit words
+ * once per BPF evaluation (no unaligned pointer casts; safe on AArch64). */
+static inline void sc_pack_data_words(const struct l_seccomp_data *sd,
+                                      uint32_t w[16]) {
+  w[0] = (uint32_t)sd->nr;
+  w[1] = sd->arch;
+  w[2] = (uint32_t)(sd->instruction_pointer & 0xFFFFFFFFu);
+  w[3] = (uint32_t)(sd->instruction_pointer >> 32);
+  w[4] = (uint32_t)(sd->args[0] & 0xFFFFFFFFu);
+  w[5] = (uint32_t)(sd->args[0] >> 32);
+  w[6] = (uint32_t)(sd->args[1] & 0xFFFFFFFFu);
+  w[7] = (uint32_t)(sd->args[1] >> 32);
+  w[8] = (uint32_t)(sd->args[2] & 0xFFFFFFFFu);
+  w[9] = (uint32_t)(sd->args[2] >> 32);
+  w[10] = (uint32_t)(sd->args[3] & 0xFFFFFFFFu);
+  w[11] = (uint32_t)(sd->args[3] >> 32);
+  w[12] = (uint32_t)(sd->args[4] & 0xFFFFFFFFu);
+  w[13] = (uint32_t)(sd->args[4] >> 32);
+  w[14] = (uint32_t)(sd->args[5] & 0xFFFFFFFFu);
+  w[15] = (uint32_t)(sd->args[5] >> 32);
 }
 
 int lseccomp_verify_bpf(const struct l_sock_filter *insns, uint32_t len) {
@@ -176,9 +172,10 @@ int lseccomp_verify_bpf(const struct l_sock_filter *insns, uint32_t len) {
   return 0;
 }
 
-uint32_t lseccomp_run_bpf(const struct l_sock_filter *insns, uint32_t len,
-                          const struct l_seccomp_data *sd) {
-  if (!insns || len == 0 || !sd) return L_SECCOMP_RET_KILL_THREAD;
+static uint32_t lseccomp_run_bpf_words(const struct l_sock_filter *insns,
+                                       uint32_t len, const uint32_t w[16],
+                                       int *used_arg_or_ip) {
+  if (!insns || len == 0 || !w) return L_SECCOMP_RET_KILL_THREAD;
 
   uint32_t A = 0;
   uint32_t X = 0;
@@ -194,7 +191,11 @@ uint32_t lseccomp_run_bpf(const struct l_sock_filter *insns, uint32_t len,
 
     switch (f->code) {
     case L_BPF_LD | L_BPF_W | L_BPF_ABS:
-      A = sc_load_data_word(sd, k);
+      if (used_arg_or_ip && k >= 8u) {
+        *used_arg_or_ip = 1;
+        return L_SECCOMP_RET_KILL_THREAD;
+      }
+      A = (k <= 60u && (k & 3u) == 0u) ? w[k >> 2] : 0u;
       pc++;
       break;
     case L_BPF_LD | L_BPF_W | L_BPF_LEN:
@@ -336,6 +337,35 @@ uint32_t lseccomp_run_bpf(const struct l_sock_filter *insns, uint32_t len,
   return L_SECCOMP_RET_KILL_THREAD;
 }
 
+uint32_t lseccomp_run_bpf(const struct l_sock_filter *insns, uint32_t len,
+                          const struct l_seccomp_data *sd) {
+  if (!insns || len == 0 || !sd) return L_SECCOMP_RET_KILL_THREAD;
+  uint32_t w[16];
+  sc_pack_data_words(sd, w);
+  return lseccomp_run_bpf_words(insns, len, w, 0);
+}
+
+void lseccomp_build_allow_bitmap(const struct l_sock_filter *insns,
+                                 uint32_t len, uint32_t arch,
+                                 uint64_t out_bitmap[L_SECCOMP_CACHE_WORDS]) {
+  for (uint32_t i = 0; i < L_SECCOMP_CACHE_WORDS; i++) out_bitmap[i] = 0ULL;
+  if (!insns || len == 0) return;
+
+  uint32_t w[16];
+  for (int i = 0; i < 16; i++) w[i] = 0u;
+  w[1] = arch;
+
+  for (uint32_t nr = 0; nr < L_SECCOMP_CACHE_SYSCALLS; nr++) {
+    w[0] = nr;
+    int used_arg_or_ip = 0;
+    uint32_t res = lseccomp_run_bpf_words(insns, len, w, &used_arg_or_ip);
+    if (!used_arg_or_ip &&
+        (res & L_SECCOMP_RET_ACTION_FULL) == L_SECCOMP_RET_ALLOW) {
+      out_bitmap[nr >> 6] |= (1ULL << (nr & 63u));
+    }
+  }
+}
+
 /* Explicit severity precedence (lower rank = higher priority).
    CRITICAL: SECCOMP_RET_KILL_PROCESS is 0x80000000 while KILL_THREAD is
    0x00000000 and ALLOW is 0x7fff0000 — raw unsigned `<` would wrongly let
@@ -421,16 +451,26 @@ struct lseccomp_filter_node {
   uint32_t refcount;
   uint32_t chain_cost; /* cumulative sum of (len + 4) up to this node */
   struct l_sock_filter *insns;
+  /* Cumulative SECCOMP_CACHE_NR_ONLY allow bitmap across this node and all
+   * ancestors (prev_id chain): immutable once published, read lock-free. */
+  uint64_t allow_bitmap[L_SECCOMP_CACHE_WORDS];
 };
 
 struct lseccomp_task {
   uint32_t slot_seq;
-  int16_t head_id;    /* -1 = no filters */
+  int16_t head_id;    /* -1 = no filters (protected by g_seccomp_lock) */
   uint8_t mode;       /* 0=DISABLED, 1=STRICT, 2=FILTER */
   uint8_t initialized;
   uint16_t filter_count;
   uint16_t pad;
-};
+  /* Atomic lock-free snapshot: (mode << 16) | (uint16_t)(head_id + 1).
+   * Published with RELEASE after g_sc_filters[head_id] is immutable. */
+  uint32_t head_and_mode;
+  /* In-flight lock-free reader pin on this task slot: sc_task_clear_locked()
+   * unpublishes head_and_mode + g_sc_active (SEQ_CST) then waits for
+   * readers == 0 before releasing any filter refcounts/frames. */
+  volatile uint32_t readers;
+} __attribute__((aligned(64)));
 
 struct lseccomp_free_item {
   void *ptr;
@@ -443,6 +483,32 @@ static int g_seccomp_inited = 0;
 static struct lseccomp_filter_node g_sc_filters[LINUX_SECCOMP_MAX_FILTERS];
 static struct lseccomp_task g_sc_tasks[MAX_PROCESSES];
 static uint8_t g_sc_active[MAX_PROCESSES];
+
+static inline uint32_t sc_host_arch(void) {
+#ifdef __aarch64__
+  return L_AUDIT_ARCH_AARCH64;
+#else
+  return L_AUDIT_ARCH_X86_64;
+#endif
+}
+
+static inline uint32_t sc_pack_hm(uint8_t mode, int16_t head_id) {
+  return ((uint32_t)mode << 16) | (uint32_t)(uint16_t)(head_id + 1);
+}
+
+static inline void sc_publish_task_locked(struct lseccomp_task *t, int slot) {
+  uint32_t hm = sc_pack_hm(t->mode, t->head_id);
+  __atomic_store_n(&t->head_and_mode, hm, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_sc_active[slot],
+                   t->mode != L_SECCOMP_MODE_DISABLED ? 1u : 0u,
+                   __ATOMIC_RELEASE);
+}
+
+static inline void sc_task_wait_readers(struct lseccomp_task *t) {
+  while (__atomic_load_n(&t->readers, __ATOMIC_SEQ_CST) != 0u) {
+    cpu_relax();
+  }
+}
 
 static void sc_init_once(void) {
   if (__atomic_load_n(&g_seccomp_inited, __ATOMIC_ACQUIRE)) return;
@@ -483,6 +549,7 @@ static void sc_filter_put_locked(int16_t id,
     n->refcount = 0;
     n->chain_cost = 0;
     n->insns = 0;
+    for (uint32_t w = 0; w < L_SECCOMP_CACHE_WORDS; w++) n->allow_bitmap[w] = 0ULL;
     id = prev;
   }
 }
@@ -506,15 +573,20 @@ static void sc_task_clear_locked(struct lseccomp_task *t, int slot,
                                  uint32_t seq,
                                  struct lseccomp_free_item *freelist,
                                  int *nfree, int max_free) {
+  /* Unpublish with SEQ_CST and wait for any in-flight lock-free reader on this
+   * slot (e.g. concurrent SIGKILL calling linux_seccomp_on_exit while target
+   * executes linux_seccomp_check on another CPU) BEFORE releasing filter refs. */
+  __atomic_store_n(&g_sc_active[slot], 0u, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&t->head_and_mode, 0u, __ATOMIC_SEQ_CST);
+  sc_task_wait_readers(t);
   if (t->initialized && t->head_id >= 0) {
     sc_filter_put_locked(t->head_id, freelist, nfree, max_free);
   }
-  t->slot_seq = seq;
+  __atomic_store_n(&t->slot_seq, seq, __ATOMIC_RELEASE);
   t->head_id = -1;
   t->mode = L_SECCOMP_MODE_DISABLED;
   t->initialized = 1;
   t->filter_count = 0;
-  __atomic_store_n(&g_sc_active[slot], 0, __ATOMIC_RELEASE);
 }
 
 static struct lseccomp_task *sc_ensure_locked(struct process *p,
@@ -550,6 +622,37 @@ int linux_seccomp_is_active(struct process *p) {
   int slot = sc_slot_of(p);
   if (slot < 0) return 0;
   return __atomic_load_n(&g_sc_active[slot], __ATOMIC_ACQUIRE) != 0;
+}
+
+int linux_seccomp_fast_allow(struct process *p, uint64_t nr) {
+  int slot = sc_slot_of(p);
+  if (slot < 0) return 1;
+  if (__atomic_load_n(&g_sc_active[slot], __ATOMIC_ACQUIRE) == 0u) return 1;
+
+  struct lseccomp_task *t = &g_sc_tasks[slot];
+  uint32_t cur_seq = process_slot_seq(slot);
+  int allowed = 0;
+
+  kernel_preempt_disable();
+  __atomic_add_fetch(&t->readers, 1u, __ATOMIC_SEQ_CST);
+  if (__atomic_load_n(&t->slot_seq, __ATOMIC_ACQUIRE) == cur_seq) {
+    uint32_t hm = __atomic_load_n(&t->head_and_mode, __ATOMIC_SEQ_CST);
+    uint32_t mode = hm >> 16;
+    if (mode == L_SECCOMP_MODE_DISABLED) {
+      allowed = 1;
+    } else if (mode == L_SECCOMP_MODE_STRICT) {
+      allowed = lseccomp_strict_allowed(sc_host_arch(), (int32_t)nr);
+    } else if (mode == L_SECCOMP_MODE_FILTER) {
+      int16_t hid = (int16_t)((int32_t)(hm & 0xFFFFu) - 1);
+      if (hid >= 0 && hid < LINUX_SECCOMP_MAX_FILTERS &&
+          nr < L_SECCOMP_CACHE_SYSCALLS) {
+        allowed = lseccomp_bitmap_test(g_sc_filters[hid].allow_bitmap, nr);
+      }
+    }
+  }
+  __atomic_sub_fetch(&t->readers, 1u, __ATOMIC_RELEASE);
+  kernel_preempt_enable();
+  return allowed;
 }
 
 int linux_seccomp_get_mode(struct process *p) {
@@ -611,9 +714,12 @@ static void sc_inherit(struct process *parent, struct process *child) {
       sc_ensure_locked(parent, fl, &nf, LINUX_SECCOMP_MAX_CHAIN);
   struct lseccomp_task *ct = &g_sc_tasks[cs];
   if (ct->initialized && ct->head_id >= 0) {
+    __atomic_store_n(&g_sc_active[cs], 0u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&ct->head_and_mode, 0u, __ATOMIC_SEQ_CST);
+    sc_task_wait_readers(ct);
     sc_filter_put_locked(ct->head_id, fl, &nf, LINUX_SECCOMP_MAX_CHAIN);
   }
-  ct->slot_seq = cseq;
+  __atomic_store_n(&ct->slot_seq, cseq, __ATOMIC_RELEASE);
   ct->initialized = 1;
   if (pt && pt->mode != L_SECCOMP_MODE_DISABLED) {
     ct->mode = pt->mode;
@@ -623,13 +729,12 @@ static void sc_inherit(struct process *parent, struct process *child) {
         g_sc_filters[ct->head_id].active) {
       g_sc_filters[ct->head_id].refcount++;
     }
-    __atomic_store_n(&g_sc_active[cs], 1, __ATOMIC_RELEASE);
   } else {
     ct->mode = L_SECCOMP_MODE_DISABLED;
     ct->head_id = -1;
     ct->filter_count = 0;
-    __atomic_store_n(&g_sc_active[cs], 0, __ATOMIC_RELEASE);
   }
+  sc_publish_task_locked(ct, cs);
   spinlock_release(&g_seccomp_lock);
   sc_flush_freelist(fl, nf);
 }
@@ -686,7 +791,7 @@ int linux_seccomp_set_strict_kernel(struct process *p) {
     rc = -EINVAL;
   } else {
     t->mode = L_SECCOMP_MODE_STRICT;
-    __atomic_store_n(&g_sc_active[slot], 1, __ATOMIC_RELEASE);
+    sc_publish_task_locked(t, slot);
     rc = 0;
   }
   spinlock_release(&g_seccomp_lock);
@@ -732,6 +837,11 @@ int linux_seccomp_install_kernel_filter(struct process *p,
   const uint8_t *src = (const uint8_t *)insns;
   uint8_t *dst = (uint8_t *)buf;
   for (uint32_t i = 0; i < bytes; i++) dst[i] = src[i];
+
+  /* Precompute this filter's SECCOMP_CACHE_NR_ONLY allow bitmap OUTSIDE
+   * g_seccomp_lock so install never extends lock hold time. */
+  uint64_t local_bmp[L_SECCOMP_CACHE_WORDS];
+  lseccomp_build_allow_bitmap(buf, len, sc_host_arch(), local_bmp);
 
   struct process *grp = process_group(p);
   int gpid = grp ? grp->pid : p->pid;
@@ -813,13 +923,24 @@ int linux_seccomp_install_kernel_filter(struct process *p,
   g_sc_filters[nid].refcount = 1; /* caller's new ref */
   g_sc_filters[nid].chain_cost = new_cost;
   g_sc_filters[nid].insns = buf;
+  if (t->head_id >= 0 && t->head_id < LINUX_SECCOMP_MAX_FILTERS &&
+      g_sc_filters[t->head_id].active) {
+    for (uint32_t w = 0; w < L_SECCOMP_CACHE_WORDS; w++) {
+      g_sc_filters[nid].allow_bitmap[w] =
+          local_bmp[w] & g_sc_filters[t->head_id].allow_bitmap[w];
+    }
+  } else {
+    for (uint32_t w = 0; w < L_SECCOMP_CACHE_WORDS; w++) {
+      g_sc_filters[nid].allow_bitmap[w] = local_bmp[w];
+    }
+  }
   /* Note: caller transfers its existing reference on old head_id into
      g_sc_filters[nid].prev_id, so old head_id's refcount stays balanced! */
 
   t->head_id = (int16_t)nid;
   t->mode = L_SECCOMP_MODE_FILTER;
   t->filter_count++;
-  __atomic_store_n(&g_sc_active[slot], 1, __ATOMIC_RELEASE);
+  sc_publish_task_locked(t, slot);
 
   /* Commit TSYNC across all sibling threads atomically under g_seccomp_lock.
      Also propagate no_new_privs under g_cred_lock (rank 66 > seccomp 62) with
@@ -841,10 +962,12 @@ int linux_seccomp_install_kernel_filter(struct process *p,
       st->mode = L_SECCOMP_MODE_FILTER;
       st->filter_count = t->filter_count;
       g_sc_filters[nid].refcount++;
+      /* Publish new head BEFORE putting old_head; old_head is a verified
+       * ancestor of nid so its refcount stays >= 1 for as long as st lives. */
+      sc_publish_task_locked(st, i);
       if (old_head >= 0) {
         sc_filter_put_locked(old_head, fl, &nf, LINUX_SECCOMP_MAX_CHAIN);
       }
-      __atomic_store_n(&g_sc_active[i], 1, __ATOMIC_RELEASE);
       if (caller_nnp) {
         linux_cred_set_no_new_privs_if_seq(m, sseq);
       }
@@ -905,63 +1028,86 @@ int linux_seccomp_check(struct process *p, struct trap_frame *tf, uint64_t nr) {
   int slot = sc_slot_of(p);
   if (slot < 0) return 0;
 
-  struct l_seccomp_data sd;
-  sd.nr = (int32_t)nr;
-#ifdef __aarch64__
-  sd.arch = L_AUDIT_ARCH_AARCH64;
-#else
-  sd.arch = L_AUDIT_ARCH_X86_64;
-#endif
-  sd.instruction_pointer = tf->elr;
-  sd.args[0] = l_arg(tf, 0);
-  sd.args[1] = l_arg(tf, 1);
-  sd.args[2] = l_arg(tf, 2);
-  sd.args[3] = l_arg(tf, 3);
-  sd.args[4] = l_arg(tf, 4);
-  sd.args[5] = l_arg(tf, 5);
-
-  /* Evaluate strict mode or filter chain under g_seccomp_lock (all BPF buffers
-     are pinned in kernel memory, bounded to <= 32768 insns, zero blocking). */
-  struct lseccomp_free_item fl[LINUX_SECCOMP_MAX_CHAIN];
-  int nf = 0;
+  struct lseccomp_task *t = &g_sc_tasks[slot];
+  uint32_t cur_seq = process_slot_seq(slot);
   int mode = L_SECCOMP_MODE_DISABLED;
   uint32_t result = L_SECCOMP_RET_ALLOW;
   int should_log = 0;
+  int seq_mismatch = 0;
+  struct l_seccomp_data sd;
+  sd.nr = (int32_t)nr;
+  sd.arch = sc_host_arch();
+  sd.instruction_pointer = tf->elr;
 
-  spinlock_acquire(&g_seccomp_lock);
-  struct lseccomp_task *t =
-      sc_ensure_locked(p, fl, &nf, LINUX_SECCOMP_MAX_CHAIN);
-  if (t) {
-    mode = t->mode;
+  /* Lock-free hot path: pin this task slot with t->readers (preemption off)
+   * so filter nodes remain immutable and live across concurrent TSYNC or
+   * remote SIGKILL, with ZERO global g_seccomp_lock contention across CPUs. */
+  kernel_preempt_disable();
+  __atomic_add_fetch(&t->readers, 1u, __ATOMIC_SEQ_CST);
+  if (__atomic_load_n(&t->slot_seq, __ATOMIC_ACQUIRE) != cur_seq) {
+    seq_mismatch = 1;
+  } else {
+    uint32_t hm = __atomic_load_n(&t->head_and_mode, __ATOMIC_SEQ_CST);
+    mode = (int)(hm >> 16);
     if (mode == L_SECCOMP_MODE_STRICT) {
       if (!lseccomp_strict_allowed(sd.arch, sd.nr)) {
         result = L_SECCOMP_RET_KILL_PROCESS;
       }
-    } else if (mode == L_SECCOMP_MODE_FILTER && t->head_id >= 0) {
-      /* Walk newest -> oldest: first filter sets best; older filter only
-         overrides if strictly higher severity (lower rank). */
-      int16_t cur_id = t->head_id;
-      int first = 1;
-      for (int hops = 0; hops < LINUX_SECCOMP_MAX_CHAIN && cur_id >= 0 &&
-                         cur_id < LINUX_SECCOMP_MAX_FILTERS;
-           hops++) {
-        const struct lseccomp_filter_node *fn = &g_sc_filters[cur_id];
-        if (!fn->active || !fn->insns) break;
-        uint32_t r = lseccomp_run_bpf(fn->insns, fn->len, &sd);
-        if (first) {
-          result = r;
-          should_log = (fn->log_flag != 0);
-          first = 0;
-        } else if (lseccomp_action_rank(r) < lseccomp_action_rank(result)) {
-          result = r;
-          should_log = (fn->log_flag != 0);
+    } else if (mode == L_SECCOMP_MODE_FILTER) {
+      int16_t hid = (int16_t)((int32_t)(hm & 0xFFFFu) - 1);
+      if (hid >= 0 && hid < LINUX_SECCOMP_MAX_FILTERS) {
+        /* O(1) SECCOMP_CACHE_NR_ONLY fast path: skip arg unpacking & cBPF! */
+        if (nr < L_SECCOMP_CACHE_SYSCALLS &&
+            lseccomp_bitmap_test(g_sc_filters[hid].allow_bitmap, nr)) {
+          __atomic_sub_fetch(&t->readers, 1u, __ATOMIC_RELEASE);
+          kernel_preempt_enable();
+          return 0;
         }
-        cur_id = fn->prev_id;
+        sd.args[0] = l_arg(tf, 0);
+        sd.args[1] = l_arg(tf, 1);
+        sd.args[2] = l_arg(tf, 2);
+        sd.args[3] = l_arg(tf, 3);
+        sd.args[4] = l_arg(tf, 4);
+        sd.args[5] = l_arg(tf, 5);
+        uint32_t w[16];
+        sc_pack_data_words(&sd, w);
+
+        /* Walk newest -> oldest lock-free: first filter sets best; older
+           filter only overrides if strictly higher severity (lower rank). */
+        int16_t cur_id = hid;
+        int first = 1;
+        for (int hops = 0; hops < LINUX_SECCOMP_MAX_CHAIN && cur_id >= 0 &&
+                           cur_id < LINUX_SECCOMP_MAX_FILTERS;
+             hops++) {
+          const struct lseccomp_filter_node *fn = &g_sc_filters[cur_id];
+          if (!fn->active || !fn->insns) break;
+          uint32_t r = lseccomp_run_bpf_words(fn->insns, fn->len, w, 0);
+          if (first) {
+            result = r;
+            should_log = (fn->log_flag != 0);
+            first = 0;
+          } else if (lseccomp_action_rank(r) < lseccomp_action_rank(result)) {
+            result = r;
+            should_log = (fn->log_flag != 0);
+          }
+          cur_id = fn->prev_id;
+        }
       }
     }
   }
-  spinlock_release(&g_seccomp_lock);
-  sc_flush_freelist(fl, nf);
+  __atomic_sub_fetch(&t->readers, 1u, __ATOMIC_RELEASE);
+  kernel_preempt_enable();
+
+  if (seq_mismatch) {
+    /* Recycled PID slot that skipped on_exit: lazily clear under lock. */
+    struct lseccomp_free_item fl[LINUX_SECCOMP_MAX_CHAIN];
+    int nf = 0;
+    spinlock_acquire(&g_seccomp_lock);
+    (void)sc_ensure_locked(p, fl, &nf, LINUX_SECCOMP_MAX_CHAIN);
+    spinlock_release(&g_seccomp_lock);
+    sc_flush_freelist(fl, nf);
+    return 0;
+  }
 
   if (mode == L_SECCOMP_MODE_DISABLED) return 0;
 

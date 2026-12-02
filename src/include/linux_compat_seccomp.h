@@ -109,6 +109,8 @@
 #define L_BPF_MEMWORDS           16u
 #define L_SECCOMP_MAX_CHAIN_INSNS 32768u
 #define L_SECCOMP_FILTER_PENALTY 4u
+#define L_SECCOMP_CACHE_SYSCALLS 512u
+#define L_SECCOMP_CACHE_WORDS    (L_SECCOMP_CACHE_SYSCALLS / 64u)
 
 /* ---- Linux ABI structures ---- */
 
@@ -146,6 +148,20 @@ uint32_t lseccomp_combine_actions(uint32_t older_best, uint32_t newer_res);
 int lseccomp_strict_allowed(uint32_t arch, int32_t nr);
 int lseccomp_action_avail(uint32_t action);
 
+/* Build a provably-exact SECCOMP_CACHE_NR_ONLY allow bitmap for syscalls
+ * 0..L_SECCOMP_CACHE_SYSCALLS-1 on `arch`.  Bit `nr` is set ONLY when the
+ * verified filter unconditionally returns SECCOMP_RET_ALLOW for (arch, nr)
+ * without ever loading instruction_pointer or args[0..5] (offsets >= 8). */
+void lseccomp_build_allow_bitmap(const struct l_sock_filter *insns,
+                                 uint32_t len, uint32_t arch,
+                                 uint64_t out_bitmap[L_SECCOMP_CACHE_WORDS]);
+
+static inline int lseccomp_bitmap_test(
+    const uint64_t bitmap[L_SECCOMP_CACHE_WORDS], uint64_t nr) {
+  if (nr >= L_SECCOMP_CACHE_SYSCALLS) return 0;
+  return (bitmap[nr >> 6] & (1ULL << (nr & 63u))) != 0ULL;
+}
+
 /* Host-testable filter chain helper (evaluates array ordered oldest..newest). */
 struct lseccomp_prog_view {
   const struct l_sock_filter *insns;
@@ -162,6 +178,11 @@ struct trap_frame;
 
 /* Lock-free fast check used at top-of-syscall fast paths & dispatch. */
 int linux_seccomp_is_active(struct process *p);
+
+/* Lock-free O(1) check: returns 1 iff `nr` is provably allowed without
+ * inspecting arguments/IP (seccomp disabled, strict-mode allowlist, or
+ * SECCOMP_CACHE_NR_ONLY bitmap hit across the entire stacked filter chain). */
+int linux_seccomp_fast_allow(struct process *p, uint64_t nr);
 
 /* Pre-dispatch enforcement hook.  Returns 0 to allow syscall execution, or 1
    if the syscall was intercepted (errno set, SIGSYS planted, or killed). */

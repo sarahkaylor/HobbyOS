@@ -234,10 +234,14 @@ static void test_sandbox_seccomp_kernel_and_frame_leak(void) {
       {L_BPF_RET | L_BPF_K, 0, 0, L_SECCOMP_RET_ALLOW},
   };
   EXPECT_EQ(linux_seccomp_is_active(&p1), 0);
+  EXPECT_EQ(linux_seccomp_fast_allow(&p1, 228), 1);
   EXPECT_EQ(linux_seccomp_install_kernel_filter(
                 &p1, prog, 2, L_SECCOMP_FILTER_FLAG_SPEC_ALLOW),
             0);
   EXPECT_EQ(linux_seccomp_is_active(&p1), 1);
+  EXPECT_EQ(linux_seccomp_fast_allow(&p1, 228), 1);
+  EXPECT_EQ(linux_seccomp_fast_allow(&p1, 24), 1);
+  EXPECT_EQ(linux_seccomp_fast_allow(&p1, 512), 0);
   EXPECT_EQ(linux_seccomp_get_mode(&p1), L_SECCOMP_MODE_FILTER);
   EXPECT_EQ((int)linux_seccomp_get_filter_count(&p1), 1);
 
@@ -252,12 +256,26 @@ static void test_sandbox_seccomp_kernel_and_frame_leak(void) {
   /* Fork inherits filter chain (refcount bumped) */
   linux_seccomp_on_fork(&p1, &p2);
   EXPECT_EQ(linux_seccomp_is_active(&p2), 1);
+  EXPECT_EQ(linux_seccomp_fast_allow(&p2, 228), 1);
   EXPECT_EQ((int)linux_seccomp_get_filter_count(&p2), 1);
 
-  /* Stack a second filter on p2 */
-  EXPECT_EQ(linux_seccomp_install_kernel_filter(&p2, prog, 2, 0), 0);
+  /* Stack a second filter on p2: deny nr=24, inspect args on nr=98, allow rest */
+  struct l_sock_filter prog2[7] = {
+      {L_BPF_LD | L_BPF_W | L_BPF_ABS, 0, 0, 0},
+      {L_BPF_JMP | L_BPF_JEQ | L_BPF_K, 0, 1, 24},
+      {L_BPF_RET | L_BPF_K, 0, 0, L_SECCOMP_RET_ERRNO | EPERM},
+      {L_BPF_JMP | L_BPF_JEQ | L_BPF_K, 0, 2, 98},
+      {L_BPF_LD | L_BPF_W | L_BPF_ABS, 0, 0, 16},
+      {L_BPF_RET | L_BPF_K, 0, 0, L_SECCOMP_RET_ALLOW},
+      {L_BPF_RET | L_BPF_K, 0, 0, L_SECCOMP_RET_ALLOW},
+  };
+  EXPECT_EQ(linux_seccomp_install_kernel_filter(&p2, prog2, 7, 0), 0);
   EXPECT_EQ((int)linux_seccomp_get_filter_count(&p2), 2);
   EXPECT_EQ((int)linux_seccomp_get_filter_count(&p1), 1);
+  EXPECT_EQ(linux_seccomp_fast_allow(&p2, 228), 1);
+  EXPECT_EQ(linux_seccomp_fast_allow(&p2, 24), 0);  /* denied by stacked filter */
+  EXPECT_EQ(linux_seccomp_fast_allow(&p2, 98), 0);  /* arg-inspected: never cached */
+  EXPECT_EQ(linux_seccomp_fast_allow(&p1, 24), 1);  /* parent unaffected */
 
   /* /proc/self/status reflects Seccomp: 2 and Seccomp_filters: 2 */
   char sbuf[1024];
@@ -279,6 +297,13 @@ static void test_sandbox_seccomp_kernel_and_frame_leak(void) {
   /* Strict mode kernel transition */
   EXPECT_EQ(linux_seccomp_set_strict_kernel(&p1), 0);
   EXPECT_EQ(linux_seccomp_get_mode(&p1), L_SECCOMP_MODE_STRICT);
+#ifdef __aarch64__
+  EXPECT_EQ(linux_seccomp_fast_allow(&p1, 63), 1);
+  EXPECT_EQ(linux_seccomp_fast_allow(&p1, 228), 0);
+#else
+  EXPECT_EQ(linux_seccomp_fast_allow(&p1, 0), 1);
+  EXPECT_EQ(linux_seccomp_fast_allow(&p1, 228), 0);
+#endif
   /* NEGATIVE: cannot switch from STRICT to FILTER */
   EXPECT_EQ(linux_seccomp_install_kernel_filter(&p1, prog, 2, 0), -EINVAL);
 

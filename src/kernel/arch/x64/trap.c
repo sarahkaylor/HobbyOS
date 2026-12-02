@@ -3184,7 +3184,7 @@ void sync_lower_handler_c(struct trap_frame *tf) {
   if (syscall_num == 228) {
     struct process *sc_fast = current_process();
     if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI) &&
-        !linux_seccomp_is_active(sc_fast)) {
+        linux_seccomp_fast_allow(sc_fast, 228)) {
       int clk = (int)tf->regs[5];
       uint64_t tp = tf->regs[4];
       if (tp && (clk == 1 || clk == 4 || clk == 6 || clk == 7 ||
@@ -3216,7 +3216,7 @@ void sync_lower_handler_c(struct trap_frame *tf) {
      * dispatch/FAT hooks (avoids starving main thread via schedule()). */
     struct process *sc_fast = current_process();
     if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI) &&
-        !linux_seccomp_is_active(sc_fast)) {
+        linux_seccomp_fast_allow(sc_fast, 24)) {
       if (sc_cpu < MAX_CPUS) cp_fast_cpu[sc_cpu].fast_24++;
       tf->regs[0] = 0;
       if (sc_cpu < MAX_CPUS) core_in_syscall_pc[sc_cpu].v = 0;
@@ -3228,7 +3228,7 @@ void sync_lower_handler_c(struct trap_frame *tf) {
      * buffers or invalid args). */
     struct process *sc_fast = current_process();
     if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI) &&
-        !linux_seccomp_is_active(sc_fast)) {
+        linux_seccomp_fast_allow(sc_fast, 98)) {
       int who = (int)(int64_t)tf->regs[5];
       uint64_t uru = tf->regs[4];
       if (uru && (who == 0 || who == -1 || who == 1)) {
@@ -3250,7 +3250,7 @@ void sync_lower_handler_c(struct trap_frame *tf) {
      * l_fd_ioctl switch while preserving in_sys/last_syscall for [THRW]. */
     struct process *sc_fast = current_process();
     if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI) &&
-        !linux_seccomp_is_active(sc_fast)) {
+        linux_seccomp_fast_allow(sc_fast, 16)) {
       int fd = (int)(int64_t)tf->regs[5];
       uint32_t req = (uint32_t)tf->regs[4];
       if (((req >> 8) & 0xFFu) == 'N' && file_is_ntsync(sc_fast, fd)) {

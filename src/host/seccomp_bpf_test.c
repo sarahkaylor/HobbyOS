@@ -495,6 +495,86 @@ static void test_strict_mode_and_action_avail(void) {
   CHECK_EQ(lseccomp_run_bpf(neg_prog, 3, &sd), 1u, "BPF_NEG(0xffffffff) == 1");
 }
 
+static void test_allow_bitmap_cache_soundness(void) {
+  /* Filter with:
+   * - arch check (X86_64 only)
+   * - nr == 0 (read): unconditional ALLOW (no arg/ip read) -> MUST cache = 1
+   * - nr == 228 (clock_gettime): unconditional ALLOW -> MUST cache = 1
+   * - nr == 202 (futex): inspects args[1] (off 24) and allows if 0 -> MUST NOT cache (0)!
+   * - nr == 16 (ioctl): inspects instruction_pointer (off 8) -> MUST NOT cache (0)!
+   * - nr == 41 (socket): ERRNO(EPERM) -> MUST NOT cache (0)!
+   * - nr == 59 (execve): KILL_PROCESS -> MUST NOT cache (0)!
+   * - nr == 257 (openat): RET_LOG -> MUST NOT cache (0)!
+   * - default: RET_ALLOW (unconditional) -> other nrs in 0..511 MUST cache = 1
+   */
+  struct l_sock_filter filt[] = {
+      /* 0 */ INSN(L_BPF_LD | L_BPF_W | L_BPF_ABS, 0, 0, 4), /* arch */
+      /* 1 */ INSN(L_BPF_JMP | L_BPF_JEQ | L_BPF_K, 1, 0, L_AUDIT_ARCH_X86_64),
+      /* 2 */ INSN(L_BPF_RET | L_BPF_K, 0, 0, L_SECCOMP_RET_KILL_PROCESS),
+      /* 3 */ INSN(L_BPF_LD | L_BPF_W | L_BPF_ABS, 0, 0, 0), /* nr */
+      /* 4 */ INSN(L_BPF_JMP | L_BPF_JEQ | L_BPF_K, 0, 1, 0),
+      /* 5 */ INSN(L_BPF_RET | L_BPF_K, 0, 0, L_SECCOMP_RET_ALLOW),
+      /* 6 */ INSN(L_BPF_JMP | L_BPF_JEQ | L_BPF_K, 0, 1, 228),
+      /* 7 */ INSN(L_BPF_RET | L_BPF_K, 0, 0, L_SECCOMP_RET_ALLOW),
+      /* 8 */ INSN(L_BPF_JMP | L_BPF_JEQ | L_BPF_K, 0, 3, 202), /* futex */
+      /* 9 */ INSN(L_BPF_LD | L_BPF_W | L_BPF_ABS, 0, 0, 24),   /* args[1] lo */
+      /* 10 */ INSN(L_BPF_JMP | L_BPF_JEQ | L_BPF_K, 0, 1, 0),
+      /* 11 */ INSN(L_BPF_RET | L_BPF_K, 0, 0, L_SECCOMP_RET_ALLOW),
+      /* 12 */ INSN(L_BPF_JMP | L_BPF_JEQ | L_BPF_K, 0, 2, 16), /* ioctl */
+      /* 13 */ INSN(L_BPF_LD | L_BPF_W | L_BPF_ABS, 0, 0, 8),   /* ip lo */
+      /* 14 */ INSN(L_BPF_RET | L_BPF_K, 0, 0, L_SECCOMP_RET_ALLOW),
+      /* 15 */ INSN(L_BPF_JMP | L_BPF_JEQ | L_BPF_K, 0, 1, 41),
+      /* 16 */ INSN(L_BPF_RET | L_BPF_K, 0, 0, L_SECCOMP_RET_ERRNO | EPERM),
+      /* 17 */ INSN(L_BPF_JMP | L_BPF_JEQ | L_BPF_K, 0, 1, 59),
+      /* 18 */ INSN(L_BPF_RET | L_BPF_K, 0, 0, L_SECCOMP_RET_KILL_PROCESS),
+      /* 19 */ INSN(L_BPF_JMP | L_BPF_JEQ | L_BPF_K, 0, 1, 257),
+      /* 20 */ INSN(L_BPF_RET | L_BPF_K, 0, 0, L_SECCOMP_RET_LOG),
+      /* 21 */ INSN(L_BPF_RET | L_BPF_K, 0, 0, L_SECCOMP_RET_ALLOW),
+  };
+  uint32_t flen = (uint32_t)(sizeof(filt) / sizeof(filt[0]));
+  CHECK_EQ(lseccomp_verify_bpf(filt, flen), 0, "bitmap test filter verifies");
+
+  uint64_t bmp[L_SECCOMP_CACHE_WORDS];
+  lseccomp_build_allow_bitmap(filt, flen, L_AUDIT_ARCH_X86_64, bmp);
+
+  CHECK_EQ(lseccomp_bitmap_test(bmp, 0), 1, "bitmap: read(0) cached ALLOW");
+  CHECK_EQ(lseccomp_bitmap_test(bmp, 228), 1, "bitmap: clock_gettime(228) cached ALLOW");
+  CHECK_EQ(lseccomp_bitmap_test(bmp, 1), 1, "bitmap: default ALLOW nr=1 cached");
+  CHECK_EQ(lseccomp_bitmap_test(bmp, 511), 1, "bitmap: nr=511 cached ALLOW");
+  CHECK_EQ(lseccomp_bitmap_test(bmp, 512), 0, "bitmap: nr>=512 never cached");
+  CHECK_EQ(lseccomp_bitmap_test(bmp, 202), 0,
+           "NEG bitmap: arg-inspecting futex(202) MUST NOT be cached");
+  CHECK_EQ(lseccomp_bitmap_test(bmp, 16), 0,
+           "NEG bitmap: IP-inspecting ioctl(16) MUST NOT be cached");
+  CHECK_EQ(lseccomp_bitmap_test(bmp, 41), 0,
+           "NEG bitmap: ERRNO socket(41) MUST NOT be cached");
+  CHECK_EQ(lseccomp_bitmap_test(bmp, 59), 0,
+           "NEG bitmap: KILL execve(59) MUST NOT be cached");
+  CHECK_EQ(lseccomp_bitmap_test(bmp, 257), 0,
+           "NEG bitmap: LOG openat(257) MUST NOT be cached");
+
+  /* Wrong arch produces an all-zero bitmap */
+  uint64_t wrong_bmp[L_SECCOMP_CACHE_WORDS];
+  lseccomp_build_allow_bitmap(filt, flen, L_AUDIT_ARCH_AARCH64, wrong_bmp);
+  for (uint32_t w = 0; w < L_SECCOMP_CACHE_WORDS; w++) {
+    CHECK_EQ(wrong_bmp[w], 0ULL, "NEG bitmap: wrong arch -> all zero");
+  }
+
+  /* Verify stacked bitmap intersection: filter 2 denies nr=228 */
+  struct l_sock_filter filt2[] = {
+      INSN(L_BPF_LD | L_BPF_W | L_BPF_ABS, 0, 0, 0),
+      INSN(L_BPF_JMP | L_BPF_JEQ | L_BPF_K, 0, 1, 228),
+      INSN(L_BPF_RET | L_BPF_K, 0, 0, L_SECCOMP_RET_ERRNO | EACCES),
+      INSN(L_BPF_RET | L_BPF_K, 0, 0, L_SECCOMP_RET_ALLOW),
+  };
+  uint64_t bmp2[L_SECCOMP_CACHE_WORDS];
+  lseccomp_build_allow_bitmap(filt2, 4, L_AUDIT_ARCH_X86_64, bmp2);
+  for (uint32_t w = 0; w < L_SECCOMP_CACHE_WORDS; w++) bmp2[w] &= bmp[w];
+  CHECK_EQ(lseccomp_bitmap_test(bmp2, 0), 1, "stacked bitmap: read(0) still ALLOW");
+  CHECK_EQ(lseccomp_bitmap_test(bmp2, 228), 0, "NEG stacked bitmap: clock_gettime(228) cleared");
+  CHECK_EQ(lseccomp_bitmap_test(bmp2, 202), 0, "NEG stacked bitmap: futex(202) stays cleared");
+}
+
 int main(void) {
   test_uapi_abi_parity();
   test_verifier_negative_rejections();
@@ -502,6 +582,7 @@ int main(void) {
   test_chrome_sized_661_insn_filter();
   test_filter_stacking_precedence();
   test_strict_mode_and_action_avail();
+  test_allow_bitmap_cache_soundness();
 
   printf("seccomp_bpf_test_host: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
