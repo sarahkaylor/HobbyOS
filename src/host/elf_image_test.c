@@ -235,8 +235,87 @@ static void test_relocations(void) {
            "type 37 on an aarch64 image: ELF_ERR_RELOC");
 }
 
+static void test_parse_prefix_large_pie(void) {
+  /* Synthetic 290 MiB Chrome-shaped PIE parsed from a 4 KiB header prefix:
+   * 3 PT_LOAD segments spanning 292 MiB + PT_INTERP inside the first 1 KiB. */
+  uint8_t hdr[4096];
+  memset(hdr, 0, sizeof hdr);
+  hdr[0] = 0x7f; hdr[1] = 'E'; hdr[2] = 'L'; hdr[3] = 'F';
+  hdr[4] = 2; hdr[5] = 1; hdr[6] = 1;
+  uint16_t etype = 3; /* ET_DYN */
+  uint16_t emach = (uint16_t)ELF_MACHINE_NATIVE;
+  uint32_t ever = 1;
+  uint64_t entry = 0x03000100ULL;
+  uint64_t phoff = 64ULL;
+  uint16_t ehsize = 64, phent = 56, phnum = 4;
+  memcpy(hdr + 16, &etype, 2);
+  memcpy(hdr + 18, &emach, 2);
+  memcpy(hdr + 20, &ever, 4);
+  memcpy(hdr + 24, &entry, 8);
+  memcpy(hdr + 32, &phoff, 8);
+  memcpy(hdr + 52, &ehsize, 2);
+  memcpy(hdr + 54, &phent, 2);
+  memcpy(hdr + 56, &phnum, 2);
+
+  const char interp[] = "/lib/ld-linux-aarch64.so.1";
+  uint64_t ioff = 0x300ULL;
+  memcpy(hdr + ioff, interp, sizeof interp);
+
+  /* Phdr 0: PT_INTERP */
+  uint8_t *p0 = hdr + 64;
+  uint32_t pt = 3, pf = ELF_PF_R;
+  uint64_t isz = sizeof interp, al = 1;
+  memcpy(p0 + 0, &pt, 4); memcpy(p0 + 4, &pf, 4);
+  memcpy(p0 + 8, &ioff, 8); memcpy(p0 + 16, &ioff, 8);
+  memcpy(p0 + 32, &isz, 8); memcpy(p0 + 40, &isz, 8); memcpy(p0 + 48, &al, 8);
+
+  /* Phdr 1: PT_LOAD RO 48 MiB */
+  uint8_t *p1 = hdr + 64 + 56;
+  pt = 1; pf = ELF_PF_R;
+  uint64_t off1 = 0, va1 = 0, sz1 = 0x03000000ULL, al64k = 0x10000ULL;
+  memcpy(p1 + 0, &pt, 4); memcpy(p1 + 4, &pf, 4);
+  memcpy(p1 + 8, &off1, 8); memcpy(p1 + 16, &va1, 8);
+  memcpy(p1 + 32, &sz1, 8); memcpy(p1 + 40, &sz1, 8); memcpy(p1 + 48, &al64k, 8);
+
+  /* Phdr 2: PT_LOAD RX 225 MiB */
+  uint8_t *p2 = hdr + 64 + 2 * 56;
+  pt = 1; pf = ELF_PF_R | ELF_PF_X;
+  uint64_t off2 = 0x03000000ULL, va2 = 0x03000000ULL, sz2 = 0x0E100000ULL;
+  memcpy(p2 + 0, &pt, 4); memcpy(p2 + 4, &pf, 4);
+  memcpy(p2 + 8, &off2, 8); memcpy(p2 + 16, &va2, 8);
+  memcpy(p2 + 32, &sz2, 8); memcpy(p2 + 40, &sz2, 8); memcpy(p2 + 48, &al64k, 8);
+
+  /* Phdr 3: PT_LOAD RW 12 MiB file + 4 MiB BSS (span ~292 MiB) */
+  uint8_t *p3 = hdr + 64 + 3 * 56;
+  pt = 1; pf = ELF_PF_R | ELF_PF_W;
+  uint64_t off3 = 0x11100000ULL, va3 = 0x11100000ULL;
+  uint64_t fsz3 = 0x00C00123ULL, msz3 = 0x01000000ULL;
+  memcpy(p3 + 0, &pt, 4); memcpy(p3 + 4, &pf, 4);
+  memcpy(p3 + 8, &off3, 8); memcpy(p3 + 16, &va3, 8);
+  memcpy(p3 + 32, &fsz3, 8); memcpy(p3 + 40, &msz3, 8); memcpy(p3 + 48, &al64k, 8);
+
+  struct elf_image img;
+  uint64_t file_len = 0x12000000ULL; /* 288 MiB total file */
+  CHECK_EQ(elf_parse_prefix(hdr, sizeof hdr, file_len, &img, ELF_PARSE_ALLOW_INTERP),
+           ELF_OK, "parse_prefix accepts 288 MiB Chrome-shaped PIE from 4 KiB header");
+  CHECK_EQ((int)img.is_pie, 1, "parse_prefix records ET_DYN PIE");
+  CHECK_EQ((int)img.has_interp, 1, "parse_prefix captures PT_INTERP");
+  CHECK_EQ(img.nsegs, 3, "parse_prefix records 3 PT_LOAD segments");
+  CHECK_EQ(elf_image_span(&img), 0x12100000ULL, "parse_prefix span == 289 MiB");
+  /* Truncated file_len must still fail ELF_ERR_SEG_RANGE */
+  CHECK_EQ(elf_parse_prefix(hdr, sizeof hdr, 0x11500000ULL, &img, ELF_PARSE_ALLOW_INTERP),
+           ELF_ERR_SEG_RANGE, "parse_prefix rejects PT_LOAD past file_len");
+  /* hdr_len > file_len rejected */
+  CHECK_EQ(elf_parse_prefix(hdr, sizeof hdr, 512, &img, ELF_PARSE_ALLOW_INTERP),
+           ELF_ERR_ARGS, "parse_prefix rejects hdr_len > file_len");
+}
+
 int main(void) {
   printf("=== ELF image parser (GB-013) host tests ===\n");
+
+  /* Architecture-neutral prefix parser test (uses ELF_MACHINE_NATIVE): runs on
+   * both x86_64 and Apple Silicon arm64 hosts. */
+  test_parse_prefix_large_pie();
 
   /* The parser accepts only ELF_MACHINE_NATIVE, and the fixtures here are
    * x86_64 ELFs (the guest's architecture).  On a non-x86_64 host every parse
@@ -244,9 +323,9 @@ int main(void) {
    * zero-byte malloc -- a SIGSEGV inside _platform_memset rather than a test
    * verdict (measured on Apple silicon).  Say so and stop. */
 #if !defined(__x86_64__)
-  printf("SKIP: fixtures are x86_64 ELF; this host is not x86_64 "
-         "(elf_parse would return ELF_ERR_MACHINE by design)\n");
-  return 0;
+  printf("SKIP: x86_64 fixture tests (non-x86_64 host); prefix tests %d checks, %d failed\n",
+         checks, failures);
+  return failures == 0 ? 0 : 1;
 #endif
 
   /* --- argument hygiene ------------------------------------------------- */

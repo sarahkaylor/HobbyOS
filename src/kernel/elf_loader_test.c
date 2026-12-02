@@ -824,6 +824,106 @@ static void test_dispatch_track(void) {
   }
 }
 
+static void test_map_demand_large_pie(void) {
+  tests_run++;
+  uart_puts("  Running test_elf_map_demand_large_pie...\n");
+
+  int free0 = frame_free_count();
+  static uint8_t interp[FX_SIZE];
+  uint32_t ilen = fx_build(interp, 3, 0, 0, -1, FX_RELOC_TYPE, FX_IADDEND);
+
+  /* Synthetic 290 MiB PIE elf_image (mirrors Chrome's >128 MiB PT_LOAD layout:
+   * RO @ 0, RX @ 48 MiB, RW @ 273 MiB with partial tail BSS page + 1 MiB BSS). */
+  struct elf_image eimg;
+  for (unsigned i = 0; i < sizeof eimg; i++) ((uint8_t *)&eimg)[i] = 0;
+  eimg.is_pie = 1;
+  eimg.machine = ELF_MACHINE_NATIVE;
+  eimg.entry = 0x03000100ULL;
+  eimg.phoff = 64ULL;
+  eimg.phent = 56u;
+  eimg.phnum = 4u;
+  eimg.has_interp = 1;
+  const char *ipath = "/lib/ld-linux.so";
+  for (uint32_t i = 0; ipath[i]; i++) { eimg.interp[i] = ipath[i]; eimg.interp_len = i + 1; }
+  eimg.nsegs = 3;
+  eimg.segs[0].vaddr = 0x0ULL;
+  eimg.segs[0].offset = 0x0ULL;
+  eimg.segs[0].filesz = 0x00002000ULL;
+  eimg.segs[0].memsz = 0x00002000ULL;
+  eimg.segs[0].flags = ELF_PF_R;
+
+  eimg.segs[1].vaddr = 0x03000000ULL;
+  eimg.segs[1].offset = 0x00002000ULL;
+  eimg.segs[1].filesz = 0x00002000ULL;
+  eimg.segs[1].memsz = 0x00002000ULL;
+  eimg.segs[1].flags = ELF_PF_R | ELF_PF_X;
+
+  /* Segment 2 starts at 273 MiB (forcing span > 128 MiB -> CP_LARGE_PIE_BASE),
+   * backed at small object offset 0x4000 so the unit test needs only 32 KiB of
+   * VM_OBJ_ANON backing while testing a true >273 MiB virtual span!
+   * filesz = 0x1123 (partial tail page: 0x123 initialized bytes + 0xEDD zeroed BSS
+   * bytes) and memsz = 0x102000 (adds ~1 MiB pure demand-zero anonymous BSS). */
+  eimg.segs[2].vaddr = 0x11100000ULL;
+  eimg.segs[2].offset = 0x00004000ULL;
+  eimg.segs[2].filesz = 0x00001123ULL;
+  eimg.segs[2].memsz = 0x00102000ULL;
+  eimg.segs[2].flags = ELF_PF_R | ELF_PF_W;
+
+  eimg.vaddr_base = 0x0ULL;
+  eimg.vaddr_end = 0x11202000ULL; /* ~274 MiB > USER_IMG_SIZE (128 MiB) */
+
+  /* Populate backing object page at offset 0x5000 (the partial tail page!) with
+   * 0xA5 everywhere so we prove bytes [0..0x122] stay 0xA5 and [0x123..0xFFF]
+   * are zeroed (never leaking trailing file bytes into BSS). */
+  struct vm_object *obj = vm_object_create(VM_OBJ_ANON, 0x8000ULL);
+  ASSERT(obj != 0);
+  uint64_t tail_src = frame_alloc_zeroed();
+  ASSERT(tail_src != 0);
+  uint8_t *tp = (uint8_t *)phys_to_virt(tail_src);
+  for (uint32_t i = 0; i < FRAME_SIZE; i++) tp[i] = 0xA5u;
+  EXPECT_EQ(vm_object_install_page(obj, 0x5000ULL, tail_src) == tail_src, 1);
+
+  struct addr_space *as = vm_as_create(ELF_TEST_TAG);
+  ASSERT(as != 0);
+  EXPECT_EQ(vm_as_set_layout(as, VM_LAYOUT_COMPAT), 0);
+
+  struct elf_load_info info;
+  int rc = elf_loader_map_object(as, obj, 0x8000ULL, &eimg, interp, ilen,
+                                 ELF_LOAD_COMPAT_INTERP, &info);
+  EXPECT_EQ(rc, 0);
+  EXPECT_EQ(info.base == CP_LARGE_PIE_BASE, 1);
+  EXPECT_EQ(info.phdr == CP_LARGE_PIE_BASE + 64ULL, 1);
+  EXPECT_EQ(info.exe_entry == CP_LARGE_PIE_BASE + 0x03000100ULL, 1);
+  EXPECT_EQ(info.interp_base == USER_LIB_BASE, 1);
+  EXPECT_EQ(info.interpreted, 1);
+
+  /* Verify partial tail page at base + 0x11101000 has [0..0x122]==0xA5 and
+   * [0x123..0xFFF]==0x00. */
+  uint64_t leaf = 0;
+  uint64_t tail_va = CP_LARGE_PIE_BASE + 0x11101000ULL;
+  EXPECT_EQ(vm_arch_walk(as, tail_va, &leaf), 0);
+  if (leaf) {
+    const uint8_t *mp = (const uint8_t *)phys_to_virt(vm_arch_leaf_phys(leaf));
+    int bad = 0;
+    for (uint32_t i = 0; i < 0x123u; i++)
+      if (mp[i] != 0xA5u) bad++;
+    for (uint32_t i = 0x123u; i < FRAME_SIZE; i++)
+      if (mp[i] != 0x00u) bad++;
+    EXPECT_EQ(bad, 0);
+  }
+
+  /* Verify pure anonymous BSS region at base + 0x11102000 is demand-zero (not
+   * backed by obj and not eagerly materialized). */
+  uint64_t bss_va = CP_LARGE_PIE_BASE + 0x11102000ULL;
+  struct vm_region *br = vm_region_find(as, bss_va);
+  EXPECT_EQ(br != 0 && br->obj == 0 && (br->flags & VM_MAP_ANONYMOUS) != 0, 1);
+  EXPECT_EQ(vm_arch_walk(as, bss_va, &leaf) != 0, 1);
+
+  vm_as_teardown(as);
+  vm_object_unref(obj);
+  EXPECT_EQ(frame_free_count(), free0);
+}
+
 void elf_loader_test_suite(void) {
   uart_puts("\n--- ELF loader (lane B: arch-neutral mapper, PT_INTERP, startup block) ---\n");
   uart_puts("  machine=");
@@ -840,6 +940,7 @@ void elf_loader_test_suite(void) {
   test_refusals();
   test_fs_end_to_end();
   test_dispatch_track();
+  test_map_demand_large_pie();
 }
 
 #endif /* KERNEL_MODE_UNIT_TEST */

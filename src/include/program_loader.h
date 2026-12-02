@@ -12,6 +12,8 @@
  * user stack pointer, so they travel as one struct.  Everything zero/-1 on a
  * refusal — the caller only reads it on rc == 0. */
 struct addr_space;
+struct elf_image;
+struct vm_object;
 
 struct elf_load_info {
   uint64_t entry;       /* runtime entry to start at (interp_base + interp e_entry
@@ -64,6 +66,15 @@ int elf_loader_map_buffers(struct addr_space *as, const uint8_t *exe,
                            uint64_t exe_len, const uint8_t *interp,
                            uint64_t interp_len, uint32_t flags,
                            struct elf_load_info *info);
+
+/* Demand-paged file-backed mapping for interpreted compat Linux executables
+ * (supporting 286+ MiB binaries like official Google Chrome without copying
+ * the whole file into contiguous frames; large PIEs > USER_IMG_SIZE map at
+ * CP_LARGE_PIE_BASE).  Shares clean page-cache frames across child processes. */
+int elf_loader_map_object(struct addr_space *as, struct vm_object *exe_obj,
+                          uint64_t exe_len, const struct elf_image *eimg,
+                          const uint8_t *interp, uint64_t interp_len,
+                          uint32_t flags, struct elf_load_info *info);
 
 /* 1 when the file at (cluster, fsize) carries a PT_INTERP naming the native
  * interpreter, 0 when it does not (or its header is unreadable), -1 when the

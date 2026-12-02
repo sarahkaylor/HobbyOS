@@ -88,10 +88,11 @@ static int power_of_two_or_trivial(uint64_t v) {
   return (v & (v - 1)) == 0;
 }
 
-int elf_parse_ex(const void *buf, uint64_t len, struct elf_image *img,
-                 uint32_t flags) {
+int elf_parse_prefix(const void *buf, uint64_t hdr_len, uint64_t file_len,
+                     struct elf_image *img, uint32_t flags) {
   if (buf == NULL || img == NULL) return ELF_ERR_ARGS;
-  if (len < EHDR_SIZE) return ELF_ERR_HDR_SHORT;
+  if (hdr_len > file_len) return ELF_ERR_ARGS;
+  if (hdr_len < EHDR_SIZE) return ELF_ERR_HDR_SHORT;
 
   const uint8_t *b = (const uint8_t *)buf;
 
@@ -116,9 +117,9 @@ int elf_parse_ex(const void *buf, uint64_t len, struct elf_image *img,
   if (phentsize != PHDR_SIZE) return ELF_ERR_PHENTSIZE;
   if (phnum == 0) return ELF_ERR_NO_LOAD;
 
-  /* phdr table must live inside the file, without wrapping */
+  /* phdr table must live inside the header prefix, without wrapping */
   const uint64_t table_bytes = (uint64_t)phnum * (uint64_t)phentsize;
-  if (phoff > len || table_bytes > len - phoff) return ELF_ERR_PHOFF;
+  if (phoff > hdr_len || table_bytes > hdr_len - phoff) return ELF_ERR_PHOFF;
 
   img->phnum = phnum;
   img->nsegs = 0;
@@ -159,7 +160,7 @@ int elf_parse_ex(const void *buf, uint64_t len, struct elf_image *img,
            hand to fat16_resolve_path, so embedded NULs or a missing terminator
            are refused rather than guessed at. */
         if (isz < 2 || isz > ELF_INTERP_PATH_MAX) return ELF_ERR_INTERP_PATH;
-        if (ioff > len || isz > len - ioff) return ELF_ERR_INTERP_PATH;
+        if (ioff > hdr_len || isz > hdr_len - ioff) return ELF_ERR_INTERP_PATH;
         const uint8_t *s = b + ioff;
         for (uint64_t k = 0; k + 1 < isz; k++)
           if (s[k] == 0) return ELF_ERR_INTERP_PATH;
@@ -187,10 +188,10 @@ int elf_parse_ex(const void *buf, uint64_t len, struct elf_image *img,
     const uint64_t filesz = rd64(ph + P_FILESZ_OFF);
     const uint64_t memsz = rd64(ph + P_MEMSZ_OFF);
     const uint64_t align = rd64(ph + P_ALIGN_OFF);
-    const uint32_t flags = rd32(ph + P_FLAGS_OFF);
+    const uint32_t seg_flags = rd32(ph + P_FLAGS_OFF);
 
     if (filesz > memsz) return ELF_ERR_SEG_MEMSZ;
-    if (off > len || filesz > len - off) return ELF_ERR_SEG_RANGE;
+    if (off > file_len || filesz > file_len - off) return ELF_ERR_SEG_RANGE;
     if (!power_of_two_or_trivial(align)) return ELF_ERR_SEG_ALIGN;
     /* vaddr + memsz must not wrap the address space */
     if (vaddr + memsz < vaddr) return ELF_ERR_SEG_RANGE;
@@ -200,7 +201,7 @@ int elf_parse_ex(const void *buf, uint64_t len, struct elf_image *img,
     s->offset = off;
     s->filesz = filesz;
     s->memsz = memsz;
-    s->flags = flags;
+    s->flags = seg_flags;
     s->index = i;
 
     /* ascending, page-granular, non-overlapping in vaddr space */
@@ -251,6 +252,11 @@ int elf_parse_ex(const void *buf, uint64_t len, struct elf_image *img,
    * recognise.  A static-PIE (ET_DYN) has no such constraint. */
   if (!img->is_pie && base < ELF_USER_WINDOW_BASE) img->needs_low_window = 1;
   return ELF_OK;
+}
+
+int elf_parse_ex(const void *buf, uint64_t len, struct elf_image *img,
+                 uint32_t flags) {
+  return elf_parse_prefix(buf, len, len, img, flags);
 }
 
 /* The GB-013 face: identical behaviour to elf_parse before the M0 freeze

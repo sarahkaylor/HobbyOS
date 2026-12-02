@@ -2736,9 +2736,16 @@ static int vm_file_obj_materialize_once(struct addr_space *as, uint64_t a,
    * 6 296 in UnityPlayer.so); a disagreement buys a third read; a short read
    * is never zero-extended into code.  Cost: one extra 4 KiB read per
    * executable page (UnityPlayer's text is 24.7 MiB of a 1.3 GiB load). */
+  /* Page-cached VM_OBJ_EXT2 reads are already verified by the VirtIO-blk ext2
+   * backend into the shared page cache; real large ELFs (e.g. Chrome's 225 MiB
+   * PF_R|PF_X segment) contain legitimate 4 KiB all-zero alignment pages and
+   * must share one physical page-cache copy across all child processes without
+   * paying 3x raw re-reads per fault.  Keep the FAT16/NFS/uncached-ext2 gate
+   * untouched for M6/L63 and test_vm_exec_page_{eio,nomem}. */
   int exec_backed = is_exec &&
                     ((o->kind == VM_OBJ_FILE && o->file_start_cluster) ||
-                     o->kind == VM_OBJ_NFS || o->kind == VM_OBJ_EXT2);
+                     o->kind == VM_OBJ_NFS ||
+                     (o->kind == VM_OBJ_EXT2 && !used_pcache));
   /* M6/L72: an all-zero DATA page is the one shape the exec gate never sees.
      A single raw read is NOT enough evidence for a data page: a torn or
      wrong read published into .data corrupts a static pointer silently, and
@@ -2752,7 +2759,7 @@ static int vm_file_obj_materialize_once(struct addr_space *as, uint64_t a,
     pfstat_io(pf_tsc() - t_rs);
   }
   if (rescue) { frame_free(rescue); rescue = 0; }
-  int verified = 0;
+  int verified = (is_exec && o->kind == VM_OBJ_EXT2 && used_pcache) ? 1 : 0;
   int verify_zero = 0;
   if (!beyond_eof && (cow || exec_backed)) {
     priv = frame_alloc_zeroed();

@@ -2067,3 +2067,49 @@ int ext2v_read_image(char *abs, uint8_t **buf_out, uint32_t *size_out,
   }
   return rc;
 }
+
+int ext2v_open_exec_obj(char *abs, int cap, struct vm_object **obj_out,
+                        uint64_t *size_out) {
+  if (!abs || cap <= 0 || !obj_out || !size_out) return -EINVAL;
+  *obj_out = 0;
+  *size_out = 0;
+  if (!pcache_is_ready()) return -ENOSYS;
+  struct vfs_mount *mnt = 0;
+  const char *rel = 0;
+  if (ext2v_owns(abs)) {
+    mnt = g_ext2_ext_mnt;
+    rel = ext_rel(abs);
+  } else {
+    mnt = vfs_resolve_mount(abs, &rel);
+  }
+  if (!mnt || mnt->type != VFS_FS_EXT2 || !mnt->fs_data) return -ENOSYS;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  char redir[VFS_PATH_MAX];
+  redir[0] = '\0';
+  struct ext2_res r;
+  ctx_lock(ctx);
+  int rc = ctx_resolve(ctx, rel, 1, &r, redir, sizeof redir);
+  if (rc == VFS_REDIRECT) {
+    ctx_unlock(ctx);
+    v_copy(abs, redir, cap);
+    return EXT2_EXTERNAL;
+  }
+  if (rc != 0) {
+    ctx_unlock(ctx);
+    return rc;
+  }
+  if ((r.mode & EXT2_S_IFMT) == EXT2_S_IFDIR) rc = -EISDIR;
+  else if ((r.mode & EXT2_S_IFMT) != EXT2_S_IFREG) rc = -EACCES;
+  else if (!(r.mode & 0111)) rc = -EACCES;
+  uint64_t size = 0;
+  if (rc == 0) rc = ext2_file_size(&ctx->fs, r.ino, &size);
+  if (rc == 0 && (size == 0 || size > VM_OBJ_MAX_BYTES)) rc = -ENOEXEC;
+  uint32_t ino = r.ino;
+  ctx_unlock(ctx);
+  if (rc != 0) return rc;
+  struct vm_object *obj = ext2_obj_get_mnt(mnt, ino, size, 0);
+  if (!obj) return -ENOMEM;
+  *obj_out = obj;
+  *size_out = size;
+  return 0;
+}

@@ -324,8 +324,12 @@ static int pc_get_or_fill_page(struct vm_object *obj, uint64_t page_idx,
     spinlock_release(&pcache_lock);
 
     int io_rc = 0;
-    if (!skip_disk_read)
+    if (!skip_disk_read) {
       io_rc = pc_backend_read_page(obj, page_idx, new_fr);
+      if (io_rc == 0)
+        __builtin___clear_cache((char *)phys_to_virt(new_fr),
+                                (char *)phys_to_virt(new_fr) + FRAME_SIZE);
+    }
 
     spinlock_acquire(&pcache_lock);
     if (io_rc != 0) {
