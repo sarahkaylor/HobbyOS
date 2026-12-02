@@ -1277,6 +1277,10 @@ InitOutput(ScreenInfo *screen_info, int argc, char **argv)
      * block handler runs before the per-screen shadow block handlers, so a
      * screen switch is decided before the shadows present in the same pass. */
     RegisterBlockAndWakeupHandlers(hbOwnershipPoll, hbOwnershipWakeup, NULL);
+
+    /* Register direct-rendering GLX 1.4 + GLVND ("mesa") extension so Mesa
+     * libGLX_mesa.so.0 / Zink / NVK and Chrome ANGLE-GLX initialize cleanly. */
+    hbGlxRegisterExtension();
 }
 
 /* ---- DDX hooks --------------------------------------------------------- */

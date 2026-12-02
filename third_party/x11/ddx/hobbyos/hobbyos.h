@@ -23,6 +23,9 @@ struct _Screen;
 int hbDri3ScreenInit(struct _Screen *pScreen);
 #endif
 
+/* hbglx.c */
+void hbGlxRegisterExtension(void);
+
 /* xkb/ddxLoad.c (patches/xserver): keymap file loaded instead of running
  * xkbcomp. */
 extern const char *XkbHobbyKeymapFile;

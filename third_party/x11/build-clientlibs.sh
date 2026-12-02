@@ -57,7 +57,7 @@ _cl_xcb() {
     --enable-sync --enable-xfixes --enable-render --enable-shape --enable-randr \
     --enable-xinerama --enable-composite --enable-damage --enable-shm \
     --disable-xv --disable-xvmc --disable-dpms --disable-screensaver --disable-record \
-    --disable-res --disable-glx
+    --disable-res --enable-glx
 }
 
 _cl_x11() {
@@ -89,13 +89,13 @@ _cl_smoke() {
     $("$PKG_CONFIG" --libs x11 xext xrender xfixes)
   hb_log "smoke: $HB_BUILD/smoke/XSMOKE.BIN ($(hb_size_of "$HB_BUILD/smoke/XSMOKE.BIN") bytes)"
 
-  # DRI3 + Present + SyncShm + 17-extension smoke client (XDRI3.BIN)
+  # DRI3 + Present + SyncShm + GLX + 17-extension smoke client (XDRI3.BIN)
   # shellcheck disable=SC2046
-  hb_run smoke "$CC" $CFLAGS $("$PKG_CONFIG" --cflags xcb xcb-dri3 xcb-present xcb-xfixes xcb-sync) \
+  hb_run smoke "$CC" $CFLAGS $("$PKG_CONFIG" --cflags xcb xcb-dri3 xcb-present xcb-xfixes xcb-sync xcb-glx) \
     -c "$HB_X11_DIR/smoke/xdri3smoke.c" -o "$o/xdri3smoke.o"
   # shellcheck disable=SC2046
   hb_run smoke hb_link_flat "$HB_BUILD/smoke/XDRI3.BIN" "$o/xdri3smoke.o" \
-    $("$PKG_CONFIG" --libs xcb xcb-dri3 xcb-present xcb-xfixes xcb-sync)
+    $("$PKG_CONFIG" --libs xcb xcb-dri3 xcb-present xcb-xfixes xcb-sync xcb-glx)
   hb_log "smoke: $HB_BUILD/smoke/XDRI3.BIN ($(hb_size_of "$HB_BUILD/smoke/XDRI3.BIN") bytes)"
 }
 

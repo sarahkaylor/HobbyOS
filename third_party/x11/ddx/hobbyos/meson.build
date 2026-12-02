@@ -5,6 +5,7 @@ srcs = [
     'hbscreen.c',
     'hbinput.c',
     'hbdri3.c',
+    'hbglx.c',
     '../../mi/miinitext.c',
     '../../mi/miinitext.h',
 ]
