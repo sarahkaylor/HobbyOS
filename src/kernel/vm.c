@@ -572,11 +572,7 @@ int vm_as_set_layout(struct addr_space *as, int layout) {
   int rc = vm_arch_set_compat(as);
   if (rc == 0) {
     as->layout = VM_LAYOUT_COMPAT;
-#ifdef __x86_64__
     as->va_lo = CP_COMPAT_FLOOR;
-#else
-    as->va_lo = ARM_COMPAT_VA_LO;
-#endif
     as->va_hi = CP_VA_HI;
   }
   vm_lock_rel(fl);
@@ -6027,7 +6023,9 @@ int64_t vm_mmap(struct process *grp, uint64_t addr, uint64_t len, uint16_t prot,
       if (!base && as->va_lo < KIMG_BASE)
         base = vm_hole_find_topdown(as, as->va_lo, KIMG_BASE, len);
 #else
-      base = vm_hole_find_topdown(as, as->va_lo, CP_MMAP_TOP, len);
+      base = vm_hole_find_topdown(as, ARM_COMPAT_KHOLE_HI, CP_MMAP_TOP, len);
+      if (!base && as->va_lo < ARM_COMPAT_KHOLE_LO)
+        base = vm_hole_find_topdown(as, as->va_lo, ARM_COMPAT_KHOLE_LO, len);
 #endif
       mr_w = 'T';
     }

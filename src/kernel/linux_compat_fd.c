@@ -1321,14 +1321,23 @@ static int l_fd_openat(struct process *p, struct trap_frame *tf) {
   int dirfd = (int)l_argi(tf, 0);
   uint64_t upath = l_arg(tf, 1);
   int flags = (int)l_argi(tf, 2);
-  char path[256];
+  char path[VFS_PATH_MAX];
 
   int r = l_copy_cstr(p, path, upath, sizeof path);
   if (r != 0) return l_ret(tf, r);
   if (path[0] == '\0') return l_ret(tf, -ENOENT);
   int chrooted = linux_ns_has_chroot(p);
-  if (!chrooted && dirfd != L_AT_FDCWD && path[0] != '/')
-    return l_ret(tf, -ENOTSUP);
+  if (!chrooted && dirfd != L_AT_FDCWD && path[0] != '/') {
+    char resolved[VFS_PATH_MAX];
+    r = l_resolve_at_path(p, dirfd, upath, resolved, sizeof resolved);
+    if (r != 0) return l_ret(tf, r);
+    int ri = 0;
+    while (resolved[ri] && ri < (int)sizeof path - 1) {
+      path[ri] = resolved[ri];
+      ri++;
+    }
+    path[ri] = '\0';
+  }
 
   int kflags = l_open_flags_to_kernel(flags) & ~L_O_CLOEXEC;
 

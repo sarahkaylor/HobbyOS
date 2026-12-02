@@ -146,6 +146,13 @@ int l_copy_to_user(struct process *p, uint64_t udst, const void *ksrc,
    guest string does not terminate inside cap. */
 int l_copy_cstr(struct process *p, char *kdst, uint64_t usrc, uint64_t cap);
 
+/* Resolve a (dirfd, user_path) pair into a canonical absolute VFS path in
+   `abs` (up to `cap` bytes).  Supports AT_FDCWD, absolute paths, and real
+   directory fds via file_path_of().  Returns 0 on success, or -errno
+   (-EFAULT, -ENOENT for "", -EBADF, -ENOTDIR, -ENAMETOOLONG). */
+int l_resolve_at_path(struct process *p, int dirfd, uint64_t upath,
+                      char *abs, uint64_t cap);
+
 /* struct timespec (16 B: tv_sec, tv_nsec) -> milliseconds, rounded up.
    Returns -EINVAL for a negative or absurd timespec. */
 int l_timespec_to_ms(struct process *p, uint64_t uts, int64_t *out_ms);

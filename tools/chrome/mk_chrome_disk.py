@@ -57,6 +57,8 @@ def find_tool(names: list[str]) -> str | None:
             "/sbin",
             "/usr/bin",
             "/bin",
+            os.path.expanduser("~/Library/Android/sdk/platform-tools"),
+            os.path.expanduser("~/Library/Android/sdk/emulator/bin64"),
         ]
     )
     for n in names:

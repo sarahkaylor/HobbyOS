@@ -908,6 +908,25 @@ static int l_a64_clone3(struct process *p, struct trap_frame *tf) {
                             a.parent_tid, a.child_tid, a.tls);
 }
 
+static int l_a64_getgroups(struct process *p, struct trap_frame *tf) {
+  int size = (int)l_argi(tf, 0);
+  uint64_t ulist = l_arg(tf, 1);
+  if (size < 0) return l_a64_ret(tf, -EINVAL);
+  /* Compat processes currently run as root (gid 0, 1 supplementary group 0). */
+  if (size == 0) return l_a64_ret(tf, 1);
+  uint32_t g0 = 0;
+  if (l_copy_to_user(p, ulist, &g0, sizeof(g0)) != 0)
+    return l_a64_ret(tf, -EFAULT);
+  return l_a64_ret(tf, 1);
+}
+
+static int l_a64_setgroups(struct process *p, struct trap_frame *tf) {
+  (void)p;
+  int size = (int)l_argi(tf, 0);
+  if (size < 0 || size > 65536) return l_a64_ret(tf, -EINVAL);
+  return l_a64_ret(tf, 0);
+}
+
 const struct l_sysent l_tab_arm64[] = {
   {L_SYS_read, l_a64_read, "read"},
   {L_SYS_write, l_a64_write, "write"},
@@ -926,6 +945,8 @@ const struct l_sysent l_tab_arm64[] = {
   {L_SYS_clone, l_a64_clone, "clone"},
   {L_SYS_clone3, l_a64_clone3, "clone3"},
   {L_SYS_HOS_VFORK_WAIT, l_a64_vfork_wait, "vfork_wait"},
+  {L_SYS_getgroups, l_a64_getgroups, "getgroups"},
+  {L_SYS_setgroups, l_a64_setgroups, "setgroups"},
   L_SYSENT_END
 };
 
@@ -1025,11 +1046,24 @@ void linux_compat_arm64_test_suite(void) {
   if (as) {
     EXPECT_EQ(vm_as_set_layout(as, VM_LAYOUT_COMPAT), 0);
     EXPECT_EQ(as->layout, VM_LAYOUT_COMPAT);
-    EXPECT_EQ(as->va_lo == ARM_COMPAT_VA_LO && as->va_hi == CP_VA_HI, 1);
-    /* Kernel identity-map hole [0, 18 GiB) is strictly rejected */
+    EXPECT_EQ(as->va_lo == CP_COMPAT_FLOOR && as->va_hi == CP_VA_HI, 1);
+    /* Low-VA ET_EXEC band [0x10000, 0x08000000) is allowed (python3.13 @ 0x400000),
+       while kernel identity-map hole [0x08000000, 18 GiB) is strictly rejected. */
+    EXPECT_EQ(vm_va_is_user(as, 0x00400000ULL), 1);
+    EXPECT_EQ(vm_va_is_user(as, ARM_COMPAT_KHOLE_LO), 0);
     EXPECT_EQ(vm_va_is_user(as, 0x40080000ULL), 0);
     EXPECT_EQ(vm_va_is_user(as, ARM_COMPAT_VA_LO - 0x1000ULL), 0);
     EXPECT_EQ(vm_va_is_user(as, ARM_COMPAT_VA_LO), 1);
+    EXPECT_EQ(vm_range_hits_hole(as, 0x07FF0000ULL, 0x20000ULL), 1);
+    /* Map + walk a low-VA ET_EXEC page (triggers on-demand private L2[0..63]) */
+    uint64_t skip_low0 = vm_arch_skip_absent(as, 0x00400000ULL);
+    EXPECT_EQ(skip_low0 == ARM_COMPAT_LOW_HI, 1);
+    uint64_t f_low = frame_alloc_zeroed();
+    EXPECT_EQ(f_low != 0, 1);
+    EXPECT_EQ(vm_arch_map(as, 0x00400000ULL, f_low, VM_PROT_READ | VM_PROT_EXEC, VMK_IMG), 0);
+    uint64_t leaf = 0;
+    EXPECT_EQ(vm_arch_walk(as, 0x00400000ULL, &leaf), 0);
+    EXPECT_EQ(vm_arch_leaf_phys(leaf) == f_low, 1);
     /* High 48-bit VA (L0[1] = 512 GiB and L0[255] ~ 128 TiB) */
     uint64_t hi_va = 0x7ffff0000000ULL;
     uint64_t skip_l0 = vm_arch_skip_absent(as, 0x008000000000ULL);
@@ -1037,7 +1071,6 @@ void linux_compat_arm64_test_suite(void) {
     uint64_t f1 = frame_alloc_zeroed();
     EXPECT_EQ(f1 != 0, 1);
     EXPECT_EQ(vm_arch_map(as, hi_va, f1, VM_PROT_READ | VM_PROT_WRITE, VMK_ANON), 0);
-    uint64_t leaf = 0;
     EXPECT_EQ(vm_arch_walk(as, hi_va, &leaf), 0);
     EXPECT_EQ(vm_arch_leaf_phys(leaf) == f1, 1);
     /* Adjacent 2 MiB slot in same L1/L2 is absent -> skip_absent jumps +2 MiB */

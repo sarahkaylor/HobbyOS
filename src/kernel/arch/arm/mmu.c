@@ -391,7 +391,8 @@ static inline int arm_v2_va_allowed(const struct addr_space *as, uint64_t va) {
   if (!as || va >= (1ULL << 48))
     return 0;
   if (as->layout == VM_LAYOUT_COMPAT)
-    return va >= ARM_COMPAT_VA_LO && va < CP_VA_HI;
+    return (va >= CP_VA_LO && va < ARM_COMPAT_LOW_HI) ||
+           (va >= ARM_COMPAT_VA_LO && va < CP_VA_HI);
   uint64_t l0i = (va >> 39) & 0x1FF;
   uint64_t l1i = (va >> 30) & 0x1FF;
   return l0i == 0 && l1i >= 64 && l1i <= 95;
@@ -434,6 +435,28 @@ static uint64_t *arm_v2_walk_alloc(struct addr_space *as, uint64_t va,
     l2 = (uint64_t *)t;
     l1[l1i] = t | 0b11;
     as->table_frames++;
+  } else if (l0i == 0 && l1i == 0 &&
+             (l2d & ARM_OA_MASK) == (uint64_t)&l2_table_0) {
+    /* Low-VA compat band [0x10000, 0x08000000) (L2[0..63]): clone L2[64..511]
+       (kernel MMIO 0x08000000..0x3FFFFFFF) into a per-AS L2 on first map so
+       L2[0..63] hold private user L3 tables without touching kernel MMIO. */
+    if (!alloc)
+      return 0;
+    uint64_t t = frame_alloc_zeroed();
+    if (!t)
+      return 0;
+    l2 = (uint64_t *)t;
+    for (int i = 64; i < 512; i++)
+      l2[i] = l2_table_0[i];
+    __asm__ volatile("dsb ishst" ::: "memory");
+    l1[0] = t | 0b11;
+    as->table_frames++;
+    uint16_t hw = arm_hw_asid(as->asid);
+    __asm__ volatile("dsb ishst\n"
+                     "tlbi aside1is, %0\n"
+                     "dsb ish\n"
+                     "isb" ::"r"((uint64_t)hw << 48)
+                     : "memory");
   } else {
     l2 = (uint64_t *)(l2d & ARM_OA_MASK);
   }
@@ -449,6 +472,9 @@ static uint64_t *arm_v2_walk_alloc(struct addr_space *as, uint64_t va,
     l3 = (uint64_t *)t;
     l2[l2i] = t | 0b11;
     as->table_frames++;
+  } else if ((l3d & 3) != 3) {
+    /* Never interpret a 2 MiB block descriptor as an L3 table pointer. */
+    return 0;
   } else {
     l3 = (uint64_t *)(l3d & ARM_OA_MASK);
   }
@@ -711,9 +737,33 @@ static void arm_free_tables(uint64_t root_phys, uint16_t asid) {
       continue;
     uint64_t l1p = l1d & ARM_OA_MASK;
     uint64_t *l1 = (uint64_t *)l1p;
-    /* L0[0] L1[0..17] are the shared static kernel identity tables (0..18 GiB);
-       never free them.  Everything at L0[0] L1[18..511] and L0[1..255] is
-       per-AS user memory. */
+    /* L0[0] L1[0..17] are the shared static kernel identity tables (0..18 GiB),
+       EXCEPT when a low-VA compat process cloned L1[0] into a private L2 for
+       [0x10000, 0x08000000) (L2[0..63]); free those user L3s + private L2 too.
+       Everything at L0[0] L1[18..511] and L0[1..255] is per-AS user memory. */
+    if (l0i == 0) {
+      uint64_t l2d0 = l1[0];
+      if ((l2d0 & 1) && (l2d0 & ARM_OA_MASK) != (uint64_t)&l2_table_0) {
+        uint64_t l2p0 = l2d0 & ARM_OA_MASK;
+        uint64_t *l20 = (uint64_t *)l2p0;
+        for (int i = 0; i < 64; i++) {
+          uint64_t l3d = l20[i];
+          if ((l3d & 3) != 3)
+            continue;
+          uint64_t l3p = l3d & ARM_OA_MASK;
+          uint64_t *l3 = (uint64_t *)l3p;
+          for (int j = 0; j < 512; j++) {
+            uint64_t leaf = l3[j];
+            if (!(leaf & 1))
+              continue;
+            if (!(leaf & ARM_LEAF_SHARED))
+              frame_free(leaf & ARM_OA_MASK);
+          }
+          frame_free(l3p);
+        }
+        frame_free(l2p0);
+      }
+    }
     uint64_t l1_start = (l0i == 0) ? 18 : 0;
     for (uint64_t c = l1_start; c < 512; c++) {
       uint64_t l2d = l1[c];
@@ -822,16 +872,20 @@ uint64_t vm_arch_skip_absent(struct addr_space *as, uint64_t va) {
   if (!as || !as->root_phys || !arm_v2_va_allowed(as, va))
     return va;
   uint64_t *l0 = (uint64_t *)as->root_phys;
-  uint64_t l1d = l0[(va >> 39) & 0x1FF];
+  uint64_t l0i = (va >> 39) & 0x1FF;
+  uint64_t l1d = l0[l0i];
   if (!(l1d & 1))
     return (va & ~((1ULL << 39) - 1)) + (1ULL << 39);
   uint64_t *l1 = (uint64_t *)(l1d & ARM_OA_MASK);
-  uint64_t l2d = l1[(va >> 30) & 0x1FF];
+  uint64_t l1i = (va >> 30) & 0x1FF;
+  uint64_t l2d = l1[l1i];
   if (!(l2d & 1))
     return (va & ~((1ULL << 30) - 1)) + (1ULL << 30);
+  if (l0i == 0 && l1i == 0 && (l2d & ARM_OA_MASK) == (uint64_t)&l2_table_0)
+    return ARM_COMPAT_LOW_HI;
   uint64_t *l2 = (uint64_t *)(l2d & ARM_OA_MASK);
   uint64_t l3d = l2[(va >> 21) & 0x1FF];
-  if (!(l3d & 1))
+  if (!(l3d & 1) || (l3d & 3) != 3)
     return (va & ~((1ULL << 21) - 1)) + (1ULL << 21);
   return va;
 }

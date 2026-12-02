@@ -32,12 +32,37 @@
 
 #include "arch/trap.h"
 #include "errno.h"
+#include "ext2_vfs.h"
 #include "fs.h"
 #include "linux_compat_ns.h"
 #include "linux_syscall.h"
 #include "process.h"
 #include "vfs.h"
 #include "tmpfs.h" /* cp/sys */
+
+#ifdef LINUX_ABI_ARM64
+#define LM_SYS_symlink (-1)
+#define LM_SYS_symlinkat L_SYS_symlinkat
+#define LM_SYS_linkat L_SYS_linkat
+#define LM_SYS_renameat L_SYS_renameat
+#define LM_SYS_renameat2 L_SYS_renameat2
+#define LM_SYS_truncate L_SYS_truncate
+#define LM_SYS_ftruncate L_SYS_ftruncate
+#define LM_SYS_fstatfs L_SYS_fstatfs
+#define LM_SYS_sync 81
+#define LM_SYS_syncfs 267
+#else
+#define LM_SYS_symlink 88
+#define LM_SYS_symlinkat 266
+#define LM_SYS_linkat 265
+#define LM_SYS_renameat 264
+#define LM_SYS_renameat2 316
+#define LM_SYS_truncate 76
+#define LM_SYS_ftruncate 77
+#define LM_SYS_fstatfs 138
+#define LM_SYS_sync 162
+#define LM_SYS_syncfs 306
+#endif
 
 /* vfs.h does not declare rmdir (the native handler declares it locally); keep
    the same shape here rather than growing a shared header for one call. */
@@ -190,35 +215,61 @@ static int l_misc_resolve(struct process *p, const char *path, char *abs,
   return 0;
 }
 
+static int l_misc_resolve_at(struct process *p, int dirfd, uint64_t upath,
+                             char *abs, uint64_t cap) {
+  if (linux_ns_has_chroot(p)) {
+    char raw[VFS_PATH_MAX];
+    int r = l_copy_cstr(p, raw, upath, sizeof raw);
+    if (r != 0) return r;
+    if (raw[0] == '\0') return -ENOENT;
+    return linux_ns_resolve_path(p, dirfd, raw, abs, (int)cap);
+  }
+  return l_resolve_at_path(p, dirfd, upath, abs, cap);
+}
+
 static int l_misc_unlink(struct process *p, struct trap_frame *tf) {
-  char path[256], resolved[VFS_PATH_MAX];
-  int r = l_misc_path(p, l_arg(tf, 0), path, sizeof path);
-  if (r != 0) return l_misc_ret(tf, r);
-  r = l_misc_resolve(p, path, resolved, sizeof resolved);
+  char resolved[VFS_PATH_MAX];
+  int r = l_misc_resolve_at(p, L_AT_FDCWD, l_arg(tf, 0), resolved, sizeof resolved);
   if (r != 0) return l_misc_ret(tf, r);
   int rc = vfs_unlink(resolved);
-  return l_misc_ret(tf, rc < 0 ? -ENOENT : 0);
+  return l_misc_ret(tf, rc < 0 ? (rc == -1 ? -ENOENT : rc) : 0);
 }
 
 static int l_misc_rename(struct process *p, struct trap_frame *tf) {
-  char oldp[256], newp[256], oldr[VFS_PATH_MAX], newr[VFS_PATH_MAX];
-  int r = l_misc_path(p, l_arg(tf, 0), oldp, sizeof oldp);
+  char oldr[VFS_PATH_MAX], newr[VFS_PATH_MAX];
+  int r = l_misc_resolve_at(p, L_AT_FDCWD, l_arg(tf, 0), oldr, sizeof oldr);
   if (r != 0) return l_misc_ret(tf, r);
-  r = l_misc_path(p, l_arg(tf, 1), newp, sizeof newp);
-  if (r != 0) return l_misc_ret(tf, r);
-  r = l_misc_resolve(p, oldp, oldr, sizeof oldr);
-  if (r != 0) return l_misc_ret(tf, r);
-  r = l_misc_resolve(p, newp, newr, sizeof newr);
+  r = l_misc_resolve_at(p, L_AT_FDCWD, l_arg(tf, 1), newr, sizeof newr);
   if (r != 0) return l_misc_ret(tf, r);
   int rc = vfs_rename(oldr, newr);
-  return l_misc_ret(tf, rc < 0 ? -ENOENT : 0);
+  return l_misc_ret(tf, rc < 0 ? (rc == -1 ? -ENOENT : rc) : 0);
+}
+
+static int l_misc_renameat_common(struct process *p, struct trap_frame *tf,
+                                  int flags) {
+  if (flags & ~1) return l_misc_ret(tf, -EINVAL);
+  char oldr[VFS_PATH_MAX], newr[VFS_PATH_MAX];
+  int r = l_misc_resolve_at(p, (int)l_argi(tf, 0), l_arg(tf, 1),
+                            oldr, sizeof oldr);
+  if (r != 0) return l_misc_ret(tf, r);
+  r = l_misc_resolve_at(p, (int)l_argi(tf, 2), l_arg(tf, 3),
+                        newr, sizeof newr);
+  if (r != 0) return l_misc_ret(tf, r);
+  int rc = vfs_rename_flags(oldr, newr, flags);
+  return l_misc_ret(tf, rc < 0 ? (rc == -1 ? -ENOENT : rc) : 0);
+}
+
+static int l_misc_renameat(struct process *p, struct trap_frame *tf) {
+  return l_misc_renameat_common(p, tf, 0);
+}
+
+static int l_misc_renameat2(struct process *p, struct trap_frame *tf) {
+  return l_misc_renameat_common(p, tf, (int)l_argi(tf, 4));
 }
 
 static int l_misc_rmdir(struct process *p, struct trap_frame *tf) {
-  char path[256], resolved[VFS_PATH_MAX];
-  int r = l_misc_path(p, l_arg(tf, 0), path, sizeof path);
-  if (r != 0) return l_misc_ret(tf, r);
-  r = l_misc_resolve(p, path, resolved, sizeof resolved);
+  char resolved[VFS_PATH_MAX];
+  int r = l_misc_resolve_at(p, L_AT_FDCWD, l_arg(tf, 0), resolved, sizeof resolved);
   if (r != 0) return l_misc_ret(tf, r);
   int rc = vfs_rmdir(resolved);
   return l_misc_ret(tf, rc);
@@ -255,14 +306,8 @@ static int l_misc_mkdir(struct process *p, struct trap_frame *tf) {
 static int l_misc_mkdirat(struct process *p, struct trap_frame *tf) {
   int dirfd = (int)l_argi(tf, 0);
   uint64_t upath = l_arg(tf, 1);
-  char path[256], resolved[VFS_PATH_MAX];
-  int r = l_misc_path(p, upath, path, sizeof path);
-  if (r != 0) return l_misc_ret(tf, r);
-  /* Relative paths are resolved against the cwd by l_misc_path; a path that
-   * is relative to some other directory fd is refused rather than silently
-   * created in the wrong place. */
-  if (path[0] != '/' && dirfd != -100 /* AT_FDCWD */) return l_misc_ret(tf, -EINVAL);
-  r = l_misc_resolve(p, path, resolved, sizeof resolved);
+  char resolved[VFS_PATH_MAX];
+  int r = l_misc_resolve_at(p, dirfd, upath, resolved, sizeof resolved);
   if (r != 0) return l_misc_ret(tf, r);
   return l_misc_ret(tf, file_mkdir_errno(p, resolved));
 }
@@ -370,25 +415,128 @@ static int l_misc_fsync(struct process *p, struct trap_frame *tf) {
   return l_misc_ret(tf, 0);
 }
 
-/* unlinkat(dirfd, path, flags) — AT_FDCWD only, flags 0 or AT_REMOVEDIR
-   (0x200); anything else is -EINVAL rather than a silent rmdir. */
+/* unlinkat(dirfd, path, flags) — supports AT_FDCWD and real directory fds,
+   flags 0 or AT_REMOVEDIR (0x200). */
 static int l_misc_unlinkat(struct process *p, struct trap_frame *tf) {
   int dirfd = (int)l_argi(tf, 0);
   uint64_t upath = l_arg(tf, 1);
   int flags = (int)l_argi(tf, 2);
-  if (dirfd != -100 /* AT_FDCWD */) return l_misc_ret(tf, -EBADF);
   if (flags != 0 && flags != 0x200) return l_misc_ret(tf, -EINVAL);
-  char path[256], resolved[VFS_PATH_MAX];
-  int r = l_misc_path(p, upath, path, sizeof path);
+  char resolved[VFS_PATH_MAX];
+  int r = l_misc_resolve_at(p, dirfd, upath, resolved, sizeof resolved);
   if (r != 0) return l_misc_ret(tf, r);
-  r = l_misc_resolve(p, path, resolved, sizeof resolved);
-  if (r != 0) return l_misc_ret(tf, r);
-  if (flags == 0x200) {
-    int rc = vfs_rmdir(resolved);
-    return l_misc_ret(tf, rc);
-  }
+  if (flags == 0x200) return l_misc_ret(tf, vfs_rmdir(resolved));
   int rc = vfs_unlink(resolved);
-  return l_misc_ret(tf, rc < 0 ? -ENOENT : 0);
+  return l_misc_ret(tf, rc < 0 ? (rc == -1 ? -ENOENT : rc) : 0);
+}
+
+static int l_misc_symlink_common(struct process *p, struct trap_frame *tf,
+                                 uint64_t utarget, int dirfd, uint64_t ulink) {
+  char target[VFS_PATH_MAX];
+  if (!utarget) return l_misc_ret(tf, -EFAULT);
+  int r = l_copy_cstr(p, target, utarget, sizeof target);
+  if (r != 0) return l_misc_ret(tf, r);
+  if (target[0] == '\0') return l_misc_ret(tf, -ENOENT);
+  char abs[VFS_PATH_MAX];
+  r = l_misc_resolve_at(p, dirfd, ulink, abs, sizeof abs);
+  if (r != 0) return l_misc_ret(tf, r);
+  return l_misc_ret(tf, vfs_symlink(target, abs));
+}
+
+static int l_misc_symlink(struct process *p, struct trap_frame *tf) {
+  return l_misc_symlink_common(p, tf, l_arg(tf, 0), L_AT_FDCWD, l_arg(tf, 1));
+}
+
+static int l_misc_symlinkat(struct process *p, struct trap_frame *tf) {
+  return l_misc_symlink_common(p, tf, l_arg(tf, 0), (int)l_argi(tf, 1),
+                               l_arg(tf, 2));
+}
+
+static int l_misc_link_common(struct process *p, struct trap_frame *tf,
+                              int ofd, uint64_t uold, int nfd, uint64_t unew) {
+  char a[VFS_PATH_MAX], b[VFS_PATH_MAX];
+  int r = l_misc_resolve_at(p, ofd, uold, a, sizeof a);
+  if (r != 0) return l_misc_ret(tf, r);
+  r = l_misc_resolve_at(p, nfd, unew, b, sizeof b);
+  if (r != 0) return l_misc_ret(tf, r);
+  return l_misc_ret(tf, vfs_link(a, b));
+}
+
+static int l_misc_link(struct process *p, struct trap_frame *tf) {
+  return l_misc_link_common(p, tf, L_AT_FDCWD, l_arg(tf, 0),
+                            L_AT_FDCWD, l_arg(tf, 1));
+}
+
+static int l_misc_linkat(struct process *p, struct trap_frame *tf) {
+  return l_misc_link_common(p, tf, (int)l_argi(tf, 0), l_arg(tf, 1),
+                            (int)l_argi(tf, 2), l_arg(tf, 3));
+}
+
+static int l_misc_truncate(struct process *p, struct trap_frame *tf) {
+  char abs[VFS_PATH_MAX];
+  int r = l_misc_resolve_at(p, L_AT_FDCWD, l_arg(tf, 0), abs, sizeof abs);
+  if (r != 0) return l_misc_ret(tf, r);
+  int64_t len = l_argi(tf, 1);
+  if (len < 0) return l_misc_ret(tf, -EINVAL);
+  return l_misc_ret(tf, vfs_truncate(abs, len));
+}
+
+static int l_misc_ftruncate(struct process *p, struct trap_frame *tf) {
+  return l_misc_ret(tf, file_ftruncate(p, (int)l_argi(tf, 0), l_argi(tf, 1)));
+}
+
+static void l_misc_put64(uint8_t *b, int off, uint64_t v) {
+  for (int i = 0; i < 8; i++) b[off + i] = (uint8_t)(v >> (i * 8));
+}
+
+static int l_misc_statfs_copy(struct process *p, uint64_t uout,
+                              const struct vfs_statfs *sf) {
+  if (!uout) return -EFAULT;
+  uint8_t b[120];
+  for (unsigned i = 0; i < sizeof b; i++) b[i] = 0;
+  l_misc_put64(b, 0, sf->f_type);
+  l_misc_put64(b, 8, sf->bsize ? sf->bsize : 4096);
+  l_misc_put64(b, 16, sf->blocks);
+  l_misc_put64(b, 24, sf->bfree);
+  l_misc_put64(b, 32, sf->bavail);
+  l_misc_put64(b, 40, sf->files);
+  l_misc_put64(b, 48, sf->ffree);
+  l_misc_put64(b, 56, sf->fsid);
+  l_misc_put64(b, 64, sf->namelen ? sf->namelen : 255);
+  l_misc_put64(b, 72, sf->bsize ? sf->bsize : 4096);
+  l_misc_put64(b, 80, sf->flags);
+  return l_copy_to_user(p, uout, b, sizeof b) == 0 ? 0 : -EFAULT;
+}
+
+static int l_misc_fstatfs(struct process *p, struct trap_frame *tf) {
+  int fd = (int)l_argi(tf, 0);
+  uint64_t uout = l_arg(tf, 1);
+  char abs[VFS_PATH_MAX];
+  int r = file_path_of(p, fd, abs, sizeof abs);
+  if (r == -EBADF) return l_misc_ret(tf, -EBADF);
+  struct vfs_statfs sf;
+  uint8_t *z = (uint8_t *)&sf;
+  for (unsigned i = 0; i < sizeof sf; i++) z[i] = 0;
+  if (r == 0 && abs[0] == '/' && vfs_statfs_path(abs, &sf) == 0)
+    return l_misc_ret(tf, l_misc_statfs_copy(p, uout, &sf));
+  sf.f_type = 0x01021994ULL; /* TMPFS_MAGIC fallback for nameless pipe/memfd/sock */
+  sf.bsize = 4096;
+  sf.namelen = 255;
+  return l_misc_ret(tf, l_misc_statfs_copy(p, uout, &sf));
+}
+
+static int l_misc_sync(struct process *p, struct trap_frame *tf) {
+  (void)p;
+  (void)ext2v_sync();
+  return l_misc_ret(tf, 0);
+}
+
+static int l_misc_syncfs(struct process *p, struct trap_frame *tf) {
+  int fd = (int)l_argi(tf, 0);
+  int k = file_fd_is_ext2(p, fd);
+  if (k < 0) return l_misc_ret(tf, -EBADF);
+  if (k) (void)ext2v_sync();
+  return l_misc_ret(tf, 0);
 }
 
 /* ---- deliberate refusals ------------------------------------------------ */
@@ -419,7 +567,33 @@ static int l_misc_rseq(struct process *p, struct trap_frame *tf) {
   return l_misc_ret(tf, -ENOSYS);
 }
 
-const struct l_sysent l_tab_misc[] = { {L_SYS_lseek, l_misc_lseek, "lseek"}, {L_SYS_readv, l_misc_readv, "readv"}, {L_SYS_pread64, l_misc_pread64, "pread64"}, {L_SYS_pwrite64, l_misc_pwrite64, "pwrite64"}, {L_SYS_unlink, l_misc_unlink, "unlink"}, {L_SYS_unlinkat, l_misc_unlinkat, "unlinkat"}, {L_SYS_rename, l_misc_rename, "rename"}, {L_SYS_mkdir, l_misc_mkdir, "mkdir"}, {L_SYS_mkdirat, l_misc_mkdirat, "mkdirat"}, {L_SYS_rmdir, l_misc_rmdir, "rmdir"}, {L_SYS_chdir, l_misc_chdir, "chdir"}, {L_SYS_getcwd, l_misc_getcwd, "getcwd"}, {L_SYS_fsync, l_misc_fsync, "fsync"}, {L_SYS_membarrier, l_misc_membarrier, "membarrier"}, {L_SYS_rseq, l_misc_rseq, "rseq"},
+const struct l_sysent l_tab_misc[] = {
+  {L_SYS_lseek, l_misc_lseek, "lseek"},
+  {L_SYS_readv, l_misc_readv, "readv"},
+  {L_SYS_pread64, l_misc_pread64, "pread64"},
+  {L_SYS_pwrite64, l_misc_pwrite64, "pwrite64"},
+  {L_SYS_unlink, l_misc_unlink, "unlink"},
+  {L_SYS_unlinkat, l_misc_unlinkat, "unlinkat"},
+  {L_SYS_rename, l_misc_rename, "rename"},
+  {LM_SYS_renameat, l_misc_renameat, "renameat"},
+  {LM_SYS_renameat2, l_misc_renameat2, "renameat2"},
+  {LM_SYS_symlink, l_misc_symlink, "symlink"},
+  {LM_SYS_symlinkat, l_misc_symlinkat, "symlinkat"},
+  {L_SYS_link, l_misc_link, "link"},
+  {LM_SYS_linkat, l_misc_linkat, "linkat"},
+  {LM_SYS_truncate, l_misc_truncate, "truncate"},
+  {LM_SYS_ftruncate, l_misc_ftruncate, "ftruncate"},
+  {LM_SYS_fstatfs, l_misc_fstatfs, "fstatfs"},
+  {LM_SYS_sync, l_misc_sync, "sync"},
+  {LM_SYS_syncfs, l_misc_syncfs, "syncfs"},
+  {L_SYS_mkdir, l_misc_mkdir, "mkdir"},
+  {L_SYS_mkdirat, l_misc_mkdirat, "mkdirat"},
+  {L_SYS_rmdir, l_misc_rmdir, "rmdir"},
+  {L_SYS_chdir, l_misc_chdir, "chdir"},
+  {L_SYS_getcwd, l_misc_getcwd, "getcwd"},
+  {L_SYS_fsync, l_misc_fsync, "fsync"},
+  {L_SYS_membarrier, l_misc_membarrier, "membarrier"},
+  {L_SYS_rseq, l_misc_rseq, "rseq"},
 #ifdef LINUX_ABI_ARM64
   {L_SYS_fchdir, l_misc_fchdir, "fchdir"},
 #else

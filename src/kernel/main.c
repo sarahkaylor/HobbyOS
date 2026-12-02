@@ -195,9 +195,15 @@ static void test_wave_loader(void *arg) {
     struct file mfile;
     volatile uint8_t *zf = (volatile uint8_t *)&mfile;
     for (unsigned i = 0; i < sizeof mfile; i++) zf[i] = 0;
-    if (vfs_open("/WAVE.CFG", 0, 0, &mfile) == 0) {
+    const char *wave_path = "/WAVE.CFG";
+    int wave_rc = vfs_open(wave_path, 0, 0, &mfile);
+    if (wave_rc != 0) {
+      wave_path = "/boot/WAVE.CFG";
+      wave_rc = vfs_open(wave_path, 0, 0, &mfile);
+    }
+    if (wave_rc == 0) {
       struct vfs_mount *wm = mfile.vfs_mnt ? mfile.vfs_mnt
-                                           : vfs_resolve_mount("/WAVE.CFG", 0);
+                                           : vfs_resolve_mount(wave_path, 0);
       int n = (wm && wm->ops && wm->ops->read)
                   ? wm->ops->read(wm, &mfile, mf, sizeof mf - 1)
                   : 0;

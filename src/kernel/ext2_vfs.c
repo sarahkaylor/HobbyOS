@@ -1806,8 +1806,7 @@ int ext2v_fsync(struct file *f) {
   return ext2_vfs_fsync(m, f);
 }
 
-int ext2v_sync(void) {
-  struct ext2_mount_ctx *ctx = ext_ctx();
+static int ext2v_sync_ctx(struct ext2_mount_ctx *ctx) {
   if (!ctx || !ctx->mounted) return 0;
   if (pcache_is_ready() && ctx->mnt)
     (void)pcache_sync_mount(pcache_mount_id(ctx->mnt));
@@ -1826,6 +1825,20 @@ int ext2v_sync(void) {
   if (!ext2_dirty(&ctx->fs)) ctx->dirty_since = 0;
   ctx_unlock(ctx);
   e2w_row(ctx, "sync");
+  return rc;
+}
+
+int ext2v_sync(void) {
+  int rc = 0;
+  if (g_ext2_root_mnt && g_ext2_root_mnt->fs_data) {
+    int r = ext2v_sync_ctx((struct ext2_mount_ctx *)g_ext2_root_mnt->fs_data);
+    if (r != 0 && rc == 0) rc = r;
+  }
+  struct ext2_mount_ctx *ectx = ext_ctx();
+  if (ectx && (!g_ext2_root_mnt || ectx != g_ext2_root_mnt->fs_data)) {
+    int r = ext2v_sync_ctx(ectx);
+    if (r != 0 && rc == 0) rc = r;
+  }
   return rc;
 }
 
@@ -1978,6 +1991,8 @@ int ext2v_read_dir(char *abs, int index, char *name, int ncap, uint8_t *attr,
 
 int ext2v_statfs(struct ext2_statfs *out) {
   struct ext2_mount_ctx *ctx = ext_ctx();
+  if ((!ctx || !ctx->mounted) && g_ext2_root_mnt && g_ext2_root_mnt->fs_data)
+    ctx = (struct ext2_mount_ctx *)g_ext2_root_mnt->fs_data;
   if (!ctx || !ctx->mounted) return -ENODEV;
   ctx_lock(ctx);
   int rc = ext2_statfs(&ctx->fs, out);

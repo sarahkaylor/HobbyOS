@@ -32,8 +32,10 @@
 #include "linux_compat_ns.h"
 #include "linux_compat_seccomp.h"
 #include "fat16.h"
+#include "fs.h"
 #include "process.h"
 #include "timer.h"
+#include "vfs.h"
 #include "vm.h"
 #include "trapprof.h"
 
@@ -103,6 +105,37 @@ int l_copy_cstr(struct process *p, char *kdst, uint64_t usrc, uint64_t cap) {
   }
   kdst[cap - 1] = '\0';
   return -ENAMETOOLONG;
+}
+
+int l_resolve_at_path(struct process *p, int dirfd, uint64_t upath,
+                      char *abs, uint64_t cap) {
+  if (!upath || !abs || cap == 0) return -EFAULT;
+  char kp[VFS_PATH_MAX];
+  int r = l_copy_cstr(p, kp, upath, sizeof kp);
+  if (r != 0) return r;
+  if (kp[0] == '\0') return -ENOENT;
+  if (kp[0] == '/' || dirfd == L_AT_FDCWD)
+    return vfs_abs_path(kp, abs, (int)cap) == 0 ? 0 : -ENAMETOOLONG;
+  char base[VFS_PATH_MAX];
+  int br = file_path_of(p, dirfd, base, sizeof base);
+  if (br == -EBADF) return -EBADF;
+  if (br != 0) return -ENOTDIR;
+  char joined[VFS_PATH_MAX];
+  int n = 0;
+  for (int i = 0; base[i]; i++) {
+    if (n >= VFS_PATH_MAX - 1) return -ENAMETOOLONG;
+    joined[n++] = base[i];
+  }
+  if (n == 0 || joined[n - 1] != '/') {
+    if (n >= VFS_PATH_MAX - 1) return -ENAMETOOLONG;
+    joined[n++] = '/';
+  }
+  for (int i = 0; kp[i]; i++) {
+    if (n >= VFS_PATH_MAX - 1) return -ENAMETOOLONG;
+    joined[n++] = kp[i];
+  }
+  joined[n] = '\0';
+  return vfs_abs_path(joined, abs, (int)cap) == 0 ? 0 : -ENAMETOOLONG;
 }
 
 int l_timespec_to_ms(struct process *p, uint64_t uts, int64_t *out_ms) {
