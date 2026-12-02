@@ -686,7 +686,8 @@ static int l_fd_recvfrom(struct process *p, struct trap_frame *tf) {
   uint64_t ulenp = l_arg(tf, 5);
 
   if (len < 0) return l_ret(tf, -EINVAL);
-  if (flags & ~(K_MSG_DONTWAIT | K_MSG_NOSIGNAL)) return l_ret(tf, -EOPNOTSUPP);
+  if (flags & ~(K_MSG_DONTWAIT | K_MSG_NOSIGNAL | K_MSG_PEEK))
+    return l_ret(tf, -EOPNOTSUPP);
   if (len > 0 && !l_user_ok(p, ubuf, (uint64_t)len, 1))
     return l_ret(tf, -EFAULT);
 
@@ -694,14 +695,19 @@ static int l_fd_recvfrom(struct process *p, struct trap_frame *tf) {
   if (issock < 0) return l_ret(tf, -EBADF);
   if (issock == 0) return l_ret(tf, -ENOTSOCK);
 
-  int saved = -1;
-  if (flags & K_MSG_DONTWAIT) {
-    saved = l_nonblock_push(p, fd);
-    if (saved < 0) return l_ret(tf, saved);
+  int r;
+  if (flags & K_MSG_PEEK) {
+    r = file_unix_recv_peek(p, fd, ubuf, (int)len, (flags & K_MSG_DONTWAIT) != 0);
+  } else {
+    int saved = -1;
+    if (flags & K_MSG_DONTWAIT) {
+      saved = l_nonblock_push(p, fd);
+      if (saved < 0) return l_ret(tf, saved);
+    }
+    /* GB-308: recv target is a user VA too — bounce it like every read. */
+    r = file_read_user(p, fd, ubuf, len, tf);
+    l_nonblock_pop(p, fd, saved);
   }
-  /* GB-308: recv target is a user VA too — bounce it like every read. */
-  int r = file_read_user(p, fd, ubuf, len, tf);
-  l_nonblock_pop(p, fd, saved);
   if (r == -2) return l_park(p, tf);
   if (r == -1) return l_ret(tf, -EBADF);
 

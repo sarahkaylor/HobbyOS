@@ -391,7 +391,8 @@ static void test_ipc_cmsg_codec(void) {
   EXPECT_EQ(ipc_msg_flags_ok(K_MSG_CMSG_CLOEXEC, 1), 0);
   /* 0005: NOSIGNAL accepted on recv too (Linux parity -- ignored on recv). */
   EXPECT_EQ(ipc_msg_flags_ok(K_MSG_NOSIGNAL, 1), 0);
-  EXPECT_EQ(ipc_msg_flags_ok(K_MSG_PEEK, 1), -EOPNOTSUPP);
+  EXPECT_EQ(ipc_msg_flags_ok(K_MSG_PEEK, 1), 0);
+  EXPECT_EQ(ipc_msg_flags_ok(K_MSG_PEEK, 0), -EOPNOTSUPP);
   EXPECT_EQ(ipc_msg_flags_ok(0x1000, 0), -EINVAL);
 }
 
@@ -736,7 +737,7 @@ static void test_unix_named_roundtrip(void) {
   /* Empty, peer alive, O_NONBLOCK (SOCK_NONBLOCK): EAGAIN. */
   EXPECT_EQ(file_read(cur, cfd, buf, 8, 0), -EAGAIN);
 
-  /* SO_ACCEPTCONN / SO_PEERCRED (zeroed ucred) / SO_SNDBUF. */
+  /* SO_ACCEPTCONN / SO_PEERCRED (real peer pid + uid/gid hook) / SO_SNDBUF. */
   int v = -1, vlen = 4;
   EXPECT_EQ(file_socket_getopt(cur, lfd, K_SOL_SOCKET, K_SO_ACCEPTCONN, &v,
                                &vlen), 0);
@@ -749,7 +750,9 @@ static void test_unix_named_roundtrip(void) {
   EXPECT_EQ(file_socket_getopt(cur, sfd, K_SOL_SOCKET, K_SO_PEERCRED, cred,
                                &clen), 0);
   EXPECT_EQ(clen, 12);
-  EXPECT_EQ(cred[0] | cred[1] | cred[2], 0);
+  EXPECT_EQ(cred[0], (uint32_t)cur->tgid);
+  EXPECT_EQ(cred[1], 0u);
+  EXPECT_EQ(cred[2], 0u);
   clen = 4;
   EXPECT_EQ(file_socket_getopt(cur, sfd, K_SOL_SOCKET, K_SO_PEERCRED, cred,
                                &clen), -EINVAL);
@@ -990,6 +993,212 @@ static void test_unix_named_many_clients(void) {
   }
 }
 
+/* Gate C2: real SO_PEERCRED, SO_PASSCRED + SCM_CREDENTIALS (alone & combined
+ * with SCM_RIGHTS + MSG_CTRUNC), and non-destructive MSG_PEEK across STREAM,
+ * SEQPACKET, and DGRAM (verifying zero double fd dup & truncated DGRAM advance). */
+static void test_unix_c2_peercred_scm_creds_peek(void) {
+  uart_puts("  Running test_unix_c2_peercred_scm_creds_peek...\n");
+  tests_run++;
+
+  struct named_env e;
+  named_env_enter(&e);
+  ASSERT(e.pid >= 0);
+  struct process *cur = e.cur;
+  struct process *pg = process_group(cur);
+
+  /* 1. SO_PEERCRED on unconnected vs socketpair vs named connect/accept. */
+  int unconn = nb_stream(cur);
+  ASSERT(unconn >= 0);
+  struct k_ucred uc = {77, 77, 77};
+  int ulen = K_UCRED_SIZE;
+  EXPECT_EQ(file_socket_getopt(cur, unconn, K_SOL_SOCKET, K_SO_PEERCRED, &uc,
+                               &ulen), 0);
+  EXPECT_EQ(uc.pid, 0);
+  EXPECT_EQ(uc.uid, ~0u);
+  EXPECT_EQ(uc.gid, ~0u);
+  EXPECT_EQ(file_close(cur, unconn), 0);
+
+  /* Named connect/accept across two distinct PIDs: verify peer PIDs differ! */
+  int pid2 = process_create();
+  ASSERT(pid2 >= 0);
+  struct process *p2 = process_get_pcb(pid2);
+  p2->is_kernel_process = 1;
+
+  uint8_t sa[K_UNIX_SUN_LEN];
+  int salen = mk_sun(sa, "c2-peercred-sock", 1);
+  int lfd = nb_stream(cur);
+  ASSERT(lfd >= 0);
+  EXPECT_EQ(file_bind(cur, lfd, sa, salen), 0);
+  EXPECT_EQ(file_listen(cur, lfd, 4), 0);
+
+  /* Switch current process to pid2 for client connect(). */
+  set_current_process_pid(0, pid2);
+  int cfd = nb_stream(p2);
+  ASSERT(cfd >= 0);
+  EXPECT_EQ(file_connect_sa(p2, cfd, sa, salen), 0);
+
+  /* Client sees listener's PID (e.pid). */
+  ulen = K_UCRED_SIZE;
+  EXPECT_EQ(file_socket_getopt(p2, cfd, K_SOL_SOCKET, K_SO_PEERCRED, &uc,
+                               &ulen), 0);
+  EXPECT_EQ(uc.pid, e.pid);
+
+  /* Switch back to server e.pid for accept(). */
+  set_current_process_pid(0, e.pid);
+  int sfd = file_accept(cur, lfd, K_SOCK_NONBLOCK, 0, 0);
+  ASSERT(sfd >= 0);
+
+  /* Server sees client's PID (pid2). */
+  ulen = K_UCRED_SIZE;
+  EXPECT_EQ(file_socket_getopt(cur, sfd, K_SOL_SOCKET, K_SO_PEERCRED, &uc,
+                               &ulen), 0);
+  EXPECT_EQ(uc.pid, pid2);
+
+  /* 2. SO_PASSCRED get/set + implicit SCM_CREDENTIALS on STREAM. */
+  int pass = -1, plen = 4;
+  EXPECT_EQ(file_socket_getopt(cur, sfd, K_SOL_SOCKET, K_SO_PASSCRED, &pass,
+                               &plen), 0);
+  EXPECT_EQ(pass, 0);
+  pass = 1;
+  EXPECT_EQ(file_socket_setopt(cur, sfd, K_SOL_SOCKET, K_SO_PASSCRED, &pass, 4),
+            0);
+  pass = 0;
+  EXPECT_EQ(file_socket_getopt(cur, sfd, K_SOL_SOCKET, K_SO_PASSCRED, &pass,
+                               &plen), 0);
+  EXPECT_EQ(pass, 1);
+
+  /* Client writes plain byte (like D-Bus NUL byte); server receives cred. */
+  set_current_process_pid(0, pid2);
+  char nul = 0;
+  EXPECT_EQ(file_write(p2, cfd, &nul, 1, 0), 1);
+
+  set_current_process_pid(0, e.pid);
+  char rbyte = 0x55;
+  EXPECT_EQ(file_unix_recv_peek(cur, sfd, (uint64_t)(uintptr_t)&rbyte, 1, 1), 1);
+  EXPECT_EQ(rbyte, 0);
+  rbyte = 0x55;
+  struct k_iovec riov = { (uint64_t)(uintptr_t)&rbyte, 1 };
+  struct k_ucred got_cred = {0, 0, 0};
+  int got = 0, trunc = 0, nfds = 0, ctrunc = 0, has_c = 0;
+  int send_end = -1;
+  struct usock *su = file_test_unix_get(cur, sfd, &send_end);
+  ASSERT(su != 0);
+  EXPECT_EQ(usock_recv_msg_ex(su, send_end, &riov, 1, 1, &got, &trunc, 0, 0,
+                              &nfds, &got_cred, &has_c, &ctrunc, 1, 0, 0), 1);
+  EXPECT_EQ(rbyte, 0);
+  EXPECT_EQ(has_c, 1);
+  EXPECT_EQ(got_cred.pid, pid2);
+
+  set_current_process_pid(0, pid2);
+  EXPECT_EQ(file_close(p2, cfd), 0);
+  set_current_process_pid(0, e.pid);
+  EXPECT_EQ(file_close(cur, sfd), 0);
+  EXPECT_EQ(file_close(cur, lfd), 0);
+  process_kill(pid2);
+
+  /* 3. Combined SCM_CREDENTIALS + SCM_RIGHTS + MSG_PEEK (zero double fd dup)
+   *    on both STREAM and SEQPACKET. */
+  int types[2] = { K_UNIX_STREAM, K_UNIX_SEQPACKET };
+  for (int ti = 0; ti < 2; ti++) {
+    int base_fds = pg->num_open_fds;
+    struct usock *u = usock_alloc_pair(types[ti]);
+    ASSERT(u != 0);
+    usock_set_passcred(u, 1, 1);
+
+    /* Empty non-blocking peek returns -EAGAIN. */
+    char pbuf[16];
+    EXPECT_EQ(usock_recv_peek(u, 1, pbuf, 8, 1), -EAGAIN);
+
+    int pfd[2];
+    EXPECT_EQ(file_pipe(cur, pfd), 0);
+    int g_w = pg->open_fds[pfd[1]];
+    EXPECT_EQ(fs_msg_ref_gfd(g_w), 0);
+
+    const char *msg = "hello-c2";
+    struct k_iovec sio = { (uint64_t)(uintptr_t)msg, 8 };
+    struct k_ucred sc = { e.pid, 0, 0 };
+    EXPECT_EQ(usock_send_msg_ex(u, 0, &sio, 1, 8, &g_w, 1, &sc, 1, 1), 8);
+    EXPECT_EQ(file_close(cur, pfd[1]), 0); /* only queued msg holds write end */
+    int fds_before_peek = pg->num_open_fds;
+
+    /* Peek 4 bytes: non-destructive, zero fds installed, MSG_TRUNC on SEQPACKET. */
+    for (int k = 0; k < 16; k++) pbuf[k] = 0;
+    struct k_iovec pio = { (uint64_t)(uintptr_t)pbuf, 4 };
+    int pgot = 0, ptrunc = 0, pnfds = 0, pctrunc = 0, phas_c = 0;
+    struct k_ucred pcred = {0, 0, 0};
+    int installed_peek[2] = {-1, -1};
+    EXPECT_EQ(usock_recv_msg_ex(u, 1, &pio, 1, 4, &pgot, &ptrunc,
+                                installed_peek, 2, &pnfds, &pcred, &phas_c,
+                                &pctrunc, 1, 0, 1), 4);
+    EXPECT_EQ(pbuf[0], 'h');
+    EXPECT_EQ(pbuf[3], 'l');
+    EXPECT_EQ(pnfds, 0); /* NO double fd dup on peek! */
+    EXPECT_EQ(pg->num_open_fds, fds_before_peek);
+    EXPECT_EQ(phas_c, 1);
+    EXPECT_EQ(pcred.pid, e.pid);
+    if (types[ti] == K_UNIX_SEQPACKET) EXPECT_EQ(ptrunc, 1);
+
+    /* Second peek reads all 8 bytes intact. */
+    for (int k = 0; k < 16; k++) pbuf[k] = 0;
+    EXPECT_EQ(usock_recv_peek(u, 1, pbuf, 8, 1), 8);
+    EXPECT_EQ(pbuf[0], 'h');
+    EXPECT_EQ(pbuf[7], '2');
+
+    /* Consuming recvmsg receives all 8 bytes + SCM_CREDENTIALS + SCM_RIGHTS. */
+    for (int k = 0; k < 16; k++) pbuf[k] = 0;
+    struct k_iovec cio = { (uint64_t)(uintptr_t)pbuf, 8 };
+    int cgot = 0, ctrunc_m = 0, cnfds = 0, cctrunc = 0, chas_c = 0;
+    struct k_ucred ccred = {0, 0, 0};
+    int installed[2] = {-1, -1};
+    EXPECT_EQ(usock_recv_msg_ex(u, 1, &cio, 1, 8, &cgot, &ctrunc_m,
+                                installed, 2, &cnfds, &ccred, &chas_c,
+                                &cctrunc, 1, 0, 0), 8);
+    EXPECT_EQ(pbuf[0], 'h');
+    EXPECT_EQ(pbuf[7], '2');
+    EXPECT_EQ(ctrunc_m, 0);
+    EXPECT_EQ(cctrunc, 0);
+    EXPECT_EQ(chas_c, 1);
+    EXPECT_EQ(ccred.pid, e.pid);
+    EXPECT_EQ(cnfds, 1);
+    ASSERT(installed[0] >= 0);
+
+    /* Installed fd works and has exact refcount. */
+    EXPECT_EQ(file_write(cur, installed[0], "Z", 1, 0), 1);
+    char z = 0;
+    EXPECT_EQ(file_read(cur, pfd[0], &z, 1, 0), 1);
+    EXPECT_EQ(z, 'Z');
+
+    EXPECT_EQ(file_close(cur, installed[0]), 0);
+    EXPECT_EQ(file_close(cur, pfd[0]), 0);
+    usock_close(u, 0);
+    usock_close(u, 1);
+    EXPECT_EQ(pg->num_open_fds, base_fds);
+  }
+
+  /* 4. DGRAM MSG_PEEK + truncated consuming recv advancing past tail cleanly. */
+  {
+    struct usock *ud = usock_alloc_pair(K_UNIX_DGRAM);
+    ASSERT(ud != 0);
+    EXPECT_EQ(usock_send(ud, 0, "ABCDEFGH", 8, 1), 8);
+    EXPECT_EQ(usock_send(ud, 0, "1234", 4, 1), 4);
+    char b[10];
+    EXPECT_EQ(usock_recv_peek(ud, 1, b, 3, 1), 3);
+    EXPECT_EQ(b[0], 'A');
+    EXPECT_EQ(b[2], 'C');
+    /* Consuming 4 bytes of 8-byte dgram must discard remaining 4 bytes. */
+    EXPECT_EQ(usock_recv(ud, 1, b, 4, 1), 4);
+    EXPECT_EQ(b[3], 'D');
+    /* Next dgram must start cleanly at '1', not 'E'! */
+    EXPECT_EQ(usock_recv(ud, 1, b, 10, 1), 4);
+    EXPECT_EQ(b[0], '1');
+    EXPECT_EQ(b[3], '4');
+    usock_close(ud, 0);
+    usock_close(ud, 1);
+  }
+
+  named_env_leave(&e);
+}
+
 void unix_test_suite(void) {
   uart_puts("unix_test_suite:\n");
   test_unix_pair_alloc_close();
@@ -1006,6 +1215,7 @@ void unix_test_suite(void) {
   test_unix_named_errors();
   test_unix_named_backlog_park();
   test_unix_named_many_clients();
+  test_unix_c2_peercred_scm_creds_peek();
 }
 
 #endif // KERNEL_MODE_UNIT_TEST

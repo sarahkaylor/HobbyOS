@@ -578,6 +578,11 @@ int file_socketpair(struct process *p, int domain, int type, int proto,
  * -ENOTSOCK for pipes/files, -ENOTCONN for an unconnected unix endpoint). */
 int file_sendmsg(struct process *p, int fd, uint64_t umsg, int flags);
 int file_recvmsg(struct process *p, int fd, uint64_t umsg, int flags);
+int file_unix_recv_peek(struct process *p, int fd, uint64_t ubuf, int len,
+                        int nonblock);
+#ifdef KERNEL_MODE_UNIT_TEST
+struct usock *file_test_unix_get(struct process *p, int fd, int *end_out);
+#endif
 
 /* SYS_POLL (76) engine: probes every entry, rewrites revents, parks
  * (returns -2) through the shared select deadline table.  `fds` is user

@@ -2337,10 +2337,19 @@ int file_socket_getopt(struct process *p, int fd, int level, int optname,
         if (level != K_SOL_SOCKET) return -ENOPROTOOPT;
         if (!val || !len) return -EINVAL;
         if (optname == K_SO_PEERCRED) {
-          /* IceWM M1 (4.1): struct ucred, zeroed (single-user OS: uid/gid
-           * 0; pid 0 = "unknown"). */
+          /* Gate C2: real peer struct ucred { pid, uid, gid } captured at
+           * connect/listen/socketpair time (uid/gid via cred hook). */
           if (*len < K_UCRED_SIZE) return -EINVAL;
-          for (int i = 0; i < K_UCRED_SIZE; i++) ((uint8_t *)val)[i] = 0;
+          struct k_ucred uc;
+          usock_get_peercred(uf->usock.ptr, uf->usock.end, &uc);
+          uint8_t *dst = (uint8_t *)val;
+          uint32_t w[3] = { (uint32_t)uc.pid, uc.uid, uc.gid };
+          for (int wi = 0; wi < 3; wi++) {
+            dst[wi * 4 + 0] = (uint8_t)(w[wi] & 0xFFu);
+            dst[wi * 4 + 1] = (uint8_t)((w[wi] >> 8) & 0xFFu);
+            dst[wi * 4 + 2] = (uint8_t)((w[wi] >> 16) & 0xFFu);
+            dst[wi * 4 + 3] = (uint8_t)((w[wi] >> 24) & 0xFFu);
+          }
           *len = K_UCRED_SIZE;
           return 0;
         }
@@ -2358,7 +2367,7 @@ int file_socket_getopt(struct process *p, int fd, int level, int optname,
           value = usock_is_listening(uf->usock.ptr) ? 1 : 0;
           break;
         case K_SO_PASSCRED:
-          value = 0;
+          value = usock_get_passcred(uf->usock.ptr, uf->usock.end);
           break;
         case K_SO_TYPE:
           switch (usock_type(uf->usock.ptr)) {
@@ -2442,11 +2451,19 @@ int file_socket_setopt(struct process *p, int fd, int level, int optname,
       int g = pg->open_fds[fd];
       if (g >= 0 && g < MAX_GLOBAL_FILES &&
           gfile(g)->type == FILE_TYPE_UNIXSOCK) {
+        struct file *uf = gfile(g);
         if (level != K_SOL_SOCKET) return -ENOPROTOOPT;
         switch (optname) {
+        case K_SO_PASSCRED: {
+          if (!val || len < (int)sizeof(int)) return -EINVAL;
+          const uint8_t *b = (const uint8_t *)val;
+          uint32_t v = (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
+                       ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+          usock_set_passcred(uf->usock.ptr, uf->usock.end, v != 0);
+          return 0;
+        }
         case K_SO_SNDBUF:
         case K_SO_RCVBUF:
-        case K_SO_PASSCRED:
         case K_SO_REUSEADDR:
         case K_SO_KEEPALIVE:
           return 0;
@@ -4707,11 +4724,13 @@ int file_sendmsg(struct process *p, int fd, uint64_t umsg, int flags) {
   int is_stream = usock_type(f->usock.ptr) == K_UNIX_STREAM;
   int nfds = 0;
   int fds_user[K_IPC_MAX_FDS];
+  int has_cred = 0;
+  struct k_ucred send_cred = {0, 0, 0};
   if (msg.controllen > 0) {
     if (msg.control == 0) return -EINVAL;
     if (msg.controllen > K_IPC_CTRL_MAX) return -EINVAL;
-    /* cp/sys: STREAM carries SCM_RIGHTS too (unix.c fd records); Wine
-       passes every handle's fd over its SOCK_STREAM server connection. */
+    /* cp/sys + Gate C2: STREAM/DGRAM/SEQPACKET carry SCM_RIGHTS and/or
+       SCM_CREDENTIALS. */
     uint8_t ctrl[K_IPC_CTRL_MAX];
     if (!fs_copy_in(ctrl, msg.control, msg.controllen)) return -EFAULT;
     struct ipc_cmsg_fds parsed;
@@ -4719,6 +4738,17 @@ int file_sendmsg(struct process *p, int fd, uint64_t umsg, int flags) {
     if (cr != 0) return cr;
     nfds = parsed.nfds;
     for (int i = 0; i < nfds; i++) fds_user[i] = parsed.fds[i];
+    if (parsed.has_cred) {
+      struct k_ucred real;
+      usock_capture_current_cred(&real);
+      if (parsed.cred.pid < 0) return -EINVAL;
+      if (real.uid != 0 &&
+          (parsed.cred.pid != real.pid || parsed.cred.uid != real.uid ||
+           parsed.cred.gid != real.gid))
+        return -EPERM;
+      send_cred = parsed.cred;
+      has_cred = 1;
+    }
   }
   if (!is_stream && total > K_UNIX_MSG_MAX) return -EMSGSIZE;
   /* cp/sys: Linux sends nothing for a zero-length STREAM sendmsg, fds
@@ -4743,8 +4773,9 @@ int file_sendmsg(struct process *p, int fd, uint64_t umsg, int flags) {
 
   {
     int nonblock = (flags & K_MSG_DONTWAIT) != 0;
-    int r = usock_send_msg(f->usock.ptr, f->usock.end, iov,
-                           (int)msg.iovlen, total, gfds, nfds, nonblock);
+    int r = usock_send_msg_ex(f->usock.ptr, f->usock.end, iov,
+                              (int)msg.iovlen, total, gfds, nfds,
+                              has_cred ? &send_cred : 0, has_cred, nonblock);
     if (r < 0) {
       err = r;
       goto release; /* not enqueued: refs never transferred */
@@ -4776,27 +4807,56 @@ int file_recvmsg(struct process *p, int fd, uint64_t umsg, int flags) {
   int ir = f1_copy_iovs(&msg, iov, &cap);
   if (ir != 0) return ir;
 
-  /* Control buffer: how many whole fds fit?  A NULL/absent buffer means
-   * arrived fds are truncated (MSG_CTRUNC) and closed (§4.2 step 3). */
+  int peek = (flags & K_MSG_PEEK) != 0;
+  int want_cred = usock_get_passcred(f->usock.ptr, f->usock.end);
+
+  /* Control buffer: reserve CMSG_SPACE(12) = 32 bytes for SCM_CREDENTIALS
+   * first when SO_PASSCRED is enabled, then compute how many whole fds fit in
+   * the remaining buffer. */
   uint32_t maxfds = 0;
   if (msg.control != 0 && msg.controllen > 0) {
     if (msg.controllen > K_IPC_CTRL_MAX) return -EINVAL;
-    maxfds = ipc_cmsg_fit((uint32_t)msg.controllen, K_IPC_MAX_FDS);
+    uint32_t avail_for_fds = (uint32_t)msg.controllen;
+    if (want_cred) {
+      uint32_t cspace = ipc_cmsg_cred_space();
+      avail_for_fds = (avail_for_fds >= cspace) ? (avail_for_fds - cspace) : 0;
+    }
+    maxfds = ipc_cmsg_fit(avail_for_fds, K_IPC_MAX_FDS);
   }
 
   int nonblock = (flags & K_MSG_DONTWAIT) != 0;
   int cmsg_cloexec = (flags & K_MSG_CMSG_CLOEXEC) != 0;
-  int got = 0, trunc = 0, nfds = 0, ctrunc = 0;
+  int got = 0, trunc = 0, nfds = 0, ctrunc = 0, got_cred = 0;
   int fds_user[K_IPC_MAX_FDS];
-  int r = usock_recv_msg(f->usock.ptr, f->usock.end, iov,
-                         (int)msg.iovlen, cap, &got, &trunc, fds_user,
-                         (int)maxfds, &nfds, &ctrunc, nonblock, cmsg_cloexec);
+  struct k_ucred recv_cred = {0, 0, 0};
+  int r = usock_recv_msg_ex(f->usock.ptr, f->usock.end, iov,
+                            (int)msg.iovlen, cap, &got, &trunc, fds_user,
+                            (int)maxfds, &nfds, &recv_cred, &got_cred,
+                            &ctrunc, nonblock, cmsg_cloexec, peek);
   if (r < 0) return r;
 
   uint32_t out_controllen = 0;
+  uint8_t cbuf[K_IPC_CTRL_MAX];
+  if (want_cred && got_cred) {
+    uint32_t clen = ipc_cmsg_cred_len();
+    uint32_t cspace = ipc_cmsg_cred_space();
+    if (msg.control != 0 && msg.controllen >= clen) {
+      ipc_cmsg_emit_cred(cbuf, &recv_cred);
+      if (nfds > 0 || msg.controllen >= cspace) {
+        for (uint32_t z = clen; z < cspace; z++) cbuf[z] = 0;
+        out_controllen = cspace;
+      } else {
+        out_controllen = clen;
+      }
+    } else {
+      ctrunc = 1;
+    }
+  }
   if (nfds > 0) {
-    uint8_t cbuf[K_IPC_CTRL_MAX];
-    out_controllen = ipc_cmsg_emit(cbuf, fds_user, nfds);
+    uint32_t flen = ipc_cmsg_emit(cbuf + out_controllen, fds_user, nfds);
+    out_controllen += flen;
+  }
+  if (out_controllen > 0) {
     if (!fs_copy_out(msg.control, cbuf, out_controllen)) return -EFAULT;
   }
 
@@ -4811,6 +4871,33 @@ int file_recvmsg(struct process *p, int fd, uint64_t umsg, int flags) {
     return -EFAULT;
   return r; /* bytes copied (Linux AF_UNIX returns the copied count) */
 }
+
+/* Gate C2: MSG_PEEK on AF_UNIX for recv/recvfrom.  Materializes destination
+ * pages before taking usock->lock (matching file_read_user). */
+int file_unix_recv_peek(struct process *p, int fd, uint64_t ubuf, int len,
+                        int nonblock) {
+  if (len < 0) return -EINVAL;
+  struct process *pg = process_group(p);
+  int err = 0;
+  struct file *f = f1_msg_socket(pg, fd, &err);
+  if (!f) return err;
+  if (len == 0) return 0;
+  if (p && p->as && vm_range_ok(p, ubuf, (uint64_t)len, 1) != 0)
+    return -EFAULT;
+  return usock_recv_peek(f->usock.ptr, f->usock.end, (void *)(uintptr_t)ubuf,
+                         len, nonblock);
+}
+
+#ifdef KERNEL_MODE_UNIT_TEST
+struct usock *file_test_unix_get(struct process *p, int fd, int *end_out) {
+  struct process *pg = process_group(p);
+  int err = 0;
+  struct file *f = f1_msg_socket(pg, fd, &err);
+  if (!f) return 0;
+  if (end_out) *end_out = f->usock.end;
+  return f->usock.ptr;
+}
+#endif
 
 /* --- IceWM M1 (icewm.md section 4.1): named AF_UNIX stream sockets ------
  * bind/listen/accept4/connect/getsockname/getpeername/shutdown over the

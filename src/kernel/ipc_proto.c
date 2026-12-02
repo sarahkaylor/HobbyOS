@@ -34,6 +34,10 @@ uint32_t ipc_cmsg_len(uint32_t nfds) { return 16u + 4u * nfds; }
 
 uint32_t ipc_cmsg_space(uint32_t nfds) { return ipc_cmsg_align(ipc_cmsg_len(nfds)); }
 
+uint32_t ipc_cmsg_cred_len(void) { return 16u + K_UCRED_LEN; }
+
+uint32_t ipc_cmsg_cred_space(void) { return ipc_cmsg_align(ipc_cmsg_cred_len()); }
+
 uint32_t ipc_cmsg_emit(uint8_t *buf, const int *fds, int nfds) {
   uint32_t clen = ipc_cmsg_len((uint32_t)nfds);
   wr64(buf + 0, (uint64_t)clen); /* size_t cmsg_len: 8 bytes on LP64 */
@@ -44,9 +48,24 @@ uint32_t ipc_cmsg_emit(uint8_t *buf, const int *fds, int nfds) {
   return clen;
 }
 
+uint32_t ipc_cmsg_emit_cred(uint8_t *buf, const struct k_ucred *cred) {
+  uint32_t clen = ipc_cmsg_cred_len();
+  wr64(buf + 0, (uint64_t)clen);
+  wr32(buf + 8, (uint32_t)K_SOL_SOCKET);
+  wr32(buf + 12, (uint32_t)K_SCM_CREDENTIALS);
+  wr32(buf + 16, cred ? (uint32_t)cred->pid : 0u);
+  wr32(buf + 20, cred ? cred->uid : 0u);
+  wr32(buf + 24, cred ? cred->gid : 0u);
+  return clen;
+}
+
 int ipc_cmsg_parse(const uint8_t *ctrl, uint32_t ctrl_len,
                    struct ipc_cmsg_fds *out) {
   out->nfds = 0;
+  out->has_cred = 0;
+  out->cred.pid = 0;
+  out->cred.uid = 0;
+  out->cred.gid = 0;
   if (!ctrl || ctrl_len == 0) return -EINVAL;
 
   uint32_t off = 0;
@@ -61,20 +80,29 @@ int ipc_cmsg_parse(const uint8_t *ctrl, uint32_t ctrl_len,
     if (clen < 16 || clen > (uint64_t)(ctrl_len - off)) return -EINVAL;
     if ((clen & 3u) != 0 || ((clen - 16u) & 3u) != 0) return -EINVAL;
     if (level != K_SOL_SOCKET) return -EINVAL;
-    if (type != K_SCM_RIGHTS) return -EINVAL;
 
-    uint32_t n = (uint32_t)((clen - 16u) / 4u);
-    if (n == 0) return -EINVAL; /* SCM_RIGHTS carries at least one fd */
-    if (out->nfds + (int)n > K_IPC_MAX_FDS) return -EMSGSIZE;
-    for (uint32_t i = 0; i < n; i++)
-      out->fds[out->nfds++] = (int)rd32(ctrl + off + 16 + i * 4);
+    if (type == K_SCM_RIGHTS) {
+      uint32_t n = (uint32_t)((clen - 16u) / 4u);
+      if (n == 0) return -EINVAL; /* SCM_RIGHTS carries at least one fd */
+      if (out->nfds + (int)n > K_IPC_MAX_FDS) return -EMSGSIZE;
+      for (uint32_t i = 0; i < n; i++)
+        out->fds[out->nfds++] = (int)rd32(ctrl + off + 16 + i * 4);
+    } else if (type == K_SCM_CREDENTIALS) {
+      if (clen != (uint64_t)ipc_cmsg_cred_len()) return -EINVAL;
+      out->cred.pid = (int32_t)rd32(ctrl + off + 16);
+      out->cred.uid = rd32(ctrl + off + 20);
+      out->cred.gid = rd32(ctrl + off + 24);
+      out->has_cred = 1;
+    } else {
+      return -EINVAL;
+    }
 
     off += (uint32_t)clen;
     uint32_t nxt = ipc_cmsg_align(off);
     if (nxt <= ctrl_len) off = nxt; /* consume the alignment padding */
     else break;
   }
-  if (out->nfds == 0) return -EINVAL;
+  if (out->nfds == 0 && !out->has_cred) return -EINVAL;
   return 0;
 }
 
@@ -87,12 +115,11 @@ uint32_t ipc_cmsg_fit(uint32_t controllen, uint32_t nfds) {
 }
 
 int ipc_msg_flags_ok(int flags, int recv) {
-  if (flags & K_MSG_PEEK) return -EOPNOTSUPP;
-  /* WK-3 (draft 0005): accept K_MSG_NOSIGNAL on recv too.  WebKit2's unix
-     Connection sends AND receives with MSG_NOSIGNAL and relies on
-     O_NONBLOCK -> EAGAIN, so recvmsg EINVAL'd and killed the IPC read
-     pump.  Linux parity: MSG_NOSIGNAL is ignored on recv. */
-  int allowed = recv ? (K_MSG_DONTWAIT | K_MSG_CMSG_CLOEXEC | K_MSG_NOSIGNAL)
+  if (!recv && (flags & K_MSG_PEEK)) return -EOPNOTSUPP;
+  /* WK-3 (draft 0005): accept K_MSG_NOSIGNAL on recv too.  Gate C2: accept
+     K_MSG_PEEK on recv (STREAM/DGRAM/SEQPACKET non-destructive peek). */
+  int allowed = recv ? (K_MSG_DONTWAIT | K_MSG_CMSG_CLOEXEC | K_MSG_NOSIGNAL |
+                        K_MSG_PEEK)
                      : (K_MSG_DONTWAIT | K_MSG_NOSIGNAL);
   if (flags & ~allowed) return -EINVAL;
   return 0;
