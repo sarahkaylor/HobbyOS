@@ -1879,6 +1879,7 @@ static int l_futex_unlock_pi(struct process *p, struct trap_frame *tf) {
 static struct {
   uint64_t flags;
   uint64_t ctid;
+  uint64_t tls;
   struct linux_ns_prealloc ns_pre;
 } l_fork_args[MAX_PROCESSES];
 
@@ -1896,10 +1897,12 @@ void linux_compat_fork_child(struct process *parent, struct process *child) {
   linux_compat_sig_fork(parent, child);
   uint64_t fl = 0;
   uint64_t ctid = 0;
+  uint64_t tls = 0;
   int has_pre = 0;
   if (parent->pid > 0 && parent->pid < MAX_PROCESSES) {
     fl = l_fork_args[parent->pid].flags;
     ctid = l_fork_args[parent->pid].ctid;
+    tls = l_fork_args[parent->pid].tls;
     has_pre = l_fork_args[parent->pid].ns_pre.valid;
   }
   if (fl & L_CLONE_CLEAR_SIGHAND) {
@@ -1923,13 +1926,14 @@ void linux_compat_fork_child(struct process *parent, struct process *child) {
     (void)vm_kwrite(child, ctid, &tid, 4);
   }
   if (fl & CLONE_CHILD_CLEARTID) child->clear_child_tid = ctid;
+  if (fl & CLONE_SETTLS) child->tls_base = tls;
 }
 
 #define L_SIGCHLD 17
 
 static int l_thr_fork(struct process *p, struct trap_frame *tf, uint64_t flags,
                       uint64_t stack, uint64_t ptid, uint64_t ctid,
-                      uint64_t pidfd_uptr) {
+                      uint64_t tls, uint64_t pidfd_uptr) {
   extern int file_pidfd_create(struct process *cur, int target_pid, int fl);
   if (flags & 0x00001000ULL /* L_CLONE_PIDFD */) {
     if (!pidfd_uptr || !l_user_ok(p, pidfd_uptr, 4, 1)) {
@@ -1951,6 +1955,7 @@ static int l_thr_fork(struct process *p, struct trap_frame *tf, uint64_t flags,
     }
     l_fork_args[slot].flags = flags;
     l_fork_args[slot].ctid = ctid;
+    l_fork_args[slot].tls = tls;
   }
   uint64_t saved_sp = tf->lr; /* x64: the frame-carried user %rsp */
   if (stack) tf->lr = stack;
@@ -1958,6 +1963,8 @@ static int l_thr_fork(struct process *p, struct trap_frame *tf, uint64_t flags,
   tf->lr = saved_sp;
   if (slot >= 0) {
     l_fork_args[slot].flags = 0;
+    l_fork_args[slot].ctid = 0;
+    l_fork_args[slot].tls = 0;
     linux_ns_clone_abort(&l_fork_args[slot].ns_pre);
   }
   if (pid < 0) {
@@ -2114,7 +2121,7 @@ extern int process_fork_vfork_copy(struct trap_frame *tf);
 
 static int l_thr_vfork(struct process *p, struct trap_frame *tf, uint64_t flags,
                        uint64_t stack, uint64_t ptid, uint64_t ctid,
-                       uint64_t pidfd_uptr) {
+                       uint64_t tls, uint64_t pidfd_uptr) {
   extern int file_pidfd_create(struct process *cur, int target_pid, int fl);
   if (flags & L_CLONE_PIDFD) {
     if (!pidfd_uptr || !l_user_ok(p, pidfd_uptr, 4, 1)) {
@@ -2136,6 +2143,7 @@ static int l_thr_vfork(struct process *p, struct trap_frame *tf, uint64_t flags,
     }
     l_fork_args[slot].flags = flags;
     l_fork_args[slot].ctid = ctid;
+    l_fork_args[slot].tls = tls;
   }
   uint64_t saved_sp = tf->lr; /* x64: the frame-carried user %rsp */
   if (stack) tf->lr = stack;  /* 0 = vfork(2): the child shares this stack */
@@ -2143,6 +2151,8 @@ static int l_thr_vfork(struct process *p, struct trap_frame *tf, uint64_t flags,
   tf->lr = saved_sp;
   if (slot >= 0) {
     l_fork_args[slot].flags = 0;
+    l_fork_args[slot].ctid = 0;
+    l_fork_args[slot].tls = 0;
     linux_ns_clone_abort(&l_fork_args[slot].ns_pre);
   }
   if (pid < 0) {
@@ -2175,7 +2185,8 @@ static int l_thr_vfork(struct process *p, struct trap_frame *tf, uint64_t flags,
    its return address before the syscall exactly because the child runs on
    this same stack while the parent waits. */
 static int l_thr_vfork58(struct process *p, struct trap_frame *tf) {
-  return l_thr_vfork(p, tf, CLONE_VM | L_CLONE_VFORK | L_SIGCHLD, 0, 0, 0, 0);
+  return l_thr_vfork(p, tf, CLONE_VM | L_CLONE_VFORK | L_SIGCHLD, 0, 0, 0, 0,
+                     0);
 }
 
 static int l_thr_clone_common(struct process *p, struct trap_frame *tf,
@@ -2258,20 +2269,22 @@ static int l_thr_clone_common(struct process *p, struct trap_frame *tf,
   }
   uint64_t procbits = CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID |
                       CLONE_PARENT_SETTID | CLONE_DETACHED | CLONE_SYSVSEM |
-                      L_CLONE_PIDFD | L_CLONE_CLEAR_SIGHAND | ns_supported;
+                      CLONE_SETTLS | L_CLONE_PIDFD | L_CLONE_CLEAR_SIGHAND |
+                      ns_supported;
   if ((exit_sig != L_SIGCHLD && exit_sig != 0) ||
       (f & ~(L_CLONE_CSIGNAL | procbits | CLONE_VM | L_CLONE_VFORK | CLONE_FS |
-             CLONE_FILES | CLONE_SETTLS))) {
+             CLONE_FILES))) {
     l_clone_refuse_row(flags, "process clone needs exit signal SIGCHLD or 0");
     tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
     return 1;
   }
-  if (f & (CLONE_FILES | CLONE_SETTLS)) {
-    /* A separate process sharing fd table, or a new TLS for a process
-       copy: neither is something glibc/Chrome asks for.  CLONE_FS is
-       supported (Chrome Credentials::DropFileSystemAccess uses
-       CLONE_VM|CLONE_VFORK|CLONE_FS to chroot+chdir its parent). */
-    l_clone_refuse_row(flags, "process clone with FILES/SETTLS");
+  if (f & CLONE_FILES) {
+    /* A separate process sharing its parent's fd table is not expressible
+       with group-owned fd tables.  CLONE_FS (shared fs_group_id) and
+       CLONE_SETTLS (independent child TLS base) are supported: Chrome's
+       Credentials::DropFileSystemAccess uses CLONE_VM|CLONE_VFORK|CLONE_FS|
+       CLONE_SETTLS|SIGCHLD so its chroot helper has an isolated %fs TLS. */
+    l_clone_refuse_row(flags, "process clone with CLONE_FILES");
     tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
     return 1;
   }
@@ -2281,7 +2294,7 @@ static int l_thr_clone_common(struct process *p, struct trap_frame *tf,
     return 1;
   }
   if (f & L_CLONE_VFORK)
-    return l_thr_vfork(p, tf, f, stack, ptid, ctid, pidfd_uptr);
+    return l_thr_vfork(p, tf, f, stack, ptid, ctid, tls, pidfd_uptr);
   if (f & CLONE_VM) {
     /* CLONE_VM without VFORK: a process running concurrently in our memory.
        Only the vfork form (caller suspended) can borrow an AS safely. */
@@ -2290,8 +2303,8 @@ static int l_thr_clone_common(struct process *p, struct trap_frame *tf,
     return 1;
   }
   /* cp/sys + C2 + C6b: a fork-shaped clone (with optional PIDFD,
-     CLONE_CLEAR_SIGHAND, and CLONE_NEWUSER/PID/NET). */
-  return l_thr_fork(p, tf, f, stack, ptid, ctid, pidfd_uptr);
+     CLONE_CLEAR_SIGHAND, CLONE_SETTLS, and CLONE_NEWUSER/PID/NET). */
+  return l_thr_fork(p, tf, f, stack, ptid, ctid, tls, pidfd_uptr);
 }
 
 static int l_thr_clone(struct process *p, struct trap_frame *tf) {

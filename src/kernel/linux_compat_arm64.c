@@ -909,6 +909,7 @@ static struct {
   uint64_t flags;
   uint64_t ctid;
   uint64_t stack;
+  uint64_t tls;
   struct linux_ns_prealloc ns_pre;
 } l_a64_fork_args[MAX_PROCESSES];
 
@@ -920,12 +921,13 @@ void linux_compat_fork_child(struct process *parent, struct process *child) {
     child->sig_handler[i] = grp->sig_handler[i];
   child->sig_restorer = grp->sig_restorer;
   linux_compat_sig_fork(parent, child);
-  uint64_t fl = 0, ctid = 0, stack = 0;
+  uint64_t fl = 0, ctid = 0, stack = 0, tls = 0;
   int has_pre = 0;
   if (parent->pid > 0 && parent->pid < MAX_PROCESSES) {
     fl = l_a64_fork_args[parent->pid].flags;
     ctid = l_a64_fork_args[parent->pid].ctid;
     stack = l_a64_fork_args[parent->pid].stack;
+    tls = l_a64_fork_args[parent->pid].tls;
     has_pre = l_a64_fork_args[parent->pid].ns_pre.valid &&
               !l_a64_fork_args[parent->pid].ns_pre.consumed;
   }
@@ -953,6 +955,8 @@ void linux_compat_fork_child(struct process *parent, struct process *child) {
   }
   if (fl & CLONE_CHILD_CLEARTID)
     child->clear_child_tid = ctid;
+  if (fl & CLONE_SETTLS)
+    child->tls_base = tls;
 }
 
 static int l_a64_vfork_wait(struct process *p, struct trap_frame *tf) {
@@ -1040,11 +1044,14 @@ static int l_a64_clone_common(struct process *p, struct trap_frame *tf,
       l_a64_fork_args[slot].flags = flags;
       l_a64_fork_args[slot].ctid = ctid;
       l_a64_fork_args[slot].stack = stack;
+      l_a64_fork_args[slot].tls = tls;
     }
     int pid = (flags & CLONE_VM) ? process_fork_vm(tf) : process_fork_vfork_copy(tf);
     if (slot >= 0) {
       l_a64_fork_args[slot].flags = 0;
+      l_a64_fork_args[slot].ctid = 0;
       l_a64_fork_args[slot].stack = 0;
+      l_a64_fork_args[slot].tls = 0;
       linux_ns_clone_abort(&l_a64_fork_args[slot].ns_pre);
     }
     if (pid < 0)
@@ -1080,11 +1087,14 @@ static int l_a64_clone_common(struct process *p, struct trap_frame *tf,
       l_a64_fork_args[slot].flags = flags;
       l_a64_fork_args[slot].ctid = ctid;
       l_a64_fork_args[slot].stack = stack;
+      l_a64_fork_args[slot].tls = tls;
     }
     int pid = process_fork(tf);
     if (slot >= 0) {
       l_a64_fork_args[slot].flags = 0;
+      l_a64_fork_args[slot].ctid = 0;
       l_a64_fork_args[slot].stack = 0;
+      l_a64_fork_args[slot].tls = 0;
       linux_ns_clone_abort(&l_a64_fork_args[slot].ns_pre);
     }
     if (pid < 0)

@@ -131,8 +131,8 @@ passes = re.findall(r"\[LP\] C\d+\s+.*-> PASS", txt)
 fails = re.findall(r"\[LP\] C\d+\s+.*-> FAIL", txt)
 if fails:
     fail(f"probe failures: {fails}")
-if len(passes) < 25:
-    fail(f"expected >=25 PASS verdicts, got {len(passes)}")
+if len(passes) < 26:
+    fail(f"expected >=26 PASS verdicts, got {len(passes)}")
 if "[LP] done rc=0" not in txt:
     fail("missing [LP] done rc=0")
 if "System halt" not in txt:
@@ -141,5 +141,5 @@ for bad in (r"\[LCOMPAT\] ENOSYS", r"memory fault|Unhandled Synchronous|PANIC|FA
     bm = re.search(bad, txt)
     if bm:
         fail(f"forbidden marker: {bm.group(0)}")
-print(f"PASS [c2_ipc/{accel}]: ARM64 Gate C2 IPC & scale verified ({len(passes)}/25 PASS, 0 ENOSYS).")
+print(f"PASS [c2_ipc/{accel}]: ARM64 Gate C2 IPC & scale verified ({len(passes)}/26 PASS, 0 ENOSYS).")
 PY
