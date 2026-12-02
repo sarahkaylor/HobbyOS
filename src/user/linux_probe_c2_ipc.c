@@ -1245,6 +1245,193 @@ static void test_run_tmpfs_sock_attrs_and_msg_trunc(void) {
   }
   verdict("C24", "mlock/munlock + personality + SMP exit/SIGINT race",
           ml_ok && per_ok && race_ok, "ml=%d per=%d race=%d", ml_ok, per_ok, race_ok);
+
+  /* C25: Chrome runtime parity: /proc/self/fd/<N> O_RDONLY reopen on memfd +
+   * tmpfs O_TMPFILE (F_GETFL == O_RDONLY), AF_UNIX recvmsg with >512B cmsg
+   * capacity (Mojo ChannelPosix), and AF_INET MSG_PEEK + sendmsg/recvmsg. */
+  int reopen_ok = 0;
+  int mfd = (int)syscall(SYS_memfd_create, "c25_shm", MFD_CLOEXEC);
+  if (mfd >= 0) {
+    char pfd[64];
+    snprintf(pfd, sizeof pfd, "/proc/self/fd/%d", mfd);
+    int rfd = open(pfd, O_RDONLY | O_CLOEXEC);
+    if (rfd >= 0) {
+      int fl_rw = fcntl(mfd, F_GETFL);
+      int fl_ro = fcntl(rfd, F_GETFL);
+      const char *msg = "hello_shm";
+      char rbuf[16] = {0};
+      ssize_t nw = write(mfd, msg, 9);
+      ssize_t nr = read(rfd, rbuf, 9);
+      /* Negative security checks: RO-reopened memfd must refuse write/ftruncate/MAP_SHARED PROT_WRITE. */
+      errno = 0;
+      ssize_t bad_w = write(rfd, "X", 1);
+      int w_denied = (bad_w == -1 && errno == EBADF);
+      int t_denied = (ftruncate(rfd, 0) == -1);
+      errno = 0;
+      void *bad_m = mmap(NULL, 4096, PROT_WRITE, MAP_SHARED, rfd, 0);
+      int m_denied = (bad_m == MAP_FAILED && errno == EACCES);
+      if (bad_m != MAP_FAILED) munmap(bad_m, 4096);
+      if ((fl_rw & O_ACCMODE) == O_RDWR && (fl_ro & O_ACCMODE) == O_RDONLY &&
+          nw == 9 && nr == 9 && memcmp(rbuf, msg, 9) == 0 &&
+          w_denied && t_denied && m_denied)
+        reopen_ok = 1;
+      close(rfd);
+    }
+    close(mfd);
+  }
+  int tshm_ok = 0;
+  int tfd = open("/dev/shm", O_RDWR | O_TMPFILE | O_EXCL, 0600);
+  if (tfd >= 0) {
+    char pfd[64];
+    snprintf(pfd, sizeof pfd, "/proc/self/fd/%d", tfd);
+    int rfd = open(pfd, O_RDONLY | O_CLOEXEC);
+    if (rfd >= 0) {
+      int fl_rw = fcntl(tfd, F_GETFL);
+      int fl_ro = fcntl(rfd, F_GETFL);
+      errno = 0;
+      int w_denied = (write(rfd, "X", 1) == -1 && errno == EBADF);
+      int t_denied = (ftruncate(rfd, 0) == -1);
+      if ((fl_rw & O_ACCMODE) == O_RDWR && (fl_ro & O_ACCMODE) == O_RDONLY &&
+          w_denied && t_denied)
+        tshm_ok = 1;
+      close(rfd);
+    }
+    close(tfd);
+  }
+  /* Negative DAC escalation check (uid=1000): fchmod(0400) /dev/shm O_TMPFILE
+     must refuse open("/proc/self/fd/<fd>", O_RDWR) with EACCES, AND POSIX
+     close(0) + open("/dev/null", O_RDONLY) must return fd 0 (PulseAudio). */
+  int dac_and_fd0_ok = 0;
+  pid_t cp25 = fork();
+  if (cp25 == 0) {
+    int ok = 1;
+    if (geteuid() == 0) {
+      if (setgid(1000) != 0 || setuid(1000) != 0) ok = 0;
+    }
+    int tf2 = open("/dev/shm", O_RDWR | O_TMPFILE | O_EXCL, 0600);
+    if (tf2 < 0) {
+      ok = 0;
+    } else {
+      if (write(tf2, "DATA", 4) != 4 || fchmod(tf2, 0400) != 0) ok = 0;
+      char p2[64];
+      snprintf(p2, sizeof p2, "/proc/self/fd/%d", tf2);
+      errno = 0;
+      int bad_rw = open(p2, O_RDWR | O_CLOEXEC);
+      if (bad_rw >= 0 || errno != EACCES) {
+        if (bad_rw >= 0) close(bad_rw);
+        ok = 0;
+      }
+      int good_ro = open(p2, O_RDONLY | O_CLOEXEC);
+      if (good_ro < 0) ok = 0;
+      else close(good_ro);
+      close(tf2);
+    }
+    /* POSIX lowest-unused-fd: PulseAudio pa_nullify_stdfds() requires open->0 */
+    close(0);
+    int zfd = open("/dev/null", O_RDONLY);
+    if (zfd != 0) ok = 0;
+    if (zfd >= 0) close(zfd);
+    _exit(ok ? 0 : 1);
+  }
+  if (cp25 > 0) {
+    int st25 = 0;
+    if (waitpid(cp25, &st25, 0) == cp25 && WIFEXITED(st25) && WEXITSTATUS(st25) == 0)
+      dac_and_fd0_ok = 1;
+  }
+  int big_cmsg_ok = 0;
+  int sv25[2] = {-1, -1};
+  if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv25) == 0) {
+    int pfd2[2] = {-1, -1};
+    if (pipe(pfd2) == 0) {
+      char sb = 'M';
+      struct iovec si = {&sb, 1};
+      union { char buf[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } sc;
+      memset(&sc, 0, sizeof sc);
+      struct msghdr sm;
+      memset(&sm, 0, sizeof sm);
+      sm.msg_iov = &si; sm.msg_iovlen = 1;
+      sm.msg_control = sc.buf; sm.msg_controllen = sizeof sc.buf;
+      struct cmsghdr *cm = CMSG_FIRSTHDR(&sm);
+      cm->cmsg_level = SOL_SOCKET; cm->cmsg_type = SCM_RIGHTS;
+      cm->cmsg_len = CMSG_LEN(sizeof(int));
+      memcpy(CMSG_DATA(cm), &pfd2[0], sizeof(int));
+      if (sendmsg(sv25[0], &sm, 0) == 1) {
+        char rb = 0;
+        struct iovec ri = {&rb, 1};
+        /* Chrome Mojo passes CMSG_SPACE(128 * sizeof(int)) = 528+ bytes! */
+        char big_ctl[640];
+        memset(big_ctl, 0, sizeof big_ctl);
+        struct msghdr rm;
+        memset(&rm, 0, sizeof rm);
+        rm.msg_iov = &ri; rm.msg_iovlen = 1;
+        rm.msg_control = big_ctl; rm.msg_controllen = sizeof big_ctl;
+        ssize_t rn = recvmsg(sv25[1], &rm, 0);
+        struct cmsghdr *rcm = CMSG_FIRSTHDR(&rm);
+        if (rn == 1 && rb == 'M' && rcm && rcm->cmsg_level == SOL_SOCKET &&
+            rcm->cmsg_type == SCM_RIGHTS) {
+          int gotfd = -1;
+          memcpy(&gotfd, CMSG_DATA(rcm), sizeof(int));
+          if (gotfd >= 0) {
+            big_cmsg_ok = 1;
+            close(gotfd);
+          }
+        }
+      }
+      close(pfd2[0]); close(pfd2[1]);
+    }
+    close(sv25[0]); close(sv25[1]);
+  }
+  int inet_ok = 0;
+  int ls = socket(AF_INET, SOCK_STREAM, 0);
+  if (ls >= 0) {
+    int one = 1;
+    (void)setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof sin);
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = 0;
+    socklen_t slen = sizeof sin;
+    if (bind(ls, (struct sockaddr *)&sin, sizeof sin) == 0 &&
+        listen(ls, 4) == 0 &&
+        getsockname(ls, (struct sockaddr *)&sin, &slen) == 0) {
+      int cs = socket(AF_INET, SOCK_STREAM, 0);
+      if (cs >= 0 && connect(cs, (struct sockaddr *)&sin, sizeof sin) == 0) {
+        int as = accept(ls, NULL, NULL);
+        if (as >= 0) {
+          char pc = 0;
+          errno = 0;
+          ssize_t p0 = recv(cs, &pc, 1, MSG_PEEK | MSG_DONTWAIT);
+          int idle_ok = (p0 < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+          char sbuf[4] = {'T', 'C', 'P', '!'};
+          struct iovec si = {sbuf, 4};
+          struct msghdr sm;
+          memset(&sm, 0, sizeof sm);
+          sm.msg_iov = &si; sm.msg_iovlen = 1;
+          ssize_t sw = sendmsg(as, &sm, 0);
+          ssize_t p1 = recv(cs, &pc, 1, MSG_PEEK | MSG_DONTWAIT);
+          char rbuf[8] = {0};
+          struct iovec ri = {rbuf, 4};
+          struct msghdr rm;
+          memset(&rm, 0, sizeof rm);
+          rm.msg_iov = &ri; rm.msg_iovlen = 1;
+          ssize_t rr = recvmsg(cs, &rm, 0);
+          if (idle_ok && sw == 4 && p1 == 1 && pc == 'T' && rr == 4 &&
+              memcmp(rbuf, "TCP!", 4) == 0)
+            inet_ok = 1;
+          close(as);
+        }
+        close(cs);
+      } else if (cs >= 0) {
+        close(cs);
+      }
+    }
+    close(ls);
+  }
+  verdict("C25", "Chrome /proc/self/fd O_RDONLY reopen + DAC/RO + fd0 reuse + >512B cmsg + AF_INET MSG_PEEK/sendmsg/recvmsg",
+          reopen_ok && tshm_ok && dac_and_fd0_ok && big_cmsg_ok && inet_ok,
+          "mfd=%d tshm=%d dac_fd0=%d cmsg=%d inet=%d",
+          reopen_ok, tshm_ok, dac_and_fd0_ok, big_cmsg_ok, inet_ok);
 }
 
 int main(void) {

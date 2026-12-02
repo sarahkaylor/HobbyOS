@@ -287,6 +287,7 @@ static int l_misc_set_cwd(struct process *p, const char *abs) {
   while (abs[n]) n++;
   if (n >= (int)sizeof grp->cwd) return -ENAMETOOLONG;
   for (int i = 0; i <= n; i++) grp->cwd[i] = abs[i];
+  linux_ns_sync_fs_cwd(p, grp->cwd);
   return 0;
 }
 

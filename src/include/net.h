@@ -400,6 +400,7 @@ int net_socket_sendto(struct socket_pcb* pcb, const void* buf, uint32_t len,
 int net_socket_sendto6(struct socket_pcb* pcb, const void* buf, uint32_t len,
                        const uint8_t ip6[16], uint16_t port_host);
 int net_socket_recv(struct socket_pcb* pcb, void* buf, uint32_t len);
+int net_socket_recv_peek(struct socket_pcb* pcb, void* buf, uint32_t len, int nonblock);
 int net_socket_recv_timeout(struct socket_pcb* pcb, void* buf, uint32_t len, int timeout_ms);
 
 struct net_wait_st {

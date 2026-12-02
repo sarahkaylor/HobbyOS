@@ -2266,10 +2266,12 @@ static int l_thr_clone_common(struct process *p, struct trap_frame *tf,
     tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
     return 1;
   }
-  if (f & (CLONE_FS | CLONE_FILES | CLONE_SETTLS)) {
-    /* A separate process sharing cwd/fd table, or a new TLS for a process
-       copy: neither is something glibc/Wine asks for. */
-    l_clone_refuse_row(flags, "process clone with FS/FILES/SETTLS");
+  if (f & (CLONE_FILES | CLONE_SETTLS)) {
+    /* A separate process sharing fd table, or a new TLS for a process
+       copy: neither is something glibc/Chrome asks for.  CLONE_FS is
+       supported (Chrome Credentials::DropFileSystemAccess uses
+       CLONE_VM|CLONE_VFORK|CLONE_FS to chroot+chdir its parent). */
+    l_clone_refuse_row(flags, "process clone with FILES/SETTLS");
     tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
     return 1;
   }

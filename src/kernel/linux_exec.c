@@ -490,26 +490,50 @@ static int lx_resolve(struct process *p, int dirfd, const char *path,
   }
   if (linux_ns_has_chroot(p))
     return linux_ns_resolve_path(p, dirfd, path, abs, VFS_PATH_MAX);
-  if (path[0] == '/' || dirfd == L_AT_FDCWD)
-    return vfs_abs_path(path, abs, VFS_PATH_MAX) == 0 ? 0 : -ENAMETOOLONG;
-  char dir[VFS_PATH_MAX];
-  int r = file_path_of(process_group(p), dirfd, dir, (int)sizeof dir);
-  if (r == -EBADF) return -EBADF;
-  if (r != 0) return -ENOTDIR;
-  struct k_stat st;
-  int err = 0;
-  if (file_stat_fd(p, dirfd, &st, &err) == 0 &&
-      (st.st_mode & 0170000) != 0040000)
-    return -ENOTDIR;
-  uint64_t dl = lx_strlen(dir), pl = lx_strlen(path);
-  if (dl + 1 + pl + 1 > VFS_PATH_MAX) return -ENAMETOOLONG;
-  char joined[VFS_PATH_MAX];
-  uint64_t n = 0;
-  for (uint64_t i = 0; i < dl; i++) joined[n++] = dir[i];
-  if (n == 0 || joined[n - 1] != '/') joined[n++] = '/';
-  for (uint64_t i = 0; i < pl; i++) joined[n++] = path[i];
-  joined[n] = 0;
-  return vfs_abs_path(joined, abs, VFS_PATH_MAX) == 0 ? 0 : -ENAMETOOLONG;
+  int rc;
+  if (path[0] == '/' || dirfd == L_AT_FDCWD) {
+    rc = vfs_abs_path(path, abs, VFS_PATH_MAX) == 0 ? 0 : -ENAMETOOLONG;
+  } else {
+    char dir[VFS_PATH_MAX];
+    int r = file_path_of(process_group(p), dirfd, dir, (int)sizeof dir);
+    if (r == -EBADF) return -EBADF;
+    if (r != 0) return -ENOTDIR;
+    struct k_stat st;
+    int err = 0;
+    if (file_stat_fd(p, dirfd, &st, &err) == 0 &&
+        (st.st_mode & 0170000) != 0040000)
+      return -ENOTDIR;
+    uint64_t dl = lx_strlen(dir), pl = lx_strlen(path);
+    if (dl + 1 + pl + 1 > VFS_PATH_MAX) return -ENAMETOOLONG;
+    char joined[VFS_PATH_MAX];
+    uint64_t n = 0;
+    for (uint64_t i = 0; i < dl; i++) joined[n++] = dir[i];
+    if (n == 0 || joined[n - 1] != '/') joined[n++] = '/';
+    for (uint64_t i = 0; i < pl; i++) joined[n++] = path[i];
+    joined[n] = 0;
+    rc = vfs_abs_path(joined, abs, VFS_PATH_MAX) == 0 ? 0 : -ENAMETOOLONG;
+  }
+  if (rc != 0) return rc;
+  /* Follow /proc/self/exe (Chrome LaunchProcess execvp("/proc/self/exe", ...)
+     for the Network Service & GPU process!). */
+  if (abs[0] == '/' && abs[1] == 'p' && abs[2] == 'r' && abs[3] == 'o' &&
+      abs[4] == 'c' && abs[5] == '/') {
+    static const char self_exe[] = "/proc/self/exe";
+    int match = 1;
+    for (int i = 0; self_exe[i] || abs[i]; i++) {
+      if (abs[i] != self_exe[i]) { match = 0; break; }
+    }
+    if (match) {
+      struct process *grp = process_group(p);
+      const char *ep = (grp && grp->exe_path[0] == '/') ? grp->exe_path : 0;
+      if (ep) {
+        uint64_t el = lx_strlen(ep);
+        if (el >= VFS_PATH_MAX) return -ENAMETOOLONG;
+        for (uint64_t i = 0; i <= el; i++) abs[i] = ep[i];
+      }
+    }
+  }
+  return 0;
 }
 
 /* ---- the startup block --------------------------------------------------- *

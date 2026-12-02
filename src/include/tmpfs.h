@@ -66,6 +66,7 @@ int tmpfs_owns(const char *abs);
 
 /* ---- open files (struct file: FILE_TYPE_TMPFS / FILE_TYPE_TMPFSDIR) ---- */
 int tmpfs_open(char *abs, int flags, int mode, struct file *f);
+int tmpfs_reopen(struct file *orig, int flags, struct file *nf);
 void tmpfs_close(struct file *f); /* last close of the description */
 int tmpfs_read(struct file *f, void *ubuf, int size);
 int tmpfs_write(struct file *f, const void *ubuf, int size);

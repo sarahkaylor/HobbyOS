@@ -288,6 +288,7 @@ int fs_read_ext2_file(const char *path, uint8_t **buf_out, uint32_t *size_out,
                       uint32_t *pages_out, uint32_t max);
 int file_close(struct process *p, int fd);
 int file_dup(struct process *p, int fd);
+int file_reopen_fd(struct process *p, int fd, int kflags, int cloexec);
 int file_dup2(struct process *p, int oldfd, int newfd);
 /* C1-k5: F_DUPFD -- lowest free fd >= minfd below RLIMIT_NOFILE. */
 int file_dup_min(struct process *p, int fd, int minfd);
