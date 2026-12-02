@@ -482,15 +482,19 @@ static CARD32
 hbPresentVblankTimer(OsTimerPtr timer, CARD32 time, void *arg)
 {
     HbPresentVblankPtr vb = (HbPresentVblankPtr)arg;
+    uint64_t event_id = vb->event_id;
     CARD64 ust = 0, msc = 0;
 
     (void)timer;
     (void)time;
-    hbPresentGetUstMsc(NULL, &ust, &msc);
-    present_event_notify(vb->event_id, ust, msc);
+    /* Unlink and free before notifying so a re-entrant abort/CloseScreen
+     * inside present_event_notify() cannot double-free vb or vb->timer. */
     xorg_list_del(&vb->list);
     TimerFree(vb->timer);
     free(vb);
+
+    hbPresentGetUstMsc(NULL, &ust, &msc);
+    present_event_notify(event_id, ust, msc);
     return 0;
 }
 
@@ -499,8 +503,7 @@ hbPresentQueueVblank(RRCrtcPtr crtc, uint64_t event_id, uint64_t msc)
 {
     ScreenPtr pScreen;
     HbDri3ScreenPrivPtr sp;
-    uint64_t target_ust, now;
-    int64_t delay_ms;
+    uint64_t target_ust, now, delay_ms;
     HbPresentVblankPtr vb;
 
     if (!crtc || !crtc->pScreen)
@@ -510,15 +513,26 @@ hbPresentQueueVblank(RRCrtcPtr crtc, uint64_t event_id, uint64_t msc)
     if (!sp)
         return BadMatch;
 
-    target_ust = msc * HB_PRESENT_INTERVAL_US;
+    target_ust = (msc > UINT64_MAX / HB_PRESENT_INTERVAL_US)
+                     ? UINT64_MAX
+                     : msc * HB_PRESENT_INTERVAL_US;
     now = GetTimeInMicros();
-    delay_ms = (int64_t)(target_ust - now) / 1000;
-    if (delay_ms <= 0) {
+    if (target_ust <= now) {
         CARD64 cur_ust = 0, cur_msc = 0;
         hbPresentGetUstMsc(crtc, &cur_ust, &cur_msc);
         present_event_notify(event_id, cur_ust, cur_msc);
         return Success;
     }
+
+    delay_ms = (target_ust - now) / 1000ULL;
+    if (delay_ms == 0) {
+        CARD64 cur_ust = 0, cur_msc = 0;
+        hbPresentGetUstMsc(crtc, &cur_ust, &cur_msc);
+        present_event_notify(event_id, cur_ust, cur_msc);
+        return Success;
+    }
+    if (delay_ms > (uint64_t)UINT32_MAX)
+        delay_ms = (uint64_t)UINT32_MAX;
 
     vb = calloc(1, sizeof(*vb));
     if (!vb)
