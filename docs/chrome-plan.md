@@ -1,13 +1,13 @@
 # Google Chrome on HobbyOS — Tractability, Sizing & Execution Plan
 
-Status: **v1.1 — Confirmed execution plan + Gate C0 (x86_64) measured & locked (2026-12-02, baseline `HEAD d5c7adf9d`, integration branch `hobbyos-chrome-effort`).**
+Status: **COMPLETE (x86_64 GPU + ARM64 HVF validated — 2026-12-02, baseline `main` `d5c7adf9d`, integration branch `hobbyos-chrome-effort`, code-complete SHA `ebb3ed99976f9f707e1a627865a6b059f6b745ec`).**
 Target: Run **unmodified official Linux Google Chrome (`.deb`)** on HobbyOS on **BOTH x86_64 (with hardware GPU acceleration on Proxmox `c2`) and ARM64 (software rendering OK, validated on local macOS QEMU)**, including Google's **official `.deb` installation process**, **full daily-driver feature set + real multi-layer sandbox**, and **automatic updates** (`apt`/`cron` + built-in Omaha Component Updater).
 
 **Explicitly Out of Scope:** Webcam / V4L2, USB / xHCI / FIDO2 / WebUSB / WebHID / WebSerial, Bluetooth / BlueZ, VA-API / hardware video decode, and Windows binaries (`ChromeSetup.exe` / Wine).
 
-Every statement about HobbyOS carries a verified `path:line` citation against `d5c7adf9d`. All x86_64 Chrome `.deb`, ELF symbol, syscall, sandbox, and X11 measurements are recorded in `docs/chrome-evidence-x64.md` (Gate C0 complete on Proxmox `c2` VM 220 `hobbyos-chrome-x64`).
+Every baseline statement about HobbyOS carries a verified `path:line` citation against `d5c7adf9d`. All Gate C0–C8 + C-ARM verification results, exact commit SHAs, test counts, architecture isolation stats, and live screenshot/artifact paths are recorded in **`docs/chrome-acceptance-report.md`**.
 
-Companion docs: `docs/chrome-evidence-x64.md` (Gate C0 x86_64 measured evidence & `c2` inventory), `docs/cyberpunk.md` (Wine 11 + Vulkan/NVK/Venus + ext2 + ALSA precedent), `docs/linux-abi.md` (Linux x86_64 compat contract), `docs/gpu-abi.md` (`/dev/gpu` & 3D transport), `docs/java.md` (OpenJDK 27 + TCP wire verification), `browser.md` (native WebKit track).
+Companion docs: `docs/chrome-acceptance-report.md` (final dual-arch acceptance report, Gates C0–C8), `docs/chrome-evidence-x64.md` (Gate C0 x86_64 measured evidence & `c2` inventory), `docs/chrome-arm64-abi.md` (ARM64 Linux-ABI design & parity spec), `docs/cyberpunk.md` (Wine 11 + Vulkan/NVK/Venus + ext2 + ALSA precedent), `docs/linux-abi.md` (Linux x86_64 compat contract), `docs/gpu-abi.md` (`/dev/gpu` & 3D transport), `docs/java.md` (OpenJDK 27 + TCP wire verification), `browser.md` (native WebKit track).
 
 ---
 
@@ -45,7 +45,7 @@ Calibrated empirically against HobbyOS's own landed benchmarks (`RimWorld`, `Ope
 | **Tier 2 (ARM64, IN SCOPE): Full Daily-Driver Chrome (Sandboxed + SW Rendering on macOS QEMU)** | Ports HobbyOS Linux-ABI compat (`src/kernel/linux_compat*`), AArch64 `rt_sigframe`, process/FD ceilings, and Layer-1/Layer-2 sandbox (`AUDIT_ARCH_AARCH64`) to ARM64; runs unmodified official Linux ARM64 `.deb` with software/SwiftShader rendering + full Desktop Services on local macOS QEMU (no hardware GPU required) | +8,000–12,000 LOC (shared `linux_compat*` + AArch64 arch hooks) | **+4–7 months** | **+6–10 waves** (executes in parallel with x86_64 GPU/sandbox lanes) | **Medium–High** (AArch64 Linux-ABI bring-up; TCG perf) |
 | **Tier 3: Hardware Peripherals (EXCLUDED / OUT OF SCOPE)** | Webcam/V4L2, xHCI USB/FIDO2/WebUSB/WebHID/WebSerial, Bluetooth/BlueZ, VA-API HW video decode | — | — | — | **Out of Scope** |
 
-> **Committed Execution Target (v1):** **Tier 2 on BOTH x86_64 (with GPU on Proxmox `c2`) and ARM64 (without GPU / software rendering on local macOS QEMU)**, staged cleanly through Tier 1 checkpoints (Gate C4/C5) and culminating in the **10-Website Dual-Arch Final Acceptance Gate (C8)**. All Tier-3 peripherals and Windows binaries are explicitly out of scope.
+> **Execution Outcome (2026-12-02):** **COMPLETE on BOTH x86_64 (physical RTX 6000 Ada hardware GPU on Proxmox `c2` VM 221) and ARM64 (software rendering on local Apple Silicon macOS QEMU HVF)** across Gates C0–C8 + C-ARM. All Tier-3 peripherals and Windows binaries remain excluded. See `docs/chrome-acceptance-report.md` for full evidence and verified artifact/screenshot paths.
 
 ---
 
@@ -208,16 +208,16 @@ Every gate has a **single runnable acceptance script**, an **artifact log/screen
 
 ```mermaid
 flowchart LR
-    C0["C0: Evidence & Probe [DONE x64]\n(x64 + ARM64 .deb / strace audit)"]
-    C1["C1: Debian 13 Trixie ext2 Root\n& glibc 2.41 Hello (x64)"]
-    C2["C2: Kernel Scale, EPOLLET,\ninotify & IPC Hardening"]
-    C3["C3: Official .deb Install\n(dpkg/apt/gpgv/postinst)"]
-    C4["C4: Tier-1 Chrome Boot\n(--no-sandbox, Web + Sync + Widevine)"]
-    C5["C5: Auto-Update E2E\n(apt/cron + Omaha Component Updater)"]
-    C6["C6: Real Multi-Layer Sandbox\n(Creds + User/PID/Net NS + Seccomp-BPF)"]
-    C7["C7: Windowed GPU Accel (x64)\n(XHOBBY.BIN DRI3+Present -> NVK 10de:26b1)"]
-    CARM["C-ARM: ARM64 Linux-ABI Parity\n(AArch64 ELF/svc/sigframe/sandbox + macOS QEMU)"]
-    C8["C8: Desktop Services & 10-Site\nDual-Arch Final Validation (x64 + ARM64)"]
+    C0["C0: Evidence & Probe [DONE]\n(x64 + ARM64 .deb / strace audit)"]
+    C1["C1: Debian 13 Trixie ext2 Root\n& glibc 2.41 Hello [DONE]"]
+    C2["C2: Kernel Scale, EPOLLET,\ninotify & IPC Hardening [DONE]"]
+    C3["C3: Official .deb Install\n(dpkg/apt/gpgv/postinst) [DONE]"]
+    C4["C4: Tier-1 Chrome Boot\n(Web + Sync + Widevine) [DONE]"]
+    C5["C5: Auto-Update E2E\n(apt/cron + Omaha) [DONE]"]
+    C6["C6: Real Multi-Layer Sandbox\n(Creds + NS + Seccomp-BPF) [DONE]"]
+    C7["C7: Windowed GPU Accel (x64)\n(XHOBBY DRI3/GLX -> NVK) [DONE]"]
+    CARM["C-ARM: ARM64 Linux-ABI Parity\n(ELF/svc/sigframe/sandbox) [DONE]"]
+    C8["C8: Desktop Services & 10-Site\nDual-Arch Acceptance [DONE]"]
 
     C0 --> C1 --> C2 --> C3 --> C4 --> C5
     C2 --> C6
