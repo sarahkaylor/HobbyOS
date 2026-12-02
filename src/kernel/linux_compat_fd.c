@@ -1248,6 +1248,13 @@ static int l_fd_fcntl(struct process *p, struct trap_frame *tf) {
       (void)file_fcntl(p, r, K_F_SETFD, K_FD_CLOEXEC);
     return l_ret(tf, r);
   }
+  if (cmd == K_F_GETFL) {
+    int r = file_fcntl(p, fd, cmd, arg);
+    return l_ret(tf, r < 0 ? r : l_open_flags_from_kernel(r));
+  }
+  if (cmd == K_F_SETFL) {
+    arg = (uint64_t)(unsigned int)l_open_flags_to_kernel((int)arg);
+  }
   return l_ret(tf, file_fcntl(p, fd, cmd, arg));
 }
 
@@ -1314,14 +1321,25 @@ static int l_fd_openat(struct process *p, struct trap_frame *tf) {
   int dirfd = (int)l_argi(tf, 0);
   uint64_t upath = l_arg(tf, 1);
   int flags = (int)l_argi(tf, 2);
-  char path[256];
+  char path[VFS_PATH_MAX];
 
   int r = l_copy_cstr(p, path, upath, sizeof path);
   if (r != 0) return l_ret(tf, r);
   if (path[0] == '\0') return l_ret(tf, -ENOENT);
   int chrooted = linux_ns_has_chroot(p);
-  if (!chrooted && dirfd != L_AT_FDCWD && path[0] != '/')
-    return l_ret(tf, -ENOTSUP);
+  if (!chrooted && dirfd != L_AT_FDCWD && path[0] != '/') {
+    char resolved[VFS_PATH_MAX];
+    r = l_resolve_at_path(p, dirfd, upath, resolved, sizeof resolved);
+    if (r != 0) return l_ret(tf, r);
+    int ri = 0;
+    while (resolved[ri] && ri < (int)sizeof path - 1) {
+      path[ri] = resolved[ri];
+      ri++;
+    }
+    path[ri] = '\0';
+  }
+
+  int kflags = l_open_flags_to_kernel(flags) & ~L_O_CLOEXEC;
 
   /* /proc/self/fd/N: re-open the file the fd names.  Measured shape:
      openat(AT_FDCWD, "/proc/self/fd/13", O_RDONLY|O_NOCTTY|O_CLOEXEC) -> a
@@ -1333,7 +1351,7 @@ static int l_fd_openat(struct process *p, struct trap_frame *tf) {
     int rr = file_path_of(p, self_fd, target, sizeof target);
     if (rr == -EBADF) return l_ret(tf, -ENOENT); /* Linux: no such fd */
     if (rr != 0) return l_ret(tf, -ENXIO);       /* nameless fd: ENXIO */
-    int nfd = file_open(p, target, flags & ~L_O_CLOEXEC);
+    int nfd = file_open(p, target, kflags);
     if (nfd < 0) return l_ret(tf, nfd);
     if (flags & L_O_CLOEXEC)
       (void)file_fcntl(p, nfd, K_F_SETFD, K_FD_CLOEXEC);
@@ -1355,7 +1373,7 @@ static int l_fd_openat(struct process *p, struct trap_frame *tf) {
       return l_ret(tf, -ENAMETOOLONG);
   }
 
-  int fd = file_open(p, abs, flags & ~L_O_CLOEXEC);
+  int fd = file_open(p, abs, kflags);
   /* M6/L31: the engine's ScriptingAssemblies.json read is a NATIVE Unity
      path and its failure silently empties the assembly list.  One row here
      says whether the open happened and with which flags. */
@@ -1469,7 +1487,9 @@ static int l_fd_fchown(struct process *p, struct trap_frame *tf) {
  *               path (a single iovec, no msg_name: the resolver's shape).
  * Linux semantics: the count of messages sent; an error only when the FIRST
  * message fails; a would-block on the first parks the whole call. */
+#ifndef L_SYS_sendmmsg
 #define L_SYS_sendmmsg 307
+#endif
 #define L_MMSG_SIZE 64
 
 static int l_fd_sendmmsg(struct process *p, struct trap_frame *tf) {
@@ -1544,6 +1564,20 @@ static int l_fd_sendmmsg(struct process *p, struct trap_frame *tf) {
  * The arguments are still validated the way Linux validates them before it
  * reaches the filesystem: a path that does not exist is -ENOENT, a closed fd
  * is -EBADF, a NULL name is -EFAULT. */
+#ifdef LINUX_ABI_ARM64
+#define L_SYS_setxattr 5
+#define L_SYS_lsetxattr 6
+#define L_SYS_fsetxattr 7
+#define L_SYS_getxattr 8
+#define L_SYS_lgetxattr 9
+#define L_SYS_fgetxattr 10
+#define L_SYS_listxattr 11
+#define L_SYS_llistxattr 12
+#define L_SYS_flistxattr 13
+#define L_SYS_removexattr 14
+#define L_SYS_lremovexattr 15
+#define L_SYS_fremovexattr 16
+#else
 #define L_SYS_setxattr 188
 #define L_SYS_lsetxattr 189
 #define L_SYS_fsetxattr 190
@@ -1556,6 +1590,7 @@ static int l_fd_sendmmsg(struct process *p, struct trap_frame *tf) {
 #define L_SYS_removexattr 197
 #define L_SYS_lremovexattr 198
 #define L_SYS_fremovexattr 199
+#endif
 
 /* 0 when the target exists, -errno otherwise.  by_fd: arg0 is an fd. */
 static int l_xattr_target(struct process *p, struct trap_frame *tf, int by_fd,
@@ -1824,7 +1859,9 @@ static int l_fd_eventfd2(struct process *p, struct trap_frame *tf) {
  * this way; a blocked SIG_DFL signal stays pending for it (process.c). */
 #define L_SFD_CLOEXEC 0x80000
 #define L_SFD_NONBLOCK 0x800
+#ifndef L_SYS_signalfd4
 #define L_SYS_signalfd4 289
+#endif
 #define L_SSI_SIZE 128
 static int l_sfd_live; /* open signalfds; 0 = signal sends skip the notify */
 
@@ -1995,9 +2032,13 @@ static int l_fd_signalfd4(struct process *p, struct trap_frame *tf) {
  *                             (and our build has no HAVE_SYS_INOTIFY_H at all);
  *   dlls/winebus.sys/bus_udev.c:1492-1496  WARN and return the error, the
  *                             udev bus then runs without hot-plug watches. */
+#ifdef LINUX_ABI_ARM64
+#define L_SYS_inotify_init (-1)
+#else
 #define L_SYS_inotify_init 253
 #define L_SYS_inotify_add_watch 254
 #define L_SYS_inotify_rm_watch 255
+#endif
 
 static int l_fd_inotify_init(struct process *p, struct trap_frame *tf) {
   (void)p;

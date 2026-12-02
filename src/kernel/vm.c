@@ -568,7 +568,6 @@ int vm_as_set_layout(struct addr_space *as, int layout) {
     return 0;
   if (layout != VM_LAYOUT_COMPAT)
     return -1;
-#ifdef __x86_64__
   uint64_t fl = vm_lock_acq(__LINE__);
   int rc = vm_arch_set_compat(as);
   if (rc == 0) {
@@ -578,9 +577,6 @@ int vm_as_set_layout(struct addr_space *as, int layout) {
   }
   vm_lock_rel(fl);
   return rc;
-#else
-  return -1;
-#endif
 }
 
 void vm_as_teardown(struct addr_space *as) {
@@ -5567,7 +5563,6 @@ static void mr_fail(struct addr_space *as, uint64_t base, uint64_t len) {
   }
 }
 
-#ifdef __x86_64__
 /* P1 (F1): top-down hole search in [lo, hi) -- the compat no-hint policy for
  * what the native MMAP window cannot hold (Linux's mmap_base shape).  Same
  * VM_HOLE_GAP rule between distinct regions as vm_hole_find.  0 = none. */
@@ -5599,7 +5594,6 @@ static uint64_t vm_hole_find_topdown(struct addr_space *as, uint64_t lo,
   }
   return 0;
 }
-#endif
 
 int64_t vm_mmap(struct process *grp, uint64_t addr, uint64_t len, uint16_t prot,
                 uint32_t flags, int fd, uint64_t offset) {
@@ -6023,14 +6017,18 @@ int64_t vm_mmap(struct process *grp, uint64_t addr, uint64_t len, uint16_t prot,
     }
     /* P1 (F1): what the native window cannot hold (a 64 GiB reservation) goes
        top-down from CP_MMAP_TOP, above the kernel hole first, then below. */
-#ifdef __x86_64__
     if (!base && compat) {
+#ifdef __x86_64__
       base = vm_hole_find_topdown(as, CP_KHOLE_HI, CP_MMAP_TOP, len);
       if (!base && as->va_lo < KIMG_BASE)
         base = vm_hole_find_topdown(as, as->va_lo, KIMG_BASE, len);
+#else
+      base = vm_hole_find_topdown(as, ARM_COMPAT_KHOLE_HI, CP_MMAP_TOP, len);
+      if (!base && as->va_lo < ARM_COMPAT_KHOLE_LO)
+        base = vm_hole_find_topdown(as, as->va_lo, ARM_COMPAT_KHOLE_LO, len);
+#endif
       mr_w = 'T';
     }
-#endif
     if (!base)
       rc = -ENOMEM;
     else if (vm_region_insert_locked(as, base, len, p, kind, fl2, obj,
@@ -7001,7 +6999,22 @@ uint64_t vm_map_vdso(struct addr_space *as) {
   (void)hb_clock_realtime_ms();
   return CP_VDSO_VA;
 #else
-  (void)as;
-  return 0;
+  if (!as || as->layout != VM_LAYOUT_COMPAT)
+    return 0;
+  extern int arm64_vdso_get_page(uint64_t *vdso_pa) __attribute__((weak));
+  if (!arm64_vdso_get_page)
+    return 0;
+  uint64_t vdso_pa = 0;
+  if (!arm64_vdso_get_page(&vdso_pa))
+    return 0;
+  if (vm_region_find(as, CP_VDSO_VA))
+    return CP_VDSO_VA; /* idempotent */
+  if (vm_region_insert(as, CP_VDSO_VA, FRAME_SIZE, VM_PROT_READ | VM_PROT_EXEC,
+                       VMK_FB, VM_MAP_SHARED, 0, 0) != 0)
+    return 0;
+  if (vm_map_page(as, CP_VDSO_VA, vdso_pa, VM_PROT_READ | VM_PROT_EXEC,
+                  VMK_FB) != 0)
+    return 0;
+  return CP_VDSO_VA;
 #endif
 }

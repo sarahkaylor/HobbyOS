@@ -11,13 +11,8 @@
  * plus up to several KiB of data with one writev() and treats a short count
  * as a protocol error; 512 bytes split every reply above 448 bytes of data. */
 #define PIPE_BUF_ATOMIC 4096
-#ifdef __x86_64__
+/* Both x86_64 and ARM64 use 64 KiB frame-backed Linux pipe rings. */
 #define PIPE_SIZE_LINUX 65536
-#else
-/* The Linux-ABI class is x86_64-only; the ARM kernel keeps its .bss inside
- * the limine placement window (linker.ld) and never builds a Linux ring. */
-#define PIPE_SIZE_LINUX 4096
-#endif
 #define PIPE_PAGES (PIPE_SIZE_LINUX / 4096)
 
 /**

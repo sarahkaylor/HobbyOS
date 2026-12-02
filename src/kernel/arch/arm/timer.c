@@ -6,32 +6,34 @@
 static uint64_t timer_tick_value;
 
 /**
- * Initializes the ARM Generic Physical Timer.
+ * Initializes the ARM Generic Virtual Timer (CNTV_*, PPI 27).
+ * Uses the virtual timer/counter rather than CNTP_* (PPI 30) because Apple
+ * Silicon Hypervisor.framework (-accel hvf) only exposes the EL1 virtual timer
+ * (CNTP_TVAL_EL0 traps with EC=0), while QEMU TCG, KVM, and real hardware all
+ * support the virtual timer natively with zero VM-exit overhead on CNTVCT_EL0.
  * Configures the timer for a 10ms periodic interrupt based on CNTFRQ_EL0.
  */
 void timer_init(void) {
-  // Read the timer frequency (typically 62.5 MHz on QEMU virt = 62500000)
+  // Read the timer frequency (62.5 MHz on TCG, 24 MHz on Apple Silicon HVF)
   uint64_t freq;
   __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
 
   // Set ~10ms quantum: freq / 100
   timer_tick_value = freq / 100;
 
-  // Load the countdown value
-  // Note: The physical timer registers are architecturally named _EL0
-  // even when accessed from EL1.
-  __asm__ volatile("msr cntp_tval_el0, %0" : : "r"(timer_tick_value));
+  // Load the virtual timer countdown value
+  __asm__ volatile("msr cntv_tval_el0, %0" : : "r"(timer_tick_value));
 
-  // Enable the physical timer (CNTP_CTL_EL0):
+  // Enable the virtual timer (CNTV_CTL_EL0):
   //   bit 0 (ENABLE) = 1
   //   bit 1 (IMASK)  = 0 (don't mask the interrupt)
   uint64_t ctl = 1;
-  __asm__ volatile("msr cntp_ctl_el0, %0" : : "r"(ctl));
+  __asm__ volatile("msr cntv_ctl_el0, %0" : : "r"(ctl));
 
 #ifndef KERNEL_MODE_UNIT_TEST
-  // Unmask GIC timer interrupt PPI (INTID 30) locally
+  // Unmask GIC virtual timer interrupt PPI (INTID 27) locally
   extern void gic_enable_interrupt(uint32_t intid);
-  gic_enable_interrupt(30);
+  gic_enable_interrupt(27);
 #endif
 }
 
@@ -40,7 +42,7 @@ void timer_init(void) {
  */
 void timer_reload(void) {
   // Reset the countdown for the next tick
-  __asm__ volatile("msr cntp_tval_el0, %0" : : "r"(timer_tick_value));
+  __asm__ volatile("msr cntv_tval_el0, %0" : : "r"(timer_tick_value));
   {
     extern void net_timer_tick(void);
     extern uint32_t get_cpuid(void);
@@ -54,8 +56,8 @@ void timer_reload(void) {
  */
 uint64_t timer_get_ms(void) {
   uint64_t count, freq;
-  // Read the physical count (cntpct_el0) and frequency (cntfrq_el0)
-  __asm__ volatile("mrs %0, cntpct_el0" : "=r"(count));
+  // Read the virtual count (cntvct_el0) and frequency (cntfrq_el0)
+  __asm__ volatile("mrs %0, cntvct_el0" : "=r"(count));
   __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
 
   // Prevent division by zero just in case
@@ -73,7 +75,7 @@ uint64_t timer_get_ms(void) {
  */
 uint64_t timer_get_us(void) {
   uint64_t count, freq;
-  __asm__ volatile("mrs %0, cntpct_el0" : "=r"(count));
+  __asm__ volatile("mrs %0, cntvct_el0" : "=r"(count));
   __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
   if (freq == 0) return 0;
   uint64_t sec = count / freq;

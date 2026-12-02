@@ -19,6 +19,246 @@
  *    confused with the native SYS_* set in the same translation unit.
  */
 
+/* Target selector:
+ *  - ARCH=arm kernel (__aarch64__, not HOST_TEST) -> LINUX_ABI_ARM64
+ *  - Host tests compiled with -DLINUX_ABI_TARGET_ARM64 -> LINUX_ABI_ARM64
+ *  - ARCH=intel kernel and existing x86_64 HOST_TESTs (even on Apple Silicon
+ *    macOS!) -> x86_64 ABI tables (zero drift on existing golden tests). */
+#if defined(LINUX_ABI_TARGET_ARM64) || \
+    (defined(__aarch64__) && !defined(HOST_TEST) && !defined(LINUX_ABI_TARGET_X86_64))
+#define LINUX_ABI_ARM64 1
+#endif
+
+#ifdef LINUX_ABI_ARM64
+
+/* --- Linux AArch64 (asm-generic) syscall numbers --------------------------
+ * Every value measured from Debian 13 Trixie arm64 (linux-libc-dev 6.12.107-1)
+ * via tools/linux-abi/gen_arm64_goldens.py and locked by
+ * src/host/linux_arm64_abi_test.c against tests/fixtures/abi/linux_arm64_*.golden.
+ * Legacy x86-only syscalls absent on AArch64 are -1 (skipped by dispatcher). */
+#define L_SYS_getcwd 17
+#define L_SYS_eventfd2 19
+#define L_SYS_epoll_create1 20
+#define L_SYS_epoll_ctl 21
+#define L_SYS_epoll_pwait 22
+#define L_SYS_dup 23
+#define L_SYS_dup3 24
+#define L_SYS_fcntl 25
+#define L_SYS_inotify_init1 26
+#define L_SYS_inotify_add_watch 27
+#define L_SYS_inotify_rm_watch 28
+#define L_SYS_ioctl 29
+#define L_SYS_flock 32
+#define L_SYS_mkdirat 34
+#define L_SYS_unlinkat 35
+#define L_SYS_symlinkat 36
+#define L_SYS_linkat 37
+#define L_SYS_renameat 38
+#define L_SYS_statfs 43
+#define L_SYS_fstatfs 44
+#define L_SYS_truncate 45
+#define L_SYS_ftruncate 46
+#define L_SYS_fallocate 47
+#define L_SYS_faccessat 48
+#define L_SYS_chdir 49
+#define L_SYS_fchdir 50
+#define L_SYS_chroot 51
+#define L_SYS_fchmod 52
+#define L_SYS_fchmodat 53
+#define L_SYS_fchownat 54
+#define L_SYS_fchown 55
+#define L_SYS_openat 56
+#define L_SYS_close 57
+#define L_SYS_pipe2 59
+#define L_SYS_getdents64 61
+#define L_SYS_lseek 62
+#define L_SYS_read 63
+#define L_SYS_write 64
+#define L_SYS_readv 65
+#define L_SYS_writev 66
+#define L_SYS_pread64 67
+#define L_SYS_pwrite64 68
+#define L_SYS_preadv 69
+#define L_SYS_pwritev 70
+#define L_SYS_sendfile 71
+#define L_SYS_pselect6 72
+#define L_SYS_ppoll 73
+#define L_SYS_signalfd4 74
+#define L_SYS_splice 76
+#define L_SYS_tee 77
+#define L_SYS_readlinkat 78
+#define L_SYS_newfstatat 79
+#define L_SYS_fstat 80
+#define L_SYS_fsync 82
+#define L_SYS_fdatasync 83
+#define L_SYS_sync_file_range 84
+#define L_SYS_timerfd_create 85
+#define L_SYS_timerfd_settime 86
+#define L_SYS_timerfd_gettime 87
+#define L_SYS_utimensat 88
+#define L_SYS_capget 90
+#define L_SYS_capset 91
+#define L_SYS_exit 93
+#define L_SYS_exit_group 94
+#define L_SYS_waitid 95
+#define L_SYS_set_tid_address 96
+#define L_SYS_unshare 97
+#define L_SYS_futex 98
+#define L_SYS_set_robust_list 99
+#define L_SYS_get_robust_list 100
+#define L_SYS_nanosleep 101
+#define L_SYS_getitimer 102
+#define L_SYS_setitimer 103
+#define L_SYS_timer_create 107
+#define L_SYS_timer_gettime 108
+#define L_SYS_timer_getoverrun 109
+#define L_SYS_timer_settime 110
+#define L_SYS_timer_delete 111
+#define L_SYS_clock_gettime 113
+#define L_SYS_clock_getres 114
+#define L_SYS_clock_nanosleep 115
+#define L_SYS_sched_setscheduler 119
+#define L_SYS_sched_getscheduler 120
+#define L_SYS_sched_getparam 121
+#define L_SYS_sched_setaffinity 122
+#define L_SYS_sched_getaffinity 123
+#define L_SYS_sched_yield 124
+#define L_SYS_sched_get_priority_max 125
+#define L_SYS_sched_get_priority_min 126
+#define L_SYS_sched_rr_get_interval 127
+#define L_SYS_kill 129
+#define L_SYS_tkill 130
+#define L_SYS_tgkill 131
+#define L_SYS_sigaltstack 132
+#define L_SYS_rt_sigsuspend 133
+#define L_SYS_rt_sigaction 134
+#define L_SYS_rt_sigprocmask 135
+#define L_SYS_rt_sigpending 136
+#define L_SYS_rt_sigtimedwait 137
+#define L_SYS_rt_sigreturn 139
+#define L_SYS_setpriority 140
+#define L_SYS_getpriority 141
+#define L_SYS_setregid 143
+#define L_SYS_setgid 144
+#define L_SYS_setreuid 145
+#define L_SYS_setuid 146
+#define L_SYS_setresuid 147
+#define L_SYS_getresuid 148
+#define L_SYS_setresgid 149
+#define L_SYS_getresgid 150
+#define L_SYS_setfsuid 151
+#define L_SYS_setfsgid 152
+#define L_SYS_times 153
+#define L_SYS_setpgid 154
+#define L_SYS_getpgid 155
+#define L_SYS_getsid 156
+#define L_SYS_setsid 157
+#define L_SYS_getgroups 158
+#define L_SYS_setgroups 159
+#define L_SYS_uname 160
+#define L_SYS_getrlimit 163
+#define L_SYS_setrlimit 164
+#define L_SYS_getrusage 165
+#define L_SYS_umask 166
+#define L_SYS_prctl 167
+#define L_SYS_getcpu 168
+#define L_SYS_gettimeofday 169
+#define L_SYS_getpid 172
+#define L_SYS_getppid 173
+#define L_SYS_getuid 174
+#define L_SYS_geteuid 175
+#define L_SYS_getgid 176
+#define L_SYS_getegid 177
+#define L_SYS_gettid 178
+#define L_SYS_sysinfo 179
+#define L_SYS_shmget 194
+#define L_SYS_shmctl 195
+#define L_SYS_shmat 196
+#define L_SYS_shmdt 197
+#define L_SYS_socket 198
+#define L_SYS_socketpair 199
+#define L_SYS_bind 200
+#define L_SYS_listen 201
+#define L_SYS_accept 202
+#define L_SYS_connect 203
+#define L_SYS_getsockname 204
+#define L_SYS_getpeername 205
+#define L_SYS_sendto 206
+#define L_SYS_recvfrom 207
+#define L_SYS_setsockopt 208
+#define L_SYS_getsockopt 209
+#define L_SYS_shutdown 210
+#define L_SYS_sendmsg 211
+#define L_SYS_recvmsg 212
+#define L_SYS_brk 214
+#define L_SYS_munmap 215
+#define L_SYS_mremap 216
+#define L_SYS_clone 220
+#define L_SYS_execve 221
+#define L_SYS_mmap 222
+#define L_SYS_fadvise64 223
+#define L_SYS_mprotect 226
+#define L_SYS_msync 227
+#define L_SYS_mlock 228
+#define L_SYS_munlock 229
+#define L_SYS_mincore 232
+#define L_SYS_madvise 233
+#define L_SYS_accept4 242
+#define L_SYS_recvmmsg 243
+#define L_SYS_wait4 260
+#define L_SYS_prlimit64 261
+#define L_SYS_setns 268
+#define L_SYS_sendmmsg 269
+#define L_SYS_renameat2 276
+#define L_SYS_seccomp 277
+#define L_SYS_getrandom 278
+#define L_SYS_memfd_create 279
+#define L_SYS_execveat 281
+#define L_SYS_membarrier 283
+#define L_SYS_copy_file_range 285
+#define L_SYS_statx 291
+#define L_SYS_rseq 293
+#define L_SYS_pidfd_open 434
+#define L_SYS_clone3 435
+#define L_SYS_close_range 436
+#define L_SYS_faccessat2 439
+#define L_SYS_process_madvise 440
+#define L_SYS_epoll_pwait2 441
+#define L_SYS_fchmodat2 452
+
+/* Legacy x86-only syscalls absent from AArch64 asm-generic (<asm/unistd.h>). */
+#define L_SYS_open (-1)
+#define L_SYS_stat (-1)
+#define L_SYS_lstat (-1)
+#define L_SYS_poll (-1)
+#define L_SYS_access (-1)
+#define L_SYS_pipe (-1)
+#define L_SYS_select (-1)
+#define L_SYS_dup2 (-1)
+#define L_SYS_pause (-1)
+#define L_SYS_alarm (-1)
+#define L_SYS_fork (-1)
+#define L_SYS_vfork (-1)
+#define L_SYS_rename (-1)
+#define L_SYS_mkdir (-1)
+#define L_SYS_rmdir (-1)
+#define L_SYS_creat (-1)
+#define L_SYS_link (-1)
+#define L_SYS_unlink (-1)
+#define L_SYS_readlink (-1)
+#define L_SYS_chmod (-1)
+#define L_SYS_arch_prctl (-1)
+#define L_SYS_time (-1)
+#define L_SYS_epoll_create (-1)
+#define L_SYS_epoll_wait (-1)
+#define L_SYS_signalfd (-1)
+#define L_SYS_eventfd (-1)
+#define L_SYS_getpgrp (-1)
+
+#define L_SYS_MAX_KNOWN 452
+
+#else /* x86_64 */
+
 /* --- files & descriptors -------------------------------------------------- */
 #define L_SYS_read 0
 #define L_SYS_write 1
@@ -270,6 +510,8 @@
  * this layer and must be refused with -ENOSYS (never "assumed".) */
 #define L_SYS_MAX_KNOWN 440
 
+#endif /* LINUX_ABI_ARM64 */
+
 /* --- arch_prctl op codes (probe-measured: ARCH_SET_FS = 0x1002) ----------- */
 #define L_ARCH_SET_GS 0x1001
 #define L_ARCH_SET_FS 0x1002
@@ -287,8 +529,25 @@
 #define L_O_TRUNC 01000
 #define L_O_APPEND 02000
 #define L_O_NONBLOCK 04000
+#ifdef LINUX_ABI_ARM64
+/* AArch64 fcntl.h diverges from x86_64 on O_DIRECTORY/O_NOFOLLOW/O_DIRECT! */
+#define L_O_DIRECTORY 040000
+#define L_O_NOFOLLOW  0100000
+#define L_O_DIRECT    0200000
+#else
 #define L_O_DIRECTORY 0200000
+#define L_O_NOFOLLOW  0400000
+#define L_O_DIRECT    040000
+#endif
 #define L_O_CLOEXEC 02000000
+
+/* AArch64 seccomp/signal magic constants (measured from linux/audit.h & asm/sigcontext.h) */
+#ifndef L_AUDIT_ARCH_AARCH64
+#define L_AUDIT_ARCH_AARCH64 0xc00000b7U
+#endif
+#define L_FPSIMD_MAGIC       0x46508001U
+#define L_ESR_MAGIC          0x45535201U
+#define L_EXTRA_MAGIC        0x45585401U
 
 #define L_PROT_READ 0x1
 #define L_PROT_WRITE 0x2
@@ -360,7 +619,11 @@
 #define L_SIGSYS  31
 #define L_SYS_SECCOMP 1
 #define L_SA_SIGINFO 0x4
+#define L_SA_RESTORER 0x04000000
+#define L_SA_ONSTACK 0x08000000
 #define L_SA_RESTART 0x10000000
+#define L_SA_NODEFER 0x40000000
+#define L_SA_RESETHAND 0x80000000U
 
 /* --- epoll (docs §3) --------------------------------------------------- */
 #define L_EPOLLIN  0x1

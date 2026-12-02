@@ -43,8 +43,12 @@
 #define L_SECCOMP_RET_ACTION       0x7fff0000u
 #define L_SECCOMP_RET_DATA         0x0000ffffu
 
+#ifndef L_AUDIT_ARCH_X86_64
 #define L_AUDIT_ARCH_X86_64  0xC000003Eu
+#endif
+#ifndef L_AUDIT_ARCH_AARCH64
 #define L_AUDIT_ARCH_AARCH64 0xC00000B7u
+#endif
 
 /* ---- Classic BPF (cBPF) opcodes (Linux <linux/bpf_common.h> & filter.h) ---- */
 

@@ -28,7 +28,7 @@
 
 #include <stdint.h>
 
-#ifdef __x86_64__
+#if defined(__x86_64__) || defined(__aarch64__)
 
 #include "arch/trap.h"
 #include "errno.h"
@@ -41,7 +41,16 @@
 
 extern uint64_t timer_get_ms(void);
 
-/* Numbers linux_syscall.h does not name yet (Linux x86_64 values). */
+/* Numbers linux_syscall.h does not name on x86_64 (measured ARM64 values on AArch64). */
+#ifdef LINUX_ABI_ARM64
+#define VX_SYS_chown (-1)
+#define VX_SYS_lchown (-1)
+#define VX_SYS_utime (-1)
+#define VX_SYS_utimes (-1)
+#define VX_SYS_fchownat L_SYS_fchownat
+#define VX_SYS_futimesat (-1)
+#define VX_SYS_flock L_SYS_flock
+#else
 #define VX_SYS_chown 92
 #define VX_SYS_lchown 94
 #define VX_SYS_utime 132
@@ -49,6 +58,7 @@ extern uint64_t timer_get_ms(void);
 #define VX_SYS_fchownat 260
 #define VX_SYS_futimesat 261
 #define VX_SYS_flock 73
+#endif
 
 #define VX_F_GETLK 5
 #define VX_F_SETLK 6
@@ -303,7 +313,11 @@ static int vx_park(struct process *p, struct trap_frame *tf) {
     }
     spinlock_release_irqrestore(&proc_lock, fl);
   }
+#ifdef __x86_64__
   if ((tf->cs & 3) == 3) tf->elr -= 2; /* rewind over the 2-byte `syscall` */
+#else
+  tf->elr -= 4; /* rewind over the 4-byte `svc #0` */
+#endif
   p->sig_park_kind = 2;
   p->sig_park_nr = 0;
   save_context(p, tf);

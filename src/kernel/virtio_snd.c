@@ -22,9 +22,6 @@
  * level mode in the ELCR (a PCI INTx is level; q35 shares lines). */
 #include "virtio_snd.h"
 #include "errno.h"
-
-#ifdef __x86_64__
-
 #include "lock.h"
 #include "arch/cpu.h"
 #include "kmem.h"
@@ -33,6 +30,8 @@ extern void uart_puts(const char *s);
 extern void print_int(int val);
 extern void uart_print_hex(uint64_t val);
 extern void gic_enable_interrupt(uint32_t intid);
+
+#ifdef __x86_64__
 
 static inline void vs_outl(uint16_t port, uint32_t val) {
   __asm__ volatile("outl %0, %1" : : "a"(val), "Nd"(port));
@@ -82,6 +81,52 @@ static void vs_pci_w(uint8_t bus, uint8_t slot, uint8_t off, uint32_t v) {
 #define CC_Q_DRIVER     0x28u
 #define CC_Q_DEVICE     0x30u
 
+#else /* AArch64: VirtIO-MMIO v2 (modern, VirtIO 1.2 §4.2.2) */
+
+#define VSND_MMIO_BASE(slot) (0x0A000000ULL + (uint64_t)(slot) * 0x200ULL)
+#define VSND_MMIO_MAGIC      0x74726976u /* "virt" */
+#define VSND_MMIO_DEV_SOUND  25u         /* VIRTIO_ID_SOUND */
+
+#define MMIO_MAGIC           0x000u
+#define MMIO_VERSION         0x004u
+#define MMIO_DEVICE_ID       0x008u
+#define MMIO_DEV_FEAT        0x010u
+#define MMIO_DEV_FEAT_SEL    0x014u
+#define MMIO_DRV_FEAT        0x020u
+#define MMIO_DRV_FEAT_SEL    0x024u
+#define MMIO_GUEST_PAGE_SIZE 0x028u
+#define MMIO_Q_SEL           0x030u
+#define MMIO_Q_NUM_MAX       0x034u
+#define MMIO_Q_NUM           0x038u
+#define MMIO_Q_ALIGN         0x03Cu
+#define MMIO_Q_PFN           0x040u
+#define MMIO_Q_READY         0x044u
+#define MMIO_Q_NOTIFY        0x050u
+#define MMIO_INT_STATUS      0x060u
+#define MMIO_INT_ACK         0x064u
+#define MMIO_STATUS          0x070u
+#define MMIO_Q_DESC_LO       0x080u
+#define MMIO_Q_DESC_HI       0x084u
+#define MMIO_Q_DRV_LO        0x090u
+#define MMIO_Q_DRV_HI        0x094u
+#define MMIO_Q_DEV_LO        0x0A0u
+#define MMIO_Q_DEV_HI        0x0A4u
+#define MMIO_CONFIG          0x100u
+
+/* Non-writeback MMIO helpers: avoid Clang post-indexed LDR/STR under HVF. */
+static inline uint32_t vs_mmio_r32(uint64_t base, uint32_t off) {
+  uint32_t v;
+  uint64_t a = base + off;
+  __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(a) : "memory");
+  return v;
+}
+static inline void vs_mmio_w32(uint64_t base, uint32_t off, uint32_t v) {
+  uint64_t a = base + off;
+  __asm__ volatile("str %w0, [%1]" : : "r"(v), "r"(a) : "memory");
+}
+
+#endif
+
 #define ST_ACK 1
 #define ST_DRIVER 2
 #define ST_DRIVER_OK 4
@@ -90,7 +135,11 @@ static void vs_pci_w(uint8_t bus, uint8_t slot, uint8_t off, uint32_t v) {
 #define D_NEXT 1
 #define D_WRITE 2
 
+#ifdef __x86_64__
 #define QMAX 192         /* descriptors per queue we use at most */
+#else
+#define QMAX 128         /* power-of-two cap fitting VirtIO-MMIO v1 + v2 */
+#endif
 #define TX_SLOTS_MAX 64  /* 3 descriptors each */
 #define CTL_SPIN_LIMIT 200000000ull
 
@@ -118,11 +167,31 @@ struct vs_used {
 } __attribute__((packed));
 
 struct vs_queue {
+#ifdef __x86_64__
   struct vs_desc desc[QMAX] __attribute__((aligned(16)));
   struct vs_avail avail __attribute__((aligned(16)));
   struct vs_used used __attribute__((aligned(16)));
+#else
+  /* 8 KiB contiguous ring backing: desc @ 0, avail @ sz*16, used @ 4096
+     (exact VirtIO-MMIO v1 legacy layout for any power-of-two sz <= 128,
+     and valid split addresses for MMIO v2 modern!). */
+  uint8_t raw[8192] __attribute__((aligned(4096)));
+  struct vs_desc *desc;
+  struct vs_avail *avail;
+  struct vs_used *used;
+#endif
   uint16_t size, notify_off, avail_next, used_ack;
 };
+
+#ifdef __x86_64__
+#define VS_DESC(q)  ((q)->desc)
+#define VS_AVAIL(q) (&(q)->avail)
+#define VS_USED(q)  (&(q)->used)
+#else
+#define VS_DESC(q)  ((q)->desc)
+#define VS_AVAIL(q) ((q)->avail)
+#define VS_USED(q)  ((q)->used)
+#endif
 
 static struct vs_queue vs_ctlq __attribute__((aligned(4096)));
 static struct vs_queue vs_txq __attribute__((aligned(4096)));
@@ -142,15 +211,21 @@ static struct {
 static uint8_t vs_tx_busy[TX_SLOTS_MAX];
 static int vs_tx_nslots, vs_tx_inflight_n;
 
+#ifdef __x86_64__
 static volatile uint8_t *vs_cc, *vs_notify, *vs_isr, *vs_devcfg;
 static uint32_t vs_notify_mult = 4;
+static uint8_t vs_bus, vs_slot;
+#else
+static uint64_t vs_mmio_base;
+static uint32_t vs_mmio_ver;
+#endif
 static int vs_ready;
 static spinlock_t vs_ctl_lock;
 static struct vsnd_stream_caps vs_caps;
 static struct vsnd_stats vs_st;
-static uint8_t vs_bus, vs_slot;
 int virtio_snd_irq_vector = -1;
 
+#ifdef __x86_64__
 static inline uint32_t cc_r32(uint32_t o) { return *(volatile uint32_t *)(vs_cc + o); }
 static inline void cc_w32(uint32_t o, uint32_t v) { *(volatile uint32_t *)(vs_cc + o) = v; }
 static inline uint16_t cc_r16(uint32_t o) { return *(volatile uint16_t *)(vs_cc + o); }
@@ -196,29 +271,83 @@ static int vs_queue_setup(struct vs_queue *q, uint16_t qid, int no_irq) {
   q->notify_off = cc_r16(CC_Q_NOFF);
   return 0;
 }
+#else
+static void vs_kick(struct vs_queue *q, uint16_t qid) {
+  (void)q;
+  arch_memory_barrier();
+  vs_mmio_w32(vs_mmio_base, MMIO_Q_NOTIFY, qid);
+}
+
+static int vs_queue_setup(struct vs_queue *q, uint16_t qid, int no_irq) {
+  vs_mmio_w32(vs_mmio_base, MMIO_Q_SEL, qid);
+  uint32_t max = vs_mmio_r32(vs_mmio_base, MMIO_Q_NUM_MAX);
+  if (max == 0) return -1;
+  uint16_t sz = (max < QMAX) ? (uint16_t)max : QMAX;
+  /* Round down to power of two for VirtIO-MMIO v1 compatibility. */
+  uint16_t p2 = 1u;
+  while ((uint32_t)(p2 << 1) <= sz) p2 <<= 1;
+  sz = p2;
+  vs_mmio_w32(vs_mmio_base, MMIO_Q_NUM, sz);
+  for (uint32_t i = 0; i < sizeof(q->raw); i++) q->raw[i] = 0;
+  uint32_t avail_off = (uint32_t)sz * 16u;
+  uint32_t used_off  = (avail_off + 6u + (uint32_t)sz * 2u + 4095u) & ~4095u;
+  q->desc  = (struct vs_desc *)(void *)(q->raw + 0u);
+  q->avail = (struct vs_avail *)(void *)(q->raw + avail_off);
+  q->used  = (struct vs_used *)(void *)(q->raw + used_off);
+  q->size = sz;
+  q->notify_off = 0;
+  q->avail_next = 0;
+  q->used_ack = 0;
+  q->avail->flags = no_irq ? 1 : 0;
+  q->avail->idx = 0;
+  q->used->idx = 0;
+  if (vs_mmio_ver == 1u) {
+    vs_mmio_w32(vs_mmio_base, MMIO_Q_ALIGN, 4096u);
+    arch_memory_barrier();
+    vs_mmio_w32(vs_mmio_base, MMIO_Q_PFN, (uint32_t)(kimg_pa(q->raw) >> 12));
+  } else {
+    uint64_t dp = kimg_pa(q->desc);
+    uint64_t ap = kimg_pa(q->avail);
+    uint64_t up = kimg_pa(q->used);
+    vs_mmio_w32(vs_mmio_base, MMIO_Q_DESC_LO, (uint32_t)dp);
+    vs_mmio_w32(vs_mmio_base, MMIO_Q_DESC_HI, (uint32_t)(dp >> 32));
+    vs_mmio_w32(vs_mmio_base, MMIO_Q_DRV_LO, (uint32_t)ap);
+    vs_mmio_w32(vs_mmio_base, MMIO_Q_DRV_HI, (uint32_t)(ap >> 32));
+    vs_mmio_w32(vs_mmio_base, MMIO_Q_DEV_LO, (uint32_t)up);
+    vs_mmio_w32(vs_mmio_base, MMIO_Q_DEV_HI, (uint32_t)(up >> 32));
+    arch_memory_barrier();
+    vs_mmio_w32(vs_mmio_base, MMIO_Q_READY, 1u);
+  }
+  return 0;
+}
+#endif
 
 /* One synchronous control command: req (readable) -> resp (writable).
  * Caller holds vs_ctl_lock. */
 static int vs_ctl_xfer(uint32_t req_len, uint32_t resp_len, uint32_t *status) {
   struct vs_queue *q = &vs_ctlq;
-  q->desc[0].addr = kimg_pa(vs_ctl_req);
-  q->desc[0].len = req_len;
-  q->desc[0].flags = D_NEXT;
-  q->desc[0].next = 1;
-  q->desc[1].addr = kimg_pa(vs_ctl_resp);
-  q->desc[1].len = resp_len;
-  q->desc[1].flags = D_WRITE;
-  q->desc[1].next = 0;
+  VS_DESC(q)[0].addr = kimg_pa(vs_ctl_req);
+  VS_DESC(q)[0].len = req_len;
+  VS_DESC(q)[0].flags = D_NEXT;
+  VS_DESC(q)[0].next = 1;
+  VS_DESC(q)[1].addr = kimg_pa(vs_ctl_resp);
+  VS_DESC(q)[1].len = resp_len;
+  VS_DESC(q)[1].flags = D_WRITE;
+  VS_DESC(q)[1].next = 0;
   *(volatile uint32_t *)vs_ctl_resp = 0;
-  q->avail.ring[q->avail_next % q->size] = 0;
+  VS_AVAIL(q)->ring[q->avail_next % q->size] = 0;
   arch_memory_barrier();
-  q->avail.idx = (uint16_t)(q->avail_next + 1);
+  VS_AVAIL(q)->idx = (uint16_t)(q->avail_next + 1);
   q->avail_next++;
   vs_kick(q, 0);
   vs_st.ctl_cmds++;
   uint64_t spins = 0;
-  while (*(volatile uint16_t *)&q->used.idx == q->used_ack) {
+  while (*(volatile uint16_t *)&VS_USED(q)->idx == q->used_ack) {
+#ifdef __x86_64__
     __asm__ volatile("pause");
+#else
+    __asm__ volatile("yield");
+#endif
     if (++spins >= CTL_SPIN_LIMIT) {
       vs_st.ctl_timeouts++;
       if (status) *status = 0;
@@ -226,7 +355,7 @@ static int vs_ctl_xfer(uint32_t req_len, uint32_t resp_len, uint32_t *status) {
     }
   }
   arch_memory_barrier();
-  q->used_ack = *(volatile uint16_t *)&q->used.idx;
+  q->used_ack = *(volatile uint16_t *)&VS_USED(q)->idx;
   uint32_t st = *(volatile uint32_t *)vs_ctl_resp;
   if (status) *status = st;
   return st == VSND_S_OK ? 0 : -EIO;
@@ -289,23 +418,23 @@ int virtio_snd_tx_post(uint64_t data_pa, uint32_t len) {
   vs_tx_hdr[s].stream_id = vs_caps.stream_id;
   vs_tx_st[s].status = 0;
   vs_tx_st[s].latency_bytes = 0;
-  q->desc[h].addr = kimg_pa(&vs_tx_hdr[s]);
-  q->desc[h].len = 4;
-  q->desc[h].flags = D_NEXT;
-  q->desc[h].next = (uint16_t)(h + 1);
-  q->desc[h + 1].addr = data_pa;
-  q->desc[h + 1].len = len;
-  q->desc[h + 1].flags = D_NEXT;
-  q->desc[h + 1].next = (uint16_t)(h + 2);
-  q->desc[h + 2].addr = kimg_pa(&vs_tx_st[s]);
-  q->desc[h + 2].len = 8;
-  q->desc[h + 2].flags = D_WRITE;
-  q->desc[h + 2].next = 0;
+  VS_DESC(q)[h].addr = kimg_pa(&vs_tx_hdr[s]);
+  VS_DESC(q)[h].len = 4;
+  VS_DESC(q)[h].flags = D_NEXT;
+  VS_DESC(q)[h].next = (uint16_t)(h + 1);
+  VS_DESC(q)[h + 1].addr = data_pa;
+  VS_DESC(q)[h + 1].len = len;
+  VS_DESC(q)[h + 1].flags = D_NEXT;
+  VS_DESC(q)[h + 1].next = (uint16_t)(h + 2);
+  VS_DESC(q)[h + 2].addr = kimg_pa(&vs_tx_st[s]);
+  VS_DESC(q)[h + 2].len = 8;
+  VS_DESC(q)[h + 2].flags = D_WRITE;
+  VS_DESC(q)[h + 2].next = 0;
   vs_tx_busy[s] = 1;
   vs_tx_inflight_n++;
-  q->avail.ring[q->avail_next % q->size] = h;
+  VS_AVAIL(q)->ring[q->avail_next % q->size] = h;
   arch_memory_barrier();
-  q->avail.idx = (uint16_t)(q->avail_next + 1);
+  VS_AVAIL(q)->idx = (uint16_t)(q->avail_next + 1);
   q->avail_next++;
   vs_kick(q, 2);
   vs_st.tx_posted++;
@@ -316,10 +445,10 @@ int virtio_snd_tx_reap(void (*cb)(int slot, uint32_t status, void *ctx), void *c
   if (!vs_ready) return 0;
   struct vs_queue *q = &vs_txq;
   int n = 0;
-  uint16_t idx = *(volatile uint16_t *)&q->used.idx;
+  uint16_t idx = *(volatile uint16_t *)&VS_USED(q)->idx;
   while (q->used_ack != idx) {
     arch_memory_barrier();
-    uint32_t id = q->used.ring[q->used_ack % q->size].id;
+    uint32_t id = VS_USED(q)->ring[q->used_ack % q->size].id;
     q->used_ack++;
     int s = (int)(id / 3);
     if (id % 3 != 0 || s >= vs_tx_nslots || !vs_tx_busy[s]) {
@@ -332,7 +461,7 @@ int virtio_snd_tx_reap(void (*cb)(int slot, uint32_t status, void *ctx), void *c
       n++;
       if (cb) cb(s, st, ctx);
     }
-    idx = *(volatile uint16_t *)&q->used.idx;
+    idx = *(volatile uint16_t *)&VS_USED(q)->idx;
   }
   return n;
 }
@@ -340,7 +469,14 @@ int virtio_snd_tx_reap(void (*cb)(int slot, uint32_t status, void *ctx), void *c
 /* --- IRQ --------------------------------------------------------------- */
 
 void virtio_snd_handle_irq(void) {
+#ifdef __x86_64__
   if (vs_isr) (void)*(volatile uint8_t *)vs_isr; /* deasserts INTx */
+#else
+  if (vs_mmio_base) {
+    uint32_t st = vs_mmio_r32(vs_mmio_base, MMIO_INT_STATUS);
+    if (st) vs_mmio_w32(vs_mmio_base, MMIO_INT_ACK, st);
+  }
+#endif
   vs_st.irqs++;
   linux_snd_irq();
 }
@@ -358,6 +494,65 @@ int virtio_snd_caps(struct vsnd_stream_caps *out) {
 
 /* --- bring-up ---------------------------------------------------------- */
 
+/* Shared PCM_INFO stream discovery (both PCI and MMIO transports). */
+static int vs_discover_streams(uint32_t streams) {
+  uint32_t ns = streams > 8 ? 8 : streams;
+  if (ns == 0) {
+    vs_ready = 0;
+    return -1;
+  }
+  uint32_t st = 0;
+  uint64_t fl = spinlock_acquire_irqsave(&vs_ctl_lock);
+  vs_put32(vs_ctl_req + 0, VSND_R_PCM_INFO);
+  vs_put32(vs_ctl_req + 4, 0);
+  vs_put32(vs_ctl_req + 8, ns);
+  vs_put32(vs_ctl_req + 12, 32);
+  int r = vs_ctl_xfer(16, 4 + ns * 32, &st);
+  spinlock_release_irqrestore(&vs_ctl_lock, fl);
+  if (r != 0) {
+    uart_puts("[SND] PCM_INFO failed status=");
+    uart_print_hex(st);
+    uart_puts("\n");
+    vs_ready = 0;
+    return -1;
+  }
+  int found = 0;
+  for (uint32_t i = 0; i < ns; i++) {
+    const uint8_t *e = vs_ctl_resp + 4 + i * 32;
+    uint32_t feat = vs_get32(e + 4);
+    uint64_t fmts = vs_get64(e + 8), rates = vs_get64(e + 16);
+    uint8_t dir = e[24], cmin = e[25], cmax = e[26];
+    uart_puts("[SND] stream ");
+    print_int((int)i);
+    uart_puts(dir == 0 ? " out" : " in");
+    uart_puts(" formats=");
+    uart_print_hex(fmts);
+    uart_puts(" rates=");
+    uart_print_hex(rates);
+    uart_puts(" ch=");
+    print_int(cmin);
+    uart_puts("..");
+    print_int(cmax);
+    uart_puts("\n");
+    if (!found && dir == 0) {
+      found = 1;
+      vs_caps.stream_id = i;
+      vs_caps.features = feat;
+      vs_caps.formats = fmts;
+      vs_caps.rates = rates;
+      vs_caps.ch_min = cmin;
+      vs_caps.ch_max = cmax;
+    }
+  }
+  vs_caps.n_streams = streams;
+  if (!found) {
+    vs_ready = 0;
+    return -1;
+  }
+  return 0;
+}
+
+#ifdef __x86_64__
 struct vs_cap {
   uint8_t kind, bar;
   uint32_t off, len, mult;
@@ -450,60 +645,7 @@ static int vs_bringup(void) {
   print_int(vs_txq.size);
   uart_puts("\n");
 
-  /* PCM_INFO for every stream (<= 8): pick the first OUTPUT stream. */
-  uint32_t ns = streams > 8 ? 8 : streams;
-  if (ns == 0) {
-    vs_ready = 0;
-    return -1;
-  }
-  uint32_t st = 0;
-  uint64_t fl = spinlock_acquire_irqsave(&vs_ctl_lock);
-  vs_put32(vs_ctl_req + 0, VSND_R_PCM_INFO);
-  vs_put32(vs_ctl_req + 4, 0);
-  vs_put32(vs_ctl_req + 8, ns);
-  vs_put32(vs_ctl_req + 12, 32);
-  int r = vs_ctl_xfer(16, 4 + ns * 32, &st);
-  spinlock_release_irqrestore(&vs_ctl_lock, fl);
-  if (r != 0) {
-    uart_puts("[SND] PCM_INFO failed status=");
-    uart_print_hex(st);
-    uart_puts("\n");
-    vs_ready = 0;
-    return -1;
-  }
-  int found = 0;
-  for (uint32_t i = 0; i < ns; i++) {
-    const uint8_t *e = vs_ctl_resp + 4 + i * 32;
-    uint32_t feat = vs_get32(e + 4);
-    uint64_t fmts = vs_get64(e + 8), rates = vs_get64(e + 16);
-    uint8_t dir = e[24], cmin = e[25], cmax = e[26];
-    uart_puts("[SND] stream ");
-    print_int((int)i);
-    uart_puts(dir == 0 ? " out" : " in");
-    uart_puts(" formats=");
-    uart_print_hex(fmts);
-    uart_puts(" rates=");
-    uart_print_hex(rates);
-    uart_puts(" ch=");
-    print_int(cmin);
-    uart_puts("..");
-    print_int(cmax);
-    uart_puts("\n");
-    if (!found && dir == 0) {
-      found = 1;
-      vs_caps.stream_id = i;
-      vs_caps.features = feat;
-      vs_caps.formats = fmts;
-      vs_caps.rates = rates;
-      vs_caps.ch_min = cmin;
-      vs_caps.ch_max = cmax;
-    }
-  }
-  vs_caps.n_streams = streams;
-  if (!found) {
-    vs_ready = 0;
-    return -1;
-  }
+  if (vs_discover_streams(streams) != 0) return -1;
 
   /* INTx: legacy PIC vector 32+line, level mode in the ELCR. */
   uint32_t il = vs_pci_r(vs_bus, vs_slot, 0x3C) & 0xFF;
@@ -543,32 +685,97 @@ int virtio_snd_init(void) {
   return -1; /* no device: silent (the default, every gate) */
 }
 
-#else /* !__x86_64__: no virtio-mmio sound variant (AD-11) */
+#else /* AArch64: VirtIO-MMIO v2 probe (slots 0..31 at 0x0A000000 + slot*0x200) */
 
-int virtio_snd_irq_vector = -1;
-int virtio_snd_init(void) { return -1; }
-int virtio_snd_present(void) { return 0; }
-int virtio_snd_caps(struct vsnd_stream_caps *out) { (void)out; return -ENODEV; }
-int virtio_snd_set_params(uint32_t b, uint32_t p, uint8_t c, uint8_t f, uint8_t r, uint32_t *s) {
-  (void)b; (void)p; (void)c; (void)f; (void)r;
-  if (s) *s = 0;
-  return -ENODEV;
-}
-int virtio_snd_pcm_cmd(uint32_t code, uint32_t *s) {
-  (void)code;
-  if (s) *s = 0;
-  return -ENODEV;
-}
-int virtio_snd_tx_post(uint64_t pa, uint32_t len) { (void)pa; (void)len; return -1; }
-int virtio_snd_tx_reap(void (*cb)(int, uint32_t, void *), void *ctx) { (void)cb; (void)ctx; return 0; }
-int virtio_snd_tx_slots(void) { return 0; }
-int virtio_snd_tx_inflight(void) { return 0; }
-void virtio_snd_handle_irq(void) {}
-void virtio_snd_stats(struct vsnd_stats *out) {
-  if (out) {
-    out->irqs = out->tx_posted = out->tx_done = out->tx_bad = 0;
-    out->ctl_cmds = out->ctl_timeouts = 0;
+static int vs_mmio_bringup(uint32_t slot, uint64_t base, uint32_t ver) {
+  vs_mmio_base = base;
+  vs_mmio_ver = ver;
+  /* Reset device */
+  vs_mmio_w32(base, MMIO_STATUS, 0u);
+  for (int g = 0; vs_mmio_r32(base, MMIO_STATUS) != 0u; g++) {
+    arch_memory_barrier();
+    if (g > 1000000) return -1;
   }
+  vs_mmio_w32(base, MMIO_STATUS, ST_ACK);
+  vs_mmio_w32(base, MMIO_STATUS, ST_ACK | ST_DRIVER);
+
+  if (ver == 1u) {
+    vs_mmio_w32(base, MMIO_GUEST_PAGE_SIZE, 4096u);
+    vs_mmio_w32(base, MMIO_DRV_FEAT, 0u);
+  } else {
+    vs_mmio_w32(base, MMIO_DEV_FEAT_SEL, 1u);
+    uint32_t fhi = vs_mmio_r32(base, MMIO_DEV_FEAT);
+    if (!(fhi & 1u)) return -1; /* VIRTIO_F_VERSION_1 required */
+    vs_mmio_w32(base, MMIO_DRV_FEAT_SEL, 0u);
+    vs_mmio_w32(base, MMIO_DRV_FEAT, 0u);
+    vs_mmio_w32(base, MMIO_DRV_FEAT_SEL, 1u);
+    vs_mmio_w32(base, MMIO_DRV_FEAT, 1u);
+    vs_mmio_w32(base, MMIO_STATUS, ST_ACK | ST_DRIVER | ST_FEATURES_OK);
+    arch_memory_barrier();
+    if (!(vs_mmio_r32(base, MMIO_STATUS) & ST_FEATURES_OK)) return -1;
+  }
+
+  uint32_t jacks   = vs_mmio_r32(base, MMIO_CONFIG + 0u);
+  uint32_t streams = vs_mmio_r32(base, MMIO_CONFIG + 4u);
+  uint32_t chmaps  = vs_mmio_r32(base, MMIO_CONFIG + 8u);
+
+  if (vs_queue_setup(&vs_ctlq, 0, 1) != 0) return -1;
+  if (vs_queue_setup(&vs_txq, 2, 0) != 0) return -1;
+  vs_tx_nslots = vs_txq.size / 3;
+  if (vs_tx_nslots > TX_SLOTS_MAX) vs_tx_nslots = TX_SLOTS_MAX;
+
+  uint32_t ok_st = (ver == 1u)
+                       ? (ST_ACK | ST_DRIVER | ST_DRIVER_OK)
+                       : (ST_ACK | ST_DRIVER | ST_FEATURES_OK | ST_DRIVER_OK);
+  vs_mmio_w32(base, MMIO_STATUS, ok_st);
+  arch_memory_barrier();
+  vs_ready = 1;
+
+  uart_puts("[SND] virtio-sound-mmio v");
+  print_int((int)ver);
+  uart_puts(" slot=");
+  print_int((int)slot);
+  uart_puts(" base=");
+  uart_print_hex(base);
+  uart_puts(" jacks=");
+  print_int((int)jacks);
+  uart_puts(" streams=");
+  print_int((int)streams);
+  uart_puts(" chmaps=");
+  print_int((int)chmaps);
+  uart_puts(" ctlq=");
+  print_int(vs_ctlq.size);
+  uart_puts(" txq=");
+  print_int(vs_txq.size);
+  uart_puts("\n");
+
+  if (vs_discover_streams(streams) != 0) return -1;
+
+  /* QEMU virt machine routes MMIO slot N to GIC SPI 16+N (INTID 48+N). */
+  virtio_snd_irq_vector = (int)(48u + slot);
+  uint32_t pending = vs_mmio_r32(base, MMIO_INT_STATUS);
+  if (pending) vs_mmio_w32(base, MMIO_INT_ACK, pending);
+  gic_enable_interrupt((uint32_t)virtio_snd_irq_vector);
+  uart_puts("[SND] irq spi=");
+  print_int(virtio_snd_irq_vector);
+  uart_puts(" (TX completions by GIC SPI)\n");
+  return 0;
+}
+
+int virtio_snd_init(void) {
+  spinlock_init(&vs_ctl_lock);
+  for (uint32_t slot = 0; slot < 32u; slot++) {
+    uint64_t base = VSND_MMIO_BASE(slot);
+    if (vs_mmio_r32(base, MMIO_MAGIC) != VSND_MMIO_MAGIC) continue;
+    if (vs_mmio_r32(base, MMIO_DEVICE_ID) != VSND_MMIO_DEV_SOUND) continue;
+    uint32_t ver = vs_mmio_r32(base, MMIO_VERSION);
+    if (ver != 1u && ver != 2u) continue;
+    if (vs_mmio_bringup(slot, base, ver) == 0) return 0;
+    uart_puts("[SND] virtio-sound-mmio bring-up failed\n");
+    vs_mmio_base = 0;
+    return -1;
+  }
+  return -1; /* no device: silent (default QEMU lines without audio) */
 }
 
 #endif

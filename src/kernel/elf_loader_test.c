@@ -804,10 +804,8 @@ static void test_dispatch_track(void) {
    * the compat track always refused dynamic binaries: -1, no child. */
   EXPECT_EQ(load_and_run_program_in_scheduler("ELDFOR.BIN", -1, -1, -1, -1), -1);
 
-#if defined(__x86_64__)
-  /* 3. x86_64 ONLY: an ET_DYN without PT_INTERP stays on the Linux-ABI track —
-   * entry is base + e_entry and PROC_FLAG_LINUX_ABI IS set.  This is the
-   * "compat behaviour unchanged" check at the dispatch level. */
+  /* 3. Both x86_64 and AArch64: an ET_DYN without PT_INTERP stays on the
+   * Linux-ABI track — entry is base + e_entry and PROC_FLAG_LINUX_ABI IS set. */
   int cpid = load_and_run_program_in_scheduler("ELDSTAT.BIN", -1, -1, -1, -1);
   EXPECT_EQ((cpid > 0), 1);
   if (cpid > 0) {
@@ -817,19 +815,6 @@ static void test_dispatch_track(void) {
     EXPECT_EQ(p->context[31] == (FX_IMG_BASE + FX_ENTRY_OFF), 1);
     process_kill(cpid);
   }
-#else
-  /* 3'. aarch64 has no compat track: the same static image is a native load. */
-  int cpid = load_and_run_program_in_scheduler("ELDSTAT.BIN", -1, -1, -1, -1);
-  EXPECT_EQ((cpid > 0), 1);
-  if (cpid > 0) {
-    struct process *p = process_get_pcb(cpid);
-    ASSERT(p != 0);
-    EXPECT_EQ((p->abi_flags & PROC_FLAG_LINUX_ABI) == 0, 1);
-    EXPECT_EQ(p->context[31] == (FX_IMG_BASE + FX_ENTRY_OFF), 1);
-    EXPECT_EQ(p->context[33] == FX_EXPECT_SP, 1);
-    process_kill(cpid);
-  }
-#endif
   if (is_ext2_root) {
     (void)vfs_unlink("/ELFDYN.BIN");
     (void)vfs_unlink("/ELDSTAT.BIN");

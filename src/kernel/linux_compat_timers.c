@@ -43,6 +43,7 @@
 #include "arch/trap.h"
 #include "errno.h"
 #include "fs.h"
+#include "linux_layout.h"
 #include "kline.h"
 #include "linux_syscall.h"
 #include "process.h"
@@ -587,13 +588,10 @@ static int l_tmr_delete(struct process *p, struct trap_frame *tf) {
  * The entry array (16 B x 4096 = 64 KiB) is no longer inline: it comes from
  * the frame pool the first time a slot is used and stays with the slot (the
  * static part is ~100 B per instance). */
-#ifdef __x86_64__
+/* Both x86_64 and ARM64 scale epoll to 64 instances x MAX_OPEN_FDS (4096);
+ * entry arrays are frame-pool allocated on first use (~6.4 KiB static BSS). */
 #define LE_MAX 64
 #define LE_FDS MAX_OPEN_FDS
-#else
-#define LE_MAX 8 /* the compat class is x86_64-only; keep ARM's .bss small */
-#define LE_FDS 32
-#endif
 #define LE_ENT_PAGES ((int)((LE_FDS * 16 + 4095) / 4096))
 struct le_ent {
   int fd;
@@ -732,10 +730,7 @@ static int l_tmr_epoll_ctl(struct process *p, struct trap_frame *tf) {
     return l_ret(tf, -ENOENT);
   }
   if (op != L_EPOLL_ADD && op != L_EPOLL_MOD) return l_ret(tf, -EINVAL);
-  struct {
-    uint32_t events;
-    uint64_t data;
-  } __attribute__((packed)) ev;
+  linux_epoll_event_t ev;
   if (!uev) return l_ret(tf, -EFAULT);
   if (l_copy_from_user(p, &ev, uev, sizeof ev) != 0) return l_ret(tf, -EFAULT);
   int i;
@@ -866,11 +861,11 @@ static int l_tmr_epoll_wait_common(struct process *p, struct trap_frame *tf,
       if (!rv) continue;
       if (nrecent_new < LE_RECENT) le_recent[slot][nrecent_new++] = (uint16_t)i;
       else nrecent_new = LE_RECENT + 1;
-      struct {
-        uint32_t events;
-        uint64_t data;
-      } __attribute__((packed)) ev;
+      linux_epoll_event_t ev;
       ev.events = 0;
+#ifdef LINUX_LAYOUT_ARM64
+      ev.__pad = 0;
+#endif
       if (rv & 0x1) ev.events |= 0x1;
       if (rv & 0x4) ev.events |= 0x4;
       if (rv & 0x8) ev.events |= 0x8;   /* POLLERR  -> EPOLLERR  */
@@ -960,6 +955,8 @@ static int l_tmr_epoll_wait_common(struct process *p, struct trap_frame *tf,
     spinlock_release_irqrestore(&proc_lock, flags);
 #if defined(__x86_64__)
     if ((tf->cs & 3) == 3) tf->elr -= 2; /* rewind the x64 2-byte syscall */
+#else
+    tf->elr -= 4; /* rewind the AArch64 4-byte svc #0 */
 #endif
     save_context(p, tf);
     schedule(tf, 0);
