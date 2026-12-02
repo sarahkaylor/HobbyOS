@@ -22,7 +22,7 @@
 
 #include <stdint.h>
 
-#ifdef __x86_64__
+#if defined(__x86_64__) || defined(__aarch64__)
 
 #include "arch/trap.h"
 #include "errno.h"
@@ -37,12 +37,21 @@
 
 extern int vfs_rmdir(const char *path);
 
+#ifdef LINUX_ABI_ARM64
+#define T_SYS_truncate L_SYS_truncate
+#define T_SYS_symlink (-1)
+#define T_SYS_fstatfs L_SYS_fstatfs
+#define T_SYS_linkat L_SYS_linkat
+#define T_SYS_symlinkat L_SYS_symlinkat
+#define T_SYS_renameat2 L_SYS_renameat2
+#else
 #define T_SYS_truncate 76
 #define T_SYS_symlink 88
 #define T_SYS_fstatfs 138
 #define T_SYS_linkat 265
 #define T_SYS_symlinkat 266
 #define T_SYS_renameat2 316
+#endif
 #define T_AT_REMOVEDIR 0x200
 #define T_RENAME_NOREPLACE 1
 

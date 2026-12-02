@@ -113,7 +113,11 @@
    152 B); rt_sigaction's own argument is the 32-byte kernel form declared just
    above its handler — both are asserted, because getting either wrong is
    silent. */
+#ifdef LINUX_LAYOUT_ARM64
+typedef char l_proc_stat_size_assert[sizeof(linux_stat_t) == 128 ? 1 : -1];
+#else
 typedef char l_proc_stat_size_assert[sizeof(linux_stat_t) == 144 ? 1 : -1];
+#endif
 typedef char l_proc_sigaction_size_assert[sizeof(linux_sigaction_t) == 152 ? 1 : -1];
 typedef char l_proc_stack_size_assert[sizeof(linux_stack_t) == 24 ? 1 : -1];
 
@@ -1272,8 +1276,13 @@ static int l_proc_faccessat2(struct process *p, struct trap_frame *tf) {
  * semantics: the byte count transferred; a failure before the first byte is
  * the error (-EFAULT for a bad remote range, -ESRCH for no such process);
  * a later failure ends the transfer short.  flags must be 0. */
+#ifdef LINUX_ABI_ARM64
+#define L_SYS_process_vm_readv 270
+#define L_SYS_process_vm_writev 271
+#else
 #define L_SYS_process_vm_readv 310
 #define L_SYS_process_vm_writev 311
+#endif
 #define L_PVM_IOV_MAX 1024
 #define L_PVM_CHUNK 512
 
@@ -1614,7 +1623,7 @@ static int l_proc_sched_getaffinity(struct process *p, struct trap_frame *tf) {
 #if defined(__x86_64__)
   int ncpu = (int)smp_init_count();
 #else
-  int ncpu = 0;
+  int ncpu = MAX_CPUS;
 #endif
   if (ncpu <= 0) ncpu = process_get_num_cpus();
   if (ncpu < 1) ncpu = 1;

@@ -26,9 +26,9 @@
 
 #include <stdint.h>
 
-/* The compat track is x86_64-only (docs/linux-abi.md §2); the ARM build compiles
-   this TU to nothing so the arch-agnostic kernel link stays whole. */
-#ifdef __x86_64__
+/* Enabled on both x86_64 and AArch64 (absent x86-only syscalls have nr=-1 and
+   are skipped by linux_compat_dispatch). */
+#if defined(__x86_64__) || defined(__aarch64__)
 
 #include "arch/trap.h"
 #include "errno.h"
@@ -95,7 +95,11 @@ static int l_misc_readv(struct process *p, struct trap_frame *tf) {
           process_cancel_park(p); /* C1-k4: short read, not a park */
           return l_misc_ret(tf, total);
         }
+#ifdef __x86_64__
         if ((tf->cs & 3) == 3) tf->elr -= 2;
+#else
+        tf->elr -= 4;
+#endif
         save_context(p, tf);
         schedule(tf, 0);
         return 1;
@@ -126,7 +130,11 @@ static int l_misc_pread64(struct process *p, struct trap_frame *tf) {
   int r = file_pread_user(p, fd, buf, n, off, tf);
   if (r == -2) {
     /* Parked: the restart redoes the whole positioned read from `off`. */
+#ifdef __x86_64__
     if ((tf->cs & 3) == 3) tf->elr -= 2;
+#else
+    tf->elr -= 4;
+#endif
     save_context(p, tf);
     schedule(tf, 0);
     return 1;
@@ -143,7 +151,11 @@ static int l_misc_pwrite64(struct process *p, struct trap_frame *tf) {
   if (n < 0) return l_misc_ret(tf, -EINVAL);
   int r = file_pwrite_user(p, fd, buf, n, off, tf);
   if (r == -2) {
+#ifdef __x86_64__
     if ((tf->cs & 3) == 3) tf->elr -= 2;
+#else
+    tf->elr -= 4;
+#endif
     save_context(p, tf);
     schedule(tf, 0);
     return 1;
@@ -408,8 +420,12 @@ static int l_misc_rseq(struct process *p, struct trap_frame *tf) {
 }
 
 const struct l_sysent l_tab_misc[] = { {L_SYS_lseek, l_misc_lseek, "lseek"}, {L_SYS_readv, l_misc_readv, "readv"}, {L_SYS_pread64, l_misc_pread64, "pread64"}, {L_SYS_pwrite64, l_misc_pwrite64, "pwrite64"}, {L_SYS_unlink, l_misc_unlink, "unlink"}, {L_SYS_unlinkat, l_misc_unlinkat, "unlinkat"}, {L_SYS_rename, l_misc_rename, "rename"}, {L_SYS_mkdir, l_misc_mkdir, "mkdir"}, {L_SYS_mkdirat, l_misc_mkdirat, "mkdirat"}, {L_SYS_rmdir, l_misc_rmdir, "rmdir"}, {L_SYS_chdir, l_misc_chdir, "chdir"}, {L_SYS_getcwd, l_misc_getcwd, "getcwd"}, {L_SYS_fsync, l_misc_fsync, "fsync"}, {L_SYS_membarrier, l_misc_membarrier, "membarrier"}, {L_SYS_rseq, l_misc_rseq, "rseq"},
+#ifdef LINUX_ABI_ARM64
+  {L_SYS_fchdir, l_misc_fchdir, "fchdir"},
+#else
   {81 /* fchdir */, l_misc_fchdir, "fchdir"},
+#endif
   L_SYSENT_END
 };
 
-#endif /* __x86_64__ */
+#endif /* __x86_64__ || __aarch64__ */

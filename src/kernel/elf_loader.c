@@ -149,6 +149,7 @@ static int el_resolve_file(const char *path, uint16_t *cluster, uint32_t *size) 
  * then its basename), and a miss is reported by name. */
 static const struct { const char *name; const char *staged; } el_compat_83[] = {
   {"ld-linux-x86-64.so.2", "LD64.SO"},
+  {"ld-linux-aarch64.so.1","LD64.SO"},
   {"ld-linux.so.2",        "LD64.SO"},
   {"libc.so.6",            "LIBC6.SO"},
   {"libc.so",              "LIBC6.SO"},
@@ -762,12 +763,31 @@ int elf_loader_read_interp(const char *interp, uint8_t **buf, uint64_t *len,
         for (const char *p = interp; *p; p++)
           if (*p == '/') base = p + 1;
         if (base[0] && base != interp) {
-          char bpath[72];
+          char bpath[96];
+#ifndef __x86_64__
+          /* Debian 13 (Trixie) arm64 usr-merge layout: /lib/ld-linux-aarch64.so.1
+             may live at /usr/lib/aarch64-linux-gnu/<base> or /lib/aarch64-linux-gnu/<base>. */
+          static const char *const a64_pfx[] = {
+            "/usr/lib/aarch64-linux-gnu/",
+            "/lib/aarch64-linux-gnu/",
+            "/",
+          };
+          for (unsigned pi = 0; vr != 0 && pi < 3; pi++) {
+            int k = 0;
+            const char *s = a64_pfx[pi];
+            while (*s && k < (int)sizeof(bpath) - 1) bpath[k++] = *s++;
+            el_copy_name(bpath + k, (int)sizeof(bpath) - k, base);
+            vr = vfs_read_image(bpath, &vb, &vsz, &vpg,
+                                (uint32_t)USER_LIB_SLOT_SIZE);
+            if (vr == 0) el_copy_name(chosen, sizeof chosen, bpath);
+          }
+#else
           bpath[0] = '/';
           el_copy_name(bpath + 1, (int)sizeof bpath - 1, base);
           vr = vfs_read_image(bpath, &vb, &vsz, &vpg,
                               (uint32_t)USER_LIB_SLOT_SIZE);
           if (vr == 0) el_copy_name(chosen, sizeof chosen, base);
+#endif
         }
         if (vr != 0) {
           for (unsigned i = 0;

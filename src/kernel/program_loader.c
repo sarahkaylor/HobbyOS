@@ -781,11 +781,11 @@ int compat_auxv_fill(uint64_t *w, uint64_t phdr, uint32_t phnum,
   w[k++] = 12; w[k++] = 0;             /* AT_EUID   */
   w[k++] = 13; w[k++] = 0;             /* AT_GID    */
   w[k++] = 14; w[k++] = 0;             /* AT_EGID   */
-  w[k++] = 15; w[k++] = platform_addr; /* AT_PLATFORM -> "x86_64" */
+  w[k++] = 15; w[k++] = platform_addr; /* AT_PLATFORM -> "x86_64" / "aarch64" */
 #ifdef __x86_64__
   w[k++] = 16; w[k++] = arch_linux_hwcap(); /* AT_HWCAP: CPUID.1:EDX */
 #else
-  w[k++] = 16; w[k++] = 0;             /* AT_HWCAP  */
+  w[k++] = 16; w[k++] = 0x3ULL;        /* AT_HWCAP: HWCAP_FP | HWCAP_ASIMD */
 #endif
   w[k++] = 17; w[k++] = 100;           /* AT_CLKTCK */
   w[k++] = 23; w[k++] = 0;             /* AT_SECURE */
@@ -795,6 +795,9 @@ int compat_auxv_fill(uint64_t *w, uint64_t phdr, uint32_t phnum,
 #ifdef __x86_64__
   w[k++] = LSF_AT_MINSIGSTKSZ;         /* AT_MINSIGSTKSZ (51) */
   w[k++] = lsf_min_sigstksz(arch_fpu_sig_image_bytes());
+#else
+  w[k++] = 51;                         /* AT_MINSIGSTKSZ (51) */
+  w[k++] = 5120ULL;                    /* covers 4560B ucontext + siginfo + align */
 #endif
   w[k++] = 0;  w[k++] = 0;             /* AT_NULL   */
   return k;
@@ -888,7 +891,12 @@ static int compat_stack_block(struct process *child, int pid, uint64_t start,
      launched it; a parent that sets its own value keeps it. */
   if (!have_ldpath && envc < COMPAT_MAX_ENV) {
     uint64_t ldpath_addr = 0;
-    if (compat_put_str(child, &sp, "LD_LIBRARY_PATH=/LIB64", &ldpath_addr) != 0)
+#ifdef __x86_64__
+    const char *def_ld = "LD_LIBRARY_PATH=/LIB64";
+#else
+    const char *def_ld = "LD_LIBRARY_PATH=/lib/aarch64-linux-gnu:/usr/lib/aarch64-linux-gnu:/LIB64";
+#endif
+    if (compat_put_str(child, &sp, def_ld, &ldpath_addr) != 0)
       return -EFAULT;
     envp[envc++] = ldpath_addr;
   }
@@ -946,7 +954,11 @@ static int compat_stack_block(struct process *child, int pid, uint64_t start,
      class) and AT_EXECFN (the path the loader was asked to execute — Linux
      puts the execve() argument here, not argv[0]). */
   uint64_t platform_addr = 0, execfn_addr = 0;
+#ifdef __x86_64__
   if (compat_put_str(child, &sp, "x86_64", &platform_addr) != 0) return -EFAULT;
+#else
+  if (compat_put_str(child, &sp, "aarch64", &platform_addr) != 0) return -EFAULT;
+#endif
   if (compat_put_str(child, &sp, (execfn && execfn[0]) ? execfn : "PROGRAM",
                      &execfn_addr) != 0)
     return -EFAULT;
@@ -1345,13 +1357,10 @@ static int load_v2_internal(const char* filename, int stdin_fd, int stdout_fd,
        which still refuses PT_INTERP with ELF_ERR_INTERP and the same serial
        message.  aarch64 has no compat track, so every ELF there is native. */
     uint32_t lflags = 0;
-#if defined(__x86_64__)
-    /* Two tracks, and the probe decides: an image naming /LDHOBBY.SO is the
+    /* Two tracks on both x86_64 and AArch64: an image naming /LDHOBBY.SO is the
        native dynamic track; everything else gets the explicit Linux-interp
-       opt-in, which is a no-op for a static compat binary and the whole
-       point for a glibc one (docs/rw-ldso-design.md).  An image read through
-       the VFS (NFS) is probed from its buffer, a FAT16 image from its cluster
-       chain — the same predicate on the same bytes. */
+       opt-in, which is a no-op for a static compat binary and maps ld.so for a
+       glibc binary (docs/rw-ldso-design.md, docs/chrome-arm64-abi.md). */
     int native = (vfs_rc == 1)
                      ? elf_loader_probe_native_buf(vfs_img, fsize)
                      : elf_loader_probe_native(f.fat16.entry.start_cluster, fsize);
@@ -1359,14 +1368,13 @@ static int load_v2_internal(const char* filename, int stdin_fd, int stdout_fd,
       lflags = ELF_LOAD_NATIVE;
     else
       lflags = ELF_LOAD_COMPAT_INTERP;
+#if defined(__x86_64__)
     /* P1 (S7, docs/cp-address-space.md open question 3: every Linux-ABI
        process, not only Wine): the compat track gets the compat address
        space before its image is mapped, so a low-linked ET_EXEC and any low
        MAP_FIXED are legal.  CP_COMPAT_AS=0 keeps the native layout. */
     if (CP_COMPAT_AS && native != 1 && vm_as_set_layout(as, VM_LAYOUT_COMPAT) != 0)
       uart_puts("v2 loader: compat layout refused; staying native\n");
-#else
-    lflags = ELF_LOAD_NATIVE;
 #endif
     struct elf_load_info elf_info;
     int erc = (vfs_rc == 1)
@@ -1476,30 +1484,6 @@ static int load_v2_internal(const char* filename, int stdin_fd, int stdout_fd,
      PCB. */
   child_ensure_console_stdio(child, is_elf && !elf_native);
 
-#ifdef __x86_64__
-  /* GB-068 follow-on: the stack is a DEMAND-ZERO region (VM_MAP_PRIVATE with
-     phys 0, inserted above), so its pages exist logically but not physically.
-     enter_user_space copies the 296-byte initial frame into the user stack FROM
-     KERNEL MODE (`rep movsq` to gs:[24]-320), and a kernel-mode write cannot be
-     demand-paged -- there is no user trap to service. Measured: after fixing
-     target_sp to the real stack top, the frame copy faulted at CR2=0x17FFFFFED0
-     (the last page of the stack, 0x18 into the copy) and triple-faulted the CPU.
-     vm_touch materializes the pages so the kernel may write them directly, which
-     is exactly what this contract needs. The v1 path never hit this because it
-     maps the whole 32 MB region up front.
-     Touch a full page below the top: the frame window is [TOP-320, TOP). */
-  /* GB-068 follow-on 2: ONE page is not enough. -d int capture of the reset
-     showed the actual triple fault:
-       v=0e e=0002 i=0 cpl=0 IP=0008:700349ca SP=0010:17fffff9f0 CR2=17fffff9e8
-     IP 700349ca is `call get_cpuid` -- a CALL pushes its return address, and with
-     SP already at 0x17fffff9f0 the push writes exactly CR2. So the KERNEL was
-     running on the user stack, ~0x600 below the top, and descended onto a
-     demand-zero page it cannot fault in from CPL=0: #PF -> #DF -> triple fault ->
-     QEMU reboot. That is the 195-reboot loop.
-     The resume tail legitimately uses the user stack for the frame window and for
-     frames pushed before the iretq, so map the whole guard-sized span up front
-     rather than the single page the frame itself needs. USER_MAIN_STK_GUARD is
-     64 KiB and the region below it stays demand-zero. */
   if (child->as &&
       vm_touch(child, USER_MAIN_STK_TOP_V2 - USER_MAIN_STK_GUARD,
                USER_MAIN_STK_GUARD, /*write=*/1) != 0) {
@@ -1508,31 +1492,8 @@ static int load_v2_internal(const char* filename, int stdin_fd, int stdout_fd,
     return -ENOMEM;
   }
   if (is_elf && !elf_native) {
-    /* GB-013: the ELF mapper set the runtime entry (base+e_entry).  Mark the
-       process Linux-ABI so its x86_64 syscall traps route to the compat table
-       (GB-014).  Only the COMPAT track gets this flag: a native dynamically
-       linked program (PT_INTERP) uses HobbyOS syscalls, and marking it would
-       send every call through the Linux table. */
     child->abi_flags |= PROC_FLAG_LINUX_ABI;
-    /* GB-078 (2026-10-21): a Linux program reads its arguments from the STACK,
-       per the SysV AMD64 process-initialization contract: at _start %rsp points
-       at argc, with argv[], a NULL, envp[], a NULL, and the auxv pairs above it.
-       This kernel never wrote that block -- argv lived only in the PCB
-       (proc_set_argv_array), which a HobbyOS program reaches via sys_readargv and
-       a musl binary cannot see. Measured: a real static-pie probe entered at
-       USER_IMG_BASE+0x1c18 and faulted at VA=0x1800000008, i.e. %rsp+0x10 (the
-       argv[0] slot), in a HOLE -- eight bytes above the top of the stack region.
-       So: lay the block down and point %rsp at argc. The stack is already
-       prefaulted above, and vm_kwrite self-validates each page, so this is a
-       placement rather than an allocation. */
-    /* GB-164: one helper owns the whole block (argv/envp from the PCB blobs,
-       auxv, %rsp).  Two measured walls live in its comment: musl needs
-       AT_RANDOM (GB-163) and a real program needs its own argv/envp (Doom's
-       "-iwad" and DISPLAY). */
 #ifdef GB199_NO_AUXV
-    /* GB-199 falsifier: enter the same interpreter with no argc/argv/envp/auxv.
-       The jump must then fault at a named address (the gate builds this with
-       GB199_NO_AUXV=1); it is never a shipped configuration. */
     if (elf_interp_base) {
       uart_puts("GB199-NOAUXV: startup stack omitted for the entered interpreter\n");
       process_set_entry(pid, elf_entry, USER_MAIN_STK_TOP_V2);
@@ -1547,20 +1508,14 @@ static int load_v2_internal(const char* filename, int stdin_fd, int stdout_fd,
       return sbr == -E2BIG ? -E2BIG : -EFAULT;
     }
   } else if (is_elf) {
-    /* Native track (static ET_DYN or PT_INTERP): arguments come from the PCB
-       via SYS_GETARGS, not from an auxv block, so the stack is plain top-of-
-       stack.  The interpreter (if any) starts at interp_base + its e_entry and
-       reads struct hb_start at USER_START_BASE; the kernel passes no registers. */
     process_set_entry(pid, elf_entry, elf_sp);
   } else {
+#ifdef __x86_64__
     process_set_entry(pid, USER_IMG_BASE, USER_MAIN_STK_TOP_V2 - 8);
-  }
 #else
-  if (is_elf)
-    process_set_entry(pid, elf_entry, elf_sp);
-  else
     process_set_entry(pid, USER_IMG_BASE, USER_MAIN_STK_TOP_V2);
 #endif
+  }
   {
     struct kline kl;
     kl_init(&kl);

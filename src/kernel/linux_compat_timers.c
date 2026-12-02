@@ -43,6 +43,7 @@
 #include "arch/trap.h"
 #include "errno.h"
 #include "fs.h"
+#include "linux_layout.h"
 #include "kline.h"
 #include "linux_syscall.h"
 #include "process.h"
@@ -732,10 +733,7 @@ static int l_tmr_epoll_ctl(struct process *p, struct trap_frame *tf) {
     return l_ret(tf, -ENOENT);
   }
   if (op != L_EPOLL_ADD && op != L_EPOLL_MOD) return l_ret(tf, -EINVAL);
-  struct {
-    uint32_t events;
-    uint64_t data;
-  } __attribute__((packed)) ev;
+  linux_epoll_event_t ev;
   if (!uev) return l_ret(tf, -EFAULT);
   if (l_copy_from_user(p, &ev, uev, sizeof ev) != 0) return l_ret(tf, -EFAULT);
   int i;
@@ -866,11 +864,11 @@ static int l_tmr_epoll_wait_common(struct process *p, struct trap_frame *tf,
       if (!rv) continue;
       if (nrecent_new < LE_RECENT) le_recent[slot][nrecent_new++] = (uint16_t)i;
       else nrecent_new = LE_RECENT + 1;
-      struct {
-        uint32_t events;
-        uint64_t data;
-      } __attribute__((packed)) ev;
+      linux_epoll_event_t ev;
       ev.events = 0;
+#ifdef LINUX_LAYOUT_ARM64
+      ev.__pad = 0;
+#endif
       if (rv & 0x1) ev.events |= 0x1;
       if (rv & 0x4) ev.events |= 0x4;
       if (rv & 0x8) ev.events |= 0x8;   /* POLLERR  -> EPOLLERR  */
@@ -960,6 +958,8 @@ static int l_tmr_epoll_wait_common(struct process *p, struct trap_frame *tf,
     spinlock_release_irqrestore(&proc_lock, flags);
 #if defined(__x86_64__)
     if ((tf->cs & 3) == 3) tf->elr -= 2; /* rewind the x64 2-byte syscall */
+#else
+    tf->elr -= 4; /* rewind the AArch64 4-byte svc #0 */
 #endif
     save_context(p, tf);
     schedule(tf, 0);

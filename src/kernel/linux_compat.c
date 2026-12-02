@@ -51,6 +51,7 @@ extern const struct l_sysent l_tab_cons[] __attribute__((weak)); /* C0-console p
 extern const struct l_sysent l_tab_cred[] __attribute__((weak)); /* Gate C6a */
 extern const struct l_sysent l_tab_ns[] __attribute__((weak));   /* Gate C6b */
 extern const struct l_sysent l_tab_seccomp[] __attribute__((weak)); /* Gate C6c */
+extern const struct l_sysent l_tab_arm64[] __attribute__((weak)); /* AArch64 core compat shims */
 /* cp/ext2 (src/kernel/ext2_compat.c): consulted FIRST, and its handlers may
    DECLINE (return 0) a number another table owns when the path/fd is not on
    the ext2 volume -- the search then continues below as if it were absent. */
@@ -481,7 +482,8 @@ static int l_skw_rows;
 
 static void l_skw_check(struct process *p, struct trap_frame *tf) {
   uint64_t rip = tf->elr;
-  uint8_t par = (uint8_t)(tf->lr & 15);
+  uint64_t usp = l_user_sp(tf);
+  uint8_t par = (uint8_t)(usp & 15);
   if (!rip)
     return;
   struct l_skw_site *slot = 0;
@@ -507,7 +509,7 @@ static void l_skw_check(struct process *p, struct trap_frame *tf) {
         kl_s(&kl, " now=");
         kl_i(&kl, (int)par);
         kl_s(&kl, " rsp=0x");
-        kl_hex(&kl, (unsigned long)tf->lr);
+        kl_hex(&kl, (unsigned long)usp);
         kl_c(&kl, '\n');
         kl_emit(&kl);
       }
@@ -526,6 +528,49 @@ static void l_skw_check(struct process *p, struct trap_frame *tf) {
     slot->par = par;
   }
 }
+
+#ifndef __x86_64__
+/* ARM64 flat-binary Limine slide adjustment: Limine loads hobbyos.bin at a
+   runtime slide (e.g. +0x3FA000000) without relocating .rodata pointer tables.
+   Any table/function/string pointer read from static const struct l_sysent
+   arrays still carries its 0x40080000-anchored link address when slide != 0. */
+static inline uint64_t l_arm_kslide(void) {
+  extern char _start[];
+  return (uint64_t)(uintptr_t)_start - 0x40080000ULL;
+}
+static inline const struct l_sysent *l_slide_tab(const struct l_sysent *t) {
+  if (!t) return 0;
+  uint64_t u = (uint64_t)(uintptr_t)t;
+  uint64_t s = l_arm_kslide();
+  if (s && u >= 0x40080000ULL && u < 0x46000000ULL)
+    return (const struct l_sysent *)(uintptr_t)(u + s);
+  return t;
+}
+static inline l_sys_fn l_slide_fn(l_sys_fn fn) {
+  if (!fn) return 0;
+  uint64_t u = (uint64_t)(uintptr_t)fn;
+  uint64_t s = l_arm_kslide();
+  if (s && u >= 0x40080000ULL && u < 0x46000000ULL)
+    return (l_sys_fn)(uintptr_t)(u + s);
+  return fn;
+}
+#ifdef RW_TRACE_MEM
+static inline const char *l_slide_str(const char *str) {
+  if (!str) return 0;
+  uint64_t u = (uint64_t)(uintptr_t)str;
+  uint64_t s = l_arm_kslide();
+  if (s && u >= 0x40080000ULL && u < 0x46000000ULL)
+    return (const char *)(uintptr_t)(u + s);
+  return str;
+}
+#endif
+#else
+static inline const struct l_sysent *l_slide_tab(const struct l_sysent *t) { return t; }
+static inline l_sys_fn l_slide_fn(l_sys_fn fn) { return fn; }
+#ifdef RW_TRACE_MEM
+static inline const char *l_slide_str(const char *str) { return str; }
+#endif
+#endif
 
 int linux_compat_dispatch(struct process *p, struct trap_frame *tf, uint64_t nr) {
   if (p && nr != L_SYS_rt_sigreturn)
@@ -603,6 +648,7 @@ int linux_compat_dispatch(struct process *p, struct trap_frame *tf, uint64_t nr)
     (const struct l_sysent *)l_tab_tmr,
     (const struct l_sysent *)l_tab_shm,
     (const struct l_sysent *)l_tab_cons,
+    (const struct l_sysent *)l_tab_arm64,
   };
   struct l_dc_ent dcl;
   struct l_dc_ent *dc = nr < 512 ? &l_dc[nr] : &dcl;
@@ -610,15 +656,23 @@ int linux_compat_dispatch(struct process *p, struct trap_frame *tf, uint64_t nr)
     struct l_dc_ent e = {0};
     const struct l_sysent *const pres[3] = {l_tab_tmpfs, l_tab_ext2, l_tab_vfsx};
     for (int k = 0; k < 3; k++) {
-      if (!pres[k]) continue;
-      for (unsigned i = 0; pres[k][i].fn; i++)
-        if ((uint64_t)(int64_t)pres[k][i].nr == nr) { e.pre[k] = &pres[k][i]; break; }
+      const struct l_sysent *ptab = l_slide_tab(pres[k]);
+      if (!ptab) continue;
+      for (unsigned i = 0; ptab[i].fn; i++)
+        if (ptab[i].nr >= 0 && (uint64_t)(int64_t)ptab[i].nr == nr) {
+          e.pre[k] = &ptab[i];
+          break;
+        }
     }
     for (unsigned t = 0; t < sizeof tables / sizeof tables[0] && !e.fin; t++) {
-      const struct l_sysent *tab = tables[t];
+      const struct l_sysent *tab = l_slide_tab(tables[t]);
       if (!tab) continue;
       for (unsigned i = 0; tab[i].fn; i++)
-        if ((uint64_t)(int64_t)tab[i].nr == nr) { e.fin = &tab[i]; e.fin_tab = tab; break; }
+        if (tab[i].nr >= 0 && (uint64_t)(int64_t)tab[i].nr == nr) {
+          e.fin = &tab[i];
+          e.fin_tab = tab;
+          break;
+        }
     }
     if (nr < 512) {
       dc->pre[0] = e.pre[0];
@@ -637,7 +691,7 @@ int linux_compat_dispatch(struct process *p, struct trap_frame *tf, uint64_t nr)
   if (linux_seccomp_check(p, tf, nr)) L_DISPATCH_RET(1);
   for (int k = 0; k < 3; k++) {
     if (!dc->pre[k]) continue;
-    int _t = dc->pre[k]->fn(p, tf);
+    int _t = l_slide_fn(dc->pre[k]->fn)(p, tf);
     if (_t) L_DISPATCH_RET(_t);
   }
   if (dc->fin) {
@@ -646,16 +700,16 @@ int linux_compat_dispatch(struct process *p, struct trap_frame *tf, uint64_t nr)
        has several exits and a second exit path would drift.  Arguments are
        read BEFORE the call (the handler writes regs[0]) and the return
        value is what the handler left in regs[0]. */
-    if (dc->fin_tab == (const struct l_sysent *)l_tab_mem) {
+    if (dc->fin_tab == l_slide_tab((const struct l_sysent *)l_tab_mem)) {
       uint64_t a0 = l_arg(tf, 0), a1 = l_arg(tf, 1), a2 = l_arg(tf, 2);
       uint64_t a3 = l_arg(tf, 3), a4 = l_arg(tf, 4), a5 = l_arg(tf, 5);
-      int64_t r = dc->fin->fn(p, tf);
-      l_mem_trace(dc->fin->name, p, a0, a1, a2, a3, a4, a5,
+      int64_t r = l_slide_fn(dc->fin->fn)(p, tf);
+      l_mem_trace(l_slide_str(dc->fin->name), p, a0, a1, a2, a3, a4, a5,
                   (int64_t)tf->regs[0]);
       L_DISPATCH_RET((int)r);
     }
 #endif
-    int _r = dc->fin->fn(p, tf);
+    int _r = l_slide_fn(dc->fin->fn)(p, tf);
     L_DISPATCH_RET(_r);
   }
   L_DISPATCH_RET(0);

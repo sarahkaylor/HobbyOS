@@ -24,7 +24,7 @@
 
 #include <stdint.h>
 
-#ifdef __x86_64__
+#if defined(__x86_64__) || defined(__aarch64__)
 
 #include "arch/trap.h"
 #include "errno.h"
@@ -39,7 +39,19 @@
 
 extern int vfs_rmdir(const char *path);
 
-/* Numbers linux_syscall.h does not name yet (Linux x86_64 values). */
+/* Numbers linux_syscall.h does not name on x86_64 (measured ARM64 values on AArch64). */
+#ifdef LINUX_ABI_ARM64
+#define E2C_SYS_truncate L_SYS_truncate
+#define E2C_SYS_ftruncate L_SYS_ftruncate
+#define E2C_SYS_fdatasync L_SYS_fdatasync
+#define E2C_SYS_symlink (-1)
+#define E2C_SYS_fstatfs L_SYS_fstatfs
+#define E2C_SYS_linkat L_SYS_linkat
+#define E2C_SYS_symlinkat L_SYS_symlinkat
+#define E2C_SYS_renameat2 L_SYS_renameat2
+#define E2C_SYS_sync 81
+#define E2C_SYS_syncfs 267
+#else
 #define E2C_SYS_truncate 76
 #define E2C_SYS_ftruncate 77
 #define E2C_SYS_fdatasync 75
@@ -50,6 +62,7 @@ extern int vfs_rmdir(const char *path);
 #define E2C_SYS_renameat2 316
 #define E2C_SYS_sync 162   /* cp/pfx */
 #define E2C_SYS_syncfs 306 /* cp/pfx */
+#endif
 
 #define E2C_AT_REMOVEDIR 0x200
 #define E2C_RENAME_NOREPLACE 1

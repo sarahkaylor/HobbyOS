@@ -1042,7 +1042,11 @@ void process_set_entry(int pid, uint64_t elr, uint64_t sp) {
      a stale value here moves the handler -- and the rt_sigreturn that
      follows -- onto another process's stack.  Fresh contexts are zeroed, so
      without this the first resume carries lr=0. */
+#if defined(__x86_64__)
   proc_table[pid].context[30] = sp;
+#else
+  proc_table[pid].context[30] = 0;          // ARM64 x30 (LR) = 0 at entry
+#endif
 #if defined(__x86_64__)
   /* GB-014: on x64 this slot is RFLAGS, not ARM's SPSR. Zero is NOT a valid
    * set of flags to iretq with: bit 1 is architecturally reserved and MUST be
@@ -2296,16 +2300,18 @@ void save_context(struct process *p, struct trap_frame *tf) {
      one deliberately SIMD-capable TU, src/kernel/arch/arm/fpu.s. */
   fpu_save(p->fpu_state);
 #endif
-  /* P1 (design section 4): the TLS register is one per-PCB word, restored in
-     restore_context().  It is NOT re-read from the live MSR here: the only
-     writers of IA32_FS_BASE/TPIDR_EL0 are process_set_tls() (which updates
-     the PCB too) and restore_context() itself, so p->tls_base is already
-     authoritative -- while the live MSR belongs to whatever this CPU is
-     executing, which is not necessarily `p` when a stale cpu_current_pids
-     claim made us save another thread's frame.  Measured (M2): the old read
-     copied one worker's FS base into the main thread's PCB, main then ran
-     with a foreign TCB and died inside __free_tcb. */
-  (void)0;
+  /* P1 (design section 4): on x86_64, IA32_FS_BASE is only writable via
+     arch_prctl/process_set_tls so p->tls_base is already authoritative (do not
+     read the live MSR there).  On AArch64, however, EL0 Linux glibc writes
+     TPIDR_EL0 directly via `msr tpidr_el0, xN` with no syscall (verified in
+     ld-linux-aarch64.so.1); capture it when saving the currently executing EL0
+     thread so glibc TLS survives context switches and fork(). */
+#ifndef __x86_64__
+  if (p && !p->is_kernel_process && p == current_process() &&
+      (tf->spsr & 0xFULL) == 0) {
+    p->tls_base = tls_read_live();
+  }
+#endif
 }
 
 /* M6/L37: how far below the interrupted RSP the user-mode resume scratch

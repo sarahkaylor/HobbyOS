@@ -1469,7 +1469,9 @@ static int l_fd_fchown(struct process *p, struct trap_frame *tf) {
  *               path (a single iovec, no msg_name: the resolver's shape).
  * Linux semantics: the count of messages sent; an error only when the FIRST
  * message fails; a would-block on the first parks the whole call. */
+#ifndef L_SYS_sendmmsg
 #define L_SYS_sendmmsg 307
+#endif
 #define L_MMSG_SIZE 64
 
 static int l_fd_sendmmsg(struct process *p, struct trap_frame *tf) {
@@ -1544,6 +1546,20 @@ static int l_fd_sendmmsg(struct process *p, struct trap_frame *tf) {
  * The arguments are still validated the way Linux validates them before it
  * reaches the filesystem: a path that does not exist is -ENOENT, a closed fd
  * is -EBADF, a NULL name is -EFAULT. */
+#ifdef LINUX_ABI_ARM64
+#define L_SYS_setxattr 5
+#define L_SYS_lsetxattr 6
+#define L_SYS_fsetxattr 7
+#define L_SYS_getxattr 8
+#define L_SYS_lgetxattr 9
+#define L_SYS_fgetxattr 10
+#define L_SYS_listxattr 11
+#define L_SYS_llistxattr 12
+#define L_SYS_flistxattr 13
+#define L_SYS_removexattr 14
+#define L_SYS_lremovexattr 15
+#define L_SYS_fremovexattr 16
+#else
 #define L_SYS_setxattr 188
 #define L_SYS_lsetxattr 189
 #define L_SYS_fsetxattr 190
@@ -1556,6 +1572,7 @@ static int l_fd_sendmmsg(struct process *p, struct trap_frame *tf) {
 #define L_SYS_removexattr 197
 #define L_SYS_lremovexattr 198
 #define L_SYS_fremovexattr 199
+#endif
 
 /* 0 when the target exists, -errno otherwise.  by_fd: arg0 is an fd. */
 static int l_xattr_target(struct process *p, struct trap_frame *tf, int by_fd,
@@ -1824,7 +1841,9 @@ static int l_fd_eventfd2(struct process *p, struct trap_frame *tf) {
  * this way; a blocked SIG_DFL signal stays pending for it (process.c). */
 #define L_SFD_CLOEXEC 0x80000
 #define L_SFD_NONBLOCK 0x800
+#ifndef L_SYS_signalfd4
 #define L_SYS_signalfd4 289
+#endif
 #define L_SSI_SIZE 128
 static int l_sfd_live; /* open signalfds; 0 = signal sends skip the notify */
 
@@ -1995,9 +2014,13 @@ static int l_fd_signalfd4(struct process *p, struct trap_frame *tf) {
  *                             (and our build has no HAVE_SYS_INOTIFY_H at all);
  *   dlls/winebus.sys/bus_udev.c:1492-1496  WARN and return the error, the
  *                             udev bus then runs without hot-plug watches. */
+#ifdef LINUX_ABI_ARM64
+#define L_SYS_inotify_init (-1)
+#else
 #define L_SYS_inotify_init 253
 #define L_SYS_inotify_add_watch 254
 #define L_SYS_inotify_rm_watch 255
+#endif
 
 static int l_fd_inotify_init(struct process *p, struct trap_frame *tf) {
   (void)p;
