@@ -1248,6 +1248,13 @@ static int l_fd_fcntl(struct process *p, struct trap_frame *tf) {
       (void)file_fcntl(p, r, K_F_SETFD, K_FD_CLOEXEC);
     return l_ret(tf, r);
   }
+  if (cmd == K_F_GETFL) {
+    int r = file_fcntl(p, fd, cmd, arg);
+    return l_ret(tf, r < 0 ? r : l_open_flags_from_kernel(r));
+  }
+  if (cmd == K_F_SETFL) {
+    arg = (uint64_t)(unsigned int)l_open_flags_to_kernel((int)arg);
+  }
   return l_ret(tf, file_fcntl(p, fd, cmd, arg));
 }
 
@@ -1323,6 +1330,8 @@ static int l_fd_openat(struct process *p, struct trap_frame *tf) {
   if (!chrooted && dirfd != L_AT_FDCWD && path[0] != '/')
     return l_ret(tf, -ENOTSUP);
 
+  int kflags = l_open_flags_to_kernel(flags) & ~L_O_CLOEXEC;
+
   /* /proc/self/fd/N: re-open the file the fd names.  Measured shape:
      openat(AT_FDCWD, "/proc/self/fd/13", O_RDONLY|O_NOCTTY|O_CLOEXEC) -> a
      fresh fd on the same file, read from offset 0.  Disabled under chroot
@@ -1333,7 +1342,7 @@ static int l_fd_openat(struct process *p, struct trap_frame *tf) {
     int rr = file_path_of(p, self_fd, target, sizeof target);
     if (rr == -EBADF) return l_ret(tf, -ENOENT); /* Linux: no such fd */
     if (rr != 0) return l_ret(tf, -ENXIO);       /* nameless fd: ENXIO */
-    int nfd = file_open(p, target, flags & ~L_O_CLOEXEC);
+    int nfd = file_open(p, target, kflags);
     if (nfd < 0) return l_ret(tf, nfd);
     if (flags & L_O_CLOEXEC)
       (void)file_fcntl(p, nfd, K_F_SETFD, K_FD_CLOEXEC);
@@ -1355,7 +1364,7 @@ static int l_fd_openat(struct process *p, struct trap_frame *tf) {
       return l_ret(tf, -ENAMETOOLONG);
   }
 
-  int fd = file_open(p, abs, flags & ~L_O_CLOEXEC);
+  int fd = file_open(p, abs, kflags);
   /* M6/L31: the engine's ScriptingAssemblies.json read is a NATIVE Unity
      path and its failure silently empties the assembly list.  One row here
      says whether the open happened and with which flags. */

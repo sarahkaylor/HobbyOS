@@ -151,7 +151,7 @@ static int e2c_open_common(struct process *p, struct trap_frame *tf, int dirfd,
   char abs[VFS_PATH_MAX];
   int o = e2c_owned(p, dirfd, upath, abs);
   if (o <= 0) return o < 0 ? ret(tf, o) : 0;
-  return ret(tf, file_open_mode(p, abs, flags, mode));
+  return ret(tf, file_open_mode(p, abs, l_open_flags_to_kernel(flags), mode));
 }
 
 static int e2c_open(struct process *p, struct trap_frame *tf) {

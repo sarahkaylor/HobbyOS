@@ -37,6 +37,15 @@ static int l_a64_ret(struct trap_frame *tf, int64_t v) {
   return 1;
 }
 
+/* Rewind EL0 svc #0 PC, save context, and invoke the scheduler when a
+ * blocking file op parked the caller (r == -2). */
+static int l_a64_park(struct process *p, struct trap_frame *tf) {
+  tf->elr -= 4;
+  save_context(p, tf);
+  schedule(tf, 0);
+  return 1;
+}
+
 /* read(fd, buf, count) */
 static int l_a64_read(struct process *p, struct trap_frame *tf) {
   int fd = (int)l_argi(tf, 0);
@@ -45,7 +54,8 @@ static int l_a64_read(struct process *p, struct trap_frame *tf) {
   if (n < 0) return l_a64_ret(tf, -EINVAL);
   if (n == 0) return l_a64_ret(tf, 0);
   int r = file_read_user(p, fd, ubuf, n, tf);
-  if (r == -2) return 1; /* parked/restarting */
+  if (r == -2) return l_a64_park(p, tf);
+  if (r == -1) return l_a64_ret(tf, -file_fail_errno(p, fd));
   return l_a64_ret(tf, r);
 }
 
@@ -56,11 +66,15 @@ static int l_a64_write(struct process *p, struct trap_frame *tf) {
   int64_t n = l_argi(tf, 2);
   if (n < 0) return l_a64_ret(tf, -EINVAL);
   if (n == 0) return l_a64_ret(tf, 0);
-  if (n > 0x10000000LL) n = 0x10000000LL;
-  if (!l_user_ok(p, ubuf, (uint64_t)n, 0)) return l_a64_ret(tf, -EFAULT);
-  int r = file_write(p, fd, (const void *)(uintptr_t)ubuf, (int)n, tf);
-  if (r == -2) return 1;
-  if (r == -1) return l_a64_ret(tf, file_fail_errno(p, fd));
+  uint64_t take = (uint64_t)n;
+  if (take > 0x100000ULL) take = 0x100000ULL;
+  /* Materialize demand-zero/file pages before file_write() dereferences ubuf
+     at EL1; a fault inside EL1 would crash instead of returning -EFAULT. */
+  if (!l_user_ok(p, ubuf, take, 0) || vm_touch(p, ubuf, take, 0) != 0)
+    return l_a64_ret(tf, -EFAULT);
+  int r = file_write(p, fd, (const void *)(uintptr_t)ubuf, (int)take, tf);
+  if (r == -2) return l_a64_park(p, tf);
+  if (r == -1) return l_a64_ret(tf, -file_fail_errno(p, fd));
   return l_a64_ret(tf, r);
 }
 
@@ -86,13 +100,21 @@ static int l_a64_writev(struct process *p, struct trap_frame *tf) {
     if (iov.iov_len == 0) continue;
     uint64_t base = (uint64_t)(uintptr_t)iov.iov_base;
     uint64_t len = iov.iov_len;
-    if (len > 0x10000000ULL) len = 0x10000000ULL;
-    if (!l_user_ok(p, base, len, 0))
+    if (len > 0x100000ULL) len = 0x100000ULL;
+    if (!l_user_ok(p, base, len, 0) || vm_touch(p, base, len, 0) != 0)
       return l_a64_ret(tf, total > 0 ? total : -EFAULT);
     int r = file_write(p, fd, (const void *)(uintptr_t)base, (int)len, tf);
-    if (r == -2) return 1;
+    if (r == -2) {
+      if (total > 0) {
+        /* Already emitted earlier iovecs: cancel park and return short write
+           so restart does not duplicate bytes already written. */
+        process_cancel_park(p);
+        return l_a64_ret(tf, total);
+      }
+      return l_a64_park(p, tf);
+    }
     if (r < 0) {
-      int err = (r == -1) ? file_fail_errno(p, fd) : r;
+      int err = (r == -1) ? -file_fail_errno(p, fd) : r;
       return l_a64_ret(tf, total > 0 ? total : err);
     }
     total += r;
@@ -175,7 +197,10 @@ static int l_a64_getdents64(struct process *p, struct trap_frame *tf) {
   if (count < 0) return l_a64_ret(tf, -EINVAL);
   if (count == 0) return l_a64_ret(tf, 0);
   if (count > 0x100000) count = 0x100000;
-  if (!l_user_ok(p, ubuf, (uint64_t)count, 1)) return l_a64_ret(tf, -EFAULT);
+  /* Materialize demand-zero output pages writable before EL1 writes dirents. */
+  if (!l_user_ok(p, ubuf, (uint64_t)count, 1) ||
+      vm_touch(p, ubuf, (uint64_t)count, 1) != 0)
+    return l_a64_ret(tf, -EFAULT);
   int r = file_getdents64(p, fd, (void *)(uintptr_t)ubuf, (int)count);
   return l_a64_ret(tf, r);
 }
@@ -295,12 +320,14 @@ const struct l_sysent l_tab_arm64[] = {
 };
 
 #ifdef KERNEL_MODE_UNIT_TEST
+#include "frame.h"
 #include "unit_test.h"
+extern int arm_mmu_asid_bits(void);
 
 void linux_compat_arm64_test_suite(void) {
-  uart_puts("\n--- ARM64 Linux-ABI compat dispatch & layout ---\n");
+  uart_puts("\n--- ARM64 Linux-ABI compat dispatch, flags & 48-bit VA ---\n");
 
-  /* 1. Struct layout & arch-divergent constant locks inside the ARM64 kernel */
+  /* 1. Struct layout, arch-divergent open flags & scaling constants */
   tests_run++;
   EXPECT_EQ((int)sizeof(linux_stat_t), 128);
   EXPECT_EQ((int)sizeof(linux_epoll_event_t), 16);
@@ -311,6 +338,20 @@ void linux_compat_arm64_test_suite(void) {
   EXPECT_EQ(L_O_DIRECTORY, 0x4000);
   EXPECT_EQ(L_O_NOFOLLOW, 0x8000);
   EXPECT_EQ(L_O_DIRECT, 0x10000);
+  EXPECT_EQ(MAX_PROCESSES, 512);
+  EXPECT_EQ(MAX_OPEN_FDS, 4096);
+  EXPECT_EQ(MAX_GLOBAL_FILES, 16384);
+  EXPECT_EQ(arm_mmu_asid_bits() == 8 || arm_mmu_asid_bits() == 16, 1);
+
+  /* 1b. ARM64 open(2) flag translation to/from HobbyOS kernel VFS bits */
+  tests_run++;
+  EXPECT_EQ(l_open_flags_to_kernel(L_O_DIRECTORY), 0x10000);
+  EXPECT_EQ(l_open_flags_to_kernel(L_O_NOFOLLOW), 0x20000);
+  EXPECT_EQ(l_open_flags_to_kernel(L_O_DIRECT), 0);
+  EXPECT_EQ(l_open_flags_to_kernel(L_O_DIRECTORY | L_O_NOFOLLOW | L_O_CLOEXEC),
+            0x10000 | 0x20000 | L_O_CLOEXEC);
+  EXPECT_EQ(l_open_flags_from_kernel(0x10000), L_O_DIRECTORY);
+  EXPECT_EQ(l_open_flags_from_kernel(0x20000), L_O_NOFOLLOW);
 
   /* 2. l_arg() maps x0..x5 linearly on AArch64 */
   tests_run++;
@@ -365,6 +406,36 @@ void linux_compat_arm64_test_suite(void) {
   EXPECT_EQ(u.machine[0] == 'a' && u.machine[1] == 'a' && u.machine[2] == 'r' &&
             u.machine[3] == 'c' && u.machine[4] == 'h' && u.machine[5] == '6' &&
             u.machine[6] == '4' && u.machine[7] == '\0', 1);
+
+  /* 5. 48-bit VA compat AS: high L0 mapping, vm_arch_skip_absent, zero frame leak */
+  tests_run++;
+  int free_before = frame_free_count();
+  struct addr_space *as = vm_as_create(300); /* exercises pid > 255 ASID path too! */
+  EXPECT_EQ(as != 0, 1);
+  if (as) {
+    EXPECT_EQ(vm_as_set_layout(as, VM_LAYOUT_COMPAT), 0);
+    EXPECT_EQ(as->layout, VM_LAYOUT_COMPAT);
+    EXPECT_EQ(as->va_lo == ARM_COMPAT_VA_LO && as->va_hi == CP_VA_HI, 1);
+    /* Kernel identity-map hole [0, 18 GiB) is strictly rejected */
+    EXPECT_EQ(vm_va_is_user(as, 0x40080000ULL), 0);
+    EXPECT_EQ(vm_va_is_user(as, ARM_COMPAT_VA_LO - 0x1000ULL), 0);
+    EXPECT_EQ(vm_va_is_user(as, ARM_COMPAT_VA_LO), 1);
+    /* High 48-bit VA (L0[1] = 512 GiB and L0[255] ~ 128 TiB) */
+    uint64_t hi_va = 0x7ffff0000000ULL;
+    uint64_t skip_l0 = vm_arch_skip_absent(as, 0x008000000000ULL);
+    EXPECT_EQ(skip_l0 == 0x010000000000ULL, 1); /* skipped whole 512 GiB L0 slot */
+    uint64_t f1 = frame_alloc_zeroed();
+    EXPECT_EQ(f1 != 0, 1);
+    EXPECT_EQ(vm_arch_map(as, hi_va, f1, VM_PROT_READ | VM_PROT_WRITE, VMK_ANON), 0);
+    uint64_t leaf = 0;
+    EXPECT_EQ(vm_arch_walk(as, hi_va, &leaf), 0);
+    EXPECT_EQ(vm_arch_leaf_phys(leaf) == f1, 1);
+    /* Adjacent 2 MiB slot in same L1/L2 is absent -> skip_absent jumps +2 MiB */
+    uint64_t skip_l2 = vm_arch_skip_absent(as, hi_va + 0x200000ULL);
+    EXPECT_EQ(skip_l2 == hi_va + 0x400000ULL, 1);
+    vm_as_teardown(as);
+    EXPECT_EQ(frame_free_count(), free_before); /* 0 leaked L0/L1/L2/L3/leaf frames */
+  }
 }
 #endif
 

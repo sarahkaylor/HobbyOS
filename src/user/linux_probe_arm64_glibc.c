@@ -16,6 +16,8 @@
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
@@ -104,6 +106,65 @@ int main(int argc, char **argv) {
   check(tls_magic == (0xCAFEBABE12345678ULL ^ 0x0F0F0F0F0F0F0F0FULL) &&
         (fpv > 3.14 && fpv < 3.15),
         "tls_and_fp_across_sleep");
+
+  /* 7. AArch64 open(2) flag translation (O_DIRECTORY=0x4000, O_DIRECT=0x10000) */
+  errno = 0;
+  int fd_notdir = open("/SHTEST.TXT", O_RDONLY | O_DIRECTORY);
+  int e_notdir = errno;
+  int fd_direct = open("/SHTEST.TXT", O_RDONLY | O_DIRECT);
+  if (fd_direct >= 0) close(fd_direct);
+  int fd_pfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY);
+  check(fd_notdir == -1 && e_notdir == ENOTDIR && fd_direct >= 0 && fd_pfd >= 0,
+        "aarch64_open_flags_dir_direct");
+
+  /* 8. Demand-zero untouched mmap pages passed directly to getdents64/write/writev
+   *    (must materialize cleanly in kernel without EL1 data abort) + EBADF check. */
+  void *dz_dir = mmap(NULL, 8192, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  void *dz_wr = mmap(NULL, 8192, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  int dz_ok = (dz_dir != MAP_FAILED && dz_wr != MAP_FAILED && fd_pfd >= 0);
+  if (dz_ok) {
+    long gd = syscall(SYS_getdents64, fd_pfd, dz_dir, 4096);
+    int dp[2] = { -1, -1 };
+    int pr = pipe2(dp, O_CLOEXEC);
+    ssize_t w1 = (pr == 0) ? write(dp[1], dz_wr, 16) : -1;
+    struct iovec iv = { (char *)dz_wr + 4096, 16 };
+    ssize_t w2 = (pr == 0) ? writev(dp[1], &iv, 1) : -1;
+    char zbuf[32];
+    ssize_t rr = (pr == 0) ? read(dp[0], zbuf, 32) : -1;
+    int all_zero = (rr == 32);
+    for (int i = 0; i < 32 && all_zero; i++)
+      if (zbuf[i] != 0) all_zero = 0;
+    errno = 0;
+    ssize_t badr = read(-1, zbuf, 4);
+    int e_badf = errno;
+    if (pr == 0) { close(dp[0]); close(dp[1]); }
+    dz_ok = (gd > 0 && w1 == 16 && w2 == 16 && all_zero &&
+             badr == -1 && e_badf == EBADF);
+  }
+  if (fd_pfd >= 0) close(fd_pfd);
+  if (dz_dir != MAP_FAILED) munmap(dz_dir, 8192);
+  if (dz_wr != MAP_FAILED) munmap(dz_wr, 8192);
+  check(dz_ok, "demand_zero_io_and_ebadf");
+
+  /* 9. 48-bit VA compat address space: 20 GiB sparse reservation (exceeds the
+   *    18 GiB native MMAP window -> spills top-down into 48-bit L0[255] space!) */
+  size_t huge_sz = 20ULL * 1024ULL * 1024ULL * 1024ULL;
+  void *huge = mmap(NULL, huge_sz, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  int va48_ok = (huge != MAP_FAILED && (uintptr_t)huge >= 0x10000000000ULL);
+  if (va48_ok) {
+    volatile uint64_t *first = (volatile uint64_t *)huge;
+    volatile uint64_t *last =
+        (volatile uint64_t *)((uint8_t *)huge + huge_sz - 4096);
+    *first = 0x48B1700000000001ULL;
+    *last = 0x48B1700000000002ULL;
+    va48_ok = (*first == 0x48B1700000000001ULL &&
+               *last == 0x48B1700000000002ULL &&
+               munmap(huge, huge_sz) == 0);
+  }
+  check(va48_ok, "va48_20gib_high_sparse_mmap");
 
   if (fails == 0) {
     printf("[ARM64-GLIBC] ALL PASS\n");

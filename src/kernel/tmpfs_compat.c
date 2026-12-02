@@ -145,7 +145,8 @@ static int open_common(struct process *p, struct trap_frame *tf, int dirfd,
   int o = t_owned(p, dirfd, upath, abs);
   if (o <= 0) return o < 0 ? ret(tf, o) : 0;
   /* file_open_mode runs tmpfs_open (and follows a redirect off /tmp). */
-  int fd = file_open_mode(p, abs, flags & ~L_O_CLOEXEC, mode);
+  int fd = file_open_mode(p, abs, l_open_flags_to_kernel(flags) & ~L_O_CLOEXEC,
+                          mode);
   if (fd >= 0 && (flags & L_O_CLOEXEC))
     (void)file_fcntl(p, fd, K_F_SETFD, K_FD_CLOEXEC);
   return ret(tf, fd);
