@@ -1966,7 +1966,9 @@ int file_fail_errno(struct process *p, int fd) {
   int g = p->open_fds[fd];
   if (g < 0 || g >= MAX_GLOBAL_FILES) return EBADF;
   struct file *f = gfile(g);
-  if (f->type == FILE_TYPE_MEMFD || f->type == FILE_TYPE_TMPFS) return EPERM;
+  if (f->type == FILE_TYPE_MEMFD || f->type == FILE_TYPE_TMPFS ||
+      f->type == FILE_TYPE_PROCINFO)
+    return EPERM;
   return EBADF;
 }
 

@@ -28,6 +28,7 @@
 #include "errno.h"
 #include "frame.h"
 #include "kline.h"
+#include "kmem.h"
 #include "linux_compat.h"
 #include "linux_compat_cred.h"
 #include "linux_compat_ns.h"
@@ -488,7 +489,7 @@ static void sc_filter_put_locked(int16_t id,
 
 static void sc_free_pages(void *ptr, uint32_t pages) {
   if (!ptr || pages == 0) return;
-  uint64_t phys = (uint64_t)(uintptr_t)ptr;
+  uint64_t phys = virt_to_phys(ptr);
   for (uint32_t i = 0; i < pages; i++) {
     frame_free(phys + (uint64_t)i * 4096ULL);
   }
@@ -724,7 +725,7 @@ int linux_seccomp_install_kernel_filter(struct process *p,
   if (pages == 0) pages = 1;
   uint64_t phys = frame_alloc_contig((int)pages);
   if (!phys) return -ENOMEM;
-  struct l_sock_filter *buf = (struct l_sock_filter *)(uintptr_t)phys;
+  struct l_sock_filter *buf = (struct l_sock_filter *)phys_to_virt(phys);
   const uint8_t *src = (const uint8_t *)insns;
   uint8_t *dst = (uint8_t *)buf;
   for (uint32_t i = 0; i < bytes; i++) dst[i] = src[i];
@@ -1065,7 +1066,7 @@ static int sc_set_mode_filter_user(struct process *p, uint32_t flags,
   if (pages == 0) pages = 1;
   uint64_t tphys = frame_alloc_contig((int)pages);
   if (!tphys) return -ENOMEM;
-  struct l_sock_filter *tmp = (struct l_sock_filter *)(uintptr_t)tphys;
+  struct l_sock_filter *tmp = (struct l_sock_filter *)phys_to_virt(tphys);
 
   int rc = l_copy_from_user(p, tmp, fprog.filter, bytes);
   if (rc != 0) {
