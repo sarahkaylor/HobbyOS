@@ -20,7 +20,82 @@
 
 #define XSESS_OPT_NO_SERVICES "XSESS_NO_SERVICES"
 #define XSESS_OPT_NO_DROP_PRIVS "XSESS_NO_DROP_PRIVS"
+#define XSESS_OPT_NO_HBRDP "XSESS_NO_HBRDP"
+#define XSESS_HBRDP_PID_FILE "/run/hbrdpd.pid"
+#define XSESS_HBRDP_HTTP_PORT "8080"
+#define XSESS_HBRDP_HTTPS_PORT "8443"
 #define XSESS_SERVICES_READY_MS 10000
+
+typedef struct {
+  const char *bin_path;
+  const char *dir_path;
+  const char *www_path;
+  const char *auth_db_path;
+  const char *home_path;
+} xs_hbrdp_spec_t;
+
+typedef int (*xs_path_exists_fn)(const char *path, void *ctx);
+
+/* Select an hbrdpd installation to start as a direct fallback when the
+ * desktop services supervisor did not already launch it.
+ * Returns 1 and populates *out if hbrdpd should be started, 0 otherwise. */
+static inline int xs_hbrdp_select(int disabled, int pid_file_exists,
+                                  xs_path_exists_fn exists_fn, void *ctx,
+                                  xs_hbrdp_spec_t *out) {
+  static const xs_hbrdp_spec_t kCandidates[] = {
+      {"/opt/hbrdp/hbrdpd", "/opt/hbrdp", "/opt/hbrdp/www",
+       "/opt/hbrdp/auth.db", "/opt"},
+      {"/EXT/hbrdp/hbrdpd", "/EXT/hbrdp", "/EXT/hbrdp/www",
+       "/EXT/hbrdp/auth.db", "/EXT"},
+      {"/CP/EXT/hbrdp/hbrdpd", "/CP/EXT/hbrdp", "/CP/EXT/hbrdp/www",
+       "/CP/EXT/hbrdp/auth.db", "/CP/EXT"},
+  };
+  static const char *const kWwwFallbacks[] = {
+      "/opt/hbrdp/www",
+      "/EXT/hbrdp/www",
+      "/CP/EXT/hbrdp/www",
+  };
+  if (disabled || pid_file_exists || !exists_fn || !out) return 0;
+
+  for (size_t i = 0; i < sizeof(kCandidates) / sizeof(kCandidates[0]); i++) {
+    if (!exists_fn(kCandidates[i].bin_path, ctx)) continue;
+    *out = kCandidates[i];
+    if (!exists_fn(out->www_path, ctx)) {
+      for (size_t j = 0; j < sizeof(kWwwFallbacks) / sizeof(kWwwFallbacks[0]);
+           j++) {
+        if (exists_fn(kWwwFallbacks[j], ctx)) {
+          out->www_path = kWwwFallbacks[j];
+          break;
+        }
+      }
+    }
+    return 1;
+  }
+  return 0;
+}
+
+/* Build argv for launching hbrdpd with standard HobbyOS Remote Desktop ports
+ * (HTTP 8080 / HTTPS 8443).  out_cap must be >= 10 (9 args + trailing NULL).
+ * Returns argc (9) on success, 0 on error. */
+static inline int xs_hbrdp_build_argv(const xs_hbrdp_spec_t *spec,
+                                      char **out_argv, int out_cap) {
+  if (!spec || !spec->bin_path || !spec->auth_db_path || !spec->www_path ||
+      !out_argv || out_cap < 10) {
+    return 0;
+  }
+  int argc = 0;
+  out_argv[argc++] = (char *)spec->bin_path;
+  out_argv[argc++] = (char *)"--http-port";
+  out_argv[argc++] = (char *)XSESS_HBRDP_HTTP_PORT;
+  out_argv[argc++] = (char *)"--https-port";
+  out_argv[argc++] = (char *)XSESS_HBRDP_HTTPS_PORT;
+  out_argv[argc++] = (char *)"--auth-db";
+  out_argv[argc++] = (char *)spec->auth_db_path;
+  out_argv[argc++] = (char *)"--www-dir";
+  out_argv[argc++] = (char *)spec->www_path;
+  out_argv[argc] = NULL;
+  return argc;
+}
 
 static inline int xs_starts_with(const char *s, const char *prefix) {
   size_t i = 0;

@@ -262,6 +262,106 @@ def inject_tree_debugfs(
     return file_count
 
 
+def ext2_has_path(ext2_img: str, path: str, debugfs: str) -> bool:
+    r = subprocess.run(
+        [debugfs, "-R", f"stat {debugfs_quote(path)}", ext2_img],
+        capture_output=True,
+        text=True,
+    )
+    return r.returncode == 0 and "Inode:" in r.stdout
+
+
+def elf_arch_compatible_with_ext2(bin_path: str, ext2_path: str) -> bool:
+    """Avoid auto-injecting an x86_64 hbrdpd into an arm64 ext2 image (or vice versa)."""
+    try:
+        with open(bin_path, "rb") as f:
+            hdr = f.read(20)
+        if len(hdr) < 20 or hdr[:4] != b"\x7fELF":
+            return False
+        em = struct.unpack("<H", hdr[18:20])[0]
+    except OSError:
+        return False
+    base = os.path.basename(ext2_path).lower()
+    if "arm64" in base or "aarch64" in base:
+        return em == 183
+    if "amd64" in base or "x86_64" in base or "intel" in base:
+        return em == 62
+    return True
+
+
+def collect_hbrdp_files(
+    hbrdp_dir: str | None,
+    ext2_img: str,
+    debian_ext2_path: str,
+    debugfs: str | None,
+) -> list[tuple[str, str, int]]:
+    """Resolve hbrdpd + www (+ optional certs/auth.db) files to inject into /opt/hbrdp."""
+    bin_src: str | None = None
+    www_src: str | None = None
+    certs_src: str | None = None
+    auth_src: str | None = None
+
+    if hbrdp_dir:
+        for cand in (os.path.join(hbrdp_dir, "hbrdpd"), os.path.join(hbrdp_dir, "out", "hbrdpd")):
+            if os.path.isfile(cand):
+                bin_src = cand
+                break
+        if not bin_src:
+            raise RuntimeError(f"--hbrdp-dir {hbrdp_dir!r} does not contain hbrdpd")
+        for cand in (os.path.join(hbrdp_dir, "www"), os.path.join(os.path.dirname(os.path.abspath(hbrdp_dir)), "www")):
+            if os.path.isdir(cand):
+                www_src = cand
+                break
+        if os.path.isdir(os.path.join(hbrdp_dir, "certs")):
+            certs_src = os.path.join(hbrdp_dir, "certs")
+        if os.path.isfile(os.path.join(hbrdp_dir, "auth.db")):
+            auth_src = os.path.join(hbrdp_dir, "auth.db")
+    else:
+        if not debugfs or ext2_has_path(ext2_img, "/opt/hbrdp/hbrdpd", debugfs):
+            return []
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        out_dir = os.path.join(repo_root, "src", "user", "hbrdp", "out")
+        cand_bin = os.path.join(out_dir, "hbrdpd")
+        cand_www = os.path.join(repo_root, "src", "user", "hbrdp", "www")
+        if not (os.path.isfile(cand_bin) and os.path.isdir(cand_www)):
+            return []
+        if not elf_arch_compatible_with_ext2(cand_bin, debian_ext2_path):
+            return []
+        bin_src = cand_bin
+        www_src = cand_www
+        if os.path.isdir(os.path.join(out_dir, "certs")):
+            certs_src = os.path.join(out_dir, "certs")
+        if os.path.isfile(os.path.join(out_dir, "auth.db")):
+            auth_src = os.path.join(out_dir, "auth.db")
+
+    files: list[tuple[str, str, int]] = [(bin_src, "opt/hbrdp/hbrdpd", 0o100755)]
+    if www_src:
+        for cur, dirs, fns in os.walk(www_src):
+            dirs.sort()
+            fns.sort()
+            rel_cur = os.path.relpath(cur, www_src)
+            for fn in fns:
+                fp = os.path.join(cur, fn)
+                if os.path.islink(fp):
+                    continue
+                rel_f = fn if rel_cur == "." else f"{rel_cur}/{fn}".replace("\\", "/")
+                files.append((fp, f"opt/hbrdp/www/{rel_f}", 0o100644))
+    if certs_src:
+        for cur, dirs, fns in os.walk(certs_src):
+            dirs.sort()
+            fns.sort()
+            rel_cur = os.path.relpath(cur, certs_src)
+            for fn in fns:
+                fp = os.path.join(cur, fn)
+                if os.path.islink(fp):
+                    continue
+                rel_f = fn if rel_cur == "." else f"{rel_cur}/{fn}".replace("\\", "/")
+                files.append((fp, f"opt/hbrdp/certs/{rel_f}", 0o100644))
+    if auth_src:
+        files.append((auth_src, "opt/hbrdp/auth.db", 0o100644))
+    return files
+
+
 def copy_into(dst_f, src_path: str, offset_bytes: int) -> None:
     dst_f.seek(offset_bytes)
     with open(src_path, "rb") as sf:
@@ -279,6 +379,11 @@ def main() -> int:
     ap.add_argument("--esp-dir", help="HobbyOS ESP staging directory (e.g. obj/intel/esp_stage)")
     ap.add_argument("--esp-from-disk", help="Extract Partition 1 (ESP) from an existing HobbyOS GPT disk.img")
     ap.add_argument("--hobbyos-root-dir", help="HobbyOS root staging dir (e.g. obj/intel/rootfs_stage) to overlay onto /")
+    ap.add_argument(
+        "--hbrdp-dir",
+        help="Optional dir containing hbrdpd + www/ (+ optional certs/, auth.db) to inject into /opt/hbrdp "
+             "(auto-detects repo src/user/hbrdp/out + www when absent from ext2 image)",
+    )
     ap.add_argument("--xstart", help="Optional file to install as /XSTART.TXT")
     ap.add_argument("--xenv", help="Optional file to install as /X11/XSESSION.ENV")
     ap.add_argument(
@@ -322,7 +427,7 @@ def main() -> int:
 
     debugfs = find_tool(["debugfs"])
     e2fsck = find_tool(["e2fsck", "fsck.ext2"])
-    if (args.hobbyos_root_dir or args.xstart or args.xenv or args.inject) and not debugfs:
+    if (args.hobbyos_root_dir or args.hbrdp_dir or args.xstart or args.xenv or args.inject) and not debugfs:
         print("mk_chrome_disk: debugfs not found (install e2fsprogs)", file=sys.stderr)
         return 1
 
@@ -351,6 +456,10 @@ def main() -> int:
             extract_esp_from_gpt(args.esp_from_disk, esp_img)
 
         shutil.copyfile(args.debian_ext2, p2_img)
+        hbrdp_files = collect_hbrdp_files(args.hbrdp_dir, p2_img, args.debian_ext2, debugfs)
+        if hbrdp_files:
+            extra_files.extend(hbrdp_files)
+            print(f"[mk_chrome_disk] staging {len(hbrdp_files)} hbrdp file(s) into /opt/hbrdp")
         injected = 0
         if debugfs and (args.hobbyos_root_dir or extra_files):
             injected = inject_tree_debugfs(p2_img, args.hobbyos_root_dir or "", extra_files, debugfs)

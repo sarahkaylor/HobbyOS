@@ -132,9 +132,95 @@ static void test_start_argv_wrapping(void) {
   }
 }
 
+static int mock_exists_in_list(const char *path, void *ctx) {
+  const char *const *list = (const char *const *)ctx;
+  if (!list) return 0;
+  for (int i = 0; list[i]; i++) {
+    if (strcmp(list[i], path) == 0) return 1;
+  }
+  return 0;
+}
+
+static void test_hbrdp_selection_and_argv(void) {
+  xs_hbrdp_spec_t spec;
+  char *argv[12];
+
+  /* 1. Opt-out via XSESS_NO_HBRDP=1 disables hbrdpd even when present */
+  {
+    const char *files[] = {"/opt/hbrdp/hbrdpd", "/opt/hbrdp/www", NULL};
+    assert(xs_hbrdp_select(1, 0, mock_exists_in_list, (void *)files, &spec) == 0);
+  }
+
+  /* 2. Existing /run/hbrdpd.pid prevents duplicate launch */
+  {
+    const char *files[] = {"/opt/hbrdp/hbrdpd", "/opt/hbrdp/www", NULL};
+    assert(xs_hbrdp_select(0, 1, mock_exists_in_list, (void *)files, &spec) == 0);
+  }
+
+  /* 3. No hbrdpd binary present returns 0 */
+  {
+    const char *files[] = {"/opt/hbrdp/www", NULL};
+    assert(xs_hbrdp_select(0, 0, mock_exists_in_list, (void *)files, &spec) == 0);
+  }
+
+  /* 4. Priority order: /opt/hbrdp/hbrdpd beats /EXT/hbrdp/hbrdpd and /CP/EXT/hbrdp/hbrdpd */
+  {
+    const char *files[] = {"/opt/hbrdp/hbrdpd", "/opt/hbrdp/www",
+                           "/EXT/hbrdp/hbrdpd", "/EXT/hbrdp/www",
+                           "/CP/EXT/hbrdp/hbrdpd", "/CP/EXT/hbrdp/www", NULL};
+    assert(xs_hbrdp_select(0, 0, mock_exists_in_list, (void *)files, &spec) == 1);
+    assert(strcmp(spec.bin_path, "/opt/hbrdp/hbrdpd") == 0);
+    assert(strcmp(spec.dir_path, "/opt/hbrdp") == 0);
+    assert(strcmp(spec.www_path, "/opt/hbrdp/www") == 0);
+    assert(strcmp(spec.auth_db_path, "/opt/hbrdp/auth.db") == 0);
+    assert(strcmp(spec.home_path, "/opt") == 0);
+
+    int argc = xs_hbrdp_build_argv(&spec, argv, 12);
+    assert(argc == 9);
+    assert(strcmp(argv[0], "/opt/hbrdp/hbrdpd") == 0);
+    assert(strcmp(argv[1], "--http-port") == 0);
+    assert(strcmp(argv[2], "8080") == 0);
+    assert(strcmp(argv[3], "--https-port") == 0);
+    assert(strcmp(argv[4], "8443") == 0);
+    assert(strcmp(argv[5], "--auth-db") == 0);
+    assert(strcmp(argv[6], "/opt/hbrdp/auth.db") == 0);
+    assert(strcmp(argv[7], "--www-dir") == 0);
+    assert(strcmp(argv[8], "/opt/hbrdp/www") == 0);
+    assert(argv[9] == NULL);
+  }
+
+  /* 5. /EXT/hbrdp/hbrdpd selected with fallback www from /opt/hbrdp/www */
+  {
+    const char *files[] = {"/EXT/hbrdp/hbrdpd", "/opt/hbrdp/www", NULL};
+    assert(xs_hbrdp_select(0, 0, mock_exists_in_list, (void *)files, &spec) == 1);
+    assert(strcmp(spec.bin_path, "/EXT/hbrdp/hbrdpd") == 0);
+    assert(strcmp(spec.www_path, "/opt/hbrdp/www") == 0);
+    assert(strcmp(spec.auth_db_path, "/EXT/hbrdp/auth.db") == 0);
+    assert(strcmp(spec.home_path, "/EXT") == 0);
+  }
+
+  /* 6. /CP/EXT/hbrdp/hbrdpd selected when others absent */
+  {
+    const char *files[] = {"/CP/EXT/hbrdp/hbrdpd", "/CP/EXT/hbrdp/www", NULL};
+    assert(xs_hbrdp_select(0, 0, mock_exists_in_list, (void *)files, &spec) == 1);
+    assert(strcmp(spec.bin_path, "/CP/EXT/hbrdp/hbrdpd") == 0);
+    assert(strcmp(spec.www_path, "/CP/EXT/hbrdp/www") == 0);
+    assert(strcmp(spec.auth_db_path, "/CP/EXT/hbrdp/auth.db") == 0);
+    assert(strcmp(spec.home_path, "/CP/EXT") == 0);
+  }
+
+  /* 7. Small argv buffer or NULL inputs rejected cleanly */
+  {
+    assert(xs_hbrdp_build_argv(&spec, argv, 9) == 0);
+    assert(xs_hbrdp_build_argv(NULL, argv, 12) == 0);
+    assert(xs_hbrdp_select(0, 0, NULL, NULL, &spec) == 0);
+  }
+}
+
 int main(void) {
   test_env_parse();
   test_start_argv_wrapping();
+  test_hbrdp_selection_and_argv();
   puts("test_xsess_services: PASS");
   return 0;
 }

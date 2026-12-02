@@ -13,6 +13,7 @@
 #   --mirror URL                Debian mirror (default: http://deb.debian.org/debian)
 #   --size-mb N                 Minimum ext2 image size in MiB (default: 4096; auto-grows to keep >=1536 MiB free)
 #   --nvk-icd-dir DIR           Optional dir containing HobbyOS NVK Vulkan ICD (.json + .so) for amd64
+#   --hbrdp-dir DIR             Optional dir containing hbrdpd + www/ (+ optional certs/, auth.db) to stage in /opt/hbrdp
 #   --verify-deb-amd64 PATH     Optional local google-chrome-stable_current_amd64.deb to dry-run verify deps
 #   --verify-deb-arm64 PATH     Optional local google-chrome-stable_current_arm64.deb to dry-run verify deps
 #   --no-tarball                Skip creating compressed .tar.zst rootfs archive
@@ -28,19 +29,23 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+
 ARCH_MODE="amd64"
 OUT_DIR="/var/tmp/hobbyos-chrome-rootfs"
 MIRROR="http://deb.debian.org/debian"
 MIN_SIZE_MB=4096
 FREE_HEADROOM_MB=1536
 NVK_ICD_DIR=""
+HBRDP_DIR=""
 VERIFY_DEB_AMD64=""
 VERIFY_DEB_ARM64=""
 MAKE_TARBALL=1
 KEEP_CHROOT=0
 
 usage() {
-  sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
   exit "${1:-0}"
 }
 
@@ -51,6 +56,7 @@ while [ $# -gt 0 ]; do
     --mirror) MIRROR="$2"; shift 2 ;;
     --size-mb) MIN_SIZE_MB="$2"; shift 2 ;;
     --nvk-icd-dir) NVK_ICD_DIR="$2"; shift 2 ;;
+    --hbrdp-dir) HBRDP_DIR="$2"; shift 2 ;;
     --verify-deb-amd64) VERIFY_DEB_AMD64="$2"; shift 2 ;;
     --verify-deb-arm64) VERIFY_DEB_ARM64="$2"; shift 2 ;;
     --no-tarball) MAKE_TARBALL=0; shift ;;
@@ -497,13 +503,78 @@ exec /usr/local/bin/hobbyos-run-as-hobby "$CHROME_BIN" "$@"
 EOF
   chmod 0755 "$root/usr/local/bin/hobbyos-launch-chrome"
 
+  # 10d. Stage HobbyOS Remote Desktop (hbrdpd) into /opt/hbrdp when provided or auto-detected
+  local hbrdp_bin_src="" hbrdp_www_src="" hbrdp_certs_src="" hbrdp_auth_src="" hbrdp_explicit=0
+  if [ -n "$HBRDP_DIR" ]; then
+    hbrdp_explicit=1
+    if [ -f "$HBRDP_DIR/hbrdpd" ]; then
+      hbrdp_bin_src="$HBRDP_DIR/hbrdpd"
+    elif [ -f "$HBRDP_DIR/out/hbrdpd" ]; then
+      hbrdp_bin_src="$HBRDP_DIR/out/hbrdpd"
+    else
+      echo "mk_debian13_rootfs: --hbrdp-dir $HBRDP_DIR missing hbrdpd" >&2
+      exit 1
+    fi
+    if [ -d "$HBRDP_DIR/www" ]; then
+      hbrdp_www_src="$HBRDP_DIR/www"
+    elif [ -d "$(dirname "$HBRDP_DIR")/www" ]; then
+      hbrdp_www_src="$(dirname "$HBRDP_DIR")/www"
+    fi
+    [ -d "$HBRDP_DIR/certs" ] && hbrdp_certs_src="$HBRDP_DIR/certs"
+    [ -f "$HBRDP_DIR/auth.db" ] && hbrdp_auth_src="$HBRDP_DIR/auth.db"
+  elif [ -f "$REPO_ROOT/src/user/hbrdp/out/hbrdpd" ] && [ -d "$REPO_ROOT/src/user/hbrdp/www" ]; then
+    hbrdp_bin_src="$REPO_ROOT/src/user/hbrdp/out/hbrdpd"
+    hbrdp_www_src="$REPO_ROOT/src/user/hbrdp/www"
+    [ -d "$REPO_ROOT/src/user/hbrdp/out/certs" ] && hbrdp_certs_src="$REPO_ROOT/src/user/hbrdp/out/certs"
+    [ -f "$REPO_ROOT/src/user/hbrdp/out/auth.db" ] && hbrdp_auth_src="$REPO_ROOT/src/user/hbrdp/out/auth.db"
+  fi
+
+  if [ -n "$hbrdp_bin_src" ]; then
+    local stage_hbrdp=1
+    if [ "$hbrdp_explicit" -eq 0 ]; then
+      # Auto-detected binary: only stage if ELF machine matches target arch (62=amd64, 183=arm64)
+      if ! python3 - "$hbrdp_bin_src" "$arch" <<'PY'
+import struct, sys
+path, arch = sys.argv[1], sys.argv[2]
+with open(path, "rb") as f:
+    hdr = f.read(20)
+if len(hdr) < 20 or hdr[:4] != b"\x7fELF":
+    sys.exit(1)
+em = struct.unpack("<H", hdr[18:20])[0]
+want = 62 if arch == "amd64" else (183 if arch == "arm64" else 0)
+sys.exit(0 if em == want else 1)
+PY
+      then
+        log "skipping auto-detected $hbrdp_bin_src (ELF arch != $arch)"
+        stage_hbrdp=0
+      fi
+    fi
+    if [ "$stage_hbrdp" -eq 1 ]; then
+      log "staging HobbyOS Remote Desktop (hbrdpd) into /opt/hbrdp"
+      mkdir -p "$root/opt/hbrdp/certs"
+      cp -f "$hbrdp_bin_src" "$root/opt/hbrdp/hbrdpd"
+      chmod 0755 "$root/opt/hbrdp/hbrdpd"
+      if [ -n "$hbrdp_www_src" ] && [ -d "$hbrdp_www_src" ]; then
+        rm -rf "$root/opt/hbrdp/www"
+        cp -a "$hbrdp_www_src" "$root/opt/hbrdp/www"
+      fi
+      if [ -n "$hbrdp_certs_src" ] && [ -d "$hbrdp_certs_src" ]; then
+        cp -a "$hbrdp_certs_src/." "$root/opt/hbrdp/certs/"
+      fi
+      if [ -n "$hbrdp_auth_src" ] && [ -f "$hbrdp_auth_src" ]; then
+        cp -f "$hbrdp_auth_src" "$root/opt/hbrdp/auth.db"
+        chmod 0644 "$root/opt/hbrdp/auth.db"
+      fi
+    fi
+  fi
+
   # 11. Desktop Services Supervisor (launched by XSESSION.BIN)
   cat > "$root/usr/local/libexec/hobbyos-session-services.sh" <<'EOF'
 #!/usr/bin/env bash
 # HobbyOS Desktop Services Supervisor (Gate C8, launched by XSESSION.BIN).
 #
 # Starts and supervises:
-#   System: dbus-daemon (--system), cupsd, cron
+#   System: dbus-daemon (--system), cupsd, cron, hbrdpd (Remote Desktop 8080/8443)
 #   User (uid=1000 hobby): dbus-daemon (--session), gnome-keyring-daemon
 #     (org.freedesktop.secrets unlocked), pulseaudio (ALSA + null fallback), dunst
 #
@@ -558,6 +629,7 @@ cleanup() {
   for pid in "${CHILD_PIDS[@]}"; do
     kill -KILL "$pid" 2>/dev/null || true
   done
+  rm -f /run/hbrdpd.pid
   exit 0
 }
 trap cleanup TERM INT HUP
@@ -598,6 +670,53 @@ if command -v cron >/dev/null 2>&1; then
     CHILD_PIDS+=($!)
     log "cron started"
   fi
+fi
+
+# 3b. HobbyOS Remote Desktop daemon (hbrdpd on HTTP 8080 / HTTPS 8443)
+if [ "${XSESS_NO_HBRDP:-0}" != "1" ]; then
+  hbrdp_running=0
+  if [ -r /run/hbrdpd.pid ]; then
+    hbrdp_old_pid="$(cat /run/hbrdpd.pid 2>/dev/null || true)"
+    if [ -n "$hbrdp_old_pid" ] && kill -0 "$hbrdp_old_pid" 2>/dev/null; then
+      hbrdp_running=1
+      log "hbrdpd already running (pid=$hbrdp_old_pid)"
+    else
+      rm -f /run/hbrdpd.pid
+    fi
+  fi
+  if [ "$hbrdp_running" -eq 0 ]; then
+    hbrdp_bin=""
+    for cand in /opt/hbrdp/hbrdpd /EXT/hbrdp/hbrdpd /CP/EXT/hbrdp/hbrdpd; do
+      if [ -x "$cand" ]; then
+        hbrdp_bin="$cand"
+        break
+      fi
+    done
+    if [ -n "$hbrdp_bin" ]; then
+      hbrdp_dir="$(dirname "$hbrdp_bin")"
+      hbrdp_www="$hbrdp_dir/www"
+      if [ ! -d "$hbrdp_www" ]; then
+        for wcand in /opt/hbrdp/www /EXT/hbrdp/www /CP/EXT/hbrdp/www; do
+          if [ -d "$wcand" ]; then
+            hbrdp_www="$wcand"
+            break
+          fi
+        done
+      fi
+      hbrdp_home="$(dirname "$hbrdp_dir")"
+      DISPLAY="$DISPLAY" HOME="$hbrdp_home" "$hbrdp_bin" \
+        --http-port 8080 --https-port 8443 \
+        --auth-db "$hbrdp_dir/auth.db" \
+        --www-dir "$hbrdp_www" \
+        >/var/log/hobbyos-hbrdpd.log 2>&1 &
+      hbrdp_pid=$!
+      printf '%s\n' "$hbrdp_pid" > /run/hbrdpd.pid
+      CHILD_PIDS+=("$hbrdp_pid")
+      log "hbrdpd ready (pid=$hbrdp_pid bin=$hbrdp_bin www=$hbrdp_www http=8080 https=8443)"
+    fi
+  fi
+else
+  log "hbrdpd disabled (XSESS_NO_HBRDP=1)"
 fi
 
 # 4. Session D-Bus (as uid=1000 hobby on /run/user/1000/bus)

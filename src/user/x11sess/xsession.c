@@ -365,6 +365,95 @@ static int path_exists(const char *path) {
   return stat(path, &st) == 0;
 }
 
+static int xs_stat_exists_cb(const char *path, void *ctx) {
+  (void)ctx;
+  return path_exists(path);
+}
+
+static void write_pid_file(const char *path, int pid) {
+  char buf[24];
+  int i = (int)sizeof(buf) - 1;
+  unsigned long u = (pid > 0) ? (unsigned long)pid : 0;
+  buf[i] = '\0';
+  buf[--i] = '\n';
+  do {
+    buf[--i] = (char)('0' + (u % 10));
+    u /= 10;
+  } while (u && i > 0);
+  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) return;
+  (void)write(fd, buf + i, (size_t)((int)sizeof(buf) - 1 - i));
+  close(fd);
+}
+
+/* Direct fallback launcher for hbrdpd when hobbyos-session-services.sh is not
+ * present (or did not start hbrdpd).  Skips if XSESS_NO_HBRDP=1 or if
+ * /run/hbrdpd.pid already exists. */
+static int start_hbrdp_fallback(void) {
+  int no_hbrdp = env_has(XSESS_OPT_NO_HBRDP, "1");
+  if (no_hbrdp) {
+    log_s("hbrdpd disabled (" XSESS_OPT_NO_HBRDP "=1)");
+    return -1;
+  }
+  int pid_exists = path_exists(XSESS_HBRDP_PID_FILE);
+  if (pid_exists) {
+    log_s("hbrdpd already managed (" XSESS_HBRDP_PID_FILE " present)");
+    return -1;
+  }
+
+  xs_hbrdp_spec_t spec;
+  if (!xs_hbrdp_select(no_hbrdp, pid_exists, xs_stat_exists_cb, NULL, &spec)) {
+    return -1;
+  }
+
+  char *argv[12];
+  if (xs_hbrdp_build_argv(&spec, argv, 12) <= 0) return -1;
+
+  /* Build a child environment with HOME=<spec.home_path> so hbrdpd finds
+   * <dir>/certs automatically without altering g_env for other apps. */
+  static char hbrdp_home_kv[64];
+  const char *pfx = "HOME=";
+  size_t plen = strlen(pfx);
+  size_t hlen = strlen(spec.home_path);
+  if (plen + hlen >= sizeof(hbrdp_home_kv)) return -1;
+  memcpy(hbrdp_home_kv, pfx, plen);
+  memcpy(hbrdp_home_kv + plen, spec.home_path, hlen + 1);
+
+  char *child_env[XSESS_MAX_ENV + 2];
+  int nenv = 0;
+  int replaced_home = 0;
+  for (int i = 0; i < g_nenv && nenv < XSESS_MAX_ENV; i++) {
+    if (strncmp(g_env[i], "HOME=", 5) == 0) {
+      child_env[nenv++] = hbrdp_home_kv;
+      replaced_home = 1;
+    } else {
+      child_env[nenv++] = g_env[i];
+    }
+  }
+  if (!replaced_home && nenv < XSESS_MAX_ENV + 1) {
+    child_env[nenv++] = hbrdp_home_kv;
+  }
+  child_env[nenv] = NULL;
+
+  ensure_dir("/run");
+  int pid = spawn_ex(spec.bin_path, argv, child_env, 0, 0);
+  if (pid < 0) {
+    print("[XSESS] note: cannot spawn hbrdpd ");
+    print(spec.bin_path);
+    print(" errno=");
+    print_dec(errno);
+    print("\n");
+    return -1;
+  }
+  write_pid_file(XSESS_HBRDP_PID_FILE, pid);
+  print("[XSESS] spawned hbrdpd ");
+  print(spec.bin_path);
+  print(" pid=");
+  print_dec(pid);
+  print(" (http=" XSESS_HBRDP_HTTP_PORT " https=" XSESS_HBRDP_HTTPS_PORT ")\n");
+  return pid;
+}
+
 static const char *pick_shell_bin(void) {
   if (path_exists(XSESS_SHELL_BIN)) return XSESS_SHELL_BIN;
   return XSESS_SHELL_FALLBACK;
@@ -613,6 +702,8 @@ int main(void) {
     fallback("X server died while starting desktop services");
   }
 
+  int hbrdp = start_hbrdp_fallback();
+
   int no_wm = env_has(XSESS_OPT_NO_WM, "1");
   int bg = -1, wm = -1, demo = -1;
   if (no_wm) {
@@ -625,6 +716,10 @@ int main(void) {
     wm = start(kWmPath, kWmArgs, 1);
     if (wm < 0) {
       stop_child("background", bg);
+      if (hbrdp > 0) {
+        stop_child("hbrdpd", hbrdp);
+        (void)unlink(XSESS_HBRDP_PID_FILE);
+      }
       stop_child("desktop services", services);
       stop_child("X server", server);
       fallback("window manager could not be started");
@@ -665,6 +760,10 @@ int main(void) {
     } else if (pid == demo) {
       describe_exit("demo client", pid, status);
       demo = -1;
+    } else if (pid == hbrdp) {
+      describe_exit("hbrdpd", pid, status);
+      hbrdp = -1;
+      (void)unlink(XSESS_HBRDP_PID_FILE);
     } else if (pid == services) {
       describe_exit("desktop services", pid, status);
       services = -1;
@@ -676,6 +775,10 @@ int main(void) {
   stop_child("demo client", demo);
   stop_child("window manager", wm);
   stop_child("background", bg);
+  if (hbrdp > 0) {
+    stop_child("hbrdpd", hbrdp);
+    (void)unlink(XSESS_HBRDP_PID_FILE);
+  }
   stop_child("desktop services", services);
   stop_child("X server", server);
   fallback(why);
