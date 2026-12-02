@@ -181,16 +181,21 @@ static int t_newfstatat(struct process *p, struct trap_frame *tf) {
 
 static int access_common(struct process *p, struct trap_frame *tf, int dirfd,
                          uint64_t upath, int mode) {
+  extern int linux_cred_check_perm(struct process *p, const struct k_stat *st,
+                                   int want_rwx, int use_real_ids)
+      __attribute__((weak));
   char abs[VFS_PATH_MAX];
   int o = t_owned(p, dirfd, upath, abs);
   if (o <= 0) return o < 0 ? ret(tf, o) : 0;
   if (mode & ~7) return ret(tf, -EINVAL);
-  int rc = tmpfs_access(abs, mode);
-  if (rc == TMPFS_EXTERNAL) {
-    struct k_stat ks;
-    rc = t_stat_external(p, abs, 1, &ks);
-    if (rc == 0 && (mode & 1) && (ks.st_mode & L_S_IFMT) != L_S_IFDIR &&
-        !(ks.st_mode & 0111))
+  struct k_stat ks;
+  int rc = tmpfs_stat(abs, 1, &ks);
+  if (rc == TMPFS_EXTERNAL) rc = t_stat_external(p, abs, 1, &ks);
+  if (rc == 0 && mode != 0) {
+    if (linux_cred_check_perm)
+      rc = linux_cred_check_perm(p, &ks, mode, 1);
+    else if ((mode & 1) && (ks.st_mode & L_S_IFMT) != L_S_IFDIR &&
+             !(ks.st_mode & 0111))
       rc = -EACCES;
   }
   return ret(tf, rc);

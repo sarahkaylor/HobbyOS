@@ -46,6 +46,9 @@ extern const struct l_sysent l_tab_thr[] __attribute__((weak));
 extern const struct l_sysent l_tab_tmr[] __attribute__((weak));
 extern const struct l_sysent l_tab_shm[] __attribute__((weak)); /* cp/x3 */
 extern const struct l_sysent l_tab_cons[] __attribute__((weak)); /* C0-console probe stress */
+extern const struct l_sysent l_tab_cred[] __attribute__((weak)); /* Gate C6a */
+extern const struct l_sysent l_tab_ns[] __attribute__((weak));   /* Gate C6b */
+extern const struct l_sysent l_tab_seccomp[] __attribute__((weak)); /* Gate C6c */
 /* cp/ext2 (src/kernel/ext2_compat.c): consulted FIRST, and its handlers may
    DECLINE (return 0) a number another table owns when the path/fd is not on
    the ext2 volume -- the search then continues below as if it were absent. */
@@ -157,12 +160,6 @@ static int l_core_gettid(struct process *p, struct trap_frame *tf) {
 
 static int l_core_getppid(struct process *p, struct trap_frame *tf) {
   tf->regs[0] = p ? (uint64_t)(int64_t)p->parent_pid : 0;
-  return 1;
-}
-
-static int l_core_getuid(struct process *p, struct trap_frame *tf) {
-  (void)p;
-  tf->regs[0] = 0;
   return 1;
 }
 
@@ -455,7 +452,7 @@ static int l_core_trapprof(struct process *p, struct trap_frame *tf) {
 #define L_WFI_TEST_ENT
 #endif
 
-static const struct l_sysent l_tab_core[] = { L_WFI_TEST_ENT {L_SYS_time, l_core_time, "time"}, {L_SYS_gettimeofday, l_core_gettimeofday, "gettimeofday"}, {L_SYS_nanosleep, l_core_nanosleep, "nanosleep"}, {L_SYS_clock_nanosleep, l_core_clock_nanosleep, "clock_nanosleep"}, {L_SYS_getpid, l_core_getpid, "getpid"}, {L_SYS_getppid, l_core_getppid, "getppid"}, {L_SYS_getuid, l_core_getuid, "getuid"}, {L_SYS_getgid, l_core_getuid, "getgid"}, {L_SYS_geteuid, l_core_getuid, "geteuid"}, {L_SYS_getegid, l_core_getuid, "getegid"}, {L_SYS_gettid, l_core_gettid, "gettid"}, {L_SYS_set_tid_address, l_core_set_tid, "set_tid_address"}, {L_SYS_sched_yield, l_core_yield, "sched_yield"},
+static const struct l_sysent l_tab_core[] = { L_WFI_TEST_ENT {L_SYS_time, l_core_time, "time"}, {L_SYS_gettimeofday, l_core_gettimeofday, "gettimeofday"}, {L_SYS_nanosleep, l_core_nanosleep, "nanosleep"}, {L_SYS_clock_nanosleep, l_core_clock_nanosleep, "clock_nanosleep"}, {L_SYS_getpid, l_core_getpid, "getpid"}, {L_SYS_getppid, l_core_getppid, "getppid"}, {L_SYS_gettid, l_core_gettid, "gettid"}, {L_SYS_set_tid_address, l_core_set_tid, "set_tid_address"}, {L_SYS_sched_yield, l_core_yield, "sched_yield"},
   L_SYSENT_END
 };
 
@@ -592,6 +589,9 @@ int linux_compat_dispatch(struct process *p, struct trap_frame *tf, uint64_t nr)
   static struct l_dc_ent l_dc[512];
   const struct l_sysent *const tables[] = {
     l_tab_core,
+    (const struct l_sysent *)l_tab_cred,
+    (const struct l_sysent *)l_tab_ns,
+    (const struct l_sysent *)l_tab_seccomp,
     (const struct l_sysent *)l_tab_fd,
     (const struct l_sysent *)l_tab_mem,
     (const struct l_sysent *)l_tab_proc,

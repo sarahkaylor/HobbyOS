@@ -101,6 +101,7 @@
 #include "vm.h"
 #include "vfs.h" /* cp/exec: VFS_PATH_MAX */
 #include "linux_exec.h"
+#include "linux_compat_cred.h"
 
 /* The layouts this file writes into guest memory.  A drift here corrupts a
    struct the guest then trusts, so lock them at compile time (docs §6, and the
@@ -217,6 +218,7 @@ void linux_compat_sig_slot_reset(struct process *p) {
   l_altstack[cs].ss_size = 0;
   l_altstack[cs].ss_flags = 0;
   l_altstack[cs].in_use = 0;
+  linux_cred_slot_reset(p);
 }
 
 /* C1-thr: a new THREAD (clone CLONE_THREAD) starts with its creator's signal
@@ -236,6 +238,7 @@ void linux_compat_sig_clone(struct process *creator, struct process *thr) {
   l_altstack[cs].ss_size = 0;
   l_altstack[cs].ss_flags = 0;
   l_altstack[cs].in_use = 0;
+  linux_cred_on_clone(creator, thr);
 }
 
 int linux_compat_sigflags_get(struct process *p, int sig) {
@@ -265,6 +268,7 @@ void linux_compat_sig_fork(struct process *parent, struct process *child) {
   for (int i = 0; i < HO_SIG_MAX; i++) l_sigflags[cs][i] = l_sigflags[gs][i];
   for (int i = 0; i < HO_SIG_MAX; i++) l_samask[cs][i] = l_samask[gs][i];
   l_altstack[cs] = l_altstack[ps];
+  linux_cred_on_fork(parent, child);
 }
 
 /* cp/exec: the signal state execve(2) resets (Linux flush_signal_handlers +
@@ -864,6 +868,16 @@ static int l_signal_one(struct trap_frame *tf, const char *op, int tgid,
   }
   /* M6/L46: tkill/tgkill name a TASK, kill names a process.  The direction
      decides which pending set holds the bit (see process_signal_directed). */
+  {
+    struct process *cur_s = current_process();
+    struct process *tgt = pid > 0 ? process_get_pcb(pid) : 0;
+    if (cur_s && tgt && tgt->state != PROC_STATE_FREE &&
+        tgt->state != PROC_STATE_EXITED &&
+        tgt->state != PROC_STATE_THREAD_DONE &&
+        !linux_cred_can_signal(cur_s, tgt, sig)) {
+      return l_ret(tf, -EPERM);
+    }
+  }
   int directed = (op[0] == 't'); /* "tkill" / "tgkill" vs "kill" */
   int rc = process_signal_directed(pid, sig, directed);
   l_sig_row(op, tgid, pid, sig, tf, rc);
@@ -954,6 +968,8 @@ static int l_rlimit_set(struct process *g, int resource, const linux_rlimit_t *n
   int rc = l_rlimit_get(g, resource, &cur);
   if (rc != 0) return rc;
   if (nr->rlim_cur > nr->rlim_max) return -EINVAL;
+  if (nr->rlim_max > cur.rlim_max && !linux_cred_capable(current_process(), L_CAP_SYS_RESOURCE))
+    return -EPERM;
   if (resource != L_RLIMIT_NOFILE) return 0;
   if (nr->rlim_max > (uint64_t)MAX_OPEN_FDS) return -EPERM;
   if (!g) return -ESRCH;
@@ -1111,7 +1127,8 @@ static int l_proc_umask(struct process *p, struct trap_frame *tf) {
    them.  stat() and access() read the same fill, and they must agree -- they
    did not while only the fd-based fill in fs.c carried the exec bits, and
    Files.isExecutable() stayed false for every file as a result. */
-static int l_access_check(struct process *p, uint64_t upath, int mode) {
+static int l_access_check_flags(struct process *p, uint64_t upath, int mode,
+                                int use_real_ids) {
   if (mode & ~7) return -EINVAL;
   char path[256];
   int r = l_copy_cstr(p, path, upath, sizeof path);
@@ -1119,12 +1136,11 @@ static int l_access_check(struct process *p, uint64_t upath, int mode) {
   struct k_stat ks;
   int err = 0;
   if (file_stat_path(p, path, &ks, &err) != 0) return -(err ? err : EIO);
-  if ((mode & 1) && !(ks.st_mode & 0111)) return -EACCES;
-  return 0;
+  return linux_cred_check_perm(p, &ks, mode, use_real_ids);
 }
 
 static int l_proc_access(struct process *p, struct trap_frame *tf) {
-  return l_ret(tf, l_access_check(p, l_arg(tf, 0), (int)l_argi(tf, 1)));
+  return l_ret(tf, l_access_check_flags(p, l_arg(tf, 0), (int)l_argi(tf, 1), 1));
 }
 
 static int l_proc_faccessat(struct process *p, struct trap_frame *tf) {
@@ -1135,7 +1151,22 @@ static int l_proc_faccessat(struct process *p, struct trap_frame *tf) {
   int r = l_copy_cstr(p, path, upath, sizeof path);
   if (r != 0) return l_ret(tf, r);
   if (path[0] != '/' && dirfd != L_AT_FDCWD) return l_ret(tf, -ENOTSUP);
-  return l_ret(tf, l_access_check(p, upath, mode));
+  return l_ret(tf, l_access_check_flags(p, upath, mode, 1));
+}
+
+static int l_proc_faccessat2(struct process *p, struct trap_frame *tf) {
+  int dirfd = (int)l_argi(tf, 0);
+  uint64_t upath = l_arg(tf, 1);
+  int mode = (int)l_argi(tf, 2);
+  int flags = (int)l_argi(tf, 3);
+  if (flags & ~(L_AT_EACCESS | L_AT_SYMLINK_NOFOLLOW | L_AT_EMPTY_PATH))
+    return l_ret(tf, -EINVAL);
+  char path[256];
+  int r = l_copy_cstr(p, path, upath, sizeof path);
+  if (r != 0) return l_ret(tf, r);
+  if (path[0] != '/' && dirfd != L_AT_FDCWD) return l_ret(tf, -ENOTSUP);
+  return l_ret(tf, l_access_check_flags(p, upath, mode,
+                                        (flags & L_AT_EACCESS) == 0));
 }
 
 /* ---- process_vm_readv / process_vm_writev (cp/sys) ---------------------
@@ -1277,6 +1308,15 @@ static struct process *l_pcb_of(struct process *p, int pid, int *err) {
 static int l_proc_prctl(struct process *p, struct trap_frame *tf) {
   int op = (int)l_argi(tf, 0);
   uint64_t a2 = l_arg(tf, 1);
+  uint64_t a3 = l_arg(tf, 2);
+  uint64_t a4 = l_arg(tf, 3);
+  uint64_t a5 = l_arg(tf, 4);
+
+  {
+    int64_t cred_ret = 0;
+    if (linux_cred_prctl(p, op, a2, a3, a4, a5, &cred_ret))
+      return l_ret(tf, (int)cred_ret);
+  }
 
   switch (op) {
   case L_PR_SET_NAME: {
@@ -1795,5 +1835,6 @@ const struct l_sysent l_tab_proc[] = { {L_SYS_rt_sigaction, l_proc_rt_sigaction,
   /* cp/sys */
   {L_SYS_process_vm_readv, l_proc_process_vm_readv, "process_vm_readv"},
   {L_SYS_process_vm_writev, l_proc_process_vm_writev, "process_vm_writev"},
+  {L_SYS_faccessat2, l_proc_faccessat2, "faccessat2"},
   L_SYSENT_END
 };

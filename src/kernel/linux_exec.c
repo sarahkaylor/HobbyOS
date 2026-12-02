@@ -49,6 +49,7 @@
 #include "kline.h"
 #include "kmem.h"
 #include "linux_compat.h"
+#include "linux_compat_cred.h"
 #include "linux_syscall.h"
 #include "net.h"
 #include "process.h"
@@ -670,8 +671,34 @@ int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
 
   /* 3. the image, through "#!" */
   struct lx_image im = {0, 0, 0}, ii = {0, 0, 0};
+  uint32_t exec_mode = 0755, exec_uid = 0, exec_gid = 0;
+  int have_exec_stat = 0;
   int depth = 0;
   for (;;) {
+    /* Capture mode/uid/gid & verify execute permission on the binary. */
+    {
+      struct k_stat est;
+      int esrc = -1;
+      char st_abs[VFS_PATH_MAX];
+      for (int si = 0; si < VFS_PATH_MAX; si++) {
+        st_abs[si] = abs[si];
+        if (!abs[si]) break;
+      }
+      st_abs[VFS_PATH_MAX - 1] = 0;
+      if (tmpfs_owns(st_abs)) esrc = tmpfs_stat(st_abs, 1, &est);
+      else if (ext2v_owns(st_abs)) esrc = ext2v_stat(st_abs, 1, &est);
+      else esrc = vfs_stat(st_abs, 1, &est);
+      if (esrc == 0) {
+        int prc = linux_cred_check_perm(cur, &est, L_CRED_X_OK, 0);
+        if (prc != 0) { rc = prc; goto fail_pre; }
+        /* S_ISUID/S_ISGID applies to the first (or final ELF) binary; Linux
+           ignores setuid on #! scripts (depth == 0 script -> interpreter). */
+        exec_mode = est.st_mode;
+        exec_uid = est.st_uid;
+        exec_gid = est.st_gid;
+        have_exec_stat = 1;
+      }
+    }
     rc = lx_read_file(abs, &im);
     if (rc != 0) goto fail_pre;
     if (im.size >= 4 && im.buf[0] == 0x7f && im.buf[1] == 'E' &&
@@ -779,6 +806,9 @@ int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
   /* 9. the state Linux resets / keeps */
   lx_pcb_blobs(grp, cur, &args);
   linux_compat_sig_exec(cur);
+  linux_cred_on_exec(cur, have_exec_stat ? exec_mode : 0755u,
+                     have_exec_stat ? exec_uid : 0u,
+                     have_exec_stat ? exec_gid : 0u);
   lx_set_name(cur, abs);
   if (grp != cur) lx_set_name(grp, abs);
   set_exe_path(cur, abs);

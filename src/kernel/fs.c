@@ -1333,6 +1333,20 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
    * it that leaves /tmp hands back the redirected path, which then takes the
    * ext2 / FAT16 / NFS routes below. */
   /* Dispatch regular files & directories through the unified kernel VFS. */
+  if (cur && (cur->abi_flags & PROC_FLAG_LINUX_ABI)) {
+    extern int linux_cred_open_check(struct process *p, const char *abs_path,
+                                     int flags) __attribute__((weak));
+    if (linux_cred_open_check) {
+      int perm_rc = linux_cred_open_check(current_process(),
+                                          f->path[0] ? f->path : filename,
+                                          flags);
+      if (perm_rc != 0) {
+        f->type = FILE_TYPE_EMPTY;
+        f->ref_count = 0;
+        return perm_rc;
+      }
+    }
+  }
   int orc = vfs_open(f->path[0] ? f->path : filename, flags, mode, f);
   if (orc != 0) {
     f->vfs_mnt = 0;

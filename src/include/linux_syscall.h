@@ -128,6 +128,8 @@
 #define L_SYS_times 100
 #define L_SYS_getuid 102
 #define L_SYS_getgid 104
+#define L_SYS_setuid 105
+#define L_SYS_setgid 106
 #define L_SYS_geteuid 107
 #define L_SYS_getegid 108
 #define L_SYS_setpgid 109
@@ -138,8 +140,20 @@
    anchor (process_group) and SAY SO in linux_compat_proc.c rather than
    growing a second, fake pgid table. */
 #define L_SYS_setsid 112
+#define L_SYS_setreuid 113
+#define L_SYS_setregid 114
+#define L_SYS_getgroups 115
+#define L_SYS_setgroups 116
+#define L_SYS_setresuid 117
+#define L_SYS_getresuid 118
+#define L_SYS_setresgid 119
+#define L_SYS_getresgid 120
 #define L_SYS_getpgid 121
+#define L_SYS_setfsuid 122
+#define L_SYS_setfsgid 123
 #define L_SYS_getsid 124
+#define L_SYS_capget 125
+#define L_SYS_capset 126
 /* sigaltstack(2) and setrlimit(2) sit in the same 100..200 band as the rest
    of the identity/limit rows on x86_64 (131 / 160). */
 #define L_SYS_sigaltstack 131
@@ -155,6 +169,7 @@
 #define L_SYS_prctl 157
 #define L_SYS_arch_prctl 158
 #define L_SYS_setrlimit 160
+#define L_SYS_chroot 161
 #define L_SYS_gettid 186
 /* tkill(2): musl's raise() uses tkill(tid, sig), not tgkill — an ENOSYS here
    makes raise()/abort() silently do nothing. */
@@ -209,6 +224,7 @@
 #define L_SYS_faccessat 269
 #define L_SYS_pselect6 270
 #define L_SYS_ppoll 271
+#define L_SYS_unshare 272
 #define L_SYS_set_robust_list 273
 #define L_SYS_get_robust_list 274
 #define L_SYS_splice 275
@@ -227,6 +243,7 @@
 #define L_SYS_pwritev 296
 #define L_SYS_prlimit64 302
 #define L_SYS_getcpu 309
+#define L_SYS_seccomp 317
 #define L_SYS_getrandom 318
 #define L_SYS_memfd_create 319
 /* membarrier(2): glibc's malloc() uses MEMBARRIER_CMD_PRIVATE_EXPEDITED and
@@ -323,6 +340,7 @@
 #define L_S_IFLNK 0120000
 #define L_S_IFIFO 0010000
 #define L_S_ISUID 0004000
+#define L_S_ISGID 0002000
 
 /* --- fcntl (docs §3) -------------------------------------------------- */
 #define L_F_DUPFD 0
@@ -339,6 +357,8 @@
 #define L_SIGWINCH 28
 #define L_SIGKILL 9
 #define L_SIGSTOP 19
+#define L_SIGSYS  31
+#define L_SYS_SECCOMP 1
 #define L_SA_SIGINFO 0x4
 #define L_SA_RESTART 0x10000000
 
@@ -370,6 +390,7 @@
 
 /* --- *at() flags (newfstatat / faccessat / readlinkat) ------------------ */
 #define L_AT_SYMLINK_NOFOLLOW 0x100
+#define L_AT_EACCESS 0x200
 #define L_AT_EMPTY_PATH 0x1000
 
 /* --- prctl(2) options and shapes (linux/prctl.h) ------------------------- */
@@ -379,8 +400,16 @@
 #define L_PR_GET_PDEATHSIG 2
 #define L_PR_GET_DUMPABLE 3
 #define L_PR_SET_DUMPABLE 4
+#define L_PR_GET_KEEPCAPS 7
+#define L_PR_SET_KEEPCAPS 8
 #define L_PR_SET_NAME 15
 #define L_PR_GET_NAME 16
+#define L_PR_GET_SECCOMP 21
+#define L_PR_SET_SECCOMP 22
+#define L_PR_CAPBSET_READ 23
+#define L_PR_CAPBSET_DROP 24
+#define L_PR_SET_NO_NEW_PRIVS 38
+#define L_PR_GET_NO_NEW_PRIVS 39
 /* The kernel's `comm` is 16 bytes INCLUDING the NUL: PR_SET_NAME truncates to
   15 characters and PR_GET_NAME always writes all 16 bytes. */
 #define L_PR_NAME_LEN 16
