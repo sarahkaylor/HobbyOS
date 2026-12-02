@@ -772,11 +772,21 @@ static inline void proc_set_free_locked(struct process *q) {
  * detect when a slot has been freed and handed to a new process or thread. */
 static uint32_t pid_alloc_seq[MAX_PROCESSES];
 
+static inline void proc_hint_live(int pid) {
+  if (pid >= 0 && pid < MAX_PROCESSES) {
+    uint64_t bit = 1ull << (pid & 63);
+    int w = pid >> 6;
+    if (!(__atomic_load_n(&proc_live_mask[w], __ATOMIC_RELAXED) & bit))
+      __atomic_fetch_or(&proc_live_mask[w], bit, __ATOMIC_RELEASE);
+  }
+}
+
 static inline void proc_alloc_leader_locked(struct process *q) {
   if (q->state == PROC_STATE_FREE)
     __atomic_add_fetch(&g_live_proc_count, 1, __ATOMIC_RELAXED);
   q->is_thread = 0;
   q->state = PROC_STATE_ALLOCATED;
+  proc_hint_live(q->pid);
   if (q->pid > 0 && q->pid < MAX_PROCESSES) {
     if (++pid_alloc_seq[q->pid] == 0) pid_alloc_seq[q->pid] = 1;
   }
@@ -2679,7 +2689,13 @@ static inline int process_expire_slot_locked(int i, uint64_t current_us,
       futex_trace_note(&ev);
     }
     proc_table[i].futex_uaddr = 0;
+    proc_table[i].futex_phys = 0;
     proc_table[i].wake_ms = 0;
+    {
+      extern void linux_compat_futex_timeout_locked(int pid) __attribute__((weak));
+      if (linux_compat_futex_timeout_locked)
+        linux_compat_futex_timeout_locked(i);
+    }
     proc_mark_ready(&proc_table[i]);
   }
   if (first && *first < 0) *first = i;
@@ -3292,16 +3308,19 @@ void sched_enqueue_ready(struct process *p) {
   int lc_valid = (lc >= 0 && lc < MAX_CPUS && (allowed & (1ULL << (uint32_t)lc)));
   uint32_t lc_nr = 0;
 
-  /* 1. Best case: last_cpu is IDLE and has an empty runqueue (warm cache + 0 latency). */
+  uint32_t self = get_cpuid();
+  /* 1. Warm wakeup locality: keep cache-hot last_cpu when it is IDLE with an
+   *    empty runqueue (warm cache + 0 latency) or when last_cpu == self with
+   *    <= 1 queued (sync-wake handoff on the waker's CPU, zero IPI bounce). */
   if (lc_valid) {
     int lc_idle = (__atomic_load_n(&cpu_current_pids[lc], __ATOMIC_RELAXED) < 0);
     lc_nr = __atomic_load_n(&rq[lc].nr_running, __ATOMIC_RELAXED);
-    if (lc_idle && lc_nr == 0)
+    if ((lc_idle && lc_nr == 0) || (lc == (int)self && lc_nr <= 1))
       target = lc;
   }
 
-  /* 2. Prefer any IDLE online allowed CPU ahead of a BUSY last_cpu so woken
-   *    IPC/Mojo pipeline peers start immediately instead of queuing behind the waker. */
+  /* 2. Prefer any IDLE online allowed CPU when last_cpu is a different busy
+   *    CPU (or fresh task / queued overflow) so woken peers start immediately. */
   if (target < 0) {
     uint8_t allow_list[MAX_CPUS];
     uint32_t n_allow = 0;
@@ -3310,7 +3329,6 @@ void sched_enqueue_ready(struct process *p) {
         allow_list[n_allow++] = (uint8_t)c;
     }
     if (n_allow > 0) {
-      uint32_t self = get_cpuid();
       uint32_t rot = (self + 1u + (uint32_t)p->pid) % n_allow;
       for (uint32_t k = 0; k < n_allow; k++) {
         uint32_t c = allow_list[(rot + k) % n_allow];
@@ -9489,6 +9507,7 @@ static struct process *thread_alloc_common(struct process *caller, int *err) {
   }
   struct process *t = &proc_table[pid];
   t->state = PROC_STATE_ALLOCATED;
+  proc_hint_live(pid);
   t->sys_ring_at = 0;
 #ifdef RW_SC_RING
   t->sc_hist_at = 0;
@@ -10082,28 +10101,36 @@ int process_futex(struct process *caller, struct trap_frame *tf, uint64_t uaddr,
     ev.val = (uint32_t)val;
     ev.bitset = 0xffffffffu;
     uint64_t flags = spinlock_acquire_irqsave(&proc_lock);
-    for (int i = 0; i < MAX_PROCESSES && woke < val; i++) {
-      struct process *m = &proc_table[i];
-      if (m->state != PROC_STATE_FUTEX)
-        continue;
-      int match = (m->tgid == grp->pid && m->futex_uaddr == uaddr) ||
-                  (spa != 0 && m->futex_phys == spa
+    for (int wi = 0; wi < PROC_HINT_WORDS && woke < val; wi++) {
+      uint64_t lm = __atomic_load_n(&proc_live_mask[wi], __ATOMIC_ACQUIRE);
+      while (lm && woke < val) {
+        int b = __builtin_ctzll(lm);
+        lm &= lm - 1;
+        int i = (wi << 6) + b;
+        if (i >= MAX_PROCESSES)
+          continue;
+        struct process *m = &proc_table[i];
+        if (m->state != PROC_STATE_FUTEX)
+          continue;
+        int match = (m->tgid == grp->pid && m->futex_uaddr == uaddr) ||
+                    (spa != 0 && m->futex_phys == spa
 #ifdef __x86_64__
-                   && !(m->abi_flags & PROC_FLAG_LINUX_ABI)
+                     && !(m->abi_flags & PROC_FLAG_LINUX_ABI)
 #endif
-                  );
-      if (!match)
-        continue;
-      m->futex_uaddr = 0;
-      m->futex_phys = 0;
-      m->wake_ms = 0;
-      m->context[0] = 0; /* resume value: 0 on wake */
-      proc_mark_ready(m);
-      if (woke < 4) {
-        ev.woke_pids[woke] = m->pid;
-        ev.nwoke = (uint8_t)(woke + 1);
+                    );
+        if (!match)
+          continue;
+        m->futex_uaddr = 0;
+        m->futex_phys = 0;
+        m->wake_ms = 0;
+        m->context[0] = 0; /* resume value: 0 on wake */
+        proc_mark_ready(m);
+        if (woke < 4) {
+          ev.woke_pids[woke] = m->pid;
+          ev.nwoke = (uint8_t)(woke + 1);
+        }
+        woke++;
       }
-      woke++;
     }
     if (spa != 0 && woke < val) {
       extern int l_thr_futex_wake_shared_locked(uint64_t phys_addr,
@@ -10115,7 +10142,10 @@ int process_futex(struct process *caller, struct trap_frame *tf, uint64_t uaddr,
       }
     }
     spinlock_release_irqrestore(&proc_lock, flags);
-    if (woke > 0) sched_wake_idle_cpu();
+    if (woke == 1 && ev.nwoke >= 1)
+      sched_wake_sync(ev.woke_pids[0]);
+    else if (woke > 0)
+      sched_wake_idle_cpus(woke);
     ev.as = spa ? 0 : (uint64_t)(uintptr_t)grp->as;
     ev.uaddr = spa ? spa : uaddr;
     ev.woke = woke;

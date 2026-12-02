@@ -142,45 +142,75 @@ struct l_thr_slot {
   uint32_t waits;           /* diagnostics: parks / wakes */
   uint32_t wakes;
   uint32_t park_seq;        /* L87: [CWV] sequence of the last park */
-  uint16_t fx_b;            /* C1-k7: l_fx_cnt bucket counted for uaddr */
-  uint8_t fx_on;            /*        ... 1 while counted */
+  uint16_t fx_b;            /* C1-k7: l_fx_cnt & l_fx_head bucket index */
+  uint8_t fx_on;            /*        ... 1 while counted & linked in bucket */
+  int16_t fx_prev;          /* intrusive FIFO prev slot in bucket (0 = head) */
+  int16_t fx_next;          /* intrusive FIFO next slot in bucket (0 = tail) */
 };
 
 static struct l_thr_slot l_thr[MAX_PROCESSES];
 
 /* ---- C1-k7 (docs/cp-k7.md §5): the no-waiter FUTEX_WAKE fast path ------
  *
- * A FUTEX_WAKE took proc_lock and scanned all 512 slots even when nobody
- * waits on the word -- the common case for a lock or condvar release whose
- * waiter count is not exact.  l_fx_cnt[b] counts the slots whose queue key
- * (as, uaddr) hashes to bucket b, plus WAITs between their pre-count and the
- * park.  A WAIT counts itself (a locked RMW: a full barrier) BEFORE it
- * compares the word; a WAKE fences after the caller's store to the word and
- * then reads the count.  So either the WAKE sees the count (and takes the
- * locked path, which serialises with the WAIT on proc_lock) or the WAIT sees
- * the new word value (and returns EAGAIN): no wake is lost.  The count may
- * over-count (a stale key after a timeout, a hash collision): that only
- * sends the WAKE down the locked path.  Every write of a slot's uaddr goes
- * through l_fx_key_set. */
+ * A FUTEX_WAKE took proc_lock and scanned all MAX_PROCESSES slots even when
+ * nobody waits on the word -- or when 1-2 waiters exist.  l_fx_cnt[b] counts
+ * the slots whose queue key (as, uaddr) hashes to bucket b, plus WAITs between
+ * their pre-count and the park.  l_fx_head[b]/l_fx_tail[b] maintain an
+ * intrusive FIFO doubly-linked list of every queued slot in bucket b (under
+ * proc_lock), so WAKE / REQUEUE / PI handoff walk only the waiters in bucket b
+ * instead of scanning all 2,048 slots under IRQ-off proc_lock.  Every write of
+ * a slot's uaddr goes through l_fx_key_set (called with proc_lock held). */
 #define L_FX_BUCKETS 256
 static uint64_t l_fx_fast_wakes; /* diagnostics: WAKEs answered by the fast path */
 static volatile uint32_t l_fx_cnt[L_FX_BUCKETS] __attribute__((aligned(64)));
+static int16_t l_fx_head[L_FX_BUCKETS];
+static int16_t l_fx_tail[L_FX_BUCKETS];
 static inline uint32_t l_fx_hash(struct addr_space *as, uint64_t uaddr) {
   uint64_t h = (uaddr >> 2) ^ ((uint64_t)(uintptr_t)as >> 4);
   h *= 0x9E3779B97F4A7C15ULL;
   return (uint32_t)(h >> 56); /* 0..255 */
 }
 static void l_fx_key_set(struct l_thr_slot *sl, struct addr_space *as, uint64_t uaddr) {
+  int16_t idx = (int16_t)(sl - l_thr);
   if (sl->fx_on) {
-    __atomic_sub_fetch(&l_fx_cnt[sl->fx_b], 1u, __ATOMIC_SEQ_CST);
+    uint16_t ob = sl->fx_b;
+    int16_t pr = sl->fx_prev;
+    int16_t nx = sl->fx_next;
+    if (pr > 0) l_thr[pr].fx_next = nx;
+    else l_fx_head[ob] = nx;
+    if (nx > 0) l_thr[nx].fx_prev = pr;
+    else l_fx_tail[ob] = pr;
+    sl->fx_prev = 0;
+    sl->fx_next = 0;
+    __atomic_sub_fetch(&l_fx_cnt[ob], 1u, __ATOMIC_SEQ_CST);
     sl->fx_on = 0;
   }
   sl->as = as;
   sl->uaddr = uaddr;
-  if (uaddr) {
-    sl->fx_b = (uint16_t)l_fx_hash(as, uaddr);
-    __atomic_add_fetch(&l_fx_cnt[sl->fx_b], 1u, __ATOMIC_SEQ_CST);
+  if (uaddr && idx > 0 && idx < MAX_PROCESSES) {
+    uint16_t nb = (uint16_t)l_fx_hash(as, uaddr);
+    sl->fx_b = nb;
+    int16_t old_tail = l_fx_tail[nb];
+    sl->fx_prev = old_tail;
+    sl->fx_next = 0;
+    if (old_tail > 0) l_thr[old_tail].fx_next = idx;
+    else l_fx_head[nb] = idx;
+    l_fx_tail[nb] = idx;
+    __atomic_add_fetch(&l_fx_cnt[nb], 1u, __ATOMIC_SEQ_CST);
     sl->fx_on = 1;
+  }
+}
+
+/* Called by process_expire_slot_locked() under proc_lock when a FUTEX waiter
+ * times out so l_fx_cnt[b] and l_fx_head[b] stay clean immediately (keeping
+ * future uncontended FUTEX_WAKE calls on the lock-free fast path). */
+void linux_compat_futex_timeout_locked(int pid);
+void linux_compat_futex_timeout_locked(int pid) {
+  if (pid <= 0 || pid >= MAX_PROCESSES) return;
+  struct l_thr_slot *s = &l_thr[pid];
+  if (s->fx_on) {
+    l_fx_key_set(s, s->as, 0);
+    s->pi = 0;
   }
 }
 
@@ -192,14 +222,23 @@ static int l_thr_slot_of(struct process *p, int create) {
   if (!s->used) {
     if (!create)
       return -1;
-    s->used = 1;
+    if (s->fx_on) {
+      uint64_t f = spinlock_acquire_irqsave(&proc_lock);
+      l_fx_key_set(s, 0, 0);
+      spinlock_release_irqrestore(&proc_lock, f);
+    } else {
+      s->as = 0;
+      s->uaddr = 0;
+      s->fx_prev = 0;
+      s->fx_next = 0;
+    }
     s->owner = p;
-    l_fx_key_set(s, 0, 0);
     s->bitset = 0;
     s->robust_head = 0;
     s->pi = 0;
     s->waits = 0;
     s->wakes = 0;
+    __atomic_store_n(&s->used, 1, __ATOMIC_RELEASE);
   }
   return i;
 }
@@ -1322,17 +1361,32 @@ static int l_futex_wake_locked(struct addr_space *as, uint64_t uaddr,
     return 0;
   }
   int woke = 0;
-  for (int i = 1; i < MAX_PROCESSES && (uint32_t)woke < val; i++) {
+  uint32_t b = l_fx_hash(as, uaddr);
+  for (int16_t i = l_fx_head[b]; i > 0 && (uint32_t)woke < val;) {
     struct l_thr_slot *s = &l_thr[i];
-    if (!l_futex_queued_locked(i, as, uaddr))
+    int16_t next = s->fx_next;
+    /* Lazily unlink stale entries (e.g. direct PCB state flips in tests). */
+    if (!s->used || !s->owner || s->owner->state != PROC_STATE_FUTEX ||
+        s->owner->futex_uaddr != s->uaddr) {
+      l_fx_key_set(s, s->as, 0);
+      i = next;
       continue;
-    if ((s->bitset & bitset) == 0)
+    }
+    if (s->uaddr != uaddr || s->as != as) {
+      i = next;
       continue;
+    }
+    if ((s->bitset & bitset) == 0) {
+      i = next;
+      continue;
+    }
     /* A PI waiter may ONLY be woken by an ownership handoff (see the PI note
        below): waking it with 0 here would make glibc believe it holds a lock
        nobody granted.  glibc never issues a plain FUTEX_WAKE on a PI word. */
-    if (s->pi)
+    if (s->pi) {
+      i = next;
       continue;
+    }
     struct process *p = s->owner;
     l_fx_key_set(s, s->as, 0);
     s->wakes++;
@@ -1353,6 +1407,7 @@ static int l_futex_wake_locked(struct addr_space *as, uint64_t uaddr,
       }
     }
     woke++;
+    i = next;
   }
   if (ev) {
     ev->as = (uint64_t)(uintptr_t)as;
@@ -1380,13 +1435,23 @@ static int l_futex_requeue_locked(struct addr_space *as1, uint64_t uaddr1,
                                   struct addr_space *as2, uint64_t uaddr2,
                                   uint32_t nr) {
   int moved = 0;
-  for (int i = 1; i < MAX_PROCESSES && (uint32_t)moved < nr; i++) {
-    if (!l_futex_queued_locked(i, as1, uaddr1))
-      continue;
-    l_fx_key_set(&l_thr[i], as2, uaddr2);
-    l_thr[i].owner->futex_uaddr = uaddr2;
-    l_thr[i].owner->futex_phys = (as2 == 0) ? uaddr2 : 0;
-    moved++;
+  uint32_t b1 = l_fx_hash(as1, uaddr1);
+  /* Snapshot current tail so same-bucket hash collisions (b1 == b2) or
+   * self-requeue never revisit freshly re-appended nodes. */
+  int16_t end_slot = l_fx_tail[b1];
+  for (int16_t i = l_fx_head[b1]; i > 0 && (uint32_t)moved < nr;) {
+    int16_t next = l_thr[i].fx_next;
+    int is_last = (i == end_slot);
+    if (l_futex_queued_locked(i, as1, uaddr1)) {
+      if (as1 != as2 || uaddr1 != uaddr2) {
+        l_fx_key_set(&l_thr[i], as2, uaddr2);
+        l_thr[i].owner->futex_uaddr = uaddr2;
+        l_thr[i].owner->futex_phys = (as2 == 0) ? uaddr2 : 0;
+      }
+      moved++;
+    }
+    if (is_last) break;
+    i = next;
   }
   return moved;
 }
@@ -1448,7 +1513,8 @@ static uint32_t futxw_word(struct process *p, uint64_t uaddr) {
 
 static int futxw_waiters(struct addr_space *as, uint64_t uaddr) {
   int n = 0;
-  for (int i = 1; i < MAX_PROCESSES; i++)
+  uint32_t b = l_fx_hash(as, uaddr);
+  for (int16_t i = l_fx_head[b]; i > 0; i = l_thr[i].fx_next)
     if (l_futex_queued_locked(i, as, uaddr)) n++;
   return n;
 }
@@ -1622,7 +1688,8 @@ static uint32_t l_pi_cas(uint64_t uaddr, uint32_t expect, uint32_t desire) {
    Caller holds proc_lock. */
 static int l_pi_other_waiter_locked(int skip, struct addr_space *as,
                                     uint64_t uaddr) {
-  for (int i = 1; i < MAX_PROCESSES; i++) {
+  uint32_t b = l_fx_hash(as, uaddr);
+  for (int16_t i = l_fx_head[b]; i > 0; i = l_thr[i].fx_next) {
     if (i == skip || !l_thr[i].used || !l_thr[i].pi)
       continue;
     if (l_futex_queued_locked(i, as, uaddr))
@@ -1641,7 +1708,8 @@ static int l_pi_other_waiter_locked(int skip, struct addr_space *as,
 static int l_pi_handoff_locked(struct addr_space *as, uint64_t uaddr,
                                uint32_t expect, int keep_owner_died) {
   int w = -1;
-  for (int i = 1; i < MAX_PROCESSES; i++) {
+  uint32_t b = l_fx_hash(as, uaddr);
+  for (int16_t i = l_fx_head[b]; i > 0; i = l_thr[i].fx_next) {
     if (!l_thr[i].used || !l_thr[i].pi)
       continue;
     if (l_futex_queued_locked(i, as, uaddr)) {
@@ -2751,7 +2819,7 @@ static int l_thr_futex(struct process *p, struct trap_frame *tf) {
        so native process_futex waiters parked on futex_phys are checked too. */
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (as != 0 &&
-        __atomic_load_n(&l_fx_cnt[l_fx_hash(as, key_uaddr)], __ATOMIC_RELAXED) == 0) {
+        __atomic_load_n(&l_fx_cnt[l_fx_hash(as, key_uaddr)], __ATOMIC_SEQ_CST) == 0) {
       struct futex_ev ev = {0};
       ev.op = FTR_WAKE;
       ev.pid = p->pid;
@@ -2788,21 +2856,29 @@ static int l_thr_futex(struct process *p, struct trap_frame *tf) {
     int woke = l_futex_wake_locked(as, key_uaddr, val, bitset, &ev);
     if (as == 0 && (uint32_t)woke < val) {
       /* Gate C2/C7: also wake native HobbyOS process_futex waiters parked
-         on the same MAP_SHARED physical futex word (e.g. XHOBBY.BIN). */
-      for (int i = 0; i < MAX_PROCESSES && (uint32_t)woke < val; i++) {
-        struct process *m = process_get_pcb(i);
-        if (!m || m->state != PROC_STATE_FUTEX) continue;
-        if (m->futex_phys != key_uaddr || (m->abi_flags & PROC_FLAG_LINUX_ABI))
-          continue;
-        m->futex_uaddr = 0;
-        m->futex_phys = 0;
-        m->wake_ms = 0;
-        m->context[0] = 0;
-        proc_mark_ready(m);
-        if (ev.nwoke < 4) {
-          ev.woke_pids[ev.nwoke++] = m->pid;
+         on the same MAP_SHARED physical futex word (e.g. XHOBBY.BIN), using
+         proc_live_mask instead of scanning all MAX_PROCESSES slots. */
+      for (int wi = 0; wi < PROC_HINT_WORDS && (uint32_t)woke < val; wi++) {
+        uint64_t lm = __atomic_load_n(&proc_live_mask[wi], __ATOMIC_ACQUIRE);
+        while (lm && (uint32_t)woke < val) {
+          int b = __builtin_ctzll(lm);
+          lm &= lm - 1;
+          int i = (wi << 6) + b;
+          if (i >= MAX_PROCESSES) continue;
+          struct process *m = process_get_pcb(i);
+          if (!m || m->state != PROC_STATE_FUTEX) continue;
+          if (m->futex_phys != key_uaddr || (m->abi_flags & PROC_FLAG_LINUX_ABI))
+            continue;
+          m->futex_uaddr = 0;
+          m->futex_phys = 0;
+          m->wake_ms = 0;
+          m->context[0] = 0;
+          proc_mark_ready(m);
+          if (ev.nwoke < 4) {
+            ev.woke_pids[ev.nwoke++] = m->pid;
+          }
+          woke++;
         }
-        woke++;
       }
       ev.woke = woke;
       if (woke && ev.woke_pid < 0 && ev.nwoke > 0) ev.woke_pid = ev.woke_pids[0];
@@ -4890,7 +4966,9 @@ void linux_compat_signal_interrupt(struct process *t) {
     }
     l_sig_wake_row(t, sig, restarting ? "futex-sa-restart" : "futex",
                    t->futex_uaddr);
+    if (slot >= 0) l_fx_key_set(&l_thr[slot], l_thr[slot].as, 0);
     t->futex_uaddr = 0;
+    t->futex_phys = 0;
     t->wake_ms = 0;
     proc_mark_ready(t);
     return;
@@ -5118,6 +5196,117 @@ uint32_t linux_compat_pi_test_cas(uint32_t *word, uint32_t expect,
                                   uint32_t desire) {
   return l_pi_cas((uint64_t)(uintptr_t)word, expect, desire);
 }
+
+/* Unit-tier verification of the O(1) hash-bucketed futex wait queue:
+ * FIFO wake ordering, immediate timeout unlink clearing l_fx_cnt[b], and
+ * same-bucket hash-collision requeue without revisiting moved waiters. */
+int linux_compat_futex_bucket_selftest(void) {
+  int pids[3];
+  struct process *ps[3];
+  for (int k = 0; k < 3; k++) {
+    pids[k] = process_create();
+    if (pids[k] <= 0 || pids[k] >= MAX_PROCESSES) {
+      for (int j = 0; j < k; j++) process_free(pids[j]);
+      return -1;
+    }
+    ps[k] = process_get_pcb(pids[k]);
+    linux_compat_thr_slot_reset(ps[k]);
+  }
+  struct addr_space *fake_as = (struct addr_space *)(uintptr_t)0xdeadbeef0000ULL;
+  uint64_t uaddr1 = 0x70001000ULL;
+  uint32_t b1 = l_fx_hash(fake_as, uaddr1);
+  /* Find a distinct uaddr2 that hashes into the EXACT SAME bucket b1. */
+  uint64_t uaddr2 = 0;
+  for (uint64_t cand = uaddr1 + 4; cand < uaddr1 + 0x40000ULL; cand += 4) {
+    if (l_fx_hash(fake_as, cand) == b1) {
+      uaddr2 = cand;
+      break;
+    }
+  }
+  int rc = 0;
+  if (!uaddr2) { rc = -2; goto out; }
+
+  uint32_t cnt_before = __atomic_load_n(&l_fx_cnt[b1], __ATOMIC_SEQ_CST);
+  uint64_t flags = spinlock_acquire_irqsave(&proc_lock);
+
+  /* 1. Enqueue 3 waiters in order 0 -> 1 -> 2 on uaddr1. */
+  for (int k = 0; k < 3; k++) {
+    int sl = pids[k];
+    l_thr[sl].owner = ps[k];
+    l_thr[sl].used = 1;
+    l_thr[sl].bitset = L_FUTEX_BITSET_MATCH_ANY;
+    l_thr[sl].pi = 0;
+    ps[k]->state = PROC_STATE_FUTEX;
+    ps[k]->futex_uaddr = uaddr1;
+    l_fx_key_set(&l_thr[sl], fake_as, uaddr1);
+  }
+  if (__atomic_load_n(&l_fx_cnt[b1], __ATOMIC_SEQ_CST) != cnt_before + 3u) {
+    rc = -3;
+    goto unlock_out;
+  }
+
+  /* 2. FIFO wake of 1 waiter must wake ps[0], leaving ps[1] and ps[2]. */
+  struct futex_ev ev = {0};
+  int w1 = l_futex_wake_locked(fake_as, uaddr1, 1, L_FUTEX_BITSET_MATCH_ANY, &ev);
+  if (w1 != 1 || ev.nwoke != 1 || ev.woke_pids[0] != pids[0] ||
+      ps[0]->state != PROC_STATE_READY || ps[1]->state != PROC_STATE_FUTEX ||
+      __atomic_load_n(&l_fx_cnt[b1], __ATOMIC_SEQ_CST) != cnt_before + 2u) {
+    rc = -4;
+    goto unlock_out;
+  }
+
+  /* 3. Timeout cleanup on ps[1] must unlink immediately and decrement l_fx_cnt. */
+  ps[1]->futex_uaddr = 0;
+  ps[1]->state = PROC_STATE_READY;
+  linux_compat_futex_timeout_locked(pids[1]);
+  if (l_thr[pids[1]].fx_on != 0 ||
+      __atomic_load_n(&l_fx_cnt[b1], __ATOMIC_SEQ_CST) != cnt_before + 1u) {
+    rc = -5;
+    goto unlock_out;
+  }
+
+  /* 4. Re-enqueue ps[0] and ps[1] alongside ps[2] on uaddr1, then requeue all
+   *    3 to same-bucket colliding uaddr2 (verifies tail snapshot terminates). */
+  for (int k = 0; k < 2; k++) {
+    ps[k]->state = PROC_STATE_FUTEX;
+    ps[k]->futex_uaddr = uaddr1;
+    l_fx_key_set(&l_thr[pids[k]], fake_as, uaddr1);
+  }
+  int moved = l_futex_requeue_locked(fake_as, uaddr1, fake_as, uaddr2, 10);
+  if (moved != 3 ||
+      __atomic_load_n(&l_fx_cnt[b1], __ATOMIC_SEQ_CST) != cnt_before + 3u ||
+      ps[0]->futex_uaddr != uaddr2 || ps[1]->futex_uaddr != uaddr2 ||
+      ps[2]->futex_uaddr != uaddr2) {
+    rc = -6;
+    goto unlock_out;
+  }
+
+  /* 5. Wake on old uaddr1 must wake 0; wake all on uaddr2 must wake 3 and
+   *    restore l_fx_cnt[b1] == cnt_before. */
+  if (l_futex_wake_locked(fake_as, uaddr1, 10, L_FUTEX_BITSET_MATCH_ANY, 0) != 0) {
+    rc = -7;
+    goto unlock_out;
+  }
+  int w2 = l_futex_wake_locked(fake_as, uaddr2, 10, L_FUTEX_BITSET_MATCH_ANY, 0);
+  if (w2 != 3 ||
+      __atomic_load_n(&l_fx_cnt[b1], __ATOMIC_SEQ_CST) != cnt_before) {
+    rc = -8;
+    goto unlock_out;
+  }
+
+unlock_out:
+  for (int k = 0; k < 3; k++) {
+    l_fx_key_set(&l_thr[pids[k]], 0, 0);
+    l_thr[pids[k]].used = 0;
+    l_thr[pids[k]].owner = 0;
+    ps[k]->futex_uaddr = 0;
+    ps[k]->state = PROC_STATE_ALLOCATED;
+  }
+  spinlock_release_irqrestore(&proc_lock, flags);
+out:
+  for (int k = 0; k < 3; k++) process_free(pids[k]);
+  return rc;
+}
 #endif
 #else /* !__x86_64__ */
 /*
@@ -5160,5 +5349,6 @@ uint32_t linux_compat_pi_test_cas(uint32_t *word, uint32_t expect,
   (void)desire;
   return 0;
 }
+int linux_compat_futex_bucket_selftest(void) { return 0; }
 #endif
 #endif /* __x86_64__ */

@@ -297,6 +297,23 @@ static void test_process_futex_machine(void) {
   EXPECT_EQ(process_futex(leader, &tf, uaddr, 1, 1, 0), 0);
   w->state = PROC_STATE_READY;
 
+  /* Two waiters in the same group: partial wake (val=1) leaves one parked,
+     second wake drains the remaining waiter (validates proc_live_mask walk). */
+  int wid2 = process_create();
+  struct process *w2 = process_get_pcb(wid2);
+  w->tgid = lid;
+  w->state = PROC_STATE_FUTEX;
+  w->futex_uaddr = uaddr;
+  w2->tgid = lid;
+  w2->state = PROC_STATE_FUTEX;
+  w2->futex_uaddr = uaddr;
+  EXPECT_EQ(process_futex(leader, &tf, uaddr, 1, 1, 0), 1);
+  EXPECT_EQ((w->state == PROC_STATE_READY) + (w2->state == PROC_STATE_READY), 1);
+  EXPECT_EQ(process_futex(leader, &tf, uaddr, 1, 4, 0), 1);
+  EXPECT_EQ(w->state, PROC_STATE_READY);
+  EXPECT_EQ(w2->state, PROC_STATE_READY);
+  process_free(wid2);
+
   process_free(wid);
   process_free(lid);
 }

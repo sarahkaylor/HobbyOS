@@ -40,6 +40,7 @@ extern int linux_compat_pi_test_acquire(uint32_t *word, uint32_t pid,
 extern int linux_compat_pi_test_release(uint32_t *word, uint32_t pid);
 extern uint32_t linux_compat_pi_test_cas(uint32_t *word, uint32_t expect,
                                          uint32_t desire);
+extern int linux_compat_futex_bucket_selftest(void);
 
 static void test_pi_uncontended(void) {
   uint32_t w = 0;
@@ -119,6 +120,11 @@ static void test_pi_cas(void) {
   tests_run++;
 }
 
+static void test_futex_bucket_queue(void) {
+  EXPECT_EQ(linux_compat_futex_bucket_selftest(), 0);
+  tests_run++;
+}
+
 void linux_compat_pi_test_suite(void) {
   uart_puts("[PI] word state machine (LOCK_PI/TRYLOCK_PI/UNLOCK_PI)\n");
   test_pi_uncontended();
@@ -130,6 +136,7 @@ void linux_compat_pi_test_suite(void) {
   test_pi_release();
   test_pi_release_foreign();
   test_pi_cas();
+  test_futex_bucket_queue();
 }
 
 #endif /* KERNEL_MODE_UNIT_TEST */
