@@ -104,7 +104,7 @@ if [ "$OFFLINE" = "0" ]; then
   echo "[C1] curl-https:"
   curl -fsSLI --max-time 10 https://deb.debian.org/debian/dists/trixie/Release | head -n 3
   echo "[C1] apt-get update:"
-  apt-get -o APT::Sandbox::User=root -o Acquire::Languages=none update
+  apt-get -o Acquire::Languages=none update
 fi
 sync
 echo "[C1] === ALL PASS ==="

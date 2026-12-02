@@ -146,6 +146,8 @@
 #define L_SYS_getresuid 148
 #define L_SYS_setresgid 149
 #define L_SYS_getresgid 150
+#define L_SYS_setfsuid 151
+#define L_SYS_setfsgid 152
 #define L_SYS_times 153
 #define L_SYS_setpgid 154
 #define L_SYS_getpgid 155

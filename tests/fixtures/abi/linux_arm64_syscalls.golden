@@ -110,6 +110,8 @@ setresuid 147
 getresuid 148
 setresgid 149
 getresgid 150
+setfsuid 151
+setfsgid 152
 times 153
 setpgid 154
 getpgid 155

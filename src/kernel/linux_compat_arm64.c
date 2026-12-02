@@ -22,6 +22,9 @@
 #include "arch/trap.h"
 #include "errno.h"
 #include "fs.h"
+#include "linux_compat_cred.h"
+#include "linux_compat_ns.h"
+#include "linux_compat_seccomp.h"
 #include "linux_layout.h"
 #include "linux_syscall.h"
 #include "linux_uname.h"
@@ -219,21 +222,18 @@ static int l_a64_getdents64(struct process *p, struct trap_frame *tf) {
   return l_a64_ret(tf, r);
 }
 
-/* wait4(pid, int *wstatus, int options, struct rusage *rusage) */
-static int l_a64_wait4(struct process *p, struct trap_frame *tf) {
-  (void)p;
-  int want_pid = (int)l_argi(tf, 0);
-  uint64_t ustat = l_arg(tf, 1);
-  int options = (int)l_argi(tf, 2);
-  uint64_t uru = l_arg(tf, 3);
-  int r = process_wait_args(tf, want_pid, (int *)(uintptr_t)ustat, options, uru);
-  if (r == -2) return 1;
-  return l_a64_ret(tf, r);
-}
-
 /* exit(status) — ends calling thread (or whole group if leader) */
 static int l_a64_exit(struct process *p, struct trap_frame *tf) {
   uint64_t code = l_arg(tf, 0);
+  if (p) {
+    struct process *grp = process_group(p);
+    if (!p->is_thread || (grp && grp->live_threads <= 1)) {
+      linux_ns_on_exit(grp ? grp : p);
+      linux_seccomp_on_exit(grp ? grp : p);
+    } else {
+      linux_seccomp_on_exit(p);
+    }
+  }
   if (p && p->is_thread) {
     process_thread_exit(tf, code);
   } else {
@@ -245,7 +245,11 @@ static int l_a64_exit(struct process *p, struct trap_frame *tf) {
 
 /* exit_group(status) — ends entire thread group */
 static int l_a64_exit_group(struct process *p, struct trap_frame *tf) {
-  (void)p;
+  if (p) {
+    struct process *grp = process_group(p);
+    linux_ns_on_exit(grp ? grp : p);
+    linux_seccomp_on_exit(grp ? grp : p);
+  }
   tf->regs[0] = l_arg(tf, 0);
   process_exit(tf);
   return 1;
@@ -727,6 +731,132 @@ int linux_compat_sigreturn(struct process *p, struct trap_frame *tf) {
   return 1;
 }
 
+/* Gate C6c: synchronous SECCOMP_RET_TRAP -> SIGSYS delivery on AArch64.
+ * Plants a standard 4688-byte AArch64 rt_sigframe with siginfo_t._sifields._sigsys
+ * populated at the verified Debian 13 AArch64 UAPI offsets (+0 si_signo, +4 si_errno,
+ * +8 si_code=SYS_SECCOMP(1), +16 si_call_addr, +24 si_syscall, +28 si_arch).
+ * Returning via vDSO __kernel_rt_sigreturn restores any handler rewrites to
+ * uc_mcontext.regs[0] (Chrome TrapRegistry return value injection). */
+int linux_compat_deliver_sigsys(struct process *cur, struct trap_frame *tf,
+                                uint64_t call_addr, int32_t syscall_nr,
+                                uint32_t arch, uint32_t trap_errno) {
+  if (!cur || !tf) return 1;
+  struct process *grp = process_group(cur);
+  if (!grp) grp = cur;
+
+  uint64_t handler = grp->sig_handler[L_SIGSYS];
+  uint64_t old_mask = linux_compat_sigmask_get(cur);
+  int blocked = (old_mask & (1ULL << (L_SIGSYS - 1))) != 0;
+  if (blocked || handler == HO_SIG_IGN || handler == HO_SIG_DFL ||
+      (tf->spsr & 0xFULL) != 0) {
+    linux_ns_on_exit(grp);
+    linux_seccomp_on_exit(grp);
+    process_kill_group_sig(grp, L_SIGSYS);
+    schedule(tf, 0);
+    return 1;
+  }
+
+  int sa_flags = linux_compat_sigflags_get(grp, L_SIGSYS);
+  uint64_t sa_mask = linux_compat_samask_get(grp, L_SIGSYS);
+  uint64_t restorer = grp->sig_restorer;
+  if (sa_flags & L_SA_RESETHAND)
+    grp->sig_handler[L_SIGSYS] = HO_SIG_DFL;
+
+  uint64_t orig_sp = arch_get_user_sp();
+  uint64_t stack_top = orig_sp;
+  uint64_t alt_sp = 0, alt_sz = 0;
+  int alt_fl = 0;
+  int have_alt = linux_compat_altstack_get(cur, &alt_sp, &alt_sz, &alt_fl);
+  int on_alt = have_alt && orig_sp >= alt_sp && orig_sp < alt_sp + alt_sz;
+  if ((sa_flags & L_SA_ONSTACK) && have_alt && !on_alt)
+    stack_top = alt_sp + alt_sz;
+  uint64_t frame_va = (stack_top - A64_SIGFRAME_BYTES) & ~15ULL;
+
+  /* 1. siginfo_t._sifields._sigsys (AArch64 UAPI verified) */
+  uint8_t si[128];
+  for (unsigned i = 0; i < sizeof(si); i++) si[i] = 0;
+  *(int32_t  *)(si + 0)  = L_SIGSYS;
+  *(int32_t  *)(si + 4)  = (int32_t)trap_errno;
+  *(int32_t  *)(si + 8)  = L_SYS_SECCOMP;
+  *(int32_t  *)(si + 12) = 0;
+  *(uint64_t *)(si + 16) = call_addr;
+  *(int32_t  *)(si + 24) = syscall_nr;
+  *(uint32_t *)(si + 28) = arch;
+
+  /* 2. ucontext_t prefix */
+  uint8_t uc_head[176];
+  for (unsigned i = 0; i < sizeof(uc_head); i++) uc_head[i] = 0;
+  if (have_alt) {
+    *(uint64_t *)(uc_head + 16) = alt_sp;
+    *(int32_t  *)(uc_head + 24) = on_alt ? 1 : alt_fl;
+    *(uint64_t *)(uc_head + 32) = alt_sz;
+  } else {
+    *(int32_t  *)(uc_head + 24) = 2 /* SS_DISABLE */;
+  }
+  *(uint64_t *)(uc_head + 40) = old_mask;
+
+  /* 3. mcontext_t GPR/SP/PC/PSTATE block (regs[8] holds syscall_nr) */
+  uint8_t mc_gpr[288];
+  for (unsigned i = 0; i < sizeof(mc_gpr); i++) mc_gpr[i] = 0;
+  for (int i = 0; i < 30; i++)
+    *(uint64_t *)(mc_gpr + 8 + i * 8) = tf->regs[i];
+  *(uint64_t *)(mc_gpr + 8 + 8 * 8) = (uint64_t)(int64_t)syscall_nr;
+  *(uint64_t *)(mc_gpr + 248) = tf->lr;
+  *(uint64_t *)(mc_gpr + 256) = orig_sp;
+  *(uint64_t *)(mc_gpr + 264) = tf->elr;
+  *(uint64_t *)(mc_gpr + 272) = tf->spsr;
+
+  /* 4. Live FPSIMD context */
+  uint64_t fpu_tmp[66] __attribute__((aligned(16)));
+  arch_fpu_save_to(fpu_tmp);
+  linux_fpsimd_context_t fpsimd;
+  fpsimd.head.magic = L_FPSIMD_MAGIC;
+  fpsimd.head.size = (uint32_t)sizeof(linux_fpsimd_context_t);
+  fpsimd.fpsr = (uint32_t)fpu_tmp[65];
+  fpsimd.fpcr = (uint32_t)fpu_tmp[64];
+  for (int i = 0; i < 32; i++) {
+    fpsimd.vregs[i].lo = fpu_tmp[i * 2 + 0];
+    fpsimd.vregs[i].hi = fpu_tmp[i * 2 + 1];
+  }
+  linux_aarch64_ctx_t end_ctx = { 0u, 0u };
+
+  uint64_t uc_va = frame_va + A64_SIGINFO_BYTES;
+  uint64_t mc_va = uc_va + (uint64_t)__builtin_offsetof(linux_ucontext_t, uc_mcontext);
+  uint64_t res_va = mc_va + (uint64_t)__builtin_offsetof(linux_mcontext_t, __reserved);
+  if (l_copy_to_user(cur, frame_va, si, sizeof(si)) != 0 ||
+      l_copy_to_user(cur, uc_va, uc_head, sizeof(uc_head)) != 0 ||
+      l_copy_to_user(cur, mc_va, mc_gpr, sizeof(mc_gpr)) != 0 ||
+      l_copy_to_user(cur, res_va, &fpsimd, sizeof(fpsimd)) != 0 ||
+      l_copy_to_user(cur, res_va + sizeof(fpsimd), &end_ctx, sizeof(end_ctx)) != 0) {
+    linux_ns_on_exit(grp);
+    linux_seccomp_on_exit(grp);
+    process_kill_group_sig(grp, L_SIGSYS);
+    schedule(tf, 0);
+    return 1;
+  }
+
+  uint64_t new_mask = old_mask | sa_mask;
+  if (!(sa_flags & L_SA_NODEFER))
+    new_mask |= (1ULL << (L_SIGSYS - 1));
+  linux_compat_sigmask_set(cur, new_mask);
+
+  uint64_t ret_lr = ((sa_flags & L_SA_RESTORER) && restorer)
+                        ? restorer
+                        : arm64_vdso_sigreturn_va();
+  if (ret_lr == arm64_vdso_sigreturn_va() && grp->as)
+    (void)vm_map_vdso(grp->as);
+
+  tf->regs[0] = (uint64_t)L_SIGSYS;
+  tf->regs[1] = frame_va;
+  tf->regs[2] = uc_va;
+  tf->regs[29] = 0;
+  tf->lr = ret_lr;
+  tf->elr = handler;
+  tf->spsr = 0;
+  arch_set_user_sp(frame_va);
+  return 1;
+}
+
 /* =========================================================================
  * ARM64 clone(220) [CONFIG_CLONE_BACKWARDS], clone3(435), fork & vfork
  * ========================================================================= */
@@ -745,6 +875,7 @@ static struct {
   uint64_t flags;
   uint64_t ctid;
   uint64_t stack;
+  struct linux_ns_prealloc ns_pre;
 } l_a64_fork_args[MAX_PROCESSES];
 
 void linux_compat_fork_child(struct process *parent, struct process *child);
@@ -755,14 +886,29 @@ void linux_compat_fork_child(struct process *parent, struct process *child) {
     child->sig_handler[i] = grp->sig_handler[i];
   child->sig_restorer = grp->sig_restorer;
   linux_compat_sig_fork(parent, child);
-  if (parent->pid <= 0 || parent->pid >= MAX_PROCESSES) return;
-  uint64_t fl = l_a64_fork_args[parent->pid].flags;
-  uint64_t ctid = l_a64_fork_args[parent->pid].ctid;
-  uint64_t stack = l_a64_fork_args[parent->pid].stack;
+  uint64_t fl = 0, ctid = 0, stack = 0;
+  int has_pre = 0;
+  if (parent->pid > 0 && parent->pid < MAX_PROCESSES) {
+    fl = l_a64_fork_args[parent->pid].flags;
+    ctid = l_a64_fork_args[parent->pid].ctid;
+    stack = l_a64_fork_args[parent->pid].stack;
+    has_pre = l_a64_fork_args[parent->pid].ns_pre.valid &&
+              !l_a64_fork_args[parent->pid].ns_pre.consumed;
+  }
+  /* Gate C6b: commit pre-allocated user/PID/net namespaces BEFORE writing
+     CLONE_CHILD_SETTID so the child sees its namespace-local virtual PID. */
+  if (has_pre) {
+    (void)linux_ns_on_fork_commit(parent, child,
+                                  &l_a64_fork_args[parent->pid].ns_pre);
+  } else {
+    (void)linux_ns_on_fork_flags(parent, child, 0);
+  }
+  /* Gate C6c: inherit parent's seccomp filter chain across fork/clone. */
+  linux_seccomp_on_fork(parent, child);
   if (stack)
     child->context[33] = stack;
   if ((fl & CLONE_CHILD_SETTID) && ctid) {
-    uint32_t tid = (uint32_t)child->pid;
+    uint32_t tid = (uint32_t)linux_ns_gettid(child);
     (void)vm_kwrite(child, ctid, &tid, 4);
   }
   if (fl & CLONE_CHILD_CLEARTID)
@@ -799,16 +945,38 @@ static int l_a64_vfork_wait(struct process *p, struct trap_frame *tf) {
 static int l_a64_clone_common(struct process *p, struct trap_frame *tf,
                               uint64_t flags, uint64_t stack, uint64_t ptid,
                               uint64_t ctid, uint64_t tls) {
-  /* Reject namespace flags cleanly until C6 namespaces merge. */
-  const uint64_t ns_mask = L_CLONE_NEWNS | L_CLONE_NEWCGROUP | L_CLONE_NEWUTS |
-                           L_CLONE_NEWIPC | L_CLONE_NEWUSER | L_CLONE_NEWPID |
-                           L_CLONE_NEWNET;
-  if (flags & ns_mask)
+  const uint64_t ns_supported =
+      L_CLONE_NEWUSER | L_CLONE_NEWPID | L_CLONE_NEWNET;
+  const uint64_t ns_unsupported =
+      L_CLONE_NEWNS | L_CLONE_NEWCGROUP | L_CLONE_NEWUTS | L_CLONE_NEWIPC;
+  if (flags & ns_unsupported)
     return l_a64_ret(tf, -EINVAL);
 
   /* Route 1: Thread creation (CLONE_VM | CLONE_THREAD) */
   if ((flags & (CLONE_VM | CLONE_THREAD)) == (CLONE_VM | CLONE_THREAD)) {
+    if (flags & ns_supported)
+      return l_a64_ret(tf, -EINVAL);
     int tid = process_clone(p, tf, flags & ~0xFFULL, stack, ptid, ctid, tls);
+    if (tid > 0) {
+      struct process *thr = process_get_pcb(tid);
+      if (thr) {
+        linux_cred_on_fork(p, thr);
+        (void)linux_ns_on_fork_flags(p, thr, 0);
+        linux_seccomp_on_fork(p, thr);
+      }
+      int vtid = thr ? linux_ns_vpid_in_caller(p, thr) : tid;
+      if (vtid > 0 && vtid != tid) {
+        tid = vtid;
+        if ((flags & CLONE_PARENT_SETTID) && ptid) {
+          uint32_t v = (uint32_t)vtid;
+          (void)l_copy_to_user(p, ptid, &v, 4);
+        }
+        if ((flags & CLONE_CHILD_SETTID) && ctid) {
+          uint32_t v = (uint32_t)vtid;
+          (void)l_copy_to_user(p, ctid, &v, 4);
+        }
+      }
+    }
     return l_a64_ret(tf, tid);
   }
 
@@ -816,6 +984,8 @@ static int l_a64_clone_common(struct process *p, struct trap_frame *tf,
   if (flags & L_CLONE_VFORK) {
     int slot = (p && p->pid > 0 && p->pid < MAX_PROCESSES) ? p->pid : -1;
     if (slot >= 0) {
+      int npre = linux_ns_clone_prepare(p, flags, &l_a64_fork_args[slot].ns_pre);
+      if (npre != 0) return l_a64_ret(tf, npre);
       l_a64_fork_args[slot].flags = flags;
       l_a64_fork_args[slot].ctid = ctid;
       l_a64_fork_args[slot].stack = stack;
@@ -824,20 +994,27 @@ static int l_a64_clone_common(struct process *p, struct trap_frame *tf,
     if (slot >= 0) {
       l_a64_fork_args[slot].flags = 0;
       l_a64_fork_args[slot].stack = 0;
+      linux_ns_clone_abort(&l_a64_fork_args[slot].ns_pre);
     }
     if (pid < 0)
       return l_a64_ret(tf, -EAGAIN);
+    struct process *ch = process_get_pcb(pid);
+    int vpid = ch ? linux_ns_vpid_in_caller(p, ch) : pid;
+    if (vpid <= 0) vpid = pid;
+    if (p && vpid != pid) p->vfork_ret = vpid;
     if ((flags & CLONE_PARENT_SETTID) && ptid) {
-      uint32_t v = (uint32_t)pid;
+      uint32_t v = (uint32_t)vpid;
       (void)l_copy_to_user(p, ptid, &v, 4);
     }
     return l_a64_vfork_wait(p, tf);
   }
 
-  /* Route 3: fork (neither CLONE_VM nor CLONE_THREAD) */
+  /* Route 3: fork / namespace clone (neither CLONE_VM nor CLONE_THREAD) */
   if (!(flags & (CLONE_VM | CLONE_THREAD))) {
     int slot = (p && p->pid > 0 && p->pid < MAX_PROCESSES) ? p->pid : -1;
     if (slot >= 0) {
+      int npre = linux_ns_clone_prepare(p, flags, &l_a64_fork_args[slot].ns_pre);
+      if (npre != 0) return l_a64_ret(tf, npre);
       l_a64_fork_args[slot].flags = flags;
       l_a64_fork_args[slot].ctid = ctid;
       l_a64_fork_args[slot].stack = stack;
@@ -846,14 +1023,18 @@ static int l_a64_clone_common(struct process *p, struct trap_frame *tf,
     if (slot >= 0) {
       l_a64_fork_args[slot].flags = 0;
       l_a64_fork_args[slot].stack = 0;
+      linux_ns_clone_abort(&l_a64_fork_args[slot].ns_pre);
     }
     if (pid < 0)
       return l_a64_ret(tf, -EAGAIN);
+    struct process *ch = process_get_pcb(pid);
+    int vpid = ch ? linux_ns_vpid_in_caller(p, ch) : pid;
+    if (vpid <= 0) vpid = pid;
     if ((flags & CLONE_PARENT_SETTID) && ptid) {
-      uint32_t v = (uint32_t)pid;
+      uint32_t v = (uint32_t)vpid;
       (void)l_copy_to_user(p, ptid, &v, 4);
     }
-    return l_a64_ret(tf, pid);
+    return l_a64_ret(tf, vpid);
   }
 
   return l_a64_ret(tf, -EINVAL);
@@ -908,25 +1089,6 @@ static int l_a64_clone3(struct process *p, struct trap_frame *tf) {
                             a.parent_tid, a.child_tid, a.tls);
 }
 
-static int l_a64_getgroups(struct process *p, struct trap_frame *tf) {
-  int size = (int)l_argi(tf, 0);
-  uint64_t ulist = l_arg(tf, 1);
-  if (size < 0) return l_a64_ret(tf, -EINVAL);
-  /* Compat processes currently run as root (gid 0, 1 supplementary group 0). */
-  if (size == 0) return l_a64_ret(tf, 1);
-  uint32_t g0 = 0;
-  if (l_copy_to_user(p, ulist, &g0, sizeof(g0)) != 0)
-    return l_a64_ret(tf, -EFAULT);
-  return l_a64_ret(tf, 1);
-}
-
-static int l_a64_setgroups(struct process *p, struct trap_frame *tf) {
-  (void)p;
-  int size = (int)l_argi(tf, 0);
-  if (size < 0 || size > 65536) return l_a64_ret(tf, -EINVAL);
-  return l_a64_ret(tf, 0);
-}
-
 const struct l_sysent l_tab_arm64[] = {
   {L_SYS_read, l_a64_read, "read"},
   {L_SYS_write, l_a64_write, "write"},
@@ -936,7 +1098,6 @@ const struct l_sysent l_tab_arm64[] = {
   {L_SYS_clock_gettime, l_a64_clock_gettime, "clock_gettime"},
   {L_SYS_getrandom, l_a64_getrandom, "getrandom"},
   {L_SYS_getdents64, l_a64_getdents64, "getdents64"},
-  {L_SYS_wait4, l_a64_wait4, "wait4"},
   {L_SYS_exit, l_a64_exit, "exit"},
   {L_SYS_exit_group, l_a64_exit_group, "exit_group"},
   {L_SYS_set_robust_list, l_a64_set_robust_list, "set_robust_list"},
@@ -945,8 +1106,6 @@ const struct l_sysent l_tab_arm64[] = {
   {L_SYS_clone, l_a64_clone, "clone"},
   {L_SYS_clone3, l_a64_clone3, "clone3"},
   {L_SYS_HOS_VFORK_WAIT, l_a64_vfork_wait, "vfork_wait"},
-  {L_SYS_getgroups, l_a64_getgroups, "getgroups"},
-  {L_SYS_setgroups, l_a64_setgroups, "setgroups"},
   L_SYSENT_END
 };
 

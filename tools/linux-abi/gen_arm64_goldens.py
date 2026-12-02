@@ -47,6 +47,7 @@ SYSCALLS = [
     "getrusage", "sysinfo", "times",
     "getuid", "getgid", "geteuid", "getegid", "setuid", "setgid",
     "setreuid", "setregid", "setresuid", "getresuid", "setresgid", "getresgid",
+    "setfsuid", "setfsgid",
     "getgroups", "setgroups", "capget", "capset", "unshare", "setns", "seccomp",
     "setpgid", "getpgid", "getppid", "setsid", "getsid", "sigaltstack",
     "getpriority", "setpriority", "prctl", "gettid", "set_tid_address",

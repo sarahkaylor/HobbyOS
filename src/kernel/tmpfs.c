@@ -43,6 +43,7 @@
 #include "errno.h"
 #include "frame.h"
 #include "fs.h"
+#include "linux_compat_cred.h"
 #include "lock.h"
 #include "process.h"
 #include "vfs.h"
@@ -251,6 +252,16 @@ static int t_alloc(int type, uint32_t mode) {
     n->used = 1;
     n->type = (uint8_t)type;
     n->mode = (uint16_t)(mode & 07777);
+    {
+      struct process *cp = current_process();
+      if (cp && (cp->abi_flags & PROC_FLAG_LINUX_ABI)) {
+        struct linux_cred cr;
+        if (linux_cred_get_snapshot(cp, &cr) == 0) {
+          n->uid = cr.fsuid;
+          n->gid = cr.fsgid;
+        }
+      }
+    }
     n->parent = -1;
     n->hnext = -1;
     n->ino = t_next_ino++;

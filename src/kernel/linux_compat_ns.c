@@ -2159,7 +2159,7 @@ int linux_compat_procfs_write(struct process *p, const char *path,
 }
 
 /* ---- x86_64 Linux Syscalls: unshare(2), chroot(2), wait4(2) ------------- */
-#ifdef __x86_64__
+#if defined(__x86_64__) || defined(__aarch64__)
 
 static int l_ns_ret(struct trap_frame *tf, int64_t v) {
   tf->regs[0] = (uint64_t)v;
@@ -2376,7 +2376,11 @@ static int l_ns_wait4(struct process *p, struct trap_frame *tf) {
   p->sig_park_nr = L_SYS_wait4;
   p->state = PROC_STATE_BLOCKED;
   spinlock_release_irqrestore(&proc_lock, fl);
+#ifdef __x86_64__
   if ((tf->cs & 3) == 3) tf->elr -= 2;
+#else
+  tf->elr -= 4;
+#endif
   save_context(p, tf);
   schedule(tf, 0);
   return 1;

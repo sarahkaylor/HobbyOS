@@ -673,6 +673,10 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
   ucontext_t *uc = (ucontext_t *)uctx;
   /* Chrome TrapRegistry pattern: rewrite REG_RAX to synthetic return value 4242! */
   uc->uc_mcontext.gregs[REG_RAX] = 4242;
+#elif defined(__aarch64__)
+  ucontext_t *uc = (ucontext_t *)uctx;
+  /* Chrome TrapRegistry pattern on AArch64: rewrite regs[0] (x0) to 4242! */
+  uc->uc_mcontext.regs[0] = 4242;
 #else
   (void)uctx;
 #endif
@@ -766,6 +770,8 @@ static void test_s7_seccomp_bpf(void) {
     if (g_sigsys_syscall != SYS_getuid) ok = 0;
 #if defined(__x86_64__)
     if (g_sigsys_arch != AUDIT_ARCH_X86_64) ok = 0;
+#elif defined(__aarch64__)
+    if (g_sigsys_arch != AUDIT_ARCH_AARCH64) ok = 0;
 #endif
     if (g_sigsys_call_addr == 0) ok = 0;
 

@@ -20,6 +20,7 @@
 #include "kmem.h"
 #include "fs.h"
 #include "kline.h"
+#include "linux_compat_cred.h"
 #include "lock.h"
 #include "virtio_blk.h"
 #include "vfs.h"
@@ -641,6 +642,22 @@ static int ext2_vfs_unmount(struct vfs_mount *mnt) {
   return 0;
 }
 
+static void ext2v_stamp_owner_locked(struct ext2_fs *fs, uint32_t ino) {
+  struct process *cp = current_process();
+  if (!cp || !(cp->abi_flags & PROC_FLAG_LINUX_ABI)) return;
+  struct linux_cred cr;
+  if (linux_cred_get_snapshot(cp, &cr) != 0) return;
+  if (cr.fsuid == 0 && cr.fsgid == 0) return;
+  struct ext2_attr ea;
+  ea.valid = EXT2_ATTR_UID | EXT2_ATTR_GID;
+  ea.mode = 0;
+  ea.uid = cr.fsuid;
+  ea.gid = cr.fsgid;
+  ea.atime = 0;
+  ea.mtime = 0;
+  (void)ext2_setattr(fs, ino, &ea);
+}
+
 static int ext2_vfs_open(struct vfs_mount *mnt, const char *rel, int flags,
                          int mode, struct file *f, char *redir, int redir_cap) {
   if (!mnt || !mnt->fs_data) return -ENODEV;
@@ -667,6 +684,7 @@ static int ext2_vfs_open(struct vfs_mount *mnt, const char *rel, int flags,
     }
     rc = ext2_create(&ctx->fs, r.parent, r.name, r.name_len,
                      (uint16_t)(mode & ~EXT2V_UMASK & 07777), &ino);
+    if (rc == 0) ext2v_stamp_owner_locked(&ctx->fs, ino);
     mutated = 1;
     imode = EXT2_S_IFREG;
     if (rc == 0 && r.path[0]) v_copy(f->path, r.path, VFS_PATH_MAX);
@@ -1031,6 +1049,7 @@ static int ext2_vfs_mkdir(struct vfs_mount *mnt, const char *rel, int mode,
     uint32_t ino;
     rc = ext2_mkdir(&ctx->fs, r.parent, r.name, r.name_len,
                     (uint16_t)(mode & ~EXT2V_UMASK & 07777), &ino);
+    if (rc == 0) ext2v_stamp_owner_locked(&ctx->fs, ino);
     mutated = 1;
   }
   ctx_unlock_flush(ctx, mutated);
@@ -1173,6 +1192,7 @@ static int ext2_vfs_symlink(struct vfs_mount *mnt, const char *target,
   } else if (rc == -ENOENT && r.parent) {
     uint32_t ino;
     rc = ext2_symlink(&ctx->fs, r.parent, r.name, r.name_len, target, tl, &ino);
+    if (rc == 0) ext2v_stamp_owner_locked(&ctx->fs, ino);
     mutated = 1;
   }
   ctx_unlock_flush(ctx, mutated);

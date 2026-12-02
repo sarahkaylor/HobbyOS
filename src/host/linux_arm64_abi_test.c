@@ -57,7 +57,7 @@ static const struct row syscall_rows[] = {
   S(kill) S(tkill) S(tgkill) S(sigaltstack) S(rt_sigsuspend) S(rt_sigaction)
   S(rt_sigprocmask) S(rt_sigpending) S(rt_sigtimedwait) S(rt_sigreturn)
   S(setpriority) S(getpriority) S(setregid) S(setgid) S(setreuid) S(setuid)
-  S(setresuid) S(getresuid) S(setresgid) S(getresgid) S(times)
+  S(setresuid) S(getresuid) S(setresgid) S(getresgid) S(setfsuid) S(setfsgid) S(times)
   S(setpgid) S(getpgid) S(getsid) S(setsid) S(getgroups) S(setgroups)
   S(uname) S(getrlimit) S(setrlimit) S(getrusage) S(umask) S(prctl)
   S(getcpu) S(gettimeofday) S(getpid) S(getppid) S(getuid) S(geteuid)

@@ -35,7 +35,7 @@
 #include "linux_syscall.h"
 #include "lock.h"
 #include "process.h"
-#ifdef __x86_64__
+#if defined(__x86_64__) || defined(__aarch64__)
 #include "arch/trap.h"
 #endif
 #endif
@@ -868,7 +868,7 @@ fail_locked:
 
 /* ---- Syscall-time evaluation & action enforcement ----------------------- */
 
-#ifdef __x86_64__
+#if defined(__x86_64__) || defined(__aarch64__)
 extern int linux_compat_deliver_sigsys(struct process *cur,
                                        struct trap_frame *tf,
                                        uint64_t call_addr, int32_t syscall_nr,
@@ -895,7 +895,7 @@ static void sc_log_action(struct process *p, uint64_t nr, uint32_t action) {
 #endif
 
 int linux_seccomp_check(struct process *p, struct trap_frame *tf, uint64_t nr) {
-#ifdef __x86_64__
+#if defined(__x86_64__) || defined(__aarch64__)
   if (!p || !tf || !(p->abi_flags & PROC_FLAG_LINUX_ABI)) return 0;
   /* Never filter HobbyOS's internal synthetic vfork wait syscall. */
   if (nr == 0x7F00ULL && p->vfork_ret > 0) return 0;
@@ -907,7 +907,11 @@ int linux_seccomp_check(struct process *p, struct trap_frame *tf, uint64_t nr) {
 
   struct l_seccomp_data sd;
   sd.nr = (int32_t)nr;
+#ifdef __aarch64__
+  sd.arch = L_AUDIT_ARCH_AARCH64;
+#else
   sd.arch = L_AUDIT_ARCH_X86_64;
+#endif
   sd.instruction_pointer = tf->elr;
   sd.args[0] = l_arg(tf, 0);
   sd.args[1] = l_arg(tf, 1);
@@ -1035,7 +1039,7 @@ int linux_seccomp_check(struct process *p, struct trap_frame *tf, uint64_t nr) {
 
 /* ---- User-pointer wrapper for SET_MODE_FILTER (seccomp(2) & prctl) ------ */
 
-#ifdef __x86_64__
+#if defined(__x86_64__) || defined(__aarch64__)
 static int l_seccomp_ret(struct trap_frame *tf, int64_t v) {
   tf->regs[0] = (uint64_t)v;
   return 1;
