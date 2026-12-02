@@ -6,6 +6,7 @@
 #include "frame.h"
 #include "fat16.h"   /* L78: the stress probe's write-verify free-cluster guard */
 #include "kline.h"   /* L78: one console record per BKS row (atomic emit) */
+#include "console.h" /* CONS_D_BLKD diagnostic filter gate */
 
 
 #ifdef __x86_64__
@@ -1632,54 +1633,55 @@ void virtio_blk_stress_start(void) {
 }
 #endif
 
-/* L67: the 5 s controller-state row (see the header).  Reads only. */
+/* L67: the census controller-state row (see the header).  Reads only. */
 void virtio_blk_diag_row(void) {
   if (!nvme_regs)
     return;
-  uart_puts("[BLKD] cc=");
-  uart_print_hex(nvme_regs[5]);
-  uart_puts(" csts=");
-  uart_print_hex(nvme_regs[7]);
-  uart_puts(" cap=");
-  uart_print_hex(nvme_regs[0]);
-  uart_puts("/");
-  uart_print_hex(nvme_regs[1]);
-  uart_puts(" vs=");
-  uart_print_hex(nvme_regs[2]);
-  uart_puts(" regs=");
-  uart_print_hex((uint64_t)(uintptr_t)nvme_regs);
-  uart_puts(" reqs=");
-  print_int((int)blk_requests);
-  uart_puts(" stalls=");
-  print_int((int)blk_stalls);
-  uart_puts(" devoff=");
-  print_int((int)blk_dev_off);
-  uart_puts(" cc0=");
-  print_int((int)blk_cc_zero);
-  uart_puts(" cc0_ms=");
-  print_int((int)blk_cc_zero_ms);
-  uart_puts(" resets=");
-  print_int((int)blk_resets);
-  uart_puts(" pre=");
-  print_int((int)blk_prerepair);
-  uart_puts(" recover_us=");
-  print_int((int)blk_recover_us);
-  /* L75: the frame pool's own state, on the same 5 s timeline as the device.
-     used= crossing 327680 frames was when the old pool reached the PCI hole
-     (0x80000000); hole= must stay 0 and mmio= counts state changes the
-     driver did not make. */
-  uart_puts(" fr_used=");
-  print_int(frame_used_count());
-  uart_puts(" fr_high=");
-  print_int(frame_high_water());
-  uart_puts(" hole=");
-  print_int(frame_hole_allocs());
-  uart_puts(" fr_hi=");
-  print_int((int)frame_hi_allocs());
-  uart_puts(" mmio=");
-  print_int((int)blk_mmio_changes);
-  uart_puts("\n");
-  /* cp-fat: token wait-time distribution on the same 5 s timeline (only
+  /* Skip 5 NVMe BAR0 MMIO reads + 39 console calls (and avoided kconsole
+     dropped-line summary churn) when CONS_D_BLKD is masked off. */
+  if (cons_diag_mask & CONS_D_BLKD) {
+    uart_puts("[BLKD] cc=");
+    uart_print_hex(nvme_regs[5]);
+    uart_puts(" csts=");
+    uart_print_hex(nvme_regs[7]);
+    uart_puts(" cap=");
+    uart_print_hex(nvme_regs[0]);
+    uart_puts("/");
+    uart_print_hex(nvme_regs[1]);
+    uart_puts(" vs=");
+    uart_print_hex(nvme_regs[2]);
+    uart_puts(" regs=");
+    uart_print_hex((uint64_t)(uintptr_t)nvme_regs);
+    uart_puts(" reqs=");
+    print_int((int)blk_requests);
+    uart_puts(" stalls=");
+    print_int((int)blk_stalls);
+    uart_puts(" devoff=");
+    print_int((int)blk_dev_off);
+    uart_puts(" cc0=");
+    print_int((int)blk_cc_zero);
+    uart_puts(" cc0_ms=");
+    print_int((int)blk_cc_zero_ms);
+    uart_puts(" resets=");
+    print_int((int)blk_resets);
+    uart_puts(" pre=");
+    print_int((int)blk_prerepair);
+    uart_puts(" recover_us=");
+    print_int((int)blk_recover_us);
+    /* L75: the frame pool's own state, on the same timeline as the device. */
+    uart_puts(" fr_used=");
+    print_int(frame_used_count());
+    uart_puts(" fr_high=");
+    print_int(frame_high_water());
+    uart_puts(" hole=");
+    print_int(frame_hole_allocs());
+    uart_puts(" fr_hi=");
+    print_int((int)frame_hi_allocs());
+    uart_puts(" mmio=");
+    print_int((int)blk_mmio_changes);
+    uart_puts("\n");
+  }
+  /* cp-fat: token wait-time distribution on the census timeline (only
      when it changed). */
   {
     extern void blk_token_wait_row(void);

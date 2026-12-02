@@ -517,7 +517,15 @@ static void stat_row_locked(uint64_t now) {
     return;
   }
   uint64_t el = now - S.st_t0_us;
-  if (el < 10000000u) return;
+  uint64_t period_us = 10000000u;
+#if !defined(LSND_HOST_TEST) && !defined(KERNEL_MODE_TEST) && !defined(KERNEL_MODE_UNIT_TEST)
+  {
+    extern volatile uint32_t cons_diag_mask;
+    if (cons_diag_mask == 0)
+      period_us = 60000000u;
+  }
+#endif
+  if (el < period_us) return;
   uint64_t fr = S.frames_done - S.st_frames0;
   uint64_t exp = el * (S.rate ? S.rate : 48000) / 1000000u;
   struct kline kl;

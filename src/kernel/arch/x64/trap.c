@@ -4088,13 +4088,15 @@ static void watchdog_tick(uint32_t cpu, struct trap_frame *tf) {
     if (now >= next_nfsio_ms) {
       extern volatile uint64_t nfs_io_bytes, nfs_io_ops;
       next_nfsio_ms = now + 30000;
-      wd_puts("[NFSIO] bytes=0x");
-      wd_hex(nfs_io_bytes);
-      wd_puts(" rpcs=0x");
-      wd_hex(nfs_io_ops);
-      wd_puts(" ms=0x");
-      wd_hex(now);
-      wd_puts("\n");
+      if (nfs_io_ops || nfs_io_bytes) {
+        wd_puts("[NFSIO] bytes=0x");
+        wd_hex(nfs_io_bytes);
+        wd_puts(" rpcs=0x");
+        wd_hex(nfs_io_ops);
+        wd_puts(" ms=0x");
+        wd_hex(now);
+        wd_puts("\n");
+      }
     }
   }
   /* H4-kglitch (cp-hunt H1-14): a stamp after `now` (this tick's own
@@ -5493,17 +5495,29 @@ static void general_interrupt_inner(struct trap_frame *tf) {
       {
         extern void rw_thr_sample(void);
         static uint32_t thr_ticks;
+        /* Match vm_pfstat's quiet-desktop cadence: emit full [THRS]/[THRW]/
+           [SYSCALL-FAST] census every 30 s on quiet desktop (cons_diag_mask==0)
+           to cut idle COM1 0x3f8 PIO VM-exits ~6x, while preserving the exact
+           5 s cadence under KERNEL_MODE_TEST or opt/hobbyos/diag!=off. */
+        uint32_t census_period = 500u;
+#if !defined(KERNEL_MODE_TEST) && !defined(KERNEL_MODE_UNIT_TEST)
+        {
+          extern volatile uint32_t cons_diag_mask;
+          if (cons_diag_mask == 0)
+            census_period = 3000u;
+        }
+#endif
         /* C6-present: [THRW] thread-state sampler, every tick, a row per
-           busy group every 5 s (process.c, docs/cp-present.md). */
+           busy group every census window (process.c, docs/cp-present.md). */
         {
           extern void cp_wait_sample(int emit);
           extern volatile int cpw_tick_user;
           cpw_tick_user = (tf->cs & 3) == 3;
           uint64_t tw0 = pf_tsc();
-          cp_wait_sample(thr_ticks + 1 >= 500);
+          cp_wait_sample(thr_ticks + 1 >= census_period);
           pfstat_tseg(PFR_T32_SAMPLE, pf_tsc() - tw0);
         }
-        if (++thr_ticks >= 500) {
+        if (++thr_ticks >= census_period) {
           uint64_t tc0 = pf_tsc();
           thr_ticks = 0;
           /* H7-fault round 3 (H7-08): while the census task runs (a
