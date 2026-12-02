@@ -187,9 +187,7 @@ static void test_ylock_dead_owner_is_reclaimed(void) {
   EXPECT_EQ(dead_pid > 0, 1);
 
   /* The exact shape of the leak: held, owner CPU looks alive, owner gone. */
-  y.locked = 1;
-  y.owner = 99;
-  y.owner_pid = dead_pid;
+  (void)ylock_seed_owner_for_test(&y, 99, dead_pid);
   EXPECT_EQ(ylock_owner_dead(&y), 1);
 
   uint32_t steals0 = lock_audit_ylock_steals();
@@ -197,6 +195,7 @@ static void test_ylock_dead_owner_is_reclaimed(void) {
   EXPECT_EQ(lock_audit_ylock_steals(), steals0 + 1);
   EXPECT_EQ(y.locked, 0);
   EXPECT_EQ(y.owner_pid, 0);
+  EXPECT_EQ(y.state == 0, 1);
 
   /* Only one waiter performs the reclaim: the second sees a free lock. */
   EXPECT_EQ(ylock_reclaim_if_owner_dead(&y), 0);
@@ -204,11 +203,15 @@ static void test_ylock_dead_owner_is_reclaimed(void) {
   /* The lock is usable again -- and this is the line that would hang. */
   ylock_acquire(&y);
   EXPECT_EQ(y.locked, 1);
+  EXPECT_EQ(y.state != 0, 1);
   ylock_release(&y);
   EXPECT_EQ(y.locked, 0);
+  EXPECT_EQ(y.state == 0, 1);
 }
 
-/* The other half of the rule: a lock with a LIVE owner is never touched. */
+/* The other half of the rule: a lock with a LIVE owner (or an exiting owner
+ * still executing on a CPU, or a lock whose ownership transferred from a dead
+ * pid to a live pid in a TOCTOU race) is never stolen. */
 static void test_ylock_live_owner_is_never_reclaimed(void) {
   uart_puts("  Running test_ylock_live_owner_is_never_reclaimed...\n");
   tests_run++;
@@ -217,25 +220,23 @@ static void test_ylock_live_owner_is_never_reclaimed(void) {
   ylock_init(&y);
   lock_register(&y, "test_ylock_live", 904, LOCK_CLASS_PROCESS);
 
-  /* The unit-test kernel runs with NO live processes, so a live owner has to be
-   * constructed rather than found: take a FREE slot, mark it RUNNING for the
-   * duration of the assertions, and restore it afterwards. */
-  int probe_pid = -1;
+  /* Find two FREE slots to simulate a dead owner and a live owner cleanly. */
+  int probe_pid = -1, live_pid = -1;
   for (int pid = 1; pid < MAX_PROCESSES; pid++) {
     struct process *p = process_get_pcb(pid);
     if (p && p->state == PROC_STATE_FREE) {
-      probe_pid = pid;
-      break;
+      if (probe_pid < 0) probe_pid = pid;
+      else { live_pid = pid; break; }
     }
   }
-  EXPECT_EQ(probe_pid > 0, 1);
+  EXPECT_EQ(probe_pid > 0 && live_pid > 0, 1);
   struct process *owner = process_get_pcb(probe_pid);
+  struct process *livep = process_get_pcb(live_pid);
   int saved_state = owner->state;
+  int saved_live = livep->state;
   owner->state = PROC_STATE_RUNNING;      /* the owner thread is alive */
 
-  y.locked = 1;
-  y.owner = 99;
-  y.owner_pid = probe_pid;
+  (void)ylock_seed_owner_for_test(&y, 99, probe_pid);
   EXPECT_EQ(ylock_owner_dead(&y), 0);
 
   uint32_t steals0 = lock_audit_ylock_steals();
@@ -243,22 +244,47 @@ static void test_ylock_live_owner_is_never_reclaimed(void) {
   EXPECT_EQ(lock_audit_ylock_steals(), steals0);
   EXPECT_EQ(y.locked, 1);                  /* still held: never stolen */
 
-  /* The owner exits: now nothing can release it, so the lock is reclaimable. */
+  /* Owner is marked EXITED while STILL executing on a CPU (e.g. killed in
+   * flight inside ext2_write()): must NOT be stolen until off all CPUs! */
   owner->state = PROC_STATE_EXITED;
-  EXPECT_EQ(ylock_owner_dead(&y), 1);
-  EXPECT_EQ(ylock_reclaim_if_owner_dead(&y), 1);
-  EXPECT_EQ(y.locked, 0);
-  owner->state = saved_state;
-
-  /* An UNRECORDED owner is never guessed dead: freeing a lock that is really
-   * in use would corrupt the FAT. */
-  y.locked = 1;
-  y.owner = 99;
-  y.owner_pid = 0;
+  int saved_cpu_pid = cpu_current_pids[MAX_CPUS - 1];
+  cpu_current_pids[MAX_CPUS - 1] = probe_pid;
   EXPECT_EQ(ylock_owner_dead(&y), 0);
   EXPECT_EQ(ylock_reclaim_if_owner_dead(&y), 0);
   EXPECT_EQ(y.locked, 1);
-  y.locked = 0;
+  cpu_current_pids[MAX_CPUS - 1] = saved_cpu_pid;
+
+  /* Exact #157 TOCTOU race: waiter observed `stale_dead_tok` owned by dead
+   * `probe_pid`, then lock released & re-acquired by live `live_pid` before
+   * waiter executes reclaim CAS.  Reclaim MUST fail and leave live owner intact! */
+  uint64_t stale_dead_tok = y.state;
+  EXPECT_EQ(ylock_owner_dead(&y), 1);
+  livep->state = PROC_STATE_RUNNING;
+  uint64_t live_tok = ylock_seed_owner_for_test(&y, 3, live_pid);
+  EXPECT_EQ(live_tok != stale_dead_tok, 1);
+  steals0 = lock_audit_ylock_steals();
+  EXPECT_EQ(ylock_reclaim_token(&y, stale_dead_tok), 0);
+  EXPECT_EQ(lock_audit_ylock_steals(), steals0);
+  EXPECT_EQ(y.state == live_tok, 1);
+  EXPECT_EQ(y.locked, 1);
+  EXPECT_EQ(y.owner_pid, live_pid);
+  livep->state = saved_live;
+
+  /* Now dead owner holds the lock and is off all CPUs: reclaim succeeds. */
+  (void)ylock_seed_owner_for_test(&y, 99, probe_pid);
+  EXPECT_EQ(ylock_owner_dead(&y), 1);
+  EXPECT_EQ(ylock_reclaim_if_owner_dead(&y), 1);
+  EXPECT_EQ(y.locked, 0);
+  EXPECT_EQ(y.state == 0, 1);
+  owner->state = saved_state;
+
+  /* An UNRECORDED owner (pid == 0) is never guessed dead. */
+  (void)ylock_seed_owner_for_test(&y, 99, 0);
+  EXPECT_EQ(ylock_owner_dead(&y), 0);
+  EXPECT_EQ(ylock_reclaim_if_owner_dead(&y), 0);
+  EXPECT_EQ(y.locked, 1);
+  ylock_release(&y);
+  EXPECT_EQ(y.state == 0, 1);
 }
 
 void locks_test_suite(void) {

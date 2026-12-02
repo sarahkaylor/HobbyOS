@@ -675,10 +675,24 @@ void lock_print_report(void) {
  * ylock_t: the blocking lock.
  * ------------------------------------------------------------------------- */
 #define YL_WAIT_SLOTS 12
+#define YLOCK_HELD_BIT    0x80000000ULL
+#define YLOCK_RECLAIM_TOK YLOCK_HELD_BIT /* gen=0, seq=0, pid=0: reclaim in progress */
+#define YLOCK_PID_MASK    0xFFFFULL
+#define YLOCK_SEQ_SHIFT   16
+#define YLOCK_SEQ_MASK    0x7FFFU
 
-static int ls_cas_word(volatile uint32_t *w, uint32_t expect, uint32_t want) {
-  return __atomic_compare_exchange_n(w, &expect, want, 0, __ATOMIC_ACQUIRE,
-                                     __ATOMIC_RELAXED);
+_Static_assert(MAX_PROCESSES <= 65535, "ylock_t state packs pid in 16 bits");
+
+static volatile uint32_t ls_ylock_gen;
+
+static inline uint64_t ylock_make_token(int32_t pid) {
+  uint32_t g = __atomic_add_fetch(&ls_ylock_gen, 1, __ATOMIC_RELAXED);
+  if (g == 0)
+    g = __atomic_add_fetch(&ls_ylock_gen, 1, __ATOMIC_RELAXED);
+  uint32_t p = (pid > 0 && pid < MAX_PROCESSES) ? (uint32_t)pid : 0u;
+  uint32_t seq = p ? (process_slot_seq((int)p) & YLOCK_SEQ_MASK) : 0u;
+  return ((uint64_t)g << 32) | YLOCK_HELD_BIT |
+         ((uint64_t)seq << YLOCK_SEQ_SHIFT) | (uint64_t)p;
 }
 
 /* Every initialised ylock, so a wedge can name the lock that is stuck and who
@@ -689,6 +703,7 @@ static ylock_t *ls_ylocks[LS_YLOCK_MAX];
 static volatile int ls_ylock_n;
 
 void ylock_init(ylock_t *lock) {
+  lock->state = 0;
   lock->locked = 0;
   lock->owner = 0;
   lock->owner_pid = 0;
@@ -734,8 +749,8 @@ void lock_audit_dump_ylocks(void) {
     ylock_t *l = ls_ylocks[i];
     if (!l)
       continue;
-    int held = l->locked;
-    int nw = l->nwait;
+    int held = (__atomic_load_n(&l->state, __ATOMIC_RELAXED) != 0);
+    int nw = __atomic_load_n(&l->nwait, __ATOMIC_RELAXED);
     if (!held && nw <= 0)
       continue;
     uart_puts("  [YLOCK] ");
@@ -762,17 +777,33 @@ void lock_audit_dump_ylocks(void) {
 }
 
 int ylock_tryacquire(ylock_t *lock) {
-  if (!ls_cas_word(&lock->locked, 0, 1))
+  uint32_t c = get_cpuid();
+  int32_t pid = (c < MAX_CPUS) ? __atomic_load_n(&cpu_current_pids[c], __ATOMIC_RELAXED) : 0;
+  if (pid < 0 || pid >= MAX_PROCESSES)
+    pid = 0;
+  uint64_t tok = ylock_make_token(pid);
+  uint64_t expect = 0;
+  if (!__atomic_compare_exchange_n(&lock->state, &expect, tok, 0,
+                                   __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
     return 0;
-  lock->owner = get_cpuid() + 1;
-  {
-    uint32_t c = get_cpuid();
-    /* The holding THREAD, not just its CPU: a thread that dies inside the
-     * critical section otherwise leaves the lock held by a live-looking CPU. */
-    lock->owner_pid = (c < MAX_CPUS) ? cpu_current_pids[c] : 0;
-  }
+  /* Diagnostic mirrors (non-authoritative; state is the sole lock word). */
+  __atomic_store_n(&lock->owner, c + 1, __ATOMIC_RELAXED);
+  __atomic_store_n(&lock->owner_pid, pid, __ATOMIC_RELAXED);
+  __atomic_store_n(&lock->locked, 1, __ATOMIC_RELEASE);
   return 1;
 }
+
+#if defined(KERNEL_MODE_UNIT_TEST) || defined(HOST_TEST)
+uint64_t ylock_seed_owner_for_test(ylock_t *lock, uint32_t owner_cpu,
+                                   int32_t pid) {
+  uint64_t tok = ylock_make_token(pid);
+  __atomic_store_n(&lock->owner, owner_cpu, __ATOMIC_RELAXED);
+  __atomic_store_n(&lock->owner_pid, pid, __ATOMIC_RELAXED);
+  __atomic_store_n(&lock->locked, 1, __ATOMIC_RELAXED);
+  __atomic_store_n(&lock->state, tok, __ATOMIC_RELEASE);
+  return tok;
+}
+#endif
 
 /* Relax between acquire attempts.  `yield` on aarch64 is a hint, not a
  * context switch: the spinner keeps its CPU, which is the contract. */
@@ -784,50 +815,72 @@ static inline void spin_pause(void) {
 #endif
 }
 
-/* Is the thread that holds this ylock gone?
+/* Is the thread identified by `tok` genuinely dead and off every CPU?
  *
- * A ylock records its owner as a CPU (`owner = cpuid+1`), and a CPU outlives
- * the threads it runs.  If the holder dies inside the critical section -- a
- * thread killed while inside a FAT read, an exited process, a reaped thread --
- * the lock stays held by a live-looking CPU for ever and every later waiter
- * spins on a lock nobody will ever release.  Measured: RimWorld wedges on
- * fat_io_lock within 30 s of the click, with the owner CPU idle and no lock
- * named by [BLOCKHOLD].  `owner_pid` is what makes the leak visible.
- *
- * Conservative by construction: an unrecorded owner (pid <= 0) is NEVER
- * treated as dead, because guessing there would free a lock that is genuinely
- * in use and corrupt the FAT.
- */
-int ylock_owner_dead(ylock_t *lock) {
-  if (!lock->locked)
+ * Conservative by construction:
+ *  - unlocked (0) or reclaim-in-progress (YLOCK_RECLAIM_TOK) -> never dead;
+ *  - unrecorded owner (pid <= 0) -> NEVER guessed dead;
+ *  - slot recycled (process_slot_seq(pid) != tok_seq) -> original owning
+ *    instance is gone even if a brand-new live process now holds the pid;
+ *  - otherwise the PCB must be FREE/EXITED/THREAD_DONE AND no CPU may still
+ *    be actively executing `pid` (a killed thread finishing ext2_write() in
+ *    kernel still owns the lock until it calls ylock_release()). */
+static int ylock_token_owner_dead(uint64_t tok) {
+  if (tok == 0 || tok == YLOCK_RECLAIM_TOK)
     return 0;
-  int32_t pid = lock->owner_pid;
+  int32_t pid = (int32_t)(tok & YLOCK_PID_MASK);
   if (pid <= 0 || pid >= MAX_PROCESSES)
     return 0;
+  uint32_t tok_seq = (uint32_t)((tok >> YLOCK_SEQ_SHIFT) & YLOCK_SEQ_MASK);
+  uint32_t cur_seq = process_slot_seq((int)pid) & YLOCK_SEQ_MASK;
+  if (cur_seq != tok_seq)
+    return 1;
+  for (uint32_t c = 0; c < MAX_CPUS; c++) {
+    if (__atomic_load_n(&cpu_current_pids[c], __ATOMIC_ACQUIRE) == (int)pid)
+      return 0;
+  }
   struct process *p = process_get_pcb((int)pid);
   if (!p)
     return 1;
-  int st = p->state;
-  return (st == PROC_STATE_FREE || st == PROC_STATE_EXITED ||
-          st == PROC_STATE_THREAD_DONE) ? 1 : 0;
+  int st = __atomic_load_n(&p->state, __ATOMIC_ACQUIRE);
+  if (st != PROC_STATE_FREE && st != PROC_STATE_EXITED &&
+      st != PROC_STATE_THREAD_DONE)
+    return 0;
+  /* Re-check cpu_current_pids AFTER seeing dead state so a thread marked
+     EXITED/THREAD_DONE by process_kill_group_sig while still executing on a
+     CPU inside the critical section is never stolen mid-flight. */
+  for (uint32_t c = 0; c < MAX_CPUS; c++) {
+    if (__atomic_load_n(&cpu_current_pids[c], __ATOMIC_ACQUIRE) == (int)pid)
+      return 0;
+  }
+  return 1;
 }
 
-/* Reclaim a lock whose owning thread no longer exists.  Returns 1 when this
- * caller performed the reclaim, 0 when the lock was left alone.
- *
- * The reclaim is a CAS 1->0, so of several waiters noticing the same dead owner
- * exactly one clears it and the rest simply re-enter the normal acquire race.
- * Nothing is "handed" the lock: after the CAS every waiter competes for it as
- * usual, which is what keeps this from being a second, subtly different
- * ownership protocol. */
-int ylock_reclaim_if_owner_dead(ylock_t *lock) {
-  if (!ylock_owner_dead(lock))
+int ylock_owner_dead(ylock_t *lock) {
+  if (!lock)
     return 0;
-  if (!ls_cas_word(&lock->locked, 1, 0))
-    return 0;                     /* someone else reclaimed it first */
-  int32_t dead = lock->owner_pid;
-  lock->owner = 0;
-  lock->owner_pid = 0;
+  uint64_t tok = __atomic_load_n(&lock->state, __ATOMIC_ACQUIRE);
+  return ylock_token_owner_dead(tok);
+}
+
+/* Reclaim a lock ONLY if `lock->state` still holds `expected_tok` (exact
+ * (gen, seq, pid) identity) and that owner is dead and off every CPU.
+ * Transitions `expected_tok -> YLOCK_RECLAIM_TOK` atomically so diagnostic
+ * mirrors are cleared under exclusive ownership before releasing to 0,
+ * making it mathematically impossible to steal a live lock or clobber a
+ * subsequent acquirer's owner fields. */
+int ylock_reclaim_token(ylock_t *lock, uint64_t expected_tok) {
+  if (!lock || !ylock_token_owner_dead(expected_tok))
+    return 0;
+  uint64_t expect = expected_tok;
+  if (!__atomic_compare_exchange_n(&lock->state, &expect, YLOCK_RECLAIM_TOK,
+                                   0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+    return 0; /* released, transferred to a live owner, or reclaimed first */
+  int32_t dead = (int32_t)(expected_tok & YLOCK_PID_MASK);
+  __atomic_store_n(&lock->owner, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&lock->owner_pid, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&lock->locked, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&lock->state, 0ULL, __ATOMIC_RELEASE);
   __atomic_add_fetch(&ls_ylock_steals, 1, __ATOMIC_SEQ_CST);
   if (ls_memo_new("steal", lock))
     ls_report("[YLOCK-STEAL]", lock_name(lock), lock,
@@ -835,8 +888,16 @@ int ylock_reclaim_if_owner_dead(ylock_t *lock) {
   return 1;
 }
 
+int ylock_reclaim_if_owner_dead(ylock_t *lock) {
+  if (!lock)
+    return 0;
+  uint64_t tok = __atomic_load_n(&lock->state, __ATOMIC_ACQUIRE);
+  return ylock_reclaim_token(lock, tok);
+}
+
 void ylock_acquire(ylock_t *lock) {
-  uint32_t me = get_cpuid() + 1;
+  uint32_t c = get_cpuid();
+  uint32_t me = c + 1;
   uint64_t site = (uint64_t)(uintptr_t)__builtin_return_address(0);
 
   if (ylock_tryacquire(lock)) {
@@ -844,11 +905,22 @@ void ylock_acquire(ylock_t *lock) {
     return;
   }
 
-  /* Self-deadlock: name it rather than vanishing into an unnamed spin. */
-  if (lock->owner == me) {
-    ls_selflock++;
-    if (ls_memo_new("self", lock))
-      ls_report("[MUTEX-SELF]", lock_name(lock), lock, site, 0);
+  /* Self-deadlock: match by thread pid when available (another thread on the
+     same CPU after preemption is NOT a self-deadlock), falling back to CPU id
+     during early boot when pid <= 0. */
+  {
+    uint64_t cur_tok = __atomic_load_n(&lock->state, __ATOMIC_ACQUIRE);
+    int32_t cur_pid = (cur_tok && cur_tok != YLOCK_RECLAIM_TOK)
+                          ? (int32_t)(cur_tok & YLOCK_PID_MASK) : 0;
+    int32_t my_pid = (c < MAX_CPUS)
+                         ? __atomic_load_n(&cpu_current_pids[c], __ATOMIC_RELAXED) : 0;
+    if ((my_pid > 0 && cur_pid == my_pid) ||
+        (my_pid <= 0 && cur_tok != 0 && cur_tok != YLOCK_RECLAIM_TOK &&
+         __atomic_load_n(&lock->owner, __ATOMIC_RELAXED) == me)) {
+      ls_selflock++;
+      if (ls_memo_new("self", lock))
+        ls_report("[MUTEX-SELF]", lock_name(lock), lock, site, 0);
+    }
   }
 
   /* Why this SPINS instead of parking.
@@ -871,17 +943,17 @@ void ylock_acquire(ylock_t *lock) {
    * Parking here becomes possible the day a lock can be dropped and the
    * syscall restarted; until then a spin that reports a stall is honest and a
    * park that corrupts a frame is not. */
-  lock->nwait++;
+  __atomic_add_fetch(&lock->nwait, 1, __ATOMIC_RELAXED);
   uint64_t spins = 0;
   for (;;) {
     if (ylock_tryacquire(lock))
       break;
     spin_pause();
     /* A dead owner is the wedge this lock cannot survive: nothing will ever
-     * release it.  Checked cheaply (a table lookup) rather than only at the
-     * stall threshold, so a leaked lock is reclaimed in microseconds instead
-     * of after a second of spinning. */
-    if ((spins & 0x3FF) == 0 && ylock_reclaim_if_owner_dead(lock))
+     * release it.  Checked after real spinning (spins > 0) so an uncontended
+     * handover never enters the reclaim path unnecessarily, and reclaimed
+     * strictly via 64-bit CAS on the exact observed (gen, seq, pid) token. */
+    if (spins > 0 && (spins & 0x3FF) == 0 && ylock_reclaim_if_owner_dead(lock))
       continue;
     if ((++spins & 0xFFFFF) == 0) {
       /* ~1M iterations: report, but keep waiting -- the holder may be polling
@@ -898,23 +970,24 @@ void ylock_acquire(ylock_t *lock) {
      * honest device wait reaches, print the contention from the waiter. */
     if (spins >= (64ull << 20) && ls_memo_new("wedge", lock)) {
       ls_report("[YLOCK-WEDGE]", lock_name(lock), lock,
-                (uint64_t)lock->owner - 1, lock->nwait);
+                (uint64_t)lock->owner - 1, (uint64_t)lock->nwait);
       {
+        uint64_t wtok = __atomic_load_n(&lock->state, __ATOMIC_RELAXED);
+        int32_t wpid = (wtok && wtok != YLOCK_RECLAIM_TOK)
+                           ? (int32_t)(wtok & YLOCK_PID_MASK) : lock->owner_pid;
         struct kline ko;
         kl_init(&ko);
         kl_s(&ko, "[YLOCK-OWNER] ");
         kl_s(&ko, lock_name(lock));
         kl_s(&ko, " pid=");
-        kl_i(&ko, (long)lock->owner_pid);
+        kl_i(&ko, (long)wpid);
         kl_s(&ko, " cpu=");
         kl_i(&ko, (long)lock->owner - 1);
         kl_s(&ko, " pcb_live=");
-        kl_i(&ko, (lock->owner_pid > 0 &&
-                   process_get_pcb((int)lock->owner_pid) != 0) ? 1 : 0);
+        kl_i(&ko, (wpid > 0 && process_get_pcb((int)wpid) != 0) ? 1 : 0);
         /* WHERE the holder is: an alive owner that never releases is either
          * inside a syscall (last_syscall names it) or not scheduled at all. */
-        struct process *op = lock->owner_pid > 0
-                                 ? process_get_pcb((int)lock->owner_pid) : 0;
+        struct process *op = wpid > 0 ? process_get_pcb((int)wpid) : 0;
         if (op) {
           kl_s(&ko, " ost=");
           kl_i(&ko, (long)op->state);
@@ -933,7 +1006,7 @@ void ylock_acquire(ylock_t *lock) {
       lock_audit_dump_ylocks();
     }
   }
-  lock->nwait--;
+  __atomic_sub_fetch(&lock->nwait, 1, __ATOMIC_RELAXED);
   lock_audit_held_push(lock, site);
 }
 
@@ -943,12 +1016,11 @@ void ylock_release(ylock_t *lock) {
 #ifdef KERNEL_MODE_UNIT_TEST
   lockdbg_note_releasing((const spinlock_t *)lock);
 #endif
-  lock->owner = 0;
-  lock->owner_pid = 0;
-  __atomic_store_n(&lock->locked, 0, __ATOMIC_RELEASE);
-  /* No waiters to wake: a ylock waiter spins with interrupts enabled (see
-   * ylock_acquire).  If parking is ever restored, the wake edge belongs HERE
-   * and must be wake-ALL -- handing one wake to one waiter loses the herd the
-   * moment that single wake is dropped by the tick's catch-all. */
+  /* Clear diagnostic mirrors BEFORE releasing the authoritative `state` word
+     so no subsequent acquirer can race against our zero stores. */
+  __atomic_store_n(&lock->owner, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&lock->owner_pid, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&lock->locked, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&lock->state, 0ULL, __ATOMIC_RELEASE);
 }
 
