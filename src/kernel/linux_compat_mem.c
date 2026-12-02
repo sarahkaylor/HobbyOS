@@ -779,9 +779,75 @@ void l_mem_trace(const char *name, struct process *p, uint64_t a0, uint64_t a1,
 }
 #endif /* RW_TRACE_MEM */
 
+/* ---- mlock / munlock / mlockall / munlockall ----------------------------
+ * HobbyOS has no swap space, so every mapped page stays resident in RAM.
+ * Validate range/flags and return 0 (silences gnome-keyring-daemon / Chrome
+ * mlock ENOSYS while rejecting unmapped ranges with -ENOMEM as Linux does). */
+#ifdef LINUX_ABI_ARM64
+#ifndef L_SYS_mlock
+#define L_SYS_mlock 228
+#endif
+#ifndef L_SYS_munlock
+#define L_SYS_munlock 229
+#endif
+#ifndef L_SYS_mlockall
+#define L_SYS_mlockall 230
+#endif
+#ifndef L_SYS_munlockall
+#define L_SYS_munlockall 231
+#endif
+#else
+#ifndef L_SYS_mlock
+#define L_SYS_mlock 149
+#endif
+#ifndef L_SYS_munlock
+#define L_SYS_munlock 150
+#endif
+#ifndef L_SYS_mlockall
+#define L_SYS_mlockall 151
+#endif
+#ifndef L_SYS_munlockall
+#define L_SYS_munlockall 152
+#endif
+#endif
+
+static int l_mem_mlock_common(struct process *p, struct trap_frame *tf) {
+  uint64_t addr = l_arg(tf, 0);
+  uint64_t len = l_arg(tf, 1);
+  if (len == 0) return l_ret(tf, 0);
+  uint64_t start = addr & ~(uint64_t)(LPG - 1);
+  uint64_t end = addr + len;
+  if (end < addr) return l_ret(tf, -ENOMEM);
+  end = (end + LPG - 1) & ~(uint64_t)(LPG - 1);
+  if (end < start) return l_ret(tf, -ENOMEM);
+  struct addr_space *as = l_as(p);
+  if (!as) return l_ret(tf, -ENOMEM);
+  uint64_t cur = start;
+  while (cur < end) {
+    struct vm_region *r = vm_region_find(as, cur);
+    if (!r) return l_ret(tf, -ENOMEM);
+    uint64_t rend = r->base + r->len;
+    if (rend <= cur) return l_ret(tf, -ENOMEM);
+    cur = rend;
+  }
+  return l_ret(tf, 0);
+}
+
+static int l_mem_mlockall(struct process *p, struct trap_frame *tf) {
+  (void)p;
+  uint64_t flags = l_arg(tf, 0);
+  if (flags == 0 || (flags & ~7ULL)) return l_ret(tf, -EINVAL);
+  return l_ret(tf, 0);
+}
+
+static int l_mem_munlockall(struct process *p, struct trap_frame *tf) {
+  (void)p;
+  return l_ret(tf, 0);
+}
+
 /* ---- the table ---------------------------------------------------------- */
 
-const struct l_sysent l_tab_mem[] = { {L_SYS_mmap, l_mem_mmap, "mmap"}, {L_SYS_mprotect, l_mem_mprotect, "mprotect"}, {L_SYS_munmap, l_mem_munmap, "munmap"}, {L_SYS_brk, l_mem_brk, "brk"}, {L_SYS_mremap, l_mem_mremap, "mremap"}, {L_SYS_msync, l_mem_msync, "msync"}, {L_SYS_mincore, l_mem_mincore, "mincore"}, {L_SYS_madvise, l_mem_madvise, "madvise"}, {L_SYS_memfd_create, l_mem_memfd_create, "memfd_create"},
+const struct l_sysent l_tab_mem[] = { {L_SYS_mmap, l_mem_mmap, "mmap"}, {L_SYS_mprotect, l_mem_mprotect, "mprotect"}, {L_SYS_munmap, l_mem_munmap, "munmap"}, {L_SYS_brk, l_mem_brk, "brk"}, {L_SYS_mremap, l_mem_mremap, "mremap"}, {L_SYS_msync, l_mem_msync, "msync"}, {L_SYS_mincore, l_mem_mincore, "mincore"}, {L_SYS_madvise, l_mem_madvise, "madvise"}, {L_SYS_memfd_create, l_mem_memfd_create, "memfd_create"}, {L_SYS_mlock, l_mem_mlock_common, "mlock"}, {L_SYS_munlock, l_mem_mlock_common, "munlock"}, {L_SYS_mlockall, l_mem_mlockall, "mlockall"}, {L_SYS_munlockall, l_mem_munlockall, "munlockall"},
   L_SYSENT_END
 };
 

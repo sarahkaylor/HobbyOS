@@ -4330,9 +4330,10 @@ void process_exit(struct trap_frame *tf) {
      other's CPU claim -- both until the drain timeout (P4: services.exe,
      "[THREADS] exit_group claim drain timeout" twice for one group).  The
      loser just leaves its CPU; the owner's drain then completes. */
-  if (grp->exit_owner && grp->exit_owner != cur->pid) {
-    if (cur != grp) {
-      cur->state = PROC_STATE_THREAD_DONE;
+  if (grp->teardown_done || (grp->exit_owner && grp->exit_owner != cur->pid)) {
+    if (cur->state != PROC_STATE_THREAD_DONE && cur->state != PROC_STATE_FREE &&
+        cur->state != PROC_STATE_EXITED) {
+      cur->state = (cur != grp) ? PROC_STATE_THREAD_DONE : PROC_STATE_EXITED;
       sched_dequeue(cur);
     }
     cur->futex_uaddr = 0;
@@ -4385,15 +4386,17 @@ void process_exit(struct trap_frame *tf) {
   /* The caller is dead but must NOT free its own slot while still running
      (a concurrent process_create could re-init a PCB whose context
      save_context may still write -- the hazard process_exit avoids with
-     EXITED).  If it is not the anchor, it becomes a THREAD_DONE tombstone;
-     the anchor's final state was set by the teardown. */
-  if (cur != grp) {
+     EXITED).  Ensure BOTH secondary threads (THREAD_DONE) and the leader
+     (EXITED) are unconditionally non-runnable before schedule(tf, 0), even
+     if group_teardown() returned early after a racing kill/exit claimed
+     teardown_done (prevents resuming user space into glibc _exit's `hlt`). */
+  {
     uint64_t dflags = spinlock_acquire_irqsave(&proc_lock);
     cur->futex_uaddr = 0;
     cur->wake_ms = 0;
     if (cur->state != PROC_STATE_THREAD_DONE && cur->state != PROC_STATE_FREE &&
         cur->state != PROC_STATE_EXITED) {
-      cur->state = PROC_STATE_THREAD_DONE;
+      cur->state = (cur != grp) ? PROC_STATE_THREAD_DONE : PROC_STATE_EXITED;
       sched_dequeue(cur);
     }
     spinlock_release_irqrestore(&proc_lock, dflags);
@@ -4676,7 +4679,7 @@ int process_pid_alive(int pid) {
 
 void process_kill_group_sig(struct process *p, int sig) {
   uint64_t flags = spinlock_acquire_irqsave(&proc_lock);
-  if (!process_group_alive_locked(p)) {
+  if (!process_group_alive_locked(p) || p->teardown_done || p->exit_owner != 0) {
     spinlock_release_irqrestore(&proc_lock, flags);
     return;
   }

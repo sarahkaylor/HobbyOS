@@ -1210,6 +1210,41 @@ static void test_run_tmpfs_sock_attrs_and_msg_trunc(void) {
   }
   verdict("C23", "MSG_PEEK|MSG_TRUNC on AF_UNIX DGRAM + AF_NETLINK (ip addr)",
           dgram_ok && nl_ok, "dgram=%d nl=%d", dgram_ok, nl_ok);
+
+  /* C24: mlock/munlock + personality(0xFFFFFFFF) + SMP exit_group vs kill(SIGINT) race. */
+  int ml_ok = 0;
+  void *mp = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (mp != MAP_FAILED) {
+    memset(mp, 0x5a, 4096);
+    int r1 = mlock(mp, 4096);
+    int r2 = munlock(mp, 4096);
+    errno = 0;
+    int r3 = mlock((void *)(uintptr_t)0x10000ULL, 4096);
+    int bad_ok = (r3 < 0 && errno == ENOMEM);
+    munmap(mp, 4096);
+    ml_ok = (r1 == 0 && r2 == 0 && bad_ok);
+  }
+  long per = syscall(SYS_personality, 0xFFFFFFFFUL);
+  int per_ok = (per >= 0 && (per & 0xFFL) == 0);
+  int race_ok = 1;
+  for (int it = 0; it < 16; it++) {
+    pid_t rc = fork();
+    if (rc == 0) {
+      _exit(0);
+    }
+    if (rc < 0) { race_ok = 0; break; }
+    /* Race SIGINT directly against child's exit_group(0). */
+    (void)kill(rc, SIGINT);
+    int st = 0;
+    if (waitpid(rc, &st, 0) != rc) { race_ok = 0; break; }
+    if (!((WIFEXITED(st) && WEXITSTATUS(st) == 0) ||
+          (WIFSIGNALED(st) && WTERMSIG(st) == SIGINT))) {
+      race_ok = 0;
+      break;
+    }
+  }
+  verdict("C24", "mlock/munlock + personality + SMP exit/SIGINT race",
+          ml_ok && per_ok && race_ok, "ml=%d per=%d race=%d", ml_ok, per_ok, race_ok);
 }
 
 int main(void) {

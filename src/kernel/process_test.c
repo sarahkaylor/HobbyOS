@@ -2099,6 +2099,43 @@ static void test_c2_high_process_scale(void) {
   EXPECT_EQ(process_free_slots(), free0);
 }
 
+/* #79 regression: a concurrent process_kill_group_sig() must bail without
+ * double-teardown or clobbering state/exit_status when the leader is already
+ * inside process_exit() (exit_owner != 0) or group_teardown() (teardown_done). */
+static void test_exit_kill_group_sig_teardown_race(void) {
+  uart_puts("  Running test_exit_kill_group_sig_teardown_race...\n");
+  tests_run++;
+
+  int free0 = process_free_slots();
+  int pid = process_create();
+  ASSERT(pid > 0);
+  struct process *p = process_get_pcb(pid);
+  ASSERT(p != 0);
+  p->state = PROC_STATE_RUNNING;
+  p->exit_status = (42 << 8);
+
+  /* Case A: leader owns exit (exit_owner != 0) before group_teardown completes. */
+  p->exit_owner = pid;
+  p->teardown_done = 0;
+  process_kill_group_sig(p, 2 /* SIGINT */);
+  EXPECT_EQ((int)p->state, (int)PROC_STATE_RUNNING);
+  EXPECT_EQ(p->teardown_done, 0u);
+  EXPECT_EQ(p->exit_status, (42 << 8));
+
+  /* Case B: group_teardown already claimed teardown_done (mid-fd-close window). */
+  p->exit_owner = 0;
+  p->teardown_done = 1;
+  process_kill_group_sig(p, 2 /* SIGINT */);
+  EXPECT_EQ((int)p->state, (int)PROC_STATE_RUNNING);
+  EXPECT_EQ(p->exit_status, (42 << 8));
+
+  p->teardown_done = 0;
+  p->exit_owner = 0;
+  p->live_threads = 0;
+  process_free(pid);
+  EXPECT_EQ(process_free_slots(), free0);
+}
+
 void process_test_suite(void) {
   uart_puts("process_test_suite:\n");
   vm_arch_restore_kernel(); /* P1 (S5): v1-context tests run on the kernel table */
@@ -2137,6 +2174,7 @@ void process_test_suite(void) {
   test_sysstat_cpu_window_math();
   test_kill_protection_and_cleanup();
   test_c2_high_process_scale();
+  test_exit_kill_group_sig_teardown_race();
 }
 
 #endif // KERNEL_MODE_UNIT_TEST
