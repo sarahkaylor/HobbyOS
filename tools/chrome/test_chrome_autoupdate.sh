@@ -24,7 +24,7 @@
 #   --mirror-port PORT       Local HTTP port for signed N-1/N APT mirror (default: 18080)
 #   --skip-omaha             Skip CDP chrome://components check (for headless chroot-only selftest)
 #   --out DIR                Output artifact directory (default: /tmp/hobbyos_chrome_autoupdate_<arch>)
-#   --timeout SEC            Guest boot timeout (default: 420 x86_64, 720 arm64)
+#   --timeout SEC            Guest boot timeout (default: 1200 x86_64, 720 arm64)
 #   -h, --help               Show help
 set -euo pipefail
 
@@ -70,7 +70,7 @@ esac
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 MIRROR_PY="$ROOT/tools/chrome/mk_signed_apt_mirror.py"
 OUT_DIR="${OUT_DIR:-/tmp/hobbyos_chrome_autoupdate_${ARCH}}"
-TIMEOUT="${TIMEOUT:-$([ "$ARCH" = "x86_64" ] && echo 780 || echo 720)}"
+TIMEOUT="${TIMEOUT:-$([ "$ARCH" = "x86_64" ] && echo 1200 || echo 720)}"
 export PATH="/usr/sbin:/sbin:/opt/homebrew/opt/e2fsprogs/sbin:/opt/homebrew/sbin:$PATH"
 mkdir -p "$OUT_DIR"
 
@@ -139,18 +139,110 @@ HTTP_PIDS+=($!)
 sleep 1
 
 # Build CDP Omaha + UpgradeDetector verification helper (runs against live Chrome on CDP_PORT)
+CDP_LOCAL=$(( CDP_PORT > 1024 ? CDP_PORT - 1 : CDP_PORT + 1 ))
+CDP_PROXY_PY="$OUT_DIR/c5_cdp_proxy.py"
+cat > "$CDP_PROXY_PY" <<'PY'
+#!/usr/bin/env python3
+"""Minimal loopback TCP proxy exposing Chrome's 127.0.0.1 DevTools port to QEMU hostfwd."""
+import re, socket, sys, threading
+
+listen_port = int(sys.argv[1])
+target_port = int(sys.argv[2])
+
+def c2u(c, u):
+    try:
+        first = b""
+        while b"\r\n\r\n" not in first and len(first) < 65536:
+            chunk = c.recv(65536)
+            if not chunk:
+                break
+            first += chunk
+        if not first:
+            return
+        if b"\r\n\r\n" in first:
+            hdr, rest = first.split(b"\r\n\r\n", 1)
+            hdr = re.sub(
+                rb"(?i)\r\nHost:[^\r\n]*",
+                f"\r\nHost: 127.0.0.1:{target_port}".encode(),
+                hdr,
+            )
+            first = hdr + b"\r\n\r\n" + rest
+        u.sendall(first)
+        while True:
+            d = c.recv(65536)
+            if not d:
+                break
+            u.sendall(d)
+    except Exception:
+        pass
+    finally:
+        for s in (c, u):
+            try:
+                s.close()
+            except Exception:
+                pass
+
+def u2c(u, c):
+    try:
+        while True:
+            d = u.recv(65536)
+            if not d:
+                break
+            c.sendall(d)
+    except Exception:
+        pass
+    finally:
+        for s in (c, u):
+            try:
+                s.close()
+            except Exception:
+                pass
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("0.0.0.0", listen_port))
+srv.listen(64)
+while True:
+    c, _ = srv.accept()
+    try:
+        u = socket.create_connection(("127.0.0.1", target_port), timeout=5)
+        u.settimeout(None)
+        c.settimeout(None)
+        for s in (c, u):
+            try:
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except Exception:
+                pass
+        threading.Thread(target=c2u, args=(c, u), daemon=True).start()
+        threading.Thread(target=u2c, args=(u, c), daemon=True).start()
+    except Exception:
+        c.close()
+PY
+chmod 0755 "$CDP_PROXY_PY"
+
 OMAHA_PY="$OUT_DIR/verify_omaha_cdp.py"
 cat > "$OMAHA_PY" <<'PY'
 #!/usr/bin/env python3
-"""Verify live Omaha chrome://components update and CDP Browser.getVersion."""
-import base64, json, os, socket, struct, sys, time, urllib.request
+"""Verify live Omaha chrome://components update, zero workaround flags, sandbox, and CDP Browser.getVersion."""
+import base64, json, os, re, socket, struct, sys, time, urllib.request
+
+FORBIDDEN_FLAGS = (
+    "--no-sandbox",
+    "--disable-setuid-sandbox",
+    "--disable-seccomp-filter-sandbox",
+    "--disable-dev-shm-usage",
+    "--password-store=basic",
+)
+
+def rewrite_ws_url(url, port):
+    return re.sub(r"^ws://[^/]+", f"ws://127.0.0.1:{port}", url)
 
 class WS:
-    def __init__(self, url):
+    def __init__(self, url, timeout=60):
         rest = url[5:]
         hp, path = rest.split("/", 1)
         host, port = hp.split(":")
-        self.s = socket.create_connection((host, int(port)), timeout=20)
+        self.s = socket.create_connection((host, int(port)), timeout=timeout)
         key = base64.b64encode(os.urandom(16)).decode()
         self.s.sendall((
             f"GET /{path} HTTP/1.1\r\nHost: {hp}\r\nUpgrade: websocket\r\n"
@@ -158,14 +250,20 @@ class WS:
         ).encode())
         buf = b""
         while b"\r\n\r\n" not in buf:
-            buf += self.s.recv(4096)
-        _, extra = buf.split(b"\r\n\r\n", 1)
+            chunk = self.s.recv(4096)
+            if not chunk:
+                raise EOFError("ws handshake closed")
+            buf += chunk
+        hdr, extra = buf.split(b"\r\n\r\n", 1)
+        if b"101" not in hdr.splitlines()[0]:
+            raise RuntimeError(f"ws upgrade failed: {hdr!r}")
         self.buf = bytearray(extra)
         self.nid = 1
     def _rx(self, n):
         while len(self.buf) < n:
             c = self.s.recv(65536)
-            if not c: raise EOFError("ws closed")
+            if not c:
+                raise EOFError("ws closed")
             self.buf.extend(c)
         o = bytes(self.buf[:n]); del self.buf[:n]; return o
     def call(self, method, params=None):
@@ -178,62 +276,168 @@ class WS:
         else: h.append(0x80 | 127); h.extend(struct.pack("!Q", len(p)))
         h.extend(m)
         self.s.sendall(bytes(h) + bytes(b ^ m[i & 3] for i, b in enumerate(p)))
+        frag = bytearray()
         while True:
             b1, b2 = self._rx(2)
+            fin = (b1 & 0x80) != 0
             op, ln = b1 & 0xf, b2 & 0x7f
             if ln == 126: ln = struct.unpack("!H", self._rx(2))[0]
             elif ln == 127: ln = struct.unpack("!Q", self._rx(8))[0]
             data = self._rx(ln)
             if op == 8: raise EOFError("close")
-            if op in (1, 2):
-                msg = json.loads(data.decode("utf-8", errors="replace"))
+            if op == 9:
+                pm = os.urandom(4)
+                self.s.sendall(bytes([0x8a, 0x80 | len(data)]) + pm + bytes(b ^ pm[i & 3] for i, b in enumerate(data)))
+                continue
+            if op == 10:
+                continue
+            if op in (0, 1, 2):
+                frag.extend(data)
+                if not fin:
+                    continue
+                payload = bytes(frag)
+                frag.clear()
+                msg = json.loads(payload.decode("utf-8", errors="replace"))
                 if msg.get("id") == cid:
                     return msg
+    def eval_val(self, expr):
+        r = self.call("Runtime.evaluate", {"expression": expr, "returnByValue": True})
+        return r.get("result", {}).get("result", {}).get("value")
+    def close(self):
+        try:
+            self.s.close()
+        except Exception:
+            pass
 
-def wait_ver(port, timeout=30):
+DEEP_TEXT_JS = """(() => {
+    const out = [];
+    const walk = (n) => {
+        if (!n) return;
+        if (n.nodeType === 3) { const t = n.textContent.trim(); if (t) out.push(t); }
+        if (n.shadowRoot) walk(n.shadowRoot);
+        for (const c of (n.childNodes || [])) walk(c);
+    };
+    walk(document.body || document.documentElement);
+    return out.join('\\n');
+})()"""
+
+def wait_ver(port, timeout=60):
     end = time.time() + timeout
     while time.time() < end:
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=2) as r:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=3) as r:
                 return json.loads(r.read().decode())
         except Exception:
-            time.sleep(0.3)
+            time.sleep(0.4)
     raise RuntimeError(f"CDP port {port} timed out")
+
+def get_page_target(port, bws, timeout=30):
+    end = time.time() + timeout
+    created = False
+    while time.time() < end:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=5) as r:
+                targets = json.loads(r.read().decode())
+            pages = [t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+            if pages:
+                return pages[0]
+            if not created:
+                bws.call("Target.createTarget", {"url": "about:blank"})
+                created = True
+        except Exception:
+            pass
+        time.sleep(0.5)
+    raise RuntimeError("no CDP page target available")
 
 def main():
     port = int(sys.argv[1])
     out_json = sys.argv[2]
     expect_ver = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else None
-    ver = wait_ver(port, timeout=60)
-    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=5) as r:
-        targets = json.loads(r.read().decode())
-    page = next(t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl"))
-    ws = WS(page["webSocketDebuggerUrl"])
+    mode = sys.argv[4] if len(sys.argv) > 4 else "host"
+
+    ver = wait_ver(port, timeout=90)
+    bws = WS(rewrite_ws_url(ver["webSocketDebuggerUrl"], port))
+    cdp_ver = bws.call("Browser.getVersion").get("result", {})
+    browser_ver = cdp_ver.get("product") or ver.get("Browser", "")
+    ver_match = (expect_ver is None) or (expect_ver in browser_ver)
+
+    page = get_page_target(port, bws, timeout=30)
+    ws = WS(rewrite_ws_url(page["webSocketDebuggerUrl"], port))
     ws.call("Page.enable")
     ws.call("Runtime.enable")
+
+    # 1. chrome://version — verify zero workaround flags & non-root profile
+    ws.call("Page.navigate", {"url": "chrome://version"})
+    vinfo = {"cmd": "", "prof": "", "text": ""}
+    for _ in range(40):
+        time.sleep(0.5)
+        raw = ws.eval_val("""JSON.stringify({
+            cmd: (document.getElementById('command_line')||{}).textContent||'',
+            prof: (document.getElementById('profile_path')||{}).textContent||'',
+            text: (document.body||{}).innerText||''
+        })""")
+        if raw:
+            vinfo = json.loads(raw)
+            if vinfo["cmd"].strip() and vinfo["prof"].strip():
+                break
+    cmdline = vinfo["cmd"].strip()
+    prof = vinfo["prof"].strip()
+    if not prof:
+        for line in vinfo["text"].splitlines():
+            if "Profile Path" in line or "/Default" in line:
+                prof = line.strip()
+                break
+    bad_flags = [f for f in FORBIDDEN_FLAGS if f in cmdline]
+    profile_ok = (mode != "guest") or ("/home/hobby" in cmdline and "/home/hobby" in (prof or vinfo["text"]))
+
+    # 2. chrome://sandbox — verify multi-layer sandbox status
+    ws.call("Page.navigate", {"url": "chrome://sandbox"})
+    sbox_text = ""
+    for _ in range(40):
+        time.sleep(0.5)
+        sbox_text = ws.eval_val(DEEP_TEXT_JS) or ""
+        if "adequately sandboxed" in sbox_text.lower() or "not adequately sandboxed" in sbox_text.lower():
+            break
+    sandbox_adequate = "adequately sandboxed" in sbox_text.lower()
+
+    # 3. chrome://components — live Omaha check against update.googleapis.com
     ws.call("Page.navigate", {"url": "chrome://components"})
-    time.sleep(4.0)
-    # Trigger Omaha update check on first 4 components (piercing any Shadow DOM)
-    ws.call("Runtime.evaluate", {
-        "expression": """(() => {
-            const btns = [];
-            const walk = (r) => {
-                if (!r) return;
-                if (r.querySelectorAll) r.querySelectorAll('button').forEach(b => {
-                    if (/check for update/i.test(b.textContent || '')) btns.push(b);
-                });
-                if (r.shadowRoot) walk(r.shadowRoot);
-                for (const c of (r.childNodes || [])) walk(c);
+    nbtn = 0
+    for _ in range(50):
+        time.sleep(0.5)
+        nbtn = int(ws.eval_val("""(() => {
+            const seen = new Set();
+            const walk = (n) => {
+                if (!n) return;
+                if (n.tagName === 'BUTTON' && /check for update/i.test(n.textContent || '')) seen.add(n);
+                if (n.shadowRoot) walk(n.shadowRoot);
+                for (const c of (n.childNodes || [])) walk(c);
             };
             walk(document);
-            btns.slice(0, 4).forEach(b => b.click());
-            return btns.length;
-        })()""",
-        "returnByValue": True,
-    })
-    time.sleep(6.0)
-    ev = ws.call("Runtime.evaluate", {
-        "expression": """(() => {
+            return seen.size;
+        })()""") or 0)
+        if nbtn >= 1:
+            break
+
+    # Trigger live Omaha update check on first 4 distinct components (piercing Shadow DOM)
+    clicked = int(ws.eval_val("""(() => {
+        const btns = [];
+        const walk = (n) => {
+            if (!n) return;
+            if (n.tagName === 'BUTTON' && /check for update/i.test(n.textContent || '')) btns.push(n);
+            if (n.shadowRoot) walk(n.shadowRoot);
+            for (const c of (n.childNodes || [])) walk(c);
+        };
+        walk(document);
+        const target = btns.slice(0, 4);
+        target.forEach(b => b.click());
+        return target.length;
+    })()""") or 0)
+
+    info = {"title": "", "count": nbtn, "text": ""}
+    for i in range(15):
+        time.sleep(1.0)
+        raw = ws.eval_val("""(() => {
             const out = [];
             let btnCount = 0;
             const walk = (n) => {
@@ -249,28 +453,53 @@ def main():
                 count: btnCount,
                 text: out.join('\\n').slice(0, 16000)
             });
-        })()""",
-        "returnByValue": True,
-    })
-    info = json.loads(ev["result"]["result"]["value"])
-    browser_ver = ver.get("Browser", "")
-    ver_match = (expect_ver is None) or (expect_ver in browser_ver)
+        })()""")
+        if raw:
+            info = json.loads(raw)
+        if i >= 5 and re.search(r"(Updated|Up-to-date|Component not updated)", info["text"], re.I):
+            break
+
+    omaha_live = bool(re.search(r"(Updated|Up-to-date|Checking for status|Downloading|Component not updated)", info["text"], re.I))
     report = {
         "browser_version": browser_ver,
+        "cdp_get_version": cdp_ver,
         "expected_version": expect_ver,
         "version_match": ver_match,
+        "command_line": cmdline,
+        "profile_path": prof,
+        "profile_ok": profile_ok,
+        "forbidden_flags_found": bad_flags,
+        "sandbox_adequate": sandbox_adequate,
+        "sandbox_sample": sbox_text[:1000],
         "components_count": info["count"],
-        "sample": info["text"][:2000],
+        "clicked_buttons": clicked,
+        "omaha_live_response": omaha_live,
+        "sample": info["text"][:2500],
     }
     with open(out_json, "w") as f:
         json.dump(report, f, indent=2)
-    print(f"[C5-OMAHA] browser={browser_ver} expected={expect_ver} match={ver_match} components={report['components_count']}")
+    print(
+        f"[C5-OMAHA] browser={browser_ver} expected={expect_ver} match={ver_match} "
+        f"bad_flags={bad_flags} sandbox={sandbox_adequate} profile_ok={profile_ok} "
+        f"components={report['components_count']} omaha_live={omaha_live}",
+        flush=True,
+    )
     try:
-        bws = WS(ver["webSocketDebuggerUrl"])
         bws.call("Browser.close")
     except Exception:
         pass
-    if report["components_count"] < 1 or not ver_match:
+    ws.close()
+    bws.close()
+
+    ok = (
+        ver_match
+        and len(cmdline) > 0
+        and len(bad_flags) == 0
+        and profile_ok
+        and report["components_count"] >= 1
+        and (mode != "guest" or sandbox_adequate)
+    )
+    if not ok:
         sys.exit(1)
 
 if __name__ == "__main__":
@@ -366,23 +595,69 @@ rmdir "\$BACKUP_SRC" 2>/dev/null || true
 sync
 echo "[C5] AUTOUPDATE_APT_PASS pkg=\$PKG_NAME from=\$VER_N1 to=\$VER_N"
 
-# Phase C (guest mode): relaunch upgraded Chrome as uid=1000 (hobby) on CDP_PORT so host
-# verifies post-upgrade Browser.getVersion == VER_N and live Omaha chrome://components.
+# Phase C (guest mode): relaunch upgraded Chrome as uid=1000 (hobby) on CDP_LOCAL
+# behind a loopback TCP proxy on CDP_PORT so host verifies Browser.getVersion == VER_N,
+# zero workaround flags, green sandbox, and live Omaha chrome://components.
 if [ "${MODE}" = "guest" ] && [ "${SKIP_OMAHA}" -eq 0 ] && [ "\$PKG_NAME" = "google-chrome-stable" ]; then
+  for _ in \$(seq 1 40); do
+    [ -r /run/user/1000/hobbyos-session.env ] && break
+    sleep 0.5
+  done
   if [ -r /run/user/1000/hobbyos-session.env ]; then
     set -a; . /run/user/1000/hobbyos-session.env; set +a
   fi
   export DISPLAY="\${DISPLAY:-:0}"
-  echo "[C5] === Phase C: launching upgraded Chrome (version=\$VER_N) on CDP port ${CDP_PORT} ==="
+  C5_PROFILE="/home/hobby/.config/google-chrome-c5"
+  rm -rf "\$C5_PROFILE"
+  mkdir -p "\$C5_PROFILE"
+  chown -R 1000:1000 /home/hobby/.config
+  echo "[C5] === Phase C: launching upgraded Chrome (version=\$VER_N) as uid=1000 on CDP ${CDP_PORT}->127.0.0.1:${CDP_LOCAL} ==="
+  python3 -u "\$STAGE_DIR/c5_cdp_proxy.py" ${CDP_PORT} ${CDP_LOCAL} > /tmp/c5_cdp_proxy.log 2>&1 &
+  PROXY_PID=\$!
   /usr/local/bin/hobbyos-run-as-hobby /usr/bin/google-chrome-stable \
-    --remote-debugging-port=${CDP_PORT} \
-    --remote-debugging-address=0.0.0.0 \
+    --user-data-dir="\$C5_PROFILE" \
+    --remote-debugging-port=${CDP_LOCAL} \
+    --window-size=1280,800 \
     --no-first-run --no-default-browser-check about:blank \
     > /tmp/c5_chrome_omaha.log 2>&1 &
   CHROME_PID=\$!
-  echo "[C5] CHROME_CDP_READY port=${CDP_PORT} pid=\$CHROME_PID"
+  CDP_UP=0
+  for _ in \$(seq 1 180); do
+    if ! kill -0 "\$CHROME_PID" 2>/dev/null; then
+      echo "[C5] FAIL upgraded Chrome exited early before CDP ready"
+      tail -n 60 /tmp/c5_chrome_omaha.log || true
+      kill "\$PROXY_PID" 2>/dev/null || true
+      exit 1
+    fi
+    if curl -sS --max-time 2 "http://127.0.0.1:${CDP_PORT}/json/version" 2>/dev/null | grep -q 'webSocketDebuggerUrl'; then
+      CDP_UP=1
+      break
+    fi
+    sleep 1
+  done
+  if [ "\$CDP_UP" -ne 1 ]; then
+    echo "[C5] FAIL upgraded Chrome CDP did not become ready within 180s"
+    tail -n 60 /tmp/c5_chrome_omaha.log || true
+    kill "\$CHROME_PID" "\$PROXY_PID" 2>/dev/null || true
+    exit 1
+  fi
+  echo "[C5] CHROME_CDP_READY port=${CDP_PORT} local_port=${CDP_LOCAL} pid=\$CHROME_PID"
   # Stay alive until host closes Chrome via Browser.close (bounded wait)
   wait "\$CHROME_PID" || true
+  kill "\$PROXY_PID" 2>/dev/null || true
+  # Ensure crashpad/helper child processes release any open-unlinked profile files before sync
+  for _ in \$(seq 1 5); do
+    pkill -0 -f '/opt/google/chrome/' 2>/dev/null || break
+    sleep 1
+  done
+  pkill -TERM -f '/opt/google/chrome/' 2>/dev/null || true
+  for _ in \$(seq 1 5); do
+    pkill -0 -f '/opt/google/chrome/' 2>/dev/null || break
+    sleep 1
+  done
+  pkill -KILL -f '/opt/google/chrome/' 2>/dev/null || true
+  sync
+  sleep 1
   sync
   echo "[C5] CHROME_CDP_DONE"
 fi
@@ -458,7 +733,7 @@ if [ "$MODE" = "chroot-selftest" ]; then
     HTTP_PIDS+=($CHROME_PID)
     EXPECT_VER=""
     [ "$FAST_SYNTHETIC" -eq 0 ] && EXPECT_VER="${VER_N%-*}"
-    python3 "$OMAHA_PY" "$CDP_PORT" "$OUT_DIR/omaha_components.json" "$EXPECT_VER"
+    python3 "$OMAHA_PY" "$CDP_PORT" "$OUT_DIR/omaha_components.json" "$EXPECT_VER" "host"
     kill "$CHROME_PID" "$XVFB_PID" 2>/dev/null || true
     log "PASS Phase C: live Omaha chrome://components verified ($OUT_DIR/omaha_components.json)"
   fi
@@ -503,6 +778,9 @@ sif "var/tmp/c5_valid.sources" mode 0100644
 rm "var/tmp/c5_tampered.sources"
 write "${REPO_TAMPERED}/google-chrome-local.sources" "var/tmp/c5_tampered.sources"
 sif "var/tmp/c5_tampered.sources" mode 0100644
+rm "var/tmp/c5_cdp_proxy.py"
+write "${CDP_PROXY_PY}" "var/tmp/c5_cdp_proxy.py"
+sif "var/tmp/c5_cdp_proxy.py" mode 0100755
 rm "var/tmp/run_c5_inside.sh"
 write "${C5_RUNNER}" "var/tmp/run_c5_inside.sh"
 sif "var/tmp/run_c5_inside.sh" mode 0100755
@@ -522,7 +800,10 @@ if [ "$ARCH" = "x86_64" ]; then
   done
   [ -n "$fw" ] || fail "OVMF not found"
   cp -f "$fw" "$OUT_DIR/ovmf.fd"
-  qcmd=(qemu-system-x86_64 -M q35 -smp 4 -m 8192M
+  host_cpus="$(nproc 2>/dev/null || echo 4)"
+  guest_smp="${C5_SMP:-$(( host_cpus >= 8 ? 8 : 4 ))}"
+  [ "$guest_smp" -lt 4 ] && guest_smp=4
+  qcmd=(qemu-system-x86_64 -M q35 -smp "$guest_smp" -m 8192M
         -drive "if=pflash,format=raw,file=$OUT_DIR/ovmf.fd"
         -display none -serial "file:$SERIAL_LOG"
         -device pcie-root-port,id=pcie.1,bus=pcie.0,slot=1
@@ -575,9 +856,15 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
       if grep -aq '\[C5\] CHROME_CDP_READY' "$SERIAL_LOG"; then
         ok=1
         log "Phase C (guest): running live Omaha chrome://components + post-upgrade Browser.getVersion==${VER_N%-*} check on CDP port ${CDP_PORT}"
-        if python3 "$OMAHA_PY" "$CDP_PORT" "$OUT_DIR/omaha_components.json" "${VER_N%-*}"; then
+        if python3 "$OMAHA_PY" "$CDP_PORT" "$OUT_DIR/omaha_components.json" "${VER_N%-*}" "guest"; then
           omaha_done=1
           log "PASS Phase C (guest): live Omaha + post-upgrade Chrome version verified ($OUT_DIR/omaha_components.json)"
+          # Wait for upgraded Chrome to exit and guest `sync` to flush ext2 cleanly
+          for _ in $(seq 1 30); do
+            grep -aq '\[C5\] CHROME_CDP_DONE' "$SERIAL_LOG" && break
+            kill -0 "$QPID" 2>/dev/null || break
+            sleep 1
+          done
         else
           ok=0
         fi
