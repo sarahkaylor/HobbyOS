@@ -128,8 +128,11 @@ void usock_close(struct usock *u, int end);
 
 /* Probe one end's readiness.  r/w/e carry the select channels; hup is the
  * split-off hang-up channel (select's exception bit = e|hup; poll maps
- * e -> POLLERR, hup -> POLLHUP). */
+ * e -> POLLERR, hup -> POLLHUP).  rdhup (optional) reports peer write close
+ * under the same u->lock acquisition. */
 void usock_probe(struct usock *u, int end, int *r, int *w, int *e, int *hup);
+void usock_probe_ex(struct usock *u, int end, int *r, int *w, int *e, int *hup,
+                    int *rdhup);
 
 /* Queued bytes: STREAM bytes / total queued message bytes; -1 when `end` is
  * a write end or `u` is not usable (matches the pipe convention). */

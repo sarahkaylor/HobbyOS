@@ -629,6 +629,7 @@ struct le_ent {
 };
 _Static_assert(sizeof(struct le_ent) == 16, "le_ent is 16 bytes");
 struct l_epoll {
+  spinlock_t lock;
   int used;
   int pid;
   int n;
@@ -642,6 +643,10 @@ struct l_epoll {
   uint8_t *kbit; /* LE_FDS keybit cache (frame pool, kept with the slot) */
 };
 static struct l_epoll le[LE_MAX];
+
+#define LE_MASK_WORDS ((LE_MAX + 63) / 64)
+static uint64_t le_used_mask[LE_MASK_WORDS];  /* published active epoll slots */
+static uint64_t le_alloc_mask[LE_MASK_WORDS]; /* claimed slots (under le_lock) */
 
 /* C1-k6 round 2 (docs/cp-k6.md §12): event-driven rescans.  Each entry
  * remembers its object's notification key (file_poll_keybit: 0..62, 64 =
@@ -667,17 +672,22 @@ static uint64_t le_scans_full, le_scans_part, le_scan_entries;
 static int le_wait_on[MAX_PROCESSES]; /* slot+1 the thread is counted on */
 
 void lt_epoll_pend_bits(uint64_t bits) {
-  for (int i = 0; i < LE_MAX; i++) {
-    if (!__atomic_load_n(&le[i].used, __ATOMIC_RELAXED)) continue;
-    if (bits == ~0ull) {
-      __atomic_store_n(&le_full[i], 1, __ATOMIC_SEQ_CST);
-      continue;
+  for (int w = 0; w < LE_MASK_WORDS; w++) {
+    uint64_t m = __atomic_load_n(&le_used_mask[w], __ATOMIC_ACQUIRE);
+    while (m) {
+      int b = __builtin_ctzll(m);
+      m &= m - 1;
+      int i = (w << 6) + b;
+      if (bits == ~0ull) {
+        __atomic_store_n(&le_full[i], 1, __ATOMIC_SEQ_CST);
+        continue;
+      }
+      if (__atomic_load_n(&le_interest[i], __ATOMIC_RELAXED) & bits)
+        __atomic_fetch_or(&le_pend[i], bits, __ATOMIC_SEQ_CST);
     }
-    if (__atomic_load_n(&le_interest[i], __ATOMIC_RELAXED) & bits)
-      __atomic_fetch_or(&le_pend[i], bits, __ATOMIC_SEQ_CST);
   }
 }
-static spinlock_t le_lock; /* C1-k5: slot claim & interest-list mutation */
+static spinlock_t le_lock; /* slot allocation/free bitmap only */
 static int le_active_count;
 /* C1-k4: the deadline belongs to the WAITER (several threads may wait on one
    epoll instance), not to the instance; 0 = none. */
@@ -686,68 +696,95 @@ static uint64_t le_deadline[MAX_PROCESSES]; /* C1-k6: timer_get_us */
 int lt_epoll_new(void) {
   struct process *grp = process_group(current_process());
   if (!grp) return -EINVAL;
-  for (int i = 0; i < LE_MAX; i++)
-    if (!le[i].used) {
-      uint64_t fl = spinlock_acquire_irqsave(&le_lock);
-      if (le[i].used) {
-        spinlock_release_irqrestore(&le_lock, fl);
-        continue;
+  int i = -1;
+  uint64_t fl = spinlock_acquire_irqsave(&le_lock);
+  for (int w = 0; w < LE_MASK_WORDS; w++) {
+    uint64_t avail = ~le_alloc_mask[w];
+    if (avail) {
+      int b = __builtin_ctzll(avail);
+      int cand = (w << 6) + b;
+      if (cand < LE_MAX) {
+        le_alloc_mask[w] |= 1ull << b;
+        i = cand;
+        break;
       }
-      le[i].used = 1;
-      le[i].pid = grp->pid;
-      le[i].n = 0;
-      spinlock_release_irqrestore(&le_lock, fl);
-      if (!le[i].e) {
-        uint64_t pa = frame_alloc_contig(LE_ENT_PAGES);
-        if (!pa) {
-          le[i].used = 0;
-          return -ENOMEM;
-        }
-        le[i].e = (struct le_ent *)phys_to_virt(pa);
-      }
-      if (!le[i].st) {
-        uint64_t pa = frame_alloc_contig(LE_ENT_PAGES);
-        if (!pa) {
-          le[i].used = 0;
-          return -ENOMEM;
-        }
-        le[i].st = (struct epoll_et_state *)phys_to_virt(pa);
-      }
-      if (!le[i].kbit) {
-        uint64_t pa = frame_alloc_contig(LE_KBIT_PAGES);
-        if (!pa) {
-          le[i].used = 0;
-          return -ENOMEM;
-        }
-        le[i].kbit = (uint8_t *)phys_to_virt(pa);
-      }
-      le_full[i] = 1; /* C1-k6 round 2: a fresh set scans everything */
-      le_pend[i] = 0;
-      le_interest[i] = 0;
-      le_nrecent[i] = 0;
-      le_waits[i] = 0;
-      le[i].rot = 0;
-      le[i].hw = 0;
-      le[i].busy = 0;
-      le[i].spin_rows = 0;
-      __atomic_fetch_add(&le_active_count, 1, __ATOMIC_ACQ_REL);
-      return i;
     }
-  return -ENOMEM;
+  }
+  spinlock_release_irqrestore(&le_lock, fl);
+  if (i < 0) return -ENOMEM;
+
+  if (!le[i].e) {
+    uint64_t pa = frame_alloc_contig(LE_ENT_PAGES);
+    if (!pa) {
+      fl = spinlock_acquire_irqsave(&le_lock);
+      le_alloc_mask[i >> 6] &= ~(1ull << (i & 63));
+      spinlock_release_irqrestore(&le_lock, fl);
+      return -ENOMEM;
+    }
+    le[i].e = (struct le_ent *)phys_to_virt(pa);
+  }
+  if (!le[i].st) {
+    uint64_t pa = frame_alloc_contig(LE_ENT_PAGES);
+    if (!pa) {
+      fl = spinlock_acquire_irqsave(&le_lock);
+      le_alloc_mask[i >> 6] &= ~(1ull << (i & 63));
+      spinlock_release_irqrestore(&le_lock, fl);
+      return -ENOMEM;
+    }
+    le[i].st = (struct epoll_et_state *)phys_to_virt(pa);
+  }
+  if (!le[i].kbit) {
+    uint64_t pa = frame_alloc_contig(LE_KBIT_PAGES);
+    if (!pa) {
+      fl = spinlock_acquire_irqsave(&le_lock);
+      le_alloc_mask[i >> 6] &= ~(1ull << (i & 63));
+      spinlock_release_irqrestore(&le_lock, fl);
+      return -ENOMEM;
+    }
+    le[i].kbit = (uint8_t *)phys_to_virt(pa);
+  }
+  /* le[i].lock lives in zero-initialized BSS and is never re-initialized on
+   * slot reuse so a racing lt_epoll_on_fd_close() holding it is never clobbered. */
+  le_full[i] = 1; /* C1-k6 round 2: a fresh set scans everything */
+  le_pend[i] = 0;
+  /* Always subscribe to this epoll slot's own key so epoll_ctl() can wake
+   * parked waiters via keyed poll_notify_obj(&le[i]) instead of ~0ull. */
+  __atomic_store_n(&le_interest[i], 1ull << poll_key_bit(&le[i]), __ATOMIC_RELEASE);
+  le_nrecent[i] = 0;
+  le_waits[i] = 0;
+  le[i].rot = 0;
+  le[i].hw = 0;
+  le[i].busy = 0;
+  le[i].spin_rows = 0;
+  fl = spinlock_acquire_irqsave(&le[i].lock);
+  le[i].pid = grp->pid;
+  le[i].n = 0;
+  le[i].used = 1;
+  spinlock_release_irqrestore(&le[i].lock, fl);
+  __atomic_fetch_or(&le_used_mask[i >> 6], 1ull << (i & 63), __ATOMIC_RELEASE);
+  __atomic_fetch_add(&le_active_count, 1, __ATOMIC_ACQ_REL);
+  return i;
 }
 
 void lt_epoll_release(int slot) {
   if (slot < 0 || slot >= LE_MAX) return;
   int was_used = 0;
-  uint64_t fl = spinlock_acquire_irqsave(&le_lock);
+  uint64_t fl = spinlock_acquire_irqsave(&le[slot].lock);
   if (le[slot].used) {
     le[slot].used = 0;
     le[slot].n = 0;
     le[slot].pid = 0;
     was_used = 1;
   }
-  spinlock_release_irqrestore(&le_lock, fl);
-  if (was_used) __atomic_fetch_sub(&le_active_count, 1, __ATOMIC_ACQ_REL);
+  spinlock_release_irqrestore(&le[slot].lock, fl);
+  if (was_used) {
+    __atomic_fetch_and(&le_used_mask[slot >> 6], ~(1ull << (slot & 63)),
+                       __ATOMIC_RELEASE);
+    __atomic_fetch_sub(&le_active_count, 1, __ATOMIC_ACQ_REL);
+    fl = spinlock_acquire_irqsave(&le_lock);
+    le_alloc_mask[slot >> 6] &= ~(1ull << (slot & 63));
+    spinlock_release_irqrestore(&le_lock, fl);
+  }
 }
 
 /* Gate C2 (epoll(7) Q6): automatically drop a closed (fd, g_fd) entry from
@@ -759,23 +796,31 @@ void lt_epoll_on_fd_close(struct process *p, int fd, int g_fd) {
   struct process *grp = process_group(p);
   if (!grp) return;
   int gpid = grp->pid;
-  uint64_t fl = spinlock_acquire_irqsave(&le_lock);
-  for (int s = 0; s < LE_MAX; s++) {
-    if (!le[s].used || le[s].pid != gpid || !le[s].e || !le[s].st) continue;
-    int removed = 0;
-    for (int i = 0; i < le[s].n; i++) {
-      if (le[s].e[i].fd == fd &&
-          (g_fd < 0 || le[s].st[i].tag == (int16_t)g_fd)) {
-        int last = --le[s].n;
-        le[s].e[i] = le[s].e[last];
-        le[s].st[i] = le[s].st[last];
-        removed = 1;
-        i--;
+  for (int w = 0; w < LE_MASK_WORDS; w++) {
+    uint64_t m = __atomic_load_n(&le_used_mask[w], __ATOMIC_ACQUIRE);
+    while (m) {
+      int b = __builtin_ctzll(m);
+      m &= m - 1;
+      int s = (w << 6) + b;
+      if (__atomic_load_n(&le[s].pid, __ATOMIC_RELAXED) != gpid) continue;
+      int removed = 0;
+      uint64_t fl = spinlock_acquire_irqsave(&le[s].lock);
+      if (le[s].used && le[s].pid == gpid && le[s].e && le[s].st) {
+        for (int i = 0; i < le[s].n; i++) {
+          if (le[s].e[i].fd == fd &&
+              (g_fd < 0 || le[s].st[i].tag == (int16_t)g_fd)) {
+            int last = --le[s].n;
+            le[s].e[i] = le[s].e[last];
+            le[s].st[i] = le[s].st[last];
+            removed = 1;
+            i--;
+          }
+        }
       }
+      spinlock_release_irqrestore(&le[s].lock, fl);
+      if (removed) __atomic_store_n(&le_full[s], 1, __ATOMIC_SEQ_CST);
     }
-    if (removed) __atomic_store_n(&le_full[s], 1, __ATOMIC_SEQ_CST);
   }
-  spinlock_release_irqrestore(&le_lock, fl);
 }
 
 static int lt_epoll_of(struct process *p, int fd) {
@@ -810,7 +855,7 @@ static int lt_epoll_ctl_core(struct process *p, int epfd, int op, int fd,
   __atomic_store_n(&le_full[slot], 1, __ATOMIC_SEQ_CST); /* C1-k6 round 2 */
   if (op == L_EPOLL_DEL) {
     int found = 0;
-    uint64_t fl = spinlock_acquire_irqsave(&le_lock);
+    uint64_t fl = spinlock_acquire_irqsave(&e->lock);
     for (int i = 0; i < e->n; i++)
       if (e->e[i].fd == fd) {
         int last = --e->n;
@@ -819,21 +864,24 @@ static int lt_epoll_ctl_core(struct process *p, int epfd, int op, int fd,
         found = 1;
         break;
       }
-    spinlock_release_irqrestore(&le_lock, fl);
-    if (found) return 0;
+    spinlock_release_irqrestore(&e->lock, fl);
+    if (found) {
+      __atomic_store_n(&le_full[slot], 1, __ATOMIC_SEQ_CST);
+      return 0;
+    }
     return (file_fcntl(p, fd, K_F_GETFL, 0) < 0) ? -EBADF : -ENOENT;
   }
   if (op != L_EPOLL_ADD && op != L_EPOLL_MOD) return -EINVAL;
   int cur_gfd = file_fd_gfd(p, fd);
   if (cur_gfd < 0) return -EBADF;
   int hw_log = 0, full_log = 0, full_n = 0;
-  uint64_t fl = spinlock_acquire_irqsave(&le_lock);
+  uint64_t fl = spinlock_acquire_irqsave(&e->lock);
   int i;
   for (i = 0; i < e->n; i++)
     if (e->e[i].fd == fd) break;
   if (i < e->n) {
     if (op == L_EPOLL_ADD && e->st[i].tag == (int16_t)cur_gfd) {
-      spinlock_release_irqrestore(&le_lock, fl);
+      spinlock_release_irqrestore(&e->lock, fl);
       return -EEXIST;
     }
     if (op == L_EPOLL_MOD && e->st[i].tag != (int16_t)cur_gfd) {
@@ -841,18 +889,19 @@ static int lt_epoll_ctl_core(struct process *p, int epfd, int op, int fd,
       int last = --e->n;
       e->e[i] = e->e[last];
       e->st[i] = e->st[last];
-      spinlock_release_irqrestore(&le_lock, fl);
+      spinlock_release_irqrestore(&e->lock, fl);
+      __atomic_store_n(&le_full[slot], 1, __ATOMIC_SEQ_CST);
       return -ENOENT;
     }
   } else {
     if (op == L_EPOLL_MOD) {
-      spinlock_release_irqrestore(&le_lock, fl);
+      spinlock_release_irqrestore(&e->lock, fl);
       return -ENOENT;
     }
     if (e->n >= LE_FDS) {
       full_log = 1;
       full_n = e->n;
-      spinlock_release_irqrestore(&le_lock, fl);
+      spinlock_release_irqrestore(&e->lock, fl);
       struct kline kl;
       kl_init(&kl);
       kl_s(&kl, "[EPOLLFULL] pid=");
@@ -877,7 +926,8 @@ static int lt_epoll_ctl_core(struct process *p, int epfd, int op, int fd,
   e->e[i].data = data;
   epoll_et_arm(&e->st[i]); /* Gate C2: arm ET edge & rearm EPOLLONESHOT */
   e->st[i].tag = (int16_t)cur_gfd;
-  spinlock_release_irqrestore(&le_lock, fl);
+  spinlock_release_irqrestore(&e->lock, fl);
+  __atomic_store_n(&le_full[slot], 1, __ATOMIC_SEQ_CST);
   if (hw_log) {
     struct kline kl;
     kl_init(&kl);
@@ -888,8 +938,8 @@ static int lt_epoll_ctl_core(struct process *p, int epfd, int op, int fd,
     kl_c(&kl, '\n');
     kl_emit(&kl);
   }
-  /* C1-k6 round 2: a waiter parked on the old filter rescans */
-  if (__atomic_load_n(&le_waiters[slot], __ATOMIC_RELAXED)) poll_notify();
+  /* Keyed wakeup: only waiters parked on this epoll slot rescan. */
+  if (__atomic_load_n(&le_waiters[slot], __ATOMIC_SEQ_CST)) poll_notify_obj(e);
   return 0;
 }
 
@@ -946,7 +996,7 @@ static int l_tmr_epoll_wait_common(struct process *p, struct trap_frame *tf,
     extern uint64_t fs_poll_cap_get(void);
     fs_poll_cap_reset(); /* C1-k6: an armed timerfd caps the park */
     int all_notify = 1;
-    int n = e->n;
+    int n = __atomic_load_n(&e->n, __ATOMIC_ACQUIRE);
     int out = 0;
     int start = (n > 0) ? (e->rot % n) : 0;
     /* C1-k6 round 2: full or partial (see le_kbit above) */
@@ -957,19 +1007,28 @@ static int l_tmr_epoll_wait_common(struct process *p, struct trap_frame *tf,
     int nrec = full ? 0 : le_nrecent[slot];
     if (full) {
       le_scans_full++;
-      uint64_t interest = 0;
+      uint64_t interest = 1ull << poll_key_bit(e);
       int other = 0;
-      for (int k = 0; k < n; k++) {
-        uint64_t lfl = spinlock_acquire_irqsave(&le_lock);
-        int kfd = (k < e->n) ? e->e[k].fd : -1;
-        spinlock_release_irqrestore(&le_lock, lfl);
-        int kb = (kfd >= 0) ? file_poll_keybit(p, kfd) : 64;
-        le[slot].kbit[k] = (uint8_t)kb;
-        if (kb < 63) interest |= 1ull << kb;
-        else { interest |= POLL_KEYLESS_BIT; other = 1; }
+      for (int base = 0; base < n; base += 64) {
+        int batch_fds[64];
+        int cnt = 0;
+        uint64_t lfl = spinlock_acquire_irqsave(&e->lock);
+        int cur_n = e->n;
+        if (cur_n < n) n = cur_n;
+        for (; cnt < 64 && base + cnt < n; cnt++)
+          batch_fds[cnt] = e->e[base + cnt].fd;
+        spinlock_release_irqrestore(&e->lock, lfl);
+        for (int j = 0; j < cnt; j++) {
+          int kfd = batch_fds[j];
+          int kb = (kfd >= 0) ? file_poll_keybit(p, kfd) : 64;
+          le[slot].kbit[base + j] = (uint8_t)kb;
+          if (kb < 63) interest |= 1ull << kb;
+          else { interest |= POLL_KEYLESS_BIT; other = 1; }
+        }
       }
       __atomic_store_n(&le_interest[slot], interest, __ATOMIC_SEQ_CST);
       le_has_other[slot] = (uint8_t)other;
+      if (n > 0 && start >= n) start = e->rot % n;
     } else {
       le_scans_part++;
     }
@@ -990,14 +1049,14 @@ static int l_tmr_epoll_wait_common(struct process *p, struct trap_frame *tf,
       struct le_ent ent;
       struct epoll_et_state st;
       {
-        uint64_t lfl = spinlock_acquire_irqsave(&le_lock);
+        uint64_t lfl = spinlock_acquire_irqsave(&e->lock);
         if (i >= e->n) {
-          spinlock_release_irqrestore(&le_lock, lfl);
+          spinlock_release_irqrestore(&e->lock, lfl);
           continue;
         }
         ent = e->e[i];
         st = e->st[i];
-        spinlock_release_irqrestore(&le_lock, lfl);
+        spinlock_release_irqrestore(&e->lock, lfl);
       }
       if (!st.armed) continue; /* EPOLLONESHOT disarmed until MOD */
       short want = 0;
@@ -1013,21 +1072,21 @@ static int l_tmr_epoll_wait_common(struct process *p, struct trap_frame *tf,
                                     rx_gen, tx_gen);
       if (!fire) {
         if (ent.events & L_EPOLLET) {
-          uint64_t lfl = spinlock_acquire_irqsave(&le_lock);
+          uint64_t lfl = spinlock_acquire_irqsave(&e->lock);
           if (i < e->n && e->e[i].fd == ent.fd && e->st[i].tag == st.tag)
             e->st[i] = st;
-          spinlock_release_irqrestore(&le_lock, lfl);
+          spinlock_release_irqrestore(&e->lock, lfl);
         }
         continue;
       }
       /* Gate C2 SMP: atomically claim/disarm EPOLLONESHOT (and commit ET state)
-       * under le_lock BEFORE copying to user so two concurrent waiters on the
+       * under e->lock BEFORE copying to user so two concurrent waiters on the
        * same epoll fd cannot both deliver one EPOLLONESHOT event; roll back on
        * -EFAULT. */
       struct epoll_et_state prev_st = st;
       int claimed = 0;
       {
-        uint64_t lfl = spinlock_acquire_irqsave(&le_lock);
+        uint64_t lfl = spinlock_acquire_irqsave(&e->lock);
         if (i < e->n && e->e[i].fd == ent.fd && e->st[i].tag == st.tag) {
           if (!(ent.events & L_EPOLLONESHOT) || e->st[i].armed) {
             prev_st = e->st[i];
@@ -1037,7 +1096,7 @@ static int l_tmr_epoll_wait_common(struct process *p, struct trap_frame *tf,
             claimed = 1;
           }
         }
-        spinlock_release_irqrestore(&le_lock, lfl);
+        spinlock_release_irqrestore(&e->lock, lfl);
       }
       if (!claimed) continue;
       linux_epoll_event_t ev;
@@ -1047,10 +1106,10 @@ static int l_tmr_epoll_wait_common(struct process *p, struct trap_frame *tf,
 #endif
       ev.data = ent.data;
       if (l_copy_to_user(p, uev + (uint64_t)out * sizeof ev, &ev, sizeof ev) != 0) {
-        uint64_t lfl = spinlock_acquire_irqsave(&le_lock);
+        uint64_t lfl = spinlock_acquire_irqsave(&e->lock);
         if (i < e->n && e->e[i].fd == ent.fd && e->st[i].tag == prev_st.tag)
           e->st[i] = prev_st;
-        spinlock_release_irqrestore(&le_lock, lfl);
+        spinlock_release_irqrestore(&e->lock, lfl);
         LE_DONE();
         return l_ret(tf, -EFAULT);
       }

@@ -2,6 +2,7 @@
 #include "evdev.h"
 #include "lock.h"
 #include "errno.h"
+#include "process.h"
 #include "arch/cpu.h"
 
 
@@ -26,6 +27,7 @@ extern void uart_print_hex(uint64_t val);
 static struct virtio_input_event event_ring[EVENT_RING_SIZE];
 static int ring_head = 0;
 static int ring_tail = 0;
+static volatile uint32_t input_rx_gen = 0;
 static spinlock_t input_lock;
 
 static inline void outb(uint16_t port, uint8_t val) {
@@ -46,7 +48,7 @@ static void ring_put(uint16_t type, uint16_t code, uint32_t value) {
   event_ring[ring_head].type = type;
   event_ring[ring_head].code = code;
   event_ring[ring_head].value = value;
-  ring_head = (ring_head + 1) % EVENT_RING_SIZE;
+  __atomic_store_n(&ring_head, (ring_head + 1) % EVENT_RING_SIZE, __ATOMIC_RELEASE);
 }
 
 /* The PS/2 -> evdev decode (scancodes, mouse packets, the overflow-drop
@@ -71,7 +73,7 @@ static void flush_pending_abs(void) {
     ring_put(EV_ABS, ABS_X, pending_x);
     ring_put(EV_ABS, ABS_Y, pending_y);
     ring_put(EV_SYN, 0, 0);
-    pending_abs = 0;
+    __atomic_store_n(&pending_abs, 0, __ATOMIC_RELEASE);
   }
 }
 
@@ -100,7 +102,7 @@ static void decoder_emit(void *ctx, uint16_t type, uint16_t code,
     for (int i = 0; i < stage_n; i++)
       ring_put(stage[i].type, stage[i].code, stage[i].value);
   } else if (motion_only) {
-    pending_abs = 1; /* pending_x/y already hold the newest position */
+    __atomic_store_n(&pending_abs, 1, __ATOMIC_RELEASE); /* pending_x/y already hold the newest position */
   } else {
     dropped_packets++;
   }
@@ -209,12 +211,31 @@ static void input_drain_nolock(void) {
 static uint64_t last_input_irq_ms = 0;
 static uint64_t last_input_poll_ms = 0;
 
+const void *virtio_input_poll_key(void) {
+  return (const void *)&event_ring[0];
+}
+
+int virtio_input_has_events(void) {
+  return __atomic_load_n(&ring_head, __ATOMIC_ACQUIRE) !=
+             __atomic_load_n(&ring_tail, __ATOMIC_ACQUIRE) ||
+         __atomic_load_n(&pending_abs, __ATOMIC_ACQUIRE) != 0;
+}
+
+uint32_t virtio_input_rx_gen(void) {
+  return __atomic_load_n(&input_rx_gen, __ATOMIC_ACQUIRE);
+}
+
 void virtio_input_handle_irq(int irq) {
   (void)irq;
   uint64_t flags = spinlock_acquire_irqsave(&input_lock);
   last_input_irq_ms = timer_get_ms();
+  int prev_head = ring_head;
+  int prev_pending = pending_abs;
   input_drain_nolock();
+  int got = (ring_head != prev_head) || (pending_abs && !prev_pending);
+  if (got) __atomic_fetch_add(&input_rx_gen, 1u, __ATOMIC_RELEASE);
   spinlock_release_irqrestore(&input_lock, flags);
+  if (got) poll_notify_obj(virtio_input_poll_key());
 }
 
 int virtio_input_get_events(struct virtio_input_event *buf, int max_events) {
@@ -231,7 +252,7 @@ int virtio_input_get_events(struct virtio_input_event *buf, int max_events) {
   int count = 0;
   while (ring_tail != ring_head && count < max_events) {
     buf[count] = event_ring[ring_tail];
-    ring_tail = (ring_tail + 1) % EVENT_RING_SIZE;
+    __atomic_store_n(&ring_tail, (ring_tail + 1) % EVENT_RING_SIZE, __ATOMIC_RELEASE);
     count++;
   }
   flush_pending_abs();
@@ -252,7 +273,9 @@ int virtio_input_inject_events(const struct virtio_input_event *evs, int count) 
   }
   for (int i = 0; i < count; i++)
     ring_put(evs[i].type, evs[i].code, evs[i].value);
+  __atomic_fetch_add(&input_rx_gen, 1u, __ATOMIC_RELEASE);
   spinlock_release_irqrestore(&input_lock, flags);
+  poll_notify_obj(virtio_input_poll_key());
   return 0;
 }
 
@@ -439,7 +462,21 @@ static int num_input_devs = 0;
 static struct virtio_input_event event_ring[EVENT_RING_SIZE];
 static int ring_head = 0;
 static int ring_tail = 0;
+static volatile uint32_t input_rx_gen = 0;
 static spinlock_t input_lock;
+
+const void *virtio_input_poll_key(void) {
+  return (const void *)&event_ring[0];
+}
+
+int virtio_input_has_events(void) {
+  return __atomic_load_n(&ring_head, __ATOMIC_ACQUIRE) !=
+         __atomic_load_n(&ring_tail, __ATOMIC_ACQUIRE);
+}
+
+uint32_t virtio_input_rx_gen(void) {
+  return __atomic_load_n(&input_rx_gen, __ATOMIC_ACQUIRE);
+}
 
 static inline void reg_write32(uint8_t* mmio, uint32_t offset, uint32_t val) {
   *(volatile uint32_t*)(mmio + offset) = val;
@@ -451,6 +488,7 @@ static inline uint32_t reg_read32(uint8_t* mmio, uint32_t offset) {
 
 void virtio_input_handle_irq(int irq) {
   uint64_t flags = spinlock_acquire_irqsave(&input_lock);
+  int got = 0;
 
   for (int d = 0; d < num_input_devs; d++) {
     struct virtio_input_dev* dev = &input_devs[d];
@@ -470,7 +508,8 @@ void virtio_input_handle_irq(int irq) {
           int next_head = (ring_head + 1) % EVENT_RING_SIZE;
           if (next_head != ring_tail) {
             event_ring[ring_head] = dev->events[id];
-            ring_head = next_head;
+            __atomic_store_n(&ring_head, next_head, __ATOMIC_RELEASE);
+            got = 1;
           }
 
           // Re-enqueue the descriptor to receive more events
@@ -493,7 +532,9 @@ void virtio_input_handle_irq(int irq) {
     }
   }
 
+  if (got) __atomic_fetch_add(&input_rx_gen, 1u, __ATOMIC_RELEASE);
   spinlock_release_irqrestore(&input_lock, flags);
+  if (got) poll_notify_obj(virtio_input_poll_key());
 }
 
 int virtio_input_get_events(struct virtio_input_event *buf, int max_events) {
@@ -501,7 +542,7 @@ int virtio_input_get_events(struct virtio_input_event *buf, int max_events) {
   int count = 0;
   while (ring_tail != ring_head && count < max_events) {
     buf[count] = event_ring[ring_tail];
-    ring_tail = (ring_tail + 1) % EVENT_RING_SIZE;
+    __atomic_store_n(&ring_tail, (ring_tail + 1) % EVENT_RING_SIZE, __ATOMIC_RELEASE);
     count++;
   }
   spinlock_release_irqrestore(&input_lock, flags);
@@ -521,9 +562,11 @@ int virtio_input_inject_events(const struct virtio_input_event *evs, int count) 
   }
   for (int i = 0; i < count; i++) {
     event_ring[ring_head] = evs[i];
-    ring_head = (ring_head + 1) % EVENT_RING_SIZE;
+    __atomic_store_n(&ring_head, (ring_head + 1) % EVENT_RING_SIZE, __ATOMIC_RELEASE);
   }
+  __atomic_fetch_add(&input_rx_gen, 1u, __ATOMIC_RELEASE);
   spinlock_release_irqrestore(&input_lock, flags);
+  poll_notify_obj(virtio_input_poll_key());
   return 0;
 }
 

@@ -23,4 +23,9 @@ int virtio_input_init(void);
 // Returns the number of events read.
 int virtio_input_get_events(struct virtio_input_event *buf, int max_events);
 
+// Keyed poll/epoll notification & lock-free readiness probe for /dev/input/event0.
+const void *virtio_input_poll_key(void);
+int virtio_input_has_events(void);
+uint32_t virtio_input_rx_gen(void);
+
 #endif

@@ -112,19 +112,22 @@ static int chan_missing_page(const struct usock_chan *c, uint32_t pos,
 /* Wakes every pid in the mask.  MUST be called with no spinlock held:
  * process_wakeup() takes proc_lock and the global order is
  * proc_lock -> f->lock -> usock->lock. */
-static void drain_wakeup_mask(const struct pid_mask *mask) {
-  for (int wi = 0; wi < PID_MASK_WORDS; wi++) {
-    uint64_t x = mask->w[wi];
-    while (x) {
-      int pid = (wi << 6) + __builtin_ctzll(x);
-      x &= x - 1;
-      process_wakeup(pid);
+static void drain_wakeup_mask(const void *poll_obj, const struct pid_mask *mask,
+                              int do_poll_notify) {
+  if (mask) {
+    for (int wi = 0; wi < PID_MASK_WORDS; wi++) {
+      uint64_t x = mask->w[wi];
+      while (x) {
+        int pid = (wi << 6) + __builtin_ctzll(x);
+        x &= x - 1;
+        process_wakeup(pid);
+      }
     }
   }
-  /* C1-k4: every state change of an endpoint ends here (send, receive,
-     close, connect, accept, listen), so this is the one place that tells
-     parked poll/select/epoll_wait callers to re-scan. */
-  poll_notify();
+  /* Keyed poll/epoll notification: wakes only waiters interested in poll_obj
+   * instead of broadcasting keyless ~0ull to every epoll/poll thread. */
+  if (do_poll_notify)
+    poll_notify_obj(poll_obj);
 }
 
 static struct usock *usock_alloc_common(int type, int connected) {
@@ -246,7 +249,8 @@ void usock_close(struct usock *u, int end) {
     return;
   }
   u->refs[end]--;
-  if (u->refs[end] == 0) {
+  int closed_end = (u->refs[end] == 0);
+  if (closed_end) {
     int peer = 1 - end;
     if (named) {
       /* Closing the listener frees the name; pending connections are
@@ -289,7 +293,7 @@ void usock_close(struct usock *u, int end) {
   spinlock_release(&u->lock);
   if (named) spinlock_release(&unix_name_lock);
 
-  drain_wakeup_mask(&wake);
+  if (closed_end) drain_wakeup_mask(u, &wake, 1);
   for (int i = 0; i < nclose; i++) fs_close_global(close_fds[i]);
   /* Never-accepted connections: drop the queue's end-1 reference. */
   for (int i = 0; i < npending; i++) usock_close(pending[i], 1);
@@ -397,8 +401,10 @@ static int chan_full(const struct usock *u, const struct usock_chan *c) {
   return c->mcount >= K_UNIX_MSGS;
 }
 
-void usock_probe(struct usock *u, int end, int *r, int *w, int *e, int *hup) {
+void usock_probe_ex(struct usock *u, int end, int *r, int *w, int *e, int *hup,
+                    int *rdhup) {
   *r = *w = *e = *hup = 0;
+  if (rdhup) *rdhup = 0;
   if (!u) {
     *e = 1;
     return;
@@ -433,6 +439,8 @@ void usock_probe(struct usock *u, int end, int *r, int *w, int *e, int *hup) {
      * ways); a half-close (peer SHUT_WR only) is POLLIN alone (Linux). */
     if (usock_wr_dead(u, end)) *hup = 1;
   }
+  if (rdhup && (u->refs[peer] == 0 || (u->shut[peer] & K_UNIX_SHUT_WR) != 0))
+    *rdhup = 1;
   if (u->refs[peer] == 0) {
     *w = 1;
     *e = 1; /* peer closed: writes fail EPIPE (POLLOUT|POLLERR) */
@@ -442,6 +450,10 @@ void usock_probe(struct usock *u, int end, int *r, int *w, int *e, int *hup) {
     *w = 1;
   }
   spinlock_release(&u->lock);
+}
+
+void usock_probe(struct usock *u, int end, int *r, int *w, int *e, int *hup) {
+  usock_probe_ex(u, end, r, w, e, hup, 0);
 }
 
 int usock_available(struct usock *u, int end) {
@@ -674,7 +686,7 @@ static int usock_stream_send(struct usock *u, int end, const struct k_iovec *io,
       u->tx_full[end] = 1;
     }
     spinlock_release(&u->lock);
-    drain_wakeup_mask(&wake);
+    if (i > 0) drain_wakeup_mask(u, &wake, 1);
     if (i > 0) return i; /* partial writes are legal on a stream */
 
     int r = usock_park(u, end, 0, nonblock);
@@ -762,8 +774,9 @@ static int usock_stream_recv(struct usock *u, int end, const struct k_iovec *io,
       got_cred = 1;
     }
     int took_rec = 0;
+    int tx_freed = 0;
+    int had_wwait = 0;
     struct pid_mask wake;
-    pid_mask_zero(&wake);
     if (!peek) {
       int was_full = chan_full(u, c);
       c->tail = cur_tail;
@@ -783,13 +796,18 @@ static int usock_stream_recv(struct usock *u, int end, const struct k_iovec *io,
         if (u->tx_full[peer] || was_full) {
           u->tx_full[peer] = 0;
           __atomic_fetch_add(&u->tx_gen[peer], 1u, __ATOMIC_RELEASE);
+          tx_freed = 1;
         }
-        wake = c->wwait; /* space (or a record slot) freed */
-        pid_mask_zero(&c->wwait);
+        if (!pid_mask_empty(&c->wwait)) {
+          wake = c->wwait; /* space (or a record slot) freed */
+          pid_mask_zero(&c->wwait);
+          had_wwait = 1;
+        }
       }
     }
     spinlock_release(&u->lock);
-    if (!peek) drain_wakeup_mask(&wake);
+    if (!peek && (tx_freed || had_wwait))
+      drain_wakeup_mask(u, had_wwait ? &wake : 0, 1);
     if (got_cred && cred_out && has_cred_out) {
       *cred_out = rcred;
       *has_cred_out = 1;
@@ -892,7 +910,7 @@ static int usock_msg_send(struct usock *u, int end, const struct k_iovec *io,
     struct pid_mask wake = c->rwait;
     pid_mask_zero(&c->rwait);
     spinlock_release(&u->lock);
-    drain_wakeup_mask(&wake);
+    drain_wakeup_mask(u, &wake, 1);
     return total;
   }
 }
@@ -957,8 +975,9 @@ static int usock_msg_recv(struct usock *u, int end, const struct k_iovec *io,
     int gdeliver[K_UNIX_MAX_FDS];
     int gexcess[K_UNIX_MAX_FDS];
     int nexcess = 0;
+    int tx_freed = 0;
+    int had_wwait = 0;
     struct pid_mask wake;
-    pid_mask_zero(&wake);
     if (!peek) {
       int was_full = chan_full(u, c);
       /* Always advance by full mlen so truncated tails do not corrupt the
@@ -974,12 +993,17 @@ static int usock_msg_recv(struct usock *u, int end, const struct k_iovec *io,
       if (was_full || u->tx_full[1 - end]) {
         u->tx_full[1 - end] = 0;
         __atomic_fetch_add(&u->tx_gen[1 - end], 1u, __ATOMIC_RELEASE);
+        tx_freed = 1;
       }
-      wake = c->wwait;
-      pid_mask_zero(&c->wwait);
+      if (!pid_mask_empty(&c->wwait)) {
+        wake = c->wwait;
+        pid_mask_zero(&c->wwait);
+        had_wwait = 1;
+      }
     }
     spinlock_release(&u->lock);
-    if (!peek) drain_wakeup_mask(&wake);
+    if (!peek && (tx_freed || had_wwait))
+      drain_wakeup_mask(u, had_wwait ? &wake : 0, 1);
 
     if (got_cred && cred_out && has_cred_out) {
       *cred_out = rcred;
@@ -1380,7 +1404,7 @@ int usock_listen(struct usock *u, int end, int backlog) {
   struct pid_mask wake = u->conn_wait; /* a grown queue may admit parked peers */
   pid_mask_zero(&u->conn_wait);
   spinlock_release(&unix_name_lock);
-  drain_wakeup_mask(&wake);
+  drain_wakeup_mask(u, &wake, 1);
   return 0;
 }
 
@@ -1493,7 +1517,7 @@ int usock_connect(struct usock *u, int end, const struct usock_name *n,
     struct pid_mask wake = l->acc_wait;
     pid_mask_zero(&l->acc_wait);
     spinlock_release(&unix_name_lock);
-    drain_wakeup_mask(&wake);
+    drain_wakeup_mask(l, &wake, 1);
     return 0;
   }
 }
@@ -1516,7 +1540,7 @@ int usock_accept(struct usock *l, int end, int nonblock, struct usock **out) {
       struct pid_mask wake = l->conn_wait; /* room for a parked connect() */
       pid_mask_zero(&l->conn_wait);
       spinlock_release(&unix_name_lock);
-      drain_wakeup_mask(&wake);
+      if (!pid_mask_empty(&wake)) drain_wakeup_mask(l, &wake, 0);
       *out = c;
       return 0;
     }
@@ -1573,7 +1597,7 @@ int usock_shutdown(struct usock *u, int end, int how) {
     pid_mask_zero(&u->chan[d].wwait);
   }
   spinlock_release(&u->lock);
-  drain_wakeup_mask(&wake);
+  drain_wakeup_mask(u, &wake, 1);
   return 0;
 }
 

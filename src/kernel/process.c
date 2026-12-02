@@ -4585,8 +4585,8 @@ static void resched_cpu(uint32_t c) {
  * The flag is cleared at schedule() entry, before the pick reads the run
  * state, so a wake that saw it set is picked by that pass.  The search
  * starts after this CPU, so wakes spread over the idle CPUs. */
-void sched_wake_idle_cpu(void) {
-  if (!scheduler_started)
+static void sched_wake_idle_cpus(int max_kicks) {
+  if (!scheduler_started || max_kicks <= 0)
     return;
   if (__atomic_load_n(&sched_total_ready, __ATOMIC_ACQUIRE) == 0)
     return;
@@ -4595,13 +4595,16 @@ void sched_wake_idle_cpu(void) {
   uint32_t ncpu = smp_init_count();
   if (ncpu == 0 || ncpu > MAX_CPUS) ncpu = MAX_CPUS;
   uint64_t omask = sched_online_mask();
-  for (uint32_t k = 1; k < ncpu; k++) {
+  int kicked = 0;
+  for (uint32_t k = 1; k < ncpu && kicked < max_kicks; k++) {
     uint32_t c = (self + k) % ncpu;
     if (!(omask & (1ULL << c)))
       continue;
     if (current_pid_of_cpu(c) < 0) {
-      if (__atomic_load_n(&sched_idle_poll[c].polling, __ATOMIC_SEQ_CST))
-        return; /* actively polling rq / sched_total_ready (Dekker-ordered) */
+      if (__atomic_load_n(&sched_idle_poll[c].polling, __ATOMIC_SEQ_CST)) {
+        kicked++;
+        continue; /* actively polling rq / sched_total_ready (Dekker-ordered) */
+      }
       if (__atomic_exchange_n(&sched_tpc[c].kick_pending, 1, __ATOMIC_SEQ_CST))
         continue; /* that idle CPU is already on its way into schedule() */
       sched_kick_cpu(c);
@@ -4623,10 +4626,16 @@ void sched_wake_idle_cpu(void) {
         }
       }
 #endif
-      return;
+      kicked++;
     }
   }
+#else
+  (void)max_kicks;
 #endif
+}
+
+void sched_wake_idle_cpu(void) {
+  sched_wake_idle_cpus(1);
 }
 
 /* C1-thr: Linux's kick_process().  A signal for a thread that is RUNNING on
@@ -7269,7 +7278,8 @@ static void poll_notify_bits(uint64_t bits) {
   }
   if (!any)
     return;
-  int woke = 0;
+  int nwoke = 0;
+  int first_pid = -1;
   uint64_t flags = spinlock_acquire_irqsave(&proc_lock);
   for (int wi = 0; wi < PID_MASK_WORDS; wi++) {
     uint64_t x = poll_waiters.w[wi];
@@ -7289,15 +7299,16 @@ static void poll_notify_bits(uint64_t bits) {
       }
       q->poll_waiting = 0;
       proc_mark_ready(q);
-      woke = woke ? -1 : pid + 1; /* one: the sync wake; more: IPI */
+      if (nwoke == 0) first_pid = pid;
+      nwoke++;
     }
     poll_waiters.w[wi] = keep;
   }
   spinlock_release_irqrestore(&proc_lock, flags);
-  if (woke > 0)
-    sched_wake_sync(woke - 1); /* C1-k6 round 2 */
-  else if (woke < 0)
-    sched_wake_idle_cpu();
+  if (nwoke == 1)
+    sched_wake_sync(first_pid); /* C1-k6 round 2 */
+  else if (nwoke > 1)
+    sched_wake_idle_cpus(nwoke);
 }
 
 void poll_notify(void) { poll_notify_bits(~0ull); }

@@ -1688,6 +1688,7 @@ static void handle_udp(struct ipv4_hdr* ip, uint8_t* packet, uint32_t len) {
   uint64_t flags = spinlock_acquire_irqsave(&net_lock);
   int found = 0;
   int rx_waiter = 0;
+  const void *hit_pcb = NULL;
   for (int s = 0; s < NET_MAX_SLABS && !found; s++) {
     uint32_t m = pcb_slabs[s].used_mask;
     if (!pcb_slabs[s].slots || !m) continue;
@@ -1707,6 +1708,7 @@ static void handle_udp(struct ipv4_hdr* ip, uint8_t* packet, uint32_t len) {
       udp_deliver_to_pcb_locked(pcb, ip->src_ip, NULL, src_port,
                                 packet + sizeof(struct udp_hdr), data_len);
       rx_waiter = __atomic_exchange_n(&pcb->rx_waiter, 0, __ATOMIC_SEQ_CST);
+      hit_pcb = pcb;
       found = 1;
       break;
     }
@@ -1714,7 +1716,7 @@ static void handle_udp(struct ipv4_hdr* ip, uint8_t* packet, uint32_t len) {
   if (!found) udp_nosock++;
   spinlock_release_irqrestore(&net_lock, flags);
   if (rx_waiter > 0) process_wakeup(rx_waiter - 1);
-  if (found) poll_notify();
+  if (hit_pcb) poll_notify_obj(hit_pcb);
 }
 
 static void handle_udp6(struct ipv6_hdr *ip6, uint8_t *packet, uint32_t len) {
@@ -1733,6 +1735,7 @@ static void handle_udp6(struct ipv6_hdr *ip6, uint8_t *packet, uint32_t len) {
   uint64_t flags = spinlock_acquire_irqsave(&net_lock);
   int found = 0;
   int rx_waiter = 0;
+  const void *hit_pcb = NULL;
   for (int s = 0; s < NET_MAX_SLABS && !found; s++) {
     uint32_t m = pcb_slabs[s].used_mask;
     if (!pcb_slabs[s].slots || !m) continue;
@@ -1747,6 +1750,7 @@ static void handle_udp6(struct ipv6_hdr *ip6, uint8_t *packet, uint32_t len) {
       udp_deliver_to_pcb_locked(pcb, 0, ip6->src_ip, src_port,
                                 packet + sizeof(struct udp_hdr), data_len);
       rx_waiter = __atomic_exchange_n(&pcb->rx_waiter, 0, __ATOMIC_SEQ_CST);
+      hit_pcb = pcb;
       found = 1;
       break;
     }
@@ -1754,7 +1758,7 @@ static void handle_udp6(struct ipv6_hdr *ip6, uint8_t *packet, uint32_t len) {
   if (!found) udp_nosock++;
   spinlock_release_irqrestore(&net_lock, flags);
   if (rx_waiter > 0) process_wakeup(rx_waiter - 1);
-  if (found) poll_notify();
+  if (hit_pcb) poll_notify_obj(hit_pcb);
 }
 
 /* ============================================================================
@@ -2500,7 +2504,8 @@ static void handle_tcp_matched_locked(struct socket_pcb *matched,
                                       const uint8_t *data_ptr, uint32_t data_len,
                                       const uint8_t *src_mac,
                                       struct net_freelist *fl,
-                                      int *waiter_out, int *need_wake_out) {
+                                      int *waiter_out,
+                                      const void **wake_obj_out) {
   uint32_t seg_seq = ntohl(tcp->seq);
   uint32_t seg_ack = ntohl(tcp->ack);
   uint16_t max_mss = matched->is_ipv6_wire ? TCP6_MAX_PAYLOAD : TCP_MAX_PAYLOAD;
@@ -2521,7 +2526,7 @@ static void handle_tcp_matched_locked(struct socket_pcb *matched,
       if (*waiter_out == 0)
         *waiter_out = __atomic_exchange_n(&matched->rx_waiter, 0, __ATOMIC_SEQ_CST);
       if (matched->app_closed) pcb_collect_free_locked(matched, fl);
-      *need_wake_out = 1;
+      *wake_obj_out = matched;
     }
     return;
   }
@@ -2545,7 +2550,7 @@ static void handle_tcp_matched_locked(struct socket_pcb *matched,
       matched->connect_err = 0;
       matched->connect_started = 1;
       if (matched->mac_cached) send_tcp_segment(matched, 0x10, NULL, 0);
-      *need_wake_out = 1;
+      *wake_obj_out = matched;
     }
     return;
   }
@@ -2576,7 +2581,7 @@ static void handle_tcp_matched_locked(struct socket_pcb *matched,
             lp->lo_tail++;
             *waiter_out = lp->lo_waiter;
             lp->lo_waiter = 0;
-            *need_wake_out = 1;
+            *wake_obj_out = lp;
             queued = 1;
           }
         }
@@ -2653,7 +2658,7 @@ static void handle_tcp_matched_locked(struct socket_pcb *matched,
       if (matched->tx_full) {
         matched->tx_full = 0;
         matched->poll_tx_gen++;
-        *need_wake_out = 1;
+        *wake_obj_out = matched;
       }
       if ((int32_t)(seg_ack - matched->tx_nxt) > 0) {
         matched->tx_nxt = seg_ack;
@@ -2679,7 +2684,7 @@ static void handle_tcp_matched_locked(struct socket_pcb *matched,
       tcp_cc_on_ack_locked(matched, seg_ack, acked, now_us);
       if (matched->cc_state == TCP_CA_OPEN) matched->tx_dup_acks = 0;
 
-      *need_wake_out = 1;
+      *wake_obj_out = matched;
       if (matched->state == SOCKET_LAST_ACK && matched->fin_acked) {
         matched->state = SOCKET_CLOSED;
       }
@@ -2697,7 +2702,7 @@ static void handle_tcp_matched_locked(struct socket_pcb *matched,
       if (new_wnd != matched->tx_wnd) {
         matched->tx_wnd = new_wnd;
         matched->tx_dup_acks = 0;
-        *need_wake_out = 1;
+        *wake_obj_out = matched;
         if ((matched->state == SOCKET_ESTABLISHED ||
              matched->state == SOCKET_CLOSE_WAIT ||
              matched->state == SOCKET_FIN_WAIT ||
@@ -2739,7 +2744,7 @@ static void handle_tcp_matched_locked(struct socket_pcb *matched,
       } else {
         matched->ack += data_len;
       }
-      if (stored > 0) *need_wake_out = 1;
+      if (stored > 0) *wake_obj_out = matched;
       send_ack = 1;
     } else if ((int32_t)(seg_seq - matched->ack) < 0 &&
                (int32_t)((seg_seq + data_len) - matched->ack) > 0) {
@@ -2752,7 +2757,7 @@ static void handle_tcp_matched_locked(struct socket_pcb *matched,
       } else {
         matched->ack += rem;
       }
-      if (stored > 0) *need_wake_out = 1;
+      if (stored > 0) *wake_obj_out = matched;
       send_ack = 1;
     } else {
       if ((int32_t)(seg_seq - matched->ack) > 0) {
@@ -2772,7 +2777,7 @@ static void handle_tcp_matched_locked(struct socket_pcb *matched,
     if (seg_seq + data_len == matched->ack) {
       matched->ack++;
       send_ack = 1;
-      *need_wake_out = 1;
+      *wake_obj_out = matched;
       matched->poll_rx_gen++;
       if (matched->state == SOCKET_ESTABLISHED) {
         matched->state = SOCKET_CLOSE_WAIT;
@@ -2796,7 +2801,7 @@ static void handle_tcp_matched_locked(struct socket_pcb *matched,
     send_tcp_segment(matched, 0x10, NULL, 0);
   }
 
-  if (*need_wake_out && *waiter_out == 0) {
+  if (*wake_obj_out && *waiter_out == 0) {
     *waiter_out = __atomic_exchange_n(&matched->rx_waiter, 0, __ATOMIC_SEQ_CST);
   }
 
@@ -2820,7 +2825,7 @@ static void handle_tcp(struct ipv4_hdr* ip, uint8_t* packet, uint32_t len, const
   uint32_t seg_ack = ntohl(tcp->ack);
 
   int waiter = 0;
-  int need_wake = 0;
+  const void *wake_obj = NULL;
   struct net_freelist flist = { .count = 0 };
 
   uint64_t flags = spinlock_acquire_irqsave(&net_lock);
@@ -2846,7 +2851,7 @@ static void handle_tcp(struct ipv4_hdr* ip, uint8_t* packet, uint32_t len, const
     handle_tcp_matched_locked(matched, tcp, packet + sizeof(struct tcp_hdr),
                               data_offset - sizeof(struct tcp_hdr),
                               packet + data_offset, data_len, src_mac,
-                              &flist, &waiter, &need_wake);
+                              &flist, &waiter, &wake_obj);
   } else if (local_ip != 0 && ip->dst_ip == local_ip) {
     if (tcp->syn && !tcp->ack_flag && !tcp->rst) {
       struct socket_pcb *lp = remote_find_listener_v4_locked(ip->dst_ip, dst_port);
@@ -2922,7 +2927,7 @@ static void handle_tcp(struct ipv4_hdr* ip, uint8_t* packet, uint32_t len, const
   spinlock_release_irqrestore(&net_lock, flags);
   net_freelist_flush(&flist);
   if (waiter > 0) process_wakeup(waiter - 1);
-  if (need_wake) poll_notify();
+  if (wake_obj) poll_notify_obj(wake_obj);
 }
 
 static void handle_tcp6(struct ipv6_hdr *ip6, uint8_t *packet, uint32_t len, const uint8_t *src_mac) {
@@ -2940,7 +2945,7 @@ static void handle_tcp6(struct ipv6_hdr *ip6, uint8_t *packet, uint32_t len, con
   uint32_t seg_ack = ntohl(tcp->ack);
 
   int waiter = 0;
-  int need_wake = 0;
+  const void *wake_obj = NULL;
   struct net_freelist flist = { .count = 0 };
 
   uint64_t flags = spinlock_acquire_irqsave(&net_lock);
@@ -2966,7 +2971,7 @@ static void handle_tcp6(struct ipv6_hdr *ip6, uint8_t *packet, uint32_t len, con
     handle_tcp_matched_locked(matched, tcp, packet + sizeof(struct tcp_hdr),
                               data_offset - sizeof(struct tcp_hdr),
                               packet + data_offset, data_len, src_mac,
-                              &flist, &waiter, &need_wake);
+                              &flist, &waiter, &wake_obj);
   } else if (ipv6_is_our_unicast(ip6->dst_ip)) {
     if (tcp->syn && !tcp->ack_flag && !tcp->rst) {
       struct socket_pcb *lp = remote_find_listener_v6_locked(ip6->dst_ip, dst_port);
@@ -3038,7 +3043,7 @@ static void handle_tcp6(struct ipv6_hdr *ip6, uint8_t *packet, uint32_t len, con
   spinlock_release_irqrestore(&net_lock, flags);
   net_freelist_flush(&flist);
   if (waiter > 0) process_wakeup(waiter - 1);
-  if (need_wake) poll_notify();
+  if (wake_obj) poll_notify_obj(wake_obj);
 }
 
 /* ============================================================================
@@ -3667,7 +3672,7 @@ static int net_socket_connect6_lo(struct socket_pcb *pcb, uint16_t port_host) {
   lp->lo_waiter = 0;
   spinlock_release_irqrestore(&net_lock, fl);
   if (waiter > 0) process_wakeup(waiter - 1);
-  poll_notify();
+  poll_notify_obj(lp);
   return 0;
 }
 
@@ -3922,6 +3927,7 @@ static int send_udp6_dgram(struct socket_pcb *pcb, const void *buf, uint32_t len
     src_ip6[15] = 1;
     uint64_t fl = spinlock_acquire_irqsave(&net_lock);
     int delivered = 0;
+    const void *hit_dst = NULL;
     for (int s = 0; s < NET_MAX_SLABS && !delivered; s++) {
       uint32_t m = pcb_slabs[s].used_mask;
       if (!pcb_slabs[s].slots || !m) continue;
@@ -3932,12 +3938,13 @@ static int send_udp6_dgram(struct socket_pcb *pcb, const void *buf, uint32_t len
             dst->local_port != dst_port) continue;
         udp_deliver_to_pcb_locked(dst, 0, src_ip6, pcb->local_port,
                                   (const uint8_t *)buf, len);
+        hit_dst = dst;
         delivered = 1;
         break;
       }
     }
     spinlock_release_irqrestore(&net_lock, fl);
-    if (delivered) poll_notify();
+    if (hit_dst) poll_notify_obj(hit_dst);
     return (int)len;
   }
 
@@ -4186,11 +4193,11 @@ int net_socket_recv(struct socket_pcb* pcb, void* buf, uint32_t len) {
   }
 
   uint32_t to_read = rx_buf_read_locked(pcb, (uint8_t*)buf, avail, have_dgram, len);
-  int wake_peer_tx = 0;
+  const void *wake_peer_tx = NULL;
   if (to_read > 0 && pcb->peer && pcb->peer->tx_full) {
     pcb->peer->tx_full = 0;
     pcb->peer->poll_tx_gen++;
-    wake_peer_tx = 1;
+    wake_peer_tx = pcb->peer;
   }
   if (to_read > 0 && !pcb->peer && pcb->protocol == IP_PROTO_TCP &&
       (pcb->state == SOCKET_ESTABLISHED || pcb->state == SOCKET_CLOSE_WAIT) &&
@@ -4198,7 +4205,7 @@ int net_socket_recv(struct socket_pcb* pcb, void* buf, uint32_t len) {
     send_tcp_segment(pcb, 0x10, NULL, 0);
   }
   spinlock_release_irqrestore(&net_lock, flags);
-  if (wake_peer_tx) poll_notify();
+  if (wake_peer_tx) poll_notify_obj(wake_peer_tx);
   return (int)to_read;
 }
 
@@ -4332,11 +4339,11 @@ int net_socket_recv_timeout_st(struct socket_pcb* pcb, void* buf, uint32_t len,
     return 0;
   }
   uint32_t to_read = rx_buf_read_locked(pcb, (uint8_t*)buf, avail, have_dgram, len);
-  int wake_peer_tx = 0;
+  const void *wake_peer_tx = NULL;
   if (to_read > 0 && pcb->peer && pcb->peer->tx_full) {
     pcb->peer->tx_full = 0;
     pcb->peer->poll_tx_gen++;
-    wake_peer_tx = 1;
+    wake_peer_tx = pcb->peer;
   }
   if (to_read > 0 && !pcb->peer && pcb->protocol == IP_PROTO_TCP &&
       (pcb->state == SOCKET_ESTABLISHED || pcb->state == SOCKET_CLOSE_WAIT) &&
@@ -4344,7 +4351,7 @@ int net_socket_recv_timeout_st(struct socket_pcb* pcb, void* buf, uint32_t len,
     send_tcp_segment(pcb, 0x10, NULL, 0);
   }
   spinlock_release_irqrestore(&net_lock, flags);
-  if (wake_peer_tx) poll_notify();
+  if (wake_peer_tx) poll_notify_obj(wake_peer_tx);
   return (int)to_read;
 }
 
@@ -4360,6 +4367,8 @@ void net_socket_close(struct socket_pcb* pcb) {
   }
 
   if (pcb->listening) {
+    const void *cp_wake[16];
+    int ncp_wake = 0;
     pcb->listening = 0;
     pcb->state = SOCKET_CLOSED;
     while (pcb->lo_head != pcb->lo_tail) {
@@ -4371,6 +4380,7 @@ void net_socket_close(struct socket_pcb* pcb) {
           sp->peer = NULL;
           if (cp->peer == sp) cp->peer = NULL;
           cp->state = SOCKET_CLOSED;
+          if (ncp_wake < 16) cp_wake[ncp_wake++] = cp;
         }
         if (sp->protocol == IP_PROTO_TCP && sp->mac_cached &&
             sp->state == SOCKET_ESTABLISHED) {
@@ -4407,7 +4417,8 @@ void net_socket_close(struct socket_pcb* pcb) {
     spinlock_release_irqrestore(&net_lock, fl);
     net_freelist_flush(&flist);
     if (waiter > 0) process_wakeup(waiter - 1);
-    poll_notify();
+    poll_notify_obj(pcb);
+    for (int i = 0; i < ncp_wake; i++) poll_notify_obj(cp_wake[i]);
     return;
   }
 
@@ -4425,7 +4436,8 @@ void net_socket_close(struct socket_pcb* pcb) {
     net_freelist_flush(&flist);
     if (prw > 0) process_wakeup(prw - 1);
     if (mrw > 0) process_wakeup(mrw - 1);
-    poll_notify();
+    poll_notify_obj(p);
+    poll_notify_obj(pcb);
     return;
   }
 
@@ -4470,7 +4482,7 @@ void net_socket_close(struct socket_pcb* pcb) {
       spinlock_release_irqrestore(&net_lock, fl);
       net_freelist_flush(&flist);
       if (mrw > 0) process_wakeup(mrw - 1);
-      poll_notify();
+      poll_notify_obj(pcb);
       return;
     }
     tcp_maybe_send_fin_locked(pcb, 0);
@@ -4481,7 +4493,7 @@ void net_socket_close(struct socket_pcb* pcb) {
   spinlock_release_irqrestore(&net_lock, fl);
   net_freelist_flush(&flist);
   if (mrw > 0) process_wakeup(mrw - 1);
-  poll_notify();
+  poll_notify_obj(pcb);
 }
 
 /* ============================================================================
@@ -4987,7 +4999,7 @@ int net_socket_shutdown(struct socket_pcb *pcb, int how) {
       pcb->lo_waiter = 0;
       spinlock_release_irqrestore(&net_lock, fl);
       if (waiter > 0) process_wakeup(waiter - 1);
-      poll_notify();
+      poll_notify_obj(pcb);
       return 0;
     }
     spinlock_release_irqrestore(&net_lock, fl);
@@ -5029,13 +5041,15 @@ int net_socket_shutdown(struct socket_pcb *pcb, int how) {
       }
     }
   }
+  const void *peer_wake = pcb->peer;
   int rw1 = __atomic_exchange_n(&pcb->rx_waiter, 0, __ATOMIC_SEQ_CST);
   int rw2 = pcb->peer ? __atomic_exchange_n(&pcb->peer->rx_waiter, 0, __ATOMIC_SEQ_CST) : 0;
   spinlock_release_irqrestore(&net_lock, fl);
 
   if (rw1 > 0) process_wakeup(rw1 - 1);
   if (rw2 > 0) process_wakeup(rw2 - 1);
-  poll_notify();
+  poll_notify_obj(pcb);
+  if (peer_wake) poll_notify_obj(peer_wake);
   return 0;
 }
 
@@ -5126,7 +5140,7 @@ int net_socket_connect_lo(struct socket_pcb *pcb, uint32_t ip_be,
   lp->lo_waiter = 0;
   spinlock_release_irqrestore(&net_lock, fl);
   if (waiter > 0) process_wakeup(waiter - 1);
-  poll_notify();
+  poll_notify_obj(lp);
   return 1;
 }
 
@@ -5170,7 +5184,7 @@ int net_socket_lo_send(struct socket_pcb *pcb, const void *buf, uint32_t len) {
     int prw = __atomic_exchange_n(&p->rx_waiter, 0, __ATOMIC_SEQ_CST);
     spinlock_release_irqrestore(&net_lock, fl);
     if (prw > 0) process_wakeup(prw - 1);
-    poll_notify();
+    poll_notify_obj(p);
     done += n;
   }
   return (int)done;

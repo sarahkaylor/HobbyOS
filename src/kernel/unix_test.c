@@ -1321,6 +1321,61 @@ static void test_unix_path_attrs_run_tmpfs_and_msg_trunc(void) {
   named_env_leave(&e);
 }
 
+static void test_unix_keyed_poll_and_probe_ex(void) {
+  uart_puts("  Running test_unix_keyed_poll_and_probe_ex...\n");
+  tests_run++;
+  extern int file_poll_keybit(struct process *p, int fd);
+  extern int file_fd_notifies(struct process *p, int fd);
+
+  struct named_env e;
+  named_env_enter(&e);
+  struct process *cur = e.cur;
+
+  int sv[2] = {-1, -1};
+  EXPECT_EQ(file_socketpair(cur, K_AF_UNIX, K_SOCK_STREAM, 0, sv), 0);
+  int kb0 = file_poll_keybit(cur, sv[0]);
+  int kb1 = file_poll_keybit(cur, sv[1]);
+  /* Both ends share the same keyed bloom bit (< 63), NOT keyless 64. */
+  ASSERT(kb0 >= 0 && kb0 < 63);
+  EXPECT_EQ(kb0, kb1);
+  EXPECT_EQ(file_fd_notifies(cur, sv[0]), 1);
+
+  int end0 = -1;
+  struct usock *u = file_test_unix_get(cur, sv[0], &end0);
+  ASSERT(u != 0);
+
+  /* Send bumps poll_seq; non-full recv must NOT spuriously bump poll_seq. */
+  uint64_t seq0 = poll_seq_snapshot();
+  EXPECT_EQ(file_write(cur, sv[0], "abcd", 4, 0), 4);
+  uint64_t seq1 = poll_seq_snapshot();
+  ASSERT(seq1 > seq0);
+
+  int r = 0, w = 0, err = 0, hup = 0, rdhup = 0;
+  usock_probe_ex(u, 1 - end0, &r, &w, &err, &hup, &rdhup);
+  EXPECT_EQ(r, 1);
+  EXPECT_EQ(w, 1);
+  EXPECT_EQ(err, 0);
+  EXPECT_EQ(hup, 0);
+  EXPECT_EQ(rdhup, 0);
+
+  char buf[8] = {0};
+  EXPECT_EQ(file_read(cur, sv[1], buf, 4, 0), 4);
+  uint64_t seq2 = poll_seq_snapshot();
+  EXPECT_EQ(seq2, seq1);
+
+  /* SHUT_WR notifies pollers and reports rdhup=1 under single usock_probe_ex. */
+  EXPECT_EQ(usock_shutdown(u, end0, 1 /* SHUT_WR */), 0);
+  ASSERT(poll_seq_snapshot() > seq2);
+  usock_probe_ex(u, 1 - end0, &r, &w, &err, &hup, &rdhup);
+  EXPECT_EQ(r, 1);
+  EXPECT_EQ(rdhup, 1);
+  EXPECT_EQ(hup, 0);
+
+  EXPECT_EQ(file_close(cur, sv[0]), 0);
+  EXPECT_EQ(file_close(cur, sv[1]), 0);
+  named_env_leave(&e);
+}
+
 void unix_test_suite(void) {
   uart_puts("unix_test_suite:\n");
   test_unix_pair_alloc_close();
@@ -1339,6 +1394,7 @@ void unix_test_suite(void) {
   test_unix_named_many_clients();
   test_unix_c2_peercred_scm_creds_peek();
   test_unix_path_attrs_run_tmpfs_and_msg_trunc();
+  test_unix_keyed_poll_and_probe_ex();
 }
 
 #endif // KERNEL_MODE_UNIT_TEST

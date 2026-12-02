@@ -101,7 +101,8 @@ int hb_evdev_push(unsigned short code, int value) {
   if (!p->evdev_read_once) return -EAGAIN;
   p->evdev_q[p->evdev_qhead].code = code;
   p->evdev_q[p->evdev_qhead].value = value;
-  p->evdev_qhead = next;
+  __atomic_store_n(&p->evdev_qhead, next, __ATOMIC_RELEASE);
+  poll_notify_obj(virtio_input_poll_key());
   return 0;
 }
 
@@ -2090,8 +2091,13 @@ int file_poll_keybit(struct process *p, int fd) {
     const void *tk = lt_timerfd_key(f->timerfd.slot);
     return tk ? poll_key_bit(tk) : 64;
   }
-  if (f->type == FILE_TYPE_UNIXSOCK || f->type == FILE_TYPE_SIGNALFD ||
-      f->type == FILE_TYPE_SOCKET || f->type == FILE_TYPE_DEVNULL ||
+  if (f->type == FILE_TYPE_UNIXSOCK)
+    return f->usock.ptr ? poll_key_bit(f->usock.ptr) : 64;
+  if (f->type == FILE_TYPE_SOCKET)
+    return f->socket.pcb ? poll_key_bit(f->socket.pcb) : 64;
+  if (f->type == FILE_TYPE_DEVINPUT)
+    return poll_key_bit(virtio_input_poll_key());
+  if (f->type == FILE_TYPE_SIGNALFD || f->type == FILE_TYPE_DEVNULL ||
       f->type == FILE_TYPE_DEVZERO || f->type == FILE_TYPE_PIDFD)
     return 64;
   if (f->type == FILE_TYPE_DEVSND) return poll_key_bit(linux_snd_poll_key()); /* C4-audio */
@@ -2186,9 +2192,8 @@ static int f1_probe_fd_ex(struct process *p, int fd, int *r, int *w, int *e,
 
   if (f->type == FILE_TYPE_UNIXSOCK) { /* P4 */
     if (!f->usock.ptr) return -1;
-    fs_poll_bloom_note(POLL_KEYLESS_BIT); /* C1-k6 round 2: unix.c notifies keyless */
-    usock_probe(f->usock.ptr, f->usock.end, r, w, e, hup);
-    if (rdhup && usock_peer_shut_wr(f->usock.ptr, f->usock.end)) *rdhup = 1;
+    fs_poll_bloom_note(1ull << poll_key_bit(f->usock.ptr));
+    usock_probe_ex(f->usock.ptr, f->usock.end, r, w, e, hup, rdhup);
     if (rx_gen || tx_gen) usock_edge_gen(f->usock.ptr, f->usock.end, rx_gen, tx_gen);
     return 0;
   }
@@ -2196,7 +2201,7 @@ static int f1_probe_fd_ex(struct process *p, int fd, int *r, int *w, int *e,
   if (f->type == FILE_TYPE_SOCKET) {
     struct socket_pcb *pcb = f->socket.pcb;
     if (!pcb) return -1;
-    fs_poll_bloom_note(POLL_KEYLESS_BIT); /* net.c notifies keyless */
+    fs_poll_bloom_note(1ull << poll_key_bit(pcb));
     /* These fields are written by the RX IRQ handler; peeking without the
      * net lock is deliberate — a racy peek can only report stale readiness
      * and the caller re-polls.  net_socket_ready() also drives handshake
@@ -2211,6 +2216,19 @@ static int f1_probe_fd_ex(struct process *p, int fd, int *r, int *w, int *e,
     }
     if (rdhup && net_socket_peer_shut_wr(pcb)) *rdhup = 1;
     if (rx_gen || tx_gen) net_socket_edge_gen(pcb, rx_gen, tx_gen);
+    return 0;
+  }
+
+  if (f->type == FILE_TYPE_DEVINPUT) {
+    fs_poll_bloom_note(1ull << poll_key_bit(virtio_input_poll_key()));
+    int ready = virtio_input_has_events();
+    if (!ready && orig_p && orig_p == evdev_owner &&
+        __atomic_load_n(&orig_p->evdev_qtail, __ATOMIC_ACQUIRE) !=
+        __atomic_load_n(&orig_p->evdev_qhead, __ATOMIC_ACQUIRE)) {
+      ready = 1;
+    }
+    if (ready) *r = 1;
+    if (rx_gen) *rx_gen = virtio_input_rx_gen();
     return 0;
   }
 
@@ -4560,7 +4578,8 @@ int file_fd_notifies(struct process *p, int fd) {
          t == FILE_TYPE_EVENTFD || t == FILE_TYPE_DEVNULL ||
          t == FILE_TYPE_DEVZERO || t == FILE_TYPE_SIGNALFD ||
          t == FILE_TYPE_INOTIFY || t == FILE_TYPE_PIDFD ||
-         t == FILE_TYPE_TIMERFD || t == FILE_TYPE_HBRDP;
+         t == FILE_TYPE_TIMERFD || t == FILE_TYPE_HBRDP ||
+         t == FILE_TYPE_DEVINPUT;
 }
 
 /**

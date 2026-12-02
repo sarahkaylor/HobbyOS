@@ -104,8 +104,10 @@ static inline uint32_t get_cpuid(void) { return 0; }
 static inline struct process *current_process(void) { return host_cur_proc; }
 static int host_woken_pid = -1;
 static int host_poll_notified = 0;
+static const void *host_last_poll_obj = NULL;
 static inline void process_wakeup(int pid) { host_woken_pid = pid; }
-static inline void poll_notify(void) { host_poll_notified++; }
+__attribute__((unused)) static inline void poll_notify(void) { host_last_poll_obj = NULL; host_poll_notified++; }
+static inline void poll_notify_obj(const void *obj) { host_last_poll_obj = obj; host_poll_notified++; }
 static inline int process_park_ok_locked(const struct process *p) { (void)p; return 1; }
 static inline void proc_set_deadline_us(struct process *p, uint64_t dl) { (void)p; (void)dl; }
 
@@ -317,9 +319,11 @@ static void test_bind_listen_accept_wire(void) {
         "SYN|ACK TCP checksum valid");
 
   /* Complete 3-way handshake */
+  host_last_poll_obj = NULL;
   inject_tcp(cli_ip, my_ip, 51234, 8080, 9001, srv_isn + 1, 0x10, 1024, NULL, 0, NULL, 0);
   CHECK(host_woken_pid == host_proc.pid, "parked accept() waiter woken");
-  CHECK(host_poll_notified > 0, "poll_notify() fired");
+  CHECK(host_poll_notified > 0, "poll_notify_obj() fired");
+  CHECK(host_last_poll_obj == lp, "accept readiness notified listener PCB key");
   CHECK(net_socket_ready(lp, 0) == 1, "listener reports POLLIN");
   CHECK(net_socket_accept(lp, &out) == 0 && out != NULL, "accept() dequeued connection");
   CHECK(out->state == SOCKET_ESTABLISHED, "accepted socket ESTABLISHED");
@@ -328,8 +332,10 @@ static void test_bind_listen_accept_wire(void) {
 
   /* Receive data from peer + verify RX payload and ACK */
   const uint8_t req[] = "GET /api/stats HTTP/1.1\r\n\r\n";
+  host_last_poll_obj = NULL;
   inject_tcp(cli_ip, my_ip, 51234, 8080, 9001, srv_isn + 1, 0x18, 1024,
              NULL, 0, req, sizeof(req) - 1);
+  CHECK(host_last_poll_obj == out, "RX data notified connection PCB key");
   CHECK(cap_pop(&cf) == 1, "data segment ACKed");
   struct tcp_hdr *dack = (struct tcp_hdr *)(cf.data + sizeof(struct eth_hdr) +
                                             sizeof(struct ipv4_hdr));
