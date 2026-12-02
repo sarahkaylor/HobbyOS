@@ -894,8 +894,8 @@ static int l_msg_common(struct process *p, struct trap_frame *tf, int recv) {
       uint32_t tot = 0;
       for (uint64_t i = 0; i < imh.iovlen; i++) {
         if (iov[i].len == 0) continue;
-        uint32_t take = (uint32_t)iov[i].len;
-        if (tot + take > sizeof(sbuf)) take = (uint32_t)sizeof(sbuf) - tot;
+        uint64_t rem = (uint64_t)sizeof(sbuf) - (uint64_t)tot;
+        uint32_t take = (iov[i].len < rem) ? (uint32_t)iov[i].len : (uint32_t)rem;
         if (take > 0) {
           if (l_copy_from_user(p, sbuf + tot, iov[i].base, take) != 0)
             return l_ret(tf, -EFAULT);
@@ -903,7 +903,8 @@ static int l_msg_common(struct process *p, struct trap_frame *tf, int recv) {
         }
         if (tot >= sizeof(sbuf)) break;
       }
-      if (imh.name && imh.namelen >= 8 && ipcb->protocol == IP_PROTO_UDP) {
+      if (imh.name && ipcb->protocol == IP_PROTO_UDP) {
+        if (imh.namelen < 8) return l_ret(tf, -EINVAL);
         uint8_t sa[28];
         uint32_t cp = imh.namelen < 28 ? imh.namelen : 28;
         if (l_copy_from_user(p, sa, imh.name, cp) != 0)
@@ -937,7 +938,13 @@ static int l_msg_common(struct process *p, struct trap_frame *tf, int recv) {
     }
     /* recvmsg on AF_INET / AF_INET6 */
     uint64_t total_cap = 0;
-    for (uint64_t i = 0; i < imh.iovlen; i++) total_cap += iov[i].len;
+    for (uint64_t i = 0; i < imh.iovlen; i++) {
+      if (iov[i].len > 0x7fffffffULL - total_cap) {
+        total_cap = 0x7fffffffULL;
+        break;
+      }
+      total_cap += iov[i].len;
+    }
     int rr = 0;
     if (imh.iovlen == 1 && !(flags & K_MSG_PEEK)) {
       int saved = -1;
@@ -964,6 +971,7 @@ static int l_msg_common(struct process *p, struct trap_frame *tf, int recv) {
         }
         rr = net_socket_recv(ipcb, rbuf, want);
         l_nonblock_pop(p, fd, saved);
+        if (rr == -1) rr = -EAGAIN;
       }
       if (rr > 0) {
         uint32_t off = 0, rem = (uint32_t)rr;
@@ -994,9 +1002,11 @@ static int l_msg_common(struct process *p, struct trap_frame *tf, int recv) {
         }
         uint32_t full = got ? 28u : 0u;
         uint32_t cp = imh.namelen < full ? imh.namelen : full;
-        if (cp > 0) (void)l_copy_to_user(p, imh.name, sa6, cp);
-        (void)l_copy_to_user(p, umsg + offsetof(struct k_msghdr, namelen),
-                             &full, sizeof full);
+        if (cp > 0 && l_copy_to_user(p, imh.name, sa6, cp) != 0)
+          return l_ret(tf, -EFAULT);
+        if (l_copy_to_user(p, umsg + offsetof(struct k_msghdr, namelen),
+                           &full, sizeof full) != 0)
+          return l_ret(tf, -EFAULT);
       } else {
         uint8_t sa4[16];
         int got = 0;
@@ -1015,17 +1025,21 @@ static int l_msg_common(struct process *p, struct trap_frame *tf, int recv) {
         }
         uint32_t full = got ? 16u : 0u;
         uint32_t cp = imh.namelen < full ? imh.namelen : full;
-        if (cp > 0) (void)l_copy_to_user(p, imh.name, sa4, cp);
-        (void)l_copy_to_user(p, umsg + offsetof(struct k_msghdr, namelen),
-                             &full, sizeof full);
+        if (cp > 0 && l_copy_to_user(p, imh.name, sa4, cp) != 0)
+          return l_ret(tf, -EFAULT);
+        if (l_copy_to_user(p, umsg + offsetof(struct k_msghdr, namelen),
+                           &full, sizeof full) != 0)
+          return l_ret(tf, -EFAULT);
       }
     }
     uint64_t zero_ctl = 0;
     int32_t zero_fl = 0;
-    (void)l_copy_to_user(p, umsg + offsetof(struct k_msghdr, controllen),
-                         &zero_ctl, sizeof zero_ctl);
-    (void)l_copy_to_user(p, umsg + offsetof(struct k_msghdr, flags),
-                         &zero_fl, sizeof zero_fl);
+    if (l_copy_to_user(p, umsg + offsetof(struct k_msghdr, controllen),
+                       &zero_ctl, sizeof zero_ctl) != 0)
+      return l_ret(tf, -EFAULT);
+    if (l_copy_to_user(p, umsg + offsetof(struct k_msghdr, flags),
+                       &zero_fl, sizeof zero_fl) != 0)
+      return l_ret(tf, -EFAULT);
     return l_ret(tf, rr);
   }
   int nl = linux_netlink_is(p, fd);
@@ -1576,7 +1590,6 @@ static int l_fd_openat(struct process *p, struct trap_frame *tf) {
   }
 
   int fd = file_open(p, abs, kflags);
-  if (chrooted) linux_ns_cap_dirfd_end(p);
   /* M6/L31: the engine's ScriptingAssemblies.json read is a NATIVE Unity
      path and its failure silently empties the assembly list.  One row here
      says whether the open happened and with which flags. */
@@ -1602,9 +1615,12 @@ static int l_fd_openat(struct process *p, struct trap_frame *tf) {
     struct k_stat ks;
     int err = 0;
     if (file_stat_path(p, abs, &ks, &err) == 0 &&
-        (ks.st_mode & L_S_IFMT) != L_S_IFDIR)
+        (ks.st_mode & L_S_IFMT) != L_S_IFDIR) {
+      if (chrooted) linux_ns_cap_dirfd_end(p);
       return l_ret(tf, -ENOTDIR);
+    }
   }
+  if (chrooted) linux_ns_cap_dirfd_end(p);
   /* L55: name every failed open, with the errno and how full the process's fd
      table was.  `Could not open file` inside a def load is either EMFILE (the
      old MAX_OPEN_FDS 64 / MAX_GLOBAL_FILES 128) or a lookup error, and the two

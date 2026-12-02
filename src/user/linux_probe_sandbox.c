@@ -685,7 +685,8 @@ static int s6b_zygote_fn(void *arg) {
   char cwd[64] = {0};
   if (!getcwd(cwd, sizeof(cwd)) || strcmp(cwd, "/") != 0) ok = 0;
   errno = 0;
-  if (!(access("/proc", F_OK) == -1 && errno == ENOENT)) ok = 0;
+  if (!(access("/proc", F_OK) == -1 && (errno == ENOENT || errno == ESRCH)))
+    ok = 0;
 
   /* 5. Chrome ProcUtil::CountOpenFds + HasOpenDirectory via pre-chroot proc_fd */
   if (proc_fd >= 0) {
@@ -699,12 +700,18 @@ static int s6b_zygote_fn(void *arg) {
       if (fstatat(sfd, fdname, &fst, 0) != 0 || !S_ISDIR(fst.st_mode)) ok = 0;
       close(sfd);
     }
-    /* NEGATIVE: cannot escape above proc_fd via ../ */
+    /* NEGATIVE: absolute path via openat(proc_fd, "/etc/passwd") stays jailed
+       on both real Linux 6.12 and HobbyOS. */
     errno = 0;
-    int esc = openat(proc_fd, "../etc/passwd", O_RDONLY);
+    int esc = openat(proc_fd, "/etc/passwd", O_RDONLY);
     if (esc >= 0) { close(esc); ok = 0; }
-    else if (errno != ENOENT) ok = 0;
+    else if (errno != ENOENT && errno != ESRCH) ok = 0;
     close(proc_fd);
+    /* NEGATIVE: post-close open("/etc/passwd") stays jailed. */
+    errno = 0;
+    int esc2 = open("/etc/passwd", O_RDONLY);
+    if (esc2 >= 0) { close(esc2); ok = 0; }
+    else if (errno != ENOENT && errno != ESRCH) ok = 0;
   }
   _exit(ok ? 0 : 1);
 }

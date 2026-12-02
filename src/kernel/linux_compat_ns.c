@@ -2403,7 +2403,7 @@ static int l_ns_unshare(struct process *p, struct trap_frame *tf) {
   }
 
   /* Commit atomically. */
-  if (flags & L_NS_CLONE_FS) {
+  if ((flags & L_NS_CLONE_FS) || want_user) {
     t->fs_group_id = 0;
   }
   if (new_user > 0) {
@@ -2479,10 +2479,17 @@ static int l_ns_chroot(struct process *p, struct trap_frame *tf) {
     struct process *m = process_get_pcb(i);
     if (!m || m->state == PROC_STATE_FREE) continue;
     int match = (m->tgid == gpid || m->pid == gpid);
-    if (!match && fg != 0 && g_ns_tasks[i].initialized &&
-        g_ns_tasks[i].slot_seq == process_slot_seq(i) &&
-        g_ns_tasks[i].fs_group_id == fg) {
-      match = 1;
+    if (!match && fg != 0) {
+      if (g_ns_tasks[i].initialized &&
+          g_ns_tasks[i].slot_seq == process_slot_seq(i) &&
+          g_ns_tasks[i].fs_group_id == fg) {
+        match = 1;
+      } else if (m->tgid > 0 && m->tgid < MAX_PROCESSES &&
+                 g_ns_tasks[m->tgid].initialized &&
+                 g_ns_tasks[m->tgid].slot_seq == process_slot_seq(m->tgid) &&
+                 g_ns_tasks[m->tgid].fs_group_id == fg) {
+        match = 1;
+      }
     }
     if (!match) continue;
     struct lns_task *mt = ns_ensure_locked(m);

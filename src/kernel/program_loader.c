@@ -231,8 +231,10 @@ static void child_ensure_console_stdio(struct process *child, int compat) {
     /* file_open only allocates slots >= FD_STDIO_FIRST, so nf is never 0..2.
        Move the reference (do NOT bump num_open_fds again: file_open already
        counted it once for this slot). */
-    child->open_fds[fd] = child->open_fds[nf];
-    child->open_fds[nf] = -1;
+    if (nf != fd) {
+      child->open_fds[fd] = child->open_fds[nf];
+      child->open_fds[nf] = -1;
+    }
   }
 }
 

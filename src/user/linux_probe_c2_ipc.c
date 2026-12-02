@@ -1262,8 +1262,18 @@ static void test_run_tmpfs_sock_attrs_and_msg_trunc(void) {
       char rbuf[16] = {0};
       ssize_t nw = write(mfd, msg, 9);
       ssize_t nr = read(rfd, rbuf, 9);
+      /* Negative security checks: RO-reopened memfd must refuse write/ftruncate/MAP_SHARED PROT_WRITE. */
+      errno = 0;
+      ssize_t bad_w = write(rfd, "X", 1);
+      int w_denied = (bad_w == -1 && errno == EBADF);
+      int t_denied = (ftruncate(rfd, 0) == -1);
+      errno = 0;
+      void *bad_m = mmap(NULL, 4096, PROT_WRITE, MAP_SHARED, rfd, 0);
+      int m_denied = (bad_m == MAP_FAILED && errno == EACCES);
+      if (bad_m != MAP_FAILED) munmap(bad_m, 4096);
       if ((fl_rw & O_ACCMODE) == O_RDWR && (fl_ro & O_ACCMODE) == O_RDONLY &&
-          nw == 9 && nr == 9 && memcmp(rbuf, msg, 9) == 0)
+          nw == 9 && nr == 9 && memcmp(rbuf, msg, 9) == 0 &&
+          w_denied && t_denied && m_denied)
         reopen_ok = 1;
       close(rfd);
     }
@@ -1278,11 +1288,55 @@ static void test_run_tmpfs_sock_attrs_and_msg_trunc(void) {
     if (rfd >= 0) {
       int fl_rw = fcntl(tfd, F_GETFL);
       int fl_ro = fcntl(rfd, F_GETFL);
-      if ((fl_rw & O_ACCMODE) == O_RDWR && (fl_ro & O_ACCMODE) == O_RDONLY)
+      errno = 0;
+      int w_denied = (write(rfd, "X", 1) == -1 && errno == EBADF);
+      int t_denied = (ftruncate(rfd, 0) == -1);
+      if ((fl_rw & O_ACCMODE) == O_RDWR && (fl_ro & O_ACCMODE) == O_RDONLY &&
+          w_denied && t_denied)
         tshm_ok = 1;
       close(rfd);
     }
     close(tfd);
+  }
+  /* Negative DAC escalation check (uid=1000): fchmod(0400) /dev/shm O_TMPFILE
+     must refuse open("/proc/self/fd/<fd>", O_RDWR) with EACCES, AND POSIX
+     close(0) + open("/dev/null", O_RDONLY) must return fd 0 (PulseAudio). */
+  int dac_and_fd0_ok = 0;
+  pid_t cp25 = fork();
+  if (cp25 == 0) {
+    int ok = 1;
+    if (geteuid() == 0) {
+      if (setgid(1000) != 0 || setuid(1000) != 0) ok = 0;
+    }
+    int tf2 = open("/dev/shm", O_RDWR | O_TMPFILE | O_EXCL, 0600);
+    if (tf2 < 0) {
+      ok = 0;
+    } else {
+      if (write(tf2, "DATA", 4) != 4 || fchmod(tf2, 0400) != 0) ok = 0;
+      char p2[64];
+      snprintf(p2, sizeof p2, "/proc/self/fd/%d", tf2);
+      errno = 0;
+      int bad_rw = open(p2, O_RDWR | O_CLOEXEC);
+      if (bad_rw >= 0 || errno != EACCES) {
+        if (bad_rw >= 0) close(bad_rw);
+        ok = 0;
+      }
+      int good_ro = open(p2, O_RDONLY | O_CLOEXEC);
+      if (good_ro < 0) ok = 0;
+      else close(good_ro);
+      close(tf2);
+    }
+    /* POSIX lowest-unused-fd: PulseAudio pa_nullify_stdfds() requires open->0 */
+    close(0);
+    int zfd = open("/dev/null", O_RDONLY);
+    if (zfd != 0) ok = 0;
+    if (zfd >= 0) close(zfd);
+    _exit(ok ? 0 : 1);
+  }
+  if (cp25 > 0) {
+    int st25 = 0;
+    if (waitpid(cp25, &st25, 0) == cp25 && WIFEXITED(st25) && WEXITSTATUS(st25) == 0)
+      dac_and_fd0_ok = 1;
   }
   int big_cmsg_ok = 0;
   int sv25[2] = {-1, -1};
@@ -1374,9 +1428,10 @@ static void test_run_tmpfs_sock_attrs_and_msg_trunc(void) {
     }
     close(ls);
   }
-  verdict("C25", "Chrome /proc/self/fd O_RDONLY reopen + >512B recvmsg cmsg + AF_INET MSG_PEEK/sendmsg/recvmsg",
-          reopen_ok && tshm_ok && big_cmsg_ok && inet_ok,
-          "mfd=%d tshm=%d cmsg=%d inet=%d", reopen_ok, tshm_ok, big_cmsg_ok, inet_ok);
+  verdict("C25", "Chrome /proc/self/fd O_RDONLY reopen + DAC/RO + fd0 reuse + >512B cmsg + AF_INET MSG_PEEK/sendmsg/recvmsg",
+          reopen_ok && tshm_ok && dac_and_fd0_ok && big_cmsg_ok && inet_ok,
+          "mfd=%d tshm=%d dac_fd0=%d cmsg=%d inet=%d",
+          reopen_ok, tshm_ok, dac_and_fd0_ok, big_cmsg_ok, inet_ok);
 }
 
 int main(void) {

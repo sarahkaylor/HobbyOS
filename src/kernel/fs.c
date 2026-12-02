@@ -124,6 +124,19 @@ void hb_evdev_owner_clear(struct process *p) {
  * error at all.  Linux reserves 0-2 for every process; so does this. */
 #define FD_STDIO_FIRST 3
 
+/* POSIX lowest-unused-fd floor:
+ * Native HobbyOS processes start with open_fds[0..2] == -1 and rely on
+ * file_write()'s implicit console fallback for fds 1/2 (GB-108), so implicit
+ * allocations start at FD_STDIO_FIRST (3).
+ * Linux-ABI processes (PROC_FLAG_LINUX_ABI) always have real file objects on
+ * fds 0..2 at spawn (child_ensure_console_stdio), so an empty slot in 0..2
+ * means the process explicitly closed it (e.g. PulseAudio pa_nullify_stdfds:
+ * close(0..2) then open("/dev/null", O_RDONLY) == STDIN_FILENO) and POSIX
+ * requires returning the lowest unused fd starting at 0. */
+static inline int fd_alloc_floor(const struct process *p) {
+  return (p && (p->abi_flags & PROC_FLAG_LINUX_ABI)) ? 0 : FD_STDIO_FIRST;
+}
+
 /* P6.1 / cp/ext2b: advisory record locks live in the generic lock manager
  * (src/kernel/vfs_lock.c, src/include/vfs_lock.h); this file only gives every
  * open file its key (file_lock_key) and calls the release hooks on close. */
@@ -498,7 +511,7 @@ static int fd_install(struct process *p, struct file *f) {
   if (!p || !f) return -1;
   uint64_t fl = spinlock_acquire_irqsave(&fdtab_lock);
   int fd = -1;
-  for (int i = FD_STDIO_FIRST; i < process_fd_limit(p); i++) {
+  for (int i = fd_alloc_floor(p); i < process_fd_limit(p); i++) {
     if (p->open_fds[i] == -1) {
       p->open_fds[i] = get_global_fd(f);
       p->num_open_fds++;
@@ -522,7 +535,7 @@ static int fd_install_cloexec(struct process *p, struct file *f, int cloexec) {
   if (!p || !f) return -1;
   uint64_t fl = spinlock_acquire_irqsave(&fdtab_lock);
   int fd = -1;
-  for (int i = FD_STDIO_FIRST; i < process_fd_limit(p); i++) {
+  for (int i = fd_alloc_floor(p); i < process_fd_limit(p); i++) {
     if (p->open_fds[i] == -1) {
       p->open_fds[i] = get_global_fd(f);
       p->num_open_fds++;
@@ -550,7 +563,7 @@ static int fd_install2(struct process *p, struct file *f0, struct file *f1,
                        int fds[2]) {
   uint64_t fl = spinlock_acquire_irqsave(&fdtab_lock);
   int a = -1, b = -1;
-  for (int i = FD_STDIO_FIRST; i < process_fd_limit(p); i++) {
+  for (int i = fd_alloc_floor(p); i < process_fd_limit(p); i++) {
     if (p->open_fds[i] == -1) {
       if (a == -1) a = i;
       else { b = i; break; }
@@ -1897,6 +1910,7 @@ int file_ftruncate(struct process *p, int fd, int64_t length) {
   struct file *f = gfile(g_fd);
   FS_SLOT_CHECK(f);
   if (f->type == FILE_TYPE_MEMFD) {
+    if ((f->open_flags & 3u) == 0u) return -EINVAL;
     if (length < 0 || (uint64_t)length > VM_OBJ_MAX_BYTES) return -EINVAL;
     /* cp/sys: serialised against memfd read/write (tmpfs object I/O). */
     return tmpfs_obj_truncate(f->memfd.obj, (uint64_t)length);
@@ -3645,7 +3659,8 @@ int file_close(struct process *cur, int fd) {
 
 /* dup(fd): the lowest unused user fd now refers to the same open file. */
 int file_dup(struct process *cur, int fd) {
-  return file_dup_min(cur, fd, FD_STDIO_FIRST);
+  cur = process_group(cur);
+  return file_dup_min(cur, fd, fd_alloc_floor(cur));
 }
 
 /* Re-open an existing open fd via /proc/self/fd/<fd> with a fresh file
@@ -3691,6 +3706,29 @@ int file_reopen_fd(struct process *cur, int fd, int kflags, int cloexec) {
     return ufd;
   }
   if (orig->type == FILE_TYPE_TMPFS || orig->type == FILE_TYPE_TMPFSDIR) {
+    /* Enforce inode DAC permissions before reopening (prevents RO->RW /
+     * O_TRUNC escalation on e.g. fchmod(0400) /dev/shm O_TMPFILE or
+     * root-owned /tmp files).  tmpfs_fstat() takes & drops t_lock cleanly. */
+    if (cur->abi_flags & PROC_FLAG_LINUX_ABI) {
+      extern int linux_cred_check_perm(struct process *p,
+                                       const struct k_stat *st, int want_rwx,
+                                       int use_real_ids) __attribute__((weak));
+      if (linux_cred_check_perm) {
+        int acc = kflags & 3;
+        int want = 0;
+        if (acc == 0) want = 4 /* L_CRED_R_OK */;
+        else if (acc == 1) want = 2 /* L_CRED_W_OK */;
+        else if (acc == 2) want = 6 /* L_CRED_R_OK | L_CRED_W_OK */;
+        if (kflags & 01000 /* O_TRUNC */) want |= 2;
+        if (want != 0) {
+          struct k_stat st;
+          int sr = tmpfs_fstat(orig, &st);
+          if (sr != 0) return sr;
+          int prc = linux_cred_check_perm(current_process(), &st, want, 0);
+          if (prc != 0) return prc;
+        }
+      }
+    }
     struct file *nf = file_alloc();
     if (!nf) return -ENFILE;
     int rc = tmpfs_reopen(orig, kflags, nf);
@@ -3723,12 +3761,13 @@ int file_reopen_fd(struct process *cur, int fd, int kflags, int cloexec) {
 }
 
 /* C1-k5: F_DUPFD semantics -- the lowest unused fd >= minfd (never below
- * FD_STDIO_FIRST, see GB-108) and below the soft RLIMIT_NOFILE.  minfd at or
+ * fd_alloc_floor(cur)) and below the soft RLIMIT_NOFILE.  minfd at or
  * past the limit is -EINVAL (Linux f_dupfd); no free slot is -EMFILE. */
 int file_dup_min(struct process *cur, int fd, int minfd) {
   cur = process_group(cur); /* P1 (D7): the fd table is group state */
   if (cur && minfd >= process_fd_limit(cur)) return -EINVAL;
-  if (minfd < FD_STDIO_FIRST) minfd = FD_STDIO_FIRST;
+  int floor = fd_alloc_floor(cur);
+  if (minfd < floor) minfd = floor;
   if (!cur || fd < 0 || fd >= MAX_OPEN_FDS) return -EBADF;
   int g_fd = cur->open_fds[fd];
   if (g_fd < 0 || g_fd >= MAX_GLOBAL_FILES) return -EBADF;
@@ -4404,6 +4443,7 @@ int file_write(struct process *cur, int fd, const void *buf, int size, struct tr
     int pr = linux_compat_procfs_write(current_process(), f->path, pstage, pn);
     return pr < 0 ? pr : size;
   } else if (f->type == FILE_TYPE_MEMFD) {
+    if ((f->open_flags & 3u) == 0u) return -EBADF;
     ylock_acquire(&f->lock); /* cp/sys: memfd write grows its object */
     int mw = tmpfs_obj_write(f->memfd.obj, f->memfd.cursor, buf, size);
     if (mw > 0) f->memfd.cursor += (uint64_t)mw;
@@ -5515,7 +5555,7 @@ int fs_msg_install_gfd(struct process *p, int gfd) {
      fds from the server concurrently (ntdll's fd cache). */
   uint64_t fl = spinlock_acquire_irqsave(&fdtab_lock);
   int fd = -1;
-  for (int i = FD_STDIO_FIRST; i < process_fd_limit(p); i++) {
+  for (int i = fd_alloc_floor(p); i < process_fd_limit(p); i++) {
     if (p->open_fds[i] == -1) { fd = i; break; }
   }
   if (fd >= 0) {
