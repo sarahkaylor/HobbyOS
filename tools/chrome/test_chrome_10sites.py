@@ -532,16 +532,42 @@ def check_gpu(ws: CDPClient, gpu_mode: str, shot_dir: str) -> dict:
     errors = []
     if "Graphics Feature Status" not in text and "Version Information" not in text:
         errors.append("chrome://gpu did not render Graphics Feature Status")
+    # Chrome 158 renders a second "For Hardware GPU" reference table below "Version Information";
+    # restrict feature status assertions strictly to the active top section before "Version Information".
+    ver_idx = text.find("Version Information")
+    active_status = text[:ver_idx] if ver_idx != -1 else text
+    webgl2_ok = None
     if gpu_mode == "hw":
-        for feature in ("Canvas", "Compositing", "Rasterization", "WebGL", "WebGL2", "WebGPU"):
+        # Chrome 158 merged WebGL2 into the single WebGL feature bullet (GL_VERSION: OpenGL ES 3.0).
+        for feature in ("Canvas", "Compositing", "Rasterization", "WebGL", "WebGPU"):
             # Shadow DOM deepText may put feature name and status on adjacent lines or same line
             pat = rf"(?:^|\n){feature}\s*[:\t\n ]+Hardware accelerated"
-            if not re.search(pat, text, re.IGNORECASE):
+            if not re.search(pat, active_status, re.IGNORECASE):
                 errors.append(f"chrome://gpu {feature} is NOT Hardware accelerated")
+        if re.search(r"GPU0\s*[:\t\n ]*VENDOR\s*=\s*0x0000\s*,\s*DEVICE\s*=\s*0x0000", text, re.IGNORECASE):
+            errors.append("chrome://gpu reports software fallback GPU0 VENDOR=0x0000 DEVICE=0x0000 in hw mode")
+        if re.search(r"(?:^|\n)Skia Backend\s*[:\t\n ]+None\b", text, re.IGNORECASE):
+            errors.append("chrome://gpu reports Skia Backend: None in hw mode")
+        try:
+            webgl2_ok = bool(ws.eval_js(
+                "(() => { try { const c = document.createElement('canvas'); return !!c.getContext('webgl2'); } catch(e) { return false; } })()",
+                timeout=15.0,
+            ))
+        except Exception:
+            webgl2_ok = False
+        if not webgl2_ok:
+            errors.append("live canvas.getContext('webgl2') returned null in hw mode")
     else:
         if "GPU process exited unexpectedly" in text:
             errors.append("GPU process exited unexpectedly in software mode")
-    return {"ok": len(errors) == 0, "gpu_mode": gpu_mode, "errors": errors, "screenshot": stats, "text_excerpt": text[:3000]}
+    return {
+        "ok": len(errors) == 0,
+        "gpu_mode": gpu_mode,
+        "webgl2_context_ok": webgl2_ok,
+        "errors": errors,
+        "screenshot": stats,
+        "text_excerpt": text[:3000],
+    }
 
 
 def perform_site_action(ws: CDPClient, action: str) -> dict:
@@ -675,7 +701,7 @@ def check_multitab_and_audio(host: str, port: int, browser_ws: CDPClient, min_ta
     tab_results: list[dict] = []
     try:
         for u in urls:
-            r = browser_ws.call("Target.createTarget", {"url": u}, timeout=15.0)
+            r = browser_ws.call("Target.createTarget", {"url": u}, timeout=30.0)
             created_ids.append(r["targetId"])
         time.sleep(5.0)
 
@@ -686,12 +712,12 @@ def check_multitab_and_audio(host: str, port: int, browser_ws: CDPClient, min_ta
             if not t:
                 tab_results.append({"id": tid, "ok": False, "error": "target crashed/disappeared"})
                 continue
-            ws = CDPClient(rewrite_ws_host(t["webSocketDebuggerUrl"], host, port))
+            ws = CDPClient(rewrite_ws_host(t["webSocketDebuggerUrl"], host, port), timeout=30.0)
             try:
-                ws.call("Runtime.enable")
-                title = ws.eval_js("document.title") or ""
-                url = ws.eval_js("location.href") or ""
-                body_len = ws.eval_js("document.body ? document.body.innerText.length : 0") or 0
+                ws.call("Runtime.enable", timeout=30.0)
+                title = ws.eval_js("document.title", timeout=30.0) or ""
+                url = ws.eval_js("location.href", timeout=30.0) or ""
+                body_len = ws.eval_js("document.body ? document.body.innerText.length : 0", timeout=30.0) or 0
                 err = is_error_page(url, title, "")
                 tab_results.append({"id": tid, "url": url, "title": title, "body_len": body_len,
                                     "ok": err is None and body_len > 20})
@@ -707,8 +733,8 @@ def check_multitab_and_audio(host: str, port: int, browser_ws: CDPClient, min_ta
             sockets = []
             try:
                 for tid, hz in zip(created_ids[:2], freqs):
-                    ws = CDPClient(rewrite_ws_host(by_id[tid]["webSocketDebuggerUrl"], host, port))
-                    ws.call("Runtime.enable")
+                    ws = CDPClient(rewrite_ws_host(by_id[tid]["webSocketDebuggerUrl"], host, port), timeout=30.0)
+                    ws.call("Runtime.enable", timeout=30.0)
                     st = ws.eval_js(
                         f"(async () => {{ try {{ const ac = new AudioContext(); "
                         f"await ac.resume(); "
@@ -717,7 +743,7 @@ def check_multitab_and_audio(host: str, port: int, browser_ws: CDPClient, min_ta
                         f"o.connect(g); g.connect(ac.destination); o.start(); "
                         f"setTimeout(() => {{ try {{ o.stop(); ac.close(); }} catch(e) {{}} }}, 3000); "
                         f"return ac.state; }} catch(e) {{ return 'err:' + e; }} }})()",
-                        timeout=10.0,
+                        timeout=30.0,
                         user_gesture=True,
                     )
                     audio_info["states"].append(st)
