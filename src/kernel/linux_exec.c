@@ -51,6 +51,7 @@
 #include "linux_compat.h"
 #include "linux_compat_cred.h"
 #include "linux_compat_ns.h"
+#include "linux_compat_seccomp.h"
 #include "linux_syscall.h"
 #include "net.h"
 #include "process.h"
@@ -771,7 +772,11 @@ int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
   linux_compat_thread_exit(cur);
   cur->clear_child_tid = 0;
   /* C1-k4: from a secondary thread, continue as the leader (tid == pid). */
-  cur = process_exec_become_leader(grp, cur);
+  {
+    struct process *old_cur = cur;
+    cur = process_exec_become_leader(grp, cur);
+    linux_seccomp_on_exec(old_cur, cur);
+  }
 
   /* 6. a fresh compat address space in the same (tgid-indexed) slot */
   vm_arch_restore_kernel();

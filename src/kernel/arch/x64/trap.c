@@ -40,6 +40,7 @@
 #include "linux_uname.h"   /* GB-016: linux_fill_utsname + linux_utsname_t */
 #include "linux_compat.h"  /* compat handler-table dispatch + [LCOMPAT] tracer */
 #include "linux_compat_ns.h"
+#include "linux_compat_seccomp.h"
 #include "ntsync.h"        /* C2-ntsync direct ioctl fast-path */
 #include "vfs.h"
 #include "vm.h"
@@ -3169,7 +3170,8 @@ void sync_lower_handler_c(struct trap_frame *tf) {
    * CPUTIME clocks. */
   if (syscall_num == 228) {
     struct process *sc_fast = current_process();
-    if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI)) {
+    if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI) &&
+        !linux_seccomp_is_active(sc_fast)) {
       int clk = (int)tf->regs[5];
       uint64_t tp = tf->regs[4];
       if (tp && (clk == 1 || clk == 4 || clk == 6 || clk == 7 ||
@@ -3200,7 +3202,8 @@ void sync_lower_handler_c(struct trap_frame *tf) {
     /* Fast-path Linux sched_yield(24): pure voluntary no-op without
      * dispatch/FAT hooks (avoids starving main thread via schedule()). */
     struct process *sc_fast = current_process();
-    if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI)) {
+    if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI) &&
+        !linux_seccomp_is_active(sc_fast)) {
       if (sc_cpu < MAX_CPUS) cp_fast_cpu[sc_cpu].fast_24++;
       tf->regs[0] = 0;
       if (sc_cpu < MAX_CPUS) core_in_syscall_pc[sc_cpu].v = 0;
@@ -3211,7 +3214,8 @@ void sync_lower_handler_c(struct trap_frame *tf) {
      * zero linux_compat_dispatch/FAT flush overhead; falls through on slow/unmapped
      * buffers or invalid args). */
     struct process *sc_fast = current_process();
-    if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI)) {
+    if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI) &&
+        !linux_seccomp_is_active(sc_fast)) {
       int who = (int)(int64_t)tf->regs[5];
       uint64_t uru = tf->regs[4];
       if (uru && (who == 0 || who == -1 || who == 1)) {
@@ -3232,7 +3236,8 @@ void sync_lower_handler_c(struct trap_frame *tf) {
      * sc_arg copy, sys_ring, linux_compat_dispatch, FAT flush hooks, and
      * l_fd_ioctl switch while preserving in_sys/last_syscall for [THRW]. */
     struct process *sc_fast = current_process();
-    if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI)) {
+    if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI) &&
+        !linux_seccomp_is_active(sc_fast)) {
       int fd = (int)(int64_t)tf->regs[5];
       uint32_t req = (uint32_t)tf->regs[4];
       if (((req >> 8) & 0xFFu) == 'N' && file_is_ntsync(sc_fast, fd)) {

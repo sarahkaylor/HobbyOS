@@ -103,6 +103,7 @@
 #include "linux_exec.h"
 #include "linux_compat_cred.h"
 #include "linux_compat_ns.h"
+#include "linux_compat_seccomp.h"
 
 /* The layouts this file writes into guest memory.  A drift here corrupts a
    struct the guest then trusts, so lock them at compile time (docs §6, and the
@@ -221,6 +222,7 @@ void linux_compat_sig_slot_reset(struct process *p) {
   l_altstack[cs].in_use = 0;
   linux_cred_slot_reset(p);
   linux_ns_slot_reset(p);
+  linux_seccomp_slot_reset(p);
 }
 
 /* C1-thr: a new THREAD (clone CLONE_THREAD) starts with its creator's signal
@@ -242,6 +244,7 @@ void linux_compat_sig_clone(struct process *creator, struct process *thr) {
   l_altstack[cs].in_use = 0;
   linux_cred_on_clone(creator, thr);
   linux_ns_on_clone(creator, thr);
+  linux_seccomp_on_clone(creator, thr);
 }
 
 int linux_compat_sigflags_get(struct process *p, int sig) {
@@ -954,6 +957,7 @@ static int l_signal_one(struct trap_frame *tf, const char *op, int tgid,
   if (tgt && process_group(tgt) &&
       process_group(tgt)->state == PROC_STATE_EXITED) {
     linux_ns_on_exit(process_group(tgt));
+    linux_seccomp_on_exit(process_group(tgt));
   }
   cur = current_process();
   if (cur && process_group(cur)->state == PROC_STATE_EXITED) {
@@ -1390,6 +1394,9 @@ static int l_proc_prctl(struct process *p, struct trap_frame *tf) {
     int64_t cred_ret = 0;
     if (linux_cred_prctl(p, op, a2, a3, a4, a5, &cred_ret))
       return l_ret(tf, (int)cred_ret);
+    int64_t sc_ret = 0;
+    if (linux_seccomp_prctl(p, op, a2, a3, a4, a5, &sc_ret))
+      return l_ret(tf, (int)sc_ret);
   }
 
   switch (op) {

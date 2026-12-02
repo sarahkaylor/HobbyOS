@@ -49,6 +49,7 @@
 #include "timer.h"
 #include "vm.h"
 #include "linux_compat_ns.h"
+#include "linux_compat_seccomp.h"
 
 /*
  * This translation unit is the x86-64 Linux ABI: rt_sigframe layout, MSR/CR2
@@ -1884,6 +1885,8 @@ void linux_compat_fork_child(struct process *parent, struct process *child) {
   /* Gate C6b: install child's namespaces (and userns caps) BEFORE child runs
      and BEFORE CLONE_CHILD_SETTID writes the child's virtual tid! */
   linux_ns_on_fork_flags(parent, child, fl);
+  /* Gate C6c: inherit parent's seccomp filter chain across fork/clone. */
+  linux_seccomp_on_fork(parent, child);
   if ((fl & CLONE_CHILD_SETTID) && ctid) {
     uint32_t tid = (uint32_t)linux_ns_gettid(child);
     (void)vm_kwrite(child, ctid, &tid, 4);
@@ -2273,6 +2276,15 @@ static int l_thr_clone3(struct process *p, struct trap_frame *tf) {
    down the whole group on the first thread that finished.  (exit_group(231)
    keeps the group meaning and stays on the legacy path.) */
 static int l_thr_exit(struct process *p, struct trap_frame *tf) {
+  if (p) {
+    struct process *grp = process_group(p);
+    if (grp && grp->live_threads <= 1) {
+      linux_ns_on_exit(grp);
+      linux_seccomp_on_exit(grp);
+    } else {
+      linux_seccomp_on_exit(p);
+    }
+  }
   process_thread_exit(tf, l_arg(tf, 0));
   return 1; /* not reached */
 }
@@ -2284,7 +2296,11 @@ static int l_thr_exit(struct process *p, struct trap_frame *tf) {
    (linux_probe_thr G1: the leader stayed parked; the parent's waitpid
    timed out).  exit(60) keeps its thread meaning via l_thr_exit above. */
 static int l_thr_exit_group(struct process *p, struct trap_frame *tf) {
-  if (p) linux_ns_on_exit(process_group(p));
+  if (p) {
+    struct process *grp = process_group(p);
+    linux_ns_on_exit(grp);
+    linux_seccomp_on_exit(grp);
+  }
   tf->regs[0] = (uint64_t)(int64_t)(int)l_arg(tf, 0);
   process_exit(tf);
   return 1; /* not reached */
@@ -2876,10 +2892,6 @@ static void l_robust_death(struct process *p, uint64_t word_va, int pi,
 }
 
 void linux_compat_thread_exit(struct process *p) {
-  if (p) {
-    struct process *grp = process_group(p);
-    if (grp && grp->live_threads <= 1) linux_ns_on_exit(grp);
-  }
   {
     /* A thread that exits while holding a NON-robust mutex leaves it locked
        forever and Linux cannot clean it up either -- so "did any thread exit
@@ -3932,6 +3944,66 @@ static void l_sig_enter_mask(struct process *cur, int sig) {
   linux_compat_sigmask_set(cur, m);
 }
 
+/* Gate C6c: synchronous SECCOMP_RET_TRAP -> SIGSYS delivery via Linux
+   rt_sigframe.  Populates siginfo_t._sifields._sigsys (si_signo=31,
+   si_errno=trap_errno, si_code=SYS_SECCOMP(1), si_call_addr, si_syscall,
+   si_arch) and places syscall_nr in ucontext gregs[REG_RAX] so Chrome's
+   TrapRegistry / BrokerProcess can rewrite the syscall return value cleanly.
+   If SIGSYS is blocked, SIG_IGN, or SIG_DFL, Linux force-kills with SIGSYS. */
+int linux_compat_deliver_sigsys(struct process *cur, struct trap_frame *tf,
+                                uint64_t call_addr, int32_t syscall_nr,
+                                uint32_t arch, uint32_t trap_errno) {
+  if (!cur || !tf) return 1;
+  struct process *grp = process_group(cur);
+  if (!grp) grp = cur;
+
+  uint64_t handler = grp->sig_handler[L_SIGSYS];
+  int blocked =
+      (linux_compat_sigmask_get(cur) & (1ull << (L_SIGSYS - 1))) != 0;
+  if (blocked || handler == HO_SIG_IGN || handler == HO_SIG_DFL ||
+      (tf->cs & 3) != 3) {
+    linux_ns_on_exit(grp);
+    linux_seccomp_on_exit(grp);
+    process_kill_group_sig(grp, L_SIGSYS);
+    schedule(tf, 0);
+    return 1;
+  }
+
+  /* Linux syscall_rollback: ucontext REG_RAX carries the syscall number. */
+  tf->regs[0] = (uint64_t)(int64_t)syscall_nr;
+
+  uint64_t fl = spinlock_acquire_irqsave(&proc_lock);
+  cur->sig_in_handler++;
+  cur->sig_frame = 0;
+  cur->sig_frame_sig = L_SIGSYS;
+  spinlock_release_irqrestore(&proc_lock, fl);
+
+  if (!l_sf_plant(cur, cur, grp, tf, L_SIGSYS, L_SYS_SECCOMP, call_addr)) {
+    if (cur->sig_in_handler > 0) cur->sig_in_handler--;
+    linux_ns_on_exit(grp);
+    linux_seccomp_on_exit(grp);
+    process_kill_group_sig(grp, L_SIGSYS);
+    schedule(tf, 0);
+    return 1;
+  }
+
+  /* Populate Linux x86_64 siginfo_t._sifields._sigsys at exact UAPI offsets:
+     +0 si_signo, +4 si_errno, +8 si_code, +12 pad,
+     +16 si_call_addr (u64), +24 si_syscall (s32), +28 si_arch (u32). */
+  uint64_t base = tf->lr;
+  volatile int32_t *si = (volatile int32_t *)l_sf_addr(base, L_SF_INFO);
+  si[0] = L_SIGSYS;
+  si[1] = (int32_t)trap_errno;
+  si[2] = L_SYS_SECCOMP;
+  si[3] = 0;
+  *(volatile uint64_t *)l_sf_addr(base, L_SF_INFO + 16) = call_addr;
+  *(volatile int32_t *)l_sf_addr(base, L_SF_INFO + 24) = syscall_nr;
+  *(volatile uint32_t *)l_sf_addr(base, L_SF_INFO + 28) = arch;
+
+  l_sig_enter_mask(cur, L_SIGSYS);
+  return 1;
+}
+
 int linux_compat_signal_deliver(struct process *grp, struct trap_frame *tf) {
   struct process *cur = current_process();
   if (!cur || !grp || cur->is_kernel_process || !tf)
@@ -4018,6 +4090,7 @@ int linux_compat_signal_deliver(struct process *grp, struct trap_frame *tf) {
     l_sig_drop(cur, grp, sig);
     if (!ho_linux_sig_dfl_ignored(sig)) {
       linux_ns_on_exit(grp);
+      linux_seccomp_on_exit(grp);
       process_kill_group_sig(grp, sig);
     }
     return 0;

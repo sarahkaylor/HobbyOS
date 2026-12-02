@@ -30,6 +30,7 @@
 #include "lock.h"
 #include "linux_syscall.h"
 #include "linux_compat_ns.h"
+#include "linux_compat_seccomp.h"
 #include "fat16.h"
 #include "process.h"
 #include "timer.h"
@@ -631,6 +632,9 @@ int linux_compat_dispatch(struct process *p, struct trap_frame *tf, uint64_t nr)
     }
   }
   TP_MARK(TP_DISP_PRE);
+  /* Gate C6c: evaluate seccomp-BPF filter chain BEFORE any compat table or
+     legacy trap.c syscall handler runs. */
+  if (linux_seccomp_check(p, tf, nr)) L_DISPATCH_RET(1);
   for (int k = 0; k < 3; k++) {
     if (!dc->pre[k]) continue;
     int _t = dc->pre[k]->fn(p, tf);
