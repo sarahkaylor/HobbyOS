@@ -3244,6 +3244,26 @@ void sync_lower_handler_c(struct trap_frame *tf) {
         }
       }
     }
+  } else if (syscall_num == 39) {
+    /* Fast-path Linux getpid(39): lock-free PID-namespace lookup + seccomp allow cache. */
+    struct process *sc_fast = current_process();
+    if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI) &&
+        linux_seccomp_fast_allow(sc_fast, 39)) {
+      extern int linux_ns_getpid(struct process *p);
+      tf->regs[0] = (uint64_t)(int64_t)linux_ns_getpid(sc_fast);
+      if (sc_cpu < MAX_CPUS) core_in_syscall_pc[sc_cpu].v = 0;
+      return;
+    }
+  } else if (syscall_num == 186) {
+    /* Fast-path Linux gettid(186): lock-free PID-namespace lookup + seccomp allow cache. */
+    struct process *sc_fast = current_process();
+    if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI) &&
+        linux_seccomp_fast_allow(sc_fast, 186)) {
+      extern int linux_ns_gettid(struct process *p);
+      tf->regs[0] = (uint64_t)(int64_t)linux_ns_gettid(sc_fast);
+      if (sc_cpu < MAX_CPUS) core_in_syscall_pc[sc_cpu].v = 0;
+      return;
+    }
   } else if (syscall_num == 16) {
     /* Direct top-of-syscall fast-path for /dev/ntsync ioctl(16): bypasses
      * sc_arg copy, sys_ring, linux_compat_dispatch, FAT flush hooks, and

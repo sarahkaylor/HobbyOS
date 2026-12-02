@@ -6758,6 +6758,30 @@ int vm_madvise(struct process *grp, uint64_t addr, uint64_t len, int advice) {
   }
   if (advice != VM_MADV_DONTNEED && advice != VM_MADV_FREE)
     return 0; /* advisory: everything else is ignored (design 4.1) */
+  /* Lazy MADV_FREE: under Linux semantics, MADV_FREE only marks pages as
+   * lazily reclaimable under memory pressure; contents may remain intact until
+   * reclaimed. When ample free frames exist (> 64 MiB), validate the mapped
+   * range (still returning -ENOMEM on any unmapped hole) without zapping PTEs
+   * or triggering cross-CPU TLB shootdowns + PartitionAlloc/V8 refault storms.
+   * Under memory pressure (<= 16384 free frames) or for VM_MADV_DONTNEED
+   * (which guarantees zeroed pages on next access), eagerly zap & shootdown. */
+  if (advice == VM_MADV_FREE && frame_free_count() > 16384) {
+    uint64_t fl = vm_lock_acq(__LINE__);
+    int unmapped = 0;
+    uint64_t cur = addr;
+    uint64_t end = addr + len;
+    while (cur < end) {
+      struct vm_region *r = vm_region_find(as, cur);
+      if (!r) {
+        unmapped = 1;
+        break;
+      }
+      uint64_t seg_end = r->base + r->len;
+      cur = (seg_end > end) ? end : seg_end;
+    }
+    vm_lock_rel(fl);
+    return unmapped ? -ENOMEM : 0;
+  }
   /* Hold vm_lock across region lookup + PTE zap so concurrent mmap/munmap/
      mprotect from sibling threads cannot race as->regions[].  Per Linux
      madvise(MADV_DONTNEED), zap every mapped segment in [addr, addr+len)

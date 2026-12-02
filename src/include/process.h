@@ -816,10 +816,16 @@ uint64_t sched_online_mask(void);
  * flip state directly without calling proc_mark_ready(). */
 #define PROC_HINT_WORDS ((MAX_PROCESSES + 63) / 64)
 extern uint64_t sched_ready_hint[PROC_HINT_WORDS];
+extern uint64_t sched_sleep_hint[PROC_HINT_WORDS];
+extern uint64_t proc_live_mask[PROC_HINT_WORDS];
 static inline void proc_hint_ready(int pid) {
-  if (pid >= 0 && pid < MAX_PROCESSES)
-    __atomic_fetch_or(&sched_ready_hint[pid >> 6], 1ull << (pid & 63),
-                      __ATOMIC_SEQ_CST);
+  if (pid >= 0 && pid < MAX_PROCESSES) {
+    uint64_t bit = 1ull << (pid & 63);
+    int w = pid >> 6;
+    __atomic_fetch_or(&sched_ready_hint[w], bit, __ATOMIC_SEQ_CST);
+    if (!(__atomic_load_n(&proc_live_mask[w], __ATOMIC_RELAXED) & bit))
+      __atomic_fetch_or(&proc_live_mask[w], bit, __ATOMIC_RELEASE);
+  }
 }
 #define proc_mark_ready(p) sched_enqueue_ready(p)
 
@@ -833,6 +839,12 @@ static inline void proc_set_deadline_us(struct process *p, uint64_t us) {
   p->wake_us = us;
   p->wake_ms = (us + 999) / 1000;
   if (!p->wake_ms) p->wake_ms = 1;
+  if (p->pid >= 0 && p->pid < MAX_PROCESSES) {
+    uint64_t bit = 1ull << (p->pid & 63);
+    int w = p->pid >> 6;
+    if (!(__atomic_load_n(&sched_sleep_hint[w], __ATOMIC_RELAXED) & bit))
+      __atomic_fetch_or(&sched_sleep_hint[w], bit, __ATOMIC_RELEASE);
+  }
 }
 static inline uint64_t proc_deadline_us(const struct process *p) {
   uint64_t ms = p->wake_ms;

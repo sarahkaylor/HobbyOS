@@ -746,12 +746,24 @@ static void process_fdt_alloc(void) {
 
 static volatile int g_live_proc_count = 0;
 
+static inline void proc_clear_slot_hints(int pid) {
+  if (pid >= 0 && pid < MAX_PROCESSES) {
+    uint64_t bit = 1ull << (pid & 63);
+    int w = pid >> 6;
+    if (__atomic_load_n(&proc_live_mask[w], __ATOMIC_RELAXED) & bit)
+      __atomic_fetch_and(&proc_live_mask[w], ~bit, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&sched_sleep_hint[w], __ATOMIC_RELAXED) & bit)
+      __atomic_fetch_and(&sched_sleep_hint[w], ~bit, __ATOMIC_RELEASE);
+  }
+}
+
 static inline void proc_set_free_locked(struct process *q) {
   if (q->state != PROC_STATE_FREE && !q->is_thread) {
     if (__atomic_sub_fetch(&g_live_proc_count, 1, __ATOMIC_RELAXED) < 0)
       __atomic_store_n(&g_live_proc_count, 0, __ATOMIC_RELAXED);
   }
   q->state = PROC_STATE_FREE;
+  proc_clear_slot_hints(q->pid);
   sched_dequeue(q);
 }
 
@@ -798,6 +810,8 @@ void process_init(void) {
   }
   for (int w = 0; w < PROC_HINT_WORDS; w++) {
     __atomic_store_n(&sched_ready_hint[w], 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&sched_sleep_hint[w], 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&proc_live_mask[w], 0ull, __ATOMIC_RELAXED);
   }
   /* P2.2 (design section 2): the frame bitmap is the single source of
      truth for pool state; the 32 MiB block layer is layered on it. */
@@ -2123,6 +2137,7 @@ static int process_create_internal_ver(int ver) {
       uart_puts("Inside process_create: kmemset done.\n");
   }
 
+#ifdef KERNEL_MODE_TEST
   /* GB-071 (family-B bootstrap): a fresh create shall start with rdi=0 (context[5]
      is zeroed next), so a non-zero high-band value HERE means this slot arrived with
      a stale kernel/stack-band context[5] that the next statement wipes — that
@@ -2137,6 +2152,7 @@ static int process_create_internal_ver(int ver) {
     kl_s(&kl, "\n");
     kl_emit(&kl);
   }
+#endif
   for (int i = 0; i < 36; i++) {
     p->context[i] = 0;
   }
@@ -2579,12 +2595,14 @@ static void hrt_cover_locked(uint32_t cpu, uint64_t d, uint64_t now) {
  * that scan ran.  schedule() skips the 512-slot scan until one of them says
  * it is due: a deadline has come, or 10 ms have passed (the old tick-rate
  * scan, kept as the backstop).  Under proc_lock. */
-static uint64_t sleep_next_us, sleep_full_us;
+static uint64_t sleep_next_us, sleep_full_us, sleep_sweep_us;
 
 /* C1-k6 round 2: the READY hint (process.h proc_mark_ready) and the last
    full pick scan, which also repairs the hint (a READY slot whose bit is
    clear: a transition that did not use proc_mark_ready). */
 uint64_t sched_ready_hint[PROC_HINT_WORDS];
+uint64_t sched_sleep_hint[PROC_HINT_WORDS];
+uint64_t proc_live_mask[PROC_HINT_WORDS];
 static uint64_t sched_hint_full_us;
 /* Per-CPU adaptive idle-poll state (KVM haltpoll): when polling == 1, an idle
  * CPU is actively watching sched_ready_hint[] with IF=1 and picks up newly
@@ -2630,46 +2648,81 @@ static inline void hint_clear_locked(int idx) {
                      __ATOMIC_SEQ_CST);
 }
 
+static inline int process_expire_slot_locked(int i, uint64_t current_us,
+                                             int *first, uint64_t *nearest) {
+  int st = proc_table[i].state;
+  if (st != PROC_STATE_BLOCKED && st != PROC_STATE_FUTEX) return -1;
+  uint64_t d = proc_deadline_us(&proc_table[i]);
+  if (!d) return -1;
+  if (current_us < d) {
+    if (!*nearest || d < *nearest) *nearest = d;
+    return 0; /* still sleeping */
+  }
+  if (st == PROC_STATE_BLOCKED) {
+    proc_mark_ready(&proc_table[i]);
+    proc_table[i].wake_ms = 0;
+  } else {
+    /* P1.2 (design section 5): FUTEX waiters time out here.  The resume
+       value rides the parked context (context[0], the waitpid pattern):
+       -ETIMEDOUT.  A wake/timeout race goes to whoever holds proc_lock
+       first. */
+    proc_table[i].context[0] = (uint64_t)(int64_t)-ETIMEDOUT;
+    {
+      /* A timeout is a wake too: without a row here, "parked and then
+         nothing" cannot be distinguished from "parked, timed out, and the
+         program chose to park again on the same word". */
+      struct futex_ev ev = {0};
+      ev.op = FTR_TIMEOUT;
+      ev.pid = proc_table[i].pid;
+      ev.as = (uint64_t)(uintptr_t)proc_table[i].as;
+      ev.uaddr = proc_table[i].futex_uaddr;
+      futex_trace_note(&ev);
+    }
+    proc_table[i].futex_uaddr = 0;
+    proc_table[i].wake_ms = 0;
+    proc_mark_ready(&proc_table[i]);
+  }
+  if (first && *first < 0) *first = i;
+  return 1; /* expired and woken */
+}
+
 static int process_check_sleeping_us(uint64_t current_us, int *first,
                                      uint64_t *next) {
   int woke = 0;
   uint64_t nearest = 0;
   if (first) *first = -1;
-  for (int i = 0; i < MAX_PROCESSES; i++) {
-    int st = proc_table[i].state;
-    if (st != PROC_STATE_BLOCKED && st != PROC_STATE_FUTEX) continue;
-    uint64_t d = proc_deadline_us(&proc_table[i]);
-    if (!d) continue;
-    if (current_us < d) {
-      if (!nearest || d < nearest) nearest = d;
-      continue;
-    }
-    if (st == PROC_STATE_BLOCKED) {
-      proc_mark_ready(&proc_table[i]);
-      proc_table[i].wake_ms = 0;
-    } else {
-      /* P1.2 (design section 5): FUTEX waiters time out here.  The resume
-         value rides the parked context (context[0], the waitpid pattern):
-         -ETIMEDOUT.  A wake/timeout race goes to whoever holds proc_lock
-         first. */
-      proc_table[i].context[0] = (uint64_t)(int64_t)-ETIMEDOUT;
-      {
-        /* A timeout is a wake too: without a row here, "parked and then
-           nothing" cannot be distinguished from "parked, timed out, and the
-           program chose to park again on the same word". */
-        struct futex_ev ev = {0};
-        ev.op = FTR_TIMEOUT;
-        ev.pid = proc_table[i].pid;
-        ev.as = (uint64_t)(uintptr_t)proc_table[i].as;
-        ev.uaddr = proc_table[i].futex_uaddr;
-        futex_trace_note(&ev);
+  int full_sweep = (sleep_sweep_us == 0 || current_us < sleep_sweep_us ||
+                    current_us - sleep_sweep_us >= 250000ULL);
+  if (full_sweep) {
+    sleep_sweep_us = current_us;
+    for (int i = 0; i < MAX_PROCESSES; i++) {
+      int r = process_expire_slot_locked(i, current_us, first, &nearest);
+      uint64_t bit = 1ull << (i & 63);
+      int w = i >> 6;
+      if (r == 0) {
+        if (!(__atomic_load_n(&sched_sleep_hint[w], __ATOMIC_RELAXED) & bit))
+          __atomic_fetch_or(&sched_sleep_hint[w], bit, __ATOMIC_RELEASE);
+      } else {
+        if (r == 1) woke++;
+        if (__atomic_load_n(&sched_sleep_hint[w], __ATOMIC_RELAXED) & bit)
+          __atomic_fetch_and(&sched_sleep_hint[w], ~bit, __ATOMIC_RELEASE);
       }
-      proc_table[i].futex_uaddr = 0;
-      proc_table[i].wake_ms = 0;
-      proc_mark_ready(&proc_table[i]);
     }
-    if (first && *first < 0) *first = i;
-    woke++;
+  } else {
+    for (int w = 0; w < PROC_HINT_WORDS; w++) {
+      uint64_t m = __atomic_load_n(&sched_sleep_hint[w], __ATOMIC_ACQUIRE);
+      while (m) {
+        int b = __builtin_ctzll(m);
+        uint64_t bit = 1ull << b;
+        m &= m - 1;
+        int i = (w << 6) + b;
+        if (i >= MAX_PROCESSES) continue;
+        int r = process_expire_slot_locked(i, current_us, first, &nearest);
+        if (r == 1) woke++;
+        if (r != 0)
+          __atomic_fetch_and(&sched_sleep_hint[w], ~bit, __ATOMIC_RELEASE);
+      }
+    }
   }
   if (next) *next = nearest;
   sleep_next_us = nearest;
@@ -2724,18 +2777,29 @@ int sched_hrt_fire(void) {
   return woke;
 }
 
+static void sched_kick_cpu(uint32_t c);
+
 /* C1-k6 round 2: wake slot `idx` (already READY) the sync way, see above. */
 void sched_wake_sync(int idx) {
   uint32_t cpu = get_cpuid();
-  if (idx >= 0 && idx < MAX_PROCESSES && cpu < MAX_CPUS &&
-      sched_tpc[cpu].trap_depth == 1 && sched_tpc[cpu].trap_sys &&
-      (__atomic_load_n(&proc_table[idx].cpu_affinity, __ATOMIC_RELAXED) & (1ULL << cpu)) &&
-      __atomic_load_n(&sched_tpc[cpu].defer_slot, __ATOMIC_RELAXED) == 0) {
-    struct process *c = current_process();
-    if (c && !c->is_kernel_process) {
-      sched_tpc[cpu].defer_until = 0;
-      __atomic_store_n(&sched_tpc[cpu].defer_slot, idx + 1, __ATOMIC_RELAXED);
+  if (idx >= 0 && idx < MAX_PROCESSES && cpu < MAX_CPUS) {
+    /* If sched_enqueue_ready() already placed idx on a remote (e.g. idle) CPU,
+     * wake that CPU directly instead of arming a redundant 30us LAPIC timer on self. */
+    int8_t trq = __atomic_load_n(&proc_table[idx].rq_cpu, __ATOMIC_ACQUIRE);
+    if (trq >= 0 && trq < MAX_CPUS && (uint32_t)trq != cpu) {
+      if (__atomic_load_n(&cpu_current_pids[trq], __ATOMIC_SEQ_CST) < 0)
+        sched_kick_cpu((uint32_t)trq);
       return;
+    }
+    if (sched_tpc[cpu].trap_depth == 1 && sched_tpc[cpu].trap_sys &&
+        (__atomic_load_n(&proc_table[idx].cpu_affinity, __ATOMIC_RELAXED) & (1ULL << cpu)) &&
+        __atomic_load_n(&sched_tpc[cpu].defer_slot, __ATOMIC_RELAXED) == 0) {
+      struct process *c = current_process();
+      if (c && !c->is_kernel_process) {
+        sched_tpc[cpu].defer_until = 0;
+        __atomic_store_n(&sched_tpc[cpu].defer_slot, idx + 1, __ATOMIC_RELAXED);
+        return;
+      }
     }
   }
   sched_wake_idle_cpu();
@@ -3226,19 +3290,18 @@ void sched_enqueue_ready(struct process *p) {
   int target = -1;
   int lc = p->last_cpu;
   int lc_valid = (lc >= 0 && lc < MAX_CPUS && (allowed & (1ULL << (uint32_t)lc)));
+  uint32_t lc_nr = 0;
 
-  /* 1. Warm wakeup locality: keep cache-hot tasks on last_cpu when it is
-   *    idle or lightly loaded (<= 1 queued), avoiding cross-CPU IPI bounce. */
+  /* 1. Best case: last_cpu is IDLE and has an empty runqueue (warm cache + 0 latency). */
   if (lc_valid) {
     int lc_idle = (__atomic_load_n(&cpu_current_pids[lc], __ATOMIC_RELAXED) < 0);
-    uint32_t lc_nr = __atomic_load_n(&rq[lc].nr_running, __ATOMIC_RELAXED);
-    if (lc_idle || lc_nr <= 1)
+    lc_nr = __atomic_load_n(&rq[lc].nr_running, __ATOMIC_RELAXED);
+    if (lc_idle && lc_nr == 0)
       target = lc;
   }
 
-  /* 2 & 3. Spread fresh tasks (last_cpu < 0) or queued overflow across online
-   * allowed CPUs only, rotating by (self + 1 + pid) % n_allow so offline
-   * trailing CPUs (e.g. 8..15 when SMP=8, MAX_CPUS=16) never alias onto CPU 0. */
+  /* 2. Prefer any IDLE online allowed CPU ahead of a BUSY last_cpu so woken
+   *    IPC/Mojo pipeline peers start immediately instead of queuing behind the waker. */
   if (target < 0) {
     uint8_t allow_list[MAX_CPUS];
     uint32_t n_allow = 0;
@@ -3257,6 +3320,11 @@ void sched_enqueue_ready(struct process *p) {
           break;
         }
       }
+      /* 3. All CPUs busy: keep warm locality on lightly-loaded last_cpu. */
+      if (target < 0 && lc_valid && lc_nr <= 1) {
+        target = lc;
+      }
+      /* 4. Otherwise pick the least-loaded online allowed CPU. */
       if (target < 0) {
         uint32_t best_nr = ~0u;
         for (uint32_t k = 0; k < n_allow; k++) {
@@ -3949,6 +4017,12 @@ void schedule(struct trap_frame *tf, int is_yield) {
         now_us - sfu >= 10000 || now_us < sfu) {
       uint64_t pflags = spinlock_acquire_irqsave(&proc_lock);
       if (park_d) {
+        if (ru_prev >= 0 && ru_prev < MAX_PROCESSES) {
+          uint64_t sbit = 1ull << (ru_prev & 63);
+          int sw = ru_prev >> 6;
+          if (!(__atomic_load_n(&sched_sleep_hint[sw], __ATOMIC_RELAXED) & sbit))
+            __atomic_fetch_or(&sched_sleep_hint[sw], sbit, __ATOMIC_RELEASE);
+        }
         hrt_cover_locked(cpu, park_d, now_us);
         if (!sleep_next_us || park_d < sleep_next_us) sleep_next_us = park_d;
       }
@@ -4451,6 +4525,7 @@ static void kernel_exit_finish(uint32_t cpu) {
     if (p->state == PROC_STATE_EXITED && p->is_kernel_process) {
       proc_release_mem_locked(p);
       p->state = PROC_STATE_FREE;
+      proc_clear_slot_hints(p->pid);
     }
   }
   spinlock_release_irqrestore(&proc_lock, flags);
@@ -6072,8 +6147,14 @@ static void cpw_reset(void);
 static volatile int census_task_on; /* a task prints the census (census_attach) */
 void cp_wait_sample(int emit) {
   cpw_ticks++;
-  for (int i = 1; i < MAX_PROCESSES; i++) {
-    struct process *q = &proc_table[i];
+  for (int wi = 0; wi < PROC_HINT_WORDS; wi++) {
+    uint64_t m = __atomic_load_n(&proc_live_mask[wi], __ATOMIC_ACQUIRE);
+    while (m) {
+      int b = __builtin_ctzll(m);
+      m &= m - 1;
+      int i = (wi << 6) + b;
+      if (i <= 0 || i >= MAX_PROCESSES) continue;
+      struct process *q = &proc_table[i];
     int st = q->state;
     if (st == PROC_STATE_FREE || st == PROC_STATE_THREAD_DONE || st == PROC_STATE_EXITED ||
         st == PROC_STATE_ALLOCATED)
@@ -6197,6 +6278,7 @@ void cp_wait_sample(int emit) {
       else g->blk_other++;
     } else {
       g->other++;
+    }
     }
   }
   if (!emit) return;
@@ -6637,6 +6719,7 @@ static int process_wait_common(struct trap_frame *tf, int want_pid,
     ru_reap_charge_locked(grp, p); /* C1-k5: RUSAGE_CHILDREN */
     sched_dequeue(p);
     p->state = PROC_STATE_FREE;
+    proc_clear_slot_hints(p->pid);
     p->exit_status = 0;
     /* GB-159: the child's AS is now deferred out of the exit/kill path.  The
        exiting CPU may still be inside its teardown tail, so free only when no
@@ -6946,6 +7029,7 @@ static int process_fork_common(struct trap_frame *tf, int mode) {
       vm_as_teardown(child->as);
       child->as = 0;
       child->state = PROC_STATE_FREE;
+      proc_clear_slot_hints(child->pid);
       uart_puts("[KERNEL] fork: AS clone failed\n");
       return -1;
     }
@@ -7135,7 +7219,8 @@ void process_nap_ms(uint32_t ms) {
   uint64_t flags = spinlock_acquire_irqsave(&proc_lock);
   int pid = cpu_current_pids[cpu];
   if (pid >= 0) {
-    proc_table[pid].wake_ms = timer_get_ms() + ms;
+    proc_set_deadline_us(&proc_table[pid],
+                         timer_get_us() + (uint64_t)ms * 1000ULL);
     proc_table[pid].state = PROC_STATE_BLOCKED;
     spinlock_release_irqrestore(&proc_lock, flags);
     arch_yield();
@@ -7691,14 +7776,15 @@ void start_scheduler(void) {
         sched_idle_rounds++; /* the reaper's clock counts these passes too */
 #ifdef __x86_64__
         /* Adaptive KVM haltpoll: briefly poll rq[fc].nr_running and
-         * sched_total_ready with IF=1 for up to 50 us before executing HLT,
-         * without taking proc_lock on idle spins. */
+         * sched_total_ready with IF=1 for up to 15 us on at most 1 idle CPU
+         * during active wakeup bursts (<= 1 ms since last pick) so IPC bursts
+         * stay sub-microsecond without burning multiple cores spinning at idle. */
         uint64_t last_pk = __atomic_load_n(&sched_last_pick_ms, __ATOMIC_RELAXED);
-        uint64_t poll_win = 50ULL;
-        if (scheduler_started && now_ms - last_pk <= 5ULL) {
+        uint64_t poll_win = 15ULL;
+        if (scheduler_started && now_ms - last_pk <= 1ULL) {
           int got_poll = 0;
           uint32_t cur_cnt = __atomic_load_n(&sched_idle_poll_cnt, __ATOMIC_RELAXED);
-          while (cur_cnt < 2u) {
+          while (cur_cnt < 1u) {
             if (__atomic_compare_exchange_n(&sched_idle_poll_cnt, &cur_cnt,
                                             cur_cnt + 1u, 1,
                                             __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {

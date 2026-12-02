@@ -629,6 +629,9 @@ struct lns_task {
   uint32_t slot_seq;
   uint32_t fs_group_id;
   const char *cap_dirfd_root;
+  /* Lock-free snapshot for getpid()/gettid(): ((uint64_t)(uint32_t)vpid << 32) | slot_seq.
+   * 0 = unpublished; a task's own vpid in its PID namespace is immutable after birth. */
+  uint64_t pub_vpid_seq;
   uint8_t initialized;
   uint8_t pid_depth;
   int16_t user_ns_id;
@@ -744,8 +747,16 @@ static void ns_chroot_put_locked(int id) {
   }
 }
 
+static inline void ns_publish_vpid_locked(struct lns_task *t, int vpid,
+                                          uint32_t seq) {
+  uint64_t pack = (vpid > 0) ? (((uint64_t)(uint32_t)vpid << 32) | (uint64_t)seq)
+                             : 0ULL;
+  __atomic_store_n(&t->pub_vpid_seq, pack, __ATOMIC_RELEASE);
+}
+
 static void ns_task_release_locked(struct lns_task *t) {
   if (!t || !t->initialized) return;
+  __atomic_store_n(&t->pub_vpid_seq, 0ULL, __ATOMIC_RELEASE);
   if (t->user_ns_id > 0) ns_user_put_locked(t->user_ns_id);
   if (t->pid_ns_id > 0) ns_pid_put_locked(t->pid_ns_id);
   if (t->pid_ns_for_children > 0 && t->pid_ns_for_children != t->pid_ns_id)
@@ -777,6 +788,7 @@ static void ns_task_init_root_locked(struct lns_task *t, int host_pid,
   t->pid_depth = 1;
   t->pid_chain_ns[0] = 0;
   t->pid_chain_vpid[0] = host_pid;
+  ns_publish_vpid_locked(t, host_pid, seq);
 }
 
 static struct lns_task *ns_ensure_locked(struct process *p) {
@@ -919,6 +931,8 @@ static void ns_assign_pid_chain_locked(struct lns_task *ct, int child_host_pid,
       }
     }
   }
+  int self_vpid = (depth > 0) ? ct->pid_chain_vpid[depth - 1] : child_host_pid;
+  ns_publish_vpid_locked(ct, self_vpid, ct->slot_seq);
 }
 
 /* ---- Lifecycle hooks ---------------------------------------------------- */
@@ -1519,10 +1533,23 @@ static int ns_vpid_in_ns_locked(const struct lns_task *t, int ns_id) {
   return 0;
 }
 
+static inline int ns_fast_self_vpid(struct process *target) {
+  int slot = ns_slot_of(target);
+  if (slot < 0) return 0;
+  uint32_t seq = process_slot_seq(slot);
+  uint64_t pack =
+      __atomic_load_n(&g_ns_tasks[slot].pub_vpid_seq, __ATOMIC_ACQUIRE);
+  uint32_t v = (uint32_t)(pack >> 32);
+  if (v > 0u && (uint32_t)pack == seq) return (int)v;
+  return 0;
+}
+
 int linux_ns_getpid(struct process *p) {
-  ns_init_once();
   struct process *grp = p ? process_group(p) : 0;
   if (!grp) return -1;
+  int fast = ns_fast_self_vpid(grp);
+  if (fast > 0) return fast;
+  ns_init_once();
   spinlock_acquire(&g_ns_lock);
   struct lns_task *t = ns_ensure_locked(grp);
   int v = (t && t->pid_depth > 0) ? t->pid_chain_vpid[t->pid_depth - 1]
@@ -1532,8 +1559,10 @@ int linux_ns_getpid(struct process *p) {
 }
 
 int linux_ns_gettid(struct process *p) {
-  ns_init_once();
   if (!p) return -1;
+  int fast = ns_fast_self_vpid(p);
+  if (fast > 0) return fast;
+  ns_init_once();
   spinlock_acquire(&g_ns_lock);
   struct lns_task *t = ns_ensure_locked(p);
   int v = (t && t->pid_depth > 0) ? t->pid_chain_vpid[t->pid_depth - 1]

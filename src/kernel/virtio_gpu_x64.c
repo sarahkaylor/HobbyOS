@@ -262,13 +262,38 @@ static int bga_setup(void) {
   return 0;
 }
 
+extern void vm_arch_tlb_poll(void);
+
+/* 64-bit aligned row copy into the BGA linear framebuffer (WC BAR). */
+static inline void bga_copy_row_u32(volatile uint32_t *d, const uint32_t *s,
+                                    int32_t w) {
+  if (w <= 0) return;
+  if (((uintptr_t)d & 7u) != 0) {
+    *d++ = *s++;
+    w--;
+  }
+  uint64_t qwords = (uint64_t)(w >> 1);
+  if (qwords > 0) {
+    void *di = (void *)d;
+    const void *si = (const void *)s;
+    __asm__ volatile("rep movsq"
+                     : "+D"(di), "+S"(si), "+c"(qwords)
+                     :
+                     : "memory");
+    d = (volatile uint32_t *)di;
+    s = (const uint32_t *)si;
+  }
+  if (w & 1) *d = *s;
+}
+
 /* Row-wise copy of one clamped rect into the BGA linear framebuffer. */
 static void bga_present_rect(int32_t x, int32_t y, int32_t w, int32_t h) {
   volatile uint32_t* dst = bga_lfb_wc ? bga_lfb_wc : (volatile uint32_t*)phys_to_virt(bga_framebuffer_phys);
   for (int32_t row = 0; row < h; row++) {
+    if ((row & 63) == 0 && row != 0) vm_arch_tlb_poll();
     const uint32_t* s = framebuffer + (uint64_t)(y + row) * GPU_SCREEN_W + (uint64_t)x;
     volatile uint32_t* d = dst + (uint64_t)(y + row) * GPU_SCREEN_W + (uint64_t)x;
-    for (int32_t col = 0; col < w; col++) d[col] = s[col];
+    bga_copy_row_u32(d, s, w);
   }
   if (bga_lfb_wc)
     __asm__ volatile("sfence" ::: "memory");
@@ -1302,12 +1327,24 @@ void virtio_gpu_flush_rects(const struct virtio_gpu_xrect* rects, int count) {
    * concurrent flush can only interleave pixels, and gpu_mode cannot change
    * once init has finished. */
   if (bga_present) {
-    for (int i = 0; i < count; i++) {
-      int32_t x, y, w, h;
-      if (!virtio_gpu_x64_clamp_rect(rects[i].x, rects[i].y, rects[i].w, rects[i].h,
-                                     &x, &y, &w, &h))
-        continue;
-      bga_present_rect(x, y, w, h);
+    if (hbrdp_cap) {
+      /* Mirror nv_drm.c:1830: when HBRDP is actively capturing the WB
+       * framebuffer, skip 63/64 BGA LFB presents to avoid redundant emulated
+       * BAR copies, and sync the full screen on every 64th frame so VNC/QMP
+       * screendumps stay fresh. */
+      static volatile uint32_t bga_hbrdp_seq = 0;
+      uint32_t seq = __atomic_add_fetch(&bga_hbrdp_seq, 1u, __ATOMIC_RELAXED);
+      if ((seq & 63u) == 1u) {
+        bga_present_rect(0, 0, GPU_SCREEN_W, GPU_SCREEN_H);
+      }
+    } else {
+      for (int i = 0; i < count; i++) {
+        int32_t x, y, w, h;
+        if (!virtio_gpu_x64_clamp_rect(rects[i].x, rects[i].y, rects[i].w, rects[i].h,
+                                       &x, &y, &w, &h))
+          continue;
+        bga_present_rect(x, y, w, h);
+      }
     }
   }
 }

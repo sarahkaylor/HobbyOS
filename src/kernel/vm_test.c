@@ -490,6 +490,17 @@ static void test_vm_mmap_family(void) {
   EXPECT_EQ(as->resident_frames, 0);
   EXPECT_EQ(vm_arch_walk(as, fix, 0), -1);
 
+  /* Lazy MADV_FREE: with ample free RAM, preserves resident page without
+   * zapping/shootdown, while still returning -ENOMEM on any unmapped hole. */
+  EXPECT_EQ(vm_touch(&fake, fix, 1, 0), 0);
+  EXPECT_EQ(as->resident_frames, 1);
+  EXPECT_EQ(vm_madvise(&fake, fix, 0x1000, VM_MADV_FREE), 0);
+  if (frame_free_count() > 16384) {
+    EXPECT_EQ(as->resident_frames, 1);
+    EXPECT_EQ(vm_arch_walk(as, fix, 0), 0);
+  }
+  EXPECT_EQ(vm_madvise(&fake, fix, 0x2000, VM_MADV_FREE), -ENOMEM);
+
   /* munmap drops the mapping (and its resident pages). */
   EXPECT_EQ(vm_touch(&fake, fix, 1, 0), 0);
   EXPECT_EQ(vm_munmap_range(&fake, fix, 0x1000), 0);

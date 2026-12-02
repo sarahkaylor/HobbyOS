@@ -149,7 +149,11 @@ static void test_sandbox_ns_and_procfs_kernel(void) {
             0);
   EXPECT_EQ(linux_ns_in_init_userns(&p2), 0);
   EXPECT_EQ(linux_ns_in_root_pidns(&p2), 0);
+  EXPECT_EQ(linux_ns_getpid(&p1), s1);   /* root PID ns fast path */
+  EXPECT_EQ(linux_ns_gettid(&p1), s1);
   EXPECT_EQ(linux_ns_getpid(&p2), 1);    /* first child in new PID ns is PID 1 */
+  EXPECT_EQ(linux_ns_gettid(&p2), 1);    /* lock-free fast path in child PID ns */
+  EXPECT_EQ(linux_ns_getpid(&p2), 1);    /* repeated lock-free hit */
   EXPECT_EQ(linux_ns_getppid(&p2), 0);   /* parent outside child PID ns -> 0 */
   ASSERT(linux_ns_net_id(&p2) > 0);      /* isolated network namespace */
   /* Isolated netns MUST block external 8.8.8.8 connect -> -ENETUNREACH! */
@@ -209,6 +213,8 @@ static void test_sandbox_ns_and_procfs_kernel(void) {
   linux_ns_on_exit(&p2);
   linux_ns_slot_reset(&p1);
   linux_ns_slot_reset(&p2);
+  EXPECT_EQ(linux_ns_getpid(&p2), s2);   /* slot reset republishes root host PID */
+  EXPECT_EQ(linux_ns_gettid(&p2), s2);
   linux_cred_slot_reset(&p1);
   linux_cred_slot_reset(&p2);
   tests_run++;
