@@ -1,13 +1,13 @@
 # Google Chrome on HobbyOS — Tractability, Sizing & Execution Plan
 
-Status: **v1 — Confirmed execution plan (2026-12-01, baseline `HEAD d5c7adf9d`, integration branch `hobbyos-chrome-effort`).**
+Status: **v1.1 — Confirmed execution plan + Gate C0 (x86_64) measured & locked (2026-12-02, baseline `HEAD d5c7adf9d`, integration branch `hobbyos-chrome-effort`).**
 Target: Run **unmodified official Linux Google Chrome (`.deb`)** on HobbyOS on **BOTH x86_64 (with hardware GPU acceleration on Proxmox `c2`) and ARM64 (software rendering OK, validated on local macOS QEMU)**, including Google's **official `.deb` installation process**, **full daily-driver feature set + real multi-layer sandbox**, and **automatic updates** (`apt`/`cron` + built-in Omaha Component Updater).
 
 **Explicitly Out of Scope:** Webcam / V4L2, USB / xHCI / FIDO2 / WebUSB / WebHID / WebSerial, Bluetooth / BlueZ, VA-API / hardware video decode, and Windows binaries (`ChromeSetup.exe` / Wine).
 
-Every statement about HobbyOS carries a verified `path:line` citation against `d5c7adf9d`. Every unmeasured statement about current `google-chrome-stable` binaries, DSO closures, or Debian packages is tagged **verify** — and per HobbyOS planning rules (`docs/cyberpunk.md`, `docs/linux-abi.md`), **a verify is a C0 task, not a fact**.
+Every statement about HobbyOS carries a verified `path:line` citation against `d5c7adf9d`. All x86_64 Chrome `.deb`, ELF symbol, syscall, sandbox, and X11 measurements are recorded in `docs/chrome-evidence-x64.md` (Gate C0 complete on Proxmox `c2` VM 220 `hobbyos-chrome-x64`).
 
-Companion docs: `docs/cyberpunk.md` (Wine 11 + Vulkan/NVK/Venus + ext2 + ALSA precedent), `docs/linux-abi.md` (Linux x86_64 compat contract), `docs/gpu-abi.md` (`/dev/gpu` & 3D transport), `docs/java.md` (OpenJDK 27 + TCP wire verification), `browser.md` (native WebKit track).
+Companion docs: `docs/chrome-evidence-x64.md` (Gate C0 x86_64 measured evidence & `c2` inventory), `docs/cyberpunk.md` (Wine 11 + Vulkan/NVK/Venus + ext2 + ALSA precedent), `docs/linux-abi.md` (Linux x86_64 compat contract), `docs/gpu-abi.md` (`/dev/gpu` & 3D transport), `docs/java.md` (OpenJDK 27 + TCP wire verification), `browser.md` (native WebKit track).
 
 ---
 
@@ -19,10 +19,10 @@ Companion docs: `docs/cyberpunk.md` (Wine 11 + Vulkan/NVK/Venus + ext2 + ALSA pr
 
 What remains is NOT "build an OS from scratch." It is **five concrete systems workstreams** (with Tier-3 hardware peripherals explicitly excluded):
 
-1. **Debian 12/13 (`glibc 2.36+`) userspace rootfs + `dpkg`/`apt` pipeline** — HobbyOS's compat userland is currently pinned at Ubuntu 20.04 / `glibc 2.31` (`tools/mesa/nvk/build.sh:99`), which modern `google-chrome-stable` has dropped. Moving to a minimal Debian 12/13 ext2 rootfs solves glibc, the ~100-library GTK3/NSS/D-Bus/Fontconfig closure, AND Google's official `.deb` install + `apt` auto-update pipeline in one architectural stroke.
-2. **Kernel scale, eventing, and IPC hardening** — Fixing real edge-triggered `EPOLLET`/`EPOLLONESHOT` (`src/kernel/linux_compat_timers.c:572`), lifting `MAX_PROCESSES = 512` (`src/include/process.h:28`) and `MAX_SOCKETS = 256` (`src/include/net.h:23`), implementing real `inotify` (`src/kernel/linux_compat_fd.c:1900`), real `SO_PEERCRED`/`SCM_CREDENTIALS` for D-Bus (`src/kernel/unix_test.c:739`), `AF_UNIX` `MSG_PEEK`, `MADV_WIPEONFORK`, `/dev/shm`, and ~15 missing glibc 2.36+ syscalls (`clone3`, `faccessat2`, `openat2`, `renameat2`, `pidfd_*`, etc.).
-3. **Real Linux multi-layer sandboxing (THE hardest single kernel workstream)** — Chrome refuses to run sandboxed as root (`src/kernel/linux_compat.c:163` hardcodes `uid=0`), and its real sandbox requires: real per-process `uid`/`gid` credentials + capabilities + setuid `execve`, **User + PID + Network namespaces + `chroot`** (`src/kernel/linux_compat_thr.c:2080` currently refuses all `CLONE_NEW*`), and an in-kernel **Seccomp-BPF verifier + interpreter** with `SECCOMP_RET_TRAP` (`SIGSYS` + `si_syscall`) for Chrome's syscall broker.
-4. **Windowed GPU presentation (x86_64) + Desktop Services (x86_64 & ARM64)** — Adding **X11 DRI3 + Present** (or an Ozone/Wayland compositor) on top of HobbyOS's existing Mesa NVK / Venus stack (`third_party/x11/build-server.sh:96-107` disables DRI3/GLX today) on x86_64 (`c2` Proxmox GPUs), plus running **D-Bus**, **Secret Service keyring** (`os_crypt`), **PulseAudio/PipeWire** (multi-tab audio mixing over existing ALSA), notifications, fonts/CJK/emoji, and CUPS on both architectures.
+1. **Debian 13 Trixie (`glibc 2.41`) userspace rootfs + `dpkg`/`apt` pipeline (AD-2 LOCKED)** — HobbyOS's compat userland is currently pinned at Ubuntu 20.04 / `glibc 2.31` (`tools/mesa/nvk/build.sh:99`). Moving to a minimal Debian 13 (Trixie, `glibc 2.41`) ext2 rootfs solves glibc (modern Chrome `158.0.8127.107-1` measured at `GLIBC_2.25` max), the 39 external DSO / GTK3 / NSS / D-Bus / Fontconfig closure, modern Mesa / OpenSSL 3.5 / CA certs, AND Google's official `.deb` install + `apt` auto-update pipeline through 2028+.
+2. **Kernel scale, eventing, and IPC hardening** — Fixing real edge-triggered `EPOLLET`/`EPOLLONESHOT` (`src/kernel/linux_compat_timers.c:572`), lifting `MAX_PROCESSES = 512` (`src/include/process.h:28`) and `MAX_SOCKETS = 256` (`src/include/net.h:23`), implementing real `inotify` (`src/kernel/linux_compat_fd.c:1900`), real `SO_PEERCRED`/`SCM_CREDENTIALS` for D-Bus (`src/kernel/unix_test.c:739`), `AF_UNIX` `MSG_PEEK`, `MADV_WIPEONFORK`, `/dev/shm`, and the exact C0-measured missing syscalls (`clone3`, `faccessat2`, `recvmmsg`, `sync_file_range`, `copy_file_range`, `sendfile`, `waitid`, `pidfd_open`, etc.).
+3. **Real Linux multi-layer sandboxing (THE hardest single kernel workstream)** — Chrome refuses to run sandboxed as root (`src/kernel/linux_compat.c:163` hardcodes `uid=0`), and its real sandbox requires: real per-process `uid`/`gid` credentials + capabilities + setuid `execve`, **User + PID + Network namespaces + `chroot("/proc/self/fdinfo/")`** (`src/kernel/linux_compat_thr.c:2080` currently refuses all `CLONE_NEW*`), and an in-kernel **Seccomp-BPF verifier + interpreter** with `SECCOMP_FILTER_FLAG_SPEC_ALLOW` and `SECCOMP_RET_TRAP` (`SIGSYS` + `si_syscall`) for Chrome's syscall broker.
+4. **Windowed GPU presentation (x86_64, AD-3 LOCKED) + Desktop Services (x86_64 & ARM64)** — Adding **X11 DRI3 + Present** to `XHOBBY.BIN` (`third_party/x11/build-server.sh:96-107` disables DRI3 today) wired to **Mesa NVK** on Proxmox `c2`'s RTX 6000 Ada (`10de:26b1`, `0000:21:00`), keeping IceWM + HBRDP intact, plus running **D-Bus**, **Secret Service keyring** (`os_crypt`), **PulseAudio/PipeWire** (multi-tab audio mixing over existing ALSA), notifications, fonts/CJK/emoji, and CUPS on both architectures.
 5. **ARM64 Linux-ABI Parity (without GPU — software rendering OK)** — Extending HobbyOS's Linux-ABI compatibility layer, ELF loader, signal frames, sandbox/Seccomp-BPF (`AUDIT_ARCH_AARCH64`), and process/FD ceilings to AArch64 so unmodified official Linux Chrome (`.deb`) runs in daily-driver mode (software/SwiftShader rendering OK) on local macOS QEMU (`GEMINI.md` §9 parity).
 
 ### Confirmed Engineering Decisions (v1 Lock)
@@ -41,7 +41,7 @@ Calibrated empirically against HobbyOS's own landed benchmarks (`RimWorld`, `Ope
 | Tier / Track | What You Get | Kernel LOC (est.) | Traditional Human Effort (1 senior sys-eng) | HobbyOS Parallel-Agent Waves (Cyberpunk-scale swarm) | Risk |
 |---|---|---|---|---|---|
 | **Tier 1: Bootable Official Chrome (Unsandboxed, SW/SwiftShader)** | Official `google-chrome-stable` `.deb` installed via `dpkg`/`apt`; Chrome launches in IceWM (`--no-sandbox`), browses real web (Gmail, Docs, YouTube 1080p SW, WebGL via SwiftShader), extensions, Google Sync, Widevine L3 CDM + Omaha Component Updater, `apt`/`cron` auto-update | ~3,500–5,500 LOC | **2–4 months** | **4–6 waves** (~0.4–0.6× Cyberpunk) | **Low–Medium** |
-| **Tier 2 (x86_64, IN SCOPE): Full Daily-Driver Chrome (Sandboxed + GPU + Desktop Services)** | Everything in Tier 1 **plus**: full Layer-1 (User/PID/Net NS + chroot + multi-user creds) & Layer-2 (Seccomp-BPF + `SIGSYS` broker) sandbox with **zero `--no-sandbox`**, hardware GPU compositing + WebGL 2 + **WebGPU** (DRI3+Present / Wayland → NVK/Venus on Proxmox `c2`), D-Bus + Secret Service password/token encryption, PulseAudio/PipeWire multi-tab audio, GTK3 file picker, notifications, CUPS printing, HTTP/3 QUIC, full CJK/Emoji fonts | ~11,000–17,000 LOC (cumulative) | **7–12 months** (cumulative) | **12–18 waves** (~1.2–1.6× Cyberpunk) | **Medium–High** (Sandbox + DRI3/Wayland) |
+| **Tier 2 (x86_64, IN SCOPE): Full Daily-Driver Chrome (Sandboxed + GPU + Desktop Services)** | Everything in Tier 1 **plus**: full Layer-1 (User/PID/Net NS + chroot + multi-user creds) & Layer-2 (Seccomp-BPF + `SIGSYS` broker) sandbox with **zero `--no-sandbox`**, hardware GPU compositing + WebGL 2 + **WebGPU** (X11 DRI3+Present on `XHOBBY.BIN` → Mesa NVK on Proxmox `c2` RTX 6000 Ada `10de:26b1`), D-Bus + Secret Service password/token encryption, PulseAudio/PipeWire multi-tab audio, GTK3 file picker, notifications, CUPS printing, HTTP/3 QUIC, full CJK/Emoji fonts | ~11,000–17,000 LOC (cumulative) | **7–12 months** (cumulative) | **12–18 waves** (~1.2–1.6× Cyberpunk) | **Medium–High** (Sandbox + DRI3/Present) |
 | **Tier 2 (ARM64, IN SCOPE): Full Daily-Driver Chrome (Sandboxed + SW Rendering on macOS QEMU)** | Ports HobbyOS Linux-ABI compat (`src/kernel/linux_compat*`), AArch64 `rt_sigframe`, process/FD ceilings, and Layer-1/Layer-2 sandbox (`AUDIT_ARCH_AARCH64`) to ARM64; runs unmodified official Linux ARM64 `.deb` with software/SwiftShader rendering + full Desktop Services on local macOS QEMU (no hardware GPU required) | +8,000–12,000 LOC (shared `linux_compat*` + AArch64 arch hooks) | **+4–7 months** | **+6–10 waves** (executes in parallel with x86_64 GPU/sandbox lanes) | **Medium–High** (AArch64 Linux-ABI bring-up; TCG perf) |
 | **Tier 3: Hardware Peripherals (EXCLUDED / OUT OF SCOPE)** | Webcam/V4L2, xHCI USB/FIDO2/WebUSB/WebHID/WebSerial, Bluetooth/BlueZ, VA-API HW video decode | — | — | — | **Out of Scope** |
 
@@ -62,14 +62,14 @@ Calibrated empirically against HobbyOS's own landed benchmarks (`RimWorld`, `Ope
 Unlike Windows and macOS — which use a standalone GUI stub installer (`ChromeSetup.exe`) and standalone background Omaha 4 daemon (`GoogleUpdater`) — **Google's official Linux installation and auto-update pipeline has two halves**:
 
 1. **Chrome Binary Install & Auto-Update (`dpkg` + `apt` + `gpgv` + `cron`/unattended timer):**
-   - Official download: `https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb` (and official ARM64 `.deb` URL/status **verified at Gate C0**).
-   - `dpkg`/`apt` unpacks `/opt/google/chrome/` (including `chrome-sandbox` mode `4755`), registers `/usr/bin/google-chrome-stable` and `.desktop` entries, and executes Google's `postinst` maintainer script.
-   - `postinst` configures `/etc/apt/sources.list.d/google-chrome.list`, installs Google's PGP signing key, and wires `/etc/cron.daily/google-chrome` → `/opt/google/chrome/cron/google-chrome`.
-   - **Auto-update:** Linux Chrome intentionally does *not* self-overwrite `/opt/google/chrome/chrome` from `chrome://settings/help`. Instead, a periodic system updater (`unattended-upgrades` or a lightweight HobbyOS `apt` timer daemon) runs `apt-get update && apt-get install --only-upgrade -y google-chrome-stable` against Google's signed APT repo (`dl.google.com/linux/chrome/deb/`). Chrome's built-in `UpgradeDetectorImpl` watches the binary/version on disk and automatically prompts **"Relaunch to update"** in the toolbar.
+   - Official downloads (verified at C0, version `158.0.8127.107-1`): `https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb` and `https://dl.google.com/linux/direct/google-chrome-stable_current_arm64.deb` (native official packages exist for BOTH architectures!).
+   - `dpkg`/`apt` unpacks `/opt/google/chrome/` (including `chrome-sandbox` mode `4755` and bundled `libwidevinecdm.so`), registers `/usr/bin/google-chrome-stable` and `.desktop` entries, and executes Google's `postinst` maintainer script.
+   - `postinst` writes DEB822 `/etc/apt/sources.list.d/google-chrome.sources` (`https://dl.google.com/linux/chrome-stable/deb/`), installs Google's PGP keyring at `/usr/share/keyrings/google-chrome.gpg`, and wires `/etc/cron.daily/google-chrome` → `/opt/google/chrome/cron/google-chrome`.
+   - **Auto-update:** Linux Chrome intentionally does *not* self-overwrite `/opt/google/chrome/chrome` from `chrome://settings/help`. Instead, a periodic system updater (`unattended-upgrades` or a lightweight HobbyOS `apt` timer daemon) runs `apt-get update && apt-get install --only-upgrade -y google-chrome-stable` against Google's signed APT repo (`dl.google.com/linux/chrome-stable/deb/`). Chrome's built-in `UpgradeDetectorImpl` watches the binary/version on disk and automatically prompts **"Relaunch to update"** in the toolbar.
 2. **In-Browser Component & Extension Auto-Update (True Omaha Protocol inside Chrome):**
    - Chrome's built-in **Component Updater** (`chrome://components`) and **Extension Updater** speak Omaha directly to `update.googleapis.com` / `clients2.google.com` over HTTPS, verify CRX3 signatures, apply binary diffs, and live-update Widevine CDM, Safe Browsing databases, CRLSets, Spellcheck, and Optimization Guide / on-device models without `apt`.
 
-Both halves work unmodified once HobbyOS supports a Debian 12/13 ext2 userspace with `dpkg`, `apt`, `gpgv`, `cron`/timer daemon, and HTTPS networking.
+Both halves work unmodified once HobbyOS supports a **Debian 13 (Trixie, `glibc 2.41`)** ext2 userspace with `dpkg`, `apt`, `gpgv`, `cron`/timer daemon, and HTTPS networking.
 
 ### Dual-Architecture Strategy: x86_64 (GPU) + ARM64 (Software Rendering)
 
@@ -81,7 +81,7 @@ Both halves work unmodified once HobbyOS supports a Debian 12/13 ext2 userspace 
 
 **Confirmed v1 dual-arch plan (AD-1):**
 1. **x86_64 (Proxmox `c2` with GPU):** Extends the existing x86_64 Linux-ABI + Mesa NVK/Venus + X11 + ALSA stack to full daily-driver Chrome with **hardware GPU acceleration**, real multi-layer sandbox, and official `.deb` install + auto-update.
-2. **ARM64 (local macOS QEMU, NO GPU required):** Ports the Linux-ABI compatibility layer (`src/kernel/linux_compat*`), ELF `PT_INTERP` loader, AArch64 `svc #0` Linux ABI dispatch (generic `asm-generic/unistd.h` syscall table), AArch64 `rt_sigframe` + `TLS` (`TPIDR_EL0`), ASID reuse / dynamic PCB scaling, and Layer-1/Layer-2 sandbox (`AUDIT_ARCH_AARCH64`) to ARM64 so official Linux ARM64 Chrome runs with **software/SwiftShader rendering** in IceWM (`XHOBBY.BIN`), validated end-to-end on local macOS QEMU (including official `.deb` install, auto-update, sandbox, and all 10 validation websites). *(Note: exact official ARM64 `.deb` URL/availability is **verified at Gate C0**; if Google's official stable `.deb` channel has any ARM64 packaging nuance, C0 documents the exact official Google or Debian packaging artifact before C3-ARM64.)*
+2. **ARM64 (local macOS QEMU, NO GPU required):** Ports the Linux-ABI compatibility layer (`src/kernel/linux_compat*`), ELF `PT_INTERP` loader, AArch64 `svc #0` Linux ABI dispatch (generic `asm-generic/unistd.h` syscall table), AArch64 `rt_sigframe` + `TLS` (`TPIDR_EL0`), ASID reuse / dynamic PCB scaling, and Layer-1/Layer-2 sandbox (`AUDIT_ARCH_AARCH64`) to ARM64 so official Linux ARM64 Chrome (`google-chrome-stable_current_arm64.deb`, verified available natively at Gate C0, v`158.0.8127.107-1`) runs with **software/SwiftShader rendering** in IceWM (`XHOBBY.BIN`), validated end-to-end on local macOS QEMU (including official `.deb` install, auto-update, sandbox, and all 10 validation websites).
 
 ---
 
@@ -105,10 +105,10 @@ Everything below is already landed and proven on HobbyOS x86_64 — **do not reb
 
 ## 3. Comprehensive Gap Analysis (HobbyOS Today vs. Full Google Chrome)
 
-### Gap 1 — Userspace Rootfs & `glibc 2.36+` Upgrade (Tier 1 Blocker)
+### Gap 1 — Userspace Rootfs & Debian 13 Trixie (`glibc 2.41`) Upgrade (Tier 1 Blocker — AD-2 LOCKED)
 - **Today:** Compat userspace is Ubuntu 20.04 / `glibc 2.31` (`tools/mesa/nvk/build.sh:99`), hand-staged DSOs.
-- **Gap:** Current `google-chrome-stable` requires **`glibc >= 2.34–2.36`** (Debian 12 Bookworm = 2.36; Debian 13 Trixie = 2.40+; **verify** exact `GLIBC_*` version ceiling via `objdump -T` at C0) and ~80–120 shared libraries (`libgtk-3`, `libgdk-3`, `libpango`, `libcairo`, `libglib-2.0`/`libgio-2.0`, `libatk`/`libatspi`, `libnss3`, `libnspr4`, `libdbus-1`, `libgbm1`, `libdrm2`, `libvulkan1`, `libcups2`, `libasound2`/`libpulse0`, `libxkbcommon`, `libX11`/`libXi`/`libXrandr`/`libXcomposite`/`libXdamage`/`libXfixes`/`libXcursor`/`libXtst`/`libXss`, `libfontconfig1`, `libfreetype6`, `libudev1`, `libexpat`, `ca-certificates`, `fonts-*`, `xdg-utils`).
-- **Fix:** Replace hand-staged Ubuntu 20.04 libraries for the Chrome root with a minimal **`debootstrap` Debian 12 (or 13) amd64 base** installed onto HobbyOS's `ext2` root `/` (or bind-mounted/chrooted FHS root `/usr`, `/lib64`, `/etc`, `/var/lib/dpkg`, `/var/cache/apt`, `/opt`). Re-link HobbyOS's custom Mesa NVK/Venus ICDs against the same glibc 2.36+ sysroot so Chrome's GPU process loads them cleanly.
+- **Measured at C0 (`docs/chrome-evidence-x64.md`):** Official `google-chrome-stable` (`158.0.8127.107-1`, both `amd64` and `arm64`) has a max `GLIBC_2.25` symbol floor and statically links `libc++` (`GLIBCXX_3.4` only in optional Qt shims), with **39 external `DT_NEEDED` DSOs** plus full GTK3/NSS/D-Bus/Fontconfig/CA-cert runtime dependencies. Debian 13.8 (Trixie, `glibc 2.41`) is current Stable through 2028+, installed the `.deb` cleanly (`dpkg --verify` = 0), and matches `c2` builder VM 220 (`hobbyos-chrome-x64`) 1:1 for differential testing.
+- **Fix (AD-2 LOCKED):** Build a reproducible minimal **`debootstrap` Debian 13 (Trixie, `glibc 2.41`)** `amd64` (and `arm64` for C-ARM) rootfs installed onto HobbyOS's `ext2` root `/` (`/usr`, `/lib64`, `/etc`, `/var/lib/dpkg`, `/var/cache/apt`, `/opt`). Re-link HobbyOS's custom Mesa NVK ICD against the Debian 13 `glibc 2.41` sysroot so Chrome's GPU process loads it cleanly.
 
 ### Gap 2 — Kernel Scale, `epoll`, `inotify`, IPC & glibc 2.36+ Syscalls (Tier 1 Blocker)
 Concrete defects verified directly in `src/kernel/`:
@@ -163,11 +163,9 @@ Chrome's Linux sandbox is non-negotiable for "full feature set" (and aligns with
 ### Gap 5 — Windowed GPU Acceleration (x86_64 Required; ARM64 Software Rendering OK)
 - **Today:** `XHOBBY.BIN` builds with `-Dglx=false -Ddri1=false -Ddri2=false -Ddri3=false -Ddrm=false -Dglamor=false` (`third_party/x11/build-server.sh:96-107`). HobbyOS's fast present for Cyberpunk (`DRM_IOCTL_HOBBYOS_PRESENT` in `src/kernel/nv/nv_drm.c:4`) is a **fullscreen-only** scanout grant, not windowed X11 compositing.
 - **Tier 1 (x86_64) & Daily-Driver ARM64 (Local macOS QEMU):** Chrome runs with software compositing / bundled **`libvk_swiftshader.so`** presenting to `XHOBBY.BIN` over **MIT-SHM** (`XShmPutImage`), which already works. WebGL 1/2 works on CPU via SwiftShader; video decodes in software via bundled FFmpeg/dav1d. **On ARM64, software rendering / SwiftShader is explicitly accepted as the final target** (no hardware GPU required on local macOS QEMU).
-- **Tier 2 (x86_64 Hardware GPU Acceleration on Proxmox `c2` — 60fps Compositing, WebGL 2, WebGPU):**
-  - Chrome's GPU process uses **ANGLE (OpenGL ES over Vulkan) + Skia Graphite/Ganesh + Dawn (WebGPU)** on `/dev/dri/renderD128` (Mesa **NVK** on RTX 4090 / Proxmox `c2` GPUs or Mesa **Venus** on virtio-gpu).
-  - **Windowed presentation choice (AD-3):**
-    - **Option 5A (Recommended for IceWM continuity):** Enable **X11 DRI3 + Present** in `XHOBBY.BIN` (`-Ddri3=true`), accepting PRIME/DMA-BUF fds over `AF_UNIX` `SCM_RIGHTS` from Mesa WSI (`VK_KHR_xcb_surface` / `EGL_KHR_platform_x11`) and blitting/compositing them in `hw/hobbyos` DDX (reusing `nv_drm.c`'s existing `NV_DRM_PRIME_MAX` GEM/DMA-BUF export + `memfd` backing!). Also ensure `XInput2` (XI2.2+ smooth scroll/touch), `XSync` (frame counters), `XShm`, `XFixes`, `XComposite`, `XDamage`, `XRandR`, `XTest`, `XScreenSaver` are verified cleanly.
-    - **Option 5B (Alternative):** Run a lightweight **Wayland compositor** (e.g., `wlroots`/`labwc` or `weston` over DRM/fbdev/X11) and launch Chrome with `--ozone-platform=wayland`, which uses `wl_shm` + `zwp_linux_dmabuf_v1` natively without touching `XHOBBY.BIN`.
+- **Tier 2 (x86_64 Hardware GPU Acceleration on Proxmox `c2` — AD-3 LOCKED — 60fps Compositing, WebGL 2, WebGPU):**
+  - **Target hardware (`c2`):** NVIDIA AD102GL **RTX 6000 Ada Generation** (`10de:26b1`, PCIe `0000:21:00`, isolated IOMMU group 44, free & healthy on `c2`) running **Mesa NVK (Vulkan) + ANGLE (GL over Vulkan) + Skia + Dawn (WebGPU)** on `/dev/dri/renderD128` (and `/sys/dev/char/226:0` → `drm/card0/device/{vendor,device,subsystem_*,uevent}` for Chrome GPU PCI ID discovery, measured 150× at C0).
+  - **Windowed presentation path (AD-3 LOCKED — X11 DRI3 + Present on `XHOBBY.BIN`):** Enable **X11 DRI3 + Present** in `XHOBBY.BIN` (`-Ddri3=true`), keeping IceWM + HBRDP intact, accepting PRIME/DMA-BUF fds over `AF_UNIX` `SCM_RIGHTS` from Mesa WSI (`VK_KHR_xcb_surface` / `EGL_KHR_platform_x11`) and blitting/compositing them in `hw/hobbyos` DDX (reusing `nv_drm.c`'s existing `NV_DRM_PRIME_MAX` GEM/DMA-BUF export + `memfd` backing). C0 socket-proxy audit confirmed `DRI3` + `Present` are the ONLY missing non-optional X11 extensions queried by Chrome!
 - **VA-API / Hardware Video Decode:** Explicitly **out of scope** (software video decode via FFmpeg/dav1d is sufficient).
 
 ### Gap 6 — Desktop Services & OS Integration (Tier 2 — Both Architectures)
@@ -192,7 +190,7 @@ All ARM64 Linux-ABI compatibility code MUST share the arch-neutral `src/kernel/l
 1. **AArch64 ELF Loader & Linux `svc #0` Dispatch:** Enable Linux `PT_INTERP` ELF loading (`EM_AARCH64`) in `src/kernel/linux_exec.c` / `src/kernel/elf_loader.c`, route Linux EL0 `svc #0` (`x8` = syscall nr, `x0..x5` = args, `x0` = ret) through `asm-generic/unistd.h` syscall table into the shared `linux_compat*` handlers, and maintain `TPIDR_EL0` per-thread TLS across context switches and `clone`/`clone3`.
 2. **AArch64 `rt_sigframe` & NEON/FP Context:** Implement Linux AArch64 `rt_sigframe` (`ucontext_t` + `siginfo_t` + `fpsimd_context`) and `rt_sigreturn` so V8 Wasm `SIGSEGV` bounds traps and Seccomp `SIGSYS` broker traps (`AUDIT_ARCH_AARCH64`) work identically to x86_64.
 3. **ARM64 Scale & Limits (`src/include/process.h:30,214`):** Implement ASID generation/rollover (or 16-bit ASID support) to lift ARM64 `MAX_PROCESSES` from `192` → `4096` and `MAX_OPEN_FDS` from `256` → `4096` using the same dynamic PCB/FD pools as x86_64, while keeping SMP ≥ 4 (`GEMINI.md` §9).
-4. **ARM64 Debian 12/13 Rootfs & Software Rendering:** Build a matching `debootstrap` Debian `arm64` ext2 rootfs validated on local macOS QEMU (`qemu-system-aarch64`, SMP ≥ 4, virtio-net + virtio-blk + `XHOBBY.BIN` + IceWM + SwiftShader/software rendering — no hardware GPU required).
+4. **ARM64 Debian 13 Rootfs & Software Rendering:** Build a matching `debootstrap` Debian 13 (Trixie, `glibc 2.41`) `arm64` ext2 rootfs validated on local macOS QEMU (`qemu-system-aarch64`, SMP ≥ 4, virtio-net + virtio-blk + `XHOBBY.BIN` + IceWM + SwiftShader/software rendering — no hardware GPU required).
 
 ### Explicitly Out of Scope (Excluded from v1 Plan)
 The following items are **explicitly excluded** and MUST NOT block or expand scope:
@@ -210,14 +208,14 @@ Every gate has a **single runnable acceptance script**, an **artifact log/screen
 
 ```mermaid
 flowchart LR
-    C0["C0: Evidence & Probe\n(x64 + ARM64 .deb / strace audit)"]
-    C1["C1: Debian 12/13 ext2 Root\n& glibc 2.36+ Hello (x64)"]
+    C0["C0: Evidence & Probe [DONE x64]\n(x64 + ARM64 .deb / strace audit)"]
+    C1["C1: Debian 13 Trixie ext2 Root\n& glibc 2.41 Hello (x64)"]
     C2["C2: Kernel Scale, EPOLLET,\ninotify & IPC Hardening"]
     C3["C3: Official .deb Install\n(dpkg/apt/gpgv/postinst)"]
     C4["C4: Tier-1 Chrome Boot\n(--no-sandbox, Web + Sync + Widevine)"]
     C5["C5: Auto-Update E2E\n(apt/cron + Omaha Component Updater)"]
     C6["C6: Real Multi-Layer Sandbox\n(Creds + User/PID/Net NS + Seccomp-BPF)"]
-    C7["C7: Windowed GPU Accel (x64)\n(DRI3+Present or Wayland -> NVK/Venus on c2)"]
+    C7["C7: Windowed GPU Accel (x64)\n(XHOBBY.BIN DRI3+Present -> NVK 10de:26b1)"]
     CARM["C-ARM: ARM64 Linux-ABI Parity\n(AArch64 ELF/svc/sigframe/sandbox + macOS QEMU)"]
     C8["C8: Desktop Services & 10-Site\nDual-Arch Final Validation (x64 + ARM64)"]
 
@@ -236,23 +234,22 @@ flowchart LR
 ```
 
 *Critical path to Tier 1:* `C0 → C1 → C2 → C3 → C4 → C5`.
-*Parallelism for Tier 2:* Once `C2` lands, **C6 (Sandbox)**, **C7 (x86_64 GPU on `c2`)**, **C-ARM (ARM64 Linux-ABI & SW Chrome on local macOS QEMU)**, and **C8 (Desktop Services)** touch mostly disjoint subsystems and execute in parallel lanes!
+*Parallelism for Tier 2:* Once `C2` lands, **C6 (Sandbox)**, **C7 (x86_64 DRI3+Present GPU on `c2`)**, **C-ARM (ARM64 Linux-ABI & SW Chrome on local macOS QEMU)**, and **C8 (Desktop Services)** touch mostly disjoint subsystems and execute in parallel lanes!
 
-### Gate C0 — Measured Evidence Pack (Go/No-Go & Pinning)
-- **Goal:** Replace every **verify** in this plan with hard measurements from real Linux x86_64 (`c2`) and ARM64 environments.
-- **Tasks:**
-  1. Download official `google-chrome-stable_current_amd64.deb` and verify official ARM64 `.deb` availability/URL (`google-chrome-stable_current_arm64.deb`); record exact URLs, Chrome versions, and SHA-256s.
-  2. Dump `dpkg-deb -I` (`Depends`, `Pre-Depends`), `dpkg-deb -e` (`postinst`, `prerm`, `postrm`), and `/opt/google/chrome/cron/google-chrome`.
-  3. Extract max `GLIBC_*` / `GLIBCXX_*` symbol versions across `chrome`, `chrome-sandbox`, `chrome_crashpad_handler`, and all bundled `.so`s (`objdump -T`).
-  4. Run `strace -f -c` on a real Debian 12/13 host for: (a) `apt install ./google-chrome-stable_current_amd64.deb`, (b) `google-chrome --no-sandbox` loading a live page, (c) full sandboxed `google-chrome` loading WebGL + YouTube + Widevine + `chrome://components`, (d) `apt update && apt --only-upgrade install google-chrome-stable`. Diff the observed syscall sets against `src/include/linux_syscall.h` and `src/kernel/linux_compat*.c` to produce an exact, finite gap list.
-  5. Record exact X11 extensions queried by Chrome (`xtrace` / `XQueryExtension` audit).
-- **Artifact:** `docs/chrome-evidence.md` + `tools/chrome/c0_audit.sh`.
-- **Gate / Falsifier:** Every syscall, DSO, `prctl`, `ioctl`, and `postinst` command needed by C1–C8 (and C-ARM) is measured in `docs/chrome-evidence.md` (zero guessed tables).
+### Gate C0 — Measured Evidence Pack (x86_64 COMPLETE)
+- **Status:** **COMPLETE for x86_64** (`docs/chrome-evidence-x64.md`, measured 2026-12-02 on Proxmox `c2` VM 220 `hobbyos-chrome-x64`, Debian 13.8 Trixie / `glibc 2.41`).
+- **Key Locked Measurements:**
+  1. Official `.deb`s exist natively for **BOTH `amd64` and `arm64`** (`google-chrome-stable` v`158.0.8127.107-1`; `amd64` SHA-256 `fad82464...`, `arm64` SHA-256 `5219b93a...`).
+  2. Max ELF symbol floor = **`GLIBC_2.25`**, 39 external `DT_NEEDED` DSOs; `postinst` writes DEB822 `/etc/apt/sources.list.d/google-chrome.sources` + `/usr/share/keyrings/google-chrome.gpg` + `/etc/cron.daily/google-chrome`.
+  3. 154 unique syscalls observed across `apt install`, `--no-sandbox`, full sandboxed Chrome (`chrome://sandbox` ALL GREEN), and `apt update` → 111 wired & real, 18 partial/stub, **25 unwired** (exact diff in `docs/chrome-evidence-x64.md`).
+  4. Critical sandbox findings: Chrome calls `chroot("/proc/self/fdinfo/")`, requires `-EFAULT` on NULL seccomp filter pointers, and requires `SECCOMP_FILTER_FLAG_SPEC_ALLOW` (`0x8`).
+  5. X11 socket-proxy audit: only `DRI3` + `Present` are missing in `XHOBBY.BIN`; GPU PCI ID discovery reads `/sys/dev/char/226:0` → `drm/card0/device/*`.
+- **Artifact:** `docs/chrome-evidence-x64.md` (with ARM64 ABI design in `docs/chrome-arm64-abi.md`).
 
-### Gate C1 — Debian 12/13 (`glibc 2.36+`) Rootfs on ext2 & Dynamic Loader Parity
-- **Goal:** Boot HobbyOS x86_64 with a reproducible `debootstrap` Debian 12 (or 13) amd64 rootfs on ext2 and run glibc 2.36+ dynamic binaries (`bash`, `dash`, `coreutils`, `curl`, `gpgv`, `python3`, `gtk3-demo`).
-- **Kernel work:** Wire glibc 2.36+ startup syscalls identified by C0 in `src/kernel/linux_compat*.c` (`clone3`, `faccessat2`, `openat2`, `renameat2`, `pidfd_*`, `statx` fields, `rseq` verification); populate `/etc/resolv.conf` from DHCP DNS; mount `/dev/shm` tmpfs; expand `/proc/meminfo`, `/proc/stat`, `/proc/self/{status,stat,statm,cmdline,limits}`. Expand automated kernel/host tests for every new syscall.
-- **Gate / Falsifier:** Unmodified Debian `curl https://example.com` + `gpgv` + multi-threaded glibc 2.36+ `pthread` stress test pass in-guest with zero `[LCOMPAT] ENOSYS` crashes; `make host_tests`, `make hobbyos.elf ARCH=intel`, `make hobbyos.elf ARCH=arm`, and existing Cyberpunk/JDK smoke gates stay GREEN.
+### Gate C1 — Debian 13 Trixie (`glibc 2.41`) Rootfs on ext2 & Dynamic Loader Parity (AD-2 LOCKED)
+- **Goal:** Boot HobbyOS x86_64 with a reproducible `debootstrap` **Debian 13 (Trixie, `glibc 2.41`)** `amd64` rootfs on ext2 and run glibc 2.41 dynamic binaries (`bash`, `dash`, `coreutils`, `curl`, `gpgv`, `python3`, `gtk3-demo`).
+- **Kernel work:** Wire glibc 2.41 startup syscalls identified by C0 in `src/kernel/linux_compat*.c` (`clone3`, `faccessat2`, `recvmmsg`, `sync_file_range`, `copy_file_range`, `sendfile`, `getpgrp`, `waitid`, `pidfd_open`, `fstatfs` fallback); populate `/etc/resolv.conf` from DHCP DNS; mount `/dev/shm` tmpfs + `/dev/fd` → `/proc/self/fd`; expand `/proc/{stat,meminfo,filesystems,<pid>/stat,<pid>/statm,<pid>/task,self/cmdline}`. Expand automated kernel/host tests for every new syscall.
+- **Gate / Falsifier:** Unmodified Debian 13 `curl https://example.com` + `gpgv` + multi-threaded glibc 2.41 `pthread` stress test pass in-guest with zero `[LCOMPAT] ENOSYS` crashes; `make host_tests`, `make hobbyos.elf ARCH=intel`, `make hobbyos.elf ARCH=arm`, and existing Cyberpunk/JDK smoke gates stay GREEN.
 
 ### Gate C2 — Kernel Scale, True `EPOLLET`, `inotify` & IPC Hardening
 - **Goal:** Eliminate the known kernel ceilings and correctness gaps before touching Chrome.
@@ -271,7 +268,7 @@ flowchart LR
 - **Tasks:**
   1. Inside HobbyOS, download `https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb` (via `curl`/`wget` or HobbyOS WebKit browser).
   2. Run `apt-get install -y ./google-chrome-stable_current_amd64.deb` (resolving Debian deps from mirror or local APT cache + unpacking via `dpkg` + executing Google's `postinst` unmodified).
-  3. Verify `postinst` side effects: `/opt/google/chrome/chrome`, `/opt/google/chrome/chrome-sandbox` (`04755`), `/usr/bin/google-chrome-stable`, `/etc/apt/sources.list.d/google-chrome.list`, Google GPG signing key, `/etc/cron.daily/google-chrome`, `/usr/share/applications/google-chrome.desktop`.
+  3. Verify `postinst` side effects: `/opt/google/chrome/chrome`, `/opt/google/chrome/chrome-sandbox` (`04755`), `/usr/bin/google-chrome-stable`, `/etc/apt/sources.list.d/google-chrome.sources`, `/usr/share/keyrings/google-chrome.gpg`, `/etc/cron.daily/google-chrome`, `/usr/share/applications/google-chrome.desktop`.
 - **Gate / Falsifier:** `dpkg --verify google-chrome-stable` exits 0; `apt-cache policy google-chrome-stable` shows Google's official HTTPS repository signed and valid via `gpgv`; rebooting preserves the ext2 filesystem `e2fsck -fn` clean.
 
 ### Gate C4 — Tier-1 Milestone: Official Google Chrome Runs & Browses Live Web (`--no-sandbox`)
@@ -299,19 +296,18 @@ flowchart LR
   1. Chrome runs **with zero `--no-sandbox` flags** as `uid=1000`; `chrome://sandbox` reports **Adequately Sandboxed = Yes** (every layer green).
   2. Negative security test: a hostile probe inside a renderer's sandbox attempting `open("/etc/shadow")` or `socket(AF_INET, ...)` or a disallowed syscall is **actually blocked/killed by the kernel** (never a fake "stub returning success"!).
 
-### Gate C7 — Tier-2 GPU (x86_64 on Proxmox `c2`): Windowed Hardware Acceleration (ANGLE + Skia + WebGL 2 + WebGPU)
-- **Goal:** Move x86_64 Chrome from software/SwiftShader to real hardware GPU acceleration on Proxmox `c2`'s physical GPU(s) (Mesa **NVK** / **Venus**). *(ARM64 is exempt from hardware GPU acceleration and validates with software/SwiftShader rendering under C-ARM and C8.)*
-- **Work (per AD-3):**
-  - **Option 5A (X11 DRI3 + Present):** Enable `-Ddri3=true` + Present extension in `XHOBBY.BIN`, wire PRIME/DMA-BUF fd import over `SCM_RIGHTS` into `hw/hobbyos` DDX, expose `/sys/bus/pci/devices/*` for GPU identification, rebuild Mesa 26.2.6 NVK/Venus against Debian 12/13 glibc 2.36+ with X11 DRI3 WSI enabled.
-  - **Option 5B (Ozone/Wayland):** Bring up lightweight Wayland compositor (`wlroots`/XWayland) and run Chrome with `--ozone-platform=wayland` over `zwp_linux_dmabuf_v1`.
-- **Gate / Falsifier:** On x86_64 (`c2` GPU VM), `chrome://gpu` reports **Hardware accelerated** for Canvas, Compositing, Rasterization, WebGL, WebGL2, and **WebGPU**; WebGL Aquarium (1,000+ fish) and a WebGPU compute/render sample sustain smooth interactive FPS (measured, not guessed) inside a normal managed window (not fullscreen-only), with zero GPU process crashes over 10 min.
+### Gate C7 — Tier-2 GPU (x86_64 on Proxmox `c2`, AD-3 LOCKED): Windowed Hardware Acceleration (ANGLE + Skia + WebGL 2 + WebGPU)
+- **Goal:** Move x86_64 Chrome from software/SwiftShader to real hardware GPU acceleration on Proxmox `c2`'s physical **NVIDIA RTX 6000 Ada (`10de:26b1`, `0000:21:00`)** via **Mesa NVK**. *(ARM64 is exempt from hardware GPU acceleration and validates with software/SwiftShader rendering under C-ARM and C8.)*
+- **Work (AD-3 LOCKED — X11 DRI3 + Present on `XHOBBY.BIN` + Mesa NVK):**
+  - Enable `-Ddri3=true` + Present extension in `XHOBBY.BIN` (preserving IceWM + HBRDP), wire PRIME/DMA-BUF fd import over `SCM_RIGHTS` into `hw/hobbyos` DDX, expose `/sys/dev/char/226:0` → `drm/card0/device/{vendor,device,subsystem_*,uevent}` for Chrome GPU PCI ID discovery, verify `10de:26b1` recognition in `src/kernel/nv/nv_pci.c`, and rebuild Mesa NVK against Debian 13 (`glibc 2.41`) with X11 DRI3 WSI enabled.
+- **Gate / Falsifier:** On x86_64 (`c2` GPU VM with RTX 6000 Ada `10de:26b1`), `chrome://gpu` reports **Hardware accelerated** for Canvas, Compositing, Rasterization, WebGL, WebGL2, and **WebGPU**; WebGL Aquarium (1,000+ fish) and a WebGPU compute/render sample sustain smooth interactive FPS (measured, not guessed) inside a normal managed window (not fullscreen-only), with zero GPU process crashes over 10 min.
 
 ### Gate C-ARM — ARM64 Linux-ABI Parity & Local macOS QEMU Bring-Up (Software Rendering OK)
-- **Goal:** Bring HobbyOS AArch64 (`make hobbyos.elf ARCH=arm`, SMP ≥ 4) to full Linux-ABI + real-sandbox + Debian `arm64` rootfs parity on local macOS QEMU, running official Linux ARM64 Chrome with software/SwiftShader rendering.
+- **Goal:** Bring HobbyOS AArch64 (`make hobbyos.elf ARCH=arm`, SMP ≥ 4) to full Linux-ABI + real-sandbox + Debian 13 `arm64` rootfs parity on local macOS QEMU, running official Linux ARM64 Chrome (`google-chrome-stable_current_arm64.deb`) with software/SwiftShader rendering.
 - **Work (sharing `src/kernel/linux_compat*.c`, adding minimal AArch64 arch glue + expanded unit/host tests):**
   1. **C-ARM1 (ELF + Syscall + TLS + Signals):** Enable `EM_AARCH64` `PT_INTERP` dynamic ELF loading, Linux `svc #0` (`x8`) `asm-generic/unistd.h` dispatch into shared `linux_compat*` handlers, `TPIDR_EL0` TLS, and AArch64 `rt_sigframe` + `rt_sigreturn` (including `fpsimd_context` and `SIGSEGV`/`SIGSYS`).
   2. **C-ARM2 (Scale + IPC + Sandbox):** Lift ARM64 `MAX_PROCESSES` (`192` → `4096` with ASID generation/reuse) and `MAX_OPEN_FDS` (`256` → `4096`), verify `EPOLLET`, `inotify`, `SO_PEERCRED`/`SCM_CREDENTIALS`, namespaces, and Seccomp-BPF (`AUDIT_ARCH_AARCH64`).
-  3. **C-ARM3 (Debian `arm64` Rootfs + `.deb` Install + Auto-Update + Sandboxed Launch):** Boot Debian 12/13 `arm64` ext2 rootfs on local macOS QEMU (`qemu-system-aarch64`, SMP ≥ 4), install official `.deb` via `dpkg`/`apt`, verify auto-update + Omaha Component Updater, and launch sandboxed Chrome with software/SwiftShader rendering in IceWM (`XHOBBY.BIN`).
+  3. **C-ARM3 (Debian 13 `arm64` Rootfs + `.deb` Install + Auto-Update + Sandboxed Launch):** Boot Debian 13 (Trixie, `glibc 2.41`) `arm64` ext2 rootfs on local macOS QEMU (`qemu-system-aarch64`, SMP ≥ 4), install official `google-chrome-stable_current_arm64.deb` via `dpkg`/`apt`, verify auto-update + Omaha Component Updater, and launch sandboxed Chrome with software/SwiftShader rendering in IceWM (`XHOBBY.BIN`).
 - **Gate / Falsifier:** On local macOS QEMU (ARM64, SMP ≥ 4): `dpkg --verify` exits 0, auto-update succeeds, `chrome://sandbox` reports **Adequately Sandboxed = Yes** as `uid=1000` (zero `--no-sandbox`), hostile sandbox probe is blocked by kernel, and software/SwiftShader rendering displays cleanly with 0 kernel panics.
 
 ### Gate C8 — Tier-2 Desktop Services & Dual-Arch 10-Website Final Acceptance Gate
@@ -344,11 +340,11 @@ Modeled directly on `docs/cyberpunk.md` §7 so multiple engineers or agent lanes
 
 | Lane | Owns | Depends On | Key Gate |
 |---|---|---|---|
-| **L0 — Audit & Harness** | `tools/chrome/`, `docs/chrome-evidence.md`, Proxmox `c2` VM provisioning | — | C0, C4, C5, C8 |
-| **L1 — Rootfs & Packaging** | `tools/chrome/rootfs/` (`debootstrap` amd64 & arm64, Debian mirror/cache, `apt`, `unattended-upgrades`, Mesa NVK/Venus glibc-2.36+ rebuild) | C0 | C1, C3, C5 |
+| **L0 — Audit & Harness** | `tools/chrome/`, `docs/chrome-evidence-x64.md`, Proxmox `c2` VM provisioning (`220` builder + `221` GPU test VM) | — | C0 [DONE], C4, C5, C8 |
+| **L1 — Rootfs & Packaging** | `tools/chrome/rootfs/` (`debootstrap` Debian 13 Trixie amd64 & arm64, Debian mirror/cache, `apt`, `unattended-upgrades`, Mesa NVK glibc-2.41 rebuild) | C0 | C1, C3, C5 |
 | **L2 — Kernel Core & IPC** | Core scaling hooks (`src/kernel/process.c` dynamic PCBs, `src/kernel/net.c` `MAX_SOCKETS`/QUIC, `src/kernel/unix.c` `SO_PEERCRED`/`SCM_CREDENTIALS`/`MSG_PEEK`) + Linux compat in `src/kernel/linux_compat_timers.c` (`EPOLLET`), `src/kernel/linux_compat_fd.c` (`inotify`, syscalls), `src/kernel/linux_compat_mem.c` (`MADV_WIPEONFORK`), `src/kernel/linux_compat_proc.c` (`/proc`, `/sys`) | C0 | C1, C2 |
 | **L3 — Kernel Sandbox** | New `src/kernel/linux_compat_cred.c`, `src/kernel/linux_compat_ns.c` (`user`/`pid`/`net` ns, `chroot`), `src/kernel/linux_compat_seccomp.c` (cBPF verifier + interpreter + `SIGSYS`), minimal OS-neutral hooks in `process.c`/`vfs.c`/`net.c` + dispatch in `linux_compat*.c` / `linux_exec.c` | C2 | C6 |
-| **L4 — Windowed GPU (x86_64)** | `third_party/x11/` (`XHOBBY.BIN` DRI3 + Present) + `src/kernel/nv/nv_drm.c` / `gpu_abi.c` PRIME export (OR Wayland compositor packaging) on Proxmox `c2` | C1, C2 | C7 |
+| **L4 — Windowed GPU (x86_64)** | `third_party/x11/` (`XHOBBY.BIN` DRI3 + Present) + `src/kernel/nv/nv_drm.c` / `nv_pci.c` (`10de:26b1` RTX 6000 Ada on `c2`) PRIME export + `/sys/dev/char/226:0` + Mesa NVK glibc-2.41 WSI | C1, C2 | C7 |
 | **L5 — Desktop Services** | `src/user/x11sess/` (`XSESSION.BIN` launching `dbus-daemon`, `gnome-keyring-daemon`, `pulseaudio`/`pipewire`, `dunst`, `cupsd`, non-root user session) | C2, C6a | C8 |
 | **L6 — ARM64 Linux-ABI Parity** | `src/kernel/linux_compat_arm64.c` + `src/kernel/arch/arm/` (`svc #0` Linux dispatch, `TPIDR_EL0`, AArch64 `rt_sigframe`, ASID rollover) + `linux_exec.c`/`elf_loader.c` AArch64 support + local macOS QEMU validation | C0, C2 | C-ARM, C8 |
 
@@ -362,28 +358,28 @@ Modeled directly on `docs/cyberpunk.md` §7 so multiple engineers or agent lanes
 
 ## 6. Architectural Decisions (AD-1 .. AD-7)
 
-| ID | Decision | Options | v1 Status & Resolution |
+| ID | Decision | Options | v1.1 Status & Resolution |
 |---|---|---|---|
-| **AD-1** | **Architecture scope** | (a) x86_64-first only vs. (b) Dual-arch x86_64 (with GPU) + ARM64 (SW rendering) | **CONFIRMED — (b) Dual-Arch:** x86_64 WITH hardware GPU acceleration (validated on Proxmox `c2`) **AND** ARM64 WITHOUT GPU (software/SwiftShader rendering OK, validated on local macOS QEMU). |
-| **AD-2** | **Base Debian release for ext2 rootfs** | (a) Debian 12 Bookworm (`glibc 2.36`) vs. (b) Debian 13 Trixie (`glibc 2.40+`) | **Measure at C0**, prefer **Debian 13 Trixie** if glibc 2.40+ adds ≤5 extra syscalls over 2.36 — buys 2+ extra years of `google-chrome-stable` auto-update runway before Google bumps its glibc floor again. |
-| **AD-3** | **Windowed GPU presentation path (x86_64)** | (a) Add DRI3 + Present to `XHOBBY.BIN` (keeps IceWM + HBRDP intact) vs. (b) Wayland compositor + Chrome `--ozone-platform=wayland` | **(a) DRI3 + Present in `XHOBBY.BIN`** preferred to keep IceWM + HBRDP intact; **(b) Wayland** if DRI3 DDX spike reveals prohibitive X.Org surgery. Decide after C0 + DRI3 spike. |
-| **AD-4** | **Layer-1 Sandbox strategy** | (a) Full unprivileged User + PID + Net namespaces + `chroot` vs. (b) Setuid `chrome-sandbox` only | **CONFIRMED — (a) User + PID + Net NS + `chroot` (plus setuid `execve` for `sudo`/fallback).** Both require PID/Net NS + `chroot` + creds anyway; UserNS is Chrome's modern default and avoids fragile setuid quirks. |
+| **AD-1** | **Architecture scope** | (a) x86_64-first only vs. (b) Dual-arch x86_64 (with GPU) + ARM64 (SW rendering) | **LOCKED — (b) Dual-Arch:** x86_64 WITH hardware GPU acceleration (validated on Proxmox `c2` RTX 6000 Ada `10de:26b1`) **AND** ARM64 WITHOUT GPU (software/SwiftShader rendering OK, validated on local macOS QEMU). |
+| **AD-2** | **Base Debian release for ext2 rootfs** | (a) Debian 12 Bookworm (`glibc 2.36`) vs. (b) Debian 13 Trixie (`glibc 2.41`) | **LOCKED (Gate C0) — (b) Debian 13 (Trixie, `glibc 2.41`).** Supported through 2028+, exceeds Chrome's measured `GLIBC_2.25` floor cleanly, installs official `.deb` (`dpkg --verify` = 0), matches `c2` VM 220 1:1, and adds zero unexpected 6.x syscall blockers. |
+| **AD-3** | **Windowed GPU presentation path (x86_64)** | (a) Add DRI3 + Present to `XHOBBY.BIN` (keeps IceWM + HBRDP intact) vs. (b) Wayland compositor + Chrome `--ozone-platform=wayland` | **LOCKED (Gate C0) — (a) X11 DRI3 + Present on `XHOBBY.BIN` + Mesa NVK (`10de:26b1` RTX 6000 Ada on `c2`).** C0 socket-proxy audit proved only `DRI3` + `Present` are missing in `XHOBBY.BIN`; keeps IceWM + HBRDP fully intact. |
+| **AD-4** | **Layer-1 Sandbox strategy** | (a) Full unprivileged User + PID + Net namespaces + `chroot` vs. (b) Setuid `chrome-sandbox` only | **LOCKED — (a) User + PID + Net NS + `chroot("/proc/self/fdinfo/")` (plus setuid `execve` for `sudo`/fallback).** Confirmed live in C0 trace (`CLONE_NEWUSER|NEWPID|NEWNET` + `chroot("/proc/self/fdinfo/")`). |
 | **AD-5** | **Audio server** | (a) PulseAudio over HobbyOS ALSA vs. (b) PipeWire + `pipewire-pulse` | **(a) PulseAudio** for Tier 2 (simpler daemon, zero portal/SPA complexity, proven on X11; null sink fallback on headless ARM64 QEMU). |
-| **AD-6** | **Installer & Auto-update track** | (a) Official Linux `.deb` + `apt`/`cron` + built-in Omaha Component Updater vs. (b) Windows `ChromeSetup.exe`/Wine | **CONFIRMED — (a) Official Linux `.deb` track ONLY.** Authentic `dpkg`/`apt` + `unattended-upgrades`/`cron` + Chrome's built-in Omaha Component Updater. Windows binaries explicitly excluded. |
-| **AD-7** | **Tier-3 Hardware Peripherals** | Include vs. Exclude (webcam/V4L2, USB/FIDO2, BT, VA-API) | **CONFIRMED — EXCLUDED (Out of Scope).** Keeps scope focused on daily-driver browsing, real sandbox, GPU on x64, and dual-arch parity. |
+| **AD-6** | **Installer & Auto-update track** | (a) Official Linux `.deb` + `apt`/`cron` + built-in Omaha Component Updater vs. (b) Windows `ChromeSetup.exe`/Wine | **LOCKED — (a) Official Linux `.deb` track ONLY.** Authentic `dpkg`/`apt` + `unattended-upgrades`/`cron` + Chrome's built-in Omaha Component Updater. Windows binaries explicitly excluded. |
+| **AD-7** | **Tier-3 Hardware Peripherals** | Include vs. Exclude (webcam/V4L2, USB/FIDO2, BT, VA-API) | **LOCKED — EXCLUDED (Out of Scope).** Keeps scope focused on daily-driver browsing, real sandbox, GPU on x64, and dual-arch parity. |
 
 ---
 
 ## 7. Top Risks & Mitigations
 
-1. **Seccomp-BPF `SIGSYS` + `TSYNC` subtlety (High):** Chrome's renderer sandbox installs cBPF filters that trap `openat`/`stat` via `SECCOMP_RET_TRAP` and expect `ucontext_t` + `siginfo_t.si_syscall` to rewrite the return register in userland (both `AUDIT_ARCH_X86_64` and `AUDIT_ARCH_AARCH64`). A single wrong field offset or missed `TSYNC` race across threads silently crashes every tab.
-   - *Mitigation:* Build a standalone host-vs-guest differential Seccomp test (`tools/chrome/seccomp_diff.c`) testing every cBPF opcode, `TSYNC`, and `SIGSYS` register rewrite on both architectures before enabling Chrome's sandbox.
-2. **glibc floor creep under auto-update (Medium):** Because Chrome auto-updates continuously, a future Chrome release will eventually bump its minimum `glibc` or `libstdc++` version.
-   - *Mitigation:* Base on Debian 13 (Trixie, `glibc 2.40+`) if C0 confirms minimal syscall delta per AD-2, and keep `apt` pointing at Debian's own security/stable repos alongside Google's Chrome repo.
+1. **Seccomp-BPF `SIGSYS` + `TSYNC` subtlety (High):** Chrome's renderer sandbox installs cBPF filters (measured len 657..661 with `SECCOMP_FILTER_FLAG_SPEC_ALLOW`) that trap `openat`/`stat` via `SECCOMP_RET_TRAP` and expect `ucontext_t` + `siginfo_t.si_syscall` to rewrite the return register in userland (both `AUDIT_ARCH_X86_64` and `AUDIT_ARCH_AARCH64`). A single wrong field offset or missed `TSYNC` race across threads silently crashes every tab.
+   - *Mitigation:* Build a standalone host-vs-guest differential Seccomp test (`tools/chrome/seccomp_diff.c`) testing every cBPF opcode, `SPEC_ALLOW`, `NULL` → `-EFAULT` probe sequence, `TSYNC`, and `SIGSYS` register rewrite on both architectures before enabling Chrome's sandbox.
+2. **glibc floor creep under auto-update (Medium):** Because Chrome auto-updates continuously, a future Chrome release will eventually bump its minimum `glibc` or `libstdc++` version (currently measured `GLIBC_2.25` at v158).
+   - *Mitigation:* Locked to Debian 13 (Trixie, `glibc 2.41`) per AD-2 and keep `apt` pointing at Debian's own security/stable repos alongside Google's Chrome repo.
 3. **DMA-BUF / PRIME coherence in windowed DRI3 (High, x86_64):** Fullscreen Cyberpunk scanout bypasses X11 compositing (`DRM_IOCTL_HOBBYOS_PRESENT`), whereas windowed Chrome requires synchronized cross-process GPU/X11 buffer sharing (`explicit sync` or implicit GEM fences) with damage rects.
    - *Mitigation:* Start C7 with explicit-fence sync + CPU-mappable linear staging fallback in DRI3 before optimizing zero-copy tiled VRAM blits; measure FPS at every step like `docs/l88-fps-report.md`.
 4. **Memory pressure & OOM under multi-process Chrome (Medium):** Chrome + 10+ tabs + GPU process + Debian services easily consumes 3–6 GiB RSS. HobbyOS's `MADV_DONTNEED` (`src/kernel/linux_compat_mem.c:687`) already zaps pages, but verify physical frame reclamation, ext2 page-cache eviction under pressure, and graceful `ENOMEM` / OOM behavior instead of kernel panics.
 5. **User-space lock/scheduling contention under 500+ Chrome threads (Medium):** Chrome spawns dozens of short-lived threads and heavy futex/epoll wakeups across 4–8+ cores.
    - *Mitigation:* Run C2's 800-thread + 500-socket stress gate under SMP=8 (x64) and SMP≥4 (ARM64) — 30-second deadlock law applies strictly — before running Chrome.
-6. **ARM64 Linux-ABI bring-up, local macOS QEMU performance & ARM64 `.deb` packaging (Medium–High):** Porting the full Linux-ABI compat layer to AArch64 (`svc #0`, `TPIDR_EL0`, AArch64 `rt_sigframe`, ASID rollover) is a significant arch effort, and running Chrome software-rendered under QEMU needs HVF (`-accel hvf` on Apple Silicon macOS) or generous timeouts to avoid false-positive hangs. Additionally, Google's exact official `arm64.deb` URL/channel must be verified empirically.
-   - *Mitigation:* Verify ARM64 `.deb` URL/availability upfront at Gate C0; share ≥90% of syscall/sandbox logic across architectures in `src/kernel/linux_compat*.c`; validate local macOS QEMU with `-accel hvf` (where supported on Apple Silicon) and progressive milestones (`C-ARM1` → `C-ARM2` → `C-ARM3`).
+6. **ARM64 Linux-ABI bring-up & local macOS QEMU performance (Medium–High):** Porting the full Linux-ABI compat layer to AArch64 (`svc #0`, `TPIDR_EL0`, AArch64 `rt_sigframe`, ASID rollover) is a significant arch effort, and running Chrome software-rendered under QEMU needs HVF (`-accel hvf` on Apple Silicon macOS) or generous timeouts to avoid false-positive hangs. *(Native official `google-chrome-stable_current_arm64.deb` availability has been confirmed at Gate C0.)*
+   - *Mitigation:* Share ≥90% of syscall/sandbox logic across architectures in `src/kernel/linux_compat*.c`; validate local macOS QEMU with `-accel hvf` (where supported on Apple Silicon) and progressive milestones (`C-ARM1` → `C-ARM2` → `C-ARM3`).
