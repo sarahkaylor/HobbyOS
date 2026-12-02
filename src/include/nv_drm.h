@@ -439,6 +439,33 @@ static constexpr uint32_t NV_NOUVEAU_GEM_DOMAIN_NO_SHARE = (1u << 5);
 
 static constexpr uint32_t NV_NOUVEAU_GEM_TILE_NONCONTIG  = 0x00000008u;
 
+/*
+ * Maximum size for steering shareable linear VRAM BOs (e.g. X11 DRI3 / Vulkan
+ * WSI swapchain images, which omit NO_SHARE so PRIME_HANDLE_TO_FD can export
+ * them) into coherent WB GART sysmem. Without this, XHOBBY.BIN's CPU mmap()
+ * reads PCIe BAR1 WC VRAM at ~5 MiB/s (~1.3 s per 1080p frame).
+ */
+static constexpr uint64_t NV_DRM_SHARE_GART_MAX_SIZE     = 64ULL << 20;
+
+static inline int nv_drm_should_steer_share_to_gart(uint32_t domain,
+                                                    uint32_t tile_mode,
+                                                    uint32_t tile_flags,
+                                                    uint64_t size,
+                                                    uint64_t align) {
+  if (size == 0ULL || size > NV_DRM_SHARE_GART_MAX_SIZE ||
+      align > NV_DRM_SHARE_GART_MAX_SIZE)
+    return 0;
+  if ((domain & NV_NOUVEAU_GEM_DOMAIN_VRAM) == 0u)
+    return 0;
+  if ((domain & NV_NOUVEAU_GEM_DOMAIN_NO_SHARE) != 0u)
+    return 0;
+  if (tile_mode != 0u)
+    return 0;
+  if ((tile_flags & ~NV_NOUVEAU_GEM_TILE_NONCONTIG) != 0u)
+    return 0;
+  return 1;
+}
+
 struct nv_drm_nouveau_gem_info {
   uint32_t handle;
   uint32_t domain;

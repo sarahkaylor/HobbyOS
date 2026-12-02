@@ -289,6 +289,7 @@ struct nv_gem_bo {
   uint8_t  bar1_mapped;
   uint8_t  bar1_mapping;
   uint8_t  l2_cached;
+  uint8_t  no_l2_gart;     /* Keep SYS_COH|VOL=1 for CPU-read shareable GART BOs */
   struct nv_gart_bo gart;  /* domain GART */
   uint32_t flink_name;
 };
@@ -344,6 +345,7 @@ static volatile uint64_t g_stat_vmb_4k = 0;
 static volatile uint64_t g_stat_exec_bigp = 0;
 static volatile uint32_t g_stat_exec_maxp = 0;
 static volatile uint64_t g_stat_l2g_bytes = 0;
+static volatile uint64_t g_stat_share_gart = 0;
 static volatile uint64_t g_stat_prime_vram_mmap = 0;
 static volatile uint64_t g_stat_prime_gart_mmap = 0;
 static volatile uint32_t g_gart_contig_skip = 0;
@@ -834,8 +836,11 @@ static int handle_gem_new(struct process *p, struct nv_drm_client *c, uint64_t a
 
   if (req.align && (req.align & (req.align - 1u)) != 0)
     return -EINVAL;
-  uint64_t align = req.align ? req.align : NV_PAGE_4K;
-  if (align < NV_PAGE_4K) align = NV_PAGE_4K;
+  uint64_t base_align = req.align ? req.align : NV_PAGE_4K;
+  if (base_align < NV_PAGE_4K) base_align = NV_PAGE_4K;
+  int steer_share_gart = nv_drm_should_steer_share_to_gart(
+      domain, req.info.tile_mode, req.info.tile_flags, req.info.size, base_align);
+  uint64_t align = base_align;
   uint64_t vram_fb_align = 0;
   uint64_t vram_fb_size = 0;
   if (domain & NV_NOUVEAU_GEM_DOMAIN_VRAM) {
@@ -850,6 +855,7 @@ static int handle_gem_new(struct process *p, struct nv_drm_client *c, uint64_t a
     }
   }
   uint64_t size = (req.info.size + align - 1ULL) & ~(align - 1ULL);
+  uint64_t gart_size = (req.info.size + base_align - 1ULL) & ~(base_align - 1ULL);
 
   uint32_t bo_idx = 0;
   uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
@@ -888,7 +894,24 @@ static int handle_gem_new(struct process *p, struct nv_drm_client *c, uint64_t a
   bo->map_handle = ((uint64_t)bo_idx) << NV_DRM_MAP_HANDLE_BO_SHIFT;
 
   int rc = 0;
-  if (domain & NV_NOUVEAU_GEM_DOMAIN_VRAM) {
+  if (steer_share_gart) {
+    /*
+     * Exportable linear BO (e.g. X11 DRI3 swapchain image): back with coherent
+     * WB GART sysmem so XHOBBY.BIN reads cached host RAM at GB/s instead of
+     * uncached PCIe BAR1 WC (~5 MiB/s), falling back to VRAM on host-RAM OOM.
+     */
+    rc = nv_gart_alloc(gart_size, 0, &bo->gart);
+    if (rc == 0) {
+      size = gart_size;
+      bo->size = gart_size;
+      bo->domain = (domain & ~NV_NOUVEAU_GEM_DOMAIN_VRAM) | NV_NOUVEAU_GEM_DOMAIN_GART;
+      bo->no_l2_gart = 1u;
+      __atomic_add_fetch(&g_stat_share_gart, 1ULL, __ATOMIC_RELAXED);
+    } else {
+      steer_share_gart = 0;
+    }
+  }
+  if (!steer_share_gart && (domain & NV_NOUVEAU_GEM_DOMAIN_VRAM)) {
     rc = nv_vram_alloc(size, align, &bo->vram_phys);
     if (rc != 0 && vram_fb_align) {
       rc = nv_vram_alloc(vram_fb_size, vram_fb_align, &bo->vram_phys);
@@ -905,7 +928,7 @@ static int handle_gem_new(struct process *p, struct nv_drm_client *c, uint64_t a
       bo->domain = (domain & ~NV_NOUVEAU_GEM_DOMAIN_VRAM) | NV_NOUVEAU_GEM_DOMAIN_GART;
       rc = nv_gart_alloc(size, 0, &bo->gart);
     }
-  } else {
+  } else if (!steer_share_gart) {
     int want_contig = (size <= NV_DRM_GART_CONTIG_MAX_SIZE &&
                        !(req.info.tile_flags & NV_NOUVEAU_GEM_TILE_NONCONTIG));
     if (want_contig && size > NV_PAGE_64K) {
@@ -1079,7 +1102,7 @@ static int vm_bind_map_bo_chunked(struct nv_drm_client *c, uint64_t va,
   int pa_known = is_vram || bo->gart.contig;
   uint64_t pa_base = is_vram ? bo->vram_phys
                              : (bo->gart.contig ? bo->gart.contig_phys : 0);
-  int use_l2_gart = !is_vram && nv_gart_l2_cached_enabled() &&
+  int use_l2_gart = !is_vram && !bo->no_l2_gart && nv_gart_l2_cached_enabled() &&
                     (bo->size >= NV_DRM_GART_L2_MIN_SIZE);
   int sys_tgt = use_l2_gart ? NV_MEM_TARGET_SYSMEM_CACHED
                             : NV_MEM_TARGET_SYSMEM;
@@ -1366,6 +1389,7 @@ static void drm_log_telemetry_window(void) {
   uart_puts(" l2g="); print_int(nv_gart_l2_cached_enabled());
   uart_puts(" pmap="); print_int((int)__atomic_load_n(&g_stat_prime_vram_mmap, __ATOMIC_RELAXED));
   uart_puts("/"); print_int((int)__atomic_load_n(&g_stat_prime_gart_mmap, __ATOMIC_RELAXED));
+  uart_puts(" sgart="); print_int((int)__atomic_load_n(&g_stat_share_gart, __ATOMIC_RELAXED));
   uart_puts("\n");
 }
 
@@ -2476,6 +2500,19 @@ static int64_t nv_drm_mmap_inner(struct process *grp, int fd, uint64_t addr,
 
   uint64_t out_va = 0;
   int rc = 0;
+  if (fkind == NV_DRM_FD_PRIME) {
+    static uint32_t prime_mmap_log = 0;
+    if (prime_mmap_log < NV_DRM_LOG_LIMIT_ERR &&
+        __atomic_fetch_add(&prime_mmap_log, 1u, __ATOMIC_RELAXED) < NV_DRM_LOG_LIMIT_ERR) {
+      uart_puts("[NV DRM] PRIME mmap bo="); print_int((int)bo_idx);
+      uart_puts(bo->vram_phys ? " VRAM" : " GART");
+      uart_puts(" dom=0x"); uart_print_hex(bo->domain);
+      uart_puts(" sz=0x"); uart_print_hex(bo->size);
+      uart_puts(" tm=0x"); uart_print_hex(bo->tile_mode);
+      uart_puts(" tf=0x"); uart_print_hex(bo->tile_flags);
+      uart_puts("\n");
+    }
+  }
   if (bo->vram_phys) {
     if (fkind == NV_DRM_FD_PRIME)
       __atomic_add_fetch(&g_stat_prime_vram_mmap, 1ULL, __ATOMIC_RELAXED);

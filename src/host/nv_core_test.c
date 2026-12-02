@@ -1182,6 +1182,29 @@ static void test_rtx6000_ada_ecc_and_dmabuf_abi(void) {
   assert(sfd >= 0);
   assert(nv_sync_is_valid_syncfile_fd(0, sfd) == 1);
   assert(nv_sync_is_valid_syncfile_fd(0, -1) == 0);
+
+  /* Shareable linear BO -> coherent WB GART steering predicate (DRI3/WSI fix) */
+  constexpr uint64_t SZ_8M   = 8ULL << 20;
+  constexpr uint64_t SZ_64M  = 64ULL << 20;
+  constexpr uint64_t SZ_128M = 128ULL << 20;
+  /* Exportable linear VRAM BOs (with or without MAPPABLE / TILE_NONCONTIG) steer to GART */
+  assert(nv_drm_should_steer_share_to_gart(NV_NOUVEAU_GEM_DOMAIN_VRAM, 0u, 0u, SZ_8M, NV_PAGE_4K) == 1);
+  assert(nv_drm_should_steer_share_to_gart(NV_NOUVEAU_GEM_DOMAIN_VRAM | NV_NOUVEAU_GEM_DOMAIN_MAPPABLE,
+                                           0u, NV_NOUVEAU_GEM_TILE_NONCONTIG, SZ_8M, NV_PAGE_64K) == 1);
+  assert(nv_drm_should_steer_share_to_gart(NV_NOUVEAU_GEM_DOMAIN_VRAM | NV_NOUVEAU_GEM_DOMAIN_GART,
+                                           0u, 0u, SZ_64M, NV_PAGE_2M) == 1);
+  /* Private NO_SHARE VRAM BOs stay in VRAM */
+  assert(nv_drm_should_steer_share_to_gart(NV_NOUVEAU_GEM_DOMAIN_VRAM | NV_NOUVEAU_GEM_DOMAIN_NO_SHARE,
+                                           0u, 0u, SZ_8M, NV_PAGE_4K) == 0);
+  assert(nv_drm_should_steer_share_to_gart(NV_NOUVEAU_GEM_DOMAIN_VRAM | NV_NOUVEAU_GEM_DOMAIN_MAPPABLE |
+                                           NV_NOUVEAU_GEM_DOMAIN_NO_SHARE,
+                                           0u, NV_NOUVEAU_GEM_TILE_NONCONTIG, SZ_8M, NV_PAGE_4K) == 0);
+  /* Legacy tiled, oversized (>64 MiB), zero-sized, or GART-only BOs are not steered */
+  assert(nv_drm_should_steer_share_to_gart(NV_NOUVEAU_GEM_DOMAIN_VRAM, 0x10u, 0u, SZ_8M, NV_PAGE_4K) == 0);
+  assert(nv_drm_should_steer_share_to_gart(NV_NOUVEAU_GEM_DOMAIN_VRAM, 0u, 0x0600u, SZ_8M, NV_PAGE_4K) == 0);
+  assert(nv_drm_should_steer_share_to_gart(NV_NOUVEAU_GEM_DOMAIN_VRAM, 0u, 0u, SZ_128M, NV_PAGE_4K) == 0);
+  assert(nv_drm_should_steer_share_to_gart(NV_NOUVEAU_GEM_DOMAIN_VRAM, 0u, 0u, 0ULL, NV_PAGE_4K) == 0);
+  assert(nv_drm_should_steer_share_to_gart(NV_NOUVEAU_GEM_DOMAIN_GART, 0u, 0u, SZ_8M, NV_PAGE_4K) == 0);
   printf("[PASS] test_rtx6000_ada_ecc_and_dmabuf_abi\n");
 }
 
