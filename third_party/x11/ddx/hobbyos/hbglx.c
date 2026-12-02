@@ -352,9 +352,65 @@ hbGlxGetScreen(unsigned int screenNum)
         }
     }
 
+    /* Secondary screens such as HobbyOS's depth-8 PseudoColor :0.1 (or
+     * HB_XDEPTH=8) have no depth-24/32 TrueColor visuals.  Mesa libGLX_mesa
+     * initializes every screen in ScreenCount(dpy) during __glXInitialize()
+     * and dereferences priv->screens[i]->serverGLXexts in glxSendClientInfo()
+     * — returning 0 visuals/fbconfigs leaves priv->screens[i] == NULL and
+     * SIGSEGVs Chrome's GPU process on 2-screen sessions.  Advertise a valid
+     * RGBA visual/fbconfig fallback so every screen initializes cleanly. */
+    if (gs->numVisuals == 0) {
+        static const CARD32 ds[][2] = {
+            { 0, 0 }, { 16, 0 }, { 24, 0 }, { 24, 8 }
+        };
+        VisualID vid = pScreen->rootVisual;
+        HbGlxConfigRec *vc = &gs->visuals[gs->numVisuals++];
+        int k, db, srgb;
+
+        memset(vc, 0, sizeof(*vc));
+        vc->visualID          = (CARD32)vid;
+        vc->fbconfigID        = (CARD32)vid;
+        vc->visualType        = GLX_TRUE_COLOR;
+        vc->xVisualClass      = TrueColor;
+        vc->rgbBits           = 24;
+        vc->redBits           = 8;
+        vc->greenBits         = 8;
+        vc->blueBits          = 8;
+        vc->alphaBits         = 0;
+        vc->depthBits         = 24;
+        vc->stencilBits       = 8;
+        vc->doubleBuffer      = 1;
+        vc->drawableType      = GLX_WINDOW_BIT | GLX_PIXMAP_BIT | GLX_PBUFFER_BIT;
+        vc->renderType        = GLX_RGBA_BIT;
+        vc->bindToTextureRgb  = GL_TRUE;
+        vc->bindToTextureRgba = GL_TRUE;
+
+        for (db = 1; db >= 0; db--) {
+            for (srgb = 0; srgb <= 1; srgb++) {
+                for (k = 0; k < 4; k++) {
+                    hbGlxAddFBConfig(gs, vid, 24, 0, (CARD32)db,
+                                     ds[k][0], ds[k][1], 0, (CARD32)srgb);
+                }
+            }
+        }
+    }
+
     LogMessage(X_INFO, "hobbyos: glx: screen %u: %d visual(s), %d fbconfig(s) (vendor=mesa)\n",
                screenNum, gs->numVisuals, gs->numFBConfigs);
     return gs;
+}
+
+static Bool
+hbGlxScreenHasDepth(ScreenPtr pScreen, int depth)
+{
+    int d;
+    if (!pScreen)
+        return FALSE;
+    for (d = 0; d < pScreen->numDepths; d++) {
+        if (pScreen->allowedDepths[d].depth == depth)
+            return TRUE;
+    }
+    return FALSE;
 }
 
 static const HbGlxConfigRec *
@@ -777,6 +833,8 @@ hbGlxCreatePbufferCommon(ClientPtr client, unsigned int screenNum,
 
     pScreen = screenInfo.screens[screenNum];
     depth = (cfg->rgbBits >= 32) ? 32 : 24;
+    if (!hbGlxScreenHasDepth(pScreen, depth))
+        depth = pScreen->rootDepth;
     pPix = (*pScreen->CreatePixmap)(pScreen, width, height, depth, 0);
     if (!pPix)
         return BadAlloc;
@@ -1102,7 +1160,13 @@ hbGlxDispatch(ClientPtr client)
     }
     case X_GLXDestroyContext: {
         REQUEST(xGLXDestroyContextReq);
+        HbGlxContextRec *ctx = NULL;
+        int rc;
         REQUEST_SIZE_MATCH(xGLXDestroyContextReq);
+        rc = dixLookupResourceByType((void **)&ctx, stuff->context,
+                                     hbGlxContextRes, client, DixDestroyAccess);
+        if (rc != Success || !ctx)
+            return hbGlxErr(GLXBadContext);
         FreeResourceByType(stuff->context, hbGlxContextRes, FALSE);
         return Success;
     }
