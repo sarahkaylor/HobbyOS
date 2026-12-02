@@ -273,6 +273,12 @@ static void test_fit_flags_poll(void) {
         "recv: PEEK accepted (Gate C2)");
   check(ipc_msg_flags_ok(K_MSG_PEEK | K_MSG_DONTWAIT, 1) == 0,
         "recv: PEEK|DONTWAIT accepted");
+  check(ipc_msg_flags_ok(K_MSG_TRUNC, 1) == 0,
+        "recv: TRUNC accepted (netlink/dgram)");
+  check(ipc_msg_flags_ok(K_MSG_PEEK | K_MSG_TRUNC, 1) == 0,
+        "recv: PEEK|TRUNC accepted");
+  check(ipc_msg_flags_ok(K_MSG_TRUNC, 0) == -EINVAL,
+        "send: TRUNC rejected");
 
   check(ipc_poll_map(1, 0, 0, 0, K_POLLIN | K_POLLOUT) == K_POLLIN,
         "poll: readable maps to POLLIN only when requested");

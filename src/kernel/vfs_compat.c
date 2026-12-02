@@ -60,6 +60,10 @@ extern uint64_t timer_get_ms(void);
 #define VX_SYS_flock 73
 #endif
 
+#ifndef L_SYS_fchmodat2
+#define L_SYS_fchmodat2 452
+#endif
+
 #define VX_F_GETLK 5
 #define VX_F_SETLK 6
 #define VX_F_SETLKW 7
@@ -152,6 +156,18 @@ static int vx_fchmodat(struct process *p, struct trap_frame *tf) {
   struct vfs_setattr sa = {0};
   vx_mode(&sa, l_arg(tf, 2));
   return vx_ret(tf, vx_apply(p, (int)l_argi(tf, 0), l_arg(tf, 1), 1, 0, &sa));
+}
+
+/* fchmodat2(dirfd, path, mode, flags): Linux 6.6+ / glibc 2.41. */
+static int vx_fchmodat2(struct process *p, struct trap_frame *tf) {
+  int64_t flags = l_argi(tf, 3);
+  if (flags & ~(int64_t)(L_AT_SYMLINK_NOFOLLOW | L_AT_EMPTY_PATH))
+    return vx_ret(tf, -EINVAL);
+  struct vfs_setattr sa = {0};
+  vx_mode(&sa, l_arg(tf, 2));
+  return vx_ret(tf, vx_apply(p, (int)l_argi(tf, 0), l_arg(tf, 1),
+                             !(flags & L_AT_SYMLINK_NOFOLLOW),
+                             (flags & L_AT_EMPTY_PATH) != 0, &sa));
 }
 
 /* ---- chown ---------------------------------------------------------------- */
@@ -475,6 +491,7 @@ const struct l_sysent l_tab_vfsx[] = {
   {L_SYS_chmod, vx_chmod, "chmod"},
   {L_SYS_fchmod, vx_fchmod, "fchmod"},
   {L_SYS_fchmodat, vx_fchmodat, "fchmodat"},
+  {L_SYS_fchmodat2, vx_fchmodat2, "fchmodat2"},
   {VX_SYS_chown, vx_chown, "chown"},
   {L_SYS_fchown, vx_fchown, "fchown"},
   {VX_SYS_lchown, vx_lchown, "lchown"},

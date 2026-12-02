@@ -97,7 +97,7 @@ struct tnode {
 static struct tnode *T;      /* TMPFS_MAX_NODES entries, frame-backed */
 static int32_t *t_hash;      /* TMPFS_HASH chain heads */
 static int t_nframes;
-static uint64_t t_next_ino = 3; /* 1 = /tmp root, 2 = /dev/shm root */
+static uint64_t t_next_ino = 4; /* 1 = /tmp, 2 = /dev/shm, 3 = /run */
 static int t_live;
 static ylock_t t_lock;
 static volatile int t_ready;    /* 0 not yet, 1 ready, -1 allocation failed */
@@ -106,18 +106,24 @@ static int64_t t_now(void) { return (int64_t)(hb_clock_realtime_ms() / 1000ull);
 
 static int t_under(const char *abs);
 
+static const char *t_mnt_for_which(int w) {
+  if (w == 2) return TMPFS_SHM_MNT;
+  if (w == 3) return TMPFS_RUN_MNT;
+  return TMPFS_MNT;
+}
+
 static void t_dcache_inv_abs(const char *abs) {
-  int w = t_under(abs);
-  const char *mp = (w == 2) ? TMPFS_SHM_MNT : TMPFS_MNT;
+  const char *mp = t_mnt_for_which(t_under(abs));
   struct vfs_mount *m = vfs_resolve_mount(mp, 0);
   if (m && m->type == VFS_FS_TMPFS) vfs_dcache_invalidate_file(m, abs);
 }
 
 static void t_dcache_inv_mount(void) {
-  struct vfs_mount *m = vfs_resolve_mount(TMPFS_MNT, 0);
-  if (m && m->type == VFS_FS_TMPFS) vfs_dcache_invalidate_mount(m);
-  struct vfs_mount *ms = vfs_resolve_mount(TMPFS_SHM_MNT, 0);
-  if (ms && ms->type == VFS_FS_TMPFS) vfs_dcache_invalidate_mount(ms);
+  static const char *const mnts[3] = {TMPFS_MNT, TMPFS_SHM_MNT, TMPFS_RUN_MNT};
+  for (int i = 0; i < 3; i++) {
+    struct vfs_mount *m = vfs_resolve_mount(mnts[i], 0);
+    if (m && m->type == VFS_FS_TMPFS) vfs_dcache_invalidate_mount(m);
+  }
 }
 
 static void t_bzero(void *p, uint64_t n) {
@@ -171,7 +177,18 @@ static int t_init_once(void) {
       rs->nlink = 2;
       rs->ino = 2;
       rs->atime = rs->mtime = rs->ctime = r->atime;
-      t_live = 2;
+      /* Root 2: /run is an isolated tmpfs root (dbus, pulse, cups, session env),
+       * shared across native XSESSION.BIN and Linux-ABI daemons, clean on boot. */
+      struct tnode *rr = &T[2];
+      rr->used = 1;
+      rr->type = TMPFS_T_DIR;
+      rr->mode = 0755;
+      rr->parent = -1;
+      rr->hnext = -1;
+      rr->nlink = 2;
+      rr->ino = 3;
+      rr->atime = rr->mtime = rr->ctime = r->atime;
+      t_live = 3;
     }
     __atomic_store_n(&t_ready, ok ? 1 : -1, __ATOMIC_RELEASE);
     __atomic_store_n(&init_state, 2, __ATOMIC_RELEASE);
@@ -261,7 +278,7 @@ static void t_drop_name(struct tnode *n) {
 /* ---- node lifetime ------------------------------------------------------- */
 
 static int t_alloc(int type, uint32_t mode) {
-  for (int i = 1; i < TMPFS_MAX_NODES; i++) {
+  for (int i = 3; i < TMPFS_MAX_NODES; i++) {
     if (T[i].used) continue;
     struct tnode *n = &T[i];
     t_bzero(n, sizeof *n);
@@ -298,7 +315,7 @@ static void t_free(int idx) {
 }
 
 static void t_maybe_free(int idx) {
-  if (idx <= 0) return; /* the root is never freed */
+  if (idx <= 2) return; /* roots (/tmp, /dev/shm, /run) are never freed */
   struct tnode *n = &T[idx];
   if (n->used && n->nlink <= 0 && n->refs <= 0) t_free(idx);
 }
@@ -345,14 +362,18 @@ static int t_under(const char *abs) {
   if (!abs) return 0;
   if (t_match_prefix(abs, TMPFS_MNT)) return 1;
   if (t_match_prefix(abs, TMPFS_SHM_MNT)) return 2;
+  if (t_match_prefix(abs, TMPFS_RUN_MNT)) return 3;
   return 0;
 }
 
 int tmpfs_owns(const char *abs) {
-  if (!abs || abs[0] != '/' || !t_under(abs)) return 0;
-  struct process *cur = current_process();
-  struct process *g = cur ? process_group(cur) : 0;
-  if (!g || !(g->abi_flags & PROC_FLAG_LINUX_ABI)) return 0;
+  int w = (abs && abs[0] == '/') ? t_under(abs) : 0;
+  if (!w) return 0;
+  if (w != 3) {
+    struct process *cur = current_process();
+    struct process *g = cur ? process_group(cur) : 0;
+    if (!g || !(g->abi_flags & PROC_FLAG_LINUX_ABI)) return 0;
+  }
   return t_init_once() == 0;
 }
 
@@ -383,8 +404,8 @@ restart:;
   if (!which) return TMPFS_EXTERNAL;
   {
     int plen = 0;
-    const char *m = (which == 2) ? TMPFS_SHM_MNT : TMPFS_MNT;
-    int root = (which == 2) ? 1 : 0;
+    const char *m = t_mnt_for_which(which);
+    int root = which - 1;
     while (m[plen]) {
       r->phys[plen] = m[plen];
       plen++;
@@ -796,7 +817,7 @@ int tmpfs_open(char *abs, int flags, int mode, struct file *f) {
     t_bind_file(f, idx, flags & ~(T_O_TMPFILE_BIT | T_O_DIRECTORY));
     f->path[0] = 0; /* unnamed: no /proc/self/fd re-open by path */
     t_lock_release();
-    f->vfs_mnt = vfs_resolve_mount((t_under(abs) == 2) ? TMPFS_SHM_MNT : TMPFS_MNT, 0);
+    f->vfs_mnt = vfs_resolve_mount(t_mnt_for_which(t_under(abs)), 0);
     return 0;
   }
   int created = 0, truncated = 0;
@@ -840,10 +861,9 @@ out:
   }
   t_lock_release();
   if (rc == 0)
-    f->vfs_mnt = vfs_resolve_mount((t_under(f->path[0] ? f->path : abs) == 2)
-                                       ? TMPFS_SHM_MNT
-                                       : TMPFS_MNT,
-                                   0);
+    f->vfs_mnt =
+        vfs_resolve_mount(t_mnt_for_which(t_under(f->path[0] ? f->path : abs)),
+                          0);
   if (rc == 0 && (flags & (T_O_CREAT | T_O_TRUNC))) t_dcache_inv_abs(abs);
   if (rc == 0 && created && f->path[0] == '/')
     vfs_notify_event(f->path, VFS_EV_CREATE, 0);
@@ -1157,7 +1177,7 @@ int tmpfs_rmdir(char *abs) {
   int rc = t_walk(abs, 0, &r);
   if (rc == 0) {
     if (r.node < 0) rc = -ENOENT;
-    else if (r.node == 0 || r.node == 1) rc = -EBUSY;
+    else if (r.node <= 2) rc = -EBUSY;
     else if (T[r.node].type != TMPFS_T_DIR) rc = -ENOTDIR;
     else if (T[r.node].nchild > 0) rc = -ENOTEMPTY;
     else {
@@ -1177,17 +1197,23 @@ int tmpfs_unlink(char *abs) {
   if (t_init_once() != 0) return -ENOMEM;
   t_lock_acquire();
   struct tres r;
+  int was_sock = 0;
   int rc = t_walk(abs, 0, &r);
   if (rc == 0) {
     if (r.node < 0) rc = -ENOENT;
     else if (T[r.node].type == TMPFS_T_DIR) rc = -EISDIR;
     else {
+      was_sock = (T[r.node].type == TMPFS_T_SOCK);
       t_detach(r.node);
       t_maybe_free(r.node);
     }
   }
   t_lock_release();
   if (rc == 0) {
+    if (was_sock) {
+      extern int usock_path_unlink(const char *abs_path) __attribute__((weak));
+      if (usock_path_unlink) (void)usock_path_unlink(r.phys[0] ? r.phys : abs);
+    }
     t_dcache_inv_abs(abs);
     vfs_notify_event(r.phys[0] ? r.phys : abs, VFS_EV_DELETE, 0);
   }
@@ -1215,7 +1241,7 @@ int tmpfs_rename(char *from, char *to, int flags) {
     rc = -EXDEV;
   if (rc == 0) {
     if (a.node < 0) rc = -ENOENT;
-    else if (a.node == 0 || a.node == 1 || b.node == 0 || b.node == 1) rc = -EBUSY;
+    else if (a.node <= 2 || (b.node >= 0 && b.node <= 2)) rc = -EBUSY;
     else if (b.parent < 0) rc = -ENOENT;
   }
   if (rc == 0 && a.node == b.node) goto done; /* same object: a no-op */

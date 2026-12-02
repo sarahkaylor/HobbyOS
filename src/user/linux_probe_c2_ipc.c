@@ -59,6 +59,12 @@
 #ifndef SYS_pidfd_open
 #define SYS_pidfd_open 434
 #endif
+#ifndef SYS_fchmodat2
+#define SYS_fchmodat2 452
+#endif
+#ifndef AF_NETLINK
+#define AF_NETLINK 16
+#endif
 #ifndef SYS_clone3
 #define SYS_clone3 435
 #endif
@@ -1063,6 +1069,149 @@ static void test_security_and_devfd(void) {
           "ok=%d", c21_ok);
 }
 
+static int check_bound_sock_ops(const char *path) {
+  unlink(path);
+  int s1 = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (s1 < 0) return 0;
+  struct sockaddr_un sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sun_family = AF_UNIX;
+  snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path);
+  if (bind(s1, (struct sockaddr *)&sa, sizeof sa) != 0) {
+    close(s1);
+    return 0;
+  }
+  struct stat st;
+  int ok = (lstat(path, &st) == 0 && S_ISSOCK(st.st_mode));
+  if (ok) ok = (chmod(path, 0777) == 0);
+  if (ok) ok = (stat(path, &st) == 0 && S_ISSOCK(st.st_mode) &&
+                (st.st_mode & 0777) == 0777);
+  if (ok) {
+    long fc2 = syscall(SYS_fchmodat2, (long)AT_FDCWD, path, 0660L, 0L);
+    if (fc2 == 0) {
+      ok = (stat(path, &st) == 0 && (st.st_mode & 0777) == 0660);
+    } else {
+      ok = 0;
+    }
+  }
+  if (ok) ok = (chown(path, (uid_t)-1, (gid_t)-1) == 0);
+  if (ok) ok = (access(path, F_OK) == 0);
+  /* Unlink while s1 is still open must let s2 immediately re-bind same path. */
+  if (ok) ok = (unlink(path) == 0);
+  if (ok) {
+    errno = 0;
+    ok = (lstat(path, &st) < 0 && errno == ENOENT);
+  }
+  int s2 = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (s2 >= 0) {
+    if (ok) ok = (bind(s2, (struct sockaddr *)&sa, sizeof sa) == 0);
+    unlink(path);
+    close(s2);
+  } else {
+    ok = 0;
+  }
+  close(s1);
+  return ok;
+}
+
+static void test_run_tmpfs_sock_attrs_and_msg_trunc(void) {
+  /* C22: /run tmpfs + AF_UNIX bound socket chmod/fchmodat2/chown/stat/unlink
+   *      (on tmpfs /tmp, /run, and non-tmpfs rootfs when root) + async
+   *      sync_file_range(SYNC_FILE_RANGE_WRITE). */
+  int tmp_ok = check_bound_sock_ops("/tmp/c2_sock_tmp");
+  int run_ok = 1;
+  int ext_ok = 1;
+  if (geteuid() == 0) {
+    mkdir("/run/c2_dbus", 0755);
+    run_ok = check_bound_sock_ops("/run/c2_dbus/system_bus_socket");
+    rmdir("/run/c2_dbus");
+    if (access("/", W_OK) == 0)
+      ext_ok = check_bound_sock_ops("/c2_nontmpfs.sock");
+  }
+  int sfr_ok = 0;
+  int sfd = open("/tmp/c2_sfr_w", O_CREAT | O_RDWR | O_TRUNC, 0644);
+  if (sfd >= 0) {
+    if (write(sfd, "abc", 3) == 3 &&
+        syscall(SYS_sync_file_range, sfd, 0L, 0L, 2L /* WRITE */) == 0)
+      sfr_ok = 1;
+    close(sfd);
+    unlink("/tmp/c2_sfr_w");
+  }
+  verdict("C22", "AF_UNIX socket chmod/fchmodat2/stat/unlink (/run+ext) + async sfr",
+          tmp_ok && run_ok && ext_ok && sfr_ok,
+          "tmp=%d run=%d ext=%d sfr=%d", tmp_ok, run_ok, ext_ok, sfr_ok);
+
+  /* C23: MSG_PEEK | MSG_TRUNC on AF_UNIX SOCK_DGRAM and AF_NETLINK (ip -br addr). */
+  int dgram_ok = 0;
+  int sv[2] = {-1, -1};
+  if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0) {
+    const char *payload = "hello-trunc";
+    if (send(sv[0], payload, 11, 0) == 11) {
+      struct iovec ziov = {NULL, 0};
+      struct msghdr zm;
+      memset(&zm, 0, sizeof zm);
+      zm.msg_iov = &ziov;
+      zm.msg_iovlen = 1;
+      ssize_t plen = recvmsg(sv[1], &zm, MSG_PEEK | MSG_TRUNC);
+      char rbuf[32] = {0};
+      struct iovec riov = {rbuf, sizeof rbuf};
+      struct msghdr rm;
+      memset(&rm, 0, sizeof rm);
+      rm.msg_iov = &riov;
+      rm.msg_iovlen = 1;
+      ssize_t rlen = recvmsg(sv[1], &rm, 0);
+      dgram_ok = (plen == 11 && (zm.msg_flags & MSG_TRUNC) != 0 &&
+                  rlen == 11 && memcmp(rbuf, payload, 11) == 0);
+    }
+    close(sv[0]); close(sv[1]);
+  }
+  int nl_ok = 0;
+  int nl = socket(AF_NETLINK, SOCK_RAW, 0);
+  if (nl >= 0) {
+    struct {
+      uint16_t family;
+      uint16_t pad;
+      uint32_t pid;
+      uint32_t groups;
+    } nlsa;
+    memset(&nlsa, 0, sizeof nlsa);
+    nlsa.family = AF_NETLINK;
+    if (bind(nl, (struct sockaddr *)&nlsa, sizeof nlsa) == 0) {
+      /* RTM_GETADDR (22), NLM_F_REQUEST|NLM_F_DUMP (0x301), seq=1, ifaddrmsg(AF_UNSPEC) */
+      uint8_t req[20];
+      memset(req, 0, sizeof req);
+      req[0] = 20; /* nlmsg_len */
+      req[4] = 22; /* RTM_GETADDR */
+      req[6] = 0x01; req[7] = 0x03; /* NLM_F_REQUEST | NLM_F_DUMP */
+      req[8] = 1;  /* seq */
+      if (send(nl, req, sizeof req, 0) == (ssize_t)sizeof req) {
+        struct iovec ziov = {NULL, 0};
+        struct msghdr zm;
+        memset(&zm, 0, sizeof zm);
+        zm.msg_iov = &ziov;
+        zm.msg_iovlen = 1;
+        ssize_t plen = recvmsg(nl, &zm, MSG_PEEK | MSG_TRUNC);
+        if (plen > 16) {
+          uint8_t *nb = (uint8_t *)malloc((size_t)plen);
+          if (nb) {
+            struct iovec riov = {nb, (size_t)plen};
+            struct msghdr rm;
+            memset(&rm, 0, sizeof rm);
+            rm.msg_iov = &riov;
+            rm.msg_iovlen = 1;
+            ssize_t rlen = recvmsg(nl, &rm, 0);
+            nl_ok = (rlen == plen);
+            free(nb);
+          }
+        }
+      }
+    }
+    close(nl);
+  }
+  verdict("C23", "MSG_PEEK|MSG_TRUNC on AF_UNIX DGRAM + AF_NETLINK (ip addr)",
+          dgram_ok && nl_ok, "dgram=%d nl=%d", dgram_ok, nl_ok);
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   test_epoll_et_oneshot_rdhup();
@@ -1077,6 +1226,7 @@ int main(void) {
   test_virtual_files();
   test_scale_stress();
   test_security_and_devfd();
+  test_run_tmpfs_sock_attrs_and_msg_trunc();
   row("done rc=%d", fails);
   return fails ? 1 : 0;
 }

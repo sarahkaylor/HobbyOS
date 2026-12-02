@@ -394,6 +394,9 @@ struct k_stat {
 #define K_S_IFLNK 0120000
 #define K_S_IFIFO 0010000
 #define K_S_IFSOCK 0140000
+#ifndef K_DEV_SOCK
+#define K_DEV_SOCK 0x00000404u
+#endif
 #define K_S_IFCHR 0020000
 
 /* --- Phase F1 (browser.md A.1a — frozen): socket/select syscall support -- */
@@ -629,6 +632,7 @@ int file_poll_fd_ex(struct process *p, int fd, short events,
  * INET fds: connect routes to file_socket_connect; bind/listen/accept/
  * getsockname/getpeername/shutdown answer -EOPNOTSUPP (unchanged INET). */
 int file_bind(struct process *p, int fd, const uint8_t *sa, int salen);
+void file_usock_set_path_mode(struct process *p, int fd, uint32_t mode);
 int file_listen(struct process *p, int fd, int backlog);
 int file_accept(struct process *p, int fd, int flags, uint8_t *sa_out,
                 int *salen_out);

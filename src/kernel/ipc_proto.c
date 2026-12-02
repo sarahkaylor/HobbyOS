@@ -117,9 +117,9 @@ uint32_t ipc_cmsg_fit(uint32_t controllen, uint32_t nfds) {
 int ipc_msg_flags_ok(int flags, int recv) {
   if (!recv && (flags & K_MSG_PEEK)) return -EOPNOTSUPP;
   /* WK-3 (draft 0005): accept K_MSG_NOSIGNAL on recv too.  Gate C2: accept
-     K_MSG_PEEK on recv (STREAM/DGRAM/SEQPACKET non-destructive peek). */
+     K_MSG_PEEK and K_MSG_TRUNC on recv (STREAM/DGRAM/SEQPACKET + netlink). */
   int allowed = recv ? (K_MSG_DONTWAIT | K_MSG_CMSG_CLOEXEC | K_MSG_NOSIGNAL |
-                        K_MSG_PEEK)
+                        K_MSG_PEEK | K_MSG_TRUNC)
                      : (K_MSG_DONTWAIT | K_MSG_NOSIGNAL);
   if (flags & ~allowed) return -EINVAL;
   return 0;

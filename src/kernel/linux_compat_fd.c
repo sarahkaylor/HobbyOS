@@ -391,7 +391,12 @@ static int l_fd_bind(struct process *p, struct trap_frame *tf) {
     else made = 1;
   }
   r = file_bind(p, fd, ksa, klen);
-  if (r != 0 && made) tmpfs_unmksock(abs);
+  if (r != 0 && made) {
+    tmpfs_unmksock(abs);
+  } else if (r == 0 && abs[0]) {
+    file_usock_set_path_mode(p, fd, 0777u & ~linux_compat_umask());
+    if (!made) vfs_notify_event(abs, VFS_EV_CREATE, 0);
+  }
   return l_ret(tf, r);
 }
 
@@ -1817,11 +1822,16 @@ static int l_fd_sync_file_range(struct process *p, struct trap_frame *tf) {
   if (ft == FILE_TYPE_PIPE || ft == FILE_TYPE_SOCKET ||
       ft == FILE_TYPE_UNIXSOCK)
     return l_ret(tf, -ESPIPE);
-  if (ft == FILE_TYPE_EXT2) {
-    extern int ext2v_sync(void);
-    (void)ext2v_sync();
-  } else {
-    (void)file_fsync(p, fd);
+  /* On Linux, SYNC_FILE_RANGE_WRITE(2) alone is an asynchronous writeback hint
+   * (dpkg issues it for every extracted file, followed by fsync at unpack end).
+   * Only flush synchronously when WAIT_BEFORE(1) or WAIT_AFTER(4) is set. */
+  if (flags & (1u | 4u)) {
+    if (ft == FILE_TYPE_EXT2) {
+      extern int ext2v_sync(void);
+      (void)ext2v_sync();
+    } else {
+      (void)file_fsync(p, fd);
+    }
   }
   return l_ret(tf, 0);
 }

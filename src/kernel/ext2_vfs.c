@@ -1917,6 +1917,11 @@ int ext2v_stat(char *abs, int follow, struct k_stat *st) {
     v_copy(abs, redir, VFS_PATH_MAX);
     return EXT2_EXTERNAL;
   }
+  if (rc == -ENOENT) {
+    extern int usock_path_stat(const char *abs_path, struct k_stat *st)
+        __attribute__((weak));
+    if (usock_path_stat && usock_path_stat(abs, st)) return 0;
+  }
   return rc;
 }
 
@@ -1958,7 +1963,17 @@ int ext2v_unlink(char *abs) {
     v_copy(abs, redir, VFS_PATH_MAX);
     return EXT2_EXTERNAL;
   }
-  if (rc == 0) vfs_dcache_invalidate_path(g_ext2_ext_mnt, rel);
+  if (rc == 0) {
+    extern int usock_path_unlink(const char *abs_path) __attribute__((weak));
+    if (usock_path_unlink) (void)usock_path_unlink(abs);
+    vfs_dcache_invalidate_path(g_ext2_ext_mnt, rel);
+  } else if (rc == -ENOENT) {
+    extern int usock_path_unlink(const char *abs_path) __attribute__((weak));
+    if (usock_path_unlink && usock_path_unlink(abs)) {
+      vfs_notify_event(abs, VFS_EV_DELETE, 0);
+      return 0;
+    }
+  }
   return rc;
 }
 
