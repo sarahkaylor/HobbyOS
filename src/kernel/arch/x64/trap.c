@@ -39,6 +39,7 @@
 #include "errno.h"
 #include "linux_uname.h"   /* GB-016: linux_fill_utsname + linux_utsname_t */
 #include "linux_compat.h"  /* compat handler-table dispatch + [LCOMPAT] tracer */
+#include "linux_compat_ns.h"
 #include "ntsync.h"        /* C2-ntsync direct ioctl fast-path */
 #include "vfs.h"
 #include "vm.h"
@@ -337,7 +338,19 @@ static void compat_open(struct trap_frame *tf) {
     tf->regs[0] = (uint64_t)(int64_t)plen;
     return;
   }
-  const char *staged = compat_soname_staged(kpath);
+  int chrooted = (caller && linux_ns_has_chroot(caller));
+  char ch_abs[VFS_PATH_MAX];
+  const char *open_path = kpath;
+  if (chrooted) {
+    int cr = linux_ns_resolve_path(caller, -100 /* AT_FDCWD */, kpath, ch_abs,
+                                   sizeof ch_abs);
+    if (cr != 0) {
+      tf->regs[0] = (uint64_t)(int64_t)cr;
+      return;
+    }
+    open_path = ch_abs;
+  }
+  const char *staged = chrooted ? 0 : compat_soname_staged(kpath);
   /* cp/exec: open(2) with O_CLOEXEC must arm FD_CLOEXEC, exactly as the openat
      row does (l_fd_openat).  Without this a Linux program that opens through
      open(2) kept its close-on-exec fds open across execve (the CLOEXEC probe
@@ -346,7 +359,7 @@ static void compat_open(struct trap_frame *tf) {
      not open.  Wine's static preloader open(2)s "/lib64/ld-linux-x86-64.so.2"
      by its full path, and translating that to a cwd-relative "LD64.SO" made
      it ENOENT although the file is staged at exactly that path. */
-  int fd = file_open(caller, kpath, flags & ~02000000 /* O_CLOEXEC */);
+  int fd = file_open(caller, open_path, flags & ~02000000 /* O_CLOEXEC */);
   if (fd < 0 && staged)
     fd = file_open(caller, staged, flags & ~02000000);
   else

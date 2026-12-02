@@ -28,6 +28,7 @@
 
 #include "errno.h"
 #include "fs.h"
+#include "linux_compat_ns.h"
 #include "lock.h"
 #include "process.h"
 #include "unix.h"
@@ -190,11 +191,12 @@ static void nl_ifaces(uint8_t ip[4]) {
   if (!v) { ip[0] = 10; ip[1] = 0; ip[2] = 2; ip[3] = 15; } /* QEMU user net */
 }
 
-static void nl_links(struct nlb *o, uint32_t seq, uint32_t pid) {
+static void nl_links(struct nlb *o, uint32_t seq, uint32_t pid, int isolated) {
   static const uint8_t mac0[6] = {0, 0, 0, 0, 0, 0};
   static const uint8_t mac1[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x56};
   static const uint8_t bc1[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
-  for (int k = 0; k < 2; k++) {
+  int count = isolated ? 1 : 2;
+  for (int k = 0; k < count; k++) {
     uint8_t *h = nl_msg(o, 16 /* RTM_NEWLINK */, 2 /* NLM_F_MULTI */, seq, pid, 16);
     if (!h) return;
     uint8_t *ifi = h + 16;
@@ -211,10 +213,11 @@ static void nl_links(struct nlb *o, uint32_t seq, uint32_t pid) {
   }
 }
 
-static void nl_addrs(struct nlb *o, uint32_t seq, uint32_t pid) {
+static void nl_addrs(struct nlb *o, uint32_t seq, uint32_t pid, int isolated) {
   uint8_t ip[4];
   nl_ifaces(ip);
-  for (int k = 0; k < 2; k++) {
+  int count = isolated ? 1 : 2;
+  for (int k = 0; k < count; k++) {
     uint8_t *h = nl_msg(o, 20 /* RTM_NEWADDR */, 2, seq, pid, 8);
     if (!h) return;
     uint8_t *ifa = h + 16;
@@ -235,7 +238,8 @@ static void nl_addrs(struct nlb *o, uint32_t seq, uint32_t pid) {
   }
 }
 
-static void nl_routes(struct nlb *o, uint32_t seq, uint32_t pid) {
+static void nl_routes(struct nlb *o, uint32_t seq, uint32_t pid, int isolated) {
+  if (isolated) return;
   uint8_t ip[4];
   nl_ifaces(ip);
   uint8_t gw[4] = {ip[0], ip[1], ip[2], 2};
@@ -264,6 +268,8 @@ int linux_netlink_send(struct process *p, int fd, const uint8_t *req, int len) {
   int s = l_nl_of(p, fd);
   if (s < 0) return -ENOTSOCK;
   if (len < 16) return -EINVAL;
+  /* Query netns outside l_nl_lock (g_ns_lock is a non-irqsave process lock). */
+  int isolated = (linux_ns_net_id(p) != 0);
   static struct nlb o; /* serialised by l_nl_lock */
   uint64_t fl = spinlock_acquire_irqsave(&l_nl_lock);
   o.n = 0;
@@ -278,11 +284,11 @@ int linux_netlink_send(struct process *p, int fd, const uint8_t *req, int len) {
     uint8_t fam = mlen > 16 ? req[off + 16] : 0;
     int dump = (flags & 0x300) != 0; /* NLM_F_ROOT|NLM_F_MATCH */
     if (type == 18 /* RTM_GETLINK */ && dump) {
-      nl_links(&o, seq, pid);
+      nl_links(&o, seq, pid, isolated);
     } else if (type == 22 /* RTM_GETADDR */ && dump) {
-      if (fam == 0 || fam == 2) nl_addrs(&o, seq, pid);
+      if (fam == 0 || fam == 2) nl_addrs(&o, seq, pid, isolated);
     } else if (type == 26 /* RTM_GETROUTE */ && dump) {
-      if (fam == 0 || fam == 2) nl_routes(&o, seq, pid);
+      if (fam == 0 || fam == 2) nl_routes(&o, seq, pid, isolated);
     } else {
       uint8_t *h = nl_msg(&o, 2 /* NLMSG_ERROR */, 0, seq, pid, 4 + 16);
       if (h) {

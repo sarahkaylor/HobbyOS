@@ -33,6 +33,7 @@
 #include "arch/trap.h"
 #include "errno.h"
 #include "fs.h"
+#include "linux_compat_ns.h"
 #include "linux_syscall.h"
 #include "process.h"
 #include "vfs.h"
@@ -82,6 +83,8 @@ static int vx_path(struct process *p, int dirfd, uint64_t upath, char *abs,
   int r = l_copy_cstr(p, kp, upath, sizeof kp);
   if (r != 0) return r;
   if (kp[0] == '\0') return allow_empty ? 1 : -ENOENT;
+  if (linux_ns_has_chroot(p))
+    return linux_ns_resolve_path(p, dirfd, kp, abs, VFS_PATH_MAX);
   if (kp[0] == '/' || dirfd == L_AT_FDCWD)
     return vfs_abs_path(kp, abs, VFS_PATH_MAX) == 0 ? 0 : -ENAMETOOLONG;
   char base[VFS_PATH_MAX];

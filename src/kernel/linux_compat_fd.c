@@ -57,6 +57,7 @@
 #include "kline.h"
 #include "kmem.h"
 #include "ipc_proto.h"
+#include "linux_compat_ns.h"
 #include "linux_fb.h"
 #include "linux_syscall.h"
 #include "process.h"
@@ -280,10 +281,16 @@ static int l_unix_sa_prepare(struct process *p, uint64_t usa, int salen,
   }
   path[n] = '\0';
   char abs[VFS_PATH_MAX];
-  if (vfs_abs_path(path, abs, sizeof abs) != 0) return -ENAMETOOLONG;
+  int chrooted = linux_ns_has_chroot(p);
+  if (chrooted) {
+    int cr = linux_ns_resolve_path(p, L_AT_FDCWD, path, abs, sizeof abs);
+    if (cr != 0) return cr;
+  } else {
+    if (vfs_abs_path(path, abs, sizeof abs) != 0) return -ENAMETOOLONG;
+  }
   int an = 0;
   while (abs[an]) an++;
-  if (path[0] != '/') {
+  if (path[0] != '/' || chrooted) {
     if (an >= K_UNIX_PATH_MAX) return -ENAMETOOLONG;
     for (int i = 0; i < an; i++) ksa[2 + i] = (uint8_t)abs[i];
     ksa[2 + an] = 0;
@@ -321,14 +328,25 @@ static int l_fd_bind(struct process *p, struct trap_frame *tf) {
     if (fam == NET_AF_INET6) {
       if (salen < 28) return l_ret(tf, -EINVAL);
       uint16_t port_host = (uint16_t)(((uint16_t)ksa[2] << 8) | ksa[3]);
-      return l_ret(tf, net_socket_bind6(pcb, ksa + 8, port_host));
+      int nrc = linux_ns_net_check_bind(p, pcb->protocol, 1, 0, ksa + 8,
+                                        port_host);
+      if (nrc != 0) return l_ret(tf, nrc);
+      int br = net_socket_bind6(pcb, ksa + 8, port_host);
+      if (br == 0 && pcb->local_port != 0)
+        linux_ns_net_record_bind(p, pcb->protocol, pcb->local_port);
+      return l_ret(tf, br);
     }
     if (fam != K_AF_INET) return l_ret(tf, -EAFNOSUPPORT);
     if (pcb->family == NET_AF_INET6) return l_ret(tf, -EINVAL);
     uint16_t port_host = (uint16_t)(((uint16_t)ksa[2] << 8) | ksa[3]);
     uint32_t ip_be = (uint32_t)ksa[4] | ((uint32_t)ksa[5] << 8) |
                      ((uint32_t)ksa[6] << 16) | ((uint32_t)ksa[7] << 24);
-    return l_ret(tf, net_socket_bind(pcb, ip_be, port_host));
+    int nrc = linux_ns_net_check_bind(p, pcb->protocol, 0, ip_be, 0, port_host);
+    if (nrc != 0) return l_ret(tf, nrc);
+    int br = net_socket_bind(pcb, ip_be, port_host);
+    if (br == 0 && pcb->local_port != 0)
+      linux_ns_net_record_bind(p, pcb->protocol, pcb->local_port);
+    return l_ret(tf, br);
   }
   if (salen > K_UNIX_SUN_LEN) return l_ret(tf, file_bind_user(p, fd, usa, salen));
   uint8_t ksa[K_UNIX_SUN_LEN + 1];
@@ -434,7 +452,21 @@ static int l_connect(struct process *p, int fd, uint64_t usa, int salen,
         uint8_t ksa6[28];
         if (l_copy_from_user(p, ksa6, usa, 28) != 0) return -EFAULT;
         uint16_t port_host = (uint16_t)(((uint16_t)ksa6[2] << 8) | ksa6[3]);
+        int nrc = linux_ns_net_check_peer(p, pcb->protocol, 1, 0, ksa6 + 8,
+                                          port_host);
+        if (nrc != 0) return nrc;
         return net_socket_connect6(pcb, ksa6 + 8, port_host);
+      }
+      if (af == K_AF_INET) {
+        if (salen < 8) return -EINVAL;
+        uint8_t ksa4[8];
+        if (l_copy_from_user(p, ksa4, usa, 8) != 0) return -EFAULT;
+        uint16_t port_host = (uint16_t)(((uint16_t)ksa4[2] << 8) | ksa4[3]);
+        uint32_t ip_be = (uint32_t)ksa4[4] | ((uint32_t)ksa4[5] << 8) |
+                         ((uint32_t)ksa4[6] << 16) | ((uint32_t)ksa4[7] << 24);
+        int nrc = linux_ns_net_check_peer(p, pcb->protocol, 0, ip_be, 0,
+                                          port_host);
+        if (nrc != 0) return nrc;
       }
     }
     /* H4-kglitch round 2 (K10): only unix connect needs the non-blocking
@@ -654,11 +686,17 @@ static int l_fd_sendto(struct process *p, struct trap_frame *tf) {
       uint16_t port_host = (uint16_t)(((uint16_t)ksa[2] << 8) | ksa[3]);
       if (fam == NET_AF_INET6) {
         if (dlen < 28) return l_ret(tf, -EINVAL);
+        int nrc = linux_ns_net_check_peer(p, pcb->protocol, 1, 0, ksa + 8,
+                                          port_host);
+        if (nrc != 0) return l_ret(tf, nrc);
         return l_ret(tf, net_socket_sendto6(pcb, kpay, (uint32_t)len, ksa + 8, port_host));
       }
       if (fam == K_AF_INET) {
         uint32_t ip_be = (uint32_t)ksa[4] | ((uint32_t)ksa[5] << 8) |
                          ((uint32_t)ksa[6] << 16) | ((uint32_t)ksa[7] << 24);
+        int nrc = linux_ns_net_check_peer(p, pcb->protocol, 0, ip_be, 0,
+                                          port_host);
+        if (nrc != 0) return l_ret(tf, nrc);
         return l_ret(tf, net_socket_sendto(pcb, kpay, (uint32_t)len, ip_be, port_host));
       }
       return l_ret(tf, -EAFNOSUPPORT);
@@ -1236,13 +1274,16 @@ static int l_fd_openat(struct process *p, struct trap_frame *tf) {
   int r = l_copy_cstr(p, path, upath, sizeof path);
   if (r != 0) return l_ret(tf, r);
   if (path[0] == '\0') return l_ret(tf, -ENOENT);
-  if (dirfd != L_AT_FDCWD && path[0] != '/') return l_ret(tf, -ENOTSUP);
+  int chrooted = linux_ns_has_chroot(p);
+  if (!chrooted && dirfd != L_AT_FDCWD && path[0] != '/')
+    return l_ret(tf, -ENOTSUP);
 
   /* /proc/self/fd/N: re-open the file the fd names.  Measured shape:
      openat(AT_FDCWD, "/proc/self/fd/13", O_RDONLY|O_NOCTTY|O_CLOEXEC) -> a
-     fresh fd on the same file, read from offset 0. */
+     fresh fd on the same file, read from offset 0.  Disabled under chroot
+     unless /proc/self/fd itself lies inside the chroot root. */
   int self_fd = -1;
-  if (l_parse_self_fd(path, &self_fd)) {
+  if (!chrooted && l_parse_self_fd(path, &self_fd)) {
     char target[VFS_PATH_MAX];
     int rr = file_path_of(p, self_fd, target, sizeof target);
     if (rr == -EBADF) return l_ret(tf, -ENOENT); /* Linux: no such fd */
@@ -1261,7 +1302,13 @@ static int l_fd_openat(struct process *p, struct trap_frame *tf) {
   if (len >= 255) return l_ret(tf, -ENAMETOOLONG);
 
   char abs[VFS_PATH_MAX];
-  if (vfs_abs_path(path, abs, sizeof abs) != 0) return l_ret(tf, -ENAMETOOLONG);
+  if (chrooted) {
+    int cr = linux_ns_resolve_path(p, dirfd, path, abs, sizeof abs);
+    if (cr != 0) return l_ret(tf, cr);
+  } else {
+    if (vfs_abs_path(path, abs, sizeof abs) != 0)
+      return l_ret(tf, -ENAMETOOLONG);
+  }
 
   int fd = file_open(p, abs, flags & ~L_O_CLOEXEC);
   /* M6/L31: the engine's ScriptingAssemblies.json read is a NATIVE Unity

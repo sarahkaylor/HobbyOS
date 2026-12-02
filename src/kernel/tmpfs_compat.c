@@ -28,6 +28,7 @@
 #include "errno.h"
 #include "ext2_vfs.h"
 #include "fs.h"
+#include "linux_compat_ns.h"
 #include "linux_layout.h"
 #include "linux_syscall.h"
 #include "process.h"
@@ -58,6 +59,10 @@ static int t_path(struct process *p, int dirfd, uint64_t upath, char *abs) {
   int r = l_copy_cstr(p, kp, upath, sizeof kp);
   if (r != 0) return 1;
   if (kp[0] == '\0') return 1;
+  if (linux_ns_has_chroot(p)) {
+    int cr = linux_ns_resolve_path(p, dirfd, kp, abs, VFS_PATH_MAX);
+    return cr == 0 ? 0 : cr;
+  }
   if (kp[0] == '/' || dirfd == L_AT_FDCWD)
     return vfs_abs_path(kp, abs, VFS_PATH_MAX) == 0 ? 0 : 1;
   char base[VFS_PATH_MAX];

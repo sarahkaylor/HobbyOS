@@ -29,6 +29,7 @@
 #include "kline.h"
 #include "lock.h"
 #include "linux_syscall.h"
+#include "linux_compat_ns.h"
 #include "fat16.h"
 #include "process.h"
 #include "timer.h"
@@ -148,18 +149,19 @@ int l_timespec_to_us(struct process *p, uint64_t uts, int64_t *out_us) {
  * and user code that tags logs/state with getpid() expects one value per
  * process.  gettid() keeps the per-thread number. */
 static int l_core_getpid(struct process *p, struct trap_frame *tf) {
-  struct process *grp = p ? process_group(p) : 0;
-  tf->regs[0] = grp ? (uint64_t)(int64_t)grp->pid : (uint64_t)(int64_t)(-1);
+  int pid = p ? linux_ns_getpid(p) : -1;
+  tf->regs[0] = (uint64_t)(int64_t)pid;
   return 1;
 }
 
 static int l_core_gettid(struct process *p, struct trap_frame *tf) {
-  tf->regs[0] = p ? (uint64_t)(int64_t)p->pid : (uint64_t)(int64_t)(-1);
+  int tid = p ? linux_ns_gettid(p) : -1;
+  tf->regs[0] = (uint64_t)(int64_t)tid;
   return 1;
 }
 
 static int l_core_getppid(struct process *p, struct trap_frame *tf) {
-  tf->regs[0] = p ? (uint64_t)(int64_t)p->parent_pid : 0;
+  tf->regs[0] = p ? (uint64_t)(int64_t)linux_ns_getppid(p) : 0;
   return 1;
 }
 
@@ -172,7 +174,7 @@ static int l_core_getppid(struct process *p, struct trap_frame *tf) {
    thread again (linux_probe_killgrp K7: the group was never reaped). */
 static int l_core_set_tid(struct process *p, struct trap_frame *tf) {
   if (p) p->clear_child_tid = l_arg(tf, 0);
-  tf->regs[0] = p ? (uint64_t)(int64_t)p->pid : 0;
+  tf->regs[0] = p ? (uint64_t)(int64_t)linux_ns_gettid(p) : 0;
   return 1;
 }
 
