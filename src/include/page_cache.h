@@ -69,6 +69,16 @@ uint64_t pcache_obj_size(struct vm_object *obj);
 int pcache_fault_page(struct vm_object *obj, uint64_t page_idx, int for_write,
                       uint64_t *phys_out);
 void pcache_unpin_page(struct vm_object *obj, uint64_t page_idx);
+/* Pin up to `count` already-resident, non-busy pages in [start_pidx, start_pidx+count)
+ * (skipping `skip_idx`) under one pcache_lock hold with zero disk I/O. */
+int pcache_pin_resident_batch(struct vm_object *obj, uint64_t start_pidx,
+                              uint32_t count, uint32_t skip_idx,
+                              uint64_t *out_phys);
+/* Unpin all non-zero entries in `phys[0..count)` plus optional `extra_pidx`
+ * (pass UINT64_MAX if none) under one pcache_lock hold. */
+void pcache_unpin_batch(struct vm_object *obj, uint64_t start_pidx,
+                        uint32_t count, const uint64_t *phys,
+                        uint64_t extra_pidx);
 
 /* Populates page_idx (with PC_BUSY coalescing) and returns frame phys (no pin). */
 int pcache_read_page(struct vm_object *obj, uint64_t page_idx, uint64_t *phys_out);

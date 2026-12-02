@@ -548,6 +548,69 @@ void pcache_unpin_page(struct vm_object *obj, uint64_t page_idx) {
   spinlock_release(&pcache_lock);
 }
 
+int pcache_pin_resident_batch(struct vm_object *obj, uint64_t start_pidx,
+                              uint32_t count, uint32_t skip_idx,
+                              uint64_t *out_phys) {
+  if (!out_phys || count == 0)
+    return 0;
+  for (uint32_t k = 0; k < count; k++)
+    out_phys[k] = 0;
+  if (!pc_ready || !obj)
+    return 0;
+  int pinned = 0;
+  spinlock_acquire(&pcache_lock);
+  if (obj->used && obj->frames && obj->pc_meta) {
+    uint64_t nf = (uint64_t)obj->nr_frames;
+    for (uint32_t k = 0; k < count; k++) {
+      if (k == skip_idx)
+        continue;
+      uint64_t pidx = start_pidx + (uint64_t)k;
+      if (pidx >= nf)
+        break;
+      uint32_t m = obj->pc_meta[pidx];
+      uint64_t fr = obj->frames[pidx];
+      if (!fr || !(m & PC_PAGE_PRESENT) || (m & PC_PAGE_BUSY))
+        continue;
+      if ((m & PC_PIN_MASK) == PC_PIN_MASK)
+        continue;
+      obj->pc_meta[pidx] = (m | PC_PAGE_REF) + PC_PIN_ONE;
+      out_phys[k] = fr;
+      pinned++;
+    }
+  }
+  spinlock_release(&pcache_lock);
+  return pinned;
+}
+
+void pcache_unpin_batch(struct vm_object *obj, uint64_t start_pidx,
+                        uint32_t count, const uint64_t *phys,
+                        uint64_t extra_pidx) {
+  if (!pc_ready || !obj)
+    return;
+  spinlock_acquire(&pcache_lock);
+  if (obj->used && obj->pc_meta) {
+    uint64_t nf = (uint64_t)obj->nr_frames;
+    if (extra_pidx < nf) {
+      uint32_t m = obj->pc_meta[extra_pidx];
+      if ((m & PC_PIN_MASK) >= PC_PIN_ONE)
+        obj->pc_meta[extra_pidx] = m - PC_PIN_ONE;
+    }
+    if (phys) {
+      for (uint32_t k = 0; k < count; k++) {
+        if (!phys[k])
+          continue;
+        uint64_t pidx = start_pidx + (uint64_t)k;
+        if (pidx >= nf)
+          break;
+        uint32_t m = obj->pc_meta[pidx];
+        if ((m & PC_PIN_MASK) >= PC_PIN_ONE)
+          obj->pc_meta[pidx] = m - PC_PIN_ONE;
+      }
+    }
+  }
+  spinlock_release(&pcache_lock);
+}
+
 int pcache_read_page(struct vm_object *obj, uint64_t page_idx, uint64_t *phys_out) {
   return pc_get_or_fill_page(obj, page_idx, 0 /* no pin */, 0, 0, phys_out, 0);
 }

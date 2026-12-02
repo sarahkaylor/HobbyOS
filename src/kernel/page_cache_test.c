@@ -481,6 +481,106 @@ static void test_pcache_concurrent_coalesce_and_blk(void) {
   mock_fs_free();
 }
 
+/* 5. Shared page-cached VM_OBJ_EXT2 text across address spaces + 64 KiB
+ *    resident-only fault-around + mprotect(RW)/COW isolation. */
+static void test_pcache_shared_ext2_text_and_fault_around(void) {
+  tests_run++;
+  uart_puts("  Running test_pcache_shared_ext2_text_and_fault_around...\n");
+  blk_cache_flush_all();
+
+  ASSERT(mock_fs_alloc() == 0);
+  uint32_t mid = pcache_mount_id(&g_mock_mnt);
+  (void)pcache_invalidate_mount(mid, 1);
+  if (ext2v_root_mount())
+    (void)pcache_invalidate_mount(pcache_mount_id(ext2v_root_mount()), 0);
+  (void)pcache_invalidate_mount(PCACHE_DOM_FAT16, 0);
+  (void)pcache_evict_pages((uint64_t)-1);
+  int free0 = frame_free_count();
+
+  for (int pg = 0; pg < 5; pg++) {
+    for (int i = 0; i < FRAME_SIZE; i++)
+      g_mock_fs->disk[pg][i] = (uint8_t)(0xC0 + pg);
+  }
+  g_mock_fs->disk_size = 5 * FRAME_SIZE;
+  uint64_t fkey = ++g_mock_key_seq;
+  struct vm_object *obj = pcache_get(mid, fkey, &g_mock_mnt, 5 * FRAME_SIZE,
+                                     VM_OBJ_EXT2, 1);
+  ASSERT(obj != 0);
+
+  struct process p1, p2;
+  pc_proc_init(&p1, vm_as_create(76), 76);
+  pc_proc_init(&p2, vm_as_create(77), 77);
+  ASSERT(p1.as != 0 && p2.as != 0);
+
+  /* Map as MAP_PRIVATE | PROT_READ | PROT_EXEC (exact ELF .text shape). */
+  EXPECT_EQ(vm_region_insert(p1.as, USER_MMAP_BASE_V2, 5 * FRAME_SIZE,
+                             VM_PROT_READ | VM_PROT_EXEC, VMK_LIB,
+                             VM_MAP_PRIVATE, obj, 0),
+            0);
+  EXPECT_EQ(vm_region_insert(p2.as, USER_MMAP_BASE_V2, 5 * FRAME_SIZE,
+                             VM_PROT_READ | VM_PROT_EXEC, VMK_LIB,
+                             VM_MAP_PRIVATE, obj, 0),
+            0);
+
+  /* Pre-populate pages 0..3 into pcache via p1 exec faults; leave page 4 cold. */
+  const char *why = 0;
+  for (int pg = 0; pg < 4; pg++) {
+    EXPECT_EQ(vm_handle_fault(&p1, USER_MMAP_BASE_V2 + (uint64_t)pg * FRAME_SIZE,
+                              0, 1 /* exec */, &why),
+              0);
+  }
+  EXPECT_EQ((int)g_mock_fs->read_calls, 4);
+
+  uint64_t fr[4];
+  for (int pg = 0; pg < 4; pg++) {
+    fr[pg] = vm_object_peek(obj, (uint64_t)pg * FRAME_SIZE);
+    EXPECT_EQ((fr[pg] != 0), 1);
+    uint64_t l1 = 0;
+    EXPECT_EQ(vm_arch_walk(p1.as, USER_MMAP_BASE_V2 + (uint64_t)pg * FRAME_SIZE, &l1), 0);
+    EXPECT_EQ((vm_arch_leaf_phys(l1) == fr[pg]), 1);
+    EXPECT_EQ(vm_arch_leaf_writable(l1), 0);
+  }
+
+  /* Single exec fault on page 0 in p2 must:
+   *  (a) share the EXACT same physical page-cache frames (zero private copy),
+   *  (b) fault-around already-resident pages 1..3 in the same vm_lock hold,
+   *  (c) perform ZERO extra disk reads and leave non-resident page 4 unmapped! */
+  EXPECT_EQ(vm_handle_fault(&p2, USER_MMAP_BASE_V2, 0, 1 /* exec */, &why), 0);
+  EXPECT_EQ((int)g_mock_fs->read_calls, 4);
+  for (int pg = 0; pg < 4; pg++) {
+    uint64_t l2 = 0;
+    EXPECT_EQ(vm_arch_walk(p2.as, USER_MMAP_BASE_V2 + (uint64_t)pg * FRAME_SIZE, &l2), 0);
+    EXPECT_EQ((vm_arch_leaf_phys(l2) == fr[pg]), 1);
+    EXPECT_EQ(vm_arch_leaf_writable(l2), 0);
+  }
+  EXPECT_EQ((vm_arch_walk(p2.as, USER_MMAP_BASE_V2 + 4 * FRAME_SIZE, 0) != 0), 1);
+
+  /* mprotect(RW) + write fault on p2 page 1 must break COW cleanly without
+   * mutating the shared page-cache frame or p1's mapping. */
+  EXPECT_EQ(vm_mprotect(&p2, USER_MMAP_BASE_V2 + FRAME_SIZE, FRAME_SIZE,
+                        VM_PROT_READ | VM_PROT_WRITE),
+            0);
+  uint64_t l2_pre = 0;
+  EXPECT_EQ(vm_arch_walk(p2.as, USER_MMAP_BASE_V2 + FRAME_SIZE, &l2_pre), 0);
+  EXPECT_EQ(vm_arch_leaf_writable(l2_pre), 0);
+  EXPECT_EQ(vm_handle_fault(&p2, USER_MMAP_BASE_V2 + FRAME_SIZE, 1, 0, &why), 0);
+  uint64_t l2_cow = 0;
+  EXPECT_EQ(vm_arch_walk(p2.as, USER_MMAP_BASE_V2 + FRAME_SIZE, &l2_cow), 0);
+  EXPECT_EQ((vm_arch_leaf_phys(l2_cow) != fr[1]), 1);
+  EXPECT_EQ(vm_arch_leaf_writable(l2_cow), 1);
+  ((volatile uint8_t *)phys_to_virt(vm_arch_leaf_phys(l2_cow)))[0] = 0x33;
+  uint8_t b0 = 0;
+  EXPECT_EQ(pcache_read(obj, FRAME_SIZE, &b0, 1), 1);
+  EXPECT_EQ((int)b0, 0xC1); /* shared cache + p1 untouched */
+
+  vm_as_teardown(p1.as);
+  vm_as_teardown(p2.as);
+  vm_object_unref(obj);
+  (void)pcache_invalidate_mount(mid, 1);
+  EXPECT_EQ(frame_free_count(), free0);
+  mock_fs_free();
+}
+
 void page_cache_test_suite(void) {
   uart_puts("--- Running Unified Page Cache Unit Tests ---\n");
   EXPECT_EQ(pcache_is_ready(), 1);
@@ -488,6 +588,7 @@ void page_cache_test_suite(void) {
   test_pcache_coherence_truncate_sync();
   test_pcache_eviction_and_reclaim();
   test_pcache_concurrent_coalesce_and_blk();
+  test_pcache_shared_ext2_text_and_fault_around();
 }
 
 #endif /* KERNEL_MODE_UNIT_TEST */

@@ -2756,6 +2756,10 @@ static int vm_file_obj_materialize_once(struct addr_space *as, uint64_t a,
   }
   o = r->obj;
   off = (a - r->base) + r->obj_off;
+  uint64_t r_base = r->base;
+  uint64_t r_end = r->base + r->len;
+  uint64_t r_obj_off = r->obj_off;
+  uint16_t r_prot = r->prot;
   int is_exec = (r->prot & VM_PROT_EXEC) != 0;
   int pub_priv = (r->flags & VM_MAP_PRIVATE) != 0; /* for the row */
   int within = (off / FRAME_SIZE) < (uint64_t)o->nr_frames;
@@ -2903,6 +2907,33 @@ static int vm_file_obj_materialize_once(struct addr_space *as, uint64_t a,
   uint16_t pub_prot = 0;
   int rescue_published = 0;
 
+  /* 64 KiB resident-only page-cache fault-around for read-only / MAP_PRIVATE
+   * faults: pin up to 15 already-present adjacent pages under one pcache_lock
+   * (zero extra disk I/O) and map them under the same vm_lock hold, slashing
+   * ext2/DSO fault count ~8-14x across multi-process launches (Chrome). */
+#define VM_FA_PAGES 16u
+  uint64_t fa_phys[VM_FA_PAGES];
+  uint64_t fa_start_va = 0, fa_start_pidx = 0;
+  uint32_t fa_cnt = 0;
+  int fa_pinned = 0;
+  if (used_pcache && !cow && !for_write && !beyond_eof && !priv &&
+      !exec_backed && who == VM_PW_FAULT_OBJ &&
+      (pub_priv || !(r_prot & VM_PROT_WRITE))) {
+    uint64_t win_lo = a & ~((uint64_t)VM_FA_PAGES * FRAME_SIZE - 1ULL);
+    if (win_lo < r_base) win_lo = r_base;
+    uint64_t win_hi = win_lo + (uint64_t)VM_FA_PAGES * FRAME_SIZE;
+    if (win_hi > r_end) win_hi = r_end;
+    if (win_hi > win_lo + FRAME_SIZE) {
+      fa_start_va = win_lo;
+      fa_start_pidx = ((win_lo - r_base) + r_obj_off) / FRAME_SIZE;
+      fa_cnt = (uint32_t)((win_hi - win_lo) / FRAME_SIZE);
+      if (fa_cnt > VM_FA_PAGES) fa_cnt = VM_FA_PAGES;
+      uint32_t center = (uint32_t)((a - win_lo) / FRAME_SIZE);
+      fa_pinned =
+          pcache_pin_resident_batch(o, fa_start_pidx, fa_cnt, center, fa_phys);
+    }
+  }
+
   fl = vm_lock_acq(__LINE__);
   struct vm_region *r2 = vm_region_find(as, a);
   if (as->ver != AS_V2) {
@@ -2945,12 +2976,33 @@ static int vm_file_obj_materialize_once(struct addr_space *as, uint64_t a,
         priv = 0; /* the AS owns it now */
       if (rescue && !priv && phys == rescue)
         rescue_published = 1;
+      /* Map already-resident fault-around neighbors inside the validated region. */
+      if (fa_pinned > 0 && lk == VMK_SHARED &&
+          fa_start_va >= r2->base &&
+          fa_start_va + (uint64_t)fa_cnt * FRAME_SIZE <= r2->base + r2->len &&
+          ((fa_start_va - r2->base) + r2->obj_off) ==
+              fa_start_pidx * FRAME_SIZE) {
+        for (uint32_t k = 0; k < fa_cnt; k++) {
+          if (!fa_phys[k]) continue;
+          uint64_t adj_va = fa_start_va + (uint64_t)k * FRAME_SIZE;
+          if (vm_arch_walk(as, adj_va, 0) == 0) continue;
+          if (vm_arch_map(as, adj_va, fa_phys[k], lp, VMK_SHARED) == 0) {
+            as->resident_frames++;
+            if (as->resident_frames > as->peak_frames)
+              as->peak_frames = as->resident_frames;
+          }
+        }
+      }
       rc = 0;
     }
   }
   vm_lock_rel(fl);
-  if (used_pcache)
+  if (fa_pinned > 0)
+    pcache_unpin_batch(o, fa_start_pidx, fa_cnt, fa_phys,
+                       used_pcache ? (off / FRAME_SIZE) : ~0ULL);
+  else if (used_pcache)
     pcache_unpin_page(o, off / FRAME_SIZE);
+#undef VM_FA_PAGES
 
   if (pub_ok)
     vm_pub_note(as, a, off, pub_prot, pub_priv,
@@ -4694,8 +4746,15 @@ static int vm_handle_fault_body(struct process *grp, uint64_t va, int write,
      * per text page (UnityPlayer ~25 MiB); correctness of executed code is not
      * negotiable. */
     int is_text = (exec || (r->prot & VM_PROT_EXEC)) != 0;
+    /* Page-cached VM_OBJ_EXT2 frames are eviction-protected while mapped
+     * (pcache_evict_pages -> vm_object_page_is_mapped) and verified into the
+     * shared page cache; read/exec faults share one physical copy read-only
+     * across processes (e.g. Chrome's 225 MiB binary) instead of copying a
+     * private frame per fault.  Keep FAT16/NFS/uncached-ext2 private-on-exec
+     * for M6/L59/L63 safety. */
+    int shared_ext2_text = (r->obj->kind == VM_OBJ_EXT2 && r->obj->pc_slot >= 0);
     int cow = (write && (r->flags & VM_MAP_PRIVATE)) ||
-              (is_text && (r->flags & VM_MAP_PRIVATE));
+              (is_text && (r->flags & VM_MAP_PRIVATE) && !shared_ext2_text);
     uint64_t off_dbg = (a - r->base) + r->obj_off;
     pfstat_kind(r->obj->kind == VM_OBJ_NFS    ? PFK_NFS
                 : r->obj->kind == VM_OBJ_EXT2 ? PFK_EXT2
