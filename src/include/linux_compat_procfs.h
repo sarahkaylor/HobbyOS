@@ -6,7 +6,7 @@
 struct file;
 struct process;
 
-/* Gate C1/C2: Linux virtual /proc/* and /etc/resolv.conf provider.
+/* Gate C1/C2: Linux virtual /proc and /etc/resolv.conf provider.
  * Deliberately excludes /proc/self/{fdinfo,status,uid_map,gid_map,setgroups},
  * which belong to the sandbox/cred subsystem. */
 

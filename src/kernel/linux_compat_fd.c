@@ -2099,7 +2099,12 @@ int l_eventfd_read(struct file *f, void *buf, int size) {
     }
     l_efd_drain(&wake);
     poll_notify_obj(&l_efd[slot]); /* C1-k6 round 2: keyed */
-    if (l_copy_to_user(current_process(), (uint64_t)(uintptr_t)buf, &v, 8) != 0) {
+    struct process *rcur = current_process();
+    if (rcur && rcur->is_kernel_process) {
+      uint8_t *dst = (uint8_t *)buf;
+      const uint8_t *src = (const uint8_t *)&v;
+      for (int i = 0; i < 8; i++) dst[i] = src[i];
+    } else if (l_copy_to_user(rcur, (uint64_t)(uintptr_t)buf, &v, 8) != 0) {
       /* Put the value back: the read did not happen. */
       fl = spinlock_acquire_irqsave(&l_efd_lock);
       l_efd[slot].count += v;
@@ -2115,8 +2120,14 @@ int l_eventfd_write(struct file *f, const void *buf, int size) {
   int slot = f->eventfd.slot;
   if (slot < 0 || slot >= L_EVENTFD_SLOTS) return -EBADF;
   uint64_t v = 0;
-  if (l_copy_from_user(current_process(), &v, (uint64_t)(uintptr_t)buf, 8) != 0)
+  struct process *wcur = current_process();
+  if (wcur && wcur->is_kernel_process) {
+    const uint8_t *src = (const uint8_t *)buf;
+    uint8_t *dst = (uint8_t *)&v;
+    for (int i = 0; i < 8; i++) dst[i] = src[i];
+  } else if (l_copy_from_user(wcur, &v, (uint64_t)(uintptr_t)buf, 8) != 0) {
     return -EFAULT;
+  }
   if (v == 0xffffffffffffffffULL) return -EINVAL;
   for (;;) {
     struct pid_mask wake;

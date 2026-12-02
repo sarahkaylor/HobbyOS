@@ -748,9 +748,13 @@ void linux_procfs_test_suite(void) {
   char del_shm[64] = "/dev/shm/c0_shm_test";
   EXPECT_EQ(tmpfs_unlink(del_shm), 0);
 
-  /* 7. /dev/fd/N opens pipe fd (bash process substitution) and /dev/zero reads zeroes. */
+  /* 7. /dev/fd/N opens pipe fd (bash process substitution) and /dev/zero reads zeroes.
+   *    Verify recycled global file slots have cleared f->path (no stale path). */
   int pfd[2];
   EXPECT_EQ(file_pipe(cur, pfd), 0);
+  char stale_chk[32];
+  EXPECT_EQ(file_path_of(cur, pfd[0], stale_chk, sizeof stale_chk), -ENOENT);
+  EXPECT_EQ(file_path_of(cur, pfd[1], stale_chk, sizeof stale_chk), -ENOENT);
   char devfd_path[32];
   int dp = 0;
   pf_s(devfd_path, &dp, (int)sizeof devfd_path, "/dev/fd/");

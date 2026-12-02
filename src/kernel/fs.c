@@ -217,9 +217,10 @@ static struct file *file_alloc(void) {
         f->type = FILE_TYPE_UNINIT;
         f->vfs_mnt = 0;
         /* C1-k4: a recycled slot must not hand its last occupant's status
-           flags (O_NONBLOCK above all) to the next file -- pipe reads and
-           writes honour O_NONBLOCK now. */
+           flags (O_NONBLOCK above all) or stale pathname to the next file --
+           pipe/socket opens rely on path[0] == '\0' for /dev/fd/<N>. */
         f->open_flags = 0;
+        f->path[0] = '\0';
         if (i >= GFT_STATIC) gft_hint = i + 1 - GFT_STATIC;
         spinlock_release(&fs_lock);
         return f;
@@ -3202,6 +3203,14 @@ int file_close(struct process *cur, int fd) {
     spinlock_release_irqrestore(&proc_lock, cflags);
   }
 
+  /* Gate C2 (epoll(7) Q6): auto-remove the closed (fd, g_fd) pair from this
+   * process's epoll interest lists BEFORE g_fd's refcount drops and can be
+   * recycled, so reusing `fd` immediately never returns a stale -EEXIST. */
+  {
+    extern void lt_epoll_on_fd_close(struct process *p, int fd, int g_fd);
+    lt_epoll_on_fd_close(cur, fd, g_fd);
+  }
+
   struct file *f = gfile(g_fd);
   FS_SLOT_CHECK(f);
   /* L57: who closed which fd, and which file description it named. */
@@ -4335,6 +4344,16 @@ int file_fd_type(struct process *p, int fd) {
   struct file *f = gfile(g);
   if (f->type == FILE_TYPE_EMPTY || f->type == FILE_TYPE_UNINIT) return -EBADF;
   return (int)f->type;
+}
+
+int file_fd_gfd(struct process *p, int fd) {
+  p = process_group(p);
+  if (!p || fd < 0 || fd >= MAX_OPEN_FDS) return -1;
+  int g = p->open_fds[fd];
+  if (g < 0 || g >= MAX_GLOBAL_FILES) return -1;
+  struct file *f = gfile(g);
+  if (f->type == FILE_TYPE_EMPTY || f->type == FILE_TYPE_UNINIT) return -1;
+  return g;
 }
 
 int file_read_kbuf(struct process *p, int fd, void *kbuf, int len,

@@ -17,7 +17,7 @@
 struct epoll_et_state {
   uint8_t  armed;        /* 1 = active; 0 = disarmed by EPOLLONESHOT */
   uint8_t  edge_pending; /* 1 after ADD/MOD: first ready state triggers */
-  uint16_t reserved;
+  int16_t  tag;          /* global file slot (g_fd) owning this entry, or -1 */
   uint32_t last_rev;     /* last reported/observed readiness bits (ET) */
   uint32_t last_rx_gen;  /* RX/state generation snapshot at last delivery */
   uint32_t last_tx_gen;  /* TX space-freed generation snapshot at last delivery */
@@ -28,7 +28,7 @@ _Static_assert(sizeof(struct epoll_et_state) == 16, "epoll_et_state is 16B");
 static inline void epoll_et_arm(struct epoll_et_state *st) {
   st->armed = 1;
   st->edge_pending = 1;
-  st->reserved = 0;
+  st->tag = -1;
   st->last_rev = 0;
   st->last_rx_gen = 0;
   st->last_tx_gen = 0;

@@ -767,11 +767,19 @@ static inline void proc_set_free_locked(struct process *q) {
   sched_dequeue(q);
 }
 
+/* M6/L32 & Gate C1/C2 (pidfd): every pid slot carries a non-zero allocation
+ * sequence number so signal diagnostics and pidfd_open/waitid(P_PIDFD) can
+ * detect when a slot has been freed and handed to a new process or thread. */
+static uint32_t pid_alloc_seq[MAX_PROCESSES];
+
 static inline void proc_alloc_leader_locked(struct process *q) {
   if (q->state == PROC_STATE_FREE)
     __atomic_add_fetch(&g_live_proc_count, 1, __ATOMIC_RELAXED);
   q->is_thread = 0;
   q->state = PROC_STATE_ALLOCATED;
+  if (q->pid > 0 && q->pid < MAX_PROCESSES) {
+    if (++pid_alloc_seq[q->pid] == 0) pid_alloc_seq[q->pid] = 1;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1298,13 +1306,6 @@ static int group_claims_pending(struct process *grp, struct process *self) {
   spinlock_release_irqrestore(&proc_lock, flags);
   return pending;
 }
-
-/* M6/L32: every pid slot carries an allocation sequence number so a signal
- * row can say whether the PCB the caller named is the SAME occupant the
- * sender saw, or a slot that has been freed and handed to a new thread.
- * Linux defers a numeric tid's reuse until the kernel's pid space wraps;
- * this table is what proves whether the compat one does. */
-static uint32_t pid_alloc_seq[MAX_PROCESSES];
 
 uint32_t process_slot_seq(int pid) {
   if (pid <= 0 || pid >= MAX_PROCESSES)
@@ -9381,7 +9382,7 @@ static struct process *thread_alloc_common(struct process *caller, int *err) {
   t->sc_hist_at = 0;
 #endif
   t->last_syscall = -1;
-  pid_alloc_seq[pid]++;
+  if (++pid_alloc_seq[pid] == 0) pid_alloc_seq[pid] = 1;
   t->tgid = grp->pid;
   t->is_thread = 1;
   t->live_threads = 0; /* "0 elsewhere" (design section 1) */

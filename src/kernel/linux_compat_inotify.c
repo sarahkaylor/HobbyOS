@@ -845,15 +845,29 @@ void inotify_test_suite(void) {
   ASSERT(pid >= 0);
   struct process *cur = process_get_pcb(pid);
   cur->is_kernel_process = 1;
+  /* Route /tmp through tmpfs (VFS_MNT_LINUX_ONLY) so disk block-cache warming
+   * does not skew the exact ring-frame leak assertion below. */
+  cur->abi_flags |= PROC_FLAG_LINUX_ABI;
   int old_pid = cpu_current_pids[0];
   set_current_process_pid(0, pid);
 
-  /* Warm up tmpfs mount/node table before capturing frame baseline. */
+  /* Warm up tmpfs mount/node table AND lazy global file table / pipe pools
+   * before capturing frame baseline so one-time chunk growth does not mask
+   * or mimic ring-frame leaks. */
   (void)vfs_unlink("/tmp/in_ut/a.txt");
   (void)vfs_unlink("/tmp/in_ut/b.txt");
   (void)vfs_rmdir("/tmp/in_ut/sub");
   (void)vfs_rmdir("/tmp/in_ut");
   EXPECT_EQ(vfs_mkdir_mode("/tmp/in_ut", 0755), 0);
+  {
+    int wp[2];
+    if (file_pipe(cur, wp) == 0) {
+      int wi = l_inotify_sys_init1(cur, L_IN_NONBLOCK);
+      if (wi >= 0) file_close(cur, wi);
+      file_close(cur, wp[0]);
+      file_close(cur, wp[1]);
+    }
+  }
 
   int frames_before = frame_free_count();
   int fds_before = cur->num_open_fds;

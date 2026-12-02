@@ -3418,8 +3418,10 @@ static void test_vm_madv_wipeonfork(void) {
                                  VMK_LIB, VM_MAP_PRIVATE, obj, 0, &obj_va), 0);
   vm_object_unref(obj);
   EXPECT_EQ(vm_madvise(&par, obj_va, FRAME_SIZE, VM_MADV_WIPEONFORK), -EINVAL);
-  /* Unmapped hole -> -ENOMEM; unaligned -> -EINVAL. */
-  EXPECT_EQ(vm_madvise(&par, va + 3 * FRAME_SIZE, FRAME_SIZE, VM_MADV_WIPEONFORK), -ENOMEM);
+  /* Unmapped hole -> -ENOMEM; unaligned -> -EINVAL.
+   * Note: sh and obj_va were allocated immediately after va, so probe a
+   * guaranteed-unmapped hole well above them. */
+  EXPECT_EQ(vm_madvise(&par, va + 0x10000, FRAME_SIZE, VM_MADV_WIPEONFORK), -ENOMEM);
   EXPECT_EQ(vm_madvise(&par, va + 1, FRAME_SIZE, VM_MADV_WIPEONFORK), -EINVAL);
 
   vm_as_teardown(gch.as);
@@ -3450,10 +3452,9 @@ static void test_vm_futex_shared_phys(void) {
   uint64_t va2 = USER_MMAP_BASE_V2 + 0x50000;
   uint64_t va_priv = USER_MMAP_BASE_V2 + 0x90000;
 
-  vm_object_ref(obj);
+  /* vm_region_insert acquires the region's object reference internally. */
   EXPECT_EQ(vm_region_insert(p1.as, va1, 0x2000, VM_PROT_READ | VM_PROT_WRITE,
                              VMK_SHARED, VM_MAP_SHARED, obj, 0), 0);
-  vm_object_ref(obj);
   EXPECT_EQ(vm_region_insert(p2.as, va2, 0x2000, VM_PROT_READ | VM_PROT_WRITE,
                              VMK_SHARED, VM_MAP_SHARED, obj, 0), 0);
   EXPECT_EQ(vm_region_insert(p1.as, va_priv, 0x1000,
