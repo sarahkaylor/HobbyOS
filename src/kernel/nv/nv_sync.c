@@ -111,8 +111,8 @@ static volatile uint64_t g_sync_irq_seq = 0;
 static constexpr int      MAX_SYNC_WAITERS             = 128;
 static constexpr uint64_t SYNC_WAIT_RESTART_WINDOW_US  = 250000ULL;
 static constexpr uint64_t SYNC_WAIT_STALL_LOG_US       = 5000000ULL;
-static constexpr uint64_t SYNC_WAIT_KICK_POLL_US       = 25ULL;
-static constexpr uint64_t SYNC_WAIT_PARK_WAKE_US       = 20000ULL;
+static constexpr uint64_t SYNC_WAIT_KICK_POLL_US       = 150ULL;
+static constexpr uint64_t SYNC_WAIT_PARK_WAKE_US       = 2000ULL;
 static constexpr uint64_t SYNC_WAIT_TIMEOUT_LOG_MIN_US = 1000ULL;
 static constexpr int      SYNC_POLL_PAUSE_ITERS        = 64;
 static constexpr uint32_t SYNC_OOM_LOG_LIMIT           = 8U;
@@ -1456,12 +1456,29 @@ static int check_wait_locked(struct nv_syncobj_table *t, const uint32_t *handles
       }
     }
 
-    if (!sat && hint_out && count == 1U) {
-      hint_out->syncobj_idx = t->handles[handles[0] - 1];
-      hint_out->wake_on_attach = pending_wake_attach;
-      if (pending_fidx > 0 && g_fences[pending_fidx].is_hw) {
-        hint_out->sem_slot = g_fences[pending_fidx].sem_slot;
-        hint_out->sem_target = g_fences[pending_fidx].sem_target;
+    if (!sat && hint_out) {
+      if (count == 1U) {
+        hint_out->syncobj_idx = t->handles[handles[0] - 1];
+        hint_out->wake_on_attach = pending_wake_attach;
+        if (pending_fidx > 0 && g_fences[pending_fidx].is_hw) {
+          hint_out->sem_slot = g_fences[pending_fidx].sem_slot;
+          hint_out->sem_target = g_fences[pending_fidx].sem_target;
+        }
+      } else if (wait_all && pending_fidx > 0 && g_fences[pending_fidx].is_hw) {
+        /*
+         * Multi-handle WAIT_ALL cannot complete until every unsatisfied handle
+         * finishes. Tracking an unsatisfied HW semaphore unlocks both the
+         * lock-free kick-poll and targeted MSI wakeups while keeping
+         * syncobj_idx == 0 and wake_on_attach == 1 so SW signals/attaches on
+         * any handle still wake the waiter immediately.
+         */
+        uint32_t s = g_fences[pending_fidx].sem_slot;
+        uint64_t tgt = g_fences[pending_fidx].sem_target;
+        if (hint_out->sem_slot == 0U ||
+            (hint_out->sem_slot == s && tgt > hint_out->sem_target)) {
+          hint_out->sem_slot = s;
+          hint_out->sem_target = tgt;
+        }
       }
     }
 
@@ -1584,7 +1601,7 @@ int nv_sync_ioctl_wait(struct process *p, struct nv_syncobj_table *t,
       ((uint64_t)timeout_nsec + (NV_SYNC_NS_PER_US - 1ULL)) / NV_SYNC_NS_PER_US;
   if (!is_restart && hint.sem_slot != 0U) {
     /*
-     * Short lock-free kick-poll (up to 25 us) ONLY when waiting on an active
+     * Short lock-free kick-poll (up to 150 us) ONLY when waiting on an active
      * GPU HW semaphore, reading g_sem_virt directly without touching g_obj_lock.
      * Unsubmitted CPU-side waits (sem_slot == 0) park immediately so submitter
      * threads are never starved of CPU or g_obj_lock.

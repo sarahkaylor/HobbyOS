@@ -174,6 +174,31 @@ static void bar_vram_write64(void *ctx, uint64_t pt_phys, int is_sysmem,
   }
 }
 
+static void bar_vram_write64_batch(void *ctx, uint64_t pt_phys, int is_sysmem,
+                                   uint32_t off, const uint64_t *vals,
+                                   uint32_t count) {
+  (void)ctx;
+  if (!vals || count == 0U)
+    return;
+  if (is_sysmem) {
+    volatile uint64_t *dst =
+        (volatile uint64_t *)((uint8_t *)phys_to_virt(pt_phys) + off);
+    for (uint32_t i = 0; i < count; i++)
+      dst[i] = vals[i];
+  } else {
+    /*
+     * Write the entire contiguous PTE run in one PRAMIN window transaction,
+     * followed by a single tail readback so all posted BAR0 writes reach
+     * FB/XBAR before subsequent MMU TLB invalidation.
+     */
+    uint64_t rb = 0;
+    uint32_t bytes = count * (uint32_t)sizeof(uint64_t);
+    nv_pramin_write(pt_phys + off, vals, bytes);
+    nv_pramin_read(pt_phys + off + bytes - (uint32_t)sizeof(uint64_t),
+                   &rb, (uint32_t)sizeof(rb));
+  }
+}
+
 static uint64_t bar_vram_read64(void *ctx, uint64_t pt_phys, int is_sysmem,
                                 uint32_t off) {
   (void)ctx;
@@ -205,6 +230,7 @@ static const struct nv_vmm_pt_ops g_bar_vram_ops = {
   .alloc_pt = bar_vram_alloc_pt,
   .free_pt = bar_vram_free_pt,
   .write64 = bar_vram_write64,
+  .write64_batch = bar_vram_write64_batch,
   .read64 = bar_vram_read64,
   .zero_pt = bar_vram_zero_pt,
   .flush_tlb = bar_flush_tlb,

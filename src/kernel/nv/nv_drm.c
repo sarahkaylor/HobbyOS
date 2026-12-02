@@ -60,7 +60,18 @@ extern void virtio_gpu_x64_nv_present_flush_virtio(uint32_t w, uint32_t h);
 
 static void drm_zero(void *dst, uint64_t len) {
   uint8_t *p = (uint8_t *)dst;
-  for (uint64_t i = 0; i < len; i++) p[i] = 0;
+  while (len && (((uintptr_t)p & 7U) != 0U)) {
+    *p++ = 0;
+    len--;
+  }
+  uint64_t *q = (uint64_t *)p;
+  while (len >= 8U) {
+    *q++ = 0ULL;
+    len -= 8U;
+  }
+  p = (uint8_t *)q;
+  while (len--)
+    *p++ = 0;
 }
 
 static void drm_copy_cstr(char *dst, uint64_t cap, const char *src) {
@@ -300,6 +311,7 @@ struct nv_drm_client {
   struct nv_syncobj_table *syncobjs;
   uint16_t gem_handles[NV_DRM_GEM_MAX]; /* 1-based bo_idx into g_bos, 0=free */
   uint32_t gem_hint;
+  uint32_t gem_max_used; /* 1-based high-water mark: active indices are < gem_max_used */
   struct nv_channel *chans[NV_DRM_CHAN_MAX];
   struct nv_nvif_obj nvif[NV_DRM_NVIF_MAX];
   uint64_t next_nvif_token;
@@ -317,6 +329,7 @@ static spinlock_t g_drm_lock;
 static uint32_t g_next_flink = 1;
 static uint32_t g_bo_hint = 1;
 static uint32_t g_bo_gen = 1;
+static uint32_t g_prime_hint = 0;
 
 static inline uint64_t bo_make_id(uint32_t gen, uint32_t bo_idx) {
   return (((uint64_t)gen) << 32) | (uint64_t)bo_idx;
@@ -331,6 +344,8 @@ static volatile uint64_t g_stat_vmb_4k = 0;
 static volatile uint64_t g_stat_exec_bigp = 0;
 static volatile uint32_t g_stat_exec_maxp = 0;
 static volatile uint64_t g_stat_l2g_bytes = 0;
+static volatile uint64_t g_stat_prime_vram_mmap = 0;
+static volatile uint64_t g_stat_prime_gart_mmap = 0;
 static volatile uint32_t g_gart_contig_skip = 0;
 static volatile uint64_t g_ioctl_cnt[NV_DRM_STAT_CATS];
 static volatile uint64_t g_ioctl_ns[NV_DRM_STAT_CATS];
@@ -391,6 +406,8 @@ static int client_install_bo(struct nv_drm_client *c, uint32_t bo_idx,
     if (c->gem_handles[i] == 0) {
       c->gem_handles[i] = (uint16_t)bo_idx;
       c->gem_hint = (i + 1u) % NV_DRM_GEM_MAX;
+      if (i + 1u > c->gem_max_used)
+        c->gem_max_used = i + 1u;
       bo_get_locked(bo_idx);
       *handle_out = i + 1;
       spinlock_release_irqrestore(&g_drm_lock, fl);
@@ -406,6 +423,20 @@ static int client_install_bo(struct nv_drm_client *c, uint32_t bo_idx,
     }
   }
   return -ENOSPC;
+}
+
+static struct nv_prime_priv *prime_alloc_locked(uint32_t bo_idx) {
+  uint32_t start = g_prime_hint % NV_DRM_PRIME_MAX;
+  for (uint32_t n = 0; n < NV_DRM_PRIME_MAX; n++) {
+    uint32_t i = (start + n) % NV_DRM_PRIME_MAX;
+    if (!g_primes[i].in_use) {
+      g_primes[i].in_use = 1;
+      g_primes[i].bo_idx = bo_idx;
+      g_prime_hint = (i + 1u) % NV_DRM_PRIME_MAX;
+      return &g_primes[i];
+    }
+  }
+  return 0;
 }
 
 /* ---- HBRDP Zero-Copy BO Export & GPU Capability Hooks -------------------- */
@@ -425,15 +456,7 @@ static int nv_drm_hbrdp_export_bo(struct process *p, uint64_t bo_id,
     spinlock_release_irqrestore(&g_drm_lock, fl);
     return -ENOENT;
   }
-  struct nv_prime_priv *pp = 0;
-  for (uint32_t i = 0; i < NV_DRM_PRIME_MAX; i++) {
-    if (!g_primes[i].in_use) {
-      g_primes[i].in_use = 1;
-      g_primes[i].bo_idx = bo_idx;
-      pp = &g_primes[i];
-      break;
-    }
-  }
+  struct nv_prime_priv *pp = prime_alloc_locked(bo_idx);
   if (!pp) {
     spinlock_release_irqrestore(&g_drm_lock, fl);
     return -ENOSPC;
@@ -561,7 +584,9 @@ void nv_drm_release_priv(int kind, void *priv) {
       c->chans[i] = 0;
     }
   }
-  for (uint32_t i = 0; i < NV_DRM_GEM_MAX; i++) {
+  uint32_t gem_lim = c->gem_max_used;
+  if (gem_lim > NV_DRM_GEM_MAX) gem_lim = NV_DRM_GEM_MAX;
+  for (uint32_t i = 0; i < gem_lim; i++) {
     if (c->gem_handles[i]) {
       uint32_t bo_idx = c->gem_handles[i];
       c->gem_handles[i] = 0;
@@ -944,6 +969,10 @@ static int handle_gem_close(struct process *p, struct nv_drm_client *c, uint64_t
   uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
   uint32_t bo_idx = c->gem_handles[gc.handle - 1];
   c->gem_handles[gc.handle - 1] = 0;
+  if (gc.handle == c->gem_max_used) {
+    while (c->gem_max_used > 0u && c->gem_handles[c->gem_max_used - 1u] == 0u)
+      c->gem_max_used--;
+  }
   spinlock_release_irqrestore(&g_drm_lock, fl);
   if (!bo_idx) return -ENOENT;
   bo_put_unlocked(bo_idx);
@@ -1335,6 +1364,8 @@ static void drm_log_telemetry_window(void) {
   uart_puts(" gart_mib="); print_int((int)(nv_gart_used_bytes() >> 20));
   uart_puts(" l2g_mib="); print_int((int)(__atomic_load_n(&g_stat_l2g_bytes, __ATOMIC_RELAXED) >> 20));
   uart_puts(" l2g="); print_int(nv_gart_l2_cached_enabled());
+  uart_puts(" pmap="); print_int((int)__atomic_load_n(&g_stat_prime_vram_mmap, __ATOMIC_RELAXED));
+  uart_puts("/"); print_int((int)__atomic_load_n(&g_stat_prime_gart_mmap, __ATOMIC_RELAXED));
   uart_puts("\n");
 }
 
@@ -2049,15 +2080,7 @@ static int handle_prime(struct process *p, struct nv_drm_client *c,
     uint32_t bo_idx = client_lookup_bo(c, ph.handle);
     if (!bo_idx) return -ENOENT;
     uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
-    struct nv_prime_priv *pp = 0;
-    for (uint32_t i = 0; i < NV_DRM_PRIME_MAX; i++) {
-      if (!g_primes[i].in_use) {
-        g_primes[i].in_use = 1;
-        g_primes[i].bo_idx = bo_idx;
-        pp = &g_primes[i];
-        break;
-      }
-    }
+    struct nv_prime_priv *pp = prime_alloc_locked(bo_idx);
     spinlock_release_irqrestore(&g_drm_lock, fl);
     if (!pp) {
       bo_put_unlocked(bo_idx);
@@ -2095,7 +2118,9 @@ static int handle_prime(struct process *p, struct nv_drm_client *c,
     bo_get_locked(bo_idx);
     /* Match Linux drm_gem_prime_fd_to_handle: return the existing client GEM
      * handle if this DRM client already holds a handle for the same BO. */
-    for (uint32_t i = 0; i < NV_DRM_GEM_MAX; i++) {
+    uint32_t gem_lim = c->gem_max_used;
+    if (gem_lim > NV_DRM_GEM_MAX) gem_lim = NV_DRM_GEM_MAX;
+    for (uint32_t i = 0; i < gem_lim; i++) {
       if (c->gem_handles[i] == (uint16_t)bo_idx) {
         existing = i + 1u;
         break;
@@ -2452,6 +2477,8 @@ static int64_t nv_drm_mmap_inner(struct process *grp, int fd, uint64_t addr,
   uint64_t out_va = 0;
   int rc = 0;
   if (bo->vram_phys) {
+    if (fkind == NV_DRM_FD_PRIME)
+      __atomic_add_fetch(&g_stat_prime_vram_mmap, 1ULL, __ATOMIC_RELAXED);
     for (;;) {
       uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
       if (bo->bar1_mapped) {
@@ -2480,6 +2507,8 @@ static int64_t nv_drm_mmap_inner(struct process *grp, int fd, uint64_t addr,
       rc = nv_bar1_user_map(grp, bo->bar1_cpu_phys + sub_off, rlen,
                             NV_DRM_BAR1_CACHE_WC, addr, flags, &out_va);
   } else {
+    if (fkind == NV_DRM_FD_PRIME)
+      __atomic_add_fetch(&g_stat_prime_gart_mmap, 1ULL, __ATOMIC_RELAXED);
     struct addr_space *as = grp->as;
     uint64_t base = 0;
     if (flags & VM_MAP_FIXED) {

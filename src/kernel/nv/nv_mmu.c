@@ -79,6 +79,8 @@ static constexpr uint32_t NV_MMU_ENTRY_BYTES     = 8U;
 static constexpr uint64_t NV_MMU_VA_TAG_INVALID  = ~0ULL;
 static constexpr uint32_t NV_MMU_LPTI_INVALID    = ~0U;
 static constexpr uint32_t NV_MMU_TLB_POLL_MASK   = 63U; /* service remote shootdowns every 64 iters */
+static constexpr uint32_t NV_MMU_BATCH_PTES      = 64U; /* 512 B stack buffer for batched SPT writes */
+static constexpr uint32_t NV_MMU_BATCH_TLB_POLL_MIN = 16U;
 
 static inline void mmu_tlb_poll(void) {
 #ifndef NV_HOST_TEST
@@ -461,6 +463,7 @@ static void mmu_fill_default_ops(struct nv_vmm_pt_ops *dst,
     dst->alloc_pt = sys_alloc_pt;
     dst->free_pt = sys_free_pt;
     dst->write64 = sys_write64;
+    dst->write64_batch = 0;
     dst->read64 = sys_read64;
     dst->zero_pt = sys_zero_pt;
     dst->flush_tlb = default_flush_tlb;
@@ -483,6 +486,7 @@ int nv_mmu_create_vmm_ver(struct nv_vmm *vmm, uint64_t external_pdb_phys,
   vmm->pd4_cache[0] = 0;
   vmm->pd4_cache[1] = 0;
   vmm->pd4_cache_en = 0;
+  vmm->has_l2_sysmem = 0;
   vmm->rm_vaspace_handle = 0;
   vmm->rm_client = 0;
   vmm->rm_device = 0;
@@ -784,6 +788,8 @@ static int nv_mmu_map_range_locked(struct nv_vmm *vmm, uint64_t gpu_va,
   if ((target == NV_MEM_TARGET_SYSMEM || target == NV_MEM_TARGET_SYSMEM_CACHED) &&
       !gart_bo && !phys_contig)
     return -EINVAL;
+  if (target == NV_MEM_TARGET_SYSMEM_CACHED && !vmm->has_l2_sysmem)
+    __atomic_store_n(&vmm->has_l2_sysmem, 1U, __ATOMIC_RELEASE);
 
   uint64_t cached_pd0_va = NV_MMU_VA_TAG_INVALID;
   uint64_t pd0_phys = 0;
@@ -944,6 +950,51 @@ static int nv_mmu_map_range_locked(struct nv_vmm *vmm, uint64_t gpu_va,
       cached_spt_va = pd0_tag;
       cached_lpti = NV_MMU_LPTI_INVALID;
     }
+    if (vmm->ops.write64_batch) {
+      uint32_t spti = (uint32_t)((va >> NV_MMU_SPT_SHIFT) & NV_MMU_SPT_MASK);
+      uint32_t rem_pages = (uint32_t)((size - off) >> NV_MMU_PAGE_4K_SHIFT);
+      uint32_t spt_avail = NV_MMU_PT_ENTRIES - spti;
+      uint32_t batch = rem_pages < spt_avail ? rem_pages : spt_avail;
+      if (batch > NV_MMU_BATCH_PTES) batch = NV_MMU_BATCH_PTES;
+
+      uint64_t ptes[NV_MMU_BATCH_PTES];
+      ptes[0] = nv_mmu_encode_pte_ver(vmm->mmu_ver, pa, target, kind, ro, priv);
+      for (uint32_t b = 1; b < batch; b++) {
+        uint64_t bpa = 0;
+        if (gart_bo) {
+          bpa = nv_gart_page_phys(
+              gart_bo,
+              (bo_offset + off + ((uint64_t)b << NV_MMU_PAGE_4K_SHIFT)) >>
+                  NV_MMU_PAGE_4K_SHIFT);
+          if (!bpa) return -EINVAL;
+        } else {
+          bpa = pa + ((uint64_t)b << NV_MMU_PAGE_4K_SHIFT);
+        }
+        ptes[b] = nv_mmu_encode_pte_ver(vmm->mmu_ver, bpa, target, kind, ro, priv);
+      }
+      if (cached_lpt_phys) {
+        uint32_t lpti_first = (uint32_t)((va >> NV_MMU_LPT_SHIFT) & NV_MMU_LPT_MASK);
+        uint32_t lpti_last =
+            (uint32_t)(((va + (((uint64_t)batch - 1ULL) << NV_MMU_PAGE_4K_SHIFT)) >>
+                        NV_MMU_LPT_SHIFT) &
+                       NV_MMU_LPT_MASK);
+        for (uint32_t lpti = lpti_first; lpti <= lpti_last; lpti++) {
+          if (lpti != cached_lpti) {
+            uint32_t loff = lpti * NV_MMU_ENTRY_BYTES;
+            if (vmm->ops.read64(vmm->ops_ctx, cached_lpt_phys, cached_lpt_sm, loff) != 0ULL)
+              vmm->ops.write64(vmm->ops_ctx, cached_lpt_phys, cached_lpt_sm, loff, 0ULL);
+            cached_lpti = lpti;
+          }
+        }
+      }
+      vmm->ops.write64_batch(vmm->ops_ctx, cached_spt_phys, cached_spt_sm,
+                             spti * NV_MMU_ENTRY_BYTES, ptes, batch);
+      off += (uint64_t)batch << NV_MMU_PAGE_4K_SHIFT;
+      if (batch >= NV_MMU_BATCH_TLB_POLL_MIN)
+        mmu_tlb_poll();
+      continue;
+    }
+
     if (cached_lpt_phys) {
       uint32_t lpti = (uint32_t)((va >> NV_MMU_LPT_SHIFT) & NV_MMU_LPT_MASK);
       if (lpti != cached_lpti) {
@@ -1107,10 +1158,11 @@ static int nv_mmu_unmap_range_locked(struct nv_vmm *vmm, uint64_t gpu_va,
       continue;
     }
 
+    int has_lpt = pde_is_valid_dir(w0);
     int has_spt = pde_is_valid_dir(w1);
 
     /* Case 2: LPT (64 KiB) */
-    if (pde_is_valid_dir(w0)) {
+    if (has_lpt) {
       uint64_t lpt_phys = pde_to_phys_ver(w0, vmm->mmu_ver, 1);
       int lpt_sm = pde_is_sysmem(w0);
       uint32_t lpti = (uint32_t)((va >> NV_MMU_LPT_SHIFT) & NV_MMU_LPT_MASK);
@@ -1129,6 +1181,24 @@ static int nv_mmu_unmap_range_locked(struct nv_vmm *vmm, uint64_t gpu_va,
       uint64_t spt_phys = pde_to_phys_ver(w1, vmm->mmu_ver, 0);
       int spt_sm = pde_is_sysmem(w1);
       uint32_t spti = (uint32_t)((va >> NV_MMU_SPT_SHIFT) & NV_MMU_SPT_MASK);
+      if (vmm->ops.write64_batch) {
+        uint32_t rem_pages = (uint32_t)(rem >> NV_MMU_PAGE_4K_SHIFT);
+        uint32_t spt_avail = NV_MMU_PT_ENTRIES - spti;
+        if (has_lpt) {
+          /* Stop at the next 64 KiB boundary so Case 2 still clears each LPT slot. */
+          uint32_t to_64k = NV_MMU_SPT_PER_LPT - (spti & (NV_MMU_SPT_PER_LPT - 1U));
+          if (to_64k < spt_avail) spt_avail = to_64k;
+        }
+        uint32_t batch = rem_pages < spt_avail ? rem_pages : spt_avail;
+        if (batch > NV_MMU_BATCH_PTES) batch = NV_MMU_BATCH_PTES;
+        static const uint64_t k_zero_ptes[NV_MMU_BATCH_PTES] = {0};
+        vmm->ops.write64_batch(vmm->ops_ctx, spt_phys, spt_sm,
+                               spti * NV_MMU_ENTRY_BYTES, k_zero_ptes, batch);
+        off += (uint64_t)batch << NV_MMU_PAGE_4K_SHIFT;
+        if (batch >= NV_MMU_BATCH_TLB_POLL_MIN)
+          mmu_tlb_poll();
+        continue;
+      }
       vmm->ops.write64(vmm->ops_ctx, spt_phys, spt_sm,
                        spti * NV_MMU_ENTRY_BYTES, 0ULL);
     }

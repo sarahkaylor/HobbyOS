@@ -2027,7 +2027,9 @@ int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
   struct chan_slot *cs = (struct chan_slot *)ch;
 
   /* Count exact GP entries required so space is reserved atomically up front. */
-  int l2g = (push_count > 0U && nv_gart_l2_cached_enabled());
+  int l2g = (push_count > 0U && nv_gart_l2_cached_enabled() &&
+             (!ch->vmm ||
+              __atomic_load_n(&ch->vmm->has_l2_sysmem, __ATOMIC_ACQUIRE) != 0U));
   int has_hw_waits = 0;
   uint32_t need = 1U; /* Step 3 post-submit kpush (gpget_sem + optional sig/MSI) */
   if (wait_count > 0 && wait_sem_vas && wait_sem_vals) {

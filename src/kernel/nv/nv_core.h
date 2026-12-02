@@ -108,6 +108,9 @@ struct nv_vmm_pt_ops {
   uint64_t (*alloc_pt)(void *ctx, int *is_sysmem);
   void     (*free_pt)(void *ctx, uint64_t phys, int is_sysmem);
   void     (*write64)(void *ctx, uint64_t pt_phys, int is_sysmem, uint32_t off, uint64_t val);
+  /* Optional batched contiguous 64-bit writes within a single 4K table page. */
+  void     (*write64_batch)(void *ctx, uint64_t pt_phys, int is_sysmem, uint32_t off,
+                            const uint64_t *vals, uint32_t count);
   uint64_t (*read64)(void *ctx, uint64_t pt_phys, int is_sysmem, uint32_t off);
   void     (*zero_pt)(void *ctx, uint64_t pt_phys, int is_sysmem);
   void     (*flush_tlb)(void *ctx, uint64_t pdb_phys, int is_sysmem, int is_bar);
@@ -124,6 +127,7 @@ struct nv_vmm {
   int      pdb_sysmem;
   uint64_t pd4_cache[NV_VMM_PD4_SLOTS]; /* Cached VER3 VRAM PD4 entries to avoid PRAMIN walks */
   uint8_t  pd4_cache_en;
+  uint32_t has_l2_sysmem;  /* Non-zero once any NV_MEM_TARGET_SYSMEM_CACHED page is mapped */
   uint32_t rm_vaspace_handle;
   uint32_t rm_client;
   uint32_t rm_device;

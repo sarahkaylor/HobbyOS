@@ -942,6 +942,203 @@ static void test_sync_and_syncobj(void) {
   printf("[PASS] test_sync_and_syncobj\n");
 }
 
+struct batch_pt_ctx {
+  int single_writes;
+  int batch_calls;
+  int batch_ptes;
+  int allocs;
+  int frees;
+};
+
+static uint64_t batch_alloc_pt(void *ctx, int *is_sysmem) {
+  struct batch_pt_ctx *b = (struct batch_pt_ctx *)ctx;
+  uint64_t p = nv_host_frame_alloc_zeroed();
+  if (p) b->allocs++;
+  if (is_sysmem) *is_sysmem = 0;
+  return p;
+}
+
+static void batch_free_pt(void *ctx, uint64_t phys, int is_sysmem) {
+  struct batch_pt_ctx *b = (struct batch_pt_ctx *)ctx;
+  (void)is_sysmem;
+  if (phys) {
+    b->frees++;
+    nv_host_frame_free(phys);
+  }
+}
+
+static void batch_write64(void *ctx, uint64_t pt_phys, int is_sysmem,
+                          uint32_t off, uint64_t val) {
+  struct batch_pt_ctx *b = (struct batch_pt_ctx *)ctx;
+  (void)is_sysmem;
+  b->single_writes++;
+  *(uint64_t *)((uint8_t *)nv_host_phys_to_virt(pt_phys) + off) = val;
+}
+
+static void batch_write64_batch(void *ctx, uint64_t pt_phys, int is_sysmem,
+                                uint32_t off, const uint64_t *vals,
+                                uint32_t count) {
+  struct batch_pt_ctx *b = (struct batch_pt_ctx *)ctx;
+  (void)is_sysmem;
+  assert(count > 0 && (off + count * sizeof(uint64_t)) <= NV_PAGE_4K);
+  b->batch_calls++;
+  b->batch_ptes += (int)count;
+  uint64_t *dst = (uint64_t *)((uint8_t *)nv_host_phys_to_virt(pt_phys) + off);
+  for (uint32_t i = 0; i < count; i++)
+    dst[i] = vals[i];
+}
+
+static uint64_t batch_read64(void *ctx, uint64_t pt_phys, int is_sysmem,
+                             uint32_t off) {
+  (void)ctx;
+  (void)is_sysmem;
+  return *(uint64_t *)((uint8_t *)nv_host_phys_to_virt(pt_phys) + off);
+}
+
+static void batch_zero_pt(void *ctx, uint64_t pt_phys, int is_sysmem) {
+  (void)ctx;
+  (void)is_sysmem;
+  memset(nv_host_phys_to_virt(pt_phys), 0, NV_PAGE_4K);
+}
+
+static void batch_flush_tlb(void *ctx, uint64_t pdb_phys, int is_sysmem, int is_bar) {
+  (void)ctx;
+  (void)pdb_phys;
+  (void)is_sysmem;
+  (void)is_bar;
+}
+
+static void test_mmu_batched_spt_and_l2_flag(void) {
+  int start_frames = host_live_frames;
+  struct batch_pt_ctx b = {0};
+  struct nv_vmm_pt_ops ops = {
+    .alloc_pt = batch_alloc_pt,
+    .free_pt = batch_free_pt,
+    .write64 = batch_write64,
+    .write64_batch = batch_write64_batch,
+    .read64 = batch_read64,
+    .zero_pt = batch_zero_pt,
+    .flush_tlb = batch_flush_tlb,
+  };
+
+  struct nv_vmm vmm;
+  assert(nv_mmu_create_vmm_ver(&vmm, 0, 0, 1 /* is_bar */, 0,
+                               NV_MMU_VER2, &ops, &b) == 0);
+  assert(vmm.has_l2_sysmem == 0U);
+
+  /* Map 8 MiB + 7*4K starting at an unaligned 4K offset crossing 5 PD0 spans. */
+  constexpr uint64_t VA_BASE = 0x00103000ULL;
+  constexpr uint64_t PA_BASE = 0x20003000ULL;
+  constexpr uint32_t NPAGES  = 2055U;
+  constexpr uint64_t MAP_LEN = (uint64_t)NPAGES * NV_PAGE_4K;
+
+  assert(nv_mmu_map_range(&vmm, VA_BASE, MAP_LEN, NV_PAGE_4K,
+                          NV_MEM_TARGET_VRAM, PA_BASE, 0, 0,
+                          MMU_KIND_GENERIC_VRAM, 0, 0) == 0);
+  assert(vmm.has_l2_sysmem == 0U);
+  assert(b.batch_ptes == (int)NPAGES);
+  /* 64-entry batches across 5 PD0 spans need <= 40 calls vs 2055 unbatched. */
+  assert(b.batch_calls > 0 && b.batch_calls <= 40);
+
+  uint64_t lpte = 0, lpa = 0;
+  uint32_t lpg = 0;
+  int lsys = -1;
+  for (uint32_t i = 0; i < NPAGES; i += 17U) {
+    uint64_t va = VA_BASE + (uint64_t)i * NV_PAGE_4K;
+    assert(nv_mmu_lookup_pte(&vmm, va, &lpte, &lpa, &lpg, &lsys) == 0);
+    assert(lpg == NV_PAGE_4K && lsys == 0 && lpa == PA_BASE + (uint64_t)i * NV_PAGE_4K);
+  }
+  /* Check exact first and last page. */
+  assert(nv_mmu_lookup_pte(&vmm, VA_BASE + MAP_LEN - NV_PAGE_4K,
+                           &lpte, &lpa, &lpg, &lsys) == 0);
+  assert(lpa == PA_BASE + MAP_LEN - NV_PAGE_4K);
+
+  /* Unmap pure-SPT span: must batch clears and leave every page unmapped. */
+  int calls_before_unmap = b.batch_calls;
+  int ptes_before_unmap = b.batch_ptes;
+  assert(nv_mmu_unmap_range(&vmm, VA_BASE, MAP_LEN) == 0);
+  assert(b.batch_ptes - ptes_before_unmap == (int)NPAGES);
+  assert((b.batch_calls - calls_before_unmap) <= 40);
+  assert(nv_mmu_lookup_pte(&vmm, VA_BASE, &lpte, &lpa, &lpg, &lsys) == -ENOENT);
+  assert(nv_mmu_lookup_pte(&vmm, VA_BASE + MAP_LEN - NV_PAGE_4K,
+                           &lpte, &lpa, &lpg, &lsys) == -ENOENT);
+
+  /* Mixed LPT + SPT: map 2x64K LPT, overwrite first 64K with batched 4K SPT,
+   * then unmap across both 64K slots and confirm adjacent LPT is also cleared
+   * while a 3rd LPT slot stays intact. */
+  constexpr uint64_t VA_MIX  = 0x02000000ULL;
+  constexpr uint64_t PA_LPT  = 0x30000000ULL;
+  constexpr uint64_t PA_SPT  = 0x40000000ULL;
+  assert(nv_mmu_map_range(&vmm, VA_MIX, 3ULL * NV_PAGE_64K, NV_PAGE_64K,
+                          NV_MEM_TARGET_VRAM, PA_LPT, 0, 0, 0, 0, 0) == 0);
+  assert(nv_mmu_map_range(&vmm, VA_MIX, NV_PAGE_64K, NV_PAGE_4K,
+                          NV_MEM_TARGET_VRAM, PA_SPT, 0, 0, 0, 0, 0) == 0);
+  assert(nv_mmu_lookup_pte(&vmm, VA_MIX + 5ULL * NV_PAGE_4K,
+                           &lpte, &lpa, &lpg, &lsys) == 0);
+  assert(lpg == NV_PAGE_4K && lpa == PA_SPT + 5ULL * NV_PAGE_4K);
+  assert(nv_mmu_lookup_pte(&vmm, VA_MIX + NV_PAGE_64K,
+                           &lpte, &lpa, &lpg, &lsys) == 0);
+  assert(lpg == NV_PAGE_64K && lpa == PA_LPT + NV_PAGE_64K);
+
+  assert(nv_mmu_unmap_range(&vmm, VA_MIX, 2ULL * NV_PAGE_64K) == 0);
+  assert(nv_mmu_lookup_pte(&vmm, VA_MIX, &lpte, &lpa, &lpg, &lsys) == -ENOENT);
+  assert(nv_mmu_lookup_pte(&vmm, VA_MIX + NV_PAGE_64K, &lpte, &lpa, &lpg, &lsys) == -ENOENT);
+  assert(nv_mmu_lookup_pte(&vmm, VA_MIX + 2ULL * NV_PAGE_64K,
+                           &lpte, &lpa, &lpg, &lsys) == 0);
+  assert(lpg == NV_PAGE_64K && lpa == PA_LPT + 2ULL * NV_PAGE_64K);
+
+  /* has_l2_sysmem stays 0 for uncached SYSMEM, flips to 1 for SYSMEM_CACHED. */
+  assert(nv_mmu_map_range(&vmm, 0x04000000ULL, NV_PAGE_4K, NV_PAGE_4K,
+                          NV_MEM_TARGET_SYSMEM, 0x50000000ULL, 0, 0, 0, 0, 0) == 0);
+  assert(vmm.has_l2_sysmem == 0U);
+  assert(nv_mmu_map_range(&vmm, 0x04001000ULL, NV_PAGE_4K, NV_PAGE_4K,
+                          NV_MEM_TARGET_SYSMEM_CACHED, 0x50001000ULL, 0, 0, 0, 0, 0) == 0);
+  assert(vmm.has_l2_sysmem == 1U);
+
+  nv_mmu_destroy_vmm(&vmm);
+  assert(b.frees == b.allocs);
+  assert(host_live_frames == start_frames);
+
+  /* Multi-handle WAIT_ALL with two HW semaphores (same slot + second slot). */
+  struct nv_syncobj_table *tbl = nv_syncobj_table_create();
+  assert(tbl != 0);
+  uint32_t h1 = 0, h2 = 0, h3 = 0;
+  assert(nv_sync_ioctl_create(tbl, 0, &h1) == 0);
+  assert(nv_sync_ioctl_create(tbl, 0, &h2) == 0);
+  assert(nv_sync_ioctl_create(tbl, 0, &h3) == 0);
+
+  uint64_t sva1 = 0, sva2 = 0;
+  uint32_t slot1 = 0, slot2 = 0;
+  assert(nv_sync_alloc_sem_slot(&sva1, &slot1) == 0);
+  assert(nv_sync_alloc_sem_slot(&sva2, &slot2) == 0);
+  assert(nv_sync_attach_fence(tbl, h1, 0, slot1, 10ULL) == 0);
+  assert(nv_sync_attach_fence(tbl, h2, 0, slot1, 20ULL) == 0);
+  assert(nv_sync_attach_fence(tbl, h3, 0, slot2, 5ULL) == 0);
+
+  uint32_t hs[3] = { h1, h2, h3 };
+  uint32_t first = 99U;
+  /* Partial progress: h1 done, h2 & h3 pending -> WAIT_ALL times out. */
+  nv_sync_write_sem(slot1, 10ULL);
+  assert(nv_sync_ioctl_wait(0, tbl, hs, 0, 3U, 0, NV_DRM_SYNCOBJ_WAIT_ALL,
+                            0, &first) == -ETIME);
+  /* WAIT_ANY succeeds immediately with h1 (index 0). */
+  assert(nv_sync_ioctl_wait(0, tbl, hs, 0, 3U, 0, 0, 0, &first) == 0);
+  assert(first == 0U);
+  /* Advance slot1 to 20, slot2 still 0 -> WAIT_ALL still times out. */
+  nv_sync_write_sem(slot1, 20ULL);
+  assert(nv_sync_ioctl_wait(0, tbl, hs, 0, 3U, 0, NV_DRM_SYNCOBJ_WAIT_ALL,
+                            0, &first) == -ETIME);
+  /* Advance slot2 to 5 -> WAIT_ALL succeeds! */
+  nv_sync_write_sem(slot2, 5ULL);
+  assert(nv_sync_ioctl_wait(0, tbl, hs, 0, 3U, 0, NV_DRM_SYNCOBJ_WAIT_ALL,
+                            0, &first) == 0);
+
+  nv_sync_free_sem_slot(slot1);
+  nv_sync_free_sem_slot(slot2);
+  nv_syncobj_table_destroy(tbl);
+  printf("[PASS] test_mmu_batched_spt_and_l2_flag\n");
+}
+
 static void test_rtx6000_ada_ecc_and_dmabuf_abi(void) {
   /* PCI ID constants */
   assert(NV_VENDOR_NVIDIA == 0x10DEU);
@@ -996,6 +1193,7 @@ int main(void) {
   test_mmu_ver3_mixed_vram_pd4();
   test_mmu_ver3_rebar_bar1();
   test_sync_and_syncobj();
+  test_mmu_batched_spt_and_l2_flag();
   test_rtx6000_ada_ecc_and_dmabuf_abi();
   printf("ALL nv_core_test PASSED!\n");
   return 0;
