@@ -2,7 +2,7 @@
 #ifndef HOBBYOS_DDX_H
 #define HOBBYOS_DDX_H
 
-#define HB_INPUT_POLL_MS_DEFAULT 10
+#define HB_INPUT_POLL_MS_DEFAULT 2
 
 /* hbinput.c */
 extern int hbInputPollMs;

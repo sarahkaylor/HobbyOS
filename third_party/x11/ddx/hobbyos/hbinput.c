@@ -280,9 +280,9 @@ hbButton(int button, Bool down)
 
     if (!dev || !dev->public.on)
         return;
-    if (hbRelPacket)
+    if (hbRelDx || hbRelDy)
         hbFlushRel();
-    else
+    if (!hbRelPacket)
         hbFlushMotion();
     valuator_mask_zero(&mask);
     QueuePointerEvents(dev, down ? ButtonPress : ButtonRelease, button,
@@ -326,10 +326,9 @@ hbHandleEvent(const struct hb_input_event *ev)
     switch (ev->type) {
     case HB_EV_SYN:
         if (ev->code == 0) {
-            if (hbRelPacket)
-                hbFlushRel();
-            else
-                hbFlushMotion();
+            /* Coalesce consecutive pure-motion packets within a single
+             * hbDrainInput() batch: leave hbMotionPending / (hbRelDx,hbRelDy)
+             * queued until a non-motion event or the end of the drain batch. */
             hbRelPacket = FALSE;
         }
         break;
@@ -344,6 +343,8 @@ hbHandleEvent(const struct hb_input_event *ev)
         }
         if (ev->code > 0 && ev->code + HB_MIN_KEYCODE <= HB_MAX_KEYCODE &&
             ev->value != 2 && hbKeyboard && hbKeyboard->public.on) {
+            if (hbRelDx || hbRelDy)
+                hbFlushRel();
             hbFlushMotion();
             QueueKeyboardEvents(hbKeyboard, ev->value ? KeyPress : KeyRelease,
                                 ev->code + HB_MIN_KEYCODE);
@@ -352,11 +353,15 @@ hbHandleEvent(const struct hb_input_event *ev)
     case HB_EV_REL:
         switch (ev->code) {
         case HB_REL_X:
+            if (!hbRelPacket && hbMotionPending)
+                hbFlushMotion();
             hbRelPacket = TRUE;
             hbMotionPending = FALSE;
             hbRelDx += ev->value;
             break;
         case HB_REL_Y:
+            if (!hbRelPacket && hbMotionPending)
+                hbFlushMotion();
             hbRelPacket = TRUE;
             hbMotionPending = FALSE;
             hbRelDy += ev->value;
@@ -373,6 +378,8 @@ hbHandleEvent(const struct hb_input_event *ev)
         break;
     case HB_EV_ABS: {
         int v = hbClamp(ev->value, 0, HB_ABS_MAX);
+        if (!hbRelPacket && (hbRelDx || hbRelDy))
+            hbFlushRel();
         /* ABS spans the whole framebuffer (the glass); the screen may be
          * smaller after a RandR mode set (top-left aligned), hbSetPos clamps. */
         if (ev->code == HB_ABS_X)
@@ -438,10 +445,13 @@ hbDrainInput(void)
             hbHandleEvent(&evs[i]);
         total += n;
     } while (n == 64 && total < 4096);
-    /* A packet cut by the batch limit is finished by its own SYN later;
-     * only absolute motion is flushed early (it is idempotent). */
-    if (!hbRelPacket)
+    /* A relative packet cut by the batch limit is finished by its own SYN
+     * later; completed relative/absolute motion bursts flush once here. */
+    if (!hbRelPacket) {
+        if (hbRelDx || hbRelDy)
+            hbFlushRel();
         hbFlushMotion();
+    }
     hbInputEvents += total;
     return total;
 }

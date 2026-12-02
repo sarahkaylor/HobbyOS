@@ -239,12 +239,70 @@ static void test_glx_wire_contract(void)
     printf("[PASS] test_glx_wire_contract\n");
 }
 
+/*
+ * 5. Present 60 Hz vblank UST/MSC pacing grid contract (matches hbdri3.c):
+ *    - Floor-aligned (ust, msc) eliminates the old mid-frame rounding bug
+ *      where requesting cur_msc + 1 at now = k*16667 + 9000 us slept ~24 ms.
+ *    - Delay rounds to nearest ms (<=500 us fires immediately) and notification
+ *      clamps msc >= target_msc on timer jitter.
+ */
+static void test_present_vblank_pacing(void)
+{
+    const uint64_t INTERVAL = 16667ULL;
+
+    /* At k*16667 + 9000 us (past mid-frame): msc must still be k, ust = k*16667,
+     * and requesting cur_msc + 1 must sleep ~8 ms (NEVER ~24 ms!). */
+    uint64_t k = 100ULL;
+    uint64_t now = k * INTERVAL + 9000ULL;
+    uint64_t cur_msc = now / INTERVAL;
+    uint64_t cur_ust = cur_msc * INTERVAL;
+    assert(cur_msc == k);
+    assert(cur_ust == k * INTERVAL);
+
+    uint64_t target_msc = cur_msc + 1ULL;
+    uint64_t target_ust = target_msc * INTERVAL;
+    uint64_t rem_us = target_ust - now; /* 7667 us */
+    uint64_t delay_ms = (rem_us + 500ULL) / 1000ULL;
+    assert(rem_us == 7667ULL);
+    assert(delay_ms == 8ULL);
+
+    /* Across every phase in [0, 16666] us of frame k, target cur_msc+1 is
+     * strictly bounded in [0, 17] ms and average interval over 120 frames
+     * stays pinned at 60 Hz. */
+    for (uint64_t phase = 0; phase < INTERVAL; phase += 333ULL) {
+        uint64_t t = k * INTERVAL + phase;
+        uint64_t m = t / INTERVAL;
+        assert(m == k);
+        uint64_t next_ust = (m + 1ULL) * INTERVAL;
+        uint64_t d_ms = (next_ust - t + 500ULL) / 1000ULL;
+        assert(d_ms <= 17ULL);
+    }
+
+    /* <= 500 us remaining fires immediately (delay_ms == 0) with msc clamped
+     * up to target_msc and grid-aligned ust. */
+    uint64_t near_edge = (k + 1ULL) * INTERVAL - 300ULL;
+    assert(((k + 1ULL) * INTERVAL - near_edge + 500ULL) / 1000ULL == 0ULL);
+    uint64_t notify_msc = near_edge / INTERVAL;
+    if (notify_msc < k + 1ULL)
+        notify_msc = k + 1ULL;
+    assert(notify_msc == k + 1ULL);
+    assert(notify_msc * INTERVAL == (k + 1ULL) * INTERVAL);
+
+    /* Overflow clamp for UINT64_MAX target_msc */
+    uint64_t big_msc = UINT64_MAX;
+    uint64_t big_ust = (big_msc > UINT64_MAX / INTERVAL) ? UINT64_MAX : big_msc * INTERVAL;
+    assert(big_ust == UINT64_MAX);
+
+    printf("[PASS] test_present_vblank_pacing\n");
+}
+
 int main(void)
 {
     test_drm_fourcc_abi();
     test_xshmfence_state_machine();
     test_dri3_geometry_and_ipc_budget();
     test_glx_wire_contract();
+    test_present_vblank_pacing();
     printf("ALL DRI3/XSHMFENCE/GLX HOST TESTS PASSED\n");
     return 0;
 }

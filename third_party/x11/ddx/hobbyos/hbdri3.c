@@ -86,6 +86,7 @@ typedef struct {
     struct xorg_list list;
     ScreenPtr        screen;
     uint64_t         event_id;
+    uint64_t         target_msc;
     OsTimerPtr       timer;
 } HbPresentVblankRec, *HbPresentVblankPtr;
 
@@ -466,15 +467,42 @@ hbPresentGetCrtc(WindowPtr window)
     return rr->crtcs[0];
 }
 
+static inline uint64_t
+hbPresentMscToUst(uint64_t msc)
+{
+    return (msc > UINT64_MAX / HB_PRESENT_INTERVAL_US)
+               ? UINT64_MAX
+               : msc * HB_PRESENT_INTERVAL_US;
+}
+
+static inline void
+hbPresentCalcUstMsc(uint64_t now_us, CARD64 *ust, CARD64 *msc)
+{
+    uint64_t cur_msc = now_us / HB_PRESENT_INTERVAL_US;
+    *msc = cur_msc;
+    *ust = cur_msc * HB_PRESENT_INTERVAL_US;
+}
+
+static inline uint64_t
+hbPresentVblankDelayMs(uint64_t now_us, uint64_t target_msc)
+{
+    uint64_t target_ust = hbPresentMscToUst(target_msc);
+    uint64_t rem_us, delay_ms;
+
+    if (target_ust <= now_us)
+        return 0ULL;
+    rem_us = target_ust - now_us;
+    delay_ms = (rem_us + 500ULL) / 1000ULL;
+    if (delay_ms > (uint64_t)UINT32_MAX)
+        delay_ms = (uint64_t)UINT32_MAX;
+    return delay_ms;
+}
+
 static int
 hbPresentGetUstMsc(RRCrtcPtr crtc, CARD64 *ust, CARD64 *msc)
 {
-    uint64_t now;
-
     (void)crtc;
-    now = GetTimeInMicros();
-    *ust = now;
-    *msc = (now + HB_PRESENT_INTERVAL_US / 2ULL) / HB_PRESENT_INTERVAL_US;
+    hbPresentCalcUstMsc(GetTimeInMicros(), ust, msc);
     return Success;
 }
 
@@ -483,6 +511,7 @@ hbPresentVblankTimer(OsTimerPtr timer, CARD32 time, void *arg)
 {
     HbPresentVblankPtr vb = (HbPresentVblankPtr)arg;
     uint64_t event_id = vb->event_id;
+    uint64_t target_msc = vb->target_msc;
     CARD64 ust = 0, msc = 0;
 
     (void)timer;
@@ -494,6 +523,10 @@ hbPresentVblankTimer(OsTimerPtr timer, CARD32 time, void *arg)
     free(vb);
 
     hbPresentGetUstMsc(NULL, &ust, &msc);
+    if (msc < target_msc) {
+        msc = target_msc;
+        ust = hbPresentMscToUst(target_msc);
+    }
     present_event_notify(event_id, ust, msc);
     return 0;
 }
@@ -503,7 +536,7 @@ hbPresentQueueVblank(RRCrtcPtr crtc, uint64_t event_id, uint64_t msc)
 {
     ScreenPtr pScreen;
     HbDri3ScreenPrivPtr sp;
-    uint64_t target_ust, now, delay_ms;
+    uint64_t now, delay_ms;
     HbPresentVblankPtr vb;
 
     if (!crtc || !crtc->pScreen)
@@ -513,32 +546,25 @@ hbPresentQueueVblank(RRCrtcPtr crtc, uint64_t event_id, uint64_t msc)
     if (!sp)
         return BadMatch;
 
-    target_ust = (msc > UINT64_MAX / HB_PRESENT_INTERVAL_US)
-                     ? UINT64_MAX
-                     : msc * HB_PRESENT_INTERVAL_US;
     now = GetTimeInMicros();
-    if (target_ust <= now) {
-        CARD64 cur_ust = 0, cur_msc = 0;
-        hbPresentGetUstMsc(crtc, &cur_ust, &cur_msc);
-        present_event_notify(event_id, cur_ust, cur_msc);
-        return Success;
-    }
-
-    delay_ms = (target_ust - now) / 1000ULL;
+    delay_ms = hbPresentVblankDelayMs(now, msc);
     if (delay_ms == 0) {
         CARD64 cur_ust = 0, cur_msc = 0;
-        hbPresentGetUstMsc(crtc, &cur_ust, &cur_msc);
+        hbPresentCalcUstMsc(now, &cur_ust, &cur_msc);
+        if (cur_msc < msc) {
+            cur_msc = msc;
+            cur_ust = hbPresentMscToUst(msc);
+        }
         present_event_notify(event_id, cur_ust, cur_msc);
         return Success;
     }
-    if (delay_ms > (uint64_t)UINT32_MAX)
-        delay_ms = (uint64_t)UINT32_MAX;
 
     vb = calloc(1, sizeof(*vb));
     if (!vb)
         return BadAlloc;
     vb->screen = pScreen;
     vb->event_id = event_id;
+    vb->target_msc = msc;
     vb->timer = TimerSet(NULL, 0, (CARD32)delay_ms, hbPresentVblankTimer, vb);
     if (!vb->timer) {
         free(vb);

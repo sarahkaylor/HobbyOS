@@ -100,8 +100,9 @@ typedef struct {
     uint32_t *fb;               /* SYS_MAP_FB mapping (shared by both screens) */
     int fbStride;               /* fb row pitch in pixels */
     int fbWidth, fbHeight;      /* real framebuffer size */
-    void *shadow;               /* fb's drawing target */
+    void *shadow;               /* fb's drawing target (NULL when directFb active) */
     int shadowStride;           /* bytes */
+    Bool directFb;              /* screen 0 depth 24 draws directly into scr->fb */
     int maxWidth, maxHeight;    /* shadow allocation = largest RandR size */
     int viewWidth, viewHeight;  /* RandR CRTC mode: the part on the glass
                                  * (top-left aligned, 1:1); 0 = CRTC off */
@@ -273,10 +274,24 @@ static void
 hbPresentFull(ScreenPtr pScreen)
 {
     HbScreenRec *scr = hbScreenOf(pScreen);
+    PixmapPtr pix;
+    const unsigned char *srcBase;
+    int srcStride;
+    Bool direct;
     int x, y, w, h;
 
-    if (!scr || !scr->fb || !scr->shadow)
+    if (!scr || !scr->fb)
         return;
+    pix = pScreen ? pScreen->GetScreenPixmap(pScreen) : NULL;
+    srcBase = (pix && pix->devPrivate.ptr)
+                  ? (const unsigned char *) pix->devPrivate.ptr
+                  : (const unsigned char *) scr->shadow;
+    srcStride = (pix && pix->devKind > 0) ? pix->devKind : scr->shadowStride;
+    if (!srcBase)
+        return;
+    direct = (scr->depth != 8 &&
+              srcBase == (const unsigned char *) scr->fb &&
+              srcStride == scr->fbStride * 4);
     hbVisible(scr, &w, &h);
     if (scr->depth != 8 && (w < scr->fbWidth || h < scr->fbHeight)) {
         /* A RandR mode smaller than the glass: black around it. */
@@ -294,17 +309,18 @@ hbPresentFull(ScreenPtr pScreen)
             memset(scr->fb + (size_t) y * scr->fbStride, 0,
                    (size_t) scr->fbWidth * 4);
     }
-    for (y = 0; y < h; y++) {
-        uint32_t *dst = scr->fb + (size_t) y * scr->fbStride;
-        const unsigned char *src = (const unsigned char *) scr->shadow +
-                                   (size_t) y * scr->shadowStride;
+    if (!direct) {
+        for (y = 0; y < h; y++) {
+            uint32_t *dst = scr->fb + (size_t) y * scr->fbStride;
+            const unsigned char *src = srcBase + (size_t) y * srcStride;
 
-        if (scr->depth == 8) {
-            for (x = 0; x < w; x++)
-                dst[x] = scr->palette[src[x]];
+            if (scr->depth == 8) {
+                for (x = 0; x < w; x++)
+                    dst[x] = scr->palette[src[x]];
+            }
+            else
+                memcpy(dst, src, (size_t) w * 4);
         }
-        else
-            memcpy(dst, src, (size_t) w * 4);
     }
     flush_fb();
     hbFlushCount++;
@@ -320,10 +336,11 @@ hbShadowUpdate(ScreenPtr pScreen, shadowBufPtr pBuf)
     PixmapPtr pix = pBuf->pPixmap;
     const unsigned char *src = pix->devPrivate.ptr;
     int srcStride = pix->devKind;
+    Bool direct;
     struct hb_fb_rect32 rects[HB_FLUSH_MAX_RECTS];
     int n = 0, i;
 
-    if (!scr || !scr->fb || nbox <= 0)
+    if (!scr || !scr->fb || !src || nbox <= 0)
         return;
     /* Only the current owner is on the glass.  The damage region is emptied by
      * shadowRedisplay() after this returns, so dropping a frame here consumes
@@ -332,17 +349,15 @@ hbShadowUpdate(ScreenPtr pScreen, shadowBufPtr pBuf)
         return;
     if (scr->depth == 8)
         hbLoadPalette(pScreen);
+    direct = (scr->depth != 8 &&
+              src == (const unsigned char *) scr->fb &&
+              srcStride == scr->fbStride * 4);
     int visW, visH;
     hbVisible(scr, &visW, &visH);
 
-    /* L89: price the present.  The shadow->fb copy is cheap per byte; what
-     * is not cheap is the number of damage boxes, because each one is a row
-     * loop and every 32 of them is another SYS_FLUSH_FB_RECTS batch, and the
-     * kernel turns each rect into a synchronous TRANSFER_TO_HOST_2D +
-     * RESOURCE_FLUSH.  HB_PRESPROF=1 in the server's environment prints one
-     * [HBX] row per 16 presents: mean ms, mean damage boxes, mean pixels
-     * copied and the batches issued, which is the split between "the copy"
-     * and "the present commands". */
+    /* L89: price the present.  HB_PRESPROF=1 in the server's environment prints
+     * one [HBX] row per 16 presents: mean ms, mean damage boxes, mean pixels
+     * and batches issued. */
     static int presprof = -1;
     static unsigned long long hbx_n, hbx_ms, hbx_boxes, hbx_px, hbx_batches;
     int hbx_t0 = 0;
@@ -355,8 +370,9 @@ hbShadowUpdate(ScreenPtr pScreen, shadowBufPtr pBuf)
     if (presprof)
         hbx_t0 = hbNowMs();
 
-    /* Many tiny boxes: present their extents instead (one copy, one rect). */
-    if (nbox > 4 * HB_FLUSH_MAX_RECTS) {
+    /* Coalesce >32 damage boxes to extents so every X11 redraw issues at most
+     * one SYS_FLUSH_FB_RECTS syscall (and one HBRDP capture frame). */
+    if (nbox > HB_FLUSH_MAX_RECTS) {
         box = RegionExtents(damage);
         nbox = 1;
     }
@@ -372,20 +388,22 @@ hbShadowUpdate(ScreenPtr pScreen, shadowBufPtr pBuf)
         if (x1 >= x2 || y1 >= y2)
             continue;
         hbx_px_frame += (unsigned long long) (x2 - x1) * (unsigned long long) (y2 - y1);
-        for (y = y1; y < y2; y++) {
-            uint32_t *dst = scr->fb + (size_t) y * scr->fbStride + x1;
+        if (!direct) {
+            for (y = y1; y < y2; y++) {
+                uint32_t *dst = scr->fb + (size_t) y * scr->fbStride + x1;
 
-            if (scr->depth == 8) {
-                /* one byte per pixel: expand the index through the palette */
-                const unsigned char *src8 = src + (size_t) y * srcStride + x1;
-                int npix = x2 - x1;
+                if (scr->depth == 8) {
+                    /* one byte per pixel: expand the index through the palette */
+                    const unsigned char *src8 = src + (size_t) y * srcStride + x1;
+                    int npix = x2 - x1;
 
-                while (npix-- > 0)
-                    *dst++ = scr->palette[*src8++];
+                    while (npix-- > 0)
+                        *dst++ = scr->palette[*src8++];
+                }
+                else
+                    memcpy(dst, src + (size_t) y * srcStride + (size_t) x1 * 4,
+                           (size_t) (x2 - x1) * 4);
             }
-            else
-                memcpy(dst, src + (size_t) y * srcStride + (size_t) x1 * 4,
-                       (size_t) (x2 - x1) * 4);
         }
         rects[n].x = x1;
         rects[n].y = y1;
@@ -799,6 +817,46 @@ hbScanoutPoll(void)
  * loop pass, before the per-screen shadow block handlers.  Two state
  * transitions to notice: a screen-1 window appeared (game takes the glass) or
  * the last one went away (desktop takes it back, in full). */
+/* When screen 0 uses direct-to-FB, lazily snapshot scr->fb into a shadow
+ * buffer before :0.1 (depth 8) takes over the glass so background desktop
+ * draws do not touch :0.1's framebuffer, and restore direct-to-FB on exit. */
+static void
+hbDesktopDetachDirectFb(ScreenPtr pDesktop)
+{
+    HbScreenRec *scr = hbScreenOf(pDesktop);
+    PixmapPtr pix;
+    size_t bytes;
+
+    if (!scr || !scr->directFb || scr->shadow || !scr->fb)
+        return;
+    pix = pDesktop->GetScreenPixmap(pDesktop);
+    if (!pix)
+        return;
+    bytes = (size_t) scr->shadowStride * (size_t) scr->maxHeight;
+    scr->shadow = malloc(bytes);
+    if (!scr->shadow)
+        return;
+    memcpy(scr->shadow, scr->fb, bytes);
+    pDesktop->ModifyPixmapHeader(pix, -1, -1, -1, -1,
+                                 scr->shadowStride, scr->shadow);
+}
+
+static void
+hbDesktopReattachDirectFb(ScreenPtr pDesktop)
+{
+    HbScreenRec *scr = hbScreenOf(pDesktop);
+    PixmapPtr pix;
+
+    if (!scr || !scr->directFb || !scr->shadow || !scr->fb)
+        return;
+    pix = pDesktop->GetScreenPixmap(pDesktop);
+    if (pix)
+        pDesktop->ModifyPixmapHeader(pix, -1, -1, -1, -1,
+                                     scr->shadowStride, scr->fb);
+    free(scr->shadow);
+    scr->shadow = NULL;
+}
+
 static void
 hbOwnershipPoll(void *blockData, void *timeout)
 {
@@ -813,6 +871,7 @@ hbOwnershipPoll(void *blockData, void *timeout)
     pWin = hbViewableChild(pGame);
 
     if (pWin && !hbSecondActive) {
+        hbDesktopDetachDirectFb(pDesktop);
         hbSecondActive = TRUE;
         hbOwner = pGame->myNum;
         hbPresentFull(pGame);
@@ -825,6 +884,7 @@ hbOwnershipPoll(void *blockData, void *timeout)
         hbSecondActive = FALSE;
         hbOwner = pDesktop->myNum;
         hbPresentFull(pDesktop);
+        hbDesktopReattachDirectFb(pDesktop);
         ErrorF("hobbyos: present -> screen %d\n", pDesktop->myNum);
         hbUngrabKeyboard();
         hbKeyboardRelease();
@@ -1146,9 +1206,25 @@ hbScreenInit(ScreenPtr pScreen, int argc, char **argv)
     }
     scr->viewWidth = scr->viewHeight = -1;     /* hbRandRInit sets them */
     scr->shadowStride = PixmapBytePad(scr->maxWidth, scr->depth);
-    scr->shadow = calloc((size_t) scr->shadowStride, scr->maxHeight);
-    if (!scr->shadow)
-        return FALSE;
+    {
+        const char *dfbe = getenv("HB_DIRECT_FB");
+        Bool allowDirect = (!dfbe || dfbe[0] != '0');
+        scr->directFb = (allowDirect &&
+                         scr->screenNum == 0 && scr->depth == 24 &&
+                         scr->maxWidth == scr->fbWidth &&
+                         scr->maxHeight == scr->fbHeight &&
+                         scr->fbStride == scr->fbWidth &&
+                         scr->shadowStride == scr->fbStride * 4);
+    }
+    if (scr->directFb) {
+        scr->shadow = NULL;
+        memset(scr->fb, 0, (size_t) scr->shadowStride * (size_t) scr->maxHeight);
+    }
+    else {
+        scr->shadow = calloc((size_t) scr->shadowStride, scr->maxHeight);
+        if (!scr->shadow)
+            return FALSE;
+    }
 
     /* miSetVisualTypesAndMasks/miSetPixmapDepths feed a global list that
      * InitVisuals CONSUMES (and clears) for the screen being initialised, so
@@ -1170,9 +1246,9 @@ hbScreenInit(ScreenPtr pScreen, int argc, char **argv)
      * bpp argument is the SCREEN's bits per pixel, not the depth: depth 24
      * runs at 32 bpp (B8G8R8A8), and fbScreenInit rejects a non-power-of-two
      * bpp (Ones(24) != 1) -- passing scr->depth here is a fatal error.
-     * The stride argument is maxWidth (the shadow's row length). */
-    if (!fbScreenInit(pScreen, scr->shadow, scr->width,
-                      scr->height, dpi, dpi,
+     * The stride argument is maxWidth (the shadow/fb row length). */
+    if (!fbScreenInit(pScreen, scr->directFb ? (void *) scr->fb : scr->shadow,
+                      scr->width, scr->height, dpi, dpi,
                       scr->maxWidth, scr->depth == 8 ? 8 : 32))
         return FALSE;
     if (hbRender && !fbPictureInit(pScreen, 0, 0))
@@ -1227,9 +1303,10 @@ hbScreenInit(ScreenPtr pScreen, int argc, char **argv)
                    scr->width, scr->height, scr->fbWidth, scr->fbHeight,
                    scr->fbStride);
     }
-    LogMessage(X_INFO, "hobbyos: screen %d %dx%d depth %d (fb %dx%d pitch %d px)\n",
+    LogMessage(X_INFO, "hobbyos: screen %d %dx%d depth %d (fb %dx%d pitch %d px, %s)\n",
                pScreen->myNum, scr->width, scr->height, scr->depth,
-               scr->fbWidth, scr->fbHeight, scr->fbStride);
+               scr->fbWidth, scr->fbHeight, scr->fbStride,
+               scr->directFb ? "direct-fb" : "shadow");
     return TRUE;
 }
 
