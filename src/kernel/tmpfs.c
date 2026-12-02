@@ -546,6 +546,88 @@ int tmpfs_obj_write(struct vm_object *o, uint64_t off, const void *ubuf,
   return r;
 }
 
+static int t_obj_read_kbuf_locked(struct vm_object *o, uint64_t size,
+                                  uint64_t off, void *kbuf, int n) {
+  if (n <= 0 || off >= size) return 0;
+  if ((uint64_t)n > size - off) n = (int)(size - off);
+  uint8_t *dst = (uint8_t *)kbuf;
+  int done = 0;
+  while (done < n) {
+    uint64_t pos = off + (uint64_t)done;
+    uint64_t pg = pos & ~(uint64_t)(FRAME_SIZE - 1);
+    int in = (int)(pos - pg);
+    int take = FRAME_SIZE - in;
+    if (take > n - done) take = n - done;
+    uint64_t fr = o ? vm_object_peek(o, pg) : 0;
+    if (fr) {
+      const uint8_t *src = (const uint8_t *)(T_KVA(fr) + in);
+      for (int k = 0; k < take; k++) dst[done + k] = src[k];
+    } else {
+      for (int k = 0; k < take; k++) dst[done + k] = 0;
+    }
+    done += take;
+  }
+  return done;
+}
+
+static int t_obj_write_kbuf_locked(struct vm_object *o, uint64_t off,
+                                   const void *kbuf, int n) {
+  if (n <= 0) return 0;
+  if (vm_object_get_seals(o) & VM_SEAL_WRITE) return -EPERM;
+  uint64_t old = vm_object_size(o);
+  uint64_t end = off + (uint64_t)n;
+  if (end < off || end > TMPFS_MAX_FILE) return -EFBIG;
+  if (end > old) {
+    int tr = vm_object_truncate(o, end);
+    if (tr) return tr == -EINVAL ? -EFBIG : tr;
+  }
+  const uint8_t *src = (const uint8_t *)kbuf;
+  int done = 0;
+  int err = 0;
+  while (done < n) {
+    uint64_t pos = off + (uint64_t)done;
+    uint64_t pg = pos & ~(uint64_t)(FRAME_SIZE - 1);
+    int in = (int)(pos - pg);
+    int take = FRAME_SIZE - in;
+    if (take > n - done) take = n - done;
+    uint64_t fr = vm_object_peek(o, pg);
+    if (!fr) {
+      uint64_t nf = frame_alloc_zeroed();
+      if (!nf) { err = -ENOSPC; break; }
+      fr = vm_object_install_page(o, pg, nf);
+      if (!fr) { err = -ENOSPC; break; }
+    }
+    uint8_t *dst = (uint8_t *)(T_KVA(fr) + in);
+    for (int k = 0; k < take; k++) dst[k] = src[done + k];
+    done += take;
+  }
+  if (done < n && end > old) {
+    uint64_t keep = off + (uint64_t)done;
+    if (keep < old) keep = old;
+    (void)vm_object_truncate(o, keep);
+  }
+  return done > 0 ? done : err;
+}
+
+int tmpfs_obj_read_kbuf(struct vm_object *o, uint64_t off, void *kbuf, int n) {
+  if (!o) return 0;
+  if (t_init_once() != 0) return -ENOMEM;
+  t_lock_acquire();
+  int r = t_obj_read_kbuf_locked(o, vm_object_size(o), off, kbuf, n);
+  t_lock_release();
+  return r;
+}
+
+int tmpfs_obj_write_kbuf(struct vm_object *o, uint64_t off, const void *kbuf,
+                         int n) {
+  if (!o) return -EINVAL;
+  if (t_init_once() != 0) return -ENOMEM;
+  t_lock_acquire();
+  int r = t_obj_write_kbuf_locked(o, off, kbuf, n);
+  t_lock_release();
+  return r;
+}
+
 int tmpfs_obj_truncate(struct vm_object *o, uint64_t len) {
   if (!o) return -EINVAL;
   if (len > TMPFS_MAX_FILE) return -EINVAL;
@@ -759,6 +841,66 @@ int tmpfs_write(struct file *f, const void *ubuf, int size) {
     if (r == 0) r = t_obj_write_locked(n->obj, off, (uint64_t)(uintptr_t)ubuf, size);
     if (r > 0) {
       f->tmpfs.cursor = off + (uint64_t)r;
+      n->size = vm_object_size(n->obj);
+      n->mtime = n->ctime = t_now();
+    }
+  }
+  t_lock_release();
+  if (r > 0) {
+    t_dcache_inv_abs(f->path);
+    if (f->path[0] == '/') vfs_notify_event(f->path, VFS_EV_MODIFY, 0);
+  }
+  return r;
+}
+
+int tmpfs_read_kbuf(struct file *f, void *kbuf, int size, int64_t *pos) {
+  if (f->type == FILE_TYPE_TMPFSDIR) return -EISDIR;
+  if ((f->open_flags & T_O_ACCMODE) == T_O_WRONLY) return -EBADF;
+  if (size <= 0) return 0;
+  if (pos && *pos < 0) return -EINVAL;
+  t_lock_acquire();
+  int i = t_file_node(f);
+  int r;
+  if (i < 0) {
+    r = -EBADF;
+  } else {
+    struct tnode *n = &T[i];
+    uint64_t off = pos ? (uint64_t)*pos : f->tmpfs.cursor;
+    r = t_obj_read_kbuf_locked(n->obj, n->size, off, kbuf, size);
+    if (r > 0) {
+      if (pos) *pos = (int64_t)(off + (uint64_t)r);
+      else f->tmpfs.cursor = off + (uint64_t)r;
+      n->atime = t_now();
+    }
+  }
+  t_lock_release();
+  return r;
+}
+
+int tmpfs_write_kbuf(struct file *f, const void *kbuf, int size, int64_t *pos) {
+  if (f->type == FILE_TYPE_TMPFSDIR) return -EISDIR;
+  int acc = f->open_flags & T_O_ACCMODE;
+  if (acc != T_O_WRONLY && acc != T_O_RDWR) return -EBADF;
+  if (size <= 0) return 0;
+  if (pos && *pos < 0) return -EINVAL;
+  t_lock_acquire();
+  int i = t_file_node(f);
+  int r;
+  if (i < 0) {
+    r = -EBADF;
+  } else {
+    struct tnode *n = &T[i];
+    uint64_t off = pos ? (uint64_t)*pos
+                       : ((f->open_flags & T_O_APPEND) ? n->size : f->tmpfs.cursor);
+    r = 0;
+    if (!n->obj) {
+      n->obj = vm_object_create(VM_OBJ_MEMFD, 0);
+      if (!n->obj) r = -ENOSPC;
+    }
+    if (r == 0) r = t_obj_write_kbuf_locked(n->obj, off, kbuf, size);
+    if (r > 0) {
+      if (pos) *pos = (int64_t)(off + (uint64_t)r);
+      else f->tmpfs.cursor = off + (uint64_t)r;
       n->size = vm_object_size(n->obj);
       n->mtime = n->ctime = t_now();
     }

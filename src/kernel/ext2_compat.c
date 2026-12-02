@@ -428,7 +428,8 @@ static int e2c_statfs(struct process *p, struct trap_frame *tf) {
 static int e2c_fstatfs(struct process *p, struct trap_frame *tf) {
   int k = file_fd_is_ext2(p, (int)l_argi(tf, 0));
   if (k < 0) return ret(tf, -EBADF);
-  return ret(tf, statfs_out(p, l_arg(tf, 1), k));
+  if (k == 0) return 0; /* not ext2: let l_tab_proc answer with accurate f_type */
+  return ret(tf, statfs_out(p, l_arg(tf, 1), 1));
 }
 
 /* ---- access ---------------------------------------------------------------- */

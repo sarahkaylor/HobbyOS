@@ -946,6 +946,12 @@ struct ho_rusage {
 /* C1-k5: getrusage(2) totals (who: 0 SELF, -1 CHILDREN, 1 THREAD); CPU time
  * in ru_utime (docs/cp-k5.md §4).  O(1), no lock. */
 void process_rusage(struct process *p, int who, struct ho_rusage *ru);
+/* Gate C1/C2: waitid child probe/reap helper (which: 0=P_ALL, 1=P_PID, 2=P_PGID;
+ * options: WNOHANG=1, WEXITED=4, WNOWAIT=0x01000000). Returns 1 if a child matched
+ * and exited, 0 if matching children are still alive, -ECHILD if none exist. */
+int process_waitid_try(struct process *caller, int which, int upid,
+                       uint32_t pid_seq, int options, int *out_pid,
+                       int *out_status, struct ho_rusage *out_ru);
 
 /* W2-5: waitpid(2) + a rusage out-param.  Same pid/status/options
  * semantics as process_waitpid -- the rusage pointer rides tf->regs[3]

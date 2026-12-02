@@ -67,6 +67,11 @@ int tmpfs_open(char *abs, int flags, int mode, struct file *f);
 void tmpfs_close(struct file *f); /* last close of the description */
 int tmpfs_read(struct file *f, void *ubuf, int size);
 int tmpfs_write(struct file *f, const void *ubuf, int size);
+int tmpfs_read_kbuf(struct file *f, void *kbuf, int size, int64_t *pos);
+int tmpfs_write_kbuf(struct file *f, const void *kbuf, int size, int64_t *pos);
+int tmpfs_obj_read_kbuf(struct vm_object *o, uint64_t off, void *kbuf, int n);
+int tmpfs_obj_write_kbuf(struct vm_object *o, uint64_t off, const void *kbuf,
+                         int n);
 int64_t tmpfs_size(struct file *f);
 int tmpfs_ftruncate(struct file *f, int64_t len);
 int tmpfs_fstat(struct file *f, struct k_stat *st);

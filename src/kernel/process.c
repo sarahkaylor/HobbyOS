@@ -1663,6 +1663,7 @@ static void group_teardown(struct process *grp, uint64_t code) {
      switches away -- process_still_running() guards it. */
   proc_reap_parked_locked();
   spinlock_release_irqrestore(&proc_lock, flags);
+  poll_notify(); /* wake pidfd poll/epoll and waitid waiters */
 }
 
 /* C1-thr: CYCLIC pid allocation (Linux alloc_pid: increasing, wrapping).
@@ -4745,6 +4746,7 @@ void process_kill_group_sig(struct process *p, int sig) {
      third-party-kill wakeup gap this design closes. */
   reap_deliver_locked(p);
   spinlock_release_irqrestore(&proc_lock, flags);
+  poll_notify(); /* wake pidfd poll/epoll and waitid waiters */
 
   /* GB-161: the anchor is EXITED, but a CPU that was running it still claims
      the pid in cpu_current_pids until its own next trap enters schedule().  If
@@ -6739,6 +6741,54 @@ static int process_wait_common(struct trap_frame *tf, int want_pid,
   /* Unreachable while blocked: the wake path re-enters user space
      directly, it never returns through this handler. */
   return 0;
+}
+
+/* Gate C1/C2: non-blocking waitid probe/reap under proc_lock.
+ * which: 0=P_ALL, 1=P_PID, 2=P_PGID.
+ * options: WEXITED(4), WNOWAIT(0x01000000).
+ * Returns: 1 if an exited matching child was found (reaped unless WNOWAIT),
+ *          0 if matching children exist but none have exited yet,
+ *         -ECHILD if no matching children exist. */
+int process_waitid_try(struct process *caller, int which, int upid,
+                       uint32_t pid_seq, int options, int *out_pid,
+                       int *out_status, struct ho_rusage *out_ru) {
+  if (!caller) return -EINVAL;
+  struct process *grp = process_group(caller);
+  if (!grp) return -EINVAL;
+
+  uint64_t flags = spinlock_acquire_irqsave(&proc_lock);
+  int has_match = 0;
+  for (int i = 0; i < MAX_PROCESSES; i++) {
+    struct process *p = &proc_table[i];
+    if (p->state == PROC_STATE_FREE || p->is_thread)
+      continue;
+    if (p->parent_pid != grp->pid)
+      continue;
+    if (which == 1 /* P_PID */) {
+      if (p->pid != upid) continue;
+      if (pid_seq != 0 && pid_alloc_seq[p->pid] != pid_seq) continue;
+    } else if (which == 2 /* P_PGID */) {
+      if (p->pid != upid && grp->pid != upid) continue;
+    }
+    has_match = 1;
+    if (p->state == PROC_STATE_EXITED && (options & 4 /* WEXITED */)) {
+      if (out_pid) *out_pid = p->pid;
+      if (out_status) *out_status = p->exit_status;
+      if (out_ru) ho_rusage_fill(out_ru, p);
+      if (!(options & 0x01000000 /* WNOWAIT */)) {
+        ru_reap_charge_locked(grp, p);
+        sched_dequeue(p);
+        p->state = PROC_STATE_FREE;
+        p->exit_status = 0;
+        if (!process_still_running(i))
+          proc_release_mem_locked(p);
+      }
+      spinlock_release_irqrestore(&proc_lock, flags);
+      return 1;
+    }
+  }
+  spinlock_release_irqrestore(&proc_lock, flags);
+  return has_match ? 0 : -ECHILD;
 }
 
 /**

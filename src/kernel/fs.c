@@ -28,8 +28,6 @@
 #include "virtio_snd.h"
 #include "hbrdp.h"
 
-#define FILE_TYPE_HBRDP ((file_type_t)(FILE_TYPE_PROCINFO + 1))
-
 /* C1-k5 (docs/cp-k5.md §1): the system-wide open-file table is MAX_GLOBAL_FILES
  * (16384 on x86_64) slots.  One slot is ~1.2 KiB (path[VFS_PATH_MAX]), so a
  * static array would add ~19 MiB of BSS -- most of the ~25 MiB the x86_64
@@ -1909,6 +1907,12 @@ int file_fail_errno(struct process *p, int fd) {
   return EBADF;
 }
 
+static volatile int g_pidfd_live = 0;
+
+int file_pidfd_live(void) {
+  return __atomic_load_n(&g_pidfd_live, __ATOMIC_ACQUIRE);
+}
+
 int file_poll_keybit(struct process *p, int fd) {
   p = process_group(p);
   if (!p || fd < 0 || fd >= MAX_OPEN_FDS) return 64;
@@ -1931,7 +1935,8 @@ int file_poll_keybit(struct process *p, int fd) {
     return tk ? poll_key_bit(tk) : 64;
   }
   if (f->type == FILE_TYPE_UNIXSOCK || f->type == FILE_TYPE_SIGNALFD ||
-      f->type == FILE_TYPE_SOCKET || f->type == FILE_TYPE_DEVNULL)
+      f->type == FILE_TYPE_SOCKET || f->type == FILE_TYPE_DEVNULL ||
+      f->type == FILE_TYPE_PIDFD)
     return 64;
   if (f->type == FILE_TYPE_DEVSND) return poll_key_bit(linux_snd_poll_key()); /* C4-audio */
   if (f->type == FILE_TYPE_DRM) {
@@ -2115,6 +2120,17 @@ static int f1_probe_fd_ex(struct process *p, int fd, int *r, int *w, int *e,
     if (ik) fs_poll_bloom_note(1ull << poll_key_bit(ik));
     if (rx_gen) *rx_gen = l_inotify_rx_gen(f->inotify.slot);
     if (l_inotify_ready(f->inotify.slot)) *r = 1;
+    return 0;
+  }
+  if (f->type == FILE_TYPE_PIDFD) {
+    fs_poll_bloom_note(POLL_KEYLESS_BIT);
+    struct process *t = process_get_pcb(f->pidfd.pid);
+    uint32_t cur_seq = process_slot_seq(f->pidfd.pid);
+    int dead = (!t || (f->pidfd.seq != 0 && cur_seq != f->pidfd.seq) ||
+                t->state == PROC_STATE_FREE || t->state == PROC_STATE_EXITED ||
+                t->state == PROC_STATE_THREAD_DONE);
+    if (dead) *r = 1;
+    if (rx_gen) *rx_gen = dead ? 1u : 0u;
     return 0;
   }
   return -1;
@@ -2783,6 +2799,7 @@ int file_stat_fd(struct process *p, int fd, struct k_stat *st, int *errp) {
   case FILE_TYPE_EVENTFD:
   case FILE_TYPE_SIGNALFD: /* C1-k6: an anon inode, like eventfd */
   case FILE_TYPE_INOTIFY:  /* Gate C2: anon inode */
+  case FILE_TYPE_PIDFD:    /* Gate C1/C2: pidfd anon inode */
   case FILE_TYPE_NTSYNC:   /* C2-ntsync: objects are anon inodes on Linux */
     k_stat_fill(st, K_DEV_DEVFS, (unsigned long)g_fd + 0x200000, 0600, 0);
     return 0;
@@ -3165,6 +3182,8 @@ int file_close(struct process *cur, int fd) {
       l_signalfd_count(-1); /* C1-k6 */
     } else if (f->type == FILE_TYPE_INOTIFY) {
       inotify_last = f->inotify.slot;
+    } else if (f->type == FILE_TYPE_PIDFD) {
+      __atomic_fetch_sub(&g_pidfd_live, 1, __ATOMIC_ACQ_REL);
     } else if (f->type == FILE_TYPE_NTSYNC) {
       ntsync_file_release(f); /* C2-ntsync: takes only the driver's lock */
     } else if (f->type == FILE_TYPE_SOCKET) {
@@ -3374,6 +3393,8 @@ void fs_close_global(int g_fd) {
       l_signalfd_count(-1); /* C1-k6 */
     } else if (f->type == FILE_TYPE_INOTIFY) {
       inotify_last = f->inotify.slot;
+    } else if (f->type == FILE_TYPE_PIDFD) {
+      __atomic_fetch_sub(&g_pidfd_live, 1, __ATOMIC_ACQ_REL);
     } else if (f->type == FILE_TYPE_NTSYNC) {
       ntsync_file_release(f); /* C2-ntsync: takes only the driver's lock */
     } else if (f->type == FILE_TYPE_SOCKET) {
@@ -3682,6 +3703,8 @@ int file_read(struct process *cur, int fd, void *buf, int size, struct trap_fram
   } else if (f->type == FILE_TYPE_INOTIFY) {
     extern int l_inotify_read(struct file *f, void *buf, int size);
     return l_inotify_read(f, buf, size); /* Gate C2 */
+  } else if (f->type == FILE_TYPE_PIDFD) {
+    return -EINVAL;
   } else if (f->vfs_mnt && f->vfs_mnt->ops && f->vfs_mnt->ops->read) {
     int rr = f->vfs_mnt->ops->read(f->vfs_mnt, f, buf, size);
     if (f->type == FILE_TYPE_NFS && rr == -EIO) {
@@ -3883,7 +3906,7 @@ int file_write(struct process *cur, int fd, const void *buf, int size, struct tr
   } else if (f->type == FILE_TYPE_EVENTFD) {
     extern int l_eventfd_write(struct file *f, const void *buf, int size);
     return l_eventfd_write(f, buf, size);
-  } else if (f->type == FILE_TYPE_INOTIFY) {
+  } else if (f->type == FILE_TYPE_INOTIFY || f->type == FILE_TYPE_PIDFD) {
     return -EINVAL;
   } else if (f->vfs_mnt && f->vfs_mnt->ops && f->vfs_mnt->ops->write) {
     int wr = f->vfs_mnt->ops->write(f->vfs_mnt, f, buf, size);
@@ -3988,7 +4011,8 @@ int file_fd_notifies(struct process *p, int fd) {
   return t == FILE_TYPE_PIPE || t == FILE_TYPE_UNIXSOCK ||
          t == FILE_TYPE_EVENTFD || t == FILE_TYPE_DEVNULL ||
          t == FILE_TYPE_SIGNALFD || t == FILE_TYPE_INOTIFY ||
-         t == FILE_TYPE_TIMERFD || t == FILE_TYPE_HBRDP;
+         t == FILE_TYPE_PIDFD || t == FILE_TYPE_TIMERFD ||
+         t == FILE_TYPE_HBRDP;
 }
 
 /**
@@ -4164,6 +4188,162 @@ int file_inotify_slot(struct process *p, int fd) {
   if (f->type == FILE_TYPE_EMPTY || f->type == FILE_TYPE_UNINIT) return -EBADF;
   if (f->type != FILE_TYPE_INOTIFY) return -EINVAL;
   return f->inotify.slot;
+}
+
+/* Gate C1/C2: pidfd(2) creation and lookup.  Always O_CLOEXEC per Linux ABI. */
+int file_pidfd_create(struct process *cur, int target_pid, int flags) {
+  cur = process_group(cur);
+  if (!cur || cur->num_open_fds >= MAX_OPEN_FDS) return -EMFILE;
+  if (target_pid <= 0 || target_pid >= MAX_PROCESSES) return -EINVAL;
+  struct file *f = file_alloc();
+  if (!f) return -ENFILE;
+  f->type = FILE_TYPE_PIDFD;
+  f->pidfd.pid = target_pid;
+  f->pidfd.seq = process_slot_seq(target_pid);
+  f->open_flags = (uint32_t)(flags & 0x800); /* PIDFD_NONBLOCK == O_NONBLOCK */
+  f->path[0] = '\0';
+  int ufd = fd_install_cloexec(cur, f, 1);
+  if (ufd < 0) {
+    f->type = FILE_TYPE_EMPTY;
+    f->ref_count = 0;
+    return -EMFILE;
+  }
+  __atomic_fetch_add(&g_pidfd_live, 1, __ATOMIC_ACQ_REL);
+  return ufd;
+}
+
+int file_pidfd_pid(struct process *p, int fd, uint32_t *seq_out) {
+  p = process_group(p);
+  if (!p || fd < 0 || fd >= MAX_OPEN_FDS) return -EBADF;
+  int g = p->open_fds[fd];
+  if (g < 0 || g >= MAX_GLOBAL_FILES) return -EBADF;
+  struct file *f = gfile(g);
+  if (f->type == FILE_TYPE_EMPTY || f->type == FILE_TYPE_UNINIT) return -EBADF;
+  if (f->type != FILE_TYPE_PIDFD) return -EINVAL;
+  if (seq_out) *seq_out = f->pidfd.seq;
+  return f->pidfd.pid;
+}
+
+int file_fd_type(struct process *p, int fd) {
+  p = process_group(p);
+  if (!p || fd < 0 || fd >= MAX_OPEN_FDS) return -EBADF;
+  int g = p->open_fds[fd];
+  if (g < 0 || g >= MAX_GLOBAL_FILES) return -EBADF;
+  struct file *f = gfile(g);
+  if (f->type == FILE_TYPE_EMPTY || f->type == FILE_TYPE_UNINIT) return -EBADF;
+  return (int)f->type;
+}
+
+int file_read_kbuf(struct process *p, int fd, void *kbuf, int len,
+                   int64_t *off, struct trap_frame *tf) {
+  if (len <= 0) return 0;
+  if (off && *off < 0) return -EINVAL;
+  struct process *pg = process_group(p);
+  if (!pg || fd < 0 || fd >= MAX_OPEN_FDS) return -EBADF;
+  int g = pg->open_fds[fd];
+  if (g < 0 || g >= MAX_GLOBAL_FILES) return -EBADF;
+  struct file *f = gfile(g);
+  if (f->type == FILE_TYPE_EMPTY || f->type == FILE_TYPE_UNINIT) return -EBADF;
+  if (f->type == FILE_TYPE_TMPFS)
+    return tmpfs_read_kbuf(f, kbuf, len, off);
+  if (f->type == FILE_TYPE_MEMFD) {
+    ylock_acquire(&f->lock);
+    uint64_t at = off ? (uint64_t)*off : f->memfd.cursor;
+    int r = tmpfs_obj_read_kbuf(f->memfd.obj, at, kbuf, len);
+    if (r > 0) {
+      if (off) *off = (int64_t)(at + (uint64_t)r);
+      else f->memfd.cursor = at + (uint64_t)r;
+    }
+    ylock_release(&f->lock);
+    return r;
+  }
+  if (off) {
+    if (f->vfs_mnt && f->vfs_mnt->ops && f->vfs_mnt->ops->pread) {
+      int r = f->vfs_mnt->ops->pread(f->vfs_mnt, f, kbuf, len, *off);
+      if (r > 0) *off += r;
+      return r;
+    }
+    int err = 0, r = 0;
+    ylock_acquire(&f->pos_lock);
+    int64_t saved = file_seek(pg, fd, 0, 1, &err);
+    if (saved < 0) r = -err;
+    else if (file_seek(pg, fd, *off, 0, &err) < 0) r = -err;
+    else {
+      r = file_read(p, fd, kbuf, len, tf);
+      if (r > 0) *off += r;
+    }
+    if (saved >= 0) file_seek(pg, fd, saved, 0, &err);
+    ylock_release(&f->pos_lock);
+    return r;
+  }
+  return file_read(p, fd, kbuf, len, tf);
+}
+
+int file_write_kbuf(struct process *p, int fd, const void *kbuf, int len,
+                    int64_t *off, struct trap_frame *tf) {
+  if (len <= 0) return 0;
+  if (off && *off < 0) return -EINVAL;
+  struct process *pg = process_group(p);
+  if (!pg || fd < 0 || fd >= MAX_OPEN_FDS) return -EBADF;
+  int g = pg->open_fds[fd];
+  if (g < 0 || g >= MAX_GLOBAL_FILES) {
+    if (!off && (fd == 1 || fd == 2)) {
+      extern void cons_user_write(uint64_t who, const char *s, int n);
+      struct process *me = current_process();
+      if (!me) me = p;
+      cons_user_write(me ? (uint64_t)(uint32_t)me->pid + 1 : 0,
+                      (const char *)kbuf, len);
+      return len;
+    }
+    return -EBADF;
+  }
+  struct file *f = gfile(g);
+  if (f->type == FILE_TYPE_EMPTY || f->type == FILE_TYPE_UNINIT) return -EBADF;
+  if (f->type == FILE_TYPE_TMPFS)
+    return tmpfs_write_kbuf(f, kbuf, len, off);
+  if (f->type == FILE_TYPE_MEMFD) {
+    ylock_acquire(&f->lock);
+    uint64_t at = off ? (uint64_t)*off : f->memfd.cursor;
+    int r = tmpfs_obj_write_kbuf(f->memfd.obj, at, kbuf, len);
+    if (r > 0) {
+      if (off) *off = (int64_t)(at + (uint64_t)r);
+      else f->memfd.cursor = at + (uint64_t)r;
+    }
+    ylock_release(&f->lock);
+    return r;
+  }
+  if (f->type == FILE_TYPE_CONSOLE) {
+    if (off) return -ESPIPE;
+    extern void cons_user_write(uint64_t who, const char *s, int n);
+    struct process *me = current_process();
+    if (!me) me = p;
+    cons_user_write(me ? (uint64_t)(uint32_t)me->pid + 1 : 0,
+                    (const char *)kbuf, len);
+    return len;
+  }
+  if (off) {
+    if (f->vfs_mnt && f->vfs_mnt->ops && f->vfs_mnt->ops->pwrite) {
+      int r = f->vfs_mnt->ops->pwrite(f->vfs_mnt, f, kbuf, len, *off);
+      if (r > 0) {
+        vfs_dcache_invalidate_file(f->vfs_mnt, f->path);
+        *off += r;
+      }
+      return r;
+    }
+    int err = 0, r = 0;
+    ylock_acquire(&f->pos_lock);
+    int64_t saved = file_seek(pg, fd, 0, 1, &err);
+    if (saved < 0) r = -err;
+    else if (file_seek(pg, fd, *off, 0, &err) < 0) r = -err;
+    else {
+      r = file_write(p, fd, kbuf, len, tf);
+      if (r > 0) *off += r;
+    }
+    if (saved >= 0) file_seek(pg, fd, saved, 0, &err);
+    ylock_release(&f->pos_lock);
+    return r;
+  }
+  return file_write(p, fd, kbuf, len, tf);
 }
 
 /* L49: an epoll instance's fd. */

@@ -1444,6 +1444,388 @@ static int l_fd_sendmmsg(struct process *p, struct trap_frame *tf) {
   return l_ret(tf, sent);
 }
 
+/* Gate C1/C2: recvmmsg(299) — symmetric partner to sendmmsg(307).
+ * Supports AF_UNIX (via file_recvmsg, preserving SCM_RIGHTS/SCM_CREDENTIALS/
+ * MSG_PEEK) and AF_INET/AF_INET6 (with optional msg_name fill), MSG_WAITFORONE,
+ * and optional relative struct timespec *timeout. */
+#define L_SYS_sendfile        40
+#define L_SYS_sync_file_range 277
+#define L_SYS_recvmmsg        299
+#define L_SYS_copy_file_range 326
+#define L_MSG_WAITFORONE      0x10000
+
+static void l_recvmmsg_fill_inet_name(struct process *p, int fd,
+                                      uint64_t uname, uint32_t cap,
+                                      uint64_t ulenp) {
+  if (!uname || !ulenp) return;
+  if (linux_netlink_is(p, fd)) {
+    (void)l_nl_name_out(p, fd, 0, uname, ulenp);
+    return;
+  }
+  struct socket_pcb *pcb = file_socket_pcb(p, fd);
+  if (pcb && pcb->family == NET_AF_INET6) {
+    uint8_t sa6[28];
+    int got = 0;
+    if (pcb->protocol == IP_PROTO_UDP && pcb->last_rx_port != 0) {
+      for (int i = 0; i < 28; i++) sa6[i] = 0;
+      sa6[0] = NET_AF_INET6;
+      sa6[2] = (uint8_t)(pcb->last_rx_port >> 8);
+      sa6[3] = (uint8_t)(pcb->last_rx_port & 0xFF);
+      for (int i = 0; i < 16; i++) sa6[8 + i] = pcb->last_rx_ip6[i];
+      got = 1;
+    } else if (net_socket_getname6(pcb, 1, sa6) == 0) {
+      got = 1;
+    }
+    if (got) {
+      uint32_t n = cap < 28u ? cap : 28u;
+      if (n > 0) (void)l_copy_to_user(p, uname, sa6, n);
+      uint32_t full = 28u;
+      (void)l_copy_to_user(p, ulenp, &full, sizeof full);
+    }
+  } else if (pcb && pcb->protocol == IP_PROTO_UDP && pcb->last_rx_port != 0) {
+    uint8_t sa[16];
+    for (int i = 0; i < 16; i++) sa[i] = 0;
+    sa[0] = NET_AF_INET;
+    sa[2] = (uint8_t)(pcb->last_rx_port >> 8);
+    sa[3] = (uint8_t)(pcb->last_rx_port & 0xFF);
+    sa[4] = (uint8_t)(pcb->last_rx_ip & 0xFF);
+    sa[5] = (uint8_t)((pcb->last_rx_ip >> 8) & 0xFF);
+    sa[6] = (uint8_t)((pcb->last_rx_ip >> 16) & 0xFF);
+    sa[7] = (uint8_t)((pcb->last_rx_ip >> 24) & 0xFF);
+    uint32_t n = cap < 16u ? cap : 16u;
+    if (n > 0) (void)l_copy_to_user(p, uname, sa, n);
+    uint32_t full = 16u;
+    (void)l_copy_to_user(p, ulenp, &full, sizeof full);
+  } else {
+    (void)file_sockname_user(p, fd, 1, uname, ulenp);
+  }
+}
+
+static int l_fd_recvmmsg(struct process *p, struct trap_frame *tf) {
+  int fd = (int)l_argi(tf, 0);
+  uint64_t uvec = l_arg(tf, 1);
+  uint64_t vlen = (uint32_t)l_arg(tf, 2);
+  int flags = (int)l_argi(tf, 3);
+  uint64_t utimeout = l_arg(tf, 4);
+
+  if (vlen > 1024) vlen = 1024;
+  int issock = l_is_socket(p, fd);
+  if (issock < 0) return l_ret(tf, -EBADF);
+  if (issock == 0) return l_ret(tf, -ENOTSOCK);
+
+  int64_t timeout_us = -1;
+  if (utimeout != 0) {
+    int tr = l_timeout_us(p, utimeout, 1, &timeout_us);
+    if (tr != 0) return l_ret(tf, tr);
+  }
+  if (vlen == 0) return l_ret(tf, 0);
+  if (!l_user_ok(p, uvec, vlen * L_MMSG_SIZE, 1))
+    return l_ret(tf, -EFAULT);
+
+  int waitforone = (flags & L_MSG_WAITFORONE) != 0;
+  int base_flags = flags & ~L_MSG_WAITFORONE;
+
+  if (utimeout != 0 && !(base_flags & K_MSG_DONTWAIT)) {
+    struct k_pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = K_POLLIN;
+    pfd.revents = 0;
+    int pr = file_poll_us(p, &pfd, 1, timeout_us);
+    if (pr == -2) return l_park(p, tf);
+    if (pr <= 0) return l_ret(tf, pr);
+  }
+
+  int64_t recvd = 0;
+  for (uint64_t i = 0; i < vlen; i++) {
+    uint64_t um = uvec + i * L_MMSG_SIZE;
+    int mflags = base_flags;
+    if (recvd > 0 && waitforone) mflags |= K_MSG_DONTWAIT;
+
+    int r = file_recvmsg(p, fd, um, mflags);
+    if (r == -EOPNOTSUPP) {
+      /* AF_INET / AF_INET6 socket */
+      struct k_msghdr m;
+      if (l_copy_from_user(p, &m, um, sizeof m) != 0) {
+        r = -EFAULT;
+      } else if (m.iovlen > 64) {
+        r = -EMSGSIZE;
+      } else if (m.iovlen == 0) {
+        r = 0;
+      } else {
+        int saved = -1;
+        if (mflags & K_MSG_DONTWAIT) saved = l_nonblock_push(p, fd);
+        if (m.iovlen == 1) {
+          uint64_t io[2];
+          if (l_copy_from_user(p, io, m.iov, sizeof io) != 0) r = -EFAULT;
+          else if (io[1] > 0 && !l_user_ok(p, io[0], io[1], 1)) r = -EFAULT;
+          else r = file_read_user(p, fd, io[0], (int64_t)io[1], tf);
+        } else {
+          uint64_t total_cap = 0;
+          uint64_t iovs[64][2];
+          r = 0;
+          for (uint64_t k = 0; k < m.iovlen; k++) {
+            if (l_copy_from_user(p, iovs[k], m.iov + k * 16, 16) != 0) {
+              r = -EFAULT;
+              break;
+            }
+            if (iovs[k][1] > 0 && !l_user_ok(p, iovs[k][0], iovs[k][1], 1)) {
+              r = -EFAULT;
+              break;
+            }
+            total_cap += iovs[k][1];
+            if (total_cap > 2048) total_cap = 2048;
+          }
+          if (r == 0) {
+            uint8_t kbuf[2048];
+            int got = file_read(p, fd, kbuf, (int)total_cap, tf);
+            if (got > 0) {
+              int off = 0;
+              for (uint64_t k = 0; k < m.iovlen && off < got; k++) {
+                uint64_t take = iovs[k][1];
+                if (take > (uint64_t)(got - off)) take = (uint64_t)(got - off);
+                if (take > 0 &&
+                    l_copy_to_user(p, iovs[k][0], kbuf + off, take) != 0) {
+                  got = -EFAULT;
+                  break;
+                }
+                off += (int)take;
+              }
+            }
+            r = got;
+          }
+        }
+        l_nonblock_pop(p, fd, saved);
+        if (r == -1) r = -EIO;
+        if (r >= 0) {
+          if (m.name != 0 && m.namelen > 0)
+            l_recvmmsg_fill_inet_name(p, fd, m.name, m.namelen, um + 8);
+          uint64_t zero64 = 0;
+          uint32_t zero32 = 0;
+          (void)l_copy_to_user(p, um + 40, &zero64, sizeof zero64);
+          (void)l_copy_to_user(p, um + 48, &zero32, sizeof zero32);
+        }
+      }
+    }
+    if (r == -2) {
+      if (recvd > 0) {
+        process_cancel_park(p);
+        break;
+      }
+      return l_park(p, tf);
+    }
+    if (r < 0) {
+      if (recvd == 0) return l_ret(tf, r);
+      break;
+    }
+    uint32_t mlen = (uint32_t)r;
+    if (l_copy_to_user(p, um + 56, &mlen, sizeof mlen) != 0) {
+      if (recvd == 0) return l_ret(tf, -EFAULT);
+      break;
+    }
+    if (r == 0) {
+      /* Stream EOF: do not spin up to vlen zero-byte entries. */
+      struct socket_pcb *pcb = file_socket_pcb(p, fd);
+      if (!pcb || pcb->protocol == IP_PROTO_TCP) {
+        if (recvd == 0) return l_ret(tf, 0);
+        break;
+      }
+    }
+    recvd++;
+  }
+  return l_ret(tf, recvd);
+}
+
+/* Gate C1/C2: sync_file_range(277), sendfile(40), copy_file_range(326). */
+static int l_fd_is_regular_like(int ft) {
+  return ft == FILE_TYPE_EXT2 || ft == FILE_TYPE_TMPFS ||
+         ft == FILE_TYPE_FAT16 || ft == FILE_TYPE_NFS ||
+         ft == FILE_TYPE_MEMFD;
+}
+
+static int l_fd_is_dir_type(int ft) {
+  return ft == FILE_TYPE_EXT2DIR || ft == FILE_TYPE_TMPFSDIR ||
+         ft == FILE_TYPE_FAT16DIR || ft == FILE_TYPE_NFSDIR ||
+         ft == FILE_TYPE_PROCFD || ft == FILE_TYPE_DRIDIR;
+}
+
+static int l_fd_sync_file_range(struct process *p, struct trap_frame *tf) {
+  int fd = (int)l_argi(tf, 0);
+  int64_t offset = l_argi(tf, 1);
+  int64_t nbytes = l_argi(tf, 2);
+  uint32_t flags = (uint32_t)l_argi(tf, 3);
+  int ft = file_fd_type(p, fd);
+  if (ft < 0) return l_ret(tf, -EBADF);
+  if (offset < 0 || nbytes < 0 || (flags & ~7u)) return l_ret(tf, -EINVAL);
+  if (ft == FILE_TYPE_PIPE || ft == FILE_TYPE_SOCKET ||
+      ft == FILE_TYPE_UNIXSOCK)
+    return l_ret(tf, -ESPIPE);
+  if (ft == FILE_TYPE_EXT2) {
+    extern int ext2v_sync(void);
+    (void)ext2v_sync();
+  } else {
+    (void)file_fsync(p, fd);
+  }
+  return l_ret(tf, 0);
+}
+
+static int l_fd_sendfile(struct process *p, struct trap_frame *tf) {
+  int out_fd = (int)l_argi(tf, 0);
+  int in_fd = (int)l_argi(tf, 1);
+  uint64_t uoff = l_arg(tf, 2);
+  uint64_t count = l_arg(tf, 3);
+
+  int ft_out = file_fd_type(p, out_fd);
+  int ft_in = file_fd_type(p, in_fd);
+  if (ft_out < 0 || ft_in < 0) return l_ret(tf, -EBADF);
+  if (!l_fd_is_regular_like(ft_in)) return l_ret(tf, -EINVAL);
+  if (l_fd_is_dir_type(ft_out) || ft_out == FILE_TYPE_EPOLL ||
+      ft_out == FILE_TYPE_INOTIFY || ft_out == FILE_TYPE_PIDFD ||
+      ft_out == FILE_TYPE_TIMERFD || ft_out == FILE_TYPE_SIGNALFD)
+    return l_ret(tf, -EINVAL);
+
+  int64_t off = 0;
+  if (uoff) {
+    if (l_copy_from_user(p, &off, uoff, sizeof off) != 0)
+      return l_ret(tf, -EFAULT);
+    if (off < 0) return l_ret(tf, -EINVAL);
+    if (!l_user_ok(p, uoff, sizeof off, 1)) return l_ret(tf, -EFAULT);
+  }
+  if (count == 0) return l_ret(tf, 0);
+  if (count > 0x7ffff000ULL) count = 0x7ffff000ULL;
+
+  uint8_t kbuf[2048];
+  int64_t total = 0;
+  while ((uint64_t)total < count) {
+    int want = (count - (uint64_t)total) > sizeof kbuf
+                   ? (int)sizeof kbuf
+                   : (int)(count - (uint64_t)total);
+    int64_t off_before = off;
+    int got = file_read_kbuf(p, in_fd, kbuf, want, uoff ? &off : 0, tf);
+    if (got < 0) {
+      if (total > 0) break;
+      return l_ret(tf, got == -1 ? -EIO : got);
+    }
+    if (got == 0) break;
+
+    int written = 0;
+    int werr = 0;
+    while (written < got) {
+      int w = file_write_kbuf(p, out_fd, kbuf + written, got - written, 0, tf);
+      if (w == -2) {
+        /* Undo unread tail from in_fd so no bytes are lost. */
+        int rem = got - written;
+        if (uoff) off = off_before + written;
+        else { int err = 0; (void)file_seek(p, in_fd, -(int64_t)rem, 1, &err); }
+        total += written;
+        if (total > 0) {
+          process_cancel_park(p);
+          if (uoff) (void)l_copy_to_user(p, uoff, &off, sizeof off);
+          return l_ret(tf, total);
+        }
+        return l_park(p, tf);
+      }
+      if (w <= 0) {
+        int rem = got - written;
+        if (uoff) off = off_before + written;
+        else { int err = 0; (void)file_seek(p, in_fd, -(int64_t)rem, 1, &err); }
+        werr = (w == 0) ? -EIO : (w == -1 ? -EIO : w);
+        break;
+      }
+      written += w;
+    }
+    total += written;
+    if (werr != 0) {
+      if (total > 0) break;
+      return l_ret(tf, werr);
+    }
+    if (got < want) break;
+  }
+  if (uoff && l_copy_to_user(p, uoff, &off, sizeof off) != 0)
+    return l_ret(tf, total > 0 ? total : -EFAULT);
+  return l_ret(tf, total);
+}
+
+static int l_fd_copy_file_range(struct process *p, struct trap_frame *tf) {
+  int fd_in = (int)l_argi(tf, 0);
+  uint64_t uoff_in = l_arg(tf, 1);
+  int fd_out = (int)l_argi(tf, 2);
+  uint64_t uoff_out = l_arg(tf, 3);
+  uint64_t len = l_arg(tf, 4);
+  uint32_t flags = (uint32_t)l_argi(tf, 5);
+
+  if (flags != 0) return l_ret(tf, -EINVAL);
+  int ft_in = file_fd_type(p, fd_in);
+  int ft_out = file_fd_type(p, fd_out);
+  if (ft_in < 0 || ft_out < 0) return l_ret(tf, -EBADF);
+  if (l_fd_is_dir_type(ft_in) || l_fd_is_dir_type(ft_out))
+    return l_ret(tf, -EISDIR);
+  if (!l_fd_is_regular_like(ft_in) || !l_fd_is_regular_like(ft_out))
+    return l_ret(tf, -EINVAL);
+
+  int64_t off_in = 0, off_out = 0;
+  if (uoff_in) {
+    if (l_copy_from_user(p, &off_in, uoff_in, sizeof off_in) != 0)
+      return l_ret(tf, -EFAULT);
+    if (off_in < 0) return l_ret(tf, -EINVAL);
+    if (!l_user_ok(p, uoff_in, sizeof off_in, 1)) return l_ret(tf, -EFAULT);
+  }
+  if (uoff_out) {
+    if (l_copy_from_user(p, &off_out, uoff_out, sizeof off_out) != 0)
+      return l_ret(tf, -EFAULT);
+    if (off_out < 0) return l_ret(tf, -EINVAL);
+    if (!l_user_ok(p, uoff_out, sizeof off_out, 1)) return l_ret(tf, -EFAULT);
+  }
+  if (len == 0) return l_ret(tf, 0);
+  if (len > 0x7ffff000ULL) len = 0x7ffff000ULL;
+  if (fd_in == fd_out) {
+    if (!uoff_in && !uoff_out) return l_ret(tf, -EINVAL);
+    if (uoff_in && uoff_out &&
+        off_in < off_out + (int64_t)len && off_out < off_in + (int64_t)len)
+      return l_ret(tf, -EINVAL);
+  }
+
+  uint8_t kbuf[2048];
+  int64_t total = 0;
+  while ((uint64_t)total < len) {
+    int want = (len - (uint64_t)total) > sizeof kbuf
+                   ? (int)sizeof kbuf
+                   : (int)(len - (uint64_t)total);
+    int64_t in_before = off_in;
+    int got = file_read_kbuf(p, fd_in, kbuf, want, uoff_in ? &off_in : 0, tf);
+    if (got < 0) {
+      if (total > 0) break;
+      return l_ret(tf, got == -1 ? -EIO : got);
+    }
+    if (got == 0) break;
+
+    int written = 0;
+    int werr = 0;
+    while (written < got) {
+      int w = file_write_kbuf(p, fd_out, kbuf + written, got - written,
+                              uoff_out ? &off_out : 0, tf);
+      if (w <= 0) {
+        int rem = got - written;
+        if (uoff_in) off_in = in_before + written;
+        else { int err = 0; (void)file_seek(p, fd_in, -(int64_t)rem, 1, &err); }
+        werr = (w == 0) ? -EIO : (w == -1 ? -EIO : w);
+        break;
+      }
+      written += w;
+    }
+    total += written;
+    if (werr != 0) {
+      if (total > 0) break;
+      return l_ret(tf, werr);
+    }
+    if (got < want) break;
+  }
+  if (uoff_in && l_copy_to_user(p, uoff_in, &off_in, sizeof off_in) != 0)
+    return l_ret(tf, total > 0 ? total : -EFAULT);
+  if (uoff_out && l_copy_to_user(p, uoff_out, &off_out, sizeof off_out) != 0)
+    return l_ret(tf, total > 0 ? total : -EFAULT);
+  return l_ret(tf, total);
+}
+
 /* ---- cp/sys: extended attributes -----------------------------------------
  *
  * No volume here stores xattrs, so every one answers as a Linux filesystem
@@ -2025,6 +2407,10 @@ const struct l_sysent l_tab_fd[] = { {L_SYS_fsync, l_fd_fsync, "fsync"},
   {L_SYS_fcntl, l_fd_fcntl, "fcntl"},
   /* cp/sys (docs/cp-sys.md): rows Wine reaches */
   {L_SYS_sendmmsg, l_fd_sendmmsg, "sendmmsg"},
+  {L_SYS_recvmmsg, l_fd_recvmmsg, "recvmmsg"},
+  {L_SYS_sendfile, l_fd_sendfile, "sendfile"},
+  {L_SYS_sync_file_range, l_fd_sync_file_range, "sync_file_range"},
+  {L_SYS_copy_file_range, l_fd_copy_file_range, "copy_file_range"},
   {L_SYS_setxattr, l_fd_setxattr, "setxattr"},
   {L_SYS_lsetxattr, l_fd_lsetxattr, "lsetxattr"},
   {L_SYS_fsetxattr, l_fd_fsetxattr, "fsetxattr"},

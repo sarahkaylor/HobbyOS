@@ -111,6 +111,10 @@ void run_all_unit_tests(void) {
     extern void epoll_et_test_suite(void);
     epoll_et_test_suite();
   }
+  {
+    extern void c0_syscalls_test_suite(void);
+    c0_syscalls_test_suite();
+  }
   part_test_suite();
   timer_test_suite();
   smp_test_suite();
