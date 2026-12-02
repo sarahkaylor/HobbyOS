@@ -20,11 +20,7 @@
 #define NET_AF_INET6 10
 
 #ifndef MAX_SOCKETS
-#ifdef __x86_64__
 #define MAX_SOCKETS 2048
-#else
-#define MAX_SOCKETS 64
-#endif
 #endif
 
 #define TCP_MAX_PAYLOAD  1446

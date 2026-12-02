@@ -16,21 +16,15 @@
  * docs/rimworld-m2-thread-ceiling.md.  Keep this a multiple of 64: pid
  * bitmaps are word arrays (src/include/pidmask.h) and slot allocation is a
  * linear scan, so 192 keeps both cheap. */
-#ifdef __x86_64__
-/* Gate C2 (docs/chrome-plan.md §3 Gap 2): 2048 on x86_64.  Chrome with
- * 15-30 tabs + multi-process architecture + desktop daemons reaches 350-700+
- * concurrent threads, and every thread occupies a slot.  proc_table, open_fds,
- * spawn_ex_pool, and spawn_args_pool are backed by whole 32 MiB frame-pool
- * blocks in process_init() so static kernel .bss actually shrinks below the
- * 512-slot baseline while staying far beneath CP_KHOLE_HI (linker_x64.ld). */
+/* Gate C2 (docs/chrome-plan.md §3 Gap 2): 2048 on both x86_64 and ARM64.
+ * Chrome with 15-30 tabs + multi-process architecture + desktop daemons
+ * reaches 350-700+ concurrent threads, and every thread occupies a slot.
+ * proc_table, open_fds, spawn_ex_pool, and spawn_args_pool are backed by whole
+ * 32 MiB frame-pool blocks in process_init() so static kernel .bss stays well
+ * beneath linker_x64.ld's CP_KHOLE_HI and ARM linker.ld's 0x45600000 window.
+ * ARM64 uses 16-bit hardware ASIDs (TCR_EL1.AS=1 on HVF) and generation+root
+ * tracked modulo-255 8-bit ASIDs on Cortex-A53 TCG. */
 #define MAX_PROCESSES 2048 // Maximum number of concurrent processes
-#else
-/* ARM64 supports 512 concurrent process/thread slots (16-bit hardware ASIDs
- * via TCR_EL1.AS=1 when ID_AA64MMFR0_EL1.ASIDBits=2 and generation+root-tracked
- * modulo-255 8-bit ASIDs on Cortex-A53 TCG, allocating open_fds from the frame
- * pool to stay well under linker.ld's 0x45600000 Limine BSS window). */
-#define MAX_PROCESSES 512 // Maximum number of concurrent processes
-#endif
 #ifdef __x86_64__
 #define MAX_CPUS 16      // Maximum number of CPU cores supported
 #else
@@ -1451,13 +1445,9 @@ struct ho_spawn_ex {
   int fdmap_dst[HO_SPAWN_EX_MAX_MAP];
   int fdmap_n;
 };
-/* One slot per caller pid (same shape as the trap layers' spawn pools). */
-#ifdef __x86_64__
+/* One slot per caller pid (frame-backed via process_tables_alloc on both arches). */
 extern struct ho_spawn_ex *spawn_ex_pool;
 void *process_spawn_args_region(uint64_t bytes);
-#else
-extern struct ho_spawn_ex spawn_ex_pool[];
-#endif
 int load_and_run_spawn_ex(const struct ho_spawn_ex *ex);
 
 /* D10: the SIGPIPE helper for a write to a closed peer.  Applies the

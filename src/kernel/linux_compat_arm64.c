@@ -190,7 +190,7 @@ static int l_a64_getrandom(struct process *p, struct trap_frame *tf) {
   uint64_t ubuf = l_arg(tf, 0);
   uint64_t len = l_arg(tf, 1);
   uint32_t flags = (uint32_t)l_arg(tf, 2);
-  if (flags & ~7u) return l_a64_ret(tf, -EINVAL);
+  if ((flags & ~7u) || (flags & 6u) == 6u) return l_a64_ret(tf, -EINVAL);
   if (len == 0) return l_a64_ret(tf, 0);
   if (len > 65536ULL) len = 65536ULL;
   uint8_t chunk[256];
@@ -892,16 +892,18 @@ int linux_compat_deliver_sigsys(struct process *cur, struct trap_frame *tf,
 /* =========================================================================
  * ARM64 clone(220) [CONFIG_CLONE_BACKWARDS], clone3(435), fork & vfork
  * ========================================================================= */
-#define L_CLONE_VFORK      0x00004000ULL
-#define L_CLONE_PIDFD      0x00001000ULL
-#define L_CLONE_NEWNS      0x00020000ULL
-#define L_CLONE_NEWCGROUP  0x02000000ULL
-#define L_CLONE_NEWUTS     0x04000000ULL
-#define L_CLONE_NEWIPC     0x08000000ULL
-#define L_CLONE_NEWUSER    0x10000000ULL
-#define L_CLONE_NEWPID     0x20000000ULL
-#define L_CLONE_NEWNET     0x40000000ULL
-#define L_SYS_HOS_VFORK_WAIT 0x7F00
+#define L_CLONE_VFORK          0x00004000ULL
+#define L_CLONE_PIDFD          0x00001000ULL
+#define L_CLONE_NEWNS          0x00020000ULL
+#define L_CLONE_NEWCGROUP      0x02000000ULL
+#define L_CLONE_NEWUTS         0x04000000ULL
+#define L_CLONE_NEWIPC         0x08000000ULL
+#define L_CLONE_NEWUSER        0x10000000ULL
+#define L_CLONE_NEWPID         0x20000000ULL
+#define L_CLONE_NEWNET         0x40000000ULL
+#define L_CLONE_CLEAR_SIGHAND  0x100000000ULL
+#define L_CLONE_INTO_CGROUP    0x200000000ULL
+#define L_SYS_HOS_VFORK_WAIT   0x7F00
 
 static struct {
   uint64_t flags;
@@ -926,6 +928,12 @@ void linux_compat_fork_child(struct process *parent, struct process *child) {
     stack = l_a64_fork_args[parent->pid].stack;
     has_pre = l_a64_fork_args[parent->pid].ns_pre.valid &&
               !l_a64_fork_args[parent->pid].ns_pre.consumed;
+  }
+  if (fl & L_CLONE_CLEAR_SIGHAND) {
+    for (int i = 1; i < HO_SIG_MAX; i++) {
+      if (child->sig_handler[i] != HO_SIG_IGN)
+        child->sig_handler[i] = HO_SIG_DFL;
+    }
   }
   /* Gate C6b: commit pre-allocated user/PID/net namespaces BEFORE writing
      CLONE_CHILD_SETTID so the child sees its namespace-local virtual PID. */
@@ -976,19 +984,35 @@ static int l_a64_vfork_wait(struct process *p, struct trap_frame *tf) {
 
 static int l_a64_clone_common(struct process *p, struct trap_frame *tf,
                               uint64_t flags, uint64_t stack, uint64_t ptid,
-                              uint64_t ctid, uint64_t tls) {
+                              uint64_t ctid, uint64_t tls,
+                              uint64_t pidfd_uptr, int is_clone3) {
+  extern int file_pidfd_create(struct process *cur, int target_pid, int fl);
   const uint64_t ns_supported =
       L_CLONE_NEWUSER | L_CLONE_NEWPID | L_CLONE_NEWNET;
   const uint64_t ns_unsupported =
       L_CLONE_NEWNS | L_CLONE_NEWCGROUP | L_CLONE_NEWUTS | L_CLONE_NEWIPC;
   if (flags & ns_unsupported)
     return l_a64_ret(tf, -EINVAL);
+  if ((flags & L_CLONE_CLEAR_SIGHAND) && (flags & CLONE_SIGHAND))
+    return l_a64_ret(tf, -EINVAL);
+  if (flags & L_CLONE_PIDFD) {
+    if (flags & (CLONE_DETACHED | CLONE_THREAD))
+      return l_a64_ret(tf, -EINVAL);
+    if (!is_clone3 && (flags & CLONE_PARENT_SETTID))
+      return l_a64_ret(tf, -EINVAL);
+    if (!pidfd_uptr || !l_user_ok(p, pidfd_uptr, 4, 1))
+      return l_a64_ret(tf, -EFAULT);
+    struct process *pg = process_group(p);
+    if (!pg || pg->num_open_fds >= MAX_OPEN_FDS)
+      return l_a64_ret(tf, -EMFILE);
+  }
 
   /* Route 1: Thread creation (CLONE_VM | CLONE_THREAD) */
   if ((flags & (CLONE_VM | CLONE_THREAD)) == (CLONE_VM | CLONE_THREAD)) {
     if (flags & ns_supported)
       return l_a64_ret(tf, -EINVAL);
-    int tid = process_clone(p, tf, flags & ~0xFFULL, stack, ptid, ctid, tls);
+    int tid = process_clone(p, tf, (flags & 0xffffffffULL) & ~0xFFULL,
+                            stack, ptid, ctid, tls);
     if (tid > 0) {
       struct process *thr = process_get_pcb(tid);
       int vtid = thr ? linux_ns_vpid_in_caller(p, thr) : tid;
@@ -1025,6 +1049,13 @@ static int l_a64_clone_common(struct process *p, struct trap_frame *tf,
     }
     if (pid < 0)
       return l_a64_ret(tf, -EAGAIN);
+    if (flags & L_CLONE_PIDFD) {
+      int pfd = file_pidfd_create(p, pid, 0);
+      if (pfd >= 0) {
+        int32_t fd32 = (int32_t)pfd;
+        (void)l_copy_to_user(p, pidfd_uptr, &fd32, 4);
+      }
+    }
     struct process *ch = process_get_pcb(pid);
     int vpid = ch ? linux_ns_vpid_in_caller(p, ch) : pid;
     if (vpid <= 0) vpid = pid;
@@ -1058,6 +1089,13 @@ static int l_a64_clone_common(struct process *p, struct trap_frame *tf,
     }
     if (pid < 0)
       return l_a64_ret(tf, -EAGAIN);
+    if (flags & L_CLONE_PIDFD) {
+      int pfd = file_pidfd_create(p, pid, 0);
+      if (pfd >= 0) {
+        int32_t fd32 = (int32_t)pfd;
+        (void)l_copy_to_user(p, pidfd_uptr, &fd32, 4);
+      }
+    }
     struct process *ch = process_get_pcb(pid);
     int vpid = ch ? linux_ns_vpid_in_caller(p, ch) : pid;
     if (vpid <= 0) vpid = pid;
@@ -1074,12 +1112,13 @@ static int l_a64_clone_common(struct process *p, struct trap_frame *tf,
 /* clone(220) on AArch64 uses CONFIG_CLONE_BACKWARDS:
  *   x0=flags, x1=stack, x2=ptid, x3=tls, x4=ctid  (tls & ctid SWAPPED vs x86_64!) */
 static int l_a64_clone(struct process *p, struct trap_frame *tf) {
-  uint64_t flags = l_arg(tf, 0);
+  uint64_t flags = l_arg(tf, 0) & 0xffffffffULL;
   uint64_t stack = l_arg(tf, 1);
   uint64_t ptid  = l_arg(tf, 2);
   uint64_t tls   = l_arg(tf, 3);
   uint64_t ctid  = l_arg(tf, 4);
-  return l_a64_clone_common(p, tf, flags, stack, ptid, ctid, tls);
+  uint64_t pidfd_uptr = (flags & L_CLONE_PIDFD) ? ptid : 0;
+  return l_a64_clone_common(p, tf, flags, stack, ptid, ctid, tls, pidfd_uptr, 0);
 }
 
 struct a64_clone_args {
@@ -1123,10 +1162,11 @@ static int l_a64_clone3(struct process *p, struct trap_frame *tf) {
       off += take;
     }
   }
-  if ((a.flags & 0xFFULL) != 0 || a.exit_signal > 64ULL || a.set_tid_size != 0)
+  if ((a.flags & 0xFFULL) != 0 || a.exit_signal > 64ULL || a.set_tid_size != 0 ||
+      (a.flags & L_CLONE_INTO_CGROUP) || a.cgroup != 0)
     return l_a64_ret(tf, -EINVAL);
-  if ((a.flags & L_CLONE_PIDFD) || a.cgroup != 0)
-    return l_a64_ret(tf, -ENOSYS);
+  if ((a.flags & ~(0xffffffffULL | L_CLONE_CLEAR_SIGHAND)) != 0)
+    return l_a64_ret(tf, -EINVAL);
   if ((a.stack == 0) != (a.stack_size == 0))
     return l_a64_ret(tf, -EINVAL);
   if (a.stack && a.stack + a.stack_size < a.stack)
@@ -1134,7 +1174,7 @@ static int l_a64_clone3(struct process *p, struct trap_frame *tf) {
   uint64_t child_sp = a.stack ? (a.stack + a.stack_size) : 0;
   uint64_t full_flags = a.flags | (a.exit_signal & 0xFFULL);
   return l_a64_clone_common(p, tf, full_flags, child_sp,
-                            a.parent_tid, a.child_tid, a.tls);
+                            a.parent_tid, a.child_tid, a.tls, a.pidfd, 1);
 }
 
 const struct l_sysent l_tab_arm64[] = {
@@ -1176,7 +1216,8 @@ void linux_compat_arm64_test_suite(void) {
   EXPECT_EQ(L_O_DIRECTORY, 0x4000);
   EXPECT_EQ(L_O_NOFOLLOW, 0x8000);
   EXPECT_EQ(L_O_DIRECT, 0x10000);
-  EXPECT_EQ(MAX_PROCESSES, 512);
+  EXPECT_EQ(MAX_PROCESSES, 2048);
+  EXPECT_EQ(MAX_SOCKETS, 2048);
   EXPECT_EQ(MAX_OPEN_FDS, 4096);
   EXPECT_EQ(MAX_GLOBAL_FILES, 16384);
   EXPECT_EQ(arm_mmu_asid_bits() == 8 || arm_mmu_asid_bits() == 16, 1);
@@ -1223,6 +1264,15 @@ void linux_compat_arm64_test_suite(void) {
   tf.regs[0] = 0x1000; tf.regs[1] = 24;
   EXPECT_EQ(linux_compat_dispatch(p0, &tf, L_SYS_set_robust_list), 1);
   EXPECT_EQ((int)(int64_t)tf.regs[0], 0);
+
+  /* getrandom rejects GRND_RANDOM | GRND_INSECURE (2 | 4) and unknown bits */
+  tests_run++;
+  tf.regs[0] = 0; tf.regs[1] = 16; tf.regs[2] = 6;
+  EXPECT_EQ(linux_compat_dispatch(p0, &tf, L_SYS_getrandom), 1);
+  EXPECT_EQ((int)(int64_t)tf.regs[0], -EINVAL);
+  tf.regs[0] = 0; tf.regs[1] = 16; tf.regs[2] = 8;
+  EXPECT_EQ(linux_compat_dispatch(p0, &tf, L_SYS_getrandom), 1);
+  EXPECT_EQ((int)(int64_t)tf.regs[0], -EINVAL);
 
   /* Deliberate -ENOSYS handlers (rseq/membarrier) and unknown/negative numbers */
   tests_run++;

@@ -867,10 +867,18 @@ struct sys_spawn_args {
   char args[HO_FLAT_ARGS_LEN]; /* w5 (vi): flat args cap 1024 */
 };
 
-/* SEC-OBS-A (security-plan.md observation A): indexed by caller->pid, so
- * it MUST be at least the whole PID space; a hardcoded size silently goes
- * out of bounds the day MAX_PROCESSES grows past it. */
-static struct sys_spawn_args spawn_args_pool[MAX_PROCESSES];
+/* SEC-OBS-A + Gate C2: indexed by caller->pid across MAX_PROCESSES, backed by
+ * process.c's spawn_block frame pool so 2048 slots stay out of static .bss. */
+static struct sys_spawn_args *spawn_args_slot(int pid) {
+  static struct sys_spawn_args *pool;
+  if (!pool) {
+    pool = (struct sys_spawn_args *)process_spawn_args_region(
+        (uint64_t)sizeof(struct sys_spawn_args) * MAX_PROCESSES);
+  }
+  if (!pool || pid < 0 || pid >= MAX_PROCESSES)
+    return 0;
+  return &pool[pid];
+}
 
 extern void kernel_exit(void);
 
@@ -911,12 +919,11 @@ static void sys_spawn(struct trap_frame *tf) {
 
     /* SEC-OBS-A: pid indexes spawn_args_pool; refuse a corrupt/out-of-range
      * pid before writing through it. */
-    if (caller->pid < 0 || caller->pid >= MAX_PROCESSES) {
+    struct sys_spawn_args *args = spawn_args_slot(caller->pid);
+    if (!args) {
       tf->regs[0] = -1;
       return;
     }
-
-    struct sys_spawn_args *args = &spawn_args_pool[caller->pid];
 
     if (!u_strcpy(filename, args->filename, (int)sizeof args->filename)) {
       tf->regs[0] = -1;
@@ -1071,7 +1078,7 @@ static void sys_spawn_ex(struct trap_frame *tf) {
 
   /* SEC-OBS-A: pid indexes spawn_ex_pool; refuse a corrupt/out-of-range
    * pid before writing through it. */
-  if (caller->pid < 0 || caller->pid >= MAX_PROCESSES) {
+  if (!spawn_ex_pool || caller->pid < 0 || caller->pid >= MAX_PROCESSES) {
     tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
     return;
   }
@@ -2691,10 +2698,9 @@ void sync_lower_handler_c(struct trap_frame *tf) {
 
     struct process *cur = current_process();
     if (cur) {
-      /* w5 (ii): EC=0x3C (BRK, e.g. a libc++ assert) and every other
-         unhandled EL0 exception kill the process with SIGILL status --
-         never a stale-x0 rc=0. */
-      process_fault_exit(tf, 4); /* SIGILL status byte */
+      /* EC=0x3C is AArch64 BRK (e.g. __builtin_trap / abort trap -> SIGTRAP=5);
+         other unhandled EL0 synchronous exceptions report SIGILL=4. */
+      process_fault_exit(tf, ec == 0x3C ? 5 : 4);
     } else {
       while (1) {
         safe_wfi();
