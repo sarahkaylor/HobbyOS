@@ -545,6 +545,7 @@ static const struct l_sysent l_tab_core[] = { L_WFI_TEST_ENT {L_SYS_time, l_core
  * pair is ever seen with the other parity, something moved %rsp by 8 bytes --
  * exactly what Mono's trampoline check (`and $15; cmp $0`) dies on.  This
  * catches the moment of the skew, with no knowledge of any layout. */
+#if defined(KERNEL_MODE_TEST) || defined(KERNEL_MODE_UNIT_TEST)
 struct l_skw_site {
   uint64_t rip;
   uint32_t pid;
@@ -602,6 +603,7 @@ static void l_skw_check(struct process *p, struct trap_frame *tf) {
     slot->par = par;
   }
 }
+#endif /* KERNEL_MODE_TEST || KERNEL_MODE_UNIT_TEST */
 
 #ifndef __x86_64__
 /* ARM64 flat-binary Limine slide adjustment: Limine loads hobbyos.bin at a
@@ -647,8 +649,10 @@ static inline const char *l_slide_str(const char *str) { return str; }
 #endif
 
 int linux_compat_dispatch(struct process *p, struct trap_frame *tf, uint64_t nr) {
+#if defined(KERNEL_MODE_TEST) || defined(KERNEL_MODE_UNIT_TEST)
   if (p && nr != L_SYS_rt_sigreturn)
     l_skw_check(p, tf);
+#endif
   if (p) {
     /* C1-thr: a park's signal bookkeeping belongs to ONE syscall.  It used
        to outlive it: a nanosleep that ended by timeout left sig_park_kind=1
@@ -689,12 +693,11 @@ int linux_compat_dispatch(struct process *p, struct trap_frame *tf, uint64_t nr)
     }                                                                         \
     /* FAT flushes land here, on the way OUT of a syscall: no filesystem lock */\
     /* is held at this point, so a device write can never run under fat_lock. */\
-    fat16_syscall_exit_check((long)nr);                                       \
-    fat16_flush_pending();                                                    \
+    fat16_syscall_exit_fast((long)nr);                                        \
     return (v);                                                               \
   } while (0)
 #else
-#define L_DISPATCH_RET(v) do { TP_MARK(TP_HANDLER); fat16_syscall_exit_check((long)nr); fat16_flush_pending(); return (v); } while (0)
+#define L_DISPATCH_RET(v) do { TP_MARK(TP_HANDLER); fat16_syscall_exit_fast((long)nr); return (v); } while (0)
 #endif
   /* C1-k6 round 2 (docs/cp-k6.md §12): the table walk -- three optional
      decline-capable tables, then the first match in the main tables -- was a

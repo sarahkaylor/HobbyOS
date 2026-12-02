@@ -4731,6 +4731,65 @@ void sched_wake_idle_cpu(void) {
   sched_wake_idle_cpus(1);
 }
 
+/* Compute the bitmask of AP CPUs (1..ncpu-1) that need a 100 Hz reschedule IPI
+ * on this PIT tick: every AP currently running a process (needs preemption /
+ * accounting), every AP with local queued work, plus up to `total_rdy` idle APs
+ * when global runnable work is queued elsewhere.  Idle APs with no work stay in
+ * HLT (zero vintr/EOI/proc_lock/haltpoll wakeup churn). */
+uint32_t sched_tick_ipi_compute_mask(uint32_t ncpu, uint32_t total_rdy) {
+  if (ncpu <= 1) return 0;
+  if (ncpu > MAX_CPUS) ncpu = MAX_CPUS;
+  uint32_t target_mask = 0;
+  uint32_t idle_kicks = 0;
+  for (uint32_t c = 1; c < ncpu; c++) {
+    if (__atomic_load_n(&cpu_current_pids[c], __ATOMIC_ACQUIRE) >= 0) {
+      target_mask |= (1u << c);
+    } else if (__atomic_load_n(&rq[c].nr_running, __ATOMIC_ACQUIRE) > 0) {
+      target_mask |= (1u << c);
+    } else if (idle_kicks < total_rdy) {
+      target_mask |= (1u << c);
+      idle_kicks++;
+    }
+  }
+  return target_mask;
+}
+
+#ifdef __x86_64__
+/* Tickless-idle 0x81 reschedule dispatch called from CPU 0's 100 Hz PIT tick.
+ * Sends 0x81 only to busy APs or APs needed for runnable work, with a 2 Hz
+ * (every 50 ticks = 500 ms) full broadcast safety sweep for idle heartbeats
+ * and deferred CR3 root reaping. */
+void sched_tick_ipi_x64(void) {
+  static uint32_t sweep_ticks = 0;
+  extern void lapic_send_ipi_all_excl_self(uint32_t vector);
+  if (!scheduler_started) {
+    lapic_send_ipi_all_excl_self(0x81u);
+    return;
+  }
+  if (++sweep_ticks >= 50u) {
+    sweep_ticks = 0;
+    lapic_send_ipi_all_excl_self(0x81u);
+    return;
+  }
+  uint32_t ncpu = smp_init_count();
+  if (ncpu <= 1) return;
+  if (ncpu > MAX_CPUS) ncpu = MAX_CPUS;
+  uint32_t total_rdy = __atomic_load_n(&sched_total_ready, __ATOMIC_ACQUIRE);
+  uint32_t target_mask = sched_tick_ipi_compute_mask(ncpu, total_rdy);
+  if (!target_mask)
+    return;
+  uint32_t all_ap_mask = (ncpu >= 32) ? ~1u : (((1u << ncpu) - 1u) & ~1u);
+  if (target_mask == all_ap_mask) {
+    lapic_send_ipi_all_excl_self(0x81u);
+    return;
+  }
+  for (uint32_t c = 1; c < ncpu; c++) {
+    if (target_mask & (1u << c))
+      resched_cpu(c);
+  }
+}
+#endif
+
 /* C1-thr: Linux's kick_process().  A signal for a thread that is RUNNING on
    another CPU in user mode is only noticed at that CPU's next trap -- up to a
    full 10 ms tick for a thread that makes no syscalls (a game's worker loop,
@@ -6001,53 +6060,67 @@ void rw_thr_sample(void) {
      minute 40.  Now a bound per sample (5 s): at most 32 groups' rows. */
   int rows = 0;
   int slots_used = 0;
-  for (int i = 1; i < MAX_PROCESSES; i++) {
-    if (proc_table[i].state != PROC_STATE_FREE)
-      slots_used++;
-  }
-  for (int i = 1; i < MAX_PROCESSES && rows < 32; i++) {
-    struct process *g = &proc_table[i];
-    if (g->is_thread || g->state == PROC_STATE_FREE ||
-        g->state == PROC_STATE_THREAD_DONE)
-      continue;
-    if (!(g->abi_flags & PROC_FLAG_LINUX_ABI))
-      continue;
-    int live = g->live_threads;
-    /* M6/L59: the AUTHORITATIVE count, straight out of the PCB table: slots
-       whose tgid is this group and which are neither free nor a tombstone.
-       `live` above is the group's own counter, and run 2 showed the two can
-       disagree by 4x (live=25 while the watchdog listed 99 game slots in
-       PROC_STATE_FUTEX) -- a disagreement that matters, because group teardown
-       is gated on live_threads reaching 0. */
-    int gthreads = 0;
-    for (int k = 1; k < MAX_PROCESSES; k++) {
-      struct process *q = &proc_table[k];
-      if (q->state == PROC_STATE_FREE || q->state == PROC_STATE_THREAD_DONE)
-        continue;
-      if (q->tgid == g->pid)
-        gthreads++;
+  for (int wi = 0; wi < PROC_HINT_WORDS; wi++) {
+    uint64_t m = __atomic_load_n(&proc_live_mask[wi], __ATOMIC_ACQUIRE);
+    while (m) {
+      int b = __builtin_ctzll(m);
+      m &= m - 1;
+      int i = (wi << 6) + b;
+      if (i > 0 && i < MAX_PROCESSES && proc_table[i].state != PROC_STATE_FREE)
+        slots_used++;
     }
-    if (live < 2 && gthreads < 2)
-      continue;
-    if (live > hw[i])
-      hw[i] = live;
-    int nr = 0, anon = 0, stack = 0;
-    uint64_t ab = 0, bg = 0, res = 0, pk = 0;
-    vm_as_census(g->as, &nr, &anon, &stack, &ab, &bg, &res, &pk);
-    rows++;
-    struct kline kl;
-    kl_init(&kl);
-    kl_s(&kl, "[THRS] pid=");
-    kl_i(&kl, g->pid);
-    kl_s(&kl, " live=");
-    kl_i(&kl, live);
-    kl_s(&kl, " gt=");
-    kl_i(&kl, gthreads);
-    kl_s(&kl, " hw=");
-    kl_i(&kl, hw[i]);
-    kl_s(&kl, " slots=");
-    kl_i(&kl, slots_used);
-    kl_s(&kl, "/");
+  }
+  for (int wi = 0; wi < PROC_HINT_WORDS && rows < 32; wi++) {
+    uint64_t gm = __atomic_load_n(&proc_live_mask[wi], __ATOMIC_ACQUIRE);
+    while (gm && rows < 32) {
+      int gb = __builtin_ctzll(gm);
+      gm &= gm - 1;
+      int i = (wi << 6) + gb;
+      if (i <= 0 || i >= MAX_PROCESSES) continue;
+      struct process *g = &proc_table[i];
+      if (g->is_thread || g->state == PROC_STATE_FREE ||
+          g->state == PROC_STATE_THREAD_DONE)
+        continue;
+      if (!(g->abi_flags & PROC_FLAG_LINUX_ABI))
+        continue;
+      int live = g->live_threads;
+      /* M6/L59: authoritative count of live slots belonging to this group. */
+      int gthreads = 0;
+      for (int kw = 0; kw < PROC_HINT_WORDS; kw++) {
+        uint64_t km = __atomic_load_n(&proc_live_mask[kw], __ATOMIC_ACQUIRE);
+        while (km) {
+          int kb = __builtin_ctzll(km);
+          km &= km - 1;
+          int k = (kw << 6) + kb;
+          if (k <= 0 || k >= MAX_PROCESSES) continue;
+          struct process *q = &proc_table[k];
+          if (q->state == PROC_STATE_FREE || q->state == PROC_STATE_THREAD_DONE)
+            continue;
+          if (q->tgid == g->pid)
+            gthreads++;
+        }
+      }
+      if (live < 2 && gthreads < 2)
+        continue;
+      if (live > hw[i])
+        hw[i] = live;
+      int nr = 0, anon = 0, stack = 0;
+      uint64_t ab = 0, bg = 0, res = 0, pk = 0;
+      vm_as_census(g->as, &nr, &anon, &stack, &ab, &bg, &res, &pk);
+      rows++;
+      struct kline kl;
+      kl_init(&kl);
+      kl_s(&kl, "[THRS] pid=");
+      kl_i(&kl, g->pid);
+      kl_s(&kl, " live=");
+      kl_i(&kl, live);
+      kl_s(&kl, " gt=");
+      kl_i(&kl, gthreads);
+      kl_s(&kl, " hw=");
+      kl_i(&kl, hw[i]);
+      kl_s(&kl, " slots=");
+      kl_i(&kl, slots_used);
+      kl_s(&kl, "/");
     kl_i(&kl, MAX_PROCESSES - 1);
     kl_s(&kl, " regs=");
     kl_i(&kl, nr);
@@ -6065,9 +6138,10 @@ void rw_thr_sample(void) {
     kl_i(&kl, (long)((pk * 4) >> 10));
     kl_s(&kl, " ");
     kl_s(&kl, g->name);
-    kl_c(&kl, '\n');
-    kl_emit(&kl);
-    census_yield_point(); /* H7-08: the task gives the CPU to a waiting thread */
+      kl_c(&kl, '\n');
+      kl_emit(&kl);
+      census_yield_point(); /* H7-08: the task gives the CPU to a waiting thread */
+    }
   }
   /* L67: one device-state row per sample (not per process), so the block
      layer's state has the same 5 s timeline as the process census. */
@@ -6417,19 +6491,22 @@ static void cpw_emit(struct cpw_state *S) {
   }
   if (census_task_on) {
     extern void trap_fast_stats_drain(uint64_t *, uint64_t *, uint64_t *, uint64_t *);
+    extern uint64_t trap_fast_pid_drain(void) __attribute__((weak));
     extern void kvm_pv_eoi_stats_drain(uint64_t *, uint64_t *);
-    uint64_t f228 = 0, f24 = 0, f98 = 0, f16 = 0, pvf = 0, pvs = 0;
+    uint64_t f228 = 0, f24 = 0, f98 = 0, f16 = 0, fpid = 0, pvf = 0, pvs = 0;
     trap_fast_stats_drain(&f228, &f24, &f98, &f16);
+    if (trap_fast_pid_drain) fpid = trap_fast_pid_drain();
     kvm_pv_eoi_stats_drain(&pvf, &pvs);
     uint32_t ktot = 0;
     for (int kvi = 0; kvi < CPW_KVECS; kvi++) ktot += S->ktrap_vecs[kvi].n;
-    if (f228 || f24 || f98 || f16 || pvf || pvs || ktot) {
+    if (f228 || f24 || f98 || f16 || fpid || pvf || pvs || ktot) {
       struct kline kl;
       kl_init(&kl);
       kl_s(&kl, "[SYSCALL-FAST] f228="); kl_i(&kl, (long)f228);
       kl_s(&kl, " f24="); kl_i(&kl, (long)f24);
       kl_s(&kl, " f98="); kl_i(&kl, (long)f98);
       kl_s(&kl, " f16ns="); kl_i(&kl, (long)f16);
+      kl_s(&kl, " fpid="); kl_i(&kl, (long)fpid);
       kl_s(&kl, " pveoi="); kl_i(&kl, (long)pvf);
       kl_c(&kl, '/'); kl_i(&kl, (long)pvs);
       kl_s(&kl, " ktrap=");
@@ -6499,9 +6576,8 @@ static volatile int census_pid = -1;
 void census_kick(void) { census_due = 1; }
 int census_task_running(void) { return census_task_on; }
 static int census_others_ready(int self) {
-  for (int i = 1; i < MAX_PROCESSES; i++)
-    if (i != self && proc_table[i].state == PROC_STATE_READY) return 1;
-  return 0;
+  (void)self;
+  return __atomic_load_n(&sched_total_ready, __ATOMIC_ACQUIRE) > 0;
 }
 /* Between census rows, on the census task only: a row is 1-7 ms of console
    output and the task is not preempted, so let a READY thread in first. */

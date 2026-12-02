@@ -426,6 +426,8 @@ static void fat_leak_row(const char *nm, const ylock_t *lk, long sysno) {
   kl_emit(&kl);
 }
 void fat16_syscall_exit_check(long sysno) {
+  if (__builtin_expect(!(fat_lock.locked | fat_wr_lock.locked | fat_io_lock.locked), 1))
+    return;
   uint32_t c = get_cpuid();
   int32_t me = (c < MAX_CPUS) ? cpu_current_pids[c] : -1;
   if (me <= 0) return;
@@ -435,6 +437,14 @@ void fat16_syscall_exit_check(long sysno) {
     fat_leak_row("fat_wr_lock", &fat_wr_lock, sysno);
   if (fat_io_lock.locked && fat_io_lock.owner_pid == me)
     fat_leak_row("fat_io_lock", &fat_io_lock, sysno);
+}
+
+void fat16_syscall_exit_fast(long sysno) {
+  if (__builtin_expect(
+          !(fat_lock.locked | fat_wr_lock.locked | fat_io_lock.locked | fat_dirty_count), 1))
+    return;
+  fat16_syscall_exit_check(sysno);
+  fat16_flush_pending();
 }
 
 /* Write dirty FAT sectors to the device.  MUST be called with no filesystem

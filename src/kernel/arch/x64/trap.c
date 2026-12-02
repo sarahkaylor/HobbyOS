@@ -2902,6 +2902,7 @@ static struct {
   uint64_t fast_24;
   uint64_t fast_98;
   uint64_t fast_16_ntsync;
+  uint64_t fast_pid;
   volatile uint32_t last_vec;
 } __attribute__((aligned(64))) cp_fast_cpu[MAX_CPUS];
 
@@ -2928,6 +2929,16 @@ void trap_fast_stats_drain(uint64_t *f228, uint64_t *f24, uint64_t *f98, uint64_
   if (f98)  *f98  = s98  - p98;
   if (f16)  *f16  = s16  - p16;
   p228 = s228; p24 = s24; p98 = s98; p16 = s16;
+}
+
+uint64_t trap_fast_pid_drain(void) {
+  static uint64_t ppid;
+  uint64_t spid = 0;
+  for (uint32_t c = 0; c < MAX_CPUS; c++)
+    spid += __atomic_load_n(&cp_fast_cpu[c].fast_pid, __ATOMIC_RELAXED);
+  uint64_t d = spid - ppid;
+  ppid = spid;
+  return d;
 }
 
 /* L73: name the kernel path that dereferenced a user VA.
@@ -3250,6 +3261,7 @@ void sync_lower_handler_c(struct trap_frame *tf) {
     if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI) &&
         linux_seccomp_fast_allow(sc_fast, 39)) {
       extern int linux_ns_getpid(struct process *p);
+      if (sc_cpu < MAX_CPUS) cp_fast_cpu[sc_cpu].fast_pid++;
       tf->regs[0] = (uint64_t)(int64_t)linux_ns_getpid(sc_fast);
       if (sc_cpu < MAX_CPUS) core_in_syscall_pc[sc_cpu].v = 0;
       return;
@@ -3260,6 +3272,7 @@ void sync_lower_handler_c(struct trap_frame *tf) {
     if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI) &&
         linux_seccomp_fast_allow(sc_fast, 186)) {
       extern int linux_ns_gettid(struct process *p);
+      if (sc_cpu < MAX_CPUS) cp_fast_cpu[sc_cpu].fast_pid++;
       tf->regs[0] = (uint64_t)(int64_t)linux_ns_gettid(sc_fast);
       if (sc_cpu < MAX_CPUS) core_in_syscall_pc[sc_cpu].v = 0;
       return;
@@ -5518,8 +5531,12 @@ static void general_interrupt_inner(struct trap_frame *tf) {
         }
       }
 
-      // Broadcast rescheduling IPI (vector 0x81) to all other cores.
-      lapic_send_ipi_all_excl_self(0x81u);
+      // Tickless-idle reschedule IPI (vector 0x81): wake only busy/runnable APs
+      // (with a 2 Hz full broadcast sweep for idle heartbeats & root reaping).
+      {
+        extern void sched_tick_ipi_x64(void);
+        sched_tick_ipi_x64();
+      }
 #ifdef PANIC_IPI_TEST
       /* GB-207: fire the two-CPU panic injection once the wave is running
          (a secondary sits in an IF=0 wait before there is a process). */

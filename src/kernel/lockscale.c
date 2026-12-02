@@ -396,8 +396,6 @@ void lock_audit_held_push(const void *lock, uint64_t pc) {
 
 void lock_audit_held_pop(const void *lock) {
   uint32_t c = ls_cpu();
-  if (lock_class(lock) < 0)
-    return;
   uint8_t n = ls_pc[c].held_n;
   if (n == 0)
     return;
@@ -406,6 +404,8 @@ void lock_audit_held_pop(const void *lock) {
     ls_pc[c].held_n = (uint8_t)(n - 1);
     return;
   }
+  if (lock_class(lock) < 0)
+    return;
   /* Not innermost: either a non-LIFO release (the rank tracker owns that
    * verdict) or the holder was migrated -- an interrupt-window I/O wait can
    * unmask interrupts, the tick can schedule the holder onto another CPU, and

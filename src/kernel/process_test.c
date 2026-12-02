@@ -2153,6 +2153,39 @@ static void test_exit_kill_group_sig_teardown_race(void) {
   EXPECT_EQ(process_free_slots(), free0);
 }
 
+/* Tickless-idle 0x81 reschedule IPI mask (Commit 5): idle APs stay asleep
+ * unless busy or needed for runnable work, while all-busy collapses to one
+ * broadcast mask. */
+static void test_sched_tick_ipi_mask(void) {
+  tests_run++;
+  uart_puts("  Running test_sched_tick_ipi_mask...\n");
+  extern uint32_t sched_tick_ipi_compute_mask(uint32_t ncpu, uint32_t total_rdy);
+
+  int saved[6];
+  for (uint32_t c = 1; c < 6; c++) {
+    saved[c] = cpu_current_pids[c];
+    set_current_process_pid(c, -1);
+  }
+
+  /* 1. All APs idle, 0 ready tasks -> 0 IPIs sent. */
+  EXPECT_EQ((int)sched_tick_ipi_compute_mask(6, 0), 0);
+
+  /* 2. Only CPU 2 and CPU 4 busy, 0 ready tasks -> only bits 2 and 4. */
+  set_current_process_pid(2, 10);
+  set_current_process_pid(4, 11);
+  EXPECT_EQ((int)sched_tick_ipi_compute_mask(6, 0), (int)((1u << 2) | (1u << 4)));
+
+  /* 3. CPU 2 and CPU 4 busy + 2 global ready tasks -> busy CPUs + 2 idle APs (1, 3). */
+  EXPECT_EQ((int)sched_tick_ipi_compute_mask(6, 2),
+            (int)((1u << 1) | (1u << 2) | (1u << 3) | (1u << 4)));
+
+  /* 4. All APs busy -> full AP mask (triggers single broadcast ICR write). */
+  for (uint32_t c = 1; c < 6; c++) set_current_process_pid(c, 10 + (int)c);
+  EXPECT_EQ((int)sched_tick_ipi_compute_mask(6, 0), (int)(((1u << 6) - 1u) & ~1u));
+
+  for (uint32_t c = 1; c < 6; c++) set_current_process_pid(c, saved[c]);
+}
+
 void process_test_suite(void) {
   uart_puts("process_test_suite:\n");
   vm_arch_restore_kernel(); /* P1 (S5): v1-context tests run on the kernel table */
@@ -2192,6 +2225,7 @@ void process_test_suite(void) {
   test_kill_protection_and_cleanup();
   test_c2_high_process_scale();
   test_exit_kill_group_sig_teardown_race();
+  test_sched_tick_ipi_mask();
 }
 
 #endif // KERNEL_MODE_UNIT_TEST

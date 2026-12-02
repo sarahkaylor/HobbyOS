@@ -171,6 +171,9 @@ void fat16_flush_pending(void);
  * lock.  Called on the way out of every Linux-compat syscall; reports a hold
  * the CALLER still owns as [FAT-LEAK] (lock, acquire site, syscall). */
 void fat16_syscall_exit_check(long sysno);
+/* Combined fast syscall-exit hook: short-circuits in one branch when no FAT
+ * lock is held and no FAT sector is dirty, avoiding get_cpuid() + dual calls. */
+void fat16_syscall_exit_fast(long sysno);
 
 /**
  * L78: where the FAT entry for `lba` lives (block-stress write-verify guard).
