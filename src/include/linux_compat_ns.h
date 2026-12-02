@@ -13,10 +13,10 @@
  */
 
 #define LINUX_ID_MAP_MAX       5
-#define LINUX_NS_MAX_USER      64
-#define LINUX_NS_MAX_PID       64
-#define LINUX_NS_MAX_NET       64
-#define LINUX_NS_MAX_CHROOT    64
+#define LINUX_NS_MAX_USER      512
+#define LINUX_NS_MAX_PID       512
+#define LINUX_NS_MAX_NET       512
+#define LINUX_NS_MAX_CHROOT    512
 #define LINUX_PID_NS_MAX_DEPTH 8
 #define LINUX_NS_PATH_MAX      1024
 #define LINUX_OVERFLOW_ID      65534u

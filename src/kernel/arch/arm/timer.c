@@ -41,14 +41,43 @@ void timer_init(void) {
  * Reloads the timer's countdown register for the next periodic tick.
  */
 void timer_reload(void) {
-  // Reset the countdown for the next tick
-  __asm__ volatile("msr cntv_tval_el0, %0" : : "r"(timer_tick_value));
+  // Reset the countdown and guarantee ENABLE=1, IMASK=0, followed by ISB
+  // before GICC_EOIR so Hypervisor.framework sees ISTATUS==0 and unmasks vtimer.
+  uint64_t ctl = 1;
+  __asm__ volatile(
+      "msr cntv_tval_el0, %0\n\t"
+      "msr cntv_ctl_el0, %1\n\t"
+      "isb"
+      : : "r"(timer_tick_value), "r"(ctl) : "memory");
   {
     extern void net_timer_tick(void);
     extern uint32_t get_cpuid(void);
     if (get_cpuid() == 0)
       net_timer_tick();
   }
+}
+
+/**
+ * Ensures this CPU's virtual timer is armed before entering WFI.
+ * Returns 1 if the timer is already pending (ISTATUS==1) so safe_wfi()
+ * should unmask IRQs immediately instead of executing WFI.
+ */
+int timer_pre_wfi_check(void) {
+  if (!timer_tick_value) return 0;
+  uint64_t ctl = 0, raw_tval = 0;
+  __asm__ volatile("mrs %0, cntv_ctl_el0" : "=r"(ctl));
+  __asm__ volatile("mrs %0, cntv_tval_el0" : "=r"(raw_tval));
+  int32_t tval = (int32_t)(uint32_t)raw_tval;
+  if ((ctl & 3ULL) != 1ULL || tval > (int32_t)(timer_tick_value * 2ULL)) {
+    uint64_t en = 1;
+    __asm__ volatile(
+        "msr cntv_tval_el0, %0\n\t"
+        "msr cntv_ctl_el0, %1\n\t"
+        "isb"
+        : : "r"(timer_tick_value), "r"(en) : "memory");
+    return 0;
+  }
+  return ((ctl & 4ULL) != 0ULL || tval <= 0) ? 1 : 0;
 }
 
 /**

@@ -30,7 +30,7 @@
  * frame pool and are only allocated for CONNECTED pairs (socketpair, or a
  * connect()), so listeners and unconnected endpoints cost no ring memory
  * and .bss stays far below the ARM limine window (linker.ld ASSERT). */
-#define MAX_UNIX_PAIRS    256
+#define MAX_UNIX_PAIRS    2048
 #define K_UNIX_BACKLOG    32    /* max pending connections per listener */
 #define K_UNIX_PATH_MAX   108   /* sizeof(sun_path)                     */
 #define K_UNIX_SUN_LEN    110   /* sizeof(struct sockaddr_un) (Linux)   */
@@ -44,8 +44,8 @@
  * rwait/wwait are pid masks of parked readers/writers, exactly like
  * struct pipe's (wakes are drained only after the lock is dropped). */
 struct usock_chan {
-  uint8_t *ring; /* K_UNIX_RING bytes in the frame pool (NULL until the
-                    pair is connected; see usock.ring_base) */
+  uint8_t **ring_pg; /* K_UNIX_RING / 4096 lazy 4 KiB page pointers (NULL until
+                        connected; pages allocated on first write) */
   uint16_t msg_len[K_UNIX_MSGS];
   int16_t msg_fds[K_UNIX_MSGS][K_UNIX_MAX_FDS]; /* global fd indices, -1 */
   uint8_t msg_nfds[K_UNIX_MSGS];
@@ -99,7 +99,7 @@ struct usock {
   uint32_t qhead, qcount;
   struct pid_mask acc_wait;  /* pid mask: parked accept() callers  */
   struct pid_mask conn_wait; /* pid mask: parked connect() callers (queue full) */
-  uint8_t *ring_base; /* frame-pool block: chan[0].ring | chan[1].ring */
+  uint8_t **ring_dir; /* single 4 KiB frame: chan[0].ring_pg | chan[1].ring_pg */
   uint32_t rx_gen[2]; /* Gate C2: EPOLLET RX/EOF/accept generation per end */
   uint32_t tx_gen[2]; /* Gate C2: EPOLLET TX full->writable generation per end */
   uint8_t  tx_full[2];

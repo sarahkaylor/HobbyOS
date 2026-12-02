@@ -786,6 +786,21 @@ static void scenario_write(int bs, const char *features, int cache) {
     }
   }
   CHECK(rmdir_at("/EXT/many") == 0, "rmdir many");
+  /* Stale writeback / truncate against a deleted inode must fail with -ENOENT
+   * and never allocate orphan blocks on the freed inode. */
+  {
+    struct ext2_res sr;
+    uint32_t sino = 0;
+    CHECK(res("/EXT/stale_wb", 0, &sr) == -ENOENT, "stale_wb absent");
+    CHECK(ext2_create(&FS, sr.parent, sr.name, sr.name_len, 0644, &sino) == 0,
+          "create stale_wb");
+    CHECK(ext2_write(&FS, sino, 0, b, 4096) == 4096, "write stale_wb");
+    CHECK(unlink_at("/EXT/stale_wb") == 0, "unlink stale_wb");
+    CHECK(ext2_write(&FS, sino, 0, b, 4096) == -ENOENT,
+          "write to deleted inode rejected with -ENOENT");
+    CHECK(ext2_truncate(&FS, sino, 8192) == -ENOENT,
+          "truncate on deleted inode rejected with -ENOENT");
+  }
   umount_img();
   CHECK(fsck(img, "after cleanup") == 0, "e2fsck clean after cleanup bs=%d", bs);
   free(b);

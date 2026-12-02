@@ -16,11 +16,17 @@ uint32_t get_cpuid(void) {
  * when polling inside EL1 syscalls where interrupts are naturally masked.
  */
 void safe_wfi(void) {
+  extern int timer_pre_wfi_check(void);
   uint64_t daif;
   __asm__ volatile("mrs %0, daif" : "=r"(daif));
-  __asm__ volatile("msr daifclr, #2" ::: "memory");
-  __asm__ volatile("wfi");
-  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  __asm__ volatile("msr daifset, #2\n\tisb" ::: "memory");
+  if (!timer_pre_wfi_check()) {
+    /* ARMv8 WFI wakes on any pending interrupt even while PSTATE.I == 1,
+     * avoiding the lost-wakeup window between unmasking IRQs and WFI. */
+    __asm__ volatile("dsb sy\n\twfi" ::: "memory");
+  }
+  __asm__ volatile("msr daifclr, #2\n\tisb" ::: "memory");
+  __asm__ volatile("msr daif, %0\n\tisb" : : "r"(daif) : "memory");
 }
 
 /**

@@ -4314,6 +4314,11 @@ void process_exit(struct trap_frame *tf) {
      exit(42) is delivered to the parent as (42 << 8).  The status lives on
      the anchor PCB, which stays in PROC_STATE_EXITED until the parent
      reaps. */
+  {
+    extern void linux_ns_on_exit(struct process *grp) __attribute__((weak));
+    if (grp && (grp->abi_flags & PROC_FLAG_LINUX_ABI) && linux_ns_on_exit)
+      linux_ns_on_exit(grp);
+  }
   cur->thread_ret = (uint64_t)code;
   cur->exit_status = (code & 0xff) << 8;
 
@@ -4770,6 +4775,11 @@ void process_kill_group_sig(struct process *p, int sig) {
    * release per fd, whichever path wins. */
   for (int i = 0; i < MAX_OPEN_FDS; i++)
     file_close(p, i);
+  {
+    extern void linux_ns_on_exit(struct process *grp) __attribute__((weak));
+    if (p && (p->abi_flags & PROC_FLAG_LINUX_ABI) && linux_ns_on_exit)
+      linux_ns_on_exit(p);
+  }
   process_wake_all();
 
   /* GB-159: the desktop's close path is kill()+waitpid(); it never reaches

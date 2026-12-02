@@ -83,7 +83,7 @@ static void test_unix_pair_alloc_close(void) {
   EXPECT_EQ(s->in_use, 0);
 
   /* Pool exhaustion: exactly MAX_UNIX_PAIRS live pairs. */
-  struct usock *held[MAX_UNIX_PAIRS];
+  static struct usock *held[MAX_UNIX_PAIRS];
   int n = 0;
   while (n < MAX_UNIX_PAIRS) {
     held[n] = usock_alloc_pair(K_UNIX_STREAM);
@@ -983,7 +983,7 @@ static void test_unix_named_many_clients(void) {
   named_env_leave(&e);
 
   /* Every pair went back to the pool: a full pool's worth allocates. */
-  struct usock *held[MAX_UNIX_PAIRS];
+  static struct usock *held[MAX_UNIX_PAIRS];
   int n = 0;
   while (n < MAX_UNIX_PAIRS && (held[n] = usock_alloc_pair(K_UNIX_STREAM)))
     n++;

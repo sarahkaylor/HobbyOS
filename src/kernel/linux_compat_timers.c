@@ -51,9 +51,9 @@
 #include "frame.h" /* C1-k5: epoll entry arrays */
 #include "kmem.h"
 
-/* C1-k5: 256 (was 48): one table holds every itimer, POSIX timer and timerfd
-   in the system; a slot is 56 B. */
-#define LT_MAX 256
+/* Multi-tab Chrome runs 3-5 timerfd/MessagePumpEpoll threads per process
+ * across 15-30 processes (1024 * 56 B = ~56 KiB BSS). */
+#define LT_MAX 1024
 
 /* Same contract as every other l_tab_* handler: write the result and say
    "answered" (linux_compat_fd.c/linux_compat_mem.c each carry this three-line
@@ -614,11 +614,14 @@ static int l_tmr_delete(struct process *p, struct trap_frame *tf) {
  * The entry array (16 B x 4096 = 64 KiB) is no longer inline: it comes from
  * the frame pool the first time a slot is used and stays with the slot (the
  * static part is ~100 B per instance). */
-/* Both x86_64 and ARM64 scale epoll to 64 instances x MAX_OPEN_FDS (4096);
- * entry arrays are frame-pool allocated on first use (~6.4 KiB static BSS). */
-#define LE_MAX 64
+/* Both x86_64 and ARM64 scale epoll to 512 instances x MAX_OPEN_FDS (4096)
+ * for multi-tab Chrome (15-30 processes x 3-5 MessagePumpEpoll threads).
+ * Entry, ET-state, and kbit arrays are frame-pool allocated on first use so
+ * static BSS actually shrinks vs the prior static le_kbit[64][4096]. */
+#define LE_MAX 512
 #define LE_FDS MAX_OPEN_FDS
 #define LE_ENT_PAGES ((int)((LE_FDS * 16 + 4095) / 4096))
+#define LE_KBIT_PAGES ((int)((LE_FDS + 4095) / 4096))
 struct le_ent {
   int fd;
   uint32_t events;
@@ -636,6 +639,7 @@ struct l_epoll {
   int hw;    /* C1-k4: high-water mark of n (one [EPOLLHW] row per new 2^k) */
   struct le_ent *e; /* LE_FDS entries (frame pool, kept with the slot) */
   struct epoll_et_state *st; /* Gate C2: LE_FDS ET/ONESHOT state records */
+  uint8_t *kbit; /* LE_FDS keybit cache (frame pool, kept with the slot) */
 };
 static struct l_epoll le[LE_MAX];
 
@@ -651,7 +655,6 @@ static struct l_epoll le[LE_MAX];
  * thread waits on the set.  wineserver rescanned all ~200 of its pipes on
  * every wake (linux_probe_ipclat I3). */
 #define LE_RECENT 32
-static uint8_t le_kbit[LE_MAX][LE_FDS];
 static uint64_t le_interest[LE_MAX];   /* filter of the entries' keys */
 static uint64_t le_pend[LE_MAX];       /* keys notified since the last take */
 static uint8_t le_full[LE_MAX];        /* the next wait must scan everything */
@@ -709,6 +712,14 @@ int lt_epoll_new(void) {
           return -ENOMEM;
         }
         le[i].st = (struct epoll_et_state *)phys_to_virt(pa);
+      }
+      if (!le[i].kbit) {
+        uint64_t pa = frame_alloc_contig(LE_KBIT_PAGES);
+        if (!pa) {
+          le[i].used = 0;
+          return -ENOMEM;
+        }
+        le[i].kbit = (uint8_t *)phys_to_virt(pa);
       }
       le_full[i] = 1; /* C1-k6 round 2: a fresh set scans everything */
       le_pend[i] = 0;
@@ -953,7 +964,7 @@ static int l_tmr_epoll_wait_common(struct process *p, struct trap_frame *tf,
         int kfd = (k < e->n) ? e->e[k].fd : -1;
         spinlock_release_irqrestore(&le_lock, lfl);
         int kb = (kfd >= 0) ? file_poll_keybit(p, kfd) : 64;
-        le_kbit[slot][k] = (uint8_t)kb;
+        le[slot].kbit[k] = (uint8_t)kb;
         if (kb < 63) interest |= 1ull << kb;
         else { interest |= POLL_KEYLESS_BIT; other = 1; }
       }
@@ -966,7 +977,7 @@ static int l_tmr_epoll_wait_common(struct process *p, struct trap_frame *tf,
     for (int k = 0; k < n && out < maxev; k++) {
       int i = (start + k) % n;
       if (!full) {
-        int kb = le_kbit[slot][i];
+        int kb = le[slot].kbit[i];
         int look = kb >= 63 || ((pend >> kb) & 1);
         for (int r = 0; !look && r < nrec; r++)
           if (le_recent[slot][r] == i) look = 1;

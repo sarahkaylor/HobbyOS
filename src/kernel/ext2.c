@@ -1395,6 +1395,7 @@ int64_t ext2_write(struct ext2_fs *fs, uint32_t ino, uint64_t off,
   struct e2i in;
   int err = iread(fs, ino, &in);
   if (err) return err;
+  if (in.dtime != 0 || (in.links == 0 && !is_open(fs, ino))) return -ENOENT;
   if (S_ISDIR_(in.mode)) return -EISDIR;
   if (!S_ISREG_(in.mode)) return -EINVAL;
   if (len == 0) return 0;
@@ -1453,6 +1454,7 @@ int ext2_truncate(struct ext2_fs *fs, uint32_t ino, uint64_t size) {
   struct e2i in;
   int err = iread(fs, ino, &in);
   if (err) return err;
+  if (in.dtime != 0 || (in.links == 0 && !is_open(fs, ino))) return -ENOENT;
   if (S_ISDIR_(in.mode)) return -EISDIR;
   if (!S_ISREG_(in.mode)) return -EINVAL;
   if (size > max_file_size(fs)) return -EFBIG;
