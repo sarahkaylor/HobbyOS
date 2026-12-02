@@ -172,6 +172,38 @@ struct l_altstack_state {
 };
 static struct l_altstack_state l_altstack[MAX_PROCESSES];
 
+/* POSIX process group ID and session ID per group leader (host PID, 0 = self).
+ * Inherited across fork() so forked children (e.g. Chrome Crashpad / daemons)
+ * are NOT group leaders and can call setsid(2) / setpgid(2) per POSIX. */
+static int l_pgid[MAX_PROCESSES];
+static int l_sid[MAX_PROCESSES];
+
+static int l_pgid_host(struct process *p) {
+  struct process *g = process_group(p);
+  if (!g || g->pid <= 0 || g->pid >= MAX_PROCESSES) return 0;
+  int v = __atomic_load_n(&l_pgid[g->pid], __ATOMIC_ACQUIRE);
+  return v > 0 ? v : g->pid;
+}
+
+static int l_sid_host(struct process *p) {
+  struct process *g = process_group(p);
+  if (!g || g->pid <= 0 || g->pid >= MAX_PROCESSES) return 0;
+  int v = __atomic_load_n(&l_sid[g->pid], __ATOMIC_ACQUIRE);
+  return v > 0 ? v : g->pid;
+}
+
+static int l_pid_in_caller_ns(struct process *caller, int hpid) {
+  if (!caller || hpid <= 0) return 0;
+  struct process *t = process_get_pcb(hpid);
+  if (t && t->state != PROC_STATE_FREE) {
+    int v = linux_ns_vpid_in_caller(caller, t);
+    return v > 0 ? v : 0;
+  }
+  /* Original leader already reaped: visible in root pidns as hpid. */
+  struct process *cg = process_group(caller);
+  return (cg && linux_ns_getpid(caller) == cg->pid) ? hpid : 0;
+}
+
 /* --- accessors for linux_compat_thr.c's frame engine ---------------------
  * One file owns the state; the engine that builds Linux rt_sigframes asks. */
 uint64_t linux_compat_sigmask_get(struct process *p) {
@@ -227,6 +259,8 @@ void linux_compat_sig_slot_reset(struct process *p) {
   l_altstack[cs].ss_size = 0;
   l_altstack[cs].ss_flags = 0;
   l_altstack[cs].in_use = 0;
+  __atomic_store_n(&l_pgid[cs], 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&l_sid[cs], 0, __ATOMIC_RELEASE);
   linux_cred_slot_reset(p);
   linux_ns_slot_reset(p);
   linux_seccomp_slot_reset(p);
@@ -281,6 +315,8 @@ void linux_compat_sig_fork(struct process *parent, struct process *child) {
   for (int i = 0; i < HO_SIG_MAX; i++) l_sigflags[cs][i] = l_sigflags[gs][i];
   for (int i = 0; i < HO_SIG_MAX; i++) l_samask[cs][i] = l_samask[gs][i];
   l_altstack[cs] = l_altstack[ps];
+  __atomic_store_n(&l_pgid[cs], l_pgid_host(parent), __ATOMIC_RELEASE);
+  __atomic_store_n(&l_sid[cs], l_sid_host(parent), __ATOMIC_RELEASE);
   linux_cred_on_fork(parent, child);
 }
 
@@ -1032,10 +1068,15 @@ static int l_signal_one(struct trap_frame *tf, const char *op, int tgid,
     linux_seccomp_on_exit(process_group(tgt));
   }
   cur = current_process();
-  if (cur && process_group(cur)->state == PROC_STATE_EXITED) {
-    tf->regs[0] = (uint64_t)(int64_t)rc;
-    schedule(tf, 0);
-    return 1; /* not reached: schedule() never returns here */
+  if (cur) {
+    struct process *cgrp = process_group(cur);
+    int st = cgrp ? cgrp->state : cur->state;
+    if (st == PROC_STATE_EXITED || st == PROC_STATE_FREE ||
+        st == PROC_STATE_THREAD_DONE) {
+      tf->regs[0] = (uint64_t)(int64_t)rc;
+      schedule(tf, 0);
+      return 1; /* not reached: schedule() never returns here */
+    }
   }
   return l_ret(tf, rc);
 }
@@ -1616,54 +1657,107 @@ static int l_proc_setpriority(struct process *p, struct trap_frame *tf) {
   return l_ret(tf, 0);
 }
 
-/* setpgid / getpgid / setsid / getsid.
+/* setpgid / getpgid / getpgrp / setsid / getsid.
  *
- * There is no pgid or session FIELD in the PCB, and this lane may not add one
- * (process.h belongs to the process lane).  What exists is the group ANCHOR:
- * process_group() maps a thread to its leader, and process.c sets tgid = pid at
- * creation, so every process is its own anchor.  Translating onto that gives
- * answers that are true of this kernel rather than invented:
- *
- *   getpgid / getsid   the anchor's pid (session == group here; documented).
- *   setpgid(0,0)       "be your own group leader" — already true, success.
- *   setpgid(_, other)  joining another group is not expressible: -EPERM, which
- *                      is also what Linux answers for a cross-session join.
- *   setsid             -EPERM: Linux refuses exactly when the caller is already
- *                      a group leader, which every HobbyOS process is.
- *
- * A caller that needs real sessions (a daemon double-fork) will see the EPERM
- * and the file header's note; nothing silently pretends the session changed. */
+ * Tracked per group leader in l_pgid[] / l_sid[] (0 = own pid), inherited
+ * across fork() in linux_compat_sig_fork() and reset in slot_reset().
+ * This gives real POSIX session/group semantics (Chrome Crashpad's fork+setsid
+ * subprocess launch, daemon double-forks, shell job control) without adding
+ * Linux fields to struct process. */
 static int l_proc_getpgid(struct process *p, struct trap_frame *tf) {
   int err = 0;
   struct process *t = l_pcb_of(p, (int)l_argi(tf, 0), &err);
   if (err != 0 || !t) return l_ret(tf, err ? err : -ESRCH);
-  return l_ret(tf, process_group(t)->pid);
+  return l_ret(tf, l_pid_in_caller_ns(p, l_pgid_host(t)));
 }
 
 static int l_proc_getpgrp(struct process *p, struct trap_frame *tf) {
   if (!p) return l_ret(tf, -ESRCH);
-  return l_ret(tf, linux_ns_getpid(p));
+  return l_ret(tf, l_pid_in_caller_ns(p, l_pgid_host(p)));
 }
 
 static int l_proc_getsid(struct process *p, struct trap_frame *tf) {
-  return l_proc_getpgid(p, tf); /* no session layer: sid == group anchor */
-}
-
-static int l_proc_setpgid(struct process *p, struct trap_frame *tf) {
-  int pgid = (int)l_argi(tf, 1);
   int err = 0;
   struct process *t = l_pcb_of(p, (int)l_argi(tf, 0), &err);
   if (err != 0 || !t) return l_ret(tf, err ? err : -ESRCH);
-  if (pgid < 0) return l_ret(tf, -EINVAL);
-  if (t != p) return l_ret(tf, -EPERM);
-  if (pgid == 0 || pgid == p->pid) return l_ret(tf, 0);
-  return l_ret(tf, -EPERM);
+  return l_ret(tf, l_pid_in_caller_ns(p, l_sid_host(t)));
+}
+
+static int l_proc_setpgid(struct process *p, struct trap_frame *tf) {
+  int req_pid = (int)l_argi(tf, 0);
+  int req_pgid = (int)l_argi(tf, 1);
+  if (req_pgid < 0) return l_ret(tf, -EINVAL);
+  int err = 0;
+  struct process *t = l_pcb_of(p, req_pid, &err);
+  if (err != 0 || !t) return l_ret(tf, err ? err : -ESRCH);
+  struct process *pgrp = process_group(p);
+  struct process *tgrp = process_group(t);
+  if (!pgrp || !tgrp) return l_ret(tf, -ESRCH);
+  if (tgrp != pgrp && tgrp->parent_pid != pgrp->pid)
+    return l_ret(tf, -ESRCH);
+  int new_pgid = tgrp->pid;
+  if (req_pgid > 0) {
+    new_pgid = linux_ns_resolve_pid(p, req_pgid);
+    if (new_pgid <= 0) return l_ret(tf, -EPERM);
+  }
+  uint64_t f = spinlock_acquire_irqsave(&proc_lock);
+  int t_sid = l_sid_host(tgrp);
+  int p_sid = l_sid_host(pgrp);
+  if (t_sid != p_sid) {
+    spinlock_release_irqrestore(&proc_lock, f);
+    return l_ret(tf, -EPERM);
+  }
+  if (t_sid == tgrp->pid && new_pgid != tgrp->pid) {
+    spinlock_release_irqrestore(&proc_lock, f);
+    return l_ret(tf, -EPERM);
+  }
+  if (new_pgid != tgrp->pid) {
+    int found = 0;
+    for (int i = 1; i < MAX_PROCESSES; i++) {
+      struct process *q = process_get_pcb(i);
+      if (!q || q->is_thread || q->state == PROC_STATE_FREE ||
+          q->state == PROC_STATE_EXITED || q->state == PROC_STATE_THREAD_DONE)
+        continue;
+      if (l_pgid_host(q) == new_pgid && l_sid_host(q) == p_sid) {
+        found = 1;
+        break;
+      }
+    }
+    if (!found) {
+      spinlock_release_irqrestore(&proc_lock, f);
+      return l_ret(tf, -EPERM);
+    }
+  }
+  __atomic_store_n(&l_pgid[tgrp->pid], new_pgid, __ATOMIC_RELEASE);
+  spinlock_release_irqrestore(&proc_lock, f);
+  return l_ret(tf, 0);
 }
 
 static int l_proc_setsid(struct process *p, struct trap_frame *tf) {
-  (void)p;
-  (void)tf;
-  return l_ret(tf, -EPERM);
+  if (!p) return l_ret(tf, -ESRCH);
+  struct process *grp = process_group(p);
+  if (!grp || grp->pid <= 0 || grp->pid >= MAX_PROCESSES)
+    return l_ret(tf, -ESRCH);
+  int my_pid = grp->pid;
+  uint64_t f = spinlock_acquire_irqsave(&proc_lock);
+  if (l_pgid_host(grp) == my_pid) {
+    spinlock_release_irqrestore(&proc_lock, f);
+    return l_ret(tf, -EPERM);
+  }
+  for (int i = 1; i < MAX_PROCESSES; i++) {
+    struct process *q = process_get_pcb(i);
+    if (!q || q->is_thread || q->state == PROC_STATE_FREE ||
+        q->state == PROC_STATE_EXITED || q->state == PROC_STATE_THREAD_DONE)
+      continue;
+    if (l_pgid_host(q) == my_pid) {
+      spinlock_release_irqrestore(&proc_lock, f);
+      return l_ret(tf, -EPERM);
+    }
+  }
+  __atomic_store_n(&l_pgid[my_pid], my_pid, __ATOMIC_RELEASE);
+  __atomic_store_n(&l_sid[my_pid], my_pid, __ATOMIC_RELEASE);
+  spinlock_release_irqrestore(&proc_lock, f);
+  return l_ret(tf, linux_ns_getpid(p));
 }
 
 /* sched_getaffinity(pid, len, mask) / sched_setaffinity(pid, len, mask).

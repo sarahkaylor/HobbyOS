@@ -424,9 +424,14 @@ enter_user_space:
     // Calculate target_tf = target_sp - 272 (destination)
     sub x2, x1, #272
 
-    // Copy 272 bytes from x0 to x2 BACKWARDS
-    // Because x2 (destination) is at a higher address than x0 (source)
-    // and they overlap, a forward copy corrupts the source.
+    // Overlap-safe 272-byte memmove from x0 (source) to x2 (destination).
+    // From a normal EL0 trap, x0 < x2 (copy backwards so high writes don't
+    // clobber unread source bytes).  From boot/start_scheduler (deep initial
+    // stack above target_sp = __stack_top - cpu*64K - 4K), x2 < x0 can overlap
+    // in the opposite direction — copy forwards in that case so x0[0..N] is
+    // read before [x2..] overwrites it.
+    cmp x2, x0
+    b.lo 3f
     mov x3, #272
 1:
     cmp x3, #0
@@ -435,6 +440,15 @@ enter_user_space:
     ldr x4, [x0, x3]
     str x4, [x2, x3]
     b 1b
+3:
+    mov x3, #0
+4:
+    cmp x3, #272
+    b.eq 2f
+    ldr x4, [x0, x3]
+    str x4, [x2, x3]
+    add x3, x3, #8
+    b 4b
 2:
     // Now switch SP to the new trap frame
     mov sp, x2

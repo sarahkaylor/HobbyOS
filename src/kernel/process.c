@@ -218,13 +218,9 @@ extern void arch_fpu_reset(struct process *p);
 #endif
 
 // Process table
-#ifdef __x86_64__
-/* Gate C2: frame-backed on x86_64 so 2048 PCB slots (~26 MiB) live in a whole
- * 32 MiB frame-pool block rather than static kernel .bss (CP_KHOLE_HI). */
+/* Gate C2: frame-backed on both x86_64 and ARM64 so 2048 PCB slots (~26 MiB)
+ * live in a whole 32 MiB frame-pool block rather than static kernel .bss. */
 static struct process *proc_table;
-#else
-static struct process proc_table[MAX_PROCESSES];
-#endif
 /* GB-217: counted "process_create_v2: no address space" failures. */
 static int gb217_noas;
 
@@ -711,7 +707,6 @@ static int process_reserve_or_alloc_block(int *blk_slot, const char *what) {
   return *blk_slot;
 }
 
-#ifdef __x86_64__
 _Static_assert((uint64_t)sizeof(struct process) * MAX_PROCESSES <= FRAME_BLOCK_SIZE,
                "proc_table must fit one frame block");
 _Static_assert((uint64_t)sizeof(struct ho_spawn_ex) * MAX_PROCESSES < FRAME_BLOCK_SIZE,
@@ -741,9 +736,6 @@ void *process_spawn_args_region(uint64_t bytes) {
   uint8_t *sbase = (uint8_t *)phys_to_virt(frame_block_base_phys(spawn_block));
   return (void *)(sbase + off);
 }
-#else
-static void process_tables_alloc(void) {}
-#endif
 
 static void process_fdt_alloc(void) {
   int fb = process_reserve_or_alloc_block(&fdt_block, "per-process fd tables");
@@ -9985,8 +9977,11 @@ int process_futex(struct process *caller, struct trap_frame *tf, uint64_t uaddr,
       if (m->state != PROC_STATE_FUTEX)
         continue;
       int match = (m->tgid == grp->pid && m->futex_uaddr == uaddr) ||
-                  (spa != 0 && m->futex_phys == spa &&
-                   !(m->abi_flags & PROC_FLAG_LINUX_ABI));
+                  (spa != 0 && m->futex_phys == spa
+#ifdef __x86_64__
+                   && !(m->abi_flags & PROC_FLAG_LINUX_ABI)
+#endif
+                  );
       if (!match)
         continue;
       m->futex_uaddr = 0;

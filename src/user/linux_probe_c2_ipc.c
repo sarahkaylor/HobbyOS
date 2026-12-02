@@ -86,7 +86,7 @@
 #ifndef SYS_sendmmsg
 #define SYS_sendmmsg 307
 #endif
-#ifndef SYS_getpgrp
+#if !defined(SYS_getpgrp) && defined(__x86_64__)
 #define SYS_getpgrp 111
 #endif
 #ifndef SYS_futex
@@ -511,7 +511,11 @@ static void test_getrandom_flags(void) {
 
 /* ---- C12: clone3 + CLONE_PIDFD + pidfd_open + waitid + getpgrp ---------- */
 static void test_clone3_pidfd_waitid(void) {
+#ifdef SYS_getpgrp
   long pg = syscall(SYS_getpgrp);
+#else
+  long pg = (long)getpgrp();
+#endif
   int pg_ok = (pg > 0 && pg == getpgid(0));
 
   /* clone3 with CLONE_PIDFD -> child exits 37 -> poll(pidfd) -> waitid(P_PIDFD, WNOWAIT -> reap) */
@@ -1036,6 +1040,27 @@ static void test_security_and_devfd(void) {
     close(pp[0]); close(pp[1]);
   }
   verdict("C20", "readdir(/dev/fd) enumerates open fds", c20_ok, "ok=%d", c20_ok);
+
+  /* C21: POSIX setsid() in forked child succeeds (Crashpad / daemon requirement)
+   * and a second setsid() in the new session leader fails with -EPERM. */
+  int c21_ok = 0;
+  pid_t sp = fork();
+  if (sp == 0) {
+    pid_t me = getpid();
+    pid_t s1 = setsid();
+    pid_t s2 = setsid();
+    int e2 = errno;
+    int ok = (s1 == me && getsid(0) == me && getpgid(0) == me &&
+              s2 == -1 && e2 == EPERM);
+    _exit(ok ? 0 : 41);
+  }
+  if (sp > 0) {
+    int st = 0;
+    if (waitpid(sp, &st, 0) == sp && WIFEXITED(st) && WEXITSTATUS(st) == 0)
+      c21_ok = 1;
+  }
+  verdict("C21", "fork()+setsid() succeeds; 2nd setsid EPERM", c21_ok,
+          "ok=%d", c21_ok);
 }
 
 int main(void) {

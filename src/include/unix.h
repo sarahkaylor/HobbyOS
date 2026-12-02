@@ -30,11 +30,7 @@
  * frame pool and are only allocated for CONNECTED pairs (socketpair, or a
  * connect()), so listeners and unconnected endpoints cost no ring memory
  * and .bss stays far below the ARM limine window (linker.ld ASSERT). */
-#ifdef __x86_64__
 #define MAX_UNIX_PAIRS    256
-#else
-#define MAX_UNIX_PAIRS    128
-#endif
 #define K_UNIX_BACKLOG    32    /* max pending connections per listener */
 #define K_UNIX_PATH_MAX   108   /* sizeof(sun_path)                     */
 #define K_UNIX_SUN_LEN    110   /* sizeof(struct sockaddr_un) (Linux)   */
