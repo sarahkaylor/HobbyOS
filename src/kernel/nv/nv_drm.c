@@ -2556,14 +2556,23 @@ void nv_drm_on_munmap(struct process *grp, uint64_t addr, uint64_t len) {
  * on a coherent GART BO (runs cleanly on QEMU without physical GPU hardware).
  */
 int nv_drm_test_prime_roundtrip(void) {
+  extern int process_kill(int pid);
+  int test_pid = process_create();
+  if (test_pid < 0)
+    return -13;
+  struct process *tp = process_get_pcb(test_pid);
+  tp->is_kernel_process = 1;
+
   int f_before = frame_free_count();
   uint32_t bo_idx = 0;
 
   /* Allocate a 64 KiB GART BO directly in g_bos[]. */
   struct nv_gart_bo gart;
   drm_zero(&gart, sizeof(gart));
-  if (nv_gart_alloc(NV_PAGE_64K, 0, &gart) != 0)
+  if (nv_gart_alloc(NV_PAGE_64K, 0, &gart) != 0) {
+    process_kill(test_pid);
     return -1;
+  }
 
   uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
   for (uint32_t i = 1; i < NV_DRM_BO_POOL_MAX; i++) {
@@ -2583,6 +2592,7 @@ int nv_drm_test_prime_roundtrip(void) {
   spinlock_release_irqrestore(&g_drm_lock, fl);
   if (!bo_idx) {
     nv_gart_free(&gart);
+    process_kill(test_pid);
     return -2;
   }
 
@@ -2599,20 +2609,32 @@ int nv_drm_test_prime_roundtrip(void) {
   }
   spinlock_release_irqrestore(&g_drm_lock, fl);
   if (!c1 || !c2) {
+    if (c1) nv_drm_release_priv(NV_DRM_FD_RENDER, c1);
+    if (c2) nv_drm_release_priv(NV_DRM_FD_RENDER, c2);
     bo_put_unlocked(bo_idx);
+    process_kill(test_pid);
     return -3;
   }
 
   uint32_t h1 = 0;
-  if (client_install_bo(c1, bo_idx, &h1) != 0 || h1 == 0)
+  if (client_install_bo(c1, bo_idx, &h1) != 0 || h1 == 0) {
+    nv_drm_release_priv(NV_DRM_FD_RENDER, c1);
+    nv_drm_release_priv(NV_DRM_FD_RENDER, c2);
+    bo_put_unlocked(bo_idx);
+    process_kill(test_pid);
     return -4;
+  }
   /* Drop initial creator ref; client 1 now holds the sole ref (refs == 1). */
   bo_put_unlocked(bo_idx);
 
   /* Export PRIME slot from client 1's handle (refs -> 2). */
   uint32_t looked = client_lookup_bo(c1, h1);
-  if (looked != bo_idx)
+  if (looked != bo_idx) {
+    nv_drm_release_priv(NV_DRM_FD_RENDER, c1);
+    nv_drm_release_priv(NV_DRM_FD_RENDER, c2);
+    process_kill(test_pid);
     return -5;
+  }
   struct nv_prime_priv *pp = 0;
   fl = spinlock_acquire_irqsave(&g_drm_lock);
   for (uint32_t i = 0; i < NV_DRM_PRIME_MAX; i++) {
@@ -2626,17 +2648,43 @@ int nv_drm_test_prime_roundtrip(void) {
   spinlock_release_irqrestore(&g_drm_lock, fl);
   if (!pp) {
     bo_put_unlocked(bo_idx);
+    nv_drm_release_priv(NV_DRM_FD_RENDER, c1);
+    nv_drm_release_priv(NV_DRM_FD_RENDER, c2);
+    process_kill(test_pid);
     return -6;
   }
 
-  /* Verify nv_drm_file_size() reports exact BO size for PRIME fd. */
-  struct file fake_f;
-  drm_zero(&fake_f, sizeof(fake_f));
-  fake_f.type = FILE_TYPE_DRM;
-  fake_f.drm.kind = NV_DRM_FD_PRIME;
-  fake_f.drm.priv = pp;
-  if (nv_drm_file_size(&fake_f) != (int64_t)NV_PAGE_64K)
+  /* Install real PRIME fd on tp and exercise the exact DRI3/Mesa lseek sequence
+   * (SEEK_CUR -> SEEK_END -> SEEK_SET -> SEEK_END -> file_drm_priv -> fstat).
+   * Regression test for fs.c file_seek clobbering union f->drm.priv (#134). */
+  int pfd = file_drm_install(tp, NV_DRM_FD_PRIME, pp);
+  if (pfd < 0) {
+    nv_drm_release_priv(NV_DRM_FD_RENDER, c1);
+    nv_drm_release_priv(NV_DRM_FD_RENDER, c2);
+    nv_drm_release_priv(NV_DRM_FD_PRIME, pp);
+    process_kill(test_pid);
+    return -14;
+  }
+  int lerr = 0;
+  int64_t r_cur  = file_seek(tp, pfd, 0, 1 /* SEEK_CUR */, &lerr);
+  int64_t r_end1 = file_seek(tp, pfd, 0, 2 /* SEEK_END */, &lerr);
+  int64_t r_set  = file_seek(tp, pfd, 0, 0 /* SEEK_SET */, &lerr);
+  int64_t r_end2 = file_seek(tp, pfd, 0, 2 /* SEEK_END */, &lerr);
+  int fkind = 0;
+  void *priv_after = file_drm_priv(tp, pfd, &fkind);
+  struct k_stat kst;
+  drm_zero(&kst, sizeof(kst));
+  int fst_rc = file_stat_fd(tp, pfd, &kst, &lerr);
+  if (r_cur != 0 || r_end1 != (int64_t)NV_PAGE_64K ||
+      r_set != 0 || r_end2 != (int64_t)NV_PAGE_64K ||
+      priv_after != pp || fkind != NV_DRM_FD_PRIME ||
+      fst_rc != 0 || (uint64_t)kst.st_size != NV_PAGE_64K) {
+    (void)file_close(tp, pfd);
+    nv_drm_release_priv(NV_DRM_FD_RENDER, c1);
+    nv_drm_release_priv(NV_DRM_FD_RENDER, c2);
+    process_kill(test_pid);
     return -7;
+  }
 
   /* Same-client deduplication: client 1 already owns bo_idx at h1. */
   uint32_t dup_h = 0;
@@ -2648,31 +2696,54 @@ int nv_drm_test_prime_roundtrip(void) {
     }
   }
   spinlock_release_irqrestore(&g_drm_lock, fl);
-  if (dup_h != h1)
+  if (dup_h != h1) {
+    (void)file_close(tp, pfd);
+    nv_drm_release_priv(NV_DRM_FD_RENDER, c1);
+    nv_drm_release_priv(NV_DRM_FD_RENDER, c2);
+    process_kill(test_pid);
     return -8;
+  }
 
   /* Cross-client import into client 2 -> fresh handle h2 (refs -> 3). */
   uint32_t h2 = 0;
-  if (client_install_bo(c2, bo_idx, &h2) != 0 || h2 == 0)
+  if (client_install_bo(c2, bo_idx, &h2) != 0 || h2 == 0) {
+    (void)file_close(tp, pfd);
+    nv_drm_release_priv(NV_DRM_FD_RENDER, c1);
+    nv_drm_release_priv(NV_DRM_FD_RENDER, c2);
+    process_kill(test_pid);
     return -9;
+  }
 
-  /* Release client 1 and PRIME fd; BO must stay alive while client 2 holds h2! */
+  /* Release client 1 and close PRIME fd (must release pp via fs.c without leak);
+   * BO must stay alive while client 2 holds h2! */
   nv_drm_release_priv(NV_DRM_FD_RENDER, c1);
-  nv_drm_release_priv(NV_DRM_FD_PRIME, pp);
+  int close_rc = file_close(tp, pfd);
+  if (close_rc != 0) {
+    nv_drm_release_priv(NV_DRM_FD_RENDER, c2);
+    process_kill(test_pid);
+    return -15;
+  }
   fl = spinlock_acquire_irqsave(&g_drm_lock);
-  int alive_after_c1 = (g_bos[bo_idx].in_use && g_bos[bo_idx].refs == 1);
+  int alive_after_c1 = (g_bos[bo_idx].in_use && g_bos[bo_idx].refs == 1 && !pp->in_use);
   spinlock_release_irqrestore(&g_drm_lock, fl);
-  if (!alive_after_c1)
+  if (!alive_after_c1) {
+    nv_drm_release_priv(NV_DRM_FD_RENDER, c2);
+    process_kill(test_pid);
     return -10;
+  }
 
   /* Release client 2 -> BO drops to 0 refs and returns every frame. */
   nv_drm_release_priv(NV_DRM_FD_RENDER, c2);
   fl = spinlock_acquire_irqsave(&g_drm_lock);
   int freed = !g_bos[bo_idx].in_use;
   spinlock_release_irqrestore(&g_drm_lock, fl);
-  if (!freed)
+  if (!freed) {
+    process_kill(test_pid);
     return -11;
-  if (frame_free_count() != f_before)
+  }
+  int f_after = frame_free_count();
+  process_kill(test_pid);
+  if (f_after != f_before)
     return -12;
   return 0;
 }

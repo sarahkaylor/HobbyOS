@@ -2815,7 +2815,7 @@ int64_t file_seek(struct process *p, int fd, int64_t offset, int whence,
     else if (f->type == FILE_TYPE_NFS || f->type == FILE_TYPE_NFSDIR)
       base = (int64_t)f->nfs.cursor;
     else
-      base = (int64_t)f->ext2.cursor;
+      base = 0;
   } else {
     *errp = (f->type == FILE_TYPE_PIPE || f->type == FILE_TYPE_UNIXSOCK ||
              f->type == FILE_TYPE_CONSOLE || f->type == FILE_TYPE_DEVNULL ||
@@ -2849,8 +2849,10 @@ int64_t file_seek(struct process *p, int fd, int64_t offset, int whence,
     f->memfd.cursor = (uint64_t)newpos;
   else if (f->type == FILE_TYPE_NFS || f->type == FILE_TYPE_NFSDIR)
     f->nfs.cursor = (uint64_t)newpos;
-  else
+  else if (f->type == FILE_TYPE_EXT2 || f->type == FILE_TYPE_EXT2DIR)
     f->ext2.cursor = (uint64_t)newpos;
+  /* Note: FILE_TYPE_DRM (NV_DRM_FD_PRIME) is a stateless dma-buf seek; never
+   * fall into ext2.cursor which shares union offset +8 with f->drm.priv. */
   ylock_release(&f->lock);
   *errp = 0;
   return newpos;
