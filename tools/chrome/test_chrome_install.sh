@@ -63,7 +63,7 @@ esac
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT_DIR="${OUT_DIR:-/tmp/hobbyos_chrome_install_${ARCH}}"
-TIMEOUT="${TIMEOUT:-$([ "$ARCH" = "x86_64" ] && echo 300 || echo 600)}"
+TIMEOUT="${TIMEOUT:-$([ "$ARCH" = "x86_64" ] && echo 600 || echo 600)}"
 DEB_URL="https://dl.google.com/linux/direct/google-chrome-stable_current_${DEB_ARCH}.deb"
 [ -n "$DEB_SRC" ] || DEB_SRC="$DEB_URL"
 

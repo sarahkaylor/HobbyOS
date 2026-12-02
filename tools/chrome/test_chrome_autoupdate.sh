@@ -70,7 +70,7 @@ esac
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 MIRROR_PY="$ROOT/tools/chrome/mk_signed_apt_mirror.py"
 OUT_DIR="${OUT_DIR:-/tmp/hobbyos_chrome_autoupdate_${ARCH}}"
-TIMEOUT="${TIMEOUT:-$([ "$ARCH" = "x86_64" ] && echo 420 || echo 720)}"
+TIMEOUT="${TIMEOUT:-$([ "$ARCH" = "x86_64" ] && echo 780 || echo 720)}"
 export PATH="/usr/sbin:/sbin:/opt/homebrew/opt/e2fsprogs/sbin:/opt/homebrew/sbin:$PATH"
 mkdir -p "$OUT_DIR"
 

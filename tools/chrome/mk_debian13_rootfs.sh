@@ -371,26 +371,24 @@ exec "$@"
 EOF
   chmod 0755 "$root/usr/local/bin/hobbyos-run-as-hobby"
 
-  # 7. PulseAudio HobbyOS config (ALSA primary + automatic null-sink fallback)
+  # 7. PulseAudio HobbyOS config (48kHz multi-tab mixer sink bridged to HobbyOS ALSA plughw:0,0)
   mkdir -p "$root/etc/pulse"
   cat > "$root/etc/pulse/hobbyos-default.pa" <<'EOF'
 #!/usr/bin/pulseaudio -nF
-# HobbyOS PulseAudio configuration: ALSA playback sink (linux_snd.c) with
-# automatic null-sink fallback (for headless/ARM64 QEMU without virtio-snd).
-# Invoked with `pulseaudio -n -F /etc/pulse/hobbyos-default.pa` so /etc/pulse/default.pa
-# is never loaded first, and ALSA targets plughw:0,0 directly (avoiding loopback via
-# libasound2-plugins' default->pulse route).
+# HobbyOS PulseAudio configuration: 48 kHz stereo multi-tab mixer sink.
+# Invoked with `pulseaudio -n -F /etc/pulse/hobbyos-default.pa --daemonize=no`
+# so /etc/pulse/default.pa is never loaded first. hobbyos-session-services.sh
+# bridges hobbyos_alsa.monitor -> aplay -D plughw:0,0 whenever /dev/snd/pcmC0D0p
+# is present (avoiding alsa-lib's /dev/snd/timer open under module-alsa-sink
+# period_event=1 while providing 0-xrun multi-tab mixing onto streams=1 ALSA).
 .fail
 load-module module-device-restore
 load-module module-stream-restore
 load-module module-card-restore
 load-module module-native-protocol-unix auth-anonymous=1 socket=/run/user/1000/pulse/native
 load-module module-default-device-restore
-load-module module-always-sink
-
-.nofail
-load-module module-alsa-sink device=plughw:0,0 sink_name=hobbyos_alsa sink_properties="device.description='HobbyOS ALSA Audio'"
-.fail
+load-module module-null-sink sink_name=hobbyos_alsa rate=48000 channels=2 format=s16le sink_properties="device.description='HobbyOS ALSA Audio'"
+set-default-sink hobbyos_alsa
 EOF
   chmod 0644 "$root/etc/pulse/hobbyos-default.pa"
 
@@ -634,24 +632,32 @@ if command -v gnome-keyring-daemon >/dev/null 2>&1; then
   log "gnome-keyring-daemon started (control=${GNOME_KEYRING_CONTROL:-default})"
 fi
 
-# 6. PulseAudio (multi-tab audio mixing over HobbyOS ALSA + null fallback)
+# 6. PulseAudio (multi-tab 48kHz audio mixing + live ALSA bridge to HobbyOS /dev/snd/pcmC0D0p)
 if command -v pulseaudio >/dev/null 2>&1; then
   if [ ! -S "$PULSE_SOCK" ]; then
+    rm -f "$PULSE_SOCK" "$PULSE_DIR/pid"
     DBUS_SESSION_BUS_ADDRESS="$SESSION_BUS_ADDR" \
     XDG_RUNTIME_DIR="$RUNTIME_DIR" \
     PULSE_RUNTIME_PATH="$PULSE_DIR" \
-    timeout 5 /usr/local/bin/hobbyos-run-as-hobby \
+    /usr/local/bin/hobbyos-run-as-hobby \
     pulseaudio -n -F /etc/pulse/hobbyos-default.pa \
-      --daemonize=yes --exit-idle-time=-1 --disallow-exit 2>&1 || \
-    DBUS_SESSION_BUS_ADDRESS="$SESSION_BUS_ADDR" \
-    XDG_RUNTIME_DIR="$RUNTIME_DIR" \
-    PULSE_RUNTIME_PATH="$PULSE_DIR" \
-    timeout 5 /usr/local/bin/hobbyos-run-as-hobby \
-    pulseaudio -n --daemonize=yes --exit-idle-time=-1 --disallow-exit \
-      --load="module-native-protocol-unix auth-anonymous=1 socket=$PULSE_SOCK" \
-      --load="module-null-sink sink_name=hobbyos_null" 2>&1 || \
-    log "WARN: pulseaudio failed to start (non-fatal)"
-    wait_path "$PULSE_SOCK" 10 && log "pulseaudio ready ($PULSE_SOCK)" || true
+      --daemonize=no --exit-idle-time=-1 --disallow-exit >/var/log/hobbyos-pulse.log 2>&1 &
+    CHILD_PIDS+=($!)
+    if wait_path "$PULSE_SOCK" 15; then
+      log "pulseaudio ready ($PULSE_SOCK)"
+      if [ -e /dev/snd/pcmC0D0p ] && command -v parec >/dev/null 2>&1 && command -v aplay >/dev/null 2>&1; then
+        DBUS_SESSION_BUS_ADDRESS="$SESSION_BUS_ADDR" \
+        XDG_RUNTIME_DIR="$RUNTIME_DIR" \
+        PULSE_SERVER="unix:$PULSE_SOCK" \
+        /usr/local/bin/hobbyos-run-as-hobby \
+        bash -c 'exec parec --device=hobbyos_alsa.monitor --rate=48000 --channels=2 --format=s16le --latency-msec=40 | exec aplay -q -D plughw:0,0 -t raw -f S16_LE -r 48000 -c 2' \
+          >/var/log/hobbyos-alsa-bridge.log 2>&1 &
+        CHILD_PIDS+=($!)
+        log "pulseaudio ALSA bridge started (hobbyos_alsa -> plughw:0,0)"
+      fi
+    else
+      log "WARN: pulseaudio socket did not appear within 3s (non-fatal)"
+    fi
   fi
 fi
 
