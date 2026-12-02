@@ -21,9 +21,11 @@
  * Bit 0 is never used (pid 0 is the reserved kernel slot), which keeps
  * "mask is empty" and "no pid" unambiguous.
  */
-/* Both x86_64 and ARM64 run MAX_PROCESSES = 512 (ARM64 uses 16-bit hardware
- * ASIDs when available and generation+root-tracked 8-bit ASIDs otherwise). */
-#define PID_MASK_BITS 512
+#ifdef __x86_64__
+#define PID_MASK_BITS 2048 /* Gate C2: MAX_PROCESSES is 2048 on x86_64 */
+#else
+#define PID_MASK_BITS 512  /* ARM64: MAX_PROCESSES is 512 */
+#endif
 #define PID_MASK_WORDS (PID_MASK_BITS / 64)
 
 struct pid_mask {

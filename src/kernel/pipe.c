@@ -153,6 +153,9 @@ int pipe_alloc_ex(struct file **f0, struct file **f1, int linux) {
       pp->cap = big ? PIPE_SIZE_LINUX : PIPE_SIZE;
       pp->reader_pid_mask = (struct pid_mask){0};
       pp->writer_pid_mask = (struct pid_mask){0};
+      pp->rx_gen = 0;
+      pp->tx_gen = 0;
+      pp->tx_full = 0;
       spinlock_release(&pp->lock);
 
       (*f0)->type = FILE_TYPE_PIPE;
@@ -227,6 +230,7 @@ void pipe_close(struct pipe *p, int end) {
       // re-wake (or appear to hold) pids that are no longer waiting.
       wake_mask = p->writer_pid_mask;
       pid_mask_zero(&p->writer_pid_mask);
+      __atomic_fetch_add(&p->tx_gen, 1u, __ATOMIC_RELEASE);
     }
   } else {
     if (p->writer_count > 0) p->writer_count--;
@@ -234,6 +238,7 @@ void pipe_close(struct pipe *p, int end) {
       // Wake up readers (they will get 0 on read)
       wake_mask = p->reader_pid_mask;
       pid_mask_zero(&p->reader_pid_mask);
+      __atomic_fetch_add(&p->rx_gen, 1u, __ATOMIC_RELEASE);
     }
   }
   /* C1-k4: the last close of both ends returns the ring's frames. */
@@ -294,6 +299,7 @@ int pipe_read_ex(struct pipe *p, void *buf, int n, int nonblock) {
     pid_mask_zero(&wake_mask);
 
     spinlock_acquire(&p->lock);
+    int was_writable = pipe_writable(p);
 
     while (i < n && p->count > 0) {
       d[i] = *pipe_at(p, p->tail);
@@ -308,6 +314,10 @@ int pipe_read_ex(struct pipe *p, void *buf, int n, int nonblock) {
     if (i > 0) {
       wake_mask = p->writer_pid_mask;
       pid_mask_zero(&p->writer_pid_mask);
+      if ((!was_writable || p->tx_full) && pipe_writable(p)) {
+        p->tx_full = 0;
+        __atomic_fetch_add(&p->tx_gen, 1u, __ATOMIC_RELEASE);
+      }
     }
 
     if (i == 0 && n > 0) {
@@ -503,8 +513,10 @@ int pipe_writev_ex(struct pipe *p, const struct pipe_seg *seg, int nseg,
       done += w;
       wake_mask = p->reader_pid_mask;
       pid_mask_zero(&p->reader_pid_mask);
+      __atomic_fetch_add(&p->rx_gen, 1u, __ATOMIC_RELEASE);
     }
     int finished = (done == total) || (!lx && done > 0) || (nonblock && done > 0);
+    if (!finished || (nonblock && done == 0)) p->tx_full = 1;
     if (finished || nonblock || !cur) {
       spinlock_release(&p->lock);
       drain_wakeup_mask(&wake_mask);

@@ -31,6 +31,9 @@ struct pipe {
   uint32_t writer_count;      /**< Number of processes with write access */
   struct pid_mask reader_pid_mask; /**< PIDs waiting to read (L12: >64 pids) */
   struct pid_mask writer_pid_mask; /**< PIDs waiting to write */
+  uint32_t rx_gen;            /**< Gate C2: bumped on write / writer EOF (EPOLLET) */
+  uint32_t tx_gen;            /**< Gate C2: bumped on full->writable / reader EOF */
+  uint8_t  tx_full;           /**< Gate C2: writer saw full/EAGAIN */
 };
 
 /* One gather segment of a pipe write (a user range already validated). */

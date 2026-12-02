@@ -101,6 +101,8 @@
 #include "timer.h"
 #include "vm.h"
 #include "vfs.h" /* cp/exec: VFS_PATH_MAX */
+#include "tmpfs.h"
+#include "ext2_vfs.h"
 #include "linux_exec.h"
 #include "linux_compat_cred.h"
 #include "linux_compat_ns.h"
@@ -492,7 +494,15 @@ static int l_readlink_target(struct process *p, const char *path, char *out,
 
   if (linux_ns_has_chroot(p)) return 0;
 
-  if (l_streq(path, "/proc/self")) {
+  if (l_streq(path, "/dev/fd")) {
+    src = "/proc/self/fd";
+  } else if (l_streq(path, "/dev/stdin")) {
+    src = "/proc/self/fd/0";
+  } else if (l_streq(path, "/dev/stdout")) {
+    src = "/proc/self/fd/1";
+  } else if (l_streq(path, "/dev/stderr")) {
+    src = "/proc/self/fd/2";
+  } else if (l_streq(path, "/proc/self")) {
     int n = l_dec(buf, (unsigned)(p ? linux_ns_getpid(p) : 0));
     buf[n] = '\0';
     src = buf;
@@ -519,6 +529,52 @@ static int l_readlink_target(struct process *p, const char *path, char *out,
     if (r != 0) return r; /* -EBADF for a closed fd, -ENOENT for a nameless one */
     (void)linux_ns_strip_chroot(p, raw_fd, buf, (int)sizeof buf);
     src = buf;
+  } else if (path[0] == '/' && path[1] == 'p' && path[2] == 'r' &&
+             path[3] == 'o' && path[4] == 'c' && path[5] == '/') {
+    /* /proc/<pid>/{exe,cwd,root,fd/N} */
+    const char *q = path + 6;
+    if (*q >= '0' && *q <= '9') {
+      unsigned pid = 0;
+      while (*q >= '0' && *q <= '9' && pid <= 100000u) {
+        pid = pid * 10u + (unsigned)(*q - '0');
+        q++;
+      }
+      int hpid = (pid > 0 && pid < (unsigned)MAX_PROCESSES)
+                     ? linux_ns_resolve_pid(p, (int)pid)
+                     : -ESRCH;
+      struct process *tp = (hpid > 0 && hpid < MAX_PROCESSES)
+                               ? process_get_pcb(hpid)
+                               : 0;
+      if (tp && tp->state != PROC_STATE_FREE) {
+        struct process *tg = process_group(tp);
+        if (l_streq(q, "/exe")) {
+          src = (tg && tg->exe_path[0]) ? tg->exe_path : tp->name;
+        } else if (l_streq(q, "/cwd")) {
+          const char *rcwd = (tg && tg->cwd[0]) ? tg->cwd : "/";
+          (void)linux_ns_strip_chroot(p, rcwd, buf, (int)sizeof buf);
+          src = buf;
+        } else if (l_streq(q, "/root")) {
+          src = "/";
+        } else if (q[0] == '/' && q[1] == 'f' && q[2] == 'd' && q[3] == '/') {
+          const char *np = q + 4;
+          unsigned fdv = 0;
+          int ok = (*np >= '0' && *np <= '9');
+          while (*np && ok) {
+            if (*np < '0' || *np > '9' || fdv > 100000u) { ok = 0; break; }
+            fdv = fdv * 10u + (unsigned)(*np - '0');
+            np++;
+          }
+          if (ok) {
+            char raw_fd[VFS_PATH_MAX];
+            int r = file_path_of(tg, (int)fdv, raw_fd, (int)sizeof raw_fd);
+            if (r != 0) return r;
+            (void)linux_ns_strip_chroot(p, raw_fd, buf, (int)sizeof buf);
+            src = buf;
+          }
+        }
+      }
+    }
+    if (!src) return 0;
   } else {
     int sn = linux_sysfs_drm_readlink(path, out, (int)cap);
     if (sn > 0) return sn;
@@ -568,10 +624,11 @@ static int l_readlink_at(struct process *p, int dirfd, uint64_t upath,
       if (l_copy_to_user(p, ubuf, target, (uint64_t)vr) != 0) return -EFAULT;
       return vr;
     }
-    if (vr < 0) return vr;
+    if (vr < 0 && vr != -EINVAL) return vr;
     struct k_stat ks;
     int err = 0;
-    if (file_stat_path(p, abs, &ks, &err) != 0) return -(err ? err : EIO);
+    if (file_stat_path_ex(p, abs, 0, &ks, &err) != 0)
+      return -(err ? err : ENOENT);
     return -EINVAL;
   }
   if (n < 0) return n;
@@ -1225,48 +1282,60 @@ static int l_proc_umask(struct process *p, struct trap_frame *tf) {
    them.  stat() and access() read the same fill, and they must agree -- they
    did not while only the fd-based fill in fs.c carried the exec bits, and
    Files.isExecutable() stayed false for every file as a result. */
-static int l_access_check_flags(struct process *p, int dirfd, uint64_t upath,
-                                int mode, int use_real_ids, int follow) {
+static int l_access_common(struct process *p, int dirfd, uint64_t upath,
+                           int mode, int flags) {
   if (mode & ~7) return -EINVAL;
+  if (flags & ~(L_AT_SYMLINK_NOFOLLOW | L_AT_EACCESS | L_AT_EMPTY_PATH))
+    return -EINVAL;
+  int use_real_ids = (flags & L_AT_EACCESS) == 0;
   char path[VFS_PATH_MAX];
   int r = l_copy_cstr(p, path, upath, sizeof path);
   if (r != 0) return r;
+  if (path[0] == '\0') {
+    if (!(flags & L_AT_EMPTY_PATH)) return -ENOENT;
+    if (dirfd == L_AT_FDCWD) {
+      struct process *grp = process_group(p);
+      if (!grp || !grp->cwd[0]) return -ENOENT;
+      int i = 0;
+      for (; grp->cwd[i] && i < (int)sizeof path - 1; i++) path[i] = grp->cwd[i];
+      path[i] = '\0';
+    } else {
+      struct k_stat ks;
+      int err = 0;
+      if (file_stat_fd(p, dirfd, &ks, &err) != 0) return -(err ? err : EBADF);
+      return linux_cred_check_perm(p, &ks, mode, use_real_ids);
+    }
+  }
   char abs[VFS_PATH_MAX];
   const char *use_path = path;
   if (linux_ns_has_chroot(p) || (dirfd != L_AT_FDCWD && path[0] != '/')) {
     r = linux_ns_resolve_path(p, dirfd, path, abs, sizeof abs);
     if (r != 0) return r;
     use_path = abs;
+  } else if (vfs_abs_path(path, abs, sizeof abs) == 0) {
+    use_path = abs;
   }
+  int follow = !(flags & L_AT_SYMLINK_NOFOLLOW);
   struct k_stat ks;
   int err = 0;
   if (file_stat_path_ex(p, use_path, follow, &ks, &err) != 0)
-    return -(err ? err : EIO);
+    return -(err ? err : ENOENT);
   return linux_cred_check_perm(p, &ks, mode, use_real_ids);
 }
 
 static int l_proc_access(struct process *p, struct trap_frame *tf) {
-  return l_ret(tf, l_access_check_flags(p, L_AT_FDCWD, l_arg(tf, 0),
-                                        (int)l_argi(tf, 1), 1, 1));
+  return l_ret(tf, l_access_common(p, L_AT_FDCWD, l_arg(tf, 0),
+                                   (int)l_argi(tf, 1), 0));
 }
 
 static int l_proc_faccessat(struct process *p, struct trap_frame *tf) {
-  int dirfd = (int)l_argi(tf, 0);
-  uint64_t upath = l_arg(tf, 1);
-  int mode = (int)l_argi(tf, 2);
-  return l_ret(tf, l_access_check_flags(p, dirfd, upath, mode, 1, 1));
+  return l_ret(tf, l_access_common(p, (int)l_argi(tf, 0), l_arg(tf, 1),
+                                   (int)l_argi(tf, 2), 0));
 }
 
 static int l_proc_faccessat2(struct process *p, struct trap_frame *tf) {
-  int dirfd = (int)l_argi(tf, 0);
-  uint64_t upath = l_arg(tf, 1);
-  int mode = (int)l_argi(tf, 2);
-  int flags = (int)l_argi(tf, 3);
-  if (flags & ~(L_AT_EACCESS | L_AT_SYMLINK_NOFOLLOW | L_AT_EMPTY_PATH))
-    return l_ret(tf, -EINVAL);
-  int follow = (flags & L_AT_SYMLINK_NOFOLLOW) ? 0 : 1;
-  return l_ret(tf, l_access_check_flags(p, dirfd, upath, mode,
-                                        (flags & L_AT_EACCESS) == 0, follow));
+  return l_ret(tf, l_access_common(p, (int)l_argi(tf, 0), l_arg(tf, 1),
+                                   (int)l_argi(tf, 2), (int)l_argi(tf, 3)));
 }
 
 /* ---- process_vm_readv / process_vm_writev (cp/sys) ---------------------
@@ -1571,6 +1640,11 @@ static int l_proc_getpgid(struct process *p, struct trap_frame *tf) {
   return l_ret(tf, process_group(t)->pid);
 }
 
+static int l_proc_getpgrp(struct process *p, struct trap_frame *tf) {
+  if (!p) return l_ret(tf, -ESRCH);
+  return l_ret(tf, linux_ns_getpid(p));
+}
+
 static int l_proc_getsid(struct process *p, struct trap_frame *tf) {
   return l_proc_getpgid(p, tf); /* no session layer: sid == group anchor */
 }
@@ -1803,6 +1877,227 @@ static int l_proc_statfs(struct process *p, struct trap_frame *tf) {
   return l_ret(tf, 0);
 }
 
+/* Gate C1/C2: fstatfs(138) fallback for non-tmpfs, non-ext2 fds (tmpfs_compat
+ * and ext2_compat answer first for their own fds and decline everything else). */
+static int l_proc_fstatfs(struct process *p, struct trap_frame *tf) {
+  int fd = (int)l_argi(tf, 0);
+  uint64_t uout = l_arg(tf, 1);
+  int ft = file_fd_type(p, fd);
+  if (ft < 0) return l_ret(tf, -EBADF);
+  if (!uout) return l_ret(tf, -EFAULT);
+  struct l_statfs st;
+  l_zero(&st, sizeof st);
+  st.f_bsize = 4096;
+  st.f_namelen = 255;
+  st.f_frsize = 4096;
+  switch ((file_type_t)ft) {
+  case FILE_TYPE_PIPE:
+    st.f_type = 0x50495045LL; /* PIPEFS_MAGIC */
+    break;
+  case FILE_TYPE_SOCKET:
+  case FILE_TYPE_UNIXSOCK:
+    st.f_type = 0x534f434bLL; /* SOCKFS_MAGIC */
+    break;
+  case FILE_TYPE_NFS:
+  case FILE_TYPE_NFSDIR:
+    st.f_type = 0x6969LL; /* NFS_SUPER_MAGIC */
+    break;
+  case FILE_TYPE_PROCFD:
+  case FILE_TYPE_PROCTASK:
+  case FILE_TYPE_PROCMAPS:
+  case FILE_TYPE_PROCINFO:
+    st.f_type = 0x9fa0LL; /* PROC_SUPER_MAGIC */
+    break;
+  case FILE_TYPE_MEMFD:
+  case FILE_TYPE_TMPFS:
+  case FILE_TYPE_TMPFSDIR:
+  case FILE_TYPE_DEVNULL:
+  case FILE_TYPE_DEVZERO:
+  case FILE_TYPE_DEVURANDO:
+  case FILE_TYPE_DEVINPUT:
+  case FILE_TYPE_DEVFB:
+  case FILE_TYPE_CONSOLE:
+  case FILE_TYPE_DEVGPU:
+  case FILE_TYPE_DEVSND:
+  case FILE_TYPE_DRM:
+  case FILE_TYPE_DRIDIR:
+  case FILE_TYPE_HBRDP:
+    st.f_type = (int64_t)TMPFS_MAGIC;
+    break;
+  case FILE_TYPE_TIMERFD:
+  case FILE_TYPE_EPOLL:
+  case FILE_TYPE_EVENTFD:
+  case FILE_TYPE_SIGNALFD:
+  case FILE_TYPE_INOTIFY:
+  case FILE_TYPE_PIDFD:
+  case FILE_TYPE_NTSYNC:
+    st.f_type = 0x09041934LL; /* ANON_INODE_FS_MAGIC */
+    break;
+  case FILE_TYPE_EXT2:
+  case FILE_TYPE_EXT2DIR:
+    st.f_type = 0xef53LL; /* EXT2_SUPER_MAGIC */
+    break;
+  default:
+    st.f_type = 0x4d44LL; /* MSDOS_SUPER_MAGIC */
+    break;
+  }
+  if (l_copy_to_user(p, uout, &st, sizeof st) != 0) return l_ret(tf, -EFAULT);
+  return l_ret(tf, 0);
+}
+
+/* Gate C1/C2: pidfd_open(434) — returns an O_CLOEXEC pidfd for a live
+ * thread-group leader.  Readable (POLLIN) when the target exits. */
+#ifndef L_SYS_getpgrp
+#define L_SYS_getpgrp    111
+#endif
+#ifndef L_SYS_fstatfs
+#define L_SYS_fstatfs    138
+#endif
+#ifndef L_SYS_waitid
+#define L_SYS_waitid     247
+#endif
+#ifndef L_SYS_pidfd_open
+#define L_SYS_pidfd_open 434
+#endif
+
+static int l_proc_pidfd_open(struct process *p, struct trap_frame *tf) {
+  int vpid = (int)l_argi(tf, 0);
+  uint32_t flags = (uint32_t)l_argi(tf, 1);
+  if (vpid <= 0) return l_ret(tf, -EINVAL);
+  if (flags & ~0x800u /* PIDFD_NONBLOCK */) return l_ret(tf, -EINVAL);
+  int hpid = linux_ns_resolve_pid(p, vpid);
+  if (hpid <= 0) return l_ret(tf, -ESRCH);
+  uint64_t pf = spinlock_acquire_irqsave(&proc_lock);
+  struct process *t = process_get_pcb(hpid);
+  int err = 0;
+  if (!t || t->state == PROC_STATE_FREE) err = -ESRCH;
+  else if (t->is_thread) err = -EINVAL;
+  spinlock_release_irqrestore(&proc_lock, pf);
+  if (err) return l_ret(tf, err);
+  return l_ret(tf, file_pidfd_create(p, hpid, (int)flags));
+}
+
+/* Rewind and park a compat syscall (same contract as linux_compat_fd.c l_park). */
+static int l_proc_park(struct process *p, struct trap_frame *tf) {
+  if (linux_compat_sig_deliverable(p)) {
+    uint64_t pf = spinlock_acquire_irqsave(&proc_lock);
+    if (p->state == PROC_STATE_BLOCKED) p->state = PROC_STATE_RUNNING;
+    spinlock_release_irqrestore(&proc_lock, pf);
+    return l_ret(tf, -EINTR);
+  }
+#ifdef __x86_64__
+  if ((tf->cs & 3) == 3) tf->elr -= 2;
+#else
+  tf->elr -= 4;
+#endif
+  p->sig_park_kind = 2;
+  p->sig_park_nr = 0;
+  save_context(p, tf);
+  schedule(tf, 0);
+  return 1;
+}
+
+/* Gate C1/C2: waitid(247) — P_ALL(0), P_PID(1), P_PGID(2), P_PIDFD(3).
+ * Supports WNOHANG(1), WSTOPPED(2), WEXITED(4), WCONTINUED(8), WNOWAIT(0x01000000). */
+static int l_proc_waitid(struct process *p, struct trap_frame *tf) {
+  int which = (int)l_argi(tf, 0);
+  int upid = (int)l_argi(tf, 1);
+  uint64_t uinfop = l_arg(tf, 2);
+  int options = (int)l_argi(tf, 3);
+  uint64_t uru = l_arg(tf, 4);
+
+  const int valid_opts = 1 | 2 | 4 | 8 | 0x01000000;
+  if (options & ~valid_opts) return l_ret(tf, -EINVAL);
+  if (!(options & (2 | 4 | 8))) return l_ret(tf, -EINVAL);
+
+  uint32_t pid_seq = 0;
+  if (which == 3 /* P_PIDFD */) {
+    if (upid < 0) return l_ret(tf, -EBADF);
+    int resolved = file_pidfd_pid(p, upid, &pid_seq);
+    if (resolved < 0) return l_ret(tf, resolved);
+    which = 1; /* P_PID */
+    upid = resolved;
+  } else if (which == 1 /* P_PID */) {
+    if (upid <= 0) return l_ret(tf, -EINVAL);
+    int hpid = linux_ns_resolve_pid(p, upid);
+    if (hpid <= 0) return l_ret(tf, -ECHILD);
+    upid = hpid;
+  } else if (which == 2 /* P_PGID */) {
+    if (upid < 0) return l_ret(tf, -EINVAL);
+    if (upid == 0) upid = process_group(p)->pid;
+    else {
+      int hpid = linux_ns_resolve_pid(p, upid);
+      if (hpid <= 0) return l_ret(tf, -ECHILD);
+      upid = hpid;
+    }
+  } else if (which != 0 /* P_ALL */) {
+    return l_ret(tf, -EINVAL);
+  }
+
+  if (uinfop && !l_user_ok(p, uinfop, 128, 1)) return l_ret(tf, -EFAULT);
+  if (uru && !l_user_ok(p, uru, (uint64_t)sizeof(struct ho_rusage), 1))
+    return l_ret(tf, -EFAULT);
+
+  for (;;) {
+    uint64_t seen = poll_seq_snapshot();
+    int child_pid = 0, child_st = 0;
+    struct ho_rusage ru;
+    l_zero(&ru, sizeof ru);
+    int rc = process_waitid_try(p, which, upid, pid_seq, options,
+                                &child_pid, &child_st, uru ? &ru : 0);
+    if (rc < 0) return l_ret(tf, rc);
+    if (rc == 1) {
+      struct process *ch = process_get_pcb(child_pid);
+      int si_vpid = ch ? linux_ns_vpid_in_caller(p, ch) : child_pid;
+      if (si_vpid <= 0) si_vpid = child_pid;
+      if (uinfop) {
+        uint8_t si[128];
+        l_zero(si, sizeof si);
+        uint32_t code = ((child_st & 0x7f) == 0) ? 1u /* CLD_EXITED */
+                                                 : 2u /* CLD_KILLED */;
+        uint32_t status = ((child_st & 0x7f) == 0)
+                              ? (uint32_t)((child_st >> 8) & 0xff)
+                              : (uint32_t)(child_st & 0x7f);
+        /* 64-bit Linux siginfo_t: signo@0, errno@4, code@8, pad@12,
+         * si_pid@16, si_uid@20, si_status@24 (byte-wise LE). */
+        uint32_t w[7] = {17u /* SIGCHLD */, 0u, code, 0u,
+                         (uint32_t)si_vpid, 0u, status};
+        for (int i = 0; i < 7; i++)
+          for (int b = 0; b < 4; b++)
+            si[i * 4 + b] = (uint8_t)(w[i] >> (8 * b));
+        if (l_copy_to_user(p, uinfop, si, sizeof si) != 0)
+          return l_ret(tf, -EFAULT);
+      }
+      if (uru && l_copy_to_user(p, uru, &ru, sizeof ru) != 0)
+        return l_ret(tf, -EFAULT);
+      return l_ret(tf, 0);
+    }
+    if (options & 1 /* WNOHANG */) {
+      if (uinfop) {
+        uint8_t si[128];
+        l_zero(si, sizeof si);
+        if (l_copy_to_user(p, uinfop, si, sizeof si) != 0)
+          return l_ret(tf, -EFAULT);
+      }
+      return l_ret(tf, 0);
+    }
+    if (linux_compat_sig_deliverable(p)) return l_ret(tf, -EINTR);
+    uint64_t pf = spinlock_acquire_irqsave(&proc_lock);
+    if (!process_park_ok_locked(p)) {
+      spinlock_release_irqrestore(&proc_lock, pf);
+      return l_ret(tf, -EINTR);
+    }
+    if (poll_park_locked(p, seen)) {
+      spinlock_release_irqrestore(&proc_lock, pf);
+      continue;
+    }
+    proc_set_deadline_us(p, timer_get_us() + 250000);
+    p->state = PROC_STATE_BLOCKED;
+    spinlock_release_irqrestore(&proc_lock, pf);
+    return l_proc_park(p, tf);
+  }
+}
+
 /* sched_get_priority_max/min(146/147): SCHED_OTHER has the single priority 0,
  * so Linux's answer for the default policy is 0 for both. */
 static int l_proc_sched_prio_max(struct process *p, struct trap_frame *tf) {
@@ -1976,6 +2271,115 @@ const struct l_sysent l_tab_proc[] = { {L_SYS_rt_sigaction, l_proc_rt_sigaction,
   /* cp/sys */
   {L_SYS_process_vm_readv, l_proc_process_vm_readv, "process_vm_readv"},
   {L_SYS_process_vm_writev, l_proc_process_vm_writev, "process_vm_writev"},
-  {L_SYS_faccessat2, l_proc_faccessat2, "faccessat2"},
+  /* Gate C1/C2 */
+  {L_SYS_getpgrp, l_proc_getpgrp, "getpgrp"},
+  {L_SYS_fstatfs, l_proc_fstatfs, "fstatfs"},
+  {L_SYS_waitid, l_proc_waitid, "waitid"},
+  {L_SYS_pidfd_open, l_proc_pidfd_open, "pidfd_open"},
   L_SYSENT_END
 };
+
+#ifdef KERNEL_MODE_UNIT_TEST
+#include "unit_test.h"
+
+void c0_syscalls_test_suite(void) {
+  uart_puts("c0_syscalls_test_suite:\n");
+  uart_puts("  Running test_c0_pidfd_waitid_kbuf...\n");
+  tests_run++;
+
+  int parent_pid = process_create();
+  ASSERT(parent_pid > 0);
+  struct process *par = process_get_pcb(parent_pid);
+  par->is_kernel_process = 1;
+  int old_pid = cpu_current_pids[0];
+  set_current_process_pid(0, parent_pid);
+
+  int child_pid = process_create();
+  ASSERT(child_pid > 0);
+  struct process *ch = process_get_pcb(child_pid);
+  ch->is_kernel_process = 1;
+  ch->parent_pid = parent_pid;
+  ch->state = PROC_STATE_READY;
+
+  /* 1. pidfd_create, O_CLOEXEC, live -> not readable, exited -> POLLIN. */
+  int pfd = file_pidfd_create(par, child_pid, 0);
+  ASSERT(pfd >= 0);
+  EXPECT_EQ(file_fcntl(par, pfd, K_F_GETFD, 0), K_FD_CLOEXEC);
+  EXPECT_EQ(file_fd_type(par, pfd), (int)FILE_TYPE_PIDFD);
+  uint32_t seq = 0;
+  EXPECT_EQ(file_pidfd_pid(par, pfd, &seq), child_pid);
+  ASSERT(seq != 0);
+
+  uint32_t rgen = 99, tgen = 99;
+  int rev = file_poll_fd_ex(par, pfd, K_POLLIN, &rgen, &tgen);
+  EXPECT_EQ(rev & K_POLLIN, 0);
+  EXPECT_EQ((int)rgen, 0);
+
+  /* 2. waitid_try on live child -> 0 (alive, not exited). */
+  int out_pid = 0, out_st = 0;
+  struct ho_rusage ru;
+  EXPECT_EQ(process_waitid_try(par, 1 /* P_PID */, child_pid, seq, 4 /* WEXITED */,
+                               &out_pid, &out_st, &ru), 0);
+
+  /* 3. Simulate child exit -> pidfd becomes POLLIN (rx_gen 1), waitid WNOWAIT
+   *    sees it without reaping, then normal waitid reaps it, then -ECHILD. */
+  ch->exit_status = (42 << 8);
+  ch->state = PROC_STATE_EXITED;
+  rev = file_poll_fd_ex(par, pfd, K_POLLIN, &rgen, &tgen);
+  EXPECT_EQ(rev & K_POLLIN, K_POLLIN);
+  EXPECT_EQ((int)rgen, 1);
+
+  EXPECT_EQ(process_waitid_try(par, 1, child_pid, seq, 4 | 0x01000000 /* WNOWAIT */,
+                               &out_pid, &out_st, &ru), 1);
+  EXPECT_EQ(out_pid, child_pid);
+  EXPECT_EQ((out_st >> 8) & 0xff, 42);
+  EXPECT_EQ((int)ch->state, (int)PROC_STATE_EXITED);
+
+  out_pid = 0; out_st = 0;
+  EXPECT_EQ(process_waitid_try(par, 0 /* P_ALL */, 0, 0, 4 /* WEXITED */,
+                               &out_pid, &out_st, &ru), 1);
+  EXPECT_EQ(out_pid, child_pid);
+  EXPECT_EQ((out_st >> 8) & 0xff, 42);
+  EXPECT_EQ((int)ch->state, (int)PROC_STATE_FREE);
+
+  /* Already reaped -> -ECHILD. */
+  EXPECT_EQ(process_waitid_try(par, 1, child_pid, seq, 4, &out_pid, &out_st, 0),
+            -ECHILD);
+  /* Stale seq after reuse is still readable (dead) on pidfd. */
+  rev = file_poll_fd_ex(par, pfd, K_POLLIN, &rgen, &tgen);
+  EXPECT_EQ(rev & K_POLLIN, K_POLLIN);
+
+  /* 4. file_read_kbuf / file_write_kbuf across two memfds (sendfile/copy_file_range core). */
+  int m1 = file_memfd_create(par, "c0_src", 0);
+  int m2 = file_memfd_create(par, "c0_dst", 0);
+  ASSERT(m1 >= 0 && m2 >= 0);
+  EXPECT_EQ(file_fd_type(par, m1), (int)FILE_TYPE_MEMFD);
+  const char payload[] = "HobbyOS-C0-sendfile-copy_file_range";
+  int plen = (int)sizeof(payload) - 1;
+  EXPECT_EQ(file_write_kbuf(par, m1, payload, plen, 0, 0), plen);
+
+  int64_t roff = 8; /* "C0-..." */
+  int64_t woff = 4;
+  char tmp[64];
+  int got = file_read_kbuf(par, m1, tmp, 11, &roff, 0);
+  EXPECT_EQ(got, 11);
+  EXPECT_EQ((int)roff, 19);
+  EXPECT_EQ(file_write_kbuf(par, m2, tmp, got, &woff, 0), 11);
+  EXPECT_EQ((int)woff, 15);
+  /* Verify m1 cursor did NOT move on positioned read (still plen). */
+  int err = 0;
+  EXPECT_EQ((int)file_seek(par, m1, 0, 1, &err), plen);
+  char verify[32];
+  for (int i = 0; i < (int)sizeof verify; i++) verify[i] = 0;
+  int64_t voff = 4;
+  EXPECT_EQ(file_read_kbuf(par, m2, verify, 11, &voff, 0), 11);
+  for (int i = 0; i < 11; i++)
+    EXPECT_EQ(verify[i], payload[8 + i]);
+
+  file_close(par, m1);
+  file_close(par, m2);
+  file_close(par, pfd);
+  set_current_process_pid(0, old_pid);
+  par->state = PROC_STATE_FREE;
+}
+#endif

@@ -218,7 +218,13 @@ extern void arch_fpu_reset(struct process *p);
 #endif
 
 // Process table
+#ifdef __x86_64__
+/* Gate C2: frame-backed on x86_64 so 2048 PCB slots (~26 MiB) live in a whole
+ * 32 MiB frame-pool block rather than static kernel .bss (CP_KHOLE_HI). */
+static struct process *proc_table;
+#else
 static struct process proc_table[MAX_PROCESSES];
+#endif
 /* GB-217: counted "process_create_v2: no address space" failures. */
 static int gb217_noas;
 
@@ -687,19 +693,61 @@ static void kmemset(void *dst, uint8_t val, uint64_t n) {
 _Static_assert(FDT_SLOT_BYTES * MAX_PROCESSES <= FRAME_BLOCK_SIZE,
                "the fd tables must fit one frame block");
 static int fdt_block = -1; /* the block of the first process_init() */
-static void process_fdt_alloc(void) {
-  if (fdt_block >= 0) {
-    uint64_t lo = frame_block_base_phys(fdt_block);
+
+static int process_reserve_or_alloc_block(int *blk_slot, const char *what) {
+  if (*blk_slot >= 0) {
+    uint64_t lo = frame_block_base_phys(*blk_slot);
     frame_reserve_range(lo, lo + FRAME_BLOCK_SIZE);
   } else {
-    fdt_block = frame_block_alloc_first_free();
+    *blk_slot = frame_block_alloc_first_free();
   }
-  if (fdt_block < 0) {
-    uart_puts("[K5] FATAL: no frame block for the per-process fd tables\n");
+  if (*blk_slot < 0) {
+    uart_puts("[C2] FATAL: no frame block for ");
+    uart_puts(what);
+    uart_puts("\n");
     for (;;)
       ;
   }
-  uint8_t *base = (uint8_t *)phys_to_virt(frame_block_base_phys(fdt_block));
+  return *blk_slot;
+}
+
+#ifdef __x86_64__
+_Static_assert((uint64_t)sizeof(struct process) * MAX_PROCESSES <= FRAME_BLOCK_SIZE,
+               "proc_table must fit one frame block");
+_Static_assert((uint64_t)sizeof(struct ho_spawn_ex) * MAX_PROCESSES < FRAME_BLOCK_SIZE,
+               "spawn_ex_pool must fit inside spawn_block");
+static int proc_block = -1;
+static int spawn_block = -1;
+
+static void process_tables_alloc(void) {
+  int pb = process_reserve_or_alloc_block(&proc_block, "proc_table");
+  proc_table = (struct process *)phys_to_virt(frame_block_base_phys(pb));
+  kmemset(proc_table, 0, (uint64_t)sizeof(struct process) * MAX_PROCESSES);
+
+  int sb = process_reserve_or_alloc_block(&spawn_block, "spawn pools");
+  uint8_t *sbase = (uint8_t *)phys_to_virt(frame_block_base_phys(sb));
+  kmemset(sbase, 0, FRAME_BLOCK_SIZE);
+  spawn_ex_pool = (struct ho_spawn_ex *)(void *)sbase;
+}
+
+void *process_spawn_args_region(uint64_t bytes) {
+  if (spawn_block < 0) return 0;
+  uint64_t off = ((uint64_t)sizeof(struct ho_spawn_ex) * MAX_PROCESSES + 15ULL) & ~15ULL;
+  if (off + bytes > FRAME_BLOCK_SIZE) {
+    uart_puts("[C2] FATAL: spawn_args_pool exceeds spawn_block\n");
+    for (;;)
+      ;
+  }
+  uint8_t *sbase = (uint8_t *)phys_to_virt(frame_block_base_phys(spawn_block));
+  return (void *)(sbase + off);
+}
+#else
+static void process_tables_alloc(void) {}
+#endif
+
+static void process_fdt_alloc(void) {
+  int fb = process_reserve_or_alloc_block(&fdt_block, "per-process fd tables");
+  uint8_t *base = (uint8_t *)phys_to_virt(frame_block_base_phys(fb));
   for (int i = 0; i < MAX_PROCESSES; i++)
     proc_table[i].open_fds = (int *)(void *)(base + (uint64_t)i * FDT_SLOT_BYTES);
 }
@@ -715,11 +763,19 @@ static inline void proc_set_free_locked(struct process *q) {
   sched_dequeue(q);
 }
 
+/* M6/L32 & Gate C1/C2 (pidfd): every pid slot carries a non-zero allocation
+ * sequence number so signal diagnostics and pidfd_open/waitid(P_PIDFD) can
+ * detect when a slot has been freed and handed to a new process or thread. */
+static uint32_t pid_alloc_seq[MAX_PROCESSES];
+
 static inline void proc_alloc_leader_locked(struct process *q) {
   if (q->state == PROC_STATE_FREE)
     __atomic_add_fetch(&g_live_proc_count, 1, __ATOMIC_RELAXED);
   q->is_thread = 0;
   q->state = PROC_STATE_ALLOCATED;
+  if (q->pid > 0 && q->pid < MAX_PROCESSES) {
+    if (++pid_alloc_seq[q->pid] == 0) pid_alloc_seq[q->pid] = 1;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -754,6 +810,7 @@ void process_init(void) {
   /* P2.2 (design section 2): the frame bitmap is the single source of
      truth for pool state; the 32 MiB block layer is layered on it. */
   frame_init();
+  process_tables_alloc();
   process_fdt_alloc();
   acct_init_all();
   for (int i = 0; i < MAX_PROCESSES; i++) {
@@ -1250,13 +1307,6 @@ static int group_claims_pending(struct process *grp, struct process *self) {
   return pending;
 }
 
-/* M6/L32: every pid slot carries an allocation sequence number so a signal
- * row can say whether the PCB the caller named is the SAME occupant the
- * sender saw, or a slot that has been freed and handed to a new thread.
- * Linux defers a numeric tid's reuse until the kernel's pid space wraps;
- * this table is what proves whether the compat one does. */
-static uint32_t pid_alloc_seq[MAX_PROCESSES];
-
 uint32_t process_slot_seq(int pid) {
   if (pid <= 0 || pid >= MAX_PROCESSES)
     return 0;
@@ -1614,6 +1664,7 @@ static void group_teardown(struct process *grp, uint64_t code) {
      switches away -- process_still_running() guards it. */
   proc_reap_parked_locked();
   spinlock_release_irqrestore(&proc_lock, flags);
+  poll_notify(); /* wake pidfd poll/epoll and waitid waiters */
 }
 
 /* C1-thr: CYCLIC pid allocation (Linux alloc_pid: increasing, wrapping).
@@ -4700,6 +4751,7 @@ void process_kill_group_sig(struct process *p, int sig) {
      third-party-kill wakeup gap this design closes. */
   reap_deliver_locked(p);
   spinlock_release_irqrestore(&proc_lock, flags);
+  poll_notify(); /* wake pidfd poll/epoll and waitid waiters */
 
   /* GB-161: the anchor is EXITED, but a CPU that was running it still claims
      the pid in cpu_current_pids until its own next trap enters schedule().  If
@@ -5423,6 +5475,7 @@ int process_signal_directed(int pid, int sig, int directed) {
       }
     }
   }
+  __atomic_fetch_add(&pender->sig_gen, 1u, __ATOMIC_RELEASE);
   spinlock_release_irqrestore(&proc_lock, flags);
   /* cp P1: linux_compat_signal_interrupt() above may have turned a parked
      compat thread READY (futex/sleep/suspend park ended by the signal).  Do
@@ -6695,6 +6748,53 @@ static int process_wait_common(struct trap_frame *tf, int want_pid,
   return 0;
 }
 
+/* Gate C1/C2: non-blocking waitid probe/reap under proc_lock.
+ * which: 0=P_ALL, 1=P_PID, 2=P_PGID.
+ * options: WEXITED(4), WNOWAIT(0x01000000).
+ * Returns: 1 if an exited matching child was found (reaped unless WNOWAIT),
+ *          0 if matching children exist but none have exited yet,
+ *         -ECHILD if no matching children exist. */
+int process_waitid_try(struct process *caller, int which, int upid,
+                       uint32_t pid_seq, int options, int *out_pid,
+                       int *out_status, struct ho_rusage *out_ru) {
+  if (!caller) return -EINVAL;
+  struct process *grp = process_group(caller);
+  if (!grp) return -EINVAL;
+
+  uint64_t flags = spinlock_acquire_irqsave(&proc_lock);
+  int has_match = 0;
+  for (int i = 0; i < MAX_PROCESSES; i++) {
+    struct process *p = &proc_table[i];
+    if (p->state == PROC_STATE_FREE || p->is_thread)
+      continue;
+    if (p->parent_pid != grp->pid)
+      continue;
+    if (which == 1 /* P_PID */) {
+      if (p->pid != upid) continue;
+      if (pid_seq != 0 && pid_alloc_seq[p->pid] != pid_seq) continue;
+    } else if (which == 2 /* P_PGID */) {
+      if (p->pid != upid && grp->pid != upid) continue;
+    }
+    has_match = 1;
+    if (p->state == PROC_STATE_EXITED && (options & 4 /* WEXITED */)) {
+      if (out_pid) *out_pid = p->pid;
+      if (out_status) *out_status = p->exit_status;
+      if (out_ru) ho_rusage_fill(out_ru, p);
+      if (!(options & 0x01000000 /* WNOWAIT */)) {
+        ru_reap_charge_locked(grp, p);
+        proc_set_free_locked(p);
+        p->exit_status = 0;
+        if (!process_still_running(i))
+          proc_release_mem_locked(p);
+      }
+      spinlock_release_irqrestore(&proc_lock, flags);
+      return 1;
+    }
+  }
+  spinlock_release_irqrestore(&proc_lock, flags);
+  return has_match ? 0 : -ECHILD;
+}
+
 /**
  * Implements the fork system call. Creates a child process as a copy of the
  * parent. Copies memory, open file descriptors, and CPU context.
@@ -7252,7 +7352,7 @@ void process_wake_all_drain(void) {
 }
 
 struct process *process_get_pcb(int pid) {
-  if (pid < 0 || pid >= MAX_PROCESSES)
+  if (!proc_table || pid < 0 || pid >= MAX_PROCESSES)
     return 0;
   return &proc_table[pid];
 }
@@ -9292,7 +9392,7 @@ static struct process *thread_alloc_common(struct process *caller, int *err) {
   t->sc_hist_at = 0;
 #endif
   t->last_syscall = -1;
-  pid_alloc_seq[pid]++;
+  if (++pid_alloc_seq[pid] == 0) pid_alloc_seq[pid] = 1;
   t->tgid = grp->pid;
   t->is_thread = 1;
   t->live_threads = 0; /* "0 elsewhere" (design section 1) */
@@ -9806,17 +9906,14 @@ int process_futex(struct process *caller, struct trap_frame *tf, uint64_t uaddr,
   if (uaddr & 3)
     return -EINVAL;
 
+  /* Gate C2/C7: cross-process shared futexes (e.g. DRI3 xshmfence over
+   * MAP_SHARED memfd) key on the backing physical byte address so native
+   * SYS_FUTEX (XHOBBY.BIN) and Linux futex(202) wake each other across ASs. */
+  uint64_t spa = grp->as ? vm_futex_shared_phys(caller, uaddr) : 0;
+
   if (op == 0) {
     volatile uint32_t *word;
     if (grp->as) {
-      /* v2 (S5 flip): the word lives in the caller's address space.  The
-         walk demand-materializes the page; with the trap's TTBR0 still
-         the process AS, the direct read then sees the live mapping (the
-         same "vm_touch + direct access" model as the other user-pointer
-         sites).  The old phys-linear translation below only exists for
-         v1 processes: grp->user_phys_base is 0 under v2 and the v1 window
-         compare rejected every v2 stack address -- every wait returned
-         -EFAULT after the flip (THRD_T futex trio). */
       if (vm_range_ok(caller, uaddr, 4, 0) != 0)
         return -EFAULT;
       word = (volatile uint32_t *)uaddr;
@@ -9841,6 +9938,7 @@ int process_futex(struct process *caller, struct trap_frame *tf, uint64_t uaddr,
       return -ETIMEDOUT;
     }
     caller->futex_uaddr = uaddr;
+    caller->futex_phys = spa;
     caller->wake_ms =
       (timeout_ms < 0) ? 0 : timer_get_ms() + (uint64_t)timeout_ms;
     caller->context[0] = 0;   /* resume value: 0 on wake */
@@ -9851,8 +9949,8 @@ int process_futex(struct process *caller, struct trap_frame *tf, uint64_t uaddr,
       struct futex_ev ev = {0};
       ev.op = FTR_WAIT;
       ev.pid = caller->pid;
-      ev.as = (uint64_t)(uintptr_t)grp->as;
-      ev.uaddr = uaddr;
+      ev.as = spa ? 0 : (uint64_t)(uintptr_t)grp->as;
+      ev.uaddr = spa ? spa : uaddr;
       ev.val = (uint32_t)val;
       ev.bitset = 0xffffffffu;
       ev.timeout_ms = timeout_ms;
@@ -9884,10 +9982,15 @@ int process_futex(struct process *caller, struct trap_frame *tf, uint64_t uaddr,
     uint64_t flags = spinlock_acquire_irqsave(&proc_lock);
     for (int i = 0; i < MAX_PROCESSES && woke < val; i++) {
       struct process *m = &proc_table[i];
-      if (m->state != PROC_STATE_FUTEX || m->tgid != grp->pid ||
-          m->futex_uaddr != uaddr)
+      if (m->state != PROC_STATE_FUTEX)
+        continue;
+      int match = (m->tgid == grp->pid && m->futex_uaddr == uaddr) ||
+                  (spa != 0 && m->futex_phys == spa &&
+                   !(m->abi_flags & PROC_FLAG_LINUX_ABI));
+      if (!match)
         continue;
       m->futex_uaddr = 0;
+      m->futex_phys = 0;
       m->wake_ms = 0;
       m->context[0] = 0; /* resume value: 0 on wake */
       proc_mark_ready(m);
@@ -9897,9 +10000,19 @@ int process_futex(struct process *caller, struct trap_frame *tf, uint64_t uaddr,
       }
       woke++;
     }
+    if (spa != 0 && woke < val) {
+      extern int l_thr_futex_wake_shared_locked(uint64_t phys_addr,
+                                                uint32_t max_wake,
+                                                struct futex_ev *ev)
+          __attribute__((weak));
+      if (l_thr_futex_wake_shared_locked) {
+        woke += l_thr_futex_wake_shared_locked(spa, (uint32_t)(val - woke), &ev);
+      }
+    }
     spinlock_release_irqrestore(&proc_lock, flags);
-    ev.as = (uint64_t)(uintptr_t)grp->as;
-    ev.uaddr = uaddr;
+    if (woke > 0) sched_wake_idle_cpu();
+    ev.as = spa ? 0 : (uint64_t)(uintptr_t)grp->as;
+    ev.uaddr = spa ? spa : uaddr;
     ev.woke = woke;
     ev.woke_pid = woke ? ev.woke_pids[0] : -1;
     futex_trace_note(&ev);

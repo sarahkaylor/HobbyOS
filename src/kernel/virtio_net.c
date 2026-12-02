@@ -122,7 +122,8 @@ volatile uint32_t dbg_poll_rx_pkts = 0;
 
 static struct virtq_pci rx_vq_256 __attribute__((aligned(4096)));
 static struct virtq_pci_1024 rx_vq_1024 __attribute__((aligned(4096)));
-static struct virtq_pci tx_vq __attribute__((aligned(4096)));
+static struct virtq_pci tx_vq_256 __attribute__((aligned(4096)));
+static struct virtq_pci_1024 tx_vq_1024 __attribute__((aligned(4096)));
 
 static struct virtq_desc* rx_desc = 0;
 static volatile uint16_t* rx_avail_idx = 0;
@@ -131,6 +132,15 @@ static volatile uint16_t* rx_used_idx = 0;
 static volatile struct virtq_used_elem* rx_used_ring = 0;
 static uint64_t rx_vq_phys = 0;
 static uint16_t rx_qsize = 256;
+
+static struct virtq_desc* tx_desc = 0;
+static volatile uint16_t* tx_avail_flags = 0;
+static volatile uint16_t* tx_avail_idx = 0;
+static volatile uint16_t* tx_avail_ring = 0;
+static volatile uint16_t* tx_used_flags = 0;
+static volatile uint16_t* tx_used_idx = 0;
+static uint64_t tx_vq_phys = 0;
+static uint16_t tx_qsize_active = 256;
 
 static uint8_t rx_buffers[NUM_RX_BUFFERS][RX_BUFFER_SIZE] __attribute__((aligned(4096)));
 static struct virtio_net_hdr rx_hdrs[NUM_RX_BUFFERS] __attribute__((aligned(4096)));
@@ -311,24 +321,43 @@ int virtio_net_init(void) {
   outw(io_base + VIRTIO_PCI_QUEUE_SEL, 1);
   uint16_t tx_qsize = inw(io_base + VIRTIO_PCI_QUEUE_NUM);
   if (tx_qsize == 0) return -1;
-  uint16_t max_tx = tx_qsize / 2;
+  if (tx_qsize == 1024) {
+    tx_qsize_active = 1024;
+    tx_vq_phys = kimg_pa(&tx_vq_1024);
+    tx_desc = tx_vq_1024.desc;
+    tx_avail_flags = &tx_vq_1024.avail.flags;
+    tx_avail_idx = &tx_vq_1024.avail.idx;
+    tx_avail_ring = tx_vq_1024.avail.ring;
+    tx_used_flags = &tx_vq_1024.used.flags;
+    tx_used_idx = &tx_vq_1024.used.idx;
+  } else {
+    tx_qsize_active = 256;
+    tx_vq_phys = kimg_pa(&tx_vq_256);
+    tx_desc = tx_vq_256.desc;
+    tx_avail_flags = &tx_vq_256.avail.flags;
+    tx_avail_idx = &tx_vq_256.avail.idx;
+    tx_avail_ring = tx_vq_256.avail.ring;
+    tx_used_flags = &tx_vq_256.used.flags;
+    tx_used_idx = &tx_vq_256.used.idx;
+  }
+  uint16_t max_tx = tx_qsize_active / 2;
   if (max_tx == 0) return -1;
   if (max_tx > NUM_TX_SLOTS) max_tx = NUM_TX_SLOTS;
   tx_slots_active = max_tx;
   /* Suppress TX completion IRQs: virtio_net_send() reclaims slots directly
-     from tx_vq.used.idx, so avoiding per-burst TX IRQ injections eliminates
+     from *tx_used_idx, so avoiding per-burst TX IRQ injections eliminates
      thousands of wasted ISR exits/sec during high-rate TCP streaming. */
-  tx_vq.avail.flags = 1;
+  *tx_avail_flags = 1;
   uart_puts("[VIRTIO_NET] TX queue size: ");
-  print_int(tx_qsize);
+  print_int(tx_qsize_active);
   uart_puts(" slots=");
   print_int(tx_slots_active);
   uart_puts(" tx_vq address: ");
-  uart_print_hex((uint64_t)&tx_vq);
+  uart_print_hex(tx_vq_phys);
   uart_puts(" PFN: ");
-  uart_print_hex((uint32_t)((uint64_t)&tx_vq / 4096));
+  uart_print_hex((uint32_t)(tx_vq_phys / 4096));
   uart_puts("\n");
-  outl(io_base + VIRTIO_PCI_QUEUE_PFN, (uint32_t)(kimg_pa(&tx_vq) / 4096));
+  outl(io_base + VIRTIO_PCI_QUEUE_PFN, (uint32_t)(tx_vq_phys / 4096));
 
   // Populate RX descriptors
   int num_buffers = rx_qsize / 2;
@@ -369,8 +398,8 @@ int virtio_net_init(void) {
    wait.  net_socket_send's UDP path ignores the drop, so an NFS READ that is
    dropped here is a reply that never comes. */
 int virtio_net_tx_free(void) {
-  if (io_base == 0 || tx_slots_active == 0) return 0;
-  uint16_t used = *(volatile uint16_t*)&tx_vq.used.idx;
+  if (io_base == 0 || tx_slots_active == 0 || !tx_used_idx) return 0;
+  uint16_t used = *tx_used_idx;
   uint16_t submit = *(volatile uint16_t*)&tx_submit_idx;
   uint16_t in_flight = (uint16_t)(submit - used);
   return (in_flight < tx_slots_active) ? (int)(tx_slots_active - in_flight) : 0;
@@ -378,7 +407,8 @@ int virtio_net_tx_free(void) {
 
 int virtio_net_send(const void *buf, uint32_t len) {
   uint64_t flags = spinlock_acquire_irqsave(&net_tx_lock);
-  if (io_base == 0) {
+  if (io_base == 0 || !tx_desc || !tx_used_idx || !tx_avail_ring ||
+      !tx_avail_idx || !tx_used_flags) {
     uart_puts("[VIRTIO_NET] Error: io_base is 0!\n");
     spinlock_release_irqrestore(&net_tx_lock, flags);
     return -1;
@@ -386,14 +416,14 @@ int virtio_net_send(const void *buf, uint32_t len) {
 
   // Reclaim completed TX slots: advance tx_ack_used_idx to match
   // what the device has consumed, freeing slots for reuse.
-  tx_ack_used_idx = *(volatile uint16_t*)&tx_vq.used.idx;
+  tx_ack_used_idx = *tx_used_idx;
 
   uint16_t in_flight = (uint16_t)(tx_submit_idx - tx_ack_used_idx);
   if (in_flight >= tx_slots_active) {
     extern uint64_t timer_get_us(void);
     uint64_t tw0 = timer_get_us();
     virtio_net_tx_waits++;
-    while (*(volatile uint16_t*)&tx_vq.used.idx == tx_ack_used_idx) {
+    while (*tx_used_idx == tx_ack_used_idx) {
       __asm__ volatile("pause");
       if (timer_get_us() - tw0 > 50000ULL) {
         virtio_net_tx_drops++;
@@ -407,7 +437,7 @@ int virtio_net_send(const void *buf, uint32_t len) {
       uint32_t w = (uint32_t)(timer_get_us() - tw0);
       if (w > virtio_net_tx_wait_max_us) virtio_net_tx_wait_max_us = w;
     }
-    tx_ack_used_idx = *(volatile uint16_t*)&tx_vq.used.idx;
+    tx_ack_used_idx = *tx_used_idx;
   }
 
   // Pick our TX slot and copy data into the persistent buffer
@@ -440,27 +470,27 @@ int virtio_net_send(const void *buf, uint32_t len) {
   uint16_t desc_idx = slot * 2;
 
   // Header descriptor
-  tx_vq.desc[desc_idx].addr = kimg_pa(&tx_hdrs[slot]);
-  tx_vq.desc[desc_idx].len = sizeof(struct virtio_net_hdr);
-  tx_vq.desc[desc_idx].flags = 1; // NEXT
-  tx_vq.desc[desc_idx].next = desc_idx + 1;
+  tx_desc[desc_idx].addr = kimg_pa(&tx_hdrs[slot]);
+  tx_desc[desc_idx].len = sizeof(struct virtio_net_hdr);
+  tx_desc[desc_idx].flags = 1; // NEXT
+  tx_desc[desc_idx].next = desc_idx + 1;
 
   // Payload descriptor — points to our persistent buffer, not caller's stack
-  tx_vq.desc[desc_idx + 1].addr = kimg_pa(tx_buffers[slot]);
-  tx_vq.desc[desc_idx + 1].len = copy_len;
-  tx_vq.desc[desc_idx + 1].flags = 0; // End of chain
-  tx_vq.desc[desc_idx + 1].next = 0;
+  tx_desc[desc_idx + 1].addr = kimg_pa(tx_buffers[slot]);
+  tx_desc[desc_idx + 1].len = copy_len;
+  tx_desc[desc_idx + 1].flags = 0; // End of chain
+  tx_desc[desc_idx + 1].next = 0;
 
-  tx_vq.avail.ring[tx_submit_idx % 256] = desc_idx;
+  tx_avail_ring[tx_submit_idx % tx_qsize_active] = desc_idx;
 
   arch_memory_barrier();
-  tx_vq.avail.idx = tx_submit_idx + 1;
+  *tx_avail_idx = tx_submit_idx + 1;
   arch_memory_barrier();
 
   tx_submit_idx++;
 
   // Notify QEMU unless VRING_USED_F_NO_NOTIFY (bit 0) is set.
-  if (!(*(volatile uint16_t *)&tx_vq.used.flags & 1u)) {
+  if (!(*tx_used_flags & 1u)) {
     outw(io_base + VIRTIO_PCI_QUEUE_NOTIFY, 1);
   }
 
@@ -468,6 +498,24 @@ int virtio_net_send(const void *buf, uint32_t len) {
   spinlock_release_irqrestore(&net_tx_lock, flags);
   return 0;
 }
+
+#ifdef KERNEL_MODE_UNIT_TEST
+int virtio_net_test_vq_layout(void) {
+  /* Legacy VirtIO-PCI layout invariants for both 256-entry and 1024-entry
+   * queues (QEMU <=9.x uses 256, QEMU 10.0+ uses 1024). */
+  if (__builtin_offsetof(struct virtq_pci, desc) != 0) return -1;
+  if (__builtin_offsetof(struct virtq_pci, avail) != 4096) return -2;
+  if (__builtin_offsetof(struct virtq_pci, used) != 8192) return -3;
+  if (__builtin_offsetof(struct virtq_pci_1024, desc) != 0) return -4;
+  if (__builtin_offsetof(struct virtq_pci_1024, avail) != 16384) return -5;
+  if (__builtin_offsetof(struct virtq_pci_1024, used) != 20480) return -6;
+  if (((uintptr_t)&rx_vq_256 & 4095u) != 0) return -7;
+  if (((uintptr_t)&rx_vq_1024 & 4095u) != 0) return -8;
+  if (((uintptr_t)&tx_vq_256 & 4095u) != 0) return -9;
+  if (((uintptr_t)&tx_vq_1024 & 4095u) != 0) return -10;
+  return 0;
+}
+#endif
 
 // When set, handle_irq only clears the ISR and returns immediately.
 // The provider_loop's poll_rx processes all packets without needing ISR.

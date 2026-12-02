@@ -145,6 +145,11 @@
  * into a SIGSEGV storm that outlived the process's own error handling.  A
  * private bit: mmap masks user flags to the ABI set, so it can never be
  * injected from user space. */
+/* Gate C2: MADV_WIPEONFORK — on fork(), child inherits the region record
+ * (and this bit) with no resident pages mapped, so first access demand-zeroes
+ * fresh frames while the parent keeps its data intact.  Private kernel bit;
+ * vm_mmap masks user flags so user space can only set/clear it via madvise. */
+#define VM_MAP_WIPEONFORK 0x4000
 #define VM_MAP_IOERR 0x8000
 
 /* Address-space versions (D4): v1 = the legacy 32 MiB block layout
@@ -764,9 +769,16 @@ int vm_mprotect(struct process *grp, uint64_t addr, uint64_t len, uint16_t prot)
  * -> -EINVAL. */
 int vm_madvise(struct process *grp, uint64_t addr, uint64_t len, int advice);
 
+/* Gate C2/C7: resolve a MAP_SHARED user VA to its physical byte address for
+ * cross-process shared futex keying (e.g. DRI3 xshmfence over memfd).
+ * Returns 0 if the address is not in a MAP_SHARED region or unmapped. */
+uint64_t vm_futex_shared_phys(struct process *p, uint64_t uaddr);
+
 /* madvise advice values (design section 4.1; Linux numbers). */
 #define VM_MADV_DONTNEED 4
 #define VM_MADV_FREE 8
+#define VM_MADV_WIPEONFORK 18
+#define VM_MADV_KEEPONFORK 19
 
 /* Cross-CPU invalidation for a just-changed AS (section 7.2). */
 void vm_shootdown(struct addr_space *as);

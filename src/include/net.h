@@ -19,10 +19,12 @@
 #define NET_AF_INET  2
 #define NET_AF_INET6 10
 
+#ifndef MAX_SOCKETS
 #ifdef __x86_64__
-#define MAX_SOCKETS 256
+#define MAX_SOCKETS 2048
 #else
 #define MAX_SOCKETS 64
+#endif
 #endif
 
 #define TCP_MAX_PAYLOAD  1446
@@ -322,6 +324,11 @@ struct socket_pcb {
   uint32_t tx_buf_want;
   uint32_t tx_buf_frames;
   uint64_t tx_buf_phys;
+
+  /* Gate C2: EPOLLET edge generation counters + TX full latch */
+  volatile uint32_t poll_rx_gen;
+  volatile uint32_t poll_tx_gen;
+  volatile uint8_t tx_full;
 };
 
 /* Loopback & dual-stack socket APIs */
@@ -343,6 +350,9 @@ int net_socket_setsockopt(struct socket_pcb *pcb, int level, int optname,
 int net_socket_getsockopt(struct socket_pcb *pcb, int level, int optname,
                           void *val, int *len);
 int net_socket_shutdown(struct socket_pcb *pcb, int how);
+int net_socket_peer_shut_wr(struct socket_pcb *pcb);
+void net_socket_edge_gen(struct socket_pcb *pcb, uint32_t *rx_gen,
+                         uint32_t *tx_gen);
 void net_socket_tick_all(void);
 void net_timer_tick(void);
 

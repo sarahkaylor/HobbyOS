@@ -24,7 +24,7 @@ struct host_frame_blk {
   uint32_t nframes;
   uint32_t rem;
 };
-#define HOST_BLK_MAX 2048
+#define HOST_BLK_MAX 8192
 static struct host_frame_blk host_blks[HOST_BLK_MAX];
 static uint32_t host_frames_live = 0;
 

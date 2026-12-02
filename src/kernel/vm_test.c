@@ -3316,6 +3316,169 @@ void vm_test_post_cache_suite(void) {
   test_vm_publish_identity();
 }
 
+/* Gate C2: MADV_WIPEONFORK / MADV_KEEPONFORK VMA splitting, inheritance,
+ * child demand-zeroing, parent preservation, and negative checks (MAP_SHARED,
+ * object-backed, unmapped, unaligned). */
+static void test_vm_madv_wipeonfork(void) {
+  tests_run++;
+  uart_puts("  Running test_vm_madv_wipeonfork...\n");
+
+  int free0 = frame_free_count();
+  static struct process par, ch1, gch;
+  for (unsigned i = 0; i < sizeof(par); i++) {
+    ((unsigned char *)&par)[i] = 0;
+    ((unsigned char *)&ch1)[i] = 0;
+    ((unsigned char *)&gch)[i] = 0;
+  }
+  par.pid = par.tgid = 60;
+  ch1.pid = ch1.tgid = 61;
+  gch.pid = gch.tgid = 62;
+  par.as = vm_as_create(60);
+  ch1.as = vm_as_create(61);
+  gch.as = vm_as_create(62);
+  ASSERT(par.as != 0 && ch1.as != 0 && gch.as != 0);
+
+  /* 3-page private anonymous mapping. */
+  int64_t base = vm_mmap(&par, 0, 3 * FRAME_SIZE,
+                         VM_PROT_READ | VM_PROT_WRITE,
+                         VM_MAP_PRIVATE | VM_MAP_ANONYMOUS, -1, 0);
+  ASSERT(base > 0);
+  uint64_t va = (uint64_t)base;
+
+  uint8_t pat0[16], pat1[16], pat2[16], buf[16];
+  for (int i = 0; i < 16; i++) {
+    pat0[i] = (uint8_t)(0xA0 + i);
+    pat1[i] = (uint8_t)(0xB0 + i);
+    pat2[i] = (uint8_t)(0xC0 + i);
+  }
+  EXPECT_EQ(vm_kwrite(&par, va + 0 * FRAME_SIZE, pat0, 16), 0);
+  EXPECT_EQ(vm_kwrite(&par, va + 1 * FRAME_SIZE, pat1, 16), 0);
+  EXPECT_EQ(vm_kwrite(&par, va + 2 * FRAME_SIZE, pat2, 16), 0);
+
+  /* Mark ONLY middle page WIPEONFORK (tests VMA split). */
+  EXPECT_EQ(vm_madvise(&par, va + FRAME_SIZE, FRAME_SIZE, VM_MADV_WIPEONFORK), 0);
+  struct vm_region *r0 = vm_region_find(par.as, va);
+  struct vm_region *r1 = vm_region_find(par.as, va + FRAME_SIZE);
+  struct vm_region *r2 = vm_region_find(par.as, va + 2 * FRAME_SIZE);
+  ASSERT(r0 != 0 && r1 != 0 && r2 != 0);
+  EXPECT_EQ((r0->flags & VM_MAP_WIPEONFORK) == 0, 1);
+  EXPECT_EQ((r1->flags & VM_MAP_WIPEONFORK) != 0, 1);
+  EXPECT_EQ((r2->flags & VM_MAP_WIPEONFORK) == 0, 1);
+
+  /* Fork clone into ch1: middle page absent in ch1, reads all zero; parent keeps pat1. */
+  EXPECT_EQ(vm_as_clone_into(par.as, ch1.as), 0);
+  EXPECT_EQ(vm_arch_walk(ch1.as, va + FRAME_SIZE, 0) != 0, 1); /* wiped, not mapped */
+  struct vm_region *cr1 = vm_region_find(ch1.as, va + FRAME_SIZE);
+  ASSERT(cr1 != 0);
+  EXPECT_EQ((cr1->flags & VM_MAP_WIPEONFORK) != 0, 1); /* inherited */
+
+  EXPECT_EQ(vm_user_read(&par, va + FRAME_SIZE, buf, 16), 0);
+  for (int i = 0; i < 16; i++) EXPECT_EQ(buf[i], pat1[i]);
+
+  EXPECT_EQ(vm_user_read(&ch1, va + 0 * FRAME_SIZE, buf, 16), 0);
+  for (int i = 0; i < 16; i++) EXPECT_EQ(buf[i], pat0[i]);
+  EXPECT_EQ(vm_user_read(&ch1, va + 1 * FRAME_SIZE, buf, 16), 0);
+  for (int i = 0; i < 16; i++) EXPECT_EQ(buf[i], 0);
+  EXPECT_EQ(vm_user_read(&ch1, va + 2 * FRAME_SIZE, buf, 16), 0);
+  for (int i = 0; i < 16; i++) EXPECT_EQ(buf[i], pat2[i]);
+
+  /* Child writes new secret to middle page, forks grandchild: wiped again! */
+  uint8_t pat3[16];
+  for (int i = 0; i < 16; i++) pat3[i] = (uint8_t)(0xD0 + i);
+  EXPECT_EQ(vm_kwrite(&ch1, va + FRAME_SIZE, pat3, 16), 0);
+  EXPECT_EQ(vm_as_clone_into(ch1.as, gch.as), 0);
+  EXPECT_EQ(vm_user_read(&ch1, va + FRAME_SIZE, buf, 16), 0);
+  for (int i = 0; i < 16; i++) EXPECT_EQ(buf[i], pat3[i]);
+  EXPECT_EQ(vm_user_read(&gch, va + FRAME_SIZE, buf, 16), 0);
+  for (int i = 0; i < 16; i++) EXPECT_EQ(buf[i], 0);
+
+  /* MADV_KEEPONFORK restores normal fork copy and re-merges VMA. */
+  vm_as_teardown(gch.as);
+  gch.as = vm_as_create(62);
+  ASSERT(gch.as != 0);
+  EXPECT_EQ(vm_madvise(&par, va + FRAME_SIZE, FRAME_SIZE, VM_MADV_KEEPONFORK), 0);
+  r1 = vm_region_find(par.as, va + FRAME_SIZE);
+  ASSERT(r1 != 0);
+  EXPECT_EQ((r1->flags & VM_MAP_WIPEONFORK) == 0, 1);
+  EXPECT_EQ(vm_as_clone_into(par.as, gch.as), 0);
+  EXPECT_EQ(vm_user_read(&gch, va + FRAME_SIZE, buf, 16), 0);
+  for (int i = 0; i < 16; i++) EXPECT_EQ(buf[i], pat1[i]);
+
+  /* Negative tests: MAP_SHARED, object-backed MAP_PRIVATE, unmapped, unaligned. */
+  int64_t sh = vm_mmap(&par, 0, FRAME_SIZE, VM_PROT_READ | VM_PROT_WRITE,
+                       VM_MAP_SHARED | VM_MAP_ANONYMOUS, -1, 0);
+  ASSERT(sh > 0);
+  EXPECT_EQ(vm_madvise(&par, (uint64_t)sh, FRAME_SIZE, VM_MADV_WIPEONFORK), -EINVAL);
+  /* Object-backed MAP_PRIVATE (memfd/vm_object) also rejected with -EINVAL. */
+  struct vm_object *obj = vm_object_create(VM_OBJ_MEMFD, FRAME_SIZE);
+  ASSERT(obj != 0);
+  uint64_t obj_va = 0;
+  EXPECT_EQ(vm_region_alloc_hole(par.as, USER_MMAP_BASE_V2, USER_MMAP_LIMIT_V2,
+                                 FRAME_SIZE, VM_PROT_READ | VM_PROT_WRITE,
+                                 VMK_LIB, VM_MAP_PRIVATE, obj, 0, &obj_va), 0);
+  vm_object_unref(obj);
+  EXPECT_EQ(vm_madvise(&par, obj_va, FRAME_SIZE, VM_MADV_WIPEONFORK), -EINVAL);
+  /* Unmapped hole -> -ENOMEM; unaligned -> -EINVAL.
+   * Note: sh and obj_va were allocated immediately after va, so probe a
+   * guaranteed-unmapped hole well above them. */
+  EXPECT_EQ(vm_madvise(&par, va + 0x10000, FRAME_SIZE, VM_MADV_WIPEONFORK), -ENOMEM);
+  EXPECT_EQ(vm_madvise(&par, va + 1, FRAME_SIZE, VM_MADV_WIPEONFORK), -EINVAL);
+
+  vm_as_teardown(gch.as);
+  vm_as_teardown(ch1.as);
+  vm_as_teardown(par.as);
+  EXPECT_EQ(frame_free_count(), free0);
+}
+
+/* Gate C2/C7 (DRI3 xshmfence): MAP_SHARED memfd mapped at TWO different VAs
+ * across two distinct address spaces must resolve to the SAME non-zero
+ * physical futex key, while MAP_PRIVATE returns 0. */
+static void test_vm_futex_shared_phys(void) {
+  uart_puts("  Running test_vm_futex_shared_phys...\n");
+  tests_run++;
+
+  int free0 = frame_free_count();
+  struct vm_object *obj = vm_object_create(VM_OBJ_MEMFD, 0x2000);
+  ASSERT(obj != 0);
+
+  struct process p1 = {0}, p2 = {0};
+  p1.pid = 77; p1.tgid = 77;
+  p2.pid = 78; p2.tgid = 78;
+  p1.as = vm_as_create(77);
+  p2.as = vm_as_create(78);
+  ASSERT(p1.as != 0 && p2.as != 0);
+
+  uint64_t va1 = USER_MMAP_BASE_V2 + 0x10000;
+  uint64_t va2 = USER_MMAP_BASE_V2 + 0x50000;
+  uint64_t va_priv = USER_MMAP_BASE_V2 + 0x90000;
+
+  /* vm_region_insert acquires the region's object reference internally. */
+  EXPECT_EQ(vm_region_insert(p1.as, va1, 0x2000, VM_PROT_READ | VM_PROT_WRITE,
+                             VMK_SHARED, VM_MAP_SHARED, obj, 0), 0);
+  EXPECT_EQ(vm_region_insert(p2.as, va2, 0x2000, VM_PROT_READ | VM_PROT_WRITE,
+                             VMK_SHARED, VM_MAP_SHARED, obj, 0), 0);
+  EXPECT_EQ(vm_region_insert(p1.as, va_priv, 0x1000,
+                             VM_PROT_READ | VM_PROT_WRITE, VMK_ANON,
+                             VM_MAP_PRIVATE, 0, 0), 0);
+
+  uint64_t pa1 = vm_futex_shared_phys(&p1, va1 + 0x140);
+  uint64_t pa2 = vm_futex_shared_phys(&p2, va2 + 0x140);
+  uint64_t pa_next = vm_futex_shared_phys(&p2, va2 + 0x144);
+  uint64_t pa_priv = vm_futex_shared_phys(&p1, va_priv + 0x10);
+  uint64_t pa_unmapped = vm_futex_shared_phys(&p1, va1 + 0x8000);
+
+  ASSERT(pa1 != 0);
+  EXPECT_EQ((pa1 == pa2), 1);
+  EXPECT_EQ((pa_next == pa1 + 4), 1);
+  EXPECT_EQ((pa_priv == 0), 1);
+  EXPECT_EQ((pa_unmapped == 0), 1);
+
+  vm_as_teardown(p2.as);
+  vm_as_teardown(p1.as);
+  vm_object_unref(obj);
+  EXPECT_EQ(frame_free_count(), free0);
+}
+
 void vm_test_suite(void) {
   uart_puts("vm_test_suite:\n");
   test_vm_as_lifecycle();
@@ -3331,6 +3494,8 @@ void vm_test_suite(void) {
   test_vm_mmap_family();
   test_vm_shared_objects();
   test_vm_as_clone_fork();
+  test_vm_madv_wipeonfork();
+  test_vm_futex_shared_phys();
   test_vm_teardown_leak_cycles();
   test_vm_memfd_private_cow();
   test_vm_big_object_cost(); /* cp/pfx */

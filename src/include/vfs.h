@@ -292,4 +292,19 @@ int vfs_setattr_file(struct file *f, const struct vfs_setattr *sa);
  *  -1  the path is on NFS but the open failed */
 int vfs_open_routed(const char *path, struct file *f);
 
+/* OS-neutral filesystem change event notifications (optional consumer such as
+ * linux_compat_inotify overrides the weak no-op stubs in vfs.c). */
+#define VFS_EV_MODIFY      0x00000002u
+#define VFS_EV_ATTRIB      0x00000004u
+#define VFS_EV_CLOSE_WRITE 0x00000008u
+#define VFS_EV_MOVED_FROM  0x00000040u
+#define VFS_EV_MOVED_TO    0x00000080u
+#define VFS_EV_CREATE      0x00000100u
+#define VFS_EV_DELETE      0x00000200u
+#define VFS_EV_DELETE_SELF 0x00000400u
+#define VFS_EV_MOVE_SELF   0x00000800u
+
+void vfs_notify_event(const char *abs_path, uint32_t events, int is_dir);
+void vfs_notify_rename(const char *old_abs, const char *new_abs, int is_dir);
+
 #endif /* VFS_H */

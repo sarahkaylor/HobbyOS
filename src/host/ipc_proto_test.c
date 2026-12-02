@@ -55,6 +55,8 @@ static void test_geometry(void) {
   check(ipc_cmsg_space(1) == 24 && ipc_cmsg_space(2) == 24 &&
             ipc_cmsg_space(3) == 32,
         "ipc_cmsg_space(1)=24, (2)=24, (3)=32 (matches glibc CMSG_SPACE)");
+  check(ipc_cmsg_cred_len() == 28 && ipc_cmsg_cred_space() == 32,
+        "ipc_cmsg_cred_len=28, cred_space=32 (matches CMSG_LEN/SPACE(12))");
 }
 
 /* ==================================================================== */
@@ -108,6 +110,35 @@ static void test_emit_parse(void) {
   memcpy(one, buf, 21);
   r = ipc_cmsg_parse(one, 21, &out);
   check(r == 0 && out.nfds == 1, "1-byte tail is tolerated as padding");
+
+  /* SCM_CREDENTIALS alone */
+  struct k_ucred cr = { 4242, 1000, 1001 };
+  memset(buf, 0, sizeof buf);
+  cl = ipc_cmsg_emit_cred(buf, &cr);
+  check(cl == 28, "emit_cred reports cmsg_len 28");
+  r = ipc_cmsg_parse(buf, cl, &out);
+  check(r == 0 && out.nfds == 0 && out.has_cred == 1 &&
+            out.cred.pid == 4242 && out.cred.uid == 1000 && out.cred.gid == 1001,
+        "parse(emit_cred) round-trips {pid, uid, gid}");
+
+  /* Chained SCM_CREDENTIALS + SCM_RIGHTS (and reverse order) */
+  memset(buf, 0, sizeof buf);
+  cl = ipc_cmsg_emit_cred(buf, &cr);
+  uint32_t off = ipc_cmsg_align(cl);
+  cl = off + ipc_cmsg_emit(buf + off, fds2, 2);
+  r = ipc_cmsg_parse(buf, cl, &out);
+  check(r == 0 && out.has_cred == 1 && out.cred.pid == 4242 &&
+            out.nfds == 2 && out.fds[0] == 5 && out.fds[1] == 6,
+        "chained SCM_CREDENTIALS + SCM_RIGHTS parses both");
+
+  memset(buf, 0, sizeof buf);
+  cl = ipc_cmsg_emit(buf, fds1, 1);
+  off = ipc_cmsg_align(cl);
+  cl = off + ipc_cmsg_emit_cred(buf + off, &cr);
+  r = ipc_cmsg_parse(buf, cl, &out);
+  check(r == 0 && out.has_cred == 1 && out.cred.uid == 1000 &&
+            out.nfds == 1 && out.fds[0] == 7,
+        "chained SCM_RIGHTS + SCM_CREDENTIALS parses both");
 }
 
 /* The bytes the codec emits/accepts must be exactly what real LP64 callers
@@ -182,8 +213,13 @@ static void test_parse_rejects(void) {
   check(ipc_cmsg_parse(b1, 24, &out) == -EINVAL, "wrong cmsg_level -> EINVAL");
 
   memcpy(b1, buf, sizeof b1);
-  b1[12] = K_SCM_RIGHTS + 1;
-  check(ipc_cmsg_parse(b1, 24, &out) == -EINVAL, "wrong cmsg_type -> EINVAL");
+  b1[12] = K_SCM_CREDENTIALS;
+  check(ipc_cmsg_parse(b1, 24, &out) == -EINVAL,
+        "SCM_CREDENTIALS with wrong payload size (4 instead of 12) -> EINVAL");
+
+  memcpy(b1, buf, sizeof b1);
+  b1[12] = 99;
+  check(ipc_cmsg_parse(b1, 24, &out) == -EINVAL, "unknown cmsg_type -> EINVAL");
 
   memcpy(b1, buf, sizeof b1);
   b1[0] = 16; /* zero payload: SCM_RIGHTS must carry at least one fd */
@@ -233,8 +269,10 @@ static void test_fit_flags_poll(void) {
   check(ipc_msg_flags_ok(K_MSG_NOSIGNAL, 1) == 0, "recv: NOSIGNAL ok");
   check(ipc_msg_flags_ok(K_MSG_DONTWAIT | K_MSG_NOSIGNAL, 1) == 0,
         "recv: DONTWAIT|NOSIGNAL ok");
-  check(ipc_msg_flags_ok(K_MSG_PEEK, 1) == -EOPNOTSUPP,
-        "recv: PEEK -> EOPNOTSUPP (no opaque peek in P4)");
+  check(ipc_msg_flags_ok(K_MSG_PEEK, 1) == 0,
+        "recv: PEEK accepted (Gate C2)");
+  check(ipc_msg_flags_ok(K_MSG_PEEK | K_MSG_DONTWAIT, 1) == 0,
+        "recv: PEEK|DONTWAIT accepted");
 
   check(ipc_poll_map(1, 0, 0, 0, K_POLLIN | K_POLLOUT) == K_POLLIN,
         "poll: readable maps to POLLIN only when requested");
@@ -288,14 +326,25 @@ static void test_fuzz(void) {
     int r = ipc_cmsg_parse(buf, len, &out);
     if (r != 0 && r != -EINVAL && r != -EMSGSIZE) bad_rcs++;
     if (r == 0) {
-      if (out.nfds < 1 || out.nfds > K_IPC_MAX_FDS) bad_layout++;
+      if ((out.nfds == 0 && !out.has_cred) || out.nfds > K_IPC_MAX_FDS)
+        bad_layout++;
       /* Round-trip: emitting what was parsed must parse back identically. */
       uint8_t rt[K_IPC_CTRL_MAX];
-      uint32_t rl = ipc_cmsg_emit(rt, out.fds, out.nfds);
+      memset(rt, 0, sizeof rt);
+      uint32_t rl = 0;
+      if (out.has_cred) {
+        rl = ipc_cmsg_emit_cred(rt, &out.cred);
+        if (out.nfds > 0) rl = ipc_cmsg_align(rl);
+      }
+      if (out.nfds > 0) rl += ipc_cmsg_emit(rt + rl, out.fds, out.nfds);
       struct ipc_cmsg_fds out2;
       if (ipc_cmsg_parse(rt, rl, &out2) != 0) bad_layout++;
-      else if (out2.nfds != out.nfds ||
-               memcmp(out2.fds, out.fds, sizeof(int) * (size_t)out.nfds))
+      else if (out2.nfds != out.nfds || out2.has_cred != out.has_cred ||
+               (out.nfds > 0 &&
+                memcmp(out2.fds, out.fds, sizeof(int) * (size_t)out.nfds)) ||
+               (out.has_cred &&
+                (out2.cred.pid != out.cred.pid || out2.cred.uid != out.cred.uid ||
+                 out2.cred.gid != out.cred.gid)))
         bad_layout++;
     }
   }

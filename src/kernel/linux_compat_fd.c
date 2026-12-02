@@ -769,7 +769,8 @@ static int l_fd_recvfrom(struct process *p, struct trap_frame *tf) {
   uint64_t ulenp = l_arg(tf, 5);
 
   if (len < 0) return l_ret(tf, -EINVAL);
-  if (flags & ~(K_MSG_DONTWAIT | K_MSG_NOSIGNAL)) return l_ret(tf, -EOPNOTSUPP);
+  if (flags & ~(K_MSG_DONTWAIT | K_MSG_NOSIGNAL | K_MSG_PEEK))
+    return l_ret(tf, -EOPNOTSUPP);
   if (len > 0 && !l_user_ok(p, ubuf, (uint64_t)len, 1))
     return l_ret(tf, -EFAULT);
 
@@ -777,14 +778,19 @@ static int l_fd_recvfrom(struct process *p, struct trap_frame *tf) {
   if (issock < 0) return l_ret(tf, -EBADF);
   if (issock == 0) return l_ret(tf, -ENOTSOCK);
 
-  int saved = -1;
-  if (flags & K_MSG_DONTWAIT) {
-    saved = l_nonblock_push(p, fd);
-    if (saved < 0) return l_ret(tf, saved);
+  int r;
+  if (flags & K_MSG_PEEK) {
+    r = file_unix_recv_peek(p, fd, ubuf, (int)len, (flags & K_MSG_DONTWAIT) != 0);
+  } else {
+    int saved = -1;
+    if (flags & K_MSG_DONTWAIT) {
+      saved = l_nonblock_push(p, fd);
+      if (saved < 0) return l_ret(tf, saved);
+    }
+    /* GB-308: recv target is a user VA too — bounce it like every read. */
+    r = file_read_user(p, fd, ubuf, len, tf);
+    l_nonblock_pop(p, fd, saved);
   }
-  /* GB-308: recv target is a user VA too — bounce it like every read. */
-  int r = file_read_user(p, fd, ubuf, len, tf);
-  l_nonblock_pop(p, fd, saved);
   if (r == -2) return l_park(p, tf);
   if (r == -1) return l_ret(tf, -EBADF);
 
@@ -1265,13 +1271,8 @@ static int l_fd_fcntl(struct process *p, struct trap_frame *tf) {
  * and opens the underlying file with a FRESH description: offset 0, its own
  * status flags.  That is not dup() (which would share the offset): the
  * caller re-opens precisely to read the file again from the start. */
-static int l_parse_self_fd(const char *path, int *fd_out) {
-  static const char pfx[] = "/proc/self/fd/";
-  int i = 0;
-  for (; pfx[i]; i++)
-    if (path[i] != pfx[i]) return 0;
-  const char *n = path + i;
-  if (!*n) return 0;
+static int l_parse_fd_decimal(const char *n, int *fd_out) {
+  if (!n || !*n) return 0;
   unsigned v = 0;
   for (; *n; n++) {
     if (*n < '0' || *n > '9') return 0;
@@ -1280,6 +1281,41 @@ static int l_parse_self_fd(const char *path, int *fd_out) {
   }
   *fd_out = (int)v;
   return 1;
+}
+
+static int l_parse_self_fd(struct process *p, const char *path, int *fd_out) {
+  static const char pfx_proc[] = "/proc/self/fd/";
+  static const char pfx_dev[] = "/dev/fd/";
+  int i = 0;
+  for (; pfx_proc[i] && path[i] == pfx_proc[i]; i++) {}
+  if (!pfx_proc[i]) return l_parse_fd_decimal(path + i, fd_out);
+  i = 0;
+  for (; pfx_dev[i] && path[i] == pfx_dev[i]; i++) {}
+  if (!pfx_dev[i]) return l_parse_fd_decimal(path + i, fd_out);
+  if (path[0] == '/' && path[1] == 'd' && path[2] == 'e' && path[3] == 'v' &&
+      path[4] == '/') {
+    const char *r = path + 5;
+    if (r[0]=='s'&&r[1]=='t'&&r[2]=='d'&&r[3]=='i'&&r[4]=='n'&&r[5]=='\0') { *fd_out = 0; return 1; }
+    if (r[0]=='s'&&r[1]=='t'&&r[2]=='d'&&r[3]=='o'&&r[4]=='u'&&r[5]=='t'&&r[6]=='\0') { *fd_out = 1; return 1; }
+    if (r[0]=='s'&&r[1]=='t'&&r[2]=='d'&&r[3]=='e'&&r[4]=='r'&&r[5]=='r'&&r[6]=='\0') { *fd_out = 2; return 1; }
+  }
+  /* /proc/<own-pid>/fd/<N> */
+  if (p && path[0] == '/' && path[1] == 'p' && path[2] == 'r' &&
+      path[3] == 'o' && path[4] == 'c' && path[5] == '/') {
+    const char *q = path + 6;
+    if (*q >= '0' && *q <= '9') {
+      unsigned pid = 0;
+      while (*q >= '0' && *q <= '9' && pid <= 100000u) {
+        pid = pid * 10u + (unsigned)(*q - '0');
+        q++;
+      }
+      int my_vpid = linux_ns_getpid(p);
+      if (my_vpid > 0 && (int)pid == my_vpid && q[0] == '/' && q[1] == 'f' &&
+          q[2] == 'd' && q[3] == '/')
+        return l_parse_fd_decimal(q + 4, fd_out);
+    }
+  }
+  return 0;
 }
 
 /* openat(dirfd, path, flags, mode).  glibc's ld.so opens every DSO candidate
@@ -1346,12 +1382,19 @@ static int l_fd_openat(struct process *p, struct trap_frame *tf) {
      fresh fd on the same file, read from offset 0.  Disabled under chroot
      unless /proc/self/fd itself lies inside the chroot root. */
   int self_fd = -1;
-  if (!chrooted && l_parse_self_fd(path, &self_fd)) {
+  if (!chrooted && l_parse_self_fd(p, path, &self_fd)) {
     char target[VFS_PATH_MAX];
     int rr = file_path_of(p, self_fd, target, sizeof target);
     if (rr == -EBADF) return l_ret(tf, -ENOENT); /* Linux: no such fd */
-    if (rr != 0) return l_ret(tf, -ENXIO);       /* nameless fd: ENXIO */
-    int nfd = file_open(p, target, kflags);
+    int nfd;
+    if (rr == 0 && target[0] == '/') {
+      nfd = file_open(p, target, kflags);
+    } else {
+      /* Nameless fd (pipe, socket, memfd, console — e.g. bash process
+         substitution opening /dev/fd/63): duplicate the open description. */
+      nfd = file_dup(p, self_fd);
+      if (nfd < 0) nfd = -ENOENT;
+    }
     if (nfd < 0) return l_ret(tf, nfd);
     if (flags & L_O_CLOEXEC)
       (void)file_fcntl(p, nfd, K_F_SETFD, K_FD_CLOEXEC);
@@ -1550,6 +1593,397 @@ static int l_fd_sendmmsg(struct process *p, struct trap_frame *tf) {
   return l_ret(tf, sent);
 }
 
+/* Gate C1/C2: recvmmsg(299) — symmetric partner to sendmmsg(307).
+ * Supports AF_UNIX (via file_recvmsg, preserving SCM_RIGHTS/SCM_CREDENTIALS/
+ * MSG_PEEK) and AF_INET/AF_INET6 (with optional msg_name fill), MSG_WAITFORONE,
+ * and optional relative struct timespec *timeout. */
+#ifndef L_SYS_sendfile
+#define L_SYS_sendfile        40
+#endif
+#ifndef L_SYS_sync_file_range
+#define L_SYS_sync_file_range 277
+#endif
+#ifndef L_SYS_recvmmsg
+#define L_SYS_recvmmsg        299
+#endif
+#ifndef L_SYS_copy_file_range
+#define L_SYS_copy_file_range 326
+#endif
+#define L_MSG_WAITFORONE      0x10000
+
+static void l_recvmmsg_fill_inet_name(struct process *p, int fd,
+                                      uint64_t uname, uint32_t cap,
+                                      uint64_t ulenp) {
+  if (!uname || !ulenp) return;
+  if (linux_netlink_is(p, fd)) {
+    (void)l_nl_name_out(p, fd, 0, uname, ulenp);
+    return;
+  }
+  struct socket_pcb *pcb = file_socket_pcb(p, fd);
+  if (pcb && pcb->family == NET_AF_INET6) {
+    uint8_t sa6[28];
+    int got = 0;
+    if (pcb->protocol == IP_PROTO_UDP && pcb->last_rx_port != 0) {
+      for (int i = 0; i < 28; i++) sa6[i] = 0;
+      sa6[0] = NET_AF_INET6;
+      sa6[2] = (uint8_t)(pcb->last_rx_port >> 8);
+      sa6[3] = (uint8_t)(pcb->last_rx_port & 0xFF);
+      for (int i = 0; i < 16; i++) sa6[8 + i] = pcb->last_rx_ip6[i];
+      got = 1;
+    } else if (net_socket_getname6(pcb, 1, sa6) == 0) {
+      got = 1;
+    }
+    if (got) {
+      uint32_t n = cap < 28u ? cap : 28u;
+      if (n > 0) (void)l_copy_to_user(p, uname, sa6, n);
+      uint32_t full = 28u;
+      (void)l_copy_to_user(p, ulenp, &full, sizeof full);
+    }
+  } else if (pcb && pcb->protocol == IP_PROTO_UDP && pcb->last_rx_port != 0) {
+    uint8_t sa[16];
+    for (int i = 0; i < 16; i++) sa[i] = 0;
+    sa[0] = NET_AF_INET;
+    sa[2] = (uint8_t)(pcb->last_rx_port >> 8);
+    sa[3] = (uint8_t)(pcb->last_rx_port & 0xFF);
+    sa[4] = (uint8_t)(pcb->last_rx_ip & 0xFF);
+    sa[5] = (uint8_t)((pcb->last_rx_ip >> 8) & 0xFF);
+    sa[6] = (uint8_t)((pcb->last_rx_ip >> 16) & 0xFF);
+    sa[7] = (uint8_t)((pcb->last_rx_ip >> 24) & 0xFF);
+    uint32_t n = cap < 16u ? cap : 16u;
+    if (n > 0) (void)l_copy_to_user(p, uname, sa, n);
+    uint32_t full = 16u;
+    (void)l_copy_to_user(p, ulenp, &full, sizeof full);
+  } else {
+    (void)file_sockname_user(p, fd, 1, uname, ulenp);
+  }
+}
+
+static int l_fd_recvmmsg(struct process *p, struct trap_frame *tf) {
+  int fd = (int)l_argi(tf, 0);
+  uint64_t uvec = l_arg(tf, 1);
+  uint64_t vlen = (uint32_t)l_arg(tf, 2);
+  int flags = (int)l_argi(tf, 3);
+  uint64_t utimeout = l_arg(tf, 4);
+
+  if (vlen > 1024) vlen = 1024;
+  int issock = l_is_socket(p, fd);
+  if (issock < 0) return l_ret(tf, -EBADF);
+  if (issock == 0) return l_ret(tf, -ENOTSOCK);
+
+  int64_t timeout_us = -1;
+  if (utimeout != 0) {
+    int tr = l_timeout_us(p, utimeout, 1, &timeout_us);
+    if (tr != 0) return l_ret(tf, tr);
+  }
+  if (vlen == 0) return l_ret(tf, 0);
+  if (!l_user_ok(p, uvec, vlen * L_MMSG_SIZE, 1))
+    return l_ret(tf, -EFAULT);
+
+  int waitforone = (flags & L_MSG_WAITFORONE) != 0;
+  int base_flags = flags & ~L_MSG_WAITFORONE;
+
+  if (utimeout != 0 && !(base_flags & K_MSG_DONTWAIT)) {
+    struct k_pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = K_POLLIN;
+    pfd.revents = 0;
+    int pr = file_poll_us(p, &pfd, 1, timeout_us);
+    if (pr == -2) return l_park(p, tf);
+    if (pr <= 0) return l_ret(tf, pr);
+  }
+
+  int64_t recvd = 0;
+  for (uint64_t i = 0; i < vlen; i++) {
+    uint64_t um = uvec + i * L_MMSG_SIZE;
+    int mflags = base_flags;
+    if (recvd > 0 && waitforone) mflags |= K_MSG_DONTWAIT;
+
+    int r = file_recvmsg(p, fd, um, mflags);
+    if (r == -EOPNOTSUPP) {
+      /* AF_INET / AF_INET6 socket */
+      struct k_msghdr m;
+      if (l_copy_from_user(p, &m, um, sizeof m) != 0) {
+        r = -EFAULT;
+      } else if (m.iovlen > 64) {
+        r = -EMSGSIZE;
+      } else if (m.iovlen == 0) {
+        r = 0;
+      } else {
+        int saved = -1;
+        if (mflags & K_MSG_DONTWAIT) saved = l_nonblock_push(p, fd);
+        if (m.iovlen == 1) {
+          uint64_t io[2];
+          if (l_copy_from_user(p, io, m.iov, sizeof io) != 0) r = -EFAULT;
+          else if (io[1] > 0 && !l_user_ok(p, io[0], io[1], 1)) r = -EFAULT;
+          else r = file_read_user(p, fd, io[0], (int64_t)io[1], tf);
+        } else {
+          uint64_t total_cap = 0;
+          uint64_t iovs[64][2];
+          r = 0;
+          for (uint64_t k = 0; k < m.iovlen; k++) {
+            if (l_copy_from_user(p, iovs[k], m.iov + k * 16, 16) != 0) {
+              r = -EFAULT;
+              break;
+            }
+            if (iovs[k][1] > 0 && !l_user_ok(p, iovs[k][0], iovs[k][1], 1)) {
+              r = -EFAULT;
+              break;
+            }
+            total_cap += iovs[k][1];
+            if (total_cap > 2048) total_cap = 2048;
+          }
+          if (r == 0) {
+            uint8_t kbuf[2048];
+            int got = file_read(p, fd, kbuf, (int)total_cap, tf);
+            if (got > 0) {
+              int off = 0;
+              for (uint64_t k = 0; k < m.iovlen && off < got; k++) {
+                uint64_t take = iovs[k][1];
+                if (take > (uint64_t)(got - off)) take = (uint64_t)(got - off);
+                if (take > 0 &&
+                    l_copy_to_user(p, iovs[k][0], kbuf + off, take) != 0) {
+                  got = -EFAULT;
+                  break;
+                }
+                off += (int)take;
+              }
+            }
+            r = got;
+          }
+        }
+        l_nonblock_pop(p, fd, saved);
+        if (r == -1) r = -EIO;
+        if (r >= 0) {
+          if (m.name != 0 && m.namelen > 0)
+            l_recvmmsg_fill_inet_name(p, fd, m.name, m.namelen, um + 8);
+          uint64_t zero64 = 0;
+          uint32_t zero32 = 0;
+          (void)l_copy_to_user(p, um + 40, &zero64, sizeof zero64);
+          (void)l_copy_to_user(p, um + 48, &zero32, sizeof zero32);
+        }
+      }
+    }
+    if (r == -2) {
+      if (recvd > 0) {
+        process_cancel_park(p);
+        break;
+      }
+      return l_park(p, tf);
+    }
+    if (r < 0) {
+      if (recvd == 0) return l_ret(tf, r);
+      break;
+    }
+    uint32_t mlen = (uint32_t)r;
+    if (l_copy_to_user(p, um + 56, &mlen, sizeof mlen) != 0) {
+      if (recvd == 0) return l_ret(tf, -EFAULT);
+      break;
+    }
+    if (r == 0) {
+      /* Stream EOF: do not spin up to vlen zero-byte entries. */
+      struct socket_pcb *pcb = file_socket_pcb(p, fd);
+      if (!pcb || pcb->protocol == IP_PROTO_TCP) {
+        if (recvd == 0) return l_ret(tf, 0);
+        break;
+      }
+    }
+    recvd++;
+  }
+  return l_ret(tf, recvd);
+}
+
+/* Gate C1/C2: sync_file_range(277), sendfile(40), copy_file_range(326). */
+static int l_fd_is_regular_like(int ft) {
+  return ft == FILE_TYPE_EXT2 || ft == FILE_TYPE_TMPFS ||
+         ft == FILE_TYPE_FAT16 || ft == FILE_TYPE_NFS ||
+         ft == FILE_TYPE_MEMFD;
+}
+
+static int l_fd_is_dir_type(int ft) {
+  return ft == FILE_TYPE_EXT2DIR || ft == FILE_TYPE_TMPFSDIR ||
+         ft == FILE_TYPE_FAT16DIR || ft == FILE_TYPE_NFSDIR ||
+         ft == FILE_TYPE_PROCFD || ft == FILE_TYPE_PROCTASK ||
+         ft == FILE_TYPE_DRIDIR;
+}
+
+static int l_fd_sync_file_range(struct process *p, struct trap_frame *tf) {
+  int fd = (int)l_argi(tf, 0);
+  int64_t offset = l_argi(tf, 1);
+  int64_t nbytes = l_argi(tf, 2);
+  uint32_t flags = (uint32_t)l_argi(tf, 3);
+  int ft = file_fd_type(p, fd);
+  if (ft < 0) return l_ret(tf, -EBADF);
+  if (offset < 0 || nbytes < 0 || (flags & ~7u)) return l_ret(tf, -EINVAL);
+  if (ft == FILE_TYPE_PIPE || ft == FILE_TYPE_SOCKET ||
+      ft == FILE_TYPE_UNIXSOCK)
+    return l_ret(tf, -ESPIPE);
+  if (ft == FILE_TYPE_EXT2) {
+    extern int ext2v_sync(void);
+    (void)ext2v_sync();
+  } else {
+    (void)file_fsync(p, fd);
+  }
+  return l_ret(tf, 0);
+}
+
+static int l_fd_sendfile(struct process *p, struct trap_frame *tf) {
+  int out_fd = (int)l_argi(tf, 0);
+  int in_fd = (int)l_argi(tf, 1);
+  uint64_t uoff = l_arg(tf, 2);
+  uint64_t count = l_arg(tf, 3);
+
+  int ft_out = file_fd_type(p, out_fd);
+  int ft_in = file_fd_type(p, in_fd);
+  if (ft_out < 0 || ft_in < 0) return l_ret(tf, -EBADF);
+  if (!l_fd_is_regular_like(ft_in)) return l_ret(tf, -EINVAL);
+  if (l_fd_is_dir_type(ft_out) || ft_out == FILE_TYPE_EPOLL ||
+      ft_out == FILE_TYPE_INOTIFY || ft_out == FILE_TYPE_PIDFD ||
+      ft_out == FILE_TYPE_TIMERFD || ft_out == FILE_TYPE_SIGNALFD)
+    return l_ret(tf, -EINVAL);
+
+  int64_t off = 0;
+  if (uoff) {
+    if (l_copy_from_user(p, &off, uoff, sizeof off) != 0)
+      return l_ret(tf, -EFAULT);
+    if (off < 0) return l_ret(tf, -EINVAL);
+    if (!l_user_ok(p, uoff, sizeof off, 1)) return l_ret(tf, -EFAULT);
+  }
+  if (count == 0) return l_ret(tf, 0);
+  if (count > 0x7ffff000ULL) count = 0x7ffff000ULL;
+
+  uint8_t kbuf[2048];
+  int64_t total = 0;
+  while ((uint64_t)total < count) {
+    int want = (count - (uint64_t)total) > sizeof kbuf
+                   ? (int)sizeof kbuf
+                   : (int)(count - (uint64_t)total);
+    int64_t off_before = off;
+    int got = file_read_kbuf(p, in_fd, kbuf, want, uoff ? &off : 0, tf);
+    if (got < 0) {
+      if (total > 0) break;
+      return l_ret(tf, got == -1 ? -EIO : got);
+    }
+    if (got == 0) break;
+
+    int written = 0;
+    int werr = 0;
+    while (written < got) {
+      int w = file_write_kbuf(p, out_fd, kbuf + written, got - written, 0, tf);
+      if (w == -2) {
+        /* Undo unread tail from in_fd so no bytes are lost. */
+        int rem = got - written;
+        if (uoff) off = off_before + written;
+        else { int err = 0; (void)file_seek(p, in_fd, -(int64_t)rem, 1, &err); }
+        total += written;
+        if (total > 0) {
+          process_cancel_park(p);
+          if (uoff) (void)l_copy_to_user(p, uoff, &off, sizeof off);
+          return l_ret(tf, total);
+        }
+        return l_park(p, tf);
+      }
+      if (w <= 0) {
+        int rem = got - written;
+        if (uoff) off = off_before + written;
+        else { int err = 0; (void)file_seek(p, in_fd, -(int64_t)rem, 1, &err); }
+        werr = (w == 0) ? -EIO : (w == -1 ? -EIO : w);
+        break;
+      }
+      written += w;
+    }
+    total += written;
+    if (werr != 0) {
+      if (total > 0) break;
+      return l_ret(tf, werr);
+    }
+    if (got < want) break;
+  }
+  if (uoff && l_copy_to_user(p, uoff, &off, sizeof off) != 0)
+    return l_ret(tf, total > 0 ? total : -EFAULT);
+  return l_ret(tf, total);
+}
+
+static int l_fd_copy_file_range(struct process *p, struct trap_frame *tf) {
+  int fd_in = (int)l_argi(tf, 0);
+  uint64_t uoff_in = l_arg(tf, 1);
+  int fd_out = (int)l_argi(tf, 2);
+  uint64_t uoff_out = l_arg(tf, 3);
+  uint64_t len = l_arg(tf, 4);
+  uint32_t flags = (uint32_t)l_argi(tf, 5);
+
+  if (flags != 0) return l_ret(tf, -EINVAL);
+  int ft_in = file_fd_type(p, fd_in);
+  int ft_out = file_fd_type(p, fd_out);
+  if (ft_in < 0 || ft_out < 0) return l_ret(tf, -EBADF);
+  if (l_fd_is_dir_type(ft_in) || l_fd_is_dir_type(ft_out))
+    return l_ret(tf, -EISDIR);
+  if (!l_fd_is_regular_like(ft_in) || !l_fd_is_regular_like(ft_out))
+    return l_ret(tf, -EINVAL);
+
+  int64_t off_in = 0, off_out = 0;
+  if (uoff_in) {
+    if (l_copy_from_user(p, &off_in, uoff_in, sizeof off_in) != 0)
+      return l_ret(tf, -EFAULT);
+    if (off_in < 0) return l_ret(tf, -EINVAL);
+    if (!l_user_ok(p, uoff_in, sizeof off_in, 1)) return l_ret(tf, -EFAULT);
+  }
+  if (uoff_out) {
+    if (l_copy_from_user(p, &off_out, uoff_out, sizeof off_out) != 0)
+      return l_ret(tf, -EFAULT);
+    if (off_out < 0) return l_ret(tf, -EINVAL);
+    if (!l_user_ok(p, uoff_out, sizeof off_out, 1)) return l_ret(tf, -EFAULT);
+  }
+  if (len == 0) return l_ret(tf, 0);
+  if (len > 0x7ffff000ULL) len = 0x7ffff000ULL;
+  if (fd_in == fd_out) {
+    if (!uoff_in && !uoff_out) return l_ret(tf, -EINVAL);
+    if (uoff_in && uoff_out &&
+        off_in < off_out + (int64_t)len && off_out < off_in + (int64_t)len)
+      return l_ret(tf, -EINVAL);
+  }
+
+  uint8_t kbuf[2048];
+  int64_t total = 0;
+  while ((uint64_t)total < len) {
+    int want = (len - (uint64_t)total) > sizeof kbuf
+                   ? (int)sizeof kbuf
+                   : (int)(len - (uint64_t)total);
+    int64_t in_before = off_in;
+    int got = file_read_kbuf(p, fd_in, kbuf, want, uoff_in ? &off_in : 0, tf);
+    if (got < 0) {
+      if (total > 0) break;
+      return l_ret(tf, got == -1 ? -EIO : got);
+    }
+    if (got == 0) break;
+
+    int written = 0;
+    int werr = 0;
+    while (written < got) {
+      int w = file_write_kbuf(p, fd_out, kbuf + written, got - written,
+                              uoff_out ? &off_out : 0, tf);
+      if (w <= 0) {
+        int rem = got - written;
+        if (uoff_in) off_in = in_before + written;
+        else { int err = 0; (void)file_seek(p, fd_in, -(int64_t)rem, 1, &err); }
+        werr = (w == 0) ? -EIO : (w == -1 ? -EIO : w);
+        break;
+      }
+      written += w;
+    }
+    total += written;
+    if (werr != 0) {
+      if (total > 0) break;
+      return l_ret(tf, werr);
+    }
+    if (got < want) break;
+  }
+  if (uoff_in && l_copy_to_user(p, uoff_in, &off_in, sizeof off_in) != 0)
+    return l_ret(tf, total > 0 ? total : -EFAULT);
+  if (uoff_out && l_copy_to_user(p, uoff_out, &off_out, sizeof off_out) != 0)
+    return l_ret(tf, total > 0 ? total : -EFAULT);
+  return l_ret(tf, total);
+}
+
 /* ---- cp/sys: extended attributes -----------------------------------------
  *
  * No volume here stores xattrs, so every one answers as a Linux filesystem
@@ -1671,6 +2105,9 @@ static struct {
   int used;
   int sem;
   uint64_t count;
+  uint32_t rx_gen;
+  uint32_t tx_gen;
+  uint8_t tx_full;
   /* C1-k4: parked readers / writers.  A blocking read used to re-poll in
      10 ms slices with nobody waking it: an eventfd ping-pong ran at 50 round
      trips a second (linux_probe_pipestorm R10). */
@@ -1697,6 +2134,9 @@ int l_eventfd_new(unsigned int initval, int flags) {
       l_efd[i].used = 1;
       l_efd[i].sem = (flags & L_EFD_SEMAPHORE) != 0;
       l_efd[i].count = initval;
+      l_efd[i].rx_gen = 0;
+      l_efd[i].tx_gen = 0;
+      l_efd[i].tx_full = 0;
       pid_mask_zero(&l_efd[i].rwait);
       pid_mask_zero(&l_efd[i].wwait);
       slot = i;
@@ -1727,6 +2167,16 @@ void l_eventfd_probe(int slot, int *r, int *w) {
   spinlock_release_irqrestore(&l_efd_lock, fl);
   if (c > 0) *r = 1;
   if (c < L_EVENTFD_MAX) *w = 1;
+}
+
+void l_eventfd_edge_gen(int slot, uint32_t *rx_gen, uint32_t *tx_gen) {
+  if (slot < 0 || slot >= L_EVENTFD_SLOTS) {
+    if (rx_gen) *rx_gen = 0;
+    if (tx_gen) *tx_gen = 0;
+    return;
+  }
+  if (rx_gen) *rx_gen = __atomic_load_n(&l_efd[slot].rx_gen, __ATOMIC_ACQUIRE);
+  if (tx_gen) *tx_gen = __atomic_load_n(&l_efd[slot].tx_gen, __ATOMIC_ACQUIRE);
 }
 
 /* Park the calling THREAD until the counter changes; the syscall restarts.
@@ -1768,6 +2218,10 @@ int l_eventfd_read(struct file *f, void *buf, int size) {
     if (c > 0) {
       v = l_efd[slot].sem ? 1 : c;
       l_efd[slot].count = c - v;
+      if (l_efd[slot].tx_full || c == L_EVENTFD_MAX) {
+        l_efd[slot].tx_full = 0;
+        __atomic_fetch_add(&l_efd[slot].tx_gen, 1u, __ATOMIC_RELEASE);
+      }
       wake = l_efd[slot].wwait; /* room for a parked writer */
       pid_mask_zero(&l_efd[slot].wwait);
     }
@@ -1780,7 +2234,12 @@ int l_eventfd_read(struct file *f, void *buf, int size) {
     }
     l_efd_drain(&wake);
     poll_notify_obj(&l_efd[slot]); /* C1-k6 round 2: keyed */
-    if (l_copy_to_user(current_process(), (uint64_t)(uintptr_t)buf, &v, 8) != 0) {
+    struct process *rcur = current_process();
+    if (rcur && rcur->is_kernel_process) {
+      uint8_t *dst = (uint8_t *)buf;
+      const uint8_t *src = (const uint8_t *)&v;
+      for (int i = 0; i < 8; i++) dst[i] = src[i];
+    } else if (l_copy_to_user(rcur, (uint64_t)(uintptr_t)buf, &v, 8) != 0) {
       /* Put the value back: the read did not happen. */
       fl = spinlock_acquire_irqsave(&l_efd_lock);
       l_efd[slot].count += v;
@@ -1796,8 +2255,14 @@ int l_eventfd_write(struct file *f, const void *buf, int size) {
   int slot = f->eventfd.slot;
   if (slot < 0 || slot >= L_EVENTFD_SLOTS) return -EBADF;
   uint64_t v = 0;
-  if (l_copy_from_user(current_process(), &v, (uint64_t)(uintptr_t)buf, 8) != 0)
+  struct process *wcur = current_process();
+  if (wcur && wcur->is_kernel_process) {
+    const uint8_t *src = (const uint8_t *)buf;
+    uint8_t *dst = (uint8_t *)&v;
+    for (int i = 0; i < 8; i++) dst[i] = src[i];
+  } else if (l_copy_from_user(wcur, &v, (uint64_t)(uintptr_t)buf, 8) != 0) {
     return -EFAULT;
+  }
   if (v == 0xffffffffffffffffULL) return -EINVAL;
   for (;;) {
     struct pid_mask wake;
@@ -1808,9 +2273,12 @@ int l_eventfd_write(struct file *f, const void *buf, int size) {
     if (fits) {
       l_efd[slot].count = c + v;
       if (v) {
+        __atomic_fetch_add(&l_efd[slot].rx_gen, 1u, __ATOMIC_RELEASE);
         wake = l_efd[slot].rwait;
         pid_mask_zero(&l_efd[slot].rwait);
       }
+    } else {
+      l_efd[slot].tx_full = 1;
     }
     spinlock_release_irqrestore(&l_efd_lock, fl);
     if (!fits) {
@@ -2021,17 +2489,8 @@ static int l_fd_signalfd4(struct process *p, struct trap_frame *tf) {
                               l_arg(tf, 2), (int)l_argi(tf, 3));
 }
 
-/* ---- cp/sys: inotify ------------------------------------------------------
- *
- * Refused as a kernel built without CONFIG_INOTIFY_USER refuses it: init and
- * init1 are -ENOSYS, and since no inotify fd can therefore exist, add_watch /
- * rm_watch answer -EBADF for a closed fd and -EINVAL ("not an inotify
- * instance") for any other.  Every Wine caller treats a failed init as "no
- * change notification" and carries on:
- *   server/change.c:925-927   create_inotify_fd(): `if (unix_fd<0) return NULL`
- *                             (and our build has no HAVE_SYS_INOTIFY_H at all);
- *   dlls/winebus.sys/bus_udev.c:1492-1496  WARN and return the error, the
- *                             udev bus then runs without hot-plug watches. */
+/* ---- Gate C2: real inotify(7) (linux_compat_inotify.c) ------------------- */
+#include "linux_compat_inotify.h"
 #ifdef LINUX_ABI_ARM64
 #define L_SYS_inotify_init (-1)
 #else
@@ -2041,12 +2500,26 @@ static int l_fd_signalfd4(struct process *p, struct trap_frame *tf) {
 #endif
 
 static int l_fd_inotify_init(struct process *p, struct trap_frame *tf) {
-  (void)p;
-  return l_ret(tf, -ENOSYS);
+  return l_ret(tf, l_inotify_sys_init1(p, 0));
 }
 
-static int l_fd_inotify_watch(struct process *p, struct trap_frame *tf) {
-  return l_ret(tf, l_fd_valid(p, (int)l_argi(tf, 0)) ? -EBADF : -EINVAL);
+static int l_fd_inotify_init1(struct process *p, struct trap_frame *tf) {
+  return l_ret(tf, l_inotify_sys_init1(p, (int)l_argi(tf, 0)));
+}
+
+static int l_fd_inotify_add_watch(struct process *p, struct trap_frame *tf) {
+  int fd = (int)l_argi(tf, 0);
+  uint64_t upath = l_arg(tf, 1);
+  uint32_t mask = (uint32_t)l_argi(tf, 2);
+  char path[VFS_PATH_MAX];
+  int r = l_copy_cstr(p, path, upath, sizeof path);
+  if (r != 0) return l_ret(tf, r);
+  return l_ret(tf, l_inotify_sys_add_watch(p, fd, path, mask));
+}
+
+static int l_fd_inotify_rm_watch(struct process *p, struct trap_frame *tf) {
+  return l_ret(tf, l_inotify_sys_rm_watch(p, (int)l_argi(tf, 0),
+                                          (int)l_argi(tf, 1)));
 }
 
 /* ---- the table --------------------------------------------------------- */
@@ -2124,6 +2597,10 @@ const struct l_sysent l_tab_fd[] = { {L_SYS_fsync, l_fd_fsync, "fsync"},
   {L_SYS_fcntl, l_fd_fcntl, "fcntl"},
   /* cp/sys (docs/cp-sys.md): rows Wine reaches */
   {L_SYS_sendmmsg, l_fd_sendmmsg, "sendmmsg"},
+  {L_SYS_recvmmsg, l_fd_recvmmsg, "recvmmsg"},
+  {L_SYS_sendfile, l_fd_sendfile, "sendfile"},
+  {L_SYS_sync_file_range, l_fd_sync_file_range, "sync_file_range"},
+  {L_SYS_copy_file_range, l_fd_copy_file_range, "copy_file_range"},
   {L_SYS_setxattr, l_fd_setxattr, "setxattr"},
   {L_SYS_lsetxattr, l_fd_lsetxattr, "lsetxattr"},
   {L_SYS_fsetxattr, l_fd_fsetxattr, "fsetxattr"},
@@ -2141,8 +2618,8 @@ const struct l_sysent l_tab_fd[] = { {L_SYS_fsync, l_fd_fsync, "fsync"},
   {L_SYS_signalfd, l_fd_signalfd, "signalfd"},
   {L_SYS_signalfd4, l_fd_signalfd4, "signalfd4"},
   {L_SYS_inotify_init, l_fd_inotify_init, "inotify_init"},
-  {L_SYS_inotify_init1, l_fd_inotify_init, "inotify_init1"},
-  {L_SYS_inotify_add_watch, l_fd_inotify_watch, "inotify_add_watch"},
-  {L_SYS_inotify_rm_watch, l_fd_inotify_watch, "inotify_rm_watch"},
+  {L_SYS_inotify_init1, l_fd_inotify_init1, "inotify_init1"},
+  {L_SYS_inotify_add_watch, l_fd_inotify_add_watch, "inotify_add_watch"},
+  {L_SYS_inotify_rm_watch, l_fd_inotify_rm_watch, "inotify_rm_watch"},
   L_SYSENT_END
 };

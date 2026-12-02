@@ -112,7 +112,19 @@ typedef enum {
   FILE_TYPE_DRIDIR,
   /* Virtual /proc/cpuinfo and /sys/devices/system/{cpu,node} topology text
      streams (reuses f->path + f->maps_cursor).  Appended last: no shifts. */
-  FILE_TYPE_PROCINFO
+  FILE_TYPE_PROCINFO,
+  /* /dev/hbrdp remote desktop device (previously #defined in fs.c as
+     FILE_TYPE_PROCINFO + 1; kept in the enum so subsequent types never alias). */
+  FILE_TYPE_HBRDP,
+  /* Gate C2: inotify(7) instance fd (linux_compat_inotify.c owns slot state).
+     Appended last: no shifts. */
+  FILE_TYPE_INOTIFY,
+  /* Gate C1/C2: pidfd(2) handle to a process (pid + slot allocation seq).
+     Appended last: no shifts. */
+  FILE_TYPE_PIDFD,
+  /* Gate C1/C2: /dev/zero (reads zeroes, swallows writes) & /proc/<pid>/task dir. */
+  FILE_TYPE_DEVZERO,
+  FILE_TYPE_PROCTASK
 } file_type_t;
 
 struct vm_object;
@@ -225,6 +237,17 @@ struct file {
     struct {
       uint32_t cursor;             /**< /dev/dri directory getdents cursor */
     } dridir;
+    struct {
+      int slot;                    /**< Gate C2: linux_compat_inotify slot */
+    } inotify;
+    struct {
+      int pid;                     /**< Gate C1/C2: target thread-group leader pid */
+      uint32_t seq;                /**< process_slot_seq() snapshot at open */
+    } pidfd;
+    struct {
+      int target_pid;              /**< Gate C1/C2: /proc/<pid>/task group leader */
+      int cursor;                  /**< getdents64 resume position */
+    } proctask;
   };
   int gidx;                        /**< C1-k5: this slot's global index (the
                                         table is chunked, fs.c gfile) */
@@ -310,6 +333,9 @@ int file_eventfd_create(struct process *p, unsigned int initval, int flags);
    not one, -EBADF when closed). */
 int file_signalfd_create(struct process *p, uint64_t mask, int flags);
 int file_signalfd_set_mask(struct process *p, int fd, uint64_t mask);
+/* Gate C2: inotify(7) fd over linux_compat_inotify.c's instance table. */
+int file_inotify_create(struct process *p, int flags);
+int file_inotify_slot(struct process *p, int fd);
 /* cp/sys: 1 when `fd` is an open directory (any filesystem), 0 when it is
  * some other open fd, -EBADF when it is not open.  fchdir(2) uses it. */
 int file_fd_is_dir(struct process *p, int fd);
@@ -578,6 +604,11 @@ int file_socketpair(struct process *p, int domain, int type, int proto,
  * -ENOTSOCK for pipes/files, -ENOTCONN for an unconnected unix endpoint). */
 int file_sendmsg(struct process *p, int fd, uint64_t umsg, int flags);
 int file_recvmsg(struct process *p, int fd, uint64_t umsg, int flags);
+int file_unix_recv_peek(struct process *p, int fd, uint64_t ubuf, int len,
+                        int nonblock);
+#ifdef KERNEL_MODE_UNIT_TEST
+struct usock *file_test_unix_get(struct process *p, int fd, int *end_out);
+#endif
 
 /* SYS_POLL (76) engine: probes every entry, rewrites revents, parks
  * (returns -2) through the shared select deadline table.  `fds` is user
@@ -585,6 +616,9 @@ int file_recvmsg(struct process *p, int fd, uint64_t umsg, int flags);
  * entries with nonzero revents, 0 on timeout, -errno (EINVAL/EFAULT). */
 int file_poll(struct process *p, struct k_pollfd *fds, int nfds,
               int timeout_ms);
+int file_poll_fd(struct process *p, int fd, short events);
+int file_poll_fd_ex(struct process *p, int fd, short events,
+                    uint32_t *rx_gen, uint32_t *tx_gen);
 
 /* --- IceWM M1 (icewm.md section 4.1): named AF_UNIX stream sockets ------
  * Kernel-buffer forms (unit tests drive these directly): `sa` is a struct
@@ -623,5 +657,15 @@ int file_gfd_is_ipc_endpoint(int gfd);
  * lowest free user fd (no ref bump: the reference transfers). */
 int fs_msg_ref_gfd(int gfd);
 int fs_msg_install_gfd(struct process *p, int gfd);
+
+/* Gate C1/C2: pidfd + generic fd type + kernel-buffer I/O for sendfile/copy_file_range. */
+int file_pidfd_create(struct process *cur, int target_pid, int flags);
+int file_pidfd_pid(struct process *p, int fd, uint32_t *seq_out);
+int file_pidfd_live(void);
+int file_fd_type(struct process *p, int fd);
+int file_read_kbuf(struct process *p, int fd, void *kbuf, int len,
+                   int64_t *off, struct trap_frame *tf);
+int file_write_kbuf(struct process *p, int fd, const void *kbuf, int len,
+                    int64_t *off, struct trap_frame *tf);
 
 #endif // FS_H

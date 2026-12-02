@@ -626,9 +626,15 @@
 #define L_SA_RESETHAND 0x80000000U
 
 /* --- epoll (docs §3) --------------------------------------------------- */
+#ifndef L_EPOLLIN
 #define L_EPOLLIN  0x1
+#endif
+#ifndef L_EPOLLOUT
 #define L_EPOLLOUT 0x4
+#endif
+#ifndef L_EPOLLET
 #define L_EPOLLET  0x80000000
+#endif
 
 /* --- dirent d_type (docs §3) ------------------------------------------- */
 #define L_DT_REG 8

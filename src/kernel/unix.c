@@ -28,6 +28,33 @@ static uint32_t unix_autobind_seq;
 
 extern spinlock_t proc_lock;
 
+/* Weak credential hook populated by linux_compat_cred.c (@kernel-sandbox).
+ * Must match the exact void signature in src/include/linux_compat_cred.h!
+ * Defaults to host uid=0, gid=0 when absent while still reporting real pid. */
+extern void linux_cred_get_ids(struct process *p, uint32_t *uid_out,
+                               uint32_t *gid_out) __attribute__((weak));
+
+void usock_capture_current_cred(struct k_ucred *out) {
+  if (!out) return;
+  out->pid = 0;
+  out->uid = 0;
+  out->gid = 0;
+  struct process *cur = current_process();
+  if (!cur) return;
+  struct process *pg = process_group(cur);
+  out->pid = pg ? (int32_t)pg->tgid : (int32_t)cur->pid;
+  if (linux_cred_get_ids) {
+    uint32_t uid = 0, gid = 0;
+    linux_cred_get_ids(cur, &uid, &gid);
+    out->uid = uid;
+    out->gid = gid;
+  }
+}
+
+static int ucred_eq(const struct k_ucred *a, const struct k_ucred *b) {
+  return a->pid == b->pid && a->uid == b->uid && a->gid == b->gid;
+}
+
 void unix_init(void) {
   spinlock_init(&unix_pool_lock);
   spinlock_init(&unix_name_lock);
@@ -85,6 +112,8 @@ static struct usock *usock_alloc_common(int type, int connected) {
     rings = unix_ring_alloc();
     if (!rings) return 0;
   }
+  struct k_ucred me;
+  usock_capture_current_cred(&me);
   spinlock_acquire(&unix_pool_lock);
   for (int i = 0; i < MAX_UNIX_PAIRS; i++) {
     struct usock *u = &unix_pool[i];
@@ -106,6 +135,13 @@ static struct usock *usock_alloc_common(int type, int connected) {
     u->refs[1] = connected ? 1 : 0;
     u->nonblock[0] = 0;
     u->nonblock[1] = 0;
+    u->passcred[0] = 0;
+    u->passcred[1] = 0;
+    u->rx_gen[0] = u->rx_gen[1] = 0;
+    u->tx_gen[0] = u->tx_gen[1] = 0;
+    u->tx_full[0] = u->tx_full[1] = 0;
+    u->peer_cred[0] = me;
+    u->peer_cred[1] = connected ? me : (struct k_ucred){0, ~0u, ~0u};
     for (int d = 0; d < 2; d++) {
       struct usock_chan *c = &u->chan[d];
       c->head = c->tail = c->used = 0;
@@ -114,7 +150,10 @@ static struct usock *usock_alloc_common(int type, int connected) {
       c->wpos = c->rpos = 0; /* cp/sys: stream fd records */
       c->rwait = (struct pid_mask){0};
       c->wwait = (struct pid_mask){0};
-      for (int m = 0; m < K_UNIX_MSGS; m++) c->msg_nfds[m] = 0;
+      for (int m = 0; m < K_UNIX_MSGS; m++) {
+        c->msg_nfds[m] = 0;
+        c->msg_has_cred[m] = 0;
+      }
     }
     spinlock_release(&unix_pool_lock);
     return u;
@@ -207,6 +246,8 @@ void usock_close(struct usock *u, int end) {
     drop_chan_queue(&u->chan[peer], close_fds, &nclose);
     /* Peer readers of chan[end] observe EOF; peer writers into chan[peer]
      * observe EPIPE. */
+    __atomic_fetch_add(&u->rx_gen[peer], 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&u->tx_gen[peer], 1u, __ATOMIC_RELEASE);
     pid_mask_or(&wake, &u->chan[end].rwait);
     pid_mask_zero(&u->chan[end].rwait);
     pid_mask_or(&wake, &u->chan[peer].wwait);
@@ -247,6 +288,52 @@ int usock_get_nonblock(struct usock *u, int end) {
   int v = u->nonblock[end];
   spinlock_release(&u->lock);
   return v;
+}
+
+void usock_set_passcred(struct usock *u, int end, int on) {
+  if (!u || end < 0 || end > 1) return;
+  spinlock_acquire(&u->lock);
+  u->passcred[end] = on ? 1 : 0;
+  spinlock_release(&u->lock);
+}
+
+int usock_get_passcred(struct usock *u, int end) {
+  if (!u || end < 0 || end > 1) return 0;
+  spinlock_acquire(&u->lock);
+  int v = u->passcred[end];
+  spinlock_release(&u->lock);
+  return v;
+}
+
+void usock_get_peercred(struct usock *u, int end, struct k_ucred *out) {
+  if (!out) return;
+  out->pid = 0;
+  out->uid = ~0u;
+  out->gid = ~0u;
+  if (!u || end < 0 || end > 1) return;
+  spinlock_acquire(&u->lock);
+  if (u->connected) *out = u->peer_cred[1 - end];
+  spinlock_release(&u->lock);
+}
+
+int usock_peer_shut_wr(struct usock *u, int end) {
+  if (!u || end < 0 || end > 1) return 0;
+  spinlock_acquire(&u->lock);
+  int peer = 1 - end;
+  int r = u->connected && (u->refs[peer] == 0 || (u->shut[peer] & K_UNIX_SHUT_WR) != 0);
+  spinlock_release(&u->lock);
+  return r;
+}
+
+void usock_edge_gen(struct usock *u, int end, uint32_t *rx_gen,
+                    uint32_t *tx_gen) {
+  if (!u || end < 0 || end > 1) {
+    if (rx_gen) *rx_gen = 0;
+    if (tx_gen) *tx_gen = 0;
+    return;
+  }
+  if (rx_gen) *rx_gen = __atomic_load_n(&u->rx_gen[end], __ATOMIC_ACQUIRE);
+  if (tx_gen) *tx_gen = __atomic_load_n(&u->tx_gen[end], __ATOMIC_ACQUIRE);
 }
 
 /* --- shutdown-aware peer state (caller holds u->lock) ------------------- */
@@ -470,8 +557,12 @@ static int usock_park(struct usock *u, int end, int read_side, int nonblock) {
 
 static int usock_stream_send(struct usock *u, int end, const struct k_iovec *io,
                              int niov, int total, const int *gfds, int nfds,
+                             const struct k_ucred *cred, int has_cred,
                              int nonblock) {
   if (!u || total < 0 || nfds < 0 || nfds > K_UNIX_MAX_FDS) return -EINVAL;
+  struct k_ucred scred;
+  if (has_cred && cred) scred = *cred;
+  else usock_capture_current_cred(&scred);
   while (1) {
     spinlock_acquire(&u->lock);
     if (!u->connected) {
@@ -487,9 +578,24 @@ static int usock_stream_send(struct usock *u, int end, const struct k_iovec *io,
       return 0;
     }
     struct usock_chan *c = &u->chan[end];
+    int peer = 1 - end;
+    int need_rec = (nfds > 0 || has_cred);
+    int want_pass_rec = 0;
+    if (!need_rec && u->passcred[peer]) {
+      /* Attach a cred record when peer enabled SO_PASSCRED unless the latest
+         queued cred-only record already carries identical credentials. */
+      if (c->mcount == 0) {
+        want_pass_rec = 1;
+      } else {
+        uint32_t last = (c->mhead + K_UNIX_MSGS - 1) % K_UNIX_MSGS;
+        if (c->msg_nfds[last] != 0 || !c->msg_has_cred[last] ||
+            !ucred_eq(&c->msg_cred[last], &scred))
+          want_pass_rec = 1;
+      }
+    }
     int i = 0;
-    /* cp/sys: an fd-carrying send needs a free record slot first. */
-    int room = !(nfds > 0 && c->mcount >= K_UNIX_MSGS);
+    /* cp/sys: an fd-carrying or explicit-cred send needs a free record slot. */
+    int room = !(need_rec && c->mcount >= K_UNIX_MSGS);
     while (room && i < total && c->used < K_UNIX_RING) {
       uint32_t free_bytes = K_UNIX_RING - c->used;
       int take = total - i;
@@ -502,12 +608,14 @@ static int usock_stream_send(struct usock *u, int end, const struct k_iovec *io,
       c->used += (uint32_t)take;
       i += take;
     }
-    if (i > 0 && nfds > 0) {
+    if (i > 0 && (need_rec || (want_pass_rec && c->mcount < K_UNIX_MSGS))) {
       /* The record is anchored at the first byte of this send. */
       uint32_t mi = c->mhead;
       c->spos[mi] = c->wpos;
       c->msg_nfds[mi] = (uint8_t)nfds;
       for (int f = 0; f < nfds; f++) c->msg_fds[mi][f] = (int16_t)gfds[f];
+      c->msg_cred[mi] = scred;
+      c->msg_has_cred[mi] = 1;
       c->mhead = (mi + 1) % K_UNIX_MSGS;
       c->mcount++;
     }
@@ -515,8 +623,11 @@ static int usock_stream_send(struct usock *u, int end, const struct k_iovec *io,
     struct pid_mask wake;
     pid_mask_zero(&wake);
     if (i > 0) {
+      __atomic_fetch_add(&u->rx_gen[peer], 1u, __ATOMIC_RELEASE);
       wake = c->rwait;
       pid_mask_zero(&c->rwait);
+    } else {
+      u->tx_full[end] = 1;
     }
     spinlock_release(&u->lock);
     drain_wakeup_mask(&wake);
@@ -529,14 +640,18 @@ static int usock_stream_send(struct usock *u, int end, const struct k_iovec *io,
 }
 
 /* cp/sys: gfds_out == NULL is read()/recv(): fds that arrive with the bytes
- * are closed (there is no control buffer), as Linux discards them. */
+ * are closed (there is no control buffer), as Linux discards them.
+ * Gate C2: peek != 0 copies bytes non-destructively without advancing cursors,
+ * without consuming records, and without installing or closing queued fds. */
 static int usock_stream_recv(struct usock *u, int end, const struct k_iovec *io,
                              int niov, int cap, int nonblock, int *gfds_out,
-                             int maxfds, int *nfds_out, int *ctrl_trunc,
-                             int cmsg_cloexec) {
+                             int maxfds, int *nfds_out,
+                             struct k_ucred *cred_out, int *has_cred_out,
+                             int *ctrl_trunc, int cmsg_cloexec, int peek) {
   if (!u || cap < 0) return -EINVAL;
   if (nfds_out) *nfds_out = 0;
-  struct process *grp = gfds_out ? process_group(current_process()) : 0;
+  if (has_cred_out) *has_cred_out = 0;
+  struct process *grp = (!peek && gfds_out) ? process_group(current_process()) : 0;
   int linux_rx = grp && (grp->abi_flags & PROC_FLAG_LINUX_ABI); /* C1-k5 */
   while (1) {
     spinlock_acquire(&u->lock);
@@ -550,7 +665,7 @@ static int usock_stream_recv(struct usock *u, int end, const struct k_iovec *io,
     }
     struct usock_chan *c = &u->chan[1 - end];
     /* Record boundaries: never read across the next record's first byte;
-       a read that starts AT a record takes its fds. */
+       a read that starts AT a record takes its fds/creds. */
     int limit = cap;
     int rec = -1;
     if (c->mcount > 0 && c->used > 0) {
@@ -568,15 +683,9 @@ static int usock_stream_recv(struct usock *u, int end, const struct k_iovec *io,
     }
     int rec_fds[K_UNIX_MAX_FDS];
     int rec_n = 0;
-    if (rec >= 0) {
+    if (!peek && rec >= 0) {
       rec_n = c->msg_nfds[rec];
       int want = rec_n < maxfds ? rec_n : maxfds;
-      /* C1-k5 (with C8-game, docs/cp-p8.md stop 2b): a Linux-ABI receiver
-         gets Linux's scm_detach_fds semantics -- the data is delivered, the
-         fds that do not fit are closed and MSG_CTRUNC is set (the install
-         loop below); a full table never fails the read nor leaves the
-         record queued.  wineserver's receive_fd depends on it.  Native
-         callers keep the P4 rule (EMFILE, record not consumed). */
       if (gfds_out && want > 0 && grp && !linux_rx &&
           grp->num_open_fds + want > MAX_OPEN_FDS) {
         spinlock_release(&u->lock);
@@ -584,39 +693,62 @@ static int usock_stream_recv(struct usock *u, int end, const struct k_iovec *io,
       }
     }
     int i = 0;
-    while (i < limit && c->used > 0) {
+    uint32_t cur_tail = c->tail;
+    uint32_t rem = c->used;
+    while (i < limit && rem > 0) {
       int take = limit - i;
-      if ((uint32_t)take > c->used) take = (int)c->used;
-      uint32_t tail = c->tail;
-      uint32_t contig = K_UNIX_RING - tail;
+      if ((uint32_t)take > rem) take = (int)rem;
+      uint32_t contig = K_UNIX_RING - cur_tail;
       if ((uint32_t)take > contig) take = (int)contig;
-      iov_store(io, niov, i, &c->ring[tail], take);
-      c->tail = (tail + (uint32_t)take) % K_UNIX_RING;
-      c->used -= (uint32_t)take;
+      iov_store(io, niov, i, &c->ring[cur_tail], take);
+      cur_tail = (cur_tail + (uint32_t)take) % K_UNIX_RING;
+      rem -= (uint32_t)take;
       i += take;
     }
-    c->rpos += (uint32_t)i;
-    int took_rec = 0;
-    if (i > 0 && rec >= 0) {
-      for (int f = 0; f < rec_n && f < K_UNIX_MAX_FDS; f++)
-        rec_fds[f] = c->msg_fds[rec][f];
-      c->msg_nfds[rec] = 0;
-      c->mtail = ((uint32_t)rec + 1) % K_UNIX_MSGS;
-      c->mcount--;
-      took_rec = 1;
+    int got_cred = 0;
+    struct k_ucred rcred = {0, 0, 0};
+    if (i > 0 && u->passcred[end]) {
+      if (rec >= 0 && c->msg_has_cred[rec]) {
+        rcred = c->msg_cred[rec];
+      } else {
+        rcred = u->peer_cred[1 - end];
+      }
+      got_cred = 1;
     }
+    int took_rec = 0;
     struct pid_mask wake;
     pid_mask_zero(&wake);
-    /* C1-k4: any freed byte can admit a parked writer; waking only once the
-       ring was empty could leave a writer parked behind a reader that read
-       part of the ring and then waited on that writer. */
-    if (i > 0) {
-      wake = c->wwait; /* space (or a record slot) freed */
-      pid_mask_zero(&c->wwait);
+    if (!peek) {
+      int was_full = chan_full(u, c);
+      c->tail = cur_tail;
+      c->used = rem;
+      c->rpos += (uint32_t)i;
+      if (i > 0 && rec >= 0) {
+        for (int f = 0; f < rec_n && f < K_UNIX_MAX_FDS; f++)
+          rec_fds[f] = c->msg_fds[rec][f];
+        c->msg_nfds[rec] = 0;
+        c->msg_has_cred[rec] = 0;
+        c->mtail = ((uint32_t)rec + 1) % K_UNIX_MSGS;
+        c->mcount--;
+        took_rec = 1;
+      }
+      if (i > 0) {
+        int peer = 1 - end;
+        if (u->tx_full[peer] || was_full) {
+          u->tx_full[peer] = 0;
+          __atomic_fetch_add(&u->tx_gen[peer], 1u, __ATOMIC_RELEASE);
+        }
+        wake = c->wwait; /* space (or a record slot) freed */
+        pid_mask_zero(&c->wwait);
+      }
     }
     spinlock_release(&u->lock);
-    drain_wakeup_mask(&wake);
-    if (took_rec) {
+    if (!peek) drain_wakeup_mask(&wake);
+    if (got_cred && cred_out && has_cred_out) {
+      *cred_out = rcred;
+      *has_cred_out = 1;
+    }
+    if (!peek && took_rec && rec_n > 0) {
       int installed = 0;
       for (int f = 0; f < rec_n; f++) {
         if (gfds_out && grp && f < maxfds) {
@@ -648,9 +780,13 @@ static int usock_stream_recv(struct usock *u, int end, const struct k_iovec *io,
 
 static int usock_msg_send(struct usock *u, int end, const struct k_iovec *io,
                           int niov, int total, const int *gfds, int nfds,
+                          const struct k_ucred *cred, int has_cred,
                           int nonblock) {
   if (!u || total < 0 || nfds < 0 || nfds > K_UNIX_MAX_FDS) return -EINVAL;
   if (total > K_UNIX_MSG_MAX) return -EMSGSIZE;
+  struct k_ucred scred;
+  if (has_cred && cred) scred = *cred;
+  else usock_capture_current_cred(&scred);
   while (1) {
     spinlock_acquire(&u->lock);
     if (!u->connected) {
@@ -663,6 +799,7 @@ static int usock_msg_send(struct usock *u, int end, const struct k_iovec *io,
     }
     struct usock_chan *c = &u->chan[end];
     if (chan_full(u, c) || c->used + (uint32_t)total > K_UNIX_RING) {
+      u->tx_full[end] = 1;
       spinlock_release(&u->lock);
       int r = usock_park(u, end, 0, nonblock);
       if (r == 1) continue;
@@ -683,8 +820,11 @@ static int usock_msg_send(struct usock *u, int end, const struct k_iovec *io,
     c->msg_len[mi] = (uint16_t)total;
     c->msg_nfds[mi] = (uint8_t)nfds;
     for (int f = 0; f < nfds; f++) c->msg_fds[mi][f] = (int16_t)gfds[f];
+    c->msg_cred[mi] = scred;
+    c->msg_has_cred[mi] = 1;
     c->mhead = (mi + 1) % K_UNIX_MSGS;
     c->mcount++;
+    __atomic_fetch_add(&u->rx_gen[1 - end], 1u, __ATOMIC_RELEASE);
     struct pid_mask wake = c->rwait;
     pid_mask_zero(&c->rwait);
     spinlock_release(&u->lock);
@@ -696,8 +836,11 @@ static int usock_msg_send(struct usock *u, int end, const struct k_iovec *io,
 static int usock_msg_recv(struct usock *u, int end, const struct k_iovec *io,
                           int niov, int bufcap, int *got, int *trunc,
                           int *gfds_out, int maxfds, int *nfds_out,
-                          int *ctrl_trunc, int nonblock, int cmsg_cloexec) {
+                          struct k_ucred *cred_out, int *has_cred_out,
+                          int *ctrl_trunc, int nonblock, int cmsg_cloexec,
+                          int peek) {
   struct process *grp = process_group(current_process());
+  if (has_cred_out) *has_cred_out = 0;
   while (1) {
     spinlock_acquire(&u->lock);
     if (!u->connected) {
@@ -714,66 +857,85 @@ static int usock_msg_recv(struct usock *u, int end, const struct k_iovec *io,
     uint32_t mi = c->mtail;
     int mlen = c->msg_len[mi];
     int nfds = c->msg_nfds[mi];
-    int deliver = nfds > maxfds ? maxfds : nfds;
-    if (deliver > 0 && !grp) {
+    int deliver = (!peek && nfds > maxfds) ? maxfds : (!peek ? nfds : 0);
+    if (!peek && deliver > 0 && !grp) {
       spinlock_release(&u->lock);
       return -EINVAL; /* no receiver fd table to install into */
     }
-    if (grp && !(grp->abi_flags & PROC_FLAG_LINUX_ABI) &&
+    if (!peek && grp && !(grp->abi_flags & PROC_FLAG_LINUX_ABI) &&
         grp->num_open_fds + deliver > MAX_OPEN_FDS) {
-      /* §4.2: message NOT consumed, refs stay with the queued message.
-         C1-k5: native callers only; a Linux-ABI receiver takes the message
-         and loses the fds that do not fit (MSG_CTRUNC, below), as Linux. */
       spinlock_release(&u->lock);
       return -EMFILE;
     }
     int copy = mlen < bufcap ? mlen : bufcap;
     if (copy > 0) {
       int done = 0;
+      uint32_t cur_tail = c->tail;
       while (done < copy) {
         int take = copy - done;
-        uint32_t tail = c->tail;
-        uint32_t contig = K_UNIX_RING - tail;
+        uint32_t contig = K_UNIX_RING - cur_tail;
         if ((uint32_t)take > contig) take = (int)contig;
-        iov_store(io, niov, done, &c->ring[tail], take);
-        c->tail = (tail + (uint32_t)take) % K_UNIX_RING;
-        c->used -= (uint32_t)take;
+        iov_store(io, niov, done, &c->ring[cur_tail], take);
+        cur_tail = (cur_tail + (uint32_t)take) % K_UNIX_RING;
         done += take;
       }
-    } else {
-      c->tail = (c->tail + (uint32_t)mlen) % K_UNIX_RING;
-      c->used -= (uint32_t)mlen;
+    }
+    int got_cred = 0;
+    struct k_ucred rcred = {0, 0, 0};
+    if (u->passcred[end]) {
+      rcred = c->msg_has_cred[mi] ? c->msg_cred[mi] : u->peer_cred[1 - end];
+      got_cred = 1;
     }
     int gdeliver[K_UNIX_MAX_FDS];
     int gexcess[K_UNIX_MAX_FDS];
     int nexcess = 0;
-    for (int f = 0; f < deliver; f++) gdeliver[f] = c->msg_fds[mi][f];
-    for (int f = deliver; f < nfds; f++) gexcess[nexcess++] = c->msg_fds[mi][f];
-    c->msg_nfds[mi] = 0;
-    c->mtail = (mi + 1) % K_UNIX_MSGS;
-    c->mcount--;
-    struct pid_mask wake = c->wwait;
-    pid_mask_zero(&c->wwait);
-    spinlock_release(&u->lock);
-    drain_wakeup_mask(&wake);
-
-    int installed = 0;
-    for (int f = 0; f < deliver; f++) {
-      int ufd = fs_msg_install_gfd(grp, gdeliver[f]);
-      if (ufd < 0) {
-        /* C1-k5: a full table (Linux-ABI: not pre-checked) drops the fd
-           and says so, as Linux's scm_detach_fds does. */
-        fs_close_global(gdeliver[f]);
-        if (ctrl_trunc) *ctrl_trunc = 1;
-        continue;
+    struct pid_mask wake;
+    pid_mask_zero(&wake);
+    if (!peek) {
+      int was_full = chan_full(u, c);
+      /* Always advance by full mlen so truncated tails do not corrupt the
+         next queued datagram/seqpacket message. */
+      c->tail = (c->tail + (uint32_t)mlen) % K_UNIX_RING;
+      c->used -= (uint32_t)mlen;
+      for (int f = 0; f < deliver; f++) gdeliver[f] = c->msg_fds[mi][f];
+      for (int f = deliver; f < nfds; f++) gexcess[nexcess++] = c->msg_fds[mi][f];
+      c->msg_nfds[mi] = 0;
+      c->msg_has_cred[mi] = 0;
+      c->mtail = (mi + 1) % K_UNIX_MSGS;
+      c->mcount--;
+      if (was_full || u->tx_full[1 - end]) {
+        u->tx_full[1 - end] = 0;
+        __atomic_fetch_add(&u->tx_gen[1 - end], 1u, __ATOMIC_RELEASE);
       }
-      if (cmsg_cloexec) fd_cloexec_set(grp->fd_cloexec, ufd);
-      gfds_out[installed++] = ufd;
+      wake = c->wwait;
+      pid_mask_zero(&c->wwait);
     }
-    *nfds_out = installed;
-    if (nexcess > 0) {
-      *ctrl_trunc = 1;
-      for (int f = 0; f < nexcess; f++) fs_close_global(gexcess[f]);
+    spinlock_release(&u->lock);
+    if (!peek) drain_wakeup_mask(&wake);
+
+    if (got_cred && cred_out && has_cred_out) {
+      *cred_out = rcred;
+      *has_cred_out = 1;
+    }
+    if (!peek) {
+      int installed = 0;
+      for (int f = 0; f < deliver; f++) {
+        int ufd = fs_msg_install_gfd(grp, gdeliver[f]);
+        if (ufd < 0) {
+          fs_close_global(gdeliver[f]);
+          if (ctrl_trunc) *ctrl_trunc = 1;
+          continue;
+        }
+        if (cmsg_cloexec) fd_cloexec_set(grp->fd_cloexec, ufd);
+        gfds_out[installed++] = ufd;
+      }
+      if (nfds_out) *nfds_out = installed;
+      if (nexcess > 0) {
+        if (ctrl_trunc) *ctrl_trunc = 1;
+        for (int f = 0; f < nexcess; f++) fs_close_global(gexcess[f]);
+      }
+    } else if (nfds_out) {
+      *nfds_out = 0;
     }
     if (mlen > copy) *trunc = 1;
     *got = copy;
@@ -791,8 +953,8 @@ int usock_send(struct usock *u, int end, const void *buf, int n, int nonblock) {
   io.base = (uint64_t)buf;
   io.len = (uint64_t)(n > 0 ? n : 0);
   if (u->type == K_UNIX_STREAM)
-    return usock_stream_send(u, end, &io, 1, n, 0, 0, nonblock);
-  return usock_msg_send(u, end, &io, 1, n, 0, 0, nonblock);
+    return usock_stream_send(u, end, &io, 1, n, 0, 0, 0, 0, nonblock);
+  return usock_msg_send(u, end, &io, 1, n, 0, 0, 0, 0, nonblock);
 }
 
 /* read(): STREAM coalesces from the ring; SEQPACKET/DGRAM return exactly one
@@ -804,39 +966,74 @@ int usock_recv(struct usock *u, int end, void *buf, int n, int nonblock) {
   io.base = (uint64_t)buf;
   io.len = (uint64_t)(n > 0 ? n : 0);
   if (u->type == K_UNIX_STREAM)
-    return usock_stream_recv(u, end, &io, 1, n, nonblock, 0, 0, 0, 0, 0);
+    return usock_stream_recv(u, end, &io, 1, n, nonblock, 0, 0, 0, 0, 0, 0, 0, 0);
   int got = 0, trunc = 0, nfds = 0, ctrunc = 0;
   int r = usock_msg_recv(u, end, &io, 1, n, &got, &trunc, 0, 0, &nfds,
-                         &ctrunc, nonblock, 0);
+                         0, 0, &ctrunc, nonblock, 0, 0);
   return r < 0 ? r : got;
+}
+
+int usock_recv_peek(struct usock *u, int end, void *buf, int n, int nonblock) {
+  if (!u) return -EINVAL;
+  struct k_iovec io;
+  io.base = (uint64_t)buf;
+  io.len = (uint64_t)(n > 0 ? n : 0);
+  if (u->type == K_UNIX_STREAM)
+    return usock_stream_recv(u, end, &io, 1, n, nonblock, 0, 0, 0, 0, 0, 0, 0, 1);
+  int got = 0, trunc = 0, nfds = 0, ctrunc = 0;
+  int r = usock_msg_recv(u, end, &io, 1, n, &got, &trunc, 0, 0, &nfds,
+                         0, 0, &ctrunc, nonblock, 0, 1);
+  return r < 0 ? r : got;
+}
+
+int usock_send_msg_ex(struct usock *u, int end, const struct k_iovec *io,
+                      int niov, int total, const int *gfds, int nfds,
+                      const struct k_ucred *cred, int has_cred, int nonblock) {
+  if (!u) return -EINVAL;
+  if (u->type == K_UNIX_STREAM)
+    return usock_stream_send(u, end, io, niov, total, gfds, nfds, cred,
+                             has_cred, nonblock);
+  return usock_msg_send(u, end, io, niov, total, gfds, nfds, cred, has_cred,
+                        nonblock);
 }
 
 int usock_send_msg(struct usock *u, int end, const struct k_iovec *io,
                    int niov, int total, const int *gfds, int nfds,
                    int nonblock) {
+  return usock_send_msg_ex(u, end, io, niov, total, gfds, nfds, 0, 0, nonblock);
+}
+
+int usock_recv_msg_ex(struct usock *u, int end, const struct k_iovec *io,
+                      int niov, int bufcap, int *got, int *trunc,
+                      int *gfds_out, int maxfds, int *nfds_out,
+                      struct k_ucred *cred_out, int *has_cred_out,
+                      int *ctrl_trunc, int nonblock, int cmsg_cloexec,
+                      int peek) {
+  *got = 0;
+  *trunc = 0;
+  *nfds_out = 0;
+  *ctrl_trunc = 0;
+  if (has_cred_out) *has_cred_out = 0;
   if (!u) return -EINVAL;
-  if (u->type == K_UNIX_STREAM)
-    return usock_stream_send(u, end, io, niov, total, gfds, nfds, nonblock);
-  return usock_msg_send(u, end, io, niov, total, gfds, nfds, nonblock);
+  if (u->type == K_UNIX_STREAM) {
+    int r = usock_stream_recv(u, end, io, niov, bufcap, nonblock, gfds_out,
+                              maxfds, nfds_out, cred_out, has_cred_out,
+                              ctrl_trunc, cmsg_cloexec, peek);
+    if (r > 0) *got = r;
+    return r;
+  }
+  return usock_msg_recv(u, end, io, niov, bufcap, got, trunc, gfds_out,
+                        maxfds, nfds_out, cred_out, has_cred_out, ctrl_trunc,
+                        nonblock, cmsg_cloexec, peek);
 }
 
 int usock_recv_msg(struct usock *u, int end, const struct k_iovec *io,
                    int niov, int bufcap, int *got, int *trunc,
                    int *gfds_out, int maxfds, int *nfds_out, int *ctrl_trunc,
                    int nonblock, int cmsg_cloexec) {
-  *got = 0;
-  *trunc = 0;
-  *nfds_out = 0;
-  *ctrl_trunc = 0;
-  if (!u) return -EINVAL;
-  if (u->type == K_UNIX_STREAM) {
-    int r = usock_stream_recv(u, end, io, niov, bufcap, nonblock, gfds_out,
-                              maxfds, nfds_out, ctrl_trunc, cmsg_cloexec);
-    if (r > 0) *got = r;
-    return r;
-  }
-  return usock_msg_recv(u, end, io, niov, bufcap, got, trunc, gfds_out,
-                        maxfds, nfds_out, ctrl_trunc, nonblock, cmsg_cloexec);
+  return usock_recv_msg_ex(u, end, io, niov, bufcap, got, trunc, gfds_out,
+                           maxfds, nfds_out, 0, 0, ctrl_trunc, nonblock,
+                           cmsg_cloexec, 0);
 }
 
 /* --- IceWM M1 (icewm.md section 4.1): named AF_UNIX stream sockets ------
@@ -969,9 +1166,12 @@ int usock_listen(struct usock *u, int end, int backlog) {
   /* Linux admits backlog + 1 pending connections. */
   if (backlog < 0) backlog = 0;
   if (backlog > K_UNIX_BACKLOG - 1) backlog = K_UNIX_BACKLOG - 1;
+  struct k_ucred lcred;
+  usock_capture_current_cred(&lcred);
   spinlock_acquire(&u->lock);
   u->backlog = backlog + 1;
   u->listening = 1;
+  u->peer_cred[0] = lcred;
   spinlock_release(&u->lock);
   struct pid_mask wake = u->conn_wait; /* a grown queue may admit parked peers */
   pid_mask_zero(&u->conn_wait);
@@ -1071,15 +1271,21 @@ int usock_connect(struct usock *u, int end, const struct usock_name *n,
       return r;
     }
     /* Admit: the pair is connected now; the queue holds end 1's ref. */
+    struct k_ucred cli_cred;
+    usock_capture_current_cred(&cli_cred);
     spinlock_acquire(&u->lock);
     u->connected = 1;
     u->refs[1] = 1;
     usock_name_copy(&u->name[1], &l->name[0]);
     u->shut[0] = u->shut[1] = 0;
+    u->peer_cred[0] = cli_cred;
+    u->peer_cred[1] = l->peer_cred[0];
+    u->passcred[1] = l->passcred[0];
     spinlock_release(&u->lock);
     uint32_t slot = (l->qhead + l->qcount) % K_UNIX_BACKLOG;
     l->accq[slot] = u;
     l->qcount++;
+    __atomic_fetch_add(&l->rx_gen[0], 1u, __ATOMIC_RELEASE);
     struct pid_mask wake = l->acc_wait;
     pid_mask_zero(&l->acc_wait);
     spinlock_release(&unix_name_lock);
@@ -1149,6 +1355,10 @@ int usock_shutdown(struct usock *u, int end, int how) {
     return -ENOTCONN;
   }
   u->shut[end] |= bits;
+  if (bits & K_UNIX_SHUT_WR)
+    __atomic_fetch_add(&u->rx_gen[1 - end], 1u, __ATOMIC_RELEASE);
+  if (bits & K_UNIX_SHUT_RD)
+    __atomic_fetch_add(&u->tx_gen[1 - end], 1u, __ATOMIC_RELEASE);
   /* Everyone parked on either direction re-checks (EOF / EPIPE now). */
   struct pid_mask wake;
   pid_mask_zero(&wake);

@@ -598,8 +598,10 @@ void vfs_init(void) {
   /* Root FAT-16 volume (Phase 2 will switch root to ext2). */
   (void)vfs_mount_register(VFS_FS_FAT16, "/", "fat16_boot", VFS_MNT_CI,
                            fat16_get_vfs_ops(), 0);
-  /* Linux-ABI compat /tmp (allocates its frame table lazily on first use). */
+  /* Linux-ABI compat /tmp and /dev/shm (allocate frame table lazily on first use). */
   (void)vfs_mount_register(VFS_FS_TMPFS, TMPFS_MNT, "tmpfs",
+                           VFS_MNT_LINUX_ONLY, tmpfs_get_vfs_ops(), 0);
+  (void)vfs_mount_register(VFS_FS_TMPFS, TMPFS_SHM_MNT, "tmpfs",
                            VFS_MNT_LINUX_ONLY, tmpfs_get_vfs_ops(), 0);
   /* cp/ext2: mount the optional data disk at /EXT (a no-op without one). */
   ext2v_init();
@@ -1343,8 +1345,26 @@ int vfs_setattr_file(struct file *f, const struct vfs_setattr *sa) {
   if (f->type == FILE_TYPE_EMPTY || f->type == FILE_TYPE_UNINIT) return -EBADF;
   if (f->vfs_mnt && f->vfs_mnt->ops && f->vfs_mnt->ops->fsetattr) {
     int rc = f->vfs_mnt->ops->fsetattr(f->vfs_mnt, f, sa);
-    if (rc == 0) vfs_dcache_invalidate_file(f->vfs_mnt, f->path);
+    if (rc == 0) {
+      vfs_dcache_invalidate_file(f->vfs_mnt, f->path);
+      if (f->type == FILE_TYPE_FAT16 && f->path[0] == '/')
+        vfs_notify_event(f->path, VFS_EV_ATTRIB, 0);
+    }
     return rc;
   }
   return vfs_setattr_unstored(sa);
+}
+
+__attribute__((weak)) void vfs_notify_event(const char *abs_path,
+                                            uint32_t events, int is_dir) {
+  (void)abs_path;
+  (void)events;
+  (void)is_dir;
+}
+
+__attribute__((weak)) void vfs_notify_rename(const char *old_abs,
+                                             const char *new_abs, int is_dir) {
+  (void)old_abs;
+  (void)new_abs;
+  (void)is_dir;
 }

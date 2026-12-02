@@ -30,7 +30,11 @@
  * frame pool and are only allocated for CONNECTED pairs (socketpair, or a
  * connect()), so listeners and unconnected endpoints cost no ring memory
  * and .bss stays far below the ARM limine window (linker.ld ASSERT). */
+#ifdef __x86_64__
+#define MAX_UNIX_PAIRS    256
+#else
 #define MAX_UNIX_PAIRS    128
+#endif
 #define K_UNIX_BACKLOG    32    /* max pending connections per listener */
 #define K_UNIX_PATH_MAX   108   /* sizeof(sun_path)                     */
 #define K_UNIX_SUN_LEN    110   /* sizeof(struct sockaddr_un) (Linux)   */
@@ -63,6 +67,9 @@ struct usock_chan {
      server/request.c:377-455). */
   uint32_t spos[K_UNIX_MSGS];
   uint32_t wpos, rpos;
+  /* Gate C2: SCM_CREDENTIALS per queued message / stream ancillary record. */
+  struct k_ucred msg_cred[K_UNIX_MSGS];
+  uint8_t msg_has_cred[K_UNIX_MSGS];
 };
 
 struct usock {
@@ -72,6 +79,8 @@ struct usock {
   int connected;    /* 0 for a socket() endpoint no peer ever attached */
   uint32_t refs[2]; /* open-fd refs per end (0 = side gone) */
   int nonblock[2];  /* per-end O_NONBLOCK (fcntl F_SETFL) */
+  uint8_t passcred[2]; /* Gate C2: per-end SO_PASSCRED */
+  struct k_ucred peer_cred[2]; /* cred[e] = identity of end e (peer of 1-e) */
   struct usock_chan chan[2]; /* chan[d]: d=0 -> A->B, d=1 -> B->A */
 
   /* --- IceWM M1 (icewm.md section 4.1): named AF_UNIX ------------------ *
@@ -95,6 +104,9 @@ struct usock {
   struct pid_mask acc_wait;  /* pid mask: parked accept() callers  */
   struct pid_mask conn_wait; /* pid mask: parked connect() callers (queue full) */
   uint8_t *ring_base; /* frame-pool block: chan[0].ring | chan[1].ring */
+  uint32_t rx_gen[2]; /* Gate C2: EPOLLET RX/EOF/accept generation per end */
+  uint32_t tx_gen[2]; /* Gate C2: EPOLLET TX full->writable generation per end */
+  uint8_t  tx_full[2];
 };
 
 /* Static pool init (main.c, next to pipes_init). */
@@ -121,7 +133,14 @@ int usock_available(struct usock *u, int end);
 
 void usock_set_nonblock(struct usock *u, int end, int on);
 int usock_get_nonblock(struct usock *u, int end);
+void usock_set_passcred(struct usock *u, int end, int on);
+int usock_get_passcred(struct usock *u, int end);
+void usock_get_peercred(struct usock *u, int end, struct k_ucred *out);
+void usock_capture_current_cred(struct k_ucred *out);
 int usock_type(struct usock *u);
+int usock_peer_shut_wr(struct usock *u, int end);
+void usock_edge_gen(struct usock *u, int end, uint32_t *rx_gen,
+                    uint32_t *tx_gen);
 
 /* --- I/O engines (the pipe park model, per direction) ------------------- */
 
@@ -130,21 +149,26 @@ int usock_type(struct usock *u);
  * nonblocking path (MSG_DONTWAIT). */
 int usock_send(struct usock *u, int end, const void *buf, int n, int nonblock);
 int usock_recv(struct usock *u, int end, void *buf, int n, int nonblock);
+int usock_recv_peek(struct usock *u, int end, void *buf, int n, int nonblock);
 
-/* SEQPACKET/DGRAM: one call = one message, atomic, whole-or-nothing.
- * `io` is an array of kernel-validated iovecs (user base addresses); data is
- * copied byte-wise straight to/from user memory.  msg_fds are GLOBAL fd
- * indices owned by the message once queued.  recvmsg installs the received
- * fds into the receiver's group table via fs_msg_install_gfd(); fds that do
- * not fit the caller's control buffer (maxfds) are closed per §4.2 step 3.
- * `flags`-derived bits: MSG_CMSG_CLOEXEC marks installed fds. */
+/* SEQPACKET/DGRAM/STREAM message send/recv with SCM_RIGHTS + SCM_CREDENTIALS
+ * + MSG_PEEK. */
 int usock_send_msg(struct usock *u, int end, const struct k_iovec *io,
                    int niov, int total, const int *gfds, int nfds,
                    int nonblock);
+int usock_send_msg_ex(struct usock *u, int end, const struct k_iovec *io,
+                      int niov, int total, const int *gfds, int nfds,
+                      const struct k_ucred *cred, int has_cred, int nonblock);
 int usock_recv_msg(struct usock *u, int end, const struct k_iovec *io,
                    int niov, int bufcap, int *got, int *trunc,
                    int *gfds_out, int maxfds, int *nfds_out, int *ctrl_trunc,
                    int nonblock, int cmsg_cloexec);
+int usock_recv_msg_ex(struct usock *u, int end, const struct k_iovec *io,
+                      int niov, int bufcap, int *got, int *trunc,
+                      int *gfds_out, int maxfds, int *nfds_out,
+                      struct k_ucred *cred_out, int *has_cred_out,
+                      int *ctrl_trunc, int nonblock, int cmsg_cloexec,
+                      int peek);
 
 /* --- IceWM M1 (icewm.md section 4.1): named sockets ---------------------
  * All of these take KERNEL buffers (the fs.c syscall layer copies the user

@@ -1369,10 +1369,19 @@ struct sys_spawn_args {
   char args[HO_FLAT_ARGS_LEN]; /* w5 (vi): flat args cap 1024 */
 };
 
-/* SEC-OBS-A (security-plan.md observation A): indexed by caller->pid, so
- * it MUST be at least the whole PID space; a hardcoded size silently goes
- * out of bounds the day MAX_PROCESSES grows past it. */
-static struct sys_spawn_args spawn_args_pool[MAX_PROCESSES];
+/* SEC-OBS-A + Gate C2: indexed by caller->pid across the full MAX_PROCESSES
+ * space; backed by process.c's spawn_block frame pool so 2048 slots stay out
+ * of static kernel .bss. */
+static struct sys_spawn_args *spawn_args_slot(int pid) {
+  static struct sys_spawn_args *pool;
+  if (!pool) {
+    pool = (struct sys_spawn_args *)process_spawn_args_region(
+        (uint64_t)sizeof(struct sys_spawn_args) * MAX_PROCESSES);
+  }
+  if (!pool || pid < 0 || pid >= MAX_PROCESSES)
+    return 0;
+  return &pool[pid];
+}
 extern void kernel_exit(void);
 
 static void sys_spawn_worker(void *arg) {
@@ -1416,7 +1425,11 @@ static void sys_spawn(struct trap_frame *tf) {
       return;
     }
 
-    struct sys_spawn_args *args = &spawn_args_pool[caller->pid];
+    struct sys_spawn_args *args = spawn_args_slot(caller->pid);
+    if (!args) {
+      tf->regs[0] = -1;
+      return;
+    }
     int i = 0;
     while (kfile[i] && i < (int)sizeof(args->filename) - 1) {
       args->filename[i] = kfile[i];
@@ -1578,7 +1591,7 @@ static void sys_spawn_ex(struct trap_frame *tf) {
 
   /* SEC-OBS-A: pid indexes spawn_ex_pool; refuse a corrupt/out-of-range
    * pid before writing through it. */
-  if (caller->pid < 0 || caller->pid >= MAX_PROCESSES) {
+  if (!spawn_ex_pool || caller->pid < 0 || caller->pid >= MAX_PROCESSES) {
     tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
     return;
   }
@@ -3275,15 +3288,6 @@ void sync_lower_handler_c(struct trap_frame *tf) {
     }
   }
 
-  if (syscall_num == 0xFF) {
-    /* On x86_64 Linux, syscall 255 is inotify_rm_watch; never short-circuit
-       PROC_FLAG_LINUX_ABI tasks before linux_compat_dispatch / seccomp! */
-    struct process *yp = current_process();
-    if (!yp || !(yp->abi_flags & PROC_FLAG_LINUX_ABI)) {
-      schedule(tf, 1);
-      return;
-    }
-  }
   /* GB-014 (2026-10-21): route a Linux-ABI process by translating its syscall
      NUMBER to the HobbyOS number, then falling through to the existing handlers.
      Arguments need no shuffle: the archive layout is regs[0]=rax, [3]=rdx,
@@ -3299,6 +3303,12 @@ void sync_lower_handler_c(struct trap_frame *tf) {
      HobbyOS handler that would do something unrelated. */
   {
     struct process *lp = current_process();
+    /* On x86_64 Linux, syscall 255 is inotify_rm_watch; never short-circuit
+       PROC_FLAG_LINUX_ABI tasks before linux_compat_dispatch / seccomp! */
+    if (syscall_num == 0xFF && !(lp && (lp->abi_flags & PROC_FLAG_LINUX_ABI))) {
+      schedule(tf, 1);
+      return;
+    }
     if (lp && (lp->abi_flags & PROC_FLAG_LINUX_ABI)) {
       /* Compatibility-table dispatch (docs/linux-abi.md, src/include/
          linux_compat.h): a subsystem handler that owns the number answers it

@@ -28,8 +28,7 @@
 #include "nv_drm.h"    /* AD102 DRM /dev/dri/{renderD128,card0} */
 #include "virtio_snd.h"
 #include "hbrdp.h"
-
-#define FILE_TYPE_HBRDP ((file_type_t)(FILE_TYPE_PROCINFO + 1))
+#include "linux_compat_procfs.h"
 
 /* C1-k5 (docs/cp-k5.md §1): the system-wide open-file table is MAX_GLOBAL_FILES
  * (16384 on x86_64) slots.  One slot is ~1.2 KiB (path[VFS_PATH_MAX]), so a
@@ -219,9 +218,10 @@ static struct file *file_alloc(void) {
         f->type = FILE_TYPE_UNINIT;
         f->vfs_mnt = 0;
         /* C1-k4: a recycled slot must not hand its last occupant's status
-           flags (O_NONBLOCK above all) to the next file -- pipe reads and
-           writes honour O_NONBLOCK now. */
+           flags (O_NONBLOCK above all) or stale pathname to the next file --
+           pipe/socket opens rely on path[0] == '\0' for /dev/fd/<N>. */
         f->open_flags = 0;
+        f->path[0] = '\0';
         if (i >= GFT_STATIC) gft_hint = i + 1 - GFT_STATIC;
         spinlock_release(&fs_lock);
         return f;
@@ -1026,7 +1026,8 @@ static int proc_cpuinfo_block(uint32_t idx, uint32_t ncpu, char *out, int cap) {
   return n;
 }
 
-static int file_read_procinfo(struct file *f, char *ubuf, int size) {
+static int file_read_procinfo(struct process *cur, struct file *f, char *ubuf,
+                              int size) {
   if (!f || size <= 0) return 0;
   {
     extern int linux_compat_procfs_read(struct process *p, const char *path,
@@ -1037,6 +1038,10 @@ static int file_read_procinfo(struct file *f, char *ubuf, int size) {
                                         &f->maps_cursor, ubuf, size);
       if (pr >= 0) return pr;
     }
+  }
+  {
+    int pr = linux_procfs_read(cur, f, ubuf, size);
+    if (pr >= 0) return pr;
   }
   if (fs_streq(f->path, "/proc/cpuinfo")) {
     uint32_t ncpu = proc_cpu_count();
@@ -1158,44 +1163,57 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
    * node itself; Linux tolerates either for these.  The kernel is
    * freestanding, so the equality check is byte-wise (no libc strcmp). */
   if (filename && filename[0] == '/' &&
-      filename[1] == 'd' && filename[2] == 'e' && filename[3] == 'v') {
+      filename[1] == 'd' && filename[2] == 'e' && filename[3] == 'v' &&
+      filename[4] == '/') {
     const char *rest = filename + 4;
-    int isnull = (rest[0] == '/' && rest[1] == 'n' && rest[2] == 'u' &&
-                  rest[3] == 'l' && rest[4] == 'l' && rest[5] == '\0');
-    int isurand = (rest[0] == '/' && rest[1] == 'u' && rest[2] == 'r' &&
-                   rest[3] == 'a' && rest[4] == 'n' && rest[5] == 'd' &&
-                   rest[6] == 'o' && rest[7] == 'm' && rest[8] == '\0');
-    /* GB-171/GB-173: /dev/input/event0 — the evdev node a Linux-ABI program
-       polls for keys.  GB-027 delivered the record format and the kernel's own
-       SYS_INPUT_READ; this is the name in the filesystem, plus (GB-173) the
-       per-process key channel the desktop forwards into. */
-    int isinput = (rest[0] == '/' && rest[1] == 'i' && rest[2] == 'n' &&
-                   rest[3] == 'p' && rest[4] == 'u' && rest[5] == 't' &&
-                   rest[6] == '/' && rest[7] == 'e' && rest[8] == 'v' &&
-                   rest[9] == 'e' && rest[10] == 'n' && rest[11] == 't' &&
-                   rest[12] == '0' && rest[13] == '\0');
-    /* GB-025 / M3: /dev/fb0, the framebuffer device node (docs/linux-abi.md
-       §9).  Every compat X11 client opens it in XOpenDisplay() and mmaps the
-       scanout smem; SDL's fbcon driver does the same.  The node owns no
-       data of its own -- the mmap/ioctl halves live in vm_mmap and the
-       compat ioctl route. */
-    int isfb = (rest[0] == '/' && rest[1] == 'f' && rest[2] == 'b' &&
-                rest[3] == '0' && rest[4] == '\0');
-    /* M2 stdio: /dev/console, the character device the loader installs on
-       stdio.  Same shape as /dev/null on read/write; distinct type so fstat
-       can answer S_IFCHR (Mono's FileStream ctor fstat()s each stdio fd). */
-    int isconsole = (rest[0] == '/' && rest[1] == 'c' && rest[2] == 'o' &&
-                     rest[3] == 'n' && rest[4] == 's' && rest[5] == 'o' &&
-                     rest[6] == 'l' && rest[7] == 'e' && rest[8] == '\0');
-    /* M1 (docs/gpu-abi.md): /dev/gpu -- the virtio-gpu 3D ABI node.  It owns
-       no data of its own; the ioctl half lives in gpu_abi.c and the close
-       half releases the client's context/resources. */
-    int isgpu = (rest[0] == '/' && rest[1] == 'g' && rest[2] == 'p' &&
-                 rest[3] == 'u' && rest[4] == '\0');
-    /* C2-ntsync: /dev/ntsync (linux_compat_ntsync.c, docs/cp-ntsync.md). */
-    int isntsync = (rest[0] == '/' && rest[1] == 'n' && rest[2] == 't' &&
-                    rest[3] == 's' && rest[4] == 'y' && rest[5] == 'n' &&
-                    rest[6] == 'c' && rest[7] == '\0');
+    int isnull = fs_streq(rest, "/null");
+    int iszero = fs_streq(rest, "/zero");
+    int isurand = fs_streq(rest, "/urandom") || fs_streq(rest, "/random");
+    int isinput = fs_streq(rest, "/input/event0");
+    int isfb = fs_streq(rest, "/fb0");
+    int isconsole = fs_streq(rest, "/console") || fs_streq(rest, "/tty");
+    int isgpu = fs_streq(rest, "/gpu");
+    int isntsync = fs_streq(rest, "/ntsync");
+    /* /dev/fd -> /proc/self/fd, /dev/fd/<N>, /dev/stdin|stdout|stderr */
+    int fd_alias = -1;
+    if (fs_streq(rest, "/stdin")) fd_alias = 0;
+    else if (fs_streq(rest, "/stdout")) fd_alias = 1;
+    else if (fs_streq(rest, "/stderr")) fd_alias = 2;
+    else if (rest[0] == '/' && rest[1] == 'f' && rest[2] == 'd' && rest[3] == '/') {
+      const char *np = rest + 4;
+      if (*np >= '0' && *np <= '9') {
+        unsigned v = 0;
+        int ok = 1;
+        for (; *np; np++) {
+          if (*np < '0' || *np > '9') { ok = 0; break; }
+          v = v * 10u + (unsigned)(*np - '0');
+          if (v > 100000u) { ok = 0; break; }
+        }
+        if (ok) fd_alias = (int)v;
+      }
+    }
+    if (fd_alias >= 0) {
+      f->type = FILE_TYPE_EMPTY;
+      f->ref_count = 0;
+      char target[VFS_PATH_MAX];
+      int rr = file_path_of(cur, fd_alias, target, sizeof target);
+      if (rr == -EBADF) return -ENOENT;
+      if (rr == 0 && target[0] == '/')
+        return file_open_mode(cur, target, flags, mode);
+      /* Nameless fd (pipe, socket, memfd, console — e.g. bash process substitution
+         `exec > >(exec cat)` opening /dev/fd/63): dup the open description. */
+      int dupfd = file_dup(cur, fd_alias);
+      return dupfd >= 0 ? dupfd : -ENOENT;
+    }
+    if (fs_streq(rest, "/fd")) {
+      f->type = FILE_TYPE_PROCFD;
+      f->fat16.cursor = 0;
+      f->open_flags = (uint32_t)flags;
+      int pdfd = fd_install(cur, f);
+      if (pdfd == -1) { f->type = FILE_TYPE_EMPTY; f->ref_count = 0; return -EMFILE; }
+      return pdfd;
+    }
+    int matched_dev = 1;
     if (isntsync) {
       int nr = ntsync_dev_open(f);
       if (nr < 0) {
@@ -1207,6 +1225,9 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
       f->open_flags = (uint32_t)flags;
     } else if (isnull) {
       f->type = FILE_TYPE_DEVNULL;
+      f->open_flags = (uint32_t)flags;
+    } else if (iszero) {
+      f->type = FILE_TYPE_DEVZERO;
       f->open_flags = (uint32_t)flags;
     } else if (isurand) {
       f->type = FILE_TYPE_DEVURANDO;
@@ -1249,8 +1270,6 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
         return dr;
       }
     } else if (linux_snd_path_minor(filename) >= 0) {
-      /* C4-audio (docs/cp-audio.md): ALSA control / playback PCM node; ENOENT
-         without a virtio-sound device, EBUSY for a second PCM opener. */
       int sminor = linux_snd_path_minor(filename);
       int sr = linux_snd_open(sminor, (uint32_t)flags);
       if (sr < 0) {
@@ -1273,31 +1292,30 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
       f->drm.priv = hp;
       f->open_flags = (uint32_t)flags;
     } else {
-      f->type = FILE_TYPE_EMPTY;
-      f->ref_count = 0;
-      return -ENOENT;
+      /* Do NOT shadow /dev/shm (tmpfs) or on-disk ext2 /dev entries:
+         fall through to VFS mount resolution below. */
+      matched_dev = 0;
     }
-    int dfd = -1;
-    dfd = fd_install(cur, f);
-    if (dfd == -1) {
-      if (f->type == FILE_TYPE_NTSYNC) ntsync_file_release(f); /* C2-ntsync */
-      else if (f->type == FILE_TYPE_DRM) nv_drm_file_release(f);
-      else if (f->type == FILE_TYPE_HBRDP) {
-        hbrdp_file_release(f->drm.priv);
-        f->drm.priv = 0;
+    if (matched_dev) {
+      int dfd = fd_install(cur, f);
+      if (dfd == -1) {
+        if (f->type == FILE_TYPE_NTSYNC) ntsync_file_release(f); /* C2-ntsync */
+        else if (f->type == FILE_TYPE_DRM) nv_drm_file_release(f);
+        else if (f->type == FILE_TYPE_HBRDP) {
+          hbrdp_file_release(f->drm.priv);
+          f->drm.priv = 0;
+        }
+        f->type = FILE_TYPE_EMPTY;
+        f->ref_count = 0;
+        return -EMFILE;
       }
-      f->type = FILE_TYPE_EMPTY;
-      f->ref_count = 0;
-      return -EMFILE;
+      return dfd;
     }
-    return dfd;
   }
 
-  /* M6 launch plumbing: /proc/self/maps -- a virtual 0444 regular file whose
-     read() renders this process's region list (see file_read_maps).  Mono
-     opens it at start-up; the host trace shows O_RDONLY|O_CLOEXEC, no seek,
-     1024-byte reads to EOF. */
-  if (filename && fs_streq(filename, "/proc/self/maps")) {
+  /* M6 launch plumbing: /proc/self/maps and /proc/<own-pid>/maps */
+  if (f->path[0] && (fs_streq(f->path, "/proc/self/maps") ||
+                     linux_procfs_is_pid_maps(cur, f->path))) {
     if (flags & O_DIRECTORY) {
       f->type = FILE_TYPE_EMPTY;
       f->ref_count = 0;
@@ -1305,15 +1323,28 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
     }
     f->type = FILE_TYPE_PROCMAPS;
     f->maps_cursor = 0;
-    int mpfd = -1;
-    mpfd = fd_install(cur, f);
+    int mpfd = fd_install(cur, f);
     if (mpfd == -1) { f->type = FILE_TYPE_EMPTY; f->ref_count = 0; return -EMFILE; }
     return mpfd;
   }
 
+  /* Gate C1/C2: /proc/self/task and /proc/<pid>/task directory */
+  {
+    int tgrp_pid = 0;
+    if (f->path[0] && linux_procfs_is_task_dir(cur, f->path, &tgrp_pid)) {
+      f->type = FILE_TYPE_PROCTASK;
+      f->proctask.target_pid = tgrp_pid;
+      f->proctask.cursor = 0;
+      f->open_flags = (uint32_t)flags;
+      int tfd = fd_install(cur, f);
+      if (tfd == -1) { f->type = FILE_TYPE_EMPTY; f->ref_count = 0; return -EMFILE; }
+      return tfd;
+    }
+  }
+
   /* Synthetic /proc/cpuinfo, /sys/devices/system/{cpu,node}, sysfs DRM PCI
-     discovery files, and sandbox /proc/self/{status,uid_map,gid_map,setgroups},
-     /proc/sys/... streams. */
+     discovery files, Gate C1/C2 /proc + /etc/resolv.conf, and sandbox
+     /proc/self/{status,uid_map,gid_map,setgroups} + /proc/sys streams. */
   {
     extern int linux_compat_procfs_is_file(struct process *p, const char *path)
         __attribute__((weak));
@@ -1322,7 +1353,7 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
          linux_compat_procfs_is_file(caller_task, f->path));
     if (f->path[0] &&
         (proc_info_is_file(f->path) || linux_sysfs_drm_is_file(f->path) ||
-         is_lproc)) {
+         is_lproc || linux_procfs_is_file(cur, f->path, flags))) {
       if (flags & O_DIRECTORY) {
         f->type = FILE_TYPE_EMPTY;
         f->ref_count = 0;
@@ -1344,21 +1375,13 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
     return sdf;
   }
 
-  /* GB-020: virtual /proc/self/fd.  `ls /proc/self/fd` / sh readdir over it
-     enumerate this process's own open fds.  Requires O_DIRECTORY (Linux
-     opendir opens it O_RDONLY|O_DIRECTORY).  /proc/self resolves to the
-     current process; named /proc/self (the only form an ls/sh-class binary
-     reaches for in-tree). */
-  if (filename && filename[0] == '/' && filename[1] == 'p' &&
-      filename[2] == 'r' && filename[3] == 'o' && filename[4] == 'c' &&
-      filename[5] == '/' && filename[6] == 's' && filename[7] == 'e' &&
-      filename[8] == 'l' && filename[9] == 'f' && filename[10] == '/' &&
-      filename[11] == 'f' && filename[12] == 'd' && filename[13] == '\0') {
-    if (!(flags & O_DIRECTORY)) { f->type = FILE_TYPE_EMPTY; f->ref_count = 0; return -EINVAL; }
+  /* GB-020: virtual /proc/self/fd and /proc/<own-pid>/fd */
+  if (f->path[0] && (fs_streq(f->path, "/proc/self/fd") ||
+                     linux_procfs_is_pid_fd_dir(cur, f->path))) {
     f->type = FILE_TYPE_PROCFD;
     f->fat16.cursor = 0;
-    int pdfd = -1;
-    pdfd = fd_install(cur, f);
+    f->open_flags = (uint32_t)flags;
+    int pdfd = fd_install(cur, f);
     if (pdfd == -1) { f->type = FILE_TYPE_EMPTY; f->ref_count = 0; return -EMFILE; }
     return pdfd;
   }
@@ -1990,6 +2013,12 @@ int file_fail_errno(struct process *p, int fd) {
   return EBADF;
 }
 
+static volatile int g_pidfd_live = 0;
+
+int file_pidfd_live(void) {
+  return __atomic_load_n(&g_pidfd_live, __ATOMIC_ACQUIRE);
+}
+
 int file_poll_keybit(struct process *p, int fd) {
   p = process_group(p);
   if (!p || fd < 0 || fd >= MAX_OPEN_FDS) return 64;
@@ -2001,8 +2030,19 @@ int file_poll_keybit(struct process *p, int fd) {
     extern const void *l_eventfd_key(int slot);
     return poll_key_bit(l_eventfd_key(f->eventfd.slot));
   }
+  if (f->type == FILE_TYPE_INOTIFY) {
+    extern const void *l_inotify_key(int slot);
+    const void *ik = l_inotify_key(f->inotify.slot);
+    return ik ? poll_key_bit(ik) : 64;
+  }
+  if (f->type == FILE_TYPE_TIMERFD) {
+    extern const void *lt_timerfd_key(int slot);
+    const void *tk = lt_timerfd_key(f->timerfd.slot);
+    return tk ? poll_key_bit(tk) : 64;
+  }
   if (f->type == FILE_TYPE_UNIXSOCK || f->type == FILE_TYPE_SIGNALFD ||
-      f->type == FILE_TYPE_DEVNULL)
+      f->type == FILE_TYPE_SOCKET || f->type == FILE_TYPE_DEVNULL ||
+      f->type == FILE_TYPE_DEVZERO || f->type == FILE_TYPE_PIDFD)
     return 64;
   if (f->type == FILE_TYPE_DEVSND) return poll_key_bit(linux_snd_poll_key()); /* C4-audio */
   if (f->type == FILE_TYPE_DRM) {
@@ -2021,13 +2061,18 @@ uint64_t fs_poll_cap_get(void) {
   return c < MAX_CPUS ? fs_poll_cap[c] : 0;
 }
 
-static int f1_probe_fd(struct process *p, int fd, int *r, int *w, int *e,
-                       int *hup) {
+static int f1_probe_fd_ex(struct process *p, int fd, int *r, int *w, int *e,
+                          int *hup, int *rdhup, uint32_t *rx_gen,
+                          uint32_t *tx_gen) {
+  struct process *orig_p = p;
   p = process_group(p); /* P1 (D7): the fd table is group state */
   *r = 0;
   *w = 0;
   *e = 0;
   *hup = 0;
+  if (rdhup) *rdhup = 0;
+  if (rx_gen) *rx_gen = 0;
+  if (tx_gen) *tx_gen = 0;
   if (!p || fd < 0 || fd >= MAX_OPEN_FDS) return -1;
   int g_fd = p->open_fds[fd];
   if (g_fd < 0 || g_fd >= MAX_GLOBAL_FILES) return -1;
@@ -2037,6 +2082,11 @@ static int f1_probe_fd(struct process *p, int fd, int *r, int *w, int *e,
   if (f->type == FILE_TYPE_TIMERFD) {
     extern int lt_timerfd_pending(int slot);
     extern uint64_t lt_timerfd_next(int slot);
+    extern const void *lt_timerfd_key(int slot);
+    extern uint32_t lt_timerfd_rx_gen(int slot);
+    const void *tk = lt_timerfd_key(f->timerfd.slot);
+    if (tk) fs_poll_bloom_note(1ull << poll_key_bit(tk));
+    if (rx_gen) *rx_gen = lt_timerfd_rx_gen(f->timerfd.slot);
     if (lt_timerfd_pending(f->timerfd.slot)) *r = 1;
     else fs_poll_cap_note(lt_timerfd_next(f->timerfd.slot));
     return 0;
@@ -2061,6 +2111,7 @@ static int f1_probe_fd(struct process *p, int fd, int *r, int *w, int *e,
     int writable = cap > PIPE_BUF_ATOMIC ? space >= PIPE_BUF_ATOMIC : space > 0;
 
     if (f->pipe.end == 0) {
+      if (rx_gen) *rx_gen = __atomic_load_n(&pp->rx_gen, __ATOMIC_ACQUIRE);
       /* Read end: data ready; EOF (last writer closed) also reports
        * readable so the reader observes the close, plus HUP (poll) /
        * exception (select, an fd_set has no separate POLLHUP channel). */
@@ -2070,6 +2121,7 @@ static int f1_probe_fd(struct process *p, int fd, int *r, int *w, int *e,
         *hup = 1;
       }
     } else {
+      if (tx_gen) *tx_gen = __atomic_load_n(&pp->tx_gen, __ATOMIC_ACQUIRE);
       /* Write end: space available; with no readers left a write fails
        * (EPIPE), reported as writable + error, i.e. POLLOUT|POLLERR. */
       if (readers == 0) {
@@ -2086,12 +2138,15 @@ static int f1_probe_fd(struct process *p, int fd, int *r, int *w, int *e,
     if (!f->usock.ptr) return -1;
     fs_poll_bloom_note(POLL_KEYLESS_BIT); /* C1-k6 round 2: unix.c notifies keyless */
     usock_probe(f->usock.ptr, f->usock.end, r, w, e, hup);
+    if (rdhup && usock_peer_shut_wr(f->usock.ptr, f->usock.end)) *rdhup = 1;
+    if (rx_gen || tx_gen) usock_edge_gen(f->usock.ptr, f->usock.end, rx_gen, tx_gen);
     return 0;
   }
 
   if (f->type == FILE_TYPE_SOCKET) {
     struct socket_pcb *pcb = f->socket.pcb;
     if (!pcb) return -1;
+    fs_poll_bloom_note(POLL_KEYLESS_BIT); /* net.c notifies keyless */
     /* These fields are written by the RX IRQ handler; peeking without the
      * net lock is deliberate — a racy peek can only report stale readiness
      * and the caller re-polls.  net_socket_ready() also drives handshake
@@ -2104,6 +2159,8 @@ static int f1_probe_fd(struct process *p, int fd, int *r, int *w, int *e,
       *hup = 1; /* cleanly closed: readable EOF + POLLHUP (select: exception) */
       *r = 1;
     }
+    if (rdhup && net_socket_peer_shut_wr(pcb)) *rdhup = 1;
+    if (rx_gen || tx_gen) net_socket_edge_gen(pcb, rx_gen, tx_gen);
     return 0;
   }
 
@@ -2112,13 +2169,15 @@ static int f1_probe_fd(struct process *p, int fd, int *r, int *w, int *e,
     *r = 1;
     return 0;
   }
-  /* cp/sys: tmpfs/ext2 regular files, memfds, /dev/null, /dev/urandom, and
-   * virtual proc/dir nodes are always ready per POSIX select(2)/poll(2). */
+  /* cp/sys: tmpfs/ext2 regular files, memfds, /dev/null, /dev/zero,
+   * /dev/urandom, and virtual proc/dir nodes are always ready per POSIX
+   * select(2)/poll(2). */
   if (f->type == FILE_TYPE_TMPFS || f->type == FILE_TYPE_TMPFSDIR ||
       f->type == FILE_TYPE_EXT2 || f->type == FILE_TYPE_EXT2DIR ||
-      f->type == FILE_TYPE_MEMFD || f->type == FILE_TYPE_DEVNULL ||
-      f->type == FILE_TYPE_DEVURANDO || f->type == FILE_TYPE_PROCINFO ||
-      f->type == FILE_TYPE_PROCFD || f->type == FILE_TYPE_PROCMAPS ||
+      f->type == FILE_TYPE_MEMFD || f->type == FILE_TYPE_DEVZERO ||
+      f->type == FILE_TYPE_DEVNULL || f->type == FILE_TYPE_DEVURANDO ||
+      f->type == FILE_TYPE_PROCINFO || f->type == FILE_TYPE_PROCFD ||
+      f->type == FILE_TYPE_PROCTASK || f->type == FILE_TYPE_PROCMAPS ||
       f->type == FILE_TYPE_FAT16DIR || f->type == FILE_TYPE_NFSDIR ||
       f->type == FILE_TYPE_DRIDIR) {
     *r = 1;
@@ -2131,9 +2190,11 @@ static int f1_probe_fd(struct process *p, int fd, int *r, int *w, int *e,
   }
   if (f->type == FILE_TYPE_EVENTFD) {
     extern void l_eventfd_probe(int slot, int *r, int *w);
+    extern void l_eventfd_edge_gen(int slot, uint32_t *rx_gen, uint32_t *tx_gen);
     extern const void *l_eventfd_key(int slot);
     fs_poll_bloom_note(1ull << poll_key_bit(l_eventfd_key(f->eventfd.slot)));
     l_eventfd_probe(f->eventfd.slot, r, w);
+    if (rx_gen || tx_gen) l_eventfd_edge_gen(f->eventfd.slot, rx_gen, tx_gen);
     return 0;
   }
   if (f->type == FILE_TYPE_DEVSND) {
@@ -2162,9 +2223,40 @@ static int f1_probe_fd(struct process *p, int fd, int *r, int *w, int *e,
        pending (Linux signalfd_poll checks current's pending sets). */
     extern int l_signalfd_ready(struct file *f);
     if (l_signalfd_ready(f)) *r = 1;
+    if (rx_gen) {
+      uint32_t sg = orig_p ? __atomic_load_n(&orig_p->sig_gen, __ATOMIC_ACQUIRE) : 0;
+      if (p != orig_p) sg += __atomic_load_n(&p->sig_gen, __ATOMIC_ACQUIRE);
+      *rx_gen = sg;
+    }
+    return 0;
+  }
+  if (f->type == FILE_TYPE_INOTIFY) {
+    extern int l_inotify_ready(int slot);
+    extern const void *l_inotify_key(int slot);
+    extern uint32_t l_inotify_rx_gen(int slot);
+    const void *ik = l_inotify_key(f->inotify.slot);
+    if (ik) fs_poll_bloom_note(1ull << poll_key_bit(ik));
+    if (rx_gen) *rx_gen = l_inotify_rx_gen(f->inotify.slot);
+    if (l_inotify_ready(f->inotify.slot)) *r = 1;
+    return 0;
+  }
+  if (f->type == FILE_TYPE_PIDFD) {
+    fs_poll_bloom_note(POLL_KEYLESS_BIT);
+    struct process *t = process_get_pcb(f->pidfd.pid);
+    uint32_t cur_seq = process_slot_seq(f->pidfd.pid);
+    int dead = (!t || (f->pidfd.seq != 0 && cur_seq != f->pidfd.seq) ||
+                t->state == PROC_STATE_FREE || t->state == PROC_STATE_EXITED ||
+                t->state == PROC_STATE_THREAD_DONE);
+    if (dead) *r = 1;
+    if (rx_gen) *rx_gen = dead ? 1u : 0u;
     return 0;
   }
   return -1;
+}
+
+static int f1_probe_fd(struct process *p, int fd, int *r, int *w, int *e,
+                       int *hup) {
+  return f1_probe_fd_ex(p, fd, r, w, e, hup, 0, 0, 0);
 }
 
 /* select()/poll() wake strategy (F1.2, P4): never busy-spin.  A wait with
@@ -2378,12 +2470,13 @@ int file_poll_us(struct process *p, struct k_pollfd *fds, int nfds,
     short revents = 0;
     int fd = fds[i].fd;
     if (fd >= 0) {
-      int r = 0, w = 0, e = 0, hup = 0;
+      int r = 0, w = 0, e = 0, hup = 0, rdhup = 0;
       if (fd >= MAX_OPEN_FDS ||
-          f1_probe_fd(p, fd, &r, &w, &e, &hup) != 0) {
+          f1_probe_fd_ex(p, fd, &r, &w, &e, &hup, &rdhup, 0, 0) != 0) {
         revents = K_POLLNVAL;
       } else {
         revents = ipc_poll_map(r, w, e, hup, fds[i].events);
+        if (rdhup && (fds[i].events & K_POLLRDHUP)) revents |= K_POLLRDHUP;
         if (all_notify && !file_fd_notifies(p, fd)) all_notify = 0;
       }
     }
@@ -2415,6 +2508,34 @@ struct socket_pcb *file_socket_pcb(struct process *p, int fd) {
   return f ? f->socket.pcb : 0;
 }
 
+/* Gate C2/C6: translate host-canonical ucred (host_pid, kuid, kgid) into
+ * `recv`'s PID and user namespaces for SO_PEERCRED / SCM_CREDENTIALS. */
+static void fs_translate_ucred_for_receiver(struct process *recv,
+                                            struct k_ucred *uc) {
+  if (!recv || !uc) return;
+  extern int linux_ns_vpid_in_caller(struct process *caller,
+                                     struct process *target)
+      __attribute__((weak));
+  extern int linux_ns_in_root_pidns(struct process *p) __attribute__((weak));
+  extern uint32_t linux_ns_from_kuid(struct process *p, uint32_t kuid)
+      __attribute__((weak));
+  extern uint32_t linux_ns_from_kgid(struct process *p, uint32_t kgid)
+      __attribute__((weak));
+  if (uc->pid > 0 && linux_ns_vpid_in_caller) {
+    struct process *peer = process_get_pcb(uc->pid);
+    if (peer && peer->state != PROC_STATE_FREE) {
+      int vp = linux_ns_vpid_in_caller(recv, peer);
+      uc->pid = (vp > 0) ? (int32_t)vp : 0;
+    } else if (!linux_ns_in_root_pidns || !linux_ns_in_root_pidns(recv)) {
+      uc->pid = 0;
+    }
+  }
+  if (uc->uid != ~0u && linux_ns_from_kuid)
+    uc->uid = linux_ns_from_kuid(recv, uc->uid);
+  if (uc->gid != ~0u && linux_ns_from_kgid)
+    uc->gid = linux_ns_from_kgid(recv, uc->gid);
+}
+
 int file_socket_getopt(struct process *p, int fd, int level, int optname,
                        void *val, int *len) {
   /* P4: unix endpoints answer SO_ERROR/SO_TYPE/SO_DOMAIN (libc probes). */
@@ -2428,10 +2549,20 @@ int file_socket_getopt(struct process *p, int fd, int level, int optname,
         if (level != K_SOL_SOCKET) return -ENOPROTOOPT;
         if (!val || !len) return -EINVAL;
         if (optname == K_SO_PEERCRED) {
-          /* IceWM M1 (4.1): struct ucred, zeroed (single-user OS: uid/gid
-           * 0; pid 0 = "unknown"). */
+          /* Gate C2: real peer struct ucred { pid, uid, gid } captured at
+           * connect/listen/socketpair time, translated to caller's ns. */
           if (*len < K_UCRED_SIZE) return -EINVAL;
-          for (int i = 0; i < K_UCRED_SIZE; i++) ((uint8_t *)val)[i] = 0;
+          struct k_ucred uc;
+          usock_get_peercred(uf->usock.ptr, uf->usock.end, &uc);
+          fs_translate_ucred_for_receiver(p, &uc);
+          uint8_t *dst = (uint8_t *)val;
+          uint32_t w[3] = { (uint32_t)uc.pid, uc.uid, uc.gid };
+          for (int wi = 0; wi < 3; wi++) {
+            dst[wi * 4 + 0] = (uint8_t)(w[wi] & 0xFFu);
+            dst[wi * 4 + 1] = (uint8_t)((w[wi] >> 8) & 0xFFu);
+            dst[wi * 4 + 2] = (uint8_t)((w[wi] >> 16) & 0xFFu);
+            dst[wi * 4 + 3] = (uint8_t)((w[wi] >> 24) & 0xFFu);
+          }
           *len = K_UCRED_SIZE;
           return 0;
         }
@@ -2449,7 +2580,7 @@ int file_socket_getopt(struct process *p, int fd, int level, int optname,
           value = usock_is_listening(uf->usock.ptr) ? 1 : 0;
           break;
         case K_SO_PASSCRED:
-          value = 0;
+          value = usock_get_passcred(uf->usock.ptr, uf->usock.end);
           break;
         case K_SO_TYPE:
           switch (usock_type(uf->usock.ptr)) {
@@ -2533,11 +2664,19 @@ int file_socket_setopt(struct process *p, int fd, int level, int optname,
       int g = pg->open_fds[fd];
       if (g >= 0 && g < MAX_GLOBAL_FILES &&
           gfile(g)->type == FILE_TYPE_UNIXSOCK) {
+        struct file *uf = gfile(g);
         if (level != K_SOL_SOCKET) return -ENOPROTOOPT;
         switch (optname) {
+        case K_SO_PASSCRED: {
+          if (!val || len < (int)sizeof(int)) return -EINVAL;
+          const uint8_t *b = (const uint8_t *)val;
+          uint32_t v = (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
+                       ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+          usock_set_passcred(uf->usock.ptr, uf->usock.end, v != 0);
+          return 0;
+        }
         case K_SO_SNDBUF:
         case K_SO_RCVBUF:
-        case K_SO_PASSCRED:
         case K_SO_REUSEADDR:
         case K_SO_KEEPALIVE:
           return 0;
@@ -2599,6 +2738,12 @@ int64_t file_seek(struct process *p, int fd, int64_t offset, int whence,
   if (f->type == FILE_TYPE_PROCFD) {
     base = f->fat16.cursor;
     size = 0;
+  } else if (f->type == FILE_TYPE_PROCTASK) {
+    base = f->proctask.cursor;
+    size = 0;
+  } else if (f->type == FILE_TYPE_PROCINFO) {
+    base = f->maps_cursor;
+    size = 0;
   } else if (f->type == FILE_TYPE_MEMFD) {
     base = (int64_t)f->memfd.cursor; /* cp/sys: memfds are seekable files */
     size = (int64_t)vm_object_size(f->memfd.obj);
@@ -2644,6 +2789,10 @@ int64_t file_seek(struct process *p, int fd, int64_t offset, int whence,
   if (f->type == FILE_TYPE_FAT16 || f->type == FILE_TYPE_FAT16DIR ||
       f->type == FILE_TYPE_PROCFD)
     f->fat16.cursor = (uint32_t)newpos;
+  else if (f->type == FILE_TYPE_PROCTASK)
+    f->proctask.cursor = (int)newpos;
+  else if (f->type == FILE_TYPE_PROCINFO)
+    f->maps_cursor = (uint32_t)newpos;
   else if (f->type == FILE_TYPE_TMPFS || f->type == FILE_TYPE_TMPFSDIR)
     f->tmpfs.cursor = (uint64_t)newpos;
   else if (f->type == FILE_TYPE_MEMFD)
@@ -2762,17 +2911,21 @@ int file_stat_fd(struct process *p, int fd, struct k_stat *st, int *errp) {
     k_stat_fill(st, K_DEV_PROCFS, sino, sm, (long)ssz);
     return 0;
   }
+  case FILE_TYPE_PROCFD:
+  case FILE_TYPE_PROCTASK:
+    k_stat_fill(st, K_DEV_PROCFS, (unsigned long)g_fd + 1, K_S_IFDIR | 0555, 0);
+    return 0;
   case FILE_TYPE_CONSOLE:
-    /* M2 stdio: a character device, 0644, size 0.  Mono's FileStream ctor
-       fstat()s each stdio handle and refuses anything that is not a real
-       file object (ArgumentException "handle"/"Invalid"); a char device is
-       exactly what Linux reports for a redirected-console fd. */
     k_stat_fill(st, K_DEV_DEVFS, 1, K_S_IFCHR | 0644, 0);
     st->st_rdev = K_RDEV_CONSOLE;
     return 0;
   case FILE_TYPE_DEVNULL:
     k_stat_fill(st, K_DEV_DEVFS, 2, K_S_IFCHR | 0666, 0);
     st->st_rdev = K_RDEV_NULL;
+    return 0;
+  case FILE_TYPE_DEVZERO:
+    k_stat_fill(st, K_DEV_DEVFS, 6, K_S_IFCHR | 0666, 0);
+    st->st_rdev = (1u << 8) | 5u;
     return 0;
   case FILE_TYPE_DEVURANDO:
     k_stat_fill(st, K_DEV_DEVFS, 3, K_S_IFCHR | 0666, 0);
@@ -2808,9 +2961,6 @@ int file_stat_fd(struct process *p, int fd, struct k_stat *st, int *errp) {
   case FILE_TYPE_DRIDIR:
     k_stat_fill(st, K_DEV_DEVFS, 224, K_S_IFDIR | 0755, 0);
     return 0;
-  case FILE_TYPE_PROCFD:
-    k_stat_fill(st, K_DEV_PROCFS, (unsigned long)g_fd + 1, K_S_IFDIR | 0555, 0);
-    return 0;
   case FILE_TYPE_MEMFD:
     /* cp/sys: Linux reports a memfd as a 0777 regular file of its size. */
     k_stat_fill(st, K_DEV_TMPFS, (unsigned long)g_fd + 0x100000,
@@ -2818,6 +2968,8 @@ int file_stat_fd(struct process *p, int fd, struct k_stat *st, int *errp) {
     return 0;
   case FILE_TYPE_EVENTFD:
   case FILE_TYPE_SIGNALFD: /* C1-k6: an anon inode, like eventfd */
+  case FILE_TYPE_INOTIFY:  /* Gate C2: anon inode */
+  case FILE_TYPE_PIDFD:    /* Gate C1/C2: pidfd anon inode */
   case FILE_TYPE_NTSYNC:   /* C2-ntsync: objects are anon inodes on Linux */
     k_stat_fill(st, K_DEV_DEVFS, (unsigned long)g_fd + 0x200000, 0600, 0);
     return 0;
@@ -2899,9 +3051,14 @@ int file_getdents64(struct process *p, int fd, void *ubuf, int bufsize) {
     }
     return used;
   }
+  if (f->type == FILE_TYPE_PROCTASK) {
+    return linux_procfs_task_getdents64(f, ubuf, bufsize);
+  }
   if (f->type == FILE_TYPE_PROCFD) {
     if (!ubuf || bufsize <= 0) return -EINVAL;
-    if (!fs_streq(f->path, "/proc/self/fd")) {
+    if (!fs_streq(f->path, "/proc/self/fd") &&
+        !fs_streq(f->path, "/dev/fd") &&
+        !linux_procfs_is_pid_fd_dir(p, f->path)) {
       /* Virtual empty procfs directory (e.g. /proc/self/fdinfo, /proc/sys). */
       static const char *const dot_names[2] = { ".", ".." };
       int used = 0;
@@ -2982,7 +3139,8 @@ int file_fd_is_dir(struct process *p, int fd) {
   if (f->type == FILE_TYPE_EMPTY) return -EBADF;
   return f->type == FILE_TYPE_FAT16DIR || f->type == FILE_TYPE_NFSDIR ||
          f->type == FILE_TYPE_EXT2DIR || f->type == FILE_TYPE_TMPFSDIR ||
-         f->type == FILE_TYPE_PROCFD || f->type == FILE_TYPE_DRIDIR;
+         f->type == FILE_TYPE_PROCFD || f->type == FILE_TYPE_PROCTASK ||
+         f->type == FILE_TYPE_DRIDIR;
 }
 
 /* cp/ext2b: fchmod/fchown/futimens -- the open-file form of the vfs.h
@@ -3026,12 +3184,7 @@ int file_fd_is_devfb(struct process *p, int fd) {
   return f->type == FILE_TYPE_DEVFB;
 }
 
-int file_stat_path(struct process *p, const char *path, struct k_stat *st,
-                   int *errp) {
-  return file_stat_path_ex(p, path, 1, st, errp);
-}
-
-int file_stat_path_ex(struct process *p, const char *path, int follow_links,
+int file_stat_path_ex(struct process *p, const char *path, int follow,
                       struct k_stat *st, int *errp) {
   if (!path) { *errp = EINVAL; return -1; }
   if (p && (p->abi_flags & PROC_FLAG_LINUX_ABI)) {
@@ -3061,7 +3214,8 @@ int file_stat_path_ex(struct process *p, const char *path, int follow_links,
   }
   /* M6 launch plumbing: the virtual maps file exists for access()/stat()
      (the host trace shows access("/proc/self/maps", F_OK) before the open). */
-  if (fs_streq(path, "/proc/self/maps")) {
+  if (fs_streq(path, "/proc/self/maps") ||
+      linux_procfs_is_pid_maps(p, path)) {
     k_stat_fill(st, K_DEV_PROCFS, 1, K_S_IFREG | 0444, 0);
     return 0;
   }
@@ -3069,25 +3223,79 @@ int file_stat_path_ex(struct process *p, const char *path, int follow_links,
     uint32_t sm = 0;
     uint64_t sino = 0;
     int64_t ssz = 0;
-    if (linux_sysfs_drm_stat(path, follow_links, &sm, &sino, &ssz)) {
+    if (linux_sysfs_drm_stat(path, follow, &sm, &sino, &ssz)) {
       k_stat_fill(st, K_DEV_PROCFS, sino, sm, (long)ssz);
       return 0;
     }
   }
-  if (proc_info_is_file(path)) {
+  if (proc_info_is_file(path) || linux_procfs_is_file(p, path, 0)) {
     k_stat_fill(st, K_DEV_PROCFS, 4, K_S_IFREG | 0444, 0);
     return 0;
   }
-  if (proc_info_is_dir(path)) {
+  if (proc_info_is_dir(path) || linux_procfs_is_dir(p, path)) {
     k_stat_fill(st, K_DEV_PROCFS, 5, K_S_IFDIR | 0555, 0);
     return 0;
   }
+  /* Virtual /dev/fd -> /proc/self/fd and /dev/stdin|stdout|stderr symlinks. */
+  if (fs_streq(path, "/dev/fd")) {
+    if (!follow) {
+      k_stat_fill(st, K_DEV_DEVFS, 10, K_S_IFLNK | 0777, 13);
+      return 0;
+    }
+    k_stat_fill(st, K_DEV_PROCFS, 2, K_S_IFDIR | 0555, 0);
+    return 0;
+  }
+  if (fs_streq(path, "/dev/stdin") || fs_streq(path, "/dev/stdout") ||
+      fs_streq(path, "/dev/stderr")) {
+    int sfd = fs_streq(path, "/dev/stdin") ? 0
+              : (fs_streq(path, "/dev/stdout") ? 1 : 2);
+    if (!follow) {
+      k_stat_fill(st, K_DEV_DEVFS, 11u + (unsigned long)sfd,
+                  K_S_IFLNK | 0777, 15);
+      return 0;
+    }
+    int ferr = 0;
+    if (file_stat_fd(p, sfd, st, &ferr) == 0) return 0;
+    k_stat_fill(st, K_DEV_DEVFS, 1, K_S_IFCHR | 0666, 0);
+    st->st_rdev = K_RDEV_CONSOLE;
+    return 0;
+  }
+  if (path[0] == '/' && path[1] == 'd' && path[2] == 'e' && path[3] == 'v' &&
+      path[4] == '/' && path[5] == 'f' && path[6] == 'd' && path[7] == '/') {
+    const char *np = path + 8;
+    if (*np >= '0' && *np <= '9') {
+      unsigned v = 0;
+      int ok = 1;
+      for (; *np; np++) {
+        if (*np < '0' || *np > '9') { ok = 0; break; }
+        v = v * 10u + (unsigned)(*np - '0');
+        if (v > 100000u) { ok = 0; break; }
+      }
+      if (ok) {
+        int ferr = 0;
+        if (file_stat_fd(p, (int)v, st, &ferr) == 0) return 0;
+        *errp = ENOENT;
+        return -1;
+      }
+    }
+  }
   /* M2 stdio: the device nodes exist to stat()/access() too, not only to
      open().  Linux reports /dev/console and /dev/null as char devices. */
-  if (fs_streq(path, "/dev/console") || fs_streq(path, "/dev/null")) {
+  if (fs_streq(path, "/dev/console") || fs_streq(path, "/dev/tty") ||
+      fs_streq(path, "/dev/null")) {
     k_stat_fill(st, K_DEV_DEVFS, fs_streq(path, "/dev/null") ? 2 : 1,
-                K_S_IFCHR | 0644, 0);
+                K_S_IFCHR | 0666, 0);
     st->st_rdev = fs_streq(path, "/dev/null") ? K_RDEV_NULL : K_RDEV_CONSOLE;
+    return 0;
+  }
+  if (fs_streq(path, "/dev/zero")) {
+    k_stat_fill(st, K_DEV_DEVFS, 6, K_S_IFCHR | 0666, 0);
+    st->st_rdev = (1u << 8) | 5u;
+    return 0;
+  }
+  if (fs_streq(path, "/dev/urandom") || fs_streq(path, "/dev/random")) {
+    k_stat_fill(st, K_DEV_DEVFS, 3, K_S_IFCHR | 0666, 0);
+    st->st_rdev = K_RDEV_URANDOM;
     return 0;
   }
   if (fs_streq(path, "/dev/hbrdp")) {
@@ -3120,14 +3328,6 @@ int file_stat_path_ex(struct process *p, const char *path, int follow_links,
       return 0;
     }
   }
-  /* AD-9 (M6): Unity resolves its executable with
-       realpath("/proc/self/exe", buf)
-     and glibc's realpath lstat()s every component.  Without these entries it
-     fails at "/proc" with ENOENT and the player prints
-       "Error 2 encountered while resolving executable path".
-     /proc/self is presented as a directory (a procfs could; the kernel has no
-     per-pid directory to point a self->pid link at yet) and the links below it
-     are symlinks whose targets readlink() already answers. */
   if (fs_streq(path, "/proc") || fs_streq(path, "/proc/self") ||
       fs_streq(path, "/proc/self/fd")) {
     k_stat_fill(st, K_DEV_PROCFS, 2, K_S_IFDIR | 0555, 0);
@@ -3146,12 +3346,21 @@ int file_stat_path_ex(struct process *p, const char *path, int follow_links,
     k_stat_fill(st, K_DEV_PROCFS, 3, K_S_IFLNK | 0777, n);
     return 0;
   }
-  int rc = vfs_stat(path, 1, st);
+  int rc = vfs_stat(path, follow, st);
   if (rc != 0) {
+    if (fs_streq(path, "/dev")) {
+      k_stat_fill(st, K_DEV_DEVFS, 1, K_S_IFDIR | 0755, 0);
+      return 0;
+    }
     *errp = -rc;
     return -1;
   }
   return 0;
+}
+
+int file_stat_path(struct process *p, const char *path, struct k_stat *st,
+                   int *errp) {
+  return file_stat_path_ex(p, path, 1, st, errp);
 }
 
 /**
@@ -3192,6 +3401,14 @@ int file_close(struct process *cur, int fd) {
     spinlock_release_irqrestore(&proc_lock, cflags);
   }
 
+  /* Gate C2 (epoll(7) Q6): auto-remove the closed (fd, g_fd) pair from this
+   * process's epoll interest lists BEFORE g_fd's refcount drops and can be
+   * recycled, so reusing `fd` immediately never returns a stale -EEXIST. */
+  {
+    extern void lt_epoll_on_fd_close(struct process *p, int fd, int g_fd);
+    lt_epoll_on_fd_close(cur, fd, g_fd);
+  }
+
   struct file *f = gfile(g_fd);
   FS_SLOT_CHECK(f);
   /* L57: who closed which fd, and which file description it named. */
@@ -3211,6 +3428,9 @@ int file_close(struct process *cur, int fd) {
   void *drm_priv = 0;
   void *hbrdp_priv = 0;
   int snd_last = -1; /* C4-audio: ALSA minor whose last reference went away */
+  int inotify_last = -1; /* Gate C2: inotify slot released outside f->lock */
+  char close_write_path[384];
+  close_write_path[0] = '\0';
 
   /* SEC-OBS-B (security-plan.md observation B): pipe/usock close wakes
    * blocked peers, which takes proc_lock — and the documented order is
@@ -3237,6 +3457,15 @@ int file_close(struct process *cur, int fd) {
     vm_object_unref(f->memfd.obj); /* one instance ref goes away (S4) */
   if (f->ref_count == 0) {
     desc_last = 1;
+    if ((f->type == FILE_TYPE_EXT2 || f->type == FILE_TYPE_TMPFS ||
+         f->type == FILE_TYPE_FAT16 || f->type == FILE_TYPE_NFS) &&
+        ((f->open_flags & 3u) == 1u || (f->open_flags & 3u) == 2u) &&
+        f->path[0] == '/') {
+      int ci = 0;
+      for (; f->path[ci] && ci < (int)sizeof(close_write_path) - 1; ci++)
+        close_write_path[ci] = f->path[ci];
+      close_write_path[ci] = '\0';
+    }
     if (f->type == FILE_TYPE_TIMERFD) {
       extern void lt_timerfd_release(int slot);
       lt_timerfd_release(f->timerfd.slot);
@@ -3254,6 +3483,10 @@ int file_close(struct process *cur, int fd) {
     } else if (f->type == FILE_TYPE_SIGNALFD) {
       extern void l_signalfd_count(int delta);
       l_signalfd_count(-1); /* C1-k6 */
+    } else if (f->type == FILE_TYPE_INOTIFY) {
+      inotify_last = f->inotify.slot;
+    } else if (f->type == FILE_TYPE_PIDFD) {
+      __atomic_fetch_sub(&g_pidfd_live, 1, __ATOMIC_ACQ_REL);
     } else if (f->type == FILE_TYPE_NTSYNC) {
       ntsync_file_release(f); /* C2-ntsync: takes only the driver's lock */
     } else if (f->type == FILE_TYPE_SOCKET) {
@@ -3273,6 +3506,13 @@ int file_close(struct process *cur, int fd) {
     f->type = FILE_TYPE_EMPTY;
   }
   ylock_release(&f->lock);
+
+  if (inotify_last >= 0) {
+    extern void l_inotify_release(int slot);
+    l_inotify_release(inotify_last);
+  }
+  if (close_write_path[0] == '/')
+    vfs_notify_event(close_write_path, VFS_EV_CLOSE_WRITE, 0);
 
   if (pp) pipe_close(pp, bend);
   else if (uu) usock_close(uu, bend);
@@ -3404,6 +3644,9 @@ void fs_close_global(int g_fd) {
   int drm_kind = NV_DRM_FD_NONE;
   void *drm_priv = 0;
   void *hbrdp_priv = 0;
+  int inotify_last = -1;
+  char close_write_path[384];
+  close_write_path[0] = '\0';
 
   ylock_acquire(&f->lock);
   if (f->type == FILE_TYPE_EMPTY) {
@@ -3425,7 +3668,22 @@ void fs_close_global(int g_fd) {
   int desc_last = 0;
   if (f->ref_count == 0) {
     desc_last = 1;
-    if (f->vfs_mnt) {
+    if ((f->type == FILE_TYPE_EXT2 || f->type == FILE_TYPE_TMPFS ||
+         f->type == FILE_TYPE_FAT16 || f->type == FILE_TYPE_NFS) &&
+        ((f->open_flags & 3u) == 1u || (f->open_flags & 3u) == 2u) &&
+        f->path[0] == '/') {
+      int ci = 0;
+      for (; f->path[ci] && ci < (int)sizeof(close_write_path) - 1; ci++)
+        close_write_path[ci] = f->path[ci];
+      close_write_path[ci] = '\0';
+    }
+    if (f->type == FILE_TYPE_TIMERFD) {
+      extern void lt_timerfd_release(int slot);
+      lt_timerfd_release(f->timerfd.slot);
+    } else if (f->type == FILE_TYPE_EPOLL) {
+      extern void lt_epoll_release(int slot);
+      lt_epoll_release(f->epollfd.slot);
+    } else if (f->vfs_mnt) {
       if (f->vfs_mnt->ops && f->vfs_mnt->ops->close) {
         (void)f->vfs_mnt->ops->close(f->vfs_mnt, f);
       }
@@ -3436,6 +3694,10 @@ void fs_close_global(int g_fd) {
     } else if (f->type == FILE_TYPE_SIGNALFD) {
       extern void l_signalfd_count(int delta);
       l_signalfd_count(-1); /* C1-k6 */
+    } else if (f->type == FILE_TYPE_INOTIFY) {
+      inotify_last = f->inotify.slot;
+    } else if (f->type == FILE_TYPE_PIDFD) {
+      __atomic_fetch_sub(&g_pidfd_live, 1, __ATOMIC_ACQ_REL);
     } else if (f->type == FILE_TYPE_NTSYNC) {
       ntsync_file_release(f); /* C2-ntsync: takes only the driver's lock */
     } else if (f->type == FILE_TYPE_SOCKET) {
@@ -3454,6 +3716,12 @@ void fs_close_global(int g_fd) {
     f->type = FILE_TYPE_EMPTY;
   }
   ylock_release(&f->lock);
+  if (inotify_last >= 0) {
+    extern void l_inotify_release(int slot);
+    l_inotify_release(inotify_last);
+  }
+  if (close_write_path[0] == '/')
+    vfs_notify_event(close_write_path, VFS_EV_CLOSE_WRITE, 0);
   /* cp/ext2b: the description's OFD / flock locks die with it. */
   if (desc_last) vfs_lock_release_desc(g_fd + 1);
 
@@ -3718,7 +3986,14 @@ int file_read(struct process *cur, int fd, void *buf, int size, struct trap_fram
   } else if (f->type == FILE_TYPE_PROCMAPS) {
     return file_read_maps(cur, f, (char *)buf, size);
   } else if (f->type == FILE_TYPE_PROCINFO) {
-    return file_read_procinfo(f, (char *)buf, size);
+    return file_read_procinfo(cur, f, (char *)buf, size);
+  } else if (f->type == FILE_TYPE_PROCFD || f->type == FILE_TYPE_PROCTASK) {
+    return -EISDIR;
+  } else if (f->type == FILE_TYPE_DEVZERO) {
+    if (size <= 0) return 0;
+    volatile uint8_t *z = (volatile uint8_t *)buf;
+    for (int i = 0; i < size; i++) z[i] = 0;
+    return size;
   } else if (f->type == FILE_TYPE_DEVURANDO) {
     if (size <= 0) return 0;
     return net_get_random_bytes(buf, (uint32_t)size); /* never short */
@@ -3735,6 +4010,11 @@ int file_read(struct process *cur, int fd, void *buf, int size, struct trap_fram
   } else if (f->type == FILE_TYPE_SIGNALFD) {
     extern int l_signalfd_read(struct file *f, void *buf, int size);
     return l_signalfd_read(f, buf, size); /* C1-k6 */
+  } else if (f->type == FILE_TYPE_INOTIFY) {
+    extern int l_inotify_read(struct file *f, void *buf, int size);
+    return l_inotify_read(f, buf, size); /* Gate C2 */
+  } else if (f->type == FILE_TYPE_PIDFD) {
+    return -EINVAL;
   } else if (f->vfs_mnt && f->vfs_mnt->ops && f->vfs_mnt->ops->read) {
     int rr = f->vfs_mnt->ops->read(f->vfs_mnt, f, buf, size);
     if (f->type == FILE_TYPE_NFS && rr == -EIO) {
@@ -3794,6 +4074,9 @@ int file_available(struct process *cur, int fd) {
     /* IceWM M1: FIONREAD on a unix socket (Xtrans BytesReadable). */
     int a = usock_available(f->usock.ptr, f->usock.end);
     return a < 0 ? 0 : a;
+  } else if (f->type == FILE_TYPE_INOTIFY) {
+    extern int l_inotify_avail(int slot);
+    return l_inotify_avail(f->inotify.slot);
   } else if (f->type == FILE_TYPE_CONSOLE || f->type == FILE_TYPE_DEVNULL) {
     return 0; /* no input source: always at EOF */
   }
@@ -3910,8 +4193,8 @@ int file_write(struct process *cur, int fd, const void *buf, int size, struct tr
 
   struct file *f = gfile(g_fd);
   FS_SLOT_CHECK(f);
-  if (f->type == FILE_TYPE_DEVNULL) {
-    return size; /* /dev/null swallows any write, accepts it fully */
+  if (f->type == FILE_TYPE_DEVNULL || f->type == FILE_TYPE_DEVZERO) {
+    return size; /* /dev/null and /dev/zero swallow any write, accept fully */
   } else if (f->type == FILE_TYPE_DEVFB) {
     /* GB-167: pixel writes are accepted and counted; compositing them onto a
        window is the next child (the node has no surface to own yet). */
@@ -3951,9 +4234,15 @@ int file_write(struct process *cur, int fd, const void *buf, int size, struct tr
   } else if (f->type == FILE_TYPE_EVENTFD) {
     extern int l_eventfd_write(struct file *f, const void *buf, int size);
     return l_eventfd_write(f, buf, size);
+  } else if (f->type == FILE_TYPE_INOTIFY || f->type == FILE_TYPE_PIDFD) {
+    return -EINVAL;
   } else if (f->vfs_mnt && f->vfs_mnt->ops && f->vfs_mnt->ops->write) {
     int wr = f->vfs_mnt->ops->write(f->vfs_mnt, f, buf, size);
-    if (wr > 0) vfs_dcache_invalidate_file(f->vfs_mnt, f->path);
+    if (wr > 0) {
+      vfs_dcache_invalidate_file(f->vfs_mnt, f->path);
+      if (f->type == FILE_TYPE_FAT16 && f->path[0] == '/')
+        vfs_notify_event(f->path, VFS_EV_MODIFY, 0);
+    }
     return wr;
   } else if (f->type == FILE_TYPE_PIPE) {
     if (f->pipe.end != 1) {
@@ -4021,12 +4310,19 @@ int file_fd_pipe_wend(struct process *cur, int fd) {
 
 /* C1-k4: one fd's poll answer (revents for `events`) for epoll_wait, which
  * walks its own interest list instead of building a pollfd array. */
-int file_poll_fd(struct process *p, int fd, short events) {
-  p = process_group(p);
-  int r = 0, w = 0, e = 0, hup = 0;
-  if (!p || fd < 0 || fd >= MAX_OPEN_FDS || f1_probe_fd(p, fd, &r, &w, &e, &hup) != 0)
+int file_poll_fd_ex(struct process *p, int fd, short events,
+                    uint32_t *rx_gen, uint32_t *tx_gen) {
+  int r = 0, w = 0, e = 0, hup = 0, rdhup = 0;
+  if (!p || fd < 0 || fd >= MAX_OPEN_FDS ||
+      f1_probe_fd_ex(p, fd, &r, &w, &e, &hup, &rdhup, rx_gen, tx_gen) != 0)
     return K_POLLNVAL;
-  return ipc_poll_map(r, w, e, hup, events);
+  int rv = ipc_poll_map(r, w, e, hup, events);
+  if (rdhup && (events & K_POLLRDHUP)) rv |= K_POLLRDHUP;
+  return rv;
+}
+
+int file_poll_fd(struct process *p, int fd, short events) {
+  return file_poll_fd_ex(p, fd, events, 0, 0);
 }
 
 /* C1-k4: does `fd` notify poll_notify() on every readiness change?  A poll
@@ -4036,10 +4332,15 @@ int file_fd_notifies(struct process *p, int fd) {
   if (!p || fd < 0 || fd >= MAX_OPEN_FDS) return 1; /* POLLNVAL: static */
   int g_fd = p->open_fds[fd];
   if (g_fd < 0 || g_fd >= MAX_GLOBAL_FILES) return 1;
-  int t = gfile(g_fd)->type;
+  struct file *f = gfile(g_fd);
+  int t = f->type;
+  if (t == FILE_TYPE_SOCKET)
+    return f->socket.pcb && f->socket.pcb->state != SOCKET_SYN_SENT;
   return t == FILE_TYPE_PIPE || t == FILE_TYPE_UNIXSOCK ||
          t == FILE_TYPE_EVENTFD || t == FILE_TYPE_DEVNULL ||
-         t == FILE_TYPE_SIGNALFD || t == FILE_TYPE_HBRDP; /* C1-k6: process_signal notifies */
+         t == FILE_TYPE_DEVZERO || t == FILE_TYPE_SIGNALFD ||
+         t == FILE_TYPE_INOTIFY || t == FILE_TYPE_PIDFD ||
+         t == FILE_TYPE_TIMERFD || t == FILE_TYPE_HBRDP;
 }
 
 /**
@@ -4179,6 +4480,208 @@ int file_signalfd_set_mask(struct process *p, int fd, uint64_t mask) {
   if (f->type != FILE_TYPE_SIGNALFD) return -EINVAL;
   __atomic_store_n(&f->sigfd.mask, mask, __ATOMIC_SEQ_CST);
   return fd;
+}
+
+/* Gate C2: an inotify(7) instance fd.  Instance/watch state lives in
+ * linux_compat_inotify.c; the fd and global file slot live here. */
+int file_inotify_create(struct process *cur, int flags) {
+  extern int l_inotify_new(int flags);
+  extern void l_inotify_release(int slot);
+  cur = process_group(cur);
+  if (!cur || cur->num_open_fds >= MAX_OPEN_FDS) return -EMFILE;
+  int slot = l_inotify_new(flags);
+  if (slot < 0) return slot;
+  struct file *f = file_alloc();
+  if (!f) { l_inotify_release(slot); return -ENFILE; }
+  f->type = FILE_TYPE_INOTIFY;
+  f->inotify.slot = slot;
+  f->open_flags = 0x0 | ((uint32_t)flags & 0x800); /* O_RDONLY [| O_NONBLOCK] */
+  f->path[0] = '\0';
+  int ufd = fd_install_cloexec(cur, f, (flags & 0x80000) != 0);
+  if (ufd < 0) {
+    f->type = FILE_TYPE_EMPTY;
+    f->ref_count = 0;
+    l_inotify_release(slot);
+    return -EMFILE;
+  }
+  return ufd;
+}
+
+int file_inotify_slot(struct process *p, int fd) {
+  p = process_group(p);
+  if (!p || fd < 0 || fd >= MAX_OPEN_FDS) return -EBADF;
+  int g = p->open_fds[fd];
+  if (g < 0 || g >= MAX_GLOBAL_FILES) return -EBADF;
+  struct file *f = gfile(g);
+  if (f->type == FILE_TYPE_EMPTY || f->type == FILE_TYPE_UNINIT) return -EBADF;
+  if (f->type != FILE_TYPE_INOTIFY) return -EINVAL;
+  return f->inotify.slot;
+}
+
+/* Gate C1/C2: pidfd(2) creation and lookup.  Always O_CLOEXEC per Linux ABI. */
+int file_pidfd_create(struct process *cur, int target_pid, int flags) {
+  cur = process_group(cur);
+  if (!cur || cur->num_open_fds >= MAX_OPEN_FDS) return -EMFILE;
+  if (target_pid <= 0 || target_pid >= MAX_PROCESSES) return -EINVAL;
+  struct file *f = file_alloc();
+  if (!f) return -ENFILE;
+  f->type = FILE_TYPE_PIDFD;
+  f->pidfd.pid = target_pid;
+  f->pidfd.seq = process_slot_seq(target_pid);
+  f->open_flags = (uint32_t)(flags & 0x800); /* PIDFD_NONBLOCK == O_NONBLOCK */
+  f->path[0] = '\0';
+  int ufd = fd_install_cloexec(cur, f, 1);
+  if (ufd < 0) {
+    f->type = FILE_TYPE_EMPTY;
+    f->ref_count = 0;
+    return -EMFILE;
+  }
+  __atomic_fetch_add(&g_pidfd_live, 1, __ATOMIC_ACQ_REL);
+  return ufd;
+}
+
+int file_pidfd_pid(struct process *p, int fd, uint32_t *seq_out) {
+  p = process_group(p);
+  if (!p || fd < 0 || fd >= MAX_OPEN_FDS) return -EBADF;
+  int g = p->open_fds[fd];
+  if (g < 0 || g >= MAX_GLOBAL_FILES) return -EBADF;
+  struct file *f = gfile(g);
+  if (f->type == FILE_TYPE_EMPTY || f->type == FILE_TYPE_UNINIT) return -EBADF;
+  if (f->type != FILE_TYPE_PIDFD) return -EINVAL;
+  if (seq_out) *seq_out = f->pidfd.seq;
+  return f->pidfd.pid;
+}
+
+int file_fd_type(struct process *p, int fd) {
+  p = process_group(p);
+  if (!p || fd < 0 || fd >= MAX_OPEN_FDS) return -EBADF;
+  int g = p->open_fds[fd];
+  if (g < 0 || g >= MAX_GLOBAL_FILES) return -EBADF;
+  struct file *f = gfile(g);
+  if (f->type == FILE_TYPE_EMPTY || f->type == FILE_TYPE_UNINIT) return -EBADF;
+  return (int)f->type;
+}
+
+int file_fd_gfd(struct process *p, int fd) {
+  p = process_group(p);
+  if (!p || fd < 0 || fd >= MAX_OPEN_FDS) return -1;
+  int g = p->open_fds[fd];
+  if (g < 0 || g >= MAX_GLOBAL_FILES) return -1;
+  struct file *f = gfile(g);
+  if (f->type == FILE_TYPE_EMPTY || f->type == FILE_TYPE_UNINIT) return -1;
+  return g;
+}
+
+int file_read_kbuf(struct process *p, int fd, void *kbuf, int len,
+                   int64_t *off, struct trap_frame *tf) {
+  if (len <= 0) return 0;
+  if (off && *off < 0) return -EINVAL;
+  struct process *pg = process_group(p);
+  if (!pg || fd < 0 || fd >= MAX_OPEN_FDS) return -EBADF;
+  int g = pg->open_fds[fd];
+  if (g < 0 || g >= MAX_GLOBAL_FILES) return -EBADF;
+  struct file *f = gfile(g);
+  if (f->type == FILE_TYPE_EMPTY || f->type == FILE_TYPE_UNINIT) return -EBADF;
+  if (f->type == FILE_TYPE_TMPFS)
+    return tmpfs_read_kbuf(f, kbuf, len, off);
+  if (f->type == FILE_TYPE_MEMFD) {
+    ylock_acquire(&f->lock);
+    uint64_t at = off ? (uint64_t)*off : f->memfd.cursor;
+    int r = tmpfs_obj_read_kbuf(f->memfd.obj, at, kbuf, len);
+    if (r > 0) {
+      if (off) *off = (int64_t)(at + (uint64_t)r);
+      else f->memfd.cursor = at + (uint64_t)r;
+    }
+    ylock_release(&f->lock);
+    return r;
+  }
+  if (off) {
+    if (f->vfs_mnt && f->vfs_mnt->ops && f->vfs_mnt->ops->pread) {
+      int r = f->vfs_mnt->ops->pread(f->vfs_mnt, f, kbuf, len, *off);
+      if (r > 0) *off += r;
+      return r;
+    }
+    int err = 0, r = 0;
+    ylock_acquire(&f->pos_lock);
+    int64_t saved = file_seek(pg, fd, 0, 1, &err);
+    if (saved < 0) r = -err;
+    else if (file_seek(pg, fd, *off, 0, &err) < 0) r = -err;
+    else {
+      r = file_read(p, fd, kbuf, len, tf);
+      if (r > 0) *off += r;
+    }
+    if (saved >= 0) file_seek(pg, fd, saved, 0, &err);
+    ylock_release(&f->pos_lock);
+    return r;
+  }
+  return file_read(p, fd, kbuf, len, tf);
+}
+
+int file_write_kbuf(struct process *p, int fd, const void *kbuf, int len,
+                    int64_t *off, struct trap_frame *tf) {
+  if (len <= 0) return 0;
+  if (off && *off < 0) return -EINVAL;
+  struct process *pg = process_group(p);
+  if (!pg || fd < 0 || fd >= MAX_OPEN_FDS) return -EBADF;
+  int g = pg->open_fds[fd];
+  if (g < 0 || g >= MAX_GLOBAL_FILES) {
+    if (!off && (fd == 1 || fd == 2)) {
+      extern void cons_user_write(uint64_t who, const char *s, int n);
+      struct process *me = current_process();
+      if (!me) me = p;
+      cons_user_write(me ? (uint64_t)(uint32_t)me->pid + 1 : 0,
+                      (const char *)kbuf, len);
+      return len;
+    }
+    return -EBADF;
+  }
+  struct file *f = gfile(g);
+  if (f->type == FILE_TYPE_EMPTY || f->type == FILE_TYPE_UNINIT) return -EBADF;
+  if (f->type == FILE_TYPE_TMPFS)
+    return tmpfs_write_kbuf(f, kbuf, len, off);
+  if (f->type == FILE_TYPE_MEMFD) {
+    ylock_acquire(&f->lock);
+    uint64_t at = off ? (uint64_t)*off : f->memfd.cursor;
+    int r = tmpfs_obj_write_kbuf(f->memfd.obj, at, kbuf, len);
+    if (r > 0) {
+      if (off) *off = (int64_t)(at + (uint64_t)r);
+      else f->memfd.cursor = at + (uint64_t)r;
+    }
+    ylock_release(&f->lock);
+    return r;
+  }
+  if (f->type == FILE_TYPE_CONSOLE) {
+    if (off) return -ESPIPE;
+    extern void cons_user_write(uint64_t who, const char *s, int n);
+    struct process *me = current_process();
+    if (!me) me = p;
+    cons_user_write(me ? (uint64_t)(uint32_t)me->pid + 1 : 0,
+                    (const char *)kbuf, len);
+    return len;
+  }
+  if (off) {
+    if (f->vfs_mnt && f->vfs_mnt->ops && f->vfs_mnt->ops->pwrite) {
+      int r = f->vfs_mnt->ops->pwrite(f->vfs_mnt, f, kbuf, len, *off);
+      if (r > 0) {
+        vfs_dcache_invalidate_file(f->vfs_mnt, f->path);
+        *off += r;
+      }
+      return r;
+    }
+    int err = 0, r = 0;
+    ylock_acquire(&f->pos_lock);
+    int64_t saved = file_seek(pg, fd, 0, 1, &err);
+    if (saved < 0) r = -err;
+    else if (file_seek(pg, fd, *off, 0, &err) < 0) r = -err;
+    else {
+      r = file_write(p, fd, kbuf, len, tf);
+      if (r > 0) *off += r;
+    }
+    if (saved >= 0) file_seek(pg, fd, saved, 0, &err);
+    ylock_release(&f->pos_lock);
+    return r;
+  }
+  return file_write(p, fd, kbuf, len, tf);
 }
 
 /* L49: an epoll instance's fd. */
@@ -4809,7 +5312,9 @@ int fs_msg_ref_gfd(int gfd) {
     return -EBADF;
   }
   f->ref_count++;
-  if (f->type == FILE_TYPE_PIPE) {
+  if (f->type == FILE_TYPE_MEMFD) {
+    vm_object_ref(f->memfd.obj); /* Gate C2/C7: match file_close/fs_close_global unref */
+  } else if (f->type == FILE_TYPE_PIPE) {
     pipe_reopen(f->pipe.ptr, f->pipe.end);
   } else if (f->type == FILE_TYPE_UNIXSOCK) {
     usock_reopen(f->usock.ptr, f->usock.end);
@@ -4901,11 +5406,13 @@ int file_sendmsg(struct process *p, int fd, uint64_t umsg, int flags) {
   int is_stream = usock_type(f->usock.ptr) == K_UNIX_STREAM;
   int nfds = 0;
   int fds_user[K_IPC_MAX_FDS];
+  int has_cred = 0;
+  struct k_ucred send_cred = {0, 0, 0};
   if (msg.controllen > 0) {
     if (msg.control == 0) return -EINVAL;
     if (msg.controllen > K_IPC_CTRL_MAX) return -EINVAL;
-    /* cp/sys: STREAM carries SCM_RIGHTS too (unix.c fd records); Wine
-       passes every handle's fd over its SOCK_STREAM server connection. */
+    /* cp/sys + Gate C2: STREAM/DGRAM/SEQPACKET carry SCM_RIGHTS and/or
+       SCM_CREDENTIALS. */
     uint8_t ctrl[K_IPC_CTRL_MAX];
     if (!fs_copy_in(ctrl, msg.control, msg.controllen)) return -EFAULT;
     struct ipc_cmsg_fds parsed;
@@ -4913,6 +5420,52 @@ int file_sendmsg(struct process *p, int fd, uint64_t umsg, int flags) {
     if (cr != 0) return cr;
     nfds = parsed.nfds;
     for (int i = 0; i < nfds; i++) fds_user[i] = parsed.fds[i];
+    if (parsed.has_cred) {
+      extern int linux_ns_getpid(struct process *p) __attribute__((weak));
+      extern int linux_ns_resolve_pid(struct process *caller, int vpid)
+          __attribute__((weak));
+      extern int linux_ns_to_kuid(struct process *p, uint32_t uid,
+                                  uint32_t *kuid_out) __attribute__((weak));
+      extern int linux_ns_to_kgid(struct process *p, uint32_t gid,
+                                  uint32_t *kgid_out) __attribute__((weak));
+      extern int linux_ns_in_init_userns(struct process *p)
+          __attribute__((weak));
+      extern int linux_cred_capable(struct process *p, int cap)
+          __attribute__((weak));
+      struct k_ucred real;
+      usock_capture_current_cred(&real);
+      if (parsed.cred.pid < 0) return -EINVAL;
+      int in_init_u = !linux_ns_in_init_userns || linux_ns_in_init_userns(p);
+      int cap_admin = in_init_u && linux_cred_capable &&
+                      linux_cred_capable(p, 21 /* CAP_SYS_ADMIN */);
+      int cap_setuid = in_init_u && linux_cred_capable &&
+                       linux_cred_capable(p, 7 /* CAP_SETUID */);
+      int cap_setgid = in_init_u && linux_cred_capable &&
+                       linux_cred_capable(p, 6 /* CAP_SETGID */);
+      int my_vpid = linux_ns_getpid ? linux_ns_getpid(p) : real.pid;
+      int32_t host_pid = real.pid;
+      if (parsed.cred.pid != my_vpid) {
+        if (!cap_admin) return -EPERM;
+        if (linux_ns_resolve_pid) {
+          int rp = linux_ns_resolve_pid(p, parsed.cred.pid);
+          host_pid = (rp > 0) ? (int32_t)rp : parsed.cred.pid;
+        } else {
+          host_pid = parsed.cred.pid;
+        }
+      }
+      uint32_t host_uid = parsed.cred.uid;
+      if (linux_ns_to_kuid && linux_ns_to_kuid(p, parsed.cred.uid, &host_uid) != 0)
+        return -EPERM;
+      if (host_uid != real.uid && !cap_setuid && !cap_admin) return -EPERM;
+      uint32_t host_gid = parsed.cred.gid;
+      if (linux_ns_to_kgid && linux_ns_to_kgid(p, parsed.cred.gid, &host_gid) != 0)
+        return -EPERM;
+      if (host_gid != real.gid && !cap_setgid && !cap_admin) return -EPERM;
+      send_cred.pid = host_pid;
+      send_cred.uid = host_uid;
+      send_cred.gid = host_gid;
+      has_cred = 1;
+    }
   }
   if (!is_stream && total > K_UNIX_MSG_MAX) return -EMSGSIZE;
   /* cp/sys: Linux sends nothing for a zero-length STREAM sendmsg, fds
@@ -4937,8 +5490,9 @@ int file_sendmsg(struct process *p, int fd, uint64_t umsg, int flags) {
 
   {
     int nonblock = (flags & K_MSG_DONTWAIT) != 0;
-    int r = usock_send_msg(f->usock.ptr, f->usock.end, iov,
-                           (int)msg.iovlen, total, gfds, nfds, nonblock);
+    int r = usock_send_msg_ex(f->usock.ptr, f->usock.end, iov,
+                              (int)msg.iovlen, total, gfds, nfds,
+                              has_cred ? &send_cred : 0, has_cred, nonblock);
     if (r < 0) {
       err = r;
       goto release; /* not enqueued: refs never transferred */
@@ -4970,27 +5524,57 @@ int file_recvmsg(struct process *p, int fd, uint64_t umsg, int flags) {
   int ir = f1_copy_iovs(&msg, iov, &cap);
   if (ir != 0) return ir;
 
-  /* Control buffer: how many whole fds fit?  A NULL/absent buffer means
-   * arrived fds are truncated (MSG_CTRUNC) and closed (§4.2 step 3). */
+  int peek = (flags & K_MSG_PEEK) != 0;
+  int want_cred = usock_get_passcred(f->usock.ptr, f->usock.end);
+
+  /* Control buffer: reserve CMSG_SPACE(12) = 32 bytes for SCM_CREDENTIALS
+   * first when SO_PASSCRED is enabled, then compute how many whole fds fit in
+   * the remaining buffer. */
   uint32_t maxfds = 0;
   if (msg.control != 0 && msg.controllen > 0) {
     if (msg.controllen > K_IPC_CTRL_MAX) return -EINVAL;
-    maxfds = ipc_cmsg_fit((uint32_t)msg.controllen, K_IPC_MAX_FDS);
+    uint32_t avail_for_fds = (uint32_t)msg.controllen;
+    if (want_cred) {
+      uint32_t cspace = ipc_cmsg_cred_space();
+      avail_for_fds = (avail_for_fds >= cspace) ? (avail_for_fds - cspace) : 0;
+    }
+    maxfds = ipc_cmsg_fit(avail_for_fds, K_IPC_MAX_FDS);
   }
 
   int nonblock = (flags & K_MSG_DONTWAIT) != 0;
   int cmsg_cloexec = (flags & K_MSG_CMSG_CLOEXEC) != 0;
-  int got = 0, trunc = 0, nfds = 0, ctrunc = 0;
+  int got = 0, trunc = 0, nfds = 0, ctrunc = 0, got_cred = 0;
   int fds_user[K_IPC_MAX_FDS];
-  int r = usock_recv_msg(f->usock.ptr, f->usock.end, iov,
-                         (int)msg.iovlen, cap, &got, &trunc, fds_user,
-                         (int)maxfds, &nfds, &ctrunc, nonblock, cmsg_cloexec);
+  struct k_ucred recv_cred = {0, 0, 0};
+  int r = usock_recv_msg_ex(f->usock.ptr, f->usock.end, iov,
+                            (int)msg.iovlen, cap, &got, &trunc, fds_user,
+                            (int)maxfds, &nfds, &recv_cred, &got_cred,
+                            &ctrunc, nonblock, cmsg_cloexec, peek);
   if (r < 0) return r;
 
   uint32_t out_controllen = 0;
+  uint8_t cbuf[K_IPC_CTRL_MAX];
+  if (want_cred && got_cred) {
+    fs_translate_ucred_for_receiver(p, &recv_cred);
+    uint32_t clen = ipc_cmsg_cred_len();
+    uint32_t cspace = ipc_cmsg_cred_space();
+    if (msg.control != 0 && msg.controllen >= clen) {
+      ipc_cmsg_emit_cred(cbuf, &recv_cred);
+      if (nfds > 0 || msg.controllen >= cspace) {
+        for (uint32_t z = clen; z < cspace; z++) cbuf[z] = 0;
+        out_controllen = cspace;
+      } else {
+        out_controllen = clen;
+      }
+    } else {
+      ctrunc = 1;
+    }
+  }
   if (nfds > 0) {
-    uint8_t cbuf[K_IPC_CTRL_MAX];
-    out_controllen = ipc_cmsg_emit(cbuf, fds_user, nfds);
+    uint32_t flen = ipc_cmsg_emit(cbuf + out_controllen, fds_user, nfds);
+    out_controllen += flen;
+  }
+  if (out_controllen > 0) {
     if (!fs_copy_out(msg.control, cbuf, out_controllen)) return -EFAULT;
   }
 
@@ -5005,6 +5589,33 @@ int file_recvmsg(struct process *p, int fd, uint64_t umsg, int flags) {
     return -EFAULT;
   return r; /* bytes copied (Linux AF_UNIX returns the copied count) */
 }
+
+/* Gate C2: MSG_PEEK on AF_UNIX for recv/recvfrom.  Materializes destination
+ * pages before taking usock->lock (matching file_read_user). */
+int file_unix_recv_peek(struct process *p, int fd, uint64_t ubuf, int len,
+                        int nonblock) {
+  if (len < 0) return -EINVAL;
+  struct process *pg = process_group(p);
+  int err = 0;
+  struct file *f = f1_msg_socket(pg, fd, &err);
+  if (!f) return err;
+  if (len == 0) return 0;
+  if (p && p->as && vm_range_ok(p, ubuf, (uint64_t)len, 1) != 0)
+    return -EFAULT;
+  return usock_recv_peek(f->usock.ptr, f->usock.end, (void *)(uintptr_t)ubuf,
+                         len, nonblock);
+}
+
+#ifdef KERNEL_MODE_UNIT_TEST
+struct usock *file_test_unix_get(struct process *p, int fd, int *end_out) {
+  struct process *pg = process_group(p);
+  int err = 0;
+  struct file *f = f1_msg_socket(pg, fd, &err);
+  if (!f) return 0;
+  if (end_out) *end_out = f->usock.end;
+  return f->usock.ptr;
+}
+#endif
 
 /* --- IceWM M1 (icewm.md section 4.1): named AF_UNIX stream sockets ------
  * bind/listen/accept4/connect/getsockname/getpeername/shutdown over the

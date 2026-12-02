@@ -180,7 +180,7 @@ static void test_process_thread_slot_reclaim(void) {
 
   /* Snapshot + poison every other slot: no FREE slot and no reclaimable
      tombstone survives except the ones this test creates. */
-  int saved[MAX_PROCESSES];
+  static int saved[MAX_PROCESSES];
   for (int i = 0; i < MAX_PROCESSES; i++) {
     saved[i] = -1;
     struct process *q = process_get_pcb(i);
@@ -947,7 +947,7 @@ static void test_loader_fail_fast_full_table(void) {
   /* Snapshot + poison every PCB slot so process_create_v2() must fail.
      Mirror the slot-reclaim test's poison fields (no stale block/AS
      pointers for the reclaim scan to touch). */
-  int saved[MAX_PROCESSES];
+  static int saved[MAX_PROCESSES];
   for (int i = 0; i < MAX_PROCESSES; i++) {
     saved[i] = -1;
     struct process *q = process_get_pcb(i);
@@ -1003,7 +1003,7 @@ static void test_lostwake_as_live_blocks_reclaim(void) {
   extern volatile uint64_t cpu_heartbeat_ms[MAX_CPUS];
   extern spinlock_t proc_lock;
 
-  int saved_state[MAX_PROCESSES];
+  static int saved_state[MAX_PROCESSES];
   for (int i = 0; i < MAX_PROCESSES; i++) {
     struct process *q = process_get_pcb(i);
     saved_state[i] = q ? q->state : PROC_STATE_FREE;
@@ -1081,7 +1081,7 @@ static void test_lostwake_stale_claim_reclaim(void) {
   extern spinlock_t proc_lock;
 
   /* Snapshot everything the test touches. */
-  int saved_state[MAX_PROCESSES];
+  static int saved_state[MAX_PROCESSES];
   for (int i = 0; i < MAX_PROCESSES; i++) {
     struct process *q = process_get_pcb(i);
     saved_state[i] = q ? q->state : PROC_STATE_FREE;
@@ -1197,7 +1197,7 @@ static void test_halted_claimer_is_not_live_work(void) {
   uart_puts("  Running test_halted_claimer_is_not_live_work...\n");
   extern volatile uint8_t cpu_halted[];
   const int k = 7;
-  int saved_state[MAX_PROCESSES];
+  static int saved_state[MAX_PROCESSES];
   int saved_claims[MAX_CPUS];
   uint8_t saved_halted[MAX_CPUS];
   for (int i = 0; i < MAX_PROCESSES; i++) {
@@ -2043,6 +2043,62 @@ static void test_kill_protection_and_cleanup(void) {
   pt_free_sysstat(sph, snp);
 }
 
+static void test_c2_high_process_scale(void) {
+  tests_run++;
+  uart_puts("  Running test_c2_high_process_scale...\n");
+
+  /* Verify high-slot PCB access across the full raised MAX_PROCESSES table. */
+  struct process *last = process_get_pcb(MAX_PROCESSES - 1);
+  ASSERT(last != 0);
+  EXPECT_EQ(last->pid, MAX_PROCESSES - 1);
+  EXPECT_EQ((last->open_fds != 0), 1);
+  EXPECT_EQ((process_get_pcb(MAX_PROCESSES) == 0), 1);
+
+#ifdef __x86_64__
+  EXPECT_EQ((MAX_PROCESSES >= 2048), 1);
+  enum { C2_SCALE_N = 900 };
+#else
+  enum { C2_SCALE_N = 80 };
+#endif
+
+  int free0 = process_free_slots();
+  int lid = process_create();
+  ASSERT(lid > 0);
+  struct process *leader = process_get_pcb(lid);
+  ASSERT(leader != 0);
+
+  static int tids[1024];
+  int created = 0;
+  for (int i = 0; i < C2_SCALE_N; i++) {
+    int tid = process_thread_create(leader, USER_VIRT_BASE + 0x100, (uint64_t)i,
+                                    USER_VIRT_STACK, 0);
+    if (tid < 0) break;
+    tids[created++] = tid;
+    struct process *tp = process_get_pcb(tid);
+    ASSERT(tp != 0);
+    EXPECT_EQ(tp->tgid, lid);
+    EXPECT_EQ(tp->is_thread, 1);
+  }
+  EXPECT_EQ(created, C2_SCALE_N);
+  EXPECT_EQ(leader->live_threads, 1 + created);
+
+  /* Verify pid_mask handles PIDs > 512 cleanly on x86_64. */
+  struct pid_mask pm;
+  pid_mask_zero(&pm);
+  for (int i = 0; i < created; i++) pid_mask_set(&pm, tids[i]);
+  for (int i = 0; i < created; i++)
+    EXPECT_EQ(pid_mask_test(&pm, tids[i]), 1);
+
+  for (int i = 0; i < created; i++) {
+    struct process *tp = process_get_pcb(tids[i]);
+    if (tp) tp->state = PROC_STATE_THREAD_DONE;
+    process_free(tids[i]);
+  }
+  leader->live_threads = 0;
+  process_free(lid);
+  EXPECT_EQ(process_free_slots(), free0);
+}
+
 void process_test_suite(void) {
   uart_puts("process_test_suite:\n");
   vm_arch_restore_kernel(); /* P1 (S5): v1-context tests run on the kernel table */
@@ -2080,6 +2136,7 @@ void process_test_suite(void) {
   test_sysstat_abi_and_memory();
   test_sysstat_cpu_window_math();
   test_kill_protection_and_cleanup();
+  test_c2_high_process_scale();
 }
 
 #endif // KERNEL_MODE_UNIT_TEST
