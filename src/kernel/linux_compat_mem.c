@@ -387,25 +387,11 @@ static int l_mem_munmap(struct process *p, struct trap_frame *tf) {
   if (!vm_range_is_user(as, addr, rlen))
     return l_ret(tf, -EINVAL);
 
-  /* Linux: "it is not an error if the range contains no mapped pages".  Start
-     at the first mapped page and let the range-remove take everything from
-     there -- it is split-aware and tolerant of holes inside the span.  P1:
-     found by region, not by walking a (possibly 64 GiB) hole page by page. */
-  uint64_t start = addr;
-  if (!vm_region_find(as, start)) {
-    struct vm_region *nr = vm_region_above(as, addr, rlen);
-    if (!nr || nr->base >= addr + rlen) return l_ret(tf, 0);
-    start = nr->base;
-  }
-  /* GB-308: unmap writes back, as Linux does -- and it must happen BEFORE
-     sys_munmap drops the region records, because the write-back walks them to
-     find each page's object and file offset.  This is l_mem_munmap specifically:
-     mremap shares the region_remove/return pairing and an earlier edit landed
-     there instead, where it never fired for an ordinary munmap (obj/jdk/
-     munmapwb5.log has no [WB] row although munmap plainly ran).  A failure
-     cannot be reported here (the unmap has succeeded), so it is dropped. */
+  /* Linux: "it is not an error if the range contains no mapped pages".
+     Write back any MAP_SHARED file pages first (through locked region
+     snapshots), then atomically check + zap + remove under vm_lock. */
   mem_writeback_range(p, addr, rlen, tf);
-  int rc = sys_munmap(start, addr + rlen - start);
+  int rc = vm_munmap_span_tolerant(process_group(p), addr, rlen);
   return l_ret(tf, rc == 0 ? 0 : rc);
 }
 
@@ -468,43 +454,58 @@ static int l_mem_mremap(struct process *p, struct trap_frame *tf) {
   if (!vm_range_is_user(as, old_addr, old_len))
     return l_ret(tf, -EFAULT);
 
-  struct vm_region *r = vm_region_find(as, old_addr);
-  if (!r || r->base > old_addr || r->base + r->len < old_addr + old_len)
+  struct vm_region snap;
+  if (!vm_region_snapshot(as, old_addr, &snap, 1))
+    return l_ret(tf, -EFAULT);
+  struct vm_object *obj = snap.obj;
+  if (snap.base > old_addr || snap.base + snap.len < old_addr + old_len) {
+    if (obj) vm_object_unref(obj);
     return l_ret(tf, -EFAULT); /* source not (wholly) inside one mapping */
+  }
 
-  /* Region attributes, copied out: the insert below can reallocate the array
-     and invalidate `r`. */
-  uint16_t prot = r->prot;
-  uint16_t kind = r->kind;
-  uint32_t rflags = r->flags;
-  struct vm_object *obj = r->obj;
-  uint64_t obj_off = r->obj_off + (old_addr - r->base);
-  uint64_t covered_end = r->base + r->len;
+  /* Region attributes copied under vm_lock (with obj ref held until out:). */
+  uint16_t prot = snap.prot;
+  uint16_t kind = snap.kind;
+  uint32_t rflags = snap.flags;
+  uint64_t obj_off = snap.obj_off + (old_addr - snap.base);
+  uint64_t covered_end = snap.base + snap.len;
+  int64_t ret = -EINVAL;
 
   /* cp/wine2: MREMAP_FIXED always moves (Linux), even at the same or a
      smaller size; only the non-FIXED call may shrink or grow in place. */
   int fixed = (flags & L_MREMAP_FIXED) != 0;
   if (!fixed && new_len <= old_len) {
     if (new_len < old_len) {
-      if (vm_unmap_span(as, old_addr + new_len, old_len - new_len) != 0)
-        return l_ret(tf, -EINVAL); /* C1-k4: zap + remove + shootdown */
+      if (vm_unmap_span(as, old_addr + new_len, old_len - new_len) != 0) {
+        ret = -EINVAL; /* C1-k4: zap + remove + shootdown */
+        goto out;
+      }
     }
-    return l_ret(tf, (int64_t)old_addr);
+    ret = (int64_t)old_addr;
+    goto out;
   }
 
   /* Grow: already inside the region (a merged neighbour), or extend into the
      adjacent free span.  vm_region_insert refuses any overlap, so a failed
      insert IS the "no room here" answer -- no separate probe needed. */
-  if (!fixed && old_addr + new_len <= covered_end) return l_ret(tf, (int64_t)old_addr);
+  if (!fixed && old_addr + new_len <= covered_end) {
+    ret = (int64_t)old_addr;
+    goto out;
+  }
   uint64_t ext = old_addr + new_len;
   uint64_t ins = (covered_end > old_addr + old_len) ? covered_end
                                                     : old_addr + old_len;
   int64_t ext_off = obj ? (int64_t)(obj_off + (ins - old_addr)) : 0;
   if (!fixed && vm_region_insert(as, ins, ext - ins, prot, kind, rflags, obj,
-                                 (uint64_t)ext_off) == 0)
-    return l_ret(tf, (int64_t)old_addr);
+                                 (uint64_t)ext_off) == 0) {
+    ret = (int64_t)old_addr;
+    goto out;
+  }
 
-  if (!(flags & L_MREMAP_MAYMOVE)) return l_ret(tf, -ENOMEM);
+  if (!(flags & L_MREMAP_MAYMOVE)) {
+    ret = -ENOMEM;
+    goto out;
+  }
 
   /* The copy below runs through the kernel's user-write path, which honours the
      mapping's protection, so a moved READ-ONLY mapping is installed writable
@@ -524,21 +525,23 @@ static int l_mem_mremap(struct process *p, struct trap_frame *tf) {
      this call then answered -ENOMEM with free space in the arena). */
   uint64_t dst;
   if (flags & L_MREMAP_FIXED) {
-    if (!new_addr || (new_addr & (LPG - 1))) return l_ret(tf, -EINVAL);
-    if (new_addr + new_len < new_addr) return l_ret(tf, -EINVAL);
-    if (new_addr < old_addr + old_len && old_addr < new_addr + new_len)
-      return l_ret(tf, -EINVAL); /* overlapping move: Linux refuses */
-    if (!l_fixed_ok(as, new_addr, new_len)) return l_ret(tf, -EINVAL);
+    if (!new_addr || (new_addr & (LPG - 1))) { ret = -EINVAL; goto out; }
+    if (new_addr + new_len < new_addr) { ret = -EINVAL; goto out; }
+    if (new_addr < old_addr + old_len && old_addr < new_addr + new_len) {
+      ret = -EINVAL; /* overlapping move: Linux refuses */
+      goto out;
+    }
+    if (!l_fixed_ok(as, new_addr, new_len)) { ret = -EINVAL; goto out; }
     l_zap_pages(as, new_addr, new_len);
     int frc = vm_region_install_fixed(as, new_addr, new_len, ins_prot, kind,
                                       rflags, obj, obj_off);
-    if (frc != 0) return l_ret(tf, frc);
+    if (frc != 0) { ret = frc; goto out; }
     dst = new_addr;
   } else {
     int hrc = vm_region_alloc_hole(as, USER_MMAP_BASE_V2, USER_MMAP_LIMIT_V2,
                                    new_len, ins_prot, kind, rflags, obj,
                                    obj_off, &dst);
-    if (hrc != 0) return l_ret(tf, hrc);
+    if (hrc != 0) { ret = hrc; goto out; }
   }
 
   uint64_t mv_len = old_len < new_len ? old_len : new_len; /* what moves */
@@ -547,7 +550,8 @@ static int l_mem_mremap(struct process *p, struct trap_frame *tf) {
     if (cr != 0) { /* undo, so a failed move never eats the source */
       l_zap_pages(as, dst, new_len);
       vm_region_remove(as, dst, new_len);
-      return l_ret(tf, cr);
+      ret = cr;
+      goto out;
     }
   } else if (rflags & VM_MAP_PRIVATE) {
     /* cp/wine2: a private object mapping carries its COW copies; pages that
@@ -555,12 +559,16 @@ static int l_mem_mremap(struct process *p, struct trap_frame *tf) {
     if (vm_mremap_carry_private(process_group(p), old_addr, dst, mv_len) < 0) {
       l_zap_pages(as, dst, new_len);
       vm_region_remove(as, dst, new_len);
-      return l_ret(tf, -ENOMEM);
+      ret = -ENOMEM;
+      goto out;
     }
   }
   if (restore_prot) (void)sys_mprotect(dst, new_len, prot);
   (void)vm_unmap_span(as, old_addr, old_len); /* C1-k4: + cross-CPU flush */
-  return l_ret(tf, (int64_t)dst);
+  ret = (int64_t)dst;
+out:
+  if (obj) vm_object_unref(obj);
+  return l_ret(tf, ret);
 }
 
 /* ---- GB-308: fsync(fd) flushes the MAPPING's pages ---------------------- */
@@ -577,28 +585,37 @@ static int l_mem_mremap(struct process *p, struct trap_frame *tf) {
 int l_mem_fsync_file(struct process *p, uint16_t cl, uint32_t sz,
                      struct trap_frame *tf) {
   struct addr_space *as = l_as(p);
-  if (!as || !as->regions) return 0;
+  if (!as) return 0;
   int bad = 0;
-  for (int i = 0; i < as->nr; i++) {
-    struct vm_region *r = &as->regions[i];
-    if (!r->obj || r->obj->kind != VM_OBJ_FILE) continue;
-    if (r->obj->file_start_cluster != cl || (uint32_t)r->obj->size != sz) continue;
-    if (!(r->flags & VM_MAP_SHARED) || !(r->prot & VM_PROT_WRITE)) continue;
-    for (uint64_t a = r->base; a < r->base + r->len; a += LPG) {
-      uint64_t off = r->obj_off + (a - r->base);
-      uint64_t pg = off & ~(uint64_t)(FRAME_SIZE - 1);
-      if (off >= r->obj->size) break;
-      /* cp-sync: resident pages only, through the direct map (see
-         mem_writeback_range). */
-      uint64_t fr = vm_object_peek(r->obj, pg);
-      if (!fr) continue;
-      uint32_t n = (uint32_t)((off - pg) + LPG > FRAME_SIZE ? FRAME_SIZE - (off - pg)
-                                                             : (uint64_t)LPG);
-      if (off + n > r->obj->size) n = (uint32_t)(r->obj->size - off);
-      int wr = file_writeback_fat16(p, cl, sz, (uint32_t)off,
-                                    (const void *)phys_to_virt(fr), n, tf);
-      if (wr != 0) bad = wr;
+  uint64_t cur = 0;
+  struct vm_region snap;
+  while (vm_region_next_snapshot(as, cur, ~0ULL, &snap, 1)) {
+    uint64_t rend = snap.base + snap.len;
+    if (rend <= cur) {
+      if (snap.obj) vm_object_unref(snap.obj);
+      break;
     }
+    if (snap.obj && snap.obj->kind == VM_OBJ_FILE &&
+        snap.obj->file_start_cluster == cl && (uint32_t)snap.obj->size == sz &&
+        (snap.flags & VM_MAP_SHARED) && (snap.prot & VM_PROT_WRITE)) {
+      for (uint64_t a = snap.base; a < rend; a += LPG) {
+        uint64_t off = snap.obj_off + (a - snap.base);
+        uint64_t pg = off & ~(uint64_t)(FRAME_SIZE - 1);
+        if (off >= snap.obj->size) break;
+        /* cp-sync: resident pages only, through the direct map (see
+           mem_writeback_range). */
+        uint64_t fr = vm_object_peek(snap.obj, pg);
+        if (!fr) continue;
+        uint32_t n = (uint32_t)((off - pg) + LPG > FRAME_SIZE ? FRAME_SIZE - (off - pg)
+                                                               : (uint64_t)LPG);
+        if (off + n > snap.obj->size) n = (uint32_t)(snap.obj->size - off);
+        int wr = file_writeback_fat16(p, cl, sz, (uint32_t)off,
+                                      (const void *)phys_to_virt(fr), n, tf);
+        if (wr != 0) bad = wr;
+      }
+    }
+    if (snap.obj) vm_object_unref(snap.obj);
+    cur = rend;
   }
   return bad;
 }
@@ -619,9 +636,8 @@ static int l_mem_msync(struct process *p, struct trap_frame *tf) {
     uint64_t rlen = l_up(len);
     if (rlen < len || !vm_range_is_user(as, addr, rlen))
       return l_ret(tf, -ENOMEM);
-    for (uint64_t a = addr; a < addr + rlen; a += LPG) {
-      if (!vm_region_find(as, a)) return l_ret(tf, -ENOMEM);
-    }
+    if (!vm_range_is_mapped(as, addr, rlen))
+      return l_ret(tf, -ENOMEM);
   }
   /* GB-308: a MAP_SHARED file page must reach the file.  "Every page is RAM and
      the frame is the page cache, so success is the truth" was wrong, and
@@ -654,21 +670,18 @@ static int l_mem_mincore(struct process *p, struct trap_frame *tf) {
   if (rlen < len || !vm_range_is_user(as, addr, rlen))
     return l_ret(tf, -ENOMEM);
   if (!l_user_ok(p, vec, rlen / LPG, 1)) return l_ret(tf, -EFAULT);
-  for (uint64_t a = addr; a < addr + rlen; a += LPG) {
-    if (!vm_region_find(as, a)) return l_ret(tf, -ENOMEM); /* Linux: ENOMEM */
-  }
+  if (!vm_range_is_mapped(as, addr, rlen))
+    return l_ret(tf, -ENOMEM); /* Linux: ENOMEM */
   /* Real bits: 1 = a leaf is installed (page present), 0 = covered but not
-     resident.  Built in a kernel batch buffer because the vector is one byte
-     per page (a 16 MiB query is 4096 bytes). */
+     resident.  Built in a kernel batch buffer under vm_lock (released before
+     copy_to_user) because the vector is one byte per page. */
   unsigned char bits[256];
   uint64_t i = 0;
   uint64_t npages = rlen / LPG;
   while (i < npages) {
     uint64_t n = npages - i < sizeof bits ? npages - i : sizeof bits;
-    for (uint64_t k = 0; k < n; k++) {
-      uint64_t leaf = 0;
-      bits[k] = (vm_arch_walk(as, addr + (i + k) * LPG, &leaf) == 0) ? 1 : 0;
-    }
+    int mrc = vm_mincore_batch(as, addr + i * LPG, n, bits);
+    if (mrc != 0) return l_ret(tf, mrc);
     if (l_copy_to_user(p, vec + i, bits, n) != 0) return l_ret(tf, -EFAULT);
     i += n;
   }
@@ -822,14 +835,8 @@ static int l_mem_mlock_common(struct process *p, struct trap_frame *tf) {
   if (end < start) return l_ret(tf, -ENOMEM);
   struct addr_space *as = l_as(p);
   if (!as) return l_ret(tf, -ENOMEM);
-  uint64_t cur = start;
-  while (cur < end) {
-    struct vm_region *r = vm_region_find(as, cur);
-    if (!r) return l_ret(tf, -ENOMEM);
-    uint64_t rend = r->base + r->len;
-    if (rend <= cur) return l_ret(tf, -ENOMEM);
-    cur = rend;
-  }
+  if (!vm_range_is_mapped(as, start, end - start))
+    return l_ret(tf, -ENOMEM);
   return l_ret(tf, 0);
 }
 
@@ -876,34 +883,38 @@ static int mem_writeback_range(struct process *p, uint64_t addr, uint64_t len,
      back.  The frame is reached through the direct map (kmem.h, F1): compat
      address spaces have no identity map of RAM. */
   uint64_t a = addr;
-  while (as2 && a < end) {
-    struct vm_region *r = vm_region_find(as2, a);
-    if (!r) {
-      struct vm_region *nr = vm_region_above(as2, a, end - a);
-      if (!nr || nr->base >= end || nr->base <= a) break;
-      a = nr->base;
-      continue;
-    }
-    uint64_t rend = r->base + r->len;
+  struct vm_region snap;
+  while (as2 && a < end && vm_region_next_snapshot(as2, a, end, &snap, 1)) {
+    uint64_t seg_start = (snap.base > a) ? snap.base : a;
+    uint64_t rend = snap.base + snap.len;
     if (rend > end) rend = end;
-    if (!r->obj || r->obj->kind != VM_OBJ_FILE) { skipped++; a = rend; continue; }
-    if (!(r->flags & VM_MAP_SHARED) || !(r->prot & VM_PROT_WRITE)) { ro++; a = rend; continue; }
-    if (!r->obj->file_start_cluster || !r->obj->size) { a = rend; continue; }
-    for (; a < rend; a += LPG) {
-      uint64_t off = r->obj_off + (a - r->base);
-      if (off >= r->obj->size) { a = rend; break; }
-      uint64_t pg = off & ~(uint64_t)(FRAME_SIZE - 1);
-      uint64_t fr = vm_object_peek(r->obj, pg);
-      if (!fr) continue;
-      uint32_t n = (uint32_t)((off - pg) + LPG > FRAME_SIZE ? FRAME_SIZE - (off - pg)
-                                                             : (uint64_t)LPG);
-      if ((uint64_t)off + n > r->obj->size)
-        n = (uint32_t)(r->obj->size - off);
-      int wr = file_writeback_fat16(p, r->obj->file_start_cluster,
-                                   (uint32_t)r->obj->size, (uint32_t)off,
-                                   (const void *)phys_to_virt(fr), n, tf);
-      if (wr == 0) wrote++; else failed++;
+    if (rend <= seg_start) {
+      if (snap.obj) vm_object_unref(snap.obj);
+      break;
     }
+    if (!snap.obj || snap.obj->kind != VM_OBJ_FILE) {
+      skipped++;
+    } else if (!(snap.flags & VM_MAP_SHARED) || !(snap.prot & VM_PROT_WRITE)) {
+      ro++;
+    } else if (snap.obj->file_start_cluster && snap.obj->size) {
+      for (uint64_t pva = seg_start; pva < rend; pva += LPG) {
+        uint64_t off = snap.obj_off + (pva - snap.base);
+        if (off >= snap.obj->size) break;
+        uint64_t pg = off & ~(uint64_t)(FRAME_SIZE - 1);
+        uint64_t fr = vm_object_peek(snap.obj, pg);
+        if (!fr) continue;
+        uint32_t n = (uint32_t)((off - pg) + LPG > FRAME_SIZE ? FRAME_SIZE - (off - pg)
+                                                               : (uint64_t)LPG);
+        if ((uint64_t)off + n > snap.obj->size)
+          n = (uint32_t)(snap.obj->size - off);
+        int wr = file_writeback_fat16(p, snap.obj->file_start_cluster,
+                                     (uint32_t)snap.obj->size, (uint32_t)off,
+                                     (const void *)phys_to_virt(fr), n, tf);
+        if (wr == 0) wrote++; else failed++;
+      }
+    }
+    if (snap.obj) vm_object_unref(snap.obj);
+    a = rend;
   }
   if (wrote) file_obj_invalidate_all();
   {   /* Bounded diagnostic: which pages the walk saw and what happened to them.

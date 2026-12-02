@@ -354,10 +354,14 @@ static int64_t shm_dt(struct process *p, uint64_t addr) {
   struct addr_space *as = g ? g->as : 0;
   if (!as || (addr & 0xFFF))
     return -EINVAL;
-  struct vm_region *r = vm_region_find(as, addr);
-  if (!r || r->base != addr || !r->obj)
+  struct vm_region snap;
+  if (!vm_region_snapshot(as, addr, &snap, 1))
     return -EINVAL;
-  struct vm_object *obj = r->obj;
+  struct vm_object *obj = snap.obj;
+  if (snap.base != addr || !obj) {
+    if (obj) vm_object_unref(obj);
+    return -EINVAL;
+  }
   /* Must be one of ours (live or destroyed-but-mapped). */
   uint64_t fl = spinlock_acquire_irqsave(&shm_lock);
   int idx = -1;
@@ -371,28 +375,34 @@ static int64_t shm_dt(struct process *p, uint64_t addr) {
   if (idx >= 0)
     seglen = (shm_tab[idx].size + 0xFFFULL) & ~0xFFFULL;
   spinlock_release_irqrestore(&shm_lock, fl);
-  if (idx < 0)
+  if (idx < 0) {
+    vm_object_unref(obj);
     return -EINVAL;
+  }
   /* The attach is the run of regions over this object starting at addr (an
      mprotect may have split it), at most the segment's length. */
   uint64_t end = addr;
   while (end < addr + seglen) {
-    struct vm_region *q = vm_region_find(as, end);
-    if (!q || q->obj != obj)
+    struct vm_region q;
+    if (!vm_region_snapshot(as, end, &q, 0) || q.obj != obj ||
+        q.base + q.len <= end)
       break;
-    end = q->base + q->len;
+    end = q.base + q.len;
   }
   if (end > addr + seglen)
     end = addr + seglen;
-  int rc = vm_munmap_range(g, addr, end - addr);
-  if (rc != 0)
+  int rc = (end > addr) ? vm_munmap_range(g, addr, end - addr) : -EINVAL;
+  if (rc != 0) {
+    vm_object_unref(obj);
     return rc < 0 ? rc : -EINVAL;
+  }
   fl = spinlock_acquire_irqsave(&shm_lock);
   if (shm_tab[idx].used && shm_tab[idx].obj == obj) {
     shm_tab[idx].dtime = shm_now();
     shm_tab[idx].lpid = g->pid;
   }
   spinlock_release_irqrestore(&shm_lock, fl);
+  vm_object_unref(obj);
   shm_reap();
   return 0;
 }

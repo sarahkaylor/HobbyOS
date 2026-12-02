@@ -1692,6 +1692,144 @@ static void test_clone_settls_and_creat(void) {
           vfork_ok, c3_ok, badtls_ok, creat_dev_ok, creat_tmp_ok);
 }
 
+/* ---- C27: SMP madvise(MADV_DONTNEED) + vm_region churn stress (#99) ------ */
+static volatile int c27_stop;
+static volatile int c27_madv_errs;
+static volatile int c27_zero_errs;
+static volatile int c27_churn_errs;
+static volatile int c27_madv_ops;
+
+static void *c27_churn_thread(void *arg) {
+  (void)arg;
+  void *slots[32];
+  memset(slots, 0, sizeof slots);
+  for (int it = 0; it < 120 && !__atomic_load_n(&c27_stop, __ATOMIC_ACQUIRE); it++) {
+    for (int i = 0; i < 32; i++) {
+      if (slots[i]) {
+        if (munmap(slots[i], 4096) != 0)
+          __atomic_fetch_add(&c27_churn_errs, 1, __ATOMIC_RELAXED);
+        slots[i] = NULL;
+      }
+      void *p = mmap(NULL, 8192, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (p == MAP_FAILED) {
+        __atomic_fetch_add(&c27_churn_errs, 1, __ATOMIC_RELAXED);
+        continue;
+      }
+      ((volatile char *)p)[0] = 1;
+      /* Split the 2-page region with mprotect + shrink via munmap to maximize
+         as->regions[] growth, shifting, and reallocation under vm_lock. */
+      (void)mprotect((char *)p + 4096, 4096, PROT_READ);
+      if (munmap((char *)p + 4096, 4096) != 0)
+        __atomic_fetch_add(&c27_churn_errs, 1, __ATOMIC_RELAXED);
+      slots[i] = p;
+    }
+    if ((it & 15) == 0) {
+      int mfd = open("/proc/self/maps", O_RDONLY);
+      if (mfd >= 0) {
+        char mbuf[512];
+        (void)read(mfd, mbuf, sizeof mbuf);
+        close(mfd);
+      }
+    }
+  }
+  for (int i = 0; i < 32; i++) {
+    if (slots[i]) munmap(slots[i], 4096);
+  }
+  return NULL;
+}
+
+static void *c27_madv_thread(void *arg) {
+  (void)arg;
+  const size_t sz = 0x10000; /* 64 KiB: exact PartitionAlloc superpage chunk */
+  char *p = mmap(NULL, sz, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED) {
+    __atomic_fetch_add(&c27_madv_errs, 1, __ATOMIC_RELAXED);
+    return NULL;
+  }
+  unsigned char vec[16];
+  for (int it = 0; it < 350; it++) {
+    p[0] = (char)(0x40 + (it & 0x3F));
+    p[sz - 4096] = (char)(0x80 + (it & 0x3F));
+    if (madvise(p, sz, MADV_DONTNEED) != 0)
+      __atomic_fetch_add(&c27_madv_errs, 1, __ATOMIC_RELAXED);
+    if (p[0] != 0 || p[sz - 4096] != 0)
+      __atomic_fetch_add(&c27_zero_errs, 1, __ATOMIC_RELAXED);
+    if ((it & 7) == 0) {
+      if (mincore(p, sz, vec) != 0)
+        __atomic_fetch_add(&c27_madv_errs, 1, __ATOMIC_RELAXED);
+    }
+    __atomic_fetch_add(&c27_madv_ops, 1, __ATOMIC_RELAXED);
+  }
+  munmap(p, sz);
+  return NULL;
+}
+
+static void test_smp_madvise_region_churn(void) {
+  /* 1. Linux madvise(MADV_DONTNEED) hole semantics: ENOMEM + zap mapped parts. */
+  int hole_ok = 0;
+  char *b = mmap(NULL, 3 * 4096, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (b != MAP_FAILED) {
+    b[0] = 0x5A;
+    b[8192] = (char)0xA5;
+    if (munmap(b + 4096, 4096) == 0) {
+      errno = 0;
+      int r1 = madvise(b + 4096, 4096, MADV_DONTNEED);
+      int e1 = errno;
+      errno = 0;
+      int r2 = madvise(b, 3 * 4096, MADV_DONTNEED);
+      int e2 = errno;
+      if (r1 == -1 && e1 == ENOMEM && r2 == -1 && e2 == ENOMEM &&
+          b[0] == 0 && b[8192] == 0)
+        hole_ok = 1;
+    }
+    munmap(b, 3 * 4096);
+  }
+
+  /* 2. Contiguous multi-VMA MADV_DONTNEED succeeds (rc=0) and zaps all VMAs. */
+  int multi_ok = 0;
+  char *m = mmap(NULL, 0x10000, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (m != MAP_FAILED) {
+    if (mprotect(m + 4096, 4096, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
+      m[0] = 0x11;
+      m[4096] = 0x22;
+      m[0xF000] = 0x33;
+      if (madvise(m, 0x10000, MADV_DONTNEED) == 0 &&
+          m[0] == 0 && m[4096] == 0 && m[0xF000] == 0)
+        multi_ok = 1;
+    }
+    munmap(m, 0x10000);
+  }
+
+  /* 3. SMP stress: 4 mmap/mprotect/munmap churners vs 4 PartitionAlloc madvise
+   *    workers + /proc/self/maps readers (reproduces Chrome #99 PA_CHECK). */
+  c27_stop = 0;
+  c27_madv_errs = 0;
+  c27_zero_errs = 0;
+  c27_churn_errs = 0;
+  c27_madv_ops = 0;
+  pthread_t ch[4], mv[4];
+  int ch_up = 0, mv_up = 0;
+  for (int i = 0; i < 4; i++)
+    if (pthread_create(&ch[ch_up], NULL, c27_churn_thread, NULL) == 0) ch_up++;
+  for (int i = 0; i < 4; i++)
+    if (pthread_create(&mv[mv_up], NULL, c27_madv_thread, NULL) == 0) mv_up++;
+  for (int i = 0; i < mv_up; i++) pthread_join(mv[i], NULL);
+  __atomic_store_n(&c27_stop, 1, __ATOMIC_RELEASE);
+  for (int i = 0; i < ch_up; i++) pthread_join(ch[i], NULL);
+
+  int smp_ok = (ch_up == 4 && mv_up == 4 && c27_madv_ops == 4 * 350 &&
+                c27_madv_errs == 0 && c27_zero_errs == 0 && c27_churn_errs == 0);
+  verdict("C27", "SMP madvise(MADV_DONTNEED)/mincore/maps vs mmap/munmap churn (#99)",
+          hole_ok && multi_ok && smp_ok,
+          "hole=%d multi=%d ops=%d merr=%d zerr=%d cerr=%d",
+          hole_ok, multi_ok, c27_madv_ops, c27_madv_errs, c27_zero_errs,
+          c27_churn_errs);
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   test_epoll_et_oneshot_rdhup();
@@ -1708,6 +1846,7 @@ int main(void) {
   test_security_and_devfd();
   test_run_tmpfs_sock_attrs_and_msg_trunc();
   test_clone_settls_and_creat();
+  test_smp_madvise_region_churn();
   row("done rc=%d", fails);
   return fails ? 1 : 0;
 }

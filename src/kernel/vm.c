@@ -1651,6 +1651,24 @@ int vm_as_mem_stats(struct addr_space *as, uint64_t *rss_bytes_out,
   return 0;
 }
 
+static struct vm_region *vm_region_above_locked(struct addr_space *as,
+                                                uint64_t va,
+                                                uint64_t limit) {
+  if (!as || as->ver != AS_V2 || !as->regions || as->nr <= 0)
+    return 0;
+  int lo = 0, hi = as->nr;
+  while (lo < hi) {
+    int mid = (lo + hi) / 2;
+    if (as->regions[mid].base < va)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  if (lo < as->nr && as->regions[lo].base - va <= limit)
+    return &as->regions[lo];
+  return 0;
+}
+
 /* M6/L59: the region that begins at or above `va`, when it is within `limit`
  * bytes.  A fault in the hole immediately below a mapped region is either a
  * guard page or a stack that walked past its bottom, and the two numbers that
@@ -1662,20 +1680,13 @@ struct vm_region *vm_region_above(struct addr_space *as, uint64_t va,
   if (!as || as->ver != AS_V2)
     return 0;
   uint64_t fl = vm_lock_acq(__LINE__);
-  struct vm_region *out = 0;
-  for (int i = 0; i < as->nr; i++) {
-    struct vm_region *r = &as->regions[i];
-    if (r->base >= va && r->base - va <= limit) {
-      out = r;
-      break;
-    }
-  }
+  struct vm_region *out = vm_region_above_locked(as, va, limit);
   vm_lock_rel(fl);
   return out;
 }
 
 struct vm_region *vm_region_find(struct addr_space *as, uint64_t va) {
-  if (!as || as->ver != AS_V2)
+  if (!as || as->ver != AS_V2 || !as->regions)
     return 0;
   int lo = 0;
   int hi = as->nr - 1;
@@ -1689,6 +1700,100 @@ struct vm_region *vm_region_find(struct addr_space *as, uint64_t va) {
     else
       return r;
   }
+  return 0;
+}
+
+int vm_region_snapshot(struct addr_space *as, uint64_t va,
+                       struct vm_region *out, int ref_obj) {
+  if (!as || !out)
+    return 0;
+  uint64_t fl = vm_lock_acq(__LINE__);
+  struct vm_region *r = vm_region_find(as, va);
+  int found = 0;
+  if (r) {
+    *out = *r;
+    if (ref_obj && out->obj)
+      vm_object_ref_locked(out->obj);
+    found = 1;
+  }
+  vm_lock_rel(fl);
+  return found;
+}
+
+int vm_region_snapshot_at(struct addr_space *as, int idx,
+                          struct vm_region *out) {
+  if (!as || !out || idx < 0)
+    return 0;
+  uint64_t fl = vm_lock_acq(__LINE__);
+  int found = 0;
+  if (as->ver == AS_V2 && as->regions && idx < as->nr) {
+    *out = as->regions[idx];
+    found = 1;
+  }
+  vm_lock_rel(fl);
+  return found;
+}
+
+int vm_region_next_snapshot(struct addr_space *as, uint64_t va, uint64_t end,
+                            struct vm_region *out, int ref_obj) {
+  if (!as || !out || va >= end)
+    return 0;
+  uint64_t fl = vm_lock_acq(__LINE__);
+  int found = 0;
+  if (as->ver == AS_V2 && as->regions && as->nr > 0) {
+    int lo = 0, hi = as->nr;
+    while (lo < hi) {
+      int mid = (lo + hi) / 2;
+      struct vm_region *r = &as->regions[mid];
+      if (r->base + r->len <= va)
+        lo = mid + 1;
+      else
+        hi = mid;
+    }
+    if (lo < as->nr && as->regions[lo].base < end) {
+      *out = as->regions[lo];
+      if (ref_obj && out->obj)
+        vm_object_ref_locked(out->obj);
+      found = 1;
+    }
+  }
+  vm_lock_rel(fl);
+  return found;
+}
+
+int vm_range_is_mapped(struct addr_space *as, uint64_t addr, uint64_t len) {
+  if (!as || len == 0 || addr + len < addr)
+    return 0;
+  uint64_t end = addr + len;
+  uint64_t fl = vm_lock_acq(__LINE__);
+  int ok = (as->ver == AS_V2);
+  uint64_t cur = addr;
+  while (ok && cur < end) {
+    struct vm_region *r = vm_region_find(as, cur);
+    if (!r || r->base + r->len <= cur) {
+      ok = 0;
+      break;
+    }
+    cur = r->base + r->len;
+  }
+  vm_lock_rel(fl);
+  return ok;
+}
+
+int vm_mincore_batch(struct addr_space *as, uint64_t addr, uint64_t npages,
+                     unsigned char *bits) {
+  if (!as || !bits)
+    return -ENOMEM;
+  uint64_t fl = vm_lock_acq(__LINE__);
+  if (as->ver != AS_V2) {
+    vm_lock_rel(fl);
+    return -ENOMEM;
+  }
+  for (uint64_t k = 0; k < npages; k++) {
+    uint64_t leaf = 0;
+    bits[k] = (vm_arch_walk(as, addr + k * FRAME_SIZE, &leaf) == 0) ? 1 : 0;
+  }
+  vm_lock_rel(fl);
   return 0;
 }
 
@@ -6250,12 +6355,29 @@ void vm_zap_span(struct addr_space *as, uint64_t base, uint64_t len) {
 }
 
 /* C1-k4: munmap's core -- zap + forget the region span, then shoot down and
- * release.  `jit` also returns a freed code chunk (munmap only).  0 / -1. */
+ * release.  `jit` also returns a freed code chunk (munmap only).
+ * `require_addr`: 1 = native vm_munmap_range (returns -EINVAL if `base` is
+ * unmapped); 0 = hole-tolerant (no-op returning 0 if nothing overlaps). */
 static int vm_unmap_span_jit(struct addr_space *as, uint64_t base,
-                             uint64_t len, int jit) {
+                             uint64_t len, int jit, int require_addr) {
   struct vm_tlb_batch b;
   vtb_init(&b);
   uint64_t fl = vm_lock_acq(__LINE__);
+  if (require_addr) {
+    if (!vm_region_find(as, base)) {
+      vm_lock_rel(fl);
+      return -EINVAL;
+    }
+  } else {
+    struct vm_region *r = vm_region_find(as, base);
+    if (!r) {
+      struct vm_region *nr = vm_region_above_locked(as, base, len);
+      if (!nr || nr->base >= base + len) {
+        vm_lock_rel(fl);
+        return 0;
+      }
+    }
+  }
   vtb_hold_objects_locked(&b, as, base, len);
   vm_zap_range_defer(as, base, len, &b);
   int rc = vm_region_remove_locked(as, base, len);
@@ -6269,23 +6391,35 @@ static int vm_unmap_span_jit(struct addr_space *as, uint64_t base,
 int vm_unmap_span(struct addr_space *as, uint64_t base, uint64_t len) {
   if (!as || as->ver != AS_V2 || len == 0)
     return -1;
-  return vm_unmap_span_jit(as, base, len, 0);
+  return vm_unmap_span_jit(as, base, len, 0, 0);
 }
 
 int vm_munmap_range(struct process *grp, uint64_t addr, uint64_t len) {
   if (!grp || !grp->as)
     return -1;
   struct addr_space *as = grp->as;
-  if (len == 0 || (addr & 0xFFF))
+  if (len == 0 || (addr & 0xFFF) || len > ~0xFFFULL)
     return -EINVAL;
   len = (len + 0xFFF) & ~0xFFFULL;
-  if (!vm_range_is_user(as, addr, len))
+  if (addr + len < addr || !vm_range_is_user(as, addr, len))
     return -EINVAL;
-  if (!vm_region_find(as, addr))
-    return -EINVAL; /* nothing mapped at addr */
-  /* C1-k4: zap (the region list still describes the pages), forget the span,
-     shoot the other CPUs' TLBs down, and only then release the frames. */
-  int rc = vm_unmap_span_jit(as, addr, len, 1);
+  /* C1-k4: check + zap + remove atomically under vm_lock, shoot down other
+     CPUs' TLBs, and only then release the frames. */
+  int rc = vm_unmap_span_jit(as, addr, len, 1, 1);
+  if (rc == 0) nv_drm_on_munmap(grp, addr, len);
+  return rc == 0 ? 0 : -EINVAL;
+}
+
+int vm_munmap_span_tolerant(struct process *grp, uint64_t addr, uint64_t len) {
+  if (!grp || !grp->as)
+    return -1;
+  struct addr_space *as = grp->as;
+  if (len == 0 || (addr & 0xFFF) || len > ~0xFFFULL)
+    return -EINVAL;
+  len = (len + 0xFFF) & ~0xFFFULL;
+  if (addr + len < addr || !vm_range_is_user(as, addr, len))
+    return -EINVAL;
+  int rc = vm_unmap_span_jit(as, addr, len, 1, 0);
   if (rc == 0) nv_drm_on_munmap(grp, addr, len);
   return rc == 0 ? 0 : -EINVAL;
 }
@@ -6624,10 +6758,48 @@ int vm_madvise(struct process *grp, uint64_t addr, uint64_t len, int advice) {
   }
   if (advice != VM_MADV_DONTNEED && advice != VM_MADV_FREE)
     return 0; /* advisory: everything else is ignored (design 4.1) */
-  if (!vm_region_find(as, addr))
-    return -EINVAL;
-  vm_zap_span(as, addr, len); /* C1-k4: every CPU's TLB, then the frames */
-  return 0;
+  /* Hold vm_lock across region lookup + PTE zap so concurrent mmap/munmap/
+     mprotect from sibling threads cannot race as->regions[].  Per Linux
+     madvise(MADV_DONTNEED), zap every mapped segment in [addr, addr+len)
+     and report -ENOMEM if any sub-range was unmapped. */
+  struct vm_tlb_batch b;
+  vtb_init(&b);
+  uint64_t fl = vm_lock_acq(__LINE__);
+  int unmapped = 0;
+  int zapped = 0;
+  uint64_t cur = addr;
+  uint64_t end = addr + len;
+  while (cur < end) {
+    struct vm_region *r = vm_region_find(as, cur);
+    if (!r) {
+      unmapped = 1;
+      struct vm_region *nr = vm_region_above_locked(as, cur, end - cur);
+      if (!nr || nr->base >= end || nr->base <= cur)
+        break;
+      cur = nr->base;
+      continue;
+    }
+    uint64_t seg_end = r->base + r->len;
+    if (seg_end > end)
+      seg_end = end;
+    if (r->obj && b.nobj < VTB_OBJS) {
+      int dup = 0;
+      for (int k = 0; k < b.nobj; k++)
+        if (b.obj[k] == r->obj)
+          dup = 1;
+      if (!dup) {
+        vm_object_ref_locked(r->obj);
+        b.obj[b.nobj++] = r->obj;
+      }
+    }
+    vm_zap_range_defer(as, cur, seg_end - cur, &b);
+    zapped = 1;
+    cur = seg_end;
+  }
+  vm_lock_rel(fl);
+  if (zapped)
+    vtb_finish_site(&b, as, PFS_ZAP); /* C1-k4: every CPU's TLB, then frames */
+  return unmapped ? -ENOMEM : 0;
 }
 
 void vm_shootdown(struct addr_space *as) {
@@ -7043,7 +7215,8 @@ int64_t vm_map_fb_obj(struct process *grp, struct vm_object *obj, uint64_t len) 
   if (!grp || !grp->as || !obj)
     return -EINVAL;
   struct addr_space *as = grp->as;
-  if (vm_region_find(as, USER_FB_BASE_V2))
+  struct vm_region snap;
+  if (vm_region_snapshot(as, USER_FB_BASE_V2, &snap, 0))
     return (int64_t)USER_FB_BASE_V2; /* idempotent (also across fork) */
   len = (len + 0xFFF) & ~0xFFFULL;
   if (len > USER_FB_SIZE)
@@ -7061,7 +7234,8 @@ int64_t vm_map_fb(struct process *grp, uint64_t fb_phys) {
   if (!grp || !grp->as)
     return -EINVAL;
   struct addr_space *as = grp->as;
-  if (vm_region_find(as, USER_FB_BASE_V2))
+  struct vm_region snap;
+  if (vm_region_snapshot(as, USER_FB_BASE_V2, &snap, 0))
     return (int64_t)USER_FB_BASE_V2; /* idempotent */
   if (vm_region_insert(as, USER_FB_BASE_V2, USER_FB_SIZE,
                        VM_PROT_READ | VM_PROT_WRITE, VMK_FB, VM_MAP_SHARED,
@@ -7085,7 +7259,8 @@ uint64_t vm_map_vdso(struct addr_space *as) {
   uint64_t vvar_pa = 0, vdso_pa = 0;
   if (!x64_vdso_get_pages(&vvar_pa, &vdso_pa))
     return 0;
-  if (vm_region_find(as, CP_VDSO_VA))
+  struct vm_region snap;
+  if (vm_region_snapshot(as, CP_VDSO_VA, &snap, 0))
     return CP_VDSO_VA; /* idempotent */
   if (vm_region_insert(as, CP_VVAR_VA, FRAME_SIZE, VM_PROT_READ, VMK_FB,
                        VM_MAP_SHARED, 0, 0) != 0)
@@ -7112,7 +7287,8 @@ uint64_t vm_map_vdso(struct addr_space *as) {
   uint64_t vdso_pa = 0;
   if (!arm64_vdso_get_page(&vdso_pa))
     return 0;
-  if (vm_region_find(as, CP_VDSO_VA))
+  struct vm_region snap;
+  if (vm_region_snapshot(as, CP_VDSO_VA, &snap, 0))
     return CP_VDSO_VA; /* idempotent */
   if (vm_region_insert(as, CP_VDSO_VA, FRAME_SIZE, VM_PROT_READ | VM_PROT_EXEC,
                        VMK_FB, VM_MAP_SHARED, 0, 0) != 0)
