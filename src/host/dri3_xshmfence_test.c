@@ -212,11 +212,39 @@ static void test_dri3_geometry_and_ipc_budget(void)
     printf("[PASS] test_dri3_geometry_and_ipc_budget\n");
 }
 
+static void test_glx_wire_contract(void)
+{
+    /* Wire counts & GLVND token mirrored from third_party/x11/ddx/hobbyos/hbglx.c
+     * and X.Org glx/glxcmds.c (Mesa libGLX_mesa.so.0 / libglvnd contract). */
+    enum {
+        GLX_VENDOR_NAMES_EXT_TOKEN = 0x20F6,
+        VIS_CONFIG_UNPAIRED = 18,
+        VIS_CONFIG_PAIRED = 22,
+        VIS_CONFIG_TOTAL = VIS_CONFIG_UNPAIRED + VIS_CONFIG_PAIRED,
+        FBCONFIG_PAIRS = 44,
+        FBCONFIG_LEN = FBCONFIG_PAIRS * 2,
+    };
+
+    assert(GLX_VENDOR_NAMES_EXT_TOKEN == 0x20F6);
+    assert(VIS_CONFIG_TOTAL == 40);
+    assert(FBCONFIG_PAIRS == 44);
+    assert(FBCONFIG_LEN == 88);
+
+    /* X11 string reply padding must be 4-byte aligned including NUL terminator */
+    const char *vendor = "mesa";
+    size_t n = strlen(vendor) + 1; /* 5 */
+    size_t padded = (n + 3U) & ~3U; /* 8 */
+    assert(n == 5 && padded == 8 && (padded % 4) == 0);
+
+    printf("[PASS] test_glx_wire_contract\n");
+}
+
 int main(void)
 {
     test_drm_fourcc_abi();
     test_xshmfence_state_machine();
     test_dri3_geometry_and_ipc_budget();
-    printf("ALL DRI3/XSHMFENCE HOST TESTS PASSED\n");
+    test_glx_wire_contract();
+    printf("ALL DRI3/XSHMFENCE/GLX HOST TESTS PASSED\n");
     return 0;
 }

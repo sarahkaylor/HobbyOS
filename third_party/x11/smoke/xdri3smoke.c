@@ -33,9 +33,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <xcb/dri3.h>
+#include <xcb/glx.h>
 #include <xcb/present.h>
 #include <xcb/sync.h>
 #include <xcb/xcb.h>
@@ -178,6 +180,220 @@ static int make_memfd(const char *name, size_t size)
     return fd;
 }
 
+static uint64_t monotonic_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+/* Wait for XCB_MAP_NOTIFY so reparenting WMs (e.g. IceWM) finish handling
+ * MapRequest before PresentPixmap / GetImage. */
+static void wait_for_map_notify(xcb_connection_t *c, xcb_window_t win)
+{
+    uint64_t deadline = monotonic_ms() + 2000ULL;
+    for (;;) {
+        xcb_generic_event_t *ev;
+        while ((ev = xcb_poll_for_event(c)) != NULL) {
+            uint8_t rt = ev->response_type & 0x7f;
+            if (rt == XCB_MAP_NOTIFY) {
+                xcb_map_notify_event_t *mn = (xcb_map_notify_event_t *)ev;
+                if (mn->window == win) {
+                    free(ev);
+                    return;
+                }
+            }
+            free(ev);
+        }
+        /* Also check GetWindowAttributes in case MapNotify already passed. */
+        xcb_get_window_attributes_reply_t *attr =
+            xcb_get_window_attributes_reply(c, xcb_get_window_attributes(c, win), NULL);
+        int mapped = (attr && attr->map_state == XCB_MAP_STATE_VIEWABLE);
+        free(attr);
+        if (mapped)
+            return;
+        if (monotonic_ms() >= deadline)
+            return;
+        usleep(10000);
+    }
+}
+
+static int check_glx(xcb_connection_t *c, uint32_t scr_num)
+{
+    enum {
+        HB_GLX_VENDOR = 1,
+        HB_GLX_VERSION = 2,
+        HB_GLX_VENDOR_NAMES_EXT = 0x20F6,
+        HB_GLX_FBCONFIG_ID = 0x8013,
+        HB_GLX_RGBA_TYPE = 0x8014,
+        HB_GLX_PBUFFER_HEIGHT = 0x8040,
+        HB_GLX_PBUFFER_WIDTH = 0x8041,
+    };
+
+    /* 1. QueryExtension("GLX") */
+    xcb_query_extension_reply_t *qext =
+        xcb_query_extension_reply(c, xcb_query_extension(c, 3, "GLX"), NULL);
+    if (!qext || !qext->present) {
+        fprintf(stderr, "xdri3smoke: FAIL GLX extension missing\n");
+        free(qext);
+        return -1;
+    }
+    int glx_opcode = qext->major_opcode;
+    free(qext);
+
+    /* 2. GLXQueryVersion >= 1.4 */
+    xcb_generic_error_t *err = NULL;
+    xcb_glx_query_version_reply_t *vrep =
+        xcb_glx_query_version_reply(c, xcb_glx_query_version(c, 1, 4), &err);
+    if (err || !vrep || vrep->major_version != 1 || vrep->minor_version < 4) {
+        fprintf(stderr, "xdri3smoke: FAIL GLXQueryVersion err=%p ver=%u.%u\n",
+                (void *)err, vrep ? vrep->major_version : 0,
+                vrep ? vrep->minor_version : 0);
+        free(err);
+        free(vrep);
+        return -1;
+    }
+    uint32_t glx_maj = vrep->major_version, glx_min = vrep->minor_version;
+    free(vrep);
+
+    /* 3. GLX_VENDOR_NAMES_EXT (libglvnd) == "mesa" */
+    xcb_glx_query_server_string_reply_t *srep =
+        xcb_glx_query_server_string_reply(
+            c, xcb_glx_query_server_string(c, scr_num, HB_GLX_VENDOR_NAMES_EXT), &err);
+    if (err || !srep) {
+        fprintf(stderr, "xdri3smoke: FAIL GLXQueryServerString(VENDOR_NAMES_EXT) err=%p\n",
+                (void *)err);
+        free(err);
+        return -1;
+    }
+    const char *vname = xcb_glx_query_server_string_string(srep);
+    int vlen = xcb_glx_query_server_string_string_length(srep);
+    if (!vname || vlen < 4 || strncmp(vname, "mesa", 4) != 0) {
+        fprintf(stderr, "xdri3smoke: FAIL GLX_VENDOR_NAMES_EXT='%.*s' (want 'mesa')\n",
+                vlen, vname ? vname : "");
+        free(srep);
+        return -1;
+    }
+    free(srep);
+
+    /* 4. GLXGetVisualConfigs */
+    xcb_glx_get_visual_configs_reply_t *visrep =
+        xcb_glx_get_visual_configs_reply(
+            c, xcb_glx_get_visual_configs(c, scr_num), &err);
+    if (err || !visrep || visrep->num_visuals == 0 || visrep->num_properties != 40) {
+        fprintf(stderr, "xdri3smoke: FAIL GLXGetVisualConfigs nvis=%u nprop=%u err=%p\n",
+                visrep ? visrep->num_visuals : 0,
+                visrep ? visrep->num_properties : 0, (void *)err);
+        free(err);
+        free(visrep);
+        return -1;
+    }
+    uint32_t nvis = visrep->num_visuals;
+    free(visrep);
+
+    /* 5. GLXGetFBConfigs & extract first GLX_FBCONFIG_ID */
+    xcb_glx_get_fb_configs_reply_t *fbrep =
+        xcb_glx_get_fb_configs_reply(
+            c, xcb_glx_get_fb_configs(c, scr_num), &err);
+    if (err || !fbrep || fbrep->num_FB_configs == 0 || fbrep->num_properties != 44) {
+        fprintf(stderr, "xdri3smoke: FAIL GLXGetFBConfigs ncfg=%u nprop=%u err=%p\n",
+                fbrep ? fbrep->num_FB_configs : 0,
+                fbrep ? fbrep->num_properties : 0, (void *)err);
+        free(err);
+        free(fbrep);
+        return -1;
+    }
+    uint32_t nfb = fbrep->num_FB_configs;
+    const uint32_t *fbprops = xcb_glx_get_fb_configs_property_list(fbrep);
+    int fbplen = xcb_glx_get_fb_configs_property_list_length(fbrep);
+    uint32_t first_fbid = 0;
+    for (int i = 0; i + 1 < fbplen && i < (int)(fbrep->num_properties * 2); i += 2) {
+        if (fbprops[i] == HB_GLX_FBCONFIG_ID) {
+            first_fbid = fbprops[i + 1];
+            break;
+        }
+    }
+    free(fbrep);
+    if (!first_fbid) {
+        fprintf(stderr, "xdri3smoke: FAIL GLXGetFBConfigs missing GLX_FBCONFIG_ID\n");
+        return -1;
+    }
+
+    /* 6. GLXCreatePbuffer + GetGeometry (verifies RT_PIXMAP backing) + GetDrawableAttributes */
+    xcb_glx_pbuffer_t pbuf = xcb_generate_id(c);
+    uint32_t pattrs[4] = { HB_GLX_PBUFFER_WIDTH, 64, HB_GLX_PBUFFER_HEIGHT, 64 };
+    xcb_void_cookie_t pbck =
+        xcb_glx_create_pbuffer_checked(c, scr_num, first_fbid, pbuf, 2, pattrs);
+    err = xcb_request_check(c, pbck);
+    if (err) {
+        fprintf(stderr, "xdri3smoke: FAIL GLXCreatePbuffer err=%u\n", err->error_code);
+        free(err);
+        return -1;
+    }
+    xcb_get_geometry_reply_t *grep =
+        xcb_get_geometry_reply(c, xcb_get_geometry(c, pbuf), &err);
+    if (err || !grep || grep->width != 64 || grep->height != 64) {
+        fprintf(stderr, "xdri3smoke: FAIL GetGeometry(pbuf) err=%p %ux%u\n",
+                (void *)err, grep ? grep->width : 0, grep ? grep->height : 0);
+        free(err);
+        free(grep);
+        xcb_glx_destroy_pbuffer(c, pbuf);
+        return -1;
+    }
+    free(grep);
+
+    xcb_glx_get_drawable_attributes_reply_t *darep =
+        xcb_glx_get_drawable_attributes_reply(
+            c, xcb_glx_get_drawable_attributes(c, pbuf), &err);
+    if (err || !darep || darep->num_attribs == 0) {
+        fprintf(stderr, "xdri3smoke: FAIL GLXGetDrawableAttributes err=%p\n", (void *)err);
+        free(err);
+        free(darep);
+        xcb_glx_destroy_pbuffer(c, pbuf);
+        return -1;
+    }
+    free(darep);
+
+    err = xcb_request_check(c, xcb_glx_destroy_pbuffer_checked(c, pbuf));
+    if (err) {
+        fprintf(stderr, "xdri3smoke: FAIL GLXDestroyPbuffer err=%u\n", err->error_code);
+        free(err);
+        return -1;
+    }
+
+    /* 7. GLXCreateNewContext + QueryContext + DestroyContext */
+    xcb_glx_context_t ctx = xcb_generate_id(c);
+    err = xcb_request_check(c, xcb_glx_create_new_context_checked(
+        c, ctx, first_fbid, scr_num, HB_GLX_RGBA_TYPE, 0, 1));
+    if (err) {
+        fprintf(stderr, "xdri3smoke: FAIL GLXCreateNewContext err=%u\n", err->error_code);
+        free(err);
+        return -1;
+    }
+    xcb_glx_query_context_reply_t *qcrep =
+        xcb_glx_query_context_reply(c, xcb_glx_query_context(c, ctx), &err);
+    if (err || !qcrep || qcrep->num_attribs < 3) {
+        fprintf(stderr, "xdri3smoke: FAIL GLXQueryContext err=%p n=%u\n",
+                (void *)err, qcrep ? qcrep->num_attribs : 0);
+        free(err);
+        free(qcrep);
+        xcb_glx_destroy_context(c, ctx);
+        return -1;
+    }
+    free(qcrep);
+    err = xcb_request_check(c, xcb_glx_destroy_context_checked(c, ctx));
+    if (err) {
+        fprintf(stderr, "xdri3smoke: FAIL GLXDestroyContext err=%u\n", err->error_code);
+        free(err);
+        return -1;
+    }
+
+    printf("xdri3smoke: GLX %u.%u (opcode=%d vendor=mesa visuals=%u fbconfigs=%u pbuf=64x64 ctx=ok) PASS\n",
+           glx_maj, glx_min, glx_opcode, nvis, nfb);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     int require_all_17 = 0;
@@ -284,15 +500,18 @@ int main(int argc, char **argv)
 
     /* 3. Create & map a non-fullscreen window (160x120 at +40,+40) */
     xcb_window_t win = xcb_generate_id(c);
-    uint32_t win_vals[2] = { scr->black_pixel, XCB_EVENT_MASK_EXPOSURE };
+    uint32_t win_vals[2] = {
+        scr->black_pixel,
+        XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_STRUCTURE_NOTIFY,
+    };
     xcb_create_window(c, scr->root_depth, win, scr->root,
                       40, 40, WIN_W, WIN_H, 0,
                       XCB_WINDOW_CLASS_INPUT_OUTPUT, scr->root_visual,
                       XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK, win_vals);
     xcb_map_window(c, win);
     xcb_flush(c);
-    /* Sync so window is realized & mapped before Present/GetImage */
-    free(xcb_get_input_focus_reply(c, xcb_get_input_focus(c), NULL));
+    /* Wait until realized & mapped (handles IceWM reparenting MapRequest) */
+    wait_for_map_notify(c, win);
 
     /* 4. DRI3GetSupportedModifiers on the window */
     {
@@ -579,6 +798,16 @@ int main(int argc, char **argv)
             xcb_disconnect(c);
             return 24;
         }
+    }
+
+    /* 10. GLX 1.4 + GLVND ("mesa") + VisualConfigs + FBConfigs + Pbuffer + Context */
+    if (check_glx(c, (uint32_t)scr_num) != 0) {
+        munmap((void *)fence_word, 4096);
+        close(fence_fd);
+        munmap(px, map_bytes);
+        close(buf_fd);
+        xcb_disconnect(c);
+        return 25;
     }
 
     /* Teardown resources cleanly before closing client fds */
