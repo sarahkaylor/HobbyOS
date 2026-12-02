@@ -335,6 +335,7 @@ def main():
         full_cnt = 0
         part_cnt = 0
         got_scap_dirty = False
+        first_hello_codec = None
         t_d = time.time()
         while time.time() - t_d < 0.7 or part_cnt < 10:
             if time.time() - t_d >= 2.0:
@@ -345,7 +346,9 @@ def main():
             ftype, codec, flags, _, seq, w, h, ts, plen = struct.unpack("<BBBB IHH Q I", payload[:24])
             body = payload[24:24 + plen]
             if ftype == 2 and len(body) >= 8:
-                _, _, _, scaps = struct.unpack("<BBHI", body[:8])
+                ack_codec, _, _, scaps = struct.unpack("<BBHI", body[:8])
+                if first_hello_codec is None:
+                    first_hello_codec = ack_codec
                 if scaps & (1 << 6):
                     got_scap_dirty = True
             elif ftype == 1 and codec == 2:
@@ -363,6 +366,7 @@ def main():
                 else:
                     full_cnt += 1
         sock.close()
+        assert first_hello_codec == 2, f"expected first HELLO_ACK codec=2 (MJPEG), got {first_hello_codec}"
         assert got_scap_dirty, "HELLO_ACK missing HBRDP_SCAP_DIRTY_RECTS"
         assert full_cnt >= 1, f"expected >=1 full keyframe, got {full_cnt}"
         assert part_cnt >= 5, f"expected >=5 partial MJPEG frames, got {part_cnt}"

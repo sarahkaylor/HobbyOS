@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <turbojpeg.h>
 #include <x264.h>
@@ -94,7 +95,20 @@ struct hbrdp_encoder {
   int                     mjpeg_busy_workers;
   atomic_int              mjpeg_next_job;
   atomic_int              mjpeg_remaining;
+
+  /* Adaptive MJPEG quality rate control (caps full-motion bandwidth while
+   * keeping crisp cfg.jpeg_quality on text, idle & small partial updates). */
+  uint32_t                mjpeg_dyn_q;
+  double                  mjpeg_ewma_mbps;
+  uint64_t                mjpeg_last_us;
+  int                     mjpeg_last_reduced;
 };
+
+static uint64_t enc_mono_us(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+}
 
 static inline uint8_t clamp_u8(int v) {
   if (v < 0) return 0;
@@ -591,6 +605,7 @@ struct hbrdp_encoder *hbrdp_enc_create(const struct hbrdp_enc_cfg *cfg) {
   if (enc->cfg.bitrate_mbps == 0) enc->cfg.bitrate_mbps = 20;
   if (enc->cfg.jpeg_quality == 0 || enc->cfg.jpeg_quality > 100)
     enc->cfg.jpeg_quality = 80;
+  enc->mjpeg_dyn_q = enc->cfg.jpeg_quality;
   if (enc->cfg.mjpeg_slices == 0 || enc->cfg.mjpeg_slices > 16)
     enc->cfg.mjpeg_slices = 4;
 
@@ -685,6 +700,10 @@ int hbrdp_enc_reconfigure(struct hbrdp_encoder *enc, uint32_t width, uint32_t he
   enc->cfg.height = height;
   enc->cfg.fps = fps;
   enc->cfg.bitrate_mbps = bitrate_mbps;
+  enc->mjpeg_dyn_q = enc->cfg.jpeg_quality;
+  enc->mjpeg_ewma_mbps = 0.0;
+  enc->mjpeg_last_us = 0;
+  enc->mjpeg_last_reduced = 0;
 
   if (dims_changed) {
     if (alloc_yuv_buffers(enc, width, height) != 0)
@@ -1023,8 +1042,88 @@ int hbrdp_enc_encode_h264(struct hbrdp_encoder *enc, uint64_t pts_us,
   return 0;
 }
 
+uint32_t hbrdp_enc_mjpeg_quality(const struct hbrdp_encoder *enc) {
+  return enc ? enc->mjpeg_dyn_q : 80u;
+}
+
+int hbrdp_enc_mjpeg_needs_sharp_refresh(const struct hbrdp_encoder *enc,
+                                        uint64_t now_us) {
+  if (!enc || !enc->mjpeg_last_reduced || enc->mjpeg_last_us == 0)
+    return 0;
+  return (now_us >= enc->mjpeg_last_us + 150000ull) ? 1 : 0;
+}
+
+void hbrdp_enc_mjpeg_reset_quality(struct hbrdp_encoder *enc) {
+  if (!enc) return;
+  enc->mjpeg_dyn_q = enc->cfg.jpeg_quality;
+  enc->mjpeg_ewma_mbps = 0.0;
+  enc->mjpeg_last_us = 0;
+  enc->mjpeg_last_reduced = 0;
+}
+
+static uint32_t mjpeg_pick_quality(struct hbrdp_encoder *enc, int is_partial,
+                                   uint64_t now_us) {
+  uint32_t base_q = enc->cfg.jpeg_quality;
+  if (enc->mjpeg_last_us == 0 ||
+      (now_us > enc->mjpeg_last_us && (now_us - enc->mjpeg_last_us) >= 250000ull)) {
+    enc->mjpeg_dyn_q = base_q;
+    enc->mjpeg_ewma_mbps = 0.0;
+    enc->mjpeg_last_reduced = 0;
+    return base_q;
+  }
+  if (is_partial && !enc->last_dirty.is_full && enc->last_dirty.count > 0) {
+    uint64_t dirty_px = 0;
+    for (uint32_t i = 0; i < enc->last_dirty.count; i++) {
+      dirty_px += (uint64_t)enc->last_dirty.rects[i].w *
+                  (uint64_t)enc->last_dirty.rects[i].h;
+    }
+    uint64_t total_px = (uint64_t)enc->cfg.width * (uint64_t)enc->cfg.height;
+    /* Keep crisp full jpeg_quality on small/medium UI updates (<25% area). */
+    if (total_px > 0 && dirty_px * 100ull < total_px * 25ull)
+      return base_q;
+  }
+  return enc->mjpeg_dyn_q;
+}
+
+static void mjpeg_update_rate_ctrl(struct hbrdp_encoder *enc, size_t frame_bytes,
+                                   uint32_t used_q, uint64_t now_us) {
+  if (enc->mjpeg_last_us > 0 && now_us > enc->mjpeg_last_us) {
+    uint64_t dt_us = now_us - enc->mjpeg_last_us;
+    if (dt_us < 10000ull) dt_us = 10000ull;
+    if (dt_us > 500000ull) dt_us = 500000ull;
+    double inst_mbps = ((double)frame_bytes * 8.0) / (double)dt_us;
+    if (enc->mjpeg_ewma_mbps <= 0.0)
+      enc->mjpeg_ewma_mbps = inst_mbps;
+    else
+      enc->mjpeg_ewma_mbps = 0.75 * enc->mjpeg_ewma_mbps + 0.25 * inst_mbps;
+
+    /* Target ~1.25x negotiated max_bitrate_mbps (25..31 Mbps @ 20..25 Mbps cfg)
+     * during sustained full-screen motion, slashing 115 Mbps spikes ~3x while
+     * keeping floor >= Q35 for clean motion. */
+    double target_mbps = (double)(enc->cfg.bitrate_mbps ? enc->cfg.bitrate_mbps : 25u) * 1.25;
+    uint32_t q_min = (enc->cfg.jpeg_quality > 35u) ? 35u : enc->cfg.jpeg_quality;
+    if (enc->mjpeg_ewma_mbps > target_mbps * 1.15) {
+      uint32_t step = (enc->mjpeg_ewma_mbps > target_mbps * 2.0) ? 10u :
+                      ((enc->mjpeg_ewma_mbps > target_mbps * 1.45) ? 6u : 3u);
+      enc->mjpeg_dyn_q = (enc->mjpeg_dyn_q > q_min + step)
+                             ? (enc->mjpeg_dyn_q - step)
+                             : q_min;
+    } else if (enc->mjpeg_ewma_mbps < target_mbps * 0.80 &&
+               enc->mjpeg_dyn_q < enc->cfg.jpeg_quality) {
+      enc->mjpeg_dyn_q += 2u;
+      if (enc->mjpeg_dyn_q > enc->cfg.jpeg_quality)
+        enc->mjpeg_dyn_q = enc->cfg.jpeg_quality;
+    }
+  }
+  enc->mjpeg_last_us = now_us;
+  enc->mjpeg_last_reduced = (used_q < enc->cfg.jpeg_quality) ? 1 : 0;
+}
+
 int hbrdp_enc_encode_mjpeg(struct hbrdp_encoder *enc, struct hbrdp_enc_out *out) {
   if (!enc || !enc->tj_w[0] || !out) return -1;
+
+  uint64_t now_us = enc_mono_us();
+  uint32_t q_use = mjpeg_pick_quality(enc, 0, now_us);
 
   uint32_t w = enc->cfg.width;
   uint32_t h = enc->cfg.height;
@@ -1053,7 +1152,7 @@ int hbrdp_enc_encode_mjpeg(struct hbrdp_encoder *enc, struct hbrdp_enc_out *out)
     j->stride  = enc->bgra_stride;
     j->height  = (int)cur_h;
     j->tjpf    = tjpf;
-    j->quality = (int)enc->cfg.jpeg_quality;
+    j->quality = (int)q_use;
     j->x       = 0;
     j->y       = (uint16_t)y_off;
   }
@@ -1094,6 +1193,8 @@ int hbrdp_enc_encode_mjpeg(struct hbrdp_encoder *enc, struct hbrdp_enc_out *out)
     data_off += slen;
   }
 
+  mjpeg_update_rate_ctrl(enc, data_off, q_use, now_us);
+
   out->data = enc->mjpeg_buf;
   out->len = data_off;
   out->is_keyframe = 1;
@@ -1114,6 +1215,9 @@ int hbrdp_enc_encode_mjpeg_dirty(struct hbrdp_encoder *enc, int allow_partial,
   uint32_t n = enc->last_dirty.count;
   if (n > HBRDP_DIRTY_MAX_RECTS)
     return hbrdp_enc_encode_mjpeg(enc, out);
+
+  uint64_t now_us = enc_mono_us();
+  uint32_t q_use = mjpeg_pick_quality(enc, 1, now_us);
 
   int tjpf = enc->bgra_is_rgba ? TJPF_RGBA : TJPF_BGRA;
   int extra_slots = HBRDP_MJPEG_MAX_JOBS - (int)n;
@@ -1145,7 +1249,7 @@ int hbrdp_enc_encode_mjpeg_dirty(struct hbrdp_encoder *enc, int allow_partial,
       j->stride  = enc->bgra_stride;
       j->height  = (int)r->h;
       j->tjpf    = tjpf;
-      j->quality = (int)enc->cfg.jpeg_quality;
+      j->quality = (int)q_use;
       j->x       = r->x;
       j->y       = r->y;
     } else {
@@ -1164,7 +1268,7 @@ int hbrdp_enc_encode_mjpeg_dirty(struct hbrdp_encoder *enc, int allow_partial,
         j->stride  = enc->bgra_stride;
         j->height  = (int)cur_h;
         j->tjpf    = tjpf;
-        j->quality = (int)enc->cfg.jpeg_quality;
+        j->quality = (int)q_use;
         j->x       = r->x;
         j->y       = (uint16_t)(r->y + y_rel);
         emitted++;
@@ -1216,6 +1320,8 @@ int hbrdp_enc_encode_mjpeg_dirty(struct hbrdp_encoder *enc, int allow_partial,
     memcpy(enc->mjpeg_buf + data_off, enc->mjpeg_jobs[i].out_buf, slen);
     data_off += slen;
   }
+
+  mjpeg_update_rate_ctrl(enc, data_off, q_use, now_us);
 
   out->data = enc->mjpeg_buf;
   out->len = data_off;

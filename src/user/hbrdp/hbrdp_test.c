@@ -737,20 +737,34 @@ static int test_chrome_full_window_diff_and_parallel_mjpeg(void) {
   }
   tjDestroy(tjd);
 
-  /* 3. 1080p 4-worker parallel full-frame MJPEG throughput check */
+  /* 3. 1080p 4-worker parallel full-frame MJPEG throughput + adaptive quality check */
+  hbrdp_enc_mjpeg_reset_quality(enc);
+  CHECK(hbrdp_enc_mjpeg_quality(enc) == 80u, "initial dynamic quality is 80");
   const int N = 30;
   uint64_t t0 = now_us();
   size_t mjpeg_bytes = 0;
+  size_t first_len = 0, last_len = 0;
   for (int i = 0; i < N; i++) {
     CHECK(hbrdp_enc_encode_mjpeg(enc, &jout) == 0 && jout.len > 0, "1080p parallel mjpeg");
+    if (i == 0) first_len = jout.len;
+    last_len = jout.len;
     mjpeg_bytes += jout.len;
   }
   uint64_t dt_us = now_us() - t0;
   double mfps = (double)N / ((double)dt_us / 1e6);
-  printf("  -> 1080p 4-worker MJPEG: %d frames in %.2f ms (%.1f FPS, %.2f ms/f, avg %zu B)\n",
+  uint32_t dyn_q = hbrdp_enc_mjpeg_quality(enc);
+  printf("  -> 1080p 4-worker MJPEG: %d frames in %.2f ms (%.1f FPS, %.2f ms/f, avg=%zu B, first=%zu B -> adapted=%zu B @ Q%u)\n",
          N, (double)dt_us / 1000.0, mfps, ((double)dt_us / 1000.0) / N,
-         mjpeg_bytes / (size_t)N);
+         mjpeg_bytes / (size_t)N, first_len, last_len, dyn_q);
   CHECK(mfps >= 60.0, "1080p 4-worker MJPEG >= 60 FPS");
+  CHECK(dyn_q < 80u && dyn_q >= 35u, "adaptive MJPEG quality stepped down under sustained full-screen motion");
+  CHECK(last_len < first_len / 2u, "adaptive MJPEG cut full-motion payload >2x");
+  CHECK(hbrdp_enc_mjpeg_needs_sharp_refresh(enc, now_us() + 200000ull) == 1,
+        "idle sharp refresh triggered after motion pause");
+  hbrdp_enc_mjpeg_reset_quality(enc);
+  CHECK(hbrdp_enc_mjpeg_quality(enc) == 80u, "reset restores full Q80");
+  CHECK(hbrdp_enc_encode_mjpeg(enc, &jout) == 0 && jout.len >= (first_len * 9u) / 10u,
+        "post-reset refresh restores crisp Q80 payload");
 
   hbrdp_enc_destroy(enc);
   free(fb);

@@ -89,4 +89,12 @@ int hbrdp_enc_encode_mjpeg_dirty(struct hbrdp_encoder *enc, int allow_partial,
                                  struct hbrdp_enc_out *out,
                                  int *out_is_partial);
 
+/* Adaptive MJPEG quality helpers: returns current dynamic JPEG quality,
+ * checks whether an idle crisp refresh is due after full-motion throttling,
+ * and resets dynamic quality back to cfg.jpeg_quality. */
+uint32_t hbrdp_enc_mjpeg_quality(const struct hbrdp_encoder *enc);
+int      hbrdp_enc_mjpeg_needs_sharp_refresh(const struct hbrdp_encoder *enc,
+                                             uint64_t now_us);
+void     hbrdp_enc_mjpeg_reset_quality(struct hbrdp_encoder *enc);
+
 #endif /* HBRDP_ENC_H */

@@ -47,6 +47,8 @@ struct hbrdp_enc_pkt {
 
 struct ws_client {
   int                    active;
+  int                    hello_seen;
+  uint8_t                default_codec;
   uint8_t                codec;
   uint8_t                target_fps;
   uint16_t               max_bitrate_mbps;
@@ -309,7 +311,9 @@ static ssize_t conn_nb_write(struct conn_ctx *c, const uint8_t *buf, size_t len)
   if (!c->is_tls) {
     ssize_t r = send(c->fd, buf, len, MSG_NOSIGNAL);
     if (r >= 0) return r;
-    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return -2;
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ||
+        errno == ENOBUFS)
+      return -2;
     return -1;
   }
   int r = mbedtls_ssl_write(&c->ssl, buf, len);
@@ -567,7 +571,7 @@ static uint32_t srv_compute_server_caps(struct hbrdp_srv *srv) {
   return scaps;
 }
 
-static struct ws_client *register_ws_client(struct hbrdp_srv *srv) {
+static struct ws_client *register_ws_client(struct hbrdp_srv *srv, int is_tls) {
   pthread_mutex_lock(&srv->clients_mu);
   struct ws_client *slot = NULL;
   for (int i = 0; i < MAX_WS_CLIENTS; i++) {
@@ -586,10 +590,12 @@ static struct ws_client *register_ws_client(struct hbrdp_srv *srv) {
   }
   pthread_mutex_init(&slot->mu, NULL);
   slot->active = 1;
-  slot->codec = HBRDP_CODEC_H264_ANNEXB;
+  slot->hello_seen = 0;
+  slot->default_codec = is_tls ? HBRDP_CODEC_H264_ANNEXB : HBRDP_CODEC_MJPEG_SLICES;
+  slot->codec = 0; /* wait for CLIENT_HELLO (150ms passive fallback) */
   slot->target_fps = (uint8_t)srv->cfg.target_fps;
   slot->max_bitrate_mbps = (uint16_t)srv->cfg.bitrate_mbps;
-  slot->caps = HBRDP_CAP_WEBCODECS;
+  slot->caps = is_tls ? HBRDP_CAP_WEBCODECS : HBRDP_CAP_WASM_SIMD;
   slot->need_full_mjpeg = 1;
   slot->ctrl_head = 0;
   slot->ctrl_tail = 0;
@@ -606,7 +612,6 @@ static struct ws_client *register_ws_client(struct hbrdp_srv *srv) {
   memset(slot->audio_q, 0, sizeof(slot->audio_q));
 
   srv->num_clients++;
-  srv->force_idr = 1;
   pthread_cond_broadcast(&srv->clients_cv);
   pthread_cond_broadcast(&srv->tx_cv);
   pthread_mutex_unlock(&srv->clients_mu);
@@ -763,11 +768,22 @@ static void handle_c2s_message(struct hbrdp_srv *srv, struct ws_client *wc,
     if (mbps > 50) mbps = 50;
 
     pthread_mutex_lock(&srv->clients_mu);
+    uint8_t old_codec = wc->codec;
+    wc->hello_seen = 1;
     wc->codec = chosen;
     wc->target_fps = (uint8_t)fps;
     wc->max_bitrate_mbps = (uint16_t)mbps;
     wc->caps = h.caps;
     wc->need_full_mjpeg = 1;
+    if (old_codec != chosen) {
+      /* Purge any queued video frame from the previous codec before switch. */
+      pthread_mutex_lock(&wc->mu);
+      if (wc->pending_video) {
+        pkt_unref(wc->pending_video);
+        wc->pending_video = NULL;
+      }
+      pthread_mutex_unlock(&wc->mu);
+    }
     uint8_t acodec = negotiate_audio_codec(srv, h.caps, wc->audio_pref);
     wc->audio_codec = acodec;
     wc->audio_enabled = (acodec != HBRDP_ACODEC_NONE && !wc->audio_muted) ? 1 : 0;
@@ -1024,25 +1040,11 @@ static void ws_send_ctrl_raw(struct conn_ctx *c, uint8_t opcode,
   (void)conn_write_all_tmo(c, buf, 2 + len, 1000);
 }
 
-static void ws_client_loop(struct conn_ctx *c) {
+static void ws_client_loop(struct conn_ctx *c, const uint8_t *init_rx,
+                           size_t init_rx_len) {
   struct hbrdp_srv *srv = c->srv;
-  struct ws_client *wc = register_ws_client(srv);
+  struct ws_client *wc = register_ws_client(srv, c->is_tls);
   if (!wc) return;
-
-  /* Send immediate HELLO_ACK on connect so client knows stream dims right away. */
-  {
-    uint32_t w = 0, h = 0;
-    hbrdp_cap_get_dims(srv->cfg.cap, &w, &h);
-    struct hbrdp_hello_ack ack = {
-      .codec = wc->codec,
-      .target_fps = wc->target_fps,
-      .max_bitrate_mbps = wc->max_bitrate_mbps,
-      .server_caps = srv_compute_server_caps(srv),
-    };
-    (void)queue_ctrl_pkt(wc, pkt_create(HBRDP_MSG_HELLO_ACK, wc->codec, 0, 0,
-                                        (uint16_t)w, (uint16_t)h, now_us(),
-                                        (const uint8_t *)&ack, sizeof(ack)));
-  }
 
   uint8_t *rx_buf = malloc(WS_RX_MAX);
   if (!rx_buf) {
@@ -1050,27 +1052,25 @@ static void ws_client_loop(struct conn_ctx *c) {
     return;
   }
   size_t rx_len = 0;
+  if (init_rx && init_rx_len > 0) {
+    if (init_rx_len > WS_RX_MAX) init_rx_len = WS_RX_MAX;
+    memcpy(rx_buf, init_rx, init_rx_len);
+    rx_len = init_rx_len;
+  }
 
   struct hbrdp_enc_pkt *cur_pkt = NULL;
   size_t cur_off = 0;
-  uint64_t last_stats_us = now_us();
+  uint64_t connect_us = now_us();
+  uint64_t last_stats_us = connect_us;
 
   while (!atomic_load(&srv->stopping)) {
-    /* 1. Drain RX first so interactive input (mouse/clicks/keys) and PINGs are
-     *    never delayed behind large outgoing video frames. Coalesce consecutive
-     *    pure-motion MOUSE_ABS frames within a single RX burst. */
+    /* 1. Drain RX first so interactive input (mouse/clicks/keys), CLIENT_HELLO,
+     *    and PINGs are never delayed behind large outgoing video frames. */
     int closed = 0;
     int has_pending_move = 0;
     struct hbrdp_c2s_mouse_abs pending_move;
     for (;;) {
-      if (rx_len >= WS_RX_MAX) {
-        closed = 1;
-        break;
-      }
-      ssize_t r = conn_nb_read(c, rx_buf + rx_len, WS_RX_MAX - rx_len);
-      if (r > 0) {
-        rx_len += (size_t)r;
-        /* Parse complete WS frames from rx_buf. */
+      if (rx_len >= 2) {
         size_t pos = 0;
         while (rx_len - pos >= 2) {
           const uint8_t *f = rx_buf + pos;
@@ -1154,11 +1154,18 @@ static void ws_client_loop(struct conn_ctx *c) {
           rx_len -= pos;
         }
         if (closed) break;
-        if (c->is_tls && mbedtls_ssl_get_bytes_avail(&c->ssl) > 0)
-          continue;
+      }
+
+      if (rx_len >= WS_RX_MAX) {
+        closed = 1;
+        break;
+      }
+      ssize_t r = conn_nb_read(c, rx_buf + rx_len, WS_RX_MAX - rx_len);
+      if (r > 0) {
+        rx_len += (size_t)r;
         continue;
       }
-      if (r == 0) {
+      if (r == 0 || r == -1) {
         closed = 1;
         break;
       }
@@ -1175,9 +1182,40 @@ static void ws_client_loop(struct conn_ctx *c) {
     }
     if (closed) break;
 
-    /* 2. Periodic STATS packet every 500ms (queued before TX flush). */
     uint64_t cur_us = now_us();
-    if (cur_us - last_stats_us >= 500000ull) {
+
+    /* Passive-client fallback: if no CLIENT_HELLO arrived within 150 ms,
+     * negotiate default codec (H.264 on WSS, MJPEG on plain WS) and send HELLO_ACK. */
+    if (!wc->hello_seen && cur_us >= connect_us + 150000ull) {
+      pthread_mutex_lock(&srv->clients_mu);
+      if (!wc->hello_seen) {
+        wc->hello_seen = 1;
+        wc->codec = wc->default_codec;
+        wc->need_full_mjpeg = 1;
+        srv->force_idr = 1;
+        pthread_cond_broadcast(&srv->clients_cv);
+        pthread_cond_broadcast(&srv->tx_cv);
+      }
+      uint8_t chosen = wc->codec;
+      uint8_t tfps = wc->target_fps;
+      uint16_t mbps = wc->max_bitrate_mbps;
+      pthread_mutex_unlock(&srv->clients_mu);
+
+      uint16_t w = 0, h = 0, mw = 0, mh = 0;
+      srv_effective_dims(srv, &w, &h, &mw, &mh);
+      struct hbrdp_hello_ack ack = {
+        .codec = chosen,
+        .target_fps = tfps,
+        .max_bitrate_mbps = mbps,
+        .server_caps = srv_compute_server_caps(srv),
+      };
+      (void)queue_ctrl_pkt(wc, pkt_create(HBRDP_MSG_HELLO_ACK, chosen, 0, 0,
+                                          w, h, cur_us,
+                                          (const uint8_t *)&ack, sizeof(ack)));
+    }
+
+    /* 2. Periodic STATS packet every 500ms (queued before TX flush). */
+    if (wc->hello_seen && cur_us - last_stats_us >= 500000ull) {
       last_stats_us = cur_us;
       struct hbrdp_stats_snapshot snap;
       pthread_mutex_lock(&srv->stats_mu);
@@ -1231,7 +1269,7 @@ static void ws_client_loop(struct conn_ctx *c) {
       { .fd = c->fd, .events = (short)(POLLIN | (want_write ? POLLOUT : 0)) },
       { .fd = wc->wakeup_pipe[0], .events = POLLIN },
     };
-    int pr = poll(pfds, 2, 250);
+    int pr = poll(pfds, 2, wc->hello_seen ? 250 : 50);
     if (pr < 0 && errno != EINTR) break;
     if (pfds[1].revents & POLLIN) {
       uint8_t drain[64];
@@ -1501,8 +1539,16 @@ static void handle_http_connection(struct conn_ctx *c) {
                             "Sec-WebSocket-Accept: %s\r\n\r\n",
                             (char *)accept_b64);
         if (rlen > 0 && conn_write_all_tmo(c, (const uint8_t *)resp, (size_t)rlen, 5000) == 0) {
+          uint8_t *pipelined = NULL;
+          size_t pipelined_len = body_have;
+          if (pipelined_len > 0) {
+            pipelined = malloc(pipelined_len);
+            if (pipelined) memcpy(pipelined, body, pipelined_len);
+            else pipelined_len = 0;
+          }
           free(req_buf);
-          ws_client_loop(c);
+          ws_client_loop(c, pipelined, pipelined_len);
+          free(pipelined);
           return;
         }
       }
@@ -1746,17 +1792,26 @@ void hbrdp_srv_stop(struct hbrdp_srv *srv) {
   free(srv);
 }
 
+static int count_negotiated_clients_locked(const struct hbrdp_srv *srv) {
+  int n = 0;
+  for (int i = 0; i < MAX_WS_CLIENTS; i++) {
+    if (srv->clients[i].active && srv->clients[i].codec != 0)
+      n++;
+  }
+  return n;
+}
+
 int hbrdp_srv_active_codecs(struct hbrdp_srv *srv, int *want_h264,
                             int *want_mjpeg, int *force_idr,
                             uint32_t *target_fps_out,
                             uint32_t *bitrate_mbps_out) {
-  int h264 = 0, mjpeg = 0;
+  int h264 = 0, mjpeg = 0, count = 0;
   pthread_mutex_lock(&srv->clients_mu);
-  int count = srv->num_clients;
   for (int i = 0; i < MAX_WS_CLIENTS; i++) {
-    if (!srv->clients[i].active) continue;
+    if (!srv->clients[i].active || srv->clients[i].codec == 0) continue;
+    count++;
     if (srv->clients[i].codec == HBRDP_CODEC_MJPEG_SLICES) mjpeg = 1;
-    else h264 = 1;
+    else if (srv->clients[i].codec == HBRDP_CODEC_H264_ANNEXB) h264 = 1;
   }
   if (force_idr) {
     *force_idr = srv->force_idr;
@@ -1861,11 +1916,11 @@ int hbrdp_srv_wait_for_clients(struct hbrdp_srv *srv, int timeout_ms) {
   }
 
   pthread_mutex_lock(&srv->clients_mu);
-  while (srv->num_clients == 0 && !atomic_load(&srv->stopping)) {
+  while (count_negotiated_clients_locked(srv) == 0 && !atomic_load(&srv->stopping)) {
     int rc = pthread_cond_timedwait(&srv->clients_cv, &srv->clients_mu, &ts);
     if (rc == ETIMEDOUT) break;
   }
-  int n = srv->num_clients;
+  int n = count_negotiated_clients_locked(srv);
   int stop = atomic_load(&srv->stopping);
   pthread_mutex_unlock(&srv->clients_mu);
   if (stop) return 0;
@@ -1891,14 +1946,14 @@ int hbrdp_srv_wait_video_ready(struct hbrdp_srv *srv, int timeout_ms) {
       ret = 0;
       break;
     }
-    if (srv->num_clients == 0 || srv->force_idr) {
+    if (count_negotiated_clients_locked(srv) == 0 || srv->force_idr) {
       ret = 1;
       break;
     }
     int any_ready = 0;
     for (int i = 0; i < MAX_WS_CLIENTS; i++) {
       struct ws_client *c = &srv->clients[i];
-      if (!c->active) continue;
+      if (!c->active || c->codec == 0) continue;
       if (c->codec == HBRDP_CODEC_MJPEG_SLICES && c->need_full_mjpeg) {
         any_ready = 1;
         break;

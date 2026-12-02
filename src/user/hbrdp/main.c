@@ -522,11 +522,13 @@ int main(int argc, char **argv) {
     struct hbrdp_load_result load_res;
     memset(&load_res, 0, sizeof(load_res));
     load_res.any_changed = 1;
+    int sharp_refresh_only = 0;
 
     if (got_new) {
       if (fr.width != last_w || fr.height != last_h) {
         force_idr = 1;
         mjpeg_need_full = 1;
+        hbrdp_enc_mjpeg_reset_quality(enc);
       }
       last_seq = fr.seq;
       last_w = fr.width;
@@ -557,17 +559,25 @@ int main(int argc, char **argv) {
         total_skipped_frames++;
         goto update_stats;
       }
-    } else if (!have_cached_frame || (!force_idr && !(want_mjpeg && mjpeg_need_full))) {
-      /* Nothing new and no keyframe requested on idle screen. */
-      continue;
-    } else {
+    } else if (have_cached_frame && (force_idr || (want_mjpeg && mjpeg_need_full))) {
       (void)hbrdp_enc_reconfigure(enc, last_w, last_h, neg_fps, neg_mbps);
+      if (want_mjpeg && mjpeg_need_full)
+        hbrdp_enc_mjpeg_reset_quality(enc);
+    } else if (have_cached_frame && want_mjpeg && hbrdp_enc_has_bgra(enc) &&
+               hbrdp_enc_mjpeg_needs_sharp_refresh(enc, mono_us())) {
+      /* Motion paused after adaptive MJPEG throttling: send one crisp full-Q refresh. */
+      hbrdp_enc_mjpeg_reset_quality(enc);
+      mjpeg_need_full = 1;
+      sharp_refresh_only = 1;
+    } else {
+      /* Nothing new and no keyframe/refresh requested on idle screen. */
+      continue;
     }
 
     uint64_t ts_us = got_new ? fr.timestamp_us : mono_us();
     uint32_t seq_id = ++out_seq;
 
-    if (want_h264) {
+    if (want_h264 && !sharp_refresh_only) {
       uint64_t e0 = mono_us();
       struct hbrdp_enc_out out;
       if (hbrdp_enc_encode_h264(enc, ts_us, force_idr, &out) == 0 && out.len > 0) {
