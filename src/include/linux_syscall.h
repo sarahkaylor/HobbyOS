@@ -615,7 +615,11 @@
 #define L_SIGSYS  31
 #define L_SYS_SECCOMP 1
 #define L_SA_SIGINFO 0x4
+#define L_SA_RESTORER 0x04000000
+#define L_SA_ONSTACK 0x08000000
 #define L_SA_RESTART 0x10000000
+#define L_SA_NODEFER 0x40000000
+#define L_SA_RESETHAND 0x80000000U
 
 /* --- epoll (docs §3) --------------------------------------------------- */
 #define L_EPOLLIN  0x1

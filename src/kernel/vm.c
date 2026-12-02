@@ -7001,7 +7001,22 @@ uint64_t vm_map_vdso(struct addr_space *as) {
   (void)hb_clock_realtime_ms();
   return CP_VDSO_VA;
 #else
-  (void)as;
-  return 0;
+  if (!as || as->layout != VM_LAYOUT_COMPAT)
+    return 0;
+  extern int arm64_vdso_get_page(uint64_t *vdso_pa) __attribute__((weak));
+  if (!arm64_vdso_get_page)
+    return 0;
+  uint64_t vdso_pa = 0;
+  if (!arm64_vdso_get_page(&vdso_pa))
+    return 0;
+  if (vm_region_find(as, CP_VDSO_VA))
+    return CP_VDSO_VA; /* idempotent */
+  if (vm_region_insert(as, CP_VDSO_VA, FRAME_SIZE, VM_PROT_READ | VM_PROT_EXEC,
+                       VMK_FB, VM_MAP_SHARED, 0, 0) != 0)
+    return 0;
+  if (vm_map_page(as, CP_VDSO_VA, vdso_pa, VM_PROT_READ | VM_PROT_EXEC,
+                  VMK_FB) != 0)
+    return 0;
+  return CP_VDSO_VA;
 #endif
 }

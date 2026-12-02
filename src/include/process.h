@@ -272,12 +272,9 @@ struct addr_space;
  * each grow 1.5 KiB per slot (x86_64: 2 x 768 KiB of BSS).  The native
  * execve keeps its copy in a frame, not on the kernel stack (trap.c).  ARM
  * keeps 512 (and the old truncating behaviour, process_read_envp). */
-#ifdef __x86_64__
+/* Both x86_64 and ARM64 carry 2048-byte environment blobs for desktop/Chrome
+ * sessions (DBUS/PULSE/DISPLAY/XDG_RUNTIME_DIR/HOME/PATH). */
 #define HO_ENV_LEN 2048
-#else
-#define HO_ENV_LEN 512 /* ARM: its .bss must stay inside the limine placement
-                          window (linker.ld), and the compat class is x86-only */
-#endif
 
 /* cp/exec: the cwd and the /proc/self/exe path hold a full VFS path
  * (VFS_PATH_MAX in vfs.h; equality asserted where both headers meet). */
@@ -1059,11 +1056,9 @@ int process_thread_create(struct process *caller, uint64_t entry, uint64_t arg,
  * first). Fixed per-PCB state, O(64) scans; no allocation, no new lock. */
 int process_futex(struct process *caller, struct trap_frame *tf, uint64_t uaddr,
                   int op, int64_t val, int64_t timeout_ms);
-#ifdef __x86_64__
-/* GB-021: Linux clone(2) bridge (mutex/thread model, x64 compat only). */
+/* GB-021: Linux clone(2) bridge (thread model, both x86_64 and ARM64). */
 int process_clone(struct process *caller, struct trap_frame *tf, uint64_t flags,
                   uint64_t stack, uint64_t ptid, uint64_t ctid, uint64_t tls);
-#endif
 
 /* SYS_THREAD_EXIT (74): exit only the calling thread; retval recorded in
  * the PCB for diagnostics (the authoritative value travels via the user

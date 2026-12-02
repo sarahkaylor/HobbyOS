@@ -247,13 +247,16 @@ for bad, desc in [
     if m:
         fail(f"forbidden row matched ({desc}): {m.group(0)}")
 
-# Verify exit codes of both probes (PIDs extracted from v2 loader lines).
-exits = re.findall(r"\[EXITPC\] pid=(\d+) last_user_pc=\S+ code=(0x[0-9a-fA-F]+)", text)
-if len(exits) < 2:
-    fail(f"expected >=2 probe exits, saw {exits}")
-for pid, code in exits:
+# Verify exit codes of the top-level wave probe PIDs (fork/vfork test children
+# intentionally exit with non-zero status codes like 42 / 7 to test waitpid).
+wave_pids = set(re.findall(r"v2 loader: PID=(\d+) ", text))
+exits = dict(re.findall(r"\[EXITPC\] pid=(\d+) last_user_pc=\S+ code=(0x[0-9a-fA-F]+)", text))
+if len(wave_pids) < 2:
+    fail(f"expected >=2 wave probe PIDs, saw {wave_pids}")
+for pid in sorted(wave_pids):
+    code = exits.get(pid)
     if code != "0x0":
-        fail(f"process pid={pid} exited with non-zero code={code}")
+        fail(f"wave probe pid={pid} exited with code={code} (expected 0x0)")
 
 # Verify no unexpected [LCOMPAT] ENOSYS (only intentional nr=999 from ARM64ST.ELF).
 enosys = re.findall(r"\[LCOMPAT\] ENOSYS nr=(\d+) name=(\S+)", text)

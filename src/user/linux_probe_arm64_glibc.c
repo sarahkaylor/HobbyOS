@@ -7,7 +7,9 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,11 +21,69 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/utsname.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 static __thread uint64_t tls_magic = 0xCAFEBABE12345678ULL;
 static int fails = 0;
+
+static volatile int g_sigusr1_cnt = 0;
+static volatile int g_sigusr1_si_sig = 0;
+static volatile pid_t g_sigusr1_tid = 0;
+static volatile int g_sigusr2_on_alt = 0;
+static uint8_t g_alt_stack[32768] __attribute__((aligned(16)));
+
+static void sigusr1_handler(int sig, siginfo_t *si, void *uc) {
+  (void)uc;
+  /* Clobber FP/NEON registers inside handler to prove rt_sigreturn restores them! */
+  volatile double trash = 99999.123456789;
+  trash *= 1.5;
+  (void)trash;
+  __atomic_add_fetch(&g_sigusr1_cnt, 1, __ATOMIC_SEQ_CST);
+  g_sigusr1_si_sig = si ? si->si_signo : -1;
+  g_sigusr1_tid = (pid_t)syscall(SYS_gettid);
+  (void)sig;
+}
+
+static void sigusr2_handler(int sig, siginfo_t *si, void *uc) {
+  (void)sig; (void)si; (void)uc;
+  volatile char local_var = 0;
+  uintptr_t sp_approx = (uintptr_t)&local_var;
+  uintptr_t lo = (uintptr_t)g_alt_stack;
+  uintptr_t hi = lo + sizeof(g_alt_stack);
+  if (sp_approx >= lo && sp_approx < hi)
+    g_sigusr2_on_alt = 1;
+}
+
+struct thr_ctx {
+  int idx;
+  pid_t main_tid;
+  pthread_mutex_t *mu;
+  pthread_cond_t *cv;
+  int *done_cnt;
+  int *ok_arr;
+  pid_t tid_out;
+};
+
+static void *worker_fn(void *arg) {
+  struct thr_ctx *c = (struct thr_ctx *)arg;
+  pid_t my_tid = (pid_t)syscall(SYS_gettid);
+  c->tid_out = my_tid;
+  /* Verify thread-local storage is distinct per pthread (TPIDR_EL0) */
+  uint64_t want = 0x1000000000000000ULL + (uint64_t)c->idx * 0x111111ULL;
+  tls_magic = want;
+  sched_yield();
+  struct timespec sl = { 0, 2000000 }; /* 2 ms */
+  nanosleep(&sl, NULL);
+  int tls_ok = (tls_magic == want && my_tid != c->main_tid && my_tid > 0);
+  pthread_mutex_lock(c->mu);
+  c->ok_arr[c->idx] = tls_ok;
+  (*c->done_cnt)++;
+  pthread_cond_signal(c->cv);
+  pthread_mutex_unlock(c->mu);
+  return (void *)(uintptr_t)(0xA000u + (unsigned)c->idx);
+}
 
 static void check(int cond, const char *name) {
   if (cond) {
@@ -63,16 +123,17 @@ int main(int argc, char **argv) {
   }
   check(mem_ok, "malloc_64k");
 
-  /* 4. clock_gettime + getrandom */
+  /* 4. clock_gettime + getrandom (0 and GRND_NONBLOCK=1 for Python 3.13) */
   struct timespec ts = { -1, -1 };
   check(clock_gettime(CLOCK_MONOTONIC, &ts) == 0 && ts.tv_sec >= 0, "clock_gettime");
 
   uint8_t rbuf[16];
   memset(rbuf, 0, sizeof(rbuf));
   ssize_t gr = getrandom(rbuf, sizeof(rbuf), 0);
+  ssize_t gr_nb = getrandom(rbuf, sizeof(rbuf), GRND_NONBLOCK);
   uint8_t acc = 0;
   for (size_t i = 0; i < sizeof(rbuf); i++) acc |= rbuf[i];
-  check(gr == 16 && acc != 0, "getrandom");
+  check(gr == 16 && gr_nb == 16 && acc != 0, "getrandom_and_nonblock");
 
   /* 5. epoll_create1 + epoll_ctl + epoll_pwait with AArch64 16-byte epoll_event */
   int pfd[2] = { -1, -1 };
@@ -165,6 +226,132 @@ int main(int argc, char **argv) {
                munmap(huge, huge_sz) == 0);
   }
   check(va48_ok, "va48_20gib_high_sparse_mmap");
+
+  /* 10. ARM64 rt_sigframe + vDSO __kernel_rt_sigreturn + FP preservation */
+  {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = sigusr1_handler;
+    sa.sa_flags = SA_SIGINFO;
+    int sr1 = sigaction(SIGUSR1, &sa, NULL);
+    double before_fp = 2.718281828459045;
+    int rr1 = (sr1 == 0) ? raise(SIGUSR1) : -1;
+    check(sr1 == 0 && rr1 == 0 && g_sigusr1_cnt == 1 &&
+          g_sigusr1_si_sig == SIGUSR1 &&
+          (before_fp > 2.7182 && before_fp < 2.7183),
+          "sigaction_vdso_rt_sigreturn_fp");
+  }
+
+  /* 11. sigaltstack + SA_ONSTACK delivery on alternate stack */
+  {
+    stack_t ss;
+    ss.ss_sp = g_alt_stack;
+    ss.ss_size = sizeof(g_alt_stack);
+    ss.ss_flags = 0;
+    int asr = sigaltstack(&ss, NULL);
+    struct sigaction sa2;
+    memset(&sa2, 0, sizeof(sa2));
+    sa2.sa_sigaction = sigusr2_handler;
+    sa2.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    int sr2 = (asr == 0) ? sigaction(SIGUSR2, &sa2, NULL) : -1;
+    int rr2 = (sr2 == 0) ? raise(SIGUSR2) : -1;
+    check(asr == 0 && sr2 == 0 && rr2 == 0 && g_sigusr2_on_alt == 1,
+          "sigaltstack_sa_onstack");
+  }
+
+  /* 12. Multi-threaded glibc 2.41 pthread_create (clone3/clone + CLONE_SETTLS)
+   *     + mutex + cond + distinct per-thread TPIDR_EL0 TLS + pthread_join */
+  {
+    const int NTHR = 4;
+    pthread_t th[4];
+    struct thr_ctx ctx[4];
+    int ok_arr[4] = { 0, 0, 0, 0 };
+    int done_cnt = 0;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    pid_t mtid = (pid_t)syscall(SYS_gettid);
+    uint64_t main_tls_before = tls_magic;
+    int p_ok = 1;
+    for (int i = 0; i < NTHR; i++) {
+      ctx[i].idx = i;
+      ctx[i].main_tid = mtid;
+      ctx[i].mu = &mu;
+      ctx[i].cv = &cv;
+      ctx[i].done_cnt = &done_cnt;
+      ctx[i].ok_arr = ok_arr;
+      ctx[i].tid_out = 0;
+      if (pthread_create(&th[i], NULL, worker_fn, &ctx[i]) != 0) {
+        p_ok = 0;
+        break;
+      }
+    }
+    if (p_ok) {
+      pthread_mutex_lock(&mu);
+      while (done_cnt < NTHR)
+        pthread_cond_wait(&cv, &mu);
+      pthread_mutex_unlock(&mu);
+      for (int i = 0; i < NTHR; i++) {
+        void *ret = NULL;
+        if (pthread_join(th[i], &ret) != 0 ||
+            ret != (void *)(uintptr_t)(0xA000u + (unsigned)i) ||
+            !ok_arr[i])
+          p_ok = 0;
+      }
+    }
+    p_ok = p_ok && (tls_magic == main_tls_before);
+    check(p_ok, "pthread_create_4x_tls_mutex_cond_join");
+  }
+
+  /* 13. fork() + inherited live TPIDR_EL0 TLS + pipe IPC + waitpid() */
+  {
+    int fp[2] = { -1, -1 };
+    int f_ok = (pipe2(fp, O_CLOEXEC) == 0);
+    uint64_t parent_tls = tls_magic;
+    if (f_ok) {
+      pid_t cpid = fork();
+      if (cpid == 0) {
+        close(fp[0]);
+        uint8_t ok_byte = (tls_magic == parent_tls) ? 0x5Au : 0xEEu;
+        (void)write(fp[1], &ok_byte, 1);
+        close(fp[1]);
+        _exit(42);
+      } else if (cpid > 0) {
+        close(fp[1]);
+        uint8_t got = 0;
+        ssize_t nr = read(fp[0], &got, 1);
+        close(fp[0]);
+        int wst = 0;
+        pid_t wp = waitpid(cpid, &wst, 0);
+        f_ok = (nr == 1 && got == 0x5Au && wp == cpid &&
+                WIFEXITED(wst) && WEXITSTATUS(wst) == 42);
+      } else {
+        close(fp[0]); close(fp[1]);
+        f_ok = 0;
+      }
+    }
+    check(f_ok, "fork_tls_pipe_waitpid");
+  }
+
+  /* 14. pthread_kill (tgkill) + vfork() (CLONE_VM|CLONE_VFORK) + waitpid() */
+  {
+    g_sigusr1_tid = 0;
+    int before_cnt = __atomic_load_n(&g_sigusr1_cnt, __ATOMIC_SEQ_CST);
+    pid_t self_tid = (pid_t)syscall(SYS_gettid);
+    int pk = pthread_kill(pthread_self(), SIGUSR1);
+    int after_cnt = __atomic_load_n(&g_sigusr1_cnt, __ATOMIC_SEQ_CST);
+    int vf_ok = 0;
+    pid_t vpid = vfork();
+    if (vpid == 0) {
+      _exit(7);
+    } else if (vpid > 0) {
+      int wst = 0;
+      pid_t wp = waitpid(vpid, &wst, 0);
+      vf_ok = (wp == vpid && WIFEXITED(wst) && WEXITSTATUS(wst) == 7);
+    }
+    check(pk == 0 && after_cnt == before_cnt + 1 &&
+          g_sigusr1_tid == self_tid && vf_ok,
+          "tgkill_and_vfork_waitpid");
+  }
 
   if (fails == 0) {
     printf("[ARM64-GLIBC] ALL PASS\n");

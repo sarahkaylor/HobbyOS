@@ -4975,15 +4975,14 @@ uint32_t linux_compat_pi_test_cas(uint32_t *word, uint32_t expect,
  * undefined-symbol-clean by accident.  linux_compat_sig_deliverable() is 0
  * because ARM has no Linux-ABI signal delivery; the trace is x64-only.
  */
-int linux_compat_sig_deliverable(struct process *p) {
+__attribute__((weak)) int linux_compat_sig_deliverable(struct process *p) {
   (void)p;
   return 0;
 }
 void futex_trace_note(struct futex_ev *ev) { (void)ev; }
 
-/* linux_compat_proc.c:639 calls this unconditionally (l_proc_rt_sigreturn), so
-   the aarch64 kernel needs it to link: ARM has no Linux-ABI signal frames. */
-int linux_compat_sigreturn(struct process *p, struct trap_frame *tf) {
+/* Weak fallback when linux_compat_arm64.c is not linked. */
+__attribute__((weak)) int linux_compat_sigreturn(struct process *p, struct trap_frame *tf) {
   (void)p;
   (void)tf;
   return 0;

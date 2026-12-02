@@ -745,7 +745,7 @@ static void sys_getrandom(struct trap_frame *tf) {
   uint32_t len = (uint32_t)tf->regs[1];
   unsigned int flags = (unsigned int)tf->regs[2];
 
-  if (flags != 0 || len > (1u << 20)) { // GRND_* unsupported / v1 cap
+  if ((flags & ~7u) || len > (1u << 20)) { /* allow GRND_NONBLOCK|RANDOM|INSECURE */
     tf->regs[0] = -EINVAL;
     return;
   }

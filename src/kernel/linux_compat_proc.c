@@ -650,10 +650,19 @@ static int l_proc_rt_sigaction(struct process *p, struct trap_frame *tf) {
     ha.sa_mask[1] = 0;
     ha.sa_flags = (int)(uint32_t)ka.sa_flags;
     ha.sa_restorer = ka.sa_restorer;
+#ifndef __x86_64__
+    /* On AArch64, glibc 2.41 does NOT set SA_RESTORER (0x04000000) and leaves
+       ka.sa_restorer uninitialized on the stack; the kernel supplies the vDSO
+       __kernel_rt_sigreturn trampoline instead. */
+    if (ha.sa_handler > 1 && (!(ka.sa_flags & L_SA_RESTORER) || ha.sa_restorer == 0)) {
+      extern uint64_t arm64_vdso_sigreturn_va(void) __attribute__((weak));
+      if (arm64_vdso_sigreturn_va)
+        ha.sa_restorer = arm64_vdso_sigreturn_va();
+    }
+#endif
     /* A caller that installed a real handler without SA_RESTORER expects the
-       KERNEL's trampoline (Linux has one).  We have none to hand out, so fall
-       back to the restorer already stored for this group — musl always sets
-       one, which is why the fallback is never exercised by the target set. */
+       KERNEL's trampoline (Linux has one).  We have none to hand out on x86_64,
+       so fall back to the restorer already stored for this group. */
     if (ha.sa_handler > 1 && ha.sa_restorer == 0) {
       struct process *grp = process_group(p);
       if (grp) ha.sa_restorer = grp->sig_restorer;
