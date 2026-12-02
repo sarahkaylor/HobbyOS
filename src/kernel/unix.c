@@ -29,9 +29,10 @@ static uint32_t unix_autobind_seq;
 extern spinlock_t proc_lock;
 
 /* Weak credential hook populated by linux_compat_cred.c (@kernel-sandbox).
- * Defaults to uid=0, gid=0 when absent while still reporting real peer pid. */
-extern int linux_cred_get_ids(struct process *p, uint32_t *uid, uint32_t *gid)
-    __attribute__((weak));
+ * Must match the exact void signature in src/include/linux_compat_cred.h!
+ * Defaults to host uid=0, gid=0 when absent while still reporting real pid. */
+extern void linux_cred_get_ids(struct process *p, uint32_t *uid_out,
+                               uint32_t *gid_out) __attribute__((weak));
 
 void usock_capture_current_cred(struct k_ucred *out) {
   if (!out) return;
@@ -44,10 +45,9 @@ void usock_capture_current_cred(struct k_ucred *out) {
   out->pid = pg ? (int32_t)pg->tgid : (int32_t)cur->pid;
   if (linux_cred_get_ids) {
     uint32_t uid = 0, gid = 0;
-    if (linux_cred_get_ids(cur, &uid, &gid) == 0) {
-      out->uid = uid;
-      out->gid = gid;
-    }
+    linux_cred_get_ids(cur, &uid, &gid);
+    out->uid = uid;
+    out->gid = gid;
   }
 }
 

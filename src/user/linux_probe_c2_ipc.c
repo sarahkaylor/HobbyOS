@@ -44,6 +44,15 @@
 #ifndef CLONE_PIDFD
 #define CLONE_PIDFD 0x00001000
 #endif
+#ifndef CLONE_NEWUSER
+#define CLONE_NEWUSER 0x10000000
+#endif
+#ifndef CLONE_NEWPID
+#define CLONE_NEWPID 0x20000000
+#endif
+#ifndef SYS_unshare
+#define SYS_unshare 272
+#endif
 #ifndef P_PIDFD
 #define P_PIDFD 3
 #endif
@@ -820,6 +829,215 @@ static void test_scale_stress(void) {
           made, NSOCK, peak_live, NTHR, joined, NTHR, (long long)dt);
 }
 
+/* ---- C17..C20: Security isolation & /dev/fd readdir (verifier #61) ------ */
+static void write_proc_str(const char *path, const char *val) {
+  int fd = open(path, O_WRONLY);
+  if (fd >= 0) {
+    ssize_t w = write(fd, val, strlen(val));
+    (void)w;
+    close(fd);
+  }
+}
+
+static void test_security_and_devfd(void) {
+  /* C17: SO_PEERCRED reports real non-root uid=1000/gid=1000, and unprivileged
+   * SCM_CREDENTIALS spoofing of uid=0 is rejected with -EPERM. */
+  int c17_ok = 0;
+  pid_t cp = fork();
+  if (cp == 0) {
+    uid_t target_uid = geteuid();
+    gid_t target_gid = getegid();
+    if (target_uid == 0) {
+      target_uid = 1000;
+      target_gid = 1000;
+      if (setgid(target_gid) != 0 || setuid(target_uid) != 0) _exit(10);
+    }
+    int sv[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) _exit(11);
+    int one = 1;
+    setsockopt(sv[0], SOL_SOCKET, SO_PASSCRED, &one, sizeof one);
+    struct ucred pc;
+    socklen_t pcl = sizeof pc;
+    memset(&pc, 0xff, sizeof pc);
+    int gok = (getsockopt(sv[0], SOL_SOCKET, SO_PEERCRED, &pc, &pcl) == 0 &&
+               pc.pid == getpid() && pc.uid == target_uid && pc.gid == target_gid &&
+               pc.uid != 0);
+    /* Attempt to forge uid=0 in SCM_CREDENTIALS -> MUST fail -EPERM. */
+    char ch = 'S';
+    struct iovec iov = {&ch, 1};
+    char cbuf[CMSG_SPACE(sizeof(struct ucred))];
+    memset(cbuf, 0, sizeof cbuf);
+    struct msghdr m;
+    memset(&m, 0, sizeof m);
+    m.msg_iov = &iov; m.msg_iovlen = 1;
+    m.msg_control = cbuf; m.msg_controllen = sizeof cbuf;
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&m);
+    cm->cmsg_level = SOL_SOCKET; cm->cmsg_type = SCM_CREDENTIALS;
+    cm->cmsg_len = CMSG_LEN(sizeof(struct ucred));
+    struct ucred fake = {getpid(), 0, 0};
+    memcpy(CMSG_DATA(cm), &fake, sizeof fake);
+    errno = 0;
+    ssize_t sr_bad = sendmsg(sv[1], &m, 0);
+    int spoof_blocked = (sr_bad < 0 && errno == EPERM);
+    /* Legitimate matching cred succeeds and delivers uid/gid == target. */
+    struct ucred realc = {getpid(), target_uid, target_gid};
+    memcpy(CMSG_DATA(cm), &realc, sizeof realc);
+    ssize_t sr_ok = sendmsg(sv[1], &m, 0);
+    char rch = 0;
+    struct iovec riov = {&rch, 1};
+    char rcbuf[CMSG_SPACE(sizeof(struct ucred))];
+    memset(rcbuf, 0, sizeof rcbuf);
+    struct msghdr rm;
+    memset(&rm, 0, sizeof rm);
+    rm.msg_iov = &riov; rm.msg_iovlen = 1;
+    rm.msg_control = rcbuf; rm.msg_controllen = sizeof rcbuf;
+    ssize_t rr = recvmsg(sv[0], &rm, 0);
+    int recv_ok = 0;
+    if (rr == 1 && rch == 'S') {
+      for (struct cmsghdr *c = CMSG_FIRSTHDR(&rm); c; c = CMSG_NXTHDR(&rm, c)) {
+        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_CREDENTIALS) {
+          struct ucred got;
+          memcpy(&got, CMSG_DATA(c), sizeof got);
+          recv_ok = (got.pid == getpid() && got.uid == target_uid &&
+                     got.gid == target_gid);
+        }
+      }
+    }
+    close(sv[0]); close(sv[1]);
+    _exit((gok && spoof_blocked && sr_ok == 1 && recv_ok) ? 0 : 12);
+  }
+  if (cp > 0) {
+    int st = 0;
+    if (waitpid(cp, &st, 0) == cp && WIFEXITED(st) && WEXITSTATUS(st) == 0)
+      c17_ok = 1;
+  }
+  verdict("C17", "SO_PEERCRED uid=1000 + SCM_CREDENTIALS anti-spoof", c17_ok,
+          "ok=%d", c17_ok);
+
+  /* C18: inotify_add_watch respects chroot jail (cannot probe/watch outside). */
+  int c18_ok = 0;
+  mkdir("/tmp/c2_injail", 0755);
+  pid_t jp = fork();
+  if (jp == 0) {
+    uid_t u = geteuid();
+    gid_t g = getegid();
+    if (u != 0) {
+      /* On unprivileged Linux 6.12, gain CAP_SYS_CHROOT via userns. */
+      if (syscall(SYS_unshare, CLONE_NEWUSER) != 0) _exit(20);
+      write_proc_str("/proc/self/setgroups", "deny");
+      char mp[64];
+      snprintf(mp, sizeof mp, "0 %u 1\n", (unsigned)u);
+      write_proc_str("/proc/self/uid_map", mp);
+      snprintf(mp, sizeof mp, "0 %u 1\n", (unsigned)g);
+      write_proc_str("/proc/self/gid_map", mp);
+    }
+    if (chroot("/tmp/c2_injail") != 0 || chdir("/") != 0) _exit(21);
+    int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (ifd < 0) _exit(22);
+    errno = 0;
+    int esc = inotify_add_watch(ifd, "/etc/resolv.conf", IN_ATTRIB);
+    int esc_blocked = (esc < 0 && errno == ENOENT);
+    int inside = inotify_add_watch(ifd, "/", IN_CREATE);
+    int inside_ok = (inside >= 1);
+    close(ifd);
+    _exit((esc_blocked && inside_ok) ? 0 : 23);
+  }
+  if (jp > 0) {
+    int st = 0;
+    if (waitpid(jp, &st, 0) == jp && WIFEXITED(st) && WEXITSTATUS(st) == 0)
+      c18_ok = 1;
+  }
+  rmdir("/tmp/c2_injail");
+  verdict("C18", "inotify_add_watch chroot confinement", c18_ok, "ok=%d", c18_ok);
+
+  /* C19: CLONE_NEWPID isolation for pidfd_open, /proc/<host_pid>, /proc/1/stat,
+   * and waitid si_pid translation. */
+  int c19_ok = 0;
+  pid_t host_par = getpid();
+  struct probe_clone_args nca;
+  memset(&nca, 0, sizeof nca);
+  nca.flags = CLONE_NEWUSER | CLONE_NEWPID;
+  nca.exit_signal = SIGCHLD;
+  long np = syscall(SYS_clone3, &nca, sizeof nca);
+  if (np == 0) {
+    if (getpid() != 1) _exit(30);
+    /* Host parent PID MUST NOT be reachable via pidfd_open. */
+    errno = 0;
+    long hpf = syscall(SYS_pidfd_open, (long)host_par, 0L);
+    int pfo_blocked = (hpf < 0 && errno == ESRCH);
+    /* Grandchild in child pidns gets vpid=2; waitid reports si_pid == 2. */
+    int wid_ok = 0;
+    pid_t gc = fork();
+    if (gc == 0) _exit(7);
+    if (gc == 2) {
+      siginfo_t si;
+      memset(&si, 0, sizeof si);
+      if (waitid(P_PID, (id_t)gc, &si, WEXITED) == 0 &&
+          si.si_pid == 2 && si.si_status == 7)
+        wid_ok = 1;
+    }
+    /* When /proc is PID-ns scoped (always true on HobbyOS), verify host PID
+     * cannot be read via /proc/<host_pid>/{cmdline,exe} and /proc/1/stat is self. */
+    int proc_ok = 1;
+    char self_lnk[32] = {0};
+    ssize_t sln = readlink("/proc/self", self_lnk, sizeof self_lnk - 1);
+    if (sln == 1 && self_lnk[0] == '1') {
+      char hp[64];
+      snprintf(hp, sizeof hp, "/proc/%d/cmdline", (int)host_par);
+      errno = 0;
+      int hfd = open(hp, O_RDONLY);
+      int cmd_blocked = (hfd < 0 && errno == ENOENT);
+      if (hfd >= 0) close(hfd);
+      snprintf(hp, sizeof hp, "/proc/%d/exe", (int)host_par);
+      char exeb[64];
+      errno = 0;
+      ssize_t er = readlink(hp, exeb, sizeof exeb);
+      int exe_blocked = (er < 0 && errno == ENOENT);
+      char sbuf[512] = {0};
+      int sn = read_all("/proc/1/stat", sbuf, sizeof sbuf);
+      int stat1_ok = 0;
+      if (sn > 0 && sbuf[0] == '1' && sbuf[1] == ' ') {
+        char *rp = strrchr(sbuf, ')');
+        if (rp && rp[1] == ' ' && rp[2] != '\0' && rp[3] == ' ' && rp[4] == '0' &&
+            rp[5] == ' ')
+          stat1_ok = 1; /* ppid == 0 for namespace PID 1 */
+      }
+      proc_ok = (cmd_blocked && exe_blocked && stat1_ok);
+    }
+    _exit((pfo_blocked && wid_ok && proc_ok) ? 0 : 31);
+  }
+  if (np > 0) {
+    int st = 0;
+    if (waitpid((pid_t)np, &st, 0) == (pid_t)np && WIFEXITED(st) &&
+        WEXITSTATUS(st) == 0)
+      c19_ok = 1;
+  }
+  verdict("C19", "CLONE_NEWPID isolation (pidfd_open, /proc, waitid)", c19_ok,
+          "ok=%d", c19_ok);
+
+  /* C20: readdir("/dev/fd") enumerates live open fds (not empty . / ..). */
+  int c20_ok = 0;
+  int pp[2] = {-1, -1};
+  if (pipe(pp) == 0) {
+    DIR *d = opendir("/dev/fd");
+    if (d) {
+      char s0[16], s1[16];
+      snprintf(s0, sizeof s0, "%d", pp[0]);
+      snprintf(s1, sizeof s1, "%d", pp[1]);
+      int got0 = 0, got1 = 0;
+      struct dirent *de;
+      while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, s0) == 0) got0 = 1;
+        if (strcmp(de->d_name, s1) == 0) got1 = 1;
+      }
+      closedir(d);
+      c20_ok = (got0 && got1);
+    }
+    close(pp[0]); close(pp[1]);
+  }
+  verdict("C20", "readdir(/dev/fd) enumerates open fds", c20_ok, "ok=%d", c20_ok);
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   test_epoll_et_oneshot_rdhup();
@@ -833,6 +1051,7 @@ int main(void) {
   test_mmsg_and_file_copy();
   test_virtual_files();
   test_scale_stress();
+  test_security_and_devfd();
   row("done rc=%d", fails);
   return fails ? 1 : 0;
 }

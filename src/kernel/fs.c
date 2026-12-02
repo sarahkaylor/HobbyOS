@@ -2497,6 +2497,34 @@ struct socket_pcb *file_socket_pcb(struct process *p, int fd) {
   return f ? f->socket.pcb : 0;
 }
 
+/* Gate C2/C6: translate host-canonical ucred (host_pid, kuid, kgid) into
+ * `recv`'s PID and user namespaces for SO_PEERCRED / SCM_CREDENTIALS. */
+static void fs_translate_ucred_for_receiver(struct process *recv,
+                                            struct k_ucred *uc) {
+  if (!recv || !uc) return;
+  extern int linux_ns_vpid_in_caller(struct process *caller,
+                                     struct process *target)
+      __attribute__((weak));
+  extern int linux_ns_in_root_pidns(struct process *p) __attribute__((weak));
+  extern uint32_t linux_ns_from_kuid(struct process *p, uint32_t kuid)
+      __attribute__((weak));
+  extern uint32_t linux_ns_from_kgid(struct process *p, uint32_t kgid)
+      __attribute__((weak));
+  if (uc->pid > 0 && linux_ns_vpid_in_caller) {
+    struct process *peer = process_get_pcb(uc->pid);
+    if (peer && peer->state != PROC_STATE_FREE) {
+      int vp = linux_ns_vpid_in_caller(recv, peer);
+      uc->pid = (vp > 0) ? (int32_t)vp : 0;
+    } else if (!linux_ns_in_root_pidns || !linux_ns_in_root_pidns(recv)) {
+      uc->pid = 0;
+    }
+  }
+  if (uc->uid != ~0u && linux_ns_from_kuid)
+    uc->uid = linux_ns_from_kuid(recv, uc->uid);
+  if (uc->gid != ~0u && linux_ns_from_kgid)
+    uc->gid = linux_ns_from_kgid(recv, uc->gid);
+}
+
 int file_socket_getopt(struct process *p, int fd, int level, int optname,
                        void *val, int *len) {
   /* P4: unix endpoints answer SO_ERROR/SO_TYPE/SO_DOMAIN (libc probes). */
@@ -2511,10 +2539,11 @@ int file_socket_getopt(struct process *p, int fd, int level, int optname,
         if (!val || !len) return -EINVAL;
         if (optname == K_SO_PEERCRED) {
           /* Gate C2: real peer struct ucred { pid, uid, gid } captured at
-           * connect/listen/socketpair time (uid/gid via cred hook). */
+           * connect/listen/socketpair time, translated to caller's ns. */
           if (*len < K_UCRED_SIZE) return -EINVAL;
           struct k_ucred uc;
           usock_get_peercred(uf->usock.ptr, uf->usock.end, &uc);
+          fs_translate_ucred_for_receiver(p, &uc);
           uint8_t *dst = (uint8_t *)val;
           uint32_t w[3] = { (uint32_t)uc.pid, uc.uid, uc.gid };
           for (int wi = 0; wi < 3; wi++) {
@@ -3016,7 +3045,9 @@ int file_getdents64(struct process *p, int fd, void *ubuf, int bufsize) {
   }
   if (f->type == FILE_TYPE_PROCFD) {
     if (!ubuf || bufsize <= 0) return -EINVAL;
-    if (!fs_streq(f->path, "/proc/self/fd")) {
+    if (!fs_streq(f->path, "/proc/self/fd") &&
+        !fs_streq(f->path, "/dev/fd") &&
+        !linux_procfs_is_pid_fd_dir(p, f->path)) {
       /* Virtual empty procfs directory (e.g. /proc/self/fdinfo, /proc/sys). */
       static const char *const dot_names[2] = { ".", ".." };
       int used = 0;
@@ -5379,14 +5410,49 @@ int file_sendmsg(struct process *p, int fd, uint64_t umsg, int flags) {
     nfds = parsed.nfds;
     for (int i = 0; i < nfds; i++) fds_user[i] = parsed.fds[i];
     if (parsed.has_cred) {
+      extern int linux_ns_getpid(struct process *p) __attribute__((weak));
+      extern int linux_ns_resolve_pid(struct process *caller, int vpid)
+          __attribute__((weak));
+      extern int linux_ns_to_kuid(struct process *p, uint32_t uid,
+                                  uint32_t *kuid_out) __attribute__((weak));
+      extern int linux_ns_to_kgid(struct process *p, uint32_t gid,
+                                  uint32_t *kgid_out) __attribute__((weak));
+      extern int linux_ns_in_init_userns(struct process *p)
+          __attribute__((weak));
+      extern int linux_cred_capable(struct process *p, int cap)
+          __attribute__((weak));
       struct k_ucred real;
       usock_capture_current_cred(&real);
       if (parsed.cred.pid < 0) return -EINVAL;
-      if (real.uid != 0 &&
-          (parsed.cred.pid != real.pid || parsed.cred.uid != real.uid ||
-           parsed.cred.gid != real.gid))
+      int in_init_u = !linux_ns_in_init_userns || linux_ns_in_init_userns(p);
+      int cap_admin = in_init_u && linux_cred_capable &&
+                      linux_cred_capable(p, 21 /* CAP_SYS_ADMIN */);
+      int cap_setuid = in_init_u && linux_cred_capable &&
+                       linux_cred_capable(p, 7 /* CAP_SETUID */);
+      int cap_setgid = in_init_u && linux_cred_capable &&
+                       linux_cred_capable(p, 6 /* CAP_SETGID */);
+      int my_vpid = linux_ns_getpid ? linux_ns_getpid(p) : real.pid;
+      int32_t host_pid = real.pid;
+      if (parsed.cred.pid != my_vpid) {
+        if (!cap_admin) return -EPERM;
+        if (linux_ns_resolve_pid) {
+          int rp = linux_ns_resolve_pid(p, parsed.cred.pid);
+          host_pid = (rp > 0) ? (int32_t)rp : parsed.cred.pid;
+        } else {
+          host_pid = parsed.cred.pid;
+        }
+      }
+      uint32_t host_uid = parsed.cred.uid;
+      if (linux_ns_to_kuid && linux_ns_to_kuid(p, parsed.cred.uid, &host_uid) != 0)
         return -EPERM;
-      send_cred = parsed.cred;
+      if (host_uid != real.uid && !cap_setuid && !cap_admin) return -EPERM;
+      uint32_t host_gid = parsed.cred.gid;
+      if (linux_ns_to_kgid && linux_ns_to_kgid(p, parsed.cred.gid, &host_gid) != 0)
+        return -EPERM;
+      if (host_gid != real.gid && !cap_setgid && !cap_admin) return -EPERM;
+      send_cred.pid = host_pid;
+      send_cred.uid = host_uid;
+      send_cred.gid = host_gid;
       has_cred = 1;
     }
   }
@@ -5478,6 +5544,7 @@ int file_recvmsg(struct process *p, int fd, uint64_t umsg, int flags) {
   uint32_t out_controllen = 0;
   uint8_t cbuf[K_IPC_CTRL_MAX];
   if (want_cred && got_cred) {
+    fs_translate_ucred_for_receiver(p, &recv_cred);
     uint32_t clen = ipc_cmsg_cred_len();
     uint32_t cspace = ipc_cmsg_cred_space();
     if (msg.control != 0 && msg.controllen >= clen) {

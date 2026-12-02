@@ -4,14 +4,30 @@
 #include <stdint.h>
 
 /* Exact Linux ABI epoll event bits (x86_64 and AArch64). */
+#ifndef L_EPOLLIN
 #define L_EPOLLIN      0x00000001u
+#endif
+#ifndef L_EPOLLPRI
 #define L_EPOLLPRI     0x00000002u
+#endif
+#ifndef L_EPOLLOUT
 #define L_EPOLLOUT     0x00000004u
+#endif
+#ifndef L_EPOLLERR
 #define L_EPOLLERR     0x00000008u
+#endif
+#ifndef L_EPOLLHUP
 #define L_EPOLLHUP     0x00000010u
+#endif
+#ifndef L_EPOLLRDHUP
 #define L_EPOLLRDHUP   0x00002000u
+#endif
+#ifndef L_EPOLLONESHOT
 #define L_EPOLLONESHOT 0x40000000u
+#endif
+#ifndef L_EPOLLET
 #define L_EPOLLET      0x80000000u
+#endif
 
 /* Per-entry edge-trigger and one-shot tracking state (16 bytes). */
 struct epoll_et_state {

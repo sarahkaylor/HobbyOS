@@ -539,15 +539,20 @@ static int l_readlink_target(struct process *p, const char *path, char *out,
         pid = pid * 10u + (unsigned)(*q - '0');
         q++;
       }
-      struct process *tp = (pid > 0 && pid < (unsigned)MAX_PROCESSES)
-                               ? process_get_pcb((int)pid)
+      int hpid = (pid > 0 && pid < (unsigned)MAX_PROCESSES)
+                     ? linux_ns_resolve_pid(p, (int)pid)
+                     : -ESRCH;
+      struct process *tp = (hpid > 0 && hpid < MAX_PROCESSES)
+                               ? process_get_pcb(hpid)
                                : 0;
       if (tp && tp->state != PROC_STATE_FREE) {
         struct process *tg = process_group(tp);
         if (l_streq(q, "/exe")) {
           src = (tg && tg->exe_path[0]) ? tg->exe_path : tp->name;
         } else if (l_streq(q, "/cwd")) {
-          src = (tg && tg->cwd[0]) ? tg->cwd : "/";
+          const char *rcwd = (tg && tg->cwd[0]) ? tg->cwd : "/";
+          (void)linux_ns_strip_chroot(p, rcwd, buf, (int)sizeof buf);
+          src = buf;
         } else if (l_streq(q, "/root")) {
           src = "/";
         } else if (q[0] == '/' && q[1] == 'f' && q[2] == 'd' && q[3] == '/') {
@@ -560,8 +565,10 @@ static int l_readlink_target(struct process *p, const char *path, char *out,
             np++;
           }
           if (ok) {
-            int r = file_path_of(tg, (int)fdv, buf, (int)sizeof buf);
+            char raw_fd[VFS_PATH_MAX];
+            int r = file_path_of(tg, (int)fdv, raw_fd, (int)sizeof raw_fd);
             if (r != 0) return r;
+            (void)linux_ns_strip_chroot(p, raw_fd, buf, (int)sizeof buf);
             src = buf;
           }
         }
@@ -1635,7 +1642,7 @@ static int l_proc_getpgid(struct process *p, struct trap_frame *tf) {
 
 static int l_proc_getpgrp(struct process *p, struct trap_frame *tf) {
   if (!p) return l_ret(tf, -ESRCH);
-  return l_ret(tf, process_group(p)->pid);
+  return l_ret(tf, linux_ns_getpid(p));
 }
 
 static int l_proc_getsid(struct process *p, struct trap_frame *tf) {
@@ -1940,24 +1947,34 @@ static int l_proc_fstatfs(struct process *p, struct trap_frame *tf) {
 
 /* Gate C1/C2: pidfd_open(434) — returns an O_CLOEXEC pidfd for a live
  * thread-group leader.  Readable (POLLIN) when the target exits. */
+#ifndef L_SYS_getpgrp
 #define L_SYS_getpgrp    111
+#endif
+#ifndef L_SYS_fstatfs
 #define L_SYS_fstatfs    138
+#endif
+#ifndef L_SYS_waitid
 #define L_SYS_waitid     247
+#endif
+#ifndef L_SYS_pidfd_open
 #define L_SYS_pidfd_open 434
+#endif
 
 static int l_proc_pidfd_open(struct process *p, struct trap_frame *tf) {
-  int pid = (int)l_argi(tf, 0);
+  int vpid = (int)l_argi(tf, 0);
   uint32_t flags = (uint32_t)l_argi(tf, 1);
-  if (pid <= 0) return l_ret(tf, -EINVAL);
+  if (vpid <= 0) return l_ret(tf, -EINVAL);
   if (flags & ~0x800u /* PIDFD_NONBLOCK */) return l_ret(tf, -EINVAL);
+  int hpid = linux_ns_resolve_pid(p, vpid);
+  if (hpid <= 0) return l_ret(tf, -ESRCH);
   uint64_t pf = spinlock_acquire_irqsave(&proc_lock);
-  struct process *t = process_get_pcb(pid);
+  struct process *t = process_get_pcb(hpid);
   int err = 0;
   if (!t || t->state == PROC_STATE_FREE) err = -ESRCH;
   else if (t->is_thread) err = -EINVAL;
   spinlock_release_irqrestore(&proc_lock, pf);
   if (err) return l_ret(tf, err);
-  return l_ret(tf, file_pidfd_create(p, pid, (int)flags));
+  return l_ret(tf, file_pidfd_create(p, hpid, (int)flags));
 }
 
 /* Rewind and park a compat syscall (same contract as linux_compat_fd.c l_park). */
@@ -2002,9 +2019,17 @@ static int l_proc_waitid(struct process *p, struct trap_frame *tf) {
     upid = resolved;
   } else if (which == 1 /* P_PID */) {
     if (upid <= 0) return l_ret(tf, -EINVAL);
+    int hpid = linux_ns_resolve_pid(p, upid);
+    if (hpid <= 0) return l_ret(tf, -ECHILD);
+    upid = hpid;
   } else if (which == 2 /* P_PGID */) {
     if (upid < 0) return l_ret(tf, -EINVAL);
     if (upid == 0) upid = process_group(p)->pid;
+    else {
+      int hpid = linux_ns_resolve_pid(p, upid);
+      if (hpid <= 0) return l_ret(tf, -ECHILD);
+      upid = hpid;
+    }
   } else if (which != 0 /* P_ALL */) {
     return l_ret(tf, -EINVAL);
   }
@@ -2022,6 +2047,9 @@ static int l_proc_waitid(struct process *p, struct trap_frame *tf) {
                                 &child_pid, &child_st, uru ? &ru : 0);
     if (rc < 0) return l_ret(tf, rc);
     if (rc == 1) {
+      struct process *ch = process_get_pcb(child_pid);
+      int si_vpid = ch ? linux_ns_vpid_in_caller(p, ch) : child_pid;
+      if (si_vpid <= 0) si_vpid = child_pid;
       if (uinfop) {
         uint8_t si[128];
         l_zero(si, sizeof si);
@@ -2033,7 +2061,7 @@ static int l_proc_waitid(struct process *p, struct trap_frame *tf) {
         /* 64-bit Linux siginfo_t: signo@0, errno@4, code@8, pad@12,
          * si_pid@16, si_uid@20, si_status@24 (byte-wise LE). */
         uint32_t w[7] = {17u /* SIGCHLD */, 0u, code, 0u,
-                         (uint32_t)child_pid, 0u, status};
+                         (uint32_t)si_vpid, 0u, status};
         for (int i = 0; i < 7; i++)
           for (int b = 0; b < 4; b++)
             si[i * 4 + b] = (uint8_t)(w[i] >> (8 * b));
@@ -2248,7 +2276,6 @@ const struct l_sysent l_tab_proc[] = { {L_SYS_rt_sigaction, l_proc_rt_sigaction,
   {L_SYS_fstatfs, l_proc_fstatfs, "fstatfs"},
   {L_SYS_waitid, l_proc_waitid, "waitid"},
   {L_SYS_pidfd_open, l_proc_pidfd_open, "pidfd_open"},
-  {L_SYS_faccessat2, l_proc_faccessat2, "faccessat2"},
   L_SYSENT_END
 };
 

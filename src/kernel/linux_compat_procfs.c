@@ -108,8 +108,16 @@ static uint32_t pf_cpu_count(void) {
 #endif
 }
 
-/* Parse "/proc/self..." or "/proc/<pid>..." into a live process PCB and the
- * remainder (either "" or starting with '/').  Returns 1 if matched and live. */
+/* Weak PID-namespace helpers populated by linux_compat_ns.c. */
+extern int linux_ns_resolve_pid(struct process *caller, int vpid)
+    __attribute__((weak));
+extern int linux_ns_vpid_in_caller(struct process *caller,
+                                   struct process *target)
+    __attribute__((weak));
+
+/* Parse "/proc/self..." or "/proc/<pid>..." into a live process PCB (resolved
+ * strictly inside `cur`'s PID namespace!) and the remainder.  Returns 1 if
+ * matched and live. */
 static int pf_parse_proc_pid(struct process *cur, const char *path,
                              struct process **out_t, const char **out_rest) {
   const char *r = 0;
@@ -123,7 +131,12 @@ static int pf_parse_proc_pid(struct process *cur, const char *path,
     if (!pf_parse_u32(r, &pid, &r)) return 0;
     if (*r != '\0' && *r != '/') return 0;
     if (pid == 0 || pid >= (uint32_t)MAX_PROCESSES) return 0;
-    t = process_get_pcb((int)pid);
+    int hpid = (int)pid;
+    if (cur && linux_ns_resolve_pid) {
+      hpid = linux_ns_resolve_pid(cur, (int)pid);
+      if (hpid <= 0 || hpid >= MAX_PROCESSES) return 0;
+    }
+    t = process_get_pcb(hpid);
   }
   if (!t || t->state == PROC_STATE_FREE) return 0;
   if (out_t) *out_t = t;
@@ -131,16 +144,23 @@ static int pf_parse_proc_pid(struct process *cur, const char *path,
   return 1;
 }
 
-/* Parse "/task/<tid>..." relative to a resolved process group `grp`. */
-static int pf_parse_task_tid(struct process *grp, const char *rest,
-                             struct process **out_tid, const char **out_leaf) {
+/* Parse "/task/<tid>..." relative to a resolved process group `grp` (translating
+ * `tid` inside `cur`'s PID namespace). */
+static int pf_parse_task_tid(struct process *cur, struct process *grp,
+                             const char *rest, struct process **out_tid,
+                             const char **out_leaf) {
   const char *r = 0;
   if (!pf_prefix(rest, "/task/", &r)) return 0;
   uint32_t tid = 0;
   if (!pf_parse_u32(r, &tid, &r)) return 0;
   if (*r != '\0' && *r != '/') return 0;
   if (tid == 0 || tid >= (uint32_t)MAX_PROCESSES) return 0;
-  struct process *t = process_get_pcb((int)tid);
+  int htid = (int)tid;
+  if (cur && linux_ns_resolve_pid) {
+    htid = linux_ns_resolve_pid(cur, (int)tid);
+    if (htid <= 0 || htid >= MAX_PROCESSES) return 0;
+  }
+  struct process *t = process_get_pcb(htid);
   if (!t || t->state == PROC_STATE_FREE || t->state == PROC_STATE_EXITED ||
       t->state == PROC_STATE_THREAD_DONE)
     return 0;
@@ -292,11 +312,32 @@ static int pf_count_threads(struct process *grp) {
   return cnt > 0 ? cnt : 1;
 }
 
-static int pf_render_pid_stat(struct process *t, char *out, int cap) {
+static int pf_render_pid_stat(struct process *cur, struct process *t, char *out,
+                              int cap) {
   struct process *grp = process_group(t);
+  int vpid = (cur && linux_ns_vpid_in_caller)
+                 ? linux_ns_vpid_in_caller(cur, t)
+                 : t->pid;
+  if (vpid < 0) vpid = 0;
+  int vgrp = (cur && grp && linux_ns_vpid_in_caller)
+                 ? linux_ns_vpid_in_caller(cur, grp)
+                 : (grp ? grp->pid : t->pid);
+  if (vgrp < 0) vgrp = vpid;
+  int vppid = 0;
+  if (grp && grp->parent_pid > 0) {
+    if (cur && linux_ns_vpid_in_caller) {
+      struct process *pp = process_get_pcb(grp->parent_pid);
+      vppid = (pp && pp->state != PROC_STATE_FREE)
+                  ? linux_ns_vpid_in_caller(cur, pp)
+                  : 0;
+      if (vppid < 0) vppid = 0;
+    } else {
+      vppid = grp->parent_pid;
+    }
+  }
   int n = 0;
-  /* Field 1: pid */
-  pf_i(out, &n, cap, t->pid);
+  /* Field 1: pid (in viewer's PID namespace) */
+  pf_i(out, &n, cap, vpid);
   /* Field 2: (comm) */
   pf_s(out, &n, cap, " (");
   const char *nm = t->name[0] ? t->name : "task";
@@ -311,10 +352,10 @@ static int pf_render_pid_stat(struct process *t, char *out, int cap) {
   if (t->state == PROC_STATE_RUNNING || t->state == PROC_STATE_READY) st = 'R';
   else if (t->state == PROC_STATE_EXITED || t->state == PROC_STATE_THREAD_DONE) st = 'Z';
   pf_c(out, &n, cap, st);
-  /* Fields 4, 5, 6: ppid, pgrp, session */
-  pf_c(out, &n, cap, ' '); pf_i(out, &n, cap, grp ? grp->parent_pid : 0);
-  pf_c(out, &n, cap, ' '); pf_i(out, &n, cap, grp ? grp->pid : t->pid);
-  pf_c(out, &n, cap, ' '); pf_i(out, &n, cap, grp ? grp->pid : t->pid);
+  /* Fields 4, 5, 6: ppid, pgrp, session (in viewer's PID namespace) */
+  pf_c(out, &n, cap, ' '); pf_i(out, &n, cap, vppid);
+  pf_c(out, &n, cap, ' '); pf_i(out, &n, cap, vgrp);
+  pf_c(out, &n, cap, ' '); pf_i(out, &n, cap, vgrp);
   /* Fields 7..13: tty_nr tpgid flags minflt cminflt majflt cmajflt */
   pf_s(out, &n, cap, " 0 0 0 0 0 0 0 ");
   /* Fields 14..17: utime stime cutime cstime (100 Hz ticks) */
@@ -429,7 +470,7 @@ int linux_procfs_is_file(struct process *cur, const char *path, int open_flags) 
     return 1;
   struct process *tidp = 0;
   const char *leaf = 0;
-  if (pf_parse_task_tid(t, rest, &tidp, &leaf)) {
+  if (pf_parse_task_tid(cur, t, rest, &tidp, &leaf)) {
     if (pf_streq(leaf, "/stat") || pf_streq(leaf, "/comm")) return 1;
   }
   return 0;
@@ -472,7 +513,7 @@ int linux_procfs_is_dir(struct process *cur, const char *path) {
     return 1;
   struct process *tidp = 0;
   const char *leaf = 0;
-  if (pf_parse_task_tid(t, rest, &tidp, &leaf) && leaf[0] == '\0')
+  if (pf_parse_task_tid(cur, t, rest, &tidp, &leaf) && leaf[0] == '\0')
     return 1;
   return 0;
 }
@@ -502,7 +543,7 @@ int linux_procfs_read(struct process *cur, struct file *f, char *ubuf,
       return got;
     }
     if (pf_streq(rest, "/stat")) {
-      len = pf_render_pid_stat(t, tmp, (int)sizeof tmp);
+      len = pf_render_pid_stat(cur, t, tmp, (int)sizeof tmp);
     } else if (pf_streq(rest, "/statm")) {
       len = pf_render_pid_statm(t, tmp, (int)sizeof tmp);
     } else if (pf_streq(rest, "/comm")) {
@@ -510,9 +551,9 @@ int linux_procfs_read(struct process *cur, struct file *f, char *ubuf,
     } else {
       struct process *tidp = 0;
       const char *leaf = 0;
-      if (pf_parse_task_tid(t, rest, &tidp, &leaf)) {
+      if (pf_parse_task_tid(cur, t, rest, &tidp, &leaf)) {
         if (pf_streq(leaf, "/stat"))
-          len = pf_render_pid_stat(tidp, tmp, (int)sizeof tmp);
+          len = pf_render_pid_stat(cur, tidp, tmp, (int)sizeof tmp);
         else if (pf_streq(leaf, "/comm"))
           len = pf_render_pid_comm(tidp, tmp, (int)sizeof tmp);
       }
@@ -570,6 +611,7 @@ int linux_procfs_task_getdents64(struct file *f, void *ubuf, int bufsize) {
     cur = 2;
   }
 
+  struct process *viewer = current_process();
   for (int pid = cur - 1; pid < MAX_PROCESSES; pid++) {
     struct process *q = process_get_pcb(pid);
     if (!q || q->state == PROC_STATE_FREE || q->state == PROC_STATE_EXITED ||
@@ -581,11 +623,18 @@ int linux_procfs_task_getdents64(struct file *f, void *ubuf, int bufsize) {
       cur = pid + 2;
       continue;
     }
+    int vtid = (viewer && linux_ns_vpid_in_caller)
+                   ? linux_ns_vpid_in_caller(viewer, q)
+                   : pid;
+    if (vtid <= 0) {
+      cur = pid + 2;
+      continue;
+    }
     char nm[16];
     int n = 0;
-    pf_u(nm, &n, (int)sizeof nm, (uint64_t)pid);
+    pf_u(nm, &n, (int)sizeof nm, (uint64_t)vtid);
     nm[n] = '\0';
-    int r = pf_emit_dirent(ubuf, used, bufsize, 8200u + (uint64_t)pid,
+    int r = pf_emit_dirent(ubuf, used, bufsize, 8200u + (uint64_t)vtid,
                            (uint64_t)(pid + 2), 4 /* DT_DIR */, nm);
     if (!r) break;
     used += r;
@@ -766,6 +815,25 @@ void linux_procfs_test_suite(void) {
   char pr[4] = {0};
   EXPECT_EQ(file_read(cur, pfd[0], pr, 2, 0), 2);
   EXPECT_EQ(pr[0], 'P'); EXPECT_EQ(pr[1], 'Q');
+  /* 7b. getdents64 on /dev/fd enumerates live open fds (not just . and ..). */
+  int devfd_dir = file_open(cur, "/dev/fd", 0);
+  ASSERT(devfd_dir >= 0);
+  uint8_t ddbuf[512];
+  int ddgot = file_getdents64(cur, devfd_dir, ddbuf, (int)sizeof ddbuf);
+  ASSERT(ddgot > 0);
+  int saw_pipe_fd = 0;
+  char pfd_str[16];
+  int psp = 0;
+  pf_u(pfd_str, &psp, (int)sizeof pfd_str, (uint64_t)pfd[1]);
+  pfd_str[psp] = '\0';
+  for (int o = 0; o < ddgot; ) {
+    int rl = (int)ddbuf[o + 16] | ((int)ddbuf[o + 17] << 8);
+    if (rl <= 0) break;
+    if (pf_streq((const char *)(ddbuf + o + 19), pfd_str)) saw_pipe_fd = 1;
+    o += rl;
+  }
+  EXPECT_EQ(saw_pipe_fd, 1);
+  file_close(cur, devfd_dir);
   file_close(cur, dfd);
   file_close(cur, pfd[0]);
   file_close(cur, pfd[1]);

@@ -1309,8 +1309,8 @@ static int l_parse_self_fd(struct process *p, const char *path, int *fd_out) {
         pid = pid * 10u + (unsigned)(*q - '0');
         q++;
       }
-      struct process *g = process_group(p);
-      if (g && (int)pid == g->pid && q[0] == '/' && q[1] == 'f' &&
+      int my_vpid = linux_ns_getpid(p);
+      if (my_vpid > 0 && (int)pid == my_vpid && q[0] == '/' && q[1] == 'f' &&
           q[2] == 'd' && q[3] == '/')
         return l_parse_fd_decimal(q + 4, fd_out);
     }
@@ -1597,10 +1597,18 @@ static int l_fd_sendmmsg(struct process *p, struct trap_frame *tf) {
  * Supports AF_UNIX (via file_recvmsg, preserving SCM_RIGHTS/SCM_CREDENTIALS/
  * MSG_PEEK) and AF_INET/AF_INET6 (with optional msg_name fill), MSG_WAITFORONE,
  * and optional relative struct timespec *timeout. */
+#ifndef L_SYS_sendfile
 #define L_SYS_sendfile        40
+#endif
+#ifndef L_SYS_sync_file_range
 #define L_SYS_sync_file_range 277
+#endif
+#ifndef L_SYS_recvmmsg
 #define L_SYS_recvmmsg        299
+#endif
+#ifndef L_SYS_copy_file_range
 #define L_SYS_copy_file_range 326
+#endif
 #define L_MSG_WAITFORONE      0x10000
 
 static void l_recvmmsg_fill_inet_name(struct process *p, int fd,

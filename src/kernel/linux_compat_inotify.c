@@ -140,15 +140,21 @@ static uint32_t g_inotify_cookie = 0;
 
 #ifndef INOTIFY_HOST_TEST
 static spinlock_t inotify_lock;
-static int g_inotify_inited = 0;
+static volatile int g_inotify_inited = 0; /* 0=uninit, 1=initing, 2=ready */
 
 static void inotify_init_once(void) {
-  if (__atomic_load_n(&g_inotify_inited, __ATOMIC_ACQUIRE)) return;
-  /* Idempotent: called early or on first inotify_init. */
-  if (__atomic_exchange_n(&g_inotify_inited, 1, __ATOMIC_ACQ_REL) == 0) {
+  if (__atomic_load_n(&g_inotify_inited, __ATOMIC_ACQUIRE) == 2) return;
+  int expect = 0;
+  if (__atomic_compare_exchange_n(&g_inotify_inited, &expect, 1, 0,
+                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
     spinlock_init(&inotify_lock);
     lock_register(&inotify_lock, "inotify_lock", LOCK_RANK_BACKEND,
                   LOCK_CLASS_PROCESS);
+    __atomic_store_n(&g_inotify_inited, 2, __ATOMIC_RELEASE);
+  } else {
+    while (__atomic_load_n(&g_inotify_inited, __ATOMIC_ACQUIRE) != 2) {
+      /* spin until init owner completes spinlock_init/lock_register */
+    }
   }
 }
 
@@ -797,15 +803,28 @@ int l_inotify_sys_add_watch(struct process *p, int fd, const char *path,
     return -EINVAL;
 
   char abs[VFS_PATH_MAX];
-  if (vfs_abs_path(path, abs, sizeof abs) != 0) return -ENAMETOOLONG;
+  {
+    extern int linux_ns_has_chroot(struct process *p) __attribute__((weak));
+    extern int linux_ns_resolve_path(struct process *p, int dirfd,
+                                     const char *user_path, char *host_abs,
+                                     int cap) __attribute__((weak));
+    if (p && linux_ns_has_chroot && linux_ns_has_chroot(p)) {
+      if (!linux_ns_resolve_path) return -EACCES;
+      int rr = linux_ns_resolve_path(p, -100 /* AT_FDCWD */, path, abs,
+                                     (int)sizeof abs);
+      if (rr != 0) return rr;
+    } else {
+      if (vfs_abs_path(path, abs, sizeof abs) != 0) return -ENAMETOOLONG;
+    }
+  }
 
   struct k_stat st;
   int follow = (mask & L_IN_DONT_FOLLOW) == 0;
   int sr = vfs_stat(abs, follow, &st);
   if (sr != 0) {
-    /* Fallback to file_stat_path for virtual /dev or /proc paths if needed. */
+    /* Fallback to file_stat_path_ex for virtual /dev or /proc paths if needed. */
     int err = 0;
-    if (file_stat_path(p, abs, &st, &err) != 0)
+    if (file_stat_path_ex(p, abs, follow, &st, &err) != 0)
       return sr < 0 ? sr : -(err ? err : ENOENT);
   }
   int is_dir = ((st.st_mode & K_S_IFMT) == K_S_IFDIR);

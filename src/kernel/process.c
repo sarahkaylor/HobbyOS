@@ -6782,8 +6782,7 @@ int process_waitid_try(struct process *caller, int which, int upid,
       if (out_ru) ho_rusage_fill(out_ru, p);
       if (!(options & 0x01000000 /* WNOWAIT */)) {
         ru_reap_charge_locked(grp, p);
-        sched_dequeue(p);
-        p->state = PROC_STATE_FREE;
+        proc_set_free_locked(p);
         p->exit_status = 0;
         if (!process_still_running(i))
           proc_release_mem_locked(p);
