@@ -542,10 +542,10 @@ log() {
 }
 
 wait_path() {
-  local p="$1" max_tenths="${2:-30}" i=0
-  while [ "$i" -lt "$max_tenths" ]; do
+  local p="$1" max_iters="${2:-15}" i=0
+  while [ "$i" -lt "$max_iters" ]; do
     [ -e "$p" ] && return 0
-    sleep 0.1
+    sleep 0.2
     i=$((i + 1))
   done
   return 1
@@ -575,29 +575,29 @@ chmod 0700 "$RUNTIME_DIR" "$PULSE_DIR" 2>/dev/null || true
 # 1. System D-Bus (/run/dbus/system_bus_socket)
 if [ ! -S /run/dbus/system_bus_socket ] && command -v dbus-daemon >/dev/null 2>&1; then
   rm -f /run/dbus/pid /run/dbus/system_bus_socket
-  if dbus-daemon --system --fork 2>&1; then
-    if wait_path /run/dbus/system_bus_socket 30; then
-      log "system dbus ready (/run/dbus/system_bus_socket)"
-    else
-      log "WARN: system dbus socket did not appear within 3s"
-    fi
+  dbus-daemon --system --nofork --nopidfile >/var/log/hobbyos-dbus-sys.log 2>&1 &
+  CHILD_PIDS+=($!)
+  if wait_path /run/dbus/system_bus_socket 15; then
+    log "system dbus ready (/run/dbus/system_bus_socket)"
   else
-    log "WARN: dbus-daemon --system failed"
+    log "WARN: system dbus socket did not appear within 3s"
   fi
 fi
 
 # 2. CUPS print daemon (localhost:631 + /run/cups/cups.sock)
 if command -v cupsd >/dev/null 2>&1; then
   if [ ! -S /run/cups/cups.sock ]; then
-    cupsd -c /etc/cups/cupsd.conf 2>&1 || log "WARN: cupsd failed to start (non-fatal)"
-    wait_path /run/cups/cups.sock 15 && log "cupsd ready (/run/cups/cups.sock)" || true
+    cupsd -f -c /etc/cups/cupsd.conf >/var/log/hobbyos-cupsd.log 2>&1 &
+    CHILD_PIDS+=($!)
+    wait_path /run/cups/cups.sock 10 && log "cupsd ready (/run/cups/cups.sock)" || true
   fi
 fi
 
 # 3. Cron daemon (for periodic Google Chrome auto-updates)
 if command -v cron >/dev/null 2>&1; then
   if [ ! -f /var/run/crond.pid ]; then
-    cron 2>&1 || log "WARN: cron failed to start (non-fatal)"
+    cron -f >/var/log/hobbyos-cron.log 2>&1 &
+    CHILD_PIDS+=($!)
     log "cron started"
   fi
 fi
@@ -608,7 +608,7 @@ if [ ! -S "$SESSION_BUS_SOCK" ] && command -v dbus-daemon >/dev/null 2>&1; then
   /usr/local/bin/hobbyos-run-as-hobby \
     dbus-daemon --session --address="$SESSION_BUS_ADDR" --nofork --nopidfile &
   CHILD_PIDS+=($!)
-  if wait_path "$SESSION_BUS_SOCK" 30; then
+  if wait_path "$SESSION_BUS_SOCK" 15; then
     log "session dbus ready ($SESSION_BUS_ADDR)"
   else
     log "WARN: session dbus socket did not appear within 3s"
@@ -622,12 +622,12 @@ if command -v gnome-keyring-daemon >/dev/null 2>&1; then
   gk_out="$(printf 'hobby\n' | \
     DBUS_SESSION_BUS_ADDRESS="$SESSION_BUS_ADDR" \
     XDG_RUNTIME_DIR="$RUNTIME_DIR" \
-    /usr/local/bin/hobbyos-run-as-hobby \
+    timeout 5 /usr/local/bin/hobbyos-run-as-hobby \
     gnome-keyring-daemon --unlock --daemonize --components=secrets 2>/dev/null || true)"
   if [ -z "$gk_out" ]; then
     gk_out="$(DBUS_SESSION_BUS_ADDRESS="$SESSION_BUS_ADDR" \
       XDG_RUNTIME_DIR="$RUNTIME_DIR" \
-      /usr/local/bin/hobbyos-run-as-hobby \
+      timeout 5 /usr/local/bin/hobbyos-run-as-hobby \
       gnome-keyring-daemon --start --daemonize --components=secrets 2>/dev/null || true)"
   fi
   GNOME_KEYRING_CONTROL="$(printf '%s\n' "$gk_out" | sed -n 's/^GNOME_KEYRING_CONTROL=//p' | head -1)"
@@ -640,23 +640,23 @@ if command -v pulseaudio >/dev/null 2>&1; then
     DBUS_SESSION_BUS_ADDRESS="$SESSION_BUS_ADDR" \
     XDG_RUNTIME_DIR="$RUNTIME_DIR" \
     PULSE_RUNTIME_PATH="$PULSE_DIR" \
-    /usr/local/bin/hobbyos-run-as-hobby \
+    timeout 5 /usr/local/bin/hobbyos-run-as-hobby \
     pulseaudio -n -F /etc/pulse/hobbyos-default.pa \
       --daemonize=yes --exit-idle-time=-1 --disallow-exit 2>&1 || \
     DBUS_SESSION_BUS_ADDRESS="$SESSION_BUS_ADDR" \
     XDG_RUNTIME_DIR="$RUNTIME_DIR" \
     PULSE_RUNTIME_PATH="$PULSE_DIR" \
-    /usr/local/bin/hobbyos-run-as-hobby \
+    timeout 5 /usr/local/bin/hobbyos-run-as-hobby \
     pulseaudio -n --daemonize=yes --exit-idle-time=-1 --disallow-exit \
       --load="module-native-protocol-unix auth-anonymous=1 socket=$PULSE_SOCK" \
       --load="module-null-sink sink_name=hobbyos_null" 2>&1 || \
     log "WARN: pulseaudio failed to start (non-fatal)"
-    wait_path "$PULSE_SOCK" 20 && log "pulseaudio ready ($PULSE_SOCK)" || true
+    wait_path "$PULSE_SOCK" 10 && log "pulseaudio ready ($PULSE_SOCK)" || true
   fi
 fi
 
 # 7. Dunst notification daemon (org.freedesktop.Notifications)
-if command -v dunst >/dev/null 2>&1 && [ -S "$SESSION_BUS_SOCK" ]; then
+if command -v dunst >/dev/null 2>&1 && [ -e "$SESSION_BUS_SOCK" ]; then
   DBUS_SESSION_BUS_ADDRESS="$SESSION_BUS_ADDR" \
   XDG_RUNTIME_DIR="$RUNTIME_DIR" \
   DISPLAY="$DISPLAY" \
@@ -860,7 +860,7 @@ EOF
       echo 'hobby:hobby' | chpasswd
       echo 'root:hobbyos' | chpasswd
       mkdir -p /etc/sudoers.d
-      printf 'hobby ALL=(ALL:ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/hobby
+      printf 'Defaults !use_pty\nhobby ALL=(ALL:ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/hobby
       chmod 0440 /etc/sudoers.d/hobby
       visudo -cf /etc/sudoers.d/hobby
       # Ensure _apt cache partial ownership is intact for apt sandbox drop
