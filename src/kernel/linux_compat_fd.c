@@ -1660,6 +1660,21 @@ static int l_fd_openat(struct process *p, struct trap_frame *tf) {
                             mode);
 }
 
+static int l_fd_open(struct process *p, struct trap_frame *tf) {
+  uint64_t upath = l_arg(tf, 0);
+  int flags = (int)l_argi(tf, 1);
+  char path[VFS_PATH_MAX];
+  if (l_copy_cstr(p, path, upath, sizeof path) != 0)
+    return 0; /* decline: let fallback compat_open return exact errno */
+  int self_fd = -1;
+  if (!linux_ns_has_chroot(p) && l_parse_self_fd(p, path, &self_fd)) {
+    int kflags = l_open_flags_to_kernel(flags) & ~L_O_CLOEXEC;
+    return l_ret(tf, file_reopen_fd(p, self_fd, kflags,
+                                    (flags & L_O_CLOEXEC) != 0));
+  }
+  return 0; /* decline: preserve legacy compat_open SONAME staging */
+}
+
 static int l_fd_creat(struct process *p, struct trap_frame *tf) {
   return l_fd_openat_common(p, tf, L_AT_FDCWD, l_arg(tf, 0),
                             L_O_CREAT | L_O_WRONLY | L_O_TRUNC,
@@ -2752,6 +2767,7 @@ static int l_fd_fsync(struct process *p, struct trap_frame *tf) {
 const struct l_sysent l_tab_fd[] = { {L_SYS_fsync, l_fd_fsync, "fsync"},
     {L_SYS_fdatasync, l_fd_fsync, "fdatasync"},
   /* descriptors */
+  {L_SYS_open, l_fd_open, "open"},
   {L_SYS_openat, l_fd_openat, "openat"},
   {L_SYS_creat, l_fd_creat, "creat"},
   {L_SYS_fchmod, l_fd_fchmod, "fchmod"},
