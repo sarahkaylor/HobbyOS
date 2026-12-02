@@ -74,6 +74,39 @@ EOF
   )
 }
 
+# libxshmfence: HobbyOS binary-compatible futex fence (matches Debian 13
+# libxshmfence.so.1 layout) compiled from ddx/libxshmfence into the prefix
+# (+ X11/xshmfence.h and xshmfence.pc so xserver -Ddri3=true finds it).
+_sv_xshmfence() {
+  local pkg=xshmfence
+  hb_want $pkg || return 0
+  local key; key="$(cat "$HB_X11_DIR/ddx/libxshmfence/"* | sha256sum | cut -c1-16) $HB_ENV_KEY"
+  key="$(printf '%s' "$key" | sha256sum | cut -c1-32)"
+  if hb_done $pkg "$key"; then hb_log "$pkg: cached"; return 0; fi
+  (
+    hb_pkg_lock $pkg
+    hb_done $pkg "$key" && exit 0
+    hb_log "$pkg: building"; : > "$HB_LOG_DIR/$pkg.log"
+    local o="$HB_OBJ_DIR/$pkg"; rm -rf "$o"
+    mkdir -p "$o" "$HB_PREFIX/lib/pkgconfig" "$HB_PREFIX/include/X11"
+    hb_run $pkg "$CC" $CFLAGS -c "$HB_X11_DIR/ddx/libxshmfence/xshmfence.c" -o "$o/xshmfence.o"
+    rm -f "$HB_PREFIX/lib/libxshmfence.a"
+    hb_run $pkg "$AR" rcs "$HB_PREFIX/lib/libxshmfence.a" "$o/xshmfence.o"
+    cp "$HB_X11_DIR/ddx/libxshmfence/xshmfence.h" "$HB_PREFIX/include/X11/xshmfence.h"
+    cat > "$HB_PREFIX/lib/pkgconfig/xshmfence.pc" <<EOF
+prefix=$HB_PREFIX
+libdir=\${prefix}/lib
+includedir=\${prefix}/include
+Name: xshmfence
+Description: HobbyOS shared-memory sync fence (third_party/x11/ddx/libxshmfence)
+Version: 1.3.3
+Libs: -L\${libdir} -lxshmfence
+Cflags: -I\${includedir}
+EOF
+    hb_mark $pkg "$key"; hb_log "$pkg: ok"
+  )
+}
+
 # Server-stage environment: the ddx/include header overlay goes on -I (ahead
 # of the wrappers' -isystem sysroot) and its hash salts every package key.
 _sv_env() {
@@ -104,7 +137,7 @@ _sv_xserver_meson_args() {
     -Dscreensaver=true -Dxres=true -Dxace=true -Dxselinux=false -Dxinerama=true \
     -Dxcsecurity=false -Dxv=false -Dxvmc=false -Ddga=false -Dlinux_apm=false \
     -Dlinux_acpi=false -Dmitshm=true -Dagp=false -Dsha1=libsha1 \
-    -Dxf86-input-inputtest=false -Ddri1=false -Ddri2=false -Ddri3=false -Ddrm=false \
+    -Dxf86-input-inputtest=false -Ddri1=false -Ddri2=false -Ddri3=true -Ddrm=false \
     -Dlibunwind=false -Ddocs=false -Ddevel-docs=false -Ddocs-pdf=false -Ddtrace=false
 }
 
@@ -115,7 +148,7 @@ _sv_xserver() {
   local ddxh key stamp="$HB_BUILD/.stamp-xserver" out="$HB_BIN_DIR/XHOBBY.BIN"
   ddxh="$(cd "$HB_X11_DIR/ddx" && find hobbyos compat -type f | LC_ALL=C sort | xargs cat | sha256sum | cut -c1-16)"
   # Deps' stamps fold in, so a rebuilt pixman/xfont2/... relinks the server.
-  key="$(hb_key xserver "$SV_XSERVER_TB" "$SV_SALT ddx=$ddxh $(cat "$HB_PREFIX/.stamps/"{pixman,libfontenc,libXfont2,libxkbfile,libsha1,libX11,libxcb} 2>/dev/null | sha256sum | cut -c1-16) rt=$(hb_runtime_key) ${margs[*]}")"
+  key="$(hb_key xserver "$SV_XSERVER_TB" "$SV_SALT ddx=$ddxh $(cat "$HB_PREFIX/.stamps/"{pixman,libfontenc,libXfont2,libxkbfile,libsha1,xshmfence,xtrans,libX11,libxcb} 2>/dev/null | sha256sum | cut -c1-16) rt=$(hb_runtime_key) ${margs[*]}")"
   if [ "$HB_FORCE" != 1 ] && [ -f "$out" ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$key" ] &&
      { [ -z "$HB_ONLY" ] || ! hb_want $pkg; }; then
     hb_log "$pkg: cached ($out)"; return 0
@@ -170,6 +203,7 @@ stage_server() {
   _sv_xfont2
   _sv_xkbfile
   _sv_sha1
+  _sv_xshmfence
   _sv_xserver
   _sv_xkm
 }

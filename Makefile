@@ -1071,7 +1071,7 @@ $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c src/include/*.h $(wildcard $(SRC_DIR)/nv/*.h) $(M
 # driver headers (`nv_drm.h`, `nv_priv.h`, `nv_core.h`, `nv_internal.h`) and
 # translation units. Kernel files that include `nv_drm.h` or `nv_priv.h` on
 # either architecture also compile with `-std=gnu23`.
-$(OBJ_DIR)/fs.o $(OBJ_DIR)/linux_compat_fd.o $(OBJ_DIR)/vm.o $(OBJ_DIR)/main.o: CFLAGS += -std=gnu23
+$(OBJ_DIR)/fs.o $(OBJ_DIR)/linux_compat_fd.o $(OBJ_DIR)/linux_compat_sysfs_drm.o $(OBJ_DIR)/vm.o $(OBJ_DIR)/main.o: CFLAGS += -std=gnu23
 
 ifeq ($(ARCH),intel)
 $(OBJ_DIR)/nv_%.o: $(SRC_DIR)/nv/%.c $(wildcard $(SRC_DIR)/nv/*.h) src/include/*.h $(MODE_FILE)
@@ -3914,6 +3914,14 @@ NV_CORE_TEST = nv_core_test_host
 $(NV_CORE_TEST): src/host/nv_core_test.c src/kernel/nv/nv_vram.c src/kernel/nv/nv_mmu.c src/kernel/nv/nv_sync.c src/kernel/nv/nv_core.h src/kernel/nv/nv_priv.h src/include/nv_drm.h src/include/errno.h
 	$(HOST_CC) -std=gnu23 -Isrc/include -Isrc/kernel/nv $(HOST_CFLAGS) -DNV_HOST_TEST src/host/nv_core_test.c src/kernel/nv/nv_vram.c src/kernel/nv/nv_mmu.c src/kernel/nv/nv_sync.c -o $@
 
+LINUX_SYSFS_DRM_TEST = linux_sysfs_drm_test_host
+$(LINUX_SYSFS_DRM_TEST): src/host/linux_sysfs_drm_test.c src/kernel/linux_compat_sysfs_drm.c src/include/linux_compat_sysfs_drm.h
+	$(HOST_CC) -std=gnu23 -Isrc/include $(HOST_CFLAGS) -DSYSFS_DRM_HOST_TEST src/host/linux_sysfs_drm_test.c src/kernel/linux_compat_sysfs_drm.c -o $@
+
+DRI3_XSHMFENCE_TEST = dri3_xshmfence_test_host
+$(DRI3_XSHMFENCE_TEST): src/host/dri3_xshmfence_test.c third_party/x11/ddx/include/drm_fourcc.h src/include/ipc_proto.h
+	$(HOST_CC) -Isrc/include $(HOST_CFLAGS) src/host/dri3_xshmfence_test.c -o $@
+
 HBRDP_TEST = hbrdp_test_host
 $(HBRDP_TEST): src/host/hbrdp_test.c src/kernel/hbrdp.c src/kernel/hbrdp_audio.c src/include/hbrdp.h
 	$(HOST_CC) -Isrc/include $(HOST_CFLAGS) -pthread -DHBRDP_HOST_TEST src/kernel/hbrdp.c src/kernel/hbrdp_audio.c src/host/hbrdp_test.c -o $@
@@ -4929,7 +4937,7 @@ test_pr_sync:
 
 # The suite as one list, so a host-portable subset can be derived from it
 # without maintaining a second copy (see host_tests_portable).
-HOST_TESTS_TARGETS = $(EDITOR_HOST) $(EDITOR_TEST_BIN) test_cache test_diff_harness test_pr_sync $(GAMES_SCAN_TEST) $(GFX_STATS_TEST) $(DESKTOP_MENU_TEST) $(DESKTOP_DRAG_TEST) $(DESKTOP_DAMAGE_TEST) $(DESKTOP_INPUT_TEST) $(DESKTOP_TERM_TEST) $(DESKTOP_PIXEL_TEST) $(X11_LIB_TEST) $(XCALC_TEST) $(ANTFARM_TEST) $(XEYES_TEST) $(XNIBBLER_TEST) $(NANO_TERM_TEST) $(APPS_SUITE_TEST) $(NFS_PROTO_TEST) $(RESOLV_TEST) $(NET_TCP_TEST_HOST) $(TIME_MATH_TEST) $(CONSOLE_APP_TEST) $(PONG_TEST_BIN) $(STARDUST_TEST) $(DIALOG_ARROW_TEST) $(GUI_TEST) $(ERRNO_TEST) $(ELF_IMAGE_TEST) $(LINUX_ABI_TEST) $(THRD_TEST_HOST) $(TLS_TEST_HOST) $(WK1C_TEST_HOST) $(IPC_PROTO_TEST) $(IPC_TEST_HOST) $(TORTURE_TEST_HOST) $(WSURF_TEST_HOST) $(GRAPHICS_LIB_TEST) $(WINDOW_DAMAGE_TEST) $(WINDOW_TEXT_TEST) $(STRING_TEST) $(CTYPE_TEST) $(STDLIB_TEST) $(SETJMP_TEST) $(REALLOC_TEST) $(PRINTF_TEST) $(HEADERS_TEST) $(CXXRT_TEST) $(CXX_HEADERS_TEST) $(RTTI_TEST) $(GETOPT_TEST) $(REGEX_TEST) $(LANGINFO_TEST) $(SCANFW_PARITY) $(NUM_PARITY) $(MATH_TX) $(WIDE_PARITY) $(WIDE_PARITY_PORTABLE) $(WC_PARITY) $(HEAD_PARITY) $(TAIL_PARITY) $(CUT_PARITY) $(TR_PARITY) $(PASTE_PARITY) $(FOLD_PARITY) $(NL_PARITY) $(COMM_PARITY) $(TSORT_PARITY) $(EXPAND_PARITY) $(UNEXPAND_PARITY) $(CKSUM_PARITY) $(MD5SUM_PARITY) $(TAC_PARITY) $(CMP_PARITY_STRICT) $(TAR_TEST) $(HOST_APP_TEST_BINS) $(FB_IOCTL_TEST) $(FB_PIXEL_TEST) $(T4_COMPAT_PARITY) $(EVDEV_TEST) $(XCRYPT_TEST) $(JOYPAD_TEST) $(CLOCKABI_TEST) $(MEMFD_TEST) $(NES_TEST) $(LINUX_LAYOUT_TEST) $(LINUX_SIGFRAME_TEST) $(LINUX_INPUT_TEST) $(INPUT_NODE_TEST) $(FB_MMAP_TEST) $(LINUX_ABI_CONSTANTS_TEST) $(LOCKSTEAL_TEST) $(VFS_BIND_TEST) $(M2_CONTRACT_TEST) $(T4_DEVICE_SELFTEST) $(T4_DEVICE_CHECK) $(T4_W0_SELFTEST) $(T4_WAVE_SELFTEST) $(T4_GLUED_SELFTEST) $(T4_COMPAT_SELFTEST) $(OPEN_MODE_SCAN) $(NFS_RSIZE_SCAN) $(VECTOR_SHAPE_SCAN) $(SDL_TEST_APP_HOST) $(UNAME_PARITY) $(AUDIO_STUB_TEST) $(LINUX_SND_PARAMS_TEST) $(SSP_REPORT_TEST) $(KCONSOLE_TEST) $(KCONSOLE_MT_TEST) $(WD_SILENCE_TEST) $(NV_CORE_TEST) $(HBRDP_TEST) $(HBRDP_AUDIO_TEST) $(XSESS_SERVICES_TEST)
+HOST_TESTS_TARGETS = $(EDITOR_HOST) $(EDITOR_TEST_BIN) test_cache test_diff_harness test_pr_sync $(GAMES_SCAN_TEST) $(GFX_STATS_TEST) $(DESKTOP_MENU_TEST) $(DESKTOP_DRAG_TEST) $(DESKTOP_DAMAGE_TEST) $(DESKTOP_INPUT_TEST) $(DESKTOP_TERM_TEST) $(DESKTOP_PIXEL_TEST) $(X11_LIB_TEST) $(XCALC_TEST) $(ANTFARM_TEST) $(XEYES_TEST) $(XNIBBLER_TEST) $(NANO_TERM_TEST) $(APPS_SUITE_TEST) $(NFS_PROTO_TEST) $(RESOLV_TEST) $(NET_TCP_TEST_HOST) $(TIME_MATH_TEST) $(CONSOLE_APP_TEST) $(PONG_TEST_BIN) $(STARDUST_TEST) $(DIALOG_ARROW_TEST) $(GUI_TEST) $(ERRNO_TEST) $(ELF_IMAGE_TEST) $(LINUX_ABI_TEST) $(THRD_TEST_HOST) $(TLS_TEST_HOST) $(WK1C_TEST_HOST) $(IPC_PROTO_TEST) $(IPC_TEST_HOST) $(TORTURE_TEST_HOST) $(WSURF_TEST_HOST) $(GRAPHICS_LIB_TEST) $(WINDOW_DAMAGE_TEST) $(WINDOW_TEXT_TEST) $(STRING_TEST) $(CTYPE_TEST) $(STDLIB_TEST) $(SETJMP_TEST) $(REALLOC_TEST) $(PRINTF_TEST) $(HEADERS_TEST) $(CXXRT_TEST) $(CXX_HEADERS_TEST) $(RTTI_TEST) $(GETOPT_TEST) $(REGEX_TEST) $(LANGINFO_TEST) $(SCANFW_PARITY) $(NUM_PARITY) $(MATH_TX) $(WIDE_PARITY) $(WIDE_PARITY_PORTABLE) $(WC_PARITY) $(HEAD_PARITY) $(TAIL_PARITY) $(CUT_PARITY) $(TR_PARITY) $(PASTE_PARITY) $(FOLD_PARITY) $(NL_PARITY) $(COMM_PARITY) $(TSORT_PARITY) $(EXPAND_PARITY) $(UNEXPAND_PARITY) $(CKSUM_PARITY) $(MD5SUM_PARITY) $(TAC_PARITY) $(CMP_PARITY_STRICT) $(TAR_TEST) $(HOST_APP_TEST_BINS) $(FB_IOCTL_TEST) $(FB_PIXEL_TEST) $(T4_COMPAT_PARITY) $(EVDEV_TEST) $(XCRYPT_TEST) $(JOYPAD_TEST) $(CLOCKABI_TEST) $(MEMFD_TEST) $(NES_TEST) $(LINUX_LAYOUT_TEST) $(LINUX_SIGFRAME_TEST) $(LINUX_INPUT_TEST) $(INPUT_NODE_TEST) $(FB_MMAP_TEST) $(LINUX_ABI_CONSTANTS_TEST) $(LOCKSTEAL_TEST) $(VFS_BIND_TEST) $(M2_CONTRACT_TEST) $(T4_DEVICE_SELFTEST) $(T4_DEVICE_CHECK) $(T4_W0_SELFTEST) $(T4_WAVE_SELFTEST) $(T4_GLUED_SELFTEST) $(T4_COMPAT_SELFTEST) $(OPEN_MODE_SCAN) $(NFS_RSIZE_SCAN) $(VECTOR_SHAPE_SCAN) $(SDL_TEST_APP_HOST) $(UNAME_PARITY) $(AUDIO_STUB_TEST) $(LINUX_SND_PARAMS_TEST) $(SSP_REPORT_TEST) $(KCONSOLE_TEST) $(KCONSOLE_MT_TEST) $(WD_SILENCE_TEST) $(NV_CORE_TEST) $(LINUX_SYSFS_DRM_TEST) $(DRI3_XSHMFENCE_TEST) $(HBRDP_TEST) $(HBRDP_AUDIO_TEST) $(XSESS_SERVICES_TEST)
 # H4-kglitch: every step of the recipe runs and a red one is recorded, not
 # fatal (tools/host/host_try.sh); the last line lists every failure and exits 1.
 # Before, the first red line (the known-red python suite) ended the recipe and
@@ -4997,6 +5005,8 @@ host_tests_linux: $(HOST_TESTS_TARGETS)
 	$(HOST_TRY) ./$(KCONSOLE_MT_TEST)
 	$(HOST_TRY) ./$(WD_SILENCE_TEST)
 	$(HOST_TRY) ./$(NV_CORE_TEST)
+	$(HOST_TRY) ./$(LINUX_SYSFS_DRM_TEST)
+	$(HOST_TRY) ./$(DRI3_XSHMFENCE_TEST)
 	$(HOST_TRY) ./$(HBRDP_TEST)
 	$(HOST_TRY) ./$(HBRDP_AUDIO_TEST)
 	$(HOST_TRY) ./$(XSESS_SERVICES_TEST)

@@ -44,6 +44,25 @@ static inline int nv_arch_is_blackwell(uint32_t arch) {
   return arch >= NV_ARCH_BLACKWELL_GB100;
 }
 
+/*
+ * Decode NV_PFB_PRI_MMU_LOCAL_MEM_RANGE (0x100CE0) into usable VRAM bytes
+ * (matches OpenRM/nouveau ga100_fb_vidmem_size). Bits [3:0] encode scale,
+ * bits [9:4] encode magnitude in MiB * 2^scale, and bit 30 indicates ECC
+ * mode (1/16th of physical VRAM reserved for ECC check bits, e.g. 48 GiB
+ * RTX 6000 Ada -> 45 GiB usable when ECC is active).
+ */
+static inline uint64_t nv_decode_local_mem_range(uint32_t reg) {
+  uint32_t scale = reg & 0xFU;
+  uint32_t mag   = (reg >> 4) & 0x3FU;
+  uint32_t ecc   = (reg >> 30) & 0x1U;
+  if (mag == 0U || scale > 15U)
+    return 0ULL;
+  uint64_t bytes = ((uint64_t)mag) << (scale + 20U);
+  if (ecc)
+    bytes = (bytes / 16ULL) * 15ULL;
+  return bytes;
+}
+
 static constexpr uint32_t NV_FB_REGION_MAX = 16U;
 static constexpr uint32_t NV_FW_VER_LEN    = 32U;
 static constexpr uint32_t NV_GPU_NAME_LEN  = 64U;
@@ -107,6 +126,9 @@ struct nv_hw_info {
 
   uint16_t vendor_id;
   uint16_t device_id;
+  uint16_t subsystem_vendor_id;
+  uint16_t subsystem_device_id;
+  uint32_t pci_class; /* 24-bit (base << 16 | sub << 8 | prog_if), e.g. 0x030000 */
   uint8_t revision;
   uint8_t bus;
   uint8_t slot;

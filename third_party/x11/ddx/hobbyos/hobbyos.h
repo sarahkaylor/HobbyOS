@@ -15,6 +15,14 @@ int hbScreenHeight(void);
 int hbFbWidth(void);
 int hbFbHeight(void);
 
+/* hbdri3.c */
+#ifdef _XSERVER_SCRNINTSTR_H_
+Bool hbDri3ScreenInit(ScreenPtr pScreen);
+#else
+struct _Screen;
+int hbDri3ScreenInit(struct _Screen *pScreen);
+#endif
+
 /* xkb/ddxLoad.c (patches/xserver): keymap file loaded instead of running
  * xkbcomp. */
 extern const char *XkbHobbyKeymapFile;

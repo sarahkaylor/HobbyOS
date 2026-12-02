@@ -458,6 +458,15 @@ hbSaveScreen(ScreenPtr pScreen, int on)
     return TRUE;                /* no blanking hardware: nothing to do */
 }
 
+#ifdef DPMSExtension
+static void
+hbDPMS(ScreenPtr pScreen, int level)
+{
+    (void)pScreen;
+    (void)level;
+}
+#endif
+
 /* ---- depth 8: install a mapped window's colormap ----------------------- */
 /* X has no server-side "install the window's colormap when it is mapped":
  * the client is expected to call XInstallColormap, or a window manager does
@@ -1181,6 +1190,8 @@ hbScreenInit(ScreenPtr pScreen, int argc, char **argv)
         return FALSE;
     if (!hbRandRInit(pScreen))
         return FALSE;
+    if (!hbDri3ScreenInit(pScreen))
+        return FALSE;
 
     /* Pixel values, not colours: depth 8 wants palette indexes (the cursor
      * and the root weave draw with these). */
@@ -1190,6 +1201,9 @@ hbScreenInit(ScreenPtr pScreen, int argc, char **argv)
     miDCInitialize(pScreen, &hbPointerCursorFuncs);
 
     pScreen->SaveScreen = hbSaveScreen;
+#ifdef DPMSExtension
+    pScreen->DPMS = hbDPMS;
+#endif
 
     scr->createScreenResources = pScreen->CreateScreenResources;
     pScreen->CreateScreenResources = hbCreateScreenResources;
