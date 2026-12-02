@@ -104,6 +104,9 @@ struct usock {
   struct pid_mask acc_wait;  /* pid mask: parked accept() callers  */
   struct pid_mask conn_wait; /* pid mask: parked connect() callers (queue full) */
   uint8_t *ring_base; /* frame-pool block: chan[0].ring | chan[1].ring */
+  uint32_t rx_gen[2]; /* Gate C2: EPOLLET RX/EOF/accept generation per end */
+  uint32_t tx_gen[2]; /* Gate C2: EPOLLET TX full->writable generation per end */
+  uint8_t  tx_full[2];
 };
 
 /* Static pool init (main.c, next to pipes_init). */
@@ -136,6 +139,8 @@ void usock_get_peercred(struct usock *u, int end, struct k_ucred *out);
 void usock_capture_current_cred(struct k_ucred *out);
 int usock_type(struct usock *u);
 int usock_peer_shut_wr(struct usock *u, int end);
+void usock_edge_gen(struct usock *u, int end, uint32_t *rx_gen,
+                    uint32_t *tx_gen);
 
 /* --- I/O engines (the pipe park model, per direction) ------------------- */
 

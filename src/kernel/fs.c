@@ -1925,8 +1925,13 @@ int file_poll_keybit(struct process *p, int fd) {
     const void *ik = l_inotify_key(f->inotify.slot);
     return ik ? poll_key_bit(ik) : 64;
   }
+  if (f->type == FILE_TYPE_TIMERFD) {
+    extern const void *lt_timerfd_key(int slot);
+    const void *tk = lt_timerfd_key(f->timerfd.slot);
+    return tk ? poll_key_bit(tk) : 64;
+  }
   if (f->type == FILE_TYPE_UNIXSOCK || f->type == FILE_TYPE_SIGNALFD ||
-      f->type == FILE_TYPE_DEVNULL)
+      f->type == FILE_TYPE_SOCKET || f->type == FILE_TYPE_DEVNULL)
     return 64;
   if (f->type == FILE_TYPE_DEVSND) return poll_key_bit(linux_snd_poll_key()); /* C4-audio */
   if (f->type == FILE_TYPE_DRM) {
@@ -1945,13 +1950,18 @@ uint64_t fs_poll_cap_get(void) {
   return c < MAX_CPUS ? fs_poll_cap[c] : 0;
 }
 
-static int f1_probe_fd(struct process *p, int fd, int *r, int *w, int *e,
-                       int *hup) {
+static int f1_probe_fd_ex(struct process *p, int fd, int *r, int *w, int *e,
+                          int *hup, int *rdhup, uint32_t *rx_gen,
+                          uint32_t *tx_gen) {
+  struct process *orig_p = p;
   p = process_group(p); /* P1 (D7): the fd table is group state */
   *r = 0;
   *w = 0;
   *e = 0;
   *hup = 0;
+  if (rdhup) *rdhup = 0;
+  if (rx_gen) *rx_gen = 0;
+  if (tx_gen) *tx_gen = 0;
   if (!p || fd < 0 || fd >= MAX_OPEN_FDS) return -1;
   int g_fd = p->open_fds[fd];
   if (g_fd < 0 || g_fd >= MAX_GLOBAL_FILES) return -1;
@@ -1961,6 +1971,11 @@ static int f1_probe_fd(struct process *p, int fd, int *r, int *w, int *e,
   if (f->type == FILE_TYPE_TIMERFD) {
     extern int lt_timerfd_pending(int slot);
     extern uint64_t lt_timerfd_next(int slot);
+    extern const void *lt_timerfd_key(int slot);
+    extern uint32_t lt_timerfd_rx_gen(int slot);
+    const void *tk = lt_timerfd_key(f->timerfd.slot);
+    if (tk) fs_poll_bloom_note(1ull << poll_key_bit(tk));
+    if (rx_gen) *rx_gen = lt_timerfd_rx_gen(f->timerfd.slot);
     if (lt_timerfd_pending(f->timerfd.slot)) *r = 1;
     else fs_poll_cap_note(lt_timerfd_next(f->timerfd.slot));
     return 0;
@@ -1985,6 +2000,7 @@ static int f1_probe_fd(struct process *p, int fd, int *r, int *w, int *e,
     int writable = cap > PIPE_BUF_ATOMIC ? space >= PIPE_BUF_ATOMIC : space > 0;
 
     if (f->pipe.end == 0) {
+      if (rx_gen) *rx_gen = __atomic_load_n(&pp->rx_gen, __ATOMIC_ACQUIRE);
       /* Read end: data ready; EOF (last writer closed) also reports
        * readable so the reader observes the close, plus HUP (poll) /
        * exception (select, an fd_set has no separate POLLHUP channel). */
@@ -1994,6 +2010,7 @@ static int f1_probe_fd(struct process *p, int fd, int *r, int *w, int *e,
         *hup = 1;
       }
     } else {
+      if (tx_gen) *tx_gen = __atomic_load_n(&pp->tx_gen, __ATOMIC_ACQUIRE);
       /* Write end: space available; with no readers left a write fails
        * (EPIPE), reported as writable + error, i.e. POLLOUT|POLLERR. */
       if (readers == 0) {
@@ -2010,12 +2027,15 @@ static int f1_probe_fd(struct process *p, int fd, int *r, int *w, int *e,
     if (!f->usock.ptr) return -1;
     fs_poll_bloom_note(POLL_KEYLESS_BIT); /* C1-k6 round 2: unix.c notifies keyless */
     usock_probe(f->usock.ptr, f->usock.end, r, w, e, hup);
+    if (rdhup && usock_peer_shut_wr(f->usock.ptr, f->usock.end)) *rdhup = 1;
+    if (rx_gen || tx_gen) usock_edge_gen(f->usock.ptr, f->usock.end, rx_gen, tx_gen);
     return 0;
   }
 
   if (f->type == FILE_TYPE_SOCKET) {
     struct socket_pcb *pcb = f->socket.pcb;
     if (!pcb) return -1;
+    fs_poll_bloom_note(POLL_KEYLESS_BIT); /* net.c notifies keyless */
     /* These fields are written by the RX IRQ handler; peeking without the
      * net lock is deliberate — a racy peek can only report stale readiness
      * and the caller re-polls.  net_socket_ready() also drives handshake
@@ -2028,6 +2048,8 @@ static int f1_probe_fd(struct process *p, int fd, int *r, int *w, int *e,
       *hup = 1; /* cleanly closed: readable EOF + POLLHUP (select: exception) */
       *r = 1;
     }
+    if (rdhup && net_socket_peer_shut_wr(pcb)) *rdhup = 1;
+    if (rx_gen || tx_gen) net_socket_edge_gen(pcb, rx_gen, tx_gen);
     return 0;
   }
 
@@ -2045,9 +2067,11 @@ static int f1_probe_fd(struct process *p, int fd, int *r, int *w, int *e,
   }
   if (f->type == FILE_TYPE_EVENTFD) {
     extern void l_eventfd_probe(int slot, int *r, int *w);
+    extern void l_eventfd_edge_gen(int slot, uint32_t *rx_gen, uint32_t *tx_gen);
     extern const void *l_eventfd_key(int slot);
     fs_poll_bloom_note(1ull << poll_key_bit(l_eventfd_key(f->eventfd.slot)));
     l_eventfd_probe(f->eventfd.slot, r, w);
+    if (rx_gen || tx_gen) l_eventfd_edge_gen(f->eventfd.slot, rx_gen, tx_gen);
     return 0;
   }
   if (f->type == FILE_TYPE_DEVSND) {
@@ -2076,17 +2100,29 @@ static int f1_probe_fd(struct process *p, int fd, int *r, int *w, int *e,
        pending (Linux signalfd_poll checks current's pending sets). */
     extern int l_signalfd_ready(struct file *f);
     if (l_signalfd_ready(f)) *r = 1;
+    if (rx_gen) {
+      uint32_t sg = orig_p ? __atomic_load_n(&orig_p->sig_gen, __ATOMIC_ACQUIRE) : 0;
+      if (p != orig_p) sg += __atomic_load_n(&p->sig_gen, __ATOMIC_ACQUIRE);
+      *rx_gen = sg;
+    }
     return 0;
   }
   if (f->type == FILE_TYPE_INOTIFY) {
     extern int l_inotify_ready(int slot);
     extern const void *l_inotify_key(int slot);
+    extern uint32_t l_inotify_rx_gen(int slot);
     const void *ik = l_inotify_key(f->inotify.slot);
     if (ik) fs_poll_bloom_note(1ull << poll_key_bit(ik));
+    if (rx_gen) *rx_gen = l_inotify_rx_gen(f->inotify.slot);
     if (l_inotify_ready(f->inotify.slot)) *r = 1;
     return 0;
   }
   return -1;
+}
+
+static int f1_probe_fd(struct process *p, int fd, int *r, int *w, int *e,
+                       int *hup) {
+  return f1_probe_fd_ex(p, fd, r, w, e, hup, 0, 0, 0);
 }
 
 /* select()/poll() wake strategy (F1.2, P4): never busy-spin.  A wait with
@@ -2300,12 +2336,13 @@ int file_poll_us(struct process *p, struct k_pollfd *fds, int nfds,
     short revents = 0;
     int fd = fds[i].fd;
     if (fd >= 0) {
-      int r = 0, w = 0, e = 0, hup = 0;
+      int r = 0, w = 0, e = 0, hup = 0, rdhup = 0;
       if (fd >= MAX_OPEN_FDS ||
-          f1_probe_fd(p, fd, &r, &w, &e, &hup) != 0) {
+          f1_probe_fd_ex(p, fd, &r, &w, &e, &hup, &rdhup, 0, 0) != 0) {
         revents = K_POLLNVAL;
       } else {
         revents = ipc_poll_map(r, w, e, hup, fds[i].events);
+        if (rdhup && (fds[i].events & K_POLLRDHUP)) revents |= K_POLLRDHUP;
         if (all_notify && !file_fd_notifies(p, fd)) all_notify = 0;
       }
     }
@@ -3922,12 +3959,19 @@ int file_fd_pipe_wend(struct process *cur, int fd) {
 
 /* C1-k4: one fd's poll answer (revents for `events`) for epoll_wait, which
  * walks its own interest list instead of building a pollfd array. */
-int file_poll_fd(struct process *p, int fd, short events) {
-  p = process_group(p);
-  int r = 0, w = 0, e = 0, hup = 0;
-  if (!p || fd < 0 || fd >= MAX_OPEN_FDS || f1_probe_fd(p, fd, &r, &w, &e, &hup) != 0)
+int file_poll_fd_ex(struct process *p, int fd, short events,
+                    uint32_t *rx_gen, uint32_t *tx_gen) {
+  int r = 0, w = 0, e = 0, hup = 0, rdhup = 0;
+  if (!p || fd < 0 || fd >= MAX_OPEN_FDS ||
+      f1_probe_fd_ex(p, fd, &r, &w, &e, &hup, &rdhup, rx_gen, tx_gen) != 0)
     return K_POLLNVAL;
-  return ipc_poll_map(r, w, e, hup, events);
+  int rv = ipc_poll_map(r, w, e, hup, events);
+  if (rdhup && (events & K_POLLRDHUP)) rv |= K_POLLRDHUP;
+  return rv;
+}
+
+int file_poll_fd(struct process *p, int fd, short events) {
+  return file_poll_fd_ex(p, fd, events, 0, 0);
 }
 
 /* C1-k4: does `fd` notify poll_notify() on every readiness change?  A poll
@@ -3937,11 +3981,14 @@ int file_fd_notifies(struct process *p, int fd) {
   if (!p || fd < 0 || fd >= MAX_OPEN_FDS) return 1; /* POLLNVAL: static */
   int g_fd = p->open_fds[fd];
   if (g_fd < 0 || g_fd >= MAX_GLOBAL_FILES) return 1;
-  int t = gfile(g_fd)->type;
+  struct file *f = gfile(g_fd);
+  int t = f->type;
+  if (t == FILE_TYPE_SOCKET)
+    return f->socket.pcb && f->socket.pcb->state != SOCKET_SYN_SENT;
   return t == FILE_TYPE_PIPE || t == FILE_TYPE_UNIXSOCK ||
          t == FILE_TYPE_EVENTFD || t == FILE_TYPE_DEVNULL ||
          t == FILE_TYPE_SIGNALFD || t == FILE_TYPE_INOTIFY ||
-         t == FILE_TYPE_HBRDP; /* C1-k6: process_signal notifies */
+         t == FILE_TYPE_TIMERFD || t == FILE_TYPE_HBRDP;
 }
 
 /**

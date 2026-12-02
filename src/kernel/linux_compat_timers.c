@@ -41,6 +41,7 @@
 #include <stdint.h>
 
 #include "arch/trap.h"
+#include "epoll_et.h"
 #include "errno.h"
 #include "fs.h"
 #include "kline.h"
@@ -78,6 +79,7 @@ struct l_tmr {
   uint64_t next;      /* absolute monotonic us (timer_get_us), 0 = disarmed */
   uint64_t interval;  /* us, 0 = one-shot (C1-k6: was ms) */
   uint64_t expir;     /* expirations not yet consumed (timerfd) */
+  uint32_t rx_gen;    /* Gate C2: monotonic expiry generation (EPOLLET) */
   int32_t clockid;
 };
 
@@ -159,6 +161,7 @@ static int lt_alloc(int kind, int pid, int sig) {
   lt[i].next = 0;
   lt[i].interval = 0;
   lt[i].expir = 0;
+  lt[i].rx_gen = 0;
   lt[i].clockid = 1; /* CLOCK_MONOTONIC until the caller says otherwise */
   spinlock_release_irqrestore(&lt_lock, f);
   return i;
@@ -193,6 +196,7 @@ static uint64_t lt_catch_up_locked(int i, uint64_t now) {
     lt[i].next = 0;
   }
   lt[i].expir += n;
+  lt[i].rx_gen += (uint32_t)n;
   return n;
 }
 
@@ -216,9 +220,13 @@ void linux_compat_timer_tick(uint64_t now) {
       n = lt[i].used ? lt_catch_up_locked(i, now) : 0;
       spinlock_release_irqrestore(&lt_lock, f);
     }
-    if (n && kind != LT_TFD && sig > 0) {
-      extern int process_signal(int pid, int sig);
-      (void)process_signal(pid, sig);
+    if (n) {
+      if (kind == LT_TFD) {
+        poll_notify_obj(&lt[i]); /* Gate C2: wake timerfd poll/epoll waiters */
+      } else if (sig > 0) {
+        extern int process_signal(int pid, int sig);
+        (void)process_signal(pid, sig);
+      }
     }
   }
 }
@@ -316,6 +324,24 @@ int lt_timerfd_pending(int slot) {
 uint64_t lt_timerfd_next(int slot) {
   if (slot < 0 || slot >= LT_MAX || !lt[slot].used) return 0;
   return lt[slot].next;
+}
+
+const void *lt_timerfd_key(int slot) {
+  return (slot >= 0 && slot < LT_MAX) ? (const void *)&lt[slot] : 0;
+}
+
+uint32_t lt_timerfd_rx_gen(int slot) {
+  extern uint64_t timer_get_us(void);
+  if (slot < 0 || slot >= LT_MAX || !lt[slot].used) return 0;
+  uint64_t nx = __atomic_load_n(&lt[slot].next, __ATOMIC_RELAXED);
+  if (nx && timer_get_us() >= nx) {
+    uint64_t f = spinlock_acquire_irqsave(&lt_lock);
+    if (lt[slot].used) (void)lt_catch_up_locked(slot, timer_get_us());
+    uint32_t g = lt[slot].rx_gen;
+    spinlock_release_irqrestore(&lt_lock, f);
+    return g;
+  }
+  return __atomic_load_n(&lt[slot].rx_gen, __ATOMIC_ACQUIRE);
 }
 
 /* ---- setitimer / getitimer / alarm -------------------------------------- */
@@ -611,6 +637,7 @@ struct l_epoll {
   uint64_t spin_rows; /* [EPOLLSPIN] rows printed */
   int hw;    /* C1-k4: high-water mark of n (one [EPOLLHW] row per new 2^k) */
   struct le_ent *e; /* LE_FDS entries (frame pool, kept with the slot) */
+  struct epoll_et_state *st; /* Gate C2: LE_FDS ET/ONESHOT state records */
 };
 static struct l_epoll le[LE_MAX];
 
@@ -674,6 +701,14 @@ int lt_epoll_new(void) {
         }
         le[i].e = (struct le_ent *)phys_to_virt(pa);
       }
+      if (!le[i].st) {
+        uint64_t pa = frame_alloc_contig(LE_ENT_PAGES);
+        if (!pa) {
+          le[i].used = 0;
+          return -ENOMEM;
+        }
+        le[i].st = (struct epoll_et_state *)phys_to_virt(pa);
+      }
       le[i].pid = grp->pid;
       le[i].n = 0;
       le_full[i] = 1; /* C1-k6 round 2: a fresh set scans everything */
@@ -711,38 +746,37 @@ static int l_tmr_epoll_create(struct process *p, struct trap_frame *tf) {
 
 static int l_tmr_epoll_create1(struct process *p, struct trap_frame *tf) {
   extern int file_epoll_create(struct process *cur, int flags);
-  return l_ret(tf, file_epoll_create(p, (int)l_argi(tf, 0)));
+  int flags = (int)l_argi(tf, 0);
+  if (flags & ~0x80000 /* EPOLL_CLOEXEC */) return l_ret(tf, -EINVAL);
+  return l_ret(tf, file_epoll_create(p, flags));
 }
 
-static int l_tmr_epoll_ctl(struct process *p, struct trap_frame *tf) {
-  int epfd = (int)l_argi(tf, 0);
-  int op = (int)l_argi(tf, 1);
-  int fd = (int)l_argi(tf, 2);
-  uint64_t uev = l_arg(tf, 3);
+static int lt_epoll_ctl_core(struct process *p, int epfd, int op, int fd,
+                             uint32_t events, uint64_t data) {
   int slot = lt_epoll_of(p, epfd);
-  if (slot < 0) return l_ret(tf, -EINVAL);
+  if (slot < 0) return (file_fcntl(p, epfd, K_F_GETFL, 0) < 0) ? -EBADF : -EINVAL;
+  if (fd == epfd) return -EINVAL;
   struct l_epoll *e = &le[slot];
   __atomic_store_n(&le_full[slot], 1, __ATOMIC_SEQ_CST); /* C1-k6 round 2 */
   if (op == L_EPOLL_DEL) {
     for (int i = 0; i < e->n; i++)
       if (e->e[i].fd == fd) {
-        e->e[i] = e->e[--e->n];
-        return l_ret(tf, 0);
+        int last = --e->n;
+        e->e[i] = e->e[last];
+        e->st[i] = e->st[last];
+        return 0;
       }
-    return l_ret(tf, -ENOENT);
+    return (file_fcntl(p, fd, K_F_GETFL, 0) < 0) ? -EBADF : -ENOENT;
   }
-  if (op != L_EPOLL_ADD && op != L_EPOLL_MOD) return l_ret(tf, -EINVAL);
-  struct {
-    uint32_t events;
-    uint64_t data;
-  } __attribute__((packed)) ev;
-  if (!uev) return l_ret(tf, -EFAULT);
-  if (l_copy_from_user(p, &ev, uev, sizeof ev) != 0) return l_ret(tf, -EFAULT);
+  if (op != L_EPOLL_ADD && op != L_EPOLL_MOD) return -EINVAL;
+  if (file_fcntl(p, fd, K_F_GETFL, 0) < 0) return -EBADF;
   int i;
   for (i = 0; i < e->n; i++)
     if (e->e[i].fd == fd) break;
-  if (i == e->n) {
-    if (op == L_EPOLL_MOD) return l_ret(tf, -ENOENT);
+  if (i < e->n) {
+    if (op == L_EPOLL_ADD) return -EEXIST;
+  } else {
+    if (op == L_EPOLL_MOD) return -ENOENT;
     if (e->n >= LE_FDS) {
       /* Loud: a silent ENOSPC here is how a server loses a client. */
       struct kline kl;
@@ -755,7 +789,7 @@ static int l_tmr_epoll_ctl(struct process *p, struct trap_frame *tf) {
       kl_i(&kl, fd);
       kl_c(&kl, '\n');
       kl_emit(&kl);
-      return l_ret(tf, -ENOSPC);
+      return -ENOSPC;
     }
     e->n++;
     if (e->n > e->hw) {
@@ -773,11 +807,29 @@ static int l_tmr_epoll_ctl(struct process *p, struct trap_frame *tf) {
     }
   }
   e->e[i].fd = fd;
-  e->e[i].events = ev.events;
-  e->e[i].data = ev.data;
+  e->e[i].events = events;
+  e->e[i].data = data;
+  epoll_et_arm(&e->st[i]); /* Gate C2: arm ET edge & rearm EPOLLONESHOT */
   /* C1-k6 round 2: a waiter parked on the old filter rescans */
   if (__atomic_load_n(&le_waiters[slot], __ATOMIC_RELAXED)) poll_notify();
-  return l_ret(tf, 0);
+  return 0;
+}
+
+static int l_tmr_epoll_ctl(struct process *p, struct trap_frame *tf) {
+  int epfd = (int)l_argi(tf, 0);
+  int op = (int)l_argi(tf, 1);
+  int fd = (int)l_argi(tf, 2);
+  uint64_t uev = l_arg(tf, 3);
+  if (op == L_EPOLL_DEL)
+    return l_ret(tf, lt_epoll_ctl_core(p, epfd, op, fd, 0, 0));
+  if (op != L_EPOLL_ADD && op != L_EPOLL_MOD) return l_ret(tf, -EINVAL);
+  struct {
+    uint32_t events;
+    uint64_t data;
+  } __attribute__((packed)) ev;
+  if (!uev) return l_ret(tf, -EFAULT);
+  if (l_copy_from_user(p, &ev, uev, sizeof ev) != 0) return l_ret(tf, -EFAULT);
+  return l_ret(tf, lt_epoll_ctl_core(p, epfd, op, fd, ev.events, ev.data));
 }
 
 /* C1-k6: timeout_us: -1 forever, 0 poll, else microseconds (epoll_wait's
@@ -857,28 +909,35 @@ static int l_tmr_epoll_wait_common(struct process *p, struct trap_frame *tf,
         }
       }
       le_scan_entries++;
+      if (!e->st[i].armed) continue; /* EPOLLONESHOT disarmed until MOD */
       short want = 0;
-      if (e->e[i].events & 0x1) want |= 0x1; /* EPOLLIN  -> POLLIN  */
-      if (e->e[i].events & 0x4) want |= 0x4; /* EPOLLOUT -> POLLOUT */
-      int rv = file_poll_fd(p, e->e[i].fd, want);
+      if (e->e[i].events & L_EPOLLIN) want |= 0x1;       /* EPOLLIN    -> POLLIN    */
+      if (e->e[i].events & L_EPOLLPRI) want |= 0x2;      /* EPOLLPRI   -> POLLPRI   */
+      if (e->e[i].events & L_EPOLLOUT) want |= 0x4;      /* EPOLLOUT   -> POLLOUT   */
+      if (e->e[i].events & L_EPOLLRDHUP) want |= 0x2000; /* EPOLLRDHUP -> POLLRDHUP */
+      uint32_t rx_gen = 0, tx_gen = 0;
+      int rv = file_poll_fd_ex(p, e->e[i].fd, want, &rx_gen, &tx_gen);
       if (rv & 0x20) continue; /* POLLNVAL: epoll never reports a dead fd */
       if (all_notify && !file_fd_notifies(p, e->e[i].fd)) all_notify = 0;
-      if (!rv) continue;
-      if (nrecent_new < LE_RECENT) le_recent[slot][nrecent_new++] = (uint16_t)i;
-      else nrecent_new = LE_RECENT + 1;
+      uint32_t fire = epoll_et_peek(e->e[i].events, &e->st[i], (uint32_t)rv,
+                                    rx_gen, tx_gen);
+      if (!fire) continue;
       struct {
         uint32_t events;
         uint64_t data;
       } __attribute__((packed)) ev;
-      ev.events = 0;
-      if (rv & 0x1) ev.events |= 0x1;
-      if (rv & 0x4) ev.events |= 0x4;
-      if (rv & 0x8) ev.events |= 0x8;   /* POLLERR  -> EPOLLERR  */
-      if (rv & 0x10) ev.events |= 0x10; /* POLLHUP -> EPOLLHUP  */
+      ev.events = fire;
       ev.data = e->e[i].data;
       if (l_copy_to_user(p, uev + (uint64_t)out * sizeof ev, &ev, sizeof ev) != 0) {
         LE_DONE();
         return l_ret(tf, -EFAULT);
+      }
+      epoll_et_commit(e->e[i].events, &e->st[i], fire, rx_gen, tx_gen);
+      /* Only level-triggered entries stay in le_recent; ET/ONESHOT re-trigger
+         solely on fresh readiness edges or EPOLL_CTL_MOD. */
+      if (!(e->e[i].events & (L_EPOLLET | L_EPOLLONESHOT))) {
+        if (nrecent_new < LE_RECENT) le_recent[slot][nrecent_new++] = (uint16_t)i;
+        else nrecent_new = LE_RECENT + 1;
       }
       out++;
       e->rot = i + 1;
@@ -1053,3 +1112,198 @@ const struct l_sysent l_tab_tmr[] = {
   {L_SYS_timerfd_gettime, l_tmr_tfd_gettime, "timerfd_gettime"},
   L_SYSENT_END
 };
+
+#ifdef KERNEL_MODE_UNIT_TEST
+#include "unit_test.h"
+#include "linux_compat_inotify.h"
+#include "ipc_proto.h"
+#include "vfs.h"
+extern int process_kill(int pid);
+extern int file_epoll_create(struct process *cur, int flags);
+
+struct ut_epoll_ev {
+  uint32_t events;
+  uint64_t data;
+};
+
+/* Non-blocking kernel-space epoll_wait poll pass for unit testing. */
+static int lt_epoll_poll_kern(struct process *p, int epfd,
+                              struct ut_epoll_ev *out_ev, int maxev) {
+  int slot = lt_epoll_of(p, epfd);
+  if (slot < 0 || maxev <= 0) return -EINVAL;
+  struct l_epoll *e = &le[slot];
+  int n = e->n;
+  int out = 0;
+  int start = (n > 0) ? (e->rot % n) : 0;
+  for (int k = 0; k < n && out < maxev; k++) {
+    int i = (start + k) % n;
+    if (!e->st[i].armed) continue;
+    short want = 0;
+    if (e->e[i].events & L_EPOLLIN) want |= 0x1;
+    if (e->e[i].events & L_EPOLLPRI) want |= 0x2;
+    if (e->e[i].events & L_EPOLLOUT) want |= 0x4;
+    if (e->e[i].events & L_EPOLLRDHUP) want |= 0x2000;
+    uint32_t rx_gen = 0, tx_gen = 0;
+    int rv = file_poll_fd_ex(p, e->e[i].fd, want, &rx_gen, &tx_gen);
+    if (rv & 0x20) continue;
+    uint32_t fire = epoll_et_peek(e->e[i].events, &e->st[i], (uint32_t)rv,
+                                  rx_gen, tx_gen);
+    if (!fire) continue;
+    out_ev[out].events = fire;
+    out_ev[out].data = e->e[i].data;
+    epoll_et_commit(e->e[i].events, &e->st[i], fire, rx_gen, tx_gen);
+    out++;
+    e->rot = i + 1;
+  }
+  return out;
+}
+
+void epoll_et_test_suite(void) {
+  uart_puts("epoll_et_test_suite:\n");
+  uart_puts("  Running test_epoll_et_oneshot_rdhup...\n");
+  tests_run++;
+
+  int pid = process_create();
+  ASSERT(pid >= 0);
+  struct process *cur = process_get_pcb(pid);
+  cur->is_kernel_process = 1;
+  int old_pid = cpu_current_pids[0];
+  set_current_process_pid(0, pid);
+
+  int ep = file_epoll_create(cur, 0x80000);
+  ASSERT(ep >= 0);
+  EXPECT_EQ(file_fcntl(cur, ep, K_F_GETFD, 0), K_FD_CLOEXEC);
+
+  /* Error checks: self-add -> -EINVAL; closed fd -> -EBADF. */
+  EXPECT_EQ(lt_epoll_ctl_core(cur, ep, L_EPOLL_ADD, ep, L_EPOLLIN, 0), -EINVAL);
+  EXPECT_EQ(lt_epoll_ctl_core(cur, ep, L_EPOLL_ADD, 99, L_EPOLLIN, 0), -EBADF);
+
+  /* 1. Pipe EPOLLET: EPOLLOUT non-spinning + EPOLLIN partial-read silence +
+   *    new-data re-trigger. */
+  int pfd[2];
+  EXPECT_EQ(file_pipe(cur, pfd), 0);
+  EXPECT_EQ(lt_epoll_ctl_core(cur, ep, L_EPOLL_ADD, pfd[1],
+                              L_EPOLLOUT | L_EPOLLET, 101), 0);
+  /* Duplicate ADD -> -EEXIST. */
+  EXPECT_EQ(lt_epoll_ctl_core(cur, ep, L_EPOLL_ADD, pfd[1],
+                              L_EPOLLOUT | L_EPOLLET, 101), -EEXIST);
+
+  struct ut_epoll_ev evs[4];
+  /* 1st wait reports initial writable edge; 2nd..10th waits MUST return 0! */
+  EXPECT_EQ(lt_epoll_poll_kern(cur, ep, evs, 4), 1);
+  EXPECT_EQ(evs[0].events, L_EPOLLOUT);
+  EXPECT_EQ((int)evs[0].data, 101);
+  for (int spin = 0; spin < 10; spin++) {
+    EXPECT_EQ(lt_epoll_poll_kern(cur, ep, evs, 4), 0);
+  }
+  EXPECT_EQ(lt_epoll_ctl_core(cur, ep, L_EPOLL_DEL, pfd[1], 0, 0), 0);
+
+  /* Watch read end with EPOLLET. */
+  EXPECT_EQ(lt_epoll_ctl_core(cur, ep, L_EPOLL_ADD, pfd[0],
+                              L_EPOLLIN | L_EPOLLET, 202), 0);
+  EXPECT_EQ(lt_epoll_poll_kern(cur, ep, evs, 4), 0);
+  EXPECT_EQ(file_write(cur, pfd[1], "01234567", 8, 0), 8);
+  EXPECT_EQ(lt_epoll_poll_kern(cur, ep, evs, 4), 1);
+  EXPECT_EQ(evs[0].events, L_EPOLLIN);
+  /* Partial read (4 of 8 bytes): 2nd wait MUST be silent! */
+  char rbuf[16];
+  EXPECT_EQ(file_read(cur, pfd[0], rbuf, 4, 0), 4);
+  EXPECT_EQ(lt_epoll_poll_kern(cur, ep, evs, 4), 0);
+  /* New write triggers fresh ET edge even though buffer stayed non-empty! */
+  EXPECT_EQ(file_write(cur, pfd[1], "AB", 2, 0), 2);
+  EXPECT_EQ(lt_epoll_poll_kern(cur, ep, evs, 4), 1);
+  EXPECT_EQ(evs[0].events, L_EPOLLIN);
+  EXPECT_EQ(file_read(cur, pfd[0], rbuf, 6, 0), 6);
+
+  /* 2. EPOLLONESHOT disarm + EPOLL_CTL_MOD rearm. */
+  EXPECT_EQ(lt_epoll_ctl_core(cur, ep, L_EPOLL_MOD, pfd[0],
+                              L_EPOLLIN | L_EPOLLONESHOT, 303), 0);
+  EXPECT_EQ(file_write(cur, pfd[1], "X", 1, 0), 1);
+  EXPECT_EQ(lt_epoll_poll_kern(cur, ep, evs, 4), 1);
+  EXPECT_EQ((int)evs[0].data, 303);
+  /* Disarmed: even with unread data + fresh write, wait MUST return 0! */
+  EXPECT_EQ(file_write(cur, pfd[1], "Y", 1, 0), 1);
+  EXPECT_EQ(lt_epoll_poll_kern(cur, ep, evs, 4), 0);
+  /* Rearm with MOD -> fires once again! */
+  EXPECT_EQ(lt_epoll_ctl_core(cur, ep, L_EPOLL_MOD, pfd[0],
+                              L_EPOLLIN | L_EPOLLONESHOT, 304), 0);
+  EXPECT_EQ(lt_epoll_poll_kern(cur, ep, evs, 4), 1);
+  EXPECT_EQ((int)evs[0].data, 304);
+  EXPECT_EQ(lt_epoll_poll_kern(cur, ep, evs, 4), 0);
+  EXPECT_EQ(lt_epoll_ctl_core(cur, ep, L_EPOLL_DEL, pfd[0], 0, 0), 0);
+  EXPECT_EQ(file_close(cur, pfd[0]), 0);
+  EXPECT_EQ(file_close(cur, pfd[1]), 0);
+
+  /* 3. AF_UNIX EPOLLRDHUP on peer shutdown(SHUT_WR) and close. */
+  int ufd[2];
+  EXPECT_EQ(file_socketpair(cur, K_AF_UNIX, K_SOCK_STREAM | K_SOCK_NONBLOCK, 0,
+                            ufd), 0);
+  EXPECT_EQ(lt_epoll_ctl_core(cur, ep, L_EPOLL_ADD, ufd[0],
+                              L_EPOLLIN | L_EPOLLRDHUP | L_EPOLLET, 404), 0);
+  EXPECT_EQ(file_write(cur, ufd[1], "hi", 2, 0), 2);
+  EXPECT_EQ(lt_epoll_poll_kern(cur, ep, evs, 4), 1);
+  EXPECT_EQ(evs[0].events, L_EPOLLIN); /* no RDHUP yet */
+  EXPECT_EQ(lt_epoll_poll_kern(cur, ep, evs, 4), 0);
+  /* Peer calls shutdown(SHUT_WR): triggers EPOLLIN|EPOLLRDHUP (no EPOLLHUP!). */
+  EXPECT_EQ(file_shutdown(cur, ufd[1], 1), 0);
+  EXPECT_EQ(lt_epoll_poll_kern(cur, ep, evs, 4), 1);
+  EXPECT_EQ((evs[0].events & (L_EPOLLIN | L_EPOLLRDHUP)),
+            (L_EPOLLIN | L_EPOLLRDHUP));
+  EXPECT_EQ((evs[0].events & L_EPOLLHUP), 0u);
+  EXPECT_EQ(lt_epoll_poll_kern(cur, ep, evs, 4), 0);
+  EXPECT_EQ(lt_epoll_ctl_core(cur, ep, L_EPOLL_DEL, ufd[0], 0, 0), 0);
+  EXPECT_EQ(file_close(cur, ufd[0]), 0);
+  EXPECT_EQ(file_close(cur, ufd[1]), 0);
+
+  /* 4. inotify + EPOLLET integration. */
+  (void)vfs_unlink("/tmp/ep_in/f1");
+  (void)vfs_unlink("/tmp/ep_in/f2");
+  (void)vfs_rmdir("/tmp/ep_in");
+  EXPECT_EQ(vfs_mkdir_mode("/tmp/ep_in", 0755), 0);
+  int ifd = l_inotify_sys_init1(cur, L_IN_NONBLOCK | L_IN_CLOEXEC);
+  ASSERT(ifd >= 0);
+  int iwd = l_inotify_sys_add_watch(cur, ifd, "/tmp/ep_in", L_IN_CREATE);
+  ASSERT(iwd >= 1);
+  EXPECT_EQ(lt_epoll_ctl_core(cur, ep, L_EPOLL_ADD, ifd,
+                              L_EPOLLIN | L_EPOLLET, 505), 0);
+  EXPECT_EQ(lt_epoll_poll_kern(cur, ep, evs, 4), 0);
+  int f1 = file_open(cur, "/tmp/ep_in/f1", 0x40 | 0x2);
+  ASSERT(f1 >= 0);
+  EXPECT_EQ(file_close(cur, f1), 0);
+  EXPECT_EQ(lt_epoll_poll_kern(cur, ep, evs, 4), 1);
+  EXPECT_EQ((int)evs[0].data, 505);
+  /* Without draining inotify, 2nd wait is silent! */
+  EXPECT_EQ(lt_epoll_poll_kern(cur, ep, evs, 4), 0);
+  /* Second file creation bumps rx_gen -> fires fresh ET edge! */
+  int f2 = file_open(cur, "/tmp/ep_in/f2", 0x40 | 0x2);
+  ASSERT(f2 >= 0);
+  EXPECT_EQ(file_close(cur, f2), 0);
+  EXPECT_EQ(lt_epoll_poll_kern(cur, ep, evs, 4), 1);
+  EXPECT_EQ(lt_epoll_ctl_core(cur, ep, L_EPOLL_DEL, ifd, 0, 0), 0);
+  EXPECT_EQ(file_close(cur, ifd), 0);
+  EXPECT_EQ(vfs_unlink("/tmp/ep_in/f1"), 0);
+  EXPECT_EQ(vfs_unlink("/tmp/ep_in/f2"), 0);
+  EXPECT_EQ(vfs_rmdir("/tmp/ep_in"), 0);
+
+  /* 5. eventfd + EPOLLET (non-spin on EPOLLOUT + re-edge on new write). */
+  int efd = file_eventfd_create(cur, 0, 0x800);
+  ASSERT(efd >= 0);
+  EXPECT_EQ(lt_epoll_ctl_core(cur, ep, L_EPOLL_ADD, efd,
+                              L_EPOLLIN | L_EPOLLOUT | L_EPOLLET, 606), 0);
+  EXPECT_EQ(lt_epoll_poll_kern(cur, ep, evs, 4), 1);
+  EXPECT_EQ(evs[0].events, L_EPOLLOUT);
+  EXPECT_EQ(lt_epoll_poll_kern(cur, ep, evs, 4), 0);
+  uint64_t one = 1;
+  EXPECT_EQ(file_write(cur, efd, &one, 8, 0), 8);
+  EXPECT_EQ(lt_epoll_poll_kern(cur, ep, evs, 4), 1);
+  EXPECT_EQ(evs[0].events, (L_EPOLLIN | L_EPOLLOUT));
+  EXPECT_EQ(lt_epoll_poll_kern(cur, ep, evs, 4), 0);
+  EXPECT_EQ(file_write(cur, efd, &one, 8, 0), 8);
+  EXPECT_EQ(lt_epoll_poll_kern(cur, ep, evs, 4), 1);
+  EXPECT_EQ(file_close(cur, efd), 0);
+
+  EXPECT_EQ(file_close(cur, ep), 0);
+  set_current_process_pid(0, old_pid);
+  process_kill(pid);
+}
+#endif /* KERNEL_MODE_UNIT_TEST */

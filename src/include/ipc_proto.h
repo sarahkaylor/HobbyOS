@@ -64,8 +64,9 @@ struct k_ucred {
 #define K_POLLPRI  0x002
 #define K_POLLOUT  0x004
 #define K_POLLERR  0x008
-#define K_POLLHUP  0x010
-#define K_POLLNVAL 0x020
+#define K_POLLHUP   0x010
+#define K_POLLNVAL  0x020
+#define K_POLLRDHUP 0x2000
 
 /* Parsed control block: SCM_RIGHTS fds and/or SCM_CREDENTIALS ucred, read
  * byte-wise out of the control block. */

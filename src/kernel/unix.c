@@ -137,6 +137,9 @@ static struct usock *usock_alloc_common(int type, int connected) {
     u->nonblock[1] = 0;
     u->passcred[0] = 0;
     u->passcred[1] = 0;
+    u->rx_gen[0] = u->rx_gen[1] = 0;
+    u->tx_gen[0] = u->tx_gen[1] = 0;
+    u->tx_full[0] = u->tx_full[1] = 0;
     u->peer_cred[0] = me;
     u->peer_cred[1] = connected ? me : (struct k_ucred){0, ~0u, ~0u};
     for (int d = 0; d < 2; d++) {
@@ -243,6 +246,8 @@ void usock_close(struct usock *u, int end) {
     drop_chan_queue(&u->chan[peer], close_fds, &nclose);
     /* Peer readers of chan[end] observe EOF; peer writers into chan[peer]
      * observe EPIPE. */
+    __atomic_fetch_add(&u->rx_gen[peer], 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&u->tx_gen[peer], 1u, __ATOMIC_RELEASE);
     pid_mask_or(&wake, &u->chan[end].rwait);
     pid_mask_zero(&u->chan[end].rwait);
     pid_mask_or(&wake, &u->chan[peer].wwait);
@@ -318,6 +323,17 @@ int usock_peer_shut_wr(struct usock *u, int end) {
   int r = u->connected && (u->refs[peer] == 0 || (u->shut[peer] & K_UNIX_SHUT_WR) != 0);
   spinlock_release(&u->lock);
   return r;
+}
+
+void usock_edge_gen(struct usock *u, int end, uint32_t *rx_gen,
+                    uint32_t *tx_gen) {
+  if (!u || end < 0 || end > 1) {
+    if (rx_gen) *rx_gen = 0;
+    if (tx_gen) *tx_gen = 0;
+    return;
+  }
+  if (rx_gen) *rx_gen = __atomic_load_n(&u->rx_gen[end], __ATOMIC_ACQUIRE);
+  if (tx_gen) *tx_gen = __atomic_load_n(&u->tx_gen[end], __ATOMIC_ACQUIRE);
 }
 
 /* --- shutdown-aware peer state (caller holds u->lock) ------------------- */
@@ -607,8 +623,11 @@ static int usock_stream_send(struct usock *u, int end, const struct k_iovec *io,
     struct pid_mask wake;
     pid_mask_zero(&wake);
     if (i > 0) {
+      __atomic_fetch_add(&u->rx_gen[peer], 1u, __ATOMIC_RELEASE);
       wake = c->rwait;
       pid_mask_zero(&c->rwait);
+    } else {
+      u->tx_full[end] = 1;
     }
     spinlock_release(&u->lock);
     drain_wakeup_mask(&wake);
@@ -700,6 +719,7 @@ static int usock_stream_recv(struct usock *u, int end, const struct k_iovec *io,
     struct pid_mask wake;
     pid_mask_zero(&wake);
     if (!peek) {
+      int was_full = chan_full(u, c);
       c->tail = cur_tail;
       c->used = rem;
       c->rpos += (uint32_t)i;
@@ -713,6 +733,11 @@ static int usock_stream_recv(struct usock *u, int end, const struct k_iovec *io,
         took_rec = 1;
       }
       if (i > 0) {
+        int peer = 1 - end;
+        if (u->tx_full[peer] || was_full) {
+          u->tx_full[peer] = 0;
+          __atomic_fetch_add(&u->tx_gen[peer], 1u, __ATOMIC_RELEASE);
+        }
         wake = c->wwait; /* space (or a record slot) freed */
         pid_mask_zero(&c->wwait);
       }
@@ -774,6 +799,7 @@ static int usock_msg_send(struct usock *u, int end, const struct k_iovec *io,
     }
     struct usock_chan *c = &u->chan[end];
     if (chan_full(u, c) || c->used + (uint32_t)total > K_UNIX_RING) {
+      u->tx_full[end] = 1;
       spinlock_release(&u->lock);
       int r = usock_park(u, end, 0, nonblock);
       if (r == 1) continue;
@@ -798,6 +824,7 @@ static int usock_msg_send(struct usock *u, int end, const struct k_iovec *io,
     c->msg_has_cred[mi] = 1;
     c->mhead = (mi + 1) % K_UNIX_MSGS;
     c->mcount++;
+    __atomic_fetch_add(&u->rx_gen[1 - end], 1u, __ATOMIC_RELEASE);
     struct pid_mask wake = c->rwait;
     pid_mask_zero(&c->rwait);
     spinlock_release(&u->lock);
@@ -865,6 +892,7 @@ static int usock_msg_recv(struct usock *u, int end, const struct k_iovec *io,
     struct pid_mask wake;
     pid_mask_zero(&wake);
     if (!peek) {
+      int was_full = chan_full(u, c);
       /* Always advance by full mlen so truncated tails do not corrupt the
          next queued datagram/seqpacket message. */
       c->tail = (c->tail + (uint32_t)mlen) % K_UNIX_RING;
@@ -875,6 +903,10 @@ static int usock_msg_recv(struct usock *u, int end, const struct k_iovec *io,
       c->msg_has_cred[mi] = 0;
       c->mtail = (mi + 1) % K_UNIX_MSGS;
       c->mcount--;
+      if (was_full || u->tx_full[1 - end]) {
+        u->tx_full[1 - end] = 0;
+        __atomic_fetch_add(&u->tx_gen[1 - end], 1u, __ATOMIC_RELEASE);
+      }
       wake = c->wwait;
       pid_mask_zero(&c->wwait);
     }
@@ -1253,6 +1285,7 @@ int usock_connect(struct usock *u, int end, const struct usock_name *n,
     uint32_t slot = (l->qhead + l->qcount) % K_UNIX_BACKLOG;
     l->accq[slot] = u;
     l->qcount++;
+    __atomic_fetch_add(&l->rx_gen[0], 1u, __ATOMIC_RELEASE);
     struct pid_mask wake = l->acc_wait;
     pid_mask_zero(&l->acc_wait);
     spinlock_release(&unix_name_lock);
@@ -1322,6 +1355,10 @@ int usock_shutdown(struct usock *u, int end, int how) {
     return -ENOTCONN;
   }
   u->shut[end] |= bits;
+  if (bits & K_UNIX_SHUT_WR)
+    __atomic_fetch_add(&u->rx_gen[1 - end], 1u, __ATOMIC_RELEASE);
+  if (bits & K_UNIX_SHUT_RD)
+    __atomic_fetch_add(&u->tx_gen[1 - end], 1u, __ATOMIC_RELEASE);
   /* Everyone parked on either direction re-checks (EOF / EPIPE now). */
   struct pid_mask wake;
   pid_mask_zero(&wake);

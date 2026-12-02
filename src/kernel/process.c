@@ -5468,6 +5468,7 @@ int process_signal_directed(int pid, int sig, int directed) {
       }
     }
   }
+  __atomic_fetch_add(&pender->sig_gen, 1u, __ATOMIC_RELEASE);
   spinlock_release_irqrestore(&proc_lock, flags);
   /* cp P1: linux_compat_signal_interrupt() above may have turned a parked
      compat thread READY (futex/sleep/suspend park ended by the signal).  Do

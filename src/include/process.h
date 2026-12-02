@@ -778,6 +778,7 @@ struct process {
   int16_t rq_prev;
   int16_t rq_next;
   uint32_t enqueued_epoch;
+  uint32_t sig_gen; /* Gate C2: monotonic counter bumped on signal enqueue (EPOLLET) */
 };
 
 #define SCHED_PRIO_LEVELS 8

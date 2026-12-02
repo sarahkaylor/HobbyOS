@@ -107,6 +107,10 @@ void run_all_unit_tests(void) {
     extern void inotify_test_suite(void);
     inotify_test_suite();
   }
+  {
+    extern void epoll_et_test_suite(void);
+    epoll_et_test_suite();
+  }
   part_test_suite();
   timer_test_suite();
   smp_test_suite();

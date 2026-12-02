@@ -2597,6 +2597,7 @@ static void handle_tcp_matched_locked(struct socket_pcb *matched,
             matched->ack++;
             matched->state = SOCKET_CLOSE_WAIT;
             matched->connect_err = 0;
+            matched->poll_rx_gen++;
             send_ack = 1;
           }
           if (send_ack && matched->mac_cached) {
@@ -2641,6 +2642,11 @@ static void handle_tcp_matched_locked(struct socket_pcb *matched,
       }
 
       matched->tx_una = seg_ack;
+      if (matched->tx_full) {
+        matched->tx_full = 0;
+        matched->poll_tx_gen++;
+        *need_wake_out = 1;
+      }
       if ((int32_t)(seg_ack - matched->tx_nxt) > 0) {
         matched->tx_nxt = seg_ack;
         matched->seq = seg_ack;
@@ -2759,6 +2765,7 @@ static void handle_tcp_matched_locked(struct socket_pcb *matched,
       matched->ack++;
       send_ack = 1;
       *need_wake_out = 1;
+      matched->poll_rx_gen++;
       if (matched->state == SOCKET_ESTABLISHED) {
         matched->state = SOCKET_CLOSE_WAIT;
         matched->connect_err = 0;
@@ -4037,6 +4044,7 @@ int net_socket_send(struct socket_pcb* pcb, const void* buf, uint32_t len) {
           spinlock_release_irqrestore(&net_lock, fl);
           continue;
         }
+        pcb->tx_full = 1;
         spinlock_release_irqrestore(&net_lock, fl);
         return done > 0 ? (int)done : -EAGAIN;
       }
@@ -4145,12 +4153,19 @@ int net_socket_recv(struct socket_pcb* pcb, void* buf, uint32_t len) {
   }
 
   uint32_t to_read = rx_buf_read_locked(pcb, (uint8_t*)buf, avail, have_dgram, len);
+  int wake_peer_tx = 0;
+  if (to_read > 0 && pcb->peer && pcb->peer->tx_full) {
+    pcb->peer->tx_full = 0;
+    pcb->peer->poll_tx_gen++;
+    wake_peer_tx = 1;
+  }
   if (to_read > 0 && !pcb->peer && pcb->protocol == IP_PROTO_TCP &&
       (pcb->state == SOCKET_ESTABLISHED || pcb->state == SOCKET_CLOSE_WAIT) &&
       pcb->mac_cached) {
     send_tcp_segment(pcb, 0x10, NULL, 0);
   }
   spinlock_release_irqrestore(&net_lock, flags);
+  if (wake_peer_tx) poll_notify();
   return (int)to_read;
 }
 
@@ -4214,12 +4229,19 @@ int net_socket_recv_timeout_st(struct socket_pcb* pcb, void* buf, uint32_t len,
     return 0;
   }
   uint32_t to_read = rx_buf_read_locked(pcb, (uint8_t*)buf, avail, have_dgram, len);
+  int wake_peer_tx = 0;
+  if (to_read > 0 && pcb->peer && pcb->peer->tx_full) {
+    pcb->peer->tx_full = 0;
+    pcb->peer->poll_tx_gen++;
+    wake_peer_tx = 1;
+  }
   if (to_read > 0 && !pcb->peer && pcb->protocol == IP_PROTO_TCP &&
       (pcb->state == SOCKET_ESTABLISHED || pcb->state == SOCKET_CLOSE_WAIT) &&
       pcb->mac_cached) {
     send_tcp_segment(pcb, 0x10, NULL, 0);
   }
   spinlock_release_irqrestore(&net_lock, flags);
+  if (wake_peer_tx) poll_notify();
   return (int)to_read;
 }
 
@@ -4291,6 +4313,8 @@ void net_socket_close(struct socket_pcb* pcb) {
     pcb->peer = NULL;
     if (p->peer == pcb) p->peer = NULL;
     p->state = SOCKET_CLOSED;
+    p->poll_rx_gen++;
+    p->poll_tx_gen++;
     pcb_collect_free_locked(pcb, &flist);
     spinlock_release_irqrestore(&net_lock, fl);
     net_freelist_flush(&flist);
@@ -4874,7 +4898,12 @@ int net_socket_shutdown(struct socket_pcb *pcb, int how) {
       pcb->tx_shutdown = 1;
       if (pcb->peer) {
         pcb->peer->rx_shutdown = 1;
-        pcb->peer->state = SOCKET_CLOSED;
+        if (pcb->peer->state == SOCKET_ESTABLISHED) {
+          pcb->peer->state = SOCKET_CLOSE_WAIT;
+        } else if (pcb->peer->tx_shutdown) {
+          pcb->peer->state = SOCKET_CLOSED;
+        }
+        pcb->peer->poll_rx_gen++;
       } else if (pcb->protocol == IP_PROTO_TCP) {
         pcb->fin_pending = 1;
         if (pcb->state == SOCKET_ESTABLISHED) {
@@ -4893,6 +4922,31 @@ int net_socket_shutdown(struct socket_pcb *pcb, int how) {
 
   poll_notify();
   return 0;
+}
+
+int net_socket_peer_shut_wr(struct socket_pcb *pcb) {
+  if (!pcb || pcb->protocol != IP_PROTO_TCP) return 0;
+  return pcb->rx_shutdown ||
+         pcb->state == SOCKET_CLOSE_WAIT ||
+         pcb->state == SOCKET_LAST_ACK ||
+         (pcb->connect_started && pcb->state == SOCKET_CLOSED);
+}
+
+void net_socket_edge_gen(struct socket_pcb *pcb, uint32_t *rx_gen,
+                         uint32_t *tx_gen) {
+  if (!pcb) {
+    if (rx_gen) *rx_gen = 0;
+    if (tx_gen) *tx_gen = 0;
+    return;
+  }
+  if (rx_gen) {
+    *rx_gen = __atomic_load_n(&pcb->rx_tail, __ATOMIC_ACQUIRE) +
+              __atomic_load_n(&pcb->lo_tail, __ATOMIC_ACQUIRE) +
+              __atomic_load_n(&pcb->poll_rx_gen, __ATOMIC_ACQUIRE);
+  }
+  if (tx_gen) {
+    *tx_gen = __atomic_load_n(&pcb->poll_tx_gen, __ATOMIC_ACQUIRE);
+  }
 }
 
 int net_socket_bind_lo(struct socket_pcb *pcb, uint16_t port_host) {
@@ -4982,6 +5036,7 @@ int net_socket_lo_send(struct socket_pcb *pcb, const void *buf, uint32_t len) {
     uint32_t used = p->rx_tail - p->rx_head;
     uint32_t room = used < sz ? sz - used : 0;
     if (room == 0) {
+      pcb->tx_full = 1;
       spinlock_release_irqrestore(&net_lock, fl);
       if (pcb->nonblock) return done ? (int)done : -EAGAIN;
       safe_wfi();

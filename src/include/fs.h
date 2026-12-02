@@ -599,6 +599,9 @@ struct usock *file_test_unix_get(struct process *p, int fd, int *end_out);
  * entries with nonzero revents, 0 on timeout, -errno (EINVAL/EFAULT). */
 int file_poll(struct process *p, struct k_pollfd *fds, int nfds,
               int timeout_ms);
+int file_poll_fd(struct process *p, int fd, short events);
+int file_poll_fd_ex(struct process *p, int fd, short events,
+                    uint32_t *rx_gen, uint32_t *tx_gen);
 
 /* --- IceWM M1 (icewm.md section 4.1): named AF_UNIX stream sockets ------
  * Kernel-buffer forms (unit tests drive these directly): `sa` is a struct

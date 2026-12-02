@@ -1550,6 +1550,9 @@ static struct {
   int used;
   int sem;
   uint64_t count;
+  uint32_t rx_gen;
+  uint32_t tx_gen;
+  uint8_t tx_full;
   /* C1-k4: parked readers / writers.  A blocking read used to re-poll in
      10 ms slices with nobody waking it: an eventfd ping-pong ran at 50 round
      trips a second (linux_probe_pipestorm R10). */
@@ -1576,6 +1579,9 @@ int l_eventfd_new(unsigned int initval, int flags) {
       l_efd[i].used = 1;
       l_efd[i].sem = (flags & L_EFD_SEMAPHORE) != 0;
       l_efd[i].count = initval;
+      l_efd[i].rx_gen = 0;
+      l_efd[i].tx_gen = 0;
+      l_efd[i].tx_full = 0;
       pid_mask_zero(&l_efd[i].rwait);
       pid_mask_zero(&l_efd[i].wwait);
       slot = i;
@@ -1606,6 +1612,16 @@ void l_eventfd_probe(int slot, int *r, int *w) {
   spinlock_release_irqrestore(&l_efd_lock, fl);
   if (c > 0) *r = 1;
   if (c < L_EVENTFD_MAX) *w = 1;
+}
+
+void l_eventfd_edge_gen(int slot, uint32_t *rx_gen, uint32_t *tx_gen) {
+  if (slot < 0 || slot >= L_EVENTFD_SLOTS) {
+    if (rx_gen) *rx_gen = 0;
+    if (tx_gen) *tx_gen = 0;
+    return;
+  }
+  if (rx_gen) *rx_gen = __atomic_load_n(&l_efd[slot].rx_gen, __ATOMIC_ACQUIRE);
+  if (tx_gen) *tx_gen = __atomic_load_n(&l_efd[slot].tx_gen, __ATOMIC_ACQUIRE);
 }
 
 /* Park the calling THREAD until the counter changes; the syscall restarts.
@@ -1647,6 +1663,10 @@ int l_eventfd_read(struct file *f, void *buf, int size) {
     if (c > 0) {
       v = l_efd[slot].sem ? 1 : c;
       l_efd[slot].count = c - v;
+      if (l_efd[slot].tx_full || c == L_EVENTFD_MAX) {
+        l_efd[slot].tx_full = 0;
+        __atomic_fetch_add(&l_efd[slot].tx_gen, 1u, __ATOMIC_RELEASE);
+      }
       wake = l_efd[slot].wwait; /* room for a parked writer */
       pid_mask_zero(&l_efd[slot].wwait);
     }
@@ -1687,9 +1707,12 @@ int l_eventfd_write(struct file *f, const void *buf, int size) {
     if (fits) {
       l_efd[slot].count = c + v;
       if (v) {
+        __atomic_fetch_add(&l_efd[slot].rx_gen, 1u, __ATOMIC_RELEASE);
         wake = l_efd[slot].rwait;
         pid_mask_zero(&l_efd[slot].rwait);
       }
+    } else {
+      l_efd[slot].tx_full = 1;
     }
     spinlock_release_irqrestore(&l_efd_lock, fl);
     if (!fits) {
