@@ -5,7 +5,7 @@
 # Damage, XFixes, RandR, XKB, ...) with the HobbyOS DDX hw/hobbyos (source
 # kept in third_party/x11/ddx/hobbyos, copied into the extracted tree), plus
 # the host-compiled keymap disk/X11/US.XKM.  Deps (static, shared prefix):
-#   pixman      plain C (no SIMD fast paths, no runtime CPU probing)
+#   pixman      SSE2+SSSE3 on x86_64 (CPUID-gated), A64-NEON on ARM64
 #   libfontenc, libXfont2 (built-in "fixed"/"cursor" fonts; PCF only)
 #   libxkbfile
 #   libsha1     tiny local SHA-1 (ddx/libsha1) for os/xsha1.c
@@ -13,9 +13,15 @@
 # libXau, libX11 for xkbfile).
 
 _sv_pixman() {
+  local -a simd=()
+  if [ "$HB_ARCH" = intel ]; then
+    simd=(-Dsse2=enabled -Dssse3=enabled -Da64-neon=disabled)
+  else
+    simd=(-Dsse2=disabled -Dssse3=disabled -Da64-neon=enabled)
+  fi
   hb_meson pixman pixman-0.46.4.tar.xz --salt "$SV_SALT" -- \
-    -Dloongson-mmi=disabled -Dmmx=disabled -Dsse2=disabled -Dssse3=disabled \
-    -Dvmx=disabled -Darm-simd=disabled -Dneon=disabled -Da64-neon=disabled \
+    -Dloongson-mmi=disabled -Dmmx=disabled "${simd[@]}" \
+    -Dvmx=disabled -Darm-simd=disabled -Dneon=disabled \
     -Dmips-dspr2=disabled -Drvv=disabled -Dgnu-inline-asm=disabled \
     -Dtls=disabled -Dopenmp=disabled -Dtimers=false -Dgnuplot=false \
     -Dgtk=disabled -Dlibpng=disabled -Dtests=disabled -Ddemos=disabled
