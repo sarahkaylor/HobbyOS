@@ -12,6 +12,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -1434,6 +1435,263 @@ static void test_run_tmpfs_sock_attrs_and_msg_trunc(void) {
           reopen_ok, tshm_ok, dac_and_fd0_ok, big_cmsg_ok, inet_ok);
 }
 
+/* ---- C26: CLONE_SETTLS on process clone/vfork/clone3 + creat(2) ---------- */
+static uint64_t c26_child_tcb[32] __attribute__((aligned(64)));
+static char c26_child_stack[16384] __attribute__((aligned(16)));
+
+static uint64_t c26_read_tls_base(void) {
+#if defined(__x86_64__)
+  uint64_t v = 0;
+  long rc;
+  __asm__ volatile("syscall"
+                   : "=a"(rc)
+                   : "a"(158L /* SYS_arch_prctl */),
+                     "D"(0x1003L /* ARCH_GET_FS */),
+                     "S"(&v)
+                   : "rcx", "r11", "memory");
+  return rc == 0 ? v : 0;
+#elif defined(__aarch64__)
+  uint64_t v = 0;
+  __asm__ volatile("mrs %0, tpidr_el0" : "=r"(v));
+  return v;
+#else
+  return 0;
+#endif
+}
+
+/* Raw SYS_clone matching Chromium's lss::sys_clone: child runs on its own
+ * stack with TLS = child_tcb, records its live TLS base at tcb[6] (+0x30)
+ * and the canary at +0x28 into tcb[7] (+0x38), and exits via SYS_exit_group
+ * without touching libc/stack-protector epilogues. */
+static long c26_raw_clone_vfork(unsigned long flags, void *child_stack_top,
+                                unsigned long tls) {
+#if defined(__x86_64__)
+  long ret;
+  unsigned long d_flags = flags;
+  void *d_stk = child_stack_top;
+  __asm__ volatile(
+      "mov %[tls], %%r8\n\t"
+      "xor %%r10d, %%r10d\n\t"
+      "syscall\n\t"
+      "test %%rax, %%rax\n\t"
+      "jnz 1f\n\t"
+      "mov %%fs:0x28, %%rax\n\t"
+      "mov %%rax, %%fs:0x38\n\t"
+      "sub $16, %%rsp\n\t"
+      "mov $158, %%eax\n\t"
+      "mov $0x1003, %%edi\n\t"
+      "mov %%rsp, %%rsi\n\t"
+      "syscall\n\t"
+      "mov (%%rsp), %%rax\n\t"
+      "mov %%rax, %%fs:0x30\n\t"
+      "mov $231, %%eax\n\t"
+      "xor %%edi, %%edi\n\t"
+      "syscall\n\t"
+      "1:\n\t"
+      : "=a"(ret), "+D"(d_flags), "+S"(d_stk)
+      : "a"(56L /* SYS_clone */), "d"(0L), [tls] "r"(tls)
+      : "rcx", "r8", "r10", "r11", "memory");
+  return ret;
+#elif defined(__aarch64__)
+  register long x8 __asm__("x8") = 220L; /* SYS_clone (CONFIG_CLONE_BACKWARDS) */
+  register long x0 __asm__("x0") = (long)flags;
+  register long x1 __asm__("x1") = (long)(uintptr_t)child_stack_top;
+  register long x2 __asm__("x2") = 0L;
+  register long x3 __asm__("x3") = (long)tls;
+  register long x4 __asm__("x4") = 0L;
+  __asm__ volatile(
+      "svc #0\n\t"
+      "cbnz x0, 1f\n\t"
+      "mrs x9, tpidr_el0\n\t"
+      "ldr x10, [x9, #0x28]\n\t"
+      "str x9, [x9, #0x30]\n\t"
+      "str x10, [x9, #0x38]\n\t"
+      "mov x8, #94\n\t"
+      "mov x0, #0\n\t"
+      "svc #0\n\t"
+      "1:\n\t"
+      : "+r"(x0), "+r"(x8)
+      : "r"(x1), "r"(x2), "r"(x3), "r"(x4)
+      : "x9", "x10", "memory");
+  return x0;
+#else
+  (void)flags; (void)child_stack_top; (void)tls;
+  return -ENOSYS;
+#endif
+}
+
+/* Raw SYS_clone3(CLONE_SETTLS): avoids libc syscall() stack-protector epilogue
+ * comparing parent canary against the child's newly installed TLS canary. */
+static long c26_raw_clone3_write_tls(struct probe_clone_args *ca, size_t sz,
+                                     int pipe_wr_fd) {
+#if defined(__x86_64__)
+  long ret;
+  struct probe_clone_args *d_ca = ca;
+  size_t d_sz = sz;
+  __asm__ volatile(
+      "syscall\n\t"
+      "test %%rax, %%rax\n\t"
+      "jnz 1f\n\t"
+      "sub $16, %%rsp\n\t"
+      "mov $158, %%eax\n\t"
+      "mov $0x1003, %%edi\n\t"
+      "mov %%rsp, %%rsi\n\t"
+      "syscall\n\t"
+      "mov $1, %%eax\n\t"
+      "mov %[wfd], %%rdi\n\t"
+      "mov %%rsp, %%rsi\n\t"
+      "mov $8, %%edx\n\t"
+      "syscall\n\t"
+      "mov $231, %%eax\n\t"
+      "xor %%edi, %%edi\n\t"
+      "syscall\n\t"
+      "1:\n\t"
+      : "=a"(ret), "+D"(d_ca), "+S"(d_sz)
+      : "a"(435L /* SYS_clone3 */), [wfd] "r"((long)pipe_wr_fd)
+      : "rcx", "rdx", "r11", "memory");
+  return ret;
+#elif defined(__aarch64__)
+  register long x8 __asm__("x8") = 435L; /* SYS_clone3 */
+  register long x0 __asm__("x0") = (long)(uintptr_t)ca;
+  register long x1 __asm__("x1") = (long)sz;
+  register long x9_wfd __asm__("x9") = (long)pipe_wr_fd;
+  __asm__ volatile(
+      "svc #0\n\t"
+      "cbnz x0, 1f\n\t"
+      "sub sp, sp, #16\n\t"
+      "mrs x10, tpidr_el0\n\t"
+      "str x10, [sp]\n\t"
+      "mov x8, #64\n\t"
+      "mov x0, x9\n\t"
+      "mov x1, sp\n\t"
+      "mov x2, #8\n\t"
+      "svc #0\n\t"
+      "mov x8, #94\n\t"
+      "mov x0, #0\n\t"
+      "svc #0\n\t"
+      "1:\n\t"
+      : "+r"(x0), "+r"(x1), "+r"(x8)
+      : "r"(x9_wfd)
+      : "x2", "x10", "memory");
+  return x0;
+#else
+  (void)ca; (void)sz; (void)pipe_wr_fd;
+  return -ENOSYS;
+#endif
+}
+
+static void test_clone_settls_and_creat(void) {
+  /* 1. Chromium Credentials::DropFileSystemAccess exact clone flags (0x84311):
+   *    CLONE_VM | CLONE_FS | CLONE_VFORK | CLONE_SETTLS | SIGCHLD.
+   *    Child gets its own TLS register without clobbering parent's TLS. */
+  memset(c26_child_tcb, 0, sizeof c26_child_tcb);
+  c26_child_tcb[0] = (uint64_t)(uintptr_t)&c26_child_tcb[0];
+  c26_child_tcb[5] = 0xCAFEBABE12345678ULL; /* offset 0x28: x86_64 stack canary */
+
+  uint64_t par_tls_before = c26_read_tls_base();
+  unsigned long vflags = (unsigned long)(CLONE_VM | CLONE_FS | CLONE_VFORK |
+                                         CLONE_SETTLS | SIGCHLD);
+  long cpid = c26_raw_clone_vfork(vflags,
+                                  c26_child_stack + sizeof(c26_child_stack),
+                                  (unsigned long)(uintptr_t)c26_child_tcb);
+  int st = 0;
+  int vfork_ok = 0;
+  if (cpid > 0 && waitpid((pid_t)cpid, &st, 0) == (pid_t)cpid &&
+      WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+    uint64_t par_tls_after = c26_read_tls_base();
+    uint64_t seen_tls = c26_child_tcb[6];
+    uint64_t seen_can = c26_child_tcb[7];
+    vfork_ok = (seen_tls == (uint64_t)(uintptr_t)c26_child_tcb &&
+                seen_can == 0xCAFEBABE12345678ULL &&
+                par_tls_after == par_tls_before &&
+                par_tls_before != seen_tls);
+  }
+
+  /* 2. clone3(CLONE_SETTLS, exit_signal=SIGCHLD) COW fork also applies tls
+   *    to child while keeping parent TLS untouched. */
+  int c3_ok = 0;
+  int pp[2] = {-1, -1};
+  if (pipe(pp) == 0) {
+    struct probe_clone_args ca;
+    memset(&ca, 0, sizeof ca);
+    ca.flags = CLONE_SETTLS;
+    ca.exit_signal = SIGCHLD;
+    ca.tls = (uint64_t)(uintptr_t)c26_child_tcb;
+    long p3 = c26_raw_clone3_write_tls(&ca, sizeof ca, pp[1]);
+    if (p3 > 0) {
+      close(pp[1]);
+      pp[1] = -1;
+      uint64_t got = 0;
+      ssize_t rn = read(pp[0], &got, sizeof got);
+      int st3 = 0;
+      int wr3 = (waitpid((pid_t)p3, &st3, 0) == (pid_t)p3 &&
+                 WIFEXITED(st3) && WEXITSTATUS(st3) == 0);
+      uint64_t par_tls_after3 = c26_read_tls_base();
+      c3_ok = (rn == 8 && wr3 &&
+               got == (uint64_t)(uintptr_t)c26_child_tcb &&
+               par_tls_after3 == par_tls_before);
+    }
+    if (pp[0] >= 0) close(pp[0]);
+    if (pp[1] >= 0) close(pp[1]);
+  }
+
+  /* 3. On x86_64, non-canonical CLONE_SETTLS must be rejected with EPERM. */
+  int badtls_ok = 1;
+#if defined(__x86_64__)
+  {
+    struct probe_clone_args ca;
+    memset(&ca, 0, sizeof ca);
+    ca.flags = CLONE_SETTLS;
+    ca.exit_signal = SIGCHLD;
+    ca.tls = 0x0000800000001000ULL;
+    errno = 0;
+    long br = syscall(SYS_clone3, &ca, sizeof ca);
+    badtls_ok = (br == -1 && errno == EPERM);
+  }
+#endif
+
+  /* 4. creat(2) works on both non-tmpfs/non-ext2 (/dev/null, x86_64 nr=85 ->
+   *    l_tab_fd fallback) and tmpfs (/tmp, create + truncate). */
+  int creat_dev_ok = 0, creat_tmp_ok = 0;
+#ifdef SYS_creat
+  int dn = (int)syscall(SYS_creat, "/dev/null", 0666);
+#else
+  int dn = creat("/dev/null", 0666);
+#endif
+  if (dn >= 0) {
+    creat_dev_ok = (write(dn, "OK", 2) == 2);
+    close(dn);
+  }
+  const char *ctmp = "/tmp/c26_creat_file";
+  unlink(ctmp);
+#ifdef SYS_creat
+  int cf = (int)syscall(SYS_creat, ctmp, 0644);
+#else
+  int cf = creat(ctmp, 0644);
+#endif
+  if (cf >= 0) {
+    int w1 = (write(cf, "HELLO", 5) == 5);
+    close(cf);
+#ifdef SYS_creat
+    int cf2 = (int)syscall(SYS_creat, ctmp, 0644);
+#else
+    int cf2 = creat(ctmp, 0644);
+#endif
+    if (cf2 >= 0) {
+      struct stat stc;
+      if (w1 && fstat(cf2, &stc) == 0 && stc.st_size == 0)
+        creat_tmp_ok = 1;
+      close(cf2);
+    }
+    unlink(ctmp);
+  }
+
+  verdict("C26", "process clone/vfork/clone3 CLONE_SETTLS + creat(2) fallback",
+          vfork_ok && c3_ok && badtls_ok && creat_dev_ok && creat_tmp_ok,
+          "vfork=%d c3=%d badtls=%d cdev=%d ctmp=%d",
+          vfork_ok, c3_ok, badtls_ok, creat_dev_ok, creat_tmp_ok);
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   test_epoll_et_oneshot_rdhup();
@@ -1449,6 +1707,7 @@ int main(void) {
   test_scale_stress();
   test_security_and_devfd();
   test_run_tmpfs_sock_attrs_and_msg_trunc();
+  test_clone_settls_and_creat();
   row("done rc=%d", fails);
   return fails ? 1 : 0;
 }
