@@ -727,8 +727,10 @@ static void test_s7_seccomp_bpf(void) {
     int ok = 1;
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
+    /* Use SA_SIGINFO | SA_ONSTACK with NO altstack configured: Linux must fall
+       back to the normal user stack rather than dereferencing an unset altstack. */
     sa.sa_sigaction = sigsys_handler;
-    sa.sa_flags = SA_SIGINFO;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     if (sigaction(SIGSYS, &sa, NULL) != 0) _exit(10);
 
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) _exit(11);
@@ -826,6 +828,19 @@ static void test_s7_seccomp_bpf(void) {
   check(pid > 0 && waitpid(pid, &st, 0) == pid && WIFSIGNALED(st) &&
             WTERMSIG(st) == SIGKILL,
         "S7d2 NEG: syscall 255 (0xFF) does not bypass SECCOMP_MODE_STRICT");
+#elif defined(__aarch64__)
+  /* 7d2 NEGATIVE: svc #0xff MUST NOT bypass seccomp on AArch64! */
+  pid = fork();
+  if (pid == 0) {
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_STRICT, 0, NULL) != 0) _exit(99);
+    register long x8 __asm__("x8") = SYS_getuid;
+    __asm__ volatile("svc #0xff" : : "r"(x8) : "x0", "memory");
+    _exit(0);
+  }
+  st = 0;
+  check(pid > 0 && waitpid(pid, &st, 0) == pid && WIFSIGNALED(st) &&
+            WTERMSIG(st) == SIGKILL,
+        "S7d2 NEG: svc #0xff does not bypass SECCOMP_MODE_STRICT on AArch64");
 #endif
 
   /* 7e: SECCOMP_FILTER_FLAG_TSYNC atomically syncs filter + NNP to sibling thread */

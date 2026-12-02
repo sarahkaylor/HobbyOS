@@ -114,6 +114,8 @@ int l_resolve_at_path(struct process *p, int dirfd, uint64_t upath,
   int r = l_copy_cstr(p, kp, upath, sizeof kp);
   if (r != 0) return r;
   if (kp[0] == '\0') return -ENOENT;
+  if (linux_ns_has_chroot(p))
+    return linux_ns_resolve_path(p, dirfd, kp, abs, (int)cap);
   if (kp[0] == '/' || dirfd == L_AT_FDCWD)
     return vfs_abs_path(kp, abs, (int)cap) == 0 ? 0 : -ENAMETOOLONG;
   char base[VFS_PATH_MAX];

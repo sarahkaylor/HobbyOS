@@ -399,8 +399,15 @@ static uint32_t a64_str_put(uint8_t *base, uint32_t *pos, const char *s) {
 }
 
 static void arm64_vdso_build(void) {
-  if (__atomic_load_n(&g_a64_vdso_built, __ATOMIC_ACQUIRE))
+  if (__atomic_load_n(&g_a64_vdso_built, __ATOMIC_ACQUIRE) == 2)
     return;
+  int expected = 0;
+  if (!__atomic_compare_exchange_n(&g_a64_vdso_built, &expected, 1, 0,
+                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    while (__atomic_load_n(&g_a64_vdso_built, __ATOMIC_ACQUIRE) != 2)
+      __asm__ volatile("yield" ::: "memory");
+    return;
+  }
   for (uint32_t i = 0; i < 4096u; i++)
     g_a64_vdso_page[i] = 0;
 
@@ -481,12 +488,12 @@ static void arm64_vdso_build(void) {
   ph[1] = (struct a64_vdso_phdr){ 2u /* PT_DYNAMIC */, 4u /* R */,   OFF_DYN, OFF_DYN, OFF_DYN, 160u,  160u,  8u    };
 
   __clear_cache(g_a64_vdso_page, g_a64_vdso_page + 4096u);
-  __atomic_store_n(&g_a64_vdso_built, 1, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_a64_vdso_built, 2, __ATOMIC_RELEASE);
 }
 
 int arm64_vdso_get_page(uint64_t *vdso_pa) {
   arm64_vdso_build();
-  if (!__atomic_load_n(&g_a64_vdso_built, __ATOMIC_ACQUIRE))
+  if (__atomic_load_n(&g_a64_vdso_built, __ATOMIC_ACQUIRE) != 2)
     return 0;
   if (vdso_pa) *vdso_pa = (uint64_t)(uintptr_t)g_a64_vdso_page;
   return 1;
@@ -564,6 +571,8 @@ int linux_compat_signal_deliver(struct process *grp, struct trap_frame *tf) {
     if (handler == 0 /* SIG_DFL */) {
       if (a64_sig_dfl_ignore(sig))
         continue;
+      linux_ns_on_exit(grp);
+      linux_seccomp_on_exit(grp);
       process_kill_group_sig(grp, sig);
       schedule(tf, 0);
       return 1;
@@ -582,6 +591,8 @@ int linux_compat_signal_deliver(struct process *grp, struct trap_frame *tf) {
       stack_top = alt_sp + alt_sz;
     }
     if (stack_top < A64_SIGFRAME_BYTES + 32ULL) {
+      linux_ns_on_exit(grp);
+      linux_seccomp_on_exit(grp);
       process_kill_group_sig(grp, HO_SIGSEGV);
       schedule(tf, 0);
       return 1;
@@ -644,6 +655,8 @@ int linux_compat_signal_deliver(struct process *grp, struct trap_frame *tf) {
         l_copy_to_user(cur, mc_va, mc_gpr, sizeof(mc_gpr)) != 0 ||
         l_copy_to_user(cur, res_va, &fpsimd, sizeof(fpsimd)) != 0 ||
         l_copy_to_user(cur, res_va + sizeof(fpsimd), &end_ctx, sizeof(end_ctx)) != 0) {
+      linux_ns_on_exit(grp);
+      linux_seccomp_on_exit(grp);
       process_kill_group_sig(grp, HO_SIGSEGV);
       schedule(tf, 0);
       return 1;
@@ -692,7 +705,10 @@ int linux_compat_sigreturn(struct process *p, struct trap_frame *tf) {
   if (l_copy_from_user(p, &saved_mask, uc_va + 40ULL, sizeof(saved_mask)) != 0 ||
       l_copy_from_user(p, mc_gpr, mc_va, sizeof(mc_gpr)) != 0 ||
       l_copy_from_user(p, &fpsimd, res_va, sizeof(fpsimd)) != 0) {
-    process_kill_group_sig(process_group(p), HO_SIGSEGV);
+    struct process *grp = process_group(p);
+    linux_ns_on_exit(grp);
+    linux_seccomp_on_exit(grp);
+    process_kill_group_sig(grp, HO_SIGSEGV);
     schedule(tf, 0);
     return 1;
   }
@@ -701,7 +717,10 @@ int linux_compat_sigreturn(struct process *p, struct trap_frame *tf) {
   uint64_t r_pc = *(uint64_t *)(mc_gpr + 264);
   uint64_t r_pstate = *(uint64_t *)(mc_gpr + 272);
   if (r_pc >= (1ULL << 48) || r_sp >= (1ULL << 48)) {
-    process_kill_group_sig(process_group(p), HO_SIGSEGV);
+    struct process *grp = process_group(p);
+    linux_ns_on_exit(grp);
+    linux_seccomp_on_exit(grp);
+    process_kill_group_sig(grp, HO_SIGSEGV);
     schedule(tf, 0);
     return 1;
   }
@@ -744,9 +763,18 @@ int linux_compat_deliver_sigsys(struct process *cur, struct trap_frame *tf,
   struct process *grp = process_group(cur);
   if (!grp) grp = cur;
 
-  uint64_t handler = grp->sig_handler[L_SIGSYS];
   uint64_t old_mask = linux_compat_sigmask_get(cur);
   int blocked = (old_mask & (1ULL << (L_SIGSYS - 1))) != 0;
+  uint64_t fl = spinlock_acquire_irqsave(&proc_lock);
+  uint64_t handler = grp->sig_handler[L_SIGSYS];
+  int sa_flags = linux_compat_sigflags_get(grp, L_SIGSYS);
+  uint64_t sa_mask = linux_compat_samask_get(grp, L_SIGSYS);
+  uint64_t restorer = grp->sig_restorer;
+  if (!blocked && handler > 1 && (tf->spsr & 0xFULL) == 0 &&
+      (sa_flags & L_SA_RESETHAND))
+    grp->sig_handler[L_SIGSYS] = HO_SIG_DFL;
+  spinlock_release_irqrestore(&proc_lock, fl);
+
   if (blocked || handler == HO_SIG_IGN || handler == HO_SIG_DFL ||
       (tf->spsr & 0xFULL) != 0) {
     linux_ns_on_exit(grp);
@@ -756,20 +784,24 @@ int linux_compat_deliver_sigsys(struct process *cur, struct trap_frame *tf,
     return 1;
   }
 
-  int sa_flags = linux_compat_sigflags_get(grp, L_SIGSYS);
-  uint64_t sa_mask = linux_compat_samask_get(grp, L_SIGSYS);
-  uint64_t restorer = grp->sig_restorer;
-  if (sa_flags & L_SA_RESETHAND)
-    grp->sig_handler[L_SIGSYS] = HO_SIG_DFL;
-
   uint64_t orig_sp = arch_get_user_sp();
   uint64_t stack_top = orig_sp;
   uint64_t alt_sp = 0, alt_sz = 0;
-  int alt_fl = 0;
-  int have_alt = linux_compat_altstack_get(cur, &alt_sp, &alt_sz, &alt_fl);
-  int on_alt = have_alt && orig_sp >= alt_sp && orig_sp < alt_sp + alt_sz;
-  if ((sa_flags & L_SA_ONSTACK) && have_alt && !on_alt)
+  int alt_fl = 2 /* SS_DISABLE */;
+  int have_alt = (linux_compat_altstack_get(cur, &alt_sp, &alt_sz, &alt_fl) == 0);
+  int on_alt = (have_alt && !(alt_fl & 2) &&
+                orig_sp >= alt_sp && orig_sp <= alt_sp + alt_sz);
+  if ((sa_flags & L_SA_ONSTACK) && have_alt && !(alt_fl & 2) &&
+      !on_alt && alt_sz >= A64_SIGFRAME_BYTES) {
     stack_top = alt_sp + alt_sz;
+  }
+  if (stack_top < A64_SIGFRAME_BYTES + 32ULL) {
+    linux_ns_on_exit(grp);
+    linux_seccomp_on_exit(grp);
+    process_kill_group_sig(grp, L_SIGSYS);
+    schedule(tf, 0);
+    return 1;
+  }
   uint64_t frame_va = (stack_top - A64_SIGFRAME_BYTES) & ~15ULL;
 
   /* 1. siginfo_t._sifields._sigsys (AArch64 UAPI verified) */
@@ -959,11 +991,6 @@ static int l_a64_clone_common(struct process *p, struct trap_frame *tf,
     int tid = process_clone(p, tf, flags & ~0xFFULL, stack, ptid, ctid, tls);
     if (tid > 0) {
       struct process *thr = process_get_pcb(tid);
-      if (thr) {
-        linux_cred_on_fork(p, thr);
-        (void)linux_ns_on_fork_flags(p, thr, 0);
-        linux_seccomp_on_fork(p, thr);
-      }
       int vtid = thr ? linux_ns_vpid_in_caller(p, thr) : tid;
       if (vtid > 0 && vtid != tid) {
         tid = vtid;
@@ -1001,7 +1028,11 @@ static int l_a64_clone_common(struct process *p, struct trap_frame *tf,
     struct process *ch = process_get_pcb(pid);
     int vpid = ch ? linux_ns_vpid_in_caller(p, ch) : pid;
     if (vpid <= 0) vpid = pid;
-    if (p && vpid != pid) p->vfork_ret = vpid;
+    if (p && vpid != pid) {
+      uint64_t vf = spinlock_acquire_irqsave(&proc_lock);
+      if (p->vfork_ret == pid) p->vfork_ret = vpid;
+      spinlock_release_irqrestore(&proc_lock, vf);
+    }
     if ((flags & CLONE_PARENT_SETTID) && ptid) {
       uint32_t v = (uint32_t)vpid;
       (void)l_copy_to_user(p, ptid, &v, 4);
@@ -1077,7 +1108,24 @@ static int l_a64_clone3(struct process *p, struct trap_frame *tf) {
   uint64_t copy_sz = (size < sizeof(a)) ? size : sizeof(a);
   if (l_copy_from_user(p, &a, uargs, copy_sz) != 0)
     return l_a64_ret(tf, -EFAULT);
-  if ((a.flags & L_CLONE_PIDFD) || a.set_tid_size != 0 || a.cgroup != 0)
+  /* Per Linux copy_struct_from_user: non-zero trailing bytes -> -E2BIG. */
+  if (size > sizeof(a)) {
+    uint8_t extra[64];
+    uint64_t off = sizeof(a);
+    while (off < size) {
+      uint64_t take = (size - off) < sizeof(extra) ? (size - off) : sizeof(extra);
+      if (l_copy_from_user(p, extra, uargs + off, take) != 0)
+        return l_a64_ret(tf, -EFAULT);
+      for (uint64_t i = 0; i < take; i++) {
+        if (extra[i] != 0)
+          return l_a64_ret(tf, -E2BIG);
+      }
+      off += take;
+    }
+  }
+  if ((a.flags & 0xFFULL) != 0 || a.exit_signal > 64ULL || a.set_tid_size != 0)
+    return l_a64_ret(tf, -EINVAL);
+  if ((a.flags & L_CLONE_PIDFD) || a.cgroup != 0)
     return l_a64_ret(tf, -ENOSYS);
   if ((a.stack == 0) != (a.stack_size == 0))
     return l_a64_ret(tf, -EINVAL);

@@ -542,7 +542,9 @@
 #define L_O_CLOEXEC 02000000
 
 /* AArch64 seccomp/signal magic constants (measured from linux/audit.h & asm/sigcontext.h) */
+#ifndef L_AUDIT_ARCH_AARCH64
 #define L_AUDIT_ARCH_AARCH64 0xc00000b7U
+#endif
 #define L_FPSIMD_MAGIC       0x46508001U
 #define L_ESR_MAGIC          0x45535201U
 #define L_EXTRA_MAGIC        0x45585401U

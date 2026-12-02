@@ -2271,9 +2271,10 @@ void sync_lower_handler_c(struct trap_frame *tf) {
   // EC == 0x15 indicates SVC instruction generated the exception in AArch64
   // state
   if (ec == 0x15) {
-    if (iss == 0xFF) {
-      // Yield SVC
-      int prev_pid = current_process() ? current_process()->pid : -1;
+    struct process *cp = current_process();
+    if (iss == 0xFF && (!cp || !(cp->abi_flags & PROC_FLAG_LINUX_ABI))) {
+      // Yield SVC (native HobbyOS only; never bypass Linux-ABI/seccomp)
+      int prev_pid = cp ? cp->pid : -1;
       schedule(tf, 0);
       int next_pid = current_process() ? current_process()->pid : -1;
       if (prev_pid == next_pid && prev_pid != -1) {
@@ -2285,24 +2286,21 @@ void sync_lower_handler_c(struct trap_frame *tf) {
     uint64_t syscall_num = tf->regs[8]; // x8 standard
 
     /* Linux AArch64 ABI routing (docs/chrome-arm64-abi.md §3.1):
-       A PROC_FLAG_LINUX_ABI process's svc #0 traps route EXCLUSIVELY through
+       A PROC_FLAG_LINUX_ABI process's svc traps route EXCLUSIVELY through
        linux_compat_dispatch() by x8 (asm-generic numbers).  An unhandled
        number returns -ENOSYS and logs one [LCOMPAT] record; NEVER fall
        through to native HobbyOS SYS_* numbers. */
-    {
-      struct process *lp = current_process();
-      if (lp && (lp->abi_flags & PROC_FLAG_LINUX_ABI)) {
-        extern int linux_compat_dispatch(struct process *, struct trap_frame *,
+    if (cp && (cp->abi_flags & PROC_FLAG_LINUX_ABI)) {
+      extern int linux_compat_dispatch(struct process *, struct trap_frame *,
+                                       uint64_t);
+      extern void linux_compat_unhandled(struct process *, uint64_t, uint64_t,
                                          uint64_t);
-        extern void linux_compat_unhandled(struct process *, uint64_t, uint64_t,
-                                           uint64_t);
-        if (!linux_compat_dispatch(lp, tf, syscall_num)) {
-          linux_compat_unhandled(lp, syscall_num, tf->elr, tf->regs[0]);
-          tf->regs[0] = (uint64_t)(int64_t)-ENOSYS;
-        }
-        process_signal_trap_exit(tf);
-        return;
+      if (!linux_compat_dispatch(cp, tf, syscall_num)) {
+        linux_compat_unhandled(cp, syscall_num, tf->elr, tf->regs[0]);
+        tf->regs[0] = (uint64_t)(int64_t)-ENOSYS;
       }
+      process_signal_trap_exit(tf);
+      return;
     }
 
     if (syscall_num == 0xFF) {

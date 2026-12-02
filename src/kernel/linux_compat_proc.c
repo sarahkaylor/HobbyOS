@@ -532,13 +532,16 @@ static int l_readlink_target(struct process *p, const char *path, char *out,
   return (int)n;
 }
 
-static int l_readlink_abs(struct process *p, const char *path, uint64_t ubuf,
-                          int64_t bufsz) {
+static int l_readlink_at(struct process *p, int dirfd, uint64_t upath,
+                         uint64_t ubuf, int64_t bufsz) {
+  char abs[VFS_PATH_MAX];
+  int r = l_resolve_at_path(p, dirfd, upath, abs, sizeof abs);
+  if (r != 0) return r;
   if (bufsz <= 0) return -EINVAL;
   char target[VFS_PATH_MAX];
   uint64_t tcap = (uint64_t)bufsz < sizeof target ? (uint64_t)bufsz : sizeof target;
-  int n = l_readlink_target(p, path, target, tcap);
-  if (l_streq(path, "/proc/self/exe")) {
+  int n = l_readlink_target(p, abs, target, tcap);
+  if (l_streq(abs, "/proc/self/exe")) {
     /* M6/AD-9 diagnostic: Unity resolves its data folder through this link
        from more than one thread; record which caller and what answer, so a
        failure is attributable instead of guessed at. */
@@ -558,30 +561,17 @@ static int l_readlink_abs(struct process *p, const char *path, uint64_t ubuf,
     }
   }
   if (n == 0) {
-    /* Try real VFS symlinks (ext2 root /, tmpfs, etc.) honoring chroot before
-       falling back to the FAT16 non-symlink -EINVAL / -ENOENT answer. */
-    char abs[VFS_PATH_MAX];
-    const char *use_path = path;
-    int have_abs = 0;
-    if (linux_ns_has_chroot(p)) {
-      int rr = linux_ns_resolve_path(p, L_AT_FDCWD, path, abs, sizeof abs);
-      if (rr != 0) return rr;
-      use_path = abs;
-      have_abs = 1;
-    } else if (vfs_abs_path(path, abs, sizeof abs) == 0) {
-      have_abs = 1;
+    /* Try real VFS symlinks (ext2 root /, tmpfs, etc.) using the single
+       chroot-aware host path `abs` before falling back to -EINVAL/-ENOENT. */
+    int vr = vfs_readlink(abs, target, (int)tcap);
+    if (vr > 0) {
+      if (l_copy_to_user(p, ubuf, target, (uint64_t)vr) != 0) return -EFAULT;
+      return vr;
     }
-    if (have_abs) {
-      int vr = vfs_readlink(abs, target, (int)tcap);
-      if (vr > 0) {
-        if (l_copy_to_user(p, ubuf, target, (uint64_t)vr) != 0) return -EFAULT;
-        return vr;
-      }
-      if (vr < 0) return vr;
-    }
+    if (vr < 0) return vr;
     struct k_stat ks;
     int err = 0;
-    if (file_stat_path(p, use_path, &ks, &err) != 0) return -(err ? err : EIO);
+    if (file_stat_path(p, abs, &ks, &err) != 0) return -(err ? err : EIO);
     return -EINVAL;
   }
   if (n < 0) return n;
@@ -590,24 +580,13 @@ static int l_readlink_abs(struct process *p, const char *path, uint64_t ubuf,
 }
 
 static int l_proc_readlink(struct process *p, struct trap_frame *tf) {
-  char path[VFS_PATH_MAX];
-  int r = l_copy_cstr(p, path, l_arg(tf, 0), sizeof path);
-  if (r != 0) return l_ret(tf, r);
-  return l_ret(tf, l_readlink_abs(p, path, l_arg(tf, 1), l_argi(tf, 2)));
+  return l_ret(tf, l_readlink_at(p, L_AT_FDCWD, l_arg(tf, 0), l_arg(tf, 1),
+                                 l_argi(tf, 2)));
 }
 
 static int l_proc_readlinkat(struct process *p, struct trap_frame *tf) {
-  int dirfd = (int)l_argi(tf, 0);
-  uint64_t upath = l_arg(tf, 1);
-  char path[VFS_PATH_MAX];
-  int r = l_copy_cstr(p, path, upath, sizeof path);
-  if (r != 0) return l_ret(tf, r);
-  if (path[0] == '/' || dirfd == L_AT_FDCWD)
-    return l_ret(tf, l_readlink_abs(p, path, l_arg(tf, 2), l_argi(tf, 3)));
-  char abs[VFS_PATH_MAX];
-  r = l_resolve_at_path(p, dirfd, upath, abs, sizeof abs);
-  if (r != 0) return l_ret(tf, r);
-  return l_ret(tf, l_readlink_abs(p, abs, l_arg(tf, 2), l_argi(tf, 3)));
+  return l_ret(tf, l_readlink_at(p, (int)l_argi(tf, 0), l_arg(tf, 1),
+                                 l_arg(tf, 2), l_argi(tf, 3)));
 }
 
 /* ---- signals ----------------------------------------------------------- */
