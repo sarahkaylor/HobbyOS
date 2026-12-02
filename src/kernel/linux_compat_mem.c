@@ -684,9 +684,11 @@ static int l_mem_madvise(struct process *p, struct trap_frame *tf) {
   int64_t advice = l_argi(tf, 2);
   if (addr & (LPG - 1)) return l_ret(tf, -EINVAL);
   switch (advice) {
-  case 4:  /* MADV_DONTNEED  */
-  case 8:  /* MADV_FREE      */
-  case 9:  /* MADV_REMOVE   (zap, same effect on anonymous memory) */
+  case 4:  /* MADV_DONTNEED   */
+  case 8:  /* MADV_FREE       */
+  case 9:  /* MADV_REMOVE     (zap, same effect on anonymous memory) */
+  case 18: /* MADV_WIPEONFORK (Gate C2: zero in child after fork) */
+  case 19: /* MADV_KEEPONFORK (Gate C2: clear WIPEONFORK) */
     break;
   case 0:  /* NORMAL      */
   case 1:  /* RANDOM      */
@@ -700,8 +702,6 @@ static int l_mem_madvise(struct process *p, struct trap_frame *tf) {
   case 15: /* NOHUGEPAGE   */
   case 16: /* DONTDUMP     */
   case 17: /* DODUMP       */
-  case 18: /* WIPEONFORK   */
-  case 19: /* KEEPONFORK   */
   case 20: /* COLD         */
   case 21: /* PAGEOUT      */
   case 22: /* POPULATE     */

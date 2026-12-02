@@ -6538,15 +6538,85 @@ int vm_mprotect(struct process *grp, uint64_t addr, uint64_t len, uint16_t prot)
   return rc == 0 ? 0 : -ENOMEM;
 }
 
+static int vm_region_allows_wipeonfork(const struct vm_region *r) {
+  if (!r) return 0;
+  if (r->obj != 0) return 0;
+  if (r->flags & VM_MAP_SHARED) return 0;
+  if (!(r->flags & VM_MAP_PRIVATE)) return 0;
+  if (r->kind != VMK_ANON && r->kind != VMK_HEAP && r->kind != VMK_STACK)
+    return 0;
+  return 1;
+}
+
+/* Update private kernel VMA flags over [addr, addr+len), splitting and
+ * re-merging regions as needed (prot/kind/obj preserved).  Caller holds
+ * vm_lock and has already verified coverage. */
+static int vm_flag_update_span(struct addr_space *as, uint64_t addr,
+                               uint64_t len, uint32_t set_bits,
+                               uint32_t clr_bits) {
+  uint64_t cur = addr;
+  uint64_t end = addr + len;
+  while (cur < end) {
+    struct vm_region *r = vm_region_find(as, cur);
+    if (!r || cur + FRAME_SIZE > r->base + r->len)
+      return -ENOMEM;
+    uint64_t lo = cur;
+    uint64_t hi = (r->base + r->len < end) ? r->base + r->len : end;
+    uint32_t nflags = (r->flags & ~clr_bits) | set_bits;
+    if (nflags != r->flags) {
+      uint16_t prot = r->prot;
+      uint16_t kind = r->kind;
+      struct vm_object *obj = r->obj;
+      uint64_t oo = obj ? r->obj_off + (lo - r->base) : 0;
+      if (obj)
+        vm_object_ref_locked(obj);
+      if (vm_region_remove_locked(as, lo, hi - lo) != 0) {
+        if (obj)
+          vm_object_unref_locked(obj);
+        return -ENOMEM;
+      }
+      if (vm_region_insert_locked(as, lo, hi - lo, prot, kind, nflags, obj, oo) != 0) {
+        if (obj)
+          vm_object_unref_locked(obj);
+        return -ENOMEM;
+      }
+      if (obj)
+        vm_object_unref_locked(obj);
+    }
+    cur = hi;
+  }
+  return 0;
+}
+
 int vm_madvise(struct process *grp, uint64_t addr, uint64_t len, int advice) {
   if (!grp || !grp->as)
     return -1;
   struct addr_space *as = grp->as;
-  if (len == 0 || (addr & 0xFFF))
+  if (len == 0 || (addr & 0xFFF) || len > ~0xFFFULL)
     return -EINVAL;
   len = (len + 0xFFF) & ~0xFFFULL;
-  if (!vm_range_is_user(as, addr, len))
+  if (addr + len < addr || !vm_range_is_user(as, addr, len))
     return -EINVAL;
+  if (advice == VM_MADV_WIPEONFORK || advice == VM_MADV_KEEPONFORK) {
+    uint64_t fl = vm_lock_acq(__LINE__);
+    for (uint64_t a = addr; a < addr + len;) {
+      struct vm_region *r = vm_region_find(as, a);
+      if (!r) {
+        vm_lock_rel(fl);
+        return -ENOMEM;
+      }
+      if (advice == VM_MADV_WIPEONFORK && !vm_region_allows_wipeonfork(r)) {
+        vm_lock_rel(fl);
+        return -EINVAL;
+      }
+      a = r->base + r->len;
+    }
+    uint32_t set_b = (advice == VM_MADV_WIPEONFORK) ? VM_MAP_WIPEONFORK : 0;
+    uint32_t clr_b = (advice == VM_MADV_KEEPONFORK) ? VM_MAP_WIPEONFORK : 0;
+    int rc = vm_flag_update_span(as, addr, len, set_b, clr_b);
+    vm_lock_rel(fl);
+    return rc;
+  }
   if (advice != VM_MADV_DONTNEED && advice != VM_MADV_FREE)
     return 0; /* advisory: everything else is ignored (design 4.1) */
   if (!vm_region_find(as, addr))
@@ -6774,6 +6844,13 @@ int vm_as_clone_into(struct addr_space *src, struct addr_space *dst) {
       uart_print_hex(r.len);
       uart_puts("\n");
       goto fail;
+    }
+    /* Gate C2 (MADV_WIPEONFORK): the child inherits the VMA (and the flag so
+       subsequent forks also wipe), but receives zero resident mappings so its
+       first touch demand-zeroes fresh frames while the parent keeps its data. */
+    if (r.flags & VM_MAP_WIPEONFORK) {
+      i++;
+      continue;
     }
     int priv_obj = (r.flags & VM_MAP_PRIVATE) && r.obj;
     uint64_t end = r.base + r.len;
