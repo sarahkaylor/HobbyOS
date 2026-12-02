@@ -321,14 +321,36 @@ static void l_stat_fill(const struct k_stat *ks, linux_stat_t *o) {
   o->st_ctim.tv_sec = (int64_t)ks->st_ctime;
 }
 
-/* Resolve a user path and fill the Linux layout.  Returns 0 or -errno. */
-static int l_stat_path(struct process *p, uint64_t upath, linux_stat_t *o) {
-  char path[256];
+/* Resolve a user path (optionally relative to dirfd) and fill the Linux layout. */
+static int l_stat_path_ex(struct process *p, int dirfd, uint64_t upath,
+                          int follow, linux_stat_t *o) {
+  char path[VFS_PATH_MAX];
   int r = l_copy_cstr(p, path, upath, sizeof path);
   if (r != 0) return r;
+  char abs[VFS_PATH_MAX];
+  if (path[0] == '/' || dirfd == L_AT_FDCWD) {
+    if (vfs_abs_path(path, abs, sizeof abs) != 0) return -ENAMETOOLONG;
+  } else {
+    int isd = file_fd_is_dir(p, dirfd);
+    if (isd < 0) return -EBADF;
+    if (isd == 0) return -ENOTDIR;
+    char base[VFS_PATH_MAX];
+    int br = file_path_of(p, dirfd, base, sizeof base);
+    if (br != 0) return br;
+    char joined[VFS_PATH_MAX];
+    int n = 0;
+    for (int i = 0; base[i] && n < (int)sizeof joined - 2; i++)
+      joined[n++] = base[i];
+    if (n == 0 || joined[n - 1] != '/') joined[n++] = '/';
+    for (int i = 0; path[i] && n < (int)sizeof joined - 1; i++)
+      joined[n++] = path[i];
+    joined[n] = '\0';
+    if (vfs_abs_path(joined, abs, sizeof abs) != 0) return -ENAMETOOLONG;
+  }
   struct k_stat ks;
   int err = 0;
-  if (file_stat_path(p, path, &ks, &err) != 0) return -(err ? err : EIO);
+  if (file_stat_path_ex(p, abs, follow, &ks, &err) != 0)
+    return -(err ? err : EIO);
   l_stat_fill(&ks, o);
   return 0;
 }
@@ -346,7 +368,7 @@ static int l_proc_stat(struct process *p, struct trap_frame *tf) {
   uint64_t ust = l_arg(tf, 1);
   if (!ust) return l_ret(tf, -EFAULT);
   linux_stat_t o;
-  int rc = l_stat_path(p, upath, &o);
+  int rc = l_stat_path_ex(p, L_AT_FDCWD, upath, 1, &o);
   if (rc != 0) return l_ret(tf, rc);
   if (l_copy_to_user(p, ust, &o, sizeof o) != 0) return l_ret(tf, -EFAULT);
   return l_ret(tf, 0);
@@ -363,24 +385,24 @@ static int l_proc_fstat(struct process *p, struct trap_frame *tf) {
   return l_ret(tf, 0);
 }
 
-/* lstat == stat: FAT16 has no symbolic links, so "do not follow" and "follow"
-   name the same object.  Saying so in one place beats a second code path that
-   would only ever be wrong in the same way. */
 static int l_proc_lstat(struct process *p, struct trap_frame *tf) {
-  return l_proc_stat(p, tf);
+  uint64_t upath = l_arg(tf, 0);
+  uint64_t ust = l_arg(tf, 1);
+  if (!ust) return l_ret(tf, -EFAULT);
+  linux_stat_t o;
+  int rc = l_stat_path_ex(p, L_AT_FDCWD, upath, 0, &o);
+  if (rc != 0) return l_ret(tf, rc);
+  if (l_copy_to_user(p, ust, &o, sizeof o) != 0) return l_ret(tf, -EFAULT);
+  return l_ret(tf, 0);
 }
 
-/* newfstatat(dirfd, path, st, flags).  Supported: absolute paths, AT_FDCWD
-   relative paths, and (with AT_EMPTY_PATH) the dirfd itself.  A path relative
-   to a NON-AT_FDCWD dirfd needs an fd -> path resolver the kernel does not
-   have; refusing loudly is better than silently statting the wrong file. */
 static int l_proc_newfstatat(struct process *p, struct trap_frame *tf) {
   int dirfd = (int)l_argi(tf, 0);
   uint64_t upath = l_arg(tf, 1);
   uint64_t ust = l_arg(tf, 2);
   int flags = (int)l_argi(tf, 3);
   if (!ust) return l_ret(tf, -EFAULT);
-  char path[256];
+  char path[VFS_PATH_MAX];
   int r = l_copy_cstr(p, path, upath, sizeof path);
   if (r != 0) return l_ret(tf, r);
   linux_stat_t o;
@@ -388,10 +410,8 @@ static int l_proc_newfstatat(struct process *p, struct trap_frame *tf) {
   if (path[0] == '\0') {
     if (!(flags & L_AT_EMPTY_PATH) || dirfd == L_AT_FDCWD) return l_ret(tf, -ENOENT);
     rc = l_stat_fd(p, dirfd, &o);
-  } else if (path[0] == '/' || dirfd == L_AT_FDCWD) {
-    rc = l_stat_path(p, upath, &o);
   } else {
-    return l_ret(tf, -ENOTSUP);
+    rc = l_stat_path_ex(p, dirfd, upath, !(flags & L_AT_SYMLINK_NOFOLLOW), &o);
   }
   if (rc != 0) return l_ret(tf, rc);
   if (l_copy_to_user(p, ust, &o, sizeof o) != 0) return l_ret(tf, -EFAULT);
@@ -462,7 +482,15 @@ static int l_readlink_target(struct process *p, const char *path, char *out,
   char buf[VFS_PATH_MAX]; /* cp/exec: an fd's path is a whole VFS path */
   int fd = -1;
 
-  if (l_streq(path, "/proc/self")) {
+  if (l_streq(path, "/dev/fd")) {
+    src = "/proc/self/fd";
+  } else if (l_streq(path, "/dev/stdin")) {
+    src = "/proc/self/fd/0";
+  } else if (l_streq(path, "/dev/stdout")) {
+    src = "/proc/self/fd/1";
+  } else if (l_streq(path, "/dev/stderr")) {
+    src = "/proc/self/fd/2";
+  } else if (l_streq(path, "/proc/self")) {
     int n = l_dec(buf, (unsigned)(g ? g->pid : 0));
     buf[n] = '\0';
     src = buf;
@@ -485,6 +513,45 @@ static int l_readlink_target(struct process *p, const char *path, char *out,
     int r = file_path_of(g, fd, buf, (int)sizeof buf);
     if (r != 0) return r; /* -EBADF for a closed fd, -ENOENT for a nameless one */
     src = buf;
+  } else if (path[0] == '/' && path[1] == 'p' && path[2] == 'r' &&
+             path[3] == 'o' && path[4] == 'c' && path[5] == '/') {
+    /* /proc/<pid>/{exe,cwd,root,fd/N} */
+    const char *q = path + 6;
+    if (*q >= '0' && *q <= '9') {
+      unsigned pid = 0;
+      while (*q >= '0' && *q <= '9' && pid <= 100000u) {
+        pid = pid * 10u + (unsigned)(*q - '0');
+        q++;
+      }
+      struct process *tp = (pid > 0 && pid < (unsigned)MAX_PROCESSES)
+                               ? process_get_pcb((int)pid)
+                               : 0;
+      if (tp && tp->state != PROC_STATE_FREE) {
+        struct process *tg = process_group(tp);
+        if (l_streq(q, "/exe")) {
+          src = (tg && tg->exe_path[0]) ? tg->exe_path : tp->name;
+        } else if (l_streq(q, "/cwd")) {
+          src = (tg && tg->cwd[0]) ? tg->cwd : "/";
+        } else if (l_streq(q, "/root")) {
+          src = "/";
+        } else if (q[0] == '/' && q[1] == 'f' && q[2] == 'd' && q[3] == '/') {
+          const char *np = q + 4;
+          unsigned fdv = 0;
+          int ok = (*np >= '0' && *np <= '9');
+          while (*np && ok) {
+            if (*np < '0' || *np > '9' || fdv > 100000u) { ok = 0; break; }
+            fdv = fdv * 10u + (unsigned)(*np - '0');
+            np++;
+          }
+          if (ok) {
+            int r = file_path_of(tg, (int)fdv, buf, (int)sizeof buf);
+            if (r != 0) return r;
+            src = buf;
+          }
+        }
+      }
+    }
+    if (!src) return 0;
   } else {
     return 0; /* not a virtual link */
   }
@@ -499,15 +566,17 @@ static int l_readlink_target(struct process *p, const char *path, char *out,
 static int l_readlink_common(struct process *p, uint64_t upath, uint64_t ubuf,
                              int64_t bufsz) {
   if (bufsz <= 0) return -EINVAL;
-  char path[256];
+  char path[VFS_PATH_MAX];
   int r = l_copy_cstr(p, path, upath, sizeof path);
   if (r != 0) return r;
-  char target[160];
-  int n = l_readlink_target(p, path, target, sizeof target);
-  if (l_streq(path, "/proc/self/exe")) {
-    /* M6/AD-9 diagnostic: Unity resolves its data folder through this link
-       from more than one thread; record which caller and what answer, so a
-       failure is attributable instead of guessed at. */
+  char abs[VFS_PATH_MAX];
+  const char *qpath = path;
+  if (vfs_abs_path(path, abs, sizeof abs) == 0) qpath = abs;
+  char target[VFS_PATH_MAX];
+  uint64_t cap = (uint64_t)bufsz < sizeof target ? (uint64_t)bufsz
+                                                 : (uint64_t)sizeof target;
+  int n = l_readlink_target(p, qpath, target, cap);
+  if (l_streq(qpath, "/proc/self/exe")) {
     static int exe_reports;
     if (exe_reports < 12) {
       exe_reports++;
@@ -524,12 +593,19 @@ static int l_readlink_common(struct process *p, uint64_t upath, uint64_t ubuf,
     }
   }
   if (n == 0) {
-    /* A real FAT16 path: readlink(2) on a non-symlink is -EINVAL, and on a
-       missing path -ENOENT.  Decide from the volume, not by guessing. */
-    struct k_stat ks;
-    int err = 0;
-    if (file_stat_path(p, path, &ks, &err) != 0) return -(err ? err : EIO);
-    return -EINVAL;
+    /* Try real VFS symlinks (e.g. Debian 13 ext2 rootfs /bin -> /usr/bin). */
+    int vr = vfs_readlink(qpath, target, (int)cap);
+    if (vr > 0) {
+      n = vr;
+    } else if (vr < 0 && vr != -EINVAL) {
+      return vr;
+    } else {
+      struct k_stat ks;
+      int err = 0;
+      if (file_stat_path_ex(p, qpath, 0, &ks, &err) != 0)
+        return -(err ? err : ENOENT);
+      return -EINVAL;
+    }
   }
   if (n < 0) return n;
   if (l_copy_to_user(p, ubuf, target, (uint64_t)n) != 0) return -EFAULT;
@@ -1715,6 +1791,7 @@ static int l_proc_fstatfs(struct process *p, struct trap_frame *tf) {
     st.f_type = 0x6969LL; /* NFS_SUPER_MAGIC */
     break;
   case FILE_TYPE_PROCFD:
+  case FILE_TYPE_PROCTASK:
   case FILE_TYPE_PROCMAPS:
   case FILE_TYPE_PROCINFO:
     st.f_type = 0x9fa0LL; /* PROC_SUPER_MAGIC */
@@ -1723,6 +1800,7 @@ static int l_proc_fstatfs(struct process *p, struct trap_frame *tf) {
   case FILE_TYPE_TMPFS:
   case FILE_TYPE_TMPFSDIR:
   case FILE_TYPE_DEVNULL:
+  case FILE_TYPE_DEVZERO:
   case FILE_TYPE_DEVURANDO:
   case FILE_TYPE_DEVINPUT:
   case FILE_TYPE_DEVFB:

@@ -1181,13 +1181,8 @@ static int l_fd_fcntl(struct process *p, struct trap_frame *tf) {
  * and opens the underlying file with a FRESH description: offset 0, its own
  * status flags.  That is not dup() (which would share the offset): the
  * caller re-opens precisely to read the file again from the start. */
-static int l_parse_self_fd(const char *path, int *fd_out) {
-  static const char pfx[] = "/proc/self/fd/";
-  int i = 0;
-  for (; pfx[i]; i++)
-    if (path[i] != pfx[i]) return 0;
-  const char *n = path + i;
-  if (!*n) return 0;
+static int l_parse_fd_decimal(const char *n, int *fd_out) {
+  if (!n || !*n) return 0;
   unsigned v = 0;
   for (; *n; n++) {
     if (*n < '0' || *n > '9') return 0;
@@ -1196,6 +1191,41 @@ static int l_parse_self_fd(const char *path, int *fd_out) {
   }
   *fd_out = (int)v;
   return 1;
+}
+
+static int l_parse_self_fd(struct process *p, const char *path, int *fd_out) {
+  static const char pfx_proc[] = "/proc/self/fd/";
+  static const char pfx_dev[] = "/dev/fd/";
+  int i = 0;
+  for (; pfx_proc[i] && path[i] == pfx_proc[i]; i++) {}
+  if (!pfx_proc[i]) return l_parse_fd_decimal(path + i, fd_out);
+  i = 0;
+  for (; pfx_dev[i] && path[i] == pfx_dev[i]; i++) {}
+  if (!pfx_dev[i]) return l_parse_fd_decimal(path + i, fd_out);
+  if (path[0] == '/' && path[1] == 'd' && path[2] == 'e' && path[3] == 'v' &&
+      path[4] == '/') {
+    const char *r = path + 5;
+    if (r[0]=='s'&&r[1]=='t'&&r[2]=='d'&&r[3]=='i'&&r[4]=='n'&&r[5]=='\0') { *fd_out = 0; return 1; }
+    if (r[0]=='s'&&r[1]=='t'&&r[2]=='d'&&r[3]=='o'&&r[4]=='u'&&r[5]=='t'&&r[6]=='\0') { *fd_out = 1; return 1; }
+    if (r[0]=='s'&&r[1]=='t'&&r[2]=='d'&&r[3]=='e'&&r[4]=='r'&&r[5]=='r'&&r[6]=='\0') { *fd_out = 2; return 1; }
+  }
+  /* /proc/<own-pid>/fd/<N> */
+  if (p && path[0] == '/' && path[1] == 'p' && path[2] == 'r' &&
+      path[3] == 'o' && path[4] == 'c' && path[5] == '/') {
+    const char *q = path + 6;
+    if (*q >= '0' && *q <= '9') {
+      unsigned pid = 0;
+      while (*q >= '0' && *q <= '9' && pid <= 100000u) {
+        pid = pid * 10u + (unsigned)(*q - '0');
+        q++;
+      }
+      struct process *g = process_group(p);
+      if (g && (int)pid == g->pid && q[0] == '/' && q[1] == 'f' &&
+          q[2] == 'd' && q[3] == '/')
+        return l_parse_fd_decimal(q + 4, fd_out);
+    }
+  }
+  return 0;
 }
 
 /* openat(dirfd, path, flags, mode).  glibc's ld.so opens every DSO candidate
@@ -1248,12 +1278,19 @@ static int l_fd_openat(struct process *p, struct trap_frame *tf) {
      openat(AT_FDCWD, "/proc/self/fd/13", O_RDONLY|O_NOCTTY|O_CLOEXEC) -> a
      fresh fd on the same file, read from offset 0. */
   int self_fd = -1;
-  if (l_parse_self_fd(path, &self_fd)) {
+  if (l_parse_self_fd(p, path, &self_fd)) {
     char target[VFS_PATH_MAX];
     int rr = file_path_of(p, self_fd, target, sizeof target);
     if (rr == -EBADF) return l_ret(tf, -ENOENT); /* Linux: no such fd */
-    if (rr != 0) return l_ret(tf, -ENXIO);       /* nameless fd: ENXIO */
-    int nfd = file_open(p, target, flags & ~L_O_CLOEXEC);
+    int nfd;
+    if (rr == 0 && target[0] == '/') {
+      nfd = file_open(p, target, flags & ~L_O_CLOEXEC);
+    } else {
+      /* Nameless fd (pipe, socket, memfd, console — e.g. bash process
+         substitution opening /dev/fd/63): duplicate the open description. */
+      nfd = file_dup(p, self_fd);
+      if (nfd < 0) nfd = -ENOENT;
+    }
     if (nfd < 0) return l_ret(tf, nfd);
     if (flags & L_O_CLOEXEC)
       (void)file_fcntl(p, nfd, K_F_SETFD, K_FD_CLOEXEC);
@@ -1645,7 +1682,8 @@ static int l_fd_is_regular_like(int ft) {
 static int l_fd_is_dir_type(int ft) {
   return ft == FILE_TYPE_EXT2DIR || ft == FILE_TYPE_TMPFSDIR ||
          ft == FILE_TYPE_FAT16DIR || ft == FILE_TYPE_NFSDIR ||
-         ft == FILE_TYPE_PROCFD || ft == FILE_TYPE_DRIDIR;
+         ft == FILE_TYPE_PROCFD || ft == FILE_TYPE_PROCTASK ||
+         ft == FILE_TYPE_DRIDIR;
 }
 
 static int l_fd_sync_file_range(struct process *p, struct trap_frame *tf) {

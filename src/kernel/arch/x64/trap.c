@@ -3270,25 +3270,12 @@ void sync_lower_handler_c(struct trap_frame *tf) {
     }
   }
 
-  if (syscall_num == 0xFF) {
-    schedule(tf, 1);
-    return;
-  }
-  /* GB-014 (2026-10-21): route a Linux-ABI process by translating its syscall
-     NUMBER to the HobbyOS number, then falling through to the existing handlers.
-     Arguments need no shuffle: the archive layout is regs[0]=rax, [3]=rdx,
-     [4]=rsi, [5]=rdi, so Linux's (rdi,rsi,rdx) already lands where the HobbyOS
-     handlers read their first three arguments.
-     This was the last joint in the ELF chain: PROC_FLAG_LINUX_ABI had six
-     references in the whole tree and exactly one of them was an assignment, so
-     nothing ever routed on it. A musl write(1,...) arrived as number 1 -- which
-     collides with SYS_WRITE_CONSOLE, a different calling convention -- and exit
-     arrived as 60, which matched nothing. Measured consequence: a static-pie
-     probe ran, exited cleanly and printed nothing.
-     Unknown Linux numbers return -ENOSYS (38) rather than falling through to a
-     HobbyOS handler that would do something unrelated. */
   {
     struct process *lp = current_process();
+    if (syscall_num == 0xFF && !(lp && (lp->abi_flags & PROC_FLAG_LINUX_ABI))) {
+      schedule(tf, 1);
+      return;
+    }
     if (lp && (lp->abi_flags & PROC_FLAG_LINUX_ABI)) {
       /* Compatibility-table dispatch (docs/linux-abi.md, src/include/
          linux_compat.h): a subsystem handler that owns the number answers it

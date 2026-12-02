@@ -115,6 +115,10 @@ void run_all_unit_tests(void) {
     extern void c0_syscalls_test_suite(void);
     c0_syscalls_test_suite();
   }
+  {
+    extern void linux_procfs_test_suite(void);
+    linux_procfs_test_suite();
+  }
   part_test_suite();
   timer_test_suite();
   smp_test_suite();

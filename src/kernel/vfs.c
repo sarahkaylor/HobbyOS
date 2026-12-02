@@ -598,8 +598,10 @@ void vfs_init(void) {
   /* Root FAT-16 volume (Phase 2 will switch root to ext2). */
   (void)vfs_mount_register(VFS_FS_FAT16, "/", "fat16_boot", VFS_MNT_CI,
                            fat16_get_vfs_ops(), 0);
-  /* Linux-ABI compat /tmp (allocates its frame table lazily on first use). */
+  /* Linux-ABI compat /tmp and /dev/shm (allocate frame table lazily on first use). */
   (void)vfs_mount_register(VFS_FS_TMPFS, TMPFS_MNT, "tmpfs",
+                           VFS_MNT_LINUX_ONLY, tmpfs_get_vfs_ops(), 0);
+  (void)vfs_mount_register(VFS_FS_TMPFS, TMPFS_SHM_MNT, "tmpfs",
                            VFS_MNT_LINUX_ONLY, tmpfs_get_vfs_ops(), 0);
   /* cp/ext2: mount the optional data disk at /EXT (a no-op without one). */
   ext2v_init();

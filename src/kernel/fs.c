@@ -27,6 +27,7 @@
 #include "nv_drm.h"    /* AD102 DRM /dev/dri/{renderD128,card0} */
 #include "virtio_snd.h"
 #include "hbrdp.h"
+#include "linux_compat_procfs.h"
 
 /* C1-k5 (docs/cp-k5.md §1): the system-wide open-file table is MAX_GLOBAL_FILES
  * (16384 on x86_64) slots.  One slot is ~1.2 KiB (path[VFS_PATH_MAX]), so a
@@ -1023,8 +1024,11 @@ static int proc_cpuinfo_block(uint32_t idx, uint32_t ncpu, char *out, int cap) {
   return n;
 }
 
-static int file_read_procinfo(struct file *f, char *ubuf, int size) {
+static int file_read_procinfo(struct process *cur, struct file *f, char *ubuf,
+                              int size) {
   if (!f || size <= 0) return 0;
+  int pr = linux_procfs_read(cur, f, ubuf, size);
+  if (pr >= 0) return pr;
   if (fs_streq(f->path, "/proc/cpuinfo")) {
     uint32_t ncpu = proc_cpu_count();
     uint32_t idx = f->maps_cursor >> 10;
@@ -1123,44 +1127,57 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
    * node itself; Linux tolerates either for these.  The kernel is
    * freestanding, so the equality check is byte-wise (no libc strcmp). */
   if (filename && filename[0] == '/' &&
-      filename[1] == 'd' && filename[2] == 'e' && filename[3] == 'v') {
+      filename[1] == 'd' && filename[2] == 'e' && filename[3] == 'v' &&
+      filename[4] == '/') {
     const char *rest = filename + 4;
-    int isnull = (rest[0] == '/' && rest[1] == 'n' && rest[2] == 'u' &&
-                  rest[3] == 'l' && rest[4] == 'l' && rest[5] == '\0');
-    int isurand = (rest[0] == '/' && rest[1] == 'u' && rest[2] == 'r' &&
-                   rest[3] == 'a' && rest[4] == 'n' && rest[5] == 'd' &&
-                   rest[6] == 'o' && rest[7] == 'm' && rest[8] == '\0');
-    /* GB-171/GB-173: /dev/input/event0 — the evdev node a Linux-ABI program
-       polls for keys.  GB-027 delivered the record format and the kernel's own
-       SYS_INPUT_READ; this is the name in the filesystem, plus (GB-173) the
-       per-process key channel the desktop forwards into. */
-    int isinput = (rest[0] == '/' && rest[1] == 'i' && rest[2] == 'n' &&
-                   rest[3] == 'p' && rest[4] == 'u' && rest[5] == 't' &&
-                   rest[6] == '/' && rest[7] == 'e' && rest[8] == 'v' &&
-                   rest[9] == 'e' && rest[10] == 'n' && rest[11] == 't' &&
-                   rest[12] == '0' && rest[13] == '\0');
-    /* GB-025 / M3: /dev/fb0, the framebuffer device node (docs/linux-abi.md
-       §9).  Every compat X11 client opens it in XOpenDisplay() and mmaps the
-       scanout smem; SDL's fbcon driver does the same.  The node owns no
-       data of its own -- the mmap/ioctl halves live in vm_mmap and the
-       compat ioctl route. */
-    int isfb = (rest[0] == '/' && rest[1] == 'f' && rest[2] == 'b' &&
-                rest[3] == '0' && rest[4] == '\0');
-    /* M2 stdio: /dev/console, the character device the loader installs on
-       stdio.  Same shape as /dev/null on read/write; distinct type so fstat
-       can answer S_IFCHR (Mono's FileStream ctor fstat()s each stdio fd). */
-    int isconsole = (rest[0] == '/' && rest[1] == 'c' && rest[2] == 'o' &&
-                     rest[3] == 'n' && rest[4] == 's' && rest[5] == 'o' &&
-                     rest[6] == 'l' && rest[7] == 'e' && rest[8] == '\0');
-    /* M1 (docs/gpu-abi.md): /dev/gpu -- the virtio-gpu 3D ABI node.  It owns
-       no data of its own; the ioctl half lives in gpu_abi.c and the close
-       half releases the client's context/resources. */
-    int isgpu = (rest[0] == '/' && rest[1] == 'g' && rest[2] == 'p' &&
-                 rest[3] == 'u' && rest[4] == '\0');
-    /* C2-ntsync: /dev/ntsync (linux_compat_ntsync.c, docs/cp-ntsync.md). */
-    int isntsync = (rest[0] == '/' && rest[1] == 'n' && rest[2] == 't' &&
-                    rest[3] == 's' && rest[4] == 'y' && rest[5] == 'n' &&
-                    rest[6] == 'c' && rest[7] == '\0');
+    int isnull = fs_streq(rest, "/null");
+    int iszero = fs_streq(rest, "/zero");
+    int isurand = fs_streq(rest, "/urandom") || fs_streq(rest, "/random");
+    int isinput = fs_streq(rest, "/input/event0");
+    int isfb = fs_streq(rest, "/fb0");
+    int isconsole = fs_streq(rest, "/console") || fs_streq(rest, "/tty");
+    int isgpu = fs_streq(rest, "/gpu");
+    int isntsync = fs_streq(rest, "/ntsync");
+    /* /dev/fd -> /proc/self/fd, /dev/fd/<N>, /dev/stdin|stdout|stderr */
+    int fd_alias = -1;
+    if (fs_streq(rest, "/stdin")) fd_alias = 0;
+    else if (fs_streq(rest, "/stdout")) fd_alias = 1;
+    else if (fs_streq(rest, "/stderr")) fd_alias = 2;
+    else if (rest[0] == '/' && rest[1] == 'f' && rest[2] == 'd' && rest[3] == '/') {
+      const char *np = rest + 4;
+      if (*np >= '0' && *np <= '9') {
+        unsigned v = 0;
+        int ok = 1;
+        for (; *np; np++) {
+          if (*np < '0' || *np > '9') { ok = 0; break; }
+          v = v * 10u + (unsigned)(*np - '0');
+          if (v > 100000u) { ok = 0; break; }
+        }
+        if (ok) fd_alias = (int)v;
+      }
+    }
+    if (fd_alias >= 0) {
+      f->type = FILE_TYPE_EMPTY;
+      f->ref_count = 0;
+      char target[VFS_PATH_MAX];
+      int rr = file_path_of(cur, fd_alias, target, sizeof target);
+      if (rr == -EBADF) return -ENOENT;
+      if (rr == 0 && target[0] == '/')
+        return file_open_mode(cur, target, flags, mode);
+      /* Nameless fd (pipe, socket, memfd, console — e.g. bash process substitution
+         `exec > >(exec cat)` opening /dev/fd/63): dup the open description. */
+      int dupfd = file_dup(cur, fd_alias);
+      return dupfd >= 0 ? dupfd : -ENOENT;
+    }
+    if (fs_streq(rest, "/fd")) {
+      f->type = FILE_TYPE_PROCFD;
+      f->fat16.cursor = 0;
+      f->open_flags = (uint32_t)flags;
+      int pdfd = fd_install(cur, f);
+      if (pdfd == -1) { f->type = FILE_TYPE_EMPTY; f->ref_count = 0; return -EMFILE; }
+      return pdfd;
+    }
+    int matched_dev = 1;
     if (isntsync) {
       int nr = ntsync_dev_open(f);
       if (nr < 0) {
@@ -1172,6 +1189,9 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
       f->open_flags = (uint32_t)flags;
     } else if (isnull) {
       f->type = FILE_TYPE_DEVNULL;
+      f->open_flags = (uint32_t)flags;
+    } else if (iszero) {
+      f->type = FILE_TYPE_DEVZERO;
       f->open_flags = (uint32_t)flags;
     } else if (isurand) {
       f->type = FILE_TYPE_DEVURANDO;
@@ -1214,8 +1234,6 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
         return dr;
       }
     } else if (linux_snd_path_minor(filename) >= 0) {
-      /* C4-audio (docs/cp-audio.md): ALSA control / playback PCM node; ENOENT
-         without a virtio-sound device, EBUSY for a second PCM opener. */
       int sminor = linux_snd_path_minor(filename);
       int sr = linux_snd_open(sminor, (uint32_t)flags);
       if (sr < 0) {
@@ -1238,30 +1256,29 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
       f->drm.priv = hp;
       f->open_flags = (uint32_t)flags;
     } else {
-      f->type = FILE_TYPE_EMPTY;
-      f->ref_count = 0;
-      return -ENOENT;
+      /* Do NOT shadow /dev/shm (tmpfs) or on-disk ext2 /dev entries:
+         fall through to VFS mount resolution below. */
+      matched_dev = 0;
     }
-    int dfd = -1;
-    dfd = fd_install(cur, f);
-    if (dfd == -1) {
-      if (f->type == FILE_TYPE_NTSYNC) ntsync_file_release(f); /* C2-ntsync */
-      else if (f->type == FILE_TYPE_HBRDP) {
-        hbrdp_file_release(f->drm.priv);
-        f->drm.priv = 0;
+    if (matched_dev) {
+      int dfd = fd_install(cur, f);
+      if (dfd == -1) {
+        if (f->type == FILE_TYPE_NTSYNC) ntsync_file_release(f); /* C2-ntsync */
+        else if (f->type == FILE_TYPE_HBRDP) {
+          hbrdp_file_release(f->drm.priv);
+          f->drm.priv = 0;
+        }
+        f->type = FILE_TYPE_EMPTY;
+        f->ref_count = 0;
+        return -EMFILE;
       }
-      f->type = FILE_TYPE_EMPTY;
-      f->ref_count = 0;
-      return -EMFILE;
+      return dfd;
     }
-    return dfd;
   }
 
-  /* M6 launch plumbing: /proc/self/maps -- a virtual 0444 regular file whose
-     read() renders this process's region list (see file_read_maps).  Mono
-     opens it at start-up; the host trace shows O_RDONLY|O_CLOEXEC, no seek,
-     1024-byte reads to EOF. */
-  if (filename && fs_streq(filename, "/proc/self/maps")) {
+  /* M6 launch plumbing: /proc/self/maps and /proc/<own-pid>/maps */
+  if (f->path[0] && (fs_streq(f->path, "/proc/self/maps") ||
+                     linux_procfs_is_pid_maps(cur, f->path))) {
     if (flags & O_DIRECTORY) {
       f->type = FILE_TYPE_EMPTY;
       f->ref_count = 0;
@@ -1269,16 +1286,28 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
     }
     f->type = FILE_TYPE_PROCMAPS;
     f->maps_cursor = 0;
-    int mpfd = -1;
-    mpfd = fd_install(cur, f);
+    int mpfd = fd_install(cur, f);
     if (mpfd == -1) { f->type = FILE_TYPE_EMPTY; f->ref_count = 0; return -EMFILE; }
     return mpfd;
   }
 
-  /* Synthetic /proc/cpuinfo and /sys/devices/system/{cpu,node} topology
-     streams so Wine's init_logical_proc_info and glibc get_nprocs observe
-     all online SMP cores instead of failing with 0xc0000002. */
-  if (f->path[0] && proc_info_is_file(f->path)) {
+  /* Gate C1/C2: /proc/self/task and /proc/<pid>/task directory */
+  {
+    int tgrp_pid = 0;
+    if (f->path[0] && linux_procfs_is_task_dir(cur, f->path, &tgrp_pid)) {
+      f->type = FILE_TYPE_PROCTASK;
+      f->proctask.target_pid = tgrp_pid;
+      f->proctask.cursor = 0;
+      f->open_flags = (uint32_t)flags;
+      int tfd = fd_install(cur, f);
+      if (tfd == -1) { f->type = FILE_TYPE_EMPTY; f->ref_count = 0; return -EMFILE; }
+      return tfd;
+    }
+  }
+
+  /* Synthetic /proc, /sys/devices/system/{cpu,node}, and /etc/resolv.conf */
+  if (f->path[0] && (proc_info_is_file(f->path) ||
+                     linux_procfs_is_file(cur, f->path, flags))) {
     if (flags & O_DIRECTORY) {
       f->type = FILE_TYPE_EMPTY;
       f->ref_count = 0;
@@ -1291,21 +1320,13 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
     return pifd;
   }
 
-  /* GB-020: virtual /proc/self/fd.  `ls /proc/self/fd` / sh readdir over it
-     enumerate this process's own open fds.  Requires O_DIRECTORY (Linux
-     opendir opens it O_RDONLY|O_DIRECTORY).  /proc/self resolves to the
-     current process; named /proc/self (the only form an ls/sh-class binary
-     reaches for in-tree). */
-  if (filename && filename[0] == '/' && filename[1] == 'p' &&
-      filename[2] == 'r' && filename[3] == 'o' && filename[4] == 'c' &&
-      filename[5] == '/' && filename[6] == 's' && filename[7] == 'e' &&
-      filename[8] == 'l' && filename[9] == 'f' && filename[10] == '/' &&
-      filename[11] == 'f' && filename[12] == 'd' && filename[13] == '\0') {
-    if (!(flags & O_DIRECTORY)) { f->type = FILE_TYPE_EMPTY; f->ref_count = 0; return -EINVAL; }
+  /* GB-020: virtual /proc/self/fd and /proc/<own-pid>/fd */
+  if (f->path[0] && (fs_streq(f->path, "/proc/self/fd") ||
+                     linux_procfs_is_pid_fd_dir(cur, f->path))) {
     f->type = FILE_TYPE_PROCFD;
     f->fat16.cursor = 0;
-    int pdfd = -1;
-    pdfd = fd_install(cur, f);
+    f->open_flags = (uint32_t)flags;
+    int pdfd = fd_install(cur, f);
     if (pdfd == -1) { f->type = FILE_TYPE_EMPTY; f->ref_count = 0; return -EMFILE; }
     return pdfd;
   }
@@ -1936,7 +1957,7 @@ int file_poll_keybit(struct process *p, int fd) {
   }
   if (f->type == FILE_TYPE_UNIXSOCK || f->type == FILE_TYPE_SIGNALFD ||
       f->type == FILE_TYPE_SOCKET || f->type == FILE_TYPE_DEVNULL ||
-      f->type == FILE_TYPE_PIDFD)
+      f->type == FILE_TYPE_DEVZERO || f->type == FILE_TYPE_PIDFD)
     return 64;
   if (f->type == FILE_TYPE_DEVSND) return poll_key_bit(linux_snd_poll_key()); /* C4-audio */
   if (f->type == FILE_TYPE_DRM) {
@@ -2065,7 +2086,8 @@ static int f1_probe_fd_ex(struct process *p, int fd, int *r, int *w, int *e,
   }
   /* cp/sys: tmpfs files and memfds are regular files (read + write ready). */
   if (f->type == FILE_TYPE_TMPFS || f->type == FILE_TYPE_TMPFSDIR ||
-      f->type == FILE_TYPE_MEMFD) {
+      f->type == FILE_TYPE_MEMFD || f->type == FILE_TYPE_DEVZERO ||
+      f->type == FILE_TYPE_DEVNULL || f->type == FILE_TYPE_DEVURANDO) {
     *r = 1;
     *w = 1;
     return 0;
@@ -2591,6 +2613,12 @@ int64_t file_seek(struct process *p, int fd, int64_t offset, int whence,
   if (f->type == FILE_TYPE_PROCFD) {
     base = f->fat16.cursor;
     size = 0;
+  } else if (f->type == FILE_TYPE_PROCTASK) {
+    base = f->proctask.cursor;
+    size = 0;
+  } else if (f->type == FILE_TYPE_PROCINFO) {
+    base = f->maps_cursor;
+    size = 0;
   } else if (f->type == FILE_TYPE_MEMFD) {
     base = (int64_t)f->memfd.cursor; /* cp/sys: memfds are seekable files */
     size = (int64_t)vm_object_size(f->memfd.obj);
@@ -2636,6 +2664,10 @@ int64_t file_seek(struct process *p, int fd, int64_t offset, int whence,
   if (f->type == FILE_TYPE_FAT16 || f->type == FILE_TYPE_FAT16DIR ||
       f->type == FILE_TYPE_PROCFD)
     f->fat16.cursor = (uint32_t)newpos;
+  else if (f->type == FILE_TYPE_PROCTASK)
+    f->proctask.cursor = (int)newpos;
+  else if (f->type == FILE_TYPE_PROCINFO)
+    f->maps_cursor = (uint32_t)newpos;
   else if (f->type == FILE_TYPE_TMPFS || f->type == FILE_TYPE_TMPFSDIR)
     f->tmpfs.cursor = (uint64_t)newpos;
   else if (f->type == FILE_TYPE_MEMFD)
@@ -2748,17 +2780,21 @@ int file_stat_fd(struct process *p, int fd, struct k_stat *st, int *errp) {
        st_size 0; readers stream until EOF rather than size-gating. */
     k_stat_fill(st, K_DEV_PROCFS, (unsigned long)g_fd + 1, K_S_IFREG | 0444, 0);
     return 0;
+  case FILE_TYPE_PROCFD:
+  case FILE_TYPE_PROCTASK:
+    k_stat_fill(st, K_DEV_PROCFS, (unsigned long)g_fd + 1, K_S_IFDIR | 0555, 0);
+    return 0;
   case FILE_TYPE_CONSOLE:
-    /* M2 stdio: a character device, 0644, size 0.  Mono's FileStream ctor
-       fstat()s each stdio handle and refuses anything that is not a real
-       file object (ArgumentException "handle"/"Invalid"); a char device is
-       exactly what Linux reports for a redirected-console fd. */
     k_stat_fill(st, K_DEV_DEVFS, 1, K_S_IFCHR | 0644, 0);
     st->st_rdev = K_RDEV_CONSOLE;
     return 0;
   case FILE_TYPE_DEVNULL:
     k_stat_fill(st, K_DEV_DEVFS, 2, K_S_IFCHR | 0666, 0);
     st->st_rdev = K_RDEV_NULL;
+    return 0;
+  case FILE_TYPE_DEVZERO:
+    k_stat_fill(st, K_DEV_DEVFS, 6, K_S_IFCHR | 0666, 0);
+    st->st_rdev = (1u << 8) | 5u;
     return 0;
   case FILE_TYPE_DEVURANDO:
     k_stat_fill(st, K_DEV_DEVFS, 3, K_S_IFCHR | 0666, 0);
@@ -2877,6 +2913,9 @@ int file_getdents64(struct process *p, int fd, void *ubuf, int bufsize) {
     }
     return used;
   }
+  if (f->type == FILE_TYPE_PROCTASK) {
+    return linux_procfs_task_getdents64(f, ubuf, bufsize);
+  }
   if (f->type == FILE_TYPE_PROCFD) {
     if (!ubuf || bufsize <= 0) return -EINVAL;
     /* /proc/<pid>/fd: list this process's open user fds (0..n).  Reuses the
@@ -2935,7 +2974,8 @@ int file_fd_is_dir(struct process *p, int fd) {
   if (f->type == FILE_TYPE_EMPTY) return -EBADF;
   return f->type == FILE_TYPE_FAT16DIR || f->type == FILE_TYPE_NFSDIR ||
          f->type == FILE_TYPE_EXT2DIR || f->type == FILE_TYPE_TMPFSDIR ||
-         f->type == FILE_TYPE_PROCFD || f->type == FILE_TYPE_DRIDIR;
+         f->type == FILE_TYPE_PROCFD || f->type == FILE_TYPE_PROCTASK ||
+         f->type == FILE_TYPE_DRIDIR;
 }
 
 /* cp/ext2b: fchmod/fchown/futimens -- the open-file form of the vfs.h
@@ -2979,29 +3019,84 @@ int file_fd_is_devfb(struct process *p, int fd) {
   return f->type == FILE_TYPE_DEVFB;
 }
 
-int file_stat_path(struct process *p, const char *path, struct k_stat *st,
-                   int *errp) {
+int file_stat_path_ex(struct process *p, const char *path, int follow,
+                      struct k_stat *st, int *errp) {
   if (!path) { *errp = EINVAL; return -1; }
   /* M6 launch plumbing: the virtual maps file exists for access()/stat()
      (the host trace shows access("/proc/self/maps", F_OK) before the open). */
-  if (fs_streq(path, "/proc/self/maps")) {
+  if (fs_streq(path, "/proc/self/maps") ||
+      linux_procfs_is_pid_maps(p, path)) {
     k_stat_fill(st, K_DEV_PROCFS, 1, K_S_IFREG | 0444, 0);
     return 0;
   }
-  if (proc_info_is_file(path)) {
+  if (proc_info_is_file(path) || linux_procfs_is_file(p, path, 0)) {
     k_stat_fill(st, K_DEV_PROCFS, 4, K_S_IFREG | 0444, 0);
     return 0;
   }
-  if (proc_info_is_dir(path)) {
+  if (proc_info_is_dir(path) || linux_procfs_is_dir(p, path)) {
     k_stat_fill(st, K_DEV_PROCFS, 5, K_S_IFDIR | 0555, 0);
     return 0;
   }
+  /* Virtual /dev/fd -> /proc/self/fd and /dev/stdin|stdout|stderr symlinks. */
+  if (fs_streq(path, "/dev/fd")) {
+    if (!follow) {
+      k_stat_fill(st, K_DEV_DEVFS, 10, K_S_IFLNK | 0777, 13);
+      return 0;
+    }
+    k_stat_fill(st, K_DEV_PROCFS, 2, K_S_IFDIR | 0555, 0);
+    return 0;
+  }
+  if (fs_streq(path, "/dev/stdin") || fs_streq(path, "/dev/stdout") ||
+      fs_streq(path, "/dev/stderr")) {
+    int sfd = fs_streq(path, "/dev/stdin") ? 0
+              : (fs_streq(path, "/dev/stdout") ? 1 : 2);
+    if (!follow) {
+      k_stat_fill(st, K_DEV_DEVFS, 11u + (unsigned long)sfd,
+                  K_S_IFLNK | 0777, 15);
+      return 0;
+    }
+    int ferr = 0;
+    if (file_stat_fd(p, sfd, st, &ferr) == 0) return 0;
+    k_stat_fill(st, K_DEV_DEVFS, 1, K_S_IFCHR | 0666, 0);
+    st->st_rdev = K_RDEV_CONSOLE;
+    return 0;
+  }
+  if (path[0] == '/' && path[1] == 'd' && path[2] == 'e' && path[3] == 'v' &&
+      path[4] == '/' && path[5] == 'f' && path[6] == 'd' && path[7] == '/') {
+    const char *np = path + 8;
+    if (*np >= '0' && *np <= '9') {
+      unsigned v = 0;
+      int ok = 1;
+      for (; *np; np++) {
+        if (*np < '0' || *np > '9') { ok = 0; break; }
+        v = v * 10u + (unsigned)(*np - '0');
+        if (v > 100000u) { ok = 0; break; }
+      }
+      if (ok) {
+        int ferr = 0;
+        if (file_stat_fd(p, (int)v, st, &ferr) == 0) return 0;
+        *errp = ENOENT;
+        return -1;
+      }
+    }
+  }
   /* M2 stdio: the device nodes exist to stat()/access() too, not only to
      open().  Linux reports /dev/console and /dev/null as char devices. */
-  if (fs_streq(path, "/dev/console") || fs_streq(path, "/dev/null")) {
+  if (fs_streq(path, "/dev/console") || fs_streq(path, "/dev/tty") ||
+      fs_streq(path, "/dev/null")) {
     k_stat_fill(st, K_DEV_DEVFS, fs_streq(path, "/dev/null") ? 2 : 1,
-                K_S_IFCHR | 0644, 0);
+                K_S_IFCHR | 0666, 0);
     st->st_rdev = fs_streq(path, "/dev/null") ? K_RDEV_NULL : K_RDEV_CONSOLE;
+    return 0;
+  }
+  if (fs_streq(path, "/dev/zero")) {
+    k_stat_fill(st, K_DEV_DEVFS, 6, K_S_IFCHR | 0666, 0);
+    st->st_rdev = (1u << 8) | 5u;
+    return 0;
+  }
+  if (fs_streq(path, "/dev/urandom") || fs_streq(path, "/dev/random")) {
+    k_stat_fill(st, K_DEV_DEVFS, 3, K_S_IFCHR | 0666, 0);
+    st->st_rdev = K_RDEV_URANDOM;
     return 0;
   }
   if (fs_streq(path, "/dev/hbrdp")) {
@@ -3034,14 +3129,6 @@ int file_stat_path(struct process *p, const char *path, struct k_stat *st,
       return 0;
     }
   }
-  /* AD-9 (M6): Unity resolves its executable with
-       realpath("/proc/self/exe", buf)
-     and glibc's realpath lstat()s every component.  Without these entries it
-     fails at "/proc" with ENOENT and the player prints
-       "Error 2 encountered while resolving executable path".
-     /proc/self is presented as a directory (a procfs could; the kernel has no
-     per-pid directory to point a self->pid link at yet) and the links below it
-     are symlinks whose targets readlink() already answers. */
   if (fs_streq(path, "/proc") || fs_streq(path, "/proc/self") ||
       fs_streq(path, "/proc/self/fd")) {
     k_stat_fill(st, K_DEV_PROCFS, 2, K_S_IFDIR | 0555, 0);
@@ -3060,12 +3147,21 @@ int file_stat_path(struct process *p, const char *path, struct k_stat *st,
     k_stat_fill(st, K_DEV_PROCFS, 3, K_S_IFLNK | 0777, n);
     return 0;
   }
-  int rc = vfs_stat(path, 1, st);
+  int rc = vfs_stat(path, follow, st);
   if (rc != 0) {
+    if (fs_streq(path, "/dev")) {
+      k_stat_fill(st, K_DEV_DEVFS, 1, K_S_IFDIR | 0755, 0);
+      return 0;
+    }
     *errp = -rc;
     return -1;
   }
   return 0;
+}
+
+int file_stat_path(struct process *p, const char *path, struct k_stat *st,
+                   int *errp) {
+  return file_stat_path_ex(p, path, 1, st, errp);
 }
 
 /**
@@ -3683,7 +3779,14 @@ int file_read(struct process *cur, int fd, void *buf, int size, struct trap_fram
   } else if (f->type == FILE_TYPE_PROCMAPS) {
     return file_read_maps(cur, f, (char *)buf, size);
   } else if (f->type == FILE_TYPE_PROCINFO) {
-    return file_read_procinfo(f, (char *)buf, size);
+    return file_read_procinfo(cur, f, (char *)buf, size);
+  } else if (f->type == FILE_TYPE_PROCFD || f->type == FILE_TYPE_PROCTASK) {
+    return -EISDIR;
+  } else if (f->type == FILE_TYPE_DEVZERO) {
+    if (size <= 0) return 0;
+    volatile uint8_t *z = (volatile uint8_t *)buf;
+    for (int i = 0; i < size; i++) z[i] = 0;
+    return size;
   } else if (f->type == FILE_TYPE_DEVURANDO) {
     if (size <= 0) return 0;
     return net_get_random_bytes(buf, (uint32_t)size); /* never short */
@@ -3883,8 +3986,8 @@ int file_write(struct process *cur, int fd, const void *buf, int size, struct tr
 
   struct file *f = gfile(g_fd);
   FS_SLOT_CHECK(f);
-  if (f->type == FILE_TYPE_DEVNULL) {
-    return size; /* /dev/null swallows any write, accepts it fully */
+  if (f->type == FILE_TYPE_DEVNULL || f->type == FILE_TYPE_DEVZERO) {
+    return size; /* /dev/null and /dev/zero swallow any write, accept fully */
   } else if (f->type == FILE_TYPE_DEVFB) {
     /* GB-167: pixel writes are accepted and counted; compositing them onto a
        window is the next child (the node has no surface to own yet). */
@@ -4010,9 +4113,9 @@ int file_fd_notifies(struct process *p, int fd) {
     return f->socket.pcb && f->socket.pcb->state != SOCKET_SYN_SENT;
   return t == FILE_TYPE_PIPE || t == FILE_TYPE_UNIXSOCK ||
          t == FILE_TYPE_EVENTFD || t == FILE_TYPE_DEVNULL ||
-         t == FILE_TYPE_SIGNALFD || t == FILE_TYPE_INOTIFY ||
-         t == FILE_TYPE_PIDFD || t == FILE_TYPE_TIMERFD ||
-         t == FILE_TYPE_HBRDP;
+         t == FILE_TYPE_DEVZERO || t == FILE_TYPE_SIGNALFD ||
+         t == FILE_TYPE_INOTIFY || t == FILE_TYPE_PIDFD ||
+         t == FILE_TYPE_TIMERFD || t == FILE_TYPE_HBRDP;
 }
 
 /**
