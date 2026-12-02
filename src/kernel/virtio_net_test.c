@@ -26,6 +26,13 @@ void virtio_net_test(void) {
 
 void virtio_net_test_suite(void) {
   uart_puts("Running virtio_net tests...\n");
+#ifdef __x86_64__
+  {
+    extern int virtio_net_test_vq_layout(void);
+    tests_run++;
+    EXPECT_EQ(virtio_net_test_vq_layout(), 0);
+  }
+#endif
   if (!virtio_net_is_active()) {
     uart_puts("  VirtIO network device is not active/present - bypassing test.\n");
     return;

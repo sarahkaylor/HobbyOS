@@ -430,6 +430,45 @@ static int l_core_time(struct process *p, struct trap_frame *tf) {
   return 1;
 }
 
+/* Gate C1/C2: Linux getrandom(318) — accepts GRND_NONBLOCK(1), GRND_RANDOM(2),
+ * GRND_INSECURE(4) (rejecting unknown bits and GRND_RANDOM|GRND_INSECURE with
+ * -EINVAL).  Required by Debian 13 Python 3.13 (_Py_HashRandomization_Init
+ * passes GRND_NONBLOCK) and unattended-upgrades, while leaving native
+ * SYS_GETRANDOM (RANDTST.BIN) untouched. */
+static int l_core_getrandom(struct process *p, struct trap_frame *tf) {
+  extern int net_get_random_bytes(void *buf, uint32_t len);
+  uint64_t ubuf = l_arg(tf, 0);
+  uint64_t len = l_arg(tf, 1);
+  uint32_t flags = (uint32_t)l_arg(tf, 2);
+  if ((flags & ~7u) != 0 || (flags & (2u | 4u)) == (2u | 4u)) {
+    tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
+    return 1;
+  }
+  if (len == 0) {
+    tf->regs[0] = 0;
+    return 1;
+  }
+  if (len > (1u << 20)) len = (1u << 20);
+  uint8_t kbuf[512];
+  uint64_t done = 0;
+  while (done < len) {
+    uint32_t chunk = (len - done) > sizeof kbuf ? (uint32_t)sizeof kbuf
+                                                : (uint32_t)(len - done);
+    int n = net_get_random_bytes(kbuf, chunk);
+    if (n <= 0) {
+      tf->regs[0] = done > 0 ? done : (uint64_t)(int64_t)-EIO;
+      return 1;
+    }
+    if (l_copy_to_user(p, ubuf + done, kbuf, (uint64_t)n) != 0) {
+      tf->regs[0] = done > 0 ? done : (uint64_t)(int64_t)-EFAULT;
+      return 1;
+    }
+    done += (uint64_t)n;
+  }
+  tf->regs[0] = done;
+  return 1;
+}
+
 #if defined(KERNEL_MODE_TEST) && defined(__x86_64__)
 /* C1-k6: private L_SYS_hb_wfi_test (0x4845, test kernels only, far above
    every real x86_64 number): process.c sched_wfi_test_op, for
@@ -455,7 +494,7 @@ static int l_core_trapprof(struct process *p, struct trap_frame *tf) {
 #define L_WFI_TEST_ENT
 #endif
 
-static const struct l_sysent l_tab_core[] = { L_WFI_TEST_ENT {L_SYS_time, l_core_time, "time"}, {L_SYS_gettimeofday, l_core_gettimeofday, "gettimeofday"}, {L_SYS_nanosleep, l_core_nanosleep, "nanosleep"}, {L_SYS_clock_nanosleep, l_core_clock_nanosleep, "clock_nanosleep"}, {L_SYS_getpid, l_core_getpid, "getpid"}, {L_SYS_getppid, l_core_getppid, "getppid"}, {L_SYS_getuid, l_core_getuid, "getuid"}, {L_SYS_getgid, l_core_getuid, "getgid"}, {L_SYS_geteuid, l_core_getuid, "geteuid"}, {L_SYS_getegid, l_core_getuid, "getegid"}, {L_SYS_gettid, l_core_gettid, "gettid"}, {L_SYS_set_tid_address, l_core_set_tid, "set_tid_address"}, {L_SYS_sched_yield, l_core_yield, "sched_yield"},
+static const struct l_sysent l_tab_core[] = { L_WFI_TEST_ENT {L_SYS_time, l_core_time, "time"}, {L_SYS_gettimeofday, l_core_gettimeofday, "gettimeofday"}, {L_SYS_nanosleep, l_core_nanosleep, "nanosleep"}, {L_SYS_clock_nanosleep, l_core_clock_nanosleep, "clock_nanosleep"}, {L_SYS_getpid, l_core_getpid, "getpid"}, {L_SYS_getppid, l_core_getppid, "getppid"}, {L_SYS_getuid, l_core_getuid, "getuid"}, {L_SYS_getgid, l_core_getuid, "getgid"}, {L_SYS_geteuid, l_core_getuid, "geteuid"}, {L_SYS_getegid, l_core_getuid, "getegid"}, {L_SYS_gettid, l_core_gettid, "gettid"}, {L_SYS_set_tid_address, l_core_set_tid, "set_tid_address"}, {L_SYS_sched_yield, l_core_yield, "sched_yield"}, {L_SYS_getrandom, l_core_getrandom, "getrandom"},
   L_SYSENT_END
 };
 
