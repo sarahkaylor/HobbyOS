@@ -289,7 +289,9 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 PKG_NAME="${PKG_NAME}"
 VER_N1="${VER_N1}"
 VER_N="${VER_N}"
-DEB_N1="/tmp/c5_n1.deb"
+# Pre-boot staged files live under /var/tmp so HobbyOS's boot /tmp tmpfs does not shadow them
+STAGE_DIR="/var/tmp"
+DEB_N1="\$STAGE_DIR/c5_n1.deb"
 MIRROR_KEY="/usr/share/keyrings/hobbyos-chrome-mirror.gpg"
 LOCAL_SRC="/etc/apt/sources.list.d/hobbyos-chrome-local.sources"
 
@@ -313,13 +315,13 @@ echo "[C5] installed N-1 version=\$CUR"
 [ "\$CUR" = "\$VER_N1" ] || { echo "[C5] FAIL expected \$VER_N1 got \$CUR"; exit 1; }
 
 echo "[C5] === Phase B.2: NEGATIVE TEST — tampered InRelease/Release.gpg MUST be rejected ==="
-cp -f /tmp/c5_mirror.gpg "\$MIRROR_KEY"
+cp -f "\$STAGE_DIR/c5_mirror.gpg" "\$MIRROR_KEY"
 chmod 0644 "\$MIRROR_KEY"
 # Move aside other sources temporarily so this check isolates our signed mirror
 BACKUP_SRC="/tmp/c5_src_backup"
 mkdir -p "\$BACKUP_SRC"
 mv /etc/apt/sources.list.d/*.sources "\$BACKUP_SRC/" 2>/dev/null || true
-cp -f /tmp/c5_tampered.sources "\$LOCAL_SRC"
+cp -f "\$STAGE_DIR/c5_tampered.sources" "\$LOCAL_SRC"
 
 set +e
 HOBBYOS_SKIP_GOOGLE_CRON=1 apt-get update \
@@ -341,7 +343,7 @@ AFTER_TAMPER="\$(dpkg-query -W -f='\${Version}' "\$PKG_NAME")"
 echo "[C5] PASS Phase B.2: tampered InRelease/Release.gpg cleanly REJECTED (rc=\$TAMPER_RC, version stayed \$AFTER_TAMPER)"
 
 echo "[C5] === Phase B.3: POSITIVE TEST — valid signed mirror N-1 (\$VER_N1) -> N (\$VER_N) via autoupdate runner ==="
-cp -f /tmp/c5_valid.sources "\$LOCAL_SRC"
+cp -f "\$STAGE_DIR/c5_valid.sources" "\$LOCAL_SRC"
 if [ "\$PKG_NAME" = "google-chrome-stable" ]; then
   HOBBYOS_SKIP_GOOGLE_CRON=1 /usr/local/sbin/hobbyos-chrome-autoupdate
 else
@@ -413,18 +415,18 @@ if [ "$MODE" = "chroot-selftest" ]; then
   mount --bind /dev/pts "$MNT/dev/pts"
   cp -L /etc/resolv.conf "$MNT/etc/resolv.conf"
 
-  cp -f "$DEB_N1" "$MNT/tmp/c5_n1.deb"
-  cp -f "$REPO_VALID/mirror.gpg" "$MNT/tmp/c5_mirror.gpg"
-  cp -f "$REPO_VALID/google-chrome-local.sources" "$MNT/tmp/c5_valid.sources"
-  cp -f "$REPO_TAMPERED/google-chrome-local.sources" "$MNT/tmp/c5_tampered.sources"
-  cp -f "$C5_RUNNER" "$MNT/tmp/run_c5_inside.sh"
+  cp -f "$DEB_N1" "$MNT/var/tmp/c5_n1.deb"
+  cp -f "$REPO_VALID/mirror.gpg" "$MNT/var/tmp/c5_mirror.gpg"
+  cp -f "$REPO_VALID/google-chrome-local.sources" "$MNT/var/tmp/c5_valid.sources"
+  cp -f "$REPO_TAMPERED/google-chrome-local.sources" "$MNT/var/tmp/c5_tampered.sources"
+  cp -f "$C5_RUNNER" "$MNT/var/tmp/run_c5_inside.sh"
 
   log "running Gate C5 Phase A + B (live HTTPS + negative tampered GPG + positive N-1->N) in Debian 13 $DEB_ARCH chroot"
   chroot "$MNT" /usr/bin/env -i HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin \
-    /bin/bash /tmp/run_c5_inside.sh 2>&1 | tee "$OUT_DIR/c5_chroot.log"
+    /bin/bash /var/tmp/run_c5_inside.sh 2>&1 | tee "$OUT_DIR/c5_chroot.log"
   grep -q '\[C5\] AUTOUPDATE_APT_PASS' "$OUT_DIR/c5_chroot.log" || fail "C5 pass marker missing"
 
-  rm -f "$MNT/tmp/c5_"* "$MNT/tmp/run_c5_inside.sh"
+  rm -f "$MNT/var/tmp/c5_"* "$MNT/var/tmp/run_c5_inside.sh"
   for mp in dev/pts dev proc sys; do umount -lf "$MNT/$mp"; done
   umount "$MNT"
 
@@ -484,26 +486,26 @@ count_lba="$(echo "$geom" | awk '{print $2}')"
 p2_tmp="$OUT_DIR/.p2_c5.ext2"
 dd if="$WORK_DISK" of="$p2_tmp" bs=512 skip="$start_lba" count="$count_lba" status=none
 
-printf '@root /bin/bash /tmp/run_c5_inside.sh\n' > "$OUT_DIR/xstart_c5.txt"
+printf '@root /bin/bash /var/tmp/run_c5_inside.sh\n' > "$OUT_DIR/xstart_c5.txt"
 cat > "$OUT_DIR/.dbg_c5.cmds" <<EOF
 rm "XSTART.TXT"
 write "${OUT_DIR}/xstart_c5.txt" "XSTART.TXT"
 sif "XSTART.TXT" mode 0100644
-rm "tmp/c5_n1.deb"
-write "${DEB_N1}" "tmp/c5_n1.deb"
-sif "tmp/c5_n1.deb" mode 0100644
-rm "tmp/c5_mirror.gpg"
-write "${REPO_VALID}/mirror.gpg" "tmp/c5_mirror.gpg"
-sif "tmp/c5_mirror.gpg" mode 0100644
-rm "tmp/c5_valid.sources"
-write "${REPO_VALID}/google-chrome-local.sources" "tmp/c5_valid.sources"
-sif "tmp/c5_valid.sources" mode 0100644
-rm "tmp/c5_tampered.sources"
-write "${REPO_TAMPERED}/google-chrome-local.sources" "tmp/c5_tampered.sources"
-sif "tmp/c5_tampered.sources" mode 0100644
-rm "tmp/run_c5_inside.sh"
-write "${C5_RUNNER}" "tmp/run_c5_inside.sh"
-sif "tmp/run_c5_inside.sh" mode 0100755
+rm "var/tmp/c5_n1.deb"
+write "${DEB_N1}" "var/tmp/c5_n1.deb"
+sif "var/tmp/c5_n1.deb" mode 0100644
+rm "var/tmp/c5_mirror.gpg"
+write "${REPO_VALID}/mirror.gpg" "var/tmp/c5_mirror.gpg"
+sif "var/tmp/c5_mirror.gpg" mode 0100644
+rm "var/tmp/c5_valid.sources"
+write "${REPO_VALID}/google-chrome-local.sources" "var/tmp/c5_valid.sources"
+sif "var/tmp/c5_valid.sources" mode 0100644
+rm "var/tmp/c5_tampered.sources"
+write "${REPO_TAMPERED}/google-chrome-local.sources" "var/tmp/c5_tampered.sources"
+sif "var/tmp/c5_tampered.sources" mode 0100644
+rm "var/tmp/run_c5_inside.sh"
+write "${C5_RUNNER}" "var/tmp/run_c5_inside.sh"
+sif "var/tmp/run_c5_inside.sh" mode 0100755
 EOF
 debugfs -w -f "$OUT_DIR/.dbg_c5.cmds" "$p2_tmp" >/dev/null 2>&1
 e2fsck -fn "$p2_tmp" >/dev/null

@@ -280,9 +280,10 @@ trap '[ "$KEEP_DISK" -eq 1 ] || rm -f "$WORK_DISK"' EXIT
 
 INSTALL_SH="$OUT_DIR/hobbyos-c3-install.sh"
 PERSIST_SH="$OUT_DIR/hobbyos-c3-verify-persist.sh"
+# Stage pre-boot guest files under /var/tmp (NOT /tmp, which HobbyOS shadows with tmpfs at boot!)
 DEB_GUEST_ARG="$DEB_SRC"
 if [ -f "$DEB_SRC" ]; then
-  DEB_GUEST_ARG="/tmp/staged_chrome.deb"
+  DEB_GUEST_ARG="/var/tmp/staged_chrome.deb"
 fi
 write_guest_install_script "$INSTALL_SH" "$DEB_GUEST_ARG"
 write_guest_persist_script "$PERSIST_SH"
@@ -413,19 +414,19 @@ run_guest_boot() {
   log "$boot_name: PASS"
 }
 
-# Boot 1: Install official Chrome .deb
-printf '@root /bin/bash /tmp/hobbyos-c3-install.sh\n' > "$OUT_DIR/xstart_b1.txt"
-INJECT_B1=("${OUT_DIR}/xstart_b1.txt:XSTART.TXT:0644" "${INSTALL_SH}:tmp/hobbyos-c3-install.sh:0755")
-[ -f "$DEB_SRC" ] && INJECT_B1+=("${DEB_SRC}:tmp/staged_chrome.deb:0644")
+# Boot 1: Install official Chrome .deb (staged under /var/tmp, outside HobbyOS's boot /tmp tmpfs)
+printf '@root /bin/bash /var/tmp/hobbyos-c3-install.sh\n' > "$OUT_DIR/xstart_b1.txt"
+INJECT_B1=("${OUT_DIR}/xstart_b1.txt:XSTART.TXT:0644" "${INSTALL_SH}:var/tmp/hobbyos-c3-install.sh:0755")
+[ -f "$DEB_SRC" ] && INJECT_B1+=("${DEB_SRC}:var/tmp/staged_chrome.deb:0644")
 inject_into_gpt "$WORK_DISK" "${INJECT_B1[@]}"
 run_guest_boot "boot1_install" "\[C3\] INSTALL_PHASE1_PASS"
 fsck_and_inspect_gpt_or_ext2 "$WORK_DISK" "boot1"
 
 # Boot 2: Reboot persistence check
-printf '@root /bin/bash /tmp/hobbyos-c3-verify-persist.sh\n' > "$OUT_DIR/xstart_b2.txt"
+printf '@root /bin/bash /var/tmp/hobbyos-c3-verify-persist.sh\n' > "$OUT_DIR/xstart_b2.txt"
 inject_into_gpt "$WORK_DISK" \
   "${OUT_DIR}/xstart_b2.txt:XSTART.TXT:0644" \
-  "${PERSIST_SH}:tmp/hobbyos-c3-verify-persist.sh:0755"
+  "${PERSIST_SH}:var/tmp/hobbyos-c3-verify-persist.sh:0755"
 run_guest_boot "boot2_persist" "\[C3\] PERSIST_PHASE2_PASS"
 fsck_and_inspect_gpt_or_ext2 "$WORK_DISK" "boot2"
 
