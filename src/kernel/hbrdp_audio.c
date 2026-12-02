@@ -450,6 +450,19 @@ void hbrdp_audio_notify_reset(uint32_t sample_rate, uint16_t channels,
   hbrdp_audio_wake();
 }
 
+#ifndef HBRDP_HOST_TEST
+static int audio_waiters_any(void) {
+  /* Full barrier pairs with Dekker publish in audio_do_read() so an updated
+   * write_seq / active_refs cannot miss a concurrent waiter. */
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  for (int wi = 0; wi < PID_MASK_WORDS; wi++) {
+    if (__atomic_load_n(&g_hbrdp_audio.waiters.w[wi], __ATOMIC_RELAXED) != 0)
+      return 1;
+  }
+  return 0;
+}
+#endif
+
 void hbrdp_audio_wake(void) {
   if (!__atomic_load_n(&g_hbrdp_audio.init_done, __ATOMIC_ACQUIRE))
     return;
@@ -459,11 +472,10 @@ void hbrdp_audio_wake(void) {
   audio_lock_irqrestore(&g_hbrdp_audio.lock, fl);
 #else
   int woke = 0;
-  if (!pid_mask_empty(&g_hbrdp_audio.waiters)) {
+  if (audio_waiters_any()) {
     uint64_t pf = spinlock_acquire_irqsave(&proc_lock);
     for (int wi = 0; wi < PID_MASK_WORDS; wi++) {
-      uint64_t x = g_hbrdp_audio.waiters.w[wi];
-      g_hbrdp_audio.waiters.w[wi] = 0;
+      uint64_t x = __atomic_exchange_n(&g_hbrdp_audio.waiters.w[wi], 0, __ATOMIC_ACQ_REL);
       while (x) {
         int pid = (wi << 6) + __builtin_ctzll(x);
         x &= x - 1;
@@ -763,16 +775,20 @@ static int audio_do_read(struct process *p, int client_idx, uint64_t arg) {
       if (!cur || cur->pid <= 0 || cur->pid >= MAX_PROCESSES)
         return -EAGAIN;
       uint64_t pf = spinlock_acquire_irqsave(&proc_lock);
-      if (__atomic_load_n(&g_hbrdp_audio.write_seq, __ATOMIC_SEQ_CST) == seen_seq &&
-          __atomic_load_n(&g_hbrdp_audio.active_refs, __ATOMIC_SEQ_CST) > 0 &&
-          process_park_ok_locked(cur)) {
-        pid_mask_set(&g_hbrdp_audio.waiters, cur->pid);
-        pid_mask_set(&g_hbrdp_audio.parked, cur->pid);
-        uint64_t wake_at = dl_us;
-        uint64_t cap = now_us + HBRDP_AUDIO_WAIT_SLICE_US;
-        if (wake_at > cap) wake_at = cap;
-        proc_set_deadline_us(cur, wake_at);
-        cur->state = PROC_STATE_BLOCKED;
+      if (process_park_ok_locked(cur)) {
+        uint64_t wbit = 1ull << (cur->pid & 63);
+        __atomic_fetch_or(&g_hbrdp_audio.waiters.w[cur->pid >> 6], wbit, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&g_hbrdp_audio.write_seq, __ATOMIC_SEQ_CST) == seen_seq &&
+            __atomic_load_n(&g_hbrdp_audio.active_refs, __ATOMIC_SEQ_CST) > 0) {
+          pid_mask_set(&g_hbrdp_audio.parked, cur->pid);
+          uint64_t wake_at = dl_us;
+          uint64_t cap = now_us + HBRDP_AUDIO_WAIT_SLICE_US;
+          if (wake_at > cap) wake_at = cap;
+          proc_set_deadline_us(cur, wake_at);
+          cur->state = PROC_STATE_BLOCKED;
+        } else {
+          __atomic_fetch_and(&g_hbrdp_audio.waiters.w[cur->pid >> 6], ~wbit, __ATOMIC_RELEASE);
+        }
       }
       spinlock_release_irqrestore(&proc_lock, pf);
       return HBRDP_PARKED;

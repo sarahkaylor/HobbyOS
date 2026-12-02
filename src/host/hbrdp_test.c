@@ -454,6 +454,59 @@ static void test_dirty_rect_tile_catchup_and_accumulation(void) {
   assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_WAIT_FRAME_EX, (uint64_t)(uintptr_t)&ex) == 0);
   assert(ex.seq == 5);
   assert((ex.frame_flags & HBRDP_FFLAG_FULL_FRAME) != 0);
+  rel = ex.slot_idx;
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_RELEASE_FRAME, (uint64_t)(uintptr_t)&rel) == 0);
+
+  /* Transitive rect coalescing: A=(100,100,32,32) and B=(160,100,32,32) are disjoint,
+   * then C=(132,100,28,32) bridges A and B -> must merge down to 1 single rect! */
+  struct hbrdp_rect bridge[3] = {
+    {100, 100, 32, 32},
+    {160, 100, 32, 32},
+    {132, 100, 28, 32},
+  };
+  hbrdp_capture_fb_rects_batch(g_fake_fb, 1920, 1080, bridge, 3);
+  memset(&ex, 0, sizeof(ex));
+  ex.last_seq = 5;
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_WAIT_FRAME_EX, (uint64_t)(uintptr_t)&ex) == 0);
+  assert(ex.seq == 6);
+  assert((ex.frame_flags & HBRDP_FFLAG_FULL_FRAME) == 0);
+  assert(ex.rect_count == 1);
+  assert(ex.rects[0].x == 100 && ex.rects[0].y == 100 &&
+         ex.rects[0].w == 92 && ex.rects[0].h == 32);
+  rel = ex.slot_idx;
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_RELEASE_FRAME, (uint64_t)(uintptr_t)&rel) == 0);
+
+  /* >16 disjoint small rects must NOT explode to full-frame copy or FULL_FRAME flag;
+   * kernel copies only dirty 64x64 tiles and returns rect_count==0 + exact tile_mask! */
+  struct hbrdp_rect many[20];
+  for (uint32_t i = 0; i < 20; i++) {
+    uint32_t col = (i % 10u) * 192u;
+    uint32_t row = (i / 10u) * 256u;
+    many[i].x = (uint16_t)col;
+    many[i].y = (uint16_t)row;
+    many[i].w = 32;
+    many[i].h = 32;
+    g_fake_fb[row * 1920u + col] = 0xFF770000u + i;
+  }
+  hbrdp_capture_fb_rects_batch(g_fake_fb, 1920, 1080, many, 20);
+  /* Copy bytes must be tiny (<= ~25 tiles = 400 KiB), NOT 8.3 MiB full frame! */
+  assert(hbrdp_host_last_copy_bytes() < 64u * 64u * 4u * 32u);
+  memset(&ex, 0, sizeof(ex));
+  ex.last_seq = 6;
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_WAIT_FRAME_EX, (uint64_t)(uintptr_t)&ex) == 0);
+  assert(ex.seq == 7);
+  assert((ex.frame_flags & HBRDP_FFLAG_FULL_FRAME) == 0);
+  assert(ex.rect_count == 0);
+  uint32_t set_tiles = 0;
+  for (uint32_t w_i = 0; w_i < HBRDP_TILE_WORDS; w_i++)
+    set_tiles += (uint32_t)__builtin_popcountll(ex.tile_mask[w_i]);
+  assert(set_tiles == 20u);
+  uint32_t *slot_many = (uint32_t *)(obj->backing + (uint64_t)ex.slot_idx * slot_sz);
+  for (uint32_t i = 0; i < 20; i++) {
+    uint32_t col = (i % 10u) * 192u;
+    uint32_t row = (i / 10u) * 256u;
+    assert(slot_many[row * 1920u + col] == 0xFF770000u + i);
+  }
 
   hbrdp_file_release(priv);
   hbrdp_host_bind_fd(0, NULL);

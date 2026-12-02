@@ -211,6 +211,7 @@ struct hbrdp_client {
   uint8_t  allow_zc;
   uint8_t  prefer_ce;
   uint8_t  dirty_full;
+  uint8_t  dirty_rects_overflow;
   uint32_t last_w;
   uint32_t last_h;
   uint16_t dirty_rect_count;
@@ -311,6 +312,13 @@ static void hbrdp_tile_mask_or(uint64_t dst[HBRDP_TILE_WORDS],
   for (uint32_t i = 0; i < HBRDP_TILE_WORDS; i++) dst[i] |= src[i];
 }
 
+static int hbrdp_tile_mask_is_empty(const uint64_t mask[HBRDP_TILE_WORDS]) {
+  for (uint32_t i = 0; i < HBRDP_TILE_WORDS; i++) {
+    if (mask[i] != 0ULL) return 0;
+  }
+  return 1;
+}
+
 static int hbrdp_tile_mask_is_all(const uint64_t mask[HBRDP_TILE_WORDS],
                                   uint32_t w, uint32_t h) {
   uint32_t total = hbrdp_tile_cols(w) * hbrdp_tile_rows(h);
@@ -352,22 +360,69 @@ static int hbrdp_coalesce_rect_into(struct hbrdp_rect *arr, uint16_t *cnt,
   if (!r || r->w == 0 || r->h == 0) return 1;
   uint32_t rx0 = r->x, ry0 = r->y;
   uint32_t rx1 = rx0 + r->w, ry1 = ry0 + r->h;
-  /* Merge with any existing rect that overlaps or sits within 16px margin. */
+  int merged_idx = -1;
+  /* Merge with all existing rects that overlap or sit within 16px margin. */
   for (uint16_t i = 0; i < *cnt; i++) {
     uint32_t ax0 = arr[i].x, ay0 = arr[i].y;
     uint32_t ax1 = ax0 + arr[i].w, ay1 = ay0 + arr[i].h;
     if (rx0 <= ax1 + 16u && ax0 <= rx1 + 16u &&
         ry0 <= ay1 + 16u && ay0 <= ry1 + 16u) {
-      uint32_t nx0 = rx0 < ax0 ? rx0 : ax0;
-      uint32_t ny0 = ry0 < ay0 ? ry0 : ay0;
-      uint32_t nx1 = rx1 > ax1 ? rx1 : ax1;
-      uint32_t ny1 = ry1 > ay1 ? ry1 : ay1;
-      arr[i].x = (uint16_t)nx0;
-      arr[i].y = (uint16_t)ny0;
-      arr[i].w = (uint16_t)(nx1 - nx0);
-      arr[i].h = (uint16_t)(ny1 - ny0);
-      return 1;
+      if (ax0 < rx0) rx0 = ax0;
+      if (ay0 < ry0) ry0 = ay0;
+      if (ax1 > rx1) rx1 = ax1;
+      if (ay1 > ry1) ry1 = ay1;
+      if (merged_idx < 0) {
+        merged_idx = (int)i;
+        arr[i].x = (uint16_t)rx0;
+        arr[i].y = (uint16_t)ry0;
+        arr[i].w = (uint16_t)(rx1 - rx0);
+        arr[i].h = (uint16_t)(ry1 - ry0);
+      } else {
+        arr[merged_idx].x = (uint16_t)rx0;
+        arr[merged_idx].y = (uint16_t)ry0;
+        arr[merged_idx].w = (uint16_t)(rx1 - rx0);
+        arr[merged_idx].h = (uint16_t)(ry1 - ry0);
+        arr[i] = arr[*cnt - 1u];
+        (*cnt)--;
+        i--;
+      }
     }
+  }
+  if (merged_idx >= 0) {
+    /* Transitive pass in case the expanded rect now bridges an earlier entry. */
+    int changed = 1;
+    while (changed) {
+      changed = 0;
+      uint32_t mx0 = arr[merged_idx].x, my0 = arr[merged_idx].y;
+      uint32_t mx1 = mx0 + arr[merged_idx].w, my1 = my0 + arr[merged_idx].h;
+      for (uint16_t i = 0; i < *cnt; i++) {
+        if ((int)i == merged_idx) continue;
+        uint32_t ax0 = arr[i].x, ay0 = arr[i].y;
+        uint32_t ax1 = ax0 + arr[i].w, ay1 = ay0 + arr[i].h;
+        if (mx0 <= ax1 + 16u && ax0 <= mx1 + 16u &&
+            my0 <= ay1 + 16u && ay0 <= my1 + 16u) {
+          if (ax0 < mx0) mx0 = ax0;
+          if (ay0 < my0) my0 = ay0;
+          if (ax1 > mx1) mx1 = ax1;
+          if (ay1 > my1) my1 = ay1;
+          arr[merged_idx].x = (uint16_t)mx0;
+          arr[merged_idx].y = (uint16_t)my0;
+          arr[merged_idx].w = (uint16_t)(mx1 - mx0);
+          arr[merged_idx].h = (uint16_t)(my1 - my0);
+          uint16_t last = (uint16_t)(*cnt - 1u);
+          if ((int)last == merged_idx) {
+            arr[i] = arr[merged_idx];
+            merged_idx = (int)i;
+          } else {
+            arr[i] = arr[last];
+          }
+          (*cnt)--;
+          changed = 1;
+          break;
+        }
+      }
+    }
+    return 1;
   }
   if (*cnt < HBRDP_MAX_DIRTY_RECTS) {
     arr[(*cnt)++] = *r;
@@ -569,14 +624,26 @@ static void hbrdp_drain_retired_locked(struct vm_object **free_now,
   g_hbrdp.retired_count = 0;
 }
 
+#ifndef HBRDP_HOST_TEST
+static int hbrdp_waiters_any(void) {
+  /* Full barrier pairs with Dekker publish in hbrdp_park_waiter() so an
+   * updated latest_seq / capture_refs cannot miss a concurrent waiter. */
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  for (int wi = 0; wi < PID_MASK_WORDS; wi++) {
+    if (__atomic_load_n(&g_hbrdp.waiters.w[wi], __ATOMIC_RELAXED) != 0)
+      return 1;
+  }
+  return 0;
+}
+#endif
+
 static void hbrdp_wake_waiters(void) {
 #ifndef HBRDP_HOST_TEST
   int woke = 0;
-  if (!pid_mask_empty(&g_hbrdp.waiters)) {
+  if (hbrdp_waiters_any()) {
     uint64_t pf = spinlock_acquire_irqsave(&proc_lock);
     for (int wi = 0; wi < PID_MASK_WORDS; wi++) {
-      uint64_t x = g_hbrdp.waiters.w[wi];
-      g_hbrdp.waiters.w[wi] = 0;
+      uint64_t x = __atomic_exchange_n(&g_hbrdp.waiters.w[wi], 0, __ATOMIC_ACQ_REL);
       while (x) {
         int pid = (wi << 6) + __builtin_ctzll(x);
         x &= x - 1;
@@ -668,6 +735,7 @@ static void hbrdp_finish_write(int slot, int commit, uint32_t gen,
       for (int i = 0; i < HBRDP_MAX_CLIENTS; i++) {
         if (g_hbrdp.clients[i].used) {
           g_hbrdp.clients[i].dirty_full = 1;
+          g_hbrdp.clients[i].dirty_rects_overflow = 0;
           g_hbrdp.clients[i].dirty_rect_count = 0;
         }
       }
@@ -821,6 +889,7 @@ static int hbrdp_start_capture(struct hbrdp_client *c) {
       g_hbrdp.capture_refs++;
       c->started_refs++;
       c->dirty_full = 1;
+      c->dirty_rects_overflow = 0;
       c->dirty_rect_count = 0;
       hbrdp_recompute_modes_locked();
       spinlock_release_irqrestore(&g_hbrdp.lock, fl);
@@ -860,6 +929,7 @@ static int hbrdp_start_capture(struct hbrdp_client *c) {
     __atomic_store_n(&g_hbrdp.capture_refs, 1, __ATOMIC_RELEASE);
     c->started_refs++;
     c->dirty_full = 1;
+    c->dirty_rects_overflow = 0;
     c->dirty_rect_count = 0;
     hbrdp_recompute_modes_locked();
     spinlock_release_irqrestore(&g_hbrdp.lock, fl);
@@ -1067,6 +1137,7 @@ int hbrdp_publish_zc_bo(uint64_t bo_id, uint32_t bo_offset, uint32_t bo_size,
   for (int i = 0; i < HBRDP_MAX_CLIENTS; i++) {
     if (g_hbrdp.clients[i].used) {
       g_hbrdp.clients[i].dirty_full = 1;
+      g_hbrdp.clients[i].dirty_rects_overflow = 0;
       g_hbrdp.clients[i].dirty_rect_count = 0;
     }
   }
@@ -1090,6 +1161,7 @@ void hbrdp_capture_fb_rects_batch(const uint32_t *fb, uint32_t w, uint32_t h,
 
   struct hbrdp_rect k_rects[HBRDP_MAX_DIRTY_RECTS];
   uint16_t k_cnt = 0;
+  int k_rects_overflow = 0;
   int batch_full = 0;
   uint32_t min_x = w, min_y = h, max_x = 0, max_y = 0;
 
@@ -1117,8 +1189,13 @@ void hbrdp_capture_fb_rects_batch(const uint32_t *fb, uint32_t w, uint32_t h,
         (uint16_t)rx, (uint16_t)ry, (uint16_t)rw, (uint16_t)rh
       };
       hbrdp_tile_mask_add_rect(batch_mask, w, h, &cl);
-      if (!batch_full && !hbrdp_coalesce_rect_into(k_rects, &k_cnt, &cl))
-        batch_full = 1;
+      if (!batch_full && !k_rects_overflow &&
+          !hbrdp_coalesce_rect_into(k_rects, &k_cnt, &cl)) {
+        /* >16 disjoint rects: keep exact 64x64 tile_mask instead of exploding
+         * to a full-frame copy & full-frame encode. */
+        k_rects_overflow = 1;
+        k_cnt = 0;
+      }
     }
     if (valid == 0)
       return;
@@ -1161,16 +1238,26 @@ void hbrdp_capture_fb_rects_batch(const uint32_t *fb, uint32_t w, uint32_t h,
     if (!cl->used) continue;
     if (batch_full || cl->dirty_full) {
       cl->dirty_full = 1;
+      cl->dirty_rects_overflow = 0;
       cl->dirty_rect_count = 0;
       hbrdp_tile_mask_fill_all(cl->dirty_tiles, w, h);
     } else {
       hbrdp_tile_mask_or(cl->dirty_tiles, batch_mask);
-      for (uint16_t r = 0; r < k_cnt; r++) {
-        if (!hbrdp_coalesce_rect_into(cl->dirty_rects, &cl->dirty_rect_count,
-                                      &k_rects[r])) {
-          cl->dirty_full = 1;
-          cl->dirty_rect_count = 0;
-          break;
+      if (hbrdp_tile_mask_is_all(cl->dirty_tiles, w, h)) {
+        cl->dirty_full = 1;
+        cl->dirty_rects_overflow = 0;
+        cl->dirty_rect_count = 0;
+      } else if (k_rects_overflow || cl->dirty_rects_overflow) {
+        cl->dirty_rects_overflow = 1;
+        cl->dirty_rect_count = 0;
+      } else {
+        for (uint16_t r = 0; r < k_cnt; r++) {
+          if (!hbrdp_coalesce_rect_into(cl->dirty_rects, &cl->dirty_rect_count,
+                                        &k_rects[r])) {
+            cl->dirty_rects_overflow = 1;
+            cl->dirty_rect_count = 0;
+            break;
+          }
         }
       }
     }
@@ -1577,16 +1664,23 @@ static int hbrdp_park_waiter(struct process *p, uint64_t arg, uint64_t last_seq,
   }
 
   uint64_t pf = spinlock_acquire_irqsave(&proc_lock);
-  if (__atomic_load_n(&g_hbrdp.latest_seq, __ATOMIC_SEQ_CST) == observed_seq &&
-      __atomic_load_n(&g_hbrdp.capture_refs, __ATOMIC_SEQ_CST) > 0 &&
-      process_park_ok_locked(cur)) {
-    pid_mask_set(&g_hbrdp.waiters, cur->pid);
-    pid_mask_set(&g_hbrdp.parked, cur->pid);
-    uint64_t wake_at = dl_us;
-    uint64_t cap = now + HBRDP_WAIT_SLICE_US;
-    if (wake_at > cap) wake_at = cap;
-    proc_set_deadline_us(cur, wake_at);
-    cur->state = PROC_STATE_BLOCKED;
+  /* Dekker publish: set waiter bit with SEQ_CST BEFORE re-checking latest_seq
+   * so hbrdp_wake_waiters() (which checks waiters after bumping latest_seq)
+   * can never miss a concurrent parker. */
+  if (process_park_ok_locked(cur)) {
+    uint64_t wbit = 1ull << (cur->pid & 63);
+    __atomic_fetch_or(&g_hbrdp.waiters.w[cur->pid >> 6], wbit, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_hbrdp.latest_seq, __ATOMIC_SEQ_CST) == observed_seq &&
+        __atomic_load_n(&g_hbrdp.capture_refs, __ATOMIC_SEQ_CST) > 0) {
+      pid_mask_set(&g_hbrdp.parked, cur->pid);
+      uint64_t wake_at = dl_us;
+      uint64_t cap = now + HBRDP_WAIT_SLICE_US;
+      if (wake_at > cap) wake_at = cap;
+      proc_set_deadline_us(cur, wake_at);
+      cur->state = PROC_STATE_BLOCKED;
+    } else {
+      __atomic_fetch_and(&g_hbrdp.waiters.w[cur->pid >> 6], ~wbit, __ATOMIC_RELEASE);
+    }
   }
   spinlock_release_irqrestore(&proc_lock, pf);
   return HBRDP_PARKED;
@@ -1627,6 +1721,7 @@ static int hbrdp_wait_frame(struct process *p, struct hbrdp_client *c,
     c->pinned_slot = slot;
     c->last_acked_seq = m->seq;
     c->dirty_full = 0;
+    c->dirty_rects_overflow = 0;
     c->dirty_rect_count = 0;
     hbrdp_tile_mask_clear(c->dirty_tiles);
 
@@ -1698,6 +1793,7 @@ static int hbrdp_wait_frame_ex(struct process *p, struct hbrdp_client *c,
       c->last_w = zm->width;
       c->last_h = zm->height;
       c->dirty_full = 0;
+      c->dirty_rects_overflow = 0;
       c->dirty_rect_count = 0;
       hbrdp_tile_mask_clear(c->dirty_tiles);
 
@@ -1741,10 +1837,13 @@ static int hbrdp_wait_frame_ex(struct process *p, struct hbrdp_client *c,
     g_hbrdp.slot_pins[slot]++;
     c->pinned_slot = slot;
 
+    int use_tile_mask = (!c->dirty_full && c->dirty_rects_overflow &&
+                         !hbrdp_tile_mask_is_empty(c->dirty_tiles) &&
+                         !hbrdp_tile_mask_is_all(c->dirty_tiles, m->width, m->height));
     int is_full = force_cur || c->dirty_full || m->is_3d ||
                   c->last_acked_seq == 0 ||
                   m->width != c->last_w || m->height != c->last_h ||
-                  c->dirty_rect_count == 0;
+                  (c->dirty_rect_count == 0 && !use_tile_mask);
 
     req.seq = m->seq;
     req.timestamp_ns = m->timestamp_ns;
@@ -1772,9 +1871,9 @@ static int hbrdp_wait_frame_ex(struct process *p, struct hbrdp_client *c,
       hbrdp_tile_mask_fill_all(req.tile_mask, m->width, m->height);
     } else {
       req.frame_flags = m->frame_flags & ~(HBRDP_FFLAG_FULL_FRAME | HBRDP_FFLAG_ZERO_COPY_BO);
-      req.rect_count = c->dirty_rect_count;
+      req.rect_count = use_tile_mask ? 0u : c->dirty_rect_count;
       for (uint32_t i = 0; i < HBRDP_MAX_DIRTY_RECTS; i++) {
-        if (i < c->dirty_rect_count)
+        if (i < req.rect_count)
           req.rects[i] = c->dirty_rects[i];
         else
           req.rects[i] = (struct hbrdp_rect){0, 0, 0, 0};
@@ -1787,6 +1886,7 @@ static int hbrdp_wait_frame_ex(struct process *p, struct hbrdp_client *c,
     c->last_w = m->width;
     c->last_h = m->height;
     c->dirty_full = 0;
+    c->dirty_rects_overflow = 0;
     c->dirty_rect_count = 0;
     hbrdp_tile_mask_clear(c->dirty_tiles);
     spinlock_release_irqrestore(&g_hbrdp.lock, fl);
@@ -1951,6 +2051,7 @@ int hbrdp_ioctl(struct process *p, int fd, unsigned long req, uint64_t arg) {
     for (int i = 0; i < HBRDP_MAX_CLIENTS; i++) {
       if (g_hbrdp.clients[i].used) {
         g_hbrdp.clients[i].dirty_full = 1;
+        g_hbrdp.clients[i].dirty_rects_overflow = 0;
         g_hbrdp.clients[i].dirty_rect_count = 0;
         hbrdp_tile_mask_set_all_ones(g_hbrdp.clients[i].dirty_tiles);
       }
