@@ -1,0 +1,71 @@
+HobbyOS xserver patch: guard busfault_* calls in Xext/shm.c with #ifdef BUSFAULT.
+With XTRANS_SEND_FDS enabled (for DRI3/Present + MIT-SHM 1.2 fd passing) and
+BUSFAULT disabled on HobbyOS (no si_addr in siginfo_t), Xext/shm.c previously
+referenced undeclared busfault_register_mmap/busfault_unregister. When BUSFAULT
+is not enabled, keep shmdesc->busfault = NULL and rely on sealed memfd / valid
+fd sizing.
+
+--- a/Xext/shm.c
++++ b/Xext/shm.c
+@@ -446,8 +446,10 @@
+         return TRUE;
+ #if SHM_FD_PASSING
+     if (shmdesc->is_fd) {
++#ifdef BUSFAULT
+         if (shmdesc->busfault)
+             busfault_unregister(shmdesc->busfault);
++#endif
+         munmap(shmdesc->addr, shmdesc->size);
+     } else
+ #endif
+@@ -1138,6 +1140,7 @@
+ 
+ #ifdef SHM_FD_PASSING
+ 
++#ifdef BUSFAULT
+ static void
+ ShmBusfaultNotify(void *context)
+ {
+@@ -1149,6 +1152,7 @@
+     shmdesc->busfault = NULL;
+     FreeResource (shmdesc->resource, RT_NONE);
+ }
++#endif
+ 
+ static int
+ ProcShmAttachFd(ClientPtr client)
+@@ -1196,12 +1200,16 @@
+     shmdesc->size = statb.st_size;
+     shmdesc->resource = stuff->shmseg;
+ 
++#ifdef BUSFAULT
+     shmdesc->busfault = busfault_register_mmap(shmdesc->addr, shmdesc->size, ShmBusfaultNotify, shmdesc);
+     if (!shmdesc->busfault) {
+         munmap(shmdesc->addr, shmdesc->size);
+         free(shmdesc);
+         return BadAlloc;
+     }
++#else
++    shmdesc->busfault = NULL;
++#endif
+ 
+     shmdesc->next = Shmsegs;
+     Shmsegs = shmdesc;
+@@ -1312,13 +1320,17 @@
+     shmdesc->writable = !stuff->readOnly;
+     shmdesc->size = stuff->size;
+ 
++#ifdef BUSFAULT
+     shmdesc->busfault = busfault_register_mmap(shmdesc->addr, shmdesc->size, ShmBusfaultNotify, shmdesc);
+     if (!shmdesc->busfault) {
+         close(fd);
+         munmap(shmdesc->addr, shmdesc->size);
+         free(shmdesc);
+         return BadAlloc;
+     }
++#else
++    shmdesc->busfault = NULL;
++#endif
+ 
+     shmdesc->next = Shmsegs;
+     Shmsegs = shmdesc;

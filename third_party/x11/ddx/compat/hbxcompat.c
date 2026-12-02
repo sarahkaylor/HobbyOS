@@ -148,3 +148,27 @@ __attribute__((weak)) int shmctl(int shmid, int cmd, struct shmid_ds *buf)
 {
     return (int) hb_shm_ret(hb_shm_sys(3, (long) shmid, (long) cmd, (long) buf));
 }
+
+/* dup(2): declared in <unistd.h> and implemented in both x64 & ARM64 kernels
+ * at SYS_DUP (34), used by hbdri3.c to pin PRIME DMA-BUF and memfd handles. */
+#define HB_SYS_DUP 34
+__attribute__((weak)) int dup(int oldfd)
+{
+#ifdef __x86_64__
+    long ret;
+    register long rdi __asm__("rdi") = (long) oldfd;
+    __asm__ volatile("syscall\n"
+                     : "=a"(ret)
+                     : "a"((long) HB_SYS_DUP), "r"(rdi)
+                     : "rcx", "r11", "memory");
+    return (int) hb_shm_ret(ret);
+#else
+    register long x8 __asm__("x8") = HB_SYS_DUP;
+    register long x0 __asm__("x0") = (long) oldfd;
+    __asm__ volatile("svc #0\n"
+                     : "=r"(x0)
+                     : "r"(x8), "r"(x0)
+                     : "memory");
+    return (int) hb_shm_ret(x0);
+#endif
+}

@@ -45,7 +45,6 @@ static constexpr uint32_t PCI_DEV_ID_SHIFT     = 16U;
 static constexpr uint8_t  PCI_CFG_VENDOR_ID    = 0x00U;
 static constexpr uint8_t  PCI_CFG_COMMAND      = 0x04U;
 static constexpr uint8_t  PCI_CFG_STATUS       = 0x06U;
-static constexpr uint8_t  PCI_CFG_REVISION_ID  = 0x08U;
 static constexpr uint8_t  PCI_CFG_CLASS_REV    = 0x08U;
 static constexpr uint8_t  PCI_CFG_HEADER_TYPE  = 0x0EU;
 static constexpr uint8_t  PCI_CFG_BAR0         = 0x10U;

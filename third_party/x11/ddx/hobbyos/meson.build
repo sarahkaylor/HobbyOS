@@ -4,6 +4,7 @@
 srcs = [
     'hbscreen.c',
     'hbinput.c',
+    'hbdri3.c',
     '../../mi/miinitext.c',
     '../../mi/miinitext.h',
 ]
@@ -12,7 +13,7 @@ hobbyos_server = executable(
     'Xhobby',
     srcs,
     include_directories: [inc, include_directories('../../miext/shadow')],
-    dependencies: common_dep,
+    dependencies: [common_dep, xshmfence_dep],
     link_with: [
         libxserver_main,
         libxserver_fb,
