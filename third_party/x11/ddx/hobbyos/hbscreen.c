@@ -863,6 +863,11 @@ hbOwnershipPoll(void *blockData, void *timeout)
     ScreenPtr pDesktop, pGame;
     WindowPtr pWin;
 
+    /* Flush queued PresentCompleteNotify / PresentIdleNotify / input replies
+     * BEFORE shadowBlockHandler() calls SYS_FLUSH_FB_RECTS so Chrome/Mesa wake
+     * and begin frame N+1 in parallel with HBRDP/BGA flush. Zero-cost fast
+     * path inside FlushAllOutput() when NewOutputPending is FALSE. */
+    FlushAllOutput();
     hbScanoutPoll();
     if (screenInfo.numScreens < 2)
         return;

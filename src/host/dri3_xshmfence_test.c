@@ -240,58 +240,135 @@ static void test_glx_wire_contract(void)
 }
 
 /*
- * 5. Present 60 Hz vblank UST/MSC pacing grid contract (matches hbdri3.c):
- *    - Floor-aligned (ust, msc) eliminates the old mid-frame rounding bug
- *      where requesting cur_msc + 1 at now = k*16667 + 9000 us slept ~24 ms.
- *    - Delay rounds to nearest ms (<=500 us fires immediately) and notification
- *      clamps msc >= target_msc on timer jitter.
+ * 5. Present exact 60.0000 Hz rational UST/MSC pacing & monotonic watermark
+ *    contract (matches third_party/x11/ddx/hobbyos/hbdri3.c):
+ *    - Exact Galois pair: UsToMsc(t) >= m  <==>  t >= MscToUst(m), zero drift.
+ *    - Floor-ms delay guarantees poll() deadline never overshoots target_ust.
+ *    - Monotonic watermark never returns future UST (> now_us), never steps
+ *      MSC backward after an early timer wakeup, and preserves delta_msc==0 =>
+ *      delta_ust==0.
  */
-static void test_present_vblank_pacing(void)
+struct host_present_state {
+    uint64_t last_msc;
+    uint64_t last_ust;
+    int      has_vblank;
+};
+
+static uint64_t host_us_to_msc(uint64_t us)
 {
-    const uint64_t INTERVAL = 16667ULL;
+    uint64_t secs = us / 1000000ULL;
+    uint64_t rem  = us % 1000000ULL;
+    return secs * 60ULL + (rem * 60ULL) / 1000000ULL;
+}
 
-    /* At k*16667 + 9000 us (past mid-frame): msc must still be k, ust = k*16667,
-     * and requesting cur_msc + 1 must sleep ~8 ms (NEVER ~24 ms!). */
-    uint64_t k = 100ULL;
-    uint64_t now = k * INTERVAL + 9000ULL;
-    uint64_t cur_msc = now / INTERVAL;
-    uint64_t cur_ust = cur_msc * INTERVAL;
-    assert(cur_msc == k);
-    assert(cur_ust == k * INTERVAL);
+static uint64_t host_msc_to_ust(uint64_t msc)
+{
+    uint64_t secs = msc / 60ULL;
+    uint64_t rem  = msc % 60ULL;
+    if (secs > (UINT64_MAX - 1000000ULL) / 1000000ULL)
+        return UINT64_MAX;
+    return secs * 1000000ULL + (rem * 1000000ULL + 59ULL) / 60ULL;
+}
 
-    uint64_t target_msc = cur_msc + 1ULL;
-    uint64_t target_ust = target_msc * INTERVAL;
-    uint64_t rem_us = target_ust - now; /* 7667 us */
-    uint64_t delay_ms = (rem_us + 500ULL) / 1000ULL;
-    assert(rem_us == 7667ULL);
-    assert(delay_ms == 8ULL);
+static uint64_t host_vblank_delay_ms(uint64_t now_us, uint64_t target_msc)
+{
+    uint64_t target_ust = host_msc_to_ust(target_msc);
+    if (target_ust <= now_us)
+        return 0ULL;
+    uint64_t delay_ms = (target_ust - now_us) / 1000ULL;
+    if (delay_ms > (uint64_t)(INT32_MAX - 1000))
+        delay_ms = (uint64_t)(INT32_MAX - 1000);
+    return delay_ms;
+}
 
-    /* Across every phase in [0, 16666] us of frame k, target cur_msc+1 is
-     * strictly bounded in [0, 17] ms and average interval over 120 frames
-     * stays pinned at 60 Hz. */
-    for (uint64_t phase = 0; phase < INTERVAL; phase += 333ULL) {
-        uint64_t t = k * INTERVAL + phase;
-        uint64_t m = t / INTERVAL;
-        assert(m == k);
-        uint64_t next_ust = (m + 1ULL) * INTERVAL;
-        uint64_t d_ms = (next_ust - t + 500ULL) / 1000ULL;
-        assert(d_ms <= 17ULL);
+static void host_present_stamp(struct host_present_state *st, uint64_t now_us,
+                               uint64_t min_msc, uint64_t *ust_out,
+                               uint64_t *msc_out)
+{
+    uint64_t cur_msc = host_us_to_msc(now_us);
+    uint64_t msc = (cur_msc >= min_msc) ? cur_msc : min_msc;
+
+    if (st->has_vblank && msc <= st->last_msc) {
+        *msc_out = st->last_msc;
+        *ust_out = st->last_ust;
+        return;
     }
 
-    /* <= 500 us remaining fires immediately (delay_ms == 0) with msc clamped
-     * up to target_msc and grid-aligned ust. */
-    uint64_t near_edge = (k + 1ULL) * INTERVAL - 300ULL;
-    assert(((k + 1ULL) * INTERVAL - near_edge + 500ULL) / 1000ULL == 0ULL);
-    uint64_t notify_msc = near_edge / INTERVAL;
-    if (notify_msc < k + 1ULL)
-        notify_msc = k + 1ULL;
-    assert(notify_msc == k + 1ULL);
-    assert(notify_msc * INTERVAL == (k + 1ULL) * INTERVAL);
+    uint64_t ust = host_msc_to_ust(msc);
+    if (ust > now_us)
+        ust = now_us;
+    if (st->has_vblank && ust < st->last_ust)
+        ust = st->last_ust;
+
+    st->last_msc = msc;
+    st->last_ust = ust;
+    st->has_vblank = 1;
+    *msc_out = msc;
+    *ust_out = ust;
+}
+
+static void test_present_vblank_pacing(void)
+{
+    /* Exact rational Galois connection & zero cumulative drift over 60 seconds */
+    assert(host_msc_to_ust(0ULL) == 0ULL);
+    assert(host_msc_to_ust(60ULL) == 1000000ULL);
+    assert(host_msc_to_ust(3600ULL) == 60000000ULL);
+    for (uint64_t m = 0; m <= 600; m++) {
+        uint64_t u = host_msc_to_ust(m);
+        assert(host_us_to_msc(u) == m);
+        if (m > 0)
+            assert(host_us_to_msc(u - 1ULL) == m - 1ULL);
+    }
+
+    /* Floor-ms delay never overshoots target_ust across every phase in frame k */
+    uint64_t k = 100ULL;
+    uint64_t frame_start = host_msc_to_ust(k);
+    uint64_t frame_end = host_msc_to_ust(k + 1ULL);
+    for (uint64_t t = frame_start; t < frame_end; t += 137ULL) {
+        assert(host_us_to_msc(t) == k);
+        assert(host_msc_to_ust(host_us_to_msc(t)) <= t);
+        uint64_t d_ms = host_vblank_delay_ms(t, k + 1ULL);
+        assert(d_ms <= 16ULL);
+        assert(t + d_ms * 1000ULL <= frame_end);
+        assert(frame_end - (t + d_ms * 1000ULL) < 1000ULL);
+    }
+
+    /* Sub-ms remainder fires immediately (delay_ms == 0) */
+    assert(host_vblank_delay_ms(frame_end - 999ULL, k + 1ULL) == 0ULL);
+    assert(host_vblank_delay_ms(frame_end - 1000ULL, k + 1ULL) == 1ULL);
+
+    /* Monotonic watermark: early wakeup never emits future UST or backward MSC */
+    struct host_present_state st = {0, 0, 0};
+    uint64_t ust = 0, msc = 0;
+
+    /* Initial GetUstMsc mid-frame k */
+    uint64_t t0 = frame_start + 5000ULL;
+    host_present_stamp(&st, t0, 0ULL, &ust, &msc);
+    assert(msc == k && ust == frame_start && ust <= t0);
+
+    /* Timer wakes 400 us early for target k+1: ust clamped to now_us (never future) */
+    uint64_t t_early = frame_end - 400ULL;
+    host_present_stamp(&st, t_early, k + 1ULL, &ust, &msc);
+    assert(msc == k + 1ULL);
+    assert(ust == t_early && ust <= t_early);
+
+    /* Follow-up GetUstMsc 100 us later (still < frame_end): NO backward jump! */
+    uint64_t ust2 = 0, msc2 = 0;
+    host_present_stamp(&st, t_early + 100ULL, 0ULL, &ust2, &msc2);
+    assert(msc2 == k + 1ULL && ust2 == ust);
+
+    /* Follow-up GetUstMsc after frame_end (same MSC k+1): immutable UST for same MSC */
+    host_present_stamp(&st, frame_end + 300ULL, 0ULL, &ust2, &msc2);
+    assert(msc2 == k + 1ULL && ust2 == ust);
+
+    /* Next frame k+2 wakes 250 us late: snaps to exact grid ust <= now, > prev */
+    uint64_t f2 = host_msc_to_ust(k + 2ULL);
+    host_present_stamp(&st, f2 + 250ULL, k + 2ULL, &ust2, &msc2);
+    assert(msc2 == k + 2ULL && ust2 == f2 && ust2 <= f2 + 250ULL && ust2 > ust);
 
     /* Overflow clamp for UINT64_MAX target_msc */
-    uint64_t big_msc = UINT64_MAX;
-    uint64_t big_ust = (big_msc > UINT64_MAX / INTERVAL) ? UINT64_MAX : big_msc * INTERVAL;
-    assert(big_ust == UINT64_MAX);
+    assert(host_msc_to_ust(UINT64_MAX) == UINT64_MAX);
+    assert(host_vblank_delay_ms(t0, UINT64_MAX) == (uint64_t)(INT32_MAX - 1000));
 
     printf("[PASS] test_present_vblank_pacing\n");
 }

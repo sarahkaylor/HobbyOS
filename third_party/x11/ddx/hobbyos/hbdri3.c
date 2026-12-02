@@ -80,6 +80,9 @@ typedef struct {
     DestroyPixmapProcPtr origDestroyPixmap;
     CloseScreenProcPtr   origCloseScreen;
     struct xorg_list     vblanks;
+    uint64_t             last_msc;
+    uint64_t             last_ust;
+    Bool                 has_vblank;
 } HbDri3ScreenPrivRec, *HbDri3ScreenPrivPtr;
 
 typedef struct {
@@ -90,7 +93,7 @@ typedef struct {
     OsTimerPtr       timer;
 } HbPresentVblankRec, *HbPresentVblankPtr;
 
-#define HB_PRESENT_INTERVAL_US 16667ULL /* 60 Hz vblank pacing */
+#define HB_PRESENT_REFRESH_HZ 60ULL /* exact 60.0000 Hz rational grid */
 
 static DevPrivateKeyRec hbDri3PixmapKey;
 static DevPrivateKeyRec hbDri3ScreenKey;
@@ -467,20 +470,30 @@ hbPresentGetCrtc(WindowPtr window)
     return rr->crtcs[0];
 }
 
+/* Exact rational 60.0000 Hz Galois pair:
+ *   hbPresentUsToMsc(t) >= msc  <==>  t >= hbPresentMscToUst(msc)
+ * guaranteeing MscToUst(UsToMsc(now)) <= now (never future) and
+ * UsToMsc(MscToUst(msc)) == msc (zero cumulative drift over any uptime). */
+static inline uint64_t
+hbPresentUsToMsc(uint64_t us)
+{
+    uint64_t secs = us / 1000000ULL;
+    uint64_t rem  = us % 1000000ULL;
+
+    return secs * HB_PRESENT_REFRESH_HZ +
+           (rem * HB_PRESENT_REFRESH_HZ) / 1000000ULL;
+}
+
 static inline uint64_t
 hbPresentMscToUst(uint64_t msc)
 {
-    return (msc > UINT64_MAX / HB_PRESENT_INTERVAL_US)
-               ? UINT64_MAX
-               : msc * HB_PRESENT_INTERVAL_US;
-}
+    uint64_t secs = msc / HB_PRESENT_REFRESH_HZ;
+    uint64_t rem  = msc % HB_PRESENT_REFRESH_HZ;
 
-static inline void
-hbPresentCalcUstMsc(uint64_t now_us, CARD64 *ust, CARD64 *msc)
-{
-    uint64_t cur_msc = now_us / HB_PRESENT_INTERVAL_US;
-    *msc = cur_msc;
-    *ust = cur_msc * HB_PRESENT_INTERVAL_US;
+    if (secs > (UINT64_MAX - 1000000ULL) / 1000000ULL)
+        return UINT64_MAX;
+    return secs * 1000000ULL +
+           (rem * 1000000ULL + HB_PRESENT_REFRESH_HZ - 1ULL) / HB_PRESENT_REFRESH_HZ;
 }
 
 static inline uint64_t
@@ -492,17 +505,109 @@ hbPresentVblankDelayMs(uint64_t now_us, uint64_t target_msc)
     if (target_ust <= now_us)
         return 0ULL;
     rem_us = target_ust - now_us;
-    delay_ms = (rem_us + 500ULL) / 1000ULL;
-    if (delay_ms > (uint64_t)UINT32_MAX)
-        delay_ms = (uint64_t)UINT32_MAX;
+    /* Floor to whole ms so kernel poll() deadline (now_us + delay_ms * 1000)
+     * never overshoots target_ust; sub-ms remainders (<1000 us) fire now. */
+    delay_ms = rem_us / 1000ULL;
+    /* Keep well below INT32_MAX so WaitFor.c signed int timeouts never wrap. */
+    if (delay_ms > (uint64_t)(INT32_MAX - 1000))
+        delay_ms = (uint64_t)(INT32_MAX - 1000);
     return delay_ms;
+}
+
+/* Compute strictly monotonic (ust, msc) with ust <= now_us always (never
+ * emitting future timestamps or backward MSC jumps when a timer wakes slightly
+ * before target_ust) and one immutable UST per MSC (delta_msc == 0 => delta_ust == 0). */
+static void
+hbPresentStamp(HbDri3ScreenPrivPtr sp, uint64_t now_us, uint64_t min_msc,
+               CARD64 *ust_out, CARD64 *msc_out)
+{
+    uint64_t cur_msc = hbPresentUsToMsc(now_us);
+    uint64_t msc = (cur_msc >= min_msc) ? cur_msc : min_msc;
+    uint64_t ust;
+
+    if (sp && sp->has_vblank && msc <= sp->last_msc) {
+        *msc_out = sp->last_msc;
+        *ust_out = sp->last_ust;
+        return;
+    }
+
+    ust = hbPresentMscToUst(msc);
+    if (ust > now_us)
+        ust = now_us;
+    if (sp && sp->has_vblank && ust < sp->last_ust)
+        ust = sp->last_ust;
+
+    if (sp) {
+        sp->last_msc = msc;
+        sp->last_ust = ust;
+        sp->has_vblank = TRUE;
+    }
+    *msc_out = msc;
+    *ust_out = ust;
+}
+
+/* Opt-in Present vblank profiler (HB_PRESPROF=1); zero cost when unset. */
+static void
+hbPresentProfSample(Bool queued, uint64_t target_msc, uint64_t now_us,
+                    uint64_t exec_us)
+{
+    static int presprof = -1;
+    static uint64_t n, n_q, n_immed, n_early, n_late;
+    static int64_t err_sum_us, err_min_us, err_max_us;
+    static uint64_t exec_sum_us, exec_max_us, gap_sum_us, last_us;
+
+    if (presprof < 0) {
+        const char *e = getenv("HB_PRESPROF");
+        presprof = (e && e[0] == '1') ? 1 : 0;
+    }
+    if (!presprof)
+        return;
+
+    uint64_t target_ust = hbPresentMscToUst(target_msc);
+    int64_t err_us = (now_us >= target_ust)
+                         ? (int64_t)(now_us - target_ust)
+                         : -(int64_t)(target_ust - now_us);
+    if (n == 0) {
+        err_min_us = err_max_us = err_us;
+    } else {
+        if (err_us < err_min_us) err_min_us = err_us;
+        if (err_us > err_max_us) err_max_us = err_us;
+    }
+    n++;
+    if (queued) n_q++; else n_immed++;
+    if (err_us < 0) n_early++; else n_late++;
+    err_sum_us += err_us;
+    exec_sum_us += exec_us;
+    if (exec_us > exec_max_us) exec_max_us = exec_us;
+    if (last_us && now_us >= last_us)
+        gap_sum_us += now_us - last_us;
+    last_us = now_us;
+
+    if (n >= 64) {
+        fprintf(stderr,
+                "[HBP] n=%llu q=%llu im=%llu early=%llu late=%llu "
+                "err_us=%lld(%lld..%lld) exec_us=%llu(max=%llu) gap_us=%llu\n",
+                (unsigned long long)n, (unsigned long long)n_q,
+                (unsigned long long)n_immed, (unsigned long long)n_early,
+                (unsigned long long)n_late,
+                (long long)(err_sum_us / (int64_t)n),
+                (long long)err_min_us, (long long)err_max_us,
+                (unsigned long long)(exec_sum_us / n),
+                (unsigned long long)exec_max_us,
+                (unsigned long long)(gap_sum_us / n));
+        n = n_q = n_immed = n_early = n_late = 0;
+        err_sum_us = err_min_us = err_max_us = 0;
+        exec_sum_us = exec_max_us = gap_sum_us = 0;
+    }
 }
 
 static int
 hbPresentGetUstMsc(RRCrtcPtr crtc, CARD64 *ust, CARD64 *msc)
 {
-    (void)crtc;
-    hbPresentCalcUstMsc(GetTimeInMicros(), ust, msc);
+    HbDri3ScreenPrivPtr sp = (crtc && crtc->pScreen)
+                                 ? hbDri3ScreenPriv(crtc->pScreen)
+                                 : NULL;
+    hbPresentStamp(sp, GetTimeInMicros(), 0ULL, ust, msc);
     return Success;
 }
 
@@ -510,8 +615,11 @@ static CARD32
 hbPresentVblankTimer(OsTimerPtr timer, CARD32 time, void *arg)
 {
     HbPresentVblankPtr vb = (HbPresentVblankPtr)arg;
+    ScreenPtr pScreen = vb->screen;
+    HbDri3ScreenPrivPtr sp = pScreen ? hbDri3ScreenPriv(pScreen) : NULL;
     uint64_t event_id = vb->event_id;
     uint64_t target_msc = vb->target_msc;
+    uint64_t now, done_us;
     CARD64 ust = 0, msc = 0;
 
     (void)timer;
@@ -522,12 +630,12 @@ hbPresentVblankTimer(OsTimerPtr timer, CARD32 time, void *arg)
     TimerFree(vb->timer);
     free(vb);
 
-    hbPresentGetUstMsc(NULL, &ust, &msc);
-    if (msc < target_msc) {
-        msc = target_msc;
-        ust = hbPresentMscToUst(target_msc);
-    }
+    now = GetTimeInMicros();
+    hbPresentStamp(sp, now, target_msc, &ust, &msc);
     present_event_notify(event_id, ust, msc);
+    done_us = GetTimeInMicros();
+    hbPresentProfSample(TRUE, target_msc, now,
+                        done_us >= now ? done_us - now : 0ULL);
     return 0;
 }
 
@@ -550,12 +658,12 @@ hbPresentQueueVblank(RRCrtcPtr crtc, uint64_t event_id, uint64_t msc)
     delay_ms = hbPresentVblankDelayMs(now, msc);
     if (delay_ms == 0) {
         CARD64 cur_ust = 0, cur_msc = 0;
-        hbPresentCalcUstMsc(now, &cur_ust, &cur_msc);
-        if (cur_msc < msc) {
-            cur_msc = msc;
-            cur_ust = hbPresentMscToUst(msc);
-        }
+        uint64_t done_us;
+        hbPresentStamp(sp, now, msc, &cur_ust, &cur_msc);
         present_event_notify(event_id, cur_ust, cur_msc);
+        done_us = GetTimeInMicros();
+        hbPresentProfSample(FALSE, msc, now,
+                            done_us >= now ? done_us - now : 0ULL);
         return Success;
     }
 
@@ -600,10 +708,10 @@ hbPresentAbortVblank(RRCrtcPtr crtc, uint64_t event_id, uint64_t msc)
 static void
 hbPresentFlush(WindowPtr window)
 {
-    /* present_execute_copy() draws the damaged region into `window` via
-     * CopyArea onto pScreen's shadow pixmap; miext/shadow's block handler
-     * then copies only the damaged boxes to SYS_MAP_FB and flushes via
-     * SYS_FLUSH_FB_RECTS. Nothing extra to block on here. */
+    /* present_execute_copy() draws the damaged region directly into screen 0's
+     * mapped framebuffer (or shadow for :0.1); hbOwnershipPoll() flushes
+     * PresentCompleteNotify / PresentIdleNotify to clients before
+     * shadowBlockHandler() issues SYS_FLUSH_FB_RECTS. */
     (void)window;
 }
 
