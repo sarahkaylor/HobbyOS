@@ -768,8 +768,35 @@ int vfs_mount_info(int idx, struct vfs_mountinfo *out) {
 /* unified VFS path operations with cross-mount VFS_REDIRECT loop       */
 /* ==================================================================== */
 
+static int vfs_chroot_ok(const char *abs) {
+  struct process *cur = current_process();
+  if (!cur || !(cur->abi_flags & PROC_FLAG_LINUX_ABI)) return 1;
+  extern int linux_ns_has_chroot(struct process *p) __attribute__((weak));
+  extern int linux_ns_chroot_allows(struct process *p, const char *p_abs)
+      __attribute__((weak));
+  if (!linux_ns_has_chroot || !linux_ns_has_chroot(cur)) return 1;
+  if (!linux_ns_chroot_allows) return 1;
+  return linux_ns_chroot_allows(cur, abs);
+}
+
 static int vfs_redirect_step(char *cur_abs, const char *redir) {
   if (!redir || !redir[0]) return -EIO;
+  struct process *cur = current_process();
+  if (cur && (cur->abi_flags & PROC_FLAG_LINUX_ABI)) {
+    extern int linux_ns_has_chroot(struct process *p) __attribute__((weak));
+    extern int linux_ns_chroot_symlink(struct process *p,
+                                       const char *link_host_path,
+                                       const char *target, char *out, int cap)
+        __attribute__((weak));
+    if (linux_ns_has_chroot && linux_ns_has_chroot(cur) &&
+        linux_ns_chroot_symlink) {
+      char next[VFS_PATH_MAX];
+      int cr = linux_ns_chroot_symlink(cur, cur_abs, redir, next, sizeof next);
+      if (cr != 0) return cr;
+      v_strcpy(cur_abs, VFS_PATH_MAX, next);
+      return 0;
+    }
+  }
   char next[VFS_PATH_MAX];
   if (vfs_abs_path(redir, next, sizeof next) != 0) return -ENAMETOOLONG;
   v_strcpy(cur_abs, VFS_PATH_MAX, next);
@@ -780,6 +807,7 @@ int vfs_open(const char *path, int flags, int mode, struct file *f) {
   if (!path || !f) return -EINVAL;
   char cur_abs[VFS_PATH_MAX];
   if (vfs_abs_path(path, cur_abs, sizeof cur_abs) != 0) return -ENAMETOOLONG;
+  if (!vfs_chroot_ok(cur_abs)) return -ENOENT;
 
   for (int hop = 0; hop < VFS_MAX_SYMLINK_HOPS; hop++) {
     const char *rel = 0;
@@ -818,6 +846,7 @@ int vfs_stat(const char *path, int follow, struct k_stat *st) {
   if (!path || !st) return -EINVAL;
   char cur_abs[VFS_PATH_MAX];
   if (vfs_abs_path(path, cur_abs, sizeof cur_abs) != 0) return -ENAMETOOLONG;
+  if (!vfs_chroot_ok(cur_abs)) return -ENOENT;
 
   for (int hop = 0; hop < VFS_MAX_SYMLINK_HOPS; hop++) {
     const char *rel = 0;
@@ -851,6 +880,7 @@ int vfs_access(const char *path, int mode, int follow) {
   if (!path) return -EINVAL;
   char cur_abs[VFS_PATH_MAX];
   if (vfs_abs_path(path, cur_abs, sizeof cur_abs) != 0) return -ENAMETOOLONG;
+  if (!vfs_chroot_ok(cur_abs)) return -ENOENT;
 
   for (int hop = 0; hop < VFS_MAX_SYMLINK_HOPS; hop++) {
     const char *rel = 0;
@@ -907,6 +937,7 @@ int vfs_chdir(const char *path, char *out_new_cwd, int cap) {
   if (!path || !out_new_cwd || cap <= 0) return -1;
   char cur_abs[VFS_PATH_MAX];
   if (vfs_abs_path(path, cur_abs, sizeof cur_abs) != 0) return -1;
+  if (!vfs_chroot_ok(cur_abs)) return -1;
 
   for (int hop = 0; hop < VFS_MAX_SYMLINK_HOPS; hop++) {
     const char *rel = 0;
@@ -953,6 +984,7 @@ int vfs_unlink(const char *path) {
   if (!path) return -EINVAL;
   char cur_abs[VFS_PATH_MAX];
   if (vfs_abs_path(path, cur_abs, sizeof cur_abs) != 0) return -1;
+  if (!vfs_chroot_ok(cur_abs)) return -1;
 
   for (int hop = 0; hop < VFS_MAX_SYMLINK_HOPS; hop++) {
     const char *rel = 0;
@@ -980,6 +1012,7 @@ int vfs_rmdir(const char *path) {
   if (!path) return -ENOENT;
   char cur_abs[VFS_PATH_MAX];
   if (vfs_abs_path(path, cur_abs, sizeof cur_abs) != 0) return -ENOENT;
+  if (!vfs_chroot_ok(cur_abs)) return -ENOENT;
 
   for (int hop = 0; hop < VFS_MAX_SYMLINK_HOPS; hop++) {
     const char *rel = 0;
@@ -1005,6 +1038,7 @@ int vfs_rename_flags(const char *oldp, const char *newp, int flags) {
   char abs_new[VFS_PATH_MAX];
   if (vfs_abs_path(oldp, abs_old, sizeof abs_old) != 0) return -1;
   if (vfs_abs_path(newp, abs_new, sizeof abs_new) != 0) return -1;
+  if (!vfs_chroot_ok(abs_old) || !vfs_chroot_ok(abs_new)) return -ENOENT;
 
   const char *rel_old = 0;
   const char *rel_new = 0;
@@ -1125,6 +1159,7 @@ int vfs_mkdir_mode(const char *path, int mode) {
   if (!path) return -EINVAL;
   char cur_abs[VFS_PATH_MAX];
   if (vfs_abs_path(path, cur_abs, sizeof cur_abs) != 0) return -ENAMETOOLONG;
+  if (!vfs_chroot_ok(cur_abs)) return -ENOENT;
 
   for (int hop = 0; hop < VFS_MAX_SYMLINK_HOPS; hop++) {
     const char *rel = 0;

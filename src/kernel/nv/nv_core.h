@@ -343,6 +343,8 @@ int  nv_sync_ioctl_handle_to_fd(struct process *p, struct nv_syncobj_table *t,
 int  nv_sync_ioctl_fd_to_handle(struct process *p, struct nv_syncobj_table *t,
                                 int fd, uint32_t flags, uint64_t point,
                                 uint32_t *handle_out);
+int  nv_sync_create_signaled_syncfile_fd(struct process *p, int *fd_out);
+int  nv_sync_is_valid_syncfile_fd(struct process *p, int fd);
 void nv_sync_fd_release(int kind, void *priv);
 void nv_sync_fd_poll(int kind, void *priv, int *r, int *w, int *e);
 const void *nv_sync_poll_key(void);

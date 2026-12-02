@@ -1684,8 +1684,16 @@ static void record_fb_regions(const struct fb_region_info_params *info,
 
   for (uint32_t i = 0; i < nr; i++) {
     const struct fb_region_info_entry *r = &info->fbRegion[i];
-    if (!r->reserved && !r->bProtected) {
-      uint64_t sz = (r->limit + 1ULL) - r->base;
+    if (!r->reserved && !r->bProtected && r->limit >= r->base) {
+      uint64_t sz = (r->limit - r->base) + 1ULL;
+      /* Ensure every usable region stays strictly below WPR2 / non-WPR heap
+       * (important on 48 GiB RTX 6000 Ada with ECC or multi-region layouts). */
+      if (heap_addr != 0ULL && r->base >= heap_addr)
+        continue;
+      if (heap_addr != 0ULL && sz > heap_addr - r->base)
+        sz = heap_addr - r->base;
+      if (sz == 0ULL)
+        continue;
       if (r->supportCompressed && r->supportISO) {
         g_nv_hw.fb_regions[g_nv_hw.fb_region_nr].base = r->base;
         g_nv_hw.fb_regions[g_nv_hw.fb_region_nr].size = sz;
@@ -1701,12 +1709,21 @@ static void record_fb_regions(const struct fb_region_info_params *info,
 
   if (best_size == 0 && last_usable >= 0) {
     const struct fb_region_info_entry *r = &info->fbRegion[last_usable];
-    best_base = r->base;
-    best_size = (r->limit + 1ULL) - r->base;
+    if (r->limit >= r->base && (heap_addr == 0ULL || r->base < heap_addr)) {
+      best_base = r->base;
+      best_size = (r->limit - r->base) + 1ULL;
+      if (heap_addr != 0ULL && best_size > heap_addr - best_base)
+        best_size = heap_addr - best_base;
+      if (best_size > 0ULL && g_nv_hw.fb_region_nr == 0U) {
+        g_nv_hw.fb_regions[0].base = best_base;
+        g_nv_hw.fb_regions[0].size = best_size;
+        g_nv_hw.fb_region_nr = 1U;
+      }
+    }
   }
 
   /* Ensure usable range stays strictly below WPR2 / non-WPR heap! */
-  if (best_base < heap_addr && best_base + best_size > heap_addr)
+  if (heap_addr != 0ULL && best_base < heap_addr && best_size > heap_addr - best_base)
     best_size = heap_addr - best_base;
 
   g_nv_hw.vram_usable_base = best_base;

@@ -39,6 +39,8 @@
 #include "errno.h"
 #include "linux_uname.h"   /* GB-016: linux_fill_utsname + linux_utsname_t */
 #include "linux_compat.h"  /* compat handler-table dispatch + [LCOMPAT] tracer */
+#include "linux_compat_ns.h"
+#include "linux_compat_seccomp.h"
 #include "ntsync.h"        /* C2-ntsync direct ioctl fast-path */
 #include "vfs.h"
 #include "vm.h"
@@ -337,7 +339,19 @@ static void compat_open(struct trap_frame *tf) {
     tf->regs[0] = (uint64_t)(int64_t)plen;
     return;
   }
-  const char *staged = compat_soname_staged(kpath);
+  int chrooted = (caller && linux_ns_has_chroot(caller));
+  char ch_abs[VFS_PATH_MAX];
+  const char *open_path = kpath;
+  if (chrooted) {
+    int cr = linux_ns_resolve_path(caller, -100 /* AT_FDCWD */, kpath, ch_abs,
+                                   sizeof ch_abs);
+    if (cr != 0) {
+      tf->regs[0] = (uint64_t)(int64_t)cr;
+      return;
+    }
+    open_path = ch_abs;
+  }
+  const char *staged = chrooted ? 0 : compat_soname_staged(kpath);
   /* cp/exec: open(2) with O_CLOEXEC must arm FD_CLOEXEC, exactly as the openat
      row does (l_fd_openat).  Without this a Linux program that opens through
      open(2) kept its close-on-exec fds open across execve (the CLOEXEC probe
@@ -346,7 +360,7 @@ static void compat_open(struct trap_frame *tf) {
      not open.  Wine's static preloader open(2)s "/lib64/ld-linux-x86-64.so.2"
      by its full path, and translating that to a cwd-relative "LD64.SO" made
      it ENOENT although the file is staged at exactly that path. */
-  int fd = file_open(caller, kpath, flags & ~02000000 /* O_CLOEXEC */);
+  int fd = file_open(caller, open_path, flags & ~02000000 /* O_CLOEXEC */);
   if (fd < 0 && staged)
     fd = file_open(caller, staged, flags & ~02000000);
   else
@@ -3169,7 +3183,8 @@ void sync_lower_handler_c(struct trap_frame *tf) {
    * CPUTIME clocks. */
   if (syscall_num == 228) {
     struct process *sc_fast = current_process();
-    if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI)) {
+    if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI) &&
+        !linux_seccomp_is_active(sc_fast)) {
       int clk = (int)tf->regs[5];
       uint64_t tp = tf->regs[4];
       if (tp && (clk == 1 || clk == 4 || clk == 6 || clk == 7 ||
@@ -3200,7 +3215,8 @@ void sync_lower_handler_c(struct trap_frame *tf) {
     /* Fast-path Linux sched_yield(24): pure voluntary no-op without
      * dispatch/FAT hooks (avoids starving main thread via schedule()). */
     struct process *sc_fast = current_process();
-    if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI)) {
+    if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI) &&
+        !linux_seccomp_is_active(sc_fast)) {
       if (sc_cpu < MAX_CPUS) cp_fast_cpu[sc_cpu].fast_24++;
       tf->regs[0] = 0;
       if (sc_cpu < MAX_CPUS) core_in_syscall_pc[sc_cpu].v = 0;
@@ -3211,7 +3227,8 @@ void sync_lower_handler_c(struct trap_frame *tf) {
      * zero linux_compat_dispatch/FAT flush overhead; falls through on slow/unmapped
      * buffers or invalid args). */
     struct process *sc_fast = current_process();
-    if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI)) {
+    if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI) &&
+        !linux_seccomp_is_active(sc_fast)) {
       int who = (int)(int64_t)tf->regs[5];
       uint64_t uru = tf->regs[4];
       if (uru && (who == 0 || who == -1 || who == 1)) {
@@ -3232,7 +3249,8 @@ void sync_lower_handler_c(struct trap_frame *tf) {
      * sc_arg copy, sys_ring, linux_compat_dispatch, FAT flush hooks, and
      * l_fd_ioctl switch while preserving in_sys/last_syscall for [THRW]. */
     struct process *sc_fast = current_process();
-    if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI)) {
+    if (sc_fast && (sc_fast->abi_flags & PROC_FLAG_LINUX_ABI) &&
+        !linux_seccomp_is_active(sc_fast)) {
       int fd = (int)(int64_t)tf->regs[5];
       uint32_t req = (uint32_t)tf->regs[4];
       if (((req >> 8) & 0xFFu) == 'N' && file_is_ntsync(sc_fast, fd)) {
@@ -3270,8 +3288,23 @@ void sync_lower_handler_c(struct trap_frame *tf) {
     }
   }
 
+  /* GB-014 (2026-10-21): route a Linux-ABI process by translating its syscall
+     NUMBER to the HobbyOS number, then falling through to the existing handlers.
+     Arguments need no shuffle: the archive layout is regs[0]=rax, [3]=rdx,
+     [4]=rsi, [5]=rdi, so Linux's (rdi,rsi,rdx) already lands where the HobbyOS
+     handlers read their first three arguments.
+     This was the last joint in the ELF chain: PROC_FLAG_LINUX_ABI had six
+     references in the whole tree and exactly one of them was an assignment, so
+     nothing ever routed on it. A musl write(1,...) arrived as number 1 -- which
+     collides with SYS_WRITE_CONSOLE, a different calling convention -- and exit
+     arrived as 60, which matched nothing. Measured consequence: a static-pie
+     probe ran, exited cleanly and printed nothing.
+     Unknown Linux numbers return -ENOSYS (38) rather than falling through to a
+     HobbyOS handler that would do something unrelated. */
   {
     struct process *lp = current_process();
+    /* On x86_64 Linux, syscall 255 is inotify_rm_watch; never short-circuit
+       PROC_FLAG_LINUX_ABI tasks before linux_compat_dispatch / seccomp! */
     if (syscall_num == 0xFF && !(lp && (lp->abi_flags & PROC_FLAG_LINUX_ABI))) {
       schedule(tf, 1);
       return;

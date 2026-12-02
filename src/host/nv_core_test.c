@@ -942,6 +942,52 @@ static void test_sync_and_syncobj(void) {
   printf("[PASS] test_sync_and_syncobj\n");
 }
 
+static void test_rtx6000_ada_ecc_and_dmabuf_abi(void) {
+  /* PCI ID constants */
+  assert(NV_VENDOR_NVIDIA == 0x10DEU);
+  assert(NV_DEV_AD102_RTX6000_ADA == 0x26B1U);
+  assert(NV_DEV_AD102_RTX4090 == 0x2684U);
+
+  /* LOCAL_MEM_RANGE decoding for 24/32/48 GiB non-ECC and 48 GiB ECC (45 GiB) */
+  uint32_t reg_48g     = (48U << 4) | 10U;
+  uint32_t reg_48g_ecc = reg_48g | (1U << 30);
+  uint32_t reg_24g     = (24U << 4) | 10U;
+  uint32_t reg_32g     = (32U << 4) | 10U;
+  assert(nv_decode_local_mem_range(reg_48g) == (48ULL << 30));
+  assert(nv_decode_local_mem_range(reg_48g_ecc) == (45ULL << 30));
+  assert(nv_decode_local_mem_range(reg_24g) == (24ULL << 30));
+  assert(nv_decode_local_mem_range(reg_32g) == (32ULL << 30));
+  assert(nv_decode_local_mem_range(0U) == 0ULL);
+
+  /* Multi-region 45 GiB ECC VRAM buddy simulation (2 disjoint usable regions) */
+  struct nv_fb_region ecc_regs[2] = {
+    { 0x0ULL, 16ULL << 30 },
+    { 17ULL << 30, 28ULL << 30 },
+  };
+  assert(nv_vram_init_regions(ecc_regs, 2U) == 0);
+  assert(nv_vram_total_bytes() == ((16ULL << 30) - NV_PAGE_64K) + (28ULL << 30));
+  uint64_t a1 = 0, a2 = 0;
+  assert(nv_vram_alloc(8ULL << 30, NV_PAGE_2M, &a1) == 0);
+  assert(nv_vram_alloc(8ULL << 30, NV_PAGE_2M, &a2) == 0);
+  assert(a1 != a2 && (a1 >= (17ULL << 30) || a2 >= (17ULL << 30)));
+  nv_vram_free(a1, 8ULL << 30);
+  nv_vram_free(a2, 8ULL << 30);
+  assert(nv_vram_used_bytes() == 0);
+  nv_vram_reset();
+
+  /* DMA-BUF ioctl ABI encodings & sync_file export helper */
+  assert(NV_DMA_BUF_IOCTL_SYNC == 0x40086200u);
+  assert(NV_DMA_BUF_IOCTL_EXPORT_SYNC_FILE == 0xC0086202u);
+  assert(NV_DMA_BUF_IOCTL_IMPORT_SYNC_FILE == 0x40086203u);
+
+  int sfd = -1;
+  assert(nv_sync_create_signaled_syncfile_fd(0, &sfd) == 0);
+  assert(sfd >= 0);
+  assert(nv_sync_is_valid_syncfile_fd(0, sfd) == 1);
+  assert(nv_sync_is_valid_syncfile_fd(0, -1) == 0);
+  printf("[PASS] test_rtx6000_ada_ecc_and_dmabuf_abi\n");
+}
+
 int main(void) {
   test_vram_buddy_48g();
   test_vram_buddy_4090_5090();
@@ -950,6 +996,7 @@ int main(void) {
   test_mmu_ver3_mixed_vram_pd4();
   test_mmu_ver3_rebar_bar1();
   test_sync_and_syncobj();
+  test_rtx6000_ada_ecc_and_dmabuf_abi();
   printf("ALL nv_core_test PASSED!\n");
   return 0;
 }

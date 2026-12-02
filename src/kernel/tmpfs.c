@@ -426,6 +426,33 @@ restart:;
         }
         np[k] = 0;
         if (vfs_abs_path(np, abs, VFS_PATH_MAX) != 0) return -ENAMETOOLONG;
+        {
+          extern struct process *current_process(void);
+          extern int linux_ns_has_chroot(struct process *p) __attribute__((weak));
+          extern int linux_ns_chroot_symlink(struct process *p,
+                                             const char *link_host_path,
+                                             const char *t, char *out, int cap)
+              __attribute__((weak));
+          extern int linux_ns_chroot_allows(struct process *p, const char *p_abs)
+              __attribute__((weak));
+          struct process *cp = current_process();
+          if (cp && (cp->abi_flags & PROC_FLAG_LINUX_ABI) &&
+              linux_ns_has_chroot && linux_ns_has_chroot(cp)) {
+            if (tg[0] == '/' && linux_ns_chroot_symlink) {
+              char reroot[VFS_PATH_MAX];
+              int cr = linux_ns_chroot_symlink(cp, r->phys, abs, reroot,
+                                               sizeof reroot);
+              if (cr != 0) return cr;
+              for (int i = 0; i < VFS_PATH_MAX; i++) {
+                abs[i] = reroot[i];
+                if (!reroot[i]) break;
+              }
+            } else if (linux_ns_chroot_allows && !linux_ns_chroot_allows(cp, abs)) {
+              /* Relative symlink escaped chroot: clamp at chroot root. */
+              return -ENOENT;
+            }
+          }
+        }
         goto restart;
       }
       r->parent = cur;

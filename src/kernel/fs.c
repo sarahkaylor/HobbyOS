@@ -24,6 +24,7 @@
 #include "tmpfs.h" /* cp/sys: the compat /tmp */
 #include "arch/cpu.h" /* C1-k6: get_cpuid for the per-CPU poll cap */
 #include "linux_snd.h" /* C4-audio: /dev/snd ALSA nodes */
+#include "linux_compat_sysfs_drm.h" /* Gate C7: /sys/dev/char/226:* DRM PCI discovery */
 #include "nv_drm.h"    /* AD102 DRM /dev/dri/{renderD128,card0} */
 #include "virtio_snd.h"
 #include "hbrdp.h"
@@ -1028,8 +1029,20 @@ static int proc_cpuinfo_block(uint32_t idx, uint32_t ncpu, char *out, int cap) {
 static int file_read_procinfo(struct process *cur, struct file *f, char *ubuf,
                               int size) {
   if (!f || size <= 0) return 0;
-  int pr = linux_procfs_read(cur, f, ubuf, size);
-  if (pr >= 0) return pr;
+  {
+    extern int linux_compat_procfs_read(struct process *p, const char *path,
+                                        uint32_t *cursor, char *ubuf, int size)
+        __attribute__((weak));
+    if (linux_compat_procfs_read) {
+      int pr = linux_compat_procfs_read(current_process(), f->path,
+                                        &f->maps_cursor, ubuf, size);
+      if (pr >= 0) return pr;
+    }
+  }
+  {
+    int pr = linux_procfs_read(cur, f, ubuf, size);
+    if (pr >= 0) return pr;
+  }
   if (fs_streq(f->path, "/proc/cpuinfo")) {
     uint32_t ncpu = proc_cpu_count();
     uint32_t idx = f->maps_cursor >> 10;
@@ -1048,6 +1061,11 @@ static int file_read_procinfo(struct process *cur, struct file *f, char *ubuf,
     }
     f->maps_cursor = (idx << 10) | (off & 0x3FFu);
     return used;
+  }
+  int sr = linux_sysfs_drm_read(f->path, f->maps_cursor, ubuf, size);
+  if (sr >= 0) {
+    f->maps_cursor += (uint32_t)sr;
+    return sr;
   }
   char tmp[64];
   int len = proc_sysfs_render(f->path, tmp, (int)sizeof tmp);
@@ -1119,6 +1137,23 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
       fs_copy_path(f->path, filename);
   }
   f->maps_cursor = 0;
+
+  /* Defense-in-depth chroot confinement before virtual /dev or /proc shortcuts. */
+  struct process *caller_task = current_process();
+  if (caller_task && (caller_task->abi_flags & PROC_FLAG_LINUX_ABI)) {
+    extern int linux_ns_has_chroot(struct process *p) __attribute__((weak));
+    extern int linux_ns_chroot_allows(struct process *p, const char *abs)
+        __attribute__((weak));
+    if (linux_ns_has_chroot && linux_ns_has_chroot(caller_task)) {
+      const char *chk = f->path[0] ? f->path : filename;
+      if (!chk || !linux_ns_chroot_allows ||
+          !linux_ns_chroot_allows(caller_task, chk)) {
+        f->type = FILE_TYPE_EMPTY;
+        f->ref_count = 0;
+        return -ENOENT;
+      }
+    }
+  }
 
   /* GB-017: /dev/null and /dev/urandom are virtual device nodes served by
    * the file layer (independent of GB-014's syscall-table routing, per the
@@ -1265,6 +1300,7 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
       int dfd = fd_install(cur, f);
       if (dfd == -1) {
         if (f->type == FILE_TYPE_NTSYNC) ntsync_file_release(f); /* C2-ntsync */
+        else if (f->type == FILE_TYPE_DRM) nv_drm_file_release(f);
         else if (f->type == FILE_TYPE_HBRDP) {
           hbrdp_file_release(f->drm.priv);
           f->drm.priv = 0;
@@ -1306,19 +1342,37 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
     }
   }
 
-  /* Synthetic /proc, /sys/devices/system/{cpu,node}, and /etc/resolv.conf */
-  if (f->path[0] && (proc_info_is_file(f->path) ||
-                     linux_procfs_is_file(cur, f->path, flags))) {
-    if (flags & O_DIRECTORY) {
-      f->type = FILE_TYPE_EMPTY;
-      f->ref_count = 0;
-      return -ENOTDIR;
+  /* Synthetic /proc/cpuinfo, /sys/devices/system/{cpu,node}, sysfs DRM PCI
+     discovery files, Gate C1/C2 /proc + /etc/resolv.conf, and sandbox
+     /proc/self/{status,uid_map,gid_map,setgroups} + /proc/sys streams. */
+  {
+    extern int linux_compat_procfs_is_file(struct process *p, const char *path)
+        __attribute__((weak));
+    int is_lproc =
+        (f->path[0] && linux_compat_procfs_is_file &&
+         linux_compat_procfs_is_file(caller_task, f->path));
+    if (f->path[0] &&
+        (proc_info_is_file(f->path) || linux_sysfs_drm_is_file(f->path) ||
+         is_lproc || linux_procfs_is_file(cur, f->path, flags))) {
+      if (flags & O_DIRECTORY) {
+        f->type = FILE_TYPE_EMPTY;
+        f->ref_count = 0;
+        return -ENOTDIR;
+      }
+      f->type = FILE_TYPE_PROCINFO;
+      f->maps_cursor = 0;
+      int pifd = fd_install(cur, f);
+      if (pifd == -1) { f->type = FILE_TYPE_EMPTY; f->ref_count = 0; return -EMFILE; }
+      return pifd;
     }
-    f->type = FILE_TYPE_PROCINFO;
-    f->maps_cursor = 0;
-    int pifd = fd_install(cur, f);
-    if (pifd == -1) { f->type = FILE_TYPE_EMPTY; f->ref_count = 0; return -EMFILE; }
-    return pifd;
+  }
+  if (f->path[0] && linux_sysfs_drm_is_dir(f->path)) {
+    f->type = FILE_TYPE_DRIDIR;
+    f->dridir.cursor = 0;
+    f->open_flags = (uint32_t)flags;
+    int sdf = fd_install(cur, f);
+    if (sdf == -1) { f->type = FILE_TYPE_EMPTY; f->ref_count = 0; return -EMFILE; }
+    return sdf;
   }
 
   /* GB-020: virtual /proc/self/fd and /proc/<own-pid>/fd */
@@ -1330,6 +1384,20 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
     int pdfd = fd_install(cur, f);
     if (pdfd == -1) { f->type = FILE_TYPE_EMPTY; f->ref_count = 0; return -EMFILE; }
     return pdfd;
+  }
+
+  /* Virtual sandbox procfs directories (e.g. /proc/self/fdinfo, /proc/sys). */
+  {
+    extern int linux_compat_procfs_is_dir(struct process *p, const char *path)
+        __attribute__((weak));
+    if (f->path[0] && linux_compat_procfs_is_dir &&
+        linux_compat_procfs_is_dir(caller_task, f->path)) {
+      f->type = FILE_TYPE_PROCFD;
+      f->fat16.cursor = 0;
+      int pdfd = fd_install(cur, f);
+      if (pdfd == -1) { f->type = FILE_TYPE_EMPTY; f->ref_count = 0; return -EMFILE; }
+      return pdfd;
+    }
   }
 
   /* GB-020: O_DIRECTORY opens a directory fd (getdents64).  Route it before
@@ -1353,6 +1421,20 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
    * it that leaves /tmp hands back the redirected path, which then takes the
    * ext2 / FAT16 / NFS routes below. */
   /* Dispatch regular files & directories through the unified kernel VFS. */
+  if (cur && (cur->abi_flags & PROC_FLAG_LINUX_ABI)) {
+    extern int linux_cred_open_check(struct process *p, const char *abs_path,
+                                     int flags) __attribute__((weak));
+    if (linux_cred_open_check) {
+      int perm_rc = linux_cred_open_check(current_process(),
+                                          f->path[0] ? f->path : filename,
+                                          flags);
+      if (perm_rc != 0) {
+        f->type = FILE_TYPE_EMPTY;
+        f->ref_count = 0;
+        return perm_rc;
+      }
+    }
+  }
   int orc = vfs_open(f->path[0] ? f->path : filename, flags, mode, f);
   if (orc != 0) {
     f->vfs_mnt = 0;
@@ -1925,7 +2007,9 @@ int file_fail_errno(struct process *p, int fd) {
   int g = p->open_fds[fd];
   if (g < 0 || g >= MAX_GLOBAL_FILES) return EBADF;
   struct file *f = gfile(g);
-  if (f->type == FILE_TYPE_MEMFD || f->type == FILE_TYPE_TMPFS) return EPERM;
+  if (f->type == FILE_TYPE_MEMFD || f->type == FILE_TYPE_TMPFS ||
+      f->type == FILE_TYPE_PROCINFO)
+    return EPERM;
   return EBADF;
 }
 
@@ -2776,11 +2860,17 @@ int file_stat_fd(struct process *p, int fd, struct k_stat *st, int *errp) {
     k_stat_fill(st, K_DEV_SOCK, (unsigned long)g_fd + 1, K_S_IFSOCK | 0600, 0);
     return 0;
   case FILE_TYPE_PROCMAPS:
-  case FILE_TYPE_PROCINFO:
-    /* Linux reports procfs/sysfs text streams as 0444 regular files with
-       st_size 0; readers stream until EOF rather than size-gating. */
-    k_stat_fill(st, K_DEV_PROCFS, (unsigned long)g_fd + 1, K_S_IFREG | 0444, 0);
+  case FILE_TYPE_PROCINFO: {
+    /* Linux reports procfs/sysfs text streams as 0444 regular files; sysfs DRM
+       binary files (e.g. PCI config) report their exact byte size. */
+    uint32_t sm = K_S_IFREG | 0444;
+    uint64_t sino = (unsigned long)g_fd + 1;
+    int64_t ssz = 0;
+    if (f->type == FILE_TYPE_PROCINFO && f->path[0])
+      (void)linux_sysfs_drm_stat(f->path, 1, &sm, &sino, &ssz);
+    k_stat_fill(st, K_DEV_PROCFS, sino, sm, (long)ssz);
     return 0;
+  }
   case FILE_TYPE_PROCFD:
   case FILE_TYPE_PROCTASK:
     k_stat_fill(st, K_DEV_PROCFS, (unsigned long)g_fd + 1, K_S_IFDIR | 0555, 0);
@@ -2820,6 +2910,9 @@ int file_stat_fd(struct process *p, int fd, struct k_stat *st, int *errp) {
     } else if (f->drm.kind == NV_DRM_FD_CARD) {
       k_stat_fill(st, K_DEV_DEVFS, 225, K_S_IFCHR | 0666, 0);
       st->st_rdev = (226u << 8) | 0u;
+    } else if (f->drm.kind == NV_DRM_FD_PRIME) {
+      k_stat_fill(st, K_DEV_DEVFS, (unsigned long)g_fd + 0x200000, K_S_IFREG | 0600,
+                  (long)nv_drm_file_size(f));
     } else {
       k_stat_fill(st, K_DEV_DEVFS, (unsigned long)g_fd + 0x200000, 0600,
                   (long)nv_drm_file_size(f));
@@ -2889,6 +2982,10 @@ int file_getdents64(struct process *p, int fd, void *ubuf, int bufsize) {
   struct file *f = gfile(g_fd);
   FS_SLOT_CHECK(f);
   if (f->type == FILE_TYPE_DRIDIR) {
+    if (f->path[0] == '/' && f->path[1] == 's') {
+      int sr = linux_sysfs_drm_getdents64(f->path, &f->dridir.cursor, ubuf, bufsize);
+      if (sr >= 0) return sr;
+    }
     static const char *const dri_names[4] = { ".", "..", "card0", "renderD128" };
     static const uint8_t dri_types[4] = { 4, 4, 2, 2 }; /* DT_DIR, DT_CHR */
     int used = 0;
@@ -2919,6 +3016,31 @@ int file_getdents64(struct process *p, int fd, void *ubuf, int bufsize) {
   }
   if (f->type == FILE_TYPE_PROCFD) {
     if (!ubuf || bufsize <= 0) return -EINVAL;
+    if (!fs_streq(f->path, "/proc/self/fd")) {
+      /* Virtual empty procfs directory (e.g. /proc/self/fdinfo, /proc/sys). */
+      static const char *const dot_names[2] = { ".", ".." };
+      int used = 0;
+      int from = (int)f->fat16.cursor;
+      for (int q = from; q < 2 && used < bufsize; q++) {
+        const char *nm = dot_names[q];
+        int nl = (q == 0) ? 1 : 2;
+        int reclen = (19 + nl + 1 + 7) & ~7;
+        if (used + reclen > bufsize) break;
+        uint8_t *pb = (uint8_t *)ubuf + used;
+        uint64_t ino = 4090u + (uint64_t)q;
+        uint64_t off = (uint64_t)(q + 1);
+        for (int k = 0; k < 8; k++) pb[k] = (uint8_t)(ino >> (k * 8));
+        for (int k = 0; k < 8; k++) pb[8 + k] = (uint8_t)(off >> (k * 8));
+        pb[16] = (uint8_t)(reclen & 0xFF);
+        pb[17] = (uint8_t)((reclen >> 8) & 0xFF);
+        pb[18] = 4; /* DT_DIR */
+        for (int n = 0; n < nl; n++) pb[19 + n] = (uint8_t)nm[n];
+        pb[19 + nl] = 0;
+        used += reclen;
+        f->fat16.cursor = (uint32_t)(q + 1);
+      }
+      return used;
+    }
     /* /proc/<pid>/fd: list this process's open user fds (0..n).  Reuses the
        same dirent64 record layout the FAT16 path emits. */
     int used = 0;
@@ -3023,12 +3145,46 @@ int file_fd_is_devfb(struct process *p, int fd) {
 int file_stat_path_ex(struct process *p, const char *path, int follow,
                       struct k_stat *st, int *errp) {
   if (!path) { *errp = EINVAL; return -1; }
+  if (p && (p->abi_flags & PROC_FLAG_LINUX_ABI)) {
+    extern int linux_ns_has_chroot(struct process *p) __attribute__((weak));
+    extern int linux_ns_chroot_allows(struct process *p, const char *abs)
+        __attribute__((weak));
+    if (linux_ns_has_chroot && linux_ns_has_chroot(p)) {
+      if (!linux_ns_chroot_allows || !linux_ns_chroot_allows(p, path)) {
+        *errp = ENOENT;
+        return -1;
+      }
+    }
+  }
+  {
+    extern int linux_compat_procfs_is_file(struct process *p, const char *path)
+        __attribute__((weak));
+    extern int linux_compat_procfs_is_dir(struct process *p, const char *path)
+        __attribute__((weak));
+    if (linux_compat_procfs_is_file && linux_compat_procfs_is_file(p, path)) {
+      k_stat_fill(st, K_DEV_PROCFS, 6, K_S_IFREG | 0644, 0);
+      return 0;
+    }
+    if (linux_compat_procfs_is_dir && linux_compat_procfs_is_dir(p, path)) {
+      k_stat_fill(st, K_DEV_PROCFS, 7, K_S_IFDIR | 0555, 0);
+      return 0;
+    }
+  }
   /* M6 launch plumbing: the virtual maps file exists for access()/stat()
      (the host trace shows access("/proc/self/maps", F_OK) before the open). */
   if (fs_streq(path, "/proc/self/maps") ||
       linux_procfs_is_pid_maps(p, path)) {
     k_stat_fill(st, K_DEV_PROCFS, 1, K_S_IFREG | 0444, 0);
     return 0;
+  }
+  {
+    uint32_t sm = 0;
+    uint64_t sino = 0;
+    int64_t ssz = 0;
+    if (linux_sysfs_drm_stat(path, follow, &sm, &sino, &ssz)) {
+      k_stat_fill(st, K_DEV_PROCFS, sino, sm, (long)ssz);
+      return 0;
+    }
   }
   if (proc_info_is_file(path) || linux_procfs_is_file(p, path, 0)) {
     k_stat_fill(st, K_DEV_PROCFS, 4, K_S_IFREG | 0444, 0);
@@ -4009,6 +4165,24 @@ int file_write(struct process *cur, int fd, const void *buf, int size, struct tr
     return -EINVAL; /* writes to /dev/urandom are not supported (Linux EINVAL) */
   } else if (f->type == FILE_TYPE_HBRDP) {
     return -EINVAL; /* /dev/hbrdp uses ioctl + mmap */
+  } else if (f->type == FILE_TYPE_PROCINFO) {
+    extern int linux_compat_procfs_write(struct process *p, const char *path,
+                                         const void *buf, int size)
+        __attribute__((weak));
+    if (!linux_compat_procfs_write) return -EACCES;
+    if (size < 0) return -EINVAL;
+    if (size == 0) return 0;
+    char pstage[512];
+    int pn = size < (int)sizeof(pstage) ? size : (int)sizeof(pstage);
+    if (cur->as) {
+      if (vm_user_read(cur, (uint64_t)(uintptr_t)buf, pstage, (uint64_t)pn) != 0)
+        return -EFAULT;
+    } else {
+      const uint8_t *ub = (const uint8_t *)buf;
+      for (int i = 0; i < pn; i++) pstage[i] = (char)ub[i];
+    }
+    int pr = linux_compat_procfs_write(current_process(), f->path, pstage, pn);
+    return pr < 0 ? pr : size;
   } else if (f->type == FILE_TYPE_MEMFD) {
     ylock_acquire(&f->lock); /* cp/sys: memfd write grows its object */
     int mw = tmpfs_obj_write(f->memfd.obj, f->memfd.cursor, buf, size);
@@ -4893,7 +5067,8 @@ void *file_hbrdp_priv(struct process *p, int fd) {
   return f->type == FILE_TYPE_HBRDP ? f->drm.priv : 0;
 }
 
-int file_drm_install(struct process *cur, int kind, void *priv) {
+int file_drm_install_flags(struct process *cur, int kind, void *priv,
+                           int cloexec) {
   cur = process_group(cur);
   if (!cur || cur->num_open_fds >= MAX_OPEN_FDS) return -EMFILE;
   struct file *f = file_alloc();
@@ -4903,7 +5078,7 @@ int file_drm_install(struct process *cur, int kind, void *priv) {
   f->open_flags = 0x2; /* O_RDWR */
   f->path[0] = '\0';
   __atomic_store_n(&f->type, FILE_TYPE_DRM, __ATOMIC_RELEASE);
-  int ufd = fd_install_cloexec(cur, f, 1);
+  int ufd = fd_install_cloexec(cur, f, cloexec ? 1 : 0);
   if (ufd < 0) {
     f->drm.priv = 0;
     f->drm.kind = 0;
@@ -4912,6 +5087,10 @@ int file_drm_install(struct process *cur, int kind, void *priv) {
     return -EMFILE;
   }
   return ufd;
+}
+
+int file_drm_install(struct process *cur, int kind, void *priv) {
+  return file_drm_install_flags(cur, kind, priv, 1);
 }
 
 void *file_drm_priv(struct process *p, int fd, int *kind_out) {

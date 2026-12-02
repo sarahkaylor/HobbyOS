@@ -1,0 +1,33 @@
+HobbyOS xtrans patch: cap MAX_FDS at 16 to match HobbyOS's K_IPC_MAX_FDS
+(16) and K_IPC_CTRL_MAX (512 bytes) in src/include/ipc_proto.h.
+With MAX_FDS=128, Xtranssock.c passes a 528-byte SCM_RIGHTS control buffer
+to recvmsg(), which HobbyOS rejects with EINVAL (> 512). With MAX_FDS=16,
+CMSG_LEN(16 * sizeof(int)) is 80 bytes (<= 512), enabling full SCM_RIGHTS
+fd passing for DRI3 + Present + xshmfence. Also clamp SocketWritev() to
+MAX_FDS so queued fds cannot overflow the stack cmsgbuf.
+
+diff --git a/Xtranssock.c b/Xtranssock.c
+index 1111111..2222222 100644
+--- a/Xtranssock.c
++++ b/Xtranssock.c
+@@ -2090,7 +2090,11 @@ TRANS(SocketSendFdInvalid)(XtransConnInfo ciptr, int fd, int do_close)
+     return -1;
+ }
+ 
++#ifdef __hobbyos__
++#define MAX_FDS		16
++#else
+ #define MAX_FDS		128
++#endif
+ 
+ union fd_pass {
+ 	struct cmsghdr	cmsghdr;
+@@ -2204,6 +2208,8 @@ TRANS(SocketWritev) (XtransConnInfo ciptr, struct iovec *buf, int size)
+     {
+         union fd_pass           cmsgbuf;
+         int                     nfd = nFd(&ciptr->send_fds);
++        if (nfd > MAX_FDS)
++            nfd = MAX_FDS;
+         struct _XtransConnFd    *cf = ciptr->send_fds;
+         struct msghdr           msg = {
+             .msg_name = NULL,

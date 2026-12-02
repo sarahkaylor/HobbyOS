@@ -33,6 +33,7 @@
 #include "arch/trap.h"
 #include "errno.h"
 #include "fs.h"
+#include "linux_compat_ns.h"
 #include "linux_syscall.h"
 #include "process.h"
 #include "vfs.h"
@@ -163,29 +164,51 @@ static int l_misc_path(struct process *p, uint64_t uptr, char *kbuf,
   return l_copy_cstr(p, kbuf, uptr, cap);
 }
 
+static int l_misc_resolve(struct process *p, const char *path, char *abs,
+                          uint64_t cap) {
+  if (linux_ns_has_chroot(p))
+    return linux_ns_resolve_path(p, L_AT_FDCWD, path, abs, (int)cap);
+  int n = 0;
+  while (path[n]) {
+    if ((uint64_t)n >= cap - 1) return -ENAMETOOLONG;
+    abs[n] = path[n];
+    n++;
+  }
+  abs[n] = '\0';
+  return 0;
+}
+
 static int l_misc_unlink(struct process *p, struct trap_frame *tf) {
-  char path[256];
+  char path[256], resolved[VFS_PATH_MAX];
   int r = l_misc_path(p, l_arg(tf, 0), path, sizeof path);
   if (r != 0) return l_misc_ret(tf, r);
-  int rc = vfs_unlink(path);
+  r = l_misc_resolve(p, path, resolved, sizeof resolved);
+  if (r != 0) return l_misc_ret(tf, r);
+  int rc = vfs_unlink(resolved);
   return l_misc_ret(tf, rc < 0 ? -ENOENT : 0);
 }
 
 static int l_misc_rename(struct process *p, struct trap_frame *tf) {
-  char oldp[256], newp[256];
+  char oldp[256], newp[256], oldr[VFS_PATH_MAX], newr[VFS_PATH_MAX];
   int r = l_misc_path(p, l_arg(tf, 0), oldp, sizeof oldp);
   if (r != 0) return l_misc_ret(tf, r);
   r = l_misc_path(p, l_arg(tf, 1), newp, sizeof newp);
   if (r != 0) return l_misc_ret(tf, r);
-  int rc = vfs_rename(oldp, newp);
+  r = l_misc_resolve(p, oldp, oldr, sizeof oldr);
+  if (r != 0) return l_misc_ret(tf, r);
+  r = l_misc_resolve(p, newp, newr, sizeof newr);
+  if (r != 0) return l_misc_ret(tf, r);
+  int rc = vfs_rename(oldr, newr);
   return l_misc_ret(tf, rc < 0 ? -ENOENT : 0);
 }
 
 static int l_misc_rmdir(struct process *p, struct trap_frame *tf) {
-  char path[256];
+  char path[256], resolved[VFS_PATH_MAX];
   int r = l_misc_path(p, l_arg(tf, 0), path, sizeof path);
   if (r != 0) return l_misc_ret(tf, r);
-  int rc = vfs_rmdir(path);
+  r = l_misc_resolve(p, path, resolved, sizeof resolved);
+  if (r != 0) return l_misc_ret(tf, r);
+  int rc = vfs_rmdir(resolved);
   return l_misc_ret(tf, rc);
 }
 
@@ -209,23 +232,27 @@ static int l_misc_set_cwd(struct process *p, const char *abs) {
  *   /T2/Alpha.java:9: error: error while writing Alpha:
  *   could not create parent directories. */
 static int l_misc_mkdir(struct process *p, struct trap_frame *tf) {
-  char path[256];
+  char path[256], resolved[VFS_PATH_MAX];
   int r = l_misc_path(p, l_arg(tf, 0), path, sizeof path);
   if (r != 0) return l_misc_ret(tf, r);
-  return l_misc_ret(tf, file_mkdir_errno(p, path));
+  r = l_misc_resolve(p, path, resolved, sizeof resolved);
+  if (r != 0) return l_misc_ret(tf, r);
+  return l_misc_ret(tf, file_mkdir_errno(p, resolved));
 }
 
 static int l_misc_mkdirat(struct process *p, struct trap_frame *tf) {
   int dirfd = (int)l_argi(tf, 0);
   uint64_t upath = l_arg(tf, 1);
-  char path[256];
+  char path[256], resolved[VFS_PATH_MAX];
   int r = l_misc_path(p, upath, path, sizeof path);
   if (r != 0) return l_misc_ret(tf, r);
   /* Relative paths are resolved against the cwd by l_misc_path; a path that
    * is relative to some other directory fd is refused rather than silently
    * created in the wrong place. */
   if (path[0] != '/' && dirfd != -100 /* AT_FDCWD */) return l_misc_ret(tf, -EINVAL);
-  return l_misc_ret(tf, file_mkdir_errno(p, path));
+  r = l_misc_resolve(p, path, resolved, sizeof resolved);
+  if (r != 0) return l_misc_ret(tf, r);
+  return l_misc_ret(tf, file_mkdir_errno(p, resolved));
 }
 
 static int l_misc_chdir(struct process *p, struct trap_frame *tf) {
@@ -236,27 +263,38 @@ static int l_misc_chdir(struct process *p, struct trap_frame *tf) {
   struct process *grp = process_group(p);
   char new_cwd[VFS_PATH_MAX];
   if (!grp) return l_misc_ret(tf, -EINVAL);
-  /* cp/sys: the compat /tmp.  A symlink there that leaves /tmp continues
-     with the redirected path through the VFS below. */
-  {
-    char abs[VFS_PATH_MAX];
-    if (path[0] == '\0') return l_misc_ret(tf, -ENOENT);
+  if (path[0] == '\0') return l_misc_ret(tf, -ENOENT);
+  char abs[VFS_PATH_MAX];
+  if (linux_ns_has_chroot(p)) {
+    r = linux_ns_resolve_path(p, L_AT_FDCWD, path, abs, sizeof abs);
+    if (r != 0) return l_misc_ret(tf, r);
+  } else {
     if (vfs_abs_path(path, abs, sizeof abs) != 0)
       return l_misc_ret(tf, -ENAMETOOLONG);
-    if (tmpfs_owns(abs)) {
-      int tr = tmpfs_chdir(abs);
-      if (tr != TMPFS_EXTERNAL) {
-        if (tr != 0) return l_misc_ret(tf, tr);
-        return l_misc_ret(tf, l_misc_set_cwd(p, abs));
+  }
+  /* Virtual procfs directory (e.g. chroot("/proc/self/fdinfo/"); chdir("/");). */
+  if (linux_compat_procfs_is_dir(p, abs)) {
+    return l_misc_ret(tf, l_misc_set_cwd(p, abs));
+  }
+  /* cp/sys: the compat /tmp.  A symlink there that leaves /tmp continues
+     with the redirected path through the VFS below. */
+  if (tmpfs_owns(abs)) {
+    int tr = tmpfs_chdir(abs);
+    if (tr != TMPFS_EXTERNAL) {
+      if (tr != 0) return l_misc_ret(tf, tr);
+      return l_misc_ret(tf, l_misc_set_cwd(p, abs));
+    }
+    if (linux_ns_has_chroot(p)) {
+      char reroot[VFS_PATH_MAX];
+      r = linux_ns_chroot_symlink(p, "/", abs, reroot, sizeof reroot);
+      if (r != 0) return l_misc_ret(tf, r);
+      for (int i = 0; i < (int)sizeof abs; i++) {
+        abs[i] = reroot[i];
+        if (!reroot[i]) break;
       }
-      for (int i = 0; i < (int)sizeof path; i++) {
-        path[i] = abs[i];
-        if (!abs[i]) break;
-      }
-      path[sizeof path - 1] = '\0';
     }
   }
-  if (vfs_chdir(path, new_cwd, sizeof new_cwd) != 0) return l_misc_ret(tf, -ENOENT);
+  if (vfs_chdir(abs, new_cwd, sizeof new_cwd) != 0) return l_misc_ret(tf, -ENOENT);
   return l_misc_ret(tf, l_misc_set_cwd(p, new_cwd));
 }
 
@@ -275,10 +313,12 @@ static int l_misc_getcwd(struct process *p, struct trap_frame *tf) {
   int64_t size = l_argi(tf, 1);
   struct process *grp = process_group(p);
   if (!grp) return l_misc_ret(tf, -EINVAL);
+  char out[VFS_PATH_MAX];
+  linux_ns_strip_chroot(p, grp->cwd, out, sizeof out);
   int len = 0;
-  while (grp->cwd[len]) len++;
+  while (out[len]) len++;
   if (size < (int64_t)len + 1) return l_misc_ret(tf, -ERANGE);
-  if (l_copy_to_user(p, ubuf, grp->cwd, (uint64_t)len + 1) != 0)
+  if (l_copy_to_user(p, ubuf, out, (uint64_t)len + 1) != 0)
     return l_misc_ret(tf, -EFAULT);
   return l_misc_ret(tf, (int64_t)len + 1);
 }
@@ -322,11 +362,21 @@ static int l_misc_fsync(struct process *p, struct trap_frame *tf) {
    (0x200); anything else is -EINVAL rather than a silent rmdir. */
 static int l_misc_unlinkat(struct process *p, struct trap_frame *tf) {
   int dirfd = (int)l_argi(tf, 0);
+  uint64_t upath = l_arg(tf, 1);
   int flags = (int)l_argi(tf, 2);
   if (dirfd != -100 /* AT_FDCWD */) return l_misc_ret(tf, -EBADF);
-  if (flags == 0) return l_misc_unlink(p, tf);
-  if (flags == 0x200) return l_misc_rmdir(p, tf);
-  return l_misc_ret(tf, -EINVAL);
+  if (flags != 0 && flags != 0x200) return l_misc_ret(tf, -EINVAL);
+  char path[256], resolved[VFS_PATH_MAX];
+  int r = l_misc_path(p, upath, path, sizeof path);
+  if (r != 0) return l_misc_ret(tf, r);
+  r = l_misc_resolve(p, path, resolved, sizeof resolved);
+  if (r != 0) return l_misc_ret(tf, r);
+  if (flags == 0x200) {
+    int rc = vfs_rmdir(resolved);
+    return l_misc_ret(tf, rc);
+  }
+  int rc = vfs_unlink(resolved);
+  return l_misc_ret(tf, rc < 0 ? -ENOENT : 0);
 }
 
 /* ---- deliberate refusals ------------------------------------------------ */

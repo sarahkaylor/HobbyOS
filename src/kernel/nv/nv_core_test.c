@@ -455,11 +455,32 @@ TEST(test_nv_kernel_mmu_ver3) {
   tests_run++;
 }
 
+extern int nv_drm_test_prime_roundtrip(void);
+
+TEST(test_nv_rtx6000_ada_and_prime) {
+  /* RTX 6000 Ada (10de:26b1) 48 GiB non-ECC and ECC LOCAL_MEM_RANGE decoding.
+   * scale=10 (1 GiB step), mag=48 -> 48 GiB; ECC bit 30 -> 48 * 15 / 16 = 45 GiB. */
+  uint32_t reg_48g     = (48U << 4) | 10U;
+  uint32_t reg_48g_ecc = reg_48g | (1U << 30);
+  uint32_t reg_24g     = (24U << 4) | 10U;
+  uint32_t reg_32g     = (32U << 4) | 10U;
+  ASSERT(nv_decode_local_mem_range(reg_48g) == (48ULL << 30));
+  ASSERT(nv_decode_local_mem_range(reg_48g_ecc) == (45ULL << 30));
+  ASSERT(nv_decode_local_mem_range(reg_24g) == (24ULL << 30));
+  ASSERT(nv_decode_local_mem_range(reg_32g) == (32ULL << 30));
+  ASSERT(nv_decode_local_mem_range(0U) == 0ULL);
+
+  /* PRIME/DMA-BUF export, cross-client import, lseek size & refcount lifecycle. */
+  EXPECT_EQ(nv_drm_test_prime_roundtrip(), 0);
+  tests_run++;
+}
+
 void nv_core_test_suite(void) {
   uart_puts("\n--- Running NVIDIA M3/M4 Core Unit Tests ---\n");
   test_nv_kernel_vram_and_gart();
   test_nv_kernel_mmu_and_sync();
   test_nv_kernel_mmu_ver3();
+  test_nv_rtx6000_ada_and_prime();
 }
 
 #endif /* KERNEL_MODE_UNIT_TEST */

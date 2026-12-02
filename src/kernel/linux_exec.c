@@ -49,6 +49,9 @@
 #include "kline.h"
 #include "kmem.h"
 #include "linux_compat.h"
+#include "linux_compat_cred.h"
+#include "linux_compat_ns.h"
+#include "linux_compat_seccomp.h"
 #include "linux_syscall.h"
 #include "net.h"
 #include "process.h"
@@ -353,12 +356,18 @@ got:
  * else goes through the spawn loader's reader (ext2, then the FAT16 resolver
  * with its basename / 8.3 alias table), so spawn and exec agree on which file
  * a glibc /lib64/ld-linux-x86-64.so.2 names. */
-static int lx_read_interp(const char *name, struct lx_image *im) {
+static int lx_read_interp(struct process *p, const char *name,
+                          struct lx_image *im) {
   im->buf = 0;
   im->pages = 0;
   im->size = 0;
   if (!name || name[0] != '/') return -ENOENT;
   char abs[VFS_PATH_MAX];
+  if (linux_ns_has_chroot(p)) {
+    int cr = linux_ns_resolve_path(p, L_AT_FDCWD, name, abs, sizeof abs);
+    if (cr != 0) return cr;
+    return lx_read_file(abs, im);
+  }
   if (vfs_abs_path(name, abs, sizeof abs) != 0) return -ENAMETOOLONG;
   int midx = -1;
   const char *rel = 0;
@@ -436,6 +445,8 @@ static int lx_resolve(struct process *p, int dirfd, const char *path,
     int r = file_path_of(process_group(p), dirfd, abs, VFS_PATH_MAX);
     return r == -EBADF ? -EBADF : (r != 0 ? -ENOENT : 0);
   }
+  if (linux_ns_has_chroot(p))
+    return linux_ns_resolve_path(p, dirfd, path, abs, VFS_PATH_MAX);
   if (path[0] == '/' || dirfd == L_AT_FDCWD)
     return vfs_abs_path(path, abs, VFS_PATH_MAX) == 0 ? 0 : -ENAMETOOLONG;
   char dir[VFS_PATH_MAX];
@@ -670,8 +681,34 @@ int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
 
   /* 3. the image, through "#!" */
   struct lx_image im = {0, 0, 0}, ii = {0, 0, 0};
+  uint32_t exec_mode = 0755, exec_uid = 0, exec_gid = 0;
+  int have_exec_stat = 0;
   int depth = 0;
   for (;;) {
+    /* Capture mode/uid/gid & verify execute permission on the binary. */
+    {
+      struct k_stat est;
+      int esrc = -1;
+      char st_abs[VFS_PATH_MAX];
+      for (int si = 0; si < VFS_PATH_MAX; si++) {
+        st_abs[si] = abs[si];
+        if (!abs[si]) break;
+      }
+      st_abs[VFS_PATH_MAX - 1] = 0;
+      if (tmpfs_owns(st_abs)) esrc = tmpfs_stat(st_abs, 1, &est);
+      else if (ext2v_owns(st_abs)) esrc = ext2v_stat(st_abs, 1, &est);
+      else esrc = vfs_stat(st_abs, 1, &est);
+      if (esrc == 0) {
+        int prc = linux_cred_check_perm(cur, &est, L_CRED_X_OK, 0);
+        if (prc != 0) { rc = prc; goto fail_pre; }
+        /* S_ISUID/S_ISGID applies to the first (or final ELF) binary; Linux
+           ignores setuid on #! scripts (depth == 0 script -> interpreter). */
+        exec_mode = est.st_mode;
+        exec_uid = est.st_uid;
+        exec_gid = est.st_gid;
+        have_exec_stat = 1;
+      }
+    }
     rc = lx_read_file(abs, &im);
     if (rc != 0) goto fail_pre;
     if (im.size >= 4 && im.buf[0] == 0x7f && im.buf[1] == 'E' &&
@@ -686,7 +723,12 @@ int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
       if (rc != 0) goto fail_pre;
       rc = lx_args_shebang(&args, interp, has_arg ? iarg : 0, execfn);
       if (rc != 0) goto fail_pre;
-      if (vfs_abs_path(interp, abs, sizeof abs) != 0) { rc = -ENAMETOOLONG; goto fail_pre; }
+      if (linux_ns_has_chroot(cur)) {
+        rc = linux_ns_resolve_path(cur, L_AT_FDCWD, interp, abs, sizeof abs);
+        if (rc != 0) goto fail_pre;
+      } else {
+        if (vfs_abs_path(interp, abs, sizeof abs) != 0) { rc = -ENAMETOOLONG; goto fail_pre; }
+      }
       continue;
     }
     rc = -ENOEXEC;
@@ -710,7 +752,7 @@ int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
     goto fail_pre;
   }
   if (eimg.has_interp) {
-    rc = lx_read_interp(eimg.interp, &ii);
+    rc = lx_read_interp(cur, eimg.interp, &ii);
     if (rc != 0) goto fail_pre;
     struct elf_image iimg;
     if (ii.size < 4 || ii.buf[0] != 0x7f || ii.buf[1] != 'E' ||
@@ -730,7 +772,13 @@ int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
   linux_compat_thread_exit(cur);
   cur->clear_child_tid = 0;
   /* C1-k4: from a secondary thread, continue as the leader (tid == pid). */
-  cur = process_exec_become_leader(grp, cur);
+  {
+    struct process *old_cur = cur;
+    cur = process_exec_become_leader(grp, cur);
+    linux_cred_on_exec_transfer(old_cur, cur);
+    linux_ns_on_exec_transfer(old_cur, cur);
+    linux_seccomp_on_exec(old_cur, cur);
+  }
 
   /* 6. a fresh compat address space in the same (tgid-indexed) slot */
   vm_arch_restore_kernel();
@@ -779,6 +827,9 @@ int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
   /* 9. the state Linux resets / keeps */
   lx_pcb_blobs(grp, cur, &args);
   linux_compat_sig_exec(cur);
+  linux_cred_on_exec(cur, have_exec_stat ? exec_mode : 0755u,
+                     have_exec_stat ? exec_uid : 0u,
+                     have_exec_stat ? exec_gid : 0u);
   lx_set_name(cur, abs);
   if (grp != cur) lx_set_name(grp, abs);
   set_exe_path(cur, abs);

@@ -194,6 +194,48 @@ struct nv_drm_prime_handle {
   int32_t fd;
 };
 
+/* Linux DRM_CLOEXEC (O_CLOEXEC) & DRM_RDWR (O_RDWR) flags for PRIME_HANDLE_TO_FD */
+static constexpr uint32_t NV_DRM_CLOEXEC = 02000000u; /* 0x80000 */
+static constexpr uint32_t NV_DRM_RDWR    = 02u;       /* 0x00002 */
+
+/* ---- Linux DMA-BUF UAPI (include/uapi/linux/dma-buf.h, magic 'b' = 0x62) - */
+static constexpr uint32_t NV_DMA_BUF_BASE                 = (uint32_t)'b';
+static constexpr uint32_t NV_DMA_BUF_NR_SYNC              = 0u;
+static constexpr uint32_t NV_DMA_BUF_NR_EXPORT_SYNC_FILE  = 2u;
+static constexpr uint32_t NV_DMA_BUF_NR_IMPORT_SYNC_FILE  = 3u;
+
+static constexpr uint64_t NV_DMA_BUF_SYNC_READ             = (1ULL << 0);
+static constexpr uint64_t NV_DMA_BUF_SYNC_WRITE            = (2ULL << 0);
+static constexpr uint64_t NV_DMA_BUF_SYNC_RW               = NV_DMA_BUF_SYNC_READ | NV_DMA_BUF_SYNC_WRITE;
+static constexpr uint64_t NV_DMA_BUF_SYNC_START            = (0ULL << 2);
+static constexpr uint64_t NV_DMA_BUF_SYNC_END              = (1ULL << 2);
+static constexpr uint64_t NV_DMA_BUF_SYNC_VALID_FLAGS_MASK = NV_DMA_BUF_SYNC_RW | NV_DMA_BUF_SYNC_END;
+
+struct nv_dma_buf_sync {
+  uint64_t flags;
+};
+
+struct nv_dma_buf_export_sync_file {
+  uint32_t flags;
+  int32_t fd;
+};
+
+struct nv_dma_buf_import_sync_file {
+  uint32_t flags;
+  int32_t fd;
+};
+
+static constexpr uint32_t NV_DMA_BUF_IOCTL_SYNC =
+    NV_DRM_IOC(NV_DRM_IOC_WRITE, NV_DMA_BUF_BASE, NV_DMA_BUF_NR_SYNC, sizeof(struct nv_dma_buf_sync));
+static constexpr uint32_t NV_DMA_BUF_IOCTL_EXPORT_SYNC_FILE =
+    NV_DRM_IOC(NV_DRM_IOC_WRITE | NV_DRM_IOC_READ, NV_DMA_BUF_BASE, NV_DMA_BUF_NR_EXPORT_SYNC_FILE, sizeof(struct nv_dma_buf_export_sync_file));
+static constexpr uint32_t NV_DMA_BUF_IOCTL_IMPORT_SYNC_FILE =
+    NV_DRM_IOC(NV_DRM_IOC_WRITE, NV_DMA_BUF_BASE, NV_DMA_BUF_NR_IMPORT_SYNC_FILE, sizeof(struct nv_dma_buf_import_sync_file));
+
+_Static_assert(NV_DMA_BUF_IOCTL_SYNC == 0x40086200u, "DMA_BUF_IOCTL_SYNC encoding");
+_Static_assert(NV_DMA_BUF_IOCTL_EXPORT_SYNC_FILE == 0xC0086202u, "DMA_BUF_IOCTL_EXPORT_SYNC_FILE encoding");
+_Static_assert(NV_DMA_BUF_IOCTL_IMPORT_SYNC_FILE == 0x40086203u, "DMA_BUF_IOCTL_IMPORT_SYNC_FILE encoding");
+
 /* ---- DRM Syncobj UAPI ---------------------------------------------------- */
 static constexpr uint32_t NV_DRM_SYNCOBJ_CREATE_SIGNALED               = (1u << 0);
 static constexpr uint32_t NV_DRM_SYNCOBJ_FD_TO_HANDLE_IMPORT_SYNC_FILE = (1u << 0);
@@ -731,6 +773,7 @@ struct trap_frame;
 
 int file_is_drm(struct process *p, int fd);
 int file_drm_install(struct process *cur, int kind, void *priv);
+int file_drm_install_flags(struct process *cur, int kind, void *priv, int cloexec);
 void *file_drm_priv(struct process *p, int fd, int *kind_out);
 
 #ifdef __x86_64__

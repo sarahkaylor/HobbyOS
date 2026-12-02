@@ -1,0 +1,484 @@
+/*
+ * src/host/linux_cred_ns_test.c — Host-side differential & negative security
+ * test suite for Gate C6a (Credentials/Capabilities/DAC) and Gate C6b
+ * (User/PID/Network Namespaces & Chroot).
+ *
+ * Compiles the REAL kernel implementation units:
+ *   src/kernel/linux_compat_cred.c  (-DHOST_TEST)
+ *   src/kernel/linux_compat_ns.c    (-DHOST_TEST)
+ * directly on macOS and Linux hosts.
+ */
+
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "linux_compat_cred.h"
+#include "linux_compat_ns.h"
+
+#define CAP_BIT(b) (1ULL << (b))
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define CHECK(cond, msg)                                                       \
+  do {                                                                         \
+    if (cond) {                                                                \
+      g_pass++;                                                                \
+    } else {                                                                   \
+      g_fail++;                                                                \
+      fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));        \
+    }                                                                          \
+  } while (0)
+
+#define CHECK_EQ(got, want, msg)                                               \
+  do {                                                                         \
+    long long _g = (long long)(got);                                           \
+    long long _w = (long long)(want);                                          \
+    if (_g == _w) {                                                            \
+      g_pass++;                                                                \
+    } else {                                                                   \
+      g_fail++;                                                                \
+      fprintf(stderr, "FAIL [%s:%d]: %s (got=%lld want=%lld)\n", __FILE__,     \
+              __LINE__, (msg), _g, _w);                                        \
+    }                                                                          \
+  } while (0)
+
+#define CHECK_STREQ(got, want, msg)                                            \
+  do {                                                                         \
+    if (strcmp((got), (want)) == 0) {                                          \
+      g_pass++;                                                                \
+    } else {                                                                   \
+      g_fail++;                                                                \
+      fprintf(stderr, "FAIL [%s:%d]: %s (got='%s' want='%s')\n", __FILE__,     \
+              __LINE__, (msg), (got), (want));                                 \
+    }                                                                          \
+  } while (0)
+
+/* ========================================================================= */
+/* Part A: Credentials, Capabilities, no_new_privs, S_ISUID/S_ISGID, DAC     */
+/* ========================================================================= */
+
+static void test_cred_root_and_drop(void) {
+  struct linux_cred c;
+  lcred_init_root(&c);
+  CHECK_EQ(c.uid, 0, "root init uid=0");
+  CHECK_EQ(c.euid, 0, "root init euid=0");
+  CHECK_EQ(c.suid, 0, "root init suid=0");
+  CHECK_EQ(c.fsuid, 0, "root init fsuid=0");
+  CHECK_EQ(c.cap_effective, LINUX_CAP_FULL_MASK, "root has all effective caps");
+  CHECK_EQ(c.cap_permitted, LINUX_CAP_FULL_MASK, "root has all permitted caps");
+  CHECK_EQ(c.cap_bounding, LINUX_CAP_FULL_MASK, "root has full bounding set");
+  CHECK_EQ(c.no_new_privs, 0, "root starts no_new_privs=0");
+  CHECK_EQ(c.dumpable, 1, "root starts dumpable=1");
+
+  /* Root drops to uid=1000 via setuid(1000): all caps must drop! */
+  CHECK_EQ(lcred_setuid_ns(&c, 1000, 0), 0, "root setuid(1000) succeeds");
+  CHECK_EQ(c.uid, 1000, "uid=1000 after drop");
+  CHECK_EQ(c.euid, 1000, "euid=1000 after drop");
+  CHECK_EQ(c.suid, 1000, "suid=1000 after drop");
+  CHECK_EQ(c.fsuid, 1000, "fsuid=1000 after drop");
+  CHECK_EQ(c.cap_effective, 0, "effective caps dropped on uid 0 -> 1000");
+  CHECK_EQ(c.cap_permitted, 0, "permitted caps dropped when keepcaps=0");
+  CHECK_EQ(c.cap_ambient, 0, "ambient caps cleared");
+  CHECK_EQ(lcred_capable(&c, L_CAP_SYS_ADMIN), 0, "no CAP_SYS_ADMIN after drop");
+  CHECK_EQ(lcred_capable(&c, L_CAP_SYS_CHROOT), 0, "no CAP_SYS_CHROOT after drop");
+
+  /* NEGATIVE: unprivileged uid=1000 cannot re-escalate to uid 0! */
+  CHECK_EQ(lcred_setuid_ns(&c, 0, 0), -EPERM, "NEG: uid=1000 setuid(0) -> -EPERM");
+  CHECK_EQ(lcred_setreuid_ns(&c, 0, (uint32_t)-1, 0), -EPERM,
+           "NEG: uid=1000 setreuid(0, -1) -> -EPERM");
+  CHECK_EQ(lcred_setresuid_ns(&c, 0, 0, 0, 0), -EPERM,
+           "NEG: uid=1000 setresuid(0,0,0) -> -EPERM");
+  CHECK_EQ(lcred_setresuid_ns(&c, (uint32_t)-1, 0, (uint32_t)-1, 0), -EPERM,
+           "NEG: uid=1000 setresuid(-1,0,-1) -> -EPERM");
+  CHECK_EQ(c.uid, 1000, "uid still 1000 after failed escalation");
+  CHECK_EQ(c.euid, 1000, "euid still 1000 after failed escalation");
+
+  /* NEGATIVE: uid=1000 cannot change gid to arbitrary 1000 or setgroups! */
+  CHECK_EQ(lcred_setgid_ns(&c, 1000), -EPERM,
+           "NEG: unpriv setgid(1000) when gid=0 -> -EPERM");
+  uint32_t grps[2] = {1000, 42};
+  CHECK_EQ(lcred_setgroups(&c, 2, grps, 0), -EPERM,
+           "NEG: unpriv setgroups -> -EPERM");
+
+  /* NEGATIVE: uid=1000 cannot raise capabilities via capset! */
+  CHECK_EQ(lcred_capset(&c, CAP_BIT(L_CAP_SYS_ADMIN), 0, 0), -EPERM,
+           "NEG: capset raising eff without prm -> -EPERM");
+  CHECK_EQ(lcred_capset(&c, 0, CAP_BIT(L_CAP_NET_RAW), 0), -EPERM,
+           "NEG: capset raising prm -> -EPERM");
+  CHECK_EQ(lcred_capset(&c, 0, 0, CAP_BIT(L_CAP_CHOWN)), -EPERM,
+           "NEG: capset raising inh without CAP_SETPCAP -> -EPERM");
+}
+
+static void test_cred_keepcaps_and_capbset(void) {
+  struct linux_cred c;
+  lcred_init_root(&c);
+
+  /* PR_SET_KEEPCAPS retains cap_permitted across 0 -> 1000 drop, clears eff. */
+  CHECK_EQ(lcred_prctl_set_keepcaps(&c, 1), 0, "PR_SET_KEEPCAPS(1)");
+  CHECK_EQ(lcred_prctl_get_keepcaps(&c), 1, "PR_GET_KEEPCAPS == 1");
+  CHECK_EQ(lcred_setresuid_ns(&c, 1000, 1000, 1000, 0), 0,
+           "root setresuid(1000) w/ keepcaps");
+  CHECK_EQ(c.cap_effective, 0, "effective caps still cleared even with keepcaps");
+  CHECK_EQ(c.cap_permitted, LINUX_CAP_FULL_MASK,
+           "permitted caps kept with keepcaps=1");
+
+  /* Now process may legitimately raise a permitted cap into effective set. */
+  uint64_t want = CAP_BIT(L_CAP_NET_BIND_SERVICE);
+  CHECK_EQ(lcred_capset(&c, want, want, 0), 0,
+           "capset raising subset of prm succeeds");
+  CHECK_EQ(c.cap_effective, want, "effective now holds CAP_NET_BIND_SERVICE");
+  CHECK_EQ(c.cap_permitted, want, "permitted narrowed to CAP_NET_BIND_SERVICE");
+
+  /* NEGATIVE: cannot re-add dropped cap back to permitted! */
+  CHECK_EQ(lcred_capset(&c, want, CAP_BIT(L_CAP_SYS_ADMIN), 0), -EPERM,
+           "NEG: cannot re-raise dropped permitted cap");
+
+  /* PR_CAPBSET_READ / PR_CAPBSET_DROP */
+  lcred_init_root(&c);
+  CHECK_EQ(lcred_prctl_capbset_read(&c, 0), 1, "capbset_read(0) == 1");
+  CHECK_EQ(lcred_prctl_capbset_read(&c, LINUX_CAP_LAST_CAP), 1,
+           "capbset_read(LAST_CAP) == 1");
+  /* Chrome probes PR_CAPBSET_READ up to 48 expecting -EINVAL past LAST_CAP! */
+  for (uint32_t cap = LINUX_CAP_LAST_CAP + 1; cap <= 48; cap++) {
+    CHECK_EQ(lcred_prctl_capbset_read(&c, cap), -EINVAL,
+             "capbset_read(>LAST_CAP) -> -EINVAL");
+  }
+  CHECK_EQ(lcred_prctl_capbset_drop(&c, L_CAP_SYS_ADMIN), 0,
+           "root drops CAP_SYS_ADMIN from bset");
+  CHECK_EQ(lcred_prctl_capbset_read(&c, L_CAP_SYS_ADMIN), 0,
+           "CAP_SYS_ADMIN now 0 in bset");
+
+  /* NEGATIVE: without CAP_SETPCAP cannot drop from bset */
+  c.cap_effective &= ~CAP_BIT(L_CAP_SETPCAP);
+  CHECK_EQ(lcred_prctl_capbset_drop(&c, L_CAP_CHOWN), -EPERM,
+           "NEG: capbset_drop without CAP_SETPCAP -> -EPERM");
+
+  /* PR_SET_NO_NEW_PRIVS / PR_GET_NO_NEW_PRIVS */
+  CHECK_EQ(lcred_prctl_set_no_new_privs(&c, 0, 0, 0, 0), -EINVAL,
+           "NEG: PR_SET_NO_NEW_PRIVS(0) -> -EINVAL");
+  CHECK_EQ(lcred_prctl_set_no_new_privs(&c, 1, 0, 0, 0), 0,
+           "PR_SET_NO_NEW_PRIVS(1) succeeds");
+  CHECK_EQ(lcred_prctl_get_no_new_privs(&c, 0, 0, 0, 0), 1,
+           "PR_GET_NO_NEW_PRIVS == 1");
+}
+
+static void test_cred_exec_suid_and_no_new_privs(void) {
+  struct linux_cred c;
+  lcred_init_root(&c);
+  CHECK_EQ(lcred_setgid_ns(&c, 1000), 0, "setgid(1000)");
+  CHECK_EQ(lcred_setuid_ns(&c, 1000, 0), 0, "setuid(1000)");
+
+  /* Case 1: Normal uid=1000 execs S_ISUID root:root (04755) binary -> euid=0! */
+  struct linux_cred c1 = c;
+  lcred_on_exec(&c1, 0104755u, 0, 0, 0, 1);
+  CHECK_EQ(c1.uid, 1000, "S_ISUID exec preserves ruid=1000");
+  CHECK_EQ(c1.euid, 0, "S_ISUID exec elevates euid=0");
+  CHECK_EQ(c1.suid, 0, "S_ISUID exec sets suid=0");
+  CHECK_EQ(c1.fsuid, 0, "S_ISUID exec sets fsuid=0");
+  CHECK_EQ(c1.cap_effective, c1.cap_bounding,
+           "S_ISUID root exec grants bounding caps");
+  CHECK_EQ(c1.dumpable, 0, "S_ISUID exec clears dumpable");
+
+  /* Case 2 (NEGATIVE): with no_new_privs=1, S_ISUID + S_ISGID MUST BE IGNORED! */
+  struct linux_cred c2 = c;
+  c2.no_new_privs = 1;
+  lcred_on_exec(&c2, 0106755u, 0, 0, 0, 1);
+  CHECK_EQ(c2.uid, 1000, "no_new_privs: uid stays 1000");
+  CHECK_EQ(c2.euid, 1000, "NEG: no_new_privs suppresses S_ISUID (euid stays 1000)");
+  CHECK_EQ(c2.egid, 1000, "NEG: no_new_privs suppresses S_ISGID (egid stays 1000)");
+  CHECK_EQ(c2.cap_effective, 0, "NEG: no_new_privs grants zero caps");
+
+  /* Case 3: S_ISGID (02755) without no_new_privs elevates egid=42 */
+  struct linux_cred c3 = c;
+  lcred_on_exec(&c3, 0102755u, 0, 42, 0, 1);
+  CHECK_EQ(c3.euid, 1000, "S_ISGID only does not change euid");
+  CHECK_EQ(c3.egid, 42, "S_ISGID elevates egid=42");
+  CHECK_EQ(c3.sgid, 42, "S_ISGID sets sgid=42");
+}
+
+static void test_cred_dac_and_signal_isolation(void) {
+  struct linux_cred root_c, user_c, user2_c, userns_c;
+  lcred_init_root(&root_c);
+
+  lcred_init_root(&user_c);
+  uint32_t sup[1] = {42};
+  CHECK_EQ(lcred_setgroups(&user_c, 1, sup, 0), 0, "root sets supp group 42");
+  CHECK_EQ(lcred_setgid_ns(&user_c, 1000), 0, "setgid(1000)");
+  CHECK_EQ(lcred_setuid_ns(&user_c, 1000, 0), 0, "setuid(1000)");
+
+  lcred_init_root(&user2_c);
+  CHECK_EQ(lcred_setgid_ns(&user2_c, 2000), 0, "setgid(2000)");
+  CHECK_EQ(lcred_setuid_ns(&user2_c, 2000, 0), 0, "setuid(2000)");
+
+  /* Root (in init userns) can read/write 0600 root:root */
+  CHECK_EQ(lcred_check_perm(&root_c, 0100600u, 0, 0, L_CRED_R_OK | L_CRED_W_OK,
+                            0, 1),
+           0, "init-userns root reads/writes 0600 root:root");
+
+  /* NEGATIVE: uid=1000 CANNOT read or write 0600 root:root! */
+  CHECK_EQ(lcred_check_perm(&user_c, 0100600u, 0, 0, L_CRED_R_OK, 0, 1),
+           -EACCES, "NEG: uid=1000 denied read on 0600 root:root");
+  CHECK_EQ(lcred_check_perm(&user_c, 0100600u, 0, 0, L_CRED_W_OK, 0, 1),
+           -EACCES, "NEG: uid=1000 denied write on 0600 root:root");
+
+  /* uid=1000 can read 0644 root:root, CANNOT write it */
+  CHECK_EQ(lcred_check_perm(&user_c, 0100644u, 0, 0, L_CRED_R_OK, 0, 1), 0,
+           "uid=1000 reads 0644 root:root");
+  CHECK_EQ(lcred_check_perm(&user_c, 0100644u, 0, 0, L_CRED_W_OK, 0, 1),
+           -EACCES, "NEG: uid=1000 denied write on 0644 root:root");
+
+  /* Supplementary group 42 grants read on 0640 root:42, denies write */
+  CHECK_EQ(lcred_check_perm(&user_c, 0100640u, 0, 42, L_CRED_R_OK, 0, 1), 0,
+           "supp group 42 reads 0640 root:42");
+  CHECK_EQ(lcred_check_perm(&user_c, 0100640u, 0, 42, L_CRED_W_OK, 0, 1),
+           -EACCES, "NEG: supp group 42 denied write on 0640 root:42");
+
+  /* CRITICAL NEGATIVE: child userns with FULL caps MUST NOT bypass host 0600 root:root! */
+  userns_c = user_c;
+  lcred_enter_userns(&userns_c);
+  CHECK_EQ(userns_c.cap_effective, LINUX_CAP_FULL_MASK,
+           "child userns grants full caps inside namespace");
+  CHECK_EQ(lcred_check_perm(&userns_c, 0100600u, 0, 0, L_CRED_R_OK, 0,
+                            0 /* NOT init userns! */),
+           -EACCES,
+           "NEG: child userns CAP_DAC_OVERRIDE CANNOT read host 0600 root:root!");
+  CHECK_EQ(lcred_check_perm(&userns_c, 0100600u, 0, 0, L_CRED_W_OK, 0, 0),
+           -EACCES,
+           "NEG: child userns CAP_DAC_OVERRIDE CANNOT write host 0600 root:root!");
+  /* Still owns its own host-uid=1000 files! */
+  CHECK_EQ(lcred_check_perm(&userns_c, 0100600u, 1000, 1000,
+                            L_CRED_R_OK | L_CRED_W_OK, 0, 0),
+           0, "child userns uid=1000 can still access own 0600 file");
+
+  /* Signal permission checks */
+  CHECK_EQ(lcred_can_signal(&user_c, &root_c, 15, 0), 0,
+           "NEG: uid=1000 cannot signal uid=0");
+  CHECK_EQ(lcred_can_signal(&user_c, &user2_c, 9, 0), 0,
+           "NEG: uid=1000 cannot signal uid=2000");
+  CHECK_EQ(lcred_can_signal(&user_c, &user_c, 15, 0), 1,
+           "uid=1000 can signal same uid");
+  CHECK_EQ(lcred_can_signal(&root_c, &user_c, 9, 1), 1,
+           "root with CAP_KILL can signal uid=1000");
+}
+
+/* ========================================================================= */
+/* Part B: User Namespaces (uid_map / gid_map / setgroups)                   */
+/* ========================================================================= */
+
+static void test_userns_maps_and_cve_2014_8989(void) {
+  struct lns_user_ns init_ns, child_ns, grand_ns;
+  uint32_t hout = 0;
+  lns_user_ns_init_root(&init_ns);
+  lns_user_ns_init_child(&child_ns, 0, 1, 1000, 1000);
+
+  /* Unmapped IDs translate to overflowuid/gid (65534) */
+  CHECK_EQ(lns_map_from_host(&child_ns.uid_map, 1000, 0), LINUX_OVERFLOW_ID,
+           "unmapped uid -> 65534");
+  CHECK_EQ(lns_map_to_host(&child_ns.uid_map, 0, &hout, 0), -1,
+           "unmapped ns uid -> -1");
+
+  /* NEGATIVE (CVE-2014-8989): unprivileged gid_map write BEFORE setgroups="deny" -> -EPERM! */
+  const char *gmap = "0 1000 1\n";
+  CHECK_EQ(lns_map_write(&child_ns, &init_ns, 1, 1 /* is_gid */,
+                         0 /* unpriv */, 1000, gmap, (int)strlen(gmap)),
+           -EPERM, "NEG (CVE-2014-8989): unpriv gid_map before setgroups deny -> -EPERM");
+
+  /* Write "deny\n" to setgroups (returns bytes written = 5) */
+  CHECK_EQ(lns_setgroups_write(&child_ns, "deny\n", 5), 5,
+           "setgroups write 'deny' succeeds");
+  CHECK_EQ(child_ns.setgroups, L_SETGROUPS_DENY, "setgroups == L_SETGROUPS_DENY");
+  /* NEGATIVE: irreversible! */
+  CHECK_EQ(lns_setgroups_write(&child_ns, "allow\n", 6), -EPERM,
+           "NEG: setgroups 'allow' after 'deny' -> -EPERM");
+
+  /* Now unprivileged gid_map "0 1000 1\n" succeeds (returns 9 bytes)! */
+  CHECK_EQ(lns_map_write(&child_ns, &init_ns, 1, 1, 0, 1000, gmap, (int)strlen(gmap)),
+           (int)strlen(gmap), "unpriv gid_map after setgroups deny succeeds");
+
+  /* NEGATIVE: unprivileged uid_map mapping foreign uid 0 or count > 1 -> -EPERM! */
+  CHECK_EQ(lns_map_write(&child_ns, &init_ns, 1, 0, 0, 1000, "0 0 1\n", 6),
+           -EPERM, "NEG: unpriv uid_map mapping host uid 0 -> -EPERM");
+  CHECK_EQ(lns_map_write(&child_ns, &init_ns, 1, 0, 0, 1000, "0 1000 2\n", 9),
+           -EPERM, "NEG: unpriv uid_map with count=2 -> -EPERM");
+
+  /* Valid unprivileged uid_map "0 1000 1\n" succeeds! */
+  CHECK_EQ(lns_map_write(&child_ns, &init_ns, 1, 0, 0, 1000, "0 1000 1\n", 9),
+           9, "unpriv uid_map '0 1000 1' succeeds");
+  CHECK_EQ(lns_map_from_host(&child_ns.uid_map, 1000, 0), 0,
+           "host uid 1000 -> ns uid 0");
+  CHECK_EQ(lns_map_to_host(&child_ns.uid_map, 0, &hout, 0), 0,
+           "ns uid 0 maps to host");
+  CHECK_EQ(hout, 1000, "ns uid 0 -> host uid 1000");
+  CHECK_EQ(lns_map_from_host(&child_ns.uid_map, 0, 0), LINUX_OVERFLOW_ID,
+           "host uid 0 remains unmapped (65534) inside child userns");
+
+  /* NEGATIVE: write-once enforcement! */
+  CHECK_EQ(lns_map_write(&child_ns, &init_ns, 1, 0, 1 /* even priv! */, 1000,
+                         "0 1000 1\n", 9),
+           -EPERM, "NEG: second write to uid_map -> -EPERM");
+  CHECK_EQ(lns_map_write(&child_ns, &init_ns, 1, 1, 1, 1000, "0 1000 1\n", 9),
+           -EPERM, "NEG: second write to gid_map -> -EPERM");
+
+  /* Nested grandchild userns translates cleanly through parent userns -> host! */
+  lns_user_ns_init_child(&grand_ns, 1, 2, 1000, 1000);
+  CHECK_EQ(lns_map_write(&grand_ns, &child_ns, 0, 0, 0, 0 /* euid in child_ns */,
+                         "100 0 1\n", 8),
+           8, "nested userns uid_map '100 0 1' succeeds");
+  CHECK_EQ(lns_map_from_host(&grand_ns.uid_map, 1000, 0), 100,
+           "nested userns: host 1000 -> grandchild 100");
+  CHECK_EQ(lns_map_to_host(&grand_ns.uid_map, 100, &hout, 0), 0,
+           "nested userns: grandchild 100 maps to host");
+  CHECK_EQ(hout, 1000, "nested userns: grandchild 100 -> host 1000");
+
+  /* Privileged multi-extent map + overlap rejection */
+  struct lns_user_ns priv_ns;
+  lns_user_ns_init_child(&priv_ns, 0, 1, 0, 0);
+  const char *bad_overlap = "0 1000 10\n5 2000 10\n";
+  CHECK_EQ(lns_map_write(&priv_ns, &init_ns, 1, 0, 1, 0, bad_overlap,
+                         (int)strlen(bad_overlap)),
+           -EINVAL, "NEG: overlapping uid_map extents -> -EINVAL");
+  const char *good_multi = "0 1000 10\n10 2000 10\n";
+  CHECK_EQ(lns_map_write(&priv_ns, &init_ns, 1, 0, 1, 0, good_multi,
+                         (int)strlen(good_multi)),
+           (int)strlen(good_multi), "privileged multi-extent uid_map succeeds");
+  CHECK_EQ(lns_map_to_host(&priv_ns.uid_map, 15, &hout, 0), 0,
+           "second extent maps 15");
+  CHECK_EQ(hout, 2005, "second extent translates 15 -> 2005");
+}
+
+/* ========================================================================= */
+/* Part C: Chroot Confinement & Escape Prevention                            */
+/* ========================================================================= */
+
+static void test_chroot_escape_prevention(void) {
+  char out[256];
+
+  /* Basic chroot path translation */
+  CHECK_EQ(lns_chroot_resolve("/tmp/jail", "/tmp/jail", "/foo/bar", out, sizeof(out)),
+           0, "chroot abs resolve /foo/bar");
+  CHECK_STREQ(out, "/tmp/jail/foo/bar", "chroot /foo/bar -> /tmp/jail/foo/bar");
+
+  CHECK_EQ(lns_chroot_resolve("/tmp/jail", "/tmp/jail", "/", out, sizeof(out)),
+           0, "chroot abs resolve /");
+  CHECK_STREQ(out, "/tmp/jail", "chroot / -> /tmp/jail");
+
+  /* NEGATIVE: '..' traversal attacks MUST clamp at chroot root! */
+  CHECK_EQ(lns_chroot_resolve("/tmp/jail", "/tmp/jail", "/../../../etc/passwd",
+                              out, sizeof(out)),
+           0, "chroot /../../../etc/passwd clamps");
+  CHECK_STREQ(out, "/tmp/jail/etc/passwd",
+              "NEG: /../../../etc/passwd confined inside /tmp/jail");
+  CHECK(lns_chroot_contains("/tmp/jail", out) == 1, "clamped path is inside jail");
+
+  CHECK_EQ(lns_chroot_resolve("/tmp/jail", "/tmp/jail/a/b",
+                              "../../../../../../etc/shadow", out, sizeof(out)),
+           0, "chroot relative ../../../../../../etc/shadow clamps");
+  CHECK_STREQ(out, "/tmp/jail/etc/shadow",
+              "NEG: relative .. escape confined inside /tmp/jail");
+
+  /* NEGATIVE: absolute & relative symlink escape re-rooting! */
+  CHECK_EQ(lns_chroot_symlink("/tmp/jail", "/tmp/jail/escape", "/etc/passwd",
+                              out, sizeof(out)),
+           0, "chroot abs symlink re-roots");
+  CHECK_STREQ(out, "/tmp/jail/etc/passwd",
+              "NEG: absolute symlink -> /etc/passwd stays inside /tmp/jail");
+
+  CHECK_EQ(lns_chroot_symlink("/tmp/jail", "/tmp/jail/sub/esc",
+                              "../../../etc/passwd", out, sizeof(out)),
+           0, "chroot rel symlink clamps");
+  CHECK_STREQ(out, "/tmp/jail/etc/passwd",
+              "NEG: relative symlink ../../../etc/passwd stays inside /tmp/jail");
+
+  /* NEGATIVE: prefix boundary attack (/tmp/jail2 must NOT match /tmp/jail!) */
+  CHECK_EQ(lns_chroot_contains("/tmp/jail", "/tmp/jail"), 1, "jail root allowed");
+  CHECK_EQ(lns_chroot_contains("/tmp/jail", "/tmp/jail/ok"), 1, "jail child allowed");
+  CHECK_EQ(lns_chroot_contains("/tmp/jail", "/tmp/jail2/secret"), 0,
+           "NEG: /tmp/jail2/secret rejected by /tmp/jail boundary check");
+  CHECK_EQ(lns_chroot_contains("/tmp/jail", "/etc/passwd"), 0,
+           "NEG: /etc/passwd rejected by /tmp/jail");
+  CHECK_EQ(lns_chroot_contains("/tmp/jail", "/"), 0,
+           "NEG: / rejected by /tmp/jail");
+
+  /* Chrome's real chroot("/proc/self/fdinfo/") pattern */
+  CHECK_EQ(lns_chroot_resolve("/proc/self/fdinfo", "/proc/self/fdinfo", "/",
+                              out, sizeof(out)),
+           0, "Chrome chroot('/proc/self/fdinfo') resolves '/'");
+  CHECK_STREQ(out, "/proc/self/fdinfo", "Chrome chroot '/' -> /proc/self/fdinfo");
+  CHECK_EQ(lns_chroot_resolve("/proc/self/fdinfo", "/proc/self/fdinfo",
+                              "/etc/passwd", out, sizeof(out)),
+           0, "Chrome chroot resolves /etc/passwd inside jail");
+  CHECK_STREQ(out, "/proc/self/fdinfo/etc/passwd",
+              "Chrome chroot /etc/passwd -> /proc/self/fdinfo/etc/passwd");
+  CHECK_EQ(lns_chroot_strip("/proc/self/fdinfo", "/proc/self/fdinfo", out, sizeof(out)),
+           0, "getcwd strip succeeds inside Chrome chroot");
+  CHECK_STREQ(out, "/", "getcwd strip returns '/' inside Chrome chroot");
+  CHECK_EQ(lns_chroot_strip("/tmp/jail", "/tmp/jail/sub/dir", out, sizeof(out)),
+           0, "getcwd strip succeeds for /sub/dir");
+  CHECK_STREQ(out, "/sub/dir", "getcwd strip returns '/sub/dir'");
+}
+
+/* ========================================================================= */
+/* Part D: Network Namespace Isolation                                       */
+/* ========================================================================= */
+
+static uint32_t ipv4_be(uint8_t a, uint8_t b, uint8_t c, uint8_t d) {
+  return (uint32_t)a | ((uint32_t)b << 8) | ((uint32_t)c << 16) |
+         ((uint32_t)d << 24);
+}
+
+static void test_netns_isolation(void) {
+  uint8_t v6_lo[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+  uint8_t v6_any[16] = {0};
+  uint8_t v6_ext[16] = {0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0,
+                        0,    0,    0,    0,    0,    0,    0x88, 0x88};
+
+  /* Root netns (id=0): external traffic and binds allowed */
+  CHECK_EQ(lns_net_check_bind_v4(0, ipv4_be(10, 0, 2, 15)), 0,
+           "root netns bind external IPv4 allowed");
+  CHECK_EQ(lns_net_check_connect_v4(0, ipv4_be(8, 8, 8, 8)), 0,
+           "root netns peer external IPv4 allowed");
+  CHECK_EQ(lns_net_check_connect_v6(0, v6_ext), 0,
+           "root netns peer external IPv6 allowed");
+
+  /* Isolated netns (id=1): loopback allowed, external DENIED! */
+  CHECK_EQ(lns_net_check_bind_v4(1, ipv4_be(127, 0, 0, 1)), 0,
+           "isolated netns bind 127.0.0.1 allowed");
+  CHECK_EQ(lns_net_check_bind_v4(1, ipv4_be(0, 0, 0, 0)), 0,
+           "isolated netns bind 0.0.0.0 allowed");
+  CHECK_EQ(lns_net_check_bind_v6(1, v6_lo), 0,
+           "isolated netns bind ::1 allowed");
+  CHECK_EQ(lns_net_check_bind_v6(1, v6_any), 0,
+           "isolated netns bind :: allowed");
+  CHECK_EQ(lns_net_check_connect_v4(1, ipv4_be(127, 0, 0, 1)), 0,
+           "isolated netns peer 127.0.0.1 allowed");
+  CHECK_EQ(lns_net_check_connect_v6(1, v6_lo), 0,
+           "isolated netns peer ::1 allowed");
+
+  /* NEGATIVE: external binds and connections MUST FAIL! */
+  CHECK_EQ(lns_net_check_bind_v4(1, ipv4_be(10, 0, 2, 15)),
+           -EADDRNOTAVAIL, "NEG: isolated netns bind 10.0.2.15 -> -EADDRNOTAVAIL");
+  CHECK_EQ(lns_net_check_bind_v6(1, v6_ext), -EADDRNOTAVAIL,
+           "NEG: isolated netns bind external IPv6 -> -EADDRNOTAVAIL");
+  CHECK_EQ(lns_net_check_connect_v4(1, ipv4_be(8, 8, 8, 8)), -ENETUNREACH,
+           "NEG: isolated netns connect 8.8.8.8 -> -ENETUNREACH");
+  CHECK_EQ(lns_net_check_connect_v4(1, ipv4_be(10, 0, 2, 2)), -ENETUNREACH,
+           "NEG: isolated netns connect host gateway 10.0.2.2 -> -ENETUNREACH");
+  CHECK_EQ(lns_net_check_connect_v6(1, v6_ext), -ENETUNREACH,
+           "NEG: isolated netns connect external IPv6 -> -ENETUNREACH");
+}
+
+int main(void) {
+  test_cred_root_and_drop();
+  test_cred_keepcaps_and_capbset();
+  test_cred_exec_suid_and_no_new_privs();
+  test_cred_dac_and_signal_isolation();
+  test_userns_maps_and_cve_2014_8989();
+  test_chroot_escape_prevention();
+  test_netns_isolation();
+
+  printf("linux_cred_ns_test_host: %d passed, %d failed\n", g_pass, g_fail);
+  return g_fail == 0 ? 0 : 1;
+}

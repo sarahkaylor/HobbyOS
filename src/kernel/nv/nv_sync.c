@@ -1884,6 +1884,47 @@ int nv_sync_ioctl_fd_to_handle(struct process *p, struct nv_syncobj_table *t,
   return 0;
 }
 
+int nv_sync_create_signaled_syncfile_fd(struct process *p, int *fd_out) {
+  if (!fd_out) return -EINVAL;
+  uint64_t fl = spinlock_acquire_irqsave(&g_obj_lock);
+  struct nv_sync_fd_priv *priv = sync_fd_alloc_locked(NV_SYNC_FD_KIND_SYNCFILE);
+  if (!priv) {
+    spinlock_release_irqrestore(&g_obj_lock, fl);
+    return -ENOSPC;
+  }
+  priv->sw_signaled = 1;
+  spinlock_release_irqrestore(&g_obj_lock, fl);
+
+#ifdef NV_HOST_TEST
+  (void)p;
+  *fd_out = HOST_SYNC_FD_BASE + (int)(priv - g_sync_fds);
+  return 0;
+#else
+  int fd = file_drm_install(p, NV_DRM_FD_SYNCFILE, priv);
+  if (fd < 0) {
+    nv_sync_fd_release(0, priv);
+    return fd;
+  }
+  *fd_out = fd;
+  return 0;
+#endif
+}
+
+int nv_sync_is_valid_syncfile_fd(struct process *p, int fd) {
+#ifdef NV_HOST_TEST
+  (void)p;
+  if (fd < HOST_SYNC_FD_BASE || fd >= HOST_SYNC_FD_BASE + NV_SYNC_FD_MAX)
+    return 0;
+  struct nv_sync_fd_priv *priv = &g_sync_fds[fd - HOST_SYNC_FD_BASE];
+  return (priv->in_use && priv->kind == NV_SYNC_FD_KIND_SYNCFILE) ? 1 : 0;
+#else
+  int fkind = 0;
+  struct nv_sync_fd_priv *priv =
+      (struct nv_sync_fd_priv *)file_drm_priv(p, fd, &fkind);
+  return (priv && fkind == NV_DRM_FD_SYNCFILE && priv->in_use) ? 1 : 0;
+#endif
+}
+
 void nv_sync_fd_release(int kind, void *p_priv) {
   (void)kind;
   struct nv_sync_fd_priv *priv = (struct nv_sync_fd_priv *)p_priv;
