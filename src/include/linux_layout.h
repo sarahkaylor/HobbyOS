@@ -23,11 +23,16 @@
 
 #include <stdint.h>
 
+#if defined(LINUX_ABI_TARGET_ARM64) || \
+    (defined(__aarch64__) && !defined(HOST_TEST) && !defined(LINUX_ABI_TARGET_X86_64))
+#define LINUX_LAYOUT_ARM64 1
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* file timestamps use this on x86_64 (two 64-bit words) */
+/* file timestamps use this on 64-bit Linux (two 64-bit words) */
 typedef struct {
   int64_t  tv_sec;
   int64_t  tv_nsec;
@@ -38,6 +43,29 @@ typedef struct {
   int64_t  tv_usec;
 } linux_timeval_t;
 
+#ifdef LINUX_LAYOUT_ARM64
+/* struct stat, AArch64 asm-generic layout (128 B).
+ * Measured from Debian 13 Trixie arm64 (libc6-dev 2.41) and locked by
+ * src/host/linux_arm64_abi_test.c against linux_arm64_layouts.golden. */
+typedef struct {
+  uint64_t st_dev;             /* 0   */
+  uint64_t st_ino;             /* 8   */
+  uint32_t st_mode;            /* 16  */
+  uint32_t st_nlink;           /* 20  */
+  uint32_t st_uid;             /* 24  */
+  uint32_t st_gid;             /* 28  */
+  uint64_t st_rdev;            /* 32  */
+  uint64_t __pad1;             /* 40  */
+  int64_t  st_size;            /* 48  */
+  int32_t  st_blksize;         /* 56  */
+  int32_t  __pad2;             /* 60  */
+  int64_t  st_blocks;          /* 64  */
+  linux_timespec_t st_atim;    /* 72  */
+  linux_timespec_t st_mtim;    /* 88  */
+  linux_timespec_t st_ctim;    /* 104 */
+  uint32_t __pad_unused[2];    /* 120 (avoid Darwin <sys/cdefs.h> __unused macro) */
+} linux_stat_t;                /* 128 */
+#else
 /* struct stat, x86_64 asm-generic-derived layout (144 B) — NOT the
  * asm-generic ordering, per docs/linux-abi.md §6. */
 typedef struct {
@@ -57,6 +85,7 @@ typedef struct {
   linux_timespec_t st_ctim;
   int64_t  __glibc_reserved[3];
 } linux_stat_t;
+#endif
 
 /* struct statx (256 B) — mask/size/mode pinned; the rest is demand-driven. */
 typedef struct {
@@ -119,6 +148,47 @@ typedef struct {
   void     (*sa_restorer)(void);            /* 144 */
 } linux_sigaction_t;                        /* 152 */
 
+typedef struct {
+  void     *ss_sp;
+  int       ss_flags;
+  /* size_t */ uint64_t ss_size;
+} linux_stack_t;
+
+#ifdef LINUX_LAYOUT_ARM64
+/* AArch64 sigcontext / fpsimd_context / mcontext_t (4384 B) / ucontext_t (4560 B). */
+typedef struct {
+  uint32_t magic;
+  uint32_t size;
+} linux_aarch64_ctx_t;
+
+typedef struct {
+  linux_aarch64_ctx_t head;            /* 0  */
+  uint32_t fpsr;                       /* 8  */
+  uint32_t fpcr;                       /* 12 */
+  struct {
+    uint64_t lo;
+    uint64_t hi;
+  } __attribute__((aligned(16))) vregs[32]; /* 16..528 */
+} linux_fpsimd_context_t;              /* 528 */
+
+typedef struct {
+  uint64_t fault_address;              /* 0   */
+  uint64_t regs[31];                   /* 8   */
+  uint64_t sp;                         /* 256 */
+  uint64_t pc;                         /* 264 */
+  uint64_t pstate;                     /* 272 */
+  uint8_t  __reserved[4096] __attribute__((aligned(16))); /* 288 */
+} linux_mcontext_t;                    /* 4384 */
+
+typedef struct {
+  uint64_t         uc_flags;           /* 0   */
+  void            *uc_link;            /* 8   */
+  linux_stack_t    uc_stack;           /* 16  */
+  linux_sigset_t   uc_sigmask;         /* 40  */
+  /* 8 bytes alignment padding because uc_mcontext has 16-byte alignment */
+  linux_mcontext_t uc_mcontext;        /* 176 */
+} linux_ucontext_t;                    /* 4560 */
+#else
 /* ucontext_t (968 B); mcontext_t gregs is a 23-entry greg_t[23] @0, fpregs ptr
  * @184.  Only the fields musl's rt_sigreturn needs are fully pinned. */
 typedef struct {
@@ -126,12 +196,6 @@ typedef struct {
   void    *fpregs;
   uint64_t __reserved1[8];
 } linux_mcontext_t;
-
-typedef struct {
-  void     *ss_sp;
-  int       ss_flags;
-  /* size_t */ uint64_t ss_size;
-} linux_stack_t;
 
 typedef struct {
   uint64_t       uc_flags;
@@ -144,6 +208,7 @@ typedef struct {
      by docs/linux-abi.md §6; this pad reproduces the measured total. */
   uint64_t __fpregs_mem[68];   /* 544 B -> total 968 */
 } linux_ucontext_t;
+#endif
 
 /* struct termios, x86_64 (60 B): c_line @16 (1 byte), c_cc @17; glibc's c_cc is
  * 32 bytes (NCCS) which carries the offsets: c_ispeed @52, c_ospeed @56.
@@ -167,12 +232,21 @@ typedef struct {
   uint16_t ws_ypixel;
 } linux_winsize_t;
 
-/* struct epoll_event — PACKED, 12 B: events @0, data @4. */
+#ifdef LINUX_LAYOUT_ARM64
+/* struct epoll_event — AArch64 is naturally aligned, 16 B: events @0, data @8. */
+typedef struct {
+  uint32_t events;
+  uint32_t __pad;
+  uint64_t data;
+} linux_epoll_event_t;
+#else
+/* struct epoll_event — x86_64 is PACKED, 12 B: events @0, data @4. */
 typedef struct {
   uint32_t events;
   /* epoll_data_t = union{void*ptr;int fd;uint32_t u32;uint64_t u64;} -> 8 B */
   uint64_t data;
 } __attribute__((packed)) linux_epoll_event_t;
+#endif
 
 /* struct pollfd (8 B) */
 typedef struct {

@@ -49,6 +49,7 @@
 
 struct process;
 
+#ifdef __x86_64__
 /* x86_64 Linux argument register order as the x64 trap frame stores it:
    rax=[0], and (rdi,rsi,rdx,r10,r8,r9) = regs[5],regs[4],regs[3],regs[9],
    regs[7],regs[8] -- the same scatter sys_mmap6 and compat_clone already use. */
@@ -56,6 +57,22 @@ static inline uint64_t l_arg(struct trap_frame *tf, int i) {
   static const unsigned char idx[6] = {5, 4, 3, 9, 7, 8};
   return (i >= 0 && i < 6) ? tf->regs[idx[i]] : 0;
 }
+
+static inline uint64_t l_user_sp(struct trap_frame *tf) {
+  return tf->lr;
+}
+#else
+/* AArch64 Linux argument register order: x8 = nr, x0..x5 = args 0..5, x0 = ret. */
+static inline uint64_t l_arg(struct trap_frame *tf, int i) {
+  return (i >= 0 && i < 6) ? tf->regs[i] : 0;
+}
+
+extern uint64_t arch_get_user_sp(void);
+static inline uint64_t l_user_sp(struct trap_frame *tf) {
+  (void)tf;
+  return arch_get_user_sp();
+}
+#endif
 
 /* int64 view of an argument (a pointer or a signed value). */
 static inline int64_t l_argi(struct trap_frame *tf, int i) {
