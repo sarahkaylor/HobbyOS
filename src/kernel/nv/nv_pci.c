@@ -51,6 +51,7 @@ static constexpr uint8_t  PCI_CFG_HEADER_TYPE  = 0x0EU;
 static constexpr uint8_t  PCI_CFG_BAR0         = 0x10U;
 static constexpr uint8_t  PCI_CFG_BAR4         = 0x20U;
 static constexpr uint8_t  PCI_CFG_BAR5         = 0x24U;
+static constexpr uint8_t  PCI_CFG_SUBSYS_VID   = 0x2CU;
 static constexpr uint8_t  PCI_CFG_CAP_PTR      = 0x34U;
 static constexpr uint8_t  PCI_HDR_MULTIFUNC    = 0x80U;
 static constexpr uint32_t PCI_CLASS_BASE_SHIFT = 24U;
@@ -707,7 +708,14 @@ int nv_pci_probe_and_init(void) {
   memset(&g_nv_hw, 0, sizeof(g_nv_hw));
   g_nv_hw.vendor_id = NV_VENDOR_NVIDIA;
   g_nv_hw.device_id = fdev;
-  g_nv_hw.revision = nv_pci_rd8(fbus, fslot, ffunc, PCI_CFG_REVISION_ID);
+  {
+    uint32_t subsys = nv_pci_rd32(fbus, fslot, ffunc, PCI_CFG_SUBSYS_VID);
+    g_nv_hw.subsystem_vendor_id = (uint16_t)(subsys & MASK_U16);
+    g_nv_hw.subsystem_device_id = (uint16_t)(subsys >> PCI_DEV_ID_SHIFT);
+    uint32_t cls_rev = nv_pci_rd32(fbus, fslot, ffunc, PCI_CFG_CLASS_REV);
+    g_nv_hw.pci_class = (cls_rev >> BYTE_SHIFT_1) & 0x00FFFFFFU;
+    g_nv_hw.revision = (uint8_t)(cls_rev & MASK_U8);
+  }
   g_nv_hw.bus = fbus;
   g_nv_hw.slot = fslot;
   g_nv_hw.func = ffunc;
@@ -822,7 +830,13 @@ int nv_pci_probe_and_init(void) {
     return NV_ERR_NODEV;
   }
 
-  g_nv_hw.vram_total = (uint64_t)nv_rd32(NV_FB_SIZE_MB_REG) << NV_MIB_SHIFT;
+  uint32_t fb_mb = nv_rd32(NV_FB_SIZE_MB_REG);
+  if (fb_mb != 0U && fb_mb != NV_MMIO_BAD_RD32) {
+    g_nv_hw.vram_total = (uint64_t)fb_mb << NV_MIB_SHIFT;
+  } else {
+    g_nv_hw.vram_total =
+        nv_decode_local_mem_range(nv_rd32(NV_PFB_PRI_MMU_LOCAL_MEM_RANGE));
+  }
   g_nv_hw.ptimer_freq = NV_PTIMER_FREQ_HZ;
   nv_init_arch_classes();
 
@@ -865,6 +879,10 @@ int nv_pci_probe_and_init(void) {
 
   uart_puts("[NV] GPU mapped: dev=0x");
   uart_print_hex(g_nv_hw.device_id);
+  uart_puts(" subsys=0x");
+  uart_print_hex(g_nv_hw.subsystem_vendor_id);
+  uart_puts(":0x");
+  uart_print_hex(g_nv_hw.subsystem_device_id);
   uart_puts(" arch=0x");
   uart_print_hex(g_nv_hw.arch);
   uart_puts(" chipset=0x");

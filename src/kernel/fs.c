@@ -1248,6 +1248,7 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
     dfd = fd_install(cur, f);
     if (dfd == -1) {
       if (f->type == FILE_TYPE_NTSYNC) ntsync_file_release(f); /* C2-ntsync */
+      else if (f->type == FILE_TYPE_DRM) nv_drm_file_release(f);
       else if (f->type == FILE_TYPE_HBRDP) {
         hbrdp_file_release(f->drm.priv);
         f->drm.priv = 0;
@@ -2700,6 +2701,9 @@ int file_stat_fd(struct process *p, int fd, struct k_stat *st, int *errp) {
     } else if (f->drm.kind == NV_DRM_FD_CARD) {
       k_stat_fill(st, K_DEV_DEVFS, 225, K_S_IFCHR | 0666, 0);
       st->st_rdev = (226u << 8) | 0u;
+    } else if (f->drm.kind == NV_DRM_FD_PRIME) {
+      k_stat_fill(st, K_DEV_DEVFS, (unsigned long)g_fd + 0x200000, K_S_IFREG | 0600,
+                  (long)nv_drm_file_size(f));
     } else {
       k_stat_fill(st, K_DEV_DEVFS, (unsigned long)g_fd + 0x200000, 0600,
                   (long)nv_drm_file_size(f));
@@ -4417,7 +4421,8 @@ void *file_hbrdp_priv(struct process *p, int fd) {
   return f->type == FILE_TYPE_HBRDP ? f->drm.priv : 0;
 }
 
-int file_drm_install(struct process *cur, int kind, void *priv) {
+int file_drm_install_flags(struct process *cur, int kind, void *priv,
+                           int cloexec) {
   cur = process_group(cur);
   if (!cur || cur->num_open_fds >= MAX_OPEN_FDS) return -EMFILE;
   struct file *f = file_alloc();
@@ -4427,7 +4432,7 @@ int file_drm_install(struct process *cur, int kind, void *priv) {
   f->open_flags = 0x2; /* O_RDWR */
   f->path[0] = '\0';
   __atomic_store_n(&f->type, FILE_TYPE_DRM, __ATOMIC_RELEASE);
-  int ufd = fd_install_cloexec(cur, f, 1);
+  int ufd = fd_install_cloexec(cur, f, cloexec ? 1 : 0);
   if (ufd < 0) {
     f->drm.priv = 0;
     f->drm.kind = 0;
@@ -4436,6 +4441,10 @@ int file_drm_install(struct process *cur, int kind, void *priv) {
     return -EMFILE;
   }
   return ufd;
+}
+
+int file_drm_install(struct process *cur, int kind, void *priv) {
+  return file_drm_install_flags(cur, kind, priv, 1);
 }
 
 void *file_drm_priv(struct process *p, int fd, int *kind_out) {

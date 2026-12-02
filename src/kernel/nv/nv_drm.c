@@ -102,7 +102,7 @@ static constexpr uint32_t NV_DRM_CLIENT_MAX        = 32u;
 static constexpr uint32_t NV_DRM_GEM_MAX           = 16384u;
 static constexpr uint32_t NV_DRM_CHAN_MAX          = 16u;
 static constexpr uint32_t NV_DRM_NVIF_MAX          = 64u;
-static constexpr uint32_t NV_DRM_PRIME_MAX         = 256u;
+static constexpr uint32_t NV_DRM_PRIME_MAX         = 1024u;
 static constexpr uint32_t NV_DRM_MAX_IOCTL_SYNCS   = 64u;
 static constexpr uint32_t NV_DRM_MAX_VM_BIND_OPS   = 128u;
 static constexpr uint32_t NV_DRM_MAX_EXEC_PUSHES   = 512u;
@@ -2044,6 +2044,8 @@ static int handle_prime(struct process *p, struct nv_drm_client *c,
     return -EFAULT;
 
   if (nr == NV_DRM_NR_PRIME_HANDLE_TO_FD) {
+    if (ph.flags & ~(NV_DRM_CLOEXEC | NV_DRM_RDWR))
+      return -EINVAL;
     uint32_t bo_idx = client_lookup_bo(c, ph.handle);
     if (!bo_idx) return -ENOENT;
     uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
@@ -2061,7 +2063,8 @@ static int handle_prime(struct process *p, struct nv_drm_client *c,
       bo_put_unlocked(bo_idx);
       return -ENOSPC;
     }
-    int fd = file_drm_install(p, NV_DRM_FD_PRIME, pp);
+    int cloexec = (ph.flags & NV_DRM_CLOEXEC) != 0;
+    int fd = file_drm_install_flags(p, NV_DRM_FD_PRIME, pp, cloexec);
     if (fd < 0) {
       fl = spinlock_acquire_irqsave(&g_drm_lock);
       drm_zero(pp, sizeof(*pp));
@@ -2070,7 +2073,11 @@ static int handle_prime(struct process *p, struct nv_drm_client *c,
       return fd;
     }
     ph.fd = fd;
-    return vm_kwrite(p, arg, &ph, sizeof(ph)) == 0 ? 0 : -EFAULT;
+    if (vm_kwrite(p, arg, &ph, sizeof(ph)) != 0) {
+      (void)file_close(p, fd);
+      return -EFAULT;
+    }
+    return 0;
   }
 
   /* PRIME_FD_TO_HANDLE */
@@ -2078,12 +2085,94 @@ static int handle_prime(struct process *p, struct nv_drm_client *c,
   struct nv_prime_priv *pp = (struct nv_prime_priv *)file_drm_priv(p, ph.fd, &fkind);
   if (!pp || fkind != NV_DRM_FD_PRIME)
     return -EINVAL;
-  uint32_t bo_idx = pp->bo_idx;
-  if (!bo_idx) return -EINVAL;
 
-  int rc = client_install_bo(c, bo_idx, &ph.handle);
+  uint32_t bo_idx = 0;
+  uint32_t existing = 0;
+  uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+  if (pp->in_use && pp->bo_idx > 0 && pp->bo_idx < NV_DRM_BO_POOL_MAX &&
+      g_bos[pp->bo_idx].in_use) {
+    bo_idx = pp->bo_idx;
+    bo_get_locked(bo_idx);
+    /* Match Linux drm_gem_prime_fd_to_handle: return the existing client GEM
+     * handle if this DRM client already holds a handle for the same BO. */
+    for (uint32_t i = 0; i < NV_DRM_GEM_MAX; i++) {
+      if (c->gem_handles[i] == (uint16_t)bo_idx) {
+        existing = i + 1u;
+        break;
+      }
+    }
+  }
+  spinlock_release_irqrestore(&g_drm_lock, fl);
+  if (!bo_idx)
+    return -EINVAL;
+
+  int rc = 0;
+  if (existing) {
+    ph.handle = existing;
+  } else {
+    rc = client_install_bo(c, bo_idx, &ph.handle);
+  }
+  bo_put_unlocked(bo_idx);
   if (rc != 0) return rc;
   return vm_kwrite(p, arg, &ph, sizeof(ph)) == 0 ? 0 : -EFAULT;
+}
+
+static int handle_dmabuf_ioctl(struct process *p, struct nv_prime_priv *pp,
+                               uint32_t type, uint32_t nr, uint64_t arg) {
+  if (!pp || type != NV_DMA_BUF_BASE)
+    return -ENOTTY;
+
+  if (nr == NV_DMA_BUF_NR_SYNC) {
+    struct nv_dma_buf_sync sync;
+    if (vm_user_read(p, arg, &sync, sizeof(sync)) != 0)
+      return -EFAULT;
+    if ((sync.flags & ~NV_DMA_BUF_SYNC_VALID_FLAGS_MASK) != 0ULL ||
+        (sync.flags & NV_DMA_BUF_SYNC_RW) == 0ULL)
+      return -EINVAL;
+    int is_vram = 0;
+    uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+    if (pp->in_use && pp->bo_idx > 0 && pp->bo_idx < NV_DRM_BO_POOL_MAX &&
+        g_bos[pp->bo_idx].in_use && g_bos[pp->bo_idx].vram_phys != 0ULL)
+      is_vram = 1;
+    spinlock_release_irqrestore(&g_drm_lock, fl);
+    __asm__ volatile("mfence" ::: "memory");
+    if (is_vram)
+      nv_bar2_flush();
+    return 0;
+  }
+
+  if (nr == NV_DMA_BUF_NR_EXPORT_SYNC_FILE) {
+    struct nv_dma_buf_export_sync_file exp;
+    if (vm_user_read(p, arg, &exp, sizeof(exp)) != 0)
+      return -EFAULT;
+    if ((exp.flags & ~(uint32_t)NV_DMA_BUF_SYNC_RW) != 0u ||
+        (exp.flags & (uint32_t)NV_DMA_BUF_SYNC_RW) == 0u)
+      return -EINVAL;
+    int sfd = -1;
+    int rc = nv_sync_create_signaled_syncfile_fd(p, &sfd);
+    if (rc != 0)
+      return rc;
+    exp.fd = sfd;
+    if (vm_kwrite(p, arg, &exp, sizeof(exp)) != 0) {
+      (void)file_close(p, sfd);
+      return -EFAULT;
+    }
+    return 0;
+  }
+
+  if (nr == NV_DMA_BUF_NR_IMPORT_SYNC_FILE) {
+    struct nv_dma_buf_import_sync_file imp;
+    if (vm_user_read(p, arg, &imp, sizeof(imp)) != 0)
+      return -EFAULT;
+    if ((imp.flags & ~(uint32_t)NV_DMA_BUF_SYNC_RW) != 0u ||
+        (imp.flags & (uint32_t)NV_DMA_BUF_SYNC_RW) == 0u)
+      return -EINVAL;
+    if (!nv_sync_is_valid_syncfile_fd(p, imp.fd))
+      return -EINVAL;
+    return 0;
+  }
+
+  return -ENOTTY;
 }
 
 static int nv_drm_ioctl_inner(struct process *p, int fd, unsigned long req,
@@ -2099,7 +2188,7 @@ static int nv_drm_ioctl_inner(struct process *p, int fd, unsigned long req,
   if (fkind == NV_DRM_FD_SYNCOBJ || fkind == NV_DRM_FD_SYNCFILE)
     return -ENOTTY;
   if (fkind == NV_DRM_FD_PRIME)
-    return -ENOTTY;
+    return handle_dmabuf_ioctl(p, (struct nv_prime_priv *)fpriv, type, nr, arg);
   if (type != NV_DRM_IOCTL_BASE)
     return -ENOTTY;
 
@@ -2459,5 +2548,134 @@ void nv_drm_on_munmap(struct process *grp, uint64_t addr, uint64_t len) {
   (void)addr;
   (void)len;
 }
+
+#ifdef KERNEL_MODE_UNIT_TEST
+/*
+ * Self-contained kernel unit test for PRIME/DMA-BUF export, same-client handle
+ * deduplication, cross-client import, lseek size query, and refcounted teardown
+ * on a coherent GART BO (runs cleanly on QEMU without physical GPU hardware).
+ */
+int nv_drm_test_prime_roundtrip(void) {
+  int f_before = frame_free_count();
+  uint32_t bo_idx = 0;
+
+  /* Allocate a 64 KiB GART BO directly in g_bos[]. */
+  struct nv_gart_bo gart;
+  drm_zero(&gart, sizeof(gart));
+  if (nv_gart_alloc(NV_PAGE_64K, 0, &gart) != 0)
+    return -1;
+
+  uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+  for (uint32_t i = 1; i < NV_DRM_BO_POOL_MAX; i++) {
+    if (!g_bos[i].in_use) {
+      drm_zero(&g_bos[i], sizeof(g_bos[i]));
+      g_bos[i].in_use = 1;
+      g_bos[i].gen = g_bo_gen++;
+      g_bos[i].refs = 1;
+      g_bos[i].domain = NV_NOUVEAU_GEM_DOMAIN_GART;
+      g_bos[i].size = NV_PAGE_64K;
+      g_bos[i].map_handle = (uint64_t)i << NV_DRM_MAP_HANDLE_BO_SHIFT;
+      g_bos[i].gart = gart;
+      bo_idx = i;
+      break;
+    }
+  }
+  spinlock_release_irqrestore(&g_drm_lock, fl);
+  if (!bo_idx) {
+    nv_gart_free(&gart);
+    return -2;
+  }
+
+  /* Create two synthetic DRM clients (client 1 exports, client 2 imports). */
+  struct nv_drm_client *c1 = 0, *c2 = 0;
+  fl = spinlock_acquire_irqsave(&g_drm_lock);
+  for (uint32_t i = 0; i < NV_DRM_CLIENT_MAX && (!c1 || !c2); i++) {
+    if (!g_clients[i].in_use) {
+      drm_zero(&g_clients[i], sizeof(g_clients[i]));
+      g_clients[i].in_use = 1;
+      if (!c1) c1 = &g_clients[i];
+      else c2 = &g_clients[i];
+    }
+  }
+  spinlock_release_irqrestore(&g_drm_lock, fl);
+  if (!c1 || !c2) {
+    bo_put_unlocked(bo_idx);
+    return -3;
+  }
+
+  uint32_t h1 = 0;
+  if (client_install_bo(c1, bo_idx, &h1) != 0 || h1 == 0)
+    return -4;
+  /* Drop initial creator ref; client 1 now holds the sole ref (refs == 1). */
+  bo_put_unlocked(bo_idx);
+
+  /* Export PRIME slot from client 1's handle (refs -> 2). */
+  uint32_t looked = client_lookup_bo(c1, h1);
+  if (looked != bo_idx)
+    return -5;
+  struct nv_prime_priv *pp = 0;
+  fl = spinlock_acquire_irqsave(&g_drm_lock);
+  for (uint32_t i = 0; i < NV_DRM_PRIME_MAX; i++) {
+    if (!g_primes[i].in_use) {
+      g_primes[i].in_use = 1;
+      g_primes[i].bo_idx = bo_idx;
+      pp = &g_primes[i];
+      break;
+    }
+  }
+  spinlock_release_irqrestore(&g_drm_lock, fl);
+  if (!pp) {
+    bo_put_unlocked(bo_idx);
+    return -6;
+  }
+
+  /* Verify nv_drm_file_size() reports exact BO size for PRIME fd. */
+  struct file fake_f;
+  drm_zero(&fake_f, sizeof(fake_f));
+  fake_f.type = FILE_TYPE_DRM;
+  fake_f.drm.kind = NV_DRM_FD_PRIME;
+  fake_f.drm.priv = pp;
+  if (nv_drm_file_size(&fake_f) != (int64_t)NV_PAGE_64K)
+    return -7;
+
+  /* Same-client deduplication: client 1 already owns bo_idx at h1. */
+  uint32_t dup_h = 0;
+  fl = spinlock_acquire_irqsave(&g_drm_lock);
+  for (uint32_t i = 0; i < NV_DRM_GEM_MAX; i++) {
+    if (c1->gem_handles[i] == (uint16_t)bo_idx) {
+      dup_h = i + 1u;
+      break;
+    }
+  }
+  spinlock_release_irqrestore(&g_drm_lock, fl);
+  if (dup_h != h1)
+    return -8;
+
+  /* Cross-client import into client 2 -> fresh handle h2 (refs -> 3). */
+  uint32_t h2 = 0;
+  if (client_install_bo(c2, bo_idx, &h2) != 0 || h2 == 0)
+    return -9;
+
+  /* Release client 1 and PRIME fd; BO must stay alive while client 2 holds h2! */
+  nv_drm_release_priv(NV_DRM_FD_RENDER, c1);
+  nv_drm_release_priv(NV_DRM_FD_PRIME, pp);
+  fl = spinlock_acquire_irqsave(&g_drm_lock);
+  int alive_after_c1 = (g_bos[bo_idx].in_use && g_bos[bo_idx].refs == 1);
+  spinlock_release_irqrestore(&g_drm_lock, fl);
+  if (!alive_after_c1)
+    return -10;
+
+  /* Release client 2 -> BO drops to 0 refs and returns every frame. */
+  nv_drm_release_priv(NV_DRM_FD_RENDER, c2);
+  fl = spinlock_acquire_irqsave(&g_drm_lock);
+  int freed = !g_bos[bo_idx].in_use;
+  spinlock_release_irqrestore(&g_drm_lock, fl);
+  if (!freed)
+    return -11;
+  if (frame_free_count() != f_before)
+    return -12;
+  return 0;
+}
+#endif
 
 #endif /* __x86_64__ */
