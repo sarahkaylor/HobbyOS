@@ -541,7 +541,7 @@ def check_gpu(ws: CDPClient, gpu_mode: str, shot_dir: str) -> dict:
         # Chrome 158 merged WebGL2 into the single WebGL feature bullet (GL_VERSION: OpenGL ES 3.0).
         for feature in ("Canvas", "Compositing", "Rasterization", "WebGL", "WebGPU"):
             # Shadow DOM deepText may put feature name and status on adjacent lines or same line
-            pat = rf"(?:^|\n){feature}\s*[:\t\n ]+Hardware accelerated"
+            pat = rf"(?:^|\n)(?:\*\s*)?{feature}\s*[:\t\n ]+Hardware accelerated"
             if not re.search(pat, active_status, re.IGNORECASE):
                 errors.append(f"chrome://gpu {feature} is NOT Hardware accelerated")
         if re.search(r"GPU0\s*[:\t\n ]*VENDOR\s*=\s*0x0000\s*,\s*DEVICE\s*=\s*0x0000", text, re.IGNORECASE):

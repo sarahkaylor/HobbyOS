@@ -398,7 +398,8 @@ def main():
         sbox_text = ws.eval_val(DEEP_TEXT_JS) or ""
         if "adequately sandboxed" in sbox_text.lower() or "not adequately sandboxed" in sbox_text.lower():
             break
-    sandbox_adequate = "adequately sandboxed" in sbox_text.lower()
+    sbox_low = sbox_text.lower()
+    sandbox_adequate = ("you are adequately sandboxed" in sbox_low and "not adequately sandboxed" not in sbox_low)
 
     # 3. chrome://components — live Omaha check against update.googleapis.com
     ws.call("Page.navigate", {"url": "chrome://components"})
