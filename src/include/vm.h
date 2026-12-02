@@ -483,6 +483,19 @@ struct vm_region *vm_region_find(struct addr_space *as, uint64_t va);
    page / stack-underflow classifier).  Diagnostics only. */
 struct vm_region *vm_region_above(struct addr_space *as, uint64_t va,
                                   uint64_t limit);
+/* SMP-safe locked region snapshots & range queries (safe under concurrent
+ * mmap/munmap/mprotect from sibling threads).  When `ref_obj` is non-zero and
+ * `out->obj` is non-NULL, the caller receives a vm_object reference and must
+ * release it via vm_object_unref(out->obj). */
+int vm_region_snapshot(struct addr_space *as, uint64_t va,
+                       struct vm_region *out, int ref_obj);
+int vm_region_snapshot_at(struct addr_space *as, int idx,
+                          struct vm_region *out);
+int vm_region_next_snapshot(struct addr_space *as, uint64_t va, uint64_t end,
+                            struct vm_region *out, int ref_obj);
+int vm_range_is_mapped(struct addr_space *as, uint64_t addr, uint64_t len);
+int vm_mincore_batch(struct addr_space *as, uint64_t addr, uint64_t npages,
+                     unsigned char *bits);
 int vm_as_census(struct addr_space *as, int *nr, int *anon, int *stack,
                  uint64_t *anon_bytes, uint64_t *biggest_anon,
                  uint64_t *resident, uint64_t *peak);
@@ -758,6 +771,9 @@ int vm_mremap_carry_private(struct process *grp, uint64_t src, uint64_t dst,
 /* munmap(addr, len): full or partial (region split); resident private
  * pages are freed.  Unaligned / outside a region -> -EINVAL. */
 int vm_munmap_range(struct process *grp, uint64_t addr, uint64_t len);
+/* Hole-tolerant munmap(addr, len): succeeds (returns 0) even if the range
+ * contains no mapped pages or starts in a hole, atomically under vm_lock. */
+int vm_munmap_span_tolerant(struct process *grp, uint64_t addr, uint64_t len);
 
 /* mprotect(addr, len, prot): the whole range must be mapped (else
  * -ENOMEM); updates each region, re-encodes resident PTEs, and ZAPS

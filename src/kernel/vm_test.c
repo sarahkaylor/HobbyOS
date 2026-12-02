@@ -478,11 +478,17 @@ static void test_vm_mmap_family(void) {
   EXPECT_EQ(vm_arch_walk(as, fix, 0), -1);
   /* The mapping itself survives DONTNEED. */
   EXPECT_EQ((vm_region_find(as, fix) != 0), 1);
-  /* Unknown advice is a no-op; an unmapped address is -EINVAL. */
+  /* Unknown advice is a no-op; an unmapped address is -ENOMEM (Linux). */
   EXPECT_EQ(vm_madvise(&fake, fix, 0x1000, 99), 0);
   EXPECT_EQ(vm_madvise(&fake, USER_MMAP_BASE_V2 + 0x300000, 0x1000,
                        VM_MADV_DONTNEED),
-            -EINVAL);
+            -ENOMEM);
+  /* Partially mapped span: zaps the mapped portion AND returns -ENOMEM. */
+  EXPECT_EQ(vm_touch(&fake, fix, 1, 0), 0);
+  EXPECT_EQ(as->resident_frames, 1);
+  EXPECT_EQ(vm_madvise(&fake, fix, 0x2000, VM_MADV_DONTNEED), -ENOMEM);
+  EXPECT_EQ(as->resident_frames, 0);
+  EXPECT_EQ(vm_arch_walk(as, fix, 0), -1);
 
   /* munmap drops the mapping (and its resident pages). */
   EXPECT_EQ(vm_touch(&fake, fix, 1, 0), 0);

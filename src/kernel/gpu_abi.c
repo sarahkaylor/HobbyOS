@@ -1303,8 +1303,9 @@ static void gpu_m2_drop_map(struct process* p, int pid, int fd, uint32_t res_id)
   struct process* g = process_group(p);
   struct process* owner = g ? g : p;
   if (owner && owner->as) {
-    struct vm_region* r = vm_region_find(owner->as, va);
-    if (r && r->kind == VMK_FB) vm_munmap_range(owner, va, len);
+    struct vm_region snap;
+    if (vm_region_snapshot(owner->as, va, &snap, 0) && snap.kind == VMK_FB)
+      vm_munmap_range(owner, va, len);
   }
 }
 

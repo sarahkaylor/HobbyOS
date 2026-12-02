@@ -711,10 +711,9 @@ static int maps_hex(char *out, uint64_t v) {
   return n;
 }
 
-/* One rendered line for region `idx`.  Returns the length (always > 0). */
-static int maps_line(struct process *p, struct addr_space *as, int idx,
+/* One rendered line for a snapshotted region `r`.  Returns the length (> 0). */
+static int maps_line(struct process *p, const struct vm_region *r,
                      char *out, int cap) {
-  const struct vm_region *r = &as->regions[idx];
   int n = 0;
 #define MPUT(ch) do { if (n < cap - 1) out[n++] = (ch); } while (0)
   n += maps_hex(out + n, r->base);
@@ -757,8 +756,9 @@ static int file_read_maps(struct process *p, struct file *f, char *ubuf,
   unsigned off = f->maps_cursor & 0xFF;
   char line[256];
   while (used < size) {
-    if (idx >= (unsigned)as->nr) break;
-    int n = maps_line(p, as, (int)idx, line, (int)sizeof line);
+    struct vm_region snap;
+    if (!vm_region_snapshot_at(as, (int)idx, &snap)) break;
+    int n = maps_line(p, &snap, line, (int)sizeof line);
     if (off >= (unsigned)n) { idx++; off = 0; continue; }
     int chunk = n - (int)off;
     if (chunk > size - used) chunk = size - used;
