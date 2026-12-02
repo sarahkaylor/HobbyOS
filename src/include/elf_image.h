@@ -158,6 +158,14 @@ struct elf_image {
 int elf_parse_ex(const void *buf, uint64_t len, struct elf_image *img,
                  uint32_t flags);
 
+/* Parse an ELF64 image from a header prefix `hdr` (`hdr_len` bytes) of a
+ * larger file of total length `file_len` bytes (`hdr_len <= file_len`).  The
+ * ELF header, program headers, and PT_INTERP string must reside inside
+ * [0, hdr_len); PT_LOAD file ranges are validated against `file_len`.
+ * Used by demand-paged file-backed execve (286+ MiB Chrome binaries). */
+int elf_parse_prefix(const void *hdr, uint64_t hdr_len, uint64_t file_len,
+                     struct elf_image *img, uint32_t flags);
+
 /* The GB-013 entry point: elf_parse_ex(buf, len, img, 0).  Kept as the
  * compat/default face so every existing caller and the T1 host test keep
  * their exact behaviour. */

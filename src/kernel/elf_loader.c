@@ -49,6 +49,7 @@
 #include "startup.h"
 #include "program_loader.h" /* struct elf_load_info + ELF_LOAD_* (lane B) */
 #include "fs.h" /* cp/ext2b: fs_read_ext2_file (PT_INTERP on /EXT) */
+#include "page_cache.h"
 #include "vfs.h"
 
 extern void uart_puts(const char *s);
@@ -717,6 +718,186 @@ int elf_loader_map_buffers(struct addr_space *as, const uint8_t *exe,
                        flags, info);
   }
   return el_map_pair(as, exe, exe_len, &eimg, 0, 0, 0, flags, info);
+}
+
+/* Read `n` bytes at `off` from `obj` into kernel buffer `dst` (used only for
+ * the single partial tail BSS page of a PT_LOAD where filesz < memsz). */
+static int el_obj_read_tail(struct vm_object *obj, uint64_t off, uint8_t *dst,
+                            uint64_t n) {
+  if (n == 0) return 0;
+  if (obj->pc_slot >= 0) {
+    int64_t r = pcache_read(obj, off, dst, n);
+    return r == (int64_t)n ? 0 : -EIO;
+  }
+  uint64_t done = 0;
+  while (done < n) {
+    uint64_t cur = off + done;
+    uint64_t p_off = cur & ~(uint64_t)(FRAME_SIZE - 1);
+    uint64_t in_pg = cur & (uint64_t)(FRAME_SIZE - 1);
+    uint64_t take = FRAME_SIZE - in_pg;
+    if (take > n - done) take = n - done;
+    uint64_t fr = vm_object_peek(obj, p_off);
+    if (fr) {
+      el_copy(dst + done, (const uint8_t *)phys_to_virt(fr) + in_pg, take);
+    } else {
+      el_zero(dst + done, take);
+    }
+    done += take;
+  }
+  return 0;
+}
+
+int elf_loader_map_object(struct addr_space *as, struct vm_object *exe_obj,
+                          uint64_t exe_len, const struct elf_image *eimg,
+                          const uint8_t *interp, uint64_t interp_len,
+                          uint32_t flags, struct elf_load_info *info) {
+  if (!as || !info || !exe_obj || exe_len == 0 || !eimg) return -ENOEXEC;
+  if (as->layout != VM_LAYOUT_COMPAT || !(flags & ELF_LOAD_COMPAT_INTERP) ||
+      (flags & ELF_LOAD_NATIVE))
+    return -ENOEXEC;
+  if (!eimg->has_interp || !interp || interp_len == 0) return -ENOEXEC;
+
+  el_zero((uint8_t *)info, sizeof *info);
+  info->parse_rc = ELF_OK;
+
+  if (eimg->needs_low_window &&
+      !vm_range_is_user(as, eimg->vaddr_base, eimg->vaddr_end - eimg->vaddr_base))
+    return -ENOEXEC;
+
+  for (uint32_t i = 0; i < eimg->nsegs; i++) {
+    const struct elf_segment *s = &eimg->segs[i];
+    if (s->memsz == 0) continue;
+    if ((s->vaddr & 0xFFFULL) != (s->offset & 0xFFFULL)) return -ENOEXEC;
+    if (s->offset > exe_len || s->filesz > exe_len - s->offset) return -ENOEXEC;
+  }
+
+  struct elf_image iimg;
+  int rc = el_admit_interp(interp, interp_len, &iimg, info);
+  if (rc != 0) return rc;
+
+  struct elf_plan eplan;
+  int plc = elf_build_plan(eimg, &eplan);
+  if (plc != ELF_OK || eplan.nreg == 0) {
+    if (plc != ELF_OK) info->parse_rc = plc;
+    return -ENOEXEC;
+  }
+
+  uint64_t base = 0;
+  int at_link = !eimg->is_pie &&
+                vm_range_is_user(as, eimg->vaddr_base, eplan.span);
+  if (at_link) {
+    base = eimg->vaddr_base;
+  } else if (eimg->is_pie) {
+    uint64_t cand = el_choose_base(eimg);
+    if (eplan.span <= USER_IMG_SIZE && cand + eplan.span <= ELF_USER_LIB_BASE) {
+      base = cand;
+    } else if (eplan.span <= CP_LARGE_PIE_MAX) {
+      base = CP_LARGE_PIE_BASE + (eimg->vaddr_base & (EL_IMG_ALIGN - 1));
+      if (!vm_range_is_user(as, base, eplan.span)) return -ENOSPC;
+    } else {
+      uart_puts("elf loader: PIE span exceeds CP_LARGE_PIE_MAX\n");
+      return -ENOSPC;
+    }
+  } else {
+    return -ENOEXEC;
+  }
+
+  /* Map each PT_LOAD demand-paged against exe_obj, splitting any partial
+   * initialized/BSS tail page into one zero-padded private page and mapping
+   * remaining pure BSS pages as demand-zero anonymous regions. */
+  for (uint32_t i = 0; i < eimg->nsegs; i++) {
+    const struct elf_segment *s = &eimg->segs[i];
+    if (s->memsz == 0) continue;
+    uint64_t v_lo = elf_page_down(s->vaddr);
+    uint64_t f_lo = elf_page_down(s->offset);
+    uint64_t v_file_end = s->vaddr + s->filesz;
+    uint64_t v_file_hi = (s->filesz > 0) ? elf_page_up(v_file_end) : v_lo;
+    uint64_t v_mem_hi = elf_page_up(s->vaddr + s->memsz);
+    uint16_t prot = elf_pf_to_vmprot(s->flags);
+
+    int has_partial_bss =
+        (s->filesz > 0 && s->memsz > s->filesz && (v_file_end & 0xFFFULL) != 0);
+    uint64_t full_file_end = has_partial_bss ? elf_page_down(v_file_end) : v_file_hi;
+
+    if (full_file_end > v_lo) {
+      uint64_t rva = base + (v_lo - eimg->vaddr_base);
+      if (vm_region_insert(as, rva, full_file_end - v_lo, prot, VMK_IMG,
+                           VM_MAP_PRIVATE, exe_obj, f_lo) != 0) {
+        uart_puts("elf loader: demand file region insert failed\n");
+        return -EINVAL;
+      }
+    }
+    if (has_partial_bss) {
+      uint64_t tail_va = base + (full_file_end - eimg->vaddr_base);
+      uint64_t tail_foff = f_lo + (full_file_end - v_lo);
+      uint64_t keep = v_file_end - full_file_end;
+      if (vm_region_insert(as, tail_va, FRAME_SIZE, prot, VMK_IMG,
+                           VM_MAP_PRIVATE | VM_MAP_ANONYMOUS, 0, 0) != 0) {
+        uart_puts("elf loader: demand tail region insert failed\n");
+        return -EINVAL;
+      }
+      uint64_t fr = frame_alloc_zeroed();
+      if (!fr) return -ENOMEM;
+      rc = el_obj_read_tail(exe_obj, tail_foff, (uint8_t *)phys_to_virt(fr), keep);
+      if (rc != 0) {
+        frame_free(fr);
+        return rc;
+      }
+      if (prot & VM_PROT_EXEC)
+        __builtin___clear_cache((char *)phys_to_virt(fr),
+                                (char *)phys_to_virt(fr) + FRAME_SIZE);
+      if (vm_map_page(as, tail_va, fr, prot, VMK_IMG) != 0) {
+        frame_free(fr);
+        return -ENOMEM;
+      }
+    }
+    if (v_mem_hi > v_file_hi) {
+      uint64_t bss_va = base + (v_file_hi - eimg->vaddr_base);
+      if (vm_region_insert(as, bss_va, v_mem_hi - v_file_hi, prot, VMK_IMG,
+                           VM_MAP_PRIVATE | VM_MAP_ANONYMOUS, 0, 0) != 0) {
+        uart_puts("elf loader: demand bss region insert failed\n");
+        return -EINVAL;
+      }
+    }
+  }
+
+  /* Map the dynamic interpreter (ld.so) into a USER_LIB slot (unrelocated). */
+  struct elf_plan iplan;
+  int ipl = elf_build_plan(&iimg, &iplan);
+  if (ipl != ELF_OK || iplan.nreg == 0) {
+    info->parse_rc = ipl;
+    return -ENOEXEC;
+  }
+  if (iplan.span == 0 || iplan.span > USER_LIB_SLOT_SIZE) {
+    uart_puts("elf loader: interpreter does not fit one USER_LIB slot\n");
+    return -ENOSPC;
+  }
+  uint64_t interp_base = el_lib_slot_find(as, iplan.span);
+  if (!interp_base) {
+    uart_puts("elf loader: no free USER_LIB slot for the interpreter\n");
+    return -ENOSPC;
+  }
+  uint8_t *istage = 0;
+  uint64_t istage_pages = 0;
+  rc = el_stage_build(&iimg, &iplan, interp, interp_len, interp_base,
+                      "elf loader: interpreter", 0, &istage, &istage_pages);
+  if (rc != 0) return rc;
+  rc = el_map_stage(as, interp_base, &iplan, istage, VMK_LIB);
+  el_free_contig(virt_to_phys(istage), istage_pages);
+  if (rc != 0) return rc;
+
+  uint64_t exe_entry = base + (eimg->entry - eimg->vaddr_base);
+  info->base = base;
+  info->entry = interp_base + (iimg.entry - iimg.vaddr_base);
+  info->exe_entry = exe_entry;
+  info->phdr = el_phdr_va(eimg, base);
+  info->phnum = eimg->phnum;
+  info->phent = eimg->phent;
+  info->interp_base = interp_base;
+  info->interpreted = 1;
+  info->native = 0;
+  info->sp = el_native_sp();
+  return 0;
 }
 
 int elf_loader_read_interp(const char *interp, uint8_t **buf, uint64_t *len,

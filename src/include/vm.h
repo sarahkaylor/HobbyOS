@@ -179,6 +179,12 @@
 #define ARM_COMPAT_KHOLE_HI ARM_COMPAT_VA_LO
 #define CP_VA_HI 0x7ffffffff000ULL
 #define CP_MMAP_TOP 0x7ffff7fff000ULL
+/* Compat large-PIE base for dynamic Linux executables whose PT_LOAD span
+ * exceeds the legacy 128 MiB USER_IMG_SIZE slot before USER_LIB_BASE (e.g.
+ * official Google Chrome at ~288 MiB).  Sits above USER_VA_TOP (96 GiB),
+ * 2 MiB aligned inside L0[0]/PML4[0], well clear of CP_MMAP_TOP (~128 TiB). */
+#define CP_LARGE_PIE_BASE 0x2000000000ULL /* 128 GiB */
+#define CP_LARGE_PIE_MAX  0x40000000ULL   /* 1 GiB max executable span */
 /* Two-page x86_64 Linux vDSO placement inside [0x7fffffff0000, CP_VA_HI):
  * [0x7fffffff0000, CP_VA_HI (0x7ffffffff000)) sits strictly above both Wine
  * wine-preloader's preload_info[3] ([0x7ffffe000000, 0x7fffffff0000)) and

@@ -54,6 +54,7 @@
 #include "linux_compat_seccomp.h"
 #include "linux_syscall.h"
 #include "net.h"
+#include "page_cache.h"
 #include "process.h"
 #include "program_loader.h"
 #include "tmpfs.h"
@@ -79,6 +80,7 @@ extern void linux_compat_sig_exec(struct process *p);
 
 #define LX_SHEBANG_DEPTH 4     /* Linux: bprm->interp recursion > 4 is ELOOP */
 #define LX_SHEBANG_BUF 256     /* BINPRM_BUF_SIZE */
+#define LX_HDR_PREFIX_MAX 16384 /* Header prefix read for demand-paged ELF */
 #define LX_SIGSEGV 11
 
 /* ---- small helpers ------------------------------------------------------ */
@@ -291,12 +293,44 @@ struct lx_image {
   uint8_t *buf;
   uint32_t size;
   uint64_t pages;
+  struct vm_object *obj;
+  uint64_t file_size;
 };
 
 static void lx_image_free(struct lx_image *im) {
   lx_free_run(im->buf, im->pages);
   im->buf = 0;
   im->pages = 0;
+  im->size = 0;
+  if (im->obj) {
+    vm_object_unref(im->obj);
+    im->obj = 0;
+  }
+  im->file_size = 0;
+}
+
+/* Try opening an executable on an ext2 mount as a demand-paged vm_object
+ * without copying the file into RAM.  Returns 0 on success (im->obj and
+ * im->file_size set), -ENOSYS if not on an ext2 mount / pcache unready
+ * (caller falls back to lx_read_file), or negative errno. */
+static int lx_open_ext2_obj(char *abs, struct lx_image *im) {
+  im->buf = 0;
+  im->pages = 0;
+  im->size = 0;
+  im->obj = 0;
+  im->file_size = 0;
+  for (int hop = 0; hop < 8; hop++) {
+    if (tmpfs_owns(abs)) return -ENOSYS;
+    struct vm_object *obj = 0;
+    uint64_t fsz = 0;
+    int r = ext2v_open_exec_obj(abs, VFS_PATH_MAX, &obj, &fsz);
+    if (r == EXT2_EXTERNAL) continue;
+    if (r != 0) return r;
+    im->obj = obj;
+    im->file_size = fsz;
+    return 0;
+  }
+  return -ELOOP;
 }
 
 /* Read the file at canonical `abs` (a VFS_PATH_MAX buffer, rewritten when a
@@ -695,10 +729,15 @@ int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
   if (rc != 0) return rc;
 
   /* 3. the image, through "#!" */
-  struct lx_image im = {0, 0, 0}, ii = {0, 0, 0};
+  struct lx_image im = {0, 0, 0, 0, 0}, ii = {0, 0, 0, 0, 0};
+  uint64_t hdr_pages = 0;
+  uint8_t *hdr_buf = lx_alloc_run(LX_HDR_PREFIX_MAX, &hdr_pages);
+  uint32_t hdr_len = 0;
+  int use_obj = 0;
   uint32_t exec_mode = 0755, exec_uid = 0, exec_gid = 0;
   int have_exec_stat = 0;
   int depth = 0;
+  if (!hdr_buf) { rc = -ENOMEM; goto fail_pre; }
   for (;;) {
     /* Capture mode/uid/gid & verify execute permission on the binary. */
     {
@@ -724,16 +763,38 @@ int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
         have_exec_stat = 1;
       }
     }
-    rc = lx_read_file(abs, &im);
-    if (rc != 0) goto fail_pre;
-    if (im.size >= 4 && im.buf[0] == 0x7f && im.buf[1] == 'E' &&
-        im.buf[2] == 'L' && im.buf[3] == 'F')
+    use_obj = 0;
+    hdr_len = 0;
+    rc = lx_open_ext2_obj(abs, &im);
+    const uint8_t *probe_buf = 0;
+    uint32_t probe_len = 0;
+    if (rc == 0) {
+      uint64_t want = im.file_size < LX_HDR_PREFIX_MAX ? im.file_size : LX_HDR_PREFIX_MAX;
+      int64_t got = pcache_read(im.obj, 0, hdr_buf, want);
+      if (got <= 0) {
+        rc = got < 0 ? (int)got : -ENOEXEC;
+        goto fail_pre;
+      }
+      hdr_len = (uint32_t)got;
+      probe_buf = hdr_buf;
+      probe_len = hdr_len;
+      use_obj = 1;
+    } else if (rc == -ENOSYS) {
+      rc = lx_read_file(abs, &im);
+      if (rc != 0) goto fail_pre;
+      probe_buf = im.buf;
+      probe_len = im.size;
+    } else {
+      goto fail_pre;
+    }
+    if (probe_len >= 4 && probe_buf[0] == 0x7f && probe_buf[1] == 'E' &&
+        probe_buf[2] == 'L' && probe_buf[3] == 'F')
       break;
-    if (im.size >= 2 && im.buf[0] == '#' && im.buf[1] == '!') {
+    if (probe_len >= 2 && probe_buf[0] == '#' && probe_buf[1] == '!') {
       if (++depth > LX_SHEBANG_DEPTH) { rc = -ELOOP; goto fail_pre; }
       char interp[LX_SHEBANG_BUF], iarg[LX_SHEBANG_BUF];
       int has_arg = 0;
-      rc = lx_parse_shebang(im.buf, im.size, interp, iarg, &has_arg);
+      rc = lx_parse_shebang(probe_buf, probe_len, interp, iarg, &has_arg);
       lx_image_free(&im);
       if (rc != 0) goto fail_pre;
       rc = lx_args_shebang(&args, interp, has_arg ? iarg : 0, execfn);
@@ -752,9 +813,22 @@ int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
 
   /* 4. parse; the interpreter */
   struct elf_image eimg;
-  rc = elf_parse_ex(im.buf, im.size, &eimg, ELF_PARSE_ALLOW_INTERP);
+  if (use_obj) {
+    rc = elf_parse_prefix(hdr_buf, hdr_len, im.file_size, &eimg,
+                          ELF_PARSE_ALLOW_INTERP);
+    if ((rc == ELF_ERR_PHOFF || rc == ELF_ERR_INTERP_PATH) &&
+        im.file_size > hdr_len && im.file_size <= USER_IMG_SIZE) {
+      lx_image_free(&im);
+      use_obj = 0;
+      rc = lx_read_file(abs, &im);
+      if (rc != 0) goto fail_pre;
+      rc = elf_parse_ex(im.buf, im.size, &eimg, ELF_PARSE_ALLOW_INTERP);
+    }
+  } else {
+    rc = elf_parse_ex(im.buf, im.size, &eimg, ELF_PARSE_ALLOW_INTERP);
+  }
   if (rc != ELF_OK) {
-    lx_row("refused", cur, abs, rc, im.size);
+    lx_row("refused", cur, abs, rc, use_obj ? (long)im.file_size : (long)im.size);
     rc = -ENOEXEC;
     goto fail_pre;
   }
@@ -762,10 +836,31 @@ int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
     rc = -ENOEXEC; /* a native HobbyOS (LDHOBBY.SO) program: not this ABI */
     goto fail_pre;
   }
-  if (elf_loader_probe_native_buf(im.buf, im.size) == 1) {
+  if (elf_loader_probe_native_buf(use_obj ? hdr_buf : im.buf,
+                                  use_obj ? hdr_len : im.size) == 1) {
     rc = -ENOEXEC;
     goto fail_pre;
   }
+  if (use_obj) {
+    /* Demand-paged file-backed loading requires an interpreted compat ELF
+     * (so ld.so performs relocations) with page-offset-congruent PT_LOADs.
+     * Static-PIEs fall back cleanly to the eager buffer path. */
+    int can_demand = CP_COMPAT_AS && eimg.has_interp;
+    for (uint32_t si = 0; can_demand && si < eimg.nsegs; si++) {
+      if (eimg.segs[si].memsz > 0 &&
+          ((eimg.segs[si].vaddr & 0xFFFULL) != (eimg.segs[si].offset & 0xFFFULL)))
+        can_demand = 0;
+    }
+    if (!can_demand) {
+      lx_image_free(&im);
+      use_obj = 0;
+      rc = lx_read_file(abs, &im);
+      if (rc != 0) goto fail_pre;
+    }
+  }
+  lx_free_run(hdr_buf, hdr_pages);
+  hdr_buf = 0;
+  hdr_pages = 0;
   if (eimg.has_interp) {
     rc = lx_read_interp(cur, eimg.interp, &ii);
     if (rc != 0) goto fail_pre;
@@ -819,8 +914,12 @@ int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
 
   /* 7. image + interpreter, stack, heap */
   struct elf_load_info li;
-  int mrc = elf_loader_map_buffers(nas, im.buf, im.size, ii.buf, ii.size,
-                                   ELF_LOAD_COMPAT_INTERP, &li);
+  int mrc = use_obj
+                ? elf_loader_map_object(nas, im.obj, im.file_size, &eimg,
+                                        ii.buf, ii.size,
+                                        ELF_LOAD_COMPAT_INTERP, &li)
+                : elf_loader_map_buffers(nas, im.buf, im.size, ii.buf, ii.size,
+                                         ELF_LOAD_COMPAT_INTERP, &li);
   if (mrc != 0) {
     lx_row("map-failed", cur, abs, mrc, li.parse_rc);
     goto fail_post;
@@ -887,6 +986,7 @@ int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
   return LX_EXEC_DONE;
 
 fail_pre:
+  lx_free_run(hdr_buf, hdr_pages);
   lx_image_free(&im);
   lx_image_free(&ii);
   lx_args_free(&args);
@@ -895,6 +995,7 @@ fail_pre:
 fail_post:
   /* Linux: past the point of no return a failed exec is a fatal SIGSEGV. */
   lx_row("dead", cur, abs, 0, 0);
+  lx_free_run(hdr_buf, hdr_pages);
   lx_image_free(&im);
   lx_image_free(&ii);
   lx_args_free(&args);

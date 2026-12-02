@@ -103,6 +103,15 @@ int ext2v_access(char *abs, int mode, int follow);
 int ext2v_read_image(char *abs, uint8_t **buf_out, uint32_t *size_out,
                      uint32_t *pages_out, uint32_t max);
 
+/* Demand-paged exec: resolve `abs` on any mounted ext2 filesystem (checking
+ * S_IFREG and execute bits, following symlinks) and return a ref-counted
+ * page-cache vm_object covering the file without copying it into RAM.
+ * Returns 0 on success, EXT2_EXTERNAL (abs rewritten) if a symlink leaves
+ * the mount, -ENOSYS if not on an ext2 mount / pcache unready, or -errno. */
+struct vm_object;
+int ext2v_open_exec_obj(char *abs, int cap, struct vm_object **obj_out,
+                        uint64_t *size_out);
+
 /* Internal to the ext2 kernel glue (ext2_obj.c, the VM object): the single
  * ext2 lock and the mounted filesystem.  ext2v_unlock(1) flushes first. */
 void ext2v_lock(void);
