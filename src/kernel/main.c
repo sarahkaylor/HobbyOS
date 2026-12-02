@@ -78,7 +78,11 @@ void irq_handler_c(struct trap_frame *tf) {
   } else if (intid >= 48 && intid <= 79) {
     extern void virtio_input_handle_irq(int irq);
     virtio_input_handle_irq(intid);
+#ifdef __x86_64__
   } else if (intid == 30) {
+#else
+  } else if (intid == 27) {
+#endif
     // Timer PPI
     timer_reload();
     sched_acct_tick();
@@ -495,6 +499,12 @@ static void test_wave_loader(void *arg) {
 #endif
 
 void main(void) {
+#ifndef __x86_64__
+  /* Enable MMU + WB Inner-Shareable caches BEFORE uart_init() / kconsole:
+     kconsole's wire_lock uses LDAXR/STLXR exclusives, which fault on real
+     ARM64 hardware / Apple Silicon HVF when MMU is off (Device-nGnRnE). */
+  mmu_init();
+#endif
   uart_init();
   /* SEC-4 (security-plan.md #4): seed the stack canary before anything
      instrumented runs; src/kernel/ssp.c. */
@@ -503,7 +513,9 @@ void main(void) {
   uart_puts("Booting AArch64 OS...\n");
 
   // Virtual Memory Protection
+#ifdef __x86_64__
   mmu_init();
+#endif
   uart_puts("MMU Initialized: Page Tables setup securely.\n");
 
   if (virtio_gpu_init() == 0) {

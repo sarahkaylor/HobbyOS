@@ -361,12 +361,27 @@ else
   USER_CFLAGS = -O2 -Wall -Wextra -g -Isrc/user_include -Isrc/user_include/graphics -Isrc/include -Isrc/libc/include --target=aarch64-none-elf -ffreestanding -mcpu=cortex-a53
   ARCH_DIR = src/kernel/arch/arm
   LDFLAGS = -T linker.ld
+  # ARM QEMU acceleration: auto-use Apple Silicon Hypervisor.framework (hvf)
+  # on macOS arm64 for near-native speed (~130ms direct / ~5s UEFI vs TCG),
+  # and keep MTTCG on non-arm64 hosts (e.g. x86_64 Linux CI).  Override with
+  # ARM_ACCEL=tcg or ARM_ACCEL=hvf.
+  UNAME_M := $(shell uname -m)
+  ifeq ($(UNAME_S)-$(UNAME_M),Darwin-arm64)
+    ARM_ACCEL ?= hvf
+  else
+    ARM_ACCEL ?= tcg
+  endif
+  ifeq ($(ARM_ACCEL),hvf)
+    ARM_QEMU_MACHINE = -M virt,gic-version=3,highmem=on -cpu host -accel hvf
+  else
+    ARM_QEMU_MACHINE = -M virt -cpu cortex-a53 -accel tcg,thread=multi -semihosting
+  endif
   # QEMU parameters for ARM: 8 cores, 16GB RAM, booting with UEFI (RAM x2,
   # see the VM RAM comment at the top).
   # GX (§3-D5): GX_GPU_DEV/GX_GPU_DISPLAY resolve after the MODE/QEMU_ARGS
   # block below — gl -> virtio-gpu-gl-device + `gtk,gl=on`, soft (default
   # for every headless tier) -> virtio-gpu-device + the plain display.
-  QEMU_CMD = $(QEMU) -M virt -cpu cortex-a53 -smp $(QEMU_SMP) -m 16384M -accel tcg,thread=multi -bios $(EDK2_AARCH64) -display $(GX_GPU_DISPLAY) -serial stdio -drive if=none,file=disk.img,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 -device $(GX_GPU_DEV) -device virtio-keyboard-device -device virtio-tablet-device -netdev user,id=net0 -device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56 -semihosting -action shutdown=poweroff $(QEMU_ARGS)
+  QEMU_CMD = $(QEMU) $(ARM_QEMU_MACHINE) -smp $(QEMU_SMP) -m 16384M -bios $(EDK2_AARCH64) -display $(GX_GPU_DISPLAY) -serial stdio -drive if=none,file=disk.img,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 -device $(GX_GPU_DEV) -device virtio-keyboard-device -device virtio-tablet-device -netdev user,id=net0 -device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56 -action shutdown=poweroff $(QEMU_ARGS)
 endif
 
 # cp/ext2 (docs/cp-ext2.md): the optional writable ext2 data disk, x86_64
@@ -386,10 +401,13 @@ endif
 # to a WAV file on the host (never a host audio backend: strix's PipeWire is the
 # user's desktop).  Unset -> the QEMU line is byte-for-byte unchanged.
 #   CP_AUDIO_WAV=/abs/path/out.wav make ARCH=intel run ...
+#   CP_AUDIO_WAV=/abs/path/out.wav make ARCH=arm run ...
 CP_AUDIO_WAV ?=
-ifeq ($(ARCH),intel)
 ifneq ($(strip $(CP_AUDIO_WAV)),)
+ifeq ($(ARCH),intel)
 QEMU_CMD += -audiodev wav,id=cpsnd0,path=$(CP_AUDIO_WAV),out.frequency=48000,out.channels=2,out.format=s16 -device virtio-sound-pci,audiodev=cpsnd0,streams=1
+else
+QEMU_CMD += -audiodev wav,id=cpsnd0,path=$(CP_AUDIO_WAV),out.frequency=48000,out.channels=2,out.format=s16 -device virtio-sound-device,audiodev=cpsnd0,streams=1
 endif
 endif
 

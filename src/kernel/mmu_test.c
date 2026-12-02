@@ -17,6 +17,7 @@ extern uint64_t l2_table_1[MAX_CPUS][512];
 #endif
 
 #define PT_MEM_NORMAL       1
+#define PT_SH_IS            (0b11 << 8)
 #define PT_USER_RW          (0b01 << 6)
 
 static void test_mmu_make_user_block_desc(void) {
@@ -33,8 +34,8 @@ static void test_mmu_make_user_block_desc(void) {
   // Verify AArch64 block descriptor
   EXPECT_EQ((desc & 0x0000FFFFFFFFF000ULL) == phys_addr, 1);
 
-  // Verify attributes
-  uint64_t attr = (PT_MEM_NORMAL << 2) | (1 << 10) | 0b01;
+  // Verify attributes (Normal WB, Inner Shareable, AF, EL0 RW, PXN)
+  uint64_t attr = (PT_MEM_NORMAL << 2) | PT_SH_IS | (1 << 10) | 0b01;
   attr |= PT_USER_RW;
   attr |= (1ULL << 53);
 

@@ -3681,7 +3681,9 @@ static void sched_resume_task(uint32_t cpu, int next, int ru_prev, int ru_vol,
       sb[si] = 0;
       uart_puts(sb);
     }
+#ifdef __x86_64__
     local_tf.spsr = (local_tf.spsr | 0x200) & ~0x10000ULL;
+#endif
   }
   {
     extern struct vm_region *vm_region_find(struct addr_space *as, uint64_t va);

@@ -11,30 +11,11 @@ extern uint32_t get_cpuid(void);
 uint64_t l1_table[MAX_CPUS][512] __attribute__((aligned(4096)));
 static uint64_t l2_table_0[512] __attribute__((aligned(4096)));
 uint64_t l2_table_1[MAX_CPUS][512] __attribute__((aligned(4096)));
-static uint64_t l2_table_2[512] __attribute__((aligned(4096)));
-static uint64_t l2_table_3[512] __attribute__((aligned(4096)));
-static uint64_t l2_table_4[512] __attribute__((aligned(4096)));
-static uint64_t l2_table_5[512] __attribute__((aligned(4096)));
-static uint64_t l2_table_6[512] __attribute__((aligned(4096)));
-static uint64_t l2_table_7[512] __attribute__((aligned(4096)));
-static uint64_t l2_table_8[512] __attribute__((aligned(4096)));
-/* WE1 (arm-16gib-map): the identity map extends 0..18 GiB (L1[0..17]) so
-   a 16 GiB guest boots.  Limine's `linux`-protocol loader places the flat
-   image just below the TOP of RAM (~93.6 MiB down), i.e. ~8.98 GiB in an
-   8 GiB guest but ~12.98/~16.98 GiB in 12/16 GiB guests -- tables 0..8
-   (<=9 GiB) left those loads unmapped, so the MMU enable in mmu_init_core
-   faulted on the very next instruction fetch (hang at the banner).  The
-   cover through 18 GiB also exceeds the 16 GiB guest's RAM top (17 GiB),
-   so the table-framed image + BSS land well inside the map. */
-static uint64_t l2_table_9[512] __attribute__((aligned(4096)));
-static uint64_t l2_table_10[512] __attribute__((aligned(4096)));
-static uint64_t l2_table_11[512] __attribute__((aligned(4096)));
-static uint64_t l2_table_12[512] __attribute__((aligned(4096)));
-static uint64_t l2_table_13[512] __attribute__((aligned(4096)));
-static uint64_t l2_table_14[512] __attribute__((aligned(4096)));
-static uint64_t l2_table_15[512] __attribute__((aligned(4096)));
-static uint64_t l2_table_16[512] __attribute__((aligned(4096)));
-static uint64_t l2_table_17[512] __attribute__((aligned(4096)));
+/* WE1 (arm-16gib-map): identity map tables for 2..18 GiB (L1[2..17]) so a
+   16 GiB guest boots (Limine loads the flat image near RAM top).  Stored as a
+   contiguous 2D array so mmu_init_tables needs no pointer table in .rodata
+   (flat ARM64 binary runs at a runtime slide without relocations). */
+static uint64_t l2_ram_tables[16][512] __attribute__((aligned(4096)));
 /* P2.2 (S2): the kernel half of a v2 root's 1-2 GiB window.  v1 roots
    keep per-CPU l2_table_1[c] (which carries the legacy user overlay);
    v2 roots share this kernel-only table instead: the 0x44000000-0x46000000
@@ -69,11 +50,12 @@ static volatile uint32_t arm_asid_gen[MAX_PROCESSES];
 static uint32_t arm_asid_seen[MAX_CPUS][MAX_PROCESSES] __attribute__((aligned(64)));
 
 #define MAIR_DEVICE_nGnRnE  0x00
-#define MAIR_NORMAL_NC      0x44  // Normal Non-Cacheable (avoids explicit flushes)
+#define MAIR_NORMAL_WB      0xFF  // Normal Inner/Outer Write-Back RW-Allocate (required for HVF exclusives + speed)
 
 #define PT_MEM_DEVICE       0
 #define PT_MEM_NORMAL       1
 
+#define PT_SH_IS            (0b11ULL << 8) // Inner Shareable (required for exclusives + SMP coherency)
 #define PT_KERNEL_RW        (0b00 << 6) // AP[2:1] Kernel Read/Write, User No Access
 #define PT_USER_RW          (0b01 << 6) // AP[2:1] User Read/Write, Kernel Read/Write
 
@@ -97,42 +79,13 @@ void mmu_init_tables(void) {
     // Descriptor type: 0b11 (Table)
     l1_table[c][0] = ((uint64_t)&l2_table_0) | 0b11;
     l1_table[c][1] = ((uint64_t)&l2_table_1[c]) | 0b11;
-    l1_table[c][2] = ((uint64_t)&l2_table_2) | 0b11;
-    l1_table[c][3] = ((uint64_t)&l2_table_3) | 0b11;
-    l1_table[c][4] = ((uint64_t)&l2_table_4) | 0b11;
-    l1_table[c][5] = ((uint64_t)&l2_table_5) | 0b11;
-    l1_table[c][6] = ((uint64_t)&l2_table_6) | 0b11;
-    l1_table[c][7] = ((uint64_t)&l2_table_7) | 0b11;
-    l1_table[c][8] = ((uint64_t)&l2_table_8) | 0b11;
-    l1_table[c][9] = ((uint64_t)&l2_table_9) | 0b11;
-    l1_table[c][10] = ((uint64_t)&l2_table_10) | 0b11;
-    l1_table[c][11] = ((uint64_t)&l2_table_11) | 0b11;
-    l1_table[c][12] = ((uint64_t)&l2_table_12) | 0b11;
-    l1_table[c][13] = ((uint64_t)&l2_table_13) | 0b11;
-    l1_table[c][14] = ((uint64_t)&l2_table_14) | 0b11;
-    l1_table[c][15] = ((uint64_t)&l2_table_15) | 0b11;
-    l1_table[c][16] = ((uint64_t)&l2_table_16) | 0b11;
-    l1_table[c][17] = ((uint64_t)&l2_table_17) | 0b11;
+    for (int t = 0; t < 16; t++) {
+      l1_table[c][2 + t] = ((uint64_t)&l2_ram_tables[t]) | 0b11;
+    }
   }
 
   for (int i = 0; i < 512; i++) {
     l2_table_0[i] = 0;
-    l2_table_2[i] = 0;
-    l2_table_3[i] = 0;
-    l2_table_4[i] = 0;
-    l2_table_5[i] = 0;
-    l2_table_6[i] = 0;
-    l2_table_7[i] = 0;
-    l2_table_8[i] = 0;
-    l2_table_9[i] = 0;
-    l2_table_10[i] = 0;
-    l2_table_11[i] = 0;
-    l2_table_12[i] = 0;
-    l2_table_13[i] = 0;
-    l2_table_14[i] = 0;
-    l2_table_15[i] = 0;
-    l2_table_16[i] = 0;
-    l2_table_17[i] = 0;
   }
 
   // 4. Populate L2 Tables
@@ -145,135 +98,15 @@ void mmu_init_tables(void) {
     l2_table_0[i] = addr | attr;
   }
 
-  // Populate L2 Table 2 (2GB - 3GB)
-  for (int i = 0; i < 512; i++) {
-    uint64_t addr = 0x80000000ULL + (uint64_t)i * 0x200000;
-    uint64_t attr = (PT_MEM_NORMAL << 2) | PT_KERNEL_RW | (1 << 10) | 0b01;
-    attr |= (1ULL << 54); // UXN=1
-    l2_table_2[i] = addr | attr;
-  }
-
-  // Populate L2 Table 3 (3GB - 4GB)
-  for (int i = 0; i < 512; i++) {
-    uint64_t addr = 0xC0000000ULL + (uint64_t)i * 0x200000;
-    uint64_t attr = (PT_MEM_NORMAL << 2) | PT_KERNEL_RW | (1 << 10) | 0b01;
-    attr |= (1ULL << 54); // UXN=1
-    l2_table_3[i] = addr | attr;
-  }
-
-  // Populate L2 Table 4 (4GB - 5GB)
-  for (int i = 0; i < 512; i++) {
-    uint64_t addr = 0x100000000ULL + (uint64_t)i * 0x200000;
-    uint64_t attr = (PT_MEM_NORMAL << 2) | PT_KERNEL_RW | (1 << 10) | 0b01;
-    attr |= (1ULL << 54); // UXN=1
-    l2_table_4[i] = addr | attr;
-  }
-
-  // Populate L2 Table 5 (5GB - 6GB)
-  for (int i = 0; i < 512; i++) {
-    uint64_t addr = 0x140000000ULL + (uint64_t)i * 0x200000;
-    uint64_t attr = (PT_MEM_NORMAL << 2) | PT_KERNEL_RW | (1 << 10) | 0b01;
-    attr |= (1ULL << 54); // UXN=1
-    l2_table_5[i] = addr | attr;
-  }
-
-  // Populate L2 Table 6 (6GB - 7GB)
-  for (int i = 0; i < 512; i++) {
-    uint64_t addr = 0x180000000ULL + (uint64_t)i * 0x200000;
-    uint64_t attr = (PT_MEM_NORMAL << 2) | PT_KERNEL_RW | (1 << 10) | 0b01;
-    attr |= (1ULL << 54); // UXN=1
-    l2_table_6[i] = addr | attr;
-  }
-
-  // Populate L2 Table 7 (7GB - 8GB)
-  for (int i = 0; i < 512; i++) {
-    uint64_t addr = 0x1C0000000ULL + (uint64_t)i * 0x200000;
-    uint64_t attr = (PT_MEM_NORMAL << 2) | PT_KERNEL_RW | (1 << 10) | 0b01;
-    attr |= (1ULL << 54); // UXN=1
-    l2_table_7[i] = addr | attr;
-  }
-
-  // Populate L2 Table 8 (8GB - 9GB)
-  for (int i = 0; i < 512; i++) {
-    uint64_t addr = 0x200000000ULL + (uint64_t)i * 0x200000;
-    uint64_t attr = (PT_MEM_NORMAL << 2) | PT_KERNEL_RW | (1 << 10) | 0b01;
-    attr |= (1ULL << 54); // UXN=1
-    l2_table_8[i] = addr | attr;
-  }
-
-  // WE1 (arm-16gib-map): tables 9..17 map 9..18 GiB so Limine's
-  // near-RAM-top image load is inside the identity map at 12/16 GiB
-  // guests (see the table declarations above for the full rationale).
-  // Populate L2 Table 9 (9GB - 10GB)
-  for (int i = 0; i < 512; i++) {
-    uint64_t addr = 0x240000000ULL + (uint64_t)i * 0x200000;
-    uint64_t attr = (PT_MEM_NORMAL << 2) | PT_KERNEL_RW | (1 << 10) | 0b01;
-    attr |= (1ULL << 54); // UXN=1
-    l2_table_9[i] = addr | attr;
-  }
-
-  // Populate L2 Table 10 (10GB - 11GB)
-  for (int i = 0; i < 512; i++) {
-    uint64_t addr = 0x280000000ULL + (uint64_t)i * 0x200000;
-    uint64_t attr = (PT_MEM_NORMAL << 2) | PT_KERNEL_RW | (1 << 10) | 0b01;
-    attr |= (1ULL << 54); // UXN=1
-    l2_table_10[i] = addr | attr;
-  }
-
-  // Populate L2 Table 11 (11GB - 12GB)
-  for (int i = 0; i < 512; i++) {
-    uint64_t addr = 0x2C0000000ULL + (uint64_t)i * 0x200000;
-    uint64_t attr = (PT_MEM_NORMAL << 2) | PT_KERNEL_RW | (1 << 10) | 0b01;
-    attr |= (1ULL << 54); // UXN=1
-    l2_table_11[i] = addr | attr;
-  }
-
-  // Populate L2 Table 12 (12GB - 13GB)
-  for (int i = 0; i < 512; i++) {
-    uint64_t addr = 0x300000000ULL + (uint64_t)i * 0x200000;
-    uint64_t attr = (PT_MEM_NORMAL << 2) | PT_KERNEL_RW | (1 << 10) | 0b01;
-    attr |= (1ULL << 54); // UXN=1
-    l2_table_12[i] = addr | attr;
-  }
-
-  // Populate L2 Table 13 (13GB - 14GB)
-  for (int i = 0; i < 512; i++) {
-    uint64_t addr = 0x340000000ULL + (uint64_t)i * 0x200000;
-    uint64_t attr = (PT_MEM_NORMAL << 2) | PT_KERNEL_RW | (1 << 10) | 0b01;
-    attr |= (1ULL << 54); // UXN=1
-    l2_table_13[i] = addr | attr;
-  }
-
-  // Populate L2 Table 14 (14GB - 15GB)
-  for (int i = 0; i < 512; i++) {
-    uint64_t addr = 0x380000000ULL + (uint64_t)i * 0x200000;
-    uint64_t attr = (PT_MEM_NORMAL << 2) | PT_KERNEL_RW | (1 << 10) | 0b01;
-    attr |= (1ULL << 54); // UXN=1
-    l2_table_14[i] = addr | attr;
-  }
-
-  // Populate L2 Table 15 (15GB - 16GB)
-  for (int i = 0; i < 512; i++) {
-    uint64_t addr = 0x3C0000000ULL + (uint64_t)i * 0x200000;
-    uint64_t attr = (PT_MEM_NORMAL << 2) | PT_KERNEL_RW | (1 << 10) | 0b01;
-    attr |= (1ULL << 54); // UXN=1
-    l2_table_15[i] = addr | attr;
-  }
-
-  // Populate L2 Table 16 (16GB - 17GB)
-  for (int i = 0; i < 512; i++) {
-    uint64_t addr = 0x400000000ULL + (uint64_t)i * 0x200000;
-    uint64_t attr = (PT_MEM_NORMAL << 2) | PT_KERNEL_RW | (1 << 10) | 0b01;
-    attr |= (1ULL << 54); // UXN=1
-    l2_table_16[i] = addr | attr;
-  }
-
-  // Populate L2 Table 17 (17GB - 18GB)
-  for (int i = 0; i < 512; i++) {
-    uint64_t addr = 0x440000000ULL + (uint64_t)i * 0x200000;
-    uint64_t attr = (PT_MEM_NORMAL << 2) | PT_KERNEL_RW | (1 << 10) | 0b01;
-    attr |= (1ULL << 54); // UXN=1
-    l2_table_17[i] = addr | attr;
+  // Populate L2 Table 2..17 (2GB - 18GB) as Normal WB Inner-Shareable
+  for (int t = 0; t < 16; t++) {
+    uint64_t base = 0x80000000ULL + (uint64_t)t * 0x40000000ULL;
+    for (int i = 0; i < 512; i++) {
+      uint64_t addr = base + (uint64_t)i * 0x200000;
+      uint64_t attr = (PT_MEM_NORMAL << 2) | PT_KERNEL_RW | PT_SH_IS | (1 << 10) | 0b01;
+      attr |= (1ULL << 54); // UXN=1
+      l2_ram_tables[t][i] = addr | attr;
+    }
   }
 
   // L2 Table 1 covers USER_START - 0x7FFFFFFF (RAM, 1GB)
@@ -283,7 +116,7 @@ void mmu_init_tables(void) {
 
     // Map up to 1GB as normal RAM if it's within the USER range
     if (addr >= USER_START && addr <= 0x7FFFFFFF) {
-      attr = (PT_MEM_NORMAL << 2) | (1 << 10) | 0b01;
+      attr = (PT_MEM_NORMAL << 2) | PT_SH_IS | (1 << 10) | 0b01;
 
       if (addr >= USER_VIRT_BASE && addr <= (USER_VIRT_BASE + USER_REGION_SIZE - 1)) {
         // User space: RW for user, no access for kernel
@@ -310,7 +143,7 @@ void mmu_init_tables(void) {
         i < USER_VIRT_L2_INDEX + (int)(USER_REGION_SIZE / 0x200000)) {
       l2_kernel_1[i] = 0;
     } else {
-      uint64_t kattr = (PT_MEM_NORMAL << 2) | PT_KERNEL_RW | (1 << 10) | 0b01;
+      uint64_t kattr = (PT_MEM_NORMAL << 2) | PT_KERNEL_RW | PT_SH_IS | (1 << 10) | 0b01;
       kattr |= (1ULL << 54); // UXN=1
       l2_kernel_1[i] = addr | kattr;
     }
@@ -324,18 +157,18 @@ void mmu_init_tables(void) {
 void mmu_init_core(void) {
   // 1. Configure the MAIR_EL1 attributes
   uint64_t mair = (MAIR_DEVICE_nGnRnE << (8 * PT_MEM_DEVICE)) |
-                  (MAIR_NORMAL_NC << (8 * PT_MEM_NORMAL));
+                  (MAIR_NORMAL_WB << (8 * PT_MEM_NORMAL));
   __asm__ volatile("msr mair_el1, %0" : : "r"(mair));
 
   // 5. Setup TCR_EL1 (Translation Control Register)
-  // TxSZ=25 (39-bit VA), 4KB Granule, Inner/Outer Non-cacheable (matching our Normal NC policy)
+  // TxSZ=25 (39-bit VA), 4KB Granule, Inner Shareable (0b11), WB-WA (0b01)
   // IPS = 2ULL << 32 (40-bit Intermediate Physical Address size to support >4GB physical RAM)
   uint64_t tcr = (25) |            // T0SZ
                  (1 << 23) |       // EPD1 (Disable TTBR1)
                  (0b00 << 14) |    // TG0 = 4KB Granule
-                 (0b01 << 12) |    // SH0 = Inner Shareable
-                 (0b01 << 10) |    // ORGN0 = Normal memory, Outer Non-cacheable
-                 (0b01 << 8) |     // IRGN0 = Normal memory, Inner Non-cacheable
+                 (0b11 << 12) |    // SH0 = Inner Shareable
+                 (0b01 << 10) |    // ORGN0 = Normal memory, Outer WB-WA
+                 (0b01 << 8) |     // IRGN0 = Normal memory, Inner WB-WA
                  (2ULL << 32);     // IPS = 40-bit IPA
 
   __asm__ volatile("msr tcr_el1, %0" : : "r"(tcr));
@@ -352,11 +185,11 @@ void mmu_init_core(void) {
       "isb\n"
   );
 
-  // 7. Enable MMU in SCTLR_EL1 (M bit)
+  // 7. Enable MMU + Data/Instruction Caches in SCTLR_EL1 (M|C|I)
   uint64_t sctlr;
   __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
-  sctlr |= 1; // Enable MMU
-  sctlr &= ~(1 << 1); // Ensure strict alignment checking 'A' is disabled (just in case!)
+  sctlr |= (1ULL << 0) | (1ULL << 2) | (1ULL << 12); // M, C, I
+  sctlr &= ~(1ULL << 1); // Ensure strict alignment checking 'A' is disabled
   __asm__ volatile("msr sctlr_el1, %0" : : "r"(sctlr));
 
   // Sync and invalidate TLB once more with MMU enabled
@@ -389,8 +222,8 @@ void mmu_init(void) {
 uint64_t mmu_make_user_block_desc(uint64_t phys_addr) {
   // Build a 2MB block descriptor matching the user-space attributes
   // used in mmu_init() for the USER_VIRT_BASE range:
-  //   Normal Non-Cacheable, AP=01 (User RW), PXN=1, UXN=0, AF=1
-  uint64_t attr = (PT_MEM_NORMAL << 2) | (1 << 10) | 0b01; // AttrIdx=1, AF, Block
+  //   Normal WB Inner-Shareable, AP=01 (User RW), PXN=1, UXN=0, AF=1
+  uint64_t attr = (PT_MEM_NORMAL << 2) | PT_SH_IS | (1 << 10) | 0b01; // AttrIdx=1, IS, AF, Block
   attr |= (0b01ULL << 6);   // AP[2:1] = 01 (User RW, Kernel RW)
   attr |= (1ULL << 53);     // PXN=1 (Privileged Execute Never)
   // UXN=0 (User can execute)
@@ -505,8 +338,8 @@ volatile void *mmu_map_mmio_range(uint64_t phys_addr, uint64_t size) {
 #define ARM_OA_MASK 0x0000FFFFFFFFF000ULL
 
 static uint64_t arm_v2_leaf_desc(uint64_t phys, uint16_t prot, uint16_t kind) {
-  uint64_t d = (phys & ARM_OA_MASK) | (PT_MEM_NORMAL << 2) | ARM_AF | ARM_NG |
-               ARM_PXN_BIT | ARM_L3_PAGE;
+  uint64_t d = (phys & ARM_OA_MASK) | (PT_MEM_NORMAL << 2) | PT_SH_IS | ARM_AF |
+               ARM_NG | ARM_PXN_BIT | ARM_L3_PAGE;
   d |= (prot & VM_PROT_WRITE) ? ARM_AP_RW : ARM_AP_RO;
   if (!(prot & VM_PROT_EXEC))
     d |= ARM_UXN_BIT;
@@ -516,9 +349,13 @@ static uint64_t arm_v2_leaf_desc(uint64_t phys, uint16_t prot, uint16_t kind) {
 }
 
 static void arm_v2_flush_va(uint16_t asid, uint64_t va) {
-  /* 8-bit ASID config: the TLBI operand's ASID sits in [63:56] (see the
-     TTBR0 encoding note in vm_arch_switch). */
-  uint64_t op = ((va >> 12) & 0xFFFFFFFFFFFULL) | ((uint64_t)asid << 56);
+  /* ARMv8-A (DDI 0487): ASID occupies bits [63:48] of TTBR0_EL1 and TLBI
+     operands — bits [55:48] when TCR_EL1.AS=0 (8-bit ASID, [63:56] RES0),
+     and bits [63:48] when TCR_EL1.AS=1 (16-bit ASID).  In both modes the
+     shift is << 48, never << 56 (<< 56 made TTBR0 run as ASID 0 while TLBI
+     targeted ASID (asid<<8), leaving stale RO TLB entries after COW on
+     real Apple Silicon HVF hardware!). */
+  uint64_t op = ((va >> 12) & 0xFFFFFFFFFFFULL) | ((uint64_t)asid << 48);
   __asm__ volatile("dsb ishst\n"
                    "tlbi vae1is, %0\n"
                    "dsb ish\n"
@@ -585,22 +422,9 @@ uint64_t vm_arch_root_alloc(struct addr_space *as) {
   uint64_t *l1 = (uint64_t *)root;
   l1[0] = ((uint64_t)&l2_table_0) | 0b11;
   l1[1] = ((uint64_t)&l2_kernel_1) | 0b11;
-  l1[2] = ((uint64_t)&l2_table_2) | 0b11;
-  l1[3] = ((uint64_t)&l2_table_3) | 0b11;
-  l1[4] = ((uint64_t)&l2_table_4) | 0b11;
-  l1[5] = ((uint64_t)&l2_table_5) | 0b11;
-  l1[6] = ((uint64_t)&l2_table_6) | 0b11;
-  l1[7] = ((uint64_t)&l2_table_7) | 0b11;
-  l1[8] = ((uint64_t)&l2_table_8) | 0b11;
-  l1[9] = ((uint64_t)&l2_table_9) | 0b11;
-  l1[10] = ((uint64_t)&l2_table_10) | 0b11;
-  l1[11] = ((uint64_t)&l2_table_11) | 0b11;
-  l1[12] = ((uint64_t)&l2_table_12) | 0b11;
-  l1[13] = ((uint64_t)&l2_table_13) | 0b11;
-  l1[14] = ((uint64_t)&l2_table_14) | 0b11;
-  l1[15] = ((uint64_t)&l2_table_15) | 0b11;
-  l1[16] = ((uint64_t)&l2_table_16) | 0b11;
-  l1[17] = ((uint64_t)&l2_table_17) | 0b11;
+  for (int t = 0; t < 16; t++) {
+    l1[2 + t] = ((uint64_t)&l2_ram_tables[t]) | 0b11;
+  }
   as->table_frames++;
   return root;
 }
@@ -610,6 +434,14 @@ int vm_arch_map(struct addr_space *as, uint64_t va, uint64_t phys,
   uint64_t *pte = arm_v2_walk_alloc(as, va, 1);
   if (!pte)
     return -1;
+  uint64_t old = *pte;
+  /* ARMv8-A Break-Before-Make: if replacing a valid mapping with a different
+     physical output address (e.g. COW), invalidate the old leaf before
+     installing the new one so real silicon never raises a TLB conflict abort. */
+  if ((old & 1) && ((old & ARM_OA_MASK) != (phys & ARM_OA_MASK))) {
+    *pte = 0;
+    arm_v2_flush_va(as->asid, va);
+  }
   *pte = arm_v2_leaf_desc(phys, prot, kind);
   arm_v2_flush_va(as->asid, va);
   return 0;
@@ -698,13 +530,10 @@ void vm_arch_switch(struct addr_space *as) {
   uint32_t cpu = get_cpuid();
   v2_active_root[cpu] = as->root_phys;
   __asm__ volatile("dsb sy" ::: "memory");
-  /* TCR_EL1.AS=0 (cortex-a53/v8.0): the 8-bit ASID lives in TTBR0[63:56]
-     -- NOT [15:0] (that is BADDR).  With the old encoding every AS ran as
-     ASID 0, so the flush-free v2->v2 switch served the previous process's
-     TLB entries: cross-process translations, "present but hardware
-     faulted" kills, and image bytes from the wrong program. */
+  /* ARMv8-A (DDI 0487): ASID sits in TTBR0_EL1[63:48] (bits [55:48] when
+     TCR_EL1.AS=0, bits [63:48] when TCR_EL1.AS=1) — always << 48, never << 56. */
   __asm__ volatile("msr ttbr0_el1, %0" ::"r"(as->root_phys |
-                                             ((uint64_t)as->asid << 56)));
+                                             ((uint64_t)as->asid << 48)));
   if (!v2_live[cpu]) {
     /* v1 -> v2 mode change: the v1 overlay leaves are global and may be
        cached; full local flush.  v2 -> v2 is TTBR0 + isb only. */
@@ -718,7 +547,7 @@ void vm_arch_switch(struct addr_space *as) {
     __asm__ volatile("dsb ishst\n"
                      "tlbi aside1, %0\n"
                      "dsb nsh\n"
-                     "isb" ::"r"((uint64_t)as->asid << 56)
+                     "isb" ::"r"((uint64_t)as->asid << 48)
                      : "memory");
   } else {
     __asm__ volatile("isb" ::: "memory");
@@ -813,7 +642,7 @@ static void arm_free_tables(uint64_t root_phys, uint16_t asid) {
   __asm__ volatile("dsb ishst\n"
                    "tlbi aside1is, %0\n"
                    "dsb ish\n"
-                   "isb" ::"r"((uint64_t)asid << 56)
+                   "isb" ::"r"((uint64_t)asid << 48)
                    : "memory");
   uint64_t *l1 = (uint64_t *)root_phys;
   for (uint64_t c = 64; c <= 95; c++) {

@@ -98,7 +98,7 @@ extern void gic_end_interrupt(uint32_t intid);
 extern void virtio_blk_handle_irq(void);
 extern uint32_t virtio_blk_irq;
 
-#define TIMER_PPI_INTID 30
+#define TIMER_PPI_INTID 27
 
 static void sys_write_console(struct trap_frame *tf) {
   uint64_t ptr = tf->regs[0];
@@ -2048,8 +2048,27 @@ void sync_handler_c(struct trap_frame *tf) {
   uint32_t iss = esr & 0xFFFFFF;
 
   if (ec == 0x15 && iss == 0xFF) {
-    // Yield SVC from EL1
-    schedule(tf, 0);
+    /* Yield SVC from EL1 (mirrors x64 vector 0x81 guard):
+       Never preempt a USER process while it is executing in EL1 inside a
+       syscall or page-fault handler (e.g. page_cache.c pc_busy_pause): its
+       live EL1 stack frames sit on THIS CPU's kernel stack, and resuming it
+       from schedule() resets SP_EL1 to the top of the per-CPU stack, causing
+       an immediate EL1 instruction abort at ELR=0 on return. */
+    struct process *ycur = current_process();
+    if (ycur && !ycur->is_kernel_process) {
+      return;
+    }
+    if (kernel_preempt_count() != 0) {
+      return;
+    }
+    if (ycur && ycur->is_kernel_process) {
+      extern int blk_token_is_held_by(int pid);
+      extern int lock_audit_held_depth(void);
+      if (blk_token_is_held_by(ycur->pid) || lock_audit_held_depth() > 0) {
+        return;
+      }
+    }
+    schedule(tf, 1);
     return;
   }
 
