@@ -690,15 +690,8 @@ static void kmemset(void *dst, uint8_t val, uint64_t n) {
  * block is a loud halt: a NULL table would fault on the first open.  ARM
  * keeps a static array of its 256-fd tables (192 KiB, the old inline size). */
 #define FDT_SLOT_BYTES ((uint64_t)MAX_OPEN_FDS * sizeof(int))
-#ifdef __x86_64__
 _Static_assert(FDT_SLOT_BYTES * MAX_PROCESSES <= FRAME_BLOCK_SIZE,
                "the fd tables must fit one frame block");
-_Static_assert((uint64_t)sizeof(struct process) * MAX_PROCESSES <= FRAME_BLOCK_SIZE,
-               "proc_table must fit one frame block");
-_Static_assert((uint64_t)sizeof(struct ho_spawn_ex) * MAX_PROCESSES < FRAME_BLOCK_SIZE,
-               "spawn_ex_pool must fit inside spawn_block");
-static int proc_block = -1;
-static int spawn_block = -1;
 static int fdt_block = -1; /* the block of the first process_init() */
 
 static int process_reserve_or_alloc_block(int *blk_slot, const char *what) {
@@ -717,6 +710,14 @@ static int process_reserve_or_alloc_block(int *blk_slot, const char *what) {
   }
   return *blk_slot;
 }
+
+#ifdef __x86_64__
+_Static_assert((uint64_t)sizeof(struct process) * MAX_PROCESSES <= FRAME_BLOCK_SIZE,
+               "proc_table must fit one frame block");
+_Static_assert((uint64_t)sizeof(struct ho_spawn_ex) * MAX_PROCESSES < FRAME_BLOCK_SIZE,
+               "spawn_ex_pool must fit inside spawn_block");
+static int proc_block = -1;
+static int spawn_block = -1;
 
 static void process_tables_alloc(void) {
   int pb = process_reserve_or_alloc_block(&proc_block, "proc_table");
@@ -740,6 +741,9 @@ void *process_spawn_args_region(uint64_t bytes) {
   uint8_t *sbase = (uint8_t *)phys_to_virt(frame_block_base_phys(spawn_block));
   return (void *)(sbase + off);
 }
+#else
+static void process_tables_alloc(void) {}
+#endif
 
 static void process_fdt_alloc(void) {
   int fb = process_reserve_or_alloc_block(&fdt_block, "per-process fd tables");
@@ -747,14 +751,6 @@ static void process_fdt_alloc(void) {
   for (int i = 0; i < MAX_PROCESSES; i++)
     proc_table[i].open_fds = (int *)(void *)(base + (uint64_t)i * FDT_SLOT_BYTES);
 }
-#else
-static void process_tables_alloc(void) {}
-static int fdt_static[MAX_PROCESSES][MAX_OPEN_FDS];
-static void process_fdt_alloc(void) {
-  for (int i = 0; i < MAX_PROCESSES; i++)
-    proc_table[i].open_fds = fdt_static[i];
-}
-#endif
 
 static volatile int g_live_proc_count = 0;
 
@@ -1095,7 +1091,11 @@ void process_set_entry(int pid, uint64_t elr, uint64_t sp) {
      a stale value here moves the handler -- and the rt_sigreturn that
      follows -- onto another process's stack.  Fresh contexts are zeroed, so
      without this the first resume carries lr=0. */
+#if defined(__x86_64__)
   proc_table[pid].context[30] = sp;
+#else
+  proc_table[pid].context[30] = 0;          // ARM64 x30 (LR) = 0 at entry
+#endif
 #if defined(__x86_64__)
   /* GB-014: on x64 this slot is RFLAGS, not ARM's SPSR. Zero is NOT a valid
    * set of flags to iretq with: bit 1 is architecturally reserved and MUST be
@@ -2343,16 +2343,18 @@ void save_context(struct process *p, struct trap_frame *tf) {
      one deliberately SIMD-capable TU, src/kernel/arch/arm/fpu.s. */
   fpu_save(p->fpu_state);
 #endif
-  /* P1 (design section 4): the TLS register is one per-PCB word, restored in
-     restore_context().  It is NOT re-read from the live MSR here: the only
-     writers of IA32_FS_BASE/TPIDR_EL0 are process_set_tls() (which updates
-     the PCB too) and restore_context() itself, so p->tls_base is already
-     authoritative -- while the live MSR belongs to whatever this CPU is
-     executing, which is not necessarily `p` when a stale cpu_current_pids
-     claim made us save another thread's frame.  Measured (M2): the old read
-     copied one worker's FS base into the main thread's PCB, main then ran
-     with a foreign TCB and died inside __free_tcb. */
-  (void)0;
+  /* P1 (design section 4): on x86_64, IA32_FS_BASE is only writable via
+     arch_prctl/process_set_tls so p->tls_base is already authoritative (do not
+     read the live MSR there).  On AArch64, however, EL0 Linux glibc writes
+     TPIDR_EL0 directly via `msr tpidr_el0, xN` with no syscall (verified in
+     ld-linux-aarch64.so.1); capture it when saving the currently executing EL0
+     thread so glibc TLS survives context switches and fork(). */
+#ifndef __x86_64__
+  if (p && !p->is_kernel_process && p == current_process() &&
+      (tf->spsr & 0xFULL) == 0) {
+    p->tls_base = tls_read_live();
+  }
+#endif
 }
 
 /* M6/L37: how far below the interrupted RSP the user-mode resume scratch
@@ -3728,7 +3730,9 @@ static void sched_resume_task(uint32_t cpu, int next, int ru_prev, int ru_vol,
       sb[si] = 0;
       uart_puts(sb);
     }
+#ifdef __x86_64__
     local_tf.spsr = (local_tf.spsr | 0x200) & ~0x10000ULL;
+#endif
   }
   {
     extern struct vm_region *vm_region_find(struct addr_space *as, uint64_t va);
@@ -7019,6 +7023,13 @@ static int process_fork_common(struct trap_frame *tf, int mode) {
      forked child died in libc pthread_self() reading tp_self at VA=0x18, so
      the cross-process record-lock check saw SIGSEGV instead of SQLITE_BUSY.
      exec re-zeroes it (program_loader), which is right: crt0 re-installs. */
+#ifndef __x86_64__
+  /* On AArch64, glibc/ld.so writes TPIDR_EL0 directly at EL0 without a
+     syscall, so parent->tls_base may still be stale if parent hasn't been
+     preempted yet before fork().  Capture the live hardware register now. */
+  if (!parent->is_kernel_process && parent == current_process())
+    parent->tls_base = tls_read_live();
+#endif
   child->tls_base = parent->tls_base;
   /* cp P1: Linux fork copies the caller's GS base too (copy_thread). */
   child->gs_base = parent->gs_base;
@@ -9578,18 +9589,16 @@ int process_thread_create(struct process *caller, uint64_t entry, uint64_t arg,
   return pid;
 }
 
-#ifdef __x86_64__
-/* SYS_CLONE (Linux 56): musl's pthread_create reaches THIS, not
- * SYS_THREAD_CREATE(72).  Linux clone returns 0 in the child at the
- * instruction after `syscall`, with the caller's registers, on child_stack,
- * and TLS from r9 -- not entry(arg) on a zeroed frame.  Copy the trap frame,
- * set rax=0/rsp=child_stack, and let the normal user resume path run. */
+/* SYS_CLONE (Linux x86_64 56 / AArch64 220): glibc/musl pthread_create reaches
+ * THIS, not SYS_THREAD_CREATE(72).  Linux clone returns 0 in the child at the
+ * instruction after syscall/svc #0, with the caller's registers, on child_stack,
+ * and TLS from CLONE_SETTLS -- not entry(arg) on a zeroed frame. */
 int process_clone(struct process *caller, struct trap_frame *tf, uint64_t flags,
                   uint64_t stack, uint64_t ptid, uint64_t ctid, uint64_t tls) {
   if (!caller || caller->is_kernel_process)
     return -EINVAL;
-  /* Accept exactly the set musl passes; reject namespaces / a new AS / a new
-     fd table rather than pretending to support them. */
+  /* Accept thread-creation flags; reject namespaces / a new AS / a new fd
+     table rather than pretending to support them. */
   const uint64_t allowed =
       CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
       CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID |
@@ -9597,13 +9606,15 @@ int process_clone(struct process *caller, struct trap_frame *tf, uint64_t flags,
   if ((flags & ~allowed) ||
       (flags & (CLONE_VM | CLONE_THREAD)) != (CLONE_VM | CLONE_THREAD))
     return -EINVAL;
-  /* Linux clone(2) does not require the child stack to be 16-aligned: musl
-     passes a stack with the start routine/argument pushed at -8/-16, giving an
-     8-mod-16 rsp for the child.  Only range-check it (and touch the top page,
-     which holds those words).  C1-thr: stack 0 is legal Linux -- the child
-     starts on the caller's %rsp (copy_thread keeps the parent's sp). */
-  if (!stack)
+  /* Linux clone(2) does not require the child stack to be 16-aligned on x86_64;
+     stack 0 keeps the caller's SP. */
+  if (!stack) {
+#ifdef __x86_64__
     stack = tf->lr;
+#else
+    stack = arch_get_user_sp();
+#endif
+  }
   if (!stack)
     return -EINVAL;
   if (caller->as) {
@@ -9633,20 +9644,17 @@ int process_clone(struct process *caller, struct trap_frame *tf, uint64_t flags,
   struct process *t = thread_alloc_common(caller, &err);
   if (!t) return err;
 
-  /* The child's whole register file is the caller's, except the two values
-     Linux clone defines: rax = 0 and rsp = child_stack.  save_context copies
-     regs[0..29], rip (elr), rflags (spsr) and the user rsp; override the two. */
+  /* The child's whole register file is the caller's, except return=0 and
+     user SP=child_stack.  save_context copies regs[0..29], elr, spsr, lr,
+     user sp and live FPU state; override the two. */
   save_context(t, tf);
   t->context[0] = 0;
   t->context[33] = stack;
-  /* M6/L36: save_context copied the CALLER's user RSP into context[30] (the
-     frame's lr slot).  The child runs on `stack`, so from its first resume
-     tf->lr pointed into the parent's frame: a signal delivered there plants
-     the handler around the PARENT's rsp and rt_sigreturn then resumes the
-     child on the parent's stack (measured: [SFV] resume pid=1
-     frame_lr=0x17FFFFFC58 gsp=0x1080022EF8). */
-  t->context[30] = stack;
 #ifdef __x86_64__
+  /* On x86_64, context[30] is the frame-carried user RSP (tf->lr); update it
+     so signal delivery uses child's stack.  On AArch64, context[30] is x30
+     (Link Register LR) and MUST preserve the caller's LR! */
+  t->context[30] = stack;
   t->context[34] = 0; /* classify user -> user selectors on resume */
   t->context[35] = 0;
 #endif
@@ -9666,15 +9674,6 @@ int process_clone(struct process *caller, struct trap_frame *tf, uint64_t flags,
     if (linux_compat_sig_clone && (caller->abi_flags & PROC_FLAG_LINUX_ABI))
       linux_compat_sig_clone(caller, t);
   }
-  /* H8-02 (H8-root): publish only into a live group -- the GB-145 rule
-     process_thread_create already had.  This is the path musl's
-     pthread_create takes, and it published READY with no lock and no check:
-     a SIGKILL of the group landing while the new PCB was being filled
-     (process_kill_group_sig marks the members it can see THREAD_DONE; this
-     one was not READY yet) left a READY member of a dead group.  A CPU then
-     picked it after the teardown and vm_arch_switch loaded CR3 = 0 (the dead
-     AS's root_phys): the guest triple-faulted with no console row
-     (linux_probe_rootfree R3, 3 of 5 boots on the lane before this). */
   {
     struct process *grp = process_group(caller);
     uint64_t f2 = spinlock_acquire_irqsave(&proc_lock);
@@ -9694,7 +9693,6 @@ int process_clone(struct process *caller, struct trap_frame *tf, uint64_t flags,
   }
   return t->pid;
 }
-#endif
 
 /* SYS_SET_TLS (75) (design sections 2/4): validate `tls` inside the caller's
  * region, store it in the calling PCB AND the live register (a save before

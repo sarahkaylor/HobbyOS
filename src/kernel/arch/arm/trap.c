@@ -98,7 +98,7 @@ extern void gic_end_interrupt(uint32_t intid);
 extern void virtio_blk_handle_irq(void);
 extern uint32_t virtio_blk_irq;
 
-#define TIMER_PPI_INTID 30
+#define TIMER_PPI_INTID 27
 
 static void sys_write_console(struct trap_frame *tf) {
   uint64_t ptr = tf->regs[0];
@@ -745,7 +745,7 @@ static void sys_getrandom(struct trap_frame *tf) {
   uint32_t len = (uint32_t)tf->regs[1];
   unsigned int flags = (unsigned int)tf->regs[2];
 
-  if (flags != 0 || len > (1u << 20)) { // GRND_* unsupported / v1 cap
+  if ((flags & ~7u) || len > (1u << 20)) { /* allow GRND_NONBLOCK|RANDOM|INSECURE */
     tf->regs[0] = -EINVAL;
     return;
   }
@@ -2048,8 +2048,27 @@ void sync_handler_c(struct trap_frame *tf) {
   uint32_t iss = esr & 0xFFFFFF;
 
   if (ec == 0x15 && iss == 0xFF) {
-    // Yield SVC from EL1
-    schedule(tf, 0);
+    /* Yield SVC from EL1 (mirrors x64 vector 0x81 guard):
+       Never preempt a USER process while it is executing in EL1 inside a
+       syscall or page-fault handler (e.g. page_cache.c pc_busy_pause): its
+       live EL1 stack frames sit on THIS CPU's kernel stack, and resuming it
+       from schedule() resets SP_EL1 to the top of the per-CPU stack, causing
+       an immediate EL1 instruction abort at ELR=0 on return. */
+    struct process *ycur = current_process();
+    if (ycur && !ycur->is_kernel_process) {
+      return;
+    }
+    if (kernel_preempt_count() != 0) {
+      return;
+    }
+    if (ycur && ycur->is_kernel_process) {
+      extern int blk_token_is_held_by(int pid);
+      extern int lock_audit_held_depth(void);
+      if (blk_token_is_held_by(ycur->pid) || lock_audit_held_depth() > 0) {
+        return;
+      }
+    }
+    schedule(tf, 1);
     return;
   }
 
@@ -2252,9 +2271,10 @@ void sync_lower_handler_c(struct trap_frame *tf) {
   // EC == 0x15 indicates SVC instruction generated the exception in AArch64
   // state
   if (ec == 0x15) {
-    if (iss == 0xFF) {
-      // Yield SVC
-      int prev_pid = current_process() ? current_process()->pid : -1;
+    struct process *cp = current_process();
+    if (iss == 0xFF && (!cp || !(cp->abi_flags & PROC_FLAG_LINUX_ABI))) {
+      // Yield SVC (native HobbyOS only; never bypass Linux-ABI/seccomp)
+      int prev_pid = cp ? cp->pid : -1;
       schedule(tf, 0);
       int next_pid = current_process() ? current_process()->pid : -1;
       if (prev_pid == next_pid && prev_pid != -1) {
@@ -2264,6 +2284,24 @@ void sync_lower_handler_c(struct trap_frame *tf) {
     }
 
     uint64_t syscall_num = tf->regs[8]; // x8 standard
+
+    /* Linux AArch64 ABI routing (docs/chrome-arm64-abi.md §3.1):
+       A PROC_FLAG_LINUX_ABI process's svc traps route EXCLUSIVELY through
+       linux_compat_dispatch() by x8 (asm-generic numbers).  An unhandled
+       number returns -ENOSYS and logs one [LCOMPAT] record; NEVER fall
+       through to native HobbyOS SYS_* numbers. */
+    if (cp && (cp->abi_flags & PROC_FLAG_LINUX_ABI)) {
+      extern int linux_compat_dispatch(struct process *, struct trap_frame *,
+                                       uint64_t);
+      extern void linux_compat_unhandled(struct process *, uint64_t, uint64_t,
+                                         uint64_t);
+      if (!linux_compat_dispatch(cp, tf, syscall_num)) {
+        linux_compat_unhandled(cp, syscall_num, tf->elr, tf->regs[0]);
+        tf->regs[0] = (uint64_t)(int64_t)-ENOSYS;
+      }
+      process_signal_trap_exit(tf);
+      return;
+    }
 
     if (syscall_num == 0xFF) {
       schedule(tf, 1);
@@ -2751,8 +2789,13 @@ static void irq_dispatch_inner(struct trap_frame *tf) {
   } else {
     extern int virtio_net_irq;
     extern void virtio_net_handle_irq(void);
+    extern int virtio_snd_irq_vector;
+    extern void virtio_snd_handle_irq(void);
     if (intid == (uint32_t)virtio_net_irq) {
       virtio_net_handle_irq();
+    } else if (virtio_snd_irq_vector != -1 &&
+               intid == (uint32_t)virtio_snd_irq_vector) {
+      virtio_snd_handle_irq();
     } else if (intid >= 48 && intid <= 79) {
       extern void virtio_input_handle_irq(int irq);
       virtio_input_handle_irq(intid);

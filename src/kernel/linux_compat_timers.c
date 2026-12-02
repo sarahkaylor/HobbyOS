@@ -44,6 +44,7 @@
 #include "epoll_et.h"
 #include "errno.h"
 #include "fs.h"
+#include "linux_layout.h"
 #include "kline.h"
 #include "linux_syscall.h"
 #include "process.h"
@@ -613,13 +614,10 @@ static int l_tmr_delete(struct process *p, struct trap_frame *tf) {
  * The entry array (16 B x 4096 = 64 KiB) is no longer inline: it comes from
  * the frame pool the first time a slot is used and stays with the slot (the
  * static part is ~100 B per instance). */
-#ifdef __x86_64__
+/* Both x86_64 and ARM64 scale epoll to 64 instances x MAX_OPEN_FDS (4096);
+ * entry arrays are frame-pool allocated on first use (~6.4 KiB static BSS). */
 #define LE_MAX 64
 #define LE_FDS MAX_OPEN_FDS
-#else
-#define LE_MAX 8 /* the compat class is x86_64-only; keep ARM's .bss small */
-#define LE_FDS 32
-#endif
 #define LE_ENT_PAGES ((int)((LE_FDS * 16 + 4095) / 4096))
 struct le_ent {
   int fd;
@@ -892,10 +890,7 @@ static int l_tmr_epoll_ctl(struct process *p, struct trap_frame *tf) {
   if (op == L_EPOLL_DEL)
     return l_ret(tf, lt_epoll_ctl_core(p, epfd, op, fd, 0, 0));
   if (op != L_EPOLL_ADD && op != L_EPOLL_MOD) return l_ret(tf, -EINVAL);
-  struct {
-    uint32_t events;
-    uint64_t data;
-  } __attribute__((packed)) ev;
+  linux_epoll_event_t ev;
   if (!uev) return l_ret(tf, -EFAULT);
   if (l_copy_from_user(p, &ev, uev, sizeof ev) != 0) return l_ret(tf, -EFAULT);
   return l_ret(tf, lt_epoll_ctl_core(p, epfd, op, fd, ev.events, ev.data));
@@ -1014,22 +1009,39 @@ static int l_tmr_epoll_wait_common(struct process *p, struct trap_frame *tf,
         }
         continue;
       }
-      struct {
-        uint32_t events;
-        uint64_t data;
-      } __attribute__((packed)) ev;
-      ev.events = fire;
-      ev.data = ent.data;
-      if (l_copy_to_user(p, uev + (uint64_t)out * sizeof ev, &ev, sizeof ev) != 0) {
-        LE_DONE();
-        return l_ret(tf, -EFAULT);
-      }
-      epoll_et_commit(ent.events, &st, fire, rx_gen, tx_gen);
+      /* Gate C2 SMP: atomically claim/disarm EPOLLONESHOT (and commit ET state)
+       * under le_lock BEFORE copying to user so two concurrent waiters on the
+       * same epoll fd cannot both deliver one EPOLLONESHOT event; roll back on
+       * -EFAULT. */
+      struct epoll_et_state prev_st = st;
+      int claimed = 0;
       {
         uint64_t lfl = spinlock_acquire_irqsave(&le_lock);
-        if (i < e->n && e->e[i].fd == ent.fd && e->st[i].tag == st.tag)
-          e->st[i] = st;
+        if (i < e->n && e->e[i].fd == ent.fd && e->st[i].tag == st.tag) {
+          if (!(ent.events & L_EPOLLONESHOT) || e->st[i].armed) {
+            prev_st = e->st[i];
+            st = e->st[i];
+            epoll_et_commit(ent.events, &st, fire, rx_gen, tx_gen);
+            e->st[i] = st;
+            claimed = 1;
+          }
+        }
         spinlock_release_irqrestore(&le_lock, lfl);
+      }
+      if (!claimed) continue;
+      linux_epoll_event_t ev;
+      ev.events = fire;
+#ifdef LINUX_LAYOUT_ARM64
+      ev.__pad = 0;
+#endif
+      ev.data = ent.data;
+      if (l_copy_to_user(p, uev + (uint64_t)out * sizeof ev, &ev, sizeof ev) != 0) {
+        uint64_t lfl = spinlock_acquire_irqsave(&le_lock);
+        if (i < e->n && e->e[i].fd == ent.fd && e->st[i].tag == prev_st.tag)
+          e->st[i] = prev_st;
+        spinlock_release_irqrestore(&le_lock, lfl);
+        LE_DONE();
+        return l_ret(tf, -EFAULT);
       }
       /* Only level-triggered entries stay in le_recent; ET/ONESHOT re-trigger
          solely on fresh readiness edges or EPOLL_CTL_MOD. */
@@ -1117,6 +1129,8 @@ static int l_tmr_epoll_wait_common(struct process *p, struct trap_frame *tf,
     spinlock_release_irqrestore(&proc_lock, flags);
 #if defined(__x86_64__)
     if ((tf->cs & 3) == 3) tf->elr -= 2; /* rewind the x64 2-byte syscall */
+#else
+    tf->elr -= 4; /* rewind the AArch64 4-byte svc #0 */
 #endif
     save_context(p, tf);
     schedule(tf, 0);

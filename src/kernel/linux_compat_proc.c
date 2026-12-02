@@ -115,7 +115,11 @@
    152 B); rt_sigaction's own argument is the 32-byte kernel form declared just
    above its handler — both are asserted, because getting either wrong is
    silent. */
+#ifdef LINUX_LAYOUT_ARM64
+typedef char l_proc_stat_size_assert[sizeof(linux_stat_t) == 128 ? 1 : -1];
+#else
 typedef char l_proc_stat_size_assert[sizeof(linux_stat_t) == 144 ? 1 : -1];
+#endif
 typedef char l_proc_sigaction_size_assert[sizeof(linux_sigaction_t) == 152 ? 1 : -1];
 typedef char l_proc_stack_size_assert[sizeof(linux_stack_t) == 24 ? 1 : -1];
 
@@ -577,20 +581,19 @@ static int l_readlink_target(struct process *p, const char *path, char *out,
   return (int)n;
 }
 
-static int l_readlink_common(struct process *p, uint64_t upath, uint64_t ubuf,
-                             int64_t bufsz) {
-  if (bufsz <= 0) return -EINVAL;
-  char path[VFS_PATH_MAX];
-  int r = l_copy_cstr(p, path, upath, sizeof path);
-  if (r != 0) return r;
+static int l_readlink_at(struct process *p, int dirfd, uint64_t upath,
+                         uint64_t ubuf, int64_t bufsz) {
   char abs[VFS_PATH_MAX];
-  const char *qpath = path;
-  if (vfs_abs_path(path, abs, sizeof abs) == 0) qpath = abs;
+  int r = l_resolve_at_path(p, dirfd, upath, abs, sizeof abs);
+  if (r != 0) return r;
+  if (bufsz <= 0) return -EINVAL;
   char target[VFS_PATH_MAX];
-  uint64_t cap = (uint64_t)bufsz < sizeof target ? (uint64_t)bufsz
-                                                 : (uint64_t)sizeof target;
-  int n = l_readlink_target(p, qpath, target, cap);
-  if (l_streq(qpath, "/proc/self/exe")) {
+  uint64_t tcap = (uint64_t)bufsz < sizeof target ? (uint64_t)bufsz : sizeof target;
+  int n = l_readlink_target(p, abs, target, tcap);
+  if (l_streq(abs, "/proc/self/exe")) {
+    /* M6/AD-9 diagnostic: Unity resolves its data folder through this link
+       from more than one thread; record which caller and what answer, so a
+       failure is attributable instead of guessed at. */
     static int exe_reports;
     if (exe_reports < 12) {
       exe_reports++;
@@ -607,26 +610,19 @@ static int l_readlink_common(struct process *p, uint64_t upath, uint64_t ubuf,
     }
   }
   if (n == 0) {
-    char ch_abs[VFS_PATH_MAX];
-    const char *use_path = qpath;
-    if (linux_ns_has_chroot(p)) {
-      int rr = linux_ns_resolve_path(p, L_AT_FDCWD, path, ch_abs, sizeof ch_abs);
-      if (rr != 0) return rr;
-      use_path = ch_abs;
-    }
-    /* Try real VFS symlinks (e.g. Debian 13 ext2 rootfs /bin -> /usr/bin). */
-    int vr = vfs_readlink(use_path, target, (int)cap);
+    /* Try real VFS symlinks (ext2 root /, tmpfs, etc.) using the single
+       chroot-aware host path `abs` before falling back to -EINVAL/-ENOENT. */
+    int vr = vfs_readlink(abs, target, (int)tcap);
     if (vr > 0) {
-      n = vr;
-    } else if (vr < 0 && vr != -EINVAL) {
+      if (l_copy_to_user(p, ubuf, target, (uint64_t)vr) != 0) return -EFAULT;
       return vr;
-    } else {
-      struct k_stat ks;
-      int err = 0;
-      if (file_stat_path_ex(p, use_path, 0, &ks, &err) != 0)
-        return -(err ? err : ENOENT);
-      return -EINVAL;
     }
+    if (vr < 0 && vr != -EINVAL) return vr;
+    struct k_stat ks;
+    int err = 0;
+    if (file_stat_path_ex(p, abs, 0, &ks, &err) != 0)
+      return -(err ? err : ENOENT);
+    return -EINVAL;
   }
   if (n < 0) return n;
   if (l_copy_to_user(p, ubuf, target, (uint64_t)n) != 0) return -EFAULT;
@@ -634,19 +630,13 @@ static int l_readlink_common(struct process *p, uint64_t upath, uint64_t ubuf,
 }
 
 static int l_proc_readlink(struct process *p, struct trap_frame *tf) {
-  int rc = l_readlink_common(p, l_arg(tf, 0), l_arg(tf, 1), l_argi(tf, 2));
-  return l_ret(tf, rc);
+  return l_ret(tf, l_readlink_at(p, L_AT_FDCWD, l_arg(tf, 0), l_arg(tf, 1),
+                                 l_argi(tf, 2)));
 }
 
 static int l_proc_readlinkat(struct process *p, struct trap_frame *tf) {
-  int dirfd = (int)l_argi(tf, 0);
-  uint64_t upath = l_arg(tf, 1);
-  char path[256];
-  int r = l_copy_cstr(p, path, upath, sizeof path);
-  if (r != 0) return l_ret(tf, r);
-  if (path[0] != '/' && dirfd != L_AT_FDCWD) return l_ret(tf, -ENOTSUP);
-  int rc = l_readlink_common(p, upath, l_arg(tf, 2), l_argi(tf, 3));
-  return l_ret(tf, rc);
+  return l_ret(tf, l_readlink_at(p, (int)l_argi(tf, 0), l_arg(tf, 1),
+                                 l_arg(tf, 2), l_argi(tf, 3)));
 }
 
 /* ---- signals ----------------------------------------------------------- */
@@ -704,10 +694,19 @@ static int l_proc_rt_sigaction(struct process *p, struct trap_frame *tf) {
     ha.sa_mask[1] = 0;
     ha.sa_flags = (int)(uint32_t)ka.sa_flags;
     ha.sa_restorer = ka.sa_restorer;
+#ifndef __x86_64__
+    /* On AArch64, glibc 2.41 does NOT set SA_RESTORER (0x04000000) and leaves
+       ka.sa_restorer uninitialized on the stack; the kernel supplies the vDSO
+       __kernel_rt_sigreturn trampoline instead. */
+    if (ha.sa_handler > 1 && (!(ka.sa_flags & L_SA_RESTORER) || ha.sa_restorer == 0)) {
+      extern uint64_t arm64_vdso_sigreturn_va(void) __attribute__((weak));
+      if (arm64_vdso_sigreturn_va)
+        ha.sa_restorer = arm64_vdso_sigreturn_va();
+    }
+#endif
     /* A caller that installed a real handler without SA_RESTORER expects the
-       KERNEL's trampoline (Linux has one).  We have none to hand out, so fall
-       back to the restorer already stored for this group — musl always sets
-       one, which is why the fallback is never exercised by the target set. */
+       KERNEL's trampoline (Linux has one).  We have none to hand out on x86_64,
+       so fall back to the restorer already stored for this group. */
     if (ha.sa_handler > 1 && ha.sa_restorer == 0) {
       struct process *grp = process_group(p);
       if (grp) ha.sa_restorer = grp->sig_restorer;
@@ -1344,8 +1343,13 @@ static int l_proc_faccessat2(struct process *p, struct trap_frame *tf) {
  * semantics: the byte count transferred; a failure before the first byte is
  * the error (-EFAULT for a bad remote range, -ESRCH for no such process);
  * a later failure ends the transfer short.  flags must be 0. */
+#ifdef LINUX_ABI_ARM64
+#define L_SYS_process_vm_readv 270
+#define L_SYS_process_vm_writev 271
+#else
 #define L_SYS_process_vm_readv 310
 #define L_SYS_process_vm_writev 311
+#endif
 #define L_PVM_IOV_MAX 1024
 #define L_PVM_CHUNK 512
 
@@ -1691,7 +1695,7 @@ static int l_proc_sched_getaffinity(struct process *p, struct trap_frame *tf) {
 #if defined(__x86_64__)
   int ncpu = (int)smp_init_count();
 #else
-  int ncpu = 0;
+  int ncpu = MAX_CPUS;
 #endif
   if (ncpu <= 0) ncpu = process_get_num_cpus();
   if (ncpu < 1) ncpu = 1;
@@ -1834,15 +1838,34 @@ struct l_statfs {
 static int l_proc_statfs(struct process *p, struct trap_frame *tf) {
   uint64_t upath = l_arg(tf, 0);
   uint64_t uout = l_arg(tf, 1);
-  char path[VFS_PATH_MAX];
-  if (l_copy_cstr(p, path, upath, sizeof path) != 0) return l_ret(tf, -EFAULT);
   if (!uout) return l_ret(tf, -EFAULT);
+  char abs[VFS_PATH_MAX];
+  int r = l_resolve_at_path(p, L_AT_FDCWD, upath, abs, sizeof abs);
+  if (r != 0) return l_ret(tf, r);
   struct l_statfs st;
   for (unsigned i = 0; i < sizeof st; i++) ((uint8_t *)&st)[i] = 0;
-  st.f_type = 0x4d44;          /* MSDOS_SUPER_MAGIC */
-  st.f_bsize = 4096;
-  st.f_namelen = 255;
-  st.f_frsize = 4096;
+  struct vfs_statfs vsf;
+  for (unsigned i = 0; i < sizeof vsf; i++) ((uint8_t *)&vsf)[i] = 0;
+  if (vfs_statfs_path(abs, &vsf) == 0) {
+    st.f_type = (int64_t)vsf.f_type;
+    st.f_bsize = (int64_t)(vsf.bsize ? vsf.bsize : 4096);
+    st.f_blocks = vsf.blocks;
+    st.f_bfree = vsf.bfree;
+    st.f_bavail = vsf.bavail;
+    st.f_files = vsf.files;
+    st.f_ffree = vsf.ffree;
+    st.f_fsid[0] = (int32_t)(vsf.fsid & 0xFFFFFFFFu);
+    st.f_fsid[1] = (int32_t)((vsf.fsid >> 32) & 0xFFFFFFFFu);
+    st.f_namelen = (int64_t)(vsf.namelen ? vsf.namelen : 255);
+    st.f_frsize = st.f_bsize;
+    st.f_flags = (int64_t)vsf.flags;
+  } else {
+    /* Virtual/non-statfs fallback (e.g. /proc, /sys, /dev). */
+    st.f_type = 0x4d44; /* MSDOS_SUPER_MAGIC */
+    st.f_bsize = 4096;
+    st.f_namelen = 255;
+    st.f_frsize = 4096;
+  }
   if (l_copy_to_user(p, uout, &st, sizeof st) != 0) return l_ret(tf, -EFAULT);
   return l_ret(tf, 0);
 }
@@ -2205,7 +2228,7 @@ static int l_proc_execveat(struct process *p, struct trap_frame *tf) {
                               l_arg(tf, 2), l_arg(tf, 3), (int)l_argi(tf, 4));
 }
 
-const struct l_sysent l_tab_proc[] = { {L_SYS_rt_sigaction, l_proc_rt_sigaction, "rt_sigaction"}, {L_SYS_rt_sigprocmask, l_proc_rt_sigprocmask, "rt_sigprocmask"}, {L_SYS_rt_sigreturn, l_proc_rt_sigreturn, "rt_sigreturn"}, {L_SYS_sigaltstack, l_proc_sigaltstack, "sigaltstack"}, {L_SYS_kill, l_proc_kill, "kill"}, {L_SYS_tkill, l_proc_tkill, "tkill"}, {L_SYS_tgkill, l_proc_tgkill, "tgkill"}, {L_SYS_stat, l_proc_stat, "stat"}, {L_SYS_fstat, l_proc_fstat, "fstat"}, {L_SYS_lstat, l_proc_lstat, "lstat"}, {L_SYS_newfstatat, l_proc_newfstatat, "newfstatat"}, {L_SYS_statx, l_proc_statx, "statx"}, {L_SYS_readlink, l_proc_readlink, "readlink"}, {L_SYS_readlinkat, l_proc_readlinkat, "readlinkat"}, {L_SYS_getrlimit, l_proc_getrlimit, "getrlimit"}, {L_SYS_setrlimit, l_proc_setrlimit, "setrlimit"}, {L_SYS_prlimit64, l_proc_prlimit64, "prlimit64"}, {L_SYS_sysinfo, l_proc_sysinfo, "sysinfo"}, {L_SYS_times, l_proc_times, "times"}, {L_SYS_getrusage, l_proc_getrusage, "getrusage"}, {L_SYS_umask, l_proc_umask, "umask"}, {L_SYS_access, l_proc_access, "access"}, {L_SYS_faccessat, l_proc_faccessat, "faccessat"}, {L_SYS_prctl, l_proc_prctl, "prctl"}, {L_SYS_getpriority, l_proc_getpriority, "getpriority"}, {L_SYS_setpriority, l_proc_setpriority, "setpriority"}, {L_SYS_setpgid, l_proc_setpgid, "setpgid"}, {L_SYS_getpgid, l_proc_getpgid, "getpgid"}, {L_SYS_setsid, l_proc_setsid, "setsid"}, {L_SYS_getsid, l_proc_getsid, "getsid"}, {L_SYS_sched_getaffinity, l_proc_sched_getaffinity, "sched_getaffinity"}, {L_SYS_sched_setaffinity, l_proc_sched_setaffinity, "sched_setaffinity"}, {L_SYS_execve, l_proc_execve, "execve"}, {L_SYS_execveat, l_proc_execveat, "execveat"},
+const struct l_sysent l_tab_proc[] = { {L_SYS_rt_sigaction, l_proc_rt_sigaction, "rt_sigaction"}, {L_SYS_rt_sigprocmask, l_proc_rt_sigprocmask, "rt_sigprocmask"}, {L_SYS_rt_sigreturn, l_proc_rt_sigreturn, "rt_sigreturn"}, {L_SYS_sigaltstack, l_proc_sigaltstack, "sigaltstack"}, {L_SYS_kill, l_proc_kill, "kill"}, {L_SYS_tkill, l_proc_tkill, "tkill"}, {L_SYS_tgkill, l_proc_tgkill, "tgkill"}, {L_SYS_stat, l_proc_stat, "stat"}, {L_SYS_fstat, l_proc_fstat, "fstat"}, {L_SYS_lstat, l_proc_lstat, "lstat"}, {L_SYS_newfstatat, l_proc_newfstatat, "newfstatat"}, {L_SYS_statx, l_proc_statx, "statx"}, {L_SYS_readlink, l_proc_readlink, "readlink"}, {L_SYS_readlinkat, l_proc_readlinkat, "readlinkat"}, {L_SYS_getrlimit, l_proc_getrlimit, "getrlimit"}, {L_SYS_setrlimit, l_proc_setrlimit, "setrlimit"}, {L_SYS_prlimit64, l_proc_prlimit64, "prlimit64"}, {L_SYS_sysinfo, l_proc_sysinfo, "sysinfo"}, {L_SYS_times, l_proc_times, "times"}, {L_SYS_getrusage, l_proc_getrusage, "getrusage"}, {L_SYS_umask, l_proc_umask, "umask"}, {L_SYS_access, l_proc_access, "access"}, {L_SYS_faccessat, l_proc_faccessat, "faccessat"}, {L_SYS_faccessat2, l_proc_faccessat2, "faccessat2"}, {L_SYS_prctl, l_proc_prctl, "prctl"}, {L_SYS_getpriority, l_proc_getpriority, "getpriority"}, {L_SYS_setpriority, l_proc_setpriority, "setpriority"}, {L_SYS_setpgid, l_proc_setpgid, "setpgid"}, {L_SYS_getpgid, l_proc_getpgid, "getpgid"}, {L_SYS_setsid, l_proc_setsid, "setsid"}, {L_SYS_getsid, l_proc_getsid, "getsid"}, {L_SYS_sched_getaffinity, l_proc_sched_getaffinity, "sched_getaffinity"}, {L_SYS_sched_setaffinity, l_proc_sched_setaffinity, "sched_setaffinity"}, {L_SYS_execve, l_proc_execve, "execve"}, {L_SYS_execveat, l_proc_execveat, "execveat"},
   {L_SYS_clock_getres, l_proc_clock_getres, "clock_getres"},
   {L_SYS_sched_getparam, l_proc_sched_getparam, "sched_getparam"},
   {L_SYS_sched_getscheduler, l_proc_sched_getscheduler, "sched_getscheduler"},

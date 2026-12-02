@@ -169,6 +169,19 @@
 #define VM_LAYOUT_NATIVE 0
 #define VM_LAYOUT_COMPAT 1
 #define CP_VA_LO 0x10000ULL
+/* ARM64 compat VA windows:
+ *   - Low band [CP_VA_LO, ARM_COMPAT_LOW_HI) = [64 KiB, 128 MiB): sits strictly
+ *     below QEMU virt MMIO (GIC @ 0x08000000, UART @ 0x09000000, VirtIO @ 0x0A000000)
+ *     so fixed-address AArch64 ET_EXEC binaries (e.g. Debian 13 python3.13 at
+ *     0x400000) map at their link address with an on-demand private L2 table.
+ *   - Kernel identity hole [ARM_COMPAT_KHOLE_LO, ARM_COMPAT_KHOLE_HI) =
+ *     [128 MiB, 18 GiB): covers all kernel MMIO and 16 GiB RAM (L0[0] L1[0..17]).
+ *   - High band [ARM_COMPAT_VA_LO, CP_VA_HI) = [18 GiB, 128 TiB): 127.98 TiB
+ *     sparse 48-bit VA for PIE executables, shared libs, Chrome reservations, vDSO. */
+#define ARM_COMPAT_LOW_HI 0x08000000ULL
+#define ARM_COMPAT_KHOLE_LO ARM_COMPAT_LOW_HI
+#define ARM_COMPAT_VA_LO 0x480000000ULL
+#define ARM_COMPAT_KHOLE_HI ARM_COMPAT_VA_LO
 #define CP_VA_HI 0x7ffffffff000ULL
 #define CP_MMAP_TOP 0x7ffff7fff000ULL
 /* Two-page x86_64 Linux vDSO placement inside [0x7fffffff0000, CP_VA_HI):
@@ -389,6 +402,10 @@ static inline int vm_va_is_user(const struct addr_space *as, uint64_t va) {
 #ifdef __x86_64__
   if (as->layout == VM_LAYOUT_COMPAT && va >= KIMG_BASE && va < CP_KHOLE_HI)
     return 0; /* the kernel image: never a user address, never validatable */
+#else
+  if (as->layout == VM_LAYOUT_COMPAT &&
+      va >= ARM_COMPAT_KHOLE_LO && va < ARM_COMPAT_KHOLE_HI)
+    return 0; /* ARM64 kernel MMIO + 16 GiB RAM identity hole */
 #endif
   return 1;
 }
@@ -401,7 +418,9 @@ static inline int vm_range_hits_hole(const struct addr_space *as, uint64_t va,
       va < CP_KHOLE_HI && va + len > KIMG_BASE)
     return 1;
 #else
-  (void)as; (void)va; (void)len;
+  if (as && as->layout == VM_LAYOUT_COMPAT && len &&
+      va < ARM_COMPAT_KHOLE_HI && va + len > ARM_COMPAT_KHOLE_LO)
+    return 1;
 #endif
   return 0;
 }

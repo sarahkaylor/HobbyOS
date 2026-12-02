@@ -22,11 +22,14 @@
  * concurrent threads, and every thread occupies a slot.  proc_table, open_fds,
  * spawn_ex_pool, and spawn_args_pool are backed by whole 32 MiB frame-pool
  * blocks in process_init() so static kernel .bss actually shrinks below the
- * 512-slot baseline while staying far beneath CP_KHOLE_HI (linker_x64.ld).
- * ARM stays at 192: its address spaces use 8-bit ASIDs keyed by tgid. */
+ * 512-slot baseline while staying far beneath CP_KHOLE_HI (linker_x64.ld). */
 #define MAX_PROCESSES 2048 // Maximum number of concurrent processes
 #else
-#define MAX_PROCESSES 192 // Maximum number of concurrent processes
+/* ARM64 supports 512 concurrent process/thread slots (16-bit hardware ASIDs
+ * via TCR_EL1.AS=1 when ID_AA64MMFR0_EL1.ASIDBits=2 and generation+root-tracked
+ * modulo-255 8-bit ASIDs on Cortex-A53 TCG, allocating open_fds from the frame
+ * pool to stay well under linker.ld's 0x45600000 Limine BSS window). */
+#define MAX_PROCESSES 512 // Maximum number of concurrent processes
 #endif
 #ifdef __x86_64__
 #define MAX_CPUS 16      // Maximum number of CPU cores supported
@@ -207,11 +210,9 @@ extern struct sched_trap_pc sched_tpc[];
  * ~25 MiB left below CP_KHOLE_HI.  Each slot's open_fds points into one
  * frame-pool region process_init() allocates (process.c).  ARM keeps 256:
  * the compat class is x86_64-only. */
-#ifdef __x86_64__
+/* Per-process FD table capacity (4096 on both x86_64 and ARM64; backed by a
+ * frame-pool block in process_fdt_alloc() so BSS stays flat). */
 #define MAX_OPEN_FDS 4096
-#else
-#define MAX_OPEN_FDS 256
-#endif
 /* RLIMIT_NOFILE defaults (Linux: soft 1024, hard 4096).  The hard limit is
  * the table; the soft limit is what fd allocation honours. */
 #define FD_RLIM_HARD_DEFAULT MAX_OPEN_FDS
@@ -280,12 +281,9 @@ struct addr_space;
  * each grow 1.5 KiB per slot (x86_64: 2 x 768 KiB of BSS).  The native
  * execve keeps its copy in a frame, not on the kernel stack (trap.c).  ARM
  * keeps 512 (and the old truncating behaviour, process_read_envp). */
-#ifdef __x86_64__
+/* Both x86_64 and ARM64 carry 2048-byte environment blobs for desktop/Chrome
+ * sessions (DBUS/PULSE/DISPLAY/XDG_RUNTIME_DIR/HOME/PATH). */
 #define HO_ENV_LEN 2048
-#else
-#define HO_ENV_LEN 512 /* ARM: its .bss must stay inside the limine placement
-                          window (linker.ld), and the compat class is x86-only */
-#endif
 
 /* cp/exec: the cwd and the /proc/self/exe path hold a full VFS path
  * (VFS_PATH_MAX in vfs.h; equality asserted where both headers meet). */
@@ -1075,11 +1073,9 @@ int process_thread_create(struct process *caller, uint64_t entry, uint64_t arg,
  * first). Fixed per-PCB state, O(64) scans; no allocation, no new lock. */
 int process_futex(struct process *caller, struct trap_frame *tf, uint64_t uaddr,
                   int op, int64_t val, int64_t timeout_ms);
-#ifdef __x86_64__
-/* GB-021: Linux clone(2) bridge (mutex/thread model, x64 compat only). */
+/* GB-021: Linux clone(2) bridge (thread model, both x86_64 and ARM64). */
 int process_clone(struct process *caller, struct trap_frame *tf, uint64_t flags,
                   uint64_t stack, uint64_t ptid, uint64_t ctid, uint64_t tls);
-#endif
 
 /* SYS_THREAD_EXIT (74): exit only the calling thread; retval recorded in
  * the PCB for diagnostics (the authoritative value travels via the user

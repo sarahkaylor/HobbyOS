@@ -140,6 +140,11 @@ void run_all_unit_tests(void) {
     nv_test_suite();
   }
   nv_core_test_suite(); /* AD102 VRAM buddy / GART / 5-level MMU / syncobj */
+#else
+  {
+    extern void linux_compat_arm64_test_suite(void);
+    linux_compat_arm64_test_suite();
+  }
 #endif
 
   /* -----------------------------------------------------------------------

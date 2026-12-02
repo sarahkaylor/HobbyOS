@@ -361,12 +361,27 @@ else
   USER_CFLAGS = -O2 -Wall -Wextra -g -Isrc/user_include -Isrc/user_include/graphics -Isrc/include -Isrc/libc/include --target=aarch64-none-elf -ffreestanding -mcpu=cortex-a53
   ARCH_DIR = src/kernel/arch/arm
   LDFLAGS = -T linker.ld
+  # ARM QEMU acceleration: auto-use Apple Silicon Hypervisor.framework (hvf)
+  # on macOS arm64 for near-native speed (~130ms direct / ~5s UEFI vs TCG),
+  # and keep MTTCG on non-arm64 hosts (e.g. x86_64 Linux CI).  Override with
+  # ARM_ACCEL=tcg or ARM_ACCEL=hvf.
+  UNAME_M := $(shell uname -m)
+  ifeq ($(UNAME_S)-$(UNAME_M),Darwin-arm64)
+    ARM_ACCEL ?= hvf
+  else
+    ARM_ACCEL ?= tcg
+  endif
+  ifeq ($(ARM_ACCEL),hvf)
+    ARM_QEMU_MACHINE = -M virt,gic-version=3,highmem=on -cpu host -accel hvf
+  else
+    ARM_QEMU_MACHINE = -M virt -cpu cortex-a53 -accel tcg,thread=multi -semihosting
+  endif
   # QEMU parameters for ARM: 8 cores, 16GB RAM, booting with UEFI (RAM x2,
   # see the VM RAM comment at the top).
   # GX (§3-D5): GX_GPU_DEV/GX_GPU_DISPLAY resolve after the MODE/QEMU_ARGS
   # block below — gl -> virtio-gpu-gl-device + `gtk,gl=on`, soft (default
   # for every headless tier) -> virtio-gpu-device + the plain display.
-  QEMU_CMD = $(QEMU) -M virt -cpu cortex-a53 -smp $(QEMU_SMP) -m 16384M -accel tcg,thread=multi -bios $(EDK2_AARCH64) -display $(GX_GPU_DISPLAY) -serial stdio -drive if=none,file=disk.img,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 -device $(GX_GPU_DEV) -device virtio-keyboard-device -device virtio-tablet-device -netdev user,id=net0 -device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56 -semihosting -action shutdown=poweroff $(QEMU_ARGS)
+  QEMU_CMD = $(QEMU) $(ARM_QEMU_MACHINE) -smp $(QEMU_SMP) -m 16384M -bios $(EDK2_AARCH64) -display $(GX_GPU_DISPLAY) -serial stdio -drive if=none,file=disk.img,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 -device $(GX_GPU_DEV) -device virtio-keyboard-device -device virtio-tablet-device -netdev user,id=net0 -device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56 -action shutdown=poweroff $(QEMU_ARGS)
 endif
 
 # cp/ext2 (docs/cp-ext2.md): the optional writable ext2 data disk, x86_64
@@ -386,10 +401,13 @@ endif
 # to a WAV file on the host (never a host audio backend: strix's PipeWire is the
 # user's desktop).  Unset -> the QEMU line is byte-for-byte unchanged.
 #   CP_AUDIO_WAV=/abs/path/out.wav make ARCH=intel run ...
+#   CP_AUDIO_WAV=/abs/path/out.wav make ARCH=arm run ...
 CP_AUDIO_WAV ?=
-ifeq ($(ARCH),intel)
 ifneq ($(strip $(CP_AUDIO_WAV)),)
+ifeq ($(ARCH),intel)
 QEMU_CMD += -audiodev wav,id=cpsnd0,path=$(CP_AUDIO_WAV),out.frequency=48000,out.channels=2,out.format=s16 -device virtio-sound-pci,audiodev=cpsnd0,streams=1
+else
+QEMU_CMD += -audiodev wav,id=cpsnd0,path=$(CP_AUDIO_WAV),out.frequency=48000,out.channels=2,out.format=s16 -device virtio-sound-device,audiodev=cpsnd0,streams=1
 endif
 endif
 
@@ -4093,6 +4111,15 @@ SECCOMP_BPF_TEST = seccomp_bpf_test_host
 $(SECCOMP_BPF_TEST): src/host/seccomp_bpf_test.c src/kernel/linux_compat_seccomp.c src/include/linux_compat_seccomp.h
 	$(HOST_CC) $(HOST_CFLAGS) -DHOST_TEST -Isrc/include src/kernel/linux_compat_seccomp.c src/host/seccomp_bpf_test.c -o $@
 
+# ARM64 Linux ABI golden lock (syscalls, arch-divergent O_* constants, 128B stat,
+# 16B epoll_event, 4560B ucontext / 528B fpsimd_context) — portable across macOS/Linux.
+LINUX_ARM64_ABI_TEST = linux_arm64_abi_test_host
+$(LINUX_ARM64_ABI_TEST): obj/host_linux_arm64_abi_test.o
+	$(HOST_CC) -o $@ $^
+obj/host_linux_arm64_abi_test.o: src/host/linux_arm64_abi_test.c src/include/linux_syscall.h src/include/linux_layout.h src/include/errno.h
+	@mkdir -p obj
+	$(HOST_CC) $(HOST_CFLAGS) -Isrc/include -DLINUX_ABI_TARGET_ARM64 -c $< -o $@
+
 # GB-016 (host T4 value differential): the kernel uname shim's VALUES must equal
 # real Linux uname() (sysname, machine, NUL-padding).  The existing host probe's
 # `uname sysname=Linux` line is real-musl vs real-glibc on the same host — both
@@ -4955,7 +4982,7 @@ test_pr_sync:
 
 # The suite as one list, so a host-portable subset can be derived from it
 # without maintaining a second copy (see host_tests_portable).
-HOST_TESTS_TARGETS = $(EDITOR_HOST) $(EDITOR_TEST_BIN) test_cache test_diff_harness test_pr_sync $(GAMES_SCAN_TEST) $(GFX_STATS_TEST) $(DESKTOP_MENU_TEST) $(DESKTOP_DRAG_TEST) $(DESKTOP_DAMAGE_TEST) $(DESKTOP_INPUT_TEST) $(DESKTOP_TERM_TEST) $(DESKTOP_PIXEL_TEST) $(X11_LIB_TEST) $(XCALC_TEST) $(ANTFARM_TEST) $(XEYES_TEST) $(XNIBBLER_TEST) $(NANO_TERM_TEST) $(APPS_SUITE_TEST) $(NFS_PROTO_TEST) $(RESOLV_TEST) $(NET_TCP_TEST_HOST) $(TIME_MATH_TEST) $(CONSOLE_APP_TEST) $(PONG_TEST_BIN) $(STARDUST_TEST) $(DIALOG_ARROW_TEST) $(GUI_TEST) $(ERRNO_TEST) $(ELF_IMAGE_TEST) $(LINUX_ABI_TEST) $(THRD_TEST_HOST) $(TLS_TEST_HOST) $(WK1C_TEST_HOST) $(IPC_PROTO_TEST) $(IPC_TEST_HOST) $(TORTURE_TEST_HOST) $(WSURF_TEST_HOST) $(GRAPHICS_LIB_TEST) $(WINDOW_DAMAGE_TEST) $(WINDOW_TEXT_TEST) $(STRING_TEST) $(CTYPE_TEST) $(STDLIB_TEST) $(SETJMP_TEST) $(REALLOC_TEST) $(PRINTF_TEST) $(HEADERS_TEST) $(CXXRT_TEST) $(CXX_HEADERS_TEST) $(RTTI_TEST) $(GETOPT_TEST) $(REGEX_TEST) $(LANGINFO_TEST) $(SCANFW_PARITY) $(NUM_PARITY) $(MATH_TX) $(WIDE_PARITY) $(WIDE_PARITY_PORTABLE) $(WC_PARITY) $(HEAD_PARITY) $(TAIL_PARITY) $(CUT_PARITY) $(TR_PARITY) $(PASTE_PARITY) $(FOLD_PARITY) $(NL_PARITY) $(COMM_PARITY) $(TSORT_PARITY) $(EXPAND_PARITY) $(UNEXPAND_PARITY) $(CKSUM_PARITY) $(MD5SUM_PARITY) $(TAC_PARITY) $(CMP_PARITY_STRICT) $(TAR_TEST) $(HOST_APP_TEST_BINS) $(FB_IOCTL_TEST) $(FB_PIXEL_TEST) $(T4_COMPAT_PARITY) $(EVDEV_TEST) $(XCRYPT_TEST) $(JOYPAD_TEST) $(CLOCKABI_TEST) $(MEMFD_TEST) $(NES_TEST) $(LINUX_LAYOUT_TEST) $(LINUX_SIGFRAME_TEST) $(LINUX_INPUT_TEST) $(INPUT_NODE_TEST) $(FB_MMAP_TEST) $(LINUX_ABI_CONSTANTS_TEST) $(LOCKSTEAL_TEST) $(VFS_BIND_TEST) $(M2_CONTRACT_TEST) $(T4_DEVICE_SELFTEST) $(T4_DEVICE_CHECK) $(T4_W0_SELFTEST) $(T4_WAVE_SELFTEST) $(T4_GLUED_SELFTEST) $(T4_COMPAT_SELFTEST) $(OPEN_MODE_SCAN) $(NFS_RSIZE_SCAN) $(VECTOR_SHAPE_SCAN) $(SDL_TEST_APP_HOST) $(UNAME_PARITY) $(AUDIO_STUB_TEST) $(LINUX_SND_PARAMS_TEST) $(SSP_REPORT_TEST) $(KCONSOLE_TEST) $(KCONSOLE_MT_TEST) $(WD_SILENCE_TEST) $(NV_CORE_TEST) $(LINUX_SYSFS_DRM_TEST) $(DRI3_XSHMFENCE_TEST) $(HBRDP_TEST) $(HBRDP_AUDIO_TEST) $(XSESS_SERVICES_TEST) $(LINUX_CRED_NS_TEST) $(SECCOMP_BPF_TEST) $(INOTIFY_TEST) $(EPOLL_ET_TEST)
+HOST_TESTS_TARGETS = $(EDITOR_HOST) $(EDITOR_TEST_BIN) test_cache test_diff_harness test_pr_sync $(GAMES_SCAN_TEST) $(GFX_STATS_TEST) $(DESKTOP_MENU_TEST) $(DESKTOP_DRAG_TEST) $(DESKTOP_DAMAGE_TEST) $(DESKTOP_INPUT_TEST) $(DESKTOP_TERM_TEST) $(DESKTOP_PIXEL_TEST) $(X11_LIB_TEST) $(XCALC_TEST) $(ANTFARM_TEST) $(XEYES_TEST) $(XNIBBLER_TEST) $(NANO_TERM_TEST) $(APPS_SUITE_TEST) $(NFS_PROTO_TEST) $(RESOLV_TEST) $(NET_TCP_TEST_HOST) $(TIME_MATH_TEST) $(CONSOLE_APP_TEST) $(PONG_TEST_BIN) $(STARDUST_TEST) $(DIALOG_ARROW_TEST) $(GUI_TEST) $(ERRNO_TEST) $(ELF_IMAGE_TEST) $(LINUX_ABI_TEST) $(LINUX_ARM64_ABI_TEST) $(THRD_TEST_HOST) $(TLS_TEST_HOST) $(WK1C_TEST_HOST) $(IPC_PROTO_TEST) $(IPC_TEST_HOST) $(TORTURE_TEST_HOST) $(WSURF_TEST_HOST) $(GRAPHICS_LIB_TEST) $(WINDOW_DAMAGE_TEST) $(WINDOW_TEXT_TEST) $(STRING_TEST) $(CTYPE_TEST) $(STDLIB_TEST) $(SETJMP_TEST) $(REALLOC_TEST) $(PRINTF_TEST) $(HEADERS_TEST) $(CXXRT_TEST) $(CXX_HEADERS_TEST) $(RTTI_TEST) $(GETOPT_TEST) $(REGEX_TEST) $(LANGINFO_TEST) $(SCANFW_PARITY) $(NUM_PARITY) $(MATH_TX) $(WIDE_PARITY) $(WIDE_PARITY_PORTABLE) $(WC_PARITY) $(HEAD_PARITY) $(TAIL_PARITY) $(CUT_PARITY) $(TR_PARITY) $(PASTE_PARITY) $(FOLD_PARITY) $(NL_PARITY) $(COMM_PARITY) $(TSORT_PARITY) $(EXPAND_PARITY) $(UNEXPAND_PARITY) $(CKSUM_PARITY) $(MD5SUM_PARITY) $(TAC_PARITY) $(CMP_PARITY_STRICT) $(TAR_TEST) $(HOST_APP_TEST_BINS) $(FB_IOCTL_TEST) $(FB_PIXEL_TEST) $(T4_COMPAT_PARITY) $(EVDEV_TEST) $(XCRYPT_TEST) $(JOYPAD_TEST) $(CLOCKABI_TEST) $(MEMFD_TEST) $(NES_TEST) $(LINUX_LAYOUT_TEST) $(LINUX_SIGFRAME_TEST) $(LINUX_INPUT_TEST) $(INPUT_NODE_TEST) $(FB_MMAP_TEST) $(LINUX_ABI_CONSTANTS_TEST) $(LOCKSTEAL_TEST) $(VFS_BIND_TEST) $(M2_CONTRACT_TEST) $(T4_DEVICE_SELFTEST) $(T4_DEVICE_CHECK) $(T4_W0_SELFTEST) $(T4_WAVE_SELFTEST) $(T4_GLUED_SELFTEST) $(T4_COMPAT_SELFTEST) $(OPEN_MODE_SCAN) $(NFS_RSIZE_SCAN) $(VECTOR_SHAPE_SCAN) $(SDL_TEST_APP_HOST) $(UNAME_PARITY) $(AUDIO_STUB_TEST) $(LINUX_SND_PARAMS_TEST) $(SSP_REPORT_TEST) $(KCONSOLE_TEST) $(KCONSOLE_MT_TEST) $(WD_SILENCE_TEST) $(NV_CORE_TEST) $(LINUX_SYSFS_DRM_TEST) $(DRI3_XSHMFENCE_TEST) $(HBRDP_TEST) $(HBRDP_AUDIO_TEST) $(XSESS_SERVICES_TEST) $(LINUX_CRED_NS_TEST) $(SECCOMP_BPF_TEST) $(INOTIFY_TEST) $(EPOLL_ET_TEST)
 # H4-kglitch: every step of the recipe runs and a red one is recorded, not
 # fatal (tools/host/host_try.sh); the last line lists every failure and exits 1.
 # Before, the first red line (the known-red python suite) ended the recipe and
@@ -5037,6 +5064,7 @@ host_tests_linux: $(HOST_TESTS_TARGETS)
 	$(HOST_TRY) ./$(ERRNO_TEST)
 	$(HOST_TRY) ./$(ELF_IMAGE_TEST)
 	$(HOST_TRY) ./$(LINUX_ABI_TEST)
+	$(HOST_TRY) ./$(LINUX_ARM64_ABI_TEST)
 	$(HOST_TRY) ./$(UNAME_PARITY)
 	$(HOST_TRY) ./$(LINUX_LAYOUT_TEST)
 	$(HOST_TRY) ./$(LINUX_SIGFRAME_TEST)

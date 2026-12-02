@@ -60,12 +60,21 @@
 #include "vfs.h"
 #include "vm.h"
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__)
 
 extern void uart_puts(const char *s);
+#ifdef __x86_64__
 extern void arch_fpu_reset(struct process *p);
 extern void arch_fpu_restore(struct process *p);
-extern void linux_compat_thread_exit(struct process *p);
+#else
+/* fpu_restore / fpu_save are declared in process.h; zeroing fpu_state resets FPSIMD. */
+static void a64_fpu_reset_and_restore(struct process *p) {
+  for (unsigned i = 0; i < sizeof(p->fpu_state) / sizeof(p->fpu_state[0]); i++)
+    p->fpu_state[i] = 0;
+  fpu_restore(p->fpu_state);
+}
+#endif
+extern void linux_compat_thread_exit(struct process *p) __attribute__((weak));
 extern void linux_compat_sig_exec(struct process *p);
 
 #define LX_SHEBANG_DEPTH 4     /* Linux: bprm->interp recursion > 4 is ELOOP */
@@ -499,9 +508,15 @@ static int lx_stack_block(struct process *p, const struct lx_args *a,
   sp -= fl + 1;
   uint64_t execfn_addr = sp;
   if (lx_put(p, sp, execfn, fl + 1) != 0) return -EFAULT;
+#ifdef __x86_64__
   sp -= 7;
   uint64_t platform_addr = sp;
   if (lx_put(p, sp, "x86_64", 7) != 0) return -EFAULT;
+#else
+  sp -= 8;
+  uint64_t platform_addr = sp;
+  if (lx_put(p, sp, "aarch64", 8) != 0) return -EFAULT;
+#endif
   sp -= a->len;
   uint64_t strings = sp;
   if (a->len && lx_put(p, sp, a->buf, a->len) != 0) return -EFAULT;
@@ -769,7 +784,8 @@ int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
   /* 5. other threads; the robust list (Linux exec_mm_release) */
   if (cur->is_thread || grp->live_threads > 1)
     process_exec_terminate_siblings(grp, cur);
-  linux_compat_thread_exit(cur);
+  if (linux_compat_thread_exit)
+    linux_compat_thread_exit(cur);
   cur->clear_child_tid = 0;
   /* C1-k4: from a secondary thread, continue as the leader (tid == pid). */
   {
@@ -835,7 +851,8 @@ int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
   set_exe_path(cur, abs);
   if (grp != cur) set_exe_path(grp, abs);
   grp->abi_flags |= PROC_FLAG_LINUX_ABI;
-  cur->tls_base = 0; /* FS base 0 (process_set_tls refuses 0: it checks a map) */
+  cur->tls_base = 0;
+#ifdef __x86_64__
   __asm__ volatile("wrmsr" : : "a"(0u), "d"(0u), "c"(0xC0000100u));
   cur->gs_base = 0;
   (void)process_set_user_gs(cur, 0);
@@ -851,6 +868,20 @@ int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
   cur->context[33] = sp;
   cur->context[30] = sp;
   arch_set_user_sp(sp);
+#else
+  __asm__ volatile("msr tpidr_el0, %0" : : "r"(0ULL));
+  a64_fpu_reset_and_restore(cur);
+
+  /* 10. enter: ELR = entry, SP_EL0 = argc (16-byte aligned), x0..x30 = 0
+     (x0 = 0 is glibc/AAPCS64 rtld_fini = NULL), SPSR = EL0t (0). */
+  for (int i = 0; i < 30; i++) tf->regs[i] = 0;
+  tf->elr = li.entry;
+  tf->lr = 0;
+  tf->spsr = 0;
+  cur->context[33] = sp;
+  cur->context[30] = 0;
+  arch_set_user_sp(sp);
+#endif
   lx_row("enter", cur, abs, (long)li.interp_base, (long)(li.entry & 0x7fffffff));
   lx_args_free(&args);
   return LX_EXEC_DONE;

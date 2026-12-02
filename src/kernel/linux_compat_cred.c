@@ -772,7 +772,7 @@ int linux_cred_prctl(struct process *p, int op, uint64_t a2, uint64_t a3,
   }
 }
 
-#ifdef __x86_64__
+#if defined(__x86_64__) || defined(__aarch64__)
 
 static uint32_t cred_from_kuid(struct process *p, uint32_t kuid) {
   return linux_ns_from_kuid ? linux_ns_from_kuid(p, kuid) : kuid;

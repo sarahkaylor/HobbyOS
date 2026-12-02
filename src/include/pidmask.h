@@ -24,7 +24,7 @@
 #ifdef __x86_64__
 #define PID_MASK_BITS 2048 /* Gate C2: MAX_PROCESSES is 2048 on x86_64 */
 #else
-#define PID_MASK_BITS 256
+#define PID_MASK_BITS 512  /* ARM64: MAX_PROCESSES is 512 */
 #endif
 #define PID_MASK_WORDS (PID_MASK_BITS / 64)
 

@@ -264,11 +264,9 @@ struct file {
  * processes).  Only GFT_STATIC slots are static; the rest are frame-pool
  * chunks allocated on demand (fs.c gfile, docs/cp-k5.md §1).  ARM stays at
  * 512, all static. */
-#ifdef __x86_64__
+/* Both x86_64 and ARM64 support 16384 global open files (GFT_STATIC=512 stay
+ * static; chunks beyond 512 come from the frame pool on demand). */
 #define MAX_GLOBAL_FILES 16384
-#else
-#define MAX_GLOBAL_FILES 512
-#endif
 #define GFT_STATIC 512
 
 void fs_init(void);
