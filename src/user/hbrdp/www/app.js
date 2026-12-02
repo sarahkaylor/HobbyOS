@@ -190,12 +190,16 @@
       this.vao = null;
       this.yuvAllocatedW = 0;
       this.yuvAllocatedH = 0;
+      this.rgbaAllocatedW = 0;
+      this.rgbaAllocatedH = 0;
 
-      /* 1-slot-guarded async VideoFrame.copyTo() probe (zero GL readPixels stall) */
+      /* Throttled fallback async VideoFrame.copyTo() probe (unused when frameSig provided) */
       this.probeBusy = false;
       this.probeBuf = null;
+      this.lastProbeMs = 0;
       this.lastProbeHash = 0;
       this.onUniqueFrame = null;
+      this.onViewportChanged = null;
 
       this._initContext();
     }
@@ -331,6 +335,8 @@
         this.canvas.height = h;
         this.yuvAllocatedW = 0;
         this.yuvAllocatedH = 0;
+        this.rgbaAllocatedW = 0;
+        this.rgbaAllocatedH = 0;
         this.fitToViewport();
       }
     }
@@ -347,10 +353,13 @@
       }
       this.canvas.style.width = `${cw}px`;
       this.canvas.style.height = `${ch}px`;
+      if (this.onViewportChanged) this.onViewportChanged();
     }
 
     _probeVideoFrameAsync(videoFrame, nowMs) {
-      if (this.probeBusy || typeof videoFrame.copyTo !== 'function') return;
+      if (this.probeBusy || (nowMs - this.lastProbeMs) < 250 ||
+          typeof videoFrame.copyTo !== 'function') return;
+      this.lastProbeMs = nowMs;
       let clone = null;
       try {
         clone = videoFrame.clone();
@@ -386,11 +395,38 @@
       }
     }
 
-    drawVideoFrame(videoFrame, nowMs) {
+    _checkDirtyRectsUnique(w, yPlane, rects, nowMs) {
+      let h = 2166136261 >>> 0;
+      for (let i = 0; i < rects.length; i++) {
+        const r = rects[i];
+        if (r.w <= 0 || r.h <= 0) continue;
+        const start = r.y * w;
+        const end = Math.min(yPlane.byteLength, (r.y + r.h) * w);
+        if (end <= start) continue;
+        const slice = yPlane.subarray(start, end);
+        const sh = wasm ? wasm.checksumMemorySlice(slice) : fnvStrided(slice);
+        h = Math.imul(h ^ (sh >>> 0) ^ ((r.x << 16) | r.y), 16777619) >>> 0;
+      }
+      if (h !== this.lastProbeHash) {
+        this.lastProbeHash = h;
+        if (this.onUniqueFrame) this.onUniqueFrame(nowMs);
+      }
+    }
+
+    drawVideoFrame(videoFrame, nowMs, frameSig) {
       const w = videoFrame.displayWidth || videoFrame.codedWidth;
       const h = videoFrame.displayHeight || videoFrame.codedHeight;
       this.setSize(w, h);
-      this._probeVideoFrameAsync(videoFrame, nowMs);
+      if (frameSig !== undefined) {
+        /* Zero-readback uniqueness tracking via compressed AVCC signature
+         * (avoids 3 MB VideoFrame.copyTo() GPU->CPU pipeline stalls). */
+        if (frameSig !== this.lastProbeHash) {
+          this.lastProbeHash = frameSig;
+          if (this.onUniqueFrame) this.onUniqueFrame(nowMs);
+        }
+      } else {
+        this._probeVideoFrameAsync(videoFrame, nowMs);
+      }
 
       if (!this.gl) {
         this.ctx2d.drawImage(videoFrame, 0, 0, this.canvas.width, this.canvas.height);
@@ -401,7 +437,13 @@
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.texRgba);
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, videoFrame);
+      if (this.rgbaAllocatedW === w && this.rgbaAllocatedH === h) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, videoFrame);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, videoFrame);
+        this.rgbaAllocatedW = w;
+        this.rgbaAllocatedH = h;
+      }
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, this.canvas.width, this.canvas.height);
@@ -415,6 +457,9 @@
       this._checkPlaneUnique(yPlane, nowMs);
       if (!this.gl) return;
       const gl = this.gl;
+      const reuse = (this.yuvAllocatedW === w && this.yuvAllocatedH === h);
+      const uvW = w >>> 1;
+      const uvH = h >>> 1;
 
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
       gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
@@ -423,15 +468,27 @@
 
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.texY);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, w, h, 0, gl.RED, gl.UNSIGNED_BYTE, yPlane);
+      if (reuse) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RED, gl.UNSIGNED_BYTE, yPlane);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, w, h, 0, gl.RED, gl.UNSIGNED_BYTE, yPlane);
+      }
 
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, this.texU);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, w >>> 1, h >>> 1, 0, gl.RED, gl.UNSIGNED_BYTE, uPlane);
+      if (reuse) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, uvW, uvH, gl.RED, gl.UNSIGNED_BYTE, uPlane);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, uvW, uvH, 0, gl.RED, gl.UNSIGNED_BYTE, uPlane);
+      }
 
       gl.activeTexture(gl.TEXTURE2);
       gl.bindTexture(gl.TEXTURE_2D, this.texV);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, w >>> 1, h >>> 1, 0, gl.RED, gl.UNSIGNED_BYTE, vPlane);
+      if (reuse) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, uvW, uvH, gl.RED, gl.UNSIGNED_BYTE, vPlane);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, uvW, uvH, 0, gl.RED, gl.UNSIGNED_BYTE, vPlane);
+      }
 
       this.yuvAllocatedW = w;
       this.yuvAllocatedH = h;
@@ -450,7 +507,7 @@
         return;
       }
       this.setSize(w, h);
-      this._checkPlaneUnique(yPlane, nowMs);
+      this._checkDirtyRectsUnique(w, yPlane, rects, nowMs);
       const gl = this.gl;
       const uvW = w >>> 1;
 
@@ -510,7 +567,13 @@
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.texRgba);
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgbaBytes);
+      if (this.rgbaAllocatedW === w && this.rgbaAllocatedH === h) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, rgbaBytes);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgbaBytes);
+        this.rgbaAllocatedW = w;
+        this.rgbaAllocatedH = h;
+      }
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, this.canvas.width, this.canvas.height);
@@ -549,6 +612,48 @@
   const pressedMouseBtns = new Set();
   let lastButtonsMask = 0;
   let skipNextRelMove = false;
+
+  /* Reusable small C2S scratch buffers (WebSocket.send copies synchronously). */
+  const pingBuf = new ArrayBuffer(9);
+  const pingDv = new DataView(pingBuf);
+  const keyBuf = new ArrayBuffer(5);
+  const keyDv = new DataView(keyBuf);
+  const mouseAbsBuf = new ArrayBuffer(7);
+  const mouseAbsDv = new DataView(mouseAbsBuf);
+  const mouseRelBuf = new ArrayBuffer(7);
+  const mouseRelDv = new DataView(mouseRelBuf);
+  const mouseBtnBuf = new ArrayBuffer(5);
+  const mouseBtnDv = new DataView(mouseBtnBuf);
+
+  /* Cached canvas bounding rect (avoids forced layout on every mousemove). */
+  let cachedCanvasRect = null;
+  function invalidateCanvasRect() {
+    cachedCanvasRect = null;
+  }
+  function getCanvasRect() {
+    if (!cachedCanvasRect || cachedCanvasRect.width <= 0 || cachedCanvasRect.height <= 0) {
+      cachedCanvasRect = el.canvas.getBoundingClientRect();
+    }
+    return cachedCanvasRect;
+  }
+
+  /* Leading-edge + 8ms trailing-flush mousemove coalescing. */
+  let lastMouseSendMs = 0;
+  let mouseFlushTimer = null;
+  let pendingAbsMove = null;
+  let pendingRelDx = 0;
+  let pendingRelDy = 0;
+  let pendingRelMask = 0;
+  let hasPendingRelMove = false;
+
+  /* Macrotask-coalesced MJPEG decode queue (zero vsync latency on steady stream,
+   * drops superseded full frames & batches partial uploads under bursts). */
+  const mjpegQueue = [];
+  let mjpegDrainScheduled = false;
+  let mjpegChannel = null;
+  function clearMjpegQueue() {
+    mjpegQueue.length = 0;
+  }
 
   /* ---- Helpers ---- */
   function showScreen(name) {
@@ -696,57 +801,73 @@
   }
 
   function sendPing() {
-    const buf = new ArrayBuffer(9);
-    const dv = new DataView(buf);
     const us = BigInt(Math.round(performance.now() * 1000));
-    dv.setUint8(0, OP_PING);
-    dv.setBigUint64(1, us, true);
-    sendBinary(buf);
+    pingDv.setUint8(0, OP_PING);
+    pingDv.setBigUint64(1, us, true);
+    sendBinary(pingBuf);
   }
 
   function sendKeyEvent(linuxCode, pressed) {
-    const buf = new ArrayBuffer(5);
-    const dv = new DataView(buf);
-    dv.setUint8(0, OP_KEY_EVENT);
-    dv.setUint16(1, linuxCode, true);
-    dv.setUint8(3, pressed ? 1 : 0);
-    dv.setUint8(4, 0);
-    if (sendBinary(buf)) metrics.inputEventsSent += 1;
+    keyDv.setUint8(0, OP_KEY_EVENT);
+    keyDv.setUint16(1, linuxCode, true);
+    keyDv.setUint8(3, pressed ? 1 : 0);
+    keyDv.setUint8(4, 0);
+    if (sendBinary(keyBuf)) metrics.inputEventsSent += 1;
   }
 
   function sendMouseAbs(xNorm, yNorm, buttonsMask, wheel) {
-    const buf = new ArrayBuffer(7);
-    const dv = new DataView(buf);
-    dv.setUint8(0, OP_MOUSE_ABS);
-    dv.setUint16(1, xNorm, true);
-    dv.setUint16(3, yNorm, true);
-    dv.setUint8(5, buttonsMask & 0xFF);
-    dv.setInt8(6, Math.max(-127, Math.min(127, wheel | 0)));
-    if (sendBinary(buf)) metrics.inputEventsSent += 1;
+    mouseAbsDv.setUint8(0, OP_MOUSE_ABS);
+    mouseAbsDv.setUint16(1, xNorm, true);
+    mouseAbsDv.setUint16(3, yNorm, true);
+    mouseAbsDv.setUint8(5, buttonsMask & 0xFF);
+    mouseAbsDv.setInt8(6, Math.max(-127, Math.min(127, wheel | 0)));
+    if (sendBinary(mouseAbsBuf)) metrics.inputEventsSent += 1;
   }
 
   function sendMouseRel(dx, dy, buttonsMask, wheel) {
-    const buf = new ArrayBuffer(7);
-    const dv = new DataView(buf);
-    dv.setUint8(0, OP_MOUSE_REL);
-    dv.setInt16(1, Math.max(-32768, Math.min(32767, dx | 0)), true);
-    dv.setInt16(3, Math.max(-32768, Math.min(32767, dy | 0)), true);
-    dv.setUint8(5, buttonsMask & 0xFF);
-    dv.setInt8(6, Math.max(-127, Math.min(127, wheel | 0)));
-    if (sendBinary(buf)) metrics.inputEventsSent += 1;
+    mouseRelDv.setUint8(0, OP_MOUSE_REL);
+    mouseRelDv.setInt16(1, Math.max(-32768, Math.min(32767, dx | 0)), true);
+    mouseRelDv.setInt16(3, Math.max(-32768, Math.min(32767, dy | 0)), true);
+    mouseRelDv.setUint8(5, buttonsMask & 0xFF);
+    mouseRelDv.setInt8(6, Math.max(-127, Math.min(127, wheel | 0)));
+    if (sendBinary(mouseRelBuf)) metrics.inputEventsSent += 1;
   }
 
   function sendMouseBtn(linuxBtnCode, pressed) {
-    const buf = new ArrayBuffer(5);
-    const dv = new DataView(buf);
-    dv.setUint8(0, OP_MOUSE_BTN);
-    dv.setUint16(1, linuxBtnCode, true);
-    dv.setUint8(3, pressed ? 1 : 0);
-    dv.setUint8(4, 0);
-    if (sendBinary(buf)) metrics.inputEventsSent += 1;
+    mouseBtnDv.setUint8(0, OP_MOUSE_BTN);
+    mouseBtnDv.setUint16(1, linuxBtnCode, true);
+    mouseBtnDv.setUint8(3, pressed ? 1 : 0);
+    mouseBtnDv.setUint8(4, 0);
+    if (sendBinary(mouseBtnBuf)) metrics.inputEventsSent += 1;
+  }
+
+  function flushPendingMouse() {
+    if (mouseFlushTimer !== null) {
+      clearTimeout(mouseFlushTimer);
+      mouseFlushTimer = null;
+    }
+    if (pendingAbsMove) {
+      const m = pendingAbsMove;
+      pendingAbsMove = null;
+      lastMouseSendMs = performance.now();
+      sendMouseAbs(m.xNorm, m.yNorm, m.mask, 0);
+    }
+    if (hasPendingRelMove) {
+      const dx = pendingRelDx;
+      const dy = pendingRelDy;
+      const mask = pendingRelMask;
+      pendingRelDx = 0;
+      pendingRelDy = 0;
+      hasPendingRelMove = false;
+      if (dx !== 0 || dy !== 0) {
+        lastMouseSendMs = performance.now();
+        sendMouseRel(dx, dy, mask, 0);
+      }
+    }
   }
 
   function releaseAllInputs() {
+    flushPendingMouse();
     for (const code of pressedKeys) {
       sendKeyEvent(code, 0);
     }
@@ -790,7 +911,7 @@
         }
 
         try {
-          renderer.drawVideoFrame(videoFrame, nowMs);
+          renderer.drawVideoFrame(videoFrame, nowMs, meta ? meta.sig : undefined);
           recordRenderedFrame(nowMs, seq);
         } finally {
           videoFrame.close();
@@ -877,11 +998,13 @@
       frameCounter += 1;
       const tsUs = hdr.captureTsUs > 0 ? hdr.captureTsUs : frameCounter * 11111;
       if (frameMetaByTs.size > 64) frameMetaByTs.clear();
+      const sig = (fnvStrided(info.avccData) ^ (info.avccData.byteLength * 2654435761)) >>> 0;
       frameMetaByTs.set(tsUs, {
         startMs: nowMs,
         seq: hdr.seq,
         bytes: hdr.payloadLen + 24,
         isKey,
+        sig,
       });
 
       const chunk = new EncodedVideoChunk({
@@ -911,40 +1034,121 @@
     }
   }
 
-  function handleMjpegFrame(hdr, nowMs) {
-    metrics.codec = 'MJPEG';
-    metrics.decoderEngine = 'WASM-SIMD';
-    metrics.width = hdr.width;
-    metrics.height = hdr.height;
-    if ((hdr.flags & FLAG_ZERO_COPY) !== 0) metrics.zeroCopyFrames += 1;
+  function scheduleMjpegDrain() {
+    if (mjpegDrainScheduled) return;
+    mjpegDrainScheduled = true;
+    if (mjpegChannel) {
+      mjpegChannel.port2.postMessage(null);
+    } else {
+      setTimeout(drainMjpegQueue, 0);
+    }
+  }
 
-    if (!wasm.hasSoftwareDecoder()) return;
-    const isPartial = (hdr.flags & FLAG_PARTIAL) !== 0;
-    const t0 = performance.now();
-    const sw = (isPartial && typeof wasm.decodeSoftwarePartial === 'function')
-      ? wasm.decodeSoftwarePartial(CODEC_MJPEG, hdr.width, hdr.height, hdr.payloadLen)
-      : wasm.decodeSoftware(CODEC_MJPEG, hdr.width, hdr.height, hdr.payloadLen);
-    const t1 = performance.now();
-    if (!sw) {
-      if (isPartial) sendRequestKeyframe();
+  function drainMjpegQueue() {
+    mjpegDrainScheduled = false;
+    if (mjpegQueue.length === 0 || !wasm || !wasm.hasSoftwareDecoder()) {
+      mjpegQueue.length = 0;
       return;
     }
-    const decMs = Math.max(0.01, t1 - t0);
-    wasm.recordStat(hdr.seq, t1, decMs, hdr.payloadLen + 24, isPartial ? 0 : 1);
-    if (sw.format === 'yuv420') {
+
+    const batch = mjpegQueue.splice(0, mjpegQueue.length);
+    let lastSw = null;
+    let lastW = 0;
+    let lastH = 0;
+    let needFullUpload = false;
+    let mergedRects = null;
+    let lastSeq = 0;
+    let lastT1 = 0;
+
+    for (let i = 0; i < batch.length; i++) {
+      const pktLen = wasm.copyPacket(batch[i]);
+      const hdr = wasm.parseHeader(pktLen);
+      if (!hdr || hdr.type !== MSG_VIDEO_FRAME || hdr.codec !== CODEC_MJPEG) continue;
+
+      metrics.codec = 'MJPEG';
+      metrics.decoderEngine = 'WASM-SIMD';
+      metrics.width = hdr.width;
+      metrics.height = hdr.height;
+      if ((hdr.flags & FLAG_ZERO_COPY) !== 0) metrics.zeroCopyFrames += 1;
+
+      const isPartial = (hdr.flags & FLAG_PARTIAL) !== 0;
+      const t0 = performance.now();
+      const sw = (isPartial && typeof wasm.decodeSoftwarePartial === 'function')
+        ? wasm.decodeSoftwarePartial(CODEC_MJPEG, hdr.width, hdr.height, hdr.payloadLen)
+        : wasm.decodeSoftware(CODEC_MJPEG, hdr.width, hdr.height, hdr.payloadLen);
+      const t1 = performance.now();
+      if (!sw) {
+        if (isPartial) sendRequestKeyframe();
+        continue;
+      }
+
+      const decMs = Math.max(0.01, t1 - t0);
+      wasm.recordStat(hdr.seq, t1, decMs, hdr.payloadLen + 24, isPartial ? 0 : 1);
+
+      if (lastW !== 0 && (sw.width !== lastW || sw.height !== lastH)) {
+        needFullUpload = true;
+        mergedRects = null;
+      }
+      lastW = sw.width;
+      lastH = sw.height;
+      lastSw = sw;
+      lastSeq = hdr.seq;
+      lastT1 = t1;
+
       if (isPartial && sw.rects) {
         metrics.partialFrames += 1;
-        renderer.drawYuv420Dirty(sw.width, sw.height, sw.y, sw.u, sw.v, sw.rects, t1);
+        if (!needFullUpload) {
+          if (!mergedRects) {
+            mergedRects = sw.rects;
+          } else {
+            mergedRects = mergedRects.concat(sw.rects);
+          }
+        }
       } else {
-        renderer.drawYuv420(sw.width, sw.height, sw.y, sw.u, sw.v, t1);
+        needFullUpload = true;
+        mergedRects = null;
       }
-    } else if (sw.format === 'rgba') {
-      renderer.drawRgbaBytes(sw.width, sw.height, sw.rgba, t1);
     }
-    recordRenderedFrame(t1, hdr.seq);
+
+    if (!lastSw) return;
+    if (lastSw.format === 'yuv420') {
+      if (!needFullUpload && mergedRects && mergedRects.length > 0) {
+        renderer.drawYuv420Dirty(lastSw.width, lastSw.height, lastSw.y, lastSw.u, lastSw.v, mergedRects, lastT1);
+      } else {
+        renderer.drawYuv420(lastSw.width, lastSw.height, lastSw.y, lastSw.u, lastSw.v, lastT1);
+      }
+    } else if (lastSw.format === 'rgba') {
+      renderer.drawRgbaBytes(lastSw.width, lastSw.height, lastSw.rgba, lastT1);
+    }
+    recordRenderedFrame(lastT1, lastSeq);
+  }
+
+  function enqueueMjpegPacket(arrayBuffer, flags) {
+    const isPartial = (flags & FLAG_PARTIAL) !== 0;
+    if (!isPartial) {
+      /* A full MJPEG frame supersedes any older queued full or partial frames. */
+      mjpegQueue.length = 0;
+    } else if (mjpegQueue.length >= 16) {
+      /* Severe main-thread stall: drop stale partial backlog and request clean refresh. */
+      mjpegQueue.length = 0;
+      sendRequestKeyframe();
+      return;
+    }
+    mjpegQueue.push(arrayBuffer);
+    scheduleMjpegDrain();
   }
 
   function handleWsBinary(arrayBuffer) {
+    /* Fast-path MJPEG video frames into macrotask-coalesced queue before copying
+     * into WASM memory so bursts never decode superseded full frames. */
+    if (arrayBuffer.byteLength >= 24) {
+      const peek = new Uint8Array(arrayBuffer, 0, 3);
+      if (peek[0] === MSG_VIDEO_FRAME && peek[1] === CODEC_MJPEG) {
+        enqueueMjpegPacket(arrayBuffer, peek[2]);
+        return;
+      }
+    }
+
     const nowMs = performance.now();
     const pktLen = wasm.copyPacket(arrayBuffer);
     const hdr = wasm.parseHeader(pktLen);
@@ -954,8 +1158,6 @@
       if (hdr.codec === CODEC_H264) {
         if ((hdr.flags & FLAG_ZERO_COPY) !== 0) metrics.zeroCopyFrames += 1;
         handleH264Frame(hdr, nowMs);
-      } else if (hdr.codec === CODEC_MJPEG) {
-        handleMjpegFrame(hdr, nowMs);
       }
       return;
     }
@@ -998,6 +1200,10 @@
         if ((status === 0 || status === 1) && renderer) {
           renderer.yuvAllocatedW = 0;
           renderer.yuvAllocatedH = 0;
+          renderer.rgbaAllocatedW = 0;
+          renderer.rgbaAllocatedH = 0;
+          clearMjpegQueue();
+          invalidateCanvasRect();
         }
       }
       if (window.__hbrdpQolHooks && window.__hbrdpQolHooks.onDisplayResize) {
@@ -1017,6 +1223,7 @@
       pingTimer = null;
     }
     releaseAllInputs();
+    clearMjpegQueue();
     resetVideoDecoder();
     if (audioPlayer) audioPlayer.reset();
     if (ws) {
@@ -1296,6 +1503,7 @@
       codecPref = CODEC_AUTO;
       el.btnCodecToggle.textContent = 'Codec: Auto';
     }
+    clearMjpegQueue();
     resetVideoDecoder();
     sendClientHello();
     sendRequestKeyframe();
@@ -1313,6 +1521,7 @@
       enginePref = 'auto';
       el.btnEngineToggle.textContent = 'Engine: Auto';
     }
+    clearMjpegQueue();
     resetVideoDecoder();
     sendClientHello();
     sendRequestKeyframe();
@@ -1380,6 +1589,7 @@
     e.preventDefault();
     e.stopPropagation();
     if (!pressedKeys.has(linuxCode)) {
+      flushPendingMouse();
       pressedKeys.add(linuxCode);
       sendKeyEvent(linuxCode, 1);
     }
@@ -1394,13 +1604,14 @@
       e.stopPropagation();
     }
     if (pressedKeys.has(linuxCode)) {
+      flushPendingMouse();
       pressedKeys.delete(linuxCode);
       sendKeyEvent(linuxCode, 0);
     }
   }, true);
 
   function computeAbsCoords(clientX, clientY) {
-    const rect = el.canvas.getBoundingClientRect();
+    const rect = getCanvasRect();
     const rx = (clientX - rect.left) / Math.max(1, rect.width);
     const ry = (clientY - rect.top) / Math.max(1, rect.height);
     const xNorm = Math.max(0, Math.min(ABS_MAX, Math.round(rx * ABS_MAX)));
@@ -1408,10 +1619,19 @@
     return { xNorm, yNorm };
   }
 
+  function scheduleMouseFlush(nowMs) {
+    if (mouseFlushTimer !== null) return;
+    const delay = Math.max(1, Math.ceil(8 - (nowMs - lastMouseSendMs)));
+    mouseFlushTimer = setTimeout(flushPendingMouse, delay);
+  }
+
   el.canvas.addEventListener('mousemove', (e) => {
     if (metrics.authState !== 'authenticated' || !ws || ws.readyState !== WebSocket.OPEN) return;
     const mask = e.buttons & 0x1F;
+    const maskChanged = (mask !== lastButtonsMask);
     lastButtonsMask = mask;
+    const nowMs = performance.now();
+
     if (document.pointerLockElement === el.canvas) {
       const dx = e.movementX || 0;
       const dy = e.movementY || 0;
@@ -1419,12 +1639,28 @@
         skipNextRelMove = false;
         if (Math.abs(dx) > 400 || Math.abs(dy) > 400) return;
       }
-      if (dx !== 0 || dy !== 0) {
+      if (dx === 0 && dy === 0 && !maskChanged) return;
+      if (maskChanged || (!hasPendingRelMove && (nowMs - lastMouseSendMs) >= 8)) {
+        flushPendingMouse();
+        lastMouseSendMs = nowMs;
         sendMouseRel(dx, dy, mask, 0);
+      } else {
+        pendingRelDx += dx;
+        pendingRelDy += dy;
+        pendingRelMask = mask;
+        hasPendingRelMove = true;
+        scheduleMouseFlush(nowMs);
       }
     } else {
       const { xNorm, yNorm } = computeAbsCoords(e.clientX, e.clientY);
-      sendMouseAbs(xNorm, yNorm, mask, 0);
+      if (maskChanged || (!pendingAbsMove && (nowMs - lastMouseSendMs) >= 8)) {
+        flushPendingMouse();
+        lastMouseSendMs = nowMs;
+        sendMouseAbs(xNorm, yNorm, mask, 0);
+      } else {
+        pendingAbsMove = { xNorm, yNorm, mask };
+        scheduleMouseFlush(nowMs);
+      }
     }
   });
 
@@ -1434,9 +1670,17 @@
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     e.preventDefault();
     if (document.pointerLockElement !== el.canvas) {
-      /* Move cursor using prior button mask so MOUSE_BTN owns button transition */
+      /* Discard stale queued abs move; send exact click coordinates before MOUSE_BTN. */
+      pendingAbsMove = null;
+      if (mouseFlushTimer !== null) {
+        clearTimeout(mouseFlushTimer);
+        mouseFlushTimer = null;
+      }
       const { xNorm, yNorm } = computeAbsCoords(e.clientX, e.clientY);
+      lastMouseSendMs = performance.now();
       sendMouseAbs(xNorm, yNorm, lastButtonsMask, 0);
+    } else {
+      flushPendingMouse();
     }
     lastButtonsMask = e.buttons & 0x1F;
     const btnCode = mouseButtonToEvdev(e.button);
@@ -1450,6 +1694,7 @@
     if (metrics.authState !== 'authenticated' || !ws || ws.readyState !== WebSocket.OPEN) return;
     const btnCode = mouseButtonToEvdev(e.button);
     if (btnCode !== 0 && pressedMouseBtns.has(btnCode)) {
+      flushPendingMouse();
       pressedMouseBtns.delete(btnCode);
       lastButtonsMask = e.buttons & 0x1F;
       sendMouseBtn(btnCode, 0);
@@ -1461,6 +1706,7 @@
     e.preventDefault();
     const wheel = e.deltaY < 0 ? 1 : (e.deltaY > 0 ? -1 : 0);
     if (wheel === 0) return;
+    flushPendingMouse();
     if (document.pointerLockElement === el.canvas) {
       sendMouseRel(0, 0, lastButtonsMask, wheel);
     } else {
@@ -1478,17 +1724,28 @@
     if (document.hidden) releaseAllInputs();
   });
   window.addEventListener('resize', () => {
+    invalidateCanvasRect();
     if (renderer) renderer.fitToViewport();
   });
+  window.addEventListener('scroll', invalidateCanvasRect, { passive: true });
 
   /* ---- Bootstrap ---- */
   async function init() {
+    if (typeof MessageChannel === 'function') {
+      mjpegChannel = new MessageChannel();
+      mjpegChannel.port1.onmessage = drainMjpegQueue;
+    }
+
     renderer = new DesktopRenderer(el.canvas);
+    renderer.onViewportChanged = invalidateCanvasRect;
     renderer.onUniqueFrame = (tsMs) => {
       uniqueTimes.push(tsMs);
       pruneWindow(uniqueTimes, tsMs);
       metrics.uniqueFrameFps = uniqueTimes.length;
     };
+    if (typeof ResizeObserver === 'function') {
+      new ResizeObserver(invalidateCanvasRect).observe(el.canvas);
+    }
 
     try {
       wasm = await window.HbrdpWasm.load('decoder.wasm');

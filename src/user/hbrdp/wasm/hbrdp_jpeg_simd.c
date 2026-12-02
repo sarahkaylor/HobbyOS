@@ -28,6 +28,9 @@ typedef struct {
     int32_t delta[17];
     uint8_t size[257];
     uint8_t value[256];
+    uint8_t raw_bits[16];
+    uint8_t raw_vals[256];
+    uint16_t raw_count;
     uint8_t valid;
 } HuffTable;
 
@@ -66,15 +69,43 @@ typedef struct {
 /* Reuse a single static JpegDec (~24KB) so zero per-frame heap allocs */
 static JpegDec g_jdec;
 
-static void mem_zero(void* dst, uint32_t bytes) {
-    v128_t z = wasm_i8x16_const(0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0);
-    uint8_t* p = (uint8_t*)dst;
+static inline int bytes_eq(const uint8_t* a, const uint8_t* b, uint32_t n) {
     uint32_t i = 0;
-    while (i + 16u <= bytes) {
-        wasm_v128_store(p + i, z);
+    while (i + 16u <= n) {
+        v128_t va = wasm_v128_load(a + i);
+        v128_t vb = wasm_v128_load(b + i);
+        if (wasm_v128_any_true(wasm_v128_xor(va, vb))) return 0;
         i += 16u;
     }
-    while (i < bytes) p[i++] = 0;
+    while (i < n) {
+        if (a[i] != b[i]) return 0;
+        i++;
+    }
+    return 1;
+}
+
+static inline void fill_8x8_const(uint8_t* dst, uint32_t stride, uint8_t val) {
+    uint64_t v8 = (uint64_t)val * 0x0101010101010101ull;
+    __builtin_memcpy(dst + 0u * stride, &v8, 8);
+    __builtin_memcpy(dst + 1u * stride, &v8, 8);
+    __builtin_memcpy(dst + 2u * stride, &v8, 8);
+    __builtin_memcpy(dst + 3u * stride, &v8, 8);
+    __builtin_memcpy(dst + 4u * stride, &v8, 8);
+    __builtin_memcpy(dst + 5u * stride, &v8, 8);
+    __builtin_memcpy(dst + 6u * stride, &v8, 8);
+    __builtin_memcpy(dst + 7u * stride, &v8, 8);
+}
+
+static inline void zero_coef_64(int16_t* coef) {
+    v128_t z = wasm_i8x16_const(0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0);
+    wasm_v128_store(coef + 0, z);
+    wasm_v128_store(coef + 8, z);
+    wasm_v128_store(coef + 16, z);
+    wasm_v128_store(coef + 24, z);
+    wasm_v128_store(coef + 32, z);
+    wasm_v128_store(coef + 40, z);
+    wasm_v128_store(coef + 48, z);
+    wasm_v128_store(coef + 56, z);
 }
 
 /* ---- SIMD 8x8 IJG Integer IDCT (13-bit fixed point) ---- */
@@ -197,29 +228,48 @@ static void idct_8x8_simd(const int16_t* coef, uint8_t* out, uint32_t out_stride
 
 /* ---- Huffman & Bitstream ---- */
 static inline void fill_bits(JpegDec* d) {
-    while (d->bitcnt <= 24) {
+    const uint8_t* src = d->src;
+    uint32_t pos = d->pos;
+    uint32_t len = d->len;
+    uint32_t bitbuf = d->bitbuf;
+    int32_t bitcnt = d->bitcnt;
+
+    /* Hot path: refill bytes without 0xFF marker stuffing when >= 4 bytes remain. */
+    while (bitcnt <= 24 && pos + 4u <= len) {
+        uint8_t b = src[pos];
+        if (__builtin_expect(b == 0xFFu, 0)) break;
+        pos++;
+        bitbuf |= ((uint32_t)b) << (24 - bitcnt);
+        bitcnt += 8;
+    }
+
+    while (bitcnt <= 24) {
         uint8_t b = 0;
-        if (d->pos < d->len) {
-            b = d->src[d->pos++];
+        if (pos < len) {
+            b = src[pos++];
             if (b == 0xFFu) {
-                while (d->pos < d->len && d->src[d->pos] == 0xFFu) d->pos++;
-                if (d->pos < d->len) {
-                    uint8_t m = d->src[d->pos++];
+                while (pos < len && src[pos] == 0xFFu) pos++;
+                if (pos < len) {
+                    uint8_t m = src[pos++];
                     if (m != 0x00u) {
                         /* Hit a marker (likely RSTn or EOI); rewind marker and pad 0s */
-                        d->pos -= 2u;
+                        pos -= 2u;
                         d->marker = m;
                         b = 0;
-                        d->bitbuf |= ((uint32_t)b) << (24 - d->bitcnt);
-                        d->bitcnt += 8;
+                        bitbuf |= ((uint32_t)b) << (24 - bitcnt);
+                        bitcnt += 8;
                         continue;
                     }
                 }
             }
         }
-        d->bitbuf |= ((uint32_t)b) << (24 - d->bitcnt);
-        d->bitcnt += 8;
+        bitbuf |= ((uint32_t)b) << (24 - bitcnt);
+        bitcnt += 8;
     }
+
+    d->pos = pos;
+    d->bitbuf = bitbuf;
+    d->bitcnt = bitcnt;
 }
 
 static inline int32_t peek_bits(JpegDec* d, int n) {
@@ -268,6 +318,7 @@ static inline int32_t huff_decode(JpegDec* d, const HuffTable* h) {
 }
 
 static int build_huff_table(HuffTable* h, const uint8_t* bits16, const uint8_t* vals, int count) {
+    if (count < 0 || count > 256) return -1;
     for (int i = 0; i < (1 << FAST_BITS); i++) h->fast[i] = -1;
     uint32_t code = 0;
     int p = 0;
@@ -293,6 +344,9 @@ static int build_huff_table(HuffTable* h, const uint8_t* bits16, const uint8_t* 
         code <<= 1;
     }
     h->maxcode[17] = 0xFFFFFFFFu;
+    for (int i = 0; i < 16; i++) h->raw_bits[i] = bits16[i];
+    for (int i = 0; i < count; i++) h->raw_vals[i] = vals[i];
+    h->raw_count = (uint16_t)count;
     h->valid = 1;
     return 0;
 }
@@ -371,6 +425,12 @@ static int parse_jpeg_headers(JpegDec* d) {
                 for (int i = 0; i < 16; i++) total += bits[i];
                 if (o + (uint32_t)total > pay) return -8;
                 HuffTable* tbl = (tc == 0) ? &d->dc_huff[th] : &d->ac_huff[th];
+                if (tbl->valid && tbl->raw_count == (uint16_t)total &&
+                    bytes_eq(tbl->raw_bits, bits, 16u) &&
+                    bytes_eq(tbl->raw_vals, seg + o, (uint32_t)total)) {
+                    o += (uint32_t)total;
+                    continue;
+                }
                 if (build_huff_table(tbl, bits, seg + o, total) != 0) return -8;
                 o += (uint32_t)total;
             }
@@ -399,8 +459,9 @@ static int parse_jpeg_headers(JpegDec* d) {
     return -10;
 }
 
-static void decode_block(JpegDec* d, JpegComp* c, int16_t* coef) {
-    mem_zero(coef, 128);
+/* Returns 0 for DC-only blocks (writing exact clamped pixel into *dc_px_out
+ * without zeroing coef[64] or running 8x8 SIMD IDCT), or 1 when AC coeffs exist. */
+static inline int decode_block(JpegDec* d, JpegComp* c, int16_t* coef, uint8_t* dc_px_out) {
     const HuffTable* dc_h = &d->dc_huff[c->dc_tbl];
     const HuffTable* ac_h = &d->ac_huff[c->ac_tbl];
     const uint16_t* q = d->quant[c->qid];
@@ -408,28 +469,53 @@ static void decode_block(JpegDec* d, JpegComp* c, int16_t* coef) {
     int32_t s = huff_decode(d, dc_h);
     int32_t diff = s ? huff_extend(get_bits(d, s), s) : 0;
     c->dc_pred += diff;
-    coef[0] = (int16_t)(c->dc_pred * (int32_t)q[0]);
+    int32_t dc = c->dc_pred * (int32_t)q[0];
 
+    /* Fast path: check first AC symbol before clearing coef[64]. */
+    int32_t rs = huff_decode(d, ac_h);
+    if (rs == 0) {
+        int32_t v = ((dc + 4) >> 3) + 128;
+        if (v < 0) v = 0;
+        else if (v > 255) v = 255;
+        *dc_px_out = (uint8_t)v;
+        return 0;
+    }
+
+    zero_coef_64(coef);
+    coef[0] = (int16_t)dc;
+    int has_ac = 0;
     int k = 1;
-    while (k < 64) {
-        int32_t rs = huff_decode(d, ac_h);
-        if (rs == 0) break; /* EOB */
+    for (;;) {
         int32_t r = rs >> 4;
         int32_t sz = rs & 0x0F;
         if (sz == 0) {
             if (r == 15) {
                 k += 16; /* ZRL */
-                continue;
+            } else {
+                break;
             }
-            break;
+        } else {
+            k += r;
+            if (k >= 64) break;
+            int32_t val = huff_extend(get_bits(d, sz), sz);
+            uint8_t pos = ZIGZAG[k];
+            coef[pos] = (int16_t)(val * (int32_t)q[pos]);
+            has_ac = 1;
+            k++;
         }
-        k += r;
         if (k >= 64) break;
-        int32_t val = huff_extend(get_bits(d, sz), sz);
-        uint8_t pos = ZIGZAG[k];
-        coef[pos] = (int16_t)(val * (int32_t)q[pos]);
-        k++;
+        rs = huff_decode(d, ac_h);
+        if (rs == 0) break; /* EOB */
     }
+
+    if (!has_ac) {
+        int32_t v = ((dc + 4) >> 3) + 128;
+        if (v < 0) v = 0;
+        else if (v > 255) v = 255;
+        *dc_px_out = (uint8_t)v;
+        return 0;
+    }
+    return 1;
 }
 
 static void handle_restart(JpegDec* d) {
@@ -457,11 +543,39 @@ static int decode_jpeg_into_yuv420(const uint8_t* jpg, uint32_t jpg_len,
                                    uint32_t max_w, uint32_t max_h,
                                    uint32_t* out_w, uint32_t* out_h) {
     JpegDec* d = &g_jdec;
-    mem_zero(d, sizeof(JpegDec));
+    /* Preserve cached Huffman & quant tables across slices/frames (avoids 24KB
+     * zero + 4x 1024-entry LUT rebuild per slice); reset only per-image state. */
     d->src = jpg;
     d->len = jpg_len;
+    d->pos = 0;
+    d->bitbuf = 0;
+    d->bitcnt = 0;
+    d->marker = 0;
+    d->width = 0;
+    d->height = 0;
+    d->restart_interval = 0;
+    d->num_comp = 0;
+    d->max_h = 0;
+    d->max_v = 0;
+    for (int c = 0; c < 4; c++) {
+        d->comp[c].id = 0;
+        d->comp[c].h = 0;
+        d->comp[c].v = 0;
+        d->comp[c].qid = 0;
+        d->comp[c].dc_tbl = 0;
+        d->comp[c].ac_tbl = 0;
+        d->comp[c].dc_pred = 0;
+    }
 
     if (parse_jpeg_headers(d) != 0) return -1;
+    if (d->num_comp == 0) return -1;
+    for (uint8_t c = 0; c < d->num_comp; c++) {
+        const JpegComp* cp = &d->comp[c];
+        if (!d->quant_valid[cp->qid] ||
+            !d->dc_huff[cp->dc_tbl].valid ||
+            !d->ac_huff[cp->ac_tbl].valid)
+            return -1;
+    }
     uint32_t w = d->width;
     uint32_t h = d->height;
     if (w == 0 || h == 0 || w > max_w || h > max_h) return -2;
@@ -472,6 +586,8 @@ static int decode_jpeg_into_yuv420(const uint8_t* jpg, uint32_t jpg_len,
     uint32_t mcu_h = (uint32_t)d->max_v * 8u;
     uint32_t mcus_x = (w + mcu_w - 1u) / mcu_w;
     uint32_t mcus_y = (h + mcu_h - 1u) / mcu_h;
+    uint32_t uv_w = (w + 1u) >> 1;
+    uint32_t uv_h = (h + 1u) >> 1;
 
     int16_t coef[64] __attribute__((aligned(16)));
     uint8_t blk[64] __attribute__((aligned(16)));
@@ -486,65 +602,103 @@ static int decode_jpeg_into_yuv420(const uint8_t* jpg, uint32_t jpg_len,
                 JpegComp* cp = &d->comp[c];
                 for (uint8_t cv = 0; cv < cp->v; cv++) {
                     for (uint8_t ch = 0; ch < cp->h; ch++) {
-                        decode_block(d, cp, coef);
-                        idct_8x8_simd(coef, blk, 8);
+                        uint8_t dc_px = 128u;
+                        int has_ac = decode_block(d, cp, coef, &dc_px);
 
                         if (c == 0) {
                             uint32_t bx = mx * mcu_w + (uint32_t)ch * 8u;
                             uint32_t by = my * mcu_h + (uint32_t)cv * 8u;
-                            uint32_t copy_w = (bx + 8u <= w) ? 8u : (bx < w ? w - bx : 0u);
-                            uint32_t copy_h = (by + 8u <= h) ? 8u : (by < h ? h - by : 0u);
-                            for (uint32_t row = 0; row < copy_h; row++) {
-                                uint8_t* dst = y_base + (by + row) * y_stride + bx;
-                                const uint8_t* src = blk + row * 8u;
-                                if (copy_w == 8u) {
-                                    *(uint64_t*)dst = *(const uint64_t*)src;
+                            if (bx + 8u <= w && by + 8u <= h) {
+                                uint8_t* dst = y_base + by * y_stride + bx;
+                                if (has_ac) idct_8x8_simd(coef, dst, y_stride);
+                                else fill_8x8_const(dst, y_stride, dc_px);
+                            } else {
+                                uint32_t copy_w = (bx < w) ? (w - bx) : 0u;
+                                if (copy_w > 8u) copy_w = 8u;
+                                uint32_t copy_h = (by < h) ? (h - by) : 0u;
+                                if (copy_h > 8u) copy_h = 8u;
+                                if (has_ac) {
+                                    idct_8x8_simd(coef, blk, 8);
+                                    for (uint32_t row = 0; row < copy_h; row++) {
+                                        uint8_t* dst = y_base + (by + row) * y_stride + bx;
+                                        const uint8_t* src = blk + row * 8u;
+                                        for (uint32_t col = 0; col < copy_w; col++) dst[col] = src[col];
+                                    }
                                 } else {
-                                    for (uint32_t col = 0; col < copy_w; col++) dst[col] = src[col];
+                                    for (uint32_t row = 0; row < copy_h; row++) {
+                                        uint8_t* dst = y_base + (by + row) * y_stride + bx;
+                                        for (uint32_t col = 0; col < copy_w; col++) dst[col] = dc_px;
+                                    }
                                 }
                             }
                         } else {
                             uint8_t* plane = (c == 1) ? u_base : v_base;
-                            uint32_t uv_w = (w + 1u) >> 1;
-                            uint32_t uv_h = (h + 1u) >> 1;
                             if (d->max_h == 2 && d->max_v == 2 && cp->h == 1 && cp->v == 1) {
-                                /* Native 4:2:0: direct 8x8 copy */
+                                /* Native 4:2:0: direct 8x8 write into U/V plane */
                                 uint32_t bx = mx * 8u;
                                 uint32_t by = my * 8u;
-                                uint32_t copy_w = (bx + 8u <= uv_w) ? 8u : (bx < uv_w ? uv_w - bx : 0u);
-                                uint32_t copy_h = (by + 8u <= uv_h) ? 8u : (by < uv_h ? uv_h - by : 0u);
-                                for (uint32_t row = 0; row < copy_h; row++) {
-                                    uint8_t* dst = plane + (by + row) * uv_stride + bx;
-                                    const uint8_t* src = blk + row * 8u;
-                                    if (copy_w == 8u) {
-                                        *(uint64_t*)dst = *(const uint64_t*)src;
+                                if (bx + 8u <= uv_w && by + 8u <= uv_h) {
+                                    uint8_t* dst = plane + by * uv_stride + bx;
+                                    if (has_ac) idct_8x8_simd(coef, dst, uv_stride);
+                                    else fill_8x8_const(dst, uv_stride, dc_px);
+                                } else {
+                                    uint32_t copy_w = (bx < uv_w) ? (uv_w - bx) : 0u;
+                                    if (copy_w > 8u) copy_w = 8u;
+                                    uint32_t copy_h = (by < uv_h) ? (uv_h - by) : 0u;
+                                    if (copy_h > 8u) copy_h = 8u;
+                                    if (has_ac) {
+                                        idct_8x8_simd(coef, blk, 8);
+                                        for (uint32_t row = 0; row < copy_h; row++) {
+                                            uint8_t* dst = plane + (by + row) * uv_stride + bx;
+                                            const uint8_t* src = blk + row * 8u;
+                                            for (uint32_t col = 0; col < copy_w; col++) dst[col] = src[col];
+                                        }
                                     } else {
-                                        for (uint32_t col = 0; col < copy_w; col++) dst[col] = src[col];
+                                        for (uint32_t row = 0; row < copy_h; row++) {
+                                            uint8_t* dst = plane + (by + row) * uv_stride + bx;
+                                            for (uint32_t col = 0; col < copy_w; col++) dst[col] = dc_px;
+                                        }
                                     }
                                 }
                             } else if (d->max_h == 2 && d->max_v == 1 && cp->h == 1 && cp->v == 1) {
                                 /* 4:2:2 -> downsample vertically 2:1 to 4:2:0 */
                                 uint32_t bx = mx * 8u;
                                 uint32_t by = my * 4u;
-                                for (uint32_t row = 0; row < 4u && by + row < uv_h; row++) {
-                                    uint8_t* dst = plane + (by + row) * uv_stride + bx;
-                                    for (uint32_t col = 0; col < 8u && bx + col < uv_w; col++) {
-                                        dst[col] = (uint8_t)(((uint32_t)blk[(row * 2u) * 8u + col] +
-                                                              (uint32_t)blk[(row * 2u + 1u) * 8u + col]) >> 1);
+                                if (has_ac) {
+                                    idct_8x8_simd(coef, blk, 8);
+                                    for (uint32_t row = 0; row < 4u && by + row < uv_h; row++) {
+                                        uint8_t* dst = plane + (by + row) * uv_stride + bx;
+                                        for (uint32_t col = 0; col < 8u && bx + col < uv_w; col++) {
+                                            dst[col] = (uint8_t)(((uint32_t)blk[(row * 2u) * 8u + col] +
+                                                                  (uint32_t)blk[(row * 2u + 1u) * 8u + col]) >> 1);
+                                        }
+                                    }
+                                } else {
+                                    for (uint32_t row = 0; row < 4u && by + row < uv_h; row++) {
+                                        uint8_t* dst = plane + (by + row) * uv_stride + bx;
+                                        for (uint32_t col = 0; col < 8u && bx + col < uv_w; col++) dst[col] = dc_px;
                                     }
                                 }
                             } else {
                                 /* 4:4:4 -> downsample 2x2 to 4:2:0 */
                                 uint32_t bx = mx * 4u;
                                 uint32_t by = my * 4u;
-                                for (uint32_t row = 0; row < 4u && by + row < uv_h; row++) {
-                                    uint8_t* dst = plane + (by + row) * uv_stride + bx;
-                                    for (uint32_t col = 0; col < 4u && bx + col < uv_w; col++) {
-                                        uint32_t r0 = row * 2u, c0 = col * 2u;
-                                        dst[col] = (uint8_t)(((uint32_t)blk[r0 * 8u + c0] +
-                                                              (uint32_t)blk[r0 * 8u + c0 + 1u] +
-                                                              (uint32_t)blk[(r0 + 1u) * 8u + c0] +
-                                                              (uint32_t)blk[(r0 + 1u) * 8u + c0 + 1u]) >> 2);
+                                if (has_ac) {
+                                    idct_8x8_simd(coef, blk, 8);
+                                    for (uint32_t row = 0; row < 4u && by + row < uv_h; row++) {
+                                        uint8_t* dst = plane + (by + row) * uv_stride + bx;
+                                        for (uint32_t col = 0; col < 4u && bx + col < uv_w; col++) {
+                                            uint32_t r0 = row * 2u, c0 = col * 2u;
+                                            dst[col] = (uint8_t)(((uint32_t)blk[r0 * 8u + c0] +
+                                                                  (uint32_t)blk[r0 * 8u + c0 + 1u] +
+                                                                  (uint32_t)blk[(r0 + 1u) * 8u + c0] +
+                                                                  (uint32_t)blk[(r0 + 1u) * 8u + c0 + 1u]) >> 2);
+                                        }
+                                    }
+                                } else {
+                                    for (uint32_t row = 0; row < 4u && by + row < uv_h; row++) {
+                                        uint8_t* dst = plane + (by + row) * uv_stride + bx;
+                                        for (uint32_t col = 0; col < 4u && bx + col < uv_w; col++) dst[col] = dc_px;
                                     }
                                 }
                             }

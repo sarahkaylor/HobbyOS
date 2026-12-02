@@ -220,5 +220,29 @@ function buildPacket(type, codec, flags, seq, w, h, tsUs, payload) {
   const bHdr = dec.parseHeader(bLen);
   assert.strictEqual(dec.decodeSoftwarePartial(2, 16, 16, bHdr.payloadLen), null);
 
+  /* 6. DHT cache persistence & repeated multi-slice decode stability */
+  const refLen = dec.copyPacket(pktJpg.buffer);
+  const refHdr = dec.parseHeader(refLen);
+  const refSw = dec.decodeSoftware(2, 16, 16, refHdr.payloadLen);
+  const refY = new Uint8Array(refSw.y);
+  const refU = new Uint8Array(refSw.u);
+  const refV = new Uint8Array(refSw.v);
+  for (let rep = 0; rep < 5; rep++) {
+    const rLen = dec.copyPacket(pktJpg.buffer);
+    const rHdr = dec.parseHeader(rLen);
+    const rSw = dec.decodeSoftware(2, 16, 16, rHdr.payloadLen);
+    assert.ok(rSw && rSw.format === 'yuv420');
+    assert.strictEqual(Buffer.compare(refY, Buffer.from(rSw.y)), 0);
+    assert.strictEqual(Buffer.compare(refU, Buffer.from(rSw.u)), 0);
+    assert.strictEqual(Buffer.compare(refV, Buffer.from(rSw.v)), 0);
+  }
+
+  /* Reject corrupt/truncated JPEG cleanly even after valid tables are cached */
+  const badJpg = new Uint8Array([0xFF, 0xD8, 0xFF, 0xD9]);
+  const pktBadJpg = buildPacket(1, 2, 1, 106, 16, 16, 55555, badJpg);
+  const bjLen = dec.copyPacket(pktBadJpg.buffer);
+  const bjHdr = dec.parseHeader(bjLen);
+  assert.strictEqual(dec.decodeSoftware(2, 16, 16, bjHdr.payloadLen), null);
+
   console.log('ALL WASM SIMD TESTS PASSED');
 })();
