@@ -112,7 +112,10 @@ typedef enum {
   FILE_TYPE_DRIDIR,
   /* Virtual /proc/cpuinfo and /sys/devices/system/{cpu,node} topology text
      streams (reuses f->path + f->maps_cursor).  Appended last: no shifts. */
-  FILE_TYPE_PROCINFO
+  FILE_TYPE_PROCINFO,
+  /* Gate C2: inotify(7) instance fd (linux_compat_inotify.c owns slot state).
+     Appended last: no shifts. */
+  FILE_TYPE_INOTIFY
 } file_type_t;
 
 struct vm_object;
@@ -225,6 +228,9 @@ struct file {
     struct {
       uint32_t cursor;             /**< /dev/dri directory getdents cursor */
     } dridir;
+    struct {
+      int slot;                    /**< Gate C2: linux_compat_inotify slot */
+    } inotify;
   };
   int gidx;                        /**< C1-k5: this slot's global index (the
                                         table is chunked, fs.c gfile) */
@@ -312,6 +318,9 @@ int file_eventfd_create(struct process *p, unsigned int initval, int flags);
    not one, -EBADF when closed). */
 int file_signalfd_create(struct process *p, uint64_t mask, int flags);
 int file_signalfd_set_mask(struct process *p, int fd, uint64_t mask);
+/* Gate C2: inotify(7) fd over linux_compat_inotify.c's instance table. */
+int file_inotify_create(struct process *p, int flags);
+int file_inotify_slot(struct process *p, int fd);
 /* cp/sys: 1 when `fd` is an open directory (any filesystem), 0 when it is
  * some other open fd, -EBADF when it is not open.  fchdir(2) uses it. */
 int file_fd_is_dir(struct process *p, int fd);

@@ -103,6 +103,10 @@ void run_all_unit_tests(void) {
   net_rdma_test_suite();
   nfs_test_suite();
   vfs_test_suite();
+  {
+    extern void inotify_test_suite(void);
+    inotify_test_suite();
+  }
   part_test_suite();
   timer_test_suite();
   smp_test_suite();

@@ -648,6 +648,7 @@ static int ext2_vfs_open(struct vfs_mount *mnt, const char *rel, int flags,
 
   uint32_t ino = 0;
   uint16_t imode = 0;
+  int created = 0;
   if (rc == -ENOENT && r.parent && (flags & O_CREAT_)) {
     if (ctx->fs.ro) {
       ctx_unlock(ctx);
@@ -657,7 +658,10 @@ static int ext2_vfs_open(struct vfs_mount *mnt, const char *rel, int flags,
                      (uint16_t)(mode & ~EXT2V_UMASK & 07777), &ino);
     mutated = 1;
     imode = EXT2_S_IFREG;
-    if (rc == 0 && r.path[0]) v_copy(f->path, r.path, VFS_PATH_MAX);
+    if (rc == 0) {
+      created = 1;
+      if (r.path[0]) v_copy(f->path, r.path, VFS_PATH_MAX);
+    }
   } else if (rc == 0) {
     if ((flags & O_CREAT_) && (flags & O_EXCL_)) rc = -EEXIST;
     ino = r.ino;
@@ -709,6 +713,10 @@ static int ext2_vfs_open(struct vfs_mount *mnt, const char *rel, int flags,
   f->ext2.cursor = 0;
   f->open_flags = (uint32_t)flags;
   f->vfs_mnt = mnt;
+  if (created && f->path[0] == '/')
+    vfs_notify_event(f->path, VFS_EV_CREATE, 0);
+  else if (trunc_done && f->path[0] == '/')
+    vfs_notify_event(f->path, VFS_EV_MODIFY, 0);
   return 0;
 }
 
@@ -851,6 +859,8 @@ static int ext2_vfs_write_at(struct ext2_mount_ctx *ctx, struct file *f,
         else f->ext2.cursor = off + (uint64_t)w;
       }
       vm_object_unref(po);
+      if (w > 0 && f->path[0] == '/')
+        vfs_notify_event(f->path, VFS_EV_MODIFY, 0);
       return io_ret(w);
     }
   }
@@ -891,7 +901,10 @@ static int ext2_vfs_write_at(struct ext2_mount_ctx *ctx, struct file *f,
     if ((uint64_t)w < n) break;
   }
   kb_put(&kb);
-  if (done > 0) return io_ret(done);
+  if (done > 0) {
+    if (f->path[0] == '/') vfs_notify_event(f->path, VFS_EV_MODIFY, 0);
+    return io_ret(done);
+  }
   return io_ret(w);
 }
 
@@ -969,11 +982,15 @@ static int ext2_vfs_setattr(struct vfs_mount *mnt, const char *rel, int follow,
   ctx_lock(ctx);
   int rc = ctx_resolve(ctx, rel, follow, &r, redir, redir_cap);
   int mutated = 0;
+  int is_dir = 0;
   if (rc == 0) {
+    is_dir = ((r.mode & EXT2_S_IFMT) == EXT2_S_IFDIR);
     rc = ext2_setattr(&ctx->fs, r.ino, &a);
     mutated = (a.valid != 0);
   }
   ctx_unlock_flush(ctx, mutated);
+  if (rc == 0 && mutated && r.path[0] == '/')
+    vfs_notify_event(r.path, VFS_EV_ATTRIB, is_dir);
   return rc;
 }
 
@@ -986,6 +1003,8 @@ static int ext2_vfs_fsetattr(struct vfs_mount *mnt, struct file *f,
   ctx_lock(ctx);
   int rc = ext2_setattr(&ctx->fs, f->ext2.ino, &a);
   ctx_unlock_flush(ctx, a.valid != 0);
+  if (rc == 0 && a.valid != 0 && f->path[0] == '/')
+    vfs_notify_event(f->path, VFS_EV_ATTRIB, f->type == FILE_TYPE_EXT2DIR);
   return rc;
 }
 
@@ -1022,6 +1041,8 @@ static int ext2_vfs_mkdir(struct vfs_mount *mnt, const char *rel, int mode,
     mutated = 1;
   }
   ctx_unlock_flush(ctx, mutated);
+  if (rc == 0 && r.path[0] == '/')
+    vfs_notify_event(r.path, VFS_EV_CREATE, 1);
   return rc;
 }
 
@@ -1042,6 +1063,8 @@ static int ext2_vfs_rmdir(struct vfs_mount *mnt, const char *rel,
     }
   }
   ctx_unlock_flush(ctx, mutated);
+  if (rc == 0 && r.path[0] == '/')
+    vfs_notify_event(r.path, VFS_EV_DELETE, 1);
   return rc;
 }
 
@@ -1075,6 +1098,8 @@ static int ext2_vfs_unlink(struct vfs_mount *mnt, const char *rel,
   ctx_unlock_flush(ctx, mutated);
   if (drop_pcache)
     pcache_drop_key(pcache_mount_id(mnt), (uint64_t)dead_ino, 1);
+  if (rc == 0 && r.path[0] == '/')
+    vfs_notify_event(r.path, VFS_EV_DELETE, 0);
   return rc;
 }
 
@@ -1083,10 +1108,12 @@ static int ext2_vfs_rename(struct vfs_mount *mnt, const char *old_rel,
   if (!mnt || !mnt->fs_data) return -ENODEV;
   struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
   struct ext2_res a, b;
+  int is_dir = 0;
   ctx_lock(ctx);
   int rc = ctx_resolve(ctx, old_rel, 0, &a, 0, 0);
   uint32_t over_ino = 0;
   if (rc == 0) {
+    is_dir = ((a.mode & EXT2_S_IFMT) == EXT2_S_IFDIR);
     int rb = ctx_resolve(ctx, new_rel, 0, &b, 0, 0);
     if (rb == VFS_REDIRECT)
       rc = -EXDEV;
@@ -1118,6 +1145,8 @@ static int ext2_vfs_rename(struct vfs_mount *mnt, const char *old_rel,
   ctx_unlock_flush(ctx, mutated);
   if (drop_ino)
     pcache_drop_key(pcache_mount_id(mnt), (uint64_t)drop_ino, 1);
+  if (rc == 0 && a.path[0] == '/' && b.path[0] == '/')
+    vfs_notify_rename(a.path, b.path, is_dir);
   return rc;
 }
 
@@ -1144,6 +1173,8 @@ static int ext2_vfs_link(struct vfs_mount *mnt, const char *old_rel,
     mutated = 1;
   }
   ctx_unlock_flush(ctx, mutated);
+  if (rc == 0 && b.path[0] == '/')
+    vfs_notify_event(b.path, VFS_EV_CREATE, 0);
   return rc;
 }
 
@@ -1164,6 +1195,8 @@ static int ext2_vfs_symlink(struct vfs_mount *mnt, const char *target,
     mutated = 1;
   }
   ctx_unlock_flush(ctx, mutated);
+  if (rc == 0 && r.path[0] == '/')
+    vfs_notify_event(r.path, VFS_EV_CREATE, 0);
   return rc;
 }
 
@@ -1212,6 +1245,7 @@ static int ext2_vfs_truncate(struct vfs_mount *mnt, const char *rel,
       vm_object_unref(po);
     }
   }
+  if (rc == 0 && r.path[0] == '/') vfs_notify_event(r.path, VFS_EV_MODIFY, 0);
   return rc;
 }
 
@@ -1238,6 +1272,7 @@ static int ext2_vfs_ftruncate(struct vfs_mount *mnt, struct file *f,
   if (rc == 0 && ctx->is_ext_obj && !pcache_is_ready())
     ext2_obj_note_truncate_locked(f->ext2.ino, osz, (uint64_t)len);
   ctx_unlock_flush(ctx, 1);
+  if (rc == 0 && f->path[0] == '/') vfs_notify_event(f->path, VFS_EV_MODIFY, 0);
   return rc;
 }
 

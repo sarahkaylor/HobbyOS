@@ -1920,6 +1920,11 @@ int file_poll_keybit(struct process *p, int fd) {
     extern const void *l_eventfd_key(int slot);
     return poll_key_bit(l_eventfd_key(f->eventfd.slot));
   }
+  if (f->type == FILE_TYPE_INOTIFY) {
+    extern const void *l_inotify_key(int slot);
+    const void *ik = l_inotify_key(f->inotify.slot);
+    return ik ? poll_key_bit(ik) : 64;
+  }
   if (f->type == FILE_TYPE_UNIXSOCK || f->type == FILE_TYPE_SIGNALFD ||
       f->type == FILE_TYPE_DEVNULL)
     return 64;
@@ -2071,6 +2076,14 @@ static int f1_probe_fd(struct process *p, int fd, int *r, int *w, int *e,
        pending (Linux signalfd_poll checks current's pending sets). */
     extern int l_signalfd_ready(struct file *f);
     if (l_signalfd_ready(f)) *r = 1;
+    return 0;
+  }
+  if (f->type == FILE_TYPE_INOTIFY) {
+    extern int l_inotify_ready(int slot);
+    extern const void *l_inotify_key(int slot);
+    const void *ik = l_inotify_key(f->inotify.slot);
+    if (ik) fs_poll_bloom_note(1ull << poll_key_bit(ik));
+    if (l_inotify_ready(f->inotify.slot)) *r = 1;
     return 0;
   }
   return -1;
@@ -2732,6 +2745,7 @@ int file_stat_fd(struct process *p, int fd, struct k_stat *st, int *errp) {
     return 0;
   case FILE_TYPE_EVENTFD:
   case FILE_TYPE_SIGNALFD: /* C1-k6: an anon inode, like eventfd */
+  case FILE_TYPE_INOTIFY:  /* Gate C2: anon inode */
   case FILE_TYPE_NTSYNC:   /* C2-ntsync: objects are anon inodes on Linux */
     k_stat_fill(st, K_DEV_DEVFS, (unsigned long)g_fd + 0x200000, 0600, 0);
     return 0;
@@ -3057,6 +3071,9 @@ int file_close(struct process *cur, int fd) {
   void *drm_priv = 0;
   void *hbrdp_priv = 0;
   int snd_last = -1; /* C4-audio: ALSA minor whose last reference went away */
+  int inotify_last = -1; /* Gate C2: inotify slot released outside f->lock */
+  char close_write_path[384];
+  close_write_path[0] = '\0';
 
   /* SEC-OBS-B (security-plan.md observation B): pipe/usock close wakes
    * blocked peers, which takes proc_lock — and the documented order is
@@ -3083,6 +3100,15 @@ int file_close(struct process *cur, int fd) {
     vm_object_unref(f->memfd.obj); /* one instance ref goes away (S4) */
   if (f->ref_count == 0) {
     desc_last = 1;
+    if ((f->type == FILE_TYPE_EXT2 || f->type == FILE_TYPE_TMPFS ||
+         f->type == FILE_TYPE_FAT16 || f->type == FILE_TYPE_NFS) &&
+        ((f->open_flags & 3u) == 1u || (f->open_flags & 3u) == 2u) &&
+        f->path[0] == '/') {
+      int ci = 0;
+      for (; f->path[ci] && ci < (int)sizeof(close_write_path) - 1; ci++)
+        close_write_path[ci] = f->path[ci];
+      close_write_path[ci] = '\0';
+    }
     if (f->type == FILE_TYPE_TIMERFD) {
       extern void lt_timerfd_release(int slot);
       lt_timerfd_release(f->timerfd.slot);
@@ -3100,6 +3126,8 @@ int file_close(struct process *cur, int fd) {
     } else if (f->type == FILE_TYPE_SIGNALFD) {
       extern void l_signalfd_count(int delta);
       l_signalfd_count(-1); /* C1-k6 */
+    } else if (f->type == FILE_TYPE_INOTIFY) {
+      inotify_last = f->inotify.slot;
     } else if (f->type == FILE_TYPE_NTSYNC) {
       ntsync_file_release(f); /* C2-ntsync: takes only the driver's lock */
     } else if (f->type == FILE_TYPE_SOCKET) {
@@ -3119,6 +3147,13 @@ int file_close(struct process *cur, int fd) {
     f->type = FILE_TYPE_EMPTY;
   }
   ylock_release(&f->lock);
+
+  if (inotify_last >= 0) {
+    extern void l_inotify_release(int slot);
+    l_inotify_release(inotify_last);
+  }
+  if (close_write_path[0] == '/')
+    vfs_notify_event(close_write_path, VFS_EV_CLOSE_WRITE, 0);
 
   if (pp) pipe_close(pp, bend);
   else if (uu) usock_close(uu, bend);
@@ -3250,6 +3285,9 @@ void fs_close_global(int g_fd) {
   int drm_kind = NV_DRM_FD_NONE;
   void *drm_priv = 0;
   void *hbrdp_priv = 0;
+  int inotify_last = -1;
+  char close_write_path[384];
+  close_write_path[0] = '\0';
 
   ylock_acquire(&f->lock);
   if (f->type == FILE_TYPE_EMPTY) {
@@ -3271,7 +3309,22 @@ void fs_close_global(int g_fd) {
   int desc_last = 0;
   if (f->ref_count == 0) {
     desc_last = 1;
-    if (f->vfs_mnt) {
+    if ((f->type == FILE_TYPE_EXT2 || f->type == FILE_TYPE_TMPFS ||
+         f->type == FILE_TYPE_FAT16 || f->type == FILE_TYPE_NFS) &&
+        ((f->open_flags & 3u) == 1u || (f->open_flags & 3u) == 2u) &&
+        f->path[0] == '/') {
+      int ci = 0;
+      for (; f->path[ci] && ci < (int)sizeof(close_write_path) - 1; ci++)
+        close_write_path[ci] = f->path[ci];
+      close_write_path[ci] = '\0';
+    }
+    if (f->type == FILE_TYPE_TIMERFD) {
+      extern void lt_timerfd_release(int slot);
+      lt_timerfd_release(f->timerfd.slot);
+    } else if (f->type == FILE_TYPE_EPOLL) {
+      extern void lt_epoll_release(int slot);
+      lt_epoll_release(f->epollfd.slot);
+    } else if (f->vfs_mnt) {
       if (f->vfs_mnt->ops && f->vfs_mnt->ops->close) {
         (void)f->vfs_mnt->ops->close(f->vfs_mnt, f);
       }
@@ -3282,6 +3335,8 @@ void fs_close_global(int g_fd) {
     } else if (f->type == FILE_TYPE_SIGNALFD) {
       extern void l_signalfd_count(int delta);
       l_signalfd_count(-1); /* C1-k6 */
+    } else if (f->type == FILE_TYPE_INOTIFY) {
+      inotify_last = f->inotify.slot;
     } else if (f->type == FILE_TYPE_NTSYNC) {
       ntsync_file_release(f); /* C2-ntsync: takes only the driver's lock */
     } else if (f->type == FILE_TYPE_SOCKET) {
@@ -3300,6 +3355,12 @@ void fs_close_global(int g_fd) {
     f->type = FILE_TYPE_EMPTY;
   }
   ylock_release(&f->lock);
+  if (inotify_last >= 0) {
+    extern void l_inotify_release(int slot);
+    l_inotify_release(inotify_last);
+  }
+  if (close_write_path[0] == '/')
+    vfs_notify_event(close_write_path, VFS_EV_CLOSE_WRITE, 0);
   /* cp/ext2b: the description's OFD / flock locks die with it. */
   if (desc_last) vfs_lock_release_desc(g_fd + 1);
 
@@ -3581,6 +3642,9 @@ int file_read(struct process *cur, int fd, void *buf, int size, struct trap_fram
   } else if (f->type == FILE_TYPE_SIGNALFD) {
     extern int l_signalfd_read(struct file *f, void *buf, int size);
     return l_signalfd_read(f, buf, size); /* C1-k6 */
+  } else if (f->type == FILE_TYPE_INOTIFY) {
+    extern int l_inotify_read(struct file *f, void *buf, int size);
+    return l_inotify_read(f, buf, size); /* Gate C2 */
   } else if (f->vfs_mnt && f->vfs_mnt->ops && f->vfs_mnt->ops->read) {
     int rr = f->vfs_mnt->ops->read(f->vfs_mnt, f, buf, size);
     if (f->type == FILE_TYPE_NFS && rr == -EIO) {
@@ -3640,6 +3704,9 @@ int file_available(struct process *cur, int fd) {
     /* IceWM M1: FIONREAD on a unix socket (Xtrans BytesReadable). */
     int a = usock_available(f->usock.ptr, f->usock.end);
     return a < 0 ? 0 : a;
+  } else if (f->type == FILE_TYPE_INOTIFY) {
+    extern int l_inotify_avail(int slot);
+    return l_inotify_avail(f->inotify.slot);
   } else if (f->type == FILE_TYPE_CONSOLE || f->type == FILE_TYPE_DEVNULL) {
     return 0; /* no input source: always at EOF */
   }
@@ -3779,9 +3846,15 @@ int file_write(struct process *cur, int fd, const void *buf, int size, struct tr
   } else if (f->type == FILE_TYPE_EVENTFD) {
     extern int l_eventfd_write(struct file *f, const void *buf, int size);
     return l_eventfd_write(f, buf, size);
+  } else if (f->type == FILE_TYPE_INOTIFY) {
+    return -EINVAL;
   } else if (f->vfs_mnt && f->vfs_mnt->ops && f->vfs_mnt->ops->write) {
     int wr = f->vfs_mnt->ops->write(f->vfs_mnt, f, buf, size);
-    if (wr > 0) vfs_dcache_invalidate_file(f->vfs_mnt, f->path);
+    if (wr > 0) {
+      vfs_dcache_invalidate_file(f->vfs_mnt, f->path);
+      if (f->type == FILE_TYPE_FAT16 && f->path[0] == '/')
+        vfs_notify_event(f->path, VFS_EV_MODIFY, 0);
+    }
     return wr;
   } else if (f->type == FILE_TYPE_PIPE) {
     if (f->pipe.end != 1) {
@@ -3867,7 +3940,8 @@ int file_fd_notifies(struct process *p, int fd) {
   int t = gfile(g_fd)->type;
   return t == FILE_TYPE_PIPE || t == FILE_TYPE_UNIXSOCK ||
          t == FILE_TYPE_EVENTFD || t == FILE_TYPE_DEVNULL ||
-         t == FILE_TYPE_SIGNALFD || t == FILE_TYPE_HBRDP; /* C1-k6: process_signal notifies */
+         t == FILE_TYPE_SIGNALFD || t == FILE_TYPE_INOTIFY ||
+         t == FILE_TYPE_HBRDP; /* C1-k6: process_signal notifies */
 }
 
 /**
@@ -4007,6 +4081,42 @@ int file_signalfd_set_mask(struct process *p, int fd, uint64_t mask) {
   if (f->type != FILE_TYPE_SIGNALFD) return -EINVAL;
   __atomic_store_n(&f->sigfd.mask, mask, __ATOMIC_SEQ_CST);
   return fd;
+}
+
+/* Gate C2: an inotify(7) instance fd.  Instance/watch state lives in
+ * linux_compat_inotify.c; the fd and global file slot live here. */
+int file_inotify_create(struct process *cur, int flags) {
+  extern int l_inotify_new(int flags);
+  extern void l_inotify_release(int slot);
+  cur = process_group(cur);
+  if (!cur || cur->num_open_fds >= MAX_OPEN_FDS) return -EMFILE;
+  int slot = l_inotify_new(flags);
+  if (slot < 0) return slot;
+  struct file *f = file_alloc();
+  if (!f) { l_inotify_release(slot); return -ENFILE; }
+  f->type = FILE_TYPE_INOTIFY;
+  f->inotify.slot = slot;
+  f->open_flags = 0x0 | ((uint32_t)flags & 0x800); /* O_RDONLY [| O_NONBLOCK] */
+  f->path[0] = '\0';
+  int ufd = fd_install_cloexec(cur, f, (flags & 0x80000) != 0);
+  if (ufd < 0) {
+    f->type = FILE_TYPE_EMPTY;
+    f->ref_count = 0;
+    l_inotify_release(slot);
+    return -EMFILE;
+  }
+  return ufd;
+}
+
+int file_inotify_slot(struct process *p, int fd) {
+  p = process_group(p);
+  if (!p || fd < 0 || fd >= MAX_OPEN_FDS) return -EBADF;
+  int g = p->open_fds[fd];
+  if (g < 0 || g >= MAX_GLOBAL_FILES) return -EBADF;
+  struct file *f = gfile(g);
+  if (f->type == FILE_TYPE_EMPTY || f->type == FILE_TYPE_UNINIT) return -EBADF;
+  if (f->type != FILE_TYPE_INOTIFY) return -EINVAL;
+  return f->inotify.slot;
 }
 
 /* L49: an epoll instance's fd. */
@@ -4632,7 +4742,9 @@ int fs_msg_ref_gfd(int gfd) {
     return -EBADF;
   }
   f->ref_count++;
-  if (f->type == FILE_TYPE_PIPE) {
+  if (f->type == FILE_TYPE_MEMFD) {
+    vm_object_ref(f->memfd.obj); /* Gate C2/C7: match file_close/fs_close_global unref */
+  } else if (f->type == FILE_TYPE_PIPE) {
     pipe_reopen(f->pipe.ptr, f->pipe.end);
   } else if (f->type == FILE_TYPE_UNIXSOCK) {
     usock_reopen(f->usock.ptr, f->usock.end);

@@ -1196,6 +1196,41 @@ static void test_unix_c2_peercred_scm_creds_peek(void) {
     usock_close(ud, 1);
   }
 
+  /* 5. MEMFD over SCM_RIGHTS refcount discipline (Gate C2/C7 DRI3):
+   *    fs_msg_ref_gfd must take a vm_object_ref so closing sender then
+   *    receiver does not double-unref the memfd vm_object. */
+  {
+    int base_fds = pg->num_open_fds;
+    int mfd = file_memfd_create(cur, "c2-scm-memfd", 0);
+    ASSERT(mfd >= 0);
+    EXPECT_EQ(file_write(cur, mfd, "M42!", 4, 0), 4);
+    int g_m = pg->open_fds[mfd];
+    EXPECT_EQ(fs_msg_ref_gfd(g_m), 0);
+    struct usock *um = usock_alloc_pair(K_UNIX_STREAM);
+    ASSERT(um != 0);
+    const char *tag = "M";
+    struct k_iovec sio = { (uint64_t)(uintptr_t)tag, 1 };
+    EXPECT_EQ(usock_send_msg_ex(um, 0, &sio, 1, 1, &g_m, 1, 0, 0, 1), 1);
+    EXPECT_EQ(file_close(cur, mfd), 0); /* sender closes before receiver reads */
+    char rb = 0;
+    struct k_iovec rio = { (uint64_t)(uintptr_t)&rb, 1 };
+    int got = 0, trunc = 0, nfds = 0, ctrunc = 0, has_c = 0;
+    int rfd[2] = {-1, -1};
+    EXPECT_EQ(usock_recv_msg_ex(um, 1, &rio, 1, 1, &got, &trunc, rfd, 2, &nfds,
+                                0, &has_c, &ctrunc, 1, 0, 0), 1);
+    EXPECT_EQ(nfds, 1);
+    ASSERT(rfd[0] >= 0);
+    EXPECT_EQ(file_seek(cur, rfd[0], 0, 0, 0), 0);
+    char mbuf[5] = {0};
+    EXPECT_EQ(file_read(cur, rfd[0], mbuf, 4, 0), 4);
+    EXPECT_EQ(mbuf[0], 'M');
+    EXPECT_EQ(mbuf[3], '!');
+    EXPECT_EQ(file_close(cur, rfd[0]), 0);
+    usock_close(um, 0);
+    usock_close(um, 1);
+    EXPECT_EQ(pg->num_open_fds, base_fds);
+  }
+
   named_env_leave(&e);
 }
 

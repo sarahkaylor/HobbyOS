@@ -1898,28 +1898,33 @@ static int l_fd_signalfd4(struct process *p, struct trap_frame *tf) {
                               l_arg(tf, 2), (int)l_argi(tf, 3));
 }
 
-/* ---- cp/sys: inotify ------------------------------------------------------
- *
- * Refused as a kernel built without CONFIG_INOTIFY_USER refuses it: init and
- * init1 are -ENOSYS, and since no inotify fd can therefore exist, add_watch /
- * rm_watch answer -EBADF for a closed fd and -EINVAL ("not an inotify
- * instance") for any other.  Every Wine caller treats a failed init as "no
- * change notification" and carries on:
- *   server/change.c:925-927   create_inotify_fd(): `if (unix_fd<0) return NULL`
- *                             (and our build has no HAVE_SYS_INOTIFY_H at all);
- *   dlls/winebus.sys/bus_udev.c:1492-1496  WARN and return the error, the
- *                             udev bus then runs without hot-plug watches. */
+/* ---- Gate C2: real inotify(7) (linux_compat_inotify.c) ------------------- */
+#include "linux_compat_inotify.h"
 #define L_SYS_inotify_init 253
 #define L_SYS_inotify_add_watch 254
 #define L_SYS_inotify_rm_watch 255
 
 static int l_fd_inotify_init(struct process *p, struct trap_frame *tf) {
-  (void)p;
-  return l_ret(tf, -ENOSYS);
+  return l_ret(tf, l_inotify_sys_init1(p, 0));
 }
 
-static int l_fd_inotify_watch(struct process *p, struct trap_frame *tf) {
-  return l_ret(tf, l_fd_valid(p, (int)l_argi(tf, 0)) ? -EBADF : -EINVAL);
+static int l_fd_inotify_init1(struct process *p, struct trap_frame *tf) {
+  return l_ret(tf, l_inotify_sys_init1(p, (int)l_argi(tf, 0)));
+}
+
+static int l_fd_inotify_add_watch(struct process *p, struct trap_frame *tf) {
+  int fd = (int)l_argi(tf, 0);
+  uint64_t upath = l_arg(tf, 1);
+  uint32_t mask = (uint32_t)l_argi(tf, 2);
+  char path[VFS_PATH_MAX];
+  int r = l_copy_cstr(p, path, upath, sizeof path);
+  if (r != 0) return l_ret(tf, r);
+  return l_ret(tf, l_inotify_sys_add_watch(p, fd, path, mask));
+}
+
+static int l_fd_inotify_rm_watch(struct process *p, struct trap_frame *tf) {
+  return l_ret(tf, l_inotify_sys_rm_watch(p, (int)l_argi(tf, 0),
+                                          (int)l_argi(tf, 1)));
 }
 
 /* ---- the table --------------------------------------------------------- */
@@ -2014,8 +2019,8 @@ const struct l_sysent l_tab_fd[] = { {L_SYS_fsync, l_fd_fsync, "fsync"},
   {L_SYS_signalfd, l_fd_signalfd, "signalfd"},
   {L_SYS_signalfd4, l_fd_signalfd4, "signalfd4"},
   {L_SYS_inotify_init, l_fd_inotify_init, "inotify_init"},
-  {L_SYS_inotify_init1, l_fd_inotify_init, "inotify_init1"},
-  {L_SYS_inotify_add_watch, l_fd_inotify_watch, "inotify_add_watch"},
-  {L_SYS_inotify_rm_watch, l_fd_inotify_watch, "inotify_rm_watch"},
+  {L_SYS_inotify_init1, l_fd_inotify_init1, "inotify_init1"},
+  {L_SYS_inotify_add_watch, l_fd_inotify_add_watch, "inotify_add_watch"},
+  {L_SYS_inotify_rm_watch, l_fd_inotify_rm_watch, "inotify_rm_watch"},
   L_SYSENT_END
 };
