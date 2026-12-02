@@ -3,6 +3,7 @@
 #include "unit_test.h"
 #include "unix.h"
 #include "fs.h"
+#include "vfs.h"
 #include "pipe.h"
 #include "process.h"
 #include "errno.h"
@@ -1234,6 +1235,92 @@ static void test_unix_c2_peercred_scm_creds_peek(void) {
   named_env_leave(&e);
 }
 
+static void test_unix_path_attrs_run_tmpfs_and_msg_trunc(void) {
+  uart_puts("  Running test_unix_path_attrs_run_tmpfs_and_msg_trunc...\n");
+  tests_run++;
+
+  struct named_env e;
+  named_env_enter(&e);
+  struct process *cur = e.cur;
+
+  /* 1. Non-tmpfs bound AF_UNIX pathname socket: stat S_IFSOCK, chmod/chown via
+   *    vfs_setattr_path, unlink clears bind so immediate re-bind succeeds. */
+  const char *epath = "/ut_ext_usock.sock";
+  struct usock *u1 = usock_alloc_single(K_UNIX_STREAM);
+  ASSERT(u1 != 0);
+  struct usock_name nm;
+  nm.len = 0;
+  for (int i = 0; epath[i]; i++) nm.bytes[nm.len++] = (uint8_t)epath[i];
+  EXPECT_EQ(usock_bind(u1, 0, &nm), 0);
+  usock_set_path_mode(u1, 0755);
+
+  struct k_stat ks;
+  int err = 0;
+  EXPECT_EQ(file_stat_path(cur, epath, &ks, &err), 0);
+  EXPECT_EQ((int)(ks.st_mode & K_S_IFMT), (int)K_S_IFSOCK);
+  EXPECT_EQ((int)(ks.st_mode & 07777u), 0755);
+
+  struct vfs_setattr sa;
+  sa.valid = VFS_SA_MODE;
+  sa.mode = 0777u;
+  EXPECT_EQ(vfs_setattr_path(epath, 1, &sa), 0);
+  EXPECT_EQ(file_stat_path(cur, epath, &ks, &err), 0);
+  EXPECT_EQ((int)(ks.st_mode & 07777u), 0777);
+
+  /* Unlinking unbinds u1 so u2 can re-bind the same path while u1 stays open. */
+  EXPECT_EQ(vfs_unlink(epath), 0);
+  EXPECT_EQ(file_stat_path(cur, epath, &ks, &err), -1);
+  struct usock *u2 = usock_alloc_single(K_UNIX_STREAM);
+  ASSERT(u2 != 0);
+  EXPECT_EQ(usock_bind(u2, 0, &nm), 0);
+  EXPECT_EQ(vfs_unlink(epath), 0);
+  usock_close(u1, 0);
+  usock_close(u2, 0);
+
+  /* 2. /run tmpfs is shared between Linux-ABI and native processes (XSESSION). */
+  uint32_t saved_abi = cur->abi_flags;
+  cur->abi_flags |= PROC_FLAG_LINUX_ABI;
+  EXPECT_EQ(vfs_mkdir("/run/ut_dbus"), 0);
+  int fd = file_open(cur, "/run/ut_dbus/env", 0100 | 2 | 01000 /* O_CREAT|O_RDWR|O_TRUNC */);
+  ASSERT(fd >= 0);
+  EXPECT_EQ(file_write(cur, fd, "OK=1\n", 5, 0), 5);
+  EXPECT_EQ(file_close(cur, fd), 0);
+  /* Native process (abi_flags == 0) must see the exact same /run file! */
+  cur->abi_flags = 0;
+  EXPECT_EQ(file_stat_path(cur, "/run/ut_dbus/env", &ks, &err), 0);
+  EXPECT_EQ((int)ks.st_size, 5);
+  EXPECT_EQ(vfs_unlink("/run/ut_dbus/env"), 0);
+  EXPECT_EQ(vfs_rmdir("/run/ut_dbus"), 0);
+  cur->abi_flags = saved_abi;
+
+  /* 3. MSG_PEEK | MSG_TRUNC on SOCK_DGRAM with bufcap=0 returns full length
+   *    without consuming the message. */
+  struct usock *ud = usock_alloc_pair(K_UNIX_DGRAM);
+  ASSERT(ud != 0);
+  const char *msg = "hello-trunc";
+  struct k_iovec sio = {(uint64_t)(uintptr_t)msg, 11};
+  EXPECT_EQ(usock_send_msg_ex(ud, 0, &sio, 1, 11, 0, 0, 0, 0, 1), 11);
+  int got = 0, trunc = 0, nfds = 0, ctrunc = 0, has_c = 0;
+  struct k_iovec zero_io = {0, 0};
+  EXPECT_EQ(usock_recv_msg_ex(ud, 1, &zero_io, 1, 0, &got, &trunc, 0, 0, &nfds,
+                              0, &has_c, &ctrunc, 1, 0, 3 /* PEEK|TRUNC */),
+            11);
+  EXPECT_EQ(got, 0);
+  EXPECT_EQ(trunc, 1);
+  char buf[16] = {0};
+  struct k_iovec rio = {(uint64_t)(uintptr_t)buf, sizeof buf};
+  EXPECT_EQ(usock_recv_msg_ex(ud, 1, &rio, 1, (int)sizeof buf, &got, &trunc,
+                              0, 0, &nfds, 0, &has_c, &ctrunc, 1, 0, 0),
+            11);
+  EXPECT_EQ(trunc, 0);
+  EXPECT_EQ(buf[0], 'h');
+  EXPECT_EQ(buf[10], 'c');
+  usock_close(ud, 0);
+  usock_close(ud, 1);
+
+  named_env_leave(&e);
+}
+
 void unix_test_suite(void) {
   uart_puts("unix_test_suite:\n");
   test_unix_pair_alloc_close();
@@ -1251,6 +1338,7 @@ void unix_test_suite(void) {
   test_unix_named_backlog_park();
   test_unix_named_many_clients();
   test_unix_c2_peercred_scm_creds_peek();
+  test_unix_path_attrs_run_tmpfs_and_msg_trunc();
 }
 
 #endif // KERNEL_MODE_UNIT_TEST

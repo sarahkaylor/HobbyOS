@@ -603,6 +603,10 @@ void vfs_init(void) {
                            VFS_MNT_LINUX_ONLY, tmpfs_get_vfs_ops(), 0);
   (void)vfs_mount_register(VFS_FS_TMPFS, TMPFS_SHM_MNT, "tmpfs",
                            VFS_MNT_LINUX_ONLY, tmpfs_get_vfs_ops(), 0);
+  /* /run tmpfs: shared between native XSESSION.BIN and Linux daemons (dbus,
+   * pulseaudio, cupsd, gnome-keyring), clean across reboots. */
+  (void)vfs_mount_register(VFS_FS_TMPFS, TMPFS_RUN_MNT, "tmpfs",
+                           0, tmpfs_get_vfs_ops(), 0);
   /* cp/ext2: mount the optional data disk at /EXT (a no-op without one). */
   ext2v_init();
 }
@@ -999,11 +1003,21 @@ int vfs_unlink(const char *path) {
       continue;
     }
     if (rc == 0) {
+      extern int usock_path_unlink(const char *abs_path) __attribute__((weak));
+      if (usock_path_unlink) (void)usock_path_unlink(cur_abs);
       vfs_dcache_invalidate_path(mnt, rel);
       if (mnt->ops && mnt->ops->link)
         vfs_dcache_invalidate_mount(mnt);
+      return 0;
     }
-    return rc == 0 ? 0 : -1;
+    {
+      extern int usock_path_unlink(const char *abs_path) __attribute__((weak));
+      if (usock_path_unlink && usock_path_unlink(cur_abs)) {
+        vfs_notify_event(cur_abs, VFS_EV_DELETE, 0);
+        return 0;
+      }
+    }
+    return -1;
   }
   return -1;
 }
@@ -1314,10 +1328,17 @@ int vfs_setattr_path(const char *path, int follow, const struct vfs_setattr *sa)
     struct vfs_mount *mnt = vfs_resolve_mount(cur_abs, &rel);
     if (!mnt || !mnt->ops) return -ENOENT;
     if (!mnt->ops->setattr) {
+      extern int usock_path_setattr(const char *abs_path,
+                                    const struct vfs_setattr *sa)
+          __attribute__((weak));
       struct k_stat ks;
       int err = 0;
       if (file_stat_path(current_process(), cur_abs, &ks, &err) != 0)
         return -(err ? err : ENOENT);
+      if ((ks.st_mode & K_S_IFMT) == K_S_IFSOCK && usock_path_setattr) {
+        int ur = usock_path_setattr(cur_abs, sa);
+        if (ur != -ENOENT) return ur;
+      }
       if (mnt->flags & VFS_MNT_RO) return -EROFS;
       return vfs_setattr_unstored(sa);
     }
@@ -1329,6 +1350,15 @@ int vfs_setattr_path(const char *path, int follow, const struct vfs_setattr *sa)
       int sr = vfs_redirect_step(cur_abs, redir);
       if (sr != 0) return sr;
       continue;
+    }
+    if (rc == -ENOENT) {
+      extern int usock_path_setattr(const char *abs_path,
+                                    const struct vfs_setattr *sa)
+          __attribute__((weak));
+      if (usock_path_setattr) {
+        int ur = usock_path_setattr(cur_abs, sa);
+        if (ur != -ENOENT) return ur;
+      }
     }
     if (rc == 0) {
       vfs_dcache_invalidate_path(mnt, rel);

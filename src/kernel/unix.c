@@ -2,6 +2,7 @@
 
 extern void *memcpy(void *dest, const void *src, unsigned long n);
 #include "fs.h"
+#include "vfs.h"
 #include "process.h"
 #include "lock.h"
 #include "errno.h"
@@ -838,7 +839,9 @@ static int usock_msg_recv(struct usock *u, int end, const struct k_iovec *io,
                           int *gfds_out, int maxfds, int *nfds_out,
                           struct k_ucred *cred_out, int *has_cred_out,
                           int *ctrl_trunc, int nonblock, int cmsg_cloexec,
-                          int peek) {
+                          int peek_flags) {
+  int peek = (peek_flags & 1) != 0;
+  int ret_full = (peek_flags & 2) != 0;
   struct process *grp = process_group(current_process());
   if (has_cred_out) *has_cred_out = 0;
   while (1) {
@@ -939,7 +942,7 @@ static int usock_msg_recv(struct usock *u, int end, const struct k_iovec *io,
     }
     if (mlen > copy) *trunc = 1;
     *got = copy;
-    return copy;
+    return ret_full ? mlen : copy;
   }
 }
 
@@ -1018,7 +1021,7 @@ int usock_recv_msg_ex(struct usock *u, int end, const struct k_iovec *io,
   if (u->type == K_UNIX_STREAM) {
     int r = usock_stream_recv(u, end, io, niov, bufcap, nonblock, gfds_out,
                               maxfds, nfds_out, cred_out, has_cred_out,
-                              ctrl_trunc, cmsg_cloexec, peek);
+                              ctrl_trunc, cmsg_cloexec, (peek & 1) != 0);
     if (r > 0) *got = r;
     return r;
   }
@@ -1112,8 +1115,17 @@ static struct usock *usock_name_lookup(const struct usock_name *n) {
 
 static const char unix_hex[] = "0123456789abcdef";
 
+extern uint64_t hb_clock_realtime_ms(void);
+
+static int64_t usock_now_sec(void) {
+  return (int64_t)(hb_clock_realtime_ms() / 1000ull);
+}
+
 int usock_bind(struct usock *u, int end, const struct usock_name *n) {
   if (!u || !n) return -EINVAL;
+  struct k_ucred bcred;
+  usock_capture_current_cred(&bcred);
+  int64_t now = usock_now_sec();
   spinlock_acquire(&unix_name_lock);
   if (end != 0 || u->connected || u->bound || u->listening) {
     spinlock_release(&unix_name_lock);
@@ -1143,9 +1155,136 @@ int usock_bind(struct usock *u, int end, const struct usock_name *n) {
     }
   }
   usock_name_copy(&u->name[0], &nm);
+  u->sock_mode = 0777u;
+  u->sock_uid = bcred.uid;
+  u->sock_gid = bcred.gid;
+  u->sock_atime = u->sock_mtime = u->sock_ctime = now;
   u->bound = 1;
   spinlock_release(&unix_name_lock);
   return 0;
+}
+
+/* Caller holds unix_name_lock. Matches live bound pathname sockets only. */
+static struct usock *usock_path_find_locked(const char *abs_path,
+                                            int *idx_out) {
+  if (!abs_path || abs_path[0] != '/') return 0;
+  int len = 0;
+  while (abs_path[len] && len <= K_UNIX_PATH_MAX) len++;
+  if (len <= 0 || len > K_UNIX_PATH_MAX) return 0;
+  for (int i = 0; i < MAX_UNIX_PAIRS; i++) {
+    struct usock *c = &unix_pool[i];
+    if (!c->in_use || !c->bound) continue;
+    if ((int)c->name[0].len != len || c->name[0].bytes[0] == 0) continue;
+    int eq = 1;
+    for (int k = 0; k < len; k++) {
+      if (c->name[0].bytes[k] != (uint8_t)abs_path[k]) {
+        eq = 0;
+        break;
+      }
+    }
+    if (eq) {
+      if (idx_out) *idx_out = i;
+      return c;
+    }
+  }
+  return 0;
+}
+
+void usock_set_path_mode(struct usock *u, uint32_t mode) {
+  if (!u) return;
+  spinlock_acquire(&unix_name_lock);
+  if (u->in_use && u->bound) u->sock_mode = (uint16_t)(mode & 07777u);
+  spinlock_release(&unix_name_lock);
+}
+
+int usock_path_stat(const char *abs_path, struct k_stat *st) {
+  if (!abs_path || abs_path[0] != '/' || !st) return 0;
+  spinlock_acquire(&unix_name_lock);
+  int idx = 0;
+  struct usock *c = usock_path_find_locked(abs_path, &idx);
+  if (!c) {
+    spinlock_release(&unix_name_lock);
+    return 0;
+  }
+  st->st_dev = K_DEV_SOCK;
+  st->st_ino = 0x10000ull + (uint64_t)idx;
+  st->st_mode = K_S_IFSOCK | (uint32_t)(c->sock_mode & 07777u);
+  st->st_nlink = 1;
+  st->st_uid = c->sock_uid;
+  st->st_gid = c->sock_gid;
+  st->st_rdev = 0;
+  st->st_size = 0;
+  st->st_blksize = 4096;
+  st->st_blocks = 0;
+  st->st_atime = c->sock_atime;
+  st->st_mtime = c->sock_mtime;
+  st->st_ctime = c->sock_ctime;
+  spinlock_release(&unix_name_lock);
+  return 1;
+}
+
+int usock_path_setattr(const char *abs_path, const struct vfs_setattr *sa) {
+  if (!abs_path || abs_path[0] != '/' || !sa) return -ENOENT;
+  /* Gather caller creds/caps BEFORE unix_name_lock (rank 40 < g_cred_lock 66). */
+  extern int linux_cred_capable(struct process *p, int cap)
+      __attribute__((weak));
+  struct process *cur = current_process();
+  uint32_t euid = 0, egid = 0;
+  int has_cred = 0;
+  if (cur && (cur->abi_flags & PROC_FLAG_LINUX_ABI) && linux_cred_get_ids) {
+    linux_cred_get_ids(cur, &euid, &egid);
+    has_cred = 1;
+  }
+  int cap_fowner = !has_cred || !linux_cred_capable ||
+                   linux_cred_capable(cur, 3 /* CAP_FOWNER */);
+  int cap_chown = !has_cred || !linux_cred_capable ||
+                  linux_cred_capable(cur, 0 /* CAP_CHOWN */);
+  int64_t now = usock_now_sec();
+
+  spinlock_acquire(&unix_name_lock);
+  struct usock *c = usock_path_find_locked(abs_path, 0);
+  if (!c) {
+    spinlock_release(&unix_name_lock);
+    return -ENOENT;
+  }
+  if ((sa->valid & (VFS_SA_UID | VFS_SA_GID)) && !cap_chown) {
+    if (((sa->valid & VFS_SA_UID) && sa->uid != c->sock_uid) ||
+        ((sa->valid & VFS_SA_GID) && sa->gid != c->sock_gid &&
+         sa->gid != egid)) {
+      spinlock_release(&unix_name_lock);
+      return -EPERM;
+    }
+  }
+  if ((sa->valid & (VFS_SA_MODE | VFS_SA_ATIME | VFS_SA_MTIME |
+                    VFS_SA_ATIME_NOW | VFS_SA_MTIME_NOW)) &&
+      has_cred && euid != c->sock_uid && !cap_fowner) {
+    spinlock_release(&unix_name_lock);
+    return -EPERM;
+  }
+  if (sa->valid & VFS_SA_MODE) c->sock_mode = (uint16_t)(sa->mode & 07777u);
+  if (sa->valid & VFS_SA_UID) c->sock_uid = sa->uid;
+  if (sa->valid & VFS_SA_GID) c->sock_gid = sa->gid;
+  if (sa->valid & VFS_SA_ATIME_NOW) c->sock_atime = now;
+  else if (sa->valid & VFS_SA_ATIME) c->sock_atime = sa->atime_sec;
+  if (sa->valid & VFS_SA_MTIME_NOW) c->sock_mtime = now;
+  else if (sa->valid & VFS_SA_MTIME) c->sock_mtime = sa->mtime_sec;
+  c->sock_ctime = now;
+  spinlock_release(&unix_name_lock);
+  vfs_notify_event(abs_path, VFS_EV_ATTRIB, 0);
+  return 0;
+}
+
+int usock_path_unlink(const char *abs_path) {
+  if (!abs_path || abs_path[0] != '/') return 0;
+  spinlock_acquire(&unix_name_lock);
+  struct usock *c = usock_path_find_locked(abs_path, 0);
+  if (!c) {
+    spinlock_release(&unix_name_lock);
+    return 0;
+  }
+  c->bound = 0;
+  spinlock_release(&unix_name_lock);
+  return 1;
 }
 
 int usock_listen(struct usock *u, int end, int backlog) {

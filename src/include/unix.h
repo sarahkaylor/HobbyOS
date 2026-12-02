@@ -103,6 +103,14 @@ struct usock {
   uint32_t rx_gen[2]; /* Gate C2: EPOLLET RX/EOF/accept generation per end */
   uint32_t tx_gen[2]; /* Gate C2: EPOLLET TX full->writable generation per end */
   uint8_t  tx_full[2];
+  /* Pathname AF_UNIX socket inode metadata (for chmod/chown/stat/unlink on
+   * non-tmpfs filesystems such as ext2/FAT16). Guarded by unix_name_lock. */
+  uint16_t sock_mode;
+  uint32_t sock_uid;
+  uint32_t sock_gid;
+  int64_t  sock_atime;
+  int64_t  sock_mtime;
+  int64_t  sock_ctime;
 };
 
 /* Static pool init (main.c, next to pipes_init). */
@@ -202,5 +210,12 @@ int usock_getname(struct usock *u, int end, int peer, struct usock_name *out);
 /* shutdown(2): how 0 RD, 1 WR, 2 RDWR.  -EINVAL bad how, -ENOTCONN. */
 int usock_shutdown(struct usock *u, int end, int how);
 int usock_is_listening(struct usock *u);
+
+struct k_stat;
+struct vfs_setattr;
+void usock_set_path_mode(struct usock *u, uint32_t mode);
+int usock_path_stat(const char *abs_path, struct k_stat *st);
+int usock_path_setattr(const char *abs_path, const struct vfs_setattr *sa);
+int usock_path_unlink(const char *abs_path);
 
 #endif /* UNIX_H */

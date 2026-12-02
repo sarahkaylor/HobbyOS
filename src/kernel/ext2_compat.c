@@ -467,6 +467,13 @@ static int access_common(struct process *p, struct trap_frame *tf, int dirfd,
     struct k_stat ks;
     int err = 0;
     rc = file_stat_path(p, abs, &ks, &err) == 0 ? 0 : -(err ? err : ENOENT);
+  } else if (rc == -ENOENT) {
+    extern int usock_path_stat(const char *abs_path, struct k_stat *st)
+        __attribute__((weak));
+    struct k_stat ks;
+    if (usock_path_stat && usock_path_stat(abs, &ks)) {
+      rc = ((mode & 1) && !(ks.st_mode & 0111)) ? -EACCES : 0;
+    }
   }
   return ret(tf, rc);
 }

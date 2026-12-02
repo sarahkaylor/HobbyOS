@@ -44,6 +44,7 @@
 
 #define TMPFS_MNT "/tmp"
 #define TMPFS_SHM_MNT "/dev/shm"
+#define TMPFS_RUN_MNT "/run"
 #define TMPFS_EXTERNAL 1
 #define K_DEV_TMPFS 0x00000808u
 #define TMPFS_MAGIC 0x01021994u /* Linux statfs f_type for tmpfs */

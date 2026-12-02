@@ -2841,7 +2841,9 @@ static unsigned long nfs_synth_ino(const struct nfs_fh *fh) {
 #define K_DEV_FAT16 0x00000101u
 #define K_DEV_NFS 0x00000202u
 #define K_DEV_PIPE 0x00000303u
+#ifndef K_DEV_SOCK
 #define K_DEV_SOCK 0x00000404u
+#endif
 #define K_DEV_PROCFS 0x00000505u
 #define K_DEV_DEVFS 0x00000606u
 /* cp/wine2: Linux's device numbers (major << 8 | minor) for the char nodes.
@@ -3352,6 +3354,7 @@ int file_stat_path_ex(struct process *p, const char *path, int follow,
       k_stat_fill(st, K_DEV_DEVFS, 1, K_S_IFDIR | 0755, 0);
       return 0;
     }
+    if (usock_path_stat(path, st)) return 0;
     *errp = -rc;
     return -1;
   }
@@ -5521,10 +5524,13 @@ int file_recvmsg(struct process *p, int fd, uint64_t umsg, int flags) {
 
   struct k_iovec iov[K_IPC_MAX_IOV];
   int cap = 0;
-  int ir = f1_copy_iovs(&msg, iov, &cap);
-  if (ir != 0) return ir;
+  if (msg.iovlen > 0) {
+    int ir = f1_copy_iovs(&msg, iov, &cap);
+    if (ir != 0) return ir;
+  }
 
   int peek = (flags & K_MSG_PEEK) != 0;
+  int rpeek_flags = (peek ? 1 : 0) | ((flags & K_MSG_TRUNC) ? 2 : 0);
   int want_cred = usock_get_passcred(f->usock.ptr, f->usock.end);
 
   /* Control buffer: reserve CMSG_SPACE(12) = 32 bytes for SCM_CREDENTIALS
@@ -5549,7 +5555,7 @@ int file_recvmsg(struct process *p, int fd, uint64_t umsg, int flags) {
   int r = usock_recv_msg_ex(f->usock.ptr, f->usock.end, iov,
                             (int)msg.iovlen, cap, &got, &trunc, fds_user,
                             (int)maxfds, &nfds, &recv_cred, &got_cred,
-                            &ctrunc, nonblock, cmsg_cloexec, peek);
+                            &ctrunc, nonblock, cmsg_cloexec, rpeek_flags);
   if (r < 0) return r;
 
   uint32_t out_controllen = 0;
@@ -5691,6 +5697,14 @@ int file_bind(struct process *p, int fd, const uint8_t *sa, int salen) {
   if (r == -EAFNOSUPPORT) return -EINVAL; /* Linux unix_mkname */
   if (r != 0) return r;
   return usock_bind(f->usock.ptr, f->usock.end, &n);
+}
+
+void file_usock_set_path_mode(struct process *p, int fd, uint32_t mode) {
+  struct process *pg = process_group(p);
+  int err = 0;
+  struct file *f = f1_any_sock_file(pg, fd, &err);
+  if (f && f->type == FILE_TYPE_UNIXSOCK && f->usock.ptr)
+    usock_set_path_mode(f->usock.ptr, mode);
 }
 
 int file_listen(struct process *p, int fd, int backlog) {

@@ -51,6 +51,7 @@
 #define LM_SYS_fstatfs L_SYS_fstatfs
 #define LM_SYS_sync 81
 #define LM_SYS_syncfs 267
+#define LM_SYS_personality 92
 #else
 #define LM_SYS_symlink 88
 #define LM_SYS_symlinkat 266
@@ -62,6 +63,7 @@
 #define LM_SYS_fstatfs 138
 #define LM_SYS_sync 162
 #define LM_SYS_syncfs 306
+#define LM_SYS_personality 135
 #endif
 
 /* vfs.h does not declare rmdir (the native handler declares it locally); keep
@@ -567,6 +569,17 @@ static int l_misc_rseq(struct process *p, struct trap_frame *tf) {
   return l_misc_ret(tf, -ENOSYS);
 }
 
+/* personality(135 x86_64 / 92 arm64): pulseaudio queries PER_LINUX(0) via
+ * personality(0xFFFFFFFF). Report PER_LINUX(0). */
+static int l_misc_personality(struct process *p, struct trap_frame *tf) {
+  (void)p;
+  uint32_t persona = (uint32_t)l_arg(tf, 0);
+  if (persona == 0xFFFFFFFFu || persona == 0u ||
+      (persona & 0xFFu) == 0u /* PER_LINUX */)
+    return l_misc_ret(tf, 0);
+  return l_misc_ret(tf, -EINVAL);
+}
+
 const struct l_sysent l_tab_misc[] = {
   {L_SYS_lseek, l_misc_lseek, "lseek"},
   {L_SYS_readv, l_misc_readv, "readv"},
@@ -594,6 +607,7 @@ const struct l_sysent l_tab_misc[] = {
   {L_SYS_fsync, l_misc_fsync, "fsync"},
   {L_SYS_membarrier, l_misc_membarrier, "membarrier"},
   {L_SYS_rseq, l_misc_rseq, "rseq"},
+  {LM_SYS_personality, l_misc_personality, "personality"},
 #ifdef LINUX_ABI_ARM64
   {L_SYS_fchdir, l_misc_fchdir, "fchdir"},
 #else
