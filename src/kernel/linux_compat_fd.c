@@ -785,7 +785,19 @@ static int l_fd_recvfrom(struct process *p, struct trap_frame *tf) {
 
   int r;
   if (flags & K_MSG_PEEK) {
-    r = file_unix_recv_peek(p, fd, ubuf, (int)len, (flags & K_MSG_DONTWAIT) != 0);
+    struct socket_pcb *ppcb = file_socket_pcb(p, fd);
+    if (ppcb) {
+      uint8_t pbuf[2048];
+      uint32_t want = (len > (int64_t)sizeof(pbuf)) ? (uint32_t)sizeof(pbuf)
+                                                    : (uint32_t)len;
+      r = net_socket_recv_peek(ppcb, pbuf, want,
+                               (flags & K_MSG_DONTWAIT) != 0);
+      if (r > 0 && l_copy_to_user(p, ubuf, pbuf, (uint64_t)r) != 0)
+        return l_ret(tf, -EFAULT);
+    } else {
+      r = file_unix_recv_peek(p, fd, ubuf, (int)len,
+                              (flags & K_MSG_DONTWAIT) != 0);
+    }
   } else {
     int saved = -1;
     if (flags & K_MSG_DONTWAIT) {
@@ -862,6 +874,160 @@ static int l_msg_common(struct process *p, struct trap_frame *tf, int recv) {
 
   if (!l_user_ok(p, umsg, sizeof(struct k_msghdr), 1))
     return l_ret(tf, -EFAULT);
+  /* AF_INET / AF_INET6 sendmsg & recvmsg (Chrome UDPSocketPosix DNS/QUIC
+     and TCPSocketPosix). */
+  struct socket_pcb *ipcb = file_socket_pcb(p, fd);
+  if (ipcb) {
+    if (flags & ~(K_MSG_DONTWAIT | K_MSG_NOSIGNAL | K_MSG_PEEK | K_MSG_TRUNC))
+      return l_ret(tf, -EOPNOTSUPP);
+    struct k_msghdr imh;
+    if (l_copy_from_user(p, &imh, umsg, sizeof imh) != 0)
+      return l_ret(tf, -EFAULT);
+    if (imh.iovlen > K_IPC_MAX_IOV) return l_ret(tf, -EMSGSIZE);
+    struct k_iovec iov[K_IPC_MAX_IOV];
+    if (imh.iovlen > 0 &&
+        l_copy_from_user(p, iov, imh.iov,
+                         imh.iovlen * sizeof(struct k_iovec)) != 0)
+      return l_ret(tf, -EFAULT);
+    if (!recv) {
+      uint8_t sbuf[2048];
+      uint32_t tot = 0;
+      for (uint64_t i = 0; i < imh.iovlen; i++) {
+        if (iov[i].len == 0) continue;
+        uint32_t take = (uint32_t)iov[i].len;
+        if (tot + take > sizeof(sbuf)) take = (uint32_t)sizeof(sbuf) - tot;
+        if (take > 0) {
+          if (l_copy_from_user(p, sbuf + tot, iov[i].base, take) != 0)
+            return l_ret(tf, -EFAULT);
+          tot += take;
+        }
+        if (tot >= sizeof(sbuf)) break;
+      }
+      if (imh.name && imh.namelen >= 8 && ipcb->protocol == IP_PROTO_UDP) {
+        uint8_t sa[28];
+        uint32_t cp = imh.namelen < 28 ? imh.namelen : 28;
+        if (l_copy_from_user(p, sa, imh.name, cp) != 0)
+          return l_ret(tf, -EFAULT);
+        uint16_t af = (uint16_t)(sa[0] | ((uint16_t)sa[1] << 8));
+        uint16_t port_host = (uint16_t)(((uint16_t)sa[2] << 8) | sa[3]);
+        if (af == NET_AF_INET6 && imh.namelen >= 28) {
+          int nrc = linux_ns_net_check_peer(p, IP_PROTO_UDP, 1, 0, sa + 8,
+                                            port_host);
+          if (nrc != 0) return l_ret(tf, nrc);
+          return l_ret(tf, net_socket_sendto6(ipcb, sbuf, tot, sa + 8, port_host));
+        }
+        if (af == K_AF_INET) {
+          uint32_t ip_be = (uint32_t)sa[4] | ((uint32_t)sa[5] << 8) |
+                           ((uint32_t)sa[6] << 16) | ((uint32_t)sa[7] << 24);
+          int nrc = linux_ns_net_check_peer(p, IP_PROTO_UDP, 0, ip_be, 0,
+                                            port_host);
+          if (nrc != 0) return l_ret(tf, nrc);
+          return l_ret(tf, net_socket_sendto(ipcb, sbuf, tot, ip_be, port_host));
+        }
+        return l_ret(tf, -EAFNOSUPPORT);
+      }
+      int saved = -1;
+      if (flags & K_MSG_DONTWAIT) {
+        saved = l_nonblock_push(p, fd);
+        if (saved < 0) return l_ret(tf, saved);
+      }
+      int wr = net_socket_send(ipcb, sbuf, tot);
+      l_nonblock_pop(p, fd, saved);
+      return l_ret(tf, wr);
+    }
+    /* recvmsg on AF_INET / AF_INET6 */
+    uint64_t total_cap = 0;
+    for (uint64_t i = 0; i < imh.iovlen; i++) total_cap += iov[i].len;
+    int rr = 0;
+    if (imh.iovlen == 1 && !(flags & K_MSG_PEEK)) {
+      int saved = -1;
+      if (flags & K_MSG_DONTWAIT) {
+        saved = l_nonblock_push(p, fd);
+        if (saved < 0) return l_ret(tf, saved);
+      }
+      rr = file_read_user(p, fd, iov[0].base, (int64_t)iov[0].len, tf);
+      l_nonblock_pop(p, fd, saved);
+      if (rr == -2) return l_park(p, tf);
+      if (rr == -1) return l_ret(tf, -EBADF);
+    } else if (total_cap > 0) {
+      uint8_t rbuf[2048];
+      uint32_t want = total_cap > sizeof(rbuf) ? (uint32_t)sizeof(rbuf)
+                                               : (uint32_t)total_cap;
+      if (flags & K_MSG_PEEK) {
+        rr = net_socket_recv_peek(ipcb, rbuf, want,
+                                  (flags & K_MSG_DONTWAIT) != 0);
+      } else {
+        int saved = -1;
+        if (flags & K_MSG_DONTWAIT) {
+          saved = l_nonblock_push(p, fd);
+          if (saved < 0) return l_ret(tf, saved);
+        }
+        rr = net_socket_recv(ipcb, rbuf, want);
+        l_nonblock_pop(p, fd, saved);
+      }
+      if (rr > 0) {
+        uint32_t off = 0, rem = (uint32_t)rr;
+        for (uint64_t i = 0; i < imh.iovlen && rem > 0; i++) {
+          if (iov[i].len == 0) continue;
+          uint32_t chunk = (iov[i].len < rem) ? (uint32_t)iov[i].len : rem;
+          if (l_copy_to_user(p, iov[i].base, rbuf + off, chunk) != 0)
+            return l_ret(tf, -EFAULT);
+          off += chunk;
+          rem -= chunk;
+        }
+      }
+    }
+    if (rr < 0) return l_ret(tf, rr);
+    if (imh.name && imh.namelen > 0) {
+      if (ipcb->family == NET_AF_INET6) {
+        uint8_t sa6[28];
+        int got = 0;
+        if (ipcb->protocol == IP_PROTO_UDP && ipcb->last_rx_port != 0) {
+          for (int k = 0; k < 28; k++) sa6[k] = 0;
+          sa6[0] = NET_AF_INET6;
+          sa6[2] = (uint8_t)(ipcb->last_rx_port >> 8);
+          sa6[3] = (uint8_t)(ipcb->last_rx_port & 0xFF);
+          for (int k = 0; k < 16; k++) sa6[8 + k] = ipcb->last_rx_ip6[k];
+          got = 1;
+        } else if (net_socket_getname6(ipcb, 1, sa6) == 0) {
+          got = 1;
+        }
+        uint32_t full = got ? 28u : 0u;
+        uint32_t cp = imh.namelen < full ? imh.namelen : full;
+        if (cp > 0) (void)l_copy_to_user(p, imh.name, sa6, cp);
+        (void)l_copy_to_user(p, umsg + offsetof(struct k_msghdr, namelen),
+                             &full, sizeof full);
+      } else {
+        uint8_t sa4[16];
+        int got = 0;
+        if (ipcb->protocol == IP_PROTO_UDP && ipcb->last_rx_port != 0) {
+          for (int k = 0; k < 16; k++) sa4[k] = 0;
+          sa4[0] = NET_AF_INET;
+          sa4[2] = (uint8_t)(ipcb->last_rx_port >> 8);
+          sa4[3] = (uint8_t)(ipcb->last_rx_port & 0xFF);
+          sa4[4] = (uint8_t)(ipcb->last_rx_ip & 0xFF);
+          sa4[5] = (uint8_t)((ipcb->last_rx_ip >> 8) & 0xFF);
+          sa4[6] = (uint8_t)((ipcb->last_rx_ip >> 16) & 0xFF);
+          sa4[7] = (uint8_t)((ipcb->last_rx_ip >> 24) & 0xFF);
+          got = 1;
+        } else if (net_socket_getname(ipcb, 1, sa4) == 0) {
+          got = 1;
+        }
+        uint32_t full = got ? 16u : 0u;
+        uint32_t cp = imh.namelen < full ? imh.namelen : full;
+        if (cp > 0) (void)l_copy_to_user(p, imh.name, sa4, cp);
+        (void)l_copy_to_user(p, umsg + offsetof(struct k_msghdr, namelen),
+                             &full, sizeof full);
+      }
+    }
+    uint64_t zero_ctl = 0;
+    int32_t zero_fl = 0;
+    (void)l_copy_to_user(p, umsg + offsetof(struct k_msghdr, controllen),
+                         &zero_ctl, sizeof zero_ctl);
+    (void)l_copy_to_user(p, umsg + offsetof(struct k_msghdr, flags),
+                         &zero_fl, sizeof zero_fl);
+    return l_ret(tf, rr);
+  }
   int nl = linux_netlink_is(p, fd);
   struct k_msghdr mh;
   if (nl && l_copy_from_user(p, &mh, umsg, sizeof mh) != 0) return l_ret(tf, -EFAULT);
@@ -1382,28 +1548,14 @@ static int l_fd_openat(struct process *p, struct trap_frame *tf) {
 
   int kflags = l_open_flags_to_kernel(flags) & ~L_O_CLOEXEC;
 
-  /* /proc/self/fd/N: re-open the file the fd names.  Measured shape:
-     openat(AT_FDCWD, "/proc/self/fd/13", O_RDONLY|O_NOCTTY|O_CLOEXEC) -> a
-     fresh fd on the same file, read from offset 0.  Disabled under chroot
-     unless /proc/self/fd itself lies inside the chroot root. */
+  /* /proc/self/fd/N: re-open the file the fd names with an independent open
+     file description and new open_flags (e.g. Chrome O_TMPFILE/memfd ->
+     open("/proc/self/fd/N", O_RDONLY|O_CLOEXEC)).  Disabled under chroot
+     unless resolved via a pre-chroot capability dirfd. */
   int self_fd = -1;
   if (!chrooted && l_parse_self_fd(p, path, &self_fd)) {
-    char target[VFS_PATH_MAX];
-    int rr = file_path_of(p, self_fd, target, sizeof target);
-    if (rr == -EBADF) return l_ret(tf, -ENOENT); /* Linux: no such fd */
-    int nfd;
-    if (rr == 0 && target[0] == '/') {
-      nfd = file_open(p, target, kflags);
-    } else {
-      /* Nameless fd (pipe, socket, memfd, console — e.g. bash process
-         substitution opening /dev/fd/63): duplicate the open description. */
-      nfd = file_dup(p, self_fd);
-      if (nfd < 0) nfd = -ENOENT;
-    }
-    if (nfd < 0) return l_ret(tf, nfd);
-    if (flags & L_O_CLOEXEC)
-      (void)file_fcntl(p, nfd, K_F_SETFD, K_FD_CLOEXEC);
-    return l_ret(tf, nfd);
+    return l_ret(tf, file_reopen_fd(p, self_fd, kflags,
+                                    (flags & L_O_CLOEXEC) != 0));
   }
 
   /* vfs_clean() truncates at 255 characters, so a longer name would silently
@@ -1413,15 +1565,18 @@ static int l_fd_openat(struct process *p, struct trap_frame *tf) {
   if (len >= 255) return l_ret(tf, -ENAMETOOLONG);
 
   char abs[VFS_PATH_MAX];
+  char cap_dir[VFS_PATH_MAX];
   if (chrooted) {
     int cr = linux_ns_resolve_path(p, dirfd, path, abs, sizeof abs);
     if (cr != 0) return l_ret(tf, cr);
+    linux_ns_cap_dirfd_begin(p, dirfd, path, cap_dir, sizeof cap_dir);
   } else {
     if (vfs_abs_path(path, abs, sizeof abs) != 0)
       return l_ret(tf, -ENAMETOOLONG);
   }
 
   int fd = file_open(p, abs, kflags);
+  if (chrooted) linux_ns_cap_dirfd_end(p);
   /* M6/L31: the engine's ScriptingAssemblies.json read is a NATIVE Unity
      path and its failure silently empties the assembly list.  One row here
      says whether the open happened and with which flags. */

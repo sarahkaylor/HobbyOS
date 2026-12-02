@@ -418,6 +418,24 @@ static void test_chroot_escape_prevention(void) {
   CHECK_EQ(lns_chroot_strip("/tmp/jail", "/tmp/jail/sub/dir", out, sizeof(out)),
            0, "getcwd strip succeeds for /sub/dir");
   CHECK_STREQ(out, "/sub/dir", "getcwd strip returns '/sub/dir'");
+
+  /* Pre-chroot capability dirfd (Chrome Zygote open("/proc") before chroot) */
+  CHECK_EQ(lns_chroot_resolve_dirfd("/proc/self/fdinfo", "/proc", "self/fd",
+                                    out, sizeof(out)),
+           0, "cap dirfd /proc + 'self/fd' resolves");
+  CHECK_STREQ(out, "/proc/self/fd", "cap dirfd /proc + 'self/fd' -> /proc/self/fd");
+  CHECK_EQ(lns_chroot_resolve_dirfd("/proc/self/fdinfo", "/proc", "self/task",
+                                    out, sizeof(out)),
+           0, "cap dirfd /proc + 'self/task' resolves");
+  CHECK_STREQ(out, "/proc/self/task", "cap dirfd /proc + 'self/task' -> /proc/self/task");
+  CHECK_EQ(lns_chroot_resolve_dirfd("/proc/self/fdinfo", "/proc", "../etc/passwd",
+                                    out, sizeof(out)),
+           -ENOENT, "NEG: cap dirfd /proc refuses '..' escaping above dirfd");
+  CHECK_EQ(lns_chroot_resolve_dirfd("/proc/self/fdinfo", "/proc", "/etc/passwd",
+                                    out, sizeof(out)),
+           0, "NEG: cap dirfd absolute '/etc/passwd' stays confined in chroot");
+  CHECK_STREQ(out, "/proc/self/fdinfo/etc/passwd",
+              "NEG: cap dirfd absolute '/etc/passwd' -> /proc/self/fdinfo/etc/passwd");
 }
 
 /* ========================================================================= */

@@ -210,12 +210,20 @@ void mmu_init_core(void) {
       "isb\n"
   );
 
-  // 7. Enable MMU + Data/Instruction Caches in SCTLR_EL1 (M|C|I)
+  // 7. Enable MMU + Data/Instruction Caches + EL0 cache-maint/CTR/DC ZVA in SCTLR_EL1
+  //    (UCT|UCI|DZE are required by Linux AArch64 userland & V8 JIT __clear_cache)
   uint64_t sctlr;
   __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
-  sctlr |= (1ULL << 0) | (1ULL << 2) | (1ULL << 12); // M, C, I
+  sctlr |= (1ULL << 0) | (1ULL << 2) | (1ULL << 12) | // M, C, I
+           (1ULL << 14) | (1ULL << 15) | (1ULL << 26); // DZE, UCT, UCI
   sctlr &= ~(1ULL << 1); // Ensure strict alignment checking 'A' is disabled
   __asm__ volatile("msr sctlr_el1, %0" : : "r"(sctlr));
+
+  // Allow EL0 access to physical/virtual generic counter (CNTFRQ/CNTPCT/CNTVCT)
+  uint64_t cntkctl;
+  __asm__ volatile("mrs %0, cntkctl_el1" : "=r"(cntkctl));
+  cntkctl |= (1ULL << 0) | (1ULL << 1); // EL0PCTEN | EL0VCTEN
+  __asm__ volatile("msr cntkctl_el1, %0" : : "r"(cntkctl));
 
   // Sync and invalidate TLB once more with MMU enabled
   __asm__ volatile(

@@ -460,7 +460,10 @@ int linux_procfs_is_file(struct process *cur, const char *path, int open_flags) 
   if (!path || path[0] != '/') return 0;
   if (pf_resolv_intercept(path, open_flags)) return 1;
   if (pf_streq(path, "/proc/stat") || pf_streq(path, "/proc/meminfo") ||
-      pf_streq(path, "/proc/filesystems"))
+      pf_streq(path, "/proc/filesystems") ||
+      pf_streq(path, "/proc/sys/fs/inotify/max_user_watches") ||
+      pf_streq(path, "/proc/sys/fs/inotify/max_user_instances") ||
+      pf_streq(path, "/proc/sys/fs/inotify/max_queued_events"))
     return 1;
   struct process *t = 0;
   const char *rest = 0;
@@ -506,6 +509,8 @@ int linux_procfs_is_pid_maps(struct process *cur, const char *path) {
 
 int linux_procfs_is_dir(struct process *cur, const char *path) {
   if (!path || path[0] != '/') return 0;
+  if (pf_streq(path, "/proc/sys/fs") || pf_streq(path, "/proc/sys/fs/inotify"))
+    return 1;
   struct process *t = 0;
   const char *rest = 0;
   if (!pf_parse_proc_pid(cur, path, &t, &rest)) return 0;
@@ -533,6 +538,15 @@ int linux_procfs_read(struct process *cur, struct file *f, char *ubuf,
     len = pf_render_meminfo(tmp, (int)sizeof tmp);
   } else if (pf_streq(path, "/proc/filesystems")) {
     len = pf_render_filesystems(tmp, (int)sizeof tmp);
+  } else if (pf_streq(path, "/proc/sys/fs/inotify/max_user_watches")) {
+    len = 0;
+    pf_s(tmp, &len, (int)sizeof tmp, "524288\n");
+  } else if (pf_streq(path, "/proc/sys/fs/inotify/max_user_instances")) {
+    len = 0;
+    pf_s(tmp, &len, (int)sizeof tmp, "1024\n");
+  } else if (pf_streq(path, "/proc/sys/fs/inotify/max_queued_events")) {
+    len = 0;
+    pf_s(tmp, &len, (int)sizeof tmp, "16384\n");
   } else {
     struct process *t = 0;
     const char *rest = 0;

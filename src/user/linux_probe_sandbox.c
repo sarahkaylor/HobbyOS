@@ -649,6 +649,77 @@ static void test_s4_s5_s6_layer1_clone_and_chroot(void) {
   check(got_eof, "S4 NEG: PID-1 exit cascades SIGKILL to namespace grandchild (pipe EOF)");
 }
 
+static int drop_fs_helper_fn(void *arg) {
+  (void)arg;
+  if (chroot("/proc/self/fdinfo") != 0) _exit(2);
+  if (chdir("/") != 0) _exit(3);
+  _exit(0);
+}
+
+static int s6b_zygote_fn(void *arg) {
+  (void)arg;
+  int ok = 1;
+  /* 1. /proc/self/ns/{user,pid,net} & /proc/self/task st_nlink >= 3 */
+  if (access("/proc/self/ns/user", F_OK) != 0 ||
+      access("/proc/self/ns/pid", F_OK) != 0 ||
+      access("/proc/self/ns/net", F_OK) != 0)
+    ok = 0;
+  struct stat tst;
+  if (stat("/proc/self/task", &tst) != 0 || tst.st_nlink < 3) ok = 0;
+
+  /* 2. Open capability proc_fd before Credentials::DropFileSystemAccess */
+  int proc_fd = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (proc_fd < 0) ok = 0;
+
+  /* 3. Chrome Credentials::DropFileSystemAccess exact CLONE_FS vfork helper */
+  static char hstack[32768];
+  int hflags = CLONE_VM | CLONE_VFORK | CLONE_FS | CLONE_UNTRACED | SIGCHLD;
+  pid_t hp = clone(drop_fs_helper_fn, hstack + sizeof(hstack), hflags, NULL);
+  int hst = 0;
+  if (!(hp > 0 && waitpid(hp, &hst, 0) == hp && WIFEXITED(hst) &&
+        WEXITSTATUS(hst) == 0)) {
+    ok = 0;
+  }
+
+  /* 4. Parent must now be chrooted in /proc/self/fdinfo with cwd "/" */
+  char cwd[64] = {0};
+  if (!getcwd(cwd, sizeof(cwd)) || strcmp(cwd, "/") != 0) ok = 0;
+  errno = 0;
+  if (!(access("/proc", F_OK) == -1 && errno == ENOENT)) ok = 0;
+
+  /* 5. Chrome ProcUtil::CountOpenFds + HasOpenDirectory via pre-chroot proc_fd */
+  if (proc_fd >= 0) {
+    int sfd = openat(proc_fd, "self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (sfd < 0) {
+      ok = 0;
+    } else {
+      char fdname[16];
+      snprintf(fdname, sizeof(fdname), "%d", proc_fd);
+      struct stat fst;
+      if (fstatat(sfd, fdname, &fst, 0) != 0 || !S_ISDIR(fst.st_mode)) ok = 0;
+      close(sfd);
+    }
+    /* NEGATIVE: cannot escape above proc_fd via ../ */
+    errno = 0;
+    int esc = openat(proc_fd, "../etc/passwd", O_RDONLY);
+    if (esc >= 0) { close(esc); ok = 0; }
+    else if (errno != ENOENT) ok = 0;
+    close(proc_fd);
+  }
+  _exit(ok ? 0 : 1);
+}
+
+static void test_s6b_chrome_zygote_drop_fs_and_proc_fd(void) {
+  static char zstack[65536];
+  int flags = CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | SIGCHLD;
+  pid_t pid = clone(s6b_zygote_fn, zstack + sizeof(zstack), flags, NULL);
+  int st = 0;
+  int ok = (pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) &&
+            WEXITSTATUS(st) == 0);
+  check(ok,
+        "S6b Chrome Zygote CLONE_FS DropFileSystemAccess + /proc/self/ns/* + /proc/self/task nlink>=3 + cap proc_fd");
+}
+
 /* ---- S7: Seccomp-BPF probes, ERRNO, TRAP->SIGSYS rewrite, KILL, STRICT -- */
 
 static volatile int g_sigsys_hits = 0;
@@ -882,6 +953,7 @@ int main(void) {
   test_s1_s2_cred_and_status();
   test_s3_userns();
   test_s4_s5_s6_layer1_clone_and_chroot();
+  test_s6b_chrome_zygote_drop_fs_and_proc_fd();
   test_s7_seccomp_bpf();
 
   int rc = (g_fail == 0) ? 0 : 1;

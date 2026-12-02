@@ -674,6 +674,14 @@ static int fs_streq(const char *a, const char *b) {
   return *a == '\0' && *b == '\0';
 }
 
+static int fs_has_prefix(const char *s, const char *p) {
+  if (!s || !p) return 0;
+  while (*p) {
+    if (*s++ != *p++) return 0;
+  }
+  return 1;
+}
+
 static void fs_copy_path(char *dst, const char *src) {
   int i = 0;
   if (src)
@@ -862,6 +870,21 @@ static int proc_sysfs_render(const char *path, char *out, int cap) {
         out[n] = '\0';
         return n;
       }
+      if (fs_streq(r, "/regs/identification/midr_el1")) {
+        pi_s(out, &n, cap, "0x00000000410fd034\n");
+        out[n] = '\0';
+        return n;
+      }
+      if (fs_streq(r, "/cpufreq/cpuinfo_max_freq")) {
+        pi_s(out, &n, cap, "2400000\n");
+        out[n] = '\0';
+        return n;
+      }
+      if (fs_streq(r, "/cpufreq/cpuinfo_min_freq")) {
+        pi_s(out, &n, cap, "600000\n");
+        out[n] = '\0';
+        return n;
+      }
       const char *after_idx = 0;
       uint32_t cidx = 0;
       if (pi_prefix(r, "/cache/index", &after_idx) &&
@@ -872,6 +895,7 @@ static int proc_sysfs_render(const char *path, char *out, int cap) {
         static const char *const c_typ[4]  = {"Data\n", "Instruction\n", "Unified\n", "Unified\n"};
         static const char *const c_sz[4]   = {"32K\n", "32K\n", "1024K\n", "32768K\n"};
         static const char *const c_ways[4] = {"8\n", "8\n", "8\n", "16\n"};
+        static const char *const c_sets[4] = {"64\n", "64\n", "2048\n", "32768\n"};
         if (fs_streq(leaf, "level")) {
           pi_s(out, &n, cap, c_lvl[cidx]);
         } else if (fs_streq(leaf, "type")) {
@@ -882,6 +906,10 @@ static int proc_sysfs_render(const char *path, char *out, int cap) {
           pi_s(out, &n, cap, "64\n");
         } else if (fs_streq(leaf, "ways_of_associativity")) {
           pi_s(out, &n, cap, c_ways[cidx]);
+        } else if (fs_streq(leaf, "number_of_sets")) {
+          pi_s(out, &n, cap, c_sets[cidx]);
+        } else if (fs_streq(leaf, "physical_line_partition")) {
+          pi_s(out, &n, cap, "1\n");
         } else if (fs_streq(leaf, "shared_cpu_map")) {
           pi_hex_mask(out, &n, cap, cidx < 3u ? (1u << cid) : all_mask);
           pi_s(out, &n, cap, "\n");
@@ -939,7 +967,9 @@ static int proc_info_is_dir(const char *path) {
   uint32_t cid = 0, cidx = 0;
   if (pi_prefix(path, "/sys/devices/system/cpu/cpu", &r) &&
       pi_parse_u32(r, &cid, &r) && cid < proc_cpu_count()) {
-    if (r[0] == '\0' || fs_streq(r, "/topology") || fs_streq(r, "/cache"))
+    if (r[0] == '\0' || fs_streq(r, "/topology") || fs_streq(r, "/cache") ||
+        fs_streq(r, "/regs") || fs_streq(r, "/regs/identification") ||
+        fs_streq(r, "/cpufreq"))
       return 1;
     const char *idxp = 0;
     if (pi_prefix(r, "/cache/index", &idxp) &&
@@ -950,10 +980,10 @@ static int proc_info_is_dir(const char *path) {
 }
 
 static int proc_cpuinfo_block(uint32_t idx, uint32_t ncpu, char *out, int cap) {
+#if defined(__x86_64__)
   char vendor[16];
   char brand[52];
   uint32_t family = 6, model = 0, stepping = 0, mhz = 3000;
-#if defined(__x86_64__)
   uint32_t a, b, c, d;
   __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0u));
   *(uint32_t *)(vendor + 0) = b;
@@ -990,16 +1020,6 @@ static int proc_cpuinfo_block(uint32_t idx, uint32_t ncpu, char *out, int cap) {
   extern uint64_t timer_tsc_per_ms(void);
   uint64_t tpm = timer_tsc_per_ms();
   if (tpm >= 100000u) mhz = (uint32_t)(tpm / 1000u);
-#else
-  const char *v = "ARM";
-  int k = 0;
-  while (v[k]) { vendor[k] = v[k]; k++; }
-  vendor[k] = '\0';
-  const char *fb = "Cortex-A53";
-  k = 0;
-  while (fb[k]) { brand[k] = fb[k]; k++; }
-  brand[k] = '\0';
-#endif
   const char *btrim = brand;
   while (*btrim == ' ') btrim++;
 
@@ -1024,6 +1044,22 @@ static int proc_cpuinfo_block(uint32_t idx, uint32_t ncpu, char *out, int cap) {
   pi_s(out, &n, cap, "clflush size\t: 64\ncache_alignment\t: 64\naddress sizes\t: 48 bits physical, 48 bits virtual\n\n");
   out[n] = '\0';
   return n;
+#else
+  (void)ncpu;
+  /* Authentic Linux AArch64 /proc/cpuinfo (required by Chrome ARM64 cpuinfo
+     / XNNPACK / TFLite initialization, which parses CPU implementer & part). */
+  int n = 0;
+  pi_s(out, &n, cap, "processor\t: "); pi_u(out, &n, cap, idx); pi_s(out, &n, cap, "\n");
+  pi_s(out, &n, cap, "BogoMIPS\t: 125.00\n");
+  pi_s(out, &n, cap, "Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 cpuid\n");
+  pi_s(out, &n, cap, "CPU implementer\t: 0x41\n");
+  pi_s(out, &n, cap, "CPU architecture: 8\n");
+  pi_s(out, &n, cap, "CPU variant\t: 0x0\n");
+  pi_s(out, &n, cap, "CPU part\t: 0xd03\n");
+  pi_s(out, &n, cap, "CPU revision\t: 4\n\n");
+  out[n] = '\0';
+  return n;
+#endif
 }
 
 static int file_read_procinfo(struct process *cur, struct file *f, char *ubuf,
@@ -2914,9 +2950,17 @@ int file_stat_fd(struct process *p, int fd, struct k_stat *st, int *errp) {
     return 0;
   }
   case FILE_TYPE_PROCFD:
-  case FILE_TYPE_PROCTASK:
     k_stat_fill(st, K_DEV_PROCFS, (unsigned long)g_fd + 1, K_S_IFDIR | 0555, 0);
     return 0;
+  case FILE_TYPE_PROCTASK: {
+    k_stat_fill(st, K_DEV_PROCFS, (unsigned long)g_fd + 1, K_S_IFDIR | 0555, 0);
+    struct process *tg = (f->proctask.target_pid > 0 && f->proctask.target_pid < MAX_PROCESSES)
+                             ? process_get_pcb(f->proctask.target_pid)
+                             : 0;
+    int nl = (tg && tg->live_threads > 0) ? (2 + tg->live_threads) : 3;
+    st->st_nlink = (uint32_t)nl;
+    return 0;
+  }
   case FILE_TYPE_CONSOLE:
     k_stat_fill(st, K_DEV_DEVFS, 1, K_S_IFCHR | 0644, 0);
     st->st_rdev = K_RDEV_CONSOLE;
@@ -3236,6 +3280,14 @@ int file_stat_path_ex(struct process *p, const char *path, int follow,
   }
   if (proc_info_is_dir(path) || linux_procfs_is_dir(p, path)) {
     k_stat_fill(st, K_DEV_PROCFS, 5, K_S_IFDIR | 0555, 0);
+    int tgrp_pid = 0;
+    if (linux_procfs_is_task_dir(p, path, &tgrp_pid)) {
+      struct process *tg = (tgrp_pid > 0 && tgrp_pid < MAX_PROCESSES)
+                               ? process_get_pcb(tgrp_pid)
+                               : 0;
+      int nl = (tg && tg->live_threads > 0) ? (2 + tg->live_threads) : 3;
+      st->st_nlink = (uint32_t)nl;
+    }
     return 0;
   }
   /* Virtual /dev/fd -> /proc/self/fd and /dev/stdin|stdout|stderr symlinks. */
@@ -3334,6 +3386,55 @@ int file_stat_path_ex(struct process *p, const char *path, int follow,
       fs_streq(path, "/proc/self/fd")) {
     k_stat_fill(st, K_DEV_PROCFS, 2, K_S_IFDIR | 0555, 0);
     return 0;
+  }
+  /* /proc/self/fd/<N>, /dev/fd/<N>, /proc/<own-vpid>/fd/<N>:
+     stat/fstatat(follow=1) follows the fd link (Chrome ProcUtil::HasOpenDirectory
+     calls fstatat(dirfd, "<N>", &st, 0) on every entry of /proc/self/fd);
+     lstat(follow=0) reports S_IFLNK. */
+  {
+    const char *fd_num = 0;
+    if (fs_has_prefix(path, "/proc/self/fd/")) {
+      fd_num = path + 14;
+    } else if (fs_has_prefix(path, "/dev/fd/")) {
+      fd_num = path + 8;
+    } else if (fs_has_prefix(path, "/proc/") && path[6] >= '1' && path[6] <= '9') {
+      const char *q = path + 6;
+      uint32_t pidv = 0;
+      while (*q >= '0' && *q <= '9' && pidv < 100000u) {
+        pidv = pidv * 10u + (uint32_t)(*q - '0');
+        q++;
+      }
+      if (fs_has_prefix(q, "/fd/") && p) {
+        extern int linux_ns_getpid(struct process *p) __attribute__((weak));
+        int own_pid = linux_ns_getpid ? linux_ns_getpid(p)
+                                      : (process_group(p) ? process_group(p)->pid : p->pid);
+        if ((int)pidv == own_pid) fd_num = q + 4;
+      }
+    }
+    if (fd_num && *fd_num >= '0' && *fd_num <= '9') {
+      const char *q = fd_num;
+      unsigned fdv = 0;
+      int valid = 1;
+      while (*q) {
+        if (*q < '0' || *q > '9' || fdv > 100000u) { valid = 0; break; }
+        fdv = fdv * 10u + (unsigned)(*q - '0');
+        q++;
+      }
+      if (valid) {
+        struct k_stat fst;
+        int ferr = 0;
+        if (file_stat_fd(p, (int)fdv, &fst, &ferr) != 0) {
+          *errp = ENOENT;
+          return -1;
+        }
+        if (follow) {
+          *st = fst;
+        } else {
+          k_stat_fill(st, K_DEV_PROCFS, 4096u + (uint32_t)fdv, K_S_IFLNK | 0700, 64);
+        }
+        return 0;
+      }
+    }
   }
   if (fs_streq(path, "/proc/self/exe") || fs_streq(path, "/proc/self/cwd") ||
       fs_streq(path, "/proc/self/root")) {
@@ -3545,6 +3646,80 @@ int file_close(struct process *cur, int fd) {
 /* dup(fd): the lowest unused user fd now refers to the same open file. */
 int file_dup(struct process *cur, int fd) {
   return file_dup_min(cur, fd, FD_STDIO_FIRST);
+}
+
+/* Re-open an existing open fd via /proc/self/fd/<fd> with a fresh file
+ * description and independent open_flags (O_RDONLY / O_RDWR) & cursor.
+ * Critical for Chrome PlatformSharedMemoryRegion::CreateWritable(), which
+ * creates an O_TMPFILE/unlinked /dev/shm or memfd handle O_RDWR and then calls
+ * open("/proc/self/fd/<fd>", O_RDONLY|O_CLOEXEC) to obtain a read-only fd
+ * verified by fcntl(F_GETFL) & O_ACCMODE == O_RDONLY. */
+int file_reopen_fd(struct process *cur, int fd, int kflags, int cloexec) {
+  cur = process_group(cur);
+  if (!cur || fd < 0 || fd >= MAX_OPEN_FDS) return -ENOENT;
+  int g_fd = cur->open_fds[fd];
+  if (g_fd < 0 || g_fd >= MAX_GLOBAL_FILES) return -ENOENT;
+  struct file *orig = gfile(g_fd);
+  FS_SLOT_CHECK(orig);
+  if (orig->type == FILE_TYPE_EMPTY || orig->type == FILE_TYPE_UNINIT)
+    return -ENOENT;
+  if (orig->type == FILE_TYPE_MEMFD) {
+    struct file *nf = file_alloc();
+    if (!nf) return -ENFILE;
+    ylock_acquire(&orig->lock);
+    struct vm_object *o = orig->memfd.obj;
+    if (o) vm_object_ref(o);
+    int mfl = orig->memfd.mfd_flags;
+    ylock_release(&orig->lock);
+    if (!o) {
+      nf->type = FILE_TYPE_EMPTY;
+      nf->ref_count = 0;
+      return -ENOENT;
+    }
+    nf->type = FILE_TYPE_MEMFD;
+    nf->memfd.obj = o;
+    nf->memfd.mfd_flags = mfl;
+    nf->memfd.cursor = 0;
+    nf->open_flags = (uint32_t)kflags;
+    int ufd = fd_install_cloexec(cur, nf, cloexec);
+    if (ufd < 0) {
+      nf->type = FILE_TYPE_EMPTY;
+      nf->ref_count = 0;
+      vm_object_unref(o);
+      return -EMFILE;
+    }
+    return ufd;
+  }
+  if (orig->type == FILE_TYPE_TMPFS || orig->type == FILE_TYPE_TMPFSDIR) {
+    struct file *nf = file_alloc();
+    if (!nf) return -ENFILE;
+    int rc = tmpfs_reopen(orig, kflags, nf);
+    if (rc != 0) {
+      nf->type = FILE_TYPE_EMPTY;
+      nf->ref_count = 0;
+      return rc;
+    }
+    int ufd = fd_install_cloexec(cur, nf, cloexec);
+    if (ufd < 0) {
+      tmpfs_close(nf);
+      nf->type = FILE_TYPE_EMPTY;
+      nf->ref_count = 0;
+      return -EMFILE;
+    }
+    return ufd;
+  }
+  char target[VFS_PATH_MAX];
+  int rr = file_path_of(cur, fd, target, sizeof target);
+  int nfd;
+  if (rr == 0 && target[0] == '/') {
+    nfd = file_open(cur, target, kflags);
+  } else {
+    nfd = file_dup(cur, fd);
+    if (nfd < 0) nfd = -ENOENT;
+  }
+  if (nfd >= 0 && cloexec)
+    (void)file_fcntl(cur, nfd, K_F_SETFD, K_FD_CLOEXEC);
+  return nfd;
 }
 
 /* C1-k5: F_DUPFD semantics -- the lowest unused fd >= minfd (never below
@@ -5535,11 +5710,15 @@ int file_recvmsg(struct process *p, int fd, uint64_t umsg, int flags) {
 
   /* Control buffer: reserve CMSG_SPACE(12) = 32 bytes for SCM_CREDENTIALS
    * first when SO_PASSCRED is enabled, then compute how many whole fds fit in
-   * the remaining buffer. */
+   * the remaining buffer.  Clamp large caller-provided buffers (e.g. Chrome
+   * Mojo ChannelPosix CMSG_SPACE(128*sizeof(int)) = 528 B) to K_IPC_CTRL_MAX
+   * rather than rejecting with -EINVAL: Linux treats msg_controllen as a max
+   * capacity and writes back the actual emitted cmsg bytes. */
   uint32_t maxfds = 0;
   if (msg.control != 0 && msg.controllen > 0) {
-    if (msg.controllen > K_IPC_CTRL_MAX) return -EINVAL;
-    uint32_t avail_for_fds = (uint32_t)msg.controllen;
+    uint32_t avail_for_fds = (msg.controllen > K_IPC_CTRL_MAX)
+                                 ? K_IPC_CTRL_MAX
+                                 : (uint32_t)msg.controllen;
     if (want_cred) {
       uint32_t cspace = ipc_cmsg_cred_space();
       avail_for_fds = (avail_for_fds >= cspace) ? (avail_for_fds - cspace) : 0;

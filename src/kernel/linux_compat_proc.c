@@ -380,15 +380,20 @@ static int l_stat_path_at_ex(struct process *p, int dirfd, uint64_t upath,
   int r = l_copy_cstr(p, path, upath, sizeof path);
   if (r != 0) return r;
   char abs[VFS_PATH_MAX];
+  char cap_dir[VFS_PATH_MAX];
   const char *use_path = path;
-  if (linux_ns_has_chroot(p) || (dirfd != L_AT_FDCWD && path[0] != '/')) {
+  int chrooted = linux_ns_has_chroot(p);
+  if (chrooted || (dirfd != L_AT_FDCWD && path[0] != '/')) {
     r = linux_ns_resolve_path(p, dirfd, path, abs, sizeof abs);
     if (r != 0) return r;
     use_path = abs;
   }
   struct k_stat ks;
   int err = 0;
-  if (file_stat_path_ex(p, use_path, follow_links, &ks, &err) != 0)
+  if (chrooted) linux_ns_cap_dirfd_begin(p, dirfd, path, cap_dir, sizeof cap_dir);
+  int sr = file_stat_path_ex(p, use_path, follow_links, &ks, &err);
+  if (chrooted) linux_ns_cap_dirfd_end(p);
+  if (sr != 0)
     return -(err ? err : EIO);
   l_stat_fill(&ks, o);
   return 0;
@@ -528,7 +533,7 @@ static int l_readlink_target(struct process *p, const char *path, char *out,
   char buf[VFS_PATH_MAX]; /* cp/exec: an fd's path is a whole VFS path */
   int fd = -1;
 
-  if (linux_ns_has_chroot(p)) return 0;
+  if (linux_ns_has_chroot(p) && !linux_ns_chroot_allows(p, path)) return 0;
 
   if (l_streq(path, "/dev/fd")) {
     src = "/proc/self/fd";
@@ -626,10 +631,16 @@ static int l_readlink_target(struct process *p, const char *path, char *out,
 
 static int l_readlink_at(struct process *p, int dirfd, uint64_t upath,
                          uint64_t ubuf, int64_t bufsz) {
+  char raw[VFS_PATH_MAX];
+  int rr = l_copy_cstr(p, raw, upath, sizeof raw);
+  if (rr != 0) return rr;
   char abs[VFS_PATH_MAX];
   int r = l_resolve_at_path(p, dirfd, upath, abs, sizeof abs);
   if (r != 0) return r;
   if (bufsz <= 0) return -EINVAL;
+  char cap_dir[VFS_PATH_MAX];
+  int chrooted = linux_ns_has_chroot(p);
+  if (chrooted) linux_ns_cap_dirfd_begin(p, dirfd, raw, cap_dir, sizeof cap_dir);
   char target[VFS_PATH_MAX];
   uint64_t tcap = (uint64_t)bufsz < sizeof target ? (uint64_t)bufsz : sizeof target;
   int n = l_readlink_target(p, abs, target, tcap);
@@ -657,16 +668,23 @@ static int l_readlink_at(struct process *p, int dirfd, uint64_t upath,
        chroot-aware host path `abs` before falling back to -EINVAL/-ENOENT. */
     int vr = vfs_readlink(abs, target, (int)tcap);
     if (vr > 0) {
+      if (chrooted) linux_ns_cap_dirfd_end(p);
       if (l_copy_to_user(p, ubuf, target, (uint64_t)vr) != 0) return -EFAULT;
       return vr;
     }
-    if (vr < 0 && vr != -EINVAL) return vr;
+    if (vr < 0 && vr != -EINVAL) {
+      if (chrooted) linux_ns_cap_dirfd_end(p);
+      return vr;
+    }
     struct k_stat ks;
     int err = 0;
-    if (file_stat_path_ex(p, abs, 0, &ks, &err) != 0)
+    int sr = file_stat_path_ex(p, abs, 0, &ks, &err);
+    if (chrooted) linux_ns_cap_dirfd_end(p);
+    if (sr != 0)
       return -(err ? err : ENOENT);
     return -EINVAL;
   }
+  if (chrooted) linux_ns_cap_dirfd_end(p);
   if (n < 0) return n;
   if (l_copy_to_user(p, ubuf, target, (uint64_t)n) != 0) return -EFAULT;
   return n;
@@ -1348,8 +1366,10 @@ static int l_access_common(struct process *p, int dirfd, uint64_t upath,
     }
   }
   char abs[VFS_PATH_MAX];
+  char cap_dir[VFS_PATH_MAX];
   const char *use_path = path;
-  if (linux_ns_has_chroot(p) || (dirfd != L_AT_FDCWD && path[0] != '/')) {
+  int chrooted = linux_ns_has_chroot(p);
+  if (chrooted || (dirfd != L_AT_FDCWD && path[0] != '/')) {
     r = linux_ns_resolve_path(p, dirfd, path, abs, sizeof abs);
     if (r != 0) return r;
     use_path = abs;
@@ -1359,7 +1379,10 @@ static int l_access_common(struct process *p, int dirfd, uint64_t upath,
   int follow = !(flags & L_AT_SYMLINK_NOFOLLOW);
   struct k_stat ks;
   int err = 0;
-  if (file_stat_path_ex(p, use_path, follow, &ks, &err) != 0)
+  if (chrooted) linux_ns_cap_dirfd_begin(p, dirfd, path, cap_dir, sizeof cap_dir);
+  int sr = file_stat_path_ex(p, use_path, follow, &ks, &err);
+  if (chrooted) linux_ns_cap_dirfd_end(p);
+  if (sr != 0)
     return -(err ? err : ENOENT);
   return linux_cred_check_perm(p, &ks, mode, use_real_ids);
 }

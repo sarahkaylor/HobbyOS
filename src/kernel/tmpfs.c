@@ -872,6 +872,42 @@ out:
   return rc;
 }
 
+int tmpfs_reopen(struct file *orig, int flags, struct file *nf) {
+  if (!orig || !nf || !T) return -ENOENT;
+  t_lock_acquire();
+  int idx = t_file_node(orig);
+  if (idx < 0) {
+    t_lock_release();
+    return -ENOENT;
+  }
+  struct tnode *n = &T[idx];
+  int acc = flags & T_O_ACCMODE;
+  if (n->type == TMPFS_T_DIR) {
+    if (acc != 0) {
+      t_lock_release();
+      return -EISDIR;
+    }
+  } else if (flags & T_O_DIRECTORY) {
+    t_lock_release();
+    return -ENOTDIR;
+  }
+  if (n->type == TMPFS_T_REG && (flags & T_O_TRUNC) && acc != 0) {
+    int rc = t_resize(n, 0);
+    if (rc) {
+      t_lock_release();
+      return rc;
+    }
+  }
+  t_bind_file(nf, idx, flags & ~(T_O_TMPFILE_BIT | T_O_DIRECTORY));
+  for (int i = 0; i < VFS_PATH_MAX; i++) {
+    nf->path[i] = orig->path[i];
+    if (!orig->path[i]) break;
+  }
+  nf->vfs_mnt = orig->vfs_mnt;
+  t_lock_release();
+  return 0;
+}
+
 void tmpfs_close(struct file *f) {
   if (!T) return;
   t_lock_acquire();

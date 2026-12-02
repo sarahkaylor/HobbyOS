@@ -137,6 +137,7 @@ struct linux_ns_prealloc {
   int want_user;
   int want_pid;
   int want_net;
+  int share_fs;
   int user_ns_id;
   int pid_ns_id;
   int net_ns_id;
@@ -192,6 +193,10 @@ int linux_ns_chroot_symlink(struct process *p, const char *link_host_path,
                             const char *link_target, char *host_out, int cap);
 int linux_ns_strip_chroot(struct process *p, const char *host_abs, char *out,
                           int cap);
+void linux_ns_sync_fs_cwd(struct process *p, const char *new_cwd);
+void linux_ns_cap_dirfd_begin(struct process *p, int dirfd,
+                              const char *user_path, char *buf, int cap);
+void linux_ns_cap_dirfd_end(struct process *p);
 
 /* Virtual /proc sandbox files (status, uid_map, gid_map, setgroups, /proc/sys). */
 int linux_compat_procfs_is_file(struct process *p, const char *path);

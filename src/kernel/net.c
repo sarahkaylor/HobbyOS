@@ -4169,6 +4169,48 @@ int net_socket_recv(struct socket_pcb* pcb, void* buf, uint32_t len) {
   return (int)to_read;
 }
 
+int net_socket_recv_peek(struct socket_pcb* pcb, void* buf, uint32_t len, int nonblock) {
+  if (!pcb || !pcb->in_use) return -EBADF;
+  if (!pcb->peer) net_rx_pump();
+  net_socket_tick(pcb);
+
+  uint64_t flags = spinlock_acquire_irqsave(&net_lock);
+  int have_dgram = (pcb->protocol == IP_PROTO_UDP &&
+                    pcb->rx_dgram_head != pcb->rx_dgram_tail);
+  uint32_t avail = have_dgram
+      ? pcb->rx_dgram_len[pcb->rx_dgram_head % SOCKET_RX_DGRAM_MAX]
+      : (pcb->rx_tail - pcb->rx_head);
+  if (avail > 0 && pcb->rx_buf && pcb->rx_buf_size > 0) {
+    uint32_t sz = pcb->rx_buf_size;
+    uint32_t to_read = len < avail ? len : avail;
+    uint32_t head_idx = pcb->rx_head % sz;
+    uint32_t first = sz - head_idx;
+    if (to_read > 0 && buf) {
+      if (first >= to_read) {
+        net_memcpy(buf, (const void *)&pcb->rx_buf[head_idx], to_read);
+      } else {
+        net_memcpy(buf, (const void *)&pcb->rx_buf[head_idx], first);
+        net_memcpy((uint8_t *)buf + first, (const void *)&pcb->rx_buf[0],
+                   to_read - first);
+      }
+    }
+    spinlock_release_irqrestore(&net_lock, flags);
+    return (int)to_read;
+  }
+  int cerr = pcb->connect_err;
+  int tcp_eof = (pcb->protocol == IP_PROTO_TCP) &&
+                (pcb->rx_shutdown || pcb->state == SOCKET_CLOSE_WAIT ||
+                 (pcb->connect_started && pcb->state == SOCKET_CLOSED));
+  int tcp_unconn = (pcb->protocol == IP_PROTO_TCP && !pcb->connect_started &&
+                    !pcb->peer && pcb->state == SOCKET_CLOSED);
+  (void)nonblock;
+  spinlock_release_irqrestore(&net_lock, flags);
+  if (cerr) return -cerr;
+  if (tcp_unconn) return -ENOTCONN;
+  if (tcp_eof) return 0;
+  return -EAGAIN;
+}
+
 int net_socket_recv_timeout(struct socket_pcb* pcb, void* buf, uint32_t len, int timeout_ms) {
   return net_socket_recv_timeout_st(pcb, buf, len, timeout_ms, 0);
 }

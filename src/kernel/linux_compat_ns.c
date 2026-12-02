@@ -486,8 +486,31 @@ int lns_chroot_resolve_dirfd(const char *chroot_root,
   if (!dir_host_path || dir_host_path[0] != '/') return -ENOENT;
   if (lns_root_is_active(chroot_root) &&
       !lns_chroot_contains(chroot_root, dir_host_path)) {
-    /* Refuse to escape chroot via a dirfd opened outside the jail. */
-    return -ENOENT;
+    /* Linux capability-dirfd semantics (e.g. Chrome Zygote holding open
+       proc_fd = open("/proc", O_RDONLY|O_DIRECTORY) before chrooting into
+       /proc/self/fdinfo, then calling openat(proc_fd, "self/fd") and
+       fstatat(proc_fd, "self/task")): allow strict descendant lookup beneath
+       dir_host_path, while rejecting any ".." escaping above dir_host_path. */
+    int depth = 0;
+    const char *s = user_path;
+    while (*s) {
+      while (*s == '/') s++;
+      if (!*s) break;
+      const char *start = s;
+      while (*s && *s != '/') s++;
+      int clen = (int)(s - start);
+      if (clen == 1 && start[0] == '.') continue;
+      if (clen == 2 && start[0] == '.' && start[1] == '.') {
+        if (depth == 0) return -ENOENT;
+        depth--;
+      } else {
+        depth++;
+      }
+    }
+    char vrel[LINUX_NS_PATH_MAX];
+    int rc = lns_join_and_clean("/", user_path, vrel, sizeof(vrel));
+    if (rc != 0) return rc;
+    return lns_prepend_root(dir_host_path, vrel, host_out, cap);
   }
   char vdir[LINUX_NS_PATH_MAX];
   int rc = lns_chroot_strip(chroot_root, dir_host_path, vdir, sizeof(vdir));
@@ -604,6 +627,8 @@ struct lns_chroot_ent {
 
 struct lns_task {
   uint32_t slot_seq;
+  uint32_t fs_group_id;
+  const char *cap_dirfd_root;
   uint8_t initialized;
   uint8_t pid_depth;
   int16_t user_ns_id;
@@ -635,6 +660,7 @@ static struct lns_port_owner g_net_ports[LNS_PORT_TRACK_MAX];
 static uint32_t g_unprivileged_userns_clone = 1;
 static uint32_t g_max_user_namespaces = 15000;
 static uint32_t g_active_user_namespaces = 1;
+static uint32_t g_next_fs_group = 1;
 
 static spinlock_t g_ns_lock;
 static volatile int g_ns_ready;
@@ -727,6 +753,8 @@ static void ns_task_release_locked(struct lns_task *t) {
   if (t->net_ns_id > 0) ns_net_put_locked(t->net_ns_id);
   if (t->chroot_id > 0) ns_chroot_put_locked(t->chroot_id);
   t->initialized = 0;
+  t->fs_group_id = 0;
+  t->cap_dirfd_root = 0;
   t->user_ns_id = 0;
   t->pid_ns_id = 0;
   t->pid_ns_for_children = 0;
@@ -738,6 +766,8 @@ static void ns_task_release_locked(struct lns_task *t) {
 static void ns_task_init_root_locked(struct lns_task *t, int host_pid,
                                      uint32_t seq) {
   t->slot_seq = seq;
+  t->fs_group_id = 0;
+  t->cap_dirfd_root = 0;
   t->initialized = 1;
   t->user_ns_id = 0;
   t->pid_ns_id = 0;
@@ -920,6 +950,7 @@ void linux_ns_on_clone(struct process *creator, struct process *thr) {
     return;
   }
   ct->slot_seq = cseq;
+  ct->fs_group_id = pt->fs_group_id;
   ct->initialized = 1;
   ct->user_ns_id = pt->user_ns_id;
   ct->pid_ns_id = pt->pid_ns_id;
@@ -969,6 +1000,7 @@ void linux_ns_on_exec_transfer(struct process *old_cur,
     lt->pid_ns_for_children = new_pfc;
     lt->net_ns_id = new_net;
     lt->chroot_id = new_chr;
+    lt->fs_group_id = ot->fs_group_id;
   }
   spinlock_release(&g_ns_lock);
 }
@@ -998,6 +1030,8 @@ static int ns_check_clone_privs(struct process *parent, uint64_t clone_flags) {
   int want_user = (clone_flags & L_NS_CLONE_NEWUSER) != 0;
   int want_pid = (clone_flags & L_NS_CLONE_NEWPID) != 0;
   int want_net = (clone_flags & L_NS_CLONE_NEWNET) != 0;
+
+  if (want_user && (clone_flags & L_NS_CLONE_FS)) return -EINVAL;
 
   if (want_user) {
     int in_init = linux_ns_in_init_userns(parent);
@@ -1070,6 +1104,7 @@ int linux_ns_clone_prepare(struct process *parent, uint64_t clone_flags,
   out->want_user = (clone_flags & L_NS_CLONE_NEWUSER) != 0;
   out->want_pid = (clone_flags & L_NS_CLONE_NEWPID) != 0;
   out->want_net = (clone_flags & L_NS_CLONE_NEWNET) != 0;
+  out->share_fs = (clone_flags & L_NS_CLONE_FS) != 0;
   out->user_ns_id = 0;
   out->pid_ns_id = 0;
   out->net_ns_id = 0;
@@ -1206,9 +1241,23 @@ int linux_ns_on_fork_commit(struct process *parent, struct process *child,
     if (ct->net_ns_id > 0) g_net_ns[ct->net_ns_id].refcount++;
   }
 
-  /* 4. Chroot root */
+  /* 4. Chroot root & optional CLONE_FS shared fs_struct group */
   ct->chroot_id = pt->chroot_id;
   if (ct->chroot_id > 0) g_chroots[ct->chroot_id].refcount++;
+  if (pa->share_fs) {
+    struct process *pgrp = process_group(parent);
+    struct lns_task *pgt = (pgrp && pgrp != parent) ? ns_ensure_locked(pgrp) : pt;
+    uint32_t fg = pt->fs_group_id ? pt->fs_group_id : (pgt ? pgt->fs_group_id : 0);
+    if (fg == 0) {
+      fg = g_next_fs_group++;
+      if (fg == 0) fg = g_next_fs_group++;
+    }
+    pt->fs_group_id = fg;
+    if (pgt) pgt->fs_group_id = fg;
+    ct->fs_group_id = fg;
+  } else {
+    ct->fs_group_id = 0;
+  }
 
   pa->consumed = 1;
   pa->valid = 0;
@@ -1717,11 +1766,60 @@ int linux_ns_resolve_path(struct process *p, int dirfd, const char *user_path,
   return lns_chroot_resolve_dirfd(root, dir, user_path, host_abs, cap);
 }
 
+void linux_ns_cap_dirfd_begin(struct process *p, int dirfd,
+                              const char *user_path, char *buf, int cap) {
+  ns_init_once();
+  if (!p || !buf || cap < 2 || dirfd == L_AT_FDCWD || !user_path ||
+      user_path[0] == '/' || !linux_ns_has_chroot(p)) {
+    return;
+  }
+  struct process *grp = process_group(p);
+  struct process *fdo = grp ? grp : p;
+  if (file_fd_is_dir(fdo, dirfd) != 1) return;
+  if (file_path_of(fdo, dirfd, buf, cap) != 0 || buf[0] != '/') return;
+  char root[LINUX_NS_PATH_MAX];
+  linux_ns_get_chroot(p, root, sizeof(root));
+  if (lns_chroot_contains(root, buf)) return;
+  spinlock_acquire(&g_ns_lock);
+  struct lns_task *t = ns_ensure_locked(p);
+  if (t) t->cap_dirfd_root = buf;
+  spinlock_release(&g_ns_lock);
+}
+
+void linux_ns_cap_dirfd_end(struct process *p) {
+  ns_init_once();
+  if (!p) return;
+  int slot = ns_slot_of(p);
+  if (slot < 0) return;
+  spinlock_acquire(&g_ns_lock);
+  if (g_ns_tasks[slot].initialized &&
+      g_ns_tasks[slot].slot_seq == process_slot_seq(slot)) {
+    g_ns_tasks[slot].cap_dirfd_root = 0;
+  }
+  spinlock_release(&g_ns_lock);
+}
+
 int linux_ns_chroot_allows(struct process *p, const char *host_abs) {
   if (!p || !linux_ns_has_chroot(p)) return 1;
   char root[LINUX_NS_PATH_MAX];
   linux_ns_get_chroot(p, root, sizeof(root));
-  return lns_chroot_contains(root, host_abs);
+  if (lns_chroot_contains(root, host_abs)) return 1;
+  int slot = ns_slot_of(p);
+  if (slot >= 0) {
+    char cap_root[LINUX_NS_PATH_MAX];
+    cap_root[0] = '\0';
+    spinlock_acquire(&g_ns_lock);
+    if (g_ns_tasks[slot].initialized &&
+        g_ns_tasks[slot].slot_seq == process_slot_seq(slot) &&
+        g_ns_tasks[slot].cap_dirfd_root &&
+        g_ns_tasks[slot].cap_dirfd_root[0] == '/') {
+      ns_strcpy(cap_root, sizeof(cap_root), g_ns_tasks[slot].cap_dirfd_root);
+    }
+    spinlock_release(&g_ns_lock);
+    if (cap_root[0] == '/' && lns_chroot_contains(cap_root, host_abs))
+      return 1;
+  }
+  return 0;
 }
 
 int linux_ns_chroot_symlink(struct process *p, const char *link_host_path,
@@ -1738,6 +1836,62 @@ int linux_ns_strip_chroot(struct process *p, const char *host_abs, char *out,
   return lns_chroot_strip(root, host_abs, out, cap);
 }
 
+/* Propagate chdir/fchdir across processes sharing fs_struct via CLONE_FS
+   (used by Chrome Credentials::DropFileSystemAccess chroot helper). */
+void linux_ns_sync_fs_cwd(struct process *p, const char *new_cwd) {
+  ns_init_once();
+  if (!p || !new_cwd) return;
+  struct process *grp = process_group(p);
+  int gpid = grp ? grp->pid : p->pid;
+  int pslot = ns_slot_of(p);
+  if (pslot < 0 || gpid <= 0 || gpid >= MAX_PROCESSES) return;
+
+  struct {
+    int pid;
+    uint32_t seq;
+  } peers[32];
+  int npeers = 0;
+
+  spinlock_acquire(&g_ns_lock);
+  struct lns_task *pt = ns_ensure_locked(p);
+  struct lns_task *gt = (grp && grp != p) ? ns_ensure_locked(grp) : pt;
+  uint32_t fg = (pt && pt->fs_group_id) ? pt->fs_group_id
+                                        : (gt ? gt->fs_group_id : 0);
+  if (fg != 0) {
+    for (int i = 1; i < MAX_PROCESSES && npeers < 32; i++) {
+      struct process *m = process_get_pcb(i);
+      if (!m || m->state == PROC_STATE_FREE || m->state == PROC_STATE_EXITED)
+        continue;
+      if (m->pid != m->tgid || m->pid == gpid) continue;
+      if (!g_ns_tasks[i].initialized) continue;
+      uint32_t seq = process_slot_seq(i);
+      if (g_ns_tasks[i].slot_seq != seq || g_ns_tasks[i].fs_group_id != fg)
+        continue;
+      peers[npeers].pid = i;
+      peers[npeers].seq = seq;
+      npeers++;
+    }
+  }
+  spinlock_release(&g_ns_lock);
+
+  if (npeers == 0) return;
+
+  int n = 0;
+  while (new_cwd[n]) n++;
+  if (n >= VFS_PATH_MAX) return;
+
+  uint64_t fl = spinlock_acquire_irqsave(&proc_lock);
+  for (int k = 0; k < npeers; k++) {
+    int pid = peers[k].pid;
+    struct process *m = process_get_pcb(pid);
+    if (!m || m->state == PROC_STATE_FREE || m->state == PROC_STATE_EXITED)
+      continue;
+    if (process_slot_seq(pid) != peers[k].seq) continue;
+    for (int c = 0; c <= n; c++) m->cwd[c] = new_cwd[c];
+  }
+  spinlock_release_irqrestore(&proc_lock, fl);
+}
+
 /* ---- Virtual /proc sandbox files ---------------------------------------- */
 
 enum lns_proc_kind {
@@ -1749,6 +1903,9 @@ enum lns_proc_kind {
   LNS_PROC_SYS_UNPRIV_USERNS,
   LNS_PROC_SYS_MAX_USERNS,
   LNS_PROC_SYS_YAMA_PTRACE,
+  LNS_PROC_NS_USER,
+  LNS_PROC_NS_PID,
+  LNS_PROC_NS_NET,
 };
 
 /* Parse /proc/self/<leaf>, /proc/<vpid>/<leaf>, or /proc/sys/... */
@@ -1795,6 +1952,9 @@ static enum lns_proc_kind ns_classify_proc(struct process *caller,
   if (ns_streq(leaf, "uid_map")) return LNS_PROC_UID_MAP;
   if (ns_streq(leaf, "gid_map")) return LNS_PROC_GID_MAP;
   if (ns_streq(leaf, "setgroups")) return LNS_PROC_SETGROUPS;
+  if (ns_streq(leaf, "ns/user")) return LNS_PROC_NS_USER;
+  if (ns_streq(leaf, "ns/pid")) return LNS_PROC_NS_PID;
+  if (ns_streq(leaf, "ns/net")) return LNS_PROC_NS_NET;
   return LNS_PROC_NONE;
 }
 
@@ -1809,7 +1969,9 @@ int linux_compat_procfs_is_dir(struct process *p, const char *path) {
   ns_init_once();
   if (!path) return 0;
   if (p && linux_ns_has_chroot(p) && !linux_ns_chroot_allows(p, path)) return 0;
-  if (ns_streq(path, "/proc/self/fdinfo") || ns_streq(path, "/proc/sys") ||
+  if (ns_streq(path, "/proc") || ns_streq(path, "/proc/self") ||
+      ns_streq(path, "/proc/self/fdinfo") || ns_streq(path, "/proc/self/ns") ||
+      ns_streq(path, "/proc/sys") ||
       ns_streq(path, "/proc/sys/kernel") ||
       ns_streq(path, "/proc/sys/kernel/yama") || ns_streq(path, "/proc/sys/user"))
     return 1;
@@ -1818,7 +1980,8 @@ int linux_compat_procfs_is_dir(struct process *p, const char *path) {
     int pos = 0, rlen = ns_strlen(rest);
     uint32_t vpid = 0;
     if (ns_parse_u32_span(rest, rlen, &pos, &vpid) == 0 &&
-        (rest[pos] == '\0' || ns_streq(rest + pos, "/fdinfo"))) {
+        (rest[pos] == '\0' || ns_streq(rest + pos, "/fdinfo") ||
+         ns_streq(rest + pos, "/ns"))) {
       int hpid = linux_ns_resolve_pid(p, (int)vpid);
       if (hpid > 0) {
         struct process *t = process_get_pcb(hpid);
@@ -2021,6 +2184,11 @@ int linux_compat_procfs_read(struct process *p, const char *path,
   case LNS_PROC_SYS_YAMA_PTRACE:
     ns_put_s(tmp, &len, (int)sizeof(tmp), "1\n");
     tmp[len] = '\0';
+    break;
+  case LNS_PROC_NS_USER:
+  case LNS_PROC_NS_PID:
+  case LNS_PROC_NS_NET:
+    len = 0;
     break;
   default:
     return -1;
@@ -2235,6 +2403,9 @@ static int l_ns_unshare(struct process *p, struct trap_frame *tf) {
   }
 
   /* Commit atomically. */
+  if (flags & L_NS_CLONE_FS) {
+    t->fs_group_id = 0;
+  }
   if (new_user > 0) {
     int old = t->user_ns_id;
     t->user_ns_id = (int16_t)new_user;
@@ -2297,12 +2468,23 @@ static int l_ns_chroot(struct process *p, struct trap_frame *tf) {
     spinlock_release(&g_ns_lock);
     return l_ns_ret(tf, cid);
   }
-  /* Update chroot on the group leader and all threads sharing this group. */
+  /* Update chroot on the group leader, all threads sharing this group, and
+     any CLONE_FS peers sharing fs_struct (Chrome Credentials::DropFileSystemAccess). */
   int gpid = grp ? grp->pid : p->pid;
+  struct lns_task *ct = ns_ensure_locked(p);
+  struct lns_task *gt = (grp && grp != p) ? ns_ensure_locked(grp) : ct;
+  uint32_t fg = (ct && ct->fs_group_id) ? ct->fs_group_id
+                                        : (gt ? gt->fs_group_id : 0);
   for (int i = 1; i < MAX_PROCESSES; i++) {
     struct process *m = process_get_pcb(i);
     if (!m || m->state == PROC_STATE_FREE) continue;
-    if (m->tgid != gpid && m->pid != gpid) continue;
+    int match = (m->tgid == gpid || m->pid == gpid);
+    if (!match && fg != 0 && g_ns_tasks[i].initialized &&
+        g_ns_tasks[i].slot_seq == process_slot_seq(i) &&
+        g_ns_tasks[i].fs_group_id == fg) {
+      match = 1;
+    }
+    if (!match) continue;
     struct lns_task *mt = ns_ensure_locked(m);
     if (!mt) continue;
     int old = mt->chroot_id;

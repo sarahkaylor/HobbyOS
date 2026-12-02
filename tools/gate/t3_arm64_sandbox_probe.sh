@@ -124,8 +124,8 @@ m = re.search(r"\[LP\] SUMMARY pass=(\d+) fail=(\d+)", txt)
 if not m:
     fail("missing [LP] SUMMARY")
 passed, failed = int(m.group(1)), int(m.group(2))
-if failed != 0 or passed < 19:
-    fail(f"expected >=19 pass and 0 fail, got pass={passed} fail={failed}")
+if failed != 0 or passed < 21:
+    fail(f"expected >=21 pass and 0 fail, got pass={passed} fail={failed}")
 if "[LP] done rc=0" not in txt:
     fail("missing [LP] done rc=0")
 if "System halt" not in txt:
