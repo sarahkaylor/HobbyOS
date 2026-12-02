@@ -28,6 +28,7 @@
 #include "errno.h"
 #include "ext2_vfs.h"
 #include "fs.h"
+#include "linux_compat_ns.h"
 #include "linux_layout.h"
 #include "linux_syscall.h"
 #include "process.h"
@@ -58,6 +59,10 @@ static int t_path(struct process *p, int dirfd, uint64_t upath, char *abs) {
   int r = l_copy_cstr(p, kp, upath, sizeof kp);
   if (r != 0) return 1;
   if (kp[0] == '\0') return 1;
+  if (linux_ns_has_chroot(p)) {
+    int cr = linux_ns_resolve_path(p, dirfd, kp, abs, VFS_PATH_MAX);
+    return cr == 0 ? 0 : cr;
+  }
   if (kp[0] == '/' || dirfd == L_AT_FDCWD)
     return vfs_abs_path(kp, abs, VFS_PATH_MAX) == 0 ? 0 : 1;
   char base[VFS_PATH_MAX];
@@ -181,16 +186,21 @@ static int t_newfstatat(struct process *p, struct trap_frame *tf) {
 
 static int access_common(struct process *p, struct trap_frame *tf, int dirfd,
                          uint64_t upath, int mode) {
+  extern int linux_cred_check_perm(struct process *p, const struct k_stat *st,
+                                   int want_rwx, int use_real_ids)
+      __attribute__((weak));
   char abs[VFS_PATH_MAX];
   int o = t_owned(p, dirfd, upath, abs);
   if (o <= 0) return o < 0 ? ret(tf, o) : 0;
   if (mode & ~7) return ret(tf, -EINVAL);
-  int rc = tmpfs_access(abs, mode);
-  if (rc == TMPFS_EXTERNAL) {
-    struct k_stat ks;
-    rc = t_stat_external(p, abs, 1, &ks);
-    if (rc == 0 && (mode & 1) && (ks.st_mode & L_S_IFMT) != L_S_IFDIR &&
-        !(ks.st_mode & 0111))
+  struct k_stat ks;
+  int rc = tmpfs_stat(abs, 1, &ks);
+  if (rc == TMPFS_EXTERNAL) rc = t_stat_external(p, abs, 1, &ks);
+  if (rc == 0 && mode != 0) {
+    if (linux_cred_check_perm)
+      rc = linux_cred_check_perm(p, &ks, mode, 1);
+    else if ((mode & 1) && (ks.st_mode & L_S_IFMT) != L_S_IFDIR &&
+             !(ks.st_mode & 0111))
       rc = -EACCES;
   }
   return ret(tf, rc);

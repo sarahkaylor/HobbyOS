@@ -471,6 +471,18 @@ static int ctx_resolve(struct ext2_mount_ctx *ctx, const char *rel, int follow,
       return VFS_REDIRECT;
     }
   }
+  if (rc == 0) {
+    extern struct process *current_process(void);
+    extern int linux_ns_has_chroot(struct process *p) __attribute__((weak));
+    extern int linux_ns_chroot_allows(struct process *p, const char *p_abs)
+        __attribute__((weak));
+    struct process *cp = current_process();
+    if (cp && (cp->abi_flags & PROC_FLAG_LINUX_ABI) &&
+        linux_ns_has_chroot && linux_ns_has_chroot(cp) &&
+        linux_ns_chroot_allows && !linux_ns_chroot_allows(cp, r->path)) {
+      return -ENOENT;
+    }
+  }
   return rc;
 }
 

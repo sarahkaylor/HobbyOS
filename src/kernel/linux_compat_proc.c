@@ -102,6 +102,9 @@
 #include "vm.h"
 #include "vfs.h" /* cp/exec: VFS_PATH_MAX */
 #include "linux_exec.h"
+#include "linux_compat_cred.h"
+#include "linux_compat_ns.h"
+#include "linux_compat_seccomp.h"
 
 /* The layouts this file writes into guest memory.  A drift here corrupts a
    struct the guest then trusts, so lock them at compile time (docs §6, and the
@@ -218,6 +221,9 @@ void linux_compat_sig_slot_reset(struct process *p) {
   l_altstack[cs].ss_size = 0;
   l_altstack[cs].ss_flags = 0;
   l_altstack[cs].in_use = 0;
+  linux_cred_slot_reset(p);
+  linux_ns_slot_reset(p);
+  linux_seccomp_slot_reset(p);
 }
 
 /* C1-thr: a new THREAD (clone CLONE_THREAD) starts with its creator's signal
@@ -237,6 +243,9 @@ void linux_compat_sig_clone(struct process *creator, struct process *thr) {
   l_altstack[cs].ss_size = 0;
   l_altstack[cs].ss_flags = 0;
   l_altstack[cs].in_use = 0;
+  linux_cred_on_clone(creator, thr);
+  linux_ns_on_clone(creator, thr);
+  linux_seccomp_on_clone(creator, thr);
 }
 
 int linux_compat_sigflags_get(struct process *p, int sig) {
@@ -266,6 +275,7 @@ void linux_compat_sig_fork(struct process *parent, struct process *child) {
   for (int i = 0; i < HO_SIG_MAX; i++) l_sigflags[cs][i] = l_sigflags[gs][i];
   for (int i = 0; i < HO_SIG_MAX; i++) l_samask[cs][i] = l_samask[gs][i];
   l_altstack[cs] = l_altstack[ps];
+  linux_cred_on_fork(parent, child);
 }
 
 /* cp/exec: the signal state execve(2) resets (Linux flush_signal_handlers +
@@ -320,22 +330,30 @@ static void l_stat_fill(const struct k_stat *ks, linux_stat_t *o) {
   o->st_ctim.tv_sec = (int64_t)ks->st_ctime;
 }
 
-/* Resolve a user path and fill the Linux layout.  Returns 0 or -errno. */
-static int l_stat_path_ex(struct process *p, uint64_t upath, int follow_links,
-                          linux_stat_t *o) {
-  char path[256];
+/* Resolve a user path (honoring dirfd, chroot, and symlink follow mode) and
+   fill the Linux layout.  Returns 0 or -errno. */
+static int l_stat_path_at_ex(struct process *p, int dirfd, uint64_t upath,
+                             int follow_links, linux_stat_t *o) {
+  char path[VFS_PATH_MAX];
   int r = l_copy_cstr(p, path, upath, sizeof path);
   if (r != 0) return r;
+  char abs[VFS_PATH_MAX];
+  const char *use_path = path;
+  if (linux_ns_has_chroot(p) || (dirfd != L_AT_FDCWD && path[0] != '/')) {
+    r = linux_ns_resolve_path(p, dirfd, path, abs, sizeof abs);
+    if (r != 0) return r;
+    use_path = abs;
+  }
   struct k_stat ks;
   int err = 0;
-  if (file_stat_path_ex(p, path, follow_links, &ks, &err) != 0)
+  if (file_stat_path_ex(p, use_path, follow_links, &ks, &err) != 0)
     return -(err ? err : EIO);
   l_stat_fill(&ks, o);
   return 0;
 }
 
 static int l_stat_path(struct process *p, uint64_t upath, linux_stat_t *o) {
-  return l_stat_path_ex(p, upath, 1, o);
+  return l_stat_path_at_ex(p, L_AT_FDCWD, upath, 1, o);
 }
 
 static int l_stat_fd(struct process *p, int fd, linux_stat_t *o) {
@@ -373,23 +391,21 @@ static int l_proc_lstat(struct process *p, struct trap_frame *tf) {
   uint64_t ust = l_arg(tf, 1);
   if (!ust) return l_ret(tf, -EFAULT);
   linux_stat_t o;
-  int rc = l_stat_path_ex(p, upath, 0, &o);
+  int rc = l_stat_path_at_ex(p, L_AT_FDCWD, upath, 0, &o);
   if (rc != 0) return l_ret(tf, rc);
   if (l_copy_to_user(p, ust, &o, sizeof o) != 0) return l_ret(tf, -EFAULT);
   return l_ret(tf, 0);
 }
 
-/* newfstatat(dirfd, path, st, flags).  Supported: absolute paths, AT_FDCWD
-   relative paths, and (with AT_EMPTY_PATH) the dirfd itself.  A path relative
-   to a NON-AT_FDCWD dirfd needs an fd -> path resolver the kernel does not
-   have; refusing loudly is better than silently statting the wrong file. */
+/* newfstatat(dirfd, path, st, flags).  Supports absolute paths, AT_FDCWD and
+   dirfd-relative paths (chroot-aware), AT_SYMLINK_NOFOLLOW, and AT_EMPTY_PATH. */
 static int l_proc_newfstatat(struct process *p, struct trap_frame *tf) {
   int dirfd = (int)l_argi(tf, 0);
   uint64_t upath = l_arg(tf, 1);
   uint64_t ust = l_arg(tf, 2);
   int flags = (int)l_argi(tf, 3);
   if (!ust) return l_ret(tf, -EFAULT);
-  char path[256];
+  char path[VFS_PATH_MAX];
   int r = l_copy_cstr(p, path, upath, sizeof path);
   if (r != 0) return l_ret(tf, r);
   linux_stat_t o;
@@ -397,11 +413,9 @@ static int l_proc_newfstatat(struct process *p, struct trap_frame *tf) {
   if (path[0] == '\0') {
     if (!(flags & L_AT_EMPTY_PATH) || dirfd == L_AT_FDCWD) return l_ret(tf, -ENOENT);
     rc = l_stat_fd(p, dirfd, &o);
-  } else if (path[0] == '/' || dirfd == L_AT_FDCWD) {
-    int follow = (flags & L_AT_SYMLINK_NOFOLLOW) ? 0 : 1;
-    rc = l_stat_path_ex(p, upath, follow, &o);
   } else {
-    return l_ret(tf, -ENOTSUP);
+    int follow = (flags & L_AT_SYMLINK_NOFOLLOW) ? 0 : 1;
+    rc = l_stat_path_at_ex(p, dirfd, upath, follow, &o);
   }
   if (rc != 0) return l_ret(tf, rc);
   if (l_copy_to_user(p, ust, &o, sizeof o) != 0) return l_ret(tf, -EFAULT);
@@ -472,8 +486,10 @@ static int l_readlink_target(struct process *p, const char *path, char *out,
   char buf[VFS_PATH_MAX]; /* cp/exec: an fd's path is a whole VFS path */
   int fd = -1;
 
+  if (linux_ns_has_chroot(p)) return 0;
+
   if (l_streq(path, "/proc/self")) {
-    int n = l_dec(buf, (unsigned)(g ? g->pid : 0));
+    int n = l_dec(buf, (unsigned)(p ? linux_ns_getpid(p) : 0));
     buf[n] = '\0';
     src = buf;
   } else if (l_streq(path, "/proc/self/exe")) {
@@ -488,12 +504,16 @@ static int l_readlink_target(struct process *p, const char *path, char *out,
       src = buf;
     }
   } else if (l_streq(path, "/proc/self/cwd")) {
-    src = (g && g->cwd[0]) ? g->cwd : "/";
+    const char *raw_cwd = (g && g->cwd[0]) ? g->cwd : "/";
+    (void)linux_ns_strip_chroot(p, raw_cwd, buf, (int)sizeof buf);
+    src = buf;
   } else if (l_streq(path, "/proc/self/root")) {
     src = "/";
   } else if (l_self_fd_path(path, &fd)) {
-    int r = file_path_of(g, fd, buf, (int)sizeof buf);
+    char raw_fd[VFS_PATH_MAX];
+    int r = file_path_of(g, fd, raw_fd, (int)sizeof raw_fd);
     if (r != 0) return r; /* -EBADF for a closed fd, -ENOENT for a nameless one */
+    (void)linux_ns_strip_chroot(p, raw_fd, buf, (int)sizeof buf);
     src = buf;
   } else {
     int sn = linux_sysfs_drm_readlink(path, out, (int)cap);
@@ -538,9 +558,16 @@ static int l_readlink_common(struct process *p, uint64_t upath, uint64_t ubuf,
   if (n == 0) {
     /* A real FAT16 path: readlink(2) on a non-symlink is -EINVAL, and on a
        missing path -ENOENT.  Decide from the volume, not by guessing. */
+    char abs[VFS_PATH_MAX];
+    const char *use_path = path;
+    if (linux_ns_has_chroot(p)) {
+      int rr = linux_ns_resolve_path(p, L_AT_FDCWD, path, abs, sizeof abs);
+      if (rr != 0) return rr;
+      use_path = abs;
+    }
     struct k_stat ks;
     int err = 0;
-    if (file_stat_path(p, path, &ks, &err) != 0) return -(err ? err : EIO);
+    if (file_stat_path(p, use_path, &ks, &err) != 0) return -(err ? err : EIO);
     return -EINVAL;
   }
   if (n < 0) return n;
@@ -858,13 +885,60 @@ static void l_sig_row(const char *op, int tgid, int pid, int sig,
    exactly this, and it never returns). */
 static int l_signal_one(struct trap_frame *tf, const char *op, int tgid,
                         int pid, int sig) {
+  struct process *cur = current_process();
+  /* PID namespace translation & scoping: a target outside caller's PID ns
+     is invisible (-ESRCH). */
+  if (pid == -1 && op[0] == 'k') {
+    /* kill(-1, sig): signal every visible process in caller's PID ns except
+       caller and PID 1. */
+    if (sig < 0 || sig >= HO_SIG_MAX) return l_ret(tf, -EINVAL);
+    int sent = 0;
+    int denied = 0;
+    struct process *cgrp = cur ? process_group(cur) : 0;
+    for (int i = 1; i < MAX_PROCESSES; i++) {
+      struct process *t = process_get_pcb(i);
+      if (!t || t->is_thread || t->state == PROC_STATE_FREE ||
+          t->state == PROC_STATE_EXITED || t->state == PROC_STATE_THREAD_DONE)
+        continue;
+      if (cgrp && t == cgrp) continue;
+      int tv = linux_ns_vpid_in_caller(cur, t);
+      if (tv <= 1) continue; /* outside ns or ns PID 1 */
+      if (!linux_cred_can_signal(cur, t, sig)) {
+        denied = 1;
+        continue;
+      }
+      if (sig > 0) {
+        (void)process_signal_directed(i, sig, 0);
+        if (t->state == PROC_STATE_EXITED) linux_ns_on_exit(t);
+      }
+      sent = 1;
+    }
+    return l_ret(tf, sent ? 0 : (denied ? -EPERM : -ESRCH));
+  }
+
+  int hpid = pid;
+  if (pid > 0) {
+    hpid = linux_ns_resolve_pid(cur, pid);
+    if (hpid <= 0) return l_ret(tf, -ESRCH);
+  } else if (pid < -1) {
+    int gp = linux_ns_resolve_pid(cur, -pid);
+    if (gp <= 0) return l_ret(tf, -ESRCH);
+    hpid = -gp;
+  }
+  if (tgid > 0) {
+    int htg = linux_ns_resolve_pid(cur, tgid);
+    if (htg <= 0) return l_ret(tf, -ESRCH);
+    struct process *tp = process_get_pcb(hpid);
+    if (!tp || tp->tgid != htg) return l_ret(tf, -ESRCH);
+  }
+
   if (sig == 0) {
     /* The existence probe.  pid 0 means the caller's own group and a negative
        pid names the group -pid; neither sends anything, so resolve them to the
        process whose liveness is being asked about instead of treating pid 0 as
        "the pid 0 process" (which would answer about the idle task). */
-    int probe = pid;
-    if (probe == 0) return l_ret(tf, current_process() ? 0 : -ESRCH);
+    int probe = hpid;
+    if (probe == 0) return l_ret(tf, cur ? 0 : -ESRCH);
     if (probe < 0) probe = -probe;
     /* C1-k6: a group whose leader thread has exited still exists. */
     extern int process_pid_alive(int pid);
@@ -873,15 +947,27 @@ static int l_signal_one(struct trap_frame *tf, const char *op, int tgid,
     return l_ret(tf, -ESRCH);
   }
   if (sig < 0 || sig >= HO_SIG_MAX) {
-    l_sig_row(op, tgid, pid, sig, tf, -EINVAL);
+    l_sig_row(op, tgid, hpid, sig, tf, -EINVAL);
     return l_ret(tf, -EINVAL);
   }
   /* M6/L46: tkill/tgkill name a TASK, kill names a process.  The direction
      decides which pending set holds the bit (see process_signal_directed). */
+  struct process *tgt = hpid > 0 ? process_get_pcb(hpid) : 0;
+  if (cur && tgt && tgt->state != PROC_STATE_FREE &&
+      tgt->state != PROC_STATE_EXITED &&
+      tgt->state != PROC_STATE_THREAD_DONE &&
+      !linux_cred_can_signal(cur, tgt, sig)) {
+    return l_ret(tf, -EPERM);
+  }
   int directed = (op[0] == 't'); /* "tkill" / "tgkill" vs "kill" */
-  int rc = process_signal_directed(pid, sig, directed);
-  l_sig_row(op, tgid, pid, sig, tf, rc);
-  struct process *cur = current_process();
+  int rc = process_signal_directed(hpid, sig, directed);
+  l_sig_row(op, tgid, hpid, sig, tf, rc);
+  if (tgt && process_group(tgt) &&
+      process_group(tgt)->state == PROC_STATE_EXITED) {
+    linux_ns_on_exit(process_group(tgt));
+    linux_seccomp_on_exit(process_group(tgt));
+  }
+  cur = current_process();
   if (cur && process_group(cur)->state == PROC_STATE_EXITED) {
     tf->regs[0] = (uint64_t)(int64_t)rc;
     schedule(tf, 0);
@@ -968,6 +1054,13 @@ static int l_rlimit_set(struct process *g, int resource, const linux_rlimit_t *n
   int rc = l_rlimit_get(g, resource, &cur);
   if (rc != 0) return rc;
   if (nr->rlim_cur > nr->rlim_max) return -EINVAL;
+  {
+    struct process *me = current_process();
+    if (nr->rlim_max > cur.rlim_max &&
+        !(linux_ns_in_init_userns(me) &&
+          linux_cred_capable(me, L_CAP_SYS_RESOURCE)))
+      return -EPERM;
+  }
   if (resource != L_RLIMIT_NOFILE) return 0;
   if (nr->rlim_max > (uint64_t)MAX_OPEN_FDS) return -EPERM;
   if (!g) return -ESRCH;
@@ -1125,31 +1218,46 @@ static int l_proc_umask(struct process *p, struct trap_frame *tf) {
    them.  stat() and access() read the same fill, and they must agree -- they
    did not while only the fd-based fill in fs.c carried the exec bits, and
    Files.isExecutable() stayed false for every file as a result. */
-static int l_access_check(struct process *p, uint64_t upath, int mode) {
+static int l_access_check_flags(struct process *p, int dirfd, uint64_t upath,
+                                int mode, int use_real_ids) {
   if (mode & ~7) return -EINVAL;
-  char path[256];
+  char path[VFS_PATH_MAX];
   int r = l_copy_cstr(p, path, upath, sizeof path);
   if (r != 0) return r;
+  char abs[VFS_PATH_MAX];
+  const char *use_path = path;
+  if (linux_ns_has_chroot(p) || (dirfd != L_AT_FDCWD && path[0] != '/')) {
+    r = linux_ns_resolve_path(p, dirfd, path, abs, sizeof abs);
+    if (r != 0) return r;
+    use_path = abs;
+  }
   struct k_stat ks;
   int err = 0;
-  if (file_stat_path(p, path, &ks, &err) != 0) return -(err ? err : EIO);
-  if ((mode & 1) && !(ks.st_mode & 0111)) return -EACCES;
-  return 0;
+  if (file_stat_path(p, use_path, &ks, &err) != 0) return -(err ? err : EIO);
+  return linux_cred_check_perm(p, &ks, mode, use_real_ids);
 }
 
 static int l_proc_access(struct process *p, struct trap_frame *tf) {
-  return l_ret(tf, l_access_check(p, l_arg(tf, 0), (int)l_argi(tf, 1)));
+  return l_ret(tf, l_access_check_flags(p, L_AT_FDCWD, l_arg(tf, 0),
+                                        (int)l_argi(tf, 1), 1));
 }
 
 static int l_proc_faccessat(struct process *p, struct trap_frame *tf) {
   int dirfd = (int)l_argi(tf, 0);
   uint64_t upath = l_arg(tf, 1);
   int mode = (int)l_argi(tf, 2);
-  char path[256];
-  int r = l_copy_cstr(p, path, upath, sizeof path);
-  if (r != 0) return l_ret(tf, r);
-  if (path[0] != '/' && dirfd != L_AT_FDCWD) return l_ret(tf, -ENOTSUP);
-  return l_ret(tf, l_access_check(p, upath, mode));
+  return l_ret(tf, l_access_check_flags(p, dirfd, upath, mode, 1));
+}
+
+static int l_proc_faccessat2(struct process *p, struct trap_frame *tf) {
+  int dirfd = (int)l_argi(tf, 0);
+  uint64_t upath = l_arg(tf, 1);
+  int mode = (int)l_argi(tf, 2);
+  int flags = (int)l_argi(tf, 3);
+  if (flags & ~(L_AT_EACCESS | L_AT_SYMLINK_NOFOLLOW | L_AT_EMPTY_PATH))
+    return l_ret(tf, -EINVAL);
+  return l_ret(tf, l_access_check_flags(p, dirfd, upath, mode,
+                                        (flags & L_AT_EACCESS) == 0));
 }
 
 /* ---- process_vm_readv / process_vm_writev (cp/sys) ---------------------
@@ -1291,6 +1399,18 @@ static struct process *l_pcb_of(struct process *p, int pid, int *err) {
 static int l_proc_prctl(struct process *p, struct trap_frame *tf) {
   int op = (int)l_argi(tf, 0);
   uint64_t a2 = l_arg(tf, 1);
+  uint64_t a3 = l_arg(tf, 2);
+  uint64_t a4 = l_arg(tf, 3);
+  uint64_t a5 = l_arg(tf, 4);
+
+  {
+    int64_t cred_ret = 0;
+    if (linux_cred_prctl(p, op, a2, a3, a4, a5, &cred_ret))
+      return l_ret(tf, (int)cred_ret);
+    int64_t sc_ret = 0;
+    if (linux_seccomp_prctl(p, op, a2, a3, a4, a5, &sc_ret))
+      return l_ret(tf, (int)sc_ret);
+  }
 
   switch (op) {
   case L_PR_SET_NAME: {
@@ -1330,6 +1450,20 @@ static int l_proc_prctl(struct process *p, struct trap_frame *tf) {
         return l_ret(tf, -EFAULT);
       return l_ret(tf, 0);
     }
+  case 0x59616d61: /* PR_SET_PTRACER (Yama): Chrome + Wine call with PR_SET_PTRACER_ANY */
+    return l_ret(tf, 0);
+  case 52: /* PR_GET_SPECULATION_CTRL */
+    if (a3 || a4 || a5) return l_ret(tf, -EINVAL);
+    if (a2 == 0 /* PR_SPEC_STORE_BYPASS */ || a2 == 1 /* PR_SPEC_INDIRECT_BRANCH */)
+      return l_ret(tf, 1 | 2 /* PR_SPEC_PRCTL | PR_SPEC_ENABLE */);
+    return l_ret(tf, -ENODEV);
+  case 53: /* PR_SET_SPECULATION_CTRL */
+    if (a4 || a5) return l_ret(tf, -EINVAL);
+    if (a2 != 0 && a2 != 1) return l_ret(tf, -ENODEV);
+    if (a3 == 2 /* PR_SPEC_ENABLE */ || a3 == 4 /* PR_SPEC_DISABLE */ ||
+        a3 == 8 /* PR_SPEC_FORCE_DISABLE */)
+      return l_ret(tf, 0);
+    return l_ret(tf, -ERANGE);
   case 59: /* PR_SET_SYSCALL_USER_DISPATCH (cp/sys) */
     /* -EINVAL, i.e. what a Linux < 5.11 kernel answers: Syscall User
        Dispatch is not implemented.  Upstream Wine 11.0 never asks for it
@@ -1809,5 +1943,6 @@ const struct l_sysent l_tab_proc[] = { {L_SYS_rt_sigaction, l_proc_rt_sigaction,
   /* cp/sys */
   {L_SYS_process_vm_readv, l_proc_process_vm_readv, "process_vm_readv"},
   {L_SYS_process_vm_writev, l_proc_process_vm_writev, "process_vm_writev"},
+  {L_SYS_faccessat2, l_proc_faccessat2, "faccessat2"},
   L_SYSENT_END
 };

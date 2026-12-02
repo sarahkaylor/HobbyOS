@@ -48,6 +48,8 @@
 #include "ntsync.h" /* C2-ntsync: ntsync_thread_waiting */
 #include "timer.h"
 #include "vm.h"
+#include "linux_compat_ns.h"
+#include "linux_compat_seccomp.h"
 
 /*
  * This translation unit is the x86-64 Linux ABI: rt_sigframe layout, MSR/CR2
@@ -1863,6 +1865,7 @@ static int l_futex_unlock_pi(struct process *p, struct trap_frame *tf) {
 static struct {
   uint64_t flags;
   uint64_t ctid;
+  struct linux_ns_prealloc ns_pre;
 } l_fork_args[MAX_PROCESSES];
 
 void linux_compat_fork_child(struct process *parent, struct process *child);
@@ -1874,11 +1877,26 @@ void linux_compat_fork_child(struct process *parent, struct process *child) {
   for (int i = 0; i < HO_SIG_MAX; i++) child->sig_handler[i] = grp->sig_handler[i];
   child->sig_restorer = grp->sig_restorer;
   linux_compat_sig_fork(parent, child);
-  if (parent->pid <= 0 || parent->pid >= MAX_PROCESSES) return;
-  uint64_t fl = l_fork_args[parent->pid].flags;
-  uint64_t ctid = l_fork_args[parent->pid].ctid;
+  uint64_t fl = 0;
+  uint64_t ctid = 0;
+  int has_pre = 0;
+  if (parent->pid > 0 && parent->pid < MAX_PROCESSES) {
+    fl = l_fork_args[parent->pid].flags;
+    ctid = l_fork_args[parent->pid].ctid;
+    has_pre = l_fork_args[parent->pid].ns_pre.valid;
+  }
+  /* Gate C6b: commit pre-allocated namespaces (and userns caps) BEFORE child
+     runs and BEFORE CLONE_CHILD_SETTID writes the child's virtual tid! */
+  if (has_pre) {
+    (void)linux_ns_on_fork_commit(parent, child,
+                                  &l_fork_args[parent->pid].ns_pre);
+  } else {
+    (void)linux_ns_on_fork_flags(parent, child, 0);
+  }
+  /* Gate C6c: inherit parent's seccomp filter chain across fork/clone. */
+  linux_seccomp_on_fork(parent, child);
   if ((fl & CLONE_CHILD_SETTID) && ctid) {
-    uint32_t tid = (uint32_t)child->pid;
+    uint32_t tid = (uint32_t)linux_ns_gettid(child);
     (void)vm_kwrite(child, ctid, &tid, 4);
   }
   if (fl & CLONE_CHILD_CLEARTID) child->clear_child_tid = ctid;
@@ -1890,6 +1908,11 @@ static int l_thr_fork(struct process *p, struct trap_frame *tf, uint64_t flags,
                       uint64_t stack, uint64_t ptid, uint64_t ctid) {
   int slot = (p && p->pid > 0 && p->pid < MAX_PROCESSES) ? p->pid : -1;
   if (slot >= 0) {
+    int npre = linux_ns_clone_prepare(p, flags, &l_fork_args[slot].ns_pre);
+    if (npre != 0) {
+      tf->regs[0] = (uint64_t)(int64_t)npre;
+      return 1;
+    }
     l_fork_args[slot].flags = flags;
     l_fork_args[slot].ctid = ctid;
   }
@@ -1897,16 +1920,22 @@ static int l_thr_fork(struct process *p, struct trap_frame *tf, uint64_t flags,
   if (stack) tf->lr = stack;
   int pid = process_fork(tf);
   tf->lr = saved_sp;
-  if (slot >= 0) l_fork_args[slot].flags = 0;
+  if (slot >= 0) {
+    l_fork_args[slot].flags = 0;
+    linux_ns_clone_abort(&l_fork_args[slot].ns_pre);
+  }
   if (pid < 0) {
     tf->regs[0] = (uint64_t)(int64_t)-EAGAIN;
     return 1;
   }
+  struct process *ch = process_get_pcb(pid);
+  int ret_pid = ch ? linux_ns_vpid_in_caller(p, ch) : pid;
+  if (ret_pid <= 0) ret_pid = pid;
   if ((flags & CLONE_PARENT_SETTID) && ptid) {
-    uint32_t v = (uint32_t)pid;
+    uint32_t v = (uint32_t)ret_pid;
     (void)l_copy_to_user(p, ptid, &v, 4);
   }
-  tf->regs[0] = (uint64_t)pid;
+  tf->regs[0] = (uint64_t)ret_pid;
   return 1;
 }
 
@@ -1957,6 +1986,8 @@ static int l_clone_linux_check(uint64_t flags, uint64_t tls) {
   if ((flags & (L_CLONE_NEWNS | CLONE_FS)) == (L_CLONE_NEWNS | CLONE_FS))
     return -EINVAL;
   if ((flags & (L_CLONE_NEWUSER | CLONE_FS)) == (L_CLONE_NEWUSER | CLONE_FS))
+    return -EINVAL;
+  if ((flags & CLONE_SIGHAND) && (flags & L_CLONE_NEWUSER))
     return -EINVAL;
   if ((flags & CLONE_THREAD) && !(flags & CLONE_SIGHAND))
     return -EINVAL;
@@ -2034,6 +2065,11 @@ static int l_thr_vfork(struct process *p, struct trap_frame *tf, uint64_t flags,
                        uint64_t stack, uint64_t ptid, uint64_t ctid) {
   int slot = (p && p->pid > 0 && p->pid < MAX_PROCESSES) ? p->pid : -1;
   if (slot >= 0) {
+    int npre = linux_ns_clone_prepare(p, flags, &l_fork_args[slot].ns_pre);
+    if (npre != 0) {
+      tf->regs[0] = (uint64_t)(int64_t)npre;
+      return 1;
+    }
     l_fork_args[slot].flags = flags;
     l_fork_args[slot].ctid = ctid;
   }
@@ -2041,13 +2077,24 @@ static int l_thr_vfork(struct process *p, struct trap_frame *tf, uint64_t flags,
   if (stack) tf->lr = stack;  /* 0 = vfork(2): the child shares this stack */
   int pid = (flags & CLONE_VM) ? process_fork_vm(tf) : process_fork_vfork_copy(tf);
   tf->lr = saved_sp;
-  if (slot >= 0) l_fork_args[slot].flags = 0;
+  if (slot >= 0) {
+    l_fork_args[slot].flags = 0;
+    linux_ns_clone_abort(&l_fork_args[slot].ns_pre);
+  }
   if (pid < 0) {
     tf->regs[0] = (uint64_t)(int64_t)-EAGAIN;
     return 1;
   }
+  struct process *ch = process_get_pcb(pid);
+  int ret_pid = ch ? linux_ns_vpid_in_caller(p, ch) : pid;
+  if (ret_pid <= 0) ret_pid = pid;
+  if (ret_pid != pid) {
+    uint64_t vf = spinlock_acquire_irqsave(&proc_lock);
+    if (p->vfork_ret == pid) p->vfork_ret = ret_pid;
+    spinlock_release_irqrestore(&proc_lock, vf);
+  }
   if ((flags & CLONE_PARENT_SETTID) && ptid) {
-    uint32_t v = (uint32_t)pid;
+    uint32_t v = (uint32_t)ret_pid;
     (void)l_copy_to_user(p, ptid, &v, 4);
   }
   return l_thr_vfork_wait(p, tf);
@@ -2060,14 +2107,9 @@ static int l_thr_vfork58(struct process *p, struct trap_frame *tf) {
   return l_thr_vfork(p, tf, CLONE_VM | L_CLONE_VFORK | L_SIGCHLD, 0, 0, 0);
 }
 
-static int l_thr_clone(struct process *p, struct trap_frame *tf) {
-  /* Linux's legacy clone reads the low 32 bits only (lower_32_bits()). */
-  uint64_t flags = l_arg(tf, 0) & 0xffffffffULL;
-  uint64_t stack = l_arg(tf, 1);
-  uint64_t ptid = l_arg(tf, 2);
-  uint64_t ctid = l_arg(tf, 3);
-  uint64_t tls = l_arg(tf, 4); /* r8 -- Linux's 5th clone argument */
-
+static int l_thr_clone_common(struct process *p, struct trap_frame *tf,
+                              uint64_t flags, uint64_t exit_sig, uint64_t stack,
+                              uint64_t ptid, uint64_t ctid, uint64_t tls) {
   int lr = l_clone_linux_check(flags, tls);
   if (lr) {
     tf->regs[0] = (uint64_t)(int64_t)lr;
@@ -2076,8 +2118,10 @@ static int l_thr_clone(struct process *p, struct trap_frame *tf) {
   /* Accepted as no-ops: ptrace bookkeeping and the io context have no
      meaning here; SYSVSEM's semundo list does not exist (no SysV sems). */
   uint64_t f = flags & ~(L_CLONE_PTRACE | L_CLONE_UNTRACED | L_CLONE_IO);
-  if (f & (L_CLONE_NS_ANY | L_CLONE_PIDFD | L_CLONE_PARENT)) {
-    l_clone_refuse_row(flags, "namespaces/pidfd/CLONE_PARENT not supported");
+  uint64_t ns_supported = L_CLONE_NEWUSER | L_CLONE_NEWPID | L_CLONE_NEWNET;
+  uint64_t ns_unsupported = L_CLONE_NS_ANY & ~ns_supported;
+  if (f & (ns_unsupported | L_CLONE_PIDFD | L_CLONE_PARENT)) {
+    l_clone_refuse_row(flags, "unsupported namespace/pidfd/CLONE_PARENT");
     tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
     return 1;
   }
@@ -2090,7 +2134,28 @@ static int l_thr_clone(struct process *p, struct trap_frame *tf) {
       tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
       return 1;
     }
-    long r = (long)process_clone(p, tf, f, stack, ptid, ctid, tls);
+    if (f & ns_supported) {
+      l_clone_refuse_row(flags, "thread with namespace flags");
+      tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
+      return 1;
+    }
+    long r = (long)process_clone(p, tf, f & ~L_CLONE_CSIGNAL, stack, ptid,
+                                 ctid, tls);
+    if (r > 0) {
+      struct process *thr = process_get_pcb((int)r);
+      int vr = thr ? linux_ns_vpid_in_caller(p, thr) : (int)r;
+      if (vr > 0 && vr != (int)r) {
+        r = vr;
+        if ((f & CLONE_PARENT_SETTID) && ptid) {
+          uint32_t v = (uint32_t)vr;
+          (void)l_copy_to_user(p, ptid, &v, 4);
+        }
+        if ((f & CLONE_CHILD_SETTID) && ctid) {
+          uint32_t v = (uint32_t)vr;
+          (void)l_copy_to_user(p, ctid, &v, 4);
+        }
+      }
+    }
     {
       static int clone_reports;
       if (clone_reports < SIGTR(5)) {
@@ -2120,11 +2185,12 @@ static int l_thr_clone(struct process *p, struct trap_frame *tf) {
     return 1;
   }
   uint64_t procbits = CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID |
-                      CLONE_PARENT_SETTID | CLONE_DETACHED | CLONE_SYSVSEM;
-  if ((f & L_CLONE_CSIGNAL) != L_SIGCHLD ||
+                      CLONE_PARENT_SETTID | CLONE_DETACHED | CLONE_SYSVSEM |
+                      ns_supported;
+  if ((exit_sig != L_SIGCHLD && exit_sig != 0) ||
       (f & ~(L_CLONE_CSIGNAL | procbits | CLONE_VM | L_CLONE_VFORK | CLONE_FS |
              CLONE_FILES | CLONE_SETTLS))) {
-    l_clone_refuse_row(flags, "process clone needs exit signal SIGCHLD");
+    l_clone_refuse_row(flags, "process clone needs exit signal SIGCHLD or 0");
     tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
     return 1;
   }
@@ -2133,6 +2199,11 @@ static int l_thr_clone(struct process *p, struct trap_frame *tf) {
        copy: neither is something glibc/Wine asks for. */
     l_clone_refuse_row(flags, "process clone with FS/FILES/SETTLS");
     tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
+    return 1;
+  }
+  int ns_pre = linux_ns_clone_preflight(p, f);
+  if (ns_pre != 0) {
+    tf->regs[0] = (uint64_t)(int64_t)ns_pre;
     return 1;
   }
   if (f & L_CLONE_VFORK)
@@ -2144,8 +2215,90 @@ static int l_thr_clone(struct process *p, struct trap_frame *tf) {
     tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
     return 1;
   }
-  /* cp/sys: a fork-shaped clone (glibc fork()) is a fork. */
+  /* cp/sys + C6b: a fork-shaped clone (with optional CLONE_NEWUSER/PID/NET). */
   return l_thr_fork(p, tf, f, stack, ptid, ctid);
+}
+
+static int l_thr_clone(struct process *p, struct trap_frame *tf) {
+  /* Linux's legacy clone reads the low 32 bits only (lower_32_bits()). */
+  uint64_t flags = l_arg(tf, 0) & 0xffffffffULL;
+  uint64_t stack = l_arg(tf, 1);
+  uint64_t ptid = l_arg(tf, 2);
+  uint64_t ctid = l_arg(tf, 3);
+  uint64_t tls = l_arg(tf, 4); /* r8 -- Linux's 5th clone argument */
+  return l_thr_clone_common(p, tf, flags, flags & L_CLONE_CSIGNAL, stack, ptid,
+                            ctid, tls);
+}
+
+/* fork(57) is clone(SIGCHLD, 0): routing through l_thr_clone_common ensures
+   child PID-namespace vpid translation and dead-pidns preflight (-ENOMEM). */
+static int l_thr_fork57(struct process *p, struct trap_frame *tf) {
+  return l_thr_clone_common(p, tf, L_SIGCHLD, L_SIGCHLD, 0, 0, 0, 0);
+}
+
+/* clone3(2) (435): struct clone_args (64..88+ bytes). */
+struct l_clone3_args {
+  uint64_t flags;
+  uint64_t pidfd;
+  uint64_t child_tid;
+  uint64_t parent_tid;
+  uint64_t exit_signal;
+  uint64_t stack;
+  uint64_t stack_size;
+  uint64_t tls;
+  uint64_t set_tid;
+  uint64_t set_tid_size;
+  uint64_t cgroup;
+};
+
+static int l_thr_clone3(struct process *p, struct trap_frame *tf) {
+  uint64_t uargs = l_arg(tf, 0);
+  uint64_t size = l_arg(tf, 1);
+  if (size < 64 || size > 4096) {
+    tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
+    return 1;
+  }
+  struct l_clone3_args ca;
+  uint8_t *zb = (uint8_t *)&ca;
+  for (unsigned i = 0; i < sizeof ca; i++) zb[i] = 0;
+  uint64_t cpy = size < sizeof(ca) ? size : sizeof(ca);
+  if (l_copy_from_user(p, &ca, uargs, cpy) != 0) {
+    tf->regs[0] = (uint64_t)(int64_t)-EFAULT;
+    return 1;
+  }
+  /* Per Linux copy_struct_from_user: trailing bytes past sizeof(ca) must be 0. */
+  if (size > sizeof(ca)) {
+    uint8_t extra[64];
+    uint64_t off = sizeof(ca);
+    while (off < size) {
+      uint64_t take = (size - off) < sizeof(extra) ? (size - off) : sizeof(extra);
+      if (l_copy_from_user(p, extra, uargs + off, take) != 0) {
+        tf->regs[0] = (uint64_t)(int64_t)-EFAULT;
+        return 1;
+      }
+      for (uint64_t i = 0; i < take; i++) {
+        if (extra[i] != 0) {
+          tf->regs[0] = (uint64_t)(int64_t)-E2BIG;
+          return 1;
+        }
+      }
+      off += take;
+    }
+  }
+  if ((ca.flags & L_CLONE_CSIGNAL) != 0 || ca.exit_signal > 64 ||
+      ca.set_tid_size != 0) {
+    tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
+    return 1;
+  }
+  if ((ca.stack != 0 && ca.stack_size == 0) ||
+      (ca.stack == 0 && ca.stack_size != 0)) {
+    tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
+    return 1;
+  }
+  uint64_t top_sp = ca.stack ? (ca.stack + ca.stack_size) : 0;
+  return l_thr_clone_common(p, tf, ca.flags | (ca.exit_signal & L_CLONE_CSIGNAL),
+                            ca.exit_signal, top_sp, ca.parent_tid, ca.child_tid,
+                            ca.tls);
 }
 
 /* exit(60) is THREAD exit, not process exit: glibc's start_thread ends with
@@ -2153,6 +2306,15 @@ static int l_thr_clone(struct process *p, struct trap_frame *tf) {
    down the whole group on the first thread that finished.  (exit_group(231)
    keeps the group meaning and stays on the legacy path.) */
 static int l_thr_exit(struct process *p, struct trap_frame *tf) {
+  if (p) {
+    struct process *grp = process_group(p);
+    if (grp && grp->live_threads <= 1) {
+      linux_ns_on_exit(grp);
+      linux_seccomp_on_exit(grp);
+    } else {
+      linux_seccomp_on_exit(p);
+    }
+  }
   process_thread_exit(tf, l_arg(tf, 0));
   return 1; /* not reached */
 }
@@ -2164,7 +2326,11 @@ static int l_thr_exit(struct process *p, struct trap_frame *tf) {
    (linux_probe_thr G1: the leader stayed parked; the parent's waitpid
    timed out).  exit(60) keeps its thread meaning via l_thr_exit above. */
 static int l_thr_exit_group(struct process *p, struct trap_frame *tf) {
-  (void)p;
+  if (p) {
+    struct process *grp = process_group(p);
+    linux_ns_on_exit(grp);
+    linux_seccomp_on_exit(grp);
+  }
   tf->regs[0] = (uint64_t)(int64_t)(int)l_arg(tf, 0);
   process_exit(tf);
   return 1; /* not reached */
@@ -3808,6 +3974,66 @@ static void l_sig_enter_mask(struct process *cur, int sig) {
   linux_compat_sigmask_set(cur, m);
 }
 
+/* Gate C6c: synchronous SECCOMP_RET_TRAP -> SIGSYS delivery via Linux
+   rt_sigframe.  Populates siginfo_t._sifields._sigsys (si_signo=31,
+   si_errno=trap_errno, si_code=SYS_SECCOMP(1), si_call_addr, si_syscall,
+   si_arch) and places syscall_nr in ucontext gregs[REG_RAX] so Chrome's
+   TrapRegistry / BrokerProcess can rewrite the syscall return value cleanly.
+   If SIGSYS is blocked, SIG_IGN, or SIG_DFL, Linux force-kills with SIGSYS. */
+int linux_compat_deliver_sigsys(struct process *cur, struct trap_frame *tf,
+                                uint64_t call_addr, int32_t syscall_nr,
+                                uint32_t arch, uint32_t trap_errno) {
+  if (!cur || !tf) return 1;
+  struct process *grp = process_group(cur);
+  if (!grp) grp = cur;
+
+  uint64_t handler = grp->sig_handler[L_SIGSYS];
+  int blocked =
+      (linux_compat_sigmask_get(cur) & (1ull << (L_SIGSYS - 1))) != 0;
+  if (blocked || handler == HO_SIG_IGN || handler == HO_SIG_DFL ||
+      (tf->cs & 3) != 3) {
+    linux_ns_on_exit(grp);
+    linux_seccomp_on_exit(grp);
+    process_kill_group_sig(grp, L_SIGSYS);
+    schedule(tf, 0);
+    return 1;
+  }
+
+  /* Linux syscall_rollback: ucontext REG_RAX carries the syscall number. */
+  tf->regs[0] = (uint64_t)(int64_t)syscall_nr;
+
+  uint64_t fl = spinlock_acquire_irqsave(&proc_lock);
+  cur->sig_in_handler++;
+  cur->sig_frame = 0;
+  cur->sig_frame_sig = L_SIGSYS;
+  spinlock_release_irqrestore(&proc_lock, fl);
+
+  if (!l_sf_plant(cur, cur, grp, tf, L_SIGSYS, L_SYS_SECCOMP, call_addr)) {
+    if (cur->sig_in_handler > 0) cur->sig_in_handler--;
+    linux_ns_on_exit(grp);
+    linux_seccomp_on_exit(grp);
+    process_kill_group_sig(grp, L_SIGSYS);
+    schedule(tf, 0);
+    return 1;
+  }
+
+  /* Populate Linux x86_64 siginfo_t._sifields._sigsys at exact UAPI offsets:
+     +0 si_signo, +4 si_errno, +8 si_code, +12 pad,
+     +16 si_call_addr (u64), +24 si_syscall (s32), +28 si_arch (u32). */
+  uint64_t base = tf->lr;
+  volatile int32_t *si = (volatile int32_t *)l_sf_addr(base, L_SF_INFO);
+  si[0] = L_SIGSYS;
+  si[1] = (int32_t)trap_errno;
+  si[2] = L_SYS_SECCOMP;
+  si[3] = 0;
+  *(volatile uint64_t *)l_sf_addr(base, L_SF_INFO + 16) = call_addr;
+  *(volatile int32_t *)l_sf_addr(base, L_SF_INFO + 24) = syscall_nr;
+  *(volatile uint32_t *)l_sf_addr(base, L_SF_INFO + 28) = arch;
+
+  l_sig_enter_mask(cur, L_SIGSYS);
+  return 1;
+}
+
 int linux_compat_signal_deliver(struct process *grp, struct trap_frame *tf) {
   struct process *cur = current_process();
   if (!cur || !grp || cur->is_kernel_process || !tf)
@@ -3892,8 +4118,11 @@ int linux_compat_signal_deliver(struct process *grp, struct trap_frame *tf) {
        stop here.  Measured: `wineserver -k` sends SIGINT then SIGCONT, and
        the SIGCONT killed wineserver ("exited (signal 18)"). */
     l_sig_drop(cur, grp, sig);
-    if (!ho_linux_sig_dfl_ignored(sig))
+    if (!ho_linux_sig_dfl_ignored(sig)) {
+      linux_ns_on_exit(grp);
+      linux_seccomp_on_exit(grp);
       process_kill_group_sig(grp, sig);
+    }
     return 0;
   }
 
@@ -4710,6 +4939,8 @@ int linux_compat_lost_wake_scan(void) {
 
 const struct l_sysent l_tab_thr[] = {
     {L_SYS_clone, l_thr_clone, "clone"},
+    {L_SYS_clone3, l_thr_clone3, "clone3"},
+    {L_SYS_fork, l_thr_fork57, "fork"},
     {L_SYS_vfork, l_thr_vfork58, "vfork"},
     {L_SYS_HOS_VFORK_WAIT, l_thr_vfork_wait, "hos_vfork_wait"},
     {L_SYS_futex, l_thr_futex, "futex"},

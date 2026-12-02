@@ -113,6 +113,7 @@ void run_all_unit_tests(void) {
     extern void linux_sysfs_drm_test_suite(void);
     linux_sysfs_drm_test_suite(); /* Gate C7: /sys/dev/char/226:* PCI discovery */
   }
+  linux_compat_sandbox_test_suite(); /* Gate C6: Linux cred/ns/seccomp */
 #ifdef __x86_64__
   linux_compat_pi_test_suite(); /* PI futex word state machine (M6 park) */
   fpu_sig_test_suite(); /* M6/L63: signal-frame FP image: alignment guard */

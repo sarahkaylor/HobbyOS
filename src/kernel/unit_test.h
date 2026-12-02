@@ -81,5 +81,6 @@ void vfs_test_suite(void);
 void part_test_suite(void);
 void elf_loader_test_suite(void); /* docs/shared-libs.md lane B */
 void linux_compat_pi_test_suite(void); /* PI futex word state machine */
+void linux_compat_sandbox_test_suite(void); /* Gate C6: cred/ns/seccomp */
 
 #endif // UNIT_TEST_H
