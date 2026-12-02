@@ -113,15 +113,21 @@ void proclock_dump_note(int on);
  * pays for proc_lock when somebody is actually parked.
  */
 typedef struct {
-  volatile uint32_t locked; /**< 1 if held, 0 if free */
-  volatile uint32_t owner;  /**< cpu+1 of the holder, 0 = unowned */
-  /** pid of the holding thread.  `owner` is a CPU, and a CPU outlives the
-   *  thread that held the lock: if that thread dies inside the critical
-   *  section, the lock stays held by a plausible-looking CPU id for ever and
-   *  every later waiter spins on a lock nobody will ever release.  The pid is
-   *  what makes the leak attributable. */
+  volatile uint32_t locked; /**< diagnostic mirror: 1 if held, 0 if free */
+  volatile uint32_t owner;  /**< diagnostic mirror: cpu+1 of holder, 0 = unowned */
+  /** Diagnostic mirror of the holding thread's pid (authoritative ownership
+   *  lives in the single atomic 64-bit `state` word below). */
   volatile int32_t owner_pid;
-  volatile int32_t nwait;   /**< parked waiters (pid ring below) */
+  volatile int32_t nwait;   /**< waiters spinning on this lock */
+  /** Authoritative 64-bit atomic ownership token:
+   *    0                 = unlocked
+   *    YLOCK_RECLAIM_TOK = dead-owner reclaim in progress (exclusive)
+   *    otherwise         = ((uint64_t)gen << 32) | YLOCK_HELD_BIT |
+   *                        ((seq & 0x7FFF) << 16) | (pid & 0xFFFF)
+   *  Packing (gen, seq, pid) into one atomic word eliminates the 2-word
+   *  publish window and makes dead-owner reclaim CAS against the exact
+   *  observed token so a live owner can never be stolen. */
+  volatile uint64_t state;
   volatile uint8_t whead;   /**< ring write cursor (under proc_lock) */
   volatile uint8_t wtail;   /**< ring read cursor (under proc_lock) */
   volatile uint8_t wlost;   /**< ring overflowed: releaser must wake-scan */
@@ -135,6 +141,12 @@ int ylock_tryacquire(ylock_t *lock); /* 1 = acquired, 0 = held elsewhere */
 int ylock_owner_dead(ylock_t *lock);
 /** Reclaim a lock whose owning thread is gone.  1 = this caller reclaimed it. */
 int ylock_reclaim_if_owner_dead(ylock_t *lock);
+/** Reclaim only if `lock->state` still equals `expected_tok` and that owner is dead. */
+int ylock_reclaim_token(ylock_t *lock, uint64_t expected_tok);
+#if defined(KERNEL_MODE_UNIT_TEST) || defined(HOST_TEST)
+uint64_t ylock_seed_owner_for_test(ylock_t *lock, uint32_t owner_cpu,
+                                   int32_t pid);
+#endif
 void ylock_release(ylock_t *lock);
 
 void spinlock_init(spinlock_t *lock);

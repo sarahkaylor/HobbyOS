@@ -56,7 +56,16 @@ uint64_t timer_get_ms(void) { return host_now_ms; }
 int cpu_current_pids[16];               /* lockscale: "who runs on this CPU" */
 void uart_puts(const char *s) { (void)s; }  /* its dumps: not exercised here */
 void print_int(int v) { (void)v; }
-struct process *process_get_pcb(int pid) { (void)pid; return 0; }
+static struct process host_procs[16];
+static uint32_t host_slot_seq[16];
+struct process *process_get_pcb(int pid) {
+  if (pid <= 0 || pid >= 16) return 0;
+  return &host_procs[pid];
+}
+uint32_t process_slot_seq(int pid) {
+  if (pid <= 0 || pid >= 16) return 0;
+  return host_slot_seq[pid];
+}
 void blk_token_diag_row(const char *why) { (void)why; } /* lockscale wedge hook (cp-fat) */
 uint64_t timer_get_us(void) { return host_now_us; }
 /* Host steal clock (timer.h): what the audit subtracts from an IRQ-off
@@ -375,6 +384,77 @@ static void test_irqoff_steal_correction(void) {
   host_cons_bytes = 0;
 }
 
+/* Host unit test for atomic 64-bit ylock ownership & #157 TOCTOU protection. */
+static void test_ylock_atomic_reclaim_toctou(void) {
+  memset(host_procs, 0, sizeof host_procs);
+  memset(host_slot_seq, 0, sizeof host_slot_seq);
+  memset(cpu_current_pids, 0, sizeof cpu_current_pids);
+
+  static ylock_t y;
+  ylock_init(&y);
+  lock_register(&y, "host_ylock", 910, LOCK_CLASS_PROCESS);
+
+  /* 1. Dead pid 5 holds lock, then live pid 6 acquires it before stalled
+   *    waiter runs reclaim CAS with stale token -> MUST NOT steal! */
+  host_procs[5].state = PROC_STATE_EXITED;
+  host_slot_seq[5] = 10;
+  host_procs[6].state = PROC_STATE_RUNNING;
+  host_slot_seq[6] = 20;
+
+  uint64_t dead_tok = ylock_seed_owner_for_test(&y, 2, 5);
+  check(ylock_owner_dead(&y) == 1, "ylock: dead off-CPU pid 5 reported dead");
+
+  /* Simulate pid 5 releasing and live pid 6 acquiring on CPU 1 */
+  ylock_release(&y);
+  host_cpu = 1;
+  cpu_current_pids[1] = 6;
+  check(ylock_tryacquire(&y) == 1, "ylock: live pid 6 acquires lock");
+  uint64_t live_tok = y.state;
+  check(live_tok != 0 && live_tok != dead_tok, "ylock: live token distinct from dead token");
+
+  uint32_t st0 = lock_audit_ylock_steals();
+  check(ylock_reclaim_token(&y, dead_tok) == 0,
+        "ylock TOCTOU: stale dead token CAS fails after live handoff");
+  check(lock_audit_ylock_steals() == st0, "ylock TOCTOU: zero steals recorded");
+  check(y.state == live_tok && y.locked == 1 && y.owner_pid == 6,
+        "ylock TOCTOU: live pid 6 ownership & mirrors untouched");
+  ylock_release(&y);
+  cpu_current_pids[1] = 0;
+
+  /* 2. Killed owner STILL running on CPU 3 (mid-ext2_write): never stolen! */
+  host_procs[5].state = PROC_STATE_THREAD_DONE;
+  cpu_current_pids[3] = 5;
+  (void)ylock_seed_owner_for_test(&y, 4, 5);
+  check(ylock_owner_dead(&y) == 0,
+        "ylock: THREAD_DONE owner still on CPU 3 is NOT dead");
+  check(ylock_reclaim_if_owner_dead(&y) == 0,
+        "ylock: never steals from killed owner still running on CPU 3");
+  cpu_current_pids[3] = 0;
+  check(ylock_owner_dead(&y) == 1,
+        "ylock: once off all CPUs, THREAD_DONE owner is reclaimable");
+  check(ylock_reclaim_if_owner_dead(&y) == 1 && y.state == 0 && y.locked == 0,
+        "ylock: off-CPU dead owner reclaimed cleanly to 0");
+
+  /* 3. Recycled pid slot (slot_seq incremented while new process is RUNNING):
+   *    old leaked token IS reclaimed, new live token is NOT. */
+  host_procs[7].state = PROC_STATE_RUNNING;
+  host_slot_seq[7] = 42;
+  uint64_t old_tok = ylock_seed_owner_for_test(&y, 2, 7);
+  check(ylock_owner_dead(&y) == 0, "ylock: live pid 7 seq=42 not dead");
+  host_slot_seq[7] = 43; /* pid 7 was reaped and reused by a new live task */
+  check(ylock_owner_dead(&y) == 1,
+        "ylock: leaked token with stale slot_seq=42 detected dead despite new live pid 7");
+  check(ylock_reclaim_token(&y, old_tok) == 1 && y.state == 0,
+        "ylock: recycled-slot leaked token reclaimed");
+
+  /* 4. Unrecorded owner (pid == 0): never reclaimed. */
+  (void)ylock_seed_owner_for_test(&y, 2, 0);
+  check(ylock_owner_dead(&y) == 0 && ylock_reclaim_if_owner_dead(&y) == 0,
+        "ylock: unrecorded owner pid=0 never reclaimed");
+  ylock_release(&y);
+  host_cpu = 0;
+}
+
 int main(void) {
   printf("locksteal_test_host: GB-060 stale-owner steal + wedged-owner stall break\n");
   test_decision_table();
@@ -383,6 +463,7 @@ int main(void) {
   test_end_to_end_stallbreak();
   test_lockcnt_summary();
   test_irqoff_steal_correction();
+  test_ylock_atomic_reclaim_toctou();
   printf("locksteal_test_host: %d checks, %d failed\n", checks_run,
          checks_failed);
   return checks_failed == 0 ? 0 : 1;
