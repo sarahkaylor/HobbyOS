@@ -94,6 +94,7 @@
 #include "fs.h"
 #include "kline.h"
 #include "linux_layout.h"
+#include "linux_compat_sysfs_drm.h"
 #include "linux_syscall.h"
 #include "lock.h"
 #include "process.h"
@@ -320,15 +321,21 @@ static void l_stat_fill(const struct k_stat *ks, linux_stat_t *o) {
 }
 
 /* Resolve a user path and fill the Linux layout.  Returns 0 or -errno. */
-static int l_stat_path(struct process *p, uint64_t upath, linux_stat_t *o) {
+static int l_stat_path_ex(struct process *p, uint64_t upath, int follow_links,
+                          linux_stat_t *o) {
   char path[256];
   int r = l_copy_cstr(p, path, upath, sizeof path);
   if (r != 0) return r;
   struct k_stat ks;
   int err = 0;
-  if (file_stat_path(p, path, &ks, &err) != 0) return -(err ? err : EIO);
+  if (file_stat_path_ex(p, path, follow_links, &ks, &err) != 0)
+    return -(err ? err : EIO);
   l_stat_fill(&ks, o);
   return 0;
+}
+
+static int l_stat_path(struct process *p, uint64_t upath, linux_stat_t *o) {
+  return l_stat_path_ex(p, upath, 1, o);
 }
 
 static int l_stat_fd(struct process *p, int fd, linux_stat_t *o) {
@@ -361,11 +368,15 @@ static int l_proc_fstat(struct process *p, struct trap_frame *tf) {
   return l_ret(tf, 0);
 }
 
-/* lstat == stat: FAT16 has no symbolic links, so "do not follow" and "follow"
-   name the same object.  Saying so in one place beats a second code path that
-   would only ever be wrong in the same way. */
 static int l_proc_lstat(struct process *p, struct trap_frame *tf) {
-  return l_proc_stat(p, tf);
+  uint64_t upath = l_arg(tf, 0);
+  uint64_t ust = l_arg(tf, 1);
+  if (!ust) return l_ret(tf, -EFAULT);
+  linux_stat_t o;
+  int rc = l_stat_path_ex(p, upath, 0, &o);
+  if (rc != 0) return l_ret(tf, rc);
+  if (l_copy_to_user(p, ust, &o, sizeof o) != 0) return l_ret(tf, -EFAULT);
+  return l_ret(tf, 0);
 }
 
 /* newfstatat(dirfd, path, st, flags).  Supported: absolute paths, AT_FDCWD
@@ -387,7 +398,8 @@ static int l_proc_newfstatat(struct process *p, struct trap_frame *tf) {
     if (!(flags & L_AT_EMPTY_PATH) || dirfd == L_AT_FDCWD) return l_ret(tf, -ENOENT);
     rc = l_stat_fd(p, dirfd, &o);
   } else if (path[0] == '/' || dirfd == L_AT_FDCWD) {
-    rc = l_stat_path(p, upath, &o);
+    int follow = (flags & L_AT_SYMLINK_NOFOLLOW) ? 0 : 1;
+    rc = l_stat_path_ex(p, upath, follow, &o);
   } else {
     return l_ret(tf, -ENOTSUP);
   }
@@ -484,6 +496,8 @@ static int l_readlink_target(struct process *p, const char *path, char *out,
     if (r != 0) return r; /* -EBADF for a closed fd, -ENOENT for a nameless one */
     src = buf;
   } else {
+    int sn = linux_sysfs_drm_readlink(path, out, (int)cap);
+    if (sn > 0) return sn;
     return 0; /* not a virtual link */
   }
 

@@ -554,6 +554,8 @@ int file_lock_target(struct process *p, int fd, struct vfs_lock_key *key,
                      int *desc, uint32_t *open_flags);
 int file_stat_path(struct process *p, const char *path, struct k_stat *st,
                    int *errp);
+int file_stat_path_ex(struct process *p, const char *path, int follow_links,
+                      struct k_stat *st, int *errp);
 /* M6 launch plumbing: the absolute path an open fd was opened from, for
  * readlink("/proc/self/fd/N") and for re-opening through that link.
  * Returns 0, or -EBADF (no such fd) / -ENOENT (fd has no name). */

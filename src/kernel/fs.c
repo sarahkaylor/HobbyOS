@@ -24,6 +24,7 @@
 #include "tmpfs.h" /* cp/sys: the compat /tmp */
 #include "arch/cpu.h" /* C1-k6: get_cpuid for the per-CPU poll cap */
 #include "linux_snd.h" /* C4-audio: /dev/snd ALSA nodes */
+#include "linux_compat_sysfs_drm.h" /* Gate C7: /sys/dev/char/226:* DRM PCI discovery */
 #include "nv_drm.h"    /* AD102 DRM /dev/dri/{renderD128,card0} */
 #include "virtio_snd.h"
 #include "hbrdp.h"
@@ -1046,6 +1047,11 @@ static int file_read_procinfo(struct file *f, char *ubuf, int size) {
     f->maps_cursor = (idx << 10) | (off & 0x3FFu);
     return used;
   }
+  int sr = linux_sysfs_drm_read(f->path, f->maps_cursor, ubuf, size);
+  if (sr >= 0) {
+    f->maps_cursor += (uint32_t)sr;
+    return sr;
+  }
   char tmp[64];
   int len = proc_sysfs_render(f->path, tmp, (int)sizeof tmp);
   if (len <= 0 || f->maps_cursor >= (uint32_t)len) return 0;
@@ -1278,10 +1284,9 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
     return mpfd;
   }
 
-  /* Synthetic /proc/cpuinfo and /sys/devices/system/{cpu,node} topology
-     streams so Wine's init_logical_proc_info and glibc get_nprocs observe
-     all online SMP cores instead of failing with 0xc0000002. */
-  if (f->path[0] && proc_info_is_file(f->path)) {
+  /* Synthetic /proc/cpuinfo, /sys/devices/system/{cpu,node}, and sysfs DRM PCI
+     discovery files/directories. */
+  if (f->path[0] && (proc_info_is_file(f->path) || linux_sysfs_drm_is_file(f->path))) {
     if (flags & O_DIRECTORY) {
       f->type = FILE_TYPE_EMPTY;
       f->ref_count = 0;
@@ -1292,6 +1297,14 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
     int pifd = fd_install(cur, f);
     if (pifd == -1) { f->type = FILE_TYPE_EMPTY; f->ref_count = 0; return -EMFILE; }
     return pifd;
+  }
+  if (f->path[0] && linux_sysfs_drm_is_dir(f->path)) {
+    f->type = FILE_TYPE_DRIDIR;
+    f->dridir.cursor = 0;
+    f->open_flags = (uint32_t)flags;
+    int sdf = fd_install(cur, f);
+    if (sdf == -1) { f->type = FILE_TYPE_EMPTY; f->ref_count = 0; return -EMFILE; }
+    return sdf;
   }
 
   /* GB-020: virtual /proc/self/fd.  `ls /proc/self/fd` / sh readdir over it
@@ -2661,11 +2674,17 @@ int file_stat_fd(struct process *p, int fd, struct k_stat *st, int *errp) {
     k_stat_fill(st, K_DEV_SOCK, (unsigned long)g_fd + 1, K_S_IFSOCK | 0600, 0);
     return 0;
   case FILE_TYPE_PROCMAPS:
-  case FILE_TYPE_PROCINFO:
-    /* Linux reports procfs/sysfs text streams as 0444 regular files with
-       st_size 0; readers stream until EOF rather than size-gating. */
-    k_stat_fill(st, K_DEV_PROCFS, (unsigned long)g_fd + 1, K_S_IFREG | 0444, 0);
+  case FILE_TYPE_PROCINFO: {
+    /* Linux reports procfs/sysfs text streams as 0444 regular files; sysfs DRM
+       binary files (e.g. PCI config) report their exact byte size. */
+    uint32_t sm = K_S_IFREG | 0444;
+    uint64_t sino = (unsigned long)g_fd + 1;
+    int64_t ssz = 0;
+    if (f->type == FILE_TYPE_PROCINFO && f->path[0])
+      (void)linux_sysfs_drm_stat(f->path, 1, &sm, &sino, &ssz);
+    k_stat_fill(st, K_DEV_PROCFS, sino, sm, (long)ssz);
     return 0;
+  }
   case FILE_TYPE_CONSOLE:
     /* M2 stdio: a character device, 0644, size 0.  Mono's FileStream ctor
        fstat()s each stdio handle and refuses anything that is not a real
@@ -2771,6 +2790,10 @@ int file_getdents64(struct process *p, int fd, void *ubuf, int bufsize) {
   struct file *f = gfile(g_fd);
   FS_SLOT_CHECK(f);
   if (f->type == FILE_TYPE_DRIDIR) {
+    if (f->path[0] == '/' && f->path[1] == 's') {
+      int sr = linux_sysfs_drm_getdents64(f->path, &f->dridir.cursor, ubuf, bufsize);
+      if (sr >= 0) return sr;
+    }
     static const char *const dri_names[4] = { ".", "..", "card0", "renderD128" };
     static const uint8_t dri_types[4] = { 4, 4, 2, 2 }; /* DT_DIR, DT_CHR */
     int used = 0;
@@ -2900,12 +2923,26 @@ int file_fd_is_devfb(struct process *p, int fd) {
 
 int file_stat_path(struct process *p, const char *path, struct k_stat *st,
                    int *errp) {
+  return file_stat_path_ex(p, path, 1, st, errp);
+}
+
+int file_stat_path_ex(struct process *p, const char *path, int follow_links,
+                      struct k_stat *st, int *errp) {
   if (!path) { *errp = EINVAL; return -1; }
   /* M6 launch plumbing: the virtual maps file exists for access()/stat()
      (the host trace shows access("/proc/self/maps", F_OK) before the open). */
   if (fs_streq(path, "/proc/self/maps")) {
     k_stat_fill(st, K_DEV_PROCFS, 1, K_S_IFREG | 0444, 0);
     return 0;
+  }
+  {
+    uint32_t sm = 0;
+    uint64_t sino = 0;
+    int64_t ssz = 0;
+    if (linux_sysfs_drm_stat(path, follow_links, &sm, &sino, &ssz)) {
+      k_stat_fill(st, K_DEV_PROCFS, sino, sm, (long)ssz);
+      return 0;
+    }
   }
   if (proc_info_is_file(path)) {
     k_stat_fill(st, K_DEV_PROCFS, 4, K_S_IFREG | 0444, 0);
