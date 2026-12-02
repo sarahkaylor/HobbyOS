@@ -36,8 +36,12 @@
 #include <dix-config.h>
 #endif
 
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <stdint.h>
 #include <string.h>
+#include <unistd.h>
 #include <X11/X.h>
 #include "mi.h"
 #include <X11/Xproto.h>
@@ -401,6 +405,9 @@ hbHandleEvent(const struct hb_input_event *ev)
  * returns the raw triples.
  */
 static Bool hbUseGetEvents;
+static int hbInputFd = -1;
+static Bool hbInputPollNotify;
+#define HB_INPUT_NOTIFY_FALLBACK_MS 50
 
 static int
 hbReadBatch(struct hb_input_event *evs, int max)
@@ -408,6 +415,13 @@ hbReadBatch(struct hb_input_event *evs, int max)
     struct hb_raw_event raw[64];
     int n, i;
 
+    if (hbInputFd >= 0) {
+        ssize_t r = read(hbInputFd, evs, (size_t) max * sizeof(*evs));
+        if (r >= 0)
+            return (int) (r / (ssize_t) sizeof(*evs));
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
+            return 0;
+    }
     if (!hbUseGetEvents) {
         n = read_input_events(evs, max);
         if (n != -14 /* -EFAULT */)
@@ -444,7 +458,7 @@ hbDrainInput(void)
         for (i = 0; i < n; i++)
             hbHandleEvent(&evs[i]);
         total += n;
-    } while (n == 64 && total < 4096);
+    } while (n > 0 && total < 4096);
     /* A relative packet cut by the batch limit is finished by its own SYN
      * later; completed relative/absolute motion bursts flush once here. */
     if (!hbRelPacket) {
@@ -457,17 +471,68 @@ hbDrainInput(void)
 }
 
 static void
+hbInputNotify(int fd, int ready, void *data)
+{
+    (void) fd;
+    (void) ready;
+    (void) data;
+    (void) hbDrainInput();
+}
+
+static void
 hbBlockHandler(void *blockData, void *timeout)
 {
-    if (hbDrainInput() > 0)
+    if (hbDrainInput() > 0) {
         AdjustWaitForDelay(timeout, 0);
-    else
+    }
+    else if (hbInputPollNotify) {
+        int fallback = hbInputPollMs == HB_INPUT_POLL_MS_DEFAULT
+                           ? HB_INPUT_NOTIFY_FALLBACK_MS
+                           : hbInputPollMs;
+        AdjustWaitForDelay(timeout, fallback);
+    }
+    else {
         AdjustWaitForDelay(timeout, hbInputPollMs);
+    }
 }
 
 static void
 hbWakeupHandler(void *blockData, int result)
 {
+}
+
+static void
+hbOpenInputNotifyFd(void)
+{
+    int fd;
+    struct pollfd pfd;
+    int pr;
+
+    if (hbInputFd >= 0)
+        return;
+    fd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
+    if (fd < 0)
+        return;
+    hbInputFd = fd;
+    /* Drain any queued startup events so the readiness probe tests an empty ring. */
+    (void) hbDrainInput();
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    pr = poll(&pfd, 1, 0);
+    if (pr == 0 && (pfd.revents & (POLLIN | POLLERR | POLLNVAL)) == 0) {
+        if (SetNotifyFd(fd, hbInputNotify, X_NOTIFY_READ, NULL)) {
+            hbInputPollNotify = TRUE;
+            LogMessage(X_INFO, "hobbyos: input: event-driven /dev/input/event0 "
+                       "via SetNotifyFd (fallback %d ms)\n",
+                       HB_INPUT_NOTIFY_FALLBACK_MS);
+            return;
+        }
+    }
+    /* Older kernel without pollable FILE_TYPE_DEVINPUT: fall back to timed poll. */
+    close(fd);
+    hbInputFd = -1;
+    hbInputPollNotify = FALSE;
 }
 
 void
@@ -484,6 +549,7 @@ InitInput(int argc, char *argv[])
     xiclass = MakeAtom(XI_KEYBOARD, sizeof(XI_KEYBOARD) - 1, TRUE);
     AssignTypeAndName(hbKeyboard, xiclass, "HobbyOS keyboard");
     (void) mieqInit();
+    hbOpenInputNotifyFd();
     if (!hbBlockRegistered)
         hbBlockRegistered = RegisterBlockAndWakeupHandlers(hbBlockHandler,
                                                            hbWakeupHandler,
@@ -493,6 +559,13 @@ InitInput(int argc, char *argv[])
 void
 CloseInput(void)
 {
+    if (hbInputFd >= 0) {
+        if (hbInputPollNotify)
+            RemoveNotifyFd(hbInputFd);
+        close(hbInputFd);
+        hbInputFd = -1;
+        hbInputPollNotify = FALSE;
+    }
     if (hbBlockRegistered) {
         RemoveBlockAndWakeupHandlers(hbBlockHandler, hbWakeupHandler, NULL);
         hbBlockRegistered = FALSE;
