@@ -359,13 +359,14 @@ run_guest_boot() {
     if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
       default_hvf=1
     fi
-    local machine="virt"
+    local machine="virt,highmem=on"
     local accel="tcg,thread=multi"
     local cpu="cortex-a53"
+    local extra_flags=(-semihosting)
     if [ "${HOBBYOS_ARM_HVF:-$default_hvf}" = "1" ]; then
-      machine="virt,gic-version=3"; accel="hvf"; cpu="host"
+      machine="virt,gic-version=3,highmem=on"; accel="hvf"; cpu="host"; extra_flags=()
     fi
-    qcmd=(qemu-system-aarch64 -M "$machine" -cpu "$cpu" -smp 4 -m 8192M
+    qcmd=(qemu-system-aarch64 -M "$machine" -cpu "$cpu" -smp 4 -m 16384M
           -accel "$accel" -bios "$fw"
           -display none -serial "file:$serial_log"
           -drive "if=none,file=$WORK_DISK,format=raw,id=hd0"
@@ -373,7 +374,7 @@ run_guest_boot() {
           -device virtio-gpu-device -device virtio-keyboard-device -device virtio-tablet-device
           -netdev user,id=net0
           -device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56
-          -semihosting -action shutdown=poweroff
+          "${extra_flags[@]}" -action shutdown=poweroff
           -qmp "unix:$qmp_sock,server,nowait")
   fi
 

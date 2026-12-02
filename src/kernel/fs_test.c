@@ -551,6 +551,14 @@ static void test_fs_devnull_devurandom(void) {
   EXPECT_EQ(file_fcntl(cur, nr, K_F_GETFL, 0), 0x0);  /* opened O_RDONLY=0 */
   EXPECT_EQ(file_fcntl(cur, nr, K_F_SETFL, K_O_NONBLOCK), 0);  /* set O_NONBLOCK */
   EXPECT_EQ(file_fcntl(cur, nr, K_F_GETFL, 0), K_O_NONBLOCK);  /* now reflects it */
+  /* select(2) on /dev/null must report ready (not -EBADF). */
+  {
+    uint32_t rbits[1] = {1u << nr}, wbits[1] = {1u << nr}, ebits[1] = {0};
+    int s = file_select_words_us(cur, nr + 1, rbits, wbits, ebits, 1, 0);
+    EXPECT_EQ(s, 2);
+    EXPECT_EQ((rbits[0] & (1u << nr)) != 0, 1);
+    EXPECT_EQ((wbits[0] & (1u << nr)) != 0, 1);
+  }
   EXPECT_EQ(file_close(cur, nr), 0);
 
   /* /dev/urandom: open(O_RDONLY), read(16)=16, consecutive draws differ. */
@@ -587,7 +595,31 @@ static void test_fs_devnull_devurandom(void) {
   cerr = 0;
   EXPECT_EQ((int)file_seek(cur, cfd, 0, 0, &cerr), -1);
   EXPECT_EQ(cerr, ESPIPE);
+  /* select(2) on /dev/console reports write-ready (not -EBADF). */
+  {
+    uint32_t rbits[1] = {0}, wbits[1] = {1u << cfd}, ebits[1] = {0};
+    int s = file_select_words_us(cur, cfd + 1, rbits, wbits, ebits, 1, 0);
+    EXPECT_EQ(s, 1);
+    EXPECT_EQ((wbits[0] & (1u << cfd)) != 0, 1);
+  }
   EXPECT_EQ(file_close(cur, cfd), 0);
+
+  /* select(2) on a regular root-ext2 file must report ready (not -EBADF;
+   * apt-get's https method selects on its partial output file fd). */
+  {
+    int efd = file_open(cur, "/SELECT_TST.TMP", 0x42 /* O_RDWR | O_CREAT */);
+    EXPECT_EQ(efd >= 0, 1);
+    if (efd >= 0 && efd < 32) {
+      uint32_t rbits[1] = {1u << efd}, wbits[1] = {1u << efd}, ebits[1] = {0};
+      int s = file_select_words_us(cur, efd + 1, rbits, wbits, ebits, 1, 0);
+      EXPECT_EQ(s, 2);
+      EXPECT_EQ((rbits[0] & (1u << efd)) != 0, 1);
+      EXPECT_EQ((wbits[0] & (1u << efd)) != 0, 1);
+      EXPECT_EQ(file_close(cur, efd), 0);
+    }
+    extern int vfs_unlink(const char *path);
+    (void)vfs_unlink("/SELECT_TST.TMP");
+  }
 
   /* fstat-by-path agrees with fstat-by-fd for the node. */
   struct k_stat pst;

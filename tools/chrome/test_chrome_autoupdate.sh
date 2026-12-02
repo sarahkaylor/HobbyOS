@@ -543,9 +543,9 @@ else
   if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
     default_hvf=1
   fi
-  machine="virt"; accel="tcg,thread=multi"; cpu="cortex-a53"
-  [ "${HOBBYOS_ARM_HVF:-$default_hvf}" = "1" ] && { machine="virt,gic-version=3"; accel="hvf"; cpu="host"; }
-  qcmd=(qemu-system-aarch64 -M "$machine" -cpu "$cpu" -smp 4 -m 8192M
+  machine="virt,highmem=on"; accel="tcg,thread=multi"; cpu="cortex-a53"; extra_flags=(-semihosting)
+  [ "${HOBBYOS_ARM_HVF:-$default_hvf}" = "1" ] && { machine="virt,gic-version=3,highmem=on"; accel="hvf"; cpu="host"; extra_flags=(); }
+  qcmd=(qemu-system-aarch64 -M "$machine" -cpu "$cpu" -smp 4 -m 16384M
         -accel "$accel" -bios "$fw"
         -display none -serial "file:$SERIAL_LOG"
         -drive "if=none,file=$WORK_DISK,format=raw,id=hd0"
@@ -553,7 +553,7 @@ else
         -device virtio-gpu-device -device virtio-keyboard-device -device virtio-tablet-device
         -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${CDP_PORT}-:${CDP_PORT}"
         -device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56
-        -semihosting -action shutdown=poweroff)
+        "${extra_flags[@]}" -action shutdown=poweroff)
 fi
 
 log "booting HobbyOS guest for Gate C5 (timeout=${TIMEOUT}s)"

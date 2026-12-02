@@ -2112,10 +2112,20 @@ static int f1_probe_fd(struct process *p, int fd, int *r, int *w, int *e,
     *r = 1;
     return 0;
   }
-  /* cp/sys: tmpfs files and memfds are regular files (read + write ready). */
+  /* cp/sys: tmpfs/ext2 regular files, memfds, /dev/null, /dev/urandom, and
+   * virtual proc/dir nodes are always ready per POSIX select(2)/poll(2). */
   if (f->type == FILE_TYPE_TMPFS || f->type == FILE_TYPE_TMPFSDIR ||
-      f->type == FILE_TYPE_MEMFD) {
+      f->type == FILE_TYPE_EXT2 || f->type == FILE_TYPE_EXT2DIR ||
+      f->type == FILE_TYPE_MEMFD || f->type == FILE_TYPE_DEVNULL ||
+      f->type == FILE_TYPE_DEVURANDO || f->type == FILE_TYPE_PROCINFO ||
+      f->type == FILE_TYPE_PROCFD || f->type == FILE_TYPE_PROCMAPS ||
+      f->type == FILE_TYPE_FAT16DIR || f->type == FILE_TYPE_NFSDIR ||
+      f->type == FILE_TYPE_DRIDIR) {
     *r = 1;
+    *w = 1;
+    return 0;
+  }
+  if (f->type == FILE_TYPE_CONSOLE) {
     *w = 1;
     return 0;
   }
