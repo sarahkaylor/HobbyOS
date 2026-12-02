@@ -175,9 +175,7 @@ fsck_and_inspect_gpt_or_ext2() {
     p2_sectors="$(python3 - "$img" <<'PY'
 import struct, sys
 with open(sys.argv[1], "rb") as f:
-    f.seek(2 * 512 + 128)  # GPT entry 1
-    first_lba, last_lba = struct.unpack("<QQ", f.read(16)[0:16]) if False else (0, 0)
-    f.seek(2 * 512 + 128 + 32)
+    f.seek(2 * 512 + 128 + 32)  # GPT entry 1 first/last LBA
     first_lba, last_lba = struct.unpack("<QQ", f.read(16))
 print(f"{first_lba} {last_lba - first_lba + 1}")
 PY
@@ -283,10 +281,8 @@ trap '[ "$KEEP_DISK" -eq 1 ] || rm -f "$WORK_DISK"' EXIT
 INSTALL_SH="$OUT_DIR/hobbyos-c3-install.sh"
 PERSIST_SH="$OUT_DIR/hobbyos-c3-verify-persist.sh"
 DEB_GUEST_ARG="$DEB_SRC"
-EXTRA_INJECT=()
 if [ -f "$DEB_SRC" ]; then
   DEB_GUEST_ARG="/tmp/staged_chrome.deb"
-  EXTRA_INJECT+=("--inject" "${DEB_SRC}:tmp/staged_chrome.deb:0644")
 fi
 write_guest_install_script "$INSTALL_SH" "$DEB_GUEST_ARG"
 write_guest_persist_script "$PERSIST_SH"
@@ -358,10 +354,14 @@ run_guest_boot() {
       [ -f "$c" ] && { fw="$c"; break; }
     done
     [ -n "$fw" ] || fail "AAVMF firmware not found"
+    local default_hvf=0
+    if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
+      default_hvf=1
+    fi
     local machine="virt"
     local accel="tcg,thread=multi"
     local cpu="cortex-a53"
-    if [ "${HOBBYOS_ARM_HVF:-0}" = "1" ]; then
+    if [ "${HOBBYOS_ARM_HVF:-$default_hvf}" = "1" ]; then
       machine="virt,gic-version=3"; accel="hvf"; cpu="host"
     fi
     qcmd=(qemu-system-aarch64 -M "$machine" -cpu "$cpu" -smp 4 -m 8192M

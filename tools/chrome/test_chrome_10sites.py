@@ -40,6 +40,7 @@ import base64
 import json
 import os
 import re
+import shlex
 import socket
 import struct
 import subprocess
@@ -357,8 +358,11 @@ class CDPClient:
             else:
                 self.events.append(msg)
 
-    def eval_js(self, expr: str, timeout: float = 15.0):
-        res = self.call("Runtime.evaluate", {"expression": expr, "returnByValue": True, "awaitPromise": True}, timeout=timeout)
+    def eval_js(self, expr: str, timeout: float = 15.0, user_gesture: bool = False):
+        params: dict = {"expression": expr, "returnByValue": True, "awaitPromise": True}
+        if user_gesture:
+            params["userGesture"] = True
+        res = self.call("Runtime.evaluate", params, timeout=timeout)
         if "exceptionDetails" in res:
             raise RuntimeError(f"JS exception: {res['exceptionDetails']}")
         return res.get("result", {}).get("value")
@@ -400,19 +404,53 @@ class CDPClient:
 
 
 # ----------------------------------------------------------- Checks ---
-def check_flags_and_uid(browser_ws: CDPClient, gpu_mode: str, require_uid: int | None,
-                        extra_cmdline: list[str] | None, skip_flag_check: bool) -> dict:
-    info: dict = {"checked": not skip_flag_check, "cmdline": [], "uid": None, "errors": []}
+def check_flags_and_uid(page_ws: CDPClient, gpu_mode: str, require_uid: int | None,
+                        is_local_launch: bool, expected_profile_prefix: str | None,
+                        skip_flag_check: bool) -> dict:
+    """Fail-closed CLI flag and non-root identity audit via chrome://version DOM."""
+    info: dict = {
+        "checked": not skip_flag_check,
+        "cmdline": [],
+        "executable_path": "",
+        "profile_path": "",
+        "uid": None,
+        "errors": [],
+    }
     if skip_flag_check:
         return info
 
-    cmdline = list(extra_cmdline or [])
-    if not cmdline:
-        try:
-            res = browser_ws.call("Browser.getBrowserCommandLine", timeout=5.0)
-            cmdline = res.get("arguments", [])
-        except Exception:
-            pass
+    page_ws.events.clear()
+    page_ws.call("Page.navigate", {"url": "chrome://version"})
+    time.sleep(2.0)
+    raw = page_ws.eval_js(
+        """(() => {
+            const get = (id) => {
+                const el = document.getElementById(id);
+                return el ? (el.innerText || el.textContent || '').trim() : '';
+            };
+            return JSON.stringify({
+                command_line: get('command_line'),
+                profile_path: get('profile_path'),
+                executable_path: get('executable_path'),
+                version: get('version'),
+            });
+        })()"""
+    )
+    parsed = json.loads(raw) if isinstance(raw, str) else {}
+    cmd_str = (parsed.get("command_line") or "").strip()
+    profile_path = (parsed.get("profile_path") or "").strip()
+    info["executable_path"] = (parsed.get("executable_path") or "").strip()
+    info["profile_path"] = profile_path
+
+    # Fail closed: never allow an empty/unreadable command line to pass silently
+    if not cmd_str:
+        info["errors"].append("could not read Chrome command line from chrome://version (#command_line empty)")
+        return info
+
+    try:
+        cmdline = shlex.split(cmd_str)
+    except ValueError:
+        cmdline = cmd_str.split()
     info["cmdline"] = cmdline
 
     bad_set = set(FORBIDDEN_FLAGS_ALWAYS)
@@ -424,11 +462,24 @@ def check_flags_and_uid(browser_ws: CDPClient, gpu_mode: str, require_uid: int |
         info["errors"].append(f"forbidden workaround flags present: {found_bad}")
 
     if require_uid is not None:
-        # Check current or launched Chrome process UID if on local host
-        uid = os.getuid()
-        info["uid"] = uid
-        if uid != require_uid:
-            info["errors"].append(f"expected uid={require_uid}, got uid={uid}")
+        if is_local_launch:
+            uid = os.getuid()
+            info["uid"] = uid
+            if uid != require_uid:
+                info["errors"].append(f"expected local Chrome uid={require_uid}, got uid={uid}")
+        # In both local and remote/guest CDP modes, verify guest profile_path is non-root
+        if not profile_path:
+            info["errors"].append("could not read #profile_path from chrome://version")
+        elif profile_path == "/root" or profile_path.startswith("/root/"):
+            info["errors"].append(f"Chrome profile is under /root ({profile_path}); expected non-root user")
+        else:
+            prefix = expected_profile_prefix
+            if prefix is None and not is_local_launch and require_uid == 1000:
+                prefix = "/home/hobby"
+            if prefix and not profile_path.startswith(prefix):
+                info["errors"].append(
+                    f"guest profile_path={profile_path!r} does not start with expected non-root prefix {prefix!r}"
+                )
     return info
 
 
@@ -648,7 +699,9 @@ def check_multitab_and_audio(host: str, port: int, browser_ws: CDPClient, min_ta
                 ws.close()
 
         # Multi-tab WebAudio mixing check: 2 simultaneous oscillators (440 Hz + 660 Hz)
-        audio_info: dict = {"played": False}
+        # Uses userGesture=True + await ac.resume() so Chrome Autoplay Policy does not leave
+        # AudioContext suspended, and asserts both contexts enter "running" for >= 3.0s.
+        audio_info: dict = {"played": False, "states": [], "webaudio_ok": False}
         if len(created_ids) >= 2 and all(tid in by_id for tid in created_ids[:2]):
             freqs = [440, 660]
             sockets = []
@@ -656,23 +709,32 @@ def check_multitab_and_audio(host: str, port: int, browser_ws: CDPClient, min_ta
                 for tid, hz in zip(created_ids[:2], freqs):
                     ws = CDPClient(rewrite_ws_host(by_id[tid]["webSocketDebuggerUrl"], host, port))
                     ws.call("Runtime.enable")
-                    ws.eval_js(
-                        f"(() => {{ try {{ const ac = new AudioContext(); const o = ac.createOscillator(); "
-                        f"const g = ac.createGain(); g.gain.value = 0.25; o.frequency.value = {hz}; "
+                    st = ws.eval_js(
+                        f"(async () => {{ try {{ const ac = new AudioContext(); "
+                        f"await ac.resume(); "
+                        f"const o = ac.createOscillator(); "
+                        f"const g = ac.createGain(); g.gain.value = 0.30; o.frequency.value = {hz}; "
                         f"o.connect(g); g.connect(ac.destination); o.start(); "
-                        f"setTimeout(() => {{ o.stop(); ac.close(); }}, 2500); return ac.state; }} "
-                        f"catch(e) {{ return 'err:' + e; }} }})()"
+                        f"setTimeout(() => {{ try {{ o.stop(); ac.close(); }} catch(e) {{}} }}, 3000); "
+                        f"return ac.state; }} catch(e) {{ return 'err:' + e; }} }})()",
+                        timeout=10.0,
+                        user_gesture=True,
                     )
+                    audio_info["states"].append(st)
                     sockets.append(ws)
                 audio_info["played"] = True
-                time.sleep(3.0)
+                audio_info["webaudio_ok"] = (
+                    len(audio_info["states"]) == 2
+                    and all(s == "running" for s in audio_info["states"])
+                )
+                time.sleep(3.2)
             finally:
                 for ws in sockets:
                     ws.close()
 
         if audio_wav and os.path.exists(audio_wav) and os.path.exists(WAVCHECK):
             wr = subprocess.run(
-                [sys.executable, WAVCHECK, audio_wav, "--min-active-s", "0.5", "--json"],
+                [sys.executable, WAVCHECK, audio_wav, "--min-active-s", "2.0", "--json"],
                 capture_output=True, text=True,
             )
             audio_info["wavcheck_rc"] = wr.returncode
@@ -689,7 +751,7 @@ def check_multitab_and_audio(host: str, port: int, browser_ws: CDPClient, min_ta
                 pass
 
     alive_ok = sum(1 for r in tab_results if r.get("ok"))
-    ok = alive_ok >= min_tabs and audio_info.get("wav_ok", True)
+    ok = alive_ok >= min_tabs and audio_info.get("webaudio_ok", False) and audio_info.get("wav_ok", True)
     return {"ok": ok, "min_tabs": min_tabs, "alive_ok": alive_ok, "tabs": tab_results, "audio": audio_info}
 
 
@@ -795,6 +857,10 @@ def main() -> int:
     ap.add_argument("--screenshot-dir", required=True, help="Directory to store PNG screenshots")
     ap.add_argument("--report", default=None, help="Output JSON report path (default: <screenshot-dir>/10sites_report.json)")
     ap.add_argument("--require-uid", type=int, default=None, help="Require Chrome to run as this UID (e.g. 1000)")
+    ap.add_argument("--expected-profile-prefix", default=None,
+                    help="Expected non-root guest #profile_path prefix (default /home/hobby in remote CDP mode)")
+    ap.add_argument("--extra-chrome-flag", action="append", default=[],
+                    help="Extra flag when --launch-chrome is used (e.g. for negative flag-audit testing)")
     ap.add_argument("--skip-flag-check", action="store_true")
     ap.add_argument("--skip-sandbox-check", action="store_true")
     ap.add_argument("--skip-gpu-check", action="store_true")
@@ -824,6 +890,7 @@ def main() -> int:
             "--window-size=1280,900",
             "--no-first-run",
             "--no-default-browser-check",
+            *args.extra_chrome_flag,
             "about:blank",
         ]
         env = os.environ.copy()
@@ -863,9 +930,17 @@ def main() -> int:
         page_ws.call("Page.enable")
         page_ws.call("Runtime.enable")
 
-        # 1. Zero workaround CLI flags & UID check
-        fchk = check_flags_and_uid(browser_ws, gpu_mode, args.require_uid, launched_cmd or None, args.skip_flag_check)
+        # 1. Zero workaround CLI flags & UID check (fail-closed via chrome://version DOM)
+        fchk = check_flags_and_uid(
+            page_ws, gpu_mode, args.require_uid, args.launch_chrome,
+            args.expected_profile_prefix, args.skip_flag_check,
+        )
         report["flags_check"] = fchk
+        print(
+            f"[10SITES] flags/uid ok={len(fchk['errors']) == 0} "
+            f"argc={len(fchk['cmdline'])} profile={fchk['profile_path']!r} errors={fchk['errors']}",
+            flush=True,
+        )
         for err in fchk["errors"]:
             report["failures"].append(f"flags: {err}")
 

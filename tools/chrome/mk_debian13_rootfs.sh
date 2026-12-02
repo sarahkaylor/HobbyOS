@@ -377,17 +377,19 @@ EOF
 #!/usr/bin/pulseaudio -nF
 # HobbyOS PulseAudio configuration: ALSA playback sink (linux_snd.c) with
 # automatic null-sink fallback (for headless/ARM64 QEMU without virtio-snd).
+# Invoked with `pulseaudio -n -F /etc/pulse/hobbyos-default.pa` so /etc/pulse/default.pa
+# is never loaded first, and ALSA targets plughw:0,0 directly (avoiding loopback via
+# libasound2-plugins' default->pulse route).
 .fail
 load-module module-device-restore
 load-module module-stream-restore
 load-module module-card-restore
-load-module module-native-protocol-unix auth-anonymous=1
+load-module module-native-protocol-unix auth-anonymous=1 socket=/run/user/1000/pulse/native
 load-module module-default-device-restore
 load-module module-always-sink
-load-module module-rescue-streams
 
 .nofail
-load-module module-alsa-sink device=default sink_name=hobbyos_alsa sink_properties="device.description='HobbyOS ALSA Audio'"
+load-module module-alsa-sink device=plughw:0,0 sink_name=hobbyos_alsa sink_properties="device.description='HobbyOS ALSA Audio'"
 .fail
 EOF
   chmod 0644 "$root/etc/pulse/hobbyos-default.pa"
@@ -639,15 +641,14 @@ if command -v pulseaudio >/dev/null 2>&1; then
     XDG_RUNTIME_DIR="$RUNTIME_DIR" \
     PULSE_RUNTIME_PATH="$PULSE_DIR" \
     /usr/local/bin/hobbyos-run-as-hobby \
-    pulseaudio --daemonize=yes --exit-idle-time=-1 --disallow-exit \
-      --load="module-native-protocol-unix auth-anonymous=1 socket=$PULSE_SOCK" \
-      --file=/etc/pulse/hobbyos-default.pa 2>&1 || \
+    pulseaudio -n -F /etc/pulse/hobbyos-default.pa \
+      --daemonize=yes --exit-idle-time=-1 --disallow-exit 2>&1 || \
     DBUS_SESSION_BUS_ADDRESS="$SESSION_BUS_ADDR" \
     XDG_RUNTIME_DIR="$RUNTIME_DIR" \
     PULSE_RUNTIME_PATH="$PULSE_DIR" \
     /usr/local/bin/hobbyos-run-as-hobby \
-    pulseaudio --daemonize=yes --exit-idle-time=-1 --disallow-exit \
-      -n --load="module-native-protocol-unix auth-anonymous=1 socket=$PULSE_SOCK" \
+    pulseaudio -n --daemonize=yes --exit-idle-time=-1 --disallow-exit \
+      --load="module-native-protocol-unix auth-anonymous=1 socket=$PULSE_SOCK" \
       --load="module-null-sink sink_name=hobbyos_null" 2>&1 || \
     log "WARN: pulseaudio failed to start (non-fatal)"
     wait_path "$PULSE_SOCK" 20 && log "pulseaudio ready ($PULSE_SOCK)" || true

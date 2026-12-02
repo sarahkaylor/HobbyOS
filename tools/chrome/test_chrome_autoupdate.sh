@@ -203,7 +203,8 @@ def wait_ver(port, timeout=30):
 def main():
     port = int(sys.argv[1])
     out_json = sys.argv[2]
-    ver = wait_ver(port)
+    expect_ver = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else None
+    ver = wait_ver(port, timeout=60)
     with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=5) as r:
         targets = json.loads(r.read().decode())
     page = next(t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl"))
@@ -252,11 +253,24 @@ def main():
         "returnByValue": True,
     })
     info = json.loads(ev["result"]["result"]["value"])
-    report = {"browser_version": ver.get("Browser"), "components_count": info["count"], "sample": info["text"][:2000]}
+    browser_ver = ver.get("Browser", "")
+    ver_match = (expect_ver is None) or (expect_ver in browser_ver)
+    report = {
+        "browser_version": browser_ver,
+        "expected_version": expect_ver,
+        "version_match": ver_match,
+        "components_count": info["count"],
+        "sample": info["text"][:2000],
+    }
     with open(out_json, "w") as f:
         json.dump(report, f, indent=2)
-    print(f"[C5-OMAHA] browser={report['browser_version']} components={report['components_count']}")
-    if report["components_count"] < 1:
+    print(f"[C5-OMAHA] browser={browser_ver} expected={expect_ver} match={ver_match} components={report['components_count']}")
+    try:
+        bws = WS(ver["webSocketDebuggerUrl"])
+        bws.call("Browser.close")
+    except Exception:
+        pass
+    if report["components_count"] < 1 or not ver_match:
         sys.exit(1)
 
 if __name__ == "__main__":
@@ -349,6 +363,27 @@ rmdir "\$BACKUP_SRC" 2>/dev/null || true
 
 sync
 echo "[C5] AUTOUPDATE_APT_PASS pkg=\$PKG_NAME from=\$VER_N1 to=\$VER_N"
+
+# Phase C (guest mode): relaunch upgraded Chrome as uid=1000 (hobby) on CDP_PORT so host
+# verifies post-upgrade Browser.getVersion == VER_N and live Omaha chrome://components.
+if [ "${MODE}" = "guest" ] && [ "${SKIP_OMAHA}" -eq 0 ] && [ "\$PKG_NAME" = "google-chrome-stable" ]; then
+  if [ -r /run/user/1000/hobbyos-session.env ]; then
+    set -a; . /run/user/1000/hobbyos-session.env; set +a
+  fi
+  export DISPLAY="\${DISPLAY:-:0}"
+  echo "[C5] === Phase C: launching upgraded Chrome (version=\$VER_N) on CDP port ${CDP_PORT} ==="
+  /usr/local/bin/hobbyos-run-as-hobby /usr/bin/google-chrome-stable \
+    --remote-debugging-port=${CDP_PORT} \
+    --remote-debugging-address=0.0.0.0 \
+    --no-first-run --no-default-browser-check about:blank \
+    > /tmp/c5_chrome_omaha.log 2>&1 &
+  CHROME_PID=\$!
+  echo "[C5] CHROME_CDP_READY port=${CDP_PORT} pid=\$CHROME_PID"
+  # Stay alive until host closes Chrome via Browser.close (bounded wait)
+  wait "\$CHROME_PID" || true
+  sync
+  echo "[C5] CHROME_CDP_DONE"
+fi
 EOF
 chmod 0755 "$C5_RUNNER"
 
@@ -419,7 +454,9 @@ if [ "$MODE" = "chroot-selftest" ]; then
     fi
     CHROME_PID=$!
     HTTP_PIDS+=($CHROME_PID)
-    python3 "$OMAHA_PY" "$CDP_PORT" "$OUT_DIR/omaha_components.json"
+    EXPECT_VER=""
+    [ "$FAST_SYNTHETIC" -eq 0 ] && EXPECT_VER="${VER_N%-*}"
+    python3 "$OMAHA_PY" "$CDP_PORT" "$OUT_DIR/omaha_components.json" "$EXPECT_VER"
     kill "$CHROME_PID" "$XVFB_PID" 2>/dev/null || true
     log "PASS Phase C: live Omaha chrome://components verified ($OUT_DIR/omaha_components.json)"
   fi
@@ -500,8 +537,12 @@ else
     [ -f "$c" ] && { fw="$c"; break; }
   done
   [ -n "$fw" ] || fail "AAVMF not found"
+  default_hvf=0
+  if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
+    default_hvf=1
+  fi
   machine="virt"; accel="tcg,thread=multi"; cpu="cortex-a53"
-  [ "${HOBBYOS_ARM_HVF:-0}" = "1" ] && { machine="virt,gic-version=3"; accel="hvf"; cpu="host"; }
+  [ "${HOBBYOS_ARM_HVF:-$default_hvf}" = "1" ] && { machine="virt,gic-version=3"; accel="hvf"; cpu="host"; }
   qcmd=(qemu-system-aarch64 -M "$machine" -cpu "$cpu" -smp 4 -m 8192M
         -accel "$accel" -bios "$fw"
         -display none -serial "file:$SERIAL_LOG"
@@ -520,9 +561,29 @@ HTTP_PIDS+=($QPID)
 
 deadline=$(( $(date +%s) + TIMEOUT ))
 ok=0
+omaha_done=0
+want_guest_omaha=0
+if [ "$SKIP_OMAHA" -eq 0 ] && [ "$PKG_NAME" = "google-chrome-stable" ]; then
+  want_guest_omaha=1
+fi
+
 while [ "$(date +%s)" -lt "$deadline" ]; do
   if [ -f "$SERIAL_LOG" ]; then
-    grep -aq '\[C5\] AUTOUPDATE_APT_PASS' "$SERIAL_LOG" && { ok=1; break; }
+    if [ "$want_guest_omaha" -eq 1 ]; then
+      if grep -aq '\[C5\] CHROME_CDP_READY' "$SERIAL_LOG"; then
+        ok=1
+        log "Phase C (guest): running live Omaha chrome://components + post-upgrade Browser.getVersion==${VER_N%-*} check on CDP port ${CDP_PORT}"
+        if python3 "$OMAHA_PY" "$CDP_PORT" "$OUT_DIR/omaha_components.json" "${VER_N%-*}"; then
+          omaha_done=1
+          log "PASS Phase C (guest): live Omaha + post-upgrade Chrome version verified ($OUT_DIR/omaha_components.json)"
+        else
+          ok=0
+        fi
+        break
+      fi
+    else
+      grep -aq '\[C5\] AUTOUPDATE_APT_PASS' "$SERIAL_LOG" && { ok=1; break; }
+    fi
     grep -aqE '\[C5\] FAIL|KERNEL PANIC|\[KERNEL\] FATAL' "$SERIAL_LOG" && break
   fi
   kill -0 "$QPID" 2>/dev/null || break
@@ -533,7 +594,9 @@ done
 kill -TERM "$QPID" 2>/dev/null || true
 wait "$QPID" 2>/dev/null || true
 
-[ "$ok" -eq 1 ] || fail "guest C5 did not reach AUTOUPDATE_APT_PASS (see $SERIAL_LOG)"
+[ "$ok" -eq 1 ] || fail "guest C5 failed (want_omaha=$want_guest_omaha omaha_done=$omaha_done; see $SERIAL_LOG)"
+grep -aq '\[C5\] AUTOUPDATE_APT_PASS' "$SERIAL_LOG" || fail "guest C5 missing AUTOUPDATE_APT_PASS (see $SERIAL_LOG)"
+[ "$want_guest_omaha" -eq 0 ] || [ "$omaha_done" -eq 1 ] || fail "guest C5 Phase C Omaha / version check did not complete"
 
 # Verify e2fsck -fn == 0 on Partition 2
 p2_chk="$OUT_DIR/.p2_chk.ext2"
