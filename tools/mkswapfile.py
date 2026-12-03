@@ -43,13 +43,18 @@ def make_swap_header(total_pages: int, label: str = "") -> bytes:
 
 
 def write_swap_image(out_path: str, size_bytes: int, label: str = "") -> int:
-    """Write a non-sparse, zero-filled swap file/image with SWAPSPACE2 header."""
+    """Write a non-sparse swap file/image with Linux v1 SWAPSPACE2 header.
+
+    Payload pages (1..total_pages-1) are filled with a non-zero sentinel byte
+    (0x5A) rather than zeros so e2fsprogs `debugfs write` / `mke2fs -d` never
+    punch sparse holes for all-zero blocks (swapon rejects sparse swapfiles).
+    """
     if size_bytes < 2 * PAGE_SIZE or (size_bytes % PAGE_SIZE) != 0:
         raise ValueError("size must be a multiple of 4096 bytes and >= 8192")
     total_pages = size_bytes // PAGE_SIZE
     hdr = make_swap_header(total_pages, label=label)
 
-    zero_chunk = b"\x00" * (1024 * 1024)
+    fill_chunk = b"\x5A" * (1024 * 1024)
     remaining = size_bytes - PAGE_SIZE
 
     parent = os.path.dirname(os.path.abspath(out_path))
@@ -59,8 +64,8 @@ def write_swap_image(out_path: str, size_bytes: int, label: str = "") -> int:
     with open(out_path, "wb") as f:
         f.write(hdr)
         while remaining > 0:
-            n = min(remaining, len(zero_chunk))
-            f.write(zero_chunk[:n])
+            n = min(remaining, len(fill_chunk))
+            f.write(fill_chunk[:n])
             remaining -= n
     return total_pages - 1
 
@@ -134,6 +139,21 @@ def inject_into_ext2_img(
     )
     if res.returncode != 0:
         raise RuntimeError(f"debugfs failed: {res.stderr.strip()}")
+
+    # Verify every 4 KiB page has a real allocated ext2 data block (no holes).
+    want_pages = os.path.getsize(swapfile_path) // PAGE_SIZE
+    blk_res = subprocess.run(
+        [debugfs, "-R", f"blocks {dest_name}", ext2_img],
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    alloc_blocks = len(blk_res.stdout.split())
+    if alloc_blocks < want_pages:
+        raise RuntimeError(
+            f"{dest_name} is sparse after debugfs write: "
+            f"allocated {alloc_blocks} blocks < {want_pages} pages"
+        )
     if e2fsck:
         subprocess.run([e2fsck, "-fn", ext2_img], check=True, stdout=subprocess.DEVNULL)
 
