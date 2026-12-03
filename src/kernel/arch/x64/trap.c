@@ -5762,8 +5762,13 @@ static void general_interrupt_inner(struct trap_frame *tf) {
         if (kdf_rep[kc] < 4) {
           const char *why = "PROT";
           int pf_w = (int)((tf->error_code >> 1) & 1);
-          if (vm_handle_fault(kg, kcr2, pf_w, 0, &why) == 0)
+          int kfrc = vm_handle_fault(kg, kcr2, pf_w, 0, &why);
+          if (kfrc == 0)
             return; /* PTE live; iretq retries the kernel access */
+          if (kfrc == VM_FAULT_NOMEM) {
+            process_fault_exit(tf, 9);
+            return;
+          }
         }
       }
     }
@@ -6812,10 +6817,22 @@ static void general_interrupt_inner(struct trap_frame *tf) {
                 uart_puts(db);
               }
             }
-            if (kh == 0 ||
-                (!pf_w && vm_handle_fault(process_group(cur), kcr2, 0, 0,
-                                          &why) == 0)) {
+            if (kh == 0) {
               return; /* PTE live; iretq retries the faulting instruction */
+            }
+            if (kh == VM_FAULT_NOMEM) {
+              process_fault_exit(tf, 9);
+              return;
+            }
+            if (!pf_w) {
+              int kh2 = vm_handle_fault(process_group(cur), kcr2, 0, 0, &why);
+              if (kh2 == 0) {
+                return; /* PTE live; iretq retries the faulting instruction */
+              }
+              if (kh2 == VM_FAULT_NOMEM) {
+                process_fault_exit(tf, 9);
+                return;
+              }
             }
             /* L73: unresolved.  Name the path before the process dies. */
             kpf_user_report(tf, cur, kcr2, why);

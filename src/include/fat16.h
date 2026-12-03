@@ -192,4 +192,12 @@ int fat16_resolve_path(const char* path, struct fat16_dir_entry* out_entry, uint
 // Resolves the parent directory and last component name.
 int fat16_resolve_parent(const char* path, struct fat16_dir_entry* out_parent_entry, char* out_last_component);
 
+/* Swap backing support: map a regular FAT16 file's 4 KiB pages to absolute
+ * 512-byte disk LBAs (on disk 0). Rejects files < 8192 bytes, non-4K sizes,
+ * or pages whose 8 sectors are not physically contiguous. Returns 0 or -errno. */
+int fat16_map_file_extents(const char *path,
+                           int (*on_page)(void *cb_ctx, uint32_t page_idx,
+                                          uint64_t abs_lba),
+                           void *cb_ctx, uint32_t *num_pages_out);
+
 #endif // FAT16_H
