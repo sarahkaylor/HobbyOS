@@ -864,7 +864,7 @@ static int l_mem_swapon(struct process *p, struct trap_frame *tf) {
   uint64_t upath = l_arg(tf, 0);
   if (!upath) return l_ret(tf, -EFAULT);
   char path[256];
-  if (l_copy_str(p, path, sizeof path, upath) < 0)
+  if (l_copy_cstr(p, path, upath, sizeof path) < 0)
     return l_ret(tf, -EFAULT);
   int rc = swap_on(path, 0);
   return l_ret(tf, rc);
@@ -874,7 +874,7 @@ static int l_mem_swapoff(struct process *p, struct trap_frame *tf) {
   uint64_t upath = l_arg(tf, 0);
   if (!upath) return l_ret(tf, -EFAULT);
   char path[256];
-  if (l_copy_str(p, path, sizeof path, upath) < 0)
+  if (l_copy_cstr(p, path, upath, sizeof path) < 0)
     return l_ret(tf, -EFAULT);
   int rc = swap_off();
   return l_ret(tf, rc);

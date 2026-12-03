@@ -457,6 +457,7 @@ static void test_wave_loader(void *arg) {
      It spawns nothing and takes one slot, so a late position before the
      thread-torture suites is cheapest. */
   load_and_run_program_v2("MMTEST.BIN", -1, -1, -1, -1, 0);
+  load_and_run_program_v2("OOMSWAP.BIN", -1, -1, -1, -1, 0);
 
   /* l3-icu-wire (browser L6): ICU 78.3 target acceptance — ICUSMK.BIN calls
      the data-free ICU C API subset (u_strlen, U8/U16 iteration macros, ASCII
@@ -684,8 +685,15 @@ void main(void) {
   vm_arch_register_swap_free_cb(swap_free_slot_u64);
 #ifndef KERNEL_MODE_UNIT_TEST
   (void)vm_swap_init();
-  if (swap_init_auto() == 0) {
-    uart_puts("[SWAP] page-file / swap backing activated.\n");
+  {
+    int sw_rc = swap_init_auto();
+    if (sw_rc == 0) {
+      uart_puts("[SWAP] page-file / swap backing activated.\n");
+    } else {
+      uart_puts("[SWAP] auto-activate skipped (rc=");
+      print_int(sw_rc);
+      uart_puts(")\n");
+    }
   }
   vm_kswapd_start();
 #endif

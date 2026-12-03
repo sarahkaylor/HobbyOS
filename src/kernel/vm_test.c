@@ -3734,6 +3734,9 @@ static void test_vm_swap_fork_and_cleanup(void) {
 static void test_vm_reclaim_pressure_swap(void) {
   tests_run++;
   uart_puts("  Running test_vm_reclaim_pressure_swap...\n");
+  /* Drain all Tier-0 clean caches & parked reaps before snapshotting free0 so
+     pressure in this test goes straight to Tier-1 swap-out with exact frame accounting. */
+  (void)vm_reclaim_pages(100000, 0, 0);
   int free0 = frame_free_count();
   uint32_t sw_free0 = swap_free_slots();
 
@@ -3839,9 +3842,14 @@ static void test_vm_oom_killer_policy(void) {
   EXPECT_EQ(p_hog->state == PROC_STATE_EXITED || p_hog->state == PROC_STATE_FREE, 1);
   EXPECT_EQ(p_hog->as == 0, 1); /* AS torn down immediately */
   EXPECT_EQ(frame_free_count() >= free_before_kill + 24, 1);
-  EXPECT_EQ(p_init->state, PROC_STATE_BLOCKED);
-  EXPECT_EQ(p_imm->state, PROC_STATE_BLOCKED);
-  EXPECT_EQ(p_small->state, PROC_STATE_BLOCKED);
+  /* process_kill_group_sig() wakes waiters, so BLOCKED peers may transition to READY;
+     verify all non-victims remain alive with intact address spaces and !oom_killed. */
+  EXPECT_EQ(p_init->state == PROC_STATE_BLOCKED || p_init->state == PROC_STATE_READY, 1);
+  EXPECT_EQ(p_init->as != 0 && !p_init->oom_killed, 1);
+  EXPECT_EQ(p_imm->state == PROC_STATE_BLOCKED || p_imm->state == PROC_STATE_READY, 1);
+  EXPECT_EQ(p_imm->as != 0 && !p_imm->oom_killed, 1);
+  EXPECT_EQ(p_small->state == PROC_STATE_BLOCKED || p_small->state == PROC_STATE_READY, 1);
+  EXPECT_EQ(p_small->as != 0 && !p_small->oom_killed, 1);
 
   /* Second OOM trigger from p_small (now the ONLY killable process):
      must select self, mark oom_killed=1, set killed_self=1, and still spare
@@ -3849,8 +3857,10 @@ static void test_vm_oom_killer_policy(void) {
   EXPECT_EQ(vm_oom_kill_one(p_small, &killed_self), 1);
   EXPECT_EQ(killed_self, 1);
   EXPECT_EQ(p_small->oom_killed, 1);
-  EXPECT_EQ(p_init->state, PROC_STATE_BLOCKED);
-  EXPECT_EQ(p_imm->state, PROC_STATE_BLOCKED);
+  EXPECT_EQ(p_init->state == PROC_STATE_BLOCKED || p_init->state == PROC_STATE_READY, 1);
+  EXPECT_EQ(p_init->as != 0 && !p_init->oom_killed, 1);
+  EXPECT_EQ(p_imm->state == PROC_STATE_BLOCKED || p_imm->state == PROC_STATE_READY, 1);
+  EXPECT_EQ(p_imm->as != 0 && !p_imm->oom_killed, 1);
 
   /* Cleanup all test processes and verify zero frame leak. */
   process_set_protected_init(old_init);
@@ -3864,6 +3874,7 @@ static void test_vm_oom_killer_policy(void) {
 
 void vm_swap_oom_test_suite(void) {
   uart_puts("vm_swap_oom_test_suite:\n");
+  (void)vm_reclaim_pages(100000, 0, 0);
   int free_start = frame_free_count();
 
   enum { MOCK_PAGES = 64 };

@@ -7677,6 +7677,7 @@ static void vm_copy_page_u64(uint64_t dst_phys, uint64_t src_phys) {
 }
 
 int vm_swap_init(void) {
+  vm_arch_register_swap_free_cb(swap_free_slot_u64);
   if (__atomic_load_n(&vm_swap_scratch_phys, __ATOMIC_ACQUIRE) != 0)
     return 0;
   uint64_t fr = frame_alloc_zeroed();
