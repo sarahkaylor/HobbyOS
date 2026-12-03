@@ -370,6 +370,36 @@ static void test_frame_pool_is_ram_only(void) {
   EXPECT_EQ(frame_hole_allocs(), 0);
 }
 
+static void test_frame_soft_limit(void) {
+  tests_run++;
+  uart_puts("  Running test_frame_soft_limit...\n");
+  int free0 = frame_free_count();
+  EXPECT_EQ((frame_get_soft_limit() == 0), 1);
+  frame_test_set_limit(4);
+  EXPECT_EQ((frame_get_soft_limit() != 0), 1);
+  EXPECT_EQ(frame_free_count(), 4);
+
+  uint64_t f[4];
+  for (int i = 0; i < 4; i++) {
+    f[i] = frame_alloc();
+    EXPECT_EQ((f[i] != 0), 1);
+  }
+  EXPECT_EQ(frame_free_count(), 0);
+  EXPECT_EQ(frame_alloc(), (uint64_t)0);
+
+  frame_free(f[0]);
+  EXPECT_EQ(frame_free_count(), 1);
+  f[0] = frame_alloc();
+  EXPECT_EQ((f[0] != 0), 1);
+  EXPECT_EQ(frame_free_count(), 0);
+
+  for (int i = 0; i < 4; i++)
+    frame_free(f[i]);
+  frame_test_set_limit(0);
+  EXPECT_EQ((frame_get_soft_limit() == 0), 1);
+  EXPECT_EQ(frame_free_count(), free0);
+}
+
 void frame_test_suite(void) {
   uart_puts("frame_test_suite:\n");
   test_frame_counts();
@@ -379,6 +409,7 @@ void frame_test_suite(void) {
   test_frame_alloc_zeroed();
   test_frame_block_layer();
   test_frame_exhaustion_path();
+  test_frame_soft_limit();
   test_frame_image_reserved();
   test_frame_pool_is_ram_only();
 }

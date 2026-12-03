@@ -21,7 +21,9 @@
 #include "page_cache.h"
 #include "part.h"
 #include "ext2_vfs.h"
+#include "swap.h"
 #include "vfs.h"
+#include "vm.h"
 #ifdef __x86_64__
 #include "nv_priv.h"
 #endif
@@ -676,6 +678,17 @@ void main(void) {
                              fat16_get_vfs_ops(), 0);
     uart_puts("FAT-16 ESP mounted at '/boot'.\n");
   }
+
+  /* Portable swap subsystem & MMU swap-slot teardown safety callback. */
+  swap_init();
+  vm_arch_register_swap_free_cb(swap_free_slot_u64);
+#ifndef KERNEL_MODE_UNIT_TEST
+  (void)vm_swap_init();
+  if (swap_init_auto() == 0) {
+    uart_puts("[SWAP] page-file / swap backing activated.\n");
+  }
+  vm_kswapd_start();
+#endif
 
   net_init();
   if (virtio_net_init() == 0) {

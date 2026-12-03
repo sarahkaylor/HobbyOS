@@ -772,6 +772,9 @@ struct process {
   uint32_t enqueued_epoch;
   uint32_t sig_gen; /* Gate C2: monotonic counter bumped on signal enqueue (EPOLLET) */
   uint64_t futex_phys; /* Gate C2/C7: physical key for shared (MAP_SHARED) futex */
+  /* OOM killer policy & state (group anchor; appended at END). */
+  int16_t oom_score_adj; /* [-1000, +1000]; -1000 = OOM-immune, 0 = default */
+  uint8_t oom_killed;    /* 1 once selected by OOM killer for termination */
 };
 
 #define SCHED_PRIO_LEVELS 8
@@ -1273,6 +1276,19 @@ int process_sysstat_to_user(struct process *caller, uint64_t user_dst,
 void process_set_kernel_name(int pid, const char *name);
 void process_set_protected_init(int pid);
 int process_get_protected_init(void);
+
+/* OOM killer policy, scoring, victim selection & synchronous AS reap. */
+#define OOM_SCORE_ADJ_MIN (-1000)
+#define OOM_SCORE_ADJ_MAX 1000
+int process_set_oom_score_adj(int pid, int adj);
+int process_get_oom_score_adj(int pid);
+int process_get_oom_score(int pid);
+int process_oom_select_victim(int *out_pid, char *out_name, int name_cap,
+                              int64_t *out_score, int *out_adj,
+                              uint64_t *out_rss_kb, uint64_t *out_swap_kb);
+void process_oom_wait_and_reap(int victim_pid, uint32_t max_wait_ms);
+int process_reap_parked_now(void);
+int process_as_swap_eligible(int tgid, int pass);
 #ifdef KERNEL_MODE_UNIT_TEST
 void sched_acct_test_reset(uint64_t start_us);
 void sched_acct_test_switch_in(uint32_t cpu, int pid, int tgid, uint64_t now_us);

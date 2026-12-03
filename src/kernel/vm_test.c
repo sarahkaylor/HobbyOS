@@ -6,6 +6,9 @@
 #include "file_obj.h"
 #include "frame.h"
 #include "fs.h"
+#include "mmu.h"
+#include "page_cache.h"
+#include "swap.h"
 #include "vm.h"
 #include "blk_cache.h"
 #include "virtio_blk.h"
@@ -3537,6 +3540,352 @@ void vm_test_suite(void) {
   test_vm_dso_bases_distinct();
   test_fs_dso_identity_pair();
   vm_test_cleanup_big_bin();
+}
+
+/* =========================================================================
+ * Portable Swap Integration, Reclaim & OOM Killer Unit Tests
+ * (runs after blk_cache_init/pcache_init/swap_test_suite in unit_test.c)
+ * ========================================================================= */
+
+struct vm_test_swap_ram {
+  uint64_t base_phys;
+  uint32_t num_pages;
+  uint32_t reads;
+  uint32_t writes;
+};
+
+static int vm_test_swap_read(void *ctx, uint64_t lba, void *page_buf) {
+  struct vm_test_swap_ram *r = (struct vm_test_swap_ram *)ctx;
+  if (!r || (lba & 7u) != 0)
+    return -EINVAL;
+  uint64_t pidx = lba >> 3;
+  if (pidx >= r->num_pages)
+    return -EINVAL;
+  const uint64_t *src = (const uint64_t *)phys_to_virt(r->base_phys + pidx * FRAME_SIZE);
+  uint64_t *dst = (uint64_t *)page_buf;
+  for (int i = 0; i < (int)(FRAME_SIZE / sizeof(uint64_t)); i++)
+    dst[i] = src[i];
+  r->reads++;
+  return 0;
+}
+
+static int vm_test_swap_write(void *ctx, uint64_t lba, const void *page_buf) {
+  struct vm_test_swap_ram *r = (struct vm_test_swap_ram *)ctx;
+  if (!r || (lba & 7u) != 0)
+    return -EINVAL;
+  uint64_t pidx = lba >> 3;
+  if (pidx >= r->num_pages)
+    return -EINVAL;
+  uint64_t *dst = (uint64_t *)phys_to_virt(r->base_phys + pidx * FRAME_SIZE);
+  const uint64_t *src = (const uint64_t *)page_buf;
+  for (int i = 0; i < (int)(FRAME_SIZE / sizeof(uint64_t)); i++)
+    dst[i] = src[i];
+  r->writes++;
+  return 0;
+}
+
+static void vm_test_fill_pat(uint8_t *buf, uint32_t seed) {
+  for (int i = 0; i < FRAME_SIZE; i++)
+    buf[i] = (uint8_t)((seed * 37u + (uint32_t)i * 13u + 0x5Au) & 0xFFu);
+}
+
+static int vm_test_check_pat(const uint8_t *buf, uint32_t seed) {
+  for (int i = 0; i < FRAME_SIZE; i++) {
+    uint8_t want = (uint8_t)((seed * 37u + (uint32_t)i * 13u + 0x5Au) & 0xFFu);
+    if (buf[i] != want)
+      return 0;
+  }
+  return 1;
+}
+
+static void test_vm_swap_roundtrip_and_mlock(struct vm_test_swap_ram *ram) {
+  tests_run++;
+  uart_puts("  Running test_vm_swap_roundtrip_and_mlock...\n");
+  int free0 = frame_free_count();
+  uint32_t sw_free0 = swap_free_slots();
+
+  struct addr_space *as = vm_as_create(VM_TEST_TAG);
+  ASSERT(as != 0);
+  struct process p;
+  for (unsigned i = 0; i < sizeof(p); i++) ((uint8_t *)&p)[i] = 0;
+  p.pid = VM_TEST_TAG;
+  p.tgid = VM_TEST_TAG;
+  p.as = as;
+
+  int64_t base = vm_mmap(&p, 0, 8 * FRAME_SIZE, VM_PROT_READ | VM_PROT_WRITE,
+                         VM_MAP_PRIVATE | VM_MAP_ANONYMOUS, -1, 0);
+  ASSERT(base > 0);
+  uint64_t b = (uint64_t)base;
+
+  static uint8_t wbuf[FRAME_SIZE];
+  static uint8_t rbuf[FRAME_SIZE];
+  for (uint32_t i = 0; i < 8; i++) {
+    vm_test_fill_pat(wbuf, 100u + i);
+    EXPECT_EQ(vm_kwrite(&p, b + (uint64_t)i * FRAME_SIZE, wbuf, FRAME_SIZE), 0);
+  }
+  EXPECT_EQ((int)as->resident_frames, 8);
+  EXPECT_EQ((int)vm_as_swap_frames(as), 0);
+
+  /* Pin page 0 with mlock: MADV_PAGEOUT must leave page 0 resident and swap
+     out pages 1..3. */
+  EXPECT_EQ(vm_mlock_range(&p, b, FRAME_SIZE, 1), 0);
+  int free_before_out = frame_free_count();
+  EXPECT_EQ(vm_madvise(&p, b, 4 * FRAME_SIZE, VM_MADV_PAGEOUT), 0);
+  EXPECT_EQ((int)vm_as_swap_frames(as), 3);
+  EXPECT_EQ((int)as->resident_frames, 5);
+  EXPECT_EQ(frame_free_count(), free_before_out + 3);
+  EXPECT_EQ(swap_free_slots(), sw_free0 - 3u);
+  EXPECT_EQ(ram->writes >= 3u, 1);
+
+  /* mincore: page 0 resident (1), pages 1..3 swapped (0), pages 4..7 resident (1). */
+  unsigned char vec[8];
+  EXPECT_EQ(vm_mincore_batch(as, b, 8, vec), 0);
+  EXPECT_EQ(vec[0], 1);
+  EXPECT_EQ(vec[1], 0);
+  EXPECT_EQ(vec[2], 0);
+  EXPECT_EQ(vec[3], 0);
+  EXPECT_EQ(vec[4], 1);
+
+  /* Transparent swap-in via vm_handle_fault (page 1) and vm_user_read (pages 2..3). */
+  const char *why = 0;
+  EXPECT_EQ(vm_handle_fault(&p, b + FRAME_SIZE, 0, 0, &why), 0);
+  EXPECT_EQ((int)vm_as_swap_frames(as), 2);
+  for (uint32_t i = 0; i < 8; i++) {
+    EXPECT_EQ(vm_user_read(&p, b + (uint64_t)i * FRAME_SIZE, rbuf, FRAME_SIZE), 0);
+    EXPECT_EQ(vm_test_check_pat(rbuf, 100u + i), 1);
+  }
+  EXPECT_EQ((int)vm_as_swap_frames(as), 0);
+  EXPECT_EQ(swap_free_slots(), sw_free0);
+  EXPECT_EQ(ram->reads >= 3u, 1);
+
+  EXPECT_EQ(vm_mlock_range(&p, b, FRAME_SIZE, 0), 0);
+  vm_as_teardown(as);
+  EXPECT_EQ(frame_free_count(), free0);
+  EXPECT_EQ(swap_free_slots(), sw_free0);
+}
+
+static void test_vm_swap_fork_and_cleanup(void) {
+  tests_run++;
+  uart_puts("  Running test_vm_swap_fork_and_cleanup...\n");
+  int free0 = frame_free_count();
+  uint32_t sw_free0 = swap_free_slots();
+
+  struct addr_space *par_as = vm_as_create(VM_TEST_TAG);
+  ASSERT(par_as != 0);
+  struct process par;
+  for (unsigned i = 0; i < sizeof(par); i++) ((uint8_t *)&par)[i] = 0;
+  par.pid = VM_TEST_TAG;
+  par.tgid = VM_TEST_TAG;
+  par.as = par_as;
+
+  int64_t base = vm_mmap(&par, 0, 4 * FRAME_SIZE, VM_PROT_READ | VM_PROT_WRITE,
+                         VM_MAP_PRIVATE | VM_MAP_ANONYMOUS, -1, 0);
+  ASSERT(base > 0);
+  uint64_t b = (uint64_t)base;
+
+  static uint8_t wbuf[FRAME_SIZE];
+  static uint8_t rbuf[FRAME_SIZE];
+  for (uint32_t i = 0; i < 4; i++) {
+    vm_test_fill_pat(wbuf, 200u + i);
+    EXPECT_EQ(vm_kwrite(&par, b + (uint64_t)i * FRAME_SIZE, wbuf, FRAME_SIZE), 0);
+  }
+  /* Swap out pages 0..2 before fork. */
+  EXPECT_EQ(vm_swapout_range(par_as, b, 3 * FRAME_SIZE), 3);
+  EXPECT_EQ((int)vm_as_swap_frames(par_as), 3);
+  EXPECT_EQ(swap_free_slots(), sw_free0 - 3u);
+
+  /* Clone AS: child shares the 3 swap slots via refcount dup. */
+  struct addr_space *ch_as = vm_as_clone(par_as, VM_TEST_TAG + 1);
+  ASSERT(ch_as != 0);
+  struct process ch;
+  for (unsigned i = 0; i < sizeof(ch); i++) ((uint8_t *)&ch)[i] = 0;
+  ch.pid = VM_TEST_TAG + 1;
+  ch.tgid = VM_TEST_TAG + 1;
+  ch.as = ch_as;
+  EXPECT_EQ((int)vm_as_swap_frames(ch_as), 3);
+  EXPECT_EQ(swap_free_slots(), sw_free0 - 3u);
+
+  /* Child reads page 0 (swaps in private copy) and overwrites it. */
+  EXPECT_EQ(vm_user_read(&ch, b, rbuf, FRAME_SIZE), 0);
+  EXPECT_EQ(vm_test_check_pat(rbuf, 200u), 1);
+  vm_test_fill_pat(wbuf, 999u);
+  EXPECT_EQ(vm_kwrite(&ch, b, wbuf, FRAME_SIZE), 0);
+
+  /* Parent reads page 0 and MUST see its original bytes (200u), not child's. */
+  EXPECT_EQ(vm_user_read(&par, b, rbuf, FRAME_SIZE), 0);
+  EXPECT_EQ(vm_test_check_pat(rbuf, 200u), 1);
+
+  /* Parent zaps swapped page 1 via MADV_DONTNEED; child's page 1 stays intact! */
+  EXPECT_EQ(vm_madvise(&par, b + FRAME_SIZE, FRAME_SIZE, VM_MADV_DONTNEED), 0);
+  EXPECT_EQ((int)vm_as_swap_frames(par_as), 1);
+  EXPECT_EQ(vm_user_read(&ch, b + FRAME_SIZE, rbuf, FRAME_SIZE), 0);
+  EXPECT_EQ(vm_test_check_pat(rbuf, 201u), 1);
+
+  /* Parent munmaps swapped page 2; child tears down with page 2 still swapped.
+     Both paths must release swap slots cleanly -> ZERO swap-slot leaks! */
+  EXPECT_EQ(vm_munmap_range(&par, b + 2 * FRAME_SIZE, FRAME_SIZE), 0);
+  vm_as_teardown(ch_as);
+  vm_as_teardown(par_as);
+
+  EXPECT_EQ(swap_free_slots(), sw_free0);
+  EXPECT_EQ(frame_free_count(), free0);
+}
+
+static void test_vm_reclaim_pressure_swap(void) {
+  tests_run++;
+  uart_puts("  Running test_vm_reclaim_pressure_swap...\n");
+  int free0 = frame_free_count();
+  uint32_t sw_free0 = swap_free_slots();
+
+  struct addr_space *as = vm_as_create(VM_TEST_TAG);
+  ASSERT(as != 0);
+  struct process p;
+  for (unsigned i = 0; i < sizeof(p); i++) ((uint8_t *)&p)[i] = 0;
+  p.pid = VM_TEST_TAG;
+  p.tgid = VM_TEST_TAG;
+  p.as = as;
+
+  int64_t base = vm_mmap(&p, 0, 16 * FRAME_SIZE, VM_PROT_READ | VM_PROT_WRITE,
+                         VM_MAP_PRIVATE | VM_MAP_ANONYMOUS, -1, 0);
+  ASSERT(base > 0);
+  uint64_t b = (uint64_t)base;
+
+  static uint8_t wbuf[FRAME_SIZE];
+  static uint8_t rbuf[FRAME_SIZE];
+  /* Touch pages 0..7 so they are resident. */
+  for (uint32_t i = 0; i < 8; i++) {
+    vm_test_fill_pat(wbuf, 300u + i);
+    EXPECT_EQ(vm_kwrite(&p, b + (uint64_t)i * FRAME_SIZE, wbuf, FRAME_SIZE), 0);
+  }
+
+  /* Constrain pool headroom to 2 frames so touching pages 8..15 MUST trigger
+     automatic direct reclaim -> anonymous swap-out -> succeed without OOM! */
+  frame_test_set_limit(2);
+  for (uint32_t i = 8; i < 16; i++) {
+    vm_test_fill_pat(wbuf, 300u + i);
+    EXPECT_EQ(vm_kwrite(&p, b + (uint64_t)i * FRAME_SIZE, wbuf, FRAME_SIZE), 0);
+  }
+  EXPECT_EQ(vm_as_swap_frames(as) > 0, 1);
+
+  /* Lift limit and verify every single one of all 16 pages (both resident and
+     swapped-in) kept its exact byte pattern! */
+  frame_test_set_limit(0);
+  for (uint32_t i = 0; i < 16; i++) {
+    EXPECT_EQ(vm_user_read(&p, b + (uint64_t)i * FRAME_SIZE, rbuf, FRAME_SIZE), 0);
+    EXPECT_EQ(vm_test_check_pat(rbuf, 300u + i), 1);
+  }
+
+  vm_as_teardown(as);
+  EXPECT_EQ(swap_free_slots(), sw_free0);
+  EXPECT_EQ(frame_free_count(), free0);
+}
+
+static void test_vm_oom_killer_policy(void) {
+  tests_run++;
+  uart_puts("  Running test_vm_oom_killer_policy...\n");
+  int free0 = frame_free_count();
+  int old_init = process_get_protected_init();
+
+  /* Create 4 real v2 processes in proc_table:
+     - p_init   : protected init (24 pages) -> MUST be spared
+     - p_immune : oom_score_adj=-1000 (24 pages) -> MUST be spared
+     - p_small  : normal (4 pages) -> spared while p_hog exists
+     - p_hog    : normal (24 pages) -> MUST be selected & killed first */
+  int pid_init = process_create_v2();
+  int pid_imm = process_create_v2();
+  int pid_small = process_create_v2();
+  int pid_hog = process_create_v2();
+  ASSERT(pid_init > 0 && pid_imm > 0 && pid_small > 0 && pid_hog > 0);
+
+  struct process *p_init = process_get_pcb(pid_init);
+  struct process *p_imm = process_get_pcb(pid_imm);
+  struct process *p_small = process_get_pcb(pid_small);
+  struct process *p_hog = process_get_pcb(pid_hog);
+  p_init->state = PROC_STATE_BLOCKED;
+  p_imm->state = PROC_STATE_BLOCKED;
+  p_small->state = PROC_STATE_BLOCKED;
+  p_hog->state = PROC_STATE_BLOCKED;
+  process_set_protected_init(pid_init);
+  EXPECT_EQ(process_set_oom_score_adj(pid_imm, OOM_SCORE_ADJ_MIN), 0);
+  EXPECT_EQ(process_set_oom_score_adj(pid_hog, 100), 0);
+  EXPECT_EQ(process_get_oom_score_adj(pid_imm), OOM_SCORE_ADJ_MIN);
+  EXPECT_EQ(process_get_oom_score_adj(pid_hog), 100);
+
+  int64_t b_init = vm_mmap(p_init, 0, 24 * FRAME_SIZE, VM_PROT_READ | VM_PROT_WRITE,
+                           VM_MAP_PRIVATE | VM_MAP_ANONYMOUS, -1, 0);
+  int64_t b_imm = vm_mmap(p_imm, 0, 24 * FRAME_SIZE, VM_PROT_READ | VM_PROT_WRITE,
+                          VM_MAP_PRIVATE | VM_MAP_ANONYMOUS, -1, 0);
+  int64_t b_small = vm_mmap(p_small, 0, 4 * FRAME_SIZE, VM_PROT_READ | VM_PROT_WRITE,
+                            VM_MAP_PRIVATE | VM_MAP_ANONYMOUS, -1, 0);
+  int64_t b_hog = vm_mmap(p_hog, 0, 24 * FRAME_SIZE, VM_PROT_READ | VM_PROT_WRITE,
+                          VM_MAP_PRIVATE | VM_MAP_ANONYMOUS, -1, 0);
+  ASSERT(b_init > 0 && b_imm > 0 && b_small > 0 && b_hog > 0);
+
+  EXPECT_EQ(vm_touch(p_init, (uint64_t)b_init, 24 * FRAME_SIZE, 1), 0);
+  EXPECT_EQ(vm_touch(p_imm, (uint64_t)b_imm, 24 * FRAME_SIZE, 1), 0);
+  EXPECT_EQ(vm_touch(p_small, (uint64_t)b_small, 4 * FRAME_SIZE, 1), 0);
+  EXPECT_EQ(vm_touch(p_hog, (uint64_t)b_hog, 24 * FRAME_SIZE, 1), 0);
+
+  EXPECT_EQ(process_get_oom_score(pid_init), 0);
+  EXPECT_EQ(process_get_oom_score(pid_imm), 0);
+  EXPECT_EQ(process_get_oom_score(pid_hog) > process_get_oom_score(pid_small), 1);
+
+  /* OOM trigger from p_small: must kill p_hog, spare init/immune/small,
+     and immediately reclaim p_hog's address space frames! */
+  int free_before_kill = frame_free_count();
+  int killed_self = -1;
+  EXPECT_EQ(vm_oom_kill_one(p_small, &killed_self), 1);
+  EXPECT_EQ(killed_self, 0);
+  EXPECT_EQ(p_hog->state == PROC_STATE_EXITED || p_hog->state == PROC_STATE_FREE, 1);
+  EXPECT_EQ(p_hog->as == 0, 1); /* AS torn down immediately */
+  EXPECT_EQ(frame_free_count() >= free_before_kill + 24, 1);
+  EXPECT_EQ(p_init->state, PROC_STATE_BLOCKED);
+  EXPECT_EQ(p_imm->state, PROC_STATE_BLOCKED);
+  EXPECT_EQ(p_small->state, PROC_STATE_BLOCKED);
+
+  /* Second OOM trigger from p_small (now the ONLY killable process):
+     must select self, mark oom_killed=1, set killed_self=1, and still spare
+     protected init and -1000 immune process! */
+  EXPECT_EQ(vm_oom_kill_one(p_small, &killed_self), 1);
+  EXPECT_EQ(killed_self, 1);
+  EXPECT_EQ(p_small->oom_killed, 1);
+  EXPECT_EQ(p_init->state, PROC_STATE_BLOCKED);
+  EXPECT_EQ(p_imm->state, PROC_STATE_BLOCKED);
+
+  /* Cleanup all test processes and verify zero frame leak. */
+  process_set_protected_init(old_init);
+  process_free(pid_init);
+  process_free(pid_imm);
+  process_free(pid_small);
+  process_free(pid_hog);
+  (void)process_reap_parked_now();
+  EXPECT_EQ(frame_free_count(), free0);
+}
+
+void vm_swap_oom_test_suite(void) {
+  uart_puts("vm_swap_oom_test_suite:\n");
+  int free_start = frame_free_count();
+
+  enum { MOCK_PAGES = 64 };
+  uint64_t ram_phys = frame_alloc_contig(MOCK_PAGES);
+  ASSERT(ram_phys != 0);
+  struct vm_test_swap_ram ram = { ram_phys, MOCK_PAGES, 0, 0 };
+  struct swap_blk_ops ops = { &ram, vm_test_swap_read, vm_test_swap_write };
+
+  ASSERT(vm_swap_init() == 0);
+  ASSERT(swap_on_raw(SWAP_DEV_BOOT, 0, MOCK_PAGES, SWAP_ON_FORMAT, &ops) == 0);
+  ASSERT(swap_is_active() == 1);
+
+  test_vm_swap_roundtrip_and_mlock(&ram);
+  test_vm_swap_fork_and_cleanup();
+  test_vm_reclaim_pressure_swap();
+  test_vm_oom_killer_policy();
+
+  ASSERT(swap_off() == 0);
+  vm_swap_shutdown();
+  for (int i = 0; i < MOCK_PAGES; i++)
+    frame_free(ram_phys + (uint64_t)i * FRAME_SIZE);
+  EXPECT_EQ(frame_free_count(), free_start);
 }
 
 #endif /* KERNEL_MODE_UNIT_TEST */

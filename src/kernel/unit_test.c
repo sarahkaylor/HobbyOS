@@ -88,6 +88,12 @@ void run_all_unit_tests(void) {
   blk_cache_test_suite();
   vm_test_post_cache_suite();
   page_cache_test_suite();
+  {
+    extern void swap_test_suite(void);
+    extern void vm_swap_oom_test_suite(void);
+    swap_test_suite();
+    vm_swap_oom_test_suite();
+  }
   blk_cache_press_suite();
   virtio_gpu_test_suite();
   gpu_abi_m2_test_suite(); /* P6: Venus ABI (docs/gpu-abi.md §10) */
