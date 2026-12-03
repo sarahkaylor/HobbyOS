@@ -275,6 +275,9 @@ int64_t ext2_write(struct ext2_fs *fs, uint32_t ino, uint64_t off,
                    const void *buf, uint64_t len);
 int ext2_truncate(struct ext2_fs *fs, uint32_t ino, uint64_t size);
 int ext2_file_size(struct ext2_fs *fs, uint32_t ino, uint64_t *size);
+/* Read-only block mapping: logical block `lblk` of `ino` -> `*pblk` (0 = hole). */
+int ext2_bmap_blk(struct ext2_fs *fs, uint32_t ino, uint64_t lblk,
+                  uint32_t *pblk);
 
 /* Namespace operations; `dir` is a directory inode, name is not NUL-bound. */
 int ext2_lookup(struct ext2_fs *fs, uint32_t dir, const char *name, int len,

@@ -59,12 +59,27 @@
 void frame_init(void);
 
 /* Allocate one frame; returns its physical address, or 0 when the pool
- * is exhausted (0 is never a valid in-pool frame address). */
+ * is exhausted (0 is never a valid in-pool frame address).
+ * Strictly non-blocking & lock-order safe (may be called under spinlocks). */
 uint64_t frame_alloc(void);
 
 /* frame_alloc() plus a zero-fill (the demand-paging guarantee: a frame
  * must read as zeroes before anything else can touch it). */
 uint64_t frame_alloc_zeroed(void);
+
+/* Reclaimable variants: MUST ONLY be called with NO spinlocks held and not in
+ * IRQ context.  On pool exhaustion, invokes multi-tier VM reclaim (clean
+ * cache eviction -> anonymous swap-out -> OOM killer) and retries. */
+uint64_t frame_alloc_reclaimable(void);
+uint64_t frame_alloc_zeroed_reclaimable(void);
+
+/* Soft memory ceiling (in total allocated frames; 0 = unlimited).  When set,
+ * allocations stop at `max_used_frames` so swap/OOM tests can exercise memory
+ * pressure deterministically without exhausting multi-GiB RAM. */
+void frame_set_soft_limit(uint64_t max_used_frames);
+uint64_t frame_get_soft_limit(void);
+/* Convenience helper: cap pool to `current_used + headroom_frames` (0 clears). */
+void frame_test_set_limit(uint64_t headroom_frames);
 
 /* Release a frame returned by frame_alloc().  Idempotent for an aligned
  * in-pool address: clearing an already-clear bit is a no-op. */

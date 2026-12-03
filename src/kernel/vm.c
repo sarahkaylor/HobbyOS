@@ -15,6 +15,7 @@
 
 #include <stdint.h>
 
+#include "blk_cache.h"
 #include "console.h" /* CONS_D_PUB gate for periodic [PUBS] summary rows */
 #include "errno.h"
 #include "fat16.h" /* L9 (pagein): positional lazy-IMAGE page fill */
@@ -25,10 +26,12 @@
 #include "fs.h" /* P2.4 (S4): memfd object lookup for fd-backed mmap */
 #include "kline.h" /* GB-216: one-write [ASCLONE]/[AS-TD] records */
 #include "lock.h"
+#include "mmu.h" /* Portable swap PTE helpers & vm_arch_* extensions */
 #include "nfs.h" /* L54: VM_OBJ_NFS page source */
 #include "ext2_obj.h" /* cp/ext2b: VM_OBJ_EXT2 page source */
 #include "page_cache.h" /* Unified VFS + VM Page Cache */
 #include "process.h"
+#include "swap.h" /* Portable page-file / swap backing */
 #include "virtio_gpu.h" /* GB-025 / M3: the scanout framebuffer address */
 #include "vdisplay.h"   /* L84: a hosted process maps its private surface */
 #include "vm_pfstat.h" /* H7-fault: [PF*] fault-cost rows */
@@ -141,6 +144,21 @@ static inline __attribute__((always_inline)) void vm_lock_rel(uint64_t fl) {
   pfstat_lock_releasing();
   spinlock_release_irqrestore(&vm_lock, fl);
 }
+
+int vm_lock_is_held_by_cpu(void) {
+  uint32_t c = get_cpuid();
+  if (c >= MAX_CPUS)
+    return 0;
+  return __atomic_load_n(&vm_lk_pc[c].held, __ATOMIC_RELAXED) != 0;
+}
+
+/* Forward declarations for swap/reclaim helpers defined later in vm.c. */
+static int vm_reclaim_pages_skip(uint64_t target_frames, int allow_io,
+                                 int allow_oom, struct addr_space *skip_as,
+                                 uint64_t skip_va);
+static int vm_swapin_page(struct process *grp, struct addr_space *as,
+                          uint64_t a, uint32_t slot, int allow_oom);
+static void vm_swap_collect_free_cb(void *ctx, uint64_t swap_pte);
 
 /* H7-fault (docs/cp-fault.md §4): ZEROED FRAMES ARE MADE BEFORE vm_lock.
  *
@@ -268,6 +286,11 @@ static void vm_zeroer_task(void *arg) {
     int idle = 0;
     uint64_t t0 = timer_get_us();
     for (int k = 0; k < VM_ZP_BATCH && vm_zp_n < VM_ZP_N; k++) {
+      /* Do not hoard frames when a soft memory cap or low memory pressure is active. */
+      if (frame_get_soft_limit() != 0 || frame_free_count() < 256) {
+        idle = 1;
+        break;
+      }
       /* Bounded in time too: each zero can be a host page fault, 2-7 ms
          under host memory pressure, and nothing preempts this task. */
       if (k && timer_get_us() - t0 >= VM_ZP_TURN_US)
@@ -497,63 +520,74 @@ struct addr_space *vm_as_create(uint64_t tgid) {
       kl_s(&k, " epoch="); kl_i(&k, (long)o_epoch);
       kl_s(&k, "\n"); kl_emit(&k); } }
   }
-  uint64_t flags = vm_lock_acq(__LINE__);
-  struct addr_space *as = &vm_as_pool[tgid];
-  if (as->ver == AS_V2) {
-    uint64_t owner_epoch = as->img_epoch;
-    vm_lock_rel(flags);
-    /* GB-124: distinguish a pid-reuse AS collision from frame OOM — the idle
-       reaper / slot reuse can hand us a pid whose AS pool entry is still
-       AS_V2 (its teardown raced or never ran), which is a different defect
-       from running out of frames.  GB-217: counted, and the record names the
-       pid's slot state and the entry's epoch. */
-    gb217_collisions++;
-    proc_as_collision_note(tgid, owner_epoch);
-    return 0;
-  }
-  uint64_t arr = frame_alloc_zeroed();
+  /* Pre-allocate the initial region-array frame outside vm_lock so reclaim can
+     run safely if the pool is tight. */
+  uint64_t arr = frame_alloc_zeroed_reclaimable();
   if (!arr) {
-    vm_lock_rel(flags);
     { static int c_oom; if (c_oom<3){c_oom++; uart_puts("[GB124-AS] fail: frame OOM\n");} }
     return 0;
   }
-  as->ver = AS_V2;
-  as->root_phys = 0;
-  as->asid = (uint16_t)tgid;
-  as->regions = (struct vm_region *)phys_to_virt(arr);
-  as->nr = 0;
-  as->cap = VM_REGION_INIT_CAP;
-  as->resident_frames = 0;
-  as->table_frames = 0;
-  as->peak_frames = 0;
-  as->tgid = tgid;
-  as->img_active = 0;
-  as->retry_va = 0; /* w5 (iv): a reused slot must not inherit retry state */
-  as->retry_count = 0;
-  /* M6/L38: a reused slot must not inherit a JIT arena either -- its region
-     list starts empty, so a stale jit_base would skip the claim forever. */
-  as->jit_base = 0;
-  as->jit_end = 0;
-  as->jit_bump = 0;
-  as->jit_anchor0 = 0;
-  as->jit_nfree = 0;
-  as->layout = VM_LAYOUT_NATIVE; /* P1: compat is opted into by the loader */
-  as->va_lo = USER_VA_BASE;
-  as->va_hi = USER_VA_TOP;
-  as->img_epoch++; /* a reused slot must never look like its old life */
-  uint64_t root = vm_arch_root_alloc(as); /* sets as->root_phys accounting */
-  if (!root) {
-    as->ver = 0;
-    as->regions = 0;
-    as->cap = 0;
-    frame_free(arr);
+  for (int attempt = 0; attempt < 2; attempt++) {
+    uint64_t flags = vm_lock_acq(__LINE__);
+    struct addr_space *as = &vm_as_pool[tgid];
+    if (as->ver == AS_V2) {
+      uint64_t owner_epoch = as->img_epoch;
+      vm_lock_rel(flags);
+      frame_free(arr);
+      /* GB-124: distinguish a pid-reuse AS collision from frame OOM — the idle
+         reaper / slot reuse can hand us a pid whose AS pool entry is still
+         AS_V2 (its teardown raced or never ran), which is a different defect
+         from running out of frames.  GB-217: counted, and the record names the
+         pid's slot state and the entry's epoch. */
+      gb217_collisions++;
+      proc_as_collision_note(tgid, owner_epoch);
+      return 0;
+    }
+    as->ver = AS_V2;
+    as->root_phys = 0;
+    as->asid = (uint16_t)tgid;
+    as->regions = (struct vm_region *)phys_to_virt(arr);
+    as->nr = 0;
+    as->cap = VM_REGION_INIT_CAP;
+    as->resident_frames = 0;
+    as->table_frames = 0;
+    as->peak_frames = 0;
+    as->swapped_frames = 0;
+    as->tgid = tgid;
+    as->img_active = 0;
+    as->retry_va = 0; /* w5 (iv): a reused slot must not inherit retry state */
+    as->retry_count = 0;
+    /* M6/L38: a reused slot must not inherit a JIT arena either -- its region
+       list starts empty, so a stale jit_base would skip the claim forever. */
+    as->jit_base = 0;
+    as->jit_end = 0;
+    as->jit_bump = 0;
+    as->jit_anchor0 = 0;
+    as->jit_nfree = 0;
+    as->layout = VM_LAYOUT_NATIVE; /* P1: compat is opted into by the loader */
+    as->mlock_all = 0;
+    as->va_lo = USER_VA_BASE;
+    as->va_hi = USER_VA_TOP;
+    as->img_epoch++; /* a reused slot must never look like its old life */
+    uint64_t root = vm_arch_root_alloc(as); /* sets as->root_phys accounting */
+    if (!root) {
+      as->ver = 0;
+      as->regions = 0;
+      as->cap = 0;
+      vm_lock_rel(flags);
+      if (attempt == 0 && !lock_audit_in_irq() && lock_audit_held_depth() == 0 &&
+          vm_reclaim_pages(16, 1, 1) > 0)
+        continue;
+      frame_free(arr);
+      { static int c_root; if (c_root<3){c_root++; uart_puts("[GB124-AS] fail: root alloc\n");} }
+      return 0;
+    }
+    as->root_phys = root;
     vm_lock_rel(flags);
-    { static int c_root; if (c_root<3){c_root++; uart_puts("[GB124-AS] fail: root alloc\n");} }
-    return 0;
+    return as;
   }
-  as->root_phys = root;
-  vm_lock_rel(flags);
-  return as;
+  frame_free(arr);
+  return 0;
 }
 
 /* P1 (S6): opt a fresh AS into the compat layout (docs/cp-address-space.md
@@ -611,6 +645,8 @@ void vm_as_teardown(struct addr_space *as) {
   as->resident_frames = 0;
   as->peak_frames = 0;
   as->table_frames = 0;
+  as->swapped_frames = 0;
+  as->mlock_all = 0;
   as->img_active = 0;
   uint64_t sums = as->img_sums;
   uint32_t sums_pages = as->img_sums_pages;
@@ -688,6 +724,9 @@ struct vm_object *vm_object_create(int kind, uint64_t size) {
   if (nf > 0) {
     af = obj_frames_for(nf);
     uint64_t a = frame_alloc_contig(af);
+    if (!a && !lock_audit_in_irq() && lock_audit_held_depth() == 0 &&
+        vm_reclaim_pages((uint64_t)af + 16, 1, 1) > 0)
+      a = frame_alloc_contig(af);
     if (!a)
       return 0;
     vm_obj_zero(a, (uint64_t)af * FRAME_SIZE); /* 0 == not materialized */
@@ -3051,7 +3090,7 @@ static int vm_file_obj_materialize_once(struct addr_space *as, uint64_t a,
  * 3 (an out-of-memory kill, VM_FAULT_OOM's shape), and neither marks the
  * mapping.  A real read error never reaches this loop and keeps M6/L69's
  * EIO + VM_MAP_IOERR + SIGBUS exactly as before. */
-#define VM_PAGEIN_ROUNDS 2
+#define VM_PAGEIN_ROUNDS 3
 volatile uint32_t vm_pagein_nomem_n;         /* page-ins that found no frame */
 volatile uint32_t vm_pagein_nomem_recovered; /* ... and mapped after reclaim */
 volatile uint32_t vm_pagein_nomem_failed;    /* ... and stayed -ENOMEM */
@@ -3102,8 +3141,10 @@ static int vm_file_obj_materialize(struct addr_space *as, uint64_t a,
   for (int round = 1; round <= VM_PAGEIN_ROUNDS && rc == -ENOMEM; round++) {
     if (round == 1)
       unparked += vm_pagein_unpark();
-    else
+    else if (round == 2)
       dropped += file_obj_reclaim_unmapped() + (int)pcache_evict_pages(64);
+    else
+      dropped += vm_reclaim_pages_skip(16, 1, 1, as, a);
     rounds = round;
     rc = vm_file_obj_materialize_once(as, a, cow, for_write, who);
   }
@@ -3410,6 +3451,7 @@ int vm_touch(struct process *p, uint64_t va, uint64_t len, int write) {
     return -1;
   uint64_t end = va + len - 1;
   int retouch = 0;
+  int oom_retry = 0;
   uint32_t pages = 0;
   for (uint64_t a = va & ~0xFFFULL; a <= end; a += FRAME_SIZE) {
     if (pages && (pages & 31u) == 0)
@@ -3435,6 +3477,24 @@ int vm_touch(struct process *p, uint64_t va, uint64_t len, int write) {
     if (r->flags & VM_MAP_IOERR) {
       vm_lock_rel(fl);
       return -1;
+    }
+    /* Swap-in: if a non-present swap PTE backs this page, swap it back in
+       outside vm_lock and re-validate the page. */
+    {
+      uint64_t raw_pte = 0;
+      if (vm_arch_walk_raw(as, a, &raw_pte) == 0 && mmu_pte_is_swap(raw_pte)) {
+        uint32_t slot = (uint32_t)mmu_swap_pte_slot(raw_pte);
+        int drc = swap_slot_dup(slot);
+        vm_lock_rel(fl);
+        if (drc != 0)
+          return -1;
+        int src = vm_swapin_page(process_group(p), as, a, slot, 1);
+        if (src != 0)
+          return (src == -ENOMEM) ? -2 : -1;
+        if (++retouch < 8)
+          a -= FRAME_SIZE;
+        continue;
+      }
     }
     /* S3/S4 (design sections 3/4.1): demand-materialize an absent page.
        HEAP/ANON/STACK are anonymous zero-fill; an object-backed region
@@ -3478,8 +3538,16 @@ int vm_touch(struct process *p, uint64_t va, uint64_t len, int write) {
       if (r->obj && (r->flags & VM_MAP_PRIVATE)) {
         int prc = vm_obj_private_fill_locked(as, r, a, write, VM_PW_TOUCH_OBJ);
         vm_lock_rel(fl);
+        if (prc == -ENOMEM && oom_retry < 6 &&
+            vm_reclaim_pages_skip(16, 1, 1, as, a) > 0 &&
+            !process_group(p)->oom_killed) {
+          oom_retry++;
+          a -= FRAME_SIZE;
+          continue;
+        }
         if (prc != 0)
           return (prc == -ENOMEM) ? -2 : -1;
+        oom_retry = 0;
         continue;
       }
       uint64_t fr;
@@ -3488,12 +3556,24 @@ int vm_touch(struct process *p, uint64_t va, uint64_t len, int write) {
         fr = vm_object_page_locked(r->obj, (a - r->base) + r->obj_off);
         if (!fr) {
           vm_lock_rel(fl);
+          if (oom_retry < 6 && vm_reclaim_pages_skip(16, 1, 1, as, a) > 0 &&
+              !process_group(p)->oom_killed) {
+            oom_retry++;
+            a -= FRAME_SIZE;
+            continue;
+          }
           return -2; /* -ENOMEM */
         }
       } else {
         fr = vm_zframe(); /* H7-fault: zeroed before vm_lock */
         if (!fr) {
           vm_lock_rel(fl);
+          if (oom_retry < 6 && vm_reclaim_pages_skip(16, 1, 1, as, a) > 0 &&
+              !process_group(p)->oom_killed) {
+            oom_retry++;
+            a -= FRAME_SIZE;
+            continue;
+          }
           return -2; /* -ENOMEM */
         }
       }
@@ -3502,6 +3582,12 @@ int vm_touch(struct process *p, uint64_t va, uint64_t len, int write) {
         if (!shared)
           frame_free(fr); /* the object still owns a shared frame */
         vm_lock_rel(fl);
+        if (oom_retry < 6 && vm_reclaim_pages_skip(16, 1, 1, as, a) > 0 &&
+            !process_group(p)->oom_killed) {
+          oom_retry++;
+          a -= FRAME_SIZE;
+          continue;
+        }
         return -2;
       }
       as->resident_frames++;
@@ -3518,6 +3604,7 @@ int vm_touch(struct process *p, uint64_t va, uint64_t len, int write) {
       vm_pub_note(as, a, pub_off, pub_prot, !shared, VM_PUB_ZERO, fr, 0,
                   VM_PW_TOUCH_ANON);
       retouch = 0;
+      oom_retry = 0;
       continue;
     } else if (write && vm_touch_leaf_cow_locked(as, a)) {
       /* C1-fork: a kernel write into a page shared copy-on-write since a
@@ -3527,13 +3614,41 @@ int vm_touch(struct process *p, uint64_t va, uint64_t len, int write) {
       (void)vm_arch_walk(as, a, &leaf);
       int brc = vm_cow_share_break_locked(as, r, a, leaf);
       vm_lock_rel(fl);
-      if (brc < 0)
+      if (brc < 0) {
+        if (oom_retry < 6 && vm_reclaim_pages_skip(16, 1, 1, as, a) > 0 &&
+            !process_group(p)->oom_killed) {
+          oom_retry++;
+          a -= FRAME_SIZE;
+          continue;
+        }
         return -2;
+      }
       if (brc > 0) {
         pfstat_shoot_site(PFS_COWSHARE);
         vm_arch_shootdown(as);
       }
       retouch = 0;
+      oom_retry = 0;
+      continue;
+    } else if (write && !r->obj) {
+      /* Swap-out write-protect race: restore writable leaf for a private anon
+         page temporarily demoted to RO by the swapper (swap-out detects the
+         restored writable bit and aborts without data loss). */
+      uint64_t leaf = 0;
+      if (vm_arch_walk(as, a, &leaf) == 0 &&
+          !vm_arch_leaf_is_writable(leaf) &&
+          !vm_arch_leaf_is_shared(leaf) &&
+          !vm_cow_frame_shared(vm_arch_leaf_phys(leaf))) {
+        vm_arch_prot(as, a, r->prot);
+        vm_lock_rel(fl);
+        vm_arch_flush_va(as, a);
+        retouch = 0;
+        oom_retry = 0;
+        continue;
+      }
+      vm_lock_rel(fl);
+      retouch = 0;
+      oom_retry = 0;
       continue;
     } else if (write && r->obj && (r->flags & VM_MAP_PRIVATE) &&
                vm_touch_leaf_ro_locked(as, a)) {
@@ -3549,6 +3664,12 @@ int vm_touch(struct process *p, uint64_t va, uint64_t len, int write) {
       uint64_t ooff = (a - r->base) + r->obj_off;
       if (vm_cow_page_locked(as, r, a) != 0) {
         vm_lock_rel(fl);
+        if (oom_retry < 6 && vm_reclaim_pages_skip(16, 1, 1, as, a) > 0 &&
+            !process_group(p)->oom_killed) {
+          oom_retry++;
+          a -= FRAME_SIZE;
+          continue;
+        }
         return -2; /* -ENOMEM */
       }
       /* C1-pe: the kernel's write lands in the copy; every other CPU must
@@ -3556,6 +3677,7 @@ int vm_touch(struct process *p, uint64_t va, uint64_t len, int write) {
       vm_lock_rel(fl);
       vm_cow_shootdown(as, p->pid, a, okind, ooff, 1);
       retouch = 0;
+      oom_retry = 0;
       continue;
     } else if (write && r->obj && !(r->flags & VM_MAP_PRIVATE) &&
                r->obj->pc_slot >= 0 && vm_touch_leaf_ro_locked(as, a)) {
@@ -4333,6 +4455,8 @@ int vm_test_pagein_park(uint64_t fr) {
    loop that walks fresh anonymous pages (the [ANONF] row). */
 uint64_t vm_dbg_fault_rip;
 
+#define VM_FAULT_RETRY_RECLAIM (-4)
+
 /* H7-fault: every fault is timed and classified for the [PF*] rows
    (vm_pfstat.c); the body marks the path that resolved it. */
 static int vm_handle_fault_body(struct process *grp, uint64_t va, int write,
@@ -4341,8 +4465,29 @@ int vm_handle_fault(struct process *grp, uint64_t va, int write, int exec,
                     const char **why) {
   struct process *pcp = current_process();
   pfstat_begin(pcp && pcp->in_sys, va);
-  vm_zstash_fill(); /* H7-fault: no lock held yet */
-  int rc = vm_handle_fault_body(grp, va, write, exec, why);
+  int rc = 1;
+  for (int oom_try = 0; oom_try < 6; oom_try++) {
+    vm_zstash_fill(); /* H7-fault: no lock held yet */
+    rc = vm_handle_fault_body(grp, va, write, exec, why);
+    if (rc != VM_FAULT_RETRY_RECLAIM)
+      break;
+    if (grp && grp->oom_killed) {
+      rc = vm_page_nomem(why);
+      break;
+    }
+    uint64_t a = va & ~0xFFFULL;
+    int progress = vm_reclaim_pages_skip(16, 1, 1, grp ? grp->as : 0, a);
+    if (grp && grp->oom_killed) {
+      rc = vm_page_nomem(why);
+      break;
+    }
+    if (progress <= 0) {
+      rc = vm_page_nomem(why);
+      break;
+    }
+  }
+  if (rc == VM_FAULT_RETRY_RECLAIM)
+    rc = vm_page_nomem(why);
   if (rc != 0)
     pfstat_kind(PFK_ERR);
   pfstat_end();
@@ -4386,6 +4531,29 @@ static int vm_handle_fault_body(struct process *grp, uint64_t va, int write,
       *why = "EIO";
     return 2;
   }
+  /* Swap-in: non-present swap PTE -> pin slot ref, drop vm_lock, read page
+     from swap backing, and install present PTE. */
+  {
+    uint64_t raw_pte = 0;
+    if (vm_arch_walk_raw(as, a, &raw_pte) == 0 && mmu_pte_is_swap(raw_pte)) {
+      uint32_t slot = (uint32_t)mmu_swap_pte_slot(raw_pte);
+      int drc = swap_slot_dup(slot);
+      vm_lock_rel(fl);
+      if (drc != 0) {
+        if (why)
+          *why = "EIO";
+        return 2;
+      }
+      int src = vm_swapin_page(grp, as, a, slot, 1);
+      if (src == 0)
+        return 0;
+      if (src == -ENOMEM)
+        return vm_page_nomem(why);
+      if (why)
+        *why = "EIO";
+      return 2;
+    }
+  }
   /* so-vm lane A: a write fault into a MAP_PRIVATE object-backed region is
      a copy-on-write fault, and Linux does not require the kernel to prove
      WHY the leaf is read-only: the VMA permits the write (checked above)
@@ -4415,9 +4583,7 @@ static int vm_handle_fault_body(struct process *grp, uint64_t va, int write,
       int brc = vm_cow_share_break_locked(as, r, a, leaf);
       if (brc < 0) {
         vm_lock_rel(fl);
-        if (why)
-          *why = "OOM";
-        return 1;
+        return VM_FAULT_RETRY_RECLAIM;
       }
       vm_fault_resolved(as);
       pfstat_kind(PFK_COW);
@@ -4431,6 +4597,24 @@ static int vm_handle_fault_body(struct process *grp, uint64_t va, int write,
     }
   }
 #endif
+  /* Race-free write-protect restore during anonymous swap-out: when swap-out
+     temporarily demotes a writable private anonymous leaf to RO before copying
+     it to its scratch frame, a concurrent user write faults here.  Restore
+     r->prot immediately (no spurious SIGSEGV); swap-out's re-check sees the
+     restored writable bit and aborts cleanly with zero data loss. */
+  if (write && !r->obj) {
+    uint64_t leaf = 0;
+    if (vm_arch_walk(as, a, &leaf) == 0 &&
+        !vm_arch_leaf_is_writable(leaf) &&
+        !vm_arch_leaf_is_shared(leaf) &&
+        !vm_cow_frame_shared(vm_arch_leaf_phys(leaf))) {
+      vm_arch_prot(as, a, r->prot);
+      vm_fault_resolved(as);
+      vm_lock_rel(fl);
+      vm_arch_flush_va(as, a);
+      return 0;
+    }
+  }
   if (write && r->obj && (r->flags & VM_MAP_PRIVATE)) {
     uint64_t leaf = 0;
     if (vm_arch_walk(as, a, &leaf) == 0 && !vm_arch_leaf_writable(leaf)) {
@@ -4439,9 +4623,7 @@ static int vm_handle_fault_body(struct process *grp, uint64_t va, int write,
       uint64_t ooff = (a - r->base) + r->obj_off;
       if (vm_cow_page_locked(as, r, a) != 0) {
         vm_lock_rel(fl);
-        if (why)
-          *why = "OOM";
-        return 1;
+        return VM_FAULT_RETRY_RECLAIM;
       }
       /* The mapping changed under this VA: the next fault here is a new
          event, not a repeat of this one. */
@@ -4786,8 +4968,10 @@ static int vm_handle_fault_body(struct process *grp, uint64_t va, int write,
     int prc = vm_obj_private_fill_locked(as, r, a, write, VM_PW_FAULT_OBJ);
     if (prc != 0) {
       vm_lock_rel(fl);
+      if (prc == -ENOMEM)
+        return VM_FAULT_RETRY_RECLAIM;
       if (why)
-        *why = (prc == -ENOMEM) ? "OOM" : "BUS";
+        *why = "BUS";
       return 1;
     }
     vm_fault_resolved(as);
@@ -4805,17 +4989,17 @@ static int vm_handle_fault_body(struct process *grp, uint64_t va, int write,
       /* C1-k4: past the object's last page is SIGBUS (Linux), not OOM. */
       int beyond = r->obj->used && soff / FRAME_SIZE >= (uint64_t)r->obj->nr_frames;
       vm_lock_rel(fl);
+      if (!beyond)
+        return VM_FAULT_RETRY_RECLAIM;
       if (why)
-        *why = beyond ? "BUS" : "OOM";
+        *why = "BUS";
       return 1;
     }
   } else {
     fr = vm_zframe(); /* H7-fault: zeroed before vm_lock (vm_zstash_fill) */
     if (!fr) {
       vm_lock_rel(fl);
-      if (why)
-        *why = "OOM";
-      return 1; /* design section 3: OOM kills the faulting process */
+      return VM_FAULT_RETRY_RECLAIM;
     }
   }
   int rc = vm_arch_map(as, a, fr, r->prot, shared ? VMK_SHARED : r->kind);
@@ -4823,9 +5007,7 @@ static int vm_handle_fault_body(struct process *grp, uint64_t va, int write,
     if (!shared)
       frame_free(fr); /* the object still owns a shared frame */
     vm_lock_rel(fl);
-    if (why)
-      *why = "OOM";
-    return 1;
+    return VM_FAULT_RETRY_RECLAIM;
   }
   as->resident_frames++;
   if (as->resident_frames > as->peak_frames)
@@ -6378,6 +6560,17 @@ static int vtb_pt_cb(void *ctx, uint64_t pt) {
 #endif
 static void vm_zap_range_defer(struct addr_space *as, uint64_t base,
                                uint64_t len, struct vm_tlb_batch *b) {
+  /* First clear any non-present swap PTEs in [base, base+len) and release
+     their swap slots while updating swapped_frames accurately on both arches. */
+  if (as->swapped_frames > 0) {
+    int nsw = vm_arch_swap_collect_and_clear(as, base, base + len,
+                                             vm_swap_collect_free_cb, 0);
+    if (nsw > 0) {
+      as->swapped_frames -= nsw;
+      if (as->swapped_frames < 0)
+        as->swapped_frames = 0;
+    }
+  }
 #if defined(__x86_64__)
   /* H7-fault round 2 (H7-10): one table walk per 2 MiB (mmu.c), and a whole
      2 MiB table is unhooked with one store and drained after vm_lock
@@ -6650,6 +6843,17 @@ int vm_mprotect(struct process *grp, uint64_t addr, uint64_t len, uint16_t prot)
      loop or the shootdown at the end reaches it (Linux: until its flush),
      and a page whose region changed under us in the gap (another thread's
      mprotect / mmap / munmap) is left to that call. */
+  /* For PROT_NONE, also drop any swapped-out pages in [addr, addr+len) and
+     release their swap slots cleanly. */
+  if (p == 0 && as->swapped_frames > 0) {
+    int nsw = vm_arch_swap_collect_and_clear(as, addr, addr + len,
+                                             vm_swap_collect_free_cb, 0);
+    if (nsw > 0) {
+      as->swapped_frames -= nsw;
+      if (as->swapped_frames < 0)
+        as->swapped_frames = 0;
+    }
+  }
   int mprot_n = 0, mr_ok = 0;
   uint64_t mr_lo = 0, mr_hi = 0; /* the region last looked up, while held */
   for (uint64_t a = addr; a < addr + len; a += FRAME_SIZE) {
@@ -6658,7 +6862,15 @@ int vm_mprotect(struct process *grp, uint64_t addr, uint64_t len, uint16_t prot)
       a = nx - FRAME_SIZE;
       continue;
     }
-    if (vm_arch_walk(as, a, 0) != 0)
+    uint64_t raw_leaf = 0;
+    if (vm_arch_walk_raw(as, a, &raw_leaf) != 0)
+      continue;
+    if (mmu_pte_is_swap(raw_leaf)) {
+      if (p != 0)
+        vm_arch_prot(as, a, p); /* keep saved prot inside swap PTE synced */
+      continue;
+    }
+    if (!mmu_pte_is_present(raw_leaf))
       continue;
     if ((mprot_n & 63) == 63)
       vm_arch_tlb_poll(); /* H7-07: interrupts are off under vm_lock */
@@ -6814,6 +7026,23 @@ int vm_madvise(struct process *grp, uint64_t addr, uint64_t len, int advice) {
     int rc = vm_flag_update_span(as, addr, len, set_b, clr_b);
     vm_lock_rel(fl);
     return rc;
+  }
+  if (advice == VM_MADV_PAGEOUT) {
+    uint64_t fl = vm_lock_acq(__LINE__);
+    int unmapped = 0;
+    for (uint64_t cur = addr; cur < addr + len;) {
+      struct vm_region *r = vm_region_find(as, cur);
+      if (!r) {
+        unmapped = 1;
+        break;
+      }
+      cur = r->base + r->len;
+    }
+    vm_lock_rel(fl);
+    if (unmapped)
+      return -ENOMEM;
+    (void)vm_swapout_range(as, addr, len);
+    return 0;
   }
   if (advice != VM_MADV_DONTNEED && advice != VM_MADV_FREE)
     return 0; /* advisory: everything else is ignored (design 4.1) */
@@ -7136,6 +7365,7 @@ int vm_as_clone_into(struct addr_space *src, struct addr_space *dst) {
     int priv_obj = (r.flags & VM_MAP_PRIVATE) && r.obj;
     uint64_t end = r.base + r.len;
     uint64_t a = r.base;
+    int fork_oom_retries = 0;
     while (a < end) {
       int copied = 0, steps = 0, err = 0;
       fl = vm_lock_acq(__LINE__);
@@ -7154,8 +7384,32 @@ int vm_as_clone_into(struct addr_space *src, struct addr_space *dst) {
           continue;
         }
         uint64_t leaf = 0;
-        if (vm_arch_walk(src, a, &leaf) != 0) {
+        if (vm_arch_walk_raw(src, a, &leaf) != 0) {
           a += FRAME_SIZE; /* holes stay holes */
+          continue;
+        }
+        /* Forking a swapped-out page: bump the swap slot's refcount and
+           install the identical swap PTE in dst.  Both parent and child will
+           fault in independent private copies on demand and decrement the
+           slot refcount. */
+        if (mmu_pte_is_swap(leaf)) {
+          uint32_t slot = (uint32_t)mmu_swap_pte_slot(leaf);
+          if (swap_slot_dup(slot) != 0) {
+            err = 2;
+            break;
+          }
+          if (vm_arch_set_swap_pte(dst, a, leaf, 0) != 0) {
+            swap_free_slot(slot);
+            err = 3;
+            break;
+          }
+          dst->swapped_frames++;
+          copied++;
+          a += FRAME_SIZE;
+          continue;
+        }
+        if (!mmu_pte_is_present(leaf)) {
+          a += FRAME_SIZE;
           continue;
         }
         uint16_t mkind = r.kind;
@@ -7239,6 +7493,11 @@ int vm_as_clone_into(struct addr_space *src, struct addr_space *dst) {
       }
       vm_lock_rel(fl);
       if (err) {
+        if ((err == 2 || err == 3) && fork_oom_retries < 4 &&
+            vm_reclaim_pages_skip(32, 1, 1, src, a) > 0) {
+          fork_oom_retries++;
+          continue;
+        }
         if (err == 2)
           ASCLONE("alloc-private", i, a);
         uart_puts("[VM] clone: page failed err=");
@@ -7250,6 +7509,7 @@ int vm_as_clone_into(struct addr_space *src, struct addr_space *dst) {
         uart_puts("\n");
         goto fail;
       }
+      fork_oom_retries = 0;
     }
     i++;
   }
@@ -7381,4 +7641,809 @@ uint64_t vm_map_vdso(struct addr_space *as) {
     return 0;
   return CP_VDSO_VA;
 #endif
+}
+
+/* =========================================================================
+ * Portable Swap Integration, Clock-Aged Page Reclamation, OOM Killer & kswapd
+ * ========================================================================= */
+
+static volatile int vm_reclaim_busy;
+static uint64_t vm_swap_scratch_phys;
+static int vm_clock_as = 1;
+static int vm_clock_reg = 0;
+static uint64_t vm_clock_va = 0;
+
+static volatile uint64_t vm_stat_oom_kills;
+static volatile uint64_t vm_stat_reclaim_cache;
+static volatile uint64_t vm_stat_reclaim_swap;
+
+static volatile int vm_kswapd_running;
+static volatile int vm_kswapd_wake_flag;
+
+static void vm_swap_collect_free_cb(void *ctx, uint64_t swap_pte) {
+  (void)ctx;
+  if (mmu_pte_is_swap(swap_pte)) {
+    uint32_t slot = (uint32_t)mmu_swap_pte_slot(swap_pte);
+    if (slot != SWAP_SLOT_INVALID)
+      swap_free_slot(slot);
+  }
+}
+
+static void vm_copy_page_u64(uint64_t dst_phys, uint64_t src_phys) {
+  volatile uint64_t *d = (volatile uint64_t *)phys_to_virt(dst_phys);
+  const volatile uint64_t *s = (const volatile uint64_t *)phys_to_virt(src_phys);
+  for (int i = 0; i < (int)(FRAME_SIZE / sizeof(uint64_t)); i++)
+    d[i] = s[i];
+}
+
+int vm_swap_init(void) {
+  vm_arch_register_swap_free_cb(swap_free_slot_u64);
+  if (__atomic_load_n(&vm_swap_scratch_phys, __ATOMIC_ACQUIRE) != 0)
+    return 0;
+  uint64_t fr = frame_alloc_zeroed();
+  if (!fr)
+    return -ENOMEM;
+  uint64_t expect = 0;
+  if (!__atomic_compare_exchange_n(&vm_swap_scratch_phys, &expect, fr, 0,
+                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    frame_free(fr);
+  }
+  return 0;
+}
+
+void vm_swap_shutdown(void) {
+  uint64_t fr = __atomic_exchange_n(&vm_swap_scratch_phys, 0, __ATOMIC_ACQ_REL);
+  if (fr)
+    frame_free(fr);
+}
+
+/* Fault-context-safe atomic serialization for reclaim (no spinlocks, no
+ * schedule/ylock, works with DAIF.I=1 / IF=0). */
+static int vm_reclaim_trylock(int bail_if_free) {
+  uint64_t t0 = timer_get_ms();
+  for (;;) {
+    if (__atomic_exchange_n(&vm_reclaim_busy, 1, __ATOMIC_ACQUIRE) == 0)
+      return 1;
+    if (bail_if_free && frame_free_count() > 0)
+      return 0;
+    vm_arch_tlb_poll();
+    cpu_relax();
+    uint64_t now = timer_get_ms();
+    uint32_t me = get_cpuid();
+    if (me < MAX_CPUS)
+      cpu_heartbeat_ms[me] = now;
+    if (now - t0 >= 25)
+      return 0;
+  }
+}
+
+static void vm_reclaim_unlock(void) {
+  __atomic_store_n(&vm_reclaim_busy, 0, __ATOMIC_RELEASE);
+}
+
+static int vm_region_swap_eligible(const struct vm_region *r) {
+  if (!r || r->obj != 0)
+    return 0;
+  if (r->flags & (VM_MAP_SHARED | VM_MAP_LOCKED))
+    return 0;
+  if (r->kind != VMK_ANON && r->kind != VMK_HEAP && r->kind != VMK_STACK)
+    return 0;
+  return 1;
+}
+
+/* Race-free, zero-allocation swap-out of one private anonymous page at (as, va).
+ * Caller MUST hold vm_reclaim_busy and NO spinlocks.
+ * Returns:
+ *   1       : 1 frame swapped out and freed
+ *   0       : page skipped / gave second chance / aborted on concurrent write
+ *  -ENOSPC  : swap space exhausted
+ *  -EIO     : swap backing I/O error
+ */
+static int vm_swapout_page_at(struct addr_space *as, uint64_t va,
+                              int force_ignore_accessed) {
+  if (!as || !swap_is_active())
+    return 0;
+  uint64_t scratch = __atomic_load_n(&vm_swap_scratch_phys, __ATOMIC_ACQUIRE);
+  if (!scratch) {
+    if (vm_swap_init() != 0)
+      return 0;
+    scratch = __atomic_load_n(&vm_swap_scratch_phys, __ATOMIC_ACQUIRE);
+    if (!scratch)
+      return 0;
+  }
+
+  /* Step 1: Under vm_lock, inspect page, age Accessed bit, and write-protect
+     writable leaves so no concurrent store can race our snapshot. */
+  uint64_t fl = vm_lock_acq(__LINE__);
+  if (as->ver != AS_V2 || as->mlock_all) {
+    vm_lock_rel(fl);
+    return 0;
+  }
+  struct vm_region *r = vm_region_find(as, va);
+  if (!r || !vm_region_swap_eligible(r) ||
+      va < r->base || va + FRAME_SIZE > r->base + r->len) {
+    vm_lock_rel(fl);
+    return 0;
+  }
+  uint64_t leaf = 0;
+  if (vm_arch_walk_raw(as, va, &leaf) != 0 || !mmu_pte_is_present(leaf) ||
+      vm_arch_leaf_is_shared(leaf)) {
+    vm_lock_rel(fl);
+    return 0;
+  }
+  uint64_t phys = vm_arch_leaf_phys(leaf);
+  if (!phys || !frame_phys_in_pool(phys) || vm_cow_frame_shared(phys)) {
+    vm_lock_rel(fl);
+    return 0;
+  }
+  if (!force_ignore_accessed) {
+    int acc = vm_arch_test_and_clear_accessed(as, va);
+    if (acc == 1) {
+      /* Second-chance clock aging: clear Accessed and move on. */
+      vm_lock_rel(fl);
+      return 0;
+    }
+  }
+  int was_writable = vm_arch_leaf_is_writable(leaf);
+  uint16_t orig_prot = r->prot;
+  if (was_writable)
+    vm_arch_prot(as, va, (uint16_t)(orig_prot & ~VM_PROT_WRITE));
+  vm_lock_rel(fl);
+
+  if (was_writable)
+    vm_arch_shootdown(as);
+
+  /* Step 2: Re-verify unchanged & RO, allocate swap slot, snapshot into the
+     pre-allocated 4 KiB scratch frame (immune to concurrent munmap/teardown). */
+  fl = vm_lock_acq(__LINE__);
+  if (as->ver != AS_V2 || as->mlock_all) {
+    vm_lock_rel(fl);
+    return 0;
+  }
+  r = vm_region_find(as, va);
+  if (!r || !vm_region_swap_eligible(r) ||
+      vm_arch_walk_raw(as, va, &leaf) != 0 || !mmu_pte_is_present(leaf) ||
+      vm_arch_leaf_is_shared(leaf) || vm_arch_leaf_phys(leaf) != phys ||
+      vm_arch_leaf_is_writable(leaf) || vm_cow_frame_shared(phys)) {
+    vm_lock_rel(fl);
+    return 0;
+  }
+  uint32_t slot = swap_alloc_slot();
+  if (slot == SWAP_SLOT_INVALID) {
+    if (was_writable && (r->prot & VM_PROT_WRITE))
+      vm_arch_prot(as, va, r->prot);
+    vm_lock_rel(fl);
+    return -ENOSPC;
+  }
+  vm_copy_page_u64(scratch, phys);
+  vm_lock_rel(fl);
+
+  /* Step 3: Perform synchronous 4 KiB raw write with NO spinlocks held. */
+  int wrc = swap_write_page(slot, scratch);
+  if (wrc != 0) {
+    swap_free_slot(slot);
+    fl = vm_lock_acq(__LINE__);
+    if (as->ver == AS_V2) {
+      r = vm_region_find(as, va);
+      if (r && was_writable && (r->prot & VM_PROT_WRITE) &&
+          vm_arch_walk_raw(as, va, &leaf) == 0 && mmu_pte_is_present(leaf) &&
+          vm_arch_leaf_phys(leaf) == phys && !vm_arch_leaf_is_writable(leaf)) {
+        vm_arch_prot(as, va, r->prot);
+      }
+    }
+    vm_lock_rel(fl);
+    return -EIO;
+  }
+
+  /* Step 4: Re-verify unchanged & still RO (no concurrent write broke WP),
+     then atomically swap the present PTE for the non-present Swap PTE. */
+  fl = vm_lock_acq(__LINE__);
+  if (as->ver != AS_V2 || as->mlock_all) {
+    vm_lock_rel(fl);
+    swap_free_slot(slot);
+    return 0;
+  }
+  r = vm_region_find(as, va);
+  if (!r || !vm_region_swap_eligible(r) ||
+      vm_arch_walk_raw(as, va, &leaf) != 0 || !mmu_pte_is_present(leaf) ||
+      vm_arch_leaf_is_shared(leaf) || vm_arch_leaf_phys(leaf) != phys ||
+      vm_arch_leaf_is_writable(leaf) || vm_cow_frame_shared(phys)) {
+    vm_lock_rel(fl);
+    swap_free_slot(slot);
+    return 0;
+  }
+  uint64_t spte = mmu_make_swap_pte((uint64_t)slot, r->prot, r->kind, 0);
+  uint64_t old_phys = 0;
+  if (vm_arch_set_swap_pte(as, va, spte, &old_phys) != 0) {
+    vm_lock_rel(fl);
+    swap_free_slot(slot);
+    return 0;
+  }
+  if (as->resident_frames > 0)
+    as->resident_frames--;
+  as->swapped_frames++;
+  vm_lock_rel(fl);
+
+  /* Step 5: Shoot down remote TLBs, then free the reclaimed physical frame. */
+  vm_arch_shootdown(as);
+  if (old_phys)
+    frame_free(old_phys);
+  __atomic_fetch_add(&vm_stat_reclaim_swap, 1, __ATOMIC_RELAXED);
+  return 1;
+}
+
+int vm_swapout_range(struct addr_space *as, uint64_t addr, uint64_t len) {
+  if (!as || as->ver != AS_V2 || len == 0 || !swap_is_active())
+    return 0;
+  if (lock_audit_in_irq() || lock_audit_held_depth() != 0 ||
+      vm_lock_is_held_by_cpu())
+    return 0;
+  uint64_t a = addr & ~(uint64_t)(FRAME_SIZE - 1);
+  uint64_t end = (addr + len + FRAME_SIZE - 1) & ~(uint64_t)(FRAME_SIZE - 1);
+  if (end < a)
+    return -EINVAL;
+  if (!vm_reclaim_trylock(0))
+    return 0;
+
+  int swapped = 0;
+  while (a < end) {
+    uint64_t cand = 0;
+    uint64_t fl = vm_lock_acq(__LINE__);
+    if (as->ver != AS_V2 || as->mlock_all) {
+      vm_lock_rel(fl);
+      break;
+    }
+    int steps = 0;
+    while (a < end && steps < 128) {
+      steps++;
+      struct vm_region *r = vm_region_find(as, a);
+      if (!r) {
+        struct vm_region *nr = vm_region_above_locked(as, a, end - a);
+        if (!nr || nr->base >= end || nr->base <= a) {
+          a = end;
+          break;
+        }
+        a = nr->base;
+        continue;
+      }
+      if (!vm_region_swap_eligible(r)) {
+        a = r->base + r->len;
+        continue;
+      }
+      uint64_t nx = vm_arch_skip_absent(as, a);
+      if (nx != a) {
+        a = (nx > end || nx < a) ? end : nx;
+        continue;
+      }
+      uint64_t leaf = 0;
+      if (vm_arch_walk_raw(as, a, &leaf) == 0 && mmu_pte_is_present(leaf) &&
+          !vm_arch_leaf_is_shared(leaf)) {
+        cand = a;
+        a += FRAME_SIZE;
+        break;
+      }
+      a += FRAME_SIZE;
+    }
+    vm_lock_rel(fl);
+
+    if (cand) {
+      int rc = vm_swapout_page_at(as, cand, 1);
+      if (rc > 0)
+        swapped++;
+      else if (rc == -ENOSPC || rc == -EIO)
+        break;
+    }
+  }
+  vm_reclaim_unlock();
+  return swapped;
+}
+
+/* Clock / second-chance anonymous page scanner across all live user ASes.
+ * Caller holds vm_reclaim_busy and NO spinlocks. */
+static int vm_reclaim_swap_anon(uint64_t target_frames,
+                                struct addr_space *skip_as, uint64_t skip_va) {
+  if (!swap_is_active() || swap_free_slots() == 0 || target_frames == 0)
+    return 0;
+
+  int reclaimed = 0;
+  /* Two laps: lap 0 ages Accessed bits (giving hot pages a second chance);
+     lap 1 reclaims pages whose Accessed bit was cleared on lap 0. */
+  for (int pass = 0; pass < 2 && (uint64_t)reclaimed < target_frames; pass++) {
+    int as_checked = 0;
+    while (as_checked < MAX_PROCESSES && (uint64_t)reclaimed < target_frames) {
+      int t = vm_clock_as;
+      if (t <= 0 || t >= MAX_PROCESSES)
+        t = 1;
+      struct addr_space *as = &vm_as_pool[t];
+
+      int eligible = (__atomic_load_n(&as->ver, __ATOMIC_ACQUIRE) == AS_V2 &&
+                      as->resident_frames > 0 && !as->mlock_all);
+      if (eligible) {
+        int proc_ok = process_as_swap_eligible(t, pass);
+#ifdef KERNEL_MODE_UNIT_TEST
+        /* Unit tests may allocate standalone ASes via vm_as_create(t) without
+           a proc_table[t] entry; allow swapping those when the PCB is FREE. */
+        if (!proc_ok) {
+          struct process *pcb = process_get_pcb(t);
+          if (!pcb || pcb->state == PROC_STATE_FREE)
+            proc_ok = 1;
+        }
+#endif
+        eligible = proc_ok;
+      }
+      if (!eligible) {
+        vm_clock_as = (t + 1 < MAX_PROCESSES) ? (t + 1) : 1;
+        vm_clock_reg = 0;
+        vm_clock_va = 0;
+        as_checked++;
+        continue;
+      }
+
+      /* Scan a bounded slice of this AS under vm_lock to find the next
+         candidate VA without holding vm_lock across disk I/O. */
+      uint64_t cand_va = 0;
+      int advance_as = 0;
+      uint64_t fl = vm_lock_acq(__LINE__);
+      if (as->ver != AS_V2 || as->mlock_all || !as->regions || as->nr <= 0) {
+        advance_as = 1;
+      } else {
+        int budget = 128;
+        while (vm_clock_reg < as->nr && budget > 0) {
+          struct vm_region *r = &as->regions[vm_clock_reg];
+          if (!vm_region_swap_eligible(r)) {
+            vm_clock_reg++;
+            vm_clock_va = 0;
+            continue;
+          }
+          uint64_t rend = r->base + r->len;
+          if (vm_clock_va < r->base || vm_clock_va >= rend)
+            vm_clock_va = r->base;
+
+          while (vm_clock_va < rend && budget > 0) {
+            budget--;
+            uint64_t nx = vm_arch_skip_absent(as, vm_clock_va);
+            if (nx != vm_clock_va) {
+              vm_clock_va = (nx > rend || nx < vm_clock_va) ? rend : nx;
+              continue;
+            }
+            uint64_t va = vm_clock_va;
+            vm_clock_va += FRAME_SIZE;
+            if (as == skip_as && va == skip_va)
+              continue;
+            uint64_t leaf = 0;
+            if (vm_arch_walk_raw(as, va, &leaf) != 0 ||
+                !mmu_pte_is_present(leaf) || vm_arch_leaf_is_shared(leaf))
+              continue;
+            uint64_t ph = vm_arch_leaf_phys(leaf);
+            if (!ph || !frame_phys_in_pool(ph) || vm_cow_frame_shared(ph))
+              continue;
+            if (pass == 0 && vm_arch_test_and_clear_accessed(as, va) == 1)
+              continue; /* hot page: cleared A, second chance */
+            cand_va = va;
+            break;
+          }
+          if (cand_va)
+            break;
+          if (vm_clock_va >= rend) {
+            vm_clock_reg++;
+            vm_clock_va = 0;
+          }
+        }
+        if (!cand_va && vm_clock_reg >= as->nr)
+          advance_as = 1;
+      }
+      vm_lock_rel(fl);
+
+      if (advance_as) {
+        vm_clock_as = (t + 1 < MAX_PROCESSES) ? (t + 1) : 1;
+        vm_clock_reg = 0;
+        vm_clock_va = 0;
+        as_checked++;
+        continue;
+      }
+      if (cand_va) {
+        int src = vm_swapout_page_at(as, cand_va, 1 /* already aged above */);
+        if (src > 0)
+          reclaimed++;
+        else if (src == -ENOSPC || src == -EIO)
+          return reclaimed;
+      }
+    }
+  }
+  return reclaimed;
+}
+
+/* Transparent swap-in for a page whose PTE holds swap `slot` (caller already
+ * took a temporary reference via swap_slot_dup(slot) and released vm_lock). */
+static int vm_swapin_page(struct process *grp, struct addr_space *as,
+                          uint64_t a, uint32_t slot, int allow_oom) {
+  uint64_t fr = frame_alloc();
+  for (int attempt = 0; !fr && attempt < 6; attempt++) {
+    int prog = vm_reclaim_pages_skip(16, 1, allow_oom, as, a);
+    if (grp && grp->oom_killed) {
+      swap_free_slot(slot);
+      return -ENOMEM;
+    }
+    fr = frame_alloc();
+    if (!fr && prog <= 0)
+      break;
+  }
+  if (!fr) {
+    swap_free_slot(slot);
+    return -ENOMEM;
+  }
+
+  int rrc = swap_read_page(slot, fr);
+  if (rrc != 0) {
+    frame_free(fr);
+    swap_free_slot(slot);
+    return -EIO;
+  }
+  __builtin___clear_cache((char *)phys_to_virt(fr),
+                          (char *)phys_to_virt(fr) + FRAME_SIZE);
+
+  uint64_t fl = vm_lock_acq(__LINE__);
+  if (as->ver != AS_V2) {
+    vm_lock_rel(fl);
+    frame_free(fr);
+    swap_free_slot(slot);
+    return 0;
+  }
+  struct vm_region *r = vm_region_find(as, a);
+  uint64_t cur_raw = 0;
+  if (!r || a < r->base || a + FRAME_SIZE > r->base + r->len ||
+      vm_arch_walk_raw(as, a, &cur_raw) != 0 || !mmu_pte_is_swap(cur_raw) ||
+      (uint32_t)mmu_swap_pte_slot(cur_raw) != slot) {
+    /* Peer thread swapped it in or munmap/madvise removed it while we did I/O. */
+    vm_lock_rel(fl);
+    frame_free(fr);
+    swap_free_slot(slot);
+    return 0;
+  }
+  (void)vm_arch_clear_swap_pte(as, a);
+  int mrc = vm_arch_map(as, a, fr, r->prot, r->kind);
+  if (mrc != 0) {
+    /* Restore the swap PTE if mapping unexpectedly failed. */
+    (void)vm_arch_set_swap_pte(as, a, cur_raw, 0);
+    vm_lock_rel(fl);
+    frame_free(fr);
+    swap_free_slot(slot);
+    return -ENOMEM;
+  }
+  as->resident_frames++;
+  if (as->resident_frames > as->peak_frames)
+    as->peak_frames = as->resident_frames;
+  if (as->swapped_frames > 0)
+    as->swapped_frames--;
+  vm_fault_resolved(as);
+  vm_lock_rel(fl);
+
+  vm_arch_flush_va(as, a);
+  /* Drop both the PTE's slot reference and our temporary swap-in reference. */
+  swap_free_slot(slot);
+  swap_free_slot(slot);
+  return 0;
+}
+
+int vm_oom_kill_one(struct process *caller_grp, int *killed_self_out) {
+  if (killed_self_out)
+    *killed_self_out = 0;
+  if (lock_audit_in_irq() || lock_audit_held_depth() != 0 ||
+      vm_lock_is_held_by_cpu())
+    return 0;
+
+  int vpid = 0;
+  int vadj = 0;
+  int64_t vscore = 0;
+  uint64_t vrss_kb = 0, vswap_kb = 0;
+  char vname[32];
+  vname[0] = '\0';
+
+  if (process_oom_select_victim(&vpid, vname, (int)sizeof(vname), &vscore,
+                                &vadj, &vrss_kb, &vswap_kb) <= 0) {
+    return 0;
+  }
+
+  __atomic_fetch_add(&vm_stat_oom_kills, 1, __ATOMIC_RELAXED);
+  {
+    struct kline kl;
+    kl_init(&kl);
+    kl_s(&kl, "[OOM] Out of memory: Killed process ");
+    kl_i(&kl, (long)vpid);
+    kl_s(&kl, " (");
+    kl_s(&kl, vname[0] ? vname : "?");
+    kl_s(&kl, ") rss=");
+    kl_i(&kl, (long)vrss_kb);
+    kl_s(&kl, "kB swap=");
+    kl_i(&kl, (long)vswap_kb);
+    kl_s(&kl, "kB score=");
+    kl_i(&kl, (long)vscore);
+    kl_s(&kl, " adj=");
+    kl_i(&kl, (long)vadj);
+    kl_s(&kl, "\n");
+    kl_emit(&kl);
+  }
+
+  if (caller_grp && caller_grp->pid == vpid) {
+    caller_grp->oom_killed = 1;
+    if (killed_self_out)
+      *killed_self_out = 1;
+    return 1;
+  }
+
+  struct process *victim = process_get_pcb(vpid);
+  if (!victim)
+    return 0;
+  victim->oom_killed = 1;
+  process_kill_group_sig(victim, HO_SIGKILL);
+  process_oom_wait_and_reap(vpid, 500);
+  return 1;
+}
+
+static int vm_reclaim_pages_skip(uint64_t target_frames, int allow_io,
+                                 int allow_oom, struct addr_space *skip_as,
+                                 uint64_t skip_va) {
+  if (target_frames == 0)
+    target_frames = 16;
+  if (lock_audit_in_irq() || lock_audit_held_depth() != 0 ||
+      vm_lock_is_held_by_cpu())
+    return 0;
+
+  uint64_t reclaimed = 0;
+
+  /* Tier 0 (Zero-I/O fast reclaim): dead-AS reap + unpark + clean caches. */
+  (void)process_reap_parked_now();
+  uint64_t unp = vm_pagein_unpark();
+  reclaimed += unp;
+  if (reclaimed < target_frames) {
+    uint64_t need = target_frames - reclaimed;
+    uint64_t b = blk_cache_evict_pages(need);
+    reclaimed += b;
+    __atomic_fetch_add(&vm_stat_reclaim_cache, b, __ATOMIC_RELAXED);
+  }
+  if (reclaimed < target_frames) {
+    int fo = file_obj_reclaim_unmapped();
+    if (fo > 0) {
+      reclaimed += (uint64_t)fo;
+      __atomic_fetch_add(&vm_stat_reclaim_cache, (uint64_t)fo, __ATOMIC_RELAXED);
+    }
+  }
+  if (reclaimed < target_frames) {
+    uint64_t need = target_frames - reclaimed;
+    uint64_t pc = pcache_evict_pages(need);
+    reclaimed += pc;
+    __atomic_fetch_add(&vm_stat_reclaim_cache, pc, __ATOMIC_RELAXED);
+  }
+  if (reclaimed >= target_frames ||
+      (reclaimed > 0 && frame_free_count() >= (int)target_frames))
+    return (int)reclaimed;
+
+  /* Tier 1 (Clock-aged anonymous page swap-out): only when swap is active. */
+  if (allow_io && swap_is_active() && swap_free_slots() > 0) {
+    if (vm_reclaim_trylock(1)) {
+      uint64_t need = (target_frames > reclaimed) ? (target_frames - reclaimed) : 1;
+      int sw = vm_reclaim_swap_anon(need, skip_as, skip_va);
+      vm_reclaim_unlock();
+      if (sw > 0)
+        reclaimed += (uint64_t)sw;
+    } else if (frame_free_count() > 0) {
+      return 1; /* peer reclaimer already freed frames */
+    }
+  }
+  if (reclaimed > 0 || frame_free_count() > 0)
+    return reclaimed > 0 ? (int)reclaimed : 1;
+
+  /* Tier 2 (OOM killer): memory + clean cache + swap exhausted. */
+  if (allow_oom && frame_free_count() == 0) {
+    struct process *cur = current_process();
+    struct process *grp = cur ? process_group(cur) : 0;
+    int killed_self = 0;
+    if (vm_oom_kill_one(grp, &killed_self)) {
+      if (killed_self)
+        return 0; /* caller observes grp->oom_killed and exits with SIGKILL */
+      return 1;   /* victim killed & reaped; caller retries allocation */
+    }
+  }
+  return (int)reclaimed;
+}
+
+int vm_reclaim_pages(uint64_t target_frames, int allow_io, int allow_oom) {
+  return vm_reclaim_pages_skip(target_frames, allow_io, allow_oom, 0, 0);
+}
+
+void vm_oom_get_stats(uint64_t *kills_out, uint64_t *reclaim_cache_out,
+                      uint64_t *reclaim_swap_out) {
+  if (kills_out)
+    *kills_out = __atomic_load_n(&vm_stat_oom_kills, __ATOMIC_RELAXED);
+  if (reclaim_cache_out)
+    *reclaim_cache_out = __atomic_load_n(&vm_stat_reclaim_cache, __ATOMIC_RELAXED);
+  if (reclaim_swap_out)
+    *reclaim_swap_out = __atomic_load_n(&vm_stat_reclaim_swap, __ATOMIC_RELAXED);
+}
+
+int vm_mlock_range(struct process *grp, uint64_t addr, uint64_t len, int lock) {
+  if (!grp || !grp->as)
+    return -ENOMEM;
+  struct addr_space *as = grp->as;
+  if (len == 0)
+    return 0;
+  uint64_t start = addr & ~(uint64_t)(FRAME_SIZE - 1);
+  uint64_t end = addr + len;
+  if (end < addr)
+    return -ENOMEM;
+  end = (end + FRAME_SIZE - 1) & ~(uint64_t)(FRAME_SIZE - 1);
+  if (end < start || !vm_range_is_user(as, start, end - start))
+    return -ENOMEM;
+
+  uint64_t fl = vm_lock_acq(__LINE__);
+  for (uint64_t cur = start; cur < end;) {
+    struct vm_region *r = vm_region_find(as, cur);
+    if (!r) {
+      vm_lock_rel(fl);
+      return -ENOMEM;
+    }
+    cur = r->base + r->len;
+  }
+  int rc = vm_flag_update_span(as, start, end - start,
+                               lock ? VM_MAP_LOCKED : 0,
+                               lock ? 0 : VM_MAP_LOCKED);
+  vm_lock_rel(fl);
+  if (rc != 0)
+    return rc;
+  if (lock) {
+    /* Materialize / swap back in locked pages so they reside in RAM. */
+    int trc = vm_touch(grp, start, end - start, 0);
+    if (trc == -2)
+      return -ENOMEM;
+  }
+  return 0;
+}
+
+int vm_mlock_all(struct process *grp, int lock) {
+  if (!grp || !grp->as)
+    return -ENOMEM;
+  struct addr_space *as = grp->as;
+  uint64_t fl = vm_lock_acq(__LINE__);
+  if (as->ver == AS_V2)
+    as->mlock_all = lock ? 1 : 0;
+  vm_lock_rel(fl);
+  return 0;
+}
+
+int64_t vm_as_swap_frames(struct addr_space *as) {
+  if (!as || as->ver != AS_V2)
+    return 0;
+  uint64_t fl = vm_lock_acq(__LINE__);
+  int64_t sw = (as->ver == AS_V2 && as->swapped_frames > 0) ? as->swapped_frames : 0;
+  vm_lock_rel(fl);
+  return sw;
+}
+
+int vm_as_oom_pages(struct addr_space *as, uint64_t *rss_pages_out,
+                    uint64_t *swap_pages_out) {
+  if (!as || as->ver != AS_V2) {
+    if (rss_pages_out) *rss_pages_out = 0;
+    if (swap_pages_out) *swap_pages_out = 0;
+    return -1;
+  }
+  uint64_t fl = vm_lock_acq(__LINE__);
+  if (as->ver != AS_V2) {
+    vm_lock_rel(fl);
+    if (rss_pages_out) *rss_pages_out = 0;
+    if (swap_pages_out) *swap_pages_out = 0;
+    return -1;
+  }
+  int64_t res = as->resident_frames > 0 ? as->resident_frames : 0;
+  int64_t tbl = as->table_frames > 0 ? as->table_frames : 0;
+  int64_t swp = as->swapped_frames > 0 ? as->swapped_frames : 0;
+  vm_lock_rel(fl);
+  if (rss_pages_out) *rss_pages_out = (uint64_t)(res + tbl);
+  if (swap_pages_out) *swap_pages_out = (uint64_t)swp;
+  return 0;
+}
+
+uint64_t vm_total_anon_frames(void) {
+  uint64_t total = 0;
+  uint64_t fl = vm_lock_acq(__LINE__);
+  for (int t = 1; t < MAX_PROCESSES; t++) {
+    struct addr_space *as = &vm_as_pool[t];
+    if (as->ver == AS_V2 && as->resident_frames > 0)
+      total += (uint64_t)as->resident_frames;
+  }
+  vm_lock_rel(fl);
+  return total;
+}
+
+/* ---- Background kswapd daemon ------------------------------------------- */
+static void vm_kswapd_watermarks(int *low_out, int *high_out) {
+  uint64_t lim = frame_get_soft_limit();
+  if (lim != 0) {
+    *low_out = 32;
+    *high_out = 64;
+  } else {
+    *low_out = 1024; /* 4 MiB */
+    *high_out = 2048; /* 8 MiB */
+  }
+}
+
+void vm_kswapd_maybe_wake(void) {
+  if (!__atomic_load_n(&vm_kswapd_running, __ATOMIC_RELAXED))
+    return;
+  int low = 0, high = 0;
+  vm_kswapd_watermarks(&low, &high);
+  if (frame_free_count() < low)
+    __atomic_store_n(&vm_kswapd_wake_flag, 1, __ATOMIC_RELEASE);
+}
+
+/* Stay alive while any user process or the test wave loader ([kwave]) is alive.
+ * Do NOT count other background daemons (ext2flush, vmzero) so daemons never
+ * keep each other alive at test-wave shutdown. */
+static int vm_kswapd_users_alive(int self) {
+  for (int i = 1; i < MAX_PROCESSES; i++) {
+    if (i == self)
+      continue;
+    struct process *q = process_get_pcb(i);
+    if (!q)
+      continue;
+    int st = __atomic_load_n(&q->state, __ATOMIC_RELAXED);
+    if (st == PROC_STATE_FREE || st == PROC_STATE_EXITED ||
+        st == PROC_STATE_ALLOCATED || st == PROC_STATE_THREAD_DONE)
+      continue;
+    if (!q->is_kernel_process)
+      return 1;
+    if (q->name[0] == '[' && q->name[1] == 'k' && q->name[2] == 'w' &&
+        q->name[3] == 'a' && q->name[4] == 'v' && q->name[5] == 'e')
+      return 1;
+  }
+  return 0;
+}
+
+static void vm_kswapd_task(void *arg) {
+  (void)arg;
+  struct process *me = current_process();
+  int self = me ? me->pid : -1;
+  int seen_other = 0;
+  extern void process_nap_ms(uint32_t ms);
+
+  for (;;) {
+    int others = vm_kswapd_users_alive(self);
+    if (others)
+      seen_other = 1;
+    if (seen_other && !others) {
+      __atomic_store_n(&vm_kswapd_running, 0, __ATOMIC_SEQ_CST);
+      kernel_exit();
+      return;
+    }
+
+    int low = 0, high = 0;
+    vm_kswapd_watermarks(&low, &high);
+    int free_now = frame_free_count();
+    int woken = __atomic_exchange_n(&vm_kswapd_wake_flag, 0, __ATOMIC_ACQ_REL);
+    if (free_now < low || (woken && free_now < high)) {
+      int want = high - free_now;
+      if (want < 16)
+        want = 16;
+      if (want > 128)
+        want = 128;
+      /* kswapd reclaims clean cache + swaps cold anon pages proactively,
+         and NEVER invokes the OOM killer (allow_oom = 0). */
+      (void)vm_reclaim_pages((uint64_t)want, 1, 0);
+      process_nap_ms(5);
+    } else {
+      process_nap_ms(50);
+    }
+  }
+}
+
+void vm_kswapd_start(void) {
+  int expect = 0;
+  if (!__atomic_compare_exchange_n(&vm_kswapd_running, &expect, 1, 0,
+                                   __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+    return;
+  int pid = process_create_kernel_nowait(vm_kswapd_task, 0);
+  if (pid <= 0) {
+    __atomic_store_n(&vm_kswapd_running, 0, __ATOMIC_SEQ_CST);
+    return;
+  }
+  process_set_kernel_name(pid, "[kswapd]");
 }
