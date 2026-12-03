@@ -364,16 +364,35 @@ volatile void *mmu_map_mmio_range(uint64_t phys_addr, uint64_t size) {
 #define ARM_NG (1ULL << 11)
 #define ARM_PXN_BIT (1ULL << 53)
 #define ARM_UXN_BIT (1ULL << 54)
-/* Software bit (bits [58:55] are ignored by the hardware walker when
-   the leaf is a page descriptor): the frame is owned by a shared
-   object (memfd/fb) — teardown must not free it. */
+/* Software bits (bits [58:55] are ignored by the hardware walker when
+   the leaf is a valid page descriptor):
+   - bit 55: frame is owned by a shared object (memfd/fb) — teardown must not free it.
+   - bit 56: software dirty bit (ARMv8.0 Cortex-A53 lacks HW DBM).
+   - bit 57: software-writable marker set while dirty-trapping (AP demoted to RO). */
 #define ARM_LEAF_SHARED (1ULL << 55)
+#define ARM_LEAF_DIRTY (1ULL << 56)
+#define ARM_LEAF_SW_WRITE (1ULL << 57)
 #define ARM_OA_MASK 0x0000FFFFFFFFF000ULL
+
+static void (*arm_swap_free_cb)(uint64_t slot);
+
+void vm_arch_register_swap_free_cb(void (*cb)(uint64_t slot)) {
+  __atomic_store_n(&arm_swap_free_cb, cb, __ATOMIC_RELEASE);
+}
+
+static inline void arm_notify_swap_free(uint64_t swap_pte) {
+  void (*cb)(uint64_t) = __atomic_load_n(&arm_swap_free_cb, __ATOMIC_ACQUIRE);
+  if (cb)
+    cb(mmu_swap_pte_slot(swap_pte));
+}
 
 static uint64_t arm_v2_leaf_desc(uint64_t phys, uint16_t prot, uint16_t kind) {
   uint64_t d = (phys & ARM_OA_MASK) | (PT_MEM_NORMAL << 2) | PT_SH_IS | ARM_AF |
                ARM_NG | ARM_PXN_BIT | ARM_L3_PAGE;
-  d |= (prot & VM_PROT_WRITE) ? ARM_AP_RW : ARM_AP_RO;
+  if (prot & VM_PROT_WRITE)
+    d |= ARM_AP_RW | ARM_LEAF_DIRTY;
+  else
+    d |= ARM_AP_RO;
   if (!(prot & VM_PROT_EXEC))
     d |= ARM_UXN_BIT;
   if (kind == VMK_FB || kind == VMK_SHARED)
@@ -517,15 +536,15 @@ int vm_arch_map(struct addr_space *as, uint64_t va, uint64_t phys,
   uint64_t *pte = arm_v2_walk_alloc(as, va, 1);
   if (!pte)
     return -1;
-  uint64_t old = *pte;
+  uint64_t old = __atomic_load_n(pte, __ATOMIC_ACQUIRE);
   /* ARMv8-A Break-Before-Make: if replacing a valid mapping with a different
      physical output address (e.g. COW), invalidate the old leaf before
      installing the new one so real silicon never raises a TLB conflict abort. */
   if ((old & 1) && ((old & ARM_OA_MASK) != (phys & ARM_OA_MASK))) {
-    *pte = 0;
+    __atomic_store_n(pte, 0, __ATOMIC_RELEASE);
     arm_v2_flush_va(as->asid, va);
   }
-  *pte = arm_v2_leaf_desc(phys, prot, kind);
+  __atomic_store_n(pte, arm_v2_leaf_desc(phys, prot, kind), __ATOMIC_RELEASE);
   arm_v2_flush_va(as->asid, va);
   return 0;
 }
@@ -534,13 +553,16 @@ void vm_arch_unmap(struct addr_space *as, uint64_t va) {
   uint64_t *pte = arm_v2_walk_alloc(as, va, 0);
   if (!pte)
     return;
-  uint64_t leaf = *pte;
+  uint64_t leaf = __atomic_exchange_n(pte, 0, __ATOMIC_ACQ_REL);
+  if (mmu_pte_is_swap(leaf)) {
+    arm_notify_swap_free(leaf);
+    return;
+  }
   if (!(leaf & 1))
     return;
+  arm_v2_flush_va(as->asid, va);
   if (!(leaf & ARM_LEAF_SHARED))
     frame_free(leaf & ARM_OA_MASK);
-  *pte = 0;
-  arm_v2_flush_va(as->asid, va);
 }
 
 /* C1-k4: see vm.h. */
@@ -548,10 +570,13 @@ uint64_t vm_arch_unmap_keep(struct addr_space *as, uint64_t va) {
   uint64_t *pte = arm_v2_walk_alloc(as, va, 0);
   if (!pte)
     return 0;
-  uint64_t leaf = *pte;
+  uint64_t leaf = __atomic_exchange_n(pte, 0, __ATOMIC_ACQ_REL);
+  if (mmu_pte_is_swap(leaf)) {
+    arm_notify_swap_free(leaf);
+    return 0;
+  }
   if (!(leaf & 1))
     return 0;
-  *pte = 0;
   arm_v2_flush_va(as->asid, va);
   return (leaf & ARM_LEAF_SHARED) ? 0 : (leaf & ARM_OA_MASK);
 }
@@ -560,20 +585,230 @@ void vm_arch_prot(struct addr_space *as, uint64_t va, uint16_t prot) {
   uint64_t *pte = arm_v2_walk_alloc(as, va, 0);
   if (!pte)
     return;
-  uint64_t leaf = *pte;
+  uint64_t leaf = __atomic_load_n(pte, __ATOMIC_ACQUIRE);
+  if (mmu_pte_is_swap(leaf)) {
+    uint64_t nswap = mmu_make_swap_pte(mmu_swap_pte_slot(leaf), prot,
+                                       mmu_swap_pte_kind(leaf),
+                                       mmu_swap_pte_flags(leaf));
+    __atomic_store_n(pte, nswap, __ATOMIC_RELEASE);
+    return;
+  }
   if (!(leaf & 1))
     return;
   uint16_t kind = (leaf & ARM_LEAF_SHARED) ? VMK_SHARED : VMK_ANON;
-  *pte = arm_v2_leaf_desc(leaf & ARM_OA_MASK, prot, kind);
+  uint64_t nl = arm_v2_leaf_desc(leaf & ARM_OA_MASK, prot, kind);
+  if (!(leaf & ARM_AF))
+    nl &= ~ARM_AF;
+  if (!(prot & VM_PROT_WRITE) && (leaf & ARM_LEAF_DIRTY))
+    nl |= ARM_LEAF_DIRTY;
+  __atomic_store_n(pte, nl, __ATOMIC_RELEASE);
   arm_v2_flush_va(as->asid, va);
 }
 
 int vm_arch_walk(struct addr_space *as, uint64_t va, uint64_t *leaf) {
   uint64_t *pte = arm_v2_walk_alloc(as, va, 0);
-  if (!pte || !(*pte & 1))
+  if (!pte)
+    return -1;
+  uint64_t v = __atomic_load_n(pte, __ATOMIC_ACQUIRE);
+  if (!(v & 1))
     return -1;
   if (leaf)
-    *leaf = *pte;
+    *leaf = v;
+  return 0;
+}
+
+int vm_arch_walk_raw(struct addr_space *as, uint64_t va, uint64_t *pte_out) {
+  uint64_t *pte = arm_v2_walk_alloc(as, va, 0);
+  if (!pte) {
+    if (pte_out)
+      *pte_out = 0;
+    return -1;
+  }
+  uint64_t v = __atomic_load_n(pte, __ATOMIC_ACQUIRE);
+  if (mmu_pte_is_none(v)) {
+    if (pte_out)
+      *pte_out = 0;
+    return -1;
+  }
+  if (pte_out)
+    *pte_out = v;
+  return 0;
+}
+
+int vm_arch_set_swap_pte(struct addr_space *as, uint64_t va, uint64_t swap_pte,
+                         uint64_t *old_phys_out) {
+  if (old_phys_out)
+    *old_phys_out = 0;
+  if (!mmu_pte_is_swap(swap_pte))
+    return -1;
+  uint64_t *pte = arm_v2_walk_alloc(as, va, 1);
+  if (!pte)
+    return -1;
+  uint64_t old = __atomic_exchange_n(pte, swap_pte, __ATOMIC_ACQ_REL);
+  if (old & 1ULL) {
+    arm_v2_flush_va(as->asid, va);
+    if (old_phys_out && !(old & ARM_LEAF_SHARED))
+      *old_phys_out = old & ARM_OA_MASK;
+  }
+  return 0;
+}
+
+uint64_t vm_arch_clear_swap_pte(struct addr_space *as, uint64_t va) {
+  uint64_t *pte = arm_v2_walk_alloc(as, va, 0);
+  if (!pte)
+    return 0;
+  uint64_t old = __atomic_load_n(pte, __ATOMIC_ACQUIRE);
+  while (mmu_pte_is_swap(old)) {
+    if (__atomic_compare_exchange_n(pte, &old, 0ULL, 0, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE))
+      return old;
+  }
+  return 0;
+}
+
+int vm_arch_swap_collect_and_clear(struct addr_space *as, uint64_t va,
+                                   uint64_t end,
+                                   void (*on_swap)(void *ctx, uint64_t swap_pte),
+                                   void *ctx) {
+  if (!as || !as->root_phys)
+    return 0;
+  va &= ~0xFFFULL;
+  int n = 0;
+  while (va < end) {
+    uint64_t nx = vm_arch_skip_absent(as, va);
+    if (nx != va) {
+      if (nx < va)
+        break;
+      va = nx;
+      continue;
+    }
+    uint64_t tend = (va | 0x1FFFFFULL) + 1;
+    if (tend > end || tend < va)
+      tend = end;
+    uint64_t *pte = arm_v2_walk_alloc(as, va, 0);
+    if (!pte) {
+      va = tend;
+      continue;
+    }
+    for (uint64_t a = va; a < tend; a += FRAME_SIZE, pte++) {
+      uint64_t old = __atomic_load_n(pte, __ATOMIC_ACQUIRE);
+      while (mmu_pte_is_swap(old)) {
+        if (__atomic_compare_exchange_n(pte, &old, 0ULL, 0, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE)) {
+          n++;
+          if (on_swap)
+            on_swap(ctx, old);
+          break;
+        }
+      }
+    }
+    va = tend;
+  }
+  return n;
+}
+
+int vm_arch_test_and_clear_accessed(struct addr_space *as, uint64_t va) {
+  uint64_t *pte = arm_v2_walk_alloc(as, va, 0);
+  if (!pte)
+    return -1;
+  uint64_t old = __atomic_load_n(pte, __ATOMIC_ACQUIRE);
+  for (;;) {
+    if (!(old & 1ULL))
+      return -1;
+    if (!(old & ARM_AF))
+      return 0;
+    uint64_t nw = old & ~ARM_AF;
+    if (__atomic_compare_exchange_n(pte, &old, nw, 0, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE)) {
+      arm_v2_flush_va(as->asid, va);
+      return 1;
+    }
+  }
+}
+
+int vm_arch_test_and_clear_dirty(struct addr_space *as, uint64_t va) {
+  uint64_t *pte = arm_v2_walk_alloc(as, va, 0);
+  if (!pte)
+    return -1;
+  uint64_t old = __atomic_load_n(pte, __ATOMIC_ACQUIRE);
+  for (;;) {
+    if (!(old & 1ULL))
+      return -1;
+    int was_dirty = (old & ARM_LEAF_DIRTY) != 0;
+    int can_arm_trap = !(old & ARM_LEAF_SHARED) &&
+                       ((old & (3ULL << 6)) == ARM_AP_RW);
+    if (!was_dirty && !can_arm_trap)
+      return 0;
+    uint64_t nw = old & ~ARM_LEAF_DIRTY;
+    if (can_arm_trap) {
+      nw = (nw & ~(3ULL << 6)) | ARM_AP_RO | ARM_LEAF_SW_WRITE;
+    }
+    if (__atomic_compare_exchange_n(pte, &old, nw, 0, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE)) {
+      if (can_arm_trap)
+        arm_v2_flush_va(as->asid, va);
+      return was_dirty ? 1 : 0;
+    }
+  }
+}
+
+/* Lock-free fast-path for ARM64 L3 Access Flag faults (DFSC/IFSC=0x0B) and
+ * software-dirty write traps (DFSC=0x0F, write=1, ARM_LEAF_SW_WRITE set).
+ * Returns 1 if resolved in-place (caller may eret), 0 to fall through to
+ * vm_handle_fault. Safe without vm_lock because the faulting CPU pins `as`
+ * and CAS validates bit 0 (present) before every update. */
+int arm_mmu_handle_fast_fault(struct addr_space *as, uint64_t va,
+                              uint32_t dfsc, int write) {
+  if (!as || !as->root_phys)
+    return 0;
+  if (dfsc == 0x0B) {
+    uint64_t *pte = arm_v2_walk_alloc(as, va, 0);
+    if (!pte)
+      return 0;
+    uint64_t old = __atomic_load_n(pte, __ATOMIC_ACQUIRE);
+    for (;;) {
+      if (!(old & 1ULL))
+        return 0;
+      int promote_wr = write && (old & ARM_LEAF_SW_WRITE) &&
+                       !(old & ARM_LEAF_SHARED);
+      if ((old & ARM_AF) && !promote_wr) {
+        __asm__ volatile("dsb ish\nisb" ::: "memory");
+        return 1;
+      }
+      uint64_t nw = old | ARM_AF;
+      if (promote_wr) {
+        nw = ((nw & ~(3ULL << 6)) | ARM_AP_RW | ARM_LEAF_DIRTY) &
+             ~ARM_LEAF_SW_WRITE;
+      }
+      if (__atomic_compare_exchange_n(pte, &old, nw, 0, __ATOMIC_ACQ_REL,
+                                      __ATOMIC_ACQUIRE)) {
+        if (promote_wr)
+          arm_v2_flush_va(as->asid, va);
+        else
+          __asm__ volatile("dsb ishst\nisb" ::: "memory");
+        return 1;
+      }
+    }
+  }
+  if (dfsc == 0x0F && write) {
+    uint64_t *pte = arm_v2_walk_alloc(as, va, 0);
+    if (!pte)
+      return 0;
+    uint64_t old = __atomic_load_n(pte, __ATOMIC_ACQUIRE);
+    for (;;) {
+      if (!(old & 1ULL))
+        return 0;
+      if (!(old & ARM_LEAF_SW_WRITE) || (old & ARM_LEAF_SHARED))
+        return 0;
+      uint64_t nw = ((old & ~(3ULL << 6)) | ARM_AP_RW | ARM_AF | ARM_LEAF_DIRTY) &
+                    ~ARM_LEAF_SW_WRITE;
+      if (__atomic_compare_exchange_n(pte, &old, nw, 0, __ATOMIC_ACQ_REL,
+                                      __ATOMIC_ACQUIRE)) {
+        arm_v2_flush_va(as->asid, va);
+        return 1;
+      }
+    }
+  }
   return 0;
 }
 
@@ -589,7 +824,19 @@ int vm_arch_resume_va_ok(struct addr_space *as, uint64_t va, uint64_t cs) {
  * fork clone. */
 uint64_t vm_arch_leaf_phys(uint64_t leaf) { return leaf & ARM_OA_MASK; }
 int vm_arch_leaf_writable(uint64_t leaf) {
-  return (leaf & (3ULL << 6)) == ARM_AP_RW;
+  return (leaf & 1ULL) && (leaf & (3ULL << 6)) == ARM_AP_RW;
+}
+int vm_arch_leaf_is_writable(uint64_t leaf) {
+  return vm_arch_leaf_writable(leaf);
+}
+int vm_arch_leaf_is_shared(uint64_t leaf) {
+  return (leaf & 1ULL) && (leaf & ARM_LEAF_SHARED) != 0;
+}
+int vm_arch_leaf_accessed(uint64_t leaf) {
+  return (leaf & 1ULL) && (leaf & ARM_AF) != 0;
+}
+int vm_arch_leaf_dirty(uint64_t leaf) {
+  return (leaf & 1ULL) && (leaf & ARM_LEAF_DIRTY) != 0;
 }
 
 void vm_arch_flush_va(struct addr_space *as, uint64_t va) {
@@ -762,6 +1009,10 @@ static void arm_free_tables(uint64_t root_phys, uint16_t asid) {
           uint64_t *l3 = (uint64_t *)l3p;
           for (int j = 0; j < 512; j++) {
             uint64_t leaf = l3[j];
+            if (mmu_pte_is_swap(leaf)) {
+              arm_notify_swap_free(leaf);
+              continue;
+            }
             if (!(leaf & 1))
               continue;
             if (!(leaf & ARM_LEAF_SHARED))
@@ -787,6 +1038,10 @@ static void arm_free_tables(uint64_t root_phys, uint16_t asid) {
         uint64_t *l3 = (uint64_t *)l3p;
         for (int j = 0; j < 512; j++) {
           uint64_t leaf = l3[j];
+          if (mmu_pte_is_swap(leaf)) {
+            arm_notify_swap_free(leaf);
+            continue;
+          }
           if (!(leaf & 1))
             continue;
           if (!(leaf & ARM_LEAF_SHARED))
