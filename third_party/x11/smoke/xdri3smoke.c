@@ -224,11 +224,14 @@ static int check_glx(xcb_connection_t *c, uint32_t scr_num)
     enum {
         HB_GLX_VENDOR = 1,
         HB_GLX_VERSION = 2,
+        HB_GLX_DOUBLEBUFFER = 5,
         HB_GLX_VENDOR_NAMES_EXT = 0x20F6,
+        HB_GLX_DRAWABLE_TYPE = 0x8010,
         HB_GLX_FBCONFIG_ID = 0x8013,
         HB_GLX_RGBA_TYPE = 0x8014,
         HB_GLX_PBUFFER_HEIGHT = 0x8040,
         HB_GLX_PBUFFER_WIDTH = 0x8041,
+        HB_GLX_PBUFFER_BIT = 0x00000004,
     };
 
     /* 1. QueryExtension("GLX") */
@@ -307,16 +310,35 @@ static int check_glx(xcb_connection_t *c, uint32_t scr_num)
     uint32_t nfb = fbrep->num_FB_configs;
     const uint32_t *fbprops = xcb_glx_get_fb_configs_property_list(fbrep);
     int fbplen = xcb_glx_get_fb_configs_property_list_length(fbrep);
+    int stride_u32 = (int)(fbrep->num_properties * 2);
     uint32_t first_fbid = 0;
-    for (int i = 0; i + 1 < fbplen && i < (int)(fbrep->num_properties * 2); i += 2) {
-        if (fbprops[i] == HB_GLX_FBCONFIG_ID) {
-            first_fbid = fbprops[i + 1];
-            break;
+    uint32_t pbuf_cfgs = 0;
+    for (uint32_t cidx = 0; cidx < nfb && (int)((cidx + 1U) * (uint32_t)stride_u32) <= fbplen; cidx++) {
+        const uint32_t *row = fbprops + (size_t)cidx * (size_t)stride_u32;
+        uint32_t fbid = 0, db = 0, dt = 0;
+        for (int i = 0; i + 1 < stride_u32; i += 2) {
+            if (row[i] == HB_GLX_FBCONFIG_ID)
+                fbid = row[i + 1];
+            else if (row[i] == HB_GLX_DOUBLEBUFFER)
+                db = row[i + 1];
+            else if (row[i] == HB_GLX_DRAWABLE_TYPE)
+                dt = row[i + 1];
+        }
+        if (cidx == 0)
+            first_fbid = fbid;
+        if (dt & HB_GLX_PBUFFER_BIT) {
+            if (!db) {
+                fprintf(stderr, "xdri3smoke: FAIL single-buffered FBConfig 0x%x advertises GLX_PBUFFER_BIT\n",
+                        fbid);
+                free(fbrep);
+                return -1;
+            }
+            pbuf_cfgs++;
         }
     }
     free(fbrep);
-    if (!first_fbid) {
-        fprintf(stderr, "xdri3smoke: FAIL GLXGetFBConfigs missing GLX_FBCONFIG_ID\n");
+    if (!first_fbid || pbuf_cfgs == 0) {
+        fprintf(stderr, "xdri3smoke: FAIL GLXGetFBConfigs missing GLX_FBCONFIG_ID or PBUFFER configs\n");
         return -1;
     }
 

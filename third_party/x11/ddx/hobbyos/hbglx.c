@@ -240,7 +240,16 @@ hbGlxAddFBConfig(HbGlxScreenRec *gs, VisualID vid, CARD32 rgbBits,
     c->samples           = samples;
     c->sampleBuffers     = samples > 0 ? 1 : 0;
     c->sRGBCapable       = srgb;
-    c->drawableType      = GLX_WINDOW_BIT | GLX_PIXMAP_BIT | GLX_PBUFFER_BIT;
+    /* Only advertise GLX_PBUFFER_BIT on double-buffered FBConfigs. Per GLX 1.4
+     * fbconfig_compare, glXChooseFBConfig(GLX_DRAWABLE_TYPE=GLX_PBUFFER_BIT)
+     * with GLX_DOUBLEBUFFER=DONT_CARE sorts db=0 ahead of db=1; ANGLE creates
+     * its shared GL context from that Pbuffer config and binds it to db=1
+     * windows, which in Mesa Kopper/drisw overwrites GL_DRAW_BUFFER to GL_FRONT
+     * and causes every glXSwapBuffers to emit 2 PresentPixmaps (glFlush front +
+     * unrendered back swap) — halving 60 Hz to 30 FPS with backwards frame
+     * replay. Every db=0 format has a matching db=1 twin with GLX_PBUFFER_BIT. */
+    c->drawableType      = GLX_WINDOW_BIT | GLX_PIXMAP_BIT |
+                           (db ? GLX_PBUFFER_BIT : 0U);
     c->renderType        = GLX_RGBA_BIT;
     c->bindToTextureRgb  = GL_TRUE;
     c->bindToTextureRgba = GL_TRUE;
@@ -665,9 +674,15 @@ hbGlxSendFBConfigs(ClientPtr client, unsigned int screen)
            GLX_TEXTURE_1D_BIT_EXT | GLX_TEXTURE_2D_BIT_EXT |
                GLX_TEXTURE_RECTANGLE_BIT_EXT);
         WP(GLX_Y_INVERTED_EXT, GLX_DONT_CARE);
-        WP(GLX_MAX_PBUFFER_WIDTH, HB_GLX_MAX_PBUFFER_DIM);
-        WP(GLX_MAX_PBUFFER_HEIGHT, HB_GLX_MAX_PBUFFER_DIM);
-        WP(GLX_MAX_PBUFFER_PIXELS, HB_GLX_MAX_PBUFFER_DIM * HB_GLX_MAX_PBUFFER_DIM);
+        if (m->drawableType & GLX_PBUFFER_BIT) {
+            WP(GLX_MAX_PBUFFER_WIDTH, HB_GLX_MAX_PBUFFER_DIM);
+            WP(GLX_MAX_PBUFFER_HEIGHT, HB_GLX_MAX_PBUFFER_DIM);
+            WP(GLX_MAX_PBUFFER_PIXELS, HB_GLX_MAX_PBUFFER_DIM * HB_GLX_MAX_PBUFFER_DIM);
+        } else {
+            WP(GLX_MAX_PBUFFER_WIDTH, 0);
+            WP(GLX_MAX_PBUFFER_HEIGHT, 0);
+            WP(GLX_MAX_PBUFFER_PIXELS, 0);
+        }
         WP(GLX_OPTIMAL_PBUFFER_WIDTH_SGIX, 0);
         WP(GLX_OPTIMAL_PBUFFER_HEIGHT_SGIX, 0);
         if (m->sRGBCapable)

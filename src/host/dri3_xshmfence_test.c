@@ -218,6 +218,9 @@ static void test_glx_wire_contract(void)
      * and X.Org glx/glxcmds.c (Mesa libGLX_mesa.so.0 / libglvnd contract). */
     enum {
         GLX_VENDOR_NAMES_EXT_TOKEN = 0x20F6,
+        GLX_WINDOW_BIT_TOK = 0x00000001,
+        GLX_PIXMAP_BIT_TOK = 0x00000002,
+        GLX_PBUFFER_BIT_TOK = 0x00000004,
         VIS_CONFIG_UNPAIRED = 18,
         VIS_CONFIG_PAIRED = 22,
         VIS_CONFIG_TOTAL = VIS_CONFIG_UNPAIRED + VIS_CONFIG_PAIRED,
@@ -235,6 +238,48 @@ static void test_glx_wire_contract(void)
     size_t n = strlen(vendor) + 1; /* 5 */
     size_t padded = (n + 3U) & ~3U; /* 8 */
     assert(n == 5 && padded == 8 && (padded % 4) == 0);
+
+    /* GLX_PBUFFER_BIT contract (matches hbGlxAddFBConfig):
+     * Single-buffered (db=0) FBConfigs must NOT advertise GLX_PBUFFER_BIT so
+     * glXChooseFBConfig(GLX_DRAWABLE_TYPE=GLX_PBUFFER_BIT) with
+     * GLX_DOUBLEBUFFER=DONT_CARE (GLX 1.4 fbconfig_compare sorts db=0 before
+     * db=1) always selects a double-buffered config for ANGLE's shared context
+     * rather than forcing GL_DRAW_BUFFER=GL_FRONT on db=1 windows. */
+    struct {
+        uint32_t id;
+        uint32_t db;
+        uint32_t depth;
+        uint32_t drawable_type;
+    } cfgs[4];
+    const uint32_t depths[2] = { 0, 24 };
+    int idx = 0;
+    for (int db = 1; db >= 0; db--) {
+        for (int k = 0; k < 2; k++) {
+            cfgs[idx].id = 0x100U + (uint32_t)idx;
+            cfgs[idx].db = (uint32_t)db;
+            cfgs[idx].depth = depths[k];
+            cfgs[idx].drawable_type = GLX_WINDOW_BIT_TOK | GLX_PIXMAP_BIT_TOK |
+                                      (db ? GLX_PBUFFER_BIT_TOK : 0U);
+            idx++;
+        }
+    }
+    /* Simulate GLX 1.4 fbconfig_compare for GLX_DRAWABLE_TYPE=GLX_PBUFFER_BIT
+     * (db=0 preferred over db=1, smaller depth preferred over larger depth). */
+    int best = -1;
+    for (int i = 0; i < 4; i++) {
+        if ((cfgs[i].drawable_type & GLX_PBUFFER_BIT_TOK) == 0)
+            continue;
+        if (best < 0 ||
+            cfgs[i].db < cfgs[best].db ||
+            (cfgs[i].db == cfgs[best].db && cfgs[i].depth < cfgs[best].depth)) {
+            best = i;
+        }
+    }
+    assert(best == 0);
+    assert(cfgs[best].id == 0x100U && cfgs[best].db == 1);
+    /* Single-buffered window/pixmap configs remain available for explicit db=0 queries. */
+    assert(cfgs[2].db == 0 &&
+           cfgs[2].drawable_type == (GLX_WINDOW_BIT_TOK | GLX_PIXMAP_BIT_TOK));
 
     printf("[PASS] test_glx_wire_contract\n");
 }
