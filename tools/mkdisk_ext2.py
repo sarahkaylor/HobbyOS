@@ -34,6 +34,8 @@ GPT_HEADER_SZ = 92
 GUID_ESP = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").bytes_le
 # Linux filesystem data: 0FC63DAF-8483-4772-8E79-3D69D8477DE4
 GUID_LINUX_FS = uuid.UUID("0FC63DAF-8483-4772-8E79-3D69D8477DE4").bytes_le
+# Linux swap: 0657FD6D-A4AB-43C4-84E5-0933C84B4F4F
+GUID_LINUX_SWAP = uuid.UUID("0657FD6D-A4AB-43C4-84E5-0933C84B4F4F").bytes_le
 
 
 def find_tool(names: list[str], extra_dirs: list[str]) -> str | None:
@@ -230,7 +232,9 @@ def make_gpt_header(
     return bytes(hdr)
 
 
-def make_gpt_entries(p2_end_lba: int) -> bytes:
+def make_gpt_entries(
+    p2_end_lba: int, p3_range: tuple[int, int] | None = None
+) -> bytes:
     ents = bytearray(GPT_ENTRIES * GPT_ENTRY_SZ)
     ns = uuid.UUID("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
 
@@ -248,6 +252,17 @@ def make_gpt_entries(p2_end_lba: int) -> bytes:
     struct.pack_into("<QQQ", ents, off + 32, P2_START_LBA, p2_end_lba, 0)
     name1 = "HobbyOS Root".encode("utf-16-le")[:72]
     ents[off + 56 : off + 56 + len(name1)] = name1
+
+    # Optional Entry 2: Linux Swap partition
+    if p3_range is not None:
+        p3_start, p3_end = p3_range
+        off2 = 2 * GPT_ENTRY_SZ
+        ents[off2 : off2 + 16] = GUID_LINUX_SWAP
+        ents[off2 + 16 : off2 + 32] = uuid.uuid5(ns, "hobbyos-linux-swap").bytes_le
+        struct.pack_into("<QQQ", ents, off2 + 32, p3_start, p3_end, 0)
+        name2 = "HobbyOS Swap".encode("utf-16-le")[:72]
+        ents[off2 + 56 : off2 + 56 + len(name2)] = name2
+
     return bytes(ents)
 
 
@@ -286,6 +301,18 @@ def main() -> int:
         default=1024,
         help="Total disk size in MiB (automatically grown if root-dir needs more)",
     )
+    ap.add_argument(
+        "--swapfile-mb",
+        type=int,
+        default=0,
+        help="Inject a preallocated SWAPSPACE2 /swapfile of this size (MiB) into Partition 2",
+    )
+    ap.add_argument(
+        "--swap-part-mb",
+        type=int,
+        default=0,
+        help="Add a formatted SWAPSPACE2 GPT Partition 3 (Linux Swap) of this size (MiB)",
+    )
     ap.add_argument("--quiet", action="store_true", help="Suppress summary output")
     args = ap.parse_args()
 
@@ -310,31 +337,59 @@ def main() -> int:
 
     # Calculate disk size: respect --disk-mb, and ensure at least root_bytes * 1.35 + 160 MiB
     content_bytes = dir_tree_bytes(args.root_dir)
-    min_mb = ((content_bytes * 135) // 100 // (1024 * 1024)) + 160
+    if args.swapfile_mb > 0:
+        content_bytes += args.swapfile_mb * 1024 * 1024
+    swap_part_mb = max(0, args.swap_part_mb)
+    min_mb = ((content_bytes * 135) // 100 // (1024 * 1024)) + 160 + swap_part_mb
     disk_mb = max(args.disk_mb, min_mb, 256)
     total_sectors = (disk_mb * 1024 * 1024) // SECTOR_SIZE
 
     # Reserve 33 sectors at end of disk for backup GPT array (32) + backup header (1)
-    # and align Partition 2 size down to 4 KiB blocks (8 sectors).
+    # and align Partition 2 (and optional Partition 3) to 4 KiB blocks (8 sectors).
     backup_array_lba = total_sectors - (GPT_ARRAY_SECTORS + 1)
     backup_hdr_lba = total_sectors - 1
-    max_p2_sectors = backup_array_lba - P2_START_LBA
+    p3_sectors = (swap_part_mb * 1024 * 1024) // SECTOR_SIZE
+    p3_sectors = (p3_sectors // 8) * 8
+    max_p2_sectors = backup_array_lba - P2_START_LBA - p3_sectors
     p2_sectors = (max_p2_sectors // 8) * 8
     if p2_sectors < 16384:
         print("mkdisk_ext2.py: Partition 2 too small", file=sys.stderr)
         return 1
     p2_end_lba = P2_START_LBA + p2_sectors - 1
+    p3_range: tuple[int, int] | None = None
+    if p3_sectors >= 16:
+        p3_start_lba = p2_end_lba + 1
+        p3_end_lba = p3_start_lba + p3_sectors - 1
+        p3_range = (p3_start_lba, p3_end_lba)
     first_usable = 34
     last_usable = backup_array_lba - 1
 
     with tempfile.TemporaryDirectory(prefix="mkdisk_ext2_") as tmpdir:
         esp_img = os.path.join(tmpdir, "esp.img")
         p2_img = os.path.join(tmpdir, "root.ext2")
+        p3_img: str | None = None
 
         populate_fat16_esp(esp_img, args.esp_dir, mkfs_fat, mmd, mcopy)
         populate_ext2_root(p2_img, p2_sectors, args.root_dir, mke2fs, e2fsck)
 
-        ents = make_gpt_entries(p2_end_lba)
+        if args.swapfile_mb > 0 or p3_range is not None:
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import mkswapfile
+
+            if args.swapfile_mb > 0:
+                sf_tmp = os.path.join(tmpdir, "swapfile")
+                mkswapfile.write_swap_image(
+                    sf_tmp, args.swapfile_mb * 1024 * 1024, label="HOBBYSWAP"
+                )
+                mkswapfile.inject_into_ext2_img(p2_img, sf_tmp, dest_name="/swapfile")
+
+            if p3_range is not None:
+                p3_img = os.path.join(tmpdir, "swap.part")
+                mkswapfile.write_swap_image(
+                    p3_img, p3_sectors * SECTOR_SIZE, label="HOBBYSWAP"
+                )
+
+        ents = make_gpt_entries(p2_end_lba, p3_range=p3_range)
         array_crc = zlib.crc32(ents) & 0xFFFFFFFF
         ns = uuid.UUID("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
         disk_guid = uuid.uuid5(ns, "hobbyos-gpt-disk").bytes_le
@@ -363,6 +418,8 @@ def main() -> int:
 
             copy_image_into(df, esp_img, P1_START_LBA * SECTOR_SIZE)
             copy_image_into(df, p2_img, P2_START_LBA * SECTOR_SIZE)
+            if p3_img is not None and p3_range is not None:
+                copy_image_into(df, p3_img, p3_range[0] * SECTOR_SIZE)
 
             df.seek(backup_array_lba * SECTOR_SIZE)
             df.write(ents)
@@ -372,10 +429,15 @@ def main() -> int:
 
     if not args.quiet:
         e2_note = "verified with e2fsck -fn" if e2fsck else "e2fsck not found (skipped)"
+        sw_note = ""
+        if args.swapfile_mb > 0:
+            sw_note += f", /swapfile {args.swapfile_mb} MiB"
+        if p3_range is not None:
+            sw_note += f", p3 swap {p3_range[0]}..{p3_range[1]}"
         print(
             f"[mkdisk_ext2] {args.out}: {disk_mb} MiB GPT "
             f"(p1 ESP FAT16 {P1_START_LBA}..{P1_END_LBA}, "
-            f"p2 ext2 {P2_START_LBA}..{p2_end_lba}, {e2_note})"
+            f"p2 ext2 {P2_START_LBA}..{p2_end_lba}{sw_note}, {e2_note})"
         )
     return 0
 

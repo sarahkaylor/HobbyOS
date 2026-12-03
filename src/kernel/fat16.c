@@ -4334,3 +4334,55 @@ const struct vfs_fs_ops *fat16_get_vfs_ops(void) {
   }
   return &fat16_vfs_ops_rt;
 }
+
+int fat16_map_file_extents(const char *path,
+                           int (*on_page)(void *cb_ctx, uint32_t page_idx,
+                                          uint64_t abs_lba),
+                           void *cb_ctx, uint32_t *num_pages_out) {
+  if (!path || !on_page) return -EINVAL;
+  if (!fat_mounted) return -ENODEV;
+  fat16_flush_pending();
+
+  ylock_acquire(&fat_lock);
+  struct fat16_dir_entry ent;
+  if (fat16_resolve_path(path, &ent, 0, 0) != 0) {
+    ylock_release(&fat_lock);
+    return -ENOENT;
+  }
+  if ((ent.attr & 0x10) != 0 || ent.start_cluster < 2) {
+    ylock_release(&fat_lock);
+    return -EINVAL;
+  }
+  if (ent.file_size < 8192u || (ent.file_size & 4095u) != 0) {
+    ylock_release(&fat_lock);
+    return -EINVAL;
+  }
+
+  uint32_t num_pages = ent.file_size >> 12;
+  int rc = 0;
+  for (uint32_t pg = 0; pg < num_pages; pg++) {
+    uint32_t pos = pg << 12;
+    uint32_t lba0 = 0;
+    if (fat16_lba_for_pos_locked(ent.start_cluster, pos, &lba0) < 0 ||
+        lba0 == 0) {
+      rc = -EINVAL;
+      break;
+    }
+    for (uint32_t s = 1; s < 8u; s++) {
+      uint32_t lba_s = 0;
+      if (fat16_lba_for_pos_locked(ent.start_cluster, pos + s * SECTOR_SIZE,
+                                   &lba_s) < 0 ||
+          lba_s != lba0 + s) {
+        rc = -EINVAL;
+        break;
+      }
+    }
+    if (rc != 0) break;
+    rc = on_page(cb_ctx, pg, (uint64_t)lba0);
+    if (rc != 0) break;
+  }
+  ylock_release(&fat_lock);
+  if (rc != 0) return rc;
+  if (num_pages_out) *num_pages_out = num_pages;
+  return 0;
+}

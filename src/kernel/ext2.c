@@ -1074,6 +1074,17 @@ static int bmap(struct ext2_fs *fs, struct e2i *in, uint32_t ino,
   return 0;
 }
 
+int ext2_bmap_blk(struct ext2_fs *fs, uint32_t ino, uint64_t lblk,
+                  uint32_t *pblk) {
+  if (!fs || !fs->mounted || !pblk) return -EINVAL;
+  *pblk = 0;
+  struct e2i in;
+  int err = iread(fs, ino, &in);
+  if (err) return err;
+  int fresh = 0, idirty = 0;
+  return bmap(fs, &in, ino, lblk, 0, pblk, &fresh, &idirty);
+}
+
 /* ---- freeing trees (truncate, delete) ---------------------------------- */
 
 static uint64_t span_of(const struct ext2_fs *fs, int depth) {
