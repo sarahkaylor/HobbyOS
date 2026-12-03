@@ -240,14 +240,6 @@ hbGlxAddFBConfig(HbGlxScreenRec *gs, VisualID vid, CARD32 rgbBits,
     c->samples           = samples;
     c->sampleBuffers     = samples > 0 ? 1 : 0;
     c->sRGBCapable       = srgb;
-    /* Only advertise GLX_PBUFFER_BIT on double-buffered FBConfigs. Per GLX 1.4
-     * fbconfig_compare, glXChooseFBConfig(GLX_DRAWABLE_TYPE=GLX_PBUFFER_BIT)
-     * with GLX_DOUBLEBUFFER=DONT_CARE sorts db=0 ahead of db=1; ANGLE creates
-     * its shared GL context from that Pbuffer config and binds it to db=1
-     * windows, which in Mesa Kopper/drisw overwrites GL_DRAW_BUFFER to GL_FRONT
-     * and causes every glXSwapBuffers to emit 2 PresentPixmaps (glFlush front +
-     * unrendered back swap) — halving 60 Hz to 30 FPS with backwards frame
-     * replay. Every db=0 format has a matching db=1 twin with GLX_PBUFFER_BIT. */
     c->drawableType      = GLX_WINDOW_BIT | GLX_PIXMAP_BIT |
                            (db ? GLX_PBUFFER_BIT : 0U);
     c->renderType        = GLX_RGBA_BIT;
@@ -318,20 +310,27 @@ hbGlxGetScreen(unsigned int screenNum)
             }
 
             /* FBConfig matrix covering XRGB8888 (alpha=0, rgb=24) and ARGB8888
-             * (alpha=8, rgb=32) across double-buffer, depth/stencil, sRGB, and
-             * MSAA so Mesa driConvertConfigs() matches all Zink/NVK & ANGLE
-             * configurations cleanly. */
+             * (alpha=8, rgb=32) across depth/stencil, sRGB, and MSAA so Mesa
+             * driConvertConfigs() matches all Zink/NVK & ANGLE configs cleanly.
+             *
+             * Advertise double-buffered (db=1) FBConfigs only, matching modern
+             * composited/DRI3 X servers: per GLX 1.4 fbconfig_compare, an empty
+             * glXChooseFBConfig(dpy, scr, []) query (used by Chrome/ANGLE for
+             * its shared GL context + dummy Pbuffer) sorts db=0 ahead of db=1.
+             * Binding a db=0 context to a db=1 window in Mesa Kopper/drisw sets
+             * GL_DRAW_BUFFER=GL_FRONT, causing every glXSwapBuffers to emit 2
+             * PresentPixmaps (glFlush front + unrendered back swap) — halving
+             * 60 Hz to 30 FPS with backwards-in-time frame replay. Clients that
+             * explicitly want front-buffer drawing still have glDrawBuffer(GL_FRONT). */
             static const CARD32 ds[][2] = {
                 { 0, 0 }, { 16, 0 }, { 24, 0 }, { 24, 8 }
             };
-            int k, db, srgb;
+            int k, srgb;
             if (depth == 24) {
-                for (db = 1; db >= 0; db--) {
-                    for (srgb = 0; srgb <= 1; srgb++) {
-                        for (k = 0; k < 4; k++) {
-                            hbGlxAddFBConfig(gs, vid, 24, 0, (CARD32)db,
-                                             ds[k][0], ds[k][1], 0, (CARD32)srgb);
-                        }
+                for (srgb = 0; srgb <= 1; srgb++) {
+                    for (k = 0; k < 4; k++) {
+                        hbGlxAddFBConfig(gs, vid, 24, 0, 1,
+                                         ds[k][0], ds[k][1], 0, (CARD32)srgb);
                     }
                 }
                 /* Also offer alpha=8 (rgb=32) + MSAA 4x/8x on the depth-24 visual
@@ -339,18 +338,15 @@ hbGlxGetScreen(unsigned int screenNum)
                 hbGlxAddFBConfig(gs, vid, 32, 8, 1, 24, 8, 0, 0);
                 hbGlxAddFBConfig(gs, vid, 32, 8, 1, 24, 8, 0, 1);
                 hbGlxAddFBConfig(gs, vid, 32, 8, 1, 0, 0, 0, 0);
-                hbGlxAddFBConfig(gs, vid, 32, 8, 0, 0, 0, 0, 0);
                 hbGlxAddFBConfig(gs, vid, 24, 0, 1, 24, 8, 4, 0);
                 hbGlxAddFBConfig(gs, vid, 24, 0, 1, 24, 8, 4, 1);
                 hbGlxAddFBConfig(gs, vid, 24, 0, 1, 24, 8, 8, 0);
                 hbGlxAddFBConfig(gs, vid, 24, 0, 1, 0, 0, 4, 0);
             } else {
-                for (db = 1; db >= 0; db--) {
-                    for (srgb = 0; srgb <= 1; srgb++) {
-                        for (k = 0; k < 4; k++) {
-                            hbGlxAddFBConfig(gs, vid, 32, 8, (CARD32)db,
-                                             ds[k][0], ds[k][1], 0, (CARD32)srgb);
-                        }
+                for (srgb = 0; srgb <= 1; srgb++) {
+                    for (k = 0; k < 4; k++) {
+                        hbGlxAddFBConfig(gs, vid, 32, 8, 1,
+                                         ds[k][0], ds[k][1], 0, (CARD32)srgb);
                     }
                 }
                 hbGlxAddFBConfig(gs, vid, 32, 8, 1, 24, 8, 4, 0);
@@ -374,7 +370,7 @@ hbGlxGetScreen(unsigned int screenNum)
         };
         VisualID vid = pScreen->rootVisual;
         HbGlxConfigRec *vc = &gs->visuals[gs->numVisuals++];
-        int k, db, srgb;
+        int k, srgb;
 
         memset(vc, 0, sizeof(*vc));
         vc->visualID          = (CARD32)vid;
@@ -394,12 +390,10 @@ hbGlxGetScreen(unsigned int screenNum)
         vc->bindToTextureRgb  = GL_TRUE;
         vc->bindToTextureRgba = GL_TRUE;
 
-        for (db = 1; db >= 0; db--) {
-            for (srgb = 0; srgb <= 1; srgb++) {
-                for (k = 0; k < 4; k++) {
-                    hbGlxAddFBConfig(gs, vid, 24, 0, (CARD32)db,
-                                     ds[k][0], ds[k][1], 0, (CARD32)srgb);
-                }
+        for (srgb = 0; srgb <= 1; srgb++) {
+            for (k = 0; k < 4; k++) {
+                hbGlxAddFBConfig(gs, vid, 24, 0, 1,
+                                 ds[k][0], ds[k][1], 0, (CARD32)srgb);
             }
         }
     }

@@ -326,15 +326,14 @@ static int check_glx(xcb_connection_t *c, uint32_t scr_num)
         }
         if (cidx == 0)
             first_fbid = fbid;
-        if (dt & HB_GLX_PBUFFER_BIT) {
-            if (!db) {
-                fprintf(stderr, "xdri3smoke: FAIL single-buffered FBConfig 0x%x advertises GLX_PBUFFER_BIT\n",
-                        fbid);
-                free(fbrep);
-                return -1;
-            }
-            pbuf_cfgs++;
+        if (!db) {
+            fprintf(stderr, "xdri3smoke: FAIL single-buffered FBConfig 0x%x advertised (must be db=1)\n",
+                    fbid);
+            free(fbrep);
+            return -1;
         }
+        if (dt & HB_GLX_PBUFFER_BIT)
+            pbuf_cfgs++;
     }
     free(fbrep);
     if (!first_fbid || pbuf_cfgs == 0) {
