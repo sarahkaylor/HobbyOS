@@ -1196,8 +1196,17 @@ static int proc_reap_parked_locked(void) {
         (q->parent_pid >= 0 && q->parent_pid < MAX_PROCESSES)
           ? &proc_table[q->parent_pid] : 0;
       if (par && par->state != PROC_STATE_FREE &&
-          par->state != PROC_STATE_EXITED)
-        continue; /* live parent: keep its zombie for waitpid() */
+          par->state != PROC_STATE_EXITED) {
+        /* Live parent: keep the zombie PCB + exit_status for waitpid(), but
+           release its address space / frames immediately once off-CPU so
+           OOM-killed or exited children do not pin RAM until waitpid(). */
+        if (q->teardown_done && !q->is_thread &&
+            (q->as || q->phys_block_idx >= 0)) {
+          if (proc_release_mem_locked(q))
+            n++;
+        }
+        continue;
+      }
       proc_release_mem_locked(q);
       proc_set_free_locked(q);
       q->exit_status = 0;
@@ -2064,6 +2073,8 @@ static int process_create_internal_ver(int ver) {
      never reset, so a new process inherited whatever the slot's previous
      owner was; the loader (compat track) and fork set it explicitly. */
   p->abi_flags = 0;
+  p->oom_score_adj = 0;
+  p->oom_killed = 0;
   p->live_threads = 1;
   p->tls_base = 0;
   p->gs_base = 0;
@@ -7147,6 +7158,8 @@ static int process_fork_common(struct trap_frame *tf, int mode) {
      3,4,5).  The FD_CLOEXEC mask is copied below with the fd table
      (fd_cloexec_copy, cp/exec); main's duplicate word loop was dropped. */
   child->abi_flags = group->abi_flags;
+  child->oom_score_adj = group->oom_score_adj;
+  child->oom_killed = 0;
 
   for (int i = 0; i < 32; i++) {
     child->name[i] = parent->name[i];
@@ -7264,6 +7277,8 @@ static int process_fork_common(struct trap_frame *tf, int mode) {
                                         struct process *child)
         __attribute__((weak));
     child->abi_flags = group->abi_flags;
+  child->oom_score_adj = group->oom_score_adj;
+  child->oom_killed = 0;
     if ((group->abi_flags & PROC_FLAG_LINUX_ABI) && linux_compat_fork_child)
       linux_compat_fork_child(parent, child);
   }
@@ -10366,3 +10381,236 @@ int64_t kstack_stress_op(int op, int64_t a, int64_t b) {
   }
 }
 #endif
+
+/* =========================================================================
+ * OOM Killer Policy, Scoring, Victim Selection & Synchronous AS Reap
+ * ========================================================================= */
+
+extern uint32_t swap_total_slots(void) __attribute__((weak));
+
+static uint64_t oom_total_mem_pages(void) {
+  uint64_t ram = (uint64_t)frame_total_count();
+  uint64_t lim = frame_get_soft_limit();
+  if (lim != 0 && lim < ram)
+    ram = lim;
+  uint64_t swp = swap_total_slots ? (uint64_t)swap_total_slots() : 0;
+  uint64_t tot = ram + swp;
+  return tot ? tot : 1ULL;
+}
+
+int process_set_oom_score_adj(int pid, int adj) {
+  if (adj < OOM_SCORE_ADJ_MIN || adj > OOM_SCORE_ADJ_MAX)
+    return -EINVAL;
+  if (pid <= 0 || pid >= MAX_PROCESSES)
+    return -ESRCH;
+  uint64_t flags = spinlock_acquire_irqsave(&proc_lock);
+  struct process *p = &proc_table[pid];
+  if (p->state == PROC_STATE_FREE) {
+    spinlock_release_irqrestore(&proc_lock, flags);
+    return -ESRCH;
+  }
+  struct process *grp = process_group(p);
+  grp->oom_score_adj = (int16_t)adj;
+  spinlock_release_irqrestore(&proc_lock, flags);
+  return 0;
+}
+
+int process_get_oom_score_adj(int pid) {
+  if (pid <= 0 || pid >= MAX_PROCESSES)
+    return 0;
+  uint64_t flags = spinlock_acquire_irqsave(&proc_lock);
+  struct process *p = &proc_table[pid];
+  int adj = 0;
+  if (p->state != PROC_STATE_FREE)
+    adj = (int)process_group(p)->oom_score_adj;
+  spinlock_release_irqrestore(&proc_lock, flags);
+  return adj;
+}
+
+/* Compute Linux-compatible /proc/<pid>/oom_score in [0, 1000].
+ * Lock order: proc_lock (10) -> vm_lock (60). */
+int process_get_oom_score(int pid) {
+  if (pid <= 0 || pid >= MAX_PROCESSES)
+    return 0;
+  uint64_t total_pages = oom_total_mem_pages();
+  uint64_t flags = spinlock_acquire_irqsave(&proc_lock);
+  struct process *p = &proc_table[pid];
+  if (p->state == PROC_STATE_FREE || p->is_kernel_process) {
+    spinlock_release_irqrestore(&proc_lock, flags);
+    return 0;
+  }
+  struct process *grp = process_group(p);
+  if (grp->is_kernel_process || grp->pid == g_protected_init_pid ||
+      grp->oom_score_adj <= OOM_SCORE_ADJ_MIN) {
+    spinlock_release_irqrestore(&proc_lock, flags);
+    return 0;
+  }
+  uint64_t rss = 0, swp = 0;
+  if (grp->as)
+    (void)vm_as_oom_pages(grp->as, &rss, &swp);
+  int adj = (int)grp->oom_score_adj;
+  spinlock_release_irqrestore(&proc_lock, flags);
+
+  uint64_t used = rss + swp;
+  int64_t points = (int64_t)((used * 1000ULL) / total_pages) + (int64_t)adj;
+  if (points <= 0)
+    return (used > 0 && adj > OOM_SCORE_ADJ_MIN) ? 1 : 0;
+  if (points > 1000)
+    return 1000;
+  return (int)points;
+}
+
+int process_as_swap_eligible(int tgid, int pass) {
+  if (tgid <= 0 || tgid >= MAX_PROCESSES)
+    return 0;
+  struct process *p = &proc_table[tgid];
+  /* Lockless fast filter: swap-out re-validates AS under vm_lock. */
+  int st = __atomic_load_n(&p->state, __ATOMIC_ACQUIRE);
+  if (st == PROC_STATE_FREE || st == PROC_STATE_EXITED ||
+      st == PROC_STATE_ALLOCATED || st == PROC_STATE_THREAD_DONE)
+    return 0;
+  if (p->is_kernel_process || p->is_thread || p->teardown_done)
+    return 0;
+  if (pass == 0 && g_protected_init_pid > 0 && p->pid == g_protected_init_pid)
+    return 0;
+  return p->as != 0;
+}
+
+/* Select the highest-scoring killable user process group under proc_lock.
+ * Protects kernel threads, protected init, oom_score_adj == -1000, and
+ * already-exiting processes.  Returns victim pid (>0) or 0 if none exists. */
+int process_oom_select_victim(int *out_pid, char *out_name, int name_cap,
+                              int64_t *out_score, int *out_adj,
+                              uint64_t *out_rss_kb, uint64_t *out_swap_kb) {
+  uint64_t total_pages = oom_total_mem_pages();
+  int best_pid = 0;
+  int64_t best_score = -1;
+  uint64_t best_pages = 0;
+  uint64_t best_rss = 0, best_swp = 0;
+  int best_adj = 0;
+  char best_name[32];
+  best_name[0] = '\0';
+
+  uint64_t flags = spinlock_acquire_irqsave(&proc_lock);
+  for (int i = 1; i < MAX_PROCESSES; i++) {
+    struct process *p = &proc_table[i];
+    if (p->is_thread || p->is_kernel_process)
+      continue;
+    if (p->state == PROC_STATE_FREE || p->state == PROC_STATE_EXITED ||
+        p->state == PROC_STATE_ALLOCATED || p->state == PROC_STATE_THREAD_DONE)
+      continue;
+    if (p->teardown_done || p->exit_owner != 0 || p->oom_killed)
+      continue;
+    if (g_protected_init_pid > 0 && p->pid == g_protected_init_pid)
+      continue;
+    if (p->oom_score_adj <= OOM_SCORE_ADJ_MIN)
+      continue;
+    if (!p->as)
+      continue;
+    if (!process_group_alive_locked(p))
+      continue;
+
+    uint64_t rss = 0, swp = 0;
+    if (vm_as_oom_pages(p->as, &rss, &swp) != 0)
+      continue;
+    uint64_t used = rss + swp;
+    if (used == 0)
+      continue;
+
+    int64_t base = (int64_t)((used * 1000ULL) / total_pages);
+    int64_t score = base + (int64_t)p->oom_score_adj;
+    if (score < 1)
+      score = 1;
+
+    if (score > best_score ||
+        (score == best_score && used > best_pages) ||
+        (score == best_score && used == best_pages && p->pid > best_pid)) {
+      best_pid = p->pid;
+      best_score = score;
+      best_pages = used;
+      best_rss = rss;
+      best_swp = swp;
+      best_adj = (int)p->oom_score_adj;
+      int k = 0;
+      for (; k < 31 && p->name[k]; k++)
+        best_name[k] = p->name[k];
+      best_name[k] = '\0';
+    }
+  }
+  spinlock_release_irqrestore(&proc_lock, flags);
+
+  if (best_pid <= 0)
+    return 0;
+  if (out_pid)
+    *out_pid = best_pid;
+  if (out_score)
+    *out_score = best_score;
+  if (out_adj)
+    *out_adj = best_adj;
+  if (out_rss_kb)
+    *out_rss_kb = best_rss * 4ULL;
+  if (out_swap_kb)
+    *out_swap_kb = best_swp * 4ULL;
+  if (out_name && name_cap > 0) {
+    int k = 0;
+    for (; k < name_cap - 1 && best_name[k]; k++)
+      out_name[k] = best_name[k];
+    out_name[k] = '\0';
+  }
+  return best_pid;
+}
+
+int process_reap_parked_now(void) {
+  uint64_t flags = spinlock_acquire_irqsave(&proc_lock);
+  int n = proc_reap_parked_locked();
+  spinlock_release_irqrestore(&proc_lock, flags);
+  vm_arch_reap_roots();
+  return n;
+}
+
+/* Wait (bounded, fault-context-safe: no schedule()) for an OOM-killed victim's
+ * CPUs to leave its address space, then tear down its AS so frames & swap
+ * slots return to the pool immediately (even while a live parent keeps its
+ * zombie for waitpid). */
+void process_oom_wait_and_reap(int victim_pid, uint32_t max_wait_ms) {
+  if (victim_pid <= 0 || victim_pid >= MAX_PROCESSES)
+    return;
+  uint64_t t0 = timer_get_ms();
+  uint64_t last_kick = t0;
+  for (;;) {
+    uint64_t flags = spinlock_acquire_irqsave(&proc_lock);
+    struct process *v = &proc_table[victim_pid];
+    int done = (v->as == 0 && v->phys_block_idx < 0);
+    if (!done && (v->state == PROC_STATE_EXITED || v->state == PROC_STATE_FREE ||
+                  v->state == PROC_STATE_THREAD_DONE)) {
+      int off = !process_still_running(victim_pid) ||
+                slot_claimed_only_by_halted_cpus(victim_pid);
+      if (off) {
+        (void)proc_release_mem_locked(v);
+        done = (v->as == 0 && v->phys_block_idx < 0);
+      }
+    }
+    (void)proc_reap_parked_locked();
+    spinlock_release_irqrestore(&proc_lock, flags);
+    vm_arch_reap_roots();
+    if (done)
+      return;
+
+    uint64_t now = timer_get_ms();
+    uint32_t me = get_cpuid();
+    if (me < MAX_CPUS)
+      cpu_heartbeat_ms[me] = now;
+    if (now - t0 >= (uint64_t)max_wait_ms)
+      return;
+    if (now - last_kick >= 5) {
+      last_kick = now;
+      for (uint32_t c = 0; c < MAX_CPUS; c++) {
+        if (current_pid_of_cpu((int)c) == victim_pid)
+          resched_cpu(c);
+      }
+      group_kick_members(&proc_table[victim_pid], 0);
+    }
+    vm_arch_tlb_poll();
+    safe_wfi();
+  }
+}

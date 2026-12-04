@@ -23,6 +23,7 @@
 #define PART_KIND_ESP        1
 #define PART_KIND_LINUX_EXT2 2
 #define PART_KIND_FAT16      3
+#define PART_KIND_SWAP       4
 
 /* MBR partition type bytes */
 #define PART_MBR_FAT16_LT32  0x04
@@ -30,6 +31,7 @@
 #define PART_MBR_FAT32_CHS   0x0B
 #define PART_MBR_FAT32_LBA   0x0C
 #define PART_MBR_FAT16_LBA   0x0E
+#define PART_MBR_LINUX_SWAP  0x82
 #define PART_MBR_LINUX       0x83
 #define PART_MBR_GPT_PMBR    0xEE
 #define PART_MBR_ESP         0xEF
@@ -57,6 +59,7 @@ struct part_table {
   struct part_entry entries[PART_MAX_ENTRIES];
   int esp_idx;          /* index into entries[], or -1 */
   int root_ext2_idx;    /* index into entries[], or -1 */
+  int swap_idx;         /* index into entries[] for Linux swap, or -1 */
 };
 
 /* Byte-wise check for a valid FAT16 BIOS Parameter Block in a 512B sector. */

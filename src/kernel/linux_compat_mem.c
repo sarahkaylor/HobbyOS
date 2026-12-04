@@ -67,6 +67,7 @@
 #include "kline.h"
 #include "linux_syscall.h"
 #include "process.h"
+#include "swap.h"
 #include "vm.h"
 #include "file_obj.h" /* GB-308: MAP_SHARED write-back */
 static int mem_writeback_range(struct process *p, uint64_t addr, uint64_t len,
@@ -703,6 +704,9 @@ static int l_mem_madvise(struct process *p, struct trap_frame *tf) {
   case 18: /* MADV_WIPEONFORK (Gate C2: zero in child after fork) */
   case 19: /* MADV_KEEPONFORK (Gate C2: clear WIPEONFORK) */
     break;
+  case 21: /* MADV_PAGEOUT (proactively push private anonymous pages to swap) */
+    if (len == 0) return l_ret(tf, 0);
+    return l_ret(tf, vm_madvise(process_group(p), addr, len, VM_MADV_PAGEOUT));
   case 0:  /* NORMAL      */
   case 1:  /* RANDOM      */
   case 2:  /* SEQUENTIAL  */
@@ -716,7 +720,6 @@ static int l_mem_madvise(struct process *p, struct trap_frame *tf) {
   case 16: /* DONTDUMP     */
   case 17: /* DODUMP       */
   case 20: /* COLD         */
-  case 21: /* PAGEOUT      */
   case 22: /* POPULATE     */
     return l_ret(tf, 0); /* advisory: no policy to apply here */
   default:
@@ -792,11 +795,16 @@ void l_mem_trace(const char *name, struct process *p, uint64_t a0, uint64_t a1,
 }
 #endif /* RW_TRACE_MEM */
 
-/* ---- mlock / munlock / mlockall / munlockall ----------------------------
- * HobbyOS has no swap space, so every mapped page stays resident in RAM.
- * Validate range/flags and return 0 (silences gnome-keyring-daemon / Chrome
- * mlock ENOSYS while rejecting unmapped ranges with -ENOMEM as Linux does). */
+/* ---- mlock / munlock / mlockall / munlockall & swapon / swapoff ---------
+ * Pins regions against swap-out (VM_MAP_LOCKED / as->mlock_all) and exposes
+ * Linux swapon(2) / swapoff(2) against swap.c. */
 #ifdef LINUX_ABI_ARM64
+#ifndef L_SYS_swapon
+#define L_SYS_swapon 224
+#endif
+#ifndef L_SYS_swapoff
+#define L_SYS_swapoff 225
+#endif
 #ifndef L_SYS_mlock
 #define L_SYS_mlock 228
 #endif
@@ -810,6 +818,12 @@ void l_mem_trace(const char *name, struct process *p, uint64_t a0, uint64_t a1,
 #define L_SYS_munlockall 231
 #endif
 #else
+#ifndef L_SYS_swapon
+#define L_SYS_swapon 167
+#endif
+#ifndef L_SYS_swapoff
+#define L_SYS_swapoff 168
+#endif
 #ifndef L_SYS_mlock
 #define L_SYS_mlock 149
 #endif
@@ -824,37 +838,51 @@ void l_mem_trace(const char *name, struct process *p, uint64_t a0, uint64_t a1,
 #endif
 #endif
 
-static int l_mem_mlock_common(struct process *p, struct trap_frame *tf) {
+static int l_mem_mlock(struct process *p, struct trap_frame *tf) {
   uint64_t addr = l_arg(tf, 0);
   uint64_t len = l_arg(tf, 1);
-  if (len == 0) return l_ret(tf, 0);
-  uint64_t start = addr & ~(uint64_t)(LPG - 1);
-  uint64_t end = addr + len;
-  if (end < addr) return l_ret(tf, -ENOMEM);
-  end = (end + LPG - 1) & ~(uint64_t)(LPG - 1);
-  if (end < start) return l_ret(tf, -ENOMEM);
-  struct addr_space *as = l_as(p);
-  if (!as) return l_ret(tf, -ENOMEM);
-  if (!vm_range_is_mapped(as, start, end - start))
-    return l_ret(tf, -ENOMEM);
-  return l_ret(tf, 0);
+  return l_ret(tf, vm_mlock_range(process_group(p), addr, len, 1));
+}
+
+static int l_mem_munlock(struct process *p, struct trap_frame *tf) {
+  uint64_t addr = l_arg(tf, 0);
+  uint64_t len = l_arg(tf, 1);
+  return l_ret(tf, vm_mlock_range(process_group(p), addr, len, 0));
 }
 
 static int l_mem_mlockall(struct process *p, struct trap_frame *tf) {
-  (void)p;
   uint64_t flags = l_arg(tf, 0);
   if (flags == 0 || (flags & ~7ULL)) return l_ret(tf, -EINVAL);
-  return l_ret(tf, 0);
+  return l_ret(tf, vm_mlock_all(process_group(p), 1));
 }
 
 static int l_mem_munlockall(struct process *p, struct trap_frame *tf) {
-  (void)p;
-  return l_ret(tf, 0);
+  return l_ret(tf, vm_mlock_all(process_group(p), 0));
+}
+
+static int l_mem_swapon(struct process *p, struct trap_frame *tf) {
+  uint64_t upath = l_arg(tf, 0);
+  if (!upath) return l_ret(tf, -EFAULT);
+  char path[256];
+  if (l_copy_cstr(p, path, upath, sizeof path) < 0)
+    return l_ret(tf, -EFAULT);
+  int rc = swap_on(path, 0);
+  return l_ret(tf, rc);
+}
+
+static int l_mem_swapoff(struct process *p, struct trap_frame *tf) {
+  uint64_t upath = l_arg(tf, 0);
+  if (!upath) return l_ret(tf, -EFAULT);
+  char path[256];
+  if (l_copy_cstr(p, path, upath, sizeof path) < 0)
+    return l_ret(tf, -EFAULT);
+  int rc = swap_off();
+  return l_ret(tf, rc);
 }
 
 /* ---- the table ---------------------------------------------------------- */
 
-const struct l_sysent l_tab_mem[] = { {L_SYS_mmap, l_mem_mmap, "mmap"}, {L_SYS_mprotect, l_mem_mprotect, "mprotect"}, {L_SYS_munmap, l_mem_munmap, "munmap"}, {L_SYS_brk, l_mem_brk, "brk"}, {L_SYS_mremap, l_mem_mremap, "mremap"}, {L_SYS_msync, l_mem_msync, "msync"}, {L_SYS_mincore, l_mem_mincore, "mincore"}, {L_SYS_madvise, l_mem_madvise, "madvise"}, {L_SYS_memfd_create, l_mem_memfd_create, "memfd_create"}, {L_SYS_mlock, l_mem_mlock_common, "mlock"}, {L_SYS_munlock, l_mem_mlock_common, "munlock"}, {L_SYS_mlockall, l_mem_mlockall, "mlockall"}, {L_SYS_munlockall, l_mem_munlockall, "munlockall"},
+const struct l_sysent l_tab_mem[] = { {L_SYS_mmap, l_mem_mmap, "mmap"}, {L_SYS_mprotect, l_mem_mprotect, "mprotect"}, {L_SYS_munmap, l_mem_munmap, "munmap"}, {L_SYS_brk, l_mem_brk, "brk"}, {L_SYS_mremap, l_mem_mremap, "mremap"}, {L_SYS_msync, l_mem_msync, "msync"}, {L_SYS_mincore, l_mem_mincore, "mincore"}, {L_SYS_madvise, l_mem_madvise, "madvise"}, {L_SYS_memfd_create, l_mem_memfd_create, "memfd_create"}, {L_SYS_mlock, l_mem_mlock, "mlock"}, {L_SYS_munlock, l_mem_munlock, "munlock"}, {L_SYS_mlockall, l_mem_mlockall, "mlockall"}, {L_SYS_munlockall, l_mem_munlockall, "munlockall"}, {L_SYS_swapon, l_mem_swapon, "swapon"}, {L_SYS_swapoff, l_mem_swapoff, "swapoff"},
   L_SYSENT_END
 };
 

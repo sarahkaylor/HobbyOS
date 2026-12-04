@@ -2443,3 +2443,141 @@ int ext2v_open_exec_obj(char *abs, int cap, struct vm_object **obj_out,
   *size_out = size;
   return 0;
 }
+
+int ext2v_pin_file_extents(struct vfs_mount *mnt, const char *rel_path,
+                           int (*on_page)(void *cb_ctx, uint32_t page_idx,
+                                          uint64_t abs_lba),
+                           void *cb_ctx, uint32_t *num_pages_out,
+                           int *dev_id_out, uint32_t *pinned_ino_out) {
+  if (!mnt || mnt->type != VFS_FS_EXT2 || !mnt->fs_data || !rel_path || !on_page)
+    return -EINVAL;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  if (!ctx->mounted) return -ENODEV;
+
+  uint64_t part_lba = 0;
+  int dev_id = -1;
+  if (mnt == g_ext2_root_mnt) {
+    part_lba = g_root_part.lba;
+    dev_id = 0; /* SWAP_DEV_BOOT */
+  } else if (mnt == g_ext2_ext_mnt) {
+    part_lba = 0;
+    dev_id = 1; /* SWAP_DEV_DATA */
+  } else {
+    return -ENODEV;
+  }
+
+  /* Resolve inode first so we can flush any dirty page-cache pages for it
+   * before taking ctx_lock for the ext2 commit + bmap walk. */
+  char redir[VFS_PATH_MAX];
+  redir[0] = '\0';
+  struct ext2_res r;
+  ctx_lock(ctx);
+  if (ctx->fs.ro) {
+    ctx_unlock(ctx);
+    return -EROFS;
+  }
+  int rc = ctx_resolve(ctx, rel_path, 1, &r, redir, sizeof redir);
+  if (rc == VFS_REDIRECT) {
+    ctx_unlock(ctx);
+    return -EINVAL;
+  }
+  if (rc != 0) {
+    ctx_unlock(ctx);
+    return rc;
+  }
+  if ((r.mode & EXT2_S_IFMT) != EXT2_S_IFREG) {
+    ctx_unlock(ctx);
+    return -EINVAL;
+  }
+  uint32_t ino = r.ino;
+  ctx_unlock(ctx);
+
+  /* Flush dirty page-cache buffers for this inode outside ctx_lock. */
+  if (pcache_is_ready()) {
+    struct vm_object *po = pcache_lookup(pcache_mount_id(mnt), (uint64_t)ino);
+    if (po) {
+      int wrc = pcache_sync(po);
+      vm_object_unref(po);
+      if (wrc < 0) return wrc;
+    }
+  }
+
+  ctx_lock(ctx);
+  if (ext2_dirty(&ctx->fs)) {
+    rc = ext2_flush(&ctx->fs);
+    if (rc != 0) {
+      ctx_unlock(ctx);
+      return rc;
+    }
+  }
+  uint64_t size = 0;
+  rc = ext2_file_size(&ctx->fs, ino, &size);
+  if (rc != 0) {
+    ctx_unlock(ctx);
+    return rc;
+  }
+  if (size < 8192u || (size & 4095u) != 0) {
+    ctx_unlock(ctx);
+    return -EINVAL;
+  }
+  uint32_t bs = ctx->fs.bs;
+  if (bs == 0 || bs > 4096u || (4096u % bs) != 0) {
+    ctx_unlock(ctx);
+    return -EINVAL;
+  }
+  uint32_t bpp = 4096u / bs; /* ext2 blocks per 4 KiB page */
+  uint32_t spb = ctx->fs.spb;
+  uint32_t num_pages = (uint32_t)(size >> 12);
+
+  /* Pin inode so unlinking while swap is active cannot reclaim its blocks. */
+  rc = ext2_iget(&ctx->fs, ino);
+  if (rc != 0) {
+    ctx_unlock(ctx);
+    return rc;
+  }
+
+  for (uint32_t pg = 0; pg < num_pages; pg++) {
+    uint64_t pblk0 = 0;
+    uint64_t lblk_base = (uint64_t)pg * bpp;
+    rc = ext2_bmap_blk(&ctx->fs, ino, lblk_base, &pblk0);
+    if (rc != 0) break;
+    if (pblk0 == 0) {
+      rc = -EINVAL; /* sparse hole or unwritten extent */
+      break;
+    }
+    for (uint32_t sub = 1; sub < bpp; sub++) {
+      uint64_t pblk_s = 0;
+      rc = ext2_bmap_blk(&ctx->fs, ino, lblk_base + sub, &pblk_s);
+      if (rc != 0) break;
+      if (pblk_s != pblk0 + sub) {
+        rc = -EINVAL; /* non-contiguous sub-4 KiB blocks */
+        break;
+      }
+    }
+    if (rc != 0) break;
+    uint64_t abs_lba = part_lba + pblk0 * spb;
+    rc = on_page(cb_ctx, pg, abs_lba);
+    if (rc != 0) break;
+  }
+
+  if (rc != 0) {
+    (void)ext2_iput(&ctx->fs, ino);
+    ctx_unlock(ctx);
+    return rc;
+  }
+
+  ctx_unlock(ctx);
+  if (num_pages_out) *num_pages_out = num_pages;
+  if (dev_id_out) *dev_id_out = dev_id;
+  if (pinned_ino_out) *pinned_ino_out = ino;
+  return 0;
+}
+
+void ext2v_unpin_file(struct vfs_mount *mnt, uint32_t ino) {
+  if (!mnt || mnt->type != VFS_FS_EXT2 || !mnt->fs_data || ino == 0) return;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  if (!ctx->mounted) return;
+  ctx_lock(ctx);
+  (void)ext2_iput(&ctx->fs, ino);
+  ctx_unlock_flush(ctx, 1);
+}

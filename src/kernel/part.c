@@ -69,6 +69,12 @@ static const uint8_t GUID_BASIC_DATA[16] = {
   0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7
 };
 
+/* Linux Swap: 0657FD6D-A4AB-43C4-84E5-0933C84B4F4F */
+static const uint8_t GUID_LINUX_SWAP[16] = {
+  0x6D, 0xFD, 0x57, 0x06, 0xAB, 0xA4, 0xC4, 0x43,
+  0x84, 0xE5, 0x09, 0x33, 0xC8, 0x4B, 0x4F, 0x4F
+};
+
 int part_is_fat16_bpb(const uint8_t *sec) {
   if (!sec) return 0;
   if (sec[510] != 0x55 || sec[511] != 0xAA) return 0;
@@ -197,6 +203,8 @@ static int parse_gpt(part_read_fn read_fn, void *ctx, uint64_t disk_sectors,
         pe->kind = PART_KIND_LINUX_EXT2;
       } else if (p_eq(pe->type_guid, GUID_BASIC_DATA, 16)) {
         pe->kind = PART_KIND_FAT16;
+      } else if (p_eq(pe->type_guid, GUID_LINUX_SWAP, 16)) {
+        pe->kind = PART_KIND_SWAP;
       }
       out->count++;
     }
@@ -211,6 +219,10 @@ static int parse_gpt(part_read_fn read_fn, void *ctx, uint64_t disk_sectors,
 
   for (int i = 0; i < out->count; i++) {
     struct part_entry *pe = &out->entries[i];
+    if (pe->kind == PART_KIND_SWAP) {
+      if (out->swap_idx < 0) out->swap_idx = i;
+      continue;
+    }
     probe_part_fs(read_fn, ctx, pe);
     if (pe->kind == PART_KIND_ESP && pe->has_fat16_bpb && out->esp_idx < 0)
       out->esp_idx = i;
@@ -234,6 +246,7 @@ int part_probe(part_read_fn read_fn, void *ctx, uint64_t disk_sectors,
   out->disk_sectors = disk_sectors;
   out->esp_idx = -1;
   out->root_ext2_idx = -1;
+  out->swap_idx = -1;
 
   uint8_t sec0[PART_SECTOR_SIZE];
   if (read_fn(ctx, 0, sec0, 1) != 0) return -1;
@@ -260,6 +273,7 @@ int part_probe(part_read_fn read_fn, void *ctx, uint64_t disk_sectors,
     out->disk_sectors = disk_sectors;
     out->esp_idx = -1;
     out->root_ext2_idx = -1;
+    out->swap_idx = -1;
     return 0;
   }
 
@@ -300,17 +314,23 @@ int part_probe(part_read_fn read_fn, void *ctx, uint64_t disk_sectors,
       pe->kind = PART_KIND_ESP;
     } else if (type == PART_MBR_LINUX) {
       pe->kind = PART_KIND_LINUX_EXT2;
+    } else if (type == PART_MBR_LINUX_SWAP) {
+      pe->kind = PART_KIND_SWAP;
     } else if (mbr_is_fat_type(type)) {
       pe->kind = PART_KIND_FAT16;
     }
-    probe_part_fs(read_fn, ctx, pe);
-    if ((pe->kind == PART_KIND_ESP || pe->kind == PART_KIND_FAT16) &&
-        pe->has_fat16_bpb && out->esp_idx < 0) {
-      out->esp_idx = out->count;
-    }
-    if (pe->kind == PART_KIND_LINUX_EXT2 && pe->has_ext2_sb &&
-        out->root_ext2_idx < 0) {
-      out->root_ext2_idx = out->count;
+    if (pe->kind == PART_KIND_SWAP) {
+      if (out->swap_idx < 0) out->swap_idx = out->count;
+    } else {
+      probe_part_fs(read_fn, ctx, pe);
+      if ((pe->kind == PART_KIND_ESP || pe->kind == PART_KIND_FAT16) &&
+          pe->has_fat16_bpb && out->esp_idx < 0) {
+        out->esp_idx = out->count;
+      }
+      if (pe->kind == PART_KIND_LINUX_EXT2 && pe->has_ext2_sb &&
+          out->root_ext2_idx < 0) {
+        out->root_ext2_idx = out->count;
+      }
     }
     out->count++;
   }

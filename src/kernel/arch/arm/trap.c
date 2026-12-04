@@ -2093,16 +2093,36 @@ void sync_handler_c(struct trap_frame *tf) {
     uint64_t far;
     __asm__ volatile("mrs %0, far_el1" : "=r"(far));
     struct process *pfp = current_process();
-    if (pfp && pfp->as && far >= USER_VA_BASE) {
+    struct process *pgrp = pfp ? process_group(pfp) : 0;
+    if (pgrp && pgrp->as && vm_va_is_user(pgrp->as, far)) {
+      extern int arm_mmu_handle_fast_fault(struct addr_space *as, uint64_t va,
+                                           uint32_t dfsc, int write);
+      uint32_t dfsc = iss & 0x3F;
+      int wnr = (ec == 0x25) ? (int)((iss >> 6) & 1) : 0;
+      if (arm_mmu_handle_fast_fault(pgrp->as, far, dfsc, wnr)) {
+        return; /* AF / SW-dirty promoted atomically; eret retries EL1 access */
+      }
       /* A genuine write to a read-only page (wnr=1) must NOT fall back to
          a read-only materialization (the retried store would fault again
          forever), so the read-only retry is gated on wnr==0. */
       const char *why = "PROT";
-      int wnr = (ec == 0x25) ? (int)((iss >> 6) & 1) : 0;
-      if (vm_handle_fault(process_group(pfp), far, 1, 0, &why) == 0 ||
-          (wnr == 0 && vm_handle_fault(process_group(pfp), far, 0, 0,
-                                       &why) == 0)) {
+      int frc = vm_handle_fault(pgrp, far, 1, 0, &why);
+      if (frc == 0) {
         return; /* page is live; eret retries the EL1 instruction */
+      }
+      if (frc == VM_FAULT_NOMEM) {
+        process_fault_exit(tf, 9);
+        return;
+      }
+      if (wnr == 0) {
+        frc = vm_handle_fault(pgrp, far, 0, 0, &why);
+        if (frc == 0) {
+          return; /* page is live; eret retries the EL1 instruction */
+        }
+        if (frc == VM_FAULT_NOMEM) {
+          process_fault_exit(tf, 9);
+          return;
+        }
       }
     }
   }
@@ -2199,7 +2219,10 @@ void sync_handler_c(struct trap_frame *tf) {
     uint64_t ffar;
     __asm__ volatile("mrs %0, far_el1" : "=r"(ffar));
     struct process *pfp = current_process();
-    if ((ec == 0x21 || ec == 0x25) && pfp && ffar >= USER_VA_BASE) {
+    struct process *pgrp = pfp ? process_group(pfp) : 0;
+    if ((ec == 0x21 || ec == 0x25) && pfp &&
+        (ffar >= USER_VA_BASE ||
+         (pgrp && pgrp->as && vm_va_is_user(pgrp->as, ffar)))) {
       uart_puts("[KERNEL] EL1 fault in user address space -> killing pid=");
       print_int(pfp->pid);
       uart_puts(" ");
@@ -2550,6 +2573,14 @@ void sync_lower_handler_c(struct trap_frame *tf) {
        classification: translation faults (DFSC 0b0001xx) demand a
        zero-fill page; everything else is a kill with the exact reason. */
     if (gcur && gcur->as) {
+      struct process *pgrp = process_group(gcur);
+      if (pgrp && pgrp->as) {
+        extern int arm_mmu_handle_fast_fault(struct addr_space *as, uint64_t va,
+                                             uint32_t dfsc, int write);
+        if (arm_mmu_handle_fast_fault(pgrp->as, far, dfsc, wnr)) {
+          return; /* AF / SW-dirty promoted atomically; eret retries */
+        }
+      }
       const char *why = "PROT";
       /* Not only translation faults are legal: a MAP_PRIVATE file page is
        * installed read-only so the first write copies it (so-vm lane A), and
@@ -2557,7 +2588,7 @@ void sync_lower_handler_c(struct trap_frame *tf) {
        * "PROT" for a genuine violation, so both classes go through it — the
        * old demand-only gate killed every COW write.  (x64's #PF dispatch
        * had the same gate; both were measured on the dynamic-link pilot.) */
-      int frc = vm_handle_fault(process_group(gcur), far, wnr, is_exec, &why);
+      int frc = vm_handle_fault(pgrp, far, wnr, is_exec, &why);
       if (frc == 0) {
         return; /* mapping is live; eret re-executes the instruction */
       }

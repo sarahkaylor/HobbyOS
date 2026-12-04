@@ -149,8 +149,9 @@
  * (and this bit) with no resident pages mapped, so first access demand-zeroes
  * fresh frames while the parent keeps its data intact.  Private kernel bit;
  * vm_mmap masks user flags so user space can only set/clear it via madvise. */
+#define VM_MAP_LOCKED     0x2000 /* mlock() pinned: never swapped out */
 #define VM_MAP_WIPEONFORK 0x4000
-#define VM_MAP_IOERR 0x8000
+#define VM_MAP_IOERR      0x8000
 
 /* Address-space versions (D4): v1 = the legacy 32 MiB block layout
  * (as == NULL on the PCB), v2 = the sparse window above. */
@@ -346,6 +347,7 @@ struct addr_space { /* one per group (leader PCB owned) */
   int64_t resident_frames; /* installed private leaf pages */
   int64_t table_frames;    /* table frames owned by this AS (incl. root) */
   int64_t peak_frames;     /* resident peak */
+  int64_t swapped_frames;  /* pages currently paged out to swap */
   uint64_t tgid;           /* owning group pid (shootdown claim scan) */
   /* L9 (pagein): demand-paged v2 IMAGE source.  The v2 loader maps the
      IMAGE region lazily and stashes the opened image's identity here so
@@ -399,6 +401,7 @@ struct addr_space { /* one per group (leader PCB owned) */
      guard floor, CP_VA_HI) minus the supervisor-only kernel hole
      [KIMG_BASE, CP_KHOLE_HI).  Set by vm_as_create / vm_as_set_layout. */
   uint8_t layout;
+  uint8_t mlock_all; /* mlockall() active: skip all regions in swap-out */
   uint64_t va_lo, va_hi;
 };
 
@@ -800,6 +803,41 @@ uint64_t vm_futex_shared_phys(struct process *p, uint64_t uaddr);
 #define VM_MADV_FREE 8
 #define VM_MADV_WIPEONFORK 18
 #define VM_MADV_KEEPONFORK 19
+#define VM_MADV_PAGEOUT 21
+
+/* mlock / munlock / mlockall / munlockall (pinning against swap-out). */
+int vm_mlock_range(struct process *grp, uint64_t addr, uint64_t len, int lock);
+int vm_mlock_all(struct process *grp, int lock);
+
+/* --- Swap integration, page reclamation, OOM killer & kswapd --------- */
+/* Reserve the static 4 KiB swap-out scratch frame (call once after swap_init). */
+int vm_swap_init(void);
+/* Release swap-out scratch frame (unit-test cleanup). */
+void vm_swap_shutdown(void);
+/* Proactively swap out private anonymous pages in [addr, addr+len) of `as`.
+ * Returns number of pages swapped out (>= 0), or -errno. */
+int vm_swapout_range(struct addr_space *as, uint64_t addr, uint64_t len);
+/* Multi-tier page reclamation (callable ONLY with NO spinlocks held):
+ *   Tier 0: unpark stashes + clean blk_cache/file_obj/page_cache eviction
+ *   Tier 1: clock-aged anonymous swap-out (when allow_io && swap_is_active())
+ *   Tier 2: OOM killer victim selection & termination (when allow_oom)
+ * Returns >0 if frames were freed / victim killed, 0 if no progress. */
+int vm_reclaim_pages(uint64_t target_frames, int allow_io, int allow_oom);
+/* Invoke OOM killer directly (caller holds NO spinlocks).  Returns 1 if a
+ * victim was killed (setting *killed_self_out=1 if caller_grp is the victim),
+ * 0 if no killable victim exists. */
+int vm_oom_kill_one(struct process *caller_grp, int *killed_self_out);
+/* Reclaim & OOM telemetry counters. */
+void vm_oom_get_stats(uint64_t *kills_out, uint64_t *reclaim_cache_out,
+                      uint64_t *reclaim_swap_out);
+/* Background kswapd kernel thread lifecycle & wakeup hint. */
+void vm_kswapd_start(void);
+void vm_kswapd_maybe_wake(void);
+/* Per-AS & global swap/anon accounting helpers. */
+int64_t vm_as_swap_frames(struct addr_space *as);
+int vm_as_oom_pages(struct addr_space *as, uint64_t *rss_pages_out,
+                    uint64_t *swap_pages_out);
+uint64_t vm_total_anon_frames(void);
 
 /* Cross-CPU invalidation for a just-changed AS (section 7.2). */
 void vm_shootdown(struct addr_space *as);

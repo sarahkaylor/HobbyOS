@@ -125,4 +125,15 @@ void ext2v_unlock(int flush);
 struct ext2_fs *ext2v_fs(void);
 int ext2v_sync(void);
 
+/* Swap backing support: flush dirty data/metadata, verify regular non-sparse
+ * file on a writable disk-backed ext2 mount, pin inode via ext2_iget(), and
+ * emit each 4 KiB page's absolute 512-byte disk LBA via `on_page`.
+ * Release the pin on swapoff with ext2v_unpin_file(). */
+int ext2v_pin_file_extents(struct vfs_mount *mnt, const char *rel_path,
+                           int (*on_page)(void *cb_ctx, uint32_t page_idx,
+                                          uint64_t abs_lba),
+                           void *cb_ctx, uint32_t *num_pages_out,
+                           int *dev_id_out, uint32_t *pinned_ino_out);
+void ext2v_unpin_file(struct vfs_mount *mnt, uint32_t ino);
+
 #endif /* EXT2_VFS_H */

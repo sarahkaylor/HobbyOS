@@ -20,12 +20,15 @@
 
 #include <stdint.h>
 
+#include "blk_cache.h"
 #include "errno.h"
 #include "frame.h"
 #include "fs.h"
 #include "lock.h"
 #include "net.h"
+#include "page_cache.h"
 #include "process.h"
+#include "swap.h"
 #include "timer.h"
 #include "vfs.h"
 #include "vm.h"
@@ -241,23 +244,73 @@ static int pf_render_meminfo(char *out, int cap) {
   if (free_kb > total_kb) free_kb = total_kb;
   uint64_t used_kb = total_kb - free_kb;
 
-  pf_s(out, &n, cap, "MemTotal:       "); pf_u(out, &n, cap, total_kb); pf_s(out, &n, cap, " kB\n");
-  pf_s(out, &n, cap, "MemFree:        "); pf_u(out, &n, cap, free_kb);  pf_s(out, &n, cap, " kB\n");
-  pf_s(out, &n, cap, "MemAvailable:   "); pf_u(out, &n, cap, free_kb);  pf_s(out, &n, cap, " kB\n");
-  pf_s(out, &n, cap, "Buffers:               0 kB\n");
-  pf_s(out, &n, cap, "Cached:                0 kB\n");
+  struct blk_cache_stats bcs;
+  bcs.bytes = 0;
+  if (blk_cache_is_ready())
+    blk_cache_get_stats(&bcs);
+  uint64_t buffers_kb = bcs.bytes / 1024u;
+
+  struct pcache_stats pcs;
+  pcs.resident_pages = 0;
+  pcs.dirty_pages = 0;
+  if (pcache_is_ready())
+    pcache_get_stats(&pcs);
+  uint64_t cached_kb = pcs.resident_pages * 4u;
+  uint64_t dirty_kb = pcs.dirty_pages * 4u;
+  uint64_t clean_cache_kb = cached_kb > dirty_kb ? (cached_kb - dirty_kb) : 0;
+
+  struct swap_stats sws;
+  sws.active = 0;
+  sws.total_slots = 0;
+  sws.used_slots = 0;
+  sws.free_slots = 0;
+  swap_get_stats(&sws);
+  uint64_t swap_total_kb = (uint64_t)sws.total_slots * 4u;
+  uint64_t swap_free_kb = (uint64_t)sws.free_slots * 4u;
+
+  uint64_t avail_kb = free_kb + buffers_kb + clean_cache_kb;
+  if (avail_kb > total_kb) avail_kb = total_kb;
+  uint64_t anon_kb = vm_total_anon_frames() * 4u;
+  if (anon_kb > used_kb) anon_kb = used_kb;
+  uint64_t commit_limit_kb = total_kb + swap_total_kb;
+  uint64_t committed_kb = used_kb + (swap_total_kb > swap_free_kb ? (swap_total_kb - swap_free_kb) : 0);
+
+  pf_s(out, &n, cap, "MemTotal:       "); pf_u(out, &n, cap, total_kb);        pf_s(out, &n, cap, " kB\n");
+  pf_s(out, &n, cap, "MemFree:        "); pf_u(out, &n, cap, free_kb);         pf_s(out, &n, cap, " kB\n");
+  pf_s(out, &n, cap, "MemAvailable:   "); pf_u(out, &n, cap, avail_kb);        pf_s(out, &n, cap, " kB\n");
+  pf_s(out, &n, cap, "Buffers:        "); pf_u(out, &n, cap, buffers_kb);      pf_s(out, &n, cap, " kB\n");
+  pf_s(out, &n, cap, "Cached:         "); pf_u(out, &n, cap, cached_kb);       pf_s(out, &n, cap, " kB\n");
   pf_s(out, &n, cap, "SwapCached:            0 kB\n");
-  pf_s(out, &n, cap, "Active:         "); pf_u(out, &n, cap, used_kb);  pf_s(out, &n, cap, " kB\n");
-  pf_s(out, &n, cap, "Inactive:              0 kB\n");
-  pf_s(out, &n, cap, "SwapTotal:             0 kB\n");
-  pf_s(out, &n, cap, "SwapFree:              0 kB\n");
-  pf_s(out, &n, cap, "Dirty:                 0 kB\n");
+  pf_s(out, &n, cap, "Active:         "); pf_u(out, &n, cap, anon_kb);         pf_s(out, &n, cap, " kB\n");
+  pf_s(out, &n, cap, "Inactive:       "); pf_u(out, &n, cap, clean_cache_kb);  pf_s(out, &n, cap, " kB\n");
+  pf_s(out, &n, cap, "SwapTotal:      "); pf_u(out, &n, cap, swap_total_kb);   pf_s(out, &n, cap, " kB\n");
+  pf_s(out, &n, cap, "SwapFree:       "); pf_u(out, &n, cap, swap_free_kb);    pf_s(out, &n, cap, " kB\n");
+  pf_s(out, &n, cap, "Dirty:          "); pf_u(out, &n, cap, dirty_kb);        pf_s(out, &n, cap, " kB\n");
   pf_s(out, &n, cap, "Writeback:             0 kB\n");
-  pf_s(out, &n, cap, "AnonPages:      "); pf_u(out, &n, cap, used_kb);  pf_s(out, &n, cap, " kB\n");
+  pf_s(out, &n, cap, "AnonPages:      "); pf_u(out, &n, cap, anon_kb);         pf_s(out, &n, cap, " kB\n");
   pf_s(out, &n, cap, "Mapped:                0 kB\n");
   pf_s(out, &n, cap, "Shmem:                 0 kB\n");
-  pf_s(out, &n, cap, "CommitLimit:    "); pf_u(out, &n, cap, total_kb); pf_s(out, &n, cap, " kB\n");
-  pf_s(out, &n, cap, "Committed_AS:   "); pf_u(out, &n, cap, used_kb);  pf_s(out, &n, cap, " kB\n");
+  pf_s(out, &n, cap, "CommitLimit:    "); pf_u(out, &n, cap, commit_limit_kb); pf_s(out, &n, cap, " kB\n");
+  pf_s(out, &n, cap, "Committed_AS:   "); pf_u(out, &n, cap, committed_kb);    pf_s(out, &n, cap, " kB\n");
+  out[n] = '\0';
+  return n;
+}
+
+static int pf_render_swaps(char *out, int cap) {
+  int n = 0;
+  pf_s(out, &n, cap, "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
+  struct swap_stats sws;
+  sws.active = 0;
+  sws.total_slots = 0;
+  sws.used_slots = 0;
+  swap_get_stats(&sws);
+  if (sws.active && sws.total_slots > 0) {
+    pf_s(out, &n, cap, "/swapfile                               file\t\t");
+    pf_u(out, &n, cap, (uint64_t)sws.total_slots * 4u);
+    pf_s(out, &n, cap, "\t\t");
+    pf_u(out, &n, cap, (uint64_t)sws.used_slots * 4u);
+    pf_s(out, &n, cap, "\t\t-2\n");
+  }
   out[n] = '\0';
   return n;
 }
@@ -460,6 +513,7 @@ int linux_procfs_is_file(struct process *cur, const char *path, int open_flags) 
   if (!path || path[0] != '/') return 0;
   if (pf_resolv_intercept(path, open_flags)) return 1;
   if (pf_streq(path, "/proc/stat") || pf_streq(path, "/proc/meminfo") ||
+      pf_streq(path, "/proc/swaps") ||
       pf_streq(path, "/proc/filesystems") ||
       pf_streq(path, "/proc/sys/fs/inotify/max_user_watches") ||
       pf_streq(path, "/proc/sys/fs/inotify/max_user_instances") ||
@@ -469,7 +523,8 @@ int linux_procfs_is_file(struct process *cur, const char *path, int open_flags) 
   const char *rest = 0;
   if (!pf_parse_proc_pid(cur, path, &t, &rest)) return 0;
   if (pf_streq(rest, "/stat") || pf_streq(rest, "/statm") ||
-      pf_streq(rest, "/cmdline") || pf_streq(rest, "/comm"))
+      pf_streq(rest, "/cmdline") || pf_streq(rest, "/comm") ||
+      pf_streq(rest, "/oom_score") || pf_streq(rest, "/oom_score_adj"))
     return 1;
   struct process *tidp = 0;
   const char *leaf = 0;
@@ -536,6 +591,8 @@ int linux_procfs_read(struct process *cur, struct file *f, char *ubuf,
     len = pf_render_stat(tmp, (int)sizeof tmp);
   } else if (pf_streq(path, "/proc/meminfo")) {
     len = pf_render_meminfo(tmp, (int)sizeof tmp);
+  } else if (pf_streq(path, "/proc/swaps")) {
+    len = pf_render_swaps(tmp, (int)sizeof tmp);
   } else if (pf_streq(path, "/proc/filesystems")) {
     len = pf_render_filesystems(tmp, (int)sizeof tmp);
   } else if (pf_streq(path, "/proc/sys/fs/inotify/max_user_watches")) {
@@ -562,6 +619,16 @@ int linux_procfs_read(struct process *cur, struct file *f, char *ubuf,
       len = pf_render_pid_statm(t, tmp, (int)sizeof tmp);
     } else if (pf_streq(rest, "/comm")) {
       len = pf_render_pid_comm(t, tmp, (int)sizeof tmp);
+    } else if (pf_streq(rest, "/oom_score")) {
+      len = 0;
+      pf_i(tmp, &len, (int)sizeof tmp, (int64_t)process_get_oom_score(t->pid));
+      pf_c(tmp, &len, (int)sizeof tmp, '\n');
+      tmp[len] = '\0';
+    } else if (pf_streq(rest, "/oom_score_adj")) {
+      len = 0;
+      pf_i(tmp, &len, (int)sizeof tmp, (int64_t)process_get_oom_score_adj(t->pid));
+      pf_c(tmp, &len, (int)sizeof tmp, '\n');
+      tmp[len] = '\0';
     } else {
       struct process *tidp = 0;
       const char *leaf = 0;
@@ -713,6 +780,30 @@ void linux_procfs_test_suite(void) {
   ASSERT(ut_contains(buf, n, "MemTotal:"));
   ASSERT(ut_contains(buf, n, "MemFree:"));
   ASSERT(ut_contains(buf, n, "MemAvailable:"));
+  ASSERT(ut_contains(buf, n, "SwapTotal:"));
+  ASSERT(ut_contains(buf, n, "SwapFree:"));
+  ASSERT(ut_contains(buf, n, "Cached:"));
+  ASSERT(ut_contains(buf, n, "Buffers:"));
+  file_close(cur, fd);
+
+  fd = file_open(cur, "/proc/swaps", 0);
+  ASSERT(fd >= 0);
+  n = file_read(cur, fd, buf, (int)sizeof buf - 1, 0);
+  ASSERT(n > 0);
+  ASSERT(ut_contains(buf, n, "Filename"));
+  file_close(cur, fd);
+
+  fd = file_open(cur, "/proc/self/oom_score", 0);
+  ASSERT(fd >= 0);
+  n = file_read(cur, fd, buf, (int)sizeof buf - 1, 0);
+  ASSERT(n > 0);
+  file_close(cur, fd);
+
+  fd = file_open(cur, "/proc/self/oom_score_adj", 0);
+  ASSERT(fd >= 0);
+  n = file_read(cur, fd, buf, (int)sizeof buf - 1, 0);
+  ASSERT(n > 0);
+  ASSERT(ut_contains(buf, n, "0\n"));
   file_close(cur, fd);
 
   fd = file_open(cur, "/proc/filesystems", 0);
