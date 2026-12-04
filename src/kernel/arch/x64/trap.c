@@ -3544,8 +3544,10 @@ void sync_lower_handler_c(struct trap_frame *tf) {
           if (magic1 == L_REBOOT_MAGIC1 &&
               (cmd == L_REBOOT_POWEROFF || cmd == L_REBOOT_HALT)) {
             extern int nv_gsp_unload(void);
+            extern void ext2v_shutdown_all(void);
             extern void halt(void);
             (void)nv_gsp_unload();
+            ext2v_shutdown_all();
             uart_puts("[SYS] Linux reboot(POWER_OFF) -> halting VM\n");
             halt();
           }
@@ -3851,7 +3853,9 @@ void sync_lower_handler_c(struct trap_frame *tf) {
     if (op == 1ULL) {
       tf->regs[0] = (uint64_t)(int64_t)nv_gsp_unload();
     } else if (op == 0ULL) {
+      extern void ext2v_shutdown_all(void);
       (void)nv_gsp_unload();
+      ext2v_shutdown_all();
       uart_puts("[SYS] SYS_POWEROFF -> halting VM\n");
       halt();
       tf->regs[0] = 0;

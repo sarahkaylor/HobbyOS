@@ -4308,6 +4308,8 @@ void schedule(struct trap_frame *tf, int is_yield) {
         lock_print_report();
         scheduler_finished();
       } else {
+        extern void ext2v_shutdown_all(void);
+        ext2v_shutdown_all();
         uart_puts("System halt from CPU ");
         print_int(cpu);
         uart_puts(".\n");

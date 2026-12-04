@@ -12,6 +12,8 @@
  */
 
 #include "ext2_vfs.h"
+#include "ext4_fsck.h"
+#include "part.h"
 #include "arch/cpu.h"
 
 #include "errno.h"
@@ -602,10 +604,28 @@ static void free_ext2_buffers(struct ext2_fs *fs) {
   }
 }
 
-static int ext2_vfs_unmount(struct vfs_mount *mnt) {
+static int arch_irqs_masked(void) {
+#if defined(__aarch64__)
+  uint64_t daif;
+  __asm__ volatile("mrs %0, daif" : "=r"(daif));
+  return (daif & (1ULL << 7)) != 0; /* DAIF.I */
+#elif defined(__x86_64__)
+  uint64_t rflags;
+  __asm__ volatile("pushfq\n\tpop %0" : "=r"(rflags));
+  return (rflags & (1ULL << 9)) == 0; /* RFLAGS.IF == 0 */
+#else
+  return 0;
+#endif
+}
+
+static int ext2_vfs_unmount_ex(struct vfs_mount *mnt, int shutdown) {
   if (!mnt || !mnt->fs_data) return -EINVAL;
   struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
   if (!ctx->mounted) return -EINVAL;
+
+  int no_wfi = shutdown || arch_irqs_masked() || lock_audit_in_irq() ||
+               kernel_preempt_count() > 0;
+
   if (pcache_is_ready()) {
     uint32_t mid = pcache_mount_id(mnt);
     (void)pcache_sync_mount(mid);
@@ -614,32 +634,62 @@ static int ext2_vfs_unmount(struct vfs_mount *mnt) {
 
   __atomic_store_n(&ctx->stop_flusher, 1, __ATOMIC_RELEASE);
   if (ctx->flusher_pid > 0) {
-    if (!__atomic_load_n(&ctx->fl_started, __ATOMIC_ACQUIRE)) {
-      (void)process_kill(ctx->flusher_pid);
-      __atomic_store_n(&ctx->flusher, 0, __ATOMIC_RELEASE);
-    } else {
-      while (!__atomic_load_n(&ctx->fl_exited, __ATOMIC_ACQUIRE)) {
-        safe_wfi();
+    struct process *cur = current_process();
+    int is_self = (cur && cur->pid == ctx->flusher_pid);
+    if (!is_self) {
+      if (!__atomic_load_n(&ctx->fl_started, __ATOMIC_ACQUIRE)) {
+        (void)process_kill(ctx->flusher_pid);
+        __atomic_store_n(&ctx->flusher, 0, __ATOMIC_RELEASE);
+      } else {
+        uint64_t wait_ms = no_wfi ? 250u : 2000u;
+        uint64_t deadline = timer_get_ms() + wait_ms;
+        while (!__atomic_load_n(&ctx->fl_exited, __ATOMIC_ACQUIRE)) {
+          struct process *fp = process_get_pcb(ctx->flusher_pid);
+          if (!fp || fp->state == PROC_STATE_FREE ||
+              fp->state == PROC_STATE_EXITED ||
+              fp->state == PROC_STATE_THREAD_DONE) {
+            break;
+          }
+          if (timer_get_ms() >= deadline) {
+            (void)process_kill(ctx->flusher_pid);
+            break;
+          }
+          if (no_wfi) {
+            cpu_relax();
+          } else {
+            safe_wfi();
+          }
+        }
+        __atomic_store_n(&ctx->flusher, 0, __ATOMIC_RELEASE);
       }
     }
   }
 
   ctx_lock(ctx);
-  if (!ctx->fs.ro) (void)ext2_flush(&ctx->fs);
-  ctx->mounted = 0;
+  if (ctx->mounted) {
+    (void)ext2_umount(&ctx->fs);
+    ctx->mounted = 0;
+  }
   ctx_unlock(ctx);
 
   if (g_ext2_ext_mnt == mnt) g_ext2_ext_mnt = 0;
+  if (g_ext2_root_mnt == mnt) g_ext2_root_mnt = 0;
   mnt->fs_data = 0;
   if (mnt->active) (void)vfs_mount_unregister(mnt);
 
-  free_ext2_buffers(&ctx->fs);
-  uint64_t pa = ctx->ctx_phys;
-  uint32_t pages = ctx->ctx_pages;
-  for (uint32_t i = 0; pa && i < pages; i++) {
-    frame_free(pa + (uint64_t)i * FRAME_SIZE);
+  if (!shutdown) {
+    free_ext2_buffers(&ctx->fs);
+    uint64_t pa = ctx->ctx_phys;
+    uint32_t pages = ctx->ctx_pages;
+    for (uint32_t i = 0; pa && i < pages; i++) {
+      frame_free(pa + (uint64_t)i * FRAME_SIZE);
+    }
   }
   return 0;
+}
+
+static int ext2_vfs_unmount(struct vfs_mount *mnt) {
+  return ext2_vfs_unmount_ex(mnt, 0);
 }
 
 static void ext2v_stamp_owner_locked(struct ext2_fs *fs, uint32_t ino) {
@@ -1654,7 +1704,7 @@ struct vfs_mount *ext2v_mount_dev(const char *mountpoint, const char *source,
       ctx->fs.ro ? VFS_MNT_RO : 0u, ext2_get_vfs_ops(), ctx);
   if (!mnt) {
     ctx_lock(ctx);
-    (void)ext2_flush(&ctx->fs);
+    (void)ext2_umount(&ctx->fs);
     ctx_unlock(ctx);
     free_ext2_buffers(&ctx->fs);
     for (uint32_t i = 0; i < pages; i++)
@@ -1692,7 +1742,223 @@ struct vfs_mount *ext2v_root_mount(void) {
   return g_ext2_root_mnt;
 }
 
-struct vfs_mount *ext2v_init_root(uint64_t part_lba, uint64_t part_nsecs) {
+struct fsck_part_ctx {
+  uint64_t lba;
+  uint64_t nsecs;
+};
+
+static int fsck_part_read(void *ctx, uint64_t sector, void *buf, uint32_t n) {
+  const struct fsck_part_ctx *pc = (const struct fsck_part_ctx *)ctx;
+  return virtio_blk_read_part(pc->lba, pc->nsecs, sector, buf, n);
+}
+
+static int fsck_part_write(void *ctx, uint64_t sector, const void *buf, uint32_t n) {
+  const struct fsck_part_ctx *pc = (const struct fsck_part_ctx *)ctx;
+  return virtio_blk_write_part(pc->lba, pc->nsecs, sector, buf, n);
+}
+
+#define FSCK_ALLOC_MAGIC 0x4653434B414C4C4FULL
+struct fsck_alloc_hdr {
+  uint64_t magic;
+  uint32_t pages;
+  uint32_t pad;
+};
+_Static_assert(sizeof(struct fsck_alloc_hdr) == 16,
+               "fsck_alloc_hdr must be 16 bytes so 4080B fits in 1 frame");
+
+static void *fsck_frame_alloc(size_t sz) {
+  size_t total = sz + sizeof(struct fsck_alloc_hdr);
+  if (total < sz || total > (size_t)-1 - (FRAME_SIZE - 1u)) return 0;
+  uint32_t pages = (uint32_t)((total + FRAME_SIZE - 1u) / FRAME_SIZE);
+  if (pages == 0) pages = 1;
+  uint64_t pa = (pages == 1u) ? frame_alloc() : frame_alloc_contig((int)pages);
+  if (!pa) return 0;
+  struct fsck_alloc_hdr *h = (struct fsck_alloc_hdr *)phys_to_virt(pa);
+  h->magic = FSCK_ALLOC_MAGIC;
+  h->pages = pages;
+  h->pad = 0;
+  return (void *)(h + 1);
+}
+
+static void fsck_frame_free(void *ptr) {
+  if (!ptr) return;
+  struct fsck_alloc_hdr *h = ((struct fsck_alloc_hdr *)ptr) - 1;
+  if (h->magic != FSCK_ALLOC_MAGIC || h->pages == 0) return;
+  uint32_t pages = h->pages;
+  h->magic = 0;
+  uint64_t pa = virt_to_phys((void *)h);
+  for (uint32_t i = 0; i < pages; i++) {
+    frame_free(pa + (uint64_t)i * FRAME_SIZE);
+  }
+}
+
+static void fsck_klog(const char *msg) {
+  if (!msg || !msg[0]) return;
+  struct kline kl;
+  kl_init(&kl);
+  kl_s(&kl, msg);
+  int n = v_len(msg);
+  if (n > 0 && msg[n - 1] != '\n') kl_c(&kl, '\n');
+  kl_emit(&kl);
+}
+
+static void kl_u64(struct kline *k, uint64_t u) {
+  char t[24];
+  int i = 0;
+  if (u == 0) t[i++] = '0';
+  while (u > 0 && i < 23) {
+    t[i++] = (char)('0' + (u % 10u));
+    u /= 10u;
+  }
+  while (i > 0) kl_c(k, t[--i]);
+}
+
+int ext2v_boot_fsck_root(uint64_t part_lba, uint64_t part_nsecs) {
+  struct fsck_part_ctx pctx;
+  pctx.lba = part_lba;
+  pctx.nsecs = part_nsecs;
+
+  struct ext2_dev dev;
+  dev.ctx = &pctx;
+  dev.read = fsck_part_read;
+  dev.write = fsck_part_write;
+  dev.rwv = 0;
+  dev.nsectors = part_nsecs;
+
+  struct ext4_fsck_opts opts;
+  opts.check_only = 0;
+  opts.preen = 1;
+  opts.force = 0;
+  opts.verbose = 0;
+  opts.replay_journal = 1;
+
+  struct ext4_fsck_stats st;
+  volatile uint8_t *zp = (volatile uint8_t *)&st;
+  for (unsigned i = 0; i < sizeof st; i++) zp[i] = 0;
+
+  int rc = ext4_fsck_run(&dev, &opts, fsck_frame_alloc, fsck_frame_free,
+                         fsck_klog, &st);
+
+  struct kline kl;
+  kl_init(&kl);
+  kl_s(&kl, "[FSCK] / (");
+  kl_s(&kl, st.is_ext4 ? "ext4" : "ext2");
+  kl_s(&kl, "): ");
+  if (rc == EXT4_FSCK_OK) {
+    kl_s(&kl, "clean");
+  } else if (rc == EXT4_FSCK_FIXED) {
+    kl_s(&kl, "repaired");
+  } else if (rc == EXT4_FSCK_UNFIXED) {
+    kl_s(&kl, "unfixed errors");
+  } else {
+    kl_s(&kl, "error rc=");
+    kl_i(&kl, rc);
+  }
+  kl_s(&kl, ", ");
+  kl_u64(&kl, st.inodes_used);
+  kl_c(&kl, '/');
+  kl_u64(&kl, st.inodes_total);
+  kl_s(&kl, " inodes, ");
+  kl_u64(&kl, st.blocks_used);
+  kl_c(&kl, '/');
+  kl_u64(&kl, st.blocks_total);
+  kl_s(&kl, " blocks");
+  if (st.txns_replayed > 0) {
+    kl_s(&kl, ", replayed=");
+    kl_u64(&kl, st.txns_replayed);
+  }
+  if (st.issues_fixed > 0) {
+    kl_s(&kl, ", fixed=");
+    kl_u64(&kl, st.issues_fixed);
+  }
+  if (st.issues_unfixed > 0) {
+    kl_s(&kl, ", unfixed=");
+    kl_u64(&kl, st.issues_unfixed);
+  }
+  if (st.used_backup_sb) {
+    kl_s(&kl, ", backup_sb=1");
+  }
+  kl_c(&kl, '\n');
+  kl_emit(&kl);
+  return rc;
+}
+
+int ext2v_root_info(int *is_ext4, int *is_ro, uint16_t *sb_magic) {
+  if (!g_ext2_root_mnt || !g_ext2_root_mnt->fs_data) return -ENODEV;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)g_ext2_root_mnt->fs_data;
+  if (!ctx->mounted) return -ENODEV;
+  ctx_lock(ctx);
+  if (is_ext4) *is_ext4 = ctx->fs.is_ext4;
+  if (is_ro) *is_ro = ctx->fs.ro;
+  if (sb_magic) {
+    *sb_magic = (uint16_t)ctx->fs.sb_raw[56] |
+                ((uint16_t)ctx->fs.sb_raw[57] << 8);
+  }
+  ctx_unlock(ctx);
+  return 0;
+}
+
+int ext2v_part_sb_info(uint64_t part_lba, uint64_t part_nsecs,
+                       int *is_ext4_out, uint16_t *s_errors_out) {
+  uint8_t sb[1024];
+  if (virtio_blk_read_part(part_lba, part_nsecs, 2, sb, 2) != 0)
+    return -1;
+  uint16_t magic = (uint16_t)sb[56] | ((uint16_t)sb[57] << 8);
+  if (magic != EXT2_MAGIC)
+    return -1;
+  if (is_ext4_out)
+    *is_ext4_out = part_is_ext4_sb(sb);
+  if (s_errors_out)
+    *s_errors_out = (uint16_t)sb[60] | ((uint16_t)sb[61] << 8);
+  return 0;
+}
+
+static volatile int g_ext2v_shutdown_state = 0; /* 0=idle, 1=running, 2=done */
+static volatile int g_ext2v_shutdown_cpu = -1;
+
+void ext2v_shutdown_all(void) {
+  int expected = 0;
+  if (!__atomic_compare_exchange_n(&g_ext2v_shutdown_state, &expected, 1, 0,
+                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    if (expected == 2 ||
+        __atomic_load_n(&g_ext2v_shutdown_cpu, __ATOMIC_ACQUIRE) ==
+            (int)get_cpuid()) {
+      return;
+    }
+    uint64_t deadline = timer_get_ms() + 5000u;
+    while (__atomic_load_n(&g_ext2v_shutdown_state, __ATOMIC_ACQUIRE) != 2) {
+      if (timer_get_ms() >= deadline) break;
+      cpu_relax();
+    }
+    return;
+  }
+  __atomic_store_n(&g_ext2v_shutdown_cpu, (int)get_cpuid(), __ATOMIC_RELEASE);
+
+  struct vfs_mount *list[VFS_MAX_MOUNTS];
+  int n = 0;
+  for (int i = 0; i < VFS_MAX_MOUNTS; i++) {
+    struct vfs_mount *m = vfs_mount_at(i);
+    if (!m || !m->active || m->type != VFS_FS_EXT2) continue;
+    if (m == g_ext2_root_mnt) continue;
+    list[n++] = m;
+  }
+  for (int i = 0; i < n; i++) {
+    (void)ext2_vfs_unmount_ex(list[i], 1);
+  }
+  if (g_ext2_ext_mnt) {
+    (void)ext2_vfs_unmount_ex(g_ext2_ext_mnt, 1);
+  }
+  if (g_ext2_root_mnt) {
+    (void)ext2_vfs_unmount_ex(g_ext2_root_mnt, 1);
+  }
+
+  __atomic_store_n(&g_ext2v_shutdown_cpu, -1, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_ext2v_shutdown_state, 2, __ATOMIC_RELEASE);
+}
+
+static struct vfs_mount *ext2v_init_root_opts(uint64_t part_lba,
+                                              uint64_t part_nsecs,
+                                              int force_ro) {
   if (g_ext2_root_mnt) return g_ext2_root_mnt;
   g_root_part.lba = part_lba;
   g_root_part.nsecs = part_nsecs;
@@ -1705,10 +1971,19 @@ struct vfs_mount *ext2v_init_root(uint64_t part_lba, uint64_t part_nsecs) {
 #ifdef KERNEL_MODE_UNIT_TEST
   int flusher = 0;
 #else
-  int flusher = 1;
+  int flusher = force_ro ? 0 : 1;
 #endif
-  g_ext2_root_mnt = ext2v_mount_dev("/", "disk0p2", &dev, 0, 4096, flusher);
+  g_ext2_root_mnt = ext2v_mount_dev("/", "disk0p2", &dev, force_ro ? 1 : 0,
+                                    4096, flusher);
   return g_ext2_root_mnt;
+}
+
+struct vfs_mount *ext2v_init_root(uint64_t part_lba, uint64_t part_nsecs) {
+  return ext2v_init_root_opts(part_lba, part_nsecs, 0);
+}
+
+struct vfs_mount *ext2v_init_root_ro(uint64_t part_lba, uint64_t part_nsecs) {
+  return ext2v_init_root_opts(part_lba, part_nsecs, 1);
 }
 
 /* ---- /EXT compatibility shims ------------------------------------------ */

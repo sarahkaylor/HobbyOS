@@ -42,7 +42,13 @@ struct vfs_mount *ext2v_mount_dev(const char *mountpoint, const char *source,
                                   uint32_t cache_cap, int start_flusher);
 struct vfs_mount *ext2v_ext_mount(void);
 struct vfs_mount *ext2v_init_root(uint64_t part_lba, uint64_t part_nsecs);
+struct vfs_mount *ext2v_init_root_ro(uint64_t part_lba, uint64_t part_nsecs);
 struct vfs_mount *ext2v_root_mount(void);
+int ext2v_boot_fsck_root(uint64_t part_lba, uint64_t part_nsecs);
+int ext2v_part_sb_info(uint64_t part_lba, uint64_t part_nsecs,
+                       int *is_ext4_out, uint16_t *s_errors_out);
+int ext2v_root_info(int *is_ext4, int *is_ro, uint16_t *sb_magic);
+void ext2v_shutdown_all(void);
 
 void ext2v_init(void);
 int ext2v_mounted(void);

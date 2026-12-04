@@ -2524,6 +2524,8 @@ void sync_lower_handler_c(struct trap_frame *tf) {
       if (op == 1ULL) {
         tf->regs[0] = 0;
       } else if (op == 0ULL) {
+        extern void ext2v_shutdown_all(void);
+        ext2v_shutdown_all();
         uart_puts("[SYS] SYS_POWEROFF -> halting VM\n");
         halt();
         tf->regs[0] = 0;

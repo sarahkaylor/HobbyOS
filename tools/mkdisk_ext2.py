@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build a GPT + protective-MBR disk image with:
   - Partition 1: sectors 2048..133119 (64 MiB FAT16 EFI System Partition)
-  - Partition 2: sectors 133120..end   (ext2 root filesystem, 4 KiB blocks)
+  - Partition 2: sectors 133120..end   (ext4 or ext2 root filesystem, 4 KiB blocks)
 
 Pure userspace: uses mkfs.fat, mtools (mmd/mcopy), and e2fsprogs (mke2fs/e2fsck).
 No sudo or loop mounts required.
@@ -172,10 +172,24 @@ def populate_fat16_esp(
         )
 
 
-def populate_ext2_root(
+EXT4_FEATURES = (
+    "filetype,extents,64bit,flex_bg,sparse_super,large_file,"
+    "huge_file,dir_nlink,extra_isize,metadata_csum,has_journal,"
+    "^dir_index,^orphan_file"
+)
+EXT4_FEATURES_NO_ORPHAN = (
+    "filetype,extents,64bit,flex_bg,sparse_super,large_file,"
+    "huge_file,dir_nlink,extra_isize,metadata_csum,has_journal,"
+    "^dir_index"
+)
+EXT2_FEATURES = "filetype,sparse_super,large_file,^dir_index,^resize_inode,^ext_attr"
+
+
+def populate_ext_root(
     p2_img: str,
     p2_sectors: int,
     root_dir: str,
+    fs_type: str,
     mke2fs: str,
     e2fsck: str | None,
 ) -> None:
@@ -185,26 +199,60 @@ def populate_ext2_root(
 
     ensure_stage_permissions(root_dir)
 
-    cmd = [
-        mke2fs,
-        "-t",
-        "ext2",
-        "-b",
-        "4096",
-        "-O",
-        "filetype,sparse_super,large_file,^dir_index,^resize_inode,^ext_attr",
-        "-m",
-        "0",
-        "-L",
-        "HOBBYROOT",
-        "-F",
-        "-q",
-        "-d",
-        root_dir,
-        p2_img,
-        str(p2_blocks),
-    ]
-    subprocess.run(cmd, check=True)
+    if fs_type == "ext4":
+        cmd = [
+            mke2fs,
+            "-t",
+            "ext4",
+            "-b",
+            "4096",
+            "-I",
+            "256",
+            "-O",
+            EXT4_FEATURES,
+            "-m",
+            "0",
+            "-L",
+            "HOBBYROOT",
+            "-F",
+            "-q",
+            "-d",
+            root_dir,
+            p2_img,
+            str(p2_blocks),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            if "orphan_file" in (res.stderr or ""):
+                cmd[cmd.index(EXT4_FEATURES)] = EXT4_FEATURES_NO_ORPHAN
+                subprocess.run(cmd, check=True)
+            else:
+                if res.stdout:
+                    sys.stdout.write(res.stdout)
+                if res.stderr:
+                    sys.stderr.write(res.stderr)
+                raise subprocess.CalledProcessError(res.returncode, cmd)
+    else:
+        cmd = [
+            mke2fs,
+            "-t",
+            "ext2",
+            "-b",
+            "4096",
+            "-O",
+            EXT2_FEATURES,
+            "-m",
+            "0",
+            "-L",
+            "HOBBYROOT",
+            "-F",
+            "-q",
+            "-d",
+            root_dir,
+            p2_img,
+            str(p2_blocks),
+        ]
+        subprocess.run(cmd, check=True)
 
     if e2fsck:
         subprocess.run([e2fsck, "-fn", p2_img], check=True, stdout=subprocess.DEVNULL)
@@ -275,11 +323,17 @@ def copy_image_into(dst_f, src_path: str, offset_bytes: int) -> None:
             dst_f.write(chunk)
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="Create GPT FAT16-ESP + ext2-root disk.img")
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Create GPT FAT16-ESP + ext4/ext2-root disk.img")
     ap.add_argument("--out", required=True, help="Output disk image path")
     ap.add_argument("--esp-dir", required=True, help="Staging dir for Partition 1 (ESP)")
-    ap.add_argument("--root-dir", required=True, help="Staging dir for Partition 2 (ext2 /)")
+    ap.add_argument("--root-dir", required=True, help="Staging dir for Partition 2 (ext4/ext2 /)")
+    ap.add_argument(
+        "--fs",
+        choices=["ext4", "ext2"],
+        default="ext4",
+        help="Root filesystem format for Partition 2 (default: ext4)",
+    )
     ap.add_argument(
         "--disk-mb",
         type=int,
@@ -287,13 +341,13 @@ def main() -> int:
         help="Total disk size in MiB (automatically grown if root-dir needs more)",
     )
     ap.add_argument("--quiet", action="store_true", help="Suppress summary output")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     mkfs_fat = find_tool(["mkfs.fat", "mkdosfs"], [])
     mmd = find_tool(["mmd"], [])
     mcopy = find_tool(["mcopy"], [])
-    mke2fs = find_tool(["mke2fs", "mkfs.ext2"], [])
-    e2fsck = find_tool(["e2fsck", "fsck.ext2"], [])
+    mke2fs = find_tool(["mke2fs", "mkfs.ext4", "mkfs.ext2"], [])
+    e2fsck = find_tool(["e2fsck", "fsck.ext4", "fsck.ext2"], [])
 
     missing = []
     if not mkfs_fat:
@@ -329,10 +383,10 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="mkdisk_ext2_") as tmpdir:
         esp_img = os.path.join(tmpdir, "esp.img")
-        p2_img = os.path.join(tmpdir, "root.ext2")
+        p2_img = os.path.join(tmpdir, f"root.{args.fs}")
 
         populate_fat16_esp(esp_img, args.esp_dir, mkfs_fat, mmd, mcopy)
-        populate_ext2_root(p2_img, p2_sectors, args.root_dir, mke2fs, e2fsck)
+        populate_ext_root(p2_img, p2_sectors, args.root_dir, args.fs, mke2fs, e2fsck)
 
         ents = make_gpt_entries(p2_end_lba)
         array_crc = zlib.crc32(ents) & 0xFFFFFFFF
@@ -375,7 +429,7 @@ def main() -> int:
         print(
             f"[mkdisk_ext2] {args.out}: {disk_mb} MiB GPT "
             f"(p1 ESP FAT16 {P1_START_LBA}..{P1_END_LBA}, "
-            f"p2 ext2 {P2_START_LBA}..{p2_end_lba}, {e2_note})"
+            f"p2 {args.fs} {P2_START_LBA}..{p2_end_lba}, {e2_note})"
         )
     return 0
 

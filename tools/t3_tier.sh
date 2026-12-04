@@ -70,7 +70,7 @@ for _extra_dir in /opt/homebrew/sbin /opt/homebrew/bin /opt/homebrew/opt/e2fspro
 done
 export PATH
 _req_tools="mkfs.fat mcopy qemu-system-$([ "$ARCH" = intel ] && echo x86_64 || echo aarch64)"
-if [ "${ROOT_FS:-ext2}" != "fat16" ]; then
+if [ "${ROOT_FS:-ext4}" != "fat16" ]; then
   _req_tools="$_req_tools mke2fs"
 fi
 _missing=""
@@ -287,11 +287,14 @@ if [ -f "$ROOT/disk.img" ]; then
   if [ "$SIG" != "55aa" ] || [ "$KIND" = "corrupt" ]; then
     echo "T3_${ARCH}: disk.img is corrupt (sig='$SIG', kind='$KIND') - regenerating the image"
     rm -f "$ROOT/disk.img"
-  elif [ "${ROOT_FS:-ext2}" = "fat16" ] && [ "$KIND" != "fat16-raw" ]; then
+  elif [ "${ROOT_FS:-ext4}" = "fat16" ] && [ "$KIND" != "fat16-raw" ]; then
     echo "T3_${ARCH}: disk.img is '$KIND' but ROOT_FS=fat16 requested - regenerating"
     rm -f "$ROOT/disk.img"
-  elif [ "${ROOT_FS:-ext2}" != "fat16" ] && [ "$KIND" = "fat16-raw" ]; then
+  elif [ "${ROOT_FS:-ext4}" = "ext2" ] && [ "$KIND" != "gpt-ext2" ] && [ "$KIND" != "mbr-ext2" ]; then
     echo "T3_${ARCH}: disk.img is '$KIND' but ROOT_FS=ext2 requested - regenerating"
+    rm -f "$ROOT/disk.img"
+  elif [ "${ROOT_FS:-ext4}" = "ext4" ] && [ "$KIND" != "gpt-ext4" ] && [ "$KIND" != "mbr-ext4" ]; then
+    echo "T3_${ARCH}: disk.img is '$KIND' but ROOT_FS=ext4 requested - regenerating"
     rm -f "$ROOT/disk.img"
   fi
 fi

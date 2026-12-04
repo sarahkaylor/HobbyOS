@@ -72,7 +72,7 @@ ifneq ($(filter lo_test_run lo_test_build,$(MAKECMDGOALS)),)
   MODE ?= lo_test
 endif
 MODE ?= desktop
-ROOT_FS ?= ext2
+ROOT_FS ?= ext4
 # Default core count for `make run` (browser-capable desktop; 4-8 cores is
 # the standing requirement — never ship -smp 1 as the default).
 # The GUEST side caps at MAX_CPUS 8 (src/include/process.h); higher test
@@ -997,6 +997,7 @@ FATBIG_T_BIN = $(OBJ_DIR)/fatbig_test.bin
 STAGE4K_T_BIN = $(OBJ_DIR)/stage4k_test.bin
 LFN_T_BIN = $(OBJ_DIR)/lfn_test.bin
 EXT2ROOT_BIN = $(OBJ_DIR)/ext2_root_test.bin
+FSCKEXT4_BIN = $(OBJ_DIR)/fsck_ext4.bin
 MD5SUM_BIN = $(OBJ_DIR)/md5sum.bin
 MD5SUM_T_BIN = $(OBJ_DIR)/md5sum_test.bin
 TAC_BIN = $(OBJ_DIR)/tac.bin
@@ -2149,6 +2150,20 @@ $(eval $(call TU21_TEST_RULE,fatbig,$(FATBIG_T_BIN)))
 $(eval $(call TU21_TEST_RULE,stage4k,$(STAGE4K_T_BIN)))
 $(eval $(call TU21_TEST_RULE,lfn,$(LFN_T_BIN)))
 $(eval $(call TU21_TEST_RULE,ext2_root,$(EXT2ROOT_BIN)))
+
+FSCKEXT4_KSRCS = ext2 crc32c jbd2 ext4_fsck part
+FSCKEXT4_KOBJS = $(addprefix $(OBJ_DIR)/fsck_u_,$(addsuffix .o,$(FSCKEXT4_KSRCS)))
+$(OBJ_DIR)/fsck_u_%.o: src/kernel/%.c src/include/*.h $(USER_HDRS)
+	@mkdir -p $(OBJ_DIR)
+	$(CC) $(USER_CFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/fsck_ext4.o: src/user/fsck_ext4.c src/include/*.h $(USER_LIBC) $(USER_HDRS) src/libc/crt0.c
+	@mkdir -p $(OBJ_DIR)
+	$(CC) $(USER_CFLAGS) -c $< -o $@
+
+$(FSCKEXT4_BIN): $(OBJ_DIR)/fsck_ext4.o $(FSCKEXT4_KOBJS) $(OBJ_DIR)/libc.a
+	$(LD) -T src/user/linker.ld -e _start -o $(OBJ_DIR)/fsck_ext4.elf $(OBJ_DIR)/fsck_ext4.o $(FSCKEXT4_KOBJS) $(OBJ_DIR)/libc.a
+	$(OBJCOPY) -O binary $(OBJ_DIR)/fsck_ext4.elf $(FSCKEXT4_BIN)
 $(eval $(call TU21_TEST_RULE,cksum,$(CKSUM_T_BIN)))
 $(eval $(call TU21_TEST_RULE,md5sum,$(MD5SUM_T_BIN)))
 $(eval $(call TU21_TEST_RULE,tac,$(TACTEST_BIN)))
@@ -2545,6 +2560,7 @@ SQLTEST_BIN = $(OBJ_DIR)/sqltest.bin
 # .EXTRA_PREREQS (GNU make >= 4.3) keeps it out of $^ -- a plain
 # prerequisite would be passed to ld.lld AS AN INPUT FILE by the
 # recipes' $^.  Names undefined in this config expand to nothing.
+$(FSCKEXT4_BIN): .EXTRA_PREREQS += src/user/linker.ld
 $(MEM_TEST_BIN) $(FILE_IO_BIN) $(CONSOLE_BIN) $(SPAWN_TEST_BIN) $(FORK_TEST_BIN) $(HEAP_TEST_BIN) $(GRAPHICS_TEST_BIN) $(WSRF_T_BIN) $(SMP_TEST_BIN) $(SCHED_TEST_BIN) $(PIPETEST_BIN) $(NETTEST_BIN) $(NETFIX_BIN) $(TIMEOUT_BIN) $(NFSTEST_BIN) $(DESKTOP_BIN) $(EDITOR_BIN) $(EDITOR_T_BIN) $(APPS_T_BIN) $(PONG_T_BIN) $(STRESS_TEST_BIN) $(FPU_T_BIN) $(GFXBENCH_BIN) $(MATH_T_BIN) $(THRD_T_BIN) $(TLS_T_BIN) $(DNSTST_BIN) $(CXXSMOKE_BIN) $(CXX_T_BIN) $(CXX_RTTI_T_BIN) $(IPC_T_BIN) $(MMTEST_T_BIN) $(TORTURE_T_BIN) $(BIG_BIN) $(ICU_SMOKE_BIN) $(ERRNO_TEST_BIN) $(SOCK2TST_BIN) $(POLLTST_BIN) $(POLLTSTBRK_BIN) $(BLKTEST_BIN) $(RANDTST_BIN) $(HELLO_BIN) $(SH_BIN) $(LS_BIN) $(CAT_BIN) $(GREP_BIN) $(LESS_BIN) $(TAIL_BIN) $(HEAD_BIN) $(SHELL_TEST_BIN) $(PS_BIN) $(FREE_BIN) $(UPTIME_BIN) $(KILL_BIN) $(BASENAME_BIN) $(DIRNAME_BIN) $(SEQ_BIN) $(EXPR_BIN) $(TESTGNU_BIN) $(CP_BIN) $(RM_BIN) $(MV_BIN) $(TOUCH_BIN) $(WC_BIN) $(SED_BIN) $(NANO_BIN) $(HEDGNU_BIN) $(WCTEST_BIN) $(REGTEST_BIN) $(SEDTEST_BIN) $(GREPTEST_BIN) $(PIPEPROBE_BIN) $(SUBPRB_BIN) $(HEDTEST_BIN) $(TAILGN_BIN) $(CUT_BIN) $(CUTTEST_BIN) $(TR_BIN) $(TRTEST_BIN) $(PASTE_BIN) $(PASTE_T_BIN) $(FOLD_BIN) $(FOLDTEST_BIN) $(NL_BIN) $(NLTEST_BIN) $(COMM_BIN) $(COMMTEST_BIN) $(TSORT_BIN) $(TSORT_T_BIN) $(EXPAND_BIN) $(EXPAND_T_BIN) $(UNEXPAND_BIN) $(UNEXPAND_T_BIN) $(CKSUM_BIN) $(CKSUM_T_BIN) $(FATBIG_T_BIN) $(STAGE4K_T_BIN) $(LFN_T_BIN) $(EXT2ROOT_BIN) $(MD5SUM_BIN) $(MD5SUM_T_BIN) $(TAC_BIN) $(TACTEST_BIN) $(CMP_BIN) $(CMPTEST_BIN) $(TAILTEST_BIN) $(PROCCHLD_BIN) $(PROCTEST_BIN) $(SIGTEST_BIN) $(SPAWNEXCHILD_BIN) $(LKSTEST_BIN) $(SORT_BIN) $(UNIQ_BIN) $(PING_BIN) $(NC_BIN) $(IFCONFIG_BIN) $(MONITOR_BIN) $(MONITOR_TEST_BIN) $(SHELL_TEST2_BIN) $(MKDIR_BIN) $(SHELL_TEST3_BIN) $(PONG_BIN) $(MILLIPEDE_BIN) $(DOOM_BIN) $(FILES_BIN) $(CALC_BIN) $(XCALC_BIN) $(ANTFARM_BIN) $(XEYES_BIN) $(XNIBBLER_BIN) $(CLOCK_BIN) $(SYSMON_BIN) $(HEX_BIN) $(TASKS_BIN) $(FIND_BIN) $(DIFF_BIN) $(NOTES_BIN) $(UNIT_BIN) $(WK1C_T_BIN) $(FILEDIALOG_ARROW_T_BIN) $(DIALOG_TEST_BIN) $(SQLTEST_BIN): .EXTRA_PREREQS += src/user/linker.ld $(XCRYPT_BIN)
 $(MEM_TEST_BIN) $(FILE_IO_BIN) $(CONSOLE_BIN) $(SPAWN_TEST_BIN) $(FORK_TEST_BIN) $(HEAP_TEST_BIN) $(GRAPHICS_TEST_BIN) $(WSRF_T_BIN) $(SMP_TEST_BIN) $(SCHED_TEST_BIN) $(PIPETEST_BIN) $(NETTEST_BIN) $(NETFIX_BIN) $(TIMEOUT_BIN) $(NFSTEST_BIN) $(DESKTOP_BIN) $(EDITOR_BIN) $(EDITOR_T_BIN) $(APPS_T_BIN) $(PONG_T_BIN) $(STRESS_TEST_BIN) $(FPU_T_BIN) $(GFXBENCH_BIN) $(MATH_T_BIN) $(THRD_T_BIN) $(TLS_T_BIN) $(DNSTST_BIN) $(CXXSMOKE_BIN) $(CXX_T_BIN) $(CXX_RTTI_T_BIN) $(IPC_T_BIN) $(MMTEST_T_BIN) $(TORTURE_T_BIN) $(BIG_BIN) $(ICU_SMOKE_BIN) $(ERRNO_TEST_BIN) $(SOCK2TST_BIN) $(POLLTST_BIN) $(POLLTSTBRK_BIN) $(BLKTEST_BIN) $(RANDTST_BIN) $(HELLO_BIN) $(SH_BIN) $(LS_BIN) $(CAT_BIN) $(GREP_BIN) $(LESS_BIN) $(TAIL_BIN) $(HEAD_BIN) $(SHELL_TEST_BIN) $(PS_BIN) $(FREE_BIN) $(UPTIME_BIN) $(KILL_BIN) $(BASENAME_BIN) $(DIRNAME_BIN) $(SEQ_BIN) $(EXPR_BIN) $(TESTGNU_BIN) $(CP_BIN) $(RM_BIN) $(MV_BIN) $(TOUCH_BIN) $(WC_BIN) $(SED_BIN) $(NANO_BIN) $(HEDGNU_BIN) $(WCTEST_BIN) $(REGTEST_BIN) $(SEDTEST_BIN) $(GREPTEST_BIN) $(PIPEPROBE_BIN) $(SUBPRB_BIN) $(HEDTEST_BIN) $(TAILGN_BIN) $(CUT_BIN) $(CUTTEST_BIN) $(TR_BIN) $(TRTEST_BIN) $(PASTE_BIN) $(PASTE_T_BIN) $(FOLD_BIN) $(FOLDTEST_BIN) $(NL_BIN) $(NLTEST_BIN) $(COMM_BIN) $(COMMTEST_BIN) $(TSORT_BIN) $(TSORT_T_BIN) $(EXPAND_BIN) $(EXPAND_T_BIN) $(UNEXPAND_BIN) $(UNEXPAND_T_BIN) $(CKSUM_BIN) $(CKSUM_T_BIN) $(FATBIG_T_BIN) $(STAGE4K_T_BIN) $(LFN_T_BIN) $(EXT2ROOT_BIN) $(MD5SUM_BIN) $(MD5SUM_T_BIN) $(TAC_BIN) $(TACTEST_BIN) $(CMP_BIN) $(CMPTEST_BIN) $(TAILTEST_BIN) $(PROCCHLD_BIN) $(PROCTEST_BIN) $(SIGTEST_BIN) $(SPAWNEXCHILD_BIN) $(LKSTEST_BIN) $(SORT_BIN) $(UNIQ_BIN) $(PING_BIN) $(NC_BIN) $(IFCONFIG_BIN) $(MONITOR_BIN) $(MONITOR_TEST_BIN) $(SHELL_TEST2_BIN) $(MKDIR_BIN) $(SHELL_TEST3_BIN) $(PONG_BIN) $(MILLIPEDE_BIN) $(STARDUST_BIN) $(FILES_BIN) $(CALC_BIN) $(XCALC_BIN) $(ANTFARM_BIN) $(XEYES_BIN) $(XNIBBLER_BIN) $(CLOCK_BIN) $(SYSMON_BIN) $(HEX_BIN) $(TASKS_BIN) $(FIND_BIN) $(DIFF_BIN) $(NOTES_BIN) $(UNIT_BIN) $(WK1C_T_BIN) $(FILEDIALOG_ARROW_T_BIN) $(DIALOG_TEST_BIN) $(SQLTEST_BIN): .EXTRA_PREREQS += src/user/linker.ld $(XCRYPT_BIN)
 
@@ -2959,6 +2975,7 @@ ifeq ($(MODE),lo_test)
 disk.img: $(LO_TEST_BIN) $(LIBREOFFICE_BINS) $(XSESSION_BIN) x11-staged
 endif
 
+disk.img: $(FSCKEXT4_BIN)
 disk.img: $(TARGET) $(MEM_TEST_BIN) $(FILE_IO_BIN) $(CONSOLE_BIN) $(FORK_TEST_BIN) $(HEAP_TEST_BIN) $(SPAWN_TEST_BIN) $(GRAPHICS_TEST_BIN) $(WSRF_T_BIN) $(SMP_TEST_BIN) $(SCHED_TEST_BIN) $(PIPETEST_BIN) $(NETTEST_BIN) $(TIMEOUT_BIN) $(NFSTEST_BIN) $(DESKTOP_BIN) $(EDITOR_BIN) $(EDITOR_T_BIN) $(DIALOG_TEST_BIN) $(PONG_T_BIN) $(STRESS_TEST_BIN) $(FPU_T_BIN) $(GFXBENCH_BIN) $(MATH_T_BIN) $(ERRNO_TEST_BIN) $(SOCK2TST_BIN) $(POLLTST_BIN) $(POLLTSTBRK_BIN) $(BLKTEST_BIN) $(RANDTST_BIN) $(DNSTST_BIN) $(NETFIX_BIN) $(CXXSMOKE_BIN) $(HELLO_BIN) $(SH_BIN) $(LS_BIN) $(CAT_BIN) $(GREP_BIN) $(LESS_BIN) $(TAIL_BIN) $(HEAD_BIN) $(SHELL_TEST_BIN) $(PS_BIN) $(FREE_BIN) $(UPTIME_BIN) $(KILL_BIN) $(BASENAME_BIN) $(DIRNAME_BIN) $(SEQ_BIN) $(EXPR_BIN) $(TESTGNU_BIN) $(CP_BIN) $(RM_BIN) $(MV_BIN) $(TOUCH_BIN) $(WC_BIN) $(SED_BIN) $(HEDGNU_BIN) $(WCTEST_BIN) $(CUTTEST_BIN) $(TR_BIN) $(TRTEST_BIN) $(PASTE_BIN) $(PASTE_T_BIN) $(FOLD_BIN) $(FOLDTEST_BIN) $(NL_BIN) $(NLTEST_BIN) $(COMM_BIN) $(COMMTEST_BIN) $(TSORT_BIN) $(TSORT_T_BIN) $(EXPAND_BIN) $(EXPAND_T_BIN) $(UNEXPAND_BIN) $(UNEXPAND_T_BIN) $(CKSUM_BIN) $(CKSUM_T_BIN) $(FATBIG_T_BIN) $(STAGE4K_T_BIN) $(LFN_T_BIN) $(EXT2ROOT_BIN) $(MD5SUM_BIN) $(MD5SUM_T_BIN) $(TAC_BIN) $(TACTEST_BIN) $(CMP_BIN) $(CMPTEST_BIN) $(REGTEST_BIN) $(SEDTEST_BIN) $(GREPTEST_BIN) $(SUBPRB_BIN) $(PIPEPROBE_BIN) $(HEDTEST_BIN) $(TAILGN_BIN) $(CUT_BIN) $(TAILTEST_BIN) $(PROCCHLD_BIN) $(PROCTEST_BIN) $(LKSTEST_BIN) $(SORT_BIN) $(UNIQ_BIN) $(PING_BIN) $(NC_BIN) $(IFCONFIG_BIN) $(SHELL_TEST2_BIN) $(MKDIR_BIN) $(SHELL_TEST3_BIN) $(PONG_BIN) $(MILLIPEDE_BIN) $(STARDUST_BIN) $(FILEDIALOG_ARROW_T_BIN) $(MONITOR_BIN) $(MONITOR_TEST_BIN) $(DESKTOP_APP_BINS) $(XCALC_BIN) $(ANTFARM_BIN) $(XEYES_BIN) $(XNIBBLER_BIN) $(NANO_BIN) $(APPS_T_BIN) $(THRD_T_BIN) $(TLS_T_BIN) $(WK1C_T_BIN) $(CXX_T_BIN) $(CXX_RTTI_T_BIN) $(MMTEST_T_BIN) $(IPC_T_BIN) $(ICU_SMOKE_BIN) $(SQLTEST_BIN) $(SIGTEST_BIN) $(SPAWNEXCHILD_BIN) $(TORTURE_T_BIN) $(BIG_BIN) $(SELFHOST_BIN) $(MODE_FILE) $(XCRYPT_BIN) $(NES_BIN) $(DOOM_BIN) $(DOOML_BIN) $(SDL_APP_PIE)
 
 ifeq ($(ROOT_FS),fat16)
@@ -3227,6 +3244,11 @@ endif
 	$(call STG_PUT,tests/fixtures/lfn/longfil~1.txt,/longfil~1.txt)
 	$(call STG_PUT,$(LFN_T_BIN),/LFN_T.BIN)
 	$(call STG_PUT,$(EXT2ROOT_BIN),/EXT2ROOT.BIN)
+	$(call STG_PUT,$(FSCKEXT4_BIN),/FSCKEXT4.BIN)
+	$(call STG_MKDIR,/sbin)
+	$(call STG_PUT,$(FSCKEXT4_BIN),/sbin/fsck.ext4)
+	$(call STG_MKDIR,/bin)
+	$(call STG_PUT,$(FSCKEXT4_BIN),/bin/fsck.ext4)
 	$(call STG_PUT,$(CKSUM_T_BIN),/CKSUM_T.BIN)
 	$(call STG_PUT,$(MD5SUM_T_BIN),/MD5SUM_T.BIN)
 	$(call STG_PUT,$(TAC_BIN),/TAC.BIN)
@@ -3367,7 +3389,7 @@ ifeq ($(MODE),lo_test)
 endif
 	rm -f SHTEST.TXT TEST.TXT TEST1.TXT TEST2.TXT TEST3.TXT TEST4.TXT SORT.TXT STAGE4K.BIN
 ifneq ($(ROOT_FS),fat16)
-	python3 tools/mkdisk_ext2.py --out disk.img --esp-dir $(ESP_STAGE) --root-dir $(ROOT_STAGE) --disk-mb $(DISK_MB)
+	python3 tools/mkdisk_ext2.py --fs $(ROOT_FS) --out disk.img --esp-dir $(ESP_STAGE) --root-dir $(ROOT_STAGE) --disk-mb $(DISK_MB)
 endif
 
 # ---------------------------------------------------------------------------
@@ -3884,12 +3906,23 @@ $(MEMFD_TEST): src/host/memfd_test.c
 # cp/ext2 (docs/cp-ext2.md): the ext2 core against mke2fs/e2fsck/debugfs.
 # Host-bound (needs e2fsprogs; SKIPs cleanly without them).
 EXT2_TEST = ext2_test_host
-$(EXT2_TEST): src/host/ext2_test.c src/kernel/ext2.c src/kernel/part.c src/include/ext2.h src/include/part.h
-	$(HOST_CC) -Isrc/include -Wall -Wextra -g -O1 src/kernel/ext2.c src/kernel/part.c src/host/ext2_test.c -o $@
+$(EXT2_TEST): src/host/ext2_test.c src/kernel/ext2.c src/kernel/crc32c.c src/kernel/jbd2.c src/kernel/ext4_fsck.c src/kernel/part.c src/include/ext2.h src/include/crc32c.h src/include/jbd2.h src/include/ext4_fsck.h src/include/part.h
+	$(HOST_CC) -Isrc/include -Wall -Wextra -g -O1 src/kernel/ext2.c src/kernel/crc32c.c src/kernel/jbd2.c src/kernel/ext4_fsck.c src/kernel/part.c src/host/ext2_test.c -o $@
 ext2_test_run: $(EXT2_TEST)
 	$(HOST_RUN_EXT2) ./$(EXT2_TEST)
 host_tests_linux: ext2_test_run
+host_tests_portable: ext2_test_run
 .PHONY: ext2_test_run
+
+EXT4_FSCK_TEST = ext4_fsck_test_host
+$(EXT4_FSCK_TEST): src/host/ext4_fsck_test.c src/kernel/ext4_fsck.c src/kernel/ext2.c src/kernel/jbd2.c src/kernel/crc32c.c src/kernel/part.c src/include/ext4_fsck.h src/include/ext2.h src/include/jbd2.h src/include/crc32c.h src/include/part.h
+	$(HOST_CC) -Isrc/include -Wall -Wextra -g -O1 src/kernel/ext4_fsck.c src/kernel/ext2.c src/kernel/jbd2.c src/kernel/crc32c.c src/kernel/part.c src/host/ext4_fsck_test.c -o $@
+ext4_fsck_test_run: $(EXT4_FSCK_TEST)
+	$(HOST_RUN_EXT2) ./$(EXT4_FSCK_TEST)
+host_tests_linux: ext4_fsck_test_run
+host_tests_portable: ext4_fsck_test_run
+.PHONY: ext4_fsck_test_run
+
 HOST_RUN_EXT2 = @sh -c 'if command -v timeout >/dev/null 2>&1; then exec timeout 300 "$$@"; else exec "$$@"; fi' sh
 
 VFS_BIND_TEST = vfs_bind_test_host

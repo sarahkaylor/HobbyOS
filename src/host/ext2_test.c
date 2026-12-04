@@ -28,6 +28,8 @@
 #include <unistd.h>
 
 #include "ext2.h"
+#include "crc32c.h"
+#include "jbd2.h"
 #include "part.h"
 
 static int failures, checks;
@@ -138,8 +140,8 @@ static int mount_img(const char *img, int ro, int cache) {
 
 static void umount_img(void) {
   if (FS.mounted && !FS.ro) {
-    int r = ext2_flush(&FS);
-    CHECK(r == 0, "flush rc=%d", r);
+    int r = ext2_umount(&FS);
+    CHECK(r == 0, "umount rc=%d", r);
   }
   FS.mounted = 0;
   if (img_fd >= 0) close(img_fd);
@@ -671,7 +673,7 @@ static void scenario_write(int bs, const char *features, int cache) {
   fill(b, 9000, 8);
   CHECK(put("/EXT/tmpfile", 0, b, 9000) == 0, "tmpfile");
   uint32_t tmpi = ino_of("/EXT/tmpfile");
-  uint32_t fb_before = FS.free_blocks;
+  uint64_t fb_before = FS.free_blocks;
   ext2_iget(&FS, tmpi);
   CHECK(unlink_at("/EXT/tmpfile") == 0, "unlink open");
   CHECK(FS.free_blocks == fb_before, "blocks kept while open");
@@ -713,7 +715,8 @@ static void scenario_write(int bs, const char *features, int cache) {
     }
     CHECK(w == -ENOSPC, "ENOSPC at full (w=%lld off=%llu)", (long long)w,
           (unsigned long long)off);
-    CHECK(FS.free_blocks == 0, "free 0 at full: %u", FS.free_blocks);
+    CHECK(FS.free_blocks == 0, "free 0 at full: %llu",
+          (unsigned long long)FS.free_blocks);
     /* give it back */
     CHECK(unlink_at("/EXT/filler") == 0, "unlink filler");
     free(chunk);
@@ -1145,22 +1148,29 @@ static void scenario_corrupt(void) {
   patch_bytes(img, 1024 + 56, zero2, 2);
   CHECK(mount_img(img, 0, 32) == -EINVAL, "bad magic -> EINVAL");
 
-  /* (g) INCOMPAT_EXTENTS mounts read-only; unknown INCOMPAT (e.g. 64bit) refuses */
+  /* (g) INCOMPAT_EXTENTS mounts rw; unsupported INCOMPAT (e.g. inline_data 0x8000) refuses */
   run("cp %s %s", base, img);
   run("%s -w -R 'feature extent' %s >/dev/null 2>&1", debugfs_bin, img);
-  CHECK(mount_img(img, 0, 32) == 0 && FS.ro == 1, "INCOMPAT extent -> ro");
+  CHECK(mount_img(img, 0, 32) == 0 && FS.ro == 0, "INCOMPAT extent -> rw");
   umount_img();
   run("cp %s %s", base, img);
   {
-    uint8_t bad_incompat[4] = {0x82, 0x00, 0x00, 0x00}; /* FILETYPE | 64BIT */
+    uint8_t bad_incompat[4] = {0x02, 0x80, 0x00, 0x00}; /* FILETYPE | INLINE_DATA (0x8000) */
     patch_bytes(img, 1024 + 96, bad_incompat, 4);
   }
-  CHECK(mount_img(img, 0, 32) == -ENOTSUP, "unknown INCOMPAT 64bit -> ENOTSUP");
+  CHECK(mount_img(img, 0, 32) == -ENOTSUP, "unknown INCOMPAT inline_data -> ENOTSUP");
 
-  /* (h) unknown RO_COMPAT feature mounts read-only */
+  /* (h) supported RO_COMPAT (huge_file) mounts rw; unknown RO_COMPAT mounts read-only */
   run("cp %s %s", base, img);
   run("%s -w -R 'feature huge_file' %s >/dev/null 2>&1", debugfs_bin, img);
-  CHECK(mount_img(img, 0, 32) == 0 && FS.ro == 1, "RO_COMPAT huge_file -> ro");
+  CHECK(mount_img(img, 0, 32) == 0 && FS.ro == 0, "RO_COMPAT huge_file -> rw");
+  umount_img();
+  run("cp %s %s", base, img);
+  {
+    uint8_t bad_ro[4] = {0x03, 0x20, 0x00, 0x00}; /* SPARSE_SUPER | LARGE_FILE | PROJECT (0x2000) */
+    patch_bytes(img, 1024 + 100, bad_ro, 4);
+  }
+  CHECK(mount_img(img, 0, 32) == 0 && FS.ro == 1, "unknown RO_COMPAT project -> ro");
   CHECK(ino_of("/EXT/file") != 0, "ro mount still reads");
   CHECK(put("/EXT/newfile", 0, buf, 1) == -EROFS, "ro create -> EROFS");
   umount_img();
@@ -1194,7 +1204,7 @@ static void scenario_corrupt(void) {
     }
     if (ind) patch_bytes(img, (uint64_t)ind * 4096, g, 4096);
     CHECK(mount_img(img, 0, 32) == 0, "mount (k)");
-    uint32_t fb = FS.free_blocks;
+    uint64_t fb = FS.free_blocks;
     uint32_t fi = ino_of("/EXT/file");
     CHECK(ext2_read(&FS, fi, 20 * 4096, buf, 4096) == -EIO, "garbage IND read");
     CHECK(ext2_truncate(&FS, fi, 0) == -EIO, "garbage IND truncate -> EIO");
@@ -1672,7 +1682,7 @@ static void scenario_ext4_extents_synth(void) {
   fs.alloc_buf = host_alloc;
   fs.cache_cap = 32;
   CHECK(ext2_mount(&fs, &dev, 0) == 0, "ext4 synth mount");
-  CHECK(fs.ro == 1, "ext4 extents mounts read-only");
+  CHECK(fs.ro == 0, "ext4 extents mounts read-write");
 
   struct ext2_res res;
   CHECK(ext2_resolve(&fs, "/EXT", "/EXT/ext4.dat", 0, &res) == 0, "resolve ext4.dat");
@@ -1682,16 +1692,1049 @@ static void scenario_ext4_extents_synth(void) {
   CHECK(buf[4096] == 0 && buf[8191] == 0, "sparse hole zeros");
   CHECK(buf[8192] == 0 && buf[12287] == 0, "unwritten extent zeros");
   CHECK(buf[12288] == 'Y' && buf[16383] == 'Y', "extent 2 data");
-  CHECK(ext2_write(&fs, res.ino, 0, "Z", 1) == -EROFS, "ext4 write refused");
+  /* Write into unwritten block 2 and read back. */
+  CHECK(ext2_write(&fs, res.ino, 8192 + 100, "UNWRIT", 6) == 6, "write unwritten block");
+  CHECK(ext2_read(&fs, res.ino, 8192, buf, 4096) == 4096, "read converted block");
+  CHECK(buf[0] == 0 && memcmp(buf + 100, "UNWRIT", 6) == 0 && buf[4095] == 0,
+        "unwritten block zero-padded around write");
+  CHECK(ext2_umount(&fs) == 0, "ext4 synth umount");
+
+  /* force_ro refuses writes */
+  memset(&fs, 0, sizeof fs);
+  fs.now = host_now; fs.alloc_buf = host_alloc; fs.cache_cap = 32;
+  CHECK(ext2_mount(&fs, &dev, 1) == 0 && fs.ro == 1, "ext4 force_ro mount");
+  CHECK(ext2_write(&fs, res.ino, 0, "Z", 1) == -EROFS, "ext4 ro write refused");
 
   /* Corrupt magic -> -EIO */
   h_wr16(lh + 0, 0x1234u);
-  fs.cache[0].valid = 0; /* force re-read through cache? mount fresh */
   memset(&fs, 0, sizeof fs);
   fs.now = host_now; fs.alloc_buf = host_alloc; fs.cache_cap = 32;
   CHECK(ext2_mount(&fs, &dev, 0) == 0, "remount corrupt");
   CHECK(ext2_read(&fs, 11, 0, buf, 4096) == -EIO, "corrupt extent magic -> EIO");
   free(img);
+}
+
+static void h_wr_be32(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)(v >> 24);
+  p[1] = (uint8_t)(v >> 16);
+  p[2] = (uint8_t)(v >> 8);
+  p[3] = (uint8_t)v;
+}
+
+static uint32_t h_rd32(const uint8_t *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+         ((uint32_t)p[3] << 24);
+}
+
+static uint16_t h_rd16(const uint8_t *p) {
+  return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static void h_format_ext4_csum(uint8_t *img, uint32_t nblks, uint32_t bs,
+                               int with_journal) {
+  memset(img, 0, (size_t)nblks * bs);
+  uint32_t bpg = 8u * bs;
+  uint32_t groups = (nblks - (bs == 1024 ? 1u : 0u) + bpg - 1u) / bpg;
+  if (groups == 0) groups = 1;
+  uint32_t ipg = 128u;
+  uint32_t isz = 256u;
+  uint32_t itb = (ipg * isz + bs - 1u) / bs;
+  uint32_t fdb = (bs == 1024u) ? 1u : 0u;
+  uint32_t gdt_blk = fdb + 1u;
+  uint32_t desc_sz = 64u;
+  uint32_t gdt_blks = (groups * desc_sz + bs - 1u) / bs;
+  uint32_t sb_off = 1024u;
+  uint8_t *sb = img + sb_off;
+
+  uint8_t uuid[16] = {0x10,0x20,0x30,0x40,0x50,0x60,0x47,0x80,
+                      0x90,0xA0,0xB0,0xC0,0xD0,0xE0,0xF0,0x01};
+  memcpy(sb + 0x68, uuid, 16);
+  uint32_t seed = ext4_crc32c(~0u, uuid, 16);
+
+  uint32_t meta_end = gdt_blk + gdt_blks;
+  uint32_t total_used = 0;
+  /* Compute per-group metadata placement */
+  uint32_t bbm_blk[8], ibm_blk[8], itab_blk[8];
+  for (uint32_t g = 0; g < groups; g++) {
+    uint32_t gstart = fdb + g * bpg;
+    uint32_t base = (g == 0) ? meta_end : gstart;
+    bbm_blk[g] = base;
+    ibm_blk[g] = base + 1u;
+    itab_blk[g] = base + 2u;
+    if (g == 0) {
+      /* reserve root dir block + optional 32-block journal */
+      uint32_t root_blk = itab_blk[0] + itb;
+      uint32_t used0 = (root_blk - fdb) + 1u + (with_journal ? 32u : 0u);
+      total_used += used0;
+    } else {
+      total_used += 2u + itb;
+    }
+  }
+
+  h_wr32(sb + 0x00, groups * ipg);
+  h_wr32(sb + 0x04, nblks);
+  h_wr32(sb + 0x08, 0);
+  h_wr32(sb + 0x0C, nblks - fdb - total_used);
+  h_wr32(sb + 0x10, groups * ipg - 10u);
+  h_wr32(sb + 0x14, fdb);
+  h_wr32(sb + 0x18, bs == 1024 ? 0u : (bs == 2048 ? 1u : 2u));
+  h_wr32(sb + 0x20, bpg);
+  h_wr32(sb + 0x28, ipg);
+  h_wr16(sb + 0x38, 0xEF53u);
+  h_wr16(sb + 0x3A, EXT2_VALID_FS);
+  h_wr32(sb + 0x4C, 1);
+  h_wr32(sb + 0x54, 11);
+  h_wr16(sb + 0x58, (uint16_t)isz);
+  h_wr32(sb + 0x5C, with_journal ? EXT3_FEATURE_COMPAT_HAS_JOURNAL : 0u);
+  h_wr32(sb + 0x60, EXT2_FEATURE_INCOMPAT_FILETYPE |
+                        EXT4_FEATURE_INCOMPAT_EXTENTS |
+                        EXT4_FEATURE_INCOMPAT_64BIT |
+                        EXT4_FEATURE_INCOMPAT_FLEX_BG);
+  h_wr32(sb + 0x64, EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER |
+                        EXT2_FEATURE_RO_COMPAT_LARGE_FILE |
+                        EXT4_FEATURE_RO_COMPAT_HUGE_FILE |
+                        EXT4_FEATURE_RO_COMPAT_DIR_NLINK |
+                        EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE |
+                        EXT4_FEATURE_RO_COMPAT_METADATA_CSUM);
+  h_wr16(sb + 0xFE, (uint16_t)desc_sz);
+  h_wr16(sb + 0x15C, 32);
+  h_wr16(sb + 0x15E, 32);
+  sb[0x175] = 1; /* crc32c */
+
+  uint32_t root_blk = itab_blk[0] + itb;
+  uint32_t j_start_blk = root_blk + 1u;
+
+  for (uint32_t g = 0; g < groups; g++) {
+    uint32_t gstart = fdb + g * bpg;
+    uint32_t gnblks = (nblks - gstart < bpg) ? (nblks - gstart) : bpg;
+    uint8_t *bbm = img + bbm_blk[g] * bs;
+    uint8_t *ibm = img + ibm_blk[g] * bs;
+    uint32_t used_here;
+    if (g == 0) {
+      used_here = (root_blk - fdb) + 1u + (with_journal ? 32u : 0u);
+      for (uint32_t b = 0; b < used_here; b++) bbm[b >> 3] |= (uint8_t)(1u << (b & 7));
+      for (uint32_t b = gnblks; b < 8u * bs; b++) bbm[b >> 3] |= (uint8_t)(1u << (b & 7));
+      ibm[0] = 0xFF; ibm[1] = 0x03; /* inodes 1..10 reserved */
+    } else {
+      /* Leave group > 0 marked UNINIT to test UNINIT initialization! */
+      used_here = 2u + itb;
+    }
+
+    uint8_t *gd = img + gdt_blk * bs + g * desc_sz;
+    h_wr32(gd + 0x00, bbm_blk[g]);
+    h_wr32(gd + 0x04, ibm_blk[g]);
+    h_wr32(gd + 0x08, itab_blk[g]);
+    h_wr16(gd + 0x0C, (uint16_t)(gnblks - used_here));
+    h_wr16(gd + 0x0E, (uint16_t)(g == 0 ? (ipg - 10u) : ipg));
+    h_wr16(gd + 0x10, g == 0 ? 1u : 0u);
+    h_wr16(gd + 0x12, g == 0 ? EXT4_BG_INODE_ZEROED
+                             : (EXT4_BG_INODE_UNINIT | EXT4_BG_BLOCK_UNINIT));
+    h_wr16(gd + 0x1C, g == 0 ? (ipg - 10u) : ipg);
+    uint32_t bc = ext4_crc32c(seed, bbm, bpg / 8u);
+    uint32_t ic = ext4_crc32c(seed, ibm, ipg / 8u);
+    h_wr16(gd + 0x18, (uint16_t)(bc & 0xFFFFu));
+    h_wr16(gd + 0x38, (uint16_t)(bc >> 16));
+    h_wr16(gd + 0x1A, (uint16_t)(ic & 0xFFFFu));
+    h_wr16(gd + 0x3A, (uint16_t)(ic >> 16));
+  }
+
+  /* Root inode 2 */
+  uint8_t *r = img + itab_blk[0] * bs + isz;
+  h_wr16(r + 0, EXT2_S_IFDIR | 0755u);
+  h_wr32(r + 4, bs);
+  h_wr16(r + 26, 2);
+  h_wr32(r + 28, bs / 512u);
+  h_wr32(r + 32, EXT4_EXTENTS_FL);
+  h_wr16(r + 40, EXT4_EXT_MAGIC);
+  h_wr16(r + 42, 1);
+  h_wr16(r + 44, 4);
+  h_wr16(r + 46, 0);
+  h_wr32(r + 52, 0);
+  h_wr16(r + 56, 1);
+  h_wr32(r + 60, root_blk);
+  h_wr32(r + 0x64, 1);
+  h_wr16(r + 0x80, 32);
+
+  /* Root dir block with ext4_dir_entry_tail */
+  uint8_t *d = img + root_blk * bs;
+  h_wr32(d + 0, 2); h_wr16(d + 4, 12); d[6] = 1; d[7] = EXT2_FT_DIR; d[8] = '.';
+  h_wr32(d + 12, 2); h_wr16(d + 16, (uint16_t)(bs - 24u));
+  d[18] = 2; d[19] = EXT2_FT_DIR; d[20] = '.'; d[21] = '.';
+  uint8_t *dt = d + bs - 12u;
+  h_wr16(dt + 4, 12); dt[7] = EXT4_FT_DIR_CSUM;
+  uint8_t le[8];
+  h_wr32(le + 0, 2); h_wr32(le + 4, 1);
+  uint32_t dcrc = ext4_crc32c(seed, le, 8);
+  dcrc = ext4_crc32c(dcrc, d, bs - 12u);
+  h_wr32(dt + 8, dcrc);
+
+  /* Journal inode 8 (32 blocks) */
+  if (with_journal) {
+    uint8_t *ji = img + itab_blk[0] * bs + 7u * isz;
+    h_wr16(ji + 0, EXT2_S_IFREG | 0600u);
+    h_wr32(ji + 4, 32u * bs);
+    h_wr16(ji + 26, 1);
+    h_wr32(ji + 28, 32u * (bs / 512u));
+    h_wr32(ji + 32, EXT4_EXTENTS_FL);
+    h_wr16(ji + 40, EXT4_EXT_MAGIC);
+    h_wr16(ji + 42, 1);
+    h_wr16(ji + 44, 4);
+    h_wr16(ji + 46, 0);
+    h_wr32(ji + 52, 0);
+    h_wr16(ji + 56, 32);
+    h_wr32(ji + 60, j_start_blk);
+    h_wr32(ji + 0x64, 1);
+    h_wr16(ji + 0x80, 32);
+
+    uint8_t *jsb = img + j_start_blk * bs;
+    h_wr_be32(jsb + 0x00, JBD2_MAGIC_NUMBER);
+    h_wr_be32(jsb + 0x04, JBD2_SUPERBLOCK_V2);
+    h_wr_be32(jsb + 0x08, 1);
+    h_wr_be32(jsb + 0x0C, bs);
+    h_wr_be32(jsb + 0x10, 32);
+    h_wr_be32(jsb + 0x14, 1);
+    h_wr_be32(jsb + 0x18, 1); /* s_sequence */
+    h_wr_be32(jsb + 0x1C, 0); /* s_start */
+    h_wr_be32(jsb + 0x24, 0);
+    h_wr_be32(jsb + 0x28, JBD2_FEATURE_INCOMPAT_REVOKE |
+                              JBD2_FEATURE_INCOMPAT_64BIT |
+                              JBD2_FEATURE_INCOMPAT_CSUM_V3);
+    memcpy(jsb + 0x30, uuid, 16);
+    h_wr_be32(jsb + 0x40, 1);
+    jsb[0x50] = JBD2_CRC32C_CHKSUM;
+    h_wr_be32(jsb + 0xFC, ext4_crc32c(~0u, jsb, 1024));
+  }
+
+  /* Finalize inode & GDT & SB checksums */
+  for (uint32_t g = 0; g < groups; g++) {
+    uint8_t *gd = img + gdt_blk * bs + g * desc_sz;
+    uint8_t g_le[4], z2[2] = {0, 0};
+    h_wr32(g_le, g);
+    uint32_t c = ext4_crc32c(seed, g_le, 4);
+    c = ext4_crc32c(c, gd, 0x1Eu);
+    c = ext4_crc32c(c, z2, 2);
+    c = ext4_crc32c(c, gd + 0x20u, desc_sz - 0x20u);
+    h_wr16(gd + 0x1E, (uint16_t)(c & 0xFFFFu));
+  }
+  h_wr32(sb + 0x3FCu, ext4_crc32c(~0u, sb, 0x3FCu));
+}
+
+static void scenario_crc32c(void) {
+  printf("scenario crc32c\n");
+  uint32_t c0 = ext4_crc32c(~0u, "123456789", 9);
+  CHECK((~c0) == 0xE3069283u, "RFC3720 test vector ~0x%08x", c0);
+  uint32_t c1 = ext4_crc32c(~0u, "1234", 4);
+  c1 = ext4_crc32c(c1, "56789", 5);
+  CHECK(c1 == c0, "incremental crc32c matches");
+  CHECK(ext4_crc32c(0x12345678u, "abc", 0) == 0x12345678u, "len=0 preserves crc");
+}
+
+static void scenario_ext4_rw_synth(void) {
+  printf("scenario ext4_rw_synth (64bit, metadata_csum, extent split/coalesce/trunc, UNINIT)\n");
+  /* Use 1 KiB blocks with 12000 blocks -> 2 groups (group 1 starts UNINIT!),
+   * and external extent node eh_max = 84 so 360 extents reach depth = 2! */
+  uint32_t bs = 1024u;
+  uint32_t nblks = 12000u;
+  uint8_t *img = calloc(nblks, bs);
+  CHECK(img != 0, "calloc ext4 synth");
+  if (!img) return;
+  h_format_ext4_csum(img, nblks, bs, 0);
+
+  struct h_ram ram = {img, (uint64_t)nblks * (bs / 512u)};
+  struct ext2_dev dev = {&ram, h_ram_read, h_ram_write, ram.nsecs, 0};
+  struct ext2_fs fs;
+  memset(&fs, 0, sizeof fs);
+  fs.now = host_now;
+  fs.alloc_buf = host_alloc;
+  fs.cache_cap = 256;
+
+  CHECK(ext2_mount(&fs, &dev, 0) == 0, "ext4 csum mount");
+  CHECK(fs.ro == 0 && fs.is_ext4 == 1 && fs.is_64bit == 1 &&
+            fs.has_csum == 1 && fs.desc_size == 64,
+        "ext4 flags active");
+  char desc[256];
+  ext2_describe(&fs, desc, sizeof desc);
+  CHECK(strstr(desc, "ext4") && strstr(desc, "extents") &&
+            strstr(desc, "64bit") && strstr(desc, "metadata_csum"),
+        "describe: %s", desc);
+
+  /* Create dir + file + fast & slow symlinks */
+  uint32_t dino = 0, fino = 0, sl_fast = 0, sl_slow = 0;
+  CHECK(ext2_mkdir(&fs, EXT2_ROOT_INO, "dir", 3, 0755, &dino) == 0, "mkdir");
+  CHECK(ext2_create(&fs, dino, "frag.bin", 8, 0644, &fino) == 0, "create frag");
+  CHECK(ext2_symlink(&fs, dino, "fast", 4, "frag.bin", 8, &sl_fast) == 0,
+        "fast symlink");
+  char long_t[80];
+  memset(long_t, 's', 79);
+  long_t[79] = '\0';
+  CHECK(ext2_symlink(&fs, dino, "slow", 4, long_t, 79, &sl_slow) == 0,
+        "slow symlink");
+  char rlink[128];
+  CHECK(ext2_readlink(&fs, sl_fast, rlink, sizeof rlink) == 8 &&
+            memcmp(rlink, "frag.bin", 8) == 0,
+        "readlink fast");
+  CHECK(ext2_readlink(&fs, sl_slow, rlink, sizeof rlink) == 79 &&
+            memcmp(rlink, long_t, 79) == 0,
+        "readlink slow");
+
+  /* Fragmented write: 360 alternating blocks (lblk 0,2,4..718)
+   * forcing root split (4->84) AND leaf splits (4*84=336 -> depth=2!). */
+  uint8_t blk_pat[1024];
+  for (uint32_t i = 0; i < 360u; i++) {
+    memset(blk_pat, (int)(0x30u + (i & 0x3Fu)), bs);
+    blk_pat[0] = (uint8_t)(i & 0xFFu);
+    blk_pat[1] = (uint8_t)(i >> 8);
+    CHECK(ext2_write(&fs, fino, (uint64_t)(i * 2u) * bs, blk_pat, bs) == (int64_t)bs,
+          "frag write %u", i);
+  }
+  for (uint32_t i = 0; i < 360u; i++) {
+    uint8_t got[1024], hole[1024], z[1024];
+    memset(z, 0, sizeof z);
+    CHECK(ext2_read(&fs, fino, (uint64_t)(i * 2u) * bs, got, bs) == (int64_t)bs,
+          "frag read %u", i);
+    CHECK(got[0] == (uint8_t)(i & 0xFFu) && got[1] == (uint8_t)(i >> 8) &&
+              got[100] == (uint8_t)(0x30u + (i & 0x3Fu)),
+          "frag verify %u", i);
+    if (i < 359u) {
+      CHECK(ext2_read(&fs, fino, (uint64_t)(i * 2u + 1u) * bs, hole, bs) == (int64_t)bs,
+            "hole read %u", i);
+      CHECK(memcmp(hole, z, bs) == 0, "hole zero %u", i);
+    }
+  }
+
+  /* Contiguous file: verify coalescing keeps eh_entries == 1 */
+  uint32_t cino = 0;
+  CHECK(ext2_create(&fs, dino, "contig", 6, 0644, &cino) == 0, "create contig");
+  uint8_t *cbuf = malloc(16u * bs);
+  fill(cbuf, 16u * bs, 99);
+  CHECK(ext2_write(&fs, cino, 0, cbuf, 16u * bs) == (int64_t)(16u * bs),
+        "write contig");
+
+  /* Force allocations in group 1 (initially INODE_UNINIT | BLOCK_UNINIT) by
+   * creating >128 files across groups AND spilling block alloc into group 1. */
+  for (int i = 0; i < 130; i++) {
+    char nm[32];
+    uint32_t xi = 0;
+    snprintf(nm, sizeof nm, "u%03d", i);
+    CHECK(ext2_create(&fs, dino, nm, (int)strlen(nm), 0644, &xi) == 0,
+          "create u%03d", i);
+  }
+  {
+    uint32_t sp_ino = 0;
+    CHECK(ext2_create(&fs, dino, "spill", 5, 0644, &sp_ino) == 0, "create spill");
+    uint8_t *spb = calloc(8200u, bs);
+    CHECK(ext2_write(&fs, sp_ino, 0, spb, (uint64_t)8200u * bs) ==
+              (int64_t)8200u * bs,
+          "write spill across groups");
+    free(spb);
+  }
+
+  /* Verify depth reached 2 before truncate */
+  uint32_t itab0 = h_rd32(img + 2u * bs + 8u);
+  {
+    struct ext2_stat st_f;
+    CHECK(ext2_stat(&fs, fino, &st_f) == 0, "stat fino");
+    CHECK(ext2_flush(&fs) == 0, "flush depth2");
+    uint8_t *f_in = img + itab0 * bs + ((fino - 1u) * 256u);
+    CHECK(h_rd16(f_in + 40) == EXT4_EXT_MAGIC && h_rd16(f_in + 46) == 2u,
+          "extent tree reached depth=2 (got %u)", h_rd16(f_in + 46));
+  }
+  /* Partial truncate + truncate to 0 frees all blocks */
+  struct ext2_stat st_before, st_after;
+  CHECK(ext2_stat(&fs, fino, &st_before) == 0 && st_before.blocks > 400u,
+        "frag blocks=%llu", (unsigned long long)st_before.blocks);
+  CHECK(ext2_truncate(&fs, fino, 100u * bs) == 0, "partial trunc");
+  CHECK(ext2_truncate(&fs, fino, 0) == 0, "full trunc");
+  CHECK(ext2_stat(&fs, fino, &st_after) == 0 && st_after.blocks == 0 &&
+            st_after.size == 0,
+        "full trunc freed all blocks");
+
+  CHECK(ext2_umount(&fs) == 0, "ext4 umount");
+
+  /* Verify on-disk metadata: SB checksum, group 1 UNINIT cleared, inode
+   * extra_isize == 32 & csum, dir tail 0xDE. */
+  CHECK(h_rd32(img + 1024u + 0x3FCu) ==
+            ext4_crc32c(~0u, img + 1024u, 0x3FCu),
+        "sb csum valid");
+  uint8_t *gd1 = img + 2u * bs + 64u;
+  CHECK((h_rd16(gd1 + 0x12) & (EXT4_BG_INODE_UNINIT | EXT4_BG_BLOCK_UNINIT)) == 0,
+        "group 1 UNINIT flags cleared");
+  uint8_t *c_in = img + itab0 * bs + ((cino - 1u) * 256u);
+  CHECK(h_rd16(c_in + 0x80u) == 32u, "i_extra_isize == 32");
+  CHECK(h_rd16(c_in + 40) == EXT4_EXT_MAGIC && h_rd16(c_in + 42) == 1u &&
+            h_rd16(c_in + 46) == 0u,
+        "contig extent coalesced to 1 entry");
+  /* Verify slow symlink has EXT4_EXTENTS_FL and fast symlink does not */
+  uint8_t *fsl_in = img + itab0 * bs + ((sl_fast - 1u) * 256u);
+  uint8_t *ssl_in = img + itab0 * bs + ((sl_slow - 1u) * 256u);
+  CHECK((h_rd32(fsl_in + 32) & EXT4_EXTENTS_FL) == 0, "fast symlink no extents");
+  CHECK((h_rd32(ssl_in + 32) & EXT4_EXTENTS_FL) != 0, "slow symlink has extents");
+
+  /* Test EXT2_INDEX_FL linearization on METADATA_CSUM dir:
+   * Set EXT2_INDEX_FL on a fresh subdir and clear the 12-byte tail on block 0
+   * (giving the last dirent rec_len up to bs), then remount and add an entry ->
+   * verify EXT2_INDEX_FL cleared and valid 0xDE tail checksum restored. */
+  {
+    /* Write a clean 1-block dx_root-like block 0 on a fresh subdir */
+    memset(&fs, 0, sizeof fs);
+    fs.now = host_now; fs.alloc_buf = host_alloc; fs.cache_cap = 64;
+    CHECK(ext2_mount(&fs, &dev, 0) == 0, "remount for dir_index");
+    uint32_t hino = 0;
+    CHECK(ext2_mkdir(&fs, EXT2_ROOT_INO, "ht_csum", 7, 0755, &hino) == 0, "mkdir ht_csum");
+    CHECK(ext2_umount(&fs) == 0, "umount before patch");
+    uint32_t h_g = (hino - 1u) / 128u;
+    uint32_t h_idx = (hino - 1u) % 128u;
+    uint32_t h_itab = h_rd32(img + 2u * bs + h_g * 64u + 8u);
+    uint8_t *h_in = img + h_itab * bs + h_idx * 256u;
+    uint32_t h_blk = h_rd32(h_in + 60);
+    h_wr32(h_in + 32, h_rd32(h_in + 32) | EXT2_INDEX_FL);
+    uint8_t *hb = img + h_blk * bs;
+    h_wr16(hb + 16, (uint16_t)(bs - 12u)); /* simulate dx_root '..' spanning bs */
+    memset(hb + bs - 12u, 0, 12);
+
+    memset(&fs, 0, sizeof fs);
+    fs.now = host_now; fs.alloc_buf = host_alloc; fs.cache_cap = 64;
+    CHECK(ext2_mount(&fs, &dev, 0) == 0, "remount ht_csum");
+    uint32_t f2 = 0;
+    CHECK(ext2_create(&fs, hino, "z1", 2, 0644, &f2) == 0, "create in ht_csum");
+    CHECK(ext2_umount(&fs) == 0, "umount ht_csum");
+    CHECK((h_rd32(h_in + 32) & EXT2_INDEX_FL) == 0, "INDEX_FL cleared");
+    CHECK(h_rd32(hb + bs - 12u) == 0 && h_rd16(hb + bs - 8u) == 12u &&
+              hb[bs - 5u] == EXT4_FT_DIR_CSUM,
+          "dir tail restored after INDEX_FL clear");
+    uint8_t le[8];
+    h_wr32(le + 0, hino);
+    h_wr32(le + 4, h_rd32(h_in + 0x64u));
+    uint32_t seed = ext4_crc32c(~0u, img + 1024u + 0x68u, 16);
+    uint32_t exp_c = ext4_crc32c(ext4_crc32c(seed, le, 8), hb, bs - 12u);
+    CHECK(h_rd32(hb + bs - 4u) == exp_c, "dir tail checksum exact after INDEX_FL clear");
+  }
+
+  /* Unknown INCOMPAT -> -ENOTSUP; unknown RO_COMPAT -> mounts ro */
+  h_wr32(img + 1024u + 0x60u, h_rd32(img + 1024u + 0x60u) | 0x8000u);
+  h_wr32(img + 1024u + 0x3FCu, ext4_crc32c(~0u, img + 1024u, 0x3FCu));
+  memset(&fs, 0, sizeof fs);
+  fs.now = host_now; fs.alloc_buf = host_alloc; fs.cache_cap = 64;
+  CHECK(ext2_mount(&fs, &dev, 0) == -ENOTSUP, "unknown incompat -> ENOTSUP");
+  h_wr32(img + 1024u + 0x60u, h_rd32(img + 1024u + 0x60u) & ~0x8000u);
+  h_wr32(img + 1024u + 0x64u, h_rd32(img + 1024u + 0x64u) | 0x2000u);
+  memset(&fs, 0, sizeof fs);
+  fs.now = host_now; fs.alloc_buf = host_alloc; fs.cache_cap = 64;
+  CHECK(ext2_mount(&fs, &dev, 0) == 0 && fs.ro == 1, "unknown ro_compat -> ro");
+
+  free(cbuf);
+  free(img);
+}
+
+static void scenario_jbd2_synth(void) {
+  printf("scenario jbd2_synth (commit, umount, ESCAPE/REVOKE/CSUM_V3 replay)\n");
+  uint32_t bs = 4096u;
+  uint32_t nblks = 256u;
+  uint8_t *img = calloc(nblks, bs);
+  CHECK(img != 0, "calloc jbd2 synth");
+  if (!img) return;
+  h_format_ext4_csum(img, nblks, bs, 1);
+
+  struct h_ram ram = {img, (uint64_t)nblks * 8u};
+  struct ext2_dev dev = {&ram, h_ram_read, h_ram_write, ram.nsecs, 0};
+  struct ext2_fs fs;
+  memset(&fs, 0, sizeof fs);
+  fs.now = host_now; fs.alloc_buf = host_alloc; fs.cache_cap = 64;
+
+  CHECK(ext2_mount(&fs, &dev, 0) == 0, "jbd2 mount");
+  CHECK(fs.j_active == 1 && (fs.feat_incompat & EXT4_FEATURE_INCOMPAT_RECOVER),
+        "journal active + RECOVER set while mounted");
+
+  uint32_t fino = 0;
+  CHECK(ext2_create(&fs, EXT2_ROOT_INO, "j.txt", 5, 0644, &fino) == 0, "create j.txt");
+  CHECK(ext2_write(&fs, fino, 0, "journaled-payload", 17) == 17, "write j.txt");
+  CHECK(ext2_flush(&fs) == 0, "jbd2 flush");
+  CHECK(ext2_umount(&fs) == 0, "jbd2 umount");
+  CHECK((h_rd32(img + 1024u + 0x60u) & EXT4_FEATURE_INCOMPAT_RECOVER) == 0,
+        "RECOVER cleared on umount");
+  CHECK((h_rd16(img + 1024u + 0x3Au) & EXT2_VALID_FS) != 0,
+        "VALID_FS set on umount");
+
+  /* Now craft a crash journal with:
+   *  - txn seq=2: block homeX with JBD2_MAGIC_NUMBER prefix (ESCAPE!) + block homeY
+   *  - txn seq=3: REVOKE block homeY + block homeZ
+   *  - txn seq=4: incomplete (no commit block) writing garbage to homeZ */
+  memset(&fs, 0, sizeof fs);
+  fs.now = host_now; fs.alloc_buf = host_alloc; fs.cache_cap = 64;
+  CHECK(ext2_open_raw(&fs, &dev) == 0, "open_raw");
+  struct jbd2_sb jsb;
+  CHECK(jbd2_read_sb(&fs, &jsb) == 0, "read jsb");
+  uint64_t j0 = 0;
+  CHECK(ext2_bmap_blk(&fs, EXT4_JOURNAL_INO, 0, &j0) == 0 && j0 != 0, "bmap j0");
+  uint32_t next_seq = jsb.sequence;
+  uint32_t seed = jsb.csum_seed;
+
+  uint64_t homeX = 200u, homeY = 201u, homeZ = 202u;
+  memset(img + homeX * bs, 0x11, bs);
+  memset(img + homeY * bs, 0x22, bs);
+  memset(img + homeZ * bs, 0x33, bs);
+
+  uint8_t *jmem = img + j0 * bs;
+  /* Helper payloads */
+  uint8_t payX[4096], payY[4096], payZ[4096], payBad[4096];
+  memset(payX, 0xAA, bs);
+  h_wr_be32(payX, JBD2_MAGIC_NUMBER); /* triggers JBD2_FLAG_ESCAPE */
+  memset(payY, 0xBB, bs);
+  memset(payZ, 0xCC, bs);
+  memset(payBad, 0xEE, bs);
+
+  /* Txn 1 (seq = next_seq): jblk 1=desc, 2=X(escaped), 3=Y, 4=commit */
+  {
+    uint8_t *d = jmem + 1u * bs;
+    memset(d, 0, bs);
+    h_wr_be32(d + 0, JBD2_MAGIC_NUMBER);
+    h_wr_be32(d + 4, JBD2_DESCRIPTOR_BLOCK);
+    h_wr_be32(d + 8, next_seq);
+    uint8_t seq_be[4];
+    h_wr_be32(seq_be, next_seq);
+    /* tag 0: homeX with ESCAPE */
+    h_wr_be32(d + 12 + 0, (uint32_t)homeX);
+    h_wr_be32(d + 12 + 4, JBD2_FLAG_SAME_UUID | JBD2_FLAG_ESCAPE);
+    h_wr_be32(d + 12 + 8, 0);
+    h_wr_be32(d + 12 + 12, ext4_crc32c(ext4_crc32c(seed, seq_be, 4), payX, bs));
+    /* tag 1: homeY with LAST_TAG */
+    h_wr_be32(d + 28 + 0, (uint32_t)homeY);
+    h_wr_be32(d + 28 + 4, JBD2_FLAG_SAME_UUID | JBD2_FLAG_LAST_TAG);
+    h_wr_be32(d + 28 + 8, 0);
+    h_wr_be32(d + 28 + 12, ext4_crc32c(ext4_crc32c(seed, seq_be, 4), payY, bs));
+    uint8_t z4[4] = {0, 0, 0, 0};
+    h_wr_be32(d + bs - 4, ext4_crc32c(ext4_crc32c(seed, d, bs - 4), z4, 4));
+
+    memcpy(jmem + 2u * bs, payX, bs);
+    jmem[2u * bs + 0] = jmem[2u * bs + 1] = jmem[2u * bs + 2] = jmem[2u * bs + 3] = 0;
+    memcpy(jmem + 3u * bs, payY, bs);
+
+    uint8_t *cm = jmem + 4u * bs;
+    memset(cm, 0, bs);
+    h_wr_be32(cm + 0, JBD2_MAGIC_NUMBER);
+    h_wr_be32(cm + 4, JBD2_COMMIT_BLOCK);
+    h_wr_be32(cm + 8, next_seq);
+    uint32_t cc = ext4_crc32c(seed, cm, 0x10);
+    cc = ext4_crc32c(cc, z4, 4);
+    cc = ext4_crc32c(cc, cm + 0x14, bs - 0x14);
+    h_wr_be32(cm + 0x10, cc);
+  }
+
+  /* Txn 2 (seq = next_seq + 1): jblk 5=revoke(homeY), 6=desc(homeZ), 7=Z, 8=commit */
+  {
+    uint32_t s2 = next_seq + 1u;
+    uint8_t seq_be[4], z4[4] = {0, 0, 0, 0};
+    h_wr_be32(seq_be, s2);
+    uint8_t *rv = jmem + 5u * bs;
+    memset(rv, 0, bs);
+    h_wr_be32(rv + 0, JBD2_MAGIC_NUMBER);
+    h_wr_be32(rv + 4, JBD2_REVOKE_BLOCK);
+    h_wr_be32(rv + 8, s2);
+    h_wr_be32(rv + 12, 24u);
+    h_wr_be32(rv + 16, 0);
+    h_wr_be32(rv + 20, (uint32_t)homeY);
+    h_wr_be32(rv + bs - 4, ext4_crc32c(ext4_crc32c(seed, rv, bs - 4), z4, 4));
+
+    uint8_t *d = jmem + 6u * bs;
+    memset(d, 0, bs);
+    h_wr_be32(d + 0, JBD2_MAGIC_NUMBER);
+    h_wr_be32(d + 4, JBD2_DESCRIPTOR_BLOCK);
+    h_wr_be32(d + 8, s2);
+    h_wr_be32(d + 12 + 0, (uint32_t)homeZ);
+    h_wr_be32(d + 12 + 4, JBD2_FLAG_SAME_UUID | JBD2_FLAG_LAST_TAG);
+    h_wr_be32(d + 12 + 8, 0);
+    h_wr_be32(d + 12 + 12, ext4_crc32c(ext4_crc32c(seed, seq_be, 4), payZ, bs));
+    h_wr_be32(d + bs - 4, ext4_crc32c(ext4_crc32c(seed, d, bs - 4), z4, 4));
+
+    memcpy(jmem + 7u * bs, payZ, bs);
+
+    uint8_t *cm = jmem + 8u * bs;
+    memset(cm, 0, bs);
+    h_wr_be32(cm + 0, JBD2_MAGIC_NUMBER);
+    h_wr_be32(cm + 4, JBD2_COMMIT_BLOCK);
+    h_wr_be32(cm + 8, s2);
+    uint32_t cc = ext4_crc32c(seed, cm, 0x10);
+    cc = ext4_crc32c(cc, z4, 4);
+    cc = ext4_crc32c(cc, cm + 0x14, bs - 0x14);
+    h_wr_be32(cm + 0x10, cc);
+  }
+
+  /* Txn 3 (seq = next_seq + 2): uncommitted (no commit block) */
+  {
+    uint32_t s3 = next_seq + 2u;
+    uint8_t seq_be[4], z4[4] = {0, 0, 0, 0};
+    h_wr_be32(seq_be, s3);
+    uint8_t *d = jmem + 9u * bs;
+    memset(d, 0, bs);
+    h_wr_be32(d + 0, JBD2_MAGIC_NUMBER);
+    h_wr_be32(d + 4, JBD2_DESCRIPTOR_BLOCK);
+    h_wr_be32(d + 8, s3);
+    h_wr_be32(d + 12 + 0, (uint32_t)homeZ);
+    h_wr_be32(d + 12 + 4, JBD2_FLAG_SAME_UUID | JBD2_FLAG_LAST_TAG);
+    h_wr_be32(d + 12 + 8, 0);
+    h_wr_be32(d + 12 + 12, ext4_crc32c(ext4_crc32c(seed, seq_be, 4), payBad, bs));
+    h_wr_be32(d + bs - 4, ext4_crc32c(ext4_crc32c(seed, d, bs - 4), z4, 4));
+    memcpy(jmem + 10u * bs, payBad, bs);
+    memset(jmem + 11u * bs, 0, bs);
+  }
+
+  /* Point journal SB s_start=1 and set INCOMPAT_RECOVER */
+  h_wr_be32(jmem + 0x1C, 1u);
+  jmem[0xFC] = jmem[0xFD] = jmem[0xFE] = jmem[0xFF] = 0;
+  h_wr_be32(jmem + 0xFC, ext4_crc32c(~0u, jmem, 1024));
+  h_wr32(img + 1024u + 0x60u,
+         h_rd32(img + 1024u + 0x60u) | EXT4_FEATURE_INCOMPAT_RECOVER);
+  h_wr32(img + 1024u + 0x3FCu, ext4_crc32c(~0u, img + 1024u, 0x3FCu));
+
+  memset(&fs, 0, sizeof fs);
+  fs.now = host_now; fs.alloc_buf = host_alloc; fs.cache_cap = 64;
+  CHECK(ext2_open_raw(&fs, &dev) == 0, "open_raw before replay");
+  struct jbd2_replay_stats rst;
+  CHECK(jbd2_replay(&fs, &rst) == 0, "jbd2_replay rc=0");
+  CHECK(rst.txns_replayed == 2u, "replayed 2 txns (got %u)", rst.txns_replayed);
+  CHECK(rst.blocks_replayed == 2u, "replayed X and Z (got %u)", rst.blocks_replayed);
+  CHECK(rst.blocks_revoked == 1u, "revoked Y (got %u)", rst.blocks_revoked);
+  CHECK(memcmp(img + homeX * bs, payX, bs) == 0, "homeX unescaped magic restored");
+  CHECK(img[homeY * bs] == 0x22u, "homeY NOT overwritten (revoked)");
+  CHECK(memcmp(img + homeZ * bs, payZ, bs) == 0, "homeZ replayed, uncommitted ignored");
+  CHECK((h_rd32(img + 1024u + 0x60u) & EXT4_FEATURE_INCOMPAT_RECOVER) == 0,
+        "INCOMPAT_RECOVER cleared by replay");
+  CHECK(jbd2_read_sb(&fs, &jsb) == 0 && jsb.start == 0 &&
+            jsb.sequence == next_seq + 2u,
+        "journal s_start=0 and s_sequence bumped");
+
+  free(img);
+}
+
+struct h_interleave_ctx {
+  struct h_ram ram;
+  struct ext2_fs *peer;
+  int triggered;
+  int peer_rc;
+};
+
+static int h_interleave_read(void *ctx, uint64_t sec, void *out, uint32_t n) {
+  struct h_interleave_ctx *ic = (struct h_interleave_ctx *)ctx;
+  return h_ram_read(&ic->ram, sec, out, n);
+}
+
+static int h_interleave_write(void *ctx, uint64_t sec, const void *in,
+                              uint32_t n) {
+  struct h_interleave_ctx *ic = (struct h_interleave_ctx *)ctx;
+  if (ic->peer && !ic->triggered) {
+    ic->triggered = 1;
+    ic->peer_rc = ext2_flush(ic->peer);
+  }
+  return h_ram_write(&ic->ram, sec, in, n);
+}
+
+static void h_inode_csum_set(uint8_t *raw, uint32_t ino, uint32_t seed,
+                             uint32_t isz) {
+  static const uint8_t z2[2] = {0, 0};
+  uint8_t ino_le[4];
+  h_wr32(ino_le, ino);
+  uint32_t c = ext4_crc32c(seed, ino_le, 4);
+  c = ext4_crc32c(c, raw + 0x64u, 4);
+  c = ext4_crc32c(c, raw, 0x7Cu);
+  c = ext4_crc32c(c, z2, 2);
+  c = ext4_crc32c(c, raw + 0x7Eu, 2);
+  if (isz > 128u) {
+    uint16_t eis = h_rd16(raw + 0x80u);
+    if (eis >= 4u) {
+      c = ext4_crc32c(c, raw + 0x80u, 2);
+      c = ext4_crc32c(c, z2, 2);
+      if (isz > 0x84u) c = ext4_crc32c(c, raw + 0x84u, isz - 0x84u);
+    } else {
+      c = ext4_crc32c(c, raw + 0x80u, isz - 0x80u);
+    }
+  }
+  h_wr16(raw + 0x7Cu, (uint16_t)(c & 0xFFFFu));
+  if (isz > 128u && h_rd16(raw + 0x80u) >= 4u)
+    h_wr16(raw + 0x82u, (uint16_t)(c >> 16));
+}
+
+static void scenario_ext4_hardening_synth(void) {
+  printf("scenario ext4_hardening_synth (multi-mount flush, small-journal chunking, xattr csum, unwritten ENOSPC, RO recover warn)\n");
+  uint32_t bs = 4096u;
+  uint32_t nblks = 256u;
+
+  /* 1. Multi-mount concurrent/interleaved flush safety (both ext4 JBD2 and
+   *    non-journal ordered commit) -- catches any shared static scratch race. */
+  for (int with_j = 0; with_j <= 1; with_j++) {
+    uint8_t *imgA = calloc(nblks, bs);
+    uint8_t *imgB = calloc(nblks, bs);
+    struct ext2_fs *fsA = calloc(1, sizeof *fsA);
+    struct ext2_fs *fsB = calloc(1, sizeof *fsB);
+    CHECK(imgA && imgB && fsA && fsB, "alloc multi-mount %d", with_j);
+    if (imgA && imgB && fsA && fsB) {
+      h_format_ext4_csum(imgA, nblks, bs, with_j);
+      h_format_ext4_csum(imgB, nblks, bs, with_j);
+
+      struct h_interleave_ctx icA = {{imgA, (uint64_t)nblks * 8u}, 0, 0, -1};
+      struct h_ram ramB = {imgB, (uint64_t)nblks * 8u};
+      struct ext2_dev devA = {&icA, h_interleave_read, h_interleave_write,
+                              icA.ram.nsecs, 0};
+      struct ext2_dev devB = {&ramB, h_ram_read, h_ram_write, ramB.nsecs, 0};
+
+      fsA->now = host_now; fsA->alloc_buf = host_alloc; fsA->cache_cap = 64;
+      fsB->now = host_now; fsB->alloc_buf = host_alloc; fsB->cache_cap = 64;
+      CHECK(ext2_mount(fsA, &devA, 0) == 0, "mm mount A j=%d", with_j);
+      CHECK(ext2_mount(fsB, &devB, 0) == 0, "mm mount B j=%d", with_j);
+
+      uint32_t inA = 0, inB = 0;
+      uint8_t payA[8192], payB[8192];
+      fill(payA, sizeof payA, 111u + (uint32_t)with_j);
+      fill(payB, sizeof payB, 222u + (uint32_t)with_j);
+      CHECK(ext2_create(fsA, EXT2_ROOT_INO, "alpha.bin", 9, 0644, &inA) == 0,
+            "mm create A j=%d", with_j);
+      CHECK(ext2_write(fsA, inA, 0, payA, sizeof payA) == (int64_t)sizeof payA,
+            "mm write A j=%d", with_j);
+      CHECK(ext2_create(fsB, EXT2_ROOT_INO, "beta.bin", 8, 0644, &inB) == 0,
+            "mm create B j=%d", with_j);
+      CHECK(ext2_write(fsB, inB, 0, payB, sizeof payB) == (int64_t)sizeof payB,
+            "mm write B j=%d", with_j);
+
+      /* Trigger fsB flush mid-way through fsA's flush! */
+      icA.peer = fsB;
+      icA.triggered = 0;
+      icA.peer_rc = -1;
+      CHECK(ext2_flush(fsA) == 0, "mm interleaved flush A j=%d", with_j);
+      CHECK(icA.triggered == 1 && icA.peer_rc == 0,
+            "mm nested flush B ran cleanly inside A j=%d", with_j);
+      icA.peer = 0;
+      CHECK(ext2_umount(fsA) == 0, "mm umount A j=%d", with_j);
+      CHECK(ext2_umount(fsB) == 0, "mm umount B j=%d", with_j);
+
+      /* Remount both and verify zero cross-mount corruption */
+      memset(fsA, 0, sizeof *fsA);
+      memset(fsB, 0, sizeof *fsB);
+      fsA->now = host_now; fsA->alloc_buf = host_alloc; fsA->cache_cap = 64;
+      fsB->now = host_now; fsB->alloc_buf = host_alloc; fsB->cache_cap = 64;
+      CHECK(ext2_mount(fsA, &devA, 0) == 0, "mm remount A j=%d", with_j);
+      CHECK(ext2_mount(fsB, &devB, 0) == 0, "mm remount B j=%d", with_j);
+      uint32_t chkA = 0, chkB = 0;
+      uint8_t got[8192];
+      CHECK(ext2_lookup(fsA, EXT2_ROOT_INO, "alpha.bin", 9, &chkA) == 0 &&
+                ext2_lookup(fsA, EXT2_ROOT_INO, "beta.bin", 8, &chkB) == -ENOENT,
+            "mm A namespace intact j=%d", with_j);
+      CHECK(ext2_read(fsA, chkA, 0, got, sizeof got) == (int64_t)sizeof got &&
+                memcmp(got, payA, sizeof payA) == 0,
+            "mm A payload exact j=%d", with_j);
+      CHECK(ext2_lookup(fsB, EXT2_ROOT_INO, "beta.bin", 8, &chkB) == 0 &&
+                ext2_lookup(fsB, EXT2_ROOT_INO, "alpha.bin", 9, &chkA) == -ENOENT,
+            "mm B namespace intact j=%d", with_j);
+      CHECK(ext2_read(fsB, chkB, 0, got, sizeof got) == (int64_t)sizeof got &&
+                memcmp(got, payB, sizeof payB) == 0,
+            "mm B payload exact j=%d", with_j);
+      CHECK(ext2_umount(fsA) == 0 && ext2_umount(fsB) == 0,
+            "mm final umount j=%d", with_j);
+    }
+    free(fsA);
+    free(fsB);
+    free(imgA);
+    free(imgB);
+  }
+
+  /* 2. JBD2 chunked commit on a tiny journal (maxlen=5 -> max_txn_blks=2). */
+  {
+    uint8_t *img = calloc(nblks, bs);
+    struct ext2_fs *fs = calloc(1, sizeof *fs);
+    CHECK(img && fs, "alloc tiny-journal test");
+    if (img && fs) {
+      h_format_ext4_csum(img, nblks, bs, 1);
+      /* Locate journal block 0 (first block after root dir; for bs=4096,
+       * fdb=0 so gdt_blk=1) and shrink s_maxlen to 5 (first=1 -> j_avail=4
+       * -> max_txn_blks=2). */
+      uint32_t gdt_blk = 1u;
+      uint32_t itab0 = h_rd32(img + gdt_blk * bs + 8u);
+      uint32_t itb = (128u * 256u + bs - 1u) / bs;
+      uint32_t j0 = itab0 + itb + 1u;
+      uint8_t *jsb_raw = img + j0 * bs;
+      h_wr_be32(jsb_raw + 0x10u, 5u);
+      jsb_raw[0xFC] = jsb_raw[0xFD] = jsb_raw[0xFE] = jsb_raw[0xFF] = 0;
+      h_wr_be32(jsb_raw + 0xFCu, ext4_crc32c(~0u, jsb_raw, 1024u));
+
+      struct h_ram ram = {img, (uint64_t)nblks * 8u};
+      struct ext2_dev dev = {&ram, h_ram_read, h_ram_write, ram.nsecs, 0};
+      fs->now = host_now; fs->alloc_buf = host_alloc; fs->cache_cap = 128;
+      CHECK(ext2_mount(fs, &dev, 0) == 0, "tiny-j mount");
+      CHECK(fs->j_active == 1 && fs->j_maxlen == 5u, "tiny-j maxlen=5");
+
+      /* Create several files + dirs in one batch so nmeta > max_txn_blks (2) */
+      uint32_t seq0 = fs->j_seq;
+      for (int i = 0; i < 6; i++) {
+        char name[16];
+        snprintf(name, sizeof name, "f%d.txt", i);
+        uint32_t ino = 0;
+        CHECK(ext2_create(fs, EXT2_ROOT_INO, name, (int)strlen(name), 0644, &ino) == 0,
+              "tiny-j create %d", i);
+        char msg[32];
+        snprintf(msg, sizeof msg, "tiny-journal-file-%d", i);
+        CHECK(ext2_write(fs, ino, 0, msg, strlen(msg)) == (int64_t)strlen(msg),
+              "tiny-j write %d", i);
+      }
+      /* Force extra dirty metadata blocks (new subdir + file inside it) */
+      uint32_t d1 = 0, subf = 0;
+      CHECK(ext2_mkdir(fs, EXT2_ROOT_INO, "sub_j", 5, 0755, &d1) == 0, "tiny-j mkdir");
+      CHECK(ext2_create(fs, d1, "inner", 5, 0644, &subf) == 0, "tiny-j create inner");
+      CHECK(ext2_write(fs, subf, 0, "inside-sub", 10) == 10, "tiny-j write inner");
+      /* Dirty at least 4 distinct metadata blocks (bbm, ibm, itab, gdt, dir) */
+      CHECK(ext2_flush(fs) == 0, "tiny-j chunked flush rc=0");
+      CHECK(fs->j_seq > seq0 + 1u,
+            "tiny-j advanced j_seq across multiple chunks (%u -> %u)",
+            seq0, fs->j_seq);
+      struct jbd2_sb jsb;
+      CHECK(jbd2_read_sb(fs, &jsb) == 0 && jsb.start == 0,
+            "tiny-j clean checkpoint s_start=0");
+      CHECK(ext2_umount(fs) == 0, "tiny-j umount");
+
+      /* Remount and verify every file survived chunked commit */
+      memset(fs, 0, sizeof *fs);
+      fs->now = host_now; fs->alloc_buf = host_alloc; fs->cache_cap = 128;
+      CHECK(ext2_mount(fs, &dev, 0) == 0, "tiny-j remount");
+      for (int i = 0; i < 6; i++) {
+        char name[16], want[32], got[32] = {0};
+        snprintf(name, sizeof name, "f%d.txt", i);
+        snprintf(want, sizeof want, "tiny-journal-file-%d", i);
+        uint32_t ino = 0;
+        CHECK(ext2_lookup(fs, EXT2_ROOT_INO, name, (int)strlen(name), &ino) == 0 &&
+                  ext2_read(fs, ino, 0, got, sizeof got) == (int64_t)strlen(want) &&
+                  memcmp(got, want, strlen(want)) == 0,
+              "tiny-j verify %s", name);
+      }
+      CHECK(ext2_umount(fs) == 0, "tiny-j final umount");
+    }
+    free(fs);
+    free(img);
+  }
+
+  /* 3. Shared xattr block refcount decrement CRC32C */
+  {
+    uint8_t *img = calloc(nblks, bs);
+    struct ext2_fs *fs = calloc(1, sizeof *fs);
+    CHECK(img && fs, "alloc xattr csum test");
+    if (img && fs) {
+      h_format_ext4_csum(img, nblks, bs, 0);
+      struct h_ram ram = {img, (uint64_t)nblks * 8u};
+      struct ext2_dev dev = {&ram, h_ram_read, h_ram_write, ram.nsecs, 0};
+      fs->now = host_now; fs->alloc_buf = host_alloc; fs->cache_cap = 64;
+      CHECK(ext2_mount(fs, &dev, 0) == 0, "xattr mount");
+      uint32_t in1 = 0, in2 = 0;
+      CHECK(ext2_create(fs, EXT2_ROOT_INO, "x1", 2, 0644, &in1) == 0 &&
+                ext2_create(fs, EXT2_ROOT_INO, "x2", 2, 0644, &in2) == 0,
+            "xattr create x1 x2");
+      CHECK(ext2_umount(fs) == 0, "xattr umount 1");
+
+      /* Attach a shared xattr block (block 120) with h_refcount=2 to x1 & x2 */
+      uint32_t xblk = 120u;
+      uint32_t gdt_blk = 1u;
+      uint32_t seed = ext4_crc32c(~0u, img + 1024u + 0x68u, 16);
+      uint32_t bbm_blk = h_rd32(img + gdt_blk * bs + 0u);
+      uint32_t itab0 = h_rd32(img + gdt_blk * bs + 8u);
+      img[bbm_blk * bs + (xblk >> 3)] |= (uint8_t)(1u << (xblk & 7u));
+      uint8_t *xb = img + xblk * bs;
+      memset(xb, 0, bs);
+      h_wr32(xb + 0x00u, 0xEA020000u); /* h_magic */
+      h_wr32(xb + 0x04u, 2u);          /* h_refcount = 2 */
+      h_wr32(xb + 0x08u, 1u);          /* h_blocks = 1 */
+      h_wr32(xb + 0x0Cu, 0x12345678u); /* h_hash */
+      /* Compute initial valid xattr block CRC32C */
+      static const uint8_t z4[4] = {0, 0, 0, 0};
+      uint8_t blk_le[8];
+      h_wr32(blk_le + 0, xblk); h_wr32(blk_le + 4, 0);
+      uint32_t xc0 = ext4_crc32c(seed, blk_le, 8);
+      xc0 = ext4_crc32c(xc0, xb, 0x10u);
+      xc0 = ext4_crc32c(xc0, z4, 4);
+      xc0 = ext4_crc32c(xc0, xb + 0x14u, bs - 0x14u);
+      h_wr32(xb + 0x10u, xc0);
+
+      uint8_t *i1 = img + itab0 * bs + (in1 - 1u) * 256u;
+      uint8_t *i2 = img + itab0 * bs + (in2 - 1u) * 256u;
+      h_wr32(i1 + 104u, xblk);
+      h_wr32(i1 + 28u, h_rd32(i1 + 28u) + 8u);
+      h_inode_csum_set(i1, in1, seed, 256u);
+      h_wr32(i2 + 104u, xblk);
+      h_wr32(i2 + 28u, h_rd32(i2 + 28u) + 8u);
+      h_inode_csum_set(i2, in2, seed, 256u);
+
+      /* Remount and unlink x1 -> h_refcount becomes 1 with updated CRC32C */
+      memset(fs, 0, sizeof *fs);
+      fs->now = host_now; fs->alloc_buf = host_alloc; fs->cache_cap = 64;
+      CHECK(ext2_mount(fs, &dev, 0) == 0, "xattr remount");
+      CHECK(ext2_unlink(fs, EXT2_ROOT_INO, "x1", 2) == 0, "xattr unlink x1");
+      CHECK(ext2_umount(fs) == 0, "xattr umount 2");
+
+      CHECK(h_rd32(xb + 0x04u) == 1u, "xattr h_refcount decremented to 1");
+      uint32_t xc1 = ext4_crc32c(seed, blk_le, 8);
+      xc1 = ext4_crc32c(xc1, xb, 0x10u);
+      xc1 = ext4_crc32c(xc1, z4, 4);
+      xc1 = ext4_crc32c(xc1, xb + 0x14u, bs - 0x14u);
+      CHECK(h_rd32(xb + 0x10u) == xc1 && xc1 != xc0,
+            "xattr h_checksum recomputed after refcount decrement");
+      CHECK((img[bbm_blk * bs + (xblk >> 3)] & (1u << (xblk & 7u))) != 0,
+            "xattr block still allocated while x2 references it");
+
+      /* Unlink x2 -> xattr block freed */
+      memset(fs, 0, sizeof *fs);
+      fs->now = host_now; fs->alloc_buf = host_alloc; fs->cache_cap = 64;
+      CHECK(ext2_mount(fs, &dev, 0) == 0, "xattr remount 2");
+      CHECK(ext2_unlink(fs, EXT2_ROOT_INO, "x2", 2) == 0, "xattr unlink x2");
+      CHECK(ext2_umount(fs) == 0, "xattr umount 3");
+      CHECK((img[bbm_blk * bs + (xblk >> 3)] & (1u << (xblk & 7u))) == 0,
+            "xattr block freed after last reference unlinked");
+    }
+    free(fs);
+    free(img);
+  }
+
+  /* 4. Unwritten extent split -ENOSPC atomicity (no leaked blocks / stale keys) */
+  {
+    uint8_t *img = calloc(nblks, bs);
+    struct ext2_fs *fs = calloc(1, sizeof *fs);
+    CHECK(img && fs, "alloc unwritten ENOSPC test");
+    if (img && fs) {
+      h_format_ext4_csum(img, nblks, bs, 0);
+      struct h_ram ram = {img, (uint64_t)nblks * 8u};
+      struct ext2_dev dev = {&ram, h_ram_read, h_ram_write, ram.nsecs, 0};
+      fs->now = host_now; fs->alloc_buf = host_alloc; fs->cache_cap = 64;
+      CHECK(ext2_mount(fs, &dev, 0) == 0, "unwr-enospc mount");
+
+      uint32_t uino = 0;
+      CHECK(ext2_create(fs, EXT2_ROOT_INO, "u.bin", 5, 0644, &uino) == 0,
+            "unwr-enospc create");
+      CHECK(ext2_umount(fs) == 0, "unwr-enospc umount 1");
+
+      /* Craft a full depth-0 extent root (4 entries) on uino:
+       *   [0]: lblk=0,  len=1 (written), phys=100
+       *   [1]: lblk=2,  len=1 (written), phys=102
+       *   [2]: lblk=4,  len=1 (written), phys=104
+       *   [3]: lblk=10, len=32768+4 (unwritten), phys=110..113
+       * And mark ALL blocks in group 0 used (free_blocks = 0)! */
+      uint32_t gdt_blk = 1u;
+      uint32_t seed = ext4_crc32c(~0u, img + 1024u + 0x68u, 16);
+      uint32_t bbm_blk = h_rd32(img + gdt_blk * bs + 0u);
+      uint32_t itab0 = h_rd32(img + gdt_blk * bs + 8u);
+      uint8_t *ui = img + itab0 * bs + (uino - 1u) * 256u;
+      h_wr32(ui + 4u, 14u * bs);      /* i_size = 14 blocks */
+      h_wr32(ui + 28u, 7u * 8u);      /* 7 blocks in 512B sectors */
+      h_wr16(ui + 40u, EXT4_EXT_MAGIC);
+      h_wr16(ui + 42u, 4u);           /* eh_entries = 4 (FULL!) */
+      h_wr16(ui + 44u, 4u);           /* eh_max = 4 */
+      h_wr16(ui + 46u, 0u);           /* eh_depth = 0 */
+      /* Entry 0..2: written */
+      uint32_t wlblk[3] = {0u, 2u, 4u}, wpblk[3] = {100u, 102u, 104u};
+      for (int e = 0; e < 3; e++) {
+        uint8_t *ep = ui + 52u + (uint32_t)e * 12u;
+        h_wr32(ep + 0, wlblk[e]);
+        h_wr16(ep + 4, 1u);
+        h_wr16(ep + 6, 0u);
+        h_wr32(ep + 8, wpblk[e]);
+        memset(img + wpblk[e] * bs, (int)(0x30 + e), bs);
+      }
+      /* Entry 3: unwritten [10..13] -> phys 110..113 (pre-filled non-zero) */
+      uint8_t *eu = ui + 52u + 36u;
+      h_wr32(eu + 0, 10u);
+      h_wr16(eu + 4, (uint16_t)(EXT4_EXT_MAX_LEN + 4u));
+      h_wr16(eu + 6, 0u);
+      h_wr32(eu + 8, 110u);
+      memset(img + 110u * bs, 0xCC, 4u * bs);
+      h_inode_csum_set(ui, uino, seed, 256u);
+
+      /* Exhaust every block in group 0 (set all bits in bbm + free_b=0) */
+      memset(img + bbm_blk * bs, 0xFF, bs);
+      h_wr16(img + gdt_blk * bs + 12u, 0u);
+      h_wr32(img + 1024u + 12u, 0u);
+      h_wr32(img + 1024u + 0x3FCu, ext4_crc32c(~0u, img + 1024u, 0x3FCu));
+
+      memset(fs, 0, sizeof *fs);
+      fs->now = host_now; fs->alloc_buf = host_alloc; fs->cache_cap = 64;
+      CHECK(ext2_mount(fs, &dev, 0) == 0, "unwr-enospc remount (0 free blks)");
+
+      /* Try writing to middle (11), start (10), and end (13) of unwritten
+       * extent -- all must fail with -ENOSPC and leave extent tree untouched! */
+      uint8_t wdata[4096];
+      memset(wdata, 0x5A, sizeof wdata);
+      CHECK(ext2_write(fs, uino, 11u * bs, wdata, bs) == -ENOSPC,
+            "unwr split middle ENOSPC");
+      CHECK(ext2_write(fs, uino, 10u * bs, wdata, bs) == -ENOSPC,
+            "unwr split start ENOSPC");
+      CHECK(ext2_write(fs, uino, 13u * bs, wdata, bs) == -ENOSPC,
+            "unwr split end ENOSPC");
+      CHECK(ext2_umount(fs) == 0, "unwr-enospc umount 2");
+
+      /* Verify extent root is 100% untouched (still 4 entries, depth 0,
+       * entry 3 still [10, 32768+4, 110]) */
+      CHECK(h_rd16(ui + 42u) == 4u && h_rd16(ui + 46u) == 0u &&
+                h_rd32(eu + 0) == 10u &&
+                h_rd16(eu + 4) == (uint16_t)(EXT4_EXT_MAX_LEN + 4u) &&
+                h_rd32(eu + 8) == 110u,
+            "unwr extent tree untouched after ENOSPC");
+
+      /* Now free 2 blocks (200, 201), remount, and retry middle split -> OK! */
+      img[bbm_blk * bs + (200u >> 3)] &= (uint8_t)~(1u << (200u & 7u));
+      img[bbm_blk * bs + (201u >> 3)] &= (uint8_t)~(1u << (201u & 7u));
+      h_wr16(img + gdt_blk * bs + 12u, 2u);
+      h_wr32(img + 1024u + 12u, 2u);
+      h_wr32(img + 1024u + 0x3FCu, ext4_crc32c(~0u, img + 1024u, 0x3FCu));
+
+      memset(fs, 0, sizeof *fs);
+      fs->now = host_now; fs->alloc_buf = host_alloc; fs->cache_cap = 64;
+      CHECK(ext2_mount(fs, &dev, 0) == 0, "unwr-enospc remount (2 free blks)");
+      CHECK(ext2_write(fs, uino, 11u * bs, wdata, bs) == (int64_t)bs,
+            "unwr middle split succeeds once space available");
+      uint8_t rbuf[4096], zbuf[4096];
+      memset(zbuf, 0, sizeof zbuf);
+      CHECK(ext2_read(fs, uino, 10u * bs, rbuf, bs) == (int64_t)bs &&
+                memcmp(rbuf, zbuf, bs) == 0,
+            "unwr left part (lblk 10) still reads zero");
+      CHECK(ext2_read(fs, uino, 11u * bs, rbuf, bs) == (int64_t)bs &&
+                memcmp(rbuf, wdata, bs) == 0,
+            "unwr middle (lblk 11) reads written payload");
+      CHECK(ext2_read(fs, uino, 12u * bs, rbuf, bs) == (int64_t)bs &&
+                memcmp(rbuf, zbuf, bs) == 0,
+            "unwr right part (lblk 12) still reads zero");
+      CHECK(ext2_umount(fs) == 0, "unwr-enospc umount 3");
+    }
+    free(fs);
+    free(img);
+  }
+
+  /* 5. RO mount with INCOMPAT_RECOVER sets recover_skipped + warning string */
+  {
+    uint8_t *img = calloc(nblks, bs);
+    struct ext2_fs *fs = calloc(1, sizeof *fs);
+    CHECK(img && fs, "alloc ro-recover test");
+    if (img && fs) {
+      h_format_ext4_csum(img, nblks, bs, 1);
+      h_wr32(img + 1024u + 0x60u,
+             h_rd32(img + 1024u + 0x60u) | EXT4_FEATURE_INCOMPAT_RECOVER);
+      h_wr32(img + 1024u + 0x3FCu, ext4_crc32c(~0u, img + 1024u, 0x3FCu));
+
+      struct h_ram ram = {img, (uint64_t)nblks * 8u};
+      struct ext2_dev dev = {&ram, h_ram_read, h_ram_write, ram.nsecs, 0};
+      fs->now = host_now; fs->alloc_buf = host_alloc; fs->cache_cap = 64;
+      CHECK(ext2_mount(fs, &dev, 1) == 0, "ro mount with INCOMPAT_RECOVER");
+      char desc[256];
+      ext2_describe(fs, desc, sizeof desc);
+      CHECK(fs->ro == 1 && fs->recover_skipped == 1,
+            "recover_skipped=1 on RO dirty journal mount");
+      CHECK(strstr(desc, "WARNING:dirty-journal-unreplayed") != 0,
+            "ext2_describe emits dirty-journal warning (%s)", desc);
+      CHECK(ext2_umount(fs) == 0, "ro-recover umount");
+
+      /* RW mount clears INCOMPAT_RECOVER and has recover_skipped == 0 */
+      memset(fs, 0, sizeof *fs);
+      fs->now = host_now; fs->alloc_buf = host_alloc; fs->cache_cap = 64;
+      CHECK(ext2_mount(fs, &dev, 0) == 0, "rw mount clears INCOMPAT_RECOVER");
+      ext2_describe(fs, desc, sizeof desc);
+      CHECK(fs->recover_skipped == 0 &&
+                strstr(desc, "WARNING:dirty-journal-unreplayed") == 0,
+            "rw mount has no dirty-journal warning");
+      CHECK(ext2_umount(fs) == 0, "rw-recover umount");
+    }
+    free(fs);
+    free(img);
+  }
 }
 
 static void scenario_ext4_extents_mke2fs(void) {
@@ -1723,7 +2766,7 @@ static void scenario_ext4_extents_mke2fs(void) {
   CHECK(mkrc == 0, "mke2fs -t ext4 rc=%d", mkrc);
   if (mkrc == 0) {
     CHECK(mount_img(img, 0, 128) == 0, "mount real ext4");
-    CHECK(FS.ro == 1, "real ext4 mounts ro");
+    CHECK(FS.ro == 0, "real ext4 mounts rw");
     struct ext2_res res;
     CHECK(ext2_resolve(&FS, "/EXT", "/EXT/hello.txt", 0, &res) == 0, "resolve hello.txt");
     char hbuf[32] = {0};
@@ -1737,14 +2780,149 @@ static void scenario_ext4_extents_mke2fs(void) {
       CHECK(memcmp(got, big, big_sz) == 0, "big.bin byte-exact");
     }
     free(got);
+    CHECK(put("/EXT/added.txt", 0, (const uint8_t *)"ext4-rw!", 8) == 0, "write added.txt");
     umount_img();
+    CHECK(fsck(img, "ext4_extents_mke2fs rw") == 0, "e2fsck clean after ext4 rw");
   }
   free(big);
 }
 
+static void scenario_ext4_rw_mke2fs(int bs) {
+  printf("scenario ext4_rw_mke2fs bs=%d (full ext4 + metadata_csum + journal)\n", bs);
+  char img[300];
+  snprintf(img, sizeof img, "%s/ext4rw%d.img", tmpdir, bs);
+  run("rm -f %s && truncate -s 32M %s", img, img);
+  int mkrc = run("%s -q -F -t ext4 -b %d -I 256 -O filetype,extents,64bit,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum,has_journal,^dir_index %s >/dev/null 2>&1",
+                 mke2fs_bin, bs, img);
+  CHECK(mkrc == 0, "mke2fs ext4 rw bs=%d", bs);
+  if (mkrc) return;
+
+  CHECK(mount_img(img, 0, 256) == 0, "mount ext4 rw bs=%d", bs);
+  CHECK(FS.ro == 0 && FS.has_csum == 1 && FS.has_journal == 1, "ext4 rw flags");
+
+  CHECK(mkdir_p("/EXT/a") == 0 && mkdir_p("/EXT/a/b") == 0, "mkdir nested");
+  uint8_t *big = malloc(256u * 1024u);
+  fill(big, 256u * 1024u, 314);
+  CHECK(put("/EXT/a/b/seq.bin", 0, big, 256u * 1024u) == 0, "write seq 256K");
+
+  /* Fragmented sparse file to trigger extent splits */
+  uint32_t fino = 0;
+  struct ext2_res r;
+  res("/EXT/a/frag.bin", 0, &r);
+  CHECK(ext2_create(&FS, r.parent, r.name, r.name_len, 0644, &fino) == 0, "create frag");
+  uint8_t blk[4096];
+  for (uint32_t i = 0; i < 120; i++) {
+    fill(blk, (size_t)bs, 1000u + i);
+    CHECK(ext2_write(&FS, fino, (uint64_t)(i * 2u) * (uint64_t)bs, blk, (uint64_t)bs) == bs,
+          "frag write %u", i);
+  }
+  CHECK(ext2_truncate(&FS, fino, 40u * (uint64_t)bs) == 0, "trunc frag 40 blks");
+  CHECK(ext2_truncate(&FS, fino, 0) == 0, "trunc frag 0");
+  CHECK(unlink_at("/EXT/a/frag.bin") == 0, "unlink frag");
+
+  CHECK(symlink_at("/EXT/a/s_fast", "b/seq.bin") == 0, "fast symlink");
+  char slow_t[120];
+  memset(slow_t, 'x', 110);
+  slow_t[110] = '\0';
+  CHECK(symlink_at("/EXT/a/s_slow", slow_t) == 0, "slow symlink");
+
+  umount_img();
+  CHECK(fsck(img, "ext4 rw mke2fs") == 0, "e2fsck clean ext4 rw bs=%d", bs);
+
+  struct want w[] = {
+      {"a", 'd', 0, 0, 0},
+      {"a/b", 'd', 0, 0, 0},
+      {"a/b/seq.bin", 'f', 314, 256u * 1024u, 0},
+      {"a/s_fast", 'l', 0, 0, "b/seq.bin"},
+      {"a/s_slow", 'l', 0, 0, slow_t},
+      {"a/frag.bin", 'x', 0, 0, 0},
+  };
+  verify_rdump(img, w, sizeof w / sizeof w[0], "ext4rw");
+  free(big);
+}
+
+static void scenario_ext4_dir_index_csum(void) {
+  printf("scenario ext4_dir_index_csum (HTree + metadata_csum)\n");
+  char stage[300], img[300];
+  snprintf(stage, sizeof stage, "%s/ht4", tmpdir);
+  snprintf(img, sizeof img, "%s/ht4.img", tmpdir);
+  run("rm -rf %s %s && mkdir -p %s/hdir", stage, img, stage);
+  for (int i = 0; i < 600; i++) {
+    char p[400];
+    snprintf(p, sizeof p, "%s/hdir/file_%04d_yyyyyyyyyyyyyyyyyyyy", stage, i);
+    FILE *f = fopen(p, "w");
+    if (f) { fprintf(f, "%d", i); fclose(f); }
+  }
+  int mkrc = run("%s -q -F -t ext4 -b 4096 -I 256 -O filetype,extents,64bit,flex_bg,metadata_csum,has_journal,dir_index -d %s %s 32M",
+                 mke2fs_bin, stage, img);
+  CHECK(mkrc == 0, "mke2fs dir_index+csum");
+  if (mkrc) return;
+  run("%s -fD %s >/dev/null 2>&1", e2fsck_bin, img);
+  CHECK(mount_img(img, 0, 128) == 0, "mount ext4 htree");
+  for (int i = 0; i < 600; i += 3) {
+    char p[200];
+    snprintf(p, sizeof p, "/EXT/hdir/file_%04d_yyyyyyyyyyyyyyyyyyyy", i);
+    CHECK(unlink_at(p) == 0, "unlink htree csum %d", i);
+  }
+  CHECK(put("/EXT/hdir/after_idx", 0, (const uint8_t *)"csum-ok", 7) == 0, "add after idx");
+  umount_img();
+  CHECK(fsck(img, "ext4 dir_index+csum modified") == 0, "e2fsck clean after htree+csum");
+}
+
+static void scenario_ext4_jbd2_crash_mke2fs(void) {
+  printf("scenario ext4_jbd2_crash_mke2fs (JBD2 write + crash replay + e2fsck)\n");
+  char img[300], base[300], test[300];
+  snprintf(img, sizeof img, "%s/jcrash.img", tmpdir);
+  snprintf(base, sizeof base, "%s/jcrash.base", tmpdir);
+  snprintf(test, sizeof test, "%s/jcrash.test", tmpdir);
+  run("rm -f %s %s %s && truncate -s 32M %s", img, base, test, img);
+  int mkrc = run("%s -q -F -t ext4 -b 4096 -I 256 -O filetype,extents,64bit,flex_bg,metadata_csum,has_journal,^dir_index %s >/dev/null 2>&1",
+                 mke2fs_bin, img);
+  CHECK(mkrc == 0, "mke2fs jcrash");
+  if (mkrc) return;
+
+  CHECK(mount_img(img, 0, 128) == 0, "mount jcrash");
+  CHECK(mkdir_p("/EXT/jc") == 0, "mkdir jc");
+  CHECK(ext2_flush(&FS) == 0, "init commit");
+  run("cp %s %s", img, base);
+
+  wlog_clear();
+  wlog_on = 1;
+  uint8_t pay[16384];
+  fill(pay, sizeof pay, 555);
+  CHECK(put("/EXT/jc/a.bin", 0, pay, sizeof pay) == 0, "put a.bin");
+  CHECK(put("/EXT/jc/b.bin", 0, pay, 4096) == 0, "put b.bin");
+  CHECK(ext2_flush(&FS) == 0, "jbd2 txn commit");
+  wlog_on = 0;
+
+  /* Replay the first half of the metadata writes (stopping right after
+   * jbd2_commit_blocks wrote the txn + journal s_start != 0, before home
+   * checkpoint overwrote home blocks), then verify ext2_mount + jbd2_replay
+   * recovers cleanly under e2fsck -fn! */
+  run("cp %s %s", base, test);
+  int mid = wlog_n > 2 ? wlog_n / 2 : wlog_n;
+  for (int k = 0; k < mid; k++) {
+    int parts = (int)(wlog[k].nsec * 512 / 4096u);
+    if (parts < 1) parts = 1;
+    for (int p = 0; p < parts; p++) crash_apply(test, &wlog[k], 4096, p);
+  }
+  umount_img();
+  CHECK(fsck(img, "jcrash clean") == 0, "e2fsck clean after jbd2");
+
+  /* Mount crashed `test` image (triggers automatic jbd2_replay) and verify! */
+  CHECK(mount_img(test, 0, 128) == 0, "mount crashed test (jbd2 replay)");
+  umount_img();
+  CHECK(fsck(test, "jcrash post-replay") == 0, "e2fsck clean after jbd2 replay");
+  wlog_clear();
+}
+
 int main(void) {
+  scenario_crc32c();
   scenario_part_probe();
   scenario_ext4_extents_synth();
+  scenario_ext4_rw_synth();
+  scenario_jbd2_synth();
+  scenario_ext4_hardening_synth();
   if (find_tool(mke2fs_bin, sizeof mke2fs_bin, "mke2fs") ||
       find_tool(e2fsck_bin, sizeof e2fsck_bin, "e2fsck") ||
       find_tool(debugfs_bin, sizeof debugfs_bin, "debugfs")) {
@@ -1773,14 +2951,15 @@ int main(void) {
   scenario_large_1k();
   scenario_corrupt();
   scenario_ext4_extents_mke2fs();
+  scenario_ext4_rw_mke2fs(4096);
+  scenario_ext4_rw_mke2fs(1024);
+  scenario_ext4_dir_index_csum();
+  scenario_ext4_jbd2_crash_mke2fs();
   {
     int d1 = 0, d4 = 0, dplain = 0;
     int de = 0;
     scenario_crash(1024, 1, 6, &d1, 512);
     scenario_crash(4096, 1, 12, &d4, 512);
-    /* a cache too small for one batch: eviction write-backs of data/new
-       blocks interleave with the batch (still safe); in-operation commits
-       (midop) are the documented exception and are counted, not graded */
     scenario_crash(4096, 1, 6, &de, 12);
     CHECK(d1 == 0 && d4 == 0, "ordered commit: no crash prefix is worse than a leak");
     scenario_crash(4096, 0, 8, &dplain, 512);

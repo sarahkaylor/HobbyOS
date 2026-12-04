@@ -104,6 +104,18 @@ int part_is_ext2_sb(const uint8_t *sb) {
   return 1;
 }
 
+int part_is_ext4_sb(const uint8_t *sb) {
+  if (!part_is_ext2_sb(sb)) return 0;
+  uint32_t incompat = p_rd32(sb + 96);
+  uint32_t ro_compat = p_rd32(sb + 100);
+  uint32_t ext4_incompat = 0x0040u /* EXTENTS */ | 0x0080u /* 64BIT */ |
+                           0x0200u /* FLEX_BG */ | 0x2000u /* CSUM_SEED */;
+  uint32_t ext4_ro = 0x0008u /* HUGE_FILE */ | 0x0010u /* GDT_CSUM */ |
+                     0x0020u /* DIR_NLINK */ | 0x0040u /* EXTRA_ISIZE */ |
+                     0x0400u /* METADATA_CSUM */;
+  return ((incompat & ext4_incompat) != 0 || (ro_compat & ext4_ro) != 0) ? 1 : 0;
+}
+
 static void probe_part_fs(part_read_fn read_fn, void *ctx,
                           struct part_entry *pe) {
   if (!pe || !pe->valid || pe->lba_count < 4) return;
@@ -113,8 +125,11 @@ static void probe_part_fs(part_read_fn read_fn, void *ctx,
       pe->has_fat16_bpb = 1;
   }
   if (read_fn(ctx, pe->lba_start + 2, buf, 2) == 0) {
-    if (part_is_ext2_sb(buf))
+    if (part_is_ext2_sb(buf)) {
       pe->has_ext2_sb = 1;
+      if (part_is_ext4_sb(buf))
+        pe->has_ext4_sb = 1;
+    }
   }
 }
 
@@ -304,4 +319,20 @@ int part_probe(part_read_fn read_fn, void *ctx, uint64_t disk_sectors,
     out->scheme = PART_SCHEME_MBR;
   }
   return 0;
+}
+
+int part_find_root_ext2(const struct part_table *pt) {
+  if (!pt) return -1;
+  if (pt->root_ext2_idx >= 0 && pt->root_ext2_idx < pt->count)
+    return pt->root_ext2_idx;
+  if (pt->scheme == PART_SCHEME_NONE)
+    return -1;
+  for (int i = 0; i < pt->count; i++) {
+    if (pt->entries[i].valid &&
+        pt->entries[i].kind == PART_KIND_LINUX_EXT2 &&
+        pt->entries[i].lba_count >= 4) {
+      return i;
+    }
+  }
+  return -1;
 }

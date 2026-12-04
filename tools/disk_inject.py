@@ -3,10 +3,11 @@
 
 Auto-detects:
   - Raw FAT16 at LBA 0 (ROOT_FS=fat16 legacy images): uses mcopy / mmd / mdir
-  - GPT or MBR partitioned ext2 root + FAT16 ESP (ROOT_FS=ext2 default):
+  - GPT or MBR partitioned ext4/ext2 root + FAT16 ESP (ROOT_FS=ext4 default):
       * Uses `debugfs -w` on Partition 2 when available (Linux / e2fsprogs),
-      * Falls back cleanly to a pure-Python in-place ext2 injector when
-        `debugfs` is absent (e.g., macOS hosts without debugfs).
+      * Falls back cleanly to a pure-Python ext2/ext4 reader/ext2 injector
+        when `debugfs` is absent (refuses checksummed/extent ext4 writes
+        without debugfs rather than corrupting metadata_csum).
       * Uses `mcopy` / `mmd` on Partition 1 when `--esp` is passed.
 
 Subcommands:
@@ -39,6 +40,18 @@ EXT2_FT_REG_FILE = 1
 EXT2_FT_DIR = 2
 EXT2_S_IFREG = 0x8000
 EXT2_S_IFDIR = 0x4000
+
+EXT4_EXTENTS_FL = 0x00080000
+EXT4_EXT_MAGIC = 0xF30A
+EXT4_INCOMPAT_EXTENTS = 0x0040
+EXT4_INCOMPAT_64BIT = 0x0080
+EXT4_INCOMPAT_FLEX_BG = 0x0200
+EXT4_INCOMPAT_CSUM_SEED = 0x2000
+EXT4_RO_COMPAT_HUGE_FILE = 0x0008
+EXT4_RO_COMPAT_GDT_CSUM = 0x0010
+EXT4_RO_COMPAT_DIR_NLINK = 0x0020
+EXT4_RO_COMPAT_EXTRA_ISIZE = 0x0040
+EXT4_RO_COMPAT_METADATA_CSUM = 0x0400
 
 
 def find_tool(names: list[str]) -> str | None:
@@ -118,6 +131,34 @@ def is_fat16_bpb(sec0: bytes) -> bool:
     return True
 
 
+def probe_ext_fs_type(f, lba_start: int) -> str:
+    f.seek(lba_start * SECTOR_SIZE + 1024)
+    sb = f.read(1024)
+    if len(sb) < 1024:
+        return "ext2"
+    magic = struct.unpack_from("<H", sb, 56)[0]
+    if magic != EXT2_MAGIC:
+        return "ext2"
+    incompat = struct.unpack_from("<I", sb, 96)[0]
+    ro_compat = struct.unpack_from("<I", sb, 100)[0]
+    ext4_incompat = (
+        EXT4_INCOMPAT_EXTENTS
+        | EXT4_INCOMPAT_64BIT
+        | EXT4_INCOMPAT_FLEX_BG
+        | EXT4_INCOMPAT_CSUM_SEED
+    )
+    ext4_ro = (
+        EXT4_RO_COMPAT_HUGE_FILE
+        | EXT4_RO_COMPAT_GDT_CSUM
+        | EXT4_RO_COMPAT_DIR_NLINK
+        | EXT4_RO_COMPAT_EXTRA_ISIZE
+        | EXT4_RO_COMPAT_METADATA_CSUM
+    )
+    if (incompat & ext4_incompat) or (ro_compat & ext4_ro):
+        return "ext4"
+    return "ext2"
+
+
 def detect_layout(img_path: str) -> dict:
     with open(img_path, "rb") as f:
         sec0 = f.read(512)
@@ -149,7 +190,8 @@ def detect_layout(img_path: str) -> dict:
                         elif tguid == GUID_LINUX_FS and ext2 is None:
                             ext2 = (flba, nsecs)
                     if ext2 is not None:
-                        return {"kind": "ext2-gpt", "esp": esp, "root": ext2}
+                        fstype = probe_ext_fs_type(f, ext2[0])
+                        return {"kind": f"gpt-{fstype}", "esp": esp, "root": ext2}
 
         if is_fat16_bpb(sec0):
             return {"kind": "fat16-raw", "esp": (0, os.path.getsize(img_path) // 512), "root": None}
@@ -168,7 +210,8 @@ def detect_layout(img_path: str) -> dict:
             elif ptype == 0x83 and ext2 is None:
                 ext2 = (lba_start, lba_count)
         if ext2 is not None:
-            return {"kind": "ext2-mbr", "esp": esp, "root": ext2}
+            fstype = probe_ext_fs_type(f, ext2[0])
+            return {"kind": f"mbr-{fstype}", "esp": esp, "root": ext2}
 
     raise RuntimeError(f"{img_path}: unrecognized partition/filesystem layout")
 
@@ -185,12 +228,12 @@ class PureExt2:
         sb = self._pread(1024, 1024)
         magic = struct.unpack_from("<H", sb, 56)[0]
         if magic != EXT2_MAGIC:
-            raise RuntimeError(f"not an ext2 partition (magic=0x{magic:x})")
+            raise RuntimeError(f"not an ext2/ext4 partition (magic=0x{magic:x})")
         (
             self.inodes_count,
-            self.blocks_count,
+            blocks_lo,
             _r_blocks,
-            self.free_blocks,
+            free_blocks_lo,
             self.free_inodes,
             self.first_data_block,
             self.log_block_size,
@@ -202,7 +245,21 @@ class PureExt2:
         self.inode_size = struct.unpack_from("<H", sb, 88)[0] or 128
         self.rev_level = struct.unpack_from("<I", sb, 76)[0]
         self.feature_incompat = struct.unpack_from("<I", sb, 96)[0]
+        self.feature_ro_compat = struct.unpack_from("<I", sb, 100)[0]
         self.has_filetype = bool(self.feature_incompat & 0x2)
+        self.has_extents = bool(self.feature_incompat & EXT4_INCOMPAT_EXTENTS)
+        self.is_64bit = bool(self.feature_incompat & EXT4_INCOMPAT_64BIT)
+        self.has_metadata_csum = bool(self.feature_ro_compat & EXT4_RO_COMPAT_METADATA_CSUM)
+        s_desc_size = struct.unpack_from("<H", sb, 0xFE)[0]
+        self.desc_size = s_desc_size if (self.is_64bit and s_desc_size >= 64) else 32
+        if self.is_64bit:
+            blocks_hi = struct.unpack_from("<I", sb, 0x150)[0]
+            free_blocks_hi = struct.unpack_from("<I", sb, 0x158)[0]
+            self.blocks_count = blocks_lo | (blocks_hi << 32)
+            self.free_blocks = free_blocks_lo | (free_blocks_hi << 32)
+        else:
+            self.blocks_count = blocks_lo
+            self.free_blocks = free_blocks_lo
         self.block_size = 1024 << self.log_block_size
         self.num_groups = (self.blocks_count - self.first_data_block + self.blocks_per_group - 1) // self.blocks_per_group
         self.gdt_block = self.first_data_block + 1
@@ -232,32 +289,54 @@ class PureExt2:
             self.sb_dirty = False
 
     def read_bgd(self, grp: int) -> dict:
-        off = self.gdt_block * self.block_size + grp * 32
-        raw = self._pread(off, 32)
-        bbm, ibm, itbl, fb, fi, udirs = struct.unpack_from("<IIIHHH", raw, 0)
+        off = self.gdt_block * self.block_size + grp * self.desc_size
+        raw = self._pread(off, self.desc_size)
+        bbm_lo, ibm_lo, itbl_lo, fb_lo, fi_lo, udirs_lo = struct.unpack_from("<IIIHHH", raw, 0)
+        if self.desc_size >= 64:
+            bbm_hi, ibm_hi, itbl_hi, fb_hi, fi_hi, udirs_hi = struct.unpack_from("<IIIHHH", raw, 32)
+            return {
+                "bbm": bbm_lo | (bbm_hi << 32),
+                "ibm": ibm_lo | (ibm_hi << 32),
+                "itbl": itbl_lo | (itbl_hi << 32),
+                "free_blocks": fb_lo | (fb_hi << 16),
+                "free_inodes": fi_lo | (fi_hi << 16),
+                "used_dirs": udirs_lo | (udirs_hi << 16),
+            }
         return {
-            "bbm": bbm,
-            "ibm": ibm,
-            "itbl": itbl,
-            "free_blocks": fb,
-            "free_inodes": fi,
-            "used_dirs": udirs,
+            "bbm": bbm_lo,
+            "ibm": ibm_lo,
+            "itbl": itbl_lo,
+            "free_blocks": fb_lo,
+            "free_inodes": fi_lo,
+            "used_dirs": udirs_lo,
         }
 
     def write_bgd(self, grp: int, d: dict) -> None:
-        off = self.gdt_block * self.block_size + grp * 32
-        raw = bytearray(self._pread(off, 32))
+        off = self.gdt_block * self.block_size + grp * self.desc_size
+        raw = bytearray(self._pread(off, self.desc_size))
         struct.pack_into(
             "<IIIHHH",
             raw,
             0,
-            d["bbm"],
-            d["ibm"],
-            d["itbl"],
-            d["free_blocks"],
-            d["free_inodes"],
-            d["used_dirs"],
+            d["bbm"] & 0xFFFFFFFF,
+            d["ibm"] & 0xFFFFFFFF,
+            d["itbl"] & 0xFFFFFFFF,
+            d["free_blocks"] & 0xFFFF,
+            d["free_inodes"] & 0xFFFF,
+            d["used_dirs"] & 0xFFFF,
         )
+        if self.desc_size >= 64:
+            struct.pack_into(
+                "<IIIHHH",
+                raw,
+                32,
+                (d["bbm"] >> 32) & 0xFFFFFFFF,
+                (d["ibm"] >> 32) & 0xFFFFFFFF,
+                (d["itbl"] >> 32) & 0xFFFFFFFF,
+                (d["free_blocks"] >> 16) & 0xFFFF,
+                (d["free_inodes"] >> 16) & 0xFFFF,
+                (d["used_dirs"] >> 16) & 0xFFFF,
+            )
         self._pwrite(off, bytes(raw))
 
     def read_inode(self, ino: int) -> bytearray:
@@ -347,12 +426,45 @@ class PureExt2:
             self.free_inodes += 1
             self.sb_dirty = True
 
+    def _collect_extents(self, node: bytes | bytearray, blk_map: dict[int, int]) -> None:
+        magic, entries, _max, depth = struct.unpack_from("<HHHH", node, 0)
+        if magic != EXT4_EXT_MAGIC:
+            raise RuntimeError(f"bad extent header magic=0x{magic:x}")
+        if depth == 0:
+            for i in range(entries):
+                off = 12 + i * 12
+                ee_block, ee_len, start_hi, start_lo = struct.unpack_from("<IHHI", node, off)
+                unwritten = ee_len > 32768
+                count = ee_len - 32768 if unwritten else ee_len
+                pblk = start_lo | (start_hi << 32)
+                for k in range(count):
+                    blk_map[ee_block + k] = 0 if unwritten else (pblk + k)
+        else:
+            for i in range(entries):
+                off = 12 + i * 12
+                _ei_block, leaf_lo, leaf_hi, _unused = struct.unpack_from("<IIHH", node, off)
+                leaf = leaf_lo | (leaf_hi << 32)
+                self._collect_extents(self.read_block(leaf), blk_map)
+
+    def inode_size_bytes(self, raw: bytearray) -> int:
+        mode = struct.unpack_from("<H", raw, 0)[0]
+        lo = struct.unpack_from("<I", raw, 4)[0]
+        if (mode & 0xF000) == EXT2_S_IFREG:
+            hi = struct.unpack_from("<I", raw, 108)[0]
+            return lo | (hi << 32)
+        return lo
+
     def inode_data_blocks(self, raw: bytearray) -> list[int]:
-        size = struct.unpack_from("<I", raw, 4)[0]
+        size = self.inode_size_bytes(raw)
         if size == 0:
             return []
-        ptrs_per = self.block_size // 4
         nblks = (size + self.block_size - 1) // self.block_size
+        flags = struct.unpack_from("<I", raw, 32)[0]
+        if flags & EXT4_EXTENTS_FL:
+            blk_map: dict[int, int] = {}
+            self._collect_extents(raw[40:100], blk_map)
+            return [blk_map.get(idx, 0) for idx in range(nblks)]
+        ptrs_per = self.block_size // 4
         i_blocks = list(struct.unpack_from("<15I", raw, 40))
         out: list[int] = []
         for idx in range(nblks):
@@ -596,7 +708,7 @@ class PureExt2:
                 raise FileNotFoundError(guest_path)
             cur = nxt
         raw = self.read_inode(cur)
-        size = struct.unpack_from("<I", raw, 4)[0]
+        size = self.inode_size_bytes(raw)
         chunks = []
         rem = size
         for blk in self.inode_data_blocks(raw):
@@ -622,7 +734,7 @@ class PureExt2:
         for _blk, _off, ino, _rl, _ft, name in self.iter_dir(cur):
             raw = self.read_inode(ino)
             mode = struct.unpack_from("<H", raw, 0)[0]
-            size = struct.unpack_from("<I", raw, 4)[0]
+            size = self.inode_size_bytes(raw)
             out.append((name, mode, size))
         return out
 
@@ -806,6 +918,12 @@ def ext2_python_op(
     rw_mode = "r+b" if op in ("mkdir", "put") else "rb"
     with open(img_path, rw_mode) as f:
         fs = PureExt2(f, part[0] * SECTOR_SIZE)
+        if op in ("mkdir", "put") and (fs.has_metadata_csum or fs.has_extents or fs.is_64bit):
+            raise RuntimeError(
+                "debugfs is required to write to ext4 images with metadata_csum/extents/64bit "
+                "(PureExt2 fallback refuses ext4 writes to avoid corrupting checksums; "
+                "install e2fsprogs or run with debugfs on PATH)"
+            )
         if op == "mkdir":
             for d in items:
                 fs.ensure_dir(d)

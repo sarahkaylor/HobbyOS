@@ -2,26 +2,32 @@
 #define EXT2_H
 
 /*
- * ext2.h - a read/write ext2 (revision 0/1) filesystem core.
+ * ext2.h - a read/write ext2 (revision 0/1) and ext4 filesystem core.
  *
- * Design + supported feature set: docs/cp-ext2.md.  In short:
- *   - block sizes 1, 2 and 4 KiB; no journal; direct + single/double/triple
- *     indirect blocks; sparse files; files > 4 GiB (i_size_high, LARGE_FILE);
- *   - INCOMPAT: only FILETYPE is understood -- any other bit refuses the mount;
- *   - RO_COMPAT: SPARSE_SUPER and LARGE_FILE -- any other bit mounts read-only;
+ * Design + supported feature set: docs/cp-ext2.md, docs/ext4-root.md. In short:
+ *   - block sizes 1, 2 and 4 KiB; direct/indirect blocks and ext4 extent trees
+ *     (coalescing, unwritten-extent split, depth up to 5, truncation);
+ *   - 64-bit group descriptors & 48-bit block addressing, FLEX_BG, HUGE_FILE,
+ *     DIR_NLINK, EXTRA_ISIZE (256-byte inodes), METADATA_CSUM (CRC32C), and
+ *     JBD2 journaling (commit, checkpoint, and crash replay);
+ *   - INCOMPAT: FILETYPE, RECOVER, EXTENTS, 64BIT, FLEX_BG, CSUM_SEED -- any
+ *     other bit refuses the mount (-ENOTSUP);
+ *   - RO_COMPAT: SPARSE_SUPER, LARGE_FILE, HUGE_FILE, GDT_CSUM, DIR_NLINK,
+ *     EXTRA_ISIZE, METADATA_CSUM -- any other bit mounts read-only (-EROFS);
  *   - COMPAT bits never block a mount.  DIR_INDEX: a directory this driver
- *     modifies has EXT2_INDEX_FL cleared (its blocks are a valid linear
- *     directory either way), so no stale hash tree is ever left behind.
+ *     modifies has EXT2_INDEX_FL cleared and linear ext4_dir_entry_tail
+ *     checksums maintained, so no stale hash tree is ever left behind.
  *
- * Never trust the disk: every block number, inode number, rec_len/name_len
- * and indirect pointer is range-checked; a violation is -EIO, never a wild
- * access.  On-disk structures are parsed byte-wise (ARM64 EL1: no unaligned
- * wide loads), and the core uses no FP/SIMD and no libc beyond memcpy/memset.
+ * Never trust the disk: every block number, inode number, rec_len/name_len,
+ * extent header, and indirect pointer is range-checked; a violation is -EIO,
+ * never a wild access.  On-disk structures are parsed byte-wise (ARM64 EL1:
+ * no unaligned wide loads), and the core uses no FP/SIMD and no libc beyond
+ * memcpy/memset.
  *
- * The core is not thread-safe: callers serialise every call on one lock
- * (src/kernel/ext2_vfs.c does).  It is freestanding so the same translation
- * unit is linked into the kernel and into the host golden test
- * (src/host/ext2_test.c), which checks it against mke2fs/e2fsck/debugfs.
+ * Each struct ext2_fs instance is self-contained (zero mutable static state);
+ * callers serialise calls per instance on a per-mount lock (ext2_vfs.c does).
+ * It is freestanding so the same translation unit is linked into the kernel,
+ * userland FSCKEXT4.BIN, and the host golden test (src/host/ext2_test.c).
  *
  * Return convention: 0 / a count on success, -errno (Linux numbering) on
  * failure, EXT2_EXTERNAL (> 0) from ext2_resolve() when a symlink leaves the
@@ -66,19 +72,61 @@
 #define EXT2_FT_SYMLINK 7
 
 /* Feature bits this driver knows. */
-#define EXT2_FEATURE_COMPAT_DIR_INDEX    0x0020
-#define EXT2_FEATURE_INCOMPAT_FILETYPE   0x0002
-#define EXT4_FEATURE_INCOMPAT_EXTENTS    0x0040
-#define EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER 0x0001
-#define EXT2_FEATURE_RO_COMPAT_LARGE_FILE   0x0002
-#define EXT2_INCOMPAT_SUPP  (EXT2_FEATURE_INCOMPAT_FILETYPE | \
-                             EXT4_FEATURE_INCOMPAT_EXTENTS)
-#define EXT2_RO_COMPAT_SUPP (EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER | \
-                             EXT2_FEATURE_RO_COMPAT_LARGE_FILE)
+#define EXT2_FEATURE_COMPAT_DIR_PREALLOC  0x0001u
+#define EXT2_FEATURE_COMPAT_IMAGIC_INODES 0x0002u
+#define EXT3_FEATURE_COMPAT_HAS_JOURNAL   0x0004u
+#define EXT2_FEATURE_COMPAT_HAS_JOURNAL   EXT3_FEATURE_COMPAT_HAS_JOURNAL
+#define EXT2_FEATURE_COMPAT_EXT_ATTR      0x0008u
+#define EXT2_FEATURE_COMPAT_RESIZE_INODE  0x0010u
+#define EXT2_FEATURE_COMPAT_DIR_INDEX     0x0020u
+#define EXT4_FEATURE_COMPAT_SPARSE_SUPER2 0x0200u
 
-#define EXT2_INDEX_FL   0x00001000
-#define EXT4_EXTENTS_FL 0x00080000
-#define EXT4_EXT_MAGIC  0xF30A
+#define EXT2_FEATURE_INCOMPAT_FILETYPE    0x0002u
+#define EXT3_FEATURE_INCOMPAT_RECOVER     0x0004u
+#define EXT4_FEATURE_INCOMPAT_RECOVER     EXT3_FEATURE_INCOMPAT_RECOVER
+#define EXT4_FEATURE_INCOMPAT_EXTENTS     0x0040u
+#define EXT4_FEATURE_INCOMPAT_64BIT       0x0080u
+#define EXT4_FEATURE_INCOMPAT_FLEX_BG     0x0200u
+#define EXT4_FEATURE_INCOMPAT_CSUM_SEED   0x2000u
+
+#define EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER  0x0001u
+#define EXT2_FEATURE_RO_COMPAT_LARGE_FILE    0x0002u
+#define EXT4_FEATURE_RO_COMPAT_HUGE_FILE     0x0008u
+#define EXT4_FEATURE_RO_COMPAT_GDT_CSUM      0x0010u
+#define EXT4_FEATURE_RO_COMPAT_DIR_NLINK     0x0020u
+#define EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE   0x0040u
+#define EXT4_FEATURE_RO_COMPAT_METADATA_CSUM 0x0400u
+
+#define EXT2_INCOMPAT_SUPP  (EXT2_FEATURE_INCOMPAT_FILETYPE | \
+                             EXT4_FEATURE_INCOMPAT_RECOVER | \
+                             EXT4_FEATURE_INCOMPAT_EXTENTS | \
+                             EXT4_FEATURE_INCOMPAT_64BIT | \
+                             EXT4_FEATURE_INCOMPAT_FLEX_BG | \
+                             EXT4_FEATURE_INCOMPAT_CSUM_SEED)
+#define EXT2_RO_COMPAT_SUPP (EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER | \
+                             EXT2_FEATURE_RO_COMPAT_LARGE_FILE | \
+                             EXT4_FEATURE_RO_COMPAT_HUGE_FILE | \
+                             EXT4_FEATURE_RO_COMPAT_GDT_CSUM | \
+                             EXT4_FEATURE_RO_COMPAT_DIR_NLINK | \
+                             EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE | \
+                             EXT4_FEATURE_RO_COMPAT_METADATA_CSUM)
+
+/* Superblock s_state bits. */
+#define EXT2_VALID_FS  0x0001u
+#define EXT2_ERROR_FS  0x0002u
+#define EXT4_ORPHAN_FS 0x0004u
+
+/* Group descriptor bg_flags bits. */
+#define EXT4_BG_INODE_UNINIT 0x0001u
+#define EXT4_BG_BLOCK_UNINIT 0x0002u
+#define EXT4_BG_INODE_ZEROED 0x0004u
+
+#define EXT2_INDEX_FL     0x00001000u
+#define EXT4_HUGE_FILE_FL 0x00040000u
+#define EXT4_EXTENTS_FL   0x00080000u
+#define EXT4_EXT_MAGIC    0xF30Au
+#define EXT4_EXT_MAX_LEN  32768u
+#define EXT4_FT_DIR_CSUM  0xDEu
 
 /* 512-byte-sector block device.  `rwv` (optional, cp/ext2w) moves `nbuf`
  * buffers of `nsec_each` sectors each to/from consecutive sectors starting
@@ -99,7 +147,7 @@ struct ext2_dev {
  * a bitmap or inode-table block, captured at its first change since the
  * last commit. */
 struct ext2_cbuf {
-  uint32_t blk;
+  uint64_t blk;
   uint32_t aux;     /* K_ITAB: first inode of the block; bitmaps: group */
   int32_t hnext;    /* hash chain (slot index), -1 = end */
   uint16_t pin;
@@ -126,18 +174,35 @@ struct ext2_fs {
   uint32_t log_bs;        /* log2(bs) */
   uint32_t spb;           /* sectors per block */
   uint32_t ppb;           /* block pointers per block */
-  uint32_t blocks_count, inodes_count, r_blocks;
-  uint32_t free_blocks, free_inodes;
+  uint64_t blocks_count, r_blocks, free_blocks;
+  uint32_t inodes_count, free_inodes;
   uint32_t first_data_block, bpg, ipg, groups;
   uint32_t inode_size, first_ino, rev;
+  uint32_t desc_size;     /* group descriptor size: 32 or >= 64 */
+  uint32_t want_extra_isize; /* s_want_extra_isize (or 32 when >=160B) */
   uint32_t itb_per_group; /* inode-table blocks per group */
-  uint32_t gdt_block;     /* first block of the group-descriptor table */
+  uint64_t gdt_block;     /* first block of the group-descriptor table */
   uint32_t feat_compat, feat_incompat, feat_ro;
+  uint32_t csum_seed;     /* ext4 metadata_csum seed */
   int filetype;           /* INCOMPAT_FILETYPE: dirents carry a type byte */
+  int has_csum;           /* RO_COMPAT_METADATA_CSUM */
+  int has_journal;        /* COMPAT_HAS_JOURNAL */
+  int is_64bit;           /* INCOMPAT_64BIT && desc_size >= 64 */
+  int is_ext4;            /* extents, 64bit, metadata_csum, huge_file, etc. */
   int sb_dirty;
   uint32_t feat_ro_disk;  /* RO_COMPAT as last written to the superblock */
-  uint32_t alloc_hint;    /* next-fit goal for block allocation */
+  uint64_t alloc_hint;    /* next-fit goal for block allocation */
   uint8_t sb_raw[1024];
+
+  /* JBD2 runtime journal state (managed by jbd2.c when j_active != 0) */
+  int j_active;
+  int recover_skipped;    /* 1: RO mount skipped dirty journal / RECOVER */
+  uint32_t j_seq;
+  uint32_t j_head;
+  uint32_t j_first;
+  uint32_t j_maxlen;
+  uint32_t j_csum_seed;
+  uint32_t j_feat_incompat;
 
   /* Host services (set by the caller before ext2_mount). */
   uint32_t (*now)(void);          /* seconds since the epoch; may be NULL */
@@ -154,6 +219,9 @@ struct ext2_fs {
   uint32_t npre_free, npre_total;
   uint8_t *prepool[EXT2_CACHE_MAX];
   uint32_t ordv[EXT2_CACHE_MAX], ordv2[EXT2_CACHE_MAX]; /* commit scratch */
+  uint8_t imgv[EXT2_CACHE_MAX];          /* commit scratch: phase image */
+  uint64_t j_blks[EXT2_CACHE_MAX];       /* JBD2 commit scratch: home blks */
+  uint8_t *j_bufs[EXT2_CACHE_MAX];       /* JBD2 commit scratch: data ptrs */
   uint8_t *scratch[EXT2_RUN_MAX]; /* commit: phase images of one run */
   uint32_t nscratch;
   uint32_t ra_ino;        /* read-ahead: last block read through the cache */
@@ -205,6 +273,28 @@ struct ext2_res {
  * INCOMPAT feature this driver does not know), -EIO (device).  On success
  * fs->ro says whether writes are allowed.  `force_ro` mounts read-only. */
 int ext2_mount(struct ext2_fs *fs, const struct ext2_dev *dev, int force_ro);
+
+/* Clean unmount: flush dirty data/metadata, checkpoint journal, clear
+ * INCOMPAT_RECOVER, set s_state |= EXT2_VALID_FS, update sb CRC32C, write
+ * superblock, and clear fs->mounted.  Returns 0 or -errno. */
+int ext2_umount(struct ext2_fs *fs);
+
+/* Low-level helpers used by jbd2.c and ext4_fsck.c:
+ *   ext2_open_raw: parse superblock + geometry + init cache without
+ *     replaying journal, reading root inode, or mutating disk.
+ *   ext2_bmap_blk: map logical block `lblk` of `ino` -> `*pblk` (0 = hole).
+ *   ext2_sb_update_csum: recompute s_checksum (offset 0x3FC) if METADATA_CSUM.
+ *   ext2_write_sb: update checksum and write sb_raw to sector 2.
+ *   ext2_inval_cache: discard all cached buffers (used after journal replay).
+ *   ext2_dev_read_blk / ext2_dev_write_blk: raw single-block device I/O. */
+int ext2_open_raw(struct ext2_fs *fs, const struct ext2_dev *dev);
+int ext2_bmap_blk(struct ext2_fs *fs, uint32_t ino, uint64_t lblk,
+                  uint64_t *pblk);
+void ext2_sb_update_csum(struct ext2_fs *fs);
+int ext2_write_sb(struct ext2_fs *fs);
+void ext2_inval_cache(struct ext2_fs *fs);
+int ext2_dev_read_blk(struct ext2_fs *fs, uint64_t blk, void *buf);
+int ext2_dev_write_blk(struct ext2_fs *fs, uint64_t blk, const void *buf);
 
 /* The ordered commit (cp/ext2w, docs/cp-ext2w.md section 2): every dirty
  * cached block, in the phase order that keeps an interrupted commit

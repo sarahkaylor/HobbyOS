@@ -270,7 +270,7 @@ static void test_ext4_extents_and_multimount(void) {
   uart_puts("  Running test_ext4_extents_and_multimount...\n");
   tests_run++;
 
-  /* Allocate two 256 KiB ext ramdisks: A (ext2 rw) and B (ext4 extents ro) */
+  /* Allocate two 256 KiB ext ramdisks: A (ext2 rw) and B (ext4 extents rw) */
   uint32_t pages = 64;
   uint64_t pa_a = frame_alloc_contig((int)pages);
   uint64_t pa_b = frame_alloc_contig((int)pages);
@@ -284,8 +284,11 @@ static void test_ext4_extents_and_multimount(void) {
   /* Populate inode 11 in img_b with EXT4_EXTENTS_FL (depth 1 -> index block 10
    * -> leaf data blocks 11..12, sparse hole at lblk 1, unwritten at lblk 2) */
   uint8_t *sb_b = img_b + 1024u;
+  uint8_t *gd_b = img_b + 4096u;
   pt_wr32(sb_b + 12, 64u - 13u);
   pt_wr32(sb_b + 16, 20u);
+  pt_wr16(gd_b + 12, (uint16_t)(64u - 13u));
+  pt_wr16(gd_b + 14, 20u);
   img_b[2u * 4096u] = 0xFFu;
   img_b[2u * 4096u + 1] = 0x1Fu; /* blocks 0..12 used */
   img_b[3u * 4096u + 1] = 0x0Fu; /* inode 11..12 marked */
@@ -348,8 +351,8 @@ static void test_ext4_extents_and_multimount(void) {
   ASSERT(ma != 0);
   ASSERT(mb != 0);
 
-  /* img_b has INCOMPAT_EXTENTS -> must mount read-only */
-  EXPECT_EQ((mb->flags & VFS_MNT_RO) != 0, 1);
+  /* img_b has INCOMPAT_EXTENTS -> must now mount read-write */
+  EXPECT_EQ((mb->flags & VFS_MNT_RO) != 0, 0);
 
   /* Write a file to /PT_EXTA/hello.txt via VFS */
   struct file fa;
@@ -388,12 +391,36 @@ static void test_ext4_extents_and_multimount(void) {
   EXPECT_EQ(page3[9], '9');
   (void)mb->ops->close(mb, &fb);
 
-  /* Write attempt on ext4 extents volume must fail with -EROFS */
+  /* Write & read back a new file on ext4 extents volume /PT_EXTB */
+  struct file fbw;
+  pt_zero(&fbw, sizeof fbw);
+  EXPECT_EQ(vfs_open("/PT_EXTB/rw.txt", 0x40 | 2 /* O_CREAT|O_RDWR */, 0644, &fbw), 0);
+  const char *emsg = "ext4-rw-ok";
+  EXPECT_EQ(mb->ops->write(mb, &fbw, emsg, 10), 10);
+  (void)mb->ops->close(mb, &fbw);
+
+  pt_zero(&fbw, sizeof fbw);
+  EXPECT_EQ(vfs_open("/PT_EXTB/rw.txt", 0, 0, &fbw), 0);
+  char erbuf[16];
+  pt_zero(erbuf, sizeof erbuf);
+  EXPECT_EQ(mb->ops->read(mb, &fbw, erbuf, 16), 10);
+  EXPECT_EQ(erbuf[0], 'e');
+  EXPECT_EQ(erbuf[9], 'k');
+  (void)mb->ops->close(mb, &fbw);
+
+  EXPECT_EQ(vfs_umount("/PT_EXTA"), 0);
+  EXPECT_EQ(vfs_umount("/PT_EXTB"), 0);
+
+  /* Unsupported RO_COMPAT flag (0x2000 = PROJECT) -> must mount read-only */
+  pt_wr32(sb_b + 100, EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER | 0x2000u);
+  mb = ext2v_mount_dev("/PT_EXTB", "ram_b_ro", &devb, 0, 32, 0);
+  ASSERT(mb != 0);
+  EXPECT_EQ((mb->flags & VFS_MNT_RO) != 0, 1);
+
   struct file fw;
   pt_zero(&fw, sizeof fw);
   EXPECT_EQ(vfs_open("/PT_EXTB/nope", 0x40 | 1, 0644, &fw), -EROFS);
 
-  EXPECT_EQ(vfs_umount("/PT_EXTA"), 0);
   EXPECT_EQ(vfs_umount("/PT_EXTB"), 0);
 
   for (uint32_t i = 0; i < pages; i++) {

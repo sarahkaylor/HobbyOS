@@ -21,6 +21,7 @@
 #include "page_cache.h"
 #include "part.h"
 #include "ext2_vfs.h"
+#include "ext4_fsck.h"
 #include "vfs.h"
 #ifdef __x86_64__
 #include "nv_priv.h"
@@ -32,6 +33,26 @@ static int boot_part_read(void *ctx, uint64_t sector, void *buf, uint32_t count)
   (void)ctx;
   return virtio_blk_read_sector(sector, buf, count);
 }
+
+#ifndef KERNEL_MODE_UNIT_TEST
+struct boot_esp_ctx {
+  uint64_t lba;
+  uint64_t nsecs;
+};
+
+static int boot_esp_part_read(void *ctx, uint64_t sector, void *buf, uint32_t count) {
+  const struct boot_esp_ctx *ec = (const struct boot_esp_ctx *)ctx;
+  return virtio_blk_read_part(ec->lba, ec->nsecs, sector, buf, count);
+}
+
+static void boot_esp_fsck_log(const char *msg) {
+  if (!msg || !msg[0]) return;
+  uart_puts(msg);
+  int n = 0;
+  while (msg[n]) n++;
+  if (n > 0 && msg[n - 1] != '\n') uart_puts("\n");
+}
+#endif
 
 void virtio_blk_handle_irq(void);
 extern int virtio_blk_irq;
@@ -613,13 +634,14 @@ void main(void) {
 
   struct part_table pt;
   int probed_ext2_root = 0;
+  int root_idx = -1;
 #ifdef KERNEL_MODE_UNIT_TEST
   /* Defer mounting ext2 root until unit_test.c after frame_test_suite()
      and fat16_test_suite(), so frame tests see a pristine free-block pool. */
   if (part_probe(boot_part_read, 0, virtio_blk_sectors(), &pt) == 0 &&
-      pt.root_ext2_idx >= 0) {
+      (root_idx = part_find_root_ext2(&pt)) >= 0) {
     extern void unit_test_set_deferred_ext2_root(uint64_t lba, uint64_t nsecs);
-    const struct part_entry *rp = &pt.entries[pt.root_ext2_idx];
+    const struct part_entry *rp = &pt.entries[root_idx];
     unit_test_set_deferred_ext2_root(rp->lba_start, rp->lba_count);
     if (pt.esp_idx >= 0) {
       const struct part_entry *ep = &pt.entries[pt.esp_idx];
@@ -641,13 +663,52 @@ void main(void) {
   }
 #else
   if (part_probe(boot_part_read, 0, virtio_blk_sectors(), &pt) == 0 &&
-      pt.root_ext2_idx >= 0) {
-    const struct part_entry *rp = &pt.entries[pt.root_ext2_idx];
-    if (ext2v_init_root(rp->lba_start, rp->lba_count)) {
+      (root_idx = part_find_root_ext2(&pt)) >= 0) {
+    const struct part_entry *rp = &pt.entries[root_idx];
+    int fsck_rc = ext2v_boot_fsck_root(rp->lba_start, rp->lba_count);
+    int force_ro = 0;
+    if (fsck_rc > 0 && (fsck_rc & EXT4_FSCK_UNFIXED) != 0) {
+      int sb_ext4 = rp->has_ext4_sb;
+      uint16_t s_errors = 0;
+      (void)ext2v_part_sb_info(rp->lba_start, rp->lba_count, &sb_ext4, &s_errors);
+      if (s_errors == 3u) {
+        uart_puts(sb_ext4 ? "[FSCK] / (ext4): unfixed errors with s_errors=panic; halting.\n"
+                          : "[FSCK] / (ext2): unfixed errors with s_errors=panic; halting.\n");
+        extern void halt(void);
+        halt();
+      }
+      uart_puts(sb_ext4 ? "[FSCK] / (ext4): mounting read-only due to unfixed errors\n"
+                        : "[FSCK] / (ext2): mounting read-only due to unfixed errors\n");
+      force_ro = 1;
+    } else if (fsck_rc < 0) {
+      uart_puts("[FSCK] root check reported fatal error; attempting read-only mount.\n");
+      force_ro = 1;
+    }
+    struct vfs_mount *rm = force_ro
+        ? ext2v_init_root_ro(rp->lba_start, rp->lba_count)
+        : ext2v_init_root(rp->lba_start, rp->lba_count);
+    if (rm) {
       probed_ext2_root = 1;
-      uart_puts("ext2 root filesystem mounted at '/'.\n");
+      int is_ext4 = rp->has_ext4_sb;
+      int is_ro = force_ro;
+      (void)ext2v_root_info(&is_ext4, &is_ro, 0);
+      if (is_ro) {
+        uart_puts(is_ext4 ? "ext4 root filesystem mounted read-only at '/'.\n"
+                          : "ext2 root filesystem mounted read-only at '/'.\n");
+      } else {
+        uart_puts(is_ext4 ? "ext4 root filesystem mounted at '/'.\n"
+                          : "ext2 root filesystem mounted at '/'.\n");
+      }
       if (pt.esp_idx >= 0) {
         const struct part_entry *ep = &pt.entries[pt.esp_idx];
+        struct boot_esp_ctx ectx = { ep->lba_start, ep->lba_count };
+        struct ext2_dev esp_dev;
+        esp_dev.ctx = &ectx;
+        esp_dev.read = boot_esp_part_read;
+        esp_dev.write = 0;
+        esp_dev.rwv = 0;
+        esp_dev.nsectors = ep->lba_count;
+        (void)fat16_boot_fsck_bpb(&esp_dev, boot_esp_fsck_log);
         if (fat16_init_at(ep->lba_start, ep->lba_count) == 0) {
           uart_puts("FAT-16 ESP filesystem initialized.\n");
         } else {
@@ -655,7 +716,7 @@ void main(void) {
         }
       }
     } else {
-      uart_puts("ext2 root initialization failed!\n");
+      uart_puts("ext4/ext2 root initialization failed!\n");
       return;
     }
   } else {
@@ -894,6 +955,7 @@ void main(void) {
 #ifdef __x86_64__
   (void)nv_gsp_unload();
 #endif
+  ext2v_shutdown_all();
   uart_puts("System halt.\n");
   extern void halt(void);
   halt();

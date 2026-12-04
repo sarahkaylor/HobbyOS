@@ -4,6 +4,7 @@
 #include "blk_cache.h"
 #include "page_cache.h"
 #include "ext2_vfs.h"
+#include "ext4_fsck.h"
 #include "fat16.h"
 #include "vfs.h"
 #include "lock.h" /* lock-scope gate: see the end of run_all_unit_tests */
@@ -47,17 +48,58 @@ void run_all_unit_tests(void) {
   frame_test_suite();
   fat16_test_suite();
   if (g_def_ext2_nsecs > 0) {
+    int fsck_rc = ext2v_boot_fsck_root(g_def_ext2_lba, g_def_ext2_nsecs);
+    int force_ro = 0;
+    if (fsck_rc > 0 && (fsck_rc & EXT4_FSCK_UNFIXED) != 0) {
+      int sb_ext4 = 0;
+      uint16_t s_errors = 0;
+      (void)ext2v_part_sb_info(g_def_ext2_lba, g_def_ext2_nsecs, &sb_ext4, &s_errors);
+      if (s_errors == 3u) {
+        uart_puts(sb_ext4 ? "[FSCK] / (ext4): unfixed errors with s_errors=panic; halting.\n"
+                          : "[FSCK] / (ext2): unfixed errors with s_errors=panic; halting.\n");
+        halt();
+      }
+      uart_puts(sb_ext4 ? "[FSCK] / (ext4): mounting read-only due to unfixed errors\n"
+                        : "[FSCK] / (ext2): mounting read-only due to unfixed errors\n");
+      force_ro = 1;
+    } else if (fsck_rc < 0) {
+      force_ro = 1;
+    }
     const char *rel_unused = 0;
     struct vfs_mount *old_root = vfs_resolve_mount("/", &rel_unused);
     if (old_root) (void)vfs_mount_unregister(old_root);
-    if (ext2v_init_root(g_def_ext2_lba, g_def_ext2_nsecs)) {
-      uart_puts("[UNIT] ext2 root mounted at '/' (ESP FAT16 at '/boot')\n");
+    struct vfs_mount *rm_init = force_ro
+        ? ext2v_init_root_ro(g_def_ext2_lba, g_def_ext2_nsecs)
+        : ext2v_init_root(g_def_ext2_lba, g_def_ext2_nsecs);
+    if (rm_init) {
+      int is_ext4 = 0, is_ro = 1;
+      uint16_t sb_magic = 0;
+      (void)ext2v_root_info(&is_ext4, &is_ro, &sb_magic);
+      if (is_ro) {
+        uart_puts(is_ext4 ? "[UNIT] ext4 root mounted read-only at '/' (ESP FAT16 at '/boot')\n"
+                          : "[UNIT] ext2 root mounted read-only at '/' (ESP FAT16 at '/boot')\n");
+      } else {
+        uart_puts(is_ext4 ? "[UNIT] ext4 root mounted at '/' (ESP FAT16 at '/boot')\n"
+                          : "[UNIT] ext2 root mounted at '/' (ESP FAT16 at '/boot')\n");
+      }
       if (fat16_is_mounted()) {
         extern const struct vfs_fs_ops *fat16_get_vfs_ops(void);
         (void)vfs_mkdir("/boot");
         (void)vfs_mount_register(VFS_FS_FAT16, "/boot", "fat16_esp", VFS_MNT_CI,
                                  fat16_get_vfs_ops(), 0);
       }
+      tests_run++;
+      struct vfs_mount *rm = ext2v_root_mount();
+      if ((fsck_rc != EXT4_FSCK_OK && fsck_rc != EXT4_FSCK_FIXED) ||
+          !rm || !rm->active || rm->type != VFS_FS_EXT2 ||
+          (rm->flags & VFS_MNT_RO) != 0 || is_ro || sb_magic != 0xEF53u) {
+        uart_puts("FAIL: deferred root mount/fsck/superblock check failed\n");
+        tests_failed++;
+      }
+    } else {
+      tests_run++;
+      uart_puts("FAIL: deferred ext4/ext2 root mount failed\n");
+      tests_failed++;
     }
   }
   locks_test_suite();
@@ -198,6 +240,8 @@ void run_all_unit_tests(void) {
     return;
   }
 #endif
+
+  ext2v_shutdown_all();
 
   // Halt qemu
   halt();

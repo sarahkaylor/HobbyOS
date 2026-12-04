@@ -100,32 +100,74 @@ if [ ! -f "$IMG" ]; then
 else
   IMG_MB=$(( $(wc -c < "$IMG") / 1048576 ))
   if [ "$IMG_MB" -lt 60 ]; then
-    bad "disk.img is only ${IMG_MB} MiB — the FAT16 image should be ~1000 MiB"
+    bad "disk.img is only ${IMG_MB} MiB — disk.img should be >= 60 MiB"
   else
     pass "disk.img present (${IMG_MB} MiB)"
   fi
 
-  # Prefer mtools (authoritative FAT listing); fall back to a raw-string probe.
-  if command -v mdir >/dev/null 2>&1; then
-    if mdir -i "$IMG" ::/boot 2>/dev/null | grep -qi 'hobbyos'; then
-      pass "FAT /boot/hobbyos.elf present in the image (mdir)"
-    else
-      bad "no /boot/hobbyos.elf inside disk.img (mdir ::/boot)"
-    fi
-    # mdir prints 8.3 names with a space instead of the dot ("ICEWM    BIN"),
-    # so match the stem only.
-    if mdir -i "$IMG" ::/ 2>/dev/null | grep -qiE 'icewm|xhobby'; then
-      pass "X11/icewm binaries staged at the FAT root"
-    else
-      info "no ICEWM/XHOBBY at the FAT root (x11-staged may have been skipped)"
-    fi
-  else
-    if LC_ALL=C grep -qai 'limine.conf' "$IMG"; then
-      pass "limine.conf string found in disk.img (raw probe; mtools not installed)"
-    else
-      info "mtools not installed and no limine.conf string found — image contents unverified"
-    fi
+  SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+  INJECT=""
+  for c in "$SCRIPT_DIR/../../../tools/disk_inject.py" "./tools/disk_inject.py" "$DIR/tools/disk_inject.py"; do
+    if [ -f "$c" ]; then INJECT="$c"; break; fi
+  done
+
+  KIND="unknown"
+  if [ -n "$INJECT" ] && command -v python3 >/dev/null 2>&1; then
+    KIND=$(python3 "$INJECT" probe "$IMG" 2>/dev/null || echo "unknown")
   fi
+
+  case "$KIND" in
+    gpt-ext4|gpt-ext2|mbr-ext4|mbr-ext2)
+      pass "disk.img layout is $KIND"
+      if command -v mdir >/dev/null 2>&1; then
+        if python3 "$INJECT" ls "$IMG" --esp /boot 2>/dev/null | grep -qi 'hobbyos'; then
+          pass "ESP /boot/hobbyos.elf present in the image ($KIND)"
+        else
+          bad "no /boot/hobbyos.elf inside ESP of disk.img"
+        fi
+      else
+        info "mdir not installed — skipped ESP /boot listing"
+      fi
+      ROOT_LS="$(python3 "$INJECT" ls "$IMG" / 2>/dev/null || true)"
+      if [ -n "$ROOT_LS" ]; then
+        if printf '%s\n' "$ROOT_LS" | grep -qiE 'ICEWM\.BIN|XHOBBY\.BIN'; then
+          pass "X11/icewm binaries staged at the root ($KIND)"
+        else
+          info "no ICEWM.BIN/XHOBBY.BIN at root (x11-staged may have been skipped)"
+        fi
+        if printf '%s\n' "$ROOT_LS" | grep -qi 'FSCKEXT4\.BIN'; then
+          pass "FSCKEXT4.BIN staged at the root ($KIND)"
+        else
+          bad "FSCKEXT4.BIN missing from root of disk.img ($KIND)"
+        fi
+      else
+        bad "could not list root directory of disk.img ($KIND) via disk_inject.py"
+      fi
+      ;;
+    fat16-raw|*)
+      # Legacy FAT16 (or unknown without disk_inject.py): prefer mtools, else raw probe.
+      if command -v mdir >/dev/null 2>&1; then
+        if mdir -i "$IMG" ::/boot 2>/dev/null | grep -qi 'hobbyos'; then
+          pass "FAT /boot/hobbyos.elf present in the image (mdir)"
+        else
+          bad "no /boot/hobbyos.elf inside disk.img (mdir ::/boot)"
+        fi
+        # mdir prints 8.3 names with a space instead of the dot ("ICEWM    BIN"),
+        # so match the stem only.
+        if mdir -i "$IMG" ::/ 2>/dev/null | grep -qiE 'icewm|xhobby'; then
+          pass "X11/icewm binaries staged at the FAT root"
+        else
+          info "no ICEWM/XHOBBY at the FAT root (x11-staged may have been skipped)"
+        fi
+      else
+        if LC_ALL=C grep -qai 'limine.conf' "$IMG"; then
+          pass "limine.conf string found in disk.img (raw probe; mtools not installed)"
+        else
+          info "mtools not installed and no limine.conf string found — image contents unverified"
+        fi
+      fi
+      ;;
+  esac
 fi
 
 # ---- 4. boot log (when the builder ran the KVM boot check) ------------------

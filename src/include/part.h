@@ -46,6 +46,7 @@ struct part_entry {
   int kind;             /* PART_KIND_* */
   int has_fat16_bpb;    /* 1 if lba_start has a valid FAT16 BPB */
   int has_ext2_sb;      /* 1 if lba_start + 2 has ext2 magic 0xEF53 */
+  int has_ext4_sb;      /* 1 if lba_start + 2 has ext4 feature flags */
 };
 
 struct part_table {
@@ -64,10 +65,20 @@ int part_is_fat16_bpb(const uint8_t *sec);
 /* Byte-wise check for an ext2/3/4 superblock magic (0xEF53) in a 1024B buffer. */
 int part_is_ext2_sb(const uint8_t *sb);
 
+/* Byte-wise check for an ext4 superblock (extents/64bit/flex_bg/csum/etc.) in a 1024B buffer. */
+int part_is_ext4_sb(const uint8_t *sb);
+
 /* Probe disk 0 (or any block device) for MBR/GPT partitions or raw FAT16.
  * `disk_sectors` may be 0 if unknown (bounds checks against it are skipped).
  * Returns 0 on success, -1 on I/O error or invalid arguments. */
 int part_probe(part_read_fn read_fn, void *ctx, uint64_t disk_sectors,
                struct part_table *out);
+
+/* Return the index of the root ext2/3/4 partition in `pt`: prefers
+ * pt->root_ext2_idx (valid primary superblock), otherwise falls back to the
+ * first valid PART_KIND_LINUX_EXT2 partition on a partitioned disk so boot-time
+ * fsck can recover a corrupted primary superblock from backup. Returns -1 if
+ * none exists. */
+int part_find_root_ext2(const struct part_table *pt);
 
 #endif /* PART_H */

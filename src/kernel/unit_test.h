@@ -1,6 +1,8 @@
 #ifndef UNIT_TEST_H
 #define UNIT_TEST_H
 
+#include <stdint.h>
+
 void uart_puts(const char *s);
 void print_int(int val);
 
@@ -36,6 +38,7 @@ extern int tests_failed;
 #define TEST(name) void name(void)
 
 void run_all_unit_tests(void);
+void unit_test_set_deferred_ext2_root(uint64_t lba, uint64_t nsecs);
 void frame_test_suite(void);
 void fat16_test_suite(void);
 void locks_test_suite(void);
