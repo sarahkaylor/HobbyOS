@@ -26,10 +26,12 @@
 #define SYS_WAITPID       39
 #define SYS_MMAP          62
 #define SYS_MUNMAP        63
+#define SYS_MPROTECT      81
 #define SYS_MADVISE       82
 
 #define SYS_EAGAIN        11
 
+#define PROT_NONE         0
 #define PROT_R            1
 #define PROT_W            2
 #define MAP_PRIVATE       0x02
@@ -174,6 +176,35 @@ void _start(void) {
   /* 1. Fill all 64 anonymous pages with parent's pattern (owner=1). */
   fill_pages(buf, 1u, 0u, NPAGES);
 
+  /* 1b. COW-before-swap: fork a child while resident (exercises X64_PTE_COW
+     sharing), verify child reads parent pattern cleanly, reap child, then
+     page out & fault back in to confirm sole-owner COW cleanup. */
+  {
+    long cpid = -SYS_EAGAIN;
+    for (int tries = 0; tries < 64 && cpid == -SYS_EAGAIN; tries++) {
+      cpid = syscall4(SYS_FORK, 0, 0, 0, 0);
+      if (cpid == -SYS_EAGAIN)
+        syscall4(SYS_YIELD, 0, 0, 0, 0);
+    }
+    if (cpid < 0)
+      fail(10, (int)cpid);
+    if (cpid == 0) {
+      int cbad = verify_pages(buf, 1u, 0u, 32u);
+      syscall4(SYS_EXIT, cbad >= 0 ? 1 : 0, 0, 0, 0);
+      for (;;) {}
+    }
+    int cst = -1;
+    long cw = syscall4(SYS_WAITPID, cpid, (long)(uintptr_t)&cst, 0, 0);
+    if (cw != cpid || cst != 0)
+      fail(11, cst);
+    if (syscall4(SYS_MADVISE, raw, (long)(32u * PAGE_SIZE), MADV_PAGEOUT, 0) != 0)
+      fail(12, 0);
+    int pbad = verify_pages(buf, 1u, 0u, 32u);
+    if (pbad >= 0)
+      fail(13, pbad);
+    fill_pages(buf, 1u, 0u, 32u);
+  }
+
   /* 2. Push all 64 pages out to /swapfile via MADV_PAGEOUT. */
   long rc = syscall4(SYS_MADVISE, raw, (long)total_len, MADV_PAGEOUT, 0);
   if (rc != 0)
@@ -236,6 +267,33 @@ void _start(void) {
     if (w != pids[c] || status != 0)
       fail(5, status);
   }
+
+  /* 5b. mprotect across swapped pages: PROT_NONE zaps swap slots (zero-fill
+     after restoring PROT_R|PROT_W); PROT_R downgrades swapped PTE and still
+     reads exact data before upgrading back to PROT_R|PROT_W for writes. */
+  rc = syscall4(SYS_MADVISE, raw, (long)(16u * PAGE_SIZE), MADV_PAGEOUT, 0);
+  if (rc != 0)
+    fail(51, (int)rc);
+  if (syscall4(SYS_MPROTECT, raw, (long)(8u * PAGE_SIZE), PROT_NONE, 0) != 0)
+    fail(52, 0);
+  if (syscall4(SYS_MPROTECT, raw, (long)(8u * PAGE_SIZE), PROT_R | PROT_W, 0) != 0)
+    fail(53, 0);
+  bad = verify_zero(buf, 0u, 8u);
+  if (bad >= 0)
+    fail(54, bad);
+  if (syscall4(SYS_MPROTECT, raw + (long)(8u * PAGE_SIZE),
+               (long)(8u * PAGE_SIZE), PROT_R, 0) != 0)
+    fail(55, 0);
+  bad = verify_pages(buf, 1u, 8u, 8u);
+  if (bad >= 0)
+    fail(56, bad);
+  if (syscall4(SYS_MPROTECT, raw + (long)(8u * PAGE_SIZE),
+               (long)(8u * PAGE_SIZE), PROT_R | PROT_W, 0) != 0)
+    fail(57, 0);
+  fill_pages(buf, 9u, 8u, 8u);
+  bad = verify_pages(buf, 9u, 8u, 8u);
+  if (bad >= 0)
+    fail(58, bad);
 
   /* 6. Page out 32 pages and munmap the whole mapping while swapped. */
   rc = syscall4(SYS_MADVISE, raw, (long)(32u * PAGE_SIZE), MADV_PAGEOUT, 0);

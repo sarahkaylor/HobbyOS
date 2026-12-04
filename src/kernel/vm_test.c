@@ -3872,6 +3872,126 @@ static void test_vm_oom_killer_policy(void) {
   EXPECT_EQ(frame_free_count(), free0);
 }
 
+static void test_vm_swap_cow_and_mprotect(void) {
+  tests_run++;
+  uart_puts("  Running test_vm_swap_cow_and_mprotect...\n");
+  int free0 = frame_free_count();
+  uint32_t sw_free0 = swap_free_slots();
+
+  struct addr_space *par_as = vm_as_create(VM_TEST_TAG);
+  ASSERT(par_as != 0);
+  struct process par;
+  for (unsigned i = 0; i < sizeof(par); i++) ((uint8_t *)&par)[i] = 0;
+  par.pid = VM_TEST_TAG;
+  par.tgid = VM_TEST_TAG;
+  par.as = par_as;
+
+  int64_t base = vm_mmap(&par, 0, 16 * FRAME_SIZE, VM_PROT_READ | VM_PROT_WRITE,
+                         VM_MAP_PRIVATE | VM_MAP_ANONYMOUS, -1, 0);
+  ASSERT(base > 0);
+  uint64_t b = (uint64_t)base;
+
+  static uint8_t wbuf[FRAME_SIZE];
+  static uint8_t rbuf[FRAME_SIZE];
+  for (uint32_t i = 0; i < 16; i++) {
+    vm_test_fill_pat(wbuf, 400u + i);
+    EXPECT_EQ(vm_kwrite(&par, b + (uint64_t)i * FRAME_SIZE, wbuf, FRAME_SIZE), 0);
+  }
+
+  /* Clone into child via vm_as_clone_into: creates COW-shared leaves in cowt_tab on x86_64. */
+  struct addr_space *ch_as = vm_as_create(VM_TEST_TAG + 1);
+  ASSERT(ch_as != 0);
+  EXPECT_EQ(vm_as_clone_into(par_as, ch_as), 0);
+  struct process ch;
+  for (unsigned i = 0; i < sizeof(ch); i++) ((uint8_t *)&ch)[i] = 0;
+  ch.pid = VM_TEST_TAG + 1;
+  ch.tgid = VM_TEST_TAG + 1;
+  ch.as = ch_as;
+
+#ifdef __x86_64__
+  /* COW-shared pages must be skipped cleanly by swap-out without corrupting child. */
+  EXPECT_EQ(vm_swapout_range(par_as, b, 16 * FRAME_SIZE), 0);
+#endif
+  for (uint32_t i = 0; i < 16; i++) {
+    EXPECT_EQ(vm_user_read(&ch, b + (uint64_t)i * FRAME_SIZE, rbuf, FRAME_SIZE), 0);
+    EXPECT_EQ(vm_test_check_pat(rbuf, 400u + i), 1);
+  }
+
+  /* Break COW on pages 0..7 in parent; pages 8..15 stay COW-shared on x86_64. */
+  for (uint32_t i = 0; i < 8; i++) {
+    vm_test_fill_pat(wbuf, 500u + i);
+    EXPECT_EQ(vm_kwrite(&par, b + (uint64_t)i * FRAME_SIZE, wbuf, FRAME_SIZE), 0);
+  }
+#ifdef __x86_64__
+  EXPECT_EQ(vm_swapout_range(par_as, b, 16 * FRAME_SIZE), 8);
+  EXPECT_EQ((int)vm_as_swap_frames(par_as), 8);
+#else
+  EXPECT_EQ(vm_swapout_range(par_as, b, 16 * FRAME_SIZE), 16);
+  EXPECT_EQ((int)vm_as_swap_frames(par_as), 16);
+#endif
+  for (uint32_t i = 0; i < 16; i++) {
+    EXPECT_EQ(vm_user_read(&ch, b + (uint64_t)i * FRAME_SIZE, rbuf, FRAME_SIZE), 0);
+    EXPECT_EQ(vm_test_check_pat(rbuf, 400u + i), 1);
+  }
+
+  /* Tear down child: pages 8..15 become sole-owner COW in parent and can now swap out. */
+  vm_as_teardown(ch_as);
+#ifdef __x86_64__
+  EXPECT_EQ(vm_swapout_range(par_as, b, 16 * FRAME_SIZE), 8);
+#endif
+  EXPECT_EQ((int)vm_as_swap_frames(par_as), 16);
+
+  /* Fault all 16 pages back in writable and verify exact contents + writable leaf bits. */
+  EXPECT_EQ(vm_touch(&par, b, 16 * FRAME_SIZE, 1), 0);
+  EXPECT_EQ((int)vm_as_swap_frames(par_as), 0);
+  for (uint32_t i = 0; i < 16; i++) {
+    uint64_t va = b + (uint64_t)i * FRAME_SIZE;
+    EXPECT_EQ(vm_user_read(&par, va, rbuf, FRAME_SIZE), 0);
+    EXPECT_EQ(vm_test_check_pat(rbuf, (i < 8 ? 500u : 400u) + i), 1);
+    uint64_t leaf = 0;
+    EXPECT_EQ(vm_arch_walk(par_as, va, &leaf), 0);
+    EXPECT_EQ(vm_arch_leaf_is_writable(leaf), 1);
+  }
+
+  /* mprotect on swapped pages: RO downgrade + RW upgrade + PROT_NONE zap + teardown cleanup. */
+  EXPECT_EQ(vm_swapout_range(par_as, b, 8 * FRAME_SIZE), 8);
+  EXPECT_EQ(vm_mprotect(&par, b, 8 * FRAME_SIZE, VM_PROT_READ), 0);
+  EXPECT_EQ(vm_mprotect(&par, b + 4 * FRAME_SIZE, 4 * FRAME_SIZE,
+                        VM_PROT_READ | VM_PROT_WRITE), 0);
+  /* Read-fault pages 0..3 -> must be mapped RO with original bytes. */
+  for (uint32_t i = 0; i < 4; i++) {
+    uint64_t va = b + (uint64_t)i * FRAME_SIZE;
+    EXPECT_EQ(vm_user_read(&par, va, rbuf, FRAME_SIZE), 0);
+    EXPECT_EQ(vm_test_check_pat(rbuf, 500u + i), 1);
+    uint64_t leaf = 0;
+    EXPECT_EQ(vm_arch_walk(par_as, va, &leaf), 0);
+    EXPECT_EQ(vm_arch_leaf_is_writable(leaf), 0);
+  }
+  /* Write-fault pages 4..7 -> upgraded while swapped, must map RW with original bytes. */
+  EXPECT_EQ(vm_touch(&par, b + 4 * FRAME_SIZE, 4 * FRAME_SIZE, 1), 0);
+  for (uint32_t i = 4; i < 8; i++) {
+    uint64_t va = b + (uint64_t)i * FRAME_SIZE;
+    EXPECT_EQ(vm_user_read(&par, va, rbuf, FRAME_SIZE), 0);
+    EXPECT_EQ(vm_test_check_pat(rbuf, 500u + i), 1);
+    uint64_t leaf = 0;
+    EXPECT_EQ(vm_arch_walk(par_as, va, &leaf), 0);
+    EXPECT_EQ(vm_arch_leaf_is_writable(leaf), 1);
+  }
+
+  /* Restore pages 0..3 RW, swap out pages 0..7, PROT_NONE zap 0..3 -> frees 4 slots immediately. */
+  EXPECT_EQ(vm_mprotect(&par, b, 4 * FRAME_SIZE, VM_PROT_READ | VM_PROT_WRITE), 0);
+  EXPECT_EQ(vm_swapout_range(par_as, b, 8 * FRAME_SIZE), 8);
+  EXPECT_EQ(swap_free_slots(), sw_free0 - 8u);
+  EXPECT_EQ(vm_mprotect(&par, b, 4 * FRAME_SIZE, 0), 0);
+  EXPECT_EQ(swap_free_slots(), sw_free0 - 4u);
+  EXPECT_EQ((int)vm_as_swap_frames(par_as), 4);
+
+  /* Teardown with pages 4..7 still swapped must free all frames & swap slots cleanly. */
+  vm_as_teardown(par_as);
+  EXPECT_EQ(frame_free_count(), free0);
+  EXPECT_EQ(swap_free_slots(), sw_free0);
+}
+
 void vm_swap_oom_test_suite(void) {
   uart_puts("vm_swap_oom_test_suite:\n");
   (void)vm_reclaim_pages(100000, 0, 0);
@@ -3889,6 +4009,7 @@ void vm_swap_oom_test_suite(void) {
 
   test_vm_swap_roundtrip_and_mlock(&ram);
   test_vm_swap_fork_and_cleanup();
+  test_vm_swap_cow_and_mprotect();
   test_vm_reclaim_pressure_swap();
   test_vm_oom_killer_policy();
 
