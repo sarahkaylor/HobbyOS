@@ -18,6 +18,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
 /* Core X11 opcodes & constants */
 #define X_OP_CREATE_WINDOW       1
 #define X_OP_GET_GEOMETRY        14
@@ -140,6 +144,7 @@ struct hbrdp_x11_bridge {
   pthread_mutex_t      mu;
   pthread_mutex_t      resize_rpc_mu;
   pthread_cond_t       resize_cv;
+  int                  use_mono_cond;
 
   /* Connection & screen state (protected by mu) */
   int      connected;
@@ -194,6 +199,47 @@ static uint64_t mono_ms(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+}
+
+static int x11_make_nonblock_pipe(int fds[2]) {
+#if defined(__APPLE__)
+  if (pipe(fds) != 0) return -1;
+  for (int i = 0; i < 2; i++) {
+    int fl = fcntl(fds[i], F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fds[i], F_SETFL, fl | O_NONBLOCK);
+    int fdfl = fcntl(fds[i], F_GETFD, 0);
+    if (fdfl >= 0) (void)fcntl(fds[i], F_SETFD, fdfl | FD_CLOEXEC);
+  }
+  return 0;
+#else
+  return pipe2(fds, O_NONBLOCK | O_CLOEXEC);
+#endif
+}
+
+static void x11_cond_init_mono(pthread_cond_t *cv, int *use_mono_out) {
+  int mono = 0;
+#if defined(CLOCK_MONOTONIC) && !defined(__APPLE__)
+  pthread_condattr_t attr;
+  if (pthread_condattr_init(&attr) == 0) {
+    if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 &&
+        pthread_cond_init(cv, &attr) == 0) {
+      mono = 1;
+    }
+    pthread_condattr_destroy(&attr);
+  }
+#endif
+  if (!mono)
+    pthread_cond_init(cv, NULL);
+  if (use_mono_out) *use_mono_out = mono;
+}
+
+int hbrdp_x11_calc_retry_wait_ms(uint64_t next_retry_ms, uint64_t now) {
+  if (next_retry_ms <= now)
+    return 100;
+  uint64_t diff = next_retry_ms - now;
+  if (diff > 500ull)
+    return 500;
+  return diff < 1ull ? 1 : (int)diff;
 }
 
 uint64_t hbrdp_clip_hash64(const void *data, size_t len) {
@@ -286,11 +332,11 @@ static int x11_pop_ev(struct x11_conn *x, uint8_t out[32]) {
   return 1;
 }
 
-static uint16_t x11_send_req(struct x11_conn *x, const void *req, size_t len) {
+static int x11_send_req(struct x11_conn *x, const void *req, size_t len) {
   if (x11_write_all(x, req, len, 2000) != 0)
-    return 0;
-  x->seq++;
-  return x->seq;
+    return -1;
+  x->seq = (uint16_t)(x->seq + 1u);
+  return (int)x->seq;
 }
 
 /* Wait for X11 reply matching want_seq.
@@ -491,10 +537,10 @@ static uint32_t x11_intern_atom(struct x11_conn *x, const char *name) {
   put_u16(req + 2, (uint16_t)(total / 4));
   put_u16(req + 4, (uint16_t)nlen);
   memcpy(req + 8, name, nlen);
-  uint16_t seq = x11_send_req(x, req, total);
-  if (!seq) return 0;
+  int seq = x11_send_req(x, req, total);
+  if (seq < 0) return 0;
   uint8_t rep[32];
-  if (x11_wait_reply(x, seq, rep, NULL, NULL, 2000) != 0)
+  if (x11_wait_reply(x, (uint16_t)seq, rep, NULL, NULL, 2000) != 0)
     return 0;
   return get_u32(rep + 8);
 }
@@ -511,10 +557,10 @@ static int x11_query_ext(struct x11_conn *x, const char *name,
   put_u16(req + 2, (uint16_t)(total / 4));
   put_u16(req + 4, (uint16_t)nlen);
   memcpy(req + 8, name, nlen);
-  uint16_t seq = x11_send_req(x, req, total);
-  if (!seq) return 0;
+  int seq = x11_send_req(x, req, total);
+  if (seq < 0) return 0;
   uint8_t rep[32];
-  if (x11_wait_reply(x, seq, rep, NULL, NULL, 2000) != 0)
+  if (x11_wait_reply(x, (uint16_t)seq, rep, NULL, NULL, 2000) != 0)
     return 0;
   if (!rep[8]) return 0;
   if (major_op) *major_op = rep[9];
@@ -552,9 +598,9 @@ static int x11_change_property(struct x11_conn *x, uint32_t win, uint32_t prop,
     put_u32(req + 20, (uint32_t)chunk_elems);
     if (chunk_bytes > 0 && data)
       memcpy(req + 24, (const uint8_t *)data + sent_elems * elem_sz, chunk_bytes);
-    uint16_t seq = x11_send_req(x, req, total);
+    int seq = x11_send_req(x, req, total);
     free(req);
-    if (!seq) return -1;
+    if (seq < 0) return -1;
 
     sent_elems += chunk_elems;
     cur_mode = 2; /* Append */
@@ -569,7 +615,7 @@ static int x11_delete_property(struct x11_conn *x, uint32_t win, uint32_t prop) 
   put_u16(req + 2, 3);
   put_u32(req + 4, win);
   put_u32(req + 8, prop);
-  return x11_send_req(x, req, sizeof(req)) ? 0 : -1;
+  return x11_send_req(x, req, sizeof(req)) >= 0 ? 0 : -1;
 }
 
 static int x11_set_sel_owner(struct x11_conn *x, uint32_t owner, uint32_t sel,
@@ -581,7 +627,7 @@ static int x11_set_sel_owner(struct x11_conn *x, uint32_t owner, uint32_t sel,
   put_u32(req + 4, owner);
   put_u32(req + 8, sel);
   put_u32(req + 12, ts);
-  return x11_send_req(x, req, sizeof(req)) ? 0 : -1;
+  return x11_send_req(x, req, sizeof(req)) >= 0 ? 0 : -1;
 }
 
 static int x11_convert_selection(struct x11_conn *x, uint32_t req_win,
@@ -596,7 +642,7 @@ static int x11_convert_selection(struct x11_conn *x, uint32_t req_win,
   put_u32(req + 12, target);
   put_u32(req + 16, prop);
   put_u32(req + 20, ts);
-  return x11_send_req(x, req, sizeof(req)) ? 0 : -1;
+  return x11_send_req(x, req, sizeof(req)) >= 0 ? 0 : -1;
 }
 
 static int x11_send_sel_notify(struct x11_conn *x, uint32_t ts, uint32_t requestor,
@@ -615,7 +661,7 @@ static int x11_send_sel_notify(struct x11_conn *x, uint32_t ts, uint32_t request
   put_u32(ev + 12, sel);
   put_u32(ev + 16, target);
   put_u32(ev + 20, prop);
-  return x11_send_req(x, req, sizeof(req)) ? 0 : -1;
+  return x11_send_req(x, req, sizeof(req)) >= 0 ? 0 : -1;
 }
 
 static int x11_get_property_chunk(struct x11_conn *x, uint32_t win, uint32_t prop,
@@ -637,12 +683,12 @@ static int x11_get_property_chunk(struct x11_conn *x, uint32_t win, uint32_t pro
   put_u32(req + 16, 0); /* long_offset */
   put_u32(req + 20, (HBRDP_CLIP_MAX_BYTES + 3u) / 4u);
 
-  uint16_t seq = x11_send_req(x, req, sizeof(req));
-  if (!seq) return -1;
+  int seq = x11_send_req(x, req, sizeof(req));
+  if (seq < 0) return -1;
   uint8_t rep[32];
   uint8_t *extra = NULL;
   size_t extra_len = 0;
-  if (x11_wait_reply(x, seq, rep, &extra, &extra_len, 2000) != 0)
+  if (x11_wait_reply(x, (uint16_t)seq, rep, &extra, &extra_len, 2000) != 0)
     return -1;
 
   uint8_t fmt = rep[1];
@@ -672,13 +718,13 @@ static int rr_query_screen_size(struct x11_conn *x, uint16_t *w_out, uint16_t *h
   req[1] = RR_GET_SCREEN_RESOURCES;
   put_u16(req + 2, 2);
   put_u32(req + 4, x->root);
-  uint16_t seq = x11_send_req(x, req, sizeof(req));
-  if (!seq) return -1;
+  int seq = x11_send_req(x, req, sizeof(req));
+  if (seq < 0) return -1;
 
   uint8_t rep[32];
   uint8_t *extra = NULL;
   size_t extra_len = 0;
-  if (x11_wait_reply(x, seq, rep, &extra, &extra_len, 2000) != 0)
+  if (x11_wait_reply(x, (uint16_t)seq, rep, &extra, &extra_len, 2000) != 0)
     return -1;
 
   uint32_t cfg_ts = get_u32(rep + 12);
@@ -698,10 +744,10 @@ static int rr_query_screen_size(struct x11_conn *x, uint16_t *w_out, uint16_t *h
   put_u32(creq + 4, crtc0);
   put_u32(creq + 8, cfg_ts);
   seq = x11_send_req(x, creq, sizeof(creq));
-  if (!seq) return -1;
+  if (seq < 0) return -1;
 
   uint8_t crep[32];
-  if (x11_wait_reply(x, seq, crep, NULL, NULL, 2000) != 0)
+  if (x11_wait_reply(x, (uint16_t)seq, crep, NULL, NULL, 2000) != 0)
     return -1;
   uint32_t mode = get_u32(crep + 20);
   uint16_t cw = get_u16(crep + 16);
@@ -732,10 +778,10 @@ static int rr_set_crtc(struct x11_conn *x, uint32_t crtc, uint32_t cfg_ts,
   if (has_out)
     put_u32(req + 28, output);
 
-  uint16_t seq = x11_send_req(x, req, len);
-  if (!seq) return -1;
+  int seq = x11_send_req(x, req, len);
+  if (seq < 0) return -1;
   uint8_t rep[32];
-  if (x11_wait_reply(x, seq, rep, NULL, NULL, 2000) != 0)
+  if (x11_wait_reply(x, (uint16_t)seq, rep, NULL, NULL, 2000) != 0)
     return -1;
   return (rep[1] == RR_SET_CONFIG_SUCCESS) ? 0 : -1;
 }
@@ -779,10 +825,10 @@ static uint32_t rr_create_custom_mode(struct x11_conn *x, uint16_t w, uint16_t h
   put_u32(mi + 28, 0);         /* modeFlags */
   memcpy(req + 40, name, (size_t)nlen);
 
-  uint16_t seq = x11_send_req(x, req, total);
-  if (!seq) return 0;
+  int seq = x11_send_req(x, req, total);
+  if (seq < 0) return 0;
   uint8_t rep[32];
-  if (x11_wait_reply(x, seq, rep, NULL, NULL, 2000) != 0)
+  if (x11_wait_reply(x, (uint16_t)seq, rep, NULL, NULL, 2000) != 0)
     return 0;
   return get_u32(rep + 8);
 }
@@ -831,13 +877,13 @@ static int rr_apply_resize(struct x11_conn *x, uint16_t w, uint16_t h) {
   req[1] = RR_GET_SCREEN_RESOURCES;
   put_u16(req + 2, 2);
   put_u32(req + 4, x->root);
-  uint16_t seq = x11_send_req(x, req, sizeof(req));
-  if (!seq) return HBRDP_RESIZE_FAILED;
+  int seq = x11_send_req(x, req, sizeof(req));
+  if (seq < 0) return HBRDP_RESIZE_FAILED;
 
   uint8_t rep[32];
   uint8_t *extra = NULL;
   size_t extra_len = 0;
-  if (x11_wait_reply(x, seq, rep, &extra, &extra_len, 2000) != 0 || !extra) {
+  if (x11_wait_reply(x, (uint16_t)seq, rep, &extra, &extra_len, 2000) != 0 || !extra) {
     free(extra);
     return HBRDP_RESIZE_FAILED;
   }
@@ -898,7 +944,7 @@ static int rr_apply_resize(struct x11_conn *x, uint16_t w, uint16_t h) {
   put_u16(sreq + 10, h);
   put_u32(sreq + 12, hb_px_to_mm(w));
   put_u32(sreq + 16, hb_px_to_mm(h));
-  if (!x11_send_req(x, sreq, sizeof(sreq)) ||
+  if (x11_send_req(x, sreq, sizeof(sreq)) < 0 ||
       rr_set_crtc(x, crtc, cfg_ts, target_mode, output) != 0) {
     /* Roll back to previous mode so display is never left blank. */
     put_u16(sreq + 8, x->root_w);
@@ -1025,7 +1071,7 @@ static int x11_connect_and_setup(struct hbrdp_x11_bridge *b, struct x11_conn *x)
   put_u32(cw_req + 24, 0); /* CopyFromParent visual */
   put_u32(cw_req + 28, X_CW_EVENT_MASK);
   put_u32(cw_req + 32, X_PROPERTY_CHANGE_MASK);
-  if (!x11_send_req(x, cw_req, sizeof(cw_req))) {
+  if (x11_send_req(x, cw_req, sizeof(cw_req)) < 0) {
     x11_close_conn(x);
     return -1;
   }
@@ -1049,9 +1095,9 @@ static int x11_connect_and_setup(struct hbrdp_x11_bridge *b, struct x11_conn *x)
     put_u16(qv + 2, 3);
     put_u32(qv + 4, 5);
     put_u32(qv + 8, 0);
-    uint16_t seq = x11_send_req(x, qv, sizeof(qv));
+    int seq = x11_send_req(x, qv, sizeof(qv));
     uint8_t rep[32];
-    if (seq && x11_wait_reply(x, seq, rep, NULL, NULL, 2000) == 0) {
+    if (seq >= 0 && x11_wait_reply(x, (uint16_t)seq, rep, NULL, NULL, 2000) == 0) {
       x->have_xfixes = 1;
       if (x->atom_clipboard) {
         uint8_t ss[16];
@@ -1082,9 +1128,9 @@ static int x11_connect_and_setup(struct hbrdp_x11_bridge *b, struct x11_conn *x)
     put_u16(qv + 2, 3);
     put_u32(qv + 4, 1);
     put_u32(qv + 8, 5);
-    uint16_t seq = x11_send_req(x, qv, sizeof(qv));
+    int seq = x11_send_req(x, qv, sizeof(qv));
     uint8_t rep[32];
-    if (seq && x11_wait_reply(x, seq, rep, NULL, NULL, 2000) == 0) {
+    if (seq >= 0 && x11_wait_reply(x, (uint16_t)seq, rep, NULL, NULL, 2000) == 0) {
       x->have_randr = 1;
       /* Query screen size range. */
       uint8_t sr[8];
@@ -1094,7 +1140,7 @@ static int x11_connect_and_setup(struct hbrdp_x11_bridge *b, struct x11_conn *x)
       put_u16(sr + 2, 2);
       put_u32(sr + 4, x->root);
       seq = x11_send_req(x, sr, sizeof(sr));
-      if (seq && x11_wait_reply(x, seq, rep, NULL, NULL, 2000) == 0) {
+      if (seq >= 0 && x11_wait_reply(x, (uint16_t)seq, rep, NULL, NULL, 2000) == 0) {
         uint16_t minw = get_u16(rep + 8);
         uint16_t minh = get_u16(rep + 10);
         uint16_t maxw = get_u16(rep + 12);
@@ -1495,8 +1541,7 @@ static void *x11_thread_fn(void *arg) {
       process_bridge_commands(b, &x);
 
       struct pollfd pfd = { .fd = b->cmd_pipe[0], .events = POLLIN };
-      int wait_ms = (next_retry_ms > mono_ms()) ? (int)(next_retry_ms - mono_ms()) : 100;
-      if (wait_ms > 500) wait_ms = 500;
+      int wait_ms = hbrdp_x11_calc_retry_wait_ms(next_retry_ms, mono_ms());
       if (poll(&pfd, 1, wait_ms) > 0 && (pfd.revents & POLLIN)) {
         uint8_t drain[32];
         while (read(b->cmd_pipe[0], drain, sizeof(drain)) > 0) {}
@@ -1520,7 +1565,8 @@ static void *x11_thread_fn(void *arg) {
     int pr = poll(pfds, 2, x.incr_active ? 200 : 1000);
     if (pr < 0) {
       if (errno == EINTR) continue;
-      break;
+      usleep(50000);
+      continue;
     }
 
     if (pfds[1].revents & POLLIN) {
@@ -1593,7 +1639,7 @@ struct hbrdp_x11_bridge *hbrdp_x11_start(const struct hbrdp_x11_cfg *cfg) {
   atomic_init(&b->stopping, 0);
   pthread_mutex_init(&b->mu, NULL);
   pthread_mutex_init(&b->resize_rpc_mu, NULL);
-  pthread_cond_init(&b->resize_cv, NULL);
+  x11_cond_init_mono(&b->resize_cv, &b->use_mono_cond);
 
   const char *dpy = cfg->display;
   if (!dpy || !dpy[0]) dpy = getenv("DISPLAY");
@@ -1601,7 +1647,7 @@ struct hbrdp_x11_bridge *hbrdp_x11_start(const struct hbrdp_x11_cfg *cfg) {
   snprintf(b->display_str, sizeof(b->display_str), "%s", dpy);
 
   if (!cfg->disabled) {
-    if (pipe2(b->cmd_pipe, O_NONBLOCK | O_CLOEXEC) != 0) {
+    if (x11_make_nonblock_pipe(b->cmd_pipe) != 0) {
       pthread_cond_destroy(&b->resize_cv);
       pthread_mutex_destroy(&b->resize_rpc_mu);
       pthread_mutex_destroy(&b->mu);
@@ -1692,7 +1738,11 @@ int hbrdp_x11_request_resize(struct hbrdp_x11_bridge *b,
   wake_x11_thread(b);
 
   struct timespec ts;
+#if defined(CLOCK_MONOTONIC) && !defined(__APPLE__)
+  clock_gettime(b->use_mono_cond ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ts);
+#else
   clock_gettime(CLOCK_REALTIME, &ts);
+#endif
   ts.tv_sec += 2;
 
   pthread_mutex_lock(&b->mu);
@@ -1740,4 +1790,43 @@ size_t hbrdp_x11_get_clipboard(struct hbrdp_x11_bridge *b,
   }
   pthread_mutex_unlock(&b->mu);
   return len;
+}
+
+int hbrdp_x11_selftest_seq_wrap(void) {
+  int sv[2] = { -1, -1 };
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0)
+    return -1;
+  int fl = fcntl(sv[0], F_GETFL, 0);
+  if (fl >= 0) (void)fcntl(sv[0], F_SETFL, fl | O_NONBLOCK);
+
+  struct x11_conn x;
+  memset(&x, 0, sizeof(x));
+  x.fd = sv[0];
+  x.seq = 0xFFFEu;
+
+  uint8_t dummy_req[4] = { 43, 0, 1, 0 }; /* 4-byte X11 request */
+  int s1 = x11_send_req(&x, dummy_req, sizeof(dummy_req));
+  int s2 = x11_send_req(&x, dummy_req, sizeof(dummy_req)); /* wraps to 0 */
+  int s3 = x11_send_req(&x, dummy_req, sizeof(dummy_req)); /* 1 */
+
+  int ok = (s1 == 0xFFFF && s2 == 0 && s3 == 1);
+  if (ok) {
+    uint8_t reply[32];
+    memset(reply, 0, sizeof(reply));
+    reply[0] = 1; /* X11 Reply */
+    put_u16(reply + 2, 0u);
+    reply[8] = 0x5Au;
+    ssize_t wr = send(sv[1], reply, sizeof(reply), MSG_NOSIGNAL);
+    uint8_t rep_out[32];
+    memset(rep_out, 0, sizeof(rep_out));
+    if (wr != (ssize_t)sizeof(reply) ||
+        x11_wait_reply(&x, (uint16_t)s2, rep_out, NULL, NULL, 1000) != 0 ||
+        get_u16(rep_out + 2) != 0u || rep_out[8] != 0x5Au) {
+      ok = 0;
+    }
+  }
+
+  close(sv[0]);
+  close(sv[1]);
+  return ok ? 0 : -1;
 }

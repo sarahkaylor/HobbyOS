@@ -3789,43 +3789,52 @@ static void test_vm_oom_killer_policy(void) {
   int free0 = frame_free_count();
   int old_init = process_get_protected_init();
 
-  /* Create 4 real v2 processes in proc_table:
+  /* Create 5 real v2 processes in proc_table:
      - p_init   : protected init (24 pages) -> MUST be spared
      - p_immune : oom_score_adj=-1000 (24 pages) -> MUST be spared
-     - p_small  : normal (4 pages) -> spared while p_hog exists
-     - p_hog    : normal (24 pages) -> MUST be selected & killed first */
+     - p_daemon : oom_score_adj=-900 (24 pages, like hbrdpd) -> spared while p_small lives
+     - p_small  : normal adj=0 (4 pages) -> killed before p_daemon despite smaller RSS
+     - p_hog    : normal adj=+100 (24 pages) -> MUST be selected & killed first */
   int pid_init = process_create_v2();
   int pid_imm = process_create_v2();
+  int pid_daemon = process_create_v2();
   int pid_small = process_create_v2();
   int pid_hog = process_create_v2();
-  ASSERT(pid_init > 0 && pid_imm > 0 && pid_small > 0 && pid_hog > 0);
+  ASSERT(pid_init > 0 && pid_imm > 0 && pid_daemon > 0 && pid_small > 0 && pid_hog > 0);
 
   struct process *p_init = process_get_pcb(pid_init);
   struct process *p_imm = process_get_pcb(pid_imm);
+  struct process *p_daemon = process_get_pcb(pid_daemon);
   struct process *p_small = process_get_pcb(pid_small);
   struct process *p_hog = process_get_pcb(pid_hog);
   p_init->state = PROC_STATE_BLOCKED;
   p_imm->state = PROC_STATE_BLOCKED;
+  p_daemon->state = PROC_STATE_BLOCKED;
   p_small->state = PROC_STATE_BLOCKED;
   p_hog->state = PROC_STATE_BLOCKED;
   process_set_protected_init(pid_init);
   EXPECT_EQ(process_set_oom_score_adj(pid_imm, OOM_SCORE_ADJ_MIN), 0);
+  EXPECT_EQ(process_set_oom_score_adj(pid_daemon, -900), 0);
   EXPECT_EQ(process_set_oom_score_adj(pid_hog, 100), 0);
   EXPECT_EQ(process_get_oom_score_adj(pid_imm), OOM_SCORE_ADJ_MIN);
+  EXPECT_EQ(process_get_oom_score_adj(pid_daemon), -900);
   EXPECT_EQ(process_get_oom_score_adj(pid_hog), 100);
 
   int64_t b_init = vm_mmap(p_init, 0, 24 * FRAME_SIZE, VM_PROT_READ | VM_PROT_WRITE,
                            VM_MAP_PRIVATE | VM_MAP_ANONYMOUS, -1, 0);
   int64_t b_imm = vm_mmap(p_imm, 0, 24 * FRAME_SIZE, VM_PROT_READ | VM_PROT_WRITE,
                           VM_MAP_PRIVATE | VM_MAP_ANONYMOUS, -1, 0);
+  int64_t b_daemon = vm_mmap(p_daemon, 0, 24 * FRAME_SIZE, VM_PROT_READ | VM_PROT_WRITE,
+                             VM_MAP_PRIVATE | VM_MAP_ANONYMOUS, -1, 0);
   int64_t b_small = vm_mmap(p_small, 0, 4 * FRAME_SIZE, VM_PROT_READ | VM_PROT_WRITE,
                             VM_MAP_PRIVATE | VM_MAP_ANONYMOUS, -1, 0);
   int64_t b_hog = vm_mmap(p_hog, 0, 24 * FRAME_SIZE, VM_PROT_READ | VM_PROT_WRITE,
                           VM_MAP_PRIVATE | VM_MAP_ANONYMOUS, -1, 0);
-  ASSERT(b_init > 0 && b_imm > 0 && b_small > 0 && b_hog > 0);
+  ASSERT(b_init > 0 && b_imm > 0 && b_daemon > 0 && b_small > 0 && b_hog > 0);
 
   EXPECT_EQ(vm_touch(p_init, (uint64_t)b_init, 24 * FRAME_SIZE, 1), 0);
   EXPECT_EQ(vm_touch(p_imm, (uint64_t)b_imm, 24 * FRAME_SIZE, 1), 0);
+  EXPECT_EQ(vm_touch(p_daemon, (uint64_t)b_daemon, 24 * FRAME_SIZE, 1), 0);
   EXPECT_EQ(vm_touch(p_small, (uint64_t)b_small, 4 * FRAME_SIZE, 1), 0);
   EXPECT_EQ(vm_touch(p_hog, (uint64_t)b_hog, 24 * FRAME_SIZE, 1), 0);
 
@@ -3833,7 +3842,7 @@ static void test_vm_oom_killer_policy(void) {
   EXPECT_EQ(process_get_oom_score(pid_imm), 0);
   EXPECT_EQ(process_get_oom_score(pid_hog) > process_get_oom_score(pid_small), 1);
 
-  /* OOM trigger from p_small: must kill p_hog, spare init/immune/small,
+  /* OOM trigger 1 from p_small: must kill p_hog, spare init/immune/daemon/small,
      and immediately reclaim p_hog's address space frames! */
   int free_before_kill = frame_free_count();
   int killed_self = -1;
@@ -3848,15 +3857,25 @@ static void test_vm_oom_killer_policy(void) {
   EXPECT_EQ(p_init->as != 0 && !p_init->oom_killed, 1);
   EXPECT_EQ(p_imm->state == PROC_STATE_BLOCKED || p_imm->state == PROC_STATE_READY, 1);
   EXPECT_EQ(p_imm->as != 0 && !p_imm->oom_killed, 1);
+  EXPECT_EQ(p_daemon->state == PROC_STATE_BLOCKED || p_daemon->state == PROC_STATE_READY, 1);
+  EXPECT_EQ(p_daemon->as != 0 && !p_daemon->oom_killed, 1);
   EXPECT_EQ(p_small->state == PROC_STATE_BLOCKED || p_small->state == PROC_STATE_READY, 1);
   EXPECT_EQ(p_small->as != 0 && !p_small->oom_killed, 1);
 
-  /* Second OOM trigger from p_small (now the ONLY killable process):
+  /* OOM trigger 2 from p_daemon: p_small (4 pages, adj=0) MUST be killed before
+     the 6x-larger protected p_daemon (24 pages, adj=-900). */
+  EXPECT_EQ(vm_oom_kill_one(p_daemon, &killed_self), 1);
+  EXPECT_EQ(killed_self, 0);
+  EXPECT_EQ(p_small->state == PROC_STATE_EXITED || p_small->state == PROC_STATE_FREE, 1);
+  EXPECT_EQ(p_small->as == 0, 1);
+  EXPECT_EQ(p_daemon->as != 0 && !p_daemon->oom_killed, 1);
+
+  /* OOM trigger 3 from p_daemon (now the ONLY non-immune process left):
      must select self, mark oom_killed=1, set killed_self=1, and still spare
      protected init and -1000 immune process! */
-  EXPECT_EQ(vm_oom_kill_one(p_small, &killed_self), 1);
+  EXPECT_EQ(vm_oom_kill_one(p_daemon, &killed_self), 1);
   EXPECT_EQ(killed_self, 1);
-  EXPECT_EQ(p_small->oom_killed, 1);
+  EXPECT_EQ(p_daemon->oom_killed, 1);
   EXPECT_EQ(p_init->state == PROC_STATE_BLOCKED || p_init->state == PROC_STATE_READY, 1);
   EXPECT_EQ(p_init->as != 0 && !p_init->oom_killed, 1);
   EXPECT_EQ(p_imm->state == PROC_STATE_BLOCKED || p_imm->state == PROC_STATE_READY, 1);
@@ -3866,6 +3885,7 @@ static void test_vm_oom_killer_policy(void) {
   process_set_protected_init(old_init);
   process_free(pid_init);
   process_free(pid_imm);
+  process_free(pid_daemon);
   process_free(pid_small);
   process_free(pid_hog);
   (void)process_reap_parked_now();

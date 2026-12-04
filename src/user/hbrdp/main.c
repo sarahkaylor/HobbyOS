@@ -10,6 +10,7 @@
 #include "tls_prov.h"
 #include "x11_bridge.h"
 
+#include <fcntl.h>
 #include <getopt.h>
 #include <pthread.h>
 #include <signal.h>
@@ -31,6 +32,15 @@ static uint64_t mono_us(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+}
+
+static void protect_oom_score(void) {
+  int fd = open("/proc/self/oom_score_adj", O_WRONLY);
+  if (fd >= 0) {
+    ssize_t w = write(fd, "-900\n", 5);
+    (void)w;
+    close(fd);
+  }
 }
 
 static void usage(const char *argv0) {
@@ -269,6 +279,7 @@ int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
   signal(SIGINT, sig_handler);
   signal(SIGTERM, sig_handler);
+  protect_oom_score();
 
   if (hbrdp_auth_init(auth_db) != 0) {
     fprintf(stderr, "[hbrdpd] failed to initialize auth DB (%s)\n", auth_db);
@@ -426,6 +437,8 @@ int main(int argc, char **argv) {
 
   int capturing = 0;
   int have_cached_frame = 0;
+  int pending_force_idr = 0;
+  uint64_t last_cached_idr_us = 0;
   uint64_t last_seq = 0;
   uint32_t out_seq = 0;
   uint32_t last_w = w, last_h = h;
@@ -471,6 +484,8 @@ int main(int argc, char **argv) {
         hbrdp_srv_update_stats(srv, &snap);
       }
       (void)hbrdp_srv_wait_for_clients(srv, 500);
+      pending_force_idr = 0;
+      last_cached_idr_us = 0;
       win_start_us = mono_us();
       win_cap_frames = 0;
       win_enc_frames = 0;
@@ -490,12 +505,21 @@ int main(int argc, char **argv) {
       force_idr = 1;
     }
 
+    if (force_idr)
+      pending_force_idr = 1;
+
     int mjpeg_all_partial = 0, mjpeg_need_full = 0;
     if (want_mjpeg)
       hbrdp_srv_mjpeg_dirty_mode(srv, &mjpeg_all_partial, &mjpeg_need_full);
 
+    uint64_t loop_now_us = mono_us();
+    int cached_idr_allowed = (last_cached_idr_us == 0 ||
+                              (loop_now_us >= last_cached_idr_us &&
+                               loop_now_us - last_cached_idr_us >= 500000ull));
+    int do_force_idr = pending_force_idr;
     int need_immediate = (have_cached_frame &&
-                          (force_idr || (want_mjpeg && mjpeg_need_full)));
+                          ((do_force_idr && cached_idr_allowed) ||
+                           (want_mjpeg && mjpeg_need_full)));
     if (!need_immediate) {
       /* TX backpressure pacing: overlap encoding N+1 with TCP sending N,
        * avoiding partial-MJPEG overwrites (full-frame spiral) & H.264 drops. */
@@ -514,7 +538,8 @@ int main(int argc, char **argv) {
     if (!got_new && want_mjpeg && !hbrdp_enc_has_bgra(enc)) {
       if (hbrdp_cap_wait_frame_ex(cap, last_seq, 50, 1, &fr) == 1) {
         got_new = 1;
-        force_idr = 1;
+        do_force_idr = 1;
+        pending_force_idr = 1;
         mjpeg_need_full = 1;
       }
     }
@@ -526,7 +551,8 @@ int main(int argc, char **argv) {
 
     if (got_new) {
       if (fr.width != last_w || fr.height != last_h) {
-        force_idr = 1;
+        do_force_idr = 1;
+        pending_force_idr = 1;
         mjpeg_need_full = 1;
         hbrdp_enc_mjpeg_reset_quality(enc);
       }
@@ -555,11 +581,16 @@ int main(int argc, char **argv) {
       if (load_res.used_partial) total_partial_frames++;
 
       /* Idle / pixel-identical frame skip: emit 0 bytes when nothing changed. */
-      if (!load_res.any_changed && !force_idr && !(want_mjpeg && mjpeg_need_full)) {
+      if (!load_res.any_changed && !(do_force_idr && cached_idr_allowed) &&
+          !(want_mjpeg && mjpeg_need_full)) {
         total_skipped_frames++;
         goto update_stats;
       }
-    } else if (have_cached_frame && (force_idr || (want_mjpeg && mjpeg_need_full))) {
+    } else if (have_cached_frame &&
+               ((do_force_idr && cached_idr_allowed) ||
+                (want_mjpeg && mjpeg_need_full))) {
+      if (do_force_idr && cached_idr_allowed)
+        last_cached_idr_us = mono_us();
       (void)hbrdp_enc_reconfigure(enc, last_w, last_h, neg_fps, neg_mbps);
       if (want_mjpeg && mjpeg_need_full)
         hbrdp_enc_mjpeg_reset_quality(enc);
@@ -580,7 +611,8 @@ int main(int argc, char **argv) {
     if (want_h264 && !sharp_refresh_only) {
       uint64_t e0 = mono_us();
       struct hbrdp_enc_out out;
-      if (hbrdp_enc_encode_h264(enc, ts_us, force_idr, &out) == 0 && out.len > 0) {
+      if (hbrdp_enc_encode_h264(enc, ts_us, do_force_idr, &out) == 0 && out.len > 0) {
+        if (do_force_idr) pending_force_idr = 0;
         win_enc_us += mono_us() - e0;
         uint8_t flags = (out.is_keyframe ? HBRDP_FLAG_KEYFRAME : 0) |
                         (last_is_3d ? HBRDP_FLAG_IS_3D : 0) |
@@ -591,12 +623,14 @@ int main(int argc, char **argv) {
         win_bytes += out.len;
         win_enc_frames++;
       }
+    } else if (do_force_idr && !want_h264) {
+      pending_force_idr = 0;
     }
 
     if (want_mjpeg && hbrdp_enc_has_bgra(enc)) {
       uint64_t e0 = mono_us();
       struct hbrdp_enc_out out;
-      int allow_partial = (!force_idr && mjpeg_all_partial && !mjpeg_need_full &&
+      int allow_partial = (!do_force_idr && mjpeg_all_partial && !mjpeg_need_full &&
                            !last_is_3d && got_new);
       int is_partial = 0;
       if (hbrdp_enc_encode_mjpeg_dirty(enc, allow_partial, &out, &is_partial) == 0 &&

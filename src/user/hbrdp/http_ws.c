@@ -30,12 +30,28 @@
 #include <mbedtls/ssl.h>
 
 #define MAX_WS_CLIENTS 16
+#define MAX_HTTP_CONNS 64
 #define CTRL_Q_SIZE    32
 #define AUDIO_Q_SIZE   16
 #define HTTP_HDR_MAX   16384
 #define HTTP_BODY_MAX  4096
 #define WS_RX_MAX      131072
 #define WS_GUID        "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+#define DEFAULT_HTTP_HDR_TIMEOUT_MS 10000u
+#define DEFAULT_WS_PING_IDLE_MS     15000u
+#define DEFAULT_WS_RX_TIMEOUT_MS    45000u
+#define DEFAULT_WS_TX_STALL_MS      20000u
+#define DROP_IDR_MIN_INTERVAL_US    500000ull
+
+#define CONN_IO_ERR        (-1)
+#define CONN_IO_WANT_READ  (-2)
+#define CONN_IO_WANT_WRITE (-3)
+#define CONN_IO_ENOBUFS    (-4)
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
 struct hbrdp_enc_pkt {
   atomic_int refcnt;
@@ -46,6 +62,7 @@ struct hbrdp_enc_pkt {
 };
 
 struct ws_client {
+  int                    in_use;
   int                    active;
   int                    hello_seen;
   uint8_t                default_codec;
@@ -54,6 +71,8 @@ struct ws_client {
   uint16_t               max_bitrate_mbps;
   uint8_t                caps;
   int                    need_full_mjpeg;
+  int                    need_idr;
+  atomic_int             tx_stalled;
   int                    wakeup_pipe[2];
   pthread_mutex_t        mu;
   struct hbrdp_enc_pkt  *ctrl_q[CTRL_Q_SIZE];
@@ -79,6 +98,7 @@ struct hbrdp_srv {
   int                         http_listen_fd;
   int                         https_listen_fd;
   atomic_int                  stopping;
+  atomic_int                  active_conns;
 
   pthread_t                   http_accept_thr;
   pthread_t                   https_accept_thr;
@@ -88,10 +108,13 @@ struct hbrdp_srv {
   pthread_mutex_t             clients_mu;
   pthread_cond_t              clients_cv;
   pthread_cond_t              tx_cv;
+  int                         use_mono_cond;
   atomic_int                  video_waiters;
   struct ws_client            clients[MAX_WS_CLIENTS];
   int                         num_clients;
   int                         force_idr;
+  int                         drop_force_idr;
+  uint64_t                    last_drop_idr_us;
   uint32_t                    neg_fps;
   uint32_t                    neg_bitrate_mbps;
 
@@ -130,6 +153,53 @@ static void set_nonblock(int fd, int on) {
   (void)fcntl(fd, F_SETFL, fl);
 }
 
+static int make_nonblock_pipe(int fds[2]) {
+#if defined(__APPLE__)
+  if (pipe(fds) != 0) return -1;
+  for (int i = 0; i < 2; i++) {
+    int fl = fcntl(fds[i], F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fds[i], F_SETFL, fl | O_NONBLOCK);
+    int fdfl = fcntl(fds[i], F_GETFD, 0);
+    if (fdfl >= 0) (void)fcntl(fds[i], F_SETFD, fdfl | FD_CLOEXEC);
+  }
+  return 0;
+#else
+  return pipe2(fds, O_NONBLOCK | O_CLOEXEC);
+#endif
+}
+
+static void cond_init_mono(pthread_cond_t *cv, int *use_mono_out) {
+  int mono = 0;
+#if defined(CLOCK_MONOTONIC) && !defined(__APPLE__)
+  pthread_condattr_t attr;
+  if (pthread_condattr_init(&attr) == 0) {
+    if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 &&
+        pthread_cond_init(cv, &attr) == 0) {
+      mono = 1;
+    }
+    pthread_condattr_destroy(&attr);
+  }
+#endif
+  if (!mono)
+    pthread_cond_init(cv, NULL);
+  if (use_mono_out) *use_mono_out = mono;
+}
+
+static void cond_deadline_from_now(int use_mono, int timeout_ms, struct timespec *ts) {
+#if defined(CLOCK_MONOTONIC) && !defined(__APPLE__)
+  clock_gettime(use_mono ? CLOCK_MONOTONIC : CLOCK_REALTIME, ts);
+#else
+  (void)use_mono;
+  clock_gettime(CLOCK_REALTIME, ts);
+#endif
+  ts->tv_sec += timeout_ms / 1000;
+  ts->tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+  if (ts->tv_nsec >= 1000000000L) {
+    ts->tv_sec++;
+    ts->tv_nsec -= 1000000000L;
+  }
+}
+
 /* HobbyOS defaults TCP TX buffers to 64 KiB, which stalls 250-600 KiB MJPEG /
  * H.264 IDR frames across multiple EAGAIN/poll roundtrips.  Setting SO_SNDBUF
  * on the listening socket lets HobbyOS tcp_accept() inherit the larger buffer
@@ -139,9 +209,31 @@ static void tune_tcp_socket(int fd, int is_client) {
   int rcvbuf = 256 * 1024;
   (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
   (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+#ifdef SO_NOSIGPIPE
+  {
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+  }
+#endif
   if (is_client) {
     int one = 1;
     (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+#ifdef TCP_KEEPIDLE
+    int idle = 30;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+#elif defined(TCP_KEEPALIVE)
+    int idle = 30;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle));
+#endif
+#ifdef TCP_KEEPINTVL
+    int intvl = 10;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+#endif
+#ifdef TCP_KEEPCNT
+    int cnt = 3;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#endif
   }
 }
 
@@ -218,6 +310,7 @@ static struct hbrdp_enc_pkt *pkt_create_audio(uint8_t audio_codec, uint8_t flags
   atomic_init(&p->refcnt, 1);
   p->ws_len = total_ws;
   p->is_keyframe = 0;
+  p->is_partial = 0;
 
   uint8_t *w = p->ws_bytes;
   w[0] = 0x82; /* FIN=1, opcode=binary(2) */
@@ -258,6 +351,24 @@ static struct hbrdp_enc_pkt *pkt_create_audio(uint8_t audio_codec, uint8_t flags
   return p;
 }
 
+static struct hbrdp_enc_pkt *pkt_create_ws_ctrl(uint8_t opcode,
+                                                const uint8_t *payload,
+                                                size_t len) {
+  if (len > 125) len = 125;
+  size_t total_ws = 2u + len;
+  struct hbrdp_enc_pkt *p = malloc(sizeof(*p) + total_ws);
+  if (!p) return NULL;
+  atomic_init(&p->refcnt, 1);
+  p->ws_len = total_ws;
+  p->is_keyframe = 0;
+  p->is_partial = 0;
+  p->ws_bytes[0] = (uint8_t)(0x80u | (opcode & 0x0fu));
+  p->ws_bytes[1] = (uint8_t)len;
+  if (len > 0 && payload)
+    memcpy(p->ws_bytes + 2, payload, len);
+  return p;
+}
+
 static struct hbrdp_enc_pkt *pkt_ref(struct hbrdp_enc_pkt *p) {
   if (p) atomic_fetch_add_explicit(&p->refcnt, 1, memory_order_relaxed);
   return p;
@@ -292,83 +403,157 @@ static int queue_ctrl_pkt(struct ws_client *c, struct hbrdp_enc_pkt *p) {
 }
 
 /* Non-blocking transport read/write wrappers.
- * Return >0 bytes, 0 on clean EOF, -2 on WANT_READ/WANT_WRITE, -1 on error. */
+ * Return >0 bytes, 0 on clean EOF, CONN_IO_WANT_READ/WANT_WRITE/ENOBUFS, or CONN_IO_ERR. */
 static ssize_t conn_nb_read(struct conn_ctx *c, uint8_t *buf, size_t len) {
   if (!c->is_tls) {
     ssize_t r = recv(c->fd, buf, len, 0);
     if (r >= 0) return r;
-    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return -2;
-    return -1;
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+      return CONN_IO_WANT_READ;
+    return CONN_IO_ERR;
   }
   int r = mbedtls_ssl_read(&c->ssl, buf, len);
   if (r > 0) return r;
   if (r == 0 || r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
-  if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) return -2;
-  return -1;
+  if (r == MBEDTLS_ERR_SSL_WANT_READ) return CONN_IO_WANT_READ;
+  if (r == MBEDTLS_ERR_SSL_WANT_WRITE) return CONN_IO_WANT_WRITE;
+  return CONN_IO_ERR;
 }
 
 static ssize_t conn_nb_write(struct conn_ctx *c, const uint8_t *buf, size_t len) {
   if (!c->is_tls) {
     ssize_t r = send(c->fd, buf, len, MSG_NOSIGNAL);
-    if (r >= 0) return r;
-    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ||
-        errno == ENOBUFS)
-      return -2;
-    return -1;
+    if (r > 0) return r;
+    if (r == 0) return CONN_IO_ERR;
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+      return CONN_IO_WANT_WRITE;
+    if (errno == ENOBUFS)
+      return CONN_IO_ENOBUFS;
+    return CONN_IO_ERR;
   }
   int r = mbedtls_ssl_write(&c->ssl, buf, len);
-  if (r >= 0) return r;
-  if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) return -2;
-  return -1;
+  if (r > 0) return r;
+  if (r == 0) return CONN_IO_ERR;
+  if (r == MBEDTLS_ERR_SSL_WANT_READ) return CONN_IO_WANT_READ;
+  if (r == MBEDTLS_ERR_SSL_WANT_WRITE) return CONN_IO_WANT_WRITE;
+  return CONN_IO_ERR;
 }
 
-/* Blocking-with-timeout read/write for HTTP request/response phase. */
-static ssize_t conn_read_tmo(struct conn_ctx *c, uint8_t *buf, size_t len, int timeout_ms) {
+/* Blocking-with-total-deadline read/write for HTTP request/response phase. */
+static ssize_t conn_read_until(struct conn_ctx *c, uint8_t *buf, size_t len,
+                               uint64_t deadline_us) {
+  int zero_prog = 0;
   for (;;) {
+    if (c->srv && atomic_load(&c->srv->stopping)) return -1;
     if (c->is_tls && mbedtls_ssl_get_bytes_avail(&c->ssl) > 0)
       return conn_nb_read(c, buf, len);
     ssize_t r = conn_nb_read(c, buf, len);
-    if (r != -2) return r;
-    struct pollfd pfd = { .fd = c->fd, .events = POLLIN };
-    int pr = poll(&pfd, 1, timeout_ms);
-    if (pr <= 0) return -1;
+    if (r >= 0 || r == CONN_IO_ERR) return r;
+    uint64_t cur = now_us();
+    if (cur >= deadline_us) return -1;
+    if (r == CONN_IO_ENOBUFS) {
+      uint64_t rem_us = deadline_us - cur;
+      usleep(rem_us < 5000ull ? (useconds_t)rem_us : 5000u);
+      continue;
+    }
+    int rem_ms = (int)((deadline_us - cur + 999ull) / 1000ull);
+    if (rem_ms < 1) rem_ms = 1;
+    if (rem_ms > 250) rem_ms = 250;
+    struct pollfd pfd = {
+      .fd = c->fd,
+      .events = (short)(r == CONN_IO_WANT_WRITE ? POLLOUT : POLLIN),
+    };
+    int pr = poll(&pfd, 1, rem_ms);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      return -1;
+    }
+    if (pr == 0) continue;
+    if ((pfd.revents & (POLLERR | POLLNVAL)) &&
+        !(pfd.revents & (POLLIN | POLLOUT)))
+      return -1;
+    if (r == CONN_IO_WANT_WRITE && ++zero_prog > 4)
+      usleep(5000);
   }
 }
 
-static int conn_write_all_tmo(struct conn_ctx *c, const uint8_t *buf, size_t len,
-                              int timeout_ms) {
+static int conn_write_all_until(struct conn_ctx *c, const uint8_t *buf,
+                                size_t len, uint64_t deadline_us) {
   size_t off = 0;
+  int zero_prog = 0;
   while (off < len) {
+    if (c->srv && atomic_load(&c->srv->stopping)) return -1;
     ssize_t w = conn_nb_write(c, buf + off, len - off);
     if (w > 0) {
       off += (size_t)w;
+      zero_prog = 0;
       continue;
     }
-    if (w != -2) return -1;
-    struct pollfd pfd = { .fd = c->fd, .events = POLLOUT };
-    int pr = poll(&pfd, 1, timeout_ms);
-    if (pr <= 0) return -1;
+    if (w == CONN_IO_ERR || w == 0) return -1;
+    uint64_t cur = now_us();
+    if (cur >= deadline_us) return -1;
+    if (w == CONN_IO_ENOBUFS) {
+      uint64_t rem_us = deadline_us - cur;
+      usleep(rem_us < 5000ull ? (useconds_t)rem_us : 5000u);
+      continue;
+    }
+    int rem_ms = (int)((deadline_us - cur + 999ull) / 1000ull);
+    if (rem_ms < 1) rem_ms = 1;
+    if (rem_ms > 250) rem_ms = 250;
+    struct pollfd pfd = {
+      .fd = c->fd,
+      .events = (short)(w == CONN_IO_WANT_READ ? POLLIN : POLLOUT),
+    };
+    int pr = poll(&pfd, 1, rem_ms);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      return -1;
+    }
+    if (pr == 0) continue;
+    if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) &&
+        !(pfd.revents & POLLIN))
+      return -1;
+    if (++zero_prog > 4)
+      usleep(5000);
   }
   return 0;
 }
 
+static int conn_write_all_tmo(struct conn_ctx *c, const uint8_t *buf, size_t len,
+                              int timeout_ms) {
+  uint64_t deadline_us = now_us() + (uint64_t)timeout_ms * 1000ull;
+  return conn_write_all_until(c, buf, len, deadline_us);
+}
+
 static int conn_tls_handshake(struct conn_ctx *c, int timeout_ms) {
   uint64_t deadline = now_us() + (uint64_t)timeout_ms * 1000ull;
+  int zero_prog = 0;
   for (;;) {
+    if (c->srv && atomic_load(&c->srv->stopping)) return -1;
     int r = mbedtls_ssl_handshake(&c->ssl);
     if (r == 0) return 0;
     if (r != MBEDTLS_ERR_SSL_WANT_READ && r != MBEDTLS_ERR_SSL_WANT_WRITE)
       return -1;
     uint64_t cur = now_us();
     if (cur >= deadline) return -1;
-    int rem_ms = (int)((deadline - cur) / 1000ull);
+    int rem_ms = (int)((deadline - cur + 999ull) / 1000ull);
     if (rem_ms < 1) rem_ms = 1;
+    if (rem_ms > 250) rem_ms = 250;
     struct pollfd pfd = {
       .fd = c->fd,
       .events = (short)(r == MBEDTLS_ERR_SSL_WANT_WRITE ? POLLOUT : POLLIN),
     };
     int pr = poll(&pfd, 1, rem_ms);
-    if (pr <= 0) return -1;
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      return -1;
+    }
+    if (pr == 0) continue;
+    if ((pfd.revents & (POLLERR | POLLNVAL)) &&
+        !(pfd.revents & (POLLIN | POLLOUT)))
+      return -1;
+    if (r == MBEDTLS_ERR_SSL_WANT_WRITE && ++zero_prog > 8)
+      usleep(5000);
   }
 }
 
@@ -541,11 +726,14 @@ static void serve_static_file(struct conn_ctx *c, const char *req_path) {
                       "Cache-Control: no-cache\r\n"
                       "Connection: close\r\n\r\n",
                       mime_for_path(full), (long long)st.st_size);
-  if (hlen > 0 && conn_write_all_tmo(c, (const uint8_t *)hdr, (size_t)hlen, 5000) == 0) {
+  uint64_t file_dl = now_us() + 60000ull * 1000ull;
+  if (hlen > 0 && conn_write_all_until(c, (const uint8_t *)hdr, (size_t)hlen, file_dl) == 0) {
     uint8_t buf[32768];
     ssize_t nr;
     while ((nr = read(fd, buf, sizeof(buf))) > 0) {
-      if (conn_write_all_tmo(c, buf, (size_t)nr, 10000) != 0)
+      uint64_t chunk_dl = now_us() + 10000ull * 1000ull;
+      if (chunk_dl > file_dl) chunk_dl = file_dl;
+      if (conn_write_all_until(c, buf, (size_t)nr, chunk_dl) != 0)
         break;
     }
   }
@@ -575,7 +763,7 @@ static struct ws_client *register_ws_client(struct hbrdp_srv *srv, int is_tls) {
   pthread_mutex_lock(&srv->clients_mu);
   struct ws_client *slot = NULL;
   for (int i = 0; i < MAX_WS_CLIENTS; i++) {
-    if (!srv->clients[i].active) {
+    if (!srv->clients[i].in_use) {
       slot = &srv->clients[i];
       break;
     }
@@ -584,11 +772,12 @@ static struct ws_client *register_ws_client(struct hbrdp_srv *srv, int is_tls) {
     pthread_mutex_unlock(&srv->clients_mu);
     return NULL;
   }
-  if (pipe2(slot->wakeup_pipe, O_NONBLOCK | O_CLOEXEC) != 0) {
+  if (make_nonblock_pipe(slot->wakeup_pipe) != 0) {
     pthread_mutex_unlock(&srv->clients_mu);
     return NULL;
   }
   pthread_mutex_init(&slot->mu, NULL);
+  slot->in_use = 1;
   slot->active = 1;
   slot->hello_seen = 0;
   slot->default_codec = is_tls ? HBRDP_CODEC_H264_ANNEXB : HBRDP_CODEC_MJPEG_SLICES;
@@ -597,6 +786,8 @@ static struct ws_client *register_ws_client(struct hbrdp_srv *srv, int is_tls) {
   slot->max_bitrate_mbps = (uint16_t)srv->cfg.bitrate_mbps;
   slot->caps = is_tls ? HBRDP_CAP_WEBCODECS : HBRDP_CAP_WASM_SIMD;
   slot->need_full_mjpeg = 1;
+  slot->need_idr = 0;
+  atomic_init(&slot->tx_stalled, 0);
   slot->ctrl_head = 0;
   slot->ctrl_tail = 0;
   slot->pending_video = NULL;
@@ -620,15 +811,20 @@ static struct ws_client *register_ws_client(struct hbrdp_srv *srv, int is_tls) {
 
 static void unregister_ws_client(struct hbrdp_srv *srv, struct ws_client *c) {
   if (!c) return;
+  /* Phase 1: mark inactive under clients_mu so broadcasts/waiters stop touching c,
+   * while keeping in_use=1 so register_ws_client() cannot reuse the slot yet. */
   pthread_mutex_lock(&srv->clients_mu);
   c->active = 0;
   c->audio_enabled = 0;
+  c->need_idr = 0;
+  atomic_store_explicit(&c->tx_stalled, 0, memory_order_release);
   if (srv->num_clients > 0)
     srv->num_clients--;
   pthread_cond_broadcast(&srv->clients_cv);
   pthread_cond_broadcast(&srv->tx_cv);
   pthread_mutex_unlock(&srv->clients_mu);
 
+  /* Phase 2: exclusively own c; drain queues, destroy mutex, close pipe fds. */
   pthread_mutex_lock(&c->mu);
   while (c->ctrl_head != c->ctrl_tail) {
     pkt_unref(c->ctrl_q[c->ctrl_head]);
@@ -649,6 +845,12 @@ static void unregister_ws_client(struct hbrdp_srv *srv, struct ws_client *c) {
   if (c->wakeup_pipe[1] >= 0) close(c->wakeup_pipe[1]);
   c->wakeup_pipe[0] = -1;
   c->wakeup_pipe[1] = -1;
+
+  /* Phase 3: release slot for reuse now that teardown is complete. */
+  pthread_mutex_lock(&srv->clients_mu);
+  c->in_use = 0;
+  pthread_cond_broadcast(&srv->clients_cv);
+  pthread_mutex_unlock(&srv->clients_mu);
 }
 
 static void srv_effective_dims(struct hbrdp_srv *srv,
@@ -1037,7 +1239,7 @@ static void ws_send_ctrl_raw(struct conn_ctx *c, uint8_t opcode,
   buf[0] = (uint8_t)(0x80u | (opcode & 0x0fu));
   buf[1] = (uint8_t)len;
   if (len > 0 && payload) memcpy(buf + 2, payload, len);
-  (void)conn_write_all_tmo(c, buf, 2 + len, 1000);
+  (void)conn_write_all_tmo(c, buf, 2 + len, 250);
 }
 
 static void ws_client_loop(struct conn_ctx *c, const uint8_t *init_rx,
@@ -1062,6 +1264,24 @@ static void ws_client_loop(struct conn_ctx *c, const uint8_t *init_rx,
   size_t cur_off = 0;
   uint64_t connect_us = now_us();
   uint64_t last_stats_us = connect_us;
+  uint64_t last_rx_us = connect_us;
+  uint64_t last_ping_us = 0;
+  uint64_t tx_stall_since_us = 0;
+
+  uint64_t ping_idle_us = (uint64_t)(srv->cfg.ws_ping_idle_ms
+                                       ? srv->cfg.ws_ping_idle_ms
+                                       : DEFAULT_WS_PING_IDLE_MS) * 1000ull;
+  uint64_t rx_timeout_us = (uint64_t)(srv->cfg.ws_rx_timeout_ms
+                                        ? srv->cfg.ws_rx_timeout_ms
+                                        : DEFAULT_WS_RX_TIMEOUT_MS) * 1000ull;
+  uint64_t tx_stall_us = (uint64_t)(srv->cfg.ws_tx_stall_ms
+                                      ? srv->cfg.ws_tx_stall_ms
+                                      : DEFAULT_WS_TX_STALL_MS) * 1000ull;
+  if (ping_idle_us >= rx_timeout_us && rx_timeout_us >= 3000ull)
+    ping_idle_us = rx_timeout_us / 3ull;
+  uint64_t stall_mark_us = 500000ull;
+  if (stall_mark_us > tx_stall_us / 2ull && tx_stall_us >= 2000ull)
+    stall_mark_us = tx_stall_us / 2ull;
 
   while (!atomic_load(&srv->stopping)) {
     /* 1. Drain RX first so interactive input (mouse/clicks/keys), CLIENT_HELLO,
@@ -1105,12 +1325,21 @@ static void ws_client_loop(struct conn_ctx *c, const uint8_t *init_rx,
               payload[i] ^= mk[i & 3u];
           }
 
+          /* Any complete client WS frame (data, ping, pong) proves peer liveness. */
+          last_rx_us = now_us();
+          last_ping_us = 0;
+
           if (opcode == 0x08) {
-            ws_send_ctrl_raw(c, 0x08, NULL, 0);
+            /* Only write Close inline on a frame boundary; never interleave mid-frame. */
+            if (!cur_pkt || cur_off == 0)
+              ws_send_ctrl_raw(c, 0x08, NULL, 0);
             closed = 1;
             break;
           } else if (opcode == 0x09) {
-            ws_send_ctrl_raw(c, 0x0A, payload, (size_t)plen);
+            /* Queue Pong through ctrl_q so it always emits on a clean frame boundary. */
+            (void)queue_ctrl_pkt(wc, pkt_create_ws_ctrl(0x0A, payload, (size_t)plen));
+          } else if (opcode == 0x0A) {
+            /* Pong received: liveness timestamp already refreshed above. */
           } else if (opcode == 0x02 || opcode == 0x00) {
             if (plen >= sizeof(struct hbrdp_c2s_mouse_abs) &&
                 payload[0] == HBRDP_C2S_MOUSE_ABS) {
@@ -1165,11 +1394,11 @@ static void ws_client_loop(struct conn_ctx *c, const uint8_t *init_rx,
         rx_len += (size_t)r;
         continue;
       }
-      if (r == 0 || r == -1) {
+      if (r == 0 || r == CONN_IO_ERR) {
         closed = 1;
         break;
       }
-      break; /* -2 WANT_READ */
+      break; /* WANT_READ / WANT_WRITE */
     }
     if (has_pending_move) {
       hbrdp_cap_inject_mouse_abs(srv->cfg.cap,
@@ -1183,6 +1412,21 @@ static void ws_client_loop(struct conn_ctx *c, const uint8_t *init_rx,
     if (closed) break;
 
     uint64_t cur_us = now_us();
+
+    /* RX liveness check: ping after idle threshold, evict unresponsive peers. */
+    if (cur_us >= last_rx_us && (cur_us - last_rx_us) >= rx_timeout_us) {
+      fprintf(stderr, "[hbrdpd] ws client %s rx liveness timeout (%llu ms)\n",
+              c->peer_ip, (unsigned long long)((cur_us - last_rx_us) / 1000ull));
+      break;
+    }
+    if (cur_us >= last_rx_us && (cur_us - last_rx_us) >= ping_idle_us &&
+        (last_ping_us == 0 ||
+         (cur_us >= last_ping_us && (cur_us - last_ping_us) >= ping_idle_us))) {
+      uint64_t ping_ts = cur_us;
+      (void)queue_ctrl_pkt(wc, pkt_create_ws_ctrl(0x09, (const uint8_t *)&ping_ts,
+                                                  sizeof(ping_ts)));
+      last_ping_us = cur_us;
+    }
 
     /* Passive-client fallback: if no CLIENT_HELLO arrived within 150 ms,
      * negotiate default codec (H.264 on WSS, MJPEG on plain WS) and send HELLO_ACK. */
@@ -1238,17 +1482,28 @@ static void ws_client_loop(struct conn_ctx *c, const uint8_t *init_rx,
                                           (const uint8_t *)&ws_st, sizeof(ws_st)));
     }
 
-    /* 3. Non-blocking TX drain (ctrl -> audio -> video). */
+    /* 3. Non-blocking TX drain (ctrl -> audio -> video) with stall detection. */
     if (!cur_pkt) {
       cur_pkt = dequeue_next_pkt(srv, wc);
       cur_off = 0;
     }
 
     int want_write = 0;
+    int want_enobufs_backoff = 0;
     while (cur_pkt) {
       ssize_t w = conn_nb_write(c, cur_pkt->ws_bytes + cur_off,
                                 cur_pkt->ws_len - cur_off);
       if (w > 0) {
+        tx_stall_since_us = 0;
+        if (atomic_exchange_explicit(&wc->tx_stalled, 0, memory_order_acq_rel) != 0) {
+          pthread_mutex_lock(&srv->clients_mu);
+          if (wc->need_idr) {
+            wc->need_idr = 0;
+            srv->force_idr = 1;
+            pthread_cond_broadcast(&srv->tx_cv);
+          }
+          pthread_mutex_unlock(&srv->clients_mu);
+        }
         cur_off += (size_t)w;
         if (cur_off >= cur_pkt->ws_len) {
           atomic_fetch_add(&srv->tx_bytes, cur_pkt->ws_len);
@@ -1258,19 +1513,62 @@ static void ws_client_loop(struct conn_ctx *c, const uint8_t *init_rx,
         }
         continue;
       }
-      if (w == -2) {
-        want_write = 1;
+      if (w == CONN_IO_WANT_WRITE || w == CONN_IO_WANT_READ || w == CONN_IO_ENOBUFS) {
+        uint64_t now_tx = now_us();
+        if (tx_stall_since_us == 0)
+          tx_stall_since_us = now_tx;
+        uint64_t stalled_us = (now_tx >= tx_stall_since_us)
+                                ? (now_tx - tx_stall_since_us) : 0ull;
+        if (stalled_us >= stall_mark_us)
+          atomic_store_explicit(&wc->tx_stalled, 1, memory_order_release);
+        if (stalled_us >= tx_stall_us) {
+          fprintf(stderr, "[hbrdpd] ws client %s tx stall timeout (%llu ms)\n",
+                  c->peer_ip, (unsigned long long)(stalled_us / 1000ull));
+          goto done;
+        }
+        if (w == CONN_IO_WANT_WRITE)
+          want_write = 1;
+        else if (w == CONN_IO_ENOBUFS)
+          want_enobufs_backoff = 1;
         break;
       }
       goto done; /* connection closed/error */
+    }
+    if (!cur_pkt) {
+      tx_stall_since_us = 0;
+      if (atomic_exchange_explicit(&wc->tx_stalled, 0, memory_order_acq_rel) != 0) {
+        pthread_mutex_lock(&srv->clients_mu);
+        if (wc->need_idr) {
+          wc->need_idr = 0;
+          srv->force_idr = 1;
+          pthread_cond_broadcast(&srv->tx_cv);
+        }
+        pthread_mutex_unlock(&srv->clients_mu);
+      }
+    }
+
+    int poll_ms = wc->hello_seen ? 250 : 50;
+    if (want_enobufs_backoff && poll_ms > 10) poll_ms = 10;
+    if (rx_timeout_us < 1000000ull) {
+      int r_ms = (int)(rx_timeout_us / 4000ull);
+      if (r_ms < 10) r_ms = 10;
+      if (poll_ms > r_ms) poll_ms = r_ms;
+    }
+    if (tx_stall_us < 1000000ull) {
+      int t_ms = (int)(tx_stall_us / 4000ull);
+      if (t_ms < 10) t_ms = 10;
+      if (poll_ms > t_ms) poll_ms = t_ms;
     }
 
     struct pollfd pfds[2] = {
       { .fd = c->fd, .events = (short)(POLLIN | (want_write ? POLLOUT : 0)) },
       { .fd = wc->wakeup_pipe[0], .events = POLLIN },
     };
-    int pr = poll(pfds, 2, wc->hello_seen ? 250 : 50);
-    if (pr < 0 && errno != EINTR) break;
+    int pr = poll(pfds, 2, poll_ms);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
     if (pfds[1].revents & POLLIN) {
       uint8_t drain[64];
       while (read(wc->wakeup_pipe[0], drain, sizeof(drain)) > 0) {}
@@ -1299,11 +1597,16 @@ static void handle_http_connection(struct conn_ctx *c) {
   char *req_buf = malloc(HTTP_HDR_MAX + HTTP_BODY_MAX + 1);
   if (!req_buf) return;
 
+  uint32_t hdr_tmo_ms = srv->cfg.http_hdr_timeout_ms
+                          ? srv->cfg.http_hdr_timeout_ms
+                          : DEFAULT_HTTP_HDR_TIMEOUT_MS;
+  uint64_t hdr_deadline = now_us() + (uint64_t)hdr_tmo_ms * 1000ull;
+
   size_t req_len = 0;
   char *hdr_end = NULL;
   while (req_len < HTTP_HDR_MAX) {
-    ssize_t r = conn_read_tmo(c, (uint8_t *)req_buf + req_len,
-                              HTTP_HDR_MAX - req_len, 8000);
+    ssize_t r = conn_read_until(c, (uint8_t *)req_buf + req_len,
+                                HTTP_HDR_MAX - req_len, hdr_deadline);
     if (r <= 0) {
       free(req_buf);
       return;
@@ -1337,7 +1640,7 @@ static void handle_http_connection(struct conn_ctx *c) {
   }
   const char *hdrs = line_end + 2;
 
-  /* Read Content-Length body if present. */
+  /* Read Content-Length body if present (enforcing total monotonic deadline). */
   char cl_str[32] = {0};
   size_t content_len = 0;
   if (find_header(hdrs, "Content-Length", cl_str, sizeof(cl_str))) {
@@ -1350,9 +1653,10 @@ static void handle_http_connection(struct conn_ctx *c) {
     }
   }
   char *body = req_buf + hdr_bytes;
+  uint64_t body_deadline = now_us() + 5000ull * 1000ull;
   while (body_have < content_len) {
-    ssize_t r = conn_read_tmo(c, (uint8_t *)body + body_have,
-                              content_len - body_have, 5000);
+    ssize_t r = conn_read_until(c, (uint8_t *)body + body_have,
+                                content_len - body_have, body_deadline);
     if (r <= 0) {
       free(req_buf);
       return;
@@ -1564,6 +1868,7 @@ static void handle_http_connection(struct conn_ctx *c) {
 
 static void *conn_thread_fn(void *arg) {
   struct conn_ctx *c = (struct conn_ctx *)arg;
+  struct hbrdp_srv *srv = c->srv;
   handle_http_connection(c);
   if (c->is_tls) {
     (void)mbedtls_ssl_close_notify(&c->ssl);
@@ -1571,6 +1876,8 @@ static void *conn_thread_fn(void *arg) {
   }
   close(c->fd);
   free(c);
+  if (srv)
+    atomic_fetch_sub_explicit(&srv->active_conns, 1, memory_order_acq_rel);
   return NULL;
 }
 
@@ -1581,6 +1888,7 @@ static int open_listen_socket(uint16_t port) {
   int one = 1;
   (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
   tune_tcp_socket(fd, 0);
+  set_nonblock(fd, 1);
 
   struct sockaddr_in addr;
   memset(&addr, 0, sizeof(addr));
@@ -1607,6 +1915,15 @@ struct accept_args {
   int               is_tls;
 };
 
+static int rate_limit_log(uint64_t *last_us, uint64_t interval_us) {
+  uint64_t cur = now_us();
+  if (*last_us == 0 || (cur >= *last_us && cur - *last_us >= interval_us)) {
+    *last_us = cur;
+    return 1;
+  }
+  return 0;
+}
+
 static void *accept_loop_fn(void *arg) {
   struct accept_args *aa = (struct accept_args *)arg;
   struct hbrdp_srv *srv = aa->srv;
@@ -1614,56 +1931,128 @@ static void *accept_loop_fn(void *arg) {
   int is_tls = aa->is_tls;
   free(aa);
 
+  uint64_t last_err_log_us = 0;
+
   while (!atomic_load(&srv->stopping)) {
     struct pollfd pfd = { .fd = lfd, .events = POLLIN };
     int pr = poll(&pfd, 1, 250);
     if (pr < 0) {
       if (errno == EINTR) continue;
-      break;
-    }
-    if (pr == 0 || !(pfd.revents & POLLIN))
-      continue;
-
-    struct sockaddr_in peer;
-    socklen_t plen = sizeof(peer);
-    int cfd = accept(lfd, (struct sockaddr *)&peer, &plen);
-    if (cfd < 0) continue;
-
-    tune_tcp_socket(cfd, 1);
-
-    struct conn_ctx *c = calloc(1, sizeof(*c));
-    if (!c) {
-      close(cfd);
+      if (rate_limit_log(&last_err_log_us, 5000000ull)) {
+        fprintf(stderr, "[hbrdpd] accept poll(fd=%d tls=%d) error: %s\n",
+                lfd, is_tls, strerror(errno));
+      }
+      usleep(50000);
       continue;
     }
-    c->srv = srv;
-    c->fd = cfd;
-    c->is_tls = is_tls;
-    inet_ntop(AF_INET, &peer.sin_addr, c->peer_ip, sizeof(c->peer_ip));
+    if (pr == 0)
+      continue;
 
-    if (is_tls) {
-      mbedtls_ssl_init(&c->ssl);
-      if (mbedtls_ssl_setup(&c->ssl, &srv->tls.conf) != 0) {
-        mbedtls_ssl_free(&c->ssl);
-        close(cfd);
-        free(c);
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+      int so_err = 0;
+      socklen_t sl = sizeof(so_err);
+      (void)getsockopt(lfd, SOL_SOCKET, SO_ERROR, &so_err, &sl);
+      if (rate_limit_log(&last_err_log_us, 5000000ull)) {
+        fprintf(stderr, "[hbrdpd] listen fd=%d tls=%d revents=0x%x so_error=%d\n",
+                lfd, is_tls, (unsigned)pfd.revents, so_err);
+      }
+      if (!(pfd.revents & POLLIN)) {
+        usleep(50000);
         continue;
       }
-      mbedtls_ssl_set_bio(&c->ssl, &c->fd, hbrdp_tls_bio_send,
-                          hbrdp_tls_bio_recv, NULL);
     }
 
-    pthread_t tid;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_attr_setstacksize(&attr, 256 * 1024);
-    if (pthread_create(&tid, &attr, conn_thread_fn, c) != 0) {
-      if (is_tls) mbedtls_ssl_free(&c->ssl);
-      close(cfd);
-      free(c);
+    if (!(pfd.revents & POLLIN))
+      continue;
+
+    while (!atomic_load(&srv->stopping)) {
+      struct sockaddr_in peer;
+      socklen_t plen = sizeof(peer);
+      int cfd = accept(lfd, (struct sockaddr *)&peer, &plen);
+      if (cfd < 0) {
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+        if (errno == ECONNABORTED) continue;
+        if (rate_limit_log(&last_err_log_us, 5000000ull)) {
+          fprintf(stderr, "[hbrdpd] accept(fd=%d tls=%d) error: %s\n",
+                  lfd, is_tls, strerror(errno));
+        }
+        usleep(100000);
+        break;
+      }
+
+      /* Enforce concurrent connection handler cap to prevent thread/FD exhaustion. */
+      int cur = atomic_load_explicit(&srv->active_conns, memory_order_relaxed);
+      int claimed = 0;
+      while (cur < MAX_HTTP_CONNS) {
+        if (atomic_compare_exchange_weak_explicit(&srv->active_conns, &cur, cur + 1,
+                                                  memory_order_acq_rel,
+                                                  memory_order_relaxed)) {
+          claimed = 1;
+          break;
+        }
+      }
+      if (!claimed) {
+        if (rate_limit_log(&last_err_log_us, 5000000ull)) {
+          fprintf(stderr, "[hbrdpd] connection limit (%d) reached; dropping incoming socket\n",
+                  MAX_HTTP_CONNS);
+        }
+        close(cfd);
+        usleep(10000);
+        break;
+      }
+
+      tune_tcp_socket(cfd, 1);
+      set_nonblock(cfd, 1);
+
+      struct conn_ctx *c = calloc(1, sizeof(*c));
+      if (!c) {
+        close(cfd);
+        atomic_fetch_sub_explicit(&srv->active_conns, 1, memory_order_acq_rel);
+        continue;
+      }
+      c->srv = srv;
+      c->fd = cfd;
+      c->is_tls = is_tls;
+      inet_ntop(AF_INET, &peer.sin_addr, c->peer_ip, sizeof(c->peer_ip));
+
+      if (is_tls) {
+        mbedtls_ssl_init(&c->ssl);
+        int s_rc = mbedtls_ssl_setup(&c->ssl, &srv->tls.conf);
+        if (s_rc != 0) {
+          if (rate_limit_log(&last_err_log_us, 5000000ull)) {
+            fprintf(stderr, "[hbrdpd] mbedtls_ssl_setup failed: -0x%04x\n", -s_rc);
+          }
+          mbedtls_ssl_free(&c->ssl);
+          close(cfd);
+          free(c);
+          atomic_fetch_sub_explicit(&srv->active_conns, 1, memory_order_acq_rel);
+          continue;
+        }
+        mbedtls_ssl_set_bio(&c->ssl, &c->fd, hbrdp_tls_bio_send,
+                            hbrdp_tls_bio_recv, NULL);
+      }
+
+      pthread_t tid;
+      pthread_attr_t attr;
+      pthread_attr_init(&attr);
+      pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+      pthread_attr_setstacksize(&attr, 256 * 1024);
+      int t_rc = pthread_create(&tid, &attr, conn_thread_fn, c);
+      pthread_attr_destroy(&attr);
+      if (t_rc != 0) {
+        if (rate_limit_log(&last_err_log_us, 5000000ull)) {
+          fprintf(stderr, "[hbrdpd] pthread_create(conn_thread_fn) failed: %s\n",
+                  strerror(t_rc));
+        }
+        if (is_tls) mbedtls_ssl_free(&c->ssl);
+        close(cfd);
+        free(c);
+        atomic_fetch_sub_explicit(&srv->active_conns, 1, memory_order_acq_rel);
+        usleep(50000);
+        break;
+      }
     }
-    pthread_attr_destroy(&attr);
   }
   return NULL;
 }
@@ -1678,6 +2067,7 @@ struct hbrdp_srv *hbrdp_srv_start(const struct hbrdp_srv_cfg *cfg) {
   srv->neg_fps = cfg->target_fps ? cfg->target_fps : 90;
   srv->neg_bitrate_mbps = cfg->bitrate_mbps ? cfg->bitrate_mbps : 20;
   atomic_init(&srv->stopping, 0);
+  atomic_init(&srv->active_conns, 0);
   atomic_init(&srv->video_waiters, 0);
   atomic_init(&srv->tx_frames, 0);
   atomic_init(&srv->tx_bytes, 0);
@@ -1687,8 +2077,18 @@ struct hbrdp_srv *hbrdp_srv_start(const struct hbrdp_srv_cfg *cfg) {
   atomic_init(&srv->audio_dropped, 0);
 
   pthread_mutex_init(&srv->clients_mu, NULL);
-  pthread_cond_init(&srv->clients_cv, NULL);
-  pthread_cond_init(&srv->tx_cv, NULL);
+  int m1 = 0, m2 = 0;
+  cond_init_mono(&srv->clients_cv, &m1);
+  cond_init_mono(&srv->tx_cv, &m2);
+  srv->use_mono_cond = (m1 && m2) ? 1 : 0;
+  if (m1 != m2) {
+    /* Keep both condvars on the same clock source. */
+    pthread_cond_destroy(&srv->clients_cv);
+    pthread_cond_destroy(&srv->tx_cv);
+    pthread_cond_init(&srv->clients_cv, NULL);
+    pthread_cond_init(&srv->tx_cv, NULL);
+    srv->use_mono_cond = 0;
+  }
   pthread_mutex_init(&srv->stats_mu, NULL);
   pthread_mutex_init(&srv->resize_mu, NULL);
   for (int i = 0; i < MAX_WS_CLIENTS; i++) {
@@ -1753,6 +2153,11 @@ void hbrdp_srv_stop(struct hbrdp_srv *srv) {
   if (!srv) return;
   atomic_store(&srv->stopping, 1);
 
+  if (srv->http_thr_started)
+    pthread_join(srv->http_accept_thr, NULL);
+  if (srv->https_thr_started)
+    pthread_join(srv->https_accept_thr, NULL);
+
   pthread_mutex_lock(&srv->clients_mu);
   for (int i = 0; i < MAX_WS_CLIENTS; i++) {
     if (srv->clients[i].active)
@@ -1762,12 +2167,7 @@ void hbrdp_srv_stop(struct hbrdp_srv *srv) {
   pthread_cond_broadcast(&srv->tx_cv);
   if (srv->num_clients > 0) {
     struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_nsec += 300000000L;
-    if (ts.tv_nsec >= 1000000000L) {
-      ts.tv_sec++;
-      ts.tv_nsec -= 1000000000L;
-    }
+    cond_deadline_from_now(srv->use_mono_cond, 500, &ts);
     while (srv->num_clients > 0) {
       if (pthread_cond_timedwait(&srv->clients_cv, &srv->clients_mu, &ts) == ETIMEDOUT)
         break;
@@ -1775,10 +2175,9 @@ void hbrdp_srv_stop(struct hbrdp_srv *srv) {
   }
   pthread_mutex_unlock(&srv->clients_mu);
 
-  if (srv->http_thr_started)
-    pthread_join(srv->http_accept_thr, NULL);
-  if (srv->https_thr_started)
-    pthread_join(srv->https_accept_thr, NULL);
+  /* Wait briefly for detached conn_thread_fn workers to finish unwinding. */
+  for (int i = 0; i < 100 && atomic_load(&srv->active_conns) > 0; i++)
+    usleep(10000);
 
   if (srv->http_listen_fd >= 0) close(srv->http_listen_fd);
   if (srv->https_listen_fd >= 0) close(srv->https_listen_fd);
@@ -1814,8 +2213,21 @@ int hbrdp_srv_active_codecs(struct hbrdp_srv *srv, int *want_h264,
     else if (srv->clients[i].codec == HBRDP_CODEC_H264_ANNEXB) h264 = 1;
   }
   if (force_idr) {
-    *force_idr = srv->force_idr;
+    int fidr = srv->force_idr;
     srv->force_idr = 0;
+    if (!fidr && srv->drop_force_idr) {
+      uint64_t now = now_us();
+      if (srv->last_drop_idr_us == 0 ||
+          (now >= srv->last_drop_idr_us &&
+           now - srv->last_drop_idr_us >= DROP_IDR_MIN_INTERVAL_US)) {
+        fidr = 1;
+        srv->drop_force_idr = 0;
+        srv->last_drop_idr_us = now;
+      }
+    } else if (fidr) {
+      srv->drop_force_idr = 0;
+    }
+    *force_idr = fidr;
   }
   if (target_fps_out) *target_fps_out = srv->neg_fps;
   if (bitrate_mbps_out) *bitrate_mbps_out = srv->neg_bitrate_mbps;
@@ -1875,9 +2287,15 @@ void hbrdp_srv_broadcast_frame(struct hbrdp_srv *srv, uint8_t codec,
     if (c->pending_video) {
       atomic_fetch_add_explicit(&srv->dropped_frames, 1, memory_order_relaxed);
       /* Any dropped H.264 frame (IDR or P-frame) breaks the reference chain
-       * for WebCodecs VideoDecoder, so trigger a clean IDR on the next frame. */
-      if (c->pending_video->is_keyframe || codec == HBRDP_CODEC_H264_ANNEXB)
-        dropped_key = 1;
+       * for WebCodecs VideoDecoder, so request a rate-limited IDR — unless this
+       * client is TX-stalled, in which case defer IDR until TX resumes so one
+       * stalled peer cannot trigger an IDR encode storm for healthy clients. */
+      if (c->pending_video->is_keyframe || codec == HBRDP_CODEC_H264_ANNEXB) {
+        if (atomic_load_explicit(&c->tx_stalled, memory_order_acquire))
+          c->need_idr = 1;
+        else
+          dropped_key = 1;
+      }
       if (c->pending_video->is_partial)
         c->need_full_mjpeg = 1;
       pkt_unref(c->pending_video);
@@ -1890,7 +2308,7 @@ void hbrdp_srv_broadcast_frame(struct hbrdp_srv *srv, uint8_t codec,
     delivered++;
   }
   if (dropped_key)
-    srv->force_idr = 1;
+    srv->drop_force_idr = 1;
   pthread_mutex_unlock(&srv->clients_mu);
 
   if (delivered > 0)
@@ -1907,13 +2325,7 @@ void hbrdp_srv_update_stats(struct hbrdp_srv *srv,
 
 int hbrdp_srv_wait_for_clients(struct hbrdp_srv *srv, int timeout_ms) {
   struct timespec ts;
-  clock_gettime(CLOCK_REALTIME, &ts);
-  ts.tv_sec += timeout_ms / 1000;
-  ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
-  if (ts.tv_nsec >= 1000000000L) {
-    ts.tv_sec++;
-    ts.tv_nsec -= 1000000000L;
-  }
+  cond_deadline_from_now(srv->use_mono_cond, timeout_ms, &ts);
 
   pthread_mutex_lock(&srv->clients_mu);
   while (count_negotiated_clients_locked(srv) == 0 && !atomic_load(&srv->stopping)) {
@@ -1930,13 +2342,7 @@ int hbrdp_srv_wait_for_clients(struct hbrdp_srv *srv, int timeout_ms) {
 int hbrdp_srv_wait_video_ready(struct hbrdp_srv *srv, int timeout_ms) {
   if (!srv) return 0;
   struct timespec ts;
-  clock_gettime(CLOCK_REALTIME, &ts);
-  ts.tv_sec += timeout_ms / 1000;
-  ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
-  if (ts.tv_nsec >= 1000000000L) {
-    ts.tv_sec++;
-    ts.tv_nsec -= 1000000000L;
-  }
+  cond_deadline_from_now(srv->use_mono_cond, timeout_ms, &ts);
 
   pthread_mutex_lock(&srv->clients_mu);
   atomic_fetch_add_explicit(&srv->video_waiters, 1, memory_order_seq_cst);
@@ -2040,13 +2446,7 @@ int hbrdp_srv_active_audio(struct hbrdp_srv *srv, int *want_opus, int *want_pcm)
 
 int hbrdp_srv_wait_for_audio(struct hbrdp_srv *srv, int timeout_ms) {
   struct timespec ts;
-  clock_gettime(CLOCK_REALTIME, &ts);
-  ts.tv_sec += timeout_ms / 1000;
-  ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
-  if (ts.tv_nsec >= 1000000000L) {
-    ts.tv_sec++;
-    ts.tv_nsec -= 1000000000L;
-  }
+  cond_deadline_from_now(srv->use_mono_cond, timeout_ms, &ts);
 
   pthread_mutex_lock(&srv->clients_mu);
   for (;;) {
@@ -2129,4 +2529,17 @@ void hbrdp_srv_update_audio_stats(struct hbrdp_srv *srv, float audio_kbps,
   srv->audio_kbps = audio_kbps;
   srv->audio_codec_stat = audio_codec;
   pthread_mutex_unlock(&srv->stats_mu);
+}
+
+int hbrdp_srv_num_clients(struct hbrdp_srv *srv) {
+  if (!srv) return 0;
+  pthread_mutex_lock(&srv->clients_mu);
+  int n = srv->num_clients;
+  pthread_mutex_unlock(&srv->clients_mu);
+  return n;
+}
+
+int hbrdp_srv_active_conns(struct hbrdp_srv *srv) {
+  if (!srv) return 0;
+  return atomic_load_explicit(&srv->active_conns, memory_order_acquire);
 }

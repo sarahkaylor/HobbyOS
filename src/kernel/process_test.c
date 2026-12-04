@@ -2186,6 +2186,41 @@ static void test_sched_tick_ipi_mask(void) {
   for (uint32_t c = 1; c < 6; c++) set_current_process_pid(c, saved[c]);
 }
 
+static void test_orphan_wait_disabled_and_stamp_clear(void) {
+  extern int process_test_orphan_wait_enabled(void);
+  extern uint64_t process_test_wait_stamp(int pid);
+  extern void process_test_set_wait_stamp(int pid, uint64_t ms);
+
+  tests_run++;
+  uart_puts("  Running test_orphan_wait_disabled_and_stamp_clear...\n");
+
+  /* Non-wave modes (desktop/unit) must never exclude blocked daemons via ORPHAN-WAIT. */
+  EXPECT_EQ(process_test_orphan_wait_enabled(), 0);
+
+  int pid = process_create();
+  ASSERT(pid > 0);
+  struct process *p = process_get_pcb(pid);
+  ASSERT(p != 0);
+
+  /* Wakeup via process_wakeup() must clear any prior blocked wait stamp. */
+  p->state = PROC_STATE_BLOCKED;
+  process_test_set_wait_stamp(pid, 12345ULL);
+  EXPECT_EQ((process_test_wait_stamp(pid) == 12345ULL), 1);
+  process_wakeup(pid);
+  EXPECT_EQ((process_test_wait_stamp(pid) == 0ULL), 1);
+
+  /* Cancelling a park must also clear the wait stamp. */
+  p->state = PROC_STATE_BLOCKED;
+  process_test_set_wait_stamp(pid, 67890ULL);
+  process_cancel_park(p);
+  EXPECT_EQ((process_test_wait_stamp(pid) == 0ULL), 1);
+
+  /* Freeing / reusing the slot must clear the wait stamp. */
+  process_test_set_wait_stamp(pid, 99999ULL);
+  process_free(pid);
+  EXPECT_EQ((process_test_wait_stamp(pid) == 0ULL), 1);
+}
+
 void process_test_suite(void) {
   uart_puts("process_test_suite:\n");
   vm_arch_restore_kernel(); /* P1 (S5): v1-context tests run on the kernel table */
@@ -2226,6 +2261,7 @@ void process_test_suite(void) {
   test_c2_high_process_scale();
   test_exit_kill_group_sig_teardown_race();
   test_sched_tick_ipi_mask();
+  test_orphan_wait_disabled_and_stamp_clear();
 }
 
 #endif // KERNEL_MODE_UNIT_TEST

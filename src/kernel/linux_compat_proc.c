@@ -672,7 +672,7 @@ static int l_readlink_at(struct process *p, int dirfd, uint64_t upath,
       if (l_copy_to_user(p, ubuf, target, (uint64_t)vr) != 0) return -EFAULT;
       return vr;
     }
-    if (vr < 0 && vr != -EINVAL) {
+    if (vr < 0 && vr != -EINVAL && vr != -ENOENT) {
       if (chrooted) linux_ns_cap_dirfd_end(p);
       return vr;
     }

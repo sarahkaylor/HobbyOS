@@ -2373,6 +2373,7 @@ static int fs_poll_park(struct process *p, uint64_t seen, int all_notify,
   }
   uint64_t flags = spinlock_acquire_irqsave(&proc_lock);
   if (!process_park_ok_locked(p)) { /* C1-k4: killed inside the syscall */
+    file_select_forget(p->pid);
     spinlock_release_irqrestore(&proc_lock, flags);
     return -2;
   }
@@ -2973,9 +2974,15 @@ int file_stat_fd(struct process *p, int fd, struct k_stat *st, int *errp) {
     return 0;
   case FILE_TYPE_PROCMAPS:
   case FILE_TYPE_PROCINFO: {
-    /* Linux reports procfs/sysfs text streams as 0444 regular files; sysfs DRM
-       binary files (e.g. PCI config) report their exact byte size. */
+    /* Linux reports procfs/sysfs text streams as 0444 regular files (0644 for
+       writable /proc/<pid>/oom_score_adj); sysfs DRM binary files report their
+       exact byte size. */
+    extern int linux_procfs_is_writable(struct process *cur, const char *path)
+        __attribute__((weak));
     uint32_t sm = K_S_IFREG | 0444;
+    if (f->type == FILE_TYPE_PROCINFO && f->path[0] &&
+        linux_procfs_is_writable && linux_procfs_is_writable(p, f->path))
+      sm = K_S_IFREG | 0644;
     uint64_t sino = (unsigned long)g_fd + 1;
     int64_t ssz = 0;
     if (f->type == FILE_TYPE_PROCINFO && f->path[0])
@@ -3309,7 +3316,12 @@ int file_stat_path_ex(struct process *p, const char *path, int follow,
     }
   }
   if (proc_info_is_file(path) || linux_procfs_is_file(p, path, 0)) {
-    k_stat_fill(st, K_DEV_PROCFS, 4, K_S_IFREG | 0444, 0);
+    extern int linux_procfs_is_writable(struct process *cur, const char *path)
+        __attribute__((weak));
+    uint32_t sm = (linux_procfs_is_writable && linux_procfs_is_writable(p, path))
+                      ? (K_S_IFREG | 0644)
+                      : (K_S_IFREG | 0444);
+    k_stat_fill(st, K_DEV_PROCFS, 4, sm, 0);
     return 0;
   }
   if (proc_info_is_dir(path) || linux_procfs_is_dir(p, path)) {
@@ -3482,6 +3494,43 @@ int file_stat_path_ex(struct process *p, const char *path, int follow,
     while (tgt[n]) n++;
     k_stat_fill(st, K_DEV_PROCFS, 3, K_S_IFLNK | 0777, n);
     return 0;
+  }
+  /* /proc/<pid>, /proc/<pid>/fd, /proc/<pid>/{exe,cwd,root}:
+     glibc 2.41 realpath("/proc/self/exe") resolves /proc/self -> <pid> via
+     readlink() and then lstat()s /proc/<pid> and /proc/<pid>/exe. */
+  if (fs_has_prefix(path, "/proc/") && path[6] >= '1' && path[6] <= '9') {
+    const char *q = path + 6;
+    uint32_t pidv = 0;
+    while (*q >= '0' && *q <= '9' && pidv < 100000u) {
+      pidv = pidv * 10u + (uint32_t)(*q - '0');
+      q++;
+    }
+    if (*q == '\0' || fs_streq(q, "/fd") || fs_streq(q, "/exe") ||
+        fs_streq(q, "/cwd") || fs_streq(q, "/root")) {
+      extern int linux_ns_resolve_pid(struct process *caller, int vpid)
+          __attribute__((weak));
+      int hpid = (linux_ns_resolve_pid && p) ? linux_ns_resolve_pid(p, (int)pidv)
+                                             : (int)pidv;
+      struct process *tp = (hpid > 0 && hpid < MAX_PROCESSES)
+                               ? process_get_pcb(hpid)
+                               : 0;
+      if (tp && tp->state != PROC_STATE_FREE) {
+        if (*q == '\0' || fs_streq(q, "/fd")) {
+          k_stat_fill(st, K_DEV_PROCFS, 2, K_S_IFDIR | 0555, 0);
+          return 0;
+        }
+        struct process *tg = process_group(tp);
+        const char *tgt = "/";
+        if (fs_streq(q, "/exe"))
+          tgt = (tg && tg->exe_path[0]) ? tg->exe_path : "/";
+        else if (fs_streq(q, "/cwd"))
+          tgt = (tg && tg->cwd[0]) ? tg->cwd : "/";
+        long n = 0;
+        while (tgt[n]) n++;
+        k_stat_fill(st, K_DEV_PROCFS, 3, K_S_IFLNK | 0777, n);
+        return 0;
+      }
+    }
   }
   int rc = vfs_stat(path, follow, st);
   if (rc != 0) {
@@ -4445,10 +4494,13 @@ int file_write(struct process *cur, int fd, const void *buf, int size, struct tr
   } else if (f->type == FILE_TYPE_HBRDP) {
     return -EINVAL; /* /dev/hbrdp uses ioctl + mmap */
   } else if (f->type == FILE_TYPE_PROCINFO) {
+    extern int linux_procfs_write(struct process *p, const char *path,
+                                  const void *buf, int size)
+        __attribute__((weak));
     extern int linux_compat_procfs_write(struct process *p, const char *path,
                                          const void *buf, int size)
         __attribute__((weak));
-    if (!linux_compat_procfs_write) return -EACCES;
+    if (!linux_procfs_write && !linux_compat_procfs_write) return -EACCES;
     if (size < 0) return -EINVAL;
     if (size == 0) return 0;
     char pstage[512];
@@ -4460,7 +4512,14 @@ int file_write(struct process *cur, int fd, const void *buf, int size, struct tr
       const uint8_t *ub = (const uint8_t *)buf;
       for (int i = 0; i < pn; i++) pstage[i] = (char)ub[i];
     }
-    int pr = linux_compat_procfs_write(current_process(), f->path, pstage, pn);
+    struct process *caller = current_process();
+    if (!caller) caller = cur;
+    if (linux_procfs_write) {
+      int lr = linux_procfs_write(caller, f->path, pstage, pn);
+      if (lr != -ENOSYS) return lr < 0 ? lr : size;
+    }
+    if (!linux_compat_procfs_write) return -EACCES;
+    int pr = linux_compat_procfs_write(caller, f->path, pstage, pn);
     return pr < 0 ? pr : size;
   } else if (f->type == FILE_TYPE_MEMFD) {
     if ((f->open_flags & 3u) == 0u) return -EBADF;
@@ -5818,7 +5877,13 @@ int file_recvmsg(struct process *p, int fd, uint64_t umsg, int flags) {
   }
   if (nfds > 0) {
     uint32_t flen = ipc_cmsg_emit(cbuf + out_controllen, fds_user, nfds);
-    out_controllen += flen;
+    uint32_t fspace = ipc_cmsg_space((uint32_t)nfds);
+    if (msg.controllen >= out_controllen + fspace) {
+      for (uint32_t z = flen; z < fspace; z++) cbuf[out_controllen + z] = 0;
+      out_controllen += fspace;
+    } else {
+      out_controllen += flen;
+    }
   }
   if (out_controllen > 0) {
     if (!fs_copy_out(msg.control, cbuf, out_controllen)) return -EFAULT;

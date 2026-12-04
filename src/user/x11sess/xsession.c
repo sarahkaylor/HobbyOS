@@ -386,6 +386,34 @@ static void write_pid_file(const char *path, int pid) {
   close(fd);
 }
 
+/* Best-effort OOM-killer protection for critical session daemons (Linux /
+ * HobbyOS procfs).  Silently ignored when /proc/<pid>/oom_score_adj is absent. */
+static void set_pid_oom_adj(int pid, const char *val) {
+  if (pid <= 0 || !val) return;
+  char path[48];
+  char num[24];
+  int i = (int)sizeof(num) - 1;
+  unsigned long u = (unsigned long)pid;
+  num[i] = '\0';
+  do {
+    num[--i] = (char)('0' + (u % 10));
+    u /= 10;
+  } while (u && i > 0);
+  const char *p1 = "/proc/";
+  const char *p2 = "/oom_score_adj";
+  size_t l1 = strlen(p1);
+  size_t ln = strlen(num + i);
+  size_t l2 = strlen(p2);
+  if (l1 + ln + l2 >= sizeof(path)) return;
+  memcpy(path, p1, l1);
+  memcpy(path + l1, num + i, ln);
+  memcpy(path + l1 + ln, p2, l2 + 1);
+  int fd = open(path, O_WRONLY);
+  if (fd < 0) return;
+  (void)write(fd, val, strlen(val));
+  close(fd);
+}
+
 /* Direct fallback launcher for hbrdpd when hobbyos-session-services.sh is not
  * present (or did not start hbrdpd).  Skips if XSESS_NO_HBRDP=1 or if
  * /run/hbrdpd.pid already exists. */
@@ -445,6 +473,7 @@ static int start_hbrdp_fallback(void) {
     print("\n");
     return -1;
   }
+  set_pid_oom_adj(pid, "-900\n");
   write_pid_file(XSESS_HBRDP_PID_FILE, pid);
   print("[XSESS] spawned hbrdpd ");
   print(spec.bin_path);
@@ -703,6 +732,10 @@ int main(void) {
   }
 
   int hbrdp = start_hbrdp_fallback();
+  int hbrdp_managed = (hbrdp > 0);
+  int hbrdp_backoff_ms = 2000;
+  int hbrdp_restart_wait_ms = 0;
+  int hbrdp_uptime_ms = 0;
 
   int no_wm = env_has(XSESS_OPT_NO_WM, "1");
   int bg = -1, wm = -1, demo = -1;
@@ -735,6 +768,24 @@ int main(void) {
     int pid = xs_waitpid(-1, &status, WNOHANG);
     if (pid == 0) {
       relay_pump(250);   /* bounded: the reap check runs >= 4x a second */
+      if (hbrdp_managed) {
+        if (hbrdp > 0) {
+          if (hbrdp_uptime_ms < 60000) hbrdp_uptime_ms += 250;
+        } else if (hbrdp_restart_wait_ms > 0) {
+          hbrdp_restart_wait_ms -= 250;
+          if (hbrdp_restart_wait_ms <= 0) {
+            hbrdp_restart_wait_ms = 0;
+            hbrdp = start_hbrdp_fallback();
+            if (hbrdp > 0) {
+              hbrdp_uptime_ms = 0;
+            } else {
+              hbrdp_restart_wait_ms = hbrdp_backoff_ms;
+              if (hbrdp_backoff_ms < 5000) hbrdp_backoff_ms = 5000;
+              else if (hbrdp_backoff_ms < 10000) hbrdp_backoff_ms = 10000;
+            }
+          }
+        }
+      }
       continue;
     }
     if (pid < 0) {
@@ -764,6 +815,14 @@ int main(void) {
       describe_exit("hbrdpd", pid, status);
       hbrdp = -1;
       (void)unlink(XSESS_HBRDP_PID_FILE);
+      if (hbrdp_managed) {
+        if (hbrdp_uptime_ms >= 60000) hbrdp_backoff_ms = 2000;
+        hbrdp_restart_wait_ms = hbrdp_backoff_ms;
+        log_sd("scheduling hbrdpd restart in ", hbrdp_restart_wait_ms, " ms");
+        if (hbrdp_backoff_ms < 5000) hbrdp_backoff_ms = 5000;
+        else if (hbrdp_backoff_ms < 10000) hbrdp_backoff_ms = 10000;
+        hbrdp_uptime_ms = 0;
+      }
     } else if (pid == services) {
       describe_exit("desktop services", pid, status);
       services = -1;

@@ -24,6 +24,11 @@ struct hbrdp_srv_cfg {
   /* Audio streaming (Contract B) */
   int                      audio_enabled;
   int                      opus_available;
+  /* Optional connection/liveness timeouts (0 = defaults: 10s/15s/45s/20s) */
+  uint32_t                 http_hdr_timeout_ms;
+  uint32_t                 ws_ping_idle_ms;
+  uint32_t                 ws_rx_timeout_ms;
+  uint32_t                 ws_tx_stall_ms;
 };
 
 struct hbrdp_stats_snapshot {
@@ -97,5 +102,9 @@ void hbrdp_srv_broadcast_audio(struct hbrdp_srv *srv, uint8_t audio_codec,
                                const uint8_t *payload, uint32_t payload_len);
 void hbrdp_srv_update_audio_stats(struct hbrdp_srv *srv, float audio_kbps,
                                   uint8_t audio_codec);
+
+/* Diagnostic / test inspection helpers. */
+int  hbrdp_srv_num_clients(struct hbrdp_srv *srv);
+int  hbrdp_srv_active_conns(struct hbrdp_srv *srv);
 
 #endif /* HBRDP_HTTP_WS_H */

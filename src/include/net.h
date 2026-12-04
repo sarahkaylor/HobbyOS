@@ -326,6 +326,16 @@ struct socket_pcb {
   volatile uint32_t poll_rx_gen;
   volatile uint32_t poll_tx_gen;
   volatile uint8_t tx_full;
+
+  /* TCP keepalive & TCP_USER_TIMEOUT state */
+  uint32_t tcp_keepidle_s;
+  uint32_t tcp_keepintvl_s;
+  uint32_t tcp_keepcnt;
+  uint32_t tcp_user_timeout_ms;
+  uint64_t tcp_last_rx_ms;
+  uint64_t tcp_ka_last_ms;
+  uint32_t tcp_ka_probes;
+  uint64_t tx_stall_start_ms;
 };
 
 /* Loopback & dual-stack socket APIs */
@@ -360,6 +370,13 @@ void net_refresh_mac(void);
 
 void net_set_ip(uint32_t ip, uint32_t netmask, uint32_t gateway);
 uint32_t net_get_ip(void);
+void net_arp_request(uint32_t target_ip);
+void net_send_gratuitous_arp(uint32_t ip);
+int arp_cache_lookup(uint32_t ip, uint8_t *mac_out);
+void net_send_raw_udp4(uint32_t src_ip, uint16_t src_port,
+                       uint32_t dst_ip, uint16_t dst_port,
+                       const uint8_t dst_mac[6],
+                       const void *payload, uint16_t len);
 
 void net_set_ipv6(const uint8_t ip[16], uint8_t prefix_len, const uint8_t gw[16]);
 int net_get_ipv6(uint8_t ip_out[16]);

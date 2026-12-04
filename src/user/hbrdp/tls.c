@@ -7,6 +7,10 @@
 #include <string.h>
 #include <sys/socket.h>
 
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
 static int tls_rng_cb(void *p_rng, unsigned char *output, size_t output_len) {
   (void)p_rng;
   return hbrdp_rand_bytes(output, output_len) == 0 ? 0 : -1;
@@ -17,7 +21,8 @@ int hbrdp_tls_bio_send(void *ctx, const unsigned char *buf, size_t len) {
   ssize_t r = send(fd, buf, len, MSG_NOSIGNAL);
   if (r >= 0)
     return (int)r;
-  if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+  if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ||
+      errno == ENOBUFS)
     return MBEDTLS_ERR_SSL_WANT_WRITE;
   return -1;
 }

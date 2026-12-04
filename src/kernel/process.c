@@ -144,6 +144,38 @@ static uint64_t sched_last_pick_ms; /* C1-k6: the last successful pick, any CPU 
 #define WAVE_BLOCK_BUDGET_MS 60000ULL
 static uint64_t wait_since_ms[MAX_PROCESSES];
 static int orphan_reported[MAX_PROCESSES];
+
+static inline void proc_clear_wait_stamp(int pid) {
+  if (pid >= 0 && pid < MAX_PROCESSES) {
+    wait_since_ms[pid] = 0;
+    orphan_reported[pid] = 0;
+  }
+}
+
+static inline void proc_epoll_forget(int pid) {
+  extern void lt_epoll_forget(int pid) __attribute__((weak));
+  if (lt_epoll_forget)
+    lt_epoll_forget(pid);
+}
+
+#ifdef KERNEL_MODE_UNIT_TEST
+int process_test_orphan_wait_enabled(void) {
+#ifdef KERNEL_MODE_TEST
+  return 1;
+#else
+  return 0;
+#endif
+}
+uint64_t process_test_wait_stamp(int pid) {
+  return (pid >= 0 && pid < MAX_PROCESSES) ? wait_since_ms[pid] : 0;
+}
+void process_test_set_wait_stamp(int pid, uint64_t ms) {
+  if (pid >= 0 && pid < MAX_PROCESSES) {
+    wait_since_ms[pid] = ms;
+    orphan_reported[pid] = (ms != 0);
+  }
+}
+#endif
 /* GB-057: latch for the [NOAS] skip report (a user slot picked with no address
    space -- mid-exec), cleared with the other latches when work is found. */
 static int noas_reported;
@@ -764,6 +796,8 @@ static inline void proc_set_free_locked(struct process *q) {
   }
   q->state = PROC_STATE_FREE;
   proc_clear_slot_hints(q->pid);
+  proc_clear_wait_stamp(q->pid);
+  proc_epoll_forget(q->pid);
   sched_dequeue(q);
 }
 
@@ -786,6 +820,7 @@ static inline void proc_alloc_leader_locked(struct process *q) {
     __atomic_add_fetch(&g_live_proc_count, 1, __ATOMIC_RELAXED);
   q->is_thread = 0;
   q->state = PROC_STATE_ALLOCATED;
+  proc_clear_wait_stamp(q->pid);
   proc_hint_live(q->pid);
   if (q->pid > 0 && q->pid < MAX_PROCESSES) {
     if (++pid_alloc_seq[q->pid] == 0) pid_alloc_seq[q->pid] = 1;
@@ -3257,6 +3292,7 @@ static int sched_try_reuse_queued(struct process *p, int8_t cur_rc) {
 static void sched_enqueue_on_cpu(struct process *p, int target) {
   if (!p || p->pid < 0 || p->pid >= MAX_PROCESSES)
     return;
+  proc_clear_wait_stamp(p->pid);
   if (target < 0 || target >= MAX_CPUS)
     target = 0;
   for (;;) {
@@ -3290,6 +3326,7 @@ static void sched_enqueue_on_cpu(struct process *p, int target) {
 void sched_enqueue_ready(struct process *p) {
   if (!p || p->pid < 0 || p->pid >= MAX_PROCESSES)
     return;
+  proc_clear_wait_stamp(p->pid);
   for (;;) {
     int8_t cur_rc = __atomic_load_n(&p->rq_cpu, __ATOMIC_ACQUIRE);
     if (cur_rc == -2) {
@@ -4128,16 +4165,20 @@ void schedule(struct trap_frame *tf, int is_yield) {
     proc_reap_parked_locked();
     int any_alive = 0;
     {
+#ifdef KERNEL_MODE_TEST
       uint64_t now_l = timer_get_ms();
       if (now_l == 0)
         now_l = 1;
+#endif
       static int deadclaim_reported;
       for (int i = 0; i < MAX_PROCESSES; i++) {
         int st = proc_table[i].state;
         if (st != PROC_STATE_BLOCKED) {
           wait_since_ms[i] = 0;
           orphan_reported[i] = 0;
-        } else {
+        }
+#ifdef KERNEL_MODE_TEST
+        else {
           if (wait_since_ms[i] == 0)
             wait_since_ms[i] = now_l;
           else if (now_l - wait_since_ms[i] >= WAVE_BLOCK_BUDGET_MS) {
@@ -4162,6 +4203,7 @@ void schedule(struct trap_frame *tf, int is_yield) {
             continue;
           }
         }
+#endif
         if (proc_table[i].state != PROC_STATE_FREE &&
             proc_table[i].state != PROC_STATE_EXITED &&
             proc_table[i].state != PROC_STATE_ALLOCATED &&
@@ -4464,7 +4506,9 @@ void process_exit(struct trap_frame *tf) {
     sched_dequeue(m);
     m->futex_uaddr = 0;
     m->wake_ms = 0;
+    proc_clear_wait_stamp(m->pid);
     file_select_forget(m->pid);
+    proc_epoll_forget(m->pid);
   }
   grp->live_threads = 0; /* this caller included: the whole group is dead */
   spinlock_release_irqrestore(&proc_lock, flags);
@@ -4874,7 +4918,9 @@ void process_kill_group_sig(struct process *p, int sig) {
   p->futex_uaddr = 0;
   p->wake_ms = 0;
   p->wake_us = 0;
+  proc_clear_wait_stamp(p->pid);
   file_select_forget(p->pid);
+  proc_epoll_forget(p->pid);
   /* Deliver the terminating-signal status (low byte) so a waiting parent
      can reap a kill with a signal-shaped status. */
   p->exit_status = sig & 0x7f;
@@ -4906,7 +4952,9 @@ void process_kill_group_sig(struct process *p, int sig) {
     m->futex_uaddr = 0;
     m->wake_ms = 0;
     m->wake_us = 0;
+    proc_clear_wait_stamp(m->pid);
     file_select_forget(m->pid);
+    proc_epoll_forget(m->pid);
   }
   p->live_threads = 0;
   /* Reap already-exited children whose parent (this killed group) is now dead. */
@@ -5158,7 +5206,9 @@ void process_exec_terminate_siblings(struct process *grp,
     sched_dequeue(m);
     m->futex_uaddr = 0;
     m->wake_ms = 0;
+    proc_clear_wait_stamp(m->pid);
     file_select_forget(m->pid);
+    proc_epoll_forget(m->pid);
   }
   grp->live_threads = 1; /* just the caller (the new single image) */
   spinlock_release_irqrestore(&proc_lock, flags);
@@ -5238,7 +5288,9 @@ struct process *process_exec_become_leader(struct process *grp,
   cur->futex_uaddr = 0;
   cur->wake_ms = 0;
   cur->live_threads = 0;
+  proc_clear_wait_stamp(cur->pid);
   file_select_forget(cur->pid);
+  proc_epoll_forget(cur->pid);
   set_current_process_pid(cpu, grp->pid);
   acct_update_run_pid(cpu, grp->pid, grp->pid);
   spinlock_release_irqrestore(&proc_lock, flags);
@@ -7430,7 +7482,11 @@ void process_cancel_park(struct process *p) {
   if (p->state == PROC_STATE_BLOCKED) {
     p->state = PROC_STATE_RUNNING;
     p->wake_ms = 0;
+    p->wake_us = 0;
+    p->poll_waiting = 0;
+    proc_clear_wait_stamp(p->pid);
   }
+  file_select_forget(p->pid);
   spinlock_release_irqrestore(&proc_lock, flags);
 }
 
@@ -9600,6 +9656,7 @@ static struct process *thread_alloc_common(struct process *caller, int *err) {
   }
   struct process *t = &proc_table[pid];
   t->state = PROC_STATE_ALLOCATED;
+  proc_clear_wait_stamp(pid);
   proc_hint_live(pid);
   t->sys_ring_at = 0;
 #ifdef RW_SC_RING
@@ -9972,6 +10029,8 @@ void process_thread_exit(struct trap_frame *tf, uint64_t retval) {
         __attribute__((weak));
     if (linux_compat_thread_exit && (cur->abi_flags & PROC_FLAG_LINUX_ABI))
       linux_compat_thread_exit(cur);
+    proc_epoll_forget(cur->pid);
+    proc_clear_wait_stamp(cur->pid);
   }
 
   /* GB-021 (Linux CLONE_CHILD_CLEARTID): a thread's last act is to zero its
@@ -10484,7 +10543,9 @@ int process_oom_select_victim(int *out_pid, char *out_name, int name_cap,
                               uint64_t *out_rss_kb, uint64_t *out_swap_kb) {
   uint64_t total_pages = oom_total_mem_pages();
   int best_pid = 0;
-  int64_t best_score = -1;
+  int have_best = 0;
+  int64_t best_badness = 0;
+  int64_t best_score = 0;
   uint64_t best_pages = 0;
   uint64_t best_rss = 0, best_swp = 0;
   int best_adj = 0;
@@ -10517,14 +10578,22 @@ int process_oom_select_victim(int *out_pid, char *out_name, int name_cap,
     if (used == 0)
       continue;
 
+    /* Page-precision signed badness = (used * 1000) + total_pages * adj.
+     * Comparing un-clamped badness preserves Linux oom_badness() ordering so a
+     * large daemon with negative oom_score_adj (e.g. -900) is spared over
+     * smaller unprotected processes (adj=0) instead of tying at clamped score=1. */
+    int64_t badness = (int64_t)(used * 1000ULL) +
+                      (int64_t)total_pages * (int64_t)p->oom_score_adj;
     int64_t base = (int64_t)((used * 1000ULL) / total_pages);
     int64_t score = base + (int64_t)p->oom_score_adj;
     if (score < 1)
       score = 1;
 
-    if (score > best_score ||
-        (score == best_score && used > best_pages) ||
-        (score == best_score && used == best_pages && p->pid > best_pid)) {
+    if (!have_best || badness > best_badness ||
+        (badness == best_badness && used > best_pages) ||
+        (badness == best_badness && used == best_pages && p->pid > best_pid)) {
+      have_best = 1;
+      best_badness = badness;
       best_pid = p->pid;
       best_score = score;
       best_pages = used;

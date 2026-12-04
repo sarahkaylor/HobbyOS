@@ -693,6 +693,17 @@ static int le_active_count;
    epoll instance), not to the instance; 0 = none. */
 static uint64_t le_deadline[MAX_PROCESSES]; /* C1-k6: timer_get_us */
 
+/* Lock-free per-thread epoll cleanup invoked on thread exit / kill / slot free
+ * (process.c), mirroring file_select_forget(): clears any remembered epoll
+ * deadline and decrements le_waiters[slot] if the thread died while parked. */
+void lt_epoll_forget(int pid) {
+  if (pid <= 0 || pid >= MAX_PROCESSES) return;
+  __atomic_store_n(&le_deadline[pid], 0, __ATOMIC_RELEASE);
+  int prev = __atomic_exchange_n(&le_wait_on[pid], 0, __ATOMIC_ACQ_REL);
+  if (prev > 0 && prev <= LE_MAX)
+    __atomic_fetch_sub(&le_waiters[prev - 1], 1, __ATOMIC_SEQ_CST);
+}
+
 int lt_epoll_new(void) {
   struct process *grp = process_group(current_process());
   if (!grp) return -EINVAL;
@@ -977,18 +988,17 @@ static int l_tmr_epoll_wait_common(struct process *p, struct trap_frame *tf,
   extern int file_poll_keybit(struct process *p, int fd);
   poll_unpark(p);
   /* a waiter counts once across its rewound restarts (le_wait_on) */
-  if (le_wait_on[me] != slot + 1) {
-    if (le_wait_on[me] > 0)
-      __atomic_fetch_sub(&le_waiters[le_wait_on[me] - 1], 1, __ATOMIC_SEQ_CST);
-    le_wait_on[me] = slot + 1;
+  if (__atomic_load_n(&le_wait_on[me], __ATOMIC_ACQUIRE) != slot + 1) {
+    int prev = __atomic_exchange_n(&le_wait_on[me], slot + 1, __ATOMIC_ACQ_REL);
+    if (prev > 0 && prev <= LE_MAX)
+      __atomic_fetch_sub(&le_waiters[prev - 1], 1, __ATOMIC_SEQ_CST);
     __atomic_fetch_add(&le_waiters[slot], 1, __ATOMIC_SEQ_CST);
   }
 #define LE_DONE()                                                          \
   do {                                                                     \
-    if (le_wait_on[me] == slot + 1) {                                      \
-      le_wait_on[me] = 0;                                                  \
-      __atomic_fetch_sub(&le_waiters[slot], 1, __ATOMIC_SEQ_CST);          \
-    }                                                                      \
+    int _prev = __atomic_exchange_n(&le_wait_on[me], 0, __ATOMIC_ACQ_REL); \
+    if (_prev > 0 && _prev <= LE_MAX)                                      \
+      __atomic_fetch_sub(&le_waiters[_prev - 1], 1, __ATOMIC_SEQ_CST);     \
   } while (0)
   for (;;) {
     uint64_t seen = poll_seq_snapshot(); /* C1-k4: before the scan */
@@ -1110,6 +1120,7 @@ static int l_tmr_epoll_wait_common(struct process *p, struct trap_frame *tf,
         if (i < e->n && e->e[i].fd == ent.fd && e->st[i].tag == prev_st.tag)
           e->st[i] = prev_st;
         spinlock_release_irqrestore(&e->lock, lfl);
+        le_deadline[me] = 0;
         LE_DONE();
         return l_ret(tf, -EFAULT);
       }
@@ -1195,6 +1206,11 @@ static int l_tmr_epoll_wait_common(struct process *p, struct trap_frame *tf,
       }
       proc_set_deadline_us(p, wake); /* C1-k6: met by the one-shot */
       p->state = PROC_STATE_BLOCKED;
+    } else {
+      spinlock_release_irqrestore(&proc_lock, flags);
+      le_deadline[me] = 0;
+      LE_DONE();
+      return l_ret(tf, -EINTR);
     }
     spinlock_release_irqrestore(&proc_lock, flags);
 #if defined(__x86_64__)

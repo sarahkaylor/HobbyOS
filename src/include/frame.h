@@ -111,8 +111,17 @@ uint64_t frame_alloc_contig(int n);
 
 int frame_total_count(void);
 int frame_free_count(void);
+/* Actual unparked free frames available in frame_bits[] (respecting soft_limit).
+ * Unlike frame_free_count(), parked vm_zp/vm_zs zero-pool frames are excluded so
+ * kswapd watermarks, vmzero headroom, and OOM reclaim see real bitmap pressure. */
+int frame_bitmap_free_count(void);
 /* H7-fault: vm.c's zeroed-frame stashes, counted as free (frame.c). */
 void frame_parked_add(int delta);
+int frame_parked_count(void);
+/* Lock-safe drain hook invoked (outside frame_lock, non-IRQ) when frame_alloc()
+ * or frame_alloc_contig() exhausts the bitmap while frame_parked > 0. */
+typedef uint64_t (*frame_unpark_fn_t)(uint64_t max_frames);
+frame_unpark_fn_t frame_register_unpark_hook(frame_unpark_fn_t fn);
 /* C1-k6: frees of an already-free frame seen so far ([FRAME-DFREE] rows). */
 int frame_dfree_count(void);
 int frame_used_count(void);

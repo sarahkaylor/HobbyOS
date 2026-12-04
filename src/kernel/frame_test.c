@@ -400,6 +400,85 @@ static void test_frame_soft_limit(void) {
   EXPECT_EQ(frame_free_count(), free0);
 }
 
+static uint64_t test_parked_buf[8];
+static int test_parked_n;
+static int test_unpark_calls;
+
+static uint64_t test_unpark_cb(uint64_t max_frames) {
+  test_unpark_calls++;
+  uint64_t freed = 0;
+  while (test_parked_n > 0 && freed < max_frames) {
+    uint64_t fr = test_parked_buf[--test_parked_n];
+    frame_parked_add(-1);
+    frame_free(fr);
+    freed++;
+  }
+  return freed;
+}
+
+static void test_frame_parked_bitmap_and_unpark(void) {
+  tests_run++;
+  uart_puts("  Running test_frame_parked_bitmap_and_unpark...\n");
+  int free0 = frame_free_count();
+  int bmap0 = frame_bitmap_free_count();
+  int parked0 = frame_parked_count();
+
+  /* Park 8 real frames and verify frame_bitmap_free_count() reflects real
+     bitmap usage (not blinded by frame_parked), while frame_free_count()
+     preserves the unit-tier spare-frame accounting contract. */
+  test_parked_n = 0;
+  test_unpark_calls = 0;
+  for (int i = 0; i < 8; i++) {
+    uint64_t fr = frame_alloc();
+    ASSERT(fr != 0);
+    test_parked_buf[test_parked_n++] = fr;
+    frame_parked_add(1);
+  }
+  EXPECT_EQ(frame_parked_count(), parked0 + 8);
+  EXPECT_EQ(frame_free_count(), free0);
+  EXPECT_EQ(frame_bitmap_free_count(), bmap0 - 8);
+
+  frame_unpark_fn_t prev_hook = frame_register_unpark_hook(test_unpark_cb);
+
+  /* Cap frame_used at current bitmap occupancy (0 bitmap headroom) while 8
+     frames sit parked: frame_alloc() must invoke the unpark hook and succeed. */
+  uint64_t cur_used = (uint64_t)(frame_used_count() + frame_parked_count());
+  frame_set_soft_limit(cur_used);
+  EXPECT_EQ(frame_bitmap_free_count(), 0);
+  uint64_t got = frame_alloc();
+  EXPECT_EQ((got != 0), 1);
+  EXPECT_EQ((test_unpark_calls >= 1), 1);
+  frame_free(got);
+  frame_set_soft_limit(0);
+
+  /* Drain any remaining test-parked frames, then verify frame_alloc_contig()
+     also triggers the unpark hook under soft-limit pressure. */
+  (void)test_unpark_cb(8);
+  test_unpark_calls = 0;
+  uint64_t run4 = frame_alloc_contig(4);
+  ASSERT(run4 != 0);
+  for (int i = 0; i < 4; i++) {
+    test_parked_buf[test_parked_n++] = run4 + (uint64_t)i * FRAME_SIZE;
+    frame_parked_add(1);
+  }
+  cur_used = (uint64_t)(frame_used_count() + frame_parked_count());
+  frame_set_soft_limit(cur_used);
+  uint64_t got4 = frame_alloc_contig(4);
+  EXPECT_EQ((got4 != 0), 1);
+  EXPECT_EQ((test_unpark_calls >= 1), 1);
+  if (got4) {
+    for (int i = 0; i < 4; i++)
+      frame_free(got4 + (uint64_t)i * FRAME_SIZE);
+  }
+  frame_set_soft_limit(0);
+  (void)test_unpark_cb(8);
+  (void)frame_register_unpark_hook(prev_hook);
+
+  EXPECT_EQ(frame_parked_count(), parked0);
+  EXPECT_EQ(frame_free_count(), free0);
+  EXPECT_EQ(frame_bitmap_free_count(), bmap0);
+}
+
 void frame_test_suite(void) {
   uart_puts("frame_test_suite:\n");
   test_frame_counts();
@@ -410,6 +489,7 @@ void frame_test_suite(void) {
   test_frame_block_layer();
   test_frame_exhaustion_path();
   test_frame_soft_limit();
+  test_frame_parked_bitmap_and_unpark();
   test_frame_image_reserved();
   test_frame_pool_is_ram_only();
 }

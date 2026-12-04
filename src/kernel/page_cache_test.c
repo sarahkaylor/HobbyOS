@@ -581,6 +581,77 @@ static void test_pcache_shared_ext2_text_and_fault_around(void) {
   mock_fs_free();
 }
 
+static void test_pcache_slot_eviction_past_4096(void) {
+  tests_run++;
+  uart_puts("  Running test_pcache_slot_eviction_past_4096...\n");
+
+  ASSERT(mock_fs_alloc() == 0);
+  uint32_t mid = pcache_mount_id(&g_mock_mnt);
+  (void)pcache_invalidate_mount(mid, 1);
+  if (ext2v_root_mount())
+    (void)pcache_invalidate_mount(pcache_mount_id(ext2v_root_mount()), 0);
+  (void)pcache_invalidate_mount(PCACHE_DOM_FAT16, 0);
+  (void)pcache_evict_pages((uint64_t)-1);
+  int free0 = frame_free_count();
+
+  for (int i = 0; i < FRAME_SIZE; i++)
+    g_mock_fs->disk[0][i] = (uint8_t)(0x5A ^ (i & 0xFF));
+  g_mock_fs->disk_size = FRAME_SIZE;
+
+  /* 1. Verify empty-shell objects (nf > 0, 0 resident frames, refs == 1) are
+     reaped cleanly by pcache_evict_pages() instead of skipping the reap path. */
+  uint64_t shell_keys[8];
+  for (int i = 0; i < 8; i++) {
+    shell_keys[i] = ++g_mock_key_seq;
+    struct vm_object *so =
+        pcache_get(mid, shell_keys[i], &g_mock_mnt, FRAME_SIZE, VM_OBJ_EXT2, 1);
+    ASSERT(so != 0);
+    vm_object_unref(so);
+  }
+  (void)pcache_evict_pages(1);
+  for (int i = 0; i < 8; i++) {
+    struct vm_object *chk = pcache_lookup(mid, shell_keys[i]);
+    EXPECT_EQ((chk == 0), 1);
+    if (chk)
+      vm_object_unref(chk);
+  }
+
+  /* 2. Fill past PCACHE_MAX_ENTRIES (4096) unique files while holding one live
+     reference (refs == 2).  Every pcache_get() past 4096 must evict an idle
+     slot and succeed, while keeping the live-referenced entry intact. */
+  uint64_t pinned_key = ++g_mock_key_seq;
+  struct vm_object *pinned =
+      pcache_get(mid, pinned_key, &g_mock_mnt, FRAME_SIZE, VM_OBJ_EXT2, 1);
+  ASSERT(pinned != 0);
+
+  uint8_t b = 0;
+  for (int i = 0; i < 4128; i++) {
+    uint64_t fk = ++g_mock_key_seq;
+    struct vm_object *o =
+        pcache_get(mid, fk, &g_mock_mnt, FRAME_SIZE, VM_OBJ_EXT2, 1);
+    ASSERT(o != 0);
+    if ((i & 63) == 0)
+      EXPECT_EQ(pcache_read(o, 0, &b, 1), 1);
+    vm_object_unref(o);
+  }
+
+  struct vm_object *still_pinned = pcache_lookup(mid, pinned_key);
+  EXPECT_EQ((still_pinned == pinned), 1);
+  if (still_pinned)
+    vm_object_unref(still_pinned);
+
+  struct pcache_stats st;
+  pcache_get_stats(&st);
+  EXPECT_EQ((st.objects <= 4096ULL), 1);
+
+  /* Release the pinned entry and sweep all cached mock entries back to 0 leak. */
+  vm_object_unref(pinned);
+  (void)pcache_invalidate_mount(mid, 1);
+  (void)pcache_evict_pages((uint64_t)-1);
+  EXPECT_EQ(frame_free_count(), free0);
+  mock_fs_free();
+}
+
 void page_cache_test_suite(void) {
   uart_puts("--- Running Unified Page Cache Unit Tests ---\n");
   EXPECT_EQ(pcache_is_ready(), 1);
@@ -589,6 +660,7 @@ void page_cache_test_suite(void) {
   test_pcache_eviction_and_reclaim();
   test_pcache_concurrent_coalesce_and_blk();
   test_pcache_shared_ext2_text_and_fault_around();
+  test_pcache_slot_eviction_past_4096();
 }
 
 #endif /* KERNEL_MODE_UNIT_TEST */

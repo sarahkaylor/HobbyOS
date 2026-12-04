@@ -609,90 +609,103 @@ void virtio_net_handle_irq(void) {
   if (virtio_net_provider_active) return;
 
   static volatile int handling_rx = 0;
+  static volatile int rx_irq_recheck = 0;
   if (__sync_lock_test_and_set(&handling_rx, 1)) {
-    return; // Re-entrancy guard: already processing packets
+    __atomic_store_n(&rx_irq_recheck, 1, __ATOMIC_RELEASE);
+    return; // Re-entrancy guard: active holder will re-check used ring
   }
 
-  uint64_t flags = spinlock_acquire_irqsave(&net_lock);
-  virtio_net_rx_note_backlog();
+  for (;;) {
+    __atomic_store_n(&rx_irq_recheck, 0, __ATOMIC_RELEASE);
+    uint64_t flags = spinlock_acquire_irqsave(&net_lock);
+    virtio_net_rx_note_backlog();
 
-  // Process all pending packets in the RX used ring
-  int irq_processed = 0;
-  while (rx_ack_used_idx != *rx_used_idx) {
-    arch_memory_barrier();
+    // Process all pending packets in the RX used ring
+    int irq_processed = 0;
+    while (rx_ack_used_idx != *rx_used_idx) {
+      arch_memory_barrier();
 
-    uint16_t used_idx = rx_ack_used_idx % rx_qsize;
-    uint32_t id = rx_used_ring[used_idx].id;
-    uint32_t len = rx_used_ring[used_idx].len;
+      uint16_t used_idx = rx_ack_used_idx % rx_qsize;
+      uint32_t id = rx_used_ring[used_idx].id;
+      uint32_t len = rx_used_ring[used_idx].len;
 
-    uint32_t buffer_idx = id / 2;
+      uint32_t buffer_idx = id / 2;
 
-    if (buffer_idx >= NUM_RX_BUFFERS) {
-      uart_puts("[VIRTIO_NET] ERROR: invalid buffer_idx=");
-      print_int(buffer_idx);
-      uart_puts(" id=");
-      print_int(id);
-      uart_puts(" len=");
-      print_int(len);
-      uart_puts("\n");
-      rx_ack_used_idx++;
-      irq_processed++;
-      continue;
-    }
-
-    // H7-fault: take the frame out of the buffer before handing it back
-    uint8_t *frame = len > sizeof(struct virtio_net_hdr)
-        ? vn_bounce_take(buffer_idx, len - sizeof(struct virtio_net_hdr)) : 0;
-
-    // Re-queue the descriptor BEFORE releasing the lock to call net_rx_packet.
-    // If we refill AFTER, a concurrent poll or re-entrant IRQ could race on the
-    // same avail slot when the lock is temporarily dropped, corrupting the ring.
-    uint16_t avail_idx = (*rx_avail_idx) % rx_qsize;
-    rx_avail_ring[avail_idx] = id;
-    arch_memory_barrier();
-    (*rx_avail_idx)++;
-    arch_memory_barrier();
-    rx_ack_used_idx++;
-    dbg_handle_irq_pkts++;
-    irq_processed++;
-
-    if (len > sizeof(struct virtio_net_hdr)) {
-      uint32_t packet_len = len - sizeof(struct virtio_net_hdr);
-
-      // Debug: log large packets to see if RDMA packets arrive with correct length
-      static int rdma_log_count = 0;
-      if (packet_len > 1000 && rdma_log_count < 5) {
-        uart_puts("[VIRTIO_NET] Large pkt: id=");
+      if (buffer_idx >= NUM_RX_BUFFERS) {
+        uart_puts("[VIRTIO_NET] ERROR: invalid buffer_idx=");
+        print_int(buffer_idx);
+        uart_puts(" id=");
         print_int(id);
         uart_puts(" len=");
         print_int(len);
-        uart_puts(" pktlen=");
-        print_int(packet_len);
         uart_puts("\n");
-        rdma_log_count++;
+        rx_ack_used_idx++;
+        irq_processed++;
+        continue;
       }
 
-      uint16_t used_at = *rx_used_idx;
-      spinlock_release_irqrestore(&net_lock, flags);
-      virtio_net_inj_stall();
-      net_rx_packet(frame ? frame : rx_buffers[buffer_idx], packet_len);
-      if (!frame) virtio_net_rx_note_reuse(used_at); /* read from the ring */
-      flags = spinlock_acquire_irqsave(&net_lock);
-      vn_bounce_put(frame);
-    } else {
-      vn_bounce_put(frame);
+      // H7-fault: take the frame out of the buffer before handing it back
+      uint8_t *frame = len > sizeof(struct virtio_net_hdr)
+          ? vn_bounce_take(buffer_idx, len - sizeof(struct virtio_net_hdr)) : 0;
+
+      // Re-queue the descriptor BEFORE releasing the lock to call net_rx_packet.
+      // If we refill AFTER, a concurrent poll or re-entrant IRQ could race on the
+      // same avail slot when the lock is temporarily dropped, corrupting the ring.
+      uint16_t avail_idx = (*rx_avail_idx) % rx_qsize;
+      rx_avail_ring[avail_idx] = id;
+      arch_memory_barrier();
+      (*rx_avail_idx)++;
+      arch_memory_barrier();
+      rx_ack_used_idx++;
+      dbg_handle_irq_pkts++;
+      irq_processed++;
+
+      if (len > sizeof(struct virtio_net_hdr)) {
+        uint32_t packet_len = len - sizeof(struct virtio_net_hdr);
+
+        // Debug: log large packets to see if RDMA packets arrive with correct length
+        static int rdma_log_count = 0;
+        if (packet_len > 1000 && rdma_log_count < 5) {
+          uart_puts("[VIRTIO_NET] Large pkt: id=");
+          print_int(id);
+          uart_puts(" len=");
+          print_int(len);
+          uart_puts(" pktlen=");
+          print_int(packet_len);
+          uart_puts("\n");
+          rdma_log_count++;
+        }
+
+        uint16_t used_at = *rx_used_idx;
+        spinlock_release_irqrestore(&net_lock, flags);
+        virtio_net_inj_stall();
+        net_rx_packet(frame ? frame : rx_buffers[buffer_idx], packet_len);
+        if (!frame) virtio_net_rx_note_reuse(used_at); /* read from the ring */
+        flags = spinlock_acquire_irqsave(&net_lock);
+        vn_bounce_put(frame);
+      } else {
+        vn_bounce_put(frame);
+      }
+    }
+
+    // Batch-notify device after ALL packets processed (not per-packet).
+    // Each outw causes a KVM VM exit. With millions of broadcast packets,
+    // per-packet notification was consuming all CPU time.
+    if (irq_processed > 0) {
+      outw(io_base + VIRTIO_PCI_QUEUE_NOTIFY, 0);
+    }
+
+    spinlock_release_irqrestore(&net_lock, flags);
+
+    if (!__atomic_load_n(&rx_irq_recheck, __ATOMIC_ACQUIRE)) {
+      __sync_lock_release(&handling_rx);
+      if (__atomic_load_n(&rx_irq_recheck, __ATOMIC_ACQUIRE) &&
+          !__sync_lock_test_and_set(&handling_rx, 1)) {
+        continue;
+      }
+      break;
     }
   }
-
-  // Batch-notify device after ALL packets processed (not per-packet).
-  // Each outw causes a KVM VM exit. With millions of broadcast packets,
-  // per-packet notification was consuming all CPU time.
-  if (irq_processed > 0) {
-    outw(io_base + VIRTIO_PCI_QUEUE_NOTIFY, 0);
-  }
-
-  spinlock_release_irqrestore(&net_lock, flags);
-  __sync_lock_release(&handling_rx);
 }
 
 // Polling version for the RDMA provider_loop.
@@ -737,6 +750,13 @@ void virtio_net_poll_rx(void) {
     uint32_t len = rx_used_ring[used_idx].len;
 
     uint32_t buffer_idx = id / 2;
+    if (buffer_idx >= NUM_RX_BUFFERS) {
+      rx_ack_used_idx++;
+      dbg_rx_ack_used_idx = rx_ack_used_idx;
+      if (rx_used_idx) dbg_rx_used_idx = *rx_used_idx;
+      poll_processed++;
+      continue;
+    }
 
     // H7-fault: take the frame out of the buffer before handing it back
     uint8_t *frame = len > sizeof(struct virtio_net_hdr)
@@ -1018,12 +1038,14 @@ int virtio_net_send(const void *buf, uint32_t len) {
   if ((uint16_t)(tx_submit_idx - tx_ack_used_idx) >= NUM_TX_SLOTS) {
     uint64_t t0 = timer_get_ms();
     while ((uint16_t)(tx_submit_idx - tx_ack_used_idx) >= NUM_TX_SLOTS) {
+      tx_ack_used_idx = *(volatile uint16_t *)&tx_vq.used.idx;
+      if ((uint16_t)(tx_submit_idx - tx_ack_used_idx) < NUM_TX_SLOTS) break;
       if (timer_get_ms() - t0 >= 500) {
         spinlock_release_irqrestore(&net_tx_lock, flags);
         return -1;
       }
+      cpu_relax();
     }
-    tx_ack_used_idx = *(volatile uint16_t*)&tx_vq.used.idx;
   }
 
   uint16_t slot = tx_submit_idx % NUM_TX_SLOTS;
@@ -1060,7 +1082,8 @@ int virtio_net_send(const void *buf, uint32_t len) {
   arch_memory_barrier();
   tx_submit_idx++;
 
-  reg_write32(VIRTIO_QUEUE_SEL, 1);
+  /* VirtIO MMIO QUEUE_NOTIFY accepts the queue index directly; avoid touching
+     VIRTIO_QUEUE_SEL outside init so TX (net_tx_lock) and RX (net_lock) never race. */
   reg_write32(VIRTIO_QUEUE_NOTIFY, 1);
 
   /* Bounded poll: spin directly on the used ring instead of wfi.  The
@@ -1080,8 +1103,9 @@ int virtio_net_send(const void *buf, uint32_t len) {
       tx_timeout = 1;
       break;
     }
+    cpu_relax();
   }
-  tx_ack_used_idx = tx_vq.used.idx;
+  tx_ack_used_idx = *(volatile uint16_t *)&tx_vq.used.idx;
 
   arch_memory_barrier();
   spinlock_release_irqrestore(&net_tx_lock, flags);
@@ -1090,53 +1114,69 @@ int virtio_net_send(const void *buf, uint32_t len) {
 
 void virtio_net_handle_irq(void) {
   static volatile int handling_rx = 0;
+  static volatile int rx_irq_recheck = 0;
   if (__sync_lock_test_and_set(&handling_rx, 1)) {
-    return; // Re-entrancy guard: already processing packets
+    __atomic_store_n(&rx_irq_recheck, 1, __ATOMIC_RELEASE);
+    return; // Re-entrancy guard: active holder will re-check used ring
   }
 
-  uint64_t flags = spinlock_acquire_irqsave(&net_lock);
-  if (!net_mmio) {
-    spinlock_release_irqrestore(&net_lock, flags);
-    __sync_lock_release(&handling_rx);
-    return;
-  }
-
-  uint32_t status = reg_read32(VIRTIO_INTERRUPT_STATUS);
-  if (status) {
-    reg_write32(VIRTIO_INTERRUPT_ACK, status);
-  }
-
-  while (rx_ack_used_idx != rx_vq.used.idx) {
-    arch_memory_barrier();
-
-    uint16_t used_idx = rx_ack_used_idx % 16;
-    uint32_t id = rx_vq.used.ring[used_idx].id;
-    uint32_t len = rx_vq.used.ring[used_idx].len;
-
-    uint32_t buffer_idx = id / 2;
-
-    if (len > sizeof(struct virtio_net_hdr)) {
-      uint32_t packet_len = len - sizeof(struct virtio_net_hdr);
+  for (;;) {
+    __atomic_store_n(&rx_irq_recheck, 0, __ATOMIC_RELEASE);
+    uint64_t flags = spinlock_acquire_irqsave(&net_lock);
+    if (!net_mmio) {
       spinlock_release_irqrestore(&net_lock, flags);
-      net_rx_packet(rx_buffers[buffer_idx], packet_len);
-      flags = spinlock_acquire_irqsave(&net_lock);
+      __sync_lock_release(&handling_rx);
+      return;
     }
 
-    uint16_t avail_idx = rx_vq.avail.idx % 16;
-    rx_vq.avail.ring[avail_idx] = id;
+    uint32_t status = reg_read32(VIRTIO_INTERRUPT_STATUS);
+    if (status) {
+      reg_write32(VIRTIO_INTERRUPT_ACK, status);
+    }
 
-    arch_memory_barrier();
-    rx_vq.avail.idx++;
-    arch_memory_barrier();
+    while (rx_ack_used_idx != *(volatile uint16_t *)&rx_vq.used.idx) {
+      arch_memory_barrier();
 
-    rx_ack_used_idx++;
+      uint16_t used_idx = rx_ack_used_idx % 16;
+      uint32_t id = rx_vq.used.ring[used_idx].id;
+      uint32_t len = rx_vq.used.ring[used_idx].len;
 
-    reg_write32(VIRTIO_QUEUE_SEL, 0);
-    reg_write32(VIRTIO_QUEUE_NOTIFY, 0);
+      uint32_t buffer_idx = id / 2;
+      if (buffer_idx >= NUM_RX_BUFFERS) {
+        rx_ack_used_idx++;
+        continue;
+      }
+
+      if (len > sizeof(struct virtio_net_hdr)) {
+        uint32_t packet_len = len - sizeof(struct virtio_net_hdr);
+        spinlock_release_irqrestore(&net_lock, flags);
+        net_rx_packet(rx_buffers[buffer_idx], packet_len);
+        flags = spinlock_acquire_irqsave(&net_lock);
+      }
+
+      uint16_t avail_idx = rx_vq.avail.idx % 16;
+      rx_vq.avail.ring[avail_idx] = id;
+
+      arch_memory_barrier();
+      rx_vq.avail.idx++;
+      arch_memory_barrier();
+
+      rx_ack_used_idx++;
+
+      reg_write32(VIRTIO_QUEUE_NOTIFY, 0);
+    }
+
+    spinlock_release_irqrestore(&net_lock, flags);
+
+    if (!__atomic_load_n(&rx_irq_recheck, __ATOMIC_ACQUIRE)) {
+      __sync_lock_release(&handling_rx);
+      if (__atomic_load_n(&rx_irq_recheck, __ATOMIC_ACQUIRE) &&
+          !__sync_lock_test_and_set(&handling_rx, 1)) {
+        continue;
+      }
+      break;
+    }
   }
-
-  spinlock_release_irqrestore(&net_lock, flags);
-  __sync_lock_release(&handling_rx);
   process_wake_all();
 }
 

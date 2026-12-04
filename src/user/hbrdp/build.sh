@@ -16,6 +16,10 @@ OUT_DIR="${OUT_DIR:-$HERE/out}"
 [ -d "$SYSROOT/usr/include" ] || { echo "ERROR: sysroot-glibc231 not found ($SYSROOT)" >&2; exit 2; }
 [ -f "$DEPS_PREFIX/lib/libx264.a" ] || { echo "ERROR: missing libx264.a in $DEPS_PREFIX" >&2; exit 2; }
 [ -f "$DEPS_PREFIX/lib/libmbedtls.a" ] || { echo "ERROR: missing libmbedtls.a in $DEPS_PREFIX" >&2; exit 2; }
+if ! grep -q '^#define MBEDTLS_THREADING_PTHREAD' "$DEPS_PREFIX/include/mbedtls/mbedtls_config.h" 2>/dev/null; then
+  echo "ERROR: $DEPS_PREFIX/lib/libmbedtls.a was built without MBEDTLS_THREADING_PTHREAD; re-run build_deps.sh" >&2
+  exit 2
+fi
 [ -f "$DEPS_PREFIX/lib/libturbojpeg.a" ] || { echo "ERROR: missing libturbojpeg.a in $DEPS_PREFIX" >&2; exit 2; }
 
 mkdir -p "$OUT_DIR"

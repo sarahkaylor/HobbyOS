@@ -128,6 +128,10 @@ static int l_park(struct process *p, struct trap_frame *tf) {
     uint64_t pf = spinlock_acquire_irqsave(&proc_lock);
     if (p->state == PROC_STATE_BLOCKED)
       p->state = PROC_STATE_RUNNING;
+    p->wake_ms = 0;
+    p->wake_us = 0;
+    p->poll_waiting = 0;
+    file_select_forget(p->pid);
     spinlock_release_irqrestore(&proc_lock, pf);
     return l_ret(tf, -EINTR);
   }

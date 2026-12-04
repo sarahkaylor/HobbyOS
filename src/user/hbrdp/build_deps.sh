@@ -42,10 +42,19 @@ if [ ! -f "$DEPS_PREFIX/lib/libx264.a" ]; then
 fi
 
 # 2. mbedtls-3.6.7 (pinned tarball in third_party/)
-if [ ! -f "$DEPS_PREFIX/lib/libmbedtls.a" ]; then
+# Must enable MBEDTLS_THREADING_C + MBEDTLS_THREADING_PTHREAD for concurrent
+# TLS 1.3 / PSA Crypto handshakes across conn_thread_fn pthreads.
+if [ ! -f "$DEPS_PREFIX/lib/libmbedtls.a" ] || \
+   ! grep -q '^#define MBEDTLS_THREADING_PTHREAD' "$DEPS_PREFIX/include/mbedtls/mbedtls_config.h" 2>/dev/null; then
   (cd "$ROOT/third_party" && sha256sum -c mbedtls-3.6.7.tar.bz2.sums)
   rm -rf "$BUILD_TMP/mbedtls-3.6.7"
   tar -xjf "$ROOT/third_party/mbedtls-3.6.7.tar.bz2" -C "$BUILD_TMP"
+  python3 "$BUILD_TMP/mbedtls-3.6.7/scripts/config.py" \
+    -f "$BUILD_TMP/mbedtls-3.6.7/include/mbedtls/mbedtls_config.h" \
+    set MBEDTLS_THREADING_C
+  python3 "$BUILD_TMP/mbedtls-3.6.7/scripts/config.py" \
+    -f "$BUILD_TMP/mbedtls-3.6.7/include/mbedtls/mbedtls_config.h" \
+    set MBEDTLS_THREADING_PTHREAD
   make -C "$BUILD_TMP/mbedtls-3.6.7" -j"$JOBS" lib CC="clang --sysroot=$SYSROOT -O2 -fPIC"
   mkdir -p "$DEPS_PREFIX/include" "$DEPS_PREFIX/lib"
   cp -r "$BUILD_TMP/mbedtls-3.6.7/include/mbedtls" "$BUILD_TMP/mbedtls-3.6.7/include/psa" "$DEPS_PREFIX/include/"

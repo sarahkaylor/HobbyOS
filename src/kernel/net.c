@@ -16,6 +16,9 @@ extern void print_int(int val);
 extern void *memset(void *dst, int c, size_t n);
 extern void arch_memory_barrier(void);
 extern void dhcp_rx(uint8_t* packet, uint32_t len);
+#ifndef NET_HOST_TEST
+extern void dhcp_tick(uint64_t now_ms);
+#endif
 
 /* Linux-ABI socket option & family constants (mirrored from fs.h so net.c
  * remains self-contained for host-side unit tests). */
@@ -111,9 +114,14 @@ static spinlock_t ipr_lock;
 
 #if defined(KERNEL_MODE_UNIT_TEST) || defined(NET_HOST_TEST)
 static int net_test_tx_suppress = 0;
+static uint32_t net_test_max_contig_frames = 0;
 
 void net_test_set_tx_suppress(int on) {
   net_test_tx_suppress = on;
+}
+
+void net_test_set_max_contig_frames(uint32_t max_frames) {
+  net_test_max_contig_frames = max_frames;
 }
 #endif
 
@@ -164,6 +172,7 @@ struct net_freelist {
 static struct net_pcb_slab pcb_slabs[NET_MAX_SLABS];
 static struct rx_standby_entry rx_standby[NET_RX_STANDBY_MAX];
 static int rx_standby_count = 0;
+static int pcb_free_slots_cached = 0;
 static volatile int net_initialized = 0;
 static volatile uint64_t net_slab_nonempty_mask[NET_SLAB_MASK_WORDS];
 
@@ -189,19 +198,23 @@ static inline void net_slab_clear_all(void) {
     net_slab_nonempty_mask[i] = 0;
 }
 
+static void net_free_buf_frames(uint64_t phys, uint32_t frames) {
+  if (phys == 0 || frames == 0) return;
+  for (uint32_t f = 0; f < frames; f++) {
+    frame_free(phys + (uint64_t)f * FRAME_SIZE);
+  }
+}
+
 static void net_freelist_push(struct net_freelist *fl, uint64_t phys, uint32_t frames) {
   if (!fl || phys == 0 || frames == 0) return;
   if (fl->count < NET_FREELIST_CAP) {
     fl->items[fl->count].phys = phys;
     fl->items[fl->count].frames = frames;
     fl->count++;
-  }
-}
-
-static void net_free_buf_frames(uint64_t phys, uint32_t frames) {
-  if (phys == 0 || frames == 0) return;
-  for (uint32_t f = 0; f < frames; f++) {
-    frame_free(phys + (uint64_t)f * FRAME_SIZE);
+  } else {
+    /* Safety net: never drop frames if a burst exceeds NET_FREELIST_CAP.
+     * frame_lock is a leaf irqsave spinlock strictly below net_lock. */
+    net_free_buf_frames(phys, frames);
   }
 }
 
@@ -217,6 +230,11 @@ static int net_alloc_buf_frames(uint32_t size, volatile uint8_t **virt_out,
                                 uint64_t *phys_out, uint32_t *frames_out) {
   uint32_t nframes = (size + FRAME_SIZE - 1u) / FRAME_SIZE;
   if (nframes == 0) nframes = 1;
+#if defined(KERNEL_MODE_UNIT_TEST) || defined(NET_HOST_TEST)
+  if (net_test_max_contig_frames > 0 && nframes > net_test_max_contig_frames) {
+    return -1;
+  }
+#endif
   uint64_t phys = frame_alloc_contig((int)nframes);
   if (!phys) return -1;
   *virt_out = (volatile uint8_t *)phys_to_virt(phys);
@@ -230,6 +248,31 @@ static uint32_t clamp_sock_buf_size(uint32_t req) {
   if (req > NET_MAX_SOCK_BUF) req = NET_MAX_SOCK_BUF;
   req = (req + FRAME_SIZE - 1u) & ~(FRAME_SIZE - 1u);
   return req;
+}
+
+/* Allocate a contiguous buffer up to req_size, stepping down by halving page
+ * count down to floor_size (at least 1 page = 4 KiB) under RAM fragmentation. */
+static int net_alloc_buf_frames_fallback(uint32_t req_size, uint32_t floor_size,
+                                         volatile uint8_t **virt_out,
+                                         uint64_t *phys_out,
+                                         uint32_t *size_out,
+                                         uint32_t *frames_out) {
+  uint32_t sz = clamp_sock_buf_size(req_size);
+  uint32_t min_sz = floor_size >= FRAME_SIZE ? clamp_sock_buf_size(floor_size) : FRAME_SIZE;
+  for (;;) {
+    if (net_alloc_buf_frames(sz, virt_out, phys_out, frames_out) == 0) {
+      *size_out = sz;
+      return 0;
+    }
+    if (sz <= min_sz) return -1;
+    uint32_t nf = (sz + FRAME_SIZE - 1u) / FRAME_SIZE;
+    nf >>= 1;
+    if (nf == 0) nf = 1;
+    uint32_t next_sz = nf * FRAME_SIZE;
+    if (next_sz < min_sz) next_sz = min_sz;
+    if (next_sz >= sz) return -1;
+    sz = next_sz;
+  }
 }
 
 static uint32_t slab_chunk_frames(void) {
@@ -247,6 +290,29 @@ static int count_active_listeners_locked(void) {
     }
   }
   return n;
+}
+
+static int pcb_count_free_slots_locked(void) {
+  int free_slots = 0;
+  for (int s = 0; s < NET_MAX_SLABS; s++) {
+    if (!pcb_slabs[s].slots) continue;
+    uint32_t m = pcb_slabs[s].used_mask & ((1u << NET_SLAB_CHUNK_SLOTS) - 1u);
+    free_slots += NET_SLAB_CHUNK_SLOTS - __builtin_popcount(m);
+  }
+  return free_slots;
+}
+
+static void pcb_drain_empty_slabs_locked(struct net_freelist *fl) {
+  for (int s = 0; s < NET_MAX_SLABS; s++) {
+    if (pcb_slabs[s].slots && pcb_slabs[s].used_mask == 0) {
+      net_freelist_push(fl, pcb_slabs[s].phys, pcb_slabs[s].frames);
+      pcb_slabs[s].slots = NULL;
+      pcb_slabs[s].phys = 0;
+      pcb_slabs[s].frames = 0;
+      net_slab_clear_nonempty(s);
+    }
+  }
+  pcb_free_slots_cached = pcb_count_free_slots_locked();
 }
 
 static void rx_standby_drain_locked(struct net_freelist *fl) {
@@ -272,15 +338,17 @@ static void rx_standby_replenish(int target) {
 
     volatile uint8_t *v = NULL;
     uint64_t p = 0;
+    uint32_t got_sz = 0;
     uint32_t nf = 0;
-    if (net_alloc_buf_frames(NET_DEFAULT_RX_BUF, &v, &p, &nf) != 0) break;
+    if (net_alloc_buf_frames_fallback(NET_DEFAULT_RX_BUF, FRAME_SIZE,
+                                      &v, &p, &got_sz, &nf) != 0) break;
 
     fl = spinlock_acquire_irqsave(&net_lock);
     int pushed = 0;
     if (count_active_listeners_locked() > 0 && rx_standby_count < NET_RX_STANDBY_MAX) {
       rx_standby[rx_standby_count].virt = v;
       rx_standby[rx_standby_count].phys = p;
-      rx_standby[rx_standby_count].size = NET_DEFAULT_RX_BUF;
+      rx_standby[rx_standby_count].size = got_sz;
       rx_standby[rx_standby_count].frames = nf;
       rx_standby_count++;
       pushed = 1;
@@ -293,13 +361,91 @@ static void rx_standby_replenish(int target) {
   }
 }
 
+/* Pre-allocate one spare PCB slab (process context, outside net_lock) so
+ * inbound TCP SYNs arriving in ISR context never stall when all currently
+ * allocated slabs happen to be 100% occupied. */
+static void pcb_reserve_spare_slab(void) {
+  uint64_t fl = spinlock_acquire_irqsave(&net_lock);
+  int need = 0;
+  if (count_active_listeners_locked() > 0 &&
+      pcb_count_free_slots_locked() < NET_SLAB_CHUNK_SLOTS) {
+    for (int i = 0; i < NET_MAX_SLABS; i++) {
+      if (!pcb_slabs[i].slots) {
+        need = 1;
+        break;
+      }
+    }
+  }
+  spinlock_release_irqrestore(&net_lock, fl);
+  if (!need) return;
+
+  uint32_t sf = slab_chunk_frames();
+  uint64_t sp = frame_alloc_contig((int)sf);
+  if (!sp) return;
+  struct socket_pcb *chunk = (struct socket_pcb *)phys_to_virt(sp);
+  memset(chunk, 0, (size_t)sf * FRAME_SIZE);
+
+  fl = spinlock_acquire_irqsave(&net_lock);
+  int installed = 0;
+  if (count_active_listeners_locked() > 0 &&
+      pcb_count_free_slots_locked() < NET_SLAB_CHUNK_SLOTS) {
+    for (int i = 0; i < NET_MAX_SLABS; i++) {
+      if (!pcb_slabs[i].slots) {
+        pcb_slabs[i].slots = chunk;
+        pcb_slabs[i].phys = sp;
+        pcb_slabs[i].frames = sf;
+        pcb_slabs[i].used_mask = 0;
+        pcb_free_slots_cached = pcb_count_free_slots_locked();
+        installed = 1;
+        break;
+      }
+    }
+  }
+  spinlock_release_irqrestore(&net_lock, fl);
+  if (!installed) net_free_buf_frames(sp, sf);
+}
+
+static void net_listener_ensure_reserves(int backlog) {
+  int target = backlog < 4 ? 4 : backlog;
+  if (target > NET_RX_STANDBY_MAX) target = NET_RX_STANDBY_MAX;
+  if (__atomic_load_n(&rx_standby_count, __ATOMIC_ACQUIRE) < target) {
+    rx_standby_replenish(target);
+  }
+  if (__atomic_load_n(&pcb_free_slots_cached, __ATOMIC_ACQUIRE) < NET_SLAB_CHUNK_SLOTS) {
+    pcb_reserve_spare_slab();
+  }
+}
+
 static void pcb_collect_free_locked(struct socket_pcb *pcb, struct net_freelist *fl) {
   if (!pcb || !pcb->in_use) return;
   int s = pcb->slab_idx;
   int k = pcb->slab_slot;
 
+  /* Mark closed/not-listening BEFORE checking active listener count so closing
+   * the final listener does not recycle buffers into rx_standby or pin slabs. */
+  pcb->listening = 0;
+  pcb->state = SOCKET_CLOSED;
+  pcb->in_use = 0;
+  pcb->parent = NULL;
+  pcb->peer = NULL;
+
+  int active_listeners = count_active_listeners_locked();
+
   if (pcb->rx_buf_phys && pcb->rx_buf_frames) {
-    net_freelist_push(fl, pcb->rx_buf_phys, pcb->rx_buf_frames);
+    /* Recycle standard/fallback-sized RX buffers back into rx_standby while
+     * listeners exist so timed-out/RST SYN_RCVD children never drain the pool. */
+    if (active_listeners > 0 && pcb->rx_buf &&
+        pcb->rx_buf_size >= FRAME_SIZE &&
+        pcb->rx_buf_size <= NET_DEFAULT_RX_BUF &&
+        rx_standby_count < NET_RX_STANDBY_MAX) {
+      rx_standby[rx_standby_count].virt = pcb->rx_buf;
+      rx_standby[rx_standby_count].phys = pcb->rx_buf_phys;
+      rx_standby[rx_standby_count].size = pcb->rx_buf_size;
+      rx_standby[rx_standby_count].frames = pcb->rx_buf_frames;
+      rx_standby_count++;
+    } else {
+      net_freelist_push(fl, pcb->rx_buf_phys, pcb->rx_buf_frames);
+    }
   }
   if (pcb->tx_buf_phys && pcb->tx_buf_frames) {
     net_freelist_push(fl, pcb->tx_buf_phys, pcb->tx_buf_frames);
@@ -312,22 +458,25 @@ static void pcb_collect_free_locked(struct socket_pcb *pcb, struct net_freelist 
   pcb->tx_buf_phys = 0;
   pcb->tx_buf_size = 0;
   pcb->tx_buf_frames = 0;
-  pcb->listening = 0;
-  pcb->state = SOCKET_CLOSED;
-  pcb->in_use = 0;
-  pcb->parent = NULL;
-  pcb->peer = NULL;
 
   if (s >= 0 && s < NET_MAX_SLABS && k >= 0 && k < NET_SLAB_CHUNK_SLOTS &&
       pcb_slabs[s].slots == pcb - k) {
     pcb_slabs[s].used_mask &= ~(1u << k);
     if (pcb_slabs[s].used_mask == 0) {
-      net_freelist_push(fl, pcb_slabs[s].phys, pcb_slabs[s].frames);
-      pcb_slabs[s].slots = NULL;
-      pcb_slabs[s].phys = 0;
-      pcb_slabs[s].frames = 0;
       net_slab_clear_nonempty(s);
+      int keep_spare = 0;
+      if (active_listeners > 0) {
+        int free_after = pcb_count_free_slots_locked() - NET_SLAB_CHUNK_SLOTS;
+        if (free_after < NET_SLAB_CHUNK_SLOTS) keep_spare = 1;
+      }
+      if (!keep_spare) {
+        net_freelist_push(fl, pcb_slabs[s].phys, pcb_slabs[s].frames);
+        pcb_slabs[s].slots = NULL;
+        pcb_slabs[s].phys = 0;
+        pcb_slabs[s].frames = 0;
+      }
     }
+    pcb_free_slots_cached = pcb_count_free_slots_locked();
   }
 }
 
@@ -375,6 +524,10 @@ static void pcb_reset_fields_locked(struct socket_pcb *pcb, int s, int k,
   pcb->cc_algo = saved_algo ? saved_algo : TCP_CC_CUBIC;
   pcb->rx_buf_want = NET_DEFAULT_RX_BUF;
   pcb->tx_buf_want = (protocol == IP_PROTO_TCP) ? NET_DEFAULT_TX_BUF : 0;
+  pcb->tcp_keepidle_s = 7200u;
+  pcb->tcp_keepintvl_s = 75u;
+  pcb->tcp_keepcnt = 9u;
+  pcb->tcp_user_timeout_ms = 0u;
   tcp_cc_init_locked(pcb);
 }
 
@@ -446,6 +599,7 @@ static struct socket_pcb *pcb_alloc_isr_locked(int family, int protocol,
 
   pcb_slabs[s].used_mask |= (1u << k);
   net_slab_set_nonempty(s);
+  pcb_free_slots_cached = pcb_count_free_slots_locked();
   pcb->cc_algo = TCP_CC_CUBIC;
   pcb_reset_fields_locked(pcb, s, k, family, protocol);
   pcb->rx_buf = rb.virt;
@@ -495,8 +649,9 @@ static int ensure_tx_buf(struct socket_pcb *pcb) {
   uint32_t want = pcb->tx_buf_want ? clamp_sock_buf_size(pcb->tx_buf_want) : NET_DEFAULT_TX_BUF;
   volatile uint8_t *v = NULL;
   uint64_t p = 0;
+  uint32_t got_sz = 0;
   uint32_t nf = 0;
-  if (net_alloc_buf_frames(want, &v, &p, &nf) != 0) return -1;
+  if (net_alloc_buf_frames_fallback(want, FRAME_SIZE, &v, &p, &got_sz, &nf) != 0) return -1;
 
   uint64_t fl = spinlock_acquire_irqsave(&net_lock);
   int used = 0;
@@ -504,8 +659,8 @@ static int ensure_tx_buf(struct socket_pcb *pcb) {
       !pcb->peer && !pcb->tx_buf) {
     pcb->tx_buf = (uint8_t *)v;
     pcb->tx_buf_phys = p;
-    pcb->tx_buf_size = want;
-    pcb->tx_buf_want = want;
+    pcb->tx_buf_size = got_sz;
+    pcb->tx_buf_want = got_sz;
     pcb->tx_buf_frames = nf;
     pcb->tx_base_seq = pcb->tx_una;
     used = 1;
@@ -522,16 +677,17 @@ static int ensure_rx_buf(struct socket_pcb *pcb) {
   uint32_t want = pcb->rx_buf_want ? clamp_sock_buf_size(pcb->rx_buf_want) : NET_DEFAULT_RX_BUF;
   volatile uint8_t *v = NULL;
   uint64_t p = 0;
+  uint32_t got_sz = 0;
   uint32_t nf = 0;
-  if (net_alloc_buf_frames(want, &v, &p, &nf) != 0) return -1;
+  if (net_alloc_buf_frames_fallback(want, FRAME_SIZE, &v, &p, &got_sz, &nf) != 0) return -1;
 
   uint64_t fl = spinlock_acquire_irqsave(&net_lock);
   int used = 0;
   if (pcb->in_use && !pcb->listening && !pcb->rx_buf) {
     pcb->rx_buf = v;
     pcb->rx_buf_phys = p;
-    pcb->rx_buf_size = want;
-    pcb->rx_buf_want = want;
+    pcb->rx_buf_size = got_sz;
+    pcb->rx_buf_want = got_sz;
     pcb->rx_buf_frames = nf;
     used = 1;
   }
@@ -553,43 +709,55 @@ int net_socket_set_bufsize(struct socket_pcb *pcb, uint32_t rx_size, uint32_t tx
     } else if (pcb->rx_buf_size != rx_want) {
       volatile uint8_t *nv = NULL;
       uint64_t np = 0;
+      uint32_t got_sz = 0;
       uint32_t nf = 0;
-      if (net_alloc_buf_frames(rx_want, &nv, &np, &nf) != 0) return -ENOMEM;
-
-      struct net_freelist flist = { .count = 0 };
-      uint64_t fl = spinlock_acquire_irqsave(&net_lock);
-      if (!pcb->in_use) {
-        spinlock_release_irqrestore(&net_lock, fl);
-        net_free_buf_frames(np, nf);
-        return -EBADF;
-      }
-      uint32_t used = pcb->rx_tail - pcb->rx_head;
-      if (used > rx_want) {
-        spinlock_release_irqrestore(&net_lock, fl);
-        net_free_buf_frames(np, nf);
-        return -ENOBUFS;
-      }
-      if (used > 0 && pcb->rx_buf && pcb->rx_buf_size > 0) {
-        uint32_t hidx = pcb->rx_head % pcb->rx_buf_size;
-        uint32_t first = pcb->rx_buf_size - hidx;
-        if (first >= used) {
-          net_memcpy((void *)nv, (const void *)&pcb->rx_buf[hidx], used);
+      uint32_t floor_sz = (pcb->rx_buf && pcb->rx_buf_size > 0 && rx_want > pcb->rx_buf_size)
+                              ? (pcb->rx_buf_size + FRAME_SIZE)
+                              : FRAME_SIZE;
+      if (net_alloc_buf_frames_fallback(rx_want, floor_sz, &nv, &np, &got_sz, &nf) != 0) {
+        if (pcb->rx_buf && pcb->rx_buf_size > 0 && rx_want > pcb->rx_buf_size) {
+          /* Fragmentation prevented enlarging an already-valid RX ring; keep current buffer. */
+          got_sz = 0;
         } else {
-          net_memcpy((void *)nv, (const void *)&pcb->rx_buf[hidx], first);
-          net_memcpy((void *)(nv + first), (const void *)&pcb->rx_buf[0], used - first);
+          return -ENOMEM;
         }
       }
-      pcb->rx_head = 0;
-      pcb->rx_tail = used;
-      for (int o = 0; o < TCP_OOO_SLOTS; o++) pcb->ooo[o].valid = 0;
-      net_freelist_push(&flist, pcb->rx_buf_phys, pcb->rx_buf_frames);
-      pcb->rx_buf = nv;
-      pcb->rx_buf_phys = np;
-      pcb->rx_buf_size = rx_want;
-      pcb->rx_buf_want = rx_want;
-      pcb->rx_buf_frames = nf;
-      spinlock_release_irqrestore(&net_lock, fl);
-      net_freelist_flush(&flist);
+      if (got_sz > 0) {
+        struct net_freelist flist = { .count = 0 };
+        uint64_t fl = spinlock_acquire_irqsave(&net_lock);
+        if (!pcb->in_use) {
+          spinlock_release_irqrestore(&net_lock, fl);
+          net_free_buf_frames(np, nf);
+          return -EBADF;
+        }
+        uint32_t used = pcb->rx_tail - pcb->rx_head;
+        if (used > got_sz) {
+          spinlock_release_irqrestore(&net_lock, fl);
+          net_free_buf_frames(np, nf);
+          return -ENOBUFS;
+        }
+        if (used > 0 && pcb->rx_buf && pcb->rx_buf_size > 0) {
+          uint32_t hidx = pcb->rx_head % pcb->rx_buf_size;
+          uint32_t first = pcb->rx_buf_size - hidx;
+          if (first >= used) {
+            net_memcpy((void *)nv, (const void *)&pcb->rx_buf[hidx], used);
+          } else {
+            net_memcpy((void *)nv, (const void *)&pcb->rx_buf[hidx], first);
+            net_memcpy((void *)(nv + first), (const void *)&pcb->rx_buf[0], used - first);
+          }
+        }
+        pcb->rx_head = 0;
+        pcb->rx_tail = used;
+        for (int o = 0; o < TCP_OOO_SLOTS; o++) pcb->ooo[o].valid = 0;
+        net_freelist_push(&flist, pcb->rx_buf_phys, pcb->rx_buf_frames);
+        pcb->rx_buf = nv;
+        pcb->rx_buf_phys = np;
+        pcb->rx_buf_size = got_sz;
+        pcb->rx_buf_want = got_sz;
+        pcb->rx_buf_frames = nf;
+        spinlock_release_irqrestore(&net_lock, fl);
+        net_freelist_flush(&flist);
+      }
     }
   }
 
@@ -601,41 +769,52 @@ int net_socket_set_bufsize(struct socket_pcb *pcb, uint32_t rx_size, uint32_t tx
     } else if (pcb->tx_buf_size != tx_want) {
       volatile uint8_t *nv = NULL;
       uint64_t np = 0;
+      uint32_t got_sz = 0;
       uint32_t nf = 0;
-      if (net_alloc_buf_frames(tx_want, &nv, &np, &nf) != 0) return -ENOMEM;
-
-      struct net_freelist flist = { .count = 0 };
-      uint64_t fl = spinlock_acquire_irqsave(&net_lock);
-      if (!pcb->in_use) {
-        spinlock_release_irqrestore(&net_lock, fl);
-        net_free_buf_frames(np, nf);
-        return -EBADF;
-      }
-      uint32_t used = pcb->tx_write_seq - pcb->tx_una;
-      if (used > tx_want) {
-        spinlock_release_irqrestore(&net_lock, fl);
-        net_free_buf_frames(np, nf);
-        return -ENOBUFS;
-      }
-      if (used > 0 && pcb->tx_buf && pcb->tx_buf_size > 0) {
-        uint32_t idx = (pcb->tx_una - pcb->tx_base_seq) % pcb->tx_buf_size;
-        uint32_t first = pcb->tx_buf_size - idx;
-        if (first >= used) {
-          net_memcpy((void *)nv, &pcb->tx_buf[idx], used);
+      uint32_t floor_sz = (pcb->tx_buf_size > 0 && tx_want > pcb->tx_buf_size)
+                              ? (pcb->tx_buf_size + FRAME_SIZE)
+                              : FRAME_SIZE;
+      if (net_alloc_buf_frames_fallback(tx_want, floor_sz, &nv, &np, &got_sz, &nf) != 0) {
+        if (pcb->tx_buf_size > 0 && tx_want > pcb->tx_buf_size) {
+          got_sz = 0;
         } else {
-          net_memcpy((void *)nv, &pcb->tx_buf[idx], first);
-          net_memcpy((void *)(nv + first), &pcb->tx_buf[0], used - first);
+          return -ENOMEM;
         }
       }
-      pcb->tx_base_seq = pcb->tx_una;
-      net_freelist_push(&flist, pcb->tx_buf_phys, pcb->tx_buf_frames);
-      pcb->tx_buf = (uint8_t *)nv;
-      pcb->tx_buf_phys = np;
-      pcb->tx_buf_size = tx_want;
-      pcb->tx_buf_want = tx_want;
-      pcb->tx_buf_frames = nf;
-      spinlock_release_irqrestore(&net_lock, fl);
-      net_freelist_flush(&flist);
+      if (got_sz > 0) {
+        struct net_freelist flist = { .count = 0 };
+        uint64_t fl = spinlock_acquire_irqsave(&net_lock);
+        if (!pcb->in_use) {
+          spinlock_release_irqrestore(&net_lock, fl);
+          net_free_buf_frames(np, nf);
+          return -EBADF;
+        }
+        uint32_t used = pcb->tx_write_seq - pcb->tx_una;
+        if (used > got_sz) {
+          spinlock_release_irqrestore(&net_lock, fl);
+          net_free_buf_frames(np, nf);
+          return -ENOBUFS;
+        }
+        if (used > 0 && pcb->tx_buf && pcb->tx_buf_size > 0) {
+          uint32_t idx = (pcb->tx_una - pcb->tx_base_seq) % pcb->tx_buf_size;
+          uint32_t first = pcb->tx_buf_size - idx;
+          if (first >= used) {
+            net_memcpy((void *)nv, &pcb->tx_buf[idx], used);
+          } else {
+            net_memcpy((void *)nv, &pcb->tx_buf[idx], first);
+            net_memcpy((void *)(nv + first), &pcb->tx_buf[0], used - first);
+          }
+        }
+        pcb->tx_base_seq = pcb->tx_una;
+        net_freelist_push(&flist, pcb->tx_buf_phys, pcb->tx_buf_frames);
+        pcb->tx_buf = (uint8_t *)nv;
+        pcb->tx_buf_phys = np;
+        pcb->tx_buf_size = got_sz;
+        pcb->tx_buf_want = got_sz;
+        pcb->tx_buf_frames = nf;
+        spinlock_release_irqrestore(&net_lock, fl);
+        net_freelist_flush(&flist);
+      }
     }
   }
 
@@ -1086,6 +1265,7 @@ void net_init(void) {
     pcb_slabs[s].used_mask = 0;
   }
   rx_standby_count = 0;
+  pcb_free_slots_cached = 0;
   net_slab_clear_all();
 
   for (int i = 0; i < ARP_CACHE_SIZE; i++) {
@@ -1211,6 +1391,80 @@ void net_arp_request(uint32_t target_ip) {
   arp->target_ip = target_ip;
 
   net_wire_send(packet, sizeof(packet));
+}
+
+void net_send_gratuitous_arp(uint32_t ip) {
+  if (ip == 0U || ip == 0xFFFFFFFFU) return;
+  uint8_t packet[sizeof(struct eth_hdr) + sizeof(struct arp_hdr)];
+  struct eth_hdr *eth = (struct eth_hdr *)packet;
+  struct arp_hdr *arp = (struct arp_hdr *)(packet + sizeof(struct eth_hdr));
+
+  for (int i = 0; i < 6; i++) {
+    eth->dst_mac[i] = 0xFF;
+    eth->src_mac[i] = local_mac[i];
+  }
+  eth->type = htons(ETH_TYPE_ARP);
+
+  arp->hw_type = htons(1);
+  arp->proto_type = htons(ETH_TYPE_IPV4);
+  arp->hw_len = 6;
+  arp->proto_len = 4;
+  arp->opcode = htons(2); /* Gratuitous ARP Reply */
+  for (int i = 0; i < 6; i++) {
+    arp->sender_mac[i] = local_mac[i];
+    arp->target_mac[i] = 0xFF;
+  }
+  arp->sender_ip = ip;
+  arp->target_ip = ip;
+
+  net_wire_send(packet, sizeof(packet));
+}
+
+void net_send_raw_udp4(uint32_t src_ip, uint16_t src_port,
+                       uint32_t dst_ip, uint16_t dst_port,
+                       const uint8_t dst_mac[6],
+                       const void *payload, uint16_t len) {
+  if (!dst_mac || len > UDP_MAX_PAYLOAD) return;
+  uint8_t packet[1500];
+  uint32_t total_len = (uint32_t)(sizeof(struct eth_hdr) + sizeof(struct ipv4_hdr) +
+                                  sizeof(struct udp_hdr) + len);
+  struct eth_hdr *eth = (struct eth_hdr *)packet;
+  struct ipv4_hdr *ip = (struct ipv4_hdr *)(packet + sizeof(struct eth_hdr));
+  struct udp_hdr *udp = (struct udp_hdr *)(packet + sizeof(struct eth_hdr) +
+                                           sizeof(struct ipv4_hdr));
+  uint8_t *pay_dst = packet + sizeof(struct eth_hdr) + sizeof(struct ipv4_hdr) +
+                     sizeof(struct udp_hdr);
+
+  for (int i = 0; i < 6; i++) {
+    eth->dst_mac[i] = dst_mac[i];
+    eth->src_mac[i] = local_mac[i];
+  }
+  eth->type = htons(ETH_TYPE_IPV4);
+
+  ip->version = 4;
+  ip->ihl = 5;
+  ip->tos = 0;
+  ip->total_len = htons((uint16_t)(sizeof(struct ipv4_hdr) + sizeof(struct udp_hdr) + len));
+  ip->id = 0;
+  ip->frag_off = 0;
+  ip->ttl = 64;
+  ip->protocol = IP_PROTO_UDP;
+  ip->checksum = 0;
+  ip->src_ip = src_ip;
+  ip->dst_ip = dst_ip;
+  ip->checksum = net_checksum(ip, sizeof(struct ipv4_hdr));
+
+  udp->src_port = htons(src_port);
+  udp->dst_port = htons(dst_port);
+  udp->length = htons((uint16_t)(sizeof(struct udp_hdr) + len));
+  udp->checksum = 0;
+  if (len > 0 && payload) net_memcpy(pay_dst, payload, len);
+  udp->checksum = tcp_udp_checksum(src_ip, dst_ip, IP_PROTO_UDP,
+                                   (const uint8_t *)udp,
+                                   (uint16_t)(sizeof(struct udp_hdr) + len));
+  if (udp->checksum == 0) udp->checksum = 0xFFFF;
+
+  net_wire_send(packet, total_len);
 }
 
 static int arp_resolve(uint32_t ip, uint8_t* mac_out) {
@@ -1681,7 +1935,7 @@ static void handle_udp(struct ipv4_hdr* ip, uint8_t* packet, uint32_t len) {
   uint16_t src_port = ntohs(udp->src_port);
 
   if (dst_port == 68) {
-    dhcp_rx((uint8_t*)ip, len + sizeof(struct ipv4_hdr));
+    dhcp_rx((uint8_t*)ip, len + (uint32_t)(packet - (uint8_t*)ip));
     return;
   }
 
@@ -2331,7 +2585,9 @@ static int tcp_tx_pump_locked(struct socket_pcb* pcb, int max_segs) {
     }
     uint8_t fl = (chunk == (uint32_t)unsent) ? 0x18 : 0x10;
     if (pcb->tx_una == pcb->tx_nxt) {
-      pcb->tx_last_sent_ms = timer_get_ms();
+      uint64_t now_ms = timer_get_ms();
+      pcb->tx_last_sent_ms = now_ms;
+      if (pcb->tx_stall_start_ms == 0) pcb->tx_stall_start_ms = now_ms;
     }
     if (!pcb->rtt_measuring && (int32_t)(pcb->tx_nxt - pcb->tx_high_seq) >= 0) {
       pcb->rtt_measuring = 1;
@@ -2374,13 +2630,20 @@ static void tcp_maybe_send_fin_locked(struct socket_pcb* pcb, int force_retransm
   }
 }
 
-static void tcp_tx_check_rto_locked(struct socket_pcb* pcb) {
+static int tcp_tx_check_rto_locked(struct socket_pcb* pcb) {
   if (pcb->state != SOCKET_ESTABLISHED && pcb->state != SOCKET_CLOSE_WAIT &&
       pcb->state != SOCKET_FIN_WAIT && pcb->state != SOCKET_LAST_ACK) {
-    return;
+    return 0;
   }
   uint64_t now = timer_get_ms();
   if ((int32_t)(pcb->tx_nxt - pcb->tx_una) > 0) {
+    if (pcb->tcp_user_timeout_ms > 0 && pcb->tx_stall_start_ms != 0 &&
+        (now - pcb->tx_stall_start_ms >= (uint64_t)pcb->tcp_user_timeout_ms)) {
+      pcb->connect_err = ETIMEDOUT;
+      pcb->state = SOCKET_CLOSED;
+      pcb->connect_started = 0;
+      return 1;
+    }
     uint32_t rto = pcb->tx_rto_ms ? pcb->tx_rto_ms : TCP_RTO_INIT_MS;
     if (now - pcb->tx_last_sent_ms >= (uint64_t)rto) {
       tcp_cc_on_rto_locked(pcb);
@@ -2403,11 +2666,19 @@ static void tcp_tx_check_rto_locked(struct socket_pcb* pcb) {
         pcb->connect_err = ETIMEDOUT;
         pcb->state = SOCKET_CLOSED;
         pcb->connect_started = 0;
+        return 1;
       }
     }
   } else if (pcb->tx_wnd == 0 &&
              (int32_t)(pcb->tx_write_seq - pcb->tx_una) > 0 &&
              pcb->mac_cached && pcb->tx_buf && pcb->tx_buf_size > 0) {
+    if (pcb->tcp_user_timeout_ms > 0 && pcb->tx_stall_start_ms != 0 &&
+        (now - pcb->tx_stall_start_ms >= (uint64_t)pcb->tcp_user_timeout_ms)) {
+      pcb->connect_err = ETIMEDOUT;
+      pcb->state = SOCKET_CLOSED;
+      pcb->connect_started = 0;
+      return 1;
+    }
     if (now - pcb->tx_last_sent_ms >= TCP_ZWP_MS) {
       uint32_t idx = (pcb->tx_una - pcb->tx_base_seq) % pcb->tx_buf_size;
       uint8_t b = pcb->tx_buf[idx];
@@ -2432,9 +2703,11 @@ static void tcp_tx_check_rto_locked(struct socket_pcb* pcb) {
         pcb->connect_err = ETIMEDOUT;
         pcb->state = SOCKET_CLOSED;
         pcb->connect_started = 0;
+        return 1;
       }
     }
   }
+  return 0;
 }
 
 /* ============================================================================
@@ -2547,6 +2820,8 @@ static void handle_tcp_matched_locked(struct socket_pcb *matched,
       matched->tx_high_seq = seg_ack;
       matched->tx_wnd = ntohs(tcp->window_size);
       matched->tx_rto_ms = TCP_RTO_INIT_MS;
+      matched->tcp_last_rx_ms = timer_get_ms();
+      matched->tcp_ka_probes = 0;
       matched->connect_err = 0;
       matched->connect_started = 1;
       if (matched->mac_cached) send_tcp_segment(matched, 0x10, NULL, 0);
@@ -2567,6 +2842,8 @@ static void handle_tcp_matched_locked(struct socket_pcb *matched,
         matched->tx_high_seq = matched->seq;
         matched->tx_wnd = (uint32_t)ntohs(tcp->window_size) << matched->snd_wscale;
         matched->tx_rto_ms = TCP_RTO_INIT_MS;
+        matched->tcp_last_rx_ms = timer_get_ms();
+        matched->tcp_ka_probes = 0;
         tcp_cc_init_locked(matched);
         matched->accepted = 1;
         matched->state = SOCKET_ESTABLISHED;
@@ -2638,6 +2915,8 @@ static void handle_tcp_matched_locked(struct socket_pcb *matched,
   }
 
   /* ESTABLISHED, CLOSE_WAIT, FIN_WAIT, LAST_ACK */
+  matched->tcp_last_rx_ms = timer_get_ms();
+  matched->tcp_ka_probes = 0;
   int send_ack = 0;
   if (tcp->ack_flag) {
     uint32_t new_wnd = (uint32_t)ntohs(tcp->window_size) << matched->snd_wscale;
@@ -2671,6 +2950,7 @@ static void handle_tcp_matched_locked(struct socket_pcb *matched,
       }
       matched->tx_wnd = new_wnd;
       matched->tx_rto_retries = 0;
+      matched->tx_stall_start_ms = 0;
       if (!matched->rtt_valid) matched->tx_rto_ms = TCP_RTO_INIT_MS;
       if ((matched->fin_sent || matched->fin_pending) &&
           seg_ack == matched->tx_write_seq + 1u) {
@@ -2771,6 +3051,11 @@ static void handle_tcp_matched_locked(struct socket_pcb *matched,
       }
       send_ack = 1;
     }
+  } else if (matched->in_use && data_len == 0 && !tcp->syn && !tcp->fin &&
+             (matched->state == SOCKET_ESTABLISHED || matched->state == SOCKET_CLOSE_WAIT) &&
+             seg_seq == matched->ack - 1u) {
+    /* RFC 1122 peer keepalive probe: acknowledge current rcv.nxt immediately. */
+    send_ack = 1;
   }
 
   if (matched->in_use && tcp->fin) {
@@ -2884,6 +3169,11 @@ static void handle_tcp(struct ipv4_hdr* ip, uint8_t* packet, uint32_t len, const
             sp->connect_started = 1;
             sp->so_reuseaddr = lp->so_reuseaddr;
             sp->so_reuseport = lp->so_reuseport;
+            sp->so_keepalive = lp->so_keepalive;
+            sp->tcp_keepidle_s = lp->tcp_keepidle_s;
+            sp->tcp_keepintvl_s = lp->tcp_keepintvl_s;
+            sp->tcp_keepcnt = lp->tcp_keepcnt;
+            sp->tcp_user_timeout_ms = lp->tcp_user_timeout_ms;
             sp->tcp_nodelay = lp->tcp_nodelay;
             sp->cc_algo = lp->cc_algo;
             sp->tx_buf_want = lp->tx_buf_want;
@@ -3000,6 +3290,11 @@ static void handle_tcp6(struct ipv6_hdr *ip6, uint8_t *packet, uint32_t len, con
             sp->connect_started = 1;
             sp->so_reuseaddr = lp->so_reuseaddr;
             sp->so_reuseport = lp->so_reuseport;
+            sp->so_keepalive = lp->so_keepalive;
+            sp->tcp_keepidle_s = lp->tcp_keepidle_s;
+            sp->tcp_keepintvl_s = lp->tcp_keepintvl_s;
+            sp->tcp_keepcnt = lp->tcp_keepcnt;
+            sp->tcp_user_timeout_ms = lp->tcp_user_timeout_ms;
             sp->tcp_nodelay = lp->tcp_nodelay;
             sp->cc_algo = lp->cc_algo;
             sp->tx_buf_want = lp->tx_buf_want;
@@ -3323,8 +3618,10 @@ struct socket_pcb* net_socket_create_family(int family, int protocol) {
                          : NET_DEFAULT_RX_BUF;
   volatile uint8_t *rx_v = NULL;
   uint64_t rx_p = 0;
+  uint32_t rx_got = 0;
   uint32_t rx_nf = 0;
-  if (net_alloc_buf_frames(rx_want, &rx_v, &rx_p, &rx_nf) != 0) return NULL;
+  if (net_alloc_buf_frames_fallback(rx_want, FRAME_SIZE,
+                                    &rx_v, &rx_p, &rx_got, &rx_nf) != 0) return NULL;
 
   struct net_freelist flist = { .count = 0 };
   struct socket_pcb *pcb = NULL;
@@ -3359,12 +3656,13 @@ struct socket_pcb* net_socket_create_family(int family, int protocol) {
   if (pcb) {
     pcb_slabs[s].used_mask |= (1u << k);
     net_slab_set_nonempty(s);
+    pcb_free_slots_cached = pcb_count_free_slots_locked();
     pcb->cc_algo = TCP_CC_CUBIC;
     pcb_reset_fields_locked(pcb, s, k, family, protocol);
     pcb->rx_buf = rx_v;
     pcb->rx_buf_phys = rx_p;
-    pcb->rx_buf_size = rx_want;
-    pcb->rx_buf_want = rx_want;
+    pcb->rx_buf_size = rx_got;
+    pcb->rx_buf_want = rx_got;
     pcb->rx_buf_frames = rx_nf;
     pcb->local_port = alloc_ephemeral_port_locked(pcb);
     net_sock_created++;
@@ -3411,12 +3709,13 @@ struct socket_pcb* net_socket_create_family(int family, int protocol) {
   }
   pcb_slabs[s].used_mask |= (1u << k);
   net_slab_set_nonempty(s);
+  pcb_free_slots_cached = pcb_count_free_slots_locked();
   pcb->cc_algo = TCP_CC_CUBIC;
   pcb_reset_fields_locked(pcb, s, k, family, protocol);
   pcb->rx_buf = rx_v;
   pcb->rx_buf_phys = rx_p;
-  pcb->rx_buf_size = rx_want;
-  pcb->rx_buf_want = rx_want;
+  pcb->rx_buf_size = rx_got;
+  pcb->rx_buf_want = rx_got;
   pcb->rx_buf_frames = rx_nf;
   pcb->local_port = alloc_ephemeral_port_locked(pcb);
   net_sock_created++;
@@ -3449,7 +3748,33 @@ static uint32_t syn_backoff_ms(int retry) {
   return ms;
 }
 
-static void net_socket_tick_locked(struct socket_pcb* pcb, struct net_freelist *fl) {
+#define NET_WAKE_BATCH_CAP 16
+struct net_wake_batch {
+  int waiters[NET_WAKE_BATCH_CAP];
+  const void *objs[NET_WAKE_BATCH_CAP];
+  int count;
+};
+
+static void net_wake_batch_push(struct net_wake_batch *wb, int waiter, const void *obj) {
+  if (!wb || (!waiter && !obj)) return;
+  if (wb->count < NET_WAKE_BATCH_CAP) {
+    wb->waiters[wb->count] = waiter;
+    wb->objs[wb->count] = obj;
+    wb->count++;
+  }
+}
+
+static void net_wake_batch_flush(struct net_wake_batch *wb) {
+  if (!wb) return;
+  for (int i = 0; i < wb->count; i++) {
+    if (wb->waiters[i] > 0) process_wakeup(wb->waiters[i] - 1);
+    if (wb->objs[i]) poll_notify_obj(wb->objs[i]);
+  }
+  wb->count = 0;
+}
+
+static void net_socket_tick_locked(struct socket_pcb* pcb, struct net_freelist *fl,
+                                   struct net_wake_batch *wb) {
   if (!pcb || !pcb->in_use || pcb->protocol != IP_PROTO_TCP) return;
   uint64_t now = timer_get_ms();
   if (pcb->app_closed) {
@@ -3465,6 +3790,10 @@ static void net_socket_tick_locked(struct socket_pcb* pcb, struct net_freelist *
         pcb->state = SOCKET_CLOSED;
         pcb->connect_err = ETIMEDOUT;
         pcb->connect_started = 0;
+        pcb->poll_rx_gen++;
+        pcb->poll_tx_gen++;
+        int rw = __atomic_exchange_n(&pcb->rx_waiter, 0, __ATOMIC_SEQ_CST);
+        net_wake_batch_push(wb, rw, pcb);
       }
       return;
     }
@@ -3483,9 +3812,41 @@ static void net_socket_tick_locked(struct socket_pcb* pcb, struct net_freelist *
       pcb->syn_last_ms = now;
     }
   } else if (!pcb->peer) {
-    tcp_tx_check_rto_locked(pcb);
-    if (pcb->state == SOCKET_ESTABLISHED || pcb->state == SOCKET_CLOSE_WAIT ||
-        pcb->state == SOCKET_FIN_WAIT || pcb->state == SOCKET_LAST_ACK) {
+    int timed_out = tcp_tx_check_rto_locked(pcb);
+    if (!timed_out && !pcb->app_closed && pcb->so_keepalive && pcb->mac_cached &&
+        (pcb->state == SOCKET_ESTABLISHED || pcb->state == SOCKET_CLOSE_WAIT) &&
+        (int32_t)(pcb->tx_nxt - pcb->tx_una) == 0 &&
+        (int32_t)(pcb->tx_write_seq - pcb->tx_una) == 0) {
+      uint64_t idle_ms = (uint64_t)(pcb->tcp_keepidle_s ? pcb->tcp_keepidle_s : 7200u) * 1000ULL;
+      uint64_t intvl_ms = (uint64_t)(pcb->tcp_keepintvl_s ? pcb->tcp_keepintvl_s : 75u) * 1000ULL;
+      uint32_t max_cnt = pcb->tcp_keepcnt ? pcb->tcp_keepcnt : 9u;
+      if (pcb->tcp_last_rx_ms == 0) pcb->tcp_last_rx_ms = now;
+      if (pcb->tcp_ka_probes == 0) {
+        if (now - pcb->tcp_last_rx_ms >= idle_ms) {
+          send_tcp_segment_at(pcb, 0x10, pcb->tx_una - 1u, NULL, 0);
+          pcb->tcp_ka_probes = 1u;
+          pcb->tcp_ka_last_ms = now;
+        }
+      } else if (now - pcb->tcp_ka_last_ms >= intvl_ms) {
+        if (pcb->tcp_ka_probes >= max_cnt) {
+          pcb->connect_err = ETIMEDOUT;
+          pcb->state = SOCKET_CLOSED;
+          pcb->connect_started = 0;
+          timed_out = 1;
+        } else {
+          send_tcp_segment_at(pcb, 0x10, pcb->tx_una - 1u, NULL, 0);
+          pcb->tcp_ka_probes++;
+          pcb->tcp_ka_last_ms = now;
+        }
+      }
+    }
+    if (timed_out) {
+      pcb->poll_rx_gen++;
+      pcb->poll_tx_gen++;
+      int rw = __atomic_exchange_n(&pcb->rx_waiter, 0, __ATOMIC_SEQ_CST);
+      net_wake_batch_push(wb, rw, pcb);
+    } else if (pcb->state == SOCKET_ESTABLISHED || pcb->state == SOCKET_CLOSE_WAIT ||
+               pcb->state == SOCKET_FIN_WAIT || pcb->state == SOCKET_LAST_ACK) {
       tcp_tx_pump_locked(pcb, 8);
       tcp_maybe_send_fin_locked(pcb, 0);
     }
@@ -3498,15 +3859,18 @@ static void net_socket_tick_locked(struct socket_pcb* pcb, struct net_freelist *
 void net_socket_tick(struct socket_pcb* pcb) {
   if (!pcb || pcb->protocol != IP_PROTO_TCP) return;
   struct net_freelist flist = { .count = 0 };
+  struct net_wake_batch wb = { .count = 0 };
   uint64_t fl = spinlock_acquire_irqsave(&net_lock);
-  net_socket_tick_locked(pcb, &flist);
+  net_socket_tick_locked(pcb, &flist, &wb);
   spinlock_release_irqrestore(&net_lock, fl);
   net_freelist_flush(&flist);
+  net_wake_batch_flush(&wb);
 }
 
 void net_socket_tick_all(void) {
   if (!net_initialized || !net_slab_any_nonempty()) return;
   struct net_freelist flist = { .count = 0 };
+  struct net_wake_batch wb = { .count = 0 };
   uint64_t fl = spinlock_acquire_irqsave(&net_lock);
   for (int s = 0; s < NET_MAX_SLABS; s++) {
     if (!pcb_slabs[s].slots || !pcb_slabs[s].used_mask) continue;
@@ -3514,10 +3878,11 @@ void net_socket_tick_all(void) {
       if (!pcb_slabs[s].slots) break;
       if (!(pcb_slabs[s].used_mask & (1u << k))) continue;
       if (pcb_slabs[s].slots[k].protocol == IP_PROTO_TCP) {
-        net_socket_tick_locked(&pcb_slabs[s].slots[k], &flist);
-        if (flist.count >= NET_FREELIST_CAP - 4) {
+        net_socket_tick_locked(&pcb_slabs[s].slots[k], &flist, &wb);
+        if (flist.count >= NET_FREELIST_CAP - 4 || wb.count >= NET_WAKE_BATCH_CAP - 1) {
           spinlock_release_irqrestore(&net_lock, fl);
           net_freelist_flush(&flist);
+          net_wake_batch_flush(&wb);
           fl = spinlock_acquire_irqsave(&net_lock);
         }
       }
@@ -3525,10 +3890,11 @@ void net_socket_tick_all(void) {
   }
   spinlock_release_irqrestore(&net_lock, fl);
   net_freelist_flush(&flist);
+  net_wake_batch_flush(&wb);
 }
 
 void net_timer_tick(void) {
-  if (!net_initialized || !net_slab_any_nonempty()) return;
+  if (!net_initialized) return;
 #if defined(KERNEL_MODE_UNIT_TEST) || defined(NET_HOST_TEST)
   if (net_test_tx_suppress) return;
 #endif
@@ -3540,7 +3906,12 @@ void net_timer_tick(void) {
   uint64_t now = timer_get_ms();
   if (now - last_tick_ms < 20u) return;
   last_tick_ms = now;
-  net_socket_tick_all();
+  if (net_slab_any_nonempty()) {
+    net_socket_tick_all();
+  }
+#ifndef NET_HOST_TEST
+  dhcp_tick(now);
+#endif
 }
 
 int net_socket_connect_start(struct socket_pcb* pcb, uint32_t ip, uint16_t port) {
@@ -3793,6 +4164,7 @@ int net_socket_ready(struct socket_pcb* pcb, int for_write) {
     net_socket_tick(pcb);
     if (pcb->listening) {
       if (for_write) return 0;
+      net_listener_ensure_reserves(pcb->lo_backlog ? pcb->lo_backlog : 16);
       return (pcb->lo_head != pcb->lo_tail) ? 1 : 0;
     }
     if (for_write) {
@@ -4395,16 +4767,26 @@ void net_socket_close(struct socket_pcb* pcb) {
           }
         }
         pcb_collect_free_locked(sp, &flist);
+        if (flist.count >= NET_FREELIST_CAP - 4) {
+          spinlock_release_irqrestore(&net_lock, fl);
+          net_freelist_flush(&flist);
+          fl = spinlock_acquire_irqsave(&net_lock);
+        }
       }
     }
     for (int s = 0; s < NET_MAX_SLABS; s++) {
-      uint32_t m = pcb_slabs[s].used_mask;
-      if (!pcb_slabs[s].slots || !m) continue;
+      if (!pcb_slabs[s].slots || !pcb_slabs[s].used_mask) continue;
       for (int k = 0; k < NET_SLAB_CHUNK_SLOTS; k++) {
-        if (!(m & (1u << k))) continue;
+        if (!pcb_slabs[s].slots) break;
+        if (!(pcb_slabs[s].used_mask & (1u << k))) continue;
         struct socket_pcb *c = &pcb_slabs[s].slots[k];
         if (c->state == SOCKET_SYN_RCVD && c->parent == pcb) {
           pcb_collect_free_locked(c, &flist);
+          if (flist.count >= NET_FREELIST_CAP - 4) {
+            spinlock_release_irqrestore(&net_lock, fl);
+            net_freelist_flush(&flist);
+            fl = spinlock_acquire_irqsave(&net_lock);
+          }
         }
       }
     }
@@ -4413,6 +4795,7 @@ void net_socket_close(struct socket_pcb* pcb) {
     pcb_collect_free_locked(pcb, &flist);
     if (count_active_listeners_locked() == 0) {
       rx_standby_drain_locked(&flist);
+      pcb_drain_empty_slabs_locked(&flist);
     }
     spinlock_release_irqrestore(&net_lock, fl);
     net_freelist_flush(&flist);
@@ -4661,7 +5044,8 @@ int net_socket_listen(struct socket_pcb *pcb, int backlog) {
     pcb->tx_buf_frames = 0;
   }
   if (pcb->rx_buf_phys && pcb->rx_buf_frames) {
-    if (pcb->rx_buf_size == NET_DEFAULT_RX_BUF &&
+    if (pcb->rx_buf_size >= FRAME_SIZE &&
+        pcb->rx_buf_size <= NET_DEFAULT_RX_BUF &&
         rx_standby_count < NET_RX_STANDBY_MAX) {
       rx_standby[rx_standby_count].virt = pcb->rx_buf;
       rx_standby[rx_standby_count].phys = pcb->rx_buf_phys;
@@ -4679,7 +5063,7 @@ int net_socket_listen(struct socket_pcb *pcb, int backlog) {
   spinlock_release_irqrestore(&net_lock, fl);
   net_freelist_flush(&flist);
 
-  rx_standby_replenish(backlog < 4 ? 4 : backlog);
+  net_listener_ensure_reserves(backlog);
   return 0;
 }
 
@@ -4712,10 +5096,10 @@ int net_socket_accept(struct socket_pcb *lp, struct socket_pcb **out) {
   }
   struct socket_pcb *sp = lp->lo_q[lp->lo_head % 16];
   lp->lo_head++;
-  int target_standby = lp->lo_backlog < 4 ? 4 : lp->lo_backlog;
+  int backlog = lp->lo_backlog ? lp->lo_backlog : 16;
   spinlock_release_irqrestore(&net_lock, fl);
 
-  rx_standby_replenish(target_standby);
+  net_listener_ensure_reserves(backlog);
   if (sp && !sp->peer) {
     (void)ensure_tx_buf(sp);
     if (sp->rx_buf_want && sp->rx_buf_size != sp->rx_buf_want) {
@@ -4838,10 +5222,22 @@ int net_socket_setsockopt(struct socket_pcb *pcb, int level, int optname,
       pcb->tcp_nodelay = (v != 0) ? 1 : 0;
       return 0;
     case NET_TCP_MAXSEG:
+      return 0;
     case NET_TCP_KEEPIDLE:
+      if (!val || len < (int)sizeof(int) || v < 1) return -EINVAL;
+      pcb->tcp_keepidle_s = (uint32_t)v;
+      return 0;
     case NET_TCP_KEEPINTVL:
+      if (!val || len < (int)sizeof(int) || v < 1) return -EINVAL;
+      pcb->tcp_keepintvl_s = (uint32_t)v;
+      return 0;
     case NET_TCP_KEEPCNT:
+      if (!val || len < (int)sizeof(int) || v < 1) return -EINVAL;
+      pcb->tcp_keepcnt = (uint32_t)v;
+      return 0;
     case NET_TCP_USER_TIMEOUT:
+      if (!val || len < (int)sizeof(int) || v < 0) return -EINVAL;
+      pcb->tcp_user_timeout_ms = (uint32_t)v;
       return 0;
     default:
       return -ENOPROTOOPT;
@@ -4884,6 +5280,10 @@ int net_socket_setsockopt(struct socket_pcb *pcb, int level, int optname,
     return 0;
   case NET_SO_KEEPALIVE:
     pcb->so_keepalive = (v != 0) ? 1 : 0;
+    if (pcb->so_keepalive) {
+      if (pcb->tcp_last_rx_ms == 0) pcb->tcp_last_rx_ms = timer_get_ms();
+      pcb->tcp_ka_probes = 0;
+    }
     return 0;
   case NET_SO_SNDBUF: {
     uint32_t req = v <= 0 ? NET_MIN_SOCK_BUF : (uint32_t)v;
@@ -4923,6 +5323,18 @@ int net_socket_getsockopt(struct socket_pcb *pcb, int level, int optname,
       break;
     case NET_TCP_MAXSEG:
       v = (int)tcp_pcb_mss(pcb);
+      break;
+    case NET_TCP_KEEPIDLE:
+      v = (int)(pcb->tcp_keepidle_s ? pcb->tcp_keepidle_s : 7200u);
+      break;
+    case NET_TCP_KEEPINTVL:
+      v = (int)(pcb->tcp_keepintvl_s ? pcb->tcp_keepintvl_s : 75u);
+      break;
+    case NET_TCP_KEEPCNT:
+      v = (int)(pcb->tcp_keepcnt ? pcb->tcp_keepcnt : 9u);
+      break;
+    case NET_TCP_USER_TIMEOUT:
+      v = (int)pcb->tcp_user_timeout_ms;
       break;
     default:
       return -ENOPROTOOPT;
@@ -4993,11 +5405,17 @@ int net_socket_shutdown(struct socket_pcb *pcb, int how) {
   uint64_t fl = spinlock_acquire_irqsave(&net_lock);
   if (pcb->listening) {
     if (how == 0 || how == 2) {
+      struct net_freelist flist = { .count = 0 };
       pcb->listening = 0;
       pcb->state = SOCKET_CLOSED;
       waiter = pcb->lo_waiter;
       pcb->lo_waiter = 0;
+      if (count_active_listeners_locked() == 0) {
+        rx_standby_drain_locked(&flist);
+        pcb_drain_empty_slabs_locked(&flist);
+      }
       spinlock_release_irqrestore(&net_lock, fl);
+      net_freelist_flush(&flist);
       if (waiter > 0) process_wakeup(waiter - 1);
       poll_notify_obj(pcb);
       return 0;
@@ -5209,5 +5627,36 @@ uint32_t net_test_syn_rcvd_seq(uint16_t local_port, uint16_t remote_port) {
   }
   spinlock_release_irqrestore(&net_lock, fl);
   return seq;
+}
+
+int net_test_rx_standby_count(void) {
+  uint64_t fl = spinlock_acquire_irqsave(&net_lock);
+  int n = rx_standby_count;
+  spinlock_release_irqrestore(&net_lock, fl);
+  return n;
+}
+
+int net_test_free_slab_slots(void) {
+  uint64_t fl = spinlock_acquire_irqsave(&net_lock);
+  int n = pcb_count_free_slots_locked();
+  spinlock_release_irqrestore(&net_lock, fl);
+  return n;
+}
+
+void net_test_expire_syn_rcvd(uint16_t local_port, uint64_t age_ms) {
+  uint64_t now = timer_get_ms();
+  uint64_t fl = spinlock_acquire_irqsave(&net_lock);
+  for (int s = 0; s < NET_MAX_SLABS; s++) {
+    uint32_t m = pcb_slabs[s].used_mask;
+    if (!pcb_slabs[s].slots || !m) continue;
+    for (int k = 0; k < NET_SLAB_CHUNK_SLOTS; k++) {
+      if (!(m & (1u << k))) continue;
+      struct socket_pcb *p = &pcb_slabs[s].slots[k];
+      if (p->state == SOCKET_SYN_RCVD && p->local_port == local_port) {
+        p->syn_last_ms = (now > age_ms) ? (now - age_ms) : 0;
+      }
+    }
+  }
+  spinlock_release_irqrestore(&net_lock, fl);
 }
 #endif

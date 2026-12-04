@@ -63,6 +63,7 @@ static uint32_t *pc_buckets;
 static uint32_t pc_free_head;
 static uint32_t pc_evict_slot;
 static uint64_t pc_evict_pidx;
+static uint32_t pc_slot_reclaim_hand;
 static volatile int pc_ready;
 
 static spinlock_t pcache_lock;
@@ -415,6 +416,109 @@ uint32_t pcache_mount_id(struct vfs_mount *mnt) {
   return PCACHE_DOM_VFS_BASE + (uint32_t)mnt->id;
 }
 
+/* Reclaim one idle, clean, unreferenced page-cache slot (refs == 1, hold == 0,
+ * zero dirty/busy/pinned pages) when pc_free_head == PCACHE_NIL so touching
+ * >PCACHE_MAX_ENTRIES (4096) unique files over long uptime never permanently
+ * breaks mmap/exec.  Pass 0 prefers unreferenced slots (clearing PC_PAGE_REF
+ * as second-chance clock); Pass 1 evicts the first clean idle slot.
+ * Called with NO spinlocks held; lock order stays pcache_lock -> vm_lock. */
+static int pc_reclaim_one_slot(void) {
+  if (!pc_ready || lock_audit_in_irq())
+    return 0;
+
+  for (int pass = 0; pass < 2; pass++) {
+    uint32_t scanned = 0;
+    while (scanned < PCACHE_MAX_ENTRIES) {
+      struct vm_object *victim = 0;
+      spinlock_acquire(&pcache_lock);
+      uint32_t chunk = PCACHE_MAX_ENTRIES - scanned;
+      if (chunk > 64u)
+        chunk = 64u;
+      for (uint32_t step = 0; step < chunk; step++, scanned++) {
+        uint32_t s = pc_slot_reclaim_hand;
+        pc_slot_reclaim_hand = (s + 1u) % PCACHE_MAX_ENTRIES;
+        if (!pc_slots[s].used || pc_slots[s].hold > 0)
+          continue;
+        struct vm_object *obj = pc_slots[s].obj;
+        if (!obj || !obj->used)
+          continue;
+        if (obj->pc_dirty_pages != 0)
+          continue;
+        if (__atomic_load_n(&obj->refs, __ATOMIC_ACQUIRE) > 1)
+          continue;
+
+        int blocked = 0;
+        int any_ref = 0;
+        uint64_t res_cnt = 0;
+        if (obj->pc_meta && obj->frames) {
+          int nf = obj->nr_frames;
+          for (int i = 0; i < nf; i++) {
+            uint32_t m = obj->pc_meta[i];
+            if ((m & (PC_PAGE_BUSY | PC_PAGE_DIRTY)) || (m & PC_PIN_MASK) != 0) {
+              blocked = 1;
+              break;
+            }
+            if (obj->frames[i]) {
+              res_cnt++;
+              if (m & PC_PAGE_REF)
+                any_ref = 1;
+            }
+          }
+        }
+        if (blocked)
+          continue;
+        if (pass == 0 && any_ref) {
+          /* Second-chance clock: clear PC_PAGE_REF and keep looking for a
+             colder idle slot first. */
+          int nf = obj->nr_frames;
+          for (int i = 0; i < nf; i++)
+            obj->pc_meta[i] &= ~PC_PAGE_REF;
+          continue;
+        }
+
+        /* Unlink and reclaim slot `s`. */
+        uint32_t b = pc_bucket_of(pc_slots[s].mount_id, pc_slots[s].file_key);
+        uint32_t prev = PCACHE_NIL;
+        uint32_t cur = pc_buckets[b];
+        while (cur != PCACHE_NIL) {
+          if (cur == s) {
+            if (prev == PCACHE_NIL)
+              pc_buckets[b] = pc_slots[cur].next;
+            else
+              pc_slots[prev].next = pc_slots[cur].next;
+            break;
+          }
+          prev = cur;
+          cur = pc_slots[cur].next;
+        }
+        pc_slots[s].used = 0;
+        pc_slots[s].hold = 0;
+        pc_slots[s].mount_id = 0;
+        pc_slots[s].file_key = 0;
+        pc_slots[s].obj = 0;
+        pc_slots[s].next = pc_free_head;
+        pc_free_head = s;
+        if (pc_evict_slot == s)
+          pc_evict_pidx = 0;
+        obj->pc_slot = -1;
+        obj->pc_mount_id = 0;
+        obj->pc_file_key = 0;
+        if (st_objects > 0)
+          st_objects--;
+        st_evictions += res_cnt;
+        victim = obj;
+        break;
+      }
+      spinlock_release(&pcache_lock);
+      if (victim) {
+        vm_object_unref(victim);
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
 struct vm_object *pcache_get(uint32_t mount_id, uint64_t file_key,
                              struct vfs_mount *mnt, uint64_t initial_size,
                              int kind, int create) {
@@ -445,6 +549,8 @@ struct vm_object *pcache_get(uint32_t mount_id, uint64_t file_key,
   /* Create candidate vm_object BEFORE pcache_lock (vm_object_create takes
      vm_lock and allocates frame arrays). */
   struct vm_object *cand = vm_object_create(kind, initial_size);
+  if (!cand && pc_reclaim_one_slot())
+    cand = vm_object_create(kind, initial_size);
   if (!cand)
     return 0;
   if (vm_object_grow_cap(cand, (int)((initial_size + FRAME_SIZE - 1u) / FRAME_SIZE),
@@ -464,43 +570,50 @@ struct vm_object *pcache_get(uint32_t mount_id, uint64_t file_key,
      cand->refs == 2 atomically as soon as any peer can observe it. */
   vm_object_ref(cand);
 
-  spinlock_acquire(&pcache_lock);
-  s = pc_find_slot_locked(mount_id, file_key, &b, &prev);
-  if (s != PCACHE_NIL && pc_slots[s].obj && pc_slots[s].obj->used) {
-    struct vm_object *peer = pc_slots[s].obj;
-    if (mnt && !peer->pc_mnt)
-      peer->pc_mnt = mnt;
-    pc_slots[s].hold++;
-    spinlock_release(&pcache_lock);
-    vm_object_ref(peer);
+  for (int attempt = 0; attempt < 4; attempt++) {
     spinlock_acquire(&pcache_lock);
-    if (pc_slots[s].hold > 0)
-      pc_slots[s].hold--;
-    spinlock_release(&pcache_lock);
-    vm_object_unref(cand);
-    vm_object_unref(cand);
-    return peer;
-  }
+    s = pc_find_slot_locked(mount_id, file_key, &b, &prev);
+    if (s != PCACHE_NIL && pc_slots[s].obj && pc_slots[s].obj->used) {
+      struct vm_object *peer = pc_slots[s].obj;
+      if (mnt && !peer->pc_mnt)
+        peer->pc_mnt = mnt;
+      pc_slots[s].hold++;
+      spinlock_release(&pcache_lock);
+      vm_object_ref(peer);
+      spinlock_acquire(&pcache_lock);
+      if (pc_slots[s].hold > 0)
+        pc_slots[s].hold--;
+      spinlock_release(&pcache_lock);
+      vm_object_unref(cand);
+      vm_object_unref(cand);
+      return peer;
+    }
 
-  uint32_t ns = pc_free_head;
-  if (ns == PCACHE_NIL) {
+    uint32_t ns = pc_free_head;
+    if (ns == PCACHE_NIL) {
+      spinlock_release(&pcache_lock);
+      if (attempt < 3 && pc_reclaim_one_slot())
+        continue;
+      vm_object_unref(cand);
+      vm_object_unref(cand);
+      return 0;
+    }
+    pc_free_head = pc_slots[ns].next;
+    pc_slots[ns].used = 1;
+    pc_slots[ns].hold = 0;
+    pc_slots[ns].mount_id = mount_id;
+    pc_slots[ns].file_key = file_key;
+    pc_slots[ns].obj = cand;
+    pc_slots[ns].next = pc_buckets[b];
+    pc_buckets[b] = ns;
+    cand->pc_slot = (int)ns;
+    st_objects++;
     spinlock_release(&pcache_lock);
-    vm_object_unref(cand);
-    vm_object_unref(cand);
-    return 0;
+    return cand;
   }
-  pc_free_head = pc_slots[ns].next;
-  pc_slots[ns].used = 1;
-  pc_slots[ns].hold = 0;
-  pc_slots[ns].mount_id = mount_id;
-  pc_slots[ns].file_key = file_key;
-  pc_slots[ns].obj = cand;
-  pc_slots[ns].next = pc_buckets[b];
-  pc_buckets[b] = ns;
-  cand->pc_slot = (int)ns;
-  st_objects++;
-  spinlock_release(&pcache_lock);
-  return cand;
+  vm_object_unref(cand);
+  vm_object_unref(cand);
+  return 0;
 }
 
 struct vm_object *pcache_lookup(uint32_t mount_id, uint64_t file_key) {
@@ -1275,12 +1388,9 @@ uint64_t pcache_evict_pages(uint64_t want) {
       pidx++;
       break;
     }
+    /* Leave pc_evict_slot on `s` when pidx reaches nf so the next iteration
+       enters the `pidx >= nf` empty-shell reap path instead of skipping it. */
     pc_evict_pidx = pidx;
-    if (pidx >= nf && !cand_fr) {
-      pc_evict_slot = (s + 1u) % PCACHE_MAX_ENTRIES;
-      pc_evict_pidx = 0;
-      slot_steps++;
-    }
     spinlock_release(&pcache_lock);
 
     if (!cand_fr)

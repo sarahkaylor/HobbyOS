@@ -650,6 +650,53 @@ int linux_procfs_read(struct process *cur, struct file *f, char *ubuf,
   return chunk;
 }
 
+int linux_procfs_is_writable(struct process *cur, const char *path) {
+  if (!path || path[0] != '/') return 0;
+  struct process *t = 0;
+  const char *rest = 0;
+  if (!pf_parse_proc_pid(cur, path, &t, &rest)) return 0;
+  return pf_streq(rest, "/oom_score_adj");
+}
+
+/* Write handler for writable virtual files owned by linux_compat_procfs
+ * (/proc/{self,<pid>}/oom_score_adj).  Returns -ENOSYS for paths not owned
+ * here so fs.c falls through to linux_compat_procfs_write (uid_map/setgroups). */
+int linux_procfs_write(struct process *cur, const char *path, const void *buf,
+                       int size) {
+  if (!path || path[0] != '/') return -ENOSYS;
+  struct process *t = 0;
+  const char *rest = 0;
+  if (!pf_parse_proc_pid(cur, path, &t, &rest)) return -ENOSYS;
+  if (!pf_streq(rest, "/oom_score_adj")) return -ENOSYS;
+  if (!buf || size <= 0) return -EINVAL;
+
+  const char *s = (const char *)buf;
+  int i = 0;
+  while (i < size && (s[i] == ' ' || s[i] == '\t')) i++;
+  int neg = 0;
+  if (i < size && (s[i] == '-' || s[i] == '+')) {
+    neg = (s[i] == '-');
+    i++;
+  }
+  if (i >= size || s[i] < '0' || s[i] > '9') return -EINVAL;
+  int64_t val = 0;
+  while (i < size && s[i] >= '0' && s[i] <= '9') {
+    val = val * 10 + (s[i] - '0');
+    if (val > 100000) return -EINVAL;
+    i++;
+  }
+  while (i < size && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' ||
+                      s[i] == '\n' || s[i] == '\0')) {
+    if (s[i] == '\0') { i = size; break; }
+    i++;
+  }
+  if (i != size) return -EINVAL;
+  if (neg) val = -val;
+  if (val < OOM_SCORE_ADJ_MIN || val > OOM_SCORE_ADJ_MAX) return -EINVAL;
+  int rc = process_set_oom_score_adj(t->pid, (int)val);
+  return rc < 0 ? rc : size;
+}
+
 static int pf_emit_dirent(void *ubuf, int used, int bufsize, uint64_t ino,
                           uint64_t off, uint8_t dt, const char *nm) {
   int nl = 0;
@@ -805,6 +852,36 @@ void linux_procfs_test_suite(void) {
   ASSERT(n > 0);
   ASSERT(ut_contains(buf, n, "0\n"));
   file_close(cur, fd);
+
+  /* Writable /proc/self/oom_score_adj: stat reports 0644, write updates PCB,
+     and invalid/out-of-range inputs fail -EINVAL without mutating state. */
+  {
+    struct k_stat ost;
+    int st_err = 0;
+    ASSERT(file_stat_path(cur, "/proc/self/oom_score_adj", &ost, &st_err) == 0);
+    EXPECT_EQ((int)(ost.st_mode & 0777), 0644);
+    int wfd = file_open(cur, "/proc/self/oom_score_adj", 1 /* O_WRONLY */);
+    ASSERT(wfd >= 0);
+    EXPECT_EQ(file_write(cur, wfd, "-900\n", 5, 0), 5);
+    EXPECT_EQ(process_get_oom_score_adj(cur->pid), -900);
+    EXPECT_EQ(file_write(cur, wfd, "-1001\n", 6, 0), -EINVAL);
+    EXPECT_EQ(file_write(cur, wfd, "bogus\n", 6, 0), -EINVAL);
+    EXPECT_EQ(process_get_oom_score_adj(cur->pid), -900);
+    file_close(cur, wfd);
+
+    fd = file_open(cur, "/proc/self/oom_score_adj", 0);
+    ASSERT(fd >= 0);
+    n = file_read(cur, fd, buf, (int)sizeof buf - 1, 0);
+    ASSERT(n > 0);
+    ASSERT(ut_contains(buf, n, "-900\n"));
+    file_close(cur, fd);
+
+    wfd = file_open(cur, "/proc/self/oom_score_adj", 1);
+    ASSERT(wfd >= 0);
+    EXPECT_EQ(file_write(cur, wfd, "0\n", 2, 0), 2);
+    EXPECT_EQ(process_get_oom_score_adj(cur->pid), 0);
+    file_close(cur, wfd);
+  }
 
   fd = file_open(cur, "/proc/filesystems", 0);
   ASSERT(fd >= 0);

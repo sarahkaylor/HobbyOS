@@ -51,9 +51,13 @@ void timer_reload(void) {
       : : "r"(timer_tick_value), "r"(ctl) : "memory");
   {
     extern void net_timer_tick(void);
+    extern void linux_compat_timer_tick(uint64_t now) __attribute__((weak));
     extern uint32_t get_cpuid(void);
-    if (get_cpuid() == 0)
+    if (get_cpuid() == 0) {
+      if (linux_compat_timer_tick)
+        linux_compat_timer_tick(timer_get_us());
       net_timer_tick();
+    }
   }
 }
 

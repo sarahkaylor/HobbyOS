@@ -159,6 +159,7 @@ static int vm_reclaim_pages_skip(uint64_t target_frames, int allow_io,
 static int vm_swapin_page(struct process *grp, struct addr_space *as,
                           uint64_t a, uint32_t slot, int allow_oom);
 static void vm_swap_collect_free_cb(void *ctx, uint64_t swap_pte);
+static uint64_t vm_pagein_unpark_n(uint64_t max_frames);
 
 /* H7-fault (docs/cp-fault.md §4): ZEROED FRAMES ARE MADE BEFORE vm_lock.
  *
@@ -284,10 +285,21 @@ static void vm_zeroer_task(void *arg) {
   for (;;) {
     census_service();
     int idle = 0;
+    int tot = frame_total_count();
+    int zp_cap = tot / 16;
+    if (zp_cap > VM_ZP_N)
+      zp_cap = VM_ZP_N;
+    /* Leave generous unparked bitmap headroom well above kswapd high watermark
+       (8 MiB) so contiguous allocations (net/hbrdpd) and kswapd stay healthy. */
+    int min_free = 8192; /* 32 MiB */
+    if (tot / 4 < min_free)
+      min_free = tot / 4;
+    if (min_free < 3072)
+      min_free = 3072;
     uint64_t t0 = timer_get_us();
-    for (int k = 0; k < VM_ZP_BATCH && vm_zp_n < VM_ZP_N; k++) {
-      /* Do not hoard frames when a soft memory cap or low memory pressure is active. */
-      if (frame_get_soft_limit() != 0 || frame_free_count() < 256) {
+    for (int k = 0; k < VM_ZP_BATCH && vm_zp_n < zp_cap; k++) {
+      /* Do not hoard frames when a soft memory cap or low bitmap headroom is active. */
+      if (frame_get_soft_limit() != 0 || frame_bitmap_free_count() <= min_free) {
         idle = 1;
         break;
       }
@@ -322,7 +334,7 @@ static void vm_zeroer_task(void *arg) {
        L1-L3 under 8 burners: 1 ms sleeps took 10 ms).  Full (or no free
        frame): halt until the next interrupt, then give the CPU back; else
        back after each batch. */
-    if ((idle || vm_zp_n >= VM_ZP_N) && !census_pending()) {
+    if ((idle || vm_zp_n >= zp_cap) && !census_pending()) {
       /* H7-fault round 3: nothing to do -- sleep off the run queue for
          VM_ZP_NAP_MS (process_check_sleeping wakes it), instead of staying
          READY.  A READY vmzero was the first thing an idle CPU's scan found
@@ -357,6 +369,8 @@ static void vm_zeroer_start(void) {
 
 /* No lock held: fill this CPU's stash (bounded: VM_ZSTASH frames). */
 static void vm_zstash_fill(void) {
+  if (frame_get_soft_limit() != 0 || frame_bitmap_free_count() < 64)
+    return;
   for (int k = 0; k < VM_ZSTASH; k++) {
     uint64_t f = vm_zs_irqoff();
     uint32_t c = get_cpuid();
@@ -439,6 +453,7 @@ static void vm_lock_init_once(void) {
     spinlock_init(&vm_lock);
 /* IRQ class: page-fault / exception paths take it, so irqsave is required. */
     lock_register(&vm_lock, "vm_lock", LOCK_RANK_VM, LOCK_CLASS_IRQ);
+    frame_register_unpark_hook(vm_pagein_unpark_n);
     __atomic_store_n(&vm_lock_ready, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&init_state, 2, __ATOMIC_RELEASE);
     return;
@@ -3095,24 +3110,15 @@ volatile uint32_t vm_pagein_nomem_n;         /* page-ins that found no frame */
 volatile uint32_t vm_pagein_nomem_recovered; /* ... and mapped after reclaim */
 volatile uint32_t vm_pagein_nomem_failed;    /* ... and stayed -ENOMEM */
 
-/* Give the parked zeroed frames back to the pool (round 1).  Bounded: one
-   stash, then at most VM_ZP_N pops (vmzero may be refilling meanwhile). */
-static uint64_t vm_pagein_unpark(void) {
+static volatile uint64_t vm_zp_unpark_reclaims;
+
+/* Give up to `max_frames` parked zeroed frames back to the frame allocator
+ * bitmap.  Lock-safe outside frame_lock and non-IRQ: drains vm_zp[] first
+ * (shared 64 MiB pool), then this CPU's vm_zs[] stash. */
+static uint64_t vm_pagein_unpark_n(uint64_t max_frames) {
   uint64_t n = 0;
 #if defined(__x86_64__)
-  for (int k = 0; k < VM_ZSTASH; k++) {
-    uint64_t f = vm_zs_irqoff(), fr = 0;
-    uint32_t c = get_cpuid();
-    if (c < MAX_CPUS && vm_zs[c].n > 0)
-      fr = vm_zs[c].fr[--vm_zs[c].n];
-    vm_zs_irqrestore(f);
-    if (!fr)
-      break;
-    frame_parked_add(-1);
-    frame_free(fr);
-    n++;
-  }
-  for (int k = 0; k < VM_ZP_N; k++) {
+  for (int k = 0; k < VM_ZP_N && n < max_frames; k++) {
     uint64_t f = vm_zs_irqoff(), fr = 0;
     while (__atomic_exchange_n(&vm_zp_lk, 1, __ATOMIC_ACQUIRE))
       __asm__ volatile("pause");
@@ -3126,15 +3132,40 @@ static uint64_t vm_pagein_unpark(void) {
     frame_free(fr);
     n++;
   }
+  for (int k = 0; k < VM_ZSTASH && n < max_frames; k++) {
+    uint64_t f = vm_zs_irqoff(), fr = 0;
+    uint32_t c = get_cpuid();
+    if (c < MAX_CPUS && vm_zs[c].n > 0)
+      fr = vm_zs[c].fr[--vm_zs[c].n];
+    vm_zs_irqrestore(f);
+    if (!fr)
+      break;
+    frame_parked_add(-1);
+    frame_free(fr);
+    n++;
+  }
+  if (n > 0)
+    __atomic_fetch_add(&vm_zp_unpark_reclaims, 1, __ATOMIC_RELAXED);
+#else
+  (void)max_frames;
 #endif
   return n;
 }
 
+static uint64_t vm_pagein_unpark(void) {
+  return vm_pagein_unpark_n((uint64_t)-1);
+}
+
 static int vm_file_obj_materialize(struct addr_space *as, uint64_t a,
                                    int cow, int for_write, int who) {
+  uint64_t unp0 = __atomic_load_n(&vm_zp_unpark_reclaims, __ATOMIC_RELAXED);
   int rc = vm_file_obj_materialize_once(as, a, cow, for_write, who);
-  if (rc != -ENOMEM)
+  if (rc != -ENOMEM) {
+    if (rc == 0 &&
+        __atomic_load_n(&vm_zp_unpark_reclaims, __ATOMIC_RELAXED) != unp0)
+      __atomic_add_fetch(&vm_pagein_nomem_recovered, 1, __ATOMIC_RELAXED);
     return rc;
+  }
   uint32_t ev = __atomic_add_fetch(&vm_pagein_nomem_n, 1, __ATOMIC_RELAXED);
   uint64_t unparked = 0;
   int dropped = 0, rounds = 0;
@@ -8215,7 +8246,7 @@ static int vm_reclaim_pages_skip(uint64_t target_frames, int allow_io,
     __atomic_fetch_add(&vm_stat_reclaim_cache, pc, __ATOMIC_RELAXED);
   }
   if (reclaimed >= target_frames ||
-      (reclaimed > 0 && frame_free_count() >= (int)target_frames))
+      (reclaimed > 0 && frame_bitmap_free_count() >= (int)target_frames))
     return (int)reclaimed;
 
   /* Tier 1 (Clock-aged anonymous page swap-out): only when swap is active. */
@@ -8226,15 +8257,15 @@ static int vm_reclaim_pages_skip(uint64_t target_frames, int allow_io,
       vm_reclaim_unlock();
       if (sw > 0)
         reclaimed += (uint64_t)sw;
-    } else if (frame_free_count() > 0) {
+    } else if (frame_bitmap_free_count() > 0) {
       return 1; /* peer reclaimer already freed frames */
     }
   }
-  if (reclaimed > 0 || frame_free_count() > 0)
+  if (reclaimed > 0 || frame_bitmap_free_count() > 0)
     return reclaimed > 0 ? (int)reclaimed : 1;
 
   /* Tier 2 (OOM killer): memory + clean cache + swap exhausted. */
-  if (allow_oom && frame_free_count() == 0) {
+  if (allow_oom && frame_bitmap_free_count() == 0) {
     struct process *cur = current_process();
     struct process *grp = cur ? process_group(cur) : 0;
     int killed_self = 0;
@@ -8371,7 +8402,7 @@ void vm_kswapd_maybe_wake(void) {
     return;
   int low = 0, high = 0;
   vm_kswapd_watermarks(&low, &high);
-  if (frame_free_count() < low)
+  if (frame_bitmap_free_count() < low)
     __atomic_store_n(&vm_kswapd_wake_flag, 1, __ATOMIC_RELEASE);
 }
 
@@ -8417,7 +8448,7 @@ static void vm_kswapd_task(void *arg) {
 
     int low = 0, high = 0;
     vm_kswapd_watermarks(&low, &high);
-    int free_now = frame_free_count();
+    int free_now = frame_bitmap_free_count();
     int woken = __atomic_exchange_n(&vm_kswapd_wake_flag, 0, __ATOMIC_ACQ_REL);
     if (free_now < low || (woken && free_now < high)) {
       int want = high - free_now;

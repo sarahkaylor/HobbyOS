@@ -33,6 +33,7 @@
 #include "libc.h"
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 
 #ifndef RTX_EXPORT_CP
 #define RTX_EXPORT_CP "/srv/nfs/staging"
@@ -88,12 +89,57 @@ static long rtx_sys_poweroff(long op) {
 
 static char g_nfs_ip[64];
 static int  g_hbrdp_pid = -1;
+static int  g_hbrdp_owned = 0;
+static uint64_t g_hbrdp_start_ms = 0;
+static int  g_hbrdp_backoff_ms = 2000;
 static const char *const HBRDP_LOCK_PATH = "/tmp/hbrdpd.active";
+
+static void start_hbrdpd_if_enabled(void);
 
 static void log_line(const char *tag, const char *msg) {
   char buf[256];
   snprintf(buf, sizeof(buf), "[RTX] %s %s\n", tag, msg);
   write(1, buf, strlen(buf));
+}
+
+static uint64_t rtx_mono_ms(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)(ts.tv_nsec / 1000000l);
+  return 0;
+}
+
+static void set_pid_oom_adj(int pid, const char *val) {
+  if (pid <= 0 || !val)
+    return;
+  char path[48];
+  snprintf(path, sizeof(path), "/proc/%d/oom_score_adj", pid);
+  int fd = open(path, O_WRONLY);
+  if (fd < 0)
+    return;
+  ssize_t nw = write(fd, val, strlen(val));
+  (void)nw;
+  close(fd);
+}
+
+static void restart_hbrdpd_after_exit(int st) {
+  uint64_t now = rtx_mono_ms();
+  uint64_t uptime_ms = (now >= g_hbrdp_start_ms) ? (now - g_hbrdp_start_ms) : 0;
+  if (uptime_ms >= 60000ull)
+    g_hbrdp_backoff_ms = 2000;
+  char msg[128];
+  snprintf(msg, sizeof(msg),
+           "hbrdpd pid=%d exited status=0x%x after %lu ms; restarting in %d ms",
+           g_hbrdp_pid, st, (unsigned long)uptime_ms, g_hbrdp_backoff_ms);
+  log_line("HBRDP", msg);
+  g_hbrdp_pid = -1;
+  unlink(HBRDP_LOCK_PATH);
+  usleep((unsigned int)g_hbrdp_backoff_ms * 1000u);
+  if (g_hbrdp_backoff_ms < 5000)
+    g_hbrdp_backoff_ms = 5000;
+  else if (g_hbrdp_backoff_ms < 10000)
+    g_hbrdp_backoff_ms = 10000;
+  start_hbrdpd_if_enabled();
 }
 
 static int read_first_line(const char *path, char *out, size_t sz) {
@@ -186,7 +232,26 @@ static int run_wait(const char *path, char *const argv[], char *const envp[],
     return -1;
   }
   int st = 0;
-  waitpid(pid, &st, 0);
+  if (g_hbrdp_owned && g_hbrdp_pid > 0) {
+    for (;;) {
+      int wst = 0;
+      int r = waitpid(-1, &wst, 0);
+      if (r < 0) {
+        if (errno == EINTR)
+          continue;
+        break;
+      }
+      if (r == pid) {
+        st = wst;
+        break;
+      }
+      if (r == g_hbrdp_pid) {
+        restart_hbrdpd_after_exit(wst);
+      }
+    }
+  } else {
+    waitpid(pid, &st, 0);
+  }
   char msg[128];
   snprintf(msg, sizeof(msg), "%s pid=%d exit=0x%x", log_label, pid, st);
   log_line("END", msg);
@@ -377,7 +442,9 @@ static int run_rimworld(void) {
   const char *mono_dir = file_exists("/EXT/rwdso/libmono-native.so")
                            ? "/EXT/rwdso"
                            : "/NFS/RimWorldLinux_Data/MonoBleedingEdge/x86_64";
-  if (!file_exists("/usr/lib/libmono-native.so") && file_exists(mono_dir))
+  /* Never over-mount /usr/lib on a full Debian rootfs; LD_LIBRARY_PATH covers mono_dir. */
+  if (!file_exists("/usr/lib/x86_64-linux-gnu") &&
+      !file_exists("/usr/lib/libmono-native.so") && file_exists(mono_dir))
     vfs_bind("/usr/lib", mono_dir);
   if (file_exists("/EXT/rwmanaged"))
     vfs_bind("/NFS/RimWorldLinux_Data/Managed", "/EXT/rwmanaged");
@@ -393,13 +460,14 @@ static int run_rimworld(void) {
    * Keep strictly under HO_ENV_LEN (512 B) / 24 vars. */
   char *rw_env[] = {
     "DISPLAY=:0",
-    "LD_LIBRARY_PATH=/CP/X11/lib:/CP/VK/lib:/CP/LIB64:/LIB64:/EXT/rwdso:/NFS/RimWorldLinux_Data/Plugins:/NFS",
+    "LD_LIBRARY_PATH=/CP/X11/lib:/CP/VK/lib:/NFS/RimWorldLinux_Data/MonoBleedingEdge/x86_64:/NFS/RimWorldLinux_Data/Plugins:/NFS",
     "VK_ICD_FILENAMES=/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json",
     "MESA_LOADER_DRIVER_OVERRIDE=zink",
     "LIBGL_DRIVERS_PATH=/CP/VK/lib/dri",
     "vblank_mode=0",
     "MESA_VK_WSI_PRESENT_MODE=immediate",
     "SDL_VIDEODRIVER=x11",
+    "DBUS_SESSION_BUS_ADDRESS=:",
     "LC_ALL=C",
     e_up,
     e_dso,
@@ -483,6 +551,29 @@ static int run_cp2077(void) {
   return run_wait(wine_bin, av, cp_env, "Cyberpunk2077");
 }
 
+static int run_chrome(void) {
+  const char *bash = file_exists("/usr/bin/bash") ? "/usr/bin/bash" : "/bin/bash";
+  const char *launcher = "/usr/local/bin/hobbyos-launch-chrome";
+  if (!file_exists(bash) || !file_exists(launcher)) {
+    log_line("CHROME", "missing /usr/bin/bash or /usr/local/bin/hobbyos-launch-chrome");
+    return -1;
+  }
+  char *ch_env[] = {
+    "DISPLAY=:0",
+    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOME=/home/hobby",
+    "USER=hobby",
+    "XDG_RUNTIME_DIR=/run/user/1000",
+    NULL
+  };
+  char *av[] = {
+    (char *)bash,
+    (char *)launcher,
+    NULL
+  };
+  return run_wait(bash, av, ch_env, "Chrome");
+}
+
 static void resolve_export_path(const char *cfg_file, const char *fallback,
                                 char *out, size_t sz) {
   if (read_first_line(cfg_file, out, sz) == 0)
@@ -558,6 +649,9 @@ static void start_hbrdpd_if_enabled(void) {
   const int fdmap[3][2] = {{0, 0}, {1, 1}, {2, 2}};
   g_hbrdp_pid = spawn_ex(bin, hbrdp_av, hbrdp_env, fdmap, 3);
   if (g_hbrdp_pid > 0) {
+    g_hbrdp_owned = 1;
+    g_hbrdp_start_ms = rtx_mono_ms();
+    set_pid_oom_adj(g_hbrdp_pid, "-900\n");
     int fd = open(HBRDP_LOCK_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) {
       char pid_s[32];
@@ -575,6 +669,7 @@ static void start_hbrdpd_if_enabled(void) {
 }
 
 static void stop_hbrdpd(void) {
+  g_hbrdp_owned = 0;
   if (g_hbrdp_pid <= 0)
     return;
   kill(g_hbrdp_pid, 15);
@@ -593,7 +688,9 @@ int main(int argc, char **argv) {
     read_first_line("/RTXMODE", mode, sizeof(mode));
 
   log_line("START", mode);
-  int is_app = (strcmp(mode, "cp2077-app") == 0 || strcmp(mode, "rimworld-app") == 0);
+  int is_app = (strcmp(mode, "cp2077-app") == 0 ||
+                strcmp(mode, "rimworld-app") == 0 ||
+                strcmp(mode, "chrome-app") == 0);
 
   if (strcmp(mode, "unload") == 0) {
     long r = rtx_sys_poweroff(RTX_POWEROFF_UNLOAD_ONLY);
@@ -610,6 +707,12 @@ int main(int argc, char **argv) {
     snprintf(msg, sizeof(msg), "SYS_POWEROFF(0) returned rc=%ld", r);
     log_line("POWEROFF", msg);
     return 1;
+  }
+
+  if (strcmp(mode, "chrome") == 0 || strcmp(mode, "chrome-app") == 0) {
+    int rc = run_chrome();
+    log_line("DONE", rc == 0 ? "app rc=0" : "app rc!=0");
+    return rc == 0 ? 0 : 1;
   }
 
   check_dev_nodes();
@@ -690,11 +793,28 @@ int main(int argc, char **argv) {
     rc = run_probes();
   } else if (strcmp(mode, "hbrdp") == 0) {
     if (g_hbrdp_pid > 0) {
-      int st = 0;
-      waitpid(g_hbrdp_pid, &st, 0);
-      g_hbrdp_pid = -1;
-      unlink(HBRDP_LOCK_PATH);
-      rc = st;
+      for (;;) {
+        int st = 0;
+        int r = waitpid(g_hbrdp_pid, &st, 0);
+        if (r < 0) {
+          if (errno == EINTR)
+            continue;
+          rc = 1;
+          break;
+        }
+        if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+          g_hbrdp_pid = -1;
+          g_hbrdp_owned = 0;
+          unlink(HBRDP_LOCK_PATH);
+          rc = 0;
+          break;
+        }
+        restart_hbrdpd_after_exit(st);
+        if (g_hbrdp_pid <= 0) {
+          rc = 1;
+          break;
+        }
+      }
     } else {
       log_line("HBRDP", "hbrdp mode requested but hbrdpd binary missing");
       rc = 1;
@@ -703,6 +823,8 @@ int main(int argc, char **argv) {
     rc = run_rimworld();
   } else if (strcmp(mode, "cp2077") == 0 || strcmp(mode, "cp2077-app") == 0) {
     rc = run_cp2077();
+  } else if (strcmp(mode, "chrome") == 0 || strcmp(mode, "chrome-app") == 0) {
+    rc = run_chrome();
   } else if (strcmp(mode, "all") == 0) {
     rc = run_probes();
     if (rc == 0 && (file_exists("/NFS/RimWorldLinux") ||

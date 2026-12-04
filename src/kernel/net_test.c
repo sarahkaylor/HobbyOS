@@ -2,6 +2,8 @@
 
 #include "unit_test.h"
 #include "net.h"
+#include "dhcp.h"
+#include "virtio_net.h"
 #include "frame.h"
 #include "fs.h"
 #include "process.h"
@@ -1267,6 +1269,304 @@ static void test_net_nonblock_close_drain(void) {
   net_set_ip(0x0F02000Au, 0x00FFFFFFu, 0x0202000Au);
 }
 
+static void build_test_dhcp_reply(uint8_t *buf, uint32_t *out_len,
+                                  uint32_t srv_ip, uint32_t yiaddr,
+                                  uint32_t xid, const uint8_t chaddr[6],
+                                  const uint8_t *opts, uint32_t opts_len) {
+  uint32_t dhcp_len = 240u + opts_len;
+  uint32_t udp_len = (uint32_t)sizeof(struct udp_hdr) + dhcp_len;
+  uint32_t ip_len = (uint32_t)sizeof(struct ipv4_hdr) + udp_len;
+  for (uint32_t i = 0; i < ip_len; i++) buf[i] = 0;
+
+  struct ipv4_hdr *ip = (struct ipv4_hdr *)buf;
+  ip->version = 4;
+  ip->ihl = 5;
+  ip->total_len = htons((uint16_t)ip_len);
+  ip->ttl = 64;
+  ip->protocol = IP_PROTO_UDP;
+  ip->src_ip = srv_ip;
+  ip->dst_ip = 0xFFFFFFFFu;
+  ip->checksum = net_checksum(ip, sizeof(struct ipv4_hdr));
+
+  struct udp_hdr *udp = (struct udp_hdr *)(buf + sizeof(struct ipv4_hdr));
+  udp->src_port = htons(67);
+  udp->dst_port = htons(68);
+  udp->length = htons((uint16_t)udp_len);
+  udp->checksum = 0;
+
+  uint8_t *d = buf + sizeof(struct ipv4_hdr) + sizeof(struct udp_hdr);
+  d[0] = 2; /* BootReply */
+  d[1] = 1; /* Ethernet */
+  d[2] = 6; /* MAC len */
+  uint32_t xbe = htonl(xid);
+  d[4] = (uint8_t)(xbe & 0xFFu);
+  d[5] = (uint8_t)((xbe >> 8) & 0xFFu);
+  d[6] = (uint8_t)((xbe >> 16) & 0xFFu);
+  d[7] = (uint8_t)((xbe >> 24) & 0xFFu);
+  d[16] = (uint8_t)(yiaddr & 0xFFu);
+  d[17] = (uint8_t)((yiaddr >> 8) & 0xFFu);
+  d[18] = (uint8_t)((yiaddr >> 16) & 0xFFu);
+  d[19] = (uint8_t)((yiaddr >> 24) & 0xFFu);
+  for (int i = 0; i < 6; i++) d[28 + i] = chaddr[i];
+  d[236] = 0x63; d[237] = 0x82; d[238] = 0x53; d[239] = 0x63;
+  for (uint32_t i = 0; i < opts_len; i++) d[240u + i] = opts[i];
+  *out_len = ip_len;
+}
+
+static void test_net_long_uptime_standby_slab_fallback_dhcp(void) {
+  extern uint32_t net_test_syn_rcvd_seq(uint16_t local_port, uint16_t remote_port);
+  extern int net_test_rx_standby_count(void);
+  extern int net_test_free_slab_slots(void);
+  extern void net_test_expire_syn_rcvd(uint16_t local_port, uint64_t age_ms);
+  extern void net_test_set_tx_suppress(int on);
+  extern void net_test_set_max_contig_frames(uint32_t max_frames);
+  extern void dhcp_rx(uint8_t *packet, uint32_t len);
+  extern void dhcp_test_tick(uint64_t now_ms);
+  extern void dhcp_test_reset(int state, uint32_t xid, uint32_t cur_ip,
+                              uint32_t srv_ip, uint64_t lease_ms);
+  extern int dhcp_test_get_state(void);
+  extern uint64_t dhcp_test_get_lease_ms(void);
+  extern uint64_t dhcp_test_get_t1_ms(void);
+  extern uint64_t dhcp_test_get_t2_ms(void);
+
+  uart_puts("  Running test_net_long_uptime_standby_slab_fallback_dhcp...\n");
+  tests_run++;
+  net_test_set_tx_suppress(1);
+
+  int base_in_use = net_sockets_in_use();
+  int base_free = frame_free_count();
+  uint32_t local = 0x0F32A8C0u; /* 192.168.50.15 */
+  uint32_t peer  = 0x0232A8C0u; /* 192.168.50.2 */
+  net_set_ip(local, 0x00FFFFFFu, peer);
+
+  /* 1. rx_standby recycling across >24 aborted (RST) + timed-out SYN_RCVD PCBs */
+  struct socket_pcb *lp = net_socket_create(IP_PROTO_TCP);
+  ASSERT(lp != NULL);
+  EXPECT_EQ(net_socket_bind(lp, 0, 9310), 0);
+  EXPECT_EQ(net_socket_listen(lp, 4), 0);
+  int standby_init = net_test_rx_standby_count();
+  ASSERT(standby_init >= 4);
+
+  uint8_t pkt[256];
+  uint32_t plen = 0;
+  for (uint16_t i = 0; i < 12; i++) {
+    uint16_t sport = (uint16_t)(53000u + i);
+    build_remote_tcp_pkt(pkt, peer, local, sport, 9310, 1000u + i, 0,
+                         0x02, 65535, NULL, 0, NULL, 0, &plen);
+    net_rx_packet(pkt, plen);
+    uint32_t sseq = net_test_syn_rcvd_seq(9310, sport);
+    ASSERT(sseq != 0);
+    build_remote_tcp_pkt(pkt, peer, local, sport, 9310, 1001u + i, sseq,
+                         0x04, 0, NULL, 0, NULL, 0, &plen);
+    net_rx_packet(pkt, plen);
+  }
+  EXPECT_EQ(net_test_rx_standby_count(), standby_init);
+
+  for (uint16_t i = 0; i < 12; i++) {
+    uint16_t sport = (uint16_t)(53100u + i);
+    build_remote_tcp_pkt(pkt, peer, local, sport, 9310, 2000u + i, 0,
+                         0x02, 65535, NULL, 0, NULL, 0, &plen);
+    net_rx_packet(pkt, plen);
+    ASSERT(net_test_syn_rcvd_seq(9310, sport) != 0);
+    net_test_expire_syn_rcvd(9310, 10000u);
+    net_socket_tick_all();
+    EXPECT_EQ(net_test_syn_rcvd_seq(9310, sport), 0u);
+  }
+  EXPECT_EQ(net_test_rx_standby_count(), standby_init);
+
+  /* 25th inbound connection after 24 aborted/timed-out SYNs must still succeed */
+  build_remote_tcp_pkt(pkt, peer, local, 53200, 9310, 3000, 0,
+                       0x02, 65535, NULL, 0, NULL, 0, &plen);
+  net_rx_packet(pkt, plen);
+  uint32_t ok_seq = net_test_syn_rcvd_seq(9310, 53200);
+  ASSERT(ok_seq != 0);
+  build_remote_tcp_pkt(pkt, peer, local, 53200, 9310, 3001, ok_seq,
+                       0x10, 65535, NULL, 0, NULL, 0, &plen);
+  net_rx_packet(pkt, plen);
+  struct socket_pcb *acc = NULL;
+  EXPECT_EQ(net_socket_accept(lp, &acc), 0);
+  ASSERT(acc != NULL);
+
+  /* TCP keepalive sockopts + idle probe + timeout */
+  int one = 1, kidle = 2, kintvl = 1, kcnt = 2, vgot = 0, vlen = (int)sizeof(int);
+  EXPECT_EQ(net_socket_setsockopt(acc, K_SOL_SOCKET, 9 /* SO_KEEPALIVE */, &one, 4), 0);
+  EXPECT_EQ(net_socket_setsockopt(acc, K_IPPROTO_TCP, 4 /* TCP_KEEPIDLE */, &kidle, 4), 0);
+  EXPECT_EQ(net_socket_setsockopt(acc, K_IPPROTO_TCP, 5 /* TCP_KEEPINTVL */, &kintvl, 4), 0);
+  EXPECT_EQ(net_socket_setsockopt(acc, K_IPPROTO_TCP, 6 /* TCP_KEEPCNT */, &kcnt, 4), 0);
+  EXPECT_EQ(net_socket_getsockopt(acc, K_IPPROTO_TCP, 4, &vgot, &vlen), 0);
+  EXPECT_EQ(vgot, 2);
+  acc->tcp_last_rx_ms = timer_get_ms() - 3000u;
+  net_socket_tick(acc);
+  EXPECT_EQ(acc->tcp_ka_probes, 1u);
+  acc->tcp_ka_last_ms = timer_get_ms() - 1500u;
+  net_socket_tick(acc);
+  EXPECT_EQ(acc->tcp_ka_probes, 2u);
+  acc->tcp_ka_last_ms = timer_get_ms() - 1500u;
+  net_socket_tick(acc);
+  EXPECT_EQ(acc->state, SOCKET_CLOSED);
+  EXPECT_EQ(acc->connect_err, ETIMEDOUT);
+  net_socket_close(acc);
+  net_socket_close(lp);
+  EXPECT_EQ(net_sockets_in_use(), base_in_use);
+  EXPECT_EQ(frame_free_count(), base_free);
+
+  /* 2. ISR PCB slab reservation when exactly 16 live PCBs fill slab 0 */
+  int need_fill = 16 - ((base_in_use + 1) % 16);
+  if (need_fill == 16) need_fill = 0;
+  struct socket_pcb *fillers[16];
+  int nfill = 0;
+  for (int i = 0; i < need_fill; i++) {
+    fillers[i] = net_socket_create(IP_PROTO_UDP);
+    ASSERT(fillers[i] != NULL);
+    nfill++;
+  }
+  struct socket_pcb *lp2 = net_socket_create(IP_PROTO_TCP);
+  ASSERT(lp2 != NULL);
+  EXPECT_EQ(net_socket_bind(lp2, 0, 9311), 0);
+  EXPECT_EQ(net_socket_listen(lp2, 8), 0);
+  ASSERT(net_test_free_slab_slots() >= 16);
+
+  /* Two back-to-back remote handshakes succeed even while slab 0 is 16/16 full */
+  for (int r = 0; r < 2; r++) {
+    uint16_t sport = (uint16_t)(53300u + r);
+    build_remote_tcp_pkt(pkt, peer, local, sport, 9311, 4000u + (uint32_t)r, 0,
+                         0x02, 65535, NULL, 0, NULL, 0, &plen);
+    net_rx_packet(pkt, plen);
+    uint32_t sseq = net_test_syn_rcvd_seq(9311, sport);
+    ASSERT(sseq != 0);
+    build_remote_tcp_pkt(pkt, peer, local, sport, 9311, 4001u + (uint32_t)r, sseq,
+                         0x10, 65535, NULL, 0, NULL, 0, &plen);
+    net_rx_packet(pkt, plen);
+    struct socket_pcb *ch = NULL;
+    EXPECT_EQ(net_socket_accept(lp2, &ch), 0);
+    ASSERT(ch != NULL);
+    net_socket_close(ch);
+    /* Spare slab stays reserved while listener is active */
+    ASSERT(net_test_free_slab_slots() >= 16);
+  }
+  net_socket_close(lp2);
+  for (int i = 0; i < nfill; i++) net_socket_close(fillers[i]);
+  EXPECT_EQ(net_sockets_in_use(), base_in_use);
+  EXPECT_EQ(frame_free_count(), base_free);
+
+  /* 3. Contiguous buffer allocation fallback (hbrdpd 1 MiB SO_SNDBUF under fragmentation) */
+  net_test_set_max_contig_frames(4); /* max 16 KiB contiguous */
+  struct socket_pcb *lp3 = net_socket_create(IP_PROTO_TCP);
+  ASSERT(lp3 != NULL);
+  EXPECT_EQ(lp3->rx_buf_size, 16384u);
+  int big_snd = 1024 * 1024;
+  int big_rcv = 256 * 1024;
+  EXPECT_EQ(net_socket_setsockopt(lp3, K_SOL_SOCKET, 7 /* SO_SNDBUF */, &big_snd, 4), 0);
+  EXPECT_EQ(net_socket_setsockopt(lp3, K_SOL_SOCKET, 8 /* SO_RCVBUF */, &big_rcv, 4), 0);
+  EXPECT_EQ(net_socket_bind(lp3, 0, 9312), 0);
+  EXPECT_EQ(net_socket_listen(lp3, 4), 0);
+  ASSERT(net_test_rx_standby_count() >= 4);
+
+  build_remote_tcp_pkt(pkt, peer, local, 53400, 9312, 5000, 0,
+                       0x02, 65535, NULL, 0, NULL, 0, &plen);
+  net_rx_packet(pkt, plen);
+  uint32_t fseq = net_test_syn_rcvd_seq(9312, 53400);
+  ASSERT(fseq != 0);
+  build_remote_tcp_pkt(pkt, peer, local, 53400, 9312, 5001, fseq,
+                       0x10, 65535, NULL, 0, NULL, 0, &plen);
+  net_rx_packet(pkt, plen);
+  struct socket_pcb *fsp = NULL;
+  EXPECT_EQ(net_socket_accept(lp3, &fsp), 0);
+  ASSERT(fsp != NULL);
+  ASSERT(fsp->tx_buf != NULL);
+  EXPECT_EQ(fsp->tx_buf_size, 16384u);
+  EXPECT_EQ(net_socket_send(fsp, "hello", 5), 5);
+  build_remote_tcp_pkt(pkt, peer, local, 53400, 9312, 5001, fseq + 5u,
+                       0x10, 65535, NULL, 0, NULL, 0, &plen);
+  net_rx_packet(pkt, plen);
+  net_socket_close(fsp);
+  net_socket_close(lp3);
+  net_test_set_max_contig_frames(0);
+  EXPECT_EQ(net_sockets_in_use(), base_in_use);
+  EXPECT_EQ(frame_free_count(), base_free);
+
+  /* 4. DHCP hijack rejection (chaddr + BOUND state) & Option 51/58/59 + T1/T2 */
+  uint8_t my_mac[6], other_mac[6];
+  virtio_net_get_mac(my_mac);
+  for (int i = 0; i < 6; i++) other_mac[i] = my_mac[i];
+  other_mac[5] ^= 0x5Au;
+
+  uint8_t dhcp_pkt[600];
+  uint32_t dlen = 0;
+  uint32_t orig_ip = 0x0F02000Au;  /* 10.0.2.15 */
+  uint32_t srv_ip  = 0x0202000Au;  /* 10.0.2.2 */
+  uint32_t evil_ip = 0x6302000Au;  /* 10.0.2.99 */
+  uint32_t good_ip = 0x1402000Au;  /* 10.0.2.20 */
+  net_set_ip(orig_ip, 0x00FFFFFFu, srv_ip);
+
+  /* Mismatched chaddr must be ignored even in SELECTING with matching XID */
+  dhcp_test_reset(1 /* SELECTING */, 0xCAFEBABEu, orig_ip, srv_ip, 3600000ULL);
+  uint8_t offer_opts[] = { 53, 1, 2, 54, 4, 10, 0, 2, 2, 255 };
+  build_test_dhcp_reply(dhcp_pkt, &dlen, srv_ip, evil_ip, 0xCAFEBABEu,
+                        other_mac, offer_opts, sizeof(offer_opts));
+  dhcp_rx(dhcp_pkt, dlen);
+  EXPECT_EQ(dhcp_test_get_state(), 1);
+  EXPECT_EQ(net_get_ip(), orig_ip);
+
+  /* Unsolicited ACK/OFFER while BOUND must be ignored even with matching MAC+XID */
+  dhcp_test_reset(3 /* BOUND */, 0xCAFEBABEu, orig_ip, srv_ip, 3600000ULL);
+  uint8_t ack_evil_opts[] = { 53, 1, 5, 1, 4, 255, 255, 255, 0, 3, 4, 10, 0, 2, 2, 255 };
+  build_test_dhcp_reply(dhcp_pkt, &dlen, srv_ip, evil_ip, 0xCAFEBABEu,
+                        my_mac, ack_evil_opts, sizeof(ack_evil_opts));
+  dhcp_rx(dhcp_pkt, dlen);
+  EXPECT_EQ(dhcp_test_get_state(), 3);
+  EXPECT_EQ(net_get_ip(), orig_ip);
+
+  /* Valid ACK in REQUESTING parses Option 51/58/59 (3600s / 1800s / 3150s) */
+  dhcp_test_reset(2 /* REQUESTING */, 0x13572468u, orig_ip, srv_ip, 86400000ULL);
+  uint8_t ack_good_opts[] = {
+    53, 1, 5,
+    1, 4, 255, 255, 255, 0,
+    3, 4, 10, 0, 2, 2,
+    54, 4, 10, 0, 2, 2,
+    51, 4, 0, 0, 0x0E, 0x10, /* 3600s */
+    58, 4, 0, 0, 0x07, 0x08, /* 1800s */
+    59, 4, 0, 0, 0x0C, 0x4E, /* 3150s */
+    255
+  };
+  build_test_dhcp_reply(dhcp_pkt, &dlen, srv_ip, good_ip, 0x13572468u,
+                        my_mac, ack_good_opts, sizeof(ack_good_opts));
+  dhcp_rx(dhcp_pkt, dlen);
+  EXPECT_EQ(dhcp_test_get_state(), 3);
+  EXPECT_EQ(net_get_ip(), good_ip);
+  EXPECT_EQ(dhcp_test_get_lease_ms(), 3600000ULL);
+  EXPECT_EQ(dhcp_test_get_t1_ms(), 1800000ULL);
+  EXPECT_EQ(dhcp_test_get_t2_ms(), 3150000ULL);
+
+  /* Short lease (<60s) clamps to 60s and derives T1=30s, T2=52s; truncated opt safe */
+  dhcp_test_reset(4 /* RENEWING */, 0x24681357u, good_ip, srv_ip, 3600000ULL);
+  uint8_t ack_short_opts[] = {
+    53, 1, 5,
+    51, 4, 0, 0, 0, 10, /* 10s -> clamped to 60s */
+    99, 200             /* intentionally truncated option */
+  };
+  build_test_dhcp_reply(dhcp_pkt, &dlen, srv_ip, good_ip, 0x24681357u,
+                        my_mac, ack_short_opts, sizeof(ack_short_opts));
+  dhcp_rx(dhcp_pkt, dlen);
+  EXPECT_EQ(dhcp_test_get_state(), 3);
+  EXPECT_EQ(dhcp_test_get_lease_ms(), 60000ULL);
+  EXPECT_EQ(dhcp_test_get_t1_ms(), 30000ULL);
+  EXPECT_EQ(dhcp_test_get_t2_ms(), 52000ULL);
+
+  /* T1 -> RENEWING -> T2 -> REBINDING -> Expiry -> SELECTING transitions */
+  uint64_t t_base = timer_get_ms();
+  dhcp_test_tick(t_base + 31000ULL);
+  EXPECT_EQ(dhcp_test_get_state(), 4 /* RENEWING */);
+  dhcp_test_tick(t_base + 53000ULL);
+  EXPECT_EQ(dhcp_test_get_state(), 5 /* REBINDING */);
+  dhcp_test_tick(t_base + 61000ULL);
+  EXPECT_EQ(dhcp_test_get_state(), 1 /* SELECTING */);
+
+  EXPECT_EQ(frame_free_count(), base_free);
+  net_test_set_tx_suppress(0);
+  net_set_ip(0x0F02000Au, 0x00FFFFFFu, 0x0202000Au);
+}
+
 void net_test_suite(void) {
   uart_puts("Running net stack tests...\n");
   net_test();
@@ -1283,6 +1583,7 @@ void net_test_suite(void) {
   test_net_cc_reno_cubic_and_ooo();
   test_net_ipv6_ndp_icmpv6_dualstack();
   test_net_nonblock_close_drain();
+  test_net_long_uptime_standby_slab_fallback_dhcp();
 }
 
 #endif

@@ -605,6 +605,15 @@ PULSE_SOCK="$PULSE_DIR/native"
 ENV_FILE="$RUNTIME_DIR/hobbyos-session.env"
 ENV_TMP="$RUNTIME_DIR/hobbyos-session.env.tmp"
 CHILD_PIDS=()
+STOPPING=0
+SLEEP_PID=""
+HBRDP_MANAGED=0
+HBRDP_BIN=""
+HBRDP_DIR=""
+HBRDP_WWW=""
+HBRDP_HOME=""
+HBRDP_PID=""
+HBRDP_START_SEC=0
 
 log() {
   printf '[SERVICES] %s\n' "$*"
@@ -620,16 +629,39 @@ wait_path() {
   return 1
 }
 
+start_hbrdpd() {
+  [ -n "$HBRDP_BIN" ] || return 1
+  HBRDP_START_SEC="$SECONDS"
+  (
+    printf '%s\n' -900 > /proc/self/oom_score_adj 2>/dev/null || true
+    export DISPLAY="$DISPLAY" HOME="$HBRDP_HOME"
+    exec "$HBRDP_BIN" \
+      --http-port 8080 --https-port 8443 \
+      --auth-db "$HBRDP_DIR/auth.db" \
+      --www-dir "$HBRDP_WWW" \
+      >>/var/log/hobbyos-hbrdpd.log 2>&1
+  ) &
+  HBRDP_PID=$!
+  printf '%s\n' "$HBRDP_PID" > /run/hbrdpd.pid
+  log "hbrdpd ready (pid=$HBRDP_PID bin=$HBRDP_BIN www=$HBRDP_WWW http=8080 https=8443)"
+  return 0
+}
+
 cleanup() {
+  STOPPING=1
   log "stopping desktop services"
-  for pid in "${CHILD_PIDS[@]}"; do
+  [ -n "$SLEEP_PID" ] && kill -TERM "$SLEEP_PID" 2>/dev/null || true
+  [ -n "$HBRDP_PID" ] && kill -TERM "$HBRDP_PID" 2>/dev/null || true
+  for pid in ${CHILD_PIDS[@]+"${CHILD_PIDS[@]}"}; do
     kill -TERM "$pid" 2>/dev/null || true
   done
   sleep 0.2
-  for pid in "${CHILD_PIDS[@]}"; do
+  [ -n "$SLEEP_PID" ] && kill -KILL "$SLEEP_PID" 2>/dev/null || true
+  [ -n "$HBRDP_PID" ] && kill -KILL "$HBRDP_PID" 2>/dev/null || true
+  for pid in ${CHILD_PIDS[@]+"${CHILD_PIDS[@]}"}; do
     kill -KILL "$pid" 2>/dev/null || true
   done
-  rm -f /run/hbrdpd.pid
+  [ "$HBRDP_MANAGED" -ne 0 ] && rm -f /run/hbrdpd.pid
   exit 0
 }
 trap cleanup TERM INT HUP
@@ -703,16 +735,13 @@ if [ "${XSESS_NO_HBRDP:-0}" != "1" ]; then
           fi
         done
       fi
-      hbrdp_home="$(dirname "$hbrdp_dir")"
-      DISPLAY="$DISPLAY" HOME="$hbrdp_home" "$hbrdp_bin" \
-        --http-port 8080 --https-port 8443 \
-        --auth-db "$hbrdp_dir/auth.db" \
-        --www-dir "$hbrdp_www" \
-        >/var/log/hobbyos-hbrdpd.log 2>&1 &
-      hbrdp_pid=$!
-      printf '%s\n' "$hbrdp_pid" > /run/hbrdpd.pid
-      CHILD_PIDS+=("$hbrdp_pid")
-      log "hbrdpd ready (pid=$hbrdp_pid bin=$hbrdp_bin www=$hbrdp_www http=8080 https=8443)"
+      HBRDP_BIN="$hbrdp_bin"
+      HBRDP_DIR="$hbrdp_dir"
+      HBRDP_WWW="$hbrdp_www"
+      HBRDP_HOME="$(dirname "$hbrdp_dir")"
+      HBRDP_MANAGED=1
+      : > /var/log/hobbyos-hbrdpd.log
+      start_hbrdpd || true
     fi
   fi
 else
@@ -826,10 +855,40 @@ if [ "$STAY_ALIVE" -eq 0 ]; then
   exit 0
 fi
 
-# Supervise background services until SIGTERM from XSESSION.BIN
-while true; do
-  sleep 5 &
-  wait $! || true
+# Supervise background services (and restart hbrdpd on unexpected exit) until
+# SIGTERM from XSESSION.BIN. Avoids periodic idle fork churn.
+HBRDP_BACKOFF=2
+while [ "$STOPPING" -eq 0 ]; do
+  if [ "$HBRDP_MANAGED" -ne 0 ]; then
+    if [ -n "$HBRDP_PID" ]; then
+      wait "$HBRDP_PID"
+      hbrdp_rc=$?
+      [ "$STOPPING" -ne 0 ] && break
+      rm -f /run/hbrdpd.pid
+      uptime_sec=$((SECONDS - HBRDP_START_SEC))
+      if [ "$uptime_sec" -ge 60 ]; then
+        HBRDP_BACKOFF=2
+      fi
+      log "WARN: hbrdpd pid=$HBRDP_PID exited rc=$hbrdp_rc after ${uptime_sec}s; restarting in ${HBRDP_BACKOFF}s"
+      HBRDP_PID=""
+    fi
+    sleep "$HBRDP_BACKOFF" &
+    SLEEP_PID=$!
+    wait "$SLEEP_PID" || true
+    SLEEP_PID=""
+    [ "$STOPPING" -ne 0 ] && break
+    if [ "$HBRDP_BACKOFF" -lt 5 ]; then
+      HBRDP_BACKOFF=5
+    elif [ "$HBRDP_BACKOFF" -lt 10 ]; then
+      HBRDP_BACKOFF=10
+    fi
+    start_hbrdpd || true
+  else
+    sleep 3600 &
+    SLEEP_PID=$!
+    wait "$SLEEP_PID" || true
+    SLEEP_PID=""
+  fi
 done
 EOF
   chmod 0755 "$root/usr/local/libexec/hobbyos-session-services.sh"

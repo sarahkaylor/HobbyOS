@@ -57,4 +57,11 @@ size_t hbrdp_x11_get_clipboard(struct hbrdp_x11_bridge *b,
 /* FNV-1a 64-bit hash used for clipboard echo-loop suppression. */
 uint64_t hbrdp_clip_hash64(const void *data, size_t len);
 
+/* Compute bounded positive poll wait (ms) before next X11 reconnect attempt. */
+int hbrdp_x11_calc_retry_wait_ms(uint64_t next_retry_ms, uint64_t now_ms);
+
+/* Self-test verifying 16-bit X11 request sequence wraparound through 0.
+ * Returns 0 on success, -1 on failure. */
+int hbrdp_x11_selftest_seq_wrap(void);
+
 #endif /* HBRDP_X11_BRIDGE_H */

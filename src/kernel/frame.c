@@ -107,6 +107,12 @@ static uint32_t frame_hole_allocs_n; /* L75: frames handed out in the PCI hole *
 int frame_ext1_is_ram;             /* L75: extent 1 passed the RAM probe */
 static int block_used;      /* blocks currently claimed as whole units */
 static spinlock_t frame_lock;
+static frame_unpark_fn_t volatile frame_unpark_hook;
+static int frame_pretend_full; /* unit-test snapshot exhaustion guard */
+
+frame_unpark_fn_t frame_register_unpark_hook(frame_unpark_fn_t fn) {
+  return __atomic_exchange_n(&frame_unpark_hook, fn, __ATOMIC_ACQ_REL);
+}
 
 /* Lock-order & deadlock guard: pcache_evict_pages() takes pcache_lock (rank 58,
  * PROCESS class) and calls vm_object_page_is_mapped() -> vm_lock (rank 60, IRQ
@@ -451,10 +457,18 @@ uint64_t frame_alloc(void) {
       return res;
     }
 
-    /* Pool exhausted: discard cached units and retry.  blk_cache uses leaf
-       bucket locks; pcache_evict_pages takes pcache_lock (rank 58, PROCESS)
-       and vm_lock (rank 60), so it is strictly gated by frame_can_evict_pcache()
-       to prevent vm_lock -> pcache_lock -> vm_lock self-deadlock. */
+    /* Pool exhausted: first drain parked zero-pool frames (free spare RAM,
+       lock-safe outside frame_lock and non-IRQ), then discard cached units and
+       retry.  blk_cache uses leaf bucket locks; pcache_evict_pages takes
+       pcache_lock (rank 58, PROCESS) and vm_lock (rank 60), so it is strictly
+       gated by frame_can_evict_pcache() to prevent vm_lock -> pcache_lock ->
+       vm_lock self-deadlock. */
+    if (!lock_audit_in_irq() && !frame_pretend_full && frame_parked_count() > 0) {
+      frame_unpark_fn_t fn =
+          __atomic_load_n(&frame_unpark_hook, __ATOMIC_ACQUIRE);
+      if (fn && fn(64) > 0)
+        continue;
+    }
     uint64_t ev = blk_cache_evict_pages(64);
     if (ev == 0 && frame_can_evict_pcache())
       ev = pcache_evict_pages(64);
@@ -622,6 +636,7 @@ int frame_watch_count(void) { return frame_watch_hits; }
 uint64_t frame_alloc_contig(int n) {
   if (n <= 0 || (uint64_t)n > FRAME_TOTAL_FRAMES)
     return 0;
+  int unparked = 0;
   for (;;) {
     uint64_t flags = spinlock_acquire_irqsave(&frame_lock);
     uint32_t total = (uint32_t)FRAME_TOTAL_FRAMES;
@@ -675,13 +690,24 @@ uint64_t frame_alloc_contig(int n) {
     spinlock_release_irqrestore(&frame_lock, flags);
     if (res) {
       pfstat_frame_alloc(res); /* H7-fault: first frame of a 2 MiB chunk (n frames) */
+      if (vm_kswapd_maybe_wake)
+        vm_kswapd_maybe_wake();
       return res;
     }
 
-    /* Pool can't provide a contiguous run: evict up to `n` cached units
-       (frames go back to the pool) and retry; give up when no progress
-       (cache empty/not ready).  pcache_evict_pages is gated to avoid
-       lock-order inversion when called under vm_lock/proc_lock. */
+    /* Pool can't provide a contiguous run: first drain all parked zero-pool
+       frames once (they scatter across frame_bits[] and break contiguous runs),
+       then evict up to `n` cached units and retry; give up when no progress.
+       pcache_evict_pages is gated to avoid lock-order inversion under
+       vm_lock/proc_lock. */
+    if (!unparked && !lock_audit_in_irq() && !frame_pretend_full &&
+        frame_parked_count() > 0) {
+      unparked = 1;
+      frame_unpark_fn_t fn =
+          __atomic_load_n(&frame_unpark_hook, __ATOMIC_ACQUIRE);
+      if (fn && fn((uint64_t)-1) > 0)
+        continue;
+    }
     uint64_t ev = blk_cache_evict_pages((uint64_t)n);
     if (ev == 0 && frame_can_evict_pcache())
       ev = pcache_evict_pages((uint64_t)n);
@@ -698,6 +724,27 @@ int frame_total_count(void) { return (int)FRAME_TOTAL_FRAMES; }
    or not a fault topped a stash up in between. */
 static volatile int frame_parked;
 void frame_parked_add(int delta) { __atomic_fetch_add(&frame_parked, delta, __ATOMIC_RELAXED); }
+int frame_parked_count(void) {
+  int p = __atomic_load_n(&frame_parked, __ATOMIC_RELAXED);
+  return p > 0 ? p : 0;
+}
+
+int frame_bitmap_free_count(void) {
+  uint64_t flags = spinlock_acquire_irqsave(&frame_lock);
+  int real_free = (int)FRAME_TOTAL_FRAMES - frame_used;
+  if (real_free < 0)
+    real_free = 0;
+  int eff_free = real_free;
+  if (frame_soft_limit != 0) {
+    int cap_free = (frame_soft_limit > (uint64_t)frame_used)
+                       ? (int)(frame_soft_limit - (uint64_t)frame_used)
+                       : 0;
+    if (cap_free < eff_free)
+      eff_free = cap_free;
+  }
+  spinlock_release_irqrestore(&frame_lock, flags);
+  return eff_free;
+}
 
 int frame_used_count(void) {
   uint64_t flags = spinlock_acquire_irqsave(&frame_lock);
@@ -871,7 +918,16 @@ int frame_blocks_used_count(void) {
 int frame_reclaim_to_blocks(int want) {
   if (want <= 0)
     return 1;
+  int unparked = 0;
   while (frame_phys_block_free_count() < want) {
+    if (!unparked && !lock_audit_in_irq() && !frame_pretend_full &&
+        frame_parked_count() > 0) {
+      unparked = 1;
+      frame_unpark_fn_t fn =
+          __atomic_load_n(&frame_unpark_hook, __ATOMIC_ACQUIRE);
+      if (fn && fn((uint64_t)-1) > 0)
+        continue;
+    }
     uint64_t ev = blk_cache_evict_pages(FRAME_BLOCK_FRAMES);
     if (ev == 0 && frame_can_evict_pcache())
       ev = pcache_evict_pages(FRAME_BLOCK_FRAMES);
@@ -884,7 +940,16 @@ int frame_reclaim_to_blocks(int want) {
 int frame_reclaim_to_free_frames(int want) {
   if (want <= 0)
     return 1;
-  while (frame_free_count() < want) {
+  int unparked = 0;
+  while (frame_bitmap_free_count() < want) {
+    if (!unparked && !lock_audit_in_irq() && !frame_pretend_full &&
+        frame_parked_count() > 0) {
+      unparked = 1;
+      frame_unpark_fn_t fn =
+          __atomic_load_n(&frame_unpark_hook, __ATOMIC_ACQUIRE);
+      if (fn && fn((uint64_t)-1) > 0)
+        continue;
+    }
     uint64_t ev = blk_cache_evict_pages(1024);
     if (ev == 0 && frame_can_evict_pcache())
       ev = pcache_evict_pages(1024);
@@ -913,6 +978,7 @@ void frame_test_save_all(void) {
 
 void frame_test_pretend_full(void) {
   uint64_t flags = spinlock_acquire_irqsave(&frame_lock);
+  frame_pretend_full = 1;
   for (int i = 0; i < FRAME_WORDS; i++)
     frame_bits[i] = ~(uint64_t)0;
   /* H7-fault: frames parked in vm.c's stashes count as free; "full" means
@@ -928,6 +994,7 @@ void frame_test_restore_all(void) {
   frame_used = frame_test_snap_used;
   frame_hint = (uint32_t)frame_test_snap_hint;
   frame_soft_limit = frame_test_snap_soft_limit;
+  frame_pretend_full = 0;
   spinlock_release_irqrestore(&frame_lock, flags);
 }
 #endif /* KERNEL_MODE_UNIT_TEST */

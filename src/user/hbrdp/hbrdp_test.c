@@ -4,22 +4,38 @@
 #include "auth.h"
 #include "capture.h"
 #include "enc.h"
+#include "http_ws.h"
 #include "proto.h"
 #include "tls.h"
 #include "tls_prov.h"
 #include "x11_bridge.h"
 
+#include <arpa/inet.h>
 #include <assert.h>
+#include <errno.h>
 #include <math.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
+#include <mbedtls/ctr_drbg.h>
+#include <mbedtls/entropy.h>
+#include <mbedtls/net_sockets.h>
+#include <mbedtls/ssl.h>
 #include <mbedtls/x509_crt.h>
 #include <turbojpeg.h>
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
 #define CHECK(cond, msg) do { \
   if (!(cond)) { \
@@ -771,6 +787,479 @@ static int test_chrome_full_window_diff_and_parallel_mjpeg(void) {
   return 0;
 }
 
+static int test_x11_wraparound_and_retry(void) {
+  printf("[test] X11 bridge 16-bit seq wraparound & retry wait monotonicity...\n");
+  CHECK(hbrdp_x11_calc_retry_wait_ms(1000, 1000) == 100, "retry wait equal -> 100ms");
+  CHECK(hbrdp_x11_calc_retry_wait_ms(999, 1000) == 100, "retry wait past -> 100ms (no underflow)");
+  CHECK(hbrdp_x11_calc_retry_wait_ms(0, 1000000) == 100, "retry wait zero vs large now -> 100ms");
+  CHECK(hbrdp_x11_calc_retry_wait_ms(1001, 1000) == 1, "retry wait +1ms -> 1ms");
+  CHECK(hbrdp_x11_calc_retry_wait_ms(1250, 1000) == 250, "retry wait +250ms -> 250ms");
+  CHECK(hbrdp_x11_calc_retry_wait_ms(9000, 1000) == 500, "retry wait clamped to 500ms");
+  CHECK(hbrdp_x11_selftest_seq_wrap() == 0, "X11 16-bit seq wrap 0xFFFF -> 0 -> 1 succeeds");
+  return 0;
+}
+
+static int connect_loopback(uint16_t port) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return -1;
+  struct sockaddr_in sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sin_family = AF_INET;
+  sa.sin_port = htons(port);
+  sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+static int send_all_fd(int fd, const void *buf, size_t len) {
+  const uint8_t *p = (const uint8_t *)buf;
+  size_t off = 0;
+  while (off < len) {
+    ssize_t w = send(fd, p + off, len - off, MSG_NOSIGNAL);
+    if (w > 0) {
+      off += (size_t)w;
+      continue;
+    }
+    if (w < 0 && errno == EINTR) continue;
+    return -1;
+  }
+  return 0;
+}
+
+static int ws_handshake_loopback(uint16_t port, const char *sid,
+                                 uint8_t *extra_buf, size_t extra_cap,
+                                 size_t *extra_len_out) {
+  if (extra_len_out) *extra_len_out = 0;
+  int fd = connect_loopback(port);
+  if (fd < 0) return -1;
+
+  char req[512];
+  int n = snprintf(req, sizeof(req),
+                   "GET /ws HTTP/1.1\r\n"
+                   "Host: 127.0.0.1:%u\r\n"
+                   "Upgrade: websocket\r\n"
+                   "Connection: Upgrade\r\n"
+                   "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                   "Sec-WebSocket-Version: 13\r\n"
+                   "Cookie: hbrdp_sid=%s\r\n\r\n",
+                   (unsigned)port, sid);
+  if (n <= 0 || send_all_fd(fd, req, (size_t)n) != 0) {
+    close(fd);
+    return -1;
+  }
+
+  char resp[2048];
+  size_t rlen = 0;
+  char *hdr_end = NULL;
+  uint64_t dl = now_us() + 2000000ull;
+  while (now_us() < dl && rlen + 1 < sizeof(resp)) {
+    struct pollfd pfd = { .fd = fd, .events = POLLIN };
+    int pr = poll(&pfd, 1, 100);
+    if (pr <= 0) continue;
+    ssize_t r = recv(fd, resp + rlen, sizeof(resp) - 1 - rlen, 0);
+    if (r <= 0) {
+      close(fd);
+      return -1;
+    }
+    rlen += (size_t)r;
+    resp[rlen] = '\0';
+    hdr_end = strstr(resp, "\r\n\r\n");
+    if (hdr_end) break;
+  }
+  if (!hdr_end || strstr(resp, " 101 ") == NULL) {
+    close(fd);
+    return -1;
+  }
+  size_t hdr_bytes = (size_t)((hdr_end + 4) - resp);
+  if (rlen > hdr_bytes && extra_buf && extra_len_out) {
+    size_t rem = rlen - hdr_bytes;
+    if (rem > extra_cap) rem = extra_cap;
+    memcpy(extra_buf, resp + hdr_bytes, rem);
+    *extra_len_out = rem;
+  }
+  return fd;
+}
+
+static int ws_send_masked_ctrl_or_bin(int fd, uint8_t opcode,
+                                      const uint8_t *payload, size_t len) {
+  if (len > 125) return -1;
+  uint8_t frame[131];
+  const uint8_t mask[4] = { 0x37, 0xFA, 0x21, 0x3D };
+  frame[0] = (uint8_t)(0x80u | (opcode & 0x0fu));
+  frame[1] = (uint8_t)(0x80u | (uint8_t)len);
+  memcpy(frame + 2, mask, 4);
+  for (size_t i = 0; i < len; i++)
+    frame[6 + i] = payload[i] ^ mask[i & 3u];
+  return send_all_fd(fd, frame, 6 + len);
+}
+
+/* Parse complete unmasked server WS frames from buf[0..*len]; calls back on
+ * Ping (0x09) and detects Close (0x08). */
+static void ws_consume_server_frames(int fd, uint8_t *buf, size_t *len,
+                                     int reply_pong, int *got_ping,
+                                     int *got_close) {
+  size_t pos = 0;
+  while (*len - pos >= 2) {
+    const uint8_t *f = buf + pos;
+    uint8_t op = f[0] & 0x0fu;
+    uint64_t plen = f[1] & 0x7fu;
+    size_t hlen = 2;
+    if (plen == 126) {
+      if (*len - pos < 4) break;
+      plen = ((uint64_t)f[2] << 8) | f[3];
+      hlen = 4;
+    } else if (plen == 127) {
+      if (*len - pos < 10) break;
+      plen = 0;
+      for (int i = 0; i < 8; i++) plen = (plen << 8) | f[2 + i];
+      hlen = 10;
+    }
+    if (*len - pos < hlen + (size_t)plen) break;
+    const uint8_t *pay = f + hlen;
+    if (op == 0x09) {
+      *got_ping = 1;
+      if (reply_pong && plen <= 125)
+        (void)ws_send_masked_ctrl_or_bin(fd, 0x0A, pay, (size_t)plen);
+    } else if (op == 0x08) {
+      *got_close = 1;
+    }
+    pos += hlen + (size_t)plen;
+  }
+  if (pos > 0) {
+    if (pos < *len) memmove(buf, buf + pos, *len - pos);
+    *len -= pos;
+  }
+}
+
+struct tls_client_arg {
+  uint16_t port;
+  int      ok;
+};
+
+static void *tls_concurrent_client_fn(void *arg) {
+  struct tls_client_arg *a = (struct tls_client_arg *)arg;
+  a->ok = 0;
+
+  mbedtls_net_context net;
+  mbedtls_ssl_context ssl;
+  mbedtls_ssl_config conf;
+  mbedtls_entropy_context entropy;
+  mbedtls_ctr_drbg_context drbg;
+  mbedtls_net_init(&net);
+  mbedtls_ssl_init(&ssl);
+  mbedtls_ssl_config_init(&conf);
+  mbedtls_entropy_init(&entropy);
+  mbedtls_ctr_drbg_init(&drbg);
+
+  char port_s[16];
+  snprintf(port_s, sizeof(port_s), "%u", (unsigned)a->port);
+  const char *pers = "hbrdp_test_tls_cli";
+  if (mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy,
+                            (const unsigned char *)pers, strlen(pers)) != 0)
+    goto cleanup;
+  if (mbedtls_net_connect(&net, "127.0.0.1", port_s, MBEDTLS_NET_PROTO_TCP) != 0)
+    goto cleanup;
+  if (mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT,
+                                  MBEDTLS_SSL_TRANSPORT_STREAM,
+                                  MBEDTLS_SSL_PRESET_DEFAULT) != 0)
+    goto cleanup;
+  mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_NONE);
+  mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
+  if (mbedtls_ssl_setup(&ssl, &conf) != 0)
+    goto cleanup;
+  mbedtls_ssl_set_bio(&ssl, &net, mbedtls_net_send, mbedtls_net_recv, NULL);
+
+  int ret;
+  while ((ret = mbedtls_ssl_handshake(&ssl)) != 0) {
+    if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE)
+      goto cleanup;
+  }
+
+  const char *req = "GET /api/auth/status HTTP/1.1\r\n"
+                    "Host: localhost\r\nConnection: close\r\n\r\n";
+  size_t off = 0, req_len = strlen(req);
+  while (off < req_len) {
+    ret = mbedtls_ssl_write(&ssl, (const unsigned char *)req + off, req_len - off);
+    if (ret > 0) off += (size_t)ret;
+    else if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE)
+      goto cleanup;
+  }
+
+  char resp[1024];
+  size_t rlen = 0;
+  while (rlen + 1 < sizeof(resp)) {
+    ret = mbedtls_ssl_read(&ssl, (unsigned char *)resp + rlen,
+                           sizeof(resp) - 1 - rlen);
+    if (ret > 0) {
+      rlen += (size_t)ret;
+    } else if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) {
+      continue;
+    } else {
+      break;
+    }
+  }
+  resp[rlen] = '\0';
+  if (strstr(resp, "200 OK") != NULL && strstr(resp, "\"initialized\":true") != NULL)
+    a->ok = 1;
+
+cleanup:
+  mbedtls_ssl_close_notify(&ssl);
+  mbedtls_net_free(&net);
+  mbedtls_ssl_free(&ssl);
+  mbedtls_ssl_config_free(&conf);
+  mbedtls_ctr_drbg_free(&drbg);
+  mbedtls_entropy_free(&entropy);
+  return NULL;
+}
+
+static int test_http_ws_hardening(void) {
+  printf("[test] HTTP slowloris deadline, WS RX ping/evict, WS TX stall + IDR rate limit, slot reuse, concurrent TLS...\n");
+  signal(SIGPIPE, SIG_IGN);
+
+  char db_path[160], tls_dir[160];
+  snprintf(db_path, sizeof(db_path), "/tmp/hbrdp_hard_auth_%ld.db", (long)getpid());
+  snprintf(tls_dir, sizeof(tls_dir), "/tmp/hbrdp_hard_tls_%ld", (long)getpid());
+  unlink(db_path);
+
+  CHECK(hbrdp_auth_init(db_path) == 0, "hardening auth_init");
+  char sid[HBRDP_SID_HEX_LEN + 1];
+  CHECK(hbrdp_auth_setup("tester", "hardening-pass", sid, sizeof(sid)) == HBRDP_AUTH_OK,
+        "hardening auth_setup");
+
+  struct hbrdp_cap_cfg ccfg = {
+    .mock_mode = 1,
+    .mock_width = 640,
+    .mock_height = 360,
+    .mock_fps = 60,
+  };
+  struct hbrdp_cap_ctx *cap = hbrdp_cap_open(&ccfg);
+  CHECK(cap != NULL, "hardening mock cap open");
+
+  uint16_t http_port = (uint16_t)(19100 + (getpid() % 1000));
+  uint16_t https_port = (uint16_t)(20100 + (getpid() % 1000));
+
+  struct hbrdp_srv_cfg scfg;
+  memset(&scfg, 0, sizeof(scfg));
+  scfg.http_port = http_port;
+  scfg.https_port = https_port;
+  scfg.www_dir = "/tmp";
+  scfg.tls_cfg.tls_dir = tls_dir;
+  scfg.tls_cfg.https_port = https_port;
+  scfg.cap = cap;
+  scfg.target_fps = 60;
+  scfg.bitrate_mbps = 10;
+  scfg.http_hdr_timeout_ms = 250;
+  scfg.ws_ping_idle_ms = 120;
+  scfg.ws_rx_timeout_ms = 380;
+  scfg.ws_tx_stall_ms = 300;
+
+  struct hbrdp_srv *srv = hbrdp_srv_start(&scfg);
+  CHECK(srv != NULL, "hardening hbrdp_srv_start");
+
+  /* 1. Slowloris total HTTP header deadline */
+  {
+    int fd = connect_loopback(http_port);
+    CHECK(fd >= 0, "slowloris connect");
+    const char *pfx = "GET /api/auth/status HTTP/1.1\r\nX-Slow: ";
+    CHECK(send_all_fd(fd, pfx, strlen(pfx)) == 0, "slowloris initial send");
+    uint64_t t0 = now_us();
+    int closed_by_srv = 0;
+    while (now_us() - t0 < 1500000ull) {
+      struct pollfd pfd = { .fd = fd, .events = POLLIN };
+      if (poll(&pfd, 1, 40) > 0) {
+        char tmp[64];
+        ssize_t r = recv(fd, tmp, sizeof(tmp), 0);
+        if (r <= 0) {
+          closed_by_srv = 1;
+          break;
+        }
+      }
+      if (send(fd, "a", 1, MSG_NOSIGNAL) <= 0) {
+        closed_by_srv = 1;
+        break;
+      }
+    }
+    uint64_t elapsed_ms = (now_us() - t0) / 1000ull;
+    close(fd);
+    CHECK(closed_by_srv == 1, "slowloris connection closed by total header deadline");
+    CHECK(elapsed_ms < 1200ull, "slowloris closed promptly");
+    for (int i = 0; i < 40 && hbrdp_srv_active_conns(srv) > 0; i++)
+      usleep(25000);
+    CHECK(hbrdp_srv_active_conns(srv) == 0, "active_conns returned to 0 after slowloris");
+  }
+
+  /* 2. WS RX liveness: server Ping + Pong keepalive + silent peer eviction */
+  {
+    uint8_t buf_a[4096], buf_d[4096];
+    size_t len_a = 0, len_d = 0;
+    int fd_alive = ws_handshake_loopback(http_port, sid, buf_a, sizeof(buf_a), &len_a);
+    int fd_dead  = ws_handshake_loopback(http_port, sid, buf_d, sizeof(buf_d), &len_d);
+    CHECK(fd_alive >= 0 && fd_dead >= 0, "ws liveness handshakes");
+
+    struct hbrdp_c2s_hello hello = {
+      .type = HBRDP_C2S_CLIENT_HELLO,
+      .pref_codec = HBRDP_CODEC_H264_ANNEXB,
+      .target_fps = 60,
+      .max_bitrate_mbps = 10,
+      .caps = HBRDP_CAP_WEBCODECS,
+    };
+    CHECK(ws_send_masked_ctrl_or_bin(fd_alive, 0x02, (const uint8_t *)&hello, sizeof(hello)) == 0,
+          "send hello alive");
+    CHECK(ws_send_masked_ctrl_or_bin(fd_dead, 0x02, (const uint8_t *)&hello, sizeof(hello)) == 0,
+          "send hello dead");
+
+    int got_ping_a = 0, got_close_a = 0;
+    int got_ping_d = 0, got_close_d = 0;
+    int dead_closed = 0, alive_closed = 0;
+    uint64_t t0 = now_us();
+    while (now_us() - t0 < 1200000ull) {
+      ws_consume_server_frames(fd_alive, buf_a, &len_a, 1, &got_ping_a, &got_close_a);
+      ws_consume_server_frames(fd_dead, buf_d, &len_d, 0, &got_ping_d, &got_close_d);
+      if (dead_closed && got_ping_a && (now_us() - t0) >= 600000ull)
+        break;
+      struct pollfd pfds[2] = {
+        { .fd = alive_closed ? -1 : fd_alive, .events = POLLIN },
+        { .fd = dead_closed  ? -1 : fd_dead,  .events = POLLIN },
+      };
+      int pr = poll(pfds, 2, 20);
+      if (pr > 0) {
+        if (!alive_closed && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+          ssize_t r = recv(fd_alive, buf_a + len_a, sizeof(buf_a) - len_a, 0);
+          if (r <= 0) alive_closed = 1;
+          else len_a += (size_t)r;
+        }
+        if (!dead_closed && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+          ssize_t r = recv(fd_dead, buf_d + len_d, sizeof(buf_d) - len_d, 0);
+          if (r <= 0) dead_closed = 1;
+          else len_d += (size_t)r;
+        }
+      }
+    }
+    CHECK(got_ping_d == 1, "silent ws peer received server RFC6455 Ping");
+    CHECK(dead_closed == 1, "silent ws peer evicted after rx timeout");
+    CHECK(got_ping_a == 1 && !alive_closed && !got_close_a,
+          "pong-replying ws peer stayed connected past rx timeout");
+    for (int i = 0; i < 40 && hbrdp_srv_num_clients(srv) != 1; i++)
+      usleep(25000);
+    CHECK(hbrdp_srv_num_clients(srv) == 1, "exactly 1 live ws client remains");
+    close(fd_alive);
+    close(fd_dead);
+    for (int i = 0; i < 40 && hbrdp_srv_num_clients(srv) != 0; i++)
+      usleep(25000);
+    CHECK(hbrdp_srv_num_clients(srv) == 0, "all ws clients cleaned up");
+  }
+
+  /* 3. WS TX stall eviction + drop_force_idr rate-limiting */
+  {
+    int fd_stall = ws_handshake_loopback(http_port, sid, NULL, 0, NULL);
+    CHECK(fd_stall >= 0, "tx stall ws handshake");
+    int small_rcv = 4096;
+    (void)setsockopt(fd_stall, SOL_SOCKET, SO_RCVBUF, &small_rcv, sizeof(small_rcv));
+
+    struct hbrdp_c2s_hello hello = {
+      .type = HBRDP_C2S_CLIENT_HELLO,
+      .pref_codec = HBRDP_CODEC_H264_ANNEXB,
+      .target_fps = 60,
+      .max_bitrate_mbps = 10,
+      .caps = HBRDP_CAP_WEBCODECS,
+    };
+    CHECK(ws_send_masked_ctrl_or_bin(fd_stall, 0x02, (const uint8_t *)&hello, sizeof(hello)) == 0,
+          "send hello stall");
+    usleep(40000); /* let server ingest CLIENT_HELLO */
+
+    /* Drain initial CLIENT_HELLO force_idr before measuring drop-induced IDRs. */
+    int want_h264 = 0, want_mjpeg = 0, force_idr = 0;
+    (void)hbrdp_srv_active_codecs(srv, &want_h264, &want_mjpeg, &force_idr, NULL, NULL);
+
+    const uint32_t frame_sz = 512u * 1024u;
+    uint8_t *big = calloc(1, frame_sz);
+    CHECK(big != NULL, "alloc stall frame");
+
+    uint64_t t0 = now_us();
+    uint64_t last_pong_us = t0;
+    uint32_t seq = 1;
+    int idr_triggers = 0;
+    int broadcasts = 0;
+    while (now_us() - t0 < 3000000ull && hbrdp_srv_num_clients(srv) > 0) {
+      /* Keep RX alive via periodic Pong so ONLY TX stall can trigger eviction. */
+      uint64_t cur = now_us();
+      if (cur - last_pong_us >= 100000ull) {
+        (void)ws_send_masked_ctrl_or_bin(fd_stall, 0x0A, NULL, 0);
+        last_pong_us = cur;
+      }
+      uint8_t flags = (seq == 1) ? HBRDP_FLAG_KEYFRAME : 0;
+      hbrdp_srv_broadcast_frame(srv, HBRDP_CODEC_H264_ANNEXB,
+                                flags, seq, 640, 360, cur, big, frame_sz);
+      seq++;
+      broadcasts++;
+      force_idr = 0;
+      (void)hbrdp_srv_active_codecs(srv, &want_h264, &want_mjpeg, &force_idr, NULL, NULL);
+      if (force_idr) idr_triggers++;
+      usleep(10000);
+    }
+    free(big);
+    close(fd_stall);
+    CHECK(hbrdp_srv_num_clients(srv) == 0, "tx-stalled ws client evicted cleanly");
+    CHECK(idr_triggers <= 6 && (broadcasts < 10 || idr_triggers < broadcasts / 2),
+          "drop_force_idr rate-limited / suppressed during TX stall");
+  }
+
+  /* 4. Rapid WS slot-reuse safety across >16 connections (3-phase teardown) */
+  {
+    uint8_t dummy[256];
+    memset(dummy, 0xAB, sizeof(dummy));
+    for (int round = 0; round < 24; round++) {
+      int fd = ws_handshake_loopback(http_port, sid, NULL, 0, NULL);
+      CHECK(fd >= 0, "slot reuse handshake");
+      hbrdp_srv_broadcast_frame(srv, HBRDP_CODEC_MJPEG_SLICES, HBRDP_FLAG_KEYFRAME,
+                                (uint32_t)(100 + round), 640, 360, now_us(),
+                                dummy, sizeof(dummy));
+      close(fd);
+    }
+    for (int i = 0; i < 80 && (hbrdp_srv_num_clients(srv) > 0 ||
+                               hbrdp_srv_active_conns(srv) > 0); i++) {
+      usleep(25000);
+    }
+    CHECK(hbrdp_srv_num_clients(srv) == 0, "zero ws clients after 24 rapid reconnects");
+    CHECK(hbrdp_srv_active_conns(srv) == 0, "zero active conns after 24 rapid reconnects");
+  }
+
+  /* 5. Concurrent TLS handshakes (verifies mbedTLS pthread locking) */
+  {
+    pthread_t thrs[4];
+    struct tls_client_arg args[4];
+    for (int i = 0; i < 4; i++) {
+      args[i].port = https_port;
+      args[i].ok = 0;
+      CHECK(pthread_create(&thrs[i], NULL, tls_concurrent_client_fn, &args[i]) == 0,
+            "spawn tls client thread");
+    }
+    for (int i = 0; i < 4; i++) {
+      pthread_join(thrs[i], NULL);
+      CHECK(args[i].ok == 1, "concurrent TLS handshake + HTTPS GET succeeded");
+    }
+    for (int i = 0; i < 40 && hbrdp_srv_active_conns(srv) > 0; i++)
+      usleep(25000);
+    CHECK(hbrdp_srv_active_conns(srv) == 0, "active_conns returned to 0 after TLS burst");
+  }
+
+  hbrdp_srv_stop(srv);
+  hbrdp_cap_close(cap);
+  hbrdp_auth_shutdown();
+
+  char p[220];
+  snprintf(p, sizeof(p), "%s/ca.crt", tls_dir); unlink(p);
+  snprintf(p, sizeof(p), "%s/ca.key", tls_dir); unlink(p);
+  snprintf(p, sizeof(p), "%s/server.crt", tls_dir); unlink(p);
+  snprintf(p, sizeof(p), "%s/server.key", tls_dir); unlink(p);
+  rmdir(tls_dir);
+  unlink(db_path);
+  return 0;
+}
+
 int main(void) {
   if (test_proto_layout() != 0) return 1;
   if (test_auth_lifecycle() != 0) return 1;
@@ -781,6 +1270,8 @@ int main(void) {
   if (test_tls_provisioning() != 0) return 1;
   if (test_qol_clipboard_and_resize() != 0) return 1;
   if (test_audio_resampler_and_opus() != 0) return 1;
+  if (test_x11_wraparound_and_retry() != 0) return 1;
+  if (test_http_ws_hardening() != 0) return 1;
   printf("ALL hbrdp_test CHECKS PASSED\n");
   return 0;
 }
