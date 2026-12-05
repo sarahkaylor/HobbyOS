@@ -9,7 +9,7 @@
 #define _CURSES_H_
 #endif
 
-/* curses.h — the HobbyOS curses shim for ported ncurses programs.
+/* hb_curses.h — the HobbyOS curses shim for ported ncurses programs.
  *
  * The sysroot has no ncurses (and no terminfo); this header + hb_curses.c
  * give ported full-screen programs a working subset of the ncurses API on

@@ -15,7 +15,8 @@
 # Key encodings are exactly what the desktop forwards (key_payload() in
 # src/user/desktop.c): CSI arrows, CSI H/F, CSI 5~/6~/2~/3~, CSI 11~..24~
 # for F1-F12, CSI Z for Shift+Tab, BS for Backspace, CR for Enter (translated
-# to NL by patches/curses/0001).
+# sent as LF by the desktop and turned into CR when nonl() is active
+# (patches/ncurses/0001).
 hbterm|hobyos|HobbyOS desktop terminal,
 	am, msgr, xenl, xon,
 	cols#80, it#8, lines#24, vt#3,

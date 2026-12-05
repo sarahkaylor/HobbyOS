@@ -1,0 +1,15 @@
+--- a/ncurses/base/lib_getch.c
++++ b/ncurses/base/lib_getch.c
+@@ -647,6 +647,12 @@
+      */
+     if ((ch == '\r') && IsNl(sp))
+ 	ch = '\n';
++    else if ((ch == '\n') && !IsNl(sp))
++	/* HobbyOS: the desktop terminal has no line discipline and sends LF
++	 * for Enter.  A real terminal sends CR, which nonl() passes through;
++	 * translate here so programs that call nonl() (nano) see the Enter
++	 * key the ncurses contract promises. */
++	ch = '\r';
+ 
+     /* Strip 8th-bit if so desired.  We do this only for characters that
+      * are in the range 128-255, to provide compatibility with terminals

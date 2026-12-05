@@ -10,7 +10,7 @@
  * against a captured byte stream without a desktop.
  */
 
-#include "curses.h"
+#include "hb_curses.h"
 
 #ifdef HOST_TEST
 #include <string.h>

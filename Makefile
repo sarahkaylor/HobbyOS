@@ -929,11 +929,11 @@ SED_CORE_NAMES = sed compile debug execute mbcs regexp utils
 SED_GNULIB_NAMES = acl-errno-valid acl-internal basename-lgpl c-ctype c-strcasecmp c-strncasecmp close-stream closeout copy-acl dfa dirname-lgpl exitfail get-permissions localcharset localeinfo obstack progname qcopy-acl qset-acl quotearg set-acl set-permissions strverscmp version-etc version-etc-fsf xalloc-die xmalloc
 SED_OBJS = $(addprefix $(OBJ_DIR)/sed_,$(addsuffix .o,$(SED_CORE_NAMES))) $(addprefix $(OBJ_DIR)/sedg_,$(addsuffix .o,$(SED_GNULIB_NAMES)))
 # GNU nano 8.7 port: the editor's own sources (byte-identical to upstream
-# except two HobbyOS-marked touch points) plus the curses shim that renders
-# it into a desktop terminal window.  src/user/nano/curses.h documents the
-# wire protocol; src/user/nano/config.h pins the port's feature set.
+# except two HobbyOS-marked touch points), now built against the real
+# ncursesw port (stage curses) instead of the old local shim.  The shim
+# (src/user/nano/hb_curses.h + hb_curses.c) still serves xcrypt.
 NANO_SRC_NAMES = browser chars color cut files global help history move nano prompt rcfile search text utils winio
-NANO_OBJS = $(addprefix $(OBJ_DIR)/nano_,$(addsuffix .o,$(NANO_SRC_NAMES))) $(OBJ_DIR)/nano_hb_curses.o
+NANO_OBJS = $(addprefix $(OBJ_DIR)/nano_,$(addsuffix .o,$(NANO_SRC_NAMES)))
 NANO_BIN = $(OBJ_DIR)/nano.bin
 XCRYPT_BIN = $(OBJ_DIR)/xcrypt.bin
 # Compact NES emulator (GB-035): HobbyOS shell (main.c) + pure-C core (nes.c).
@@ -2076,19 +2076,21 @@ $(GTK_BIN): $(OBJ_DIR)/gtk_demo.o $(OBJ_DIR)/libc.a $(GTK_STAMP)
 # --- GNU nano 8.7 (multi-object port; objects named nano_*) -------------
 # -DHAVE_CONFIG_H + -Isrc/user/nano make the port's pinned config.h the one
 # weirdness: nano's definitions.h includes <config.h> only when told to.
-$(OBJ_DIR)/nano_%.o: src/user/nano/%.c src/user/nano/config.h src/user/nano/revision.h src/user/nano/curses.h src/user/nano/*.h $(USER_HDRS)
+$(OBJ_DIR)/nano_%.o: src/user/nano/%.c src/user/nano/config.h src/user/nano/revision.h src/user/nano/*.h $(USER_HDRS) | $(CURSES_STAMP)
 	@mkdir -p $(OBJ_DIR)
-	$(CC) $(USER_CFLAGS) -Isrc/user/nano -DHAVE_CONFIG_H -c $< -o $@
+	$(CC) $(USER_CFLAGS) -I$(CURSES_PREFIX)/include/ncursesw -I$(CURSES_PREFIX)/include -Isrc/user/nano -DHAVE_CONFIG_H -c $< -o $@
 
-$(NANO_BIN): $(NANO_OBJS) $(OBJ_DIR)/libc.a
-	$(LD) -T src/user/linker.ld -e _start -o $(OBJ_DIR)/nano.elf $(NANO_OBJS) $(OBJ_DIR)/libc.a
+$(NANO_BIN): $(NANO_OBJS) $(OBJ_DIR)/libc.a $(CURSES_STAMP)
+	$(LD) -T src/user/linker.ld -e _start -o $(OBJ_DIR)/nano.elf \
+	  --start-group $(NANO_OBJS) $(CURSES_PREFIX)/lib/libncursesw.a \
+	  $(CURSES_PREFIX)/lib/libtinfow.a $(OBJ_DIR)/libc.a --end-group
 	$(OBJCOPY) -O binary $(OBJ_DIR)/nano.elf $(NANO_BIN)
 
 # --- xcrypt: the roguelike on the curses port (GB-036) -------------------
 # An original compact roguelike rendered through hb_curses.c (the curses
 # shim nano ships), tiling as a desktop terminal window.  Board logic is
 # host-testable (src/host/xcrypt_test.c).  Links the curses shim + libc.a.
-$(OBJ_DIR)/xcrypt.o: src/user/rogue/xcrypt.c src/user/nano/curses.h $(USER_HDRS)
+$(OBJ_DIR)/xcrypt.o: src/user/rogue/xcrypt.c src/user/nano/hb_curses.h $(USER_HDRS)
 	@mkdir -p $(OBJ_DIR)
 	$(CC) $(USER_CFLAGS) -Isrc/user/nano -c $< -o $@
 $(XCRYPT_BIN): $(OBJ_DIR)/xcrypt.o $(OBJ_DIR)/nano_hb_curses.o $(OBJ_DIR)/libc.a
@@ -3857,14 +3859,14 @@ $(NANO_TERM_TEST): obj/host_nano_term_test.o obj/nano_hb_curses_host.o obj/host_
 	$(HOST_CC) -o $@ $^
 
 # The shim compiled for the host (the port's own file, host build).
-obj/nano_hb_curses_host.o: src/user/nano/hb_curses.c src/user/nano/curses.h
+obj/nano_hb_curses_host.o: src/user/nano/hb_curses.c src/user/nano/hb_curses.h
 	@mkdir -p obj
 	$(HOST_CC) $(HOST_CFLAGS) -Isrc/user/nano -c $< -o $@
 
 # xcrypt: the roguelike on the curses port -- the board logic (dungeon gen,
 # move, mob AI, combat, pickup, victory) driven directly, no curses needed.
 XCRYPT_TEST = xcrypt_test_host
-obj/host_xcrypt_test.o: src/host/xcrypt_test.c src/user/rogue/xcrypt.c src/user/nano/curses.h src/user_include/*.h
+obj/host_xcrypt_test.o: src/host/xcrypt_test.c src/user/rogue/xcrypt.c src/user/nano/hb_curses.h src/user_include/*.h
 	@mkdir -p obj
 	$(HOST_CC) $(HOST_CFLAGS) -Isrc/user/nano -Isrc/user_include -DHOST_TEST -c $< -o $@
 $(XCRYPT_TEST): obj/host_xcrypt_test.o obj/nano_hb_curses_host.o obj/host_compat.o

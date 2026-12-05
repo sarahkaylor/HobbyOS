@@ -26,7 +26,7 @@ extern "C" {
    * A window is a line-oriented text tail by default.  An app that wants a
    * character-addressed surface -- a full-screen "curses" program such as
    * the ported nano -- opts in by printing the OSC message ESC ] V 1 ~ (see
-   * src/user/nano/curses.h for the whole protocol).  The desktop then
+   * src/user/nano/hb_curses.h for the whole protocol).  The desktop then
    * interprets that window's output as ANSI (cursor addressing, SGR
    * attributes, erases) and paints a character grid instead of the tail,
    * and answers with ESC ] S <rows>;<cols> ~ so the program learns the

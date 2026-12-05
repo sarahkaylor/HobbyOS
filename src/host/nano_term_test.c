@@ -29,7 +29,7 @@
 #include "../user_include/graphics/graphics.h"
 #include "../user_include/graphics/window.h"
 #include "../user_include/graphics/desktop_damage.h"
-#include "../user/nano/curses.h"
+#include "../user/nano/hb_curses.h"
 
 extern void wm_init(void);
 extern void wm_remove_window(int id);

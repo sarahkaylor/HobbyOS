@@ -100,10 +100,10 @@
 /* #undef HAVE_FUNLOCKFILE */
 
 /* Curse extensions the shim does not implement: keep the feature off. */
-/* #undef HAVE_NCURSES_H */
-/* #undef HAVE_KEY_DEFINED */
-/* #undef HAVE_SET_ESCDELAY */
-/* #undef HAVE_USE_DEFAULT_COLORS */
+#define HAVE_NCURSES_H 1
+#define HAVE_KEY_DEFINED 1
+#define HAVE_SET_ESCDELAY 1
+#define HAVE_USE_DEFAULT_COLORS 1
 
 /* No file(1)/libmagic, no gettext. */
 /* #undef HAVE_MAGIC_H */

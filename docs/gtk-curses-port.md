@@ -26,10 +26,17 @@ archive set is cyclic.
   `/TERMINFO/h/hbterm` (HobbyOS ncurses has no hashed database support).
 - `TERM=hbterm` is exported by `src/user/x11sess/xsession.c` for every desktop
   child, so menu-launched programs inherit it.
-- Two ncurses patches: CR is always translated to LF (no line discipline on
-  HobbyOS), and an empty `TERM` defaults to `hbterm`.
+- Three ncurses patches: an empty `TERM` defaults to `hbterm`; TIOCGWINSZ
+  works without `isatty()`; and because the desktop terminal sends LF for
+  Enter (there is no line discipline), `nonl()` programs see CR — the
+  contract a real terminal provides.  This last one is what lets nano's
+  `^M`/Enter key binding fire.
 - Programs run in the desktop terminal through `HBHOST.BIN <PROG>` (the menu's
   "All programs" entries do exactly this) or via `/XSTART.TXT`.
+- The GNU nano 8.7 port now builds against this ncurses (`NANO_OBJS` no
+  longer carries the local shim) and links `libncursesw.a`/`libtinfow.a`.
+  The old shim (`src/user/nano/hb_curses.[ch]`) remains only for the xcrypt
+  roguelike and its host test.
 - Terminal size comes from the `ESC ] V 1 ~` / `ESC ] S <rows>;<cols> ~`
   handshake implemented by `src/libc/src/ioctl.c` and
   `src/user/graphics/window.c`; a reflow re-sends the message and ncurses

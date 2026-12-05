@@ -26,9 +26,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
-#ifdef __linux__
-#include <sys/ioctl.h>
-#endif
+#include <sys/ioctl.h>   /* TIOCGWINSZ: the desktop-surface probe below */
 #ifdef ENABLE_UTF8
 #include <langinfo.h>
 #endif
@@ -1727,6 +1725,18 @@ void process_a_keystroke(void)
 #endif
 }
 
+/* HobbyOS: standard input is a pipe to the desktop, so isatty() is always
+ * FALSE here.  ncurses' initscr() asks the window for its size through
+ * TIOCGWINSZ, whose libc handler performs the ESC ]V/]S handshake and caches
+ * the reply; a successful re-query therefore means a real terminal surface
+ * answered, exactly what the old curses shim's hb_term_is_terminal() said. */
+static int have_terminal_surface(void)
+{
+	struct winsize w;
+	return ioctl(STDIN_FILENO, TIOCGWINSZ, &w) == 0 &&
+	       w.ws_col > 0 && w.ws_row > 0;
+}
+
 int main(int argc, char **argv)
 {
 	int stdin_flags, optchr;
@@ -2619,11 +2629,7 @@ int main(int argc, char **argv)
 	UNSET(NOREAD_MODE);
 
 	/* Nano is a hands-on editor -- it needs a keyboard. */
-	/* HobbyOS: standard input is a pipe to the desktop, so isatty() is
-	 * always FALSE here; ask the curses shim instead, which knows whether
-	 * it got a real terminal surface from the desktop (the ESC ] S
-	 * handshake in initscr()). */
-	if (!hb_term_is_terminal())
+	if (!have_terminal_surface())
 		die(_("Standard input is not a terminal\n"));
 
 	/* If no filenames were given, or all of them were invalid things like

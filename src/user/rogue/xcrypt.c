@@ -1,6 +1,7 @@
 /*
  * XCRYPT — a compact roguelike for HobbyOS, rendered through the curses
- * port (src/user/nano/curses.h + hb_curses.c, the same shim nano uses).
+ * port (src/user/nano/hb_curses.h + hb_curses.c, the shim nano used before
+ * its ncurses port; xcrypt still rides it).
  *
  * An original (clean-room, MIT) dungeon crawl in the classic 1980s roguelike
  * genre (Rogue/Hack lineage, Brian would approve): a procedural dungeon,
@@ -22,7 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "curses.h"
+#include "hb_curses.h"
 
 /* ---- dungeon dimensions (a fixed 40x18 map) --------------------------- */
 
