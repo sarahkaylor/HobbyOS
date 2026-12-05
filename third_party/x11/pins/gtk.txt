@@ -1,0 +1,15 @@
+# gtk stage pins (lane gtk).  Format: <tarball> <source>
+# GTK 3.24.43 + its dependency closure, all built static into the HobbyOS
+# sysroot prefix.  Versions are the last stable releases of each line
+# (GLib 2.80 is the last branch that builds without libsysprof-capture;
+# Pango 1.52 is GTK3's own minimum line; GTK 3.24.43 is the final 3.24).
+pcre2-10.44.tar.gz          https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.44/pcre2-10.44.tar.gz
+libffi-3.4.6.tar.gz         https://github.com/libffi/libffi/releases/download/v3.4.6/libffi-3.4.6.tar.gz
+glib-2.80.5.tar.xz          https://download.gnome.org/sources/glib/2.80/glib-2.80.5.tar.xz
+harfbuzz-8.5.0.tar.xz       https://github.com/harfbuzz/harfbuzz/releases/download/8.5.0/harfbuzz-8.5.0.tar.xz
+cairo-1.18.0.tar.gz         https://gitlab.freedesktop.org/cairo/cairo/-/archive/1.18.0/cairo-1.18.0.tar.gz
+pango-1.52.2.tar.xz         https://download.gnome.org/sources/pango/1.52/pango-1.52.2.tar.xz
+gdk-pixbuf-2.42.12.tar.xz   https://download.gnome.org/sources/gdk-pixbuf/2.42/gdk-pixbuf-2.42.12.tar.xz
+atk-2.38.0.tar.xz           https://download.gnome.org/sources/atk/2.38/atk-2.38.0.tar.xz
+libepoxy-1.5.10.tar.gz      https://github.com/anholt/libepoxy/archive/refs/tags/1.5.10.tar.gz
+gtk+-3.24.43.tar.xz         https://download.gnome.org/sources/gtk+/3.24/gtk+-3.24.43.tar.xz

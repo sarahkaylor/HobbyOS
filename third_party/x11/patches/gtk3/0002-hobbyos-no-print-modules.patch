@@ -1,0 +1,19 @@
+--- gtorig2/modules/printbackends/meson.build	2026-12-04 19:08:53
++++ gtnew2/modules/printbackends/meson.build	2026-12-04 19:09:20
+@@ -15,6 +15,16 @@
+   endif
+ endforeach
+ 
++# HobbyOS: no shared print-backend modules (the port has no dlopen-able
++# module path or CUPS/LPR stack).  Printing APIs stay compiled in and
++# return "no backend"; skip the subdirectory without the 'file' requirement.
++if host_machine.system() == 'hobbyos'
++  print_backends = []
++  disabled_print_backends = []
++  cdata.set_quoted('GTK_PRINT_BACKENDS', '')  # no loadable backends
++  subdir_done()
++endif
++
+ print_strict_deps = true
+ if get_option('print_backends') == 'auto'
+   enabled_print_backends = auto_print_backends

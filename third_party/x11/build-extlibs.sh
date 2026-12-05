@@ -22,6 +22,7 @@ _ex_xcursor()    {
   hb_autotools libXcursor libXcursor-1.2.3.tar.xz -- \
     --with-icondir=/X11/ICONS --with-cursorpath=/X11/ICONS
 }
+_ex_xi()        { hb_autotools libXi libXi-1.8.2.tar.xz -- --enable-malloc0returnsnull=no; }
 _ex_xrandr()     { hb_autotools libXrandr    libXrandr-1.5.5.tar.xz    -- --enable-malloc0returnsnull=no; }
 _ex_xinerama()   { hb_autotools libXinerama  libXinerama-1.1.6.tar.xz  -- --enable-malloc0returnsnull=no; }
 _ex_xres()       { hb_autotools libXres      libXres-1.2.3.tar.xz      -- --enable-malloc0returnsnull=no; }
@@ -170,6 +171,7 @@ stage_extlibs() {
   _ex_xrandr
   _ex_xinerama
   _ex_xres
+  _ex_xi
   _ex_xpm
   _ex_jpeg
   _ex_expat

@@ -866,3 +866,29 @@ int sched_get_priority_max(int policy) {
 }
 
 #endif /* !HOST_TEST */
+
+/* ---- scheduling/affinity _np pair (glib's g_get_num_processors) ---------
+ * HobbyOS's scheduler has no affinity mask; accept the calls (a zeroed
+ * mask reads as "all CPUs") instead of failing glib's CPU-count probe. */
+int pthread_getaffinity_np(pthread_t thread, size_t cpusetsize,
+                           cpu_set_t *cpuset) {
+  (void)thread;
+  if (cpuset && cpusetsize) memset(cpuset, 0, cpusetsize);
+  return 0;
+}
+
+int pthread_setaffinity_np(pthread_t thread, size_t cpusetsize,
+                           const cpu_set_t *cpuset) {
+  (void)thread;
+  (void)cpusetsize;
+  (void)cpuset;
+  return 0;
+}
+
+/* glib's g_cond_impl_new asks for the monotonic clock; the sysroot's
+ * condvar already times out on CLOCK_MONOTONIC, so accept any clock id. */
+int pthread_condattr_setclock(pthread_condattr_t *attr, clockid_t clock_id) {
+  (void)attr;
+  (void)clock_id;
+  return 0;
+}

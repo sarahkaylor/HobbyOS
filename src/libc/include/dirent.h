@@ -24,6 +24,9 @@ extern "C" {
   DIR *opendir(const char *name);
   struct dirent *readdir(DIR *dirp);
   int closedir(DIR *dirp);
+  void rewinddir(DIR *dirp);
+  DIR *fdopendir(int fd);
+  int dirfd(DIR *dirp);
 
 #ifdef __cplusplus
 }

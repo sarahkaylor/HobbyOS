@@ -26,6 +26,7 @@
 #define sigfillset hb_sigfillset
 #define sigaddset hb_sigaddset
 #define sigdelset hb_sigdelset
+#define sigismember hb_sigismember
 #define sigprocmask hb_sigprocmask
 #define alarm hb_alarm
 #define pthread_sigmask hb_pthread_sigmask
@@ -215,6 +216,16 @@ int sigdelset(sigset_t *set, int signum) {
   }
   set->__bits[signum / 64] &= ~(1ul << (signum % 64));
   return 0;
+}
+
+/* POSIX: 1 when signum is in the set, 0 when it is not, -1/EINVAL when the
+ * signal number is invalid (ncurses' SIGTSTP handling asks this). */
+int sigismember(const sigset_t *set, int signum) {
+  if (signum <= 0 || signum >= MAX_SIG) {
+    errno = EINVAL;
+    return -1;
+  }
+  return (set->__bits[signum / 64] & (1ul << (signum % 64))) ? 1 : 0;
 }
 
 int sigprocmask(int how, const sigset_t *set, sigset_t *oldset) {

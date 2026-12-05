@@ -46,8 +46,20 @@ extern "C" {
 
   /* DNS over UDP without EDNS0: 512-byte messages, 255-octet names. */
 #define RESOLV_QUERY_MAX 512
+  /* set by the libc resolver (inet.c/nameser.c) */
+  extern int h_errno;
+
 #define RESOLV_NAME_MAX  256
 #define INET_ADDRSTRLEN  16
+
+  /* glibc's resolver error codes (h_errno).  The libc's <resolv.h> carries
+   * the same set for third-party code; this copy keeps in-tree sources that
+   * include this header (which comes first on the userland include path)
+   * compiling against the classic names. */
+#define HOST_NOT_FOUND 1
+#define TRY_AGAIN      2
+#define NO_RECOVERY    3
+#define NO_DATA        4
 
   /* IPv4 address value from dotted-quad octets, wire order in memory. */
 #define RESOLV_IP4(a, b, c, d)                                               \

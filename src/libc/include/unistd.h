@@ -42,6 +42,9 @@ extern "C" {
   int unlink(const char *path);
   int isatty(int fd);
   int getpagesize(void);
+  /* creat(2): open(path, O_CREAT|O_WRONLY|O_TRUNC, mode). */
+  int creat(const char *path, mode_t mode);
+  int faccessat(int dirfd, const char *path, int mode, int flags);
   unsigned int sleep(unsigned int seconds);
   int usleep(unsigned int useconds);
 
@@ -64,6 +67,8 @@ extern "C" {
   pid_t setsid(void);
   unsigned int alarm(unsigned int seconds);
   int fchown(int fd, uid_t owner, gid_t group);
+  int chown(const char *path, uid_t owner, gid_t group);
+  int lchown(const char *path, uid_t owner, gid_t group);
   /* Linux-shaped variadic raw-syscall dispatcher (src/libc/src/syscall.c):
    * syscall(number, ...) forwards up to 6 pointer-width args to the trap. */
   long syscall(long number, ...);
@@ -120,6 +125,7 @@ extern "C" {
   /* Phase 3 (posix.md): process identity + exec. */
   int getpid(void);
   int getppid(void);
+  pid_t fork(void);
   int execv(const char *path, char *const argv[]);
   int execve(const char *path, char *const argv[], char *const envp[]);
   /* P6.3: bare-name search through $PATH ("/" when unset; see stdlib.c). */

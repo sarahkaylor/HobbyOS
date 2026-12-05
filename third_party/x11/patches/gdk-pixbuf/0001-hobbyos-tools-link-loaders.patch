@@ -1,0 +1,13 @@
+--- gporig/gdk-pixbuf/meson.build	2024-05-14 21:15:41
++++ gpnew/gdk-pixbuf/meson.build	2026-12-04 18:53:09
+@@ -339,7 +339,9 @@
+ 
+   bin = executable(bin_name, bin_source,
+                    gdkpixbuf_enum_h,
+-                   dependencies: gdk_pixbuf_deps + [ gdkpixbuf_dep ],
++                   # static build: the builtin PNG/JPEG loaders live in
++                   # libgdk_pixbuf-2.0.a, so the tools need their deps too.
++                   dependencies: loaders_deps + gdk_pixbuf_deps + [ gdkpixbuf_dep ],
+                    include_directories: [ root_inc, gdk_pixbuf_inc ],
+                    c_args: common_cflags + gdk_pixbuf_cflags,
+                    install: true)

@@ -60,6 +60,13 @@ extern "C" {
 
   FILE *fopen(const char *path, const char *mode);
   FILE *freopen(const char *path, const char *mode, FILE *stream);
+  /* unlocked stdio (this libc has no per-FILE locks; the "unlocked"
+   * variants are the normal ones) */
+  int getc_unlocked(FILE *stream);
+  int putc_unlocked(int c, FILE *stream);
+  void flockfile(FILE *stream);
+  void funlockfile(FILE *stream);
+  int ftrylockfile(FILE *stream);
   FILE *fdopen(int fd, const char *mode);
   int fclose(FILE *stream);
   size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream);

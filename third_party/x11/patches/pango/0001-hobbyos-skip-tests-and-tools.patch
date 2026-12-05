@@ -1,0 +1,19 @@
+--- porig/meson.build	2024-03-31 04:58:26
++++ pnew/meson.build	2026-12-04 18:52:05
+@@ -541,10 +541,12 @@
+ pango_inc = include_directories('pango')
+ 
+ subdir('pango')
+-subdir('utils')
+-subdir('examples')
+-subdir('tests')
+-subdir('tools')
++if not meson.is_cross_build()
++  subdir('utils')
++  subdir('examples')
++  subdir('tests')
++  subdir('tools')
++endif
+ 
+ if get_option('gtk_doc')
+   subdir('docs')

@@ -3,7 +3,11 @@
 #include <stdlib.h>
 #include <errno.h>
 #include <stdint.h>
+#include <stdarg.h>
+#include <fcntl.h>
+#include <stdio.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include "syscall.h"
 
 /* HobbyOS sysroot: dirent — directory iteration over the kernel's read_dir
@@ -153,6 +157,108 @@ int closedir(DIR *dirp) {
   return 0;
 }
 
+/* POSIX: restart the listing at its first entry.  HobbyOS's DIR is an
+ * index over SYS_READ_DIR, so this is just a counter reset (gdir/gnulib
+ * savedir call it when re-reading a directory). */
+/* fdopendir: the HobbyOS DIR is a path cursor, not an fd; no fd-to-path
+ * mapping exists, so this is ENOSYS (glib falls back to opendir when its
+ * 'enumerate by fd' attempt fails). */
+DIR *fdopendir(int fd) {
+  (void)fd;
+  errno = ENOSYS;
+  return NULL;
+}
+
+/* ---- dirfd()/openat()/fstatat()/faccessat() ---------------------------
+ * The kernel has no directory fds, so dirfd() registers the DIR's path and
+ * returns a pseudo descriptor (HB_DIRFD_BASE + slot).  *at() calls with an
+ * absolute path or AT_FDCWD go straight through; a pseudo fd joins
+ * "<dir>/<path>".  IceWM and GLib both rely on this shape.
+ */
+#define AT_FDCWD_CONST (-100)
+#define HB_DIRFD_BASE 0x4000
+#define HB_DIRFD_SLOTS 64
+
+struct hb_dir_view { char *path; int index; };  /* == struct __ho_DIR head */
+
+static char *g_dirpaths[HB_DIRFD_SLOTS];
+static int g_dirnext;
+
+int dirfd(DIR *d) {
+  const char *p;
+  int i, s;
+  if (!d) { errno = EINVAL; return -1; }
+  p = ((struct hb_dir_view *)d)->path;
+  if (!p) { errno = EINVAL; return -1; }
+  for (i = 0; i < HB_DIRFD_SLOTS; i++)
+    if (g_dirpaths[i] && strcmp(g_dirpaths[i], p) == 0)
+      return HB_DIRFD_BASE + i;
+  s = g_dirnext;
+  g_dirnext = (g_dirnext + 1) % HB_DIRFD_SLOTS;
+  free(g_dirpaths[s]);
+  g_dirpaths[s] = malloc(strlen(p) + 1);
+  if (!g_dirpaths[s]) { errno = ENOMEM; return -1; }
+  strcpy(g_dirpaths[s], p);
+  return HB_DIRFD_BASE + s;
+}
+
+static const char *hb_dir_resolve(int fd, const char *path, char *buf,
+                                  size_t n) {
+  size_t dl;
+  int slash, s;
+  if (!path) { errno = EFAULT; return NULL; }
+  if (path[0] == '/' || fd == AT_FDCWD_CONST) return path;
+  s = fd - HB_DIRFD_BASE;
+  if (s < 0 || s >= HB_DIRFD_SLOTS || !g_dirpaths[s]) { errno = EBADF; return NULL; }
+  dl = strlen(g_dirpaths[s]);
+  slash = dl > 0 && g_dirpaths[s][dl - 1] == '/';
+  if ((size_t)snprintf(buf, n, "%s%s%s", g_dirpaths[s], slash ? "" : "/",
+                       path) >= n) {
+    errno = ENAMETOOLONG;
+    return NULL;
+  }
+  return buf;
+}
+
+int openat(int fd, const char *path, int flags, ...) {
+  char buf[1024];
+  int mode = 0;
+  const char *p;
+  if (flags & 0100 /* O_CREAT */) {
+    va_list ap;
+    va_start(ap, flags);
+    mode = va_arg(ap, int);
+    va_end(ap);
+  }
+  p = hb_dir_resolve(fd, path, buf, sizeof buf);
+  return p ? open(p, flags, mode) : -1;
+}
+
+int fstatat(int fd, const char *path, struct stat *st, int flags) {
+  char buf[1024];
+  const char *p;
+  (void)flags;
+  p = hb_dir_resolve(fd, path, buf, sizeof buf);
+  return p ? stat(p, st) : -1;
+}
+
+int faccessat(int fd, const char *path, int mode, int flags) {
+  char buf[1024];
+  struct stat st;
+  const char *p;
+  (void)flags;
+  p = hb_dir_resolve(fd, path, buf, sizeof buf);
+  if (!p) return -1;
+  if (mode == 0 /* F_OK */ || stat(p, &st) == 0) return 0;
+  return -1;
+}
+
+void rewinddir(DIR *dirp) {
+  if (!dirp) return;
+  dirp->index = 0;
+  memset(&dirp->ent, 0, sizeof dirp->ent);
+}
+
 #else /* HOST_TEST */
 
 DIR *opendir(const char *name) {
@@ -172,5 +278,7 @@ int closedir(DIR *dirp) {
   errno = ENOSYS;
   return -1;
 }
+
+void rewinddir(DIR *dirp) { (void)dirp; }
 
 #endif /* HOST_TEST */

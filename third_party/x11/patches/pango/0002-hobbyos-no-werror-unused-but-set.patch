@@ -1,0 +1,11 @@
+--- porig2/meson.build	2026-12-04 19:06:19
++++ pnew2/meson.build	2026-12-04 19:06:20
+@@ -136,7 +136,7 @@
+     '-Werror=int-to-pointer-cast',
+     '-Werror=empty-body',
+     '-Werror=write-strings',
+-    '-Werror=unused-but-set-variable',
++    '-Wno-unused-but-set-variable',  # clang 23: fires on Pango's class-init macros
+     '-Wundef', # FIXME: https://bugzilla.gnome.org/show_bug.cgi?id=792481
+   ]
+ 

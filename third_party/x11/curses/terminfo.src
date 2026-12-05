@@ -1,0 +1,38 @@
+# terminfo.src -- the HobbyOS terminal description.
+#
+# Compiled at disk-build time into /TERMINFO/h/hbterm (and into the prefix's
+# share/terminfo for host-side inspection).  ncurses' setupterm() reads it for
+# TERM=hbterm, the name the ncurses port defaults to when the environment is
+# empty (patches/curses/0002) and the name XSESSION exports.
+#
+# The target is the desktop's terminal-mode grid (src/user/graphics/window.c,
+# term_handle_csi): cursor addressing, ED/EL modes 0/1/2, SGR 0/1/4/7 and
+# 22/24/27, DECTCEM, and deferred autowrap.  It has no colors, no scroll
+# regions, no insert/delete and no reverse index, so those capabilities are
+# deliberately absent -- ncurses then redraws instead of emitting unsupported
+# sequences.
+#
+# Key encodings are exactly what the desktop forwards (key_payload() in
+# src/user/desktop.c): CSI arrows, CSI H/F, CSI 5~/6~/2~/3~, CSI 11~..24~
+# for F1-F12, CSI Z for Shift+Tab, BS for Backspace, CR for Enter (translated
+# to NL by patches/curses/0001).
+hbterm|hobyos|HobbyOS desktop terminal,
+	am, msgr, xenl, xon,
+	cols#80, it#8, lines#24, vt#3,
+	bel=^G, cr=\r, cud1=\n, ind=\n,
+	cub1=\b, cuf1=\E[C, cuu1=\E[A,
+	home=\E[H,
+	clear=\E[H\E[2J,
+	el=\E[K, el1=\E[1K, ed=\E[J, ed1=\E[1J,
+	cup=\E[%i%p1%d;%p2%dH,
+	sgr0=\E[0m, smso=\E[7m, rmso=\E[0m,
+	smul=\E[4m, rmul=\E[0m, bold=\E[1m, rev=\E[7m,
+	civis=\E[?25l, cnorm=\E[?25h,
+	smkx=\E[?1h\E=, rmkx=\E[?1l\E>,
+	kbs=\b, kcbt=\E[Z,
+	kcuu1=\E[A, kcud1=\E[B, kcuf1=\E[C, kcub1=\E[D,
+	khome=\E[H, kend=\E[F,
+	kpp=\E[5~, knp=\E[6~, kich1=\E[2~, kdch1=\E[3~,
+	kf1=\E[11~, kf2=\E[12~, kf3=\E[13~, kf4=\E[14~, kf5=\E[15~,
+	kf6=\E[17~, kf7=\E[18~, kf8=\E[19~, kf9=\E[20~, kf10=\E[21~,
+	kf11=\E[23~, kf12=\E[24~,

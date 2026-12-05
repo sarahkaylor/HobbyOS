@@ -7,6 +7,7 @@ libXcursor-1.2.3.tar.xz     https://www.x.org/archive/individual/lib/libXcursor-
 libXrandr-1.5.5.tar.xz      https://www.x.org/archive/individual/lib/libXrandr-1.5.5.tar.xz
 libXinerama-1.1.6.tar.xz    https://www.x.org/archive/individual/lib/libXinerama-1.1.6.tar.xz
 libXres-1.2.3.tar.xz        https://www.x.org/archive/individual/lib/libXres-1.2.3.tar.xz
+libXi-1.8.2.tar.xz          https://www.x.org/archive/individual/lib/libXi-1.8.2.tar.xz
 libXpm-3.5.20.tar.xz        https://www.x.org/archive/individual/lib/libXpm-3.5.20.tar.xz
 libjpeg-turbo-3.1.0.tar.gz  vendored:third_party/libjpeg-turbo-3.1.0/libjpeg-turbo-3.1.0.tar.gz
 expat-2.9.0.tar.xz          https://github.com/libexpat/libexpat/releases/download/R_2_9_0/expat-2.9.0.tar.xz

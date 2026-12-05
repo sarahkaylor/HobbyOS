@@ -158,6 +158,8 @@ extern "C" {
 
   /* declared-only (link error if referenced) */
   double acos(double x);
+  void sincos(double x, double *sinp, double *cosp);
+  void sincosf(float x, float *sinp, float *cosp);
   float acosf(float x);
   long double acosl(long double x);
   float asinf(float x);

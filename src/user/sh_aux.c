@@ -35,13 +35,7 @@ static long hb_syscall(long num, long a0, long a1, long a2) {
 }
 #endif
 
-int dup(int fd) {
-  return (int)hb_syscall(SYS_DUP, fd, 0, 0);
-}
-
-int dup2(int oldfd, int newfd) {
-  return (int)hb_syscall(SYS_DUP2, oldfd, newfd, 0);
-}
+/* dup/dup2 now live in libc.c (user_libc.o) for every link. */
 
 int atoi(const char *s) {
   int v = 0, sign = 1;

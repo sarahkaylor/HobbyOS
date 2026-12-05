@@ -1,0 +1,26 @@
+--- gp1/meson.build	2026-12-04 18:05:33
++++ gbase/meson.build	2026-12-04 18:05:32
+@@ -2227,6 +2227,14 @@
+ # proxy-libintl subproject.
+ # FIXME: glib-gettext.m4 has much more checks to detect broken/uncompatible
+ # implementations. This could be extended if issues are found in some platforms.
++libintl_deps = []
++have_bind_textdomain_codeset = true
++
++if host_system == 'hobbyos'
++  # HobbyOS: the sysroot libc implements identity gettext
++  # (src/libc/src/libintl.c), so there is no libintl to find and
++  # no proxy-libintl subproject to build.
++else
+ libintl_deps = []
+ libintl_prefix = '#include <libintl.h>'
+ libintl = dependency('intl', required: false)
+@@ -2265,6 +2273,8 @@
+   assert(libintl.type_name() == 'internal')
+   libintl_deps = [libintl]
+   have_bind_textdomain_codeset = true  # proxy-libintl supports it
++endif
++
+ endif
+ 
+ glib_conf.set('HAVE_BIND_TEXTDOMAIN_CODESET', have_bind_textdomain_codeset)

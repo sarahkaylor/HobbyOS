@@ -88,6 +88,35 @@ extern "C" {
   ((a)->s6_addr32[0] == 0 && (a)->s6_addr32[1] == 0 &&                   \
    (a)->s6_addr32[2] == 0 && (a)->s6_addr32[3] == __builtin_bswap32(1u))
 
+/* IPv6 multicast predicates (glibc's shapes).  HobbyOS's stack is IPv4,
+ * but ported code (GIO's address classification) compiles these paths. */
+#define IN6_IS_ADDR_UNSPECIFIED(a)                                       \
+  ((a)->s6_addr32[0] == 0 && (a)->s6_addr32[1] == 0 &&                   \
+   (a)->s6_addr32[2] == 0 && (a)->s6_addr32[3] == 0)
+#define IN6_IS_ADDR_V4COMPAT(a)                                          \
+  ((a)->s6_addr32[0] == 0 && (a)->s6_addr32[1] == 0 &&                   \
+   (a)->s6_addr32[2] == 0 && ((a)->s6_addr[12] || (a)->s6_addr[13] ||    \
+                              (a)->s6_addr[14] || (a)->s6_addr[15]))
+#define IN6_IS_ADDR_LINKLOCAL(a)                                         \
+  ((a)->s6_addr[0] == 0xfe && ((a)->s6_addr[1] & 0xc0) == 0x80)
+#define IN6_IS_ADDR_SITELOCAL(a)                                         \
+  ((a)->s6_addr[0] == 0xfe && ((a)->s6_addr[1] & 0xc0) == 0xc0)
+#define IN6_IS_ADDR_MULTICAST(a) ((a)->s6_addr[0] == 0xff)
+#define __HB_IN6_MC_SCOPE(a, s)                                          \
+  (IN6_IS_ADDR_MULTICAST(a) && (((a)->s6_addr[1] & 0x0f) == (s)))
+#define IN6_IS_ADDR_MC_NODELOCAL(a) __HB_IN6_MC_SCOPE(a, 0x1)
+#define IN6_IS_ADDR_MC_LINKLOCAL(a) __HB_IN6_MC_SCOPE(a, 0x2)
+#define IN6_IS_ADDR_MC_SITELOCAL(a) __HB_IN6_MC_SCOPE(a, 0x5)
+#define IN6_IS_ADDR_MC_ORGLOCAL(a)  __HB_IN6_MC_SCOPE(a, 0x8)
+#define IN6_IS_ADDR_MC_GLOBAL(a)    __HB_IN6_MC_SCOPE(a, 0xe)
+
+/* IPv4 class predicates (glibc shapes; network byte order). */
+#define IN_CLASSA(a)      ((((in_addr_t)(a)) & 0x80000000) == 0)
+#define IN_CLASSB(a)      ((((in_addr_t)(a)) & 0xc0000000) == 0x80000000)
+#define IN_CLASSC(a)      ((((in_addr_t)(a)) & 0xe0000000) == 0xc0000000)
+#define IN_CLASSD(a)      ((((in_addr_t)(a)) & 0xf0000000) == 0xe0000000)
+#define IN_MULTICAST(a)   IN_CLASSD(a)
+
   static __inline__ uint16_t htons(uint16_t x) { return __builtin_bswap16(x); }
   static __inline__ uint16_t ntohs(uint16_t x) { return __builtin_bswap16(x); }
   static __inline__ uint32_t htonl(uint32_t x) { return __builtin_bswap32(x); }
@@ -103,3 +132,60 @@ extern "C" {
 
 #endif /* !HOST_TEST */
 #endif /* HOBBYOS_NETINET_IN_H */
+
+#ifndef HOBBYOS_IN_MULTICAST_EXTRA
+#define HOBBYOS_IN_MULTICAST_EXTRA
+/* Multicast socket options + request structs (Linux values).  HobbyOS's
+ * stack does not implement multicast, but GIO's socket code compiles the
+ * paths and applications that set these options get ENOPROTOOPT from the
+ * kernel, which is the honest answer. */
+#define IP_TTL               2
+#define IP_HDRINCL           3
+#define IP_OPTIONS           4
+#define IP_PKTINFO           8
+#define IP_MTU_DISCOVER      10
+#define IP_RECVERR           11
+#define IP_RECVTTL           12
+#define IP_MTU               14
+#define IP_FREEBIND          15
+
+struct ip_mreq_source {
+  struct in_addr imr_multiaddr;
+  struct in_addr imr_sourceaddr;
+  struct in_addr imr_interface;
+};
+#define IP_MULTICAST_IF      32
+#define IP_MULTICAST_TTL     33
+#define IP_MULTICAST_LOOP    34
+#define IP_ADD_MEMBERSHIP    35
+#define IP_DROP_MEMBERSHIP   36
+#define IP_UNBLOCK_SOURCE    37
+#define IP_BLOCK_SOURCE      38
+#define IP_ADD_SOURCE_MEMBERSHIP  39
+#define IP_DROP_SOURCE_MEMBERSHIP 40
+#define IP_MSFILTER          41
+
+#define IPV6_UNICAST_HOPS   16
+#define IPV6_MULTICAST_IF   17
+#define IPV6_MULTICAST_HOPS 18
+#define IPV6_MULTICAST_LOOP 19
+#define IPV6_JOIN_GROUP     20
+#define IPV6_LEAVE_GROUP    21
+#define IPV6_V6ONLY         26
+
+struct ip_mreq {
+  struct in_addr imr_multiaddr;
+  struct in_addr imr_interface;
+};
+
+struct ip_mreqn {
+  struct in_addr imr_multiaddr;
+  struct in_addr imr_address;
+  int imr_ifindex;
+};
+
+struct ipv6_mreq {
+  struct in6_addr ipv6mr_multiaddr;
+  unsigned int ipv6mr_interface;
+};
+#endif /* HOBBYOS_IN_MULTICAST_EXTRA */

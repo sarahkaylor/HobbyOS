@@ -1,0 +1,37 @@
+diff -ruN gtorig/gtk/a11y/gtkaccessibility.c gtnew/gtk/a11y/gtkaccessibility.c
+--- gtorig/gtk/a11y/gtkaccessibility.c	2024-07-10 12:03:14
++++ gtnew/gtk/a11y/gtkaccessibility.c	2026-12-04 18:56:01
+@@ -37,9 +37,7 @@
+ #include <gtk/gtktogglebutton.h>
+ #include <gtk/gtkaccessible.h>
+ 
+-#ifdef GDK_WINDOWING_X11
+-#include <atk-bridge.h>
+-#endif
++/* HobbyOS builds GTK without at-spi2-atk (no DBus session bus). */
+ 
+ static gboolean gail_focus_watcher      (GSignalInvocationHint *ihint,
+                                          guint                  n_param_values,
+@@ -987,7 +985,7 @@
+   do_window_event_initialization ();
+ 
+ #ifdef GDK_WINDOWING_X11
+-  atk_bridge_adaptor_init (NULL, NULL);
++  /* no accessibility bridge: see the note above */
+ #endif
+ 
+   atk_misc_instance = g_object_new (GTK_TYPE_MISC_IMPL, NULL);
+diff -ruN gtorig/meson.build gtnew/meson.build
+--- gtorig/meson.build	2024-07-10 12:03:14
++++ gtnew/meson.build	2026-12-04 18:56:01
+@@ -565,7 +565,9 @@
+   xfixes_dep     = dependency('xfixes', required: false)
+   xcomposite_dep = dependency('xcomposite', required: false)
+   fontconfig_dep = dependency('fontconfig', fallback: ['fontconfig', 'fontconfig_dep'])
+-  atkbridge_dep  = dependency('atk-bridge-2.0', version: at_spi2_atk_req)
++  # HobbyOS: no at-spi2-atk/dbus screen-reader bridge; build without it.
++  atkbridge_dep  = dependency('atk-bridge-2.0', version: at_spi2_atk_req,
++                              required: false)
+ 
+   backend_immodules += ['xim']
+ 

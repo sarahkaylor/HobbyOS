@@ -57,6 +57,24 @@ extern "C" {
    * F_DUPFD = 0, F_DUPFD_CLOEXEC = 1030) because the compat class's DSOs
    * pass them straight through to the kernel ABI; HobbyOS's own kernel
    * ignores close-on-exec (no exec of an inherited fd table yet). */
+  int openat(int dirfd, const char *path, int flags, ...);
+
+#ifndef AT_SYMLINK_NOFOLLOW
+#define AT_SYMLINK_NOFOLLOW 0x100
+#endif
+#ifndef AT_FDCWD
+#define AT_FDCWD   (-100)
+#endif
+
+#ifndef O_NOCTTY
+#define O_NOCTTY   0x100
+#endif
+#ifndef O_DIRECTORY
+#define O_DIRECTORY 0x10000
+#endif
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0x20000
+#endif
 #ifndef O_CLOEXEC
 #define O_CLOEXEC  0x80000
 #endif

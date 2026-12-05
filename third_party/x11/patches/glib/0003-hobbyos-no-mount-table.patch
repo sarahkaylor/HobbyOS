@@ -1,0 +1,38 @@
+--- gbase3b/gio/gunixmounts.c	2026-12-04 18:29:47
++++ gbase3/gio/gunixmounts.c	2026-12-04 18:30:36
+@@ -977,6 +977,20 @@
+ {
+   /* TODO: Not implemented */
+   return NULL;
++}
++
++/* HobbyOS {{{2 */
++#elif 1 /* HobbyOS (this build is HobbyOS-only) */
++static char *
++get_mtab_monitor_file (void)
++{
++  return NULL;   /* no /proc/mounts watchable file */
++}
++
++static GList *
++_g_get_unix_mounts (void)
++{
++  return NULL;   /* the VFS has no mount table to enumerate */
+ }
+ 
+ /* Common code {{{2 */
+@@ -1509,6 +1523,14 @@
+ _g_get_unix_mount_points (void)
+ {
+   return _g_get_unix_mounts ();
++}
++
++/* HobbyOS {{{2 */
++#elif 1 /* HobbyOS (this build is HobbyOS-only) */
++static GList *
++_g_get_unix_mount_points (void)
++{
++  return NULL;   /* no fstab: every mount comes from the boot image */
+ }
+ 
+ /* Common code {{{2 */

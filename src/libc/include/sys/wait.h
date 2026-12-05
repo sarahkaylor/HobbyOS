@@ -35,6 +35,7 @@ extern "C" {
 #define WEXITSTATUS(status) (((status) >> 8) & 0xff)
 #define WTERMSIG(status)    ((status) & 0x7f)
 #define WIFSTOPPED(status)  0   /* no process stops on this OS */
+#define WSTOPSIG(status)    WTERMSIG(status)
 
 #ifdef __cplusplus
 }

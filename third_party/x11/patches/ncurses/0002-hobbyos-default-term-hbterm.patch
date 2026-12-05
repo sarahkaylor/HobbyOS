@@ -1,0 +1,15 @@
+--- a/ncurses/tinfo/lib_setup.c
++++ b/ncurses/tinfo/lib_setup.c
+@@ -860,8 +860,10 @@
+ 	    tname = "unknown";
+ #else
+ 	if (!NonEmpty(tname)) {
+-	    T(("Failure with TERM=%s", NonNull(tname)));
+-	    ret_error0(TGETENT_ERR, "TERM environment variable not set.\n");
++	    /* HobbyOS: a child spawned by the desktop inherits the group
++	     * environment, which may be empty.  The desktop terminal is
++	     * hbterm (see third_party/x11/curses/terminfo.src). */
++	    tname = "hbterm";
+ 	}
+ #endif
+     }

@@ -52,6 +52,11 @@ extern "C" {
 #define PTHREAD_MUTEX_ERRORCHECK 2
 #define PTHREAD_MUTEX_DEFAULT PTHREAD_MUTEX_NORMAL
 
+  /* scheduling attributes (attr setters accept them; the scheduler does
+   * not implement policies yet) */
+#define PTHREAD_INHERIT_SCHED 0
+#define PTHREAD_EXPLICIT_SCHED 1
+
 #define PTHREAD_MUTEX_INITIALIZER {0, 0}
 #define PTHREAD_RECURSIVE_MUTEX_INITIALIZER {0, PTHREAD_MUTEX_RECURSIVE}
 

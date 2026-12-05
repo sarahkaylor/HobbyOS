@@ -935,7 +935,7 @@ void wm_handle_app_escape(int win_id, char* seq) {
 static const char *const pinned_apps[] = {
   "BROWSER.BIN", "CONSOLE.BIN", "FILES.BIN", "CALC.BIN", "XCALC.BIN", "ANTFARM.BIN", "XEYES.BIN", "CLOCK.BIN", "SYSMON.BIN",
   "HEX.BIN", "TASKS.BIN", "FIND.BIN", "DIFF.BIN", "NOTES.BIN",
-  "NANO.BIN", "UNIT.BIN",
+  "NANO.BIN", "CURSES.BIN", "UNIT.BIN",
 };
 #define NUM_PINNED_APPS ((int)(sizeof(pinned_apps) / sizeof(pinned_apps[0])))
 

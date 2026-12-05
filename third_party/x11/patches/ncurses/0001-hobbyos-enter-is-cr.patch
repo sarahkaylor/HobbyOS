@@ -1,0 +1,11 @@
+--- ncorig/ncurses/base/lib_getch.c	2023-04-29 13:57:12
++++ ncwork/ncurses/base/lib_getch.c	2026-12-04 17:46:16
+@@ -647,7 +647,7 @@
+     /*
+      * Simulate ICRNL mode
+      */
+-    if ((ch == '\r') && IsNl(sp))
++    if (ch == '\r')
+ 	ch = '\n';
+ 
+     /* Strip 8th-bit if so desired.  We do this only for characters that

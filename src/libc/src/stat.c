@@ -108,6 +108,16 @@ int fchmod(int fd, mode_t mode) {
  * the fd and succeed as a no-op (the same contract as fchmod/utimens on
  * this permissionless filesystem).  LLVM's Unix/Path.inc:1339 calls it
  * when setting the owner of a moved/copied temp file. */
+/* No ownership on the HobbyOS VFS: accept and succeed. */
+int chown(const char *path, uid_t owner, gid_t group) {
+  (void)path; (void)owner; (void)group;
+  return 0;
+}
+
+int lchown(const char *path, uid_t owner, gid_t group) {
+  return chown(path, owner, group);
+}
+
 int fchown(int fd, uid_t owner, gid_t group) {
   struct stat st;
 

@@ -97,6 +97,11 @@ static char *const kWmArgs[] = {"ICEWM.BIN", NULL};
 static const char *const kDemoPath = "/XEYESR.BIN";
 static char *const kDemoArgs[] = {"XEYESR.BIN", NULL};
 
+/* GTK 3 acceptance client: proves gtk_init + cairo + the widget stack work
+ * under IceWM (the binary self-quits after a few seconds). */
+static const char *const kGtkDemoPath = "/GTK.BIN";
+static char *const kGtkDemoArgs[] = {"GTK.BIN", NULL};
+
 static const char *const kFallbackPath = "/DESKTOP.BIN";
 
 static const char *const kBaseEnv[] = {
@@ -107,6 +112,7 @@ static const char *const kBaseEnv[] = {
   "SHELL=/SH.BIN",
   "PATH=/",
   "TMPDIR=/tmp",
+  "TERM=hbterm",
   "FONTCONFIG_FILE=/X11/FONTS.CNF",
   "XDG_CACHE_HOME=/tmp",
   "ICEWM_PRIVCFG=/home/.icewm",
@@ -758,6 +764,7 @@ int main(void) {
       fallback("window manager could not be started");
     }
     demo = start(kDemoPath, kDemoArgs, 0);
+    (void)start(kGtkDemoPath, kGtkDemoArgs, 0);
   }
   start_requested();
   log_s("session running");

@@ -1,0 +1,13 @@
+--- gtorig3/meson.build	2026-12-04 19:10:12
++++ gtnew3/meson.build	2026-12-04 19:10:14
+@@ -584,7 +584,9 @@
+     x11_pkgs += ['xdamage']
+   endif
+ 
+-  atk_pkgs += ['atk-bridge-2.0']
++  if atkbridge_dep.found()
++    atk_pkgs += ['atk-bridge-2.0']
++  endif
+ 
+   cdata.set('HAVE_XDAMAGE', xdamage_dep.found() ? 1 : false)
+   cdata.set('HAVE_XCURSOR', xcursor_dep.found() ? 1 : false)

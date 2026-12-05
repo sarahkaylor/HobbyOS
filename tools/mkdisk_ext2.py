@@ -40,13 +40,15 @@ GUID_LINUX_SWAP = uuid.UUID("0657FD6D-A4AB-43C4-84E5-0933C84B4F4F").bytes_le
 
 def find_tool(names: list[str], extra_dirs: list[str]) -> str | None:
     search_path = os.pathsep.join(
-        [os.environ.get("PATH", "")]
+        # Homebrew's keg-only e2fsprogs first: the Android SDK's mke2fs is
+        # older than any e2fsck that understands metadata_csum images.
+        ["/opt/homebrew/opt/e2fsprogs/sbin",
+         "/opt/homebrew/opt/e2fsprogs/bin"]
+        + [os.environ.get("PATH", "")]
         + extra_dirs
         + [
             "/opt/homebrew/bin",
             "/opt/homebrew/sbin",
-            "/opt/homebrew/opt/e2fsprogs/sbin",
-            "/opt/homebrew/opt/e2fsprogs/bin",
             "/usr/local/bin",
             "/usr/local/sbin",
             "/usr/sbin",

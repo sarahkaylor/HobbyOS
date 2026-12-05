@@ -10,6 +10,7 @@
 #define __HB_SYS_STAT_H
 
 #include <sys/types.h>
+#include <time.h>   /* struct timespec for utimensat() */
 
 #ifdef HOST_TEST
 #include_next <sys/stat.h>
@@ -45,6 +46,10 @@ extern "C" {
 #define S_IFIFO  0010000
 #define S_IFSOCK 0140000
 
+#define S_ISUID  04000
+#define S_ISGID  02000
+#define S_ISVTX  01000
+
 #define S_ISDIR(m)  (((m) & S_IFMT) == S_IFDIR)
 #define S_ISREG(m)  (((m) & S_IFMT) == S_IFREG)
 #define S_ISLNK(m)  (((m) & S_IFMT) == S_IFLNK)
@@ -58,6 +63,14 @@ extern "C" {
 
   /* No symlinks on this VFS: lstat is stat. */
   int lstat(const char *path, struct stat *buf);
+
+#define UTIME_NOW  ((1l << 30) - 1l)
+#define UTIME_OMIT ((1l << 30) - 2l)
+
+  /* glib's gio: set file times via timespecs (UTIME_NOW/UTIME_OMIT). */
+  int utimensat(int dirfd, const char *path, const struct timespec times[2], int flags);
+  int fstatat(int dirfd, const char *path, struct stat *buf, int flags);
+  int futimens(int fd, const struct timespec times[2]);
 
   /* No permission bits on fat16: chmod()/fchmod() succeed as no-ops
    * (like many FAT implementations) so permission-preserving tools run

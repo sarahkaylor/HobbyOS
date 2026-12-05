@@ -268,7 +268,7 @@ hb_runtime_key() {
       $( [ -f "$HB_OBJ/libcxx.a" ] && echo "$HB_OBJ/libcxx.a") | sha256sum | cut -c1-16
 }
 
-ALL_STAGES="clientlibs extlibs server icewm clients"
+ALL_STAGES="clientlibs extlibs curses gtk server icewm clients"
 if [ "$STAGE" = all ]; then
   stages=""
   for s in $ALL_STAGES; do [ -f "$HB_X11_DIR/build-$s.sh" ] && stages="$stages $s"; done

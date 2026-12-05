@@ -49,6 +49,7 @@ extern "C" {
 #define SIGALRM  14
 #define SIGTERM  15
 #define SIGCHLD  17
+#define SIGWINCH 28
 #define SIGCONT  18
 #define SIGSTOP  19
 #define SIGTSTP  20
@@ -119,6 +120,8 @@ extern "C" {
 #define SA_RESTART   0x1
 #define SA_RESETHAND 0x2
 #define SA_SIGINFO   0x4
+#define SA_NOCLDSTOP 0x8   /* accepted, not acted on (no job control) */
+#define SA_NOCLDWAIT 0x10  /* accepted, not acted on */
 #define SA_RESTORER  0x04000000 /* libc always fills sa_restorer anyway */
   /* selfhost W2-7: Linux flag values used unguarded by
    * llvm/lib/Support/Unix/Signals.inc:321.  Honoured by the P5 delivery
@@ -136,6 +139,7 @@ extern "C" {
   int sigfillset(sigset_t *set);
   int sigaddset(sigset_t *set, int signum);
   int sigdelset(sigset_t *set, int signum);
+  int sigismember(const sigset_t *set, int signum);
   int sigprocmask(int how, const sigset_t *set, sigset_t *oldset);
   /* selfhost W2-7: pthread_sigmask = sigprocmask (no per-thread masks yet;
    * both are no-ops returning 0, per the P5 disposition model). */

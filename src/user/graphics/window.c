@@ -554,8 +554,12 @@ void wm_term_send_size(struct window *win) {
     if (v == 0) buf[j++] = ';';
   }
   buf[j++] = '~';
-  int wr = write(win->stdin_fd, buf, j);
-  (void)wr;
+  int off = 0;
+  while (off < j) {
+    int wr = write(win->stdin_fd, buf + off, j - off);
+    if (wr <= 0) break;
+    off += wr;
+  }
 }
 
 /* Blank the grid and mark every row for repaint. */

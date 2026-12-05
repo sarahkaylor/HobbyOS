@@ -1619,7 +1619,7 @@ LIBC_X11EXT_BUILTIN_OBJS = $(addprefix $(OBJ_DIR)/builtins/,$(LIBC_X11EXT_BUILTI
 $(OBJ_DIR)/libc.a: $(LIBC_X11EXT_BUILTIN_OBJS)
 .SECONDARY: $(addprefix $(LIBCXX_ROOT)/compiler-rt/lib/builtins/,$(LIBC_X11EXT_BUILTIN_SRCS))
 
-$(OBJ_DIR)/libc.a: $(OBJ_DIR)/user_libc.o $(OBJ_DIR)/user_malloc.o $(OBJ_DIR)/libc_string.o $(OBJ_DIR)/crt0.o $(OBJ_DIR)/cxxrt.o $(OBJ_DIR)/libc_pthread.o $(OBJ_DIR)/libc_string.o $(OBJ_DIR)/libc_ctype.o $(OBJ_DIR)/libc_stdlib.o $(OBJ_DIR)/libc_stdio.o $(OBJ_DIR)/libc_file.o $(OBJ_DIR)/libc_getopt.o $(OBJ_DIR)/libc_error.o $(OBJ_DIR)/libc_stat.o $(OBJ_DIR)/libc_signal.o $(OBJ_DIR)/libc_mman.o $(OBJ_DIR)/libc_regex.o $(OBJ_DIR)/libc_langinfo.o $(OBJ_DIR)/libc_wchar.o $(OBJ_DIR)/libc_wctype.o $(OBJ_DIR)/libc_locale.o $(OBJ_DIR)/libc_selinux.o $(OBJ_DIR)/libc_dirent.o $(OBJ_DIR)/libc_time.o $(OBJ_DIR)/libc_time_math.o $(OBJ_DIR)/libc_libgen.o $(OBJ_DIR)/libc_realpath.o $(OBJ_DIR)/libc_xlocale.o $(OBJ_DIR)/libc_strtod.o $(OBJ_DIR)/libc_strftime.o $(OBJ_DIR)/libc_math.o $(OBJ_DIR)/libc_pwd.o $(OBJ_DIR)/libc_setjmp.o $(OBJ_DIR)/libc_dlfcn.o $(OBJ_DIR)/libc_resource.o $(OBJ_DIR)/libc_statvfs.o $(OBJ_DIR)/libc_syscall.o $(OBJ_DIR)/libc_ioctl.o $(OBJ_DIR)/libc_socket.o $(LIBC_BUILTIN_OBJS)
+$(OBJ_DIR)/libc.a: $(OBJ_DIR)/user_libc.o $(OBJ_DIR)/user_malloc.o $(OBJ_DIR)/libc_string.o $(OBJ_DIR)/crt0.o $(OBJ_DIR)/cxxrt.o $(OBJ_DIR)/libc_pthread.o $(OBJ_DIR)/libc_string.o $(OBJ_DIR)/libc_ctype.o $(OBJ_DIR)/libc_stdlib.o $(OBJ_DIR)/libc_stdio.o $(OBJ_DIR)/libc_file.o $(OBJ_DIR)/libc_getopt.o $(OBJ_DIR)/libc_error.o $(OBJ_DIR)/libc_stat.o $(OBJ_DIR)/libc_signal.o $(OBJ_DIR)/libc_mman.o $(OBJ_DIR)/libc_regex.o $(OBJ_DIR)/libc_langinfo.o $(OBJ_DIR)/libc_wchar.o $(OBJ_DIR)/libc_wctype.o $(OBJ_DIR)/libc_locale.o $(OBJ_DIR)/libc_selinux.o $(OBJ_DIR)/libc_dirent.o $(OBJ_DIR)/libc_time.o $(OBJ_DIR)/libc_time_math.o $(OBJ_DIR)/libc_libgen.o $(OBJ_DIR)/libc_realpath.o $(OBJ_DIR)/libc_xlocale.o $(OBJ_DIR)/libc_strtod.o $(OBJ_DIR)/libc_strftime.o $(OBJ_DIR)/libc_math.o $(OBJ_DIR)/libc_pwd.o $(OBJ_DIR)/libc_setjmp.o $(OBJ_DIR)/libc_dlfcn.o $(OBJ_DIR)/libc_resource.o $(OBJ_DIR)/libc_statvfs.o $(OBJ_DIR)/libc_syscall.o $(OBJ_DIR)/libc_ioctl.o $(OBJ_DIR)/libc_socket.o $(OBJ_DIR)/libc_termios.o $(OBJ_DIR)/libc_iconv.o $(OBJ_DIR)/libc_libintl.o $(OBJ_DIR)/libc_nameser.o $(OBJ_DIR)/libc_fnmatch.o $(OBJ_DIR)/libc_netif.o $(OBJ_DIR)/libc_rt_compat.o $(OBJ_DIR)/libc_sysvipc.o $(OBJ_DIR)/libc_mathf.o $(OBJ_DIR)/libc_err.o $(LIBC_BUILTIN_OBJS)
 	$(AR) rcs $@.$$$$ $^ && mv -f $@.$$$$ $@
 # ^ Publishes the archive ATOMICALLY (build to a pid-suffixed temp, then rename).
 #   `ar rcs $@ $^` updates in place, which is only safe while nobody reads the
@@ -2022,6 +2022,56 @@ $(eval $(call TU21_PORT_RULE,cksum,$(CKSUM_BIN)))
 $(eval $(call TU21_PORT_RULE,md5sum,$(MD5SUM_BIN)))
 $(eval $(call TU21_PORT_RULE,tac,$(TAC_BIN)))
 $(eval $(call TU21_PORT_RULE,cmp,$(CMP_BIN)))
+
+# --- ncurses port (CURSES.BIN) -----------------------------------------
+# The toolkit is built by the X11 stack's `curses` stage
+# (third_party/x11/build-curses.sh): static libncursesw/libtinfow for the
+# HobbyOS sysroot plus the compiled hbterm terminfo entry in the stage's
+# disk tree.  The demo is the port's acceptance program; it is staged on
+# DESKTOP=icewm disks, where the X11 stack (and therefore the stage) lives.
+CURSES_PREFIX ?= $(X11_BUILD_DIR)/prefix
+CURSES_BIN = $(OBJ_DIR)/curses.bin
+CURSES_STAMP = $(CURSES_PREFIX)/.stamps/curses-stage
+
+$(CURSES_STAMP):
+	bash third_party/x11/build.sh --arch $(ARCH) --stage curses -j $(or $(X11_JOBS),8)
+	@touch $@
+
+$(OBJ_DIR)/curses_demo.o: src/user/curses_demo.c $(USER_LIBC) $(USER_HDRS) | $(CURSES_STAMP)
+	@mkdir -p $(OBJ_DIR)
+	$(CC) $(USER_CFLAGS) -I$(CURSES_PREFIX)/include -I$(CURSES_PREFIX)/include/ncursesw -c $< -o $@
+
+$(CURSES_BIN): $(OBJ_DIR)/curses_demo.o $(OBJ_DIR)/libc.a $(CURSES_STAMP)
+	$(LD) -T src/user/linker.ld -e _start -o $(OBJ_DIR)/curses.elf \
+	  --start-group $(OBJ_DIR)/curses_demo.o \
+	  $(CURSES_PREFIX)/lib/libncursesw.a $(CURSES_PREFIX)/lib/libtinfow.a \
+	  $(OBJ_DIR)/libc.a --end-group
+	$(OBJCOPY) -O binary $(OBJ_DIR)/curses.elf $(CURSES_BIN)
+
+# --- GTK 3 port (GTK.BIN) -----------------------------------------------
+# Built by the X11 stack's `gtk` stage (third_party/x11/build-gtk.sh):
+# static libgtk-3/libgdk-3 plus their dependency archives.  The demo is the
+# port's acceptance program: gtk_init under the IceWM session, a drawn
+# window, a button, and a self-timeout so QEMU runs always end.
+GTK_PREFIX ?= $(X11_BUILD_DIR)/prefix
+GTK_BIN = $(OBJ_DIR)/gtk.bin
+GTK_STAMP = $(GTK_PREFIX)/.stamps/gtk3
+GTK_PC_DIRS = $(GTK_PREFIX)/lib/pkgconfig:$(GTK_PREFIX)/share/pkgconfig
+GTK_CFLAGS = $(shell PKG_CONFIG_LIBDIR=$(GTK_PC_DIRS) PKG_CONFIG_PATH= pkg-config --cflags gtk+-3.0 2>/dev/null)
+GTK_LIBS = $(shell PKG_CONFIG_LIBDIR=$(GTK_PC_DIRS) PKG_CONFIG_PATH= pkg-config --static --libs gtk+-3.0 2>/dev/null | sed -e 's/-pthread//g' -e 's/-ldl//g' -e 's/-lm//g')
+
+$(GTK_STAMP):
+	bash third_party/x11/build.sh --arch $(ARCH) --stage gtk -j $(or $(X11_JOBS),8)
+	@touch $@
+
+$(OBJ_DIR)/gtk_demo.o: src/user/gtk_demo.c $(USER_HDRS) | $(GTK_STAMP)
+	@mkdir -p $(OBJ_DIR)
+	$(CC) $(USER_CFLAGS) $(GTK_CFLAGS) -c $< -o $@
+
+$(GTK_BIN): $(OBJ_DIR)/gtk_demo.o $(OBJ_DIR)/libc.a $(GTK_STAMP)
+	$(LD) -T src/user/linker.ld -e _start -o $(OBJ_DIR)/gtk.elf \
+	  --start-group $(OBJ_DIR)/gtk_demo.o $(OBJ_DIR)/libc.a $(GTK_LIBS) --end-group
+	$(OBJCOPY) -O binary $(OBJ_DIR)/gtk.elf $(GTK_BIN)
 
 # --- GNU nano 8.7 (multi-object port; objects named nano_*) -------------
 # -DHAVE_CONFIG_H + -Isrc/user/nano make the port's pinned config.h the one
@@ -2984,6 +3034,13 @@ ifeq ($(MODE),lo_test)
 disk.img: $(LO_TEST_BIN) $(LIBREOFFICE_BINS) $(XSESSION_BIN) x11-staged
 endif
 
+# ncurses port: the acceptance program + the hbterm terminfo tree live on
+# IceWM disks (the curses stage runs with the X stack they are built from;
+# stage-disk.sh copies the stage's disk/TERMINFO tree).
+ifeq ($(DESKTOP),icewm)
+disk.img: $(CURSES_BIN) $(GTK_BIN)
+endif
+
 disk.img: $(FSCKEXT4_BIN) $(OOMSWAP_BIN)
 disk.img: $(TARGET) $(MEM_TEST_BIN) $(FILE_IO_BIN) $(CONSOLE_BIN) $(FORK_TEST_BIN) $(HEAP_TEST_BIN) $(SPAWN_TEST_BIN) $(GRAPHICS_TEST_BIN) $(WSRF_T_BIN) $(SMP_TEST_BIN) $(SCHED_TEST_BIN) $(PIPETEST_BIN) $(NETTEST_BIN) $(TIMEOUT_BIN) $(NFSTEST_BIN) $(DESKTOP_BIN) $(EDITOR_BIN) $(EDITOR_T_BIN) $(DIALOG_TEST_BIN) $(PONG_T_BIN) $(STRESS_TEST_BIN) $(FPU_T_BIN) $(GFXBENCH_BIN) $(MATH_T_BIN) $(ERRNO_TEST_BIN) $(SOCK2TST_BIN) $(POLLTST_BIN) $(POLLTSTBRK_BIN) $(BLKTEST_BIN) $(RANDTST_BIN) $(DNSTST_BIN) $(NETFIX_BIN) $(CXXSMOKE_BIN) $(HELLO_BIN) $(SH_BIN) $(LS_BIN) $(CAT_BIN) $(GREP_BIN) $(LESS_BIN) $(TAIL_BIN) $(HEAD_BIN) $(SHELL_TEST_BIN) $(PS_BIN) $(FREE_BIN) $(UPTIME_BIN) $(KILL_BIN) $(BASENAME_BIN) $(DIRNAME_BIN) $(SEQ_BIN) $(EXPR_BIN) $(TESTGNU_BIN) $(CP_BIN) $(RM_BIN) $(MV_BIN) $(TOUCH_BIN) $(WC_BIN) $(SED_BIN) $(HEDGNU_BIN) $(WCTEST_BIN) $(CUTTEST_BIN) $(TR_BIN) $(TRTEST_BIN) $(PASTE_BIN) $(PASTE_T_BIN) $(FOLD_BIN) $(FOLDTEST_BIN) $(NL_BIN) $(NLTEST_BIN) $(COMM_BIN) $(COMMTEST_BIN) $(TSORT_BIN) $(TSORT_T_BIN) $(EXPAND_BIN) $(EXPAND_T_BIN) $(UNEXPAND_BIN) $(UNEXPAND_T_BIN) $(CKSUM_BIN) $(CKSUM_T_BIN) $(FATBIG_T_BIN) $(STAGE4K_T_BIN) $(LFN_T_BIN) $(EXT2ROOT_BIN) $(MD5SUM_BIN) $(MD5SUM_T_BIN) $(TAC_BIN) $(TACTEST_BIN) $(CMP_BIN) $(CMPTEST_BIN) $(REGTEST_BIN) $(SEDTEST_BIN) $(GREPTEST_BIN) $(SUBPRB_BIN) $(PIPEPROBE_BIN) $(HEDTEST_BIN) $(TAILGN_BIN) $(CUT_BIN) $(TAILTEST_BIN) $(PROCCHLD_BIN) $(PROCTEST_BIN) $(LKSTEST_BIN) $(SORT_BIN) $(UNIQ_BIN) $(PING_BIN) $(NC_BIN) $(IFCONFIG_BIN) $(SHELL_TEST2_BIN) $(MKDIR_BIN) $(SHELL_TEST3_BIN) $(PONG_BIN) $(MILLIPEDE_BIN) $(STARDUST_BIN) $(FILEDIALOG_ARROW_T_BIN) $(MONITOR_BIN) $(MONITOR_TEST_BIN) $(DESKTOP_APP_BINS) $(XCALC_BIN) $(ANTFARM_BIN) $(XEYES_BIN) $(XNIBBLER_BIN) $(NANO_BIN) $(APPS_T_BIN) $(THRD_T_BIN) $(TLS_T_BIN) $(WK1C_T_BIN) $(CXX_T_BIN) $(CXX_RTTI_T_BIN) $(MMTEST_T_BIN) $(OOMSWAP_BIN) $(IPC_T_BIN) $(ICU_SMOKE_BIN) $(SQLTEST_BIN) $(SIGTEST_BIN) $(SPAWNEXCHILD_BIN) $(TORTURE_T_BIN) $(BIG_BIN) $(SELFHOST_BIN) $(MODE_FILE) $(XCRYPT_BIN) $(NES_BIN) $(DOOM_BIN) $(DOOML_BIN) $(SDL_APP_PIE)
 
@@ -3307,6 +3364,10 @@ endif
 	$(call STG_PUT,$(NOTES_BIN),/NOTES.BIN)
 	$(call STG_PUT,$(UNIT_BIN),/UNIT.BIN)
 	$(call STG_PUT,$(NANO_BIN),/NANO.BIN)
+ifeq ($(DESKTOP),icewm)
+	$(call STG_PUT,$(CURSES_BIN),/CURSES.BIN)
+	$(call STG_PUT,$(GTK_BIN),/GTK.BIN)
+endif
 	$(call STG_PUT,$(XCRYPT_BIN),/XCRYPT.BIN)
 	$(call STG_PUT,$(NES_BIN),/NES.BIN)
 	# Selfhost W2 (mtools port): in-OS /TOOLS copies of the ported

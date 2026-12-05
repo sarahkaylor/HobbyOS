@@ -98,18 +98,4 @@ int getloadavg(double loadavg[], int nelem) {
   return -1;
 }
 
-/* Sysroot gap (not in the audit table): <unistd.h> declares dup() but no
- * object in libc.a implements it.  posixos.c os_anontmp() calls dup() only
- * on its tmpfile() fallback path (line 888); provide the real POSIX
- * semantics over dup2() (which the sysroot does implement by finding the
- * lowest free descriptor, exactly like glibc's dup). */
-int dup(int oldfd) {
-  int i;
-
-  for (i = 0; i < 256; i++)
-    if (fcntl(i, F_GETFD, 0) < 0)
-      return dup2(oldfd, i);
-
-  errno = EMFILE;
-  return -1;
-}
+/* dup() now comes from libc.a (src/user/libc.c). */

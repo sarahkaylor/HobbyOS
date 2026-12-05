@@ -1,0 +1,4 @@
+# curses stage pins (lane curses).  Format: <tarball> <source>
+# ncurses 6.5 (2024-04-27) — the last release with the classic build and the
+# terminfo source this stage patches.  sha256 in ../sums/.
+ncurses-6.5.tar.gz  https://ftp.gnu.org/gnu/ncurses/ncurses-6.5.tar.gz

@@ -522,17 +522,58 @@ ssize_t getline(char **lineptr, size_t *n, FILE *f) {
   return getdelim(lineptr, n, '\n', f);
 }
 
-/* dup2() — intentionally left as a stub at the libc.a level.
- *
- * The kernel has real SYS_DUP/SYS_DUP2 handlers; the shell's dup2 comes
- * from src/user/sh_aux.c (an old-trio link that is never archived into
- * libc.a).  Members of libc.a that call dup2 are the post-suspend
- * "/dev/tty" reconnect (no suspension on HobbyOS) and redirection of an
- * external command's stdio (out of scope for this port): both degrade to
- * a clean error instead of misbehaving — the honest-halt policy. */
-int dup2(int oldfd, int newfd) {
-  (void)oldfd;
-  (void)newfd;
-  errno = ENOSYS;
-  return -1;
+/* freopen(2) — reopen an existing FILE on a new path.  The new stream is
+ * opened normally and its fd is dup2'd onto the old one, so callers holding
+ * the FILE* (and fd 1/2 for stdout/stderr redirection) keep working. */
+FILE *freopen(const char *path, const char *mode, FILE *stream) {
+  FILE *n;
+  if (!stream || !path || !mode) {
+    errno = EINVAL;
+    return NULL;
+  }
+  n = fopen(path, mode);
+  if (!n) return NULL;
+  if (dup2(n->fd, stream->fd) < 0) {
+    fclose(n);
+    return NULL;
+  }
+  fclose(n);              /* closes the duplicate fd; stream->fd stays open */
+  stream->mode = n->mode;
+  stream->eof = 0;
+  stream->err = 0;
+  stream->pushback = -1;
+  stream->rpos = 0;
+  stream->rlen = 0;
+  stream->fdpos = 0;
+  return stream;
 }
+
+/* fscanf family: the sysroot's parser works on strings (vsscanf), so read
+ * one line and scan it.  That matches the line-oriented uses ported code
+ * makes of scanf (glib's charset.alias reader, config files). */
+int vfscanf(FILE *stream, const char *format, va_list ap) {
+  char line[1024];
+  if (!stream || !format) {
+    errno = EINVAL;
+    return EOF;
+  }
+  if (!fgets(line, (int)sizeof line, stream)) return EOF;
+  return vsscanf(line, format, ap);
+}
+
+int fscanf(FILE *stream, const char *format, ...) {
+  va_list ap;
+  int r;
+  va_start(ap, format);
+  r = vfscanf(stream, format, ap);
+  va_end(ap);
+  return r;
+}
+
+/* Unlocked stdio: this libc has no per-FILE lock, so the unlocked forms are
+ * the ordinary paths (POSIX requires them to exist for ported code). */
+int getc_unlocked(FILE *stream) { return getc(stream); }
+int putc_unlocked(int c, FILE *stream) { return putc(c, stream); }
+void flockfile(FILE *stream) { (void)stream; }
+void funlockfile(FILE *stream) { (void)stream; }
+int ftrylockfile(FILE *stream) { (void)stream; return 0; }

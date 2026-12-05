@@ -430,6 +430,24 @@ int open(const char *path, int flags, ...) {
   return (int)errno_ret(ho_syscall4(SYS_OPEN, (long)path, flags, 0, 0));
 }
 
+/* dup(2)/dup2(2) — the kernel's SYS_DUP/SYS_DUP2 (fd-table copies; dup2
+ * clears FD_CLOEXEC on the destination, per POSIX).  These live here, not
+ * in file.c, because the raw syscall helpers are file-local. */
+int dup(int fd) {
+  return (int)errno_ret(ho_syscall4(SYS_DUP, fd, 0, 0, 0));
+}
+
+int dup2(int oldfd, int newfd) {
+  return (int)errno_ret(ho_syscall4(SYS_DUP2, oldfd, newfd, 0, 0));
+}
+
+/* creat(2) — glib's gstdio calls it; mode is unused by the kernel today,
+ * exactly like open()'s. */
+int creat(const char *path, mode_t mode) {
+  (void)mode;
+  return open(path, O_CREAT | O_WRONLY | O_TRUNC, 0);
+}
+
 int close(int fd) { return (int)errno_ret(ho_syscall4(SYS_CLOSE, (long)fd, 0, 0, 0)); }
 
 /* Both supported architectures run 4K pages (PAGE_SIZE in process.h); this

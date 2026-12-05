@@ -1,0 +1,15 @@
+--- a/ncurses/tinfo/lib_setup.c
++++ b/ncurses/tinfo/lib_setup.c
+@@ -527,8 +527,10 @@
+ 	}
+ #endif
+ #if HAVE_SIZECHANGE
+-	/* try asking the OS */
+-	if (NC_ISATTY(cur_term->Filedes)) {
++	/* try asking the OS.  HobbyOS: a desktop-spawned program has a
++	 * pipe, not a tty (isatty() is 0), but ioctl(TIOCGWINSZ) is the
++	 * terminal-mode handshake that returns the window grid size. */
++	if (1) {
+ 	    STRUCT_WINSIZE size;
+ 
+ 	    errno = 0;

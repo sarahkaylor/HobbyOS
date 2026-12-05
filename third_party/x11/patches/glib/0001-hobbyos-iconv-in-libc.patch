@@ -1,0 +1,13 @@
+--- glibcheck/meson.build	2024-08-26 05:15:22
++++ glibwork/meson.build	2026-12-04 18:04:08
+@@ -2165,6 +2165,10 @@
+ if host_system == 'windows'
+   # We have a #include "win_iconv.c" in gconvert.c on Windows, so we don't need
+   # any external library for it
++  libiconv = []
++elif host_system == 'hobbyos'
++  # HobbyOS: the sysroot libc implements iconv_open/iconv/iconv_close
++  # (src/libc/src/iconv.c), so there is no separate library or .pc.
+   libiconv = []
+ else
+   libiconv = dependency('iconv')
