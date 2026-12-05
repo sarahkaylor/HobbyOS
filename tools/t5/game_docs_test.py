@@ -8,7 +8,7 @@ README->pinned-game 1:1.
 """
 import os, re, sys
 
-PINNED = ["PONG", "MILLIPED", "XNIBBLER", "XCRYPT", "NES"]
+PINNED = ["PONG", "MILLIPED", "XNIBBLER", "NES"]
 DOCDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "docs", "games")
 
 def required(txt):

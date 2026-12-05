@@ -13,7 +13,6 @@ TASKBAR = H - 26            # evidence_rig launch_from_menu uses H-26
 replays = {
     # game_menu_name: (slot, [scripted qcode inputs])
     "XNIBBLER.BIN": (18, ["left", "up", "left", "up"]),
-    "XCRYPT.BIN":   (19, ["up", "left", "up", "left"]),
     "NES.BIN":      (20, []),     # full-screen; launch is the playable proof
     "PONG.BIN":     (16, ["left", "left", "ret"]),
     "MILLIPED.BIN": (17, ["up", "up"]),

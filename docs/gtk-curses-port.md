@@ -35,8 +35,8 @@ archive set is cyclic.
   "All programs" entries do exactly this) or via `/XSTART.TXT`.
 - The GNU nano 8.7 port now builds against this ncurses (`NANO_OBJS` no
   longer carries the local shim) and links `libncursesw.a`/`libtinfow.a`.
-  The old shim (`src/user/nano/hb_curses.[ch]`) remains only for the xcrypt
-  roguelike and its host test.
+  The old shim (`src/user/nano/hb_curses.[ch]`) remains only for the host
+  terminal-integration test.
 - Terminal size comes from the `ESC ] V 1 ~` / `ESC ] S <rows>;<cols> ~`
   handshake implemented by `src/libc/src/ioctl.c` and
   `src/user/graphics/window.c`; a reflow re-sends the message and ncurses

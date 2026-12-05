@@ -167,7 +167,7 @@ milli_i = next((i for i, n in entries.items() if n == "MILLIPED.BIN"), None)
 # desktop.c ships, and the games are the two entries immediately after it.
 app_names = [n for i, n in sorted(entries.items()) if n not in
              ("PONG.BIN", "MILLIPED.BIN", "DOOM.BIN", "STARDUST.BIN",
-              "XNIBBLER.BIN", "XCRYPT.BIN", "NES.BIN")]
+              "XNIBBLER.BIN", "NES.BIN")]
 n_apps = len([i for i in entries if i < (pong_i if pong_i is not None else 0)])
 log(f"menu: {n_apps} pinned apps, PONG.BIN idx={pong_i}, MILLIPED.BIN idx={milli_i}")
 check(pong_i is not None and milli_i is not None and milli_i == pong_i + 1,

@@ -6,7 +6,7 @@ track, the lessons, and the rules to teach forward. This feeds the
 
 ## What worked
 
-1. **Native catalog on the native ABI**. PONG, MILLIPED, XNIBBLER, XCRYPT and a
+1. **Native catalog on the native ABI**. PONG, MILLIPED, XNIBBLER and a
    from-scratch NES emulator (6502 core + background + OAM sprite PPU, 33/33 T1)
    all boot and render under QEMU. The native ABI + fbcon graphics path is fast
    enough to be a real game platform.

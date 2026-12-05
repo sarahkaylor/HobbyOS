@@ -10,7 +10,7 @@ Capability ledger used throughout (board state 2026-10-18, games/native + ABI tr
 
 | Capability | State | Ref |
 |---|---|---|
-| Native game ABI (C, own graphics lib, fbcon framebuffer) | **landed** | PONG/MILLIPED/XNIBBLER/XCRYPT/NES on `main` |
+| Native game ABI (C, own graphics lib, fbcon framebuffer) | **landed** | PONG/MILLIPED/XNIBBLER/NES on `main` |
 | Shared evidence rig / perf base / replays | **landed** | `tools/evidence_rig.py`, GB-046/043/045 merged+InReview |
 | ELF dual-ABI compat (Linux syscall translation) | **ticketed** | GB-014 (In Progress) |
 | Linux ABI reference doc | **ticketed** | GB-010 (In Review) |

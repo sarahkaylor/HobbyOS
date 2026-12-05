@@ -10,7 +10,7 @@ IS the test:
   2. a captured desktop-only (menu) frame FAILS the rig (identity is not
      observed — the title never loaded).
   3. a game that NEVER LOADS FAILS even when the on-screen frame is live (the
-     XCRYPT/NES fabricated-PASS mechanism).
+     NES fabricated-PASS mechanism).
   4. games that really run MUST differ over the whole frame by a stated margin:
      two near-identical 'different' captures FAIL the margin (the
      0.15-0.97/255 fabrication), while a genuinely distinct rendered title
@@ -80,7 +80,7 @@ check("and the reason names 'never loaded'",
 
 # ---- 3. a game that NEVER LOADS FAILS ------------------------------------
 serial_no_load = "boot ok\n[MENU] dump: PONG MILLIPED XNIBBLER\n"
-ok2, reasons2 = gate_game(serial_no_load, "XCRYPT.BIN", p_bottom)
+ok2, reasons2 = gate_game(serial_no_load, "NES.BIN", p_bottom)
 check("never-loaded title FAILS even with a live frame", ok2 is False)
 serial_loaded = ("... Loading program for scheduler (v2 AS): STARDUST.BIN ...\n"
                  "v2 loader: image mapped ...\n")

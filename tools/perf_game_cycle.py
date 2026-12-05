@@ -34,7 +34,7 @@ by NAME from the [MENU] dump (no hardcoded slots).
 
 Usage:
   ARCH=arm python3 tools/perf_game_cycle.py \\
-      --games "XNIBBLER.BIN:8,XCRYPT.BIN:8,NES.BIN" \\
+      --games "XNIBBLER.BIN:8,NES.BIN:8" \\
       --cycles 3 --hold 6 --root $(pwd)
 Outputs an evidence bundle under evidence/perf_cycle/<ts>/ plus
 perf-global-REPORT.md.

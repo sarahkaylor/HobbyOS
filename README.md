@@ -270,7 +270,7 @@ taskbar, start menu, toolbar and workspaces, and two real-Xlib demo clients (XEy
 XCalc). The start menu mirrors the HobbyOS desktop's Apps menu: **Apps** (the desktop's
 pinned apps — BROWSER, CONSOLE, FILES, CALC, XCALC, ANTFARM, XEYES, CLOCK, SYSMON, HEX,
 TASKS, FIND, DIFF, NOTES, NANO, UNIT), **Games** (PONG, MILLIPED, DOOM, STARDUST,
-XNIBBLER, XCRYPT, NES and anything in `/GAMES`) and **All programs** (every other `.BIN`
+XNIBBLER, NES and anything in `/GAMES`) and **All programs** (every other `.BIN`
 on the disk). These native programs run in normal IceWM windows through `HBHOST.BIN`
 (`src/user/hbhost/`), which gives each one a private framebuffer and input queue (the
 kernel's virtual display) and draws its window exactly as the HobbyOS desktop would; the
@@ -423,8 +423,8 @@ HobbyOS/
 │   ├── user/              # user-space programs
 │   │   ├── x11sess/       # XSESSION.BIN: starts the X server + IceWM, menu generator
 │   │   ├── hbhost/        # HBHOST.BIN: hosts a native app inside an X window
-│   │   ├── doom/ nes/ rogue/ …            # game ports (PONG, MILLIPED, STARDUST,
-│   │   │                                  #  XNIBBLER and XCRYPT are single files)
+│   │   ├── doom/ nes/ …                   # game ports (PONG, MILLIPED, STARDUST,
+│   │   │                                  #  XNIBBLER are single files)
 │   │   ├── files.c console.c calc.c sysmon.c clock.c hex.c tasks.c …  # desktop apps
 │   │   ├── desktop.c      # the native DESKTOP.BIN (DESKTOP=hobby) and its pinned lists
 │   │   ├── sh.c ls.c grep/ sed/ nano/ …   # the shell and the GNU-style tools

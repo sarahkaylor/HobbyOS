@@ -14,7 +14,7 @@ import argparse, glob, json, os, re, subprocess, sys, time, hashlib
 from datetime import datetime, timezone
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # tools/
 
-PINNED = ["PONG.BIN", "MILLIPED.BIN", "XNIBBLER.BIN", "XCRYPT.BIN", "NES.BIN"]
+PINNED = ["PONG.BIN", "MILLIPED.BIN", "XNIBBLER.BIN", "NES.BIN"]
 
 def sha16(path):
     h = hashlib.sha256()
@@ -120,7 +120,7 @@ def title_loaded(serial_text, name):
     """Identity as an OBSERVED event: the serial must show THIS .BIN actually
     LOADED (a load line), not merely that it is NAMED anywhere.
 
-    GB-075: XCRYPT/NES 'PASSED' whose only appearance was the mcopy and the
+    GB-075: NES 'PASSED' whose only appearance was the mcopy and the
     [MENU] dump — never a load line, never a process.  A title whose BIN never
     appears in the LOAD stream did not load, so it must FAIL regardless of what
     the (still-live) menu shows.  Matching the plain name is NOT enough: every

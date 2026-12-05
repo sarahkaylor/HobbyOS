@@ -11,7 +11,6 @@ the launcher (`src/user/desktop.c` `pinned_games[]`).
 | `PONG.BIN` | PONG | `src/user/pong.c` | full-screen native |
 | `MILLIPED.BIN` | Millipede-style shooter | `src/user/millipede.c` | full-screen native |
 | `XNIBBLER.BIN` | Snake | `src/user/x11/apps/xnibbler/main.c` | X11-window native |
-| `XCRYPT.BIN` | Rogue-like | `src/user/rogue/xcrypt.c` | X11-window native |
 | `NES.BIN` | NES emulator + homebrew | `src/user/nes/` | full-screen native |
 
 Each has a detailed README in `docs/games/README-<game>.md`.

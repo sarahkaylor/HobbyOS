@@ -247,7 +247,7 @@ menu-bar `Go > Root` works; CONSOLE runs `ls`, `ls /home`, `HELLO.BIN`, `seq`; N
 (terminal mode); CLOCK/SYSMON/HEX/TASKS/FIND/DIFF/NOTES/UNIT render; XCALC computes via
 clicks; XEYES follows the pointer; ANTFARM animates around the pointer; BROWSER renders
 HOME.HTM, follows a link and scrolls with the wheel.  Games: PONG, MILLIPED, STARDUST, NES
-(game view, keys move/act), XNIBBLER and XCRYPT (pixel/terminal windows, keys work); DOOM
+(game view, keys move/act), XNIBBLER (pixel window, keys work); DOOM
 starts and exits "No IWAD file was found" (no WAD on the disk, same as the default
 desktop).  After the games exit IceWM keeps the mouse and keyboard.  ARM (TCG): boots to
 IceWM, CONSOLE runs `ls /home`, XCALC computes 2 ENTER 3 + by clicks.

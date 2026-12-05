@@ -65,7 +65,7 @@ for every per-game run. Per-game replay scripts live in `tools/t5/replays/`
 
 - **Full-screen native input routing**: full-screen native games (NES, DOOM)
   get 0 keys under the current desktop; the input path only reaches X11-style
-  windows (PONG, XNIBBLER, XCRYPT). Their interactive "plays a ROM" T5 leg is
+  windows (PONG, XNIBBLER). Their interactive "plays a ROM" T5 leg is
   blocked on one shared platform fix. Never claim an interactive input sub-assert
   for a full-screen game as passing.
 - **intel is gated on GB-057** (intel spawn/fork deadlock — only DESKTOP.BIN

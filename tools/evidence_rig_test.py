@@ -57,19 +57,19 @@ def test_launch_verified():
         check(ok and actual == "XNIBBLER.BIN" and tries == 1,
               "verified launch accepts the first correct title", f"tries={tries}")
 
-        q = FakeQ(["XCRYPT.BIN", "XNIBBLER.BIN"])
+        q = FakeQ(["NES.BIN", "XNIBBLER.BIN"])
         ok, actual, tries = rig.launch_verified(q, serial, "XNIBBLER.BIN", 18)
         check(ok and tries == 2 and actual == "XNIBBLER.BIN",
               "a wrong first launch is retried and the right title accepted",
               f"tries={tries}")
         check("f4" in q.keys, "the wrong window was closed before the retry")
 
-        q = FakeQ(["XCRYPT.BIN"])
+        q = FakeQ(["NES.BIN"])
         ok, actual, tries = rig.launch_verified(q, serial, "XNIBBLER.BIN", 18)
-        check((not ok) and actual == "XCRYPT.BIN" and tries == 3,
+        check((not ok) and actual == "NES.BIN" and tries == 3,
               "an exhausted retry names what actually launched, not the target",
               f"actual={actual} tries={tries}")
-        check(rig.launches(serial)[-1] == "XCRYPT.BIN", "serial keeps the launched names")
+        check(rig.launches(serial)[-1] == "NES.BIN", "serial keeps the launched names")
     finally:
         shutil.rmtree(d)
 
@@ -148,7 +148,7 @@ def test_resolve_slot_by_name():
     dump = ("[MENU] 0=CONSOLE.BIN\n"
             "[MENU] 16=PONG.BIN\n"
             "[MENU] 18=XNIBBLER.BIN\n"
-            "[MENU] 19=XCRYPT.BIN\n"
+            "[MENU] 19=NES.BIN\n"
             "[MENU] count=128\n")
     with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as f:
         f.write(dump)
