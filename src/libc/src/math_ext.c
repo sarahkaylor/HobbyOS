@@ -120,3 +120,25 @@ long double scalbnl(long double x, int n) { return scalbn((double)x, n); }
 /* NaN constructors (C99); the string tag is permitted but ignored. */
 double nan(const char *tagp) { (void)tagp; return __builtin_nan(""); }
 long double nanl(const char *tagp) { (void)tagp; return __builtin_nanl(""); }
+
+/* Math functions FFmpeg's libavutil expects as real libc symbols.
+ * The compiler/headers are freestanding, so these are deliberately simple:
+ * cbrtf/lrintf/... forward to the double implementations; erf uses the
+ * Abramowitz-Stegun 7.1.26 approximation, accurate enough for the filter and
+ * resampler paths that need it. */
+#ifndef HOST_TEST
+float cbrtf(float x) { return (float)HB_NAME(cbrt)((double)x); }
+long lrintf(float x) { return HB_NAME(lrint)((double)x); }
+long long llrintf(float x) { return HB_NAME(llrint)((double)x); }
+
+double erf(double x) {
+  int neg = x < 0.0;
+  if (neg) x = -x;
+  double t = 1.0 / (1.0 + 0.3275911 * x);
+  double y = 1.0 - (((((1.061405429 * t - 1.453152027) * t)
+                     + 1.421413741) * t - 0.284496736) * t
+                     + 0.254829592) * t * exp(-x * x);
+  return neg ? -y : y;
+}
+float erff(float x) { return (float)erf((double)x); }
+#endif

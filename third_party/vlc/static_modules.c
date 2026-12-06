@@ -21,6 +21,8 @@ ENTRY(yuv)
 ENTRY(idummy)
 ENTRY(dummy)
 ENTRY(file)
+ENTRY(avcodec)
+ENTRY(avformat)
 ENTRY(xcb_x11)
 ENTRY(xcb_window)
 ENTRY(ncurses)
@@ -39,6 +41,8 @@ hb_vlc_plugin_cb vlc_static_modules[] = {
     vlc_entry__idummy,
     vlc_entry__dummy,
     vlc_entry__file,
+    vlc_entry__avcodec,
+    vlc_entry__avformat,
     vlc_entry__xcb_x11,
     vlc_entry__xcb_window,
     vlc_entry__ncurses,

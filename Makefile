@@ -2072,16 +2072,26 @@ $(GTK_BIN): $(OBJ_DIR)/gtk_demo.o $(OBJ_DIR)/libc.a $(GTK_STAMP)
 	  --start-group $(OBJ_DIR)/gtk_demo.o $(OBJ_DIR)/libc.a $(GTK_LIBS) --end-group
 	$(OBJCOPY) -O binary $(OBJ_DIR)/gtk.elf $(GTK_BIN)
 
+# --- FFmpeg codec closure for VLC (static, codec/demuxer-only) -----------
+FFMPEG_BUILD_DIR = third_party/ffmpeg/build/$(ARCH)
+FFMPEG_LIBAVCODEC = $(FFMPEG_BUILD_DIR)/prefix/lib/libavcodec.a
+
+$(FFMPEG_LIBAVCODEC): third_party/ffmpeg/build.sh \
+	third_party/ffmpeg/patches/ffmpeg/0001-hobbyos.patch \
+	third_party/ffmpeg/dl/ffmpeg-6.1.2.tar.xz
+	bash third_party/ffmpeg/build.sh --arch $(ARCH) -j $(or $(X11_JOBS),8)
+
 # --- VLC 3.0.21 (static module bank; no dlopen) --------------------------
 # third_party/vlc/build.sh applies the HobbyOS patch set, links the selected
-# module archives into bin/vlc through static_modules.c, and emits a flat
-# VLC.BIN.  The static XCB vout renders into the IceWM vout window.
+# module archives (including avcodec/avformat) into bin/vlc through
+# static_modules.c, and emits a flat VLC.BIN.  The static XCB vout renders
+# into the IceWM vout window; avcodec/avformat come from the FFmpeg closure.
 VLC_BUILD_DIR = third_party/vlc/build/$(ARCH)
 VLC_BIN = $(OBJ_DIR)/vlc.bin
 
 $(VLC_BUILD_DIR)/VLC.BIN: third_party/vlc/build.sh third_party/vlc/static_modules.c \
 	third_party/vlc/patches/vlc/0001-hobbyos.patch third_party/vlc/dl/vlc-3.0.21.tar.xz \
-	$(CURSES_STAMP) | x11-staged
+	$(CURSES_STAMP) $(FFMPEG_LIBAVCODEC) | x11-staged
 	bash third_party/vlc/build.sh --arch $(ARCH) -j $(or $(X11_JOBS),8)
 
 $(VLC_BIN): $(VLC_BUILD_DIR)/VLC.BIN

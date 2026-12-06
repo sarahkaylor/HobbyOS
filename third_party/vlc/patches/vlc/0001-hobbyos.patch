@@ -60,6 +60,83 @@ diff -ruN vlc-clean/bin/vlc.c vlc-final/bin/vlc.c
  
      /* Restore default signal behaviour after 3 seconds */
      sigemptyset (&set);
+diff -ruN vlc-clean/compat/tfind.c vlc-final/compat/tfind.c
+--- a/compat/tfind.c	2024-06-05 10:56:07
++++ b/compat/tfind.c	2026-12-05 21:32:14
+@@ -32,10 +32,8 @@
+ 
+ /* delete node with given key */
+ void *
+-tdelete(vkey, vrootp, compar)
+-	const void *vkey;	/* key to be deleted */
+-	void      **vrootp;	/* address of the root of tree */
+-	int       (*compar) (const void *, const void *);
++tdelete(const void *vkey, void **vrootp,
++        int (*compar) (const void *, const void *))
+ {
+ 	node_t **rootp = (node_t **)vrootp;
+ 	node_t *p, *q, *r;
+@@ -104,9 +102,7 @@
+ }
+ 
+ void
+-tdestroy(vrootp, freefct)
+-       void *vrootp;
+-       void (*freefct)(void *);
++tdestroy(void *vrootp, void (*freefct)(void *))
+ {
+   node_t *root = (node_t *) vrootp;
+ 
+@@ -130,10 +126,8 @@
+ 
+ /* find a node, or return 0 */
+ void *
+-tfind(vkey, vrootp, compar)
+-	const void *vkey;		/* key to be found */
+-	const void **vrootp;		/* address of the tree root */
+-	int (*compar) (const void *, const void *);
++tfind(const void *vkey, const void **vrootp,
++      int (*compar) (const void *, const void *))
+ {
+ 	node_t * const *rootp = (node_t * const*)vrootp;
+ 
+@@ -171,10 +165,8 @@
+ 
+ /* find or insert datum into search tree */
+ void *
+-tsearch(vkey, vrootp, compar)
+-	const void *vkey;		/* key to be located */
+-	void **vrootp;			/* address of tree root */
+-	int (*compar) (const void *, const void *);
++tsearch(const void *vkey, void **vrootp,
++        int (*compar) (const void *, const void *))
+ {
+ 	node_t *q;
+ 	node_t **rootp = (node_t **)vrootp;
+@@ -221,10 +213,8 @@
+ 
+ /* Walk the nodes of a tree */
+ static void
+-twalk_recurse(root, action, level)
+-	const node_t *root;	/* Root of the tree to be walked */
+-	void (*action) (const void *, VISIT, int);
+-	int level;
++twalk_recurse(const node_t *root, void (*action) (const void *, VISIT, int),
++              int level)
+ {
+ 	assert(root != NULL);
+ 	assert(action != NULL);
+@@ -244,9 +234,7 @@
+ 
+ /* Walk the nodes of a tree */
+ void
+-twalk(vroot, action)
+-	const void *vroot;	/* Root of the tree to be walked */
+-	void (*action) (const void *, VISIT, int);
++twalk(const void *vroot, void (*action) (const void *, VISIT, int))
+ {
+ 	if (vroot != NULL && action != NULL)
+ 		twalk_recurse(vroot, action, 0);
 diff -ruN vlc-clean/configure vlc-final/configure
 --- a/configure	2024-06-05 11:02:21
 +++ b/configure	2026-12-05 19:35:51

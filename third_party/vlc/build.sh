@@ -29,12 +29,17 @@ case "$ARCH" in arm|intel) ;; *) echo "vlc/build.sh: --arch arm|intel required" 
 BUILD="$VLC_DIR/build/$ARCH"
 SRC="$BUILD/src/vlc-3.0.21"
 PREFIX="$ROOT/third_party/x11/build/$ARCH/prefix"
+FFMPEG_PREFIX="$ROOT/third_party/ffmpeg/build/$ARCH/prefix"
 TARBALL="$VLC_DIR/dl/vlc-3.0.21.tar.xz"
 SUMFILE="$VLC_DIR/sums/vlc-3.0.21.tar.xz.sha256"
 
 [ -f "$TARBALL" ] || { echo "missing $TARBALL" >&2; exit 1; }
 [ -f "$PREFIX/lib/pkgconfig/xcb.pc" ] || {
   echo "missing X11 prefix at $PREFIX; run third_party/x11/build.sh first" >&2; exit 1; }
+if [ ! -f "$FFMPEG_PREFIX/lib/libavcodec.a" ]; then
+  echo "[vlc:$ARCH] building FFmpeg closure first"
+  bash "$ROOT/third_party/ffmpeg/build.sh" --arch "$ARCH" -j "$JOBS"
+fi
 
 if [ -f "$BUILD/VLC.BIN" ] && [ "$FORCE" = 0 ]; then
   echo "[vlc:$ARCH] up to date: $BUILD/VLC.BIN"
@@ -46,9 +51,13 @@ mkdir -p "$BUILD" "$BUILD/logs"
 . "$ROOT/third_party/x11/cross/env.sh" "$ARCH" "$PREFIX" "$BUILD/tools"
 
 export CFLAGS="$CFLAGS -O2 -g -DHOBBYOS -DHOBBYOS_NO_OVERRIDE -DALLOW_RUN_AS_ROOT"
-export CPPFLAGS="$CPPFLAGS -DHOBBYOS -DHOBBYOS_NO_OVERRIDE -DALLOW_RUN_AS_ROOT"
+export CPPFLAGS="$CPPFLAGS -DHOBBYOS -DHOBBYOS_NO_OVERRIDE -DALLOW_RUN_AS_ROOT -I$FFMPEG_PREFIX/include"
+export LDFLAGS="$LDFLAGS -L$FFMPEG_PREFIX/lib"
 export NCURSES_CFLAGS="-I$PREFIX/include/ncursesw -I$PREFIX/include"
 export NCURSES_LIBS="-L$PREFIX/lib -lncursesw -ltinfow"
+export PKG_CONFIG="$(command -v pkg-config)"
+export PKG_CONFIG_LIBDIR="$FFMPEG_PREFIX/lib/pkgconfig:$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig"
+export PKG_CONFIG_PATH=
 
 echo "[vlc:$ARCH] extracting"
 rm -rf "$SRC"
@@ -69,7 +78,8 @@ echo "[vlc:$ARCH] configure"
     --enable-xcb --enable-ncurses --disable-xvideo \
     --disable-alsa --disable-pulse --disable-oss \
     --disable-sdl --disable-sdl-image \
-    --disable-avcodec --disable-avformat --disable-swscale --disable-postproc \
+    --enable-avcodec --enable-avformat \
+    --disable-swscale --disable-postproc \
     --disable-live555 --disable-lua --disable-dbus --disable-libva --disable-v4l2 \
     --disable-mad --disable-vorbis --disable-ogg --disable-flac --disable-faad \
     --disable-theora --disable-speex --disable-opus --disable-x264 --disable-vpx \
@@ -98,7 +108,7 @@ for token in ("libadaptive_plugin.la", "libvlc_adaptive.la"):
 open(p, "w").write(s)
 PY
 
-PREFIX_LIBS="-L$PREFIX/lib -lxcb-shm -lxcb-composite -lxcb-xfixes -lxcb-shape -lxcb-randr -lxcb-render -lxcb -lXau -lncursesw -ltinfow"
+PREFIX_LIBS="-L$FFMPEG_PREFIX/lib -lavcodec -lavformat -lavutil -lswscale -lswresample -L$PREFIX/lib -lxcb-shm -lxcb-composite -lxcb-xfixes -lxcb-shape -lxcb-randr -lxcb-render -lxcb -lXau -lncursesw -ltinfow"
 python3 - "$SRC" "$PREFIX_LIBS" <<'PY'
 import re, sys
 src, prefix_libs = sys.argv[1], sys.argv[2]
@@ -108,8 +118,9 @@ mods = " ".join(
     "../modules/.libs/lib%s_plugin.a" % n
     for n in (
         "filesystem", "wav", "avi", "araw", "rawvideo", "afile", "yuv",
-        "idummy", "dummy", "file_logger", "xcb_x11", "xcb_window", "ncurses",
-        "i420_rgb", "i420_yuy2", "yuy2_i420",
+        "idummy", "dummy", "file_logger", "avcodec", "avformat",
+        "xcb_x11", "xcb_window", "ncurses", "i420_rgb", "i420_yuy2",
+        "yuy2_i420",
     )
 ) + " ../modules/.libs/libvlc_xcb_events.a " + prefix_libs
 

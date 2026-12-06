@@ -1,0 +1,10 @@
+--- a/libavformat/utils.c	2024-08-01 18:22:48
++++ b/libavformat/utils.c	2026-12-05 21:14:03
+@@ -22,6 +22,7 @@
+ #include <stdint.h>
+ 
+ #include "config.h"
++#include <unistd.h>
+ 
+ #include "libavutil/avstring.h"
+ #include "libavutil/bprint.h"

@@ -232,3 +232,6 @@ user-data
 
 # VLC build tree (third_party/vlc/build.sh)
 third_party/vlc/build/
+
+# FFmpeg build tree (third_party/ffmpeg/build.sh)
+third_party/ffmpeg/build/
