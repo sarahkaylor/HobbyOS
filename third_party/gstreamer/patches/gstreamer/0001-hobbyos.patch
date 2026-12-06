@@ -1,0 +1,10 @@
+--- gst-pristine/gst/gstpoll.c	2024-12-03 17:29:07
++++ gstreamer-1.24.10/gst/gstpoll.c	2026-12-05 22:44:09
+@@ -61,6 +61,7 @@
+ #include "glib-compat-private.h"
+
+ #include <sys/types.h>
++#include <sys/select.h>
+
+ #ifdef HAVE_UNISTD_H
+ #include <unistd.h>

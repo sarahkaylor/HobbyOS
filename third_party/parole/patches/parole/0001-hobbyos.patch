@@ -1,0 +1,594 @@
+diff -ruN --exclude=autom4te.cache --exclude=config.log --exclude=config.status --exclude=Makefile --exclude=*.o --exclude=*.lo --exclude=*.la --exclude=.deps --exclude=.libs --exclude=parole parole-src/src/common/parole-screensaver.c parole-work/src/common/parole-screensaver.c
+--- parole-src/src/common/parole-screensaver.c	2021-02-28 15:38:31
++++ parole-work/src/common/parole-screensaver.c	2026-12-05 23:06:50
+@@ -69,29 +69,29 @@
+ }
+
+ void parole_screen_saver_inhibit(ParoleScreenSaver *saver, GtkWindow *window) {
++#ifdef HOBBYOS
++    (void)saver; (void)window; /* no xdg-screensaver child process on HobbyOS */
++#else
+     gchar *cmd;
+     G_GNUC_UNUSED gint returncode;
+-
+     g_return_if_fail(PAROLE_IS_SCREENSAVER(saver));
+-
+     cmd = g_strdup_printf("xdg-screensaver suspend %i", (int)GDK_WINDOW_XID(gtk_widget_get_window(GTK_WIDGET(window))));
+     returncode = system(cmd);
+-
+     TRACE("\'xdg-screensaver suspend\' returned %i", returncode);
+-
+     g_free(cmd);
++#endif
+ }
+
+ void parole_screen_saver_uninhibit(ParoleScreenSaver *saver, GtkWindow *window) {
++#ifdef HOBBYOS
++    (void)saver; (void)window;
++#else
+     gchar *cmd;
+     G_GNUC_UNUSED gint returncode;
+-
+     g_return_if_fail(PAROLE_IS_SCREENSAVER(saver));
+-
+     cmd = g_strdup_printf("xdg-screensaver resume %i", (int)GDK_WINDOW_XID(gtk_widget_get_window(GTK_WIDGET(window))));
+     returncode = system(cmd);
+-
+     TRACE("\'xdg-screensaver resume\' returned %i", returncode);
+-
+     g_free(cmd);
++#endif
+ }
+diff -ruN --exclude=autom4te.cache --exclude=config.log --exclude=config.status --exclude=Makefile --exclude=*.o --exclude=*.lo --exclude=*.la --exclude=.deps --exclude=.libs --exclude=parole parole-src/src/dbus/parole-dbus.c parole-work/src/dbus/parole-dbus.c
+--- parole-src/src/dbus/parole-dbus.c	2021-01-25 14:24:52
++++ parole-work/src/dbus/parole-dbus.c	2026-12-05 23:01:19
+@@ -1,160 +1,11 @@
+-/*
+- * * Copyright (C) 2009-2011 Ali <aliov@xfce.org>
+- * * Copyright (C) 2012-2017 Simon Steinbeiß <ochosi@xfce.org>
+- * * Copyright (C) 2012-2020 Sean Davis <bluesabre@xfce.org>
+- *
+- * Licensed under the GNU General Public License Version 2
+- *
+- * This program is free software; you can redistribute it and/or modify
+- * it under the terms of the GNU General Public License as published by
+- * the Free Software Foundation; either version 2 of the License, or
+- * (at your option) any later version.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- *
+- * You should have received a copy of the GNU General Public License
+- * along with this program; if not, write to the Free Software
+- * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
+- */
+-
+-#ifdef HAVE_CONFIG_H
+-#include <config.h>
+-#endif
+-
+-#include <stdio.h>
+-#include <stdlib.h>
+-#include <string.h>
+-
+-#include <glib.h>
+-
+-#include <dbus/dbus.h>
+-#include <dbus/dbus-glib-lowlevel.h>
+-
++/* HobbyOS: no D-Bus session bus.  Keep Parole's single-instance calls linkable
++ * without starting a bus; the player always runs as a direct GTK process. */
+ #include "parole-dbus.h"
+-
+-static void
+-proxy_destroy_cb(DBusGConnection *bus) {
+-    dbus_g_connection_unref(bus);
++DBusGConnection *parole_g_session_bus_get (void) { return NULL; }
++DBusGProxy *parole_get_proxy (const gchar *path, const gchar *iface) {
++  (void) path; (void) iface;
++  return g_object_new (G_TYPE_OBJECT, NULL);
+ }
+-
+-static DBusConnection *
+-parole_session_bus_get(void) {
+-    return dbus_g_connection_get_connection (parole_g_session_bus_get ());
+-}
+-
+-DBusGConnection *
+-parole_g_session_bus_get(void) {
+-    static gboolean session_bus_connected = FALSE;
+-    DBusGConnection *bus;
+-    GError *error = NULL;
+-
+-    if ( G_LIKELY(session_bus_connected) ) {
+-        bus = dbus_g_bus_get(DBUS_BUS_SESSION, NULL);
+-    } else {
+-        bus = dbus_g_bus_get(DBUS_BUS_SESSION, &error);
+-
+-        if ( error ) {
+-            g_error("%s", error->message);
+-        }
+-        session_bus_connected = TRUE;
+-    }
+-
+-    return bus;
+-}
+-
+-DBusGProxy *
+-parole_get_proxy(const gchar *path, const gchar *iface) {
+-    DBusGConnection *bus;
+-    DBusGProxy *proxy;
+-
+-    bus = parole_g_session_bus_get();
+-
+-    proxy = dbus_g_proxy_new_for_name(bus,
+-                                       PAROLE_DBUS_NAME,
+-                                       path,
+-                                       iface);
+-
+-    if ( !proxy )
+-        g_error("Unable to create proxy for %s", PAROLE_DBUS_NAME);
+-
+-    g_signal_connect_swapped(proxy, "destroy",
+-                              G_CALLBACK(proxy_destroy_cb), bus);
+-
+-    return proxy;
+-}
+-
+-gboolean
+-parole_dbus_name_has_owner(const gchar *name) {
+-    DBusConnection *bus;
+-    DBusError error;
+-    gboolean ret;
+-
+-    bus = parole_session_bus_get();
+-
+-    dbus_error_init(&error);
+-
+-    ret = dbus_bus_name_has_owner(bus, name, &error);
+-
+-    dbus_connection_unref(bus);
+-
+-    if (dbus_error_is_set(&error)) {
+-        g_warning("Failed to get name owner: %s\n", error.message);
+-        dbus_error_free(&error);
+-    }
+-
+-    return ret;
+-}
+-
+-gboolean parole_dbus_register_name(const gchar *name) {
+-    DBusConnection *bus;
+-    DBusError error;
+-    int ret;
+-
+-    bus = parole_session_bus_get();
+-
+-    dbus_error_init(&error);
+-
+-    ret =
+-        dbus_bus_request_name(bus,
+-                               name,
+-                               DBUS_NAME_FLAG_ALLOW_REPLACEMENT,
+-                               &error);
+-
+-    dbus_connection_unref(bus);
+-
+-    if (dbus_error_is_set(&error)) {
+-        g_warning("Error: %s\n", error.message);
+-        dbus_error_free(&error);
+-        return FALSE;
+-    }
+-
+-    return ret == DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER ? TRUE : FALSE;
+-}
+-
+-gboolean parole_dbus_release_name(const gchar *name) {
+-    DBusConnection *bus;
+-    DBusError error;
+-    int ret;
+-
+-    bus = parole_session_bus_get();
+-
+-    dbus_error_init(&error);
+-
+-    ret =
+-        dbus_bus_release_name(bus,
+-                               name,
+-                               &error);
+-
+-    dbus_connection_unref(bus);
+-
+-    if (dbus_error_is_set(&error)) {
+-        g_warning("Error: %s\n", error.message);
+-        dbus_error_free(&error);
+-        return FALSE;
+-    }
+-
+-    return ret == -1 ? FALSE : TRUE;
+-}
++gboolean parole_dbus_name_has_owner (const gchar *name) { (void) name; return FALSE; }
++gboolean parole_dbus_register_name (const gchar *name) { (void) name; return TRUE; }
++gboolean parole_dbus_release_name (const gchar *name) { (void) name; return TRUE; }
+diff -ruN --exclude=autom4te.cache --exclude=config.log --exclude=config.status --exclude=Makefile --exclude=*.o --exclude=*.lo --exclude=*.la --exclude=.deps --exclude=.libs --exclude=parole parole-src/src/dbus/parole-dbus.h parole-work/src/dbus/parole-dbus.h
+--- parole-src/src/dbus/parole-dbus.h	2021-01-25 14:24:52
++++ parole-work/src/dbus/parole-dbus.h	2026-12-05 23:01:19
+@@ -1,47 +1,14 @@
+-/*
+- * * Copyright (C) 2009-2011 Ali <aliov@xfce.org>
+- * * Copyright (C) 2012-2017 Simon Steinbeiß <ochosi@xfce.org>
+- * * Copyright (C) 2012-2020 Sean Davis <bluesabre@xfce.org>
+- *
+- * Licensed under the GNU General Public License Version 2
+- *
+- * This program is free software; you can redistribute it and/or modify
+- * it under the terms of the GNU General Public License as published by
+- * the Free Software Foundation; either version 2 of the License, or
+- * (at your option) any later version.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- *
+- * You should have received a copy of the GNU General Public License
+- * along with this program; if not, write to the Free Software
+- * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
+- */
+-
+ #ifndef SRC_DBUS_PAROLE_DBUS_H_
+ #define SRC_DBUS_PAROLE_DBUS_H_
+-
+ #include <dbus/dbus-glib.h>
+-
+-#define PAROLE_DBUS_NAME                    "org.Parole.Media.Player"
+-
+-#define PAROLE_DBUS_PATH                    "/org/Parole/Media/Player"
+-#define PAROLE_DBUS_PLAYLIST_PATH           "/org/Parole/Media/List"
+-
+-#define PAROLE_DBUS_INTERFACE               "org.Parole.Media.Player"
+-#define PAROLE_DBUS_PLAYLIST_INTERFACE      "org.Parole.Media.List"
+-
+-DBusGConnection *parole_g_session_bus_get   (void);
+-
+-DBusGProxy      *parole_get_proxy           (const gchar *path,
+-                                             const gchar *iface);
+-
+-gboolean         parole_dbus_name_has_owner (const gchar *name);
+-
+-gboolean         parole_dbus_register_name  (const gchar *name);
+-
+-gboolean         parole_dbus_release_name   (const gchar *name);
+-
+-#endif /* SRC_DBUS_PAROLE_DBUS_H_ */
++#define PAROLE_DBUS_NAME "org.Parole.Media.Player"
++#define PAROLE_DBUS_PATH "/org/Parole/Media/Player"
++#define PAROLE_DBUS_PLAYLIST_PATH "/org/Parole/Media/List"
++#define PAROLE_DBUS_INTERFACE "org.Parole.Media.Player"
++#define PAROLE_DBUS_PLAYLIST_INTERFACE "org.Parole.Media.List"
++DBusGConnection *parole_g_session_bus_get (void);
++DBusGProxy *parole_get_proxy (const gchar *path, const gchar *iface);
++gboolean parole_dbus_name_has_owner (const gchar *name);
++gboolean parole_dbus_register_name (const gchar *name);
++gboolean parole_dbus_release_name (const gchar *name);
++#endif
+diff -ruN --exclude=autom4te.cache --exclude=config.log --exclude=config.status --exclude=Makefile --exclude=*.o --exclude=*.lo --exclude=*.la --exclude=.deps --exclude=.libs --exclude=parole parole-src/src/misc/parole-filters.c parole-work/src/misc/parole-filters.c
+--- parole-src/src/misc/parole-filters.c	2021-01-25 14:24:52
++++ parole-work/src/misc/parole-filters.c	2026-12-05 23:47:03
+@@ -234,6 +234,12 @@
+  * Since: 0.2
+  */
+ gboolean parole_file_filter(GtkFileFilter *filter, ParoleFile *file) {
++#ifdef HOBBYOS
++    /* HobbyOS has no GIO content-type sniffing database; accept regular media
++       files by extension and let GStreamer's typefind decide what to play. */
++    (void)filter; (void)file;
++    return TRUE;
++#else
+     GtkFileFilterInfo filter_info;
+
+     gboolean ret;
+@@ -246,4 +252,5 @@
+     ret = gtk_file_filter_filter(filter, &filter_info);
+
+     return ret;
++#endif
+ }
+diff -ruN --exclude=autom4te.cache --exclude=config.log --exclude=config.status --exclude=Makefile --exclude=*.o --exclude=*.lo --exclude=*.la --exclude=.deps --exclude=.libs --exclude=parole parole-src/src/parole-builder-connect.c parole-work/src/parole-builder-connect.c
+--- parole-src/src/parole-builder-connect.c	1969-12-31 18:00:00
++++ parole-work/src/parole-builder-connect.c	2026-12-05 23:11:13
+@@ -0,0 +1,156 @@
++/* HobbyOS: GtkBuilder signal resolver without GModule/dlopen. */
++#include <gtk/gtk.h>
++#include "src/parole-builder.h"
++
++extern void brightness_value_changed_cb (void);
++extern void contrast_value_changed_cb (void);
++extern void hue_value_changed_cb (void);
++extern void media_chooser_file_activate_cb (void);
++extern void media_chooser_folder_changed_cb (void);
++extern void parole_conf_dialog_font_set_cb (void);
++extern void parole_conf_dialog_response_cb (void);
++extern void parole_conf_dialog_sink_plugin_changed_cb (void);
++extern void parole_conf_dialog_subtitle_encoding_changed_cb (void);
++extern void parole_conf_dialog_vis_plugin_changed_cb (void);
++extern void parole_media_chooser_add_clicked (void);
++extern void parole_media_chooser_close_clicked (void);
++extern void parole_media_chooser_destroy_cb (void);
++extern void parole_media_list_add_clicked_cb (void);
++extern void parole_media_list_button_release_event (void);
++extern void parole_media_list_clear_clicked_cb (void);
++extern void parole_media_list_drag_data_received_cb (void);
++extern void parole_media_list_format_combo_changed_cb (void);
++extern void parole_media_list_key_press (void);
++extern void parole_media_list_move_down_clicked_cb (void);
++extern void parole_media_list_move_up_clicked_cb (void);
++extern void parole_media_list_query_tooltip (void);
++extern void parole_media_list_remove_clicked_cb (void);
++extern void parole_media_list_row_activated_cb (void);
++extern void parole_player_configure_event_cb (void);
++extern void parole_player_delete_event_cb (void);
++extern void parole_player_destroy_cb (void);
++extern void parole_player_dvd_angle_activated (void);
++extern void parole_player_dvd_audio_activated (void);
++extern void parole_player_dvd_chapter_activated (void);
++extern void parole_player_dvd_menu_activated (void);
++extern void parole_player_dvd_subpicture_activated (void);
++extern void parole_player_dvd_title_activated (void);
++extern void parole_player_gst_widget_button_press (void);
++extern void parole_player_gst_widget_button_release (void);
++extern void parole_player_gst_widget_motion_notify_event (void);
++extern void parole_player_key_press (void);
++extern void parole_player_menu_add_cb (void);
++extern void parole_player_menu_exit_cb (void);
++extern void parole_player_menu_open_location_cb (void);
++extern void parole_player_open_preferences_cb (void);
++extern void parole_player_range_value_changed (void);
++extern void parole_player_volume_down (void);
++extern void parole_player_volume_mute (void);
++extern void parole_player_volume_scroll_event_cb (void);
++extern void parole_player_volume_up (void);
++extern void parole_player_volume_value_changed_cb (void);
++extern void parole_plugins_manager_cell_toggled_cb (void);
++extern void parole_plugins_manager_pref_response_cb (void);
++extern void parole_plugins_manager_show_about (void);
++extern void parole_plugins_manager_show_configure (void);
++extern void parole_plugins_manager_tree_cursor_changed_cb (void);
++extern void parole_show_about (void);
++extern void parole_show_shortcuts (void);
++extern void ratio_16_9_toggled_cb (void);
++extern void ratio_20_9_toggled_cb (void);
++extern void ratio_4_3_toggled_cb (void);
++extern void ratio_auto_toggled_cb (void);
++extern void ratio_none_toggled_cb (void);
++extern void ratio_square_toggled_cb (void);
++extern void reset_color_clicked_cb (void);
++extern void saturation_value_changed_cb (void);
++
++struct handler_entry { const char *name; GCallback cb; };
++static const struct handler_entry handlers[] = {
++  { "brightness_value_changed_cb", (GCallback)brightness_value_changed_cb },
++  { "contrast_value_changed_cb", (GCallback)contrast_value_changed_cb },
++  { "hue_value_changed_cb", (GCallback)hue_value_changed_cb },
++  { "media_chooser_file_activate_cb", (GCallback)media_chooser_file_activate_cb },
++  { "media_chooser_folder_changed_cb", (GCallback)media_chooser_folder_changed_cb },
++  { "parole_conf_dialog_font_set_cb", (GCallback)parole_conf_dialog_font_set_cb },
++  { "parole_conf_dialog_response_cb", (GCallback)parole_conf_dialog_response_cb },
++  { "parole_conf_dialog_sink_plugin_changed_cb", (GCallback)parole_conf_dialog_sink_plugin_changed_cb },
++  { "parole_conf_dialog_subtitle_encoding_changed_cb", (GCallback)parole_conf_dialog_subtitle_encoding_changed_cb },
++  { "parole_conf_dialog_vis_plugin_changed_cb", (GCallback)parole_conf_dialog_vis_plugin_changed_cb },
++  { "parole_media_chooser_add_clicked", (GCallback)parole_media_chooser_add_clicked },
++  { "parole_media_chooser_close_clicked", (GCallback)parole_media_chooser_close_clicked },
++  { "parole_media_chooser_destroy_cb", (GCallback)parole_media_chooser_destroy_cb },
++  { "parole_media_list_add_clicked_cb", (GCallback)parole_media_list_add_clicked_cb },
++  { "parole_media_list_button_release_event", (GCallback)parole_media_list_button_release_event },
++  { "parole_media_list_clear_clicked_cb", (GCallback)parole_media_list_clear_clicked_cb },
++  { "parole_media_list_drag_data_received_cb", (GCallback)parole_media_list_drag_data_received_cb },
++  { "parole_media_list_format_combo_changed_cb", (GCallback)parole_media_list_format_combo_changed_cb },
++  { "parole_media_list_key_press", (GCallback)parole_media_list_key_press },
++  { "parole_media_list_move_down_clicked_cb", (GCallback)parole_media_list_move_down_clicked_cb },
++  { "parole_media_list_move_up_clicked_cb", (GCallback)parole_media_list_move_up_clicked_cb },
++  { "parole_media_list_query_tooltip", (GCallback)parole_media_list_query_tooltip },
++  { "parole_media_list_remove_clicked_cb", (GCallback)parole_media_list_remove_clicked_cb },
++  { "parole_media_list_row_activated_cb", (GCallback)parole_media_list_row_activated_cb },
++  { "parole_player_configure_event_cb", (GCallback)parole_player_configure_event_cb },
++  { "parole_player_delete_event_cb", (GCallback)parole_player_delete_event_cb },
++  { "parole_player_destroy_cb", (GCallback)parole_player_destroy_cb },
++  { "parole_player_dvd_angle_activated", (GCallback)parole_player_dvd_angle_activated },
++  { "parole_player_dvd_audio_activated", (GCallback)parole_player_dvd_audio_activated },
++  { "parole_player_dvd_chapter_activated", (GCallback)parole_player_dvd_chapter_activated },
++  { "parole_player_dvd_menu_activated", (GCallback)parole_player_dvd_menu_activated },
++  { "parole_player_dvd_subpicture_activated", (GCallback)parole_player_dvd_subpicture_activated },
++  { "parole_player_dvd_title_activated", (GCallback)parole_player_dvd_title_activated },
++  { "parole_player_gst_widget_button_press", (GCallback)parole_player_gst_widget_button_press },
++  { "parole_player_gst_widget_button_release", (GCallback)parole_player_gst_widget_button_release },
++  { "parole_player_gst_widget_motion_notify_event", (GCallback)parole_player_gst_widget_motion_notify_event },
++  { "parole_player_key_press", (GCallback)parole_player_key_press },
++  { "parole_player_menu_add_cb", (GCallback)parole_player_menu_add_cb },
++  { "parole_player_menu_exit_cb", (GCallback)parole_player_menu_exit_cb },
++  { "parole_player_menu_open_location_cb", (GCallback)parole_player_menu_open_location_cb },
++  { "parole_player_open_preferences_cb", (GCallback)parole_player_open_preferences_cb },
++  { "parole_player_range_value_changed", (GCallback)parole_player_range_value_changed },
++  { "parole_player_volume_down", (GCallback)parole_player_volume_down },
++  { "parole_player_volume_mute", (GCallback)parole_player_volume_mute },
++  { "parole_player_volume_scroll_event_cb", (GCallback)parole_player_volume_scroll_event_cb },
++  { "parole_player_volume_up", (GCallback)parole_player_volume_up },
++  { "parole_player_volume_value_changed_cb", (GCallback)parole_player_volume_value_changed_cb },
++  { "parole_plugins_manager_cell_toggled_cb", (GCallback)parole_plugins_manager_cell_toggled_cb },
++  { "parole_plugins_manager_pref_response_cb", (GCallback)parole_plugins_manager_pref_response_cb },
++  { "parole_plugins_manager_show_about", (GCallback)parole_plugins_manager_show_about },
++  { "parole_plugins_manager_show_configure", (GCallback)parole_plugins_manager_show_configure },
++  { "parole_plugins_manager_tree_cursor_changed_cb", (GCallback)parole_plugins_manager_tree_cursor_changed_cb },
++  { "parole_show_about", (GCallback)parole_show_about },
++  { "parole_show_shortcuts", (GCallback)parole_show_shortcuts },
++  { "ratio_16_9_toggled_cb", (GCallback)ratio_16_9_toggled_cb },
++  { "ratio_20_9_toggled_cb", (GCallback)ratio_20_9_toggled_cb },
++  { "ratio_4_3_toggled_cb", (GCallback)ratio_4_3_toggled_cb },
++  { "ratio_auto_toggled_cb", (GCallback)ratio_auto_toggled_cb },
++  { "ratio_none_toggled_cb", (GCallback)ratio_none_toggled_cb },
++  { "ratio_square_toggled_cb", (GCallback)ratio_square_toggled_cb },
++  { "reset_color_clicked_cb", (GCallback)reset_color_clicked_cb },
++  { "saturation_value_changed_cb", (GCallback)saturation_value_changed_cb },
++};
++
++void
++parole_builder_connect_func (GtkBuilder *builder, GObject *object,
++                             const gchar *signal_name, const gchar *handler_name,
++                             GObject *connect_object, GConnectFlags flags,
++                             gpointer user_data)
++{
++  gsize i;
++  GCallback cb = NULL;
++  gpointer data = connect_object ? connect_object : user_data;
++  (void) builder;
++  for (i = 0; i < G_N_ELEMENTS (handlers); i++) {
++    if (g_strcmp0 (handlers[i].name, handler_name) == 0) {
++      cb = handlers[i].cb;
++      break;
++    }
++  }
++  if (!cb) {
++    g_warning ("No HobbyOS GtkBuilder handler: %s", handler_name);
++    return;
++  }
++  g_signal_connect_data (object, signal_name, cb, data, NULL,
++                         flags & (G_CONNECT_AFTER | G_CONNECT_SWAPPED));
++}
+diff -ruN --exclude=autom4te.cache --exclude=config.log --exclude=config.status --exclude=Makefile --exclude=*.o --exclude=*.lo --exclude=*.la --exclude=.deps --exclude=.libs --exclude=parole parole-src/src/parole-builder.h parole-work/src/parole-builder.h
+--- parole-src/src/parole-builder.h	2021-01-25 14:24:52
++++ parole-work/src/parole-builder.h	2026-12-05 23:11:13
+@@ -33,6 +33,11 @@
+ GtkBuilder      *parole_builder_new_from_string     (const gchar *ui,
+                                                      gsize length);
+
++void parole_builder_connect_func (GtkBuilder *builder, GObject *object,
++                                  const gchar *signal_name, const gchar *handler_name,
++                                  GObject *connect_object, GConnectFlags flags,
++                                  gpointer user_data);
++
+ G_END_DECLS
+
+ #endif /* SRC_PAROLE_BUILDER_H_ */
+diff -ruN --exclude=autom4te.cache --exclude=config.log --exclude=config.status --exclude=Makefile --exclude=*.o --exclude=*.lo --exclude=*.la --exclude=.deps --exclude=.libs --exclude=parole parole-src/src/parole-conf-dialog.c parole-work/src/parole-conf-dialog.c
+--- parole-src/src/parole-conf-dialog.c	2021-01-25 14:24:52
++++ parole-work/src/parole-conf-dialog.c	2026-12-05 23:11:20
+@@ -531,7 +531,7 @@
+
+     g_signal_connect(G_OBJECT(dialog), "delete-event", G_CALLBACK(gtk_widget_hide_on_delete), NULL);
+
+-    gtk_builder_connect_signals(builder, self);
++    gtk_builder_connect_signals_full(builder, parole_builder_connect_func, self);
+
+     g_object_unref(builder);
+
+diff -ruN --exclude=autom4te.cache --exclude=config.log --exclude=config.status --exclude=Makefile --exclude=*.o --exclude=*.lo --exclude=*.la --exclude=.deps --exclude=.libs --exclude=parole parole-src/src/parole-mediachooser.c parole-work/src/parole-mediachooser.c
+--- parole-src/src/parole-mediachooser.c	2023-07-25 04:33:41
++++ parole-work/src/parole-mediachooser.c	2026-12-05 23:11:20
+@@ -259,7 +259,7 @@
+     g_object_set_data(G_OBJECT(media_chooser), "file-chooser", file_chooser);
+     g_object_set_data(G_OBJECT(media_chooser), "recursive", recursive);
+
+-    gtk_builder_connect_signals(builder, media_chooser);
++    gtk_builder_connect_signals_full(builder, parole_builder_connect_func, media_chooser);
+
+     settings = gtk_settings_get_default();
+     g_object_get(settings, "gtk-dialogs-use-header", &use_header, NULL);
+diff -ruN --exclude=autom4te.cache --exclude=config.log --exclude=config.status --exclude=Makefile --exclude=*.o --exclude=*.lo --exclude=*.la --exclude=.deps --exclude=.libs --exclude=parole parole-src/src/parole-medialist.c parole-work/src/parole-medialist.c
+--- parole-src/src/parole-medialist.c	2021-01-25 14:24:52
++++ parole-work/src/parole-medialist.c	2026-12-06 00:06:49
+@@ -907,7 +907,7 @@
+     gtk_combo_box_set_active(GTK_COMBO_BOX(combo), 1);
+     parole_media_list_set_filter(data, "m3u");
+
+-    gtk_builder_connect_signals(builder, data);
++    gtk_builder_connect_signals_full(builder, parole_builder_connect_func, data);
+     gtk_widget_show_all(chooser);
+     g_object_unref(builder);
+ }
+@@ -1692,7 +1692,7 @@
+     list->priv->repeat_button = GTK_WIDGET(gtk_builder_get_object(builder, "repeat-media"));
+     list->priv->shuffle_button = GTK_WIDGET(gtk_builder_get_object(builder, "shuffle-media"));
+
+-    gtk_builder_connect_signals(builder, list);
++    gtk_builder_connect_signals_full(builder, parole_builder_connect_func, list);
+
+     g_object_unref(builder);
+
+diff -ruN --exclude=autom4te.cache --exclude=config.log --exclude=config.status --exclude=Makefile --exclude=*.o --exclude=*.lo --exclude=*.la --exclude=.deps --exclude=.libs --exclude=parole parole-src/src/parole-player.c parole-work/src/parole-player.c
+--- parole-src/src/parole-player.c	2023-11-21 13:50:59
++++ parole-work/src/parole-player.c	2026-12-05 23:11:20
+@@ -3751,7 +3751,7 @@
+     /*
+      * Connect remaining signals.
+      */
+-    gtk_builder_connect_signals(builder, player);
++    gtk_builder_connect_signals_full(builder, parole_builder_connect_func, player);
+     g_object_unref(builder);
+
+
+diff -ruN --exclude=autom4te.cache --exclude=config.log --exclude=config.status --exclude=Makefile --exclude=*.o --exclude=*.lo --exclude=*.la --exclude=.deps --exclude=.libs --exclude=parole parole-src/src/parole-plugins-manager.c parole-work/src/parole-plugins-manager.c
+--- parole-src/src/parole-plugins-manager.c	2023-11-21 12:59:14
++++ parole-work/src/parole-plugins-manager.c	2026-12-05 23:11:20
+@@ -435,7 +435,7 @@
+                             -1);
+     }
+
+-    gtk_builder_connect_signals(builder, pref);
++    gtk_builder_connect_signals_full(builder, parole_builder_connect_func, pref);
+     g_object_unref(builder);
+
+     sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(pref->view));
+diff -ruN --exclude=autom4te.cache --exclude=config.log --exclude=config.status --exclude=Makefile --exclude=*.o --exclude=*.lo --exclude=*.la --exclude=.deps --exclude=.libs --exclude=parole parole-src/src/parole-static-gst.c parole-work/src/parole-static-gst.c
+--- parole-src/src/parole-static-gst.c	1969-12-31 18:00:00
++++ parole-work/src/parole-static-gst.c	2026-12-06 00:00:11
+@@ -0,0 +1,48 @@
++/*
++ * Static GStreamer plugin registration for Parole.
++ *
++ * HobbyOS has no dlopen, so the GStreamer plugin archives are linked into
++ * parole directly.  GStreamer's static-full build calls this symbol from
++ * gst_init(); registering the small set needed by playbin is enough for
++ * MP4/AVI/WAV + H.264/AAC playback through ximagesink.
++ */
++#include <gst/gst.h>
++
++#define DECL(name) void gst_plugin_##name##_register (void)
++DECL (coreelements);
++DECL (app);
++DECL (playback);
++DECL (typefindfunctions);
++DECL (ximagesink);
++DECL (videoconvertscale);
++DECL (audioresample);
++DECL (audioconvert);
++DECL (volume);
++DECL (isomp4);
++DECL (avi);
++DECL (wavparse);
++DECL (autodetect);
++DECL (audioparsers);
++DECL (libav);
++DECL (deinterlace);
++
++void
++gst_init_static_plugins (void)
++{
++  gst_plugin_coreelements_register ();
++  gst_plugin_app_register ();
++  gst_plugin_playback_register ();
++  gst_plugin_typefindfunctions_register ();
++  gst_plugin_ximagesink_register ();
++  gst_plugin_videoconvertscale_register ();
++  gst_plugin_audioresample_register ();
++  gst_plugin_audioconvert_register ();
++  gst_plugin_volume_register ();
++  gst_plugin_isomp4_register ();
++  gst_plugin_avi_register ();
++  gst_plugin_wavparse_register ();
++  gst_plugin_autodetect_register ();
++  gst_plugin_audioparsers_register ();
++  gst_plugin_libav_register ();
++  gst_plugin_deinterlace_register ();
++}

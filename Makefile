@@ -2072,7 +2072,7 @@ $(GTK_BIN): $(OBJ_DIR)/gtk_demo.o $(OBJ_DIR)/libc.a $(GTK_STAMP)
 	  --start-group $(OBJ_DIR)/gtk_demo.o $(OBJ_DIR)/libc.a $(GTK_LIBS) --end-group
 	$(OBJCOPY) -O binary $(OBJ_DIR)/gtk.elf $(GTK_BIN)
 
-# --- FFmpeg codec closure for VLC (static, codec/demuxer-only) -----------
+# --- FFmpeg codec closure for GStreamer/Parole (static, codec/demuxer-only) ---
 FFMPEG_BUILD_DIR = third_party/ffmpeg/build/$(ARCH)
 FFMPEG_LIBAVCODEC = $(FFMPEG_BUILD_DIR)/prefix/lib/libavcodec.a
 
@@ -2080,6 +2080,47 @@ $(FFMPEG_LIBAVCODEC): third_party/ffmpeg/build.sh \
 	third_party/ffmpeg/patches/ffmpeg/0001-hobbyos.patch \
 	third_party/ffmpeg/dl/ffmpeg-6.1.2.tar.xz
 	bash third_party/ffmpeg/build.sh --arch $(ARCH) -j $(or $(X11_JOBS),8)
+
+# --- GStreamer 1.24.10 (static core + plugins, no dlopen) ----------------
+# Parole links the archives it needs directly; gst_init_static_plugins() is
+# provided by third_party/parole.  The closure is built from the four
+# upstream tarballs in third_party/gstreamer/dl.
+GSTREAMER_BUILD_DIR = third_party/gstreamer/build/$(ARCH)
+GSTREAMER_PREFIX = $(GSTREAMER_BUILD_DIR)/prefix
+GSTREAMER_CORE = $(GSTREAMER_PREFIX)/lib/libgstreamer-1.0.a
+GSTREAMER_DEINTERLACE = $(GSTREAMER_PREFIX)/lib/gstreamer-1.0/libgstdeinterlace.a
+GSTREAMER_LIBAV = $(GSTREAMER_PREFIX)/lib/gstreamer-1.0/libgstlibav.a
+
+$(GSTREAMER_CORE): third_party/gstreamer/build.sh \
+	third_party/gstreamer/patches/gstreamer/0001-hobbyos.patch \
+	third_party/gstreamer/dl/gstreamer-1.24.10.tar.xz \
+	third_party/gstreamer/dl/gst-plugins-base-1.24.10.tar.xz \
+	third_party/gstreamer/dl/gst-plugins-good-1.24.10.tar.xz \
+	third_party/gstreamer/dl/gst-libav-1.24.10.tar.xz \
+	$(FFMPEG_LIBAVCODEC) | x11-staged
+	bash third_party/gstreamer/build.sh --arch $(ARCH) -j $(or $(X11_JOBS),8)
+
+# A partially-populated prefix (e.g. an interrupted build) must not make a
+# later make think the plugin archives are usable just because the core .a is
+# present.  Re-run the idempotent recipe for either plugin if it is missing.
+$(GSTREAMER_DEINTERLACE) $(GSTREAMER_LIBAV): $(GSTREAMER_CORE)
+	@test -f $@ || bash third_party/gstreamer/build.sh --arch $(ARCH) -j $(or $(X11_JOBS),8)
+
+# --- Parole 4.18.1 (GTK3 + GStreamer; static app) ------------------------
+PAROLE_BUILD_DIR = third_party/parole/build/$(ARCH)
+PAROLE_BIN = $(OBJ_DIR)/parole.bin
+
+$(PAROLE_BUILD_DIR)/PAROLE.BIN: third_party/parole/build.sh \
+	third_party/parole/patches/parole/0001-hobbyos.patch \
+	third_party/parole/dl/parole-4.18.1.tar.bz2 \
+	third_party/parole/compat/xfce-compat.c \
+	$(wildcard third_party/parole/compat/include/*/*.h) \
+	$(GSTREAMER_DEINTERLACE) $(GSTREAMER_LIBAV) $(GTK_STAMP) | x11-staged
+	bash third_party/parole/build.sh --arch $(ARCH) -j $(or $(X11_JOBS),8)
+
+$(PAROLE_BIN): $(PAROLE_BUILD_DIR)/PAROLE.BIN
+	@mkdir -p $(OBJ_DIR)
+	cp $< $@
 
 # --- VLC 3.0.21 (static module bank; no dlopen) --------------------------
 # third_party/vlc/build.sh applies the HobbyOS patch set, links the selected
@@ -3054,7 +3095,7 @@ endif
 # IceWM disks (the curses stage runs with the X stack they are built from;
 # stage-disk.sh copies the stage's disk/TERMINFO tree).
 ifeq ($(DESKTOP),icewm)
-disk.img: $(CURSES_BIN) $(GTK_BIN) $(VLC_BIN)
+disk.img: $(CURSES_BIN) $(GTK_BIN) $(PAROLE_BIN)
 endif
 
 disk.img: $(FSCKEXT4_BIN) $(OOMSWAP_BIN)
@@ -3383,7 +3424,7 @@ endif
 ifeq ($(DESKTOP),icewm)
 	$(call STG_PUT,$(CURSES_BIN),/CURSES.BIN)
 	$(call STG_PUT,$(GTK_BIN),/GTK.BIN)
-	$(call STG_PUT,$(VLC_BIN),/VLC.BIN)
+	$(call STG_PUT,$(PAROLE_BIN),/PAROLE.BIN)
 endif
 	$(call STG_PUT,$(NES_BIN),/NES.BIN)
 	# Selfhost W2 (mtools port): in-OS /TOOLS copies of the ported

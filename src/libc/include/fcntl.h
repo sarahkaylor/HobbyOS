@@ -75,8 +75,17 @@ extern "C" {
 #ifndef O_NOFOLLOW
 #define O_NOFOLLOW 0x20000
 #endif
+#ifndef O_ACCMODE
+#define O_ACCMODE 3
+#endif
+
 #ifndef O_CLOEXEC
 #define O_CLOEXEC  0x80000
+#endif
+
+/* No synchronous-write flag on HobbyOS; GStreamer filesink accepts it. */
+#ifndef O_SYNC
+#define O_SYNC 0
 #endif
 #ifndef F_DUPFD
 #define F_DUPFD    0

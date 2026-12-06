@@ -142,3 +142,13 @@ double erf(double x) {
 }
 float erff(float x) { return (float)erf((double)x); }
 #endif
+
+/* Inverse hyperbolic functions used by GStreamer's audiofx fallbacks. */
+#ifndef HOST_TEST
+double asinh(double x) { return log(x + sqrt(x * x + 1.0)); }
+float asinhf(float x) { return (float)asinh((double)x); }
+double acosh(double x) { return log(x + sqrt(x * x - 1.0)); }
+float acoshf(float x) { return (float)acosh((double)x); }
+double atanh(double x) { return 0.5 * log((1.0 + x) / (1.0 - x)); }
+float atanhf(float x) { return (float)atanh((double)x); }
+#endif

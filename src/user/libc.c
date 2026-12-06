@@ -542,19 +542,6 @@ int fcntl(int fd, int cmd, ...) {
   return (int)errno_ret(ho_syscall4(SYS_FCNTL, (long)fd, (long)cmd, arg, 0));
 }
 
-/* P6.1: flock(2) whole-file locks over the record locks.  LOCK_NB picks
- * the non-blocking form; the default blocks with the bounded retry above. */
-int flock(int fd, int op) {
-  struct flock fl;
-
-  fl.l_type = (op & LOCK_UN) ? F_UNLCK
-                             : ((op & LOCK_SH) ? F_RDLCK : F_WRLCK);
-  fl.l_whence = 0; /* SEEK_SET */
-  fl.l_start = 0;
-  fl.l_len = 0;    /* whole file */
-  return fcntl(fd, (op & LOCK_NB) ? F_SETLK : F_SETLKW, &fl);
-}
-
 /* P6.1: ftruncate(2) -- the kernel resizes regular FAT16 files (row 33). */
 int ftruncate(int fd, off_t length) {
   return (int)errno_ret(ho_syscall4(SYS_FTRUNCATE, (long)fd, (long)length, 0, 0));

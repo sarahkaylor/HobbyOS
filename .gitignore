@@ -235,3 +235,7 @@ third_party/vlc/build/
 
 # FFmpeg build tree (third_party/ffmpeg/build.sh)
 third_party/ffmpeg/build/
+
+# GStreamer / Parole build trees (third_party/{gstreamer,parole}/build.sh)
+third_party/gstreamer/build/
+third_party/parole/build/
