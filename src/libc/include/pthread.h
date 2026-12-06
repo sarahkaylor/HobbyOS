@@ -47,6 +47,19 @@ extern "C" {
     volatile int __type;
   } pthread_mutex_t;
 
+  /* ---- cancellation ------------------------------------------------------ */
+#define PTHREAD_CANCEL_ENABLE 0
+#define PTHREAD_CANCEL_DISABLE 1
+#define PTHREAD_CANCEL_DEFERRED 0
+#define PTHREAD_CANCEL_ASYNCHRONOUS 1
+#define PTHREAD_CANCELED ((void *)-1)
+  int pthread_cancel(pthread_t thread);
+  int pthread_setcancelstate(int state, int *oldstate);
+  int pthread_setcanceltype(int type, int *oldtype);
+  void pthread_testcancel(void);
+  int pthread_atfork(void (*prepare)(void), void (*parent)(void), void (*child)(void));
+  int pthread_kill(pthread_t thread, int sig);
+
 #define PTHREAD_MUTEX_NORMAL 0
 #define PTHREAD_MUTEX_RECURSIVE 1
 #define PTHREAD_MUTEX_ERRORCHECK 2
@@ -142,6 +155,26 @@ extern "C" {
   int pthread_join(pthread_t thread, void **retval);
   int pthread_detach(pthread_t thread);
   void pthread_exit(void *retval);
+  /* ---- cancellation cleanup handlers (glibc macros) --------------------
+   * Push/pop are macros by POSIX; the buffer lives in the caller's block.
+   * pthread.c runs the remaining handlers on pthread_exit(). */
+  struct _pthread_cleanup_buffer {
+    void (*routine)(void *);
+    void *arg;
+    struct _pthread_cleanup_buffer *prev;
+  };
+  void __pthread_cleanup_push(struct _pthread_cleanup_buffer *buf,
+                              void (*routine)(void *), void *arg);
+  void __pthread_cleanup_pop(struct _pthread_cleanup_buffer *buf, int execute);
+#define pthread_cleanup_push(routine, arg) \
+  do { \
+    struct _pthread_cleanup_buffer _hb_cleanup_buf; \
+    __pthread_cleanup_push(&_hb_cleanup_buf, (routine), (arg));
+#define pthread_cleanup_pop(execute) \
+    __pthread_cleanup_pop(&_hb_cleanup_buf, (execute)); \
+  } while (0)
+
+
   pthread_t pthread_self(void);
   int pthread_equal(pthread_t t1, pthread_t t2);
 

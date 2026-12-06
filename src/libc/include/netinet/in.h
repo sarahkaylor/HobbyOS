@@ -139,6 +139,7 @@ extern "C" {
  * stack does not implement multicast, but GIO's socket code compiles the
  * paths and applications that set these options get ENOPROTOOPT from the
  * kernel, which is the honest answer. */
+#define IP_TOS               1
 #define IP_TTL               2
 #define IP_HDRINCL           3
 #define IP_OPTIONS           4

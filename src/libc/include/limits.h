@@ -14,6 +14,18 @@
 #endif
 #ifndef NAME_MAX
 #define NAME_MAX 255
+#ifndef HOST_NAME_MAX
+#define HOST_NAME_MAX 255
+#endif
+#ifndef _POSIX_HOST_NAME_MAX
+#define _POSIX_HOST_NAME_MAX 255
+#endif
+#ifndef _POSIX_NAME_MAX
+#define _POSIX_NAME_MAX 255
+#endif
+#ifndef _POSIX_PATH_MAX
+#define _POSIX_PATH_MAX 4096
+#endif
 #endif
 
 #endif /* HOBBYOS_LIMITS_H */

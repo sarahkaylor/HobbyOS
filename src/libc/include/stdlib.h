@@ -127,6 +127,7 @@ extern "C" {
                 int (*compar)(const void *, const void *));
 
   int rand(void);
+  int rand_r(unsigned int *seedp);
   void srand(unsigned int seed);
 
   /* In-memory environment table (POSIX environ; the plan defers kernel-side

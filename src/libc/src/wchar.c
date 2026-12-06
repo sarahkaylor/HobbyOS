@@ -1140,3 +1140,13 @@ int swprintf(wchar_t *ws, size_t n, const wchar_t *fmt, ...) {
   va_end(ap);
   return r;
 }
+
+int wcswidth(const wchar_t *pwcs, size_t n) {
+  int total = 0;
+  for (size_t i = 0; i < n && pwcs[i]; i++) {
+    int w = wcwidth(pwcs[i]);
+    if (w < 0) return -1;
+    total += w;
+  }
+  return total;
+}

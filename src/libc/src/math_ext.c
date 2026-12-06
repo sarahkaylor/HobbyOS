@@ -116,3 +116,7 @@ long double frexpl(long double x, int *e) { return frexp((double)x, e); }
 long double ldexpl(long double x, int n) { return scalbn((double)x, n); }
 long double scalbnl(long double x, int n) { return scalbn((double)x, n); }
 #endif
+
+/* NaN constructors (C99); the string tag is permitted but ignored. */
+double nan(const char *tagp) { (void)tagp; return __builtin_nan(""); }
+long double nanl(const char *tagp) { (void)tagp; return __builtin_nanl(""); }

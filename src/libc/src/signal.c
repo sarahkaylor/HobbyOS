@@ -15,6 +15,7 @@
  * renames) so glibc-host builds keep their own real signal machinery.
  */
 #include <signal.h>
+#include <string.h>
 #include <errno.h>
 
 #ifdef HOST_TEST
@@ -226,6 +227,19 @@ int sigismember(const sigset_t *set, int signum) {
     return -1;
   }
   return (set->__bits[signum / 64] & (1ul << (signum % 64))) ? 1 : 0;
+}
+
+int sigpending(sigset_t *set) {
+  if (!set) { errno = EINVAL; return -1; }
+  memset(set, 0, sizeof(*set)); /* kernel does not expose a pending set yet */
+  return 0;
+}
+
+int sigwait(const sigset_t *set, int *sig) {
+  (void)set;
+  (void)sig;
+  errno = ENOSYS;
+  return -1;
 }
 
 int sigprocmask(int how, const sigset_t *set, sigset_t *oldset) {

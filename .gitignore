@@ -229,3 +229,6 @@ REDprelauncher.exe
 setup_cyberpunk_2077*
 network-config
 user-data
+
+# VLC build tree (third_party/vlc/build.sh)
+third_party/vlc/build/

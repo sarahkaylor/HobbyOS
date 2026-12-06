@@ -1618,7 +1618,7 @@ LIBC_X11EXT_BUILTIN_OBJS = $(addprefix $(OBJ_DIR)/builtins/,$(LIBC_X11EXT_BUILTI
 $(OBJ_DIR)/libc.a: $(LIBC_X11EXT_BUILTIN_OBJS)
 .SECONDARY: $(addprefix $(LIBCXX_ROOT)/compiler-rt/lib/builtins/,$(LIBC_X11EXT_BUILTIN_SRCS))
 
-$(OBJ_DIR)/libc.a: $(OBJ_DIR)/user_libc.o $(OBJ_DIR)/user_malloc.o $(OBJ_DIR)/libc_string.o $(OBJ_DIR)/crt0.o $(OBJ_DIR)/cxxrt.o $(OBJ_DIR)/libc_pthread.o $(OBJ_DIR)/libc_string.o $(OBJ_DIR)/libc_ctype.o $(OBJ_DIR)/libc_stdlib.o $(OBJ_DIR)/libc_stdio.o $(OBJ_DIR)/libc_file.o $(OBJ_DIR)/libc_getopt.o $(OBJ_DIR)/libc_error.o $(OBJ_DIR)/libc_stat.o $(OBJ_DIR)/libc_signal.o $(OBJ_DIR)/libc_mman.o $(OBJ_DIR)/libc_regex.o $(OBJ_DIR)/libc_langinfo.o $(OBJ_DIR)/libc_wchar.o $(OBJ_DIR)/libc_wctype.o $(OBJ_DIR)/libc_locale.o $(OBJ_DIR)/libc_selinux.o $(OBJ_DIR)/libc_dirent.o $(OBJ_DIR)/libc_time.o $(OBJ_DIR)/libc_time_math.o $(OBJ_DIR)/libc_libgen.o $(OBJ_DIR)/libc_realpath.o $(OBJ_DIR)/libc_xlocale.o $(OBJ_DIR)/libc_strtod.o $(OBJ_DIR)/libc_strftime.o $(OBJ_DIR)/libc_math.o $(OBJ_DIR)/libc_pwd.o $(OBJ_DIR)/libc_setjmp.o $(OBJ_DIR)/libc_dlfcn.o $(OBJ_DIR)/libc_resource.o $(OBJ_DIR)/libc_statvfs.o $(OBJ_DIR)/libc_syscall.o $(OBJ_DIR)/libc_ioctl.o $(OBJ_DIR)/libc_socket.o $(OBJ_DIR)/libc_termios.o $(OBJ_DIR)/libc_iconv.o $(OBJ_DIR)/libc_libintl.o $(OBJ_DIR)/libc_nameser.o $(OBJ_DIR)/libc_fnmatch.o $(OBJ_DIR)/libc_netif.o $(OBJ_DIR)/libc_rt_compat.o $(OBJ_DIR)/libc_sysvipc.o $(OBJ_DIR)/libc_mathf.o $(OBJ_DIR)/libc_err.o $(LIBC_BUILTIN_OBJS)
+$(OBJ_DIR)/libc.a: $(OBJ_DIR)/user_libc.o $(OBJ_DIR)/user_malloc.o $(OBJ_DIR)/libc_string.o $(OBJ_DIR)/crt0.o $(OBJ_DIR)/cxxrt.o $(OBJ_DIR)/libc_pthread.o $(OBJ_DIR)/libc_string.o $(OBJ_DIR)/libc_ctype.o $(OBJ_DIR)/libc_stdlib.o $(OBJ_DIR)/libc_stdio.o $(OBJ_DIR)/libc_file.o $(OBJ_DIR)/libc_getopt.o $(OBJ_DIR)/libc_error.o $(OBJ_DIR)/libc_stat.o $(OBJ_DIR)/libc_signal.o $(OBJ_DIR)/libc_mman.o $(OBJ_DIR)/libc_regex.o $(OBJ_DIR)/libc_langinfo.o $(OBJ_DIR)/libc_wchar.o $(OBJ_DIR)/libc_wctype.o $(OBJ_DIR)/libc_locale.o $(OBJ_DIR)/libc_selinux.o $(OBJ_DIR)/libc_dirent.o $(OBJ_DIR)/libc_time.o $(OBJ_DIR)/libc_time_math.o $(OBJ_DIR)/libc_libgen.o $(OBJ_DIR)/libc_realpath.o $(OBJ_DIR)/libc_xlocale.o $(OBJ_DIR)/libc_strtod.o $(OBJ_DIR)/libc_strftime.o $(OBJ_DIR)/libc_math.o $(OBJ_DIR)/libc_pwd.o $(OBJ_DIR)/libc_setjmp.o $(OBJ_DIR)/libc_dlfcn.o $(OBJ_DIR)/libc_resource.o $(OBJ_DIR)/libc_statvfs.o $(OBJ_DIR)/libc_syscall.o $(OBJ_DIR)/libc_ioctl.o $(OBJ_DIR)/libc_socket.o $(OBJ_DIR)/libc_termios.o $(OBJ_DIR)/libc_semaphore.o $(OBJ_DIR)/libc_pathconf.o $(OBJ_DIR)/libc_pread.o $(OBJ_DIR)/libc_spawn.o $(OBJ_DIR)/libc_flock.o $(OBJ_DIR)/libc_tempnam.o $(OBJ_DIR)/libc_execl.o $(OBJ_DIR)/libc_privilege.o $(OBJ_DIR)/libc_stack_chk.o $(OBJ_DIR)/libc_iconv.o $(OBJ_DIR)/libc_libintl.o $(OBJ_DIR)/libc_nameser.o $(OBJ_DIR)/libc_fnmatch.o $(OBJ_DIR)/libc_netif.o $(OBJ_DIR)/libc_rt_compat.o $(OBJ_DIR)/libc_sysvipc.o $(OBJ_DIR)/libc_mathf.o $(OBJ_DIR)/libc_err.o $(LIBC_BUILTIN_OBJS)
 	$(AR) rcs $@.$$$$ $^ && mv -f $@.$$$$ $@
 # ^ Publishes the archive ATOMICALLY (build to a pid-suffixed temp, then rename).
 #   `ar rcs $@ $^` updates in place, which is only safe while nobody reads the
@@ -2071,6 +2071,22 @@ $(GTK_BIN): $(OBJ_DIR)/gtk_demo.o $(OBJ_DIR)/libc.a $(GTK_STAMP)
 	$(LD) -T src/user/linker.ld -e _start -o $(OBJ_DIR)/gtk.elf \
 	  --start-group $(OBJ_DIR)/gtk_demo.o $(OBJ_DIR)/libc.a $(GTK_LIBS) --end-group
 	$(OBJCOPY) -O binary $(OBJ_DIR)/gtk.elf $(GTK_BIN)
+
+# --- VLC 3.0.21 (static module bank; no dlopen) --------------------------
+# third_party/vlc/build.sh applies the HobbyOS patch set, links the selected
+# module archives into bin/vlc through static_modules.c, and emits a flat
+# VLC.BIN.  The static XCB vout renders into the IceWM vout window.
+VLC_BUILD_DIR = third_party/vlc/build/$(ARCH)
+VLC_BIN = $(OBJ_DIR)/vlc.bin
+
+$(VLC_BUILD_DIR)/VLC.BIN: third_party/vlc/build.sh third_party/vlc/static_modules.c \
+	third_party/vlc/patches/vlc/0001-hobbyos.patch third_party/vlc/dl/vlc-3.0.21.tar.xz \
+	$(CURSES_STAMP) | x11-staged
+	bash third_party/vlc/build.sh --arch $(ARCH) -j $(or $(X11_JOBS),8)
+
+$(VLC_BIN): $(VLC_BUILD_DIR)/VLC.BIN
+	@mkdir -p $(OBJ_DIR)
+	cp $< $@
 
 # --- GNU nano 8.7 (multi-object port; objects named nano_*) -------------
 # -DHAVE_CONFIG_H + -Isrc/user/nano make the port's pinned config.h the one
@@ -3028,7 +3044,7 @@ endif
 # IceWM disks (the curses stage runs with the X stack they are built from;
 # stage-disk.sh copies the stage's disk/TERMINFO tree).
 ifeq ($(DESKTOP),icewm)
-disk.img: $(CURSES_BIN) $(GTK_BIN)
+disk.img: $(CURSES_BIN) $(GTK_BIN) $(VLC_BIN)
 endif
 
 disk.img: $(FSCKEXT4_BIN) $(OOMSWAP_BIN)
@@ -3357,6 +3373,7 @@ endif
 ifeq ($(DESKTOP),icewm)
 	$(call STG_PUT,$(CURSES_BIN),/CURSES.BIN)
 	$(call STG_PUT,$(GTK_BIN),/GTK.BIN)
+	$(call STG_PUT,$(VLC_BIN),/VLC.BIN)
 endif
 	$(call STG_PUT,$(NES_BIN),/NES.BIN)
 	# Selfhost W2 (mtools port): in-OS /TOOLS copies of the ported

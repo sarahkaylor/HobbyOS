@@ -141,6 +141,8 @@ extern "C" {
   int sigdelset(sigset_t *set, int signum);
   int sigismember(const sigset_t *set, int signum);
   int sigprocmask(int how, const sigset_t *set, sigset_t *oldset);
+  int sigpending(sigset_t *set);
+  int sigwait(const sigset_t *set, int *sig);
   /* selfhost W2-7: pthread_sigmask = sigprocmask (no per-thread masks yet;
    * both are no-ops returning 0, per the P5 disposition model). */
   int pthread_sigmask(int how, const sigset_t *set, sigset_t *oldset);

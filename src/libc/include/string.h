@@ -7,6 +7,9 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+  int ffs(int i);
+  int ffsl(long i);
+  int ffsll(long long i);
 
   /* HobbyOS Phase-1 libc: POSIX.1-2008 string.h subset.
    * Implementations live in src/libc/src/string.c. Under HOST_TEST they
@@ -71,6 +74,7 @@ extern "C" {
    * success, or the error number when the buffer is too small (ERANGE) or
    * errnum is unknown (EINVAL), glibc-XSI semantics. */
   int strerror_r(int errnum, char *buf, size_t buflen);
+  char *strerror_l(int errnum, locale_t loc);
 
   /* selfhost W2-4: signal-name text (Linux-style, real string table in
    * src/libc/src/string.c).  Used by llvm Unix/Program.inc:492 to render

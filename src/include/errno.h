@@ -59,6 +59,7 @@
 #define ENOTEMPTY   39
 #define ELOOP       40
 #define ENODATA     61 /* Linux value (glib/gnulib wide-char checks) */
+#define EPROTO      71 /* Linux value; VLC HTTP/2 socket errors */
 #define EOVERFLOW   75 /* Linux value (gnulib vasnprintf) */
 #define ETIME       62 /* Linux Timer expired (DRM_IOCTL_SYNCOBJ_WAIT) */
 #define ELIBBAD     80 /* cp/exec: execve of an interpreter that is not ELF */

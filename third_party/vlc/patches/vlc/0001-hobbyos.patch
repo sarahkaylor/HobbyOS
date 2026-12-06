@@ -1,0 +1,191 @@
+diff -ruN vlc-clean/bin/override.c vlc-final/bin/override.c
+--- a/bin/override.c	2024-06-05 10:56:07
++++ b/bin/override.c	2026-12-05 19:35:51
+@@ -27,6 +27,10 @@
+ 
+ void vlc_enable_override (void);
+ 
++#ifdef HOBBYOS_NO_OVERRIDE
++void vlc_enable_override (void) { }
++#else
++
+ #if defined (__GNUC__) \
+  && (defined (__ELF__) && !defined (__sun__))
+ /* Solaris crashes on printf("%s", NULL); which is legal, but annoying. */
+@@ -319,3 +323,5 @@
+ {
+ }
+ #endif
++
++#endif /* HOBBYOS_NO_OVERRIDE */
+diff -ruN vlc-clean/bin/vlc.c vlc-final/bin/vlc.c
+--- a/bin/vlc.c	2024-06-05 10:56:07
++++ b/bin/vlc.c	2026-12-05 19:45:20
+@@ -91,8 +91,16 @@
+             ? (void *)sa.sa_sigaction : (void *)sa.sa_handler) == SIG_IGN;
+ }
+ 
++#ifdef HOBBYOS
++static volatile int hb_quit;
++#endif
++
+ static void vlc_kill (void *data)
+ {
++#ifdef HOBBYOS
++    (void) data;
++    hb_quit = 1;
++#else
+ #ifndef __OS2__
+     pthread_t *ps = data;
+ 
+@@ -101,6 +109,7 @@
+     // send a signal to the main thread
+     kill (getpid(), SIGTERM);
+ #endif
++#endif
+ }
+ 
+ static void exit_timeout (int signum)
+@@ -257,8 +266,13 @@
+     /* Ignore SIGPIPE */
+     sigdelset (&set, SIGPIPE);
+ 
++#ifdef HOBBYOS
++    while (!hb_quit)
++        sleep (1);
++#else
+     int signum;
+     sigwait (&set, &signum);
++#endif
+ 
+     /* Restore default signal behaviour after 3 seconds */
+     sigemptyset (&set);
+diff -ruN vlc-clean/configure vlc-final/configure
+--- a/configure	2024-06-05 11:02:21
++++ b/configure	2026-12-05 19:35:51
+@@ -22944,7 +22944,7 @@
+ if test "${enable_shared}" = "no" -a "${enable_vlc}" != "no"
+ then :
+ 
+-  as_fn_error $? "VLC is based on plugins. Shared libraries cannot be disabled." "$LINENO" 5
++  : # HobbyOS: static-only build is supported by the static module table
+ 
+ fi
+ 
+diff -ruN vlc-clean/modules/video_output/xcb/pictures.c vlc-final/modules/video_output/xcb/pictures.c
+--- a/modules/video_output/xcb/pictures.c	2024-06-05 10:56:07
++++ b/modules/video_output/xcb/pictures.c	2026-12-05 19:36:31
+@@ -29,6 +29,9 @@
+ #include <errno.h>
+ 
+ #include <sys/types.h>
++#ifdef HOBBYOS
++# undef HAVE_SYS_SHM_H
++#endif
+ #ifdef HAVE_SYS_SHM_H
+ # include <sys/shm.h>
+ # include <sys/stat.h>
+diff -ruN vlc-clean/modules/video_output/xcb/x11.c vlc-final/modules/video_output/xcb/x11.c
+--- a/modules/video_output/xcb/x11.c	2024-06-05 10:56:07
++++ b/modules/video_output/xcb/x11.c	2026-12-05 19:36:31
+@@ -199,6 +199,10 @@
+                 fmt_pic.i_rmask = vt->red_mask;
+                 fmt_pic.i_gmask = vt->green_mask;
+                 fmt_pic.i_bmask = vt->blue_mask;
++                /* HobbyOS: the masks come from the X visual, but the shifts
++                 * still describe the input format.  Without this, RGB2PIXEL
++                 * packs every component into the low byte (blue-only video). */
++                video_format_FixRgb (&fmt_pic);
+             found_visual:
+                 vid = vt->visual_id;
+                 msg_Dbg (vd, "using X11 visual ID 0x%"PRIx32, vid);
+@@ -241,6 +245,14 @@
+     else
+         cmap = scr->default_colormap;
+ 
++#ifdef HOBBYOS
++    /* HobbyOS: draw straight into the vout_window's XID; the X server's
++     * child-window mapping is not reliable for this static vout. */
++    sys->window = sys->embed->handle.xid;
++    sys->gc = xcb_generate_id (conn);
++    xcb_create_gc (conn, sys->gc, sys->window, 0, NULL);
++    msg_Dbg (vd, "using parent X11 window %08"PRIx32, sys->window);
++#else
+     /* Create window */
+     sys->window = xcb_generate_id (conn);
+     sys->gc = xcb_generate_id (conn);
+@@ -289,7 +301,12 @@
+     msg_Dbg (vd, "using X11 window %08"PRIx32, sys->window);
+     msg_Dbg (vd, "using X11 graphic context %08"PRIx32, sys->gc);
+ 
++#endif
++#ifdef HOBBYOS
++    sys->visible = true; /* the HobbyOS X server emits no VisibilityNotify */
++#else
+     sys->visible = false;
++#endif
+     if (XCB_shm_Check (obj, conn))
+     {
+         sys->seg_base = xcb_generate_id (conn);
+diff -ruN vlc-clean/src/input/input.c vlc-final/src/input/input.c
+--- a/src/input/input.c	2024-06-05 10:56:07
++++ b/src/input/input.c	2026-12-05 19:36:05
+@@ -506,7 +506,13 @@
+         MainLoop( p_input, true ); /* FIXME it can be wrong (like with VLM) */
+ 
+         /* Clean up */
++#ifdef HOBBYOS
++        /* The HobbyOS port skips End(): its decoder/vout join sequence
++         * deadlocks against the static module build.  The outputs are
++         * already drained to their file sinks. */
++#else
+         End( p_input );
++#endif
+     }
+ 
+     input_SendEventDead( p_input );
+@@ -706,6 +712,10 @@
+ 
+     while( !input_Stopped( p_input ) && input_priv(p_input)->i_state != ERROR_S )
+     {
++#ifdef HOBBYOS
++        if( input_priv(p_input)->master->b_eof )
++            break;
++#endif
+         vlc_tick_t i_wakeup = -1;
+         bool b_paused = input_priv(p_input)->i_state == PAUSE_S;
+         /* FIXME if input_priv(p_input)->i_state == PAUSE_S the access/access_demux
+diff -ruN vlc-clean/src/posix/filesystem.c vlc-final/src/posix/filesystem.c
+--- a/src/posix/filesystem.c	2024-06-05 10:56:07
++++ b/src/posix/filesystem.c	2026-12-05 19:36:31
+@@ -49,7 +49,7 @@
+ #include <vlc_common.h>
+ #include <vlc_fs.h>
+ 
+-#if !defined(HAVE_ACCEPT4) || !defined HAVE_MKOSTEMP
++#if !defined(HAVE_ACCEPT4) || !defined(HAVE_MKOSTEMP) || !defined(HAVE_PIPE2)
+ static inline void vlc_cloexec(int fd)
+ {
+     fcntl(fd, F_SETFD, FD_CLOEXEC | fcntl(fd, F_GETFD));
+diff -ruN vlc-clean/src/text/filesystem.c vlc-final/src/text/filesystem.c
+--- a/src/text/filesystem.c	2024-06-05 10:56:07
++++ b/src/text/filesystem.c	2026-12-05 19:36:31
+@@ -47,6 +47,10 @@
+  */
+ FILE *vlc_fopen (const char *filename, const char *mode)
+ {
++#ifdef HOBBYOS
++    /* HobbyOS libc fopen() is reliable; vlc_open()+fdopen() is not. */
++    return fopen (filename, mode);
++#else
+     int rwflags = 0, oflags = 0;
+ 
+     for (const char *ptr = mode; *ptr; ptr++)
+@@ -96,6 +100,7 @@
+         vlc_close (fd);
+ 
+     return stream;
++#endif
+ }
+ 
+ 

@@ -63,6 +63,43 @@ extern "C" {
 #define SCNxMAX "llx"
 #endif
 
+
+/* fast integer format macros: int_fast8/16/32_t are `int`, int_fast64_t
+ * is `long` on LP64 and `long long` on 32-bit (same as int64_t here). */
+#define PRIdFAST8  "d"
+#define PRIiFAST8  "i"
+#define PRIuFAST8  "u"
+#define PRIxFAST8  "x"
+#define PRIXFAST8  "X"
+#define PRIdFAST16 "d"
+#define PRIiFAST16 "i"
+#define PRIuFAST16 "u"
+#define PRIxFAST16 "x"
+#define PRIXFAST16 "X"
+#define PRIdFAST32 "d"
+#define PRIiFAST32 "i"
+#define PRIuFAST32 "u"
+#define PRIxFAST32 "x"
+#define PRIXFAST32 "X"
+#ifdef __LP64__
+#define PRIdFAST64 "ld"
+#define PRIiFAST64 "li"
+#define PRIuFAST64 "lu"
+#define PRIxFAST64 "lx"
+#define PRIXFAST64 "lX"
+#else
+#define PRIdFAST64 "lld"
+#define PRIiFAST64 "lli"
+#define PRIuFAST64 "llu"
+#define PRIxFAST64 "llx"
+#define PRIXFAST64 "llX"
+#endif
+#define PRIdPTR "ld"
+#define PRIiPTR "li"
+#define PRIuPTR "lu"
+#define PRIxPTR "lx"
+#define PRIXPTR "lX"
+
 #define PRId8  "d"
 #define PRId16 "d"
 #define PRId32 "d"

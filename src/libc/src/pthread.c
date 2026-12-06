@@ -43,6 +43,9 @@ struct __ho_tcb {
   int stack_mmap;         /* P2.4 (S4): stack_base came from mmap+guard  */
   int stack_caller;       /* L8: caller-provided stack (never freed)     */
   void *keys[HO_PTHREAD_KEYS];
+  int cancel_state;       /* PTHREAD_CANCEL_ENABLE / _DISABLE */
+  int cancel_type;        /* PTHREAD_CANCEL_DEFERRED / _ASYNCHRONOUS */
+  volatile int cancel_pending;
 };
 
 /* The current thread's TCB.  A TLS variable, so it follows the thread and
@@ -325,7 +328,70 @@ static void ho_pthread_run_key_dtors(struct __ho_tcb *t) {
   }
 }
 
+static __thread struct _pthread_cleanup_buffer *hb_cleanup_top;
+
+void __pthread_cleanup_push(struct _pthread_cleanup_buffer *buf,
+                            void (*routine)(void *), void *arg) {
+  buf->routine = routine;
+  buf->arg = arg;
+  buf->prev = hb_cleanup_top;
+  hb_cleanup_top = buf;
+}
+
+void __pthread_cleanup_pop(struct _pthread_cleanup_buffer *buf, int execute) {
+  if (hb_cleanup_top == buf) hb_cleanup_top = buf->prev;
+  if (execute && buf->routine) buf->routine(buf->arg);
+}
+
+int pthread_cancel(pthread_t thread) {
+  if (!thread) return ESRCH;
+  thread->cancel_pending = 1;
+  return 0;
+}
+
+int pthread_setcancelstate(int state, int *oldstate) {
+  if (state != PTHREAD_CANCEL_ENABLE && state != PTHREAD_CANCEL_DISABLE)
+    return EINVAL;
+  if (tp_self) {
+    if (oldstate) *oldstate = tp_self->cancel_state;
+    tp_self->cancel_state = state;
+  }
+  return 0;
+}
+
+int pthread_setcanceltype(int type, int *oldtype) {
+  if (type != PTHREAD_CANCEL_DEFERRED && type != PTHREAD_CANCEL_ASYNCHRONOUS)
+    return EINVAL;
+  if (tp_self) {
+    if (oldtype) *oldtype = tp_self->cancel_type;
+    tp_self->cancel_type = type;
+  }
+  return 0;
+}
+
+int pthread_atfork(void (*prepare)(void), void (*parent)(void),
+                   void (*child)(void)) {
+  (void)prepare; (void)parent; (void)child; /* no atfork registry yet */
+  return 0;
+}
+
+int pthread_kill(pthread_t thread, int sig) {
+  (void)thread; /* HobbyOS signals are process-wide; deliver there */
+  return kill(getpid(), sig);
+}
+
+void pthread_testcancel(void) {
+  if (tp_self && tp_self->cancel_pending &&
+      tp_self->cancel_state == PTHREAD_CANCEL_ENABLE)
+    pthread_exit(PTHREAD_CANCELED);
+}
+
 void pthread_exit(void *retval) {
+  while (hb_cleanup_top) {
+    struct _pthread_cleanup_buffer *b = hb_cleanup_top;
+    hb_cleanup_top = b->prev;
+    if (b->routine) b->routine(b->arg);
+  }
   struct __ho_tcb *t = (struct __ho_tcb *)pthread_self();
   t->retval = retval;
   ho_pthread_run_key_dtors(t);

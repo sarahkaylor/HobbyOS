@@ -104,6 +104,7 @@ extern "C" {
   char *gets(char *s);
   FILE *tmpfile(void);
   char *tmpnam(char *s);
+  char *tempnam(const char *dir, const char *pfx);
   int remove(const char *path);
 
   /* --- POSIX/GNU allocation printf (P3.2: used by libc++ verbose_abort) --- */

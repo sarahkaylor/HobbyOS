@@ -44,6 +44,10 @@ extern "C" {
   int getpagesize(void);
   /* creat(2): open(path, O_CREAT|O_WRONLY|O_TRUNC, mode). */
   int creat(const char *path, mode_t mode);
+  ssize_t pread(int fd, void *buf, size_t count, off_t offset);
+  ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset);
+  long pathconf(const char *path, int name);
+  long fpathconf(int fd, int name);
   int faccessat(int dirfd, const char *path, int mode, int flags);
   unsigned int sleep(unsigned int seconds);
   int usleep(unsigned int useconds);
@@ -95,6 +99,23 @@ extern "C" {
   /* P6.1: sysconf() bits.  Names carry glibc's numbering; unsupported
    * names return -1/EINVAL like glibc. */
   long sysconf(int name);
+/* pathconf() names (POSIX).  HobbyOS has one namespace with no
+ * per-directory limits; pathconf.c reports the enforced values. */
+#define _PC_LINK_MAX          0
+#define _PC_MAX_CANON         1
+#define _PC_MAX_INPUT         2
+#define _PC_NAME_MAX          3
+#define _PC_PATH_MAX          4
+#define _PC_PIPE_BUF          5
+#define _PC_CHOWN_RESTRICTED  6
+#define _PC_NO_TRUNC          7
+#define _PC_VDISABLE          8
+#define _PC_SYNC_IO           9
+#define _PC_ASYNC_IO          10
+#define _PC_PRIO_IO           11
+#define _PC_FILESIZEBITS      12
+#define _PC_2_SYMLINKS        13
+
 #define _SC_ARG_MAX           0
 #define _SC_CHILD_MAX         1
 #define _SC_CLK_TCK           2
@@ -126,6 +147,11 @@ extern "C" {
   int getpid(void);
   int getppid(void);
   pid_t fork(void);
+  int setuid(uid_t uid);
+  int setgid(gid_t gid);
+  int execl(const char *path, const char *arg0, ...);
+  int execlp(const char *file, const char *arg0, ...);
+  int execle(const char *path, const char *arg0, ...);
   int execv(const char *path, char *const argv[]);
   int execve(const char *path, char *const argv[], char *const envp[]);
   /* P6.3: bare-name search through $PATH ("/" when unset; see stdlib.c). */

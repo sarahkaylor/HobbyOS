@@ -59,6 +59,7 @@ extern "C" {
   size_t mbstowcs(wchar_t *dst, const char *src, size_t n);
   size_t wcstombs(char *dst, const wchar_t *src, size_t n);
   int wcwidth(wchar_t wc);
+  int wcswidth(const wchar_t *pwcs, size_t n);
 
   /* ---- wide strings ---- */
   size_t wcslen(const wchar_t *s);

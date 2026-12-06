@@ -575,3 +575,10 @@ void *memrchr(const void *s, int c, size_t n) {
   }
   return 0;
 }
+
+/* strerror_l: HobbyOS has a single C locale, so the locale argument is
+ * accepted for POSIX source compatibility and ignored. */
+char *strerror_l(int errnum, locale_t loc) {
+  (void)loc;
+  return strerror(errnum);
+}

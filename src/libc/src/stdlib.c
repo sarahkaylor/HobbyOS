@@ -859,3 +859,9 @@ int mkstemps(char *tmpl, int suffixlen) {
   errno = EEXIST;
   return -1;
 }
+
+int rand_r(unsigned int *seedp) {
+  if (!seedp) return 0;
+  *seedp = *seedp * 1103515245u + 12345u;
+  return (int)((*seedp >> 16) & 0x7fff);
+}

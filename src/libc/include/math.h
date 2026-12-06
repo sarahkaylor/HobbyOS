@@ -34,6 +34,9 @@ extern "C" {
 #define HUGE_VALF (__builtin_huge_valf())
 #define HUGE_VALL (__builtin_huge_vall())
 #define INFINITY (__builtin_inff())
+double nan(const char *tagp);
+float nanf(const char *tagp);
+long double nanl(const char *tagp);
 #define NAN (__builtin_nanf(""))
 
 /* ---- XSI / POSIX numerical constants (M4/L5) ----
