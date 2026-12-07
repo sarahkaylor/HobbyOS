@@ -26,15 +26,15 @@
  *     it spawns the game and read-only afterwards.
  */
 
-#define VFS_BIND_MAX      4
+#define VFS_BIND_MAX      16
 #define VFS_BIND_PATH_MAX 160
 
 /* Register `from -> to`.  Returns
- *    0  registered
+ *    0  registered (or already registered with the exact same `from -> to`)
  *   -1  malformed path (not absolute, "/", empty, "." / ".." component,
  *       "//", or longer than VFS_BIND_PATH_MAX - 1)
- *   -2  the bind would chain or recurse into a registered one, or `to` lies
- *       inside `from` (translation would stop being idempotent)
+ *   -2  the bind would chain or recurse into a registered one, `to` lies
+ *       inside `from`, or `from` is already bound to a different target
  *   -3  table full
  */
 int vfs_bind_add(const char *from, const char *to);

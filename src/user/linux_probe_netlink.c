@@ -17,6 +17,8 @@
  *      sender {AF_NETLINK, pid 0}
  *  N5  a subscribed socket with no address change: poll() times out and a
  *      MSG_DONTWAIT recv() is EAGAIN (nsiproxy's poll_events loop)
+ *  N6  NETLINK_KOBJECT_UEVENT (libudev / SDL2 hotplug monitor): socket(),
+ *      setsockopt(SO_PASSCRED), bind(groups=2), getsockname(), idle poll/recv
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -36,6 +38,10 @@
 #define AF_NETLINK 16
 #endif
 #define NETLINK_ROUTE 0
+#define NETLINK_KOBJECT_UEVENT 15
+#ifndef SO_PASSCRED
+#define SO_PASSCRED 16
+#endif
 #define RTMGRP_IPV4_IFADDR 0x10
 #define NLM_F_REQUEST 1
 #define NLM_F_DUMP 0x300
@@ -179,6 +185,36 @@ int main(void) {
   ck(pr == 0 && rr == -1 && (re == EAGAIN || re == EWOULDBLOCK), "N5 idle subscription poll=%d recv=%d errno=%d", pr,
      rr, re);
   if (fd >= 0) close(fd);
+
+  /* N6 */
+  int uf = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                  NETLINK_KOBJECT_UEVENT);
+  int ue = errno;
+  int one = 1;
+  int uso = uf >= 0 ? setsockopt(uf, SOL_SOCKET, SO_PASSCRED, &one, sizeof one) : -1;
+  struct sockaddr_nl ua;
+  memset(&ua, 0, sizeof ua);
+  ua.nl_family = AF_NETLINK;
+  ua.nl_groups = 2;
+  int ub = uf >= 0 ? bind(uf, (struct sockaddr *)&ua, sizeof ua) : -1;
+  struct sockaddr_nl ugot;
+  socklen_t ugl = sizeof ugot;
+  memset(&ugot, 0, sizeof ugot);
+  int ug = uf >= 0 ? getsockname(uf, (struct sockaddr *)&ugot, &ugl) : -1;
+  int upr = -2, urr = -2, ure = 0;
+  if (uf >= 0) {
+    struct pollfd upf = {uf, POLLIN, 0};
+    upr = poll(&upf, 1, 0);
+    char uc[64];
+    urr = (int)recv(uf, uc, sizeof uc, MSG_DONTWAIT);
+    ure = errno;
+    close(uf);
+  }
+  ck(uf >= 0 && uso == 0 && ub == 0 && ug == 0 && ugot.nl_family == AF_NETLINK &&
+         ugot.nl_groups == 2 && upr == 0 && urr == -1 &&
+         (ure == EAGAIN || ure == EWOULDBLOCK),
+     "N6 uevent fd=%d errno=%d setsockopt=%d bind=%d getsockname=%d groups=%u poll=%d recv=%d re=%d",
+     uf, uf < 0 ? ue : 0, uso, ub, ug, ugot.nl_groups, upr, urr, ure);
   out("[LP] done rc=%d\n", fails);
   return fails ? 1 : 0;
 }

@@ -1,0 +1,9 @@
+#ifndef NL_HOST_SHIM_ERRNO_H
+#define NL_HOST_SHIM_ERRNO_H
+#define EINVAL 22
+#define ENOTSOCK 88
+#define EPROTONOSUPPORT 93
+#define ESOCKTNOSUPPORT 94
+#define EOPNOTSUPP 95
+#define ENOBUFS 105
+#endif

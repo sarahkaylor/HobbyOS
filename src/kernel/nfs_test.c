@@ -542,6 +542,23 @@ static void test_vfs_bind(void) {
   EXPECT_EQ(vfs_abs_path("/RWMANAGED/mscorlib.dll", out, sizeof out), 0);
   ASSERT(path_is(out, "/RWMANAGED/mscorlib.dll"));
 
+  /* Repeated registration of the exact same bind is idempotent and does not
+     leak table slots across multiple desktop launches. */
+  EXPECT_EQ(vfs_bind_add("/NFS/RimWorldLinux_Data/Managed", "/RWMANAGED"), 0);
+  EXPECT_EQ(vfs_bind_count(), 1);
+
+  /* Targeted single-file bind for Mono's $mono_libdir/libmono-native.so on a
+     Debian 13 rootfs: folds "/usr/lib/../lib/libmono-native.so" onto the
+     Mono DSO while leaving /usr/lib/x86_64-linux-gnu/ untouched. */
+  EXPECT_EQ(vfs_bind_add("/usr/lib/libmono-native.so",
+                         "/EXT/rwdso/libmono-native.so"), 0);
+  EXPECT_EQ(vfs_abs_path("/usr/lib/../lib/libmono-native.so", out, sizeof out),
+            0);
+  ASSERT(path_is(out, "/EXT/rwdso/libmono-native.so"));
+  EXPECT_EQ(vfs_abs_path("/usr/lib/x86_64-linux-gnu/libc.so.6", out,
+                         sizeof out), 0);
+  ASSERT(path_is(out, "/usr/lib/x86_64-linux-gnu/libc.so.6"));
+
   vfs_bind_reset();
   EXPECT_EQ(vfs_bind_count(), 0);
   EXPECT_EQ(vfs_abs_path("/NFS/RimWorldLinux_Data/Managed/mscorlib.dll",

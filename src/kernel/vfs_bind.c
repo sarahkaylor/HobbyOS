@@ -32,6 +32,12 @@ static int b_len(const char *s) {
   return n;
 }
 
+static int b_eq(const char *a, const char *b) {
+  int i = 0;
+  while (a[i] && a[i] == b[i]) i++;
+  return a[i] == b[i];
+}
+
 static int b_copy(char *dst, int cap, const char *src, int n) {
   if (n >= cap) return -1;
   for (int i = 0; i < n; i++) dst[i] = src[i];
@@ -98,6 +104,10 @@ int vfs_bind_add(const char *from, const char *to) {
   int fl = canonical_len(from);
   int tl = canonical_len(to);
   if (fl < 0 || tl < 0) return -1;
+  for (int i = 0; i < bind_count; i++) {
+    if (b_eq(binds[i].from, from))
+      return b_eq(binds[i].to, to) ? 0 : -2;
+  }
   if (chains(from, to)) return -2;
   if (bind_count >= VFS_BIND_MAX) return -3;
 

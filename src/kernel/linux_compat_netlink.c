@@ -1,26 +1,29 @@
 /*
- * src/kernel/linux_compat_netlink.c - C1-k4: a minimal AF_NETLINK /
- * NETLINK_ROUTE socket for the Linux-ABI class (docs/cp-k4.md §7).
+ * src/kernel/linux_compat_netlink.c - C1-k4: minimal AF_NETLINK sockets
+ * (NETLINK_ROUTE and NETLINK_KOBJECT_UEVENT) for the Linux-ABI class
+ * (docs/cp-k4.md §7).
  *
- * Why: glibc 2.31's if_nameindex() and getifaddrs() are netlink clients
- * (sysdeps/unix/sysv/linux/ifaddrs.c, if_index.c).  With socket(AF_NETLINK)
- * answering EAFNOSUPPORT, if_nameindex() returns NULL and Wine 11's
- * nsiproxy.so update_if_table() dereferences it at once
- * (nsiproxy.so+0x7736 `mov (%rax),%r15d` right after the call): every
- * winedevice.exe that hosts nsiproxy.sys died "VA=0 PC=...F736" in C4-x2 P4
- * run 8 and C5-vk2 run 5.  nsiproxy's poll_events() also opens one and
- * subscribes to address changes.
+ * Why:
+ *  - NETLINK_ROUTE (0): glibc's if_nameindex() and getifaddrs() are netlink
+ *    clients (sysdeps/unix/sysv/linux/ifaddrs.c, if_index.c).  With
+ *    socket(AF_NETLINK) answering EAFNOSUPPORT, if_nameindex() returns NULL
+ *    and Wine 11's nsiproxy.so update_if_table() dereferences it at once.
+ *  - NETLINK_KOBJECT_UEVENT (15): Debian 13 libudev / SDL2's SDL_UDEV_Init()
+ *    opens a uevent monitor socket (SOCK_RAW|SOCK_CLOEXEC|SOCK_NONBLOCK),
+ *    applies SO_PASSCRED/BPF setsockopt, binds to udev multicast groups, and
+ *    polls it for hotplug events.  Returning -EPROTONOSUPPORT causes
+ *    SDL_UDEV_Init() -> SDL_Init() to roll back X11 video initialization
+ *    (Unity reports "Video subsystem has not been initialized", 0x0 desktop).
  *
  * What it is: socket() returns one end of a kernel-made AF_UNIX DGRAM pair;
- * the kernel keeps the other end (detached from the fd table) and answers
- * every request datagram the program sends with the reply datagram(s) Linux
- * would send for this machine -- lo (127.0.0.1/8) and eth0 (the DHCP address
- * /24, gateway .2, MAC 52:54:00:12:34:56).  Supported: RTM_GETLINK,
- * RTM_GETADDR (AF_INET and AF_UNSPEC; AF_INET6 dumps are empty) and
- * RTM_GETROUTE dumps; anything else gets NLMSG_ERROR -EOPNOTSUPP.  bind()
- * stores the groups and never fires an event (the addresses never change).
- * getsockname() reports {AF_NETLINK, pid}; recvmsg()/recvfrom() report the
- * kernel as the sender ({AF_NETLINK, 0, 0}), which glibc checks.
+ * the kernel keeps the other end (detached from the fd table).  For
+ * NETLINK_ROUTE it answers request datagrams with lo + eth0 dumps
+ * (RTM_GETLINK, RTM_GETADDR, RTM_GETROUTE; others get NLMSG_ERROR
+ * -EOPNOTSUPP).  For NETLINK_KOBJECT_UEVENT it accepts bind()/getsockname()/
+ * setsockopt()/poll()/recv() cleanly (idle; no dynamic hotplug events) and
+ * answers send() with -EOPNOTSUPP.  getsockname() reports {AF_NETLINK, pid,
+ * groups}; recvmsg()/recvfrom() report the kernel as sender ({AF_NETLINK,
+ * 0, 0}), which glibc checks.
  */
 #include "linux_compat.h"
 
@@ -44,10 +47,12 @@ extern int file_fcntl(struct process *p, int fd, int cmd, uint64_t arg);
 
 #define L_AF_NETLINK 16
 #define L_NETLINK_ROUTE 0
+#define L_NETLINK_KOBJECT_UEVENT 15
 #define L_NL_MAX 32
 
 static struct {
   int used;
+  int proto;          /* L_NETLINK_ROUTE or L_NETLINK_KOBJECT_UEVENT */
   int ugfd;           /* the program's end (global file index) */
   struct usock *uptr; /* identity check: the slot was not recycled */
   int pgfd;           /* the kernel's end, detached from every fd table */
@@ -88,11 +93,13 @@ static int l_nl_of(struct process *p, int fd) {
 
 int linux_netlink_is(struct process *p, int fd) { return l_nl_of(p, fd) >= 0; }
 
-/* socket(AF_NETLINK, SOCK_RAW|SOCK_DGRAM [|flags], NETLINK_ROUTE). */
+/* socket(AF_NETLINK, SOCK_RAW|SOCK_DGRAM [|flags],
+ *        NETLINK_ROUTE|NETLINK_KOBJECT_UEVENT). */
 int linux_netlink_socket(struct process *p, int type, int protocol) {
   int base = type & 0xF;
   if (base != K_SOCK_RAW && base != K_SOCK_DGRAM) return -ESOCKTNOSUPPORT;
-  if (protocol != L_NETLINK_ROUTE) return -EPROTONOSUPPORT;
+  if (protocol != L_NETLINK_ROUTE && protocol != L_NETLINK_KOBJECT_UEVENT)
+    return -EPROTONOSUPPORT;
   l_nl_sweep();
   int fds[2] = {-1, -1};
   int r = file_socketpair(p, K_AF_UNIX, K_SOCK_DGRAM | (type & ~0xF), 0, fds);
@@ -108,6 +115,7 @@ int linux_netlink_socket(struct process *p, int type, int protocol) {
     if (!l_nl[i].used) { slot = i; break; }
   if (slot >= 0) {
     l_nl[slot].used = 1;
+    l_nl[slot].proto = protocol;
     l_nl[slot].ugfd = ug;
     l_nl[slot].uptr = uu;
     l_nl[slot].pgfd = pg;
@@ -267,6 +275,7 @@ static void nl_routes(struct nlb *o, uint32_t seq, uint32_t pid, int isolated) {
 int linux_netlink_send(struct process *p, int fd, const uint8_t *req, int len) {
   int s = l_nl_of(p, fd);
   if (s < 0) return -ENOTSOCK;
+  if (l_nl[s].proto == L_NETLINK_KOBJECT_UEVENT) return -EOPNOTSUPP;
   if (len < 16) return -EINVAL;
   /* Query netns outside l_nl_lock (g_ns_lock is a non-irqsave process lock). */
   int isolated = (linux_ns_net_id(p) != 0);
