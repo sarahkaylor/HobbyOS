@@ -4041,6 +4041,9 @@ static void sched_resume_task(uint32_t cpu, int next, int ru_prev, int ru_vol,
     }
   }
   lock_audit_irq_exit();
+#ifdef KERNEL_MODE_UNIT_TEST
+  lockdbg_irq_exit();
+#endif
   kernel_preempt_reset();
   extern void proclock_iretq_note(void);
   proclock_iretq_note();
@@ -7819,14 +7822,52 @@ static uint64_t lw_disp_arm_hb[MAX_CPUS];
 
 void scheduler_finished(void) {
   uint32_t cpu = get_cpuid();
+  lock_audit_irq_exit();
+#ifdef KERNEL_MODE_UNIT_TEST
+  lockdbg_irq_exit();
+#endif
   longjmp(scheduler_return_ctx[cpu], 1);
 }
 
 void kernel_thread_exit_jump(void) {
   uint32_t cpu = get_cpuid();
   (void)acct_switch_out_at(cpu, timer_get_us());
+  lock_audit_irq_exit();
+#ifdef KERNEL_MODE_UNIT_TEST
+  lockdbg_irq_exit();
+#endif
   longjmp(scheduler_return_ctx[cpu], 2);
 }
+
+#ifdef KERNEL_MODE_UNIT_TEST
+int process_test_idle_jump_clears_irq(int which) {
+  uint32_t cpu = get_cpuid();
+  jmp_buf saved;
+  uint8_t *dst = (uint8_t *)&saved;
+  const uint8_t *src = (const uint8_t *)&scheduler_return_ctx[cpu];
+  for (unsigned i = 0; i < sizeof(jmp_buf); i++)
+    dst[i] = src[i];
+
+  int rv = setjmp(scheduler_return_ctx[cpu]);
+  if (rv == 0) {
+    lock_audit_irq_enter();
+    lockdbg_irq_enter();
+    if (which == 0)
+      kernel_thread_exit_jump();
+    else
+      scheduler_finished();
+  }
+  int still_in_irq = lock_audit_in_irq();
+  lock_audit_irq_exit();
+  lockdbg_irq_exit();
+
+  dst = (uint8_t *)&scheduler_return_ctx[cpu];
+  src = (const uint8_t *)&saved;
+  for (unsigned i = 0; i < sizeof(jmp_buf); i++)
+    dst[i] = src[i];
+  return still_in_irq;
+}
+#endif
 
 /* ---------------------------------------------------------------------------
  * Class-B idle-fix: lost-owner reclaim helpers.

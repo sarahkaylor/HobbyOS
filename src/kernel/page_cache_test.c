@@ -26,8 +26,10 @@
 #include "frame.h"
 #include "fs.h"
 #include "kmem.h"
+#include "linux_exec.h"
 #include "page_cache.h"
 #include "process.h"
+#include "trap.h"
 #include "vfs.h"
 #include "vm.h"
 
@@ -652,6 +654,121 @@ static void test_pcache_slot_eviction_past_4096(void) {
   mock_fs_free();
 }
 
+static void test_linux_execve_try_compat_enomem(void) {
+  tests_run++;
+  uart_puts("  Running test_linux_execve_try_compat_enomem...\n");
+
+  struct vfs_mount *rm = ext2v_root_mount();
+  ASSERT(rm != 0);
+  ASSERT(mock_fs_alloc() == 0);
+
+  uint32_t mock_mid = pcache_mount_id(&g_mock_mnt);
+  uint32_t root_mid = pcache_mount_id(rm);
+  (void)pcache_invalidate_mount(mock_mid, 1);
+  (void)pcache_invalidate_mount(root_mid, 1);
+  (void)pcache_invalidate_mount(PCACHE_DOM_FAT16, 0);
+  (void)pcache_evict_pages((uint64_t)-1);
+
+  struct process p;
+  struct addr_space *as = vm_as_create(76);
+  ASSERT(as != 0);
+  pc_proc_init(&p, as, 76);
+  p.cwd[0] = '/';
+  p.cwd[1] = '\0';
+
+  const char *spath = "/pc_exec_test.sh";
+  (void)vfs_unlink(spath);
+  int fd = file_open_mode(&p, spath, 0x40 | 0x2 | 0x200, 0755);
+  ASSERT(fd >= 0);
+  const char *body = "#!/bin/sh\nexit 0\n";
+  int blen = 0;
+  while (body[blen])
+    blen++;
+  EXPECT_EQ(file_write(&p, fd, body, blen, 0), blen);
+  file_close(&p, fd);
+
+  /* Ensure the test script is flushed to ext2 and NOT resident in pcache. */
+  (void)pcache_sync_mount(root_mid);
+  (void)pcache_invalidate_mount(root_mid, 1);
+  (void)pcache_evict_pages((uint64_t)-1);
+
+  EXPECT_EQ(vm_region_insert(as, USER_MMAP_BASE_V2, FRAME_SIZE,
+                             VM_PROT_READ | VM_PROT_WRITE, VMK_ANON,
+                             VM_MAP_PRIVATE, 0, 0),
+            0);
+  int plen = 0;
+  while (spath[plen])
+    plen++;
+  EXPECT_EQ(vm_kwrite(&p, USER_MMAP_BASE_V2, spath, plen + 1), 0);
+
+  /* Pin every free page-cache slot (size=0 -> zero data frames) so
+     ext2v_open_exec_obj() genuinely hits -ENOMEM in pcache_get(). */
+  uint64_t ptr_phys = frame_alloc_contig(8);
+  ASSERT(ptr_phys != 0);
+  struct vm_object **pinned = (struct vm_object **)phys_to_virt(ptr_phys);
+  int npinned = 0;
+  while (npinned < 4096) {
+    struct vm_object *o = pcache_get(mock_mid, ++g_mock_key_seq, &g_mock_mnt,
+                                     0, VM_OBJ_EXT2, 1);
+    if (!o)
+      break;
+    pinned[npinned++] = o;
+  }
+  EXPECT_EQ((npinned > 0), 1);
+
+  struct trap_frame tf;
+  for (unsigned i = 0; i < sizeof(tf) / sizeof(uint64_t); i++)
+    ((uint64_t *)&tf)[i] = 0;
+
+  /* 1. Exhausted pcache -> lx_open_ext2_obj() returns -ENOMEM; try_compat MUST
+     propagate -ENOMEM instead of falling back to LX_EXEC_NATIVE. */
+  int rc_oom = linux_execve_try_compat(&p, &tf, USER_MMAP_BASE_V2, 0, 0);
+
+  /* Always release pinned mock slots before assertions so a failing check
+     never leaks 4096 pinned pcache entries into downstream unit tests. */
+  for (int i = 0; i < npinned; i++)
+    vm_object_unref(pinned[i]);
+  for (int i = 0; i < 8; i++)
+    frame_free(ptr_phys + (uint64_t)i * FRAME_SIZE);
+  (void)pcache_invalidate_mount(mock_mid, 1);
+  (void)pcache_evict_pages((uint64_t)-1);
+
+  /* 2. Non-executable (0644) #! script on ext2 -> -EACCES, not LX_EXEC_NATIVE. */
+  struct vfs_setattr sa;
+  sa.valid = VFS_SA_MODE;
+  sa.mode = 0644;
+  sa.uid = 0;
+  sa.gid = 0;
+  sa.atime_sec = 0;
+  sa.mtime_sec = 0;
+  sa.atime_nsec = 0;
+  sa.mtime_nsec = 0;
+  int rc_chmod = vfs_setattr_path(spath, 1, &sa);
+  int rc_eacces = linux_execve_try_compat(&p, &tf, USER_MMAP_BASE_V2, 0, 0);
+
+  /* 3. Missing path -> -ENOENT still falls through to LX_EXEC_NATIVE. */
+  const char *mpath = "/pc_exec_missing.sh";
+  int mlen = 0;
+  while (mpath[mlen])
+    mlen++;
+  int rc_kw = vm_kwrite(&p, USER_MMAP_BASE_V2, mpath, mlen + 1);
+  int rc_miss = linux_execve_try_compat(&p, &tf, USER_MMAP_BASE_V2, 0, 0);
+
+  /* Clean up all test state before asserting. */
+  (void)vfs_unlink(spath);
+  (void)pcache_invalidate_mount(root_mid, 1);
+  (void)pcache_evict_pages((uint64_t)-1);
+  p.as = 0;
+  vm_as_teardown(as);
+  mock_fs_free();
+
+  EXPECT_EQ(rc_oom, -ENOMEM);
+  EXPECT_EQ(rc_chmod, 0);
+  EXPECT_EQ(rc_eacces, -EACCES);
+  EXPECT_EQ(rc_kw, 0);
+  EXPECT_EQ(rc_miss, LX_EXEC_NATIVE);
+}
+
 void page_cache_test_suite(void) {
   uart_puts("--- Running Unified Page Cache Unit Tests ---\n");
   EXPECT_EQ(pcache_is_ready(), 1);
@@ -661,6 +778,7 @@ void page_cache_test_suite(void) {
   test_pcache_concurrent_coalesce_and_blk();
   test_pcache_shared_ext2_text_and_fault_around();
   test_pcache_slot_eviction_past_4096();
+  test_linux_execve_try_compat_enomem();
 }
 
 #endif /* KERNEL_MODE_UNIT_TEST */

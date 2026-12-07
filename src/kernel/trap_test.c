@@ -6,6 +6,7 @@
 #include "process.h"
 #include "vm.h"
 #include "errno.h"
+#include "lock.h"
 
 extern void sync_lower_handler_c(struct trap_frame *tf);
 extern jmp_buf user_exit_context;
@@ -503,11 +504,38 @@ static void test_kernel_stack_guard(void) {
   EXPECT_EQ(kernel_stack_low(4096), 0);
 }
 
+static void test_trap_irq_context_invariant(void) {
+  tests_run++;
+  uart_puts("  Running test_trap_irq_context_invariant...\n");
+
+  extern int process_test_idle_jump_clears_irq(int which);
+  EXPECT_EQ(process_test_idle_jump_clears_irq(0), 0);
+  EXPECT_EQ(process_test_idle_jump_clears_irq(1), 0);
+  EXPECT_EQ(lock_audit_in_irq(), 0);
+
+#ifdef __x86_64__
+  extern void general_interrupt_handler(struct trap_frame *tf);
+  extern volatile int trap_test_last_sys_in_irq;
+  struct trap_frame tf;
+  for (unsigned i = 0; i < sizeof(tf) / sizeof(uint64_t); i++)
+    ((uint64_t *)&tf)[i] = 0;
+  tf.vector = 0x80;
+  tf.cs = 0x08;
+  tf.regs[0] = 11; /* SYS_GET_CPUID */
+  trap_test_last_sys_in_irq = -1;
+  general_interrupt_handler(&tf);
+  EXPECT_EQ(tf.regs[0], 0);
+  EXPECT_EQ(trap_test_last_sys_in_irq, 0);
+  EXPECT_EQ(lock_audit_in_irq(), 0);
+#endif
+}
+
 void trap_test_suite(void) {
   uart_puts("trap_test_suite:\n");
   vm_arch_restore_kernel(); /* P1 (S5): the USER_VIRT_BASE (v1) tests need the kernel table */
   test_trap_unknown_syscall();
   test_trap_sys_get_cpuid();
+  test_trap_irq_context_invariant();
   test_u_strcpy_atomic(); /* SEC-3 */
   test_l73_user_peek_hole(); /* L73: report path never derefs a user pointer */
   test_l73_entry_points_reject_holes(); /* L73: hole/straddle -> -EFAULT */
