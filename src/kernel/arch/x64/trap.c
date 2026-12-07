@@ -3127,7 +3127,14 @@ static void kpf_user_report(struct trap_frame *tf, struct process *p,
   kl_emit(&kl);
 }
 
+#ifdef KERNEL_MODE_UNIT_TEST
+volatile int trap_test_last_sys_in_irq = -1;
+#endif
+
 void sync_lower_handler_c(struct trap_frame *tf) {
+#ifdef KERNEL_MODE_UNIT_TEST
+  trap_test_last_sys_in_irq = lock_audit_in_irq();
+#endif
   TP_MARK(TP_INNER_ROUTE);
   /* GB-014: latch the user PC on every trap from user mode so the exit report
      can name where a program actually got to. A silently-stopping program
@@ -5217,17 +5224,23 @@ void general_interrupt_handler(struct trap_frame *tf) {
     if (sched_tpc[tcpu].trap_depth++ == 0) sched_tpc[tcpu].trap_sys = from_user && tf->vector == 0x80;
   }
   /* Always-on lock audit: an IRQ handler must never try to park on a ylock_t,
-   * and rank rules do not govern acquisitions from exception context (see
-   * lock.h).  Both instruments are told, in every build. */
-  lock_audit_irq_enter();
+   * and rank rules do not govern acquisitions from hardware-IRQ context (see
+   * lock.h).  Syscalls (0x80) and CPU exceptions (0..31, e.g. #PF) run in
+   * process/trap context, not hardware IRQ context (matching ARM64). */
+  int is_irq = (tf->vector >= 32 && tf->vector != 0x80);
+  if (is_irq) {
+    lock_audit_irq_enter();
 #ifdef KERNEL_MODE_UNIT_TEST
-  lockdbg_irq_enter();
+    lockdbg_irq_enter();
 #endif
+  }
   general_interrupt_inner(tf);
+  if (is_irq) {
 #ifdef KERNEL_MODE_UNIT_TEST
-  lockdbg_irq_exit();
+    lockdbg_irq_exit();
 #endif
-  lock_audit_irq_exit();
+    lock_audit_irq_exit();
+  }
   /* C1-k6 round 2: back to the interrupted context on this CPU; a wake the
      syscall deferred and no park consumed gets its IPI now. */
   if (tcpu < MAX_CPUS && tcpu == get_cpuid()) {

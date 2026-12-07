@@ -1067,7 +1067,7 @@ int linux_execve_try_compat(struct process *p, struct trap_frame *tf,
 
   uint64_t hdr_pages = 0;
   uint8_t *hdr_buf = lx_alloc_run(LX_HDR_PREFIX_MAX, &hdr_pages);
-  if (!hdr_buf) return LX_EXEC_NATIVE;
+  if (!hdr_buf) return -ENOMEM;
 
   struct lx_image im = {0, 0, 0, 0, 0};
   const uint8_t *probe_buf = 0;
@@ -1077,22 +1077,37 @@ int linux_execve_try_compat(struct process *p, struct trap_frame *tf,
   if (rc == 0) {
     uint64_t want = im.file_size < LX_HDR_PREFIX_MAX ? im.file_size : LX_HDR_PREFIX_MAX;
     int64_t got = pcache_read(im.obj, 0, hdr_buf, want);
+    if (got < 0) {
+      lx_image_free(&im);
+      lx_free_run(hdr_buf, hdr_pages);
+      return (int)got;
+    }
     if (got > 0) {
       probe_buf = hdr_buf;
       probe_len = (uint32_t)got;
     }
   } else if (rc == -ENOSYS) {
     if (tmpfs_owns(abs) || ext2v_owns(abs)) {
-      if (lx_read_file(abs, &im) == 0) {
+      int r = lx_read_file(abs, &im);
+      if (r == 0) {
         probe_buf = im.buf;
         probe_len = im.size;
+      } else if (r != -ENOENT && r != -ENOTDIR && r != -EISDIR) {
+        lx_image_free(&im);
+        lx_free_run(hdr_buf, hdr_pages);
+        return r;
       }
     } else {
       struct vfs_mount *mnt = vfs_resolve_mount(abs, 0);
       if (mnt && mnt->type != VFS_FS_FAT16) {
-        if (lx_read_file(abs, &im) == 0) {
+        int r = lx_read_file(abs, &im);
+        if (r == 0) {
           probe_buf = im.buf;
           probe_len = im.size;
+        } else if (r != -ENOENT && r != -ENOTDIR && r != -EISDIR) {
+          lx_image_free(&im);
+          lx_free_run(hdr_buf, hdr_pages);
+          return r;
         }
       } else {
         struct fat16_dir_entry e;
@@ -1109,6 +1124,10 @@ int linux_execve_try_compat(struct process *p, struct trap_frame *tf,
         }
       }
     }
+  } else if (rc != -ENOENT && rc != -ENOTDIR && rc != -EISDIR) {
+    lx_image_free(&im);
+    lx_free_run(hdr_buf, hdr_pages);
+    return rc;
   }
 
   int is_compat = 0;
