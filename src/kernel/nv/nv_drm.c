@@ -293,9 +293,11 @@ struct nv_gem_bo {
   uint8_t  no_l2_gart;     /* Keep SYS_COH|VOL=1 for CPU-read shareable GART BOs */
   struct nv_gart_bo gart;  /* domain GART */
   uint32_t flink_name;
-  int32_t  write_fence_idx; /* DMA-BUF imported GPU write fence (owned by nv_sync g_obj_lock) */
-  int32_t  read_fence_idx;  /* DMA-BUF imported GPU read fence (owned by nv_sync g_obj_lock) */
+  int16_t  write_fence_idx; /* DMA-BUF imported GPU write fence (owned by nv_sync g_obj_lock) */
+  int16_t  read_fence_idx;  /* DMA-BUF imported GPU read fence (owned by nv_sync g_obj_lock) */
 };
+_Static_assert(sizeof(struct nv_gem_bo) == 248,
+               "nv_gem_bo must remain 248 bytes to avoid .bss growth under Limine");
 
 struct nv_nvif_obj {
   uint32_t in_use;
@@ -2303,7 +2305,7 @@ static int handle_dmabuf_ioctl(struct process *p, struct nv_prime_priv *pp,
     uint32_t bo_idx = prime_lookup_bo(pp, 0);
     if (!bo_idx)
       return -EINVAL;
-    int32_t *target_slot = (imp.flags & (uint32_t)NV_DMA_BUF_SYNC_WRITE) != 0u
+    int16_t *target_slot = (imp.flags & (uint32_t)NV_DMA_BUF_SYNC_WRITE) != 0u
                                ? &g_bos[bo_idx].write_fence_idx
                                : &g_bos[bo_idx].read_fence_idx;
     int rc = nv_sync_fence_slot_import(p, imp.fd, target_slot);

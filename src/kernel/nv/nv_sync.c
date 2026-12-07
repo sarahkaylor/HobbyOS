@@ -620,6 +620,8 @@ int nv_sync_wait_sem_slot(uint32_t slot, uint64_t target, uint64_t timeout_us) {
  * sw_signaled / max_signaled_pt state before retrying on pass 1.
  */
 static constexpr int32_t  NV_FENCE_POOL_MAX        = 8192;
+_Static_assert(NV_FENCE_POOL_MAX <= INT16_MAX,
+               "NV_FENCE_POOL_MAX must fit in int16_t BO fence slots");
 static constexpr int32_t  NV_TL_POOL_MAX           = 8192;
 static constexpr uint32_t NV_SYNCOBJ_MAX           = 1024U; /* per client DRM fd; fits in 1x 4K page */
 static constexpr uint32_t NV_SYNCOBJ_POOL_MAX      = 2048U;
@@ -1992,17 +1994,17 @@ uint32_t nv_sync_bo_fence_live_count(void) {
   return __atomic_load_n(&g_bo_fence_live, __ATOMIC_ACQUIRE);
 }
 
-static int bo_slot_is_signaled_locked(int32_t *slot) {
+static int bo_slot_is_signaled_locked(int16_t *slot) {
   if (!slot)
     return 1;
-  int32_t fidx = *slot;
+  int32_t fidx = (int32_t)*slot;
   if (fidx <= 0)
     return 1;
   if (fidx >= NV_FENCE_POOL_MAX || !g_fences[fidx].in_use ||
       fence_signaled_locked(fidx)) {
     if (fidx < NV_FENCE_POOL_MAX && g_fences[fidx].in_use)
       fence_put_locked(fidx);
-    __atomic_store_n(slot, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(slot, (int16_t)0, __ATOMIC_RELEASE);
     if (g_bo_fence_live > 0U)
       __atomic_sub_fetch(&g_bo_fence_live, 1U, __ATOMIC_RELAXED);
     return 1;
@@ -2010,16 +2012,16 @@ static int bo_slot_is_signaled_locked(int32_t *slot) {
   return 0;
 }
 
-static int bo_slot_check_hint_locked(int32_t *write_slot, int32_t *read_slot,
+static int bo_slot_check_hint_locked(int16_t *write_slot, int16_t *read_slot,
                                      int wait_read,
                                      struct sync_wait_hint *hint) {
   if (hint)
     sync_zero(hint, sizeof(*hint));
   int32_t fidx = 0;
   if (!bo_slot_is_signaled_locked(write_slot))
-    fidx = *write_slot;
+    fidx = (int32_t)*write_slot;
   else if (wait_read && !bo_slot_is_signaled_locked(read_slot))
-    fidx = *read_slot;
+    fidx = (int32_t)*read_slot;
   if (fidx <= 0)
     return 1;
   if (hint && fidx < NV_FENCE_POOL_MAX && g_fences[fidx].in_use &&
@@ -2033,7 +2035,7 @@ static int bo_slot_check_hint_locked(int32_t *write_slot, int32_t *read_slot,
 }
 
 int nv_sync_fence_slot_import(struct process *p, int syncfile_fd,
-                              int32_t *fence_slot) {
+                              int16_t *fence_slot) {
   if (!fence_slot)
     return -EINVAL;
   struct nv_sync_fd_priv *priv = 0;
@@ -2057,12 +2059,13 @@ int nv_sync_fence_slot_import(struct process *p, int syncfile_fd,
   }
   int32_t new_fidx = 0;
   if (!priv->sw_signaled && priv->fence_idx > 0 &&
+      priv->fence_idx < NV_FENCE_POOL_MAX &&
       !fence_signaled_locked(priv->fence_idx)) {
     new_fidx = priv->fence_idx;
     fence_get_locked(new_fidx);
   }
-  int32_t old_fidx = *fence_slot;
-  __atomic_store_n(fence_slot, new_fidx, __ATOMIC_RELEASE);
+  int32_t old_fidx = (int32_t)*fence_slot;
+  __atomic_store_n(fence_slot, (int16_t)new_fidx, __ATOMIC_RELEASE);
   if (old_fidx > 0) {
     fence_put_locked(old_fidx);
     if (new_fidx == 0 && g_bo_fence_live > 0U)
@@ -2077,16 +2080,16 @@ int nv_sync_fence_slot_import(struct process *p, int syncfile_fd,
   return 0;
 }
 
-int nv_sync_fence_slot_export(struct process *p, int32_t *write_slot,
-                              int32_t *read_slot, int include_read,
+int nv_sync_fence_slot_export(struct process *p, int16_t *write_slot,
+                              int16_t *read_slot, int include_read,
                               int *fd_out) {
   if (!fd_out)
     return -EINVAL;
   uint64_t fl = spinlock_acquire_irqsave(&g_obj_lock);
   int w_sig = bo_slot_is_signaled_locked(write_slot);
   int r_sig = include_read ? bo_slot_is_signaled_locked(read_slot) : 1;
-  int32_t chosen = (!w_sig && write_slot) ? *write_slot
-                                          : ((!r_sig && read_slot) ? *read_slot : 0);
+  int32_t chosen = (!w_sig && write_slot) ? (int32_t)*write_slot
+                                          : ((!r_sig && read_slot) ? (int32_t)*read_slot : 0);
   struct nv_sync_fd_priv *priv = sync_fd_alloc_locked(NV_SYNC_FD_KIND_SYNCFILE);
   if (!priv) {
     spinlock_release_irqrestore(&g_obj_lock, fl);
@@ -2115,7 +2118,7 @@ int nv_sync_fence_slot_export(struct process *p, int32_t *write_slot,
 #endif
 }
 
-int nv_sync_fence_slot_is_signaled(int32_t *write_slot, int32_t *read_slot,
+int nv_sync_fence_slot_is_signaled(int16_t *write_slot, int16_t *read_slot,
                                    int check_read) {
   int w_zero = (!write_slot || __atomic_load_n(write_slot, __ATOMIC_ACQUIRE) <= 0);
   int r_zero = (!check_read || !read_slot ||
@@ -2131,8 +2134,8 @@ int nv_sync_fence_slot_is_signaled(int32_t *write_slot, int32_t *read_slot,
   return ready;
 }
 
-int nv_sync_fence_slot_wait(struct process *p, int32_t *write_slot,
-                            int32_t *read_slot, int wait_read,
+int nv_sync_fence_slot_wait(struct process *p, int16_t *write_slot,
+                            int16_t *read_slot, int wait_read,
                             uint64_t timeout_us) {
   if (nv_sync_fence_slot_is_signaled(write_slot, read_slot, wait_read)) {
 #ifndef NV_HOST_TEST
@@ -2248,13 +2251,13 @@ int nv_sync_fence_slot_wait(struct process *p, int32_t *write_slot,
 #endif
 }
 
-void nv_sync_fence_slot_clear(int32_t *fence_slot) {
+void nv_sync_fence_slot_clear(int16_t *fence_slot) {
   if (!fence_slot || __atomic_load_n(fence_slot, __ATOMIC_ACQUIRE) <= 0)
     return;
   uint64_t fl = spinlock_acquire_irqsave(&g_obj_lock);
-  int32_t old = *fence_slot;
+  int32_t old = (int32_t)*fence_slot;
   if (old > 0) {
-    __atomic_store_n(fence_slot, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(fence_slot, (int16_t)0, __ATOMIC_RELEASE);
     fence_put_locked(old);
     if (g_bo_fence_live > 0U)
       __atomic_sub_fetch(&g_bo_fence_live, 1U, __ATOMIC_RELAXED);
