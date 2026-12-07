@@ -157,6 +157,7 @@ static struct sync_wait_state g_wait_states[MAX_SYNC_WAITERS];
 static uint32_t g_wait_state_active = 0;
 static uint8_t g_wait_state_has[MAX_PROCESSES];
 static uint32_t g_sync_fd_live = 0;
+static uint32_t g_bo_fence_live = 0;
 static spinlock_t g_waiter_lock;
 
 static void wait_state_enter(int pid, int64_t timeout_nsec, uint64_t now_us,
@@ -293,6 +294,11 @@ static inline void waiters_wake_snap(const int *snap, int n) {
   process_wakeup_mask(&wake);
 }
 
+static inline int sync_poll_notify_needed(void) {
+  return (__atomic_load_n(&g_sync_fd_live, __ATOMIC_RELAXED) > 0U ||
+          __atomic_load_n(&g_bo_fence_live, __ATOMIC_RELAXED) > 0U);
+}
+
 static void waiters_wake_all(void) {
   int snap[MAX_SYNC_WAITERS];
   int n = 0;
@@ -308,7 +314,7 @@ static void waiters_wake_all(void) {
     spinlock_release_irqrestore(&g_waiter_lock, fl);
   }
   waiters_wake_snap(snap, n);
-  if (__atomic_load_n(&g_sync_fd_live, __ATOMIC_RELAXED) > 0U)
+  if (sync_poll_notify_needed())
     poll_notify_obj(&g_sync_poll_key);
 }
 
@@ -340,7 +346,7 @@ static void waiters_wake_syncobj(uint32_t syncobj_idx, int is_attach) {
     spinlock_release_irqrestore(&g_waiter_lock, fl);
   }
   waiters_wake_snap(snap, n);
-  if (!is_attach && __atomic_load_n(&g_sync_fd_live, __ATOMIC_RELAXED) > 0U)
+  if (!is_attach && sync_poll_notify_needed())
     poll_notify_obj(&g_sync_poll_key);
 }
 
@@ -376,7 +382,7 @@ static void waiters_wake_msi(void) {
     spinlock_release_irqrestore(&g_waiter_lock, fl);
   }
   waiters_wake_snap(snap, n);
-  if (__atomic_load_n(&g_sync_fd_live, __ATOMIC_RELAXED) > 0U)
+  if (sync_poll_notify_needed())
     poll_notify_obj(&g_sync_poll_key);
 }
 #else
@@ -387,6 +393,7 @@ struct sync_wait_hint {
   uint8_t  wake_on_attach;
 };
 static uint32_t g_sync_fd_live = 0;
+static uint32_t g_bo_fence_live = 0;
 static void waiters_wake_all(void) {}
 static void waiters_wake_syncobj(uint32_t syncobj_idx, int is_attach) {
   (void)syncobj_idx;
@@ -1978,5 +1985,298 @@ void nv_sync_fd_poll(int kind, void *p_priv, int *r, int *w, int *e) {
   spinlock_release_irqrestore(&g_obj_lock, fl);
   if (ready && r) *r = 1;
 }
+
+/* ---- Per-BO DMA-BUF Fence Slot Operations -------------------------------- */
+
+uint32_t nv_sync_bo_fence_live_count(void) {
+  return __atomic_load_n(&g_bo_fence_live, __ATOMIC_ACQUIRE);
+}
+
+static int bo_slot_is_signaled_locked(int32_t *slot) {
+  if (!slot)
+    return 1;
+  int32_t fidx = *slot;
+  if (fidx <= 0)
+    return 1;
+  if (fidx >= NV_FENCE_POOL_MAX || !g_fences[fidx].in_use ||
+      fence_signaled_locked(fidx)) {
+    if (fidx < NV_FENCE_POOL_MAX && g_fences[fidx].in_use)
+      fence_put_locked(fidx);
+    __atomic_store_n(slot, 0, __ATOMIC_RELEASE);
+    if (g_bo_fence_live > 0U)
+      __atomic_sub_fetch(&g_bo_fence_live, 1U, __ATOMIC_RELAXED);
+    return 1;
+  }
+  return 0;
+}
+
+static int bo_slot_check_hint_locked(int32_t *write_slot, int32_t *read_slot,
+                                     int wait_read,
+                                     struct sync_wait_hint *hint) {
+  if (hint)
+    sync_zero(hint, sizeof(*hint));
+  int32_t fidx = 0;
+  if (!bo_slot_is_signaled_locked(write_slot))
+    fidx = *write_slot;
+  else if (wait_read && !bo_slot_is_signaled_locked(read_slot))
+    fidx = *read_slot;
+  if (fidx <= 0)
+    return 1;
+  if (hint && fidx < NV_FENCE_POOL_MAX && g_fences[fidx].in_use &&
+      g_fences[fidx].is_hw) {
+    hint->syncobj_idx = 0U;
+    hint->sem_slot = g_fences[fidx].sem_slot;
+    hint->sem_target = g_fences[fidx].sem_target;
+    hint->wake_on_attach = 0U;
+  }
+  return 0;
+}
+
+int nv_sync_fence_slot_import(struct process *p, int syncfile_fd,
+                              int32_t *fence_slot) {
+  if (!fence_slot)
+    return -EINVAL;
+  struct nv_sync_fd_priv *priv = 0;
+#ifdef NV_HOST_TEST
+  (void)p;
+  if (syncfile_fd < HOST_SYNC_FD_BASE ||
+      syncfile_fd >= HOST_SYNC_FD_BASE + NV_SYNC_FD_MAX)
+    return -EINVAL;
+  priv = &g_sync_fds[syncfile_fd - HOST_SYNC_FD_BASE];
+#else
+  int fkind = 0;
+  priv = (struct nv_sync_fd_priv *)file_drm_priv(p, syncfile_fd, &fkind);
+  if (!priv || fkind != NV_DRM_FD_SYNCFILE)
+    return -EINVAL;
+#endif
+
+  uint64_t fl = spinlock_acquire_irqsave(&g_obj_lock);
+  if (!priv->in_use || priv->kind != NV_SYNC_FD_KIND_SYNCFILE) {
+    spinlock_release_irqrestore(&g_obj_lock, fl);
+    return -EINVAL;
+  }
+  int32_t new_fidx = 0;
+  if (!priv->sw_signaled && priv->fence_idx > 0 &&
+      !fence_signaled_locked(priv->fence_idx)) {
+    new_fidx = priv->fence_idx;
+    fence_get_locked(new_fidx);
+  }
+  int32_t old_fidx = *fence_slot;
+  __atomic_store_n(fence_slot, new_fidx, __ATOMIC_RELEASE);
+  if (old_fidx > 0) {
+    fence_put_locked(old_fidx);
+    if (new_fidx == 0 && g_bo_fence_live > 0U)
+      __atomic_sub_fetch(&g_bo_fence_live, 1U, __ATOMIC_RELAXED);
+  } else if (new_fidx > 0) {
+    __atomic_add_fetch(&g_bo_fence_live, 1U, __ATOMIC_RELAXED);
+  }
+  spinlock_release_irqrestore(&g_obj_lock, fl);
+
+  if (old_fidx > 0 && new_fidx == 0)
+    waiters_wake_all();
+  return 0;
+}
+
+int nv_sync_fence_slot_export(struct process *p, int32_t *write_slot,
+                              int32_t *read_slot, int include_read,
+                              int *fd_out) {
+  if (!fd_out)
+    return -EINVAL;
+  uint64_t fl = spinlock_acquire_irqsave(&g_obj_lock);
+  int w_sig = bo_slot_is_signaled_locked(write_slot);
+  int r_sig = include_read ? bo_slot_is_signaled_locked(read_slot) : 1;
+  int32_t chosen = (!w_sig && write_slot) ? *write_slot
+                                          : ((!r_sig && read_slot) ? *read_slot : 0);
+  struct nv_sync_fd_priv *priv = sync_fd_alloc_locked(NV_SYNC_FD_KIND_SYNCFILE);
+  if (!priv) {
+    spinlock_release_irqrestore(&g_obj_lock, fl);
+    return -ENOSPC;
+  }
+  if (chosen > 0) {
+    priv->fence_idx = chosen;
+    fence_get_locked(chosen);
+  } else {
+    priv->sw_signaled = 1;
+  }
+  spinlock_release_irqrestore(&g_obj_lock, fl);
+
+#ifdef NV_HOST_TEST
+  (void)p;
+  *fd_out = HOST_SYNC_FD_BASE + (int)(priv - g_sync_fds);
+  return 0;
+#else
+  int fd = file_drm_install(p, NV_DRM_FD_SYNCFILE, priv);
+  if (fd < 0) {
+    nv_sync_fd_release(0, priv);
+    return fd;
+  }
+  *fd_out = fd;
+  return 0;
+#endif
+}
+
+int nv_sync_fence_slot_is_signaled(int32_t *write_slot, int32_t *read_slot,
+                                   int check_read) {
+  int w_zero = (!write_slot || __atomic_load_n(write_slot, __ATOMIC_ACQUIRE) <= 0);
+  int r_zero = (!check_read || !read_slot ||
+                __atomic_load_n(read_slot, __ATOMIC_ACQUIRE) <= 0);
+  if (w_zero && r_zero)
+    return 1;
+
+  uint64_t fl = spinlock_acquire_irqsave(&g_obj_lock);
+  int ready = bo_slot_is_signaled_locked(write_slot);
+  if (ready && check_read)
+    ready = bo_slot_is_signaled_locked(read_slot);
+  spinlock_release_irqrestore(&g_obj_lock, fl);
+  return ready;
+}
+
+int nv_sync_fence_slot_wait(struct process *p, int32_t *write_slot,
+                            int32_t *read_slot, int wait_read,
+                            uint64_t timeout_us) {
+  if (nv_sync_fence_slot_is_signaled(write_slot, read_slot, wait_read)) {
+#ifndef NV_HOST_TEST
+    if (p)
+      wait_state_clear(p->pid);
+#endif
+    return 0;
+  }
+
+  struct sync_wait_hint hint;
+  uint64_t fl = spinlock_acquire_irqsave(&g_obj_lock);
+  int done = bo_slot_check_hint_locked(write_slot, read_slot, wait_read, &hint);
+  spinlock_release_irqrestore(&g_obj_lock, fl);
+  if (done) {
+#ifndef NV_HOST_TEST
+    if (p)
+      wait_state_clear(p->pid);
+#endif
+    return 0;
+  }
+
+#ifdef NV_HOST_TEST
+  (void)p;
+  (void)hint;
+  if (timeout_us == 0ULL)
+    return -ETIME;
+  uint64_t start_ns = host_now_ns();
+  uint64_t limit_ns = timeout_us * NV_SYNC_NS_PER_US;
+  while (host_now_ns() - start_ns < limit_ns) {
+    if (nv_sync_fence_slot_is_signaled(write_slot, read_slot, wait_read))
+      return 0;
+  }
+  return -ETIME;
+#else
+  int pid = p ? p->pid : 0;
+  uint64_t now_us = timer_get_us();
+  if (timeout_us == 0ULL) {
+    wait_state_clear(pid);
+    return -ETIME;
+  }
+
+  int is_restart = 0;
+  uint64_t elapsed_us = 0;
+  /* Negative key separates DMA-BUF waits from positive SYNCOBJ_WAIT deadlines. */
+  int64_t wait_key = -(int64_t)timeout_us - 1LL;
+  wait_state_enter(pid, wait_key, now_us, &is_restart, &elapsed_us);
+  if (elapsed_us >= timeout_us) {
+    wait_state_clear(pid);
+    return -ETIME;
+  }
+  uint64_t dl_us = now_us + (timeout_us - elapsed_us);
+
+  if (!is_restart && hint.sem_slot != 0U) {
+    uint64_t spin_until = now_us + SYNC_WAIT_KICK_POLL_US;
+    if (dl_us < spin_until)
+      spin_until = dl_us;
+    while (timer_get_us() < spin_until) {
+      if (nv_sync_read_sem(hint.sem_slot) >= hint.sem_target) {
+        if (nv_sync_fence_slot_is_signaled(write_slot, read_slot, wait_read)) {
+          wait_state_clear(pid);
+          return 0;
+        }
+        break;
+      }
+      for (int k = 0; k < SYNC_POLL_PAUSE_ITERS; k++)
+        __asm__ volatile("pause");
+      {
+        extern void vm_arch_tlb_poll(void);
+        vm_arch_tlb_poll();
+      }
+    }
+    now_us = timer_get_us();
+    if (now_us >= dl_us) {
+      wait_state_clear(pid);
+      return -ETIME;
+    }
+  }
+
+  waiter_add(pid, &hint);
+  struct sync_wait_hint hint2;
+  fl = spinlock_acquire_irqsave(&g_obj_lock);
+  done = bo_slot_check_hint_locked(write_slot, read_slot, wait_read, &hint2);
+  spinlock_release_irqrestore(&g_obj_lock, fl);
+  if (done) {
+    waiter_del(pid);
+    wait_state_clear(pid);
+    return 0;
+  }
+  if (hint2.sem_slot != hint.sem_slot || hint2.sem_target != hint.sem_target) {
+    waiter_add(pid, &hint2);
+    if (hint2.sem_slot != 0U &&
+        nv_sync_read_sem(hint2.sem_slot) >= hint2.sem_target) {
+      if (nv_sync_fence_slot_is_signaled(write_slot, read_slot, wait_read)) {
+        waiter_del(pid);
+        wait_state_clear(pid);
+        return 0;
+      }
+    }
+  }
+
+  if (p) {
+    uint64_t wake_us = timer_get_us() + SYNC_WAIT_PARK_WAKE_US;
+    if (dl_us < wake_us)
+      wake_us = dl_us;
+    uint64_t pfl = spinlock_acquire_irqsave(&proc_lock);
+    if (process_park_ok_locked(p)) {
+      proc_set_deadline_us(p, wake_us);
+      p->state = PROC_STATE_BLOCKED;
+    }
+    spinlock_release_irqrestore(&proc_lock, pfl);
+  }
+  return NV_DRM_PARKED;
+#endif
+}
+
+void nv_sync_fence_slot_clear(int32_t *fence_slot) {
+  if (!fence_slot || __atomic_load_n(fence_slot, __ATOMIC_ACQUIRE) <= 0)
+    return;
+  uint64_t fl = spinlock_acquire_irqsave(&g_obj_lock);
+  int32_t old = *fence_slot;
+  if (old > 0) {
+    __atomic_store_n(fence_slot, 0, __ATOMIC_RELEASE);
+    fence_put_locked(old);
+    if (g_bo_fence_live > 0U)
+      __atomic_sub_fetch(&g_bo_fence_live, 1U, __ATOMIC_RELAXED);
+  }
+  spinlock_release_irqrestore(&g_obj_lock, fl);
+}
+
+#ifdef NV_HOST_TEST
+void nv_sync_host_close_fd(int fd) {
+  if (fd < HOST_SYNC_FD_BASE || fd >= HOST_SYNC_FD_BASE + NV_SYNC_FD_MAX)
+    return;
+  nv_sync_fd_release(0, &g_sync_fds[fd - HOST_SYNC_FD_BASE]);
+}
+
+void nv_sync_host_poll_fd(int fd, int *r, int *w, int *e) {
+  if (r) *r = 0;
+  if (w) *w = 0;
+  if (e) *e = 0;
+  if (fd < HOST_SYNC_FD_BASE || fd >= HOST_SYNC_FD_BASE + NV_SYNC_FD_MAX)
+    return;
+  nv_sync_fd_poll(0, &g_sync_fds[fd - HOST_SYNC_FD_BASE], r, w, e);
+}
+#endif
 
 #endif /* __x86_64__ || NV_HOST_TEST */

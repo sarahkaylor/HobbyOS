@@ -371,6 +371,21 @@ uint32_t hbrdp_cap_get_kcaps(struct hbrdp_cap_ctx *ctx) {
   return ctx ? ctx->kcaps : 0u;
 }
 
+uint32_t hbrdp_cap_select_wait_flags(uint32_t kcaps, int prefer_ce,
+                                     int disable_zc, int force_cur) {
+  uint32_t wf = 0;
+  /* Prefer synchronous RTX Copy Engine DMA into triple-buffered ring slots
+   * over live zero-copy swapchain BO export to avoid mid-scan tearing. */
+  int use_ce = prefer_ce || ((kcaps & HBRDP_KCAP_GPU_CE_DMA) != 0);
+  if (use_ce)
+    wf |= HBRDP_WAIT_F_PREFER_CE;
+  else if (!disable_zc && ((kcaps & HBRDP_KCAP_ZC_BO) != 0))
+    wf |= HBRDP_WAIT_F_ALLOW_ZC;
+  if (force_cur)
+    wf |= HBRDP_WAIT_F_FORCE_CUR;
+  return wf;
+}
+
 int hbrdp_cap_start(struct hbrdp_cap_ctx *ctx) {
   if (!ctx) return -1;
   if (ctx->started) return 0;
@@ -546,12 +561,8 @@ int hbrdp_cap_wait_frame_ex(struct hbrdp_cap_ctx *ctx, uint64_t last_seq,
     memset(&req, 0, sizeof(req));
     req.last_seq = last_seq;
     req.timeout_ms = timeout_ms;
-    if (!ctx->cfg.disable_zc && !ctx->cfg.prefer_ce)
-      req.wait_flags |= HBRDP_WAIT_F_ALLOW_ZC;
-    if (ctx->cfg.prefer_ce)
-      req.wait_flags |= HBRDP_WAIT_F_PREFER_CE;
-    if (force_cur)
-      req.wait_flags |= HBRDP_WAIT_F_FORCE_CUR;
+    req.wait_flags = hbrdp_cap_select_wait_flags(
+        ctx->kcaps, ctx->cfg.prefer_ce, ctx->cfg.disable_zc, force_cur);
 
     int rc = ioctl(ctx->fd, HBRDP_IOC_WAIT_FRAME_EX, &req);
     if (rc != 0) {

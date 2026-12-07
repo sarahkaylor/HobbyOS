@@ -1757,8 +1757,12 @@ static int hbrdp_wait_frame_ex(struct process *p, struct hbrdp_client *c,
   if (vm_user_read(p, arg, &req, (int)sizeof(req)) != 0)
     return -EFAULT;
 
+  uint32_t (*caps_fn)(void) =
+      __atomic_load_n(&g_gpu_ops.get_caps, __ATOMIC_ACQUIRE);
+  uint32_t gpu_caps = caps_fn ? caps_fn() : 0u;
   uint32_t wait_flags = req.wait_flags;
-  int allow_zc = (wait_flags & HBRDP_WAIT_F_ALLOW_ZC) != 0;
+  int allow_zc = ((wait_flags & HBRDP_WAIT_F_ALLOW_ZC) != 0) &&
+                 ((gpu_caps & HBRDP_KCAP_ZC_BO) != 0);
   int force_cur = (wait_flags & HBRDP_WAIT_F_FORCE_CUR) != 0;
   int prefer_ce = (wait_flags & HBRDP_WAIT_F_PREFER_CE) != 0;
 

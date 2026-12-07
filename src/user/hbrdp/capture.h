@@ -44,6 +44,8 @@ void     hbrdp_cap_get_max_dims(struct hbrdp_cap_ctx *ctx, uint32_t *max_w, uint
 int      hbrdp_cap_is_mock(struct hbrdp_cap_ctx *ctx);
 int      hbrdp_cap_set_content_size(struct hbrdp_cap_ctx *ctx, uint32_t w, uint32_t h);
 uint32_t hbrdp_cap_get_kcaps(struct hbrdp_cap_ctx *ctx);
+uint32_t hbrdp_cap_select_wait_flags(uint32_t kcaps, int prefer_ce,
+                                     int disable_zc, int force_cur);
 int      hbrdp_cap_start(struct hbrdp_cap_ctx *ctx);
 void     hbrdp_cap_stop(struct hbrdp_cap_ctx *ctx);
 

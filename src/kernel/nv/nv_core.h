@@ -353,4 +353,52 @@ void nv_sync_fd_release(int kind, void *priv);
 void nv_sync_fd_poll(int kind, void *priv, int *r, int *w, int *e);
 const void *nv_sync_poll_key(void);
 
+/* Per-BO DMA-BUF fence-slot sync (protected internally by nv_sync g_obj_lock;
+ * callers must hold a BO ref and MUST NOT hold g_drm_lock). */
+int      nv_sync_fence_slot_import(struct process *p, int syncfile_fd,
+                                   int32_t *fence_slot);
+int      nv_sync_fence_slot_export(struct process *p, int32_t *write_slot,
+                                   int32_t *read_slot, int include_read,
+                                   int *fd_out);
+int      nv_sync_fence_slot_is_signaled(int32_t *write_slot, int32_t *read_slot,
+                                        int check_read);
+int      nv_sync_fence_slot_wait(struct process *p, int32_t *write_slot,
+                                 int32_t *read_slot, int wait_read,
+                                 uint64_t timeout_us);
+void     nv_sync_fence_slot_clear(int32_t *fence_slot);
+uint32_t nv_sync_bo_fence_live_count(void);
+#ifdef NV_HOST_TEST
+void     nv_sync_host_close_fd(int fd);
+void     nv_sync_host_poll_fd(int fd, int *r, int *w, int *e);
+#endif
+
+/* ---- HBRDP Fullscreen Present Capture Mode Selection --------------------- */
+static constexpr int NV_PRESENT_CAP_NONE     = 0;
+static constexpr int NV_PRESENT_CAP_ZC_BO    = 1;
+static constexpr int NV_PRESENT_CAP_CE_SLOT  = 2;
+static constexpr int NV_PRESENT_CAP_CPU_SLOT = 3;
+
+/*
+ * Choose how DRM_IOCTL_HOBBYOS_PRESENT snapshots a Vulkan swapchain BO into
+ * HBRDP. Never selects NV_PRESENT_CAP_ZC_BO: Mesa immediately recycles the
+ * swapchain image onto acquire_queue upon ioctl return, so exposing the live
+ * BO directly races with the game's next GPU blit and causes severe tearing.
+ * Always snapshot synchronously into an unpinned triple-buffered ring slot via
+ * RTX Copy Engine DMA (Tier 2) with CPU copy fallback (Tier 3).
+ */
+static inline int nv_present_select_capture_mode(int bo_has_gart,
+                                                 int zc_active,
+                                                 int prefer_ce,
+                                                 int pinned,
+                                                 int ce_avail) {
+  (void)zc_active;
+  (void)prefer_ce;
+  (void)pinned;
+  if (ce_avail)
+    return NV_PRESENT_CAP_CE_SLOT;
+  if (bo_has_gart)
+    return NV_PRESENT_CAP_CPU_SLOT;
+  return NV_PRESENT_CAP_NONE;
+}
+
 #endif /* NV_CORE_H */

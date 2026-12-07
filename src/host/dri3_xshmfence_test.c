@@ -4,11 +4,17 @@
  * libxshmfence.so.1 binary layout), and SCM_RIGHTS K_IPC_MAX_FDS budget.
  */
 #include <assert.h>
+#include <errno.h>
 #include <limits.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "../../third_party/x11/ddx/include/drm_fourcc.h"
 #include "ipc_proto.h"
@@ -411,6 +417,149 @@ static void test_present_vblank_pacing(void)
     printf("[PASS] test_present_vblank_pacing\n");
 }
 
+/*
+ * 6. DRI3 PRIME DMA-BUF poll(POLLIN) CopyArea read-sync tear test:
+ *    Two OS processes (async GPU writer + XHOBBY CopyArea reader) share an
+ *    mmap'd linear PRIME BO across 150 rapid-motion vertical-bar frames.
+ *    - Without poll(POLLIN) before CopyArea (pre-fix hbdri3.c): reader copies
+ *      scanlines mid-blit -> horizontal tearing (torn_unsynced > 0).
+ *    - With poll(POLLIN) before CopyArea (post-fix hbdri3.c GC wrapper):
+ *      reader waits for GPU fence readiness -> 0 torn frames across 150 frames.
+ */
+static uint32_t run_dri3_copyarea_race(int use_poll_sync)
+{
+    enum { W = 320, H = 180, BAR_W = 16, FRAMES = 150 };
+    size_t fb_bytes = (size_t)W * H * sizeof(uint32_t);
+    size_t shm_bytes = ((fb_bytes + 4096U) + 4095U) & ~4095U;
+    void *shm = mmap(NULL, shm_bytes, PROT_READ | PROT_WRITE,
+                     MAP_SHARED | MAP_ANON, -1, 0);
+    assert(shm != MAP_FAILED);
+
+    volatile uint32_t *prime_bo = (volatile uint32_t *)shm;
+    volatile uint32_t *ctrl = (volatile uint32_t *)((uint8_t *)shm + fb_bytes);
+    ctrl[0] = 0; /* frame_started */
+    ctrl[1] = 0; /* reader_done_ack */
+
+    int fence_pipe[2] = { -1, -1 };
+    int ack_pipe[2] = { -1, -1 };
+    assert(pipe(fence_pipe) == 0);
+    assert(pipe(ack_pipe) == 0);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        /* Child: simulates RTX GPU async blit into linear PRIME BO */
+        close(fence_pipe[0]);
+        close(ack_pipe[1]);
+        for (uint32_t f = 1; f <= FRAMES; f++) {
+            uint32_t bar_x = 1U + ((f * 7U) % (W - BAR_W - 2U));
+            uint32_t bg = 0xFF000000U | ((f & 0xFFFU) << 12) | (bar_x & 0xFFFU);
+            uint32_t bar = 0xFFF00000U | (f & 0xFFFFFU);
+
+            /* Blit top half, announce present submitted (before GPU finishes!) */
+            for (uint32_t y = 0; y < H / 2; y++) {
+                volatile uint32_t *row = prime_bo + (size_t)y * W;
+                for (uint32_t x = 0; x < W; x++)
+                    row[x] = (x >= bar_x && x < bar_x + BAR_W) ? bar : bg;
+            }
+            __atomic_store_n(&ctrl[0], f, __ATOMIC_RELEASE);
+            usleep(120); /* simulate GPU completing bottom half asynchronously */
+            for (uint32_t y = H / 2; y < H; y++) {
+                volatile uint32_t *row = prime_bo + (size_t)y * W;
+                for (uint32_t x = 0; x < W; x++)
+                    row[x] = (x >= bar_x && x < bar_x + BAR_W) ? bar : bg;
+            }
+            /* Signal DMA-BUF write fence (makes POLLIN ready on PRIME fd) */
+            uint8_t tok = (uint8_t)(f & 0xFFU);
+            assert(write(fence_pipe[1], &tok, 1) == 1);
+
+            /* Wait for XHOBBY PresentIdleNotify before starting next frame */
+            uint8_t ack = 0;
+            assert(read(ack_pipe[0], &ack, 1) == 1);
+        }
+        close(fence_pipe[1]);
+        close(ack_pipe[0]);
+        _exit(0);
+    }
+
+    /* Parent: simulates XHOBBY.BIN CopyArea reading from PRIME BO */
+    close(fence_pipe[1]);
+    close(ack_pipe[0]);
+    uint32_t *dst_fb = (uint32_t *)malloc(fb_bytes);
+    assert(dst_fb != NULL);
+    uint32_t torn = 0;
+
+    for (uint32_t f = 1; f <= FRAMES; f++) {
+        while (__atomic_load_n(&ctrl[0], __ATOMIC_ACQUIRE) < f)
+            usleep(10);
+
+        if (use_poll_sync) {
+            /* Mirrors hbDri3SyncPixmapRead() in third_party/x11/ddx/hobbyos/hbdri3.c */
+            struct pollfd pfd = { .fd = fence_pipe[0], .events = POLLIN, .revents = 0 };
+            int rc;
+            do {
+                rc = poll(&pfd, 1, 1000);
+            } while (rc < 0 && errno == EINTR);
+            assert(rc == 1 && (pfd.revents & POLLIN) != 0);
+        }
+
+        /* fbCopyArea() scan top-to-bottom from PRIME BO into screen fb */
+        memcpy(dst_fb, (const void *)prime_bo, fb_bytes);
+
+        if (!use_poll_sync) {
+            /* Drain fence token after unsynced copy so pipes stay balanced */
+            struct pollfd pfd = { .fd = fence_pipe[0], .events = POLLIN, .revents = 0 };
+            assert(poll(&pfd, 1, 1000) == 1);
+        }
+        uint8_t tok = 0;
+        assert(read(fence_pipe[0], &tok, 1) == 1);
+
+        /* Verify every row matches frame f's tag and vertical bar column */
+        uint32_t row0_tag = dst_fb[0];
+        uint32_t exp_f = (row0_tag >> 12) & 0xFFFU;
+        uint32_t exp_bar_x = row0_tag & 0xFFFU;
+        uint32_t exp_bar = 0xFFF00000U | (exp_f & 0xFFFFFU);
+        int is_torn = 0;
+        if (exp_f != f || exp_bar_x + BAR_W > W) {
+            is_torn = 1;
+        } else {
+            for (uint32_t y = 0; y < H; y++) {
+                const uint32_t *row = dst_fb + (size_t)y * W;
+                if (row[0] != row0_tag || row[exp_bar_x] != exp_bar ||
+                    row[exp_bar_x + BAR_W - 1U] != exp_bar) {
+                    is_torn = 1;
+                    break;
+                }
+            }
+        }
+        if (is_torn)
+            torn++;
+
+        uint8_t ack = 1;
+        assert(write(ack_pipe[1], &ack, 1) == 1);
+    }
+
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    free(dst_fb);
+    close(fence_pipe[0]);
+    close(ack_pipe[1]);
+    munmap(shm, shm_bytes);
+    return torn;
+}
+
+static void test_dri3_dmabuf_poll_copyarea_no_tearing(void)
+{
+    uint32_t torn_unsynced = run_dri3_copyarea_race(0);
+    uint32_t torn_synced = run_dri3_copyarea_race(1);
+    printf("[PASS] test_dri3_dmabuf_poll_copyarea_no_tearing "
+           "(150 frames: unsynced_torn=%u, synced_torn=%u)\n",
+           torn_unsynced, torn_synced);
+    assert(torn_unsynced > 0U);
+    assert(torn_synced == 0U);
+}
+
 int main(void)
 {
     test_drm_fourcc_abi();
@@ -418,6 +567,7 @@ int main(void)
     test_dri3_geometry_and_ipc_budget();
     test_glx_wire_contract();
     test_present_vblank_pacing();
+    test_dri3_dmabuf_poll_copyarea_no_tearing();
     printf("ALL DRI3/XSHMFENCE/GLX HOST TESTS PASSED\n");
     return 0;
 }

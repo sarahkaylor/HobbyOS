@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "hbrdp.h"
 
@@ -376,6 +377,10 @@ static uint32_t mock_gpu_get_caps(void) {
   return HBRDP_KCAP_ZC_BO | HBRDP_KCAP_GPU_CE_DMA | HBRDP_KCAP_NVENC_HW;
 }
 
+static uint32_t mock_gpu_get_caps_ce_only(void) {
+  return HBRDP_KCAP_GPU_CE_DMA | HBRDP_KCAP_NVENC_HW;
+}
+
 static void test_contract_a_extensions(void) {
   assert(sizeof(struct hbrdp_rect) == 8);
   assert(sizeof(struct hbrdp_frame_ex) == 272);
@@ -675,6 +680,206 @@ static void test_content_size_resize(void) {
   assert(hbrdp_get_content_size(&cw, &ch) == 0);
 }
 
+/*
+ * Rapid-motion vertical-bar tearing regression test (Root Cause A):
+ * Simulates a 3-image Vulkan swapchain recycling BOs immediately on present
+ * return (Mesa wsi_queue_push) while hbrdpd scans frames top-to-bottom via
+ * HBRDP_IOC_WAIT_FRAME_EX(ALLOW_ZC).
+ *
+ * Pre-fix: hbrdp.c enabled zc_active even when the GPU did not advertise
+ * HBRDP_KCAP_ZC_BO, allowing live recycled swapchain BOs to be published via
+ * hbrdp_publish_zc_bo() and overwritten mid-scan -> horizontal tearing.
+ * Post-fix: zc_active stays disabled without HBRDP_KCAP_ZC_BO and frames are
+ * synchronously snapshotted into unpinned triple-buffered ring slots ->
+ * 0 torn frames across >=120 captured rapid-motion frames.
+ */
+#define TEAR_W 640u
+#define TEAR_H 360u
+#define TEAR_BAR_W 16u
+#define TEAR_SWAP_N 3u
+#define TEAR_TARGET_CAPTURED 140u
+
+struct swap_tear_ctx {
+  uint32_t *swap_bo[TEAR_SWAP_N];
+  uint64_t  swap_id[TEAR_SWAP_N];
+  volatile int stop;
+  volatile uint32_t produced;
+};
+
+static inline uint32_t tear_tag_pixel(uint32_t frame_id, uint32_t bar_x) {
+  return 0xFF000000u | ((frame_id & 0xFFFu) << 12) | (bar_x & 0xFFFu);
+}
+
+static inline uint32_t tear_bar_pixel(uint32_t frame_id) {
+  return 0xFFF00000u | (frame_id & 0xFFFFFu);
+}
+
+static void *swap_tear_producer(void *arg) {
+  struct swap_tear_ctx *ctx = (struct swap_tear_ctx *)arg;
+  uint32_t frame = 1;
+  while (!__atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE) && frame <= 100000u) {
+    uint32_t idx = frame % TEAR_SWAP_N;
+    uint32_t *bo = ctx->swap_bo[idx];
+    uint64_t bo_id = ctx->swap_id[idx];
+    uint32_t bar_x = 1u + ((frame * 7u) % (TEAR_W - TEAR_BAR_W - 2u));
+    uint32_t bg_px = tear_tag_pixel(frame, bar_x);
+    uint32_t bar_px = tear_bar_pixel(frame);
+
+    /* Render complete rapid-motion frame into recycled swapchain BO. */
+    for (uint32_t y = 0; y < TEAR_H; y++) {
+      uint32_t *row = bo + (size_t)y * TEAR_W;
+      for (uint32_t x = 0; x < TEAR_W; x++)
+        row[x] = (x >= bar_x && x < bar_x + TEAR_BAR_W) ? bar_px : bg_px;
+    }
+
+    int zc = hbrdp_zc_capture_active();
+    int pref_ce = hbrdp_prefer_ce_active();
+    int pinned = hbrdp_bo_is_pinned(bo_id);
+    if (zc && !pref_ce && !pinned) {
+      /* Unsafe Tier 1 live-BO zero-copy path (triggers tearing on recycle). */
+      (void)hbrdp_publish_zc_bo(bo_id, 0, TEAR_W * TEAR_H * 4u,
+                                TEAR_W, TEAR_H, TEAR_W * 4u, 0,
+                                (uint64_t)frame * 16666667ULL);
+    } else {
+      /* Tear-free Tier 2/3 synchronous snapshot into unpinned ring slot. */
+      int slot = -1;
+      uint32_t *dst = hbrdp_begin_3d_slot(TEAR_W, TEAR_H, &slot);
+      if (slot >= 0) {
+        if (dst) {
+          memcpy(dst, bo, (size_t)TEAR_W * TEAR_H * 4u);
+        } else {
+          hbrdp_write_3d_pixels(slot, 0, bo, TEAR_W * TEAR_H, 0);
+        }
+        hbrdp_commit_3d_slot_ex(slot, TEAR_W, TEAR_H,
+                                (uint64_t)frame * 16666667ULL,
+                                HBRDP_FFLAG_GPU_CE_DMA);
+      }
+    }
+    __atomic_store_n(&ctx->produced, frame, __ATOMIC_RELEASE);
+    frame++;
+  }
+  return NULL;
+}
+
+static void test_3d_swapchain_rapid_motion_no_tearing(void) {
+  reset_all();
+  struct hbrdp_gpu_ops ops = {
+    .bo_export_fd = mock_gpu_export_fd,
+    .bo_unref = mock_gpu_bo_unref,
+    .get_caps = mock_gpu_get_caps_ce_only,
+  };
+  hbrdp_register_gpu_ops(&ops);
+
+  void *priv = NULL;
+  assert(hbrdp_file_open(NULL, &priv) == 0);
+  hbrdp_host_bind_fd(0, priv);
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_START_CAPTURE, 0) == 0);
+  struct vm_object *obj = hbrdp_file_vm_object(priv);
+  assert(obj != NULL);
+
+  /* Seed WAIT_FRAME_EX with default hbrdpd flags (ALLOW_ZC). */
+  struct hbrdp_frame_ex ex = {0};
+  ex.wait_flags = HBRDP_WAIT_F_ALLOW_ZC;
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_WAIT_FRAME_EX, (uint64_t)(uintptr_t)&ex) == 0);
+  uint64_t last_seq = ex.seq;
+  uint32_t rel = ex.slot_idx;
+  assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_RELEASE_FRAME, (uint64_t)(uintptr_t)&rel) == 0);
+
+  struct swap_tear_ctx ctx;
+  memset(&ctx, 0, sizeof(ctx));
+  for (uint32_t i = 0; i < TEAR_SWAP_N; i++) {
+    ctx.swap_bo[i] = (uint32_t *)calloc((size_t)TEAR_W * TEAR_H, sizeof(uint32_t));
+    assert(ctx.swap_bo[i] != NULL);
+    ctx.swap_id[i] = ((uint64_t)(i + 1u) << 32) | (uint64_t)(i + 10u);
+  }
+
+  pthread_t prod;
+  assert(pthread_create(&prod, NULL, swap_tear_producer, &ctx) == 0);
+
+  uint32_t slot_sz = 1920u * 1080u * 4u;
+  uint32_t captured = 0;
+  uint32_t torn = 0;
+  uint32_t zc_seen = 0;
+
+  while (captured < TEAR_TARGET_CAPTURED) {
+    memset(&ex, 0, sizeof(ex));
+    ex.last_seq = last_seq;
+    ex.wait_flags = HBRDP_WAIT_F_ALLOW_ZC;
+    int rc = hbrdp_ioctl(NULL, 0, HBRDP_IOC_WAIT_FRAME_EX, (uint64_t)(uintptr_t)&ex);
+    if (rc != 0) {
+      if (__atomic_load_n(&ctx.produced, __ATOMIC_ACQUIRE) >= 100000u)
+        break;
+      continue;
+    }
+    assert(ex.seq > last_seq);
+    last_seq = ex.seq;
+
+    const uint32_t *fb = NULL;
+    if (ex.frame_flags & HBRDP_FFLAG_ZERO_COPY_BO) {
+      zc_seen++;
+      for (uint32_t i = 0; i < TEAR_SWAP_N; i++) {
+        if (ctx.swap_id[i] == ex.zc_bo_id) {
+          fb = ctx.swap_bo[i];
+          break;
+        }
+      }
+      assert(fb != NULL);
+    } else {
+      fb = (const uint32_t *)(obj->backing + (uint64_t)ex.slot_idx * slot_sz);
+    }
+
+    if (ex.is_3d) {
+      captured++;
+      /* Top-to-bottom scan (simulating hbrdp_enc_load_dirty BGRA->I420 CSC):
+       * every row must match the exact same frame_id and vertical bar_x! */
+      uint32_t row0_tag = fb[0];
+      uint32_t exp_frame = (row0_tag >> 12) & 0xFFFu;
+      uint32_t exp_bar_x = row0_tag & 0xFFFu;
+      uint32_t exp_bar_px = tear_bar_pixel(exp_frame);
+      if ((row0_tag & 0xFF000000u) != 0xFF000000u ||
+          exp_bar_x + TEAR_BAR_W > TEAR_W) {
+        torn++;
+      } else {
+        int frame_torn = 0;
+        for (uint32_t y = 0; y < TEAR_H; y++) {
+          if (y == TEAR_H / 2u)
+            usleep(300); /* realistic mid-frame BGRA->I420 / MJPEG scan window */
+          const uint32_t *row = fb + (size_t)y * TEAR_W;
+          if (row[0] != row0_tag || row[exp_bar_x] != exp_bar_px ||
+              row[exp_bar_x + TEAR_BAR_W - 1u] != exp_bar_px) {
+            frame_torn = 1;
+            break;
+          }
+        }
+        if (frame_torn)
+          torn++;
+      }
+    }
+
+    if (ex.frame_flags & HBRDP_FFLAG_ZERO_COPY_BO) {
+      struct hbrdp_release_bo rb = { .bo_id = ex.zc_bo_id, .reserved = 0 };
+      assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_RELEASE_BO, (uint64_t)(uintptr_t)&rb) == 0);
+    } else {
+      rel = ex.slot_idx;
+      assert(hbrdp_ioctl(NULL, 0, HBRDP_IOC_RELEASE_FRAME, (uint64_t)(uintptr_t)&rel) == 0);
+    }
+  }
+
+  __atomic_store_n(&ctx.stop, 1, __ATOMIC_RELEASE);
+  pthread_join(prod, NULL);
+
+  for (uint32_t i = 0; i < TEAR_SWAP_N; i++)
+    free(ctx.swap_bo[i]);
+  hbrdp_file_release(priv);
+  hbrdp_host_bind_fd(0, NULL);
+
+  printf("test_3d_swapchain_rapid_motion_no_tearing: captured=%u torn=%u zc_seen=%u\n",
+         captured, torn, zc_seen);
+  assert(captured >= 120u);
+  assert(torn == 0u);
+  assert(zc_seen == 0u);
+}
+
 int main(void) {
   test_abi_contract();
   test_contract_a_extensions();
@@ -685,6 +890,7 @@ int main(void) {
   test_input_injection();
   test_content_size_resize();
   test_mt_no_tear();
+  test_3d_swapchain_rapid_motion_no_tearing();
   printf("hbrdp_test_host: ALL PASSED\n");
   return 0;
 }
