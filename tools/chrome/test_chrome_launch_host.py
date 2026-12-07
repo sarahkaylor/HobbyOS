@@ -8,11 +8,19 @@ Tests (all real tool invocations, zero mocks of the code under test):
      /usr/local/bin/hobbyos-launch-chrome and /usr/bin/google-chrome-stable,
      and MUST inject `prog "Google Chrome" app /usr/local/bin/hobbyos-launch-chrome`
      into BOTH /ICEWM/menu and /ICEWM/toolbar inside the resulting GPT disk.
-  2. Extracting the exact /usr/local/bin/hobbyos-launch-chrome and
+  2. mk_chrome_disk.py overlays a HobbyOS rootfs_stage containing
+     bin/fsck.ext4 and sbin/fsck.ext4 (Makefile:3373-3375) onto a Debian 13
+     usrmerged ext2/ext4 rootfs (/bin -> usr/bin, /sbin -> usr/sbin,
+     /lib -> usr/lib, /lib64 -> usr/lib64), and MUST preserve all four
+     usrmerge symlinks, redirect injected files into their symlink targets,
+     and ensure /bin/bash, /bin/sh, /bin/true, /bin/fsck.ext4, and
+     /sbin/fsck.ext4 all resolve cleanly.
+  3. Extracting the exact /usr/local/bin/hobbyos-launch-chrome and
      /usr/local/bin/hobbyos-run-as-hobby scripts from
      tools/chrome/mk_debian13_rootfs.sh and executing hobbyos-launch-chrome
      with PATH=/ (the XSESSION.BIN fallback when hobbyos-session-services.sh
-     did not run) MUST succeed (no `#!/usr/bin/env bash` PATH=/ failure) and
+     did not run) MUST succeed (no `#!/usr/bin/env bash` PATH=/ failure),
+     must not hardcode `/bin/true` in hobbyos-run-as-hobby, and must
      preserve DISPLAY + FONTCONFIG_FILE defaults.
 """
 
@@ -242,6 +250,187 @@ def test_mk_chrome_disk_injects_chrome_menu() -> list[str]:
     return failures
 
 
+def debugfs_stat(debugfs: str, img: str, path: str) -> str:
+    r = subprocess.run(
+        [debugfs, "-R", f'stat "{path}"', img],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return r.stdout if r.returncode == 0 else ""
+
+
+def debugfs_resolve(debugfs: str, img: str, path: str) -> tuple[str | None, str]:
+    """Resolve `path` inside an ext2/ext4 image by following symlinks via debugfs."""
+    parts = [p for p in path.strip("/").split("/") if p and p != "."]
+    resolved: list[str] = []
+    remaining = list(parts)
+    hops = 0
+    while remaining:
+        comp = remaining.pop(0)
+        if comp == "..":
+            if resolved:
+                resolved.pop()
+            continue
+        cand = "/" + "/".join(resolved + [comp])
+        st = debugfs_stat(debugfs, img, cand)
+        if "Inode:" not in st:
+            return None, ""
+        if re.search(r"Type:\s*symlink\b", st):
+            hops += 1
+            if hops > 16:
+                return None, ""
+            m = re.search(r'Fast link dest:\s*"(.*)"', st)
+            target = m.group(1) if m else debugfs_cat(debugfs, img, cand).rstrip("\x00")
+            tparts = [p for p in target.split("/") if p and p != "."]
+            if target.startswith("/"):
+                resolved = []
+            remaining = tparts + remaining
+            continue
+        resolved.append(comp)
+    final_path = "/" + "/".join(resolved)
+    return final_path, debugfs_stat(debugfs, img, final_path)
+
+
+def test_mk_chrome_disk_preserves_usrmerge_symlinks() -> list[str]:
+    failures: list[str] = []
+    mke2fs = find_tool(["mke2fs", "mkfs.ext2"])
+    debugfs = find_tool(["debugfs"])
+    mkfs_fat = find_tool(["mkfs.fat", "mkdosfs"])
+    mcopy = find_tool(["mcopy"])
+    if not (mke2fs and debugfs and mkfs_fat and mcopy):
+        failures.append(
+            f"missing host disk tools (mke2fs={mke2fs}, debugfs={debugfs}, mkfs_fat={mkfs_fat}, mcopy={mcopy})"
+        )
+        return failures
+
+    with tempfile.TemporaryDirectory(prefix="hb_chrome_usrmerge_") as td:
+        # 1. Build a Debian 13 usrmerged rootfs tree (/bin -> usr/bin, etc.).
+        deb_dir = os.path.join(td, "deb_usrmerge")
+        for d in ("usr/bin", "usr/sbin", "usr/lib", "usr/lib64", "usr/local/bin"):
+            os.makedirs(os.path.join(deb_dir, d), exist_ok=True)
+        for link_name, target in (
+            ("bin", "usr/bin"),
+            ("sbin", "usr/sbin"),
+            ("lib", "usr/lib"),
+            ("lib64", "usr/lib64"),
+        ):
+            os.symlink(target, os.path.join(deb_dir, link_name))
+        for rel, body in (
+            ("usr/bin/bash", "#!/bin/bash\n# debian-bash\n"),
+            ("usr/bin/sh", "#!/bin/sh\n# debian-sh\n"),
+            ("usr/bin/true", "#!/bin/sh\nexit 0\n"),
+            ("usr/bin/google-chrome-stable", "#!/bin/bash\nexit 0\n"),
+            ("usr/local/bin/hobbyos-launch-chrome", "#!/bin/bash\nexit 0\n"),
+            ("usr/lib/libc.so.6", "DEBIAN-LIBC"),
+            ("usr/lib64/ld-linux-x86-64.so.2", "DEBIAN-LD"),
+        ):
+            fp = os.path.join(deb_dir, rel)
+            with open(fp, "w", encoding="utf-8") as f:
+                f.write(body)
+            os.chmod(fp, 0o755)
+
+        # 2. Stage a HobbyOS rootfs_stage matching Makefile:3373-3375
+        #    (bin/fsck.ext4 + sbin/fsck.ext4) plus lib/lib64 files and --inject /bin/extra-tool.
+        hb_root = os.path.join(td, "rootfs_stage")
+        for d in ("bin", "sbin", "lib", "lib64", "ICEWM"):
+            os.makedirs(os.path.join(hb_root, d), exist_ok=True)
+        with open(os.path.join(hb_root, "bin", "fsck.ext4"), "wb") as f:
+            f.write(b"HOBBYOS-FSCK-BIN")
+        with open(os.path.join(hb_root, "sbin", "fsck.ext4"), "wb") as f:
+            f.write(b"HOBBYOS-FSCK-SBIN")
+        with open(os.path.join(hb_root, "lib", "hobbyos_dummy.so"), "wb") as f:
+            f.write(b"HOBBYOS-LIB")
+        with open(os.path.join(hb_root, "lib64", "hobbyos_dummy64.so"), "wb") as f:
+            f.write(b"HOBBYOS-LIB64")
+        with open(os.path.join(hb_root, "ICEWM", "menu"), "w", encoding="utf-8") as f:
+            f.write('prog "Console" app HBHOST.BIN CONSOLE.BIN\n')
+        with open(os.path.join(hb_root, "ICEWM", "toolbar"), "w", encoding="utf-8") as f:
+            f.write('prog "XEyes" app HBHOST.BIN XEYESR.BIN\n')
+
+        extra_tool = os.path.join(td, "extra-tool")
+        with open(extra_tool, "wb") as f:
+            f.write(b"EXTRA-BIN-TOOL")
+
+        esp_dir = os.path.join(td, "esp")
+        os.makedirs(os.path.join(esp_dir, "boot"), exist_ok=True)
+        with open(os.path.join(esp_dir, "boot", "dummy"), "wb") as f:
+            f.write(b"ok")
+
+        # Test both ext2 and ext4 (VM 415 uses ext4).
+        for fstype in ("ext2", "ext4"):
+            deb_img = os.path.join(td, f"debian13-{fstype}.img")
+            with open(deb_img, "wb") as f:
+                f.truncate(16 * 1024 * 1024)
+            mk_cmd = [mke2fs, "-t", fstype, "-b", "4096", "-I", "256", "-m", "0", "-F", "-q", "-d", deb_dir, deb_img]
+            subprocess.run(mk_cmd, check=True)
+
+            out_disk = os.path.join(td, f"disk-{fstype}.img")
+            r = subprocess.run(
+                [
+                    sys.executable,
+                    MK_CHROME_DISK,
+                    "--out",
+                    out_disk,
+                    "--debian-ext2",
+                    deb_img,
+                    "--esp-dir",
+                    esp_dir,
+                    "--hobbyos-root-dir",
+                    hb_root,
+                    "--inject",
+                    f"{extra_tool}:/bin/extra-tool:0755",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if r.returncode != 0:
+                failures.append(f"[{fstype}] mk_chrome_disk.py failed (rc={r.returncode}): {r.stderr}")
+                continue
+
+            p2_img = os.path.join(td, f"p2-{fstype}.img")
+            with open(out_disk, "rb") as sf, open(p2_img, "wb") as df:
+                sf.seek(P2_START_LBA * SECTOR_SIZE)
+                df.write(sf.read(16 * 1024 * 1024))
+
+            # Assert all 4 usrmerge top-level entries remain symlinks to usr/*.
+            for link_name, want_target in (
+                ("/bin", "usr/bin"),
+                ("/sbin", "usr/sbin"),
+                ("/lib", "usr/lib"),
+                ("/lib64", "usr/lib64"),
+            ):
+                st = debugfs_stat(debugfs, p2_img, link_name)
+                if not re.search(r"Type:\s*symlink\b", st):
+                    failures.append(f"[{fstype}] {link_name} is no longer a symlink! stat={st!r}")
+                elif f'Fast link dest: "{want_target}"' not in st:
+                    failures.append(f"[{fstype}] {link_name} symlink target changed (want {want_target!r}); stat={st!r}")
+
+            # Assert Debian tools + redirected HobbyOS files all resolve cleanly through the symlinks.
+            for vpath, want_real, want_substr in (
+                ("/bin/bash", "/usr/bin/bash", "debian-bash"),
+                ("/bin/sh", "/usr/bin/sh", "debian-sh"),
+                ("/bin/true", "/usr/bin/true", "exit 0"),
+                ("/bin/fsck.ext4", "/usr/bin/fsck.ext4", "HOBBYOS-FSCK-BIN"),
+                ("/sbin/fsck.ext4", "/usr/sbin/fsck.ext4", "HOBBYOS-FSCK-SBIN"),
+                ("/bin/extra-tool", "/usr/bin/extra-tool", "EXTRA-BIN-TOOL"),
+                ("/lib/libc.so.6", "/usr/lib/libc.so.6", "DEBIAN-LIBC"),
+                ("/lib/hobbyos_dummy.so", "/usr/lib/hobbyos_dummy.so", "HOBBYOS-LIB"),
+                ("/lib64/ld-linux-x86-64.so.2", "/usr/lib64/ld-linux-x86-64.so.2", "DEBIAN-LD"),
+                ("/lib64/hobbyos_dummy64.so", "/usr/lib64/hobbyos_dummy64.so", "HOBBYOS-LIB64"),
+            ):
+                rpath, rst = debugfs_resolve(debugfs, p2_img, vpath)
+                if rpath != want_real or "Inode:" not in rst:
+                    failures.append(f"[{fstype}] {vpath} failed to resolve to {want_real} (got {rpath!r})")
+                    continue
+                body = debugfs_cat(debugfs, p2_img, rpath)
+                if want_substr not in body:
+                    failures.append(f"[{fstype}] {vpath} -> {rpath} missing {want_substr!r}; got {body!r}")
+
+    return failures
+
+
 def test_launcher_scripts_resilient_to_root_path() -> list[str]:
     failures: list[str] = []
     launch_src = extract_heredoc(MK_DEBIAN_ROOTFS, 'cat > "$root/usr/local/bin/hobbyos-launch-chrome"')
@@ -258,6 +447,11 @@ def test_launcher_scripts_resilient_to_root_path() -> list[str]:
             f"hobbyos-run-as-hobby shebang is {first_runas!r} (fragile under PATH=/; want #!/bin/bash or #!/usr/bin/bash)"
         )
 
+    if "/bin/true" in runas_src:
+        failures.append(
+            "hobbyos-run-as-hobby hardcodes /bin/true (breaks if /bin is missing or non-usrmerged; use PATH-resolved true)"
+        )
+
     # Actually execute the extracted launcher script under PATH=/ (using a
     # temp wrapper rewriting only the final exec target to a host probe) to
     # verify kernel shebang execution + PATH/DISPLAY defaults with PATH=/.
@@ -269,8 +463,23 @@ def test_launcher_scripts_resilient_to_root_path() -> list[str]:
 
         fake_runas = os.path.join(td, "hobbyos-run-as-hobby")
         with open(fake_runas, "w", encoding="utf-8") as f:
-            f.write(runas_src.replace("/bin/true", "/usr/bin/true"))
+            f.write(runas_src)
         os.chmod(fake_runas, 0o755)
+
+        # Also verify that if a fake `setpriv` is in PATH, hobbyos-run-as-hobby
+        # does NOT fail its probe on a missing /bin/true!
+        fake_bin = os.path.join(td, "fakebin")
+        os.makedirs(fake_bin, exist_ok=True)
+        fake_setpriv = os.path.join(fake_bin, "setpriv")
+        with open(fake_setpriv, "w", encoding="utf-8") as f:
+            f.write(
+                "#!/bin/bash\n"
+                "while [ $# -gt 0 ]; do\n"
+                "  case \"$1\" in --*) shift ;; *) break ;; esac\n"
+                "done\n"
+                "exec \"$@\"\n"
+            )
+        os.chmod(fake_setpriv, 0o755)
 
         test_launch = os.path.join(td, "hobbyos-launch-chrome")
         patched = (
@@ -302,6 +511,25 @@ def test_launcher_scripts_resilient_to_root_path() -> list[str]:
             if "ARGS=--test-arg" not in r.stdout:
                 failures.append(f"hobbyos-launch-chrome did not forward args; stdout={r.stdout!r}")
 
+        # Verify hobbyos-run-as-hobby passes its setpriv probe cleanly without /bin/true
+        # (using fake_setpriv in a patched PATH + HOBBYOS_REQUIRE_NONROOT=1!).
+        fake_runas_strict = os.path.join(td, "hobbyos-run-as-hobby-strict")
+        with open(fake_runas_strict, "w", encoding="utf-8") as f:
+            f.write(runas_src.replace('export PATH="', f'export PATH="{fake_bin}:'))
+        os.chmod(fake_runas_strict, 0o755)
+        r2 = subprocess.run(
+            [fake_runas_strict, probe, "--strict-nonroot"],
+            env={"PATH": fake_bin, "HOBBYOS_REQUIRE_NONROOT": "1"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if r2.returncode != 0 or "ARGS=--strict-nonroot" not in r2.stdout:
+            failures.append(
+                f"hobbyos-run-as-hobby failed setpriv probe under HOBBYOS_REQUIRE_NONROOT=1 "
+                f"(rc={r2.returncode}): stdout={r2.stdout!r} stderr={r2.stderr!r}"
+            )
+
     return failures
 
 
@@ -317,12 +545,21 @@ def main() -> int:
     else:
         print("[PASS] test_mk_chrome_disk_injects_chrome_menu")
 
-    f2 = test_launcher_scripts_resilient_to_root_path()
+    f2 = test_mk_chrome_disk_preserves_usrmerge_symlinks()
     if f2:
-        print("[FAIL] test_launcher_scripts_resilient_to_root_path:")
+        print("[FAIL] test_mk_chrome_disk_preserves_usrmerge_symlinks:")
         for e in f2:
             print(f"  - {e}")
         all_failures.extend(f2)
+    else:
+        print("[PASS] test_mk_chrome_disk_preserves_usrmerge_symlinks")
+
+    f3 = test_launcher_scripts_resilient_to_root_path()
+    if f3:
+        print("[FAIL] test_launcher_scripts_resilient_to_root_path:")
+        for e in f3:
+            print(f"  - {e}")
+        all_failures.extend(f3)
     else:
         print("[PASS] test_launcher_scripts_resilient_to_root_path")
 

@@ -362,7 +362,8 @@ if [ "$(id -u)" -eq 1000 ]; then
 fi
 
 if command -v setpriv >/dev/null 2>&1; then
-  if setpriv --reuid=1000 --regid=1000 --init-groups /bin/true 2>/dev/null; then
+  TRUE_BIN="$(type -P true 2>/dev/null || echo true)"
+  if setpriv --reuid=1000 --regid=1000 --init-groups "$TRUE_BIN" 2>/dev/null; then
     exec setpriv --reuid=1000 --regid=1000 --init-groups "$@"
   fi
 fi

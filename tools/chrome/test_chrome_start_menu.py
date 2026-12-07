@@ -645,6 +645,19 @@ int main(void) {
     check("T7 spawn_ex default LD_LIBRARY_PATH Debian multiarch before /LIB64", rc == 0, rc, 0);
   }
 
+  /* T8: Debian 13 usrmerge symlinks (/bin -> usr/bin, /sbin -> usr/sbin) survive
+   * mk_chrome_disk.py overlaying rootfs_stage/{bin,sbin}/fsck.ext4. */
+  {
+    int fd_bash = open("/bin/bash", O_RDONLY);
+    int fd_bin_fsck = open("/bin/fsck.ext4", O_RDONLY);
+    int fd_sbin_fsck = open("/sbin/fsck.ext4", O_RDONLY);
+    int ok = (fd_bash >= 0 && fd_bin_fsck >= 0 && fd_sbin_fsck >= 0);
+    if (fd_bash >= 0) close(fd_bash);
+    if (fd_bin_fsck >= 0) close(fd_bin_fsck);
+    if (fd_sbin_fsck >= 0) close(fd_sbin_fsck);
+    check("T8 usrmerge /bin/bash + /bin/fsck.ext4 + /sbin/fsck.ext4 resolve", ok, ok, 1);
+  }
+
   return g_fails;
 }
 """
@@ -791,19 +804,30 @@ def run_self_contained(arch: str, timeout_s: int, keep_log: str | None) -> int:
     kernel_elf = build_kernel_and_libc(arch)
 
     with tempfile.TemporaryDirectory(prefix=f"hb_chrome_menu_{arch}_") as td:
-        # 1. Build Debian-structured ext2 rootfs with real Linux ELFs & real launcher script.
+        # 1. Build a genuinely Debian 13 usrmerged ext2 rootfs (/bin -> usr/bin,
+        #    /sbin -> usr/sbin, /lib -> usr/lib, /lib64 -> usr/lib64) with real
+        #    Linux ELFs and the exact hobbyos-launch-chrome script.
         deb_dir = os.path.join(td, "deb_root")
-        for sub in ("bin", "usr/bin", "usr/local/bin", "tmp", "run/user/1000", "home/hobby", "etc/fonts", "boot", "EXT"):
+        for sub in (
+            "usr/bin", "usr/sbin", "usr/lib", "usr/lib64", "usr/local/bin",
+            "tmp", "run/user/1000", "home/hobby", "etc/fonts", "boot", "EXT",
+        ):
             os.makedirs(os.path.join(deb_dir, sub), exist_ok=True)
+        for link_name, target in (
+            ("bin", "usr/bin"),
+            ("sbin", "usr/sbin"),
+            ("lib", "usr/lib"),
+            ("lib64", "usr/lib64"),
+        ):
+            os.symlink(target, os.path.join(deb_dir, link_name))
         os.chmod(os.path.join(deb_dir, "tmp"), 0o1777)
 
-        bash_elf = os.path.join(deb_dir, "bin", "bash")
+        bash_elf = os.path.join(deb_dir, "usr", "bin", "bash")
         env_elf = os.path.join(deb_dir, "usr", "bin", "env")
         chrome_elf = os.path.join(deb_dir, "usr", "bin", "google-chrome-stable")
         compile_linux_elf(arch, LINUX_BASH_C, bash_elf, td, "linux_bash")
         compile_linux_elf(arch, LINUX_ENV_C, env_elf, td, "linux_env")
         compile_linux_elf(arch, LINUX_CHROME_C, chrome_elf, td, "linux_chrome")
-        os.symlink("/bin/bash", os.path.join(deb_dir, "usr", "bin", "bash"))
 
         # Install the EXACT hobbyos-launch-chrome script from mk_debian13_rootfs.sh!
         launch_path = os.path.join(deb_dir, "usr", "local", "bin", "hobbyos-launch-chrome")
@@ -833,13 +857,17 @@ def run_self_contained(arch: str, timeout_s: int, keep_log: str | None) -> int:
             check=True,
         )
 
-        # 2. Build HobbyOS rootfs_stage (native XSESSION.BIN, ICEWM.BIN, PROCCHLD.BIN)
-        #    and generate /ICEWM/{menu,toolbar} via gen-icewm-menu.sh (just like Makefile!).
+        # 2. Build HobbyOS rootfs_stage (native XSESSION.BIN, ICEWM.BIN, PROCCHLD.BIN,
+        #    plus bin/fsck.ext4 & sbin/fsck.ext4 matching Makefile:3373-3375) and
+        #    generate /ICEWM/{menu,toolbar} via gen-icewm-menu.sh (just like Makefile!).
         hb_root = os.path.join(td, "rootfs_stage")
-        os.makedirs(os.path.join(hb_root, "ICEWM"), exist_ok=True)
+        for sub in ("ICEWM", "bin", "sbin"):
+            os.makedirs(os.path.join(hb_root, sub), exist_ok=True)
         compile_native_bin(arch, NATIVE_XSESSION_C, os.path.join(hb_root, "XSESSION.BIN"), td, "xsession")
         compile_native_bin(arch, NATIVE_ICEWM_RUNNER_C, os.path.join(hb_root, "ICEWM.BIN"), td, "icewm_runner")
         compile_native_bin(arch, NATIVE_PROCCHLD_C, os.path.join(hb_root, "PROCCHLD.BIN"), td, "procchld")
+        shutil.copyfile(os.path.join(hb_root, "PROCCHLD.BIN"), os.path.join(hb_root, "bin", "fsck.ext4"))
+        shutil.copyfile(os.path.join(hb_root, "PROCCHLD.BIN"), os.path.join(hb_root, "sbin", "fsck.ext4"))
         shutil.copyfile(os.path.join(REPO, "obj", arch, "LDHOBBY.SO"), os.path.join(hb_root, "LDHOBBY.SO"))
         compile_native_dyn_elf(arch, NATIVE_DYN_ELF_C, os.path.join(hb_root, "NATDYN.BIN"), td, "natdyn")
         subprocess.run(

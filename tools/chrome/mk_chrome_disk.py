@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -196,19 +197,134 @@ def debugfs_quote(s: str) -> str:
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def ext2_stat_entry(ext2_img: str, path: str, debugfs: str) -> tuple[str | None, str | None]:
+    """Inspect `path` inside an ext2/ext4 image via debugfs.
+
+    Returns ("symlink", target), ("dir", None), ("other", None), or (None, None).
+    """
+    qpath = "/" + path.lstrip("/")
+    r = subprocess.run(
+        [debugfs, "-R", f"stat {debugfs_quote(qpath)}", ext2_img],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0 or "Inode:" not in r.stdout:
+        return None, None
+    if re.search(r"Type:\s*symlink\b", r.stdout):
+        m = re.search(r'Fast link dest:\s*"(.*)"', r.stdout)
+        if m:
+            return "symlink", m.group(1)
+        rcat = subprocess.run(
+            [debugfs, "-R", f"cat {debugfs_quote(qpath)}", ext2_img],
+            capture_output=True,
+            text=True,
+        )
+        return "symlink", rcat.stdout.rstrip("\x00")
+    if re.search(r"Type:\s*directory\b", r.stdout):
+        return "dir", None
+    return "other", None
+
+
+class Ext2SymlinkResolver:
+    """Resolve overlay/inject paths through existing ext2/ext4 directory symlinks.
+
+    Debian 13 (Trixie) is usrmerged (/bin -> usr/bin, /sbin -> usr/sbin,
+    /lib -> usr/lib, /lib64 -> usr/lib64). debugfs does not follow symlinks on
+    mkdir/write, so injecting HobbyOS's rootfs_stage/{bin,sbin}/fsck.ext4
+    directly would fail (`Ext2 inode is not a directory`) or risk clobbering
+    usrmerge symlinks. Resolve every parent directory component through its
+    symlink target before emitting debugfs commands.
+    """
+
+    def __init__(self, ext2_img: str, debugfs: str) -> None:
+        self.ext2_img = ext2_img
+        self.debugfs = debugfs
+        self._cache: dict[str, tuple[str | None, str | None]] = {}
+        self.existing_dirs: set[str] = set()
+
+    def _lookup(self, rel_path: str) -> tuple[str | None, str | None]:
+        key = rel_path.strip("/")
+        if not key:
+            return "dir", None
+        if key not in self._cache:
+            kind, target = ext2_stat_entry(self.ext2_img, key, self.debugfs)
+            self._cache[key] = (kind, target)
+            if kind == "dir":
+                self.existing_dirs.add(key)
+        return self._cache[key]
+
+    def resolve_path(self, rel_path: str, *, is_dir: bool = False) -> str:
+        parts = [p for p in rel_path.strip("/").split("/") if p and p != "."]
+        if not parts:
+            return ""
+        resolved: list[str] = []
+        remaining = list(parts)
+        hops = 0
+        while remaining:
+            comp = remaining.pop(0)
+            if comp == ".":
+                continue
+            if comp == "..":
+                if resolved:
+                    resolved.pop()
+                continue
+            is_leaf_file = (not is_dir) and (len(remaining) == 0)
+            cand = "/".join(resolved + [comp])
+            if not is_leaf_file:
+                kind, target = self._lookup(cand)
+                if kind == "symlink" and target is not None:
+                    hops += 1
+                    if hops > 16:
+                        raise RuntimeError(f"symlink loop resolving /{rel_path}")
+                    tparts = [p for p in target.split("/") if p and p != "."]
+                    if target.startswith("/"):
+                        resolved = []
+                    remaining = tparts + remaining
+                    continue
+            resolved.append(comp)
+        return "/".join(resolved)
+
+
 def inject_tree_debugfs(
     ext2_img: str,
     overlay_dir: str,
     extra_files: list[tuple[str, str, int]],
     debugfs: str,
 ) -> int:
-    """Overlay HobbyOS root files into an ext2 image without altering existing Debian files."""
+    """Overlay HobbyOS root files into an ext2/ext4 image without altering existing Debian symlinks."""
     cmds: list[str] = []
     # Skip directories that belong to Debian FHS and might be empty placeholders in HobbyOS rootfs_stage
     skip_top = {"_e2r_tmp"}
     file_count = 0
-    override_paths = {dst_rel.lstrip("/") for _, dst_rel, _ in extra_files}
+    resolver = Ext2SymlinkResolver(ext2_img, debugfs)
     made_dirs: set[str] = set()
+    written_files: set[str] = set()
+
+    def ensure_dir(rel_dir: str) -> None:
+        if not rel_dir:
+            return
+        parts = rel_dir.split("/")
+        for i in range(1, len(parts) + 1):
+            d = "/".join(parts[:i])
+            if d in made_dirs or d in resolver.existing_dirs:
+                made_dirs.add(d)
+                continue
+            kind, _ = resolver._lookup(d)
+            if kind == "dir":
+                made_dirs.add(d)
+                continue
+            if kind == "symlink":
+                # Never overwrite a symlink with mkdir.
+                continue
+            cmds.append(f"mkdir {debugfs_quote(d)}")
+            made_dirs.add(d)
+
+    resolved_extra: list[tuple[str, str, int]] = []
+    for src_fp, dst_rel, mode in extra_files:
+        resolved_dst = resolver.resolve_path(dst_rel.lstrip("/"), is_dir=False)
+        if resolved_dst:
+            resolved_extra.append((src_fp, resolved_dst, mode))
+    override_paths = {dst for _, dst, _ in resolved_extra}
 
     if overlay_dir and os.path.isdir(overlay_dir):
         for cur, dirs, files in os.walk(overlay_dir):
@@ -219,35 +335,32 @@ def inject_tree_debugfs(
                 dirs[:] = [d for d in dirs if d not in skip_top]
             else:
                 rel_unix = rel_cur.replace("\\", "/")
-                if rel_unix not in made_dirs:
-                    cmds.append(f"mkdir {debugfs_quote(rel_unix)}")
-                    made_dirs.add(rel_unix)
+                resolved_dir = resolver.resolve_path(rel_unix, is_dir=True)
+                ensure_dir(resolved_dir)
             for fn in files:
                 fp = os.path.join(cur, fn)
                 if os.path.islink(fp):
                     continue
                 rel_f = fn if rel_cur == "." else f"{rel_cur}/{fn}".replace("\\", "/")
-                if rel_f in override_paths:
+                dst_f = resolver.resolve_path(rel_f, is_dir=False)
+                if not dst_f or dst_f in override_paths or dst_f in written_files:
                     continue
-                mode = 0o100755 if is_exec_file(rel_f, fp) else 0o100644
-                cmds.append(f"rm {debugfs_quote(rel_f)}")
-                cmds.append(f"write {debugfs_quote(fp)} {debugfs_quote(rel_f)}")
-                cmds.append(f"sif {debugfs_quote(rel_f)} mode 0{mode:o}")
+                ensure_dir(os.path.dirname(dst_f))
+                mode = 0o100755 if is_exec_file(dst_f, fp) else 0o100644
+                cmds.append(f"rm {debugfs_quote(dst_f)}")
+                cmds.append(f"write {debugfs_quote(fp)} {debugfs_quote(dst_f)}")
+                cmds.append(f"sif {debugfs_quote(dst_f)} mode 0{mode:o}")
+                written_files.add(dst_f)
                 file_count += 1
 
-    for src_fp, dst_rel, mode in extra_files:
-        dst_rel = dst_rel.lstrip("/")
-        parent = os.path.dirname(dst_rel)
-        if parent:
-            parts = parent.split("/")
-            for i in range(1, len(parts) + 1):
-                d = "/".join(parts[:i])
-                if d not in made_dirs:
-                    cmds.append(f"mkdir {debugfs_quote(d)}")
-                    made_dirs.add(d)
+    for src_fp, dst_rel, mode in resolved_extra:
+        if dst_rel in written_files:
+            continue
+        ensure_dir(os.path.dirname(dst_rel))
         cmds.append(f"rm {debugfs_quote(dst_rel)}")
         cmds.append(f"write {debugfs_quote(src_fp)} {debugfs_quote(dst_rel)}")
         cmds.append(f"sif {debugfs_quote(dst_rel)} mode 0{mode:o}")
+        written_files.add(dst_rel)
         file_count += 1
 
     if not cmds:
@@ -263,8 +376,13 @@ def inject_tree_debugfs(
             text=True,
         )
         # debugfs returns 0 even if mkdir/rm on existing/missing entry emits a benign notice;
-        # check for actual fatal errors (e.g., ENOSPC / corrupt / cannot open).
-        if r.returncode != 0 or "No space left" in r.stderr or "Could not open" in r.stderr:
+        # check for actual fatal errors (e.g., ENOSPC / corrupt / unfollowed symlink / cannot open).
+        if (
+            r.returncode != 0
+            or "No space left" in r.stderr
+            or "Could not open" in r.stderr
+            or "Ext2 inode is not a directory" in r.stderr
+        ):
             raise RuntimeError(f"debugfs failed (rc={r.returncode}): {r.stderr[-800:]}")
     finally:
         os.unlink(cmd_file)
