@@ -53,11 +53,31 @@ echo "=== 2. Compile & run real rtxlaunch.c + vfs_bind.c integration test ==="
 
 if "$TMP/test_rtxlaunch_rimworld"; then
   CHECKS=$((CHECKS + 1))
-  echo "PASS: test_rtxlaunch_rimworld (6 end-to-end scenarios)"
+  echo "PASS: test_rtxlaunch_rimworld (8 end-to-end scenarios)"
 else
   CHECKS=$((CHECKS + 1))
   FAILS=$((FAILS + 1))
   echo "FAIL: test_rtxlaunch_rimworld" >&2
+fi
+
+echo "=== 2b. Compile & run real linux_compat_netlink.c NETLINK_KOBJECT_UEVENT test ==="
+"$ROOT/tools/host/host-cc.sh" \
+  -I"$ROOT/tools/rw/nl_host_shim" \
+  -Wall -Wextra -g -O1 \
+  -c "$ROOT/src/kernel/linux_compat_netlink.c" -o "$TMP/nl_host.o"
+
+"$ROOT/tools/host/host-cc.sh" \
+  -Wall -Wextra -g -O1 \
+  "$ROOT/tools/rw/test_netlink_uevent.c" "$TMP/nl_host.o" \
+  -o "$TMP/test_netlink_uevent"
+
+if "$TMP/test_netlink_uevent"; then
+  CHECKS=$((CHECKS + 1))
+  echo "PASS: test_netlink_uevent (NETLINK_KOBJECT_UEVENT for Debian 13 libudev/SDL2)"
+else
+  CHECKS=$((CHECKS + 1))
+  FAILS=$((FAILS + 1))
+  echo "FAIL: test_netlink_uevent" >&2
 fi
 
 echo "=== 3. gen-icewm-menu.sh RimWorld desktop menu & toolbar wiring ==="

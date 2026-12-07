@@ -27,8 +27,8 @@
  * SYS_POWEROFF(0) after mode completion so Blackwell/Ada GSP-RM unloads
  * cleanly before VM exit (avoiding dirty stop / PCIe FLR wedges).
  *
- * Strictly obeys HobbyOS's HO_ENV_LEN (512 B), COMPAT_MAX_ENV (24 entries),
- * and vfs_bind() 4-slot table limit.
+ * Strictly obeys HobbyOS's HO_ENV_LEN (2048 B), COMPAT_MAX_ENV (128 entries),
+ * and vfs_bind() 16-slot table limit.
  */
 #include "libc.h"
 #include <fcntl.h>
@@ -497,6 +497,137 @@ static void bind_mono_file_if_missing(const char *mono_dir, const char *soname) 
     vfs_bind(dst, src);
 }
 
+static void read_xsession_screen_size(char *w_out, size_t w_sz,
+                                      char *h_out, size_t h_sz) {
+  snprintf(w_out, w_sz, "1280");
+  snprintf(h_out, h_sz, "720");
+  int fd = open("/X11/XSESSION.ENV", O_RDONLY);
+  if (fd < 0)
+    return;
+  char buf[1024];
+  ssize_t n = read(fd, buf, sizeof(buf) - 1);
+  close(fd);
+  if (n <= 0)
+    return;
+  buf[n] = '\0';
+  const char *p = buf;
+  while (*p) {
+    while (*p == ' ' || *p == '\t')
+      p++;
+    if (strncmp(p, "export ", 7) == 0) {
+      p += 7;
+      while (*p == ' ' || *p == '\t')
+        p++;
+    }
+    if (strncmp(p, "HB_SCREEN_SIZE=", 15) == 0) {
+      const char *v = p + 15;
+      if (*v == '"' || *v == '\'')
+        v++;
+      unsigned int w = 0, h = 0;
+      const char *q = v;
+      while (*q >= '0' && *q <= '9') {
+        w = w * 10u + (unsigned int)(*q - '0');
+        if (w > 16384u) break;
+        q++;
+      }
+      if (q > v && (*q == 'x' || *q == 'X')) {
+        q++;
+        const char *hs = q;
+        while (*q >= '0' && *q <= '9') {
+          h = h * 10u + (unsigned int)(*q - '0');
+          if (h > 16384u) break;
+          q++;
+        }
+        if (q > hs && w >= 320u && w <= 7680u && h >= 240u && h <= 4320u &&
+            (*q == '\0' || *q == '\n' || *q == '\r' || *q == ' ' ||
+             *q == '\t' || *q == '"' || *q == '\'' || *q == '#')) {
+          snprintf(w_out, w_sz, "%u", w);
+          snprintf(h_out, h_sz, "%u", h);
+          return;
+        }
+      }
+    }
+    while (*p && *p != '\n')
+      p++;
+    if (*p == '\n')
+      p++;
+  }
+}
+
+static void heal_rimworld_prefs_zero_res(const char *home_dir,
+                                         const char *sw, const char *sh) {
+  static char in_buf[16384];
+  static char out_buf[16384];
+  static const char k_zero_w[] = "<screenWidth>0</screenWidth>";
+  static const char k_zero_h[] = "<screenHeight>0</screenHeight>";
+  const size_t kw_len = sizeof(k_zero_w) - 1;
+  const size_t kh_len = sizeof(k_zero_h) - 1;
+
+  char path[256];
+  snprintf(path, sizeof(path),
+           "%s/.config/unity3d/Ludeon Studios/RimWorld by Ludeon Studios/Config/Prefs.xml",
+           home_dir);
+  int fd = open(path, O_RDONLY);
+  if (fd < 0)
+    return;
+  size_t total = 0;
+  while (total + 1 < sizeof(in_buf)) {
+    ssize_t n = read(fd, in_buf + total, sizeof(in_buf) - 1 - total);
+    if (n <= 0)
+      break;
+    total += (size_t)n;
+  }
+  close(fd);
+  if (total == 0 || total + 1 >= sizeof(in_buf))
+    return;
+  in_buf[total] = '\0';
+
+  if (!strstr(in_buf, k_zero_w) && !strstr(in_buf, k_zero_h))
+    return;
+
+  char rep_w[64], rep_h[64];
+  snprintf(rep_w, sizeof(rep_w), "<screenWidth>%s</screenWidth>", sw);
+  snprintf(rep_h, sizeof(rep_h), "<screenHeight>%s</screenHeight>", sh);
+  size_t rw_len = strlen(rep_w);
+  size_t rh_len = strlen(rep_h);
+
+  size_t out_len = 0;
+  const char *p = in_buf;
+  while (*p) {
+    if (strncmp(p, k_zero_w, kw_len) == 0) {
+      if (out_len + rw_len >= sizeof(out_buf))
+        return;
+      memcpy(out_buf + out_len, rep_w, rw_len);
+      out_len += rw_len;
+      p += kw_len;
+    } else if (strncmp(p, k_zero_h, kh_len) == 0) {
+      if (out_len + rh_len >= sizeof(out_buf))
+        return;
+      memcpy(out_buf + out_len, rep_h, rh_len);
+      out_len += rh_len;
+      p += kh_len;
+    } else {
+      if (out_len + 1 >= sizeof(out_buf))
+        return;
+      out_buf[out_len++] = *p++;
+    }
+  }
+
+  int wfd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (wfd < 0)
+    return;
+  size_t written = 0;
+  while (written < out_len) {
+    ssize_t nw = write(wfd, out_buf + written, out_len - written);
+    if (nw <= 0)
+      break;
+    written += (size_t)nw;
+  }
+  close(wfd);
+  if (written == out_len)
+    log_line("RIMWORLD", "healed 0x0 screen resolution in Prefs.xml");
+}
+
 static int run_rimworld(void) {
   char rw_bin[192], rw_dir[128];
   if (!find_rimworld_bin(rw_bin, sizeof(rw_bin), rw_dir, sizeof(rw_dir))) {
@@ -532,12 +663,24 @@ static int run_rimworld(void) {
   if (debian) {
     bind_mono_file_if_missing(mono_dir, "libmono-native.so");
     bind_mono_file_if_missing(mono_dir, "libMonoPosixHelper.so");
+    /* Unity's FMOD dlopen()s unversioned libasound.so; Debian 13 only ships
+     * libasound.so.2 (no -dev symlink). Bind the exact file path without
+     * touching other libraries under /usr/lib/x86_64-linux-gnu. */
+    if (!file_exists("/usr/lib/x86_64-linux-gnu/libasound.so") &&
+        file_exists("/usr/lib/x86_64-linux-gnu/libasound.so.2")) {
+      vfs_bind("/usr/lib/x86_64-linux-gnu/libasound.so",
+               "/usr/lib/x86_64-linux-gnu/libasound.so.2");
+    }
   } else if (!file_exists("/usr/lib/libmono-native.so") && file_exists(mono_dir)) {
     vfs_bind("/usr/lib", mono_dir);
   }
   if (strcmp(rw_dir, "/NFS") == 0 && file_exists("/EXT/rwmanaged"))
     vfs_bind("/NFS/RimWorldLinux_Data/Managed", "/EXT/rwmanaged");
   chdir(rw_dir);
+
+  char sw[16], sh[16];
+  read_xsession_screen_size(sw, sizeof(sw), sh, sizeof(sh));
+  heal_rimworld_prefs_zero_res(home_dir, sw, sh);
 
   char e_ld[512];
   snprintf(e_ld, sizeof(e_ld), "LD_LIBRARY_PATH=");
@@ -586,6 +729,12 @@ static int run_rimworld(void) {
   snprintf(e_dso, sizeof(e_dso), "RW_DSO_DIR=%s", have_rwdso ? "/EXT/rwdso" : rw_mono_dir);
   snprintf(e_home, sizeof(e_home), "HOME=%s", home_dir);
 
+  const char *e_audio = NULL;
+  if (file_exists("/run/user/1000/pulse/native"))
+    e_audio = "PULSE_SERVER=unix:/run/user/1000/pulse/native";
+  else if (!file_exists("/dev/snd/pcmC0D0p"))
+    e_audio = "SDL_AUDIODRIVER=dummy";
+
   char *rw_env[] = {
     "DISPLAY=:0",
     e_ld,
@@ -603,10 +752,13 @@ static int run_rimworld(void) {
     e_up,
     e_dso,
     e_home,
+    (char *)e_audio,
     NULL
   };
   char *av[] = {
     rw_bin,
+    "-screen-width", sw,
+    "-screen-height", sh,
     "-screen-fullscreen", "1",
     "-force-glcore",
     "-logFile", (char *)log_path,
@@ -617,7 +769,7 @@ static int run_rimworld(void) {
   return rc;
 }
 
-static int run_cp2077(void) {
+static int run_cp2077(int interactive) {
   char exe[] = "/GAME/bin/x64/Cyberpunk2077.exe";
   if (!file_exists(exe)) {
     log_line("CP2077", "Cyberpunk2077.exe not found under /GAME");
@@ -660,7 +812,8 @@ static int run_cp2077(void) {
     "WINEPREFIX=/EXT/pfx",
     wine_ld,
     "VK_ICD_FILENAMES=/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json",
-    "MESA_VK_WSI_PRESENT_MODE=immediate",
+    interactive ? "MESA_VK_WSI_PRESENT_MODE=mailbox"
+                : "MESA_VK_WSI_PRESENT_MODE=immediate",
     "WINEDLLOVERRIDES=d3d12,d3d12core,dxgi,d3d11=n;mscoree,mshtml=;winemenubuilder=d",
     e_wdbg,
     "VKD3D_SHADER_CACHE_PATH=C:\\vc",
@@ -870,6 +1023,7 @@ int main(int argc, char **argv) {
 
   int want_game = (strcmp(mode, "cp2077") == 0 ||
                    strcmp(mode, "cp2077-app") == 0 ||
+                   strcmp(mode, "cp2077-bench") == 0 ||
                    strcmp(mode, "all") == 0);
   int want_rw = (strcmp(mode, "rimworld") == 0 ||
                  strcmp(mode, "rimworld-app") == 0 ||
@@ -964,8 +1118,10 @@ int main(int argc, char **argv) {
     }
   } else if (strcmp(mode, "rimworld") == 0 || strcmp(mode, "rimworld-app") == 0) {
     rc = run_rimworld();
-  } else if (strcmp(mode, "cp2077") == 0 || strcmp(mode, "cp2077-app") == 0) {
-    rc = run_cp2077();
+  } else if (strcmp(mode, "cp2077") == 0 ||
+             strcmp(mode, "cp2077-app") == 0 ||
+             strcmp(mode, "cp2077-bench") == 0) {
+    rc = run_cp2077(strcmp(mode, "cp2077-app") == 0);
   } else if (strcmp(mode, "chrome") == 0 || strcmp(mode, "chrome-app") == 0) {
     rc = run_chrome();
   } else if (strcmp(mode, "all") == 0) {
@@ -973,7 +1129,7 @@ int main(int argc, char **argv) {
     if (rc == 0 && find_rimworld_bin(NULL, 0, NULL, 0))
       rc = run_rimworld();
     if (rc == 0 && file_exists("/GAME/bin/x64/Cyberpunk2077.exe"))
-      rc = run_cp2077();
+      rc = run_cp2077(0);
   } else {
     log_line("ERROR", "unknown mode");
     rc = 2;

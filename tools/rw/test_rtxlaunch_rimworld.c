@@ -655,6 +655,140 @@ static void test_scenario6_rwmain_preload_guard(void) {
         "S6: explicit custom RW_PRELOAD_GLOBAL list is honored");
 }
 
+static int argv_has_pair(const struct spawn_rec *r, const char *flag,
+                         const char *val) {
+  for (int i = 0; i + 1 < r->argc; i++) {
+    if (strcmp(r->argv[i], flag) == 0 && strcmp(r->argv[i + 1], val) == 0)
+      return 1;
+  }
+  return 0;
+}
+
+static int read_guest_file(const char *guest_path, char *out, size_t cap) {
+  char hp[512];
+  if (guest_to_host(guest_path, hp, sizeof(hp)) != 0) return -1;
+  int fd = open(hp, O_RDONLY);
+  if (fd < 0) return -1;
+  ssize_t n = read(fd, out, cap - 1);
+  close(fd);
+  if (n < 0) return -1;
+  out[n] = '\0';
+  return (int)n;
+}
+
+static void test_scenario7_r2_prefs_resolution_and_fmod_audio(void) {
+  printf("== Scenario 7: Live r2 Prefs.xml 0x0 heal, screen-size CLI, FMOD audio ==\n");
+  setup_temp_dirs();
+  touch_file(g_root, "/lib/x86_64-linux-gnu/libc.so.6", "glibc241");
+  touch_file(g_root, "/usr/lib/x86_64-linux-gnu/libc.so.6", "glibc241");
+  touch_file(g_root, "/usr/lib/x86_64-linux-gnu/libasound.so.2", "alsa2");
+  touch_file(g_root, "/run/user/1000/pulse/native", "sock");
+  touch_file(g_root, "/X11/XSESSION.ENV",
+             "HB_SECOND_SCREEN=0\nHB_SCREEN_SIZE=1920x1080\n");
+  populate_mock_cp_on_ext();
+  populate_mock_rw_tree(g_root, "/EXT/rimworld");
+
+  /* Replicate VM 415's exact corrupt 0x0 Prefs.xml (#19) */
+  const char *prefs_path =
+      "/EXT/rwhome/.config/unity3d/Ludeon Studios/RimWorld by Ludeon Studios/Config/Prefs.xml";
+  touch_file(g_root, prefs_path,
+             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+             "<PrefsData>\n"
+             "  <volumeGame>0.8</volumeGame>\n"
+             "  <screenWidth>0</screenWidth>\n"
+             "  <screenHeight>0</screenHeight>\n"
+             "  <fullscreen>False</fullscreen>\n"
+             "  <langFolderName>English</langFolderName>\n"
+             "</PrefsData>\n");
+
+  char *av[] = {"RTXLAUNCH.BIN", "rimworld-app", NULL};
+  int rc = rtxlaunch_main(2, av);
+  CHECK(rc == 0, "S7: rimworld-app returns 0 with PulseAudio + libasound.so.2");
+  CHECK(guest_path_resolves_to("/usr/lib/x86_64-linux-gnu/libasound.so",
+                               "/usr/lib/x86_64-linux-gnu/libasound.so.2"),
+        "S7: unversioned libasound.so binds to libasound.so.2 for FMOD");
+  if (g_spawn_cnt == 1) {
+    const struct spawn_rec *r = &g_spawns[0];
+    CHECK(argv_has_pair(r, "-screen-width", "1920") &&
+              argv_has_pair(r, "-screen-height", "1080"),
+          "S7: passes -screen-width 1920 -screen-height 1080 from XSESSION.ENV");
+    const char *ps = find_env(r, "PULSE_SERVER");
+    CHECK(ps && strcmp(ps, "unix:/run/user/1000/pulse/native") == 0,
+          "S7: sets PULSE_SERVER when /run/user/1000/pulse/native exists");
+    CHECK(find_env(r, "SDL_AUDIODRIVER") == NULL,
+          "S7: does not force SDL_AUDIODRIVER=dummy when PulseAudio socket exists");
+  }
+  char healed[1024];
+  CHECK(read_guest_file(prefs_path, healed, sizeof(healed)) > 0,
+        "S7: Prefs.xml still readable after heal");
+  CHECK(strstr(healed, "<screenWidth>1920</screenWidth>") != NULL &&
+            strstr(healed, "<screenHeight>1080</screenHeight>") != NULL,
+        "S7: corrupt <screenWidth>0</screenWidth>/<screenHeight>0</screenHeight> healed");
+  CHECK(strstr(healed, "<volumeGame>0.8</volumeGame>") != NULL &&
+            strstr(healed, "<langFolderName>English</langFolderName>") != NULL,
+        "S7: Prefs.xml heal preserves all user settings");
+
+  /* Second check: headless VM with NO PulseAudio socket and NO /dev/snd ->
+   * falls back to SDL_AUDIODRIVER=dummy and default 1280x720 when XSESSION.ENV absent. */
+  cleanup_temp_dirs();
+  setup_temp_dirs();
+  touch_file(g_root, "/lib/x86_64-linux-gnu/libc.so.6", "glibc241");
+  touch_file(g_root, "/usr/lib/x86_64-linux-gnu/libc.so.6", "glibc241");
+  populate_mock_cp_on_ext();
+  populate_mock_rw_tree(g_root, "/EXT/rimworld");
+  rc = rtxlaunch_main(2, av);
+  CHECK(rc == 0, "S7b: headless rimworld-app returns 0");
+  if (g_spawn_cnt == 1) {
+    const struct spawn_rec *r = &g_spawns[0];
+    CHECK(argv_has_pair(r, "-screen-width", "1280") &&
+              argv_has_pair(r, "-screen-height", "720"),
+          "S7b: defaults to -screen-width 1280 -screen-height 720 without XSESSION.ENV");
+    const char *ad = find_env(r, "SDL_AUDIODRIVER");
+    CHECK(ad && strcmp(ad, "dummy") == 0,
+          "S7b: sets SDL_AUDIODRIVER=dummy when neither PulseAudio nor ALSA exists");
+  }
+  cleanup_temp_dirs();
+}
+
+static void test_scenario8_cp2077_present_mode(void) {
+  printf("== Scenario 8: cp2077-app mailbox vs cp2077/cp2077-bench immediate ==\n");
+  setup_temp_dirs();
+  populate_mock_cp_on_ext();
+  touch_file(g_root, "/EXT/cp/WINE/bin/wine", "wine");
+  touch_file(g_root, "/EXT/game/bin/x64/Cyberpunk2077.exe", "pe");
+
+  char *av_app[] = {"RTXLAUNCH.BIN", "cp2077-app", NULL};
+  int rc = rtxlaunch_main(2, av_app);
+  CHECK(rc == 0, "S8: cp2077-app returns 0");
+  CHECK(g_spawn_cnt == 1, "S8: cp2077-app spawns wine once");
+  if (g_spawn_cnt == 1) {
+    const char *pm = find_env(&g_spawns[0], "MESA_VK_WSI_PRESENT_MODE");
+    CHECK(pm && strcmp(pm, "mailbox") == 0,
+          "S8: interactive cp2077-app uses MESA_VK_WSI_PRESENT_MODE=mailbox");
+  }
+
+  g_spawn_cnt = 0;
+  char *av_bench[] = {"RTXLAUNCH.BIN", "cp2077", NULL};
+  rc = rtxlaunch_main(2, av_bench);
+  CHECK(rc == 0, "S8: cp2077 returns 0");
+  if (g_spawn_cnt == 1) {
+    const char *pm = find_env(&g_spawns[0], "MESA_VK_WSI_PRESENT_MODE");
+    CHECK(pm && strcmp(pm, "immediate") == 0,
+          "S8: uncapped cp2077 mode keeps MESA_VK_WSI_PRESENT_MODE=immediate");
+  }
+
+  g_spawn_cnt = 0;
+  char *av_explicit[] = {"RTXLAUNCH.BIN", "cp2077-bench", NULL};
+  rc = rtxlaunch_main(2, av_explicit);
+  CHECK(rc == 0, "S8: cp2077-bench returns 0");
+  if (g_spawn_cnt == 1) {
+    const char *pm = find_env(&g_spawns[0], "MESA_VK_WSI_PRESENT_MODE");
+    CHECK(pm && strcmp(pm, "immediate") == 0,
+          "S8: cp2077-bench mode keeps MESA_VK_WSI_PRESENT_MODE=immediate");
+  }
+  cleanup_temp_dirs();
+}
+
 int main(void) {
   test_scenario1_debian13_rtx_nfs_rimworld();
   test_scenario2_debian13_local_ext_rimworld();
@@ -662,6 +796,8 @@ int main(void) {
   test_scenario4_legacy_glibc231_rtx_disk();
   test_scenario5_chrome_app_clean_ldpath();
   test_scenario6_rwmain_preload_guard();
+  test_scenario7_r2_prefs_resolution_and_fmod_audio();
+  test_scenario8_cp2077_present_mode();
 
   printf("rtxlaunch_rimworld: %d checks, %d failures\n", g_checks, g_failures);
   if (g_failures) {
