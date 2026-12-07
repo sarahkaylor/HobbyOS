@@ -337,7 +337,7 @@ EOF
 
   # 6. Privilege-drop helper for running desktop user session as uid=1000 (hobby)
   cat > "$root/usr/local/bin/hobbyos-run-as-hobby" <<'EOF'
-#!/usr/bin/env bash
+#!/bin/bash
 # Drop privileges to uid=1000/gid=1000 (hobby) for desktop user session / Chrome.
 # Once @kernel-sandbox C6a lands, setpriv/setresuid succeeds natively.
 # Set HOBBYOS_REQUIRE_NONROOT=1 to forbid fallback when uid=1000 cannot be set.
@@ -362,7 +362,8 @@ if [ "$(id -u)" -eq 1000 ]; then
 fi
 
 if command -v setpriv >/dev/null 2>&1; then
-  if setpriv --reuid=1000 --regid=1000 --init-groups /bin/true 2>/dev/null; then
+  TRUE_BIN="$(type -P true 2>/dev/null || echo true)"
+  if setpriv --reuid=1000 --regid=1000 --init-groups "$TRUE_BIN" 2>/dev/null; then
     exec setpriv --reuid=1000 --regid=1000 --init-groups "$@"
   fi
 fi
@@ -489,13 +490,18 @@ EOF
 
   # 10c. Convenience IceWM / desktop launcher for official Google Chrome as uid=1000 (hobby)
   cat > "$root/usr/local/bin/hobbyos-launch-chrome" <<'EOF'
-#!/usr/bin/env bash
+#!/bin/bash
 set -euo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-/}"
 if [ -r /run/user/1000/hobbyos-session.env ]; then
   set -a
   # shellcheck disable=SC1091
   . /run/user/1000/hobbyos-session.env
   set +a
+fi
+export DISPLAY="${DISPLAY:-:0}"
+if [ -r /etc/fonts/fonts.conf ] && { [ -z "${FONTCONFIG_FILE:-}" ] || [ "${FONTCONFIG_FILE}" = "/X11/FONTS.CNF" ]; }; then
+  export FONTCONFIG_FILE="/etc/fonts/fonts.conf"
 fi
 CHROME_BIN="/usr/bin/google-chrome-stable"
 [ -x "$CHROME_BIN" ] || CHROME_BIN="/opt/google/chrome/google-chrome"

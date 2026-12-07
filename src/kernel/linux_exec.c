@@ -964,7 +964,26 @@ int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
   if (lx_stack_block(cur, &args, execfn, &li, &sp) != 0) goto fail_post;
 
   /* 9. the state Linux resets / keeps */
+  int was_linux = (grp->abi_flags & PROC_FLAG_LINUX_ABI) != 0;
   lx_pcb_blobs(grp, cur, &args);
+  /* Native HobbyOS processes start with open_fds[0..2] == -1 (relying on
+   * FD_STDIO_FIRST == 3 and implicit console fallback).  On the first
+   * native -> Linux-ABI exec transition, give any unassigned stdio slot a
+   * real /dev/console object (matching child_ensure_console_stdio in
+   * program_loader.c) so fd_alloc_floor() == 0 does not hand fd 0/1/2 to
+   * the new Linux binary's first open() or socket(). */
+  if (!was_linux) {
+    for (int sfd = 0; sfd <= 2; sfd++) {
+      if (grp->open_fds[sfd] != -1) continue;
+      int nf = file_open(grp, "/dev/console", 2 /* O_RDWR */);
+      if (nf < 0) break;
+      if (nf != sfd) {
+        grp->open_fds[sfd] = grp->open_fds[nf];
+        grp->open_fds[nf] = -1;
+      }
+      fd_cloexec_clear(grp->fd_cloexec, sfd);
+    }
+  }
   linux_compat_sig_exec(cur);
   linux_cred_on_exec(cur, have_exec_stat ? exec_mode : 0755u,
                      have_exec_stat ? exec_uid : 0u,
@@ -1028,13 +1047,107 @@ fail_post:
   return LX_EXEC_GONE;
 }
 
-#else /* !__x86_64__: the compat class is x86_64-only */
+/* Probe whether a native SYS_EXEC target is a #! script or Linux-ABI ELF.
+ * Reads only the leading header prefix (demand-paged via pcache for ext2 so
+ * huge binaries like 285 MiB Chrome are never copied eagerly), never mutates
+ * caller state on LX_EXEC_NATIVE, and hands off to linux_execve() on match. */
+int linux_execve_try_compat(struct process *p, struct trap_frame *tf,
+                            uint64_t upath, uint64_t uargv, uint64_t uenvp) {
+  if (!p || !tf) return LX_EXEC_NATIVE;
+  struct process *grp = process_group(p);
+  if (!grp || !grp->as) return LX_EXEC_NATIVE;
+
+  char path[VFS_PATH_MAX];
+  int rc = l_copy_cstr(p, path, upath, sizeof path);
+  if (rc != 0) return rc; /* -EFAULT / -ENAMETOOLONG */
+
+  char abs[VFS_PATH_MAX];
+  rc = lx_resolve(p, L_AT_FDCWD, path, 0, abs);
+  if (rc != 0) return LX_EXEC_NATIVE;
+
+  uint64_t hdr_pages = 0;
+  uint8_t *hdr_buf = lx_alloc_run(LX_HDR_PREFIX_MAX, &hdr_pages);
+  if (!hdr_buf) return LX_EXEC_NATIVE;
+
+  struct lx_image im = {0, 0, 0, 0, 0};
+  const uint8_t *probe_buf = 0;
+  uint32_t probe_len = 0;
+
+  rc = lx_open_ext2_obj(abs, &im);
+  if (rc == 0) {
+    uint64_t want = im.file_size < LX_HDR_PREFIX_MAX ? im.file_size : LX_HDR_PREFIX_MAX;
+    int64_t got = pcache_read(im.obj, 0, hdr_buf, want);
+    if (got > 0) {
+      probe_buf = hdr_buf;
+      probe_len = (uint32_t)got;
+    }
+  } else if (rc == -ENOSYS) {
+    if (tmpfs_owns(abs) || ext2v_owns(abs)) {
+      if (lx_read_file(abs, &im) == 0) {
+        probe_buf = im.buf;
+        probe_len = im.size;
+      }
+    } else {
+      struct vfs_mount *mnt = vfs_resolve_mount(abs, 0);
+      if (mnt && mnt->type != VFS_FS_FAT16) {
+        if (lx_read_file(abs, &im) == 0) {
+          probe_buf = im.buf;
+          probe_len = im.size;
+        }
+      } else {
+        struct fat16_dir_entry e;
+        uint32_t sec = 0, eoff = 0;
+        if (fat16_resolve_path(abs, &e, &sec, &eoff) == 0 && sec != 0 &&
+            !(e.attr & 0x10) && e.file_size > 0) {
+          uint32_t want = e.file_size < LX_HDR_PREFIX_MAX ? e.file_size : LX_HDR_PREFIX_MAX;
+          int got = fat16_read_direct_pos(e.start_cluster, e.file_size,
+                                          virt_to_phys(hdr_buf), (int)want, 0);
+          if (got > 0) {
+            probe_buf = hdr_buf;
+            probe_len = (uint32_t)got;
+          }
+        }
+      }
+    }
+  }
+
+  int is_compat = 0;
+  if (probe_buf && probe_len >= 2 && probe_buf[0] == '#' && probe_buf[1] == '!') {
+    char interp[LX_SHEBANG_BUF], iarg[LX_SHEBANG_BUF];
+    int has_arg = 0;
+    if (lx_parse_shebang(probe_buf, probe_len, interp, iarg, &has_arg) == 0 &&
+        interp[0] == '/') {
+      is_compat = 1;
+    }
+  } else if (probe_buf && probe_len >= 4 && probe_buf[0] == 0x7f &&
+             probe_buf[1] == 'E' && probe_buf[2] == 'L' && probe_buf[3] == 'F') {
+    /* Native dynamic HobbyOS ELFs name /LDHOBBY.SO (probe == 1). Every other
+     * ELF belongs on the Linux-ABI track (matching load_v2_internal). */
+    if (elf_loader_probe_native_buf(probe_buf, probe_len) != 1)
+      is_compat = 1;
+  }
+
+  lx_image_free(&im);
+  lx_free_run(hdr_buf, hdr_pages);
+
+  if (!is_compat)
+    return LX_EXEC_NATIVE;
+  return linux_execve(p, tf, L_AT_FDCWD, upath, uargv, uenvp, 0);
+}
+
+#else /* !__x86_64__ && !__aarch64__ */
 
 int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
                  uint64_t upath, uint64_t uargv, uint64_t uenvp, int flags) {
   (void)p; (void)tf; (void)dirfd; (void)upath; (void)uargv; (void)uenvp;
   (void)flags;
   return -ENOSYS;
+}
+
+int linux_execve_try_compat(struct process *p, struct trap_frame *tf,
+                            uint64_t upath, uint64_t uargv, uint64_t uenvp) {
+  (void)p; (void)tf; (void)upath; (void)uargv; (void)uenvp;
+  return LX_EXEC_NATIVE;
 }
 
 #endif

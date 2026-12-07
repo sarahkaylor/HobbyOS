@@ -24,6 +24,7 @@
 #include "fb_mmap.h"
 #include "frame.h" /* C1-k5: the exec env blob lives in a frame */
 #include "kmem.h"
+#include "linux_exec.h"
 #include <stdint.h>
 
 extern jmp_buf user_exit_context;
@@ -1577,10 +1578,33 @@ static void sys_exec(struct trap_frame *tf) {
     return;
   }
 
-  char pathbuf[32];
+  /* Native launchers (e.g. ICEWM.BIN Start menu) exec #! scripts and
+   * Linux-ABI ELFs via SYS_EXEC; hand those to linux_execve() cleanly while
+   * keeping flat .BIN and /LDHOBBY.SO native ELFs on process_exec_current(). */
+  {
+    int lrc = linux_execve_try_compat(cur, tf, tf->regs[0], tf->regs[1],
+                                      tf->regs[2]);
+    if (lrc != LX_EXEC_NATIVE) {
+      if (lrc < 0)
+        tf->regs[0] = (uint64_t)(int64_t)lrc;
+      return;
+    }
+  }
+
+  /* Parity with x64 GB-308: 32 bytes silently truncated paths like
+   * "/usr/local/bin/hobbyos-launch-chrome" (36 B) into ENOENT. */
+  char pathbuf[256];
   if (!u_strcpy(path, pathbuf, sizeof pathbuf)) {
     tf->regs[0] = -EFAULT;
     return;
+  }
+  {
+    int plen = 0;
+    while (plen < (int)sizeof pathbuf && pathbuf[plen]) plen++;
+    if (plen >= (int)sizeof pathbuf - 1) {
+      tf->regs[0] = -ENAMETOOLONG;
+      return;
+    }
   }
 
   /* P2.5 (S5): every argv access below is validated (v2 AS walk

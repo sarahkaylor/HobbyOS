@@ -891,7 +891,7 @@ static int compat_stack_block(struct process *child, int pid, uint64_t start,
   if (!have_ldpath && envc < COMPAT_MAX_ENV) {
     uint64_t ldpath_addr = 0;
 #ifdef __x86_64__
-    const char *def_ld = "LD_LIBRARY_PATH=/LIB64";
+    const char *def_ld = "LD_LIBRARY_PATH=/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu:/LIB64";
 #else
     const char *def_ld = "LD_LIBRARY_PATH=/lib/aarch64-linux-gnu:/usr/lib/aarch64-linux-gnu:/LIB64";
 #endif
@@ -1670,6 +1670,16 @@ int process_exec_current(struct trap_frame *tf, const char *path,
     return -ENOEXEC;
   }
 
+  /* Refuse non-native ELFs BEFORE tearing down the caller's address space so
+     a failed exec leaves the caller intact instead of wedging with grp->as==0. */
+  int is_elf_pre = (vfs_rc == 1 && fsize >= 4 && vfs_img[0] == 0x7f &&
+                    vfs_img[1] == 'E' && vfs_img[2] == 'L' && vfs_img[3] == 'F');
+  if (is_elf_pre && elf_loader_probe_native_buf(vfs_img, fsize) != 1) {
+    for (uint32_t i = 0; i < vfs_pages; i++)
+      frame_free(virt_to_phys(vfs_img) + (uint64_t)i * FRAME_SIZE);
+    return -ENOEXEC;
+  }
+
   /* D3.4: past this point the image replaces the old one, so the other
      threads must already be gone (their next tick would execute clobbered
      memory).  A later load failure leaves the caller single-threaded on
@@ -1694,7 +1704,9 @@ int process_exec_current(struct trap_frame *tf, const char *path,
       } else {
         fat16_close(&f);
       }
-      return -ENOMEM;
+      process_kill_group_sig(grp, 11);
+      schedule(tf, 0);
+      return 0;
     }
     uint64_t exec_entry = USER_IMG_BASE;
     uint64_t exec_sp =
@@ -1703,9 +1715,7 @@ int process_exec_current(struct trap_frame *tf, const char *path,
 #else
         USER_MAIN_STK_TOP_V2;
 #endif
-    int is_elf = (vfs_rc == 1 && fsize >= 4 && vfs_img[0] == 0x7f &&
-                  vfs_img[1] == 'E' && vfs_img[2] == 'L' && vfs_img[3] == 'F');
-    if (vfs_rc == 1 && is_elf) {
+    if (vfs_rc == 1 && is_elf_pre) {
       struct elf_load_info elf_info;
       int erc = elf_loader_load_image(nas, vfs_img, fsize, ELF_LOAD_NATIVE,
                                       &elf_info);
@@ -1713,7 +1723,9 @@ int process_exec_current(struct trap_frame *tf, const char *path,
         frame_free(virt_to_phys(vfs_img) + (uint64_t)i * FRAME_SIZE);
       if (erc != 0) {
         vm_as_teardown(nas);
-        return erc;
+        process_kill_group_sig(grp, 11);
+        schedule(tf, 0);
+        return 0;
       }
       exec_entry = elf_info.entry;
       exec_sp = elf_info.sp;
@@ -1725,13 +1737,17 @@ int process_exec_current(struct trap_frame *tf, const char *path,
             frame_free(virt_to_phys(vfs_img) + (uint64_t)i * FRAME_SIZE);
         }
         vm_as_teardown(nas);
-        return -ENOEXEC;
+        process_kill_group_sig(grp, 11);
+        schedule(tf, 0);
+        return 0;
       }
     } else {
       if (v2_map_image(nas, &f, fsize) != 0) {
         fat16_close(&f);
         vm_as_teardown(nas);
-        return -ENOEXEC;
+        process_kill_group_sig(grp, 11);
+        schedule(tf, 0);
+        return 0;
       }
       fat16_close(&f);
     }
@@ -1739,11 +1755,15 @@ int process_exec_current(struct trap_frame *tf, const char *path,
                          VM_PROT_READ | VM_PROT_WRITE, VMK_STACK,
                          VM_MAP_PRIVATE, 0, 0) != 0) {
       vm_as_teardown(nas);
-      return -ENOMEM;
+      process_kill_group_sig(grp, 11);
+      schedule(tf, 0);
+      return 0;
     }
     if (v2_insert_heap(nas) != 0) {
       vm_as_teardown(nas);
-      return -ENOMEM;
+      process_kill_group_sig(grp, 11);
+      schedule(tf, 0);
+      return 0;
     }
     int vi;
     for (vi = 0; new_name && new_name[vi] && vi < 31; vi++)

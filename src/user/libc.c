@@ -924,8 +924,8 @@ char **environ = NULL;
  * kernel keeps the group's environment as one NUL-separated buffer.  crt0
  * calls this before main(); it is idempotent, and stdlib.o's getenv()
  * re-tries it for programs without crt0.  The byte cap mirrors HO_ENV_LEN
- * in src/include/process.h -- grow both together. */
-#define HB_ENV_BLOB_MAX 512
+ * in src/include/process.h (2048) -- grow both together. */
+#define HB_ENV_BLOB_MAX 2048
 
 void environ_init(void) {
   /* malloc()/free() live in user_malloc.o, which a few lean graphics

@@ -26,10 +26,12 @@ struct trap_frame;
 #define LX_EXEC_STRLEN_MAX (32ULL * 4096ULL)
 
 /* Return values besides -errno. */
-#define LX_EXEC_DONE 0 /* the new image is installed; tf enters it */
-#define LX_EXEC_GONE 1 /* failed past the point of no return: the process was
-                          killed with SIGSEGV and the CPU rescheduled; the
-                          caller must not touch tf */
+#define LX_EXEC_DONE 0   /* the new image is installed; tf enters it */
+#define LX_EXEC_GONE 1   /* failed past the point of no return: the process was
+                            killed with SIGSEGV and the CPU rescheduled; the
+                            caller must not touch tf */
+#define LX_EXEC_NATIVE 2 /* target is not a #! script or Linux-ABI ELF: caller
+                            keeps native process_exec_current() */
 
 /* execveat(dirfd, upath, uargv, uenvp, flags); execve is
  * (L_AT_FDCWD, ..., 0).  flags: AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW; anything
@@ -41,5 +43,14 @@ struct trap_frame;
  * (the interpreter is not ELF), -ENOMEM. */
 int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
                  uint64_t upath, uint64_t uargv, uint64_t uenvp, int flags);
+
+/* Native SYS_EXEC bridge: probe whether `upath` names a #! script or a
+ * Linux-ABI (non-native) ELF.  If so, execute it via linux_execve() so native
+ * HobbyOS launchers (e.g. ICEWM.BIN Start menu) can exec Linux scripts and
+ * binaries cleanly on both x86_64 and ARM64.  Returns LX_EXEC_NATIVE (2) when
+ * the target should stay on native process_exec_current() (flat .BIN, native
+ * /LDHOBBY.SO ELF, or unreadable/missing path). */
+int linux_execve_try_compat(struct process *p, struct trap_frame *tf,
+                            uint64_t upath, uint64_t uargv, uint64_t uenvp);
 
 #endif /* LINUX_EXEC_H */
