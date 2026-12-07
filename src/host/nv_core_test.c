@@ -1249,8 +1249,8 @@ static void test_dmabuf_sync_fence_tear_free(void) {
   uint32_t *prime_bo = (uint32_t *)calloc((size_t)W * H, sizeof(uint32_t));
   assert(prime_bo != 0);
 
-  int32_t bo_write_fence = 0;
-  int32_t bo_read_fence = 0;
+  int16_t bo_write_fence = 0;
+  int16_t bo_read_fence = 0;
   uint32_t torn_detected_midblit = 0;
   uint32_t torn_after_sync = 0;
 
