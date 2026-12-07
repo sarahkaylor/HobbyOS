@@ -793,6 +793,7 @@ struct sched_rq {
   uint8_t non_empty_mask;
   volatile uint32_t nr_running;
   uint32_t pick_epoch;
+  volatile uint32_t enq_seq;
 } __attribute__((aligned(64)));
 
 extern struct sched_rq rq[MAX_CPUS];

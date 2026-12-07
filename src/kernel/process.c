@@ -848,6 +848,7 @@ void process_init(void) {
     rq[i].non_empty_mask = 0;
     rq[i].nr_running = 0;
     rq[i].pick_epoch = 0;
+    rq[i].enq_seq = 0;
     for (int b = 0; b < SCHED_PRIO_LEVELS; b++) {
       rq[i].head[b] = -1;
       rq[i].tail[b] = -1;
@@ -3207,6 +3208,7 @@ static void rq_push_tail_locked(int c, struct process *p) {
   p->enqueued_epoch = rq[c].pick_epoch;
   __atomic_store_n(&p->rq_cpu, (int8_t)c, __ATOMIC_RELEASE);
   __atomic_add_fetch(&rq[c].nr_running, 1u, __ATOMIC_RELEASE);
+  __atomic_add_fetch(&rq[c].enq_seq, 1u, __ATOMIC_RELEASE);
   __atomic_add_fetch(&sched_total_ready, 1u, __ATOMIC_RELEASE);
   proc_hint_ready(pid);
 }
@@ -3267,15 +3269,114 @@ void sched_dequeue(struct process *p) {
   }
 }
 
+static inline int sched_state_is_terminal(int st) {
+  return st == PROC_STATE_FREE || st == PROC_STATE_EXITED ||
+         st == PROC_STATE_THREAD_DONE;
+}
+
+/* True if `p` is a secondary thread whose group anchor is dead or exiting
+ * (excluding `p` itself while it is the group's exit_owner finishing
+ * group_teardown()).  Preserves live workers whose leader called
+ * pthread_exit() (anchor THREAD_DONE with live_threads > 0 and neither
+ * exit_owner nor teardown_done set). */
+static int sched_thread_group_dead(const struct process *p) {
+  if (!p || !p->is_thread)
+    return 0;
+  int tg = p->tgid;
+  if (tg <= 0 || tg >= MAX_PROCESSES)
+    return 1;
+  const struct process *g = &proc_table[tg];
+  int gst = __atomic_load_n(&g->state, __ATOMIC_ACQUIRE);
+  if (gst == PROC_STATE_FREE || gst == PROC_STATE_EXITED)
+    return 1;
+  if (g->is_thread || g->tgid != tg)
+    return 1;
+  int gowner = __atomic_load_n(&g->exit_owner, __ATOMIC_ACQUIRE);
+  if (gowner != 0)
+    return gowner != p->pid;
+  if (__atomic_load_n(&g->teardown_done, __ATOMIC_ACQUIRE) != 0)
+    return 1;
+  if (gst == PROC_STATE_THREAD_DONE &&
+      __atomic_load_n(&g->live_threads, __ATOMIC_ACQUIRE) <= 0)
+    return 1;
+  return 0;
+}
+
+static int sched_is_dead_ghost(const struct process *p) {
+  if (!p)
+    return 0;
+  if (sched_thread_group_dead(p))
+    return 1;
+  if (!p->is_kernel_process && !p->as && p->user_phys_base == 0)
+    return 1;
+  return 0;
+}
+
+static int sched_enqueue_should_refuse(const struct process *p) {
+  int st = __atomic_load_n(&p->state, __ATOMIC_ACQUIRE);
+  if (sched_state_is_terminal(st))
+    return 1;
+  if (sched_thread_group_dead(p))
+    return 1;
+  return 0;
+}
+
+static void sched_mark_refused_dead_thread(struct process *p) {
+  if (!p->is_thread)
+    return;
+  int st = __atomic_load_n(&p->state, __ATOMIC_ACQUIRE);
+  while (!sched_state_is_terminal(st)) {
+    if (__atomic_compare_exchange_n(&p->state, &st, PROC_STATE_THREAD_DONE,
+                                    1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+      break;
+  }
+}
+
+/* Guarded transition into PROC_STATE_READY: refuses terminal slots and
+ * secondary threads of dead/exiting groups, marking dead-group threads
+ * PROC_STATE_THREAD_DONE so they can never be resurrected onto a runqueue. */
+static int sched_transition_to_ready(struct process *p) {
+  int st = __atomic_load_n(&p->state, __ATOMIC_ACQUIRE);
+  for (;;) {
+    if (sched_state_is_terminal(st) || sched_thread_group_dead(p)) {
+      sched_mark_refused_dead_thread(p);
+      return 0;
+    }
+    if (st == PROC_STATE_READY) {
+      if (sched_thread_group_dead(p)) {
+        sched_mark_refused_dead_thread(p);
+        return 0;
+      }
+      return 1;
+    }
+    if (__atomic_compare_exchange_n(&p->state, &st, PROC_STATE_READY,
+                                    1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      if (sched_thread_group_dead(p)) {
+        int exp = PROC_STATE_READY;
+        __atomic_compare_exchange_n(&p->state, &exp, PROC_STATE_THREAD_DONE,
+                                    0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        return 0;
+      }
+      return 1;
+    }
+  }
+}
+
 /* Try to reuse an existing runqueue slot when p is already queued (cur_rc >= 0).
- * Returns 1 if p stays queued on an allowed CPU, 0 if caller should loop/enqueue. */
+ * Returns 1 if handled (stayed queued on an allowed CPU, or refused & removed
+ * because p/its group is dead), 0 if caller should loop/enqueue. */
 static int sched_try_reuse_queued(struct process *p, int8_t cur_rc) {
   uint64_t rqf = spinlock_acquire_irqsave(&rq[cur_rc].lock);
   if (p->rq_cpu != cur_rc) {
     spinlock_release_irqrestore(&rq[cur_rc].lock, rqf);
     return 0;
   }
-  __atomic_store_n(&p->state, PROC_STATE_READY, __ATOMIC_RELEASE);
+  if (!sched_transition_to_ready(p)) {
+    rq_remove_locked(cur_rc, p);
+    spinlock_release_irqrestore(&rq[cur_rc].lock, rqf);
+    return 1;
+  }
+  __atomic_add_fetch(&rq[cur_rc].enq_seq, 1u, __ATOMIC_RELEASE);
   proc_hint_ready(p->pid);
   uint64_t om = sched_online_mask();
   uint64_t allowed = __atomic_load_n(&p->cpu_affinity, __ATOMIC_RELAXED) & om;
@@ -3292,6 +3393,11 @@ static int sched_try_reuse_queued(struct process *p, int8_t cur_rc) {
 static void sched_enqueue_on_cpu(struct process *p, int target) {
   if (!p || p->pid < 0 || p->pid >= MAX_PROCESSES)
     return;
+  if (sched_enqueue_should_refuse(p)) {
+    sched_mark_refused_dead_thread(p);
+    sched_dequeue(p);
+    return;
+  }
   proc_clear_wait_stamp(p->pid);
   if (target < 0 || target >= MAX_CPUS)
     target = 0;
@@ -3312,7 +3418,10 @@ static void sched_enqueue_on_cpu(struct process *p, int target) {
       break;
     }
   }
-  __atomic_store_n(&p->state, PROC_STATE_READY, __ATOMIC_RELEASE);
+  if (!sched_transition_to_ready(p)) {
+    __atomic_store_n(&p->rq_cpu, (int8_t)-1, __ATOMIC_RELEASE);
+    return;
+  }
   uint64_t rqf = spinlock_acquire_irqsave(&rq[target].lock);
   rq_push_tail_locked(target, p);
   spinlock_release_irqrestore(&rq[target].lock, rqf);
@@ -3326,6 +3435,11 @@ static void sched_enqueue_on_cpu(struct process *p, int target) {
 void sched_enqueue_ready(struct process *p) {
   if (!p || p->pid < 0 || p->pid >= MAX_PROCESSES)
     return;
+  if (sched_enqueue_should_refuse(p)) {
+    sched_mark_refused_dead_thread(p);
+    sched_dequeue(p);
+    return;
+  }
   proc_clear_wait_stamp(p->pid);
   for (;;) {
     int8_t cur_rc = __atomic_load_n(&p->rq_cpu, __ATOMIC_ACQUIRE);
@@ -3345,7 +3459,10 @@ void sched_enqueue_ready(struct process *p) {
     }
   }
 
-  __atomic_store_n(&p->state, PROC_STATE_READY, __ATOMIC_RELEASE);
+  if (!sched_transition_to_ready(p)) {
+    __atomic_store_n(&p->rq_cpu, (int8_t)-1, __ATOMIC_RELEASE);
+    return;
+  }
 
   uint64_t om = sched_online_mask();
   uint64_t allowed = __atomic_load_n(&p->cpu_affinity, __ATOMIC_RELAXED) & om;
@@ -3520,20 +3637,31 @@ static int sched_can_pick_on_cpu(int idx, uint32_t cpu) {
     return 0;
   }
 #endif
-  /* GB-057: never pick a broken user slot with no AS and no user_phys_base. */
-  if (!p->is_kernel_process && !p->as && p->user_phys_base == 0)
+  /* GB-057 / GB-145: never pick a broken user slot or dead-group ghost. */
+  if (sched_is_dead_ghost(p))
     return 0;
-  /* GB-145 ghost detector: skip thread if its group anchor is dead. */
-  if (p->is_thread) {
-    int tg = p->tgid;
-    int dead = (tg <= 0 || tg >= MAX_PROCESSES) ||
-               proc_table[tg].state == PROC_STATE_FREE ||
-               proc_table[tg].state == PROC_STATE_EXITED ||
-               proc_table[tg].state == PROC_STATE_THREAD_DONE;
-    if (dead)
-      return 0;
-  }
   return 1;
+}
+
+/* Caller MUST hold rq[qcpu].lock.  Remove queued slots that are no longer
+ * READY or are dead ghosts (marking dead-group READY threads THREAD_DONE
+ * via CAS) so they never remain stranded on rq[qcpu]. */
+static int sched_prune_queued_locked(int qcpu, struct process *p) {
+  int st = __atomic_load_n(&p->state, __ATOMIC_ACQUIRE);
+  if (st != PROC_STATE_READY) {
+    rq_remove_locked(qcpu, p);
+    return 1;
+  }
+  if (sched_is_dead_ghost(p)) {
+    if (p->is_thread) {
+      int exp = PROC_STATE_READY;
+      __atomic_compare_exchange_n(&p->state, &exp, PROC_STATE_THREAD_DONE,
+                                  0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    }
+    rq_remove_locked(qcpu, p);
+    return 1;
+  }
+  return 0;
 }
 
 /* Caller MUST hold rq[qcpu].lock. Claim CPU ownership BEFORE clearing rq_cpu
@@ -3567,10 +3695,13 @@ int sched_pick_next(uint32_t cpu, int hrt_boost) {
       }
       if (bcpu >= 0 && bcpu < MAX_CPUS) {
         uint64_t bf = spinlock_acquire_irqsave(&rq[bcpu].lock);
-        if (bp->rq_cpu == bcpu && sched_can_pick_on_cpu(hrt_boost, cpu)) {
-          sched_claim_picked_locked(cpu, bcpu, hrt_boost);
-          spinlock_release_irqrestore(&rq[bcpu].lock, bf);
-          return hrt_boost;
+        if (bp->rq_cpu == bcpu) {
+          if (!sched_prune_queued_locked(bcpu, bp) &&
+              sched_can_pick_on_cpu(hrt_boost, cpu)) {
+            sched_claim_picked_locked(cpu, bcpu, hrt_boost);
+            spinlock_release_irqrestore(&rq[bcpu].lock, bf);
+            return hrt_boost;
+          }
         }
         spinlock_release_irqrestore(&rq[bcpu].lock, bf);
       }
@@ -3587,9 +3718,10 @@ int sched_pick_next(uint32_t cpu, int hrt_boost) {
       if (!(rq[cpu].non_empty_mask & (1u << b)))
         continue;
       int h = rq[cpu].head[b];
-      while (h >= 0 && __atomic_load_n(&proc_table[h].state, __ATOMIC_ACQUIRE) != PROC_STATE_READY) {
+      while (h >= 0) {
         int nxt = proc_table[h].rq_next;
-        rq_remove_locked((int)cpu, &proc_table[h]);
+        if (!sched_prune_queued_locked((int)cpu, &proc_table[h]))
+          break;
         h = nxt;
       }
       if (h >= 0 && (uint32_t)(epoch - proc_table[h].enqueued_epoch) >= SCHED_AGING_THRESHOLD) {
@@ -3608,8 +3740,7 @@ int sched_pick_next(uint32_t cpu, int hrt_boost) {
       int idx = rq[cpu].head[b];
       while (idx >= 0) {
         int nxt = proc_table[idx].rq_next;
-        if (__atomic_load_n(&proc_table[idx].state, __ATOMIC_ACQUIRE) != PROC_STATE_READY) {
-          rq_remove_locked((int)cpu, &proc_table[idx]);
+        if (sched_prune_queued_locked((int)cpu, &proc_table[idx])) {
           idx = nxt;
           continue;
         }
@@ -3652,8 +3783,7 @@ int sched_pick_next(uint32_t cpu, int hrt_boost) {
       int idx = rq[best_v].tail[b];
       while (idx >= 0) {
         int prv = proc_table[idx].rq_prev;
-        if (__atomic_load_n(&proc_table[idx].state, __ATOMIC_ACQUIRE) != PROC_STATE_READY) {
-          rq_remove_locked(best_v, &proc_table[idx]);
+        if (sched_prune_queued_locked(best_v, &proc_table[idx])) {
           idx = prv;
           continue;
         }
@@ -4128,6 +4258,7 @@ void schedule(struct trap_frame *tf, int is_yield) {
   hrt_boost_idx[cpu] = 0;
 
   while (1) {
+    uint32_t enq_seq = __atomic_load_n(&rq[cpu].enq_seq, __ATOMIC_ACQUIRE);
     int next = sched_pick_next(cpu, hrt_boost);
     hrt_boost = -1;
 
@@ -4153,8 +4284,15 @@ void schedule(struct trap_frame *tf, int is_yield) {
       if (proc_table[i].state == PROC_STATE_READY &&
           __atomic_load_n(&proc_table[i].rq_cpu, __ATOMIC_ACQUIRE) == -1 &&
           !process_still_running(i)) {
+        if (sched_is_dead_ghost(&proc_table[i])) {
+          if (proc_table[i].is_thread)
+            proc_table[i].state = PROC_STATE_THREAD_DONE;
+          sched_dequeue(&proc_table[i]);
+          continue;
+        }
         sched_enqueue_ready(&proc_table[i]);
-        repaired = 1;
+        if (__atomic_load_n(&proc_table[i].rq_cpu, __ATOMIC_ACQUIRE) >= 0)
+          repaired = 1;
       }
     }
     if (repaired) {
@@ -4380,7 +4518,7 @@ void schedule(struct trap_frame *tf, int is_yield) {
     vm_arch_restore_kernel();
     spinlock_release_irqrestore(&proc_lock, flags);
 
-    if (__atomic_load_n(&rq[cpu].nr_running, __ATOMIC_ACQUIRE) > 0)
+    if (__atomic_load_n(&rq[cpu].enq_seq, __ATOMIC_SEQ_CST) != enq_seq)
       continue;
 
     extern void kernel_thread_exit_jump(void);
@@ -8118,6 +8256,12 @@ void start_scheduler(void) {
       for (int k = 1; k < MAX_PROCESSES; k++) {
         if (proc_table[k].state == PROC_STATE_READY &&
             proc_table[k].rq_cpu == -1 && !process_still_running(k)) {
+          if (sched_is_dead_ghost(&proc_table[k])) {
+            if (proc_table[k].is_thread)
+              proc_table[k].state = PROC_STATE_THREAD_DONE;
+            sched_dequeue(&proc_table[k]);
+            continue;
+          }
           sched_enqueue_ready(&proc_table[k]);
           continue;
         }

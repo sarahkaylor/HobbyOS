@@ -2221,6 +2221,272 @@ static void test_orphan_wait_disabled_and_stamp_clear(void) {
   EXPECT_EQ((process_test_wait_stamp(pid) == 0ULL), 1);
 }
 
+/* Regression #54/#55 (1): a dead-group READY ghost thread queued on rq[cpu]
+ * (local queue, hrt_boost target, or remote work-steal victim) must be
+ * dequeued and marked PROC_STATE_THREAD_DONE by sched_pick_next() instead of
+ * staying on rq[cpu] with nr_running > 0 (which livelocked schedule():4383). */
+static void test_sched_dead_ghost_dequeued_on_pick(void) {
+  tests_run++;
+  uart_puts("  Running test_sched_dead_ghost_dequeued_on_pick...\n");
+
+  int free0 = process_free_slots();
+  int lid = process_create();
+  ASSERT(lid > 0);
+  struct process *leader = process_get_pcb(lid);
+  ASSERT(leader != 0);
+  EXPECT_EQ(sched_set_affinity(leader, 1ULL), 0);
+
+  int tid = process_thread_create(leader, USER_VIRT_BASE + 0x100, 0,
+                                  USER_VIRT_STACK, 0);
+  ASSERT(tid > 0);
+  struct process *t = process_get_pcb(tid);
+  ASSERT(t != 0);
+  EXPECT_EQ((int)t->rq_cpu, 0);
+  EXPECT_EQ((int)rq[0].nr_running, 1);
+
+  /* 1. Local normal scan: kill the group anchor while sibling stays READY on rq[0]. */
+  leader->state = PROC_STATE_EXITED;
+  leader->teardown_done = 1;
+  leader->live_threads = 0;
+
+  EXPECT_EQ(sched_pick_next(0, -1), -1);
+  EXPECT_EQ((int)rq[0].nr_running, 0);
+  EXPECT_EQ((int)t->rq_cpu, -1);
+  EXPECT_EQ(t->state, PROC_STATE_THREAD_DONE);
+  sched_dequeue(t);
+
+  /* 2. hrt_boost path: dead-group ghost passed as hrt_boost is pruned too. */
+  leader->state = PROC_STATE_RUNNING;
+  leader->teardown_done = 0;
+  leader->live_threads = 2;
+  t->state = PROC_STATE_BLOCKED;
+  sched_enqueue_ready(t);
+  EXPECT_EQ((int)t->rq_cpu, 0);
+  EXPECT_EQ((int)rq[0].nr_running, 1);
+
+  leader->state = PROC_STATE_EXITED;
+  leader->teardown_done = 1;
+  leader->live_threads = 0;
+  EXPECT_EQ(sched_pick_next(0, tid), -1);
+  EXPECT_EQ((int)rq[0].nr_running, 0);
+  EXPECT_EQ((int)t->rq_cpu, -1);
+  EXPECT_EQ(t->state, PROC_STATE_THREAD_DONE);
+  sched_dequeue(t);
+
+  /* 3. Work-steal path: dead-group ghost queued on rq[1] is pruned by CPU 0. */
+  if (MAX_CPUS >= 2) {
+    uint64_t rf = spinlock_acquire_irqsave(&rq[1].lock);
+    uint8_t b = t->sched_prio;
+    t->state = PROC_STATE_READY;
+    t->cpu_affinity = ~0ULL;
+    t->rq_cpu = 1;
+    t->rq_prev = rq[1].tail[b];
+    t->rq_next = -1;
+    if (rq[1].tail[b] >= 0)
+      process_get_pcb(rq[1].tail[b])->rq_next = (int16_t)t->pid;
+    else
+      rq[1].head[b] = (int16_t)t->pid;
+    rq[1].tail[b] = (int16_t)t->pid;
+    rq[1].non_empty_mask |= (uint8_t)(1u << b);
+    rq[1].nr_running++;
+    __atomic_add_fetch(&sched_total_ready, 1u, __ATOMIC_RELEASE);
+    spinlock_release_irqrestore(&rq[1].lock, rf);
+
+    EXPECT_EQ(sched_pick_next(0, -1), -1);
+    EXPECT_EQ((int)rq[1].nr_running, 0);
+    EXPECT_EQ((int)t->rq_cpu, -1);
+    EXPECT_EQ(t->state, PROC_STATE_THREAD_DONE);
+    sched_dequeue(t);
+  }
+
+  leader->teardown_done = 0;
+  leader->live_threads = 0;
+  process_free(tid);
+  process_free(lid);
+  EXPECT_EQ(process_free_slots(), free0);
+}
+
+/* Regression #54/#55 (2): sched_enqueue_ready() must refuse to resurrect a
+ * terminal slot (THREAD_DONE / EXITED / FREE) or a secondary thread whose
+ * group anchor is exiting or dead (exit_owner != 0 / teardown_done != 0 /
+ * EXITED / dead tombstone), while still allowing fresh ALLOCATED processes,
+ * the group's own exit_owner, and live workers of a pthread_exit()-ed leader. */
+static void test_sched_enqueue_refuses_dead_resurrection(void) {
+  tests_run++;
+  uart_puts("  Running test_sched_enqueue_refuses_dead_resurrection...\n");
+
+  int free0 = process_free_slots();
+  int lid = process_create();
+  ASSERT(lid > 0);
+  struct process *leader = process_get_pcb(lid);
+  ASSERT(leader != 0);
+  EXPECT_EQ(sched_set_affinity(leader, 1ULL), 0);
+
+  int tid = process_thread_create(leader, USER_VIRT_BASE + 0x100, 0,
+                                  USER_VIRT_STACK, 0);
+  ASSERT(tid > 0);
+  struct process *t = process_get_pcb(tid);
+  ASSERT(t != 0);
+  sched_dequeue(t);
+  EXPECT_EQ((int)t->rq_cpu, -1);
+
+  /* Case A: already PROC_STATE_THREAD_DONE -> must not resurrect. */
+  t->state = PROC_STATE_THREAD_DONE;
+  sched_enqueue_ready(t);
+  EXPECT_EQ((int)t->rq_cpu, -1);
+  EXPECT_EQ(t->state, PROC_STATE_THREAD_DONE);
+  sched_dequeue(t);
+
+  /* Case B: sibling of a group in exit_group drain (exit_owner == lid). */
+  leader->exit_owner = lid;
+  leader->teardown_done = 0;
+  t->state = PROC_STATE_BLOCKED;
+  sched_enqueue_ready(t);
+  EXPECT_EQ((int)t->rq_cpu, -1);
+  EXPECT_EQ(t->state, PROC_STATE_THREAD_DONE);
+  sched_dequeue(t);
+
+  /* Case C: sibling of a torn-down group (teardown_done != 0). */
+  leader->exit_owner = 0;
+  leader->teardown_done = 1;
+  t->state = PROC_STATE_BLOCKED;
+  sched_enqueue_ready(t);
+  EXPECT_EQ((int)t->rq_cpu, -1);
+  EXPECT_EQ(t->state, PROC_STATE_THREAD_DONE);
+  sched_dequeue(t);
+
+  /* Case D: sibling of an EXITED leader. */
+  leader->teardown_done = 0;
+  leader->state = PROC_STATE_EXITED;
+  t->state = PROC_STATE_BLOCKED;
+  sched_enqueue_ready(t);
+  EXPECT_EQ((int)t->rq_cpu, -1);
+  EXPECT_EQ(t->state, PROC_STATE_THREAD_DONE);
+  sched_dequeue(t);
+
+  /* Case E: sibling of a THREAD_DONE leader tombstone with 0 live threads. */
+  leader->state = PROC_STATE_THREAD_DONE;
+  leader->live_threads = 0;
+  t->state = PROC_STATE_BLOCKED;
+  sched_enqueue_ready(t);
+  EXPECT_EQ((int)t->rq_cpu, -1);
+  EXPECT_EQ(t->state, PROC_STATE_THREAD_DONE);
+  sched_dequeue(t);
+
+  /* Case F (positive): newly created ALLOCATED process still enqueues cleanly. */
+  int npid = process_create();
+  ASSERT(npid > 0);
+  struct process *np = process_get_pcb(npid);
+  ASSERT(np != 0);
+  EXPECT_EQ(np->state, PROC_STATE_ALLOCATED);
+  EXPECT_EQ(sched_set_affinity(np, 1ULL), 0);
+  sched_enqueue_ready(np);
+  EXPECT_EQ(np->state, PROC_STATE_READY);
+  EXPECT_EQ((int)np->rq_cpu, 0);
+  EXPECT_EQ(sched_pick_next(0, -1), npid);
+  set_current_process_pid(0, -1);
+  process_free(npid);
+
+  /* Case G (positive): secondary thread that IS exit_owner remains schedulable
+   * while finishing group_teardown(), and a live worker of a pthread_exit()-ed
+   * leader (live_threads > 0) remains schedulable too. */
+  leader->state = PROC_STATE_THREAD_DONE;
+  leader->live_threads = 0;
+  leader->teardown_done = 1;
+  leader->exit_owner = tid;
+  t->state = PROC_STATE_BLOCKED;
+  sched_enqueue_ready(t);
+  EXPECT_EQ(t->state, PROC_STATE_READY);
+  EXPECT_EQ((int)t->rq_cpu, 0);
+  EXPECT_EQ(sched_pick_next(0, -1), tid);
+  set_current_process_pid(0, -1);
+
+  leader->teardown_done = 0;
+  leader->exit_owner = 0;
+  leader->live_threads = 1;
+  t->state = PROC_STATE_BLOCKED;
+  sched_enqueue_ready(t);
+  EXPECT_EQ(t->state, PROC_STATE_READY);
+  EXPECT_EQ((int)t->rq_cpu, 0);
+  EXPECT_EQ(sched_pick_next(0, -1), tid);
+  set_current_process_pid(0, -1);
+
+  leader->exit_owner = 0;
+  leader->teardown_done = 0;
+  leader->live_threads = 0;
+  t->state = PROC_STATE_THREAD_DONE;
+  process_free(tid);
+  process_free(lid);
+  EXPECT_EQ(process_free_slots(), free0);
+}
+
+/* Regression #54/#55 (3): an unpickable task (cpu_affinity mismatch) left on
+ * rq[0] must NOT advance rq[0].enq_seq across sched_pick_next(0, -1) (so
+ * schedule():4383 does not infinite-spin with IF=0), whereas a genuine
+ * sched_enqueue_ready() onto rq[0] MUST advance rq[0].enq_seq. */
+static void test_sched_enq_seq_prevents_unpickable_spin(void) {
+  tests_run++;
+  uart_puts("  Running test_sched_enq_seq_prevents_unpickable_spin...\n");
+
+  int free0 = process_free_slots();
+  int pid_unpick = process_create();
+  int pid_ok = process_create();
+  ASSERT(pid_unpick > 0 && pid_ok > 0);
+  struct process *p_unpick = process_get_pcb(pid_unpick);
+  struct process *p_ok = process_get_pcb(pid_ok);
+  ASSERT(p_unpick != 0 && p_ok != 0);
+  p_unpick->is_kernel_process = 1;
+  p_ok->is_kernel_process = 1;
+
+  /* Place an unpickable-on-CPU-0 task (affinity = CPU 1 only) directly on rq[0]. */
+  if (MAX_CPUS >= 2) {
+    uint64_t rf = spinlock_acquire_irqsave(&rq[0].lock);
+    uint8_t b = 4;
+    p_unpick->state = PROC_STATE_READY;
+    p_unpick->cpu_affinity = (1ULL << 1);
+    p_unpick->sched_prio = b;
+    p_unpick->rq_cpu = 0;
+    p_unpick->rq_prev = rq[0].tail[b];
+    p_unpick->rq_next = -1;
+    if (rq[0].tail[b] >= 0)
+      process_get_pcb(rq[0].tail[b])->rq_next = (int16_t)p_unpick->pid;
+    else
+      rq[0].head[b] = (int16_t)p_unpick->pid;
+    rq[0].tail[b] = (int16_t)p_unpick->pid;
+    rq[0].non_empty_mask |= (uint8_t)(1u << b);
+    rq[0].nr_running++;
+    __atomic_add_fetch(&sched_total_ready, 1u, __ATOMIC_RELEASE);
+    spinlock_release_irqrestore(&rq[0].lock, rf);
+
+    uint32_t seq0 = __atomic_load_n(&rq[0].enq_seq, __ATOMIC_ACQUIRE);
+    EXPECT_EQ(sched_pick_next(0, -1), -1);
+    /* Task stays queued for CPU 1, yet enq_seq did NOT advance. */
+    EXPECT_EQ((int)rq[0].nr_running, 1);
+    EXPECT_EQ((int)p_unpick->rq_cpu, 0);
+    EXPECT_EQ(__atomic_load_n(&rq[0].enq_seq, __ATOMIC_ACQUIRE), seq0);
+
+    sched_dequeue(p_unpick);
+    EXPECT_EQ((int)rq[0].nr_running, 0);
+    EXPECT_EQ((int)p_unpick->rq_cpu, -1);
+  }
+
+  /* Genuine sched_enqueue_ready() onto rq[0] must advance enq_seq. */
+  EXPECT_EQ(sched_set_affinity(p_ok, 1ULL), 0);
+  p_ok->state = PROC_STATE_BLOCKED;
+  uint32_t seq_before = __atomic_load_n(&rq[0].enq_seq, __ATOMIC_ACQUIRE);
+  sched_enqueue_ready(p_ok);
+  EXPECT_EQ((int)p_ok->rq_cpu, 0);
+  EXPECT_EQ(__atomic_load_n(&rq[0].enq_seq, __ATOMIC_ACQUIRE), seq_before + 1u);
+  EXPECT_EQ(sched_pick_next(0, -1), pid_ok);
+  EXPECT_EQ((int)rq[0].nr_running, 0);
+  EXPECT_EQ(__atomic_load_n(&rq[0].enq_seq, __ATOMIC_ACQUIRE), seq_before + 1u);
+
+  set_current_process_pid(0, -1);
+  process_free(pid_unpick);
+  process_free(pid_ok);
+  EXPECT_EQ(process_free_slots(), free0);
+}
+
 void process_test_suite(void) {
   uart_puts("process_test_suite:\n");
   vm_arch_restore_kernel(); /* P1 (S5): v1-context tests run on the kernel table */
@@ -2262,6 +2528,9 @@ void process_test_suite(void) {
   test_exit_kill_group_sig_teardown_race();
   test_sched_tick_ipi_mask();
   test_orphan_wait_disabled_and_stamp_clear();
+  test_sched_dead_ghost_dequeued_on_pick();
+  test_sched_enqueue_refuses_dead_resurrection();
+  test_sched_enq_seq_prevents_unpickable_spin();
 }
 
 #endif // KERNEL_MODE_UNIT_TEST
