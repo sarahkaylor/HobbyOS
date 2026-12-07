@@ -51,9 +51,28 @@ label() { case "${1%.BIN}" in *_*) printf '_%s' "${1%.BIN}" ;; *) printf '%s' "$
 
 # X-stack / session binaries are not desktop apps (and XEYESR/XCALCR keep
 # their own real-X entries below). LibreOffice apps are native X11 apps in Office menu.
-SKIP="XSESSION.BIN XHOBBY.BIN ICEWM.BIN ICEWMBG.BIN ICEWMHNT.BIN ICESH.BIN HBHOST.BIN XFILES.BIN XEYESR.BIN XCALCR.BIN DOOML.BIN SOFFICE.BIN SWRITER.BIN SCALC.BIN SIMPRESS.BIN SDRAW.BIN SMATH.BIN SBASE.BIN"
+# RTXLAUNCH.BIN is a mode-parameterized GPU launcher exposed via curated entries below.
+SKIP="XSESSION.BIN XHOBBY.BIN ICEWM.BIN ICEWMBG.BIN ICEWMHNT.BIN ICESH.BIN HBHOST.BIN XFILES.BIN XEYESR.BIN XCALCR.BIN DOOML.BIN SOFFICE.BIN SWRITER.BIN SCALC.BIN SIMPRESS.BIN SDRAW.BIN SMATH.BIN SBASE.BIN RTXLAUNCH.BIN"
 skipped() { for s in $SKIP; do [ "$1" = "$s" ] && return 0; done; return 1; }
 in_list() { printf '%s\n' "$2" | grep -qx "$1"; }
+
+has_rtx_rw() {
+  on_disk RTXLAUNCH.BIN || return 1
+  on_disk RTXRW && return 0
+  if [ -d "$DISK" ]; then
+    [ -f "$DISK/EXT/rimworld/RimWorldLinux" ] && return 0
+    [ -f "$DISK/EXT/rimworld/RimWorldLinux.x86_64" ] && return 0
+    [ -f "$DISK/GAMES/RIMWORLD/RimWorldLinux" ] && return 0
+  fi
+  return 1
+}
+
+has_rtx_cp() {
+  on_disk RTXLAUNCH.BIN || return 1
+  on_disk RTXGAME && return 0
+  [ -d "$DISK" ] && [ -f "$DISK/EXT/game/bin/x64/Cyberpunk2077.exe" ] && return 0
+  return 1
+}
 
 M="$OUT/menu"
 {
@@ -72,11 +91,16 @@ M="$OUT/menu"
   echo '}'
   echo 'separator'
   echo 'menu "Apps" folder {'
-  # RimWorld first, and through HBHOST like every other native entry: the
-  # launcher asks for a pixel window (ESC ] X <w>;<h>~ on stdout) and only the
-  # host answers it -- `app RWLAUNCH.BIN` raw would run with no display at all.
-  # It is excluded from "All programs" below for the same reason.
-  on_disk RWLAUNCH.BIN && echo '    prog "RimWorld" app HBHOST.BIN RWLAUNCH.BIN'
+  # On RTX/GPU disks with RTXLAUNCH.BIN + RimWorld config, launch RimWorld
+  # natively against XHOBBY + NVK/Zink via `/RTXLAUNCH.BIN rimworld-app`.
+  # Otherwise fall back to the legacy HBHOST.BIN + RWLAUNCH.BIN xcompat path
+  # (requires HBHOST's ESC ] X window protocol answer on stdout).
+  if has_rtx_rw; then
+    echo '    prog "RimWorld" app /RTXLAUNCH.BIN rimworld-app'
+  elif on_disk RWLAUNCH.BIN; then
+    echo '    prog "RimWorld" app HBHOST.BIN RWLAUNCH.BIN'
+  fi
+  has_rtx_cp && echo '    prog "Cyberpunk 2077" app /RTXLAUNCH.BIN cp2077-app'
   for a in $APPS; do
     on_disk "$a" && echo "    prog \"$(label "$a")\" app HBHOST.BIN $a"
   done
@@ -141,7 +165,12 @@ T="$OUT/toolbar"
   # /ICEWM/keys cannot carry it either: that parser takes a single command token
   # and drops the arguments (measured: `key "Alt+Ctrl+r" HBHOST.BIN RWLAUNCH.BIN`
   # launched nothing), which `app HBHOST.BIN <bin>` here does support.
-  on_disk RWLAUNCH.BIN && echo 'prog "RimWorld" app HBHOST.BIN RWLAUNCH.BIN'
+  if has_rtx_rw; then
+    echo 'prog "RimWorld" app /RTXLAUNCH.BIN rimworld-app'
+  elif on_disk RWLAUNCH.BIN; then
+    echo 'prog "RimWorld" app HBHOST.BIN RWLAUNCH.BIN'
+  fi
+  has_rtx_cp && echo 'prog "Cyberpunk 2077" app /RTXLAUNCH.BIN cp2077-app'
   for a in CONSOLE.BIN FILES.BIN; do
     on_disk "$a" && echo "prog \"$(label "$a")\" app HBHOST.BIN $a"
   done

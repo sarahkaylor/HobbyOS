@@ -175,6 +175,82 @@ do_cpdata() {
   say "built ext2 /EXT image $CPDATA_IMG ($CPDATA_SIZE) with $total_fw total fw blob(s) across [$FW_CHIPS]"
 }
 
+inj_put() { python3 "$ROOT/tools/disk_inject.py" put "$DISK_OUT" "$@"; }
+inj_mkdir() { python3 "$ROOT/tools/disk_inject.py" mkdir "$DISK_OUT" "$@"; }
+inj_cat() { python3 "$ROOT/tools/disk_inject.py" cat "$DISK_OUT" "$1" 2>/dev/null; }
+
+do_stage_desktop_apps() {
+  mkdir -p "$OUT"
+  [ -f "$DISK_OUT" ] || die "DISK_OUT not found at $DISK_OUT"
+  for cfg in toolbar menu; do
+    rm -f "$OUT/$cfg"
+    inj_cat "/ICEWM/$cfg" > "$OUT/$cfg" || : > "$OUT/$cfg"
+    if [ -n "$RW_EXPORT" ]; then
+      grep -v 'HBHOST\.BIN RWLAUNCH\.BIN' "$OUT/$cfg" > "$OUT/$cfg.clean" || true
+      mv "$OUT/$cfg.clean" "$OUT/$cfg"
+    fi
+    {
+      if [ -n "$GAME_EXPORT" ] && ! grep -q 'cp2077-app' "$OUT/$cfg"; then
+        echo 'prog "Cyberpunk 2077" app /RTXLAUNCH.BIN cp2077-app'
+      fi
+      if [ -n "$RW_EXPORT" ] && ! grep -q 'rimworld-app' "$OUT/$cfg"; then
+        echo 'prog "RimWorld" app /RTXLAUNCH.BIN rimworld-app'
+      fi
+      cat "$OUT/$cfg"
+      if ! grep -q '/RTXLAUNCH\.BIN poweroff' "$OUT/$cfg"; then
+        echo 'prog "Poweroff" app /RTXLAUNCH.BIN poweroff'
+      fi
+    } > "$OUT/$cfg.tmp"
+    mv "$OUT/$cfg.tmp" "$OUT/$cfg"
+    inj_put "$OUT/$cfg" "/ICEWM/$cfg"
+  done
+  say "staged Cyberpunk 2077, RimWorld & Poweroff IceWM desktop entries"
+}
+
+do_stage_glibc() {
+  mkdir -p "$OUT"
+  [ -f "$DISK_OUT" ] || die "DISK_OUT not found at $DISK_OUT"
+  local has_sys_glibc=0
+  if inj_cat /lib/x86_64-linux-gnu/libc.so.6 >/dev/null 2>&1 || \
+     inj_cat /usr/lib/x86_64-linux-gnu/libc.so.6 >/dev/null 2>&1; then
+    has_sys_glibc=1
+    say "detected system glibc on $DISK_OUT; preserving /lib64/ld-linux-x86-64.so.2 (skipping glibc 2.31 overlay)"
+  fi
+
+  local LDIR="$VKW/sysroot-glibc231/lib/x86_64-linux-gnu"
+  local put_args=()
+  if [ "$has_sys_glibc" -eq 0 ]; then
+    if [ -d "$LDIR" ]; then
+      put_args+=("$LDIR/ld-2.31.so" /lib64/ld-linux-x86-64.so.2)
+      for pair in "libc-2.31.so:libc.so.6" "libm-2.31.so:libm.so.6" \
+                  "libpthread-2.31.so:libpthread.so.0" "libdl-2.31.so:libdl.so.2" \
+                  "librt-2.31.so:librt.so.1" "libgcc_s.so.1:libgcc_s.so.1"; do
+        local src="${pair%%:*}" dst="${pair##*:}"
+        [ -f "$LDIR/$src" ] && put_args+=("$LDIR/$src" "/LIB64/$dst")
+      done
+    fi
+    for extra in libz.so.1 libudev.so.1 libasound.so.2 libpulse.so.0 libpulse-simple.so.0 \
+                 libnss_files.so.2 libresolv.so.2; do
+      [ -f "$EXPORT_DIR/LIB64/$extra" ] && \
+        put_args+=("$EXPORT_DIR/LIB64/$extra" "/LIB64/$extra")
+    done
+    if [ -f "$EXPORT_DIR/LIB64/libz.so.1" ]; then
+      put_args+=("$EXPORT_DIR/LIB64/libz.so.1" /lib/x86_64-linux-gnu/libz.so.1)
+    fi
+  fi
+  if [ -d "$EXPORT_DIR/CP/VK/bin" ]; then
+    for pair in "vkenum:VKENUM.ELF" "vulkaninfo:VULKANINFO.ELF" \
+                "vkcubex:VKCUBEX.ELF" "gl_probe:GLPROBE.ELF"; do
+      local src="${pair%%:*}" dst="${pair##*:}"
+      [ -f "$EXPORT_DIR/CP/VK/bin/$src" ] && \
+        put_args+=("$EXPORT_DIR/CP/VK/bin/$src" "/$dst")
+    done
+  fi
+  if [ "${#put_args[@]}" -gt 0 ]; then
+    inj_put "${put_args[@]}"
+  fi
+}
+
 do_build_launcher() {
   require_nfs_ip
   mkdir -p "$OUT"
@@ -206,9 +282,6 @@ do_build_launcher() {
   printf '%s\n' "$GAME_EXPORT" > "$OUT/RTXGAME"
   printf '%s\n' "$RW_EXPORT" > "$OUT/RTXRW"
   printf '/RTXLAUNCH.BIN %s\n' "$MODE" > "$OUT/XSTART.TXT"
-  inj_put() { python3 "$ROOT/tools/disk_inject.py" put "$DISK_OUT" "$@"; }
-  inj_mkdir() { python3 "$ROOT/tools/disk_inject.py" mkdir "$DISK_OUT" "$@"; }
-  inj_cat() { python3 "$ROOT/tools/disk_inject.py" cat "$DISK_OUT" "$1" 2>/dev/null; }
 
   inj_put \
     "$OUT/RTXLAUNCH.BIN" /RTXLAUNCH.BIN \
@@ -242,58 +315,10 @@ do_build_launcher() {
   fi
 
   if [ "$MODE" = "hbrdp" ] || [ "${RTX_DESKTOP_APPS:-0}" = "1" ]; then
-    rm -f "$OUT/toolbar" "$OUT/menu"
-    inj_cat /ICEWM/toolbar > "$OUT/toolbar" || : > "$OUT/toolbar"
-    if ! grep -q 'cp2077-app' "$OUT/toolbar"; then
-      {
-        echo 'prog "Cyberpunk 2077" app /RTXLAUNCH.BIN cp2077-app'
-        cat "$OUT/toolbar"
-        echo 'prog "Poweroff" app /RTXLAUNCH.BIN poweroff'
-      } > "$OUT/toolbar.tmp"
-      mv "$OUT/toolbar.tmp" "$OUT/toolbar"
-      inj_put "$OUT/toolbar" /ICEWM/toolbar
-    fi
-    inj_cat /ICEWM/menu > "$OUT/menu" || : > "$OUT/menu"
-    if ! grep -q 'cp2077-app' "$OUT/menu"; then
-      {
-        echo 'prog "Cyberpunk 2077" app /RTXLAUNCH.BIN cp2077-app'
-        cat "$OUT/menu"
-        echo 'prog "Poweroff" app /RTXLAUNCH.BIN poweroff'
-      } > "$OUT/menu.tmp"
-      mv "$OUT/menu.tmp" "$OUT/menu"
-      inj_put "$OUT/menu" /ICEWM/menu
-    fi
-    say "staged Cyberpunk 2077 & Poweroff IceWM desktop entries"
+    do_stage_desktop_apps
   fi
 
-  local LDIR="$VKW/sysroot-glibc231/lib/x86_64-linux-gnu"
-  local put_args=()
-  if [ -d "$LDIR" ]; then
-    put_args+=("$LDIR/ld-2.31.so" /lib64/ld-linux-x86-64.so.2)
-    for pair in "libc-2.31.so:libc.so.6" "libm-2.31.so:libm.so.6" \
-                "libpthread-2.31.so:libpthread.so.0" "libdl-2.31.so:libdl.so.2" \
-                "librt-2.31.so:librt.so.1" "libgcc_s.so.1:libgcc_s.so.1"; do
-      local src="${pair%%:*}" dst="${pair##*:}"
-      [ -f "$LDIR/$src" ] && put_args+=("$LDIR/$src" "/LIB64/$dst")
-    done
-  fi
-  for extra in libz.so.1 libudev.so.1 libasound.so.2 libpulse.so.0 libpulse-simple.so.0 \
-               libnss_files.so.2 libresolv.so.2; do
-    [ -f "$EXPORT_DIR/LIB64/$extra" ] && \
-      put_args+=("$EXPORT_DIR/LIB64/$extra" "/LIB64/$extra")
-  done
-  if [ -f "$EXPORT_DIR/LIB64/libz.so.1" ]; then
-    put_args+=("$EXPORT_DIR/LIB64/libz.so.1" /lib/x86_64-linux-gnu/libz.so.1)
-  fi
-  if [ -d "$EXPORT_DIR/CP/VK/bin" ]; then
-    for pair in "vkenum:VKENUM.ELF" "vulkaninfo:VULKANINFO.ELF" \
-                "vkcubex:VKCUBEX.ELF" "gl_probe:GLPROBE.ELF"; do
-      local src="${pair%%:*}" dst="${pair##*:}"
-      [ -f "$EXPORT_DIR/CP/VK/bin/$src" ] && \
-        put_args+=("$EXPORT_DIR/CP/VK/bin/$src" "/$dst")
-    done
-  fi
-  [ "${#put_args[@]}" -gt 0 ] && inj_put "${put_args[@]}"
+  do_stage_glibc
   say "staged $DISK_OUT with NFS_SERVER=$NFS_SERVER mode=$MODE"
 }
 
@@ -362,13 +387,15 @@ do_inject_hbrdp() {
 }
 
 case "$CMD" in
-  stage)        do_stage ;;
-  cpdata)       do_cpdata ;;
-  inject-hbrdp) do_inject_hbrdp ;;
-  build)        do_build_launcher ;;
-  export)       do_export ;;
-  boot)         do_boot_proxmox ;;
-  bench)        do_bench ;;
-  all)          do_stage; do_cpdata; do_build_launcher; do_export; do_boot_proxmox ;;
-  *)            die "unknown command '$CMD'" ;;
+  stage)              do_stage ;;
+  cpdata)             do_cpdata ;;
+  inject-hbrdp)       do_inject_hbrdp ;;
+  stage-desktop-apps) do_stage_desktop_apps ;;
+  stage-glibc)        do_stage_glibc ;;
+  build)              do_build_launcher ;;
+  export)             do_export ;;
+  boot)               do_boot_proxmox ;;
+  bench)              do_bench ;;
+  all)                do_stage; do_cpdata; do_build_launcher; do_export; do_boot_proxmox ;;
+  *)                  die "unknown command '$CMD'" ;;
 esac

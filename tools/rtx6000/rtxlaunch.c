@@ -208,7 +208,8 @@ static int check_env(char *const envp[], const char *log_label) {
   size_t eb = env_total_bytes(envp);
   int ec = 0;
   while (envp && envp[ec]) ec++;
-  if (eb > 510 || ec > 24) {
+  /* Kernel limits: HO_ENV_LEN (2048 B) and COMPAT_MAX_ENV (128 entries). */
+  if (eb > 2040 || ec > 128) {
     char msg[128];
     snprintf(msg, sizeof(msg), "env overflow (%zu B, %d vars) for %s",
              eb, ec, log_label);
@@ -216,6 +217,67 @@ static int check_env(char *const envp[], const char *log_label) {
     return -1;
   }
   return 0;
+}
+
+static int is_debian_rootfs(void) {
+  return file_exists("/lib/x86_64-linux-gnu/libc.so.6") ||
+         file_exists("/usr/lib/x86_64-linux-gnu/libc.so.6");
+}
+
+static int find_rimworld_bin(char *bin_out, size_t bin_sz,
+                             char *dir_out, size_t dir_sz) {
+  static const char *const dirs[] = {
+    "/NFS",
+    "/EXT/rimworld",
+    "/EXT/rw",
+    "/GAMES/RIMWORLD",
+    "/opt/rimworld",
+    NULL
+  };
+  static const char *const names[] = {
+    "RimWorldLinux",
+    "RimWorldLinux.x86_64",
+    NULL
+  };
+  for (int i = 0; dirs[i]; i++) {
+    for (int j = 0; names[j]; j++) {
+      char cand[192];
+      snprintf(cand, sizeof(cand), "%s/%s", dirs[i], names[j]);
+      if (file_exists(cand)) {
+        if (bin_out && bin_sz > 0)
+          snprintf(bin_out, bin_sz, "%s", cand);
+        if (dir_out && dir_sz > 0)
+          snprintf(dir_out, dir_sz, "%s", dirs[i]);
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+static void ld_append_dir(char *buf, size_t cap, const char *dir) {
+  if (!buf || !dir || !dir[0])
+    return;
+  const char *eq = strchr(buf, '=');
+  const char *vals = eq ? eq + 1 : buf;
+  size_t dl = strlen(dir);
+  const char *p = vals;
+  while (*p) {
+    const char *c = strchr(p, ':');
+    size_t cl = c ? (size_t)(c - p) : strlen(p);
+    if (cl == dl && memcmp(p, dir, dl) == 0)
+      return;
+    if (!c)
+      break;
+    p = c + 1;
+  }
+  size_t cur = strlen(buf);
+  int need_colon = (vals[0] != '\0');
+  if (cur + (size_t)need_colon + dl + 1 >= cap)
+    return;
+  if (need_colon)
+    buf[cur++] = ':';
+  memcpy(buf + cur, dir, dl + 1);
 }
 
 static int run_wait(const char *path, char *const argv[], char *const envp[],
@@ -427,62 +489,131 @@ static void dump_tail_log(const char *path, const char *tag) {
   close(fd);
 }
 
+static void bind_mono_file_if_missing(const char *mono_dir, const char *soname) {
+  char dst[128], src[192];
+  snprintf(dst, sizeof(dst), "/usr/lib/%s", soname);
+  snprintf(src, sizeof(src), "%s/%s", mono_dir, soname);
+  if (!file_exists(dst) && file_exists(src))
+    vfs_bind(dst, src);
+}
+
 static int run_rimworld(void) {
-  const char *rw = file_exists("/NFS/RimWorldLinux") ? "/NFS/RimWorldLinux"
-                 : file_exists("/NFS/RimWorldLinux.x86_64") ? "/NFS/RimWorldLinux.x86_64"
-                 : NULL;
-  if (!rw) {
-    log_line("RIMWORLD", "/NFS/RimWorldLinux not found");
+  char rw_bin[192], rw_dir[128];
+  if (!find_rimworld_bin(rw_bin, sizeof(rw_bin), rw_dir, sizeof(rw_dir))) {
+    log_line("RIMWORLD", "RimWorldLinux not found under /NFS or local /EXT/rimworld");
     return -1;
   }
-  mkdir("/EXT/rwhome");
-  mkdir("/EXT/rwhome/.config");
-  mkdir("/EXT/rwhome/.config/unity3d");
+  const int has_ext = file_exists("/EXT");
+  const char *home_dir = has_ext ? "/EXT/rwhome" : "/RW_HOME";
+  const char *log_path = has_ext ? "/EXT/Player.log" : "/RW_HOME/Player.log";
+  char cfg_dir[96], unity_dir[128];
+  snprintf(cfg_dir, sizeof(cfg_dir), "%s/.config", home_dir);
+  snprintf(unity_dir, sizeof(unity_dir), "%s/.config/unity3d", home_dir);
+  mkdir(home_dir);
+  mkdir(cfg_dir);
+  mkdir(unity_dir);
+
+  const int debian = is_debian_rootfs();
   const int have_rwdso = file_exists("/EXT/rwdso/UnityPlayer.so");
+  char rw_mono_dir[192], rw_plugins_dir[192];
+  snprintf(rw_mono_dir, sizeof(rw_mono_dir),
+           "%s/RimWorldLinux_Data/MonoBleedingEdge/x86_64", rw_dir);
+  snprintf(rw_plugins_dir, sizeof(rw_plugins_dir),
+           "%s/RimWorldLinux_Data/Plugins", rw_dir);
   const char *mono_dir = file_exists("/EXT/rwdso/libmono-native.so")
                            ? "/EXT/rwdso"
-                           : "/NFS/RimWorldLinux_Data/MonoBleedingEdge/x86_64";
-  /* Never over-mount /usr/lib on a full Debian rootfs; LD_LIBRARY_PATH covers mono_dir. */
-  if (!file_exists("/usr/lib/x86_64-linux-gnu") &&
-      !file_exists("/usr/lib/libmono-native.so") && file_exists(mono_dir))
-    vfs_bind("/usr/lib", mono_dir);
-  if (file_exists("/EXT/rwmanaged"))
-    vfs_bind("/NFS/RimWorldLinux_Data/Managed", "/EXT/rwmanaged");
-  chdir("/NFS");
+                           : rw_mono_dir;
 
-  char e_up[64], e_dso[80];
-  snprintf(e_up, sizeof(e_up), "RW_UNITYPLAYER=%s",
-           have_rwdso ? "/EXT/rwdso/UnityPlayer.so" : "/NFS/UnityPlayer.so");
-  snprintf(e_dso, sizeof(e_dso), "RW_DSO_DIR=%s",
-           have_rwdso ? "/EXT/rwdso" : "/NFS/RimWorldLinux_Data/MonoBleedingEdge/x86_64");
-  /* Real CP/X11 libs MUST precede /LIB64 so Zink Kopper gets libxcb+X11-xcb
-   * instead of xcompat's pipe shim, speaking directly to XHOBBY on :0.
-   * Keep strictly under HO_ENV_LEN (512 B) / 24 vars. */
+  /* Mono's dllmap resolves System.Native / MonoPosixHelper via the absolute
+   * path $mono_libdir/libmono-native.so (/usr/lib/../lib/...), for which glibc
+   * dlopen() ignores LD_LIBRARY_PATH. On Debian 13, bind only those specific
+   * Mono DSOs so /usr/lib/x86_64-linux-gnu stays untouched; on minimal glibc
+   * 2.31 disks, bind /usr/lib -> mono_dir as before. */
+  if (debian) {
+    bind_mono_file_if_missing(mono_dir, "libmono-native.so");
+    bind_mono_file_if_missing(mono_dir, "libMonoPosixHelper.so");
+  } else if (!file_exists("/usr/lib/libmono-native.so") && file_exists(mono_dir)) {
+    vfs_bind("/usr/lib", mono_dir);
+  }
+  if (strcmp(rw_dir, "/NFS") == 0 && file_exists("/EXT/rwmanaged"))
+    vfs_bind("/NFS/RimWorldLinux_Data/Managed", "/EXT/rwmanaged");
+  chdir(rw_dir);
+
+  char e_ld[512];
+  snprintf(e_ld, sizeof(e_ld), "LD_LIBRARY_PATH=");
+  /* Real CP/X11 & CP/VK libs MUST precede /LIB64 so Zink Kopper gets real
+   * libxcb+X11-xcb instead of xcompat's pipe shim, speaking directly to
+   * XHOBBY on :0. On Debian 13 (glibc 2.41), never include glibc 2.31 /LIB64. */
+  if (file_exists("/CP/X11/lib/libX11.so.6"))
+    ld_append_dir(e_ld, sizeof(e_ld), "/CP/X11/lib");
+  if (file_exists("/CP/VK/lib/libGL.so.1"))
+    ld_append_dir(e_ld, sizeof(e_ld), "/CP/VK/lib");
+  if (have_rwdso)
+    ld_append_dir(e_ld, sizeof(e_ld), "/EXT/rwdso");
+  if (!debian) {
+    if (file_exists("/LIB64/libc.so.6"))
+      ld_append_dir(e_ld, sizeof(e_ld), "/LIB64");
+    if (file_exists("/CP/LIB64/libc.so.6"))
+      ld_append_dir(e_ld, sizeof(e_ld), "/CP/LIB64");
+  }
+  ld_append_dir(e_ld, sizeof(e_ld), rw_mono_dir);
+  ld_append_dir(e_ld, sizeof(e_ld), rw_plugins_dir);
+  ld_append_dir(e_ld, sizeof(e_ld), rw_dir);
+  if (debian) {
+    ld_append_dir(e_ld, sizeof(e_ld), "/lib/x86_64-linux-gnu");
+    ld_append_dir(e_ld, sizeof(e_ld), "/usr/lib/x86_64-linux-gnu");
+  }
+
+  const char *vk_icd = pick_first("/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json",
+                                  "/usr/local/share/vulkan/icd.d/nouveau_icd.x86_64.json");
+  if (!vk_icd)
+    vk_icd = file_exists("/usr/share/vulkan/icd.d/nouveau_icd.x86_64.json")
+               ? "/usr/share/vulkan/icd.d/nouveau_icd.x86_64.json"
+               : "/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json";
+  const char *dri_dir = (file_exists("/CP/VK/lib/libGL.so.1") && file_exists("/CP/VK/lib/dri"))
+                          ? "/CP/VK/lib/dri"
+                          : (file_exists("/usr/lib/x86_64-linux-gnu/dri")
+                               ? "/usr/lib/x86_64-linux-gnu/dri"
+                               : "/CP/VK/lib/dri");
+
+  char e_icd[128], e_dri[128], e_up[192], e_dso[224], e_home[96];
+  snprintf(e_icd, sizeof(e_icd), "VK_ICD_FILENAMES=%s", vk_icd);
+  snprintf(e_dri, sizeof(e_dri), "LIBGL_DRIVERS_PATH=%s", dri_dir);
+  if (have_rwdso)
+    snprintf(e_up, sizeof(e_up), "RW_UNITYPLAYER=/EXT/rwdso/UnityPlayer.so");
+  else
+    snprintf(e_up, sizeof(e_up), "RW_UNITYPLAYER=%s/UnityPlayer.so", rw_dir);
+  snprintf(e_dso, sizeof(e_dso), "RW_DSO_DIR=%s", have_rwdso ? "/EXT/rwdso" : rw_mono_dir);
+  snprintf(e_home, sizeof(e_home), "HOME=%s", home_dir);
+
   char *rw_env[] = {
     "DISPLAY=:0",
-    "LD_LIBRARY_PATH=/CP/X11/lib:/CP/VK/lib:/NFS/RimWorldLinux_Data/MonoBleedingEdge/x86_64:/NFS/RimWorldLinux_Data/Plugins:/NFS",
-    "VK_ICD_FILENAMES=/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json",
+    e_ld,
+    e_icd,
     "MESA_LOADER_DRIVER_OVERRIDE=zink",
-    "LIBGL_DRIVERS_PATH=/CP/VK/lib/dri",
+    e_dri,
     "vblank_mode=0",
     "MESA_VK_WSI_PRESENT_MODE=immediate",
     "SDL_VIDEODRIVER=x11",
     "DBUS_SESSION_BUS_ADDRESS=:",
     "LC_ALL=C",
+    /* Prevent AD-9 rwmain from preloading /LIB64/libX11.so.6 (xcompat shim)
+     * over real /CP/X11/lib/libX11.so.6 or Debian system libX11. */
+    "RW_PRELOAD_GLOBAL=0",
     e_up,
     e_dso,
-    "HOME=/EXT/rwhome",
+    e_home,
     NULL
   };
   char *av[] = {
-    (char *)rw,
+    rw_bin,
     "-screen-fullscreen", "1",
     "-force-glcore",
-    "-logFile", "/EXT/Player.log",
+    "-logFile", (char *)log_path,
     NULL
   };
-  int rc = run_wait(rw, av, rw_env, "RimWorld");
-  dump_tail_log("/EXT/Player.log", "RW_PLAYER_LOG");
+  int rc = run_wait(rw_bin, av, rw_env, "RimWorld");
+  dump_tail_log(log_path, "RW_PLAYER_LOG");
   return rc;
 }
 
@@ -561,6 +692,7 @@ static int run_chrome(void) {
   char *ch_env[] = {
     "DISPLAY=:0",
     "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "LD_LIBRARY_PATH=/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu",
     "HOME=/home/hobby",
     "USER=hobby",
     "XDG_RUNTIME_DIR=/run/user/1000",
@@ -736,11 +868,22 @@ int main(int argc, char **argv) {
   resolve_export_path("/RTXGAME", RTX_EXPORT_GAME, export_game, sizeof(export_game));
   resolve_export_path("/RTXRW", RTX_EXPORT_RW, export_rw, sizeof(export_rw));
 
-  int need_cp = !file_exists("/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json") &&
-                !file_exists("/CP/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json");
-  int need_game = export_game[0] && !file_exists("/GAME/bin/x64/Cyberpunk2077.exe");
-  int need_rw = export_rw[0] && !file_exists("/NFS/RimWorldLinux") &&
-                !file_exists("/NFS/RimWorldLinux.x86_64");
+  int want_game = (strcmp(mode, "cp2077") == 0 ||
+                   strcmp(mode, "cp2077-app") == 0 ||
+                   strcmp(mode, "all") == 0);
+  int want_rw = (strcmp(mode, "rimworld") == 0 ||
+                 strcmp(mode, "rimworld-app") == 0 ||
+                 strcmp(mode, "all") == 0);
+  int debian = is_debian_rootfs();
+  int has_cp = file_exists("/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json") ||
+               file_exists("/CP/CP/VK/share/vulkan/icd.d/nouveau_icd.x86_64.json");
+  int has_sys_vk = debian &&
+                   (file_exists("/usr/local/share/vulkan/icd.d/nouveau_icd.x86_64.json") ||
+                    file_exists("/usr/share/vulkan/icd.d/nouveau_icd.x86_64.json"));
+  int rw_only = (strcmp(mode, "rimworld") == 0 || strcmp(mode, "rimworld-app") == 0);
+  int need_cp = !has_cp && !(rw_only && has_sys_vk);
+  int need_game = want_game && export_game[0] && !file_exists("/GAME/bin/x64/Cyberpunk2077.exe");
+  int need_rw = want_rw && export_rw[0] && !find_rimworld_bin(NULL, 0, NULL, 0);
 
   if (need_cp || need_game || need_rw) {
     if (resolve_nfs_ip() != 0) {
@@ -749,7 +892,7 @@ int main(int argc, char **argv) {
           maybe_auto_poweroff();
         return 1;
       }
-      log_line("NFS", "resolve failed; continuing with local /CP");
+      log_line("NFS", "resolve failed; continuing with local files");
     } else {
       log_line("NFS", g_nfs_ip);
       if (need_cp) {
@@ -766,10 +909,7 @@ int main(int argc, char **argv) {
     }
   }
 
-  /* Keep vfs_bind strictly within HobbyOS's 4-entry table:
-   * 1-2: /CP/VK & /CP/X11 (for hardcoded RPATH & ICD library_path)
-   * 3:   /LIB64 if missing from root FAT disk
-   * (Slot 4 reserved for RimWorld /NFS/RimWorldLinux_Data/Managed) */
+  /* Bind nested /CP subdirs when staging export exposes /CP/CP/{VK,X11}. */
   if (!file_exists("/CP/VK/lib/libvulkan_nouveau.so") &&
       file_exists("/CP/CP/VK/lib/libvulkan_nouveau.so")) {
     vfs_bind("/CP/VK", "/CP/CP/VK");
@@ -778,7 +918,10 @@ int main(int argc, char **argv) {
       file_exists("/CP/CP/X11/lib/libX11.so.6")) {
     vfs_bind("/CP/X11", "/CP/CP/X11");
   }
-  if (!file_exists("/LIB64/libc.so.6")) {
+  /* Never bind glibc 2.31 /LIB64 onto a Debian 13 (glibc 2.41) rootfs: doing
+   * so globally poisons Linux processes whose default LD_LIBRARY_PATH falls
+   * back to /LIB64. */
+  if (!debian && !file_exists("/LIB64/libc.so.6")) {
     if (file_exists("/EXT/lib64/libc.so.6"))
       vfs_bind("/LIB64", "/EXT/lib64");
     else if (!bound_cp_local && file_exists("/CP/LIB64/libc.so.6"))
@@ -827,8 +970,7 @@ int main(int argc, char **argv) {
     rc = run_chrome();
   } else if (strcmp(mode, "all") == 0) {
     rc = run_probes();
-    if (rc == 0 && (file_exists("/NFS/RimWorldLinux") ||
-                    file_exists("/NFS/RimWorldLinux.x86_64")))
+    if (rc == 0 && find_rimworld_bin(NULL, 0, NULL, 0))
       rc = run_rimworld();
     if (rc == 0 && file_exists("/GAME/bin/x64/Cyberpunk2077.exe"))
       rc = run_cp2077();

@@ -163,6 +163,55 @@ static void test_table_bound(void) {
   expect_translate("/NFS/OVERFLOW/f", 0, 0, "the refused bind does nothing");
 }
 
+static void test_idempotent_duplicate_add(void) {
+  vfs_bind_reset();
+  for (int i = 0; i < 10; i++) {
+    CHECK(vfs_bind_add("/NFS/RimWorldLinux_Data/Managed", "/EXT/rwmanaged") == 0,
+          "re-registering an identical (from, to) bind is idempotent");
+  }
+  CHECK(vfs_bind_count() == 1,
+        "identical re-registration does not consume extra table slots");
+  expect_translate("/NFS/RimWorldLinux_Data/Managed/mscorlib.dll",
+                   "/EXT/rwmanaged/mscorlib.dll", 1,
+                   "deduplicated bind still translates");
+}
+
+static void test_conflicting_same_from_refused(void) {
+  vfs_bind_reset();
+  CHECK(vfs_bind_add("/NFS/A", "/FA") == 0, "register initial /NFS/A -> /FA");
+  CHECK(vfs_bind_add("/NFS/A", "/FB") == -2,
+        "conflicting target for existing from is refused");
+  CHECK(vfs_bind_count() == 1, "conflicting bind does not consume a slot");
+  expect_translate("/NFS/A/x", "/FA/x", 1, "original binding remains intact");
+}
+
+static void test_rtx_debian13_slot_budget(void) {
+  vfs_bind_reset();
+  CHECK(vfs_bind_add("/CP", "/EXT/cp") == 0, "slot 1: /CP -> /EXT/cp");
+  CHECK(vfs_bind_add("/GAME", "/EXT/game") == 0, "slot 2: /GAME -> /EXT/game");
+  CHECK(vfs_bind_add("/LIB64", "/EXT/lib64") == 0, "slot 3: /LIB64 -> /EXT/lib64");
+  CHECK(vfs_bind_add("/NFS/RimWorldLinux_Data/Managed", "/EXT/rwmanaged") == 0,
+        "slot 4: Managed -> /EXT/rwmanaged");
+  CHECK(vfs_bind_add("/usr/lib/libmono-native.so",
+                     "/EXT/rwdso/libmono-native.so") == 0,
+        "slot 5: targeted Mono libmono-native.so file bind fits");
+  CHECK(vfs_bind_add("/usr/lib/libMonoPosixHelper.so",
+                     "/EXT/rwdso/libMonoPosixHelper.so") == 0,
+        "slot 6: targeted Mono libMonoPosixHelper.so file bind fits");
+  CHECK(vfs_bind_count() == 6, "all 6 RTX + RimWorld binds are active");
+
+  expect_translate("/usr/lib/libmono-native.so",
+                   "/EXT/rwdso/libmono-native.so", 1,
+                   "Mono System.Native resolves through targeted file bind");
+  expect_translate("/usr/lib/libMonoPosixHelper.so",
+                   "/EXT/rwdso/libMonoPosixHelper.so", 1,
+                   "MonoPosixHelper resolves through targeted file bind");
+  expect_translate("/usr/lib/x86_64-linux-gnu/libc.so.6", 0, 0,
+                   "Debian /usr/lib/x86_64-linux-gnu is untouched");
+  expect_translate("/usr/lib/libmono-native.so.bak", 0, 0,
+                   "component boundary protects sibling filenames");
+}
+
 static void test_no_truncation(void) {
   vfs_bind_reset();
   const char *to = "/FAT-TARGET-WITH-A-LONG-NAME";
@@ -195,6 +244,9 @@ int main(void) {
   test_chains_are_refused();
   test_malformed_paths();
   test_table_bound();
+  test_idempotent_duplicate_add();
+  test_conflicting_same_from_refused();
+  test_rtx_debian13_slot_budget();
   test_no_truncation();
 
   printf("vfs_bind: %d checks, %d failures\n", checks, failures);

@@ -44,6 +44,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include "rwmain_preload.h"
 
 #ifndef RW_UNITYPLAYER_DEFAULT
 #define RW_UNITYPLAYER_DEFAULT "/RWDSO/UnityPlayer.so"
@@ -72,13 +73,14 @@ static void rw_mods_collect(void);
  */
 void *dlsym(void *handle, const char *name) {
   if (!next_dlsym) {
-    void *(*real_dlvsym)(void *, const char *, const char *) =
-        (void *(*)(void *, const char *, const char *))
-            dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
-    next_dlsym = real_dlvsym
-                     ? (void *(*)(void *, const char *))real_dlvsym(
-                           RTLD_NEXT, "dlsym", "GLIBC_2.2.5")
-                     : 0;
+    /* Resolve glibc's real dlsym via dlvsym without recursing into ourselves.
+     * Support both pinned glibc 2.31 (GLIBC_2.2.5) and Debian 13 glibc 2.41
+     * (GLIBC_2.34). */
+    next_dlsym = (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym",
+                                                         "GLIBC_2.2.5");
+    if (!next_dlsym)
+      next_dlsym = (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym",
+                                                           "GLIBC_2.34");
     if (!next_dlsym) {
       fprintf(stderr, "[RWMAIN] FATAL: cannot resolve the real dlsym\n");
       return 0;
@@ -1402,6 +1404,14 @@ static void preload_gl_deps(void) {
       fprintf(stderr, "[RWMAIN] preload %s -> %s\n", p, h ? "ok" : "FAILED");
       p = comma ? comma + 1 : 0;
     }
+    return;
+  }
+  /* Never hijack real X11 + Zink/NVK (or Debian 13 system X11) with the legacy
+   * /LIB64 xcompat ESC-pipe shim when running against XHOBBY/Kopper. */
+  if (rwmain_should_skip_xcompat_preload(
+          env, getenv("MESA_LOADER_DRIVER_OVERRIDE"), getenv("LD_LIBRARY_PATH"),
+          access("/usr/lib/x86_64-linux-gnu/libX11.so.6", R_OK) == 0)) {
+    fprintf(stderr, "[RWMAIN] skipping /LIB64 xcompat preload (real X11/Zink active)\n");
     return;
   }
   for (int i = 0; defaults[i]; i++) {
