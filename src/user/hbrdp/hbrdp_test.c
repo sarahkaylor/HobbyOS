@@ -4,6 +4,7 @@
 #include "auth.h"
 #include "capture.h"
 #include "enc.h"
+#include "hbrdp_dev.h"
 #include "http_ws.h"
 #include "proto.h"
 #include "tls.h"
@@ -1244,6 +1245,119 @@ static int test_http_ws_hardening(void) {
     for (int i = 0; i < 40 && hbrdp_srv_active_conns(srv) > 0; i++)
       usleep(25000);
     CHECK(hbrdp_srv_active_conns(srv) == 0, "active_conns returned to 0 after TLS burst");
+  }
+
+  /* 6. Partial MJPEG drop coherence (Root Cause C) + CE wait-flag preference */
+  {
+    CHECK(hbrdp_cap_select_wait_flags(HBRDP_KCAP_GPU_CE_DMA | HBRDP_KCAP_ZC_BO,
+                                      0, 0, 0) == HBRDP_WAIT_F_PREFER_CE,
+          "capture wait_flags prefer CE over live ZC BO");
+    CHECK(hbrdp_cap_select_wait_flags(HBRDP_KCAP_DIRTY_RECTS, 0, 0, 0) == 0u,
+          "capture wait_flags stay 0 without ZC/CE kcap");
+
+    uint8_t rxbuf[65536];
+    size_t rxlen = 0;
+    int fd_mj = ws_handshake_loopback(http_port, sid, rxbuf, sizeof(rxbuf), &rxlen);
+    CHECK(fd_mj >= 0, "mjpeg partial tear ws handshake");
+    struct hbrdp_c2s_hello hello = {
+      .type = HBRDP_C2S_CLIENT_HELLO,
+      .pref_codec = HBRDP_CODEC_MJPEG_SLICES,
+      .target_fps = 60,
+      .max_bitrate_mbps = 10,
+      .caps = HBRDP_CAP_DIRTY_RECTS,
+    };
+    CHECK(ws_send_masked_ctrl_or_bin(fd_mj, 0x02, (const uint8_t *)&hello, sizeof(hello)) == 0,
+          "send hello mjpeg dirty");
+    usleep(40000);
+
+    uint8_t pl[32768];
+    uint8_t canvas[32];
+    memset(canvas, 0, sizeof(canvas));
+    uint32_t canvas_fid = 0;
+    uint32_t torn = 0;
+    uint32_t rx_video = 0;
+
+    for (uint32_t f = 1u; f <= 180u; f++) {
+      int all_p = 0, need_f = 0;
+      hbrdp_srv_mjpeg_dirty_mode(srv, &all_p, &need_f);
+      int partial = (f > 1u && all_p && !need_f);
+      int burst = (f >= 10u && (f % 15u) == 0u);
+      int nsend = burst ? 3 : 1;
+      for (int k = 0; k < nsend && f + (uint32_t)k <= 180u; k++) {
+        uint32_t fid = f + (uint32_t)k;
+        int is_p = (k > 0) ? 1 : partial;
+        memset(pl, 0, sizeof(pl));
+        pl[0] = is_p ? 2u : 1u;
+        pl[1] = (uint8_t)((fid - 1u) & 31u);
+        pl[2] = (uint8_t)(fid & 31u);
+        memcpy(pl + 4, &fid, 4);
+        uint32_t base = is_p ? (fid - 1u) : 0u;
+        memcpy(pl + 8, &base, 4);
+        hbrdp_srv_broadcast_frame(srv, HBRDP_CODEC_MJPEG_SLICES,
+                                  is_p ? HBRDP_FLAG_PARTIAL : HBRDP_FLAG_KEYFRAME,
+                                  fid, 640, 360, now_us(), pl, sizeof(pl));
+      }
+      if (burst) f += 2u;
+
+      struct pollfd pfd = { .fd = fd_mj, .events = POLLIN };
+      while (poll(&pfd, 1, 10) > 0) {
+        if (rxlen >= sizeof(rxbuf)) break;
+        ssize_t r = recv(fd_mj, rxbuf + rxlen, sizeof(rxbuf) - rxlen, 0);
+        if (r <= 0) break;
+        rxlen += (size_t)r;
+        size_t pos = 0;
+        while (pos + 2 <= rxlen) {
+          uint8_t op = rxbuf[pos] & 0x0Fu;
+          uint64_t plen = rxbuf[pos + 1] & 0x7Fu;
+          size_t hlen = 2;
+          if (plen == 126) {
+            if (pos + 4 > rxlen) break;
+            plen = ((uint64_t)rxbuf[pos + 2] << 8) | rxbuf[pos + 3];
+            hlen = 4;
+          } else if (plen == 127) {
+            if (pos + 10 > rxlen) break;
+            plen = 0;
+            for (int b = 0; b < 8; b++) plen = (plen << 8) | rxbuf[pos + 2 + b];
+            hlen = 10;
+          }
+          if (pos + hlen + plen > rxlen) break;
+          if (op == 0x02 && plen >= sizeof(struct hbrdp_ws_hdr) + 12) {
+            struct hbrdp_ws_hdr wh;
+            memcpy(&wh, rxbuf + pos + hlen, sizeof(wh));
+            if (wh.type == HBRDP_MSG_VIDEO_FRAME &&
+                wh.codec == HBRDP_CODEC_MJPEG_SLICES) {
+              const uint8_t *vp = rxbuf + pos + hlen + sizeof(wh);
+              uint32_t fid = 0, base = 0;
+              memcpy(&fid, vp + 4, 4);
+              memcpy(&base, vp + 8, 4);
+              if (wh.flags & HBRDP_FLAG_PARTIAL) {
+                if (base != canvas_fid) torn++;
+                canvas[vp[1] & 31u] = 0;
+                canvas[vp[2] & 31u] = 1;
+              } else {
+                memset(canvas, 0, sizeof(canvas));
+                canvas[vp[2] & 31u] = 1;
+              }
+              canvas_fid = fid;
+              rx_video++;
+              uint32_t pop = 0;
+              for (int c_i = 0; c_i < 32; c_i++) pop += canvas[c_i];
+              if (pop != 1u || canvas[vp[2] & 31u] != 1u) torn++;
+            }
+          }
+          pos += hlen + (size_t)plen;
+        }
+        if (pos > 0) {
+          memmove(rxbuf, rxbuf + pos, rxlen - pos);
+          rxlen -= pos;
+        }
+      }
+    }
+    close(fd_mj);
+    for (int i = 0; i < 40 && hbrdp_srv_num_clients(srv) > 0; i++)
+      usleep(25000);
+    CHECK(rx_video >= 30u, "mjpeg partial tear test delivered frames");
+    CHECK(torn == 0u, "zero torn/orphaned partial MJPEG frames delivered");
   }
 
   hbrdp_srv_stop(srv);

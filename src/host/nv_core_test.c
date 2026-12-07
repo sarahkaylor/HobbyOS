@@ -1208,6 +1208,192 @@ static void test_rtx6000_ada_ecc_and_dmabuf_abi(void) {
   printf("[PASS] test_rtx6000_ada_ecc_and_dmabuf_abi\n");
 }
 
+static void test_present_hbrdp_capture_mode_no_live_zc(void) {
+  /* Exhaustively check all 32 combinations: live-swapchain ZC BO export must
+   * NEVER be selected (prevents Root Cause A mid-scan overwrite tearing). */
+  for (int gart = 0; gart <= 1; gart++) {
+    for (int zc = 0; zc <= 1; zc++) {
+      for (int pref_ce = 0; pref_ce <= 1; pref_ce++) {
+        for (int pinned = 0; pinned <= 1; pinned++) {
+          for (int ce_avail = 0; ce_avail <= 1; ce_avail++) {
+            int mode = nv_present_select_capture_mode(
+                gart, zc, pref_ce, pinned, ce_avail);
+            assert(mode != NV_PRESENT_CAP_ZC_BO);
+            if (ce_avail)
+              assert(mode == NV_PRESENT_CAP_CE_SLOT);
+            else if (gart)
+              assert(mode == NV_PRESENT_CAP_CPU_SLOT);
+            else
+              assert(mode == NV_PRESENT_CAP_NONE);
+          }
+        }
+      }
+    }
+  }
+  printf("[PASS] test_present_hbrdp_capture_mode_no_live_zc\n");
+}
+
+static void test_dmabuf_sync_fence_tear_free(void) {
+  assert(nv_sync_init() == 0);
+  uint32_t live0 = nv_sync_bo_fence_live_count();
+
+  struct nv_syncobj_table *tbl = nv_syncobj_table_create();
+  assert(tbl != 0);
+  uint32_t h = 0;
+  assert(nv_sync_ioctl_create(tbl, 0, &h) == 0);
+
+  constexpr uint32_t W = 256U;
+  constexpr uint32_t H = 64U;
+  constexpr uint32_t BAR_W = 16U;
+  constexpr uint32_t FRAMES = 150U;
+  uint32_t *prime_bo = (uint32_t *)calloc((size_t)W * H, sizeof(uint32_t));
+  assert(prime_bo != 0);
+
+  int32_t bo_write_fence = 0;
+  int32_t bo_read_fence = 0;
+  uint32_t torn_detected_midblit = 0;
+  uint32_t torn_after_sync = 0;
+
+  /* Seed frame 0 into PRIME BO */
+  for (uint32_t y = 0; y < H; y++) {
+    for (uint32_t x = 0; x < W; x++)
+      prime_bo[y * W + x] = 0xFF000000U;
+  }
+
+  for (uint32_t f = 1U; f <= FRAMES; f++) {
+    uint64_t sem_va = 0, sem_tgt = 0;
+    uint32_t sem_slot = 0;
+    assert(nv_sync_alloc_sem_seq(&sem_va, &sem_slot, &sem_tgt) == 0);
+    assert(nv_sync_attach_fences_batch(tbl, &h, 0, 1U, sem_slot, sem_tgt, 1) == 0);
+
+    int sfd_in = -1;
+    assert(nv_sync_ioctl_handle_to_fd(
+               0, tbl, h, NV_DRM_SYNCOBJ_HANDLE_TO_FD_EXPORT_SYNC_FILE, 0ULL,
+               &sfd_in) == 0);
+    assert(nv_sync_fence_slot_import(0, sfd_in, &bo_write_fence) == 0);
+    /* Mesa closes its temporary sync_file immediately after IMPORT_SYNC_FILE;
+     * BO fence must remain live so MSI IRQs still wake PRIME poll()ers! */
+    nv_sync_host_close_fd(sfd_in);
+    assert(nv_sync_bo_fence_live_count() == live0 + 1U);
+
+    /* GPU async blit writes ONLY the top half (rows 0..H/2-1) so far. */
+    uint32_t bar_x = 1U + ((f * 7U) % (W - BAR_W - 2U));
+    uint32_t bg_px = 0xFF000000U | ((f & 0xFFFU) << 12) | (bar_x & 0xFFFU);
+    uint32_t bar_px = 0xFFF00000U | (f & 0xFFFFFU);
+    for (uint32_t y = 0; y < H / 2U; y++) {
+      for (uint32_t x = 0; x < W; x++)
+        prime_bo[y * W + x] = (x >= bar_x && x < bar_x + BAR_W) ? bar_px : bg_px;
+    }
+
+    /* Confirm buffer is mid-blit torn right now (top=frame f, bottom=frame f-1). */
+    if (prime_bo[0] != prime_bo[(H - 1U) * W])
+      torn_detected_midblit++;
+
+    /* Unsignaled write fence MUST block both poll(POLLIN), DMA_BUF_SYNC, and
+     * EXPORT_SYNC_FILE readers! */
+    assert(nv_sync_fence_slot_is_signaled(&bo_write_fence, 0, 0) == 0);
+    assert(nv_sync_fence_slot_wait(0, &bo_write_fence, 0, 0, 0ULL) == -ETIME);
+
+    int sfd_exp = -1;
+    assert(nv_sync_fence_slot_export(0, &bo_write_fence, &bo_read_fence, 0,
+                                     &sfd_exp) == 0);
+    int er = -1, ew = 0, ee = 0;
+    nv_sync_host_poll_fd(sfd_exp, &er, &ew, &ee);
+    assert(er == 0);
+
+    /* GPU finishes bottom half (rows H/2..H-1) and releases HW semaphore. */
+    for (uint32_t y = H / 2U; y < H; y++) {
+      for (uint32_t x = 0; x < W; x++)
+        prime_bo[y * W + x] = (x >= bar_x && x < bar_x + BAR_W) ? bar_px : bg_px;
+    }
+    nv_sync_write_sem(sem_slot, sem_tgt);
+
+    /* Fence is now signaled: poll/wait/export all unblock and auto-retire. */
+    assert(nv_sync_fence_slot_is_signaled(&bo_write_fence, 0, 0) == 1);
+    assert(nv_sync_fence_slot_wait(0, &bo_write_fence, 0, 0, 0ULL) == 0);
+    assert(nv_sync_bo_fence_live_count() == live0);
+    nv_sync_host_poll_fd(sfd_exp, &er, &ew, &ee);
+    assert(er == 1);
+    nv_sync_host_close_fd(sfd_exp);
+
+    /* CPU CopyArea scan across all rows must see 0 torn frames. */
+    uint32_t top_tag = prime_bo[0];
+    for (uint32_t y = 0; y < H; y++) {
+      const uint32_t *row = prime_bo + (size_t)y * W;
+      if (row[0] != top_tag || row[bar_x] != bar_px ||
+          row[bar_x + BAR_W - 1U] != bar_px) {
+        torn_after_sync++;
+        break;
+      }
+    }
+  }
+  assert(torn_detected_midblit == FRAMES);
+  assert(torn_after_sync == 0U);
+
+  /* Verify DMA_BUF_SYNC_READ vs DMA_BUF_SYNC_WRITE separation. */
+  {
+    uint64_t sva = 0, stgt = 0;
+    uint32_t sslot = 0;
+    assert(nv_sync_alloc_sem_seq(&sva, &sslot, &stgt) == 0);
+    assert(nv_sync_attach_fences_batch(tbl, &h, 0, 1U, sslot, stgt, 1) == 0);
+    int rfd = -1;
+    assert(nv_sync_ioctl_handle_to_fd(
+               0, tbl, h, NV_DRM_SYNCOBJ_HANDLE_TO_FD_EXPORT_SYNC_FILE, 0ULL,
+               &rfd) == 0);
+    assert(nv_sync_fence_slot_import(0, rfd, &bo_read_fence) == 0);
+    nv_sync_host_close_fd(rfd);
+    assert(nv_sync_bo_fence_live_count() == live0 + 1U);
+
+    /* Readers (check_read=0) proceed; writers (check_read=1) wait for read fence. */
+    assert(nv_sync_fence_slot_is_signaled(&bo_write_fence, &bo_read_fence, 0) == 1);
+    assert(nv_sync_fence_slot_is_signaled(&bo_write_fence, &bo_read_fence, 1) == 0);
+
+    int exp_r = -1, exp_w = -1;
+    assert(nv_sync_fence_slot_export(0, &bo_write_fence, &bo_read_fence, 0, &exp_r) == 0);
+    assert(nv_sync_fence_slot_export(0, &bo_write_fence, &bo_read_fence, 1, &exp_w) == 0);
+    int pr = 0, pw = 0;
+    nv_sync_host_poll_fd(exp_r, &pr, 0, 0);
+    nv_sync_host_poll_fd(exp_w, &pw, 0, 0);
+    assert(pr == 1 && pw == 0);
+
+    nv_sync_write_sem(sslot, stgt);
+    assert(nv_sync_fence_slot_is_signaled(&bo_write_fence, &bo_read_fence, 1) == 1);
+    nv_sync_host_poll_fd(exp_w, &pw, 0, 0);
+    assert(pw == 1);
+    nv_sync_host_close_fd(exp_r);
+    nv_sync_host_close_fd(exp_w);
+    assert(nv_sync_bo_fence_live_count() == live0);
+  }
+
+  /* 10,000-cycle overwrite + teardown stress (>4096 sem slots, >8192 fences):
+   * proves zero sem_slot, g_fences[], or g_bo_fence_live leaks! */
+  for (uint32_t i = 0; i < 10000U; i++) {
+    uint64_t sva = 0, stgt = 0;
+    uint32_t sslot = 0;
+    assert(nv_sync_alloc_sem_seq(&sva, &sslot, &stgt) == 0);
+    assert(nv_sync_attach_fences_batch(tbl, &h, 0, 1U, sslot, stgt, 1) == 0);
+    int sfd = -1;
+    assert(nv_sync_ioctl_handle_to_fd(
+               0, tbl, h, NV_DRM_SYNCOBJ_HANDLE_TO_FD_EXPORT_SYNC_FILE, 0ULL,
+               &sfd) == 0);
+    assert(nv_sync_fence_slot_import(0, sfd, &bo_write_fence) == 0);
+    nv_sync_host_close_fd(sfd);
+    if ((i & 3U) == 0U)
+      nv_sync_write_sem(sslot, stgt);
+  }
+  nv_sync_fence_slot_clear(&bo_write_fence);
+  nv_sync_fence_slot_clear(&bo_read_fence);
+  assert(bo_write_fence == 0 && bo_read_fence == 0);
+  assert(nv_sync_bo_fence_live_count() == live0);
+
+  /* Invalid sync_file fd must be rejected cleanly without corrupting slot. */
+  assert(nv_sync_fence_slot_import(0, -1, &bo_write_fence) == -EINVAL);
+
+  free(prime_bo);
+  nv_syncobj_table_destroy(tbl);
+  printf("[PASS] test_dmabuf_sync_fence_tear_free (150 frames, 0 torn, 10k leak-free)\n");
+}
+
 int main(void) {
   test_vram_buddy_48g();
   test_vram_buddy_4090_5090();
@@ -1218,6 +1404,8 @@ int main(void) {
   test_sync_and_syncobj();
   test_mmu_batched_spt_and_l2_flag();
   test_rtx6000_ada_ecc_and_dmabuf_abi();
+  test_present_hbrdp_capture_mode_no_live_zc();
+  test_dmabuf_sync_fence_tear_free();
   printf("ALL nv_core_test PASSED!\n");
   return 0;
 }

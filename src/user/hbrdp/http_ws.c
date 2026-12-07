@@ -2296,9 +2296,17 @@ void hbrdp_srv_broadcast_frame(struct hbrdp_srv *srv, uint8_t codec,
         else
           dropped_key = 1;
       }
-      if (c->pending_video->is_partial)
+      if (c->pending_video->is_partial || is_partial)
         c->need_full_mjpeg = 1;
       pkt_unref(c->pending_video);
+      c->pending_video = NULL;
+      if (is_partial) {
+        /* Dropping any unsent MJPEG frame (full or partial) invalidates the
+         * dirty-rect delta base for this partial update; never enqueue an
+         * orphaned partial frame — wait for the next complete full MJPEG. */
+        pthread_mutex_unlock(&c->mu);
+        continue;
+      }
     }
     c->pending_video = pkt_ref(pkt);
     if (is_full_mjpeg)

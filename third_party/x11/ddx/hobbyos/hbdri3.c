@@ -24,6 +24,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,9 +60,10 @@
 #define O_CLOEXEC 0
 #endif
 
-#define HB_DRI3_PAGE_SIZE  4096ULL
-#define HB_DRI3_MAX_STRIDE (16ULL << 20)
-#define HB_DRI3_MAX_BYTES  (256ULL << 20)
+#define HB_DRI3_PAGE_SIZE       4096ULL
+#define HB_DRI3_MAX_STRIDE      (16ULL << 20)
+#define HB_DRI3_MAX_BYTES       (256ULL << 20)
+#define HB_DRI3_SYNC_TIMEOUT_MS 1000
 
 #ifdef DRI3
 
@@ -77,7 +79,15 @@ typedef struct {
 } HbDri3PixmapRec, *HbDri3PixmapPtr;
 
 typedef struct {
+    const GCFuncs *origFuncs;
+    const GCOps   *origOps;
+    GCOps          wrappedOps;
+} HbDri3GCPrivRec, *HbDri3GCPrivPtr;
+
+typedef struct {
     DestroyPixmapProcPtr origDestroyPixmap;
+    CreateGCProcPtr      origCreateGC;
+    GetImageProcPtr      origGetImage;
     CloseScreenProcPtr   origCloseScreen;
     struct xorg_list     vblanks;
     uint64_t             last_msc;
@@ -97,6 +107,7 @@ typedef struct {
 
 static DevPrivateKeyRec hbDri3PixmapKey;
 static DevPrivateKeyRec hbDri3ScreenKey;
+static DevPrivateKeyRec hbDri3GCKey;
 
 static inline HbDri3PixmapPtr
 hbDri3PixmapPriv(PixmapPtr pPixmap)
@@ -110,6 +121,47 @@ hbDri3ScreenPriv(ScreenPtr pScreen)
 {
     return (HbDri3ScreenPrivPtr)dixLookupPrivate(&pScreen->devPrivates,
                                                  &hbDri3ScreenKey);
+}
+
+static inline HbDri3GCPrivPtr
+hbDri3GCPriv(GCPtr pGC)
+{
+    return (HbDri3GCPrivPtr)dixGetPrivateAddr(&pGC->devPrivates,
+                                              &hbDri3GCKey);
+}
+
+/*
+ * Wait for any pending GPU write fence imported onto a DRI3 PRIME DMA-BUF
+ * (DMA_BUF_IOCTL_IMPORT_SYNC_FILE) before the X server CPU-copies scanlines
+ * out of its mmap'd pixels. Standard Linux DMA-BUF poll(POLLIN) waits for
+ * exclusive/write fences (backed on HobbyOS by nv_drm_poll_probe + MSI wakeup;
+ * returns immediately for memfds and already-signaled BOs).
+ */
+static void
+hbDri3SyncPixmapRead(PixmapPtr pPixmap)
+{
+    HbDri3PixmapPtr priv;
+    struct pollfd pfd;
+    int rc;
+
+    if (!pPixmap)
+        return;
+    priv = hbDri3PixmapPriv(pPixmap);
+    if (!priv || !priv->is_dri3 || priv->fd < 0)
+        return;
+    pfd.fd = priv->fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    do {
+        rc = poll(&pfd, 1, HB_DRI3_SYNC_TIMEOUT_MS);
+    } while (rc < 0 && errno == EINTR);
+}
+
+static inline void
+hbDri3SyncDrawableRead(DrawablePtr pDrawable)
+{
+    if (pDrawable && pDrawable->type == DRAWABLE_PIXMAP)
+        hbDri3SyncPixmapRead((PixmapPtr)pDrawable);
 }
 
 static Bool
@@ -728,6 +780,172 @@ static present_screen_info_rec hbPresentInfo = {
     .capabilities = PresentCapabilityAsync,
 };
 
+static const GCFuncs hbDri3GCFuncs;
+
+static RegionPtr
+hbDri3CopyArea(DrawablePtr pSrc, DrawablePtr pDst, GCPtr pGC,
+               int srcx, int srcy, int w, int h, int dstx, int dsty)
+{
+    HbDri3GCPrivPtr gp = hbDri3GCPriv(pGC);
+    RegionPtr ret;
+
+    hbDri3SyncDrawableRead(pSrc);
+    pGC->funcs = gp->origFuncs;
+    pGC->ops = gp->origOps;
+    ret = (*pGC->ops->CopyArea)(pSrc, pDst, pGC, srcx, srcy, w, h, dstx, dsty);
+    pGC->funcs = &hbDri3GCFuncs;
+    if (gp->origOps)
+        pGC->ops = &gp->wrappedOps;
+    return ret;
+}
+
+static RegionPtr
+hbDri3CopyPlane(DrawablePtr pSrc, DrawablePtr pDst, GCPtr pGC,
+                int srcx, int srcy, int w, int h,
+                int dstx, int dsty, unsigned long bitPlane)
+{
+    HbDri3GCPrivPtr gp = hbDri3GCPriv(pGC);
+    RegionPtr ret;
+
+    hbDri3SyncDrawableRead(pSrc);
+    pGC->funcs = gp->origFuncs;
+    pGC->ops = gp->origOps;
+    ret = (*pGC->ops->CopyPlane)(pSrc, pDst, pGC, srcx, srcy, w, h,
+                                 dstx, dsty, bitPlane);
+    pGC->funcs = &hbDri3GCFuncs;
+    if (gp->origOps)
+        pGC->ops = &gp->wrappedOps;
+    return ret;
+}
+
+static void
+hbDri3GCWrap(GCPtr pGC, HbDri3GCPrivPtr gp)
+{
+    gp->origFuncs = pGC->funcs;
+    gp->origOps = pGC->ops;
+    pGC->funcs = &hbDri3GCFuncs;
+    if (gp->origOps) {
+        gp->wrappedOps = *gp->origOps;
+        gp->wrappedOps.CopyArea = hbDri3CopyArea;
+        gp->wrappedOps.CopyPlane = hbDri3CopyPlane;
+        pGC->ops = &gp->wrappedOps;
+    }
+}
+
+static void
+hbDri3ValidateGC(GCPtr pGC, unsigned long changes, DrawablePtr pDrawable)
+{
+    HbDri3GCPrivPtr gp = hbDri3GCPriv(pGC);
+
+    pGC->funcs = gp->origFuncs;
+    pGC->ops = gp->origOps;
+    (*pGC->funcs->ValidateGC)(pGC, changes, pDrawable);
+    hbDri3GCWrap(pGC, gp);
+}
+
+static void
+hbDri3ChangeGC(GCPtr pGC, unsigned long mask)
+{
+    HbDri3GCPrivPtr gp = hbDri3GCPriv(pGC);
+
+    pGC->funcs = gp->origFuncs;
+    pGC->ops = gp->origOps;
+    (*pGC->funcs->ChangeGC)(pGC, mask);
+    hbDri3GCWrap(pGC, gp);
+}
+
+static void
+hbDri3CopyGC(GCPtr pGCSrc, unsigned long mask, GCPtr pGCDst)
+{
+    HbDri3GCPrivPtr gp = hbDri3GCPriv(pGCDst);
+
+    pGCDst->funcs = gp->origFuncs;
+    pGCDst->ops = gp->origOps;
+    (*pGCDst->funcs->CopyGC)(pGCSrc, mask, pGCDst);
+    hbDri3GCWrap(pGCDst, gp);
+}
+
+static void
+hbDri3DestroyGC(GCPtr pGC)
+{
+    HbDri3GCPrivPtr gp = hbDri3GCPriv(pGC);
+
+    pGC->funcs = gp->origFuncs;
+    pGC->ops = gp->origOps;
+    (*pGC->funcs->DestroyGC)(pGC);
+}
+
+static void
+hbDri3ChangeClip(GCPtr pGC, int type, void *pvalue, int nrects)
+{
+    HbDri3GCPrivPtr gp = hbDri3GCPriv(pGC);
+
+    pGC->funcs = gp->origFuncs;
+    pGC->ops = gp->origOps;
+    (*pGC->funcs->ChangeClip)(pGC, type, pvalue, nrects);
+    hbDri3GCWrap(pGC, gp);
+}
+
+static void
+hbDri3DestroyClip(GCPtr pGC)
+{
+    HbDri3GCPrivPtr gp = hbDri3GCPriv(pGC);
+
+    pGC->funcs = gp->origFuncs;
+    pGC->ops = gp->origOps;
+    (*pGC->funcs->DestroyClip)(pGC);
+    hbDri3GCWrap(pGC, gp);
+}
+
+static void
+hbDri3CopyClip(GCPtr pgcDst, GCPtr pgcSrc)
+{
+    HbDri3GCPrivPtr gp = hbDri3GCPriv(pgcDst);
+
+    pgcDst->funcs = gp->origFuncs;
+    pgcDst->ops = gp->origOps;
+    (*pgcDst->funcs->CopyClip)(pgcDst, pgcSrc);
+    hbDri3GCWrap(pgcDst, gp);
+}
+
+static const GCFuncs hbDri3GCFuncs = {
+    hbDri3ValidateGC,
+    hbDri3ChangeGC,
+    hbDri3CopyGC,
+    hbDri3DestroyGC,
+    hbDri3ChangeClip,
+    hbDri3DestroyClip,
+    hbDri3CopyClip,
+};
+
+static Bool
+hbDri3CreateGC(GCPtr pGC)
+{
+    ScreenPtr pScreen = pGC->pScreen;
+    HbDri3ScreenPrivPtr sp = hbDri3ScreenPriv(pScreen);
+    Bool ret;
+
+    pScreen->CreateGC = sp->origCreateGC;
+    ret = (*pScreen->CreateGC)(pGC);
+    pScreen->CreateGC = hbDri3CreateGC;
+    if (ret)
+        hbDri3GCWrap(pGC, hbDri3GCPriv(pGC));
+    return ret;
+}
+
+static void
+hbDri3GetImage(DrawablePtr pDrawable, int sx, int sy, int w, int h,
+               unsigned int format, unsigned long planeMask, char *pdstLine)
+{
+    ScreenPtr pScreen = pDrawable->pScreen;
+    HbDri3ScreenPrivPtr sp = hbDri3ScreenPriv(pScreen);
+
+    hbDri3SyncDrawableRead(pDrawable);
+    pScreen->GetImage = sp->origGetImage;
+    (*pScreen->GetImage)(pDrawable, sx, sy, w, h, format, planeMask, pdstLine);
+    pScreen->GetImage = hbDri3GetImage;
+}
+
 static Bool
 hbDri3DestroyPixmap(PixmapPtr pPixmap)
 {
@@ -774,6 +992,8 @@ hbDri3CloseScreen(ScreenPtr pScreen)
 
     origClose = sp->origCloseScreen;
     pScreen->DestroyPixmap = sp->origDestroyPixmap;
+    pScreen->CreateGC = sp->origCreateGC;
+    pScreen->GetImage = sp->origGetImage;
     pScreen->CloseScreen = origClose;
     dixSetPrivate(&pScreen->devPrivates, &hbDri3ScreenKey, NULL);
     free(sp);
@@ -793,6 +1013,11 @@ hbDri3ScreenInit(ScreenPtr pScreen)
     }
     if (!dixPrivateKeyRegistered(&hbDri3ScreenKey)) {
         if (!dixRegisterPrivateKey(&hbDri3ScreenKey, PRIVATE_SCREEN, 0))
+            return FALSE;
+    }
+    if (!dixPrivateKeyRegistered(&hbDri3GCKey)) {
+        if (!dixRegisterPrivateKey(&hbDri3GCKey, PRIVATE_GC,
+                                   sizeof(HbDri3GCPrivRec)))
             return FALSE;
     }
 
@@ -824,6 +1049,10 @@ hbDri3ScreenInit(ScreenPtr pScreen)
 
     sp->origDestroyPixmap = pScreen->DestroyPixmap;
     pScreen->DestroyPixmap = hbDri3DestroyPixmap;
+    sp->origCreateGC = pScreen->CreateGC;
+    pScreen->CreateGC = hbDri3CreateGC;
+    sp->origGetImage = pScreen->GetImage;
+    pScreen->GetImage = hbDri3GetImage;
     sp->origCloseScreen = pScreen->CloseScreen;
     pScreen->CloseScreen = hbDri3CloseScreen;
     dixSetPrivate(&pScreen->devPrivates, &hbDri3ScreenKey, sp);

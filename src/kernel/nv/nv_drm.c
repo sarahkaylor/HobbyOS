@@ -226,8 +226,9 @@ static constexpr uint32_t NV_DRM_NVIF_RM_HANDLE_WRAP   = 0xC1E00001u;
 static constexpr uint32_t NV_DRM_NVIF_SCLASS_COUNT     = 5u;
 
 /* Sync wait timeout and periodic 3D telemetry cadence. */
-static constexpr int64_t  NV_DRM_WAIT_INFINITE_NS      = 0x7FFFFFFFFFFFFFFFLL;
-static constexpr uint64_t NV_DRM_TELEMETRY_INTERVAL_US = 5000000ULL;     /* 5 s */
+static constexpr int64_t  NV_DRM_WAIT_INFINITE_NS       = 0x7FFFFFFFFFFFFFFFLL;
+static constexpr uint64_t NV_DRM_DMABUF_SYNC_TIMEOUT_US = 2000000ULL;    /* 2 s */
+static constexpr uint64_t NV_DRM_TELEMETRY_INTERVAL_US  = 5000000ULL;    /* 5 s */
 
 /* AD102 ZCULL geometry returned by NV_DRM_NOUVEAU_NR_GET_ZCULL_INFO. */
 static constexpr uint32_t NV_DRM_ZCULL_WIDTH_ALIGN        = 64u;
@@ -292,6 +293,8 @@ struct nv_gem_bo {
   uint8_t  no_l2_gart;     /* Keep SYS_COH|VOL=1 for CPU-read shareable GART BOs */
   struct nv_gart_bo gart;  /* domain GART */
   uint32_t flink_name;
+  int32_t  write_fence_idx; /* DMA-BUF imported GPU write fence (owned by nv_sync g_obj_lock) */
+  int32_t  read_fence_idx;  /* DMA-BUF imported GPU read fence (owned by nv_sync g_obj_lock) */
 };
 
 struct nv_nvif_obj {
@@ -370,6 +373,9 @@ static void bo_put_unlocked(uint32_t bo_idx) {
   spinlock_release_irqrestore(&g_drm_lock, fl);
 
   if (drop) {
+    /* Drop any attached DMA-BUF sync fences (outside g_drm_lock). */
+    nv_sync_fence_slot_clear(&copy.write_fence_idx);
+    nv_sync_fence_slot_clear(&copy.read_fence_idx);
     /* Invalidate CE GPU VA cache before releasing physical backing pages. */
     nv_capture_on_bo_free(bo_make_id(copy.gen, bo_idx));
     if (copy.l2_cached)
@@ -488,7 +494,10 @@ static void nv_drm_hbrdp_bo_unref(uint64_t bo_id) {
 
 static uint32_t nv_drm_hbrdp_get_caps(void) {
   if (!nv_drm_present()) return 0u;
-  uint32_t caps = HBRDP_KCAP_ZC_BO;
+  /* Do not advertise HBRDP_KCAP_ZC_BO for recycled Vulkan swapchain BOs:
+   * use synchronous Tier 2 RTX Copy Engine DMA into triple-buffered ring slots
+   * (with Tier 3 CPU fallback) so HBRDP never reads a live BO mid-overwrite. */
+  uint32_t caps = 0u;
   if (nv_capture_is_available())
     caps |= HBRDP_KCAP_GPU_CE_DMA;
   if (nv_chan_nvenc_count() > 0u)
@@ -642,6 +651,41 @@ void nv_drm_poll_probe(struct file *f, int *r, int *w, int *e) {
     nv_sync_fd_poll(f->drm.kind, f->drm.priv, r, w, e);
     return;
   }
+  if (f->drm.kind == NV_DRM_FD_PRIME) {
+    struct nv_prime_priv *pp = (struct nv_prime_priv *)f->drm.priv;
+    uint32_t bo_idx = 0;
+    int is_vram = 0;
+    uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+    if (pp->in_use && pp->bo_idx > 0 && pp->bo_idx < NV_DRM_BO_POOL_MAX &&
+        g_bos[pp->bo_idx].in_use) {
+      bo_idx = pp->bo_idx;
+      is_vram = (g_bos[bo_idx].vram_phys != 0ULL) ? 1 : 0;
+      bo_get_locked(bo_idx);
+    }
+    spinlock_release_irqrestore(&g_drm_lock, fl);
+    if (!bo_idx) {
+      if (r) *r = 1;
+      if (w) *w = 1;
+      if (e) *e = 0;
+      return;
+    }
+    /* Standard Linux dma_buf_poll semantics: POLLIN waits for GPU write fence
+     * completion; POLLOUT waits for both write and read fences. */
+    int r_ready = nv_sync_fence_slot_is_signaled(
+        &g_bos[bo_idx].write_fence_idx, 0, 0);
+    int w_ready = r_ready && nv_sync_fence_slot_is_signaled(
+        &g_bos[bo_idx].write_fence_idx, &g_bos[bo_idx].read_fence_idx, 1);
+    bo_put_unlocked(bo_idx);
+    if (r_ready) {
+      __asm__ volatile("mfence" ::: "memory");
+      if (is_vram)
+        nv_bar2_flush();
+    }
+    if (r) *r = r_ready;
+    if (w) *w = w_ready;
+    if (e) *e = 0;
+    return;
+  }
   if (r) *r = 1;
   if (w) *w = 0;
   if (e) *e = 0;
@@ -649,7 +693,8 @@ void nv_drm_poll_probe(struct file *f, int *r, int *w, int *e) {
 
 const void *nv_drm_poll_key(struct file *f) {
   if (!f || f->type != FILE_TYPE_DRM) return 0;
-  if (f->drm.kind == NV_DRM_FD_SYNCOBJ || f->drm.kind == NV_DRM_FD_SYNCFILE)
+  if (f->drm.kind == NV_DRM_FD_SYNCOBJ || f->drm.kind == NV_DRM_FD_SYNCFILE ||
+      f->drm.kind == NV_DRM_FD_PRIME)
     return nv_sync_poll_key();
   return 0;
 }
@@ -1796,6 +1841,16 @@ static int handle_hobbyos_present(struct process *p, struct nv_drm_client *c,
     return -EINVAL;
   }
 
+  /* Wait for any imported GPU write fence on this BO before reading pixels. */
+  if (!nv_sync_fence_slot_is_signaled(&bo->write_fence_idx, 0, 0)) {
+    int wrc = nv_sync_fence_slot_wait(p, &bo->write_fence_idx, 0, 0,
+                                      NV_DRM_DMABUF_SYNC_TIMEOUT_US);
+    if (wrc == NV_DRM_PARKED) {
+      bo_put_unlocked(bo_idx);
+      return NV_DRM_PARKED;
+    }
+  }
+
   uint64_t t0 = timer_get_us();
   uint64_t seq = 0;
   volatile uint32_t *fb_dst = 0;
@@ -1823,12 +1878,11 @@ static int handle_hobbyos_present(struct process *p, struct nv_drm_client *c,
 
   /*
    * HBRDP 3D capture path selection (zero overhead when !hbrdp_capture_active()):
-   *   Tier 1: Zero-Copy Direct GART BO export (0 CPU copy, 0 kernel RB swizzle).
-   *   Tier 2: Async GPU Copy Engine DMA into ring slot (VRAM BOs, --gpu-ce-copy,
-   *           or fallback when BO is still pinned by a slow reader).
-   *   Tier 3: Legacy CPU copy into ring slot.
-   * When capture is active on BGA, slow PCI BGA LFB blits stay rate-limited to
-   * 1/64 frames; with Tier 1/2 active, 63/64 BGA frames skip the CPU loop wholly.
+   *   Tier 2: Synchronous GPU Copy Engine DMA into an unpinned triple-buffered
+   *           ring slot (~0.25 ms, HW RGBA->BGRA remap, bounded 50 ms timeout).
+   *   Tier 3: Synchronous CPU copy into an unpinned triple-buffered ring slot.
+   * Live Vulkan swapchain BOs are NEVER exposed via zero-copy export because
+   * Mesa immediately recycles the swapchain image upon ioctl return.
    */
   uint32_t copy_w = req.width < fb_w ? req.width : fb_w;
   uint32_t copy_h = req.height < fb_h ? req.height : fb_h;
@@ -1838,22 +1892,11 @@ static int handle_hobbyos_present(struct process *p, struct nv_drm_client *c,
   int hbrdp_done = 0;
 
   if (hbrdp_capture_active()) {
-    int prefer_ce = hbrdp_prefer_ce_active();
-    int pinned = hbrdp_bo_is_pinned(bo_id);
+    int cap_mode = nv_present_select_capture_mode(
+        bo_has_gart, hbrdp_zc_capture_active(), hbrdp_prefer_ce_active(),
+        hbrdp_bo_is_pinned(bo_id), nv_capture_is_available());
 
-    if (bo_has_gart && hbrdp_zc_capture_active() && !prefer_ce && !pinned) {
-      uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
-      bo_get_locked(bo_idx);
-      spinlock_release_irqrestore(&g_drm_lock, fl);
-      if (hbrdp_publish_zc_bo(bo_id, (uint32_t)req.offset, (uint32_t)bo->size,
-                              copy_w, copy_h, req.stride, swap_rb,
-                              timer_get_us() * NV_DRM_NS_PER_US) == 0) {
-        hbrdp_done = 1;
-      }
-    }
-
-    if (!hbrdp_done && nv_capture_is_available() &&
-        (prefer_ce || !bo_has_gart || pinned)) {
+    if (cap_mode == NV_PRESENT_CAP_CE_SLOT) {
       cap_base = hbrdp_begin_3d_slot(copy_w, copy_h, &cap_slot);
       if (cap_slot >= 0) {
         int used_hw_remap = 0;
@@ -2166,6 +2209,22 @@ static int handle_prime(struct process *p, struct nv_drm_client *c,
   return vm_kwrite(p, arg, &ph, sizeof(ph)) == 0 ? 0 : -EFAULT;
 }
 
+static uint32_t prime_lookup_bo(struct nv_prime_priv *pp, int *is_vram_out) {
+  uint32_t bo_idx = 0;
+  int is_vram = 0;
+  uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+  if (pp && pp->in_use && pp->bo_idx > 0 && pp->bo_idx < NV_DRM_BO_POOL_MAX &&
+      g_bos[pp->bo_idx].in_use) {
+    bo_idx = pp->bo_idx;
+    is_vram = (g_bos[bo_idx].vram_phys != 0ULL) ? 1 : 0;
+    bo_get_locked(bo_idx);
+  }
+  spinlock_release_irqrestore(&g_drm_lock, fl);
+  if (is_vram_out)
+    *is_vram_out = is_vram;
+  return bo_idx;
+}
+
 static int handle_dmabuf_ioctl(struct process *p, struct nv_prime_priv *pp,
                                uint32_t type, uint32_t nr, uint64_t arg) {
   if (!pp || type != NV_DMA_BUF_BASE)
@@ -2179,11 +2238,29 @@ static int handle_dmabuf_ioctl(struct process *p, struct nv_prime_priv *pp,
         (sync.flags & NV_DMA_BUF_SYNC_RW) == 0ULL)
       return -EINVAL;
     int is_vram = 0;
-    uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
-    if (pp->in_use && pp->bo_idx > 0 && pp->bo_idx < NV_DRM_BO_POOL_MAX &&
-        g_bos[pp->bo_idx].in_use && g_bos[pp->bo_idx].vram_phys != 0ULL)
-      is_vram = 1;
-    spinlock_release_irqrestore(&g_drm_lock, fl);
+    uint32_t bo_idx = prime_lookup_bo(pp, &is_vram);
+    if (!bo_idx)
+      return -EINVAL;
+    if ((sync.flags & NV_DMA_BUF_SYNC_END) == 0ULL) {
+      int want_write = (sync.flags & NV_DMA_BUF_SYNC_WRITE) != 0ULL ? 1 : 0;
+      int wrc = nv_sync_fence_slot_wait(p, &g_bos[bo_idx].write_fence_idx,
+                                        &g_bos[bo_idx].read_fence_idx,
+                                        want_write,
+                                        NV_DRM_DMABUF_SYNC_TIMEOUT_US);
+      if (wrc == NV_DRM_PARKED) {
+        bo_put_unlocked(bo_idx);
+        return NV_DRM_PARKED;
+      }
+      if (wrc == -ETIME) {
+        static uint32_t dmabuf_to_cnt = 0;
+        if (dmabuf_to_cnt++ < NV_DRM_LOG_LIMIT_BRIEF) {
+          uart_puts("[NV DRM] DMA_BUF_SYNC wait timeout bo=");
+          print_int((int)bo_idx);
+          uart_puts("\n");
+        }
+      }
+    }
+    bo_put_unlocked(bo_idx);
     __asm__ volatile("mfence" ::: "memory");
     if (is_vram)
       nv_bar2_flush();
@@ -2197,8 +2274,15 @@ static int handle_dmabuf_ioctl(struct process *p, struct nv_prime_priv *pp,
     if ((exp.flags & ~(uint32_t)NV_DMA_BUF_SYNC_RW) != 0u ||
         (exp.flags & (uint32_t)NV_DMA_BUF_SYNC_RW) == 0u)
       return -EINVAL;
+    uint32_t bo_idx = prime_lookup_bo(pp, 0);
+    if (!bo_idx)
+      return -EINVAL;
+    int include_read = (exp.flags & (uint32_t)NV_DMA_BUF_SYNC_WRITE) != 0u ? 1 : 0;
     int sfd = -1;
-    int rc = nv_sync_create_signaled_syncfile_fd(p, &sfd);
+    int rc = nv_sync_fence_slot_export(p, &g_bos[bo_idx].write_fence_idx,
+                                       &g_bos[bo_idx].read_fence_idx,
+                                       include_read, &sfd);
+    bo_put_unlocked(bo_idx);
     if (rc != 0)
       return rc;
     exp.fd = sfd;
@@ -2216,9 +2300,15 @@ static int handle_dmabuf_ioctl(struct process *p, struct nv_prime_priv *pp,
     if ((imp.flags & ~(uint32_t)NV_DMA_BUF_SYNC_RW) != 0u ||
         (imp.flags & (uint32_t)NV_DMA_BUF_SYNC_RW) == 0u)
       return -EINVAL;
-    if (!nv_sync_is_valid_syncfile_fd(p, imp.fd))
+    uint32_t bo_idx = prime_lookup_bo(pp, 0);
+    if (!bo_idx)
       return -EINVAL;
-    return 0;
+    int32_t *target_slot = (imp.flags & (uint32_t)NV_DMA_BUF_SYNC_WRITE) != 0u
+                               ? &g_bos[bo_idx].write_fence_idx
+                               : &g_bos[bo_idx].read_fence_idx;
+    int rc = nv_sync_fence_slot_import(p, imp.fd, target_slot);
+    bo_put_unlocked(bo_idx);
+    return rc;
   }
 
   return -ENOTTY;
@@ -2629,6 +2719,11 @@ int nv_drm_test_prime_roundtrip(void) {
   struct process *tp = process_get_pcb(test_pid);
   tp->is_kernel_process = 1;
 
+  if (nv_sync_init() != 0) {
+    process_kill(test_pid);
+    return -16;
+  }
+  uint32_t bo_fences_before = nv_sync_bo_fence_live_count();
   int f_before = frame_free_count();
   uint32_t bo_idx = 0;
 
@@ -2750,6 +2845,86 @@ int nv_drm_test_prime_roundtrip(void) {
     nv_drm_release_priv(NV_DRM_FD_RENDER, c2);
     process_kill(test_pid);
     return -7;
+  }
+
+  /* Exercise real PRIME DMA-BUF sync_file import/export + poll readiness
+   * against an unsignaled GPU HW semaphore (regression test for DRI3 tearing). */
+  {
+    struct file fake_pf;
+    drm_zero(&fake_pf, sizeof(fake_pf));
+    fake_pf.type = FILE_TYPE_DRM;
+    fake_pf.drm.kind = NV_DRM_FD_PRIME;
+    fake_pf.drm.priv = pp;
+
+    int pr = 0, pw = 0, pe = 0;
+    nv_drm_poll_probe(&fake_pf, &pr, &pw, &pe);
+    if (pr != 1 || pw != 1 || nv_drm_poll_key(&fake_pf) != nv_sync_poll_key()) {
+      (void)file_close(tp, pfd);
+      nv_drm_release_priv(NV_DRM_FD_RENDER, c1);
+      nv_drm_release_priv(NV_DRM_FD_RENDER, c2);
+      process_kill(test_pid);
+      return -17;
+    }
+
+    struct nv_syncobj_table *stbl = nv_syncobj_table_create();
+    uint32_t sh = 0, sem_slot = 0;
+    uint64_t sem_va = 0, sem_tgt = 0;
+    int sfd_in = -1, sfd_exp = -1;
+    int ok = 1;
+    if (!stbl || nv_sync_ioctl_create(stbl, 0, &sh) != 0 ||
+        nv_sync_alloc_sem_seq(&sem_va, &sem_slot, &sem_tgt) != 0 ||
+        nv_sync_attach_fences_batch(stbl, &sh, 0, 1u, sem_slot, sem_tgt, 1) != 0 ||
+        nv_sync_ioctl_handle_to_fd(tp, stbl, sh,
+                                   NV_DRM_SYNCOBJ_HANDLE_TO_FD_EXPORT_SYNC_FILE,
+                                   0ULL, &sfd_in) != 0) {
+      ok = 0;
+    }
+    if (ok) {
+      if (nv_sync_fence_slot_import(tp, sfd_in, &g_bos[bo_idx].write_fence_idx) != 0)
+        ok = 0;
+      (void)file_close(tp, sfd_in);
+      sfd_in = -1;
+    }
+    if (ok) {
+      nv_drm_poll_probe(&fake_pf, &pr, &pw, &pe);
+      if (pr != 0 || pw != 0 ||
+          nv_sync_bo_fence_live_count() != bo_fences_before + 1u)
+        ok = 0;
+    }
+    if (ok) {
+      if (nv_sync_fence_slot_export(tp, &g_bos[bo_idx].write_fence_idx,
+                                    &g_bos[bo_idx].read_fence_idx, 0, &sfd_exp) != 0) {
+        ok = 0;
+      } else {
+        int efk = 0;
+        void *epriv = file_drm_priv(tp, sfd_exp, &efk);
+        int er = -1, ew = 0, ee = 0;
+        nv_sync_fd_poll(efk, epriv, &er, &ew, &ee);
+        if (efk != NV_DRM_FD_SYNCFILE || er != 0)
+          ok = 0;
+      }
+    }
+    if (ok) {
+      nv_sync_write_sem(sem_slot, sem_tgt);
+      nv_drm_poll_probe(&fake_pf, &pr, &pw, &pe);
+      int efk = 0;
+      void *epriv = file_drm_priv(tp, sfd_exp, &efk);
+      int er = 0, ew = 0, ee = 0;
+      nv_sync_fd_poll(efk, epriv, &er, &ew, &ee);
+      if (pr != 1 || pw != 1 || er != 1 ||
+          nv_sync_bo_fence_live_count() != bo_fences_before)
+        ok = 0;
+    }
+    if (sfd_in >= 0) (void)file_close(tp, sfd_in);
+    if (sfd_exp >= 0) (void)file_close(tp, sfd_exp);
+    if (stbl) nv_syncobj_table_destroy(stbl);
+    if (!ok) {
+      (void)file_close(tp, pfd);
+      nv_drm_release_priv(NV_DRM_FD_RENDER, c1);
+      nv_drm_release_priv(NV_DRM_FD_RENDER, c2);
+      process_kill(test_pid);
+      return -18;
+    }
   }
 
   /* Same-client deduplication: client 1 already owns bo_idx at h1. */
