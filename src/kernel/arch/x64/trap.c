@@ -41,6 +41,7 @@
 #include "linux_compat.h"  /* compat handler-table dispatch + [LCOMPAT] tracer */
 #include "linux_compat_ns.h"
 #include "linux_compat_seccomp.h"
+#include "linux_exec.h"
 #include "ntsync.h"        /* C2-ntsync direct ioctl fast-path */
 #include "vfs.h"
 #include "vm.h"
@@ -2566,6 +2567,19 @@ static void sys_exec(struct trap_frame *tf) {
   if (!cur) {
     tf->regs[0] = -EINVAL;
     return;
+  }
+
+  /* Native launchers (e.g. ICEWM.BIN Start menu) exec #! scripts and
+   * Linux-ABI ELFs via SYS_EXEC; hand those to linux_execve() cleanly while
+   * keeping flat .BIN and /LDHOBBY.SO native ELFs on process_exec_current(). */
+  {
+    int lrc = linux_execve_try_compat(cur, tf, tf->regs[5], tf->regs[4],
+                                      tf->regs[3]);
+    if (lrc != LX_EXEC_NATIVE) {
+      if (lrc < 0)
+        tf->regs[0] = (uint64_t)(int64_t)lrc;
+      return;
+    }
   }
 
   /* GB-308: was 32 bytes and u_strcpy truncates SILENTLY, so a longer path was

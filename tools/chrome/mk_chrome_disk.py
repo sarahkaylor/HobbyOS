@@ -207,6 +207,8 @@ def inject_tree_debugfs(
     # Skip directories that belong to Debian FHS and might be empty placeholders in HobbyOS rootfs_stage
     skip_top = {"_e2r_tmp"}
     file_count = 0
+    override_paths = {dst_rel.lstrip("/") for _, dst_rel, _ in extra_files}
+    made_dirs: set[str] = set()
 
     if overlay_dir and os.path.isdir(overlay_dir):
         for cur, dirs, files in os.walk(overlay_dir):
@@ -217,12 +219,16 @@ def inject_tree_debugfs(
                 dirs[:] = [d for d in dirs if d not in skip_top]
             else:
                 rel_unix = rel_cur.replace("\\", "/")
-                cmds.append(f"mkdir {debugfs_quote(rel_unix)}")
+                if rel_unix not in made_dirs:
+                    cmds.append(f"mkdir {debugfs_quote(rel_unix)}")
+                    made_dirs.add(rel_unix)
             for fn in files:
                 fp = os.path.join(cur, fn)
                 if os.path.islink(fp):
                     continue
                 rel_f = fn if rel_cur == "." else f"{rel_cur}/{fn}".replace("\\", "/")
+                if rel_f in override_paths:
+                    continue
                 mode = 0o100755 if is_exec_file(rel_f, fp) else 0o100644
                 cmds.append(f"rm {debugfs_quote(rel_f)}")
                 cmds.append(f"write {debugfs_quote(fp)} {debugfs_quote(rel_f)}")
@@ -235,7 +241,10 @@ def inject_tree_debugfs(
         if parent:
             parts = parent.split("/")
             for i in range(1, len(parts) + 1):
-                cmds.append(f"mkdir {debugfs_quote('/'.join(parts[:i]))}")
+                d = "/".join(parts[:i])
+                if d not in made_dirs:
+                    cmds.append(f"mkdir {debugfs_quote(d)}")
+                    made_dirs.add(d)
         cmds.append(f"rm {debugfs_quote(dst_rel)}")
         cmds.append(f"write {debugfs_quote(src_fp)} {debugfs_quote(dst_rel)}")
         cmds.append(f"sif {debugfs_quote(dst_rel)} mode 0{mode:o}")
@@ -269,6 +278,86 @@ def ext2_has_path(ext2_img: str, path: str, debugfs: str) -> bool:
         text=True,
     )
     return r.returncode == 0 and "Inode:" in r.stdout
+
+
+def ext2_cat_text(ext2_img: str, path: str, debugfs: str) -> str | None:
+    r = subprocess.run(
+        [debugfs, "-R", f"cat {debugfs_quote(path)}", ext2_img],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0 or not r.stdout:
+        return None
+    return r.stdout
+
+
+CHROME_ICEWM_ENTRY = 'prog "Google Chrome" app /usr/local/bin/hobbyos-launch-chrome'
+
+
+def patch_icewm_menu_text(text: str, is_toolbar: bool) -> str | None:
+    """Insert the Google Chrome IceWM entry when missing (mirrors gen-icewm-menu.sh)."""
+    if "hobbyos-launch-chrome" in text or "google-chrome-stable" in text:
+        return None
+    lines = text.splitlines()
+    if is_toolbar:
+        # Insert right before XEyes (matching gen-icewm-menu.sh), else append.
+        ins = len(lines)
+        for i, line in enumerate(lines):
+            if "XEYESR.BIN" in line:
+                ins = i
+                break
+        lines.insert(ins, CHROME_ICEWM_ENTRY)
+    else:
+        # Insert right before trailing `separator` + `menufile "Tool bar" ...`
+        # (matching gen-icewm-menu.sh lines 127-131).
+        ins = len(lines)
+        for i, line in enumerate(lines):
+            if line.strip().startswith('menufile "Tool bar"'):
+                ins = i - 1 if (i > 0 and lines[i - 1].strip() == "separator") else i
+                break
+        lines.insert(ins, CHROME_ICEWM_ENTRY)
+    return "\n".join(lines) + "\n"
+
+
+def collect_icewm_chrome_menu_files(
+    ext2_img: str,
+    overlay_dir: str | None,
+    debugfs: str | None,
+    tmp_dir: str,
+) -> list[tuple[str, str, int]]:
+    """Ensure /ICEWM/menu and /ICEWM/toolbar expose Google Chrome when the
+    Debian ext2 image contains hobbyos-launch-chrome or google-chrome-stable.
+
+    Makefile runs gen-icewm-menu.sh on obj/<arch>/rootfs_stage before the
+    Debian rootfs is merged, so the overlay's menu/toolbar lack the Chrome
+    entry unless injected here.
+    """
+    if not debugfs:
+        return []
+    has_chrome = ext2_has_path(ext2_img, "/usr/local/bin/hobbyos-launch-chrome", debugfs) or ext2_has_path(
+        ext2_img, "/usr/bin/google-chrome-stable", debugfs
+    )
+    if not has_chrome:
+        return []
+
+    out: list[tuple[str, str, int]] = []
+    for name, is_toolbar in (("menu", False), ("toolbar", True)):
+        src_text: str | None = None
+        if overlay_dir:
+            cand = os.path.join(overlay_dir, "ICEWM", name)
+            if os.path.isfile(cand):
+                src_text = open(cand, "r", encoding="utf-8", errors="replace").read()
+        if src_text is None:
+            src_text = ext2_cat_text(ext2_img, f"/ICEWM/{name}", debugfs)
+        if src_text is None:
+            continue
+        patched = patch_icewm_menu_text(src_text, is_toolbar=is_toolbar)
+        if patched is not None:
+            tmp_path = os.path.join(tmp_dir, f"icewm_{name}")
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                f.write(patched)
+            out.append((tmp_path, f"ICEWM/{name}", 0o100644))
+    return out
 
 
 def elf_arch_compatible_with_ext2(bin_path: str, ext2_path: str) -> bool:
@@ -460,6 +549,10 @@ def main() -> int:
         if hbrdp_files:
             extra_files.extend(hbrdp_files)
             print(f"[mk_chrome_disk] staging {len(hbrdp_files)} hbrdp file(s) into /opt/hbrdp")
+        chrome_menu_files = collect_icewm_chrome_menu_files(p2_img, args.hobbyos_root_dir, debugfs, td)
+        if chrome_menu_files:
+            extra_files.extend(chrome_menu_files)
+            print(f"[mk_chrome_disk] added Google Chrome entry to {len(chrome_menu_files)} IceWM file(s)")
         injected = 0
         if debugfs and (args.hobbyos_root_dir or extra_files):
             injected = inject_tree_debugfs(p2_img, args.hobbyos_root_dir or "", extra_files, debugfs)
