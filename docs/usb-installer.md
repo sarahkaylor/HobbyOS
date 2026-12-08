@@ -46,7 +46,7 @@ Useful `tools/mkusb.py` flags:
 - `--esp-mb <64..128>`: ESP partition size in MiB (default `64`).
 - `--disk-mb <N>`: Override total image size in MiB (`0` = auto-sized with headroom).
 - `--auto-installer [CMDLINE]`: Write `/boot/INSTALL.MODE` on the ESP and set `timeout: 0` for unattended boot testing.
-- `--slim`: Exclude bulky non-boot payloads (`TOOLS`, `BROWSER.BIN`, `SRC.TAR`, `DOOM1.WAD`, `src`, `tests`, `libreoffice`) for fast USB / E2E images (`make usb-image` sets `USB_SLIM=1` and `DESKTOP=hobby` by default; pass `USB_SLIM=0 DESKTOP=icewm` for a full desktop USB image).
+- `--slim`: Exclude bulky non-boot payloads (`TOOLS`, `BROWSER.BIN`, `SRC.TAR`, `DOOM1.WAD`, `src`, `tests`, `libreoffice`) while keeping the IceWM desktop stack for fast USB / E2E images (`make usb-image` sets `USB_SLIM=1` and `DESKTOP=icewm` by default; pass `USB_SLIM=0` for a full USB image).
 - `--bios` / `--no-bios`: Enable or disable Limine legacy BIOS stage installation (default: enabled automatically when an x86_64 kernel is staged).
 - `--dry-run`: Validate inputs and print the partition geometry without writing an image.
 
@@ -118,7 +118,7 @@ When booted with `hobbyos.installer=1` (or `/boot/INSTALL.MODE`), the kernel ski
 3. **Step 3 — Hostname & Network**: Set system hostname (`hobbyos`) and choose DHCP or static IPv4 (`IP/Mask/Gateway/DNS`) with live validation.
 4. **Step 4 — Target Disk Selection**: Lists `/dev/disk0`..`/dev/disk15` with bus, size, model, and existing partition summary. The live USB drive is marked `[BOOT MEDIA]` and cannot be selected. Includes `[Rescan Disks]`.
 5. **Step 5 — Partitioning Scheme**: Guided Entire Disk or Custom Sizes (`esp_mb`, `root_mb`, `swap_mb`, and swap partition vs `/swapfile`), shown with a proportional `[ESP | Root (ext4) | Swap]` layout bar.
-6. **Step 6 — User Account & Desktop Environment**: Configure username, full name, user/root passwords, and default desktop (`icewm` or `hobby`).
+6. **Step 6 — User Account & Desktop Environment**: Configure username, full name, user/root passwords, and IceWM (`icewm`, the sole permitted desktop environment).
 7. **Step 7 — Review Summary & Destructive Confirmation**: Displays full plan and requires typing `YES` before partitioning begins.
 8. **Step 8 — Live Install Progress & Verification**: Executes GPT write, FAT16 ESP format + EFI/kernel staging, ext4 root format + rootfs copy, `/etc` config generation (`/etc/hostname`, `/etc/fstab`, `/etc/hobbyos-install.conf`, `/etc/users.conf`, `/etc/network/interfaces`), clean `/boot/limine.conf`, and final `ext4_fsck_run()` verification, then offers *Reboot*, *Power Off*, or *Shell*.
 

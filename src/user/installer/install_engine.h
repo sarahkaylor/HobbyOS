@@ -37,7 +37,7 @@ typedef struct install_config {
   char fullname[64];        /* default "HobbyOS User" */
   char user_password[64];
   char root_password[64];
-  char desktop[16];         /* "icewm" or "hobby" */
+  char desktop[16];         /* "icewm" (only permitted desktop environment) */
   uint32_t esp_mb;          /* default 64 (min 32, max 1024) */
   uint32_t root_mb;         /* 0 = use all remaining space after ESP + swap */
   uint32_t swap_mb;         /* 0 = none, default 256 (or swapfile) */

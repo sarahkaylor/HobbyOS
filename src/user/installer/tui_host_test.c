@@ -413,6 +413,7 @@ static void run_pty_wizard_test(const char *shot_dir) {
   /* Step 7: Review Summary & Destructive YES Confirmation */
   assert(pty_wait_for(master_fd, &term, "Review Installation Summary", 2000));
   assert(pty_wait_for(master_fd, &term, "workstation", 1000));
+  assert(pty_wait_for(master_fd, &term, "Desktop=icewm", 1000));
   pty_send(master_fd, "\r"); /* Install HobbyOS */
 
   assert(pty_wait_for(master_fd, &term, "WARNING: Confirm Destructive Disk Write", 2000));

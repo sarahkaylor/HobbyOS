@@ -226,6 +226,12 @@ static void test_validation(const char *img_path) {
   CHECK(install_validate_config(&bad, &disk, err, sizeof(err)) != 0,
         "uppercase username must be rejected");
 
+  /* Invalid desktop environment (only icewm is permitted) */
+  bad = cfg;
+  snprintf(bad.desktop, sizeof(bad.desktop), "hobby");
+  CHECK(install_validate_config(&bad, &disk, err, sizeof(err)) != 0,
+        "non-icewm desktop ('hobby') must be rejected");
+
   /* Invalid static IP */
   bad = cfg;
   bad.net_dhcp = 0;

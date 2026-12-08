@@ -27,6 +27,7 @@ build.log
 # Disk images
 disk.img
 guest.img
+hobbyos-usb.img
 
 # Local x64 remote-build artifacts (skills/hobbyos-x64-remote-build): tarballs,
 # pulled hobbyos.elf/disk.img/boot.log and manifests.  Never ship these in the

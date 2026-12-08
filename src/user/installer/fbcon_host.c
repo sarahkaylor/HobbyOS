@@ -846,7 +846,11 @@ int main(int argc, char **argv) {
   }
   child_argv[ca] = NULL;
 
-  char *child_env[3] = {"TERM=hbterm", "TERMINFO=/TERMINFO", NULL};
+  const char *term_env = "TERM=hbterm";
+  if (access("/TERMINFO/h/hbterm-color", R_OK) == 0) {
+    term_env = "TERM=hbterm-color";
+  }
+  char *child_env[3] = {(char *)term_env, "TERMINFO=/TERMINFO", NULL};
   int fdmap[3][2] = {
       {in_pipe[0], 0},
       {out_pipe[1], 1},

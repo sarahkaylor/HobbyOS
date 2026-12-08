@@ -257,6 +257,14 @@ SLIM_KEEP_FILES = {
     "FIND.BIN",
     "DIFF.BIN",
     "XSESSION.BIN",
+    "XHOBBY.BIN",
+    "ICEWM.BIN",
+    "ICEWMBG.BIN",
+    "ICEWMHNT.BIN",
+    "ICESH.BIN",
+    "HBHOST.BIN",
+    "XCALCR.BIN",
+    "XEYESR.BIN",
     "SYSMON.BIN",
 }
 
@@ -892,7 +900,7 @@ def main(argv: list[str] | None = None) -> int:
         if fbcon_bin:
             shutil.copy2(fbcon_bin, os.path.join(root_dir, "FBCON.BIN"))
 
-        # Ensure hbterm terminfo is available for curses wizard if present
+        # Ensure hbterm and hbterm-color terminfo entries are available for curses wizard
         hbterm_dst = os.path.join(root_dir, "TERMINFO", "h", "hbterm")
         if not os.path.isfile(hbterm_dst):
             for arch_dir in ("arm", "intel"):
@@ -900,6 +908,41 @@ def main(argv: list[str] | None = None) -> int:
                 if os.path.isfile(cand):
                     shutil.copy2(cand, hbterm_dst)
                     break
+
+        hbterm_color_dst = os.path.join(root_dir, "TERMINFO", "h", "hbterm-color")
+        if not os.path.isfile(hbterm_color_dst):
+            tic = find_tool(["tic"])
+            if tic:
+                ti_src = os.path.join(tmpdir, "hbterm-color.ti")
+                ti_out = os.path.join(tmpdir, "terminfo-out")
+                os.makedirs(ti_out, exist_ok=True)
+                with open(ti_src, "w", encoding="utf-8") as tf:
+                    tf.write(
+                        "hbterm-color|HobbyOS color framebuffer terminal,\n"
+                        "\tam, msgr, xenl, xon,\n"
+                        "\tcols#80, it#8, lines#24, vt#3,\n"
+                        "\tcolors#8, pairs#64,\n"
+                        "\tbel=^G, bold=\\E[1m, civis=\\E[?25l, clear=\\E[H\\E[2J,\n"
+                        "\tcnorm=\\E[?25h, cr=^M, cub1=^H, cud1=^J, cuf1=\\E[C,\n"
+                        "\tcup=\\E[%i%p1%d;%p2%dH, cuu1=\\E[A, ed=\\E[J, el=\\E[K,\n"
+                        "\tel1=\\E[1K, home=\\E[H, ind=^J, kbs=^H, kcbt=\\E[Z, kcub1=\\EOD,\n"
+                        "\tkcud1=\\EOB, kcuf1=\\EOC, kcuu1=\\EOA, kdch1=\\E[3~, kend=\\E[F,\n"
+                        "\tkf1=\\E[11~, kf10=\\E[21~, kf11=\\E[23~, kf12=\\E[24~,\n"
+                        "\tkf2=\\E[12~, kf3=\\E[13~, kf4=\\E[14~, kf5=\\E[15~, kf6=\\E[17~,\n"
+                        "\tkf7=\\E[18~, kf8=\\E[19~, kf9=\\E[20~, khome=\\E[H,\n"
+                        "\tkich1=\\E[2~, knp=\\E[6~, kpp=\\E[5~, op=\\E[39;49m, rev=\\E[7m,\n"
+                        "\trmacs=\\E(B, rmkx=\\E[?1l\\E>, rmso=\\E[0m, rmul=\\E[0m,\n"
+                        "\tsetab=\\E[4%p1%dm, setaf=\\E[3%p1%dm, sgr0=\\E[0m,\n"
+                        "\tsmacs=\\E(0, smkx=\\E[?1h\\E=, smso=\\E[7m, smul=\\E[4m,\n"
+                        "\tacsc=``aaffggiijjkkllmmnnooppqqrrssttuuvvwwxxyyzz{{||}}~~,\n"
+                    )
+                tic_res = subprocess.run([tic, "-x", "-o", ti_out, ti_src], capture_output=True, text=True)
+                if tic_res.returncode == 0:
+                    for sub in ("h", "68"):
+                        c_path = os.path.join(ti_out, sub, "hbterm-color")
+                        if os.path.isfile(c_path):
+                            shutil.copy2(c_path, hbterm_color_dst)
+                            break
 
         # Populate /boot-assets/ so the offline installer works with zero network
         ba_dir = os.path.join(root_dir, "boot-assets")

@@ -210,13 +210,13 @@ wizard_exit_action_t wizard_run(install_config_t *cfg, const wizard_options_t *o
       "UTC", "America/New_York", "America/Chicago", "America/Los_Angeles",
       "Europe/London", "Europe/Berlin", "Asia/Tokyo"};
   static const char *net_modes[] = {"DHCP (Automatic)", "Static IPv4"};
-  static const char *desktops[] = {"icewm", "hobby"};
+  static const char *desktops[] = {"icewm"};
 
   int keymap_idx = find_choice_idx(cfg->keymap, keymaps, 6);
   int locale_idx = find_choice_idx(cfg->locale, locales, 5);
   int tz_idx = find_choice_idx(cfg->timezone, timezones, 7);
   int net_idx = cfg->net_dhcp ? 0 : 1;
-  int desk_idx = find_choice_idx(cfg->desktop, desktops, 2);
+  int desk_idx = 0;
 
   for (;;) {
     if (step == 1) {
@@ -402,19 +402,19 @@ wizard_exit_action_t wizard_run(install_config_t *cfg, const wizard_options_t *o
       fields[5].label = "Desktop Environment:";
       fields[5].kind = TUI_FIELD_CHOICE;
       fields[5].choices = desktops;
-      fields[5].choice_count = 2;
+      fields[5].choice_count = 1;
       fields[5].choice_idx = &desk_idx;
 
       int rc = tui_form(
           6, WIZ_TOTAL_STEPS, "User & Desktop", "User Account & Desktop",
-          "Create your primary user account and pick the default desktop.",
+          "Create your primary user account (default desktop: IceWM).",
           fields, 6, "Next", "Back",
           "Usernames must start with a lowercase letter and contain only a-z, "
-          "0-9, '_' or '-'. Choose between IceWM (X11) or HobbyOS Native desktop.");
+          "0-9, '_' or '-'. IceWM (X11) is the sole supported desktop environment.");
       if (rc == TUI_ACT_BACK) {
         step = 5;
       } else {
-        snprintf(cfg->desktop, sizeof(cfg->desktop), "%s", desktops[desk_idx]);
+        snprintf(cfg->desktop, sizeof(cfg->desktop), "icewm");
         if (!wizard_validate_username(cfg->username)) {
           tui_message_modal("Invalid Username",
                             "Username must be non-empty, not 'root', start with "

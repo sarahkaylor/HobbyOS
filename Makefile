@@ -73,10 +73,11 @@ ifneq ($(filter lo_test_run lo_test_build,$(MAKECMDGOALS)),)
 endif
 MODE ?= desktop
 ifneq ($(filter usb-image installer_e2e_test,$(MAKECMDGOALS)),)
-  DESKTOP ?= hobby
+  DESKTOP := icewm
   BROWSER_SKIP ?= 1
   TOOLS_SKIP ?= 1
   STAGE_TOOLS ?= 0
+  MEDIA_SKIP ?= 1
 endif
 ROOT_FS ?= ext4
 # Default core count for `make run` (browser-capable desktop; 4-8 cores is
@@ -3125,7 +3126,10 @@ endif
 # IceWM disks (the curses stage runs with the X stack they are built from;
 # stage-disk.sh copies the stage's disk/TERMINFO tree).
 ifeq ($(DESKTOP),icewm)
-disk.img: $(CURSES_BIN) $(GTK_BIN) $(PAROLE_BIN)
+disk.img: $(CURSES_BIN)
+ifneq ($(MEDIA_SKIP),1)
+disk.img: $(GTK_BIN) $(PAROLE_BIN)
+endif
 endif
 
 disk.img: $(FSCKEXT4_BIN) $(OOMSWAP_BIN) $(INSTALL_BIN) $(FBCON_BIN)
@@ -3463,8 +3467,10 @@ endif
 	$(call STG_PUT,$(NANO_BIN),/NANO.BIN)
 ifeq ($(DESKTOP),icewm)
 	$(call STG_PUT,$(CURSES_BIN),/CURSES.BIN)
+ifneq ($(MEDIA_SKIP),1)
 	$(call STG_PUT,$(GTK_BIN),/GTK.BIN)
 	$(call STG_PUT,$(PAROLE_BIN),/PAROLE.BIN)
+endif
 endif
 	$(call STG_PUT,$(NES_BIN),/NES.BIN)
 	# Selfhost W2 (mtools port): in-OS /TOOLS copies of the ported

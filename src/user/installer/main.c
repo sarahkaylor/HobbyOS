@@ -36,7 +36,7 @@ static void print_usage(const char *prog) {
       "  --user <name>         Primary user account\n"
       "  --password <pw>       User password\n"
       "  --root-password <pw>  Root password\n"
-      "  --desktop <name>      Desktop environment (icewm | hobby)\n"
+      "  --desktop <name>      Desktop environment (icewm only)\n"
       "  --esp-mb <n>          EFI System Partition size in MiB\n"
       "  --root-mb <n>         Root partition size in MiB (0 = remaining)\n"
       "  --swap-mb <n>         Swap partition size in MiB\n"

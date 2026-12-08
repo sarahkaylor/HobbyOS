@@ -517,8 +517,8 @@ int install_validate_config(const install_config_t *cfg,
     set_err(err_buf, err_sz, "Architecture must be 'x86_64' or 'aarch64'");
     return -1;
   }
-  if (strcmp(cfg->desktop, "icewm") != 0 && strcmp(cfg->desktop, "hobby") != 0) {
-    set_err(err_buf, err_sz, "Desktop must be 'icewm' or 'hobby'");
+  if (strcmp(cfg->desktop, "icewm") != 0) {
+    set_err(err_buf, err_sz, "Desktop must be 'icewm' (only permitted desktop environment)");
     return -1;
   }
   if (!is_valid_hostname(cfg->hostname)) {

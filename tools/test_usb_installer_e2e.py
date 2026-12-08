@@ -462,7 +462,13 @@ def verify_target_host(target_img: str, tmpdir: str, expected_hostname: str) -> 
         inst_conf = cat_file("/etc/hobbyos-install.conf")
         if "HOSTNAME=" not in inst_conf and "hostname" not in inst_conf.lower():
             raise RuntimeError(f"Phase 2: /etc/hobbyos-install.conf looks empty/invalid:\n{inst_conf}")
-        print(f"[Phase 2] Verified /etc/hostname={hostname_val!r} and /etc/hobbyos-install.conf via debugfs: PASS")
+        if "DESKTOP=icewm" not in inst_conf:
+            raise RuntimeError(f"Phase 2: expected DESKTOP=icewm in /etc/hobbyos-install.conf:\n{inst_conf}")
+        root_ls = subprocess.check_output([debugfs, "-R", "ls -l /", p2_raw], text=True, stderr=subprocess.PIPE)
+        for req_bin in ("XSESSION.BIN", "ICEWM.BIN", "XHOBBY.BIN"):
+            if req_bin not in root_ls:
+                raise RuntimeError(f"Phase 2: missing {req_bin} on installed ext4 rootfs")
+        print(f"[Phase 2] Verified /etc/hostname={hostname_val!r}, DESKTOP=icewm, and IceWM binaries via debugfs: PASS")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -538,7 +544,7 @@ def main(argv: list[str] | None = None) -> int:
         install_mode_text = (
             f"{limine_cmdline} --unattended{target_flag} "
             f"--hostname {args.hostname} --user {args.user} "
-            f"--desktop hobby --esp-mb 64 --swap-mb {args.swap_mb}"
+            f"--desktop icewm --esp-mb 64 --swap-mb {args.swap_mb}"
         )
         prepare_auto_installer_usb(args.usb_img, usb_e2e, args.arch, limine_cmdline, install_mode_text)
 
@@ -577,7 +583,10 @@ def main(argv: list[str] | None = None) -> int:
             print("[Phase 3] FAIL: installed target.img booted into installer mode instead of installed OS!", file=sys.stderr)
             return 1
 
-        print(f"[Phase 3] Installed HobbyOS booted cleanly from target.img alone in {dt3:.2f}s: PASS")
+        if "Mode: DESKTOP (icewm)" not in log3 and "XSESSION.BIN" not in log3:
+            print(f"[Phase 3] FAIL: installed target.img did not launch IceWM session\n--- Tail ---\n{log3[-2500:]}", file=sys.stderr)
+            return 1
+        print(f"[Phase 3] Installed HobbyOS (IceWM) booted cleanly from target.img alone in {dt3:.2f}s: PASS")
         print("[E2E] ALL 3 PHASES PASSED!")
         return 0
     except Exception as exc:
