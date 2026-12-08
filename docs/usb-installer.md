@@ -46,6 +46,7 @@ Useful `tools/mkusb.py` flags:
 - `--esp-mb <64..128>`: ESP partition size in MiB (default `64`).
 - `--disk-mb <N>`: Override total image size in MiB (`0` = auto-sized with headroom).
 - `--auto-installer [CMDLINE]`: Write `/boot/INSTALL.MODE` on the ESP and set `timeout: 0` for unattended boot testing.
+- `--slim`: Exclude bulky non-boot payloads (`TOOLS`, `BROWSER.BIN`, `SRC.TAR`, `DOOM1.WAD`, `src`, `tests`, `libreoffice`) for fast USB / E2E images (`make usb-image` sets `USB_SLIM=1` and `DESKTOP=hobby` by default; pass `USB_SLIM=0 DESKTOP=icewm` for a full desktop USB image).
 - `--bios` / `--no-bios`: Enable or disable Limine legacy BIOS stage installation (default: enabled automatically when an x86_64 kernel is staged).
 - `--dry-run`: Validate inputs and print the partition geometry without writing an image.
 

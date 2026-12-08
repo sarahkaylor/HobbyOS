@@ -153,7 +153,7 @@ def parse_gpt(img_path: str) -> dict:
     return {"total_sectors": total_sectors, "last_usable": last_u, "parts": parts}
 
 
-def prepare_auto_installer_usb(src_usb: str, dst_usb: str, arch: str, cmdline: str) -> None:
+def prepare_auto_installer_usb(src_usb: str, dst_usb: str, arch: str, limine_cmdline: str, install_mode_text: str) -> None:
     """Clone src_usb and inject /boot/INSTALL.MODE + fast timeout into Partition 1 ESP."""
     shutil.copy2(src_usb, dst_usb)
     gpt = parse_gpt(dst_usb)
@@ -187,7 +187,7 @@ def prepare_auto_installer_usb(src_usb: str, dst_usb: str, arch: str, cmdline: s
 
         mode_file = os.path.join(td, "INSTALL.MODE")
         with open(mode_file, "w", encoding="utf-8") as mf:
-            mf.write(cmdline.strip() + "\n")
+            mf.write(install_mode_text.strip() + "\n")
         subprocess.run([mcopy, "-o", "-i", esp_img, mode_file, "::/boot/INSTALL.MODE"], check=True, env=env)
 
         # Rewrite limine.conf with timeout: 0 and entry 1 matching auto-installer cmdline
@@ -198,7 +198,7 @@ def prepare_auto_installer_usb(src_usb: str, dst_usb: str, arch: str, cmdline: s
                 "/Install HobbyOS (Auto E2E)\n"
                 "protocol: linux\n"
                 "path: boot():/boot/hobbyos.bin\n"
-                f"cmdline: {cmdline}\n"
+                f"cmdline: {limine_cmdline}\n"
             )
         else:
             lcfg = (
@@ -207,7 +207,7 @@ def prepare_auto_installer_usb(src_usb: str, dst_usb: str, arch: str, cmdline: s
                 "/Install HobbyOS (Auto E2E)\n"
                 "protocol: multiboot1\n"
                 "path: boot():/boot/hobbyos.elf\n"
-                f"cmdline: {cmdline}\n"
+                f"cmdline: {limine_cmdline}\n"
             )
         lcfg_file = os.path.join(td, "limine.conf")
         with open(lcfg_file, "w", encoding="utf-8") as lf:
@@ -333,16 +333,18 @@ def run_qemu_boot(
             elapsed = time.monotonic() - t0
             if elapsed >= timeout_s:
                 break
-            try:
-                data = proc.stdout.read(4096)
-                if data:
+            while True:
+                try:
+                    data = proc.stdout.read(8192)
+                    if not data:
+                        break
                     chunks.append(data)
-            except BlockingIOError:
-                pass
+                except BlockingIOError:
+                    break
             if proc.poll() is not None:
                 while True:
                     try:
-                        more = proc.stdout.read(4096)
+                        more = proc.stdout.read(8192)
                         if not more:
                             break
                         chunks.append(more)
@@ -353,7 +355,7 @@ def run_qemu_boot(
             if stop_markers:
                 text = b"".join(chunks).decode("utf-8", errors="replace")
                 if all(m in text for m in stop_markers):
-                    time.sleep(0.3)
+                    time.sleep(0.2)
                     if proc.poll() is not None:
                         exited_cleanly = proc.returncode == 0
                     break
@@ -362,10 +364,10 @@ def run_qemu_boot(
         if proc.poll() is None:
             proc.terminate()
             try:
-                proc.wait(timeout=3)
+                proc.wait(timeout=1)
             except subprocess.TimeoutExpired:
                 proc.kill()
-                proc.wait(timeout=3)
+                proc.wait(timeout=1)
         if proc.stdout is not None:
             try:
                 rem = proc.stdout.read()
@@ -472,7 +474,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--timeout", type=float, default=28.0, help="Per-boot timeout in seconds (<30s per GEMINI.md)")
     ap.add_argument("--intel-usb-bus", choices=["xhci", "nvme", "ahci"], default="xhci")
     ap.add_argument("--intel-target-bus", choices=["nvme", "ahci", "xhci"], default="nvme")
-    ap.add_argument("--hostname", default="hobbyos", help="Expected installed /etc/hostname (default: hobbyos)")
+    ap.add_argument("--hostname", default="hobby-e2e", help="Expected installed /etc/hostname (default: hobby-e2e)")
+    ap.add_argument("--user", default="tester", help="Unattended install username (default: tester)")
+    ap.add_argument("--swap-mb", type=int, default=16, help="Unattended install swap size in MiB (default: 16)")
     ap.add_argument("--dry-run", action="store_true", help="Print planned QEMU commands & checks without booting")
     ap.add_argument("--keep-tmp", action="store_true", help="Keep temporary directory on exit for debugging")
     args = ap.parse_args(argv)
@@ -527,8 +531,13 @@ def main(argv: list[str] | None = None) -> int:
         with open(target_img, "wb") as tf:
             tf.truncate(args.target_mb * 1024 * 1024)
 
-        cmdline = "hobbyos.installer=1 hobbyos.console=serial hobbyos.auto_install=1"
-        prepare_auto_installer_usb(args.usb_img, usb_e2e, args.arch, cmdline)
+        limine_cmdline = "hobbyos.installer=1 hobbyos.console=serial hobbyos.auto_install=1"
+        install_mode_text = (
+            f"{limine_cmdline} --unattended --target /dev/disk1 "
+            f"--hostname {args.hostname} --user {args.user} "
+            f"--desktop hobby --esp-mb 64 --swap-mb {args.swap_mb}"
+        )
+        prepare_auto_installer_usb(args.usb_img, usb_e2e, args.arch, limine_cmdline, install_mode_text)
 
         # Phase 1: Boot two-disk QEMU and wait for unattended install completion + poweroff
         print(f"[Phase 1] Booting {args.arch} QEMU with USB ({usb_bus}) + blank {args.target_mb} MiB target ({tgt_bus})...")
