@@ -1353,7 +1353,7 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
         f->ref_count = 0;
         return -ENOTDIR;
       }
-      if (bd && bd->ro && ((flags & 3) == 1)) {
+      if (bd && bd->ro && ((flags & 3) != 0)) {
         f->type = FILE_TYPE_EMPTY;
         f->ref_count = 0;
         return -EROFS;
