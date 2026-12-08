@@ -72,6 +72,12 @@ ifneq ($(filter lo_test_run lo_test_build,$(MAKECMDGOALS)),)
   MODE ?= lo_test
 endif
 MODE ?= desktop
+ifneq ($(filter usb-image installer_e2e_test,$(MAKECMDGOALS)),)
+  DESKTOP ?= hobby
+  BROWSER_SKIP ?= 1
+  TOOLS_SKIP ?= 1
+  STAGE_TOOLS ?= 0
+endif
 ROOT_FS ?= ext4
 # Default core count for `make run` (browser-capable desktop; 4-8 cores is
 # the standing requirement — never ship -smp 1 as the default).
@@ -4098,8 +4104,8 @@ else
 endif
 
 TUI_HOST_TEST = tui_host_test_host
-$(TUI_HOST_TEST): src/user/installer/tui.c src/user/installer/wizard.c src/user/installer/tui_host_test.c src/user/installer/tui.h src/user/installer/wizard.h src/user/installer/install_engine.h
-	$(HOST_CC) -Wall -Wextra -g -O1 -DHOST_TEST -Isrc/include -Isrc/user/installer $(TUI_HOST_NCURSES_INC) src/user/installer/tui.c src/user/installer/wizard.c src/user/installer/tui_host_test.c $(TUI_HOST_NCURSES_LIB) -o $@
+$(TUI_HOST_TEST): src/user/installer/tui.c src/user/installer/wizard.c src/user/installer/fbcon_host.c src/user/installer/tui_host_test.c src/user/installer/tui.h src/user/installer/wizard.h src/user/installer/fbcon_host.h src/user/installer/install_engine.h
+	$(HOST_CC) -Wall -Wextra -g -O1 -DHOST_TEST -DFBCON_NO_MAIN -Isrc/include -Isrc/user/installer $(TUI_HOST_NCURSES_INC) src/user/installer/tui.c src/user/installer/wizard.c src/user/installer/fbcon_host.c src/user/installer/tui_host_test.c $(TUI_HOST_NCURSES_LIB) -o $@
 
 .PHONY: installer_host_test usb-image installer_e2e_test
 installer_host_test: $(BLKDEV_TEST) $(INSTALL_ENGINE_TEST) $(TUI_HOST_TEST)
@@ -4107,12 +4113,14 @@ installer_host_test: $(BLKDEV_TEST) $(INSTALL_ENGINE_TEST) $(TUI_HOST_TEST)
 	PATH="/opt/homebrew/opt/e2fsprogs/sbin:/opt/homebrew/sbin:$(PATH)" ./$(INSTALL_ENGINE_TEST)
 	./$(TUI_HOST_TEST)
 
+USB_SLIM ?= 1
+USB_SLIM_ARG := $(if $(filter 1,$(USB_SLIM)),--slim,)
 USB_ROOT_ARG := $(if $(filter fat16,$(ROOT_FS)),,--root-dir $(ROOT_STAGE))
 usb-image: disk.img $(INSTALL_BIN) $(FBCON_BIN)
 ifeq ($(ARCH),arm)
-	python3 tools/mkusb.py --arch arm --arm-kernel hobbyos.bin --install-bin $(INSTALL_BIN) --fbcon-bin $(FBCON_BIN) $(USB_ROOT_ARG) --out hobbyos-usb.img
+	python3 tools/mkusb.py --arch arm --arm-kernel hobbyos.bin --install-bin $(INSTALL_BIN) --fbcon-bin $(FBCON_BIN) $(USB_ROOT_ARG) $(USB_SLIM_ARG) --out hobbyos-usb.img
 else
-	python3 tools/mkusb.py --arch intel --x64-kernel obj/intel/hobbyos.boot.elf --install-bin $(INSTALL_BIN) --fbcon-bin $(FBCON_BIN) $(USB_ROOT_ARG) --out hobbyos-usb.img
+	python3 tools/mkusb.py --arch intel --x64-kernel obj/intel/hobbyos.boot.elf --install-bin $(INSTALL_BIN) --fbcon-bin $(FBCON_BIN) $(USB_ROOT_ARG) $(USB_SLIM_ARG) --out hobbyos-usb.img
 endif
 
 installer_e2e_test: usb-image

@@ -144,9 +144,138 @@ def ensure_stage_permissions(root_dir: str) -> None:
             os.chmod(fp, 0o755 if exec_bit else 0o644)
 
 
-def copy_tree_clean(src: str, dst: str) -> None:
+SLIM_SKIP_DIRS = {
+    "_e2r_tmp",
+    "TOOLS",
+    "SRC",
+    "src",
+    "tests",
+    "third_party",
+    "libreoffice",
+    "GAMES",
+    "TESTDIR",
+}
+
+SLIM_SKIP_FILES = {
+    "BROWSER.BIN",
+    "BIG.BIN",
+    "DOOM1.WAD",
+    "DOOM.BIN",
+    "DOOML.BIN",
+    "DOOM.ELF",
+    "SRC.TAR",
+    "BUILD_KERNEL.SH",
+    "SOFFICE.BIN",
+    "SWRITER.BIN",
+    "SCALC.BIN",
+    "SIMPRESS.BIN",
+    "SDRAW.BIN",
+    "SMATH.BIN",
+    "SBASE.BIN",
+    "NES.BIN",
+    "SELFHOST.BIN",
+    "DEJAVU.TTF",
+    "PAROLE.BIN",
+    "GTK.BIN",
+    "VLC.BIN",
+    "STAGE4K.BIN",
+    "OOMSWAP.BIN",
+    "STRESS.BIN",
+    "TORTURE.BIN",
+    "GFXBENCH.BIN",
+    "GRAPHICS.BIN",
+    "TIMEOUT.BIN",
+    "SPAWN.BIN",
+    "SPAWNEX.BIN",
+    "PROCCHLD.BIN",
+    "SUBPRB.BIN",
+    "PIPEPRB.BIN",
+    "MONITORT.BIN",
+    "ICUSMK.BIN",
+    "NETFIX.BIN",
+    "EXT2ROOT.BIN",
+    "POLLBRK.BIN",
+    "HDYN.BIN",
+    "LSDYN.BIN",
+    "CATDYN.BIN",
+    "MEMTEST.BIN",
+    "FILEIO.BIN",
+    "FORKTEST.BIN",
+    "HEAPTEST.BIN",
+    "SMPTEST.BIN",
+    "PIPETEST.BIN",
+    "NETTEST.BIN",
+    "NFSTEST.BIN",
+    "BLKTEST.BIN",
+    "ERRTEST.BIN",
+    "CXXSMOKE.BIN",
+    "POLLTST.BIN",
+    "SOCK2TST.BIN",
+    "RANDTST.BIN",
+    "DNSTST.BIN",
+    "SQLTEST.BIN",
+    "HOME.HTM",
+    "TALL.HTM",
+    "E2E.TXT",
+    "DRAGME.TXT",
+}
+
+SLIM_KEEP_FILES = {
+    "INSTALL.BIN",
+    "FBCON.BIN",
+    "DESKTOP.BIN",
+    "CONSOLE.BIN",
+    "SH.BIN",
+    "SHELL.BIN",
+    "LS.BIN",
+    "CAT.BIN",
+    "CP.BIN",
+    "MV.BIN",
+    "RM.BIN",
+    "MKDIR.BIN",
+    "TOUCH.BIN",
+    "EDITOR.BIN",
+    "PS.BIN",
+    "FREE.BIN",
+    "UPTIME.BIN",
+    "KILL.BIN",
+    "PING.BIN",
+    "NC.BIN",
+    "IFCONFIG.BIN",
+    "FSCKEXT4.BIN",
+    "LIBC.SO",
+    "LDHOBBY.SO",
+    "NANO.BIN",
+    "GREP.BIN",
+    "LESS.BIN",
+    "HEAD.BIN",
+    "TAIL.BIN",
+    "SORT.BIN",
+    "UNIQ.BIN",
+    "WC.BIN",
+    "SED.BIN",
+    "FIND.BIN",
+    "DIFF.BIN",
+    "XSESSION.BIN",
+    "SYSMON.BIN",
+}
+
+
+def is_slim_excluded(rel_f: str) -> bool:
+    name = os.path.basename(rel_f)
+    upper = name.upper()
+    if upper in SLIM_KEEP_FILES:
+        return False
+    if upper in SLIM_SKIP_FILES:
+        return True
+    if "/" not in rel_f and upper.endswith(("_T.BIN", "TEST.BIN", "TEST2.BIN", "TEST3.BIN", "TST.BIN")):
+        return True
+    return False
+
+
+def copy_tree_clean(src: str, dst: str, slim: bool = False) -> None:
     """Copy a rootfs directory tree into dst, skipping transient/boot-marker paths."""
-    skip_top = {"_e2r_tmp"}
+    skip_top = {"_e2r_tmp"} | (SLIM_SKIP_DIRS if slim else set())
     skip_rel = {"boot/INSTALL.MODE", "INSTALL.MODE"}
     for cur, dirs, files in os.walk(src, followlinks=False):
         rel_cur = os.path.relpath(cur, src)
@@ -166,6 +295,8 @@ def copy_tree_clean(src: str, dst: str) -> None:
         for fn in files:
             rel_f = fn if rel_cur == "." else f"{rel_cur}/{fn}".replace("\\", "/")
             if rel_f in skip_rel:
+                continue
+            if slim and is_slim_excluded(rel_f):
                 continue
             sp = os.path.join(cur, fn)
             dp = os.path.join(dst_cur, fn)
@@ -536,6 +667,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_false",
         help="Skip Limine legacy BIOS boot installation (UEFI-only GPT)",
     )
+    ap.add_argument(
+        "--slim",
+        action="store_true",
+        help="Exclude bulky non-boot payloads (TOOLS, BROWSER.BIN, SRC.TAR, DOOM1.WAD, tests) for fast USB/E2E images",
+    )
     ap.add_argument("--dry-run", action="store_true", help="Validate inputs and print planned layout without writing")
     ap.add_argument("--quiet", action="store_true", help="Suppress summary output")
     return ap.parse_args(argv)
@@ -655,7 +791,12 @@ def main(argv: list[str] | None = None) -> int:
     p2_start_lba = p1_end_lba + 1  # 1 MiB aligned (2048 + N * 2048)
 
     # Estimate Partition 2 content bytes before creating staging temp dir
-    est_bytes = dir_tree_bytes(args.root_dir) if args.root_dir else 4 * 1024 * 1024
+    if args.root_dir and not args.slim:
+        est_bytes = dir_tree_bytes(args.root_dir)
+    elif args.root_dir and args.slim:
+        est_bytes = 24 * 1024 * 1024
+    else:
+        est_bytes = 4 * 1024 * 1024
     for extra in (x64_kernel, arm_kernel, install_bin, fbcon_bin, boot_x64_efi, boot_aa64_efi):
         if extra and os.path.isfile(extra):
             est_bytes += os.path.getsize(extra) * 2
@@ -737,7 +878,7 @@ def main(argv: list[str] | None = None) -> int:
 
         # Populate live rootfs staging directory
         if args.root_dir:
-            copy_tree_clean(args.root_dir, root_dir)
+            copy_tree_clean(args.root_dir, root_dir, slim=args.slim)
         for d in ("bin", "sbin", "etc", "boot", "dev", "proc", "tmp", "mnt", "home", "TERMINFO/h"):
             os.makedirs(os.path.join(root_dir, d), exist_ok=True)
 
