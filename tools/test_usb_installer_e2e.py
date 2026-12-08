@@ -3,8 +3,8 @@
 
 Phase 1: Create a blank 512 MiB target.img, boot QEMU from hobbyos-usb.img
          (disk 0) with target.img attached as disk 1, run the unattended serial
-         installer against /dev/disk1, and wait for clean completion & poweroff
-         (strictly < 30s per boot step per GEMINI.md).
+         installer against the auto-detected non-boot target disk, and wait for
+         clean completion & poweroff (strictly < 30s per boot step per GEMINI.md).
 Phase 2: Verify target.img on the host (Protective MBR, Primary/Backup GPT
          CRCs, FAT16 ESP via fsck.fat/mtools, installed clean limine.conf,
          Partition 2 ext4 via e2fsck -fn, and /etc/hostname +
@@ -189,6 +189,7 @@ def prepare_auto_installer_usb(src_usb: str, dst_usb: str, arch: str, limine_cmd
         with open(mode_file, "w", encoding="utf-8") as mf:
             mf.write(install_mode_text.strip() + "\n")
         subprocess.run([mcopy, "-o", "-i", esp_img, mode_file, "::/boot/INSTALL.MODE"], check=True, env=env)
+        subprocess.run([mcopy, "-o", "-i", esp_img, mode_file, "::/INSTALL.MODE"], check=True, env=env)
 
         # Rewrite limine.conf with timeout: 0 and entry 1 matching auto-installer cmdline
         if arch == "arm":
@@ -474,6 +475,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--timeout", type=float, default=28.0, help="Per-boot timeout in seconds (<30s per GEMINI.md)")
     ap.add_argument("--intel-usb-bus", choices=["xhci", "nvme", "ahci"], default="xhci")
     ap.add_argument("--intel-target-bus", choices=["nvme", "ahci", "xhci"], default="nvme")
+    ap.add_argument("--target", default=None, help="Explicit target device (default: omit to auto-pick non-boot disk)")
     ap.add_argument("--hostname", default="hobby-e2e", help="Expected installed /etc/hostname (default: hobby-e2e)")
     ap.add_argument("--user", default="tester", help="Unattended install username (default: tester)")
     ap.add_argument("--swap-mb", type=int, default=16, help="Unattended install swap size in MiB (default: 16)")
@@ -532,8 +534,9 @@ def main(argv: list[str] | None = None) -> int:
             tf.truncate(args.target_mb * 1024 * 1024)
 
         limine_cmdline = "hobbyos.installer=1 hobbyos.console=serial hobbyos.auto_install=1"
+        target_flag = f" --target {args.target}" if args.target else ""
         install_mode_text = (
-            f"{limine_cmdline} --unattended --target /dev/disk1 "
+            f"{limine_cmdline} --unattended{target_flag} "
             f"--hostname {args.hostname} --user {args.user} "
             f"--desktop hobby --esp-mb 64 --swap-mb {args.swap_mb}"
         )
