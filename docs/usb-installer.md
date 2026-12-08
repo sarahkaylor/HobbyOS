@@ -140,9 +140,9 @@ For automated testing or scripted provisioning, `INSTALL.BIN` supports non-inter
 
 At boot, the kernel checks both:
 - **Boot cmdline** (`hobbyos.installer=1`, `hobbyos.console=serial`, `hobbyos.auto_install=1`) from Multiboot1 `mbi+16` (x86_64) or FDT `/chosen/bootargs` (ARM64).
-- **`/boot/INSTALL.MODE`** on the ESP.
+- **`/boot/INSTALL.MODE`** (or `/boot/boot/INSTALL.MODE` on the ESP).
 
-When `hobbyos.auto_install=1` (or `auto_install=1` in `/boot/INSTALL.MODE`) is present, `/INSTALL.BIN` runs in `--unattended` mode against the specified `--target` (or auto-selects the first non-boot, non-read-only disk) and cleanly powers off upon verified completion.
+When `hobbyos.auto_install=1` (or `auto_install=1` in `INSTALL.MODE`) is present, `/INSTALL.BIN` runs in `--unattended` mode against the specified `--target` (or auto-selects the first non-boot, non-read-only disk — e.g. `/dev/disk0` when NVMe is the internal target and xHCI USB is `/dev/disk1`, or `/dev/disk1` on ARM VirtIO) and cleanly powers off upon verified completion.
 
 ---
 

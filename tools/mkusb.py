@@ -873,8 +873,12 @@ def main(argv: list[str] | None = None) -> int:
             cf.write(limine_cfg)
 
         if args.auto_installer is not None:
+            mode_content = args.auto_installer.strip() + "\n"
             with open(os.path.join(esp_dir, "boot", "INSTALL.MODE"), "w", encoding="utf-8") as imf:
-                imf.write(args.auto_installer.strip() + "\n")
+                imf.write(mode_content)
+            # ESP is mounted at /boot in VFS, so ::/INSTALL.MODE resolves as /boot/INSTALL.MODE
+            with open(os.path.join(esp_dir, "INSTALL.MODE"), "w", encoding="utf-8") as imf2:
+                imf2.write(mode_content)
 
         # Populate live rootfs staging directory
         if args.root_dir:
