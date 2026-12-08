@@ -1091,14 +1091,20 @@ void main(void) {
 
 #if !defined(KERNEL_MODE_UNIT_TEST) && !defined(KERNEL_MODE_TEST)
   {
+    static const char im_paths[3][24] = {
+      "/boot/boot/INSTALL.MODE",
+      "/boot/INSTALL.MODE",
+      "/INSTALL.MODE"
+    };
     struct file imf;
-    volatile uint8_t *zimf = (volatile uint8_t *)&imf;
-    for (unsigned z = 0; z < sizeof(imf); z++) zimf[z] = 0;
-    const char *im_path = "/boot/INSTALL.MODE";
-    int im_rc = vfs_open(im_path, 0, 0, &imf);
-    if (im_rc != 0) {
-      im_path = "/INSTALL.MODE";
+    const char *im_path = im_paths[0];
+    int im_rc = -1;
+    for (int pi = 0; pi < 3; pi++) {
+      volatile uint8_t *zimf = (volatile uint8_t *)&imf;
+      for (unsigned z = 0; z < sizeof(imf); z++) zimf[z] = 0;
+      im_path = im_paths[pi];
       im_rc = vfs_open(im_path, 0, 0, &imf);
+      if (im_rc == 0) break;
     }
     if (im_rc == 0) {
       g_installer_mode = 1;
