@@ -661,16 +661,24 @@ int fat16_esp_format(const fs_part_io_t *io,
   v.total_clusters = clusters;
   v.next_free_cluster = 2u;
 
-  /* Zero reserved + FATs + root directory */
-  uint8_t zero_buf[512];
-  memset(zero_buf, 0, sizeof(zero_buf));
+  /* Zero reserved + FATs + root directory in 64-sector (32 KiB) batches */
+  uint8_t *zero_buf = (uint8_t *)calloc(64u, 512u);
+  if (!zero_buf) {
+    set_err(err_buf, err_sz, "Out of memory zeroing FAT16 metadata");
+    return -1;
+  }
   uint32_t meta_secs = v.data_lba;
-  for (uint32_t s = 0; s < meta_secs; s++) {
-    if (fat_wr_sec(&v, s, zero_buf, 1u) != 0) {
+  uint32_t s = 0;
+  while (s < meta_secs) {
+    uint32_t chunk = (meta_secs - s > 64u) ? 64u : (meta_secs - s);
+    if (fat_wr_sec(&v, s, zero_buf, chunk) != 0) {
+      free(zero_buf);
       set_err(err_buf, err_sz, "I/O error zeroing FAT16 metadata");
       return -1;
     }
+    s += chunk;
   }
+  free(zero_buf);
 
   /* Build BPB boot sector */
   uint8_t bpb[512];
@@ -874,23 +882,32 @@ int fat16_esp_write_file(fat16_esp_vol_t *vol,
       prev_cl = cl;
 
       uint32_t base_lba = cluster_to_lba(vol, cl);
-      for (uint8_t s = 0; s < vol->spc; s++) {
-        size_t chunk = rem < 512u ? rem : 512u;
-        if (chunk == 512u) {
-          if (fat_wr_sec(vol, base_lba + s, src, 1u) != 0) {
-            fat_free_chain(vol, start_cl);
-            return -1;
-          }
-        } else {
-          memset(sec, 0, sizeof(sec));
-          if (chunk > 0) memcpy(sec, src, chunk);
-          if (fat_wr_sec(vol, base_lba + s, sec, 1u) != 0) {
-            fat_free_chain(vol, start_cl);
-            return -1;
-          }
+      if (rem >= cl_bytes) {
+        if (fat_wr_sec(vol, base_lba, src, vol->spc) != 0) {
+          fat_free_chain(vol, start_cl);
+          return -1;
         }
-        src += chunk;
-        rem -= chunk;
+        src += cl_bytes;
+        rem -= cl_bytes;
+      } else {
+        for (uint8_t s = 0; s < vol->spc; s++) {
+          size_t chunk = rem < 512u ? rem : 512u;
+          if (chunk == 512u) {
+            if (fat_wr_sec(vol, base_lba + s, src, 1u) != 0) {
+              fat_free_chain(vol, start_cl);
+              return -1;
+            }
+          } else {
+            memset(sec, 0, sizeof(sec));
+            if (chunk > 0) memcpy(sec, src, chunk);
+            if (fat_wr_sec(vol, base_lba + s, sec, 1u) != 0) {
+              fat_free_chain(vol, start_cl);
+              return -1;
+            }
+          }
+          src += chunk;
+          rem -= chunk;
+        }
       }
     }
   }
@@ -939,6 +956,13 @@ static int ext4_wr_blk(const fs_part_io_t *io, uint64_t blk, const void *buf) {
   uint64_t sec = blk * EXT4_SPB;
   if (sec + EXT4_SPB > io->nsectors) return -1;
   return io->write(io->ctx, sec, buf, EXT4_SPB);
+}
+
+static int ext4_wr_blks(const fs_part_io_t *io, uint64_t blk, const void *buf, uint32_t nblks) {
+  uint64_t sec = blk * EXT4_SPB;
+  uint64_t nsec = (uint64_t)nblks * EXT4_SPB;
+  if (sec > io->nsectors || nsec > io->nsectors - sec) return -1;
+  return io->write(io->ctx, sec, buf, (uint32_t)nsec);
 }
 
 static int is_pow_of(uint32_t v, uint32_t b) {
@@ -1174,17 +1198,27 @@ int ext4_format_root(const fs_part_io_t *io,
   uint32_t now_ts = (uint32_t)time(NULL);
   if (now_ts == 0) now_ts = 1763000000u;
 
-  /* 1. Zero all inode tables across all groups. */
-  memset(blk, 0, EXT4_BS);
+  /* 1. Zero all inode tables across all groups in 64-block (256 KiB) batches. */
+  uint32_t zero_batch = 64u;
+  uint8_t *zero_big = (uint8_t *)calloc(zero_batch, EXT4_BS);
+  if (!zero_big) {
+    free(gmeta); free(gdt_buf); free(blk);
+    set_err(err_buf, err_sz, "Out of memory zeroing ext4 inode tables");
+    return -1;
+  }
   for (uint32_t g = 0; g < groups; g++) {
-    for (uint32_t t = 0; t < itb_per_group; t++) {
-      if (ext4_wr_blk(io, gmeta[g].itable + t, blk) != 0) {
-        free(gmeta); free(gdt_buf); free(blk);
+    uint32_t t = 0;
+    while (t < itb_per_group) {
+      uint32_t chunk = (itb_per_group - t > zero_batch) ? zero_batch : (itb_per_group - t);
+      if (ext4_wr_blks(io, gmeta[g].itable + t, zero_big, chunk) != 0) {
+        free(zero_big); free(gmeta); free(gdt_buf); free(blk);
         set_err(err_buf, err_sz, "I/O error zeroing ext4 inode table");
         return -1;
       }
+      t += chunk;
     }
   }
+  free(zero_big);
 
   /* 2. Build and write root (ino 2) and lost+found (ino 11) in group 0's itable block 0. */
   memset(blk, 0, EXT4_BS);

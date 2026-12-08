@@ -85,6 +85,8 @@ typedef struct raw_dev_ctx {
   int fd;
   uint64_t base_lba;
   uint64_t nsectors;
+  uint8_t *rwv_bounce;
+  size_t rwv_bounce_sz;
 } raw_dev_ctx_t;
 
 static int raw_read_sectors(void *ctx_p, uint64_t lba, void *buf, uint32_t nsec) {
@@ -117,6 +119,40 @@ static int raw_write_sectors(void *ctx_p, uint64_t lba, const void *buf, uint32_
     src += (size_t)w;
     off += (uint64_t)w;
     rem -= (size_t)w;
+  }
+  return 0;
+}
+
+static int raw_rwv_sectors(void *ctx_p, uint64_t lba, void *const *bufs,
+                           uint32_t nbuf, uint32_t nsec_each, int wr) {
+  const raw_dev_ctx_t *c = (const raw_dev_ctx_t *)ctx_p;
+  if (!c || c->fd < 0 || nbuf == 0) return -1;
+  size_t each_bytes = (size_t)nsec_each * 512u;
+  uint64_t total_secs = (uint64_t)nbuf * nsec_each;
+  if (lba > c->nsectors || total_secs > c->nsectors - lba) return -1;
+
+  if (c->rwv_bounce && nbuf > 1 && (size_t)nbuf * each_bytes <= c->rwv_bounce_sz) {
+    if (wr) {
+      for (uint32_t i = 0; i < nbuf; i++) {
+        memcpy(c->rwv_bounce + (size_t)i * each_bytes, bufs[i], each_bytes);
+      }
+      return raw_write_sectors(ctx_p, lba, c->rwv_bounce, (uint32_t)total_secs);
+    } else {
+      if (raw_read_sectors(ctx_p, lba, c->rwv_bounce, (uint32_t)total_secs) != 0) {
+        return -1;
+      }
+      for (uint32_t i = 0; i < nbuf; i++) {
+        memcpy(bufs[i], c->rwv_bounce + (size_t)i * each_bytes, each_bytes);
+      }
+      return 0;
+    }
+  }
+
+  for (uint32_t i = 0; i < nbuf; i++) {
+    uint64_t sec = lba + (uint64_t)i * nsec_each;
+    int rc = wr ? raw_write_sectors(ctx_p, sec, bufs[i], nsec_each)
+                : raw_read_sectors(ctx_p, sec, bufs[i], nsec_each);
+    if (rc != 0) return -1;
   }
   return 0;
 }
@@ -235,7 +271,7 @@ static void probe_existing_layout(int fd, uint64_t sectors,
     copy_str(summary, sum_sz, "Empty / Unpartitioned");
     return;
   }
-  raw_dev_ctx_t rctx = { fd, 0ULL, sectors };
+  raw_dev_ctx_t rctx = { fd, 0ULL, sectors, NULL, 0 };
   struct part_table pt;
   if (part_probe(raw_read_sectors, &rctx, sectors, &pt) == 0) {
     summarize_part_table(&pt, scheme_out, summary, sum_sz);
@@ -411,6 +447,41 @@ static int is_valid_ipv4(const char *s) {
   return (dots == 3 && *p == '\0') ? 1 : 0;
 }
 
+static int should_skip_top_entry(const char *name);
+
+static void measure_tree_bytes(const char *dir, int is_top_level, int depth,
+                               uint64_t *bytes_out) {
+  if (depth > 16) return;
+  DIR *d = opendir(dir);
+  if (!d) return;
+  struct dirent *de;
+  while ((de = readdir(d)) != NULL) {
+    if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
+      continue;
+    }
+    if (is_top_level && should_skip_top_entry(de->d_name)) {
+      continue;
+    }
+    char path[1024];
+    size_t slen = strlen(dir);
+    if (slen > 0 && dir[slen - 1] == '/') {
+      snprintf(path, sizeof(path), "%s%s", dir, de->d_name);
+    } else {
+      snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+    }
+    struct stat st;
+    if (lstat(path, &st) != 0) continue;
+    if (S_ISDIR(st.st_mode)) {
+      *bytes_out += 4096ULL;
+      measure_tree_bytes(path, 0, depth + 1, bytes_out);
+    } else if (S_ISREG(st.st_mode)) {
+      uint64_t sz = (st.st_size > 0) ? (uint64_t)st.st_size : 0ULL;
+      *bytes_out += ((sz + 4095ULL) & ~4095ULL);
+    }
+  }
+  closedir(d);
+}
+
 int install_validate_config(const install_config_t *cfg,
                             const install_disk_info_t *disk,
                             char *err_buf, size_t err_sz) {
@@ -481,18 +552,36 @@ int install_validate_config(const install_config_t *cfg,
     }
   }
 
-  /* Verify disk size fits GPT + ESP + root (>=32 MiB) + optional swap. */
-  uint32_t min_root_mb = (cfg->root_mb > 0) ? cfg->root_mb : 32u;
-  if (cfg->root_mb > 0 && cfg->root_mb < 32u) {
-    set_err(err_buf, err_sz, "Root partition must be at least 32 MiB");
-    return -1;
+  /* Verify disk size fits GPT + ESP + root (payload + metadata + swapfile) + swap partition. */
+  uint64_t payload_bytes = 0;
+  if (!cfg->dry_run &&
+      (strcmp(cfg->source_root, "/") != 0 || access("/proc/disks", F_OK) == 0)) {
+    measure_tree_bytes(cfg->source_root, 1, 0, &payload_bytes);
   }
+  uint64_t est_root_bytes = (payload_bytes * 115ULL) / 100ULL +
+                            (16ULL * 1024ULL * 1024ULL);
   if (!cfg->use_swap_partition && cfg->swap_mb > 0) {
-    if (cfg->root_mb > 0 && cfg->root_mb < cfg->swap_mb + 32u) {
-      set_err(err_buf, err_sz, "Root partition too small to hold requested swapfile");
+    est_root_bytes += (uint64_t)cfg->swap_mb * 1024ULL * 1024ULL;
+  }
+  uint32_t est_root_mb = (uint32_t)((est_root_bytes + (1024ULL * 1024ULL - 1ULL)) /
+                                    (1024ULL * 1024ULL));
+  if (est_root_mb < 32u) est_root_mb = 32u;
+
+  uint32_t min_root_mb = est_root_mb;
+  if (cfg->root_mb > 0) {
+    if (cfg->root_mb < 32u) {
+      set_err(err_buf, err_sz, "Root partition must be at least 32 MiB");
       return -1;
     }
-    min_root_mb = cfg->swap_mb + 32u;
+    if (cfg->root_mb < est_root_mb) {
+      if (err_buf && err_sz > 0) {
+        snprintf(err_buf, err_sz,
+                 "Root partition (%u MiB) too small for OS payload + swapfile (need %u MiB)",
+                 (unsigned)cfg->root_mb, (unsigned)est_root_mb);
+      }
+      return -1;
+    }
+    min_root_mb = cfg->root_mb;
   }
 
   uint64_t swap_secs = (cfg->use_swap_partition && cfg->swap_mb > 0)
@@ -679,6 +768,8 @@ static int copy_tree_recursive(struct ext2_fs *fs,
                                const char *dst_rel,
                                uint32_t dst_dir_ino,
                                int is_top_level,
+                               uint8_t *copy_buf,
+                               size_t copy_buf_sz,
                                uint64_t *files_copied,
                                char *err_buf,
                                size_t err_sz) {
@@ -687,13 +778,6 @@ static int copy_tree_recursive(struct ext2_fs *fs,
     if (err_buf && err_sz > 0) {
       snprintf(err_buf, err_sz, "Failed opening source directory '%s'", src_dir);
     }
-    return -1;
-  }
-
-  uint8_t *copy_buf = (uint8_t *)malloc(65536u);
-  if (!copy_buf) {
-    closedir(d);
-    set_err(err_buf, err_sz, "Out of memory during rootfs copy");
     return -1;
   }
 
@@ -738,7 +822,6 @@ static int copy_tree_recursive(struct ext2_fs *fs,
         rc = ext2_mkdir(fs, dst_dir_ino, de->d_name, nlen, perm, &sub_ino);
       }
       if (rc != 0) {
-        free(copy_buf);
         closedir(d);
         if (err_buf && err_sz > 0) {
           snprintf(err_buf, err_sz, "Failed creating dir '%s' (err=%d)", child_rel, rc);
@@ -746,8 +829,8 @@ static int copy_tree_recursive(struct ext2_fs *fs,
         return -1;
       }
       if (copy_tree_recursive(fs, src_path, child_rel, sub_ino, 0,
+                              copy_buf, copy_buf_sz,
                               files_copied, err_buf, err_sz) != 0) {
-        free(copy_buf);
         closedir(d);
         return -1;
       }
@@ -763,7 +846,6 @@ static int copy_tree_recursive(struct ext2_fs *fs,
         }
         rc = ext2_symlink(fs, dst_dir_ino, de->d_name, nlen, target, (int)rlen, &lino);
         if (rc != 0) {
-          free(copy_buf);
           closedir(d);
           if (err_buf && err_sz > 0) {
             snprintf(err_buf, err_sz, "Failed creating symlink '%s' (err=%d)", child_rel, rc);
@@ -788,7 +870,6 @@ static int copy_tree_recursive(struct ext2_fs *fs,
       }
       if (rc != 0) {
         close(sfd);
-        free(copy_buf);
         closedir(d);
         if (err_buf && err_sz > 0) {
           snprintf(err_buf, err_sz, "Failed creating file '%s' (err=%d)", child_rel, rc);
@@ -800,7 +881,7 @@ static int copy_tree_recursive(struct ext2_fs *fs,
       int first_chunk = 1;
       int is_magic_exec = 0;
       ssize_t rn;
-      while ((rn = read(sfd, copy_buf, 65536u)) > 0) {
+      while ((rn = read(sfd, copy_buf, copy_buf_sz)) > 0) {
         if (first_chunk) {
           first_chunk = 0;
           if ((rn >= 4 && copy_buf[0] == 0x7Fu && copy_buf[1] == 'E' &&
@@ -812,7 +893,6 @@ static int copy_tree_recursive(struct ext2_fs *fs,
         int64_t wr = ext2_write(fs, fino, off, copy_buf, (uint64_t)rn);
         if (wr != rn) {
           close(sfd);
-          free(copy_buf);
           closedir(d);
           if (err_buf && err_sz > 0) {
             snprintf(err_buf, err_sz, "Write failed on '%s' (err=%lld)",
@@ -841,7 +921,6 @@ static int copy_tree_recursive(struct ext2_fs *fs,
     }
   }
 
-  free(copy_buf);
   closedir(d);
   return 0;
 }
@@ -852,6 +931,21 @@ static int create_ext2_swapfile(struct ext2_fs *fs, uint32_t swap_mb,
   uint64_t total_pages = (uint64_t)swap_mb * 256ULL; /* 256 * 4KiB = 1 MiB */
   if (total_pages < 2ULL) return 0;
   if (total_pages > 65537ULL) total_pages = 65537ULL;
+
+  struct ext2_statfs sfs;
+  if (ext2_statfs(fs, &sfs) == 0) {
+    uint64_t free_bytes = sfs.bavail * (uint64_t)sfs.bsize;
+    uint64_t need_bytes = total_pages * 4096ULL + 256ULL * 1024ULL;
+    if (free_bytes < need_bytes) {
+      if (err_buf && err_sz > 0) {
+        snprintf(err_buf, err_sz,
+                 "Insufficient free space for %u MiB /swapfile (%llu MiB free)",
+                 (unsigned)swap_mb,
+                 (unsigned long long)(free_bytes / (1024ULL * 1024ULL)));
+      }
+      return -1;
+    }
+  }
 
   uint32_t ino = 0;
   int rc = ext2_lookup(fs, EXT2_ROOT_INO, "swapfile", 8, &ino);
@@ -865,7 +959,12 @@ static int create_ext2_swapfile(struct ext2_fs *fs, uint32_t swap_mb,
     return -1;
   }
 
-  uint8_t *buf = (uint8_t *)calloc(16u, 4096u);
+  size_t buf_blocks = 64u; /* 256 KiB chunk buffer */
+  uint8_t *buf = (uint8_t *)calloc(buf_blocks, 4096u);
+  if (!buf) {
+    buf_blocks = 16u; /* 64 KiB fallback */
+    buf = (uint8_t *)calloc(buf_blocks, 4096u);
+  }
   if (!buf) {
     set_err(err_buf, err_sz, "Out of memory creating /swapfile");
     return -1;
@@ -877,12 +976,13 @@ static int create_ext2_swapfile(struct ext2_fs *fs, uint32_t swap_mb,
     return -1;
   }
 
-  memset(buf, 0, 16u * 4096u);
+  size_t buf_bytes = buf_blocks * 4096u;
+  memset(buf, 0, buf_bytes);
   uint64_t off = 4096ULL;
   uint64_t total_bytes = total_pages * 4096ULL;
   while (off < total_bytes) {
     uint64_t chunk = total_bytes - off;
-    if (chunk > 16ULL * 4096ULL) chunk = 16ULL * 4096ULL;
+    if (chunk > (uint64_t)buf_bytes) chunk = (uint64_t)buf_bytes;
     if (ext2_write(fs, ino, off, buf, chunk) != (int64_t)chunk) {
       free(buf);
       set_err(err_buf, err_sz, "Out of space writing /swapfile");
@@ -1211,7 +1311,7 @@ int install_execute(const install_config_t *cfg,
     return -1;
   }
 
-  raw_dev_ctx_t disk_ctx = { fd, 0ULL, disk_sectors };
+  raw_dev_ctx_t disk_ctx = { fd, 0ULL, disk_sectors, NULL, 0 };
   gpt_blk_io_t gpt_io = { &disk_ctx, raw_read_sectors, raw_write_sectors, disk_sectors };
   emit_progress(cb, ctx, 10, "Partitioning", "Writing Protective MBR and GPT");
   if (gpt_write_table(&gpt_io, &layout, err_buf, err_sz) != 0) {
@@ -1230,7 +1330,7 @@ int install_execute(const install_config_t *cfg,
 
   /* Phase 2: Formatting filesystems */
   emit_progress(cb, ctx, 20, "Formatting", "Formatting FAT16 EFI System Partition");
-  raw_dev_ctx_t p1_ctx = { fd, layout.p1_start, layout.p1_count };
+  raw_dev_ctx_t p1_ctx = { fd, layout.p1_start, layout.p1_count, NULL, 0 };
   fs_part_io_t p1_io = { &p1_ctx, raw_read_sectors, raw_write_sectors, layout.p1_count };
 
   emit_progress(cb, ctx, 30, "Bootloader", "Writing EFI bootloader, kernel, and limine.conf");
@@ -1240,18 +1340,23 @@ int install_execute(const install_config_t *cfg,
   }
 
   emit_progress(cb, ctx, 38, "Formatting", "Formatting ext4 root filesystem (CRC32C)");
-  raw_dev_ctx_t p2_ctx = { fd, layout.p2_start, layout.p2_count };
+  size_t rwv_sz = (size_t)EXT2_RUN_MAX * 4096u;
+  uint8_t *rwv_bounce = (uint8_t *)malloc(rwv_sz);
+  raw_dev_ctx_t p2_ctx = { fd, layout.p2_start, layout.p2_count,
+                           rwv_bounce, rwv_bounce ? rwv_sz : 0u };
   fs_part_io_t p2_io = { &p2_ctx, raw_read_sectors, raw_write_sectors, layout.p2_count };
   if (ext4_format_root(&p2_io, "HOBBYROOT", layout.p2_guid, err_buf, err_sz) != 0) {
+    free(rwv_bounce);
     close(fd);
     return -1;
   }
 
   if (layout.p3_count > 0) {
     emit_progress(cb, ctx, 43, "Formatting", "Formatting Linux swap partition");
-    raw_dev_ctx_t p3_ctx = { fd, layout.p3_start, layout.p3_count };
+    raw_dev_ctx_t p3_ctx = { fd, layout.p3_start, layout.p3_count, NULL, 0 };
     fs_part_io_t p3_io = { &p3_ctx, raw_read_sectors, raw_write_sectors, layout.p3_count };
     if (swap_format_partition(&p3_io, err_buf, err_sz) != 0) {
+      free(rwv_bounce);
       close(fd);
       return -1;
     }
@@ -1261,13 +1366,14 @@ int install_execute(const install_config_t *cfg,
   emit_progress(cb, ctx, 48, "Deploying OS", "Mounting ext4 root filesystem");
   struct ext2_fs *fs = (struct ext2_fs *)calloc(1u, sizeof(*fs));
   if (!fs) {
+    free(rwv_bounce);
     close(fd);
     set_err(err_buf, err_sz, "Out of memory allocating ext2_fs");
     return -1;
   }
   fs->now = engine_now;
   fs->alloc_buf = engine_alloc_buf;
-  fs->cache_cap = 512u;
+  fs->cache_cap = 2048u;
 
   struct ext2_dev e2dev;
   memset(&e2dev, 0, sizeof(e2dev));
@@ -1275,30 +1381,47 @@ int install_execute(const install_config_t *cfg,
   e2dev.read = raw_read_sectors;
   e2dev.write = raw_write_sectors;
   e2dev.nsectors = layout.p2_count;
+  e2dev.rwv = raw_rwv_sectors;
 
   int mrc = ext2_mount(fs, &e2dev, 0);
   if (mrc != 0 || fs->ro) {
     engine_free_ext2_fs(fs);
+    free(rwv_bounce);
     close(fd);
     set_err(err_buf, err_sz, "Failed mounting freshly formatted ext4 partition");
     return -1;
   }
 
   emit_progress(cb, ctx, 55, "Deploying OS", "Copying OS root filesystem");
-  uint64_t files_copied = 0;
-  if (copy_tree_recursive(fs, cfg->source_root, "/", EXT2_ROOT_INO, 1,
-                          &files_copied, err_buf, err_sz) != 0) {
+  size_t copy_buf_sz = 65536u;
+  uint8_t *copy_buf = (uint8_t *)malloc(copy_buf_sz);
+  if (!copy_buf) {
     (void)ext2_umount(fs);
     engine_free_ext2_fs(fs);
+    free(rwv_bounce);
+    close(fd);
+    set_err(err_buf, err_sz, "Out of memory allocating copy buffer");
+    return -1;
+  }
+  uint64_t files_copied = 0;
+  if (copy_tree_recursive(fs, cfg->source_root, "/", EXT2_ROOT_INO, 1,
+                          copy_buf, copy_buf_sz,
+                          &files_copied, err_buf, err_sz) != 0) {
+    free(copy_buf);
+    (void)ext2_umount(fs);
+    engine_free_ext2_fs(fs);
+    free(rwv_bounce);
     close(fd);
     return -1;
   }
+  free(copy_buf);
 
   if (!cfg->use_swap_partition && cfg->swap_mb > 0) {
     emit_progress(cb, ctx, 76, "Deploying OS", "Creating /swapfile (SWAPSPACE2)");
     if (create_ext2_swapfile(fs, cfg->swap_mb, err_buf, err_sz) != 0) {
       (void)ext2_umount(fs);
       engine_free_ext2_fs(fs);
+      free(rwv_bounce);
       close(fd);
       return -1;
     }
@@ -1309,12 +1432,14 @@ int install_execute(const install_config_t *cfg,
   if (write_target_configs(fs, cfg, &layout, err_buf, err_sz) != 0) {
     (void)ext2_umount(fs);
     engine_free_ext2_fs(fs);
+    free(rwv_bounce);
     close(fd);
     return -1;
   }
 
   if (ext2_umount(fs) != 0) {
     engine_free_ext2_fs(fs);
+    free(rwv_bounce);
     close(fd);
     set_err(err_buf, err_sz, "Failed flushing and unmounting ext4 root");
     return -1;
@@ -1328,6 +1453,7 @@ int install_execute(const install_config_t *cfg,
   if (part_probe(raw_read_sectors, &disk_ctx, disk_sectors, &pt) != 0 ||
       pt.scheme != PART_SCHEME_GPT || pt.esp_idx < 0 || pt.root_ext2_idx < 0 ||
       (layout.p3_count > 0 && pt.swap_idx < 0)) {
+    free(rwv_bounce);
     close(fd);
     set_err(err_buf, err_sz, "Post-install partition probe failed");
     return -1;
@@ -1340,6 +1466,7 @@ int install_execute(const install_config_t *cfg,
         .nsectors = layout.p1_count,
         .rwv = NULL
       }, NULL) != 0) {
+    free(rwv_bounce);
     close(fd);
     set_err(err_buf, err_sz, "Post-install FAT16 ESP BPB/FAT check failed");
     return -1;
@@ -1348,6 +1475,7 @@ int install_execute(const install_config_t *cfg,
   fat16_esp_vol_t verify_esp;
   if (fat16_esp_open(&p1_io, &verify_esp, err_buf, err_sz) != 0 ||
       fat16_esp_exists(&verify_esp, "/boot/limine.conf", NULL, NULL) != 0) {
+    free(rwv_bounce);
     close(fd);
     set_err(err_buf, err_sz, "Post-install ESP missing /boot/limine.conf");
     return -1;
@@ -1366,6 +1494,7 @@ int install_execute(const install_config_t *cfg,
   struct ext4_fsck_stats fstats;
   memset(&fstats, 0, sizeof(fstats));
   int frc = ext4_fsck_run(&verify_e2dev, &fopts, malloc, free, NULL, &fstats);
+  free(rwv_bounce);
   if (frc != EXT4_FSCK_OK) {
     close(fd);
     if (err_buf && err_sz > 0) {
