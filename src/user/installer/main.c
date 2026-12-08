@@ -23,13 +23,8 @@ static void installer_poweroff(void) {
   __asm__ volatile("svc #0\n" : "+r"(x0) : "r"(x8) : "memory");
 #endif
 }
-
-static void console_log(const char *msg) {
-  if (msg) print_console(msg);
-}
 #else
 static void installer_poweroff(void) {}
-static void console_log(const char *msg) { (void)msg; }
 #endif
 
 static void print_usage(const char *prog) {
@@ -58,15 +53,81 @@ static void print_usage(const char *prog) {
 static void unattended_progress_cb(int pct, const char *phase, const char *detail,
                                    void *ctx) {
   (void)ctx;
-  char buf[192];
-  snprintf(buf, sizeof(buf), "[INSTALL] %3d%% %-16s %s\n", pct,
-           phase ? phase : "", detail ? detail : "");
-  printf("%s", buf);
+  printf("[INSTALL] %3d%% %-16s %s\n", pct, phase ? phase : "",
+         detail ? detail : "");
   fflush(stdout);
-  console_log(buf);
 }
 
-static void maybe_load_install_mode(int *unattended, install_config_t *cfg) {
+static int parse_arg_list(int argc, char **argv, int start_idx,
+                          install_config_t *cfg, wizard_options_t *wopts,
+                          int *unattended, int *no_poweroff, int *show_help,
+                          int strict) {
+  for (int i = start_idx; i < argc; i++) {
+    const char *a = argv[i];
+    if (!a || !a[0]) continue;
+    if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
+      if (show_help) *show_help = 1;
+      return 0;
+    } else if (strcmp(a, "--unattended") == 0 ||
+               strcmp(a, "auto_install=1") == 0 ||
+               strcmp(a, "hobbyos.auto_install=1") == 0) {
+      *unattended = 1;
+    } else if (strcmp(a, "--dry-run") == 0) {
+      cfg->dry_run = 1;
+      wopts->dry_run = 1;
+    } else if (strcmp(a, "--mock-disks") == 0) {
+      wopts->mock_disks = 1;
+    } else if (strcmp(a, "--no-poweroff") == 0) {
+      *no_poweroff = 1;
+    } else if (strcmp(a, "--target") == 0 && i + 1 < argc) {
+      snprintf(cfg->target_dev, sizeof(cfg->target_dev), "%s", argv[++i]);
+    } else if (strncmp(a, "target=", 7) == 0) {
+      snprintf(cfg->target_dev, sizeof(cfg->target_dev), "%s", a + 7);
+    } else if (strcmp(a, "--hostname") == 0 && i + 1 < argc) {
+      snprintf(cfg->hostname, sizeof(cfg->hostname), "%s", argv[++i]);
+    } else if (strncmp(a, "hostname=", 9) == 0) {
+      snprintf(cfg->hostname, sizeof(cfg->hostname), "%s", a + 9);
+    } else if (strcmp(a, "--user") == 0 && i + 1 < argc) {
+      snprintf(cfg->username, sizeof(cfg->username), "%s", argv[++i]);
+    } else if (strncmp(a, "user=", 5) == 0) {
+      snprintf(cfg->username, sizeof(cfg->username), "%s", a + 5);
+    } else if (strcmp(a, "--password") == 0 && i + 1 < argc) {
+      snprintf(cfg->user_password, sizeof(cfg->user_password), "%s", argv[++i]);
+    } else if (strcmp(a, "--root-password") == 0 && i + 1 < argc) {
+      snprintf(cfg->root_password, sizeof(cfg->root_password), "%s", argv[++i]);
+    } else if (strcmp(a, "--desktop") == 0 && i + 1 < argc) {
+      snprintf(cfg->desktop, sizeof(cfg->desktop), "%s", argv[++i]);
+    } else if (strncmp(a, "desktop=", 8) == 0) {
+      snprintf(cfg->desktop, sizeof(cfg->desktop), "%s", a + 8);
+    } else if (strcmp(a, "--esp-mb") == 0 && i + 1 < argc) {
+      cfg->esp_mb = (uint32_t)strtoul(argv[++i], NULL, 10);
+    } else if (strncmp(a, "esp_mb=", 7) == 0) {
+      cfg->esp_mb = (uint32_t)strtoul(a + 7, NULL, 10);
+    } else if (strcmp(a, "--root-mb") == 0 && i + 1 < argc) {
+      cfg->root_mb = (uint32_t)strtoul(argv[++i], NULL, 10);
+    } else if (strcmp(a, "--swap-mb") == 0 && i + 1 < argc) {
+      cfg->swap_mb = (uint32_t)strtoul(argv[++i], NULL, 10);
+      cfg->use_swap_partition = (cfg->swap_mb > 0) ? 1 : 0;
+    } else if (strncmp(a, "swap_mb=", 8) == 0) {
+      cfg->swap_mb = (uint32_t)strtoul(a + 8, NULL, 10);
+      cfg->use_swap_partition = (cfg->swap_mb > 0) ? 1 : 0;
+    } else if (strcmp(a, "--source") == 0 && i + 1 < argc) {
+      snprintf(cfg->source_root, sizeof(cfg->source_root), "%s", argv[++i]);
+    } else if (strcmp(a, "--boot-assets") == 0 && i + 1 < argc) {
+      snprintf(cfg->boot_assets_dir, sizeof(cfg->boot_assets_dir), "%s", argv[++i]);
+    } else if (strcmp(a, "--arch") == 0 && i + 1 < argc) {
+      snprintf(cfg->arch, sizeof(cfg->arch), "%s", argv[++i]);
+    } else if (strict) {
+      fprintf(stderr, "Unknown option: %s\n", a);
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static void maybe_load_install_mode(install_config_t *cfg,
+                                    wizard_options_t *wopts, int *unattended,
+                                    int *no_poweroff) {
 #ifndef HOST_TEST
   FILE *f = fopen("/boot/INSTALL.MODE", "r");
   if (!f) return;
@@ -74,24 +135,27 @@ static void maybe_load_install_mode(int *unattended, install_config_t *cfg) {
   size_t n = fread(line, 1, sizeof(line) - 1, f);
   fclose(f);
   line[n] = '\0';
-  if (strstr(line, "auto_install=1") || strstr(line, "--unattended")) {
-    *unattended = 1;
-  }
-  const char *t = strstr(line, "--target ");
-  if (!t) t = strstr(line, "target=");
-  if (t) {
-    t += (t[0] == '-') ? 9 : 7;
-    size_t i = 0;
-    while (t[i] && t[i] != ' ' && t[i] != '\n' && t[i] != '\r' &&
-           i + 1 < sizeof(cfg->target_dev)) {
-      cfg->target_dev[i] = t[i];
-      i++;
+
+  char *tokens[64];
+  int ntok = 0;
+  char *p = line;
+  while (*p && ntok < 64) {
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+      *p = '\0';
+      p++;
     }
-    cfg->target_dev[i] = '\0';
+    if (!*p) break;
+    tokens[ntok++] = p;
+    while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+  }
+  if (ntok > 0) {
+    parse_arg_list(ntok, tokens, 0, cfg, wopts, unattended, no_poweroff, NULL, 0);
   }
 #else
-  (void)unattended;
   (void)cfg;
+  (void)wopts;
+  (void)unattended;
+  (void)no_poweroff;
 #endif
 }
 
@@ -104,55 +168,18 @@ int main(int argc, char **argv) {
 
   int unattended = 0;
   int no_poweroff = 0;
+  int show_help = 0;
 
-  if (argc <= 1) {
-    maybe_load_install_mode(&unattended, &cfg);
+  maybe_load_install_mode(&cfg, &wopts, &unattended, &no_poweroff);
+
+  if (parse_arg_list(argc, argv, 1, &cfg, &wopts, &unattended, &no_poweroff,
+                     &show_help, 1) != 0) {
+    print_usage(argv[0]);
+    return 2;
   }
-
-  for (int i = 1; i < argc; i++) {
-    const char *a = argv[i];
-    if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
-      print_usage(argv[0]);
-      return 0;
-    } else if (strcmp(a, "--unattended") == 0) {
-      unattended = 1;
-    } else if (strcmp(a, "--dry-run") == 0) {
-      cfg.dry_run = 1;
-      wopts.dry_run = 1;
-    } else if (strcmp(a, "--mock-disks") == 0) {
-      wopts.mock_disks = 1;
-    } else if (strcmp(a, "--no-poweroff") == 0) {
-      no_poweroff = 1;
-    } else if (strcmp(a, "--target") == 0 && i + 1 < argc) {
-      snprintf(cfg.target_dev, sizeof(cfg.target_dev), "%s", argv[++i]);
-    } else if (strcmp(a, "--hostname") == 0 && i + 1 < argc) {
-      snprintf(cfg.hostname, sizeof(cfg.hostname), "%s", argv[++i]);
-    } else if (strcmp(a, "--user") == 0 && i + 1 < argc) {
-      snprintf(cfg.username, sizeof(cfg.username), "%s", argv[++i]);
-    } else if (strcmp(a, "--password") == 0 && i + 1 < argc) {
-      snprintf(cfg.user_password, sizeof(cfg.user_password), "%s", argv[++i]);
-    } else if (strcmp(a, "--root-password") == 0 && i + 1 < argc) {
-      snprintf(cfg.root_password, sizeof(cfg.root_password), "%s", argv[++i]);
-    } else if (strcmp(a, "--desktop") == 0 && i + 1 < argc) {
-      snprintf(cfg.desktop, sizeof(cfg.desktop), "%s", argv[++i]);
-    } else if (strcmp(a, "--esp-mb") == 0 && i + 1 < argc) {
-      cfg.esp_mb = (uint32_t)strtoul(argv[++i], NULL, 10);
-    } else if (strcmp(a, "--root-mb") == 0 && i + 1 < argc) {
-      cfg.root_mb = (uint32_t)strtoul(argv[++i], NULL, 10);
-    } else if (strcmp(a, "--swap-mb") == 0 && i + 1 < argc) {
-      cfg.swap_mb = (uint32_t)strtoul(argv[++i], NULL, 10);
-      cfg.use_swap_partition = (cfg.swap_mb > 0) ? 1 : 0;
-    } else if (strcmp(a, "--source") == 0 && i + 1 < argc) {
-      snprintf(cfg.source_root, sizeof(cfg.source_root), "%s", argv[++i]);
-    } else if (strcmp(a, "--boot-assets") == 0 && i + 1 < argc) {
-      snprintf(cfg.boot_assets_dir, sizeof(cfg.boot_assets_dir), "%s", argv[++i]);
-    } else if (strcmp(a, "--arch") == 0 && i + 1 < argc) {
-      snprintf(cfg.arch, sizeof(cfg.arch), "%s", argv[++i]);
-    } else {
-      fprintf(stderr, "Unknown option: %s\n", a);
-      print_usage(argv[0]);
-      return 2;
-    }
+  if (show_help) {
+    print_usage(argv[0]);
+    return 0;
   }
 
   if (unattended) {
@@ -172,7 +199,7 @@ int main(int argc, char **argv) {
       }
       if (!cfg.target_dev[0]) {
         fprintf(stderr, "[INSTALL] ERROR: no writable non-boot disk found\n");
-        console_log("[INSTALL] ERROR: no writable non-boot disk found\n");
+        fflush(stderr);
         return 1;
       }
     } else {
@@ -187,19 +214,19 @@ int main(int argc, char **argv) {
     char err[256] = "";
     if (install_validate_config(&cfg, target_disk, err, sizeof(err)) != 0) {
       fprintf(stderr, "[INSTALL] VALIDATION FAILED: %s\n", err);
-      console_log("[INSTALL] VALIDATION FAILED\n");
+      fflush(stderr);
       return 1;
     }
 
     int rc = install_execute(&cfg, unattended_progress_cb, NULL, err, sizeof(err));
     if (rc != 0) {
       fprintf(stderr, "[INSTALL] FAILED: %s\n", err);
-      console_log("[INSTALL] FAILED\n");
+      fflush(stderr);
       return 1;
     }
 
     printf("[INSTALL] COMPLETE target=%s\n", cfg.target_dev);
-    console_log("[INSTALL] COMPLETE\n");
+    fflush(stdout);
     if (!cfg.dry_run && !no_poweroff) {
       installer_poweroff();
     }
@@ -226,7 +253,7 @@ int main(int argc, char **argv) {
   if (act == WIZARD_EXIT_REBOOT || act == WIZARD_EXIT_POWEROFF) {
     printf("[INSTALL] System %s...\n",
            act == WIZARD_EXIT_REBOOT ? "rebooting" : "powering off");
-    console_log("[INSTALL] COMPLETE -> poweroff\n");
+    fflush(stdout);
 #ifndef HOST_TEST
     installer_poweroff();
 #endif
