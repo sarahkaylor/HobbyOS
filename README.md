@@ -181,6 +181,7 @@ it). `X11_BUILD_DIR=<dir>` points the build at a prebuilt tree instead.
 | `make ARCH=arm` | the same for ARM64 |
 | `make hobbyos.elf` | just the kernel |
 | `make disk.img` | just the FAT-16 disk image (needs the userland) |
+| `make usb-image` | build a bootable GPT USB installer image (`hobbyos-usb.img`) |
 | `make host_tests` | host-side golden tests (fast, no QEMU) |
 | `make clean` | remove `obj/`, `disk.img`, the ELFs and any running QEMU |
 
@@ -300,6 +301,17 @@ make icewm_test                                   # real X stack: taskbar, start
 make icewm_test ICEWM_TEST_ARGS=--stubs           # launcher + fallback with stub X binaries
 make icewm-stubs && make run X11_BUILD_DIR=obj/intel/x11stub
 ```
+
+## Bootable USB Installation Media
+
+HobbyOS includes an offline-capable GPT USB installer (`hobbyos-usb.img`) with an 8-step `ncursesw` installation wizard that installs the IceWM desktop to NVMe, SATA/AHCI, or VirtIO disks:
+
+```bash
+make -j8 ARCH=intel usb-image                        # build x86_64 UEFI+BIOS USB image
+./tools/flash_usb.sh --image hobbyos-usb.img         # flash safely to a removable USB drive
+```
+
+See [`docs/creating-usb-install-media.md`](docs/creating-usb-install-media.md) for step-by-step build and flashing instructions (macOS, Linux, Windows, and dual-arch builds via `tools/mkusb.py`), and [`docs/usb-installer.md`](docs/usb-installer.md) for the full installer architecture and wizard walkthrough.
 
 ## Graphics acceleration
 

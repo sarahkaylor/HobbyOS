@@ -2,6 +2,8 @@
 
 HobbyOS ships a complete, offline-capable USB installer (`hobbyos-usb.img`) that boots on real x86_64 UEFI/BIOS PCs, ARM64 UEFI machines, and QEMU virtual machines, detects NVMe/SATA/USB/VirtIO disks via `/dev/disk0`–`/dev/disk15` and `/proc/disks`, and installs a clean GPT + FAT16 ESP + ext4 rootfs system through an 8-step `ncursesw` wizard (`INSTALL.BIN`).
 
+> Looking for quick step-by-step commands to build and flash a USB stick? See [Creating HobbyOS USB Installation Media](creating-usb-install-media.md).
+
 ---
 
 ## 1. USB Media Layout (`tools/mkusb.py`)
