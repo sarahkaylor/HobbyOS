@@ -2280,6 +2280,30 @@ $(OBJ_DIR)/fsck_ext4.o: src/user/fsck_ext4.c src/include/*.h $(USER_LIBC) $(USER
 $(FSCKEXT4_BIN): $(OBJ_DIR)/fsck_ext4.o $(FSCKEXT4_KOBJS) $(OBJ_DIR)/libc.a
 	$(LD) -T src/user/linker.ld -e _start -o $(OBJ_DIR)/fsck_ext4.elf $(OBJ_DIR)/fsck_ext4.o $(FSCKEXT4_KOBJS) $(OBJ_DIR)/libc.a
 	$(OBJCOPY) -O binary $(OBJ_DIR)/fsck_ext4.elf $(FSCKEXT4_BIN)
+
+INSTALL_BIN = $(OBJ_DIR)/install.bin
+FBCON_BIN = $(OBJ_DIR)/fbcon.bin
+INSTALL_SRCS = main.c wizard.c tui.c install_engine.c gpt_writer.c fs_format.c
+INSTALL_OBJS = $(addprefix $(OBJ_DIR)/inst_,$(INSTALL_SRCS:.c=.o))
+
+$(OBJ_DIR)/inst_%.o: src/user/installer/%.c $(wildcard src/user/installer/*.h) src/include/*.h $(USER_LIBC) $(USER_HDRS) | $(CURSES_STAMP)
+	@mkdir -p $(OBJ_DIR)
+	$(CC) $(USER_CFLAGS) -Isrc/user/installer -I$(CURSES_PREFIX)/include -I$(CURSES_PREFIX)/include/ncursesw -c $< -o $@
+
+$(INSTALL_BIN): $(INSTALL_OBJS) $(FSCKEXT4_KOBJS) $(OBJ_DIR)/libc.a $(CURSES_STAMP)
+	$(LD) -T src/user/linker.ld -e _start -o $(OBJ_DIR)/install.elf \
+	  --start-group $(INSTALL_OBJS) $(FSCKEXT4_KOBJS) \
+	  $(CURSES_PREFIX)/lib/libncursesw.a $(CURSES_PREFIX)/lib/libtinfow.a \
+	  $(OBJ_DIR)/libc.a --end-group
+	$(OBJCOPY) -O binary $(OBJ_DIR)/install.elf $(INSTALL_BIN)
+
+$(OBJ_DIR)/fbcon_host.o: src/user/installer/fbcon_host.c src/user/installer/fbcon_host.h $(USER_LIBC) $(USER_HDRS)
+	@mkdir -p $(OBJ_DIR)
+	$(CC) $(USER_CFLAGS) -Isrc/user/installer -c $< -o $@
+
+$(FBCON_BIN): $(OBJ_DIR)/fbcon_host.o $(OBJ_DIR)/libc.a
+	$(LD) -T src/user/linker.ld -e _start -o $(OBJ_DIR)/fbcon.elf $(OBJ_DIR)/fbcon_host.o $(OBJ_DIR)/libc.a
+	$(OBJCOPY) -O binary $(OBJ_DIR)/fbcon.elf $(FBCON_BIN)
 $(eval $(call TU21_TEST_RULE,cksum,$(CKSUM_T_BIN)))
 $(eval $(call TU21_TEST_RULE,md5sum,$(MD5SUM_T_BIN)))
 $(eval $(call TU21_TEST_RULE,tac,$(TACTEST_BIN)))
@@ -2676,7 +2700,7 @@ SQLTEST_BIN = $(OBJ_DIR)/sqltest.bin
 # .EXTRA_PREREQS (GNU make >= 4.3) keeps it out of $^ -- a plain
 # prerequisite would be passed to ld.lld AS AN INPUT FILE by the
 # recipes' $^.  Names undefined in this config expand to nothing.
-$(FSCKEXT4_BIN): .EXTRA_PREREQS += src/user/linker.ld
+$(FSCKEXT4_BIN) $(INSTALL_BIN) $(FBCON_BIN): .EXTRA_PREREQS += src/user/linker.ld
 $(MEM_TEST_BIN) $(FILE_IO_BIN) $(CONSOLE_BIN) $(SPAWN_TEST_BIN) $(FORK_TEST_BIN) $(HEAP_TEST_BIN) $(GRAPHICS_TEST_BIN) $(WSRF_T_BIN) $(SMP_TEST_BIN) $(SCHED_TEST_BIN) $(PIPETEST_BIN) $(NETTEST_BIN) $(NETFIX_BIN) $(TIMEOUT_BIN) $(NFSTEST_BIN) $(DESKTOP_BIN) $(EDITOR_BIN) $(EDITOR_T_BIN) $(APPS_T_BIN) $(PONG_T_BIN) $(STRESS_TEST_BIN) $(FPU_T_BIN) $(GFXBENCH_BIN) $(MATH_T_BIN) $(THRD_T_BIN) $(TLS_T_BIN) $(DNSTST_BIN) $(CXXSMOKE_BIN) $(CXX_T_BIN) $(CXX_RTTI_T_BIN) $(IPC_T_BIN) $(MMTEST_T_BIN) $(TORTURE_T_BIN) $(BIG_BIN) $(ICU_SMOKE_BIN) $(ERRNO_TEST_BIN) $(SOCK2TST_BIN) $(POLLTST_BIN) $(POLLTSTBRK_BIN) $(BLKTEST_BIN) $(RANDTST_BIN) $(HELLO_BIN) $(SH_BIN) $(LS_BIN) $(CAT_BIN) $(GREP_BIN) $(LESS_BIN) $(TAIL_BIN) $(HEAD_BIN) $(SHELL_TEST_BIN) $(PS_BIN) $(FREE_BIN) $(UPTIME_BIN) $(KILL_BIN) $(BASENAME_BIN) $(DIRNAME_BIN) $(SEQ_BIN) $(EXPR_BIN) $(TESTGNU_BIN) $(CP_BIN) $(RM_BIN) $(MV_BIN) $(TOUCH_BIN) $(WC_BIN) $(SED_BIN) $(NANO_BIN) $(HEDGNU_BIN) $(WCTEST_BIN) $(REGTEST_BIN) $(SEDTEST_BIN) $(GREPTEST_BIN) $(PIPEPROBE_BIN) $(SUBPRB_BIN) $(HEDTEST_BIN) $(TAILGN_BIN) $(CUT_BIN) $(CUTTEST_BIN) $(TR_BIN) $(TRTEST_BIN) $(PASTE_BIN) $(PASTE_T_BIN) $(FOLD_BIN) $(FOLDTEST_BIN) $(NL_BIN) $(NLTEST_BIN) $(COMM_BIN) $(COMMTEST_BIN) $(TSORT_BIN) $(TSORT_T_BIN) $(EXPAND_BIN) $(EXPAND_T_BIN) $(UNEXPAND_BIN) $(UNEXPAND_T_BIN) $(CKSUM_BIN) $(CKSUM_T_BIN) $(FATBIG_T_BIN) $(STAGE4K_T_BIN) $(LFN_T_BIN) $(EXT2ROOT_BIN) $(MD5SUM_BIN) $(MD5SUM_T_BIN) $(TAC_BIN) $(TACTEST_BIN) $(CMP_BIN) $(CMPTEST_BIN) $(TAILTEST_BIN) $(PROCCHLD_BIN) $(PROCTEST_BIN) $(SIGTEST_BIN) $(SPAWNEXCHILD_BIN) $(LKSTEST_BIN) $(SORT_BIN) $(UNIQ_BIN) $(PING_BIN) $(NC_BIN) $(IFCONFIG_BIN) $(MONITOR_BIN) $(MONITOR_TEST_BIN) $(SHELL_TEST2_BIN) $(MKDIR_BIN) $(SHELL_TEST3_BIN) $(PONG_BIN) $(MILLIPEDE_BIN) $(DOOM_BIN) $(FILES_BIN) $(CALC_BIN) $(XCALC_BIN) $(ANTFARM_BIN) $(XEYES_BIN) $(XNIBBLER_BIN) $(CLOCK_BIN) $(SYSMON_BIN) $(HEX_BIN) $(TASKS_BIN) $(FIND_BIN) $(DIFF_BIN) $(NOTES_BIN) $(UNIT_BIN) $(WK1C_T_BIN) $(FILEDIALOG_ARROW_T_BIN) $(DIALOG_TEST_BIN) $(SQLTEST_BIN): .EXTRA_PREREQS += src/user/linker.ld
 $(MEM_TEST_BIN) $(FILE_IO_BIN) $(CONSOLE_BIN) $(SPAWN_TEST_BIN) $(FORK_TEST_BIN) $(HEAP_TEST_BIN) $(GRAPHICS_TEST_BIN) $(WSRF_T_BIN) $(SMP_TEST_BIN) $(SCHED_TEST_BIN) $(PIPETEST_BIN) $(NETTEST_BIN) $(NETFIX_BIN) $(TIMEOUT_BIN) $(NFSTEST_BIN) $(DESKTOP_BIN) $(EDITOR_BIN) $(EDITOR_T_BIN) $(APPS_T_BIN) $(PONG_T_BIN) $(STRESS_TEST_BIN) $(FPU_T_BIN) $(GFXBENCH_BIN) $(MATH_T_BIN) $(THRD_T_BIN) $(TLS_T_BIN) $(DNSTST_BIN) $(CXXSMOKE_BIN) $(CXX_T_BIN) $(CXX_RTTI_T_BIN) $(IPC_T_BIN) $(MMTEST_T_BIN) $(TORTURE_T_BIN) $(BIG_BIN) $(ICU_SMOKE_BIN) $(ERRNO_TEST_BIN) $(SOCK2TST_BIN) $(POLLTST_BIN) $(POLLTSTBRK_BIN) $(BLKTEST_BIN) $(RANDTST_BIN) $(HELLO_BIN) $(SH_BIN) $(LS_BIN) $(CAT_BIN) $(GREP_BIN) $(LESS_BIN) $(TAIL_BIN) $(HEAD_BIN) $(SHELL_TEST_BIN) $(PS_BIN) $(FREE_BIN) $(UPTIME_BIN) $(KILL_BIN) $(BASENAME_BIN) $(DIRNAME_BIN) $(SEQ_BIN) $(EXPR_BIN) $(TESTGNU_BIN) $(CP_BIN) $(RM_BIN) $(MV_BIN) $(TOUCH_BIN) $(WC_BIN) $(SED_BIN) $(NANO_BIN) $(HEDGNU_BIN) $(WCTEST_BIN) $(REGTEST_BIN) $(SEDTEST_BIN) $(GREPTEST_BIN) $(PIPEPROBE_BIN) $(SUBPRB_BIN) $(HEDTEST_BIN) $(TAILGN_BIN) $(CUT_BIN) $(CUTTEST_BIN) $(TR_BIN) $(TRTEST_BIN) $(PASTE_BIN) $(PASTE_T_BIN) $(FOLD_BIN) $(FOLDTEST_BIN) $(NL_BIN) $(NLTEST_BIN) $(COMM_BIN) $(COMMTEST_BIN) $(TSORT_BIN) $(TSORT_T_BIN) $(EXPAND_BIN) $(EXPAND_T_BIN) $(UNEXPAND_BIN) $(UNEXPAND_T_BIN) $(CKSUM_BIN) $(CKSUM_T_BIN) $(FATBIG_T_BIN) $(STAGE4K_T_BIN) $(LFN_T_BIN) $(EXT2ROOT_BIN) $(MD5SUM_BIN) $(MD5SUM_T_BIN) $(TAC_BIN) $(TACTEST_BIN) $(CMP_BIN) $(CMPTEST_BIN) $(TAILTEST_BIN) $(PROCCHLD_BIN) $(PROCTEST_BIN) $(SIGTEST_BIN) $(SPAWNEXCHILD_BIN) $(LKSTEST_BIN) $(SORT_BIN) $(UNIQ_BIN) $(PING_BIN) $(NC_BIN) $(IFCONFIG_BIN) $(MONITOR_BIN) $(MONITOR_TEST_BIN) $(SHELL_TEST2_BIN) $(MKDIR_BIN) $(SHELL_TEST3_BIN) $(PONG_BIN) $(MILLIPEDE_BIN) $(STARDUST_BIN) $(FILES_BIN) $(CALC_BIN) $(XCALC_BIN) $(ANTFARM_BIN) $(XEYES_BIN) $(XNIBBLER_BIN) $(CLOCK_BIN) $(SYSMON_BIN) $(HEX_BIN) $(TASKS_BIN) $(FIND_BIN) $(DIFF_BIN) $(NOTES_BIN) $(UNIT_BIN) $(WK1C_T_BIN) $(FILEDIALOG_ARROW_T_BIN) $(DIALOG_TEST_BIN) $(SQLTEST_BIN): .EXTRA_PREREQS += src/user/linker.ld
 
@@ -3098,7 +3122,7 @@ ifeq ($(DESKTOP),icewm)
 disk.img: $(CURSES_BIN) $(GTK_BIN) $(PAROLE_BIN)
 endif
 
-disk.img: $(FSCKEXT4_BIN) $(OOMSWAP_BIN)
+disk.img: $(FSCKEXT4_BIN) $(OOMSWAP_BIN) $(INSTALL_BIN) $(FBCON_BIN)
 disk.img: $(TARGET) $(MEM_TEST_BIN) $(FILE_IO_BIN) $(CONSOLE_BIN) $(FORK_TEST_BIN) $(HEAP_TEST_BIN) $(SPAWN_TEST_BIN) $(GRAPHICS_TEST_BIN) $(WSRF_T_BIN) $(SMP_TEST_BIN) $(SCHED_TEST_BIN) $(PIPETEST_BIN) $(NETTEST_BIN) $(TIMEOUT_BIN) $(NFSTEST_BIN) $(DESKTOP_BIN) $(EDITOR_BIN) $(EDITOR_T_BIN) $(DIALOG_TEST_BIN) $(PONG_T_BIN) $(STRESS_TEST_BIN) $(FPU_T_BIN) $(GFXBENCH_BIN) $(MATH_T_BIN) $(ERRNO_TEST_BIN) $(SOCK2TST_BIN) $(POLLTST_BIN) $(POLLTSTBRK_BIN) $(BLKTEST_BIN) $(RANDTST_BIN) $(DNSTST_BIN) $(NETFIX_BIN) $(CXXSMOKE_BIN) $(HELLO_BIN) $(SH_BIN) $(LS_BIN) $(CAT_BIN) $(GREP_BIN) $(LESS_BIN) $(TAIL_BIN) $(HEAD_BIN) $(SHELL_TEST_BIN) $(PS_BIN) $(FREE_BIN) $(UPTIME_BIN) $(KILL_BIN) $(BASENAME_BIN) $(DIRNAME_BIN) $(SEQ_BIN) $(EXPR_BIN) $(TESTGNU_BIN) $(CP_BIN) $(RM_BIN) $(MV_BIN) $(TOUCH_BIN) $(WC_BIN) $(SED_BIN) $(HEDGNU_BIN) $(WCTEST_BIN) $(CUTTEST_BIN) $(TR_BIN) $(TRTEST_BIN) $(PASTE_BIN) $(PASTE_T_BIN) $(FOLD_BIN) $(FOLDTEST_BIN) $(NL_BIN) $(NLTEST_BIN) $(COMM_BIN) $(COMMTEST_BIN) $(TSORT_BIN) $(TSORT_T_BIN) $(EXPAND_BIN) $(EXPAND_T_BIN) $(UNEXPAND_BIN) $(UNEXPAND_T_BIN) $(CKSUM_BIN) $(CKSUM_T_BIN) $(FATBIG_T_BIN) $(STAGE4K_T_BIN) $(LFN_T_BIN) $(EXT2ROOT_BIN) $(MD5SUM_BIN) $(MD5SUM_T_BIN) $(TAC_BIN) $(TACTEST_BIN) $(CMP_BIN) $(CMPTEST_BIN) $(REGTEST_BIN) $(SEDTEST_BIN) $(GREPTEST_BIN) $(SUBPRB_BIN) $(PIPEPROBE_BIN) $(HEDTEST_BIN) $(TAILGN_BIN) $(CUT_BIN) $(TAILTEST_BIN) $(PROCCHLD_BIN) $(PROCTEST_BIN) $(LKSTEST_BIN) $(SORT_BIN) $(UNIQ_BIN) $(PING_BIN) $(NC_BIN) $(IFCONFIG_BIN) $(SHELL_TEST2_BIN) $(MKDIR_BIN) $(SHELL_TEST3_BIN) $(PONG_BIN) $(MILLIPEDE_BIN) $(STARDUST_BIN) $(FILEDIALOG_ARROW_T_BIN) $(MONITOR_BIN) $(MONITOR_TEST_BIN) $(DESKTOP_APP_BINS) $(XCALC_BIN) $(ANTFARM_BIN) $(XEYES_BIN) $(XNIBBLER_BIN) $(NANO_BIN) $(APPS_T_BIN) $(THRD_T_BIN) $(TLS_T_BIN) $(WK1C_T_BIN) $(CXX_T_BIN) $(CXX_RTTI_T_BIN) $(MMTEST_T_BIN) $(OOMSWAP_BIN) $(IPC_T_BIN) $(ICU_SMOKE_BIN) $(SQLTEST_BIN) $(SIGTEST_BIN) $(SPAWNEXCHILD_BIN) $(TORTURE_T_BIN) $(BIG_BIN) $(SELFHOST_BIN) $(MODE_FILE) $(NES_BIN) $(DOOM_BIN) $(DOOML_BIN) $(SDL_APP_PIE)
 
 ifeq ($(ROOT_FS),fat16)
@@ -3373,6 +3397,16 @@ endif
 	$(call STG_PUT,$(FSCKEXT4_BIN),/sbin/fsck.ext4)
 	$(call STG_MKDIR,/bin)
 	$(call STG_PUT,$(FSCKEXT4_BIN),/bin/fsck.ext4)
+	$(call STG_PUT,$(INSTALL_BIN),/INSTALL.BIN)
+	$(call STG_PUT,$(INSTALL_BIN),/sbin/hobbyos-install)
+	$(call STG_PUT,$(FBCON_BIN),/FBCON.BIN)
+ifneq ($(DESKTOP),icewm)
+	@if [ -f "$(X11_BUILD_DIR)/disk/TERMINFO/h/hbterm" ]; then \
+	  $(call STG_MKDIR,/TERMINFO); \
+	  $(call STG_MKDIR,/TERMINFO/h); \
+	  $(call STG_PUT,$(X11_BUILD_DIR)/disk/TERMINFO/h/hbterm,/TERMINFO/h/hbterm); \
+	fi
+endif
 	$(call STG_PUT,$(CKSUM_T_BIN),/CKSUM_T.BIN)
 	$(call STG_PUT,$(MD5SUM_T_BIN),/MD5SUM_T.BIN)
 	$(call STG_PUT,$(TAC_BIN),/TAC.BIN)
@@ -3666,7 +3700,7 @@ fresh_disk: $(TARGET)
 # Clean rule to remove build artifacts
 clean:
 	-pkill -f qemu-system
-	rm -rf obj $(TARGET) hobbyos disk.img disk_guest.img *.bin *.elf *.log *.BIN *_test_host *.BIN_host
+	rm -rf obj $(TARGET) hobbyos disk.img disk_guest.img hobbyos-usb.img *.bin *.elf *.log *.BIN *_test_host *.BIN_host
 	rm -f actual_qemu.ppm
 
 memtest: $(MEM_TEST_BIN)
@@ -4044,6 +4078,45 @@ host_tests_portable: ext4_fsck_test_run
 .PHONY: ext4_fsck_test_run
 
 HOST_RUN_EXT2 = @sh -c 'if command -v timeout >/dev/null 2>&1; then exec timeout 300 "$$@"; else exec "$$@"; fi' sh
+
+# --- USB Installer host tests, USB image & E2E QEMU test ---
+BLKDEV_TEST = blkdev_test_host
+$(BLKDEV_TEST): src/kernel/blkdev.c src/kernel/blkdev_test.c src/include/blkdev.h
+	$(HOST_CC) -Wall -Wextra -Werror -DHOST_TEST -Isrc/include src/kernel/blkdev.c src/kernel/blkdev_test.c -o $@
+
+INSTALL_ENGINE_TEST = install_engine_test_host
+$(INSTALL_ENGINE_TEST): src/user/installer/install_engine.c src/user/installer/gpt_writer.c src/user/installer/fs_format.c src/user/installer/install_engine_test.c src/user/installer/install_engine.h src/user/installer/gpt_writer.h src/user/installer/fs_format.h src/kernel/part.c src/kernel/ext2.c src/kernel/jbd2.c src/kernel/crc32c.c src/kernel/ext4_fsck.c src/include/part.h src/include/ext2.h src/include/jbd2.h src/include/crc32c.h src/include/ext4_fsck.h
+	$(HOST_CC) -Wall -Wextra -g -O1 -DHOST_TEST -Isrc/include -Isrc/user/installer src/user/installer/install_engine.c src/user/installer/gpt_writer.c src/user/installer/fs_format.c src/user/installer/install_engine_test.c src/kernel/part.c src/kernel/ext2.c src/kernel/jbd2.c src/kernel/crc32c.c src/kernel/ext4_fsck.c -o $@
+
+ifeq ($(OS),macos)
+  NCURSES_HOMEBREW_DIR := $(firstword $(wildcard /opt/homebrew/opt/ncurses /usr/local/opt/ncurses))
+  TUI_HOST_NCURSES_INC = $(if $(NCURSES_HOMEBREW_DIR),-I$(NCURSES_HOMEBREW_DIR)/include -I$(NCURSES_HOMEBREW_DIR)/include/ncursesw,)
+  TUI_HOST_NCURSES_LIB = $(if $(NCURSES_HOMEBREW_DIR),-L$(NCURSES_HOMEBREW_DIR)/lib -lncursesw,-lncurses)
+else
+  TUI_HOST_NCURSES_INC =
+  TUI_HOST_NCURSES_LIB = -lncursesw -lutil
+endif
+
+TUI_HOST_TEST = tui_host_test_host
+$(TUI_HOST_TEST): src/user/installer/tui.c src/user/installer/wizard.c src/user/installer/tui_host_test.c src/user/installer/tui.h src/user/installer/wizard.h src/user/installer/install_engine.h
+	$(HOST_CC) -Wall -Wextra -g -O1 -DHOST_TEST -Isrc/include -Isrc/user/installer $(TUI_HOST_NCURSES_INC) src/user/installer/tui.c src/user/installer/wizard.c src/user/installer/tui_host_test.c $(TUI_HOST_NCURSES_LIB) -o $@
+
+.PHONY: installer_host_test usb-image installer_e2e_test
+installer_host_test: $(BLKDEV_TEST) $(INSTALL_ENGINE_TEST) $(TUI_HOST_TEST)
+	./$(BLKDEV_TEST)
+	PATH="/opt/homebrew/opt/e2fsprogs/sbin:/opt/homebrew/sbin:$(PATH)" ./$(INSTALL_ENGINE_TEST)
+	./$(TUI_HOST_TEST)
+
+USB_ROOT_ARG := $(if $(filter fat16,$(ROOT_FS)),,--root-dir $(ROOT_STAGE))
+usb-image: disk.img $(INSTALL_BIN) $(FBCON_BIN)
+ifeq ($(ARCH),arm)
+	python3 tools/mkusb.py --arch arm --arm-kernel hobbyos.bin --install-bin $(INSTALL_BIN) --fbcon-bin $(FBCON_BIN) $(USB_ROOT_ARG) --out hobbyos-usb.img
+else
+	python3 tools/mkusb.py --arch intel --x64-kernel obj/intel/hobbyos.boot.elf --install-bin $(INSTALL_BIN) --fbcon-bin $(FBCON_BIN) $(USB_ROOT_ARG) --out hobbyos-usb.img
+endif
+
+installer_e2e_test: usb-image
+	python3 tools/test_usb_installer_e2e.py --arch $(ARCH) --usb-img hobbyos-usb.img
 
 VFS_BIND_TEST = vfs_bind_test_host
 $(VFS_BIND_TEST): src/host/vfs_bind_test.c src/kernel/vfs_bind.c src/include/vfs_bind.h
