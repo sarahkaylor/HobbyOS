@@ -3167,7 +3167,8 @@ struct virtio_blk_req {
   uint64_t sector;
 } __attribute__((packed));
 
-static struct virtq vq __attribute__((aligned(4096)));
+#define ARM_STATIC_VQ_COUNT 4
+static struct virtq arm_static_vqs[ARM_STATIC_VQ_COUNT] __attribute__((aligned(4096)));
 
 struct arm_vblk_dev {
   int active;
@@ -3187,7 +3188,6 @@ struct arm_vblk_dev {
 static struct arm_vblk_dev arm_vblks[BLKDEV_MAX];
 static int arm_vblk_count = 0;
 
-static uint8_t* blk_mmio = 0;
 static uint64_t blk_capacity_sectors = 0;
 int virtio_blk_irq = -1;
 
@@ -3269,12 +3269,12 @@ static int arm_vblk_blk_write(void *ctx, uint64_t sector, const void *buf, uint3
   return arm_vblk_rw_dev((struct arm_vblk_dev *)ctx, sector, b, count, VIRTIO_BLK_T_OUT);
 }
 
-static const struct blkdev_ops arm_vblk_ops = {
-  arm_vblk_blk_read,
-  arm_vblk_blk_write
-};
+/* NOTE: Do not place function pointers in static const .rodata on ARM64 —
+ * Limine loads hobbyos.bin at a relocated physical address without ELF
+ * relocations, so .rodata function pointers would hold unrelocated link-time
+ * addresses. Build arm_vblk_ops on the stack inside virtio_blk_init(). */
 
-static int arm_vblk_init_slot(int slot_idx, struct arm_vblk_dev *d, int use_static_vq) {
+static int arm_vblk_init_slot(int slot_idx, struct arm_vblk_dev *d, int dev_idx) {
   uint8_t *mmio = MMIO_BASE(slot_idx);
   spinlock_init(&d->lock);
   spinlock_init(&d->req_lock);
@@ -3283,8 +3283,8 @@ static int arm_vblk_init_slot(int slot_idx, struct arm_vblk_dev *d, int use_stat
   d->mmio = mmio;
   d->irq = 48 + slot_idx;
 
-  if (use_static_vq) {
-    d->vq = &vq;
+  if (dev_idx >= 0 && dev_idx < ARM_STATIC_VQ_COUNT) {
+    d->vq = &arm_static_vqs[dev_idx];
   } else {
     uint64_t pa = frame_alloc_contig(2);
     if (!pa) return -1;
@@ -3332,6 +3332,10 @@ static int arm_vblk_init_slot(int slot_idx, struct arm_vblk_dev *d, int use_stat
  * and registers them with blkdev_register().
  */
 int virtio_blk_init(void) {
+  struct blkdev_ops arm_vblk_ops;
+  arm_vblk_ops.read = arm_vblk_blk_read;
+  arm_vblk_ops.write = arm_vblk_blk_write;
+
   arm_vblk_count = 0;
   for (int i = 0; i < 32 && arm_vblk_count < BLKDEV_MAX; i++) {
     uint8_t* mmio = MMIO_BASE(i);
@@ -3339,9 +3343,8 @@ int virtio_blk_init(void) {
     uint32_t devid = *(volatile uint32_t*)(mmio + VIRTIO_DEVICE_ID);
     if (magic == 0x74726976 && devid == 2) {
       struct arm_vblk_dev *d = &arm_vblks[arm_vblk_count];
-      if (arm_vblk_init_slot(i, d, arm_vblk_count == 0) != 0) continue;
+      if (arm_vblk_init_slot(i, d, arm_vblk_count) != 0) continue;
       if (arm_vblk_count == 0) {
-        blk_mmio = d->mmio;
         virtio_blk_irq = d->irq;
         blk_capacity_sectors = d->capacity_sectors;
       }

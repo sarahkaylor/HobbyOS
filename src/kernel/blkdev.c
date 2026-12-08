@@ -89,13 +89,19 @@ static void bd_append_u64(char *buf, size_t cap, size_t *pos, uint64_t val) {
 }
 
 const char *blkdev_bus_name(blkdev_bus_t bus) {
-  switch (bus) {
-  case BLKDEV_BUS_NVME:   return "nvme";
-  case BLKDEV_BUS_SATA:   return "sata";
-  case BLKDEV_BUS_USB:    return "usb";
-  case BLKDEV_BUS_VIRTIO: return "virtio";
-  default:                return "unknown";
-  }
+  /* Use a flat 2D char array indexed by blkdev_bus_t (no pointer table in
+   * .rodata) so ARM64 dynamically relocated kernels resolve addresses purely
+   * via adrp/add. */
+  static const char names[5][8] = {
+    "unknown", /* 0: BLKDEV_BUS_UNKNOWN */
+    "nvme",    /* 1: BLKDEV_BUS_NVME */
+    "sata",    /* 2: BLKDEV_BUS_SATA */
+    "usb",     /* 3: BLKDEV_BUS_USB */
+    "virtio"   /* 4: BLKDEV_BUS_VIRTIO */
+  };
+  unsigned idx = (unsigned)bus;
+  if (idx > 4u) idx = 0u;
+  return names[idx];
 }
 
 void blkdev_init(void) {
