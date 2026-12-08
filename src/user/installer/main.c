@@ -129,7 +129,16 @@ static void maybe_load_install_mode(install_config_t *cfg,
                                     wizard_options_t *wopts, int *unattended,
                                     int *no_poweroff) {
 #ifndef HOST_TEST
-  FILE *f = fopen("/boot/INSTALL.MODE", "r");
+  static const char *const mode_paths[] = {
+      "/boot/boot/INSTALL.MODE",
+      "/boot/INSTALL.MODE",
+      "/INSTALL.MODE",
+  };
+  FILE *f = NULL;
+  for (size_t i = 0; i < sizeof(mode_paths) / sizeof(mode_paths[0]); i++) {
+    f = fopen(mode_paths[i], "r");
+    if (f) break;
+  }
   if (!f) return;
   char line[512];
   size_t n = fread(line, 1, sizeof(line) - 1, f);
