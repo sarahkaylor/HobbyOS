@@ -59,6 +59,7 @@
 #define VGPU_MODE_NONE   0
 #define VGPU_MODE_VIRTIO 1
 #define VGPU_MODE_BGA    2
+#define VGPU_MODE_GOP    3
 
 /* Damage batches are clamped by the syscall contract (0..32 rects). */
 #define VGPU_RECT_MAX 32
@@ -229,6 +230,101 @@ void virtio_gpu_health_tick(void) {
 
 static volatile uint32_t *bga_lfb_wc = 0;
 
+/* UEFI GOP / Multiboot1 linear framebuffer fallback state */
+extern uint32_t mb_boot_magic, mb_boot_info;
+static volatile uint8_t *gop_lfb_wc = 0;
+static uint64_t gop_phys = 0;
+static uint32_t gop_pitch = 0;
+static uint32_t gop_w = 0;
+static uint32_t gop_h = 0;
+
+static uint32_t mbi_rd32(const volatile uint8_t *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+         ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t mbi_rd64(const volatile uint8_t *p) {
+  return (uint64_t)mbi_rd32(p) | ((uint64_t)mbi_rd32(p + 4) << 32);
+}
+
+static int gop_setup(void) {
+  if (mb_boot_magic != 0x2BADB002u || mb_boot_info == 0)
+    return -1;
+  const volatile uint8_t *mbi = (const volatile uint8_t *)phys_to_virt(mb_boot_info);
+  uint32_t flags = mbi_rd32(mbi);
+  if (!(flags & (1u << 12)))
+    return -1;
+  uint64_t fb_addr = mbi_rd64(mbi + 88);
+  uint32_t fb_pitch = mbi_rd32(mbi + 96);
+  uint32_t fb_w = mbi_rd32(mbi + 100);
+  uint32_t fb_h = mbi_rd32(mbi + 104);
+  uint8_t fb_bpp = mbi[108];
+  uint8_t fb_type = mbi[109];
+  if (fb_addr == 0 || fb_w == 0 || fb_h == 0 || fb_pitch < fb_w * 4u)
+    return -1;
+  if (fb_bpp != 32u || fb_type != 1u)
+    return -1;
+  uint64_t map_sz = (uint64_t)fb_pitch * (uint64_t)fb_h;
+  volatile uint8_t *wc = (volatile uint8_t *)ioremap_wc(fb_addr, map_sz);
+  if (!wc)
+    return -1;
+  gop_phys = fb_addr;
+  gop_pitch = fb_pitch;
+  gop_w = fb_w;
+  gop_h = fb_h;
+  gop_lfb_wc = wc;
+  return 0;
+}
+
+extern void vm_arch_tlb_poll(void);
+
+/* 64-bit aligned row copy into the BGA linear framebuffer (WC BAR). */
+static inline void bga_copy_row_u32(volatile uint32_t *d, const uint32_t *s,
+                                    int32_t w) {
+  if (w <= 0) return;
+  if (((uintptr_t)d & 7u) != 0) {
+    *d++ = *s++;
+    w--;
+  }
+  uint64_t qwords = (uint64_t)(w >> 1);
+  if (qwords > 0) {
+    void *di = (void *)d;
+    const void *si = (const void *)s;
+    __asm__ volatile("rep movsq"
+                     : "+D"(di), "+S"(si), "+c"(qwords)
+                     :
+                     : "memory");
+    d = (volatile uint32_t *)di;
+    s = (const uint32_t *)si;
+  }
+  if (w & 1) *d = *s;
+}
+
+static void gop_present_rect(int32_t x, int32_t y, int32_t w, int32_t h) {
+  if (!gop_lfb_wc) return;
+  int32_t max_w = (int32_t)(gop_w < GPU_SCREEN_W ? gop_w : GPU_SCREEN_W);
+  int32_t max_h = (int32_t)(gop_h < GPU_SCREEN_H ? gop_h : GPU_SCREEN_H);
+  int64_t x0 = x, y0 = y;
+  int64_t x1 = (int64_t)x + (int64_t)w;
+  int64_t y1 = (int64_t)y + (int64_t)h;
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > max_w) x1 = max_w;
+  if (y1 > max_h) y1 = max_h;
+  if (x1 <= x0 || y1 <= y0) return;
+  int32_t cw = (int32_t)(x1 - x0);
+  int32_t ch = (int32_t)(y1 - y0);
+  for (int32_t row = 0; row < ch; row++) {
+    if ((row & 63) == 0 && row != 0) vm_arch_tlb_poll();
+    const uint32_t *s = framebuffer + (uint64_t)(y0 + row) * GPU_SCREEN_W + (uint64_t)x0;
+    volatile uint32_t *d =
+        (volatile uint32_t *)(gop_lfb_wc + (uint64_t)(y0 + row) * gop_pitch) +
+        (uint64_t)x0;
+    bga_copy_row_u32(d, s, cw);
+  }
+  __asm__ volatile("sfence" ::: "memory");
+}
+
 /* Probe + program the Bochs VGA (PCI 1234:1111) at the shared desktop
  * mode (GPU_SCREEN_W x GPU_SCREEN_H x 32, display_mode.h) with LFB.
  * Returns 0 on success. */
@@ -260,30 +356,6 @@ static int bga_setup(void) {
   bga_write(VBE_DISPI_INDEX_BPP, 32);
   bga_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_ENABLED | VBE_DISPI_LFB);
   return 0;
-}
-
-extern void vm_arch_tlb_poll(void);
-
-/* 64-bit aligned row copy into the BGA linear framebuffer (WC BAR). */
-static inline void bga_copy_row_u32(volatile uint32_t *d, const uint32_t *s,
-                                    int32_t w) {
-  if (w <= 0) return;
-  if (((uintptr_t)d & 7u) != 0) {
-    *d++ = *s++;
-    w--;
-  }
-  uint64_t qwords = (uint64_t)(w >> 1);
-  if (qwords > 0) {
-    void *di = (void *)d;
-    const void *si = (const void *)s;
-    __asm__ volatile("rep movsq"
-                     : "+D"(di), "+S"(si), "+c"(qwords)
-                     :
-                     : "memory");
-    d = (volatile uint32_t *)di;
-    s = (const uint32_t *)si;
-  }
-  if (w & 1) *d = *s;
 }
 
 /* Row-wise copy of one clamped rect into the BGA linear framebuffer. */
@@ -1133,6 +1205,19 @@ int virtio_gpu_init(void) {
     return 0;
   }
 
+  if (gop_setup() == 0) {
+    gpu_mode = VGPU_MODE_GOP;
+    uart_puts("VirtIO GPU: GOP ");
+    print_int((int)gop_w);
+    uart_puts("x");
+    print_int((int)gop_h);
+    uart_puts(" phys=");
+    uart_print_hex(gop_phys);
+    uart_puts("\n");
+    virtio_gpu_flush();
+    return 0;
+  }
+
   gpu_mode = VGPU_MODE_NONE;
   return -1;
 }
@@ -1266,9 +1351,11 @@ void virtio_gpu_flush_rects(const struct virtio_gpu_xrect* rects, int count) {
 #endif /* WD_X64_FLUSH_PROBE */
 
   int bga_present = 0;
+  int gop_present = 0;
   int hbrdp_cap = 0;
   uint64_t flags = spinlock_acquire_irqsave(&gpu_lock);
-  if ((gpu_mode == VGPU_MODE_VIRTIO || gpu_mode == VGPU_MODE_BGA) && vgpu_so_active) {
+  if ((gpu_mode == VGPU_MODE_VIRTIO || gpu_mode == VGPU_MODE_BGA ||
+       gpu_mode == VGPU_MODE_GOP) && vgpu_so_active) {
     /* P7: a client's blob is on the scanout.  The desktop keeps drawing into
      * the framebuffer; the hand-back transfers all of it. */
     vgpu_so_suppressed++;
@@ -1286,6 +1373,8 @@ void virtio_gpu_flush_rects(const struct virtio_gpu_xrect* rects, int count) {
     } else if (gpu_mode == VGPU_MODE_BGA) {
       /* Decided under the lock, done outside it (see below). */
       bga_present = 1;
+    } else if (gpu_mode == VGPU_MODE_GOP) {
+      gop_present = 1;
     }
   }
   spinlock_release_irqrestore(&gpu_lock, flags);
@@ -1345,6 +1434,14 @@ void virtio_gpu_flush_rects(const struct virtio_gpu_xrect* rects, int count) {
           continue;
         bga_present_rect(x, y, w, h);
       }
+    }
+  } else if (gop_present) {
+    for (int i = 0; i < count; i++) {
+      int32_t x, y, w, h;
+      if (!virtio_gpu_x64_clamp_rect(rects[i].x, rects[i].y, rects[i].w, rects[i].h,
+                                     &x, &y, &w, &h))
+        continue;
+      gop_present_rect(x, y, w, h);
     }
   }
 }

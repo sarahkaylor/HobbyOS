@@ -3622,6 +3622,11 @@ void sync_lower_handler_c(struct trap_frame *tf) {
             tf->regs[0] = (uint64_t)(int64_t)(-25);     /* -ENOTTY: not an fb node */
             return;
           }
+          if (file_is_blkdev(c16, cfd)) {
+            tf->regs[0] = (uint64_t)(int64_t)file_blkdev_ioctl(
+                c16, cfd, (unsigned long)(uint32_t)ireq, iarg);
+            return;
+          }
           tf->regs[0] = (uint64_t)(int64_t)(-25);       /* -ENOTTY: node lacks this request */
           return;
         }
@@ -3867,6 +3872,12 @@ void sync_lower_handler_c(struct trap_frame *tf) {
   } else if (syscall_num == SYS_SYSSTAT) {
     tf->regs[0] = (uint64_t)(int64_t)process_sysstat_to_user(
         current_process(), tf->regs[5], tf->regs[4]);
+  } else if (syscall_num == SYS_IOCTL) {
+    struct process *cur_io = current_process();
+    int io_fd = (int)tf->regs[5];
+    unsigned long io_req = (unsigned long)tf->regs[4];
+    uint64_t io_arg = tf->regs[3];
+    tf->regs[0] = (uint64_t)(int64_t)file_blkdev_ioctl(cur_io, io_fd, io_req, io_arg);
   } else if (syscall_num == SYS_POWEROFF) {
     extern int nv_gsp_unload(void);
     extern void halt(void);

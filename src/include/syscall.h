@@ -295,7 +295,11 @@
  *   SYS_SYSSTAT (struct sys_stat *out, size_t size) -> 0 | -EINVAL | -EFAULT */
 #define SYS_SYSSTAT       (113)
 
+/* Generic fd ioctl (used for /dev/diskN BLKSSZGET/BLKGETSIZE64/BLKRRPART).
+ *   SYS_IOCTL (fd, request, arg) -> 0 | -errno */
+#define SYS_IOCTL         (114)
+
 /* Highest defined syscall number. Dispatch tables are sized SYS_MAX + 1. */
-#define SYS_MAX           (113)
+#define SYS_MAX           (114)
 
 #endif /* SYSCALL_H */

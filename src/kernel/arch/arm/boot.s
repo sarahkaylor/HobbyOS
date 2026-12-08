@@ -15,6 +15,8 @@ _start:
     .long   0                    // Reserved (pe_header_offset if UEFI)
 
 real_start:
+    // Preserve FDT physical address passed in x0 (Linux AArch64 boot protocol / Limine)
+    mov     x19, x0
     // Read the CPU ID (MPIDR_EL1)
     mrs     x0, mpidr_el1
     and     x0, x0, #0xFF
@@ -54,6 +56,9 @@ clear_bss:
     b       clear_bss
 
 run_main:
+    adrp    x1, arm_boot_fdt_pa
+    add     x1, x1, :lo12:arm_boot_fdt_pa
+    str     x19, [x1]
     // Call the C main function
     bl      main
 
@@ -478,3 +483,9 @@ enter_user_space:
     // Set SP_EL1 to the top of the stack
     add sp, sp, #272
     eret
+
+.section .bss
+.align 3
+.global arm_boot_fdt_pa
+arm_boot_fdt_pa:
+    .quad 0

@@ -21,6 +21,7 @@
 #include <stdint.h>
 
 #include "blk_cache.h"
+#include "blkdev.h"
 #include "errno.h"
 #include "frame.h"
 #include "fs.h"
@@ -514,6 +515,7 @@ int linux_procfs_is_file(struct process *cur, const char *path, int open_flags) 
   if (pf_resolv_intercept(path, open_flags)) return 1;
   if (pf_streq(path, "/proc/stat") || pf_streq(path, "/proc/meminfo") ||
       pf_streq(path, "/proc/swaps") ||
+      pf_streq(path, "/proc/disks") ||
       pf_streq(path, "/proc/filesystems") ||
       pf_streq(path, "/proc/sys/fs/inotify/max_user_watches") ||
       pf_streq(path, "/proc/sys/fs/inotify/max_user_instances") ||
@@ -593,6 +595,8 @@ int linux_procfs_read(struct process *cur, struct file *f, char *ubuf,
     len = pf_render_meminfo(tmp, (int)sizeof tmp);
   } else if (pf_streq(path, "/proc/swaps")) {
     len = pf_render_swaps(tmp, (int)sizeof tmp);
+  } else if (pf_streq(path, "/proc/disks")) {
+    len = blkdev_format_proc_disks(tmp, sizeof tmp);
   } else if (pf_streq(path, "/proc/filesystems")) {
     len = pf_render_filesystems(tmp, (int)sizeof tmp);
   } else if (pf_streq(path, "/proc/sys/fs/inotify/max_user_watches")) {

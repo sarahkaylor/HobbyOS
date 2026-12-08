@@ -1407,6 +1407,9 @@ static int l_fd_ioctl(struct process *p, struct trap_frame *tf) {
     if (hr == HBRDP_PARKED) return l_park(p, tf);
     return l_ret(tf, hr);
   }
+  if (file_is_blkdev(p, fd)) {
+    return l_ret(tf, file_blkdev_ioctl(p, fd, (unsigned long)req, arg));
+  }
   /* C4-audio (docs/cp-audio.md): the ALSA control/PCM request set.  A blocking
      WRITEI/DRAIN parks (LSND_PARKED, never an errno) and restarts on the TX
      completion wake. */

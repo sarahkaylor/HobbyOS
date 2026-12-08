@@ -37,6 +37,11 @@ extern "C" {
 #define FIONREAD 0x541B
 #define FIONBIO  0x5421
 
+  /* Block device ioctls (Linux-compatible numbers for /dev/diskN). */
+#define BLKRRPART    0x125Fu
+#define BLKSSZGET    0x1268u
+#define BLKGETSIZE64 0x80081272u
+
 #ifdef __cplusplus
 }
 #endif

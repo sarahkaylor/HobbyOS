@@ -2565,6 +2565,12 @@ void sync_lower_handler_c(struct trap_frame *tf) {
     } else if (syscall_num == SYS_SYSSTAT) {
       tf->regs[0] = (uint64_t)(int64_t)process_sysstat_to_user(
           current_process(), tf->regs[0], tf->regs[1]);
+    } else if (syscall_num == SYS_IOCTL) {
+      struct process *cur_io = current_process();
+      int io_fd = (int)tf->regs[0];
+      unsigned long io_req = (unsigned long)tf->regs[1];
+      uint64_t io_arg = tf->regs[2];
+      tf->regs[0] = (uint64_t)(int64_t)file_blkdev_ioctl(cur_io, io_fd, io_req, io_arg);
     } else if (syscall_num == SYS_POWEROFF) {
       extern void halt(void);
       uint64_t op = tf->regs[0]; /* x0: 0=poweroff, 1=GPU unload no-op on ARM */

@@ -29,6 +29,10 @@
 #include "virtio_snd.h"
 #include "hbrdp.h"
 #include "linux_compat_procfs.h"
+#include "blkdev.h"
+#include "blk_cache.h"
+#include "virtio_blk.h"
+#include "part.h"
 
 /* C1-k5 (docs/cp-k5.md §1): the system-wide open-file table is MAX_GLOBAL_FILES
  * (16384 on x86_64) slots.  One slot is ~1.2 KiB (path[VFS_PATH_MAX]), so a
@@ -1341,6 +1345,23 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
       f->type = FILE_TYPE_HBRDP;
       f->drm.priv = hp;
       f->open_flags = (uint32_t)flags;
+    } else if (blkdev_find_by_path(f->path[0] ? f->path : filename) >= 0) {
+      int bid = blkdev_find_by_path(f->path[0] ? f->path : filename);
+      const struct blkdev_info *bd = blkdev_get(bid);
+      if (flags & O_DIRECTORY) {
+        f->type = FILE_TYPE_EMPTY;
+        f->ref_count = 0;
+        return -ENOTDIR;
+      }
+      if (bd && bd->ro && ((flags & 3) == 1)) {
+        f->type = FILE_TYPE_EMPTY;
+        f->ref_count = 0;
+        return -EROFS;
+      }
+      f->type = FILE_TYPE_BLKDEV;
+      f->blkdev.dev_id = bid;
+      f->blkdev.cursor = 0;
+      f->open_flags = (uint32_t)flags;
     } else {
       /* Do NOT shadow /dev/shm (tmpfs) or on-disk ext2 /dev entries:
          fall through to VFS mount resolution below. */
@@ -1931,6 +1952,11 @@ int file_fsync(struct process *p, int fd) {
   if (g_fd < 0 || g_fd >= MAX_GLOBAL_FILES) return -EBADF;
   struct file *f = gfile(g_fd);
   FS_SLOT_CHECK(f);
+  if (f->type == FILE_TYPE_BLKDEV) {
+    const struct blkdev_info *bd = blkdev_get(f->blkdev.dev_id);
+    if (!bd) return -ENODEV;
+    return 0;
+  }
   if (f->vfs_mnt && f->vfs_mnt->ops && f->vfs_mnt->ops->fsync)
     return f->vfs_mnt->ops->fsync(f->vfs_mnt, f);
   return -EINVAL;
@@ -2247,7 +2273,7 @@ static int f1_probe_fd_ex(struct process *p, int fd, int *r, int *w, int *e,
       f->type == FILE_TYPE_PROCINFO || f->type == FILE_TYPE_PROCFD ||
       f->type == FILE_TYPE_PROCTASK || f->type == FILE_TYPE_PROCMAPS ||
       f->type == FILE_TYPE_FAT16DIR || f->type == FILE_TYPE_NFSDIR ||
-      f->type == FILE_TYPE_DRIDIR) {
+      f->type == FILE_TYPE_DRIDIR || f->type == FILE_TYPE_BLKDEV) {
     *r = 1;
     *w = 1;
     return 0;
@@ -2820,6 +2846,11 @@ int64_t file_seek(struct process *p, int fd, int64_t offset, int whence,
     /* Mesa/Vulkan queries exported dma-buf size via lseek(fd, 0, SEEK_END). */
     base = 0;
     size = nv_drm_file_size(f);
+  } else if (f->type == FILE_TYPE_BLKDEV) {
+    const struct blkdev_info *bd = blkdev_get(f->blkdev.dev_id);
+    if (!bd) { *errp = ENODEV; return -1; }
+    base = (int64_t)f->blkdev.cursor;
+    size = (int64_t)(bd->sectors * BLKDEV_SECTOR_SIZE);
   } else if (f->vfs_mnt && f->vfs_mnt->ops && f->vfs_mnt->ops->fstat) {
     struct k_stat kst;
     int sr = f->vfs_mnt->ops->fstat(f->vfs_mnt, f, &kst);
@@ -2870,6 +2901,8 @@ int64_t file_seek(struct process *p, int fd, int64_t offset, int whence,
     f->nfs.cursor = (uint64_t)newpos;
   else if (f->type == FILE_TYPE_EXT2 || f->type == FILE_TYPE_EXT2DIR)
     f->ext2.cursor = (uint64_t)newpos;
+  else if (f->type == FILE_TYPE_BLKDEV)
+    f->blkdev.cursor = (uint64_t)newpos;
   /* Note: FILE_TYPE_DRM (NV_DRM_FD_PRIME) is a stateless dma-buf seek; never
    * fall into ext2.cursor which shares union offset +8 with f->drm.priv. */
   ylock_release(&f->lock);
@@ -3060,6 +3093,15 @@ int file_stat_fd(struct process *p, int fd, struct k_stat *st, int *errp) {
   case FILE_TYPE_NTSYNC:   /* C2-ntsync: objects are anon inodes on Linux */
     k_stat_fill(st, K_DEV_DEVFS, (unsigned long)g_fd + 0x200000, 0600, 0);
     return 0;
+  case FILE_TYPE_BLKDEV: {
+    const struct blkdev_info *bd = blkdev_get(f->blkdev.dev_id);
+    if (!bd) { *errp = ENODEV; return -1; }
+    k_stat_fill(st, K_DEV_DEVFS, 300u + (unsigned long)bd->id,
+                K_S_IFBLK | (bd->ro ? 0444u : 0660u),
+                (long)(bd->sectors * BLKDEV_SECTOR_SIZE));
+    st->st_rdev = (8u << 8) | (uint32_t)bd->id;
+    return 0;
+  }
   default:
     *errp = EBADF;
     return -1;
@@ -3426,6 +3468,19 @@ int file_stat_path_ex(struct process *p, const char *path, int follow,
       k_stat_fill(st, K_DEV_DEVFS, 16 + (uint32_t)sm, K_S_IFCHR | 0660, 0);
       st->st_rdev = (116u << 8) | (uint32_t)sm;
       return 0;
+    }
+  }
+  {
+    int bid = blkdev_find_by_path(path);
+    if (bid >= 0) {
+      const struct blkdev_info *bd = blkdev_get(bid);
+      if (bd) {
+        k_stat_fill(st, K_DEV_DEVFS, 300u + (unsigned long)bid,
+                    K_S_IFBLK | (bd->ro ? 0444u : 0660u),
+                    (long)(bd->sectors * BLKDEV_SECTOR_SIZE));
+        st->st_rdev = (8u << 8) | (uint32_t)bid;
+        return 0;
+      }
     }
   }
   if (fs_streq(path, "/proc") || fs_streq(path, "/proc/self") ||
@@ -4301,6 +4356,71 @@ int file_read(struct process *cur, int fd, void *buf, int size, struct trap_fram
     return l_inotify_read(f, buf, size); /* Gate C2 */
   } else if (f->type == FILE_TYPE_PIDFD) {
     return -EINVAL;
+  } else if (f->type == FILE_TYPE_BLKDEV) {
+    if ((f->open_flags & 3u) == 1u) return -EBADF;
+    const struct blkdev_info *bd = blkdev_get(f->blkdev.dev_id);
+    if (!bd) return -ENODEV;
+    if (size < 0) return -EINVAL;
+    if (size == 0) return 0;
+    uint64_t disk_bytes = bd->sectors * BLKDEV_SECTOR_SIZE;
+    ylock_acquire(&f->lock);
+    uint64_t pos = f->blkdev.cursor;
+    if (pos >= disk_bytes) {
+      ylock_release(&f->lock);
+      return 0;
+    }
+    uint64_t rem = disk_bytes - pos;
+    int want = ((uint64_t)size > rem) ? (int)rem : size;
+    uint64_t kpa = frame_alloc();
+    uint8_t sbuf[BLKDEV_SECTOR_SIZE];
+    uint8_t *kbuf = kpa ? (uint8_t *)phys_to_virt(kpa) : sbuf;
+    uint32_t max_burst = kpa ? 8u : 1u;
+    int done = 0;
+    int err = 0;
+    while (done < want) {
+      uint64_t cpos = pos + (uint64_t)done;
+      uint64_t sec = cpos / BLKDEV_SECTOR_SIZE;
+      uint32_t off = (uint32_t)(cpos % BLKDEV_SECTOR_SIZE);
+      uint32_t left = (uint32_t)(want - done);
+      if (off == 0 && left >= BLKDEV_SECTOR_SIZE) {
+        uint32_t nsecs = left / BLKDEV_SECTOR_SIZE;
+        if (nsecs > max_burst) nsecs = max_burst;
+        int rc = blkdev_read(bd->id, sec, kbuf, nsecs);
+        if (rc != 0) { err = rc; break; }
+        uint32_t bytes = nsecs * BLKDEV_SECTOR_SIZE;
+        if (cur->as) {
+          if (vm_kwrite(cur, (uint64_t)(uintptr_t)buf + (uint64_t)done,
+                        kbuf, (int)bytes) != 0) {
+            err = -EFAULT;
+            break;
+          }
+        } else {
+          uint8_t *dst = (uint8_t *)buf + done;
+          for (uint32_t i = 0; i < bytes; i++) dst[i] = kbuf[i];
+        }
+        done += (int)bytes;
+      } else {
+        int rc = blkdev_read(bd->id, sec, kbuf, 1);
+        if (rc != 0) { err = rc; break; }
+        uint32_t take = BLKDEV_SECTOR_SIZE - off;
+        if (take > left) take = left;
+        if (cur->as) {
+          if (vm_kwrite(cur, (uint64_t)(uintptr_t)buf + (uint64_t)done,
+                        kbuf + off, (int)take) != 0) {
+            err = -EFAULT;
+            break;
+          }
+        } else {
+          uint8_t *dst = (uint8_t *)buf + done;
+          for (uint32_t i = 0; i < take; i++) dst[i] = kbuf[off + i];
+        }
+        done += (int)take;
+      }
+    }
+    f->blkdev.cursor = pos + (uint64_t)done;
+    ylock_release(&f->lock);
+    if (kpa) frame_free(kpa);
+    return (done > 0) ? done : err;
   } else if (f->vfs_mnt && f->vfs_mnt->ops && f->vfs_mnt->ops->read) {
     int rr = f->vfs_mnt->ops->read(f->vfs_mnt, f, buf, size);
     if (f->type == FILE_TYPE_NFS && rr == -EIO) {
@@ -4533,6 +4653,83 @@ int file_write(struct process *cur, int fd, const void *buf, int size, struct tr
     return l_eventfd_write(f, buf, size);
   } else if (f->type == FILE_TYPE_INOTIFY || f->type == FILE_TYPE_PIDFD) {
     return -EINVAL;
+  } else if (f->type == FILE_TYPE_BLKDEV) {
+    if ((f->open_flags & 3u) == 0u) return -EBADF;
+    const struct blkdev_info *bd = blkdev_get(f->blkdev.dev_id);
+    if (!bd) return -ENODEV;
+    if (bd->ro) return -EROFS;
+    if (bd->boot) return -EPERM;
+    if (size < 0) return -EINVAL;
+    if (size == 0) return 0;
+    uint64_t disk_bytes = bd->sectors * BLKDEV_SECTOR_SIZE;
+    ylock_acquire(&f->lock);
+    uint64_t pos = f->blkdev.cursor;
+    if (pos >= disk_bytes) {
+      ylock_release(&f->lock);
+      return -ENOSPC;
+    }
+    uint64_t rem = disk_bytes - pos;
+    int want = ((uint64_t)size > rem) ? (int)rem : size;
+    uint64_t kpa = frame_alloc();
+    uint8_t sbuf[BLKDEV_SECTOR_SIZE];
+    uint8_t *kbuf = kpa ? (uint8_t *)phys_to_virt(kpa) : sbuf;
+    uint32_t max_burst = kpa ? 8u : 1u;
+    int done = 0;
+    int err = 0;
+    while (done < want) {
+      uint64_t cpos = pos + (uint64_t)done;
+      uint64_t sec = cpos / BLKDEV_SECTOR_SIZE;
+      uint32_t off = (uint32_t)(cpos % BLKDEV_SECTOR_SIZE);
+      uint32_t left = (uint32_t)(want - done);
+      if (off == 0 && left >= BLKDEV_SECTOR_SIZE) {
+        uint32_t nsecs = left / BLKDEV_SECTOR_SIZE;
+        if (nsecs > max_burst) nsecs = max_burst;
+        uint32_t bytes = nsecs * BLKDEV_SECTOR_SIZE;
+        if (cur->as) {
+          if (vm_user_read(cur, (uint64_t)(uintptr_t)buf + (uint64_t)done,
+                           kbuf, (int)bytes) != 0) {
+            err = -EFAULT;
+            break;
+          }
+        } else {
+          const uint8_t *src = (const uint8_t *)buf + done;
+          for (uint32_t i = 0; i < bytes; i++) kbuf[i] = src[i];
+        }
+        int rc = blkdev_write(bd->id, sec, kbuf, nsecs);
+        if (rc != 0) { err = rc; break; }
+        if (bd->id == blkdev_get_boot_id())
+          blk_cache_invalidate_dev(BLK_CACHE_DEV_BOOT, sec, nsecs);
+        if (blk_data_present())
+          blk_cache_invalidate_dev(BLK_CACHE_DEV_DATA, sec, nsecs);
+        done += (int)bytes;
+      } else {
+        uint32_t take = BLKDEV_SECTOR_SIZE - off;
+        if (take > left) take = left;
+        int rc = blkdev_read(bd->id, sec, kbuf, 1);
+        if (rc != 0) { err = rc; break; }
+        if (cur->as) {
+          if (vm_user_read(cur, (uint64_t)(uintptr_t)buf + (uint64_t)done,
+                           kbuf + off, (int)take) != 0) {
+            err = -EFAULT;
+            break;
+          }
+        } else {
+          const uint8_t *src = (const uint8_t *)buf + done;
+          for (uint32_t i = 0; i < take; i++) kbuf[off + i] = src[i];
+        }
+        rc = blkdev_write(bd->id, sec, kbuf, 1);
+        if (rc != 0) { err = rc; break; }
+        if (bd->id == blkdev_get_boot_id())
+          blk_cache_invalidate_dev(BLK_CACHE_DEV_BOOT, sec, 1);
+        if (blk_data_present())
+          blk_cache_invalidate_dev(BLK_CACHE_DEV_DATA, sec, 1);
+        done += (int)take;
+      }
+    }
+    f->blkdev.cursor = pos + (uint64_t)done;
+    ylock_release(&f->lock);
+    if (kpa) frame_free(kpa);
+    return (done > 0) ? done : err;
   } else if (f->vfs_mnt && f->vfs_mnt->ops && f->vfs_mnt->ops->write) {
     int wr = f->vfs_mnt->ops->write(f->vfs_mnt, f, buf, size);
     if (wr > 0) {
@@ -5315,6 +5512,83 @@ int file_is_devgpu(struct process *p, int fd) {
   if (gfd < 0 || gfd >= MAX_GLOBAL_FILES)
     return 0;
   return gfile(gfd)->type == FILE_TYPE_DEVGPU;
+}
+
+static int fs_blkdev_part_read(void *ctx, uint64_t sector, void *buf, uint32_t count) {
+  int id = *(const int *)ctx;
+  return blkdev_read(id, sector, buf, count) == 0 ? 0 : -1;
+}
+
+int file_is_blkdev(struct process *p, int fd) {
+  p = process_group(p);
+  if (!p || fd < 0 || fd >= MAX_OPEN_FDS)
+    return 0;
+  int gfd = p->open_fds[fd];
+  if (gfd < 0 || gfd >= MAX_GLOBAL_FILES)
+    return 0;
+  return gfile(gfd)->type == FILE_TYPE_BLKDEV;
+}
+
+int file_blkdev_ioctl(struct process *p, int fd, unsigned long req, uint64_t arg) {
+  p = process_group(p);
+  if (!p || fd < 0 || fd >= MAX_OPEN_FDS) return -EBADF;
+  int gfd = p->open_fds[fd];
+  if (gfd < 0 || gfd >= MAX_GLOBAL_FILES) return -EBADF;
+  struct file *f = gfile(gfd);
+  if (f->type != FILE_TYPE_BLKDEV) return -ENOTTY;
+  const struct blkdev_info *bd = blkdev_get(f->blkdev.dev_id);
+  if (!bd) return -ENODEV;
+
+  uint32_t cmd = (uint32_t)req;
+  if (cmd == (uint32_t)BLKSSZGET) {
+    if (!arg) return -EFAULT;
+    int ssz = (int)bd->sector_size;
+    if (p->as) {
+      if (vm_kwrite(p, arg, &ssz, sizeof(ssz)) != 0) return -EFAULT;
+    } else if (p->user_phys_base) {
+      if (arg < USER_VIRT_BASE || arg + sizeof(ssz) > USER_VIRT_BASE + USER_REGION_SIZE)
+        return -EFAULT;
+      int *dst = (int *)(uintptr_t)arg;
+      *dst = ssz;
+    } else {
+      *(int *)(uintptr_t)arg = ssz;
+    }
+    return 0;
+  }
+  if (cmd == (uint32_t)BLKGETSIZE64) {
+    if (!arg) return -EFAULT;
+    uint64_t total_bytes = bd->sectors * (uint64_t)bd->sector_size;
+    if (p->as) {
+      if (vm_kwrite(p, arg, &total_bytes, sizeof(total_bytes)) != 0) return -EFAULT;
+    } else if (p->user_phys_base) {
+      if (arg < USER_VIRT_BASE || arg + sizeof(total_bytes) > USER_VIRT_BASE + USER_REGION_SIZE)
+        return -EFAULT;
+      uint64_t *dst = (uint64_t *)(uintptr_t)arg;
+      *dst = total_bytes;
+    } else {
+      *(uint64_t *)(uintptr_t)arg = total_bytes;
+    }
+    return 0;
+  }
+  if (cmd == (uint32_t)BLKRRPART) {
+    int bid = bd->id;
+    uint32_t head = bd->sectors < 64u ? (uint32_t)bd->sectors : 64u;
+    if (bid == blkdev_get_boot_id()) {
+      blk_cache_invalidate_dev(BLK_CACHE_DEV_BOOT, 0, head);
+      if (bd->sectors > 64u)
+        blk_cache_invalidate_dev(BLK_CACHE_DEV_BOOT, bd->sectors - 64u, 64u);
+    }
+    if (blk_data_present()) {
+      blk_cache_invalidate_dev(BLK_CACHE_DEV_DATA, 0, head);
+      if (bd->sectors > 64u)
+        blk_cache_invalidate_dev(BLK_CACHE_DEV_DATA, bd->sectors - 64u, 64u);
+    }
+    struct part_table pt;
+    if (part_probe(fs_blkdev_part_read, &bid, bd->sectors, &pt) != 0)
+      return -EIO;
+    return 0;
+  }
+  return -ENOTTY;
 }
 
 /* ---- C2-ntsync (docs/cp-ntsync.md): the driver's view of its fds ------- */

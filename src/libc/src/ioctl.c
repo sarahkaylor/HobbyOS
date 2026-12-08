@@ -34,11 +34,13 @@
  * rows: FIONREAD -> SYS_AVAILABLE (14), FIONBIO -> fcntl(F_SETFL). */
 #include <fcntl.h>
 #include <poll.h>
+#include <stdint.h>
 #include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
 #include "syscall.h"
 extern int available(int fd);
+extern long syscall(long number, ...);
 
 /* ---- terminal size: the ESC ] V / ESC ] S desktop handshake -----------
  *
@@ -195,6 +197,16 @@ int HB_NAME(ioctl)(int fd, unsigned long request, ...) {
     }
     errno = ENOTTY;
     return -1;
+  }
+  if ((uint32_t)request == (uint32_t)BLKSSZGET ||
+      (uint32_t)request == (uint32_t)BLKGETSIZE64 ||
+      (uint32_t)request == (uint32_t)BLKRRPART) {
+    long r = syscall(SYS_IOCTL, (long)fd, (long)request, (long)arg);
+    if (r < 0) {
+      errno = (int)(-r);
+      return -1;
+    }
+    return (int)r;
   }
 #endif
   (void)fd;

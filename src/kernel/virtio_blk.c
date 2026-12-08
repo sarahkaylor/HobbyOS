@@ -1,4 +1,5 @@
 #include "virtio_blk.h"
+#include "blkdev.h"
 #include "lock.h"
 #include "process.h"
 #include "arch/cpu.h"
@@ -7,6 +8,13 @@
 #include "fat16.h"   /* L78: the stress probe's write-verify free-cluster guard */
 #include "kline.h"   /* L78: one console record per BKS row (atomic emit) */
 #include "console.h" /* CONS_D_BLKD diagnostic filter gate */
+
+static int g_primary_blkdev_id = -1;
+static int g_boot_blkdev_id = -1;
+
+void virtio_blk_set_boot_disk(int blkdev_id) {
+  g_boot_blkdev_id = blkdev_id;
+}
 
 
 #ifdef __x86_64__
@@ -398,6 +406,8 @@ static int nvme_admin_enable(void) {
  * turns into reads past the end). */
 static uint8_t id_ns[4096] __attribute__((aligned(4096)));
 static uint32_t nvme_mdts = 0xFF; /* Identify Controller MDTS (0xFF: not read) */
+static uint32_t nvme_ctrl_nn = 1; /* Identify Controller NN */
+static char nvme_ctrl_model[48] = "QEMU_NVMe_Ctrl";
 
 static uint16_t nvme_identify_ns(uint32_t nsid, uint8_t *buf) {
   for (int i = 0; i < 4096; i++)
@@ -455,6 +465,21 @@ static int nvme_ns_validate(int print_rows) {
   uint32_t vid = id_ns[0] | (id_ns[1] << 8);
   uint32_t ssvid = id_ns[2] | (id_ns[3] << 8);
   nvme_mdts = id_ns[77]; /* cp/ext2w: max transfer = 2^MDTS min pages; 0 = none */
+  nvme_ctrl_nn = (uint32_t)id_ns[516] | ((uint32_t)id_ns[517] << 8) |
+                 ((uint32_t)id_ns[518] << 16) | ((uint32_t)id_ns[519] << 24);
+  if (nvme_ctrl_nn == 0) nvme_ctrl_nn = 1;
+  {
+    int mp = 0;
+    for (int i = 0; i < 40 && mp < 47; i++) {
+      char ch = (char)id_ns[24 + i];
+      if (ch != '\0') nvme_ctrl_model[mp++] = ch;
+    }
+    nvme_ctrl_model[mp] = '\0';
+    if (!nvme_ctrl_model[0]) {
+      const char *fb = "NVMe_Ctrl";
+      for (int i = 0; fb[i]; i++) nvme_ctrl_model[i] = fb[i];
+    }
+  }
 
   nvme_id.nsid = 1;
   nvme_id.nsze = nsze;
@@ -1693,25 +1718,30 @@ int virtio_blk_init(void) {
   spinlock_init(&blk_lock);
   spinlock_init(&blk_request_lock);
 
-  // Scan PCI bus for NVMe controller
+  // Scan PCI bus for primary NVMe controller
   int found = 0;
-  uint8_t nvme_bus = 0, nvme_slot = 0;
-  for (uint32_t bus = 0; bus < 256; bus++) {
-    for (uint32_t slot = 0; slot < 32; slot++) {
-      uint32_t id = pci_read_config(bus, slot, 0, 0);
-      if ((id & 0xFFFF) != 0xFFFF) {
-        uint32_t class_rev = pci_read_config(bus, slot, 0, 0x08);
+  uint8_t nvme_bus = 0, nvme_slot = 0, nvme_func = 0;
+  for (uint32_t bus = 0; bus < 256 && !found; bus++) {
+    for (uint32_t slot = 0; slot < 32 && !found; slot++) {
+      uint32_t id0 = pci_read_config(bus, slot, 0, 0);
+      if ((id0 & 0xFFFF) == 0xFFFF) continue;
+      uint32_t hdr = pci_read_config(bus, slot, 0, 0x0C);
+      uint8_t nfuncs = ((hdr >> 16) & 0x80) ? 8 : 1;
+      for (uint8_t fn = 0; fn < nfuncs; fn++) {
+        uint32_t id = pci_read_config(bus, slot, fn, 0);
+        if ((id & 0xFFFF) == 0xFFFF) continue;
+        uint32_t class_rev = pci_read_config(bus, slot, fn, 0x08);
         uint8_t base_class = (class_rev >> 24) & 0xFF;
         uint8_t sub_class = (class_rev >> 16) & 0xFF;
         if (base_class == 0x01 && sub_class == 0x08) {
-          nvme_bus = bus;
-          nvme_slot = slot;
+          nvme_bus = (uint8_t)bus;
+          nvme_slot = (uint8_t)slot;
+          nvme_func = fn;
           found = 1;
           break;
         }
       }
     }
-    if (found) break;
   }
 
   if (!found) {
@@ -1723,7 +1753,7 @@ int virtio_blk_init(void) {
 
   uart_puts("PCI Config Space of NVMe:\n");
   for (int i = 0; i < 16; i++) {
-    uart_print_hex(pci_read_config(nvme_bus, nvme_slot, 0, i * 4));
+    uart_print_hex(pci_read_config(nvme_bus, nvme_slot, nvme_func, i * 4));
     uart_puts(" ");
     if ((i + 1) % 4 == 0) uart_puts("\n");
   }
@@ -1733,12 +1763,12 @@ int virtio_blk_init(void) {
   // pci_write_config(nvme_bus, nvme_slot, 0, 0x14, 0x00000000); // Clear high 32-bits
 
   // Enable Memory Space and Bus Mastering
-  uint32_t cmd = pci_read_config(nvme_bus, nvme_slot, 0, 0x04);
-  pci_write_config(nvme_bus, nvme_slot, 0, 0x04, cmd | 0x06);
+  uint32_t cmd = pci_read_config(nvme_bus, nvme_slot, nvme_func, 0x04);
+  pci_write_config(nvme_bus, nvme_slot, nvme_func, 0x04, cmd | 0x06);
 
   // Read BAR0 back to verify
-  uint32_t bar0_low = pci_read_config(nvme_bus, nvme_slot, 0, 0x10);
-  uint32_t bar0_high = pci_read_config(nvme_bus, nvme_slot, 0, 0x14);
+  uint32_t bar0_low = pci_read_config(nvme_bus, nvme_slot, nvme_func, 0x10);
+  uint32_t bar0_high = pci_read_config(nvme_bus, nvme_slot, nvme_func, 0x14);
   uint64_t nvme_regs_phys = (bar0_low & 0xFFFFFFF0) | ((uint64_t)bar0_high << 32);
 
   /* P1 (S4): the register file is an uncached ioremap window (PML4[257],
@@ -1947,7 +1977,20 @@ int virtio_blk_init(void) {
     return -1;
   }
 
+  {
+    extern int x64_nvme_blk_read_ns1(void *ctx, uint64_t sector, void *buf, uint32_t count);
+    extern int x64_nvme_blk_write_ns1(void *ctx, uint64_t sector, const void *buf, uint32_t count);
+    struct blkdev_ops ns1_ops = { x64_nvme_blk_read_ns1, x64_nvme_blk_write_ns1 };
+    g_primary_blkdev_id = blkdev_register(BLKDEV_BUS_NVME, nvme_ctrl_model,
+                                          nvme_id.nsze, 512, 0, 0, &ns1_ops, NULL);
+    g_boot_blkdev_id = g_primary_blkdev_id;
+  }
+
   nvme_ns2_probe(); /* cp/ext2: optional data disk (namespace 2); silent when absent */
+  {
+    extern void nvme_extra_probe(uint8_t prim_bus, uint8_t prim_slot, uint8_t prim_func);
+    nvme_extra_probe(nvme_bus, nvme_slot, nvme_func);
+  }
   uart_puts("NVMe driver initialized successfully!\n");
   virtio_blk_stress_start();
   return 0;
@@ -2261,7 +2304,7 @@ static int blk_token_try_acquire(uint32_t timeout_ms) {
   return 1;
 }
 
-int virtio_blk_read_raw(uint64_t sector, void* buf, uint32_t count) {
+static int nvme_ns1_read_internal(uint64_t sector, void* buf, uint32_t count) {
   if (count == 0) count = 1;
   blk_token_acquire();
   int res = 0;
@@ -2353,21 +2396,19 @@ int virtio_blk_read_raw(uint64_t sector, void* buf, uint32_t count) {
   return res;
 }
 
-int virtio_blk_write_raw(uint64_t sector, const void* buf, uint32_t count) {
-  /* Hard invariant: LBA 0 is the FAT boot sector (eb 3c 90 ...); no kernel
-     path may ever write it.  The observed post-wave corruption -- a
-     32-byte zeroed-name directory entry spliced over the boot sector -- is
-     exactly a read-modify-write whose sector base resolved to 0.  Refuse
-     (and attribute, bounded) instead of destroying the volume. */
-  if (sector == 0 && count > 0) {
-    static int guard_once;
-    if (guard_once++ < 4) {
-      uart_puts("[BLK-GUARD] refused write to sector 0, caller LR=");
-      uart_print_hex((uint64_t)__builtin_return_address(0));
-      uart_puts("\n");
-    }
-    return -1;
+int virtio_blk_read_raw(uint64_t sector, void* buf, uint32_t count) {
+  if (g_boot_blkdev_id >= 0 && g_boot_blkdev_id != g_primary_blkdev_id) {
+    return blkdev_read(g_boot_blkdev_id, sector, buf, count ? count : 1) == 0 ? 0 : -1;
   }
+  return nvme_ns1_read_internal(sector, buf, count);
+}
+
+int x64_nvme_blk_read_ns1(void *ctx, uint64_t sector, void *buf, uint32_t count) {
+  (void)ctx;
+  return nvme_ns1_read_internal(sector, buf, count);
+}
+
+static int nvme_ns1_write_internal(uint64_t sector, const void* buf, uint32_t count) {
   if (count == 0) count = 1;
   blk_token_acquire();
   int res = 0;
@@ -2413,6 +2454,32 @@ int virtio_blk_write_raw(uint64_t sector, const void* buf, uint32_t count) {
   return res;
 }
 
+int virtio_blk_write_raw(uint64_t sector, const void* buf, uint32_t count) {
+  /* Hard invariant: LBA 0 is the FAT boot sector (eb 3c 90 ...); no kernel
+     path may ever write it.  The observed post-wave corruption -- a
+     32-byte zeroed-name directory entry spliced over the boot sector -- is
+     exactly a read-modify-write whose sector base resolved to 0.  Refuse
+     (and attribute, bounded) instead of destroying the volume. */
+  if (sector == 0 && count > 0) {
+    static int guard_once;
+    if (guard_once++ < 4) {
+      uart_puts("[BLK-GUARD] refused write to sector 0, caller LR=");
+      uart_print_hex((uint64_t)__builtin_return_address(0));
+      uart_puts("\n");
+    }
+    return -1;
+  }
+  if (g_boot_blkdev_id >= 0 && g_boot_blkdev_id != g_primary_blkdev_id) {
+    return blkdev_write_kernel(g_boot_blkdev_id, sector, buf, count ? count : 1) == 0 ? 0 : -1;
+  }
+  return nvme_ns1_write_internal(sector, buf, count);
+}
+
+int x64_nvme_blk_write_ns1(void *ctx, uint64_t sector, const void *buf, uint32_t count) {
+  (void)ctx;
+  return nvme_ns1_write_internal(sector, buf, count);
+}
+
 /* ---------------------------------------------------------------------------
  * cp/ext2 (docs/cp-ext2.md): the optional DATA disk = NVMe namespace 2 of the
  * boot controller.
@@ -2434,6 +2501,16 @@ int virtio_blk_write_raw(uint64_t sector, const void* buf, uint32_t count) {
  * ------------------------------------------------------------------------- */
 static uint64_t ns2_nsze;    /* sectors; 0 = no data disk */
 
+static int x64_nvme_blk_read_ns2(void *ctx, uint64_t sector, void *buf, uint32_t count) {
+  (void)ctx;
+  return blk_data_read(sector, buf, count);
+}
+
+static int x64_nvme_blk_write_ns2(void *ctx, uint64_t sector, const void *buf, uint32_t count) {
+  (void)ctx;
+  return blk_data_write(sector, buf, count);
+}
+
 static void nvme_ns2_probe(void) {
   ns2_nsze = 0;
   uint16_t st = nvme_identify_ns(2, id_ns);
@@ -2454,9 +2531,15 @@ static void nvme_ns2_probe(void) {
     return;
   }
   ns2_nsze = nsze;
-  uart_puts("[BLKD] data disk nsid=2 sectors=");
-  uart_print_hex(nsze);
-  uart_puts("\n");
+  {
+    struct blkdev_ops ns2_ops = { x64_nvme_blk_read_ns2, x64_nvme_blk_write_ns2 };
+    int id2 = blkdev_register(BLKDEV_BUS_NVME, nvme_ctrl_model, ns2_nsze, 512, 0, 0, &ns2_ops, NULL);
+    uart_puts("[BLKD] data disk nsid=2 -> /dev/disk");
+    print_int(id2);
+    uart_puts(" sectors=");
+    uart_print_hex(nsze);
+    uart_puts("\n");
+  }
 }
 
 int blk_data_present(void) { return ns2_nsze != 0; }
@@ -2646,7 +2729,345 @@ void blk_data_stats(uint64_t *cmds, uint64_t *sectors, uint32_t *max_sectors) {
 }
 
 uint64_t virtio_blk_sectors(void) {
+  if (g_boot_blkdev_id >= 0 && g_boot_blkdev_id != g_primary_blkdev_id) {
+    const struct blkdev_info *d = blkdev_get(g_boot_blkdev_id);
+    return d ? d->sectors : 0;
+  }
   return nvme_id.valid ? nvme_id.nsze : 0;
+}
+
+/* Additional NVMe namespaces (NS3..NN on primary controller) and
+ * additional PCI NVMe controllers (frame-allocated queues, zero .bss). */
+struct nvme_prim_extra_ns {
+  uint32_t nsid;
+  uint64_t nsze;
+};
+
+#define NVME_PRIM_EXTRA_MAX 6
+static struct nvme_prim_extra_ns g_prim_extra_ns[NVME_PRIM_EXTRA_MAX];
+
+static int nvme_prim_extra_rw(void *ctx, uint64_t sector, void *buf, uint32_t count, int wr) {
+  struct nvme_prim_extra_ns *ns = (struct nvme_prim_extra_ns *)ctx;
+  if (!ns || !ns->nsze || !buf || count == 0) return -1;
+  if (sector >= ns->nsze || (uint64_t)count > ns->nsze - sector) return -1;
+  blk_token_acquire();
+  int res = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    if (wr) memcpy((void *)&bounce_buf[0], (const uint8_t *)buf + i * 512u, 512u);
+    struct nvme_cmd cmd = {0};
+    cmd.opcode = wr ? 0x01 : 0x02;
+    cmd.nsid = ns->nsid;
+    cmd.cid = next_io_cid();
+    cmd.prp1 = kimg_pa(&bounce_buf[0]);
+    cmd.cdw10 = (uint32_t)(sector + i);
+    cmd.cdw11 = (uint32_t)((sector + i) >> 32);
+    cmd.cdw12 = 0;
+    uint64_t ep0 = blk_dev_epoch;
+    if (!nvme_ready_now()) {
+      nvme_reinit();
+      ep0 = blk_dev_epoch;
+    }
+    uint16_t status = submit_io_cmd(&cmd);
+    if (status == 0 && !nvme_ready_now())
+      __atomic_add_fetch(&blk_dev_epoch, 1, __ATOMIC_SEQ_CST);
+    if (status == 0 && blk_dev_epoch != ep0) {
+      ep0 = blk_dev_epoch;
+      cmd.cid = next_io_cid();
+      status = submit_io_cmd(&cmd);
+      if (status == 0 && blk_dev_epoch != ep0) status = 0x7FFF;
+    }
+    if (status != 0) { res = -1; break; }
+    if (!wr) memcpy((uint8_t *)buf + i * 512u, (const void *)&bounce_buf[0], 512u);
+  }
+  blk_token_release();
+  return res;
+}
+
+static int nvme_prim_extra_read(void *ctx, uint64_t sector, void *buf, uint32_t count) {
+  return nvme_prim_extra_rw(ctx, sector, buf, count, 0);
+}
+
+static int nvme_prim_extra_write(void *ctx, uint64_t sector, const void *buf, uint32_t count) {
+  void *b;
+  memcpy(&b, &buf, sizeof(b));
+  return nvme_prim_extra_rw(ctx, sector, b, count, 1);
+}
+
+#define NVME_EXTRA_CTRL_MAX 3
+#define NVME_EXTRA_NS_MAX   8
+
+struct nvme_extra_ctrl {
+  int active;
+  volatile uint32_t *regs;
+  volatile uint32_t *asq_db;
+  volatile uint32_t *acq_db;
+  volatile uint32_t *io_sq_db;
+  volatile uint32_t *io_cq_db;
+  volatile struct nvme_cmd *asq;
+  volatile struct nvme_cqe *acq;
+  volatile struct nvme_cmd *io_sq;
+  volatile struct nvme_cqe *io_cq;
+  uint64_t asq_pa, acq_pa, io_sq_pa, io_cq_pa, bounce_pa;
+  uint8_t *bounce_va;
+  uint16_t asq_tail, acq_head, acq_phase;
+  uint16_t io_sq_tail, io_cq_head, io_cq_phase;
+  uint16_t next_cid;
+  char model[48];
+  spinlock_t lock;
+};
+
+struct nvme_extra_ns {
+  struct nvme_extra_ctrl *ctrl;
+  uint32_t nsid;
+  uint64_t nsze;
+};
+
+static struct nvme_extra_ctrl g_extra_ctrls[NVME_EXTRA_CTRL_MAX];
+static struct nvme_extra_ns g_extra_ns[NVME_EXTRA_CTRL_MAX * NVME_EXTRA_NS_MAX];
+static int g_extra_ctrl_cnt = 0;
+static int g_extra_ns_cnt = 0;
+
+static uint16_t nvme_ex_admin(struct nvme_extra_ctrl *c, struct nvme_cmd *cmd) {
+  uint16_t slot = c->asq_tail;
+  volatile struct nvme_cmd *dst = &c->asq[slot];
+  const uint32_t *s = (const uint32_t *)cmd;
+  volatile uint32_t *d = (volatile uint32_t *)dst;
+  for (int i = 0; i < 16; i++) d[i] = s[i];
+  c->asq_tail = (uint16_t)((c->asq_tail + 1u) % 2u);
+  __asm__ volatile("sfence" ::: "memory");
+  *c->asq_db = c->asq_tail;
+
+  uint64_t t0 = timer_get_ms();
+  for (uint32_t i = 0; i < 20000000u; i++) {
+    uint16_t st = c->acq[c->acq_head].status;
+    if ((st & 1u) == c->acq_phase) {
+      uint16_t res = (uint16_t)(st >> 1);
+      c->acq_head = (uint16_t)((c->acq_head + 1u) % 2u);
+      if (c->acq_head == 0) c->acq_phase ^= 1u;
+      *c->acq_db = c->acq_head;
+      return res;
+    }
+    if ((i & 0xFFF) == 0 && (timer_get_ms() - t0) > 2000u) break;
+    __asm__ volatile("pause");
+  }
+  return 0xFFFFu;
+}
+
+static uint16_t nvme_ex_io(struct nvme_extra_ctrl *c, struct nvme_cmd *cmd) {
+  uint16_t slot = c->io_sq_tail;
+  volatile struct nvme_cmd *dst = &c->io_sq[slot];
+  const uint32_t *s = (const uint32_t *)cmd;
+  volatile uint32_t *d = (volatile uint32_t *)dst;
+  for (int i = 0; i < 16; i++) d[i] = s[i];
+  c->io_sq_tail = (uint16_t)((c->io_sq_tail + 1u) % 16u);
+  __asm__ volatile("sfence" ::: "memory");
+  *c->io_sq_db = c->io_sq_tail;
+
+  uint64_t t0 = timer_get_ms();
+  for (uint32_t i = 0; i < 50000000u; i++) {
+    uint16_t st = c->io_cq[c->io_cq_head].status;
+    if ((st & 1u) == c->io_cq_phase) {
+      uint16_t res = (uint16_t)(st >> 1);
+      c->io_cq_head = (uint16_t)((c->io_cq_head + 1u) % 16u);
+      if (c->io_cq_head == 0) c->io_cq_phase ^= 1u;
+      *c->io_cq_db = c->io_cq_head;
+      return res;
+    }
+    if ((i & 0xFFF) == 0 && (timer_get_ms() - t0) > 5000u) break;
+    __asm__ volatile("pause");
+  }
+  return 0xFFFFu;
+}
+
+static int nvme_ex_rw(void *ctx, uint64_t sector, void *buf, uint32_t count, int wr) {
+  struct nvme_extra_ns *ns = (struct nvme_extra_ns *)ctx;
+  if (!ns || !ns->ctrl || !ns->ctrl->active || !buf || count == 0) return -1;
+  if (sector >= ns->nsze || (uint64_t)count > ns->nsze - sector) return -1;
+  struct nvme_extra_ctrl *c = ns->ctrl;
+  uint64_t fl = spinlock_acquire_irqsave(&c->lock);
+  int res = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    if (wr) memcpy(c->bounce_va, (const uint8_t *)buf + i * 512u, 512u);
+    struct nvme_cmd cmd = {0};
+    cmd.opcode = wr ? 0x01 : 0x02;
+    cmd.nsid = ns->nsid;
+    cmd.cid = ++c->next_cid;
+    cmd.prp1 = c->bounce_pa;
+    cmd.cdw10 = (uint32_t)(sector + i);
+    cmd.cdw11 = (uint32_t)((sector + i) >> 32);
+    cmd.cdw12 = 0;
+    if (nvme_ex_io(c, &cmd) != 0) { res = -1; break; }
+    if (!wr) memcpy((uint8_t *)buf + i * 512u, c->bounce_va, 512u);
+  }
+  spinlock_release_irqrestore(&c->lock, fl);
+  return res;
+}
+
+static int nvme_ex_read(void *ctx, uint64_t sector, void *buf, uint32_t count) {
+  return nvme_ex_rw(ctx, sector, buf, count, 0);
+}
+
+static int nvme_ex_write(void *ctx, uint64_t sector, const void *buf, uint32_t count) {
+  void *b;
+  memcpy(&b, &buf, sizeof(b));
+  return nvme_ex_rw(ctx, sector, b, count, 1);
+}
+
+static void nvme_setup_extra_ctrl(uint8_t bus, uint8_t slot, uint8_t fn) {
+  if (g_extra_ctrl_cnt >= NVME_EXTRA_CTRL_MAX) return;
+  uint32_t cmd = pci_read_config(bus, slot, fn, 0x04);
+  pci_write_config(bus, slot, fn, 0x04, cmd | 0x06);
+  uint32_t bar0_lo = pci_read_config(bus, slot, fn, 0x10);
+  uint32_t bar0_hi = pci_read_config(bus, slot, fn, 0x14);
+  uint64_t phys = (bar0_lo & 0xFFFFFFF0u) | ((uint64_t)bar0_hi << 32);
+  if (!phys) return;
+  volatile uint32_t *regs = (volatile uint32_t *)ioremap(phys, 0x4000u);
+  if (!regs) return;
+
+  uint64_t asq_pa = frame_alloc_zeroed();
+  uint64_t acq_pa = frame_alloc_zeroed();
+  uint64_t isq_pa = frame_alloc_zeroed();
+  uint64_t icq_pa = frame_alloc_zeroed();
+  uint64_t bnc_pa = frame_alloc_zeroed();
+  if (!asq_pa || !acq_pa || !isq_pa || !icq_pa || !bnc_pa) return;
+
+  struct nvme_extra_ctrl *c = &g_extra_ctrls[g_extra_ctrl_cnt];
+  for (size_t z = 0; z < sizeof(*c); z++) ((uint8_t *)c)[z] = 0;
+  spinlock_init(&c->lock);
+  c->regs = regs;
+  c->asq_pa = asq_pa; c->acq_pa = acq_pa;
+  c->io_sq_pa = isq_pa; c->io_cq_pa = icq_pa;
+  c->bounce_pa = bnc_pa;
+  c->asq = (volatile struct nvme_cmd *)phys_to_virt(asq_pa);
+  c->acq = (volatile struct nvme_cqe *)phys_to_virt(acq_pa);
+  c->io_sq = (volatile struct nvme_cmd *)phys_to_virt(isq_pa);
+  c->io_cq = (volatile struct nvme_cqe *)phys_to_virt(icq_pa);
+  c->bounce_va = (uint8_t *)phys_to_virt(bnc_pa);
+  c->acq_phase = 1;
+  c->io_cq_phase = 1;
+
+  regs[5] = 0;
+  uint64_t t0 = timer_get_ms();
+  for (uint32_t i = 0; i < 5000000u; i++) {
+    if ((regs[7] & 1u) == 0) break;
+    if ((i & 0xFFF) == 0 && (timer_get_ms() - t0) > 1000u) return;
+    __asm__ volatile("pause");
+  }
+  uint32_t cap_hi = regs[1];
+  uint32_t dstrd = cap_hi & 0xFu;
+  uint32_t mpsmin = (cap_hi >> 16) & 0xFu;
+  uint32_t stride = (4u << dstrd) / 4u;
+  c->asq_db = &regs[1024 + 0 * 2 * stride];
+  c->acq_db = &regs[1024 + 1 * stride];
+  c->io_sq_db = &regs[1024 + 2 * stride];
+  c->io_cq_db = &regs[1024 + 3 * stride];
+
+  regs[9] = 0x00010001u;
+  regs[10] = (uint32_t)asq_pa; regs[11] = (uint32_t)(asq_pa >> 32);
+  regs[12] = (uint32_t)acq_pa; regs[13] = (uint32_t)(acq_pa >> 32);
+  regs[5] = 1u | ((mpsmin & 0x7u) << 7) | (6u << 16) | (4u << 20);
+  t0 = timer_get_ms();
+  for (uint32_t i = 0; i < 5000000u; i++) {
+    if (regs[7] & 1u) break;
+    if ((i & 0xFFF) == 0 && (timer_get_ms() - t0) > 1000u) return;
+    __asm__ volatile("pause");
+  }
+  if ((regs[7] & 1u) == 0) return;
+
+  struct nvme_cmd ccq = {0};
+  ccq.opcode = 0x05; ccq.cid = 1; ccq.prp1 = icq_pa;
+  ccq.cdw10 = ((16u - 1u) << 16) | 1u; ccq.cdw11 = 1u;
+  if (nvme_ex_admin(c, &ccq) != 0) return;
+
+  struct nvme_cmd csq = {0};
+  csq.opcode = 0x01; csq.cid = 2; csq.prp1 = isq_pa;
+  csq.cdw10 = ((16u - 1u) << 16) | 1u; csq.cdw11 = (1u << 16) | 1u;
+  if (nvme_ex_admin(c, &csq) != 0) return;
+
+  struct nvme_cmd idc = {0};
+  idc.opcode = 0x06; idc.cid = 3; idc.prp1 = bnc_pa; idc.cdw10 = 1u;
+  if (nvme_ex_admin(c, &idc) != 0) return;
+
+  int mp = 0;
+  for (int i = 0; i < 40 && mp < 47; i++) {
+    char ch = (char)c->bounce_va[24 + i];
+    if (ch != '\0') c->model[mp++] = ch;
+  }
+  c->model[mp] = '\0';
+  if (!c->model[0]) {
+    const char *fb = "NVMe_Ctrl";
+    for (int i = 0; fb[i]; i++) c->model[i] = fb[i];
+  }
+  uint32_t nn = (uint32_t)c->bounce_va[516] | ((uint32_t)c->bounce_va[517] << 8) |
+                ((uint32_t)c->bounce_va[518] << 16) | ((uint32_t)c->bounce_va[519] << 24);
+  if (nn == 0) nn = 1;
+  if (nn > NVME_EXTRA_NS_MAX) nn = NVME_EXTRA_NS_MAX;
+
+  c->active = 1;
+  g_extra_ctrl_cnt++;
+
+  for (uint32_t nsid = 1; nsid <= nn && g_extra_ns_cnt < NVME_EXTRA_CTRL_MAX * NVME_EXTRA_NS_MAX; nsid++) {
+    struct nvme_cmd idn = {0};
+    idn.opcode = 0x06; idn.nsid = nsid; idn.cid = (uint16_t)(10 + nsid);
+    idn.prp1 = bnc_pa; idn.cdw10 = 0;
+    if (nvme_ex_admin(c, &idn) != 0) continue;
+    uint64_t nsze = 0;
+    for (int i = 7; i >= 0; i--) nsze = (nsze << 8) | c->bounce_va[i];
+    uint32_t nlbaf = c->bounce_va[25];
+    uint32_t flbas = c->bounce_va[26] & 0x0Fu;
+    uint32_t lbads = (flbas <= nlbaf) ? c->bounce_va[128 + 4 * flbas + 2] : 0;
+    if (nsze == 0 || lbads != 9) continue;
+    struct nvme_extra_ns *ns = &g_extra_ns[g_extra_ns_cnt++];
+    ns->ctrl = c;
+    ns->nsid = nsid;
+    ns->nsze = nsze;
+    struct blkdev_ops ops = { nvme_ex_read, nvme_ex_write };
+    int rid = blkdev_register(BLKDEV_BUS_NVME, c->model, nsze, 512, 0, 0, &ops, ns);
+    if (rid >= 0) {
+      uart_puts("[NVMe] extra ctrl ns -> /dev/disk");
+      print_int(rid);
+      uart_puts(" sectors=");
+      uart_print_hex(nsze);
+      uart_puts("\n");
+    }
+  }
+}
+
+void nvme_extra_probe(uint8_t prim_bus, uint8_t prim_slot, uint8_t prim_func) {
+  uint32_t max_nn = nvme_ctrl_nn > 8 ? 8 : nvme_ctrl_nn;
+  int extra_idx = 0;
+  for (uint32_t nsid = 3; nsid <= max_nn && extra_idx < NVME_PRIM_EXTRA_MAX; nsid++) {
+    if (nvme_identify_ns(nsid, id_ns) != 0) continue;
+    uint64_t nsze = 0;
+    for (int i = 7; i >= 0; i--) nsze = (nsze << 8) | id_ns[i];
+    uint32_t nlbaf = id_ns[25];
+    uint32_t flbas = id_ns[26] & 0x0Fu;
+    uint32_t lbads = (flbas <= nlbaf) ? id_ns[128 + 4 * flbas + 2] : 0;
+    if (nsze == 0 || lbads != 9) continue;
+    struct nvme_prim_extra_ns *ns = &g_prim_extra_ns[extra_idx++];
+    ns->nsid = nsid;
+    ns->nsze = nsze;
+    struct blkdev_ops ops = { nvme_prim_extra_read, nvme_prim_extra_write };
+    (void)blkdev_register(BLKDEV_BUS_NVME, nvme_ctrl_model, nsze, 512, 0, 0, &ops, ns);
+  }
+
+  for (uint32_t bus = 0; bus < 256 && g_extra_ctrl_cnt < NVME_EXTRA_CTRL_MAX; bus++) {
+    for (uint32_t slot = 0; slot < 32 && g_extra_ctrl_cnt < NVME_EXTRA_CTRL_MAX; slot++) {
+      uint32_t id0 = pci_read_config(bus, slot, 0, 0);
+      if ((id0 & 0xFFFF) == 0xFFFF) continue;
+      uint32_t hdr = pci_read_config(bus, slot, 0, 0x0C);
+      uint8_t nfuncs = ((hdr >> 16) & 0x80) ? 8 : 1;
+      for (uint8_t fn = 0; fn < nfuncs; fn++) {
+        if (bus == prim_bus && slot == prim_slot && fn == prim_func) continue;
+        uint32_t id = pci_read_config(bus, slot, fn, 0);
+        if ((id & 0xFFFF) == 0xFFFF) continue;
+        uint32_t class_rev = pci_read_config(bus, slot, fn, 0x08);
+        if (((class_rev >> 24) & 0xFF) == 0x01 && ((class_rev >> 16) & 0xFF) == 0x08) {
+          nvme_setup_extra_ctrl((uint8_t)bus, (uint8_t)slot, fn);
+        }
+      }
+    }
+  }
 }
 
 #else
@@ -2748,39 +3169,51 @@ struct virtio_blk_req {
 
 static struct virtq vq __attribute__((aligned(4096)));
 
-static struct virtio_blk_req blk_req;
-static uint8_t blk_status;
+struct arm_vblk_dev {
+  int active;
+  int slot;
+  int irq;
+  uint8_t *mmio;
+  struct virtq *vq;
+  struct virtio_blk_req req;
+  uint8_t status;
+  uint16_t ack_used_idx;
+  uint64_t capacity_sectors;
+  spinlock_t lock;
+  spinlock_t req_lock;
+  volatile int in_use;
+};
+
+static struct arm_vblk_dev arm_vblks[BLKDEV_MAX];
+static int arm_vblk_count = 0;
 
 static uint8_t* blk_mmio = 0;
-static uint16_t ack_used_idx = 0;
 static uint64_t blk_capacity_sectors = 0;
 int virtio_blk_irq = -1;
-static spinlock_t blk_lock;
-static spinlock_t blk_request_lock;
 
-static inline void reg_write32(uint32_t offset, uint32_t val) {
-  *(volatile uint32_t*)(blk_mmio + offset) = val;
+static inline void vblk_reg_write32(uint8_t *mmio, uint32_t offset, uint32_t val) {
+  *(volatile uint32_t*)(mmio + offset) = val;
 }
 
-static inline uint32_t reg_read32(uint32_t offset) {
-  return *(volatile uint32_t*)(blk_mmio + offset);
+static inline uint32_t vblk_reg_read32(uint8_t *mmio, uint32_t offset) {
+  return *(volatile uint32_t*)(mmio + offset);
 }
 
 /**
- * Handles interrupts from the VirtIO block device.
- * Acknowledges the interrupt in the device's status register.
+ * Handles interrupts from all active VirtIO block devices.
+ * Acknowledges the interrupt in each device's status register.
  */
 void virtio_blk_handle_irq(void) {
-  uint64_t flags = spinlock_acquire_irqsave(&blk_lock);
-  if (!blk_mmio) {
-    spinlock_release_irqrestore(&blk_lock, flags);
-    return;
+  for (int i = 0; i < arm_vblk_count; i++) {
+    struct arm_vblk_dev *d = &arm_vblks[i];
+    if (!d->active || !d->mmio) continue;
+    uint64_t flags = spinlock_acquire_irqsave(&d->lock);
+    uint32_t status = vblk_reg_read32(d->mmio, VIRTIO_INTERRUPT_STATUS);
+    if (status) {
+      vblk_reg_write32(d->mmio, VIRTIO_INTERRUPT_ACK, status);
+    }
+    spinlock_release_irqrestore(&d->lock, flags);
   }
-  uint32_t status = reg_read32(VIRTIO_INTERRUPT_STATUS);
-  if (status) {
-    reg_write32(VIRTIO_INTERRUPT_ACK, status);
-  }
-  spinlock_release_irqrestore(&blk_lock, flags);
 }
 
 /* L67: no NVMe controller state on the MMIO transport. */
@@ -2791,75 +3224,138 @@ int virtio_blk_health(void) {
   return 0;
 }
 
+static int arm_vblk_do_op(struct arm_vblk_dev *d, uint64_t sector, void* buf,
+                          uint32_t type, uint32_t count);
+
+static int arm_vblk_rw_dev(struct arm_vblk_dev *d, uint64_t sector, void *buf,
+                           uint32_t count, uint32_t type) {
+  if (!d || !d->active || !buf) return -1;
+  uint64_t flags;
+  while (1) {
+    flags = spinlock_acquire_irqsave(&d->req_lock);
+    if (!d->in_use) {
+      d->in_use = 1;
+      spinlock_release_irqrestore(&d->req_lock, flags);
+      break;
+    }
+    spinlock_release_irqrestore(&d->req_lock, flags);
+    safe_wfi();
+  }
+
+  int res = 0;
+  if (count == 0) count = 1;
+  if (arm_vblk_do_op(d, sector, buf, type, count) != 0) {
+    res = -1;
+  }
+  {
+    extern volatile uint64_t cpu_heartbeat_ms[];
+    extern uint64_t timer_get_ms(void);
+    cpu_heartbeat_ms[get_cpuid()] = timer_get_ms();
+  }
+
+  flags = spinlock_acquire_irqsave(&d->req_lock);
+  d->in_use = 0;
+  spinlock_release_irqrestore(&d->req_lock, flags);
+  process_wake_all_deferred();
+  return res;
+}
+
+static int arm_vblk_blk_read(void *ctx, uint64_t sector, void *buf, uint32_t count) {
+  return arm_vblk_rw_dev((struct arm_vblk_dev *)ctx, sector, buf, count, VIRTIO_BLK_T_IN);
+}
+
+static int arm_vblk_blk_write(void *ctx, uint64_t sector, const void *buf, uint32_t count) {
+  void *b = (void *)(uintptr_t)buf;
+  return arm_vblk_rw_dev((struct arm_vblk_dev *)ctx, sector, b, count, VIRTIO_BLK_T_OUT);
+}
+
+static const struct blkdev_ops arm_vblk_ops = {
+  arm_vblk_blk_read,
+  arm_vblk_blk_write
+};
+
+static int arm_vblk_init_slot(int slot_idx, struct arm_vblk_dev *d, int use_static_vq) {
+  uint8_t *mmio = MMIO_BASE(slot_idx);
+  spinlock_init(&d->lock);
+  spinlock_init(&d->req_lock);
+  d->in_use = 0;
+  d->slot = slot_idx;
+  d->mmio = mmio;
+  d->irq = 48 + slot_idx;
+
+  if (use_static_vq) {
+    d->vq = &vq;
+  } else {
+    uint64_t pa = frame_alloc_contig(2);
+    if (!pa) return -1;
+    volatile uint8_t *zb = (volatile uint8_t *)pa;
+    for (uint32_t z = 0; z < 8192u; z++) zb[z] = 0;
+    d->vq = (struct virtq *)pa;
+  }
+
+  uint32_t status = 0;
+  vblk_reg_write32(mmio, VIRTIO_STATUS, status);
+  status |= 1; vblk_reg_write32(mmio, VIRTIO_STATUS, status);
+  status |= 2; vblk_reg_write32(mmio, VIRTIO_STATUS, status);
+
+  vblk_reg_write32(mmio, VIRTIO_DRIVER_FEAT_SEL, 1);
+  vblk_reg_write32(mmio, VIRTIO_DRIVER_FEAT, 1);
+  vblk_reg_write32(mmio, VIRTIO_DRIVER_FEAT_SEL, 0);
+  vblk_reg_write32(mmio, VIRTIO_DRIVER_FEAT, 0);
+
+  status |= 8; vblk_reg_write32(mmio, VIRTIO_STATUS, status);
+  if (!(vblk_reg_read32(mmio, VIRTIO_STATUS) & 8)) return -1;
+
+  vblk_reg_write32(mmio, VIRTIO_GUEST_PAGE_SIZE, 4096);
+  vblk_reg_write32(mmio, VIRTIO_QUEUE_SEL, 0);
+  uint32_t max_size = vblk_reg_read32(mmio, VIRTIO_QUEUE_NUM_MAX);
+  if (max_size == 0) return -1;
+
+  vblk_reg_write32(mmio, VIRTIO_QUEUE_NUM, 8);
+  vblk_reg_write32(mmio, VIRTIO_QUEUE_ALIGN, 4096);
+
+  uint32_t pfn = (uint32_t)((uint64_t)d->vq / 4096);
+  vblk_reg_write32(mmio, VIRTIO_QUEUE_PFN, pfn);
+
+  status |= 4; vblk_reg_write32(mmio, VIRTIO_STATUS, status);
+
+  uint32_t cap_lo = vblk_reg_read32(mmio, 0x100);
+  uint32_t cap_hi = vblk_reg_read32(mmio, 0x104);
+  d->capacity_sectors = ((uint64_t)cap_hi << 32) | (uint64_t)cap_lo;
+  d->ack_used_idx = 0;
+  d->active = 1;
+  return 0;
+}
+
 /**
- * Scans for and initializes the VirtIO block device.
- * Performs the VirtIO legacy MMIO handshake, negotiates features, and sets up the virtqueue.
- *
- * Returns:
- *   0 on success, -1 if the device is not found or fails to initialize.
+ * Scans all VirtIO MMIO slots for VirtIO block devices, initializes each,
+ * and registers them with blkdev_register().
  */
 int virtio_blk_init(void) {
-  spinlock_init(&blk_lock);
-  spinlock_init(&blk_request_lock);
-  // Scan for virtio block device (ID 2)
-  for (int i = 0; i < 32; i++) {
+  arm_vblk_count = 0;
+  for (int i = 0; i < 32 && arm_vblk_count < BLKDEV_MAX; i++) {
     uint8_t* mmio = MMIO_BASE(i);
     uint32_t magic = *(volatile uint32_t*)(mmio + VIRTIO_MAGIC);
     uint32_t devid = *(volatile uint32_t*)(mmio + VIRTIO_DEVICE_ID);
     if (magic == 0x74726976 && devid == 2) {
-      blk_mmio = mmio;
-      virtio_blk_irq = 48 + i;
-      break;
+      struct arm_vblk_dev *d = &arm_vblks[arm_vblk_count];
+      if (arm_vblk_init_slot(i, d, arm_vblk_count == 0) != 0) continue;
+      if (arm_vblk_count == 0) {
+        blk_mmio = d->mmio;
+        virtio_blk_irq = d->irq;
+        blk_capacity_sectors = d->capacity_sectors;
+      }
+      int rid = blkdev_register(BLKDEV_BUS_VIRTIO, "VirtIO_Block",
+                                d->capacity_sectors, 512, 0, 0,
+                                &arm_vblk_ops, d);
+      if (arm_vblk_count == 0 && rid >= 0) {
+        g_primary_blkdev_id = rid;
+        g_boot_blkdev_id = rid;
+      }
+      arm_vblk_count++;
     }
   }
-
-  if (!blk_mmio) return -1; // Not found
-
-  uint32_t status = 0;
-
-  // Reset device
-  reg_write32(VIRTIO_STATUS, status);
-
-  // Acknowledge
-  status |= 1; reg_write32(VIRTIO_STATUS, status);
-
-  // Driver
-  status |= 2; reg_write32(VIRTIO_STATUS, status);
-
-  // Read features, accept them (by writing 0 since we don't need advanced features)
-  // BUT we MUST negotiate VIRTIO_F_VERSION_1 (bit 32) since QEMU virt is MMIO Version 2
-  reg_write32(VIRTIO_DRIVER_FEAT_SEL, 1);
-  reg_write32(VIRTIO_DRIVER_FEAT, 1); // Set bit 32 (bit 0 of high word)
-
-  // Write 0 to standard features
-  reg_write32(VIRTIO_DRIVER_FEAT_SEL, 0);
-  reg_write32(VIRTIO_DRIVER_FEAT, 0);
-
-  // Features OK
-  status |= 8; reg_write32(VIRTIO_STATUS, status);
-  if (!(reg_read32(VIRTIO_STATUS) & 8)) return -1;
-
-  // Setup queue 0
-  reg_write32(VIRTIO_GUEST_PAGE_SIZE, 4096);
-  reg_write32(VIRTIO_QUEUE_SEL, 0);
-  uint32_t max_size = reg_read32(VIRTIO_QUEUE_NUM_MAX);
-  if (max_size == 0) return -1;
-
-  reg_write32(VIRTIO_QUEUE_NUM, 8);
-  reg_write32(VIRTIO_QUEUE_ALIGN, 4096);
-
-  uint32_t pfn = (uint32_t)((uint64_t)&vq / 4096);
-  reg_write32(VIRTIO_QUEUE_PFN, pfn);
-
-  // Driver OK
-  status |= 4; reg_write32(VIRTIO_STATUS, status);
-
-  uint32_t cap_lo = reg_read32(0x100);
-  uint32_t cap_hi = reg_read32(0x104);
-  blk_capacity_sectors = ((uint64_t)cap_hi << 32) | (uint64_t)cap_lo;
-
-  ack_used_idx = 0;
-  return 0;
+  return arm_vblk_count > 0 ? 0 : -1;
 }
 
 extern void uart_puts(const char* s);
@@ -2885,72 +3381,54 @@ extern int print_int(int val);
  * Returns:
  *   0 on success, -1 on failure.
  */
-static int virtio_blk_do_op(uint64_t sector, void* buf, uint32_t type, uint32_t count) {
-  uint64_t flags = spinlock_acquire_irqsave(&blk_lock);
-  if (!blk_mmio) {
-    spinlock_release_irqrestore(&blk_lock, flags);
+static int arm_vblk_do_op(struct arm_vblk_dev *d, uint64_t sector, void* buf,
+                          uint32_t type, uint32_t count) {
+  uint64_t flags = spinlock_acquire_irqsave(&d->lock);
+  if (!d->mmio || !d->vq) {
+    spinlock_release_irqrestore(&d->lock, flags);
     return -1;
   }
   if (count == 0) count = 1;
   if (count > 1024) count = 1024; /* 512 KiB cap per request */
 
-  uint16_t desc_idx = 0;
-
-  blk_req.type = type;
-  blk_req.reserved = 0;
-  blk_req.sector = sector;
+  struct virtq *dvq = d->vq;
+  d->req.type = type;
+  d->req.reserved = 0;
+  d->req.sector = sector;
 
   // Descriptor 0: The request header
-  vq.desc[0].addr = (uint64_t)&blk_req;
-  vq.desc[0].len = sizeof(struct virtio_blk_req);
-  vq.desc[0].flags = 1; // VIRTQ_DESC_F_NEXT
-  vq.desc[0].next = 1;
+  dvq->desc[0].addr = (uint64_t)&d->req;
+  dvq->desc[0].len = sizeof(struct virtio_blk_req);
+  dvq->desc[0].flags = 1; // VIRTQ_DESC_F_NEXT
+  dvq->desc[0].next = 1;
 
   // Descriptor 1: The data buffer (count sectors)
-  vq.desc[1].addr = (uint64_t)buf;
-  vq.desc[1].len = 512 * count;
-  vq.desc[1].flags = 1 | (type == VIRTIO_BLK_T_IN ? 2 : 0); // VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE
-  vq.desc[1].next = 2;
+  dvq->desc[1].addr = (uint64_t)buf;
+  dvq->desc[1].len = 512 * count;
+  dvq->desc[1].flags = 1 | (type == VIRTIO_BLK_T_IN ? 2 : 0); // VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE
+  dvq->desc[1].next = 2;
 
   // Descriptor 2: The status byte
-  vq.desc[2].addr = (uint64_t)&blk_status;
-  vq.desc[2].len = 1;
-  vq.desc[2].flags = 2; // VIRTQ_DESC_F_WRITE
-  vq.desc[2].next = 0;
+  dvq->desc[2].addr = (uint64_t)&d->status;
+  dvq->desc[2].len = 1;
+  dvq->desc[2].flags = 2; // VIRTQ_DESC_F_WRITE
+  dvq->desc[2].next = 0;
 
   // Publish to available ring
-  uint16_t head_idx = vq.avail.idx;
-  vq.avail.ring[head_idx % 8] = 0; // head descriptor is 0
+  uint16_t head_idx = dvq->avail.idx;
+  dvq->avail.ring[head_idx % 8] = 0; // head descriptor is 0
 
-  // Memory barrier
   arch_memory_barrier();
-
-  vq.avail.idx++;
-
+  dvq->avail.idx++;
   arch_memory_barrier();
 
   // Notify device
-  reg_write32(VIRTIO_QUEUE_NOTIFY, 0);
+  vblk_reg_write32(d->mmio, VIRTIO_QUEUE_NOTIFY, 0);
 
-  /* Wait for completion.  blk_lock is NOT held here: the caller already
-     holds the blk_in_use token (single in-flight request), so releasing
-     blk_lock across the wait cannot admit a second device op, and it
-     stops a system-wide freeze when the device is slow - a bare
-     IRQ-masked spin here let waiters pile up on blk_lock while IRQ
-     handlers blocked on blk_request_lock.  A tight poll is used (wfi in
-     the loop measurably throttled the loader's disk I/O); each iteration
-     re-checks the ring through a memory barrier so MTTCG sees the
-     device's update. */
-  spinlock_release_irqrestore(&blk_lock, flags);
+  spinlock_release_irqrestore(&d->lock, flags);
 
   uint64_t wait_guard = 0;
-  while (*(volatile uint16_t*)&vq.used.idx == ack_used_idx) {
-    /* L9 liveness: this poll is the IRQ-off disk wait the loader core
-       stands in for the whole 86 MB image read, so a peer reaper must not
-       age the claim stale and DISPOSE the mid-load process.  Refresh the
-       ownership heartbeat on a throttled cadence — the core is provably
-       alive (it is servicing the device).  Writes only; process.c owns
-       the array. */
+  while (*(volatile uint16_t*)&dvq->used.idx == d->ack_used_idx) {
     if ((wait_guard & 0xFFF) == 0) {
       extern volatile uint64_t cpu_heartbeat_ms[];
       extern uint64_t timer_get_ms(void);
@@ -2959,86 +3437,37 @@ static int virtio_blk_do_op(uint64_t sector, void* buf, uint32_t type, uint32_t 
     arch_memory_barrier();
     if ((++wait_guard & 0xFFFFFFF) == 0) {
       uart_puts("[BLKDIAG] waiting used.idx=");
-      uart_print_hex(vq.used.idx);
+      uart_print_hex(dvq->used.idx);
       uart_puts(" ack=");
-      uart_print_hex(ack_used_idx);
+      uart_print_hex(d->ack_used_idx);
       uart_puts("\n");
     }
   }
 
-  uint64_t relock_flags = spinlock_acquire_irqsave(&blk_lock);
+  uint64_t relock_flags = spinlock_acquire_irqsave(&d->lock);
 
-  ack_used_idx = vq.used.idx;
-
-  // Memory barrier before reading status
+  d->ack_used_idx = dvq->used.idx;
   arch_memory_barrier();
 
-  // Ack interrupt manually since we disabled IRQs
-  uint32_t int_status = reg_read32(VIRTIO_INTERRUPT_STATUS);
+  uint32_t int_status = vblk_reg_read32(d->mmio, VIRTIO_INTERRUPT_STATUS);
   if (int_status) {
-    reg_write32(VIRTIO_INTERRUPT_ACK, int_status);
+    vblk_reg_write32(d->mmio, VIRTIO_INTERRUPT_ACK, int_status);
   }
 
-  int res = (blk_status == 0 ? 0 : -1);
-  spinlock_release_irqrestore(&blk_lock, relock_flags);
+  int res = (d->status == 0 ? 0 : -1);
+  spinlock_release_irqrestore(&d->lock, relock_flags);
   return res;
 }
 
-/**
- * Reads one or more sectors from the block device.
- */
-volatile int blk_in_use = 0;
-
 int virtio_blk_read_raw(uint64_t sector, void* buf, uint32_t count) {
-  uint64_t flags;
-  while (1) {
-    flags = spinlock_acquire_irqsave(&blk_request_lock);
-    if (!blk_in_use) {
-      blk_in_use = 1;
-      spinlock_release_irqrestore(&blk_request_lock, flags);
-      break;
-    }
-    spinlock_release_irqrestore(&blk_request_lock, flags);
-    safe_wfi();
+  if (g_boot_blkdev_id >= 0 && g_boot_blkdev_id != g_primary_blkdev_id) {
+    return blkdev_read(g_boot_blkdev_id, sector, buf, count ? count : 1) == 0 ? 0 : -1;
   }
-
-  int res = 0;
-  if (count == 0) count = 1;
-  /* One multi-sector request (the device walks count sectors from
-     `sector`); this is what collapses the loader's hundreds of
-     single-sector round trips per program into a handful. */
-  if (virtio_blk_do_op(sector, buf, VIRTIO_BLK_T_IN, count) != 0) {
-    res = -1;
-  }
-  /* L9 liveness: bound the IRQ-off refresh gap to ONE device op.  The
-     loader's fat16_read path issues one op per 512 B sector here
-     (count==1), and under TCG a cross-core sampling race once aged a
-     genuinely-loading owner past LOSTWAKE_DEAD_OWNER_MS between the
-     per-page refreshes in v2_map_image (a false LOSTWAKE dispose).  This
-     core is provably alive right after a completed op.  Writes only;
-     process.c owns the array. */
-  {
-    extern volatile uint64_t cpu_heartbeat_ms[];
-    extern uint64_t timer_get_ms(void);
-    cpu_heartbeat_ms[get_cpuid()] = timer_get_ms();
-  }
-
-  flags = spinlock_acquire_irqsave(&blk_request_lock);
-  blk_in_use = 0;
-  spinlock_release_irqrestore(&blk_request_lock, flags);
-  /* SEC-OBS-B: deferred — this completion runs inside fat_lock (FAT
-   * metadata I/O); proc_lock here would invert proc -> ... -> fat. */
-  process_wake_all_deferred();
-  return res;
+  if (arm_vblk_count == 0) return -1;
+  return arm_vblk_rw_dev(&arm_vblks[0], sector, buf, count, VIRTIO_BLK_T_IN);
 }
 
 int virtio_blk_write_raw(uint64_t sector, const void* buf, uint32_t count) {
-  /* Hard invariant: LBA 0 is the FAT boot sector (eb 3c 90 ...); no kernel
-     path may ever write it.  The observed post-wave corruption -- a
-     32-byte zeroed-name directory entry spliced over the boot sector -- is
-     exactly a read-modify-write whose sector base resolved to 0.  Refuse
-     (and attribute, bounded) instead of destroying the volume.  (count == 0
-     means one sector here, so the guard ignores count on this arch.) */
   if (sector == 0) {
     static int guard_once;
     if (guard_once++ < 4) {
@@ -3048,31 +3477,11 @@ int virtio_blk_write_raw(uint64_t sector, const void* buf, uint32_t count) {
     }
     return -1;
   }
-  uint64_t flags;
-  while (1) {
-    flags = spinlock_acquire_irqsave(&blk_request_lock);
-    if (!blk_in_use) {
-      blk_in_use = 1;
-      spinlock_release_irqrestore(&blk_request_lock, flags);
-      break;
-    }
-    spinlock_release_irqrestore(&blk_request_lock, flags);
-    safe_wfi();
+  if (g_boot_blkdev_id >= 0 && g_boot_blkdev_id != g_primary_blkdev_id) {
+    return blkdev_write_kernel(g_boot_blkdev_id, sector, buf, count ? count : 1) == 0 ? 0 : -1;
   }
-
-  int res = 0;
-  if (count == 0) count = 1;
-  if (virtio_blk_do_op(sector, (void*)buf, VIRTIO_BLK_T_OUT, count) != 0) {
-    res = -1;
-  }
-
-  flags = spinlock_acquire_irqsave(&blk_request_lock);
-  blk_in_use = 0;
-  spinlock_release_irqrestore(&blk_request_lock, flags);
-  /* SEC-OBS-B: deferred — this completion runs inside fat_lock (FAT
-   * metadata I/O); proc_lock here would invert proc -> ... -> fat. */
-  process_wake_all_deferred();
-  return res;
+  if (arm_vblk_count == 0) return -1;
+  return arm_vblk_rw_dev(&arm_vblks[0], sector, (void*)buf, count, VIRTIO_BLK_T_OUT);
 }
 
 #endif
@@ -3116,7 +3525,13 @@ int virtio_blk_write_part(uint64_t part_lba, uint64_t part_sectors,
 }
 
 #ifndef __x86_64__
-uint64_t virtio_blk_sectors(void) { return blk_capacity_sectors; }
+uint64_t virtio_blk_sectors(void) {
+  if (g_boot_blkdev_id >= 0 && g_boot_blkdev_id != g_primary_blkdev_id) {
+    const struct blkdev_info *d = blkdev_get(g_boot_blkdev_id);
+    return d ? d->sectors : 0;
+  }
+  return blk_capacity_sectors;
+}
 /* cp/ext2: the data disk is an x86_64 NVMe namespace (see the x86 section);
  * the ARM virtio-mmio transport is single-device, so ARM has none. */
 int blk_data_present(void) { return 0; }

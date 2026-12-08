@@ -25,7 +25,10 @@
 #include "swap.h"
 #include "vfs.h"
 #include "vm.h"
+#include "blkdev.h"
 #ifdef __x86_64__
+#include "ahci.h"
+#include "xhci.h"
 #include "nv_priv.h"
 #endif
 
@@ -34,6 +37,338 @@ extern const struct vfs_fs_ops *fat16_get_vfs_ops(void);
 static int boot_part_read(void *ctx, uint64_t sector, void *buf, uint32_t count) {
   (void)ctx;
   return virtio_blk_read_sector(sector, buf, count);
+}
+
+static int boot_blkdev_part_read(void *ctx, uint64_t sector, void *buf, uint32_t count) {
+  int id = *(const int *)ctx;
+  return blkdev_read(id, sector, buf, count) == 0 ? 0 : -1;
+}
+
+/* ---- Boot cmdline & installer mode parsing (Contract A) --------------- */
+static char g_boot_cmdline[512];
+static int g_installer_mode = 0;
+static int g_console_serial = 0;
+static int g_auto_install = 0;
+static char g_install_target[64];
+
+static int cmd_streq(const char *a, const char *b) {
+  while (*a && *b) {
+    if (*a != *b) return 0;
+    a++; b++;
+  }
+  return *a == '\0' && *b == '\0';
+}
+
+static int cmd_prefix(const char *s, const char *pfx) {
+  while (*pfx) {
+    if (*s != *pfx) return 0;
+    s++; pfx++;
+  }
+  return 1;
+}
+
+static void cmd_copy(char *dst, size_t cap, const char *src) {
+  size_t i = 0;
+  while (src[i] && i + 1 < cap) {
+    dst[i] = src[i];
+    i++;
+  }
+  dst[i] = '\0';
+}
+
+static void boot_parse_tokens(const char *str) {
+  if (!str) return;
+  const char *p = str;
+  int next_is_target = 0;
+  while (*p) {
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (!*p) break;
+    char tok[128];
+    int n = 0;
+    while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && n < 127) {
+      tok[n++] = *p++;
+    }
+    tok[n] = '\0';
+    while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+
+    if (next_is_target) {
+      cmd_copy(g_install_target, sizeof(g_install_target), tok);
+      next_is_target = 0;
+      continue;
+    }
+    if (cmd_streq(tok, "hobbyos.installer=1") || cmd_streq(tok, "installer=1")) {
+      g_installer_mode = 1;
+    } else if (cmd_streq(tok, "hobbyos.console=serial") || cmd_streq(tok, "console=serial")) {
+      g_console_serial = 1;
+    } else if (cmd_streq(tok, "hobbyos.auto_install=1") || cmd_streq(tok, "auto_install=1") ||
+               cmd_streq(tok, "--unattended")) {
+      g_auto_install = 1;
+      g_installer_mode = 1;
+    } else if (cmd_prefix(tok, "hobbyos.target=")) {
+      cmd_copy(g_install_target, sizeof(g_install_target), tok + 15);
+    } else if (cmd_prefix(tok, "target=")) {
+      cmd_copy(g_install_target, sizeof(g_install_target), tok + 7);
+    } else if (cmd_streq(tok, "--target")) {
+      next_is_target = 1;
+    }
+  }
+}
+
+#ifndef __x86_64__
+static uint32_t fdt_be32(const volatile uint8_t *p) {
+  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+         ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static void boot_read_fdt_cmdline(void) {
+  extern uint64_t arm_boot_fdt_pa;
+  uint64_t pa = arm_boot_fdt_pa;
+  if (pa < 0x40000000ULL || pa >= 0x480000000ULL || (pa & 3ULL) != 0)
+    pa = 0x40000000ULL;
+  const volatile uint8_t *fdt = (const volatile uint8_t *)pa;
+  if (fdt_be32(fdt) != 0xD00DFEEDu) return;
+  uint32_t totalsize = fdt_be32(fdt + 4);
+  uint32_t off_struct = fdt_be32(fdt + 8);
+  uint32_t off_strings = fdt_be32(fdt + 12);
+  if (totalsize < 40u || totalsize > 0x1000000u) return;
+  if (off_struct >= totalsize || off_strings >= totalsize) return;
+
+  uint32_t off = off_struct;
+  int depth = 0;
+  int in_chosen = 0;
+  while (off + 4u <= totalsize) {
+    uint32_t tok = fdt_be32(fdt + off);
+    off += 4u;
+    if (tok == 1u) { /* FDT_BEGIN_NODE */
+      char name[64];
+      int ni = 0;
+      while (off < totalsize) {
+        uint8_t ch = fdt[off++];
+        if (ch == 0) break;
+        if (ni < 63) name[ni++] = (char)ch;
+      }
+      name[ni] = '\0';
+      off = (off + 3u) & ~3u;
+      if (depth == 1 && cmd_streq(name, "chosen")) in_chosen = 1;
+      depth++;
+    } else if (tok == 2u) { /* FDT_END_NODE */
+      depth--;
+      if (depth <= 1) in_chosen = 0;
+    } else if (tok == 3u) { /* FDT_PROP */
+      if (off + 8u > totalsize) break;
+      uint32_t plen = fdt_be32(fdt + off);
+      uint32_t nameoff = fdt_be32(fdt + off + 4u);
+      off += 8u;
+      if (off + plen > totalsize) break;
+      if (in_chosen && depth == 2 && off_strings + nameoff < totalsize) {
+        char pname[32];
+        int pi = 0;
+        uint32_t so = off_strings + nameoff;
+        while (so < totalsize && pi < 31) {
+          uint8_t ch = fdt[so++];
+          if (ch == 0) break;
+          pname[pi++] = (char)ch;
+        }
+        pname[pi] = '\0';
+        if (cmd_streq(pname, "bootargs")) {
+          uint32_t copy_n = plen < sizeof(g_boot_cmdline) - 1u ? plen : sizeof(g_boot_cmdline) - 1u;
+          for (uint32_t k = 0; k < copy_n; k++) {
+            g_boot_cmdline[k] = (char)fdt[off + k];
+          }
+          g_boot_cmdline[copy_n] = '\0';
+          return;
+        }
+      }
+      off += (plen + 3u) & ~3u;
+    } else if (tok == 4u) { /* FDT_NOP */
+      continue;
+    } else { /* FDT_END (9) or unknown */
+      break;
+    }
+  }
+}
+#else
+static uint32_t mbi_cmd_rd32(const volatile uint8_t *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+         ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void boot_read_mbi_cmdline(void) {
+  extern uint32_t mb_boot_magic, mb_boot_info;
+  if (mb_boot_magic != 0x2BADB002u || mb_boot_info == 0) return;
+  const volatile uint8_t *mbi = (const volatile uint8_t *)phys_to_virt(mb_boot_info);
+  uint32_t flags = mbi_cmd_rd32(mbi);
+  if (!(flags & (1u << 2))) return;
+  uint32_t cmd_pa = mbi_cmd_rd32(mbi + 16);
+  if (cmd_pa == 0) return;
+  const volatile char *src = (const volatile char *)phys_to_virt(cmd_pa);
+  size_t i = 0;
+  while (i + 1 < sizeof(g_boot_cmdline) && src[i] != '\0') {
+    g_boot_cmdline[i] = src[i];
+    i++;
+  }
+  g_boot_cmdline[i] = '\0';
+}
+#endif
+
+static void boot_cmdline_init(void) {
+#ifdef KERNEL_MODE_INSTALLER
+  g_installer_mode = 1;
+#endif
+#ifdef __x86_64__
+  boot_read_mbi_cmdline();
+#else
+  boot_read_fdt_cmdline();
+#endif
+  if (g_boot_cmdline[0]) {
+    uart_puts("[BOOT] cmdline: ");
+    uart_puts(g_boot_cmdline);
+    uart_puts("\n");
+    boot_parse_tokens(g_boot_cmdline);
+  }
+}
+
+static int fat16_match_label8(const uint8_t *raw11, const char *target) {
+  for (int i = 0; i < 8; i++) {
+    char a = (char)raw11[i];
+    char b = target[i];
+    if (!b) return 0;
+    if (a >= 'a' && a <= 'z') a = (char)(a - 'a' + 'A');
+    if (b >= 'a' && b <= 'z') b = (char)(b - 'a' + 'A');
+    if (a != b) return 0;
+  }
+  return 1;
+}
+
+static int disk_has_hobbyusb_label(int disk_id, uint64_t lba) {
+  uint8_t sec[512];
+  if (blkdev_read(disk_id, lba, sec, 1) != 0) return 0;
+  if (!part_is_fat16_bpb(sec)) return 0;
+  if (fat16_match_label8(sec + 43, "HOBBYUSB")) return 1;
+
+  uint16_t rsvd = (uint16_t)sec[14] | ((uint16_t)sec[15] << 8);
+  uint8_t nfats = sec[16];
+  uint16_t root_ent = (uint16_t)sec[17] | ((uint16_t)sec[18] << 8);
+  uint16_t spf = (uint16_t)sec[22] | ((uint16_t)sec[23] << 8);
+  uint64_t rdir_lba = lba + (uint64_t)rsvd + (uint64_t)nfats * (uint64_t)spf;
+  uint32_t rdir_secs = ((uint32_t)root_ent * 32u + 511u) / 512u;
+  if (rdir_secs > 32u) rdir_secs = 32u;
+  for (uint32_t s = 0; s < rdir_secs; s++) {
+    if (blkdev_read(disk_id, rdir_lba + s, sec, 1) != 0) break;
+    for (int e = 0; e < 16; e++) {
+      const uint8_t *de = sec + e * 32;
+      if (de[0] == 0x00) return 0;
+      if (de[0] == 0xE5) continue;
+      if (de[11] == 0x08) {
+        if (fat16_match_label8(de, "HOBBYUSB")) return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+static void launch_installer_mode(int gpu_ok) {
+  char inst_args[128];
+  inst_args[0] = '\0';
+  if (g_auto_install) {
+    cmd_copy(inst_args, sizeof(inst_args), "--unattended");
+  }
+  if (g_install_target[0]) {
+    size_t cur_len = 0;
+    while (inst_args[cur_len]) cur_len++;
+    if (cur_len > 0 && cur_len + 1 < sizeof(inst_args)) inst_args[cur_len++] = ' ';
+    const char *tflag = "--target ";
+    for (size_t k = 0; tflag[k] && cur_len + 1 < sizeof(inst_args); k++)
+      inst_args[cur_len++] = tflag[k];
+    for (size_t k = 0; g_install_target[k] && cur_len + 1 < sizeof(inst_args); k++)
+      inst_args[cur_len++] = g_install_target[k];
+    inst_args[cur_len] = '\0';
+  }
+  const char *iargs = inst_args[0] ? inst_args : 0;
+  int pid = -1;
+  if (g_console_serial || !gpu_ok) {
+    uart_puts("Mode: INSTALLER (serial) - Launching /INSTALL.BIN...\n");
+    pid = load_and_run_program_in_scheduler_args("/INSTALL.BIN", -1, -1, -1, -1, iargs);
+    if (pid < 0)
+      pid = load_and_run_program_in_scheduler_args("INSTALL.BIN", -1, -1, -1, -1, iargs);
+  } else {
+    char fb_args[192];
+    cmd_copy(fb_args, sizeof(fb_args), "/INSTALL.BIN");
+    if (inst_args[0]) {
+      size_t fl = 0;
+      while (fb_args[fl]) fl++;
+      if (fl + 1 < sizeof(fb_args)) fb_args[fl++] = ' ';
+      for (size_t k = 0; inst_args[k] && fl + 1 < sizeof(fb_args); k++)
+        fb_args[fl++] = inst_args[k];
+      fb_args[fl] = '\0';
+    }
+    uart_puts("Mode: INSTALLER (framebuffer) - Launching /FBCON.BIN /INSTALL.BIN...\n");
+    pid = load_and_run_program_in_scheduler_args("/FBCON.BIN", -1, -1, -1, -1, fb_args);
+    if (pid < 0)
+      pid = load_and_run_program_in_scheduler_args("FBCON.BIN", -1, -1, -1, -1, fb_args);
+    if (pid < 0) {
+      uart_puts("[INSTALL] /FBCON.BIN unavailable; launching /INSTALL.BIN directly\n");
+      pid = load_and_run_program_in_scheduler_args("/INSTALL.BIN", -1, -1, -1, -1, iargs);
+      if (pid < 0)
+        pid = load_and_run_program_in_scheduler_args("INSTALL.BIN", -1, -1, -1, -1, iargs);
+    }
+  }
+  if (pid > 0) process_set_protected_init(pid);
+}
+
+static int boot_select_disk(void) {
+  int cnt = blkdev_count();
+  if (cnt <= 0) return -1;
+  int hobbyusb_id = -1;
+  int first_root_id = -1;
+  int disk0_has_root = 0;
+
+  for (int i = 0; i < cnt; i++) {
+    const struct blkdev_info *bd = blkdev_get(i);
+    if (!bd) continue;
+    struct part_table pt;
+    int did = i;
+    if (part_probe(boot_blkdev_part_read, &did, bd->sectors, &pt) != 0)
+      continue;
+    int is_hobbyusb = 0;
+    if (pt.esp_idx >= 0) {
+      if (disk_has_hobbyusb_label(i, pt.entries[pt.esp_idx].lba_start))
+        is_hobbyusb = 1;
+    } else if (pt.raw_fat16) {
+      if (disk_has_hobbyusb_label(i, 0))
+        is_hobbyusb = 1;
+    }
+    if (is_hobbyusb) {
+      (void)blkdev_set_removable(i, 1);
+      if (hobbyusb_id < 0) hobbyusb_id = i;
+    }
+    int has_root = (part_find_root_ext2(&pt) >= 0 || pt.raw_fat16);
+    if (has_root) {
+      if (i == 0) disk0_has_root = 1;
+      if (first_root_id < 0) first_root_id = i;
+    }
+  }
+
+  int chosen = 0;
+  if (g_installer_mode && hobbyusb_id >= 0) {
+    chosen = hobbyusb_id;
+  } else if (disk0_has_root) {
+    chosen = 0;
+  } else if (hobbyusb_id >= 0) {
+    chosen = hobbyusb_id;
+  } else if (first_root_id >= 0) {
+    chosen = first_root_id;
+  }
+
+  (void)blkdev_mark_boot(chosen);
+  virtio_blk_set_boot_disk(chosen);
+  const struct blkdev_info *cbd = blkdev_get(chosen);
+  uart_puts("[BOOT] boot media: ");
+  uart_puts(cbd ? cbd->dev_path : "/dev/disk0");
+  uart_puts(" bus=");
+  uart_puts(cbd ? cbd->bus_str : "unknown");
+  uart_puts("\n");
+  return chosen;
 }
 
 #ifndef KERNEL_MODE_UNIT_TEST
@@ -556,7 +891,11 @@ void main(void) {
 #endif
   uart_puts("MMU Initialized: Page Tables setup securely.\n");
 
+  boot_cmdline_init();
+
+  int gpu_ok = 0;
   if (virtio_gpu_init() == 0) {
+    gpu_ok = 1;
     uart_puts("VirtIO GPU successfully initialized.\n");
   } else {
     uart_puts("VirtIO GPU initialization failed!\n");
@@ -589,15 +928,24 @@ void main(void) {
   // Enable interrupts on the boot core
   interrupts_enable();
 
-  if (virtio_blk_init() != 0) {
-    uart_puts("VirtIO Block initialization failed!\n");
+  blkdev_init();
+  int vblk_rc = virtio_blk_init();
+#ifdef __x86_64__
+  (void)ahci_init();
+  (void)xhci_init();
+#endif
+  if (blkdev_count() == 0) {
+    uart_puts("Storage initialization failed (no disks found)!\n");
     return;
   }
 
   // Using the dynamically harvested IRQ slot populated during `virtio_blk_init`
   // scanning, we instruct the GIC Distributor to unmask and forward the device
   // INTID specifically to this runtime.
-  gic_enable_interrupt(virtio_blk_irq);
+  if (vblk_rc == 0 && virtio_blk_irq >= 0) {
+    gic_enable_interrupt(virtio_blk_irq);
+  }
+  (void)boot_select_disk();
 #ifndef __x86_64__
   /* GX G1: the GPU's IRQ was harvested in virtio_gpu_init() (which runs
      before gic_init); unmask it now that interrupts are enabled, then arm
@@ -740,6 +1088,36 @@ void main(void) {
                              fat16_get_vfs_ops(), 0);
     uart_puts("FAT-16 ESP mounted at '/boot'.\n");
   }
+
+#if !defined(KERNEL_MODE_UNIT_TEST) && !defined(KERNEL_MODE_TEST)
+  {
+    struct file imf;
+    volatile uint8_t *zimf = (volatile uint8_t *)&imf;
+    for (unsigned z = 0; z < sizeof(imf); z++) zimf[z] = 0;
+    const char *im_path = "/boot/INSTALL.MODE";
+    int im_rc = vfs_open(im_path, 0, 0, &imf);
+    if (im_rc != 0) {
+      im_path = "/INSTALL.MODE";
+      im_rc = vfs_open(im_path, 0, 0, &imf);
+    }
+    if (im_rc == 0) {
+      g_installer_mode = 1;
+      char im_buf[512];
+      struct vfs_mount *imm = imf.vfs_mnt ? imf.vfs_mnt : vfs_resolve_mount(im_path, 0);
+      int n = (imm && imm->ops && imm->ops->read)
+                  ? imm->ops->read(imm, &imf, im_buf, sizeof(im_buf) - 1)
+                  : 0;
+      if (imm && imm->ops && imm->ops->close) imm->ops->close(imm, &imf);
+      if (n > 0) {
+        im_buf[n] = '\0';
+        boot_parse_tokens(im_buf);
+      }
+      uart_puts("[BOOT] Installer mode triggered via ");
+      uart_puts(im_path);
+      uart_puts("\n");
+    }
+  }
+#endif
 
   /* Portable swap subsystem & MMU swap-slot teardown safety callback. */
   swap_init();
@@ -942,14 +1320,16 @@ void main(void) {
   load_and_run_program_in_scheduler_args("SELFHOST.BIN", -1, -1, -1, -1,
                                          "/SRC/SELFHOST.RUN");
 #elif defined(KERNEL_DESKTOP_ICEWM)
-  /* icewm.md §4.5 (DESKTOP=icewm): the X11 session launcher replaces the
-     native desktop.  XSESSION.BIN starts XHOBBY.BIN + IceWM and itself
-     falls back to DESKTOP.BIN when the X session dies; if XSESSION.BIN
-     cannot even be loaded (disk built without the icewm payload) the
-     kernel launches the native desktop directly, so the user is never
-     left on a black screen. */
-  uart_puts("Mode: DESKTOP (icewm) - Launching X session...\n");
-  {
+  if (g_installer_mode) {
+    launch_installer_mode(gpu_ok);
+  } else {
+    /* icewm.md §4.5 (DESKTOP=icewm): the X11 session launcher replaces the
+       native desktop.  XSESSION.BIN starts XHOBBY.BIN + IceWM and itself
+       falls back to DESKTOP.BIN when the X session dies; if XSESSION.BIN
+       cannot even be loaded (disk built without the icewm payload) the
+       kernel launches the native desktop directly, so the user is never
+       left on a black screen. */
+    uart_puts("Mode: DESKTOP (icewm) - Launching X session...\n");
     int init_pid = load_and_run_program_in_scheduler("XSESSION.BIN", -1, -1, -1, -1);
     if (init_pid < 0) {
       uart_puts("[XSESS] kernel: XSESSION.BIN failed to load; "
@@ -960,8 +1340,10 @@ void main(void) {
       process_set_protected_init(init_pid);
   }
 #else
-  uart_puts("Mode: DESKTOP - Launching desktop...\n");
-  {
+  if (g_installer_mode) {
+    launch_installer_mode(gpu_ok);
+  } else {
+    uart_puts("Mode: DESKTOP - Launching desktop...\n");
     int init_pid = load_and_run_program_in_scheduler("DESKTOP.BIN", -1, -1, -1, -1);
     if (init_pid > 0)
       process_set_protected_init(init_pid);

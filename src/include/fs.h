@@ -124,7 +124,9 @@ typedef enum {
   FILE_TYPE_PIDFD,
   /* Gate C1/C2: /dev/zero (reads zeroes, swallows writes) & /proc/<pid>/task dir. */
   FILE_TYPE_DEVZERO,
-  FILE_TYPE_PROCTASK
+  FILE_TYPE_PROCTASK,
+  /* Raw block device nodes (/dev/disk0 .. /dev/disk15). */
+  FILE_TYPE_BLKDEV
 } file_type_t;
 
 struct vm_object;
@@ -248,6 +250,10 @@ struct file {
       int target_pid;              /**< Gate C1/C2: /proc/<pid>/task group leader */
       int cursor;                  /**< getdents64 resume position */
     } proctask;
+    struct {
+      int dev_id;                  /**< blkdev registry id (0..15) */
+      uint64_t cursor;             /**< current byte offset */
+    } blkdev;
   };
   int gidx;                        /**< C1-k5: this slot's global index (the
                                         table is chunked, fs.c gfile) */
@@ -399,6 +405,7 @@ struct k_stat {
 #define K_DEV_SOCK 0x00000404u
 #endif
 #define K_S_IFCHR 0020000
+#define K_S_IFBLK 0060000
 
 /* --- Phase F1 (browser.md A.1a — frozen): socket/select syscall support -- */
 
@@ -571,6 +578,8 @@ int64_t file_seek(struct process *p, int fd, int64_t offset, int whence,
  * set (EBADF/ENOENT/EINVAL). */
 int file_stat_fd(struct process *p, int fd, struct k_stat *st, int *errp);
 int file_fd_is_devfb(struct process *p, int fd);   /* GB-167: /dev/fb0 node? */
+int file_is_blkdev(struct process *p, int fd);
+int file_blkdev_ioctl(struct process *p, int fd, unsigned long req, uint64_t arg);
 int file_fd_is_ext2(struct process *p, int fd);    /* cp/ext2: 1/0, -1 = bad fd */
 /* cp/ext2b: fchmod/fchown/futimens (vfs.h setattr contract); 0 / -errno. */
 struct vfs_setattr;
