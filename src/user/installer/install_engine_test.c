@@ -190,6 +190,30 @@ static void test_validation(const char *img_path) {
   CHECK(install_validate_config(&cfg, &small_disk, err, sizeof(err)) != 0,
         "undersized disk must be rejected");
 
+  /* Pre-flight space check accounting for payload + swapfile */
+  {
+    char big_src[] = "/tmp/hobbyos_preflight_src_XXXXXX";
+    char *sdir = mkdtemp(big_src);
+    CHECK(sdir != NULL, "mkdtemp preflight");
+    if (sdir) {
+      char fpath[512];
+      snprintf(fpath, sizeof(fpath), "%s/blob.bin", sdir);
+      int bfd = open(fpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      CHECK(bfd >= 0 && ftruncate(bfd, 40LL * 1024LL * 1024LL) == 0, "40M sparse payload");
+      if (bfd >= 0) close(bfd);
+      install_config_t pcfg = cfg;
+      snprintf(pcfg.source_root, sizeof(pcfg.source_root), "%s", sdir);
+      pcfg.esp_mb = 64u;
+      pcfg.swap_mb = 64u;
+      pcfg.use_swap_partition = 0;
+      install_disk_info_t tight = disk;
+      tight.sectors = 150ULL * 2048ULL; /* 64 ESP + 40*1.15 + 16 meta + 64 swap = ~190 > 150 */
+      CHECK(install_validate_config(&pcfg, &tight, err, sizeof(err)) != 0,
+            "upfront payload+swap space check must reject 150 MiB disk");
+      run_cmd("rm -rf '%s'", sdir);
+    }
+  }
+
   /* Invalid hostname */
   install_config_t bad = cfg;
   snprintf(bad.hostname, sizeof(bad.hostname), "-bad_host-");
