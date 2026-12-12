@@ -100,7 +100,7 @@ echo "fetch_steam: manifest $(grep -c . "$D/packages.txt") packages"
 # `steam_steamrt64.zip.<sha>`).  All three contain `steamrt64/steam`; take the
 # first that exists rather than pinning one spelling.
 BOOT_LINE=""
-for pat in '^steam_steamrt_ubuntu12\.zip\.' '^steam_steamrt_steamrt64\.zip\.' '^steam_steamrt64\.zip\.'; do
+for pat in '^steam_steamrt_ubuntu12[.]zip[.]' '^steam_steamrt_steamrt64[.]zip[.]' '^steam_steamrt64[.]zip[.]'; do
   BOOT_LINE="$(awk -F'\t' -v p="$pat" '$2 ~ p {print; exit}' "$D/packages.txt")"
   [ -n "$BOOT_LINE" ] && break
 done

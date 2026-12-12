@@ -51,6 +51,22 @@ and a working name resolver.
 | the client's first missing DSO | `.../pv-runtime/steam-runtime-steamrt/bin/srt-logger: error while loading shared libraries: libglib-2.0.so.0` | ❌ §6 (GLib stack) |
 | login window | `steamwebhelper` + `libcef.so` (CEF/Chromium) | ❌ §6 |
 
+Two further rows from that same launch (they come after the pid/pipe cleanup,
+i.e. from the client process itself):
+
+| observation | row |
+|---|---|
+| the runtime wrapper asks for a process clone that shares the fd table | `[LCOMPAT] clone refused flags=0x800600 (process clone with CLONE_FILES)` |
+| the client does not survive that refusal | `[KERNEL] pid=10 (steam) memory fault VA=0 PC=0 … ret=0x10801F0D24 -> killed` (plus `[LCOMPAT] fault sig=11 pid=10`) |
+
+`flags=0x800600` is `CLONE_FS|CLONE_FILES|CLONE_UNTRACED`.  The refusal is
+deliberate and documented in `linux_compat_thr.c`: fd tables are group-owned, so
+"separate process, shared fd table" is not expressible today (`CLONE_FS` alone is
+supported).  Supporting it means a per-process or shared fd-table object — a
+structural change, not a table row.  Its practical effect here is the PC=0 crash
+that follows, because the caller treats the -EINVAL as fatal in a path with no
+check.
+
 Reference for the end state: on a Linux box the same `steamrt64/steam`, run
 headless under Xvfb, produces the **"SIGN IN WITH ACCOUNT NAME / OR SIGN IN
 WITH QR"** window — drawn by `steamwebhelper` (CEF), i.e. by Chromium.
