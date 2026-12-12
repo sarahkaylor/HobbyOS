@@ -76,6 +76,19 @@ XCOMPAT_LIBUDEV   = $(XCOMPAT_OBJ)/libudev.so.1
 # A missing soname is not a survivable "extension absent" here, so the DSO
 # exists and every XI name answers "no device, no grab".
 XCOMPAT_LIBXI     = $(XCOMPAT_OBJ)/libXi.so.6
+# The six X *extension* client libraries steamclient.so / steamui.so /
+# steamwebhelper carry DT_NEEDED edges on.  A missing soname is a load failure
+# for the whole client (xt_null.c explains why "the server lacks it" is not a
+# defence), and the union of names the Steam binaries import from them is
+# required-xt.txt.  One source, six sonames: every entry point is a stub that
+# answers "no such extension", which is what a client already handles.
+XCOMPAT_XT_SONAMES = libXrandr.so.2 libXrender.so.1 libXfixes.so.3 \
+                     libXtst.so.6 libXcomposite.so.1 libXdamage.so.1
+XCOMPAT_XT_DSOS    = $(addprefix $(XCOMPAT_OBJ)/,$(XCOMPAT_XT_SONAMES))
+# libXext.so.6 is the one extension library with real code in libX11 already:
+# it exports ONLY the six names libX11 does not implement (xext_null.c says
+# why shadowing the other seven would disable MIT-SHM for the whole session).
+XCOMPAT_LIBXEXT   = $(XCOMPAT_OBJ)/libXext.so.6
 # PulseAudio is FMOD's *first* choice (libpulse-simple.so.0, which pulls
 # libpulse.so.0 through DT_NEEDED on a real system).  Both sonames are built
 # from the same source; see pulse_null.c for why the export set is a union.
@@ -130,9 +143,22 @@ $(XCOMPAT_LIBXI): $(XCOMPAT_DIR)/xi_null.c $(XCOMPAT_DIR)/xrt.c
 	$(HOST_CC) $(XCOMPAT_CFLAGS) $(XCOMPAT_DSOFLAGS) \
 	  -Wl,-soname,libXi.so.6 -o $@ $(XCOMPAT_DIR)/xi_null.c $(XCOMPAT_DIR)/xrt.c
 
+# One recipe, six outputs: the soname is the only difference, so the rule is
+# stated once and each target passes its own name through $@.
+$(XCOMPAT_XT_DSOS): $(XCOMPAT_DIR)/xt_null.c
+	@mkdir -p $(XCOMPAT_OBJ)
+	$(HOST_CC) $(XCOMPAT_CFLAGS) $(XCOMPAT_DSOFLAGS) \
+	  -Wl,-soname,$(notdir $@) -o $@ $(XCOMPAT_DIR)/xt_null.c
+
+$(XCOMPAT_LIBXEXT): $(XCOMPAT_DIR)/xext_null.c
+	@mkdir -p $(XCOMPAT_OBJ)
+	$(HOST_CC) $(XCOMPAT_CFLAGS) $(XCOMPAT_DSOFLAGS) \
+	  -Wl,-soname,libXext.so.6 -o $@ $(XCOMPAT_DIR)/xext_null.c
+
 ifeq ($(XCOMPAT_DSOS_ENABLED),1)
 xcompat_dsos: $(XCOMPAT_LIBX11) $(XCOMPAT_LIBASOUND) $(XCOMPAT_LIBPULSE_SIMPLE) \
-              $(XCOMPAT_LIBPULSE) $(XCOMPAT_LIBUDEV) $(XCOMPAT_LIBXI)
+              $(XCOMPAT_LIBPULSE) $(XCOMPAT_LIBUDEV) $(XCOMPAT_LIBXI) \
+              $(XCOMPAT_XT_DSOS) $(XCOMPAT_LIBXEXT)
 else
 xcompat_dsos:
 	@echo "xcompat: DSOs are x86_64-only (ARCH=$(ARCH)); skipped"
@@ -274,6 +300,65 @@ $(XCOMPAT_XI_CHECK): $(XCOMPAT_LIBXI) $(XCOMPAT_DIR)/required-xi.txt
 
 xcompat_xi_check: $(XCOMPAT_XI_CHECK)
 .PHONY: xcompat_xi_check
+
+# ---- the X extension export gate -------------------------------------- *
+# Each of the six sonames must export the union of what the Steam binaries
+# import from that family, carry ITS OWN soname, and have no DT_NEEDED edge.
+# Checked per soname: lidst of extensions is a runtime property, the soname is
+# how ld.so finds the file at all.
+XCOMPAT_XT_CHECK = $(XCOMPAT_OBJ)/.xt-exports-ok
+
+$(XCOMPAT_XT_CHECK): $(XCOMPAT_XT_DSOS) $(XCOMPAT_DIR)/required-xt.txt
+	@nm -D --defined-only $(XCOMPAT_XT_DSOS) | \
+	  awk '$$2 ~ /^[TWi]$$/ {print $$3}' | sed 's/@.*//' | LC_ALL=C sort -u \
+	  > $(XCOMPAT_OBJ)/xt.exports
+	@miss=$$(LC_ALL=C comm -23 $(XCOMPAT_DIR)/required-xt.txt \
+	          $(XCOMPAT_OBJ)/xt.exports); \
+	if [ -n "$$miss" ]; then \
+	  echo "xcompat: the X extension DSOs are missing required symbols:"; \
+	  echo "$$miss" | sed 's/^/  /'; exit 1; fi
+	@for so in $(XCOMPAT_XT_SONAMES); do \
+	  f=$(XCOMPAT_OBJ)/$$so; \
+	  if readelf -d $$f | grep -q '(NEEDED)'; then \
+	    echo "xcompat: $$so has a DT_NEEDED edge; compat DSOs must be free of them"; \
+	    exit 1; fi; \
+	  son=$$(readelf -d $$f | sed -n 's/.*SONAME.*\[\(.*\)\].*/\1/p'); \
+	  if [ "$$son" != "$$so" ]; then \
+	    echo "xcompat: $$f SONAME is '$$son', must be $$so"; exit 1; fi; \
+	done
+	@echo "xcompat: $(words $(XCOMPAT_XT_SONAMES)) X extension DSOs export all $$(wc -l < $(XCOMPAT_DIR)/required-xt.txt) required symbols, 0 DT_NEEDED, SONAMEs ok"
+	@touch $@
+
+xcompat_xt_check: $(XCOMPAT_XT_CHECK)
+.PHONY: xcompat_xt_check
+
+# ---- the libXext export gate ------------------------------------------- *
+# Exactly six names, and NO shadowing: the gate fails if libXext.so.6 defines
+# anything outside required-xext.txt, because a duplicate XShmAttach there
+# would win the global-scope lookup ahead of libX11's real implementation.
+XCOMPAT_XEXT_CHECK = $(XCOMPAT_OBJ)/.xext-exports-ok
+
+$(XCOMPAT_XEXT_CHECK): $(XCOMPAT_LIBXEXT) $(XCOMPAT_DIR)/required-xext.txt
+	@nm -D --defined-only $(XCOMPAT_LIBXEXT) | \
+	  awk '$$2 ~ /^[TWi]$$/ {print $$3}' | sed 's/@.*//' | LC_ALL=C sort -u \
+	  > $(XCOMPAT_OBJ)/libXext.exports
+	@miss=$$(LC_ALL=C comm -23 $(XCOMPAT_DIR)/required-xext.txt \
+	          $(XCOMPAT_OBJ)/libXext.exports); \
+	if [ -n "$$miss" ]; then \
+	  echo "xcompat: libXext.so.6 is missing required symbols:"; \
+	  echo "$$miss" | sed 's/^/  /'; exit 1; fi
+	@extra=$$(LC_ALL=C comm -13 $(XCOMPAT_DIR)/required-xext.txt \
+	           $(XCOMPAT_OBJ)/libXext.exports); \
+	if [ -n "$$extra" ]; then \
+	  echo "xcompat: libXext.so.6 defines symbols it must NOT shadow:"; \
+	  echo "$$extra" | sed 's/^/  /'; exit 1; fi
+	@if readelf -d $(XCOMPAT_LIBXEXT) | grep -q '(NEEDED)'; then \
+	  echo "xcompat: libXext.so.6 has a DT_NEEDED edge"; exit 1; fi
+	@echo "xcompat: libXext.so.6 exports exactly $$(wc -l < $(XCOMPAT_DIR)/required-xext.txt) symbols, shadows nothing, 0 DT_NEEDED"
+	@touch $@
+
+xcompat_xext_check: $(XCOMPAT_XEXT_CHECK)
+.PHONY: xcompat_xext_check
 
 # ---- host test (Tier 1) ----------------------------------------------- *
 # The ABI differential needs the host's own X11 headers.  They are optional:

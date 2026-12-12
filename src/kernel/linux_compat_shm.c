@@ -49,6 +49,7 @@
 #include "linux_syscall.h"
 #include "lock.h"
 #include "process.h"
+#include "timer.h"
 #include "vm.h"
 
 /* x86_64 Linux numbers (arch/x86/entry/syscalls/syscall_64.tbl).  Kept here,
@@ -64,6 +65,19 @@
 #endif
 #ifndef L_SYS_shmdt
 #define L_SYS_shmdt 67
+#endif
+/* SysV semaphores (same table; see the sem_* block at the bottom). */
+#ifndef L_SYS_semget
+#define L_SYS_semget 64
+#endif
+#ifndef L_SYS_semop
+#define L_SYS_semop 65
+#endif
+#ifndef L_SYS_semctl
+#define L_SYS_semctl 66
+#endif
+#ifndef L_SYS_semtimedop
+#define L_SYS_semtimedop 220
 #endif
 
 /* <sys/ipc.h> / <sys/shm.h> values (Linux, all arches). */
@@ -519,6 +533,341 @@ int64_t hb_shm_native(struct process *p, int op, uint64_t a1, uint64_t a2,
   }
 }
 
+/* =====================================================================
+ * System V semaphores (semget 64, semop 65, semctl 66, semtimedop 220)
+ *
+ * Why this lives here: semaphores are the other half of Linux's SysV IPC, and
+ * a program that links `semget@GLIBC` is the same class of guest as one that
+ * links `shmget@GLIBC`.  Measured need (Steam, steamrt64, 2026-12): the client
+ * bootstrapper's tier0 thread layer builds its CThreadSemaphore out of
+ * semget/semop/semctl, and with semget answering -ENOSYS it asserts
+ *
+ *     ../tier0/threadtools.cpp (2121) : Assertion Failed: semaphore creation failed
+ *     ../tier0/threadtools.cpp (1951) : Thread synchronization object is unuseable
+ *
+ * then parks its main thread on a synchronization object that can never
+ * signal — the boot never advances.
+ *
+ * Semantics modelled (Linux, x86_64):
+ *   - a set holds `nsems` counters, values 0..SEMVMX; semget creates them at 0
+ *     (Linux's choice — glibc's sem_* wrappers are futex-based and never come
+ *     here, so the callers that do are SysV users and expect SysV defaults);
+ *   - semop applies its op vector ATOMICALLY: if any op cannot be satisfied
+ *     (negative op that would take a counter below zero, or a zero op on a
+ *     non-zero counter) NOTHING is applied and the caller waits;
+ *   - a waiting caller parks through the scheduler (l_block_until-style,
+ *     rewound so the syscall re-executes) — never spins;
+ *   - IPC_NOWAIT turns a would-block into -EAGAIN, and semtimedop returns
+ *     -EAGAIN when its timeout expires (Linux returns EAGAIN, not ETIMEDOUT);
+ *   - semctl(IPC_RMID) frees the set; parked waiters re-run and see -EINVAL.
+ *
+ * Deliberately NOT modelled: SEM_UNDO (the adjustment-on-exit ledger — a guest
+ * that relies on it to unwind locks after a crash keeps the value it set),
+ * SEMMNI/SEMMSL/SEMMNS limits beyond the table, SEM_STAT/SEM_INFO/IPC_INFO
+ * (answered -EINVAL).  HobbyOS has one identity (uid/gid 0), so the permission
+ * check is the owner bits against root, like the shm rows.
+ * ===================================================================== */
+
+static int l_shm_ret(struct trap_frame *tf, int64_t v);
+
+#define SEM_SETS 64
+#define SEM_NSEMS_MAX 16 /* per set (Linux SEMMSL is 32000; tier0 uses 1-2) */
+#define SEM_OPM_MAX 16   /* ops per semop (Linux SEMOPM is 500) */
+#define SEM_IDX_BITS 6
+#define SEMVMX 32767
+
+struct sem_set {
+  int used;
+  int rmid; /* IPC_RMID seen: waiters get EINVAL, slot is freed at once */
+  int32_t key;
+  uint16_t seq;
+  uint32_t mode, uid, gid, cuid, cgid;
+  int nsems;
+  int32_t val[SEM_NSEMS_MAX];
+  int32_t lastpid[SEM_NSEMS_MAX]; /* GETPID */
+  int64_t otime, ctime;
+};
+
+static struct sem_set sem_tab[SEM_SETS];
+static spinlock_t sem_lock;
+
+static int sem_id_of(int idx) {
+  return (int)(((uint32_t)sem_tab[idx].seq << SEM_IDX_BITS) | (uint32_t)idx);
+}
+
+/* Slot for a live id, or -1.  Caller holds sem_lock. */
+static int sem_lookup_locked(int id) {
+  if (id < 0) return -1;
+  int idx = id & ((1 << SEM_IDX_BITS) - 1);
+  if (idx >= SEM_SETS || !sem_tab[idx].used) return -1;
+  if (sem_id_of(idx) != id) return -1;
+  return idx;
+}
+
+static int64_t sem_get(struct process *p, int32_t key, int64_t nsems, int flg) {
+  if (nsems < 0 || nsems > SEM_NSEMS_MAX) return -EINVAL;
+  /* One identity (root), exactly like the shm rows: the owner bits are the
+   * only permission state this kernel has. */
+  (void)p;
+  uint32_t uid = 0;
+  uint32_t gid = 0;
+  uint64_t fl = spinlock_acquire_irqsave(&sem_lock);
+  if (key != SHM_IPC_PRIVATE) {
+    for (int i = 0; i < SEM_SETS; i++) {
+      struct sem_set *s = &sem_tab[i];
+      if (!s->used || s->key != key) continue;
+      int64_t r;
+      if ((flg & SHM_IPC_CREAT) && (flg & SHM_IPC_EXCL))
+        r = -EEXIST;
+      else if (s->nsems != (int)nsems)
+        r = -EINVAL; /* Linux: a second semget must ask for the same count */
+      else
+        r = sem_id_of(i);
+      spinlock_release_irqrestore(&sem_lock, fl);
+      return r;
+    }
+    if (!(flg & SHM_IPC_CREAT)) {
+      spinlock_release_irqrestore(&sem_lock, fl);
+      return -ENOENT;
+    }
+  }
+  if (nsems < 1) {
+    spinlock_release_irqrestore(&sem_lock, fl);
+    return -EINVAL;
+  }
+  for (int i = 0; i < SEM_SETS; i++) {
+    struct sem_set *s = &sem_tab[i];
+    if (s->used) continue;
+    s->used = 1;
+    s->rmid = 0;
+    s->key = key;
+    s->nsems = (int)nsems;
+    s->mode = (uint32_t)(flg & 0777);
+    s->uid = s->cuid = uid;
+    s->gid = s->cgid = gid;
+    s->ctime = s->otime = shm_now();
+    for (int k = 0; k < SEM_NSEMS_MAX; k++) {
+      s->val[k] = 0;
+      s->lastpid[k] = 0;
+    }
+    int id = sem_id_of(i);
+    spinlock_release_irqrestore(&sem_lock, fl);
+    return id;
+  }
+  spinlock_release_irqrestore(&sem_lock, fl);
+  return -ENOSPC;
+}
+
+/* One sembuf as the kernel reads it (struct sembuf is 6 bytes on x86_64 and
+ * aarch64: u16 sem_num, i16 sem_op, i16 sem_flg — no padding). */
+struct sem_buf {
+  int16_t num;
+  int16_t op;
+  int16_t flg;
+};
+
+/* Try the op vector once: 1 = applied, 0 = would block, <0 = error. */
+static int sem_try(int idx, const struct sem_buf *ops, int nops, int32_t pid) {
+  uint64_t fl = spinlock_acquire_irqsave(&sem_lock);
+  struct sem_set *s = &sem_tab[idx];
+  if (!s->used || s->rmid) {
+    spinlock_release_irqrestore(&sem_lock, fl);
+    return -EINVAL;
+  }
+  for (int i = 0; i < nops; i++) {
+    int n = ops[i].num;
+    if (n < 0 || n >= s->nsems) {
+      spinlock_release_irqrestore(&sem_lock, fl);
+      return -EFBIG;
+    }
+    int32_t op = ops[i].op;
+    if (op > 0) continue; /* an add never waits */
+    if (op == 0) {
+      /* "wait until this counter is zero" — a real wait, not a no-op. */
+      if (s->val[n] != 0) {
+        spinlock_release_irqrestore(&sem_lock, fl);
+        return 0;
+      }
+      continue;
+    }
+    if (s->val[n] + op < 0) {
+      spinlock_release_irqrestore(&sem_lock, fl);
+      return 0; /* the subtraction would take the counter negative */
+    }
+  }
+  /* Every counter this vector names now satisfies its requirement, so the
+   * vector can be applied as one atomic step. */
+  for (int i = 0; i < nops; i++) {
+    int n = ops[i].num;
+    int32_t op = ops[i].op;
+    int32_t nv = s->val[n] + op;
+    if (nv > SEMVMX) {
+      /* Linux undoes the whole vector and answers ERANGE. */
+      spinlock_release_irqrestore(&sem_lock, fl);
+      return -ERANGE;
+    }
+    s->val[n] = nv;
+    s->lastpid[n] = pid;
+  }
+  s->otime = shm_now();
+  spinlock_release_irqrestore(&sem_lock, fl);
+  return 1;
+}
+
+static int sem_read_ops(struct process *p, uint64_t usops, int nops,
+                        struct sem_buf *out) {
+  for (int i = 0; i < nops; i++) {
+    uint8_t raw[6];
+    int r = l_copy_from_user(p, raw, usops + (uint64_t)i * 6, sizeof raw);
+    if (r != 0) return r;
+    out[i].num = (int16_t)(uint16_t)(raw[0] | (raw[1] << 8));
+    out[i].op = (int16_t)(uint16_t)(raw[2] | (raw[3] << 8));
+    out[i].flg = (int16_t)(uint16_t)(raw[4] | (raw[5] << 8));
+  }
+  return 0;
+}
+
+/* semop / semtimedop.  `deadline_us` == 0 means "wait forever". */
+static int64_t sem_op_one(struct process *p, struct trap_frame *tf, int semid,
+                          uint64_t usops, int nops, uint64_t deadline_us,
+                          int nr, int *parked) {
+  *parked = 0;
+  if (nops <= 0 || nops > SEM_OPM_MAX) return -E2BIG;
+  struct sem_buf ops[SEM_OPM_MAX];
+  int r = sem_read_ops(p, usops, nops, ops);
+  if (r != 0) return r;
+  uint64_t fl = spinlock_acquire_irqsave(&sem_lock);
+  int idx = sem_lookup_locked(semid);
+  spinlock_release_irqrestore(&sem_lock, fl);
+  if (idx < 0) return -EINVAL;
+  int nowait = 0;
+  for (int i = 0; i < nops; i++)
+    if (ops[i].flg & 04000 /* IPC_NOWAIT */) nowait = 1;
+  int32_t pid = p ? p->pid : 0;
+  int t = sem_try(idx, ops, nops, pid);
+  if (t != 0) return t > 0 ? 0 : t;
+  if (nowait) return -EAGAIN;
+  if (deadline_us && timer_get_us() >= deadline_us) return -EAGAIN;
+  /* Block: park with the syscall REWOUND (kind 3 of the park contract), so it
+   * re-executes here when the deadline fires or a signal arrives, re-reads the
+   * vector and re-tries.  2 ms keeps a contended semaphore responsive without
+   * a spin — the wait itself is a real scheduler park, which is the rule. */
+  *parked = 1;
+  uint64_t until = timer_get_us() + 2000;
+  if (deadline_us && deadline_us < until) until = deadline_us;
+  linux_compat_park_retry(tf, until, nr);
+  return 0;
+}
+
+static int l_shm_semget(struct process *p, struct trap_frame *tf) {
+  return l_shm_ret(tf, sem_get(p, (int32_t)l_arg(tf, 0), (int64_t)l_arg(tf, 1),
+                               (int)l_arg(tf, 2)));
+}
+
+static int l_shm_semop(struct process *p, struct trap_frame *tf) {
+  int parked = 0;
+  int64_t r = sem_op_one(p, tf, (int)l_arg(tf, 0), l_arg(tf, 1),
+                         (int)l_arg(tf, 2), 0, L_SYS_semop, &parked);
+  if (parked) return 1;
+  return l_shm_ret(tf, r);
+}
+
+static int l_shm_semtimedop(struct process *p, struct trap_frame *tf) {
+  int64_t us = 0;
+  int r = l_timespec_to_us(p, l_arg(tf, 3), &us);
+  if (r != 0) return l_shm_ret(tf, r);
+  int parked = 0;
+  int64_t rc = sem_op_one(p, tf, (int)l_arg(tf, 0), l_arg(tf, 1),
+                          (int)l_arg(tf, 2), timer_get_us() + (uint64_t)us,
+                          L_SYS_semtimedop, &parked);
+  if (parked) return 1;
+  return l_shm_ret(tf, rc);
+}
+
+static int l_shm_semctl(struct process *p, struct trap_frame *tf) {
+  int semid = (int)l_arg(tf, 0);
+  int semnum = (int)l_arg(tf, 1);
+  int cmd = (int)l_arg(tf, 2) & ~0x100; /* glibc may OR IPC_64 */
+  uint64_t arg = l_arg(tf, 3);
+  uint64_t fl = spinlock_acquire_irqsave(&sem_lock);
+  int idx = sem_lookup_locked(semid);
+  if (idx < 0) {
+    spinlock_release_irqrestore(&sem_lock, fl);
+    return l_shm_ret(tf, -EINVAL);
+  }
+  struct sem_set *s = &sem_tab[idx];
+  int64_t r = 0;
+  switch (cmd) {
+  case 0: /* IPC_RMID */
+    s->used = 0;
+    s->rmid = 1;
+    break;
+  case 1: /* IPC_SET: accept, keep our identity (root) */
+    break;
+  case 2: { /* IPC_STAT: zero the kernel's struct semid64_ds, then the fields
+               a caller actually reads (mode, nsems).  88 bytes is its size on
+               x86_64; the caller's buffer is at least that. */
+    uint8_t z[88];
+    for (unsigned i = 0; i < sizeof z; i++) z[i] = 0;
+    z[20] = (uint8_t)(s->mode & 0xFF);
+    z[21] = (uint8_t)((s->mode >> 8) & 0xFF);
+    z[64] = (uint8_t)(s->nsems & 0xFF);
+    spinlock_release_irqrestore(&sem_lock, fl);
+    return l_shm_ret(tf, l_copy_to_user(p, arg, z, sizeof z));
+  }
+  case 11: /* GETPID */
+    r = (semnum >= 0 && semnum < s->nsems) ? s->lastpid[semnum] : -EINVAL;
+    break;
+  case 12: /* GETVAL */
+    r = (semnum >= 0 && semnum < s->nsems) ? s->val[semnum] : -EINVAL;
+    break;
+  case 14: /* GETNCNT: no waiter bookkeeping */
+  case 15: /* GETZCNT */
+    r = 0;
+    break;
+  case 16: { /* SETVAL */
+    if (semnum < 0 || semnum >= s->nsems)
+      r = -EINVAL;
+    else if ((int32_t)arg < 0 || (int32_t)arg > SEMVMX)
+      r = -ERANGE;
+    else
+      s->val[semnum] = (int32_t)arg;
+    break;
+  }
+  case 13: { /* GETALL */
+    uint8_t buf[SEM_NSEMS_MAX * 2];
+    for (int i = 0; i < s->nsems; i++) {
+      buf[i * 2] = (uint8_t)(s->val[i] & 0xFF);
+      buf[i * 2 + 1] = (uint8_t)((s->val[i] >> 8) & 0xFF);
+    }
+    spinlock_release_irqrestore(&sem_lock, fl);
+    return l_shm_ret(tf, l_copy_to_user(p, arg, buf, (uint64_t)s->nsems * 2));
+  }
+  case 17: { /* SETALL */
+    uint8_t buf[SEM_NSEMS_MAX * 2];
+    int rr = l_copy_from_user(p, buf, arg, (uint64_t)s->nsems * 2);
+    if (rr != 0) {
+      spinlock_release_irqrestore(&sem_lock, fl);
+      return l_shm_ret(tf, rr);
+    }
+    for (int i = 0; i < s->nsems; i++) {
+      int32_t v = (int16_t)(uint16_t)(buf[i * 2] | (buf[i * 2 + 1] << 8));
+      if (v < 0 || v > SEMVMX) {
+        r = -ERANGE;
+        break;
+      }
+      s->val[i] = v;
+    }
+    break;
+  }
+  default:
+    r = -EINVAL;
+    break;
+  }
+  spinlock_release_irqrestore(&sem_lock, fl);
+  return l_shm_ret(tf, r);
+}
+
 /* ---- compat table ------------------------------------------------------- */
 
 static int l_shm_ret(struct trap_frame *tf, int64_t v) {
@@ -547,5 +896,9 @@ const struct l_sysent l_tab_shm[] = {
   {L_SYS_shmat, l_shm_shmat, "shmat"},
   {L_SYS_shmctl, l_shm_shmctl, "shmctl"},
   {L_SYS_shmdt, l_shm_shmdt, "shmdt"},
+  {L_SYS_semget, l_shm_semget, "semget"},
+  {L_SYS_semop, l_shm_semop, "semop"},
+  {L_SYS_semctl, l_shm_semctl, "semctl"},
+  {L_SYS_semtimedop, l_shm_semtimedop, "semtimedop"},
   L_SYSENT_END
 };

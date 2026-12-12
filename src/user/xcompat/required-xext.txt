@@ -1,0 +1,6 @@
+XShapeCombineRectangles
+XShmGetImage
+XextAddDisplay
+XextCreateExtension
+XextFindDisplay
+XextRemoveDisplay

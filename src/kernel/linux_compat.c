@@ -313,6 +313,16 @@ static void l_block_until_us(struct trap_frame *tf, uint64_t deadline_us, int nr
   schedule(tf, 0);
 }
 
+/* Park the caller until `deadline_us` with the syscall REWOUND, so it
+ * re-executes on wake and re-checks whatever condition it was waiting for.
+ * This is the one exported blocking primitive for subsystem files that need a
+ * bounded retry loop (linux_compat_shm.c's SysV semop is the first user): the
+ * scheduler park is real, so a waiter never spins, and a signal wake answers
+ * the re-executed syscall with -EINTR through the normal entry check. */
+void linux_compat_park_retry(struct trap_frame *tf, uint64_t deadline_us, int nr) {
+  l_block_until_us(tf, deadline_us, nr, 1);
+}
+
 static int l_core_nanosleep(struct process *p, struct trap_frame *tf) {
   int64_t us = 0;
   int r = l_timespec_to_us(p, l_arg(tf, 0), &us);

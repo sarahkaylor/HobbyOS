@@ -36,9 +36,20 @@
 #include "fs.h"
 #include "linux_compat_ns.h"
 #include "linux_syscall.h"
+
 #include "process.h"
 #include "vfs.h"
 #include "tmpfs.h" /* cp/sys */
+
+/* mknod 133 / mknodat 259 on x86_64.  Named here (not in linux_syscall.h) for
+ * the same reason the other per-lane numbers are: this table is shared with
+ * aarch64, and a number without a caller there is noise. */
+#ifndef LM_SYS_mknod
+#define LM_SYS_mknod 133
+#endif
+#ifndef LM_SYS_mknodat
+#define LM_SYS_mknodat 259
+#endif
 
 #ifdef LINUX_ABI_ARM64
 #define LM_SYS_symlink (-1)
@@ -313,6 +324,55 @@ static int l_misc_mkdirat(struct process *p, struct trap_frame *tf) {
   int r = l_misc_resolve_at(p, dirfd, upath, resolved, sizeof resolved);
   if (r != 0) return l_misc_ret(tf, r);
   return l_misc_ret(tf, file_mkdir_errno(p, resolved));
+}
+
+/* mknod(2)/mknodat(2) — what a program uses to create a FIFO (mkfifo is
+ * mknod(S_IFIFO|mode, 0)) or a device node.
+ *
+ * Measured need (Steam, steamrt64, 2026-12): the client bootstrapper creates
+ * ~/.steam/steam.pipe with mkfifo() as its single-instance channel, and glibc
+ * routes that through __xmknod → mknodat.  With the number unhandled it got
+ * ENOSYS and the client asserted `m_NamedPipe >= 0`.
+ *
+ * Semantics: this kernel has no named-pipe objects (pipe.c is anonymous pairs
+ * only), so S_IFIFO creates a REGULAR empty file in its place — the node
+ * exists, open/stat/read behave, and a second instance's "am I alone?"
+ * handshake sees EOF instead of ENOENT.  That is deliberately a placeholder,
+ * not a FIFO: two processes writing the node share a file, not a stream.
+ * S_IFCHR/S_IFBLK/S_IFSOCK answer -EPERM (Linux refuses them to non-CAP_MKNOD
+ * callers too, and HobbyOS has one identity: root, which is the caller that
+ * never asks).  S_IFREG answers -EPERM, as Linux does for the same reason. */
+static int l_misc_mknod_common(struct process *p, const char *resolved,
+                               int mode) {
+  int fmt = mode & 0170000;
+  if (fmt == 0010000 /* S_IFIFO */) {
+    /* Create the placeholder and close it again: O_CREAT|O_EXCL is exactly
+     * mknod's "fail with EEXIST if the name is taken" contract. */
+    int fd = file_open_mode(p, resolved, 0100 /* O_CREAT */ | 0200 /* O_EXCL */ |
+                                                 01 /* O_WRONLY */,
+                            mode & 0777);
+    if (fd < 0) return fd;
+    file_close(p, fd);
+    return 0;
+  }
+  return -EPERM;
+}
+
+static int l_misc_mknod(struct process *p, struct trap_frame *tf) {
+  char path[256], resolved[VFS_PATH_MAX];
+  int r = l_misc_path(p, l_arg(tf, 0), path, sizeof path);
+  if (r != 0) return l_misc_ret(tf, r);
+  r = l_misc_resolve(p, path, resolved, sizeof resolved);
+  if (r != 0) return l_misc_ret(tf, r);
+  return l_misc_ret(tf, l_misc_mknod_common(p, resolved, (int)l_arg(tf, 1)));
+}
+
+static int l_misc_mknodat(struct process *p, struct trap_frame *tf) {
+  int dirfd = (int)l_argi(tf, 0);
+  char resolved[VFS_PATH_MAX];
+  int r = l_misc_resolve_at(p, dirfd, l_arg(tf, 1), resolved, sizeof resolved);
+  if (r != 0) return l_misc_ret(tf, r);
+  return l_misc_ret(tf, l_misc_mknod_common(p, resolved, (int)l_arg(tf, 2)));
 }
 
 static int l_misc_chdir(struct process *p, struct trap_frame *tf) {
@@ -602,6 +662,9 @@ const struct l_sysent l_tab_misc[] = {
   {LM_SYS_syncfs, l_misc_syncfs, "syncfs"},
   {L_SYS_mkdir, l_misc_mkdir, "mkdir"},
   {L_SYS_mkdirat, l_misc_mkdirat, "mkdirat"},
+  /* Steam's mkfifo() for ~/.steam/steam.pipe arrives here (glibc __xmknod). */
+  {LM_SYS_mknod, l_misc_mknod, "mknod"},
+  {LM_SYS_mknodat, l_misc_mknodat, "mknodat"},
   {L_SYS_rmdir, l_misc_rmdir, "rmdir"},
   {L_SYS_chdir, l_misc_chdir, "chdir"},
   {L_SYS_getcwd, l_misc_getcwd, "getcwd"},

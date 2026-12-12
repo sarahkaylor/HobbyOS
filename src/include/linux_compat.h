@@ -159,6 +159,12 @@ int l_timespec_to_ms(struct process *p, uint64_t uts, int64_t *out_ms);
 /* C1-k6: the same in microseconds, rounded up; never clamps a relative wait. */
 int l_timespec_to_us(struct process *p, uint64_t uts, int64_t *out_us);
 
+/* Park the caller until `deadline_us` (timer_get_us base) with the syscall
+ * rewound: it re-executes on wake, so a subsystem's bounded retry loop (SysV
+ * semop) never spins.  A signal wake returns -EINTR through the entry check. */
+void linux_compat_park_retry(struct trap_frame *tf, uint64_t deadline_us,
+                             int nr);
+
 /* --- M6/L33: pending-signal query for a blocking compat syscall ---------
  * Returns the first signal this thread would take right now: pending on the
  * thread or its group anchor, not blocked by the thread's mask, and not
