@@ -754,6 +754,36 @@ static void t_pixel_rendering(void) {
   check(memcmp(copy, buf, npix * sizeof(uint32_t)) != 0,
         "pixel: live telemetry tick visibly updates Performance frame");
 
+  /* Memory cache readout & recovery drop reflected in history + pixels */
+  memcpy(copy, buf, npix * sizeof(uint32_t));
+  g_mock_stat.sample_seq = 27;
+  g_mock_stat.mem_used_bytes = 48ULL * 1024 * 1024;
+  g_mock_stat.mem_free_bytes = 16ULL * 1024 * 1024;
+  g_mock_stat.mem_cached_kib = 8192u; /* 8.0 MB reclaimable cache */
+  sm_refresh();
+  check(sm_hist_get(sm_hist_mem, sm_hist_count - 1) == 750u,
+        "pixel: memory spike pushes 75.0% sample into history ring");
+  sm_render_pixels(buf, W, H);
+  check(memcmp(copy, buf, npix * sizeof(uint32_t)) != 0,
+        "pixel: memory spike + mem_cached_kib visibly updates Memory card");
+
+  memcpy(copy, buf, npix * sizeof(uint32_t));
+  g_mock_stat.sample_seq = 28;
+  g_mock_stat.mem_used_bytes = 16ULL * 1024 * 1024;
+  g_mock_stat.mem_free_bytes = 48ULL * 1024 * 1024;
+  g_mock_stat.mem_cached_kib = 8192u;
+  sm_refresh();
+  check(sm_hist_get(sm_hist_mem, sm_hist_count - 1) == 250u,
+        "pixel: memory drop after exit pushes 25.0% sample into history ring");
+  sm_render_pixels(buf, W, H);
+  check(memcmp(copy, buf, npix * sizeof(uint32_t)) != 0,
+        "pixel: memory recovery updates Memory graph and capacity bar");
+  int bar_filled = count_color_in_rect(buf, W, H, &sm_lay.mem_bar,
+                                       SM_COL_MEM_LINE);
+  check(bar_filled > 0 &&
+            bar_filled < (sm_lay.mem_bar.w * sm_lay.mem_bar.h) / 2,
+        "pixel: capacity bar drops below 50% after memory recovery");
+
   /* Render Processes tab */
   sm_switch_tab(SM_TAB_PROCS);
   sm_select_pid_or_clamp(5);
@@ -782,6 +812,7 @@ static void t_pixel_rendering(void) {
 
   /* Small window stress render (420x280, 8 cores) — canary must survive */
   init_sample_stat(8, 30);
+  g_mock_stat.mem_cached_kib = 4096u;
   sm_refresh();
   sm_switch_tab(SM_TAB_PERF);
   sm_render_pixels(buf, 420, 280);

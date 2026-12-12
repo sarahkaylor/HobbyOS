@@ -237,6 +237,9 @@ static int pf_render_stat(char *out, int cap) {
 }
 
 static int pf_render_meminfo(char *out, int cap) {
+  if (current_process() != 0 && !lock_audit_in_irq() &&
+      lock_audit_held_depth() == 0)
+    (void)process_reap_parked_now();
   int n = 0;
   int tf = frame_total_count();
   int ff = frame_free_count();

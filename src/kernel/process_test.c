@@ -9,6 +9,9 @@
 #include "program_loader.h"
 #include "timer.h"
 #include "frame.h"
+#include "vdisplay.h"
+#include "blk_cache.h"
+#include "display_mode.h"
 
 extern void uart_puts(const char* s);
 
@@ -2424,6 +2427,116 @@ static void test_sched_enqueue_refuses_dead_resurrection(void) {
  * rq[0] must NOT advance rq[0].enq_seq across sched_pick_next(0, -1) (so
  * schedule():4383 does not infinite-spin with IF=0), whereas a genuine
  * sched_enqueue_ready() onto rq[0] MUST advance rq[0].enq_seq. */
+static void test_sysstat_memory_recovery_and_cache(void) {
+  tests_run++;
+  uart_puts("  Running test_sysstat_memory_recovery_and_cache...\n");
+
+  uint64_t sph = 0;
+  int snp = 0;
+  struct sys_stat *st = pt_alloc_sysstat(&sph, &snp);
+  EXPECT_EQ((st != 0), 1);
+  if (!st) return;
+
+  /* 1. Populate blk_cache (if initialized) and verify clean cache frames are
+   *    reported in mem_cached_kib and excluded from mem_used_bytes. */
+  if (blk_cache_is_ready()) {
+    uint8_t secbuf[512];
+    (void)blk_cache_read(0, secbuf, 1);
+    EXPECT_EQ(process_get_sysstat(st), 0);
+    EXPECT_EQ((st->mem_cached_kib > 0), 1);
+    EXPECT_EQ((st->mem_used_bytes + st->mem_free_bytes == st->mem_total_bytes), 1);
+  }
+
+  /* Drain any parked slots before taking baseline. */
+  (void)process_reap_parked_now();
+  EXPECT_EQ(process_get_sysstat(st), 0);
+  uint64_t used_base = st->mem_used_bytes;
+  int free_base = frame_free_count();
+
+  /* 2. Process kill memory recovery: allocate & map 64 pages in a v2 process,
+   *    verify sysstat mem_used_bytes rises, kill, reap, and verify exact recovery. */
+  {
+    int pid = process_create_v2();
+    EXPECT_EQ((pid > 0), 1);
+    struct process *p = process_get_pcb(pid);
+    EXPECT_EQ((p != 0 && p->as != 0), 1);
+    p->state = PROC_STATE_READY;
+    EXPECT_EQ(vm_region_insert(p->as, USER_HEAP_BASE_V2, 64ULL * FRAME_SIZE,
+                               VM_PROT_READ | VM_PROT_WRITE, VMK_HEAP,
+                               VM_MAP_PRIVATE, 0, 0), 0);
+    for (int i = 0; i < 64; i++) {
+      uint64_t fr = frame_alloc_zeroed();
+      EXPECT_EQ((fr != 0), 1);
+      EXPECT_EQ(vm_map_page(p->as, USER_HEAP_BASE_V2 + (uint64_t)i * FRAME_SIZE,
+                            fr, VM_PROT_READ | VM_PROT_WRITE, VMK_HEAP), 0);
+    }
+    EXPECT_EQ(process_get_sysstat(st), 0);
+    EXPECT_EQ((st->mem_used_bytes >= used_base + 64ULL * FRAME_SIZE), 1);
+
+    EXPECT_EQ(process_signal(pid, HO_SIGKILL), 0);
+    (void)process_reap_parked_now();
+    EXPECT_EQ(process_get_sysstat(st), 0);
+    EXPECT_EQ((st->mem_used_bytes <= used_base), 1);
+    EXPECT_EQ(frame_free_count(), free_base);
+  }
+
+  /* 3. Virtual display cleanup on process kill: attach a memfd-backed vdisplay
+   *    (touching pages), close the fd so only vdisplay holds the object, then
+   *    kill the process and verify zero leaked frames. */
+  {
+    int pid = process_create_v2();
+    EXPECT_EQ((pid > 0), 1);
+    struct process *p = process_get_pcb(pid);
+    EXPECT_EQ((p != 0 && p->as != 0), 1);
+    p->state = PROC_STATE_READY;
+    int mfd = file_memfd_create(p, "vdisp-leak-test", 0);
+    EXPECT_EQ((mfd >= 0), 1);
+    struct vm_object *obj = file_memfd_obj(p, mfd);
+    EXPECT_EQ((obj != 0), 1);
+    uint64_t surf_sz = (uint64_t)DISPLAY_STRIDE_BYTES * DISPLAY_HEIGHT;
+    EXPECT_EQ(vm_object_truncate(obj, surf_sz), 0);
+    /* Materialize several backing pages via vm_map_fb_obj + vm_touch. */
+    int64_t fb_va = vdisp_sys_attach(p, mfd);
+    EXPECT_EQ((fb_va == 0), 1);
+    EXPECT_EQ(file_close(p, mfd), 0);
+    int64_t map_va = vdisp_map_fb(p, vdisp_attached(p));
+    EXPECT_EQ((map_va > 0), 1);
+    EXPECT_EQ(vm_touch(p, (uint64_t)map_va, 8ULL * FRAME_SIZE, 1), 0);
+    EXPECT_EQ((frame_free_count() < free_base), 1);
+
+    EXPECT_EQ(process_signal(pid, HO_SIGKILL), 0);
+    (void)process_reap_parked_now();
+    EXPECT_EQ(frame_free_count(), free_base);
+  }
+
+  /* 4. SysV SHM IPC_RMID cleanup on process exit: create + attach + touch +
+   *    IPC_RMID, then kill owner and verify zero leaked frames. */
+  {
+    extern int64_t hb_shm_native(struct process *p, int op, uint64_t a1,
+                                 uint64_t a2, uint64_t a3);
+    int pid = process_create_v2();
+    EXPECT_EQ((pid > 0), 1);
+    struct process *p = process_get_pcb(pid);
+    EXPECT_EQ((p != 0 && p->as != 0), 1);
+    p->state = PROC_STATE_READY;
+    int shmid = (int)hb_shm_native(p, 0 /* shmget */, 0 /* IPC_PRIVATE */,
+                                   16ULL * FRAME_SIZE, 0600);
+    EXPECT_EQ((shmid >= 0), 1);
+    int64_t va = hb_shm_native(p, 1 /* shmat */, (uint64_t)shmid, 0, 0);
+    EXPECT_EQ((va > 0), 1);
+    EXPECT_EQ(vm_touch(p, (uint64_t)va, 8ULL * FRAME_SIZE, 1), 0);
+    EXPECT_EQ(hb_shm_native(p, 3 /* shmctl */, (uint64_t)shmid, 0 /* IPC_RMID */,
+                            0), 0);
+    EXPECT_EQ((frame_free_count() < free_base), 1);
+
+    EXPECT_EQ(process_signal(pid, HO_SIGKILL), 0);
+    (void)process_reap_parked_now();
+    EXPECT_EQ(frame_free_count(), free_base);
+  }
+
+  pt_free_sysstat(sph, snp);
+}
+
 static void test_sched_enq_seq_prevents_unpickable_spin(void) {
   tests_run++;
   uart_puts("  Running test_sched_enq_seq_prevents_unpickable_spin...\n");
@@ -2522,6 +2635,7 @@ void process_test_suite(void) {
   test_sched_thread_inheritance();
   test_sched_outgoing_claim_held_until_enqueued();
   test_sysstat_abi_and_memory();
+  test_sysstat_memory_recovery_and_cache();
   test_sysstat_cpu_window_math();
   test_kill_protection_and_cleanup();
   test_c2_high_process_scale();

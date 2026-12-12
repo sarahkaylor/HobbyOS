@@ -209,6 +209,7 @@ void vdisp_core_status(int id, struct vdisp_status *out, uint64_t now_ms) {
 extern uint64_t timer_get_ms(void);
 static spinlock_t vdisp_lock = {0};
 static int vdisp_lock_ready = 0;
+static volatile int vdisp_live_count = 0;
 
 static uint64_t vlock(void) {
   if (!vdisp_lock_ready) {
@@ -273,11 +274,15 @@ int64_t vdisp_sys_attach(struct process *caller, int fd) {
     if (!vdisp_core_obj(id)) continue;
     if (!owner_alive(id) || id == grp->vdisp_own) {
       void *o = vdisp_core_free(id);
-      if (o) drop[nd++] = o;
+      if (o) {
+        __atomic_fetch_sub(&vdisp_live_count, 1, __ATOMIC_RELAXED);
+        drop[nd++] = o;
+      }
     }
   }
   int id = vdisp_core_alloc(grp->pid, obj);
   if (id) {
+    __atomic_fetch_add(&vdisp_live_count, 1, __ATOMIC_RELAXED);
     grp->vdisp_id = id;
     grp->vdisp_gen = vdisp_core_gen(id);
     grp->vdisp_own = id;
@@ -297,9 +302,11 @@ int64_t vdisp_sys_detach(struct process *caller) {
   if (!grp) return -EINVAL;
   void *o = 0;
   uint64_t f = vlock();
-  if (grp->vdisp_own && grp->vdisp_own == grp->vdisp_id &&
-      vdisp_core_valid(grp->vdisp_own, grp->vdisp_own_gen))
+  if (grp->vdisp_own && vdisp_core_valid(grp->vdisp_own, grp->vdisp_own_gen)) {
     o = vdisp_core_free(grp->vdisp_own);
+    if (o)
+      __atomic_fetch_sub(&vdisp_live_count, 1, __ATOMIC_RELAXED);
+  }
   grp->vdisp_own = 0;
   grp->vdisp_own_gen = 0;
   grp->vdisp_id = 0;
@@ -307,6 +314,53 @@ int64_t vdisp_sys_detach(struct process *caller) {
   vunlock(f);
   if (o) vm_object_unref((struct vm_object *)o);
   return 0;
+}
+
+/* Release a group's owned virtual display immediately on process exit/kill.
+ * MUST be called without proc_lock held so vm_object_unref() obeys lock order. */
+void vdisp_on_process_exit(struct process *grp) {
+  grp = process_group(grp);
+  if (!grp || (!grp->vdisp_own && !grp->vdisp_id))
+    return;
+  void *o = 0;
+  uint64_t f = vlock();
+  if (grp->vdisp_own && vdisp_core_valid(grp->vdisp_own, grp->vdisp_own_gen)) {
+    o = vdisp_core_free(grp->vdisp_own);
+    if (o)
+      __atomic_fetch_sub(&vdisp_live_count, 1, __ATOMIC_RELAXED);
+  }
+  grp->vdisp_own = 0;
+  grp->vdisp_own_gen = 0;
+  grp->vdisp_id = 0;
+  grp->vdisp_gen = 0;
+  vunlock(f);
+  if (o)
+    vm_object_unref((struct vm_object *)o);
+}
+
+/* Reap any virtual display slots whose owner has exited.
+ * O(1) fast path when no virtual display slots are active. */
+int vdisp_reap_dead(void) {
+  if (__atomic_load_n(&vdisp_live_count, __ATOMIC_ACQUIRE) <= 0)
+    return 0;
+  void *drop[VDISP_MAX];
+  int nd = 0;
+  uint64_t f = vlock();
+  for (int id = 1; id <= VDISP_MAX; id++) {
+    if (!vdisp_core_obj(id))
+      continue;
+    if (!owner_alive(id)) {
+      void *o = vdisp_core_free(id);
+      if (o) {
+        __atomic_fetch_sub(&vdisp_live_count, 1, __ATOMIC_RELAXED);
+        drop[nd++] = o;
+      }
+    }
+  }
+  vunlock(f);
+  for (int i = 0; i < nd; i++)
+    vm_object_unref((struct vm_object *)drop[i]);
+  return nd;
 }
 
 int64_t vdisp_sys_inject(struct process *caller, const struct vdisp_event *kev, int n) {

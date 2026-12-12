@@ -1350,6 +1350,9 @@ static void sm_render_perf(struct sm_canvas *c, const struct sm_layout *L) {
   uint64_t mem_total = (sm_have_stat && sm_stat) ? sm_stat->mem_total_bytes : 0;
   uint64_t mem_used = (sm_have_stat && sm_stat) ? sm_stat->mem_used_bytes : 0;
   uint64_t mem_free = (sm_have_stat && sm_stat) ? sm_stat->mem_free_bytes : 0;
+  uint64_t mem_cached = (sm_have_stat && sm_stat)
+                            ? ((uint64_t)sm_stat->mem_cached_kib * 1024ULL)
+                            : 0;
   uint32_t mem_x10 = sm_mem_pct_x10(mem_used, mem_total);
   uint64_t seq = (sm_have_stat && sm_stat) ? sm_stat->sample_seq : 0;
 
@@ -1497,15 +1500,25 @@ static void sm_render_perf(struct sm_canvas *c, const struct sm_layout *L) {
     sm_fmt_pct_x10(mem_x10, mp_s, (int)sizeof(mp_s));
     pen = sm_draw_text(c, pen + 12, hy, mp_s, hright, SM_COL_MEM_TEXT, 2);
 
-    char u_s[24], f_s[24], t_s[24];
+    char u_s[24], f_s[24], t_s[24], c_s[24];
     sm_fmt_mem_bytes(mem_used, u_s, (int)sizeof(u_s));
     sm_fmt_mem_bytes(mem_free, f_s, (int)sizeof(f_s));
     sm_fmt_mem_bytes(mem_total, t_s, (int)sizeof(t_s));
+    sm_fmt_mem_bytes(mem_cached, c_s, (int)sizeof(c_s));
 
-    char detail[96];
+    char detail[128];
     int dn = 0;
     detail[0] = '\0';
-    if (hright - pen >= 320) {
+    if (mem_cached > 0 && hright - pen >= 420) {
+      dn = sm_put(detail, (int)sizeof(detail), dn, "Used: ");
+      dn = sm_put(detail, (int)sizeof(detail), dn, u_s);
+      dn = sm_put(detail, (int)sizeof(detail), dn, "   Cache: ");
+      dn = sm_put(detail, (int)sizeof(detail), dn, c_s);
+      dn = sm_put(detail, (int)sizeof(detail), dn, "   Free: ");
+      dn = sm_put(detail, (int)sizeof(detail), dn, f_s);
+      dn = sm_put(detail, (int)sizeof(detail), dn, "   Total: ");
+      dn = sm_put(detail, (int)sizeof(detail), dn, t_s);
+    } else if (hright - pen >= 320) {
       dn = sm_put(detail, (int)sizeof(detail), dn, "Used: ");
       dn = sm_put(detail, (int)sizeof(detail), dn, u_s);
       dn = sm_put(detail, (int)sizeof(detail), dn, "   Free: ");

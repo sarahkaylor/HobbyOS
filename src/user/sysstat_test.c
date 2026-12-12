@@ -241,6 +241,67 @@ int main(void) {
     check("kill-kernel-eperm", kr == -1 && errno == EPERM);
   }
 
+  /* 8. System memory recovery on child normal exit & SIGKILL (8 MiB touch) */
+  for (int mode = 0; mode < 2; mode++) {
+    int pfd[2];
+    int ack_fd[2];
+    int prc = pipe(pfd);
+    int arc = pipe(ack_fd);
+    check(mode == 0 ? "memrec-exit-pipes" : "memrec-kill-pipes",
+          prc == 0 && arc == 0);
+    if (prc == 0 && arc == 0) {
+      (void)sysstat(st, sizeof(*st));
+      uint64_t base_used = st->mem_used_bytes;
+      int mpid = fork();
+      if (mpid == 0) {
+        close(pfd[0]);
+        close(ack_fd[1]);
+        const size_t sz = 8u * 1024u * 1024u;
+        uint8_t *mb = (uint8_t *)mmap(NULL, sz, PROT_READ | PROT_WRITE,
+                                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mb != MAP_FAILED) {
+          for (size_t off = 0; off < sz; off += 4096)
+            mb[off] = (uint8_t)(off >> 12);
+        }
+        char sigb = (mb != MAP_FAILED) ? '1' : '0';
+        (void)write(pfd[1], &sigb, 1);
+        close(pfd[1]);
+        char go = 0;
+        (void)read(ack_fd[0], &go, 1);
+        close(ack_fd[0]);
+        if (mode == 0)
+          exit(0);
+        for (;;)
+          usleep(100000);
+      }
+      close(pfd[1]);
+      close(ack_fd[0]);
+      char okb = 0;
+      (void)read(pfd[0], &okb, 1);
+      close(pfd[0]);
+      (void)sysstat(st, sizeof(*st));
+      uint64_t peak_used = st->mem_used_bytes;
+      check(mode == 0 ? "memrec-exit-grew" : "memrec-kill-grew",
+            okb == '1' && peak_used >= base_used + (6ULL * 1024ULL * 1024ULL));
+      if (mode == 0) {
+        char go = 'g';
+        (void)write(ack_fd[1], &go, 1);
+      } else {
+        (void)kill(mpid, 9);
+      }
+      close(ack_fd[1]);
+      int mw = 0;
+      (void)waitpid(mpid, &mw, 0);
+      (void)sysstat(st, sizeof(*st));
+      uint64_t after_used = st->mem_used_bytes;
+      print_val(mode == 0 ? "mem_recover_exit_delta_kb"
+                          : "mem_recover_kill_delta_kb",
+                (long)((int64_t)(after_used - base_used) / 1024));
+      check(mode == 0 ? "memrec-exit-recovered" : "memrec-kill-recovered",
+            after_used <= base_used + (1024ULL * 1024ULL));
+    }
+  }
+
   free(st);
   if (g_fails == 0) {
     print_console("[SYSTAT_T] ALL TESTS PASSED SUCCESSFULLY!\n");

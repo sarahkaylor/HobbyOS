@@ -279,10 +279,7 @@ static void sys_sysinfo(struct trap_frame *tf) {
     if (cmd == 2) { // Memory usage
       if (size >= (int)sizeof(struct sys_meminfo)) {
         struct sys_meminfo *info = (struct sys_meminfo *)buf;
-        int total_blocks = process_get_total_blocks();
-        int used_blocks = process_get_used_blocks();
-        info->total_bytes = (uint64_t)total_blocks * USER_REGION_SIZE;
-        info->free_bytes = (uint64_t)(total_blocks - used_blocks) * USER_REGION_SIZE;
+        process_get_mem_summary(&info->total_bytes, 0, &info->free_bytes, 0);
         tf->regs[0] = 0;
       } else {
         tf->regs[0] = -1;

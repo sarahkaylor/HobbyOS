@@ -123,6 +123,7 @@ struct shm_seg {
 
 static struct shm_seg shm_tab[SHM_SEGS];
 static spinlock_t shm_lock;
+static volatile int shm_rmid_pending;
 
 extern uint64_t hb_clock_realtime_ms(void);
 static int64_t shm_now(void) { return (int64_t)(hb_clock_realtime_ms() / 1000ULL); }
@@ -150,22 +151,33 @@ static int shm_nattch_locked(const struct shm_seg *s) {
 
 /* Release every destroyed segment nobody maps any more.  The references are
    dropped after shm_lock is released (vm_object_unref takes vm_lock and may
-   free frames). */
+   free frames).  Loops in batches so > 8 segments are also reaped cleanly. */
 static void shm_reap(void) {
-  struct vm_object *drop[8];
-  int n = 0;
-  uint64_t fl = spinlock_acquire_irqsave(&shm_lock);
-  for (int i = 0; i < SHM_SEGS && n < 8; i++) {
-    struct shm_seg *s = &shm_tab[i];
-    if (s->used && s->rmid && shm_nattch_locked(s) == 0) {
-      drop[n++] = s->obj;
-      s->obj = 0;
-      s->used = 0;
+  for (;;) {
+    struct vm_object *drop[8];
+    int n = 0;
+    uint64_t fl = spinlock_acquire_irqsave(&shm_lock);
+    for (int i = 0; i < SHM_SEGS && n < 8; i++) {
+      struct shm_seg *s = &shm_tab[i];
+      if (s->used && s->rmid && shm_nattch_locked(s) == 0) {
+        drop[n++] = s->obj;
+        s->obj = 0;
+        s->used = 0;
+        __atomic_fetch_sub(&shm_rmid_pending, 1, __ATOMIC_RELAXED);
+      }
     }
+    spinlock_release_irqrestore(&shm_lock, fl);
+    if (n == 0)
+      break;
+    for (int i = 0; i < n; i++)
+      vm_object_unref(drop[i]);
   }
-  spinlock_release_irqrestore(&shm_lock, fl);
-  for (int i = 0; i < n; i++)
-    vm_object_unref(drop[i]);
+}
+
+void shm_reap_dead(void) {
+  if (__atomic_load_n(&shm_rmid_pending, __ATOMIC_ACQUIRE) <= 0)
+    return;
+  shm_reap();
 }
 
 static void shm_row(const char *what, struct process *p, int64_t a, int64_t b,
@@ -468,7 +480,10 @@ static int64_t shm_ctl(struct process *p, int id, int cmd, uint64_t ubuf) {
     s->mode = shm_get32(ds, SHMDS_MODE) & 0777u;
     s->ctime = shm_now();
   } else if (cmd == SHM_IPC_RMID) {
-    s->rmid = 1;
+    if (!s->rmid) {
+      s->rmid = 1;
+      __atomic_fetch_add(&shm_rmid_pending, 1, __ATOMIC_RELAXED);
+    }
     s->key = SHM_IPC_PRIVATE;
     s->ctime = shm_now();
   }

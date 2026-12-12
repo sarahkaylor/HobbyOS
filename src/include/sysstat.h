@@ -41,7 +41,7 @@ struct sys_stat {
   uint32_t proc_count; /* entries filled in procs[] (<= SYSSTAT_MAX_PROCS) */
   uint32_t total_proc_count; /* total live process groups */
   uint32_t thread_total_count;
-  uint32_t reserved;
+  uint32_t mem_cached_kib; /* reclaimable clean disk/page cache in KiB */
   struct sys_proc_stat procs[SYSSTAT_MAX_PROCS];
 };
 

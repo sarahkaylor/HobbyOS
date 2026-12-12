@@ -86,6 +86,8 @@ void vdisp_inherit(struct process *child, struct process *parent);
 int vdisp_attached(struct process *p);              /* id | 0 */
 int64_t vdisp_sys_attach(struct process *caller, int fd);
 int64_t vdisp_sys_detach(struct process *caller);
+void vdisp_on_process_exit(struct process *grp);
+int vdisp_reap_dead(void);
 int64_t vdisp_sys_inject(struct process *caller, const struct vdisp_event *kev, int n);
 int64_t vdisp_sys_status(struct process *caller, struct vdisp_status *out);
 int64_t vdisp_map_fb(struct process *caller, int id);

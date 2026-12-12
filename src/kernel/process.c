@@ -14,8 +14,12 @@
 #include "errno.h"
 #include "syscall.h"
 #include "virtio_blk.h"
+#include "blk_cache.h"
+#include "page_cache.h"
 #include "kmem.h"
 #include <stdint.h>
+
+extern void shm_reap_dead(void) __attribute__((weak));
 
 /* --- debugcon (0xE9) parking diagnostic: opt-in only (unconditional 0xE9
    writes caused ~6,000 QEMU BQL io_exits/s on kernel-thread resumes). --- */
@@ -1685,6 +1689,7 @@ static void group_teardown(struct process *grp, uint64_t code) {
     if (grp->open_fds[i] != -1)
       file_close(grp, i);
   }
+  vdisp_on_process_exit(grp);
 
   flags = spinlock_acquire_irqsave(&proc_lock);
   if (block >= 0)
@@ -4793,6 +4798,7 @@ void process_free(int pid) {
   proc_set_free_locked(p);
   proc_release_mem_locked(p);
   spinlock_release_irqrestore(&proc_lock, flags);
+  vdisp_on_process_exit(p);
 }
 
 /* ---------------------------------------------------------------------------
@@ -5138,6 +5144,7 @@ void process_kill_group_sig(struct process *p, int sig) {
    * release per fd, whichever path wins. */
   for (int i = 0; i < MAX_OPEN_FDS; i++)
     file_close(p, i);
+  vdisp_on_process_exit(p);
   {
     extern void linux_ns_on_exit(struct process *grp) __attribute__((weak));
     if (p && (p->abi_flags & PROC_FLAG_LINUX_ABI) && linux_ns_on_exit)
@@ -8244,6 +8251,9 @@ void start_scheduler(void) {
     vm_arch_restore_kernel();
     /* H8-root: free the roots parked because a CPU was still on them. */
     vm_arch_reap_roots();
+    (void)vdisp_reap_dead();
+    if (shm_reap_dead)
+      shm_reap_dead();
 
     /* Liveness heartbeat: this CPU is alive and idling. */
     cpu_heartbeat_ms[get_cpuid()] = timer_get_ms();
@@ -9281,20 +9291,59 @@ static void copy_cstr(char *dst, uint32_t cap, const char *src) {
   dst[i] = '\0';
 }
 
+void process_get_mem_summary(uint64_t *total_bytes_out,
+                             uint64_t *used_bytes_out,
+                             uint64_t *free_bytes_out,
+                             uint64_t *cached_bytes_out) {
+  /* Reclaim parked zombies, deferred page-table roots, dead virtual displays,
+   * and unattached RMID SHM segments before reading physical frame counters.
+   * Only runs from a live scheduled context with no spinlocks held so EL1
+   * unit tests and lock-ordering invariants stay intact. */
+  if (current_process() != 0 && !lock_audit_in_irq() &&
+      lock_audit_held_depth() == 0) {
+    (void)process_reap_parked_now();
+  }
+
+  uint64_t total_f = (uint64_t)frame_total_count();
+  int used_i = frame_used_count();
+  uint64_t used_f = used_i > 0 ? (uint64_t)used_i : 0;
+  if (used_f > total_f) used_f = total_f;
+
+  uint64_t blk_f = 0;
+  if (blk_cache_is_ready()) {
+    struct blk_cache_stats bcs;
+    bcs.bytes = 0;
+    blk_cache_get_stats(&bcs);
+    blk_f = bcs.bytes / FRAME_SIZE;
+  }
+
+  uint64_t clean_pc_f = 0;
+  if (pcache_is_ready() && !lock_audit_in_irq() &&
+      lock_audit_held_depth() == 0) {
+    struct pcache_stats pcs;
+    pcs.resident_pages = 0;
+    pcs.dirty_pages = 0;
+    pcache_get_stats(&pcs);
+    if (pcs.resident_pages > pcs.dirty_pages)
+      clean_pc_f = pcs.resident_pages - pcs.dirty_pages;
+  }
+
+  uint64_t reclaimable_f = blk_f + clean_pc_f;
+  if (reclaimable_f > used_f)
+    reclaimable_f = used_f;
+  uint64_t active_used_f = used_f - reclaimable_f;
+
+  if (total_bytes_out) *total_bytes_out = total_f * FRAME_SIZE;
+  if (used_bytes_out) *used_bytes_out = active_used_f * FRAME_SIZE;
+  if (free_bytes_out) *free_bytes_out = (total_f - active_used_f) * FRAME_SIZE;
+  if (cached_bytes_out) *cached_bytes_out = reclaimable_f * FRAME_SIZE;
+}
+
 int process_get_sysstat(struct sys_stat *out) {
   if (!out)
     return -EINVAL;
   kmemset(out, 0, sizeof(*out));
   sched_acct_tick();
-
-  /* Reclaim any off-CPU orphaned zombies / dead threads before reading
-   * physical frame counters so killed orphan memory drops out promptly.
-   * Only runs when called from a live scheduled context (not EL1 unit tests). */
-  if (current_process() != 0) {
-    uint64_t rflags = spinlock_acquire_irqsave(&proc_lock);
-    proc_reap_parked_locked();
-    spinlock_release_irqrestore(&proc_lock, rflags);
-  }
 
   out->version = SYSSTAT_VERSION;
   out->uptime_ms = timer_get_ms();
@@ -9305,13 +9354,12 @@ int process_get_sysstat(struct sys_stat *out) {
   out->num_cpus = ncpu;
 
   {
-    uint64_t total_f = (uint64_t)frame_total_count();
-    int used_i = frame_used_count();
-    uint64_t used_f = used_i > 0 ? (uint64_t)used_i : 0;
-    if (used_f > total_f) used_f = total_f;
-    out->mem_total_bytes = total_f * FRAME_SIZE;
-    out->mem_used_bytes = used_f * FRAME_SIZE;
-    out->mem_free_bytes = (total_f - used_f) * FRAME_SIZE;
+    uint64_t cached_bytes = 0;
+    process_get_mem_summary(&out->mem_total_bytes, &out->mem_used_bytes,
+                            &out->mem_free_bytes, &cached_bytes);
+    uint64_t cached_kib = cached_bytes >> 10;
+    out->mem_cached_kib =
+        (cached_kib > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)cached_kib;
   }
 
   uint32_t total_procs = 0;
@@ -10819,6 +10867,9 @@ int process_reap_parked_now(void) {
   int n = proc_reap_parked_locked();
   spinlock_release_irqrestore(&proc_lock, flags);
   vm_arch_reap_roots();
+  n += vdisp_reap_dead();
+  if (shm_reap_dead)
+    shm_reap_dead();
   return n;
 }
 
