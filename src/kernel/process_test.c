@@ -1765,7 +1765,7 @@ static void test_sysstat_abi_and_memory(void) {
   uart_puts("  Running test_sysstat_abi_and_memory...\n");
 
   EXPECT_EQ((int)sizeof(struct sys_proc_stat), 336);
-  EXPECT_EQ((int)sizeof(struct sys_stat), 43144);
+  EXPECT_EQ((int)sizeof(struct sys_stat), 43160);
 
   uint64_t sph = 0;
   int snp = 0;
@@ -2445,13 +2445,33 @@ static void test_sysstat_memory_recovery_and_cache(void) {
     EXPECT_EQ(process_get_sysstat(st), 0);
     EXPECT_EQ((st->mem_cached_kib > 0), 1);
     EXPECT_EQ((st->mem_used_bytes + st->mem_free_bytes == st->mem_total_bytes), 1);
+    /* The block cache is its own category: non-zero after a read and never
+     * larger than the reclaimable cache it belongs to. */
+    EXPECT_EQ((st->mem_blk_cache_bytes > 0), 1);
+    EXPECT_EQ((st->mem_blk_cache_bytes <=
+               (uint64_t)st->mem_cached_kib * 1024ULL), 1);
   }
 
   /* Drain any parked slots before taking baseline. */
   (void)process_reap_parked_now();
   EXPECT_EQ(process_get_sysstat(st), 0);
   uint64_t used_base = st->mem_used_bytes;
+  uint64_t progs_base = st->mem_proc_bytes;
   int free_base = frame_free_count();
+
+  /* mem_proc_bytes is the sum of the per-process resident figures.  The
+   * entry list is capped, so require equality only below the cap. */
+  {
+    uint64_t procs_sum = 0;
+    for (uint32_t i = 0; i < st->proc_count; i++) {
+      if ((st->procs[i].flags & SYSSTAT_PF_KERNEL) == 0)
+        procs_sum += st->procs[i].mem_bytes;
+    }
+    if (st->proc_count < SYSSTAT_MAX_PROCS)
+      EXPECT_EQ((st->mem_proc_bytes == procs_sum), 1);
+    else
+      EXPECT_EQ((st->mem_proc_bytes >= procs_sum), 1);
+  }
 
   /* 2. Process kill memory recovery: allocate & map 64 pages in a v2 process,
    *    verify sysstat mem_used_bytes rises, kill, reap, and verify exact recovery. */
@@ -2472,11 +2492,17 @@ static void test_sysstat_memory_recovery_and_cache(void) {
     }
     EXPECT_EQ(process_get_sysstat(st), 0);
     EXPECT_EQ((st->mem_used_bytes >= used_base + 64ULL * FRAME_SIZE), 1);
+    EXPECT_EQ((st->mem_proc_bytes >= progs_base + 64ULL * FRAME_SIZE), 1);
+    /* Guard against double-counting: 64 mapped pages may add page-table
+     * frames on top, but nothing close to another 64 pages. */
+    EXPECT_EQ((st->mem_proc_bytes <
+               progs_base + 64ULL * FRAME_SIZE + 64ULL * 1024ULL), 1);
 
     EXPECT_EQ(process_signal(pid, HO_SIGKILL), 0);
     (void)process_reap_parked_now();
     EXPECT_EQ(process_get_sysstat(st), 0);
     EXPECT_EQ((st->mem_used_bytes <= used_base), 1);
+    EXPECT_EQ((st->mem_proc_bytes <= progs_base), 1);
     EXPECT_EQ(frame_free_count(), free_base);
   }
 

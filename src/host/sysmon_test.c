@@ -129,6 +129,13 @@ static void init_sample_stat(uint32_t ncpu, uint64_t seq) {
   g_mock_stat.mem_total_bytes = 64ULL * 1024 * 1024;
   g_mock_stat.mem_used_bytes = 24ULL * 1024 * 1024;
   g_mock_stat.mem_free_bytes = 40ULL * 1024 * 1024;
+  /* Memory composition: the process table below sums to 18.6 MiB, the block
+   * cache is 6 MiB of the 8 MiB reclaimable cache (2 MiB clean page cache). */
+  g_mock_stat.mem_proc_bytes = 4ULL * 1024 * 1024 + 64ULL * 1024 +
+                               12ULL * 1024 * 1024 + 512ULL * 1024 +
+                               2ULL * 1024 * 1024;
+  g_mock_stat.mem_blk_cache_bytes = 6ULL * 1024 * 1024;
+  g_mock_stat.mem_cached_kib = 8192u;
 
   uint32_t sum = 0;
   for (uint32_t c = 0; c < ncpu && c < SYSSTAT_MAX_CPUS; c++) {
@@ -199,9 +206,9 @@ static void t_constants_and_abi(void) {
   check_int(SM_SORT_COUNT, 4, "strictly 4 sortable process columns");
   check_int((long)sizeof(struct sys_proc_stat), 336,
             "ABI: sizeof(struct sys_proc_stat) == 336");
-  check_int((long)sizeof(struct sys_stat), 43144,
-            "ABI: sizeof(struct sys_stat) == 43144");
-  check_int(SYSSTAT_VERSION, 1, "ABI: SYSSTAT_VERSION == 1");
+  check_int((long)sizeof(struct sys_stat), 43160,
+            "ABI: sizeof(struct sys_stat) == 43160");
+  check_int(SYSSTAT_VERSION, 2, "ABI: SYSSTAT_VERSION == 2");
   check_int(SYSSTAT_MAX_CPUS, 16, "ABI: SYSSTAT_MAX_CPUS == 16");
   check_int(SYSSTAT_MAX_PROCS, 128, "ABI: SYSSTAT_MAX_PROCS == 128");
 }
@@ -248,6 +255,15 @@ static void t_formatters(void) {
   sm_fmt_mem_bytes(1536ULL * 1024 * 1024, buf, (int)sizeof(buf));
   check_str(buf, "1.5 GB", "mem: 1.5 GiB -> 1.5 GB");
 
+  sm_fmt_mem_short(0, buf, (int)sizeof(buf));
+  check_str(buf, "0B", "mem short: 0 -> 0B");
+  sm_fmt_mem_short(512ULL * 1024, buf, (int)sizeof(buf));
+  check_str(buf, "512K", "mem short: 512 KiB -> 512K");
+  sm_fmt_mem_short(590ULL * 1024 * 1024, buf, (int)sizeof(buf));
+  check_str(buf, "590.0M", "mem short: 590 MiB -> 590.0M");
+  sm_fmt_mem_short(1536ULL * 1024 * 1024, buf, (int)sizeof(buf));
+  check_str(buf, "1.5G", "mem short: 1.5 GiB -> 1.5G");
+
   check_int(sm_mem_pct_x10(0, 0), 0, "mem_pct_x10: 0/0 -> 0");
   check_int(sm_mem_pct_x10(24ULL << 20, 64ULL << 20), 375,
             "mem_pct_x10: 24M/64M -> 375 (37.5%)");
@@ -267,6 +283,116 @@ static void t_formatters(void) {
   sm_fmt_uptime(((uint64_t)(3 * 24 + 12) * 3600 + 34 * 60 + 56) * 1000ULL,
                 buf, (int)sizeof(buf));
   check_str(buf, "3d 12:34:56", "uptime: 3d 12:34:56");
+}
+
+/* ================================================================== */
+/* 2b. Memory composition categories                                   */
+/* ================================================================== */
+
+static void t_mem_categories(void) {
+  printf("--- memory composition categories ---\n");
+  const uint64_t MB = 1024ULL * 1024ULL;
+  struct sys_stat st;
+  memset(&st, 0, sizeof(st));
+  st.mem_total_bytes = 100ULL * MB;
+  st.mem_used_bytes = 40ULL * MB;
+  st.mem_free_bytes = 60ULL * MB;
+  st.mem_proc_bytes = 25ULL * MB;
+  st.mem_cached_kib = 20u * 1024u;
+  st.mem_blk_cache_bytes = 12ULL * MB;
+
+  struct sm_mem_cat mc;
+  sm_mem_cats(&st, &mc);
+  check_int((long)mc.total, (long)(100ULL * MB), "memcat: total preserved");
+  check_int((long)mc.used, (long)(40ULL * MB), "memcat: used preserved");
+  check_int((long)mc.in_use, (long)(60ULL * MB),
+            "memcat: in-use includes reclaimable caches");
+  check_int((long)mc.progs, (long)(25ULL * MB), "memcat: programs = proc sum");
+  check_int((long)mc.other, (long)(15ULL * MB), "memcat: other = used - programs");
+  check_int((long)mc.cached, (long)(20ULL * MB), "memcat: cached from mem_cached_kib");
+  check_int((long)mc.blk, (long)(12ULL * MB), "memcat: block cache reported separately");
+  check_int((long)mc.pcache, (long)(8ULL * MB), "memcat: page cache = cached - blk");
+  check_int((long)mc.free, (long)(40ULL * MB), "memcat: free excludes caches");
+  check_int((long)(mc.progs + mc.other + mc.cached + mc.free), (long)mc.total,
+            "memcat: four categories sum exactly to total");
+  check_int((long)(mc.progs + mc.other), (long)mc.used,
+            "memcat: programs + other == used");
+  check_int((long)(mc.blk + mc.pcache), (long)mc.cached,
+            "memcat: block cache + page cache == cached");
+
+  /* Shared/COW overcount and impossible cache values must clamp, not
+   * overflow the stack past 100% of RAM. */
+  st.mem_proc_bytes = 90ULL * MB;
+  st.mem_cached_kib = 999u * 1024u;
+  st.mem_blk_cache_bytes = 999ULL * MB;
+  sm_mem_cats(&st, &mc);
+  check_int((long)mc.progs, (long)mc.used, "memcat: progs clamp to used");
+  check_int((long)mc.in_use, (long)(100ULL * MB),
+            "memcat: in-use clamps to total");
+  check_int((long)mc.other, 0, "memcat: other clamps to 0");
+  check_int((long)mc.cached, (long)(60ULL * MB), "memcat: cached clamp to free");
+  check_int((long)mc.blk, (long)mc.cached, "memcat: blk clamps to cached");
+  check_int((long)mc.pcache, 0, "memcat: pcache clamps to 0");
+  check_int((long)mc.free, 0, "memcat: free clamps to 0");
+  check_int((long)(mc.progs + mc.other + mc.cached + mc.free), (long)mc.total,
+            "memcat: clamped categories still sum to total");
+
+  /* Defensive: free larger than total-used must be recomputed, not trusted. */
+  st.mem_total_bytes = 64ULL * MB;
+  st.mem_used_bytes = 24ULL * MB;
+  st.mem_free_bytes = 64ULL * MB;
+  st.mem_proc_bytes = 10ULL * MB;
+  st.mem_cached_kib = 8u * 1024u;
+  st.mem_blk_cache_bytes = 6ULL * MB;
+  sm_mem_cats(&st, &mc);
+  check_int((long)mc.free, (long)(32ULL * MB),
+            "memcat: free recomputed when stat is inconsistent");
+  check_int((long)(mc.progs + mc.other + mc.cached + mc.free), (long)mc.total,
+            "memcat: inconsistent stat still sums to total");
+
+  /* No sample / no destination must be no-ops. */
+  sm_mem_cats(0, &mc);
+  check_int((long)mc.total, 0, "memcat: null stat yields zero categories");
+  sm_mem_cats(&st, 0);
+  check(1, "memcat: null destination does not crash");
+
+  /* Numeric detail line keeps both categories named and measured, choosing a
+   * tier that actually fits the available width. */
+  st.mem_total_bytes = 100ULL * MB;
+  st.mem_used_bytes = 40ULL * MB;
+  st.mem_free_bytes = 60ULL * MB;
+  st.mem_proc_bytes = 25ULL * MB;
+  st.mem_cached_kib = 20u * 1024u;
+  st.mem_blk_cache_bytes = 12ULL * MB;
+  sm_mem_cats(&st, &mc);
+  char d[160];
+
+  sm_fmt_mem_detail(&mc, 800, d, (int)sizeof(d));
+  check(strstr(d, "Programs: 25.0 MB") != NULL &&
+            strstr(d, "Block Cache: 12.0 MB") != NULL,
+        "detail: wide tier names programs and block cache with values");
+  check(strstr(d, "System: 15.0 MB") != NULL,
+        "detail: residual category is labelled System");
+  check(strstr(d, "Other:") == NULL, "detail: old Other label is gone");
+  check(sm_strlen(d) * 8 <= 800, "detail: wide tier fits available width");
+
+  sm_fmt_mem_detail(&mc, 400, d, (int)sizeof(d));
+  check(strstr(d, "Progs: 25.0 MB") != NULL &&
+            strstr(d, "Blk Cache: 12.0 MB") != NULL,
+        "detail: medium tier keeps both categories");
+  check(sm_strlen(d) * 8 <= 400, "detail: medium tier fits available width");
+
+  sm_fmt_mem_detail(&mc, 200, d, (int)sizeof(d));
+  check(strstr(d, "P: 25.0 MB") != NULL && strstr(d, "B: 12.0 MB") != NULL,
+        "detail: compact tier keeps both values");
+  check(sm_strlen(d) * 8 <= 200, "detail: compact tier fits available width");
+
+  sm_fmt_mem_detail(&mc, 60, d, (int)sizeof(d));
+  check(strstr(d, "25.0 MB") != NULL, "detail: minimal tier keeps a value");
+  check(sm_strlen(d) * 8 <= 60, "detail: minimal tier fits 60 px");
+
+  check_int(sm_legend_item_w("Programs", "25.0M"), 124,
+            "legend: item width includes swatch, compact label and value");
 }
 
 /* ================================================================== */
@@ -294,7 +420,21 @@ static void t_history_ring(void) {
   check_int(sm_hist_get(sm_hist_total, 0), 1500, "history: total CPU stored");
   check_int(sm_hist_get(sm_hist_cpu[0], 0), 500, "history: core 0 stored");
   check_int(sm_hist_get(sm_hist_cpu[1], 0), 1000, "history: core 1 stored");
-  check_int(sm_hist_get(sm_hist_mem, 0), 375, "history: mem % stored");
+  check_int(sm_hist_get(sm_hist_mem, 0), 500,
+            "history: in-use % stored (includes caches)");
+  {
+    uint32_t want_progs = sm_mem_pct_x10(g_mock_stat.mem_proc_bytes,
+                                         g_mock_stat.mem_total_bytes);
+    uint32_t want_blk = sm_mem_pct_x10(g_mock_stat.mem_blk_cache_bytes,
+                                       g_mock_stat.mem_total_bytes);
+    check_int(sm_hist_get(sm_hist_progs, 0), (long)want_progs,
+              "history: program-RAM category stored");
+    check_int(sm_hist_get(sm_hist_blk, 0), (long)want_blk,
+              "history: block-cache category stored separately");
+    int sum = sm_hist_get(sm_hist_progs, 0) + sm_hist_get(sm_hist_other, 0) +
+              sm_hist_get(sm_hist_blk, 0) + sm_hist_get(sm_hist_pcache, 0);
+    check(sum <= 1000, "history: memory categories never exceed 100% of RAM");
+  }
 
   /* Repeated refresh with same sample_seq must NOT duplicate history. */
   sm_refresh();
@@ -318,10 +458,38 @@ static void t_history_ring(void) {
             "history: per-core ring tracks wraparound accurately");
 }
 
+/* Track the two new category rings across a telemetry tick that changes only
+ * program RAM and the block cache. */
+static void t_mem_history(void) {
+  printf("--- memory category history ---\n");
+  const uint64_t MB = 1024ULL * 1024ULL;
+  reset_env();
+  init_sample_stat(4, 1);
+  sm_refresh();
+  check_int(sm_hist_count, 1, "memhist: first sample pushed");
+
+  g_mock_stat.sample_seq = 2;
+  g_mock_stat.mem_proc_bytes = 8ULL * MB;
+  g_mock_stat.mem_blk_cache_bytes = 2ULL * MB;
+  sm_refresh();
+  check_int(sm_hist_count, 2, "memhist: changed sample_seq pushes a point");
+  check_int(sm_hist_get(sm_hist_progs, sm_hist_count - 1), 125,
+            "memhist: programs ring tracks 8 MB of 64 MB = 125 permille");
+  check_int(sm_hist_get(sm_hist_blk, sm_hist_count - 1), 31,
+            "memhist: block-cache ring tracks 2 MB of 64 MB = 31 permille");
+  check_int(sm_hist_get(sm_hist_pcache, sm_hist_count - 1), 93,
+            "memhist: page-cache ring tracks the remaining 6 MB = 93 permille");
+  check_int(sm_hist_get(sm_hist_other, sm_hist_count - 1), 250,
+            "memhist: other-used ring tracks 16 MB = 250 permille");
+
+  /* A manual refresh with the same seq must not add duplicate points. */
+  sm_refresh();
+  check_int(sm_hist_count, 2, "memhist: unchanged seq does not duplicate");
+}
+
 /* ================================================================== */
 /* 4. Sorting, PID tie-break & selection preservation                  */
 /* ================================================================== */
-
 static void t_sorting_and_selection(void) {
   printf("--- sorting & selection preservation ---\n");
   reset_env();
@@ -739,11 +907,17 @@ static void t_pixel_rendering(void) {
                             SM_COL_CPU_LINE) > 40,
         "pixel: per-core mini-graphs render curves");
   check(count_color_in_rect(buf, W, H, &sm_lay.mem_plot,
-                            SM_COL_MEM_LINE) > 40,
-        "pixel: Memory graph renders purple curve");
+                            SM_COL_PROG_FILL) > 40,
+        "pixel: Memory graph renders the program-RAM band");
+  check(count_color_in_rect(buf, W, H, &sm_lay.mem_plot,
+                            SM_COL_BLK_FILL) > 20,
+        "pixel: Memory graph renders the block-cache band");
   check(count_color_in_rect(buf, W, H, &sm_lay.mem_bar,
-                            SM_COL_MEM_LINE) > 20,
-        "pixel: Memory capacity bar renders purple fill");
+                            SM_COL_PROG_FILL) > 20,
+        "pixel: composition bar renders the program segment");
+  check(count_color_in_rect(buf, W, H, &sm_lay.mem_bar,
+                            SM_COL_BLK_FILL) > 5,
+        "pixel: composition bar renders the block-cache segment");
 
   /* Advancing telemetry changes Performance pixels */
   g_mock_stat.sample_seq = 26;
@@ -761,8 +935,8 @@ static void t_pixel_rendering(void) {
   g_mock_stat.mem_free_bytes = 16ULL * 1024 * 1024;
   g_mock_stat.mem_cached_kib = 8192u; /* 8.0 MB reclaimable cache */
   sm_refresh();
-  check(sm_hist_get(sm_hist_mem, sm_hist_count - 1) == 750u,
-        "pixel: memory spike pushes 75.0% sample into history ring");
+  check_int(sm_hist_get(sm_hist_mem, sm_hist_count - 1) == 875u,
+            1, "pixel: memory spike pushes 87.5% in-use sample into history");
   sm_render_pixels(buf, W, H);
   check(memcmp(copy, buf, npix * sizeof(uint32_t)) != 0,
         "pixel: memory spike + mem_cached_kib visibly updates Memory card");
@@ -773,16 +947,16 @@ static void t_pixel_rendering(void) {
   g_mock_stat.mem_free_bytes = 48ULL * 1024 * 1024;
   g_mock_stat.mem_cached_kib = 8192u;
   sm_refresh();
-  check(sm_hist_get(sm_hist_mem, sm_hist_count - 1) == 250u,
-        "pixel: memory drop after exit pushes 25.0% sample into history ring");
+  check_int(sm_hist_get(sm_hist_mem, sm_hist_count - 1) == 375u,
+            1, "pixel: memory drop pushes 37.5% in-use sample into history");
   sm_render_pixels(buf, W, H);
   check(memcmp(copy, buf, npix * sizeof(uint32_t)) != 0,
         "pixel: memory recovery updates Memory graph and capacity bar");
   int bar_filled = count_color_in_rect(buf, W, H, &sm_lay.mem_bar,
-                                       SM_COL_MEM_LINE);
+                                       SM_COL_PROG_FILL);
   check(bar_filled > 0 &&
             bar_filled < (sm_lay.mem_bar.w * sm_lay.mem_bar.h) / 2,
-        "pixel: capacity bar drops below 50% after memory recovery");
+        "pixel: program segment drops below 50% after memory recovery");
 
   /* Render Processes tab */
   sm_switch_tab(SM_TAB_PROCS);
@@ -830,10 +1004,91 @@ static void t_pixel_rendering(void) {
   free(copy);
 }
 
+/* Each memory category must move the graph on its own: changing only program
+ * RAM resizes the purple band, changing only the block cache resizes the
+ * orange band without disturbing the program band. */
+static void t_mem_category_pixels(void) {
+  printf("--- memory category pixels ---\n");
+  const uint64_t MB = 1024ULL * 1024ULL;
+  const int W = 880, H = 560;
+  size_t npix = (size_t)W * (size_t)H;
+  uint32_t *buf = (uint32_t *)malloc(npix * sizeof(uint32_t));
+  check(buf != NULL, "catpix: allocated frame buffer");
+  if (!buf) return;
+
+  reset_env();
+  init_sample_stat(4, 1);
+  sm_on_geometry(0, 0, W, H);
+  for (uint64_t s = 1; s <= SM_HIST_LEN; s++) {
+    g_mock_stat.sample_seq = s;
+    sm_refresh();
+  }
+  sm_switch_tab(SM_TAB_PERF);
+
+  /* The newest sample sits at the right edge of the plot; a narrow strip there
+   * measures one sample's bands without averaging in 60 s of history. */
+  struct sm_rect strip;
+  strip.x = sm_lay.mem_plot.x + sm_lay.mem_plot.w - 8;
+  strip.y = sm_lay.mem_plot.y + 1;
+  strip.w = 7;
+  strip.h = sm_lay.mem_plot.h - 2;
+
+  sm_render_pixels(buf, W, H);
+  int progs_hi = count_color_in_rect(buf, W, H, &strip, SM_COL_PROG_FILL);
+  int blk_base = count_color_in_rect(buf, W, H, &strip, SM_COL_BLK_FILL);
+  int pcache_base = count_color_in_rect(buf, W, H, &strip, SM_COL_PCACHE_FILL);
+  int bar_progs =
+      count_color_in_rect(buf, W, H, &sm_lay.mem_bar, SM_COL_PROG_FILL);
+  int bar_blk =
+      count_color_in_rect(buf, W, H, &sm_lay.mem_bar, SM_COL_BLK_FILL);
+  check(progs_hi > 100, "catpix: program band visible at 18.6 MB");
+  check(blk_base > 20, "catpix: block-cache band visible at 6 MB");
+  check(pcache_base > 5, "catpix: page-cache band visible at 2 MB");
+  check(bar_progs > 0 && bar_blk > 0,
+        "catpix: composition bar shows both requested categories");
+
+  /* Only program RAM shrinks: its band must shrink while the block-cache
+   * band (which sits at the same cumulative height) is untouched. */
+  g_mock_stat.sample_seq = 61;
+  g_mock_stat.mem_proc_bytes = 6ULL * MB;
+  sm_refresh();
+  g_mock_stat.sample_seq = 62;
+  sm_refresh();
+  sm_render_pixels(buf, W, H);
+  int progs_lo = count_color_in_rect(buf, W, H, &strip, SM_COL_PROG_FILL);
+  int blk_after_progs =
+      count_color_in_rect(buf, W, H, &strip, SM_COL_BLK_FILL);
+  check(progs_lo < progs_hi / 2,
+        "catpix: shrinking program RAM visibly shrinks its band");
+  check_int(blk_after_progs, blk_base,
+            "catpix: block-cache band unchanged when only programs move");
+
+  /* Only the block cache grows (eats the page cache): the orange band must
+   * grow and the tan page-cache band must disappear entirely. */
+  g_mock_stat.sample_seq = 63;
+  g_mock_stat.mem_blk_cache_bytes = 8ULL * MB;
+  sm_refresh();
+  g_mock_stat.sample_seq = 64;
+  sm_refresh();
+  sm_render_pixels(buf, W, H);
+  int blk_new = count_color_in_rect(buf, W, H, &strip, SM_COL_BLK_FILL);
+  int pcache_new =
+      count_color_in_rect(buf, W, H, &strip, SM_COL_PCACHE_FILL);
+  int progs_after_blk =
+      count_color_in_rect(buf, W, H, &strip, SM_COL_PROG_FILL);
+  check(blk_new > blk_base,
+        "catpix: growing block cache visibly grows its band");
+  check_int(pcache_new, 0,
+            "catpix: block-cache growth removes the page-cache band");
+  check_int(progs_after_blk, progs_lo,
+            "catpix: program band unchanged when only the block cache moves");
+
+  free(buf);
+}
+
 /* ================================================================== */
 /* 9. Forked end-to-end wire protocol test                             */
 /* ================================================================== */
-
 static int wait_for_substr(int fd, char *buf, size_t cap, size_t *len,
                            const char *needle, int max_ms) {
   int elapsed = 0;
@@ -945,12 +1200,15 @@ int main(void) {
   printf("=== SysMon Graphical Task Manager Host Tests ===\n");
   t_constants_and_abi();
   t_formatters();
+  t_mem_categories();
   t_history_ring();
+  t_mem_history();
   t_sorting_and_selection();
   t_layout_and_navigation();
   t_end_task_flow();
   t_wire_decoder();
   t_pixel_rendering();
+  t_mem_category_pixels();
   t_wire_end_to_end();
 
   printf("\n=== Summary: %d/%d passed ===\n",

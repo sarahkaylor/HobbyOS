@@ -93,9 +93,18 @@ int main(void) {
         st->mem_total_bytes > 0 &&
         st->mem_used_bytes > 0 &&
         st->mem_used_bytes + st->mem_free_bytes == st->mem_total_bytes);
+  /* v2 categories: program RAM is bounded by active used RAM and the
+   * filesystem block cache is a separate, reclaimable subset of the cache. */
+  check("mem-progs-bounded",
+        st->mem_proc_bytes > 0 && st->mem_proc_bytes <= st->mem_used_bytes);
+  check("mem-blk-cache-bounded",
+        st->mem_blk_cache_bytes > 0 &&
+        st->mem_blk_cache_bytes <= (uint64_t)st->mem_cached_kib * 1024ULL);
   print_val("num_cpus", (long)st->num_cpus);
   print_val("mem_total_mb", (long)(st->mem_total_bytes >> 20));
   print_val("mem_used_mb", (long)(st->mem_used_bytes >> 20));
+  print_val("mem_progs_mb", (long)(st->mem_proc_bytes >> 20));
+  print_val("mem_blk_cache_mb", (long)(st->mem_blk_cache_bytes >> 20));
 
   int my_pid = getpid();
   const struct sys_proc_stat *me = find_pid(st, my_pid);
@@ -111,6 +120,7 @@ int main(void) {
 
   /* 3. Per-process memory accuracy (+4 MiB mmap touch & munmap) */
   uint64_t mem0 = me ? me->mem_bytes : 0;
+  uint64_t progs0 = st->mem_proc_bytes;
   const size_t alloc_sz = 4u * 1024u * 1024u;
   uint8_t *buf = (uint8_t *)mmap(NULL, alloc_sz, PROT_READ | PROT_WRITE,
                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -127,12 +137,21 @@ int main(void) {
           mem1 >= mem0 + (3584ULL * 1024ULL) &&
           mem1 <= mem0 + (5120ULL * 1024ULL));
 
+    /* The category total must track the same growth as the process entry. */
+    uint64_t progs1 = st->mem_proc_bytes;
+    print_val("progs_delta_kb", (long)((int64_t)(progs1 - progs0) / 1024));
+    check("mem-progs-grew-4mb",
+          progs1 >= progs0 + (3584ULL * 1024ULL) &&
+          progs1 <= progs0 + (5120ULL * 1024ULL));
+
     munmap(buf, alloc_sz);
     rc = sysstat(st, sizeof(*st));
     me = find_pid(st, my_pid);
     uint64_t mem2 = (rc == 0 && me) ? me->mem_bytes : 0;
     print_val("mem_after_unmap_kb", (long)(mem2 / 1024));
     check("mem-dropped-after-unmap", mem2 <= mem0 + (256ULL * 1024ULL));
+    check("mem-progs-dropped-after-unmap",
+          st->mem_proc_bytes <= progs0 + (256ULL * 1024ULL));
   }
 
   /* 4. 1-core ~100% workload over a full completed 1s window */

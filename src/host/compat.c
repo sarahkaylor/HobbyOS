@@ -746,6 +746,9 @@ int sysstat(struct sys_stat *out, size_t size) {
   out->mem_total_bytes = 256ULL * 1024 * 1024;
   out->mem_used_bytes = 96ULL * 1024 * 1024;
   out->mem_free_bytes = 160ULL * 1024 * 1024;
+  out->mem_proc_bytes = 14ULL * 1024 * 1024;      /* 8 + 4 + 2 MiB procs */
+  out->mem_blk_cache_bytes = 6ULL * 1024 * 1024;  /* block cache within cached */
+  out->mem_cached_kib = 8192u;                    /* 8 MiB blk + page cache */
   out->proc_count = 3;
   out->total_proc_count = 3;
   out->thread_total_count = 3;

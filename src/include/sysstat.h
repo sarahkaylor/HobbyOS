@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-#define SYSSTAT_VERSION 1u
+#define SYSSTAT_VERSION 2u
 #define SYSSTAT_MAX_CPUS 16u
 #define SYSSTAT_MAX_PROCS 128u
 #define SYSSTAT_NAME_MAX 32u
@@ -38,6 +38,11 @@ struct sys_stat {
   uint64_t mem_total_bytes;
   uint64_t mem_used_bytes;
   uint64_t mem_free_bytes;
+  /* v2 memory composition: the block cache used to be visible only folded
+   * into mem_cached_kib, and per-process RAM only per-entry.  These make the
+   * two categories independently reportable (SysMon graphs/numbers). */
+  uint64_t mem_proc_bytes;      /* resident RAM of user programs (sum of non-kernel procs[].mem_bytes) */
+  uint64_t mem_blk_cache_bytes; /* filesystem block cache frames (reclaimable, <= cached) */
   uint32_t proc_count; /* entries filled in procs[] (<= SYSSTAT_MAX_PROCS) */
   uint32_t total_proc_count; /* total live process groups */
   uint32_t thread_total_count;
@@ -48,7 +53,7 @@ struct sys_stat {
 #ifndef __cplusplus
 _Static_assert(sizeof(struct sys_proc_stat) == 336,
                "struct sys_proc_stat ABI size mismatch");
-_Static_assert(sizeof(struct sys_stat) == 43144,
+_Static_assert(sizeof(struct sys_stat) == 43160,
                "struct sys_stat ABI size mismatch");
 #endif
 

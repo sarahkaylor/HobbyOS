@@ -9294,7 +9294,8 @@ static void copy_cstr(char *dst, uint32_t cap, const char *src) {
 void process_get_mem_summary(uint64_t *total_bytes_out,
                              uint64_t *used_bytes_out,
                              uint64_t *free_bytes_out,
-                             uint64_t *cached_bytes_out) {
+                             uint64_t *cached_bytes_out,
+                             uint64_t *blk_cache_bytes_out) {
   /* Reclaim parked zombies, deferred page-table roots, dead virtual displays,
    * and unattached RMID SHM segments before reading physical frame counters.
    * Only runs from a live scheduled context with no spinlocks held so EL1
@@ -9333,10 +9334,17 @@ void process_get_mem_summary(uint64_t *total_bytes_out,
     reclaimable_f = used_f;
   uint64_t active_used_f = used_f - reclaimable_f;
 
+  /* Partition the reclaimable total so blk + clean page cache == cached even
+   * when the headroom clamp above trimmed it. */
+  uint64_t blk_kept_f = blk_f;
+  if (blk_kept_f > reclaimable_f)
+    blk_kept_f = reclaimable_f;
+
   if (total_bytes_out) *total_bytes_out = total_f * FRAME_SIZE;
   if (used_bytes_out) *used_bytes_out = active_used_f * FRAME_SIZE;
   if (free_bytes_out) *free_bytes_out = (total_f - active_used_f) * FRAME_SIZE;
   if (cached_bytes_out) *cached_bytes_out = reclaimable_f * FRAME_SIZE;
+  if (blk_cache_bytes_out) *blk_cache_bytes_out = blk_kept_f * FRAME_SIZE;
 }
 
 int process_get_sysstat(struct sys_stat *out) {
@@ -9355,8 +9363,10 @@ int process_get_sysstat(struct sys_stat *out) {
 
   {
     uint64_t cached_bytes = 0;
+    uint64_t blk_bytes = 0;
     process_get_mem_summary(&out->mem_total_bytes, &out->mem_used_bytes,
-                            &out->mem_free_bytes, &cached_bytes);
+                            &out->mem_free_bytes, &cached_bytes, &blk_bytes);
+    out->mem_blk_cache_bytes = blk_bytes;
     uint64_t cached_kib = cached_bytes >> 10;
     out->mem_cached_kib =
         (cached_kib > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)cached_kib;
@@ -9365,6 +9375,7 @@ int process_get_sysstat(struct sys_stat *out) {
   uint32_t total_procs = 0;
   uint32_t total_threads = 0;
   uint32_t count = 0;
+  uint64_t proc_mem_bytes = 0;
   uint64_t pflags = spinlock_acquire_irqsave(&proc_lock);
 
   for (int i = 1; i < MAX_PROCESSES; i++) {
@@ -9404,6 +9415,21 @@ int process_get_sysstat(struct sys_stat *out) {
 
     total_procs++;
     total_threads += tcnt;
+
+    uint64_t pmem = 0;
+    uint64_t pvs = 0;
+    if (p->as) {
+      (void)vm_as_mem_stats(p->as, &pmem, &pvs);
+    } else if (p->phys_block_idx >= 0) {
+      pmem = USER_REGION_SIZE;
+      pvs = p->is_kernel_process ? 0 : USER_REGION_SIZE;
+    }
+    /* Sum every live user program, including groups past the procs[] entry
+     * cap, so mem_proc_bytes is the true program-memory total.  Kernel
+     * processes are deliberately excluded: their static regions are kernel
+     * memory and belong to the "other" category, not to programs. */
+    if (!p->is_kernel_process)
+      proc_mem_bytes += pmem;
 
     if (count < SYSSTAT_MAX_PROCS) {
       struct sys_proc_stat *ent = &out->procs[count];
@@ -9445,15 +9471,8 @@ int process_get_sysstat(struct sys_stat *out) {
         ent->exe_path[0] = '\0';
       }
 
-      if (p->as) {
-        (void)vm_as_mem_stats(p->as, &ent->mem_bytes, &ent->mem_vsize_bytes);
-      } else if (p->phys_block_idx >= 0) {
-        ent->mem_bytes = USER_REGION_SIZE;
-        ent->mem_vsize_bytes = p->is_kernel_process ? 0 : USER_REGION_SIZE;
-      } else {
-        ent->mem_bytes = 0;
-        ent->mem_vsize_bytes = 0;
-      }
+      ent->mem_bytes = pmem;
+      ent->mem_vsize_bytes = pvs;
       count++;
     }
   }
@@ -9491,6 +9510,7 @@ int process_get_sysstat(struct sys_stat *out) {
     spinlock_release_irqrestore(&acct_lock, af);
   }
 
+  out->mem_proc_bytes = proc_mem_bytes;
   out->proc_count = count;
   out->total_proc_count = total_procs;
   out->thread_total_count = total_threads;

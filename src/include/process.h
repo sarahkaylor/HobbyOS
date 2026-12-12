@@ -1277,7 +1277,8 @@ int process_sysstat_to_user(struct process *caller, uint64_t user_dst,
 void process_get_mem_summary(uint64_t *total_bytes_out,
                              uint64_t *used_bytes_out,
                              uint64_t *free_bytes_out,
-                             uint64_t *cached_bytes_out);
+                             uint64_t *cached_bytes_out,
+                             uint64_t *blk_cache_bytes_out);
 void process_set_kernel_name(int pid, const char *name);
 void process_set_protected_init(int pid);
 int process_get_protected_init(void);

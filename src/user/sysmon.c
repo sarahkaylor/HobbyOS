@@ -25,8 +25,12 @@
  *        = 50.0%, 1000ms on 2 cores = 200.0%) + 60s scrolling area/line
  *        graph scaled 0..num_cpus*100% with scrolling gridlines.
  *      - Responsive per-core 60s mini-graph grid (supports 1..16 SMP cores).
- *      - Live Memory readout (used/free/total + %) + 60s scrolling area/line
- *        graph + capacity bar, plus uptime and process count.
+ *      - Live Memory readout with separate categories for program RAM and
+ *        the filesystem block cache (plus system/kernel and page cache) in a
+ *        stacked 60s composition graph, a numeric header line, a legend with
+ *        per-category values, and a composition bar.  Autoscaled to the
+ *        window's in-use peak so a small working set stays legible on a large
+ *        machine; the bar keeps the physical-RAM proportions.
  *   2. Processes (Process Details):
  *      - Clean 4-column sortable table: Name, CPU, Memory, Location.
  *      - Row selection (mouse click + Up/Down/PageUp/PageDown/Home/End),
@@ -91,11 +95,19 @@
 #define SM_COL_CPU_GRID     COLOR(0xE6, 0xEE, 0xF8)
 #define SM_COL_CPU_BORDER   COLOR(0x90, 0xB8, 0xE8)
 
-#define SM_COL_MEM_LINE     COLOR(0x7B, 0x1F, 0xA2)
 #define SM_COL_MEM_TEXT     COLOR(0x6A, 0x1B, 0x9A)
 #define SM_COL_MEM_FILL     COLOR(0x8E, 0x24, 0xAA)
 #define SM_COL_MEM_GRID     COLOR(0xF1, 0xE6, 0xF6)
 #define SM_COL_MEM_BORDER   COLOR(0xBA, 0x8F, 0xCE)
+
+/* Memory composition bands. Program RAM is the purple family; the filesystem
+ * block cache is orange so it can never be confused with programs or with the
+ * neutral system/kernel and page-cache bands. */
+#define SM_COL_PROG_FILL    SM_COL_MEM_FILL
+#define SM_COL_OTHER_FILL   COLOR(0xAD, 0xBB, 0xC7) /* kernel & driver RAM */
+#define SM_COL_BLK_FILL     COLOR(0xE8, 0x7A, 0x0F) /* filesystem block cache */
+#define SM_COL_PCACHE_FILL  COLOR(0xF6, 0xCE, 0x96) /* clean page cache */
+#define SM_COL_LEGEND_EDGE  COLOR(0x8C, 0x94, 0x9C)
 
 #define SM_COL_ROW_ALT      COLOR(0xFA, 0xFB, 0xFC)
 #define SM_COL_ROW_HOVER    COLOR(0xF1, 0xF6, 0xFE)
@@ -182,6 +194,11 @@ static int sm_proc_count = 0;              /* valid entries in sm_order */
 static uint16_t sm_hist_total[SM_HIST_LEN];
 static uint16_t sm_hist_cpu[SYSSTAT_MAX_CPUS][SM_HIST_LEN];
 static uint16_t sm_hist_mem[SM_HIST_LEN];
+/* Stacked memory-composition series, each in permille of physical RAM. */
+static uint16_t sm_hist_progs[SM_HIST_LEN];
+static uint16_t sm_hist_other[SM_HIST_LEN];
+static uint16_t sm_hist_blk[SM_HIST_LEN];
+static uint16_t sm_hist_pcache[SM_HIST_LEN];
 static int sm_hist_head = 0;               /* next write slot (0..SM_HIST_LEN-1) */
 static int sm_hist_count = 0;              /* samples stored (0..SM_HIST_LEN) */
 static uint64_t sm_last_seq = 0;           /* last sample_seq pushed to history */
@@ -339,6 +356,59 @@ static uint32_t sm_mem_pct_x10(uint64_t used, uint64_t total) {
   return v > 1000u ? 1000u : v;
 }
 
+/* Physical-memory composition as disjoint categories that always sum to
+ * total.  Programs and the filesystem block cache are reported separately
+ * (graph bands + numeric readouts); "other" is system (kernel/driver) RAM and
+ * "pcache" the clean file page cache, so the stack has no unexplained hole.
+ * mem_free_bytes counts reclaimable cache as free, so the categories are
+ * carved out of the free space in the same order the kernel accounts them. */
+struct sm_mem_cat {
+  uint64_t total;
+  uint64_t used;    /* active, non-reclaimable RAM */
+  uint64_t in_use;  /* used + cached: everything not free */
+  uint64_t progs;   /* resident RAM attributed to processes */
+  uint64_t other;   /* "System" band: used - progs (kernel, stacks, page tables, fb) */
+  uint64_t cached;  /* reclaimable blk + clean page cache */
+  uint64_t blk;     /* filesystem block cache */
+  uint64_t pcache;  /* cached - blk */
+  uint64_t free;    /* truly free (not used, not cached) */
+};
+
+static void sm_mem_cats(const struct sys_stat *st, struct sm_mem_cat *mc) {
+  if (!mc) return;
+  memset(mc, 0, sizeof(*mc));
+  if (!st) return;
+
+  uint64_t total = st->mem_total_bytes;
+  uint64_t used = st->mem_used_bytes;
+  if (used > total) used = total;
+
+  uint64_t freeb = st->mem_free_bytes;
+  if (freeb > total - used) freeb = total - used;
+
+  uint64_t cached = (uint64_t)st->mem_cached_kib * 1024ULL;
+  if (cached > freeb) cached = freeb;
+
+  uint64_t blk = st->mem_blk_cache_bytes;
+  if (blk > cached) blk = cached;
+
+  /* Shared/COW pages can be resident in more than one address space, so the
+   * per-process sum may exceed the active used frames; clamp so the stack
+   * never claims more physical RAM than exists. */
+  uint64_t progs = st->mem_proc_bytes;
+  if (progs > used) progs = used;
+
+  mc->total = total;
+  mc->used = used;
+  mc->in_use = used + cached;
+  mc->progs = progs;
+  mc->other = used - progs;
+  mc->cached = cached;
+  mc->blk = blk;
+  mc->pcache = cached - blk;
+  mc->free = freeb - cached;
+}
+
 /* Format tenths of a core percentage point: 500 -> "50.0%", 2000 -> "200.0%". */
 static int sm_fmt_pct_x10(uint32_t pct_x10, char *out, int cap) {
   if (!out || cap <= 0) return 0;
@@ -392,6 +462,102 @@ static int sm_fmt_mem_bytes(uint64_t bytes, char *out, int cap) {
   n = sm_putc(out, cap, n, '.');
   n = sm_putc(out, cap, n, (char)('0' + (int)frac));
   n = sm_put(out, cap, n, unit);
+  return n;
+}
+
+/* Build the numeric memory line for the card header.  Candidate tiers are
+ * chosen by the pixel width actually available so the two composition
+ * categories are never silently clipped: full labels first, then compact,
+ * then values only. */
+static int sm_fmt_mem_detail(const struct sm_mem_cat *mc, int avail_px,
+                             char *out, int cap) {
+  if (!out || cap <= 0) return 0;
+  out[0] = '\0';
+  if (!mc) return 0;
+
+  char p[24], b[24], o[24], f[24];
+  sm_fmt_mem_bytes(mc->progs, p, (int)sizeof(p));
+  sm_fmt_mem_bytes(mc->blk, b, (int)sizeof(b));
+  sm_fmt_mem_bytes(mc->other, o, (int)sizeof(o));
+  sm_fmt_mem_bytes(mc->free, f, (int)sizeof(f));
+
+  char cand[5][160];
+  int n = 0;
+  n = sm_put(cand[0], (int)sizeof(cand[0]), n, "Programs: ");
+  n = sm_put(cand[0], (int)sizeof(cand[0]), n, p);
+  n = sm_put(cand[0], (int)sizeof(cand[0]), n, "   Block Cache: ");
+  n = sm_put(cand[0], (int)sizeof(cand[0]), n, b);
+  n = sm_put(cand[0], (int)sizeof(cand[0]), n, "   System: ");
+  n = sm_put(cand[0], (int)sizeof(cand[0]), n, o);
+  n = sm_put(cand[0], (int)sizeof(cand[0]), n, "   Free: ");
+  n = sm_put(cand[0], (int)sizeof(cand[0]), n, f);
+
+  n = 0;
+  n = sm_put(cand[1], (int)sizeof(cand[1]), n, "Programs: ");
+  n = sm_put(cand[1], (int)sizeof(cand[1]), n, p);
+  n = sm_put(cand[1], (int)sizeof(cand[1]), n, "   Block Cache: ");
+  n = sm_put(cand[1], (int)sizeof(cand[1]), n, b);
+  n = sm_put(cand[1], (int)sizeof(cand[1]), n, "   Free: ");
+  n = sm_put(cand[1], (int)sizeof(cand[1]), n, f);
+
+  n = 0;
+  n = sm_put(cand[2], (int)sizeof(cand[2]), n, "Progs: ");
+  n = sm_put(cand[2], (int)sizeof(cand[2]), n, p);
+  n = sm_put(cand[2], (int)sizeof(cand[2]), n, "   Blk Cache: ");
+  n = sm_put(cand[2], (int)sizeof(cand[2]), n, b);
+
+  n = 0;
+  n = sm_put(cand[3], (int)sizeof(cand[3]), n, "P: ");
+  n = sm_put(cand[3], (int)sizeof(cand[3]), n, p);
+  n = sm_put(cand[3], (int)sizeof(cand[3]), n, "  B: ");
+  n = sm_put(cand[3], (int)sizeof(cand[3]), n, b);
+
+  n = 0;
+  n = sm_put(cand[4], (int)sizeof(cand[4]), n, p);
+
+  for (int i = 0; i < 5; i++) {
+    if (i == 4 || sm_strlen(cand[i]) * 8 <= avail_px) {
+      sm_copy_str(out, cap, cand[i]);
+      return sm_strlen(out);
+    }
+  }
+  return 0;
+}
+
+/* Compact form for the graph legend ("590.0M", "15.1G"): same values as
+ * sm_fmt_mem_bytes, one unit letter, so four categories fit above the plot. */
+static int sm_fmt_mem_short(uint64_t bytes, char *out, int cap) {
+  if (!out || cap <= 0) return 0;
+  out[0] = '\0';
+  int n = 0;
+  const uint64_t KB = 1024ULL;
+  const uint64_t MB = 1024ULL * 1024ULL;
+  const uint64_t GB = 1024ULL * 1024ULL * 1024ULL;
+
+  if (bytes < KB) {
+    n = sm_put_u64(out, cap, n, bytes);
+    n = sm_putc(out, cap, n, 'B');
+    return n;
+  }
+  if (bytes < MB) {
+    uint64_t kb = (bytes + KB / 2ULL) / KB;
+    n = sm_put_u64(out, cap, n, kb);
+    n = sm_putc(out, cap, n, 'K');
+    return n;
+  }
+  uint64_t base = (bytes < GB) ? MB : GB;
+  char unit = (bytes < GB) ? 'M' : 'G';
+  uint64_t whole = bytes / base;
+  uint64_t rem = bytes % base;
+  uint64_t frac = (rem * 10ULL + base / 2ULL) / base;
+  if (frac >= 10ULL) {
+    whole++;
+    frac = 0;
+  }
+  n = sm_put_u64(out, cap, n, whole);
+  n = sm_putc(out, cap, n, '.');
+  n = sm_putc(out, cap, n, (char)('0' + (int)frac));
+  n = sm_putc(out, cap, n, unit);
   return n;
 }
 
@@ -574,13 +740,25 @@ static void sm_set_sort(int col, int toggle_if_same) {
 }
 
 static void sm_hist_push(uint32_t total_pct_x10, const uint32_t *per_cpu,
-                         uint32_t num_cpus, uint32_t mem_pct_x10) {
+                         uint32_t num_cpus, uint32_t mem_pct_x10,
+                         const struct sm_mem_cat *mc) {
   int idx = sm_hist_head;
   uint32_t max_total = (uint32_t)SYSSTAT_MAX_CPUS * 1000u;
   if (total_pct_x10 > max_total) total_pct_x10 = max_total;
   sm_hist_total[idx] = (uint16_t)total_pct_x10;
   if (mem_pct_x10 > 1000u) mem_pct_x10 = 1000u;
   sm_hist_mem[idx] = (uint16_t)mem_pct_x10;
+  if (mc) {
+    sm_hist_progs[idx] = (uint16_t)sm_mem_pct_x10(mc->progs, mc->total);
+    sm_hist_other[idx] = (uint16_t)sm_mem_pct_x10(mc->other, mc->total);
+    sm_hist_blk[idx] = (uint16_t)sm_mem_pct_x10(mc->blk, mc->total);
+    sm_hist_pcache[idx] = (uint16_t)sm_mem_pct_x10(mc->pcache, mc->total);
+  } else {
+    sm_hist_progs[idx] = 0;
+    sm_hist_other[idx] = 0;
+    sm_hist_blk[idx] = 0;
+    sm_hist_pcache[idx] = 0;
+  }
   for (uint32_t c = 0; c < SYSSTAT_MAX_CPUS; c++) {
     uint32_t v = (per_cpu && c < num_cpus) ? per_cpu[c] : 0u;
     if (v > 1000u) v = 1000u;
@@ -618,10 +796,11 @@ static void sm_apply_stat(const struct sys_stat *st) {
    * sample_seq has advanced (manual refreshes never duplicate points). */
   if (sm_stat->cpu_window_valid != 0 &&
       (!sm_have_seq || sm_stat->sample_seq != sm_last_seq)) {
-    uint32_t mem_x10 = sm_mem_pct_x10(sm_stat->mem_used_bytes,
-                                      sm_stat->mem_total_bytes);
+    struct sm_mem_cat mc;
+    sm_mem_cats(sm_stat, &mc);
+    uint32_t mem_x10 = sm_mem_pct_x10(mc.in_use, mc.total);
     sm_hist_push(sm_stat->total_cpu_pct_x10, sm_stat->cpu_pct_x10,
-                 sm_online_cpus(), mem_x10);
+                 sm_online_cpus(), mem_x10, &mc);
     sm_last_seq = sm_stat->sample_seq;
     sm_have_seq = 1;
   }
@@ -1239,6 +1418,178 @@ static void sm_draw_area_graph(struct sm_canvas *c, const struct sm_rect *r,
   sm_draw_rect(c, r->x, r->y, r->w, r->h, border_col);
 }
 
+/* Stacked (composition) area graph: each series is permille of `max_val` and
+ * the bands are drawn bottom-up in the order given, so ring 0 hugs the
+ * baseline and the unfilled remainder reads as free RAM.  Values interpolate
+ * between adjacent samples exactly like sm_draw_area_graph's polyline. */
+static void sm_draw_stacked_graph(struct sm_canvas *c, const struct sm_rect *r,
+                                  uint16_t *const *rings,
+                                  const uint32_t *fill, int nbands,
+                                  uint32_t max_val, uint32_t grid_col,
+                                  uint32_t border_col, uint64_t seq) {
+  if (!r || r->w < 6 || r->h < 6 || !rings || nbands <= 0) return;
+
+  sm_fill_rect(c, r->x, r->y, r->w, r->h, THEME_SURFACE);
+
+  struct sm_rect inner = { r->x + 1, r->y + 1, r->w - 2, r->h - 2 };
+  if (inner.w <= 1 || inner.h <= 1) {
+    sm_draw_rect(c, r->x, r->y, r->w, r->h, border_col);
+    return;
+  }
+
+  for (int i = 1; i < 4; i++) {
+    int gy = inner.y + (inner.h * i) / 4;
+    sm_draw_hline(c, inner.x, gy, inner.w, grid_col);
+  }
+  {
+    int shift = (int)(seq % 10ULL);
+    for (int g = 0; g <= 6; g++) {
+      int sec = g * 10 - shift;
+      if (sec <= 0 || sec >= SM_HIST_LEN - 1) continue;
+      int gx = inner.x + (sec * (inner.w - 1)) / (SM_HIST_LEN - 1);
+      if (gx > inner.x && gx < inner.x + inner.w - 1)
+        sm_draw_vline(c, gx, inner.y, inner.h, grid_col);
+    }
+  }
+
+  int n = sm_hist_count;
+  if (n > SM_HIST_LEN) n = SM_HIST_LEN;
+
+  /* max_val == 0 means autoscale: use the tallest in-use total in the
+   * visible window so a 1 GB working set is not a 4-pixel sliver on a
+   * 16 GB machine.  The bands stay proportional and their growth over the
+   * minute remains visible relative to that peak. */
+  uint32_t scale = max_val;
+  if (scale == 0 || scale > 1000u) {
+    uint32_t peak = 0;
+    for (int i = 0; i < n; i++) {
+      uint32_t sum = 0;
+      for (int b = 0; b < nbands; b++) sum += sm_hist_get(rings[b], i);
+      if (sum > peak) peak = sum;
+    }
+    if (peak < 10u) peak = 10u;
+    scale = peak;
+  }
+
+  if (n > 0) {
+    int span = inner.h - 2;
+    int bottom = inner.y + inner.h - 1;
+    int span_x = inner.w - 1;
+    int oldest = SM_HIST_LEN - n;
+    int x_first, x_last;
+    if (n == 1) {
+      x_first = inner.x + inner.w - 4;
+      if (x_first < inner.x) x_first = inner.x;
+    } else {
+      x_first = inner.x + (oldest * span_x) / (SM_HIST_LEN - 1);
+    }
+    x_last = inner.x + inner.w - 1;
+
+    for (int x = x_first; x <= x_last; x++) {
+      int i0 = 0, i1 = 0, t = 0, den = 1;
+      if (n > 1 && span_x > 0) {
+        int rel = ((x - inner.x) * (SM_HIST_LEN - 1)) / span_x - oldest;
+        if (rel < 0) rel = 0;
+        if (rel > n - 1) rel = n - 1;
+        i0 = rel;
+        i1 = (rel + 1 < n) ? rel + 1 : rel;
+        int x0 = inner.x + ((oldest + i0) * span_x) / (SM_HIST_LEN - 1);
+        int x1 = inner.x + ((oldest + i1) * span_x) / (SM_HIST_LEN - 1);
+        if (x1 > x0) {
+          t = x - x0;
+          den = x1 - x0;
+        }
+      }
+
+      uint32_t cum_prev = 0;
+      for (int b = 0; b < nbands; b++) {
+        int64_t v0 = sm_hist_get(rings[b], i0);
+        int64_t v1 = sm_hist_get(rings[b], i1);
+        int64_t v = v0 + ((v1 - v0) * (int64_t)t) / (int64_t)den;
+        if (v < 0) v = 0;
+        uint32_t cum = cum_prev + (uint32_t)v;
+        if (cum > scale) cum = scale;
+        if (cum > cum_prev) {
+          int ytop =
+              bottom - (int)(((uint64_t)cum * (uint64_t)span) / scale);
+          int ybot =
+              bottom - (int)(((uint64_t)cum_prev * (uint64_t)span) / scale);
+          if (ybot > ytop) sm_fill_rect(c, x, ytop, 1, ybot - ytop, fill[b]);
+        }
+        cum_prev = cum;
+      }
+    }
+  }
+
+  sm_draw_rect(c, r->x, r->y, r->w, r->h, border_col);
+}
+
+/* Width in pixels of a legend swatch + "label value" text item. */
+static int sm_legend_item_w(const char *label, const char *val) {
+  return 12 + (sm_strlen(label) + 1 + sm_strlen(val)) * 8;
+}
+
+/* Legend above the memory graph: colour swatch + numeric value per category.
+ * Items are dropped right-to-left when the tile is too narrow; the header
+ * detail line always keeps both values visible in compact form. */
+static void sm_draw_mem_legend(struct sm_canvas *c, const struct sm_rect *plot,
+                               const struct sm_mem_cat *mc) {
+  if (!plot || !mc || plot->w < 160) return;
+  int ly = plot->y - 11;
+  int right = plot->x + plot->w;
+
+  char t[24], iu[24];
+  sm_fmt_mem_bytes(mc->total, t, (int)sizeof(t));
+  sm_fmt_mem_bytes(mc->in_use, iu, (int)sizeof(iu));
+  char scale[64];
+  int sn = 0;
+  scale[0] = '\0';
+  sn = sm_put(scale, (int)sizeof(scale), sn, "In use ");
+  sn = sm_put(scale, (int)sizeof(scale), sn, iu);
+  sn = sm_put(scale, (int)sizeof(scale), sn, " of ");
+  sn = sm_put(scale, (int)sizeof(scale), sn, t);
+  int scale_x = right - sm_strlen(scale) * 8;
+  if (scale_x < plot->x + 8) scale_x = plot->x + 8;
+
+  char p[24], b[24], o[24], pc[24];
+  sm_fmt_mem_short(mc->progs, p, (int)sizeof(p));
+  sm_fmt_mem_short(mc->blk, b, (int)sizeof(b));
+  sm_fmt_mem_short(mc->other, o, (int)sizeof(o));
+  sm_fmt_mem_short(mc->pcache, pc, (int)sizeof(pc));
+
+  static const char *const labels[4] = { "Programs", "Block Cache",
+                                         "Page Cache", "System" };
+  const char *vals[4];
+  uint32_t cols[4];
+  vals[0] = p;
+  vals[1] = b;
+  vals[2] = pc;
+  vals[3] = o;
+  cols[0] = SM_COL_PROG_FILL;
+  cols[1] = SM_COL_BLK_FILL;
+  cols[2] = SM_COL_PCACHE_FILL;
+  cols[3] = SM_COL_OTHER_FILL;
+
+  int x = plot->x;
+  int limit = scale_x - 16;
+  for (int i = 0; i < 4; i++) {
+    int w = sm_legend_item_w(labels[i], vals[i]);
+    if (x + w > limit) break;
+    sm_fill_rect(c, x, ly, 8, 8, cols[i]);
+    sm_draw_rect(c, x, ly, 8, 8, SM_COL_LEGEND_EDGE);
+    char item[64];
+    int n = 0;
+    item[0] = '\0';
+    n = sm_put(item, (int)sizeof(item), n, labels[i]);
+    n = sm_putc(item, (int)sizeof(item), n, ' ');
+    n = sm_put(item, (int)sizeof(item), n, vals[i]);
+    sm_draw_text(c, x + 12, ly, item, x + w, THEME_TEXT_SUB, 1);
+    x += w + 14;
+  }
+
+  sm_draw_text(c, scale_x, ly, scale, right, THEME_TEXT_SUB, 1);
+}
+
 static void sm_draw_button(struct sm_canvas *c, const struct sm_rect *r,
                            const char *label, uint32_t bg, uint32_t border,
                            uint32_t fg) {
@@ -1322,8 +1673,9 @@ static void sm_render_topbar(struct sm_canvas *c, const struct sm_layout *L) {
     if (pill_right - pill_left >= 200) {
       char summary[80];
       char cp[16], mp[16];
-      uint32_t mem_x10 = sm_mem_pct_x10(sm_stat->mem_used_bytes,
-                                        sm_stat->mem_total_bytes);
+      struct sm_mem_cat pmc;
+      sm_mem_cats(sm_stat, &pmc);
+      uint32_t mem_x10 = sm_mem_pct_x10(pmc.in_use, pmc.total);
       sm_fmt_pct_x10(sm_stat->total_cpu_pct_x10, cp, (int)sizeof(cp));
       sm_fmt_pct_x10(mem_x10, mp, (int)sizeof(mp));
       int n = 0;
@@ -1347,13 +1699,9 @@ static void sm_render_perf(struct sm_canvas *c, const struct sm_layout *L) {
   uint32_t total_cpu_x10 = (sm_have_stat && sm_stat) ? sm_stat->total_cpu_pct_x10 : 0;
   uint64_t uptime_ms = (sm_have_stat && sm_stat) ? sm_stat->uptime_ms : 0;
   uint32_t total_procs = (sm_have_stat && sm_stat) ? sm_stat->total_proc_count : 0;
-  uint64_t mem_total = (sm_have_stat && sm_stat) ? sm_stat->mem_total_bytes : 0;
-  uint64_t mem_used = (sm_have_stat && sm_stat) ? sm_stat->mem_used_bytes : 0;
-  uint64_t mem_free = (sm_have_stat && sm_stat) ? sm_stat->mem_free_bytes : 0;
-  uint64_t mem_cached = (sm_have_stat && sm_stat)
-                            ? ((uint64_t)sm_stat->mem_cached_kib * 1024ULL)
-                            : 0;
-  uint32_t mem_x10 = sm_mem_pct_x10(mem_used, mem_total);
+  struct sm_mem_cat mc;
+  sm_mem_cats((sm_have_stat && sm_stat) ? sm_stat : 0, &mc);
+  uint32_t mem_x10 = sm_mem_pct_x10(mc.in_use, mc.total);
   uint64_t seq = (sm_have_stat && sm_stat) ? sm_stat->sample_seq : 0;
 
   /* ---- CPU Card ---- */
@@ -1500,58 +1848,60 @@ static void sm_render_perf(struct sm_canvas *c, const struct sm_layout *L) {
     sm_fmt_pct_x10(mem_x10, mp_s, (int)sizeof(mp_s));
     pen = sm_draw_text(c, pen + 12, hy, mp_s, hright, SM_COL_MEM_TEXT, 2);
 
-    char u_s[24], f_s[24], t_s[24], c_s[24];
-    sm_fmt_mem_bytes(mem_used, u_s, (int)sizeof(u_s));
-    sm_fmt_mem_bytes(mem_free, f_s, (int)sizeof(f_s));
-    sm_fmt_mem_bytes(mem_total, t_s, (int)sizeof(t_s));
-    sm_fmt_mem_bytes(mem_cached, c_s, (int)sizeof(c_s));
-
-    char detail[128];
-    int dn = 0;
-    detail[0] = '\0';
-    if (mem_cached > 0 && hright - pen >= 420) {
-      dn = sm_put(detail, (int)sizeof(detail), dn, "Used: ");
-      dn = sm_put(detail, (int)sizeof(detail), dn, u_s);
-      dn = sm_put(detail, (int)sizeof(detail), dn, "   Cache: ");
-      dn = sm_put(detail, (int)sizeof(detail), dn, c_s);
-      dn = sm_put(detail, (int)sizeof(detail), dn, "   Free: ");
-      dn = sm_put(detail, (int)sizeof(detail), dn, f_s);
-      dn = sm_put(detail, (int)sizeof(detail), dn, "   Total: ");
-      dn = sm_put(detail, (int)sizeof(detail), dn, t_s);
-    } else if (hright - pen >= 320) {
-      dn = sm_put(detail, (int)sizeof(detail), dn, "Used: ");
-      dn = sm_put(detail, (int)sizeof(detail), dn, u_s);
-      dn = sm_put(detail, (int)sizeof(detail), dn, "   Free: ");
-      dn = sm_put(detail, (int)sizeof(detail), dn, f_s);
-      dn = sm_put(detail, (int)sizeof(detail), dn, "   Total: ");
-      dn = sm_put(detail, (int)sizeof(detail), dn, t_s);
-    } else {
-      dn = sm_put(detail, (int)sizeof(detail), dn, u_s);
-      dn = sm_put(detail, (int)sizeof(detail), dn, " / ");
-      dn = sm_put(detail, (int)sizeof(detail), dn, t_s);
-    }
-    sm_draw_text_right(c, hright, hy + 6, detail, pen + 8, THEME_TEXT_SUB, 1);
+    /* Numeric category readout: programs and the filesystem block cache are
+     * always named (compactly on narrow tiles) instead of being folded into
+     * one "Cache" figure. */
+    char detail[160];
+    sm_fmt_mem_detail(&mc, hright - (pen + 8), detail, (int)sizeof(detail));
+    if (detail[0] != '\0')
+      sm_draw_text_right(c, hright, hy + 6, detail, pen + 8, THEME_TEXT_SUB, 1);
   }
 
   {
-    int ly = L->mem_plot.y - 11;
-    sm_draw_text(c, L->mem_plot.x, ly, "Memory Utilization",
-                 L->mem_plot.x + L->mem_plot.w - 40, THEME_TEXT_SUB, 1);
-    sm_draw_text_right(c, L->mem_plot.x + L->mem_plot.w, ly, "100%",
-                       L->mem_plot.x, THEME_TEXT_SUB, 1);
+    sm_draw_mem_legend(c, &L->mem_plot, &mc);
 
-    sm_draw_area_graph(c, &L->mem_plot, sm_hist_mem, sm_hist_count, 1000u,
-                       SM_COL_MEM_LINE, SM_COL_MEM_FILL, SM_COL_MEM_GRID,
-                       SM_COL_MEM_BORDER, 4, 6, seq);
+    /* Stacked in-use composition: programs (purple) | system (slate) |
+     * clean page cache (tan) | filesystem block cache (orange).  Autoscaled
+     * to the window peak; the composition bar keeps physical proportions. */
+    uint16_t *rings[4];
+    uint32_t fills[4];
+    rings[0] = sm_hist_progs;
+    rings[1] = sm_hist_other;
+    rings[2] = sm_hist_pcache;
+    rings[3] = sm_hist_blk;
+    fills[0] = SM_COL_PROG_FILL;
+    fills[1] = SM_COL_OTHER_FILL;
+    fills[2] = SM_COL_PCACHE_FILL;
+    fills[3] = SM_COL_BLK_FILL;
+    sm_draw_stacked_graph(c, &L->mem_plot, rings, fills, 4, 0u,
+                          SM_COL_MEM_GRID, SM_COL_MEM_BORDER, seq);
 
-    /* Capacity progress bar below the memory graph */
+    /* Composition bar below the graph: same categories, exact proportions. */
     sm_fill_rect(c, L->mem_bar.x, L->mem_bar.y, L->mem_bar.w, L->mem_bar.h,
                  SM_COL_BAR_TRACK);
-    int fill_w = (int)(((uint64_t)L->mem_bar.w * (uint64_t)mem_x10) / 1000ULL);
-    if (fill_w > L->mem_bar.w) fill_w = L->mem_bar.w;
-    if (fill_w > 0) {
-      sm_fill_rect(c, L->mem_bar.x, L->mem_bar.y, fill_w, L->mem_bar.h,
-                   SM_COL_MEM_LINE);
+    {
+      uint64_t segs[4];
+      uint32_t seg_cols[4];
+      segs[0] = mc.progs;
+      segs[1] = mc.other;
+      segs[2] = mc.pcache;
+      segs[3] = mc.blk;
+      seg_cols[0] = SM_COL_PROG_FILL;
+      seg_cols[1] = SM_COL_OTHER_FILL;
+      seg_cols[2] = SM_COL_PCACHE_FILL;
+      seg_cols[3] = SM_COL_BLK_FILL;
+      uint64_t acc = 0;
+      for (int i = 0; i < 4 && mc.total > 0; i++) {
+        int x0 = L->mem_bar.x +
+                 (int)((acc * (uint64_t)L->mem_bar.w) / mc.total);
+        acc += segs[i];
+        if (acc > mc.total) acc = mc.total;
+        int x1 = L->mem_bar.x +
+                 (int)((acc * (uint64_t)L->mem_bar.w) / mc.total);
+        if (x1 > x0)
+          sm_fill_rect(c, x0, L->mem_bar.y, x1 - x0, L->mem_bar.h,
+                       seg_cols[i]);
+      }
     }
     sm_draw_rect(c, L->mem_bar.x, L->mem_bar.y, L->mem_bar.w, L->mem_bar.h,
                  THEME_OUTLINE);
@@ -2406,6 +2756,10 @@ static void sm_reset_state(void) {
   memset(sm_hist_total, 0, sizeof(sm_hist_total));
   memset(sm_hist_cpu, 0, sizeof(sm_hist_cpu));
   memset(sm_hist_mem, 0, sizeof(sm_hist_mem));
+  memset(sm_hist_progs, 0, sizeof(sm_hist_progs));
+  memset(sm_hist_other, 0, sizeof(sm_hist_other));
+  memset(sm_hist_blk, 0, sizeof(sm_hist_blk));
+  memset(sm_hist_pcache, 0, sizeof(sm_hist_pcache));
   sm_hist_head = 0;
   sm_hist_count = 0;
   sm_last_seq = 0;
