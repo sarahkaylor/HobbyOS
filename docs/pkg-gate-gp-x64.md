@@ -267,9 +267,31 @@ still ends at the top of the slice.
 |---|---|---|
 | `gate_gp_x64.sh --prog pipes --iters 50 --smp 1` | **2 / 2** | **6 / 6** |
 | field (`gate_p0_x64.sh`, docs/pkg-gate-x64.md B1) | 4 / 6 | — |
-| `--prog io --iters 60 --smp 1` (no SIGPIPE) | **1 / 1** | — |
+| `--prog io --iters 60 --smp 1` (no SIGPIPE) | **1 / 1** | **1 / 1** |
 | `--prog churn --iters 200 --smp 1` (no dpkg I/O) | 0 / 1 | — |
 | `--prog pipes --iters 3 --smp 4` | 0 / 1 | — |
+
+### 6c. Integrator re-verification (merged `pkg/apt-repo`, not the lane's tree)
+
+Done by the integrating session after `git merge pkg/fix-gp` (`04f5017c`), on a
+linuxci builder tree whose three touched kernel files were sha256-verified against
+the merged worktree before building:
+
+| check | result |
+|---|---|
+| `gate_gp_x64.sh --prog pipes --iters 50 --smp 1` | **2 / 2 PASS**, `panic=no rip=none` |
+| `--prog io --iters 60 --smp 1` (the **no-SIGPIPE** config that was red 1/1 pre-fix) | **1 / 1 PASS**, `panic=no rip=none`, no `[SCHED-STACK] OVERLAP` |
+| x64 unit tier on the merged tree | **548 run / 0 failed / `UNIT TESTS PASSED`** |
+| `make ARCH=arm MODE=unit_tests hobbyos.elf` on macOS | **RC=0** |
+
+The `io` row matters most: it is the configuration that reproduced the fault with
+no early-closing pipes at all, so its green is evidence for the *mechanism* rather
+than for the SIGPIPE load generator.
+
+Builder note hit during this verification: a live `GNUPGHOME` inside the tree
+(`tools/pkg/keys/gnupg`) breaks `make disk.img` — `selfhost-src-tar: entry count
+mismatch: tar=2467 tree=2472`, because tar skips the gpg-agent socket. Recorded in
+`docs/pkg-toolchain.md` §8.
 
 ## 7. What is proven, what is still inferred, what is not fixed
 
