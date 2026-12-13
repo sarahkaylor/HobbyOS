@@ -1,0 +1,40 @@
+# hobbyos-base - the package-level identity of a HobbyOS generation.
+# Plan: docs/pkg-repo-plan.md section 2.4 / section 7. Architecture: all.
+name = "hobbyos-base"
+version = "1.0.0-1"
+arch = "all"
+component = "main"
+section = "admin"
+priority = "optional"
+provides = ["hobbyos-runtime (= 1)"]
+description = """HobbyOS base system marker
+ Ships /etc/hobbyos-release, the runtime generation marker and the
+ package-level identity of a HobbyOS generation. Every native package
+ depends on this package; it contains no executables.
+"""
+files = [
+  { dest = "/etc/hobbyos-release", mode = "0644", text = """NAME="HobbyOS"
+VERSION="1.0"
+VERSION_ID="1.0"
+PRETTY_NAME="HobbyOS 1.0"
+ID=hobbyos
+HOME_URL="https://hobbyos.local/"
+PACKAGE_FORMAT="deb"
+PACKAGE_ARCH_HINT="native .BIN under / and /APPS, /GAMES"
+""" },
+  { dest = "/var/lib/hobbyos/runtime-generation", mode = "0644", text = "1\n" },
+  { dest = "/usr/share/doc/hobbyos-base/README", mode = "0644", text = """hobbyos-base
+============
+
+This package marks a HobbyOS generation. `Provides: hobbyos-runtime (= 1)`
+lets other packages depend on the OS generation without depending on a file.
+
+Installed files:
+
+  /etc/hobbyos-release                  os-release(5) style identity
+  /var/lib/hobbyos/runtime-generation   integer generation marker
+
+The package deliberately ships no executables: the kernel and the desktop
+runtime are part of the OS image, not of the archive.
+""" },
+]

@@ -1,0 +1,31 @@
+# hobbyos-browser - the native HobbyOS browser (WebKit payload).
+# Plan: docs/pkg-repo-plan.md section 2.2 (the 'hobbyos' component holds the
+# bigger optional ports: browser, JDK, Steam helper) and section 7.
+#
+# The browser binary is produced by the WebKit/browser lane, not by the default
+# OS makefile: build that payload first, or pass --allow-missing to skip this
+# package while packaging the rest of the archive.
+name = "hobbyos-browser"
+version = "1.0.0-1"
+arch = ["arm64", "amd64"]
+component = "hobbyos"
+section = "web"
+priority = "optional"
+depends = ["hobbyos-base (>= 1.0)", "hobbyos-gui (>= 1.0)"]
+description = """HobbyOS native web browser
+ The WebKit-based HobbyOS browser as a flat .BIN image installed under
+ /APPS. Kept in the optional 'hobbyos' component because it is the largest
+ single payload in the archive; a minimal system can live on 'main' alone.
+"""
+files = [
+  { src = "$OBJ_DIR/browser.bin", dest = "/APPS/BROWSER.BIN", mode = "0755" },
+  { dest = "/usr/share/doc/hobbyos-browser/README", mode = "0644", text = """hobbyos-browser
+===============
+
+Installs /APPS/BROWSER.BIN, the native HobbyOS browser (WebKit payload).
+
+The browser needs the HobbyOS window runtime (`hobbyos-gui`, provided by the
+OS image) and the base runtime marker (`hobbyos-base`). Networking is supplied
+by the kernel's TCP/IP stack; no Linux-ABI libraries are required.
+""" },
+]

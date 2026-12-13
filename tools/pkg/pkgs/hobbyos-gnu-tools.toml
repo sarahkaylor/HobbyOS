@@ -1,0 +1,26 @@
+# hobbyos-gnu-tools - native CLI bundle for the HobbyOS shell, installed at /.
+# Plan: docs/pkg-repo-plan.md section 7 (native CLI bundle).
+name = "hobbyos-gnu-tools"
+version = "1.0.0-1"
+arch = ["arm64", "amd64"]
+component = "main"
+section = "utils"
+priority = "optional"
+depends = ["hobbyos-base (>= 1.0)"]
+description = """GNU text utilities built natively for HobbyOS
+ wc, head, tail, cut, tr, paste, fold, nl, comm and tsort as flat .BIN
+ images installed at the HobbyOS root, where the shell's PATH looks for
+ them. These are the native implementations, not Linux-ABI binaries.
+"""
+files = [
+  { src = "$OBJ_DIR/comm.bin", dest = "/COMM.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/cut.bin", dest = "/CUT.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/fold.bin", dest = "/FOLD.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/head.bin", dest = "/HEAD.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/nl.bin", dest = "/NL.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/paste.bin", dest = "/PASTE.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/tail.bin", dest = "/TAIL.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/tr.bin", dest = "/TR.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/tsort.bin", dest = "/TSORT.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/wc.bin", dest = "/WC.BIN", mode = "0755" },
+]

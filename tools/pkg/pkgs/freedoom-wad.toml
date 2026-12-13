@@ -1,0 +1,32 @@
+# freedoom-wad - freely redistributable Doom game data (Freedoom Phase 1).
+# Plan: docs/pkg-repo-plan.md section 7 (split app + data).
+#
+# The IWAD is not vendored in git: place Freedoom Phase 1 (freedoom1.wad) at the
+# repo root before packaging, or pass --allow-missing to skip this package.
+# The shareware doom1.wad is deliberately NOT used here - it is not
+# redistributable.
+name = "freedoom-wad"
+version = "0.13.0-1"
+arch = "all"
+component = "main"
+section = "games"
+priority = "optional"
+homepage = "https://freedoom.github.io/"
+description = """Freedoom Phase 1 IWAD for the HobbyOS Doom engine
+ Freely redistributable Doom game data (Freedoom Phase 1), installed as
+ /DOOM1.WAD where the HobbyOS Doom engine looks for it. Kept in its own
+ architecture-independent package so the engine package stays small.
+"""
+files = [
+  { src = "$REPO_ROOT/freedoom1.wad", dest = "/DOOM1.WAD", mode = "0644" },
+  { dest = "/usr/share/doc/freedoom-wad/copyright", mode = "0644", text = """Freedoom
+========
+
+Freedoom is a project to create a complete, free content Doom engine game.
+The Freedoom game data is distributed under the BSD 3-clause license; see
+https://freedoom.github.io/ for the upstream license text and credits.
+
+This package only repackages the Phase 1 IWAD (freedoom1.wad) as /DOOM1.WAD
+for HobbyOS. HobbyOS itself ships no id Software game data.
+""" },
+]
