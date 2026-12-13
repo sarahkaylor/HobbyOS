@@ -1,7 +1,48 @@
 # HobbyOS Package Management & `.deb` Repository — Plan
 
-Status: **v1 — active** (2026-12-12). Branch: `pkg/apt-repo`.
-Owner: pkg swarm (parent + lanes `pkg/pkg-tools`, `pkg/pkg-inventory`, `pkg/pkg-guest`, `pkg/pkg-arm`).
+Status: **v1.1 — gates P0–P4, P7 green; P5/P6 partial** (2026-12-13). Branch: `pkg/apt-repo`.
+Owner: pkg swarm (parent + lanes `pkg/pkg-tools`, `pkg/pkg-inventory`, `pkg/pkg-guest`, `pkg/pkg-arm`, `pkg/pkg-vm`).
+
+## Gate status (measured)
+
+| Gate | Scope | Result | Evidence |
+|---|---|---|---|
+| P0 | `dpkg`+`apt` in a stock Debian 13 rootfs, **arm64** (HVF) | **PASS** | `docs/pkg-gate-arm64.md` |
+| P0 | same, **x86_64** (linuxci, nested KVM) | **PASS** | `docs/pkg-gate-x64.md` |
+| P1 | ARM64 C1 live gate re-run | **PASS** | `docs/pkg-gate-arm64-console.txt` |
+| P2 | toolchain: build → repo → verify, host-side | **PASS** (41/41 suite; 14/14 verify) | `docs/pkg-toolchain.md` |
+| P3 | guest `apt-get update`/`install` **from the HobbyOS archive**, signature enforced | **PASS** (arm64) | `docs/pkg-gate-p3-arm64.md` |
+| P4 | dependency chain installs; dpkg-placed **native** `.BIN` executes | **PASS** (arm64) | `docs/pkg-gate-p3-arm64.md` |
+| P5 | tampered/unsigned archive refused | **PASS** host-side (`verify.py` red cases) + guest (`rc=100` without keyring) | `docs/pkg-toolchain.md` §evidence, `docs/pkg-gate-p3-arm64.md` |
+| P6 | remove + reinstall | **PASS**; **upgrade N→N+1 not yet exercised** | `docs/pkg-gate-p3-arm64.md` |
+| P7 | repo VM hardened, patched, serving | **PASS** (hardening + patching + serving verified; the amd64 half of the pool is pending) | `docs/pkg-repo-vm.md` |
+
+Verified archive: `http://192.168.0.30/hobbyos` — 8 arm64/all packages, signing key
+`258086D8 297D CAB1 7C12 06A7 7E7B 1888 6653 7603`, private half only on the build
+host. The amd64 half of the pool is the remaining build step.
+
+## Known blockers / follow-ups (not gating the archive)
+
+1. **x86_64 kernel `#GP` (vector 13) under sustained dpkg/apt I/O** — `RIP` symbolises
+   to `start_scheduler` (`src/kernel/process.c:8449`), `[BADVEC] … in_user=1`,
+   `pid=-1`; seen in 4 of 6 boots that ran `cmd | head -n 1` (SIGPIPE-killed
+   children), absent in the one boot without it. Mechanism unproven — needs a
+   dedicated lane with the BADVEC/DR instrumentation, not a guess. Full record:
+   `docs/pkg-gate-x64.md` §B1.
+2. **`ext2_lock` held across NVMe writes with busy-spin waiters** — `[E2W] ext2_lock
+   wait 2000 ms`, `[YLOCK-WEDGE]`; the same install took 43 s warm vs 1550 s cold.
+   Performance, not correctness. `docs/pkg-gate-x64.md` §B2.
+3. **`hobbyos-ldso` is a packaging trap on `ARCH=intel`**: `Makefile:3551-3555`
+   overwrites 44 static binaries with `DYN/*.BIN` (`PT_INTERP /LDHOBBY.SO`,
+   `DT_NEEDED [LIBC.SO]`). Measured on the arm64 build: `WC.BIN`, `PONG.BIN`,
+   `browser.bin`, `doom.bin` are flat/static (no `PT_INTERP`), so the arm64
+   manifests are correct as built — the amd64 set must either ship `hobbyos-ldso`
+   as a dependency or be built from the non-DYN targets. `docs/pkg-inventory.md` §edges.
+4. **Desktop `/APPS` entries are untested on a framebuffer** — the scan
+   (`src/user/desktop.c`, `menu_add_scanned`) is in this branch and compiles, and
+   the shell resolves `/APPS` (`src/user/sh.c`), but no gate has booted the GUI
+   desktop with a package-installed app. Gates so far prove install + exec, not menu
+   rendering.
 
 Scope of this document: how `dpkg` + `apt` run on HobbyOS, how HobbyOS ships its
 optional applications and libraries as `.deb` packages with real dependencies, how
