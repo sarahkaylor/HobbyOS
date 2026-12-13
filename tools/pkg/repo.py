@@ -229,6 +229,12 @@ def gpg_run(home: str, args: list[str], input_bytes: bytes | None = None) -> byt
 def ensure_gpg_home(home: str) -> None:
     os.makedirs(home, mode=0o700, exist_ok=True)
     os.chmod(home, 0o700)
+    if len(os.path.join(home, "S.gpg-agent").encode()) > 100:
+        print(
+            f"repo.py: WARNING: GNUPGHOME {home} is long; gpg-agent's unix socket "
+            "may exceed the platform limit (use a shorter path, e.g. /tmp/...)",
+            file=sys.stderr,
+        )
     # Start the agent against this home up front; see the retry note in gpg_run.
     env = os.environ.copy()
     env["GNUPGHOME"] = home

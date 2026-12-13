@@ -57,7 +57,10 @@ if os.environ.get("HOBBYOS_PKG_TEST_WORK"):
 elif os.path.exists(os.path.join(REPO_ROOT, ".git")):
     WORK = os.path.join(REPO_ROOT, "obj", "pkg-tests")
 else:
-    WORK = os.path.join(tempfile.mkdtemp(prefix="hobbyos-pkg-tests-"), "work")
+    # Prefer /tmp: macOS's TMPDIR (/var/folders/...) plus GNUPGHOME/S.gpg-agent
+    # can exceed the 104-byte unix socket limit gpg-agent needs.
+    _tmp = "/tmp" if os.path.isdir("/tmp") else None
+    WORK = os.path.join(tempfile.mkdtemp(prefix="hobbyos-pkg-tests-", dir=_tmp), "work")
 FIXTURES = os.path.join(WORK, "fixtures")
 OUT = os.path.join(WORK, "out")
 OUT2 = os.path.join(WORK, "out2")
