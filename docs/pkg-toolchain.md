@@ -224,7 +224,9 @@ The suite synthesizes a payload set from the real manifests (so the real
 manifests are under test, not a parallel fixture set), builds all 14 debs, and
 then runs the gate green and one deliberate corruption per failure mode. It
 needs no root, guest or network; signature checks need `gpg`/`gpgv` and
-self-skip when absent.
+self-skip when absent. A `git archive HEAD tools/pkg` copy of the committed tree
+also passes 41/41, i.e. the suite depends on nothing untracked (in particular
+not on the private signing key).
 
 ### 6.1 Green run (macOS host, Homebrew dpkg-deb 1.23.11)
 
@@ -451,8 +453,13 @@ gpg --show-keys --with-fingerprint tools/pkg/keys/hobbyos-archive.gpg
 `tools/pkg/keys/hobbyos-archive.gpg` (public) is ever copied to the serving
 host, and `repo.py` is run on a build host with `$HOBBYOS_GPGHOME` pointing at
 the private home. Throwaway signing homes used for tests/CI are deleted when the
-run ends (the test suite does this in a `finally` block; the linuxci run leaves
-no `private-keys-v1.d` behind).
+run ends (the test suite kills their agents and removes them in a `finally`
+block; the linuxci run leaves no `private-keys-v1.d` behind).
+
+On macOS keep the signing home **short** (`/tmp/hb-gpg`, not a deep
+`/var/folders/...` path): gpg-agent's socket is `<GNUPGHOME>/S.gpg-agent` and the
+platform unix-socket limit is ~104 bytes. `repo.py` warns when the home is too
+long for a socket.
 
 Rotation: generate a new key (`--gen-key` in a fresh GNUPGHOME), publish it as an
 extra key in the keyring package, sign one release with both keys, then drop the
