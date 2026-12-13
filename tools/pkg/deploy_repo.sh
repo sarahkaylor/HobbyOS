@@ -52,6 +52,14 @@ verify_local() {
 
 deploy() {
   log "2/3 rsync -> $REMOTE_USER@$HOST:$DOCROOT"
+  # Publish the public keyring beside the archive so a guest can bootstrap trust
+  # from a URL as well as from the hobbyos-archive-keyring package.  It must live
+  # INSIDE the synced tree: `--delete` removes anything at the docroot that the
+  # source tree does not carry, which silently 404'd the keyring URL once.
+  if [ -r "$KEYRING" ] && [ ! -f "$SRC/$BASE_PATH/hobbyos-archive.gpg" ]; then
+    cp "$KEYRING" "$SRC/$BASE_PATH/hobbyos-archive.gpg"
+    info "published public keyring at /$BASE_PATH/hobbyos-archive.gpg"
+  fi
   # NOT -a: -a implies -o/-g, which would leave the served bytes owned by the
   # deploy user. -rlptz keeps the tree read-only and owned by root (rsync runs
   # as root through the sudoers rule), so a compromised 'sarah' cannot rewrite
@@ -133,8 +141,8 @@ summary() {
     archive root : $BASE_URL/
     Release      : $BASE_URL/dists/stable/Release
     InRelease    : $BASE_URL/dists/stable/InRelease
-    public key   : http://$HOST/hobbyos-archive.gpg
-                   http://$HOST/keys/hobbyos-archive.gpg
+    public key   : $BASE_URL/hobbyos-archive.gpg
+                   (also shipped by the hobbyos-archive-keyring .deb)
     verify       : gpg --no-default-keyring --keyring $KEYRING \\
                        --verify <(curl -fsS $BASE_URL/dists/stable/InRelease)
     apt source   : deb [signed-by=/usr/share/keyrings/hobbyos-archive.gpg] \\
