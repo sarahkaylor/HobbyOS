@@ -240,3 +240,7 @@ third_party/ffmpeg/build/
 # GStreamer / Parole build trees (third_party/{gstreamer,parole}/build.sh)
 third_party/gstreamer/build/
 third_party/parole/build/
+
+# HobbyOS archive signing key (private). The exported public keyring
+# tools/pkg/keys/hobbyos-archive.gpg IS committed on purpose.
+tools/pkg/keys/gnupg/

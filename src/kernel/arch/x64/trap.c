@@ -5003,8 +5003,9 @@ int badvec_frame_window(uint64_t p) {
    *
    * This was `p < 0x70000000ULL`, a bound that does not describe this image:
    * the x64 kernel LINKS at 0x70000000 and keeps its per-CPU stacks ABOVE it
-   * (cpu_locals[c].kernel_stack = &__stack_top - c*64K - 4096, i.e. 0x75Cxxxxx
-   * here).  So every legitimate kernel-stack frame failed this test,
+   * (cpu_locals[c].kernel_stack = &__stack_top - c*64K -
+   * KERNEL_TRAP_RESERVE_BYTES, i.e. 0x75Cxxxxx here).  So every legitimate
+   * kernel-stack frame failed this test,
    * badvec_print_not_a_frame() announced "not-a-frame (outside every per-CPU
    * frame window)" for a good frame, and the fatal path halted the CPU instead
    * of printing the state it had already collected -- a diagnostic that
@@ -5012,7 +5013,8 @@ int badvec_frame_window(uint64_t p) {
    *
    * Measured: a 4 MiB pread64 into a freshly mmap'd buffer on a
    * kernel-mode-copy path halted a CPU with frame=0x75C41030, which is exactly
-   * where cpu 1's trap frame lives (&__stack_top - 64K - 4096).  A core that
+   * where cpu 1's trap frame lives (&__stack_top - 64K -
+   * KERNEL_TRAP_RESERVE_BYTES).  A core that
    * never powered on has kernel_stack == 0 and contributes no window. */
   for (uint32_t c = 0; c < MAX_CPUS; c++) {
     uint64_t top = cpu_locals[c].kernel_stack;
@@ -5020,12 +5022,13 @@ int badvec_frame_window(uint64_t p) {
       top -= DMAP_BASE;
     if (!top)
       continue;
-    /* cpu_locals[c].kernel_stack is &__stack_top - c*64K - 4096 (RSP0 for
-       user->kernel traps); the 4 KiB above it up to &__stack_top - c*64K is
-       this CPU's boot/scheduler stack slice (start_scheduler runs there on
-       CPU 0).  Include the full 64 KiB slice so faults on the scheduler
-       stack still print their trap frame instead of "not-a-frame". */
-    uint64_t slice_top = top + 4096u;
+    /* cpu_locals[c].kernel_stack is &__stack_top - c*64K -
+       KERNEL_TRAP_RESERVE_BYTES (RSP0 for user->kernel traps); the reserve
+       above it up to &__stack_top - c*64K is this CPU's boot/scheduler stack
+       slice (start_scheduler runs there on CPU 0).  Include the full 64 KiB
+       slice so faults on the scheduler stack still print their trap frame
+       instead of "not-a-frame". */
+    uint64_t slice_top = top + KERNEL_TRAP_RESERVE_BYTES;
     if (slice_top < 64u * 1024u)
       continue;
     uint64_t slice_bot = slice_top - 64u * 1024u;
@@ -7021,9 +7024,12 @@ void tss_init_core_with_id(uint32_t cpu) {
     ((char*)&tss_entries[cpu])[i] = 0;
   }
 
-  // Set RSP0 to the kernel stack for this CPU
+  // Set RSP0 to the kernel stack for this CPU.  KERNEL_TRAP_RESERVE_BYTES of
+  // the slice above it belongs to the boot/scheduler stack: the idle loop's
+  // frame lives there for the life of the CPU, and a trap that grew past RSP0
+  // would write through it (see the macro's comment in process.h).
   extern uint64_t __stack_top;
-  uint64_t kstack = (uint64_t)&__stack_top - (cpu * 64 * 1024) - 4096;
+  uint64_t kstack = (uint64_t)&__stack_top - (cpu * 64 * 1024) - KERNEL_TRAP_RESERVE_BYTES;
   tss_entries[cpu].rsp0 = kstack;
   tss_entries[cpu].io_map_base = sizeof(struct tss_entry);
 
@@ -7063,7 +7069,7 @@ void syscall_init(void);
 void trap_init_core_with_id(uint32_t cpu) {
   // Set up kernel stack for swapgs
   extern uint64_t __stack_top;
-  cpu_locals[cpu].kernel_stack = (uint64_t)&__stack_top - (cpu * 64 * 1024) - 4096;
+  cpu_locals[cpu].kernel_stack = (uint64_t)&__stack_top - (cpu * 64 * 1024) - KERNEL_TRAP_RESERVE_BYTES;
   cpu_locals[cpu].cpu_id = cpu;
   cpu_locals[cpu].current_proc = 0;
   /* GB-152: mark this core as having run init, so the unit suite measures the

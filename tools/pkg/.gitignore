@@ -1,0 +1,10 @@
+# HobbyOS packaging state that must never be committed.
+#
+# keys/ holds the archive signing GNUPGHOME (private key material). The PUBLIC
+# half (keys/hobbyos-archive.gpg) is tracked on purpose: guests and gates verify
+# the archive with it. The repo VM gets that file only, never the private key.
+keys/*
+!keys/hobbyos-archive.gpg
+__pycache__/
+*.pyc
+*.deb

@@ -16,7 +16,9 @@ extern void menu_apps_first(void);
 extern void menu_display_name(const char *raw, char *out, int max);
 extern void load_menu(void);
 extern char menu_in_games[256];
+extern char menu_in_apps[256];
 extern void launcher_path_for(char *out, int max, const char *name, int in_games);
+extern void launcher_path_for_dir(char *out, int max, const char *dir, const char *name);
 
 /* compat.c mock read_dir override (same pattern as apps_suite_test.c). */
 extern int  mock_read_dir_count;
@@ -205,6 +207,28 @@ int main(void) {
     launcher_path_for(out, sizeof(out), menu_items[4], menu_in_games[4]);
     check(strcmp(out, "/GAMES/PIE.BIN") == 0,
           "scanned .BIN still /GAMES/PIE.BIN after reorder");
+
+    /* 8b) /APPS origin: a package-managed entry keeps its own launch path
+     * through the same reorder (dpkg installs native programs there, and the
+     * launcher must not send them to /GAMES). */
+    const char *in2[] = { "SHTEST.BIN", "XEYES.BIN", "CALC.BIN", "PKGONE.BIN" };
+    const int   fg2[] = { 0,          0,          0,          0 };
+    const int   fa2[] = { 0,          0,          0,          1 };
+    n = 4;
+    num_menu_items = n;
+    for (int i = 0; i < n; i++) {
+      int k = 0;
+      while (in2[i][k] && k < 15) { menu_items[i][k] = in2[i][k]; k++; }
+      menu_items[i][k] = '\0';
+      menu_in_games[i] = fg2[i];
+      menu_in_apps[i] = fa2[i];
+    }
+    menu_apps_first();
+    check(menu_in_apps[3] == 1 && menu_in_apps[0] == 0,
+          "menu_apps_first(): /APPS origin flag follows its entry");
+    launcher_path_for_dir(out, sizeof(out), "/APPS", menu_items[3]);
+    check(strcmp(out, "/APPS/PKGONE.BIN") == 0,
+          "package-managed entry launches as /APPS/PKGONE.BIN");
   }
 
   /* 9) GB-119: a staged fixture whose root index is beyond the OLD 128 [MENU]

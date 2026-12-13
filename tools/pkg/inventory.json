@@ -1,0 +1,1395 @@
+[
+  {
+    "package": "hobbyos-base",
+    "kind": "meta",
+    "arch": "all",
+    "component": "main",
+    "depends": [],
+    "files": [],
+    "approx_bytes": 0,
+    "notes": "No payload: version marker only, Provides: hobbyos-runtime (= N). Named in docs/pkg-repo-plan.md:212; dependency model in \u00a72.4 (docs/pkg-repo-plan.md:105-112). Every native package depends on it."
+  },
+  {
+    "package": "hobbyos-archive-keyring",
+    "kind": "data",
+    "arch": "all",
+    "component": "main",
+    "depends": [],
+    "files": [
+      {
+        "src": "tools/pkg/keys/hobbyos-archive.gpg",
+        "dest": "/usr/share/keyrings/hobbyos-archive.gpg",
+        "mode": "0644"
+      },
+      {
+        "src": "tools/pkg/keyring/hobbyos.sources",
+        "dest": "/etc/apt/sources.list.d/hobbyos.sources",
+        "mode": "0644"
+      },
+      {
+        "src": "tools/pkg/keyring/99hobbyos",
+        "dest": "/etc/apt/apt.conf.d/99hobbyos",
+        "mode": "0644"
+      },
+      {
+        "src": "tools/pkg/keyring/10hobbyos",
+        "dest": "/etc/apt/preferences.d/10hobbyos",
+        "mode": "0644"
+      }
+    ],
+    "approx_bytes": null,
+    "notes": "[size is partial: 0 of 4 files measured; the rest are unbuilt or live outside this tree] Payloads proposed in docs/pkg-repo-plan.md \u00a72.3 (lines 87-96); none exists in this tree yet (there is no tools/pkg/keyring/ or tools/pkg/keys/), so the size is unbuilt rather than guessed. Priority: important."
+  },
+  {
+    "package": "hobbyos-desktop-apps",
+    "kind": "native-flat",
+    "arch": "both",
+    "component": "main",
+    "depends": [
+      "hobbyos-base",
+      "hobbyos-gui"
+    ],
+    "files": [
+      {
+        "src": "$OBJ_DIR/calc.bin",
+        "dest": "/APPS/CALC.BIN",
+        "mode": "0755",
+        "bytes": 74352
+      },
+      {
+        "src": "$OBJ_DIR/notes.bin",
+        "dest": "/APPS/NOTES.BIN",
+        "mode": "0755",
+        "bytes": 88368
+      },
+      {
+        "src": "$OBJ_DIR/clock.bin",
+        "dest": "/APPS/CLOCK.BIN",
+        "mode": "0755",
+        "bytes": 78720
+      },
+      {
+        "src": "$OBJ_DIR/hex.bin",
+        "dest": "/APPS/HEX.BIN",
+        "mode": "0755",
+        "bytes": 108704
+      },
+      {
+        "src": "$OBJ_DIR/tasks.bin",
+        "dest": "/APPS/TASKS.BIN",
+        "mode": "0755",
+        "bytes": 94432
+      },
+      {
+        "src": "$OBJ_DIR/find.bin",
+        "dest": "/APPS/FIND.BIN",
+        "mode": "0755",
+        "bytes": 82096
+      },
+      {
+        "src": "$OBJ_DIR/diff.bin",
+        "dest": "/APPS/DIFF.BIN",
+        "mode": "0755",
+        "bytes": 217168
+      },
+      {
+        "src": "$OBJ_DIR/unit.bin",
+        "dest": "/APPS/UNIT.BIN",
+        "mode": "0755",
+        "bytes": 71936
+      },
+      {
+        "src": "$OBJ_DIR/sysmon.bin",
+        "dest": "/APPS/SYSMON.BIN",
+        "mode": "0755",
+        "bytes": 184800
+      },
+      {
+        "src": "$OBJ_DIR/editor.bin",
+        "dest": "/APPS/EDITOR.BIN",
+        "mode": "0755",
+        "bytes": 101880
+      },
+      {
+        "src": "$OBJ_DIR/files.bin",
+        "dest": "/APPS/FILES.BIN",
+        "mode": "0755",
+        "bytes": 147520
+      }
+    ],
+    "approx_bytes": 1249976,
+    "notes": "Bundle of the small GUI apps: plan \u00a77 lists CALC/NOTES/CLOCK/SYSMON/HEX/TASKS/FIND/DIFF/UNIT/EDITOR (docs/pkg-repo-plan.md:214); FILES is the file manager on the same toolkit (Makefile:3453). Sources src/user/<name>.c via DESKTOP_APP_RULE (Makefile:2623-2633), sizes obj/arm/<name>.bin. DESTINATION CAVEAT: the current recipe stages them at the FAT root (/CALC.BIN Makefile:3454 ... /UNIT.BIN:3466); /APPS is the proposed new dir and the desktop does NOT scan it yet \u2014 src/user/desktop.c:1032 scans '/' and :1038-1048 scans '/GAMES', and the string '/APPS' does not appear anywhere under src/."
+  },
+  {
+    "package": "hobbyos-nano",
+    "kind": "native-flat",
+    "arch": "both",
+    "component": "main",
+    "depends": [
+      "hobbyos-base",
+      "hobbyos-console"
+    ],
+    "files": [
+      {
+        "src": "$OBJ_DIR/nano.bin",
+        "dest": "/APPS/NANO.BIN",
+        "mode": "0755",
+        "bytes": 535088
+      }
+    ],
+    "approx_bytes": 535088,
+    "notes": "GNU nano 8.7 port with an in-tree curses subset (docs/gnu-ports.md:138-147). Staged today as /NANO.BIN (Makefile:3467) and pinned in the menu (src/user/desktop.c:938). Terminal app, not a GUI one: links hb_curses + libc.a (Makefile:2149-2161), so it needs the console window but not the GUI toolkit."
+  },
+  {
+    "package": "hobbyos-curses",
+    "kind": "native-flat",
+    "arch": "both",
+    "component": "main",
+    "depends": [
+      "hobbyos-base",
+      "hobbyos-console"
+    ],
+    "files": [
+      {
+        "src": "$OBJ_DIR/curses.bin",
+        "dest": "/APPS/CURSES.BIN",
+        "mode": "0755"
+      }
+    ],
+    "approx_bytes": null,
+    "notes": "[size is partial: 0 of 1 files measured; the rest are unbuilt or live outside this tree] ncurses acceptance app (src/user/curses_demo.c) linked against the static libncursesw/libtinfow of the X11 stage (Makefile:2032-2055). UNBUILT here: obj/arm/curses.bin is absent although the curses stage stamp exists (third_party/x11/build/arm/prefix/.stamps/curses-stage). Only staged on DESKTOP=icewm images (Makefile:3128-3129,3468-3469); pinned in the menu (src/user/desktop.c:938)."
+  },
+  {
+    "package": "hobbyos-games",
+    "kind": "native-flat",
+    "arch": "both",
+    "component": "main",
+    "depends": [
+      "hobbyos-base",
+      "hobbyos-gui"
+    ],
+    "files": [
+      {
+        "src": "$OBJ_DIR/pong.bin",
+        "dest": "/GAMES/PONG.BIN",
+        "mode": "0755",
+        "bytes": 78720
+      },
+      {
+        "src": "$OBJ_DIR/millipede.bin",
+        "dest": "/GAMES/MILLIPED.BIN",
+        "mode": "0755",
+        "bytes": 87184
+      },
+      {
+        "src": "$OBJ_DIR/stardust.bin",
+        "dest": "/GAMES/STARDUST.BIN",
+        "mode": "0755",
+        "bytes": 81040
+      },
+      {
+        "src": "$OBJ_DIR/xnibbler.bin",
+        "dest": "/GAMES/XNIBBLER.BIN",
+        "mode": "0755",
+        "bytes": 95328
+      },
+      {
+        "src": "$OBJ_DIR/nes.bin",
+        "dest": "/GAMES/NES.BIN",
+        "mode": "0755",
+        "bytes": 181816
+      }
+    ],
+    "approx_bytes": 524088,
+    "notes": "Plan \u00a77 target is /GAMES (docs/pkg-repo-plan.md:215); the recipe actually stages the titles at the FAT root \u2014 /PONG.BIN Makefile:3440, /MILLIPED.BIN:3441, /STARDUST.BIN:3452, /XNIBBLER.BIN:3458, /NES.BIN:3475 \u2014 and duplicates only XNIBBLER into /GAMES (:3194). /GAMES is the directory games_scan.c iterates (src/user/games_scan.c:84), so a package that installs only into /GAMES is invisible on today's build. NES.BIN embeds a homebrew ROM (src/user/nes/homebrew_rom.h). Depends: plan \u00a77 says hobbyos-base alone, but each title creates a window through the desktop's wm_* surface (src/user/graphics/window.c), so hobbyos-gui is a real edge."
+  },
+  {
+    "package": "doom",
+    "kind": "native-flat",
+    "arch": "both",
+    "component": "main",
+    "depends": [
+      "hobbyos-base",
+      "hobbyos-gui",
+      "freedoom-wad"
+    ],
+    "files": [
+      {
+        "src": "$OBJ_DIR/doom.bin",
+        "dest": "/GAMES/DOOM.BIN",
+        "mode": "0755",
+        "bytes": 940344
+      }
+    ],
+    "approx_bytes": 940344,
+    "notes": "doomgeneric port (src/user/doom/doom.c + doomgeneric_hobbyos.c, Makefile:2602-2609), 0.90 MiB \u2014 just under the 1 MiB legacy flat-loader cap (MAX_PROGRAM_SIZE 0x100000, src/include/process.h:126). Any growth pushes it onto the 128 MiB address-space path (USER_IMG_SIZE, src/include/vm.h:45). Split from the IWAD per plan \u00a72.4 (docs/pkg-repo-plan.md:112-113)."
+  },
+  {
+    "package": "freedoom-wad",
+    "kind": "data",
+    "arch": "all",
+    "component": "main",
+    "depends": [],
+    "files": [
+      {
+        "src": "doom1.wad",
+        "dest": "/GAMES/DOOM1.WAD",
+        "mode": "0644",
+        "bytes": 28795076
+      }
+    ],
+    "approx_bytes": 28795076,
+    "notes": "The in-tree IWAD at the repo root is Freedoom Phase 1, not id's shareware: the file starts with the IWAD magic and contains 'This is Freedoom, the free content first person shooter ... modified BSD license'. That is why it can be packaged at all; tools/fetch_doom_wad.sh:8-21 defaults to Freedoom Phase 1 and installs it as DOOM1.WAD. Staged when present (Makefile:3448-3451)."
+  },
+  {
+    "package": "doom-linux",
+    "kind": "linux-elf",
+    "arch": "intel",
+    "component": "main",
+    "depends": [
+      "hobbyos-glibc231",
+      "hobbyos-xcompat",
+      "hobbyos-x11"
+    ],
+    "files": [
+      {
+        "src": "obj/doom-linux/doom10.elf",
+        "dest": "/GAMES/DOOM.ELF",
+        "mode": "0755"
+      },
+      {
+        "src": "$OBJ_DIR/dooml.bin",
+        "dest": "/GAMES/DOOML.BIN",
+        "mode": "0755",
+        "bytes": 69640
+      }
+    ],
+    "approx_bytes": 69640,
+    "notes": "[size is partial: 1 of 2 files measured; the rest are unbuilt or live outside this tree] Unmodified linuxdoom-1.10 X11 build (tools/linux-doom/README.md, build-doom10.sh). DOOML.BIN is the launcher that points it at the server's depth-8 second screen (:0.1), because XMatchVisualInfo(depth 8) fails on the 24-bit desktop (src/user/doomlaunch.c:1-12). UNBUILT: obj/doom-linux/doom10.elf is absent, so only the 69,640 B launcher is measured and DOOM.ELF's DT_NEEDED is not measurable here (no artifact). Staged as /DOOM.ELF + /DOOML.BIN (Makefile:3444-3447,3443)."
+  },
+  {
+    "package": "hobbyos-gnu-tools",
+    "kind": "native-flat",
+    "arch": "both",
+    "component": "main",
+    "depends": [
+      "hobbyos-base"
+    ],
+    "files": [
+      {
+        "src": "$OBJ_DIR/wc.bin",
+        "dest": "/WC.BIN",
+        "mode": "0755",
+        "bytes": 105384
+      },
+      {
+        "src": "$OBJ_DIR/hedgnu.bin",
+        "dest": "/HEDGNU.BIN",
+        "mode": "0755",
+        "bytes": 104296
+      },
+      {
+        "src": "$OBJ_DIR/tailgnu.bin",
+        "dest": "/TAILGN.BIN",
+        "mode": "0755",
+        "bytes": 115800
+      },
+      {
+        "src": "$OBJ_DIR/cut.bin",
+        "dest": "/CUT.BIN",
+        "mode": "0755",
+        "bytes": 106760
+      },
+      {
+        "src": "$OBJ_DIR/tr.bin",
+        "dest": "/TR.BIN",
+        "mode": "0755",
+        "bytes": 121288
+      },
+      {
+        "src": "$OBJ_DIR/paste.bin",
+        "dest": "/PASTE.BIN",
+        "mode": "0755",
+        "bytes": 103928
+      },
+      {
+        "src": "$OBJ_DIR/fold.bin",
+        "dest": "/FOLD.BIN",
+        "mode": "0755",
+        "bytes": 104424
+      },
+      {
+        "src": "$OBJ_DIR/nl.bin",
+        "dest": "/NL.BIN",
+        "mode": "0755",
+        "bytes": 161936
+      },
+      {
+        "src": "$OBJ_DIR/comm.bin",
+        "dest": "/COMM.BIN",
+        "mode": "0755",
+        "bytes": 103064
+      },
+      {
+        "src": "$OBJ_DIR/tsort.bin",
+        "dest": "/TSORT.BIN",
+        "mode": "0755",
+        "bytes": 104696
+      },
+      {
+        "src": "$OBJ_DIR/expand.bin",
+        "dest": "/EXPAND.BIN",
+        "mode": "0755",
+        "bytes": 104072
+      },
+      {
+        "src": "$OBJ_DIR/unexpand.bin",
+        "dest": "/UNEXPAND.BIN",
+        "mode": "0755",
+        "bytes": 104856
+      },
+      {
+        "src": "$OBJ_DIR/cksum.bin",
+        "dest": "/CKSUM.BIN",
+        "mode": "0755",
+        "bytes": 103704
+      },
+      {
+        "src": "$OBJ_DIR/md5sum.bin",
+        "dest": "/MD5SUM.BIN",
+        "mode": "0755",
+        "bytes": 110920
+      },
+      {
+        "src": "$OBJ_DIR/tac.bin",
+        "dest": "/TAC.BIN",
+        "mode": "0755",
+        "bytes": 167968
+      },
+      {
+        "src": "$OBJ_DIR/cmp.bin",
+        "dest": "/CMP.BIN",
+        "mode": "0755",
+        "bytes": 108712
+      },
+      {
+        "src": "$OBJ_DIR/sed.bin",
+        "dest": "/SED.BIN",
+        "mode": "0755",
+        "bytes": 259960
+      },
+      {
+        "src": "$OBJ_DIR/grep.bin",
+        "dest": "/GREP.BIN",
+        "mode": "0755",
+        "bytes": 203144
+      }
+    ],
+    "approx_bytes": 2294912,
+    "notes": "The GNU textutils bundle, widened from plan \u00a77's 10 names (docs/pkg-repo-plan.md:217) to every GNU port in the tree: textutils-2.1 tools (docs/gnu-ports.md:39-56), sed-4.8 (:182), grep-2.5.4 (:183), diffutils-2.8.1 cmp (:56). GREP.BIN *is* GNU grep 2.5.4 (Makefile:2337-2350, GREP_OBJS from src/user/grep/), not the 87-line legacy grep. Sources src/user/<tool>_gnu.c via TU21_PORT_RULE (Makefile:2009-2017). Destinations Makefile:3360-3375,3422-3424. All 18 fit under the 1 MiB flat cap; largest is SED at 259,960 B."
+  },
+  {
+    "package": "hobbyos-shell-utils",
+    "kind": "native-flat",
+    "arch": "both",
+    "component": "main",
+    "depends": [
+      "hobbyos-base"
+    ],
+    "files": [
+      {
+        "src": "$OBJ_DIR/ls.bin",
+        "dest": "/LS.BIN",
+        "mode": "0755",
+        "bytes": 54424
+      },
+      {
+        "src": "$OBJ_DIR/cat.bin",
+        "dest": "/CAT.BIN",
+        "mode": "0755",
+        "bytes": 54168
+      },
+      {
+        "src": "$OBJ_DIR/less.bin",
+        "dest": "/LESS.BIN",
+        "mode": "0755",
+        "bytes": 67624
+      },
+      {
+        "src": "$OBJ_DIR/head.bin",
+        "dest": "/HEAD.BIN",
+        "mode": "0755",
+        "bytes": 54776
+      },
+      {
+        "src": "$OBJ_DIR/tail.bin",
+        "dest": "/TAIL.BIN",
+        "mode": "0755",
+        "bytes": 80168
+      },
+      {
+        "src": "$OBJ_DIR/cp.bin",
+        "dest": "/CP.BIN",
+        "mode": "0755",
+        "bytes": 53912
+      },
+      {
+        "src": "$OBJ_DIR/rm.bin",
+        "dest": "/RM.BIN",
+        "mode": "0755",
+        "bytes": 53768
+      },
+      {
+        "src": "$OBJ_DIR/mv.bin",
+        "dest": "/MV.BIN",
+        "mode": "0755",
+        "bytes": 53736
+      },
+      {
+        "src": "$OBJ_DIR/touch.bin",
+        "dest": "/TOUCH.BIN",
+        "mode": "0755",
+        "bytes": 53768
+      },
+      {
+        "src": "$OBJ_DIR/mkdir.bin",
+        "dest": "/MKDIR.BIN",
+        "mode": "0755",
+        "bytes": 53768
+      },
+      {
+        "src": "$OBJ_DIR/sort.bin",
+        "dest": "/SORT.BIN",
+        "mode": "0755",
+        "bytes": 71880
+      },
+      {
+        "src": "$OBJ_DIR/uniq.bin",
+        "dest": "/UNIQ.BIN",
+        "mode": "0755",
+        "bytes": 54168
+      },
+      {
+        "src": "$OBJ_DIR/basename.bin",
+        "dest": "/BASENAME.BIN",
+        "mode": "0755",
+        "bytes": 99080
+      },
+      {
+        "src": "$OBJ_DIR/dirname.bin",
+        "dest": "/DIRNAME.BIN",
+        "mode": "0755",
+        "bytes": 99400
+      },
+      {
+        "src": "$OBJ_DIR/seq.bin",
+        "dest": "/SEQ.BIN",
+        "mode": "0755",
+        "bytes": 99592
+      },
+      {
+        "src": "$OBJ_DIR/expr.bin",
+        "dest": "/EXPR.BIN",
+        "mode": "0755",
+        "bytes": 157112
+      },
+      {
+        "src": "$OBJ_DIR/testgnu.bin",
+        "dest": "/TEST.BIN",
+        "mode": "0755",
+        "bytes": 100488
+      }
+    ],
+    "approx_bytes": 1261832,
+    "notes": "Hand-written POSIX-style file/text tools kept alongside the GNU ports (docs/gnu-ports.md:58-62). basename/dirname/seq/expr/test are the coreutils-parity five built by the parity_bin macro (Makefile:1674-1690); the rest have per-file rules (Makefile:1875-1978,2449-2460). Destinations Makefile:3326-3359,3432-3433,3438. HARD DEPENDENCY RISK: tools/dyn-programs.txt lists 44 programs for dynamic conversion and the recipe overwrites the static build whenever $(OBJ_DIR)/DYN/*.BIN exists (Makefile:3551-3555); a converted file then needs /LDHOBBY.SO + /LIBC.SO (measured on LSDYN.BIN: ET_DYN, PT_INTERP /LDHOBBY.SO, DT_NEEDED [LIBC.SO])."
+  },
+  {
+    "package": "hobbyos-proc-tools",
+    "kind": "native-flat",
+    "arch": "both",
+    "component": "main",
+    "depends": [
+      "hobbyos-base"
+    ],
+    "files": [
+      {
+        "src": "$OBJ_DIR/ps.bin",
+        "dest": "/PS.BIN",
+        "mode": "0755",
+        "bytes": 54008
+      },
+      {
+        "src": "$OBJ_DIR/free.bin",
+        "dest": "/FREE.BIN",
+        "mode": "0755",
+        "bytes": 53800
+      },
+      {
+        "src": "$OBJ_DIR/uptime.bin",
+        "dest": "/UPTIME.BIN",
+        "mode": "0755",
+        "bytes": 53832
+      },
+      {
+        "src": "$OBJ_DIR/kill.bin",
+        "dest": "/KILL.BIN",
+        "mode": "0755",
+        "bytes": 53928
+      },
+      {
+        "src": "$OBJ_DIR/monitor.bin",
+        "dest": "/MONITOR.BIN",
+        "mode": "0755",
+        "bytes": 54856
+      }
+    ],
+    "approx_bytes": 270424,
+    "notes": "Process/system inspection CLI: ps/free/uptime/kill (Makefile:1903-1931) and monitor (src/user/monitor.c, sysinfo() based, Makefile:2489). Destinations Makefile:3335-3336,3349-3350,3512."
+  },
+  {
+    "package": "hobbyos-net-tools",
+    "kind": "native-flat",
+    "arch": "both",
+    "component": "main",
+    "depends": [
+      "hobbyos-base"
+    ],
+    "files": [
+      {
+        "src": "$OBJ_DIR/ping.bin",
+        "dest": "/PING.BIN",
+        "mode": "0755",
+        "bytes": 54392
+      },
+      {
+        "src": "$OBJ_DIR/nc.bin",
+        "dest": "/NC.BIN",
+        "mode": "0755",
+        "bytes": 54296
+      },
+      {
+        "src": "$OBJ_DIR/ifconfig.bin",
+        "dest": "/IFCONFIG.BIN",
+        "mode": "0755",
+        "bytes": 54136
+      }
+    ],
+    "approx_bytes": 162824,
+    "notes": "Network CLI (src/user/ping.c, nc.c, ifconfig.c; rules Makefile:2465-2481). Destinations Makefile:3434-3436. Split out of shell-utils so a network-less image can omit them."
+  },
+  {
+    "package": "hobbyos-build-tools",
+    "kind": "native-flat",
+    "arch": "both",
+    "component": "main",
+    "depends": [
+      "hobbyos-base"
+    ],
+    "files": [
+      {
+        "src": "$OBJ_DIR/make.bin",
+        "dest": "/MAKE.BIN",
+        "mode": "0755",
+        "bytes": 328296
+      },
+      {
+        "src": "$OBJ_DIR/mcopy.bin",
+        "dest": "/TOOLS/MCOPY.BIN",
+        "mode": "0755",
+        "bytes": 201456
+      },
+      {
+        "src": "$OBJ_DIR/mdel.bin",
+        "dest": "/TOOLS/MDEL.BIN",
+        "mode": "0755",
+        "bytes": 201456
+      },
+      {
+        "src": "$OBJ_DIR/mmd.bin",
+        "dest": "/TOOLS/MMD.BIN",
+        "mode": "0755",
+        "bytes": 201456
+      },
+      {
+        "src": "$OBJ_DIR/mkfsfat.bin",
+        "dest": "/MKFSFAT.BIN",
+        "mode": "0755",
+        "bytes": 165984
+      },
+      {
+        "src": "$OBJ_DIR/mkfsfat.bin",
+        "dest": "/TOOLS/MKFSFAT.BIN",
+        "mode": "0755",
+        "bytes": 165984
+      },
+      {
+        "src": "$OBJ_DIR/tar.bin",
+        "dest": "/TOOLS/TAR.BIN",
+        "mode": "0755",
+        "bytes": 157528
+      }
+    ],
+    "approx_bytes": 1422160,
+    "notes": "GNU make 4.4.1 port (src/user/make/, Makefile:2189-2199); mtools 4.0.49 transcribed subset mcopy/mdel/mmd (src/user/mtools/, Makefile:2197-2222); dosfstools 4.2 mkfs.fat port (src/user/mkfs/, Makefile:2233); in-OS ustar extractor TAR.BIN (src/user/tar.c, Makefile:1958-1963). Destinations Makefile:3362,3478-3480,3483; TAR lands in /TOOLS only (staged by tools/selfhost-stage.sh; the disk recipe depends on $(TAR_BIN) at Makefile:3098)."
+  },
+  {
+    "package": "hobbyos-selfhost",
+    "kind": "native-flat",
+    "arch": "both",
+    "component": "main",
+    "depends": [
+      "hobbyos-base",
+      "hobbyos-build-tools"
+    ],
+    "files": [
+      {
+        "src": "$OBJ_DIR/selfhost.bin",
+        "dest": "/SELFHOST.BIN",
+        "mode": "0755",
+        "bytes": 61816
+      },
+      {
+        "src": "src/user/selfhost/build_kernel.sh",
+        "dest": "/BUILD_KERNEL.SH",
+        "mode": "0755",
+        "bytes": 6334
+      }
+    ],
+    "approx_bytes": 68150,
+    "notes": "SELFHOST.BIN runs the S0..S3 in-OS build stages from a command script (src/user/selfhost/selfhost.c:1-14); BUILD_KERNEL.SH extracts SRC.TAR and builds the kernel (Makefile:3503-3510)."
+  },
+  {
+    "package": "hobbyos-selfhost-src",
+    "kind": "data",
+    "arch": "all",
+    "component": "hobbyos",
+    "depends": [
+      "hobbyos-base",
+      "hobbyos-selfhost",
+      "hobbyos-toolchain-llvm"
+    ],
+    "files": [
+      {
+        "src": "obj/selfhost/SRC.TAR",
+        "dest": "/SRC.TAR",
+        "mode": "0644",
+        "bytes": 48041984
+      },
+      {
+        "src": "(tools/selfhost-stage.sh --src: kernel+user sources, headers, Makefile.hobbyos, limine assets)",
+        "dest": "/SRC",
+        "mode": "0644",
+        "bytes": 11704727
+      }
+    ],
+    "approx_bytes": 59746711,
+    "notes": "The build-required source subset plus a ustar of the real tree; /SRC measured at 11,704,727 B and SRC.TAR at 48,041,984 B on the arm image (obj/arm/rootfs_stage, obj/selfhost). Staged by Makefile:3495-3510 (STAGE_TOOLS=0 disables). XL: keep in the hobbyos component with the toolchain, per plan \u00a72.2 (docs/pkg-repo-plan.md:75-76)."
+  },
+  {
+    "package": "hobbyos-toolchain-llvm",
+    "kind": "native-flat",
+    "arch": "both",
+    "component": "hobbyos",
+    "depends": [
+      "hobbyos-base"
+    ],
+    "files": [
+      {
+        "src": "obj/selfhost/dist-staging/usr/local/bin/clang-21",
+        "dest": "/TOOLS/CLANG.BIN",
+        "mode": "0755",
+        "bytes": 94190424
+      },
+      {
+        "src": "obj/selfhost/dist-staging/usr/local/bin/lld",
+        "dest": "/TOOLS/LLD.BIN",
+        "mode": "0755",
+        "bytes": 53246152
+      },
+      {
+        "src": "obj/selfhost/dist-staging/usr/local/bin/llvm-ar",
+        "dest": "/TOOLS/LLVMAR.BIN",
+        "mode": "0755",
+        "bytes": 8351792
+      },
+      {
+        "src": "obj/selfhost/dist-staging/usr/local/bin/llvm-objcopy",
+        "dest": "/TOOLS/OBJCOPY.BIN",
+        "mode": "0755",
+        "bytes": 4997328
+      },
+      {
+        "src": "obj/selfhost/dist-staging/usr/local/lib/clang/21/include",
+        "dest": "/TOOLS/RESDIR",
+        "mode": "0644",
+        "bytes": 14727254
+      }
+    ],
+    "approx_bytes": 175512950,
+    "notes": "In-OS LLVM 21.1.8 toolchain. Sizes measured on the arm image: CLANG.BIN 94,190,424 + LLD.BIN 53,246,152 + LLVMAR.BIN 8,351,792 + OBJCOPY.BIN 4,997,328 + RESDIR 14,727,254 = 175,512,950 B; /TOOLS as a whole is 177,033,158 B and additionally holds the build-tools copies (MAKE/MCOPY/MDEL/MMD/MKFSFAT/TAR) plus SH.BIN and RM.BIN. Staged by tools/selfhost-stage.sh:405-408; the source dist-staging is optional at build time and absent from this tree (Makefile:3486-3494), so a tree without it ships no toolchain. Plan keeps this in the hobbyos component for size (docs/pkg-repo-plan.md:219)."
+  },
+  {
+    "package": "hobbyos-installer",
+    "kind": "native-flat",
+    "arch": "both",
+    "component": "main",
+    "depends": [
+      "hobbyos-base"
+    ],
+    "files": [
+      {
+        "src": "$OBJ_DIR/install.bin",
+        "dest": "/INSTALL.BIN",
+        "mode": "0755",
+        "bytes": 522472
+      },
+      {
+        "src": "$OBJ_DIR/install.bin",
+        "dest": "/sbin/hobbyos-install",
+        "mode": "0755",
+        "bytes": 522472
+      }
+    ],
+    "approx_bytes": 1044944,
+    "notes": "Curses TUI disk installer (src/user/installer/{main,tui,wizard,install_engine,fs_format,gpt_writer}.c; Makefile:2291-2306) linking the ncurses stage. Staged twice: /INSTALL.BIN and /sbin/hobbyos-install (Makefile:3410-3411)."
+  },
+  {
+    "package": "hobbyos-fsck",
+    "kind": "native-flat",
+    "arch": "both",
+    "component": "main",
+    "depends": [
+      "hobbyos-base"
+    ],
+    "files": [
+      {
+        "src": "$OBJ_DIR/fsck_ext4.bin",
+        "dest": "/FSCKEXT4.BIN",
+        "mode": "0755",
+        "bytes": 223280
+      },
+      {
+        "src": "$OBJ_DIR/fsck_ext4.bin",
+        "dest": "/sbin/fsck.ext4",
+        "mode": "0755",
+        "bytes": 223280
+      },
+      {
+        "src": "$OBJ_DIR/fsck_ext4.bin",
+        "dest": "/bin/fsck.ext4",
+        "mode": "0755",
+        "bytes": 223280
+      }
+    ],
+    "approx_bytes": 669840,
+    "notes": "ext4 fsck built from the kernel's own ext4 code (src/user/fsck_ext4.c + src/kernel ext2/ext4 objects, Makefile:2279-2290). Three identical copies are staged (Makefile:3405,3407,3409). An ext4-root image needs it before first boot, so it is a base-image candidate rather than a truly optional package."
+  },
+  {
+    "package": "hobbyos-fbcon",
+    "kind": "native-flat",
+    "arch": "both",
+    "component": "main",
+    "depends": [
+      "hobbyos-base"
+    ],
+    "files": [
+      {
+        "src": "$OBJ_DIR/fbcon.bin",
+        "dest": "/FBCON.BIN",
+        "mode": "0755",
+        "bytes": 281608
+      }
+    ],
+    "approx_bytes": 281608,
+    "notes": "Framebuffer console front-end: draws ANSI on /dev/fb0 (src/user/installer/fbcon_host.c, Makefile:2311); staged at Makefile:3412."
+  },
+  {
+    "package": "hobbyos-ldso",
+    "kind": "library",
+    "arch": "both",
+    "component": "main",
+    "depends": [
+      "hobbyos-base"
+    ],
+    "files": [
+      {
+        "src": "$OBJ_DIR/LDHOBBY.SO",
+        "dest": "/LDHOBBY.SO",
+        "mode": "0755",
+        "bytes": 26912
+      },
+      {
+        "src": "$OBJ_DIR/libc.so",
+        "dest": "/LIBC.SO",
+        "mode": "0755",
+        "bytes": 449864
+      },
+      {
+        "src": "$OBJ_DIR/HDYN.BIN",
+        "dest": "/HDYN.BIN",
+        "mode": "0755",
+        "bytes": 8920
+      },
+      {
+        "src": "$OBJ_DIR/LSDYN.BIN",
+        "dest": "/LSDYN.BIN",
+        "mode": "0755",
+        "bytes": 7784
+      },
+      {
+        "src": "$OBJ_DIR/CATDYN.BIN",
+        "dest": "/CATDYN.BIN",
+        "mode": "0755",
+        "bytes": 8344
+      }
+    ],
+    "approx_bytes": 501824,
+    "notes": "Native dynamic-linking runtime (tools/build_libs.sh): LDHOBBY.SO is the PT_INTERP every dynamic native program names, LIBC.SO is the shared libc (docs/shared-libs.md \u00a75; Makefile:3541-3547,3570-3618). Measured with llvm-readelf on obj/arm: LSDYN.BIN/CATDYN.BIN/HDYN.BIN are ET_DYN with PT_INTERP '/LDHOBBY.SO' and DT_NEEDED [LIBC.SO]; LIBC.SO carries SONAME [LIBC.SO]; LDHOBBY.SO has no DT_NEEDED. Static builds do not need it, but the DYN override (Makefile:3551-3555) silently converts up to 44 programs (tools/dyn-programs.txt), so it must be installed first on any image where that directory is populated."
+  },
+  {
+    "package": "hobbyos-x11",
+    "kind": "native-flat",
+    "arch": "both",
+    "component": "main",
+    "depends": [
+      "hobbyos-base"
+    ],
+    "files": [
+      {
+        "src": "third_party/x11/build/$ARCH/bin/XHOBBY.BIN",
+        "dest": "/XHOBBY.BIN",
+        "mode": "0755",
+        "bytes": 2855376
+      },
+      {
+        "src": "third_party/x11/build/$ARCH/bin/ICEWM.BIN",
+        "dest": "/ICEWM.BIN",
+        "mode": "0755",
+        "bytes": 4592320
+      },
+      {
+        "src": "third_party/x11/build/$ARCH/bin/ICEWMBG.BIN",
+        "dest": "/ICEWMBG.BIN",
+        "mode": "0755",
+        "bytes": 3628128
+      },
+      {
+        "src": "third_party/x11/build/$ARCH/bin/ICESH.BIN",
+        "dest": "/ICESH.BIN",
+        "mode": "0755",
+        "bytes": 1469544
+      },
+      {
+        "src": "third_party/x11/build/$ARCH/bin/ICEWMHNT.BIN",
+        "dest": "/ICEWMHNT.BIN",
+        "mode": "0755",
+        "bytes": 1227776
+      },
+      {
+        "src": "third_party/x11/build/$ARCH/bin/HBHOST.BIN",
+        "dest": "/HBHOST.BIN",
+        "mode": "0755",
+        "bytes": 1634040
+      },
+      {
+        "src": "third_party/x11/build/$ARCH/bin/XCALCR.BIN",
+        "dest": "/XCALCR.BIN",
+        "mode": "0755",
+        "bytes": 1071560
+      },
+      {
+        "src": "third_party/x11/build/$ARCH/bin/XEYESR.BIN",
+        "dest": "/XEYESR.BIN",
+        "mode": "0755",
+        "bytes": 1065640
+      },
+      {
+        "src": "$OBJ_DIR/xsession.bin",
+        "dest": "/XSESSION.BIN",
+        "mode": "0755"
+      },
+      {
+        "src": "third_party/x11/build/$ARCH/disk/X11",
+        "dest": "/X11",
+        "mode": "0644",
+        "bytes": 6717615
+      },
+      {
+        "src": "third_party/x11/build/$ARCH/disk/ICEWM",
+        "dest": "/ICEWM",
+        "mode": "0644",
+        "bytes": 213794
+      },
+      {
+        "src": "third_party/x11/build/$ARCH/disk/TERMINFO",
+        "dest": "/TERMINFO",
+        "mode": "0644",
+        "bytes": 2691
+      }
+    ],
+    "approx_bytes": 24478484,
+    "notes": "[size is partial: 11 of 12 files measured; the rest are unbuilt or live outside this tree] The IceWM desktop payload: XHOBBY.BIN = X.Org 21.1.25 server (docs/chrome-plan.md:100), IceWM 4.1.0 + icesh/icewmbg/icewmhint, XSESSION.BIN (session supervisor, Makefile:2971-2980), HBHOST.BIN (pixel-mode window host the launcher attaches a 1920x1080 virtual display to, docs/l83-icewm-launcher.md:18), and the two real-libX11 demo clients XCALCR/XEYESR (third_party/x11/README.md:189-190). Every file in build/<arch>/bin is staged to /<NAME>.BIN and build/<arch>/disk/* to the same path by src/user/x11sess/stage-disk.sh:25-58, invoked only when DESKTOP=icewm (Makefile:3556-3559). All sizes measured under third_party/x11/build/arm: 8 binaries = 17,544,384 B, data X11 6,717,615 + ICEWM 213,794 + TERMINFO 2,691 B. XL because of the 6.7 MB font tree, not the binaries."
+  },
+  {
+    "package": "hobbyos-x11-apps",
+    "kind": "native-flat",
+    "arch": "both",
+    "component": "main",
+    "depends": [
+      "hobbyos-base",
+      "hobbyos-x11"
+    ],
+    "files": [
+      {
+        "src": "$OBJ_DIR/xcalc.bin",
+        "dest": "/XCALC.BIN",
+        "mode": "0755",
+        "bytes": 106568
+      },
+      {
+        "src": "$OBJ_DIR/antfarm.bin",
+        "dest": "/ANTFARM.BIN",
+        "mode": "0755",
+        "bytes": 125432
+      },
+      {
+        "src": "$OBJ_DIR/xeyes.bin",
+        "dest": "/XEYES.BIN",
+        "mode": "0755",
+        "bytes": 91104
+      },
+      {
+        "src": "$OBJ_DIR/xnibbler.bin",
+        "dest": "/XNIBBLER.BIN",
+        "mode": "0755",
+        "bytes": 95328
+      }
+    ],
+    "approx_bytes": 418432,
+    "notes": "Native X11 clients built against the repo's own Xlib (src/user/x11/xlib_*.c; X11_LIB_OBJS Makefile:2647-2688): xcalc, xantfarm, xeyes, xnibbler. They need a running X server (hence the hobbyos-x11 edge) and do NOT use the desktop's wm_* toolkit. Destinations Makefile:3455-3458; all four are pinned in the menu (src/user/desktop.c:936,944). Note XNIBBLER is staged twice (also /GAMES/XNIBBLER.BIN, Makefile:3194)."
+  },
+  {
+    "package": "hobbyos-gtk",
+    "kind": "native-flat",
+    "arch": "both",
+    "component": "main",
+    "depends": [
+      "hobbyos-base",
+      "hobbyos-x11"
+    ],
+    "files": [
+      {
+        "src": "$OBJ_DIR/gtk.bin",
+        "dest": "/GTK.BIN",
+        "mode": "0755"
+      }
+    ],
+    "approx_bytes": null,
+    "notes": "[size is partial: 0 of 1 files measured; the rest are unbuilt or live outside this tree] GTK3 acceptance app (src/user/gtk_demo.c) statically linked against the X11 stage's libgtk-3/libgdk-3 closure (Makefile:2057-2080). UNBUILT: obj/arm/gtk.bin is absent although the gtk3 stamp exists (third_party/x11/build/arm/prefix/.stamps/gtk3). Staged only on DESKTOP=icewm with MEDIA_SKIP!=1 (Makefile:3131,3471)."
+  },
+  {
+    "package": "hobbyos-parole",
+    "kind": "native-flat",
+    "arch": "both",
+    "component": "hobbyos",
+    "depends": [
+      "hobbyos-base",
+      "hobbyos-x11",
+      "hobbyos-gtk"
+    ],
+    "files": [
+      {
+        "src": "$OBJ_DIR/parole.bin",
+        "dest": "/PAROLE.BIN",
+        "mode": "0755",
+        "bytes": 44737936
+      }
+    ],
+    "approx_bytes": 44737936,
+    "notes": "Parole 4.18.1 media player: static GTK3 + GStreamer 1.24.10 + FFmpeg 6.1.2 closure (third_party/parole, Makefile:2116-2130). Size measured at third_party/parole/build/arm/PAROLE.BIN; the copy into obj/arm/parole.bin has not been made in this tree, so the package would be built from that artefact. L size class \u2014 hobbyos component."
+  },
+  {
+    "package": "hobbyos-vlc",
+    "kind": "native-flat",
+    "arch": "both",
+    "component": "hobbyos",
+    "depends": [
+      "hobbyos-base",
+      "hobbyos-x11"
+    ],
+    "files": [
+      {
+        "src": "$OBJ_DIR/vlc.bin",
+        "dest": "/VLC.BIN",
+        "mode": "0755",
+        "bytes": 23568672
+      }
+    ],
+    "approx_bytes": 23568672,
+    "notes": "VLC 3.0.21 with a static module bank (third_party/vlc/build.sh, Makefile:2132-2148); size measured at third_party/vlc/build/arm/VLC.BIN. NOT STAGED: no STG_PUT, no stage script and no disk mode references VLC_BIN \u2014 it is built but no shipped image carries it, so it is 'optional and currently unshipped'."
+  },
+  {
+    "package": "hobbyos-libreoffice",
+    "kind": "native-flat",
+    "arch": "both",
+    "component": "hobbyos",
+    "depends": [
+      "hobbyos-base",
+      "hobbyos-x11"
+    ],
+    "files": [
+      {
+        "src": "$OBJ_DIR/soffice.bin",
+        "dest": "/SOFFICE.BIN",
+        "mode": "0755",
+        "bytes": 3117016
+      },
+      {
+        "src": "$OBJ_DIR/swriter.bin",
+        "dest": "/SWRITER.BIN",
+        "mode": "0755",
+        "bytes": 2341416
+      },
+      {
+        "src": "$OBJ_DIR/scalc.bin",
+        "dest": "/SCALC.BIN",
+        "mode": "0755",
+        "bytes": 2996808
+      },
+      {
+        "src": "$OBJ_DIR/simpress.bin",
+        "dest": "/SIMPRESS.BIN",
+        "mode": "0755",
+        "bytes": 2351544
+      },
+      {
+        "src": "$OBJ_DIR/sdraw.bin",
+        "dest": "/SDRAW.BIN",
+        "mode": "0755",
+        "bytes": 2326872
+      },
+      {
+        "src": "$OBJ_DIR/smath.bin",
+        "dest": "/SMATH.BIN",
+        "mode": "0755",
+        "bytes": 2318056
+      },
+      {
+        "src": "$OBJ_DIR/sbase.bin",
+        "dest": "/SBASE.BIN",
+        "mode": "0755",
+        "bytes": 2806376
+      }
+    ],
+    "approx_bytes": 18258088,
+    "notes": "Seven LibreOffice-class apps sharing one engine + the X11 client libs (src/user/libreoffice/*/*_main.c, LO_CORE_OBJS; Makefile:2870-2945). Sizes obj/arm/*.bin, total 18,258,088 B. Staged as /SOFFICE.BIN ... /SBASE.BIN only when LO_ON_DISK is non-empty (Makefile:3117-3120,3340-3348), i.e. when an X client prefix exists. Each binary is 2.3-3.1 MB, above the 1 MiB flat cap, so they already ride the address-space path (USER_IMG_SIZE, src/include/vm.h:45)."
+  },
+  {
+    "package": "hobbyos-browser",
+    "kind": "native-flat",
+    "arch": "both",
+    "component": "hobbyos",
+    "depends": [
+      "hobbyos-base",
+      "hobbyos-gui"
+    ],
+    "files": [
+      {
+        "src": "$OBJ_DIR/browser.bin",
+        "dest": "/BROWSER.BIN",
+        "mode": "0755",
+        "bytes": 104250192
+      },
+      {
+        "src": "third_party/fonts/dejavu-2.37/ttf/DejaVuSans.ttf",
+        "dest": "/DEJAVU.TTF",
+        "mode": "0644",
+        "bytes": 757076
+      },
+      {
+        "src": "certs/cacert.pem",
+        "dest": "/CERTS/CA.PEM",
+        "mode": "0644",
+        "bytes": 214409
+      }
+    ],
+    "approx_bytes": 105221677,
+    "notes": "WebKit WebProcess flat image from the vendored fork (third_party/webkit-hobbyos; Makefile:154-172). 104,250,192 B measured at obj/arm/browser.bin \u2014 >100 MiB, which is exactly why plan \u00a72.2 keeps it in the hobbyos component (docs/pkg-repo-plan.md:75-76,219). Staged with its font and CA bundle at Makefile:3283-3292; without /CERTS/CA.PEM every https navigation fails silently (Makefile:3176-3180). It can only load through the address-space path (128 MiB USER_IMG_SIZE, src/include/vm.h:45), never the 1 MiB legacy loader."
+  },
+  {
+    "package": "hobbyos-xcompat",
+    "kind": "library",
+    "arch": "intel",
+    "component": "main",
+    "depends": [
+      "hobbyos-glibc231"
+    ],
+    "files": [
+      {
+        "src": "obj/xcompat/libX11.so.6",
+        "dest": "/LIB64/libX11.so.6",
+        "mode": "0755"
+      },
+      {
+        "src": "obj/xcompat/libXi.so.6",
+        "dest": "/LIB64/libXi.so.6",
+        "mode": "0755"
+      },
+      {
+        "src": "obj/xcompat/libasound.so.2",
+        "dest": "/LIB64/libasound.so.2",
+        "mode": "0755"
+      },
+      {
+        "src": "obj/xcompat/libpulse.so.0",
+        "dest": "/LIB64/libpulse.so.0",
+        "mode": "0755"
+      },
+      {
+        "src": "obj/xcompat/libpulse-simple.so.0",
+        "dest": "/LIB64/libpulse-simple.so.0",
+        "mode": "0755"
+      },
+      {
+        "src": "obj/xcompat/libudev.so.1",
+        "dest": "/LIB64/libudev.so.1",
+        "mode": "0755"
+      },
+      {
+        "src": "obj/sdl_test_app_pie",
+        "dest": "/GAMES/SDLTEST.ELF",
+        "mode": "0755",
+        "bytes": 51616
+      }
+    ],
+    "approx_bytes": 51616,
+    "notes": "[size is partial: 1 of 7 files measured; the rest are unbuilt or live outside this tree] The compat DSO set: real sonames, x86_64 SysV ELF, built -fPIC -shared -nostdlib with the host compiler and raw syscalls, and by contract ZERO DT_NEEDED (src/user/xcompat/Makefile.inc:10-20,90-131). Six DSOs (libX11.so.6, libXi.so.6, libasound.so.2, libpulse.so.0, libpulse-simple.so.0, libudev.so.1), x86_64-only (XCOMPAT_DSOS_ENABLED filters ARCH=intel, Makefile.inc:87). UNBUILT here \u2014 obj/xcompat/ does not exist \u2014 so the only measured artefact is the SDLTEST.ELF smoke title (51,616 B, static-pie, no DT_NEEDED per llvm-readelf -d). Staged to /LIB64 by src/user/xcompat/stage.sh:42-52. The glibc-2.31 edge exists because these DSOs are dlopen()ed into an already-running glibc process; plan \u00a77 states it as 'libc6 (>= 2.31)' (docs/pkg-repo-plan.md:218)."
+  },
+  {
+    "package": "hobbyos-glibc231",
+    "kind": "library",
+    "arch": "intel",
+    "component": "main",
+    "depends": [],
+    "files": [
+      {
+        "src": "(glibc 2.31 pin) lib/x86_64-linux-gnu/ld-2.31.so",
+        "dest": "/LIB64/ld-linux-x86-64.so.2",
+        "mode": "0755"
+      },
+      {
+        "src": "(glibc 2.31 pin) libc-2.31.so",
+        "dest": "/LIB64/libc.so.6",
+        "mode": "0755"
+      },
+      {
+        "src": "(glibc 2.31 pin) libm-2.31.so",
+        "dest": "/LIB64/libm.so.6",
+        "mode": "0755"
+      },
+      {
+        "src": "(glibc 2.31 pin) libpthread-2.31.so",
+        "dest": "/LIB64/libpthread.so.0",
+        "mode": "0755"
+      },
+      {
+        "src": "(glibc 2.31 pin) libdl-2.31.so",
+        "dest": "/LIB64/libdl.so.2",
+        "mode": "0755"
+      },
+      {
+        "src": "(glibc 2.31 pin) librt-2.31.so",
+        "dest": "/LIB64/librt.so.1",
+        "mode": "0755"
+      },
+      {
+        "src": "(glibc 2.31 pin) libgcc_s.so.1",
+        "dest": "/LIB64/libgcc_s.so.1",
+        "mode": "0755"
+      },
+      {
+        "src": "(same 7 files again)",
+        "dest": "/lib/x86_64-linux-gnu/",
+        "mode": "0755"
+      },
+      {
+        "src": "(the same interpreter)",
+        "dest": "/lib64/ld-linux-x86-64.so.2",
+        "mode": "0755"
+      }
+    ],
+    "approx_bytes": null,
+    "notes": "[size is partial: 0 of 9 files measured; the rest are unbuilt or live outside this tree] The Ubuntu 20.04 / glibc 2.31 runtime every Linux-ABI program resolves against: ld-linux plus libc/libm/libpthread/libdl/librt/libgcc_s, staged twice (into /LIB64 and /lib/x86_64-linux-gnu) plus /lib64/ld-linux-x86-64.so.2 (tools/jdk/stage.sh:65-77; tools/rw/mkdisk-rimworld.sh:100-113). Provenance and sha256: docs/cp-pins.md:55-59 (libc6_2.31-0ubuntu9.18_amd64.deb). UNBUILT / not in tree: the pin lives outside the repo ($GLIBC231, default ~/.hermes/cache/scratch/glibc231), so no size is claimed. This is the symbol-version ceiling for everything except Chrome: every compat ELF must be <= GLIBC_2.31 (docs/cp-audio.md:202)."
+  },
+  {
+    "package": "hobbyos-mesa",
+    "kind": "library",
+    "arch": "intel",
+    "component": "main",
+    "depends": [
+      "hobbyos-glibc231",
+      "hobbyos-xcompat"
+    ],
+    "files": [
+      {
+        "src": "obj/mesa/lib/libGL.so.1",
+        "dest": "/LIB64/libGL.so.1",
+        "mode": "0755"
+      },
+      {
+        "src": "obj/mesa/lib/libGL.so.1 (second copy: FAT16 has no symlinks)",
+        "dest": "/LIB64/libGLX.so.0",
+        "mode": "0755"
+      }
+    ],
+    "approx_bytes": 40000000,
+    "notes": "[size is partial: 0 of 2 files measured; the rest are unbuilt or live outside this tree] Mesa GL 3.3 frontend for HobbyOS x86_64 (tools/mesa/build-hobbyos.sh:2), dlopen()ed into a compat process: no DT_NEEDED, and every one of its 252 undefined symbols must already be in scope with the pinned libc 2.31 + /LIB64/libX11.so.6 (tools/mesa/stage.sh:5-16). Staged as two identical copies of about 20 MB each \u2014 the script states '20 MB twice' (tools/mesa/stage.sh:14-16), which is the only size basis; UNBUILT here (obj/mesa/ absent). Plan \u00a77's row ('libGL.so.1, six X-ext stubs', docs/pkg-repo-plan.md:218) undercounts the tree: six xcompat DSOs plus these two files."
+  },
+  {
+    "package": "hobbyos-jdk",
+    "kind": "linux-elf",
+    "arch": "intel",
+    "component": "hobbyos",
+    "depends": [
+      "hobbyos-glibc231"
+    ],
+    "files": [
+      {
+        "src": "third_party/jdk-27 (Temurin 27.0.1.1+4)",
+        "dest": "/JDK",
+        "mode": "0755"
+      },
+      {
+        "src": "third_party/jdk-27/lib/modules",
+        "dest": "/JDK/lib/modules",
+        "mode": "0755"
+      }
+    ],
+    "approx_bytes": null,
+    "notes": "[size is partial: 0 of 2 files measured; the rest are unbuilt or live outside this tree] Temurin JDK 27.0.1.1+4 staged wholesale to /JDK (tools/jdk/stage.sh:79-91; the pin is reproduced by tools/jdk/fetch-jdk.sh, tools/jdk/README.md:12,43). Size basis: lib/modules alone is a 140 MiB jimage mapped in one call (tools/jdk/README.md:84), so the package is XL; no number is invented for the rest because the payload is not in this tree (third_party/jdk-27 is a symlink into an operator cache that is empty here). x86_64 only: the stage script installs /lib/x86_64-linux-gnu and /lib64/ld-linux-x86-64.so.2. It also needs VM_OBJ_MAX_BYTES >= the jimage size \u2014 the old 64 MiB cap had to be raised (tools/jdk/README.md:84)."
+  },
+  {
+    "package": "debian13-rootfs",
+    "kind": "meta",
+    "arch": "both",
+    "component": "hobbyos",
+    "depends": [],
+    "files": [
+      {
+        "src": "tools/chrome/mk_debian13_rootfs.sh -> reproducible Debian 13 (trixie) rootfs",
+        "dest": "/",
+        "mode": "0755"
+      }
+    ],
+    "approx_bytes": null,
+    "notes": "[size is partial: 0 of 1 files measured; the rest are unbuilt or live outside this tree] The Linux-ABI userland itself: a reproducible debootstrap Debian 13 (glibc 2.41) ext2 rootfs, 432 dpkg packages, built by tools/chrome/mk_debian13_rootfs.sh (plan \u00a71, docs/pkg-repo-plan.md:24-25; docs/chrome-plan.md:22). NOT packaged by us and NOT packageable by us: it is the base on which every Linux-ABI package lands, and it already carries its own dpkg database. Recorded so Chrome's dependency edge points at something real. Size not measured here \u2014 the rootfs is a build product, absent from this tree."
+  },
+  {
+    "package": "google-chrome",
+    "kind": "linux-elf",
+    "arch": "both",
+    "component": "hobbyos",
+    "depends": [
+      "debian13-rootfs",
+      "hobbyos-x11"
+    ],
+    "files": [
+      {
+        "src": "google-chrome-stable_158.0.8127.107-1_{amd64,arm64}.deb (Google)",
+        "dest": "/opt/google/chrome/chrome",
+        "mode": "0755"
+      },
+      {
+        "src": "(from the same .deb)",
+        "dest": "/opt/google/chrome/chrome-sandbox",
+        "mode": "4755"
+      },
+      {
+        "src": "(from the same .deb)",
+        "dest": "/usr/bin/google-chrome",
+        "mode": "0755"
+      }
+    ],
+    "approx_bytes": 299892736,
+    "notes": "[size is partial: 0 of 3 files measured; the rest are unbuilt or live outside this tree] Unmodified official Google Chrome Stable 158.0.8127.107-1 installed by its own .deb into a Debian 13 (glibc 2.41) ext2 rootfs: dpkg --verify == 0, chrome-sandbox 04755, both amd64 and arm64 (docs/chrome-acceptance-report.md:20,34). NOT ours to repackage \u2014 the package name, version and maintainer scripts are Google's, so this is recorded as an external dependency of the hobbyos component, not as a hobbyos-* package. Size basis: 'demand-paged 286 MiB ELF execve' measured on arm64 (docs/chrome-acceptance-report.md:20) -> 286 MiB = 299,892,736 B. Dependency facts: max GLIBC symbol version GLIBC_2.25, 39 external DT_NEEDED DSOs plus the GTK3/NSS/D-Bus/Fontconfig closure (docs/chrome-plan.md:22,113). Its Depends names debian13-rootfs, NOT the 2.31 pin: Chrome must never resolve against /LIB64's 2.31 libc."
+  },
+  {
+    "package": "rimworld",
+    "kind": "linux-elf",
+    "arch": "intel",
+    "component": "hobbyos",
+    "depends": [
+      "hobbyos-glibc231",
+      "hobbyos-xcompat",
+      "hobbyos-mesa",
+      "hobbyos-x11"
+    ],
+    "files": [
+      {
+        "src": "RimWorldLinux payload tree (proprietary, never committed)",
+        "dest": "/GAMES/RIMWORLD",
+        "mode": "0755"
+      },
+      {
+        "src": "<payload>/UnityPlayer.so",
+        "dest": "/RWDSO/UnityPlayer.so",
+        "mode": "0755"
+      },
+      {
+        "src": "obj/rw/RimWorldLinux.ad9 (in-tree AD-9 launcher)",
+        "dest": "/GAMES/RIMWORLD/RimWorldLinux",
+        "mode": "0755"
+      }
+    ],
+    "approx_bytes": 806000000,
+    "notes": "[size is partial: 0 of 3 files measured; the rest are unbuilt or live outside this tree] Unity/Mono game payload, 806 MB apparent (Makefile:3156-3164), staged by tools/rw/mkdisk-rimworld.sh (DEST ::/GAMES/RIMWORLD, line 41). The script refuses a payload that lives inside the repo (mkdisk-rimworld.sh:236-240), so this can only ever be a fetch-and-stage package. Three non-obvious files: UnityPlayer.so is dlopen()ed from /RWDSO (31 MB, :127-133); the shipped RimWorldLinux stub is ET_EXEC linked at 0x200000 and is REFUSED by the kernel (spawn_ex ENOEXEC), so an in-tree AD-9 launcher replaces it and the original is kept as RimWorldLinux.orig (:135-158); libz.so.1 and libstdc++.so.6 must come from a glibc-2.31-era distro or Mono will not load (:160-190). DT_NEEDED of the real binary is not measurable here (payload absent); its documented needs are glibc 2.31, libX11, libGL, libz, libstdc++ (mkdisk-rimworld.sh:96-101)."
+  },
+  {
+    "package": "steam-proton",
+    "kind": "linux-elf",
+    "arch": "intel",
+    "component": "hobbyos",
+    "depends": [
+      "hobbyos-glibc231",
+      "hobbyos-mesa",
+      "hobbyos-xcompat"
+    ],
+    "files": [
+      {
+        "src": "Proton/Wine runtime ('Proton - Experimental' from the Steam library)",
+        "dest": "/CP/WINE",
+        "mode": "0755"
+      }
+    ],
+    "approx_bytes": 211812352,
+    "notes": "[size is partial: 0 of 1 files measured; the rest are unbuilt or live outside this tree] Steam's Proton (Wine) runtime used by the Cyberpunk 2077 lane: 202 MiB at /CP/WINE (docs/cyberpunk.md:214) -> 211,812,352 B. Research infrastructure, not a shipped package: no recipe in this tree installs /CP, and the Steam client itself is deliberately absent (only Proton's steam.exe bridge and lsteamclient are in the process tree, docs/cyberpunk.md:58-72). Every ELF in the closure audits <= GLIBC_2.31 (docs/cp-audio.md:202)."
+  },
+  {
+    "package": "steam",
+    "kind": "linux-elf",
+    "arch": "intel",
+    "component": "hobbyos",
+    "depends": [
+      "hobbyos-glibc231"
+    ],
+    "files": [
+      {
+        "src": "Valve steamrt64 bootstrapper (11.9 MB ET_DYN) + downloaded client tree",
+        "dest": "/EXT/STEAM",
+        "mode": "0755"
+      }
+    ],
+    "approx_bytes": 2200000000,
+    "notes": "[size is partial: 0 of 1 files measured; the rest are unbuilt or live outside this tree] NOT IN THIS WORKTREE'S BASE: the Steam lane is two commits ahead of origin/main (1985322e, docs/steam.md + tools/steam/) and is recorded here because the task names it. Valve's own steamrt64 installer runs on x86_64: loader accepts an 11.9 MB ET_DYN with PT_INTERP /lib64/ld-linux-x86-64.so.2, downloads the 505 MB client, extracts to /EXT/STEAM, total 2.2 G used of an 8 G volume; it then dies on the missing GLib stack (libglib-2.0.so.0) before the CEF-based login window (docs/steam.md:7-55). Highest required symbol version GLIBC_2.30, so the 2.31 pin suffices; the bootstrapper's own NEEDED list is libdl/libm/libpthread/libc + ld-linux (docs/steam.md:29-33). The 32-bit ubuntu12 client is out of scope (no i386 ELF support). Size 2.2 GB is the installed tree measured on the lane, i.e. XL; there is nothing in this tree to measure."
+  },
+  {
+    "package": "sqlite",
+    "kind": "library",
+    "arch": "both",
+    "component": "main",
+    "depends": [],
+    "files": [],
+    "approx_bytes": null,
+    "notes": "SQLite 3.49.2.0 amalgamation with a first-party VFS: src/user/sqlite_os.c is the whole OS port (one 'hobby' VFS over the libc file API, mutex methods over libpthread, SQLITE_THREADSAFE=1, WAL omitted) \u2014 Makefile:2690-2701. It is a STATIC library: sqlite3.o is 4,205,896 B and sqlite_os.o 40,880 B in obj/arm, linked into sqltest.bin (775,400 B) and into the LibreOffice apps (LO_OBJ_DEPS, Makefile:2774-2775). There is no standalone binary, so nothing to package at runtime; a -dev-style package would ship the .a, which this tree never stages."
+  }
+]

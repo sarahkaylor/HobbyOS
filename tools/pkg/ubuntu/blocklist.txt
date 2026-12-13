@@ -1,0 +1,101 @@
+# Ubuntu packages HobbyOS must NEVER install from an upstream archive.
+#
+# One POSIX-extended regex per line (matched against the *package name* with
+# re.fullmatch).  Comments and blank lines ignored.  Kept deliberately broad:
+# a false positive costs one allowlist discussion, a false negative replaces
+# part of the guest's operating system with a Debian/Ubuntu-centric package
+# whose maintainer scripts assume systemd, udev, a running dbus and a real
+# kernel — none of which HobbyOS's Linux-ABI layer provides.
+#
+# guard_check.py enforces this at install time; repo.py refuses to index any of
+# these from a mirrored upstream archive as well.
+
+# kernel, boot, firmware, initramfs
+^linux-.*
+^linux$
+^linux-image.*
+^linux-headers.*
+^linux-modules.*
+^linux-firmware.*
+^linux-base$
+^grub.*
+^shim.*
+^efibootmgr$
+^initramfs-tools.*
+^dracut.*
+^kexec-tools$
+^mdadm$
+^lvm2$
+^cryptsetup.*
+^plymouth.*
+
+# init / service management / device management
+^systemd.*
+^udev$
+^init-system-helpers$
+^sysvinit.*
+^dbus.*
+^elogind.*
+^seatd$
+^polkitd.*
+^snapd.*
+^apparmor.*
+^selinux.*
+^auditd$
+
+# display managers / display servers / drivers
+^gdm3$
+^lightdm.*
+^sddm.*
+^lxdm.*
+^xdm$
+^xorg$
+^xserver-xorg.*
+^xwayland$
+^wayland$
+^mesa-vulkan-drivers$
+^nvidia-.*
+^fglrx.*
+^virtualbox-guest.*
+^open-vm-tools.*
+^qemu-guest-agent$
+
+# network stack daemons and anything that rewrites the guest's networking
+^NetworkManager.*
+^netplan.*
+^systemd-resolved$
+^resolvconf$
+^ifupdown$
+^isc-dhcp-.*
+^wpa.*
+^hostapd$
+^iptables$
+^nftables$
+^ufw$
+^firewalld.*
+^openssh-server$
+^openssh-client$        # the guest has no need; a shell client is not a package dep
+^openssh-sftp-server$
+
+# storage / fs tooling that can reformat or mount the HobbyOS disks
+^e2fsprogs$
+^xfsprogs$
+^btrfs-progs$
+^mdadm$
+^parted$
+^gdisk$
+^fdisk$
+^util-linux$            # ships mount/umount/swapon and init-script integration
+^mount$
+^systemd-sysv$
+^dkms$
+^build-essential$
+^gcc-.*
+^g\+\+-.*
+^make$
+^cmake$
+^binutils.*
+^dpkg-dev$
+^fakeroot$
+^debhelper.*
+^devscripts$

@@ -60,6 +60,27 @@ struct cpu_local {
 
 extern struct cpu_local cpu_locals[];
 
+/* x86_64: how much of each CPU's 64 KiB stack slice is reserved for the BOOT /
+ * SCHEDULER stack.  `kernel_stack` (= RSP0 for user->kernel traps, and the
+ * stack every syscall entry switches to) is placed this far below
+ * __stack_top, so the region ABOVE it belongs to the persistent boot chain
+ * (boot.s -> main() -> start_scheduler(), which never returns) and the region
+ * below it is the transient trap/syscall stack.
+ *
+ * This is a correctness boundary, not a tuning knob: the idle loop's frame
+ * lives in the reserve and stays live across every task the CPU runs
+ * (`scheduler_return_ctx` + longjmp restores RSP, never the stack contents),
+ * so a trap stack that grows past RSP0 writes through the dormant idle frame.
+ * Measured before this reserve existed (4 KiB, which the boot chain had
+ * outgrown): a [PFL] page-fault row emitted inside a #PF on CPU 0 put its
+ * 260-byte kline buffer at RSP0-0x274, i.e. exactly on start_scheduler's
+ * spilled `cpu` local, and the next return to idle took a #GP in
+ * `lw_disp_arm_slot[cpu]` (docs/pkg-gate-gp-x64.md).
+ *
+ * 16 KiB leaves the boot chain (measured ~5.3 KiB on CPU 0) a 3x margin and
+ * still leaves 48 KiB of trap stack, above SEC-10's 8 KiB exhaustion margin. */
+#define KERNEL_TRAP_RESERVE_BYTES (16u * 1024u)
+
 /* Number of cores that have actually run trap_init_core_with_id.  AP bring-up
  * is sequential, so ids 0..n-1 are exactly the initialized ones. */
 uint32_t smp_init_count(void);

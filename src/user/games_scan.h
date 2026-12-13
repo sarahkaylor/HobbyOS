@@ -49,4 +49,10 @@ int games_kind_str(int kind, char *buf, int n);
  * entry classified.  Returns the count. */
 int games_scan_dir(struct games_entry *out, int max);
 
+/* Guest-side generalisation of the scan above: read `dir` (e.g. "/GAMES",
+ * "/APPS") and return its launchable entries, classified.  The packaged
+ * application set installs to /APPS so the desktop menu and the shell can
+ * find dpkg-installed programs without writing into the disk root. */
+int dir_scan_dir(const char *dir, struct games_entry *out, int max);
+
 #endif

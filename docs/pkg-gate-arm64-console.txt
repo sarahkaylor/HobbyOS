@@ -1,0 +1,94 @@
+# HobbyOS aarch64 package-gate console evidence (committed excerpt).
+# C1 source: evidence/pkg-arm64/c1-live-20261213T004322Z/serial.log ; P0 source: evidence/pkg-arm64/p0-20261213T005208Z-51752/serial.log
+# Full logs stay under evidence/pkg-arm64/ (gitignored).
+# Extracted 2026-12-13T00:53:59Z with: grep -a '^\[C1\]|^HTTP/|^Fetched |^card 0:' and '^\[P0\]'
+
+## C1 gate: tools/gate/t3_arm64_c1_debian13.sh (C1_OFFLINE=0 C1_TIMEOUT=240)
+[C1] === START ===
+[C1] uname: Linux hobbyos 6.1-hobbyos #1 HobbyOS aarch64 GNU/Linux
+[C1] id: uid=0(root) gid=0(root) groups=0(root)
+[C1] pipe: HELLO-ARM64
+[C1] readlink-py3: python3.13
+[C1] symlink+readlink: /etc/os-release
+[C1] link+mv+cat: hello-vfs
+[C1] dpkg: Debian 'dpkg' package management program version 1.22.22 (arm64). pkgs=432
+[C1] apt-get: apt 3.0.4 (arm64)
+[C1] gpgv: gpgv (GnuPG) 2.4.7
+[C1] curl: curl 8.14.1 (aarch64-unknown-linux-gnu) libcurl/8.14.1 OpenSSL/3.5.10 zlib/1.3.1 brotli/1.1.0 zstd/1.5.7 libidn2/2.3.8 libpsl/0.21.2 libssh2/1.11.1 nghttp2/1.64.0 nghttp3/1.8.0 librtmp/2.3 OpenLDAP/2.6.10
+[C1] python3: Python 3.13.5
+[C1] py3 ok: 41c40cbffddad13d OpenSSL 3.5.10 1 Dec 2026 urandom= 16 total_mb= 4096 avail_mb= 2973
+[C1] aplay:
+card 0: VirtIO [VirtIO SoundCard], device 0: virtio-snd [VirtIO PCM 0]
+[C1] curl-https:
+HTTP/2 200 
+[C1] apt-get update:
+Fetched 10.2 MB in 2s (4206 kB/s)
+[C1] === ALL PASS ===
+
+## P0 gate: tools/pkg/gate_p0_arm64.sh --timeout 240 --pkg hello
+[P0] === P0 START ===
+[P0] kernel: Linux hobbyos 6.1-hobbyos #1 HobbyOS aarch64 GNU/Linux
+[P0] dpkg-version: Debian 'dpkg' package management program version 1.22.22 (arm64).
+[P0] dpkg-arch: arm64
+[P0] dpkg-query-count: 432
+[P0] dpkg-not-ii-count: 0
+[P0] apt-version: apt 3.0.4 (arm64)
+[P0] apt-update: BEGIN
+[P0] apt-update-rc: 0
+[P0] apt-update-fetched: Fetched 10.2 MB in 3s (4081 kB/s)
+[P0] apt-update: Get:1 http://deb.debian.org/debian trixie InRelease [140 kB]
+[P0] apt-update: Get:2 http://security.debian.org/debian-security trixie-security InRelease [43.4 kB]
+[P0] apt-update: Get:3 http://deb.debian.org/debian trixie-updates InRelease [47.3 kB]
+[P0] apt-update: Get:4 http://security.debian.org/debian-security trixie-security/contrib arm64 Packages [3152 B]
+[P0] deb-pool-path: pool/main/h/hello/hello_2.10-5_arm64.deb
+[P0] deb-curl: 52660 bytes
+[P0] deb-sha256: 7a917c7f44fbd3373dff0f35a0b6bdf8ef564ff90579d8b130ff52fbf33fce1f
+[P0] deb-info-package: hello
+[P0] deb-info-version: 2.10-5
+[P0] deb-info-arch: arm64
+[P0] deb-info-installed-size-kib: 312
+[P0] deb-info-rc: 0
+[P0] deb-info-head:  new Debian package, version 2.0.
+[P0] deb-contents: drwxr-xr-x root/root         0 2025-04-16 09:50 ./
+[P0] deb-contents: drwxr-xr-x root/root         0 2025-04-16 09:50 ./usr/
+[P0] deb-contents: drwxr-xr-x root/root         0 2025-04-16 09:50 ./usr/bin/
+[P0] deb-contents: -rwxr-xr-x root/root     68232 2025-04-16 09:50 ./usr/bin/hello
+[P0] install: BEGIN hello
+[P0] install-rc: 0
+[P0] install: The following NEW packages will be installed:
+[P0] install: Unpacking hello (2.10-5) ...
+[P0] install: Setting up hello (2.10-5) ...
+[P0] installed-version: 2.10-5
+[P0] installed-status: ii 
+[P0] dpkg-L-count: 143
+[P0] dpkg-L: /.
+[P0] dpkg-L: /usr
+[P0] dpkg-L: /usr/bin
+[P0] dpkg-L: /usr/bin/hello
+[P0] dpkg-L: /usr/share
+[P0] dpkg-L: /usr/share/doc
+[P0] dpkg-L: /usr/share/doc/hello
+[P0] dpkg-L: /usr/share/doc/hello/NEWS.gz
+[P0] dpkg-L: /usr/share/doc/hello/changelog.Debian.gz
+[P0] dpkg-L: /usr/share/doc/hello/changelog.gz
+[P0] dpkg-S: hello: /usr/bin/hello
+[P0] run-installed: Hello, world!
+[P0] verify-rc: 0
+[P0] verify-lines: 0
+[P0] verify-pkg-rc: 0
+[P0] verify-pkg-lines: 0
+[P0] remove: BEGIN hello
+[P0] remove-rc: 0
+[P0] remove: Removing hello (2.10-5) ...
+[P0] removed-query: absent
+[P0] dpkg-query-count-after: 432
+[P0] dpkg-i: BEGIN /tmp/probe.deb (informational)
+[P0] dpkg-i-rc: 0
+[P0] dpkg-i-status: ii 
+[P0] dpkg-i-run: Hello, world!
+[P0] dpkg-r-rc: 0
+[P0] dpkg-r-query: absent
+[P0] === ALL PASS ===
+
+## kernel halt (P0 serial log, tail)
+System halt from CPU 2.
