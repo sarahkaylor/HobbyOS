@@ -80,6 +80,25 @@ SSH access (key-only, no password anywhere):
 | Login proof | `ssh -i ~/.ssh/id_rsa4096_hobbyrepo sarah@192.168.0.30 hostnamectl` → `Static hostname: repo` |
 | Account state | `passwd -S sarah` → `sarah L` (locked), `passwd -S root` → `root L` |
 
+### What the web root actually serves
+
+`autoindex off` plus `try_files $uri =404` refuses **directory** URIs, so
+`GET /hobbyos/` was a 404 even though every file under it answered 200 — the
+archive looked broken to a browser while `apt` worked perfectly. Two changes:
+
+* `tools/pkg/repo.py` writes `index.html` at the archive root (components,
+  architectures, the apt line, the keyring URL, and a table of every stanza).
+  Generated, so it cannot drift from the index; `verify.py` still passes 14/14
+  with it present.
+* the nginx vhost gained exactly one extra location —
+  `location = /$BASE_PATH/ { index index.html; }` — so the curated page is served
+  at the archive root while every other directory stays 404 (`GET /hobbyos/dists/`
+  → 404, confirmed) and no listing is ever exposed.
+
+Observed after the change: `/hobbyos/` 200 (2 890 B), `/hobbyos/index.html` 200,
+`/hobbyos/dists/` 404, `/hobbyos/dists/stable/InRelease` 200,
+`/hobbyos/hobbyos-archive.gpg` 200.
+
 ## 3. Hardening controls
 
 `tools/pkg/vm-bootstrap/harden_repo_vm.sh` applies every row below and re-verifies it; it exits

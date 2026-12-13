@@ -21,6 +21,8 @@ export LC_ALL=C
 LAN_CIDR="${LAN_CIDR:-192.168.0.0/24}"
 DEPLOY_USER="${DEPLOY_USER:-sarah}"
 DOCROOT="${DOCROOT:-/srv/hobbyos-repo}"
+# URL path the archive is served under (deploy_repo.sh's BASE_PATH must match).
+BASE_PATH="${BASE_PATH:-hobbyos}"
 SSHD_DROPIN=/etc/ssh/sshd_config.d/99-hobbyos-repo.conf
 SYSCTL_DROPIN=/etc/sysctl.d/99-hobbyos-repo.conf
 NFT_RULESET=/etc/nftables.conf
@@ -350,6 +352,14 @@ server {
 
     location / {
         try_files \$uri =404;
+    }
+
+    # The archive root serves the generated landing page (repo.py writes
+    # index.html).  Every other directory stays 404: autoindex is off and
+    # try_files refuses directory URIs, so this is the only listing-like path
+    # and it is a curated page, not a directory index.
+    location = /$BASE_PATH/ {
+        index index.html;
     }
 }
 EOF
