@@ -1597,7 +1597,8 @@ static void test_pid_slot_invariant(void) {
  *    cpu_current_pids[0] == pid until after enqueueing, blocking any
  *    remote CPU from double-picking it mid-transition.
  * 2) On x86_64, badvec_frame_window() must accept CPU 0's boot/scheduler
- *    stack slice [kernel_stack, kernel_stack + 4096) above RSP0. */
+ *    stack slice [kernel_stack, kernel_stack + KERNEL_TRAP_RESERVE_BYTES)
+ *    above RSP0. */
 static void test_sched_outgoing_claim_held_until_enqueued(void) {
   extern uint64_t sched_finish_outgoing(struct process *cur, uint32_t cpu,
                                         int was_running);
@@ -1722,7 +1723,7 @@ static void test_sched_outgoing_claim_held_until_enqueued(void) {
   uint64_t ks0 = cpu_locals[0].kernel_stack;
   if (ks0 != 0) {
     EXPECT_EQ(badvec_frame_window(ks0 + 0x170ULL), 1);
-    EXPECT_EQ(badvec_frame_window(ks0 + 4096ULL), 0);
+    EXPECT_EQ(badvec_frame_window(ks0 + KERNEL_TRAP_RESERVE_BYTES), 0);
   }
 #endif
 }

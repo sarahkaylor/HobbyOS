@@ -3860,7 +3860,13 @@ static void sched_resume_task(uint32_t cpu, int next, int ru_prev, int ru_vol,
   restore_context(&proc_table[next], &local_tf);
 
   extern char __stack_top;
+  /* Keep the default in step with RSP0 (trap.c).  That reserve only exists on
+     x86_64; ARM keeps its own top-of-slice offset so nothing moves there. */
+#ifdef __x86_64__
+  uint64_t target_sp = (uint64_t)&__stack_top - cpu * 0x10000 - KERNEL_TRAP_RESERVE_BYTES;
+#else
   uint64_t target_sp = (uint64_t)&__stack_top - cpu * 0x10000 - 4096;
+#endif
 #ifdef __x86_64__
   {
     uint64_t own_sp = proc_table[next].context[33];
@@ -8092,6 +8098,39 @@ void start_scheduler(void) {
     kernel_exit_finish(cpu); /* cp/ext2w: release a dying task's block here */
     interrupts_disable();
   }
+
+#ifdef __x86_64__
+  /* Invariant that keeps a trap stack from writing through this frame:
+     cpu_locals[c].kernel_stack is RSP0 (and the stack every syscall entry
+     switches to), so the frame below must start at or above it.  Everything
+     kept in locals here stays live across every task this CPU switches to --
+     setjmp/longjmp restore RSP, never the stack contents -- so a frame that
+     reaches below RSP0 is silently overwritten by the next deep #PF or
+     syscall on this CPU, and the damage surfaces much later as unrelated
+     garbage.  Measured: a [PFL] row emitted inside a #PF on CPU 0 landed its
+     kline buffer on this function's `cpu` local, and the next return to idle
+     took a #GP in lw_disp_arm_slot[cpu] (docs/pkg-gate-gp-x64.md).  One shot
+     per CPU: RSP does not move after the prologue. */
+  {
+    static int sched_stack_checked[MAX_CPUS];
+    uint32_t sc = get_cpuid();
+    if (sc < MAX_CPUS && !sched_stack_checked[sc]) {
+      uint64_t sp_now = 0;
+      sched_stack_checked[sc] = 1;
+      __asm__ volatile("mov %%rsp, %0" : "=r"(sp_now));
+      if (sp_now < cpu_locals[sc].kernel_stack) {
+        uart_puts("[SCHED-STACK] OVERLAP cpu=");
+        print_int((int)sc);
+        uart_puts(" frame_rsp=0x");
+        uart_print_hex(sp_now);
+        uart_puts(" rsp0=0x");
+        uart_print_hex(cpu_locals[sc].kernel_stack);
+        uart_puts(" -- idle frame reaches into the trap stack; raise"
+                  " KERNEL_TRAP_RESERVE_BYTES\n");
+      }
+    }
+  }
+#endif
 
   while (1) {
     /* C1-k6 (docs/cp-k6.md §10): an idle CPU wakes on every interrupt and
