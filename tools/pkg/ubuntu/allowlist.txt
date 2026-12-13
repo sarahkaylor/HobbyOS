@@ -1,0 +1,61 @@
+# Ubuntu packages HobbyOS may pull — explicit allowlist, one name per line.
+#
+# Rule: a name may appear here only if it is (a) a shared library or a
+# self-contained leaf program, (b) installs no system service, kernel module,
+# bootloader component or display manager, and (c) has been smoke-tested in the
+# HobbyOS Linux-ABI guest (tools/pkg/ubuntu/README.md records the test).
+#
+# This file is the ONLY way a package enters the archive from Ubuntu.  It is
+# consumed by gen_sources.py (as an APT pin/allow rule) and by guard_check.py
+# (which runs as an apt pre-install hook and aborts on anything else).
+#
+# Format: `name` or `name (= version)` — comments allowed, blank lines ignored.
+
+# --- C/C++ runtime -------------------------------------------------------
+libc6
+libgcc-s1
+libstdc++6
+
+# --- compression / crypto / text (pure userspace libraries) --------------
+zlib1g
+liblzma5
+libzstd1
+libbz2-1.0
+libssl3
+libffi8
+libpcre2-8-0
+libexpat1
+
+# --- X11 client libraries (the compat layer already provides libX11 itself;
+#     these are the higher-level client libs used by ported toolkits) --------
+libxcb1
+libxau6
+libxdmcp6
+libxext6
+libxrender1
+libxfixes3
+libxi6
+libxtst6
+libxcomposite1
+libxdamage1
+libxrandr2
+libxcursor1
+libxinerama1
+libxkbcommon0
+
+# --- graphics / font libraries -------------------------------------------
+libglvnd0
+libglx0
+libegl1
+libfreetype6
+libfontconfig1
+libpng16-16
+libjpeg-turbo8
+libpixman-1-0
+
+# --- self-contained leaf programs ----------------------------------------
+# (no service, no init integration; `file`/`less`/`jq` are the kind of thing
+#  that must keep working if the HobbyOS archive has no copy)
+jq
+less
+file

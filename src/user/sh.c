@@ -2141,6 +2141,42 @@ static int pick_binary(const char *cmd, char *resolved, size_t cap) {
     resolved[l] = 0;
     return 1;
   }
+  /* Package-managed applications live under /APPS (tools/pkg installs every
+   * native .deb there, and the desktop menu scans the same directory).  Try
+   * both spellings the two scans above accept: the 8.3 NAME.BIN form and the
+   * name as typed (uppercased). */
+  {
+    char ap[48];
+    ap[0] = '/'; ap[1] = 'A'; ap[2] = 'P'; ap[3] = 'P'; ap[4] = 'S'; ap[5] = '/';
+    int ai = 6;
+    for (int k = 0; base[k] && ai < (int)sizeof ap - 1; k++) ap[ai++] = base[k];
+    ap[ai] = 0;
+    fd = open(ap, O_RDONLY);
+    if (fd >= 0) {
+      close(fd);
+      int l = s_len(ap);
+      if (l >= (int)cap) l = (int)cap - 1;
+      for (int k = 0; k < l; k++) resolved[k] = ap[k];
+      resolved[l] = 0;
+      return 1;
+    }
+    ai = 6;
+    for (int k = 0; cmd[k] && ai < (int)sizeof ap - 1; k++) {
+      char c = cmd[k];
+      if (c >= 'a' && c <= 'z') c -= 32;
+      ap[ai++] = c;
+    }
+    ap[ai] = 0;
+    fd = open(ap, O_RDONLY);
+    if (fd >= 0) {
+      close(fd);
+      int l = s_len(ap);
+      if (l >= (int)cap) l = (int)cap - 1;
+      for (int k = 0; k < l; k++) resolved[k] = ap[k];
+      resolved[l] = 0;
+      return 1;
+    }
+  }
   return 0;
 }
 

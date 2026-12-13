@@ -77,11 +77,12 @@ int games_kind_str(int kind, char *buf, int n) {
   return i;
 }
 
-int games_scan_dir(struct games_entry *out, int max) {
+int dir_scan_dir(const char *dir, struct games_entry *out, int max) {
   int n = 0;
+  if (!dir || !dir[0]) return 0;
   for (int idx = 0; n < max; idx++) {
     struct sys_dirent ent;
-    if (read_dir("/GAMES", idx, &ent) < 0) break;
+    if (read_dir(dir, idx, &ent) < 0) break;
     if (!ent.name[0]) continue;
     out[n].kind = games_classify(ent.name);
     if (out[n].kind != GAMES_BIN && out[n].kind != GAMES_ELF) continue;
@@ -89,4 +90,8 @@ int games_scan_dir(struct games_entry *out, int max) {
     n++;
   }
   return n;
+}
+
+int games_scan_dir(struct games_entry *out, int max) {
+  return dir_scan_dir("/GAMES", out, max);
 }
