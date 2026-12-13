@@ -71,13 +71,20 @@ def package_name(line: str) -> str | None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--policy-dir", default="/etc/hobbyos/pkg-policy")
-    ap.add_argument("--blocklist",
-                    default=str(Path(__file__).resolve().parent / "blocklist.txt"))
+    ap.add_argument("--blocklist", default=None,
+                    help="blocklist file (default: <policy-dir>/blocklist.txt, "
+                         "then the copy next to this script)")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
 
     policy = Path(args.policy_dir)
-    blocked = [re.compile(n) for n in read_list(Path(args.blocklist))]
+    if args.blocklist:
+        blocklist_path = Path(args.blocklist)
+    else:
+        candidates = [policy / "blocklist.txt",
+                      Path(__file__).resolve().parent / "blocklist.txt"]
+        blocklist_path = next((c for c in candidates if c.exists()), candidates[0])
+    blocked = [re.compile(n) for n in read_list(blocklist_path)]
     hobbyos_allow = set(read_list(policy / "hobbyos-allow.txt"))
     ubuntu_allow = set(read_list(policy / "ubuntu-allow.txt"))
     local_allow = set(read_list(policy / "local-allow.txt"))

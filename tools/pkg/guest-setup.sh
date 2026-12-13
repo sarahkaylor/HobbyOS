@@ -28,6 +28,7 @@ ARCH="auto"
 COMPONENTS="main hobbyos"
 SUITE="stable"
 GUARD=""
+BLOCKLIST=""
 
 say() { printf '[guest-setup] %s\n' "$*"; }
 die() { printf '[guest-setup] FAIL: %s\n' "$*" >&2; exit 1; }
@@ -40,6 +41,7 @@ while [ $# -gt 0 ]; do
     --suite)      SUITE=$2; shift 2 ;;
     --components) COMPONENTS=$2; shift 2 ;;
     --guard)      GUARD=$2; shift 2 ;;
+    --blocklist)  BLOCKLIST=$2; shift 2 ;;
     -h|--help)    sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
@@ -127,14 +129,18 @@ fi
 [ -f /etc/hobbyos/pkg-policy/local-allow.txt ] || : > /etc/hobbyos/pkg-policy/local-allow.txt
 
 if [ -n "$GUARD" ] && [ -f "$GUARD" ]; then
+  [ -n "$BLOCKLIST" ] && [ -f "$BLOCKLIST" ] || \
+    die "--guard needs --blocklist: the install gate fails closed without its blocklist (it would abort every install)"
   cp "$GUARD" /usr/lib/hobbyos/guard_check.py
   chmod 0755 /usr/lib/hobbyos/guard_check.py
+  cp "$BLOCKLIST" /etc/hobbyos/pkg-policy/blocklist.txt
+  chmod 0644 /etc/hobbyos/pkg-policy/blocklist.txt
   cat > /etc/apt/apt.conf.d/50hobbyos-guard <<'EOF'
-DPkg::Pre-Install-Pkgs { "/usr/lib/hobbyos/guard_check.py --policy-dir /etc/hobbyos/pkg-policy" };
+DPkg::Pre-Install-Pkgs { "/usr/lib/hobbyos/guard_check.py --policy-dir /etc/hobbyos/pkg-policy --blocklist /etc/hobbyos/pkg-policy/blocklist.txt" };
 DPkg::Tools::Options::/usr/lib/hobbyos/guard_check.py::Version "3";
 DPkg::Tools::Options::/usr/lib/hobbyos/guard_check.py::InfoFD "3";
 EOF
-  say "install gate installed (/usr/lib/hobbyos/guard_check.py)"
+  say "install gate installed (/usr/lib/hobbyos/guard_check.py + $(wc -l < /etc/hobbyos/pkg-policy/blocklist.txt) block rules)"
 else
   say "WARN: no --guard given; the package policy gate is NOT installed"
 fi
