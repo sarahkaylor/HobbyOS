@@ -14,7 +14,8 @@ Owner: pkg swarm (parent + lanes `pkg/pkg-tools`, `pkg/pkg-inventory`, `pkg/pkg-
 | P3 | guest `apt-get update`/`install` **from the HobbyOS archive**, signature enforced | **PASS** (arm64) | `docs/pkg-gate-p3-arm64.md` |
 | P4 | dependency chain installs; dpkg-placed **native** `.BIN` executes | **PASS** (arm64) | `docs/pkg-gate-p3-arm64.md` |
 | P5 | tampered/unsigned archive refused | **PASS** host-side (`verify.py` red cases) + guest (`rc=100` without keyring) | `docs/pkg-toolchain.md` §evidence, `docs/pkg-gate-p3-arm64.md` |
-| P6 | remove + reinstall | **PASS**; **upgrade N→N+1 not yet exercised** | `docs/pkg-gate-p3-arm64.md` |
+| P6 | remove + reinstall | **PASS** | `docs/pkg-gate-p3-arm64.md` |
+| P6 | **upgrade N→N+1** from a two-version archive | **PASS** (20 checks; proven red with a deliberately broken v2) | `docs/pkg-gate-p6-upgrade-arm64.md` |
 | P7 | repo VM hardened, patched, serving | **PASS** (hardening + patching + serving verified; the amd64 half of the pool is pending) | `docs/pkg-repo-vm.md` |
 
 Verified archive: `http://192.168.0.30/hobbyos` — 8 arm64/all packages, signing key
