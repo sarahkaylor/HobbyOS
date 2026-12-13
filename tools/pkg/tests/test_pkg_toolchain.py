@@ -736,7 +736,15 @@ def test_signing(harness: Harness) -> None:
             require_fail(harness, "signing: archive signed by an untrusted key is rejected",
                          proc, "signature-valid")
     finally:
-        # Never leave secret key material behind (this is a throwaway test home).
+        # Never leave secret key material behind (this is a throwaway test home),
+        # and stop its gpg-agent so later runs cannot attach to a deleted home.
+        for home in (gpg_home, other_home):
+            subprocess.run(
+                ["gpgconf", "--kill", "gpg-agent"],
+                env={**os.environ, "GNUPGHOME": home},
+                capture_output=True,
+                check=False,
+            )
         shutil.rmtree(gpg_home, ignore_errors=True)
         shutil.rmtree(other_home, ignore_errors=True)
 

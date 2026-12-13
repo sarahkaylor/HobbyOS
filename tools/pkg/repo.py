@@ -211,12 +211,14 @@ def resolve_date(value: str | None) -> str:
 def gpg_run(home: str, args: list[str], input_bytes: bytes | None = None) -> bytes:
     env = os.environ.copy()
     env["GNUPGHOME"] = home
-    proc = subprocess.run(
-        ["gpg", "--batch", "--yes", "--no-tty", "--pinentry-mode", "loopback"] + args,
-        env=env,
-        input=input_bytes,
-        capture_output=True,
-    )
+    command = ["gpg", "--batch", "--yes", "--no-tty", "--pinentry-mode", "loopback"] + args
+    proc = subprocess.run(command, env=env, input=input_bytes, capture_output=True)
+    if proc.returncode != 0 and b"gpg-agent" in proc.stderr:
+        # A fresh GNUPGHOME can race the agent's first startup ("can't connect to
+        # the gpg-agent"); launch it explicitly and retry once.
+        subprocess.run(["gpgconf", "--launch", "gpg-agent"], env=env, capture_output=True)
+        time.sleep(0.2)
+        proc = subprocess.run(command, env=env, input=input_bytes, capture_output=True)
     if proc.returncode != 0:
         raise RepoError(
             f"gpg {' '.join(args)} failed: {proc.stderr.decode(errors='replace').strip()}"
@@ -227,6 +229,10 @@ def gpg_run(home: str, args: list[str], input_bytes: bytes | None = None) -> byt
 def ensure_gpg_home(home: str) -> None:
     os.makedirs(home, mode=0o700, exist_ok=True)
     os.chmod(home, 0o700)
+    # Start the agent against this home up front; see the retry note in gpg_run.
+    env = os.environ.copy()
+    env["GNUPGHOME"] = home
+    subprocess.run(["gpgconf", "--launch", "gpg-agent"], env=env, capture_output=True)
 
 
 def secret_key_fingerprint(home: str, key_id: str | None = None) -> str | None:
