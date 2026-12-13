@@ -461,6 +461,23 @@ On macOS keep the signing home **short** (`/tmp/hb-gpg`, not a deep
 platform unix-socket limit is ~104 bytes. `repo.py` warns when the home is too
 long for a socket.
 
+**A signing home inside the tree breaks `make disk.img`.** `tools/pkg/keys/gnupg`
+is gitignored, but gitignored is not build-invisible: the in-OS selfhost source
+tarball (`tools/selfhost-src-tar.sh`, run by the `disk.img` rule) counts tree
+entries and tar silently skips unix sockets, so a live GNUPGHOME in the tree
+fails the build with
+
+```
+tar: tools/pkg/keys/gnupg/S.scdaemon: socket ignored
+selfhost-src-tar: ERROR: entry count mismatch: tar=2467 tree=2472
+make: *** [Makefile:3424: disk.img] Error 1
+```
+
+Two consequences: (a) on a build host, either `rm -rf tools/pkg/keys/gnupg`
+before building or keep `$HOBBYOS_GPGHOME` outside the tree; (b) any rsync of
+this tree to a builder must exclude `tools/pkg/keys`. Symptom-to-cause is not
+obvious from the error, which is why it is written down here.
+
 Rotation: generate a new key (`--gen-key` in a fresh GNUPGHOME), publish it as an
 extra key in the keyring package, sign one release with both keys, then drop the
 old key after guests have the new keyring.
