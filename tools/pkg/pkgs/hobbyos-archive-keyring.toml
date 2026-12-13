@@ -1,0 +1,51 @@
+# hobbyos-archive-keyring - trust anchor + apt configuration for the archive.
+# Plan: docs/pkg-repo-plan.md section 2.3. Architecture: all.
+#
+# The keyring file is the PUBLIC half of the HobbyOS archive key exported by
+# `repo.py --keyring-out`. The private key never enters a package: it lives in
+# tools/pkg/keys/gnupg (gitignored) and on the offline build host only.
+name = "hobbyos-archive-keyring"
+version = "1.0.0-1"
+arch = "all"
+component = "main"
+section = "admin"
+priority = "important"
+description = """HobbyOS archive signing key and apt source
+ Installs the public HobbyOS archive keyring plus the DEB822 apt source,
+ the archive trust policy and the pinning policy, so a fresh guest can
+ bootstrap from the HobbyOS archive without a trust prompt.
+"""
+files = [
+  { src = "$KEYS_DIR/hobbyos-archive.gpg", dest = "/usr/share/keyrings/hobbyos-archive.gpg", mode = "0644" },
+  { dest = "/etc/apt/sources.list.d/hobbyos.sources", mode = "0644", text = """Types: deb
+URIs: http://repo.c.sarahkaylor.com/hobbyos
+Suites: stable
+Components: main hobbyos
+Architectures: arm64 amd64
+Signed-By: /usr/share/keyrings/hobbyos-archive.gpg
+""" },
+  { dest = "/etc/apt/apt.conf.d/99hobbyos", mode = "0644", text = """// HobbyOS archive policy: no language indexes, no recommends, no insecure repos.
+Acquire::Languages "none";
+APT::Install-Recommends "false";
+Acquire::AllowInsecureRepositories "false";
+Acquire::AllowDowngradeToInsecureRepositories "false";
+""" },
+  { dest = "/etc/apt/preferences.d/10hobbyos", mode = "0644", text = """Explanation: HobbyOS archive packages are preferred over Ubuntu/Debian ones
+Package: *
+Pin: origin "repo.c.sarahkaylor.com"
+Pin-Priority: 900
+""" },
+  { dest = "/usr/share/doc/hobbyos-archive-keyring/README", mode = "0644", text = """hobbyos-archive-keyring
+=======================
+
+Installed files:
+
+  /usr/share/keyrings/hobbyos-archive.gpg   public archive key (binary keyring)
+  /etc/apt/sources.list.d/hobbyos.sources   DEB822 source for the archive
+  /etc/apt/apt.conf.d/99hobbyos             trust + recommends policy
+  /etc/apt/preferences.d/10hobbyos           pin-priority 900 for the archive
+
+Only the PUBLIC key is packaged. The private signing key is kept offline in
+tools/pkg/keys/gnupg (gitignored) and must never be copied to the repo VM.
+""" },
+]

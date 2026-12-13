@@ -1,0 +1,30 @@
+# hobbyos-xcompat - Linux-ABI X11/GL compatibility DSOs for the x86_64 guest.
+# Plan: docs/pkg-repo-plan.md section 7 (Linux-ABI libs, amd64 only).
+#
+# Payloads come from the xcompat build staged into obj/<arch>/xcompat/ by the
+# Linux-ABI/X11 lanes (src/user/xcompat). Real library dependencies are
+# declared, so apt later resolves them against the pinned Ubuntu sources
+# (plan section 5) - they are deliberately NOT shipped here.
+name = "hobbyos-xcompat"
+version = "1.0.0-1"
+arch = ["amd64"]
+component = "main"
+section = "libs"
+priority = "optional"
+depends = ["libc6 (>= 2.31)"]
+description = """HobbyOS X11/GL compatibility libraries (Linux-ABI)
+ libX11 plus the X extension stubs and libGL/libGLX that HobbyOS's Linux-ABI
+ layer exposes to ported ELF programs, installed into the x86_64 multiarch
+ library directory. Built for the glibc pin declared in Depends.
+"""
+files = [
+  { src = "$OBJ_DIR/xcompat/libGL.so.1", dest = "/usr/lib/x86_64-linux-gnu/libGL.so.1", mode = "0755" },
+  { src = "$OBJ_DIR/xcompat/libGLX.so.0", dest = "/usr/lib/x86_64-linux-gnu/libGLX.so.0", mode = "0755" },
+  { src = "$OBJ_DIR/xcompat/libX11.so.6", dest = "/usr/lib/x86_64-linux-gnu/libX11.so.6", mode = "0755" },
+  { src = "$OBJ_DIR/xcompat/libXcursor.so.1", dest = "/usr/lib/x86_64-linux-gnu/libXcursor.so.1", mode = "0755" },
+  { src = "$OBJ_DIR/xcompat/libXext.so.6", dest = "/usr/lib/x86_64-linux-gnu/libXext.so.6", mode = "0755" },
+  { src = "$OBJ_DIR/xcompat/libXfixes.so.3", dest = "/usr/lib/x86_64-linux-gnu/libXfixes.so.3", mode = "0755" },
+  { src = "$OBJ_DIR/xcompat/libXi.so.6", dest = "/usr/lib/x86_64-linux-gnu/libXi.so.6", mode = "0755" },
+  { src = "$OBJ_DIR/xcompat/libXrandr.so.2", dest = "/usr/lib/x86_64-linux-gnu/libXrandr.so.2", mode = "0755" },
+  { src = "$OBJ_DIR/xcompat/libXrender.so.1", dest = "/usr/lib/x86_64-linux-gnu/libXrender.so.1", mode = "0755" },
+]

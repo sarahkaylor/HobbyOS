@@ -1,0 +1,17 @@
+# doom - the Doom engine only; the IWAD is a separate, optional package.
+# Plan: docs/pkg-repo-plan.md section 2.4 (split game + game-data) and section 7.
+name = "doom"
+version = "1.0.0-1"
+arch = ["arm64", "amd64"]
+component = "main"
+section = "games"
+priority = "optional"
+depends = ["hobbyos-base (>= 1.0)", "freedoom-wad | doom-wad"]
+description = """Doom engine for HobbyOS
+ The native Doom engine as a flat .BIN image. The game data (IWAD) is not
+ included: install freedoom-wad for the freely redistributable game data, or
+ doom-wad if you own a commercial IWAD package.
+"""
+files = [
+  { src = "$OBJ_DIR/doom.bin", dest = "/DOOM.BIN", mode = "0755" },
+]
