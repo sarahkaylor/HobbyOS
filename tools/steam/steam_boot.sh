@@ -47,6 +47,7 @@ TIMEOUT=420
 FRESH=1
 WANT_CLIENT=0
 PROBE=""
+DESKTOP_MODE=0
 QEMU_EXTRA=""
 run_no=0
 while [ $# -gt 0 ]; do
@@ -57,6 +58,7 @@ while [ $# -gt 0 ]; do
   --probe) # optional value: `--probe ipc`, and a bare `--probe` is `net`
     if [ -n "${2:-}" ] && [ "${2#-}" = "$2" ]; then PROBE="$2"; shift; else PROBE=net; fi ;;
   --probe=*) PROBE="${1#--probe=}" ;;
+  --desktop) DESKTOP_MODE=1 ;;
   --fresh-disk) FRESH=1 ;;
   --keep) FRESH=0 ;;
   --qemu-args) shift; QEMU_EXTRA="$1" ;;
@@ -112,13 +114,17 @@ fi
 # --- 3. launcher + image ---------------------------------------------------
 if [ ! -x "$LAUNCHER" ] || [ src/user/steamlaunch.c -nt "$LAUNCHER" ]; then
   say "=== steam: building the launcher ==="
-  CF="--target=x86_64-none-elf -ffreestanding -mno-red-zone -nostdinc -Os"
-  CF="$CF -Isrc/user_include -Isrc/user_include/graphics -Isrc/include -Isrc/libc/include"
-  # -print-resource-dir, not -dumpversion: the resource dir is the only way to
-  # find the freestanding <stddef.h> under -nostdinc.
-  CF="$CF -isystem $(clang -print-resource-dir)/include"
-  CF="$CF -mcmodel=large -ffunction-sections -fdata-sections -Wno-unused-parameter"
-  clang $CF -c src/user/steamlaunch.c -o "$D/steamlaunch.o" || exit 2
+  # An ARRAY, not a string: the desktop define carries a quoted value
+  # (-DSTEAM_DISPLAY=":0"), and word splitting would hand clang a bare colon.
+  CF=(--target=x86_64-none-elf -ffreestanding -mno-red-zone -nostdinc -Os
+      -Isrc/user_include -Isrc/user_include/graphics -Isrc/include
+      -Isrc/libc/include
+      # -print-resource-dir, not -dumpversion: the resource dir is the only way
+      # to find the freestanding <stddef.h> under -nostdinc.
+      -isystem "$(clang -print-resource-dir)/include"
+      -mcmodel=large -ffunction-sections -fdata-sections -Wno-unused-parameter)
+  [ "$DESKTOP_MODE" = 1 ] && CF+=('-DSTEAM_DISPLAY=":0"')  # NOTE: quotes are part of the element
+  clang "${CF[@]}" -c src/user/steamlaunch.c -o "$D/steamlaunch.o" || exit 2
   ld.lld -T src/user/linker.ld -e _start -o "$D/steamlaunch.elf" \
     "$D/steamlaunch.o" "obj/$ARCH/libc.a" || {
     say "steam_boot: link failed (build the kernel/disk first so obj/$ARCH/libc.a exists)"
@@ -149,8 +155,16 @@ if [ "$NO_BUILD" = 0 ]; then
   say "=== steam: build kernel + MODE=test disk (ARCH=$ARCH) ==="
   # MEDIA_SKIP=1 is unnecessary here: MODE=test selects DESKTOP=hobby, which
   # keeps the GTK3/Parole stages (and their download) out of the build.
-  make -j"${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu)}" ARCH=$ARCH MODE=test \
-    TOOLS_SKIP=1 disk.img xcompat_dsos > "$D/build.log" 2>&1 || {
+  if [ "$DESKTOP_MODE" = 1 ]; then
+    # IceWM only: DESKTOP=icewm + MEDIA_SKIP=1 is exactly the desktop the user
+    # runs, and it keeps the GTK3/Parole media apps (and their ffmpeg build) out
+    # of the image entirely — see docs/steam.md §7.
+    B_MODE="MODE=desktop DESKTOP=icewm MEDIA_SKIP=1"
+  else
+    B_MODE="MODE=test"
+  fi
+  make -j"${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu)}" ARCH=$ARCH $B_MODE \
+    X11_JOBS="${JOBS:-8}" TOOLS_SKIP=1 disk.img xcompat_dsos > "$D/build.log" 2>&1 || {
     say "steam_boot: BUILD FAILED (tail of $D/build.log):"
     tail -25 "$D/build.log"
     exit 2
@@ -234,6 +248,15 @@ else
   stage "$LAUNCHER" ::/STEAM.BIN
   printf 'STEAM.BIN\n' > "$D/WAVE.CFG"
 fi
+if [ "$DESKTOP_MODE" = 1 ]; then
+  # The X session autostarts /XSTART.TXT.  HBHOST.BIN is the window host: it
+  # opens an X11 window under IceWM and plays the desktop's window protocol on
+  # the child's fd 0/1 — which is exactly what the compat libX11 speaks
+  # (ESC ] X requests out, ESC ] G events in).  Running STEAM.BIN directly would
+  # put that protocol on the session's console and nothing would answer.
+  printf 'HBHOST.BIN STEAM.BIN\n' > "$D/XSTART.TXT"
+  stage "$D/XSTART.TXT" ::/XSTART.TXT
+fi
 stage "$D/WAVE.CFG" ::/WAVE.CFG
 
 # --- 6. boot ---------------------------------------------------------------
@@ -275,19 +298,34 @@ say "=== steam: boot (deadline ${TIMEOUT}s, log $OUT) ==="
 # while the tree holds the new one (the exact trap this lane exists to avoid).
 # So the command is derived (`make -n`) and executed literally: whatever the
 # build step produced is what boots.
-QCMD="$(CPDATA="$IMG" make -n -o disk.img -o hobbyos.elf ARCH=$ARCH MODE=test \
+Q_MODE=test
+[ "$DESKTOP_MODE" = 1 ] && Q_MODE=desktop
+QMP_SOCK=""
+[ "$DESKTOP_MODE" = 1 ] && QMP_SOCK="$D/qmp-$run_no.sock" && rm -f "$QMP_SOCK"
+QMP_ARG=""
+[ -n "$QMP_SOCK" ] && QMP_ARG="-qmp unix:$QMP_SOCK,server,nowait"
+QCMD="$(CPDATA="$IMG" make -n -o disk.img -o hobbyos.elf ARCH=$ARCH MODE=$Q_MODE \
         EDK2_X86_64="$OVMF_P" run \
-        QEMU_ARGS="-display none $HB_QEMU_ACCEL $PFLASH_VARS $QEMU_EXTRA" 2>/dev/null |
+        QEMU_ARGS="-display none $HB_QEMU_ACCEL $PFLASH_VARS $QMP_ARG $QEMU_EXTRA" 2>/dev/null |
         grep -m1 'qemu-system')"
 [ -n "$QCMD" ] || { say "steam_boot: could not derive the QEMU command"; exit 2; }
 say "steam_boot: qemu ($(printf '%s' "$QCMD" | wc -c) byte command line)"
 ( eval "$QCMD" >>"$OUT" 2>&1 ) &
 QPID=$!
+# Desktop mode has no halt: the point is to SEE the session and Steam's window,
+# so a screendump is taken once the desktop is up and again before the run ends.
+SHOT_DONE=0
+[ "$DESKTOP_MODE" = 1 ] && say "steam_boot: QMP $QMP_SOCK (screendumps via tools/steam/qmp_shot.py)"
 # End conditions: the kernel halted, QEMU died, or the launcher printed its
 # final row.  The last one matters — the wave can finish while the guest keeps
 # idling (a stray thread of the client), and waiting out a 900 s deadline on a
 # run that already has its verdict wastes a quarter hour.
 for _ in $(seq 1 "$TIMEOUT"); do
+  if [ "$DESKTOP_MODE" = 1 ] && [ "$SHOT_DONE" = 0 ] && grep -aq "Mode: DESKTOP" "$OUT"; then
+    sleep 20
+    python3 tools/steam/qmp_shot.py "$QMP_SOCK" "$D/desktop.ppm" || true
+    SHOT_DONE=1
+  fi
   # A firmware that falls through to network boot did not find the ESP: the
   # boot will never start, so say it now instead of burning the deadline.
   if grep -aq "PXE-E16" "$OUT"; then
@@ -301,11 +339,18 @@ for _ in $(seq 1 "$TIMEOUT"); do
   kill -0 "$QPID" 2>/dev/null || break
   sleep 1
 done
+if [ "$DESKTOP_MODE" = 1 ]; then
+  python3 tools/steam/qmp_shot.py "$QMP_SOCK" "$D/desktop-final.ppm" || true
+fi
 sleep 1
 kill "$QPID" 2>/dev/null
 pkill -f "qemu-system-x86_64.*$IMG" 2>/dev/null
 hb_release_image "$IMG"
 
+if [ "$DESKTOP_MODE" = 1 ]; then
+  say "--- session ---"
+  grep -aE "Mode: DESKTOP|\[XSESS\]|\[ICEWM\]|XSTART" "$OUT" | head -12 || true
+fi
 say "--- loader ---"
 grep -aE "elf loader:|PT_INTERP mapped|v2 loader:" "$OUT" | head -20 || true
 say "--- probe rows ---"

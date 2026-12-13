@@ -159,6 +159,70 @@ console** — the only way its evidence reaches a headless guest.
    (`/EXT/STEAM/STEAMRT64/STEAM`) are long names resolved by the ext2 driver,
    not FAT; `tools/disk_inject.py` puts files on whichever root the image has.
 
+## 5a. Scope: the IceWM desktop is the only desktop this lane targets
+
+Two consequences, both encoded in `tools/steam/steam_boot.sh --desktop`.
+
+**Build: `MODE=desktop DESKTOP=icewm MEDIA_SKIP=1`.**  IceWM needs the X stack's
+`server` and `icewm` stages and nothing from the media apps; `MEDIA_SKIP=1` keeps
+`GTK_BIN` (the GTK3 port demo) and `PAROLE_BIN` (the video player, and ffmpeg with
+it) out of the image.
+
+**The desktop build used to be blocked one stage earlier, by ONE flag.**  When the
+X prefix lacks a required binary, `make disk.img` falls back to
+`third_party/x11/build.sh --stage all`, whose stage list runs `gtk` *before*
+`server` — so the GTK stage's failure took the whole IceWM image with it, even
+with `MEDIA_SKIP=1`.  The failure was not really GTK's: the meson cross files
+carried `-Wno-unused-but-set-global`, a **GCC 15** warning name, and meson runs
+every compiler probe with `-Werror=unknown-warning-option`.  One unknown flag made
+every `cc.compiles()` in the X stack fail, which surfaced as
+
+- glib: `Compiler provides no native 16-bit integer type` (all `cc.sizeof()` = -1),
+- pixman: `ssse3 Support unavailable, but required`,
+- and a wall of `Compiler for C supports arguments -fvisibility=hidden: NO`.
+
+Fixed in `third_party/x11/cross/meson-intel.ini` and `meson-arm.ini` (clang's
+spelling is `-Wno-unused-but-set-variable`).  After it: `--stage server` produces
+`XHOBBY.BIN`, `--stage icewm` produces `ICEWM.BIN`/`ICESH.BIN`/`ICEWMBG.BIN`/
+`HBHOST.BIN`/`XCALCR.BIN`/`XEYESR.BIN`, and the IceWM disk builds.  The recipe to
+get there without `--stage all`:
+
+```bash
+bash third_party/x11/build.sh --arch intel --stage server -j 40
+bash third_party/x11/build.sh --arch intel --stage icewm  -j 40
+make ARCH=intel MODE=desktop DESKTOP=icewm MEDIA_SKIP=1 TOOLS_SKIP=1 disk.img
+```
+
+**Launch: through the window host, not straight from the session.**  `/XSTART.TXT`
+takes one program per line and the X session spawns it with its own fds, so the
+line is
+
+```
+HBHOST.BIN STEAM.BIN
+```
+
+`HBHOST.BIN` opens a real X11 window under IceWM and plays the desktop's window
+protocol for its child — the same `ESC ] X` / `ESC ] G` channel the compat
+`libX11.so.6` speaks.  Running `STEAM.BIN` directly would put that protocol on the
+session console and nothing would answer it.  The launcher sets `DISPLAY=:0`
+**only** in this mode (`-DSTEAM_DISPLAY=":0"`): under `MODE=test` there is no
+window host, and a DISPLAY there would park the client in a protocol read instead
+of failing the way it does now.
+
+The desktop image is also the one that can be *seen*: the lane boots it with
+`-display none` plus a QMP socket, and `tools/steam/qmp_shot.py` takes the
+screendumps (`obj/steam/desktop.ppm`), because a headless builder has no GTK
+window to look at.
+
+![IceWM session on HobbyOS: taskbar, xeyes, and the window HBHOST opened for
+Steam](steam-icewm.png)
+
+That is the measured result of `--desktop` on this lane: the IceWM taskbar and
+`xeyes`, and the window `HBHOST.BIN` opened for `STEAM.BIN`
+(`[X] [HBHOST] STEAM.BIN pid=18 window=0x800002`).  Steam's own text lands in
+that window — currently the `srt-logger: libglib-2.0.so.0` line, because the
+client is still blocked on the GLib stack (§6).
+
 ## 6. What still stands between this and the login prompt
 
 The prompt is a **Chromium** window.  `steamrt64/steam` starts

@@ -164,6 +164,15 @@ int main(int argc, char **argv) {
        * it here instead of trusting a distro layout that does not exist.
        * Without it: "opensslconnection.cpp: unable to load trusted SSL root
        * certificates" and the CDN request dies as "http error 0". */
+#ifdef STEAM_DISPLAY
+      /* Desktop (IceWM) session: the compat libX11 speaks the window protocol
+       * on fd 0/1, which HBHOST.BIN plays — but Steam's own UI layer decides
+       * "is there a display" from DISPLAY before it asks for a window.
+       * Only defined for tools/steam/steam_boot.sh --desktop: in MODE=test
+       * there is no window host, and a DISPLAY there would park the client in
+       * a protocol read on the console instead of failing the way it does now. */
+      (char *)"DISPLAY=" STEAM_DISPLAY,
+#endif
       (char *)"SSL_CERT_FILE=/CERTS/CA.PEM",
       (char *)"STEAM_RUNTIME=0",
       (char *)"STEAM_NO_PIPE_SERVER=0",
