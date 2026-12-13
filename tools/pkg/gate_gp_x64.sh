@@ -22,7 +22,9 @@
 # Ingredients are flags, because the correlation (early-closing pipe) is what
 # the packaging lane measured and each ingredient has to be separable:
 #   --prog pipes     dpkg/apt I/O worker + `| head -n 1` churn   (default)
-#   --prog sed       dpkg/apt I/O worker + `| sed -n 1p` churn   (drains, no SIGPIPE)
+#   --prog sed       dpkg/apt I/O worker + `| sed -n 1p` churn   (drains, no SIGPIPE;
+#                    the yes-arm swaps yes->`seq 1 20000`, because a draining
+#                    reader never stops an infinite writer)
 #   --prog churn     `| head -n 1` churn only, no I/O worker
 #   --prog io        I/O worker only, no churn loop
 #   --prog dpkghead  `dpkg --version | head -n 1` only, no I/O worker
@@ -316,7 +318,10 @@ while [ "$i" -lt "$ITERS" ]; do
     fi
     if [ "$CHURN_YES" = 1 ]; then
       if [ "$READER" = sed ]; then
-        yes 2>/dev/null | sed -n 1p
+        # A draining reader never stops an infinite writer (`yes | sed -n 1p`
+        # runs forever), so the sed arm uses a bounded producer: the same
+        # stream, drained to the end, and the writer is NOT killed.
+        seq 1 20000 2>/dev/null | sed -n 1p
       else
         yes 2>/dev/null | head -n 1
       fi
