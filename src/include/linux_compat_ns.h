@@ -18,7 +18,11 @@
 #define LINUX_NS_MAX_NET       512
 #define LINUX_NS_MAX_CHROOT    512
 #define LINUX_NS_MAX_MNT       64
-#define LINUX_MNT_MAX_ENTRIES  256
+#define LINUX_MNT_MAX_ENTRIES  2048
+#define LINUX_MNT_CHUNK_ENTS   16
+#define LINUX_MNT_NUM_CHUNKS \
+  ((LINUX_MNT_MAX_ENTRIES + LINUX_MNT_CHUNK_ENTS - 1) / LINUX_MNT_CHUNK_ENTS)
+#define LINUX_MNT_CHUNK_PAGES  5
 #define LINUX_MNT_PATH_MAX     512
 #define LINUX_PID_NS_MAX_DEPTH 8
 #define LINUX_NS_PATH_MAX      1024
@@ -171,8 +175,19 @@ struct lns_mnt_ns {
   uint64_t backing_pa;
   int backing_pages;
   int count;
-  struct lns_mnt_ent ents[LINUX_MNT_MAX_ENTRIES];
+  int alloc_chunks;
+  uint64_t chunk_pa[LINUX_MNT_NUM_CHUNKS];
+  struct lns_mnt_ent *chunks[LINUX_MNT_NUM_CHUNKS];
 };
+
+static inline const struct lns_mnt_ent *lns_mnt_ent_at(
+    const struct lns_mnt_ns *ns, int idx) {
+  if (!ns || idx < 0 || idx >= ns->count || idx >= LINUX_MNT_MAX_ENTRIES)
+    return 0;
+  int c = idx / LINUX_MNT_CHUNK_ENTS;
+  if (c >= ns->alloc_chunks || !ns->chunks[c]) return 0;
+  return &ns->chunks[c][idx % LINUX_MNT_CHUNK_ENTS];
+}
 
 /* ---- Pure host-testable core helpers ------------------------------------ */
 
@@ -215,6 +230,7 @@ int lns_net_check_bind_v6(int net_ns_id, const uint8_t addr[16]);
 
 /* Mount namespace pure core helpers */
 void lns_mnt_ns_init_root(struct lns_mnt_ns *ns);
+void lns_mnt_ns_destroy(struct lns_mnt_ns *ns);
 void lns_mnt_ns_copy(struct lns_mnt_ns *dst, const struct lns_mnt_ns *src,
                      int user_ns_id);
 int lns_mnt_resolve(const struct lns_mnt_ns *ns, const char *ns_abs,
@@ -336,6 +352,7 @@ int linux_ns_mnt_mount_k(struct process *p, const char *ns_src,
                          uint64_t flags);
 int linux_ns_mnt_pivot_k(struct process *p, const char *new_root,
                          const char *put_old);
+int linux_ns_mnt_umount_k(struct process *p, const char *target, int flags);
 int linux_ns_resolve_fd_subpath_base(struct process *p, int dirfd,
                                      const char *user_path, char *ns_or_abs,
                                      int cap, int *expanded_out);

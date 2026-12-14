@@ -521,6 +521,7 @@ int linux_procfs_is_file(struct process *cur, const char *path, int open_flags) 
       pf_streq(path, "/proc/disks") ||
       pf_streq(path, "/proc/filesystems") ||
       pf_streq(path, "/proc/version") ||
+      pf_streq(path, "/proc/sys/fs/mount-max") ||
       pf_streq(path, "/proc/sys/fs/inotify/max_user_watches") ||
       pf_streq(path, "/proc/sys/fs/inotify/max_user_instances") ||
       pf_streq(path, "/proc/sys/fs/inotify/max_queued_events"))
@@ -609,6 +610,9 @@ int linux_procfs_read(struct process *cur, struct file *f, char *ubuf,
     pf_s(tmp, &len, (int)sizeof tmp,
          "Linux version 6.12.0-hobbyos (gcc version 14.2.0) #1 SMP "
          "PREEMPT_DYNAMIC\n");
+  } else if (pf_streq(path, "/proc/sys/fs/mount-max")) {
+    len = 0;
+    pf_s(tmp, &len, (int)sizeof tmp, "100000\n");
   } else if (pf_streq(path, "/proc/sys/fs/inotify/max_user_watches")) {
     len = 0;
     pf_s(tmp, &len, (int)sizeof tmp, "524288\n");

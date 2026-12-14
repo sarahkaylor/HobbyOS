@@ -507,7 +507,8 @@ static void test_mnt_ns_bwrap_and_ro(void) {
                          L_MS_REC | L_MS_SILENT | L_MS_SLAVE, 0,
                          0, tmpfs_dir, sizeof(tmpfs_dir)),
            0, "bwrap step 1: MS_SLAVE | MS_REC on /");
-  CHECK_EQ(ns1.ents[0].prop, LNS_PROP_SLAVE, "/ prop updated to SLAVE");
+  CHECK_EQ(lns_mnt_ent_at(&ns1, 0)->prop, LNS_PROP_SLAVE,
+           "/ prop updated to SLAVE");
 
   /* 2. mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, NULL) */
   CHECK_EQ(lns_mnt_mount(&ns1, 1, "/", "tmpfs", "/tmp", "tmpfs",
@@ -628,8 +629,9 @@ static void test_mnt_ns_bwrap_and_ro(void) {
   char mline[1200];
   int mfound = 0;
   for (int i = 0; i < ns1.count; i++) {
-    if (ns1.ents[i].active && strcmp(ns1.ents[i].dst, "/usr") == 0) {
-      int ml = lns_mnt_render_mountinfo_line(&ns1.ents[i], mline, sizeof(mline));
+    const struct lns_mnt_ent *me = lns_mnt_ent_at(&ns1, i);
+    if (me && me->active && strcmp(me->dst, "/usr") == 0) {
+      int ml = lns_mnt_render_mountinfo_line(me, mline, sizeof(mline));
       CHECK(ml > 0, "mountinfo line rendered for /usr");
       CHECK(strstr(mline, " /usr ro,") != 0,
             "mountinfo /usr line reports ro,");
@@ -744,7 +746,7 @@ static void test_mnt_ns_bwrap_and_ro(void) {
    * stays anchored on the oldroot mount so readlink returns "/oldroot/home/hobby"
    * rather than "/run/host/home/hobby" or "/home/hobby". */
   {
-    struct lns_mnt_ns ns2;
+    static struct lns_mnt_ns ns2;
     const struct lns_mnt_ent *ent2 = 0;
     char tmp_dir2[128];
     char cwd2[128];
@@ -798,7 +800,48 @@ static void test_mnt_ns_bwrap_and_ro(void) {
              0, "anchor: resolve_anchor returns /oldroot/home/hobby");
     CHECK_EQ(strcmp(ns_joined, "/oldroot/home/hobby"), 0,
              "anchor: readlink returns /oldroot/home/hobby (not /run/host/home)");
+    lns_mnt_ns_destroy(&ns2);
   }
+
+  /* High-count (>256) bwrap bind-mount stress test (600 binds + pivot + umount) */
+  {
+    static struct lns_mnt_ns ns3;
+    const struct lns_mnt_ent *ent3 = 0;
+    char tmp_dir3[128], cwd3[128], dst3[128], src3[128], host3[256];
+    lns_mnt_ns_init_root(&ns3);
+    snprintf(cwd3, sizeof(cwd3), "/");
+    CHECK_EQ(lns_mnt_mount(&ns3, 3, cwd3, "tmpfs", "/newroot", "tmpfs", 0, 0,
+                           0, tmp_dir3, sizeof(tmp_dir3)),
+             0, "scale: mount tmpfs /newroot");
+    for (int i = 0; i < 600; i++) {
+      snprintf(src3, sizeof(src3), "/usr/lib/libfoo_%d.so", i);
+      snprintf(dst3, sizeof(dst3), "/newroot/overrides/lib/libfoo_%d.so", i);
+      int mr = lns_mnt_mount(&ns3, 3, cwd3, src3, dst3, "",
+                             L_MS_BIND | L_MS_RDONLY, 1, 0, 0, 0);
+      if (mr != 0) {
+        CHECK_EQ(mr, 0, "scale: 600 file bind mount failed early");
+        break;
+      }
+    }
+    CHECK(ns3.count >= 605, "scale: mount table holds >600 entries");
+    CHECK_EQ(lns_mnt_pivot_root(&ns3, cwd3, sizeof(cwd3), "/newroot",
+                                "/newroot/oldroot", 1),
+             0, "scale: pivot_root after 600 mounts");
+    CHECK_EQ(lns_mnt_resolve(&ns3, "/overrides/lib/libfoo_599.so", host3,
+                             sizeof(host3), &ent3),
+             0, "scale: resolve 600th mount after pivot_root");
+    CHECK_EQ(strcmp(host3, "/usr/lib/libfoo_599.so"), 0,
+             "scale: 600th mount resolves to host path");
+    CHECK_EQ(lns_mnt_umount2(&ns3, cwd3, "/", "/oldroot", L_MNT_DETACH), 0,
+             "scale: umount2(/oldroot, MNT_DETACH)");
+    CHECK_EQ(lns_mnt_resolve(&ns3, "/overrides/lib/libfoo_599.so", host3,
+                             sizeof(host3), &ent3),
+             0, "scale: 600th mount survives umount2(/oldroot)");
+    lns_mnt_ns_destroy(&ns3);
+  }
+  lns_mnt_ns_destroy(&root_ns);
+  lns_mnt_ns_destroy(&ns1);
+  lns_mnt_ns_destroy(&ns2);
 }
 
 int main(void) {

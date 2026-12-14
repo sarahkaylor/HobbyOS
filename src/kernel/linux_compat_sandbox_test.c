@@ -725,6 +725,67 @@ static void test_sandbox_mnt_ns_kernel(void) {
     mp->state = PROC_STATE_FREE;
   }
 
+  /* /proc/sys/fs/mount-max + >300 (400) mount-ns scale + pivot + umount */
+  {
+    int mfd = file_open(rp, "/proc/sys/fs/mount-max", 0);
+    ASSERT(mfd >= 0);
+    char mbuf[32];
+    int mr = file_read(rp, mfd, mbuf, sizeof(mbuf) - 1, 0);
+    ASSERT(mr > 0);
+    mbuf[mr] = '\0';
+    ASSERT(sb_strstr(mbuf, "100000"));
+    file_close(rp, mfd);
+
+    int spid = process_create();
+    ASSERT(spid > 0);
+    struct process *sp = process_get_pcb(spid);
+    ASSERT(sp != 0);
+    sp->is_kernel_process = 1;
+    sp->abi_flags |= PROC_FLAG_LINUX_ABI;
+    linux_ns_slot_reset(sp);
+    EXPECT_EQ(linux_ns_on_fork_flags(rp, sp, L_NS_CLONE_NEWNS), 0);
+
+    (void)tmpfs_mkdir("/tmp/.sb_scale_src", 0755);
+    EXPECT_EQ(linux_ns_mnt_mount_k(sp, "tmpfs", "/tmp/.sb_sn", "tmpfs", 0), 0);
+    for (int i = 0; i < 400; i++) {
+      char dst[96];
+      int dn = 0;
+      const char *dp = "/tmp/.sb_sn/m_";
+      while (*dp) dst[dn++] = *dp++;
+      int v = i;
+      char dg[16];
+      int dgn = 0;
+      if (v == 0) dg[dgn++] = '0';
+      while (v > 0) { dg[dgn++] = (char)('0' + (v % 10)); v /= 10; }
+      while (dgn > 0) dst[dn++] = dg[--dgn];
+      dst[dn] = '\0';
+      EXPECT_EQ(linux_ns_mnt_mount_k(sp, "/tmp/.sb_scale_src", dst, "",
+                                     L_MS_BIND),
+                0);
+    }
+    EXPECT_EQ(linux_ns_mnt_pivot_k(sp, "/tmp/.sb_sn", "/tmp/.sb_sn/oldroot"),
+              0);
+    char shbuf[VFS_PATH_MAX], srel[VFS_PATH_MAX];
+    uint32_t smid = 0;
+    EXPECT_EQ(linux_ns_resolve_path_mnt(sp, L_AT_FDCWD, "/m_399", 1, shbuf,
+                                        sizeof(shbuf), &smid, srel,
+                                        sizeof(srel)),
+              0);
+    ASSERT(smid != 0);
+    ASSERT(sb_strstr(shbuf, "/tmp/.sb_scale_src"));
+    EXPECT_EQ(linux_ns_mnt_umount_k(sp, "/oldroot", L_MNT_DETACH), 0);
+    EXPECT_EQ(linux_ns_resolve_path_mnt(sp, L_AT_FDCWD, "/m_399", 1, shbuf,
+                                        sizeof(shbuf), &smid, srel,
+                                        sizeof(srel)),
+              0);
+    ASSERT(sb_strstr(shbuf, "/tmp/.sb_scale_src"));
+
+    (void)tmpfs_rmdir("/tmp/.sb_scale_src");
+    linux_ns_on_exit(sp);
+    linux_ns_slot_reset(sp);
+    sp->state = PROC_STATE_FREE;
+  }
+
   set_current_process_pid(0, old_pid);
   linux_ns_on_exit(rp);
   linux_ns_slot_reset(rp);
