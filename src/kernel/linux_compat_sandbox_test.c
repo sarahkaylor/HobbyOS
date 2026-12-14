@@ -618,6 +618,113 @@ static void test_sandbox_mnt_ns_kernel(void) {
     (void)tmpfs_rmdir("/tmp/.sb_opath_d");
   }
 
+  /* Mount-anchor propagation across pivot_root + overlapping binds (srt-bwrap
+   * /oldroot + openat(oldroot_fd, ...) + readlink(/proc/self/fd/N)). */
+  {
+    int mpid = process_create();
+    ASSERT(mpid > 0);
+    struct process *mp = process_get_pcb(mpid);
+    ASSERT(mp != 0);
+    mp->is_kernel_process = 1;
+    mp->abi_flags |= PROC_FLAG_LINUX_ABI;
+    linux_ns_slot_reset(mp);
+    EXPECT_EQ(linux_ns_on_fork_flags(rp, mp, L_NS_CLONE_NEWNS), 0);
+
+    (void)tmpfs_mkdir("/tmp/.sb_mnt_host", 0755);
+    (void)tmpfs_mkdir("/tmp/.sb_mnt_host/sub", 0755);
+
+    EXPECT_EQ(linux_ns_mnt_mount_k(mp, "tmpfs", "/tmp/.sb_nr", "tmpfs", 0), 0);
+    EXPECT_EQ(linux_ns_mnt_mount_k(mp, "/tmp/.sb_mnt_host",
+                                   "/tmp/.sb_nr/run/host/home", "",
+                                   L_MS_BIND | L_MS_REC),
+              0);
+    EXPECT_EQ(linux_ns_mnt_mount_k(mp, "/tmp/.sb_mnt_host", "/tmp/.sb_nr/home",
+                                   "", L_MS_BIND | L_MS_REC),
+              0);
+    EXPECT_EQ(linux_ns_mnt_pivot_k(mp, "/tmp/.sb_nr", "/tmp/.sb_nr/oldroot"),
+              0);
+
+    char hbuf[VFS_PATH_MAX];
+    char mrel[VFS_PATH_MAX];
+    char rbuf[VFS_PATH_MAX];
+    uint32_t old_mid = 0, sub_mid = 0;
+
+    EXPECT_EQ(linux_ns_resolve_path_mnt(mp, L_AT_FDCWD, "/oldroot", 1, hbuf,
+                                        sizeof(hbuf), &old_mid, mrel,
+                                        sizeof(mrel)),
+              0);
+    EXPECT_EQ(hbuf[0], '/');
+    EXPECT_EQ(hbuf[1], '\0');
+    ASSERT(old_mid != 0);
+
+    int oldfd = file_open(mp, hbuf, L_O_PATH | 0x10000 /* O_DIRECTORY */);
+    ASSERT(oldfd >= 0);
+    EXPECT_EQ(file_set_mnt_anchor(mp, oldfd, old_mid, mrel), 0);
+    EXPECT_EQ(linux_ns_fd_readlink_path(mp, mp, oldfd, rbuf, sizeof(rbuf)), 0);
+    ASSERT(sb_strstr(rbuf, "/oldroot"));
+    EXPECT_EQ(rbuf[8], '\0');
+
+    EXPECT_EQ(linux_ns_resolve_path_mnt(mp, oldfd, "tmp/.sb_mnt_host/sub", 1,
+                                        hbuf, sizeof(hbuf), &sub_mid, mrel,
+                                        sizeof(mrel)),
+              0);
+    ASSERT(sub_mid != 0);
+    ASSERT(sub_mid != old_mid); /* crossed onto /oldroot/tmp mount */
+    ASSERT(sb_strstr(hbuf, "/tmp/.sb_mnt_host/sub"));
+
+    uint32_t bind_mid = 0;
+    char bind_rel[VFS_PATH_MAX];
+    EXPECT_EQ(linux_ns_resolve_path_mnt(mp, L_AT_FDCWD, "/run/host/home/sub", 1,
+                                        hbuf, sizeof(hbuf), &bind_mid, bind_rel,
+                                        sizeof(bind_rel)),
+              0);
+    ASSERT(bind_mid != 0);
+    ASSERT(bind_mid != sub_mid);
+
+    int subfd = file_open(mp, hbuf, L_O_PATH | 0x10000);
+    ASSERT(subfd >= 0);
+    EXPECT_EQ(file_set_mnt_anchor(mp, subfd, sub_mid, mrel), 0);
+    EXPECT_EQ(linux_ns_fd_readlink_path(mp, mp, subfd, rbuf, sizeof(rbuf)), 0);
+    ASSERT(sb_strstr(rbuf, "/oldroot/tmp/.sb_mnt_host/sub"));
+
+    int dupfd = file_reopen_fd(mp, subfd, 0, 0);
+    ASSERT(dupfd >= 0);
+    EXPECT_EQ(linux_ns_fd_readlink_path(mp, mp, dupfd, rbuf, sizeof(rbuf)), 0);
+    ASSERT(sb_strstr(rbuf, "/oldroot/tmp/.sb_mnt_host/sub"));
+
+    /* /proc/self/fd/<oldfd>/tmp/.sb_mnt_host/sub resolves via oldfd anchor */
+    char psub[128];
+    int pn = 0;
+    const char *pp = "/proc/self/fd/";
+    while (*pp) psub[pn++] = *pp++;
+    int ov = oldfd;
+    char od[16];
+    int odn = 0;
+    if (ov == 0) od[odn++] = '0';
+    while (ov > 0) { od[odn++] = (char)('0' + (ov % 10)); ov /= 10; }
+    while (odn > 0) psub[pn++] = od[--odn];
+    const char *ps = "/tmp/.sb_mnt_host/sub";
+    while (*ps) psub[pn++] = *ps++;
+    psub[pn] = '\0';
+
+    uint32_t proc_mid = 0;
+    EXPECT_EQ(linux_ns_resolve_path_mnt(mp, L_AT_FDCWD, psub, 1, hbuf,
+                                        sizeof(hbuf), &proc_mid, mrel,
+                                        sizeof(mrel)),
+              0);
+    EXPECT_EQ(proc_mid, sub_mid);
+    ASSERT(sb_strstr(hbuf, "/tmp/.sb_mnt_host/sub"));
+
+    file_close(mp, dupfd);
+    file_close(mp, subfd);
+    file_close(mp, oldfd);
+    (void)tmpfs_rmdir("/tmp/.sb_mnt_host/sub");
+    (void)tmpfs_rmdir("/tmp/.sb_mnt_host");
+    linux_ns_on_exit(mp);
+    linux_ns_slot_reset(mp);
+    mp->state = PROC_STATE_FREE;
+  }
+
   set_current_process_pid(0, old_pid);
   linux_ns_on_exit(rp);
   linux_ns_slot_reset(rp);

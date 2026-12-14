@@ -573,10 +573,8 @@ static int l_readlink_target(struct process *p, const char *path, char *out,
     (void)linux_ns_proc_root_target(p, g ? g : p, buf, (int)sizeof buf);
     src = buf;
   } else if (l_self_fd_path(path, &fd)) {
-    char raw_fd[VFS_PATH_MAX];
-    int r = file_path_of(g, fd, raw_fd, (int)sizeof raw_fd);
+    int r = linux_ns_fd_readlink_path(p, g, fd, buf, (int)sizeof buf);
     if (r != 0) return r; /* -EBADF for a closed fd, -ENOENT for a nameless one */
-    (void)linux_ns_strip_chroot(p, raw_fd, buf, (int)sizeof buf);
     src = buf;
   } else if (path[0] == '/' && path[1] == 'p' && path[2] == 'r' &&
              path[3] == 'o' && path[4] == 'c' && path[5] == '/') {
@@ -615,10 +613,8 @@ static int l_readlink_target(struct process *p, const char *path, char *out,
             np++;
           }
           if (ok) {
-            char raw_fd[VFS_PATH_MAX];
-            int r = file_path_of(tg, (int)fdv, raw_fd, (int)sizeof raw_fd);
+            int r = linux_ns_fd_readlink_path(p, tg, (int)fdv, buf, (int)sizeof buf);
             if (r != 0) return r;
-            (void)linux_ns_strip_chroot(p, raw_fd, buf, (int)sizeof buf);
             src = buf;
           }
         }

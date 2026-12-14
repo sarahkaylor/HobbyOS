@@ -76,15 +76,19 @@ static int ret(struct trap_frame *tf, int64_t v) {
  *   0   abs filled
  *  >0   decline (not resolvable here: let the owning table answer)
  *  <0   -errno to return */
-static int e2c_path_ex(struct process *p, int dirfd, uint64_t upath,
-                       int follow_magic, char *abs) {
+static int e2c_path_mnt(struct process *p, int dirfd, uint64_t upath,
+                        int follow_magic, char *abs, uint32_t *mnt_id_out,
+                        char *mnt_rel_out, int mnt_rel_cap) {
+  if (mnt_id_out) *mnt_id_out = 0;
+  if (mnt_rel_out && mnt_rel_cap > 0) mnt_rel_out[0] = '\0';
   char kp[VFS_PATH_MAX];
   int r = l_copy_cstr(p, kp, upath, sizeof kp);
   if (r != 0) return 1; /* bad pointer / too long: the owner reports it */
   if (kp[0] == '\0') return 1;
   if (linux_ns_has_chroot(p)) {
-    int cr = linux_ns_resolve_path_ex(p, dirfd, kp, follow_magic, abs,
-                                      VFS_PATH_MAX);
+    int cr = linux_ns_resolve_path_mnt(p, dirfd, kp, follow_magic, abs,
+                                       VFS_PATH_MAX, mnt_id_out, mnt_rel_out,
+                                       mnt_rel_cap);
     return cr == 0 ? 0 : cr;
   }
   {
@@ -93,11 +97,21 @@ static int e2c_path_ex(struct process *p, int dirfd, uint64_t upath,
     int fr = linux_ns_resolve_fd_subpath_base_ex(p, dirfd, kp, follow_magic,
                                                  exp, sizeof exp, &expanded);
     if (fr < 0) return fr;
-    if (fr == 0 && expanded > 0)
-      return vfs_abs_path(exp, abs, VFS_PATH_MAX) == 0 ? 0 : -ENAMETOOLONG;
+    if (fr == 0 && expanded > 0) {
+      if (vfs_abs_path(exp, abs, VFS_PATH_MAX) != 0) return -ENAMETOOLONG;
+      if (!linux_ns_has_real_chroot(p) && mnt_id_out)
+        (void)linux_ns_mnt_anchor_for_ns_path(p, abs, mnt_id_out, mnt_rel_out,
+                                              mnt_rel_cap);
+      return 0;
+    }
   }
-  if (kp[0] == '/' || dirfd == L_AT_FDCWD)
-    return vfs_abs_path(kp, abs, VFS_PATH_MAX) == 0 ? 0 : 1;
+  if (kp[0] == '/' || dirfd == L_AT_FDCWD) {
+    if (vfs_abs_path(kp, abs, VFS_PATH_MAX) != 0) return 1;
+    if (!linux_ns_has_real_chroot(p) && mnt_id_out)
+      (void)linux_ns_mnt_anchor_for_ns_path(p, abs, mnt_id_out, mnt_rel_out,
+                                            mnt_rel_cap);
+    return 0;
+  }
   char base[VFS_PATH_MAX];
   if (file_path_of(p, dirfd, base, sizeof base) != 0) return 1;
   char joined[VFS_PATH_MAX];
@@ -110,17 +124,32 @@ static int e2c_path_ex(struct process *p, int dirfd, uint64_t upath,
   }
   joined[n] = '\0';
   if (vfs_abs_path(joined, abs, VFS_PATH_MAX) != 0) return -ENAMETOOLONG;
+  if (!linux_ns_has_real_chroot(p) && mnt_id_out)
+    (void)linux_ns_mnt_anchor_for_ns_path(p, abs, mnt_id_out, mnt_rel_out,
+                                          mnt_rel_cap);
   return 0;
+}
+
+static int e2c_path_ex(struct process *p, int dirfd, uint64_t upath,
+                       int follow_magic, char *abs) {
+  return e2c_path_mnt(p, dirfd, upath, follow_magic, abs, 0, 0, 0);
 }
 
 /* (dirfd, path) on the ext2 volume?  1 yes (abs filled), 0 decline,
  * <0 -errno. */
-static int e2c_owned_ex(struct process *p, int dirfd, uint64_t upath,
-                        int follow_magic, char *abs) {
-  int r = e2c_path_ex(p, dirfd, upath, follow_magic, abs);
+static int e2c_owned_mnt(struct process *p, int dirfd, uint64_t upath,
+                         int follow_magic, char *abs, uint32_t *mnt_id_out,
+                         char *mnt_rel_out, int mnt_rel_cap) {
+  int r = e2c_path_mnt(p, dirfd, upath, follow_magic, abs, mnt_id_out,
+                       mnt_rel_out, mnt_rel_cap);
   if (r < 0) return r;
   if (r > 0) return 0;
   return ext2v_owns(abs) ? 1 : 0;
+}
+
+static int e2c_owned_ex(struct process *p, int dirfd, uint64_t upath,
+                        int follow_magic, char *abs) {
+  return e2c_owned_mnt(p, dirfd, upath, follow_magic, abs, 0, 0, 0);
 }
 
 static int e2c_owned(struct process *p, int dirfd, uint64_t upath,
@@ -171,10 +200,16 @@ static int e2c_open_common(struct process *p, struct trap_frame *tf, int dirfd,
   if (flags & L_O_PATH)
     flags &= (L_O_PATH | L_O_CLOEXEC | L_O_DIRECTORY | L_O_NOFOLLOW);
   char abs[VFS_PATH_MAX];
-  int o = e2c_owned_ex(p, dirfd, upath, !(flags & L_O_NOFOLLOW), abs);
+  uint32_t mnt_id = 0;
+  char mnt_rel[VFS_PATH_MAX];
+  mnt_rel[0] = '\0';
+  int o = e2c_owned_mnt(p, dirfd, upath, !(flags & L_O_NOFOLLOW), abs, &mnt_id,
+                        mnt_rel, sizeof mnt_rel);
   if (o <= 0) return o < 0 ? ret(tf, o) : 0;
   int fd = file_open_mode(p, abs, l_open_flags_to_kernel(flags) & ~L_O_CLOEXEC,
                           mode);
+  if (fd >= 0 && mnt_id != 0)
+    (void)file_set_mnt_anchor(p, fd, mnt_id, mnt_rel);
   if (fd >= 0 && (flags & L_O_CLOEXEC))
     (void)file_fcntl(p, fd, K_F_SETFD, K_FD_CLOEXEC);
   return ret(tf, fd);

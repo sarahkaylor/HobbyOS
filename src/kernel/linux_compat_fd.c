@@ -2656,14 +2656,21 @@ static int l_fd_openat_kpath(struct process *p, struct trap_frame *tf,
 
   char abs[VFS_PATH_MAX];
   char cap_dir[VFS_PATH_MAX];
+  uint32_t mnt_id = 0;
+  char mnt_rel[VFS_PATH_MAX];
+  mnt_rel[0] = '\0';
   if (chrooted) {
-    int cr = linux_ns_resolve_path_ex(p, dirfd, path, follow_magic, abs,
-                                      sizeof abs);
+    int cr = linux_ns_resolve_path_mnt(p, dirfd, path, follow_magic, abs,
+                                       sizeof abs, &mnt_id, mnt_rel,
+                                       sizeof mnt_rel);
     if (cr != 0) return l_ret(tf, cr);
     linux_ns_cap_dirfd_begin(p, dirfd, path, cap_dir, sizeof cap_dir);
   } else {
     if (vfs_abs_path(path, abs, sizeof abs) != 0)
       return l_ret(tf, -ENAMETOOLONG);
+    if (!real_chroot)
+      (void)linux_ns_mnt_anchor_for_ns_path(p, abs, &mnt_id, mnt_rel,
+                                            sizeof mnt_rel);
   }
 
   int fd = file_open_mode(p, abs, kflags, mode);
@@ -2734,6 +2741,8 @@ static int l_fd_openat_kpath(struct process *p, struct trap_frame *tf,
     }
   }
   if (fd < 0) return l_ret(tf, fd);
+  if (mnt_id != 0)
+    (void)file_set_mnt_anchor(p, fd, mnt_id, mnt_rel);
   if (flags & L_O_CLOEXEC)
     (void)file_fcntl(p, fd, K_F_SETFD, K_FD_CLOEXEC);
   return l_ret(tf, fd);

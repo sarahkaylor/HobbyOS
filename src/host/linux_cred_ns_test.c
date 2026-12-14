@@ -737,6 +737,68 @@ static void test_mnt_ns_bwrap_and_ro(void) {
   CHECK_EQ(pfd, 20, "parsed capsule-capture-libs fd == 20");
   CHECK_EQ(strcmp(sub, "lib/x86_64-linux-gnu/vdpau"), 0,
            "parsed capsule-capture-libs subpath");
+
+  /* srt-bwrap /oldroot mount-anchor test:
+   * Bind /home -> /newroot/run/host/home AND /newroot/home, then pivot_root
+   * ("/newroot", "oldroot"). Opening /oldroot + openat(oldroot_fd, "home/hobby")
+   * stays anchored on the oldroot mount so readlink returns "/oldroot/home/hobby"
+   * rather than "/run/host/home/hobby" or "/home/hobby". */
+  {
+    struct lns_mnt_ns ns2;
+    const struct lns_mnt_ent *ent2 = 0;
+    char tmp_dir2[128];
+    char cwd2[128];
+    char ns_joined[256];
+    char host2[256];
+    char rel2[256];
+    uint32_t oldroot_id = 0;
+
+    lns_mnt_ns_init_root(&ns2);
+    snprintf(cwd2, sizeof(cwd2), "/");
+    CHECK_EQ(lns_mnt_mount(&ns2, 2, cwd2, "tmpfs", "/newroot", "tmpfs", 0, 0,
+                           0, tmp_dir2, sizeof(tmp_dir2)),
+             0, "anchor: mount tmpfs /newroot");
+    CHECK_EQ(lns_mnt_mount(&ns2, 2, cwd2, "/home", "/newroot/run/host/home",
+                           "", L_MS_BIND | L_MS_REC, 0, 0, 0, 0),
+             0, "anchor: bind /home -> /newroot/run/host/home");
+    CHECK_EQ(lns_mnt_mount(&ns2, 2, cwd2, "/home", "/newroot/home", "",
+                           L_MS_BIND | L_MS_REC, 0, 0, 0, 0),
+             0, "anchor: bind /home -> /newroot/home");
+    CHECK_EQ(lns_mnt_pivot_root(&ns2, cwd2, sizeof(cwd2), "/newroot",
+                                "/newroot/oldroot", 1),
+             0, "anchor: pivot_root(/newroot, /newroot/oldroot)");
+
+    CHECK_EQ(lns_mnt_resolve(&ns2, "/oldroot", host2, sizeof(host2), &ent2), 0,
+             "anchor: resolve /oldroot");
+    CHECK_EQ(strcmp(host2, "/"), 0, "anchor: /oldroot host == /");
+    CHECK(ent2 != 0, "anchor: ent2 != NULL");
+    oldroot_id = ent2 ? ent2->mnt_id : 0;
+    CHECK(oldroot_id != 0, "anchor: /oldroot has nonzero mnt_id");
+
+    CHECK_EQ(lns_mnt_resolve_anchor(&ns2, oldroot_id, "", ns_joined,
+                                    sizeof(ns_joined)),
+             0, "anchor: /oldroot resolves back via mnt_id");
+    CHECK_EQ(strcmp(ns_joined, "/oldroot"), 0,
+             "anchor: /oldroot ns path == /oldroot");
+
+    CHECK_EQ(lns_mnt_resolve(&ns2, "/oldroot/home/hobby", host2, sizeof(host2),
+                             &ent2),
+             0, "anchor: resolve /oldroot/home/hobby");
+    CHECK_EQ(strcmp(host2, "/home/hobby"), 0,
+             "anchor: /oldroot/home/hobby host == /home/hobby");
+    CHECK(ent2 != 0, "anchor: ent2 != NULL for subpath");
+    CHECK_EQ(ent2 ? ent2->mnt_id : 0, oldroot_id,
+             "anchor: /oldroot/home/hobby stays on oldroot mnt_id");
+
+    size_t dlen = ent2 ? strlen(ent2->dst) : 0;
+    snprintf(rel2, sizeof(rel2), "%s",
+             &"/oldroot/home/hobby"[dlen == 1 ? 0 : dlen]);
+    CHECK_EQ(lns_mnt_resolve_anchor(&ns2, ent2 ? ent2->mnt_id : 0, rel2,
+                                    ns_joined, sizeof(ns_joined)),
+             0, "anchor: resolve_anchor returns /oldroot/home/hobby");
+    CHECK_EQ(strcmp(ns_joined, "/oldroot/home/hobby"), 0,
+             "anchor: readlink returns /oldroot/home/hobby (not /run/host/home)");
+  }
 }
 
 int main(void) {

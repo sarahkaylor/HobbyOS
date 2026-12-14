@@ -158,6 +158,12 @@ struct file {
      (fresh open file description, offset 0 — NOT dup semantics).  Empty
      when the open had no name (a memfd without one, an internal slot). */
   char path[VFS_PATH_MAX];
+  /* Mount-namespace anchor (mnt_id, rel within mount) recorded at open so
+     readlink(/proc/self/fd/N) and openat(dirfd, ...) stay anchored across
+     pivot_root and overlapping bind sources (e.g. srt-bwrap /oldroot vs
+     /run/host).  linux_mnt_id == 0 means untagged (fall back to path). */
+  uint32_t linux_mnt_id;
+  char linux_mnt_rel[VFS_PATH_MAX];
   /* /proc/self/maps streaming cursor: (region_index << 8) | byte offset
      inside that region's rendered line.  A line is < 192 bytes by
      construction, so 8 bits are enough. */
@@ -614,6 +620,10 @@ int file_stat_path_ex(struct process *p, const char *path, int follow_links,
  * readlink("/proc/self/fd/N") and for re-opening through that link.
  * Returns 0, or -EBADF (no such fd) / -ENOENT (fd has no name). */
 int file_path_of(struct process *p, int fd, char *out, int cap);
+int file_set_mnt_anchor(struct process *p, int fd, uint32_t mnt_id,
+                        const char *rel);
+int file_get_mnt_anchor(struct process *p, int fd, uint32_t *mnt_id_out,
+                        char *rel_out, int rel_cap);
 
 /* GB-020: getdents64 over an open directory fd.  (p, fd, ubuf, bufsize) ->
  * bytes written (0 at end) | negative errno (-EBADF/-ENOTDIR/-EINVAL). */

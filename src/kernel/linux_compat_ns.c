@@ -840,6 +840,24 @@ int lns_mnt_resolve(const struct lns_mnt_ns *ns, const char *ns_abs,
   return lns_mnt_concat(e->src, rel, host_out, cap);
 }
 
+static const struct lns_mnt_ent *lns_mnt_find_by_id(const struct lns_mnt_ns *ns,
+                                                    uint32_t mnt_id) {
+  if (!ns || !ns->active || mnt_id == 0) return 0;
+  for (int i = ns->count - 1; i >= 0; i--) {
+    const struct lns_mnt_ent *e = &ns->ents[i];
+    if (e->active && !e->stacked_old_root && e->mnt_id == mnt_id) return e;
+  }
+  return 0;
+}
+
+int lns_mnt_resolve_anchor(const struct lns_mnt_ns *ns, uint32_t mnt_id,
+                           const char *rel, char *ns_out, int cap) {
+  if (!ns_out || cap < 2) return -EINVAL;
+  const struct lns_mnt_ent *e = lns_mnt_find_by_id(ns, mnt_id);
+  if (!e) return -ENOENT;
+  return lns_mnt_concat(e->dst, rel ? rel : "", ns_out, cap);
+}
+
 int lns_mnt_reverse(const struct lns_mnt_ns *ns, const char *host_abs,
                     char *ns_out, int cap) {
   if (!host_abs || host_abs[0] != '/' || !ns_out || cap < 2) return -EINVAL;
@@ -2797,6 +2815,53 @@ static void ns_snapshot_task_paths(struct process *p, int *mnt_id_out,
 static int ns_walk_mnt_intermediate_symlinks(int mnt_id, char *ns_path,
                                              int cap);
 
+/* Resolve an open fd's path in caller's namespace coordinates, preferring its
+   recorded (linux_mnt_id, linux_mnt_rel) anchor over lns_mnt_reverse. */
+static int ns_fd_to_ns_path(struct process *fdo, int fd, int mnt_id,
+                            int mnt_mod, int chroot_id, const char *root,
+                            char *ns_out, int cap, int *cap_outside_out) {
+  if (cap_outside_out) *cap_outside_out = 0;
+  if (chroot_id == 0) {
+    uint32_t f_mnt_id = 0;
+    char f_rel[VFS_PATH_MAX];
+    if (file_get_mnt_anchor(fdo, fd, &f_mnt_id, f_rel, sizeof(f_rel)) == 0 &&
+        f_mnt_id != 0) {
+      spinlock_acquire(&g_ns_lock);
+      const struct lns_mnt_ns *m =
+          (mnt_id >= 0 && mnt_id < LINUX_NS_MAX_MNT) ? g_mnt_ns[mnt_id] : 0;
+      int rc = lns_mnt_resolve_anchor(m, f_mnt_id, f_rel, ns_out, cap);
+      spinlock_release(&g_ns_lock);
+      if (rc == 0) return 0;
+      if (rc == -ENAMETOOLONG) return rc;
+    }
+  }
+  char base_host[VFS_PATH_MAX];
+  int br = file_path_of(fdo, fd, base_host, sizeof(base_host));
+  if (br == -EBADF) return -EBADF;
+  if (br != 0 || base_host[0] != '/') return -ENOENT;
+
+  if (chroot_id > 0) {
+    if (!lns_chroot_contains(root, base_host)) {
+      if (cap_outside_out) *cap_outside_out = 1;
+      if (ns_strlen(base_host) >= cap) return -ENAMETOOLONG;
+      ns_strcpy(ns_out, cap, base_host);
+      return 0;
+    }
+    return lns_chroot_strip(root, base_host, ns_out, cap);
+  }
+  if (mnt_mod) {
+    spinlock_acquire(&g_ns_lock);
+    const struct lns_mnt_ns *m =
+        (mnt_id >= 0 && mnt_id < LINUX_NS_MAX_MNT) ? g_mnt_ns[mnt_id] : 0;
+    int rc = lns_mnt_reverse(m, base_host, ns_out, cap);
+    spinlock_release(&g_ns_lock);
+    return rc;
+  }
+  if (ns_strlen(base_host) >= cap) return -ENAMETOOLONG;
+  ns_strcpy(ns_out, cap, base_host);
+  return 0;
+}
+
 /* Expand /proc/self/fd/<fd>/<subpath> if `path` matches.
    Returns 0 if not matched, 1 if expanded to caller ns coords, 2 if expanded
    to final host_abs (pre-chroot cap dirfd), or <0 on error. */
@@ -2811,28 +2876,14 @@ static int ns_expand_fd_subpath(struct process *fdo, int self_vpid, int mnt_id,
   int isd = file_fd_is_dir(fdo, fd);
   if (isd < 0) return -ENOENT;
   if (isd == 0) return -ENOTDIR;
-  char base_host[VFS_PATH_MAX];
-  int br = file_path_of(fdo, fd, base_host, sizeof(base_host));
-  if (br != 0 || base_host[0] != '/') return -ENOENT;
-
-  if (chroot_id > 0 && !lns_chroot_contains(root, base_host)) {
-    int rc = lns_chroot_resolve_dirfd(root, base_host, sub, out, cap);
-    return rc == 0 ? 2 : rc;
-  }
-
   char base_ns[LINUX_NS_PATH_MAX];
-  if (chroot_id > 0) {
-    int rc = lns_chroot_strip(root, base_host, base_ns, sizeof(base_ns));
-    if (rc != 0) return rc;
-  } else if (mnt_mod) {
-    spinlock_acquire(&g_ns_lock);
-    const struct lns_mnt_ns *m =
-        (mnt_id >= 0 && mnt_id < LINUX_NS_MAX_MNT) ? g_mnt_ns[mnt_id] : 0;
-    int rc = lns_mnt_reverse(m, base_host, base_ns, sizeof(base_ns));
-    spinlock_release(&g_ns_lock);
-    if (rc != 0) return rc;
-  } else {
-    ns_strcpy(base_ns, sizeof(base_ns), base_host);
+  int cap_outside = 0;
+  int r = ns_fd_to_ns_path(fdo, fd, mnt_id, mnt_mod, chroot_id, root, base_ns,
+                           sizeof(base_ns), &cap_outside);
+  if (r != 0) return r == -EBADF ? -ENOENT : r;
+  if (cap_outside) {
+    int rc = lns_chroot_resolve_dirfd(root, base_ns, sub, out, cap);
+    return rc == 0 ? 2 : rc;
   }
   int rc = lns_join_and_clean(base_ns, sub, out, cap);
   return rc == 0 ? 1 : rc;
@@ -2972,27 +3023,15 @@ int linux_ns_resolve_fd_subpath_base_ex(struct process *p, int dirfd,
         ns_strcpy(dir_ns, sizeof(dir_ns), ns_cwd);
         have_dir_ns = 1;
       } else {
-        char dir_host[VFS_PATH_MAX];
-        int r = file_path_of(fdo, cur_dirfd, dir_host, sizeof(dir_host));
-        if (r == -EBADF) return -EBADF;
-        if (r != 0) return -ENOTDIR;
         if (file_fd_is_dir(fdo, cur_dirfd) == 0) return -ENOTDIR;
-        if (chroot_id > 0) {
-          if (!lns_chroot_contains(root, dir_host)) {
-            return lns_chroot_resolve_dirfd(root, dir_host, cur_buf, ns_or_abs,
-                                            cap);
-          }
-          int rc = lns_chroot_strip(root, dir_host, dir_ns, sizeof(dir_ns));
-          if (rc != 0) return rc;
-        } else if (mnt_mod) {
-          spinlock_acquire(&g_ns_lock);
-          const struct lns_mnt_ns *m =
-              (mnt_id >= 0 && mnt_id < LINUX_NS_MAX_MNT) ? g_mnt_ns[mnt_id] : 0;
-          int rc = lns_mnt_reverse(m, dir_host, dir_ns, sizeof(dir_ns));
-          spinlock_release(&g_ns_lock);
-          if (rc != 0) return rc;
-        } else {
-          ns_strcpy(dir_ns, sizeof(dir_ns), dir_host);
+        int cap_outside = 0;
+        int r = ns_fd_to_ns_path(fdo, cur_dirfd, mnt_id, mnt_mod, chroot_id,
+                                 root, dir_ns, sizeof(dir_ns), &cap_outside);
+        if (r == -EBADF) return -EBADF;
+        if (r != 0) return r == -ENOENT ? -ENOTDIR : r;
+        if (cap_outside) {
+          return lns_chroot_resolve_dirfd(root, dir_ns, cur_buf, ns_or_abs,
+                                          cap);
         }
         have_dir_ns = 1;
       }
@@ -3152,8 +3191,50 @@ static int ns_walk_mnt_intermediate_symlinks(int mnt_id, char *ns_path,
   return 0;
 }
 
-int linux_ns_resolve_path_ex(struct process *p, int dirfd, const char *user_path,
-                             int follow_magic, char *host_abs, int cap) {
+static void ns_extract_mnt_rel(const struct lns_mnt_ent *ent,
+                               const char *ns_path, uint32_t *mnt_id_out,
+                               char *rel_out, int rel_cap) {
+  if (!ent) return;
+  if (mnt_id_out) *mnt_id_out = ent->mnt_id;
+  if (rel_out && rel_cap > 0) {
+    int dlen = ns_strlen(ent->dst);
+    const char *rel = (dlen == 1 && ent->dst[0] == '/')
+                          ? (ns_path[1] == '\0' ? "" : ns_path)
+                          : (ns_path + dlen);
+    ns_strcpy(rel_out, rel_cap, rel);
+  }
+}
+
+int linux_ns_mnt_anchor_for_ns_path(struct process *p, const char *ns_path,
+                                    uint32_t *mnt_id_out, char *rel_out,
+                                    int rel_cap) {
+  if (mnt_id_out) *mnt_id_out = 0;
+  if (rel_out && rel_cap > 0) rel_out[0] = '\0';
+  if (!ns_path || ns_path[0] != '/') return -EINVAL;
+  int mnt_id = 0, mnt_mod = 0, chroot_id = 0;
+  char root[LINUX_NS_PATH_MAX];
+  char ns_cwd[LINUX_MNT_PATH_MAX];
+  ns_snapshot_task_paths(p, &mnt_id, &mnt_mod, &chroot_id, root, sizeof(root),
+                         ns_cwd, sizeof(ns_cwd));
+  if (chroot_id > 0) return 0;
+
+  char host_tmp[LINUX_MNT_PATH_MAX];
+  spinlock_acquire(&g_ns_lock);
+  const struct lns_mnt_ns *m =
+      (mnt_id >= 0 && mnt_id < LINUX_NS_MAX_MNT) ? g_mnt_ns[mnt_id] : 0;
+  const struct lns_mnt_ent *ent = 0;
+  int r = lns_mnt_resolve(m, ns_path, host_tmp, sizeof(host_tmp), &ent);
+  if (r == 0 && ent) ns_extract_mnt_rel(ent, ns_path, mnt_id_out, rel_out, rel_cap);
+  spinlock_release(&g_ns_lock);
+  return r;
+}
+
+int linux_ns_resolve_path_mnt(struct process *p, int dirfd,
+                              const char *user_path, int follow_magic,
+                              char *host_abs, int cap, uint32_t *mnt_id_out,
+                              char *mnt_rel_out, int mnt_rel_cap) {
+  if (mnt_id_out) *mnt_id_out = 0;
+  if (mnt_rel_out && mnt_rel_cap > 0) mnt_rel_out[0] = '\0';
   if (!user_path || !host_abs || cap < 2) return -EINVAL;
   if (user_path[0] == '\0') return -ENOENT;
 
@@ -3205,19 +3286,54 @@ int linux_ns_resolve_path_ex(struct process *p, int dirfd, const char *user_path
   if (mnt_mod) {
     r = ns_walk_mnt_intermediate_symlinks(mnt_id, ns_path, sizeof(ns_path));
     if (r != 0) return r;
-    spinlock_acquire(&g_ns_lock);
-    const struct lns_mnt_ns *m =
-        (mnt_id >= 0 && mnt_id < LINUX_NS_MAX_MNT) ? g_mnt_ns[mnt_id] : 0;
-    r = lns_mnt_resolve(m, ns_path, host_abs, cap, 0);
-    spinlock_release(&g_ns_lock);
-    if (r != 0) return r;
-    ns_record_cwd_hint(p, ns_path, host_abs);
-    return 0;
   }
-
-  if (ns_strlen(ns_path) >= cap) return -ENAMETOOLONG;
-  ns_strcpy(host_abs, cap, ns_path);
+  spinlock_acquire(&g_ns_lock);
+  const struct lns_mnt_ns *m =
+      (mnt_id >= 0 && mnt_id < LINUX_NS_MAX_MNT) ? g_mnt_ns[mnt_id] : 0;
+  const struct lns_mnt_ent *ent = 0;
+  r = lns_mnt_resolve(m, ns_path, host_abs, cap, &ent);
+  if (r == 0 && ent)
+    ns_extract_mnt_rel(ent, ns_path, mnt_id_out, mnt_rel_out, mnt_rel_cap);
+  spinlock_release(&g_ns_lock);
+  if (r != 0) return r;
+  if (mnt_mod) ns_record_cwd_hint(p, ns_path, host_abs);
   return 0;
+}
+
+int linux_ns_resolve_path_ex(struct process *p, int dirfd, const char *user_path,
+                             int follow_magic, char *host_abs, int cap) {
+  return linux_ns_resolve_path_mnt(p, dirfd, user_path, follow_magic, host_abs,
+                                   cap, 0, 0, 0);
+}
+
+int linux_ns_fd_readlink_path(struct process *caller, struct process *target,
+                              int fd, char *out, int cap) {
+  if (!out || cap < 2) return -EINVAL;
+  char raw_fd[VFS_PATH_MAX];
+  int r = file_path_of(target, fd, raw_fd, sizeof(raw_fd));
+  if (r != 0) return r;
+
+  int mnt_id = 0, mnt_mod = 0, chroot_id = 0;
+  char root[LINUX_NS_PATH_MAX];
+  char ns_cwd[LINUX_MNT_PATH_MAX];
+  ns_snapshot_task_paths(caller, &mnt_id, &mnt_mod, &chroot_id, root,
+                         sizeof(root), ns_cwd, sizeof(ns_cwd));
+
+  if (chroot_id == 0) {
+    uint32_t f_mnt_id = 0;
+    char f_rel[VFS_PATH_MAX];
+    if (file_get_mnt_anchor(target, fd, &f_mnt_id, f_rel, sizeof(f_rel)) == 0 &&
+        f_mnt_id != 0) {
+      spinlock_acquire(&g_ns_lock);
+      const struct lns_mnt_ns *m =
+          (mnt_id >= 0 && mnt_id < LINUX_NS_MAX_MNT) ? g_mnt_ns[mnt_id] : 0;
+      int ar = lns_mnt_resolve_anchor(m, f_mnt_id, f_rel, out, cap);
+      spinlock_release(&g_ns_lock);
+      if (ar == 0) return 0;
+      if (ar == -ENAMETOOLONG) return ar;
+    }
+  }
+  return linux_ns_strip_chroot(caller, raw_fd, out, cap);
 }
 
 int linux_ns_resolve_path(struct process *p, int dirfd, const char *user_path,
@@ -4435,21 +4551,16 @@ static int ns_resolve_mnt_arg(struct process *p, int dirfd, const char *arg,
   int self_vpid = linux_ns_getpid(p);
   int bare_fd = -1;
   if (ns_parse_bare_fd(arg, self_vpid, &bare_fd)) {
-    char fhost[VFS_PATH_MAX];
-    int r = file_path_of(grp ? grp : p, bare_fd, fhost, sizeof(fhost));
+    int cap_outside = 0;
+    int r = ns_fd_to_ns_path(grp ? grp : p, bare_fd, mnt_id, mnt_mod,
+                             chroot_id, root, ns_out, ns_cap, &cap_outside);
     if (r != 0) return r == -EBADF ? -EBADF : -ENOENT;
-    if (ns_strlen(fhost) >= host_cap) return -ENAMETOOLONG;
-    ns_strcpy(host_out, host_cap, fhost);
     spinlock_acquire(&g_ns_lock);
     const struct lns_mnt_ns *m =
         (mnt_id >= 0 && mnt_id < LINUX_NS_MAX_MNT) ? g_mnt_ns[mnt_id] : 0;
-    r = lns_mnt_reverse(m, fhost, ns_out, ns_cap);
+    r = lns_mnt_resolve(m, ns_out, host_out, host_cap, 0);
     spinlock_release(&g_ns_lock);
-    if (r != 0) {
-      if (ns_strlen(fhost) >= ns_cap) return -ENAMETOOLONG;
-      ns_strcpy(ns_out, ns_cap, fhost);
-    }
-    return 0;
+    return r;
   }
 
   int expanded = 0;
@@ -4722,14 +4833,9 @@ static int l_ns_mount_setattr(struct process *p, struct trap_frame *tf) {
     if (dfd == L_AT_FDCWD) {
       ns_strcpy(ns_tgt, sizeof(ns_tgt), ns_cwd);
     } else {
-      r = file_path_of(grp ? grp : p, dfd, fhost, sizeof(fhost));
+      r = linux_ns_fd_readlink_path(p, grp ? grp : p, dfd, ns_tgt,
+                                    sizeof(ns_tgt));
       if (r != 0) return l_ns_ret(tf, r == -EBADF ? -EBADF : -ENOENT);
-      spinlock_acquire(&g_ns_lock);
-      const struct lns_mnt_ns *m =
-          (mnt_id >= 0 && mnt_id < LINUX_NS_MAX_MNT) ? g_mnt_ns[mnt_id] : 0;
-      if (lns_mnt_reverse(m, fhost, ns_tgt, sizeof(ns_tgt)) != 0)
-        ns_strcpy(ns_tgt, sizeof(ns_tgt), fhost);
-      spinlock_release(&g_ns_lock);
     }
   } else {
     r = ns_resolve_mnt_arg(p, dfd, path_arg, ns_tgt, sizeof(ns_tgt), host_tgt,
@@ -4746,6 +4852,76 @@ static int l_ns_mount_setattr(struct process *p, struct trap_frame *tf) {
   return l_ns_ret(tf, r);
 }
 #endif /* __x86_64__ */
+
+int linux_ns_mnt_mount_k(struct process *p, const char *ns_src,
+                         const char *ns_dst, const char *fstype,
+                         uint64_t flags) {
+  ns_init_once();
+  if (!p || !ns_dst) return -EINVAL;
+  struct process *grp = process_group(p);
+  char new_tmpfs[VFS_PATH_MAX];
+  new_tmpfs[0] = '\0';
+
+  spinlock_acquire(&g_ns_lock);
+  struct lns_task *t = ns_ensure_locked(grp ? grp : p);
+  int mnt_id = t ? t->mnt_ns_id : 0;
+  struct lns_mnt_ns *m =
+      (mnt_id >= 0 && mnt_id < LINUX_NS_MAX_MNT) ? g_mnt_ns[mnt_id] : 0;
+  int bgen = m ? (int)m->mnt_gen : 0;
+  int r = lns_mnt_mount(m, bgen, "/", ns_src ? ns_src : "", ns_dst,
+                        fstype ? fstype : "", flags, 0, 0, new_tmpfs,
+                        sizeof(new_tmpfs));
+  spinlock_release(&g_ns_lock);
+  if (r != 0) return r;
+  if (new_tmpfs[0] == '/') {
+    char tmp_root[VFS_PATH_MAX];
+    ns_strcpy(tmp_root, sizeof(tmp_root), "/tmp");
+    (void)tmpfs_mkdir(tmp_root, 01777);
+    (void)tmpfs_mkdir(new_tmpfs, 0777);
+  }
+  return 0;
+}
+
+int linux_ns_mnt_pivot_k(struct process *p, const char *new_root,
+                         const char *put_old) {
+  ns_init_once();
+  if (!p || !new_root || !put_old) return -EINVAL;
+  struct process *grp = process_group(p);
+  char new_ns_cwd[LINUX_MNT_PATH_MAX];
+  char new_host_cwd[VFS_PATH_MAX];
+  new_ns_cwd[0] = '\0';
+  new_host_cwd[0] = '\0';
+
+  spinlock_acquire(&g_ns_lock);
+  struct lns_task *t = ns_ensure_locked(grp ? grp : p);
+  int mnt_id = t ? t->mnt_ns_id : 0;
+  struct lns_mnt_ns *m =
+      (mnt_id >= 0 && mnt_id < LINUX_NS_MAX_MNT) ? g_mnt_ns[mnt_id] : 0;
+  if (t && t->ns_cwd[0] == '/')
+    ns_strcpy(new_ns_cwd, sizeof(new_ns_cwd), t->ns_cwd);
+  else
+    ns_strcpy(new_ns_cwd, sizeof(new_ns_cwd), "/");
+  int r = lns_mnt_pivot_root(m, new_ns_cwd, sizeof(new_ns_cwd), new_root,
+                             put_old, 1);
+  if (r == 0) {
+    if (t) ns_strcpy(t->ns_cwd, sizeof(t->ns_cwd), new_ns_cwd);
+    if (lns_mnt_resolve(m, new_ns_cwd, new_host_cwd, sizeof(new_host_cwd), 0) !=
+        0)
+      ns_strcpy(new_host_cwd, sizeof(new_host_cwd), "/");
+  }
+  spinlock_release(&g_ns_lock);
+  if (r == 0) {
+#ifdef __x86_64__
+    ns_update_cwd_after_pivot(p, new_ns_cwd, new_host_cwd);
+#else
+    if (p) {
+      ns_strcpy(p->cwd, sizeof(p->cwd), new_host_cwd);
+      linux_ns_sync_fs_cwd(p, new_host_cwd);
+    }
+#endif
+  }
+  return r;
+}
 
 const struct l_sysent l_tab_ns[] = {
     {L_SYS_unshare, l_ns_unshare, "unshare"},

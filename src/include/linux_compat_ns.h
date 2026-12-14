@@ -220,6 +220,8 @@ void lns_mnt_ns_copy(struct lns_mnt_ns *dst, const struct lns_mnt_ns *src,
 int lns_mnt_resolve(const struct lns_mnt_ns *ns, const char *ns_abs,
                     char *host_out, int cap,
                     const struct lns_mnt_ent **ent_out);
+int lns_mnt_resolve_anchor(const struct lns_mnt_ns *ns, uint32_t mnt_id,
+                           const char *rel, char *ns_out, int cap);
 int lns_mnt_reverse(const struct lns_mnt_ns *ns, const char *host_abs,
                     char *ns_out, int cap);
 int lns_mnt_is_ro(const struct lns_mnt_ns *ns, const char *ns_abs);
@@ -320,6 +322,20 @@ int linux_ns_resolve_path(struct process *p, int dirfd, const char *user_path,
                           char *host_abs, int cap);
 int linux_ns_resolve_path_ex(struct process *p, int dirfd, const char *user_path,
                              int follow_magic, char *host_abs, int cap);
+int linux_ns_resolve_path_mnt(struct process *p, int dirfd,
+                              const char *user_path, int follow_magic,
+                              char *host_abs, int cap, uint32_t *mnt_id_out,
+                              char *mnt_rel_out, int mnt_rel_cap);
+int linux_ns_mnt_anchor_for_ns_path(struct process *p, const char *ns_path,
+                                    uint32_t *mnt_id_out, char *rel_out,
+                                    int rel_cap);
+int linux_ns_fd_readlink_path(struct process *caller, struct process *target,
+                              int fd, char *out, int cap);
+int linux_ns_mnt_mount_k(struct process *p, const char *ns_src,
+                         const char *ns_dst, const char *fstype,
+                         uint64_t flags);
+int linux_ns_mnt_pivot_k(struct process *p, const char *new_root,
+                         const char *put_old);
 int linux_ns_resolve_fd_subpath_base(struct process *p, int dirfd,
                                      const char *user_path, char *ns_or_abs,
                                      int cap, int *expanded_out);

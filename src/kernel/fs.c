@@ -271,6 +271,8 @@ static struct file *file_alloc(void) {
            pipe/socket opens rely on path[0] == '\0' for /dev/fd/<N>. */
         f->open_flags = 0;
         f->path[0] = '\0';
+        f->linux_mnt_id = 0;
+        f->linux_mnt_rel[0] = '\0';
         if (i >= GFT_STATIC) gft_hint = i + 1 - GFT_STATIC;
         spinlock_release(&fs_lock);
         return f;
@@ -3242,6 +3244,43 @@ int file_path_of(struct process *p, int fd, char *out, int cap) {
   return 0;
 }
 
+int file_set_mnt_anchor(struct process *p, int fd, uint32_t mnt_id,
+                        const char *rel) {
+  p = process_group(p);
+  if (!p || fd < 0 || fd >= MAX_OPEN_FDS) return -EBADF;
+  int g_fd = p->open_fds[fd];
+  if (g_fd < 0 || g_fd >= MAX_GLOBAL_FILES) return -EBADF;
+  struct file *f = gfile(g_fd);
+  FS_SLOT_CHECK(f);
+  if (f->type == FILE_TYPE_EMPTY || f->type == FILE_TYPE_UNINIT) return -EBADF;
+  f->linux_mnt_id = mnt_id;
+  int i = 0;
+  if (rel) {
+    for (; rel[i] && i < VFS_PATH_MAX - 1; i++) f->linux_mnt_rel[i] = rel[i];
+  }
+  f->linux_mnt_rel[i] = '\0';
+  return 0;
+}
+
+int file_get_mnt_anchor(struct process *p, int fd, uint32_t *mnt_id_out,
+                        char *rel_out, int rel_cap) {
+  p = process_group(p);
+  if (!p || fd < 0 || fd >= MAX_OPEN_FDS) return -EBADF;
+  int g_fd = p->open_fds[fd];
+  if (g_fd < 0 || g_fd >= MAX_GLOBAL_FILES) return -EBADF;
+  struct file *f = gfile(g_fd);
+  FS_SLOT_CHECK(f);
+  if (f->type == FILE_TYPE_EMPTY || f->type == FILE_TYPE_UNINIT) return -EBADF;
+  if (mnt_id_out) *mnt_id_out = f->linux_mnt_id;
+  if (rel_out && rel_cap > 0) {
+    int i = 0;
+    for (; f->linux_mnt_rel[i] && i < rel_cap - 1; i++)
+      rel_out[i] = f->linux_mnt_rel[i];
+    rel_out[i] = '\0';
+  }
+  return 0;
+}
+
 /* ---- L76: per-directory getdents64 census ------------------------------
  *
  * Task: "count the entries the game enumerates per round and compare with a
@@ -4003,6 +4042,11 @@ int file_reopen_fd(struct process *cur, int fd, int kflags, int cloexec) {
       nf->ref_count = 0;
       return rc;
     }
+    nf->linux_mnt_id = orig->linux_mnt_id;
+    for (int i = 0; i < VFS_PATH_MAX; i++) {
+      nf->linux_mnt_rel[i] = orig->linux_mnt_rel[i];
+      if (!orig->linux_mnt_rel[i]) break;
+    }
     int ufd = fd_install_cloexec(cur, nf, cloexec);
     if (ufd < 0) {
       tmpfs_close(nf);
@@ -4017,6 +4061,10 @@ int file_reopen_fd(struct process *cur, int fd, int kflags, int cloexec) {
   int nfd;
   if (rr == 0 && target[0] == '/') {
     nfd = file_open(cur, target, kflags);
+    if (nfd >= 0 && orig->linux_mnt_id != 0) {
+      (void)file_set_mnt_anchor(cur, nfd, orig->linux_mnt_id,
+                                orig->linux_mnt_rel);
+    }
   } else {
     nfd = file_dup(cur, fd);
     if (nfd < 0) nfd = -ENOENT;
