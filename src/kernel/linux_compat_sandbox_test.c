@@ -786,6 +786,35 @@ static void test_sandbox_mnt_ns_kernel(void) {
     sp->state = PROC_STATE_FREE;
   }
 
+  /* O_PATH on TMPFS_T_SOCK (bwrap --bind on /run/user/1000/pulse/native) */
+  {
+    char sockp[64] = "/tmp/.sb_pulse_sock";
+    EXPECT_EQ(tmpfs_mksock(sockp, 0666), 0);
+    EXPECT_EQ(file_open(rp, "/tmp/.sb_pulse_sock", 0), -ENXIO);
+    EXPECT_EQ(file_open(rp, "/tmp/.sb_pulse_sock", L_O_PATH | 0x10000),
+              -ENOTDIR);
+
+    int sfd = file_open(rp, "/tmp/.sb_pulse_sock", L_O_PATH);
+    ASSERT(sfd >= 0);
+    struct k_stat st;
+    int serr = 0;
+    EXPECT_EQ(file_stat_fd(rp, sfd, &st, &serr), 0);
+    EXPECT_EQ((int)(st.st_mode & 0170000), 0140000); /* K_S_IFSOCK */
+    uint8_t sbuf[8];
+    EXPECT_EQ(file_read(rp, sfd, sbuf, sizeof(sbuf), 0), -EBADF);
+    EXPECT_EQ(file_write(rp, sfd, sbuf, sizeof(sbuf), 0), -EBADF);
+    EXPECT_EQ(file_getdents64(rp, sfd, sbuf, sizeof(sbuf)), -EBADF);
+
+    EXPECT_EQ(file_reopen_fd(rp, sfd, 0, 0), -ENXIO);
+    int srfd = file_reopen_fd(rp, sfd, L_O_PATH, 0);
+    ASSERT(srfd >= 0);
+    EXPECT_EQ(file_stat_fd(rp, srfd, &st, &serr), 0);
+    EXPECT_EQ((int)(st.st_mode & 0170000), 0140000);
+    file_close(rp, srfd);
+    file_close(rp, sfd);
+    tmpfs_unmksock(sockp);
+  }
+
   set_current_process_pid(0, old_pid);
   linux_ns_on_exit(rp);
   linux_ns_slot_reset(rp);

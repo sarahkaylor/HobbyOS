@@ -833,7 +833,7 @@ static int ext2_vfs_open(struct vfs_mount *mnt, const char *rel, int flags,
     } else if (flags & O_DIRECTORY_) {
       rc = -ENOTDIR;
     } else if (fmt != EXT2_S_IFREG) {
-      rc = -ENXIO;
+      if (!(flags & 0x200000 /* O_PATH */)) rc = -ENXIO;
     } else if (wants_write && ctx->fs.ro) {
       rc = -EROFS;
     }

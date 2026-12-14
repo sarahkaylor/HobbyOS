@@ -832,11 +832,23 @@ static void test_mnt_ns_bwrap_and_ro(void) {
              0, "scale: resolve 600th mount after pivot_root");
     CHECK_EQ(strcmp(host3, "/usr/lib/libfoo_599.so"), 0,
              "scale: 600th mount resolves to host path");
+    CHECK_EQ(lns_mnt_mount(&ns3, 3, cwd3, "/oldroot/run/user/1000/pulse/native",
+                           "/run/user/1000/pulse/native", "", L_MS_BIND, 1, 0,
+                           0, 0),
+             0, "file bind /oldroot/run/user/1000/pulse/native into container");
     CHECK_EQ(lns_mnt_umount2(&ns3, cwd3, "/", "/oldroot", L_MNT_DETACH), 0,
              "scale: umount2(/oldroot, MNT_DETACH)");
     CHECK_EQ(lns_mnt_resolve(&ns3, "/overrides/lib/libfoo_599.so", host3,
                              sizeof(host3), &ent3),
              0, "scale: 600th mount survives umount2(/oldroot)");
+    CHECK_EQ(lns_mnt_resolve(&ns3, "/run/user/1000/pulse/native", host3,
+                             sizeof(host3), &ent3),
+             0, "resolve bind-mounted pulse socket after umount2(/oldroot)");
+    CHECK_EQ(strcmp(host3, "/run/user/1000/pulse/native"), 0,
+             "bind-mounted pulse socket maps to host socket");
+    CHECK_EQ(lns_mnt_resolve(&ns3, "/run/user/1000/pulse/native/sub", host3,
+                             sizeof(host3), &ent3),
+             -ENOTDIR, "NEG: file-bind pulse socket rejects child traversal");
     lns_mnt_ns_destroy(&ns3);
   }
   lns_mnt_ns_destroy(&root_ns);

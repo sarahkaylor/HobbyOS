@@ -4019,12 +4019,14 @@ int file_reopen_fd(struct process *cur, int fd, int kflags, int cloexec) {
                                        const struct k_stat *st, int want_rwx,
                                        int use_real_ids) __attribute__((weak));
       if (linux_cred_check_perm) {
-        int acc = kflags & 3;
         int want = 0;
-        if (acc == 0) want = 4 /* L_CRED_R_OK */;
-        else if (acc == 1) want = 2 /* L_CRED_W_OK */;
-        else if (acc == 2) want = 6 /* L_CRED_R_OK | L_CRED_W_OK */;
-        if (kflags & 01000 /* O_TRUNC */) want |= 2;
+        if (!(kflags & 0x200000 /* L_O_PATH */)) {
+          int acc = kflags & 3;
+          if (acc == 0) want = 4 /* L_CRED_R_OK */;
+          else if (acc == 1) want = 2 /* L_CRED_W_OK */;
+          else if (acc == 2) want = 6 /* L_CRED_R_OK | L_CRED_W_OK */;
+          if (kflags & 01000 /* O_TRUNC */) want |= 2;
+        }
         if (want != 0) {
           struct k_stat st;
           int sr = tmpfs_fstat(orig, &st);

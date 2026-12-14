@@ -841,7 +841,10 @@ int tmpfs_open(char *abs, int flags, int mode, struct file *f) {
     if (!(flags & 0x200000 /* O_PATH */)) { rc = -ELOOP; goto out; }
     if (flags & T_O_DIRECTORY) { rc = -ENOTDIR; goto out; }
   }
-  if (n->type == TMPFS_T_SOCK) { rc = -ENXIO; goto out; }
+  if (n->type == TMPFS_T_SOCK && !(flags & 0x200000 /* O_PATH */)) {
+    rc = -ENXIO;
+    goto out;
+  }
   if (n->type == TMPFS_T_DIR) {
     if (acc != 0 || (flags & T_O_CREAT)) { rc = -EISDIR; goto out; }
   } else if (flags & T_O_DIRECTORY) {
@@ -885,6 +888,10 @@ int tmpfs_reopen(struct file *orig, int flags, struct file *nf) {
   }
   struct tnode *n = &T[idx];
   int acc = flags & T_O_ACCMODE;
+  if (n->type == TMPFS_T_SOCK && !(flags & 0x200000 /* O_PATH */)) {
+    t_lock_release();
+    return -ENXIO;
+  }
   if (n->type == TMPFS_T_DIR) {
     if (acc != 0) {
       t_lock_release();

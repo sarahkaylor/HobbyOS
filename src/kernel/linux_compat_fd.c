@@ -2816,6 +2816,8 @@ static int l_fd_open(struct process *p, struct trap_frame *tf) {
     return 0; /* decline: let fallback compat_open return exact errno */
   int self_fd = -1;
   if (!linux_ns_has_real_chroot(p) && l_parse_self_fd(p, path, &self_fd)) {
+    if (flags & L_O_PATH)
+      flags &= (L_O_PATH | L_O_CLOEXEC | L_O_DIRECTORY | L_O_NOFOLLOW);
     int kflags = l_open_flags_to_kernel(flags) & ~L_O_CLOEXEC;
     return l_ret(tf, file_reopen_fd(p, self_fd, kflags,
                                     (flags & L_O_CLOEXEC) != 0));
