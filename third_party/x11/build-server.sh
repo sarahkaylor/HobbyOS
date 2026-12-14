@@ -124,11 +124,13 @@ _sv_env() {
 # product is build/<arch>/bin/XHOBBY.BIN (+ build/<arch>/sym/XHOBBY.elf with
 # symbols), cached by a stamp in the per-lane build dir.
 SV_XSERVER_TB=xorg-server-21.1.25.tar.xz
-# listen_local=true is load-bearing: without LOCALCONN and abstract sockets
-# (both Linux/SVR4-only) xtrans makes "unix" an alias and the real
-# /tmp/.X11-unix/X<n> listener is the transport named "local".
+# listen_local=true + listen_unix=true + HAVE_ABSTRACT_SOCKETS=1:
+# xtrans opens BOTH the abstract listener (@/tmp/.X11-unix/X<n>, transport
+# "local", tried first by Linux libxcb/libX11) and the pathname listener
+# (/tmp/.X11-unix/X<n>, transport "unix", used across mount/net namespaces
+# when srt-bwrap bind-mounts /tmp/.X11-unix/X<n>).
 _sv_xserver_meson_args() {
-  local c_args="'-D__hobbyos__=1','-O2','-g','-fno-common','-I$HB_X11_DIR/ddx/include','-I$HB_PREFIX/include'"
+  local c_args="'-D__hobbyos__=1','-DHAVE_ABSTRACT_SOCKETS=1','-O2','-g','-fno-common','-I$HB_X11_DIR/ddx/include','-I$HB_PREFIX/include'"
   printf '%s\n' \
     -Dc_args="[$c_args]" \
     -Dhobbyos=true -Dhobbyos_link_args="['$HB_OBJ_DIR/xserver-compat/libhbxcompat.a']" \

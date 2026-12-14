@@ -206,10 +206,95 @@ static void test_no_gpu_present(void) {
   printf("[PASS] test_no_gpu_present\n");
 }
 
+static void test_general_pci_and_cpu_probes(void) {
+  struct linux_sysfs_gpu_info gpu = {
+    .present = 1,
+    .has_render = 1,
+    .vendor_id = 0x10DEU,
+    .device_id = 0x2684U,
+    .subsys_vendor_id = 0x10DEU,
+    .subsys_device_id = 0x16B8U,
+    .pci_class = 0x030000U,
+    .revision = 0xA1U,
+    .bus = 0x01U,
+    .slot = 0x00U,
+    .func = 0U,
+    .driver = "nouveau",
+  };
+  struct linux_sysfs_pci_dev pdevs[2] = {
+    {
+      .bus = 0x00, .slot = 0x00, .func = 0,
+      .vendor_id = 0x8086U, .device_id = 0x29C0U,
+      .subsys_vendor_id = 0x1AF4U, .subsys_device_id = 0x1100U,
+      .pci_class = 0x060000U, .revision = 0x00U,
+    },
+    {
+      .bus = 0x00, .slot = 0x03, .func = 0,
+      .vendor_id = 0x1AF4U, .device_id = 0x1000U,
+      .subsys_vendor_id = 0x1AF4U, .subsys_device_id = 0x0001U,
+      .pci_class = 0x020000U, .revision = 0x00U,
+      .driver = "virtio-net",
+    },
+  };
+  linux_sysfs_drm_set_override(&gpu);
+  linux_sysfs_pci_set_override(pdevs, 2);
+
+  assert(dir_has_entry("/sys/bus/pci/devices", "0000:00:00.0", 10));
+  assert(dir_has_entry("/sys/bus/pci/devices", "0000:00:03.0", 10));
+  assert(dir_has_entry("/sys/bus/pci/devices", "0000:01:00.0", 10));
+  assert(dir_has_entry("/sys/devices/pci0000:00", "0000:00:00.0", 4));
+  assert(dir_has_entry("/sys/devices/pci0000:00", "0000:00:03.0", 4));
+  assert(dir_has_entry("/sys/devices/pci0000:00", "0000:01:00.0", 4));
+
+  assert_readlink_str("/sys/bus/pci/devices/0000:00:00.0", "../../../devices/pci0000:00/0000:00:00.0");
+  assert_readlink_str("/sys/bus/pci/devices/0000:00:03.0", "../../../devices/pci0000:00/0000:00:03.0");
+  assert_read_str("/sys/bus/pci/devices/0000:00:00.0/vendor", "0x8086\n");
+  assert_read_str("/sys/bus/pci/devices/0000:00:00.0/device", "0x29c0\n");
+  assert_read_str("/sys/bus/pci/devices/0000:00:00.0/class", "0x060000\n");
+  assert_read_str("/sys/bus/pci/devices/0000:00:03.0/vendor", "0x1af4\n");
+  assert_read_str("/sys/bus/pci/devices/0000:00:03.0/device", "0x1000\n");
+  assert_read_str("/sys/bus/pci/devices/0000:00:03.0/class", "0x020000\n");
+  assert_read_str("/sys/bus/pci/devices/0000:01:00.0/device", "0x2684\n");
+
+  uint8_t cfg[256];
+  memset(cfg, 0, sizeof(cfg));
+  assert(linux_sysfs_drm_read("/sys/bus/pci/devices/0000:00:03.0/config", 0, cfg, 256) == 256);
+  assert((uint16_t)(cfg[0] | ((uint16_t)cfg[1] << 8)) == 0x1AF4U);
+  assert((uint16_t)(cfg[2] | ((uint16_t)cfg[3] << 8)) == 0x1000U);
+  assert(cfg[0x0B] == 0x02U && cfg[0x0A] == 0x00U);
+
+  /* Non-GPU PCI device must not expose boot_vga or drm */
+  assert(linux_sysfs_drm_stat("/sys/bus/pci/devices/0000:00:03.0/boot_vga", 1, 0, 0, 0) == 0);
+  assert(linux_sysfs_drm_is_dir("/sys/bus/pci/devices/0000:00:03.0/drm") == 0);
+
+  /* CPU cpufreq & cpu_capacity probes */
+  uint32_t m = 0;
+  int64_t sz = 0;
+  assert(linux_sysfs_drm_is_dir("/sys/devices/system") == 1);
+  assert(linux_sysfs_drm_is_dir("/sys/devices/system/cpu") == 1);
+  assert(linux_sysfs_drm_is_dir("/sys/devices/system/cpu/cpu0") == 1);
+  assert(linux_sysfs_drm_is_dir("/sys/devices/system/cpu/cpu0/cpufreq") == 1);
+  assert(dir_has_entry("/sys/devices/system/cpu", "cpu0", 4));
+  assert(dir_has_entry("/sys/devices/system/cpu/cpu0", "cpufreq", 4));
+  assert(dir_has_entry("/sys/devices/system/cpu/cpu0", "cpu_capacity", 8));
+  assert(dir_has_entry("/sys/devices/system/cpu/cpu0/cpufreq", "cpuinfo_max_freq", 8));
+  assert(linux_sysfs_drm_stat("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", 1, &m, 0, &sz) == 1);
+  assert((m & T_S_IFMT) == T_S_IFREG && sz == 8);
+  assert_read_str("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", "2400000\n");
+  assert(linux_sysfs_drm_stat("/sys/devices/system/cpu/cpu0/cpu_capacity", 1, &m, 0, &sz) == 1);
+  assert((m & T_S_IFMT) == T_S_IFREG && sz == 5);
+  assert_read_str("/sys/devices/system/cpu/cpu0/cpu_capacity", "1024\n");
+
+  linux_sysfs_pci_set_override(NULL, 0);
+  linux_sysfs_drm_set_override(NULL);
+  printf("[PASS] test_general_pci_and_cpu_probes\n");
+}
+
 int main(void) {
   test_rtx6000_ada();
   test_virtio_gpu_fallback_no_render();
   test_no_gpu_present();
+  test_general_pci_and_cpu_probes();
   printf("ALL linux_sysfs_drm_test PASSED!\n");
   return 0;
 }

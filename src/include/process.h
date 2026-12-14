@@ -796,6 +796,7 @@ struct process {
   /* OOM killer policy & state (group anchor; appended at END). */
   int16_t oom_score_adj; /* [-1000, +1000]; -1000 = OOM-immune, 0 = default */
   uint8_t oom_killed;    /* 1 once selected by OOM killer for termination */
+  uint8_t is_subreaper;  /* prctl(PR_SET_CHILD_SUBREAPER): adopt orphaned descendants */
 };
 
 #define SCHED_PRIO_LEVELS 8

@@ -843,6 +843,10 @@ void process_init(void) {
   __atomic_store_n(&g_live_proc_count, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&sched_total_ready, 0u, __ATOMIC_RELAXED);
   __atomic_store_n(&sched_online_mask_val, 1ULL, __ATOMIC_RELAXED);
+  for (int i = 0; i < MAX_CPUS; i++)
+    cpu_seen[i] = 0;
+  cpu_seen[0] = 1;
+  __atomic_store_n(&cpus_seen_count, 1, __ATOMIC_RELAXED);
 /* IRQ class: the timer tick takes it from the scheduler (see lock.h).  This
    is exactly the lock that must stay an irqsave spinlock. */
   lock_register(&proc_lock, "proc_lock", LOCK_RANK_PROC, LOCK_CLASS_IRQ);
@@ -1653,6 +1657,55 @@ static void reap_deliver_locked(struct process *grp) {
   }
 }
 
+/* Find the nearest living ancestor group with is_subreaper != 0, or -1.
+   Caller holds proc_lock. */
+static int find_subreaper_ancestor_locked(struct process *dying) {
+  int cur_pid = dying->parent_pid;
+  for (int depth = 0; depth < MAX_PROCESSES; depth++) {
+    if (cur_pid <= 0 || cur_pid >= MAX_PROCESSES)
+      return -1;
+    struct process *anc = process_group(&proc_table[cur_pid]);
+    if (!anc || anc->state == PROC_STATE_FREE ||
+        anc->state == PROC_STATE_EXITED || anc->teardown_done ||
+        anc == dying)
+      return -1;
+    if (anc->is_subreaper)
+      return anc->pid;
+    cur_pid = anc->parent_pid;
+  }
+  return -1;
+}
+
+/* Reparent orphaned children of `dying` to the nearest living subreaper
+   ancestor, or reap already-EXITED zombies (and clear parent_pid on live
+   orphans) when no subreaper exists.  Caller holds proc_lock. */
+static void reparent_orphans_locked(struct process *dying, int from_kill) {
+  int reaper_pid = find_subreaper_ancestor_locked(dying);
+  for (int i = 1; i < MAX_PROCESSES; i++) {
+    struct process *ch = &proc_table[i];
+    if (ch->is_thread || ch->state == PROC_STATE_FREE ||
+        ch->parent_pid != dying->pid || ch == dying)
+      continue;
+    if (reaper_pid > 0) {
+      ch->parent_pid = reaper_pid;
+      if (ch->state == PROC_STATE_EXITED)
+        reap_deliver_locked(ch);
+    } else if (ch->state == PROC_STATE_EXITED) {
+      if (!from_kill || !process_still_running(i) ||
+          slot_claimed_only_by_halted_cpus(i)) {
+        if (from_kill)
+          proc_release_mem_locked(ch);
+        proc_set_free_locked(ch);
+        ch->exit_status = 0;
+      } else {
+        ch->parent_pid = -1;
+      }
+    } else {
+      ch->parent_pid = -1;
+    }
+  }
+}
+
 /* Group teardown (design section 1): release the shared resources exactly
  * once -- close the group fd table, free the physical block, turn the anchor
  * into a reapable zombie (EXITED; straight to FREE when a parent was already
@@ -1705,16 +1758,9 @@ static void group_teardown(struct process *grp, uint64_t code) {
   else
     grp->exit_status = ((int)code & 0xff) << 8;
 
-  /* Reap orphaned children: any EXITED child whose parent (this group) just
-     died will never be waitpid()ed, so free its slot. */
-  for (int i = 0; i < MAX_PROCESSES; i++) {
-    struct process *ch = &proc_table[i];
-    if (!ch->is_thread && ch->parent_pid == grp->pid &&
-        ch->state == PROC_STATE_EXITED) {
-      proc_set_free_locked(ch);
-      ch->exit_status = 0;
-    }
-  }
+  /* Reparent orphaned children to the nearest living subreaper ancestor, or
+     reap already-EXITED zombies when no subreaper exists. */
+  reparent_orphans_locked(grp, 0);
 
   /* Wake a parent blocked in waitpid() and deliver the reap result.  The
      parent's saved context still holds the syscall args (context[0] = the
@@ -2116,6 +2162,7 @@ static int process_create_internal_ver(int ver) {
   p->abi_flags = 0;
   p->oom_score_adj = 0;
   p->oom_killed = 0;
+  p->is_subreaper = 0;
   p->live_threads = 1;
   p->tls_base = 0;
   p->gs_base = 0;
@@ -5110,17 +5157,9 @@ void process_kill_group_sig(struct process *p, int sig) {
     proc_epoll_forget(m->pid);
   }
   p->live_threads = 0;
-  /* Reap already-exited children whose parent (this killed group) is now dead. */
-  for (int i = 1; i < MAX_PROCESSES; i++) {
-    struct process *ch = &proc_table[i];
-    if (!ch->is_thread && ch->parent_pid == kpid &&
-        ch->state == PROC_STATE_EXITED &&
-        (!process_still_running(i) || slot_claimed_only_by_halted_cpus(i))) {
-      proc_release_mem_locked(ch);
-      proc_set_free_locked(ch);
-      ch->exit_status = 0;
-    }
-  }
+  /* Reparent orphaned children to nearest living subreaper, or reap dead
+     zombies when no subreaper exists. */
+  reparent_orphans_locked(p, 1);
   /* P5 (D9.4/D5.3): run the unified reap delivery so a parent blocked in
      WAIT_CHILD learns of the death immediately -- the confirmed
      third-party-kill wakeup gap this design closes. */
@@ -7366,6 +7405,7 @@ static int process_fork_common(struct trap_frame *tf, int mode) {
   child->abi_flags = group->abi_flags;
   child->oom_score_adj = group->oom_score_adj;
   child->oom_killed = 0;
+  child->is_subreaper = 0; /* PR_SET_CHILD_SUBREAPER is not inherited by fork */
 
   for (int i = 0; i < 32; i++) {
     child->name[i] = parent->name[i];
@@ -7485,6 +7525,7 @@ static int process_fork_common(struct trap_frame *tf, int mode) {
     child->abi_flags = group->abi_flags;
   child->oom_score_adj = group->oom_score_adj;
   child->oom_killed = 0;
+  child->is_subreaper = 0;
     if ((group->abi_flags & PROC_FLAG_LINUX_ABI) && linux_compat_fork_child)
       linux_compat_fork_child(parent, child);
   }
@@ -10065,6 +10106,7 @@ static struct process *thread_alloc_common(struct process *caller, int *err) {
   t->rq_prev = -1;
   t->rq_next = -1;
   t->enqueued_epoch = 0;
+  t->is_subreaper = 0;
 
   *err = 0;
   return t;

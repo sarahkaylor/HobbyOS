@@ -1359,6 +1359,52 @@ static void test_nonblock_close_large_tx_and_orphan_reclaim(void) {
   CHECK(host_frames_live == 0, "0 frame leaks after full nonblock-close suite");
 }
 
+static void test_steam_sockopts(void) {
+  struct socket_pcb *u4 = net_socket_create_family(NET_AF_INET, IP_PROTO_UDP);
+  struct socket_pcb *u6 = net_socket_create_family(NET_AF_INET6, IP_PROTO_UDP);
+  CHECK(u4 != NULL && u6 != NULL, "steam sockopts UDP sockets created");
+
+  int prio = 6, got = -1, len = (int)sizeof(int);
+  CHECK(net_socket_setsockopt(u4, NET_SOL_SOCKET, NET_SO_PRIORITY, &prio, 4) == 0,
+        "SO_PRIORITY setsockopt");
+  CHECK(net_socket_getsockopt(u4, NET_SOL_SOCKET, NET_SO_PRIORITY, &got, &len) == 0 && got == 6,
+        "SO_PRIORITY getsockopt round-trip");
+
+  int huge_buf = 134217728;
+  CHECK(net_socket_setsockopt(u4, NET_SOL_SOCKET, NET_SO_RCVBUFFORCE, &huge_buf, 4) == 0,
+        "SO_RCVBUFFORCE setsockopt");
+  got = 0; len = (int)sizeof(int);
+  CHECK(net_socket_getsockopt(u4, NET_SOL_SOCKET, NET_SO_RCVBUF, &got, &len) == 0 &&
+            got == (int)NET_MAX_SOCK_BUF,
+        "SO_RCVBUFFORCE clamped to NET_MAX_SOCK_BUF");
+
+  int one = 1;
+  CHECK(net_socket_setsockopt(u4, NET_IPPROTO_IP, NET_IP_RECVERR, &one, 4) == 0,
+        "IP_RECVERR setsockopt");
+  got = 0; len = (int)sizeof(int);
+  CHECK(net_socket_getsockopt(u4, NET_IPPROTO_IP, NET_IP_RECVERR, &got, &len) == 0 && got == 1,
+        "IP_RECVERR getsockopt");
+
+  CHECK(net_socket_setsockopt(u6, NET_IPPROTO_IPV6, NET_IPV6_RECVERR, &one, 4) == 0,
+        "IPV6_RECVERR setsockopt");
+  got = 0; len = (int)sizeof(int);
+  CHECK(net_socket_getsockopt(u6, NET_IPPROTO_IPV6, NET_IPV6_RECVERR, &got, &len) == 0 && got == 1,
+        "IPV6_RECVERR getsockopt");
+
+  uint8_t bpf_fprog[16] = {11, 0};
+  CHECK(net_socket_setsockopt(u4, NET_SOL_SOCKET, NET_SO_ATTACH_FILTER, bpf_fprog, 16) == 0,
+        "SO_ATTACH_FILTER accepted");
+  CHECK(net_socket_setsockopt(u4, NET_SOL_SOCKET, NET_SO_ATTACH_FILTER, bpf_fprog, 4) == -EINVAL,
+        "SO_ATTACH_FILTER rejects short len");
+  CHECK(net_socket_setsockopt(u4, NET_SOL_SOCKET, NET_SO_DETACH_FILTER, NULL, 0) == 0,
+        "SO_DETACH_FILTER accepted");
+
+  net_socket_close(u4);
+  net_socket_close(u6);
+  CHECK(net_sockets_in_use() == 0 && host_frames_live == 0,
+        "0 leaks after steam sockopts");
+}
+
 int main(void) {
   net_init();
   test_dynamic_socket_scaling_and_zero_leak();
@@ -1369,6 +1415,7 @@ int main(void) {
   test_ipv6_ndp_slaac_icmpv6();
   test_ipv6_tcp_udp_wire_and_dual_stack();
   test_nonblock_close_large_tx_and_orphan_reclaim();
+  test_steam_sockopts();
   printf("\nnet_tcp_test_host: %d checks, %d failed\n", checks_run, checks_failed);
   return checks_failed ? 1 : 0;
 }

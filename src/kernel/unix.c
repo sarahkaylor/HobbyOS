@@ -163,6 +163,8 @@ static struct usock *usock_alloc_common(int type, int connected) {
     u->nonblock[1] = 0;
     u->passcred[0] = 0;
     u->passcred[1] = 0;
+    u->so_priority[0] = 0;
+    u->so_priority[1] = 0;
     u->rx_gen[0] = u->rx_gen[1] = 0;
     u->tx_gen[0] = u->tx_gen[1] = 0;
     u->tx_full[0] = u->tx_full[1] = 0;
@@ -328,6 +330,21 @@ int usock_get_passcred(struct usock *u, int end) {
   if (!u || end < 0 || end > 1) return 0;
   spinlock_acquire(&u->lock);
   int v = u->passcred[end];
+  spinlock_release(&u->lock);
+  return v;
+}
+
+void usock_set_priority(struct usock *u, int end, int prio) {
+  if (!u || end < 0 || end > 1) return;
+  spinlock_acquire(&u->lock);
+  u->so_priority[end] = prio;
+  spinlock_release(&u->lock);
+}
+
+int usock_get_priority(struct usock *u, int end) {
+  if (!u || end < 0 || end > 1) return 0;
+  spinlock_acquire(&u->lock);
+  int v = u->so_priority[end];
   spinlock_release(&u->lock);
   return v;
 }

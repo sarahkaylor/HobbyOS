@@ -488,13 +488,20 @@ struct fd_set_k {
 #define K_SO_DOMAIN     39
 /* IceWM M1 (icewm.md section 4.1): named AF_UNIX (Linux values). */
 #define K_SOCK_NONBLOCK 0x800
-#define K_SO_SNDBUF     7
-#define K_SO_RCVBUF     8
-#define K_SO_KEEPALIVE  9
-#define K_SO_PASSCRED   16
-#define K_SO_PEERCRED   17
-#define K_SO_ACCEPTCONN 30
-#define K_UCRED_SIZE    12 /* struct ucred { pid_t; uid_t; gid_t; } */
+#define K_SO_SNDBUF        7
+#define K_SO_RCVBUF        8
+#define K_SO_KEEPALIVE     9
+#define K_SO_PRIORITY      12
+#define K_SO_PASSCRED      16
+#define K_SO_PEERCRED      17
+#define K_SO_ATTACH_FILTER 26
+#define K_SO_DETACH_FILTER 27
+#define K_SO_ACCEPTCONN    30
+#define K_SO_SNDBUFFORCE   32
+#define K_SO_RCVBUFFORCE   33
+#define K_IPPROTO_IP       0
+#define K_IP_RECVERR       11
+#define K_UCRED_SIZE       12 /* struct ucred { pid_t; uid_t; gid_t; } */
 
 /* SYS_SOCKET: create a socket and install it in the process fd table.
  * Returns the user fd (>= 0) or -errno (EAFNOSUPPORT, EPROTONOSUPPORT,

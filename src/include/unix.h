@@ -76,6 +76,7 @@ struct usock {
   uint32_t refs[2]; /* open-fd refs per end (0 = side gone) */
   int nonblock[2];  /* per-end O_NONBLOCK (fcntl F_SETFL) */
   uint8_t passcred[2]; /* Gate C2: per-end SO_PASSCRED */
+  int so_priority[2];  /* per-end SO_PRIORITY */
   struct k_ucred peer_cred[2]; /* cred[e] = identity of end e (peer of 1-e) */
   struct usock_chan chan[2]; /* chan[d]: d=0 -> A->B, d=1 -> B->A */
 
@@ -142,6 +143,8 @@ void usock_set_nonblock(struct usock *u, int end, int on);
 int usock_get_nonblock(struct usock *u, int end);
 void usock_set_passcred(struct usock *u, int end, int on);
 int usock_get_passcred(struct usock *u, int end);
+void usock_set_priority(struct usock *u, int end, int prio);
+int usock_get_priority(struct usock *u, int end);
 void usock_get_peercred(struct usock *u, int end, struct k_ucred *out);
 void usock_capture_current_cred(struct k_ucred *out);
 int usock_type(struct usock *u);

@@ -1543,6 +1543,13 @@ static struct process *l_pcb_of(struct process *p, int pid, int *err) {
  *   anything else               -EINVAL, which is Linux's answer for an option
  *                               the kernel does not know.
  */
+#ifndef L_PR_SET_CHILD_SUBREAPER
+#define L_PR_SET_CHILD_SUBREAPER 36
+#endif
+#ifndef L_PR_GET_CHILD_SUBREAPER
+#define L_PR_GET_CHILD_SUBREAPER 37
+#endif
+
 static int l_proc_prctl(struct process *p, struct trap_frame *tf) {
   int op = (int)l_argi(tf, 0);
   uint64_t a2 = l_arg(tf, 1);
@@ -1594,6 +1601,20 @@ static int l_proc_prctl(struct process *p, struct trap_frame *tf) {
   case L_PR_GET_PDEATHSIG: {
       int zero = 0;
       if (l_copy_to_user(p, a2, &zero, sizeof zero) != 0)
+        return l_ret(tf, -EFAULT);
+      return l_ret(tf, 0);
+    }
+  case L_PR_SET_CHILD_SUBREAPER: {
+      struct process *grp = process_group(p);
+      if (!grp) return l_ret(tf, -ESRCH);
+      grp->is_subreaper = (a2 != 0) ? 1u : 0u;
+      return l_ret(tf, 0);
+    }
+  case L_PR_GET_CHILD_SUBREAPER: {
+      struct process *grp = process_group(p);
+      if (!grp) return l_ret(tf, -ESRCH);
+      int val = grp->is_subreaper ? 1 : 0;
+      if (!a2 || l_copy_to_user(p, a2, &val, sizeof val) != 0)
         return l_ret(tf, -EFAULT);
       return l_ret(tf, 0);
     }
@@ -2399,6 +2420,15 @@ const struct l_sysent l_tab_proc[] = { {L_SYS_rt_sigaction, l_proc_rt_sigaction,
 #ifdef KERNEL_MODE_UNIT_TEST
 #include "unit_test.h"
 
+static void l_proc_set_arg(struct trap_frame *tf, int i, uint64_t v) {
+#ifdef __x86_64__
+  static const unsigned char idx[6] = {5, 4, 3, 9, 7, 8};
+  if (i >= 0 && i < 6) tf->regs[idx[i]] = v;
+#else
+  if (i >= 0 && i < 6) tf->regs[i] = v;
+#endif
+}
+
 void c0_syscalls_test_suite(void) {
   uart_puts("c0_syscalls_test_suite:\n");
   uart_puts("  Running test_c0_pidfd_waitid_kbuf...\n");
@@ -2496,7 +2526,117 @@ void c0_syscalls_test_suite(void) {
   file_close(par, m1);
   file_close(par, m2);
   file_close(par, pfd);
+
+  /* 5. PR_SET_CHILD_SUBREAPER / PR_GET_CHILD_SUBREAPER & orphan reparenting. */
+  {
+    par->as = vm_as_create((uint64_t)parent_pid);
+    ASSERT(par->as != 0);
+    int64_t ubuf = vm_mmap(par, 0, 4096, VM_PROT_READ | VM_PROT_WRITE,
+                           VM_MAP_PRIVATE | VM_MAP_ANONYMOUS, -1, 0);
+    ASSERT(ubuf > 0);
+    struct trap_frame ptf;
+    l_zero(&ptf, sizeof ptf);
+    /* Get initial 0, set 1, get 1, EFAULT on NULL. */
+    l_proc_set_arg(&ptf, 0, L_PR_GET_CHILD_SUBREAPER);
+    l_proc_set_arg(&ptf, 1, (uint64_t)ubuf);
+    EXPECT_EQ(l_proc_prctl(par, &ptf), 1);
+    EXPECT_EQ((int)ptf.regs[0], 0);
+    int got_sr = -1;
+    EXPECT_EQ(l_copy_from_user(par, &got_sr, (uint64_t)ubuf, sizeof got_sr), 0);
+    EXPECT_EQ(got_sr, 0);
+
+    l_proc_set_arg(&ptf, 0, L_PR_SET_CHILD_SUBREAPER);
+    l_proc_set_arg(&ptf, 1, 1);
+    EXPECT_EQ(l_proc_prctl(par, &ptf), 1);
+    EXPECT_EQ((int)ptf.regs[0], 0);
+    EXPECT_EQ((int)par->is_subreaper, 1);
+
+    l_proc_set_arg(&ptf, 0, L_PR_GET_CHILD_SUBREAPER);
+    l_proc_set_arg(&ptf, 1, (uint64_t)ubuf);
+    EXPECT_EQ(l_proc_prctl(par, &ptf), 1);
+    EXPECT_EQ((int)ptf.regs[0], 0);
+    EXPECT_EQ(l_copy_from_user(par, &got_sr, (uint64_t)ubuf, sizeof got_sr), 0);
+    EXPECT_EQ(got_sr, 1);
+
+    l_proc_set_arg(&ptf, 0, L_PR_GET_CHILD_SUBREAPER);
+    l_proc_set_arg(&ptf, 1, 0);
+    EXPECT_EQ(l_proc_prctl(par, &ptf), 1);
+    EXPECT_EQ((int64_t)ptf.regs[0], -EFAULT);
+
+    /* Multi-generation reparenting:
+     * par (subreaper=1) -> inner (subreaper=1) -> mid -> {live_gc, zmb_gc}
+     * Kill mid -> both reparent to inner (nearest living subreaper).
+     * Kill inner -> both reparent to par; zmb_gc stays EXITED and is reaped by par. */
+    int inner_pid = process_create();
+    int mid_pid = process_create();
+    int live_pid = process_create();
+    int zmb_pid = process_create();
+    ASSERT(inner_pid > 0 && mid_pid > 0 && live_pid > 0 && zmb_pid > 0);
+    struct process *inner = process_get_pcb(inner_pid);
+    struct process *mid = process_get_pcb(mid_pid);
+    struct process *live_gc = process_get_pcb(live_pid);
+    struct process *zmb_gc = process_get_pcb(zmb_pid);
+    inner->parent_pid = parent_pid;
+    inner->is_subreaper = 1;
+    inner->state = PROC_STATE_BLOCKED;
+    mid->parent_pid = inner_pid;
+    mid->state = PROC_STATE_BLOCKED;
+    live_gc->parent_pid = mid_pid;
+    live_gc->state = PROC_STATE_BLOCKED;
+    zmb_gc->parent_pid = mid_pid;
+    zmb_gc->exit_status = (77 << 8);
+    zmb_gc->state = PROC_STATE_EXITED;
+
+    process_kill_group_sig(mid, HO_SIGTERM);
+    EXPECT_EQ(live_gc->parent_pid, inner_pid);
+    EXPECT_EQ(zmb_gc->parent_pid, inner_pid);
+    EXPECT_EQ((int)zmb_gc->state, (int)PROC_STATE_EXITED);
+
+    process_kill_group_sig(inner, HO_SIGTERM);
+    EXPECT_EQ(live_gc->parent_pid, parent_pid);
+    EXPECT_EQ(zmb_gc->parent_pid, parent_pid);
+    EXPECT_EQ((int)zmb_gc->state, (int)PROC_STATE_EXITED);
+
+    /* par reaps zmb_gc via waitid */
+    out_pid = 0; out_st = 0;
+    EXPECT_EQ(process_waitid_try(par, 1, zmb_pid, 0, 4, &out_pid, &out_st, 0), 1);
+    EXPECT_EQ(out_pid, zmb_pid);
+    EXPECT_EQ((out_st >> 8) & 0xff, 77);
+    EXPECT_EQ((int)zmb_gc->state, (int)PROC_STATE_FREE);
+
+    /* Non-subreaper parent dying reaps EXITED child and orphans live child to -1. */
+    par->is_subreaper = 0;
+    int mid2_pid = process_create();
+    int zmb2_pid = process_create();
+    ASSERT(mid2_pid > 0 && zmb2_pid > 0);
+    struct process *mid2 = process_get_pcb(mid2_pid);
+    struct process *zmb2 = process_get_pcb(zmb2_pid);
+    mid2->parent_pid = parent_pid;
+    mid2->state = PROC_STATE_BLOCKED;
+    live_gc->parent_pid = mid2_pid;
+    zmb2->parent_pid = mid2_pid;
+    zmb2->state = PROC_STATE_EXITED;
+    process_kill_group_sig(mid2, HO_SIGTERM);
+    EXPECT_EQ(live_gc->parent_pid, -1);
+    EXPECT_EQ((int)zmb2->state, (int)PROC_STATE_FREE);
+
+    /* Clean up remaining test slots. */
+    process_waitid_try(par, 1, mid_pid, 0, 4, &out_pid, &out_st, 0);
+    process_waitid_try(par, 1, inner_pid, 0, 4, &out_pid, &out_st, 0);
+    process_waitid_try(par, 1, mid2_pid, 0, 4, &out_pid, &out_st, 0);
+    live_gc->state = PROC_STATE_FREE;
+    struct addr_space *pas = par->as;
+    par->as = 0;
+    vm_as_teardown(pas);
+  }
+
   set_current_process_pid(0, old_pid);
   par->state = PROC_STATE_FREE;
+
+  {
+    extern void linux_compat_misc_test_suite(void) __attribute__((weak));
+    if (linux_compat_misc_test_suite)
+      linux_compat_misc_test_suite();
+  }
 }
 #endif

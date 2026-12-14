@@ -336,6 +336,8 @@ struct socket_pcb {
   uint64_t tcp_ka_last_ms;
   uint32_t tcp_ka_probes;
   uint64_t tx_stall_start_ms;
+  int so_priority;
+  uint8_t ip_recverr;
 };
 
 /* Loopback & dual-stack socket APIs */

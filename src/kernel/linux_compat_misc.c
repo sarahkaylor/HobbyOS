@@ -63,6 +63,12 @@
 #define LM_SYS_sync 81
 #define LM_SYS_syncfs 267
 #define LM_SYS_personality 92
+#ifndef L_SYS_sched_setattr
+#define L_SYS_sched_setattr 274
+#endif
+#ifndef L_SYS_sched_getattr
+#define L_SYS_sched_getattr 275
+#endif
 #else
 #define LM_SYS_symlink 88
 #define LM_SYS_symlinkat 266
@@ -75,6 +81,12 @@
 #define LM_SYS_sync 162
 #define LM_SYS_syncfs 306
 #define LM_SYS_personality 135
+#ifndef L_SYS_sched_setattr
+#define L_SYS_sched_setattr 314
+#endif
+#ifndef L_SYS_sched_getattr
+#define L_SYS_sched_getattr 315
+#endif
 #endif
 
 /* vfs.h does not declare rmdir (the native handler declares it locally); keep
@@ -641,6 +653,133 @@ static int l_misc_personality(struct process *p, struct trap_frame *tf) {
   return l_misc_ret(tf, -EINVAL);
 }
 
+/* ---- sched_setattr(314) / sched_getattr(315) ----------------------------- */
+
+#define L_SCHED_ATTR_VER0 48u
+#define L_SCHED_ATTR_VER1 56u
+
+struct l_sched_attr {
+  uint32_t size;
+  uint32_t sched_policy;
+  uint64_t sched_flags;
+  int32_t  sched_nice;
+  uint32_t sched_priority;
+  uint64_t sched_runtime;
+  uint64_t sched_deadline;
+  uint64_t sched_period;
+  uint32_t sched_util_min;
+  uint32_t sched_util_max;
+};
+
+static uint64_t l_misc_sched_runtime[MAX_PROCESSES];
+
+static struct process *l_misc_sched_target(struct process *p, int32_t pid,
+                                           int *err_out) {
+  *err_out = 0;
+  if (pid < 0) {
+    *err_out = -EINVAL;
+    return 0;
+  }
+  if (pid == 0) {
+    if (!p || p->state == PROC_STATE_FREE) {
+      *err_out = -ESRCH;
+      return 0;
+    }
+    return p;
+  }
+  int hpid = linux_ns_resolve_pid(p, pid);
+  if (hpid <= 0 || hpid >= MAX_PROCESSES) {
+    *err_out = -ESRCH;
+    return 0;
+  }
+  struct process *t = process_get_pcb(hpid);
+  if (!t || t->state == PROC_STATE_FREE || t->state == PROC_STATE_EXITED ||
+      t->state == PROC_STATE_THREAD_DONE) {
+    *err_out = -ESRCH;
+    return 0;
+  }
+  return t;
+}
+
+static int l_misc_sched_getattr(struct process *p, struct trap_frame *tf) {
+  int32_t pid = (int32_t)l_argi(tf, 0);
+  uint64_t uattr = l_arg(tf, 1);
+  uint32_t size = (uint32_t)l_arg(tf, 2);
+  uint32_t flags = (uint32_t)l_arg(tf, 3);
+
+  if (flags != 0u || size < L_SCHED_ATTR_VER0) return l_misc_ret(tf, -EINVAL);
+  if (!uattr) return l_misc_ret(tf, -EFAULT);
+
+  int err = 0;
+  struct process *t = l_misc_sched_target(p, pid, &err);
+  if (!t) return l_misc_ret(tf, err);
+
+  uint32_t copy_sz = size >= L_SCHED_ATTR_VER1 ? L_SCHED_ATTR_VER1 : L_SCHED_ATTR_VER0;
+  struct l_sched_attr attr;
+  uint8_t *ab = (uint8_t *)&attr;
+  for (unsigned i = 0; i < sizeof(attr); i++) ab[i] = 0;
+  attr.size = copy_sz;
+  attr.sched_policy = 0u; /* SCHED_OTHER */
+  attr.sched_flags = 0ull;
+  attr.sched_nice = (int32_t)t->nice;
+  attr.sched_priority = 0u;
+  attr.sched_runtime = (t->pid > 0 && t->pid < MAX_PROCESSES)
+                           ? l_misc_sched_runtime[t->pid]
+                           : 0ull;
+
+  if (l_copy_to_user(p, uattr, &attr, copy_sz) != 0)
+    return l_misc_ret(tf, -EFAULT);
+  if (size > copy_sz) {
+    uint32_t extra = size - copy_sz;
+    if (extra > 128u) extra = 128u;
+    uint8_t zeros[128];
+    for (uint32_t i = 0; i < extra; i++) zeros[i] = 0;
+    if (l_copy_to_user(p, uattr + copy_sz, zeros, extra) != 0)
+      return l_misc_ret(tf, -EFAULT);
+  }
+  return l_misc_ret(tf, 0);
+}
+
+static int l_misc_sched_setattr(struct process *p, struct trap_frame *tf) {
+  int32_t pid = (int32_t)l_argi(tf, 0);
+  uint64_t uattr = l_arg(tf, 1);
+  uint32_t flags = (uint32_t)l_arg(tf, 2);
+
+  if (flags != 0u) return l_misc_ret(tf, -EINVAL);
+  if (!uattr) return l_misc_ret(tf, -EFAULT);
+
+  uint32_t sz = 0;
+  if (l_copy_from_user(p, &sz, uattr, sizeof(sz)) != 0)
+    return l_misc_ret(tf, -EFAULT);
+  if (sz == 0u) sz = L_SCHED_ATTR_VER0;
+  if (sz < L_SCHED_ATTR_VER0 || sz > 4096u)
+    return l_misc_ret(tf, -EINVAL);
+
+  struct l_sched_attr attr;
+  uint8_t *ab = (uint8_t *)&attr;
+  for (unsigned i = 0; i < sizeof(attr); i++) ab[i] = 0;
+  uint32_t copy_sz = sz > sizeof(attr) ? (uint32_t)sizeof(attr) : sz;
+  if (l_copy_from_user(p, &attr, uattr, copy_sz) != 0)
+    return l_misc_ret(tf, -EFAULT);
+
+  int err = 0;
+  struct process *t = l_misc_sched_target(p, pid, &err);
+  if (!t) return l_misc_ret(tf, err);
+
+  /* Accept SCHED_OTHER(0), SCHED_BATCH(3), SCHED_IDLE(5); refuse RT policies. */
+  if (attr.sched_policy != 0u && attr.sched_policy != 3u && attr.sched_policy != 5u)
+    return l_misc_ret(tf, -EPERM);
+  if (attr.sched_priority != 0u)
+    return l_misc_ret(tf, -EINVAL);
+  if (attr.sched_nice < -20 || attr.sched_nice > 19)
+    return l_misc_ret(tf, -EINVAL);
+
+  sched_set_nice(t, (int8_t)attr.sched_nice);
+  if (t->pid > 0 && t->pid < MAX_PROCESSES)
+    l_misc_sched_runtime[t->pid] = attr.sched_runtime;
+  return l_misc_ret(tf, 0);
+}
+
 const struct l_sysent l_tab_misc[] = {
   {L_SYS_lseek, l_misc_lseek, "lseek"},
   {L_SYS_readv, l_misc_readv, "readv"},
@@ -672,6 +811,8 @@ const struct l_sysent l_tab_misc[] = {
   {L_SYS_membarrier, l_misc_membarrier, "membarrier"},
   {L_SYS_rseq, l_misc_rseq, "rseq"},
   {LM_SYS_personality, l_misc_personality, "personality"},
+  {L_SYS_sched_setattr, l_misc_sched_setattr, "sched_setattr"},
+  {L_SYS_sched_getattr, l_misc_sched_getattr, "sched_getattr"},
 #ifdef LINUX_ABI_ARM64
   {L_SYS_fchdir, l_misc_fchdir, "fchdir"},
 #else
@@ -679,5 +820,108 @@ const struct l_sysent l_tab_misc[] = {
 #endif
   L_SYSENT_END
 };
+
+#ifdef KERNEL_MODE_UNIT_TEST
+#include "unit_test.h"
+#include "vm.h"
+
+static void l_misc_test_set_arg(struct trap_frame *tf, int i, uint64_t v) {
+#ifdef __x86_64__
+  static const unsigned char idx[6] = {5, 4, 3, 9, 7, 8};
+  if (i >= 0 && i < 6) tf->regs[idx[i]] = v;
+#else
+  if (i >= 0 && i < 6) tf->regs[i] = v;
+#endif
+}
+
+void linux_compat_misc_test_suite(void) {
+  uart_puts("  Running test_misc_sched_attr...\n");
+  tests_run++;
+
+  int pid = process_create();
+  ASSERT(pid > 0);
+  struct process *p = process_get_pcb(pid);
+  p->is_kernel_process = 1;
+  p->as = vm_as_create((uint64_t)pid);
+  ASSERT(p->as != 0);
+  int64_t uaddr = vm_mmap(p, 0, 4096, VM_PROT_READ | VM_PROT_WRITE,
+                          VM_MAP_PRIVATE | VM_MAP_ANONYMOUS, -1, 0);
+  ASSERT(uaddr > 0);
+
+  struct trap_frame tf;
+  for (unsigned i = 0; i < sizeof(tf) / sizeof(uint64_t); i++)
+    ((uint64_t *)&tf)[i] = 0;
+
+  /* 1. sched_getattr(0, attr, 56, 0) -> 0, size=56, policy=0, nice=0 */
+  l_misc_test_set_arg(&tf, 0, 0);
+  l_misc_test_set_arg(&tf, 1, (uint64_t)uaddr);
+  l_misc_test_set_arg(&tf, 2, 56);
+  l_misc_test_set_arg(&tf, 3, 0);
+  EXPECT_EQ(l_misc_sched_getattr(p, &tf), 1);
+  EXPECT_EQ((int64_t)tf.regs[0], 0);
+
+  struct l_sched_attr got;
+  EXPECT_EQ(l_copy_from_user(p, &got, (uint64_t)uaddr, sizeof(got)), 0);
+  EXPECT_EQ(got.size, 56u);
+  EXPECT_EQ(got.sched_policy, 0u);
+  EXPECT_EQ(got.sched_nice, 0);
+
+  /* 2. sched_setattr(pid, {size=56, nice=5, runtime=2800000}, 0) -> 0, then getattr reflects it */
+  got.sched_nice = 5;
+  got.sched_runtime = 2800000ULL;
+  EXPECT_EQ(l_copy_to_user(p, (uint64_t)uaddr, &got, sizeof(got)), 0);
+  l_misc_test_set_arg(&tf, 0, (uint64_t)pid);
+  l_misc_test_set_arg(&tf, 1, (uint64_t)uaddr);
+  l_misc_test_set_arg(&tf, 2, 0);
+  EXPECT_EQ(l_misc_sched_setattr(p, &tf), 1);
+  EXPECT_EQ((int64_t)tf.regs[0], 0);
+  EXPECT_EQ((int)p->nice, 5);
+
+  struct l_sched_attr got2;
+  for (unsigned i = 0; i < sizeof(got2); i++) ((uint8_t *)&got2)[i] = 0xAA;
+  EXPECT_EQ(l_copy_to_user(p, (uint64_t)uaddr, &got2, sizeof(got2)), 0);
+  l_misc_test_set_arg(&tf, 0, (uint64_t)pid);
+  l_misc_test_set_arg(&tf, 1, (uint64_t)uaddr);
+  l_misc_test_set_arg(&tf, 2, 56);
+  l_misc_test_set_arg(&tf, 3, 0);
+  EXPECT_EQ(l_misc_sched_getattr(p, &tf), 1);
+  EXPECT_EQ((int64_t)tf.regs[0], 0);
+  EXPECT_EQ(l_copy_from_user(p, &got2, (uint64_t)uaddr, sizeof(got2)), 0);
+  EXPECT_EQ(got2.sched_nice, 5);
+  EXPECT_EQ((int)got2.sched_runtime, 2800000);
+
+  /* 3. Validation: bad size, bad flags, RT policy -EPERM, bad nice -EINVAL, dead pid -ESRCH */
+  l_misc_test_set_arg(&tf, 2, 16);
+  EXPECT_EQ(l_misc_sched_getattr(p, &tf), 1);
+  EXPECT_EQ((int64_t)tf.regs[0], -EINVAL);
+
+  got.sched_policy = 1u; /* SCHED_FIFO */
+  EXPECT_EQ(l_copy_to_user(p, (uint64_t)uaddr, &got, sizeof(got)), 0);
+  l_misc_test_set_arg(&tf, 0, 0);
+  l_misc_test_set_arg(&tf, 1, (uint64_t)uaddr);
+  l_misc_test_set_arg(&tf, 2, 0);
+  EXPECT_EQ(l_misc_sched_setattr(p, &tf), 1);
+  EXPECT_EQ((int64_t)tf.regs[0], -EPERM);
+
+  got.sched_policy = 0u;
+  got.sched_nice = 25;
+  EXPECT_EQ(l_copy_to_user(p, (uint64_t)uaddr, &got, sizeof(got)), 0);
+  EXPECT_EQ(l_misc_sched_setattr(p, &tf), 1);
+  EXPECT_EQ((int64_t)tf.regs[0], -EINVAL);
+
+  l_misc_test_set_arg(&tf, 0, 999999);
+  l_misc_test_set_arg(&tf, 1, (uint64_t)uaddr);
+  l_misc_test_set_arg(&tf, 2, 56);
+  l_misc_test_set_arg(&tf, 3, 0);
+  EXPECT_EQ(l_misc_sched_getattr(p, &tf), 1);
+  EXPECT_EQ((int64_t)tf.regs[0], -ESRCH);
+
+  l_misc_sched_runtime[pid] = 0;
+  struct addr_space *pas = p->as;
+  p->as = 0;
+  vm_as_teardown(pas);
+  p->state = PROC_STATE_FREE;
+}
+#endif
 
 #endif /* __x86_64__ || __aarch64__ */

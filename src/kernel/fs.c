@@ -2671,6 +2671,9 @@ int file_socket_getopt(struct process *p, int fd, int level, int optname,
         case K_SO_RCVBUF:
           value = K_UNIX_RING;
           break;
+        case K_SO_PRIORITY:
+          value = usock_get_priority(uf->usock.ptr, uf->usock.end);
+          break;
         case K_SO_ACCEPTCONN:
           value = usock_is_listening(uf->usock.ptr) ? 1 : 0;
           break;
@@ -2770,8 +2773,25 @@ int file_socket_setopt(struct process *p, int fd, int level, int optname,
           usock_set_passcred(uf->usock.ptr, uf->usock.end, v != 0);
           return 0;
         }
+        case K_SO_PRIORITY: {
+          if (!val || len < (int)sizeof(int)) return -EINVAL;
+          const uint8_t *b = (const uint8_t *)val;
+          int v = (int)((uint32_t)b[0] | ((uint32_t)b[1] << 8) |
+                        ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24));
+          usock_set_priority(uf->usock.ptr, uf->usock.end, v);
+          return 0;
+        }
+        case K_SO_ATTACH_FILTER:
+          if (!val || len < 8) return -EINVAL;
+          return 0;
+        case K_SO_DETACH_FILTER:
+          return 0;
         case K_SO_SNDBUF:
         case K_SO_RCVBUF:
+        case K_SO_SNDBUFFORCE:
+        case K_SO_RCVBUFFORCE:
+          if (!val || len < (int)sizeof(int)) return -EINVAL;
+          return 0;
         case K_SO_REUSEADDR:
         case K_SO_KEEPALIVE:
           return 0;
@@ -2806,10 +2826,21 @@ int file_socket_setopt(struct process *p, int fd, int level, int optname,
       return -ENOPROTOOPT;
     }
   }
+  if (level == K_IPPROTO_IP && optname == K_IP_RECVERR) {
+    if (!val || len < (int)sizeof(int)) return -EINVAL;
+    return 0;
+  }
   if (level == K_SOL_SOCKET &&
       (optname == K_SO_KEEPALIVE || optname == K_SO_SNDBUF ||
-       optname == K_SO_RCVBUF))
-    return 0;                      /* advisory buffer sizes */
+       optname == K_SO_RCVBUF || optname == K_SO_SNDBUFFORCE ||
+       optname == K_SO_RCVBUFFORCE || optname == K_SO_PRIORITY))
+    return 0;                      /* advisory buffer sizes / priority */
+  if (level == K_SOL_SOCKET && optname == K_SO_ATTACH_FILTER) {
+    if (!val || len < 8) return -EINVAL;
+    return 0;
+  }
+  if (level == K_SOL_SOCKET && optname == K_SO_DETACH_FILTER)
+    return 0;
 
   if (level != K_SOL_SOCKET) return -ENOPROTOOPT;
   if (optname == K_SO_REUSEADDR) {

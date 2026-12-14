@@ -73,7 +73,26 @@ int linux_sysfs_drm_getdents64(const char *path, uint32_t *cursor,
                                void *ubuf, int bufsize);
 
 #if defined(KERNEL_MODE_UNIT_TEST) || defined(SYSFS_DRM_HOST_TEST)
+#define LINUX_SYSFS_PCI_MAX_DEVS 48
+struct linux_sysfs_pci_dev {
+  uint8_t  bus;
+  uint8_t  slot;
+  uint8_t  func;
+  uint16_t vendor_id;
+  uint16_t device_id;
+  uint16_t subsys_vendor_id;
+  uint16_t subsys_device_id;
+  uint32_t pci_class; /* 24-bit: (base << 16) | (sub << 8) | prog_if */
+  uint8_t  revision;
+  uint8_t  has_config;
+  uint8_t  config[256];
+  char     driver[32];
+  int      is_gpu;
+  int      has_render;
+};
+
 void linux_sysfs_drm_set_override(const struct linux_sysfs_gpu_info *ov);
+void linux_sysfs_pci_set_override(const struct linux_sysfs_pci_dev *devs, int count);
 void linux_sysfs_drm_test_suite(void);
 #endif
 

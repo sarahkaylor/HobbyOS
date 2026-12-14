@@ -758,6 +758,18 @@ static void test_unix_named_roundtrip(void) {
   EXPECT_EQ(file_socket_getopt(cur, sfd, K_SOL_SOCKET, K_SO_PEERCRED, cred,
                                &clen), -EINVAL);
   EXPECT_EQ(file_socket_setopt(cur, cfd, K_SOL_SOCKET, K_SO_SNDBUF, &v, 4), 0);
+  int prio = 6;
+  EXPECT_EQ(file_socket_setopt(cur, cfd, K_SOL_SOCKET, K_SO_PRIORITY, &prio, 4), 0);
+  v = -1;
+  vlen = 4;
+  EXPECT_EQ(file_socket_getopt(cur, cfd, K_SOL_SOCKET, K_SO_PRIORITY, &v, &vlen), 0);
+  EXPECT_EQ(v, 6);
+  int rbuf_force = 134217728;
+  EXPECT_EQ(file_socket_setopt(cur, cfd, K_SOL_SOCKET, K_SO_RCVBUFFORCE, &rbuf_force, 4), 0);
+  uint8_t bpf_fprog[16] = {10, 0};
+  EXPECT_EQ(file_socket_setopt(cur, cfd, K_SOL_SOCKET, K_SO_ATTACH_FILTER, bpf_fprog, 16), 0);
+  EXPECT_EQ(file_socket_setopt(cur, cfd, K_SOL_SOCKET, K_SO_ATTACH_FILTER, bpf_fprog, 4), -EINVAL);
+  EXPECT_EQ(file_socket_setopt(cur, cfd, K_SOL_SOCKET, K_SO_DETACH_FILTER, 0, 0), 0);
 
   /* Peer close: the survivor reads EOF and polls POLLIN|POLLHUP. */
   EXPECT_EQ(file_close(cur, cfd), 0);

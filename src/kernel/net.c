@@ -33,11 +33,18 @@ extern void dhcp_tick(uint64_t now_ms);
 #define NET_SO_KEEPALIVE      9
 #define NET_SO_LINGER         13
 #define NET_SO_REUSEPORT      15
+#define NET_SO_PRIORITY       12
+#define NET_SO_ATTACH_FILTER  26
+#define NET_SO_DETACH_FILTER  27
 #define NET_SO_ACCEPTCONN     30
+#define NET_SO_SNDBUFFORCE    32
+#define NET_SO_RCVBUFFORCE    33
 #define NET_SO_DOMAIN         39
 #define NET_IPPROTO_IP        0
+#define NET_IP_RECVERR        11
 #define NET_IPPROTO_TCP       6
 #define NET_IPPROTO_IPV6      41
+#define NET_IPV6_RECVERR      25
 #define NET_IPV6_V6ONLY       26
 #define NET_TCP_NODELAY       1
 #define NET_TCP_MAXSEG        2
@@ -528,6 +535,8 @@ static void pcb_reset_fields_locked(struct socket_pcb *pcb, int s, int k,
   pcb->tcp_keepintvl_s = 75u;
   pcb->tcp_keepcnt = 9u;
   pcb->tcp_user_timeout_ms = 0u;
+  pcb->so_priority = 0;
+  pcb->ip_recverr = 0;
   tcp_cc_init_locked(pcb);
 }
 
@@ -3174,6 +3183,8 @@ static void handle_tcp(struct ipv4_hdr* ip, uint8_t* packet, uint32_t len, const
             sp->tcp_keepintvl_s = lp->tcp_keepintvl_s;
             sp->tcp_keepcnt = lp->tcp_keepcnt;
             sp->tcp_user_timeout_ms = lp->tcp_user_timeout_ms;
+            sp->so_priority = lp->so_priority;
+            sp->ip_recverr = lp->ip_recverr;
             sp->tcp_nodelay = lp->tcp_nodelay;
             sp->cc_algo = lp->cc_algo;
             sp->tx_buf_want = lp->tx_buf_want;
@@ -3295,6 +3306,8 @@ static void handle_tcp6(struct ipv6_hdr *ip6, uint8_t *packet, uint32_t len, con
             sp->tcp_keepintvl_s = lp->tcp_keepintvl_s;
             sp->tcp_keepcnt = lp->tcp_keepcnt;
             sp->tcp_user_timeout_ms = lp->tcp_user_timeout_ms;
+            sp->so_priority = lp->so_priority;
+            sp->ip_recverr = lp->ip_recverr;
             sp->tcp_nodelay = lp->tcp_nodelay;
             sp->cc_algo = lp->cc_algo;
             sp->tx_buf_want = lp->tx_buf_want;
@@ -5252,17 +5265,42 @@ int net_socket_setsockopt(struct socket_pcb *pcb, int level, int optname,
       pcb->ipv6_v6only = (v != 0) ? 1 : 0;
       return 0;
     }
+    if (optname == NET_IPV6_RECVERR) {
+      if (!val || len < (int)sizeof(int)) return -EINVAL;
+      int v = 0;
+      net_memcpy(&v, val, sizeof(int));
+      pcb->ip_recverr = (v != 0) ? 1 : 0;
+      return 0;
+    }
     return -ENOPROTOOPT;
   }
-  if (level == NET_IPPROTO_IP) return 0;
+  if (level == NET_IPPROTO_IP) {
+    if (optname == NET_IP_RECVERR) {
+      if (!val || len < (int)sizeof(int)) return -EINVAL;
+      int v = 0;
+      net_memcpy(&v, val, sizeof(int));
+      pcb->ip_recverr = (v != 0) ? 1 : 0;
+      return 0;
+    }
+    return 0;
+  }
   if (level != NET_SOL_SOCKET) return -ENOPROTOOPT;
 
   if (optname == NET_SO_LINGER) {
     if (len < 8) return -EINVAL;
     return 0;
   }
+  if (optname == NET_SO_ATTACH_FILTER) {
+    if (!val || len < 8) return -EINVAL;
+    return 0;
+  }
+  if (optname == NET_SO_DETACH_FILTER) {
+    return 0;
+  }
   if (!val || len < (int)sizeof(int)) {
     if (optname == NET_SO_SNDBUF || optname == NET_SO_RCVBUF ||
+        optname == NET_SO_SNDBUFFORCE || optname == NET_SO_RCVBUFFORCE ||
+        optname == NET_SO_PRIORITY ||
         optname == NET_SO_KEEPALIVE || optname == NET_SO_REUSEADDR ||
         optname == NET_SO_REUSEPORT) {
       return -EINVAL;
@@ -5278,6 +5316,9 @@ int net_socket_setsockopt(struct socket_pcb *pcb, int level, int optname,
   case NET_SO_REUSEPORT:
     pcb->so_reuseport = (v != 0) ? 1 : 0;
     return 0;
+  case NET_SO_PRIORITY:
+    pcb->so_priority = v;
+    return 0;
   case NET_SO_KEEPALIVE:
     pcb->so_keepalive = (v != 0) ? 1 : 0;
     if (pcb->so_keepalive) {
@@ -5285,11 +5326,13 @@ int net_socket_setsockopt(struct socket_pcb *pcb, int level, int optname,
       pcb->tcp_ka_probes = 0;
     }
     return 0;
-  case NET_SO_SNDBUF: {
+  case NET_SO_SNDBUF:
+  case NET_SO_SNDBUFFORCE: {
     uint32_t req = v <= 0 ? NET_MIN_SOCK_BUF : (uint32_t)v;
     return net_socket_set_bufsize(pcb, 0, req);
   }
-  case NET_SO_RCVBUF: {
+  case NET_SO_RCVBUF:
+  case NET_SO_RCVBUFFORCE: {
     uint32_t req = v <= 0 ? NET_MIN_SOCK_BUF : (uint32_t)v;
     return net_socket_set_bufsize(pcb, req, 0);
   }
@@ -5353,6 +5396,23 @@ int net_socket_getsockopt(struct socket_pcb *pcb, int level, int optname,
       *len = (int)sizeof(int);
       return 0;
     }
+    if (optname == NET_IPV6_RECVERR) {
+      int v = pcb->ip_recverr ? 1 : 0;
+      net_memcpy(val, &v, sizeof(int));
+      *len = (int)sizeof(int);
+      return 0;
+    }
+    return -ENOPROTOOPT;
+  }
+
+  if (level == NET_IPPROTO_IP) {
+    if (*len < (int)sizeof(int)) return -EINVAL;
+    if (optname == NET_IP_RECVERR) {
+      int v = pcb->ip_recverr ? 1 : 0;
+      net_memcpy(val, &v, sizeof(int));
+      *len = (int)sizeof(int);
+      return 0;
+    }
     return -ENOPROTOOPT;
   }
 
@@ -5376,6 +5436,9 @@ int net_socket_getsockopt(struct socket_pcb *pcb, int level, int optname,
     break;
   case NET_SO_REUSEPORT:
     v = pcb->so_reuseport ? 1 : 0;
+    break;
+  case NET_SO_PRIORITY:
+    v = pcb->so_priority;
     break;
   case NET_SO_KEEPALIVE:
     v = pcb->so_keepalive ? 1 : 0;

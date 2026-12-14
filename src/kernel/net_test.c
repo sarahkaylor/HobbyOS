@@ -712,6 +712,23 @@ static void test_net_remote_bind_listen_accept(void) {
   EXPECT_EQ(net_socket_getsockopt(lp, K_SOL_SOCKET, K_SO_DOMAIN, &val, &vlen), 0);
   EXPECT_EQ(val, K_AF_INET);
 
+  /* Steam/CEF/dbus sockopts: SO_PRIORITY, SO_RCVBUFFORCE, IP_RECVERR, SO_ATTACH_FILTER */
+  int prio = 6;
+  EXPECT_EQ(net_socket_setsockopt(lp, K_SOL_SOCKET, K_SO_PRIORITY, &prio, 4), 0);
+  EXPECT_EQ(net_socket_getsockopt(lp, K_SOL_SOCKET, K_SO_PRIORITY, &val, &vlen), 0);
+  EXPECT_EQ(val, 6);
+  int rbuf_force = 134217728;
+  EXPECT_EQ(net_socket_setsockopt(lp, K_SOL_SOCKET, K_SO_RCVBUFFORCE, &rbuf_force, 4), 0);
+  EXPECT_EQ(net_socket_getsockopt(lp, K_SOL_SOCKET, K_SO_RCVBUF, &val, &vlen), 0);
+  EXPECT_EQ(val, (int)NET_MAX_SOCK_BUF);
+  EXPECT_EQ(net_socket_setsockopt(lp, K_IPPROTO_IP, K_IP_RECVERR, &one, 4), 0);
+  EXPECT_EQ(net_socket_getsockopt(lp, K_IPPROTO_IP, K_IP_RECVERR, &val, &vlen), 0);
+  EXPECT_EQ(val, 1);
+  uint8_t bpf_fprog[16] = {11, 0};
+  EXPECT_EQ(net_socket_setsockopt(lp, K_SOL_SOCKET, K_SO_ATTACH_FILTER, bpf_fprog, 16), 0);
+  EXPECT_EQ(net_socket_setsockopt(lp, K_SOL_SOCKET, K_SO_ATTACH_FILTER, bpf_fprog, 4), -EINVAL);
+  EXPECT_EQ(net_socket_setsockopt(lp, K_SOL_SOCKET, K_SO_DETACH_FILTER, NULL, 0), 0);
+
   EXPECT_EQ(net_socket_listen(lp, 4), 0);
   EXPECT_EQ(net_socket_getsockopt(lp, K_SOL_SOCKET, K_SO_ACCEPTCONN, &val, &vlen), 0);
   EXPECT_EQ(val, 1);
