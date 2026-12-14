@@ -383,10 +383,17 @@ static int l_stat_path_at_ex(struct process *p, int dirfd, uint64_t upath,
   char cap_dir[VFS_PATH_MAX];
   const char *use_path = path;
   int chrooted = linux_ns_has_chroot(p);
-  if (chrooted || (dirfd != L_AT_FDCWD && path[0] != '/')) {
-    r = linux_ns_resolve_path(p, dirfd, path, abs, sizeof abs);
+  if (chrooted) {
+    r = linux_ns_resolve_path_ex(p, dirfd, path, follow_links, abs, sizeof abs);
     if (r != 0) return r;
     use_path = abs;
+  } else {
+    int expanded = 0;
+    r = linux_ns_resolve_fd_subpath_base_ex(p, dirfd, path, follow_links, abs,
+                                            sizeof abs, &expanded);
+    if (r != 0) return r;
+    if (expanded > 0 || (dirfd != L_AT_FDCWD && path[0] != '/'))
+      use_path = abs;
   }
   struct k_stat ks;
   int err = 0;
@@ -563,7 +570,8 @@ static int l_readlink_target(struct process *p, const char *path, char *out,
     (void)linux_ns_strip_chroot(p, raw_cwd, buf, (int)sizeof buf);
     src = buf;
   } else if (l_streq(path, "/proc/self/root")) {
-    src = "/";
+    (void)linux_ns_proc_root_target(p, g ? g : p, buf, (int)sizeof buf);
+    src = buf;
   } else if (l_self_fd_path(path, &fd)) {
     char raw_fd[VFS_PATH_MAX];
     int r = file_path_of(g, fd, raw_fd, (int)sizeof raw_fd);
@@ -595,7 +603,8 @@ static int l_readlink_target(struct process *p, const char *path, char *out,
           (void)linux_ns_strip_chroot(p, rcwd, buf, (int)sizeof buf);
           src = buf;
         } else if (l_streq(q, "/root")) {
-          src = "/";
+          (void)linux_ns_proc_root_target(p, tp, buf, (int)sizeof buf);
+          src = buf;
         } else if (q[0] == '/' && q[1] == 'f' && q[2] == 'd' && q[3] == '/') {
           const char *np = q + 4;
           unsigned fdv = 0;
@@ -635,7 +644,7 @@ static int l_readlink_at(struct process *p, int dirfd, uint64_t upath,
   int rr = l_copy_cstr(p, raw, upath, sizeof raw);
   if (rr != 0) return rr;
   char abs[VFS_PATH_MAX];
-  int r = l_resolve_at_path(p, dirfd, upath, abs, sizeof abs);
+  int r = l_resolve_at_path_ex(p, dirfd, upath, 0, abs, sizeof abs);
   if (r != 0) return r;
   if (bufsz <= 0) return -EINVAL;
   char cap_dir[VFS_PATH_MAX];
@@ -1368,15 +1377,23 @@ static int l_access_common(struct process *p, int dirfd, uint64_t upath,
   char abs[VFS_PATH_MAX];
   char cap_dir[VFS_PATH_MAX];
   const char *use_path = path;
+  int follow = !(flags & L_AT_SYMLINK_NOFOLLOW);
   int chrooted = linux_ns_has_chroot(p);
-  if (chrooted || (dirfd != L_AT_FDCWD && path[0] != '/')) {
-    r = linux_ns_resolve_path(p, dirfd, path, abs, sizeof abs);
+  if (chrooted) {
+    r = linux_ns_resolve_path_ex(p, dirfd, path, follow, abs, sizeof abs);
     if (r != 0) return r;
     use_path = abs;
-  } else if (vfs_abs_path(path, abs, sizeof abs) == 0) {
-    use_path = abs;
+  } else {
+    int expanded = 0;
+    r = linux_ns_resolve_fd_subpath_base_ex(p, dirfd, path, follow, abs,
+                                            sizeof abs, &expanded);
+    if (r != 0) return r;
+    if (expanded > 0 || (dirfd != L_AT_FDCWD && path[0] != '/')) {
+      use_path = abs;
+    } else if (vfs_abs_path(path, abs, sizeof abs) == 0) {
+      use_path = abs;
+    }
   }
-  int follow = !(flags & L_AT_SYMLINK_NOFOLLOW);
   struct k_stat ks;
   int err = 0;
   if (chrooted) linux_ns_cap_dirfd_begin(p, dirfd, path, cap_dir, sizeof cap_dir);

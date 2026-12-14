@@ -111,20 +111,20 @@ int l_copy_cstr(struct process *p, char *kdst, uint64_t usrc, uint64_t cap) {
   return -ENAMETOOLONG;
 }
 
-int l_resolve_at_path(struct process *p, int dirfd, uint64_t upath,
-                      char *abs, uint64_t cap) {
+int l_resolve_at_path_ex(struct process *p, int dirfd, uint64_t upath,
+                         int follow_magic, char *abs, uint64_t cap) {
   if (!upath || !abs || cap == 0) return -EFAULT;
   char kp[VFS_PATH_MAX];
   int r = l_copy_cstr(p, kp, upath, sizeof kp);
   if (r != 0) return r;
   if (kp[0] == '\0') return -ENOENT;
   if (linux_ns_has_chroot(p))
-    return linux_ns_resolve_path(p, dirfd, kp, abs, (int)cap);
+    return linux_ns_resolve_path_ex(p, dirfd, kp, follow_magic, abs, (int)cap);
   {
     char exp[VFS_PATH_MAX];
     int expanded = 0;
-    int fr = linux_ns_resolve_fd_subpath_base(p, dirfd, kp, exp, sizeof exp,
-                                              &expanded);
+    int fr = linux_ns_resolve_fd_subpath_base_ex(p, dirfd, kp, follow_magic,
+                                                 exp, sizeof exp, &expanded);
     if (fr != 0) return fr;
     if (expanded > 0)
       return vfs_abs_path(exp, abs, (int)cap) == 0 ? 0 : -ENAMETOOLONG;
@@ -151,6 +151,11 @@ int l_resolve_at_path(struct process *p, int dirfd, uint64_t upath,
   }
   joined[n] = '\0';
   return vfs_abs_path(joined, abs, (int)cap) == 0 ? 0 : -ENAMETOOLONG;
+}
+
+int l_resolve_at_path(struct process *p, int dirfd, uint64_t upath,
+                      char *abs, uint64_t cap) {
+  return l_resolve_at_path_ex(p, dirfd, upath, 1, abs, cap);
 }
 
 int l_timespec_to_ms(struct process *p, uint64_t uts, int64_t *out_ms) {
@@ -996,10 +1001,10 @@ static int l_ia32_stat_at(struct process *p, struct trap_frame *tf, int dirfd,
     return l_ia32_ret(tf, l_ia32_stat_fill(p, tf, &ks, ubuf, is64));
   }
   char abs[VFS_PATH_MAX];
-  /* l_resolve_at_path takes the user path pointer directly */
-  r = l_resolve_at_path(p, dirfd, upath, abs, sizeof abs);
-  if (r != 0) return l_ia32_ret(tf, r);
   int follow = !(flags & L_AT_SYMLINK_NOFOLLOW);
+  /* l_resolve_at_path_ex takes the user path pointer directly */
+  r = l_resolve_at_path_ex(p, dirfd, upath, follow, abs, sizeof abs);
+  if (r != 0) return l_ia32_ret(tf, r);
   if (file_stat_path_ex(p, abs, follow, &ks, &err) != 0)
     return l_ia32_ret(tf, -(err ? err : ENOENT));
   return l_ia32_ret(tf, l_ia32_stat_fill(p, tf, &ks, ubuf, is64));
@@ -1197,7 +1202,8 @@ static int l_ia32_utimensat(struct process *p, struct trap_frame *tf, int is64) 
     return l_ia32_ret(tf, file_setattr_fd(p, dirfd, &sa));
   }
   char abs[VFS_PATH_MAX];
-  r = l_resolve_at_path(p, dirfd, upath, abs, sizeof abs);
+  r = l_resolve_at_path_ex(p, dirfd, upath, !(flags & L_AT_SYMLINK_NOFOLLOW),
+                           abs, sizeof abs);
   if (r != 0) return l_ia32_ret(tf, r);
   return l_ia32_ret(tf,
                     vfs_setattr_path(abs, !(flags & L_AT_SYMLINK_NOFOLLOW), &sa));
@@ -2491,7 +2497,8 @@ void linux_compat_ia32_dispatch(struct process *cur, struct trap_frame *tf) {
   }
   case L_IA32_SYS_unlink: {
     char abs[VFS_PATH_MAX];
-    int r = l_resolve_at_path(cur, L_AT_FDCWD, l_arg(tf, 0), abs, sizeof abs);
+    int r = l_resolve_at_path_ex(cur, L_AT_FDCWD, l_arg(tf, 0), 0, abs,
+                                 sizeof abs);
     if (r != 0) { l_ia32_ret(tf, r); return; }
     int ur = vfs_unlink(abs);
     l_ia32_ret(tf, ur < 0 ? -ENOENT : ur);

@@ -230,6 +230,10 @@ static int l_misc_resolve(struct process *p, const char *path, char *abs,
                           uint64_t cap) {
   if (linux_ns_has_chroot(p))
     return linux_ns_resolve_path(p, L_AT_FDCWD, path, abs, (int)cap);
+  int expanded = 0;
+  int fr = linux_ns_resolve_fd_subpath_base(p, L_AT_FDCWD, path, abs, (int)cap,
+                                            &expanded);
+  if (fr == 0 && expanded > 0) return 0;
   int n = 0;
   while (path[n]) {
     if ((uint64_t)n >= cap - 1) return -ENAMETOOLONG;
@@ -240,21 +244,27 @@ static int l_misc_resolve(struct process *p, const char *path, char *abs,
   return 0;
 }
 
-static int l_misc_resolve_at(struct process *p, int dirfd, uint64_t upath,
-                             char *abs, uint64_t cap) {
+static int l_misc_resolve_at_ex(struct process *p, int dirfd, uint64_t upath,
+                                int follow_magic, char *abs, uint64_t cap) {
   if (linux_ns_has_chroot(p)) {
     char raw[VFS_PATH_MAX];
     int r = l_copy_cstr(p, raw, upath, sizeof raw);
     if (r != 0) return r;
     if (raw[0] == '\0') return -ENOENT;
-    return linux_ns_resolve_path(p, dirfd, raw, abs, (int)cap);
+    return linux_ns_resolve_path_ex(p, dirfd, raw, follow_magic, abs, (int)cap);
   }
-  return l_resolve_at_path(p, dirfd, upath, abs, cap);
+  return l_resolve_at_path_ex(p, dirfd, upath, follow_magic, abs, cap);
+}
+
+static int l_misc_resolve_at(struct process *p, int dirfd, uint64_t upath,
+                             char *abs, uint64_t cap) {
+  return l_misc_resolve_at_ex(p, dirfd, upath, 1, abs, cap);
 }
 
 static int l_misc_unlink(struct process *p, struct trap_frame *tf) {
   char resolved[VFS_PATH_MAX];
-  int r = l_misc_resolve_at(p, L_AT_FDCWD, l_arg(tf, 0), resolved, sizeof resolved);
+  int r = l_misc_resolve_at_ex(p, L_AT_FDCWD, l_arg(tf, 0), 0, resolved,
+                               sizeof resolved);
   if (r != 0) return l_misc_ret(tf, r);
   int rc = vfs_unlink(resolved);
   return l_misc_ret(tf, rc < 0 ? (rc == -1 ? -ENOENT : rc) : 0);
@@ -262,9 +272,10 @@ static int l_misc_unlink(struct process *p, struct trap_frame *tf) {
 
 static int l_misc_rename(struct process *p, struct trap_frame *tf) {
   char oldr[VFS_PATH_MAX], newr[VFS_PATH_MAX];
-  int r = l_misc_resolve_at(p, L_AT_FDCWD, l_arg(tf, 0), oldr, sizeof oldr);
+  int r = l_misc_resolve_at_ex(p, L_AT_FDCWD, l_arg(tf, 0), 0, oldr,
+                               sizeof oldr);
   if (r != 0) return l_misc_ret(tf, r);
-  r = l_misc_resolve_at(p, L_AT_FDCWD, l_arg(tf, 1), newr, sizeof newr);
+  r = l_misc_resolve_at_ex(p, L_AT_FDCWD, l_arg(tf, 1), 0, newr, sizeof newr);
   if (r != 0) return l_misc_ret(tf, r);
   int rc = vfs_rename(oldr, newr);
   return l_misc_ret(tf, rc < 0 ? (rc == -1 ? -ENOENT : rc) : 0);
@@ -274,11 +285,11 @@ static int l_misc_renameat_common(struct process *p, struct trap_frame *tf,
                                   int flags) {
   if (flags & ~1) return l_misc_ret(tf, -EINVAL);
   char oldr[VFS_PATH_MAX], newr[VFS_PATH_MAX];
-  int r = l_misc_resolve_at(p, (int)l_argi(tf, 0), l_arg(tf, 1),
-                            oldr, sizeof oldr);
+  int r = l_misc_resolve_at_ex(p, (int)l_argi(tf, 0), l_arg(tf, 1), 0,
+                               oldr, sizeof oldr);
   if (r != 0) return l_misc_ret(tf, r);
-  r = l_misc_resolve_at(p, (int)l_argi(tf, 2), l_arg(tf, 3),
-                        newr, sizeof newr);
+  r = l_misc_resolve_at_ex(p, (int)l_argi(tf, 2), l_arg(tf, 3), 0,
+                           newr, sizeof newr);
   if (r != 0) return l_misc_ret(tf, r);
   int rc = vfs_rename_flags(oldr, newr, flags);
   return l_misc_ret(tf, rc < 0 ? (rc == -1 ? -ENOENT : rc) : 0);
@@ -401,7 +412,13 @@ static int l_misc_chdir(struct process *p, struct trap_frame *tf) {
     r = linux_ns_resolve_path(p, L_AT_FDCWD, path, abs, sizeof abs);
     if (r != 0) return l_misc_ret(tf, r);
   } else {
-    if (vfs_abs_path(path, abs, sizeof abs) != 0)
+    char exp[VFS_PATH_MAX];
+    int expanded = 0;
+    r = linux_ns_resolve_fd_subpath_base(p, L_AT_FDCWD, path, exp, sizeof exp,
+                                         &expanded);
+    if (r != 0) return l_misc_ret(tf, r);
+    const char *use = (expanded > 0) ? exp : path;
+    if (vfs_abs_path(use, abs, sizeof abs) != 0)
       return l_misc_ret(tf, -ENAMETOOLONG);
   }
   /* Virtual procfs directory (e.g. chroot("/proc/self/fdinfo/"); chdir("/");). */

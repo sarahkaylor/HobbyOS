@@ -159,6 +159,8 @@ int l_copy_cstr(struct process *p, char *kdst, uint64_t usrc, uint64_t cap);
    (-EFAULT, -ENOENT for "", -EBADF, -ENOTDIR, -ENAMETOOLONG). */
 int l_resolve_at_path(struct process *p, int dirfd, uint64_t upath,
                       char *abs, uint64_t cap);
+int l_resolve_at_path_ex(struct process *p, int dirfd, uint64_t upath,
+                         int follow_magic, char *abs, uint64_t cap);
 
 /* struct timespec (16 B: tv_sec, tv_nsec) -> milliseconds, rounded up.
    Returns -EINVAL for a negative or absurd timespec. */

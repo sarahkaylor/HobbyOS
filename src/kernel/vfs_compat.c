@@ -90,15 +90,25 @@ static int vx_ret(struct trap_frame *tf, int64_t v) {
  *   0  abs filled
  *   1  the path is empty and allow_empty: the caller acts on dirfd itself
  *  <0  -errno (EFAULT, ENAMETOOLONG, ENOENT for "", EBADF for a bad dirfd) */
-static int vx_path(struct process *p, int dirfd, uint64_t upath, char *abs,
-                   int allow_empty) {
+static int vx_path(struct process *p, int dirfd, uint64_t upath, int follow_magic,
+                   char *abs, int allow_empty) {
   char kp[VFS_PATH_MAX];
   if (!upath) return -EFAULT;
   int r = l_copy_cstr(p, kp, upath, sizeof kp);
   if (r != 0) return r;
   if (kp[0] == '\0') return allow_empty ? 1 : -ENOENT;
   if (linux_ns_has_chroot(p))
-    return linux_ns_resolve_path(p, dirfd, kp, abs, VFS_PATH_MAX);
+    return linux_ns_resolve_path_ex(p, dirfd, kp, follow_magic, abs,
+                                    VFS_PATH_MAX);
+  {
+    char exp[VFS_PATH_MAX];
+    int expanded = 0;
+    int fr = linux_ns_resolve_fd_subpath_base_ex(p, dirfd, kp, follow_magic,
+                                                 exp, sizeof exp, &expanded);
+    if (fr != 0) return fr;
+    if (expanded > 0)
+      return vfs_abs_path(exp, abs, VFS_PATH_MAX) == 0 ? 0 : -ENAMETOOLONG;
+  }
   if (kp[0] == '/' || dirfd == L_AT_FDCWD)
     return vfs_abs_path(kp, abs, VFS_PATH_MAX) == 0 ? 0 : -ENAMETOOLONG;
   char base[VFS_PATH_MAX];
@@ -125,7 +135,7 @@ static int vx_path(struct process *p, int dirfd, uint64_t upath, char *abs,
 static int vx_apply(struct process *p, int dirfd, uint64_t upath, int follow,
                     int allow_empty, const struct vfs_setattr *sa) {
   char abs[VFS_PATH_MAX];
-  int r = vx_path(p, dirfd, upath, abs, allow_empty);
+  int r = vx_path(p, dirfd, upath, follow, abs, allow_empty);
   if (r < 0) return r;
   if (r == 1) return file_setattr_fd(p, dirfd, sa);
   return vfs_setattr_path(abs, follow, sa);

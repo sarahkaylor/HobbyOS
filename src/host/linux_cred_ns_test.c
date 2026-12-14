@@ -670,6 +670,66 @@ static void test_mnt_ns_bwrap_and_ro(void) {
            "bare /proc/self/fd/5 without subpath not treated as fd subpath");
   CHECK_EQ(lns_parse_fd_subpath("/proc/self/fd/5/", 42, &pfd, &sub), 0,
            "trailing slash only /proc/self/fd/5/ not treated as subpath");
+
+  /* 11. /proc/{self,<pid>}/{root,cwd}[/<subpath>] magic link parser */
+  int mvpid = -1, is_root = -1, has_sub = -1;
+  const char *msub = 0;
+  CHECK_EQ(lns_parse_proc_magic_link("/proc/self/root", &mvpid, &is_root,
+                                     &has_sub, &msub),
+           1, "parse bare /proc/self/root");
+  CHECK_EQ(mvpid, 0, "/proc/self/root vpid == 0");
+  CHECK_EQ(is_root, 1, "/proc/self/root is_root == 1");
+  CHECK_EQ(has_sub, 0, "/proc/self/root has_sub == 0");
+  CHECK_EQ(strcmp(msub, ""), 0, "/proc/self/root sub == ''");
+
+  CHECK_EQ(lns_parse_proc_magic_link("/proc/self/root/", &mvpid, &is_root,
+                                     &has_sub, &msub),
+           1, "parse trailing-slash /proc/self/root/");
+  CHECK_EQ(has_sub, 1, "/proc/self/root/ has_sub == 1 (follows)");
+  CHECK_EQ(strcmp(msub, ""), 0, "/proc/self/root/ sub == ''");
+
+  CHECK_EQ(lns_parse_proc_magic_link("/proc/self/root/etc/os-release", &mvpid,
+                                     &is_root, &has_sub, &msub),
+           1, "parse /proc/self/root/etc/os-release");
+  CHECK_EQ(mvpid, 0, "self root sub vpid == 0");
+  CHECK_EQ(is_root, 1, "self root sub is_root == 1");
+  CHECK_EQ(has_sub, 1, "self root sub has_sub == 1");
+  CHECK_EQ(strcmp(msub, "etc/os-release"), 0, "sub == etc/os-release");
+
+  CHECK_EQ(lns_parse_proc_magic_link("/proc/self/cwd/../tmp", &mvpid, &is_root,
+                                     &has_sub, &msub),
+           1, "parse /proc/self/cwd/../tmp before .. collapse");
+  CHECK_EQ(is_root, 0, "/proc/self/cwd is_root == 0");
+  CHECK_EQ(has_sub, 1, "/proc/self/cwd/../tmp has_sub == 1");
+  CHECK_EQ(strcmp(msub, "../tmp"), 0, "sub == ../tmp");
+
+  CHECK_EQ(lns_parse_proc_magic_link("/proc/42/root/usr/bin", &mvpid, &is_root,
+                                     &has_sub, &msub),
+           1, "parse /proc/42/root/usr/bin");
+  CHECK_EQ(mvpid, 42, "vpid == 42");
+  CHECK_EQ(is_root, 1, "is_root == 1");
+  CHECK_EQ(has_sub, 1, "has_sub == 1");
+  CHECK_EQ(strcmp(msub, "usr/bin"), 0, "sub == usr/bin");
+
+  CHECK_EQ(lns_parse_proc_magic_link("/proc/42/cwd", &mvpid, &is_root,
+                                     &has_sub, &msub),
+           1, "parse bare /proc/42/cwd");
+  CHECK_EQ(mvpid, 42, "vpid == 42");
+  CHECK_EQ(is_root, 0, "is_root == 0");
+  CHECK_EQ(has_sub, 0, "has_sub == 0");
+
+  CHECK_EQ(lns_parse_proc_magic_link("/proc/0/root", &mvpid, &is_root,
+                                     &has_sub, &msub),
+           0, "NEG: /proc/0/root rejected");
+  CHECK_EQ(lns_parse_proc_magic_link("/proc/self/rootfs", &mvpid, &is_root,
+                                     &has_sub, &msub),
+           0, "NEG: /proc/self/rootfs rejected");
+  CHECK_EQ(lns_parse_proc_magic_link("/proc/self/fd/3", &mvpid, &is_root,
+                                     &has_sub, &msub),
+           0, "NEG: /proc/self/fd/3 not magic root/cwd");
+  CHECK_EQ(lns_parse_proc_magic_link("/proc/self/ns/mnt", &mvpid, &is_root,
+                                     &has_sub, &msub),
+           0, "NEG: /proc/self/ns/mnt not magic root/cwd");
 }
 
 int main(void) {

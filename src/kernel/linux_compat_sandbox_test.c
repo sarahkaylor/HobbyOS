@@ -453,6 +453,127 @@ static void test_sandbox_mnt_ns_kernel(void) {
   ASSERT(sb_strstr(exp, "/proc/sys/kernel/overflowuid"));
   file_close(rp, dfd);
 
+  /* /proc/{self,<pid>}/{root,cwd}[/<subpath>] magic link kernel resolution */
+  {
+    int cpid = process_create();
+    ASSERT(cpid > 0);
+    struct process *cp = process_get_pcb(cpid);
+    ASSERT(cp != 0);
+    cp->is_kernel_process = 1;
+    cp->abi_flags |= PROC_FLAG_LINUX_ABI;
+    linux_ns_slot_reset(cp);
+    const char *rcwd = "/tmp/sub";
+    for (int i = 0; rcwd[i]; i++) rp->cwd[i] = rcwd[i];
+    rp->cwd[8] = '\0';
+    const char *ccwd = "/usr/bin";
+    for (int i = 0; ccwd[i]; i++) cp->cwd[i] = ccwd[i];
+    cp->cwd[8] = '\0';
+
+    /* Bare /proc/self/root: follow=1 -> "/", follow=0 -> stays unexpanded */
+    expanded = 0;
+    EXPECT_EQ(linux_ns_resolve_fd_subpath_base_ex(rp, L_AT_FDCWD,
+                                                  "/proc/self/root", 1, exp,
+                                                  sizeof(exp), &expanded),
+              0);
+    EXPECT_EQ(expanded, 1);
+    EXPECT_EQ(exp[0], '/');
+    EXPECT_EQ(exp[1], '\0');
+
+    expanded = 0;
+    EXPECT_EQ(linux_ns_resolve_fd_subpath_base_ex(rp, L_AT_FDCWD,
+                                                  "/proc/self/root", 0, exp,
+                                                  sizeof(exp), &expanded),
+              0);
+    EXPECT_EQ(expanded, 0);
+    ASSERT(sb_strstr(exp, "/proc/self/root"));
+
+    /* Trailing slash or subpath ALWAYS follows even with follow=0 */
+    expanded = 0;
+    EXPECT_EQ(linux_ns_resolve_fd_subpath_base_ex(rp, L_AT_FDCWD,
+                                                  "/proc/self/root/", 0, exp,
+                                                  sizeof(exp), &expanded),
+              0);
+    EXPECT_EQ(expanded, 1);
+    EXPECT_EQ(exp[0], '/');
+    EXPECT_EQ(exp[1], '\0');
+
+    expanded = 0;
+    EXPECT_EQ(linux_ns_resolve_fd_subpath_base_ex(
+                  rp, L_AT_FDCWD, "/proc/self/root/etc/os-release", 0, exp,
+                  sizeof(exp), &expanded),
+              0);
+    EXPECT_EQ(expanded, 1);
+    ASSERT(sb_strstr(exp, "/etc/os-release"));
+
+    /* /proc/self/cwd/../var resolves relative to rp->cwd before .. collapse */
+    expanded = 0;
+    EXPECT_EQ(linux_ns_resolve_fd_subpath_base_ex(rp, L_AT_FDCWD,
+                                                  "/proc/self/cwd/../var", 1,
+                                                  exp, sizeof(exp), &expanded),
+              0);
+    EXPECT_EQ(expanded, 1);
+    ASSERT(sb_strstr(exp, "/tmp/var"));
+
+    /* /proc/<child_pid>/cwd/gcc resolves target child's cwd */
+    char psub[64];
+    int pn = 0;
+    const char *pp = "/proc/";
+    while (*pp) psub[pn++] = *pp++;
+    int pv = cpid;
+    char pdig[16];
+    int pd = 0;
+    while (pv > 0) { pdig[pd++] = (char)('0' + (pv % 10)); pv /= 10; }
+    while (pd > 0) psub[pn++] = pdig[--pd];
+    const char *ps = "/cwd/gcc";
+    while (*ps) psub[pn++] = *ps++;
+    psub[pn] = '\0';
+    expanded = 0;
+    EXPECT_EQ(linux_ns_resolve_fd_subpath_base_ex(rp, L_AT_FDCWD, psub, 1, exp,
+                                                  sizeof(exp), &expanded),
+              0);
+    EXPECT_EQ(expanded, 1);
+    ASSERT(sb_strstr(exp, "/usr/bin/gcc"));
+
+    /* Nonexistent PID -> -ENOENT when followed */
+    EXPECT_EQ(linux_ns_resolve_fd_subpath_base_ex(rp, L_AT_FDCWD,
+                                                  "/proc/99991/root", 1, exp,
+                                                  sizeof(exp), &expanded),
+              -ENOENT);
+
+    /* Open /proc/self/ns/{user,pid,net,mnt} and lstat /proc/self/root */
+    int nsfd = file_open(rp, "/proc/self/ns/mnt", 0);
+    ASSERT(nsfd >= 0);
+    file_close(rp, nsfd);
+    int rootfd = file_open(rp, "/", 0x10000 /* O_DIRECTORY */);
+    ASSERT(rootfd >= 0);
+    file_close(rp, rootfd);
+
+    struct k_stat lst;
+    int lerr = 0;
+    EXPECT_EQ(file_stat_path_ex(rp, "/proc/self/root", 0, &lst, &lerr), 0);
+    EXPECT_EQ((int)(lst.st_mode & 0170000), 0120000); /* S_IFLNK */
+
+    /* Readlink target for self root is "/" */
+    char rtgt[64];
+    EXPECT_EQ(linux_ns_proc_root_target(rp, rp, rtgt, sizeof(rtgt)), 0);
+    EXPECT_EQ(rtgt[0], '/');
+    EXPECT_EQ(rtgt[1], '\0');
+
+    /* Fork cp into isolated CLONE_NEWNS + CLONE_NEWPID and verify /proc/1/root */
+    EXPECT_EQ(linux_ns_on_fork_flags(rp, cp,
+                                     L_NS_CLONE_NEWNS | L_NS_CLONE_NEWPID),
+              0);
+    EXPECT_EQ(linux_ns_resolve_path_ex(cp, L_AT_FDCWD, "/proc/1/root", 1, exp,
+                                       sizeof(exp)),
+              0);
+    EXPECT_EQ(exp[0], '/');
+    EXPECT_EQ(exp[1], '\0');
+
+    linux_ns_on_exit(cp);
+    linux_ns_slot_reset(cp);
+    cp->state = PROC_STATE_FREE;
+  }
+
   set_current_process_pid(0, old_pid);
   linux_ns_on_exit(rp);
   linux_ns_slot_reset(rp);

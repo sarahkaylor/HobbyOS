@@ -240,6 +240,9 @@ int lns_mnt_render_mountinfo_line(const struct lns_mnt_ent *e, char *out,
                                   int cap);
 int lns_parse_fd_subpath(const char *path, int self_vpid, int *fd_out,
                          const char **subpath_out);
+int lns_parse_proc_magic_link(const char *path, int *vpid_out,
+                              int *is_root_out, int *has_sub_out,
+                              const char **subpath_out);
 
 #ifndef HOST_TEST
 /* ---- Kernel process-table & syscall integration hooks -------------------- */
@@ -315,9 +318,17 @@ int linux_ns_has_real_chroot(struct process *p);
 int linux_ns_get_chroot(struct process *p, char *out, int cap);
 int linux_ns_resolve_path(struct process *p, int dirfd, const char *user_path,
                           char *host_abs, int cap);
+int linux_ns_resolve_path_ex(struct process *p, int dirfd, const char *user_path,
+                             int follow_magic, char *host_abs, int cap);
 int linux_ns_resolve_fd_subpath_base(struct process *p, int dirfd,
                                      const char *user_path, char *ns_or_abs,
                                      int cap, int *expanded_out);
+int linux_ns_resolve_fd_subpath_base_ex(struct process *p, int dirfd,
+                                        const char *user_path, int follow_magic,
+                                        char *ns_or_abs, int cap,
+                                        int *expanded_out);
+int linux_ns_proc_root_target(struct process *caller, struct process *target,
+                              char *out, int cap);
 int linux_ns_check_ro(struct process *p, struct trap_frame *tf, uint64_t nr);
 int linux_ns_chroot_allows(struct process *p, const char *host_abs);
 int linux_ns_chroot_symlink(struct process *p, const char *link_host_path,

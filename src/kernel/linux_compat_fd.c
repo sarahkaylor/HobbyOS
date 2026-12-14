@@ -2586,14 +2586,21 @@ static int l_fd_openat_kpath(struct process *p, struct trap_frame *tf,
                                int dirfd, char path[VFS_PATH_MAX], int flags,
                                int mode) {
   if (path[0] == '\0') return l_ret(tf, -ENOENT);
+  int follow_magic = (flags & L_O_NOFOLLOW) ? 0 : 1;
+  if ((flags & L_O_NOFOLLOW) && !(flags & L_O_PATH)) {
+    int m_sub = 0;
+    if (lns_parse_proc_magic_link(path, 0, 0, &m_sub, 0) && !m_sub)
+      return l_ret(tf, -ELOOP);
+  }
   int real_chroot = linux_ns_has_real_chroot(p);
   int chrooted = linux_ns_has_chroot(p);
   int from_fd_subpath = 0;
   if (!chrooted) {
     char fd_exp[VFS_PATH_MAX];
     int expanded = 0;
-    int fr = linux_ns_resolve_fd_subpath_base(p, dirfd, path, fd_exp,
-                                              sizeof(fd_exp), &expanded);
+    int fr = linux_ns_resolve_fd_subpath_base_ex(p, dirfd, path, follow_magic,
+                                                 fd_exp, sizeof(fd_exp),
+                                                 &expanded);
     if (fr != 0) return l_ret(tf, fr);
     if (expanded > 0) {
       int ri = 0;
@@ -2648,7 +2655,8 @@ static int l_fd_openat_kpath(struct process *p, struct trap_frame *tf,
   char abs[VFS_PATH_MAX];
   char cap_dir[VFS_PATH_MAX];
   if (chrooted) {
-    int cr = linux_ns_resolve_path(p, dirfd, path, abs, sizeof abs);
+    int cr = linux_ns_resolve_path_ex(p, dirfd, path, follow_magic, abs,
+                                      sizeof abs);
     if (cr != 0) return l_ret(tf, cr);
     linux_ns_cap_dirfd_begin(p, dirfd, path, cap_dir, sizeof cap_dir);
   } else {
@@ -2801,7 +2809,8 @@ static int l_fd_open(struct process *p, struct trap_frame *tf) {
   }
   int sub_fd = -1;
   const char *sub = 0;
-  if (lns_parse_fd_subpath(path, linux_ns_getpid(p), &sub_fd, &sub)) {
+  if (lns_parse_fd_subpath(path, linux_ns_getpid(p), &sub_fd, &sub) ||
+      lns_parse_proc_magic_link(path, 0, 0, 0, 0)) {
     int mode = (flags & L_O_CREAT) ? (int)l_argi(tf, 2) : 0666;
     return l_fd_openat_common(p, tf, L_AT_FDCWD, upath, flags, mode);
   }

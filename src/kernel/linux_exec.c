@@ -414,7 +414,15 @@ static int lx_read_interp(struct process *p, const char *name,
     if (cr != 0) return cr;
     return lx_read_file(abs, im);
   }
-  if (vfs_abs_path(name, abs, sizeof abs) != 0) return -ENAMETOOLONG;
+  {
+    char exp[VFS_PATH_MAX];
+    int expanded = 0;
+    int fr = linux_ns_resolve_fd_subpath_base(p, L_AT_FDCWD, name, exp,
+                                              sizeof exp, &expanded);
+    if (fr != 0) return fr;
+    const char *use = (expanded > 0) ? exp : name;
+    if (vfs_abs_path(use, abs, sizeof abs) != 0) return -ENAMETOOLONG;
+  }
   int midx = -1;
   const char *rel = 0;
   if (tmpfs_owns(abs) || vfs_route(abs, &midx, &rel)) {
@@ -493,6 +501,15 @@ static int lx_resolve(struct process *p, int dirfd, const char *path,
   }
   if (linux_ns_has_chroot(p))
     return linux_ns_resolve_path(p, dirfd, path, abs, VFS_PATH_MAX);
+  {
+    char exp[VFS_PATH_MAX];
+    int expanded = 0;
+    int fr = linux_ns_resolve_fd_subpath_base(p, dirfd, path, exp, sizeof exp,
+                                              &expanded);
+    if (fr != 0) return fr;
+    if (expanded > 0)
+      return vfs_abs_path(exp, abs, VFS_PATH_MAX) == 0 ? 0 : -ENAMETOOLONG;
+  }
   int rc;
   if (path[0] == '/' || dirfd == L_AT_FDCWD) {
     rc = vfs_abs_path(path, abs, VFS_PATH_MAX) == 0 ? 0 : -ENAMETOOLONG;

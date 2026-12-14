@@ -63,14 +63,25 @@ static int ret(struct trap_frame *tf, int64_t v) {
 /* Canonical absolute path named by (dirfd, upath): 0 filled, >0 decline,
  * <0 -errno.  (The ext2_compat.c helper, repeated: the two tables are
  * independent lanes and neither exports it.) */
-static int t_path(struct process *p, int dirfd, uint64_t upath, char *abs) {
+static int t_path_ex(struct process *p, int dirfd, uint64_t upath,
+                     int follow_magic, char *abs) {
   char kp[VFS_PATH_MAX];
   int r = l_copy_cstr(p, kp, upath, sizeof kp);
   if (r != 0) return 1;
   if (kp[0] == '\0') return 1;
   if (linux_ns_has_chroot(p)) {
-    int cr = linux_ns_resolve_path(p, dirfd, kp, abs, VFS_PATH_MAX);
+    int cr = linux_ns_resolve_path_ex(p, dirfd, kp, follow_magic, abs,
+                                      VFS_PATH_MAX);
     return cr == 0 ? 0 : cr;
+  }
+  {
+    char exp[VFS_PATH_MAX];
+    int expanded = 0;
+    int fr = linux_ns_resolve_fd_subpath_base_ex(p, dirfd, kp, follow_magic,
+                                                 exp, sizeof exp, &expanded);
+    if (fr < 0) return fr;
+    if (fr == 0 && expanded > 0)
+      return vfs_abs_path(exp, abs, VFS_PATH_MAX) == 0 ? 0 : -ENAMETOOLONG;
   }
   if (kp[0] == '/' || dirfd == L_AT_FDCWD)
     return vfs_abs_path(kp, abs, VFS_PATH_MAX) == 0 ? 0 : 1;
@@ -90,11 +101,16 @@ static int t_path(struct process *p, int dirfd, uint64_t upath, char *abs) {
 }
 
 /* 1 owned (abs filled), 0 decline, <0 -errno. */
-static int t_owned(struct process *p, int dirfd, uint64_t upath, char *abs) {
-  int r = t_path(p, dirfd, upath, abs);
+static int t_owned_ex(struct process *p, int dirfd, uint64_t upath,
+                      int follow_magic, char *abs) {
+  int r = t_path_ex(p, dirfd, upath, follow_magic, abs);
   if (r < 0) return r;
   if (r > 0) return 0;
   return tmpfs_owns(abs) ? 1 : 0;
+}
+
+static int t_owned(struct process *p, int dirfd, uint64_t upath, char *abs) {
+  return t_owned_ex(p, dirfd, upath, 1, abs);
 }
 
 static void lstat_fill(const struct k_stat *ks, linux_stat_t *o) {
@@ -122,8 +138,12 @@ static int t_stat_external(struct process *p, char *abs, int follow,
     int r = ext2v_stat(abs, follow, ks);
     if (r != EXT2_EXTERNAL) return r;
   }
+  extern int file_stat_path_ex(struct process *p, const char *path, int follow,
+                               struct k_stat *st, int *errp);
   int err = 0;
-  return file_stat_path(p, abs, ks, &err) == 0 ? 0 : -(err ? err : ENOENT);
+  return file_stat_path_ex(p, abs, follow, ks, &err) == 0
+             ? 0
+             : -(err ? err : ENOENT);
 }
 
 static int stat_out(struct process *p, char *abs, int follow, uint64_t ust) {
@@ -142,7 +162,7 @@ static int stat_out(struct process *p, char *abs, int follow, uint64_t ust) {
 static int open_common(struct process *p, struct trap_frame *tf, int dirfd,
                        uint64_t upath, int flags, int mode) {
   char abs[VFS_PATH_MAX];
-  int o = t_owned(p, dirfd, upath, abs);
+  int o = t_owned_ex(p, dirfd, upath, !(flags & L_O_NOFOLLOW), abs);
   if (o <= 0) return o < 0 ? ret(tf, o) : 0;
   /* file_open_mode runs tmpfs_open (and follows a redirect off /tmp). */
   int fd = file_open_mode(p, abs, l_open_flags_to_kernel(flags) & ~L_O_CLOEXEC,
@@ -179,7 +199,7 @@ static int t_stat(struct process *p, struct trap_frame *tf) {
 
 static int t_lstat(struct process *p, struct trap_frame *tf) {
   char abs[VFS_PATH_MAX];
-  int o = t_owned(p, L_AT_FDCWD, l_arg(tf, 0), abs);
+  int o = t_owned_ex(p, L_AT_FDCWD, l_arg(tf, 0), 0, abs);
   if (o <= 0) return o < 0 ? ret(tf, o) : 0;
   return ret(tf, stat_out(p, abs, 0, l_arg(tf, 1)));
 }
@@ -187,11 +207,11 @@ static int t_lstat(struct process *p, struct trap_frame *tf) {
 static int t_newfstatat(struct process *p, struct trap_frame *tf) {
   int dirfd = (int)l_argi(tf, 0);
   int flags = (int)l_argi(tf, 3);
+  int follow = !(flags & L_AT_SYMLINK_NOFOLLOW);
   char abs[VFS_PATH_MAX];
-  int o = t_owned(p, dirfd, l_arg(tf, 1), abs); /* "" (AT_EMPTY_PATH) declines */
+  int o = t_owned_ex(p, dirfd, l_arg(tf, 1), follow, abs); /* "" (AT_EMPTY_PATH) declines */
   if (o <= 0) return o < 0 ? ret(tf, o) : 0;
-  return ret(tf, stat_out(p, abs, !(flags & L_AT_SYMLINK_NOFOLLOW),
-                          l_arg(tf, 2)));
+  return ret(tf, stat_out(p, abs, follow, l_arg(tf, 2)));
 }
 
 static int access_common(struct process *p, struct trap_frame *tf, int dirfd,
@@ -230,7 +250,7 @@ static int t_faccessat(struct process *p, struct trap_frame *tf) {
 static int readlink_common(struct process *p, struct trap_frame *tf, int dirfd,
                            uint64_t upath, uint64_t ubuf, int64_t bufsz) {
   char abs[VFS_PATH_MAX];
-  int o = t_owned(p, dirfd, upath, abs);
+  int o = t_owned_ex(p, dirfd, upath, 0, abs);
   if (o <= 0) return o < 0 ? ret(tf, o) : 0;
   if (bufsz <= 0) return ret(tf, -EINVAL);
   char t[1024];
@@ -243,7 +263,7 @@ static int readlink_common(struct process *p, struct trap_frame *tf, int dirfd,
       n = ext2v_readlink(abs, t, cap);
     } else {
       struct k_stat ks;
-      n = t_stat_external(p, abs, 1, &ks);
+      n = t_stat_external(p, abs, 0, &ks);
       if (n == 0) n = -EINVAL; /* exists, and FAT16/NFS hold no symlinks */
     }
   }
@@ -265,7 +285,7 @@ static int t_readlinkat(struct process *p, struct trap_frame *tf) {
 static int symlink_common(struct process *p, struct trap_frame *tf,
                           uint64_t utarget, int dirfd, uint64_t ulink) {
   char abs[VFS_PATH_MAX];
-  int o = t_owned(p, dirfd, ulink, abs);
+  int o = t_owned_ex(p, dirfd, ulink, 0, abs);
   if (o <= 0) return o < 0 ? ret(tf, o) : 0;
   char t[1024];
   int r = l_copy_cstr(p, t, utarget, sizeof t);
@@ -352,7 +372,7 @@ static int t_mkdirat(struct process *p, struct trap_frame *tf) {
 static int remove_common(struct process *p, struct trap_frame *tf, int dirfd,
                          uint64_t upath, int is_dir) {
   char abs[VFS_PATH_MAX];
-  int o = t_owned(p, dirfd, upath, abs);
+  int o = t_owned_ex(p, dirfd, upath, 0, abs);
   if (o <= 0) return o < 0 ? ret(tf, o) : 0;
   int rc = is_dir ? tmpfs_rmdir(abs) : tmpfs_unlink(abs);
   if (rc == TMPFS_EXTERNAL) {
@@ -387,8 +407,8 @@ static int t_unlinkat(struct process *p, struct trap_frame *tf) {
 static int rename_common(struct process *p, struct trap_frame *tf, int ofd,
                          uint64_t uold, int nfd, uint64_t unew, int flags) {
   char a[VFS_PATH_MAX], b[VFS_PATH_MAX];
-  int oa = t_owned(p, ofd, uold, a);
-  int ob = t_owned(p, nfd, unew, b);
+  int oa = t_owned_ex(p, ofd, uold, 0, a);
+  int ob = t_owned_ex(p, nfd, unew, 0, b);
   if (oa < 0) return ret(tf, oa);
   if (ob < 0) return ret(tf, ob);
   if (!oa && !ob) return 0;
