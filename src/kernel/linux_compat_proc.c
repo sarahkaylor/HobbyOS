@@ -2075,6 +2075,10 @@ static int l_proc_fstatfs(struct process *p, struct trap_frame *tf) {
   case FILE_TYPE_EXT2DIR:
     st.f_type = 0xef53LL; /* EXT2_SUPER_MAGIC */
     break;
+  case FILE_TYPE_PTY:
+  case FILE_TYPE_PTSDIR:
+    st.f_type = 0x1cd1LL; /* DEVPTS_SUPER_MAGIC */
+    break;
   default:
     st.f_type = 0x4d44LL; /* MSDOS_SUPER_MAGIC */
     break;
@@ -2637,6 +2641,11 @@ void c0_syscalls_test_suite(void) {
     extern void linux_compat_misc_test_suite(void) __attribute__((weak));
     if (linux_compat_misc_test_suite)
       linux_compat_misc_test_suite();
+  }
+  {
+    extern void linux_compat_pty_test_suite(void) __attribute__((weak));
+    if (linux_compat_pty_test_suite)
+      linux_compat_pty_test_suite();
   }
 }
 #endif

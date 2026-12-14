@@ -126,7 +126,10 @@ typedef enum {
   FILE_TYPE_DEVZERO,
   FILE_TYPE_PROCTASK,
   /* Raw block device nodes (/dev/disk0 .. /dev/disk15). */
-  FILE_TYPE_BLKDEV
+  FILE_TYPE_BLKDEV,
+  /* Linux PTY endpoints (/dev/ptmx master, /dev/pts/<N> slave) & /dev/pts dir. */
+  FILE_TYPE_PTY,
+  FILE_TYPE_PTSDIR
 } file_type_t;
 
 struct vm_object;
@@ -254,6 +257,13 @@ struct file {
       int dev_id;                  /**< blkdev registry id (0..15) */
       uint64_t cursor;             /**< current byte offset */
     } blkdev;
+    struct {
+      int slot;                    /**< Linux PTY pair index (0..31) */
+      int is_master;               /**< 1 = /dev/ptmx master, 0 = /dev/pts/N slave */
+    } pty;
+    struct {
+      uint32_t cursor;             /**< /dev/pts directory getdents64 cursor */
+    } ptsdir;
   };
   int gidx;                        /**< C1-k5: this slot's global index (the
                                         table is chunked, fs.c gfile) */

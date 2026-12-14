@@ -54,13 +54,16 @@
 #include "hbrdp.h"   /* Remote desktop /dev/hbrdp ioctls */
 #include "linux_snd.h" /* C4-audio: /dev/snd ALSA ioctls */
 #include "fs.h"
+#include "frame.h"
 #include "kline.h"
 #include "kmem.h"
 #include "ipc_proto.h"
 #include "linux_compat_ns.h"
 #include "linux_fb.h"
 #include "linux_syscall.h"
+#include "lock.h"
 #include "process.h"
+#include "timer.h"
 
 /* H4-kglitch: a park sentinel that equals a Linux errno turns that errno into
    an endless restart (C4-audio's -2 == -ENOENT).  Unit test: gpu_abi_m2_test.c. */
@@ -1327,6 +1330,1028 @@ static int l_fd_fallocate(struct process *p, struct trap_frame *tf) {
   return l_ret(tf, -EOPNOTSUPP);
 }
 
+/* ---- Linux PTY (/dev/ptmx + /dev/pts/<N>) ------------------------------- */
+
+#define L_PTY_MAX 32
+#define L_PTY_BUF_SIZE 16384u
+#define L_PTY_CANON_MAX 4096u
+#define L_PTY_PAGES 9u /* 4 pages m2s + 4 pages s2m + 1 page canon */
+
+#ifndef L_TCSETSW
+#define L_TCSETSW 0x5403u
+#endif
+#ifndef L_TCSETSF
+#define L_TCSETSF 0x5404u
+#endif
+#ifndef L_TCGETS2
+#define L_TCGETS2 0x802C542Au
+#endif
+#ifndef L_TCSETS2
+#define L_TCSETS2 0x402C542Bu
+#endif
+#ifndef L_TCSETSW2
+#define L_TCSETSW2 0x402C542Cu
+#endif
+#ifndef L_TCSETSF2
+#define L_TCSETSF2 0x402C542Du
+#endif
+#ifndef L_TCFLSH
+#define L_TCFLSH 0x540Bu
+#endif
+#ifndef L_TIOCSCTTY
+#define L_TIOCSCTTY 0x540Eu
+#endif
+#ifndef L_TIOCGPGRP
+#define L_TIOCGPGRP 0x540Fu
+#endif
+#ifndef L_TIOCSPGRP
+#define L_TIOCSPGRP 0x5410u
+#endif
+#ifndef L_TIOCOUTQ
+#define L_TIOCOUTQ 0x5411u
+#endif
+#ifndef L_TIOCSWINSZ
+#define L_TIOCSWINSZ 0x5414u
+#endif
+#ifndef L_TIOCNOTTY
+#define L_TIOCNOTTY 0x5422u
+#endif
+#ifndef L_TIOCGPTN
+#define L_TIOCGPTN 0x80045430u
+#endif
+#ifndef L_TIOCSPTLCK
+#define L_TIOCSPTLCK 0x40045431u
+#endif
+#ifndef L_TIOCGPTLCK
+#define L_TIOCGPTLCK 0x80045439u
+#endif
+#ifndef L_TIOCGPTPEER
+#define L_TIOCGPTPEER 0x5441u
+#endif
+
+/* Linux x86_64 termios bitflags (verified against Debian 13 asm/termbits.h). */
+#define L_ICRNL 0x0100u
+#define L_OPOST 0x0001u
+#define L_ONLCR 0x0004u
+#define L_ISIG  0x0001u
+#define L_ICANON 0x0002u
+#define L_ECHO  0x0008u
+#define L_ECHOE 0x0010u
+#define L_ECHOK 0x0020u
+#define L_NOFLSH 0x0080u
+
+#define L_VINTR  0
+#define L_VQUIT  1
+#define L_VERASE 2
+#define L_VKILL  3
+#define L_VEOF   4
+#define L_VSUSP  10
+#define L_VEOL   11
+
+struct l_k_termios {
+  uint32_t c_iflag;
+  uint32_t c_oflag;
+  uint32_t c_cflag;
+  uint32_t c_lflag;
+  uint8_t c_line;
+  uint8_t c_cc[19];
+};
+
+struct l_k_termios2 {
+  uint32_t c_iflag;
+  uint32_t c_oflag;
+  uint32_t c_cflag;
+  uint32_t c_lflag;
+  uint8_t c_line;
+  uint8_t c_cc[19];
+  uint32_t c_ispeed;
+  uint32_t c_ospeed;
+};
+
+struct l_k_winsize {
+  uint16_t ws_row;
+  uint16_t ws_col;
+  uint16_t ws_xpixel;
+  uint16_t ws_ypixel;
+};
+
+struct l_pty {
+  spinlock_t lock;
+  int active;
+  int master_refs;
+  int slave_refs;
+  int slave_ever_opened;
+  int locked;
+  int pgid;
+  int session_pid;
+  uint32_t uid;
+  uint32_t gid;
+  uint64_t pa;
+  uint8_t *m2s_buf;
+  uint8_t *s2m_buf;
+  uint8_t *canon_buf;
+  uint32_t m2s_head;
+  uint32_t m2s_tail;
+  uint32_t m2s_count;
+  uint32_t s2m_head;
+  uint32_t s2m_tail;
+  uint32_t s2m_count;
+  uint32_t canon_len;
+  uint32_t eof_pending;
+  uint32_t rx_gen;
+  uint32_t tx_gen;
+  struct l_k_termios2 termios;
+  struct l_k_winsize winsize;
+};
+
+static struct l_pty g_ptys[L_PTY_MAX];
+static volatile int g_pty_init_state;
+
+extern void linux_cred_get_ids(struct process *p, uint32_t *uid_out,
+                               uint32_t *gid_out) __attribute__((weak));
+
+static void pty_init_once(void) {
+  if (__atomic_load_n(&g_pty_init_state, __ATOMIC_ACQUIRE) == 2) return;
+  if (__atomic_exchange_n(&g_pty_init_state, 1, __ATOMIC_ACQ_REL) == 0) {
+    for (int i = 0; i < L_PTY_MAX; i++) {
+      spinlock_init(&g_ptys[i].lock);
+      lock_register(&g_ptys[i].lock, "pty_slot", LOCK_RANK_BACKEND, LOCK_CLASS_PROCESS);
+      g_ptys[i].active = 0;
+    }
+    __atomic_store_n(&g_pty_init_state, 2, __ATOMIC_RELEASE);
+  } else {
+    while (__atomic_load_n(&g_pty_init_state, __ATOMIC_ACQUIRE) != 2) {
+      __asm__ volatile("" ::: "memory");
+    }
+  }
+}
+
+static void pty_free_pages(uint64_t pa) {
+  if (!pa) return;
+  for (uint32_t k = 0; k < L_PTY_PAGES; k++)
+    frame_free(pa + (uint64_t)k * 4096ULL);
+}
+
+static void pty_default_termios(struct l_k_termios2 *t) {
+  for (unsigned i = 0; i < sizeof(*t); i++) ((uint8_t *)t)[i] = 0;
+  t->c_iflag = L_ICRNL | 0x0400u; /* ICRNL | IXON */
+  t->c_oflag = L_OPOST | L_ONLCR;
+  t->c_cflag = 0x04BFu; /* B38400 | CS8 | CREAD | HUPCL */
+  t->c_lflag = 0x8A3Bu; /* ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN */
+  t->c_cc[L_VINTR] = 3;
+  t->c_cc[L_VQUIT] = 28;
+  t->c_cc[L_VERASE] = 127;
+  t->c_cc[L_VKILL] = 21;
+  t->c_cc[L_VEOF] = 4;
+  t->c_cc[5] = 0; /* VTIME */
+  t->c_cc[6] = 1; /* VMIN */
+  t->c_cc[8] = 17; /* VSTART */
+  t->c_cc[9] = 19; /* VSTOP */
+  t->c_cc[L_VSUSP] = 26;
+  t->c_cc[12] = 18; /* VREPRINT */
+  t->c_cc[13] = 15; /* VDISCARD */
+  t->c_cc[14] = 23; /* VWERASE */
+  t->c_cc[15] = 22; /* VLNEXT */
+  t->c_ispeed = 38400u;
+  t->c_ospeed = 38400u;
+}
+
+static void pty_set_path_pts(char *out, int cap, int num) {
+  static const char pfx[] = "/dev/pts/";
+  int i = 0;
+  for (; pfx[i] && i < cap - 4; i++) out[i] = pfx[i];
+  if (num >= 10 && i < cap - 2) out[i++] = (char)('0' + (num / 10));
+  if (i < cap - 1) out[i++] = (char)('0' + (num % 10));
+  out[i] = '\0';
+}
+
+static int pty_ring_push(uint8_t *buf, uint32_t *tail, uint32_t *count, uint8_t b) {
+  if (*count >= L_PTY_BUF_SIZE) return -1;
+  buf[*tail] = b;
+  *tail = (*tail + 1u) % L_PTY_BUF_SIZE;
+  (*count)++;
+  return 0;
+}
+
+static int pty_ring_pop(const uint8_t *buf, uint32_t *head, uint32_t *count, uint8_t *out) {
+  if (*count == 0) return -1;
+  *out = buf[*head];
+  *head = (*head + 1u) % L_PTY_BUF_SIZE;
+  (*count)--;
+  return 0;
+}
+
+static void pty_s2m_emit_opost(struct l_pty *pt, uint8_t ch) {
+  if (ch == '\n' && (pt->termios.c_oflag & (L_OPOST | L_ONLCR)) == (L_OPOST | L_ONLCR)) {
+    (void)pty_ring_push(pt->s2m_buf, &pt->s2m_tail, &pt->s2m_count, '\r');
+    (void)pty_ring_push(pt->s2m_buf, &pt->s2m_tail, &pt->s2m_count, '\n');
+  } else {
+    (void)pty_ring_push(pt->s2m_buf, &pt->s2m_tail, &pt->s2m_count, ch);
+  }
+}
+
+static void pty_flush_canon_locked(struct l_pty *pt) {
+  uint32_t i = 0;
+  while (i < pt->canon_len && pt->m2s_count < L_PTY_BUF_SIZE) {
+    (void)pty_ring_push(pt->m2s_buf, &pt->m2s_tail, &pt->m2s_count, pt->canon_buf[i++]);
+  }
+  if (i > 0 && i < pt->canon_len) {
+    uint32_t rem = pt->canon_len - i;
+    for (uint32_t j = 0; j < rem; j++) pt->canon_buf[j] = pt->canon_buf[i + j];
+    pt->canon_len = rem;
+  } else if (i == pt->canon_len) {
+    pt->canon_len = 0;
+  }
+}
+
+static int pty_copy_in(struct process *cur, void *kdst, const void *src,
+                       int off, int n) {
+  if (n <= 0) return 0;
+  if (cur && cur->as)
+    return l_copy_from_user(cur, kdst, (uint64_t)(uintptr_t)src + (uint64_t)off,
+                            (uint64_t)n);
+  const uint8_t *s = (const uint8_t *)src + off;
+  uint8_t *d = (uint8_t *)kdst;
+  for (int i = 0; i < n; i++) d[i] = s[i];
+  return 0;
+}
+
+static int pty_copy_out(struct process *cur, void *dst, int off,
+                        const void *ksrc, int n) {
+  if (n <= 0) return 0;
+  if (cur && cur->as)
+    return l_copy_to_user(cur, (uint64_t)(uintptr_t)dst + (uint64_t)off, ksrc,
+                          (uint64_t)n);
+  uint8_t *d = (uint8_t *)dst + off;
+  const uint8_t *s = (const uint8_t *)ksrc;
+  for (int i = 0; i < n; i++) d[i] = s[i];
+  return 0;
+}
+
+int l_pty_open_ptmx(struct file *f, struct process *cur, uint32_t flags) {
+  pty_init_once();
+  uint64_t pa = frame_alloc_contig((int)L_PTY_PAGES);
+  if (!pa) return -ENOMEM;
+
+  uint32_t uid = 0, gid = 0;
+  if (linux_cred_get_ids) linux_cred_get_ids(cur, &uid, &gid);
+
+  int slot = -1;
+  for (int i = 0; i < L_PTY_MAX; i++) {
+    struct l_pty *pt = &g_ptys[i];
+    spinlock_acquire(&pt->lock);
+    if (!pt->active) {
+      slot = i;
+      pt->active = 1;
+      pt->master_refs = 1;
+      pt->slave_refs = 0;
+      pt->slave_ever_opened = 0;
+      pt->locked = 1;
+      pt->pgid = 0;
+      pt->session_pid = 0;
+      pt->uid = uid;
+      pt->gid = 5u; /* standard Linux tty gid */
+      pt->pa = pa;
+      uint8_t *base = (uint8_t *)phys_to_virt(pa);
+      pt->m2s_buf = base;
+      pt->s2m_buf = base + L_PTY_BUF_SIZE;
+      pt->canon_buf = base + 2u * L_PTY_BUF_SIZE;
+      pt->m2s_head = pt->m2s_tail = pt->m2s_count = 0;
+      pt->s2m_head = pt->s2m_tail = pt->s2m_count = 0;
+      pt->canon_len = 0;
+      pt->eof_pending = 0;
+      pt->rx_gen = 1;
+      pt->tx_gen = 1;
+      pty_default_termios(&pt->termios);
+      pt->winsize.ws_row = 24;
+      pt->winsize.ws_col = 80;
+      pt->winsize.ws_xpixel = 0;
+      pt->winsize.ws_ypixel = 0;
+      spinlock_release(&pt->lock);
+      break;
+    }
+    spinlock_release(&pt->lock);
+  }
+  if (slot < 0) {
+    pty_free_pages(pa);
+    return -ENOSPC;
+  }
+
+  f->type = FILE_TYPE_PTY;
+  f->pty.slot = slot;
+  f->pty.is_master = 1;
+  f->open_flags = flags;
+  static const char ptmx_path[] = "/dev/ptmx";
+  for (int i = 0; i < (int)sizeof(ptmx_path); i++) f->path[i] = ptmx_path[i];
+  return 0;
+}
+
+int l_pty_open_slave(struct file *f, struct process *cur, int pty_num,
+                     uint32_t flags) {
+  (void)cur;
+  pty_init_once();
+  if (pty_num < 0 || pty_num >= L_PTY_MAX) return -ENOENT;
+
+  struct l_pty *pt = &g_ptys[pty_num];
+  spinlock_acquire(&pt->lock);
+  if (!pt->active) {
+    spinlock_release(&pt->lock);
+    return -ENOENT;
+  }
+  if (pt->locked) {
+    spinlock_release(&pt->lock);
+    return -EIO;
+  }
+  pt->slave_refs++;
+  pt->slave_ever_opened = 1;
+  pt->rx_gen++;
+  pt->tx_gen++;
+  spinlock_release(&pt->lock);
+
+  f->type = FILE_TYPE_PTY;
+  f->pty.slot = pty_num;
+  f->pty.is_master = 0;
+  f->open_flags = flags;
+  pty_set_path_pts(f->path, (int)sizeof(f->path), pty_num);
+  poll_notify_obj(pt);
+  return 0;
+}
+
+void l_pty_release(int slot, int is_master) {
+  if (slot < 0 || slot >= L_PTY_MAX) return;
+  pty_init_once();
+  uint64_t free_pa = 0;
+
+  struct l_pty *pt = &g_ptys[slot];
+  spinlock_acquire(&pt->lock);
+  if (is_master) {
+    if (pt->master_refs > 0) pt->master_refs--;
+  } else {
+    if (pt->slave_refs > 0) pt->slave_refs--;
+  }
+  pt->rx_gen++;
+  pt->tx_gen++;
+  if (pt->active && pt->master_refs == 0 && pt->slave_refs == 0) {
+    free_pa = pt->pa;
+    pt->pa = 0;
+    pt->m2s_buf = 0;
+    pt->s2m_buf = 0;
+    pt->canon_buf = 0;
+    pt->active = 0;
+  }
+  spinlock_release(&pt->lock);
+
+  if (free_pa) pty_free_pages(free_pa);
+  poll_notify_obj(pt);
+}
+
+const void *l_pty_poll_key(struct file *f) {
+  if (!f || f->type != FILE_TYPE_PTY) return 0;
+  if (f->pty.slot < 0 || f->pty.slot >= L_PTY_MAX) return 0;
+  return &g_ptys[f->pty.slot];
+}
+
+int l_pty_avail(struct file *f) {
+  if (!f || f->type != FILE_TYPE_PTY) return -EBADF;
+  int slot = f->pty.slot;
+  if (slot < 0 || slot >= L_PTY_MAX) return -EBADF;
+  pty_init_once();
+  struct l_pty *pt = &g_ptys[slot];
+  spinlock_acquire(&pt->lock);
+  int avail = 0;
+  if (pt->active)
+    avail = (int)(f->pty.is_master ? pt->s2m_count : pt->m2s_count);
+  spinlock_release(&pt->lock);
+  return avail;
+}
+
+void l_pty_poll_probe(struct file *f, int *r, int *w, int *e, int *hup,
+                      uint32_t *rx_gen, uint32_t *tx_gen) {
+  if (!f || f->type != FILE_TYPE_PTY) return;
+  int slot = f->pty.slot;
+  if (slot < 0 || slot >= L_PTY_MAX) return;
+  pty_init_once();
+  struct l_pty *pt = &g_ptys[slot];
+  spinlock_acquire(&pt->lock);
+  if (!pt->active) {
+    *hup = 1;
+    spinlock_release(&pt->lock);
+    return;
+  }
+  if (f->pty.is_master) {
+    int peer_closed = (pt->slave_ever_opened && pt->slave_refs == 0);
+    if (pt->s2m_count > 0) *r = 1;
+    if (peer_closed) {
+      *hup = 1;
+      *r = 1;
+    } else if (pt->m2s_count < L_PTY_BUF_SIZE) {
+      *w = 1;
+    }
+    if (rx_gen) *rx_gen = pt->rx_gen;
+    if (tx_gen) *tx_gen = pt->tx_gen;
+  } else {
+    int peer_closed = (pt->master_refs == 0);
+    if (pt->m2s_count > 0 || pt->eof_pending > 0) *r = 1;
+    if (peer_closed) {
+      *hup = 1;
+      *r = 1;
+      *e = 1;
+    } else if (pt->s2m_count < L_PTY_BUF_SIZE) {
+      *w = 1;
+    }
+    if (rx_gen) *rx_gen = pt->rx_gen;
+    if (tx_gen) *tx_gen = pt->tx_gen;
+  }
+  spinlock_release(&pt->lock);
+}
+
+int l_pty_stat_fd(struct file *f, struct k_stat *st, int *errp) {
+  if (!f || f->type != FILE_TYPE_PTY || !st) {
+    if (errp) *errp = EBADF;
+    return -1;
+  }
+  int slot = f->pty.slot;
+  if (slot < 0 || slot >= L_PTY_MAX) {
+    if (errp) *errp = EBADF;
+    return -1;
+  }
+  pty_init_once();
+  for (unsigned i = 0; i < sizeof(*st); i++) ((uint8_t *)st)[i] = 0;
+  st->st_dev = 16u; /* K_DEV_DEVFS */
+  st->st_nlink = 1;
+  st->st_blksize = 512;
+  if (f->pty.is_master) {
+    st->st_ino = 7u;
+    st->st_mode = K_S_IFCHR | 0666u;
+    st->st_rdev = (5u << 8) | 2u;
+  } else {
+    struct l_pty *pt = &g_ptys[slot];
+    spinlock_acquire(&pt->lock);
+    st->st_uid = pt->uid;
+    st->st_gid = pt->gid;
+    spinlock_release(&pt->lock);
+    st->st_ino = 401u + (unsigned long)slot;
+    st->st_mode = K_S_IFCHR | 0620u;
+    st->st_rdev = (136u << 8) | (uint32_t)slot;
+  }
+  return 0;
+}
+
+int l_pty_stat_path(int pty_num, struct k_stat *st, int *errp) {
+  pty_init_once();
+  if (pty_num < 0 || pty_num >= L_PTY_MAX || !st) {
+    if (errp) *errp = ENOENT;
+    return -1;
+  }
+  struct l_pty *pt = &g_ptys[pty_num];
+  spinlock_acquire(&pt->lock);
+  if (!pt->active) {
+    spinlock_release(&pt->lock);
+    if (errp) *errp = ENOENT;
+    return -1;
+  }
+  uint32_t uid = pt->uid, gid = pt->gid;
+  spinlock_release(&pt->lock);
+
+  for (unsigned i = 0; i < sizeof(*st); i++) ((uint8_t *)st)[i] = 0;
+  st->st_dev = 16u; /* K_DEV_DEVFS */
+  st->st_ino = 401u + (unsigned long)pty_num;
+  st->st_mode = K_S_IFCHR | 0620u;
+  st->st_nlink = 1;
+  st->st_uid = uid;
+  st->st_gid = gid;
+  st->st_rdev = (136u << 8) | (uint32_t)pty_num;
+  st->st_blksize = 512;
+  return 0;
+}
+
+int l_pty_getdents64(uint32_t *cursor, void *ubuf, int bufsize) {
+  if (!cursor || !ubuf || bufsize <= 0) return -EINVAL;
+  pty_init_once();
+  int used = 0;
+  uint32_t from = *cursor;
+  for (uint32_t q = from; q < (uint32_t)(2 + L_PTY_MAX) && used < bufsize; q++) {
+    char nm[16];
+    uint8_t dtype = 2; /* DT_CHR */
+    uint64_t ino = 400u;
+    if (q == 0) {
+      nm[0] = '.'; nm[1] = '\0';
+      dtype = 4; ino = 400u;
+    } else if (q == 1) {
+      nm[0] = '.'; nm[1] = '.'; nm[2] = '\0';
+      dtype = 4; ino = 1u;
+    } else {
+      int slot = (int)(q - 2u);
+      int act = __atomic_load_n(&g_ptys[slot].active, __ATOMIC_ACQUIRE);
+      if (!act) {
+        *cursor = q + 1u;
+        continue;
+      }
+      int pos = 0;
+      if (slot >= 10) nm[pos++] = (char)('0' + (slot / 10));
+      nm[pos++] = (char)('0' + (slot % 10));
+      nm[pos] = '\0';
+      ino = 401u + (uint64_t)slot;
+    }
+    int nl = 0;
+    while (nm[nl]) nl++;
+    int reclen = (19 + nl + 1 + 7) & ~7;
+    if (used + reclen > bufsize) break;
+    uint8_t *pb = (uint8_t *)ubuf + used;
+    uint64_t off = (uint64_t)(q + 1u);
+    for (int k = 0; k < 8; k++) pb[k] = (uint8_t)(ino >> (k * 8));
+    for (int k = 0; k < 8; k++) pb[8 + k] = (uint8_t)(off >> (k * 8));
+    pb[16] = (uint8_t)(reclen & 0xFF);
+    pb[17] = (uint8_t)((reclen >> 8) & 0xFF);
+    pb[18] = dtype;
+    for (int n = 0; n < nl; n++) pb[19 + n] = (uint8_t)nm[n];
+    pb[19 + nl] = 0;
+    used += reclen;
+    *cursor = q + 1u;
+  }
+  return used;
+}
+
+int l_pty_read(struct file *f, void *buf, int size) {
+  if (!f || f->type != FILE_TYPE_PTY) return -EBADF;
+  if ((f->open_flags & 3u) == 1u) return -EBADF;
+  if (size < 0) return -EINVAL;
+  if (size == 0) return 0;
+  int slot = f->pty.slot;
+  if (slot < 0 || slot >= L_PTY_MAX) return -EBADF;
+  pty_init_once();
+  struct l_pty *pt = &g_ptys[slot];
+  struct process *cur = current_process();
+  if (cur && cur->as && !l_user_ok(cur, (uint64_t)(uintptr_t)buf, (uint64_t)size, 1))
+    return -EFAULT;
+
+  for (;;) {
+    uint64_t seen = poll_seq_snapshot();
+    uint8_t kbuf[512];
+    int got = 0;
+    int eof = 0;
+    int canon = 0;
+
+    spinlock_acquire(&pt->lock);
+    if (!pt->active) {
+      spinlock_release(&pt->lock);
+      return -EIO;
+    }
+    int want = size < (int)sizeof(kbuf) ? size : (int)sizeof(kbuf);
+    if (f->pty.is_master) {
+      while (got < want && pt->s2m_count > 0) {
+        uint8_t b = 0;
+        (void)pty_ring_pop(pt->s2m_buf, &pt->s2m_head, &pt->s2m_count, &b);
+        kbuf[got++] = b;
+      }
+      if (got > 0) {
+        pt->rx_gen++;
+        pt->tx_gen++;
+      } else if (pt->slave_ever_opened && pt->slave_refs == 0) {
+        eof = 1;
+      }
+    } else {
+      canon = (pt->termios.c_lflag & L_ICANON) != 0;
+      if (pt->m2s_count > 0) {
+        while (got < want && pt->m2s_count > 0) {
+          uint8_t b = 0;
+          (void)pty_ring_pop(pt->m2s_buf, &pt->m2s_head, &pt->m2s_count, &b);
+          kbuf[got++] = b;
+          if (canon && (b == '\n' ||
+                        (pt->termios.c_cc[L_VEOL] && b == pt->termios.c_cc[L_VEOL])))
+            break;
+        }
+        pt->rx_gen++;
+        pt->tx_gen++;
+      } else if (pt->eof_pending > 0) {
+        pt->eof_pending--;
+        eof = 1;
+      } else if (pt->master_refs == 0) {
+        eof = 1;
+      }
+    }
+    spinlock_release(&pt->lock);
+
+    if (got > 0) {
+      if (pty_copy_out(cur, buf, 0, kbuf, got) != 0) return -EFAULT;
+      poll_notify_obj(pt);
+      return got;
+    }
+    if (eof) return 0;
+    if (f->open_flags & L_O_NONBLOCK) return -EAGAIN;
+    if (!cur) return -EAGAIN;
+
+    uint64_t pf = spinlock_acquire_irqsave(&proc_lock);
+    if (linux_compat_sig_deliverable(cur)) {
+      spinlock_release_irqrestore(&proc_lock, pf);
+      return -EINTR;
+    }
+    if (!process_park_ok_locked(cur)) {
+      spinlock_release_irqrestore(&proc_lock, pf);
+      return -EINTR;
+    }
+    if (poll_park_bloom_locked(cur, seen, 1ull << poll_key_bit(pt))) {
+      spinlock_release_irqrestore(&proc_lock, pf);
+      continue;
+    }
+    proc_set_deadline_us(cur, timer_get_us() + 250000);
+    cur->state = PROC_STATE_BLOCKED;
+    spinlock_release_irqrestore(&proc_lock, pf);
+    return -2;
+  }
+}
+
+int l_pty_write(struct file *f, const void *buf, int size) {
+  if (!f || f->type != FILE_TYPE_PTY) return -EBADF;
+  if ((f->open_flags & 3u) == 0u) return -EBADF;
+  if (size < 0) return -EINVAL;
+  if (size == 0) return 0;
+  int slot = f->pty.slot;
+  if (slot < 0 || slot >= L_PTY_MAX) return -EBADF;
+  pty_init_once();
+  struct l_pty *pt = &g_ptys[slot];
+  struct process *cur = current_process();
+  if (cur && cur->as && !l_user_ok(cur, (uint64_t)(uintptr_t)buf, (uint64_t)size, 0))
+    return -EFAULT;
+
+  int total = 0;
+  for (;;) {
+    uint64_t seen = poll_seq_snapshot();
+    uint8_t kbuf[512];
+    int chunk = (size - total) < (int)sizeof(kbuf) ? (size - total) : (int)sizeof(kbuf);
+    if (pty_copy_in(cur, kbuf, buf, total, chunk) != 0)
+      return total > 0 ? total : -EFAULT;
+
+    int accepted = 0;
+    int peer_err = 0;
+    int pending_sig = 0;
+    int sig_pgid = 0;
+
+    spinlock_acquire(&pt->lock);
+    if (!pt->active) {
+      spinlock_release(&pt->lock);
+      return total > 0 ? total : -EIO;
+    }
+    if (f->pty.is_master) {
+      if (pt->slave_ever_opened && pt->slave_refs == 0) {
+        peer_err = -EIO;
+      } else {
+        for (int i = 0; i < chunk; i++) {
+          uint8_t c = kbuf[i];
+          if ((pt->termios.c_iflag & L_ICRNL) && c == '\r') c = '\n';
+          if (pt->termios.c_lflag & L_ISIG) {
+            int s = 0;
+            if (pt->termios.c_cc[L_VINTR] && c == pt->termios.c_cc[L_VINTR]) s = L_SIGINT;
+            else if (pt->termios.c_cc[L_VQUIT] && c == pt->termios.c_cc[L_VQUIT]) s = 3;
+            else if (pt->termios.c_cc[L_VSUSP] && c == pt->termios.c_cc[L_VSUSP]) s = 20;
+            if (s) {
+              if (!(pt->termios.c_lflag & L_NOFLSH)) {
+                pt->canon_len = 0;
+                pt->m2s_head = pt->m2s_tail = pt->m2s_count = 0;
+              }
+              pending_sig = s;
+              sig_pgid = pt->pgid;
+              accepted++;
+              continue;
+            }
+          }
+          if (pt->termios.c_lflag & L_ICANON) {
+            if (c != 0 && (c == pt->termios.c_cc[L_VERASE] || c == '\b')) {
+              if (pt->canon_len > 0) {
+                pt->canon_len--;
+                if ((pt->termios.c_lflag & (L_ECHO | L_ECHOE)) == (L_ECHO | L_ECHOE)) {
+                  pty_s2m_emit_opost(pt, '\b');
+                  pty_s2m_emit_opost(pt, ' ');
+                  pty_s2m_emit_opost(pt, '\b');
+                }
+              }
+              accepted++;
+              continue;
+            }
+            if (c != 0 && c == pt->termios.c_cc[L_VKILL]) {
+              pt->canon_len = 0;
+              if ((pt->termios.c_lflag & (L_ECHO | L_ECHOK)) == (L_ECHO | L_ECHOK))
+                pty_s2m_emit_opost(pt, '\n');
+              accepted++;
+              continue;
+            }
+            if (c != 0 && c == pt->termios.c_cc[L_VEOF]) {
+              if (pt->canon_len == 0) pt->eof_pending++;
+              else pty_flush_canon_locked(pt);
+              accepted++;
+              continue;
+            }
+            if (pt->canon_len >= L_PTY_CANON_MAX && pt->m2s_count >= L_PTY_BUF_SIZE)
+              break;
+            if (pt->canon_len < L_PTY_CANON_MAX) pt->canon_buf[pt->canon_len++] = c;
+            if (pt->termios.c_lflag & L_ECHO) pty_s2m_emit_opost(pt, c);
+            if (c == '\n' ||
+                (pt->termios.c_cc[L_VEOL] && c == pt->termios.c_cc[L_VEOL]) ||
+                pt->canon_len >= L_PTY_CANON_MAX) {
+              pty_flush_canon_locked(pt);
+            }
+            accepted++;
+          } else {
+            if (pt->m2s_count >= L_PTY_BUF_SIZE) break;
+            (void)pty_ring_push(pt->m2s_buf, &pt->m2s_tail, &pt->m2s_count, c);
+            if (pt->termios.c_lflag & L_ECHO) pty_s2m_emit_opost(pt, c);
+            accepted++;
+          }
+        }
+        if (accepted > 0) {
+          pt->rx_gen++;
+          pt->tx_gen++;
+        }
+      }
+    } else {
+      if (pt->master_refs == 0) {
+        peer_err = -EIO;
+      } else {
+        int onlcr = (pt->termios.c_oflag & (L_OPOST | L_ONLCR)) == (L_OPOST | L_ONLCR);
+        for (int i = 0; i < chunk; i++) {
+          uint8_t c = kbuf[i];
+          if (onlcr && c == '\n') {
+            if (L_PTY_BUF_SIZE - pt->s2m_count < 2u) break;
+            (void)pty_ring_push(pt->s2m_buf, &pt->s2m_tail, &pt->s2m_count, '\r');
+            (void)pty_ring_push(pt->s2m_buf, &pt->s2m_tail, &pt->s2m_count, '\n');
+          } else {
+            if (pt->s2m_count >= L_PTY_BUF_SIZE) break;
+            (void)pty_ring_push(pt->s2m_buf, &pt->s2m_tail, &pt->s2m_count, c);
+          }
+          accepted++;
+        }
+        if (accepted > 0) {
+          pt->rx_gen++;
+          pt->tx_gen++;
+        }
+      }
+    }
+    spinlock_release(&pt->lock);
+
+    if (pending_sig && sig_pgid > 0) (void)process_signal(sig_pgid, pending_sig);
+    if (accepted > 0) {
+      total += accepted;
+      poll_notify_obj(pt);
+      if (total == size || accepted < chunk) return total;
+      continue;
+    }
+    if (total > 0) return total;
+    if (peer_err) return peer_err;
+    if (f->open_flags & L_O_NONBLOCK) return -EAGAIN;
+    if (!cur) return -EAGAIN;
+
+    uint64_t pf = spinlock_acquire_irqsave(&proc_lock);
+    if (linux_compat_sig_deliverable(cur)) {
+      spinlock_release_irqrestore(&proc_lock, pf);
+      return -EINTR;
+    }
+    if (!process_park_ok_locked(cur)) {
+      spinlock_release_irqrestore(&proc_lock, pf);
+      return -EINTR;
+    }
+    if (poll_park_bloom_locked(cur, seen, 1ull << poll_key_bit(pt))) {
+      spinlock_release_irqrestore(&proc_lock, pf);
+      continue;
+    }
+    proc_set_deadline_us(cur, timer_get_us() + 250000);
+    cur->state = PROC_STATE_BLOCKED;
+    spinlock_release_irqrestore(&proc_lock, pf);
+    return -2;
+  }
+}
+
+int l_pty_ioctl_file(struct process *p, struct file *f, uint32_t req,
+                     uint64_t arg, int *handled) {
+  *handled = 1;
+  if (!f || f->type != FILE_TYPE_PTY) {
+    *handled = 0;
+    return -ENOTTY;
+  }
+  int slot = f->pty.slot;
+  if (slot < 0 || slot >= L_PTY_MAX) return -EBADF;
+  pty_init_once();
+  struct l_pty *pt = &g_ptys[slot];
+  struct process *grp = process_group(p);
+  int gpid = grp ? grp->pid : (p ? p->pid : 0);
+
+  switch (req) {
+  case L_TCGETS: {
+    if (!arg) return -EFAULT;
+    struct l_k_termios t;
+    spinlock_acquire(&pt->lock);
+    for (unsigned i = 0; i < sizeof(t); i++)
+      ((uint8_t *)&t)[i] = ((const uint8_t *)&pt->termios)[i];
+    spinlock_release(&pt->lock);
+    return pty_copy_out(p, (void *)(uintptr_t)arg, 0, &t, (int)sizeof(t));
+  }
+  case L_TCGETS2: {
+    if (!arg) return -EFAULT;
+    struct l_k_termios2 t2;
+    spinlock_acquire(&pt->lock);
+    t2 = pt->termios;
+    spinlock_release(&pt->lock);
+    return pty_copy_out(p, (void *)(uintptr_t)arg, 0, &t2, (int)sizeof(t2));
+  }
+  case L_TCSETS:
+  case L_TCSETSW:
+  case L_TCSETSF: {
+    if (!arg) return -EFAULT;
+    struct l_k_termios t;
+    if (pty_copy_in(p, &t, (const void *)(uintptr_t)arg, 0, (int)sizeof(t)) != 0)
+      return -EFAULT;
+    int woke = 0;
+    spinlock_acquire(&pt->lock);
+    uint32_t was_canon = pt->termios.c_lflag & L_ICANON;
+    for (unsigned i = 0; i < sizeof(t); i++)
+      ((uint8_t *)&pt->termios)[i] = ((const uint8_t *)&t)[i];
+    if (req == L_TCSETSF) {
+      pt->m2s_head = pt->m2s_tail = pt->m2s_count = 0;
+      pt->canon_len = 0;
+      pt->eof_pending = 0;
+      woke = 1;
+    } else if (was_canon && !(pt->termios.c_lflag & L_ICANON) && pt->canon_len > 0) {
+      pty_flush_canon_locked(pt);
+      pt->rx_gen++;
+      woke = 1;
+    }
+    spinlock_release(&pt->lock);
+    if (woke) poll_notify_obj(pt);
+    return 0;
+  }
+  case L_TCSETS2:
+  case L_TCSETSW2:
+  case L_TCSETSF2: {
+    if (!arg) return -EFAULT;
+    struct l_k_termios2 t2;
+    if (pty_copy_in(p, &t2, (const void *)(uintptr_t)arg, 0, (int)sizeof(t2)) != 0)
+      return -EFAULT;
+    int woke = 0;
+    spinlock_acquire(&pt->lock);
+    uint32_t was_canon = pt->termios.c_lflag & L_ICANON;
+    pt->termios = t2;
+    if (req == L_TCSETSF2) {
+      pt->m2s_head = pt->m2s_tail = pt->m2s_count = 0;
+      pt->canon_len = 0;
+      pt->eof_pending = 0;
+      woke = 1;
+    } else if (was_canon && !(pt->termios.c_lflag & L_ICANON) && pt->canon_len > 0) {
+      pty_flush_canon_locked(pt);
+      pt->rx_gen++;
+      woke = 1;
+    }
+    spinlock_release(&pt->lock);
+    if (woke) poll_notify_obj(pt);
+    return 0;
+  }
+  case L_TCFLSH: {
+    int q = (int)(int64_t)arg;
+    if (q < 0 || q > 2) return -EINVAL;
+    spinlock_acquire(&pt->lock);
+    if (q == 0 || q == 2) {
+      pt->m2s_head = pt->m2s_tail = pt->m2s_count = 0;
+      pt->canon_len = 0;
+      pt->eof_pending = 0;
+    }
+    if (q == 1 || q == 2) {
+      pt->s2m_head = pt->s2m_tail = pt->s2m_count = 0;
+    }
+    pt->rx_gen++;
+    pt->tx_gen++;
+    spinlock_release(&pt->lock);
+    poll_notify_obj(pt);
+    return 0;
+  }
+  case L_TIOCGWINSZ: {
+    if (!arg) return -EFAULT;
+    struct l_k_winsize ws;
+    spinlock_acquire(&pt->lock);
+    ws = pt->winsize;
+    spinlock_release(&pt->lock);
+    return pty_copy_out(p, (void *)(uintptr_t)arg, 0, &ws, (int)sizeof(ws));
+  }
+  case L_TIOCSWINSZ: {
+    if (!arg) return -EFAULT;
+    struct l_k_winsize ws;
+    if (pty_copy_in(p, &ws, (const void *)(uintptr_t)arg, 0, (int)sizeof(ws)) != 0)
+      return -EFAULT;
+    int changed = 0, pg = 0;
+    spinlock_acquire(&pt->lock);
+    if (ws.ws_row != pt->winsize.ws_row || ws.ws_col != pt->winsize.ws_col)
+      changed = 1;
+    pt->winsize = ws;
+    pg = pt->pgid;
+    spinlock_release(&pt->lock);
+    if (changed && pg > 0) (void)process_signal(pg, L_SIGWINCH);
+    return 0;
+  }
+  case L_TIOCGPTN: {
+    if (!f->pty.is_master) return -ENOTTY;
+    if (!arg) return -EFAULT;
+    uint32_t n = (uint32_t)slot;
+    return pty_copy_out(p, (void *)(uintptr_t)arg, 0, &n, (int)sizeof(n));
+  }
+  case L_TIOCSPTLCK: {
+    if (!f->pty.is_master) return -ENOTTY;
+    if (!arg) return -EFAULT;
+    int32_t v = 0;
+    if (pty_copy_in(p, &v, (const void *)(uintptr_t)arg, 0, (int)sizeof(v)) != 0)
+      return -EFAULT;
+    spinlock_acquire(&pt->lock);
+    pt->locked = (v != 0) ? 1 : 0;
+    spinlock_release(&pt->lock);
+    return 0;
+  }
+  case L_TIOCGPTLCK: {
+    if (!f->pty.is_master) return -ENOTTY;
+    if (!arg) return -EFAULT;
+    int32_t v = 0;
+    spinlock_acquire(&pt->lock);
+    v = pt->locked;
+    spinlock_release(&pt->lock);
+    return pty_copy_out(p, (void *)(uintptr_t)arg, 0, &v, (int)sizeof(v));
+  }
+  case L_TIOCGPTPEER: {
+    if (!f->pty.is_master) return -ENOTTY;
+    uint32_t oflags = (uint32_t)arg;
+    char spath[VFS_PATH_MAX];
+    pty_set_path_pts(spath, (int)sizeof(spath), slot);
+    int kflags = l_open_flags_to_kernel((int)(oflags & ~(uint32_t)L_O_CLOEXEC));
+    int sfd = file_open_mode(p, spath, kflags, 0620);
+    if (sfd >= 0 && (oflags & (uint32_t)L_O_CLOEXEC))
+      (void)file_fcntl(p, sfd, K_F_SETFD, K_FD_CLOEXEC);
+    return sfd;
+  }
+  case L_TIOCSCTTY: {
+    spinlock_acquire(&pt->lock);
+    pt->session_pid = gpid;
+    if (pt->pgid == 0) pt->pgid = gpid;
+    spinlock_release(&pt->lock);
+    return 0;
+  }
+  case L_TIOCNOTTY: {
+    spinlock_acquire(&pt->lock);
+    if (pt->session_pid == gpid) pt->session_pid = 0;
+    spinlock_release(&pt->lock);
+    return 0;
+  }
+  case L_TIOCGPGRP: {
+    if (!arg) return -EFAULT;
+    int32_t pg = 0;
+    spinlock_acquire(&pt->lock);
+    pg = (int32_t)pt->pgid;
+    spinlock_release(&pt->lock);
+    return pty_copy_out(p, (void *)(uintptr_t)arg, 0, &pg, (int)sizeof(pg));
+  }
+  case L_TIOCSPGRP: {
+    if (!arg) return -EFAULT;
+    int32_t pg = 0;
+    if (pty_copy_in(p, &pg, (const void *)(uintptr_t)arg, 0, (int)sizeof(pg)) != 0)
+      return -EFAULT;
+    if (pg < 0) return -EINVAL;
+    spinlock_acquire(&pt->lock);
+    pt->pgid = pg;
+    spinlock_release(&pt->lock);
+    return 0;
+  }
+  case L_TIOCOUTQ: {
+    if (!arg) return -EFAULT;
+    int32_t outq = 0;
+    spinlock_acquire(&pt->lock);
+    outq = (int32_t)(f->pty.is_master ? pt->m2s_count : pt->s2m_count);
+    spinlock_release(&pt->lock);
+    return pty_copy_out(p, (void *)(uintptr_t)arg, 0, &outq, (int)sizeof(outq));
+  }
+  default:
+    return -ENOTTY;
+  }
+}
+
+int l_pty_chown_file(struct process *p, struct file *f, uint32_t uid,
+                     uint32_t gid) {
+  if (!f || f->type != FILE_TYPE_PTY ||
+      f->pty.slot < 0 || f->pty.slot >= L_PTY_MAX)
+    return -ENOTTY;
+  pty_init_once();
+  uint32_t euid = 0, egid = 0;
+  if (linux_cred_get_ids) linux_cred_get_ids(p, &euid, &egid);
+  if (euid != 0 &&
+      ((uid != 0xFFFFFFFFu && uid != euid) ||
+       (gid != 0xFFFFFFFFu && gid != egid && gid != 5u)))
+    return -EPERM;
+  struct l_pty *pt = &g_ptys[f->pty.slot];
+  spinlock_acquire(&pt->lock);
+  if (uid != 0xFFFFFFFFu) pt->uid = uid;
+  if (gid != 0xFFFFFFFFu) pt->gid = gid;
+  spinlock_release(&pt->lock);
+  return 0;
+}
+
+extern int file_pty_ioctl(struct process *p, int fd, uint32_t req,
+                          uint64_t arg, int *handled);
+extern int file_pty_chown(struct process *p, int fd, uint32_t uid, uint32_t gid);
+extern void file_pty_probe(struct process *p, int fd, int *r, int *w, int *e,
+                           int *hup);
+
 /* ---- ioctl / fcntl ------------------------------------------------------ */
 
 /* ioctl(16).  The honest subset for this surface: the fd-flag requests
@@ -1360,7 +2385,18 @@ static int l_fd_ioctl(struct process *p, struct trap_frame *tf) {
     int r = l_copy_to_user(p, arg, &n, sizeof n);
     return l_ret(tf, r != 0 ? r : 0);
   }
-  if (req == L_TCGETS || req == L_TCSETS || req == L_TIOCGWINSZ)
+  if (file_fd_type(p, fd) == (int)FILE_TYPE_PTY) {
+    int handled = 0;
+    int pr = file_pty_ioctl(p, fd, req, arg, &handled);
+    if (handled) return l_ret(tf, pr);
+  }
+  if (req == L_TCGETS || req == L_TCSETS || req == L_TCSETSW ||
+      req == L_TCSETSF || req == L_TCGETS2 || req == L_TCSETS2 ||
+      req == L_TCSETSW2 || req == L_TCSETSF2 || req == L_TCFLSH ||
+      req == L_TIOCGWINSZ || req == L_TIOCSWINSZ || req == L_TIOCSCTTY ||
+      req == L_TIOCNOTTY || req == L_TIOCGPGRP || req == L_TIOCSPGRP ||
+      req == L_TIOCGPTN || req == L_TIOCSPTLCK || req == L_TIOCGPTLCK ||
+      req == L_TIOCGPTPEER)
     return l_ret(tf, -ENOTTY);
   /* C2-ntsync (docs/cp-ntsync.md): /dev/ntsync and its objects.  The driver
      answers (tf->regs[0]) or parks a wait with the -2 convention itself. */
@@ -1810,6 +2846,9 @@ static int l_fd_fchown(struct process *p, struct trap_frame *tf) {
   int fd = (int)l_argi(tf, 0);
   uint32_t uid = (uint32_t)l_arg(tf, 1);
   uint32_t gid = (uint32_t)l_arg(tf, 2);
+  if (file_fd_type(p, fd) == (int)FILE_TYPE_PTY) {
+    return l_ret(tf, file_pty_chown(p, fd, uid, gid));
+  }
   if ((uid != 0xFFFFFFFFu && uid != 0) ||
       (gid != 0xFFFFFFFFu && gid != 0))
     return l_ret(tf, -EPERM);
@@ -2102,7 +3141,7 @@ static int l_fd_is_dir_type(int ft) {
   return ft == FILE_TYPE_EXT2DIR || ft == FILE_TYPE_TMPFSDIR ||
          ft == FILE_TYPE_FAT16DIR || ft == FILE_TYPE_NFSDIR ||
          ft == FILE_TYPE_PROCFD || ft == FILE_TYPE_PROCTASK ||
-         ft == FILE_TYPE_DRIDIR;
+         ft == FILE_TYPE_DRIDIR || ft == FILE_TYPE_PTSDIR;
 }
 
 static int l_fd_sync_file_range(struct process *p, struct trap_frame *tf) {
@@ -2932,3 +3971,212 @@ const struct l_sysent l_tab_fd[] = { {L_SYS_fsync, l_fd_fsync, "fsync"},
   {L_SYS_inotify_rm_watch, l_fd_inotify_rm_watch, "inotify_rm_watch"},
   L_SYSENT_END
 };
+
+#if KERNEL_MODE_UNIT_TEST && defined(__x86_64__)
+#include "unit_test.h"
+#include "vm.h"
+
+static void l_fd_test_set_arg(struct trap_frame *tf, int i, uint64_t v) {
+  static const int x64_idx[6] = {5, 4, 3, 9, 7, 8};
+  tf->regs[x64_idx[i]] = v;
+}
+
+void linux_compat_pty_test_suite(void) {
+  tests_run++;
+  uart_puts("  Running linux_compat_pty_test_suite...\n");
+
+  int old_pid = cpu_current_pids[0];
+  int pid = process_create();
+  ASSERT(pid > 0);
+  struct process *p = process_get_pcb(pid);
+  ASSERT(p != 0);
+  p->is_kernel_process = 1;
+  p->state = PROC_STATE_RUNNING;
+  p->abi_flags |= PROC_FLAG_LINUX_ABI;
+  p->as = vm_as_create((uint64_t)pid);
+  ASSERT(p->as != 0);
+  set_current_process_pid(0, pid);
+
+  int64_t ubase = vm_mmap(p, 0, 4096, VM_PROT_READ | VM_PROT_WRITE,
+                          VM_MAP_PRIVATE | VM_MAP_ANONYMOUS, -1, 0);
+  ASSERT(ubase > 0);
+  uint64_t u_arg = (uint64_t)ubase;
+  uint32_t fault_in = 0;
+  EXPECT_EQ(l_copy_to_user(p, u_arg, &fault_in, sizeof(fault_in)), 0);
+  uint64_t frames_before = frame_free_count();
+
+  /* Open /dev/ptmx master. */
+  int mfd = file_open_mode(p, "/dev/ptmx", 2 | L_O_NONBLOCK, 0);
+  ASSERT(mfd >= 0);
+  EXPECT_EQ(file_fd_type(p, mfd), (int)FILE_TYPE_PTY);
+
+  struct k_stat st;
+  int err = 0;
+  EXPECT_EQ(file_stat_path(p, "/dev/ptmx", &st, &err), 0);
+  EXPECT_EQ((st.st_mode & L_S_IFMT), (unsigned int)L_S_IFCHR);
+  EXPECT_EQ((unsigned int)st.st_rdev, ((5u << 8) | 2u));
+
+  /* TIOCGPTN -> slot index. */
+  struct trap_frame tf;
+  for (unsigned i = 0; i < sizeof(tf); i++) ((uint8_t *)&tf)[i] = 0;
+  l_fd_test_set_arg(&tf, 0, (uint64_t)mfd);
+  l_fd_test_set_arg(&tf, 1, L_TIOCGPTN);
+  l_fd_test_set_arg(&tf, 2, u_arg);
+  EXPECT_EQ(l_fd_ioctl(p, &tf), 1);
+  EXPECT_EQ((int)tf.regs[0], 0);
+  uint32_t ptn = 999u;
+  EXPECT_EQ(l_copy_from_user(p, &ptn, u_arg, sizeof(ptn)), 0);
+  ASSERT(ptn < (uint32_t)L_PTY_MAX);
+
+  /* Locked slave refuses open with -EIO. */
+  char spath[32];
+  pty_set_path_pts(spath, (int)sizeof(spath), (int)ptn);
+  EXPECT_EQ(file_open_mode(p, spath, 2 | L_O_NONBLOCK, 0), -EIO);
+
+  /* TIOCGPTLCK == 1, TIOCSPTLCK(0), TIOCGPTLCK == 0. */
+  int32_t lck = -1;
+  l_fd_test_set_arg(&tf, 0, (uint64_t)mfd);
+  l_fd_test_set_arg(&tf, 1, L_TIOCGPTLCK);
+  l_fd_test_set_arg(&tf, 2, u_arg);
+  EXPECT_EQ(l_fd_ioctl(p, &tf), 1);
+  EXPECT_EQ((int)tf.regs[0], 0);
+  EXPECT_EQ(l_copy_from_user(p, &lck, u_arg, sizeof(lck)), 0);
+  EXPECT_EQ(lck, 1);
+
+  lck = 0;
+  EXPECT_EQ(l_copy_to_user(p, u_arg, &lck, sizeof(lck)), 0);
+  l_fd_test_set_arg(&tf, 0, (uint64_t)mfd);
+  l_fd_test_set_arg(&tf, 1, L_TIOCSPTLCK);
+  l_fd_test_set_arg(&tf, 2, u_arg);
+  EXPECT_EQ(l_fd_ioctl(p, &tf), 1);
+  EXPECT_EQ((int)tf.regs[0], 0);
+
+  /* Open slave /dev/pts/<N> and check stat + /dev/pts readdir. */
+  int sfd = file_open_mode(p, spath, 2 | L_O_NONBLOCK, 0);
+  ASSERT(sfd >= 0);
+  EXPECT_EQ(file_fd_type(p, sfd), (int)FILE_TYPE_PTY);
+
+  struct k_stat st_s, st_p;
+  EXPECT_EQ(file_stat_fd(p, sfd, &st_s, &err), 0);
+  EXPECT_EQ(file_stat_path(p, spath, &st_p, &err), 0);
+  EXPECT_EQ((st_s.st_mode & L_S_IFMT), (unsigned int)L_S_IFCHR);
+  EXPECT_EQ((unsigned int)st_s.st_rdev, ((136u << 8) | ptn));
+  EXPECT_EQ(st_s.st_rdev, st_p.st_rdev);
+  EXPECT_EQ(st_s.st_ino, st_p.st_ino);
+
+  int dfd = file_open_mode(p, "/dev/pts", 0, 0);
+  ASSERT(dfd >= 0);
+  EXPECT_EQ(file_fd_type(p, dfd), (int)FILE_TYPE_PTSDIR);
+  uint8_t dbuf[512];
+  int dn = file_getdents64(p, dfd, dbuf, (int)sizeof(dbuf));
+  ASSERT(dn > 0);
+  int found_ptn = 0;
+  char expected_nm[8];
+  if (ptn >= 10) {
+    expected_nm[0] = (char)('0' + ptn / 10u);
+    expected_nm[1] = (char)('0' + ptn % 10u);
+    expected_nm[2] = '\0';
+  } else {
+    expected_nm[0] = (char)('0' + ptn);
+    expected_nm[1] = '\0';
+  }
+  for (int off = 0; off < dn;) {
+    uint16_t rl = (uint16_t)dbuf[off + 16] | ((uint16_t)dbuf[off + 17] << 8);
+    if (rl == 0) break;
+    const char *nm = (const char *)&dbuf[off + 19];
+    int eq = 1;
+    for (int k = 0; nm[k] || expected_nm[k]; k++) {
+      if (nm[k] != expected_nm[k]) { eq = 0; break; }
+    }
+    if (eq && dbuf[off + 18] == 2) found_ptn = 1;
+    off += rl;
+  }
+  EXPECT_EQ(found_ptn, 1);
+  file_close(p, dfd);
+
+  /* TCGETS on non-PTY returns -ENOTTY. */
+  int nfd = file_open_mode(p, "/dev/null", 2, 0);
+  ASSERT(nfd >= 0);
+  l_fd_test_set_arg(&tf, 0, (uint64_t)nfd);
+  l_fd_test_set_arg(&tf, 1, L_TCGETS);
+  l_fd_test_set_arg(&tf, 2, u_arg);
+  EXPECT_EQ(l_fd_ioctl(p, &tf), 1);
+  EXPECT_EQ((int64_t)tf.regs[0], -ENOTTY);
+  file_close(p, nfd);
+
+  /* TCGETS + TIOCGWINSZ/SWINSZ + TIOCSCTTY/SPGRP/GPGRP on slave. */
+  struct l_k_termios kt;
+  l_fd_test_set_arg(&tf, 0, (uint64_t)sfd);
+  l_fd_test_set_arg(&tf, 1, L_TCGETS);
+  l_fd_test_set_arg(&tf, 2, u_arg);
+  EXPECT_EQ(l_fd_ioctl(p, &tf), 1);
+  EXPECT_EQ((int)tf.regs[0], 0);
+  EXPECT_EQ(l_copy_from_user(p, &kt, u_arg, sizeof(kt)), 0);
+  EXPECT_EQ((kt.c_oflag & (L_OPOST | L_ONLCR)), (L_OPOST | L_ONLCR));
+  EXPECT_EQ((kt.c_lflag & L_ICANON), L_ICANON);
+
+  struct l_k_winsize ws = {40, 120, 960, 640};
+  EXPECT_EQ(l_copy_to_user(p, u_arg, &ws, sizeof(ws)), 0);
+  l_fd_test_set_arg(&tf, 0, (uint64_t)mfd);
+  l_fd_test_set_arg(&tf, 1, L_TIOCSWINSZ);
+  l_fd_test_set_arg(&tf, 2, u_arg);
+  EXPECT_EQ(l_fd_ioctl(p, &tf), 1);
+  EXPECT_EQ((int)tf.regs[0], 0);
+  struct l_k_winsize ws_got;
+  for (unsigned i = 0; i < sizeof(ws_got); i++) ((uint8_t *)&ws_got)[i] = 0;
+  l_fd_test_set_arg(&tf, 0, (uint64_t)sfd);
+  l_fd_test_set_arg(&tf, 1, L_TIOCGWINSZ);
+  l_fd_test_set_arg(&tf, 2, u_arg);
+  EXPECT_EQ(l_fd_ioctl(p, &tf), 1);
+  EXPECT_EQ(l_copy_from_user(p, &ws_got, u_arg, sizeof(ws_got)), 0);
+  EXPECT_EQ((int)ws_got.ws_row, 40);
+  EXPECT_EQ((int)ws_got.ws_col, 120);
+
+  /* OPOST|ONLCR: slave write "hi\n" -> master reads "hi\r\n". */
+  EXPECT_EQ(l_copy_to_user(p, u_arg, "hi\n", 3), 0);
+  EXPECT_EQ(file_write(p, sfd, (const void *)(uintptr_t)u_arg, 3, 0), 3);
+  EXPECT_EQ(file_available(p, mfd), 4);
+  char rbuf[32];
+  for (int i = 0; i < (int)sizeof(rbuf); i++) rbuf[i] = 0;
+  EXPECT_EQ(file_read(p, mfd, (void *)(uintptr_t)u_arg, 16, 0), 4);
+  EXPECT_EQ(l_copy_from_user(p, rbuf, u_arg, 4), 0);
+  EXPECT_EQ(rbuf[0], 'h');
+  EXPECT_EQ(rbuf[1], 'i');
+  EXPECT_EQ(rbuf[2], '\r');
+  EXPECT_EQ(rbuf[3], '\n');
+
+  /* ICANON + ECHO: partial "ab" buffered until '\n'. */
+  EXPECT_EQ(l_copy_to_user(p, u_arg, "ab", 2), 0);
+  EXPECT_EQ(file_write(p, mfd, (const void *)(uintptr_t)u_arg, 2, 0), 2);
+  EXPECT_EQ(file_read(p, sfd, (void *)(uintptr_t)u_arg, 16, 0), -EAGAIN);
+  EXPECT_EQ(l_copy_to_user(p, u_arg, "\n", 1), 0);
+  EXPECT_EQ(file_write(p, mfd, (const void *)(uintptr_t)u_arg, 1, 0), 1);
+  EXPECT_EQ(file_read(p, sfd, (void *)(uintptr_t)u_arg, 16, 0), 3);
+  EXPECT_EQ(l_copy_from_user(p, rbuf, u_arg, 3), 0);
+  EXPECT_EQ(rbuf[0], 'a');
+  EXPECT_EQ(rbuf[1], 'b');
+  EXPECT_EQ(rbuf[2], '\n');
+  /* Master saw echo "ab\r\n". */
+  EXPECT_EQ(file_read(p, mfd, (void *)(uintptr_t)u_arg, 16, 0), 4);
+
+  /* dup(mfd) keeps master alive; closing last master triggers POLLHUP/EOF on slave. */
+  int mfd2 = file_dup(p, mfd);
+  ASSERT(mfd2 >= 0);
+  file_close(p, mfd);
+  EXPECT_EQ(file_read(p, sfd, (void *)(uintptr_t)u_arg, 16, 0), -EAGAIN);
+  file_close(p, mfd2);
+  int pr = 0, pw = 0, pe = 0, phup = 0;
+  file_pty_probe(p, sfd, &pr, &pw, &pe, &phup);
+  EXPECT_EQ(phup, 1);
+  EXPECT_EQ(file_read(p, sfd, (void *)(uintptr_t)u_arg, 16, 0), 0);
+
+  file_close(p, sfd);
+  EXPECT_EQ(frame_free_count(), frames_before);
+
+  struct addr_space *as = p->as;
+  p->as = 0;
+  vm_as_teardown(as);
+  set_current_process_pid(0, old_pid);
+  p->state = PROC_STATE_FREE;
+}
+#endif

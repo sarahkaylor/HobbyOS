@@ -12,11 +12,13 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "linux_syscall.h"
 
 #ifdef __linux__
 #include <linux/filter.h>
 #include <linux/sched.h>
 #include <linux/sched/types.h>
+#include <linux/termios.h>
 #include <netinet/in.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -144,9 +146,55 @@ static void test_subreaper_reparenting_model(void) {
   printf("[PASS] test_subreaper_reparenting_model\n");
 }
 
+static void test_pty_abi_and_line_discipline(void) {
+  struct {
+    uint32_t c_iflag, c_oflag, c_cflag, c_lflag;
+    uint8_t c_line;
+    uint8_t c_cc[19];
+  } ktermios;
+  struct {
+    uint32_t c_iflag, c_oflag, c_cflag, c_lflag;
+    uint8_t c_line;
+    uint8_t c_cc[19];
+    uint32_t c_ispeed, c_ospeed;
+  } ktermios2;
+  struct {
+    uint16_t ws_row, ws_col, ws_xpixel, ws_ypixel;
+  } kwinsize;
+  assert(sizeof(ktermios) == 36);
+  assert(sizeof(ktermios2) == 44);
+  assert(sizeof(kwinsize) == 8);
+  assert(L_TCGETS == 0x5401u);
+  assert(L_TCSETS == 0x5402u);
+  assert(L_TIOCGWINSZ == 0x5413u);
+#ifdef __linux__
+  /* Verify Linux kernel PTY ioctl & termios UAPI values on Linux hosts. */
+  assert(sizeof(struct termios) == 36);
+  assert(sizeof(struct termios2) == 44);
+  assert(sizeof(struct winsize) == 8);
+  assert((unsigned)TCGETS == 0x5401u);
+  assert((unsigned)TCSETS == 0x5402u);
+  assert((unsigned)TCSETSW == 0x5403u);
+  assert((unsigned)TCSETSF == 0x5404u);
+  assert((unsigned)TCGETS2 == 0x802C542Au);
+  assert((unsigned)TCSETS2 == 0x402C542Bu);
+  assert((unsigned)TIOCSCTTY == 0x540Eu);
+  assert((unsigned)TIOCGPGRP == 0x540Fu);
+  assert((unsigned)TIOCSPGRP == 0x5410u);
+  assert((unsigned)TIOCGWINSZ == 0x5413u);
+  assert((unsigned)TIOCSWINSZ == 0x5414u);
+  assert((unsigned)TIOCGPTN == 0x80045430u);
+  assert((unsigned)TIOCSPTLCK == 0x40045431u);
+  assert((unsigned)TIOCGPTLCK == 0x80045439u);
+  assert((unsigned)TIOCGPTPEER == 0x5441u);
+#endif
+  printf("[PASS] test_pty_abi_and_line_discipline\n");
+}
+
 int main(void) {
   test_linux_abi_parity();
   test_subreaper_reparenting_model();
+  test_pty_abi_and_line_discipline();
   printf("ALL linux_proc_net_test PASSED!\n");
   return 0;
 }

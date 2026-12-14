@@ -34,6 +34,37 @@
 #include "virtio_blk.h"
 #include "part.h"
 
+/* Linux PTY (/dev/ptmx + /dev/pts/N) handlers implemented in linux_compat_fd.c. */
+extern int l_pty_open_ptmx(struct file *f, struct process *cur, uint32_t flags);
+extern int l_pty_open_slave(struct file *f, struct process *cur, int pty_num,
+                            uint32_t flags);
+extern void l_pty_release(int slot, int is_master);
+extern int l_pty_read(struct file *f, void *buf, int size);
+extern int l_pty_write(struct file *f, const void *buf, int size);
+extern int l_pty_avail(struct file *f);
+extern const void *l_pty_poll_key(struct file *f);
+extern void l_pty_poll_probe(struct file *f, int *r, int *w, int *e, int *hup,
+                             uint32_t *rx_gen, uint32_t *tx_gen);
+extern int l_pty_stat_fd(struct file *f, struct k_stat *st, int *errp);
+extern int l_pty_stat_path(int pty_num, struct k_stat *st, int *errp);
+extern int l_pty_getdents64(uint32_t *cursor, void *ubuf, int bufsize);
+extern int l_pty_ioctl_file(struct process *p, struct file *f, uint32_t req,
+                            uint64_t arg, int *handled);
+extern int l_pty_chown_file(struct process *p, struct file *f, uint32_t uid,
+                            uint32_t gid);
+
+static int fs_parse_pts_num(const char *s) {
+  if (!s || s[0] < '0' || s[0] > '9') return -1;
+  if (s[0] == '0') return s[1] == '\0' ? 0 : -1;
+  unsigned v = 0;
+  for (int i = 0; s[i]; i++) {
+    if (s[i] < '0' || s[i] > '9') return -1;
+    v = v * 10u + (unsigned)(s[i] - '0');
+    if (v >= 32u) return -1;
+  }
+  return (int)v;
+}
+
 /* C1-k5 (docs/cp-k5.md §1): the system-wide open-file table is MAX_GLOBAL_FILES
  * (16384 on x86_64) slots.  One slot is ~1.2 KiB (path[VFS_PATH_MAX]), so a
  * static array would add ~19 MiB of BSS -- most of the ~25 MiB the x86_64
@@ -1228,6 +1259,9 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
     int isconsole = fs_streq(rest, "/console") || fs_streq(rest, "/tty");
     int isgpu = fs_streq(rest, "/gpu");
     int isntsync = fs_streq(rest, "/ntsync");
+    int isptmx = fs_streq(rest, "/ptmx");
+    int isptsdir = fs_streq(rest, "/pts") || fs_streq(rest, "/pts/");
+    int pts_num = fs_has_prefix(rest, "/pts/") ? fs_parse_pts_num(rest + 5) : -1;
     /* /dev/fd -> /proc/self/fd, /dev/fd/<N>, /dev/stdin|stdout|stderr */
     int fd_alias = -1;
     if (fs_streq(rest, "/stdin")) fd_alias = 0;
@@ -1345,6 +1379,39 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
       f->type = FILE_TYPE_HBRDP;
       f->drm.priv = hp;
       f->open_flags = (uint32_t)flags;
+    } else if (isptmx) {
+      if (flags & O_DIRECTORY) {
+        f->type = FILE_TYPE_EMPTY;
+        f->ref_count = 0;
+        return -ENOTDIR;
+      }
+      int pr = l_pty_open_ptmx(f, cur, (uint32_t)flags);
+      if (pr < 0) {
+        f->type = FILE_TYPE_EMPTY;
+        f->ref_count = 0;
+        return pr;
+      }
+    } else if (isptsdir) {
+      if ((flags & 3) != 0) {
+        f->type = FILE_TYPE_EMPTY;
+        f->ref_count = 0;
+        return -EISDIR;
+      }
+      f->type = FILE_TYPE_PTSDIR;
+      f->ptsdir.cursor = 0;
+      f->open_flags = (uint32_t)flags;
+    } else if (pts_num >= 0) {
+      if (flags & O_DIRECTORY) {
+        f->type = FILE_TYPE_EMPTY;
+        f->ref_count = 0;
+        return -ENOTDIR;
+      }
+      int pr = l_pty_open_slave(f, cur, pts_num, (uint32_t)flags);
+      if (pr < 0) {
+        f->type = FILE_TYPE_EMPTY;
+        f->ref_count = 0;
+        return pr;
+      }
     } else if (blkdev_find_by_path(f->path[0] ? f->path : filename) >= 0) {
       int bid = blkdev_find_by_path(f->path[0] ? f->path : filename);
       const struct blkdev_info *bd = blkdev_get(bid);
@@ -1375,6 +1442,8 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
         else if (f->type == FILE_TYPE_HBRDP) {
           hbrdp_file_release(f->drm.priv);
           f->drm.priv = 0;
+        } else if (f->type == FILE_TYPE_PTY) {
+          l_pty_release(f->pty.slot, f->pty.is_master);
         }
         f->type = FILE_TYPE_EMPTY;
         f->ref_count = 0;
@@ -2132,6 +2201,10 @@ int file_poll_keybit(struct process *p, int fd) {
     return dk ? poll_key_bit(dk) : 64;
   }
   if (f->type == FILE_TYPE_HBRDP) return poll_key_bit(hbrdp_poll_key());
+  if (f->type == FILE_TYPE_PTY) {
+    const void *pk = l_pty_poll_key(f);
+    return pk ? poll_key_bit(pk) : 64;
+  }
   return 65;
 }
 void fs_poll_cap_note(uint64_t us) {
@@ -2273,7 +2346,8 @@ static int f1_probe_fd_ex(struct process *p, int fd, int *r, int *w, int *e,
       f->type == FILE_TYPE_PROCINFO || f->type == FILE_TYPE_PROCFD ||
       f->type == FILE_TYPE_PROCTASK || f->type == FILE_TYPE_PROCMAPS ||
       f->type == FILE_TYPE_FAT16DIR || f->type == FILE_TYPE_NFSDIR ||
-      f->type == FILE_TYPE_DRIDIR || f->type == FILE_TYPE_BLKDEV) {
+      f->type == FILE_TYPE_DRIDIR || f->type == FILE_TYPE_PTSDIR ||
+      f->type == FILE_TYPE_BLKDEV) {
     *r = 1;
     *w = 1;
     return 0;
@@ -2309,6 +2383,13 @@ static int f1_probe_fd_ex(struct process *p, int fd, int *r, int *w, int *e,
   if (f->type == FILE_TYPE_HBRDP) {
     fs_poll_bloom_note(1ull << poll_key_bit(hbrdp_poll_key()));
     hbrdp_poll_probe(f->drm.priv, r, w, e);
+    return 0;
+  }
+  if (f->type == FILE_TYPE_PTY) {
+    const void *pk = l_pty_poll_key(f);
+    if (pk) fs_poll_bloom_note(1ull << poll_key_bit(pk));
+    else fs_poll_bloom_note(POLL_KEYLESS_BIT);
+    l_pty_poll_probe(f, r, w, e, hup, rx_gen, tx_gen);
     return 0;
   }
   if (f->type == FILE_TYPE_SIGNALFD) {
@@ -2902,7 +2983,7 @@ int64_t file_seek(struct process *p, int fd, int64_t offset, int whence,
              f->type == FILE_TYPE_CONSOLE || f->type == FILE_TYPE_DEVNULL ||
              f->type == FILE_TYPE_DEVFB || f->type == FILE_TYPE_DEVGPU ||
              f->type == FILE_TYPE_DEVSND || f->type == FILE_TYPE_DRM ||
-             f->type == FILE_TYPE_HBRDP)
+             f->type == FILE_TYPE_HBRDP || f->type == FILE_TYPE_PTY)
                 ? ESPIPE : EINVAL;
     return -1;
   }
@@ -3112,6 +3193,11 @@ int file_stat_fd(struct process *p, int fd, struct k_stat *st, int *errp) {
   case FILE_TYPE_DRIDIR:
     k_stat_fill(st, K_DEV_DEVFS, 224, K_S_IFDIR | 0755, 0);
     return 0;
+  case FILE_TYPE_PTSDIR:
+    k_stat_fill(st, K_DEV_DEVFS, 400, K_S_IFDIR | 0755, 0);
+    return 0;
+  case FILE_TYPE_PTY:
+    return l_pty_stat_fd(f, st, errp);
   case FILE_TYPE_MEMFD:
     /* cp/sys: Linux reports a memfd as a 0777 regular file of its size. */
     k_stat_fill(st, K_DEV_TMPFS, (unsigned long)g_fd + 0x100000,
@@ -3211,6 +3297,9 @@ int file_getdents64(struct process *p, int fd, void *ubuf, int bufsize) {
     }
     return used;
   }
+  if (f->type == FILE_TYPE_PTSDIR) {
+    return l_pty_getdents64(&f->ptsdir.cursor, ubuf, bufsize);
+  }
   if (f->type == FILE_TYPE_PROCTASK) {
     return linux_procfs_task_getdents64(f, ubuf, bufsize);
   }
@@ -3300,7 +3389,7 @@ int file_fd_is_dir(struct process *p, int fd) {
   return f->type == FILE_TYPE_FAT16DIR || f->type == FILE_TYPE_NFSDIR ||
          f->type == FILE_TYPE_EXT2DIR || f->type == FILE_TYPE_TMPFSDIR ||
          f->type == FILE_TYPE_PROCFD || f->type == FILE_TYPE_PROCTASK ||
-         f->type == FILE_TYPE_DRIDIR;
+         f->type == FILE_TYPE_DRIDIR || f->type == FILE_TYPE_PTSDIR;
 }
 
 /* cp/ext2b: fchmod/fchown/futimens -- the open-file form of the vfs.h
@@ -3475,6 +3564,19 @@ int file_stat_path_ex(struct process *p, const char *path, int follow,
     k_stat_fill(st, K_DEV_DEVFS, 230, K_S_IFCHR | 0666, 0);
     st->st_rdev = (230u << 8) | 0u;
     return 0;
+  }
+  if (fs_streq(path, "/dev/ptmx")) {
+    k_stat_fill(st, K_DEV_DEVFS, 7, K_S_IFCHR | 0666, 0);
+    st->st_rdev = (5u << 8) | 2u;
+    return 0;
+  }
+  if (fs_streq(path, "/dev/pts") || fs_streq(path, "/dev/pts/")) {
+    k_stat_fill(st, K_DEV_DEVFS, 400, K_S_IFDIR | 0755, 0);
+    return 0;
+  }
+  if (fs_has_prefix(path, "/dev/pts/")) {
+    int pn = fs_parse_pts_num(path + 9);
+    if (pn >= 0) return l_pty_stat_path(pn, st, errp);
   }
   if (nv_drm_present()) {
     if (fs_streq(path, "/dev/dri")) {
@@ -3702,6 +3804,8 @@ int file_close(struct process *cur, int fd) {
   void *hbrdp_priv = 0;
   int snd_last = -1; /* C4-audio: ALSA minor whose last reference went away */
   int inotify_last = -1; /* Gate C2: inotify slot released outside f->lock */
+  int pty_last = -1;     /* Linux PTY slot released outside f->lock */
+  int pty_master = 0;
   char close_write_path[384];
   close_write_path[0] = '\0';
 
@@ -3774,6 +3878,9 @@ int file_close(struct process *cur, int fd) {
     } else if (f->type == FILE_TYPE_HBRDP) {
       hbrdp_priv = f->drm.priv;
       f->drm.priv = 0;
+    } else if (f->type == FILE_TYPE_PTY) {
+      pty_last = f->pty.slot;
+      pty_master = f->pty.is_master;
     }
     /* FILE_TYPE_NFS keeps no backend state: nothing to release. */
     f->type = FILE_TYPE_EMPTY;
@@ -3783,6 +3890,9 @@ int file_close(struct process *cur, int fd) {
   if (inotify_last >= 0) {
     extern void l_inotify_release(int slot);
     l_inotify_release(inotify_last);
+  }
+  if (pty_last >= 0) {
+    l_pty_release(pty_last, pty_master);
   }
   if (close_write_path[0] == '/')
     vfs_notify_event(close_write_path, VFS_EV_CLOSE_WRITE, 0);
@@ -4017,6 +4127,8 @@ void fs_close_global(int g_fd) {
   void *drm_priv = 0;
   void *hbrdp_priv = 0;
   int inotify_last = -1;
+  int pty_last = -1;
+  int pty_master = 0;
   char close_write_path[384];
   close_write_path[0] = '\0';
 
@@ -4084,6 +4196,9 @@ void fs_close_global(int g_fd) {
     } else if (f->type == FILE_TYPE_HBRDP) {
       hbrdp_priv = f->drm.priv;
       f->drm.priv = 0;
+    } else if (f->type == FILE_TYPE_PTY) {
+      pty_last = f->pty.slot;
+      pty_master = f->pty.is_master;
     }
     f->type = FILE_TYPE_EMPTY;
   }
@@ -4091,6 +4206,9 @@ void fs_close_global(int g_fd) {
   if (inotify_last >= 0) {
     extern void l_inotify_release(int slot);
     l_inotify_release(inotify_last);
+  }
+  if (pty_last >= 0) {
+    l_pty_release(pty_last, pty_master);
   }
   if (close_write_path[0] == '/')
     vfs_notify_event(close_write_path, VFS_EV_CLOSE_WRITE, 0);
@@ -4387,6 +4505,8 @@ int file_read(struct process *cur, int fd, void *buf, int size, struct trap_fram
     return l_inotify_read(f, buf, size); /* Gate C2 */
   } else if (f->type == FILE_TYPE_PIDFD) {
     return -EINVAL;
+  } else if (f->type == FILE_TYPE_PTY) {
+    return l_pty_read(f, buf, size);
   } else if (f->type == FILE_TYPE_BLKDEV) {
     if ((f->open_flags & 3u) == 1u) return -EBADF;
     const struct blkdev_info *bd = blkdev_get(f->blkdev.dev_id);
@@ -4514,6 +4634,8 @@ int file_available(struct process *cur, int fd) {
   } else if (f->type == FILE_TYPE_INOTIFY) {
     extern int l_inotify_avail(int slot);
     return l_inotify_avail(f->inotify.slot);
+  } else if (f->type == FILE_TYPE_PTY) {
+    return l_pty_avail(f);
   } else if (f->type == FILE_TYPE_CONSOLE || f->type == FILE_TYPE_DEVNULL) {
     return 0; /* no input source: always at EOF */
   }
@@ -4684,6 +4806,8 @@ int file_write(struct process *cur, int fd, const void *buf, int size, struct tr
     return l_eventfd_write(f, buf, size);
   } else if (f->type == FILE_TYPE_INOTIFY || f->type == FILE_TYPE_PIDFD) {
     return -EINVAL;
+  } else if (f->type == FILE_TYPE_PTY) {
+    return l_pty_write(f, buf, size);
   } else if (f->type == FILE_TYPE_BLKDEV) {
     if ((f->open_flags & 3u) == 0u) return -EBADF;
     const struct blkdev_info *bd = blkdev_get(f->blkdev.dev_id);
@@ -4866,7 +4990,41 @@ int file_fd_notifies(struct process *p, int fd) {
          t == FILE_TYPE_DEVZERO || t == FILE_TYPE_SIGNALFD ||
          t == FILE_TYPE_INOTIFY || t == FILE_TYPE_PIDFD ||
          t == FILE_TYPE_TIMERFD || t == FILE_TYPE_HBRDP ||
-         t == FILE_TYPE_DEVINPUT;
+         t == FILE_TYPE_DEVINPUT || t == FILE_TYPE_PTY;
+}
+
+int file_pty_ioctl(struct process *p, int fd, uint32_t req, uint64_t arg,
+                   int *handled) {
+  *handled = 0;
+  p = process_group(p);
+  if (!p || fd < 0 || fd >= MAX_OPEN_FDS) return -EBADF;
+  int gfd = p->open_fds[fd];
+  if (gfd < 0 || gfd >= MAX_GLOBAL_FILES) return -EBADF;
+  struct file *f = gfile(gfd);
+  if (f->type != FILE_TYPE_PTY) return -ENOTTY;
+  return l_pty_ioctl_file(p, f, req, arg, handled);
+}
+
+int file_pty_chown(struct process *p, int fd, uint32_t uid, uint32_t gid) {
+  p = process_group(p);
+  if (!p || fd < 0 || fd >= MAX_OPEN_FDS) return -EBADF;
+  int gfd = p->open_fds[fd];
+  if (gfd < 0 || gfd >= MAX_GLOBAL_FILES) return -EBADF;
+  struct file *f = gfile(gfd);
+  if (f->type != FILE_TYPE_PTY) return -ENOTTY;
+  return l_pty_chown_file(p, f, uid, gid);
+}
+
+void file_pty_probe(struct process *p, int fd, int *r, int *w, int *e,
+                    int *hup) {
+  *r = *w = *e = *hup = 0;
+  p = process_group(p);
+  if (!p || fd < 0 || fd >= MAX_OPEN_FDS) return;
+  int gfd = p->open_fds[fd];
+  if (gfd < 0 || gfd >= MAX_GLOBAL_FILES) return;
+  struct file *f = gfile(gfd);
+  if (f->type == FILE_TYPE_PTY)
+    l_pty_poll_probe(f, r, w, e, hup, 0, 0);
 }
 
 /**
