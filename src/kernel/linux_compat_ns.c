@@ -3202,6 +3202,7 @@ void linux_ns_sync_fs_cwd(struct process *p, const char *new_cwd) {
   spinlock_release_irqrestore(&proc_lock, fl);
 }
 
+#ifdef __x86_64__
 static int ns_check_ro_at(struct process *p, int mnt_id, int dirfd,
                           uint64_t upath) {
   if (!upath) return 0;
@@ -3221,8 +3222,15 @@ static int ns_check_ro_at(struct process *p, int mnt_id, int dirfd,
   spinlock_release(&g_ns_lock);
   return ro;
 }
+#endif
 
 int linux_ns_check_ro(struct process *p, struct trap_frame *tf, uint64_t nr) {
+#ifndef __x86_64__
+  (void)p;
+  (void)tf;
+  (void)nr;
+  return 0;
+#else
   if (!p || !tf) return 0;
   ns_init_once();
   struct process *grp = process_group(p);
@@ -3328,6 +3336,7 @@ int linux_ns_check_ro(struct process *p, struct trap_frame *tf, uint64_t nr) {
     return 1;
   }
   return 0;
+#endif
 }
 
 /* ---- Virtual /proc sandbox files ---------------------------------------- */

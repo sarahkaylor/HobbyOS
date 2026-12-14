@@ -45,8 +45,9 @@ static void sb_init_fake_proc(struct process *p, int pid, int tgid, int ppid) {
   p->name[2] = '\0';
 }
 
+__attribute__((noinline))
 static void test_sandbox_cred_kernel(void) {
-  struct process p1, p2;
+  static struct process p1, p2;
   /* Use high unused PCB slot IDs that don't collide with kernel boot tasks. */
   int s1 = MAX_PROCESSES - 4;
   int s2 = MAX_PROCESSES - 3;
@@ -101,8 +102,9 @@ static void test_sandbox_cred_kernel(void) {
   tests_run++;
 }
 
+__attribute__((noinline))
 static void test_sandbox_ns_and_procfs_kernel(void) {
-  struct process p1, p2;
+  static struct process p1, p2;
   int s1 = MAX_PROCESSES - 4;
   int s2 = MAX_PROCESSES - 3;
   sb_init_fake_proc(&p1, s1, s1, 0);
@@ -127,7 +129,8 @@ static void test_sandbox_ns_and_procfs_kernel(void) {
             1);
 
   /* Read /proc/self/status and check required Chrome/Linux fields */
-  char sbuf[1024];
+  static char sbuf[1024];
+  for (unsigned i = 0; i < sizeof(sbuf); i++) sbuf[i] = 0;
   uint32_t cur = 0;
   int n = linux_compat_procfs_read(&p1, "/proc/self/status", &cur, sbuf,
                                    (int)sizeof(sbuf) - 1);
@@ -165,7 +168,7 @@ static void test_sandbox_ns_and_procfs_kernel(void) {
 
   /* NEGATIVE: unrelated sibling userns MUST NOT tamper with p2's setgroups/uid_map */
   {
-    struct process p3;
+    static struct process p3;
     int s3 = MAX_PROCESSES - 2;
     sb_init_fake_proc(&p3, s3, s3, s1);
     linux_cred_slot_reset(&p3);
@@ -189,7 +192,11 @@ static void test_sandbox_ns_and_procfs_kernel(void) {
     }
     /* NEGATIVE: exhaust netns pool via prealloc -> preflight & prepare MUST
        return -ENOSPC (never fail open into parent ns!), then abort frees all. */
-    struct linux_ns_prealloc hold[LINUX_NS_MAX_NET];
+    static struct linux_ns_prealloc hold[LINUX_NS_MAX_NET];
+    {
+      uint8_t *hz = (uint8_t *)hold;
+      for (unsigned i = 0; i < sizeof(hold); i++) hz[i] = 0;
+    }
     int nhold = 0;
     while (nhold < LINUX_NS_MAX_NET) {
       int rc = linux_ns_clone_prepare(&p1, L_NS_CLONE_NEWNET, &hold[nhold]);
@@ -220,8 +227,9 @@ static void test_sandbox_ns_and_procfs_kernel(void) {
   tests_run++;
 }
 
+__attribute__((noinline))
 static void test_sandbox_seccomp_kernel_and_frame_leak(void) {
-  struct process p1, p2;
+  static struct process p1, p2;
   int s1 = MAX_PROCESSES - 4;
   int s2 = MAX_PROCESSES - 3;
   sb_init_fake_proc(&p1, s1, s1, 0);
@@ -284,7 +292,8 @@ static void test_sandbox_seccomp_kernel_and_frame_leak(void) {
   EXPECT_EQ(linux_seccomp_fast_allow(&p1, 24), 1);  /* parent unaffected */
 
   /* /proc/self/status reflects Seccomp: 2 and Seccomp_filters: 2 */
-  char sbuf[1024];
+  static char sbuf[1024];
+  for (unsigned i = 0; i < sizeof(sbuf); i++) sbuf[i] = 0;
   uint32_t cur = 0;
   int n = linux_compat_procfs_read(&p2, "/proc/self/status", &cur, sbuf,
                                    (int)sizeof(sbuf) - 1);
@@ -321,6 +330,7 @@ static void test_sandbox_seccomp_kernel_and_frame_leak(void) {
   tests_run++;
 }
 
+__attribute__((noinline))
 static void test_sandbox_mnt_ns_kernel(void) {
   static struct process p1, p2, p3;
   int s1 = MAX_PROCESSES - 4;
