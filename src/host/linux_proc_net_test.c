@@ -273,12 +273,79 @@ static void test_pipe_direct_model(void) {
   printf("[PASS] test_pipe_direct_model\n");
 }
 
+static uint8_t m_sock_state(int st, int listening) {
+  if (listening) return 0x0A;
+  switch (st) {
+    case 4: return 0x01; /* SOCKET_ESTABLISHED */
+    case 2: return 0x02; /* SOCKET_SYN_SENT */
+    case 3: return 0x03; /* SOCKET_SYN_RCVD */
+    case 5: return 0x04; /* SOCKET_FIN_WAIT */
+    case 6: return 0x08; /* SOCKET_CLOSE_WAIT */
+    case 7: return 0x09; /* SOCKET_LAST_ACK */
+    default: return 0x07;
+  }
+}
+
+static void m_format_ipv4(uint32_t ip_be, char out[9]) {
+  static const char hx[] = "0123456789ABCDEF";
+  for (int i = 7; i >= 0; i--) out[7 - i] = hx[(ip_be >> (i * 4)) & 0xFu];
+  out[8] = '\0';
+}
+
+static void m_format_ipv6(const uint8_t a[16], char out[33]) {
+  static const char hx[] = "0123456789ABCDEF";
+  int p = 0;
+  for (int w = 0; w < 4; w++) {
+    uint32_t word = ((uint32_t)a[w * 4 + 3] << 24) |
+                    ((uint32_t)a[w * 4 + 2] << 16) |
+                    ((uint32_t)a[w * 4 + 1] << 8) |
+                    (uint32_t)a[w * 4 + 0];
+    for (int i = 7; i >= 0; i--) out[p++] = hx[(word >> (i * 4)) & 0xFu];
+  }
+  out[32] = '\0';
+}
+
+static int m_can_inspect(uint32_t c, uint32_t t) { return c == 0 || c == t; }
+
+static void test_proc_net_and_cross_uid_model(void) {
+  /* 127.0.0.1 in network byte order on little-endian u32 is 0x0100007F. */
+  char v4[9];
+  uint32_t lo_be = (1u << 24) | 127u; /* 127.0.0.1 wire bytes in LE u32 */
+  m_format_ipv4(lo_be, v4);
+  assert(strcmp(v4, "0100007F") == 0);
+
+  /* IPv6 ::1 -> 00000000000000000000000001000000 (4x LE u32 words). */
+  uint8_t lo6[16] = {0};
+  lo6[15] = 1;
+  char v6[33];
+  m_format_ipv6(lo6, v6);
+  assert(strcmp(v6, "00000000000000000000000001000000") == 0);
+
+  /* IPv4-mapped ::ffff:127.0.0.1 -> 0000000000000000FFFF00000100007F. */
+  uint8_t v4m[16] = {0};
+  v4m[10] = 0xFF; v4m[11] = 0xFF;
+  v4m[12] = 127; v4m[13] = 0; v4m[14] = 0; v4m[15] = 1;
+  m_format_ipv6(v4m, v6);
+  assert(strcmp(v6, "0000000000000000FFFF00000100007F") == 0);
+
+  /* TCP states + cross-UID inspection rule. */
+  assert(m_sock_state(4, 0) == 0x01);
+  assert(m_sock_state(1, 1) == 0x0A);
+  assert(m_sock_state(0, 0) == 0x07);
+  assert(m_can_inspect(0, 1000) == 1);
+  assert(m_can_inspect(1000, 1000) == 1);
+  assert(m_can_inspect(1000, 0) == 0);
+  assert(m_can_inspect(1000, 2000) == 0);
+  printf("[PASS] test_proc_net_and_cross_uid_model\n");
+}
+
 int main(void) {
   test_linux_abi_parity();
   test_subreaper_reparenting_model();
   test_pty_abi_and_line_discipline();
   test_pdeathsig_model();
   test_pipe_direct_model();
+  test_proc_net_and_cross_uid_model();
   printf("ALL linux_proc_net_test PASSED!\n");
   return 0;
 }

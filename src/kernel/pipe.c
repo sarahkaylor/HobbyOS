@@ -26,6 +26,11 @@ static struct pipe *volatile pipe_chunk[PIPE_NCHUNK];
 static int pipes_live; /* materialised pipes (under pipes_lock) */
 static int pipes_hint; /* where the next free-pipe scan starts */
 static spinlock_t pipes_lock;
+static uint64_t g_next_pipe_ino = 300000ULL;
+
+uint64_t pipe_get_ino(const struct pipe *p) {
+  return p ? __atomic_load_n(&p->pipe_ino, __ATOMIC_RELAXED) : 0;
+}
 
 static inline struct pipe *pipe_slot(int i) {
   if (i < PIPE_STATIC) return &pipes_static[i];
@@ -162,6 +167,7 @@ int pipe_alloc_ex(struct file **f0, struct file **f1, int linux) {
       pp->pkt_head = 0;
       pp->pkt_tail = 0;
       pp->pkt_count = 0;
+      pp->pipe_ino = __atomic_add_fetch(&g_next_pipe_ino, 1ULL, __ATOMIC_RELAXED);
       spinlock_release(&pp->lock);
 
       (*f0)->type = FILE_TYPE_PIPE;
@@ -239,6 +245,7 @@ struct pipe *pipe_alloc_fifo(int linux_ring) {
         pp->pkt_head = 0;
         pp->pkt_tail = 0;
         pp->pkt_count = 0;
+        pp->pipe_ino = __atomic_add_fetch(&g_next_pipe_ino, 1ULL, __ATOMIC_RELAXED);
         spinlock_release(&pp->lock);
         if (i >= PIPE_STATIC) pipes_hint = i + 1 - PIPE_STATIC;
         spinlock_release(&pipes_lock);

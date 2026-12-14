@@ -26,6 +26,12 @@ static spinlock_t unix_pool_lock;
  * this lock is taken and freed after it is released). */
 static spinlock_t unix_name_lock;
 static uint32_t unix_autobind_seq;
+static uint64_t g_next_usock_ino = 200000ULL;
+
+uint64_t usock_ino(struct usock *u, int end) {
+  if (!u || !u->in_use || end < 0 || end > 1) return 0;
+  return __atomic_load_n(&u->sock_ino[end], __ATOMIC_RELAXED);
+}
 
 extern spinlock_t proc_lock;
 
@@ -170,6 +176,12 @@ static struct usock *usock_alloc_common(int type, int connected) {
     u->tx_full[0] = u->tx_full[1] = 0;
     u->peer_cred[0] = me;
     u->peer_cred[1] = connected ? me : (struct k_ucred){0, ~0u, ~0u};
+    u->owner_uid[0] = me.uid;
+    u->owner_uid[1] = connected ? me.uid : ~0u;
+    u->sock_ino[0] = __atomic_add_fetch(&g_next_usock_ino, 1ULL, __ATOMIC_RELAXED);
+    u->sock_ino[1] = connected
+        ? __atomic_add_fetch(&g_next_usock_ino, 1ULL, __ATOMIC_RELAXED)
+        : 0ULL;
     for (int d = 0; d < 2; d++) {
       struct usock_chan *c = &u->chan[d];
       c->head = c->tail = c->used = 0;
@@ -303,6 +315,43 @@ void usock_close(struct usock *u, int end) {
 }
 
 int usock_type(struct usock *u) { return u ? u->type : -1; }
+
+int usock_proc_snapshot(int skip, struct usock_proc_entry *out, int cap,
+                        int *total_out) {
+  if (total_out) *total_out = 0;
+  if (!out && cap > 0) return -EINVAL;
+  int total = 0;
+  int n = 0;
+  spinlock_acquire(&unix_name_lock);
+  for (int i = 0; i < MAX_UNIX_PAIRS; i++) {
+    struct usock *u = &unix_pool[i];
+    spinlock_acquire(&u->lock);
+    if (u->in_use) {
+      for (int e = 0; e < 2; e++) {
+        if (u->refs[e] == 0) continue;
+        int idx = total++;
+        if (idx >= skip && n < cap) {
+          struct usock_proc_entry *dst = &out[n++];
+          dst->sock_ino = u->sock_ino[e];
+          dst->owner_uid = u->owner_uid[e];
+          dst->type = u->type;
+          dst->listening = (e == 0) ? u->listening : 0;
+          dst->connected = (uint8_t)(u->connected ? 1 : 0);
+          dst->ref_count = (int)u->refs[e];
+          dst->sk_addr = (uint64_t)(uintptr_t)u + (uint64_t)e * 8ULL;
+          uint8_t nl = u->name[e].len;
+          if (nl > K_UNIX_PATH_MAX) nl = K_UNIX_PATH_MAX;
+          dst->name_len = nl;
+          for (uint8_t b = 0; b < nl; b++) dst->name_bytes[b] = u->name[e].bytes[b];
+        }
+      }
+    }
+    spinlock_release(&u->lock);
+  }
+  spinlock_release(&unix_name_lock);
+  if (total_out) *total_out = total;
+  return n;
+}
 
 void usock_set_nonblock(struct usock *u, int end, int on) {
   if (!u || end < 0 || end > 1) return;
@@ -1525,6 +1574,8 @@ int usock_connect(struct usock *u, int end, const struct usock_name *n,
     u->shut[0] = u->shut[1] = 0;
     u->peer_cred[0] = cli_cred;
     u->peer_cred[1] = l->peer_cred[0];
+    u->owner_uid[1] = l->owner_uid[0];
+    u->sock_ino[1] = __atomic_add_fetch(&g_next_usock_ino, 1ULL, __ATOMIC_RELAXED);
     u->passcred[1] = l->passcred[0];
     spinlock_release(&u->lock);
     uint32_t slot = (l->qhead + l->qcount) % K_UNIX_BACKLOG;
@@ -1558,6 +1609,11 @@ int usock_accept(struct usock *l, int end, int nonblock, struct usock **out) {
       pid_mask_zero(&l->conn_wait);
       spinlock_release(&unix_name_lock);
       if (!pid_mask_empty(&wake)) drain_wakeup_mask(l, &wake, 0);
+      struct k_ucred acc_cred;
+      usock_capture_current_cred(&acc_cred);
+      spinlock_acquire(&c->lock);
+      c->owner_uid[1] = acc_cred.uid;
+      spinlock_release(&c->lock);
       *out = c;
       return 0;
     }

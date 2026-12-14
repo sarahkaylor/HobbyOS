@@ -44,6 +44,7 @@ struct pipe {
   uint16_t pkt_head;          /**< Next packet slot to push */
   uint16_t pkt_tail;          /**< Next packet slot to pop */
   uint16_t pkt_count;         /**< Number of queued packet/stream entries */
+  uint64_t pipe_ino;          /**< Monotonic non-zero procfs pipe inode */
 };
 
 /* One gather segment of a pipe write (a user range already validated). */
@@ -75,5 +76,7 @@ struct pipe *pipe_alloc_fifo(int linux_ring);
 void pipe_free_fifo(struct pipe *p);
 void pipe_open_fifo_end(struct pipe *p, int r_delta, int w_delta);
 void pipe_close_fifo_end(struct pipe *p, int r_delta, int w_delta);
+
+uint64_t pipe_get_ino(const struct pipe *p);
 
 #endif // PIPE_H

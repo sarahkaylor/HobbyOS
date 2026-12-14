@@ -27,6 +27,9 @@
 #include "fs.h"
 #include "lock.h"
 #include "net.h"
+#include "unix.h"
+#include "pipe.h"
+#include "linux_compat_cred.h"
 #include "page_cache.h"
 #include "process.h"
 #include "swap.h"
@@ -54,6 +57,35 @@ static int pf_prefix(const char *s, const char *pfx, const char **rest) {
   }
   if (rest) *rest = s;
   return 1;
+}
+
+static int pf_hex_digit(uint8_t v, int upper) {
+  v &= 0xFu;
+  if (v < 10) return '0' + v;
+  return (upper ? 'A' : 'a') + (v - 10);
+}
+
+static void pf_hex(char *out, int *n, int cap, uint64_t v, int digits,
+                   int upper) {
+  for (int i = digits - 1; i >= 0; i--) {
+    if (*n < cap - 1)
+      out[(*n)++] = (char)pf_hex_digit((uint8_t)(v >> (i * 4)), upper);
+  }
+}
+
+static void pf_u_pad(char *out, int *n, int cap, uint64_t v, int width) {
+  char t[24];
+  int k = 0;
+  if (v == 0) t[k++] = '0';
+  while (v > 0 && k < 23) {
+    t[k++] = (char)('0' + (v % 10));
+    v /= 10;
+  }
+  while (k < width && *n < cap - 1) {
+    out[(*n)++] = ' ';
+    width--;
+  }
+  while (k > 0 && *n < cap - 1) out[(*n)++] = t[--k];
 }
 
 static int pf_parse_u32(const char *s, uint32_t *val, const char **end) {
@@ -513,6 +545,58 @@ static int pf_resolv_intercept(const char *path, int open_flags) {
   return 1;
 }
 
+static int pf_parse_dec_exact(const char *s, uint32_t *out) {
+  if (!s || *s < '0' || *s > '9') return 0;
+  uint64_t v = 0;
+  while (*s) {
+    if (*s < '0' || *s > '9') return 0;
+    v = v * 10u + (uint64_t)(*s - '0');
+    if (v > 1000000u) return 0;
+    s++;
+  }
+  *out = (uint32_t)v;
+  return 1;
+}
+
+int linux_procfs_can_inspect(struct process *cur, struct process *target) {
+  if (!target) return 0;
+  uint32_t cuid = 0, tuid = 0;
+  linux_cred_get_ids(cur, &cuid, 0);
+  linux_cred_get_ids(target, &tuid, 0);
+  return cuid == 0 || cuid == tuid;
+}
+
+static const char *pf_net_leaf(struct process *cur, const char *path) {
+  const char *r = 0;
+  if (pf_prefix(path, "/proc/net/", &r)) return r;
+  struct process *t = 0;
+  const char *rest = 0;
+  if (pf_parse_proc_pid(cur, path, &t, &rest) && pf_prefix(rest, "/net/", &r))
+    return r;
+  return 0;
+}
+
+static int pf_is_net_file(const char *leaf) {
+  if (!leaf || !leaf[0]) return 0;
+  return pf_streq(leaf, "tcp") || pf_streq(leaf, "tcp6") ||
+         pf_streq(leaf, "udp") || pf_streq(leaf, "udp6") ||
+         pf_streq(leaf, "udplite") || pf_streq(leaf, "udplite6") ||
+         pf_streq(leaf, "raw") || pf_streq(leaf, "raw6") ||
+         pf_streq(leaf, "unix") || pf_streq(leaf, "sockstat") ||
+         pf_streq(leaf, "sockstat6");
+}
+
+static int pf_render_mounts(char *out, int cap) {
+  int n = 0;
+  pf_s(out, &n, cap,
+       "devtmpfs /dev devtmpfs rw,nosuid,relatime 0 0\n"
+       "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n"
+       "tmpfs /tmp tmpfs rw,nosuid,nodev 0 0\n"
+       "tmpfs /dev/shm tmpfs rw,nosuid,nodev 0 0\n"
+       "/dev/nvme0n1p2 / ext2 rw,relatime 0 0\n");
+  return n;
+}
+
 int linux_procfs_is_file(struct process *cur, const char *path, int open_flags) {
   if (!path || path[0] != '/') return 0;
   if (pf_resolv_intercept(path, open_flags)) return 1;
@@ -520,24 +604,64 @@ int linux_procfs_is_file(struct process *cur, const char *path, int open_flags) 
       pf_streq(path, "/proc/swaps") ||
       pf_streq(path, "/proc/disks") ||
       pf_streq(path, "/proc/filesystems") ||
+      pf_streq(path, "/proc/locks") ||
+      pf_streq(path, "/proc/mounts") ||
       pf_streq(path, "/proc/version") ||
       pf_streq(path, "/proc/sys/fs/mount-max") ||
       pf_streq(path, "/proc/sys/fs/inotify/max_user_watches") ||
       pf_streq(path, "/proc/sys/fs/inotify/max_user_instances") ||
       pf_streq(path, "/proc/sys/fs/inotify/max_queued_events"))
     return 1;
+  const char *nleaf = pf_net_leaf(cur, path);
+  if (nleaf && pf_is_net_file(nleaf)) return 1;
   struct process *t = 0;
   const char *rest = 0;
   if (!pf_parse_proc_pid(cur, path, &t, &rest)) return 0;
   if (pf_streq(rest, "/stat") || pf_streq(rest, "/statm") ||
       pf_streq(rest, "/cmdline") || pf_streq(rest, "/comm") ||
+      pf_streq(rest, "/mounts") ||
       pf_streq(rest, "/oom_score") || pf_streq(rest, "/oom_score_adj") ||
-      pf_streq(rest, "/cgroup") || pf_streq(rest, "/clear_refs"))
+      pf_streq(rest, "/cgroup") || pf_streq(rest, "/clear_refs") ||
+      pf_streq(rest, "/attr/current"))
     return 1;
+  const char *fd_s = 0;
+  if (pf_prefix(rest, "/fdinfo/", &fd_s)) {
+    uint32_t fdv = 0;
+    struct process *tg = process_group(t);
+    if (tg && linux_procfs_can_inspect(cur, tg) &&
+        pf_parse_dec_exact(fd_s, &fdv) &&
+        fs_fd_info(tg, (int)fdv, 0, 0) == 0)
+      return 1;
+  }
   struct process *tidp = 0;
   const char *leaf = 0;
   if (pf_parse_task_tid(cur, t, rest, &tidp, &leaf)) {
     if (pf_streq(leaf, "/stat") || pf_streq(leaf, "/comm")) return 1;
+  }
+  return 0;
+}
+
+int linux_procfs_open_file_check(struct process *cur, const char *path,
+                                 int *err_out) {
+  if (!path || path[0] != '/') return 0;
+  const char *r = 0;
+  if (!pf_prefix(path, "/proc/", &r)) return 0;
+  struct process *t = 0;
+  const char *rest = 0;
+  if (!pf_parse_proc_pid(cur, path, &t, &rest)) return 0;
+  const char *fd_s = 0;
+  if (pf_prefix(rest, "/fdinfo/", &fd_s)) {
+    struct process *tg = process_group(t);
+    if (!tg || !linux_procfs_can_inspect(cur, tg)) {
+      if (err_out) *err_out = -EACCES;
+      return -1;
+    }
+    uint32_t fdv = 0;
+    if (!pf_parse_dec_exact(fd_s, &fdv) ||
+        fs_fd_info(tg, (int)fdv, 0, 0) != 0) {
+      if (err_out) *err_out = -ENOENT;
+      return -1;
+    }
   }
   return 0;
 }
@@ -559,7 +683,7 @@ int linux_procfs_is_pid_fd_dir(struct process *cur, const char *path) {
   const char *rest = 0;
   if (!pf_parse_proc_pid(cur, path, &t, &rest)) return 0;
   if (!pf_streq(rest, "/fd")) return 0;
-  return cur && process_group(t) == process_group(cur);
+  return cur && linux_procfs_can_inspect(cur, process_group(t));
 }
 
 int linux_procfs_is_pid_maps(struct process *cur, const char *path) {
@@ -572,18 +696,278 @@ int linux_procfs_is_pid_maps(struct process *cur, const char *path) {
 
 int linux_procfs_is_dir(struct process *cur, const char *path) {
   if (!path || path[0] != '/') return 0;
-  if (pf_streq(path, "/proc/sys/fs") || pf_streq(path, "/proc/sys/fs/inotify"))
+  if (pf_streq(path, "/proc/net") || pf_streq(path, "/proc/net/") ||
+      pf_streq(path, "/proc/sys/fs") || pf_streq(path, "/proc/sys/fs/inotify"))
     return 1;
   struct process *t = 0;
   const char *rest = 0;
   if (!pf_parse_proc_pid(cur, path, &t, &rest)) return 0;
-  if (rest[0] == '\0' || pf_streq(rest, "/task") || pf_streq(rest, "/fd"))
+  if (rest[0] == '\0' || pf_streq(rest, "/") || pf_streq(rest, "/task") ||
+      pf_streq(rest, "/fd") || pf_streq(rest, "/net") || pf_streq(rest, "/attr"))
     return 1;
   struct process *tidp = 0;
   const char *leaf = 0;
   if (pf_parse_task_tid(cur, t, rest, &tidp, &leaf) && leaf[0] == '\0')
     return 1;
   return 0;
+}
+
+int linux_procfs_open_dir(struct process *cur, const char *path,
+                          int *target_pid_out, int *err_out) {
+  if (target_pid_out) *target_pid_out = 0;
+  if (!path || path[0] != '/') return 0;
+  if (pf_streq(path, "/proc") || pf_streq(path, "/proc/net")) return 1;
+  if (pf_streq(path, "/proc/self/fd") || pf_streq(path, "/proc/self/fdinfo") ||
+      pf_streq(path, "/proc/self") || pf_streq(path, "/proc/self/net") ||
+      pf_streq(path, "/proc/self/attr"))
+    return 1;
+  const char *r = 0;
+  if (!pf_prefix(path, "/proc/", &r)) return 0;
+  uint32_t pid = 0;
+  const char *rest = 0;
+  if (!pf_parse_u32(r, &pid, &rest)) return 0;
+  if (*rest != '\0' && *rest != '/') return 0;
+  if (!pf_streq(rest, "") && !pf_streq(rest, "/") &&
+      !pf_streq(rest, "/fd") && !pf_streq(rest, "/fd/") &&
+      !pf_streq(rest, "/fdinfo") && !pf_streq(rest, "/fdinfo/") &&
+      !pf_streq(rest, "/net") && !pf_streq(rest, "/net/") &&
+      !pf_streq(rest, "/attr") && !pf_streq(rest, "/attr/"))
+    return 0;
+
+  struct process *t = 0;
+  if (pid > 0 && pid < (uint32_t)MAX_PROCESSES) {
+    int hpid = (int)pid;
+    if (cur && linux_ns_resolve_pid) {
+      hpid = linux_ns_resolve_pid(cur, (int)pid);
+      if (hpid <= 0 || hpid >= MAX_PROCESSES) hpid = 0;
+    }
+    if (hpid > 0) {
+      struct process *cand = process_get_pcb(hpid);
+      if (cand && cand->state != PROC_STATE_FREE &&
+          cand->state != PROC_STATE_EXITED &&
+          cand->state != PROC_STATE_THREAD_DONE)
+        t = process_group(cand);
+    }
+  }
+  if (!t) {
+    if (err_out) *err_out = -ENOENT;
+    return -1;
+  }
+  if ((pf_streq(rest, "/fd") || pf_streq(rest, "/fd/") ||
+       pf_streq(rest, "/fdinfo") || pf_streq(rest, "/fdinfo/")) &&
+      !linux_procfs_can_inspect(cur, t)) {
+    if (err_out) *err_out = -EACCES;
+    return -1;
+  }
+  if (target_pid_out) *target_pid_out = t->pid;
+  return 1;
+}
+
+static uint8_t pf_linux_sock_state(const struct net_proc_inet_entry *e) {
+  if (e->listening || e->state == SOCKET_LISTEN) return 0x0Au;
+  switch (e->state) {
+    case SOCKET_ESTABLISHED: return 0x01u;
+    case SOCKET_SYN_SENT:    return 0x02u;
+    case SOCKET_SYN_RCVD:    return 0x03u;
+    case SOCKET_FIN_WAIT:    return 0x04u;
+    case SOCKET_CLOSE_WAIT:  return 0x08u;
+    case SOCKET_LAST_ACK:    return 0x09u;
+    default:                 return 0x07u; /* TCP_CLOSE */
+  }
+}
+
+static void pf_stream_copy(uint32_t off, uint32_t want, char *ubuf,
+                           uint32_t *pos, uint32_t *copied,
+                           const char *seg, int seg_len) {
+  uint32_t s0 = *pos;
+  uint32_t s1 = s0 + (uint32_t)seg_len;
+  *pos = s1;
+  if (s1 <= off || *copied >= want) return;
+  uint32_t skip = (off > s0) ? (off - s0) : 0;
+  uint32_t take = (uint32_t)seg_len - skip;
+  if (take > want - *copied) take = want - *copied;
+  for (uint32_t i = 0; i < take; i++)
+    ubuf[*copied + i] = seg[skip + i];
+  *copied += take;
+}
+
+static void pf_put_ipv6_words(char *line, int *n, int cap, const uint8_t a[16]) {
+  for (int w = 0; w < 4; w++) {
+    uint32_t word = ((uint32_t)a[w * 4 + 3] << 24) |
+                    ((uint32_t)a[w * 4 + 2] << 16) |
+                    ((uint32_t)a[w * 4 + 1] << 8) |
+                    (uint32_t)a[w * 4 + 0];
+    pf_hex(line, n, cap, word, 8, 1);
+  }
+}
+
+static int pf_format_inet_row(int slot, const struct net_proc_inet_entry *e,
+                              char *line, int cap) {
+  int n = 0;
+  pf_u_pad(line, &n, cap, (uint64_t)slot, 4);
+  pf_s(line, &n, cap, ": ");
+  if (e->family == NET_AF_INET6) {
+    pf_put_ipv6_words(line, &n, cap, e->local_ip6);
+  } else {
+    pf_hex(line, &n, cap, (uint64_t)e->local_ip, 8, 1);
+  }
+  pf_c(line, &n, cap, ':');
+  pf_hex(line, &n, cap, (uint64_t)e->local_port, 4, 1);
+  pf_c(line, &n, cap, ' ');
+  if (e->family == NET_AF_INET6) {
+    pf_put_ipv6_words(line, &n, cap, e->remote_ip6);
+  } else {
+    pf_hex(line, &n, cap, (uint64_t)e->remote_ip, 8, 1);
+  }
+  pf_c(line, &n, cap, ':');
+  pf_hex(line, &n, cap, (uint64_t)e->remote_port, 4, 1);
+  pf_c(line, &n, cap, ' ');
+  pf_hex(line, &n, cap, (uint64_t)pf_linux_sock_state(e), 2, 1);
+  pf_c(line, &n, cap, ' ');
+  pf_hex(line, &n, cap, (uint64_t)e->tx_queue, 8, 1);
+  pf_c(line, &n, cap, ':');
+  pf_hex(line, &n, cap, (uint64_t)e->rx_queue, 8, 1);
+  pf_s(line, &n, cap, " 00:00000000 00000000 ");
+  pf_u_pad(line, &n, cap, (uint64_t)e->owner_uid, 5);
+  pf_s(line, &n, cap, "        0 ");
+  pf_u(line, &n, cap, e->sock_ino);
+  pf_c(line, &n, cap, ' ');
+  pf_u(line, &n, cap, (uint64_t)(e->ref_count > 0 ? e->ref_count : 1));
+  pf_c(line, &n, cap, ' ');
+  pf_hex(line, &n, cap, e->sk_addr, 16, 0);
+  if (e->protocol == IP_PROTO_TCP) {
+    pf_s(line, &n, cap, " 20 4 30 10 -1\n");
+  } else {
+    pf_s(line, &n, cap, " 2\n");
+  }
+  line[n] = '\0';
+  return n;
+}
+
+static int pf_format_unix_row(const struct usock_proc_entry *e, char *line,
+                              int cap) {
+  int n = 0;
+  pf_hex(line, &n, cap, e->sk_addr, 16, 0);
+  pf_s(line, &n, cap, ": ");
+  pf_hex(line, &n, cap, (uint64_t)e->ref_count, 8, 1);
+  pf_s(line, &n, cap, " 00000000 ");
+  pf_hex(line, &n, cap, e->listening ? 0x00010000ULL : 0ULL, 8, 1);
+  pf_c(line, &n, cap, ' ');
+  uint32_t stype = 1;
+  if (e->type == K_UNIX_DGRAM) stype = 2;
+  else if (e->type == K_UNIX_SEQPACKET) stype = 5;
+  pf_hex(line, &n, cap, stype, 4, 1);
+  pf_c(line, &n, cap, ' ');
+  uint32_t st = e->listening ? 1u : (e->connected ? 3u : 1u);
+  pf_hex(line, &n, cap, st, 2, 1);
+  pf_c(line, &n, cap, ' ');
+  pf_u(line, &n, cap, e->sock_ino);
+  if (e->name_len > 0) {
+    pf_c(line, &n, cap, ' ');
+    if (e->name_bytes[0] == 0) {
+      pf_c(line, &n, cap, '@');
+      for (uint8_t i = 1; i < e->name_len && n < cap - 2; i++) {
+        uint8_t c = e->name_bytes[i];
+        line[n++] = (c >= 0x20 && c < 0x7f) ? (char)c : '?';
+      }
+    } else {
+      for (uint8_t i = 0; i < e->name_len && n < cap - 2; i++)
+        line[n++] = (char)e->name_bytes[i];
+    }
+  }
+  pf_c(line, &n, cap, '\n');
+  line[n] = '\0';
+  return n;
+}
+
+static int pf_stream_net(struct file *f, const char *leaf, char *ubuf, int size) {
+  uint32_t off = f->maps_cursor;
+  uint32_t want = (uint32_t)size;
+  uint32_t pos = 0, copied = 0;
+  char line[320];
+
+  if (pf_streq(leaf, "sockstat") || pf_streq(leaf, "sockstat6")) {
+    struct net_proc_counts cnt;
+    net_proc_get_counts(&cnt);
+    int n = 0;
+    if (pf_streq(leaf, "sockstat")) {
+      int tot = cnt.tcp4_inuse + cnt.udp4_inuse + cnt.tcp6_inuse + cnt.udp6_inuse;
+      pf_s(line, &n, (int)sizeof line, "sockets: used ");
+      pf_i(line, &n, (int)sizeof line, tot);
+      pf_s(line, &n, (int)sizeof line, "\nTCP: inuse ");
+      pf_i(line, &n, (int)sizeof line, cnt.tcp4_inuse);
+      pf_s(line, &n, (int)sizeof line, " orphan 0 tw 0 alloc ");
+      pf_i(line, &n, (int)sizeof line, cnt.tcp4_inuse);
+      pf_s(line, &n, (int)sizeof line, " mem 1\nUDP: inuse ");
+      pf_i(line, &n, (int)sizeof line, cnt.udp4_inuse);
+      pf_s(line, &n, (int)sizeof line, " mem 0\nUDPLITE: inuse 0\nRAW: inuse 0\nFRAG: inuse 0 memory 0\n");
+    } else {
+      pf_s(line, &n, (int)sizeof line, "TCP6: inuse ");
+      pf_i(line, &n, (int)sizeof line, cnt.tcp6_inuse);
+      pf_s(line, &n, (int)sizeof line, "\nUDP6: inuse ");
+      pf_i(line, &n, (int)sizeof line, cnt.udp6_inuse);
+      pf_s(line, &n, (int)sizeof line, "\nUDPLITE6: inuse 0\nRAW6: inuse 0\nFRAG6: inuse 0 memory 0\n");
+    }
+    pf_stream_copy(off, want, ubuf, &pos, &copied, line, n);
+    f->maps_cursor += copied;
+    return (int)copied;
+  }
+
+  if (pf_streq(leaf, "unix")) {
+    const char *hdr = "Num       RefCount Protocol Flags    Type St Inode Path\n";
+    int hlen = 0;
+    while (hdr[hlen]) hlen++;
+    pf_stream_copy(off, want, ubuf, &pos, &copied, hdr, hlen);
+    int skip = 0;
+    while (copied < want) {
+      struct usock_proc_entry batch[16];
+      int total = 0;
+      int got = usock_proc_snapshot(skip, batch, 16, &total);
+      if (got <= 0) break;
+      for (int i = 0; i < got && copied < want; i++) {
+        int ln = pf_format_unix_row(&batch[i], line, (int)sizeof line);
+        pf_stream_copy(off, want, ubuf, &pos, &copied, line, ln);
+      }
+      skip += got;
+      if (skip >= total) break;
+    }
+    f->maps_cursor += copied;
+    return (int)copied;
+  }
+
+  int v6 = (pf_streq(leaf, "tcp6") || pf_streq(leaf, "udp6") ||
+            pf_streq(leaf, "udplite6") || pf_streq(leaf, "raw6"));
+  const char *hdr4 =
+      "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode                                                     \n";
+  const char *hdr6 =
+      "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+  const char *hdr = v6 ? hdr6 : hdr4;
+  int hlen = 0;
+  while (hdr[hlen]) hlen++;
+  pf_stream_copy(off, want, ubuf, &pos, &copied, hdr, hlen);
+
+  int family = v6 ? NET_AF_INET6 : NET_AF_INET;
+  int proto = -1;
+  if (pf_streq(leaf, "tcp") || pf_streq(leaf, "tcp6")) proto = IP_PROTO_TCP;
+  else if (pf_streq(leaf, "udp") || pf_streq(leaf, "udp6")) proto = IP_PROTO_UDP;
+
+  if (proto >= 0) {
+    int skip = 0;
+    while (copied < want) {
+      struct net_proc_inet_entry batch[16];
+      int total = 0;
+      int got = net_proc_snapshot_inet(family, proto, skip, batch, 16, &total);
+      if (got <= 0) break;
+      for (int i = 0; i < got && copied < want; i++) {
+        int ln = pf_format_inet_row(skip + i, &batch[i], line, (int)sizeof line);
+        pf_stream_copy(off, want, ubuf, &pos, &copied, line, ln);
+      }
+      skip += got;
+      if (skip >= total) break;
+    }
+  }
+  f->maps_cursor += copied;
+  return (int)copied;
 }
 
 int linux_procfs_read(struct process *cur, struct file *f, char *ubuf,
@@ -605,6 +989,12 @@ int linux_procfs_read(struct process *cur, struct file *f, char *ubuf,
     len = blkdev_format_proc_disks(tmp, sizeof tmp);
   } else if (pf_streq(path, "/proc/filesystems")) {
     len = pf_render_filesystems(tmp, (int)sizeof tmp);
+  } else if (pf_streq(path, "/proc/locks")) {
+    len = 0;
+  } else if (pf_streq(path, "/proc/mounts")) {
+    len = pf_render_mounts(tmp, (int)sizeof tmp);
+  } else if (pf_net_leaf(cur, path) && pf_is_net_file(pf_net_leaf(cur, path))) {
+    return pf_stream_net(f, pf_net_leaf(cur, path), ubuf, size);
   } else if (pf_streq(path, "/proc/version")) {
     len = 0;
     pf_s(tmp, &len, (int)sizeof tmp,
@@ -637,6 +1027,8 @@ int linux_procfs_read(struct process *cur, struct file *f, char *ubuf,
       len = pf_render_pid_statm(t, tmp, (int)sizeof tmp);
     } else if (pf_streq(rest, "/comm")) {
       len = pf_render_pid_comm(t, tmp, (int)sizeof tmp);
+    } else if (pf_streq(rest, "/mounts")) {
+      len = pf_render_mounts(tmp, (int)sizeof tmp);
     } else if (pf_streq(rest, "/oom_score")) {
       len = 0;
       pf_i(tmp, &len, (int)sizeof tmp, (int64_t)process_get_oom_score(t->pid));
@@ -653,6 +1045,35 @@ int linux_procfs_read(struct process *cur, struct file *f, char *ubuf,
     } else if (pf_streq(rest, "/clear_refs")) {
       len = 0;
       tmp[0] = '\0';
+    } else if (pf_streq(rest, "/attr/current")) {
+      len = 0;
+      pf_s(tmp, &len, (int)sizeof tmp, "unconfined\n");
+    } else if (pf_prefix(rest, "/fdinfo/", 0)) {
+      const char *fd_s = rest + 8;
+      uint32_t fdv = 0;
+      struct process *tg = process_group(t);
+      uint32_t oflags = 0;
+      uint64_t fino = 0;
+      if (tg && linux_procfs_can_inspect(cur, tg) &&
+          pf_parse_dec_exact(fd_s, &fdv) &&
+          fs_fd_info(tg, (int)fdv, &oflags, &fino) == 0) {
+        len = 0;
+        pf_s(tmp, &len, (int)sizeof tmp, "pos:\t0\nflags:\t0");
+        /* Print open_flags in octal with leading zero + 0100000 O_LARGEFILE bit */
+        uint32_t fv = oflags | 0100000u;
+        char oct[16];
+        int oi = 0;
+        while (fv > 0 && oi < 14) {
+          oct[oi++] = (char)('0' + (fv & 7u));
+          fv >>= 3;
+        }
+        if (oi == 0) oct[oi++] = '0';
+        while (oi > 0) pf_c(tmp, &len, (int)sizeof tmp, oct[--oi]);
+        pf_s(tmp, &len, (int)sizeof tmp, "\nmnt_id:\t0\nino:\t");
+        pf_u(tmp, &len, (int)sizeof tmp, fino);
+        pf_c(tmp, &len, (int)sizeof tmp, '\n');
+        tmp[len] = '\0';
+      }
     } else {
       struct process *tidp = 0;
       const char *leaf = 0;
@@ -743,6 +1164,208 @@ static int pf_emit_dirent(void *ubuf, int used, int bufsize, uint64_t ino,
   for (int k = 0; k < nl; k++) pb[19 + k] = (uint8_t)nm[k];
   for (int k = 19 + nl; k < reclen; k++) pb[k] = 0;
   return reclen;
+}
+
+int linux_procfs_procfd_getdents64(struct process *cur, struct file *f,
+                                   void *ubuf, int bufsize) {
+  if (!f || !ubuf || bufsize <= 0) return -EINVAL;
+  const char *path = f->path;
+  int used = 0;
+  uint32_t idx = f->procfd.cursor;
+
+  /* Target thread group for /proc/<pid>/{,fd,fdinfo,net,attr} */
+  struct process *tg = 0;
+  if (f->procfd.target_pid > 0 && f->procfd.target_pid < MAX_PROCESSES) {
+    struct process *tp = process_get_pcb(f->procfd.target_pid);
+    if (tp && tp->state != PROC_STATE_FREE && tp->state != PROC_STATE_EXITED &&
+        tp->state != PROC_STATE_THREAD_DONE)
+      tg = process_group(tp);
+  } else {
+    tg = cur ? process_group(cur) : 0;
+  }
+
+  /* 1. /proc/self/fd, /dev/fd, /proc/<pid>/fd -> list target group's fds */
+  if (pf_streq(path, "/proc/self/fd") || pf_streq(path, "/dev/fd") ||
+      linux_procfs_is_pid_fd_dir(cur, path)) {
+    if (!tg || !linux_procfs_can_inspect(cur, tg)) return 0;
+    while (idx < 2u && used < bufsize) {
+      const char *nm = (idx == 0) ? "." : "..";
+      int r = pf_emit_dirent(ubuf, used, bufsize, 4090u + idx,
+                             (uint64_t)(idx + 1u), 4 /* DT_DIR */, nm);
+      if (r <= 0) break;
+      used += r;
+      idx++;
+    }
+    while (idx >= 2u && idx < (uint32_t)(2 + MAX_OPEN_FDS) && used < bufsize) {
+      int q = (int)(idx - 2u);
+      if (tg->open_fds[q] == -1) { idx++; continue; }
+      char nm[16];
+      int nl = 0;
+      pf_u(nm, &nl, (int)sizeof nm, (uint64_t)q);
+      nm[nl] = '\0';
+      int r = pf_emit_dirent(ubuf, used, bufsize, 4096u + (uint64_t)(q + 1),
+                             (uint64_t)(idx + 1u), 10 /* DT_LNK */, nm);
+      if (r <= 0) break;
+      used += r;
+      idx++;
+    }
+    f->procfd.cursor = idx;
+    return used;
+  }
+
+  /* 2. /proc/self/fdinfo, /proc/<pid>/fdinfo */
+  {
+    const char *rest = 0;
+    struct process *pt = 0;
+    if (pf_streq(path, "/proc/self/fdinfo") ||
+        (pf_parse_proc_pid(cur, path, &pt, &rest) &&
+         pf_streq(rest, "/fdinfo"))) {
+      if (!tg || !linux_procfs_can_inspect(cur, tg)) return 0;
+      while (idx < 2u && used < bufsize) {
+        const char *nm = (idx == 0) ? "." : "..";
+        int r = pf_emit_dirent(ubuf, used, bufsize, 4090u + idx,
+                               (uint64_t)(idx + 1u), 4, nm);
+        if (r <= 0) break;
+        used += r;
+        idx++;
+      }
+      while (idx >= 2u && idx < (uint32_t)(2 + MAX_OPEN_FDS) && used < bufsize) {
+        int q = (int)(idx - 2u);
+        if (tg->open_fds[q] == -1) { idx++; continue; }
+        char nm[16];
+        int nl = 0;
+        pf_u(nm, &nl, (int)sizeof nm, (uint64_t)q);
+        nm[nl] = '\0';
+        int r = pf_emit_dirent(ubuf, used, bufsize, 8192u + (uint64_t)(q + 1),
+                               (uint64_t)(idx + 1u), 8 /* DT_REG */, nm);
+        if (r <= 0) break;
+        used += r;
+        idx++;
+      }
+      f->procfd.cursor = idx;
+      return used;
+    }
+  }
+
+  /* 3. /proc -> static virtual entries + live PIDs in caller PID ns */
+  if (pf_streq(path, "/proc")) {
+    static const char *const root_names[] = {
+      ".", "..", "self", "net", "locks", "mounts", "filesystems", "meminfo",
+      "cpuinfo", "stat", "version", "swaps", "disks", "sys"
+    };
+    static const uint8_t root_dt[] = {
+      4, 4, 10, 4, 8, 8, 8, 8, 8, 8, 8, 8, 8, 4
+    };
+    uint32_t nfixed = (uint32_t)(sizeof(root_names) / sizeof(root_names[0]));
+    while (idx < nfixed && used < bufsize) {
+      int r = pf_emit_dirent(ubuf, used, bufsize, 100u + idx,
+                             (uint64_t)(idx + 1u), root_dt[idx],
+                             root_names[idx]);
+      if (r <= 0) break;
+      used += r;
+      idx++;
+    }
+    while (idx >= nfixed && idx < nfixed + (uint32_t)MAX_PROCESSES &&
+           used < bufsize) {
+      int pidx = (int)(idx - nfixed);
+      if (pidx <= 0) { idx++; continue; }
+      struct process *tp = process_get_pcb(pidx);
+      if (!tp || tp->state == PROC_STATE_FREE ||
+          tp->state == PROC_STATE_EXITED ||
+          tp->state == PROC_STATE_THREAD_DONE) {
+        idx++;
+        continue;
+      }
+      if (process_group(tp) != tp) { idx++; continue; }
+      int vpid = (cur && linux_ns_vpid_in_caller)
+                     ? linux_ns_vpid_in_caller(cur, tp)
+                     : tp->pid;
+      if (vpid <= 0) { idx++; continue; }
+      char nm[16];
+      int nl = 0;
+      pf_u(nm, &nl, (int)sizeof nm, (uint64_t)vpid);
+      nm[nl] = '\0';
+      int r = pf_emit_dirent(ubuf, used, bufsize, 2000u + (uint64_t)vpid,
+                             (uint64_t)(idx + 1u), 4 /* DT_DIR */, nm);
+      if (r <= 0) break;
+      used += r;
+      idx++;
+    }
+    f->procfd.cursor = idx;
+    return used;
+  }
+
+  /* 4. /proc/net and /proc/<pid>/net */
+  if (pf_streq(path, "/proc/net") ||
+      (tg && pf_prefix(path, "/proc/", 0))) {
+    struct process *pt = 0;
+    const char *rest = 0;
+    int is_net = pf_streq(path, "/proc/net") ||
+                 (pf_parse_proc_pid(cur, path, &pt, &rest) &&
+                  pf_streq(rest, "/net"));
+    if (is_net) {
+      static const char *const net_names[] = {
+        ".", "..", "tcp", "tcp6", "udp", "udp6", "udplite", "udplite6",
+        "raw", "raw6", "unix", "sockstat", "sockstat6"
+      };
+      uint32_t nnet = (uint32_t)(sizeof(net_names) / sizeof(net_names[0]));
+      while (idx < nnet && used < bufsize) {
+        uint8_t dt = (idx < 2u) ? 4 : 8;
+        int r = pf_emit_dirent(ubuf, used, bufsize, 300u + idx,
+                               (uint64_t)(idx + 1u), dt, net_names[idx]);
+        if (r <= 0) break;
+        used += r;
+        idx++;
+      }
+      f->procfd.cursor = idx;
+      return used;
+    }
+    if (pf_parse_proc_pid(cur, path, &pt, &rest) && rest[0] == '\0') {
+      static const char *const pid_names[] = {
+        ".", "..", "fd", "fdinfo", "task", "maps", "mounts", "stat", "status",
+        "statm", "cmdline", "comm", "exe", "cwd", "root", "net", "attr", "ns"
+      };
+      static const uint8_t pid_dt[] = {
+        4, 4, 4, 4, 4, 8, 8, 8, 8, 8, 8, 8, 10, 10, 10, 4, 4, 4
+      };
+      uint32_t npid = (uint32_t)(sizeof(pid_names) / sizeof(pid_names[0]));
+      while (idx < npid && used < bufsize) {
+        int r = pf_emit_dirent(ubuf, used, bufsize, 400u + idx,
+                               (uint64_t)(idx + 1u), pid_dt[idx],
+                               pid_names[idx]);
+        if (r <= 0) break;
+        used += r;
+        idx++;
+      }
+      f->procfd.cursor = idx;
+      return used;
+    }
+    if (pf_parse_proc_pid(cur, path, &pt, &rest) && pf_streq(rest, "/attr")) {
+      static const char *const attr_names[] = { ".", "..", "current" };
+      while (idx < 3u && used < bufsize) {
+        uint8_t dt = (idx < 2u) ? 4 : 8;
+        int r = pf_emit_dirent(ubuf, used, bufsize, 450u + idx,
+                               (uint64_t)(idx + 1u), dt, attr_names[idx]);
+        if (r <= 0) break;
+        used += r;
+        idx++;
+      }
+      f->procfd.cursor = idx;
+      return used;
+    }
+  }
+
+  /* 5. Fallback empty procfs directory (., ..) */
+  while (idx < 2u && used < bufsize) {
+    const char *nm = (idx == 0) ? "." : "..";
+    int r = pf_emit_dirent(ubuf, used, bufsize, 4090u + idx,
+                           (uint64_t)(idx + 1u), 4 /* DT_DIR */, nm);
+    if (r <= 0) break;
+    used += r;
+    idx++;
+  }
+  f->procfd.cursor = idx;
+  return used;
 }
 
 int linux_procfs_task_getdents64(struct file *f, void *ubuf, int bufsize) {
@@ -1088,6 +1711,258 @@ void linux_procfs_test_suite(void) {
   EXPECT_EQ(linux_procfs_is_file(cur, "/proc/self/status", 0), 0);
   EXPECT_EQ(linux_procfs_is_file(cur, "/proc/self/uid_map", 0), 0);
   EXPECT_EQ(linux_procfs_is_dir(cur, "/proc/self/fdinfo"), 0);
+
+  /* 10. /proc/locks, /proc & /proc/net listings, socket/pipe inodes,
+         cross-PID inspection & streaming > 2048 bytes. */
+  {
+    /* /proc/locks: 0 bytes */
+    EXPECT_EQ(linux_procfs_is_file(cur, "/proc/locks", 0), 1);
+    int lfd = file_open(cur, "/proc/locks", 0);
+    ASSERT(lfd >= 0);
+    char lbuf[16];
+    EXPECT_EQ(file_read(cur, lfd, lbuf, (int)sizeof lbuf, 0), 0);
+    file_close(cur, lfd);
+
+    /* /proc & /proc/net getdents64 */
+    int pdir = file_open(cur, "/proc", 0);
+    ASSERT(pdir >= 0);
+    char dbuf[2048];
+    int dn = file_getdents64(cur, pdir, dbuf, (int)sizeof dbuf);
+    ASSERT(dn > 0);
+    file_close(cur, pdir);
+    int saw_net = 0, saw_locks = 0, saw_self_pid = 0;
+    char self_pid_str[16];
+    int spl = 0;
+    pf_u(self_pid_str, &spl, (int)sizeof self_pid_str, (uint64_t)pid);
+    self_pid_str[spl] = '\0';
+    for (int off = 0; off < dn;) {
+      uint16_t rl = (uint16_t)((uint8_t)dbuf[off + 16] |
+                               ((uint16_t)(uint8_t)dbuf[off + 17] << 8));
+      const char *nm = &dbuf[off + 19];
+      if (pf_streq(nm, "net")) saw_net = 1;
+      if (pf_streq(nm, "locks")) saw_locks = 1;
+      if (pf_streq(nm, self_pid_str)) saw_self_pid = 1;
+      off += rl;
+    }
+    EXPECT_EQ(saw_net, 1);
+    EXPECT_EQ(saw_locks, 1);
+    EXPECT_EQ(saw_self_pid, 1);
+
+    int ndir = file_open(cur, "/proc/net", 0);
+    ASSERT(ndir >= 0);
+    int ndn = file_getdents64(cur, ndir, dbuf, (int)sizeof dbuf);
+    ASSERT(ndn > 0);
+    file_close(cur, ndir);
+    int saw_tcp = 0, saw_unix = 0, saw_ss = 0;
+    for (int off = 0; off < ndn;) {
+      uint16_t rl = (uint16_t)((uint8_t)dbuf[off + 16] |
+                               ((uint16_t)(uint8_t)dbuf[off + 17] << 8));
+      const char *nm = &dbuf[off + 19];
+      if (pf_streq(nm, "tcp")) saw_tcp = 1;
+      if (pf_streq(nm, "unix")) saw_unix = 1;
+      if (pf_streq(nm, "sockstat")) saw_ss = 1;
+      off += rl;
+    }
+    EXPECT_EQ(saw_tcp, 1);
+    EXPECT_EQ(saw_unix, 1);
+    EXPECT_EQ(saw_ss, 1);
+
+    /* Create loopback TCP pair + pipe + AF_UNIX pair owned by cur (uid 1000) */
+    linux_cred_on_exec(cur, 04755u, 1000u, 1000u);
+    int sfd = file_socket(cur, K_AF_INET, 1 /* SOCK_STREAM */, IP_PROTO_TCP);
+    ASSERT(sfd >= 0);
+    uint8_t sa[16] = {0};
+    sa[0] = K_AF_INET;
+    sa[2] = (uint8_t)(41234u >> 8);
+    sa[3] = (uint8_t)(41234u & 0xFFu);
+    sa[4] = 127; sa[5] = 0; sa[6] = 0; sa[7] = 1;
+    EXPECT_EQ(file_bind(cur, sfd, sa, 16), 0);
+    EXPECT_EQ(file_listen(cur, sfd, 4), 0);
+
+    int cfd = file_socket(cur, K_AF_INET, 1 /* SOCK_STREAM */, IP_PROTO_TCP);
+    ASSERT(cfd >= 0);
+    EXPECT_EQ(file_connect_sa(cur, cfd, sa, 16), 0);
+    uint8_t peersa[16] = {0};
+    int psalen = 16;
+    int afd = file_accept(cur, sfd, 0, peersa, &psalen);
+    ASSERT(afd >= 0);
+
+    struct k_stat st_s, st_c, st_a;
+    int ferr = 0;
+    EXPECT_EQ(file_stat_fd(cur, sfd, &st_s, &ferr), 0);
+    EXPECT_EQ(file_stat_fd(cur, cfd, &st_c, &ferr), 0);
+    EXPECT_EQ(file_stat_fd(cur, afd, &st_a, &ferr), 0);
+    ASSERT((st_s.st_mode & K_S_IFMT) == K_S_IFSOCK);
+    ASSERT((st_c.st_mode & K_S_IFMT) == K_S_IFSOCK);
+    ASSERT(st_s.st_ino >= 100001u && st_c.st_ino >= 100001u && st_a.st_ino >= 100001u);
+    ASSERT(st_s.st_ino != st_c.st_ino && st_c.st_ino != st_a.st_ino);
+
+    char ltarget[64];
+    int ltlen = fs_fd_link_target(cur, cfd, ltarget, (int)sizeof ltarget);
+    ASSERT(ltlen > 8);
+    char expected_lnk[48];
+    int eln = 0;
+    pf_s(expected_lnk, &eln, (int)sizeof expected_lnk, "socket:[");
+    pf_u(expected_lnk, &eln, (int)sizeof expected_lnk, st_c.st_ino);
+    pf_c(expected_lnk, &eln, (int)sizeof expected_lnk, ']');
+    expected_lnk[eln] = '\0';
+    EXPECT_EQ(pf_streq(ltarget, expected_lnk), 1);
+
+    /* /proc/self/fdinfo/<cfd> reports matching ino */
+    char fipath[48];
+    int fin = 0;
+    pf_s(fipath, &fin, (int)sizeof fipath, "/proc/self/fdinfo/");
+    pf_u(fipath, &fin, (int)sizeof fipath, (uint64_t)cfd);
+    fipath[fin] = '\0';
+    int fifd = file_open(cur, fipath, 0);
+    ASSERT(fifd >= 0);
+    char fibuf[128] = {0};
+    int fibn = file_read(cur, fifd, fibuf, (int)sizeof fibuf - 1, 0);
+    ASSERT(fibn > 0);
+    char ino_line[32];
+    int iln = 0;
+    pf_s(ino_line, &iln, (int)sizeof ino_line, "ino:\t");
+    pf_u(ino_line, &iln, (int)sizeof ino_line, st_c.st_ino);
+    pf_c(ino_line, &iln, (int)sizeof ino_line, '\n');
+    ino_line[iln] = '\0';
+    ASSERT(ut_contains(fibuf, fibn, ino_line));
+    file_close(cur, fifd);
+
+    /* /proc/net/tcp contains 0100007F:A112 (41234 = 0xA112), uid 1000 & st_c.st_ino */
+    int tcpfd = file_open(cur, "/proc/net/tcp", 0);
+    ASSERT(tcpfd >= 0);
+    char tcpbuf[2048] = {0};
+    int tn = file_read(cur, tcpfd, tcpbuf, (int)sizeof tcpbuf - 1, 0);
+    ASSERT(tn > 0);
+    file_close(cur, tcpfd);
+    ASSERT(ut_contains(tcpbuf, tn, "0100007F:A112"));
+    ASSERT(ut_contains(tcpbuf, tn, "0100007F:"));
+    char ino_s[24];
+    int isn = 0;
+    pf_u(ino_s, &isn, (int)sizeof ino_s, st_c.st_ino);
+    ino_s[isn] = '\0';
+    ASSERT(ut_contains(tcpbuf, tn, ino_s));
+    ASSERT(ut_contains(tcpbuf, tn, " 1000 "));
+
+    /* Pipe & AF_UNIX socketpair inodes */
+    int pfds[2] = {-1, -1};
+    EXPECT_EQ(file_pipe(cur, pfds), 0);
+    struct k_stat st_p;
+    EXPECT_EQ(file_stat_fd(cur, pfds[0], &st_p, &ferr), 0);
+    ASSERT(st_p.st_ino >= 300001u);
+    ltlen = fs_fd_link_target(cur, pfds[0], ltarget, (int)sizeof ltarget);
+    ASSERT(ltlen > 6 && pf_prefix(ltarget, "pipe:[", 0));
+    file_close(cur, pfds[0]);
+    file_close(cur, pfds[1]);
+
+    int ufds[2] = {-1, -1};
+    EXPECT_EQ(file_socketpair(cur, 1 /* AF_UNIX */, 1 /* SOCK_STREAM */, 0, ufds), 0);
+    struct k_stat st_u;
+    EXPECT_EQ(file_stat_fd(cur, ufds[0], &st_u, &ferr), 0);
+    ASSERT(st_u.st_ino >= 200001u);
+    int unfd = file_open(cur, "/proc/net/unix", 0);
+    ASSERT(unfd >= 0);
+    int unn = file_read(cur, unfd, buf, (int)sizeof buf - 1, 0);
+    ASSERT(unn > 0);
+    file_close(cur, unfd);
+    isn = 0;
+    pf_u(ino_s, &isn, (int)sizeof ino_s, st_u.st_ino);
+    ino_s[isn] = '\0';
+    ASSERT(ut_contains(buf, unn, ino_s));
+    file_close(cur, ufds[0]);
+    file_close(cur, ufds[1]);
+
+    /* Cross-PID inspection: peer uid 1000 vs cur uid 1000, then peer uid 2000 */
+    int peer_pid = process_create();
+    ASSERT(peer_pid > 0);
+    struct process *peer = process_get_pcb(peer_pid);
+    peer->is_kernel_process = 1;
+    peer->abi_flags |= PROC_FLAG_LINUX_ABI;
+    linux_cred_on_exec(peer, 04755u, 1000u, 1000u);
+    int psock = file_socket(peer, K_AF_INET, 2 /* SOCK_DGRAM */, IP_PROTO_UDP);
+    ASSERT(psock >= 0);
+    struct k_stat st_ps;
+    EXPECT_EQ(file_stat_fd(peer, psock, &st_ps, &ferr), 0);
+
+    char pfd_path[48];
+    int ppn = 0;
+    pf_s(pfd_path, &ppn, (int)sizeof pfd_path, "/proc/");
+    pf_u(pfd_path, &ppn, (int)sizeof pfd_path, (uint64_t)peer_pid);
+    pfd_path[ppn] = '\0';
+    struct k_stat st_pdir;
+    EXPECT_EQ(file_stat_path_ex(cur, pfd_path, 1, &st_pdir, &ferr), 0);
+    EXPECT_EQ(st_pdir.st_uid, 1000u);
+
+    pf_s(pfd_path, &ppn, (int)sizeof pfd_path, "/fd");
+    pfd_path[ppn] = '\0';
+    int xpdir = file_open(cur, pfd_path, 0);
+    ASSERT(xpdir >= 0);
+    int xdn = file_getdents64(cur, xpdir, dbuf, (int)sizeof dbuf);
+    ASSERT(xdn > 0);
+    file_close(cur, xpdir);
+    char psock_nm[16];
+    int psn = 0;
+    pf_u(psock_nm, &psn, (int)sizeof psock_nm, (uint64_t)psock);
+    psock_nm[psn] = '\0';
+    int saw_psock = 0;
+    for (int off = 0; off < xdn;) {
+      uint16_t rl = (uint16_t)((uint8_t)dbuf[off + 16] |
+                               ((uint16_t)(uint8_t)dbuf[off + 17] << 8));
+      if (pf_streq(&dbuf[off + 19], psock_nm)) saw_psock = 1;
+      off += rl;
+    }
+    EXPECT_EQ(saw_psock, 1);
+
+    pf_c(pfd_path, &ppn, (int)sizeof pfd_path, '/');
+    pf_s(pfd_path, &ppn, (int)sizeof pfd_path, psock_nm);
+    pfd_path[ppn] = '\0';
+    struct k_stat st_xlnk, st_xtgt;
+    EXPECT_EQ(file_stat_path_ex(cur, pfd_path, 0, &st_xlnk, &ferr), 0);
+    ASSERT((st_xlnk.st_mode & K_S_IFMT) == K_S_IFLNK);
+    EXPECT_EQ(st_xlnk.st_uid, 1000u);
+    EXPECT_EQ(file_stat_path_ex(cur, pfd_path, 1, &st_xtgt, &ferr), 0);
+    ASSERT((st_xtgt.st_mode & K_S_IFMT) == K_S_IFSOCK);
+    EXPECT_EQ(st_xtgt.st_ino, st_ps.st_ino);
+
+    /* Change peer UID -> 2000: cur (uid 1000) gets -EACCES on /fd and /fd/N */
+    linux_cred_on_exec(peer, 04755u, 2000u, 2000u);
+    pfd_path[ppn - psn - 1] = '\0'; /* back to /proc/<peer>/fd */
+    EXPECT_EQ(file_open(cur, pfd_path, 0), -EACCES);
+    pfd_path[ppn - psn - 1] = '/';
+    EXPECT_EQ(file_stat_path_ex(cur, pfd_path, 0, &st_xlnk, &ferr), -1);
+    EXPECT_EQ(ferr, EACCES);
+
+    /* Streaming > 2048 bytes: open 36 sockets and read /proc/net/tcp in 128B chunks */
+    int extra_socks[36];
+    int extra_n = 0;
+    for (int i = 0; i < 36; i++) {
+      extra_socks[i] = file_socket(cur, K_AF_INET, 1, IP_PROTO_TCP);
+      if (extra_socks[i] >= 0) extra_n++;
+    }
+    ASSERT(extra_n == 36);
+    int bigfd = file_open(cur, "/proc/net/tcp", 0);
+    ASSERT(bigfd >= 0);
+    int tot_bytes = 0;
+    char c128[129];
+    for (;;) {
+      int r = file_read(cur, bigfd, c128, 128, 0);
+      if (r <= 0) break;
+      tot_bytes += r;
+    }
+    file_close(cur, bigfd);
+    ASSERT(tot_bytes > 2500);
+    for (int i = 0; i < 36; i++) {
+      if (extra_socks[i] >= 0) file_close(cur, extra_socks[i]);
+    }
+
+    file_close(peer, psock);
+    linux_cred_slot_reset(peer);
+    peer->state = PROC_STATE_FREE;
+    file_close(cur, afd);
+    file_close(cur, cfd);
+    file_close(cur, sfd);
+    linux_cred_slot_reset(cur);
+  }
 
   set_current_process_pid(0, old_pid);
   cur->state = PROC_STATE_FREE;

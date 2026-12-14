@@ -338,7 +338,44 @@ struct socket_pcb {
   uint64_t tx_stall_start_ms;
   int so_priority;
   uint8_t ip_recverr;
+  uint64_t sock_ino;
+  uint32_t owner_uid;
 };
+
+/* Snapshot entry for /proc/net/{tcp,tcp6,udp,udp6,sockstat,sockstat6}. */
+struct net_proc_inet_entry {
+  uint64_t sock_ino;
+  uint32_t owner_uid;
+  uint8_t family;      /* NET_AF_INET or NET_AF_INET6 */
+  uint8_t protocol;    /* IP_PROTO_TCP or IP_PROTO_UDP */
+  uint8_t state;       /* enum socket_state */
+  uint8_t is_loopback; /* 1 if loopback (pcb->peer != NULL) */
+  uint8_t listening;
+  uint32_t local_ip;   /* network byte order (IPv4) */
+  uint32_t remote_ip;  /* network byte order (IPv4) */
+  uint8_t local_ip6[16];
+  uint8_t remote_ip6[16];
+  uint16_t local_port; /* host byte order */
+  uint16_t remote_port;/* host byte order */
+  uint32_t tx_queue;
+  uint32_t rx_queue;
+  int ref_count;
+  uint64_t sk_addr;
+};
+
+struct net_proc_counts {
+  int tcp4_inuse;
+  int udp4_inuse;
+  int tcp6_inuse;
+  int udp6_inuse;
+};
+
+uint64_t net_socket_ino(const struct socket_pcb *pcb);
+uint32_t net_socket_uid(const struct socket_pcb *pcb);
+int net_proc_snapshot_inet(int family, int protocol, int skip,
+                           struct net_proc_inet_entry *out, int cap,
+                           int *total_out);
+void net_proc_get_counts(struct net_proc_counts *out);
 
 /* Loopback & dual-stack socket APIs */
 int net_socket_bind_lo(struct socket_pcb *pcb, uint16_t port);

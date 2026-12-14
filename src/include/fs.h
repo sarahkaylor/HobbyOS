@@ -262,6 +262,10 @@ struct file {
       int cursor;                  /**< getdents64 resume position */
     } proctask;
     struct {
+      int target_pid;              /**< target group leader pid for /proc/<pid>/fd|fdinfo */
+      uint32_t cursor;             /**< getdents64 resume position */
+    } procfd;
+    struct {
       int dev_id;                  /**< blkdev registry id (0..15) */
       uint64_t cursor;             /**< current byte offset */
     } blkdev;
@@ -352,6 +356,10 @@ int file_open_flags(struct process *p, int fd, uint32_t *out);
 int console_write_user(struct process *p, const void *buf, int size);
 int file_pipe(struct process *p, int fds[2]);
 int file_fd_is_pipe_or_fifo(struct process *cur, int fd);
+int fs_fd_stat(struct process *owner, int fd, struct k_stat *st, int *errp);
+int fs_fd_info(struct process *owner, int fd, uint32_t *open_flags_out,
+               uint64_t *ino_out);
+int fs_fd_link_target(struct process *owner, int fd, char *out, int cap);
 int file_available(struct process *p, int fd);
 /* P2.4 (S4, design section 4.3): memfd objects.  file_memfd_create
  * installs a FILE_TYPE_MEMFD fd (fd or -errno); file_memfd_obj resolves

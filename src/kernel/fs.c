@@ -1318,7 +1318,8 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
     }
     if (fs_streq(rest, "/fd")) {
       f->type = FILE_TYPE_PROCFD;
-      f->fat16.cursor = 0;
+      f->procfd.target_pid = 0;
+      f->procfd.cursor = 0;
       f->open_flags = (uint32_t)flags;
       int pdfd = fd_install(cur, f);
       if (pdfd == -1) { f->type = FILE_TYPE_EMPTY; f->ref_count = 0; return -EMFILE; }
@@ -1509,6 +1510,12 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
      discovery files, Gate C1/C2 /proc + /etc/resolv.conf, and sandbox
      /proc/self/{status,uid_map,gid_map,setgroups} + /proc/sys streams. */
   {
+    int pferr = 0;
+    if (f->path[0] && linux_procfs_open_file_check(cur, f->path, &pferr) < 0) {
+      f->type = FILE_TYPE_EMPTY;
+      f->ref_count = 0;
+      return pferr;
+    }
     extern int linux_compat_procfs_is_file(struct process *p, const char *path)
         __attribute__((weak));
     int is_lproc =
@@ -1538,15 +1545,26 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
     return sdf;
   }
 
-  /* GB-020: virtual /proc/self/fd and /proc/<own-pid>/fd */
-  if (f->path[0] && (fs_streq(f->path, "/proc/self/fd") ||
-                     linux_procfs_is_pid_fd_dir(cur, f->path))) {
-    f->type = FILE_TYPE_PROCFD;
-    f->fat16.cursor = 0;
-    f->open_flags = (uint32_t)flags;
-    int pdfd = fd_install(cur, f);
-    if (pdfd == -1) { f->type = FILE_TYPE_EMPTY; f->ref_count = 0; return -EMFILE; }
-    return pdfd;
+  /* Virtual /proc, /proc/net, /proc/<pid>/{,fd,fdinfo,net,attr} dirs */
+  {
+    int pd_pid = 0, pd_err = 0;
+    int pdr = f->path[0]
+                  ? linux_procfs_open_dir(cur, f->path, &pd_pid, &pd_err)
+                  : 0;
+    if (pdr < 0) {
+      f->type = FILE_TYPE_EMPTY;
+      f->ref_count = 0;
+      return pd_err;
+    }
+    if (pdr > 0) {
+      f->type = FILE_TYPE_PROCFD;
+      f->procfd.target_pid = pd_pid;
+      f->procfd.cursor = 0;
+      f->open_flags = (uint32_t)flags;
+      int pdfd = fd_install(cur, f);
+      if (pdfd == -1) { f->type = FILE_TYPE_EMPTY; f->ref_count = 0; return -EMFILE; }
+      return pdfd;
+    }
   }
 
   /* Virtual sandbox procfs directories (e.g. /proc/self/fdinfo, /proc/sys). */
@@ -1556,7 +1574,8 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
     if (f->path[0] && linux_compat_procfs_is_dir &&
         linux_compat_procfs_is_dir(caller_task, f->path)) {
       f->type = FILE_TYPE_PROCFD;
-      f->fat16.cursor = 0;
+      f->procfd.target_pid = 0;
+      f->procfd.cursor = 0;
       int pdfd = fd_install(cur, f);
       if (pdfd == -1) { f->type = FILE_TYPE_EMPTY; f->ref_count = 0; return -EMFILE; }
       return pdfd;
@@ -3021,7 +3040,7 @@ int64_t file_seek(struct process *p, int fd, int64_t offset, int whence,
   if (f->open_flags & 0x200000 /* L_O_PATH */) { *errp = EBADF; return -1; }
   int64_t base, size;
   if (f->type == FILE_TYPE_PROCFD) {
-    base = f->fat16.cursor;
+    base = f->procfd.cursor;
     size = 0;
   } else if (f->type == FILE_TYPE_PROCTASK) {
     base = f->proctask.cursor;
@@ -3077,9 +3096,10 @@ int64_t file_seek(struct process *p, int fd, int64_t offset, int whence,
   if (newpos < 0) { *errp = EINVAL; return -1; }
 
   ylock_acquire(&f->lock);
-  if (f->type == FILE_TYPE_FAT16 || f->type == FILE_TYPE_FAT16DIR ||
-      f->type == FILE_TYPE_PROCFD)
+  if (f->type == FILE_TYPE_FAT16 || f->type == FILE_TYPE_FAT16DIR)
     f->fat16.cursor = (uint32_t)newpos;
+  else if (f->type == FILE_TYPE_PROCFD)
+    f->procfd.cursor = (uint32_t)newpos;
   else if (f->type == FILE_TYPE_PROCTASK)
     f->proctask.cursor = (int)newpos;
   else if (f->type == FILE_TYPE_PROCINFO)
@@ -3165,6 +3185,67 @@ static void k_stat_fill(struct k_stat *st, unsigned long dev,
   st->st_atime = st->st_mtime = st->st_ctime = 0;
 }
 
+int fs_fd_stat(struct process *owner, int fd, struct k_stat *st, int *errp) {
+  int dummy_err = 0;
+  return file_stat_fd(owner, fd, st, errp ? errp : &dummy_err);
+}
+
+int fs_fd_info(struct process *owner, int fd, uint32_t *open_flags_out,
+               uint64_t *ino_out) {
+  owner = process_group(owner);
+  if (!owner || fd < 0 || fd >= MAX_OPEN_FDS) return -EBADF;
+  int g_fd = owner->open_fds[fd];
+  if (g_fd < 0 || g_fd >= MAX_GLOBAL_FILES) return -EBADF;
+  struct file *f = gfile(g_fd);
+  if (f->type == FILE_TYPE_EMPTY || f->type == FILE_TYPE_UNINIT) return -EBADF;
+  if (open_flags_out) *open_flags_out = f->open_flags;
+  if (ino_out) {
+    struct k_stat st;
+    int err = 0;
+    if (file_stat_fd(owner, fd, &st, &err) == 0)
+      *ino_out = st.st_ino;
+    else
+      *ino_out = (uint64_t)g_fd + 1u;
+  }
+  return 0;
+}
+
+int fs_fd_link_target(struct process *owner, int fd, char *out, int cap) {
+  owner = process_group(owner);
+  if (!owner || fd < 0 || fd >= MAX_OPEN_FDS || !out || cap <= 0) return -EBADF;
+  int g_fd = owner->open_fds[fd];
+  if (g_fd < 0 || g_fd >= MAX_GLOBAL_FILES) return -EBADF;
+  struct file *f = gfile(g_fd);
+  if (f->type == FILE_TYPE_EMPTY || f->type == FILE_TYPE_UNINIT) return -EBADF;
+  const char *pfx = 0;
+  uint64_t ino = 0;
+  if (f->type == FILE_TYPE_SOCKET) {
+    pfx = "socket:[";
+    ino = f->socket.pcb ? net_socket_ino(f->socket.pcb) : 0;
+    if (!ino) ino = (uint64_t)g_fd + 1u;
+  } else if (f->type == FILE_TYPE_UNIXSOCK) {
+    pfx = "socket:[";
+    ino = f->usock.ptr ? usock_ino(f->usock.ptr, f->usock.end) : 0;
+    if (!ino) ino = (uint64_t)g_fd + 1u;
+  } else if (f->type == FILE_TYPE_PIPE) {
+    pfx = "pipe:[";
+    ino = f->pipe.ptr ? pipe_get_ino(f->pipe.ptr) : 0;
+    if (!ino) ino = (uint64_t)g_fd + 1u;
+  } else {
+    return -ENOENT;
+  }
+  int n = 0;
+  while (*pfx && n < cap - 1) out[n++] = *pfx++;
+  char d[24];
+  int k = 0;
+  if (ino == 0) d[k++] = '0';
+  while (ino > 0 && k < 23) { d[k++] = (char)('0' + (ino % 10u)); ino /= 10u; }
+  while (k > 0 && n < cap - 1) out[n++] = d[--k];
+  if (n < cap - 1) out[n++] = ']';
+  out[n] = '\0';
+  return n;
+}
+
 int file_stat_fd(struct process *p, int fd, struct k_stat *st, int *errp) {
   p = process_group(p); /* P1 (D7): the fd table is group state */
   if (!p || fd < 0 || fd >= MAX_OPEN_FDS) { *errp = EBADF; return -1; }
@@ -3187,19 +3268,28 @@ int file_stat_fd(struct process *p, int fd, struct k_stat *st, int *errp) {
      pseudo-filesystem.  Deriving the inode from the global slot keeps two
      distinct pipes from reporting the same (dev, ino) pair — the property a
      caller comparing two fds relies on. */
-  case FILE_TYPE_PIPE:
-    k_stat_fill(st, K_DEV_PIPE, (unsigned long)g_fd + 1, K_S_IFIFO | 0600, 0);
+  case FILE_TYPE_PIPE: {
+    uint64_t sino = f->pipe.ptr ? pipe_get_ino(f->pipe.ptr) : 0;
+    if (!sino) sino = (unsigned long)g_fd + 1;
+    k_stat_fill(st, K_DEV_PIPE, sino, K_S_IFIFO | 0600, 0);
     return 0;
+  }
   case FILE_TYPE_FIFO:
     if (linux_fifo_fstat) return linux_fifo_fstat(f, g_fd, st);
     k_stat_fill(st, K_DEV_PIPE, (unsigned long)g_fd + 1, K_S_IFIFO | 0600, 0);
     return 0;
-  case FILE_TYPE_SOCKET:
-    k_stat_fill(st, K_DEV_SOCK, (unsigned long)g_fd + 1, K_S_IFSOCK | 0600, 0);
+  case FILE_TYPE_SOCKET: {
+    uint64_t sino = f->socket.pcb ? net_socket_ino(f->socket.pcb) : 0;
+    if (!sino) sino = (unsigned long)g_fd + 1;
+    k_stat_fill(st, K_DEV_SOCK, sino, K_S_IFSOCK | 0600, 0);
     return 0;
-  case FILE_TYPE_UNIXSOCK: /* P4: F_GETFD-probing tools stat caches use this */
-    k_stat_fill(st, K_DEV_SOCK, (unsigned long)g_fd + 1, K_S_IFSOCK | 0600, 0);
+  }
+  case FILE_TYPE_UNIXSOCK: { /* P4: F_GETFD-probing tools stat caches use this */
+    uint64_t sino = f->usock.ptr ? usock_ino(f->usock.ptr, f->usock.end) : 0;
+    if (!sino) sino = (unsigned long)g_fd + 1;
+    k_stat_fill(st, K_DEV_SOCK, sino, K_S_IFSOCK | 0600, 0);
     return 0;
+  }
   case FILE_TYPE_PROCMAPS:
   case FILE_TYPE_PROCINFO: {
     /* Linux reports procfs/sysfs text streams as 0444 regular files (0644 for
@@ -3425,61 +3515,7 @@ int file_getdents64(struct process *p, int fd, void *ubuf, int bufsize) {
     return linux_procfs_task_getdents64(f, ubuf, bufsize);
   }
   if (f->type == FILE_TYPE_PROCFD) {
-    if (!ubuf || bufsize <= 0) return -EINVAL;
-    if (!fs_streq(f->path, "/proc/self/fd") &&
-        !fs_streq(f->path, "/dev/fd") &&
-        !linux_procfs_is_pid_fd_dir(p, f->path)) {
-      /* Virtual empty procfs directory (e.g. /proc/self/fdinfo, /proc/sys). */
-      static const char *const dot_names[2] = { ".", ".." };
-      int used = 0;
-      int from = (int)f->fat16.cursor;
-      for (int q = from; q < 2 && used < bufsize; q++) {
-        const char *nm = dot_names[q];
-        int nl = (q == 0) ? 1 : 2;
-        int reclen = (19 + nl + 1 + 7) & ~7;
-        if (used + reclen > bufsize) break;
-        uint8_t *pb = (uint8_t *)ubuf + used;
-        uint64_t ino = 4090u + (uint64_t)q;
-        uint64_t off = (uint64_t)(q + 1);
-        for (int k = 0; k < 8; k++) pb[k] = (uint8_t)(ino >> (k * 8));
-        for (int k = 0; k < 8; k++) pb[8 + k] = (uint8_t)(off >> (k * 8));
-        pb[16] = (uint8_t)(reclen & 0xFF);
-        pb[17] = (uint8_t)((reclen >> 8) & 0xFF);
-        pb[18] = 4; /* DT_DIR */
-        for (int n = 0; n < nl; n++) pb[19 + n] = (uint8_t)nm[n];
-        pb[19 + nl] = 0;
-        used += reclen;
-        f->fat16.cursor = (uint32_t)(q + 1);
-      }
-      return used;
-    }
-    /* /proc/<pid>/fd: list this process's open user fds (0..n).  Reuses the
-       same dirent64 record layout the FAT16 path emits. */
-    int used = 0;
-    int from = f->fat16.cursor; /* resume index (an fd number) */
-    for (int q = from; q < MAX_OPEN_FDS && used < bufsize; q++) {
-      if (p->open_fds[q] == -1)
-        continue;
-      /* entry name = decimal fd */
-      char nm[16];
-      int nl = 0, v = q;
-      if (v == 0) { nm[nl++] = '0'; }
-      else { char tmp[16]; int ti = 0; while (v > 0 && ti < 14) { tmp[ti++] = '0' + (v % 10); v /= 10; } while (ti > 0) nm[nl++] = tmp[--ti]; }
-      int reclen = (19 + nl + 1 + 7) & ~7;
-      if (used + reclen > bufsize) break;
-      uint8_t *pb = (uint8_t *)ubuf + used;
-      uint64_t ino = 4096u + (uint64_t)(q + 1);
-      uint64_t off = (uint64_t)(q + 1);
-      for (int k = 0; k < 8; k++) pb[k] = (uint8_t)(ino >> (k * 8));
-      for (int k = 0; k < 8; k++) pb[8 + k] = (uint8_t)(off >> (k * 8));
-      pb[16] = (uint8_t)(reclen & 0xFF); pb[17] = (uint8_t)((reclen >> 8) & 0xFF);
-      pb[18] = 8; /* DT_LNK -> DT_REG-ish; ls renders fine either way */
-      for (int n = 0; n < nl; n++) pb[19 + n] = (uint8_t)nm[n];
-      pb[19 + nl] = 0;
-      used += reclen;
-      f->fat16.cursor = q + 1;
-    }
-    return used;
+    return linux_procfs_procfd_getdents64(p, f, ubuf, bufsize);
   }
   if (!ubuf || bufsize <= 0) return -EINVAL;
   if (f->vfs_mnt && f->vfs_mnt->ops && f->vfs_mnt->ops->getdents64)
@@ -3576,6 +3612,154 @@ int file_stat_path_ex(struct process *p, const char *path, int follow,
     if (linux_compat_procfs_is_file && linux_compat_procfs_is_file(p, path)) {
       k_stat_fill(st, K_DEV_PROCFS, 6, K_S_IFREG | 0644, 0);
       return 0;
+    }
+    {
+      extern void linux_cred_get_ids(struct process *p, uint32_t *uid_out,
+                                     uint32_t *gid_out) __attribute__((weak));
+      if (fs_has_prefix(path, "/proc/self/fd/") ||
+          fs_has_prefix(path, "/dev/fd/") ||
+          (fs_has_prefix(path, "/proc/") && path[6] >= '1' && path[6] <= '9')) {
+        struct process *tg = p ? process_group(p) : 0;
+        const char *rest = 0;
+        int is_pid_path = 0;
+        if (fs_has_prefix(path, "/proc/self/fd/")) {
+          rest = path + 10;
+        } else if (fs_has_prefix(path, "/dev/fd/")) {
+          rest = path + 4;
+        } else {
+          is_pid_path = 1;
+          const char *q = path + 6;
+          uint32_t pidv = 0;
+          while (*q >= '0' && *q <= '9' && pidv < 100000u) {
+            pidv = pidv * 10u + (uint32_t)(*q - '0');
+            q++;
+          }
+          extern int linux_ns_resolve_pid(struct process *caller, int vpid)
+              __attribute__((weak));
+          int hpid = (linux_ns_resolve_pid && p)
+                         ? linux_ns_resolve_pid(p, (int)pidv)
+                         : (int)pidv;
+          struct process *tp = (hpid > 0 && hpid < MAX_PROCESSES)
+                                   ? process_get_pcb(hpid)
+                                   : 0;
+          if (!tp || tp->state == PROC_STATE_FREE ||
+              tp->state == PROC_STATE_EXITED ||
+              tp->state == PROC_STATE_THREAD_DONE) {
+            *errp = ENOENT;
+            return -1;
+          }
+          tg = process_group(tp);
+          rest = q;
+        }
+        uint32_t tuid = 0, tgid = 0;
+        if (tg && linux_cred_get_ids) linux_cred_get_ids(tg, &tuid, &tgid);
+
+        if (tg && fs_has_prefix(rest, "/fd/")) {
+          if (is_pid_path && !linux_procfs_can_inspect(p, tg)) {
+            *errp = EACCES;
+            return -1;
+          }
+          const char *q = rest + 4;
+          if (*q >= '0' && *q <= '9') {
+            unsigned fdv = 0;
+            int valid = 1;
+            while (*q) {
+              if (*q < '0' || *q > '9' || fdv > 100000u) { valid = 0; break; }
+              fdv = fdv * 10u + (unsigned)(*q - '0');
+              q++;
+            }
+            if (valid) {
+              struct k_stat fst;
+              int ferr = 0;
+              if (fs_fd_stat(tg, (int)fdv, &fst, &ferr) != 0) {
+                *errp = ENOENT;
+                return -1;
+              }
+              if (follow) {
+                *st = fst;
+                if (st->st_uid == 0 && tuid != 0) {
+                  st->st_uid = tuid;
+                  st->st_gid = tgid;
+                }
+              } else {
+                k_stat_fill(st, K_DEV_PROCFS, 4096u + (uint32_t)fdv,
+                            K_S_IFLNK | 0700, 64);
+                st->st_uid = tuid;
+                st->st_gid = tgid;
+              }
+              return 0;
+            }
+          }
+        }
+        if (is_pid_path && tg) {
+          if (*rest == '\0' || (*rest == '/' && rest[1] == '\0')) {
+            k_stat_fill(st, K_DEV_PROCFS, 2u + (uint32_t)tg->pid,
+                        K_S_IFDIR | 0555, 0);
+            st->st_uid = tuid;
+            st->st_gid = tgid;
+            return 0;
+          }
+          if (fs_streq(rest, "/fd") || fs_streq(rest, "/fd/") ||
+              fs_streq(rest, "/fdinfo") || fs_streq(rest, "/fdinfo/")) {
+            uint32_t pm = linux_procfs_can_inspect(p, tg) ? 0555u : 0500u;
+            k_stat_fill(st, K_DEV_PROCFS, 2u + (uint32_t)tg->pid,
+                        K_S_IFDIR | pm, 0);
+            st->st_uid = tuid;
+            st->st_gid = tgid;
+            return 0;
+          }
+          if (fs_streq(rest, "/net") || fs_streq(rest, "/net/") ||
+              fs_streq(rest, "/attr") || fs_streq(rest, "/attr/")) {
+            k_stat_fill(st, K_DEV_PROCFS, 7, K_S_IFDIR | 0555, 0);
+            st->st_uid = tuid;
+            st->st_gid = tgid;
+            return 0;
+          }
+          if (fs_streq(rest, "/attr/current")) {
+            k_stat_fill(st, K_DEV_PROCFS, 4, K_S_IFREG | 0444, 0);
+            st->st_uid = tuid;
+            st->st_gid = tgid;
+            return 0;
+          }
+          if (fs_has_prefix(rest, "/fdinfo/")) {
+            if (!linux_procfs_can_inspect(p, tg)) {
+              *errp = EACCES;
+              return -1;
+            }
+            const char *q = rest + 8;
+            unsigned fdv = 0;
+            int valid = (*q >= '0' && *q <= '9');
+            while (*q && valid) {
+              if (*q < '0' || *q > '9' || fdv > 100000u) { valid = 0; break; }
+              fdv = fdv * 10u + (unsigned)(*q - '0');
+              q++;
+            }
+            if (!valid || fs_fd_info(tg, (int)fdv, 0, 0) != 0) {
+              *errp = ENOENT;
+              return -1;
+            }
+            k_stat_fill(st, K_DEV_PROCFS, 8192u + (uint32_t)fdv,
+                        K_S_IFREG | 0444, 0);
+            st->st_uid = tuid;
+            st->st_gid = tgid;
+            return 0;
+          }
+          if (fs_streq(rest, "/exe") || fs_streq(rest, "/cwd") ||
+              fs_streq(rest, "/root")) {
+            const char *tgt = "/";
+            if (fs_streq(rest, "/exe"))
+              tgt = (tg->exe_path[0]) ? tg->exe_path : "/";
+            else if (fs_streq(rest, "/cwd"))
+              tgt = (tg->cwd[0]) ? tg->cwd : "/";
+            long n = 0;
+            while (tgt[n]) n++;
+            k_stat_fill(st, K_DEV_PROCFS, 3, K_S_IFLNK | 0777, n);
+            st->st_uid = tuid;
+            st->st_gid = tgid;
+            return 0;
+          }
+        }
+      }
     }
     if (linux_compat_procfs_is_dir && linux_compat_procfs_is_dir(p, path)) {
       k_stat_fill(st, K_DEV_PROCFS, 7, K_S_IFDIR | 0555, 0);

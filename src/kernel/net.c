@@ -92,6 +92,7 @@ static int net_streq(const char *a, const char *b) {
 }
 
 static uint32_t local_ip = 0;
+static uint64_t g_next_sock_ino = 100000ULL;
 static uint32_t local_netmask = 0;
 static uint32_t local_gateway = 0;
 static uint8_t local_mac[6];
@@ -537,6 +538,8 @@ static void pcb_reset_fields_locked(struct socket_pcb *pcb, int s, int k,
   pcb->tcp_user_timeout_ms = 0u;
   pcb->so_priority = 0;
   pcb->ip_recverr = 0;
+  pcb->sock_ino = __atomic_add_fetch(&g_next_sock_ino, 1ULL, __ATOMIC_RELAXED);
+  pcb->owner_uid = 0;
   tcp_cc_init_locked(pcb);
 }
 
@@ -3185,6 +3188,7 @@ static void handle_tcp(struct ipv4_hdr* ip, uint8_t* packet, uint32_t len, const
             sp->tcp_user_timeout_ms = lp->tcp_user_timeout_ms;
             sp->so_priority = lp->so_priority;
             sp->ip_recverr = lp->ip_recverr;
+            sp->owner_uid = lp->owner_uid;
             sp->tcp_nodelay = lp->tcp_nodelay;
             sp->cc_algo = lp->cc_algo;
             sp->tx_buf_want = lp->tx_buf_want;
@@ -3308,6 +3312,7 @@ static void handle_tcp6(struct ipv6_hdr *ip6, uint8_t *packet, uint32_t len, con
             sp->tcp_user_timeout_ms = lp->tcp_user_timeout_ms;
             sp->so_priority = lp->so_priority;
             sp->ip_recverr = lp->ip_recverr;
+            sp->owner_uid = lp->owner_uid;
             sp->tcp_nodelay = lp->tcp_nodelay;
             sp->cc_algo = lp->cc_algo;
             sp->tx_buf_want = lp->tx_buf_want;
@@ -3615,12 +3620,35 @@ void net_rx_packet(uint8_t* packet, uint32_t len) {
  * Socket Creation, Tick, Connect, Readiness, Send/Recv, Close
  * ============================================================================ */
 
+static uint32_t net_capture_uid(void) {
+#ifdef NET_HOST_TEST
+  return 0u;
+#else
+  extern void linux_cred_get_ids(struct process *p, uint32_t *uid_out,
+                                 uint32_t *gid_out) __attribute__((weak));
+  struct process *cur = current_process();
+  uint32_t uid = 0;
+  if (cur && linux_cred_get_ids)
+    linux_cred_get_ids(cur, &uid, 0);
+  return uid;
+#endif
+}
+
+uint64_t net_socket_ino(const struct socket_pcb *pcb) {
+  return (pcb && pcb->in_use) ? pcb->sock_ino : 0;
+}
+
+uint32_t net_socket_uid(const struct socket_pcb *pcb) {
+  return (pcb && pcb->in_use) ? pcb->owner_uid : 0;
+}
+
 volatile uint32_t net_sock_created;
 volatile uint32_t net_port_dup;
 
 struct socket_pcb* net_socket_create_family(int family, int protocol) {
   if (family != NET_AF_INET && family != NET_AF_INET6) return NULL;
   if (protocol != IP_PROTO_TCP && protocol != IP_PROTO_UDP) return NULL;
+  uint32_t caller_uid = net_capture_uid();
 
   int rdma_on = 0;
 #ifdef __x86_64__
@@ -3677,6 +3705,7 @@ struct socket_pcb* net_socket_create_family(int family, int protocol) {
     pcb->rx_buf_size = rx_got;
     pcb->rx_buf_want = rx_got;
     pcb->rx_buf_frames = rx_nf;
+    pcb->owner_uid = caller_uid;
     pcb->local_port = alloc_ephemeral_port_locked(pcb);
     net_sock_created++;
     spinlock_release_irqrestore(&net_lock, fl);
@@ -3730,6 +3759,7 @@ struct socket_pcb* net_socket_create_family(int family, int protocol) {
   pcb->rx_buf_size = rx_got;
   pcb->rx_buf_want = rx_got;
   pcb->rx_buf_frames = rx_nf;
+  pcb->owner_uid = caller_uid;
   pcb->local_port = alloc_ephemeral_port_locked(pcb);
   net_sock_created++;
   spinlock_release_irqrestore(&net_lock, fl);
@@ -4029,6 +4059,7 @@ static int net_socket_connect6_lo(struct socket_pcb *pcb, uint16_t port_host) {
   sp->state = SOCKET_ESTABLISHED;
   sp->connect_started = 1;
   sp->accepted = 1;
+  sp->owner_uid = lp->owner_uid;
   net_memcpy(pcb->local_ip6, lo6, 16);
   net_memcpy(pcb->remote_ip6, lo6, 16);
   pcb->remote_port = port_host;
@@ -5113,10 +5144,13 @@ int net_socket_accept(struct socket_pcb *lp, struct socket_pcb **out) {
   spinlock_release_irqrestore(&net_lock, fl);
 
   net_listener_ensure_reserves(backlog);
-  if (sp && !sp->peer) {
-    (void)ensure_tx_buf(sp);
-    if (sp->rx_buf_want && sp->rx_buf_size != sp->rx_buf_want) {
-      (void)net_socket_set_bufsize(sp, sp->rx_buf_want, 0);
+  if (sp) {
+    sp->owner_uid = net_capture_uid();
+    if (!sp->peer) {
+      (void)ensure_tx_buf(sp);
+      if (sp->rx_buf_want && sp->rx_buf_size != sp->rx_buf_want) {
+        (void)net_socket_set_bufsize(sp, sp->rx_buf_want, 0);
+      }
     }
   }
   *out = sp;
@@ -5162,6 +5196,133 @@ int net_socket_getname(struct socket_pcb *pcb, int peer, uint8_t sa_out[16]) {
   sa_out[6] = (uint8_t)((ip_be >> 16) & 0xFF);
   sa_out[7] = (uint8_t)((ip_be >> 24) & 0xFF);
   return 0;
+}
+
+int net_proc_snapshot_inet(int family, int protocol, int skip,
+                           struct net_proc_inet_entry *out, int cap,
+                           int *total_out) {
+  if (total_out) *total_out = 0;
+  if (!out && cap > 0) return -EINVAL;
+  int total = 0;
+  int n = 0;
+  uint64_t fl = spinlock_acquire_irqsave(&net_lock);
+  for (int s = 0; s < NET_MAX_SLABS; s++) {
+    uint32_t m = pcb_slabs[s].used_mask;
+    if (!pcb_slabs[s].slots || !m) continue;
+    for (int k = 0; k < NET_SLAB_CHUNK_SLOTS; k++) {
+      if (!(m & (1u << k))) continue;
+      const struct socket_pcb *p = &pcb_slabs[s].slots[k];
+      if (!p->in_use) continue;
+      if ((int)p->family != family || p->protocol != protocol) continue;
+      if (p->app_closed && p->state == SOCKET_CLOSED) continue;
+      int idx = total++;
+      if (idx < skip || n >= cap) continue;
+
+      struct net_proc_inet_entry *e = &out[n++];
+      memset(e, 0, sizeof(*e));
+      e->sock_ino = p->sock_ino;
+      e->owner_uid = p->owner_uid;
+      e->family = p->family;
+      e->protocol = (uint8_t)p->protocol;
+      e->state = (uint8_t)p->state;
+      e->is_loopback = p->peer ? 1 : 0;
+      e->listening = (uint8_t)p->listening;
+      e->sk_addr = (uint64_t)(uintptr_t)p;
+      e->ref_count = p->app_closed ? 0 : 1;
+      e->tx_queue = (p->tx_write_seq >= p->tx_una)
+                        ? (p->tx_write_seq - p->tx_una)
+                        : 0;
+      e->rx_queue = p->listening ? (uint32_t)(p->lo_tail - p->lo_head) : 0;
+
+      uint16_t lp_host = p->bound_port ? p->bound_port : p->local_port;
+      if (p->family == NET_AF_INET) {
+        if (p->peer) {
+          e->local_ip = htonl(LO_IP_WIRE);
+          e->remote_ip = htonl(LO_IP_WIRE);
+          e->local_port = lp_host;
+          e->remote_port = p->remote_port;
+        } else if (p->listening) {
+          e->local_ip = p->bind_ip_set ? p->bind_ip : 0;
+          e->local_port = lp_host;
+        } else if (p->state == SOCKET_ESTABLISHED ||
+                   p->state == SOCKET_SYN_SENT ||
+                   p->state == SOCKET_SYN_RCVD ||
+                   p->state == SOCKET_FIN_WAIT ||
+                   p->state == SOCKET_CLOSE_WAIT ||
+                   p->state == SOCKET_LAST_ACK) {
+          e->local_ip = p->bind_ip_set ? p->bind_ip
+                                       : (p->local_ip ? p->local_ip : local_ip);
+          e->remote_ip = p->remote_ip;
+          e->local_port = lp_host;
+          e->remote_port = p->remote_port;
+        } else {
+          e->local_ip = p->bind_ip_set ? p->bind_ip : 0;
+          e->local_port = (p->bound_port || p->bind_ip_set) ? lp_host : 0;
+          if (p->protocol == IP_PROTO_UDP) {
+            e->remote_ip = p->remote_ip;
+            e->remote_port = p->remote_port;
+          }
+        }
+      } else {
+        int active6 = (p->peer || p->listening || p->bound_port ||
+                       p->bind_ip_set || !ip6_is_zero(p->local_ip6) ||
+                       p->state == SOCKET_ESTABLISHED ||
+                       p->state == SOCKET_SYN_SENT ||
+                       p->state == SOCKET_SYN_RCVD ||
+                       p->state == SOCKET_FIN_WAIT ||
+                       p->state == SOCKET_CLOSE_WAIT ||
+                       p->state == SOCKET_LAST_ACK);
+        e->local_port = active6 ? lp_host : 0;
+        if (!ip6_is_zero(p->local_ip6)) {
+          net_memcpy(e->local_ip6, p->local_ip6, 16);
+        } else if (p->bind_ip_set) {
+          net_memcpy(e->local_ip6, p->bind_ip6, 16);
+        } else if (p->peer) {
+          e->local_ip6[15] = 1;
+        }
+        if (p->peer || p->state == SOCKET_ESTABLISHED ||
+            p->state == SOCKET_SYN_SENT || p->state == SOCKET_SYN_RCVD ||
+            p->state == SOCKET_FIN_WAIT || p->state == SOCKET_CLOSE_WAIT ||
+            p->state == SOCKET_LAST_ACK) {
+          e->remote_port = p->remote_port;
+          if (!ip6_is_zero(p->remote_ip6)) {
+            net_memcpy(e->remote_ip6, p->remote_ip6, 16);
+          } else if (p->remote_ip != 0) {
+            ip6_make_v4mapped(p->remote_ip, e->remote_ip6);
+          } else if (p->peer) {
+            e->remote_ip6[15] = 1;
+          }
+        }
+      }
+    }
+  }
+  spinlock_release_irqrestore(&net_lock, fl);
+  if (total_out) *total_out = total;
+  return n;
+}
+
+void net_proc_get_counts(struct net_proc_counts *out) {
+  if (!out) return;
+  memset(out, 0, sizeof(*out));
+  uint64_t fl = spinlock_acquire_irqsave(&net_lock);
+  for (int s = 0; s < NET_MAX_SLABS; s++) {
+    uint32_t m = pcb_slabs[s].used_mask;
+    if (!pcb_slabs[s].slots || !m) continue;
+    for (int k = 0; k < NET_SLAB_CHUNK_SLOTS; k++) {
+      if (!(m & (1u << k))) continue;
+      const struct socket_pcb *p = &pcb_slabs[s].slots[k];
+      if (!p->in_use) continue;
+      if (p->app_closed && p->state == SOCKET_CLOSED) continue;
+      if (p->family == NET_AF_INET) {
+        if (p->protocol == IP_PROTO_TCP) out->tcp4_inuse++;
+        else if (p->protocol == IP_PROTO_UDP) out->udp4_inuse++;
+      } else if (p->family == NET_AF_INET6) {
+        if (p->protocol == IP_PROTO_TCP) out->tcp6_inuse++;
+        else if (p->protocol == IP_PROTO_UDP) out->udp6_inuse++;
+      }
+    }
+  }
+  spinlock_release_irqrestore(&net_lock, fl);
 }
 
 int net_socket_getname6(struct socket_pcb *pcb, int peer, uint8_t sa6_out[28]) {
@@ -5595,6 +5756,7 @@ int net_socket_connect_lo(struct socket_pcb *pcb, uint32_t ip_be,
   sp->state = SOCKET_ESTABLISHED;
   sp->connect_started = 1;
   sp->accepted = 1;
+  sp->owner_uid = lp->owner_uid;
   pcb->state = SOCKET_ESTABLISHED;
   pcb->connect_started = 1;
   pcb->remote_ip = ip_be;

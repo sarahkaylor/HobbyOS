@@ -107,6 +107,7 @@
 #include "linux_compat_cred.h"
 #include "linux_compat_ns.h"
 #include "linux_compat_seccomp.h"
+#include "linux_compat_procfs.h"
 
 /* The layouts this file writes into guest memory.  A drift here corrupts a
    struct the guest then trusts, so lock them at compile time (docs §6, and the
@@ -586,6 +587,10 @@ static int l_readlink_target(struct process *p, const char *path, char *out,
     src = buf;
   } else if (l_self_fd_path(path, &fd)) {
     int r = linux_ns_fd_readlink_path(p, g, fd, buf, (int)sizeof buf);
+    if (r == -ENOENT) {
+      int lr = fs_fd_link_target(g ? g : p, fd, buf, (int)sizeof buf);
+      if (lr >= 0) r = 0;
+    }
     if (r != 0) return r; /* -EBADF for a closed fd, -ENOENT for a nameless one */
     src = buf;
   } else if (path[0] == '/' && path[1] == 'p' && path[2] == 'r' &&
@@ -637,7 +642,12 @@ static int l_readlink_target(struct process *p, const char *path, char *out,
             np++;
           }
           if (ok) {
+            if (!linux_procfs_can_inspect(p, tg)) return -EACCES;
             int r = linux_ns_fd_readlink_path(p, tg, (int)fdv, buf, (int)sizeof buf);
+            if (r == -ENOENT) {
+              int lr = fs_fd_link_target(tg, (int)fdv, buf, (int)sizeof buf);
+              if (lr >= 0) r = 0;
+            }
             if (r != 0) return r;
             src = buf;
           }

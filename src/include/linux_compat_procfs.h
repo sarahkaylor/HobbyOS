@@ -38,6 +38,19 @@ int linux_procfs_read(struct process *cur, struct file *f, char *ubuf,
 /* Emit getdents64 records for FILE_TYPE_PROCTASK (/proc/<pid>/task). */
 int linux_procfs_task_getdents64(struct file *f, void *ubuf, int bufsize);
 
+/* Cross-PID permission helper: 1 if caller euid == 0 or matches target euid. */
+int linux_procfs_can_inspect(struct process *cur, struct process *target);
+
+/* Open/stat helpers for /proc directories and permission-checked files:
+ * open_dir returns 1 (handled, *target_pid_out + *err_out untouched),
+ * -1 (error in *err_out, e.g. -EACCES / -ENOENT), or 0 (not matched). */
+int linux_procfs_open_dir(struct process *cur, const char *path,
+                          int *target_pid_out, int *err_out);
+int linux_procfs_open_file_check(struct process *cur, const char *path,
+                                 int *err_out);
+int linux_procfs_procfd_getdents64(struct process *cur, struct file *f,
+                                   void *ubuf, int bufsize);
+
 #ifdef KERNEL_MODE_UNIT_TEST
 void linux_procfs_test_suite(void);
 #endif

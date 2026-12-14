@@ -66,6 +66,8 @@ struct usock_chan {
   /* Gate C2: SCM_CREDENTIALS per queued message / stream ancillary record. */
   struct k_ucred msg_cred[K_UNIX_MSGS];
   uint8_t msg_has_cred[K_UNIX_MSGS];
+  uint32_t owner_uid[2];
+  uint64_t sock_ino[2];
 };
 
 struct usock {
@@ -112,6 +114,8 @@ struct usock {
   int64_t  sock_atime;
   int64_t  sock_mtime;
   int64_t  sock_ctime;
+  uint32_t owner_uid[2];
+  uint64_t sock_ino[2];
 };
 
 /* Static pool init (main.c, next to pipes_init). */
@@ -223,5 +227,22 @@ void usock_set_path_mode(struct usock *u, uint32_t mode);
 int usock_path_stat(const char *abs_path, struct k_stat *st);
 int usock_path_setattr(const char *abs_path, const struct vfs_setattr *sa);
 int usock_path_unlink(const char *abs_path);
+
+uint64_t usock_ino(struct usock *u, int end);
+
+struct usock_proc_entry {
+  uint64_t sock_ino;
+  uint32_t owner_uid;
+  int type;
+  uint8_t listening;
+  uint8_t connected;
+  int ref_count;
+  uint64_t sk_addr;
+  uint8_t name_len;
+  uint8_t name_bytes[K_UNIX_PATH_MAX];
+};
+
+int usock_proc_snapshot(int skip, struct usock_proc_entry *out, int cap,
+                        int *total_out);
 
 #endif /* UNIX_H */
