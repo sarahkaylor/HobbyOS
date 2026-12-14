@@ -488,6 +488,190 @@ static void test_netns_isolation(void) {
            "NEG: isolated netns connect external IPv6 -> -ENETUNREACH");
 }
 
+/* ========================================================================= */
+/* Part E: Mount namespace & srt-bwrap/bwrap sequence + /proc/self/fd/<N>/sub */
+/* ========================================================================= */
+
+static void test_mnt_ns_bwrap_and_ro(void) {
+  static struct lns_mnt_ns root_ns, ns1, ns2;
+  lns_mnt_ns_init_root(&root_ns);
+  lns_mnt_ns_copy(&ns1, &root_ns, 1);
+
+  char host_out[LINUX_MNT_PATH_MAX];
+  char tmpfs_dir[LINUX_MNT_PATH_MAX];
+  char ns_cwd[LINUX_MNT_PATH_MAX];
+  const struct lns_mnt_ent *ent = 0;
+
+  /* 1. mount(NULL, "/", NULL, MS_REC | MS_SILENT | MS_SLAVE, NULL) */
+  CHECK_EQ(lns_mnt_mount(&ns1, 1, "/", "", "/", "",
+                         L_MS_REC | L_MS_SILENT | L_MS_SLAVE, 0,
+                         0, tmpfs_dir, sizeof(tmpfs_dir)),
+           0, "bwrap step 1: MS_SLAVE | MS_REC on /");
+  CHECK_EQ(ns1.ents[0].prop, LNS_PROP_SLAVE, "/ prop updated to SLAVE");
+
+  /* 2. mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, NULL) */
+  CHECK_EQ(lns_mnt_mount(&ns1, 1, "/", "tmpfs", "/tmp", "tmpfs",
+                         L_MS_NOSUID | L_MS_NODEV, 0, 0, tmpfs_dir,
+                         sizeof(tmpfs_dir)),
+           0, "bwrap step 2: mount tmpfs at /tmp");
+  CHECK_EQ(strcmp(tmpfs_dir, "/tmp/.mntns_1_1"), 0,
+           "tmpfs isolated backing /tmp/.mntns_1_1");
+
+  /* 3. chdir("/tmp") & self-bind newroot/newroot */
+  snprintf(ns_cwd, sizeof(ns_cwd), "/tmp");
+  CHECK_EQ(lns_mnt_mount(&ns1, 1, ns_cwd, "newroot", "newroot", "",
+                         L_MS_MGC_VAL | L_MS_BIND | L_MS_REC | L_MS_SILENT, 0,
+                         0, 0, 0),
+           0, "bwrap step 3: self-bind newroot/newroot");
+  CHECK_EQ(lns_mnt_resolve(&ns1, "/tmp/newroot/etc", host_out,
+                           sizeof(host_out), &ent),
+           0, "resolve inside self-bound newroot");
+  CHECK_EQ(strcmp(host_out, "/tmp/.mntns_1_1/newroot/etc"), 0,
+           "self-bound newroot resolves into tmpfs backing");
+
+  /* 4. pivot_root("/tmp", "oldroot") */
+  CHECK_EQ(lns_mnt_pivot_root(&ns1, ns_cwd, sizeof(ns_cwd), "/tmp", "oldroot",
+                              1),
+           0, "bwrap step 4: pivot_root(/tmp, oldroot)");
+  CHECK_EQ(strcmp(ns_cwd, "/"), 0, "pivot_root updates cwd /tmp -> /");
+  CHECK_EQ(lns_mnt_resolve(&ns1, "/oldroot/usr/bin/true", host_out,
+                           sizeof(host_out), &ent),
+           0, "oldroot/usr/bin/true resolves to host /usr/bin/true");
+  CHECK_EQ(strcmp(host_out, "/usr/bin/true"), 0,
+           "oldroot host path preserved");
+
+  /* 5. ro-bind /oldroot/usr -> /newroot/usr + remount RO + proc + devpts */
+  CHECK_EQ(lns_mnt_mount(&ns1, 1, "/", "/oldroot/usr", "/newroot/usr", "",
+                         L_MS_MGC_VAL | L_MS_BIND | L_MS_REC, 0, 0, 0, 0),
+           0, "bwrap step 5a: bind /oldroot/usr -> /newroot/usr");
+  CHECK_EQ(lns_mnt_mount(&ns1, 1, "/", "none", "/newroot/usr", "",
+                         L_MS_REMOUNT | L_MS_BIND | L_MS_RDONLY | L_MS_NOSUID,
+                         0, 0, 0, 0),
+           0, "bwrap step 5b: remount /newroot/usr MS_RDONLY");
+  CHECK_EQ(lns_mnt_is_ro(&ns1, "/newroot/usr/bin/true"), 1,
+           "/newroot/usr/bin/true is rdonly");
+  CHECK_EQ(lns_mnt_is_ro(&ns1, "/newroot/etc/foo"), 0,
+           "/newroot/etc/foo is writable");
+
+  CHECK_EQ(lns_mnt_mount(&ns1, 1, "/", "oldroot/proc", "/newroot/proc", "",
+                         L_MS_BIND | L_MS_REC, 0, 0, 0, 0),
+           0, "bwrap step 5c: bind oldroot/proc -> /newroot/proc");
+  CHECK_EQ(lns_mnt_mount(&ns1, 1, "/", "devpts", "/newroot/dev/pts", "devpts",
+                         L_MS_NOSUID | L_MS_NOEXEC, 0, 0, tmpfs_dir,
+                         sizeof(tmpfs_dir)),
+           0, "bwrap step 5d: mount devpts at /newroot/dev/pts");
+  CHECK_EQ(strcmp(tmpfs_dir, "/tmp/.mntns_1_2"), 0,
+           "devpts backing /tmp/.mntns_1_2");
+  CHECK_EQ(lns_mnt_mount(&ns1, 1, "/", "/oldroot/etc/resolv.conf",
+                         "/newroot/etc/resolv.conf", "", L_MS_BIND, 1, 0, 0, 0),
+           0, "bwrap step 5e: file bind mount resolv.conf");
+  CHECK_EQ(lns_mnt_resolve(&ns1, "/newroot/etc/resolv.conf", host_out,
+                           sizeof(host_out), &ent),
+           0, "file bind resolves exact file");
+  CHECK_EQ(strcmp(host_out, "/etc/resolv.conf"), 0,
+           "file bind target host /etc/resolv.conf");
+  CHECK_EQ(lns_mnt_resolve(&ns1, "/newroot/etc/resolv.conf/sub", host_out,
+                           sizeof(host_out), &ent),
+           -ENOTDIR, "NEG: file bind rejects child traversal (-ENOTDIR)");
+
+  /* 6. umount2("/oldroot", MNT_DETACH) */
+  CHECK_EQ(lns_mnt_umount2(&ns1, "/", "/tmp/.mntns_1_1", "/oldroot",
+                           L_MNT_DETACH),
+           0, "bwrap step 6: umount2(/oldroot, MNT_DETACH)");
+  CHECK_EQ(lns_mnt_resolve(&ns1, "/oldroot/usr", host_out, sizeof(host_out),
+                           &ent),
+           0, "detached /oldroot no longer reaches host /usr");
+  CHECK_EQ(strcmp(host_out, "/tmp/.mntns_1_1/oldroot/usr"), 0,
+           "/oldroot now hits underlying tmpfs dir");
+  CHECK_EQ(lns_mnt_resolve(&ns1, "/newroot/usr/bin/true", host_out,
+                           sizeof(host_out), &ent),
+           0, "/newroot/usr survives umount2(/oldroot)");
+  CHECK_EQ(strcmp(host_out, "/usr/bin/true"), 0,
+           "/newroot/usr still resolves to host /usr/bin/true");
+
+  /* 7. chdir("/newroot") + pivot_root(".", ".") + umount2(".", MNT_DETACH) */
+  snprintf(ns_cwd, sizeof(ns_cwd), "/newroot");
+  CHECK_EQ(lns_mnt_pivot_root(&ns1, ns_cwd, sizeof(ns_cwd), ".", ".", 1), 0,
+           "bwrap step 7a: pivot_root(., .)");
+  CHECK_EQ(strcmp(ns_cwd, "/"), 0, "pivot_root(., .) updates cwd to /");
+  CHECK_EQ(lns_mnt_umount2(&ns1, ns_cwd, "/tmp/.mntns_1_1", ".", L_MNT_DETACH),
+           0, "bwrap step 7b: umount2(., MNT_DETACH) pops stacked oldroot");
+
+  CHECK_EQ(lns_mnt_resolve(&ns1, "/usr/bin/true", host_out, sizeof(host_out),
+                           &ent),
+           0, "final container /usr/bin/true -> /usr/bin/true");
+  CHECK_EQ(strcmp(host_out, "/usr/bin/true"), 0,
+           "final container host_src == /usr/bin/true");
+  CHECK_EQ(lns_mnt_is_ro(&ns1, "/usr/bin/true"), 1,
+           "final container /usr/bin/true enforces -EROFS");
+  CHECK_EQ(lns_mnt_is_ro(&ns1, "/dev/pts/0"), 0,
+           "final container /dev/pts is rw");
+  CHECK_EQ(lns_mnt_resolve(&ns1, "/proc/self/mountinfo", host_out,
+                           sizeof(host_out), &ent),
+           0, "final container /proc/self/mountinfo resolves");
+  CHECK_EQ(strcmp(host_out, "/proc/self/mountinfo"), 0,
+           "/proc/self/mountinfo -> host /proc/self/mountinfo");
+
+  /* 8. mount_setattr toggle RDONLY */
+  CHECK_EQ(lns_mnt_setattr(&ns1, "/usr", L_AT_EMPTY_PATH | L_AT_RECURSIVE, 0,
+                           L_MOUNT_ATTR_RDONLY, 0),
+           0, "mount_setattr clear RDONLY");
+  CHECK_EQ(lns_mnt_is_ro(&ns1, "/usr/bin/true"), 0,
+           "/usr writable after RDONLY cleared");
+  CHECK_EQ(lns_mnt_setattr(&ns1, "/usr", L_AT_EMPTY_PATH | L_AT_RECURSIVE,
+                           L_MOUNT_ATTR_RDONLY | L_MOUNT_ATTR_NOSUID, 0, 0),
+           0, "mount_setattr set RDONLY|NOSUID");
+  CHECK_EQ(lns_mnt_is_ro(&ns1, "/usr/bin/true"), 1,
+           "/usr rdonly restored by mount_setattr");
+
+  /* 9. mountinfo rendering & copy-on-fork */
+  char mline[1200];
+  int mfound = 0;
+  for (int i = 0; i < ns1.count; i++) {
+    if (ns1.ents[i].active && strcmp(ns1.ents[i].dst, "/usr") == 0) {
+      int ml = lns_mnt_render_mountinfo_line(&ns1.ents[i], mline, sizeof(mline));
+      CHECK(ml > 0, "mountinfo line rendered for /usr");
+      CHECK(strstr(mline, " /usr ro,") != 0,
+            "mountinfo /usr line reports ro,");
+      mfound = 1;
+    }
+  }
+  CHECK_EQ(mfound, 1, "found /usr entry in mountinfo");
+
+  lns_mnt_ns_copy(&ns2, &ns1, 2);
+  CHECK_EQ(ns2.count, ns1.count, "ns copy preserves mount count");
+  CHECK_EQ(lns_mnt_is_ro(&ns2, "/usr/bin/true"), 1, "ns copy preserves ro");
+  CHECK_EQ(lns_mnt_setattr(&ns2, "/usr", L_AT_EMPTY_PATH, 0,
+                           L_MOUNT_ATTR_RDONLY, 0),
+           0, "ns2 mount_setattr clear ro");
+  CHECK_EQ(lns_mnt_is_ro(&ns1, "/usr/bin/true"), 1,
+           "parent ns1 unaffected by child ns2 mount_setattr");
+
+  /* 10. /proc/self/fd/<N>/<subpath> parser */
+  int pfd = -1;
+  const char *sub = 0;
+  CHECK_EQ(lns_parse_fd_subpath("/proc/self/fd/5/uid_map", 42, &pfd, &sub), 1,
+           "parse /proc/self/fd/5/uid_map");
+  CHECK_EQ(pfd, 5, "parsed fd == 5");
+  CHECK_EQ(strcmp(sub, "uid_map"), 0, "parsed subpath == uid_map");
+
+  CHECK_EQ(lns_parse_fd_subpath("/proc/42/fd/7/gid_map", 42, &pfd, &sub), 1,
+           "parse /proc/42/fd/7/gid_map for self=42");
+  CHECK_EQ(pfd, 7, "parsed fd == 7");
+  CHECK_EQ(strcmp(sub, "gid_map"), 0, "parsed subpath == gid_map");
+
+  CHECK_EQ(lns_parse_fd_subpath("/proc/99/fd/7/gid_map", 42, &pfd, &sub), 0,
+           "NEG: foreign /proc/99/fd/... rejected");
+  CHECK_EQ(lns_parse_fd_subpath("/dev/fd/3/sub/a", 42, &pfd, &sub), 1,
+           "parse /dev/fd/3/sub/a");
+  CHECK_EQ(pfd, 3, "parsed /dev/fd fd == 3");
+  CHECK_EQ(strcmp(sub, "sub/a"), 0, "parsed /dev/fd subpath == sub/a");
+  CHECK_EQ(lns_parse_fd_subpath("/proc/self/fd/5", 42, &pfd, &sub), 0,
+           "bare /proc/self/fd/5 without subpath not treated as fd subpath");
+  CHECK_EQ(lns_parse_fd_subpath("/proc/self/fd/5/", 42, &pfd, &sub), 0,
+           "trailing slash only /proc/self/fd/5/ not treated as subpath");
+}
+
 int main(void) {
   test_cred_root_and_drop();
   test_cred_keepcaps_and_capbset();
@@ -496,6 +680,7 @@ int main(void) {
   test_userns_maps_and_cve_2014_8989();
   test_chroot_escape_prevention();
   test_netns_isolation();
+  test_mnt_ns_bwrap_and_ro();
 
   printf("linux_cred_ns_test_host: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

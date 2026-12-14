@@ -221,8 +221,10 @@
 #define L_SYS_pidfd_open 434
 #define L_SYS_clone3 435
 #define L_SYS_close_range 436
+#define L_SYS_openat2 437
 #define L_SYS_faccessat2 439
 #define L_SYS_process_madvise 440
+#define L_SYS_mount_setattr 442
 #define L_SYS_epoll_pwait2 441
 #define L_SYS_fchmodat2 452
 
@@ -410,6 +412,9 @@
 #define L_SYS_arch_prctl 158
 #define L_SYS_setrlimit 160
 #define L_SYS_chroot 161
+#define L_SYS_pivot_root 155
+#define L_SYS_mount 165
+#define L_SYS_umount2 166
 #define L_SYS_gettid 186
 /* tkill(2): musl's raise() uses tkill(tid, sig), not tgkill — an ENOSYS here
    makes raise()/abort() silently do nothing. */
@@ -503,8 +508,10 @@
 #define L_SYS_rseq 334
 #define L_SYS_clone3 435
 #define L_SYS_close_range 436
+#define L_SYS_openat2 437
 #define L_SYS_faccessat2 439
 #define L_SYS_process_madvise 440
+#define L_SYS_mount_setattr 442
 
 /* Highest number in this table.  Numbers above it are definitionally unknown to
  * this layer and must be refused with -ENOSYS (never "assumed".) */
@@ -540,6 +547,7 @@
 #define L_O_DIRECT    040000
 #endif
 #define L_O_CLOEXEC 02000000
+#define L_O_PATH    010000000
 
 /* AArch64 seccomp/signal magic constants (measured from linux/audit.h & asm/sigcontext.h) */
 #ifndef L_AUDIT_ARCH_AARCH64
@@ -661,6 +669,7 @@
 #define L_AT_SYMLINK_NOFOLLOW 0x100
 #define L_AT_EACCESS 0x200
 #define L_AT_EMPTY_PATH 0x1000
+#define L_AT_RECURSIVE  0x8000
 
 /* --- prctl(2) options and shapes (linux/prctl.h) ------------------------- */
 /* Only these are answered; any other option is -EINVAL (Linux returns that for

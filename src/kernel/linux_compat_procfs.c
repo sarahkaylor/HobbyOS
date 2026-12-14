@@ -520,6 +520,7 @@ int linux_procfs_is_file(struct process *cur, const char *path, int open_flags) 
       pf_streq(path, "/proc/swaps") ||
       pf_streq(path, "/proc/disks") ||
       pf_streq(path, "/proc/filesystems") ||
+      pf_streq(path, "/proc/version") ||
       pf_streq(path, "/proc/sys/fs/inotify/max_user_watches") ||
       pf_streq(path, "/proc/sys/fs/inotify/max_user_instances") ||
       pf_streq(path, "/proc/sys/fs/inotify/max_queued_events"))
@@ -529,7 +530,8 @@ int linux_procfs_is_file(struct process *cur, const char *path, int open_flags) 
   if (!pf_parse_proc_pid(cur, path, &t, &rest)) return 0;
   if (pf_streq(rest, "/stat") || pf_streq(rest, "/statm") ||
       pf_streq(rest, "/cmdline") || pf_streq(rest, "/comm") ||
-      pf_streq(rest, "/oom_score") || pf_streq(rest, "/oom_score_adj"))
+      pf_streq(rest, "/oom_score") || pf_streq(rest, "/oom_score_adj") ||
+      pf_streq(rest, "/cgroup") || pf_streq(rest, "/clear_refs"))
     return 1;
   struct process *tidp = 0;
   const char *leaf = 0;
@@ -602,6 +604,11 @@ int linux_procfs_read(struct process *cur, struct file *f, char *ubuf,
     len = blkdev_format_proc_disks(tmp, sizeof tmp);
   } else if (pf_streq(path, "/proc/filesystems")) {
     len = pf_render_filesystems(tmp, (int)sizeof tmp);
+  } else if (pf_streq(path, "/proc/version")) {
+    len = 0;
+    pf_s(tmp, &len, (int)sizeof tmp,
+         "Linux version 6.12.0-hobbyos (gcc version 14.2.0) #1 SMP "
+         "PREEMPT_DYNAMIC\n");
   } else if (pf_streq(path, "/proc/sys/fs/inotify/max_user_watches")) {
     len = 0;
     pf_s(tmp, &len, (int)sizeof tmp, "524288\n");
@@ -636,6 +643,12 @@ int linux_procfs_read(struct process *cur, struct file *f, char *ubuf,
       pf_i(tmp, &len, (int)sizeof tmp, (int64_t)process_get_oom_score_adj(t->pid));
       pf_c(tmp, &len, (int)sizeof tmp, '\n');
       tmp[len] = '\0';
+    } else if (pf_streq(rest, "/cgroup")) {
+      len = 0;
+      pf_s(tmp, &len, (int)sizeof tmp, "0::/\n");
+    } else if (pf_streq(rest, "/clear_refs")) {
+      len = 0;
+      tmp[0] = '\0';
     } else {
       struct process *tidp = 0;
       const char *leaf = 0;
@@ -662,26 +675,29 @@ int linux_procfs_is_writable(struct process *cur, const char *path) {
   struct process *t = 0;
   const char *rest = 0;
   if (!pf_parse_proc_pid(cur, path, &t, &rest)) return 0;
-  return pf_streq(rest, "/oom_score_adj");
+  return pf_streq(rest, "/oom_score_adj") || pf_streq(rest, "/clear_refs");
 }
 
 /* Write handler for writable virtual files owned by linux_compat_procfs
- * (/proc/{self,<pid>}/oom_score_adj).  Returns -ENOSYS for paths not owned
- * here so fs.c falls through to linux_compat_procfs_write (uid_map/setgroups). */
+ * (/proc/{self,<pid>}/oom_score_adj, /proc/{self,<pid>}/clear_refs).
+ * Returns -ENOSYS for paths not owned here so fs.c falls through to
+ * linux_compat_procfs_write (uid_map/setgroups). */
 int linux_procfs_write(struct process *cur, const char *path, const void *buf,
                        int size) {
   if (!path || path[0] != '/') return -ENOSYS;
   struct process *t = 0;
   const char *rest = 0;
   if (!pf_parse_proc_pid(cur, path, &t, &rest)) return -ENOSYS;
-  if (!pf_streq(rest, "/oom_score_adj")) return -ENOSYS;
+  int is_oom = pf_streq(rest, "/oom_score_adj");
+  int is_clear = pf_streq(rest, "/clear_refs");
+  if (!is_oom && !is_clear) return -ENOSYS;
   if (!buf || size <= 0) return -EINVAL;
 
   const char *s = (const char *)buf;
   int i = 0;
   while (i < size && (s[i] == ' ' || s[i] == '\t')) i++;
   int neg = 0;
-  if (i < size && (s[i] == '-' || s[i] == '+')) {
+  if (is_oom && i < size && (s[i] == '-' || s[i] == '+')) {
     neg = (s[i] == '-');
     i++;
   }
@@ -698,6 +714,10 @@ int linux_procfs_write(struct process *cur, const char *path, const void *buf,
     i++;
   }
   if (i != size) return -EINVAL;
+  if (is_clear) {
+    if (val < 1 || val > 5) return -EINVAL;
+    return size;
+  }
   if (neg) val = -val;
   if (val < OOM_SCORE_ADJ_MIN || val > OOM_SCORE_ADJ_MAX) return -EINVAL;
   int rc = process_set_oom_score_adj(t->pid, (int)val);
@@ -1034,7 +1054,33 @@ void linux_procfs_test_suite(void) {
   for (int i = 0; i < 8; i++) EXPECT_EQ(zbuf[i], 0);
   file_close(cur, zfd);
 
-  /* 8. Sandbox paths remain unclaimed (zero collision with @kernel-sandbox). */
+  /* 8. /proc/version, /proc/self/cgroup, /proc/self/clear_refs. */
+  EXPECT_EQ(linux_procfs_is_file(cur, "/proc/version", 0), 1);
+  int vfd = file_open(cur, "/proc/version", 0);
+  ASSERT(vfd >= 0);
+  char vbuf[128] = {0};
+  int vn = file_read(cur, vfd, vbuf, (int)sizeof(vbuf) - 1, 0);
+  ASSERT(vn > 0);
+  vbuf[vn] = '\0';
+  ASSERT(pf_prefix(vbuf, "Linux version 6.12", 0));
+  file_close(cur, vfd);
+
+  EXPECT_EQ(linux_procfs_is_file(cur, "/proc/self/cgroup", 0), 1);
+  int cgfd = file_open(cur, "/proc/self/cgroup", 0);
+  ASSERT(cgfd >= 0);
+  char cgbuf[32] = {0};
+  int cgn = file_read(cur, cgfd, cgbuf, (int)sizeof(cgbuf) - 1, 0);
+  EXPECT_EQ(cgn, 5);
+  EXPECT_EQ(pf_streq(cgbuf, "0::/\n"), 1);
+  file_close(cur, cgfd);
+
+  EXPECT_EQ(linux_procfs_is_file(cur, "/proc/self/clear_refs", 0), 1);
+  EXPECT_EQ(linux_procfs_is_writable(cur, "/proc/self/clear_refs"), 1);
+  EXPECT_EQ(linux_procfs_write(cur, "/proc/self/clear_refs", "1\n", 2), 2);
+  EXPECT_EQ(linux_procfs_write(cur, "/proc/self/clear_refs", "4", 1), 1);
+  EXPECT_EQ(linux_procfs_write(cur, "/proc/self/clear_refs", "99", 2), -EINVAL);
+
+  /* 9. Sandbox paths remain unclaimed (zero collision with @kernel-sandbox). */
   EXPECT_EQ(linux_procfs_is_file(cur, "/proc/self/status", 0), 0);
   EXPECT_EQ(linux_procfs_is_file(cur, "/proc/self/uid_map", 0), 0);
   EXPECT_EQ(linux_procfs_is_dir(cur, "/proc/self/fdinfo"), 0);

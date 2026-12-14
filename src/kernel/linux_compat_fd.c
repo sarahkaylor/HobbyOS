@@ -1546,34 +1546,57 @@ static int l_parse_self_fd(struct process *p, const char *path, int *fd_out) {
  * than silently resolving the name against the cwd (which would open the WRONG
  * file).
  */
-static int l_fd_openat_common(struct process *p, struct trap_frame *tf,
-                              int dirfd, uint64_t upath, int flags, int mode) {
-  char path[VFS_PATH_MAX];
-
-  int r = l_copy_cstr(p, path, upath, sizeof path);
-  if (r != 0) return l_ret(tf, r);
+static int l_fd_openat_kpath(struct process *p, struct trap_frame *tf,
+                               int dirfd, char path[VFS_PATH_MAX], int flags,
+                               int mode) {
   if (path[0] == '\0') return l_ret(tf, -ENOENT);
+  int real_chroot = linux_ns_has_real_chroot(p);
   int chrooted = linux_ns_has_chroot(p);
-  if (!chrooted && dirfd != L_AT_FDCWD && path[0] != '/') {
-    char resolved[VFS_PATH_MAX];
-    r = l_resolve_at_path(p, dirfd, upath, resolved, sizeof resolved);
-    if (r != 0) return l_ret(tf, r);
-    int ri = 0;
-    while (resolved[ri] && ri < (int)sizeof path - 1) {
-      path[ri] = resolved[ri];
-      ri++;
+  int from_fd_subpath = 0;
+  if (!chrooted) {
+    char fd_exp[VFS_PATH_MAX];
+    int expanded = 0;
+    int fr = linux_ns_resolve_fd_subpath_base(p, dirfd, path, fd_exp,
+                                              sizeof(fd_exp), &expanded);
+    if (fr != 0) return l_ret(tf, fr);
+    if (expanded > 0) {
+      int ri = 0;
+      while (fd_exp[ri] && ri < VFS_PATH_MAX - 1) {
+        path[ri] = fd_exp[ri];
+        ri++;
+      }
+      path[ri] = '\0';
+      from_fd_subpath = 1;
+    } else if (dirfd != L_AT_FDCWD && path[0] != '/') {
+      char base[VFS_PATH_MAX];
+      int br = file_path_of(p, dirfd, base, sizeof base);
+      if (br == -EBADF) return l_ret(tf, -EBADF);
+      if (br != 0) return l_ret(tf, -ENOTDIR);
+      char joined[VFS_PATH_MAX];
+      int n = 0;
+      for (int i = 0; base[i] && n < VFS_PATH_MAX - 1; i++) joined[n++] = base[i];
+      if (n == 0 || joined[n - 1] != '/') {
+        if (n >= VFS_PATH_MAX - 1) return l_ret(tf, -ENAMETOOLONG);
+        joined[n++] = '/';
+      }
+      for (int i = 0; path[i]; i++) {
+        if (n >= VFS_PATH_MAX - 1) return l_ret(tf, -ENAMETOOLONG);
+        joined[n++] = path[i];
+      }
+      joined[n] = '\0';
+      if (vfs_abs_path(joined, path, VFS_PATH_MAX) != 0)
+        return l_ret(tf, -ENAMETOOLONG);
     }
-    path[ri] = '\0';
   }
 
   int kflags = l_open_flags_to_kernel(flags) & ~L_O_CLOEXEC;
 
   /* /proc/self/fd/N: re-open the file the fd names with an independent open
      file description and new open_flags (e.g. Chrome O_TMPFILE/memfd ->
-     open("/proc/self/fd/N", O_RDONLY|O_CLOEXEC)).  Disabled under chroot
+     open("/proc/self/fd/N", O_RDONLY|O_CLOEXEC)).  Disabled under real chroot
      unless resolved via a pre-chroot capability dirfd. */
   int self_fd = -1;
-  if (!chrooted && l_parse_self_fd(p, path, &self_fd)) {
+  if (!real_chroot && l_parse_self_fd(p, path, &self_fd)) {
     return l_ret(tf, file_reopen_fd(p, self_fd, kflags,
                                     (flags & L_O_CLOEXEC) != 0));
   }
@@ -1582,7 +1605,9 @@ static int l_fd_openat_common(struct process *p, struct trap_frame *tf,
      open a DIFFERENT file; refuse it instead. */
   int len = 0;
   while (path[len]) len++;
-  if (len >= 255) return l_ret(tf, -ENAMETOOLONG);
+  if (!chrooted && !from_fd_subpath && len >= 255)
+    return l_ret(tf, -ENAMETOOLONG);
+  if (len >= VFS_PATH_MAX) return l_ret(tf, -ENAMETOOLONG);
 
   char abs[VFS_PATH_MAX];
   char cap_dir[VFS_PATH_MAX];
@@ -1596,6 +1621,13 @@ static int l_fd_openat_common(struct process *p, struct trap_frame *tf,
   }
 
   int fd = file_open_mode(p, abs, kflags, mode);
+  if (fd == -ENOENT && !(flags & L_O_CREAT) &&
+      abs[0] == '/' && abs[1] == 'd' && abs[2] == 'e' && abs[3] == 'v' &&
+      abs[4] == '/' && abs[5] == 'f' && abs[6] == 'u' && abs[7] == 'l' &&
+      abs[8] == 'l' && abs[9] == '\0') {
+    char zpath[VFS_PATH_MAX] = "/dev/zero";
+    fd = file_open_mode(p, zpath, kflags, mode);
+  }
   /* M6/L31: the engine's ScriptingAssemblies.json read is a NATIVE Unity
      path and its failure silently empties the assembly list.  One row here
      says whether the open happened and with which flags. */
@@ -1661,6 +1693,57 @@ static int l_fd_openat_common(struct process *p, struct trap_frame *tf,
   return l_ret(tf, fd);
 }
 
+static int l_fd_openat_common(struct process *p, struct trap_frame *tf,
+                              int dirfd, uint64_t upath, int flags, int mode) {
+  char path[VFS_PATH_MAX];
+  int r = l_copy_cstr(p, path, upath, sizeof path);
+  if (r != 0) return l_ret(tf, r);
+  return l_fd_openat_kpath(p, tf, dirfd, path, flags, mode);
+}
+
+static int l_fd_openat2(struct process *p, struct trap_frame *tf) {
+  int dirfd = (int)l_argi(tf, 0);
+  uint64_t upath = l_arg(tf, 1);
+  uint64_t uhow = l_arg(tf, 2);
+  uint64_t usize = l_arg(tf, 3);
+  if (!uhow) return l_ret(tf, -EFAULT);
+  struct {
+    uint64_t flags;
+    uint64_t mode;
+    uint64_t resolve;
+  } how;
+  if (usize < sizeof how || usize > 4096) return l_ret(tf, -EINVAL);
+  int r = l_copy_from_user(p, &how, uhow, sizeof how);
+  if (r != 0) return l_ret(tf, r);
+  if (how.resolve & ~0x3FULL) return l_ret(tf, -EINVAL);
+
+  char path[VFS_PATH_MAX];
+  r = l_copy_cstr(p, path, upath, sizeof path);
+  if (r != 0) return l_ret(tf, r);
+  if (path[0] == '\0') return l_ret(tf, -ENOENT);
+
+  /* RESOLVE_IN_ROOT (0x10): treat leading '/' as relative to dirfd. */
+  if ((how.resolve & 0x10ULL) && dirfd != L_AT_FDCWD && path[0] == '/') {
+    int skip = 0;
+    while (path[skip] == '/') skip++;
+    if (path[skip] == '\0') {
+      path[0] = '.';
+      path[1] = '\0';
+    } else {
+      int j = 0;
+      while (path[skip + j]) {
+        path[j] = path[skip + j];
+        j++;
+      }
+      path[j] = '\0';
+    }
+  }
+
+  int flags = (int)how.flags;
+  int mode = (flags & L_O_CREAT) ? (int)how.mode : 0666;
+  return l_fd_openat_kpath(p, tf, dirfd, path, flags, mode);
+}
+
 static int l_fd_openat(struct process *p, struct trap_frame *tf) {
   int flags = (int)l_argi(tf, 2);
   int mode = (flags & L_O_CREAT) ? (int)l_argi(tf, 3) : 0666;
@@ -1675,10 +1758,16 @@ static int l_fd_open(struct process *p, struct trap_frame *tf) {
   if (l_copy_cstr(p, path, upath, sizeof path) != 0)
     return 0; /* decline: let fallback compat_open return exact errno */
   int self_fd = -1;
-  if (!linux_ns_has_chroot(p) && l_parse_self_fd(p, path, &self_fd)) {
+  if (!linux_ns_has_real_chroot(p) && l_parse_self_fd(p, path, &self_fd)) {
     int kflags = l_open_flags_to_kernel(flags) & ~L_O_CLOEXEC;
     return l_ret(tf, file_reopen_fd(p, self_fd, kflags,
                                     (flags & L_O_CLOEXEC) != 0));
+  }
+  int sub_fd = -1;
+  const char *sub = 0;
+  if (lns_parse_fd_subpath(path, linux_ns_getpid(p), &sub_fd, &sub)) {
+    int mode = (flags & L_O_CREAT) ? (int)l_argi(tf, 2) : 0666;
+    return l_fd_openat_common(p, tf, L_AT_FDCWD, upath, flags, mode);
   }
   return 0; /* decline: preserve legacy compat_open SONAME staging */
 }
@@ -2777,6 +2866,9 @@ const struct l_sysent l_tab_fd[] = { {L_SYS_fsync, l_fd_fsync, "fsync"},
   /* descriptors */
   {L_SYS_open, l_fd_open, "open"},
   {L_SYS_openat, l_fd_openat, "openat"},
+#ifdef L_SYS_openat2
+  {L_SYS_openat2, l_fd_openat2, "openat2"},
+#endif
   {L_SYS_creat, l_fd_creat, "creat"},
   {L_SYS_fchmod, l_fd_fchmod, "fchmod"},
   {L_SYS_fchown, l_fd_fchown, "fchown"},
