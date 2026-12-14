@@ -681,6 +681,20 @@ static void scenario_write(int bs, const char *features, int cache) {
         "read after unlink");
   ext2_iput(&FS, tmpi);
   CHECK(FS.free_blocks > fb_before, "freed at last close");
+  /* rename-overwrite while pinned: old inode blocks kept until last iput */
+  fill(b, 9000, 9);
+  CHECK(put("/EXT/ren_old", 0, b, 9000) == 0, "ren_old");
+  fill(chk, 4096, 10);
+  CHECK(put("/EXT/ren_new", 0, chk, 4096) == 0, "ren_new");
+  uint32_t oldi = ino_of("/EXT/ren_old");
+  uint64_t fb_ren = FS.free_blocks;
+  ext2_iget(&FS, oldi);
+  CHECK(rename_at("/EXT/ren_new", "/EXT/ren_old") == 0, "rename overwrite pinned");
+  CHECK(FS.free_blocks == fb_ren, "old blocks kept while pinned after rename");
+  CHECK(ext2_read(&FS, oldi, 0, chk, 100) == 100 && !memcmp(chk, b, 100),
+        "read old inode after rename overwrite");
+  ext2_iput(&FS, oldi);
+  CHECK(FS.free_blocks > fb_ren, "old inode freed after rename at last iput");
   /* name validation */
   uint32_t xi;
   char longname[300];

@@ -59,6 +59,8 @@ extern void process_nap_ms(uint32_t ms);
 #define FG_WORDS 32
 #define EXT2V_BOUNCE_MAX (64u * 1024u)
 
+#define EXT2V_UNLINKED_MAX 512
+
 struct ext2_mount_ctx {
   struct ext2_fs fs;
   ylock_t lock;
@@ -67,6 +69,11 @@ struct ext2_mount_ctx {
   uint32_t dev_id;
   char mountpoint[256];
   struct vfs_mount *mnt;
+
+  /* Inodes unlinked/overwritten while still mapped via page_cache; pinned
+     with an ext2_iget ref until all open FDs AND mappings release them. */
+  uint32_t unlinked_inos[EXT2V_UNLINKED_MAX];
+  int nunlinked_inos;
 
   /* Lock-hold diagnostics */
   const void *volatile hold_site;
@@ -323,6 +330,8 @@ static void flusher_guard_check(struct ext2_mount_ctx *ctx,
                       c ? c->pid : -1, (unsigned long)ctx->flusher_pid);
 }
 
+static void ext2v_reap_unlinked(struct ext2_mount_ctx *ctx, int force_shutdown);
+
 static void flusher_task(void *arg) {
   struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)arg;
   __atomic_store_n(&ctx->fl_started, 1, __ATOMIC_RELEASE);
@@ -357,6 +366,8 @@ static void flusher_task(void *arg) {
     int others = process_others_alive(ctx->flusher_pid);
     if (others) seen_other = 1;
     if (seen_other && !others) {
+      if (__atomic_load_n(&ctx->nunlinked_inos, __ATOMIC_ACQUIRE) > 0)
+        ext2v_reap_unlinked(ctx, 0);
       ctx_lock(ctx);
       if (!ext2_dirty(&ctx->fs)) {
         ctx->dirty_since = 0;
@@ -380,6 +391,8 @@ static void flusher_task(void *arg) {
     }
     process_nap_ms(50);
     flusher_guard_check(ctx, guard);
+    if (__atomic_load_n(&ctx->nunlinked_inos, __ATOMIC_ACQUIRE) > 0)
+      ext2v_reap_unlinked(ctx, 0);
     __atomic_fetch_sub(&ctx->fl_inside, 1, __ATOMIC_SEQ_CST);
   }
 }
@@ -502,6 +515,53 @@ static uint32_t ext2v_open_refs_locked(const struct ext2_fs *fs, uint32_t ino) {
       return fs->open[i].refs;
   }
   return 0;
+}
+
+static int ext2v_track_unlinked_locked(struct ext2_mount_ctx *ctx,
+                                       uint32_t ino) {
+  if (!ctx || ino == 0) return 0;
+  for (int i = 0; i < ctx->nunlinked_inos; i++) {
+    if (ctx->unlinked_inos[i] == ino) return 0;
+  }
+  if (ctx->nunlinked_inos >= EXT2V_UNLINKED_MAX) return 0;
+  ctx->unlinked_inos[ctx->nunlinked_inos++] = ino;
+  return 1;
+}
+
+static void ext2v_reap_unlinked(struct ext2_mount_ctx *ctx, int force_shutdown) {
+  if (!ctx || !ctx->mounted || !ctx->mnt) return;
+  if (__atomic_load_n(&ctx->nunlinked_inos, __ATOMIC_ACQUIRE) == 0) return;
+
+  uint32_t mid =
+      pcache_is_ready() ? pcache_mount_id(ctx->mnt) : PCACHE_DOM_NONE;
+  uint32_t drop[EXT2V_UNLINKED_MAX];
+  int ndrop = 0;
+
+  ctx_lock(ctx);
+  for (int i = 0; i < ctx->nunlinked_inos;) {
+    uint32_t ino = ctx->unlinked_inos[i];
+    if (ext2v_open_refs_locked(&ctx->fs, ino) == 1 &&
+        (force_shutdown || !pcache_is_ready() ||
+         !pcache_key_in_use(mid, (uint64_t)ino))) {
+      if (ndrop < EXT2V_UNLINKED_MAX) drop[ndrop++] = ino;
+      ctx->unlinked_inos[i] = ctx->unlinked_inos[--ctx->nunlinked_inos];
+    } else {
+      i++;
+    }
+  }
+  ctx_unlock(ctx);
+
+  if (ndrop == 0) return;
+  if (pcache_is_ready()) {
+    for (int i = 0; i < ndrop; i++)
+      pcache_drop_key(mid, (uint64_t)drop[i], 1);
+  }
+  ctx_lock(ctx);
+  int mutated = 0;
+  for (int i = 0; i < ndrop; i++) {
+    if (ext2_iput(&ctx->fs, drop[i]) == 0) mutated = 1;
+  }
+  ctx_unlock_flush(ctx, mutated);
 }
 
 static void ext2v_overlay_pcache_stat(struct vfs_mount *mnt, uint32_t ino,
@@ -672,6 +732,8 @@ static int ext2_vfs_unmount_ex(struct vfs_mount *mnt, int shutdown) {
     }
   }
 
+  ext2v_reap_unlinked(ctx, shutdown);
+
   ctx_lock(ctx);
   if (ctx->mounted) {
     (void)ext2_umount(&ctx->fs);
@@ -806,6 +868,8 @@ static int ext2_vfs_open(struct vfs_mount *mnt, const char *rel, int flags,
     vfs_notify_event(f->path, VFS_EV_CREATE, 0);
   else if (trunc_done && f->path[0] == '/')
     vfs_notify_event(f->path, VFS_EV_MODIFY, 0);
+  if (__atomic_load_n(&ctx->nunlinked_inos, __ATOMIC_ACQUIRE) > 0)
+    ext2v_reap_unlinked(ctx, 0);
   return 0;
 }
 
@@ -813,6 +877,7 @@ static int ext2_vfs_close(struct vfs_mount *mnt, struct file *f) {
   if (!mnt || !mnt->fs_data) return 0;
   struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
   if (!ctx->mounted) return 0;
+  uint32_t mid = pcache_is_ready() ? pcache_mount_id(mnt) : PCACHE_DOM_NONE;
   int drop_pcache = 0;
   int need_sync = 0;
   if (pcache_is_ready() && f->type == FILE_TYPE_EXT2) {
@@ -820,17 +885,18 @@ static int ext2_vfs_close(struct vfs_mount *mnt, struct file *f) {
     struct ext2_stat es;
     uint32_t orefs = ext2v_open_refs_locked(&ctx->fs, f->ext2.ino);
     int unlinked_last = (orefs == 1 &&
+                         !pcache_key_in_use(mid, (uint64_t)f->ext2.ino) &&
                          (ext2_stat(&ctx->fs, f->ext2.ino, &es) != 0 ||
                           es.nlink == 0));
     ctx_unlock(ctx);
     if (unlinked_last)
-      pcache_drop_key(pcache_mount_id(mnt), (uint64_t)f->ext2.ino, 1);
+      pcache_drop_key(mid, (uint64_t)f->ext2.ino, 1);
     else
       need_sync = 1;
   }
   if (need_sync) {
     struct vm_object *po =
-        pcache_lookup(pcache_mount_id(mnt), (uint64_t)f->ext2.ino);
+        pcache_lookup(mid, (uint64_t)f->ext2.ino);
     if (po) {
       (void)pcache_sync(po);
       vm_object_unref(po);
@@ -839,10 +905,22 @@ static int ext2_vfs_close(struct vfs_mount *mnt, struct file *f) {
   ctx_lock(ctx);
   if (ctx->is_ext_obj && !pcache_is_ready())
     (void)ext2_obj_writeback_locked(f->ext2.ino);
-  (void)ext2_iput(&ctx->fs, f->ext2.ino);
+  int transferred_to_unlinked = 0;
   if (pcache_is_ready() && f->type == FILE_TYPE_EXT2) {
     struct ext2_stat es;
+    uint32_t orefs = ext2v_open_refs_locked(&ctx->fs, f->ext2.ino);
+    if (orefs == 1 && pcache_key_in_use(mid, (uint64_t)f->ext2.ino) &&
+        ext2_stat(&ctx->fs, f->ext2.ino, &es) == 0 && es.nlink == 0) {
+      transferred_to_unlinked = ext2v_track_unlinked_locked(ctx, f->ext2.ino);
+    }
+  }
+  if (!transferred_to_unlinked)
+    (void)ext2_iput(&ctx->fs, f->ext2.ino);
+  if (pcache_is_ready() && f->type == FILE_TYPE_EXT2 &&
+      !transferred_to_unlinked) {
+    struct ext2_stat es;
     if (ext2v_open_refs_locked(&ctx->fs, f->ext2.ino) == 0 &&
+        !pcache_key_in_use(mid, (uint64_t)f->ext2.ino) &&
         (ext2_stat(&ctx->fs, f->ext2.ino, &es) != 0 || es.nlink == 0)) {
       drop_pcache = 1;
     }
@@ -854,7 +932,9 @@ static int ext2_vfs_close(struct vfs_mount *mnt, struct file *f) {
   }
   ctx_unlock_flush(ctx, 1);
   if (drop_pcache)
-    pcache_drop_key(pcache_mount_id(mnt), (uint64_t)f->ext2.ino, 1);
+    pcache_drop_key(mid, (uint64_t)f->ext2.ino, 1);
+  if (__atomic_load_n(&ctx->nunlinked_inos, __ATOMIC_ACQUIRE) > 0)
+    ext2v_reap_unlinked(ctx, 0);
   return 0;
 }
 
@@ -1164,32 +1244,50 @@ static int ext2_vfs_unlink(struct vfs_mount *mnt, const char *rel,
                            char *redir, int redir_cap) {
   if (!mnt || !mnt->fs_data) return -ENODEV;
   struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  if (__atomic_load_n(&ctx->nunlinked_inos, __ATOMIC_ACQUIRE) > 0)
+    ext2v_reap_unlinked(ctx, 0);
+  uint32_t mid = pcache_is_ready() ? pcache_mount_id(mnt) : PCACHE_DOM_NONE;
   struct ext2_res r;
   ctx_lock(ctx);
   int rc = ctx_resolve(ctx, rel, 0, &r, redir, redir_cap);
   int mutated = 0;
   uint32_t dead_ino = 0;
+  int pinned_here = 0;
   if (rc == 0) {
     if (r.name_len == 0)
       rc = -EISDIR;
     else {
       dead_ino = r.ino;
+      if (dead_ino && pcache_is_ready() &&
+          pcache_key_in_use(mid, (uint64_t)dead_ino)) {
+        if (ext2_iget(&ctx->fs, dead_ino) == 0) pinned_here = 1;
+      }
       rc = ext2_unlink(&ctx->fs, r.parent, r.name, r.name_len);
       if (ctx->is_ext_obj && !pcache_is_ready()) (void)ext2_obj_reap_locked();
       mutated = 1;
     }
   }
   int drop_pcache = 0;
+  if (pinned_here) {
+    struct ext2_stat es;
+    int keep_pin = (rc == 0 && ext2_stat(&ctx->fs, dead_ino, &es) == 0 &&
+                    es.nlink == 0 && pcache_is_ready() &&
+                    pcache_key_in_use(mid, (uint64_t)dead_ino));
+    if (!keep_pin || !ext2v_track_unlinked_locked(ctx, dead_ino)) {
+      (void)ext2_iput(&ctx->fs, dead_ino);
+    }
+  }
   if (rc == 0 && dead_ino && pcache_is_ready()) {
     struct ext2_stat es;
     if (ext2v_open_refs_locked(&ctx->fs, dead_ino) == 0 &&
+        !pcache_key_in_use(mid, (uint64_t)dead_ino) &&
         (ext2_stat(&ctx->fs, dead_ino, &es) != 0 || es.nlink == 0)) {
       drop_pcache = 1;
     }
   }
   ctx_unlock_flush(ctx, mutated);
   if (drop_pcache)
-    pcache_drop_key(pcache_mount_id(mnt), (uint64_t)dead_ino, 1);
+    pcache_drop_key(mid, (uint64_t)dead_ino, 1);
   if (rc == 0 && r.path[0] == '/')
     vfs_notify_event(r.path, VFS_EV_DELETE, 0);
   return rc;
@@ -1199,6 +1297,9 @@ static int ext2_vfs_rename(struct vfs_mount *mnt, const char *old_rel,
                            const char *new_rel, int flags) {
   if (!mnt || !mnt->fs_data) return -ENODEV;
   struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  if (__atomic_load_n(&ctx->nunlinked_inos, __ATOMIC_ACQUIRE) > 0)
+    ext2v_reap_unlinked(ctx, 0);
+  uint32_t mid = pcache_is_ready() ? pcache_mount_id(mnt) : PCACHE_DOM_NONE;
   struct ext2_res a, b;
   int is_dir = 0;
   ctx_lock(ctx);
@@ -1222,13 +1323,28 @@ static int ext2_vfs_rename(struct vfs_mount *mnt, const char *old_rel,
   }
   int mutated = 0;
   uint32_t drop_ino = 0;
+  int pinned_here = 0;
   if (rc == 0) {
+    if (over_ino && pcache_is_ready() &&
+        pcache_key_in_use(mid, (uint64_t)over_ino)) {
+      if (ext2_iget(&ctx->fs, over_ino) == 0) pinned_here = 1;
+    }
     rc = ext2_rename(&ctx->fs, a.parent, a.name, a.name_len, b.parent, b.name,
                      b.name_len);
     mutated = 1;
+    if (pinned_here) {
+      struct ext2_stat es;
+      int keep_pin = (rc == 0 && ext2_stat(&ctx->fs, over_ino, &es) == 0 &&
+                      es.nlink == 0 && pcache_is_ready() &&
+                      pcache_key_in_use(mid, (uint64_t)over_ino));
+      if (!keep_pin || !ext2v_track_unlinked_locked(ctx, over_ino)) {
+        (void)ext2_iput(&ctx->fs, over_ino);
+      }
+    }
     if (rc == 0 && over_ino && pcache_is_ready()) {
       struct ext2_stat es;
       if (ext2v_open_refs_locked(&ctx->fs, over_ino) == 0 &&
+          !pcache_key_in_use(mid, (uint64_t)over_ino) &&
           (ext2_stat(&ctx->fs, over_ino, &es) != 0 || es.nlink == 0)) {
         drop_ino = over_ino;
       }
@@ -1236,7 +1352,7 @@ static int ext2_vfs_rename(struct vfs_mount *mnt, const char *old_rel,
   }
   ctx_unlock_flush(ctx, mutated);
   if (drop_ino)
-    pcache_drop_key(pcache_mount_id(mnt), (uint64_t)drop_ino, 1);
+    pcache_drop_key(mid, (uint64_t)drop_ino, 1);
   if (rc == 0 && a.path[0] == '/' && b.path[0] == '/')
     vfs_notify_rename(a.path, b.path, is_dir);
   return rc;
@@ -1395,6 +1511,8 @@ static int ext2_vfs_fsync(struct vfs_mount *mnt, struct file *f) {
   ctx->ncommit_sync++;
   if (!ext2_dirty(&ctx->fs)) ctx->dirty_since = 0;
   ctx_unlock_flush(ctx, 1);
+  if (__atomic_load_n(&ctx->nunlinked_inos, __ATOMIC_ACQUIRE) > 0)
+    ext2v_reap_unlinked(ctx, 0);
   return wrc ? wrc : rc;
 }
 
@@ -1518,6 +1636,8 @@ static int ext2_vfs_statfs(struct vfs_mount *mnt, const char *rel,
   (void)rel;
   if (!mnt || !mnt->fs_data || !out) return -ENODEV;
   struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  if (__atomic_load_n(&ctx->nunlinked_inos, __ATOMIC_ACQUIRE) > 0)
+    ext2v_reap_unlinked(ctx, 0);
   struct ext2_statfs sf;
   ctx_lock(ctx);
   int rc = ext2_statfs(&ctx->fs, &sf);

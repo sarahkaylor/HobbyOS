@@ -104,6 +104,7 @@ int pcache_truncate(struct vm_object *obj, uint64_t new_size);
 uint64_t pcache_invalidate_obj(struct vm_object *obj, int force_drop_dirty);
 uint64_t pcache_invalidate_mount(uint32_t mount_id, int force_drop_dirty);
 void pcache_drop_key(uint32_t mount_id, uint64_t file_key, int force_drop_dirty);
+int pcache_key_in_use(uint32_t mount_id, uint64_t file_key);
 void pcache_rekey(struct vm_object *obj, uint32_t new_mount_id, uint64_t new_file_key);
 uint64_t pcache_evict_pages(uint64_t want);
 

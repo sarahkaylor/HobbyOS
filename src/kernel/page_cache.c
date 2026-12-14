@@ -1197,6 +1197,23 @@ uint64_t pcache_invalidate_mount(uint32_t mount_id, int force_drop_dirty) {
   return dropped;
 }
 
+int pcache_key_in_use(uint32_t mount_id, uint64_t file_key) {
+  if (!pc_ready || mount_id == PCACHE_DOM_NONE)
+    return 0;
+  spinlock_acquire(&pcache_lock);
+  uint32_t b = 0, prev = PCACHE_NIL;
+  uint32_t s = pc_find_slot_locked(mount_id, file_key, &b, &prev);
+  int busy = 0;
+  if (s != PCACHE_NIL) {
+    struct vm_object *obj = pc_slots[s].obj;
+    if (pc_slots[s].hold > 0 ||
+        (obj && obj->used && __atomic_load_n(&obj->refs, __ATOMIC_ACQUIRE) > 1))
+      busy = 1;
+  }
+  spinlock_release(&pcache_lock);
+  return busy;
+}
+
 void pcache_drop_key(uint32_t mount_id, uint64_t file_key, int force_drop_dirty) {
   if (!pc_ready || mount_id == PCACHE_DOM_NONE)
     return;
@@ -1215,6 +1232,13 @@ void pcache_drop_key(uint32_t mount_id, uint64_t file_key, int force_drop_dirty)
       spinlock_release(&pcache_lock);
       pc_busy_pause(spin++);
       continue;
+    }
+    if (pc_slots[s].obj && pc_slots[s].obj->used &&
+        __atomic_load_n(&pc_slots[s].obj->refs, __ATOMIC_ACQUIRE) > 1) {
+      /* Live mmap/execve mapping still holds this object: keep pc_slot intact
+         so subsequent page faults stay on the page-cache path. */
+      spinlock_release(&pcache_lock);
+      return;
     }
     if (prev == PCACHE_NIL)
       pc_buckets[b] = pc_slots[s].next;

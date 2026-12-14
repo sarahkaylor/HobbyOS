@@ -222,13 +222,38 @@ uint64_t ext2_obj_page(struct vm_object *o, uint64_t off, int *err) {
     *err = -ENOMEM; /* cp-pagein (H9-12): a shortage, not an I/O error */
     return 0;
   }
+  /* Prefer the object's own VFS mount (e.g. GPT root ext2) before falling
+     back to legacy /EXT (ext2v_fs() is NULL when only root ext2 is mounted). */
+  if (o->pc_mnt && o->pc_mnt->ops && o->pc_mnt->ops->read_page) {
+    struct vfs_vnode vn;
+    volatile uint8_t *zv = (volatile uint8_t *)&vn;
+    for (unsigned i = 0; i < sizeof(vn); i++) zv[i] = 0;
+    vn.mnt = o->pc_mnt;
+    vn.ino = o->ext2_ino ? o->ext2_ino : o->pc_file_key;
+    vn.size = o->size;
+    int rc = o->pc_mnt->ops->read_page(o->pc_mnt, &vn, idx * FRAME_SIZE,
+                                       phys_to_virt(nf));
+    uint64_t res = 0;
+    if (rc >= 0) {
+      zero_bytes(nf, (uint32_t)rc, FRAME_SIZE);
+      __builtin___clear_cache((char *)phys_to_virt(nf),
+                              (char *)phys_to_virt(nf) + FRAME_SIZE);
+      res = vm_object_install_page(o, idx * FRAME_SIZE, nf);
+      nf = 0;
+    }
+    if (nf) frame_free(nf);
+    if (res) *err = 0;
+    return res;
+  }
   /* Read AND publish under the ext2 lock: a write() that lands between the
      read and the install would otherwise find no frame to update and the
      stale page would be published (ext2_obj_note_write_locked runs under
      the same lock). */
   ext2v_lock();
-  int64_t n = ext2_read(ext2v_fs(), o->ext2_ino, idx * FRAME_SIZE,
-                        phys_to_virt(nf), FRAME_SIZE);
+  struct ext2_fs *fs = ext2v_fs();
+  int64_t n = fs ? ext2_read(fs, o->ext2_ino, idx * FRAME_SIZE,
+                             phys_to_virt(nf), FRAME_SIZE)
+                 : -ENODEV;
   uint64_t res = 0;
   if (n >= 0) {
     zero_bytes(nf, (uint32_t)n, FRAME_SIZE);

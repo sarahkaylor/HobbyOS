@@ -20,6 +20,7 @@
 #include "arch/cpu.h"
 #include "blk_cache.h"
 #include "errno.h"
+#include "ext2_obj.h"
 #include "ext2_vfs.h"
 #include "fat16.h"
 #include "file_obj.h"
@@ -769,6 +770,145 @@ static void test_linux_execve_try_compat_enomem(void) {
   EXPECT_EQ(rc_miss, LX_EXEC_NATIVE);
 }
 
+static void test_ext2_obj_page_and_unlink_while_mapped(void) {
+  uart_puts("  Running test_ext2_obj_page_and_unlink_while_mapped...\n");
+  tests_run++;
+
+  struct vfs_mount *rm = ext2v_root_mount();
+  ASSERT(rm != 0);
+  uint32_t root_mid = pcache_mount_id(rm);
+
+  /* 1. Guarded NULL ext2v_fs(): ext2_obj_page with pc_mnt==NULL must return
+        0 (-EIO) without dereferencing NULL when only GPT root is mounted. */
+  if (!ext2v_ext_mount()) {
+    struct vm_object *no_mnt = vm_object_create(VM_OBJ_EXT2, FRAME_SIZE);
+    ASSERT(no_mnt != 0);
+    no_mnt->ext2_ino = 2;
+    int err = 0;
+    EXPECT_EQ(ext2_obj_page(no_mnt, 0, &err), (uint64_t)0);
+    EXPECT_EQ(err, -EIO);
+    vm_object_unref(no_mnt);
+  }
+
+  static struct process p;
+  struct addr_space *as = vm_as_create(77);
+  ASSERT(as != 0);
+  pc_proc_init(&p, as, 77);
+  p.cwd[0] = '/';
+  p.cwd[1] = '\0';
+
+  const char *pa = "/pc_unmap_a.bin";
+  const char *pb = "/pc_unmap_b.bin";
+  const char *pc = "/pc_unmap_c.bin";
+  (void)vfs_unlink(pa);
+  (void)vfs_unlink(pb);
+  (void)vfs_unlink(pc);
+  (void)pcache_sync_mount(root_mid);
+
+  struct vfs_statfs sf_before;
+  EXPECT_EQ(vfs_statfs_path("/", &sf_before), 0);
+
+  /* Create 4-page file /pc_unmap_a.bin with per-page marker 0x40+pg */
+  uint64_t buf_pa = frame_alloc();
+  ASSERT(buf_pa != 0);
+  uint8_t *pgbuf = (uint8_t *)phys_to_virt(buf_pa);
+
+  int fd = file_open_mode(&p, pa, 0x40 | 0x2 | 0x200, 0644);
+  ASSERT(fd >= 0);
+  for (int pg = 0; pg < 4; pg++) {
+    for (int j = 0; j < FRAME_SIZE; j++) pgbuf[j] = (uint8_t)(0x40 + pg);
+    EXPECT_EQ(file_write(&p, fd, pgbuf, FRAME_SIZE, 0), FRAME_SIZE);
+  }
+  file_close(&p, fd);
+
+  struct k_stat st;
+  int serr = 0;
+  EXPECT_EQ(file_stat_path(&p, pa, &st, &serr), 0);
+  uint32_t ino_a = (uint32_t)st.st_ino;
+
+  /* Drop pcache so pages 1..3 are truly cold on disk, then map via ext2_obj_get_mnt */
+  (void)pcache_sync_mount(root_mid);
+  (void)pcache_invalidate_mount(root_mid, 1);
+  (void)pcache_evict_pages((uint64_t)-1);
+
+  struct vm_object *obj_a = ext2_obj_get_mnt(rm, ino_a, 4u * FRAME_SIZE, 0);
+  ASSERT(obj_a != 0);
+  uint64_t phys0 = 0;
+  EXPECT_EQ(pcache_fault_page(obj_a, 0, 0, &phys0), 0);
+  ASSERT(phys0 != 0);
+  EXPECT_EQ(((const volatile uint8_t *)phys_to_virt(phys0))[0], 0x40);
+  pcache_unpin_page(obj_a, 0);
+
+  /* Unlink while mapped (no open FD!): MUST keep blocks intact and pcache live. */
+  EXPECT_EQ(vfs_unlink(pa), 0);
+  EXPECT_EQ(pcache_key_in_use(root_mid, (uint64_t)ino_a), 1);
+
+  /* Demand-fault cold page 2 via pcache_fault_page */
+  uint64_t phys2 = 0;
+  EXPECT_EQ(pcache_fault_page(obj_a, 2, 0, &phys2), 0);
+  ASSERT(phys2 != 0);
+  EXPECT_EQ(((const volatile uint8_t *)phys_to_virt(phys2))[0], 0x42);
+  pcache_unpin_page(obj_a, 2);
+
+  /* Exercise ext2_obj_page() directly via pc_mnt->ops->read_page (pc_slot=-1) */
+  struct vm_object *obj_a_direct = vm_object_create(VM_OBJ_EXT2, 4u * FRAME_SIZE);
+  ASSERT(obj_a_direct != 0);
+  obj_a_direct->pc_mnt = rm;
+  obj_a_direct->ext2_ino = ino_a;
+  int oerr = 0;
+  uint64_t phys3 = ext2_obj_page(obj_a_direct, 3u * FRAME_SIZE, &oerr);
+  ASSERT(phys3 != 0);
+  EXPECT_EQ(oerr, 0);
+  EXPECT_EQ(((const volatile uint8_t *)phys_to_virt(phys3))[0], 0x43);
+  vm_object_unref(obj_a_direct);
+
+  /* 2. Rename-overwrite while mapped (/pc_unmap_c.bin -> /pc_unmap_b.bin) */
+  fd = file_open_mode(&p, pb, 0x40 | 0x2 | 0x200, 0644);
+  ASSERT(fd >= 0);
+  for (int j = 0; j < FRAME_SIZE; j++) pgbuf[j] = 0x71;
+  EXPECT_EQ(file_write(&p, fd, pgbuf, FRAME_SIZE, 0), FRAME_SIZE);
+  EXPECT_EQ(file_write(&p, fd, pgbuf, FRAME_SIZE, 0), FRAME_SIZE);
+  file_close(&p, fd);
+
+  fd = file_open_mode(&p, pc, 0x40 | 0x2 | 0x200, 0644);
+  ASSERT(fd >= 0);
+  for (int j = 0; j < FRAME_SIZE; j++) pgbuf[j] = 0x82;
+  EXPECT_EQ(file_write(&p, fd, pgbuf, FRAME_SIZE, 0), FRAME_SIZE);
+  file_close(&p, fd);
+
+  EXPECT_EQ(file_stat_path(&p, pb, &st, &serr), 0);
+  uint32_t ino_b = (uint32_t)st.st_ino;
+  (void)pcache_sync_mount(root_mid);
+  (void)pcache_invalidate_mount(root_mid, 1);
+
+  struct vm_object *obj_b = ext2_obj_get_mnt(rm, ino_b, 2u * FRAME_SIZE, 0);
+  ASSERT(obj_b != 0);
+  EXPECT_EQ(vfs_rename(pc, pb), 0);
+
+  uint64_t phys_b1 = 0;
+  EXPECT_EQ(pcache_fault_page(obj_b, 1, 0, &phys_b1), 0);
+  ASSERT(phys_b1 != 0);
+  EXPECT_EQ(((const volatile uint8_t *)phys_to_virt(phys_b1))[0], 0x71);
+  pcache_unpin_page(obj_b, 1);
+
+  /* Unmap (drop refs) + unlink /pc_unmap_b.bin -> statfs reaps all blocks/inos */
+  vm_object_unref(obj_a);
+  vm_object_unref(obj_b);
+  EXPECT_EQ(vfs_unlink(pb), 0);
+  (void)pcache_sync_mount(root_mid);
+
+  struct vfs_statfs sf_after;
+  EXPECT_EQ(vfs_statfs_path("/", &sf_after), 0);
+  EXPECT_EQ((int)sf_after.bfree, (int)sf_before.bfree);
+  EXPECT_EQ((int)sf_after.ffree, (int)sf_before.ffree);
+
+  frame_free(buf_pa);
+  (void)pcache_invalidate_mount(root_mid, 1);
+  (void)pcache_evict_pages((uint64_t)-1);
+  p.as = 0;
+  vm_as_teardown(as);
+}
+
 void page_cache_test_suite(void) {
   uart_puts("--- Running Unified Page Cache Unit Tests ---\n");
   EXPECT_EQ(pcache_is_ready(), 1);
@@ -779,6 +919,7 @@ void page_cache_test_suite(void) {
   test_pcache_shared_ext2_text_and_fault_around();
   test_pcache_slot_eviction_past_4096();
   test_linux_execve_try_compat_enomem();
+  test_ext2_obj_page_and_unlink_while_mapped();
 }
 
 #endif /* KERNEL_MODE_UNIT_TEST */
