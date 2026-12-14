@@ -14,6 +14,10 @@
 /* Both x86_64 and ARM64 use 64 KiB frame-backed Linux pipe rings. */
 #define PIPE_SIZE_LINUX 65536
 #define PIPE_PAGES (PIPE_SIZE_LINUX / 4096)
+#define PIPE_PKT_CAP (4096 / (int)sizeof(uint16_t))
+#define PIPE_PKT_STREAM_BIT 0x8000U
+#define PIPE_RW_NONBLOCK 1
+#define PIPE_RW_DIRECT   2
 
 /**
  * Shared memory structure for a circular pipe buffer.
@@ -35,6 +39,11 @@ struct pipe {
   uint32_t tx_gen;            /**< Gate C2: bumped on full->writable / reader EOF */
   uint8_t  tx_full;           /**< Gate C2: writer saw full/EAGAIN */
   uint8_t  fifo_pinned;       /**< Named FIFO owns this ring until last close */
+  uint16_t *pkt_ring;         /**< Lazy 4 KiB frame for O_DIRECT packet lengths */
+  uint64_t pkt_ring_phys;     /**< Physical address of pkt_ring, freed on close */
+  uint16_t pkt_head;          /**< Next packet slot to push */
+  uint16_t pkt_tail;          /**< Next packet slot to pop */
+  uint16_t pkt_count;         /**< Number of queued packet/stream entries */
 };
 
 /* One gather segment of a pipe write (a user range already validated). */
@@ -52,11 +61,11 @@ int pipe_alloc(struct file **f0, struct file **f1);
 int pipe_alloc_ex(struct file **f0, struct file **f1, int linux);
 int pipe_read(struct pipe *p, void *buf, int n, struct trap_frame *tf);
 int pipe_write(struct pipe *p, const void *buf, int n, struct trap_frame *tf);
-/* C1-k4: O_NONBLOCK-aware forms (-EAGAIN instead of a park) and the gather
- * write writev() needs on a pipe (one atomic write for <= PIPE_BUF). */
-int pipe_read_ex(struct pipe *p, void *buf, int n, int nonblock);
+/* C1-k4: rw_flags carries PIPE_RW_NONBLOCK (-EAGAIN instead of a park) and
+ * PIPE_RW_DIRECT (O_DIRECT packet framing), plus gather writev() support. */
+int pipe_read_ex(struct pipe *p, void *buf, int n, int rw_flags);
 int pipe_writev_ex(struct pipe *p, const struct pipe_seg *seg, int nseg,
-                   int nonblock, uint64_t key, struct trap_frame *tf);
+                   int rw_flags, uint64_t key, struct trap_frame *tf);
 /* POLLOUT: Linux reports a pipe writable when a whole page slot is free. */
 int pipe_writable(struct pipe *p);
 void pipe_reopen(struct pipe *p, int end);

@@ -351,6 +351,7 @@ int file_open_flags(struct process *p, int fd, uint32_t *out);
  * out-of-range user pointer (full range check, not just the first byte). */
 int console_write_user(struct process *p, const void *buf, int size);
 int file_pipe(struct process *p, int fds[2]);
+int file_fd_is_pipe_or_fifo(struct process *cur, int fd);
 int file_available(struct process *p, int fd);
 /* P2.4 (S4, design section 4.3): memfd objects.  file_memfd_create
  * installs a FILE_TYPE_MEMFD fd (fd or -errno); file_memfd_obj resolves
@@ -477,6 +478,7 @@ struct fd_set_k {
 /* GB-019: O_APPEND — Linux value (02000 = 0x400), distinct from the userlibc's
  * 8.  F_GETFL returns it; F_SETFL(O_APPEND) sets it on the stored word. */
 #define K_O_APPEND    0x400
+#define K_O_DIRECT    0x4000
 /* P2.4 (S4, design section 4.3): memfd sealing commands + seal bits
  * (Linux numbers; SHRINK/GROW enforced at ftruncate, WRITE advisory). */
 #define K_F_ADD_SEALS  1033

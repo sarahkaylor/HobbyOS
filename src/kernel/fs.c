@@ -2161,10 +2161,14 @@ int file_fcntl(struct process *p, int fd, int cmd, uint64_t arg) {
   case K_F_GETFL:
     return (int)(f->open_flags &
                  ~(uint32_t)(O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC));
-  case K_F_SETFL:
-    f->open_flags = (f->open_flags & ~(uint32_t)(K_O_NONBLOCK | K_O_APPEND)) |
-                    ((uint32_t)arg & (uint32_t)(K_O_NONBLOCK | K_O_APPEND));
+  case K_F_SETFL: {
+    uint32_t setfl_mask = (uint32_t)(K_O_NONBLOCK | K_O_APPEND);
+    if (f->type == FILE_TYPE_PIPE || f->type == FILE_TYPE_FIFO)
+      setfl_mask |= (uint32_t)K_O_DIRECT;
+    f->open_flags = (f->open_flags & ~setfl_mask) |
+                    ((uint32_t)arg & setfl_mask);
     return 0;
+  }
   default:
     return -EINVAL;
   }
@@ -2326,7 +2330,10 @@ static int f1_probe_fd_ex(struct process *p, int fd, int *r, int *w, int *e,
     uint32_t writers = __atomic_load_n(&pp->writer_count, __ATOMIC_ACQUIRE);
     uint32_t cap = __atomic_load_n(&pp->cap, __ATOMIC_ACQUIRE);
     uint32_t space = cap > count ? cap - count : 0;
-    int writable = cap > PIPE_BUF_ATOMIC ? space >= PIPE_BUF_ATOMIC : space > 0;
+    uint16_t *pkt_ring = __atomic_load_n(&pp->pkt_ring, __ATOMIC_ACQUIRE);
+    uint16_t pkt_cnt = __atomic_load_n(&pp->pkt_count, __ATOMIC_ACQUIRE);
+    int writable = (cap > PIPE_BUF_ATOMIC ? space >= PIPE_BUF_ATOMIC : space > 0) &&
+                   (!pkt_ring || pkt_cnt < (uint16_t)PIPE_PKT_CAP);
 
     if (f->pipe.end == 0) {
       if (rx_gen) *rx_gen = __atomic_load_n(&pp->rx_gen, __ATOMIC_ACQUIRE);
@@ -4815,7 +4822,8 @@ int file_read(struct process *cur, int fd, void *buf, int size, struct trap_fram
     (void)tf;
     /* C1-k4: O_NONBLOCK is honoured (it used to park the caller). */
     return pipe_read_ex(f->pipe.ptr, buf, size,
-                        (f->open_flags & K_O_NONBLOCK) != 0);
+                        ((f->open_flags & K_O_NONBLOCK) ? PIPE_RW_NONBLOCK : 0) |
+                        ((f->open_flags & K_O_DIRECT) ? PIPE_RW_DIRECT : 0));
   } else if (f->type == FILE_TYPE_FIFO) {
     return linux_fifo_read ? linux_fifo_read(f, buf, size) : -EBADF;
   } else if (f->type == FILE_TYPE_UNIXSOCK) {
@@ -5140,7 +5148,8 @@ int file_write(struct process *cur, int fd, const void *buf, int size, struct tr
       /* C1-k4: O_NONBLOCK honoured; blocking writes complete in full. */
       struct pipe_seg sg = {(const uint8_t *)buf, size > 0 ? (uint32_t)size : 0};
       return pipe_writev_ex(f->pipe.ptr, &sg, 1,
-                            (f->open_flags & K_O_NONBLOCK) != 0,
+                            ((f->open_flags & K_O_NONBLOCK) ? PIPE_RW_NONBLOCK : 0) |
+                            ((f->open_flags & K_O_DIRECT) ? PIPE_RW_DIRECT : 0),
                             (uint64_t)(uintptr_t)buf, tf);
     }
   } else if (f->type == FILE_TYPE_FIFO) {
@@ -5190,7 +5199,18 @@ int file_writev_pipe(struct process *cur, int fd, const struct pipe_seg *seg,
   }
   if (f->type != FILE_TYPE_PIPE || f->pipe.end != 1) return -ENOTTY;
   return pipe_writev_ex(f->pipe.ptr, seg, nseg,
-                        (f->open_flags & K_O_NONBLOCK) != 0, key, tf);
+                        ((f->open_flags & K_O_NONBLOCK) ? PIPE_RW_NONBLOCK : 0) |
+                        ((f->open_flags & K_O_DIRECT) ? PIPE_RW_DIRECT : 0),
+                        key, tf);
+}
+
+int file_fd_is_pipe_or_fifo(struct process *cur, int fd) {
+  cur = process_group(cur);
+  if (!cur || fd < 0 || fd >= MAX_OPEN_FDS) return 0;
+  int g_fd = cur->open_fds[fd];
+  if (g_fd < 0 || g_fd >= MAX_GLOBAL_FILES) return 0;
+  struct file *f = gfile(g_fd);
+  return f->type == FILE_TYPE_PIPE || f->type == FILE_TYPE_FIFO;
 }
 
 int file_fd_pipe_wend(struct process *cur, int fd) {

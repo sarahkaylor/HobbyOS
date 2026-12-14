@@ -11,12 +11,15 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/reboot.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -386,6 +389,66 @@ static void test_pdeathsig_live(const char *self_path) {
   (void)waitpid(-1, &cst, 0);
 }
 
+static void test_pipe2_direct_live(void) {
+  int fds[2] = {-1, -1};
+  int rc = pipe2(fds, O_CLOEXEC | O_DIRECT);
+  check(rc == 0 && fds[0] >= 0 && fds[1] >= 0,
+        "pipe2(O_CLOEXEC | O_DIRECT) succeeds (0x84000)");
+  if (rc != 0) return;
+
+  check(fcntl(fds[0], F_GETFD) == FD_CLOEXEC &&
+        fcntl(fds[1], F_GETFD) == FD_CLOEXEC,
+        "pipe2 O_CLOEXEC sets FD_CLOEXEC on both ends");
+  int rfl = fcntl(fds[0], F_GETFL);
+  int wfl = fcntl(fds[1], F_GETFL);
+  check(rfl == O_RDONLY && (wfl & O_DIRECT) == O_DIRECT,
+        "pipe2 O_DIRECT F_GETFL matches Linux (read=0, write has O_DIRECT)");
+
+  check(fcntl(fds[1], F_SETFL, wfl | O_NONBLOCK) == 0 &&
+        (fcntl(fds[1], F_GETFL) & (O_DIRECT | O_NONBLOCK)) ==
+            (O_DIRECT | O_NONBLOCK),
+        "F_SETFL(fl | O_NONBLOCK) preserves O_DIRECT");
+  check(fcntl(fds[1], F_SETFL, O_NONBLOCK) == 0 &&
+        (fcntl(fds[1], F_GETFL) & (O_DIRECT | O_NONBLOCK)) == O_NONBLOCK,
+        "F_SETFL(O_NONBLOCK) clears O_DIRECT");
+  check(fcntl(fds[1], F_SETFL, O_DIRECT | O_NONBLOCK) == 0 &&
+        (fcntl(fds[1], F_GETFL) & (O_DIRECT | O_NONBLOCK)) ==
+            (O_DIRECT | O_NONBLOCK),
+        "F_SETFL(O_DIRECT | O_NONBLOCK) restores O_DIRECT");
+  check(fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0, "F_SETFL O_NONBLOCK on read end");
+
+  check(write(fds[1], "HELLO", 5) == 5, "pipe2 O_DIRECT write pkt 1");
+  check(write(fds[1], "WORLD!!", 7) == 7, "pipe2 O_DIRECT write pkt 2");
+  int avail = 0;
+  check(ioctl(fds[0], FIONREAD, &avail) == 0 && avail == 12,
+        "pipe2 O_DIRECT FIONREAD reports total queued bytes (12)");
+
+  char buf[16];
+  memset(buf, 0, sizeof(buf));
+  check(read(fds[0], buf, 2) == 2 && memcmp(buf, "HE", 2) == 0,
+        "pipe2 O_DIRECT short read(2) returns 2 and discards remainder");
+  memset(buf, 0, sizeof(buf));
+  check(read(fds[0], buf, sizeof(buf)) == 7 && memcmp(buf, "WORLD!!", 7) == 0,
+        "pipe2 O_DIRECT second read gets exact second packet");
+  check(read(fds[0], buf, sizeof(buf)) == -1 && errno == EAGAIN,
+        "pipe2 O_DIRECT empty pipe returns EAGAIN");
+
+  /* controllerxinput_linux.cpp exact wakeup pattern: 1-byte write + poll + 1-byte read */
+  uint8_t sigb = 1, outb = 0;
+  check(write(fds[1], &sigb, 1) == 1, "pipe2 O_DIRECT 1-byte wakeup write");
+  struct pollfd pfd = { .fd = fds[0], .events = POLLIN, .revents = 0 };
+  check(poll(&pfd, 1, 1000) == 1 && (pfd.revents & POLLIN) != 0,
+        "pipe2 O_DIRECT poll(POLLIN) reports ready");
+  check(read(fds[0], &outb, 1) == 1 && outb == 1,
+        "pipe2 O_DIRECT 1-byte wakeup read == 1");
+  check(write(fds[1], &sigb, 0) == 0 &&
+        read(fds[0], buf, sizeof(buf)) == -1 && errno == EAGAIN,
+        "pipe2 O_DIRECT 0-byte write is a no-op");
+
+  close(fds[0]);
+  close(fds[1]);
+}
+
 int main(int argc, char **argv) {
   if (argc == 4 && strcmp(argv[1], "--pdeath-child") == 0) {
     int ready_fd = atoi(argv[2]);
@@ -410,10 +473,15 @@ int main(int argc, char **argv) {
   fflush(stdout);
   test_subreaper();
   test_pdeathsig_live((argc > 0 && argv[0]) ? argv[0] : "/PROBE.ELF");
+  test_pipe2_direct_live();
   test_sysfs();
   test_sched_and_sockopts();
   test_x11_sockets();
   printf("[LP] done rc=%d\n", g_fails);
   fflush(stdout);
+  if (g_fails == 0 && argc >= 2 && strcmp(argv[1], "--poweroff") == 0) {
+    sync();
+    reboot(RB_POWER_OFF);
+  }
   return g_fails ? 1 : 0;
 }

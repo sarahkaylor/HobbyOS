@@ -157,6 +157,11 @@ int pipe_alloc_ex(struct file **f0, struct file **f1, int linux) {
       pp->rx_gen = 0;
       pp->tx_gen = 0;
       pp->tx_full = 0;
+      pp->pkt_ring = 0;
+      pp->pkt_ring_phys = 0;
+      pp->pkt_head = 0;
+      pp->pkt_tail = 0;
+      pp->pkt_count = 0;
       spinlock_release(&pp->lock);
 
       (*f0)->type = FILE_TYPE_PIPE;
@@ -229,6 +234,11 @@ struct pipe *pipe_alloc_fifo(int linux_ring) {
         pp->rx_gen = 0;
         pp->tx_gen = 0;
         pp->tx_full = 0;
+        pp->pkt_ring = 0;
+        pp->pkt_ring_phys = 0;
+        pp->pkt_head = 0;
+        pp->pkt_tail = 0;
+        pp->pkt_count = 0;
         spinlock_release(&pp->lock);
         if (i >= PIPE_STATIC) pipes_hint = i + 1 - PIPE_STATIC;
         spinlock_release(&pipes_lock);
@@ -246,22 +256,33 @@ struct pipe *pipe_alloc_fifo(int linux_ring) {
 void pipe_free_fifo(struct pipe *p) {
   if (!p) return;
   uint64_t phys[PIPE_PAGES];
+  uint64_t pkt_pa = 0;
   int drop = 0;
+  for (int k = 0; k < PIPE_PAGES; k++) phys[k] = 0;
   spinlock_acquire(&p->lock);
   p->fifo_pinned = 0;
-  if (p->reader_count == 0 && p->writer_count == 0 && p->pg[0]) {
+  if (p->reader_count == 0 && p->writer_count == 0 &&
+      (p->pg[0] || p->pkt_ring_phys)) {
     drop = 1;
     for (int k = 0; k < PIPE_PAGES; k++) {
       phys[k] = p->pg_phys[k];
       p->pg_phys[k] = 0;
       p->pg[k] = 0;
     }
+    pkt_pa = p->pkt_ring_phys;
+    p->pkt_ring_phys = 0;
+    __atomic_store_n(&p->pkt_ring, (uint16_t *)0, __ATOMIC_RELEASE);
+    p->pkt_head = p->pkt_tail = 0;
+    __atomic_store_n(&p->pkt_count, (uint16_t)0, __ATOMIC_RELEASE);
     p->cap = PIPE_SIZE;
     p->count = 0;
     p->head = p->tail = 0;
   }
   spinlock_release(&p->lock);
-  if (drop) pipe_free_frames(phys);
+  if (drop) {
+    pipe_free_frames(phys);
+    if (pkt_pa) frame_free(pkt_pa);
+  }
 }
 
 void pipe_open_fifo_end(struct pipe *p, int r_delta, int w_delta) {
@@ -338,22 +359,31 @@ void pipe_close(struct pipe *p, int end) {
   }
   /* C1-k4: the last close of both ends returns the ring's frames. */
   uint64_t phys[PIPE_PAGES];
+  uint64_t pkt_pa = 0;
   int drop = 0;
+  for (int k = 0; k < PIPE_PAGES; k++) phys[k] = 0;
   if (!p->fifo_pinned && p->reader_count == 0 && p->writer_count == 0 &&
-      p->pg[0]) {
+      (p->pg[0] || p->pkt_ring_phys)) {
     drop = 1;
     for (int k = 0; k < PIPE_PAGES; k++) {
       phys[k] = p->pg_phys[k];
       p->pg_phys[k] = 0;
       p->pg[k] = 0;
     }
+    pkt_pa = p->pkt_ring_phys;
+    p->pkt_ring_phys = 0;
+    __atomic_store_n(&p->pkt_ring, (uint16_t *)0, __ATOMIC_RELEASE);
+    p->pkt_head = p->pkt_tail = 0;
+    __atomic_store_n(&p->pkt_count, (uint16_t)0, __ATOMIC_RELEASE);
     p->cap = PIPE_SIZE;
     p->count = 0;
     p->head = p->tail = 0;
   }
   spinlock_release(&p->lock);
-  if (drop)
+  if (drop) {
     pipe_free_frames(phys);
+    if (pkt_pa) frame_free(pkt_pa);
+  }
   drain_wakeup_mask(&wake_mask);
   poll_notify_obj(p); /* C1-k4: EOF / EPIPE is a readiness change (C1-k6 round 2: keyed) */
 }
@@ -384,8 +414,50 @@ static int pipe_sig_pending(struct process *cur) {
  * Returns:
  *   Number of bytes read, or -2 if the process was blocked (calling for a retry).
  */
-int pipe_read_ex(struct pipe *p, void *buf, int n, int nonblock) {
+/* Attach a lazily allocated 4 KiB packet-length ring under p->lock.
+ * Any stream bytes already sitting in the pipe are preserved as
+ * stream chunks so O_DIRECT toggled mid-stream behaves like Linux. */
+static void pipe_attach_pkt_ring_locked(struct pipe *p, uint64_t pa) {
+  uint16_t *ring = (uint16_t *)phys_to_virt(pa);
+  p->pkt_ring_phys = pa;
+  p->pkt_head = 0;
+  p->pkt_tail = 0;
+  uint16_t cnt = 0;
+  uint32_t rem = p->count;
+  while (rem > 0 && cnt < (uint16_t)PIPE_PKT_CAP) {
+    uint32_t take = rem > PIPE_BUF_ATOMIC ? PIPE_BUF_ATOMIC : rem;
+    ring[p->pkt_head] = (uint16_t)(take | PIPE_PKT_STREAM_BIT);
+    p->pkt_head = (uint16_t)((p->pkt_head + 1u) % (uint32_t)PIPE_PKT_CAP);
+    cnt++;
+    rem -= take;
+  }
+  __atomic_store_n(&p->pkt_count, cnt, __ATOMIC_RELEASE);
+  __atomic_store_n(&p->pkt_ring, ring, __ATOMIC_RELEASE);
+}
+
+static void pipe_pkt_push_locked(struct pipe *p, uint32_t w, int direct) {
+  if (!p->pkt_ring || w == 0) return;
+  if (!direct && p->pkt_count > 0) {
+    uint16_t prev_idx = (uint16_t)(((uint32_t)p->pkt_head +
+                                    (uint32_t)PIPE_PKT_CAP - 1u) %
+                                   (uint32_t)PIPE_PKT_CAP);
+    uint16_t prev = p->pkt_ring[prev_idx];
+    uint32_t prev_len = prev & 0x7FFFU;
+    if ((prev & PIPE_PKT_STREAM_BIT) && prev_len + w <= PIPE_BUF_ATOMIC) {
+      p->pkt_ring[prev_idx] = (uint16_t)((prev_len + w) | PIPE_PKT_STREAM_BIT);
+      return;
+    }
+  }
+  p->pkt_ring[p->pkt_head] =
+      (uint16_t)(w | (direct ? 0U : PIPE_PKT_STREAM_BIT));
+  p->pkt_head = (uint16_t)((p->pkt_head + 1u) % (uint32_t)PIPE_PKT_CAP);
+  __atomic_store_n(&p->pkt_count, (uint16_t)(p->pkt_count + 1u),
+                   __ATOMIC_RELEASE);
+}
+
+int pipe_read_ex(struct pipe *p, void *buf, int n, int rw_flags) {
   if (!p) return -1;
+  int nonblock = (rw_flags & PIPE_RW_NONBLOCK) != 0;
   uint8_t *d = (uint8_t *)buf;
   struct process *cur = current_process();
 
@@ -397,11 +469,53 @@ int pipe_read_ex(struct pipe *p, void *buf, int n, int nonblock) {
     spinlock_acquire(&p->lock);
     int was_writable = pipe_writable(p);
 
-    while (i < n && p->count > 0) {
-      d[i] = *pipe_at(p, p->tail);
-      p->tail = (p->tail + 1) % p->cap;
-      i++;
-      p->count--;
+    if (p->pkt_ring && p->pkt_count > 0 && n > 0) {
+      uint16_t ent = p->pkt_ring[p->pkt_tail];
+      uint32_t plen = ent & 0x7FFFU;
+      if (!(ent & PIPE_PKT_STREAM_BIT)) {
+        uint32_t take = ((uint32_t)n < plen) ? (uint32_t)n : plen;
+        for (uint32_t k = 0; k < take; k++) {
+          d[k] = *pipe_at(p, p->tail);
+          p->tail = (p->tail + 1) % p->cap;
+        }
+        uint32_t discard = plen - take;
+        if (discard > 0)
+          p->tail = (p->tail + discard) % p->cap;
+        p->count -= plen;
+        p->pkt_tail = (uint16_t)((p->pkt_tail + 1u) % (uint32_t)PIPE_PKT_CAP);
+        __atomic_store_n(&p->pkt_count, (uint16_t)(p->pkt_count - 1u),
+                         __ATOMIC_RELEASE);
+        i = (int)take;
+      } else {
+        while (i < n && p->pkt_count > 0) {
+          uint16_t e2 = p->pkt_ring[p->pkt_tail];
+          if (!(e2 & PIPE_PKT_STREAM_BIT)) break;
+          uint32_t l2 = e2 & 0x7FFFU;
+          uint32_t rem = (uint32_t)(n - i);
+          uint32_t take = (rem < l2) ? rem : l2;
+          for (uint32_t k = 0; k < take; k++) {
+            d[i++] = *pipe_at(p, p->tail);
+            p->tail = (p->tail + 1) % p->cap;
+          }
+          p->count -= take;
+          if (take == l2) {
+            p->pkt_tail = (uint16_t)((p->pkt_tail + 1u) %
+                                     (uint32_t)PIPE_PKT_CAP);
+            __atomic_store_n(&p->pkt_count, (uint16_t)(p->pkt_count - 1u),
+                             __ATOMIC_RELEASE);
+          } else {
+            p->pkt_ring[p->pkt_tail] =
+                (uint16_t)((l2 - take) | PIPE_PKT_STREAM_BIT);
+          }
+        }
+      }
+    } else {
+      while (i < n && p->count > 0) {
+        d[i] = *pipe_at(p, p->tail);
+        p->tail = (p->tail + 1) % p->cap;
+        i++;
+        p->count--;
+      }
     }
 
     /* C1-k4: any freed space can satisfy a parked writer (it may be waiting
@@ -552,8 +666,10 @@ static int pipe_epipe(struct pipe *p, struct process *cur) {
  * Returns bytes written, -2 when parked (restart), or -errno.
  */
 int pipe_writev_ex(struct pipe *p, const struct pipe_seg *seg, int nseg,
-                   int nonblock, uint64_t key, struct trap_frame *tf) {
+                   int rw_flags, uint64_t key, struct trap_frame *tf) {
   if (!p) return -1;
+  int nonblock = (rw_flags & PIPE_RW_NONBLOCK) != 0;
+  int direct = (rw_flags & PIPE_RW_DIRECT) != 0;
   struct process *cur = current_process();
   int lx = pipe_linux_caller(cur);
   uint64_t total64 = 0;
@@ -573,9 +689,16 @@ int pipe_writev_ex(struct pipe *p, const struct pipe_seg *seg, int nseg,
   if (done && pipe_sig_pending(cur))
     return (int)done; /* Linux: a signal ends a partial write with its count */
 
+  uint64_t new_pkt_pa = 0;
+  if (direct && !__atomic_load_n(&p->pkt_ring, __ATOMIC_ACQUIRE)) {
+    new_pkt_pa = frame_alloc();
+    if (!new_pkt_pa) return -ENOMEM;
+  }
+
   while (1) {
     struct pid_mask wake_mask;
     pid_mask_zero(&wake_mask);
+    uint64_t dup_pkt_pa = 0;
 
     spinlock_acquire(&p->lock);
     if (p->reader_count == 0) {
@@ -584,6 +707,7 @@ int pipe_writev_ex(struct pipe *p, const struct pipe_seg *seg, int nseg,
       // child's disposition), a handler records pending, and the default
       // action kills the writing group with WTERMSIG 13.
       spinlock_release(&p->lock);
+      if (new_pkt_pa) frame_free(new_pkt_pa);
       if (pipe_epipe(p, cur)) {
         /* Default disposition: the writer's group was just killed and its
            memory released.  Never return to a released image -- yield the
@@ -594,18 +718,37 @@ int pipe_writev_ex(struct pipe *p, const struct pipe_seg *seg, int nseg,
       }
       return done ? (int)done : -EPIPE;
     }
+    if (new_pkt_pa) {
+      if (!p->pkt_ring) {
+        pipe_attach_pkt_ring_locked(p, new_pkt_pa);
+      } else {
+        dup_pkt_pa = new_pkt_pa;
+      }
+      new_pkt_pa = 0;
+    }
 
     uint32_t left = total - done;
     uint32_t space = p->cap - p->count;
+    int pkt_full = p->pkt_ring && p->pkt_count >= (uint16_t)PIPE_PKT_CAP;
     uint32_t w = 0;
-    if (lx && left <= PIPE_BUF_ATOMIC && left <= p->cap) {
-      if (space >= left)
-        w = left; /* atomic record */
-    } else {
-      w = space < left ? space : left;
+    if (!pkt_full) {
+      if (direct) {
+        uint32_t chunk = (left > PIPE_BUF_ATOMIC) ? PIPE_BUF_ATOMIC : left;
+        if (chunk > p->cap) chunk = p->cap;
+        if (space >= chunk) w = chunk;
+      } else if (lx && left <= PIPE_BUF_ATOMIC && left <= p->cap) {
+        if (space >= left)
+          w = left; /* atomic record */
+      } else {
+        w = space < left ? space : left;
+        if (p->pkt_ring && w > PIPE_BUF_ATOMIC)
+          w = PIPE_BUF_ATOMIC;
+      }
     }
     if (w > 0) {
       pipe_put(p, seg, nseg, done, w);
+      if (p->pkt_ring)
+        pipe_pkt_push_locked(p, w, direct);
       done += w;
       wake_mask = p->reader_pid_mask;
       pid_mask_zero(&p->reader_pid_mask);
@@ -615,6 +758,7 @@ int pipe_writev_ex(struct pipe *p, const struct pipe_seg *seg, int nseg,
     if (!finished || (nonblock && done == 0)) p->tx_full = 1;
     if (finished || nonblock || !cur) {
       spinlock_release(&p->lock);
+      if (dup_pkt_pa) frame_free(dup_pkt_pa);
       drain_wakeup_mask(&wake_mask);
       if (w > 0)
         poll_notify_obj(p); /* C1-k4: data arrived (POLLIN) */
@@ -626,6 +770,7 @@ int pipe_writev_ex(struct pipe *p, const struct pipe_seg *seg, int nseg,
        part), then park until a reader frees room.  Lock order: proc_lock
        BEFORE the pipe lock (see pipe_read). */
     spinlock_release(&p->lock);
+    if (dup_pkt_pa) frame_free(dup_pkt_pa);
     drain_wakeup_mask(&wake_mask);
     if (w > 0)
       poll_notify_obj(p);
@@ -633,8 +778,19 @@ int pipe_writev_ex(struct pipe *p, const struct pipe_seg *seg, int nseg,
     spinlock_acquire(&p->lock);
     left = total - done;
     space = p->cap - p->count;
-    int fits = (lx && left <= PIPE_BUF_ATOMIC && left <= p->cap) ? space >= left
-                                                                 : space > 0;
+    int pkt_full2 = p->pkt_ring && p->pkt_count >= (uint16_t)PIPE_PKT_CAP;
+    int fits = 0;
+    if (!pkt_full2) {
+      if (direct) {
+        uint32_t chunk = (left > PIPE_BUF_ATOMIC) ? PIPE_BUF_ATOMIC : left;
+        if (chunk > p->cap) chunk = p->cap;
+        fits = space >= chunk;
+      } else if (lx && left <= PIPE_BUF_ATOMIC && left <= p->cap) {
+        fits = space >= left;
+      } else {
+        fits = space > 0;
+      }
+    }
     if (!fits && p->reader_count > 0) {
       /* M6/L33: same Linux check on the write side: a compat writer with
          a deliverable pending signal returns -EINTR (or its partial count)
@@ -677,6 +833,9 @@ int pipe_write(struct pipe *p, const void *buf, int n, struct trap_frame *tf) {
 
 int pipe_writable(struct pipe *p) {
   if (!p) return 0;
+  if (__atomic_load_n(&p->pkt_ring, __ATOMIC_ACQUIRE) &&
+      __atomic_load_n(&p->pkt_count, __ATOMIC_ACQUIRE) >= (uint16_t)PIPE_PKT_CAP)
+    return 0;
   uint32_t space = p->cap - p->count;
   return p->cap > PIPE_BUF_ATOMIC ? space >= PIPE_BUF_ATOMIC : space > 0;
 }

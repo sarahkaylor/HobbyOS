@@ -1134,22 +1134,24 @@ static int l_fd_dup3(struct process *p, struct trap_frame *tf) {
 }
 
 /* pipe2(int fds[2], int flags).  fs.c's file_pipe() has no flags parameter,
- * so the two Linux flag bits are applied to the fresh fds afterwards. */
+ * so O_NONBLOCK / O_CLOEXEC / O_DIRECT are applied to the fresh fds afterwards. */
 static int l_fd_pipe2(struct process *p, struct trap_frame *tf) {
   uint64_t ufds = l_arg(tf, 0);
   int flags = (int)l_argi(tf, 1);
 
-  if (flags & ~(L_O_NONBLOCK | L_O_CLOEXEC)) return l_ret(tf, -EINVAL);
+  if (flags & ~(L_O_NONBLOCK | L_O_CLOEXEC | L_O_DIRECT)) return l_ret(tf, -EINVAL);
   if (!ufds || (ufds & 3) != 0 || !l_user_ok(p, ufds, 2 * sizeof(int), 1))
     return l_ret(tf, -EFAULT);
 
   int kfds[2] = {-1, -1};
   int r = file_pipe(p, kfds);
   if (r != 0) return l_ret(tf, r < -1 ? r : -EMFILE); /* C1-k5: EMFILE/ENFILE */
-  if (flags & L_O_NONBLOCK) {
-    (void)file_fcntl(p, kfds[0], K_F_SETFL, K_O_NONBLOCK);
-    (void)file_fcntl(p, kfds[1], K_F_SETFL, K_O_NONBLOCK);
-  }
+  uint32_t r_fl = (flags & L_O_NONBLOCK) ? (uint32_t)K_O_NONBLOCK : 0u;
+  uint32_t w_fl = r_fl | ((flags & L_O_DIRECT) ? (uint32_t)K_O_DIRECT : 0u);
+  if (r_fl)
+    (void)file_fcntl(p, kfds[0], K_F_SETFL, r_fl);
+  if (w_fl)
+    (void)file_fcntl(p, kfds[1], K_F_SETFL, w_fl);
   if (flags & L_O_CLOEXEC) {
     (void)file_fcntl(p, kfds[0], K_F_SETFD, K_FD_CLOEXEC);
     (void)file_fcntl(p, kfds[1], K_F_SETFD, K_FD_CLOEXEC);
@@ -2367,6 +2369,22 @@ extern void file_pty_probe(struct process *p, int fd, int *r, int *w, int *e,
  * BytesReadable), and F_GETFL/F_SETFL, which Linux accepts here as well.
  * A tty-class request answers ENOTTY: this surface has no tty, and Linux
  * answers ENOTTY for those on a non-tty WITHOUT dereferencing the argument. */
+static int l_fd_getfl_linux(struct process *p, int fd) {
+  int r = file_fcntl(p, fd, K_F_GETFL, 0);
+  if (r < 0) return r;
+  int has_dir = file_fd_is_pipe_or_fifo(p, fd) && ((r & K_O_DIRECT) != 0);
+  int out = l_open_flags_from_kernel(r & ~(int)K_O_DIRECT);
+  if (has_dir) out |= L_O_DIRECT;
+  return out;
+}
+
+static int l_fd_setfl_linux(struct process *p, int fd, uint64_t arg) {
+  int karg = l_open_flags_to_kernel((int)arg);
+  if (file_fd_is_pipe_or_fifo(p, fd) && (((int)arg & L_O_DIRECT) != 0))
+    karg |= K_O_DIRECT;
+  return file_fcntl(p, fd, K_F_SETFL, (uint64_t)(unsigned int)karg);
+}
+
 static int l_fd_ioctl(struct process *p, struct trap_frame *tf) {
   int fd = (int)l_argi(tf, 0);
   uint32_t req = (uint32_t)l_argi(tf, 1);
@@ -2467,8 +2485,8 @@ static int l_fd_ioctl(struct process *p, struct trap_frame *tf) {
       return l_ret(tf, sr);
     }
   }
-  if (req == (uint32_t)L_F_GETFL) return l_ret(tf, file_fcntl(p, fd, K_F_GETFL, 0));
-  if (req == (uint32_t)L_F_SETFL) return l_ret(tf, file_fcntl(p, fd, K_F_SETFL, arg));
+  if (req == (uint32_t)L_F_GETFL) return l_ret(tf, l_fd_getfl_linux(p, fd));
+  if (req == (uint32_t)L_F_SETFL) return l_ret(tf, l_fd_setfl_linux(p, fd, arg));
   return l_ret(tf, -ENOTTY);
 }
 
@@ -2491,13 +2509,10 @@ static int l_fd_fcntl(struct process *p, struct trap_frame *tf) {
       (void)file_fcntl(p, r, K_F_SETFD, K_FD_CLOEXEC);
     return l_ret(tf, r);
   }
-  if (cmd == K_F_GETFL) {
-    int r = file_fcntl(p, fd, cmd, arg);
-    return l_ret(tf, r < 0 ? r : l_open_flags_from_kernel(r));
-  }
-  if (cmd == K_F_SETFL) {
-    arg = (uint64_t)(unsigned int)l_open_flags_to_kernel((int)arg);
-  }
+  if (cmd == K_F_GETFL)
+    return l_ret(tf, l_fd_getfl_linux(p, fd));
+  if (cmd == K_F_SETFL)
+    return l_ret(tf, l_fd_setfl_linux(p, fd, arg));
   return l_ret(tf, file_fcntl(p, fd, cmd, arg));
 }
 
@@ -4502,7 +4517,9 @@ int linux_fifo_read(struct file *f, void *buf, int size) {
   if (f->fifo.acc != 0u && f->fifo.acc != 2u) return -EBADF;
   struct pipe *pp = linux_fifo_pipe(f);
   if (!pp) return -EBADF;
-  return pipe_read_ex(pp, buf, size, (f->open_flags & K_O_NONBLOCK) != 0);
+  return pipe_read_ex(pp, buf, size,
+                      ((f->open_flags & K_O_NONBLOCK) ? PIPE_RW_NONBLOCK : 0) |
+                      ((f->open_flags & K_O_DIRECT) ? PIPE_RW_DIRECT : 0));
 }
 
 int linux_fifo_writev(struct file *f, const struct pipe_seg *seg, int nseg,
@@ -4511,7 +4528,9 @@ int linux_fifo_writev(struct file *f, const struct pipe_seg *seg, int nseg,
   if (f->fifo.acc != 1u && f->fifo.acc != 2u) return -EBADF;
   struct pipe *pp = linux_fifo_pipe(f);
   if (!pp) return -EBADF;
-  return pipe_writev_ex(pp, seg, nseg, (f->open_flags & K_O_NONBLOCK) != 0,
+  return pipe_writev_ex(pp, seg, nseg,
+                        ((f->open_flags & K_O_NONBLOCK) ? PIPE_RW_NONBLOCK : 0) |
+                        ((f->open_flags & K_O_DIRECT) ? PIPE_RW_DIRECT : 0),
                         key, tf);
 }
 
@@ -4538,7 +4557,10 @@ int linux_fifo_probe(struct file *f, int *r, int *w, int *e, int *hup,
   uint32_t cap = __atomic_load_n(&pp->cap, __ATOMIC_ACQUIRE);
   uint32_t w_cnt = __atomic_load_n(&s->w_counter, __ATOMIC_ACQUIRE);
   uint32_t space = cap > count ? cap - count : 0;
-  int writable = cap > PIPE_BUF_ATOMIC ? space >= PIPE_BUF_ATOMIC : space > 0;
+  uint16_t *pkt_ring = __atomic_load_n(&pp->pkt_ring, __ATOMIC_ACQUIRE);
+  uint16_t pkt_cnt = __atomic_load_n(&pp->pkt_count, __ATOMIC_ACQUIRE);
+  int writable = (cap > PIPE_BUF_ATOMIC ? space >= PIPE_BUF_ATOMIC : space > 0) &&
+                 (!pkt_ring || pkt_cnt < (uint16_t)PIPE_PKT_CAP);
 
   if (f->fifo.acc == 0u || f->fifo.acc == 2u) {
     if (rx_gen) *rx_gen = __atomic_load_n(&pp->rx_gen, __ATOMIC_ACQUIRE);
@@ -4781,6 +4803,126 @@ void linux_compat_pty_test_suite(void) {
 
   file_close(p, sfd);
   EXPECT_EQ(frame_free_count(), frames_before);
+
+  /* pipe2(O_CLOEXEC | O_DIRECT): Steam controllerxinput_linux.cpp(33) path. */
+  {
+    tests_run++;
+    struct trap_frame ptf;
+    for (unsigned zi = 0; zi < sizeof(ptf); zi++) ((uint8_t *)&ptf)[zi] = 0;
+    l_fd_test_set_arg(&ptf, 0, u_arg);
+    l_fd_test_set_arg(&ptf, 1, (uint64_t)0x40000000U);
+    EXPECT_EQ(l_fd_pipe2(p, &ptf), 1);
+    EXPECT_EQ((int64_t)ptf.regs[0], -EINVAL);
+
+    l_fd_test_set_arg(&ptf, 0, u_arg);
+    l_fd_test_set_arg(&ptf, 1, (uint64_t)(L_O_CLOEXEC | L_O_DIRECT));
+    EXPECT_EQ(l_fd_pipe2(p, &ptf), 1);
+    EXPECT_EQ((int64_t)ptf.regs[0], 0);
+    int pfds[2] = {-1, -1};
+    EXPECT_EQ(l_copy_from_user(p, pfds, u_arg, sizeof(pfds)), 0);
+    ASSERT(pfds[0] >= 0 && pfds[1] >= 0);
+
+    /* F_GETFD == FD_CLOEXEC; F_GETFL == 0 on read end, O_WRONLY|O_DIRECT on write end. */
+    EXPECT_EQ(file_fcntl(p, pfds[0], K_F_GETFD, 0), K_FD_CLOEXEC);
+    EXPECT_EQ(file_fcntl(p, pfds[1], K_F_GETFD, 0), K_FD_CLOEXEC);
+    l_fd_test_set_arg(&ptf, 0, (uint64_t)pfds[0]);
+    l_fd_test_set_arg(&ptf, 1, K_F_GETFL);
+    l_fd_test_set_arg(&ptf, 2, 0);
+    EXPECT_EQ(l_fd_fcntl(p, &ptf), 1);
+    EXPECT_EQ((int)ptf.regs[0], 0);
+    l_fd_test_set_arg(&ptf, 0, (uint64_t)pfds[1]);
+    EXPECT_EQ(l_fd_fcntl(p, &ptf), 1);
+    EXPECT_EQ((int)ptf.regs[0], 1 | L_O_DIRECT);
+
+    /* F_SETFL(fl | O_NONBLOCK) preserves O_DIRECT; F_SETFL(O_NONBLOCK) clears it. */
+    l_fd_test_set_arg(&ptf, 0, (uint64_t)pfds[1]);
+    l_fd_test_set_arg(&ptf, 1, K_F_SETFL);
+    l_fd_test_set_arg(&ptf, 2, (uint64_t)(L_O_DIRECT | L_O_NONBLOCK));
+    EXPECT_EQ(l_fd_fcntl(p, &ptf), 1);
+    EXPECT_EQ((int)ptf.regs[0], 0);
+    l_fd_test_set_arg(&ptf, 1, K_F_GETFL);
+    l_fd_test_set_arg(&ptf, 2, 0);
+    EXPECT_EQ(l_fd_fcntl(p, &ptf), 1);
+    EXPECT_EQ((int)ptf.regs[0], 1 | L_O_DIRECT | L_O_NONBLOCK);
+
+    /* Multi-packet writes + short-read tail discard + FIONREAD. */
+    EXPECT_EQ(file_write(p, pfds[1], "HELLO", 5, 0), 5);
+    EXPECT_EQ(file_write(p, pfds[1], "WORLD!!", 7, 0), 7);
+    EXPECT_EQ(file_available(p, pfds[0]), 12);
+    char pbuf[16];
+    for (int i = 0; i < (int)sizeof(pbuf); i++) pbuf[i] = 0;
+    EXPECT_EQ(file_read(p, pfds[0], pbuf, 2, 0), 2);
+    EXPECT_EQ(pbuf[0], 'H');
+    EXPECT_EQ(pbuf[1], 'E');
+    EXPECT_EQ(file_available(p, pfds[0]), 7);
+    for (int i = 0; i < (int)sizeof(pbuf); i++) pbuf[i] = 0;
+    EXPECT_EQ(file_read(p, pfds[0], pbuf, 16, 0), 7);
+    EXPECT_EQ(pbuf[0], 'W');
+    EXPECT_EQ(pbuf[6], '!');
+
+    /* Clear O_DIRECT via F_SETFL(O_NONBLOCK), verify cleared, then restore. */
+    l_fd_test_set_arg(&ptf, 0, (uint64_t)pfds[1]);
+    l_fd_test_set_arg(&ptf, 1, K_F_SETFL);
+    l_fd_test_set_arg(&ptf, 2, (uint64_t)L_O_NONBLOCK);
+    EXPECT_EQ(l_fd_fcntl(p, &ptf), 1);
+    l_fd_test_set_arg(&ptf, 1, K_F_GETFL);
+    l_fd_test_set_arg(&ptf, 2, 0);
+    EXPECT_EQ(l_fd_fcntl(p, &ptf), 1);
+    EXPECT_EQ((int)ptf.regs[0], 1 | L_O_NONBLOCK);
+
+    l_fd_test_set_arg(&ptf, 1, K_F_SETFL);
+    l_fd_test_set_arg(&ptf, 2, (uint64_t)(L_O_DIRECT | L_O_NONBLOCK));
+    EXPECT_EQ(l_fd_fcntl(p, &ptf), 1);
+    l_fd_test_set_arg(&ptf, 1, K_F_GETFL);
+    l_fd_test_set_arg(&ptf, 2, 0);
+    EXPECT_EQ(l_fd_fcntl(p, &ptf), 1);
+    EXPECT_EQ((int)ptf.regs[0], 1 | L_O_DIRECT | L_O_NONBLOCK);
+
+    /* Set O_NONBLOCK on read end, then empty -> -EAGAIN; 0-byte write -> no-op; 1-byte wakeup -> 1. */
+    l_fd_test_set_arg(&ptf, 0, (uint64_t)pfds[0]);
+    l_fd_test_set_arg(&ptf, 1, K_F_SETFL);
+    l_fd_test_set_arg(&ptf, 2, (uint64_t)L_O_NONBLOCK);
+    EXPECT_EQ(l_fd_fcntl(p, &ptf), 1);
+    EXPECT_EQ((int)ptf.regs[0], 0);
+    EXPECT_EQ(file_read(p, pfds[0], pbuf, 4, 0), -EAGAIN);
+    EXPECT_EQ(file_write(p, pfds[1], "x", 0, 0), 0);
+    EXPECT_EQ(file_read(p, pfds[0], pbuf, 4, 0), -EAGAIN);
+    EXPECT_EQ(file_write(p, pfds[1], "\x01", 1, 0), 1);
+    EXPECT_EQ(file_read(p, pfds[0], pbuf, 1, 0), 1);
+    EXPECT_EQ(pbuf[0], 1);
+
+    /* Full >PIPE_BUF_ATOMIC write (4100 B) in Linux-ABI proc splits into 4096 + 4 packets. */
+    (void)file_fcntl(p, pfds[1], K_F_SETFL, K_O_DIRECT);
+    static uint8_t big_w[4100], big_r[4100];
+    for (int bi = 0; bi < 4100; bi++) big_w[bi] = (uint8_t)(bi & 0xFF);
+    EXPECT_EQ(file_write(p, pfds[1], big_w, 4100, 0), 4100);
+    EXPECT_EQ(file_read(p, pfds[0], big_r, sizeof(big_r), 0), 4096);
+    EXPECT_EQ(file_read(p, pfds[0], big_r, sizeof(big_r), 0), 4);
+    EXPECT_EQ(big_r[0], (uint8_t)(4096 & 0xFF));
+    EXPECT_EQ(big_r[3], (uint8_t)(4099 & 0xFF));
+
+    file_close(p, pfds[0]);
+    file_close(p, pfds[1]);
+    EXPECT_EQ(frame_free_count(), frames_before);
+
+    /* Also test pipe2(O_DIRECT | O_NONBLOCK) sets both ends in a single call. */
+    l_fd_test_set_arg(&ptf, 0, u_arg);
+    l_fd_test_set_arg(&ptf, 1, (uint64_t)(L_O_CLOEXEC | L_O_NONBLOCK | L_O_DIRECT));
+    EXPECT_EQ(l_fd_pipe2(p, &ptf), 1);
+    EXPECT_EQ((int64_t)ptf.regs[0], 0);
+    EXPECT_EQ(l_copy_from_user(p, pfds, u_arg, sizeof(pfds)), 0);
+    l_fd_test_set_arg(&ptf, 0, (uint64_t)pfds[0]);
+    l_fd_test_set_arg(&ptf, 1, K_F_GETFL);
+    l_fd_test_set_arg(&ptf, 2, 0);
+    EXPECT_EQ(l_fd_fcntl(p, &ptf), 1);
+    EXPECT_EQ((int)ptf.regs[0], L_O_NONBLOCK);
+    l_fd_test_set_arg(&ptf, 0, (uint64_t)pfds[1]);
+    EXPECT_EQ(l_fd_fcntl(p, &ptf), 1);
+    EXPECT_EQ((int)ptf.regs[0], 1 | L_O_NONBLOCK | L_O_DIRECT);
+    file_close(p, pfds[0]);
+    file_close(p, pfds[1]);
+    EXPECT_EQ(frame_free_count(), frames_before);
+  }
 
   struct addr_space *as = p->as;
   p->as = 0;

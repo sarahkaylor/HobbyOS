@@ -3,6 +3,9 @@
 #include "unit_test.h"
 #include "pipe.h"
 #include "fs.h"
+#include "errno.h"
+#include "frame.h"
+#include "process.h"
 
 // Defined in fs.c but we can include it from fs.h since struct file is what we need
 static void test_pipe_alloc(void) {
@@ -121,12 +124,105 @@ static void test_pipe_available(void) {
   pipe_close(p, 0);
 }
 
+static void test_pipe_direct_packets(void) {
+  uart_puts("  Running test_pipe_direct_packets...\n");
+  tests_run++;
+
+  uint64_t frames_before = frame_free_count();
+  struct file f0_obj, f1_obj;
+  struct file *f0 = &f0_obj;
+  struct file *f1 = &f1_obj;
+  EXPECT_EQ(pipe_alloc_ex(&f0, &f1, 1), 0);
+  struct pipe *p = f0->pipe.ptr;
+
+  /* 0-byte direct write is a no-op (no empty packet, no pkt_ring leak). */
+  struct pipe_seg zsg = {(const uint8_t *)"x", 0};
+  EXPECT_EQ(pipe_writev_ex(p, &zsg, 1, PIPE_RW_NONBLOCK | PIPE_RW_DIRECT, 0, 0), 0);
+  EXPECT_EQ(pipe_available(p), 0);
+  char buf[32];
+  EXPECT_EQ(pipe_read_ex(p, buf, sizeof(buf), PIPE_RW_NONBLOCK), -EAGAIN);
+
+  /* Two discrete packets: short read discards remainder of first packet. */
+  struct pipe_seg s1 = {(const uint8_t *)"HELLO", 5};
+  struct pipe_seg s2 = {(const uint8_t *)"WORLD!!", 7};
+  EXPECT_EQ(pipe_writev_ex(p, &s1, 1, PIPE_RW_NONBLOCK | PIPE_RW_DIRECT, 0, 0), 5);
+  EXPECT_EQ(pipe_writev_ex(p, &s2, 1, PIPE_RW_NONBLOCK | PIPE_RW_DIRECT, 0, 0), 7);
+  EXPECT_EQ(pipe_available(p), 12);
+
+  for (int i = 0; i < (int)sizeof(buf); i++) buf[i] = 0;
+  EXPECT_EQ(pipe_read_ex(p, buf, 2, PIPE_RW_NONBLOCK), 2);
+  EXPECT_EQ(buf[0], 'H');
+  EXPECT_EQ(buf[1], 'E');
+  EXPECT_EQ(pipe_available(p), 7);
+
+  for (int i = 0; i < (int)sizeof(buf); i++) buf[i] = 0;
+  EXPECT_EQ(pipe_read_ex(p, buf, sizeof(buf), PIPE_RW_NONBLOCK), 7);
+  EXPECT_EQ(buf[0], 'W');
+  EXPECT_EQ(buf[6], '!');
+  EXPECT_EQ(pipe_available(p), 0);
+  EXPECT_EQ(pipe_read_ex(p, buf, sizeof(buf), PIPE_RW_NONBLOCK), -EAGAIN);
+
+  /* Mixed stream + packet transitions never coalesce across packet boundaries. */
+  struct pipe_seg m1 = {(const uint8_t *)"AB", 2};
+  struct pipe_seg m2 = {(const uint8_t *)"CD", 2};
+  struct pipe_seg m3 = {(const uint8_t *)"EF", 2};
+  EXPECT_EQ(pipe_writev_ex(p, &m1, 1, PIPE_RW_NONBLOCK, 0, 0), 2);
+  EXPECT_EQ(pipe_writev_ex(p, &m2, 1, PIPE_RW_NONBLOCK | PIPE_RW_DIRECT, 0, 0), 2);
+  EXPECT_EQ(pipe_writev_ex(p, &m3, 1, PIPE_RW_NONBLOCK, 0, 0), 2);
+  EXPECT_EQ(pipe_read_ex(p, buf, 16, PIPE_RW_NONBLOCK), 2);
+  EXPECT_EQ(buf[0], 'A');
+  EXPECT_EQ(buf[1], 'B');
+  EXPECT_EQ(pipe_read_ex(p, buf, 16, PIPE_RW_NONBLOCK), 2);
+  EXPECT_EQ(buf[0], 'C');
+  EXPECT_EQ(buf[1], 'D');
+  EXPECT_EQ(pipe_read_ex(p, buf, 16, PIPE_RW_NONBLOCK), 2);
+  EXPECT_EQ(buf[0], 'E');
+  EXPECT_EQ(buf[1], 'F');
+
+  /* Large >PIPE_BUF_ATOMIC write caps each packet at PIPE_BUF_ATOMIC (4096). */
+  if (p->cap >= 8192U) {
+    static uint8_t big_w[4100];
+    static uint8_t big_r[4100];
+    for (int i = 0; i < 4100; i++) big_w[i] = (uint8_t)(i & 0xFF);
+    struct pipe_seg bsg1 = {big_w, 4100};
+    struct pipe_seg bsg2 = {big_w + 4096, 4};
+    EXPECT_EQ(pipe_writev_ex(p, &bsg1, 1, PIPE_RW_DIRECT, 0, 0), 4096);
+    EXPECT_EQ(pipe_writev_ex(p, &bsg2, 1, PIPE_RW_DIRECT, 0, 0), 4);
+    EXPECT_EQ(pipe_read_ex(p, big_r, sizeof(big_r), PIPE_RW_NONBLOCK), 4096);
+    EXPECT_EQ(pipe_read_ex(p, big_r, sizeof(big_r), PIPE_RW_NONBLOCK), 4);
+    EXPECT_EQ(big_r[0], (uint8_t)(4096 & 0xFF));
+    EXPECT_EQ(big_r[3], (uint8_t)(4099 & 0xFF));
+  }
+
+  /* Packet ring capacity (PIPE_PKT_CAP=2048): full -> -EAGAIN, drain -> writable. */
+  if (p->cap >= (uint32_t)PIPE_PKT_CAP * 2U) {
+    uint8_t one = 0x5A;
+    struct pipe_seg osg = {&one, 1};
+    for (int k = 0; k < PIPE_PKT_CAP; k++)
+      EXPECT_EQ(pipe_writev_ex(p, &osg, 1, PIPE_RW_NONBLOCK | PIPE_RW_DIRECT, 0, 0), 1);
+    EXPECT_EQ(pipe_writable(p), 0);
+    EXPECT_EQ(pipe_writev_ex(p, &osg, 1, PIPE_RW_NONBLOCK | PIPE_RW_DIRECT, 0, 0), -EAGAIN);
+    EXPECT_EQ(pipe_read_ex(p, buf, 1, PIPE_RW_NONBLOCK), 1);
+    EXPECT_EQ(pipe_writable(p), 1);
+    for (int k = 1; k < PIPE_PKT_CAP; k++)
+      EXPECT_EQ(pipe_read_ex(p, buf, 1, PIPE_RW_NONBLOCK), 1);
+    EXPECT_EQ(pipe_available(p), 0);
+  }
+
+  pipe_close(p, 0);
+  pipe_close(p, 1);
+  EXPECT_EQ((uint64_t)p->pkt_ring, 0ULL);
+  EXPECT_EQ(p->pkt_ring_phys, 0ULL);
+  EXPECT_EQ(frame_free_count(), frames_before);
+}
+
 void pipe_test_suite(void) {
   uart_puts("pipe_test_suite:\n");
   test_pipe_alloc();
   test_pipe_read_write();
   test_pipe_reopen_and_close();
   test_pipe_available();
+  test_pipe_direct_packets();
 }
 
 #endif // KERNEL_MODE_UNIT_TEST

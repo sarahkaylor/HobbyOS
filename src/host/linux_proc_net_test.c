@@ -71,6 +71,12 @@ static void test_linux_abi_parity(void) {
   assert(IP_RECVERR == 11);
   assert(IPV6_RECVERR == 25);
   assert(sizeof(struct sock_fprog) == 16);
+#if defined(__x86_64__)
+  assert(L_O_DIRECT == 0x4000);
+  assert((L_O_CLOEXEC | L_O_DIRECT) == 0x84000);
+#elif defined(__aarch64__)
+  assert(L_O_DIRECT == 0x10000);
+#endif
   printf("[PASS] test_linux_abi_parity\n");
 #else
   assert(sizeof(struct k_sched_attr) == 56);
@@ -233,11 +239,46 @@ static void test_pdeathsig_model(void) {
   printf("[PASS] test_pdeathsig_model\n");
 }
 
+static void test_pipe_direct_model(void) {
+  /* Model Linux O_DIRECT packet-mode pipe framing & short-read tail discard. */
+  uint16_t pkt_ring[16];
+  uint8_t data[64];
+  uint32_t head = 0, tail = 0, count = 0;
+  uint32_t phead = 0, ptail = 0, pcount = 0;
+
+  const char *w1 = "HELLO", *w2 = "WORLD!!";
+  for (int i = 0; i < 5; i++) { data[head++] = (uint8_t)w1[i]; count++; }
+  pkt_ring[phead++] = 5; pcount++;
+  for (int i = 0; i < 7; i++) { data[head++] = (uint8_t)w2[i]; count++; }
+  pkt_ring[phead++] = 7; pcount++;
+  assert(count == 12 && pcount == 2);
+
+  /* Read 2 bytes from 5-byte packet -> returns 2, discards remaining 3 bytes. */
+  char out[16] = {0};
+  uint16_t plen = pkt_ring[ptail++]; pcount--;
+  uint16_t take = 2 < plen ? 2 : plen;
+  for (uint16_t i = 0; i < take; i++) out[i] = (char)data[tail + i];
+  tail += plen;
+  count -= plen;
+  assert(take == 2 && memcmp(out, "HE", 2) == 0 && count == 7);
+
+  /* Next read(16) reads exact second packet of length 7. */
+  memset(out, 0, sizeof(out));
+  plen = pkt_ring[ptail++]; pcount--;
+  take = 16 < plen ? 16 : plen;
+  for (uint16_t i = 0; i < take; i++) out[i] = (char)data[tail + i];
+  tail += plen;
+  count -= plen;
+  assert(take == 7 && strcmp(out, "WORLD!!") == 0 && count == 0 && pcount == 0);
+  printf("[PASS] test_pipe_direct_model\n");
+}
+
 int main(void) {
   test_linux_abi_parity();
   test_subreaper_reparenting_model();
   test_pty_abi_and_line_discipline();
   test_pdeathsig_model();
+  test_pipe_direct_model();
   printf("ALL linux_proc_net_test PASSED!\n");
   return 0;
 }
