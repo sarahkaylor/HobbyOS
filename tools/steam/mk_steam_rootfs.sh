@@ -86,7 +86,7 @@ DESKTOP_SERVICE_PKGS=(
   gnome-keyring libsecret-1-0 libsecret-tools
   pulseaudio pulseaudio-utils alsa-utils libasound2-plugins
   dunst libnotify-bin
-  xterm zenity
+  xterm zenity x11-utils
   xdg-desktop-portal xdg-desktop-portal-gtk xdg-utils
 )
 
@@ -110,6 +110,10 @@ STEAM_I386_PKGS=(
   libgl1:i386
   libglx-mesa0:i386
   libgl1-mesa-dri:i386
+  libegl1:i386
+  libfreetype6:i386
+  libfontconfig1:i386
+  libgtk-3-0t64:i386
   libdrm2:i386
   libx11-6:i386
   libxext6:i386
@@ -562,6 +566,9 @@ chroot "$ROOTFS" /usr/bin/env -i \
     chown -R 1000:1000 /home/hobby /run/user/1000
     chmod 0700 /run/user/1000
     fc-cache -f
+    if [ -e /usr/lib/i386-linux-gnu/libGLX.so.0 ] && [ ! -e /usr/lib/i386-linux-gnu/libGLX.so ]; then
+      ln -sf libGLX.so.0 /usr/lib/i386-linux-gnu/libGLX.so
+    fi
     test -e /lib/ld-linux.so.2
     apt-get clean
   "
