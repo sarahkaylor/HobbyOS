@@ -646,6 +646,9 @@ int linux_cred_open_check(struct process *p, const char *abs_path, int flags) {
   /* Fast path: host root with CAP_DAC_OVERRIDE bypasses read/write DAC. */
   if (in_init && lcred_capable(&snap, L_CAP_DAC_OVERRIDE)) return 0;
 
+  /* O_PATH opens do not access file contents; Linux skips file R/W DAC. */
+  if (flags & 010000000 /* L_O_PATH */) return 0;
+
   int acc = flags & 3;
   int want = 0;
   if (acc == 0)

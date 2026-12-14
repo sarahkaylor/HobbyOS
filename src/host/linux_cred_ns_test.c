@@ -730,6 +730,13 @@ static void test_mnt_ns_bwrap_and_ro(void) {
   CHECK_EQ(lns_parse_proc_magic_link("/proc/self/ns/mnt", &mvpid, &is_root,
                                      &has_sub, &msub),
            0, "NEG: /proc/self/ns/mnt not magic root/cwd");
+
+  CHECK_EQ(lns_parse_fd_subpath("/proc/self/fd/20/lib/x86_64-linux-gnu/vdpau",
+                                42, &pfd, &sub),
+           1, "parse capsule-capture-libs /proc/self/fd/20/lib/... path");
+  CHECK_EQ(pfd, 20, "parsed capsule-capture-libs fd == 20");
+  CHECK_EQ(strcmp(sub, "lib/x86_64-linux-gnu/vdpau"), 0,
+           "parsed capsule-capture-libs subpath");
 }
 
 int main(void) {

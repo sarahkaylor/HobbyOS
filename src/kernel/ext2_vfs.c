@@ -821,7 +821,13 @@ static int ext2_vfs_open(struct vfs_mount *mnt, const char *rel, int flags,
   if (rc == 0) {
     uint16_t fmt = imode & EXT2_S_IFMT;
     if (fmt == EXT2_S_IFLNK) {
-      rc = -ELOOP;
+      if ((flags & 0x200000 /* O_PATH */) && !(flags & O_DIRECTORY_)) {
+        /* O_PATH | O_NOFOLLOW opens the symlink fd itself for fstat/readlinkat. */
+      } else if ((flags & 0x200000) && (flags & O_DIRECTORY_)) {
+        rc = -ENOTDIR;
+      } else {
+        rc = -ELOOP;
+      }
     } else if (fmt == EXT2_S_IFDIR) {
       if (wants_write) rc = -EISDIR;
     } else if (flags & O_DIRECTORY_) {

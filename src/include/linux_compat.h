@@ -72,7 +72,11 @@ static inline uint64_t l_user_sp(struct trap_frame *tf) {
 /* Open-flag translation between Linux ABI and HobbyOS native VFS (fs.c /
  * ext2_vfs.c / tmpfs.c expect O_DIRECTORY=0x10000, O_NOFOLLOW=0x20000).
  * x86_64 already matches native bit positions; identity. */
-static inline int l_open_flags_to_kernel(int flags) { return flags; }
+static inline int l_open_flags_to_kernel(int flags) {
+  if (flags & 010000000 /* L_O_PATH */)
+    return flags & (010000000 | 02000000 | 0x10000 | 0x20000);
+  return flags;
+}
 static inline int l_open_flags_from_kernel(int flags) { return flags; }
 #else
 /* AArch64 Linux argument register order: x8 = nr, x0..x5 = args 0..5, x0 = ret. */
@@ -92,6 +96,8 @@ static inline uint64_t l_user_sp(struct trap_frame *tf) {
  * Translate at the Linux-compat boundary so fs.c / ext2_vfs.c / tmpfs.c remain
  * OS-neutral and O_DIRECT never aliases O_DIRECTORY. */
 static inline int l_open_flags_to_kernel(int flags) {
+  if (flags & 010000000 /* L_O_PATH */)
+    flags &= (010000000 | 02000000 | 0x4000 | 0x8000);
   int out = flags & ~(0x4000 | 0x8000 | 0x10000 | 0x20000);
   if (flags & 0x4000) out |= 0x10000; /* AArch64 O_DIRECTORY -> kernel O_DIRECTORY */
   if (flags & 0x8000) out |= 0x20000; /* AArch64 O_NOFOLLOW  -> kernel O_NOFOLLOW  */

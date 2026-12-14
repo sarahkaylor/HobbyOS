@@ -161,6 +161,8 @@ static int stat_out(struct process *p, char *abs, int follow, uint64_t ust) {
 
 static int open_common(struct process *p, struct trap_frame *tf, int dirfd,
                        uint64_t upath, int flags, int mode) {
+  if (flags & L_O_PATH)
+    flags &= (L_O_PATH | L_O_CLOEXEC | L_O_DIRECTORY | L_O_NOFOLLOW);
   char abs[VFS_PATH_MAX];
   int o = t_owned_ex(p, dirfd, upath, !(flags & L_O_NOFOLLOW), abs);
   if (o <= 0) return o < 0 ? ret(tf, o) : 0;

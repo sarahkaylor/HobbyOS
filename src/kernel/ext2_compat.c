@@ -168,10 +168,16 @@ static int stat_out(struct process *p, char *abs, int follow, uint64_t ust) {
 
 static int e2c_open_common(struct process *p, struct trap_frame *tf, int dirfd,
                            uint64_t upath, int flags, int mode) {
+  if (flags & L_O_PATH)
+    flags &= (L_O_PATH | L_O_CLOEXEC | L_O_DIRECTORY | L_O_NOFOLLOW);
   char abs[VFS_PATH_MAX];
   int o = e2c_owned_ex(p, dirfd, upath, !(flags & L_O_NOFOLLOW), abs);
   if (o <= 0) return o < 0 ? ret(tf, o) : 0;
-  return ret(tf, file_open_mode(p, abs, l_open_flags_to_kernel(flags), mode));
+  int fd = file_open_mode(p, abs, l_open_flags_to_kernel(flags) & ~L_O_CLOEXEC,
+                          mode);
+  if (fd >= 0 && (flags & L_O_CLOEXEC))
+    (void)file_fcntl(p, fd, K_F_SETFD, K_FD_CLOEXEC);
+  return ret(tf, fd);
 }
 
 static int e2c_open(struct process *p, struct trap_frame *tf) {

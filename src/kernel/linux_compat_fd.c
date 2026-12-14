@@ -2586,6 +2586,8 @@ static int l_fd_openat_kpath(struct process *p, struct trap_frame *tf,
                                int dirfd, char path[VFS_PATH_MAX], int flags,
                                int mode) {
   if (path[0] == '\0') return l_ret(tf, -ENOENT);
+  if (flags & L_O_PATH)
+    flags &= (L_O_PATH | L_O_CLOEXEC | L_O_DIRECTORY | L_O_NOFOLLOW);
   int follow_magic = (flags & L_O_NOFOLLOW) ? 0 : 1;
   if ((flags & L_O_NOFOLLOW) && !(flags & L_O_PATH)) {
     int m_sub = 0;
@@ -2784,6 +2786,8 @@ static int l_fd_openat2(struct process *p, struct trap_frame *tf) {
   }
 
   int flags = (int)how.flags;
+  if (flags & L_O_PATH)
+    flags &= (L_O_PATH | L_O_CLOEXEC | L_O_DIRECTORY | L_O_NOFOLLOW);
   int mode = (flags & L_O_CREAT) ? (int)how.mode : 0666;
   return l_fd_openat_kpath(p, tf, dirfd, path, flags, mode);
 }

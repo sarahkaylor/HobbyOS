@@ -12,7 +12,9 @@
 #include "errno.h"
 #include "frame.h"
 #include "fs.h"
+#include "linux_compat.h"
 #include "linux_compat_cred.h"
+#include "tmpfs.h"
 #include "linux_compat_ns.h"
 #include "linux_compat_seccomp.h"
 #include "linux_syscall.h"
@@ -572,6 +574,48 @@ static void test_sandbox_mnt_ns_kernel(void) {
     linux_ns_on_exit(cp);
     linux_ns_slot_reset(cp);
     cp->state = PROC_STATE_FREE;
+  }
+
+  /* O_PATH flag masking (O_RDWR|O_DIRECTORY|O_CLOEXEC|O_PATH on tmpfs & ext2) */
+  {
+    int op_k = l_open_flags_to_kernel(2 /* O_RDWR */ | 0x40 /* O_CREAT */ |
+                                      0x200 /* O_TRUNC */ | L_O_DIRECTORY |
+                                      L_O_CLOEXEC | L_O_PATH);
+    EXPECT_EQ(op_k & 3, 0);
+    EXPECT_EQ(op_k & (0x40 | 0x200), 0);
+    ASSERT((op_k & L_O_PATH) != 0);
+    ASSERT((op_k & 0x10000 /* kernel O_DIRECTORY */) != 0);
+    ASSERT((op_k & L_O_CLOEXEC) != 0);
+
+    (void)tmpfs_mkdir("/tmp/.sb_opath_d", 0755);
+    (void)tmpfs_symlink("/tmp/.sb_opath_d", "/tmp/.sb_opath_l");
+    int tdir_fd = file_open(rp, "/tmp/.sb_opath_d", op_k & ~L_O_CLOEXEC);
+    ASSERT(tdir_fd >= 0);
+    struct k_stat st;
+    int serr = 0;
+    EXPECT_EQ(file_stat_fd(rp, tdir_fd, &st, &serr), 0);
+    EXPECT_EQ((int)(st.st_mode & 0170000), 0040000);
+    uint8_t dbuf[64];
+    EXPECT_EQ(file_getdents64(rp, tdir_fd, dbuf, sizeof(dbuf)), -EBADF);
+    EXPECT_EQ(file_read(rp, tdir_fd, dbuf, 8, 0), -EBADF);
+    file_close(rp, tdir_fd);
+
+    int op_lnk = l_open_flags_to_kernel(2 | L_O_NOFOLLOW | L_O_PATH);
+    int tlnk_fd = file_open(rp, "/tmp/.sb_opath_l", op_lnk & ~L_O_CLOEXEC);
+    ASSERT(tlnk_fd >= 0);
+    EXPECT_EQ(file_stat_fd(rp, tlnk_fd, &st, &serr), 0);
+    EXPECT_EQ((int)(st.st_mode & 0170000), 0120000);
+    file_close(rp, tlnk_fd);
+
+    int rdir_fd = file_open(rp, "/", op_k & ~L_O_CLOEXEC);
+    ASSERT(rdir_fd >= 0);
+    EXPECT_EQ(file_stat_fd(rp, rdir_fd, &st, &serr), 0);
+    EXPECT_EQ((int)(st.st_mode & 0170000), 0040000);
+    EXPECT_EQ(file_getdents64(rp, rdir_fd, dbuf, sizeof(dbuf)), -EBADF);
+    file_close(rp, rdir_fd);
+
+    (void)tmpfs_unlink("/tmp/.sb_opath_l");
+    (void)tmpfs_rmdir("/tmp/.sb_opath_d");
   }
 
   set_current_process_pid(0, old_pid);

@@ -2940,7 +2940,7 @@ int64_t file_seek(struct process *p, int fd, int64_t offset, int whence,
   if (g_fd < 0 || g_fd >= MAX_GLOBAL_FILES) { *errp = EBADF; return -1; }
   struct file *f = gfile(g_fd);
   FS_SLOT_CHECK(f);
-
+  if (f->open_flags & 0x200000 /* L_O_PATH */) { *errp = EBADF; return -1; }
   int64_t base, size;
   if (f->type == FILE_TYPE_PROCFD) {
     base = f->fat16.cursor;
@@ -3267,6 +3267,7 @@ int file_getdents64(struct process *p, int fd, void *ubuf, int bufsize) {
   if (g_fd < 0 || g_fd >= MAX_GLOBAL_FILES) return -EBADF;
   struct file *f = gfile(g_fd);
   FS_SLOT_CHECK(f);
+  if (f->open_flags & 0x200000 /* L_O_PATH */) return -EBADF;
   if (f->type == FILE_TYPE_DRIDIR) {
     if (f->path[0] == '/' && f->path[1] == 's') {
       int sr = linux_sysfs_drm_getdents64(f->path, &f->dridir.cursor, ubuf, bufsize);
@@ -4314,6 +4315,8 @@ int file_pread_user(struct process *p, int fd, uint64_t ubuf, int64_t n,
   int err = 0;
   int r = 0;
   int li = f1_pos_index(pg, fd);
+  if (li >= 0 && (gfile(li)->open_flags & 0x200000 /* L_O_PATH */))
+    return -EBADF;
   if (li >= 0 && gfile(li)->vfs_mnt && gfile(li)->vfs_mnt->ops &&
       gfile(li)->vfs_mnt->ops->pread) {
     if (n > 0x7FFFFFFF) n = 0x7FFFFFFF;
@@ -4347,6 +4350,8 @@ int file_pwrite_user(struct process *p, int fd, uint64_t ubuf, int64_t n,
   int err = 0;
   int r = 0;
   int li = f1_pos_index(pg, fd);
+  if (li >= 0 && (gfile(li)->open_flags & 0x200000 /* L_O_PATH */))
+    return -EBADF;
   if (li >= 0 && gfile(li)->vfs_mnt && gfile(li)->vfs_mnt->ops &&
       gfile(li)->vfs_mnt->ops->pwrite) {
     if (n > 0x7FFFFFFF) n = 0x7FFFFFFF;
@@ -4393,6 +4398,7 @@ int file_read(struct process *cur, int fd, void *buf, int size, struct trap_fram
 
   struct file *f = gfile(g_fd);
   FS_SLOT_CHECK(f);
+  if (f->open_flags & 0x200000 /* L_O_PATH */) return -EBADF;
   if (f->type == FILE_TYPE_EMPTY) {
     fd_ev_dump(cur, fd, "type-empty");
     return -1;
@@ -4752,6 +4758,7 @@ int file_write(struct process *cur, int fd, const void *buf, int size, struct tr
 
   struct file *f = gfile(g_fd);
   FS_SLOT_CHECK(f);
+  if (f->open_flags & 0x200000 /* L_O_PATH */) return -EBADF;
   if (f->type == FILE_TYPE_DEVNULL || f->type == FILE_TYPE_DEVZERO) {
     return size; /* /dev/null and /dev/zero swallow any write, accept fully */
   } else if (f->type == FILE_TYPE_DEVFB) {

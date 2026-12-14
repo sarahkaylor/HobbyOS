@@ -837,7 +837,10 @@ int tmpfs_open(char *abs, int flags, int mode, struct file *f) {
   }
   struct tnode *n = &T[r.node];
   if ((flags & T_O_CREAT) && (flags & T_O_EXCL)) { rc = -EEXIST; goto out; }
-  if (n->type == TMPFS_T_LNK) { rc = -ELOOP; goto out; } /* O_NOFOLLOW */
+  if (n->type == TMPFS_T_LNK) {
+    if (!(flags & 0x200000 /* O_PATH */)) { rc = -ELOOP; goto out; }
+    if (flags & T_O_DIRECTORY) { rc = -ENOTDIR; goto out; }
+  }
   if (n->type == TMPFS_T_SOCK) { rc = -ENXIO; goto out; }
   if (n->type == TMPFS_T_DIR) {
     if (acc != 0 || (flags & T_O_CREAT)) { rc = -EISDIR; goto out; }

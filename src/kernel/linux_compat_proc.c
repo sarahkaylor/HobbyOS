@@ -644,11 +644,18 @@ static int l_readlink_at(struct process *p, int dirfd, uint64_t upath,
   int rr = l_copy_cstr(p, raw, upath, sizeof raw);
   if (rr != 0) return rr;
   char abs[VFS_PATH_MAX];
-  int r = l_resolve_at_path_ex(p, dirfd, upath, 0, abs, sizeof abs);
-  if (r != 0) return r;
+  int empty_fd = (raw[0] == '\0' && dirfd != L_AT_FDCWD);
+  if (empty_fd) {
+    int br = file_path_of(p, dirfd, abs, sizeof abs);
+    if (br == -EBADF) return -EBADF;
+    if (br != 0 || abs[0] != '/') return -ENOENT;
+  } else {
+    int r = l_resolve_at_path_ex(p, dirfd, upath, 0, abs, sizeof abs);
+    if (r != 0) return r;
+  }
   if (bufsz <= 0) return -EINVAL;
   char cap_dir[VFS_PATH_MAX];
-  int chrooted = linux_ns_has_chroot(p);
+  int chrooted = !empty_fd && linux_ns_has_chroot(p);
   if (chrooted) linux_ns_cap_dirfd_begin(p, dirfd, raw, cap_dir, sizeof cap_dir);
   char target[VFS_PATH_MAX];
   uint64_t tcap = (uint64_t)bufsz < sizeof target ? (uint64_t)bufsz : sizeof target;
