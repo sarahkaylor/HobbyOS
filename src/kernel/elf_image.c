@@ -34,6 +34,10 @@ static uint64_t rd64(const uint8_t *p) {
   return (uint64_t)rd32(p) | ((uint64_t)rd32(p + 4) << 32);
 }
 
+static void wr32(uint8_t *p, uint32_t v) {
+  for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i));
+}
+
 static void wr64(uint8_t *p, uint64_t v) {
   for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (8 * i));
 }
@@ -60,6 +64,19 @@ static void wr64(uint8_t *p, uint64_t v) {
 
 #define EHDR_SIZE 64
 #define PHDR_SIZE 56
+#define EHDR32_SIZE 52
+#define PHDR32_SIZE 32
+#define E32_ENTRY_OFF 24
+#define E32_PHOFF_OFF 28
+#define E32_PHENTSIZE_OFF 42
+#define E32_PHNUM_OFF 44
+#define P32_TYPE_OFF 0
+#define P32_OFFSET_OFF 4
+#define P32_VADDR_OFF 8
+#define P32_FILESZ_OFF 16
+#define P32_MEMSZ_OFF 20
+#define P32_FLAGS_OFF 24
+#define P32_ALIGN_OFF 28
 #define PT_NULL 0
 #define PT_LOAD 1
 #define PT_DYNAMIC 2
@@ -76,6 +93,7 @@ static void wr64(uint8_t *p, uint64_t v) {
  * (elf_image.h), which resolves to EM_X86_64 on the x86_64 kernel + host test
  * and EM_AARCH64 on the aarch64 kernel. */
 #define EM_X86_64 ELF_EM_X86_64
+#define ELFCLASS32 1
 #define ELFCLASS64 2
 #define ELFDATA2LSB 1
 #define EV_CURRENT 1
@@ -92,29 +110,37 @@ int elf_parse_prefix(const void *buf, uint64_t hdr_len, uint64_t file_len,
                      struct elf_image *img, uint32_t flags) {
   if (buf == NULL || img == NULL) return ELF_ERR_ARGS;
   if (hdr_len > file_len) return ELF_ERR_ARGS;
-  if (hdr_len < EHDR_SIZE) return ELF_ERR_HDR_SHORT;
+  if (hdr_len < EHDR32_SIZE) return ELF_ERR_HDR_SHORT;
 
   const uint8_t *b = (const uint8_t *)buf;
 
   if (!(b[0] == 0x7F && b[1] == 'E' && b[2] == 'L' && b[3] == 'F')) return ELF_ERR_MAGIC;
-  if (b[4] != ELFCLASS64) return ELF_ERR_CLASS;
+  int is_32 = 0;
+  if (b[4] == ELFCLASS32 && (flags & ELF_PARSE_ALLOW_32)) {
+    is_32 = 1;
+  } else if (b[4] != ELFCLASS64) {
+    return ELF_ERR_CLASS;
+  } else if (hdr_len < EHDR_SIZE) {
+    return ELF_ERR_HDR_SHORT;
+  }
   if (b[5] != ELFDATA2LSB) return ELF_ERR_ENDIAN;
   if (b[6] != EV_CURRENT) return ELF_ERR_VERSION;
 
   const uint16_t e_type = rd16(b + E_TYPE_OFF);
   if (e_type != ET_EXEC && e_type != ET_DYN) return ELF_ERR_TYPE;
-  /* Build-conditional machine check (ELF_MACHINE_NATIVE): the aarch64 kernel
-   * accepts EM_AARCH64 and still refuses EM_X86_64, the x86_64 kernel/host test
-   * the reverse.  Same refusal, same message, on both. */
   const uint16_t e_machine = rd16(b + E_MACHINE_OFF);
-  if (e_machine != (uint16_t)ELF_MACHINE_NATIVE) return ELF_ERR_MACHINE;
+  if (is_32) {
+    if (e_machine != (uint16_t)ELF_EM_386) return ELF_ERR_MACHINE;
+  } else if (e_machine != (uint16_t)ELF_MACHINE_NATIVE) {
+    return ELF_ERR_MACHINE;
+  }
   if (rd32(b + E_VERSION_OFF) != EV_CURRENT) return ELF_ERR_VERSION;
 
-  const uint16_t phentsize = rd16(b + E_PHENTSIZE_OFF);
-  const uint16_t phnum = rd16(b + E_PHNUM_OFF);
-  const uint64_t phoff = rd64(b + E_PHOFF_OFF);
+  const uint16_t phentsize = rd16(b + (is_32 ? E32_PHENTSIZE_OFF : E_PHENTSIZE_OFF));
+  const uint16_t phnum = rd16(b + (is_32 ? E32_PHNUM_OFF : E_PHNUM_OFF));
+  const uint64_t phoff = is_32 ? (uint64_t)rd32(b + E32_PHOFF_OFF) : rd64(b + E_PHOFF_OFF);
 
-  if (phentsize != PHDR_SIZE) return ELF_ERR_PHENTSIZE;
+  if (phentsize != (is_32 ? PHDR32_SIZE : PHDR_SIZE)) return ELF_ERR_PHENTSIZE;
   if (phnum == 0) return ELF_ERR_NO_LOAD;
 
   /* phdr table must live inside the header prefix, without wrapping */
@@ -124,8 +150,9 @@ int elf_parse_prefix(const void *buf, uint64_t hdr_len, uint64_t file_len,
   img->phnum = phnum;
   img->nsegs = 0;
   img->is_pie = (e_type == ET_DYN);
+  img->is_32 = (uint32_t)is_32;
   img->needs_low_window = 0;
-  img->entry = rd64(b + E_ENTRY_OFF);
+  img->entry = is_32 ? (uint64_t)rd32(b + E32_ENTRY_OFF) : rd64(b + E_ENTRY_OFF);
   img->dyn_vaddr = 0;
   img->dyn_size = 0;
   img->phoff = phoff;
@@ -144,28 +171,19 @@ int elf_parse_prefix(const void *buf, uint64_t hdr_len, uint64_t file_len,
     const uint32_t type = rd32(ph + P_TYPE_OFF);
     if (type == PT_NULL) continue;
     if (type == PT_INTERP) {
-      /* A shared library is not started by the kernel; glibc's libc.so.6
-         carries a PT_INTERP anyway (GB-199 measured it at 0x1e67c0), so a DSO
-         parse ignores it rather than refusing the dependency. */
       if (flags & ELF_PARSE_DSO) continue;
-      /* M0 freeze: capture the path when the caller may honour it.  With the
-         default flags this is only a flag and the loop-end refusal below is
-         untouched, so a compat load behaves exactly as it did. */
-      if (have_interp) return ELF_ERR_INTERP_PATH; /* two interpreters: nonsense */
+      if (have_interp) return ELF_ERR_INTERP_PATH;
       have_interp = 1;
       if (flags & (ELF_PARSE_ALLOW_INTERP | ELF_PARSE_CAPTURE_INTERP)) {
-        const uint64_t ioff = rd64(ph + P_OFFSET_OFF);
-        const uint64_t isz = rd64(ph + P_FILESZ_OFF);
-        /* Bounded and NUL-terminated: a path is a C string the kernel will
-           hand to fat16_resolve_path, so embedded NULs or a missing terminator
-           are refused rather than guessed at. */
+        const uint64_t ioff = is_32 ? (uint64_t)rd32(ph + P32_OFFSET_OFF) : rd64(ph + P_OFFSET_OFF);
+        const uint64_t isz = is_32 ? (uint64_t)rd32(ph + P32_FILESZ_OFF) : rd64(ph + P_FILESZ_OFF);
         if (isz < 2 || isz > ELF_INTERP_PATH_MAX) return ELF_ERR_INTERP_PATH;
         if (ioff > hdr_len || isz > hdr_len - ioff) return ELF_ERR_INTERP_PATH;
         const uint8_t *s = b + ioff;
         for (uint64_t k = 0; k + 1 < isz; k++)
           if (s[k] == 0) return ELF_ERR_INTERP_PATH;
         if (s[isz - 1] != 0) return ELF_ERR_INTERP_PATH;
-        if (s[0] != '/') return ELF_ERR_INTERP_PATH; /* root-relative only */
+        if (s[0] != '/') return ELF_ERR_INTERP_PATH;
         for (uint64_t k = 0; k + 1 < isz; k++) img->interp[k] = (char)s[k];
         img->interp[isz - 1] = '\0';
         img->interp_len = (uint32_t)(isz - 1);
@@ -173,22 +191,20 @@ int elf_parse_prefix(const void *buf, uint64_t hdr_len, uint64_t file_len,
       continue;
     }
     if (type == PT_DYNAMIC) {
-      /* GB-013: record it so the loader can apply R_*_RELATIVE.  A static-PIE
-         is only position-independent once those are applied. */
-      img->dyn_vaddr = rd64(ph + P_VADDR_OFF);
-      img->dyn_size = rd64(ph + P_MEMSZ_OFF);
+      img->dyn_vaddr = is_32 ? (uint64_t)rd32(ph + P32_VADDR_OFF) : rd64(ph + P_VADDR_OFF);
+      img->dyn_size = is_32 ? (uint64_t)rd32(ph + P32_MEMSZ_OFF) : rd64(ph + P_MEMSZ_OFF);
       continue;
     }
     if (type != PT_LOAD) continue;
 
     if (img->nsegs >= ELF_MAX_LOAD_SEGMENTS) return ELF_ERR_TOOMANY;
 
-    const uint64_t off = rd64(ph + P_OFFSET_OFF);
-    const uint64_t vaddr = rd64(ph + P_VADDR_OFF);
-    const uint64_t filesz = rd64(ph + P_FILESZ_OFF);
-    const uint64_t memsz = rd64(ph + P_MEMSZ_OFF);
-    const uint64_t align = rd64(ph + P_ALIGN_OFF);
-    const uint32_t seg_flags = rd32(ph + P_FLAGS_OFF);
+    const uint64_t off = is_32 ? (uint64_t)rd32(ph + P32_OFFSET_OFF) : rd64(ph + P_OFFSET_OFF);
+    const uint64_t vaddr = is_32 ? (uint64_t)rd32(ph + P32_VADDR_OFF) : rd64(ph + P_VADDR_OFF);
+    const uint64_t filesz = is_32 ? (uint64_t)rd32(ph + P32_FILESZ_OFF) : rd64(ph + P_FILESZ_OFF);
+    const uint64_t memsz = is_32 ? (uint64_t)rd32(ph + P32_MEMSZ_OFF) : rd64(ph + P_MEMSZ_OFF);
+    const uint64_t align = is_32 ? (uint64_t)rd32(ph + P32_ALIGN_OFF) : rd64(ph + P_ALIGN_OFF);
+    const uint32_t seg_flags = rd32(ph + (is_32 ? P32_FLAGS_OFF : P_FLAGS_OFF));
 
     if (filesz > memsz) return ELF_ERR_SEG_MEMSZ;
     if (off > file_len || filesz > file_len - off) return ELF_ERR_SEG_RANGE;
@@ -250,7 +266,7 @@ int elf_parse_prefix(const void *buf, uint64_t hdr_len, uint64_t file_len,
    * pages can only live in the 64 GiB window, so flag it for the loader to
    * refuse with a reason instead of mapping something the program will not
    * recognise.  A static-PIE (ET_DYN) has no such constraint. */
-  if (!img->is_pie && base < ELF_USER_WINDOW_BASE) img->needs_low_window = 1;
+  if (!img->is_pie && !img->is_32 && base < ELF_USER_WINDOW_BASE) img->needs_low_window = 1;
   return ELF_OK;
 }
 
@@ -449,6 +465,37 @@ int elf_apply_relocations_ex(const struct elf_image *img, uint8_t *stage,
   const uint64_t dyn_off = img->dyn_vaddr - vb;
   if (dyn_off >= span || img->dyn_size > span - dyn_off) return ELF_ERR_RELOC;
   const uint8_t *dyn = stage + dyn_off;
+
+  if (img->is_32) {
+    uint32_t rel = 0, relsz = 0, relent = 8;
+    for (uint64_t o = 0; o + 8 <= img->dyn_size; o += 8) {
+      const int32_t tag = (int32_t)rd32(dyn + o);
+      const uint32_t val = rd32(dyn + o + 4);
+      if (tag == 0) break;
+      if (tag == 17) rel = val;       /* DT_REL */
+      else if (tag == 18) relsz = val;/* DT_RELSZ */
+      else if (tag == 19) relent = val;/* DT_RELENT */
+    }
+    if (rel == 0 || relsz == 0) return ELF_OK;
+    if (relent != 8) return ELF_ERR_RELOC;
+    if ((uint64_t)rel < vb) return ELF_ERR_RELOC;
+    const uint64_t roff = (uint64_t)rel - vb;
+    if (roff >= span || (uint64_t)relsz > span - roff) return ELF_ERR_RELOC;
+    const uint64_t n = (uint64_t)relsz / 8;
+    for (uint64_t i = 0; i < n; i++) {
+      const uint8_t *e = stage + roff + i * 8;
+      const uint32_t r_offset = rd32(e);
+      const uint32_t r_info = rd32(e + 4);
+      const uint32_t type = r_info & 0xFFu;
+      if (type == 0) continue; /* R_386_NONE */
+      if (type != 8) return ELF_ERR_RELOC; /* R_386_RELATIVE = 8 */
+      if ((uint64_t)r_offset < vb) return ELF_ERR_RELOC;
+      const uint64_t dst = (uint64_t)r_offset - vb;
+      if (dst > span || span - dst < 4) return ELF_ERR_RELOC;
+      wr32(stage + dst, (uint32_t)base + rd32(stage + dst));
+    }
+    return ELF_OK;
+  }
 
   uint64_t rela = 0, relasz = 0, relaent = 24;
   for (uint64_t o = 0; o + 16 <= img->dyn_size; o += 16) {

@@ -29,10 +29,14 @@
 #include "kline.h"
 #include "lock.h"
 #include "linux_syscall.h"
+#include "linux_ia32.h"
+#include "linux_exec.h"
+#include "linux_uname.h"
 #include "linux_compat_ns.h"
 #include "linux_compat_seccomp.h"
 #include "fat16.h"
 #include "fs.h"
+#include "net.h"
 #include "process.h"
 #include "timer.h"
 #include "vfs.h"
@@ -660,7 +664,7 @@ static inline const char *l_slide_str(const char *str) { return str; }
 
 int linux_compat_dispatch(struct process *p, struct trap_frame *tf, uint64_t nr) {
 #if defined(KERNEL_MODE_TEST) || defined(KERNEL_MODE_UNIT_TEST)
-  if (p && nr != L_SYS_rt_sigreturn)
+  if (p && nr != L_SYS_rt_sigreturn && !(p->abi_flags & PROC_FLAG_LINUX_IA32))
     l_skw_check(p, tf);
 #endif
   if (p) {
@@ -834,3 +838,1587 @@ void linux_compat_unhandled(struct process *p, uint64_t nr, uint64_t rip,
   kl_s(&kl, "\n");
   kl_emit(&kl);
 }
+
+#ifdef __x86_64__
+/* =========================================================================
+ * Wave 2 IA-32e Section: linux_compat_ia32_dispatch() & 32-bit adapters
+ * ========================================================================= */
+
+#define LCOMPAT32_SEEN 64
+#define LCOMPAT32_REPORTS 96
+static uint64_t lcompat32_seen[LCOMPAT32_SEEN];
+static int lcompat32_reports;
+
+static void l_ia32_unhandled(struct process *p, uint64_t nr, uint64_t rip,
+                             uint64_t ebx) {
+  int slot = (int)(nr % LCOMPAT32_SEEN);
+  if (lcompat32_seen[slot] == nr + 1) return;
+  lcompat32_seen[slot] = nr + 1;
+  if (lcompat32_reports >= LCOMPAT32_REPORTS) return;
+  lcompat32_reports++;
+  struct kline kl;
+  kl_init(&kl);
+  kl_s(&kl, "[LCOMPAT32] ENOSYS nr=");
+  kl_i(&kl, (long)nr);
+  kl_s(&kl, " name=");
+  kl_s(&kl, p && p->name[0] ? p->name : "?");
+  kl_s(&kl, " pid=");
+  kl_i(&kl, p ? (long)p->pid : -1);
+  kl_s(&kl, " rip=");
+  kl_hex(&kl, (unsigned long)rip);
+  kl_s(&kl, " ebx=");
+  kl_hex(&kl, (unsigned long)ebx);
+  kl_s(&kl, "\n");
+  kl_emit(&kl);
+}
+
+static inline int l_ia32_ret(struct trap_frame *tf, int64_t v) {
+  tf->regs[0] = (uint64_t)v;
+  return 1;
+}
+
+static int l_ia32_park(struct process *p, struct trap_frame *tf) {
+  if (p) {
+    if (linux_compat_sig_deliverable(p))
+      return l_ia32_ret(tf, -EINTR);
+    p->sig_park_kind = 2;
+    p->sig_park_nr = 0;
+  }
+  if ((tf->cs & 3u) == 3u) tf->elr -= 2; /* rewind int $0x80 */
+  save_context(p, tf);
+  schedule(tf, 0);
+  return 1;
+}
+
+/* Dispatch a 64-bit compat table entry with explicit synthetic args (ONLY for
+ * non-blocking / non-rewinding handlers!). */
+static int l_ia32_fwd64_args(struct process *p, struct trap_frame *tf,
+                             uint64_t nr64, uint64_t a0, uint64_t a1,
+                             uint64_t a2, uint64_t a3, uint64_t a4,
+                             uint64_t a5) {
+  struct trap_frame tf64 = *tf;
+  tf64.vector = 0x80u;
+  tf64.regs[0] = nr64;
+  tf64.regs[5] = a0;
+  tf64.regs[4] = a1;
+  tf64.regs[3] = a2;
+  tf64.regs[9] = a3;
+  tf64.regs[7] = a4;
+  tf64.regs[8] = a5;
+  int hit = linux_compat_dispatch(p, &tf64, nr64);
+  if (hit) {
+    tf->regs[0] = tf64.regs[0];
+    return 1;
+  }
+  return 0;
+}
+
+/* Forward a 64-bit compat table entry whose arguments are 1:1 with IA-32's
+ * zero-extended (ebx, ecx, edx, esi, edi, ebp) without modifying tf->regs[1..6]. */
+static int l_ia32_fwd_same(struct process *p, struct trap_frame *tf,
+                           uint64_t nr64) {
+  return linux_compat_dispatch(p, tf, nr64);
+}
+
+static int l_ia32_stat_fill(struct process *p, struct trap_frame *tf,
+                            const struct k_stat *ks, uint64_t ubuf,
+                            int is64) {
+  if (is64) {
+    struct l_ia32_stat64 s;
+    for (unsigned i = 0; i < sizeof s; i++) ((uint8_t *)&s)[i] = 0;
+    s.st_dev = (uint64_t)ks->st_dev;
+    s.__st_ino = (uint32_t)ks->st_ino;
+    s.st_mode = ks->st_mode;
+    s.st_nlink = (uint32_t)ks->st_nlink;
+    s.st_uid = ks->st_uid;
+    s.st_gid = ks->st_gid;
+    s.st_rdev = (uint64_t)ks->st_rdev;
+    s.st_size = (int64_t)ks->st_size;
+    s.st_blksize = ks->st_blksize ? (uint32_t)ks->st_blksize : 4096u;
+    s.st_blocks = (uint64_t)ks->st_blocks;
+    s.l_st_atime = (uint32_t)ks->st_atime;
+    s.l_st_mtime = (uint32_t)ks->st_mtime;
+    s.l_st_ctime = (uint32_t)ks->st_ctime;
+    s.st_ino = (uint64_t)ks->st_ino;
+    return l_copy_to_user(p, ubuf, &s, sizeof s) == 0 ? 0 : -EFAULT;
+  }
+  struct l_ia32_stat s;
+  for (unsigned i = 0; i < sizeof s; i++) ((uint8_t *)&s)[i] = 0;
+  s.st_dev = (uint32_t)ks->st_dev;
+  s.st_ino = (uint32_t)ks->st_ino;
+  s.st_mode = (uint16_t)ks->st_mode;
+  s.st_nlink = (uint16_t)ks->st_nlink;
+  s.st_uid = (uint16_t)ks->st_uid;
+  s.st_gid = (uint16_t)ks->st_gid;
+  s.st_rdev = (uint32_t)ks->st_rdev;
+  s.st_size = (uint32_t)ks->st_size;
+  s.st_blksize = ks->st_blksize ? (uint32_t)ks->st_blksize : 4096u;
+  s.st_blocks = (uint32_t)ks->st_blocks;
+  s.l_st_atime = (uint32_t)ks->st_atime;
+  s.l_st_mtime = (uint32_t)ks->st_mtime;
+  s.l_st_ctime = (uint32_t)ks->st_ctime;
+  (void)tf;
+  return l_copy_to_user(p, ubuf, &s, sizeof s) == 0 ? 0 : -EFAULT;
+}
+
+static int l_ia32_stat_at(struct process *p, struct trap_frame *tf, int dirfd,
+                          uint64_t upath, uint64_t ubuf, int flags, int is64) {
+  extern int file_stat_path_ex(struct process *p, const char *path, int follow,
+                               struct k_stat *st, int *errp);
+  if (flags & ~(L_AT_SYMLINK_NOFOLLOW | L_AT_EMPTY_PATH | 0x800 /* AT_NO_AUTOMOUNT */))
+    return l_ia32_ret(tf, -EINVAL);
+  char path[VFS_PATH_MAX];
+  int r = l_copy_cstr(p, path, upath, sizeof path);
+  if (r != 0) return l_ia32_ret(tf, r);
+  struct k_stat ks;
+  int err = 0;
+  if (path[0] == '\0') {
+    if (!(flags & L_AT_EMPTY_PATH)) return l_ia32_ret(tf, -ENOENT);
+    if (dirfd == L_AT_FDCWD) {
+      struct process *grp = process_group(p);
+      if (!grp || !grp->cwd[0]) return l_ia32_ret(tf, -ENOENT);
+      if (file_stat_path_ex(p, grp->cwd, 1, &ks, &err) != 0)
+        return l_ia32_ret(tf, -(err ? err : ENOENT));
+    } else {
+      if (file_stat_fd(p, dirfd, &ks, &err) != 0)
+        return l_ia32_ret(tf, -(err ? err : EBADF));
+    }
+    return l_ia32_ret(tf, l_ia32_stat_fill(p, tf, &ks, ubuf, is64));
+  }
+  char abs[VFS_PATH_MAX];
+  /* l_resolve_at_path takes the user path pointer directly */
+  r = l_resolve_at_path(p, dirfd, upath, abs, sizeof abs);
+  if (r != 0) return l_ia32_ret(tf, r);
+  int follow = !(flags & L_AT_SYMLINK_NOFOLLOW);
+  if (file_stat_path_ex(p, abs, follow, &ks, &err) != 0)
+    return l_ia32_ret(tf, -(err ? err : ENOENT));
+  return l_ia32_ret(tf, l_ia32_stat_fill(p, tf, &ks, ubuf, is64));
+}
+
+static int l_ia32_statfs_fill(struct process *p, struct trap_frame *tf,
+                              const struct vfs_statfs *vs, uint64_t ubuf,
+                              uint32_t sz, int is64) {
+  if (is64) {
+    if (sz != sizeof(struct l_ia32_statfs64))
+      return l_ia32_ret(tf, -EINVAL);
+    struct l_ia32_statfs64 s;
+    for (unsigned i = 0; i < sizeof s; i++) ((uint8_t *)&s)[i] = 0;
+    s.f_type = (uint32_t)vs->f_type;
+    s.f_bsize = (uint32_t)vs->bsize;
+    s.f_blocks = vs->blocks;
+    s.f_bfree = vs->bfree;
+    s.f_bavail = vs->bavail;
+    s.f_files = vs->files;
+    s.f_ffree = vs->ffree;
+    s.f_fsid[0] = (uint32_t)vs->fsid;
+    s.f_fsid[1] = (uint32_t)(vs->fsid >> 32);
+    s.f_namelen = (uint32_t)vs->namelen;
+    s.f_frsize = (uint32_t)vs->bsize;
+    s.f_flags = (uint32_t)vs->flags;
+    return l_ia32_ret(tf, l_copy_to_user(p, ubuf, &s, sizeof s) == 0 ? 0 : -EFAULT);
+  }
+  struct l_ia32_statfs s;
+  for (unsigned i = 0; i < sizeof s; i++) ((uint8_t *)&s)[i] = 0;
+  s.f_type = (uint32_t)vs->f_type;
+  s.f_bsize = (uint32_t)vs->bsize;
+  s.f_blocks = (uint32_t)vs->blocks;
+  s.f_bfree = (uint32_t)vs->bfree;
+  s.f_bavail = (uint32_t)vs->bavail;
+  s.f_files = (uint32_t)vs->files;
+  s.f_ffree = (uint32_t)vs->ffree;
+  s.f_fsid[0] = (uint32_t)vs->fsid;
+  s.f_fsid[1] = (uint32_t)(vs->fsid >> 32);
+  s.f_namelen = (uint32_t)vs->namelen;
+  s.f_frsize = (uint32_t)vs->bsize;
+  s.f_flags = (uint32_t)vs->flags;
+  return l_ia32_ret(tf, l_copy_to_user(p, ubuf, &s, sizeof s) == 0 ? 0 : -EFAULT);
+}
+
+static int l_ia32_clock_gettime(struct process *p, struct trap_frame *tf,
+                                int is64) {
+  extern uint64_t hb_clock_realtime_us(void);
+  int clk = (int)(int32_t)l_arg(tf, 0);
+  uint64_t utp = l_arg(tf, 1);
+  if (!utp) return l_ia32_ret(tf, -EFAULT);
+  uint64_t sec = 0, nsec = 0;
+  if (clk == 0 || clk == 5) {
+    uint64_t us = hb_clock_realtime_us();
+    sec = us / 1000000ULL;
+    nsec = (us % 1000000ULL) * 1000ULL;
+  } else if (clk == 1 || clk == 4 || clk == 6 || clk == 7) {
+    uint64_t ns = timer_get_us() * 1000ULL;
+    sec = ns / 1000000000ULL;
+    nsec = ns % 1000000000ULL;
+  } else if (clk == 2 || clk == 3) {
+    struct process *t = (clk == 3) ? p : process_group(p);
+    uint64_t us = (clk == 3) ? (t ? t->ru_run_us : 0) : (t ? t->ru_grp_us : 0);
+    sec = us / 1000000ULL;
+    nsec = (us % 1000000ULL) * 1000ULL;
+  } else {
+    return l_ia32_ret(tf, -EINVAL);
+  }
+  if (is64) {
+    struct l_ia32_timespec64 ts = {(int64_t)sec, (int64_t)nsec};
+    return l_ia32_ret(tf, l_copy_to_user(p, utp, &ts, sizeof ts) == 0 ? 0 : -EFAULT);
+  }
+  struct l_ia32_timespec32 ts = {(int32_t)sec, (int32_t)nsec};
+  return l_ia32_ret(tf, l_copy_to_user(p, utp, &ts, sizeof ts) == 0 ? 0 : -EFAULT);
+}
+
+static int l_ia32_clock_getres(struct process *p, struct trap_frame *tf,
+                               int is64) {
+  int clk = (int)(int32_t)l_arg(tf, 0);
+  uint64_t utp = l_arg(tf, 1);
+  if (clk < 0 || clk > 7) return l_ia32_ret(tf, -EINVAL);
+  if (!utp) return l_ia32_ret(tf, 0);
+  if (is64) {
+    struct l_ia32_timespec64 ts = {0, 1000};
+    return l_ia32_ret(tf, l_copy_to_user(p, utp, &ts, sizeof ts) == 0 ? 0 : -EFAULT);
+  }
+  struct l_ia32_timespec32 ts = {0, 1000};
+  return l_ia32_ret(tf, l_copy_to_user(p, utp, &ts, sizeof ts) == 0 ? 0 : -EFAULT);
+}
+
+static int l_ia32_read_ts_us(struct process *p, uint64_t utp, int is64,
+                             int64_t *us_out) {
+  if (!utp) { *us_out = -1; return 0; }
+  int64_t sec = 0, nsec = 0;
+  if (is64) {
+    struct l_ia32_timespec64 ts;
+    if (l_copy_from_user(p, &ts, utp, sizeof ts) != 0) return -EFAULT;
+    sec = ts.tv_sec;
+    nsec = ts.tv_nsec;
+  } else {
+    struct l_ia32_timespec32 ts;
+    if (l_copy_from_user(p, &ts, utp, sizeof ts) != 0) return -EFAULT;
+    sec = (int64_t)ts.tv_sec;
+    nsec = (int64_t)ts.tv_nsec;
+  }
+  if (sec < 0 || nsec < 0 || nsec >= 1000000000LL) return -EINVAL;
+  if (sec > 86400000LL) sec = 86400000LL;
+  *us_out = sec * 1000000LL + (nsec + 999LL) / 1000LL;
+  return 0;
+}
+
+static int l_ia32_nanosleep(struct process *p, struct trap_frame *tf,
+                            int clk, int flags, uint64_t ureq, int is64) {
+  extern uint64_t hb_clock_realtime_us(void);
+  int64_t us = 0;
+  int r = l_ia32_read_ts_us(p, ureq, is64, &us);
+  if (r != 0) return l_ia32_ret(tf, r);
+  if (!ureq) return l_ia32_ret(tf, -EFAULT);
+  if (us > L_US_FOREVER) us = L_US_FOREVER;
+  p->ns_rem_uptr = 0; /* 32-bit rem is 8/16B; avoid 64-bit signal writeback */
+  if (clk != 0 && clk != 1) return l_ia32_ret(tf, -EINVAL);
+  if (flags == 1 /* TIMER_ABSTIME */) {
+    uint64_t now = (clk == 0) ? hb_clock_realtime_us() : timer_get_us();
+    if ((uint64_t)us <= now) return l_ia32_ret(tf, 0);
+    uint64_t left = (uint64_t)us - now;
+    if (left > (uint64_t)L_US_FOREVER) left = (uint64_t)L_US_FOREVER;
+    l_block_until_us(tf, timer_get_us() + left, (int)(uint32_t)tf->regs[0], 0);
+    return 1;
+  }
+  l_block_until_us(tf, timer_get_us() + (uint64_t)us, (int)(uint32_t)tf->regs[0], 0);
+  return 1;
+}
+
+static int l_ia32_readv_writev(struct process *p, struct trap_frame *tf,
+                               int is_write) {
+  int fd = (int)(int32_t)l_arg(tf, 0);
+  uint64_t uiov = l_arg(tf, 1);
+  int cnt = (int)(int32_t)l_arg(tf, 2);
+  if (cnt < 0 || cnt > 1024) return l_ia32_ret(tf, -EINVAL);
+  if (cnt == 0) return l_ia32_ret(tf, 0);
+  struct l_ia32_iovec iov[64];
+  int take = cnt > 64 ? 64 : cnt;
+  if (l_copy_from_user(p, iov, uiov, (uint64_t)take * sizeof iov[0]) != 0)
+    return l_ia32_ret(tf, -EFAULT);
+  /* Validate all segments first */
+  uint64_t total = 0;
+  for (int i = 0; i < cnt; i++) {
+    struct l_ia32_iovec seg;
+    if (i < take) seg = iov[i];
+    else if (l_copy_from_user(p, &seg, uiov + (uint64_t)i * sizeof seg, sizeof seg) != 0)
+      return l_ia32_ret(tf, -EFAULT);
+    if (seg.iov_len > 0x7ffff000u || total + seg.iov_len > 0x7ffff000u)
+      return l_ia32_ret(tf, -EINVAL);
+    if (seg.iov_len > 0 && !l_user_ok(p, seg.iov_base, seg.iov_len, is_write ? 0 : 1))
+      return l_ia32_ret(tf, -EFAULT);
+    total += seg.iov_len;
+  }
+  uint64_t done = 0;
+  for (int i = 0; i < cnt; i++) {
+    struct l_ia32_iovec seg;
+    if (i < take) seg = iov[i];
+    else if (l_copy_from_user(p, &seg, uiov + (uint64_t)i * sizeof seg, sizeof seg) != 0)
+      return l_ia32_ret(tf, done ? (int64_t)done : -EFAULT);
+    if (seg.iov_len == 0) continue;
+    int r = is_write
+                ? file_write(p, fd, (const void *)(uintptr_t)seg.iov_base,
+                             (int)seg.iov_len, tf)
+                : file_read_user(p, fd, (uint64_t)seg.iov_base,
+                                 (int64_t)seg.iov_len, tf);
+    if (r == -2) {
+      if (done > 0) return l_ia32_ret(tf, (int64_t)done);
+      return l_ia32_park(p, tf);
+    }
+    if (r < 0) {
+      if (done > 0) return l_ia32_ret(tf, (int64_t)done);
+      int err = (r == -1) ? (is_write ? file_fail_errno(p, fd) : EBADF) : -r;
+      return l_ia32_ret(tf, -(int64_t)err);
+    }
+    done += (uint64_t)r;
+    if ((uint32_t)r < seg.iov_len) break;
+  }
+  return l_ia32_ret(tf, (int64_t)done);
+}
+
+static int l_ia32_select_pselect(struct process *p, struct trap_frame *tf,
+                                 int is_pselect, int is64) {
+  int64_t nfds = (int64_t)(int32_t)l_arg(tf, 0);
+  uint64_t urd = l_arg(tf, 1), uwr = l_arg(tf, 2), uex = l_arg(tf, 3);
+  uint64_t utmo = l_arg(tf, 4);
+  if (nfds < 0) return l_ia32_ret(tf, -EINVAL);
+  if (nfds > MAX_OPEN_FDS) nfds = MAX_OPEN_FDS;
+  int64_t us = -1;
+  if (utmo) {
+    if (is_pselect) {
+      int r = l_ia32_read_ts_us(p, utmo, is64, &us);
+      if (r != 0) return l_ia32_ret(tf, r);
+    } else {
+      struct l_ia32_timeval32 tv;
+      if (l_copy_from_user(p, &tv, utmo, sizeof tv) != 0)
+        return l_ia32_ret(tf, -EFAULT);
+      if (tv.tv_sec < 0 || tv.tv_usec < 0 || tv.tv_usec >= 1000000)
+        return l_ia32_ret(tf, -EINVAL);
+      int64_t s = tv.tv_sec > 86400000 ? 86400000 : tv.tv_sec;
+      us = s * 1000000LL + tv.tv_usec;
+    }
+  }
+  int nw32 = (int)((nfds + 31) / 32);
+  uint32_t rd[(MAX_OPEN_FDS + 31) / 32];
+  uint32_t wr[(MAX_OPEN_FDS + 31) / 32];
+  uint32_t ex[(MAX_OPEN_FDS + 31) / 32];
+  uint64_t bytes = (uint64_t)nw32 * 4u;
+  uint32_t *prd = 0, *pwr = 0, *pex = 0;
+  if (urd && nw32) {
+    if (l_copy_from_user(p, rd, urd, bytes) != 0) return l_ia32_ret(tf, -EFAULT);
+    prd = rd;
+  }
+  if (uwr && nw32) {
+    if (l_copy_from_user(p, wr, uwr, bytes) != 0) return l_ia32_ret(tf, -EFAULT);
+    pwr = wr;
+  }
+  if (uex && nw32) {
+    if (l_copy_from_user(p, ex, uex, bytes) != 0) return l_ia32_ret(tf, -EFAULT);
+    pex = ex;
+  }
+  if (nw32 && (nfds & 31)) {
+    uint32_t m = (1u << (nfds & 31)) - 1u;
+    if (prd) rd[nw32 - 1] &= m;
+    if (pwr) wr[nw32 - 1] &= m;
+    if (pex) ex[nw32 - 1] &= m;
+  }
+  int r = file_select_words_us(p, (int)nfds, prd, pwr, pex, nw32, us);
+  if (r == -2) return l_ia32_park(p, tf);
+  if (r >= 0) {
+    if (prd && l_copy_to_user(p, urd, prd, bytes) != 0) return l_ia32_ret(tf, -EFAULT);
+    if (pwr && l_copy_to_user(p, uwr, pwr, bytes) != 0) return l_ia32_ret(tf, -EFAULT);
+    if (pex && l_copy_to_user(p, uex, pex, bytes) != 0) return l_ia32_ret(tf, -EFAULT);
+  }
+  return l_ia32_ret(tf, r);
+}
+
+static int l_ia32_sendmsg_recvmsg(struct process *p, struct trap_frame *tf,
+                                  int fd, uint64_t umsg, int flags, int is_recv) {
+  struct l_ia32_msghdr mh;
+  if (!umsg || l_copy_from_user(p, &mh, umsg, sizeof mh) != 0)
+    return l_ia32_ret(tf, -EFAULT);
+  if (mh.msg_iovlen > 64) return l_ia32_ret(tf, -EINVAL);
+  struct l_ia32_iovec iov[64];
+  if (mh.msg_iovlen > 0 &&
+      l_copy_from_user(p, iov, mh.msg_iov, (uint64_t)mh.msg_iovlen * sizeof iov[0]) != 0)
+    return l_ia32_ret(tf, -EFAULT);
+
+  extern int linux_netlink_is(struct process *p, int fd);
+  extern int linux_netlink_send(struct process *p, int fd, const uint8_t *req, int len);
+  extern int linux_netlink_name(struct process *p, int fd, int peer, uint8_t *out12);
+  if (linux_netlink_is(p, fd)) {
+    if (!is_recv) {
+      uint8_t nreq[4096];
+      int n = 0;
+      for (uint32_t i = 0; i < mh.msg_iovlen; i++) {
+        uint32_t take = iov[i].iov_len;
+        if (take > sizeof nreq - (uint32_t)n) take = (uint32_t)(sizeof nreq - (uint32_t)n);
+        if (take && l_copy_from_user(p, nreq + n, iov[i].iov_base, take) != 0)
+          return l_ia32_ret(tf, -EFAULT);
+        n += (int)take;
+      }
+      return l_ia32_ret(tf, linux_netlink_send(p, fd, nreq, n));
+    }
+    if (mh.msg_iovlen == 0) return l_ia32_ret(tf, 0);
+    int r = file_read_user(p, fd, (uint64_t)iov[0].iov_base, (int64_t)iov[0].iov_len, tf);
+    if (r == -2) return l_ia32_park(p, tf);
+    if (r >= 0 && mh.msg_name) {
+      uint8_t sa[12];
+      linux_netlink_name(p, fd, 0, sa);
+      int32_t cp = mh.msg_namelen < 12 ? mh.msg_namelen : 12;
+      if (cp > 0) (void)l_copy_to_user(p, mh.msg_name, sa, (uint64_t)cp);
+      uint32_t full = 12;
+      (void)l_copy_to_user(p, umsg + 4, &full, 4);
+    }
+    return l_ia32_ret(tf, r);
+  }
+
+  /* IPv4/IPv6 or connected Unix stream/dgram payload over iovec32 */
+  if (!is_recv) {
+    uint64_t done = 0;
+    for (uint32_t i = 0; i < mh.msg_iovlen; i++) {
+      if (iov[i].iov_len == 0) continue;
+      if (!l_user_ok(p, iov[i].iov_base, iov[i].iov_len, 0))
+        return l_ia32_ret(tf, -EFAULT);
+      int r = file_write(p, fd, (const void *)(uintptr_t)iov[i].iov_base,
+                         (int)iov[i].iov_len, tf);
+      if (r == -2) {
+        if (done) return l_ia32_ret(tf, (int64_t)done);
+        return l_ia32_park(p, tf);
+      }
+      if (r < 0) return l_ia32_ret(tf, done ? (int64_t)done : r);
+      done += (uint64_t)r;
+      if ((uint32_t)r < iov[i].iov_len) break;
+    }
+    return l_ia32_ret(tf, (int64_t)done);
+  }
+  uint64_t done = 0;
+  for (uint32_t i = 0; i < mh.msg_iovlen; i++) {
+    if (iov[i].iov_len == 0) continue;
+    int r = file_read_user(p, fd, (uint64_t)iov[i].iov_base, (int64_t)iov[i].iov_len, tf);
+    if (r == -2) {
+      if (done) return l_ia32_ret(tf, (int64_t)done);
+      return l_ia32_park(p, tf);
+    }
+    if (r < 0) return l_ia32_ret(tf, done ? (int64_t)done : r);
+    done += (uint64_t)r;
+    if ((uint32_t)r < iov[i].iov_len) break;
+  }
+  (void)flags;
+  uint32_t zero = 0;
+  (void)l_copy_to_user(p, umsg + 20, &zero, 4); /* msg_controllen = 0 */
+  (void)l_copy_to_user(p, umsg + 24, &zero, 4); /* msg_flags = 0 */
+  return l_ia32_ret(tf, (int64_t)done);
+}
+
+static int l_ia32_socketcall(struct process *p, struct trap_frame *tf) {
+  int call = (int)(int32_t)l_arg(tf, 0);
+  uint64_t uargs = l_arg(tf, 1);
+  static const uint8_t nargs[21] = {
+    0, 3, 3, 3, 2, 3, 3, 3, 4, 4, 4, 6, 6, 2, 5, 5, 3, 3, 4, 5, 4
+  };
+  if (call < 1 || call > 20) return l_ia32_ret(tf, -EINVAL);
+  uint32_t a[6] = {0, 0, 0, 0, 0, 0};
+  if (l_copy_from_user(p, a, uargs, (uint64_t)nargs[call] * 4u) != 0)
+    return l_ia32_ret(tf, -EFAULT);
+
+  switch (call) {
+  case L_IA32_SC_SOCKET:
+    return l_ia32_fwd64_args(p, tf, L_SYS_socket, a[0], a[1], a[2], 0, 0, 0);
+  case L_IA32_SC_BIND:
+    return l_ia32_fwd64_args(p, tf, L_SYS_bind, a[0], a[1], a[2], 0, 0, 0);
+  case L_IA32_SC_LISTEN:
+    return l_ia32_fwd64_args(p, tf, L_SYS_listen, a[0], a[1], 0, 0, 0, 0);
+  case L_IA32_SC_GETSOCKNAME:
+    return l_ia32_fwd64_args(p, tf, L_SYS_getsockname, a[0], a[1], a[2], 0, 0, 0);
+  case L_IA32_SC_GETPEERNAME:
+    return l_ia32_fwd64_args(p, tf, L_SYS_getpeername, a[0], a[1], a[2], 0, 0, 0);
+  case L_IA32_SC_SOCKETPAIR:
+    return l_ia32_fwd64_args(p, tf, L_SYS_socketpair, a[0], a[1], a[2], a[3], 0, 0);
+  case L_IA32_SC_SHUTDOWN:
+    return l_ia32_fwd64_args(p, tf, L_SYS_shutdown, a[0], a[1], 0, 0, 0, 0);
+  case L_IA32_SC_SETSOCKOPT:
+    return l_ia32_fwd64_args(p, tf, L_SYS_setsockopt, a[0], a[1], a[2], a[3], a[4], 0);
+  case L_IA32_SC_GETSOCKOPT:
+    return l_ia32_fwd64_args(p, tf, L_SYS_getsockopt, a[0], a[1], a[2], a[3], a[4], 0);
+  case L_IA32_SC_SENDTO:
+    return l_ia32_fwd64_args(p, tf, L_SYS_sendto, a[0], a[1], a[2], a[3], a[4], a[5]);
+  case L_IA32_SC_SEND:
+    return l_ia32_fwd64_args(p, tf, L_SYS_sendto, a[0], a[1], a[2], a[3], 0, 0);
+  case L_IA32_SC_SENDMSG:
+    return l_ia32_sendmsg_recvmsg(p, tf, (int)a[0], a[1], (int)a[2], 0);
+  case L_IA32_SC_RECVMSG:
+    return l_ia32_sendmsg_recvmsg(p, tf, (int)a[0], a[1], (int)a[2], 1);
+  case L_IA32_SC_RECV:
+  case L_IA32_SC_RECVFROM:
+  case L_IA32_SC_CONNECT:
+  case L_IA32_SC_ACCEPT:
+  case L_IA32_SC_ACCEPT4: {
+    uint64_t nr64 = L_SYS_recvfrom;
+    uint64_t b0 = a[0], b1 = a[1], b2 = a[2], b3 = a[3], b4 = a[4], b5 = a[5];
+    if (call == L_IA32_SC_RECV) { b4 = 0; b5 = 0; }
+    else if (call == L_IA32_SC_CONNECT) { nr64 = L_SYS_connect; }
+    else if (call == L_IA32_SC_ACCEPT) { nr64 = L_SYS_accept4; b3 = 0; }
+    else if (call == L_IA32_SC_ACCEPT4) { nr64 = L_SYS_accept4; }
+    uint64_t saved_r[6];
+    for (int i = 0; i < 6; i++) saved_r[i] = tf->regs[1 + i];
+    uint64_t orig_elr = tf->elr;
+    tf->vector = 0x80u;
+    tf->regs[5] = b0; tf->regs[4] = b1; tf->regs[3] = b2;
+    tf->regs[9] = b3; tf->regs[7] = b4; tf->regs[8] = b5;
+    int hit = linux_compat_dispatch(p, tf, nr64);
+    tf->vector = 0x85u;
+    if (tf->elr == orig_elr) {
+      for (int i = 0; i < 6; i++) tf->regs[1 + i] = saved_r[i];
+    } else {
+      /* Parked/rewound: keep ebx=saved_r[0], ecx=saved_r[1] intact for restart */
+      tf->regs[1] = saved_r[0];
+      tf->regs[2] = saved_r[1];
+    }
+    return hit ? 1 : l_ia32_ret(tf, -ENOSYS);
+  }
+  default:
+    return l_ia32_ret(tf, -ENOSYS);
+  }
+}
+
+#ifndef L_SYS_getpgrp
+#define L_SYS_getpgrp 111
+#endif
+#ifndef L_SYS_mlock
+#define L_SYS_mlock 149
+#define L_SYS_munlock 150
+#endif
+#ifndef L_SYS_signalfd4
+#define L_SYS_signalfd4 289
+#endif
+#ifndef L_SYS_HOS_VFORK_WAIT
+#define L_SYS_HOS_VFORK_WAIT 0x7F00
+#endif
+#ifndef L_SYS_shmget
+#define L_SYS_shmget 29
+#define L_SYS_shmat  30
+#define L_SYS_shmctl 31
+#define L_SYS_shmdt  67
+#define L_SYS_semget 64
+#define L_SYS_semop  65
+#define L_SYS_semctl 66
+#define L_SYS_semtimedop 220
+#endif
+#ifndef L_SYS_msgget
+#define L_SYS_msgget 68
+#define L_SYS_msgsnd 69
+#define L_SYS_msgrcv 70
+#define L_SYS_msgctl 71
+#endif
+#ifndef L_SYS_fdatasync
+#define L_SYS_fdatasync 75
+#endif
+#ifndef L_SYS_symlink
+#define L_SYS_symlink 88
+#define L_SYS_chown   92
+#define L_SYS_lchown  94
+#define L_SYS_mknod   133
+#define L_SYS_mlockall   151
+#define L_SYS_munlockall 152
+#define L_SYS_sync    162
+#define L_SYS_mount   165
+#define L_SYS_umount2 166
+#define L_SYS_sethostname 170
+#define L_SYS_inotify_init 253
+#define L_SYS_inotify_add_watch 254
+#define L_SYS_inotify_rm_watch 255
+#define L_SYS_mknodat 259
+#define L_SYS_fchownat 260
+#define L_SYS_linkat  265
+#define L_SYS_symlinkat 266
+#define L_SYS_flock   73
+#define L_SYS_syncfs  306
+#define L_SYS_setns   308
+#define L_SYS_renameat2 316
+#define L_SYS_fchmodat2 452
+#define L_SYS_pidfd_send_signal 424
+#define L_SYS_pidfd_open 434
+#define L_SYS_openat2 437
+#define L_SYS_pidfd_getfd 438
+#define L_SYS_setxattr 188
+#define L_SYS_lsetxattr 189
+#define L_SYS_fsetxattr 190
+#define L_SYS_getxattr 191
+#define L_SYS_lgetxattr 192
+#define L_SYS_fgetxattr 193
+#define L_SYS_listxattr 194
+#define L_SYS_llistxattr 195
+#define L_SYS_flistxattr 196
+#define L_SYS_removexattr 197
+#define L_SYS_lremovexattr 198
+#define L_SYS_fremovexattr 199
+#endif
+
+static int l_ia32_ipc(struct process *p, struct trap_frame *tf) {
+  int call = (int)(uint32_t)l_arg(tf, 0) & 0xFFFF;
+  uint64_t a1 = l_arg(tf, 1), a2 = l_arg(tf, 2), a3 = l_arg(tf, 3);
+  uint64_t ptr = l_arg(tf, 4), a5 = l_arg(tf, 5);
+  switch (call) {
+  case L_IA32_IPC_SEMGET:
+    return l_ia32_fwd64_args(p, tf, L_SYS_semget, a1, a2, a3, 0, 0, 0);
+  case L_IA32_IPC_SEMOP:
+    return l_ia32_fwd64_args(p, tf, L_SYS_semop, a1, ptr, a2, 0, 0, 0);
+  case L_IA32_IPC_SEMCTL: {
+    uint32_t arg4 = 0;
+    if (ptr && l_copy_from_user(p, &arg4, ptr, 4) != 0)
+      return l_ia32_ret(tf, -EFAULT);
+    return l_ia32_fwd64_args(p, tf, L_SYS_semctl, a1, a2, a3, arg4, 0, 0);
+  }
+  case L_IA32_IPC_SHMGET:
+    return l_ia32_fwd64_args(p, tf, L_SYS_shmget, a1, a2, a3, 0, 0, 0);
+  case L_IA32_IPC_SHMAT: {
+    if (!a3) return l_ia32_ret(tf, -EINVAL);
+    struct trap_frame tf64 = *tf;
+    tf64.vector = 0x80u;
+    tf64.regs[5] = a1; tf64.regs[4] = ptr; tf64.regs[3] = a2;
+    int hit = linux_compat_dispatch(p, &tf64, L_SYS_shmat);
+    if (!hit) return l_ia32_ret(tf, -ENOSYS);
+    int64_t rv = (int64_t)tf64.regs[0];
+    if (rv < 0) return l_ia32_ret(tf, rv);
+    uint32_t addr32 = (uint32_t)(uint64_t)rv;
+    if (l_copy_to_user(p, a3, &addr32, 4) != 0) return l_ia32_ret(tf, -EFAULT);
+    return l_ia32_ret(tf, 0);
+  }
+  case L_IA32_IPC_SHMDT:
+    return l_ia32_fwd64_args(p, tf, L_SYS_shmdt, ptr, 0, 0, 0, 0, 0);
+  case L_IA32_IPC_SHMCTL:
+    return l_ia32_fwd64_args(p, tf, L_SYS_shmctl, a1, a2, ptr, 0, 0, 0);
+  case L_IA32_IPC_MSGGET:
+    return l_ia32_fwd64_args(p, tf, L_SYS_msgget, a1, a2, 0, 0, 0, 0);
+  case L_IA32_IPC_MSGSND:
+    return l_ia32_fwd64_args(p, tf, L_SYS_msgsnd, a1, ptr, a2, a3, 0, 0);
+  case L_IA32_IPC_MSGRCV: {
+    struct l_ia32_ipc_kludge kl;
+    if (!ptr || l_copy_from_user(p, &kl, ptr, sizeof kl) != 0)
+      return l_ia32_ret(tf, -EFAULT);
+    (void)a5;
+    return l_ia32_fwd64_args(p, tf, L_SYS_msgrcv, a1, kl.msgp, a2,
+                             (uint64_t)(int64_t)kl.msgtyp, a3, 0);
+  }
+  case L_IA32_IPC_MSGCTL:
+    return l_ia32_fwd64_args(p, tf, L_SYS_msgctl, a1, a2, ptr, 0, 0, 0);
+  default:
+    return l_ia32_ret(tf, -ENOSYS);
+  }
+}
+
+/* Main IA-32 (int $0x80 / vector 0x85) compat dispatcher. */
+void linux_compat_ia32_dispatch(struct process *cur, struct trap_frame *tf) {
+  if (!cur || !tf) return;
+  uint32_t nr = (uint32_t)tf->regs[0];
+
+  /* Synthetic kernel vfork park/wait restart sentinel */
+  if (nr == L_SYS_HOS_VFORK_WAIT) {
+    (void)linux_compat_dispatch(cur, tf, L_SYS_HOS_VFORK_WAIT);
+    return;
+  }
+
+  extern int linux_compat_ia32_set_thread_area(struct process *p, struct trap_frame *tf);
+  extern int linux_compat_ia32_get_thread_area(struct process *p, struct trap_frame *tf);
+  extern int linux_compat_ia32_clone(struct process *p, struct trap_frame *tf);
+  extern int linux_compat_ia32_clone3(struct process *p, struct trap_frame *tf);
+  extern int linux_compat_ia32_set_tid_address(struct process *p, struct trap_frame *tf);
+  extern int linux_compat_ia32_set_robust_list(struct process *p, struct trap_frame *tf);
+  extern int linux_compat_ia32_get_robust_list(struct process *p, struct trap_frame *tf);
+  extern int linux_compat_ia32_futex(struct process *p, struct trap_frame *tf);
+  extern int linux_compat_ia32_sigaction(struct process *p, struct trap_frame *tf, int is_rt);
+  extern int linux_compat_ia32_sigreturn(struct process *p, struct trap_frame *tf, int is_rt);
+
+  /* Fast-map scalar/path syscalls handled by l_tab_* with identical 32/64 args */
+  uint64_t direct_nr64 = (uint64_t)-1;
+  switch (nr) {
+  case L_IA32_SYS_exit: direct_nr64 = L_SYS_exit; break;
+  case L_IA32_SYS_open: direct_nr64 = L_SYS_open; break;
+  case L_IA32_SYS_creat: direct_nr64 = L_SYS_creat; break;
+  case L_IA32_SYS_link: direct_nr64 = L_SYS_link; break;
+  case L_IA32_SYS_mknod: direct_nr64 = L_SYS_mknod; break;
+  case L_IA32_SYS_chmod: direct_nr64 = L_SYS_chmod; break;
+  case L_IA32_SYS_lchown:
+  case L_IA32_SYS_lchown32: direct_nr64 = L_SYS_lchown; break;
+  case L_IA32_SYS_mount: direct_nr64 = L_SYS_mount; break;
+  case L_IA32_SYS_umount2: direct_nr64 = L_SYS_umount2; break;
+  case L_IA32_SYS_setuid:
+  case L_IA32_SYS_setuid32: direct_nr64 = L_SYS_setuid; break;
+  case L_IA32_SYS_getuid:
+  case L_IA32_SYS_getuid32: direct_nr64 = L_SYS_getuid; break;
+  case L_IA32_SYS_pause: direct_nr64 = L_SYS_pause; break;
+  case L_IA32_SYS_access: direct_nr64 = L_SYS_access; break;
+  case L_IA32_SYS_sync: direct_nr64 = L_SYS_sync; break;
+  case L_IA32_SYS_rename: direct_nr64 = L_SYS_rename; break;
+  case L_IA32_SYS_rmdir: direct_nr64 = L_SYS_rmdir; break;
+  case L_IA32_SYS_brk: direct_nr64 = L_SYS_brk; break;
+  case L_IA32_SYS_setgid:
+  case L_IA32_SYS_setgid32: direct_nr64 = L_SYS_setgid; break;
+  case L_IA32_SYS_getgid:
+  case L_IA32_SYS_getgid32: direct_nr64 = L_SYS_getgid; break;
+  case L_IA32_SYS_geteuid:
+  case L_IA32_SYS_geteuid32: direct_nr64 = L_SYS_geteuid; break;
+  case L_IA32_SYS_getegid:
+  case L_IA32_SYS_getegid32: direct_nr64 = L_SYS_getegid; break;
+  case L_IA32_SYS_ioctl: direct_nr64 = L_SYS_ioctl; break;
+  case L_IA32_SYS_setpgid: direct_nr64 = L_SYS_setpgid; break;
+  case L_IA32_SYS_umask: direct_nr64 = L_SYS_umask; break;
+  case L_IA32_SYS_chroot: direct_nr64 = L_SYS_chroot; break;
+  case L_IA32_SYS_getppid: direct_nr64 = L_SYS_getppid; break;
+  case L_IA32_SYS_getpgrp: direct_nr64 = L_SYS_getpgrp; break;
+  case L_IA32_SYS_setsid: direct_nr64 = L_SYS_setsid; break;
+  case L_IA32_SYS_setreuid:
+  case L_IA32_SYS_setreuid32: direct_nr64 = L_SYS_setreuid; break;
+  case L_IA32_SYS_setregid:
+  case L_IA32_SYS_setregid32: direct_nr64 = L_SYS_setregid; break;
+  case L_IA32_SYS_sethostname: direct_nr64 = L_SYS_sethostname; break;
+  case L_IA32_SYS_getgroups:
+  case L_IA32_SYS_getgroups32: direct_nr64 = L_SYS_getgroups; break;
+  case L_IA32_SYS_setgroups:
+  case L_IA32_SYS_setgroups32: direct_nr64 = L_SYS_setgroups; break;
+  case L_IA32_SYS_symlink: direct_nr64 = L_SYS_symlink; break;
+  case L_IA32_SYS_readlink: direct_nr64 = L_SYS_readlink; break;
+  case L_IA32_SYS_munmap: direct_nr64 = L_SYS_munmap; break;
+  case L_IA32_SYS_fchmod: direct_nr64 = L_SYS_fchmod; break;
+  case L_IA32_SYS_fchown:
+  case L_IA32_SYS_fchown32: direct_nr64 = L_SYS_fchown; break;
+  case L_IA32_SYS_getpriority: direct_nr64 = L_SYS_getpriority; break;
+  case L_IA32_SYS_setpriority: direct_nr64 = L_SYS_setpriority; break;
+  case L_IA32_SYS_fsync: direct_nr64 = L_SYS_fsync; break;
+  case L_IA32_SYS_mprotect: direct_nr64 = L_SYS_mprotect; break;
+  case L_IA32_SYS_getpgid: direct_nr64 = L_SYS_getpgid; break;
+  case L_IA32_SYS_setfsuid:
+  case L_IA32_SYS_setfsuid32: direct_nr64 = L_SYS_setfsuid; break;
+  case L_IA32_SYS_setfsgid:
+  case L_IA32_SYS_setfsgid32: direct_nr64 = L_SYS_setfsgid; break;
+  case L_IA32_SYS_flock: direct_nr64 = L_SYS_flock; break;
+  case L_IA32_SYS_msync: direct_nr64 = L_SYS_msync; break;
+  case L_IA32_SYS_getsid: direct_nr64 = L_SYS_getsid; break;
+  case L_IA32_SYS_fdatasync: direct_nr64 = L_SYS_fdatasync; break;
+  case L_IA32_SYS_mlock: direct_nr64 = L_SYS_mlock; break;
+  case L_IA32_SYS_munlock: direct_nr64 = L_SYS_munlock; break;
+  case L_IA32_SYS_mlockall: direct_nr64 = L_SYS_mlockall; break;
+  case L_IA32_SYS_munlockall: direct_nr64 = L_SYS_munlockall; break;
+  case L_IA32_SYS_sched_yield: direct_nr64 = L_SYS_sched_yield; break;
+  case L_IA32_SYS_sched_get_priority_max: direct_nr64 = L_SYS_sched_get_priority_max; break;
+  case L_IA32_SYS_sched_get_priority_min: direct_nr64 = L_SYS_sched_get_priority_min; break;
+  case L_IA32_SYS_mremap: direct_nr64 = L_SYS_mremap; break;
+  case L_IA32_SYS_setresuid:
+  case L_IA32_SYS_setresuid32: direct_nr64 = L_SYS_setresuid; break;
+  case L_IA32_SYS_getresuid:
+  case L_IA32_SYS_getresuid32: direct_nr64 = L_SYS_getresuid; break;
+  case L_IA32_SYS_setresgid:
+  case L_IA32_SYS_setresgid32: direct_nr64 = L_SYS_setresgid; break;
+  case L_IA32_SYS_getresgid:
+  case L_IA32_SYS_getresgid32: direct_nr64 = L_SYS_getresgid; break;
+  case L_IA32_SYS_prctl: direct_nr64 = L_SYS_prctl; break;
+  case L_IA32_SYS_rt_sigprocmask: direct_nr64 = L_SYS_rt_sigprocmask; break;
+  case L_IA32_SYS_rt_sigpending: direct_nr64 = L_SYS_rt_sigpending; break;
+  case L_IA32_SYS_rt_sigsuspend: direct_nr64 = L_SYS_rt_sigsuspend; break;
+  case L_IA32_SYS_chown:
+  case L_IA32_SYS_chown32: direct_nr64 = L_SYS_chown; break;
+  case L_IA32_SYS_vfork: direct_nr64 = L_SYS_vfork; break;
+  case L_IA32_SYS_mincore: direct_nr64 = L_SYS_mincore; break;
+  case L_IA32_SYS_madvise: direct_nr64 = L_SYS_madvise; break;
+  case L_IA32_SYS_gettid: direct_nr64 = L_SYS_gettid; break;
+  case L_IA32_SYS_tkill: direct_nr64 = L_SYS_tkill; break;
+  case L_IA32_SYS_epoll_create: direct_nr64 = L_SYS_epoll_create; break;
+  case L_IA32_SYS_epoll_ctl: direct_nr64 = L_SYS_epoll_ctl; break;
+  case L_IA32_SYS_epoll_wait: direct_nr64 = L_SYS_epoll_wait; break;
+  case L_IA32_SYS_epoll_pwait: direct_nr64 = L_SYS_epoll_pwait; break;
+  case L_IA32_SYS_epoll_create1: direct_nr64 = L_SYS_epoll_create1; break;
+  case L_IA32_SYS_tgkill: direct_nr64 = L_SYS_tgkill; break;
+  case L_IA32_SYS_inotify_init: direct_nr64 = L_SYS_inotify_init; break;
+  case L_IA32_SYS_inotify_init1: direct_nr64 = L_SYS_inotify_init1; break;
+  case L_IA32_SYS_inotify_add_watch: direct_nr64 = L_SYS_inotify_add_watch; break;
+  case L_IA32_SYS_inotify_rm_watch: direct_nr64 = L_SYS_inotify_rm_watch; break;
+  case L_IA32_SYS_openat: direct_nr64 = L_SYS_openat; break;
+  case L_IA32_SYS_mkdirat: direct_nr64 = L_SYS_mkdirat; break;
+  case L_IA32_SYS_mknodat: direct_nr64 = L_SYS_mknodat; break;
+  case L_IA32_SYS_fchownat: direct_nr64 = L_SYS_fchownat; break;
+  case L_IA32_SYS_unlinkat: direct_nr64 = L_SYS_unlinkat; break;
+  case L_IA32_SYS_renameat: direct_nr64 = L_SYS_renameat; break;
+  case L_IA32_SYS_linkat: direct_nr64 = L_SYS_linkat; break;
+  case L_IA32_SYS_symlinkat: direct_nr64 = L_SYS_symlinkat; break;
+  case L_IA32_SYS_readlinkat: direct_nr64 = L_SYS_readlinkat; break;
+  case L_IA32_SYS_fchmodat: direct_nr64 = L_SYS_fchmodat; break;
+  case L_IA32_SYS_faccessat: direct_nr64 = L_SYS_faccessat; break;
+  case L_IA32_SYS_unshare: direct_nr64 = L_SYS_unshare; break;
+  case L_IA32_SYS_eventfd: direct_nr64 = L_SYS_eventfd; break;
+  case L_IA32_SYS_eventfd2: direct_nr64 = L_SYS_eventfd2; break;
+  case L_IA32_SYS_dup3: direct_nr64 = L_SYS_dup3; break;
+  case L_IA32_SYS_pipe2: direct_nr64 = L_SYS_pipe2; break;
+  case L_IA32_SYS_prlimit64: direct_nr64 = L_SYS_prlimit64; break;
+  case L_IA32_SYS_syncfs: direct_nr64 = L_SYS_syncfs; break;
+  case L_IA32_SYS_setns: direct_nr64 = L_SYS_setns; break;
+  case L_IA32_SYS_renameat2: direct_nr64 = L_SYS_renameat2; break;
+  case L_IA32_SYS_seccomp: direct_nr64 = L_SYS_seccomp; break;
+  case L_IA32_SYS_getrandom: direct_nr64 = L_SYS_getrandom; break;
+  case L_IA32_SYS_memfd_create: direct_nr64 = L_SYS_memfd_create; break;
+  case L_IA32_SYS_socket: direct_nr64 = L_SYS_socket; break;
+  case L_IA32_SYS_socketpair: direct_nr64 = L_SYS_socketpair; break;
+  case L_IA32_SYS_bind: direct_nr64 = L_SYS_bind; break;
+  case L_IA32_SYS_connect: direct_nr64 = L_SYS_connect; break;
+  case L_IA32_SYS_listen: direct_nr64 = L_SYS_listen; break;
+  case L_IA32_SYS_accept4: direct_nr64 = L_SYS_accept4; break;
+  case L_IA32_SYS_getsockopt: direct_nr64 = L_SYS_getsockopt; break;
+  case L_IA32_SYS_setsockopt: direct_nr64 = L_SYS_setsockopt; break;
+  case L_IA32_SYS_getsockname: direct_nr64 = L_SYS_getsockname; break;
+  case L_IA32_SYS_getpeername: direct_nr64 = L_SYS_getpeername; break;
+  case L_IA32_SYS_sendto: direct_nr64 = L_SYS_sendto; break;
+  case L_IA32_SYS_recvfrom: direct_nr64 = L_SYS_recvfrom; break;
+  case L_IA32_SYS_shutdown: direct_nr64 = L_SYS_shutdown; break;
+  case L_IA32_SYS_statx: direct_nr64 = L_SYS_statx; break;
+  case L_IA32_SYS_membarrier: direct_nr64 = L_SYS_membarrier; break;
+  case L_IA32_SYS_close_range: direct_nr64 = L_SYS_close_range; break;
+  case L_IA32_SYS_openat2: direct_nr64 = L_SYS_openat2; break;
+  case L_IA32_SYS_faccessat2: direct_nr64 = L_SYS_faccessat2; break;
+  case L_IA32_SYS_fchmodat2: direct_nr64 = L_SYS_fchmodat2; break;
+  case L_IA32_SYS_getpid: direct_nr64 = L_SYS_getpid; break;
+  case L_IA32_SYS_getcpu: direct_nr64 = L_SYS_getcpu; break;
+  case L_IA32_SYS_sched_setaffinity: direct_nr64 = L_SYS_sched_setaffinity; break;
+  case L_IA32_SYS_sched_getaffinity: direct_nr64 = L_SYS_sched_getaffinity; break;
+  case L_IA32_SYS_timerfd_create: direct_nr64 = L_SYS_timerfd_create; break;
+  case L_IA32_SYS_signalfd: direct_nr64 = L_SYS_signalfd; break;
+  case L_IA32_SYS_signalfd4: direct_nr64 = L_SYS_signalfd4; break;
+  case L_IA32_SYS_pidfd_send_signal: direct_nr64 = L_SYS_pidfd_send_signal; break;
+  case L_IA32_SYS_pidfd_open: direct_nr64 = L_SYS_pidfd_open; break;
+  case L_IA32_SYS_pidfd_getfd: direct_nr64 = L_SYS_pidfd_getfd; break;
+  case L_IA32_SYS_time: direct_nr64 = L_SYS_time; break;
+  case L_IA32_SYS_setxattr: direct_nr64 = L_SYS_setxattr; break;
+  case L_IA32_SYS_lsetxattr: direct_nr64 = L_SYS_lsetxattr; break;
+  case L_IA32_SYS_fsetxattr: direct_nr64 = L_SYS_fsetxattr; break;
+  case L_IA32_SYS_getxattr: direct_nr64 = L_SYS_getxattr; break;
+  case L_IA32_SYS_lgetxattr: direct_nr64 = L_SYS_lgetxattr; break;
+  case L_IA32_SYS_fgetxattr: direct_nr64 = L_SYS_fgetxattr; break;
+  case L_IA32_SYS_listxattr: direct_nr64 = L_SYS_listxattr; break;
+  case L_IA32_SYS_llistxattr: direct_nr64 = L_SYS_llistxattr; break;
+  case L_IA32_SYS_flistxattr: direct_nr64 = L_SYS_flistxattr; break;
+  case L_IA32_SYS_removexattr: direct_nr64 = L_SYS_removexattr; break;
+  case L_IA32_SYS_lremovexattr: direct_nr64 = L_SYS_lremovexattr; break;
+  case L_IA32_SYS_fremovexattr: direct_nr64 = L_SYS_fremovexattr; break;
+  default: break;
+  }
+  if (direct_nr64 != (uint64_t)-1) {
+    if (l_ia32_fwd_same(cur, tf, direct_nr64)) return;
+  }
+
+  /* Handle IA-32 syscalls not claimed by l_tab_* (legacy trap.c fallbacks +
+   * divergent 32-bit structs/ABIs). */
+  switch (nr) {
+  case L_IA32_SYS_set_thread_area:
+    linux_compat_ia32_set_thread_area(cur, tf);
+    return;
+  case L_IA32_SYS_get_thread_area:
+    linux_compat_ia32_get_thread_area(cur, tf);
+    return;
+  case L_IA32_SYS_clone:
+    linux_compat_ia32_clone(cur, tf);
+    return;
+  case L_IA32_SYS_clone3:
+    linux_compat_ia32_clone3(cur, tf);
+    return;
+  case L_IA32_SYS_set_tid_address:
+    linux_compat_ia32_set_tid_address(cur, tf);
+    return;
+  case L_IA32_SYS_set_robust_list:
+    linux_compat_ia32_set_robust_list(cur, tf);
+    return;
+  case L_IA32_SYS_get_robust_list:
+    linux_compat_ia32_get_robust_list(cur, tf);
+    return;
+  case L_IA32_SYS_futex:
+  case L_IA32_SYS_futex_time64:
+    linux_compat_ia32_futex(cur, tf);
+    return;
+  case L_IA32_SYS_rt_sigaction:
+    linux_compat_ia32_sigaction(cur, tf, 1);
+    return;
+  case L_IA32_SYS_sigaction:
+    linux_compat_ia32_sigaction(cur, tf, 0);
+    return;
+  case L_IA32_SYS_rt_sigreturn:
+    linux_compat_ia32_sigreturn(cur, tf, 1);
+    return;
+  case L_IA32_SYS_sigreturn:
+    linux_compat_ia32_sigreturn(cur, tf, 0);
+    return;
+  case L_IA32_SYS_execve: {
+    int rc = linux_execve(cur, tf, L_AT_FDCWD, l_arg(tf, 0), l_arg(tf, 1),
+                          l_arg(tf, 2), 0);
+    if (rc != LX_EXEC_DONE && rc != LX_EXEC_GONE) l_ia32_ret(tf, rc);
+    return;
+  }
+  case L_IA32_SYS_execveat: {
+    int rc = linux_execve(cur, tf, (int)(int32_t)l_arg(tf, 0), l_arg(tf, 1),
+                          l_arg(tf, 2), l_arg(tf, 3), (int)(int32_t)l_arg(tf, 4));
+    if (rc != LX_EXEC_DONE && rc != LX_EXEC_GONE) l_ia32_ret(tf, rc);
+    return;
+  }
+  case L_IA32_SYS_mmap2:
+    l_ia32_fwd64_args(cur, tf, L_SYS_mmap, l_arg(tf, 0),
+                      l_arg(tf, 1), l_arg(tf, 2), l_arg(tf, 3), l_arg(tf, 4),
+                      l_arg(tf, 5) << 12);
+    return;
+  case L_IA32_SYS_mmap: { /* old_mmap(struct mmap_arg_struct *arg) */
+    struct l_ia32_mmap_arg_struct ma;
+    if (l_copy_from_user(cur, &ma, l_arg(tf, 0), sizeof ma) != 0) {
+      l_ia32_ret(tf, -EFAULT);
+      return;
+    }
+    l_ia32_fwd64_args(cur, tf, L_SYS_mmap, ma.addr, ma.len, ma.prot, ma.flags,
+                      ma.fd, ma.offset);
+    return;
+  }
+  case L_IA32_SYS_read: {
+    int fd = (int)(int32_t)l_arg(tf, 0);
+    uint64_t ubuf = l_arg(tf, 1);
+    int sz = (int)(int32_t)l_arg(tf, 2);
+    if (sz < 0) { l_ia32_ret(tf, -EINVAL); return; }
+    if (sz > 0 && !l_user_ok(cur, ubuf, (uint64_t)sz, 1)) {
+      l_ia32_ret(tf, -EFAULT);
+      return;
+    }
+    int r = file_read_user(cur, fd, ubuf, sz, tf);
+    if (r == -2) { l_ia32_park(cur, tf); return; }
+    l_ia32_ret(tf, (r == -1) ? -EBADF : r);
+    return;
+  }
+  case L_IA32_SYS_write: {
+    int fd = (int)(int32_t)l_arg(tf, 0);
+    uint64_t ubuf = l_arg(tf, 1);
+    int sz = (int)(int32_t)l_arg(tf, 2);
+    if (sz < 0) { l_ia32_ret(tf, -EINVAL); return; }
+    if (sz > 0 && !l_user_ok(cur, ubuf, (uint64_t)sz, 0)) {
+      l_ia32_ret(tf, -EFAULT);
+      return;
+    }
+    int r = file_write(cur, fd, (const void *)(uintptr_t)ubuf, sz, tf);
+    if (r == -2) { l_ia32_park(cur, tf); return; }
+    l_ia32_ret(tf, (r == -1) ? -(int64_t)file_fail_errno(cur, fd) : r);
+    return;
+  }
+  case L_IA32_SYS_close: {
+    int r = file_close(cur, (int)(int32_t)l_arg(tf, 0));
+    l_ia32_ret(tf, r < 0 ? -EBADF : 0);
+    return;
+  }
+  case L_IA32_SYS_lseek: {
+    int err = 0;
+    extern int64_t file_seek(struct process *p, int fd, int64_t offset,
+                             int whence, int *errp);
+    int64_t r = file_seek(cur, (int)(int32_t)l_arg(tf, 0),
+                          (int64_t)(int32_t)l_arg(tf, 1),
+                          (int)(int32_t)l_arg(tf, 2), &err);
+    l_ia32_ret(tf, r < 0 ? -(int64_t)err : r);
+    return;
+  }
+  case L_IA32_SYS__llseek: {
+    int fd = (int)(int32_t)l_arg(tf, 0);
+    uint64_t hi = l_arg(tf, 1), lo = l_arg(tf, 2);
+    uint64_t ures = l_arg(tf, 3);
+    int whence = (int)(int32_t)l_arg(tf, 4);
+    int64_t off = (int64_t)((hi << 32) | (lo & 0xFFFFFFFFULL));
+    int err = 0;
+    extern int64_t file_seek(struct process *p, int fd, int64_t offset,
+                             int whence, int *errp);
+    int64_t r = file_seek(cur, fd, off, whence, &err);
+    if (r < 0) { l_ia32_ret(tf, -(int64_t)err); return; }
+    uint64_t res = (uint64_t)r;
+    if (l_copy_to_user(cur, ures, &res, 8) != 0) {
+      l_ia32_ret(tf, -EFAULT);
+      return;
+    }
+    l_ia32_ret(tf, 0);
+    return;
+  }
+  case L_IA32_SYS_readv:
+    l_ia32_readv_writev(cur, tf, 0);
+    return;
+  case L_IA32_SYS_writev:
+    l_ia32_readv_writev(cur, tf, 1);
+    return;
+  case L_IA32_SYS_pread64: {
+    uint64_t off = l_arg(tf, 3) | (l_arg(tf, 4) << 32);
+    if (!l_ia32_fwd64_args(cur, tf, L_SYS_pread64, l_arg(tf, 0), l_arg(tf, 1),
+                           l_arg(tf, 2), off, 0, 0))
+      l_ia32_ret(tf, -ENOSYS);
+    return;
+  }
+  case L_IA32_SYS_pwrite64: {
+    uint64_t off = l_arg(tf, 3) | (l_arg(tf, 4) << 32);
+    if (!l_ia32_fwd64_args(cur, tf, L_SYS_pwrite64, l_arg(tf, 0), l_arg(tf, 1),
+                           l_arg(tf, 2), off, 0, 0))
+      l_ia32_ret(tf, -ENOSYS);
+    return;
+  }
+  case L_IA32_SYS_truncate64: {
+    int64_t len = (int64_t)(l_arg(tf, 1) | (l_arg(tf, 2) << 32));
+    char abs[VFS_PATH_MAX];
+    int r = l_resolve_at_path(cur, L_AT_FDCWD, l_arg(tf, 0), abs, sizeof abs);
+    if (r == 0) r = vfs_truncate(abs, len);
+    l_ia32_ret(tf, r);
+    return;
+  }
+  case L_IA32_SYS_ftruncate64: {
+    int64_t len = (int64_t)(l_arg(tf, 1) | (l_arg(tf, 2) << 32));
+    l_ia32_ret(tf, file_ftruncate(cur, (int)(int32_t)l_arg(tf, 0), len));
+    return;
+  }
+  case L_IA32_SYS_truncate: {
+    int64_t len = (int64_t)(int32_t)l_arg(tf, 1);
+    char abs[VFS_PATH_MAX];
+    int r = l_resolve_at_path(cur, L_AT_FDCWD, l_arg(tf, 0), abs, sizeof abs);
+    if (r == 0) r = vfs_truncate(abs, len);
+    l_ia32_ret(tf, r);
+    return;
+  }
+  case L_IA32_SYS_ftruncate:
+    l_ia32_ret(tf, file_ftruncate(cur, (int)(int32_t)l_arg(tf, 0),
+                                  (int64_t)(int32_t)l_arg(tf, 1)));
+    return;
+  case L_IA32_SYS_fallocate: {
+    uint64_t off = l_arg(tf, 2) | (l_arg(tf, 3) << 32);
+    uint64_t len = l_arg(tf, 4) | (l_arg(tf, 5) << 32);
+    if (!l_ia32_fwd64_args(cur, tf, L_SYS_fallocate, l_arg(tf, 0), l_arg(tf, 1),
+                           off, len, 0, 0))
+      l_ia32_ret(tf, -ENOSYS);
+    return;
+  }
+  case L_IA32_SYS_fadvise64: {
+    uint64_t off = l_arg(tf, 1) | (l_arg(tf, 2) << 32);
+    l_ia32_fwd64_args(cur, tf, L_SYS_fadvise64, l_arg(tf, 0), off,
+                      l_arg(tf, 3), l_arg(tf, 4), 0, 0);
+    return;
+  }
+  case L_IA32_SYS_fadvise64_64: {
+    uint64_t off = l_arg(tf, 1) | (l_arg(tf, 2) << 32);
+    uint64_t len = l_arg(tf, 3) | (l_arg(tf, 4) << 32);
+    l_ia32_fwd64_args(cur, tf, L_SYS_fadvise64, l_arg(tf, 0), off, len,
+                      l_arg(tf, 5), 0, 0);
+    return;
+  }
+  case L_IA32_SYS_stat64:
+    l_ia32_stat_at(cur, tf, L_AT_FDCWD, l_arg(tf, 0), l_arg(tf, 1), 0, 1);
+    return;
+  case L_IA32_SYS_lstat64:
+    l_ia32_stat_at(cur, tf, L_AT_FDCWD, l_arg(tf, 0), l_arg(tf, 1),
+                   L_AT_SYMLINK_NOFOLLOW, 1);
+    return;
+  case L_IA32_SYS_fstat64: {
+    struct k_stat ks;
+    int err = 0;
+    if (file_stat_fd(cur, (int)(int32_t)l_arg(tf, 0), &ks, &err) != 0) {
+      l_ia32_ret(tf, -(err ? err : EBADF));
+      return;
+    }
+    l_ia32_ret(tf, l_ia32_stat_fill(cur, tf, &ks, l_arg(tf, 1), 1));
+    return;
+  }
+  case L_IA32_SYS_fstatat64:
+    l_ia32_stat_at(cur, tf, (int)(int32_t)l_arg(tf, 0), l_arg(tf, 1),
+                   l_arg(tf, 2), (int)(int32_t)l_arg(tf, 3), 1);
+    return;
+  case L_IA32_SYS_stat:
+    l_ia32_stat_at(cur, tf, L_AT_FDCWD, l_arg(tf, 0), l_arg(tf, 1), 0, 0);
+    return;
+  case L_IA32_SYS_lstat:
+    l_ia32_stat_at(cur, tf, L_AT_FDCWD, l_arg(tf, 0), l_arg(tf, 1),
+                   L_AT_SYMLINK_NOFOLLOW, 0);
+    return;
+  case L_IA32_SYS_fstat: {
+    struct k_stat ks;
+    int err = 0;
+    if (file_stat_fd(cur, (int)(int32_t)l_arg(tf, 0), &ks, &err) != 0) {
+      l_ia32_ret(tf, -(err ? err : EBADF));
+      return;
+    }
+    l_ia32_ret(tf, l_ia32_stat_fill(cur, tf, &ks, l_arg(tf, 1), 0));
+    return;
+  }
+  case L_IA32_SYS_statfs:
+  case L_IA32_SYS_statfs64: {
+    int is64 = (nr == L_IA32_SYS_statfs64);
+    char abs[VFS_PATH_MAX];
+    int r = l_resolve_at_path(cur, L_AT_FDCWD, l_arg(tf, 0), abs, sizeof abs);
+    if (r != 0) { l_ia32_ret(tf, r); return; }
+    struct vfs_statfs vs;
+    if (vfs_statfs_path(abs, &vs) != 0) { l_ia32_ret(tf, -ENOENT); return; }
+    uint32_t sz = is64 ? (uint32_t)l_arg(tf, 1) : 64u;
+    uint64_t ubuf = is64 ? l_arg(tf, 2) : l_arg(tf, 1);
+    l_ia32_statfs_fill(cur, tf, &vs, ubuf, sz, is64);
+    return;
+  }
+  case L_IA32_SYS_fstatfs:
+  case L_IA32_SYS_fstatfs64: {
+    int is64 = (nr == L_IA32_SYS_fstatfs64);
+    char fpath[VFS_PATH_MAX];
+    if (file_path_of(process_group(cur), (int)(int32_t)l_arg(tf, 0), fpath,
+                     sizeof fpath) != 0) {
+      l_ia32_ret(tf, -EBADF);
+      return;
+    }
+    struct vfs_statfs vs;
+    if (vfs_statfs_path(fpath, &vs) != 0) { l_ia32_ret(tf, -ENOSYS); return; }
+    uint32_t sz = is64 ? (uint32_t)l_arg(tf, 1) : 64u;
+    uint64_t ubuf = is64 ? l_arg(tf, 2) : l_arg(tf, 1);
+    l_ia32_statfs_fill(cur, tf, &vs, ubuf, sz, is64);
+    return;
+  }
+  case L_IA32_SYS_fcntl:
+  case L_IA32_SYS_fcntl64: {
+    int fd = (int)(int32_t)l_arg(tf, 0);
+    int cmd = (int)(int32_t)l_arg(tf, 1);
+    uint64_t arg = l_arg(tf, 2);
+    if (cmd == L_IA32_F_GETLK64 || cmd == L_IA32_F_SETLK64 || cmd == L_IA32_F_SETLKW64) {
+      struct l_ia32_flock64 fl32;
+      if (!arg || l_copy_from_user(cur, &fl32, arg, sizeof fl32) != 0) {
+        l_ia32_ret(tf, -EFAULT);
+        return;
+      }
+      if (cmd == L_IA32_F_GETLK64) {
+        fl32.l_type = 2; /* F_UNLCK */
+        l_ia32_ret(tf, l_copy_to_user(cur, arg, &fl32, sizeof fl32) == 0 ? 0 : -EFAULT);
+      } else {
+        l_ia32_ret(tf, 0);
+      }
+      return;
+    }
+    if (cmd == 5 /* F_GETLK */ || cmd == 6 /* F_SETLK */ || cmd == 7 /* F_SETLKW */) {
+      struct l_ia32_flock fl32;
+      if (!arg || l_copy_from_user(cur, &fl32, arg, sizeof fl32) != 0) {
+        l_ia32_ret(tf, -EFAULT);
+        return;
+      }
+      if (cmd == 5) {
+        fl32.l_type = 2;
+        l_ia32_ret(tf, l_copy_to_user(cur, arg, &fl32, sizeof fl32) == 0 ? 0 : -EFAULT);
+      } else {
+        l_ia32_ret(tf, 0);
+      }
+      return;
+    }
+    if (!l_ia32_fwd_same(cur, tf, L_SYS_fcntl))
+      l_ia32_ret(tf, (int64_t)file_fcntl(cur, fd, cmd, arg));
+    return;
+  }
+  case L_IA32_SYS_ugetrlimit:
+  case L_IA32_SYS_getrlimit:
+  case L_IA32_SYS_setrlimit: {
+    int res = (int)(int32_t)l_arg(tf, 0);
+    uint64_t url = l_arg(tf, 1);
+    struct process *grp = process_group(cur);
+    if (nr == L_IA32_SYS_setrlimit) {
+      struct l_ia32_rlimit32 rl;
+      if (!url || l_copy_from_user(cur, &rl, url, sizeof rl) != 0) {
+        l_ia32_ret(tf, -EFAULT);
+        return;
+      }
+      if (res == 7 /* RLIMIT_NOFILE */ && grp) {
+        if (rl.rlim_cur > rl.rlim_max) { l_ia32_ret(tf, -EINVAL); return; }
+        grp->rlim_nofile_cur = rl.rlim_cur == 0xffffffffu ? MAX_OPEN_FDS : rl.rlim_cur;
+        grp->rlim_nofile_max = rl.rlim_max == 0xffffffffu ? MAX_OPEN_FDS : rl.rlim_max;
+      }
+      l_ia32_ret(tf, 0);
+      return;
+    }
+    struct l_ia32_rlimit32 rl = {0xffffffffu, 0xffffffffu};
+    if (res == 7 && grp) {
+      rl.rlim_cur = grp->rlim_nofile_cur ? grp->rlim_nofile_cur : 1024u;
+      rl.rlim_max = grp->rlim_nofile_max ? grp->rlim_nofile_max : 4096u;
+    } else if (res == 3 /* RLIMIT_STACK */) {
+      rl.rlim_cur = 8u * 1024u * 1024u;
+      rl.rlim_max = 0xffffffffu;
+    }
+    l_ia32_ret(tf, l_copy_to_user(cur, url, &rl, sizeof rl) == 0 ? 0 : -EFAULT);
+    return;
+  }
+  case L_IA32_SYS_getrusage: {
+    int who = (int)(int32_t)l_arg(tf, 0);
+    uint64_t uru = l_arg(tf, 1);
+    if (who != 0 && who != -1 && who != 1) { l_ia32_ret(tf, -EINVAL); return; }
+    struct ho_rusage hru;
+    process_rusage(cur, who, &hru);
+    struct l_ia32_rusage32 r32;
+    for (unsigned i = 0; i < sizeof r32; i++) ((uint8_t *)&r32)[i] = 0;
+    r32.ru_utime.tv_sec = (int32_t)hru.ru_utime_sec;
+    r32.ru_utime.tv_usec = (int32_t)hru.ru_utime_usec;
+    r32.ru_stime.tv_sec = (int32_t)hru.ru_stime_sec;
+    r32.ru_stime.tv_usec = (int32_t)hru.ru_stime_usec;
+    r32.ru_maxrss = (int32_t)hru.ru_maxrss;
+    r32.ru_minflt = (int32_t)hru.ru_minflt;
+    r32.ru_majflt = (int32_t)hru.ru_majflt;
+    r32.ru_nvcsw = (int32_t)hru.ru_nvcsw;
+    r32.ru_nivcsw = (int32_t)hru.ru_nivcsw;
+    l_ia32_ret(tf, l_copy_to_user(cur, uru, &r32, sizeof r32) == 0 ? 0 : -EFAULT);
+    return;
+  }
+  case L_IA32_SYS_clock_gettime:
+    l_ia32_clock_gettime(cur, tf, 0);
+    return;
+  case L_IA32_SYS_clock_gettime64:
+    l_ia32_clock_gettime(cur, tf, 1);
+    return;
+  case L_IA32_SYS_clock_getres:
+    l_ia32_clock_getres(cur, tf, 0);
+    return;
+  case L_IA32_SYS_clock_getres_time64:
+    l_ia32_clock_getres(cur, tf, 1);
+    return;
+  case L_IA32_SYS_gettimeofday: {
+    extern uint64_t hb_clock_realtime_us(void);
+    uint64_t utv = l_arg(tf, 0), utz = l_arg(tf, 1);
+    if (utv) {
+      uint64_t us = hb_clock_realtime_us();
+      struct l_ia32_timeval32 tv = {(int32_t)(us / 1000000ULL),
+                                    (int32_t)(us % 1000000ULL)};
+      if (l_copy_to_user(cur, utv, &tv, sizeof tv) != 0) {
+        l_ia32_ret(tf, -EFAULT);
+        return;
+      }
+    }
+    if (utz) {
+      uint32_t tz[2] = {0, 0};
+      if (l_copy_to_user(cur, utz, tz, sizeof tz) != 0) {
+        l_ia32_ret(tf, -EFAULT);
+        return;
+      }
+    }
+    l_ia32_ret(tf, 0);
+    return;
+  }
+  case L_IA32_SYS_nanosleep:
+    l_ia32_nanosleep(cur, tf, 1, 0, l_arg(tf, 0), 0);
+    return;
+  case L_IA32_SYS_clock_nanosleep:
+    l_ia32_nanosleep(cur, tf, (int)(int32_t)l_arg(tf, 0),
+                     (int)(int32_t)l_arg(tf, 1), l_arg(tf, 2), 0);
+    return;
+  case L_IA32_SYS_clock_nanosleep_time64:
+    l_ia32_nanosleep(cur, tf, (int)(int32_t)l_arg(tf, 0),
+                     (int)(int32_t)l_arg(tf, 1), l_arg(tf, 2), 1);
+    return;
+  case L_IA32_SYS_select:
+  case L_IA32_SYS__newselect:
+    l_ia32_select_pselect(cur, tf, 0, 0);
+    return;
+  case L_IA32_SYS_pselect6:
+    l_ia32_select_pselect(cur, tf, 1, 0);
+    return;
+  case L_IA32_SYS_pselect6_time64:
+    l_ia32_select_pselect(cur, tf, 1, 1);
+    return;
+  case L_IA32_SYS_poll: {
+    uint64_t ufds = l_arg(tf, 0);
+    int nfds = (int)(int32_t)l_arg(tf, 1);
+    int tmo = (int)(int32_t)l_arg(tf, 2);
+    if (nfds < 0 || nfds > K_FD_SETSIZE) { l_ia32_ret(tf, -EINVAL); return; }
+    if (nfds > 0 && (!ufds || (ufds & 3u) || !l_user_ok(cur, ufds, (uint64_t)nfds * sizeof(struct k_pollfd), 1))) {
+      l_ia32_ret(tf, -EFAULT);
+      return;
+    }
+    int r = file_poll_us(cur, (struct k_pollfd *)(uintptr_t)ufds, nfds,
+                         tmo < 0 ? -1 : (int64_t)tmo * 1000LL);
+    if (r == -2) { l_ia32_park(cur, tf); return; }
+    l_ia32_ret(tf, r);
+    return;
+  }
+  case L_IA32_SYS_ppoll:
+  case L_IA32_SYS_ppoll_time64: {
+    uint64_t ufds = l_arg(tf, 0);
+    int nfds = (int)(int32_t)l_arg(tf, 1);
+    int64_t us = -1;
+    int err = l_ia32_read_ts_us(cur, l_arg(tf, 2), nr == L_IA32_SYS_ppoll_time64, &us);
+    if (err != 0) { l_ia32_ret(tf, err); return; }
+    if (nfds < 0 || nfds > K_FD_SETSIZE) { l_ia32_ret(tf, -EINVAL); return; }
+    if (nfds > 0 && (!ufds || (ufds & 3u) || !l_user_ok(cur, ufds, (uint64_t)nfds * sizeof(struct k_pollfd), 1))) {
+      l_ia32_ret(tf, -EFAULT);
+      return;
+    }
+    int r = file_poll_us(cur, (struct k_pollfd *)(uintptr_t)ufds, nfds, us);
+    if (r == -2) { l_ia32_park(cur, tf); return; }
+    l_ia32_ret(tf, r);
+    return;
+  }
+  case L_IA32_SYS_epoll_pwait2: {
+    int64_t us = -1;
+    int err = l_ia32_read_ts_us(cur, l_arg(tf, 3), 1, &us);
+    if (err != 0) { l_ia32_ret(tf, err); return; }
+    int ms = (us < 0) ? -1 : (int)((us + 999LL) / 1000LL);
+    uint64_t saved_r3 = tf->regs[4];
+    uint64_t orig_elr = tf->elr;
+    tf->regs[4] = saved_r3;
+    (void)ms;
+    /* Forward epoll_pwait2 via epoll_pwait (ms resolution) when needed */
+    if (!l_ia32_fwd64_args(cur, tf, L_SYS_epoll_wait, l_arg(tf, 0),
+                           l_arg(tf, 1), l_arg(tf, 2), (uint64_t)(int64_t)ms,
+                           0, 0))
+      l_ia32_ret(tf, -ENOSYS);
+    (void)orig_elr;
+    return;
+  }
+  case L_IA32_SYS_socketcall:
+    l_ia32_socketcall(cur, tf);
+    return;
+  case L_IA32_SYS_sendmsg:
+    l_ia32_sendmsg_recvmsg(cur, tf, (int)(int32_t)l_arg(tf, 0), l_arg(tf, 1),
+                           (int)(int32_t)l_arg(tf, 2), 0);
+    return;
+  case L_IA32_SYS_recvmsg:
+    l_ia32_sendmsg_recvmsg(cur, tf, (int)(int32_t)l_arg(tf, 0), l_arg(tf, 1),
+                           (int)(int32_t)l_arg(tf, 2), 1);
+    return;
+  case L_IA32_SYS_ipc:
+    l_ia32_ipc(cur, tf);
+    return;
+  case L_IA32_SYS_semget:
+    l_ia32_fwd_same(cur, tf, L_SYS_semget);
+    return;
+  case L_IA32_SYS_semctl:
+    l_ia32_fwd_same(cur, tf, L_SYS_semctl);
+    return;
+  case L_IA32_SYS_shmget:
+    l_ia32_fwd_same(cur, tf, L_SYS_shmget);
+    return;
+  case L_IA32_SYS_shmat:
+    l_ia32_fwd_same(cur, tf, L_SYS_shmat);
+    return;
+  case L_IA32_SYS_shmdt:
+    l_ia32_fwd_same(cur, tf, L_SYS_shmdt);
+    return;
+  case L_IA32_SYS_shmctl:
+    l_ia32_fwd_same(cur, tf, L_SYS_shmctl);
+    return;
+  case L_IA32_SYS_msgget:
+    l_ia32_fwd_same(cur, tf, L_SYS_msgget);
+    return;
+  case L_IA32_SYS_msgsnd:
+    l_ia32_fwd_same(cur, tf, L_SYS_msgsnd);
+    return;
+  case L_IA32_SYS_msgrcv:
+    l_ia32_fwd_same(cur, tf, L_SYS_msgrcv);
+    return;
+  case L_IA32_SYS_msgctl:
+    l_ia32_fwd_same(cur, tf, L_SYS_msgctl);
+    return;
+  case L_IA32_SYS_waitpid:
+  case L_IA32_SYS_wait4: {
+    int want = (int)(int32_t)l_arg(tf, 0);
+    uint64_t ustatus = l_arg(tf, 1);
+    int opts = (int)(int32_t)l_arg(tf, 2);
+    uint64_t uru = (nr == L_IA32_SYS_wait4) ? l_arg(tf, 3) : 0;
+    if (ustatus && !l_user_ok(cur, ustatus, 4, 1)) { l_ia32_ret(tf, -EFAULT); return; }
+    if (uru) {
+      struct l_ia32_rusage32 rz;
+      for (unsigned i = 0; i < sizeof rz; i++) ((uint8_t *)&rz)[i] = 0;
+      if (l_copy_to_user(cur, uru, &rz, sizeof rz) != 0) {
+        l_ia32_ret(tf, -EFAULT);
+        return;
+      }
+    }
+    int r = process_wait_args(tf, want, (int *)(uintptr_t)ustatus, opts, 0);
+    if (r > 0 && uru) {
+      struct ho_rusage hru;
+      process_rusage(cur, -1, &hru);
+      struct l_ia32_rusage32 r32;
+      for (unsigned i = 0; i < sizeof r32; i++) ((uint8_t *)&r32)[i] = 0;
+      r32.ru_utime.tv_sec = (int32_t)hru.ru_utime_sec;
+      r32.ru_utime.tv_usec = (int32_t)hru.ru_utime_usec;
+      r32.ru_stime.tv_sec = (int32_t)hru.ru_stime_sec;
+      r32.ru_stime.tv_usec = (int32_t)hru.ru_stime_usec;
+      r32.ru_maxrss = (int32_t)hru.ru_maxrss;
+      (void)l_copy_to_user(cur, uru, &r32, sizeof r32);
+    }
+    l_ia32_ret(tf, r);
+    return;
+  }
+  case L_IA32_SYS_waitid: {
+    int which = (int)(int32_t)l_arg(tf, 0);
+    int upid = (int)(int32_t)l_arg(tf, 1);
+    uint64_t uinfo = l_arg(tf, 2);
+    int opts = (int)(int32_t)l_arg(tf, 3);
+    int out_pid = 0, out_st = 0;
+    int r = process_waitid_try(cur, which, upid, 0u, opts, &out_pid, &out_st, 0);
+    if (r > 0 && uinfo) {
+      struct l_ia32_siginfo si;
+      for (unsigned i = 0; i < sizeof si; i++) ((uint8_t *)&si)[i] = 0;
+      si.si_signo = 17; /* SIGCHLD */
+      si.si_code = 1;   /* CLD_EXITED */
+      si._fields[0] = (uint32_t)out_pid;
+      si._fields[1] = 0u;
+      si._fields[2] = (uint32_t)((out_st >> 8) & 0xff);
+      if (l_copy_to_user(cur, uinfo, &si, sizeof si) != 0) {
+        l_ia32_ret(tf, -EFAULT);
+        return;
+      }
+    }
+    l_ia32_ret(tf, r >= 0 ? 0 : r);
+    return;
+  }
+  case L_IA32_SYS_getdents64: {
+    int fd = (int)(int32_t)l_arg(tf, 0);
+    uint64_t ubuf = l_arg(tf, 1);
+    int cnt = (int)(int32_t)l_arg(tf, 2);
+    if (cnt < 0 || !l_user_ok(cur, ubuf, (uint64_t)cnt, 1)) {
+      l_ia32_ret(tf, cnt < 0 ? -EINVAL : -EFAULT);
+      return;
+    }
+    extern int file_getdents64(struct process *p, int fd, void *ubuf, int n);
+    l_ia32_ret(tf, file_getdents64(cur, fd, (void *)(uintptr_t)ubuf, cnt));
+    return;
+  }
+  case L_IA32_SYS_getdents: {
+    uint64_t ubuf = l_arg(tf, 1);
+    int cnt = (int)(int32_t)l_arg(tf, 2);
+    if (cnt < 0 || !l_user_ok(cur, ubuf, (uint64_t)cnt, 1)) {
+      l_ia32_ret(tf, cnt < 0 ? -EINVAL : -EFAULT);
+      return;
+    }
+    l_ia32_ret(tf, -ENOSYS);
+    return;
+  }
+  case L_IA32_SYS_uname: {
+    uint64_t u = l_arg(tf, 0);
+    linux_utsname_t uts;
+    linux_fill_utsname(&uts);
+    l_ia32_ret(tf, l_copy_to_user(cur, u, &uts, sizeof uts) == 0 ? 0 : -EFAULT);
+    return;
+  }
+  case L_IA32_SYS_sysinfo: {
+    uint64_t u = l_arg(tf, 0);
+    struct l_ia32_sysinfo si;
+    for (unsigned i = 0; i < sizeof si; i++) ((uint8_t *)&si)[i] = 0;
+    si.uptime = (int32_t)(timer_get_ms() / 1000ULL);
+    si.totalram = 0x40000000u; /* 1 GiB unit-1 reported safely in u32 */
+    si.freeram = 0x20000000u;
+    si.procs = 8;
+    si.mem_unit = 1;
+    l_ia32_ret(tf, l_copy_to_user(cur, u, &si, sizeof si) == 0 ? 0 : -EFAULT);
+    return;
+  }
+  case L_IA32_SYS_pipe: {
+    uint64_t ufds = l_arg(tf, 0);
+    int kfds[2];
+    if (!ufds || !l_user_ok(cur, ufds, 8, 1)) { l_ia32_ret(tf, -EFAULT); return; }
+    if (file_pipe(cur, kfds) != 0) { l_ia32_ret(tf, -EMFILE); return; }
+    if (l_copy_to_user(cur, ufds, kfds, 8) != 0) {
+      file_close(cur, kfds[0]); file_close(cur, kfds[1]);
+      l_ia32_ret(tf, -EFAULT);
+      return;
+    }
+    l_ia32_ret(tf, 0);
+    return;
+  }
+  case L_IA32_SYS_dup:
+    l_ia32_ret(tf, file_dup(cur, (int)(int32_t)l_arg(tf, 0)));
+    return;
+  case L_IA32_SYS_dup2: {
+    int r = file_dup2(cur, (int)(int32_t)l_arg(tf, 0), (int)(int32_t)l_arg(tf, 1));
+    l_ia32_ret(tf, r < 0 ? -EBADF : r);
+    return;
+  }
+  case L_IA32_SYS_fork: {
+    int pid = process_fork(tf);
+    l_ia32_ret(tf, pid < 0 ? -EAGAIN : pid);
+    return;
+  }
+  case L_IA32_SYS_exit_group:
+    tf->regs[0] = (uint64_t)(int64_t)(int32_t)l_arg(tf, 0);
+    process_exit(tf);
+    return;
+  case L_IA32_SYS_kill: {
+    int pid = (int)(int32_t)l_arg(tf, 0);
+    int sig = (int)(int32_t)l_arg(tf, 1);
+    if (sig == 0) {
+      l_ia32_ret(tf, process_pid_alive(pid) ? 0 : -ESRCH);
+      return;
+    }
+    int r = process_signal(pid, sig);
+    l_ia32_ret(tf, r);
+    if (process_group(cur)->state == PROC_STATE_EXITED) schedule(tf, 0);
+    return;
+  }
+  case L_IA32_SYS_getcwd: {
+    uint64_t ubuf = l_arg(tf, 0);
+    int size = (int)(int32_t)l_arg(tf, 1);
+    struct process *grp = process_group(cur);
+    if (!grp || size <= 0) { l_ia32_ret(tf, -EINVAL); return; }
+    int len = 0;
+    while (grp->cwd[len]) len++;
+    if (len + 1 > size) { l_ia32_ret(tf, -ERANGE); return; }
+    if (l_copy_to_user(cur, ubuf, grp->cwd, (uint64_t)len + 1u) != 0) {
+      l_ia32_ret(tf, -EFAULT);
+      return;
+    }
+    l_ia32_ret(tf, len + 1);
+    return;
+  }
+  case L_IA32_SYS_chdir: {
+    char abs[VFS_PATH_MAX], new_cwd[128];
+    int r = l_resolve_at_path(cur, L_AT_FDCWD, l_arg(tf, 0), abs, sizeof abs);
+    if (r != 0) { l_ia32_ret(tf, r); return; }
+    extern int vfs_chdir(const char *path, char *out_new_cwd, int cap);
+    if (vfs_chdir(abs, new_cwd, sizeof new_cwd) != 0) {
+      l_ia32_ret(tf, -ENOENT);
+      return;
+    }
+    struct process *grp = process_group(cur);
+    if (grp) {
+      int k = 0;
+      while (new_cwd[k] && k < 127) { grp->cwd[k] = new_cwd[k]; k++; }
+      grp->cwd[k] = '\0';
+    }
+    l_ia32_ret(tf, 0);
+    return;
+  }
+  case L_IA32_SYS_fchdir: {
+    char fpath[VFS_PATH_MAX], new_cwd[128];
+    if (file_path_of(process_group(cur), (int)(int32_t)l_arg(tf, 0), fpath,
+                     sizeof fpath) != 0) {
+      l_ia32_ret(tf, -EBADF);
+      return;
+    }
+    extern int vfs_chdir(const char *path, char *out_new_cwd, int cap);
+    if (vfs_chdir(fpath, new_cwd, sizeof new_cwd) != 0) {
+      l_ia32_ret(tf, -ENOTDIR);
+      return;
+    }
+    struct process *grp = process_group(cur);
+    if (grp) {
+      int k = 0;
+      while (new_cwd[k] && k < 127) { grp->cwd[k] = new_cwd[k]; k++; }
+      grp->cwd[k] = '\0';
+    }
+    l_ia32_ret(tf, 0);
+    return;
+  }
+  case L_IA32_SYS_mkdir: {
+    char abs[VFS_PATH_MAX];
+    int r = l_resolve_at_path(cur, L_AT_FDCWD, l_arg(tf, 0), abs, sizeof abs);
+    if (r != 0) { l_ia32_ret(tf, r); return; }
+    extern int file_mkdir(struct process *cur, const char *path);
+    int mr = file_mkdir(cur, abs);
+    l_ia32_ret(tf, mr < 0 ? -EEXIST : mr);
+    return;
+  }
+  case L_IA32_SYS_unlink: {
+    char abs[VFS_PATH_MAX];
+    int r = l_resolve_at_path(cur, L_AT_FDCWD, l_arg(tf, 0), abs, sizeof abs);
+    if (r != 0) { l_ia32_ret(tf, r); return; }
+    int ur = vfs_unlink(abs);
+    l_ia32_ret(tf, ur < 0 ? -ENOENT : ur);
+    return;
+  }
+  case L_IA32_SYS_sigaltstack: {
+    extern int linux_compat_ia32_sigaltstack(struct process *p, struct trap_frame *tf);
+    linux_compat_ia32_sigaltstack(cur, tf);
+    return;
+  }
+  case L_IA32_SYS_rseq:
+    l_ia32_ret(tf, -ENOSYS);
+    return;
+  default:
+    l_ia32_unhandled(cur, nr, tf->elr, l_arg(tf, 0));
+    l_ia32_ret(tf, -ENOSYS);
+    return;
+  }
+}
+#endif

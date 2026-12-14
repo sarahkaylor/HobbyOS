@@ -843,6 +843,8 @@ void process_init(void) {
   __atomic_store_n(&g_live_proc_count, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&sched_total_ready, 0u, __ATOMIC_RELAXED);
   __atomic_store_n(&sched_online_mask_val, 1ULL, __ATOMIC_RELAXED);
+  __atomic_store_n(&cpu_seen[0], 1, __ATOMIC_RELAXED);
+  __atomic_store_n(&cpus_seen_count, 1, __ATOMIC_RELAXED);
 /* IRQ class: the timer tick takes it from the scheduler (see lock.h).  This
    is exactly the lock that must stay an irqsave spinlock. */
   lock_register(&proc_lock, "proc_lock", LOCK_RANK_PROC, LOCK_CLASS_IRQ);
@@ -2119,6 +2121,16 @@ static int process_create_internal_ver(int ver) {
   p->live_threads = 1;
   p->tls_base = 0;
   p->gs_base = 0;
+  p->ia32_tls_desc[0] = 0;
+  p->ia32_tls_desc[1] = 0;
+  p->ia32_tls_desc[2] = 0;
+  p->ia32_tls_base[0] = 0;
+  p->ia32_tls_base[1] = 0;
+  p->ia32_tls_base[2] = 0;
+  p->ia32_gs = 0;
+  p->ia32_fs = 0;
+  p->ia32_gs_base = 0;
+  p->ia32_brk_base = 0;
   p->futex_uaddr = 0;
   p->clear_child_tid = 0;
   p->teardown_done = 0;
@@ -2144,6 +2156,10 @@ static int process_create_internal_ver(int ver) {
         __attribute__((weak));
     if (linux_compat_sig_slot_reset)
       linux_compat_sig_slot_reset(p);
+    extern void linux_compat_ia32_sig_clear(struct process *)
+        __attribute__((weak));
+    if (linux_compat_ia32_sig_clear)
+      linux_compat_ia32_sig_clear(p);
   }
   p->vfork_own_as = 0; /* C1-thr: no borrowed AS, no vfork link */
   p->vfork_parent = 0;
@@ -2546,7 +2562,7 @@ static void restore_context(struct process *p, struct trap_frame *tf) {
     tf->cs = 0x08;
     tf->ss = 0x10;
   } else {
-    tf->cs = 0x1B;
+    tf->cs = (p->abi_flags & PROC_FLAG_LINUX_IA32) ? X64_USER32_CS : 0x1B;
     tf->ss = 0x23;
   }
   // Ensure that user-space always has the Interrupt Flag (IF, 0x200) set in RFLAGS
@@ -2569,11 +2585,63 @@ static void restore_context(struct process *p, struct trap_frame *tf) {
 #endif
   /* P1 (design section 4): install the target's TLS register.  Kernel tasks
      keep tls_base = 0. */
-  tls_write_live(p->tls_base);
 #ifdef __x86_64__
-  /* cp P1: and its user GS base, into KERNEL_GS_BASE -- the return-to-user
-     swapgs makes it live.  Kernel tasks and native processes carry 0. */
-  user_gs_write_live(p->gs_base);
+  {
+    uint32_t cpu = get_cpuid();
+    if (!p->is_kernel_process && (p->abi_flags & PROC_FLAG_LINUX_IA32)) {
+      if (cpu < MAX_CPUS) {
+        cpu_gdt[cpu][X64_TLS_GDT_BASE_IDX + 0] = p->ia32_tls_desc[0];
+        cpu_gdt[cpu][X64_TLS_GDT_BASE_IDX + 1] = p->ia32_tls_desc[1];
+        cpu_gdt[cpu][X64_TLS_GDT_BASE_IDX + 2] = p->ia32_tls_desc[2];
+      }
+      uint16_t ds_sel = X64_USER_DS;
+      uint16_t fs_sel = p->ia32_fs;
+      uint16_t gs_sel = p->ia32_gs;
+      /* Validate %fs/%gs selectors before loading so a stale/null-GDT selector
+       * never causes #GP in ring 0: only 0, 0x23, or present TLS slot 38..40. */
+      if (fs_sel != 0 && fs_sel != X64_USER_DS) {
+        uint16_t idx = fs_sel >> 3;
+        if ((fs_sel & 3u) != 3u || idx < X64_TLS_GDT_BASE_IDX ||
+            idx >= X64_TLS_GDT_BASE_IDX + 3 || cpu >= MAX_CPUS ||
+            !(cpu_gdt[cpu][idx] & (1ULL << 47)))
+          fs_sel = 0;
+      }
+      if (gs_sel != 0 && gs_sel != X64_USER_DS) {
+        uint16_t idx = gs_sel >> 3;
+        if ((gs_sel & 3u) != 3u || idx < X64_TLS_GDT_BASE_IDX ||
+            idx >= X64_TLS_GDT_BASE_IDX + 3 || cpu >= MAX_CPUS ||
+            !(cpu_gdt[cpu][idx] & (1ULL << 47)))
+          gs_sel = 0;
+      }
+      __asm__ volatile("mov %0, %%ds; mov %0, %%es; mov %1, %%fs; mov %2, %%gs"
+                       : : "r"(ds_sel), "r"(fs_sel), "r"(gs_sel));
+      if (fs_sel == 0 && p->tls_base != 0)
+        tls_write_live(p->tls_base);
+      /* Writing %gs overwrote IA32_GS_BASE; restore both KERNEL_GS_BASE and
+       * kernel IA32_GS_BASE = &cpu_locals[cpu] immediately while IF=0. */
+      user_gs_write_live(p->ia32_gs_base);
+      if (cpu < MAX_CPUS) {
+        uint64_t kgs = (uint64_t)(uintptr_t)&cpu_locals[cpu];
+        __asm__ volatile("wrmsr" : : "a"((uint32_t)kgs),
+                         "d"((uint32_t)(kgs >> 32)), "c"(0xC0000101u));
+      }
+    } else {
+      uint16_t zero_sel = 0;
+      uint16_t uds_sel = X64_USER_DS;
+      if (!p->is_kernel_process)
+        __asm__ volatile("mov %0, %%ds; mov %0, %%es" : : "r"(uds_sel));
+      __asm__ volatile("mov %0, %%fs; mov %0, %%gs" : : "r"(zero_sel));
+      tls_write_live(p->tls_base);
+      user_gs_write_live(p->gs_base);
+      if (cpu < MAX_CPUS) {
+        uint64_t kgs = (uint64_t)(uintptr_t)&cpu_locals[cpu];
+        __asm__ volatile("wrmsr" : : "a"((uint32_t)kgs),
+                         "d"((uint32_t)(kgs >> 32)), "c"(0xC0000101u));
+      }
+    }
+  }
+#else
+  tls_write_live(p->tls_base);
 #endif
 }
 
@@ -6131,7 +6199,7 @@ int process_signal_deliver(struct process *grp, struct trap_frame *tf) {
   tf->regs[5] = (uint64_t)(int64_t)sig;      /* rdi = signum */
   tf->lr = entry_sp;                         /* iretq RSP slot source */
   tf->elr = handler;
-  tf->cs = 0x1B;
+  tf->cs = (grp->abi_flags & PROC_FLAG_LINUX_IA32) ? X64_USER32_CS : 0x1B;
   tf->ss = 0x23;
   tf->spsr |= 0x200; /* RFLAGS.IF: handlers run with IRQs on */
   arch_set_user_sp(entry_sp);
@@ -6155,6 +6223,13 @@ static int sig_resume_defers(struct process *grp, struct trap_frame *tf) {
   if (at < 2 || process_user_ok(grp, at, 2, 0) != 0)
     return 0;
   const volatile uint8_t *q = (const volatile uint8_t *)at;
+  if (grp->abi_flags & PROC_FLAG_LINUX_IA32) {
+    if (q[0] != 0xCD || q[1] != 0x80) /* `int $0x80` */
+      return 0;
+    uint64_t num32 = (uint32_t)tf->regs[0];
+    return !(num32 == 82 || num32 == 142 || num32 == 168 || num32 == 309 ||
+             num32 == 414 || num32 == 162 || num32 == 267 || num32 == 407);
+  }
   if (q[0] != 0x0F || q[1] != 0x05) /* the `syscall` opcode */
     return 0;
   uint64_t num = tf->regs[0]; /* rax */
@@ -6886,7 +6961,7 @@ int process_sigreturn(struct trap_frame *tf) {
   tf->elr = f->elr;
   tf->spsr = f->spsr;
 #ifdef __x86_64__
-  tf->cs = 0x1B;
+  tf->cs = (grp->abi_flags & PROC_FLAG_LINUX_IA32) ? X64_USER32_CS : 0x1B;
   tf->ss = 0x23;
   tf->spsr |= 0x200;
 #endif
@@ -7483,6 +7558,16 @@ static int process_fork_common(struct trap_frame *tf, int mode) {
                                         struct process *child)
         __attribute__((weak));
     child->abi_flags = group->abi_flags;
+    child->ia32_tls_desc[0] = parent->ia32_tls_desc[0];
+    child->ia32_tls_desc[1] = parent->ia32_tls_desc[1];
+    child->ia32_tls_desc[2] = parent->ia32_tls_desc[2];
+    child->ia32_tls_base[0] = parent->ia32_tls_base[0];
+    child->ia32_tls_base[1] = parent->ia32_tls_base[1];
+    child->ia32_tls_base[2] = parent->ia32_tls_base[2];
+    child->ia32_gs = parent->ia32_gs;
+    child->ia32_fs = parent->ia32_fs;
+    child->ia32_gs_base = parent->ia32_gs_base;
+    child->ia32_brk_base = group->ia32_brk_base;
   child->oom_score_adj = group->oom_score_adj;
   child->oom_killed = 0;
     if ((group->abi_flags & PROC_FLAG_LINUX_ABI) && linux_compat_fork_child)
@@ -9627,8 +9712,17 @@ int64_t sys_brk(uint64_t addr) {
     /* P2.3 (S3, design section 4.1): the v2 heap range.  Extending the
        break only grows the HEAP region; pages materialize on touch.  A
        shrink does NOT unmap (Linux-like; madvise(DONTNEED) reclaims). */
-    if (addr < USER_HEAP_BASE_V2 || addr > USER_HEAP_LIMIT_V2)
+#ifdef __x86_64__
+    if (cur->abi_flags & PROC_FLAG_LINUX_IA32) {
+      uint64_t lo = cur->ia32_brk_base ? cur->ia32_brk_base : 0x08000000ULL;
+      uint64_t hi = (lo < KIMG_BASE) ? KIMG_BASE : 0xF7000000ULL;
+      if (addr < lo || addr > hi)
+        return -ENOMEM;
+    } else
+#endif
+    if (addr < USER_HEAP_BASE_V2 || addr > USER_HEAP_LIMIT_V2) {
       return -ENOMEM;
+    }
     uint64_t old = cur->heap_brk;
     if (addr > old) {
       uint64_t base = (old + 0xFFF) & ~0xFFFULL;
@@ -10056,6 +10150,16 @@ static struct process *thread_alloc_common(struct process *caller, int *err) {
   /* cp P1: a new thread inherits its creator's user GS base (Linux clone
      copies thread.gsbase); the creator is the caller of this syscall. */
   t->gs_base = caller ? caller->gs_base : 0;
+  t->ia32_tls_desc[0] = caller ? caller->ia32_tls_desc[0] : 0;
+  t->ia32_tls_desc[1] = caller ? caller->ia32_tls_desc[1] : 0;
+  t->ia32_tls_desc[2] = caller ? caller->ia32_tls_desc[2] : 0;
+  t->ia32_tls_base[0] = caller ? caller->ia32_tls_base[0] : 0;
+  t->ia32_tls_base[1] = caller ? caller->ia32_tls_base[1] : 0;
+  t->ia32_tls_base[2] = caller ? caller->ia32_tls_base[2] : 0;
+  t->ia32_gs = caller ? caller->ia32_gs : 0;
+  t->ia32_fs = caller ? caller->ia32_fs : 0;
+  t->ia32_gs_base = caller ? caller->ia32_gs_base : 0;
+  t->ia32_brk_base = grp->ia32_brk_base;
   struct process *inh = caller ? caller : grp;
   t->cpu_affinity = inh->cpu_affinity;
   t->nice = inh->nice;
@@ -10219,6 +10323,16 @@ int process_clone(struct process *caller, struct trap_frame *tf, uint64_t flags,
   t->context[30] = stack;
   t->context[34] = 0; /* classify user -> user selectors on resume */
   t->context[35] = 0;
+#endif
+#ifdef __x86_64__
+  if ((caller->abi_flags & PROC_FLAG_LINUX_IA32) && (flags & CLONE_SETTLS) && tls) {
+    extern int linux_compat_ia32_clone_settls(struct process *caller,
+                                              struct process *child,
+                                              uint64_t udesc_va)
+        __attribute__((weak));
+    if (linux_compat_ia32_clone_settls)
+      (void)linux_compat_ia32_clone_settls(caller, t, tls);
+  } else
 #endif
   t->tls_base = (flags & CLONE_SETTLS) ? tls : tls_read_live();
   t->clear_child_tid = (flags & CLONE_CHILD_CLEARTID) ? ctid : 0;

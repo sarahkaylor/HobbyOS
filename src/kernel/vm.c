@@ -5691,6 +5691,8 @@ struct vm_jit_pick {
 
 static int vm_jit_alloc_locked(struct addr_space *as, uint64_t len,
                                struct vm_jit_pick *pk) {
+  if (!as || as->va_hi <= 0x100000000ULL)
+    return 0;
   uint64_t chosen = 0, cbase = 0, csize = 0, cgap = 0;
   int claimed = 0, full = 0;
   if (!as->jit_base) {
@@ -6367,9 +6369,10 @@ int64_t vm_mmap(struct process *grp, uint64_t addr, uint64_t len, uint16_t prot,
       }
     }
     /* First-fit bottom-up from USER_MMAP_BASE; the hint is honored when
-       free and inside the arena. */
-    if (!picked && addr && addr >= USER_MMAP_BASE_V2 &&
-        addr <= USER_MMAP_LIMIT_V2 && len <= USER_MMAP_LIMIT_V2 - addr) {
+       free and inside the arena (skipped for <4 GiB IA-32 address spaces). */
+    if (!picked && as->va_hi > USER_MMAP_BASE_V2 && addr &&
+        addr >= USER_MMAP_BASE_V2 && addr <= USER_MMAP_LIMIT_V2 &&
+        len <= USER_MMAP_LIMIT_V2 - addr) {
       uint64_t hf = vm_hole_find(as, addr, USER_MMAP_LIMIT_V2, len);
       if (hf == addr) {
         base = hf;
@@ -6378,7 +6381,8 @@ int64_t vm_mmap(struct process *grp, uint64_t addr, uint64_t len, uint16_t prot,
       }
     }
     /* so-vm lane A: a hint inside the DSO band is honored the same way. */
-    if (!picked && addr && addr >= USER_LIB_BASE && addr <= USER_LIB_LIMIT &&
+    if (!picked && as->va_hi > USER_LIB_BASE && addr &&
+        addr >= USER_LIB_BASE && addr <= USER_LIB_LIMIT &&
         len <= USER_LIB_LIMIT - addr) {
       uint64_t lh = vm_hole_find(as, addr, USER_LIB_LIMIT, len);
       if (lh == addr) {
@@ -6394,18 +6398,24 @@ int64_t vm_mmap(struct process *grp, uint64_t addr, uint64_t len, uint16_t prot,
       mr_w = 'C';
       picked = 1;
     }
-    if (!picked) {
+    if (!picked && as->va_hi > USER_MMAP_BASE_V2) {
       uint64_t start = USER_MMAP_BASE_V2;
       base = vm_hole_find(as, start, USER_MMAP_LIMIT_V2, len);
       mr_w = '1';
     }
-    /* P1 (F1): what the native window cannot hold (a 64 GiB reservation) goes
-       top-down from CP_MMAP_TOP, above the kernel hole first, then below. */
+    /* P1 (F1): what the native window cannot hold (or IA-32 <4 GiB AS) goes
+       top-down from min(as->va_hi, CP_MMAP_TOP), above the kernel hole first,
+       then below. */
     if (!base && compat) {
 #ifdef __x86_64__
-      base = vm_hole_find_topdown(as, CP_KHOLE_HI, CP_MMAP_TOP, len);
-      if (!base && as->va_lo < KIMG_BASE)
-        base = vm_hole_find_topdown(as, as->va_lo, KIMG_BASE, len);
+      uint64_t top = (as->va_hi && as->va_hi < CP_MMAP_TOP) ? as->va_hi : CP_MMAP_TOP;
+      if (top > CP_KHOLE_HI)
+        base = vm_hole_find_topdown(as, CP_KHOLE_HI, top, len);
+      if (!base && as->va_lo < KIMG_BASE) {
+        uint64_t lo_top = (top < KIMG_BASE) ? top : KIMG_BASE;
+        if (lo_top > as->va_lo)
+          base = vm_hole_find_topdown(as, as->va_lo, lo_top, len);
+      }
 #else
       base = vm_hole_find_topdown(as, ARM_COMPAT_KHOLE_HI, CP_MMAP_TOP, len);
       if (!base && as->va_lo < ARM_COMPAT_KHOLE_LO)
@@ -7288,6 +7298,8 @@ int vm_as_clone_into(struct addr_space *src, struct addr_space *dst) {
     ASCLONE("layout", -1, 0);
     return -1;
   }
+  dst->va_lo = src->va_lo;
+  dst->va_hi = src->va_hi;
 
   /* One census per boot: the clone's own inputs, so a frame-OOM verdict can
      be read off the same record as the failure. */
@@ -7373,8 +7385,12 @@ int vm_as_clone_into(struct addr_space *src, struct addr_space *dst) {
       break;
     }
     r = src->regions[i];
+    uint64_t saved_hi = dst->va_hi;
+    if (r.base == 0xFFFFE000ULL && r.len == FRAME_SIZE && saved_hi == 0xFFFF0000ULL)
+      dst->va_hi = 0xFFFFF000ULL;
     int irc = vm_region_insert_locked(dst, r.base, r.len, r.prot, r.kind, r.flags,
                                       r.obj, r.obj_off);
+    dst->va_hi = saved_hi;
     vm_lock_rel(fl);
     if (irc != 0) {
       uart_puts("[VM] clone: insert failed i=");

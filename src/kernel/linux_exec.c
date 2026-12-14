@@ -35,6 +35,7 @@
  */
 
 #include "linux_exec.h"
+#include "linux_ia32.h"
 
 #include <stdint.h>
 
@@ -180,11 +181,12 @@ static int64_t lx_ustrlen(struct process *p, uint64_t va, uint64_t max) {
   }
 }
 
-static int lx_uptr(struct process *p, uint64_t arr, uint64_t i, uint64_t *out) {
+static int lx_uptr(struct process *p, uint64_t arr, uint64_t i, int ptr_sz,
+                   uint64_t *out) {
   uint8_t b[8];
-  if (vm_user_read(p, arr + i * 8, b, 8) != 0) return -EFAULT;
+  if (vm_user_read(p, arr + i * (uint64_t)ptr_sz, b, ptr_sz) != 0) return -EFAULT;
   uint64_t v = 0;
-  for (int k = 0; k < 8; k++) v |= (uint64_t)b[k] << (8 * k);
+  for (int k = 0; k < ptr_sz; k++) v |= (uint64_t)b[k] << (8 * k);
   *out = v;
   return 0;
 }
@@ -192,13 +194,13 @@ static int lx_uptr(struct process *p, uint64_t arr, uint64_t i, uint64_t *out) {
 /* Count one array (argv or envp; NULL array == empty) and the bytes of its
  * strings.  *total carries the running Linux accounting (strings + one
  * pointer each). */
-static int lx_measure(struct process *p, uint64_t arr, uint64_t *count,
-                      uint64_t *total) {
+static int lx_measure(struct process *p, uint64_t arr, int ptr_sz,
+                      uint64_t *count, uint64_t *total) {
   *count = 0;
   if (!arr) return 0;
   for (uint64_t i = 0;; i++) {
     uint64_t s;
-    if (lx_uptr(p, arr, i, &s) != 0) return -EFAULT;
+    if (lx_uptr(p, arr, i, ptr_sz, &s) != 0) return -EFAULT;
     if (!s) break;
     int64_t len = lx_ustrlen(p, s, LX_EXEC_STRLEN_MAX);
     if (len < 0) return (int)len;
@@ -210,10 +212,10 @@ static int lx_measure(struct process *p, uint64_t arr, uint64_t *count,
 }
 
 static int lx_copy_strings(struct process *p, uint64_t arr, uint64_t count,
-                           struct lx_args *a, uint64_t cap) {
+                           int ptr_sz, struct lx_args *a, uint64_t cap) {
   for (uint64_t i = 0; i < count; i++) {
     uint64_t s;
-    if (lx_uptr(p, arr, i, &s) != 0) return -EFAULT;
+    if (lx_uptr(p, arr, i, ptr_sz, &s) != 0) return -EFAULT;
     if (!s) return -EFAULT; /* the array shrank under us */
     int64_t len = lx_ustrlen(p, s, LX_EXEC_STRLEN_MAX);
     if (len < 0) return (int)len;
@@ -231,17 +233,18 @@ static int lx_args_load(struct process *p, uint64_t uargv, uint64_t uenvp,
   a->buf = 0;
   a->pages = 0;
   a->len = 0;
+  int ptr_sz = (p && (p->abi_flags & PROC_FLAG_LINUX_IA32)) ? 4 : 8;
   uint64_t total = extra;
-  int rc = lx_measure(p, uargv, &a->argc, &total);
-  if (rc == 0) rc = lx_measure(p, uenvp, &a->envc, &total);
+  int rc = lx_measure(p, uargv, ptr_sz, &a->argc, &total);
+  if (rc == 0) rc = lx_measure(p, uenvp, ptr_sz, &a->envc, &total);
   if (rc != 0) return rc;
   /* Room for the strings; the #! rewrite below may prepend up to three. */
   uint64_t cap = total + 3 * (LX_SHEBANG_BUF + 8) + 64;
   a->buf = lx_alloc_run(cap, &a->pages);
   if (!a->buf) return -ENOMEM;
   cap = a->pages * FRAME_SIZE;
-  rc = lx_copy_strings(p, uargv, a->argc, a, cap);
-  if (rc == 0) rc = lx_copy_strings(p, uenvp, a->envc, a, cap);
+  rc = lx_copy_strings(p, uargv, a->argc, ptr_sz, a, cap);
+  if (rc == 0) rc = lx_copy_strings(p, uenvp, a->envc, ptr_sz, a, cap);
   if (rc != 0) lx_args_free(a);
   return rc;
 }
@@ -636,6 +639,138 @@ static int lx_stack_block(struct process *p, const struct lx_args *a,
   return 0;
 }
 
+#ifdef __x86_64__
+/* Wave 2 IA-32e: map a 1-page 32-bit vDSO trampoline page at L_IA32_VDSO_VA
+ * (0xFFFFE000) containing __kernel_vsyscall (int $0x80; ret), __kernel_sigreturn,
+ * and __kernel_rt_sigreturn. Temporarily raises va_hi to 0xFFFFF000 for insert. */
+static uint64_t lx_map_vdso_ia32(struct addr_space *as) {
+  if (!as || as->layout != VM_LAYOUT_COMPAT) return 0;
+  uint64_t fr = frame_alloc_zeroed();
+  if (!fr) return 0;
+  uint8_t *p = (uint8_t *)phys_to_virt(fr);
+  /* +0x00 __kernel_vsyscall: int $0x80; ret */
+  p[L_IA32_VDSO_SYSCALL_OFF + 0] = 0xCD;
+  p[L_IA32_VDSO_SYSCALL_OFF + 1] = 0x80;
+  p[L_IA32_VDSO_SYSCALL_OFF + 2] = 0xC3;
+  /* +0x20 __kernel_sigreturn: pop %eax; mov $119, %eax; int $0x80 */
+  p[L_IA32_VDSO_SIGRET_OFF + 0] = 0x58;
+  p[L_IA32_VDSO_SIGRET_OFF + 1] = 0xB8;
+  p[L_IA32_VDSO_SIGRET_OFF + 2] = 119;
+  p[L_IA32_VDSO_SIGRET_OFF + 6] = 0xCD;
+  p[L_IA32_VDSO_SIGRET_OFF + 7] = 0x80;
+  /* +0x40 __kernel_rt_sigreturn: mov $173, %eax; int $0x80 */
+  p[L_IA32_VDSO_RTSIGRET_OFF + 0] = 0xB8;
+  p[L_IA32_VDSO_RTSIGRET_OFF + 1] = 173;
+  p[L_IA32_VDSO_RTSIGRET_OFF + 5] = 0xCD;
+  p[L_IA32_VDSO_RTSIGRET_OFF + 6] = 0x80;
+
+  uint64_t saved_hi = as->va_hi;
+  as->va_hi = 0xFFFFF000ULL;
+  int irc = vm_region_insert(as, L_IA32_VDSO_VA, FRAME_SIZE,
+                             VM_PROT_READ | VM_PROT_EXEC, VMK_ANON,
+                             VM_MAP_PRIVATE, 0, 0);
+  as->va_hi = saved_hi;
+  if (irc != 0) {
+    frame_free(fr);
+    return 0;
+  }
+  if (vm_map_page(as, L_IA32_VDSO_VA, fr, VM_PROT_READ | VM_PROT_EXEC,
+                  VMK_ANON) != 0) {
+    frame_free(fr);
+    return 0;
+  }
+  return L_IA32_VDSO_VA;
+}
+
+static int lx_stack_block_ia32(struct process *p, const struct lx_args *a,
+                               const char *execfn,
+                               const struct elf_load_info *li,
+                               uint64_t *sp_out) {
+  uint64_t top = L_IA32_STACK_TOP;
+  uint64_t sp = top;
+  uint64_t fl = lx_strlen(execfn);
+  sp -= fl + 1;
+  uint64_t execfn_addr = sp;
+  if (lx_put(p, sp, execfn, fl + 1) != 0) return -EFAULT;
+  sp -= 5;
+  uint64_t platform_addr = sp;
+  if (lx_put(p, sp, "i686", 5) != 0) return -EFAULT;
+  sp -= a->len;
+  uint64_t strings = sp;
+  if (a->len && lx_put(p, sp, a->buf, a->len) != 0) return -EFAULT;
+
+  uint64_t rnd_addr = (sp - 16) & ~(uint64_t)0xF;
+  uint8_t rnd[16];
+  net_get_random_bytes(rnd, 16);
+  if (lx_put(p, rnd_addr, rnd, 16) != 0) return -EFAULT;
+
+  uint64_t vdso_va = lx_map_vdso_ia32(p->as);
+  uint64_t w64[COMPAT_AUXV_WORDS];
+  int k64 = compat_auxv_fill(w64, li->phdr, li->phnum, li->interp_base,
+                             li->exe_entry, platform_addr, rnd_addr,
+                             execfn_addr);
+  uint32_t w32[COMPAT_AUXV_WORDS * 2];
+  int k32 = 0;
+  if (vdso_va) {
+    w32[k32++] = L_AT_SYSINFO;
+    w32[k32++] = (uint32_t)(vdso_va + L_IA32_VDSO_SYSCALL_OFF);
+    w32[k32++] = L_AT_SYSINFO_EHDR;
+    w32[k32++] = (uint32_t)vdso_va;
+  }
+  for (int i = 0; i + 1 < k64 && k32 + 2 <= (int)(sizeof(w32) / sizeof(w32[0])); i += 2) {
+    uint32_t key = (uint32_t)w64[i];
+    uint32_t val = (uint32_t)w64[i + 1];
+    if (key == 0) break;
+    if (key == 4u) val = 32u; /* AT_PHENT = sizeof(Elf32_Phdr) */
+    if (key == 51u) val = 2048u; /* AT_MINSIGSTKSZ for 32-bit i386 */
+    w32[k32++] = key;
+    w32[k32++] = val;
+  }
+  w32[k32++] = 0;
+  w32[k32++] = 0;
+
+  uint64_t argc = a->argc;
+  uint64_t arrays = (argc + 1) * 4 + (a->envc + 1) * 4;
+  uint64_t auxv_top = (rnd_addr - (uint64_t)k32 * 4) & ~(uint64_t)0xF;
+  uint64_t argv_addr = (auxv_top - arrays) & ~(uint64_t)0xF;
+  if (((argv_addr - 4) & 0xF) != 0) argv_addr = (argv_addr - 4) & ~(uint64_t)0xF;
+  /* Ensure final ESP (argv_addr - 4) is 16-byte aligned? In i386 SysV ABI,
+   * ESP at _start is 16-aligned; (argv_addr - 4) = sp -> 16-aligned. */
+  sp = (auxv_top - arrays - 4) & ~(uint64_t)0xF;
+  argv_addr = sp + 4;
+  uint64_t envp_addr = argv_addr + (argc + 1) * 4;
+  uint64_t auxv_addr = envp_addr + (a->envc + 1) * 4;
+  if (sp < L_IA32_STACK_BASE + 0x10000ULL) return -E2BIG;
+  uint64_t lo = (sp - 0x1000) & ~(uint64_t)0xFFF;
+  if (vm_touch(p, lo, top - lo, 1) != 0) return -ENOMEM;
+  if (lx_put(p, auxv_addr, w32, (uint64_t)k32 * 4) != 0) return -EFAULT;
+
+  uint32_t ptr32[64];
+  uint64_t off = 0, at = argv_addr;
+  uint64_t total = argc + a->envc;
+  uint64_t idx = 0;
+  while (idx <= total) {
+    int n = 0;
+    while (n < 64 && idx <= total) {
+      if (idx == argc) {
+        ptr32[n++] = 0;
+      } else {
+        ptr32[n++] = (uint32_t)(strings + off);
+        off = lx_next(a, off);
+      }
+      idx++;
+    }
+    if (lx_put(p, at, ptr32, (uint64_t)n * 4) != 0) return -EFAULT;
+    at += (uint64_t)n * 4;
+  }
+  uint32_t z32 = 0, argc32 = (uint32_t)argc;
+  if (lx_put(p, at, &z32, 4) != 0) return -EFAULT;
+  if (lx_put(p, sp, &argc32, 4) != 0) return -EFAULT;
+  *sp_out = sp;
+  return 0;
+}
+#endif
+
 /* ---- the PCB side -------------------------------------------------------- */
 
 /* Mirror the (bounded) argv/env into the PCB blobs: `ps`, the native
@@ -837,19 +972,23 @@ int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
 
   /* 4. parse; the interpreter */
   struct elf_image eimg;
+#ifdef __x86_64__
+  uint32_t exec_pflags = ELF_PARSE_ALLOW_INTERP | ELF_PARSE_ALLOW_32;
+#else
+  uint32_t exec_pflags = ELF_PARSE_ALLOW_INTERP;
+#endif
   if (use_obj) {
-    rc = elf_parse_prefix(hdr_buf, hdr_len, im.file_size, &eimg,
-                          ELF_PARSE_ALLOW_INTERP);
+    rc = elf_parse_prefix(hdr_buf, hdr_len, im.file_size, &eimg, exec_pflags);
     if ((rc == ELF_ERR_PHOFF || rc == ELF_ERR_INTERP_PATH) &&
         im.file_size > hdr_len && im.file_size <= USER_IMG_SIZE) {
       lx_image_free(&im);
       use_obj = 0;
       rc = lx_read_file(abs, &im);
       if (rc != 0) goto fail_pre;
-      rc = elf_parse_ex(im.buf, im.size, &eimg, ELF_PARSE_ALLOW_INTERP);
+      rc = elf_parse_ex(im.buf, im.size, &eimg, exec_pflags);
     }
   } else {
-    rc = elf_parse_ex(im.buf, im.size, &eimg, ELF_PARSE_ALLOW_INTERP);
+    rc = elf_parse_ex(im.buf, im.size, &eimg, exec_pflags);
   }
   if (rc != ELF_OK) {
     lx_row("refused", cur, abs, rc, use_obj ? (long)im.file_size : (long)im.size);
@@ -891,7 +1030,9 @@ int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
     struct elf_image iimg;
     if (ii.size < 4 || ii.buf[0] != 0x7f || ii.buf[1] != 'E' ||
         ii.buf[2] != 'L' || ii.buf[3] != 'F' ||
-        elf_parse(ii.buf, ii.size, &iimg) != ELF_OK) {
+        elf_parse_ex(ii.buf, ii.size, &iimg,
+                     eimg.is_32 ? ELF_PARSE_ALLOW_32 : 0u) != ELF_OK ||
+        iimg.is_32 != eimg.is_32) {
       rc = -ELIBBAD;
       goto fail_pre;
     }
@@ -937,31 +1078,53 @@ int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
   grp->anon_map_count = 0;
 
   /* 7. image + interpreter, stack, heap */
+#ifdef __x86_64__
+  uint32_t load_flags = ELF_LOAD_COMPAT_INTERP | (eimg.is_32 ? ELF_LOAD_ALLOW_32 : 0u);
+  if (eimg.is_32) {
+    nas->va_lo = L_IA32_VA_LO;
+    nas->va_hi = L_IA32_VA_HI;
+  }
+#else
+  uint32_t load_flags = ELF_LOAD_COMPAT_INTERP;
+#endif
   struct elf_load_info li;
   int mrc = use_obj
                 ? elf_loader_map_object(nas, im.obj, im.file_size, &eimg,
-                                        ii.buf, ii.size,
-                                        ELF_LOAD_COMPAT_INTERP, &li)
+                                        ii.buf, ii.size, load_flags, &li)
                 : elf_loader_map_buffers(nas, im.buf, im.size, ii.buf, ii.size,
-                                         ELF_LOAD_COMPAT_INTERP, &li);
+                                         load_flags, &li);
   if (mrc != 0) {
     lx_row("map-failed", cur, abs, mrc, li.parse_rc);
     goto fail_post;
   }
   lx_image_free(&im);
   lx_image_free(&ii);
-  if (vm_region_insert(nas, USER_MAIN_STK_LIMIT_V2, USER_MAIN_STK_SIZE,
-                       VM_PROT_READ | VM_PROT_WRITE, VMK_STACK, VM_MAP_PRIVATE,
-                       0, 0) != 0)
-    goto fail_post;
-  if (vm_region_insert(nas, USER_HEAP_BASE_V2, USER_HEAP_SIZE,
-                       VM_PROT_READ | VM_PROT_WRITE, VMK_HEAP, VM_MAP_PRIVATE,
-                       0, 0) != 0)
-    goto fail_post;
-
-  /* 8. the startup block */
   uint64_t sp = 0;
-  if (lx_stack_block(cur, &args, execfn, &li, &sp) != 0) goto fail_post;
+#ifdef __x86_64__
+  if (eimg.is_32) {
+    uint64_t stk_size = L_IA32_STACK_TOP - L_IA32_STACK_BASE;
+    if (vm_region_insert(nas, L_IA32_STACK_BASE, stk_size,
+                         VM_PROT_READ | VM_PROT_WRITE, VMK_STACK,
+                         VM_MAP_PRIVATE, 0, 0) != 0)
+      goto fail_post;
+    uint64_t brk_start = (li.exe_end + 0xFFFULL) & ~0xFFFULL;
+    if (!brk_start) brk_start = 0x08100000ULL;
+    grp->ia32_brk_base = brk_start;
+    grp->heap_brk = brk_start;
+    if (lx_stack_block_ia32(cur, &args, execfn, &li, &sp) != 0) goto fail_post;
+  } else
+#endif
+  {
+    if (vm_region_insert(nas, USER_MAIN_STK_LIMIT_V2, USER_MAIN_STK_SIZE,
+                         VM_PROT_READ | VM_PROT_WRITE, VMK_STACK,
+                         VM_MAP_PRIVATE, 0, 0) != 0)
+      goto fail_post;
+    if (vm_region_insert(nas, USER_HEAP_BASE_V2, USER_HEAP_SIZE,
+                         VM_PROT_READ | VM_PROT_WRITE, VMK_HEAP,
+                         VM_MAP_PRIVATE, 0, 0) != 0)
+      goto fail_post;
+    if (lx_stack_block(cur, &args, execfn, &li, &sp) != 0) goto fail_post;
+  }
 
   /* 9. the state Linux resets / keeps */
   int was_linux = (grp->abi_flags & PROC_FLAG_LINUX_ABI) != 0;
@@ -985,6 +1148,12 @@ int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
     }
   }
   linux_compat_sig_exec(cur);
+  {
+    extern void linux_compat_ia32_sig_clear(struct process *grp)
+        __attribute__((weak));
+    if (linux_compat_ia32_sig_clear)
+      linux_compat_ia32_sig_clear(grp);
+  }
   linux_cred_on_exec(cur, have_exec_stat ? exec_mode : 0755u,
                      have_exec_stat ? exec_uid : 0u,
                      have_exec_stat ? exec_gid : 0u);
@@ -992,12 +1161,44 @@ int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
   if (grp != cur) lx_set_name(grp, abs);
   set_exe_path(cur, abs);
   if (grp != cur) set_exe_path(grp, abs);
-  grp->abi_flags |= PROC_FLAG_LINUX_ABI;
+  if (eimg.is_32) {
+    grp->abi_flags |= PROC_FLAG_LINUX_ABI | PROC_FLAG_LINUX_IA32;
+  } else {
+    grp->abi_flags = (grp->abi_flags | PROC_FLAG_LINUX_ABI) & ~PROC_FLAG_LINUX_IA32;
+    grp->ia32_brk_base = 0;
+  }
+  cur->abi_flags = grp->abi_flags;
   cur->tls_base = 0;
+  cur->ia32_tls_desc[0] = 0;
+  cur->ia32_tls_desc[1] = 0;
+  cur->ia32_tls_desc[2] = 0;
+  cur->ia32_tls_base[0] = 0;
+  cur->ia32_tls_base[1] = 0;
+  cur->ia32_tls_base[2] = 0;
+  cur->ia32_gs = 0;
+  cur->ia32_fs = 0;
+  cur->ia32_gs_base = 0;
 #ifdef __x86_64__
   __asm__ volatile("wrmsr" : : "a"(0u), "d"(0u), "c"(0xC0000100u));
   cur->gs_base = 0;
   (void)process_set_user_gs(cur, 0);
+  {
+    uint32_t cpu = get_cpuid();
+    uint16_t uds = X64_USER_DS, zsel = 0;
+    if (cpu < MAX_CPUS) {
+      cpu_gdt[cpu][X64_TLS_GDT_BASE_IDX + 0] = 0;
+      cpu_gdt[cpu][X64_TLS_GDT_BASE_IDX + 1] = 0;
+      cpu_gdt[cpu][X64_TLS_GDT_BASE_IDX + 2] = 0;
+    }
+    __asm__ volatile("mov %0, %%ds; mov %0, %%es; mov %1, %%fs; mov %1, %%gs"
+                     : : "r"(uds), "r"(zsel));
+    if (cpu < MAX_CPUS) {
+      uint64_t kgs = (uint64_t)(uintptr_t)&cpu_locals[cpu];
+      __asm__ volatile("wrmsr" : : "a"((uint32_t)kgs),
+                       "d"((uint32_t)(kgs >> 32)), "c"(0xC0000101u));
+      __asm__ volatile("wrmsr" : : "a"(0u), "d"(0u), "c"(0xC0000102u));
+    }
+  }
   arch_fpu_reset(cur);
   arch_fpu_restore(cur); /* the live registers: we return straight to ring 3 */
 
@@ -1006,6 +1207,8 @@ int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
   for (int i = 0; i < 30; i++) tf->regs[i] = 0;
   tf->elr = li.entry;
   tf->lr = sp;
+  tf->cs = eimg.is_32 ? X64_USER32_CS : 0x1B;
+  tf->ss = X64_USER_DS;
   tf->spsr = 0x202;
   cur->context[33] = sp;
   cur->context[30] = sp;

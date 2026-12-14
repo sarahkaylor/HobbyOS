@@ -50,6 +50,7 @@
  * for the other architecture (a mis-executed foreign image is a mysterious
  * crash; a refusal is a one-line diagnosis).  There is exactly one place that
  * decides, ELF_MACHINE_NATIVE below — never compare against a literal. */
+#define ELF_EM_386 3
 #define ELF_EM_X86_64 62
 #define ELF_EM_AARCH64 183
 #ifndef ELF_MACHINE_NATIVE
@@ -75,6 +76,7 @@
 #define ELF_PARSE_CAPTURE_INTERP 0x2u
 #define ELF_PARSE_DSO 0x4u   /* a shared library: an embedded PT_INTERP is not
                                 an entry requirement (glibc's libc.so.6 has one) */
+#define ELF_PARSE_ALLOW_32 0x8u /* Wave 2 IA-32e: accept ELFCLASS32 + EM_386 */
 
 /* Parse / validation results.  Negative = refusal; the caller maps them onto
  * Linux errno (mostly -ENOEXEC) and logs the specific reason. */
@@ -146,6 +148,7 @@ struct elf_image {
   /* e_machine the image declares (ELF_EM_*).  Equal to ELF_MACHINE_NATIVE on
      every successful parse; kept so diagnostics can name what was seen. */
   uint32_t machine;
+  uint32_t is_32;      /* 1 = ELFCLASS32 (EM_386), 0 = ELFCLASS64 */
   struct elf_segment segs[ELF_MAX_LOAD_SEGMENTS];
 };
 

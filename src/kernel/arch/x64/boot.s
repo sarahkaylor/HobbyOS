@@ -280,7 +280,7 @@ gdt_start:
     .quad 0x00209a0000000000 /* Kernel Code (64-bit, CS=0x08) */
     .quad 0x0000920000000000 /* Kernel Data (DS/SS=0x10) */
     .quad 0x0020fa0000000000 /* User Code (64-bit, CS=0x1b) */
-    .quad 0x0000f20000000000 /* User Data (DS/SS=0x23) */
+    .quad 0x00cff2000000ffff /* User Data (DS/SS=0x23, 4GiB 32-bit RW) */
     /* Core 0 TSS (16 bytes, index 5, 6) */
     .quad 0x0000000000000000
     .quad 0x0000000000000000
@@ -307,6 +307,11 @@ gdt_start:
     .quad 0x0000000000000000
     /* Core 8..15 TSS (16 bytes each, indices 21..36) */
     .rept 16
+    .quad 0x0000000000000000
+    .endr
+    .quad 0x00cffa000000ffff /* Index 37: User Code 32-bit (CS=0x12B) */
+    /* Indices 38..47: per-CPU TLS slots (38..40 -> 0x133, 0x13B, 0x143) + spare */
+    .rept 10
     .quad 0x0000000000000000
     .endr
 gdt_end:
