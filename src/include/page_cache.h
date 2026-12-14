@@ -51,6 +51,8 @@ struct pcache_stats {
 
 void pcache_init(void);
 int pcache_is_ready(void);
+void pcache_lock_acquire(void);
+void pcache_lock_release(void);
 
 uint32_t pcache_mount_id(struct vfs_mount *mnt);
 

@@ -28,6 +28,7 @@
 #include "fs.h"
 #include "kmem.h"
 #include "linux_exec.h"
+#include "lock.h"
 #include "page_cache.h"
 #include "process.h"
 #include "trap.h"
@@ -52,6 +53,10 @@ struct pc_mock_fs {
   volatile uint64_t fkey;
   volatile int lock_free_verified;
   volatile uint64_t evict_during_busy;
+  volatile int grow_during_write;
+  volatile int grow_target;
+  volatile int grow_rc;
+  volatile uint32_t grow_calls;
 };
 
 static struct pc_mock_fs *g_mock_fs;
@@ -97,6 +102,15 @@ static int mock_write_page(struct vfs_mount *mnt, struct vfs_vnode *vn,
   struct pc_mock_fs *m = g_mock_fs;
   __atomic_add_fetch(&m->write_calls, 1, __ATOMIC_RELAXED);
   uint64_t pidx = off / FRAME_SIZE;
+  if (m->grow_during_write && m->active_obj) {
+    /* pcache_sync_range holds PC_PAGE_BUSY on pidx with pcache_lock dropped.
+       Grow frames[]/pc_meta[] across 1024/2048/4096 boundaries mid-writeback
+       and verify PC_PAGE_BUSY stays coherent on the reallocated pc_meta[]. */
+    int grc = vm_object_grow_cap(m->active_obj, m->grow_target, 1);
+    if (grc != 0)
+      m->grow_rc = grc;
+    __atomic_add_fetch(&m->grow_calls, 1, __ATOMIC_RELAXED);
+  }
   if (pidx >= PC_TEST_BACK_PAGES)
     return 0;
   uint64_t valid = FRAME_SIZE;
@@ -909,6 +923,195 @@ static void test_ext2_obj_page_and_unlink_while_mapped(void) {
   vm_as_teardown(as);
 }
 
+struct pc_grow_smp_ctx {
+  struct vm_object *obj;
+  volatile int stop;
+  volatile int started_workers;
+  volatile int done_workers;
+  volatile uint32_t sync_iters;
+  volatile uint32_t fault_iters;
+  volatile int bad_data;
+};
+
+static void pc_grow_sync_worker(void *arg) {
+  struct pc_grow_smp_ctx *c = (struct pc_grow_smp_ctx *)arg;
+  __atomic_add_fetch(&c->started_workers, 1, __ATOMIC_SEQ_CST);
+  while (!__atomic_load_n(&c->stop, __ATOMIC_ACQUIRE)) {
+    for (uint64_t pg = 0; pg < 8; pg++)
+      pcache_mark_dirty(c->obj, pg);
+    (void)pcache_sync_range(c->obj, 0, 8u * FRAME_SIZE);
+    uint8_t rb[16];
+    if (pcache_read(c->obj, 0, rb, sizeof(rb)) == (int64_t)sizeof(rb)) {
+      if (rb[0] != 0xA0)
+        __atomic_store_n(&c->bad_data, 1, __ATOMIC_RELEASE);
+    }
+    __atomic_add_fetch(&c->sync_iters, 1, __ATOMIC_RELAXED);
+    arch_yield();
+  }
+  __atomic_add_fetch(&c->done_workers, 1, __ATOMIC_SEQ_CST);
+  kernel_exit();
+}
+
+static void pc_grow_fault_worker(void *arg) {
+  struct pc_grow_smp_ctx *c = (struct pc_grow_smp_ctx *)arg;
+  __atomic_add_fetch(&c->started_workers, 1, __ATOMIC_SEQ_CST);
+  uint32_t round = 0;
+  while (!__atomic_load_n(&c->stop, __ATOMIC_ACQUIRE)) {
+    uint64_t pg = round & 7u;
+    uint64_t fr = 0;
+    if (pcache_fault_page(c->obj, pg, 0, &fr) == 0) {
+      const volatile uint8_t *vp = (const volatile uint8_t *)phys_to_virt(fr);
+      if (vp[0] != (uint8_t)(0xA0 + pg))
+        __atomic_store_n(&c->bad_data, 1, __ATOMIC_RELEASE);
+      pcache_unpin_page(c->obj, pg);
+    }
+    (void)pcache_page_is_dirty(c->obj, pg);
+    round++;
+    __atomic_add_fetch(&c->fault_iters, 1, __ATOMIC_RELAXED);
+    if ((round & 3u) == 0)
+      arch_yield();
+  }
+  __atomic_add_fetch(&c->done_workers, 1, __ATOMIC_SEQ_CST);
+  kernel_exit();
+}
+
+/* 9. Regression: vm_object_grow_cap / vm_object_truncate reallocating
+ *    frames[] & pc_meta[] past 1024/2048/4096 pages concurrently with
+ *    PC_PAGE_BUSY set/clear on SMP CPUs (lock order: pcache_lock -> vm_lock). */
+static void test_pcache_grow_cap_concurrent_busy_smp(void) {
+  extern volatile int scheduler_started;
+  extern uint32_t smp_init_count(void);
+  tests_run++;
+  uart_puts("  Running test_pcache_grow_cap_concurrent_busy_smp...\n");
+  blk_cache_flush_all();
+
+  ASSERT(mock_fs_alloc() == 0);
+  uint32_t mid = pcache_mount_id(&g_mock_mnt);
+  (void)pcache_invalidate_mount(mid, 1);
+  if (ext2v_root_mount())
+    (void)pcache_invalidate_mount(pcache_mount_id(ext2v_root_mount()), 0);
+  (void)pcache_invalidate_mount(PCACHE_DOM_FAT16, 0);
+  (void)pcache_evict_pages((uint64_t)-1);
+  int free0 = frame_free_count();
+
+  for (int pg = 0; pg < 8; pg++) {
+    for (int i = 0; i < FRAME_SIZE; i++)
+      g_mock_fs->disk[pg][i] = (uint8_t)(0xA0 + pg);
+  }
+  g_mock_fs->disk_size = 8u * FRAME_SIZE;
+
+  uint64_t fkey = ++g_mock_key_seq;
+  struct vm_object *obj = pcache_get(mid, fkey, &g_mock_mnt, 8u * FRAME_SIZE,
+                                     VM_OBJ_EXT2, 1);
+  ASSERT(obj != 0);
+
+  /* Seed pages 0..7 in pcache so PC_PAGE_BUSY is exercised across grows. */
+  for (uint64_t pg = 0; pg < 8; pg++) {
+    uint64_t fr = 0;
+    EXPECT_EQ(pcache_read_page(obj, pg, &fr), 0);
+    ASSERT(fr != 0);
+  }
+
+  static struct pc_grow_smp_ctx ctx;
+  ctx.obj = obj;
+  ctx.stop = 0;
+  ctx.started_workers = 0;
+  ctx.done_workers = 0;
+  ctx.sync_iters = 0;
+  ctx.fault_iters = 0;
+  ctx.bad_data = 0;
+
+  uint32_t viol_before = lockdbg_violations();
+  int wpids[2] = {-1, -1};
+  int launched = 0;
+  if (scheduler_started && smp_init_count() > 1) {
+    wpids[0] = process_create_kernel_nowait(pc_grow_sync_worker, &ctx);
+    if (wpids[0] > 0) launched++;
+    wpids[1] = process_create_kernel_nowait(pc_grow_fault_worker, &ctx);
+    if (wpids[1] > 0) launched++;
+    while (__atomic_load_n(&ctx.started_workers, __ATOMIC_ACQUIRE) < launched)
+      cpu_relax();
+  }
+
+  /* Phase A: Re-enter vm_object_grow_cap() across 512/1024/2048/4096/4500
+     boundaries FROM INSIDE mock_write_page() while PC_PAGE_BUSY is held on
+     pages 0..7 with pcache_lock dropped. */
+  static const int milestones[] = {512, 513, 1024, 1025, 2048, 2049, 4096, 4097, 4500};
+  g_mock_fs->active_obj = obj;
+  g_mock_fs->grow_rc = 0;
+  g_mock_fs->grow_calls = 0;
+  for (unsigned m = 0; m < sizeof(milestones) / sizeof(milestones[0]); m++) {
+    uint64_t pg = m & 7u;
+    pcache_mark_dirty(obj, pg);
+    g_mock_fs->grow_target = milestones[m];
+    g_mock_fs->grow_during_write = 1;
+    EXPECT_EQ(pcache_sync_range(obj, pg * FRAME_SIZE, FRAME_SIZE), 0);
+    g_mock_fs->grow_during_write = 0;
+    EXPECT_EQ(g_mock_fs->grow_rc, 0);
+  }
+  ASSERT(g_mock_fs->grow_calls >= 9u);
+
+  /* Phase B: Exercise pcache_truncate shrink -> grow -> shrink across
+     frames[] and pc_meta[] reallocation boundaries + pcache_write. */
+  uint8_t marker[16];
+  for (int i = 0; i < 16; i++) marker[i] = (uint8_t)(0x50 + i);
+  EXPECT_EQ(pcache_truncate(obj, 8u * FRAME_SIZE), 0);
+  for (unsigned m = 0; m < sizeof(milestones) / sizeof(milestones[0]); m++) {
+    uint64_t pidx = (uint64_t)(milestones[m] - 1);
+    EXPECT_EQ(pcache_write(obj, pidx * FRAME_SIZE, marker, sizeof(marker)),
+              (int64_t)sizeof(marker));
+  }
+  uint8_t mread[16];
+  EXPECT_EQ(pcache_read(obj, 4499u * FRAME_SIZE, mread, sizeof(mread)),
+            (int64_t)sizeof(mread));
+  EXPECT_EQ((int)mread[0], 0x50);
+  EXPECT_EQ((int)mread[15], 0x5F);
+
+  EXPECT_EQ(pcache_truncate(obj, 8u * FRAME_SIZE), 0);
+  EXPECT_EQ(pcache_truncate(obj, 4200u * FRAME_SIZE), 0);
+  EXPECT_EQ(pcache_truncate(obj, 8u * FRAME_SIZE), 0);
+
+  if (launched > 0) {
+    __atomic_store_n(&ctx.stop, 1, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&ctx.done_workers, __ATOMIC_ACQUIRE) < launched)
+      cpu_relax();
+    for (int w = 0; w < 2; w++) {
+      if (wpids[w] > 0) {
+        struct process *wp = process_get_pcb(wpids[w]);
+        while (wp && __atomic_load_n(&wp->state, __ATOMIC_ACQUIRE) != PROC_STATE_FREE)
+          cpu_relax();
+      }
+    }
+    ASSERT(ctx.sync_iters > 0);
+    ASSERT(ctx.fault_iters > 0);
+  }
+
+  EXPECT_EQ(ctx.bad_data, 0);
+  EXPECT_EQ((int)lockdbg_violations(), (int)viol_before);
+
+  /* Verify ZERO pages have PC_PAGE_BUSY or pins stuck after grows/truncates. */
+  pcache_lock_acquire();
+  ASSERT(obj->pc_meta != 0);
+  for (int i = 0; i < obj->nr_frames; i++) {
+    EXPECT_EQ((int)(obj->pc_meta[i] & (PC_PAGE_BUSY | PC_PIN_MASK)), 0);
+  }
+  pcache_lock_release();
+
+  /* Final read/sync must complete immediately without spinning in pc_busy_pause. */
+  EXPECT_EQ(pcache_sync(obj), 0);
+  for (uint64_t pg = 0; pg < 8; pg++) {
+    uint8_t rb[16];
+    EXPECT_EQ(pcache_read(obj, pg * FRAME_SIZE, rb, sizeof(rb)),
+              (int64_t)sizeof(rb));
+    EXPECT_EQ((int)rb[0], (int)(0xA0 + pg));
+  }
+
+  vm_object_unref(obj);
+  (void)pcache_invalidate_mount(mid, 1);
+  EXPECT_EQ(frame_free_count(), free0);
+  mock_fs_free();
+}
+
 void page_cache_test_suite(void) {
   uart_puts("--- Running Unified Page Cache Unit Tests ---\n");
   EXPECT_EQ(pcache_is_ready(), 1);
@@ -920,6 +1123,7 @@ void page_cache_test_suite(void) {
   test_pcache_slot_eviction_past_4096();
   test_linux_execve_try_compat_enomem();
   test_ext2_obj_page_and_unlink_while_mapped();
+  test_pcache_grow_cap_concurrent_busy_smp();
 }
 
 #endif /* KERNEL_MODE_UNIT_TEST */

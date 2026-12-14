@@ -1053,20 +1053,53 @@ int vm_object_truncate(struct vm_object *o, uint64_t size) {
   if (!o)
     return -EINVAL;
   vm_lock_init_once();
-  uint64_t flags = vm_lock_acq(__LINE__);
-  if (!o->used || size > VM_OBJ_MAX_BYTES) {
-    vm_lock_rel(flags);
-    return -EINVAL;
-  }
-  if (size < o->size && (o->seals & VM_SEAL_SHRINK)) {
-    vm_lock_rel(flags);
-    return -EPERM;
-  }
-  if (size > o->size && (o->seals & VM_SEAL_GROW)) {
-    vm_lock_rel(flags);
-    return -EPERM;
-  }
   int nnf = (int)((size + FRAME_SIZE - 1) / FRAME_SIZE);
+  uint64_t flags;
+  int old_nf;
+  for (;;) {
+    pcache_lock_acquire();
+    flags = vm_lock_acq(__LINE__);
+    if (!o->used || size > VM_OBJ_MAX_BYTES) {
+      vm_lock_rel(flags);
+      pcache_lock_release();
+      return -EINVAL;
+    }
+    if (size < o->size && (o->seals & VM_SEAL_SHRINK)) {
+      vm_lock_rel(flags);
+      pcache_lock_release();
+      return -EPERM;
+    }
+    if (size > o->size && (o->seals & VM_SEAL_GROW)) {
+      vm_lock_rel(flags);
+      pcache_lock_release();
+      return -EPERM;
+    }
+    old_nf = o->nr_frames;
+    /* If shrinking a page-cache object, wait if a concurrent pcache reader or
+       flusher marked a cut-off page BUSY or pinned after pcache_truncate()
+       released pcache_lock. */
+    if (nnf < old_nf && o->pc_meta) {
+      int busy = 0;
+      for (int i = nnf; i < old_nf; i++) {
+        uint32_t m = o->pc_meta[i];
+        if ((m & PC_PAGE_BUSY) || (m & PC_PIN_MASK) != 0) {
+          busy = 1;
+          break;
+        }
+      }
+      if (busy) {
+        vm_lock_rel(flags);
+        pcache_lock_release();
+        cpu_relax();
+        continue;
+      }
+    }
+    break;
+  }
+  uint64_t *free_arr = 0;
+  int free_af = 0;
+  uint32_t *free_m = 0;
+  int free_mf = 0;
   /* cp/sys: reallocate the frame ARRAY only when the new page count no
      longer fits the frames it already owns (each array frame holds 512
      entries = 2 MiB of object), and then at least double it.  Growing a
@@ -1085,6 +1118,7 @@ int vm_object_truncate(struct vm_object *o, uint64_t size) {
     uint64_t na = frame_alloc_contig(naf);
     if (!na) {
       vm_lock_rel(flags);
+      pcache_lock_release();
       return -ENOMEM;
     }
     vm_obj_zero(na, (uint64_t)naf * FRAME_SIZE);
@@ -1092,11 +1126,9 @@ int vm_object_truncate(struct vm_object *o, uint64_t size) {
     /* every old entry, parked ones included (see the shrink below) */
     for (uint64_t i = 0; o->frames && i < cap_entries; i++)
       narr[i] = o->frames[i];
-    if (o->frames) {
-      for (int i = 0; i < o->arr_frames; i++)
-        frame_free(virt_to_phys(o->frames) + (uint64_t)i * FRAME_SIZE);
-    }
-    o->frames = narr;
+    free_arr = o->frames;
+    free_af = o->arr_frames;
+    __atomic_store_n(&o->frames, narr, __ATOMIC_RELEASE);
     o->arr_frames = naf;
   }
   if (o->pc_meta) {
@@ -1112,19 +1144,21 @@ int vm_object_truncate(struct vm_object *o, uint64_t size) {
       uint64_t nma = frame_alloc_contig(nmf);
       if (!nma) {
         vm_lock_rel(flags);
+        pcache_lock_release();
+        for (int i = 0; free_arr && i < free_af; i++)
+          frame_free(virt_to_phys(free_arr) + (uint64_t)i * FRAME_SIZE);
         return -ENOMEM;
       }
       vm_obj_zero(nma, (uint64_t)nmf * FRAME_SIZE);
       uint32_t *nm = (uint32_t *)phys_to_virt(nma);
       for (uint64_t i = 0; i < mcap; i++)
         nm[i] = o->pc_meta[i];
-      for (int i = 0; i < o->pc_meta_frames; i++)
-        frame_free(virt_to_phys(o->pc_meta) + (uint64_t)i * FRAME_SIZE);
-      o->pc_meta = nm;
+      free_m = o->pc_meta;
+      free_mf = o->pc_meta_frames;
+      __atomic_store_n(&o->pc_meta, nm, __ATOMIC_RELEASE);
       o->pc_meta_frames = nmf;
     }
   }
-  int old_nf = o->nr_frames;
   if (nnf >= old_nf) {
     /* Grow.  A frame still parked by a shrink whose second phase has not
        run yet becomes the object's page again: it must read as zeros
@@ -1132,19 +1166,33 @@ int vm_object_truncate(struct vm_object *o, uint64_t size) {
     for (int i = old_nf; i < nnf; i++)
       if (o->frames[i])
         vm_obj_zero(o->frames[i], FRAME_SIZE);
-    o->nr_frames = nnf;
+    __atomic_store_n(&o->nr_frames, nnf, __ATOMIC_RELEASE);
     o->size = size;
     vm_lock_rel(flags);
+    pcache_lock_release();
+    for (int i = 0; free_arr && i < free_af; i++)
+      frame_free(virt_to_phys(free_arr) + (uint64_t)i * FRAME_SIZE);
+    if (free_m)
+      pcache_free_meta_arr(free_m, free_mf);
     return 0;
+  }
+  if (o->pc_meta) {
+    for (int i = nnf; i < old_nf; i++) {
+      if (o->pc_meta[i] & PC_PAGE_DIRTY) {
+        if (o->pc_dirty_pages > 0)
+          o->pc_dirty_pages--;
+      }
+      o->pc_meta[i] = 0;
+    }
   }
   /* cp/wine2: SHRINK.  The pages past the new end used to be freed while
      other mappings (MAP_SHARED, or a MAP_PRIVATE page still reading through)
      kept leaves on them -- a use-after-free once the frame was reused.
      Linux unmaps them (truncate_pagecache) and a later touch is SIGBUS.
-     Phase 1, under vm_lock: drop every leaf, in every address space, that
-     maps one of the cut-off object frames, and shrink the object, so a new
-     fault past the end refuses (the fill paths check nr_frames).  The frames
-     stay PARKED in the array past nr_frames.  Phase 2: flush the touched
+     Phase 1, under pcache_lock + vm_lock: drop every leaf, in every address
+     space, that maps one of the cut-off object frames, and shrink the object,
+     so a new fault past the end refuses (the fill paths check nr_frames).  The
+     frames stay PARKED in the array past nr_frames.  Phase 2: flush the touched
      address spaces on the other CPUs, then free what is still parked.  The
      object reference held across the gap keeps the slot from being freed
      and reused in between.  Private COW copies of the cut pages are dropped
@@ -1153,15 +1201,21 @@ int vm_object_truncate(struct vm_object *o, uint64_t size) {
   for (unsigned k = 0; k < sizeof touched / sizeof touched[0]; k++)
     touched[k] = 0;
   int zapped = vm_obj_unmap_cut_locked(o, (uint64_t)nnf, (uint64_t)old_nf, touched);
-  o->nr_frames = nnf;
+  __atomic_store_n(&o->nr_frames, nnf, __ATOMIC_RELEASE);
   o->size = size;
   vm_object_ref_locked(o);
   vm_lock_rel(flags);
+  pcache_lock_release();
+  for (int i = 0; free_arr && i < free_af; i++)
+    frame_free(virt_to_phys(free_arr) + (uint64_t)i * FRAME_SIZE);
+  if (free_m)
+    pcache_free_meta_arr(free_m, free_mf);
   if (zapped) {
     for (int t = 0; t < MAX_PROCESSES; t++)
       if (touched[t / 64] & (1ULL << (t % 64)))
         pfstat_shoot_site(PFS_TRUNC), vm_arch_shootdown(&vm_as_pool[t]);
   }
+  pcache_lock_acquire();
   flags = vm_lock_acq(__LINE__);
   for (int i = nnf; i < old_nf; i++) {
     if (i >= o->nr_frames && o->frames[i]) { /* not regrown meanwhile */
@@ -1171,6 +1225,7 @@ int vm_object_truncate(struct vm_object *o, uint64_t size) {
   }
   vm_object_unref_locked(o);
   vm_lock_rel(flags);
+  pcache_lock_release();
   return 0;
 }
 
@@ -1190,9 +1245,15 @@ int vm_object_grow_cap(struct vm_object *o, int min_nr_frames, int need_meta) {
   vm_lock_init_once();
 
   for (;;) {
+    /* Lock hierarchy: pcache_lock (rank 58) -> vm_lock (rank 60).
+       Both locks protect o->frames, o->pc_meta, and o->nr_frames so array
+       reallocation never snapshots stale PC_PAGE_BUSY bits or frees an array
+       under a concurrent pcache_lock holder. */
+    pcache_lock_acquire();
     uint64_t flags = vm_lock_acq(__LINE__);
     if (!o->used) {
       vm_lock_rel(flags);
+      pcache_lock_release();
       return -EINVAL;
     }
     uint64_t fcap = o->frames ? (uint64_t)o->arr_frames * (FRAME_SIZE / sizeof(uint64_t)) : 0;
@@ -1201,13 +1262,15 @@ int vm_object_grow_cap(struct vm_object *o, int min_nr_frames, int need_meta) {
     int need_m = need_meta && (!o->pc_meta || (uint64_t)min_nr_frames > mcap);
     if (!need_f && !need_m) {
       if (min_nr_frames > o->nr_frames)
-        o->nr_frames = min_nr_frames;
+        __atomic_store_n(&o->nr_frames, min_nr_frames, __ATOMIC_RELEASE);
       vm_lock_rel(flags);
+      pcache_lock_release();
       return 0;
     }
     int cur_af = o->arr_frames;
     int cur_mf = o->pc_meta_frames;
     vm_lock_rel(flags);
+    pcache_lock_release();
 
     uint64_t *new_arr = 0;
     int naf = 0;
@@ -1252,9 +1315,11 @@ int vm_object_grow_cap(struct vm_object *o, int min_nr_frames, int need_meta) {
     int free_af = 0;
     uint32_t *free_m = 0;
     int free_mf = 0;
+    pcache_lock_acquire();
     flags = vm_lock_acq(__LINE__);
     if (!o->used) {
       vm_lock_rel(flags);
+      pcache_lock_release();
       for (int i = 0; new_arr && i < naf; i++)
         frame_free(virt_to_phys(new_arr) + (uint64_t)i * FRAME_SIZE);
       if (new_m)
@@ -1272,7 +1337,7 @@ int vm_object_grow_cap(struct vm_object *o, int min_nr_frames, int need_meta) {
           new_arr[i] = o->frames[i];
         free_arr = o->frames;
         free_af = o->arr_frames;
-        o->frames = new_arr;
+        __atomic_store_n(&o->frames, new_arr, __ATOMIC_RELEASE);
         o->arr_frames = naf;
       }
     }
@@ -1285,19 +1350,25 @@ int vm_object_grow_cap(struct vm_object *o, int min_nr_frames, int need_meta) {
           new_m[i] = o->pc_meta[i];
         free_m = o->pc_meta;
         free_mf = o->pc_meta_frames;
-        o->pc_meta = new_m;
+        __atomic_store_n(&o->pc_meta, new_m, __ATOMIC_RELEASE);
         o->pc_meta_frames = nmf;
       }
     }
-    if (min_nr_frames > o->nr_frames)
-      o->nr_frames = min_nr_frames;
+    fcap = o->frames ? (uint64_t)o->arr_frames * (FRAME_SIZE / sizeof(uint64_t)) : 0;
+    mcap = o->pc_meta ? (uint64_t)o->pc_meta_frames * (FRAME_SIZE / sizeof(uint32_t)) : 0;
+    int still_need = ((uint64_t)min_nr_frames > fcap) ||
+                     (need_meta && (!o->pc_meta || (uint64_t)min_nr_frames > mcap));
+    if (!still_need && min_nr_frames > o->nr_frames)
+      __atomic_store_n(&o->nr_frames, min_nr_frames, __ATOMIC_RELEASE);
     vm_lock_rel(flags);
+    pcache_lock_release();
 
     for (int i = 0; free_arr && i < free_af; i++)
       frame_free(virt_to_phys(free_arr) + (uint64_t)i * FRAME_SIZE);
     if (free_m)
       pcache_free_meta_arr(free_m, free_mf);
-    return 0;
+    if (!still_need)
+      return 0;
   }
 }
 
@@ -1305,17 +1376,20 @@ void vm_object_set_size(struct vm_object *o, uint64_t size) {
   if (!o)
     return;
   vm_lock_init_once();
+  pcache_lock_acquire();
   uint64_t flags = vm_lock_acq(__LINE__);
   if (o->used) {
     int nf = (int)((size + FRAME_SIZE - 1) / FRAME_SIZE);
     if (nf > o->nr_frames) {
       uint64_t fcap = o->frames ? (uint64_t)o->arr_frames * (FRAME_SIZE / sizeof(uint64_t)) : 0;
-      if ((uint64_t)nf <= fcap)
-        o->nr_frames = nf;
+      uint64_t mcap = o->pc_meta ? (uint64_t)o->pc_meta_frames * (FRAME_SIZE / sizeof(uint32_t)) : 0;
+      if ((uint64_t)nf <= fcap && (!o->pc_meta || (uint64_t)nf <= mcap))
+        __atomic_store_n(&o->nr_frames, nf, __ATOMIC_RELEASE);
     }
     o->size = size;
   }
   vm_lock_rel(flags);
+  pcache_lock_release();
 }
 
 int vm_object_page_is_mapped(struct vm_object *o, uint64_t off, uint64_t expected_fr) {

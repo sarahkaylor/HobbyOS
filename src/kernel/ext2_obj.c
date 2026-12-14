@@ -130,7 +130,7 @@ struct vm_object *ext2_obj_get_mnt(struct vfs_mount *mnt, uint32_t ino,
     if (!o)
       return 0;
     int cap_nf = (int)((cap + FRAME_SIZE - 1) / FRAME_SIZE);
-    if (cap_nf > o->nr_frames)
+    if (cap_nf > __atomic_load_n(&o->nr_frames, __ATOMIC_ACQUIRE))
       (void)vm_object_grow_cap(o, cap_nf, 1);
     return o;
   }

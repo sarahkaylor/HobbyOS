@@ -408,6 +408,18 @@ int pcache_is_ready(void) {
   return __atomic_load_n(&pc_ready, __ATOMIC_ACQUIRE);
 }
 
+void pcache_lock_acquire(void) {
+  if (!pcache_is_ready())
+    return;
+  spinlock_acquire(&pcache_lock);
+}
+
+void pcache_lock_release(void) {
+  if (!pcache_is_ready())
+    return;
+  spinlock_release(&pcache_lock);
+}
+
 uint32_t pcache_mount_id(struct vfs_mount *mnt) {
   if (!mnt)
     return PCACHE_DOM_NONE;
