@@ -384,7 +384,9 @@ static int l_stat_path_at_ex(struct process *p, int dirfd, uint64_t upath,
   const char *use_path = path;
   int chrooted = linux_ns_has_chroot(p);
   if (chrooted) {
-    r = linux_ns_resolve_path_ex(p, dirfd, path, follow_links, abs, sizeof abs);
+    r = linux_ns_resolve_path_ex(p, dirfd, path,
+                                 follow_links ? LNS_FOLLOW_SYMLINKS : 0, abs,
+                                 sizeof abs);
     if (r != 0) return r;
     use_path = abs;
   } else {
@@ -1383,7 +1385,9 @@ static int l_access_common(struct process *p, int dirfd, uint64_t upath,
   int follow = !(flags & L_AT_SYMLINK_NOFOLLOW);
   int chrooted = linux_ns_has_chroot(p);
   if (chrooted) {
-    r = linux_ns_resolve_path_ex(p, dirfd, path, follow, abs, sizeof abs);
+    r = linux_ns_resolve_path_ex(p, dirfd, path,
+                                 follow ? LNS_FOLLOW_SYMLINKS : 0, abs,
+                                 sizeof abs);
     if (r != 0) return r;
     use_path = abs;
   } else {

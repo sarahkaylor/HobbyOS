@@ -410,7 +410,8 @@ static int lx_read_interp(struct process *p, const char *name,
   if (!name || name[0] != '/') return -ENOENT;
   char abs[VFS_PATH_MAX];
   if (linux_ns_has_chroot(p)) {
-    int cr = linux_ns_resolve_path(p, L_AT_FDCWD, name, abs, sizeof abs);
+    int cr = linux_ns_resolve_path_ex(p, L_AT_FDCWD, name, LNS_FOLLOW_SYMLINKS,
+                                      abs, sizeof abs);
     if (cr != 0) return cr;
     return lx_read_file(abs, im);
   }
@@ -500,7 +501,10 @@ static int lx_resolve(struct process *p, int dirfd, const char *path,
     return r == -EBADF ? -EBADF : (r != 0 ? -ENOENT : 0);
   }
   if (linux_ns_has_chroot(p))
-    return linux_ns_resolve_path(p, dirfd, path, abs, VFS_PATH_MAX);
+    return linux_ns_resolve_path_ex(
+        p, dirfd, path,
+        (flags & L_AT_SYMLINK_NOFOLLOW) ? 1 : LNS_FOLLOW_SYMLINKS, abs,
+        VFS_PATH_MAX);
   {
     char exp[VFS_PATH_MAX];
     int expanded = 0;
@@ -976,7 +980,8 @@ int linux_execve(struct process *p, struct trap_frame *tf, int dirfd,
       rc = lx_args_shebang(&args, interp, has_arg ? iarg : 0, execfn);
       if (rc != 0) goto fail_pre;
       if (linux_ns_has_chroot(cur)) {
-        rc = linux_ns_resolve_path(cur, L_AT_FDCWD, interp, abs, sizeof abs);
+        rc = linux_ns_resolve_path_ex(cur, L_AT_FDCWD, interp,
+                                      LNS_FOLLOW_SYMLINKS, abs, sizeof abs);
         if (rc != 0) goto fail_pre;
       } else {
         if (vfs_abs_path(interp, abs, sizeof abs) != 0) { rc = -ENAMETOOLONG; goto fail_pre; }

@@ -815,6 +815,106 @@ static void test_sandbox_mnt_ns_kernel(void) {
     tmpfs_unmksock(sockp);
   }
 
+  /* pv-adverb PT_INTERP / trailing symlink -> /run/host/... across mount ns */
+  {
+    int ypid = process_create();
+    ASSERT(ypid > 0);
+    struct process *yp = process_get_pcb(ypid);
+    ASSERT(yp != 0);
+    yp->is_kernel_process = 1;
+    yp->abi_flags |= PROC_FLAG_LINUX_ABI;
+    linux_ns_slot_reset(yp);
+    EXPECT_EQ(linux_ns_on_fork_flags(rp, yp, L_NS_CLONE_NEWNS), 0);
+
+    (void)tmpfs_mkdir("/tmp/.sb_sy_host", 0755);
+    (void)tmpfs_mkdir("/tmp/.sb_sy_host/usr", 0755);
+    (void)tmpfs_mkdir("/tmp/.sb_sy_host/usr/lib", 0755);
+    (void)tmpfs_mkdir("/tmp/.sb_sy_host/usr/lib64", 0755);
+    int rfd = file_open(yp, "/tmp/.sb_sy_host/usr/lib/ld.so",
+                        0x40 /* O_CREAT */ | 2 /* O_RDWR */);
+    ASSERT(rfd >= 0);
+    file_close(yp, rfd);
+    EXPECT_EQ(tmpfs_symlink("usr/lib64", "/tmp/.sb_sy_host/lib64"), 0);
+    EXPECT_EQ(tmpfs_symlink("../lib/ld.so",
+                            "/tmp/.sb_sy_host/usr/lib64/ld-linux-x86-64.so.2"),
+              0);
+
+    (void)tmpfs_mkdir("/tmp/.sb_sy_ctr", 0755);
+    (void)tmpfs_mkdir("/tmp/.sb_sy_ctr/lib64", 0755);
+    EXPECT_EQ(tmpfs_symlink("/run/host/lib64/ld-linux-x86-64.so.2",
+                            "/tmp/.sb_sy_ctr/lib64/ld-linux-x86-64.so.2"),
+              0);
+    EXPECT_EQ(tmpfs_symlink("/usr/loop_b", "/tmp/.sb_sy_ctr/loop_a"), 0);
+    EXPECT_EQ(tmpfs_symlink("/usr/loop_a", "/tmp/.sb_sy_ctr/loop_b"), 0);
+
+    EXPECT_EQ(linux_ns_mnt_mount_k(yp, "tmpfs", "/tmp/.sb_sy_nr", "tmpfs", 0),
+              0);
+    char nr_host[VFS_PATH_MAX];
+    EXPECT_EQ(linux_ns_resolve_path_ex(yp, L_AT_FDCWD, "/tmp/.sb_sy_nr", 0,
+                                       nr_host, sizeof(nr_host)),
+              0);
+    /* Create /lib64 -> usr/lib64 inside the newroot tmpfs backing dir. */
+    char nr_lib64[VFS_PATH_MAX];
+    int nli = 0;
+    for (int i = 0; nr_host[i]; i++) nr_lib64[nli++] = nr_host[i];
+    const char *lsuf = "/lib64";
+    while (*lsuf) nr_lib64[nli++] = *lsuf++;
+    nr_lib64[nli] = '\0';
+    EXPECT_EQ(tmpfs_symlink("usr/lib64", nr_lib64), 0);
+
+    EXPECT_EQ(linux_ns_mnt_mount_k(yp, "/tmp/.sb_sy_host",
+                                   "/tmp/.sb_sy_nr/run/host", "",
+                                   L_MS_BIND | L_MS_REC),
+              0);
+    EXPECT_EQ(linux_ns_mnt_mount_k(yp, "/tmp/.sb_sy_ctr", "/tmp/.sb_sy_nr/usr",
+                                   "", L_MS_BIND | L_MS_REC),
+              0);
+    EXPECT_EQ(linux_ns_mnt_pivot_k(yp, "/tmp/.sb_sy_nr",
+                                   "/tmp/.sb_sy_nr/oldroot"),
+              0);
+    EXPECT_EQ(linux_ns_mnt_umount_k(yp, "/oldroot", L_MNT_DETACH), 0);
+
+    char outp[VFS_PATH_MAX];
+    /* Follow symlinks: /lib64/ld.so -> /usr/lib64/ld.so ->
+       /run/host/lib64/ld.so -> /run/host/usr/lib64/ld.so ->
+       /run/host/usr/lib/ld.so -> /tmp/.sb_sy_host/usr/lib/ld.so */
+    EXPECT_EQ(linux_ns_resolve_path_ex(yp, L_AT_FDCWD,
+                                       "/lib64/ld-linux-x86-64.so.2",
+                                       LNS_FOLLOW_SYMLINKS, outp, sizeof(outp)),
+              0);
+    ASSERT(sb_strstr(outp, "/tmp/.sb_sy_host/usr/lib/ld.so"));
+
+    /* Nofollow keeps intermediate symlinks followed (/lib64 -> /usr/lib64)
+       while stopping at the trailing symlink itself. */
+    EXPECT_EQ(linux_ns_resolve_path_ex(yp, L_AT_FDCWD,
+                                       "/lib64/ld-linux-x86-64.so.2", 0, outp,
+                                       sizeof(outp)),
+              0);
+    ASSERT(sb_strstr(outp, "/tmp/.sb_sy_ctr/lib64/ld-linux-x86-64.so.2"));
+
+    /* Symlink loop across container mounts returns -ELOOP. */
+    EXPECT_EQ(linux_ns_resolve_path_ex(yp, L_AT_FDCWD, "/usr/loop_a",
+                                       LNS_FOLLOW_SYMLINKS, outp, sizeof(outp)),
+              -ELOOP);
+
+    (void)tmpfs_unlink(nr_lib64);
+    (void)tmpfs_unlink("/tmp/.sb_sy_ctr/loop_b");
+    (void)tmpfs_unlink("/tmp/.sb_sy_ctr/loop_a");
+    (void)tmpfs_unlink("/tmp/.sb_sy_ctr/lib64/ld-linux-x86-64.so.2");
+    (void)tmpfs_rmdir("/tmp/.sb_sy_ctr/lib64");
+    (void)tmpfs_rmdir("/tmp/.sb_sy_ctr");
+    (void)tmpfs_unlink("/tmp/.sb_sy_host/usr/lib64/ld-linux-x86-64.so.2");
+    (void)tmpfs_unlink("/tmp/.sb_sy_host/lib64");
+    (void)tmpfs_unlink("/tmp/.sb_sy_host/usr/lib/ld.so");
+    (void)tmpfs_rmdir("/tmp/.sb_sy_host/usr/lib64");
+    (void)tmpfs_rmdir("/tmp/.sb_sy_host/usr/lib");
+    (void)tmpfs_rmdir("/tmp/.sb_sy_host/usr");
+    (void)tmpfs_rmdir("/tmp/.sb_sy_host");
+    linux_ns_on_exit(yp);
+    linux_ns_slot_reset(yp);
+    yp->state = PROC_STATE_FREE;
+  }
+
   set_current_process_pid(0, old_pid);
   linux_ns_on_exit(rp);
   linux_ns_slot_reset(rp);

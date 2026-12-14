@@ -196,7 +196,12 @@ static int open_common(struct process *p, struct trap_frame *tf, int dirfd,
   uint32_t mnt_id = 0;
   char mnt_rel[VFS_PATH_MAX];
   mnt_rel[0] = '\0';
-  int o = t_owned_mnt(p, dirfd, upath, !(flags & L_O_NOFOLLOW), abs, &mnt_id,
+  int follow_magic = (flags & L_O_NOFOLLOW)
+                         ? 0
+                         : (((flags & L_O_CREAT) && (flags & L_O_EXCL))
+                                ? 1
+                                : LNS_FOLLOW_SYMLINKS);
+  int o = t_owned_mnt(p, dirfd, upath, follow_magic, abs, &mnt_id,
                       mnt_rel, sizeof mnt_rel);
   if (o <= 0) return o < 0 ? ret(tf, o) : 0;
   /* file_open_mode runs tmpfs_open (and follows a redirect off /tmp). */
@@ -229,7 +234,7 @@ static int t_creat(struct process *p, struct trap_frame *tf) {
 
 static int t_stat(struct process *p, struct trap_frame *tf) {
   char abs[VFS_PATH_MAX];
-  int o = t_owned(p, L_AT_FDCWD, l_arg(tf, 0), abs);
+  int o = t_owned_ex(p, L_AT_FDCWD, l_arg(tf, 0), LNS_FOLLOW_SYMLINKS, abs);
   if (o <= 0) return o < 0 ? ret(tf, o) : 0;
   return ret(tf, stat_out(p, abs, 1, l_arg(tf, 1)));
 }
@@ -246,7 +251,8 @@ static int t_newfstatat(struct process *p, struct trap_frame *tf) {
   int flags = (int)l_argi(tf, 3);
   int follow = !(flags & L_AT_SYMLINK_NOFOLLOW);
   char abs[VFS_PATH_MAX];
-  int o = t_owned_ex(p, dirfd, l_arg(tf, 1), follow, abs); /* "" (AT_EMPTY_PATH) declines */
+  int o = t_owned_ex(p, dirfd, l_arg(tf, 1),
+                     follow ? LNS_FOLLOW_SYMLINKS : 0, abs); /* "" (AT_EMPTY_PATH) declines */
   if (o <= 0) return o < 0 ? ret(tf, o) : 0;
   return ret(tf, stat_out(p, abs, follow, l_arg(tf, 2)));
 }
@@ -257,7 +263,7 @@ static int access_common(struct process *p, struct trap_frame *tf, int dirfd,
                                    int want_rwx, int use_real_ids)
       __attribute__((weak));
   char abs[VFS_PATH_MAX];
-  int o = t_owned(p, dirfd, upath, abs);
+  int o = t_owned_ex(p, dirfd, upath, LNS_FOLLOW_SYMLINKS, abs);
   if (o <= 0) return o < 0 ? ret(tf, o) : 0;
   if (mode & ~7) return ret(tf, -EINVAL);
   struct k_stat ks;
@@ -473,7 +479,7 @@ static int t_renameat2(struct process *p, struct trap_frame *tf) {
 
 static int t_truncate(struct process *p, struct trap_frame *tf) {
   char abs[VFS_PATH_MAX];
-  int o = t_owned(p, L_AT_FDCWD, l_arg(tf, 0), abs);
+  int o = t_owned_ex(p, L_AT_FDCWD, l_arg(tf, 0), LNS_FOLLOW_SYMLINKS, abs);
   if (o <= 0) return o < 0 ? ret(tf, o) : 0;
   int rc = tmpfs_truncate(abs, l_argi(tf, 1));
   if (rc == TMPFS_EXTERNAL)

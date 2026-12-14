@@ -409,7 +409,8 @@ static int l_misc_chdir(struct process *p, struct trap_frame *tf) {
   if (path[0] == '\0') return l_misc_ret(tf, -ENOENT);
   char abs[VFS_PATH_MAX];
   if (linux_ns_has_chroot(p)) {
-    r = linux_ns_resolve_path(p, L_AT_FDCWD, path, abs, sizeof abs);
+    r = linux_ns_resolve_path_ex(p, L_AT_FDCWD, path, LNS_FOLLOW_SYMLINKS, abs,
+                                 sizeof abs);
     if (r != 0) return l_misc_ret(tf, r);
   } else {
     char exp[VFS_PATH_MAX];

@@ -271,7 +271,8 @@ static int l_fd_socketpair(struct process *p, struct trap_frame *tf) {
  * canonical path for a pathname address ("" for abstract/unnamed/INET).
  * Returns 0 or -errno. */
 static int l_unix_sa_prepare(struct process *p, uint64_t usa, int salen,
-                             uint8_t *ksa, int *klen, char *abs_out) {
+                             uint8_t *ksa, int *klen, char *abs_out,
+                             int follow_links) {
   abs_out[0] = '\0';
   if (salen < 2 || salen > K_UNIX_SUN_LEN) return -EINVAL;
   if (!usa) return -EFAULT;
@@ -318,7 +319,9 @@ static int l_unix_sa_prepare(struct process *p, uint64_t usa, int salen,
   char abs[VFS_PATH_MAX];
   int chrooted = linux_ns_has_chroot(p);
   if (chrooted) {
-    int cr = linux_ns_resolve_path(p, L_AT_FDCWD, path, abs, sizeof abs);
+    int cr = linux_ns_resolve_path_ex(
+        p, L_AT_FDCWD, path, follow_links ? LNS_FOLLOW_SYMLINKS : 1, abs,
+        sizeof abs);
     if (cr != 0) return cr;
   } else {
     if (vfs_abs_path(path, abs, sizeof abs) != 0) return -ENAMETOOLONG;
@@ -387,7 +390,7 @@ static int l_fd_bind(struct process *p, struct trap_frame *tf) {
   uint8_t ksa[K_UNIX_SUN_LEN + 1];
   int klen = salen;
   char abs[VFS_PATH_MAX];
-  int r = l_unix_sa_prepare(p, usa, salen, ksa, &klen, abs);
+  int r = l_unix_sa_prepare(p, usa, salen, ksa, &klen, abs, 0);
   if (r) return l_ret(tf, r);
   int made = 0;
   if (abs[0] && tmpfs_owns(abs)) {
@@ -518,7 +521,7 @@ static int l_connect(struct process *p, int fd, uint64_t usa, int salen,
   }
   if (salen >= 2 && salen <= K_UNIX_SUN_LEN && usa) {
     char abs[VFS_PATH_MAX];
-    int pr = l_unix_sa_prepare(p, usa, salen, ksa, &klen, abs);
+    int pr = l_unix_sa_prepare(p, usa, salen, ksa, &klen, abs, 1);
     if (pr) return pr;
     use_k = 1;
   }
@@ -2588,7 +2591,11 @@ static int l_fd_openat_kpath(struct process *p, struct trap_frame *tf,
   if (path[0] == '\0') return l_ret(tf, -ENOENT);
   if (flags & L_O_PATH)
     flags &= (L_O_PATH | L_O_CLOEXEC | L_O_DIRECTORY | L_O_NOFOLLOW);
-  int follow_magic = (flags & L_O_NOFOLLOW) ? 0 : 1;
+  int follow_magic = (flags & L_O_NOFOLLOW)
+                         ? 0
+                         : (((flags & L_O_CREAT) && (flags & L_O_EXCL))
+                                ? 1
+                                : LNS_FOLLOW_SYMLINKS);
   if ((flags & L_O_NOFOLLOW) && !(flags & L_O_PATH)) {
     int m_sub = 0;
     if (lns_parse_proc_magic_link(path, 0, 0, &m_sub, 0) && !m_sub)

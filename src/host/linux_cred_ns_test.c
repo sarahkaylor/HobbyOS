@@ -849,7 +849,45 @@ static void test_mnt_ns_bwrap_and_ro(void) {
     CHECK_EQ(lns_mnt_resolve(&ns3, "/run/user/1000/pulse/native/sub", host3,
                              sizeof(host3), &ent3),
              -ENOTDIR, "NEG: file-bind pulse socket rejects child traversal");
+    CHECK_EQ(lns_mnt_mount(&ns3, 3, cwd3, "/oldroot", "/run/host", "",
+                           L_MS_BIND | L_MS_REC, 0, 0, 0, 0),
+             0, "bind /oldroot -> /run/host (wait: detached, test on fresh ns4)");
     lns_mnt_ns_destroy(&ns3);
+  }
+  {
+    static struct lns_mnt_ns ns4;
+    const struct lns_mnt_ent *ent4 = 0;
+    char tmp_dir4[128], cwd4[128], host4[256], tgt4[256];
+    lns_mnt_ns_init_root(&ns4);
+    snprintf(cwd4, sizeof(cwd4), "/");
+    CHECK_EQ(lns_mnt_mount(&ns4, 4, cwd4, "tmpfs", "/newroot", "tmpfs", 0, 0,
+                           0, tmp_dir4, sizeof(tmp_dir4)),
+             0, "pv-interp: mount tmpfs /newroot");
+    CHECK_EQ(lns_mnt_mount(&ns4, 4, cwd4, "/", "/newroot/run/host", "",
+                           L_MS_BIND | L_MS_REC, 0, 0, 0, 0),
+             0, "pv-interp: bind / -> /newroot/run/host");
+    CHECK_EQ(lns_mnt_mount(&ns4, 4, cwd4, "/pv-rt/usr", "/newroot/usr", "",
+                           L_MS_BIND | L_MS_REC, 0, 0, 0, 0),
+             0, "pv-interp: bind /pv-rt/usr -> /newroot/usr");
+    CHECK_EQ(lns_mnt_pivot_root(&ns4, cwd4, sizeof(cwd4), "/newroot",
+                                "/newroot/oldroot", 1),
+             0, "pv-interp: pivot_root");
+    CHECK_EQ(lns_mnt_umount2(&ns4, cwd4, "/", "/oldroot", L_MNT_DETACH), 0,
+             "pv-interp: umount2(/oldroot)");
+    CHECK_EQ(lns_mnt_resolve(&ns4, "/usr/lib64/ld-linux-x86-64.so.2", host4,
+                             sizeof(host4), &ent4),
+             0, "pv-interp: resolve container ld.so symlink path");
+    CHECK_EQ(strcmp(host4, "/pv-rt/usr/lib64/ld-linux-x86-64.so.2"), 0,
+             "pv-interp: container symlink lives in /pv-rt/usr");
+    CHECK_EQ(lns_chroot_symlink("/", "/usr/lib64/ld-linux-x86-64.so.2",
+                                "/run/host/lib64/ld-linux-x86-64.so.2", tgt4,
+                                sizeof(tgt4)),
+             0, "pv-interp: reroot /run/host target in ns coords");
+    CHECK_EQ(lns_mnt_resolve(&ns4, tgt4, host4, sizeof(host4), &ent4), 0,
+             "pv-interp: resolve /run/host/lib64/ld.so -> host /lib64/ld.so");
+    CHECK_EQ(strcmp(host4, "/lib64/ld-linux-x86-64.so.2"), 0,
+             "pv-interp: final host path is /lib64/ld-linux-x86-64.so.2");
+    lns_mnt_ns_destroy(&ns4);
   }
   lns_mnt_ns_destroy(&root_ns);
   lns_mnt_ns_destroy(&ns1);

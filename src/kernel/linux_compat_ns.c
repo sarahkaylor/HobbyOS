@@ -3080,8 +3080,8 @@ static void ns_snapshot_task_paths(struct process *p, int *mnt_id_out,
   spinlock_release(&g_ns_lock);
 }
 
-static int ns_walk_mnt_intermediate_symlinks(int mnt_id, char *ns_path,
-                                             int cap);
+static int ns_walk_mnt_symlinks(int mnt_id, char *ns_path, int cap,
+                                int follow_last);
 
 /* Resolve an open fd's path in caller's namespace coordinates, preferring its
    recorded (linux_mnt_id, linux_mnt_rel) anchor over lns_mnt_reverse. */
@@ -3210,7 +3210,8 @@ static int ns_expand_proc_magic(struct process *p, int follow_magic,
     return rc == 0 ? 2 : rc;
   }
   if (tp_mnt_mod) {
-    rc = ns_walk_mnt_intermediate_symlinks(tp_mnt_id, next_ns, sizeof(next_ns));
+    rc = ns_walk_mnt_symlinks(tp_mnt_id, next_ns, sizeof(next_ns),
+                              follow_magic >= LNS_FOLLOW_SYMLINKS);
     if (rc != 0) return rc;
     spinlock_acquire(&g_ns_lock);
     const struct lns_mnt_ns *tm =
@@ -3385,24 +3386,32 @@ int linux_ns_resolve_fd_subpath_base(struct process *p, int dirfd,
                                              cap, expanded_out);
 }
 
-static int ns_walk_mnt_intermediate_symlinks(int mnt_id, char *ns_path,
-                                             int cap) {
-  /* Skip virtual filesystems where intermediate dirs are synthetic. */
-  if (lns_path_inside("/proc", ns_path) || lns_path_inside("/dev", ns_path) ||
-      lns_path_inside("/sys", ns_path)) {
+static int ns_walk_mnt_symlinks(int mnt_id, char *ns_path, int cap,
+                                int follow_last) {
+  /* Skip virtual procfs/sysfs where components are synthetic. */
+  if (lns_path_inside("/proc", ns_path) || lns_path_inside("/sys", ns_path)) {
     return 0;
   }
-  for (int hop = 0; hop < 8; hop++) {
+  int hop = 0;
+  for (; hop < 40; hop++) {
     int len = ns_strlen(ns_path);
-    int last_slash = -1;
-    for (int i = 0; i < len; i++) {
-      if (ns_path[i] == '/') last_slash = i;
+    if (len <= 1) break;
+    if (!follow_last) {
+      int has_mid = 0;
+      for (int i = 1; i < len; i++) {
+        if (ns_path[i] == '/') {
+          has_mid = 1;
+          break;
+        }
+      }
+      if (!has_mid) break;
     }
-    if (last_slash <= 0) break; /* no intermediate components */
 
     int replaced = 0;
-    for (int pos = 1; pos < len; pos++) {
-      if (ns_path[pos] != '/') continue;
+    for (int pos = 1; pos <= len; pos++) {
+      if (pos < len && ns_path[pos] != '/') continue;
+      if (pos == len && !follow_last) break;
+
       char pfx[LINUX_MNT_PATH_MAX];
       if (pos >= (int)sizeof(pfx)) return -ENAMETOOLONG;
       for (int k = 0; k < pos; k++) pfx[k] = ns_path[k];
@@ -3415,7 +3424,8 @@ static int ns_walk_mnt_intermediate_symlinks(int mnt_id, char *ns_path,
           (mnt_id >= 0 && mnt_id < LINUX_NS_MAX_MNT) ? g_mnt_ns[mnt_id] : 0;
       const struct lns_mnt_ent *ent = 0;
       int r = lns_mnt_resolve(m, pfx, htmp, sizeof(htmp), &ent);
-      if (r != 0 || (ent && (ent->is_proc || ent->is_file_bind))) skip = 1;
+      if (r != 0 || (ent && (ent->is_proc || (pos < len && ent->is_file_bind))))
+        skip = 1;
       spinlock_release(&g_ns_lock);
       if (skip) continue;
 
@@ -3446,16 +3456,25 @@ static int ns_walk_mnt_intermediate_symlinks(int mnt_id, char *ns_path,
       if (rc != 0) return rc;
 
       char next_ns[LINUX_MNT_PATH_MAX];
-      rc = lns_join_and_clean(mid_ns, ns_path + pos + 1, next_ns,
-                              sizeof(next_ns));
-      if (rc != 0) return rc;
+      if (pos < len && ns_path[pos + 1] != '\0') {
+        rc = lns_join_and_clean(mid_ns, ns_path + pos + 1, next_ns,
+                                sizeof(next_ns));
+        if (rc != 0) return rc;
+      } else {
+        if (ns_strlen(mid_ns) >= (int)sizeof(next_ns)) return -ENAMETOOLONG;
+        ns_strcpy(next_ns, sizeof(next_ns), mid_ns);
+      }
       if (ns_strlen(next_ns) >= cap) return -ENAMETOOLONG;
       ns_strcpy(ns_path, cap, next_ns);
       replaced = 1;
       break;
     }
     if (!replaced) break;
+    if (lns_path_inside("/proc", ns_path) || lns_path_inside("/sys", ns_path)) {
+      return 0;
+    }
   }
+  if (hop >= 40) return -ELOOP;
   return 0;
 }
 
@@ -3552,7 +3571,8 @@ int linux_ns_resolve_path_mnt(struct process *p, int dirfd,
   }
 
   if (mnt_mod) {
-    r = ns_walk_mnt_intermediate_symlinks(mnt_id, ns_path, sizeof(ns_path));
+    r = ns_walk_mnt_symlinks(mnt_id, ns_path, sizeof(ns_path),
+                             follow_magic >= LNS_FOLLOW_SYMLINKS);
     if (r != 0) return r;
   }
   spinlock_acquire(&g_ns_lock);
@@ -4859,7 +4879,7 @@ static int ns_resolve_mnt_arg(struct process *p, int dirfd, const char *arg,
   int r = linux_ns_resolve_fd_subpath_base(p, dirfd, arg, ns_out, ns_cap,
                                            &expanded);
   if (r != 0) return r;
-  r = ns_walk_mnt_intermediate_symlinks(mnt_id, ns_out, ns_cap);
+  r = ns_walk_mnt_symlinks(mnt_id, ns_out, ns_cap, 0);
   if (r != 0) return r;
   spinlock_acquire(&g_ns_lock);
   const struct lns_mnt_ns *m =

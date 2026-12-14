@@ -331,6 +331,7 @@ int linux_ns_net_check_peer(struct process *p, int proto, int is_v6,
                             uint16_t port_host);
 
 /* Chroot & mount-ns helpers (called by compat path handlers & VFS). */
+#define LNS_FOLLOW_SYMLINKS 2
 int linux_ns_has_chroot(struct process *p);
 int linux_ns_has_real_chroot(struct process *p);
 int linux_ns_get_chroot(struct process *p, char *out, int cap);
