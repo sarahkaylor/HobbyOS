@@ -500,16 +500,15 @@ static int lx_resolve(struct process *p, int dirfd, const char *path,
     int r = file_path_of(process_group(p), dirfd, abs, VFS_PATH_MAX);
     return r == -EBADF ? -EBADF : (r != 0 ? -ENOENT : 0);
   }
+  int follow_m = (flags & L_AT_SYMLINK_NOFOLLOW) ? 0 : LNS_FOLLOW_SYMLINKS;
   if (linux_ns_has_chroot(p))
-    return linux_ns_resolve_path_ex(
-        p, dirfd, path,
-        (flags & L_AT_SYMLINK_NOFOLLOW) ? 1 : LNS_FOLLOW_SYMLINKS, abs,
-        VFS_PATH_MAX);
+    return linux_ns_resolve_path_ex(p, dirfd, path, follow_m, abs,
+                                    VFS_PATH_MAX);
   {
     char exp[VFS_PATH_MAX];
     int expanded = 0;
-    int fr = linux_ns_resolve_fd_subpath_base(p, dirfd, path, exp, sizeof exp,
-                                              &expanded);
+    int fr = linux_ns_resolve_fd_subpath_base_ex(p, dirfd, path, follow_m, exp,
+                                                 sizeof exp, &expanded);
     if (fr != 0) return fr;
     if (expanded > 0)
       return vfs_abs_path(exp, abs, VFS_PATH_MAX) == 0 ? 0 : -ENAMETOOLONG;
@@ -540,8 +539,8 @@ static int lx_resolve(struct process *p, int dirfd, const char *path,
   if (rc != 0) return rc;
   /* Follow /proc/self/exe (Chrome LaunchProcess execvp("/proc/self/exe", ...)
      for the Network Service & GPU process!). */
-  if (abs[0] == '/' && abs[1] == 'p' && abs[2] == 'r' && abs[3] == 'o' &&
-      abs[4] == 'c' && abs[5] == '/') {
+  if (!(flags & L_AT_SYMLINK_NOFOLLOW) && abs[0] == '/' && abs[1] == 'p' &&
+      abs[2] == 'r' && abs[3] == 'o' && abs[4] == 'c' && abs[5] == '/') {
     static const char self_exe[] = "/proc/self/exe";
     int match = 1;
     for (int i = 0; self_exe[i] || abs[i]; i++) {

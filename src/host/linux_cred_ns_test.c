@@ -733,6 +733,52 @@ static void test_mnt_ns_bwrap_and_ro(void) {
                                      &has_sub, &msub),
            0, "NEG: /proc/self/ns/mnt not magic root/cwd");
 
+  CHECK_EQ(lns_parse_proc_magic_link("/proc/self/exe", &mvpid, &is_root,
+                                     &has_sub, &msub),
+           1, "parse /proc/self/exe");
+  CHECK_EQ(mvpid, 0, "/proc/self/exe vpid == 0");
+  CHECK_EQ(is_root, 2, "/proc/self/exe is_root == 2 (exe)");
+  CHECK_EQ(has_sub, 0, "/proc/self/exe has_sub == 0");
+
+  CHECK_EQ(lns_parse_proc_magic_link("/proc/thread-self/exe", &mvpid, &is_root,
+                                     &has_sub, &msub),
+           1, "parse /proc/thread-self/exe");
+  CHECK_EQ(mvpid, 0, "/proc/thread-self/exe vpid == 0");
+  CHECK_EQ(is_root, 2, "/proc/thread-self/exe is_root == 2");
+  CHECK_EQ(has_sub, 0, "/proc/thread-self/exe has_sub == 0");
+
+  CHECK_EQ(lns_parse_proc_magic_link("/proc/thread-self/root/usr/bin", &mvpid,
+                                     &is_root, &has_sub, &msub),
+           1, "parse /proc/thread-self/root/usr/bin");
+  CHECK_EQ(mvpid, 0, "thread-self root vpid == 0");
+  CHECK_EQ(is_root, 1, "thread-self root is_root == 1");
+  CHECK_EQ(has_sub, 1, "thread-self root has_sub == 1");
+  CHECK_EQ(strcmp(msub, "usr/bin"), 0, "thread-self root sub == usr/bin");
+
+  CHECK_EQ(lns_parse_proc_magic_link("/proc/thread-self/cwd", &mvpid, &is_root,
+                                     &has_sub, &msub),
+           1, "parse /proc/thread-self/cwd");
+  CHECK_EQ(mvpid, 0, "thread-self cwd vpid == 0");
+  CHECK_EQ(is_root, 0, "thread-self cwd is_root == 0");
+  CHECK_EQ(has_sub, 0, "thread-self cwd has_sub == 0");
+
+  CHECK_EQ(lns_parse_proc_magic_link("/proc/42/exe", &mvpid, &is_root,
+                                     &has_sub, &msub),
+           1, "parse /proc/42/exe");
+  CHECK_EQ(mvpid, 42, "/proc/42/exe vpid == 42");
+  CHECK_EQ(is_root, 2, "/proc/42/exe is_root == 2");
+  CHECK_EQ(has_sub, 0, "/proc/42/exe has_sub == 0");
+
+  CHECK_EQ(lns_parse_proc_magic_link("/proc/self/exe/sub", &mvpid, &is_root,
+                                     &has_sub, &msub),
+           1, "parse /proc/self/exe/sub (has_sub caught by expander)");
+  CHECK_EQ(is_root, 2, "/proc/self/exe/sub is_root == 2");
+  CHECK_EQ(has_sub, 1, "/proc/self/exe/sub has_sub == 1");
+
+  CHECK_EQ(lns_parse_proc_magic_link("/proc/self/exes", &mvpid, &is_root,
+                                     &has_sub, &msub),
+           0, "NEG: /proc/self/exes rejected");
+
   CHECK_EQ(lns_parse_fd_subpath("/proc/self/fd/20/lib/x86_64-linux-gnu/vdpau",
                                 42, &pfd, &sub),
            1, "parse capsule-capture-libs /proc/self/fd/20/lib/... path");
@@ -869,6 +915,10 @@ static void test_mnt_ns_bwrap_and_ro(void) {
     CHECK_EQ(lns_mnt_mount(&ns4, 4, cwd4, "/pv-rt/usr", "/newroot/usr", "",
                            L_MS_BIND | L_MS_REC, 0, 0, 0, 0),
              0, "pv-interp: bind /pv-rt/usr -> /newroot/usr");
+    CHECK_EQ(lns_mnt_mount(&ns4, 4, cwd4, "/host/cef/steamwebhelper",
+                           "/newroot/app/steamwebhelper", "", L_MS_BIND, 1, 0,
+                           0, 0),
+             0, "pv-exe: file-bind host exe to /newroot/app/steamwebhelper");
     CHECK_EQ(lns_mnt_pivot_root(&ns4, cwd4, sizeof(cwd4), "/newroot",
                                 "/newroot/oldroot", 1),
              0, "pv-interp: pivot_root");
@@ -887,6 +937,17 @@ static void test_mnt_ns_bwrap_and_ro(void) {
              "pv-interp: resolve /run/host/lib64/ld.so -> host /lib64/ld.so");
     CHECK_EQ(strcmp(host4, "/lib64/ld-linux-x86-64.so.2"), 0,
              "pv-interp: final host path is /lib64/ld-linux-x86-64.so.2");
+
+    /* Reverse host exe path back to container path for readlink(/proc/self/exe) */
+    char rev4[256];
+    CHECK_EQ(lns_mnt_reverse(&ns4, "/host/cef/steamwebhelper", rev4, sizeof(rev4)),
+             0, "pv-exe: reverse host exe path inside mnt_ns");
+    CHECK_EQ(strcmp(rev4, "/app/steamwebhelper"), 0,
+             "pv-exe: reversed exe path is /app/steamwebhelper");
+    CHECK_EQ(lns_mnt_resolve(&ns4, rev4, host4, sizeof(host4), &ent4), 0,
+             "pv-exe: resolve /app/steamwebhelper -> host path");
+    CHECK_EQ(strcmp(host4, "/host/cef/steamwebhelper"), 0,
+             "pv-exe: resolved host path matches /host/cef/steamwebhelper");
     lns_mnt_ns_destroy(&ns4);
   }
   lns_mnt_ns_destroy(&root_ns);

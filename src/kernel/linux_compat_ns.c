@@ -678,7 +678,7 @@ int lns_parse_proc_magic_link(const char *path, int *vpid_out,
   if (!ns_prefix(path, "/proc/", &r)) return 0;
   while (*r == '/') r++;
   int vpid = 0;
-  if (ns_prefix(r, "self/", &r)) {
+  if (ns_prefix(r, "self/", &r) || ns_prefix(r, "thread-self/", &r)) {
     vpid = 0;
   } else if (r[0] >= '1' && r[0] <= '9') {
     unsigned pid = 0;
@@ -698,6 +698,8 @@ int lns_parse_proc_magic_link(const char *path, int *vpid_out,
     is_root = 1;
   } else if (ns_prefix(r, "cwd", &r) && (*r == '\0' || *r == '/')) {
     is_root = 0;
+  } else if (ns_prefix(r, "exe", &r) && (*r == '\0' || *r == '/')) {
+    is_root = 2;
   } else {
     return 0;
   }
@@ -3183,12 +3185,22 @@ static int ns_expand_proc_magic(struct process *p, int follow_magic,
     return -ENOENT;
   }
 
+  struct process *tp_grp = process_group(tp);
+  if (is_root == 2) {
+    if (has_sub) return -ENOTDIR;
+    const char *ep =
+        (tp_grp && tp_grp->exe_path[0] == '/') ? tp_grp->exe_path : 0;
+    if (!ep) return -ENOENT;
+    if (ns_strlen(ep) >= cap) return -ENAMETOOLONG;
+    ns_strcpy(out, cap, ep);
+    return 2;
+  }
+
   int tp_mnt_id = 0, tp_mnt_mod = 0, tp_chroot_id = 0;
   char tp_root[LINUX_NS_PATH_MAX];
   char tp_ns_cwd[LINUX_MNT_PATH_MAX];
   ns_snapshot_task_paths(tp, &tp_mnt_id, &tp_mnt_mod, &tp_chroot_id, tp_root,
                          sizeof(tp_root), tp_ns_cwd, sizeof(tp_ns_cwd));
-  struct process *tp_grp = process_group(tp);
   const char *tp_host_cwd =
       (tp_grp && tp_grp->cwd[0] == '/') ? tp_grp->cwd : "/";
   const char *tp_base =
@@ -3574,6 +3586,23 @@ int linux_ns_resolve_path_mnt(struct process *p, int dirfd,
     r = ns_walk_mnt_symlinks(mnt_id, ns_path, sizeof(ns_path),
                              follow_magic >= LNS_FOLLOW_SYMLINKS);
     if (r != 0) return r;
+    if (follow_magic && ns_prefix(ns_path, "/proc/", 0)) {
+      char magic_buf[LINUX_NS_PATH_MAX];
+      int er = ns_expand_proc_magic(p, follow_magic, mnt_id, chroot_id, ns_path,
+                                    magic_buf, sizeof(magic_buf));
+      if (er < 0) return er;
+      if (er == 2) {
+        if (ns_strlen(magic_buf) >= cap) return -ENAMETOOLONG;
+        ns_strcpy(host_abs, cap, magic_buf);
+        return 0;
+      }
+      if (er == 1) {
+        ns_strcpy(ns_path, sizeof(ns_path), magic_buf);
+        r = ns_walk_mnt_symlinks(mnt_id, ns_path, sizeof(ns_path),
+                                 follow_magic >= LNS_FOLLOW_SYMLINKS);
+        if (r != 0) return r;
+      }
+    }
   }
   spinlock_acquire(&g_ns_lock);
   const struct lns_mnt_ns *m =

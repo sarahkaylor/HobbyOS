@@ -556,22 +556,32 @@ static int l_readlink_target(struct process *p, const char *path, char *out,
     int n = l_dec(buf, (unsigned)(p ? linux_ns_getpid(p) : 0));
     buf[n] = '\0';
     src = buf;
-  } else if (l_streq(path, "/proc/self/exe")) {
+  } else if (l_streq(path, "/proc/self/exe") ||
+             l_streq(path, "/proc/thread-self/exe")) {
     /* The loaded executable's path (absolute at load time).  Fall back to the
-       display name for a process that predates the field / a kernel thread. */
-    src = (g && g->exe_path[0]) ? g->exe_path : (p ? p->name : "/");
-    if (src[0] != '/') {
+       display name for a process that predates the field / a kernel thread.
+       Reverse container chroot/mnt_ns mounts so readlink(/proc/self/exe)
+       returns the container-visible path (e.g. for CEF re-exec & resources). */
+    const char *raw_exe =
+        (g && g->exe_path[0]) ? g->exe_path : (p ? p->name : "/");
+    char norm_exe[VFS_PATH_MAX];
+    if (raw_exe[0] != '/') {
       uint64_t n = 0;
-      buf[n++] = '/';
-      for (int i = 0; src[i] && n < sizeof buf - 1; i++) buf[n++] = src[i];
-      buf[n] = '\0';
-      src = buf;
+      norm_exe[n++] = '/';
+      for (int i = 0; raw_exe[i] && n < sizeof norm_exe - 1; i++)
+        norm_exe[n++] = raw_exe[i];
+      norm_exe[n] = '\0';
+      raw_exe = norm_exe;
     }
-  } else if (l_streq(path, "/proc/self/cwd")) {
+    (void)linux_ns_strip_chroot(p, raw_exe, buf, (int)sizeof buf);
+    src = buf;
+  } else if (l_streq(path, "/proc/self/cwd") ||
+             l_streq(path, "/proc/thread-self/cwd")) {
     const char *raw_cwd = (g && g->cwd[0]) ? g->cwd : "/";
     (void)linux_ns_strip_chroot(p, raw_cwd, buf, (int)sizeof buf);
     src = buf;
-  } else if (l_streq(path, "/proc/self/root")) {
+  } else if (l_streq(path, "/proc/self/root") ||
+             l_streq(path, "/proc/thread-self/root")) {
     (void)linux_ns_proc_root_target(p, g ? g : p, buf, (int)sizeof buf);
     src = buf;
   } else if (l_self_fd_path(path, &fd)) {
@@ -597,7 +607,19 @@ static int l_readlink_target(struct process *p, const char *path, char *out,
       if (tp && tp->state != PROC_STATE_FREE) {
         struct process *tg = process_group(tp);
         if (l_streq(q, "/exe")) {
-          src = (tg && tg->exe_path[0]) ? tg->exe_path : tp->name;
+          const char *raw_exe =
+              (tg && tg->exe_path[0]) ? tg->exe_path : tp->name;
+          char norm_exe[VFS_PATH_MAX];
+          if (raw_exe[0] != '/') {
+            uint64_t n = 0;
+            norm_exe[n++] = '/';
+            for (int i = 0; raw_exe[i] && n < sizeof norm_exe - 1; i++)
+              norm_exe[n++] = raw_exe[i];
+            norm_exe[n] = '\0';
+            raw_exe = norm_exe;
+          }
+          (void)linux_ns_strip_chroot(p, raw_exe, buf, (int)sizeof buf);
+          src = buf;
         } else if (l_streq(q, "/cwd")) {
           const char *rcwd = (tg && tg->cwd[0]) ? tg->cwd : "/";
           (void)linux_ns_strip_chroot(p, rcwd, buf, (int)sizeof buf);

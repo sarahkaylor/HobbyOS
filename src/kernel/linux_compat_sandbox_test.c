@@ -1047,6 +1047,157 @@ static void test_sandbox_fifo_kernel(void) {
   tests_run++;
 }
 
+__attribute__((noinline))
+static void test_sandbox_proc_exe_kernel(void) {
+  extern void set_exe_path(struct process *p, const char *path);
+  int old_pid = cpu_current_pids[0];
+  int rpid = process_create();
+  int cpid = process_create();
+  ASSERT(rpid > 0 && cpid > 0);
+  struct process *rp = process_get_pcb(rpid);
+  struct process *cp = process_get_pcb(cpid);
+  ASSERT(rp && cp);
+  rp->is_kernel_process = 1;
+  cp->is_kernel_process = 1;
+  rp->state = PROC_STATE_RUNNING;
+  cp->state = PROC_STATE_RUNNING;
+  cp->parent_pid = rpid;
+  rp->abi_flags |= PROC_FLAG_LINUX_ABI;
+  cp->abi_flags |= PROC_FLAG_LINUX_ABI;
+  linux_ns_slot_reset(rp);
+  linux_ns_slot_reset(cp);
+
+  /* Prepare host executable + symlink inside tmpfs */
+  EXPECT_EQ(tmpfs_mkdir("/tmp/.sb_exe_host", 0755), 0);
+  EXPECT_EQ(tmpfs_mkdir("/tmp/.sb_exe_host/bin", 0755), 0);
+  set_current_process_pid(0, rpid);
+  int hfd = file_open(rp, "/tmp/.sb_exe_host/bin/steamwebhelper", 0x40 | 2);
+  EXPECT_EQ(hfd >= 0 ? 0 : hfd, 0);
+  if (hfd >= 0) file_close(rp, hfd);
+  EXPECT_EQ(tmpfs_symlink("/proc/self/exe", "/tmp/.sb_exe_host/bin/self_reexec"),
+            0);
+  (void)tmpfs_mkdir("/tmp/.sb_exe_nr", 0755);
+  (void)tmpfs_mkdir("/tmp/.sb_exe_nr/app", 0755);
+  (void)tmpfs_mkdir("/tmp/.sb_exe_nr/proc", 0755);
+  (void)tmpfs_mkdir("/tmp/.sb_exe_nr/oldroot", 0755);
+
+  set_exe_path(rp, "/tmp/.sb_exe_host/bin/host_parent");
+  EXPECT_EQ(linux_ns_on_fork_flags(rp, cp, L_NS_CLONE_NEWNS | L_NS_CLONE_NEWPID),
+            0);
+  EXPECT_EQ(linux_ns_getpid(cp), 1);
+  set_exe_path(cp, "/tmp/.sb_exe_host/bin/steamwebhelper");
+
+  EXPECT_EQ(linux_ns_mnt_mount_k(cp, "tmpfs", "/tmp/.sb_exe_nr", "tmpfs", 0), 0);
+  EXPECT_EQ(linux_ns_mnt_mount_k(cp, "/tmp/.sb_exe_host/bin",
+                                 "/tmp/.sb_exe_nr/app", "",
+                                 L_MS_BIND | L_MS_REC),
+            0);
+  EXPECT_EQ(linux_ns_mnt_mount_k(cp, "proc", "/tmp/.sb_exe_nr/proc", "proc", 0),
+            0);
+  EXPECT_EQ(linux_ns_mnt_pivot_k(cp, "/tmp/.sb_exe_nr",
+                                 "/tmp/.sb_exe_nr/oldroot"),
+            0);
+  EXPECT_EQ(linux_ns_mnt_umount_k(cp, "/oldroot", L_MNT_DETACH), 0);
+  EXPECT_EQ(linux_ns_has_chroot(cp), 1);
+
+  set_current_process_pid(0, cpid);
+  char outp[VFS_PATH_MAX];
+
+  /* Follow /proc/{self,thread-self,<vpid>}/exe inside bwrap container */
+  EXPECT_EQ(linux_ns_resolve_path_ex(cp, L_AT_FDCWD, "/proc/self/exe",
+                                     LNS_FOLLOW_SYMLINKS, outp, sizeof(outp)),
+            0);
+  ASSERT(sb_strstr(outp, "/tmp/.sb_exe_host/bin/steamwebhelper"));
+
+  EXPECT_EQ(linux_ns_resolve_path_ex(cp, L_AT_FDCWD, "/proc/thread-self/exe",
+                                     LNS_FOLLOW_SYMLINKS, outp, sizeof(outp)),
+            0);
+  ASSERT(sb_strstr(outp, "/tmp/.sb_exe_host/bin/steamwebhelper"));
+
+  EXPECT_EQ(linux_ns_resolve_path_ex(cp, L_AT_FDCWD, "/proc/1/exe",
+                                     LNS_FOLLOW_SYMLINKS, outp, sizeof(outp)),
+            0);
+  ASSERT(sb_strstr(outp, "/tmp/.sb_exe_host/bin/steamwebhelper"));
+
+  /* Symlink inside container pointing to /proc/self/exe also resolves */
+  EXPECT_EQ(linux_ns_resolve_path_ex(cp, L_AT_FDCWD, "/app/self_reexec",
+                                     LNS_FOLLOW_SYMLINKS, outp, sizeof(outp)),
+            0);
+  ASSERT(sb_strstr(outp, "/tmp/.sb_exe_host/bin/steamwebhelper"));
+
+  /* Dirfd-relative "self/exe" & "thread-self/exe" under /proc dirfd */
+  int pfd = file_open(cp, "/proc", 0x10000 /* O_DIRECTORY */);
+  ASSERT(pfd >= 0);
+  EXPECT_EQ(linux_ns_resolve_path_ex(cp, pfd, "self/exe", LNS_FOLLOW_SYMLINKS,
+                                     outp, sizeof(outp)),
+            0);
+  ASSERT(sb_strstr(outp, "/tmp/.sb_exe_host/bin/steamwebhelper"));
+  EXPECT_EQ(linux_ns_resolve_path_ex(cp, pfd, "thread-self/exe",
+                                     LNS_FOLLOW_SYMLINKS, outp, sizeof(outp)),
+            0);
+  ASSERT(sb_strstr(outp, "/tmp/.sb_exe_host/bin/steamwebhelper"));
+  file_close(cp, pfd);
+
+  /* readlink/lstat/O_NOFOLLOW mode leaves /proc/.../exe unexpanded */
+  EXPECT_EQ(linux_ns_resolve_path_ex(cp, L_AT_FDCWD, "/proc/self/exe", 0, outp,
+                                     sizeof(outp)),
+            0);
+  ASSERT(sb_strstr(outp, "/proc/self/exe"));
+  EXPECT_EQ(linux_ns_resolve_path_ex(cp, L_AT_FDCWD, "/proc/thread-self/exe", 0,
+                                     outp, sizeof(outp)),
+            0);
+  ASSERT(sb_strstr(outp, "/proc/thread-self/exe"));
+
+  /* Subpath under magic exe link yields -ENOTDIR */
+  EXPECT_EQ(linux_ns_resolve_path_ex(cp, L_AT_FDCWD, "/proc/self/exe/sub",
+                                     LNS_FOLLOW_SYMLINKS, outp, sizeof(outp)),
+            -ENOTDIR);
+  EXPECT_EQ(linux_ns_resolve_path_ex(cp, L_AT_FDCWD, "/proc/self/exe/sub", 0,
+                                     outp, sizeof(outp)),
+            -ENOTDIR);
+
+  /* Container-path reversal via linux_ns_strip_chroot -> "/app/steamwebhelper" */
+  EXPECT_EQ(linux_ns_strip_chroot(cp, "/tmp/.sb_exe_host/bin/steamwebhelper",
+                                  outp, sizeof(outp)),
+            0);
+  EXPECT_EQ(outp[0], '/');
+  ASSERT(sb_strstr(outp, "/app/steamwebhelper"));
+
+  /* Non-chrooted host process fd_subpath_base_ex handles thread-self & self */
+  int exp = 0;
+  EXPECT_EQ(linux_ns_resolve_fd_subpath_base_ex(rp, L_AT_FDCWD,
+                                                "/proc/thread-self/exe",
+                                                LNS_FOLLOW_SYMLINKS, outp,
+                                                sizeof(outp), &exp),
+            0);
+  EXPECT_EQ(exp, 2);
+  ASSERT(sb_strstr(outp, "/tmp/.sb_exe_host/bin/host_parent"));
+  exp = -1;
+  EXPECT_EQ(linux_ns_resolve_fd_subpath_base_ex(rp, L_AT_FDCWD,
+                                                "/proc/self/exe", 0, outp,
+                                                sizeof(outp), &exp),
+            0);
+  EXPECT_EQ(exp, 0);
+
+  set_current_process_pid(0, old_pid);
+  linux_ns_on_exit(cp);
+  linux_ns_on_exit(rp);
+  linux_ns_slot_reset(cp);
+  linux_ns_slot_reset(rp);
+  cp->state = PROC_STATE_FREE;
+  rp->state = PROC_STATE_FREE;
+
+  (void)tmpfs_unlink("/tmp/.sb_exe_host/bin/self_reexec");
+  (void)tmpfs_unlink("/tmp/.sb_exe_host/bin/steamwebhelper");
+  (void)tmpfs_rmdir("/tmp/.sb_exe_host/bin");
+  (void)tmpfs_rmdir("/tmp/.sb_exe_host");
+  (void)tmpfs_rmdir("/tmp/.sb_exe_nr/oldroot");
+  (void)tmpfs_rmdir("/tmp/.sb_exe_nr/proc");
+  (void)tmpfs_rmdir("/tmp/.sb_exe_nr/app");
+  (void)tmpfs_rmdir("/tmp/.sb_exe_nr");
+  tests_run++;
+}
+
 void linux_compat_sandbox_test_suite(void) {
   uart_puts("[UNIT] linux_compat_sandbox_test_suite\n");
   test_sandbox_cred_kernel();
@@ -1054,6 +1205,7 @@ void linux_compat_sandbox_test_suite(void) {
   test_sandbox_seccomp_kernel_and_frame_leak();
   test_sandbox_mnt_ns_kernel();
   test_sandbox_fifo_kernel();
+  test_sandbox_proc_exe_kernel();
 }
 
 #endif /* KERNEL_MODE_UNIT_TEST */
