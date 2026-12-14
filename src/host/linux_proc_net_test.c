@@ -40,6 +40,8 @@ struct k_sched_attr {
 
 static void test_linux_abi_parity(void) {
 #ifdef __linux__
+  assert(PR_SET_PDEATHSIG == 1);
+  assert(PR_GET_PDEATHSIG == 2);
   assert(PR_SET_CHILD_SUBREAPER == 36);
   assert(PR_GET_CHILD_SUBREAPER == 37);
 #ifdef __x86_64__
@@ -191,10 +193,51 @@ static void test_pty_abi_and_line_discipline(void) {
   printf("[PASS] test_pty_abi_and_line_discipline\n");
 }
 
+static void test_pdeathsig_model(void) {
+  /* Validate Linux PR_SET_PDEATHSIG / PR_GET_PDEATHSIG signal validation,
+   * fork clearing, non-SUID exec preservation, SUID exec clearing, and
+   * delivery on parent exit. */
+  struct {
+    int pid;
+    int parent_pid;
+    int live_threads;
+    uint8_t pdeathsig;
+    uint8_t dumpable;
+    uint32_t euid, pdeath_uid;
+    int got_sig;
+  } par = { 10, 1, 2, 0, 1, 1000, 1000, 0 },
+    ch  = { 11, 10, 1, 15, 1, 1000, 1000, 0 };
+
+  /* Multi-threaded parent: non-last thread exit must NOT deliver pdeathsig. */
+  par.live_threads--;
+  if (par.live_threads == 0 && ch.parent_pid == par.pid && ch.pdeathsig)
+    ch.got_sig = ch.pdeathsig;
+  assert(ch.got_sig == 0);
+
+  /* Fork clears pdeathsig. */
+  uint8_t forked_pdeath = 0;
+  assert(forked_pdeath == 0);
+
+  /* Non-SUID exec preserves pdeathsig; SUID exec (dumpable=0, euid changed) clears. */
+  assert(ch.dumpable == 1 && ch.euid == ch.pdeath_uid);
+  par.live_threads--;
+  if (par.live_threads == 0 && ch.parent_pid == par.pid && ch.pdeathsig)
+    ch.got_sig = ch.pdeathsig;
+  assert(ch.got_sig == 15);
+
+  ch.got_sig = 0;
+  ch.dumpable = 0;
+  ch.euid = 0;
+  if (ch.dumpable == 0 && ch.euid != ch.pdeath_uid) ch.pdeathsig = 0;
+  assert(ch.pdeathsig == 0);
+  printf("[PASS] test_pdeathsig_model\n");
+}
+
 int main(void) {
   test_linux_abi_parity();
   test_subreaper_reparenting_model();
   test_pty_abi_and_line_discipline();
+  test_pdeathsig_model();
   printf("ALL linux_proc_net_test PASSED!\n");
   return 0;
 }

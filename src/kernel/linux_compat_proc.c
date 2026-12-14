@@ -1550,6 +1550,17 @@ static struct process *l_pcb_of(struct process *p, int pid, int *err) {
 #define L_PR_GET_CHILD_SUBREAPER 37
 #endif
 
+int linux_compat_pdeathsig_allowed(struct process *ch) {
+  if (!ch || !ch->pdeathsig) return 0;
+  struct linux_cred snap;
+  if (linux_cred_get_snapshot(ch, &snap) == 0 && snap.dumpable == 0 &&
+      (snap.euid != ch->pdeathsig_uid || snap.egid != ch->pdeathsig_gid)) {
+    ch->pdeathsig = 0;
+    return 0;
+  }
+  return 1;
+}
+
 static int l_proc_prctl(struct process *p, struct trap_frame *tf) {
   int op = (int)l_argi(tf, 0);
   uint64_t a2 = l_arg(tf, 1);
@@ -1596,11 +1607,28 @@ static int l_proc_prctl(struct process *p, struct trap_frame *tf) {
     return l_ret(tf, 0);
   case L_PR_GET_DUMPABLE:
     return l_ret(tf, 1);
-  case L_PR_SET_PDEATHSIG:
-    return l_ret(tf, (int)l_argi(tf, 1) == 0 ? 0 : -ENOSYS);
+  case L_PR_SET_PDEATHSIG: {
+      uint64_t sig = l_arg(tf, 1);
+      if (sig > 64ULL) return l_ret(tf, -EINVAL);
+      struct process *grp = process_group(p);
+      if (!grp) return l_ret(tf, -ESRCH);
+      grp->pdeathsig = (uint8_t)sig;
+      if (sig != 0) {
+        struct linux_cred snap;
+        if (linux_cred_get_snapshot(grp, &snap) == 0) {
+          grp->pdeathsig_uid = snap.euid;
+          grp->pdeathsig_gid = snap.egid;
+        }
+      }
+      return l_ret(tf, 0);
+    }
   case L_PR_GET_PDEATHSIG: {
-      int zero = 0;
-      if (l_copy_to_user(p, a2, &zero, sizeof zero) != 0)
+      if (!a2) return l_ret(tf, -EFAULT);
+      struct process *grp = process_group(p);
+      if (!grp) return l_ret(tf, -ESRCH);
+      (void)linux_compat_pdeathsig_allowed(grp);
+      int sig = (int)grp->pdeathsig;
+      if (l_copy_to_user(p, a2, &sig, sizeof sig) != 0)
         return l_ret(tf, -EFAULT);
       return l_ret(tf, 0);
     }
@@ -2632,6 +2660,79 @@ void c0_syscalls_test_suite(void) {
     struct addr_space *pas = par->as;
     par->as = 0;
     vm_as_teardown(pas);
+  }
+
+  /* 6. PR_SET_PDEATHSIG / PR_GET_PDEATHSIG validation, exec/fork rules, and delivery. */
+  {
+    par->as = vm_as_create((uint64_t)parent_pid);
+    ASSERT(par->as != 0);
+    int64_t ubuf = vm_mmap(par, 0, 4096, VM_PROT_READ | VM_PROT_WRITE,
+                           VM_MAP_PRIVATE | VM_MAP_ANONYMOUS, -1, 0);
+    ASSERT(ubuf > 0);
+    struct trap_frame ptf;
+    l_zero(&ptf, sizeof ptf);
+
+    /* Invalid signal numbers -> -EINVAL. */
+    l_proc_set_arg(&ptf, 0, L_PR_SET_PDEATHSIG);
+    l_proc_set_arg(&ptf, 1, 65ULL);
+    EXPECT_EQ(l_proc_prctl(par, &ptf), 1);
+    EXPECT_EQ((int64_t)ptf.regs[0], -EINVAL);
+
+    l_proc_set_arg(&ptf, 0, L_PR_SET_PDEATHSIG);
+    l_proc_set_arg(&ptf, 1, (uint64_t)(int64_t)-1);
+    EXPECT_EQ(l_proc_prctl(par, &ptf), 1);
+    EXPECT_EQ((int64_t)ptf.regs[0], -EINVAL);
+
+    /* Set SIGTERM (15), get returns 15, NULL EFAULT, set 0 clears to 0. */
+    l_proc_set_arg(&ptf, 0, L_PR_SET_PDEATHSIG);
+    l_proc_set_arg(&ptf, 1, (uint64_t)HO_SIGTERM);
+    EXPECT_EQ(l_proc_prctl(par, &ptf), 1);
+    EXPECT_EQ((int64_t)ptf.regs[0], 0);
+
+    int got_pd = -1;
+    l_proc_set_arg(&ptf, 0, L_PR_GET_PDEATHSIG);
+    l_proc_set_arg(&ptf, 1, (uint64_t)ubuf);
+    EXPECT_EQ(l_proc_prctl(par, &ptf), 1);
+    EXPECT_EQ((int64_t)ptf.regs[0], 0);
+    EXPECT_EQ(l_copy_from_user(par, &got_pd, (uint64_t)ubuf, sizeof got_pd), 0);
+    EXPECT_EQ(got_pd, HO_SIGTERM);
+
+    l_proc_set_arg(&ptf, 0, L_PR_GET_PDEATHSIG);
+    l_proc_set_arg(&ptf, 1, 0);
+    EXPECT_EQ(l_proc_prctl(par, &ptf), 1);
+    EXPECT_EQ((int64_t)ptf.regs[0], -EFAULT);
+
+    l_proc_set_arg(&ptf, 0, L_PR_SET_PDEATHSIG);
+    l_proc_set_arg(&ptf, 1, 0);
+    EXPECT_EQ(l_proc_prctl(par, &ptf), 1);
+    EXPECT_EQ((int64_t)ptf.regs[0], 0);
+    EXPECT_EQ((int)par->pdeathsig, 0);
+
+    /* Delivery on parent death: p_die -> pd_ch (pdeathsig=SIGTERM) -> killed on p_die exit. */
+    int pd_par_pid = process_create();
+    int pd_ch_pid = process_create();
+    ASSERT(pd_par_pid > 0 && pd_ch_pid > 0);
+    struct process *pd_par = process_get_pcb(pd_par_pid);
+    struct process *pd_ch = process_get_pcb(pd_ch_pid);
+    pd_par->parent_pid = parent_pid;
+    pd_par->state = PROC_STATE_BLOCKED;
+    pd_ch->parent_pid = pd_par_pid;
+    pd_ch->state = PROC_STATE_BLOCKED;
+    pd_ch->abi_flags |= PROC_FLAG_LINUX_ABI;
+    pd_ch->pdeathsig = HO_SIGTERM;
+    pd_ch->pdeathsig_uid = 0;
+    pd_ch->pdeathsig_gid = 0;
+    process_kill_group_sig(pd_par, HO_SIGKILL);
+    EXPECT_EQ((int)pd_ch->state, (int)PROC_STATE_EXITED);
+    EXPECT_EQ(pd_ch->exit_status, HO_SIGTERM);
+
+    /* Clean up test slots. */
+    int out_p = 0, out_s = 0;
+    process_waitid_try(par, 1, pd_par_pid, 0, 4, &out_p, &out_s, 0);
+    pd_ch->state = PROC_STATE_FREE;
+    struct addr_space *pas2 = par->as;
+    par->as = 0;
+    vm_as_teardown(pas2);
   }
 
   set_current_process_pid(0, old_pid);

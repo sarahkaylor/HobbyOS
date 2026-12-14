@@ -1678,14 +1678,26 @@ static int find_subreaper_ancestor_locked(struct process *dying) {
 
 /* Reparent orphaned children of `dying` to the nearest living subreaper
    ancestor, or reap already-EXITED zombies (and clear parent_pid on live
-   orphans) when no subreaper exists.  Caller holds proc_lock. */
-static void reparent_orphans_locked(struct process *dying, int from_kill) {
+   orphans) when no subreaper exists.  Also collects live children with armed
+   PR_SET_PDEATHSIG so caller can deliver signals after dropping proc_lock.
+   Caller holds proc_lock. */
+#define PDEATH_BATCH 64
+static void reparent_orphans_locked(struct process *dying, int from_kill,
+                                    int *pd_pids, uint8_t *pd_sigs,
+                                    int pd_cap, int *pd_n) {
   int reaper_pid = find_subreaper_ancestor_locked(dying);
+  if (pd_n) *pd_n = 0;
   for (int i = 1; i < MAX_PROCESSES; i++) {
     struct process *ch = &proc_table[i];
     if (ch->is_thread || ch->state == PROC_STATE_FREE ||
         ch->parent_pid != dying->pid || ch == dying)
       continue;
+    if (ch->state != PROC_STATE_EXITED && ch->state != PROC_STATE_THREAD_DONE &&
+        ch->pdeathsig > 0 && pd_pids && pd_sigs && pd_n && *pd_n < pd_cap) {
+      pd_pids[*pd_n] = ch->pid;
+      pd_sigs[*pd_n] = ch->pdeathsig;
+      (*pd_n)++;
+    }
     if (reaper_pid > 0) {
       ch->parent_pid = reaper_pid;
       if (ch->state == PROC_STATE_EXITED)
@@ -1703,6 +1715,20 @@ static void reparent_orphans_locked(struct process *dying, int from_kill) {
     } else {
       ch->parent_pid = -1;
     }
+  }
+}
+
+static void deliver_pdeathsig_list(const int *pids, const uint8_t *sigs, int n) {
+  extern int linux_compat_pdeathsig_allowed(struct process *ch)
+      __attribute__((weak));
+  for (int i = 0; i < n; i++) {
+    struct process *ch = process_get_pcb(pids[i]);
+    if (!ch || ch->state == PROC_STATE_FREE || ch->state == PROC_STATE_EXITED ||
+        ch->state == PROC_STATE_THREAD_DONE || !ch->pdeathsig)
+      continue;
+    if (linux_compat_pdeathsig_allowed && !linux_compat_pdeathsig_allowed(ch))
+      continue;
+    (void)process_signal(pids[i], (int)sigs[i]);
   }
 }
 
@@ -1760,7 +1786,10 @@ static void group_teardown(struct process *grp, uint64_t code) {
 
   /* Reparent orphaned children to the nearest living subreaper ancestor, or
      reap already-EXITED zombies when no subreaper exists. */
-  reparent_orphans_locked(grp, 0);
+  int pd_pids[PDEATH_BATCH];
+  uint8_t pd_sigs[PDEATH_BATCH];
+  int pd_n = 0;
+  reparent_orphans_locked(grp, 0, pd_pids, pd_sigs, PDEATH_BATCH, &pd_n);
 
   /* Wake a parent blocked in waitpid() and deliver the reap result.  The
      parent's saved context still holds the syscall args (context[0] = the
@@ -1776,6 +1805,7 @@ static void group_teardown(struct process *grp, uint64_t code) {
      switches away -- process_still_running() guards it. */
   proc_reap_parked_locked();
   spinlock_release_irqrestore(&proc_lock, flags);
+  deliver_pdeathsig_list(pd_pids, pd_sigs, pd_n);
   poll_notify(); /* wake pidfd poll/epoll and waitid waiters */
 }
 
@@ -2163,6 +2193,9 @@ static int process_create_internal_ver(int ver) {
   p->oom_score_adj = 0;
   p->oom_killed = 0;
   p->is_subreaper = 0;
+  p->pdeathsig = 0;
+  p->pdeathsig_uid = 0;
+  p->pdeathsig_gid = 0;
   p->live_threads = 1;
   p->tls_base = 0;
   p->gs_base = 0;
@@ -5225,12 +5258,16 @@ void process_kill_group_sig(struct process *p, int sig) {
   p->live_threads = 0;
   /* Reparent orphaned children to nearest living subreaper, or reap dead
      zombies when no subreaper exists. */
-  reparent_orphans_locked(p, 1);
+  int pd_pids[PDEATH_BATCH];
+  uint8_t pd_sigs[PDEATH_BATCH];
+  int pd_n = 0;
+  reparent_orphans_locked(p, 1, pd_pids, pd_sigs, PDEATH_BATCH, &pd_n);
   /* P5 (D9.4/D5.3): run the unified reap delivery so a parent blocked in
      WAIT_CHILD learns of the death immediately -- the confirmed
      third-party-kill wakeup gap this design closes. */
   reap_deliver_locked(p);
   spinlock_release_irqrestore(&proc_lock, flags);
+  deliver_pdeathsig_list(pd_pids, pd_sigs, pd_n);
   poll_notify(); /* wake pidfd poll/epoll and waitid waiters */
 
   /* GB-161: the anchor is EXITED, but a CPU that was running it still claims
@@ -5537,6 +5574,11 @@ struct process *process_exec_become_leader(struct process *grp,
   grp->cpu_affinity = cur->cpu_affinity;
   grp->nice = cur->nice;
   grp->sched_prio = cur->sched_prio;
+  if (cur->pdeathsig) {
+    grp->pdeathsig = cur->pdeathsig;
+    grp->pdeathsig_uid = cur->pdeathsig_uid;
+    grp->pdeathsig_gid = cur->pdeathsig_gid;
+  }
   /* Children the thread forked belong to the group (Linux: the thread
      group is the parent). */
   for (int i = 1; i < MAX_PROCESSES; i++)
@@ -7479,6 +7521,9 @@ static int process_fork_common(struct trap_frame *tf, int mode) {
   child->oom_score_adj = group->oom_score_adj;
   child->oom_killed = 0;
   child->is_subreaper = 0; /* PR_SET_CHILD_SUBREAPER is not inherited by fork */
+  child->pdeathsig = 0;    /* PR_SET_PDEATHSIG is cleared on fork */
+  child->pdeathsig_uid = 0;
+  child->pdeathsig_gid = 0;
 
   for (int i = 0; i < 32; i++) {
     child->name[i] = parent->name[i];
@@ -7609,6 +7654,9 @@ static int process_fork_common(struct trap_frame *tf, int mode) {
   child->oom_score_adj = group->oom_score_adj;
   child->oom_killed = 0;
   child->is_subreaper = 0;
+  child->pdeathsig = 0;
+  child->pdeathsig_uid = 0;
+  child->pdeathsig_gid = 0;
     if ((group->abi_flags & PROC_FLAG_LINUX_ABI) && linux_compat_fork_child)
       linux_compat_fork_child(parent, child);
   }
@@ -10209,6 +10257,9 @@ static struct process *thread_alloc_common(struct process *caller, int *err) {
   t->rq_next = -1;
   t->enqueued_epoch = 0;
   t->is_subreaper = 0;
+  t->pdeathsig = 0;
+  t->pdeathsig_uid = 0;
+  t->pdeathsig_gid = 0;
 
   *err = 0;
   return t;

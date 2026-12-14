@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -317,10 +318,98 @@ static void test_x11_sockets(void) {
         "XHOBBY.BIN abstract @/tmp/.X11-unix/X0 connect+setup");
 }
 
-int main(void) {
+static int g_pdeath_res_fd = -1;
+static void pdeath_sigterm_handler(int sig) {
+  if (sig == SIGTERM && g_pdeath_res_fd >= 0) {
+    char ok = 'S';
+    (void)write(g_pdeath_res_fd, &ok, 1);
+  }
+  _exit(0);
+}
+
+static void test_pdeathsig_live(const char *self_path) {
+  check(prctl(PR_SET_PDEATHSIG, 65, 0, 0, 0) == -1 && errno == EINVAL,
+        "prctl(PR_SET_PDEATHSIG, 65) -> EINVAL");
+
+  int ready_p[2], res_p[2];
+  if (pipe(ready_p) != 0 || pipe(res_p) != 0) {
+    check(0, "pdeathsig pipes");
+    return;
+  }
+  pid_t mid = fork();
+  if (mid == 0) {
+    close(res_p[0]);
+    pid_t ch = fork();
+    if (ch == 0) {
+      close(ready_p[0]);
+      if (prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0) != 0)
+        _exit(10);
+      /* Verify fork clears pdeathsig in grandchild. */
+      pid_t gf = fork();
+      if (gf == 0) {
+        int gv = -1;
+        int rc = prctl(PR_GET_PDEATHSIG, &gv, 0, 0, 0);
+        _exit((rc == 0 && gv == 0) ? 0 : 1);
+      }
+      int gst = 0;
+      if (waitpid(gf, &gst, 0) != gf || !WIFEXITED(gst) || WEXITSTATUS(gst) != 0)
+        _exit(11);
+      char rbuf[16], wbuf[16];
+      snprintf(rbuf, sizeof(rbuf), "%d", ready_p[1]);
+      snprintf(wbuf, sizeof(wbuf), "%d", res_p[1]);
+      char *argv_exec[5] = {
+        (char *)self_path, (char *)"--pdeath-child", rbuf, wbuf, NULL
+      };
+      extern char **environ;
+      execve(self_path, argv_exec, environ);
+      _exit(12);
+    }
+    close(ready_p[1]);
+    close(res_p[1]);
+    char rdy = 0;
+    ssize_t rn = read(ready_p[0], &rdy, 1);
+    close(ready_p[0]);
+    _exit((ch > 0 && rn == 1 && rdy == 'R') ? 0 : 1);
+  }
+  close(ready_p[0]);
+  close(ready_p[1]);
+  close(res_p[1]);
+  int mst = 0;
+  check(waitpid(mid, &mst, 0) == mid && WIFEXITED(mst) && WEXITSTATUS(mst) == 0,
+        "pdeathsig middle parent waited for execve child and exited");
+  char res = 0;
+  ssize_t n = read(res_p[0], &res, 1);
+  close(res_p[0]);
+  check(n == 1 && res == 'S',
+        "pdeathsig across execve delivered SIGTERM on parent exit");
+  int cst = 0;
+  (void)waitpid(-1, &cst, 0);
+}
+
+int main(int argc, char **argv) {
+  if (argc == 4 && strcmp(argv[1], "--pdeath-child") == 0) {
+    int ready_fd = atoi(argv[2]);
+    g_pdeath_res_fd = atoi(argv[3]);
+    int pd = -1;
+    char rch = (prctl(PR_GET_PDEATHSIG, &pd, 0, 0, 0) == 0 && pd == SIGTERM)
+                   ? 'R'
+                   : 'F';
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = pdeath_sigterm_handler;
+    sigaction(SIGTERM, &sa, NULL);
+    (void)write(ready_fd, &rch, 1);
+    close(ready_fd);
+    for (int i = 0; i < 40; i++)
+      usleep(100000);
+    char to = 'T';
+    (void)write(g_pdeath_res_fd, &to, 1);
+    _exit(2);
+  }
   printf("[LP] linux_probe_proc_net start\n");
   fflush(stdout);
   test_subreaper();
+  test_pdeathsig_live((argc > 0 && argv[0]) ? argv[0] : "/PROBE.ELF");
   test_sysfs();
   test_sched_and_sockopts();
   test_x11_sockets();

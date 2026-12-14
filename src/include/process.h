@@ -797,6 +797,9 @@ struct process {
   int16_t oom_score_adj; /* [-1000, +1000]; -1000 = OOM-immune, 0 = default */
   uint8_t oom_killed;    /* 1 once selected by OOM killer for termination */
   uint8_t is_subreaper;  /* prctl(PR_SET_CHILD_SUBREAPER): adopt orphaned descendants */
+  uint8_t pdeathsig;     /* prctl(PR_SET_PDEATHSIG): signal on parent exit */
+  uint32_t pdeathsig_uid;/* euid when pdeathsig armed (SUID execve check) */
+  uint32_t pdeathsig_gid;/* egid when pdeathsig armed (SGID execve check) */
   /* Wave 2 IA-32e (i386) compat per-thread TLS/segment & brk state. */
   uint64_t ia32_tls_desc[3];
   uint32_t ia32_tls_base[3];
