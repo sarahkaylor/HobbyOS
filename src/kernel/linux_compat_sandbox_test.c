@@ -321,11 +321,141 @@ static void test_sandbox_seccomp_kernel_and_frame_leak(void) {
   tests_run++;
 }
 
+static void test_sandbox_mnt_ns_kernel(void) {
+  static struct process p1, p2, p3;
+  int s1 = MAX_PROCESSES - 4;
+  int s2 = MAX_PROCESSES - 3;
+  int s3 = MAX_PROCESSES - 2;
+  sb_init_fake_proc(&p1, s1, s1, 0);
+  sb_init_fake_proc(&p2, s2, s2, s1);
+  sb_init_fake_proc(&p3, s3, s3, s2);
+
+  linux_cred_slot_reset(&p1);
+  linux_cred_slot_reset(&p2);
+  linux_cred_slot_reset(&p3);
+  linux_ns_slot_reset(&p1);
+  linux_ns_slot_reset(&p2);
+  linux_ns_slot_reset(&p3);
+
+  int frames_before = frame_free_count();
+
+  /* Virtual /proc files for bwrap / pressure-vessel */
+  EXPECT_EQ(linux_compat_procfs_is_file(&p1, "/proc/sys/kernel/overflowuid"), 1);
+  EXPECT_EQ(linux_compat_procfs_is_file(&p1, "/proc/sys/kernel/overflowgid"), 1);
+  EXPECT_EQ(linux_compat_procfs_is_file(&p1, "/proc/self/mountinfo"), 1);
+  EXPECT_EQ(linux_compat_procfs_is_file(&p1, "/proc/self/ns/mnt"), 1);
+
+  char buf[256];
+  uint32_t cur = 0;
+  int n = linux_compat_procfs_read(&p1, "/proc/sys/kernel/overflowuid", &cur,
+                                   buf, (int)sizeof(buf) - 1);
+  EXPECT_EQ(n, 6);
+  buf[n] = '\0';
+  ASSERT(sb_strstr(buf, "65534\n"));
+  EXPECT_EQ(linux_compat_procfs_write(&p1, "/proc/sys/kernel/overflowuid", "1\n",
+                                      2),
+            -EACCES);
+
+  cur = 0;
+  n = linux_compat_procfs_read(&p1, "/proc/sys/kernel/overflowgid", &cur, buf,
+                               (int)sizeof(buf) - 1);
+  EXPECT_EQ(n, 6);
+  buf[n] = '\0';
+  ASSERT(sb_strstr(buf, "65534\n"));
+
+  cur = 0;
+  n = linux_compat_procfs_read(&p1, "/proc/self/mountinfo", &cur, buf,
+                               (int)sizeof(buf) - 1);
+  ASSERT(n > 0);
+  buf[n] = '\0';
+  ASSERT(sb_strstr(buf, " / / "));
+
+  /* Fork into child userns + mnt_ns (CLONE_NEWUSER | CLONE_NEWNS) */
+  EXPECT_EQ(linux_ns_on_fork_flags(&p1, &p2,
+                                   L_NS_CLONE_NEWUSER | L_NS_CLONE_NEWNS),
+            0);
+  EXPECT_EQ(linux_ns_in_init_userns(&p2), 0);
+  EXPECT_EQ(linux_compat_procfs_is_file(&p2, "/proc/self/mountinfo"), 1);
+  EXPECT_EQ(linux_compat_procfs_is_file(&p2, "/proc/self/ns/mnt"), 1);
+
+  cur = 0;
+  n = linux_compat_procfs_read(&p2, "/proc/self/mountinfo", &cur, buf,
+                               (int)sizeof(buf) - 1);
+  ASSERT(n > 0);
+  buf[n] = '\0';
+  ASSERT(sb_strstr(buf, " / / "));
+
+  /* Nested userns inherits parent setgroups=deny (fixes bwrap 2nd unshare) */
+  EXPECT_EQ(linux_compat_procfs_write(&p2, "/proc/self/setgroups", "deny\n", 5),
+            5);
+  EXPECT_EQ(linux_ns_setgroups_denied(&p2), 1);
+  EXPECT_EQ(linux_ns_on_fork_flags(&p2, &p3, L_NS_CLONE_NEWUSER), 0);
+  EXPECT_EQ(linux_ns_setgroups_denied(&p3), 1);
+  linux_ns_on_exit(&p3);
+
+  /* Prealloc + abort for CLONE_NEWNS must leak zero backing frames */
+  struct linux_ns_prealloc pa;
+  EXPECT_EQ(linux_ns_clone_prepare(&p1, L_NS_CLONE_NEWNS, &pa), 0);
+  linux_ns_clone_abort(&pa);
+
+  linux_ns_on_exit(&p2);
+  linux_ns_slot_reset(&p1);
+  linux_ns_slot_reset(&p2);
+  linux_ns_slot_reset(&p3);
+  linux_cred_slot_reset(&p1);
+  linux_cred_slot_reset(&p2);
+  linux_cred_slot_reset(&p3);
+  EXPECT_EQ(frame_free_count(), frames_before);
+
+  /* /proc/self/fd/<N>/<subpath> kernel resolver with a real PCB fd table */
+  int rpid = process_create();
+  ASSERT(rpid > 0);
+  struct process *rp = process_get_pcb(rpid);
+  ASSERT(rp != 0);
+  rp->is_kernel_process = 1;
+  rp->abi_flags |= PROC_FLAG_LINUX_ABI;
+  int old_pid = cpu_current_pids[0];
+  set_current_process_pid(0, rpid);
+  linux_ns_slot_reset(rp);
+
+  int dfd = file_open(rp, "/proc/sys/kernel", 0);
+  ASSERT(dfd >= 0);
+  char fdsub[128];
+  int sn = 0;
+  const char *pfx = "/proc/self/fd/";
+  while (*pfx) fdsub[sn++] = *pfx++;
+  int tmpv = dfd;
+  char dig[16];
+  int dn = 0;
+  if (tmpv == 0) dig[dn++] = '0';
+  while (tmpv > 0) { dig[dn++] = (char)('0' + (tmpv % 10)); tmpv /= 10; }
+  while (dn > 0) fdsub[sn++] = dig[--dn];
+  const char *sfx = "/overflowuid";
+  while (*sfx) fdsub[sn++] = *sfx++;
+  fdsub[sn] = '\0';
+
+  char exp[VFS_PATH_MAX];
+  int expanded = 0;
+  EXPECT_EQ(linux_ns_resolve_fd_subpath_base(rp, L_AT_FDCWD, fdsub, exp,
+                                             sizeof(exp), &expanded),
+            0);
+  EXPECT_EQ(expanded, 1);
+  ASSERT(sb_strstr(exp, "/proc/sys/kernel/overflowuid"));
+  file_close(rp, dfd);
+
+  set_current_process_pid(0, old_pid);
+  linux_ns_on_exit(rp);
+  linux_ns_slot_reset(rp);
+  rp->state = PROC_STATE_FREE;
+  tests_run++;
+}
+
 void linux_compat_sandbox_test_suite(void) {
   uart_puts("[UNIT] linux_compat_sandbox_test_suite\n");
   test_sandbox_cred_kernel();
   test_sandbox_ns_and_procfs_kernel();
   test_sandbox_seccomp_kernel_and_frame_leak();
+  test_sandbox_mnt_ns_kernel();
 }
 
 #endif /* KERNEL_MODE_UNIT_TEST */

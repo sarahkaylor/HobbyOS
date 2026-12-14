@@ -116,6 +116,15 @@ int l_resolve_at_path(struct process *p, int dirfd, uint64_t upath,
   if (kp[0] == '\0') return -ENOENT;
   if (linux_ns_has_chroot(p))
     return linux_ns_resolve_path(p, dirfd, kp, abs, (int)cap);
+  {
+    char exp[VFS_PATH_MAX];
+    int expanded = 0;
+    int fr = linux_ns_resolve_fd_subpath_base(p, dirfd, kp, exp, sizeof exp,
+                                              &expanded);
+    if (fr != 0) return fr;
+    if (expanded > 0)
+      return vfs_abs_path(exp, abs, (int)cap) == 0 ? 0 : -ENAMETOOLONG;
+  }
   if (kp[0] == '/' || dirfd == L_AT_FDCWD)
     return vfs_abs_path(kp, abs, (int)cap) == 0 ? 0 : -ENAMETOOLONG;
   char base[VFS_PATH_MAX];
@@ -776,6 +785,7 @@ int linux_compat_dispatch(struct process *p, struct trap_frame *tf, uint64_t nr)
   /* Gate C6c: evaluate seccomp-BPF filter chain BEFORE any compat table or
      legacy trap.c syscall handler runs. */
   if (linux_seccomp_check(p, tf, nr)) L_DISPATCH_RET(1);
+  if (linux_ns_check_ro(p, tf, nr)) L_DISPATCH_RET(1);
   for (int k = 0; k < 3; k++) {
     if (!dc->pre[k]) continue;
     int _t = l_slide_fn(dc->pre[k]->fn)(p, tf);

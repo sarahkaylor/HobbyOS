@@ -2269,7 +2269,8 @@ static int l_thr_clone_common(struct process *p, struct trap_frame *tf,
   /* Accepted as no-ops: ptrace bookkeeping and the io context have no
      meaning here; SYSVSEM's semundo list does not exist (no SysV sems). */
   uint64_t f = flags & ~(L_CLONE_PTRACE | L_CLONE_UNTRACED | L_CLONE_IO);
-  uint64_t ns_supported = L_CLONE_NEWUSER | L_CLONE_NEWPID | L_CLONE_NEWNET;
+  uint64_t ns_supported =
+      L_CLONE_NEWUSER | L_CLONE_NEWPID | L_CLONE_NEWNET | L_CLONE_NEWNS;
   uint64_t ns_unsupported = L_CLONE_NS_ANY & ~ns_supported;
   if (f & (ns_unsupported | L_CLONE_PARENT)) {
     l_clone_refuse_row(flags, "unsupported namespace/CLONE_PARENT");
