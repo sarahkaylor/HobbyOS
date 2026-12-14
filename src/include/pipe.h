@@ -34,6 +34,7 @@ struct pipe {
   uint32_t rx_gen;            /**< Gate C2: bumped on write / writer EOF (EPOLLET) */
   uint32_t tx_gen;            /**< Gate C2: bumped on full->writable / reader EOF */
   uint8_t  tx_full;           /**< Gate C2: writer saw full/EAGAIN */
+  uint8_t  fifo_pinned;       /**< Named FIFO owns this ring until last close */
 };
 
 /* One gather segment of a pipe write (a user range already validated). */
@@ -61,5 +62,9 @@ int pipe_writable(struct pipe *p);
 void pipe_reopen(struct pipe *p, int end);
 void pipe_close(struct pipe *p, int end);
 int pipe_available(struct pipe *p);
+struct pipe *pipe_alloc_fifo(int linux_ring);
+void pipe_free_fifo(struct pipe *p);
+void pipe_open_fifo_end(struct pipe *p, int r_delta, int w_delta);
+void pipe_close_fifo_end(struct pipe *p, int r_delta, int w_delta);
 
 #endif // PIPE_H

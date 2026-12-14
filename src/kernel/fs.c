@@ -53,6 +53,27 @@ extern int l_pty_ioctl_file(struct process *p, struct file *f, uint32_t req,
 extern int l_pty_chown_file(struct process *p, struct file *f, uint32_t uid,
                             uint32_t gid);
 
+extern int linux_fifo_open(struct process *task, struct file *f,
+                           const struct k_stat *ks, int kflags)
+    __attribute__((weak));
+extern int linux_fifo_reopen_desc(struct process *task, struct file *orig,
+                                  int kflags, struct file *nf)
+    __attribute__((weak));
+extern void linux_fifo_close(int slot, uint32_t acc) __attribute__((weak));
+extern struct pipe *linux_fifo_pipe(const struct file *f)
+    __attribute__((weak));
+extern int linux_fifo_read(struct file *f, void *buf, int size)
+    __attribute__((weak));
+extern int linux_fifo_writev(struct file *f, const struct pipe_seg *seg,
+                             int nseg, uint64_t key, struct trap_frame *tf)
+    __attribute__((weak));
+extern int linux_fifo_avail(struct file *f) __attribute__((weak));
+extern int linux_fifo_probe(struct file *f, int *r, int *w, int *e, int *hup,
+                            uint32_t *rx_gen, uint32_t *tx_gen)
+    __attribute__((weak));
+extern int linux_fifo_fstat(struct file *f, int g_fd, struct k_stat *st)
+    __attribute__((weak));
+
 static int fs_parse_pts_num(const char *s) {
   if (!s || s[0] < '0' || s[0] > '9') return -1;
   if (s[0] == '0') return s[1] == '\0' ? 0 : -1;
@@ -1576,6 +1597,42 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
         return perm_rc;
       }
     }
+    if (!(flags & 0x200000 /* L_O_PATH */) && linux_fifo_open) {
+      const char *open_abs = f->path[0] ? f->path : filename;
+      struct k_stat fks;
+      int ffollow = (flags & 0x20000 /* O_NOFOLLOW */) ? 0 : 1;
+      if (vfs_stat(open_abs, ffollow, &fks) == 0 &&
+          (fks.st_mode & K_S_IFMT) == K_S_IFIFO) {
+        if ((flags & O_CREAT) && (flags & O_EXCL)) {
+          f->type = FILE_TYPE_EMPTY;
+          f->ref_count = 0;
+          return -EEXIST;
+        }
+        if (flags & O_DIRECTORY) {
+          f->type = FILE_TYPE_EMPTY;
+          f->ref_count = 0;
+          return -ENOTDIR;
+        }
+        struct process *fifo_task =
+            (caller_task && process_group(caller_task) == cur) ? caller_task
+                                                               : cur;
+        int frc = linux_fifo_open(fifo_task, f, &fks, flags);
+        if (frc != 0) {
+          f->vfs_mnt = 0;
+          f->type = FILE_TYPE_EMPTY;
+          f->ref_count = 0;
+          return frc;
+        }
+        int ffd = fd_install(cur, f);
+        if (ffd == -1) {
+          if (linux_fifo_close) linux_fifo_close(f->fifo.slot, f->fifo.acc);
+          f->type = FILE_TYPE_EMPTY;
+          f->ref_count = 0;
+          return -EMFILE;
+        }
+        return ffd;
+      }
+    }
   }
   int orc = vfs_open(f->path[0] ? f->path : filename, flags, mode, f);
   if (orc != 0) {
@@ -2174,6 +2231,10 @@ int file_poll_keybit(struct process *p, int fd) {
   if (g < 0 || g >= MAX_GLOBAL_FILES) return 64;
   struct file *f = gfile(g);
   if (f->type == FILE_TYPE_PIPE) return f->pipe.ptr ? poll_key_bit(f->pipe.ptr) : 64;
+  if (f->type == FILE_TYPE_FIFO) {
+    struct pipe *fp = linux_fifo_pipe ? linux_fifo_pipe(f) : 0;
+    return fp ? poll_key_bit(fp) : 64;
+  }
   if (f->type == FILE_TYPE_EVENTFD) {
     extern const void *l_eventfd_key(int slot);
     return poll_key_bit(l_eventfd_key(f->eventfd.slot));
@@ -2289,6 +2350,14 @@ static int f1_probe_fd_ex(struct process *p, int fd, int *r, int *w, int *e,
       }
     }
     return 0;
+  }
+
+  if (f->type == FILE_TYPE_FIFO) {
+    struct pipe *fp = linux_fifo_pipe ? linux_fifo_pipe(f) : 0;
+    if (fp) fs_poll_bloom_note(1ull << poll_key_bit(fp));
+    if (linux_fifo_probe)
+      return linux_fifo_probe(f, r, w, e, hup, rx_gen, tx_gen);
+    return -1;
   }
 
   if (f->type == FILE_TYPE_UNIXSOCK) { /* P4 */
@@ -2981,7 +3050,8 @@ int64_t file_seek(struct process *p, int fd, int64_t offset, int whence,
     else
       base = 0;
   } else {
-    *errp = (f->type == FILE_TYPE_PIPE || f->type == FILE_TYPE_UNIXSOCK ||
+    *errp = (f->type == FILE_TYPE_PIPE || f->type == FILE_TYPE_FIFO ||
+             f->type == FILE_TYPE_UNIXSOCK ||
              f->type == FILE_TYPE_CONSOLE || f->type == FILE_TYPE_DEVNULL ||
              f->type == FILE_TYPE_DEVFB || f->type == FILE_TYPE_DEVGPU ||
              f->type == FILE_TYPE_DEVSND || f->type == FILE_TYPE_DRM ||
@@ -3111,6 +3181,10 @@ int file_stat_fd(struct process *p, int fd, struct k_stat *st, int *errp) {
      distinct pipes from reporting the same (dev, ino) pair — the property a
      caller comparing two fds relies on. */
   case FILE_TYPE_PIPE:
+    k_stat_fill(st, K_DEV_PIPE, (unsigned long)g_fd + 1, K_S_IFIFO | 0600, 0);
+    return 0;
+  case FILE_TYPE_FIFO:
+    if (linux_fifo_fstat) return linux_fifo_fstat(f, g_fd, st);
     k_stat_fill(st, K_DEV_PIPE, (unsigned long)g_fd + 1, K_S_IFIFO | 0600, 0);
     return 0;
   case FILE_TYPE_SOCKET:
@@ -3846,6 +3920,8 @@ int file_close(struct process *cur, int fd) {
   int inotify_last = -1; /* Gate C2: inotify slot released outside f->lock */
   int pty_last = -1;     /* Linux PTY slot released outside f->lock */
   int pty_master = 0;
+  int fifo_slot = -1;
+  uint32_t fifo_acc = 0;
   char close_write_path[384];
   close_write_path[0] = '\0';
 
@@ -3921,6 +3997,9 @@ int file_close(struct process *cur, int fd) {
     } else if (f->type == FILE_TYPE_PTY) {
       pty_last = f->pty.slot;
       pty_master = f->pty.is_master;
+    } else if (f->type == FILE_TYPE_FIFO) {
+      fifo_slot = f->fifo.slot;
+      fifo_acc = f->fifo.acc;
     }
     /* FILE_TYPE_NFS keeps no backend state: nothing to release. */
     f->type = FILE_TYPE_EMPTY;
@@ -3939,6 +4018,8 @@ int file_close(struct process *cur, int fd) {
 
   if (pp) pipe_close(pp, bend);
   else if (uu) usock_close(uu, bend);
+  if (fifo_slot >= 0 && linux_fifo_close)
+    linux_fifo_close(fifo_slot, fifo_acc);
 
   /* M1 /dev/gpu: dropping the fd drops the client's context and resources.
    * Outside f->lock (the release path sends control commands). */
@@ -4010,6 +4091,54 @@ int file_reopen_fd(struct process *cur, int fd, int kflags, int cloexec) {
     }
     return ufd;
   }
+  if (orig->type == FILE_TYPE_FIFO && linux_fifo_reopen_desc) {
+    if (kflags & O_DIRECTORY) return -ENOTDIR;
+    if ((cur->abi_flags & PROC_FLAG_LINUX_ABI) &&
+        !(kflags & 0x200000 /* L_O_PATH */)) {
+      extern int linux_cred_check_perm(struct process *p,
+                                       const struct k_stat *st, int want_rwx,
+                                       int use_real_ids) __attribute__((weak));
+      if (linux_cred_check_perm && linux_fifo_fstat) {
+        int want = 0;
+        int acc = kflags & 3;
+        if (acc == 0) want = 4;
+        else if (acc == 1) want = 2;
+        else if (acc == 2) want = 6;
+        if (want != 0) {
+          struct k_stat fst;
+          if (linux_fifo_fstat(orig, fd, &fst) == 0) {
+            int prc = linux_cred_check_perm(current_process(), &fst, want, 0);
+            if (prc != 0) return prc;
+          }
+        }
+      }
+    }
+    struct file *nf = file_alloc();
+    if (!nf) return -ENFILE;
+    struct process *ftask =
+        (current_process() && process_group(current_process()) == cur)
+            ? current_process()
+            : cur;
+    int rc = linux_fifo_reopen_desc(ftask, orig, kflags, nf);
+    if (rc != 0) {
+      nf->type = FILE_TYPE_EMPTY;
+      nf->ref_count = 0;
+      return rc;
+    }
+    nf->linux_mnt_id = orig->linux_mnt_id;
+    for (int i = 0; i < VFS_PATH_MAX; i++) {
+      nf->linux_mnt_rel[i] = orig->linux_mnt_rel[i];
+      if (!orig->linux_mnt_rel[i]) break;
+    }
+    int ufd = fd_install_cloexec(cur, nf, cloexec);
+    if (ufd < 0) {
+      if (linux_fifo_close) linux_fifo_close(nf->fifo.slot, nf->fifo.acc);
+      nf->type = FILE_TYPE_EMPTY;
+      nf->ref_count = 0;
+      return -EMFILE;
+    }
+    return ufd;
+  }
   if (orig->type == FILE_TYPE_TMPFS || orig->type == FILE_TYPE_TMPFSDIR) {
     /* Enforce inode DAC permissions before reopening (prevents RO->RW /
      * O_TRUNC escalation on e.g. fchmod(0400) /dev/shm O_TMPFILE or
@@ -4038,6 +4167,45 @@ int file_reopen_fd(struct process *cur, int fd, int kflags, int cloexec) {
     }
     struct file *nf = file_alloc();
     if (!nf) return -ENFILE;
+    {
+      struct k_stat tst;
+      if (!(kflags & 0x200000 /* L_O_PATH */) && linux_fifo_open &&
+          tmpfs_fstat(orig, &tst) == 0 &&
+          (tst.st_mode & K_S_IFMT) == K_S_IFIFO) {
+        if (kflags & O_DIRECTORY) {
+          nf->type = FILE_TYPE_EMPTY;
+          nf->ref_count = 0;
+          return -ENOTDIR;
+        }
+        struct process *ftask =
+            (current_process() && process_group(current_process()) == cur)
+                ? current_process()
+                : cur;
+        int frc = linux_fifo_open(ftask, nf, &tst, kflags);
+        if (frc != 0) {
+          nf->type = FILE_TYPE_EMPTY;
+          nf->ref_count = 0;
+          return frc;
+        }
+        for (int i = 0; i < VFS_PATH_MAX; i++) {
+          nf->path[i] = orig->path[i];
+          if (!orig->path[i]) break;
+        }
+        nf->linux_mnt_id = orig->linux_mnt_id;
+        for (int i = 0; i < VFS_PATH_MAX; i++) {
+          nf->linux_mnt_rel[i] = orig->linux_mnt_rel[i];
+          if (!orig->linux_mnt_rel[i]) break;
+        }
+        int ufd = fd_install_cloexec(cur, nf, cloexec);
+        if (ufd < 0) {
+          if (linux_fifo_close) linux_fifo_close(nf->fifo.slot, nf->fifo.acc);
+          nf->type = FILE_TYPE_EMPTY;
+          nf->ref_count = 0;
+          return -EMFILE;
+        }
+        return ufd;
+      }
+    }
     int rc = tmpfs_reopen(orig, kflags, nf);
     if (rc != 0) {
       nf->type = FILE_TYPE_EMPTY;
@@ -4180,6 +4348,8 @@ void fs_close_global(int g_fd) {
   int inotify_last = -1;
   int pty_last = -1;
   int pty_master = 0;
+  int fifo_slot = -1;
+  uint32_t fifo_acc = 0;
   char close_write_path[384];
   close_write_path[0] = '\0';
 
@@ -4250,6 +4420,9 @@ void fs_close_global(int g_fd) {
     } else if (f->type == FILE_TYPE_PTY) {
       pty_last = f->pty.slot;
       pty_master = f->pty.is_master;
+    } else if (f->type == FILE_TYPE_FIFO) {
+      fifo_slot = f->fifo.slot;
+      fifo_acc = f->fifo.acc;
     }
     f->type = FILE_TYPE_EMPTY;
   }
@@ -4268,6 +4441,8 @@ void fs_close_global(int g_fd) {
 
   if (pp) pipe_close(pp, bend);
   else if (uu) usock_close(uu, bend);
+  if (fifo_slot >= 0 && linux_fifo_close)
+    linux_fifo_close(fifo_slot, fifo_acc);
   if (snd_last >= 0) linux_snd_release(snd_last);
   if (drm_priv) nv_drm_release_priv(drm_kind, drm_priv);
   if (hbrdp_priv) hbrdp_file_release(hbrdp_priv);
@@ -4641,6 +4816,8 @@ int file_read(struct process *cur, int fd, void *buf, int size, struct trap_fram
     /* C1-k4: O_NONBLOCK is honoured (it used to park the caller). */
     return pipe_read_ex(f->pipe.ptr, buf, size,
                         (f->open_flags & K_O_NONBLOCK) != 0);
+  } else if (f->type == FILE_TYPE_FIFO) {
+    return linux_fifo_read ? linux_fifo_read(f, buf, size) : -EBADF;
   } else if (f->type == FILE_TYPE_UNIXSOCK) {
     if (!f->usock.ptr) return -1;
     /* Both ends are readable; -2 (park) rides the same restart convention
@@ -4680,6 +4857,8 @@ int file_available(struct process *cur, int fd) {
   } else if (f->type == FILE_TYPE_PIPE) {
     if (f->pipe.end != 0) return -1; // Read end only
     return pipe_available(f->pipe.ptr);
+  } else if (f->type == FILE_TYPE_FIFO) {
+    return linux_fifo_avail ? linux_fifo_avail(f) : -1;
   } else if (f->type == FILE_TYPE_SOCKET) {
     uint32_t avail = f->socket.pcb->rx_tail - f->socket.pcb->rx_head;
     return avail;
@@ -4964,6 +5143,11 @@ int file_write(struct process *cur, int fd, const void *buf, int size, struct tr
                             (f->open_flags & K_O_NONBLOCK) != 0,
                             (uint64_t)(uintptr_t)buf, tf);
     }
+  } else if (f->type == FILE_TYPE_FIFO) {
+    struct pipe_seg sg = {(const uint8_t *)buf, size > 0 ? (uint32_t)size : 0};
+    return linux_fifo_writev ? linux_fifo_writev(f, &sg, 1,
+                                                 (uint64_t)(uintptr_t)buf, tf)
+                             : -EBADF;
   } else if (f->type == FILE_TYPE_UNIXSOCK) {
     if (!f->usock.ptr) return -1;
     /* §2.2/D3: peer gone -> -EPIPE (no signal in P4); message types frame one
@@ -5000,6 +5184,10 @@ int file_writev_pipe(struct process *cur, int fd, const struct pipe_seg *seg,
   int g_fd = cur->open_fds[fd];
   if (g_fd < 0 || g_fd >= MAX_GLOBAL_FILES) return -ENOTTY;
   struct file *f = gfile(g_fd);
+  if (f->type == FILE_TYPE_FIFO && linux_fifo_writev) {
+    if (f->fifo.acc != 1u && f->fifo.acc != 2u) return -ENOTTY;
+    return linux_fifo_writev(f, seg, nseg, key, tf);
+  }
   if (f->type != FILE_TYPE_PIPE || f->pipe.end != 1) return -ENOTTY;
   return pipe_writev_ex(f->pipe.ptr, seg, nseg,
                         (f->open_flags & K_O_NONBLOCK) != 0, key, tf);
@@ -5011,6 +5199,8 @@ int file_fd_pipe_wend(struct process *cur, int fd) {
   int g_fd = cur->open_fds[fd];
   if (g_fd < 0 || g_fd >= MAX_GLOBAL_FILES) return 0;
   struct file *f = gfile(g_fd);
+  if (f->type == FILE_TYPE_FIFO)
+    return f->fifo.acc == 1u || f->fifo.acc == 2u;
   return f->type == FILE_TYPE_PIPE && f->pipe.end == 1;
 }
 
@@ -5042,7 +5232,7 @@ int file_fd_notifies(struct process *p, int fd) {
   int t = f->type;
   if (t == FILE_TYPE_SOCKET)
     return f->socket.pcb && f->socket.pcb->state != SOCKET_SYN_SENT;
-  return t == FILE_TYPE_PIPE || t == FILE_TYPE_UNIXSOCK ||
+  return t == FILE_TYPE_PIPE || t == FILE_TYPE_FIFO || t == FILE_TYPE_UNIXSOCK ||
          t == FILE_TYPE_EVENTFD || t == FILE_TYPE_DEVNULL ||
          t == FILE_TYPE_DEVZERO || t == FILE_TYPE_SIGNALFD ||
          t == FILE_TYPE_INOTIFY || t == FILE_TYPE_PIDFD ||

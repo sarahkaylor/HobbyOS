@@ -369,23 +369,16 @@ static int l_misc_mknod_common(struct process *p, const char *resolved,
                                int mode) {
   int fmt = mode & 0170000;
   if (fmt == 0010000 /* S_IFIFO */) {
-    /* Create the placeholder and close it again: O_CREAT|O_EXCL is exactly
-     * mknod's "fail with EEXIST if the name is taken" contract. */
-    int fd = file_open_mode(p, resolved, 0100 /* O_CREAT */ | 0200 /* O_EXCL */ |
-                                                 01 /* O_WRONLY */,
-                            mode & 0777);
-    if (fd < 0) return fd;
-    file_close(p, fd);
-    return 0;
+    (void)p;
+    return vfs_mknod(resolved, K_S_IFIFO | (mode & 07777));
   }
   return -EPERM;
 }
 
 static int l_misc_mknod(struct process *p, struct trap_frame *tf) {
-  char path[256], resolved[VFS_PATH_MAX];
-  int r = l_misc_path(p, l_arg(tf, 0), path, sizeof path);
-  if (r != 0) return l_misc_ret(tf, r);
-  r = l_misc_resolve(p, path, resolved, sizeof resolved);
+  char resolved[VFS_PATH_MAX];
+  int r = l_misc_resolve_at_ex(p, L_AT_FDCWD, l_arg(tf, 0), 1, resolved,
+                               sizeof resolved);
   if (r != 0) return l_misc_ret(tf, r);
   return l_misc_ret(tf, l_misc_mknod_common(p, resolved, (int)l_arg(tf, 1)));
 }

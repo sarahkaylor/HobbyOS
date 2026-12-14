@@ -1224,6 +1224,34 @@ static int ext2_vfs_mkdir(struct vfs_mount *mnt, const char *rel, int mode,
   return rc;
 }
 
+static int ext2_vfs_mknod(struct vfs_mount *mnt, const char *rel, int mode,
+                          char *redir, int redir_cap) {
+  if (!mnt || !mnt->fs_data) return -ENODEV;
+  if ((mode & 0170000) != K_S_IFIFO) return -EPERM;
+  struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  if (ctx->fs.ro) return -EROFS;
+  struct ext2_res r;
+  ctx_lock(ctx);
+  int rc = ctx_resolve(ctx, rel, 0, &r, redir, redir_cap);
+  int mutated = 0;
+  if (rc == 0) {
+    rc = -EEXIST;
+  } else if (rc == -ENOENT && r.parent) {
+    uint32_t ino = 0;
+    rc = ext2_mknod(&ctx->fs, r.parent, r.name, r.name_len,
+                    (uint16_t)(EXT2_S_IFIFO | (mode & ~EXT2V_UMASK & 07777)),
+                    &ino);
+    if (rc == 0) {
+      ext2v_stamp_owner_locked(&ctx->fs, ino);
+      mutated = 1;
+    }
+  }
+  ctx_unlock_flush(ctx, mutated);
+  if (rc == 0 && r.path[0] == '/')
+    vfs_notify_event(r.path, VFS_EV_CREATE, 0);
+  return rc;
+}
+
 static int ext2_vfs_rmdir(struct vfs_mount *mnt, const char *rel,
                           char *redir, int redir_cap) {
   if (!mnt || !mnt->fs_data) return -ENODEV;
@@ -1753,6 +1781,7 @@ static const struct vfs_fs_ops *ext2_get_vfs_ops(void) {
       ext2_vfs_ops_rt.fsetattr   = ext2_vfs_fsetattr;
       ext2_vfs_ops_rt.access     = ext2_vfs_access;
       ext2_vfs_ops_rt.mkdir      = ext2_vfs_mkdir;
+      ext2_vfs_ops_rt.mknod      = ext2_vfs_mknod;
       ext2_vfs_ops_rt.rmdir      = ext2_vfs_rmdir;
       ext2_vfs_ops_rt.unlink     = ext2_vfs_unlink;
       ext2_vfs_ops_rt.rename     = ext2_vfs_rename;

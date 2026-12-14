@@ -110,6 +110,8 @@ struct vfs_fs_ops {
                 char *redir, int redir_cap);
   int (*mkdir)(struct vfs_mount *mnt, const char *rel, int mode,
                char *redir, int redir_cap);
+  int (*mknod)(struct vfs_mount *mnt, const char *rel, int mode,
+               char *redir, int redir_cap);
   int (*rmdir)(struct vfs_mount *mnt, const char *rel,
                char *redir, int redir_cap);
   int (*unlink)(struct vfs_mount *mnt, const char *rel,
@@ -232,6 +234,7 @@ int vfs_readlink(const char *path, char *buf, int cap);
 int vfs_truncate(const char *path, int64_t len);
 int vfs_mkdir(const char *path);
 int vfs_mkdir_mode(const char *path, int mode);
+int vfs_mknod(const char *path, int mode);
 int vfs_statfs_path(const char *path, struct vfs_statfs *out);
 int vfs_read_image(const char *path, uint8_t **buf_out, uint32_t *size_out,
                    uint32_t *pages_out, uint32_t max);

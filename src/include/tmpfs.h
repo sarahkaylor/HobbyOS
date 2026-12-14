@@ -54,6 +54,7 @@
 #define TMPFS_T_DIR 2
 #define TMPFS_T_LNK 3
 #define TMPFS_T_SOCK 4
+#define TMPFS_T_FIFO 5
 
 struct file;
 struct k_stat;
@@ -105,6 +106,9 @@ int tmpfs_chdir(char *abs);
 int tmpfs_mksock(char *abs, int mode);
 /* Remove a socket node created by tmpfs_mksock when the bind failed. */
 void tmpfs_unmksock(char *abs);
+/* Create an S_IFIFO node on tmpfs (-EEXIST if exists, TMPFS_EXTERNAL if a
+ * symlink leaves tmpfs). */
+int tmpfs_mkfifo(char *abs, int mode);
 int tmpfs_access(char *abs, int mode);
 /* cp/exec: read a whole executable regular file for execve(2) (x bit
  * required, uid 0); 0 / -errno / TMPFS_EXTERNAL.  Contract in tmpfs.c. */

@@ -39,6 +39,7 @@ static void pipe_slot_init(struct pipe *p) {
   p->reader_count = 0;
   p->writer_count = 0;
   p->cap = PIPE_SIZE;
+  p->fifo_pinned = 0;
   spinlock_init(&p->lock);
 }
 extern spinlock_t proc_lock;
@@ -140,7 +141,7 @@ int pipe_alloc_ex(struct file **f0, struct file **f1, int linux) {
     /* C1-k4: the free test and the (re)initialisation happen under the
        pipe's own lock, the lock pipe_close() detaches the old ring under. */
     spinlock_acquire(&pp->lock);
-    if (pp->reader_count == 0 && pp->writer_count == 0) {
+    if (pp->reader_count == 0 && pp->writer_count == 0 && !pp->fifo_pinned) {
       pp->reader_count = 1;
       pp->writer_count = 1;
       pp->head = 0;
@@ -181,6 +182,100 @@ int pipe_alloc_ex(struct file **f0, struct file **f1, int linux) {
 
 int pipe_alloc(struct file **f0, struct file **f1) {
   return pipe_alloc_ex(f0, f1, 0);
+}
+
+struct pipe *pipe_alloc_fifo(int linux_ring) {
+  uint64_t phys[PIPE_PAGES];
+  int big = 0;
+  for (int k = 0; k < PIPE_PAGES; k++) phys[k] = 0;
+  if (linux_ring) {
+    big = 1;
+    for (int k = 0; k < PIPE_PAGES; k++) {
+      phys[k] = frame_alloc();
+      if (!phys[k]) {
+        big = 0;
+        break;
+      }
+    }
+    if (!big) {
+      pipe_free_frames(phys);
+      for (int k = 0; k < PIPE_PAGES; k++) phys[k] = 0;
+    }
+  }
+  for (;;) {
+    spinlock_acquire(&pipes_lock);
+    int live = pipes_live;
+    int span = live - PIPE_STATIC;
+    int h = (pipes_hint >= 0 && pipes_hint < span) ? pipes_hint : 0;
+    for (int n = 0; n < live; n++) {
+      int i = n < PIPE_STATIC ? n
+                              : PIPE_STATIC + ((h + n - PIPE_STATIC) % (span > 0 ? span : 1));
+      struct pipe *pp = pipe_slot(i);
+      spinlock_acquire(&pp->lock);
+      if (pp->reader_count == 0 && pp->writer_count == 0 && !pp->fifo_pinned) {
+        pp->fifo_pinned = 1;
+        pp->reader_count = 0;
+        pp->writer_count = 0;
+        pp->head = 0;
+        pp->tail = 0;
+        pp->count = 0;
+        for (int k = 0; k < PIPE_PAGES; k++) {
+          pp->pg_phys[k] = big ? phys[k] : 0;
+          pp->pg[k] = big ? (uint8_t *)phys_to_virt(phys[k]) : 0;
+        }
+        pp->cap = big ? PIPE_SIZE_LINUX : PIPE_SIZE;
+        pp->reader_pid_mask = (struct pid_mask){0};
+        pp->writer_pid_mask = (struct pid_mask){0};
+        pp->rx_gen = 0;
+        pp->tx_gen = 0;
+        pp->tx_full = 0;
+        spinlock_release(&pp->lock);
+        if (i >= PIPE_STATIC) pipes_hint = i + 1 - PIPE_STATIC;
+        spinlock_release(&pipes_lock);
+        return pp;
+      }
+      spinlock_release(&pp->lock);
+    }
+    spinlock_release(&pipes_lock);
+    if (pipes_grow(live) == 0) continue;
+    pipe_free_frames(phys);
+    return 0;
+  }
+}
+
+void pipe_free_fifo(struct pipe *p) {
+  if (!p) return;
+  uint64_t phys[PIPE_PAGES];
+  int drop = 0;
+  spinlock_acquire(&p->lock);
+  p->fifo_pinned = 0;
+  if (p->reader_count == 0 && p->writer_count == 0 && p->pg[0]) {
+    drop = 1;
+    for (int k = 0; k < PIPE_PAGES; k++) {
+      phys[k] = p->pg_phys[k];
+      p->pg_phys[k] = 0;
+      p->pg[k] = 0;
+    }
+    p->cap = PIPE_SIZE;
+    p->count = 0;
+    p->head = p->tail = 0;
+  }
+  spinlock_release(&p->lock);
+  if (drop) pipe_free_frames(phys);
+}
+
+void pipe_open_fifo_end(struct pipe *p, int r_delta, int w_delta) {
+  if (!p) return;
+  spinlock_acquire(&p->lock);
+  p->reader_count += (uint32_t)r_delta;
+  p->writer_count += (uint32_t)w_delta;
+  spinlock_release(&p->lock);
+}
+
+void pipe_close_fifo_end(struct pipe *p, int r_delta, int w_delta) {
+  if (!p) return;
+  if (r_delta > 0) pipe_close(p, 0);
+  if (w_delta > 0) pipe_close(p, 1);
 }
 
 /**
@@ -244,7 +339,8 @@ void pipe_close(struct pipe *p, int end) {
   /* C1-k4: the last close of both ends returns the ring's frames. */
   uint64_t phys[PIPE_PAGES];
   int drop = 0;
-  if (p->reader_count == 0 && p->writer_count == 0 && p->pg[0]) {
+  if (!p->fifo_pinned && p->reader_count == 0 && p->writer_count == 0 &&
+      p->pg[0]) {
     drop = 1;
     for (int k = 0; k < PIPE_PAGES; k++) {
       phys[k] = p->pg_phys[k];

@@ -160,6 +160,9 @@ static inline void proc_epoll_forget(int pid) {
   extern void lt_epoll_forget(int pid) __attribute__((weak));
   if (lt_epoll_forget)
     lt_epoll_forget(pid);
+  extern void linux_fifo_forget(int pid) __attribute__((weak));
+  if (linux_fifo_forget)
+    linux_fifo_forget(pid);
 }
 
 #ifdef KERNEL_MODE_UNIT_TEST

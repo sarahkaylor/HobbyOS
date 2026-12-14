@@ -62,15 +62,18 @@
 #include "linux_fb.h"
 #include "linux_syscall.h"
 #include "lock.h"
+#include "pidmask.h"
+#include "pipe.h"
 #include "process.h"
 #include "timer.h"
 
 /* H4-kglitch: a park sentinel that equals a Linux errno turns that errno into
    an endless restart (C4-audio's -2 == -ENOENT).  Unit test: gpu_abi_m2_test.c. */
-_Static_assert(GPU_ABI_PARKED < -4095 && LSND_PARKED < -4095 && HBRDP_PARKED < -4095 &&
+_Static_assert(GPU_ABI_PARKED < -4095 && LSND_PARKED < -4095 &&
+               HBRDP_PARKED < -4095 && FS_OPEN_PARKED < -4095 &&
                GPU_ABI_PARKED != LSND_PARKED && HBRDP_PARKED != GPU_ABI_PARKED &&
                HBRDP_PARKED != LSND_PARKED,
-               "ioctl park sentinels must not be errno values");
+               "park sentinels must not be errno values");
 #include "vfs.h"
 #include "frame.h"  /* GB-308: FRAME_SIZE for fsync write-back */
 #include "vm.h"      /* GB-308: struct vm_object, vm_object_unref */
@@ -1311,7 +1314,9 @@ static int l_fd_fadvise64(struct process *p, struct trap_frame *tf) {
   struct process *pg = process_group(p);
   if (!pg || fd < 0 || fd >= MAX_OPEN_FDS || pg->open_fds[fd] < 0)
     return l_ret(tf, -EBADF);
-  if (file_gfd_is_pipe(pg->open_fds[fd])) return l_ret(tf, -ESPIPE);
+  if (file_gfd_is_pipe(pg->open_fds[fd]) ||
+      file_fd_type(p, fd) == (int)FILE_TYPE_FIFO)
+    return l_ret(tf, -ESPIPE);
   if (advice < 0 || advice > 5 || len < 0) return l_ret(tf, -EINVAL);
   return l_ret(tf, 0);
 }
@@ -2649,8 +2654,10 @@ static int l_fd_openat_kpath(struct process *p, struct trap_frame *tf,
      unless resolved via a pre-chroot capability dirfd. */
   int self_fd = -1;
   if (!real_chroot && l_parse_self_fd(p, path, &self_fd)) {
-    return l_ret(tf, file_reopen_fd(p, self_fd, kflags,
-                                    (flags & L_O_CLOEXEC) != 0));
+    int rfd = file_reopen_fd(p, self_fd, kflags,
+                             (flags & L_O_CLOEXEC) != 0);
+    if (rfd == FS_OPEN_PARKED) return l_park(p, tf);
+    return l_ret(tf, rfd);
   }
 
   /* vfs_clean() truncates at 255 characters, so a longer name would silently
@@ -2730,7 +2737,7 @@ static int l_fd_openat_kpath(struct process *p, struct trap_frame *tf,
      * non-ENOENT error — those are the def-load failures this row exists for. */
     int is_nfs = abs[0] == '/' && abs[1] == 'N' && abs[2] == 'F' &&
                  abs[3] == 'S' && abs[4] == '/';
-    if ((fd != -ENOENT || is_nfs) && ofail_rows < 256) {
+    if ((fd != -ENOENT || is_nfs) && fd != FS_OPEN_PARKED && ofail_rows < 256) {
       ofail_rows++;
       struct process *gp = process_group(p);
       struct kline kl;
@@ -2747,7 +2754,10 @@ static int l_fd_openat_kpath(struct process *p, struct trap_frame *tf,
       kl_emit(&kl);
     }
   }
-  if (fd < 0) return l_ret(tf, fd);
+  if (fd < 0) {
+    if (fd == FS_OPEN_PARKED) return l_park(p, tf);
+    return l_ret(tf, fd);
+  }
   if (mnt_id != 0)
     (void)file_set_mnt_anchor(p, fd, mnt_id, mnt_rel);
   if (flags & L_O_CLOEXEC)
@@ -2831,10 +2841,23 @@ static int l_fd_open(struct process *p, struct trap_frame *tf) {
   }
   int sub_fd = -1;
   const char *sub = 0;
-  if (lns_parse_fd_subpath(path, linux_ns_getpid(p), &sub_fd, &sub) ||
+  if (linux_ns_has_chroot(p) ||
+      lns_parse_fd_subpath(path, linux_ns_getpid(p), &sub_fd, &sub) ||
       lns_parse_proc_magic_link(path, 0, 0, 0, 0)) {
     int mode = (flags & L_O_CREAT) ? (int)l_argi(tf, 2) : 0666;
     return l_fd_openat_common(p, tf, L_AT_FDCWD, upath, flags, mode);
+  }
+  {
+    char abs[VFS_PATH_MAX];
+    if (vfs_abs_path(path, abs, sizeof abs) == 0) {
+      struct k_stat ks;
+      int ferr = 0;
+      if (file_stat_path_ex(p, abs, !(flags & L_O_NOFOLLOW), &ks, &ferr) == 0 &&
+          (ks.st_mode & K_S_IFMT) == K_S_IFIFO) {
+        int mode = (flags & L_O_CREAT) ? (int)l_argi(tf, 2) : 0666;
+        return l_fd_openat_common(p, tf, L_AT_FDCWD, upath, flags, mode);
+      }
+    }
   }
   return 0; /* decline: preserve legacy compat_open SONAME staging */
 }
@@ -4002,6 +4025,561 @@ const struct l_sysent l_tab_fd[] = { {L_SYS_fsync, l_fd_fsync, "fsync"},
   {L_SYS_inotify_rm_watch, l_fd_inotify_rm_watch, "inotify_rm_watch"},
   L_SYSENT_END
 };
+
+/* ---- Linux S_IFIFO named pipes ------------------------------------------ */
+
+#define L_FIFO_MAX 128
+
+struct l_fifo {
+  uint8_t active;
+  uint32_t gen;
+  uint64_t dev;
+  uint64_t ino;
+  uint32_t mode;
+  uint32_t uid;
+  uint32_t gid;
+  int64_t atime;
+  int64_t mtime;
+  int64_t ctime;
+  struct pipe *pp;
+  uint32_t refs;
+  uint32_t r_counter;
+  uint32_t w_counter;
+  struct pid_mask r_open_mask;
+  struct pid_mask w_open_mask;
+};
+
+struct l_fifo_pend {
+  uint8_t active;
+  uint8_t is_write;
+  int slot;
+  uint32_t gen;
+  uint32_t partner_snap;
+};
+
+static struct l_fifo l_fifos[L_FIFO_MAX];
+static struct l_fifo_pend l_fifo_pending[MAX_PROCESSES];
+static spinlock_t l_fifo_lock;
+static volatile int l_fifo_inited;
+extern spinlock_t proc_lock;
+
+static void l_fifo_init_once(void) {
+  if (__atomic_load_n(&l_fifo_inited, __ATOMIC_ACQUIRE) == 2) return;
+  if (__atomic_exchange_n(&l_fifo_inited, 1, __ATOMIC_ACQ_REL) == 0) {
+    spinlock_init(&l_fifo_lock);
+    lock_register(&l_fifo_lock, "l_fifo_lock", LOCK_RANK_BACKEND,
+                  LOCK_CLASS_PROCESS);
+    __atomic_store_n(&l_fifo_inited, 2, __ATOMIC_RELEASE);
+  } else {
+    while (__atomic_load_n(&l_fifo_inited, __ATOMIC_ACQUIRE) != 2) {
+      __asm__ volatile("" ::: "memory");
+    }
+  }
+}
+
+static void l_fifo_wake_mask(const struct pid_mask *mask) {
+  for (int wi = 0; wi < PID_MASK_WORDS; wi++) {
+    uint64_t x = mask->w[wi];
+    while (x) {
+      int pid = (wi << 6) + __builtin_ctzll(x);
+      x &= x - 1;
+      process_wakeup(pid);
+    }
+  }
+}
+
+static int l_fifo_find_locked(uint64_t dev, uint64_t ino) {
+  for (int i = 0; i < L_FIFO_MAX; i++) {
+    if (l_fifos[i].active && l_fifos[i].dev == dev && l_fifos[i].ino == ino)
+      return i;
+  }
+  return -1;
+}
+
+static void l_fifo_sync_stat_locked(struct l_fifo *s, const struct k_stat *ks) {
+  s->mode = ks->st_mode;
+  s->uid = ks->st_uid;
+  s->gid = ks->st_gid;
+  s->atime = ks->st_atime;
+  s->mtime = ks->st_mtime;
+  s->ctime = ks->st_ctime;
+}
+
+static void l_fifo_mask_clr(struct pid_mask *m, int pid) {
+  if (pid > 0 && pid < PID_MASK_BITS)
+    m->w[pid >> 6] &= ~(1ull << (pid & 63));
+}
+
+static void l_fifo_kstat_fill(struct k_stat *st, uint32_t dev, uint64_t ino,
+                              uint32_t mode, uint32_t uid, uint32_t gid,
+                              int64_t atime, int64_t mtime, int64_t ctime) {
+  uint8_t *z = (uint8_t *)st;
+  for (unsigned i = 0; i < sizeof(*st); i++) z[i] = 0;
+  st->st_dev = dev;
+  st->st_ino = ino;
+  st->st_mode = mode;
+  st->st_nlink = 1;
+  st->st_uid = uid;
+  st->st_gid = gid;
+  st->st_blksize = 4096;
+  st->st_atime = atime;
+  st->st_mtime = mtime;
+  st->st_ctime = ctime;
+}
+
+static void l_fifo_fill_file(struct file *f, int slot, uint32_t acc,
+                             uint32_t seen_w, int kflags) {
+  f->type = FILE_TYPE_FIFO;
+  f->vfs_mnt = 0;
+  f->fifo.slot = slot;
+  f->fifo.acc = acc;
+  f->fifo.seen_w = seen_w;
+  f->open_flags =
+      (uint32_t)(kflags & ~(0100 | 0200 | 0400 | 01000));
+}
+
+void linux_fifo_forget(int pid) {
+  if (pid <= 0 || pid >= MAX_PROCESSES) return;
+  if (__atomic_load_n(&l_fifo_inited, __ATOMIC_ACQUIRE) != 2) return;
+  if (!__atomic_load_n(&l_fifo_pending[pid].active, __ATOMIC_ACQUIRE)) return;
+
+  spinlock_acquire(&l_fifo_lock);
+  struct l_fifo_pend *pend = &l_fifo_pending[pid];
+  if (!pend->active) {
+    spinlock_release(&l_fifo_lock);
+    return;
+  }
+  int slot = pend->slot;
+  uint32_t gen = pend->gen;
+  int is_write = pend->is_write;
+  pend->active = 0;
+  struct pipe *pp = 0;
+  struct pipe *free_pp = 0;
+  if (slot >= 0 && slot < L_FIFO_MAX && l_fifos[slot].active &&
+      l_fifos[slot].gen == gen) {
+    struct l_fifo *s = &l_fifos[slot];
+    l_fifo_mask_clr(is_write ? &s->w_open_mask : &s->r_open_mask, pid);
+    pp = s->pp;
+    if (s->refs > 0) s->refs--;
+    if (s->refs == 0) {
+      free_pp = s->pp;
+      s->active = 0;
+      s->pp = 0;
+    }
+  }
+  spinlock_release(&l_fifo_lock);
+  if (pp) pipe_close_fifo_end(pp, is_write ? 0 : 1, is_write ? 1 : 0);
+  if (free_pp) pipe_free_fifo(free_pp);
+}
+
+int linux_fifo_open(struct process *task, struct file *f,
+                    const struct k_stat *ks, int kflags) {
+  if (!f || !ks) return -EINVAL;
+  int acc = kflags & 3;
+  if (acc == 3) return -EINVAL;
+  int nonblock = (kflags & K_O_NONBLOCK) != 0;
+  int pid = task ? task->pid : 0;
+  l_fifo_init_once();
+
+  int slot = -1;
+  uint32_t gen = 0;
+  uint32_t partner_snap = 0;
+  int is_write = 0;
+
+  spinlock_acquire(&l_fifo_lock);
+  if (pid > 0 && pid < MAX_PROCESSES && l_fifo_pending[pid].active) {
+    struct l_fifo_pend *pend = &l_fifo_pending[pid];
+    int ps = pend->slot;
+    if (ps >= 0 && ps < L_FIFO_MAX && l_fifos[ps].active &&
+        l_fifos[ps].gen == pend->gen && l_fifos[ps].dev == ks->st_dev &&
+        l_fifos[ps].ino == ks->st_ino && acc == (pend->is_write ? 1 : 0)) {
+      struct l_fifo *s = &l_fifos[ps];
+      l_fifo_sync_stat_locked(s, ks);
+      int arrived = pend->is_write
+                        ? ((s->r_counter != pend->partner_snap) ||
+                           (__atomic_load_n(&s->pp->reader_count,
+                                           __ATOMIC_ACQUIRE) > 0))
+                        : ((s->w_counter != pend->partner_snap) ||
+                           (__atomic_load_n(&s->pp->writer_count,
+                                           __ATOMIC_ACQUIRE) > 0));
+      if (arrived) {
+        uint32_t sw = !pend->is_write ? pend->partner_snap : 0u;
+        pend->active = 0;
+        l_fifo_fill_file(f, ps, (uint32_t)acc, sw, kflags);
+        spinlock_release(&l_fifo_lock);
+        return 0;
+      }
+      slot = ps;
+      gen = s->gen;
+      is_write = pend->is_write;
+      partner_snap = pend->partner_snap;
+      spinlock_release(&l_fifo_lock);
+      goto park_wait;
+    }
+    /* Stale pending entry from a prior aborted/different syscall: clean it up. */
+    uint32_t og = pend->gen;
+    int ow = pend->is_write;
+    pend->active = 0;
+    struct pipe *opp = 0;
+    struct pipe *ofree = 0;
+    if (ps >= 0 && ps < L_FIFO_MAX && l_fifos[ps].active &&
+        l_fifos[ps].gen == og) {
+      struct l_fifo *os = &l_fifos[ps];
+      l_fifo_mask_clr(ow ? &os->w_open_mask : &os->r_open_mask, pid);
+      opp = os->pp;
+      if (os->refs > 0) os->refs--;
+      if (os->refs == 0) {
+        ofree = os->pp;
+        os->active = 0;
+        os->pp = 0;
+      }
+    }
+    spinlock_release(&l_fifo_lock);
+    if (opp) pipe_close_fifo_end(opp, ow ? 0 : 1, ow ? 1 : 0);
+    if (ofree) pipe_free_fifo(ofree);
+    spinlock_acquire(&l_fifo_lock);
+  }
+
+  for (;;) {
+    slot = l_fifo_find_locked(ks->st_dev, ks->st_ino);
+    if (acc == 1 && nonblock &&
+        (slot < 0 ||
+         __atomic_load_n(&l_fifos[slot].pp->reader_count, __ATOMIC_ACQUIRE) ==
+             0)) {
+      spinlock_release(&l_fifo_lock);
+      return -ENXIO;
+    }
+    if (slot >= 0) break;
+
+    spinlock_release(&l_fifo_lock);
+    struct pipe *new_pp = pipe_alloc_fifo(1);
+    if (!new_pp) return -ENFILE;
+    spinlock_acquire(&l_fifo_lock);
+    slot = l_fifo_find_locked(ks->st_dev, ks->st_ino);
+    if (slot >= 0) {
+      spinlock_release(&l_fifo_lock);
+      pipe_free_fifo(new_pp);
+      spinlock_acquire(&l_fifo_lock);
+      break;
+    }
+    int free_i = -1;
+    for (int i = 0; i < L_FIFO_MAX; i++) {
+      if (!l_fifos[i].active) {
+        free_i = i;
+        break;
+      }
+    }
+    if (free_i < 0) {
+      spinlock_release(&l_fifo_lock);
+      pipe_free_fifo(new_pp);
+      return -ENFILE;
+    }
+    struct l_fifo *ns = &l_fifos[free_i];
+    ns->active = 1;
+    ns->gen++;
+    ns->dev = ks->st_dev;
+    ns->ino = ks->st_ino;
+    l_fifo_sync_stat_locked(ns, ks);
+    ns->pp = new_pp;
+    ns->refs = 0;
+    ns->r_counter = 0;
+    ns->w_counter = 0;
+    pid_mask_zero(&ns->r_open_mask);
+    pid_mask_zero(&ns->w_open_mask);
+    slot = free_i;
+    break;
+  }
+
+  struct l_fifo *s = &l_fifos[slot];
+  l_fifo_sync_stat_locked(s, ks);
+  struct pipe *pp = s->pp;
+  struct pid_mask wake_r, wake_w;
+  pid_mask_zero(&wake_r);
+  pid_mask_zero(&wake_w);
+
+  if (acc == 0) {
+    uint32_t init_w = s->w_counter;
+    uint32_t cur_writers =
+        __atomic_load_n(&pp->writer_count, __ATOMIC_ACQUIRE);
+    s->refs++;
+    s->r_counter++;
+    pipe_open_fifo_end(pp, 1, 0);
+    wake_w = s->w_open_mask;
+    pid_mask_zero(&s->w_open_mask);
+    if (nonblock || cur_writers > 0 || pid <= 0 || pid >= MAX_PROCESSES) {
+      uint32_t sw = (cur_writers > 0) ? (init_w - 1u) : init_w;
+      l_fifo_fill_file(f, slot, 0, sw, kflags);
+      spinlock_release(&l_fifo_lock);
+      l_fifo_wake_mask(&wake_w);
+      poll_notify_obj(pp);
+      return 0;
+    }
+    gen = s->gen;
+    is_write = 0;
+    partner_snap = init_w;
+    l_fifo_pending[pid].active = 1;
+    l_fifo_pending[pid].is_write = 0;
+    l_fifo_pending[pid].slot = slot;
+    l_fifo_pending[pid].gen = gen;
+    l_fifo_pending[pid].partner_snap = partner_snap;
+    spinlock_release(&l_fifo_lock);
+    l_fifo_wake_mask(&wake_w);
+    poll_notify_obj(pp);
+  } else if (acc == 1) {
+    uint32_t cur_readers =
+        __atomic_load_n(&pp->reader_count, __ATOMIC_ACQUIRE);
+    if (nonblock && cur_readers == 0) {
+      struct pipe *free_pp = 0;
+      if (s->refs == 0) {
+        free_pp = s->pp;
+        s->active = 0;
+        s->pp = 0;
+      }
+      spinlock_release(&l_fifo_lock);
+      if (free_pp) pipe_free_fifo(free_pp);
+      return -ENXIO;
+    }
+    uint32_t init_r = s->r_counter;
+    s->refs++;
+    s->w_counter++;
+    pipe_open_fifo_end(pp, 0, 1);
+    wake_r = s->r_open_mask;
+    pid_mask_zero(&s->r_open_mask);
+    if (nonblock || cur_readers > 0 || pid <= 0 || pid >= MAX_PROCESSES) {
+      l_fifo_fill_file(f, slot, 1, 0, kflags);
+      spinlock_release(&l_fifo_lock);
+      l_fifo_wake_mask(&wake_r);
+      poll_notify_obj(pp);
+      return 0;
+    }
+    gen = s->gen;
+    is_write = 1;
+    partner_snap = init_r;
+    l_fifo_pending[pid].active = 1;
+    l_fifo_pending[pid].is_write = 1;
+    l_fifo_pending[pid].slot = slot;
+    l_fifo_pending[pid].gen = gen;
+    l_fifo_pending[pid].partner_snap = partner_snap;
+    spinlock_release(&l_fifo_lock);
+    l_fifo_wake_mask(&wake_r);
+    poll_notify_obj(pp);
+  } else {
+    s->refs++;
+    s->r_counter++;
+    s->w_counter++;
+    pipe_open_fifo_end(pp, 1, 1);
+    wake_r = s->r_open_mask;
+    wake_w = s->w_open_mask;
+    pid_mask_zero(&s->r_open_mask);
+    pid_mask_zero(&s->w_open_mask);
+    l_fifo_fill_file(f, slot, 2, s->w_counter - 1u, kflags);
+    spinlock_release(&l_fifo_lock);
+    l_fifo_wake_mask(&wake_r);
+    l_fifo_wake_mask(&wake_w);
+    poll_notify_obj(pp);
+    return 0;
+  }
+
+park_wait:;
+  uint64_t pflags = spinlock_acquire_irqsave(&proc_lock);
+  spinlock_acquire(&l_fifo_lock);
+  if (slot < 0 || slot >= L_FIFO_MAX || !l_fifos[slot].active ||
+      l_fifos[slot].gen != gen) {
+    if (pid > 0 && pid < MAX_PROCESSES) l_fifo_pending[pid].active = 0;
+    spinlock_release(&l_fifo_lock);
+    spinlock_release_irqrestore(&proc_lock, pflags);
+    return -EIO;
+  }
+  struct l_fifo *ws = &l_fifos[slot];
+  int ready = is_write ? ((ws->r_counter != partner_snap) ||
+                          (__atomic_load_n(&ws->pp->reader_count,
+                                           __ATOMIC_ACQUIRE) > 0))
+                       : ((ws->w_counter != partner_snap) ||
+                          (__atomic_load_n(&ws->pp->writer_count,
+                                           __ATOMIC_ACQUIRE) > 0));
+  if (ready) {
+    if (pid > 0 && pid < MAX_PROCESSES) l_fifo_pending[pid].active = 0;
+    l_fifo_fill_file(f, slot, is_write ? 1u : 0u,
+                     is_write ? 0u : partner_snap, kflags);
+    spinlock_release(&l_fifo_lock);
+    spinlock_release_irqrestore(&proc_lock, pflags);
+    return 0;
+  }
+  if (task && linux_compat_sig_deliverable(task)) {
+    if (pid > 0 && pid < MAX_PROCESSES) l_fifo_pending[pid].active = 0;
+    l_fifo_mask_clr(is_write ? &ws->w_open_mask : &ws->r_open_mask, pid);
+    struct pipe *wpp = ws->pp;
+    struct pipe *free_pp = 0;
+    if (ws->refs > 0) ws->refs--;
+    if (ws->refs == 0) {
+      free_pp = ws->pp;
+      ws->active = 0;
+      ws->pp = 0;
+    }
+    spinlock_release(&l_fifo_lock);
+    spinlock_release_irqrestore(&proc_lock, pflags);
+    if (wpp) pipe_close_fifo_end(wpp, is_write ? 0 : 1, is_write ? 1 : 0);
+    if (free_pp) pipe_free_fifo(free_pp);
+    return -EINTR;
+  }
+  if (task && process_park_ok_locked(task)) {
+    pid_mask_set(is_write ? &ws->w_open_mask : &ws->r_open_mask, pid);
+    task->state = PROC_STATE_BLOCKED;
+  }
+  spinlock_release(&l_fifo_lock);
+  spinlock_release_irqrestore(&proc_lock, pflags);
+  return FS_OPEN_PARKED;
+}
+
+int linux_fifo_reopen_desc(struct process *task, struct file *orig, int kflags,
+                           struct file *nf) {
+  if (!orig || !nf || orig->type != FILE_TYPE_FIFO) return -ENOENT;
+  l_fifo_init_once();
+  int slot = orig->fifo.slot;
+  struct k_stat ks;
+  spinlock_acquire(&l_fifo_lock);
+  if (slot < 0 || slot >= L_FIFO_MAX || !l_fifos[slot].active) {
+    spinlock_release(&l_fifo_lock);
+    return -ENOENT;
+  }
+  struct l_fifo *s = &l_fifos[slot];
+  if (kflags & 0x200000 /* L_O_PATH */) {
+    s->refs++;
+    l_fifo_fill_file(nf, slot, 3u, 0u, kflags);
+    for (int i = 0; i < VFS_PATH_MAX; i++) {
+      nf->path[i] = orig->path[i];
+      if (!orig->path[i]) break;
+    }
+    spinlock_release(&l_fifo_lock);
+    return 0;
+  }
+  l_fifo_kstat_fill(&ks, (uint32_t)s->dev, (unsigned long)s->ino, s->mode,
+                    s->uid, s->gid, s->atime, s->mtime, s->ctime);
+  spinlock_release(&l_fifo_lock);
+  int rc = linux_fifo_open(task, nf, &ks, kflags);
+  if (rc == 0) {
+    for (int i = 0; i < VFS_PATH_MAX; i++) {
+      nf->path[i] = orig->path[i];
+      if (!orig->path[i]) break;
+    }
+  }
+  return rc;
+}
+
+void linux_fifo_close(int slot, uint32_t acc) {
+  if (slot < 0 || slot >= L_FIFO_MAX) return;
+  if (__atomic_load_n(&l_fifo_inited, __ATOMIC_ACQUIRE) != 2) return;
+  spinlock_acquire(&l_fifo_lock);
+  if (!l_fifos[slot].active) {
+    spinlock_release(&l_fifo_lock);
+    return;
+  }
+  struct l_fifo *s = &l_fifos[slot];
+  struct pipe *pp = s->pp;
+  int r_dec = (acc == 0u || acc == 2u) ? 1 : 0;
+  int w_dec = (acc == 1u || acc == 2u) ? 1 : 0;
+  struct pipe *free_pp = 0;
+  if (s->refs > 0) s->refs--;
+  if (s->refs == 0) {
+    free_pp = s->pp;
+    s->active = 0;
+    s->pp = 0;
+  }
+  spinlock_release(&l_fifo_lock);
+  if (pp && (r_dec || w_dec)) pipe_close_fifo_end(pp, r_dec, w_dec);
+  if (free_pp) pipe_free_fifo(free_pp);
+}
+
+struct pipe *linux_fifo_pipe(const struct file *f) {
+  if (!f || f->type != FILE_TYPE_FIFO) return 0;
+  int slot = f->fifo.slot;
+  if (slot < 0 || slot >= L_FIFO_MAX) return 0;
+  return l_fifos[slot].pp;
+}
+
+int linux_fifo_read(struct file *f, void *buf, int size) {
+  if (!f || f->type != FILE_TYPE_FIFO) return -EBADF;
+  if (f->fifo.acc != 0u && f->fifo.acc != 2u) return -EBADF;
+  struct pipe *pp = linux_fifo_pipe(f);
+  if (!pp) return -EBADF;
+  return pipe_read_ex(pp, buf, size, (f->open_flags & K_O_NONBLOCK) != 0);
+}
+
+int linux_fifo_writev(struct file *f, const struct pipe_seg *seg, int nseg,
+                      uint64_t key, struct trap_frame *tf) {
+  if (!f || f->type != FILE_TYPE_FIFO) return -EBADF;
+  if (f->fifo.acc != 1u && f->fifo.acc != 2u) return -EBADF;
+  struct pipe *pp = linux_fifo_pipe(f);
+  if (!pp) return -EBADF;
+  return pipe_writev_ex(pp, seg, nseg, (f->open_flags & K_O_NONBLOCK) != 0,
+                        key, tf);
+}
+
+int linux_fifo_avail(struct file *f) {
+  if (!f || f->type != FILE_TYPE_FIFO) return -1;
+  struct pipe *pp = linux_fifo_pipe(f);
+  if (!pp) return -1;
+  return pipe_available(pp);
+}
+
+int linux_fifo_probe(struct file *f, int *r, int *w, int *e, int *hup,
+                     uint32_t *rx_gen, uint32_t *tx_gen) {
+  if (!f || f->type != FILE_TYPE_FIFO) return -1;
+  if (f->open_flags & 0x200000 /* L_O_PATH */) return 0;
+  int slot = f->fifo.slot;
+  if (slot < 0 || slot >= L_FIFO_MAX) return -1;
+  struct l_fifo *s = &l_fifos[slot];
+  struct pipe *pp = s->pp;
+  if (!pp) return -1;
+
+  uint32_t count = __atomic_load_n(&pp->count, __ATOMIC_ACQUIRE);
+  uint32_t readers = __atomic_load_n(&pp->reader_count, __ATOMIC_ACQUIRE);
+  uint32_t writers = __atomic_load_n(&pp->writer_count, __ATOMIC_ACQUIRE);
+  uint32_t cap = __atomic_load_n(&pp->cap, __ATOMIC_ACQUIRE);
+  uint32_t w_cnt = __atomic_load_n(&s->w_counter, __ATOMIC_ACQUIRE);
+  uint32_t space = cap > count ? cap - count : 0;
+  int writable = cap > PIPE_BUF_ATOMIC ? space >= PIPE_BUF_ATOMIC : space > 0;
+
+  if (f->fifo.acc == 0u || f->fifo.acc == 2u) {
+    if (rx_gen) *rx_gen = __atomic_load_n(&pp->rx_gen, __ATOMIC_ACQUIRE);
+    if (count > 0) *r = 1;
+    if (writers == 0 && f->fifo.seen_w != w_cnt) {
+      *r = 1;
+      *hup = 1;
+    }
+  }
+  if (f->fifo.acc == 1u || f->fifo.acc == 2u) {
+    if (tx_gen) *tx_gen = __atomic_load_n(&pp->tx_gen, __ATOMIC_ACQUIRE);
+    if (readers == 0) {
+      *w = 1;
+      *e = 1;
+    } else if (writable) {
+      *w = 1;
+    }
+  }
+  return 0;
+}
+
+int linux_fifo_fstat(struct file *f, int g_fd, struct k_stat *st) {
+  if (!f || f->type != FILE_TYPE_FIFO || !st) return -1;
+  int slot = f->fifo.slot;
+  if (slot >= 0 && slot < L_FIFO_MAX &&
+      __atomic_load_n(&l_fifo_inited, __ATOMIC_ACQUIRE) == 2) {
+    spinlock_acquire(&l_fifo_lock);
+    if (l_fifos[slot].active) {
+      struct l_fifo *s = &l_fifos[slot];
+      l_fifo_kstat_fill(st, (uint32_t)s->dev, (unsigned long)s->ino,
+                        K_S_IFIFO | (s->mode & 07777u), s->uid, s->gid,
+                        s->atime, s->mtime, s->ctime);
+      spinlock_release(&l_fifo_lock);
+      return 0;
+    }
+    spinlock_release(&l_fifo_lock);
+  }
+  l_fifo_kstat_fill(st, 0x00000802u /* K_DEV_PIPE */,
+                    (unsigned long)g_fd + 1, K_S_IFIFO | 0600, 0, 0, 0, 0, 0);
+  return 0;
+}
 
 #if KERNEL_MODE_UNIT_TEST && defined(__x86_64__)
 #include "unit_test.h"

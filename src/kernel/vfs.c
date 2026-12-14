@@ -1197,6 +1197,30 @@ int vfs_mkdir(const char *path) {
   return vfs_mkdir_mode(path, 0777) == 0 ? 0 : -1;
 }
 
+int vfs_mknod(const char *path, int mode) {
+  if (!path) return -EINVAL;
+  char cur_abs[VFS_PATH_MAX];
+  if (vfs_abs_path(path, cur_abs, sizeof cur_abs) != 0) return -ENAMETOOLONG;
+  if (!vfs_chroot_ok(cur_abs)) return -ENOENT;
+
+  for (int hop = 0; hop < VFS_MAX_SYMLINK_HOPS; hop++) {
+    const char *rel = 0;
+    struct vfs_mount *mnt = vfs_resolve_mount(cur_abs, &rel);
+    if (!mnt || !mnt->ops || !mnt->ops->mknod) return -EPERM;
+
+    char redir[VFS_PATH_MAX];
+    redir[0] = '\0';
+    int rc = mnt->ops->mknod(mnt, rel, mode, redir, sizeof redir);
+    if (rc == VFS_REDIRECT) {
+      if (vfs_redirect_step(cur_abs, redir) != 0) return -ENAMETOOLONG;
+      continue;
+    }
+    if (rc == 0) vfs_dcache_invalidate_path(mnt, rel);
+    return rc;
+  }
+  return -ELOOP;
+}
+
 int vfs_statfs_path(const char *path, struct vfs_statfs *out) {
   if (!path || !out) return -EINVAL;
   char abs[VFS_PATH_MAX];
@@ -1373,6 +1397,8 @@ int vfs_setattr_path(const char *path, int follow, const struct vfs_setattr *sa)
 int vfs_setattr_file(struct file *f, const struct vfs_setattr *sa) {
   if (!f || !sa) return -EBADF;
   if (f->type == FILE_TYPE_EMPTY || f->type == FILE_TYPE_UNINIT) return -EBADF;
+  if (f->type == FILE_TYPE_FIFO && f->path[0] == '/')
+    return vfs_setattr_path(f->path, 0, sa);
   if (f->vfs_mnt && f->vfs_mnt->ops && f->vfs_mnt->ops->fsetattr) {
     int rc = f->vfs_mnt->ops->fsetattr(f->vfs_mnt, f, sa);
     if (rc == 0) {

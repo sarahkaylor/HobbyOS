@@ -195,6 +195,28 @@ static int stat_out(struct process *p, char *abs, int follow, uint64_t ust) {
 
 /* ---- open ---------------------------------------------------------------- */
 
+static int e2c_park(struct process *p, struct trap_frame *tf) {
+  if (linux_compat_sig_deliverable(p)) {
+    uint64_t pf = spinlock_acquire_irqsave(&proc_lock);
+    if (p->state == PROC_STATE_BLOCKED)
+      p->state = PROC_STATE_RUNNING;
+    p->wake_ms = 0;
+    p->wake_us = 0;
+    p->poll_waiting = 0;
+    file_select_forget(p->pid);
+    spinlock_release_irqrestore(&proc_lock, pf);
+    return ret(tf, -EINTR);
+  }
+#ifdef __x86_64__
+  if ((tf->cs & 3) == 3) tf->elr -= 2;
+#else
+  tf->elr -= 4;
+#endif
+  save_context(p, tf);
+  schedule(tf, 0);
+  return 1;
+}
+
 static int e2c_open_common(struct process *p, struct trap_frame *tf, int dirfd,
                            uint64_t upath, int flags, int mode) {
   if (flags & L_O_PATH)
@@ -213,6 +235,7 @@ static int e2c_open_common(struct process *p, struct trap_frame *tf, int dirfd,
   if (o <= 0) return o < 0 ? ret(tf, o) : 0;
   int fd = file_open_mode(p, abs, l_open_flags_to_kernel(flags) & ~L_O_CLOEXEC,
                           mode);
+  if (fd == FS_OPEN_PARKED) return e2c_park(p, tf);
   if (fd >= 0 && mnt_id != 0)
     (void)file_set_mnt_anchor(p, fd, mnt_id, mnt_rel);
   if (fd >= 0 && (flags & L_O_CLOEXEC))

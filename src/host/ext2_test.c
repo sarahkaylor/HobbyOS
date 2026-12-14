@@ -28,6 +28,7 @@
 #include <unistd.h>
 
 #include "ext2.h"
+#include "ext4_fsck.h"
 #include "crc32c.h"
 #include "jbd2.h"
 #include "part.h"
@@ -2930,6 +2931,84 @@ static void scenario_ext4_jbd2_crash_mke2fs(void) {
   wlog_clear();
 }
 
+static void scenario_ext4_mknod_fifo_synth(void) {
+  printf("scenario ext4_mknod_fifo_synth (EXT2_S_IFIFO + EXT2_FT_FIFO + fsck)\n");
+  uint32_t bs = 4096u;
+  uint32_t nblks = 256u;
+  for (int with_j = 0; with_j <= 1; with_j++) {
+    uint8_t *img = calloc(nblks, bs);
+    struct ext2_fs *fs = calloc(1, sizeof *fs);
+    CHECK(img && fs, "fifo alloc j=%d", with_j);
+    if (img && fs) {
+      h_format_ext4_csum(img, nblks, bs, with_j);
+      struct h_ram ram = {img, (uint64_t)nblks * 8u};
+      struct ext2_dev dev = {&ram, h_ram_read, h_ram_write, ram.nsecs, 0};
+      fs->now = host_now;
+      fs->alloc_buf = host_alloc;
+      fs->cache_cap = 64;
+      CHECK(ext2_mount(fs, &dev, 0) == 0, "fifo mount j=%d", with_j);
+
+      uint32_t fino = 0;
+      CHECK(ext2_mknod(fs, EXT2_ROOT_INO, "steam.pipe", 10,
+                       EXT2_S_IFIFO | 0600, &fino) == 0,
+            "fifo ext2_mknod j=%d", with_j);
+      CHECK(fino != 0, "fifo ino nonzero j=%d", with_j);
+      uint32_t dup_ino = 0;
+      CHECK(ext2_mknod(fs, EXT2_ROOT_INO, "steam.pipe", 10,
+                       EXT2_S_IFIFO | 0600, &dup_ino) == -EEXIST,
+            "fifo duplicate EEXIST j=%d", with_j);
+      CHECK(ext2_mknod(fs, EXT2_ROOT_INO, "badchr", 6,
+                       EXT2_S_IFCHR | 0600, &dup_ino) == -EPERM,
+            "fifo reject S_IFCHR EPERM j=%d", with_j);
+
+      struct ext2_stat es;
+      CHECK(ext2_stat(fs, fino, &es) == 0, "fifo ext2_stat j=%d", with_j);
+      CHECK((es.mode & EXT2_S_IFMT) == EXT2_S_IFIFO && (es.mode & 0777) == 0600,
+            "fifo mode S_IFIFO|0600 j=%d", with_j);
+      CHECK(es.size == 0, "fifo zero size j=%d", with_j);
+
+      uint64_t pos = 0;
+      uint32_t rino = 0;
+      uint8_t rft = 0;
+      char rnm[EXT2_NAME_MAX + 1];
+      int rnl = 0;
+      int saw_fifo = 0;
+      while (ext2_readdir(fs, EXT2_ROOT_INO, &pos, &rino, &rft, rnm, &rnl) > 0) {
+        if (rnl == 10 && memcmp(rnm, "steam.pipe", 10) == 0) {
+          CHECK(rino == fino && rft == EXT2_FT_FIFO, "fifo readdir ft j=%d",
+                with_j);
+          saw_fifo = 1;
+        }
+      }
+      CHECK(saw_fifo, "fifo present in readdir j=%d", with_j);
+      CHECK(ext2_umount(fs) == 0, "fifo umount 1 j=%d", with_j);
+
+      struct ext4_fsck_opts fopts = {1, 0, 0, 0, 1};
+      struct ext4_fsck_stats fstats;
+      memset(&fstats, 0, sizeof fstats);
+      CHECK(ext4_fsck_run(&dev, &fopts, malloc, free, 0, &fstats) ==
+                EXT4_FSCK_OK,
+            "fifo fsck clean after mknod j=%d", with_j);
+
+      memset(fs, 0, sizeof *fs);
+      fs->now = host_now;
+      fs->alloc_buf = host_alloc;
+      fs->cache_cap = 64;
+      CHECK(ext2_mount(fs, &dev, 0) == 0, "fifo remount j=%d", with_j);
+      CHECK(ext2_unlink(fs, EXT2_ROOT_INO, "steam.pipe", 10) == 0,
+            "fifo unlink j=%d", with_j);
+      CHECK(ext2_umount(fs) == 0, "fifo umount 2 j=%d", with_j);
+
+      memset(&fstats, 0, sizeof fstats);
+      CHECK(ext4_fsck_run(&dev, &fopts, malloc, free, 0, &fstats) ==
+                EXT4_FSCK_OK,
+            "fifo fsck clean after unlink j=%d", with_j);
+    }
+    free(fs);
+    free(img);
+  }
+}
+
 int main(void) {
   scenario_crc32c();
   scenario_part_probe();
@@ -2937,6 +3016,7 @@ int main(void) {
   scenario_ext4_rw_synth();
   scenario_jbd2_synth();
   scenario_ext4_hardening_synth();
+  scenario_ext4_mknod_fifo_synth();
   if (find_tool(mke2fs_bin, sizeof mke2fs_bin, "mke2fs") ||
       find_tool(e2fsck_bin, sizeof e2fsck_bin, "e2fsck") ||
       find_tool(debugfs_bin, sizeof debugfs_bin, "debugfs")) {

@@ -3872,7 +3872,7 @@ void linux_ns_sync_fs_cwd(struct process *p, const char *new_cwd) {
 
 #ifdef __x86_64__
 static int ns_check_ro_at(struct process *p, int mnt_id, int dirfd,
-                          uint64_t upath) {
+                          uint64_t upath, int open_flags) {
   if (!upath) return 0;
   char kp[VFS_PATH_MAX];
   if (l_copy_cstr(p, kp, upath, sizeof(kp)) != 0 || kp[0] == '\0') return 0;
@@ -3888,6 +3888,24 @@ static int ns_check_ro_at(struct process *p, int mnt_id, int dirfd,
       (mnt_id >= 0 && mnt_id < LINUX_NS_MAX_MNT) ? g_mnt_ns[mnt_id] : 0;
   ro = lns_mnt_is_ro(m, ns_path);
   spinlock_release(&g_ns_lock);
+  if (ro && open_flags >= 0 && !(open_flags & L_O_EXCL)) {
+    /* Linux may_open(): existing FIFOs, sockets, and device nodes are
+     * openable for write even across --ro-bind mounts (only nonexistent
+     * O_CREAT or regular files/dirs are refused with -EROFS). */
+    char host_abs[VFS_PATH_MAX];
+    int follow_m = (open_flags & L_O_NOFOLLOW) ? 0 : LNS_FOLLOW_SYMLINKS;
+    if (linux_ns_resolve_path_ex(p, dirfd, kp, follow_m, host_abs,
+                                 sizeof(host_abs)) == 0) {
+      struct k_stat ks;
+      if (vfs_stat(host_abs, !(open_flags & L_O_NOFOLLOW), &ks) == 0) {
+        uint32_t fmt = ks.st_mode & K_S_IFMT;
+        if (fmt == K_S_IFIFO || fmt == K_S_IFCHR || fmt == K_S_IFBLK ||
+            fmt == K_S_IFSOCK) {
+          return 0;
+        }
+      }
+    }
+  }
   return ro;
 }
 #endif
@@ -3920,7 +3938,7 @@ int linux_ns_check_ro(struct process *p, struct trap_frame *tf, uint64_t nr) {
     int flags = (int)l_argi(tf, 1);
     if (!(flags & L_O_PATH) &&
         ((flags & 3) != 0 || (flags & (L_O_CREAT | L_O_TRUNC | L_O_APPEND)))) {
-      ro = ns_check_ro_at(p, mnt_id, L_AT_FDCWD, l_arg(tf, 0));
+      ro = ns_check_ro_at(p, mnt_id, L_AT_FDCWD, l_arg(tf, 0), flags);
     }
     break;
   }
@@ -3928,7 +3946,7 @@ int linux_ns_check_ro(struct process *p, struct trap_frame *tf, uint64_t nr) {
     int flags = (int)l_argi(tf, 2);
     if (!(flags & L_O_PATH) &&
         ((flags & 3) != 0 || (flags & (L_O_CREAT | L_O_TRUNC | L_O_APPEND)))) {
-      ro = ns_check_ro_at(p, mnt_id, (int)l_argi(tf, 0), l_arg(tf, 1));
+      ro = ns_check_ro_at(p, mnt_id, (int)l_argi(tf, 0), l_arg(tf, 1), flags);
     }
     break;
   }
@@ -3947,7 +3965,8 @@ int linux_ns_check_ro(struct process *p, struct trap_frame *tf, uint64_t nr) {
       if (!(flags & L_O_PATH) &&
           ((flags & 3) != 0 ||
            (flags & (L_O_CREAT | L_O_TRUNC | L_O_APPEND)))) {
-        ro = ns_check_ro_at(p, mnt_id, (int)l_argi(tf, 0), l_arg(tf, 1));
+        ro = ns_check_ro_at(p, mnt_id, (int)l_argi(tf, 0), l_arg(tf, 1),
+                            flags);
       }
     }
     break;
@@ -3960,7 +3979,7 @@ int linux_ns_check_ro(struct process *p, struct trap_frame *tf, uint64_t nr) {
   case L_SYS_chmod:
   case 76:  /* truncate */
   case 133: /* mknod */
-    ro = ns_check_ro_at(p, mnt_id, L_AT_FDCWD, l_arg(tf, 0));
+    ro = ns_check_ro_at(p, mnt_id, L_AT_FDCWD, l_arg(tf, 0), -1);
     break;
   case L_SYS_unlinkat:
   case L_SYS_mkdirat:
@@ -3968,33 +3987,33 @@ int linux_ns_check_ro(struct process *p, struct trap_frame *tf, uint64_t nr) {
   case L_SYS_utimensat:
   case 259: /* mknodat */
   case 260: /* fchownat */
-    ro = ns_check_ro_at(p, mnt_id, (int)l_argi(tf, 0), l_arg(tf, 1));
+    ro = ns_check_ro_at(p, mnt_id, (int)l_argi(tf, 0), l_arg(tf, 1), -1);
     break;
   case L_SYS_access:
     if (l_argi(tf, 1) & 2 /* W_OK */)
-      ro = ns_check_ro_at(p, mnt_id, L_AT_FDCWD, l_arg(tf, 0));
+      ro = ns_check_ro_at(p, mnt_id, L_AT_FDCWD, l_arg(tf, 0), -1);
     break;
   case L_SYS_faccessat:
   case L_SYS_faccessat2:
     if (l_argi(tf, 2) & 2 /* W_OK */)
-      ro = ns_check_ro_at(p, mnt_id, (int)l_argi(tf, 0), l_arg(tf, 1));
+      ro = ns_check_ro_at(p, mnt_id, (int)l_argi(tf, 0), l_arg(tf, 1), -1);
     break;
   case L_SYS_rename:
   case L_SYS_link:
-    ro = ns_check_ro_at(p, mnt_id, L_AT_FDCWD, l_arg(tf, 0)) ||
-         ns_check_ro_at(p, mnt_id, L_AT_FDCWD, l_arg(tf, 1));
+    ro = ns_check_ro_at(p, mnt_id, L_AT_FDCWD, l_arg(tf, 0), -1) ||
+         ns_check_ro_at(p, mnt_id, L_AT_FDCWD, l_arg(tf, 1), -1);
     break;
   case L_SYS_renameat:
   case 316: /* renameat2 */
   case 265: /* linkat */
-    ro = ns_check_ro_at(p, mnt_id, (int)l_argi(tf, 0), l_arg(tf, 1)) ||
-         ns_check_ro_at(p, mnt_id, (int)l_argi(tf, 2), l_arg(tf, 3));
+    ro = ns_check_ro_at(p, mnt_id, (int)l_argi(tf, 0), l_arg(tf, 1), -1) ||
+         ns_check_ro_at(p, mnt_id, (int)l_argi(tf, 2), l_arg(tf, 3), -1);
     break;
   case 88: /* symlink */
-    ro = ns_check_ro_at(p, mnt_id, L_AT_FDCWD, l_arg(tf, 1));
+    ro = ns_check_ro_at(p, mnt_id, L_AT_FDCWD, l_arg(tf, 1), -1);
     break;
   case 266: /* symlinkat */
-    ro = ns_check_ro_at(p, mnt_id, (int)l_argi(tf, 1), l_arg(tf, 2));
+    ro = ns_check_ro_at(p, mnt_id, (int)l_argi(tf, 1), l_arg(tf, 2), -1);
     break;
   default:
     break;

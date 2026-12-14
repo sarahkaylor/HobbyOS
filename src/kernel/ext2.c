@@ -3065,13 +3065,21 @@ static int new_inode(struct ext2_fs *fs, uint32_t dir, uint32_t mode,
 
 int ext2_create(struct ext2_fs *fs, uint32_t dir, const char *name, int len,
                 uint16_t perm, uint32_t *ino) {
+  return ext2_mknod(fs, dir, name, len, EXT2_S_IFREG | (perm & 07777), ino);
+}
+
+int ext2_mknod(struct ext2_fs *fs, uint32_t dir, const char *name, int len,
+               uint16_t mode, uint32_t *ino) {
+  uint16_t fmt = mode & EXT2_S_IFMT;
+  if (fmt != EXT2_S_IFREG && fmt != EXT2_S_IFIFO && fmt != EXT2_S_IFSOCK)
+    return -EPERM;
   int err = create_prep(fs, dir, name, len);
   if (err) return err;
   struct e2i in;
-  err = new_inode(fs, dir, EXT2_S_IFREG | (perm & 07777), ino, &in);
+  err = new_inode(fs, dir, fmt | (mode & 07777), ino, &in);
   if (err) return err;
   err = iwrite(fs, *ino, &in);
-  if (!err) err = dir_add(fs, dir, name, len, *ino, EXT2_FT_REG);
+  if (!err) err = dir_add(fs, dir, name, len, *ino, mode_to_ft(fmt));
   if (err) {
     (void)inode_delete(fs, *ino);
     return err;

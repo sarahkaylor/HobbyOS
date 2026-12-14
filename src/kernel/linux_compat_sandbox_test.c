@@ -19,6 +19,7 @@
 #include "linux_compat_seccomp.h"
 #include "linux_syscall.h"
 #include "process.h"
+#include "vfs.h"
 #include <stdint.h>
 
 static int sb_strstr(const char *hay, const char *needle) {
@@ -922,12 +923,137 @@ static void test_sandbox_mnt_ns_kernel(void) {
   tests_run++;
 }
 
+__attribute__((noinline))
+static void test_sandbox_fifo_kernel(void) {
+  int old_pid = cpu_current_pids[0];
+  int pid1 = process_create();
+  int pid2 = process_create();
+  ASSERT(pid1 > 0 && pid2 > 0);
+  struct process *p1 = process_get_pcb(pid1);
+  struct process *p2 = process_get_pcb(pid2);
+  ASSERT(p1 != 0 && p2 != 0);
+  p1->is_kernel_process = 1;
+  p2->is_kernel_process = 1;
+  p1->state = PROC_STATE_RUNNING;
+  p2->state = PROC_STATE_RUNNING;
+  p1->abi_flags |= PROC_FLAG_LINUX_ABI;
+  p2->abi_flags |= PROC_FLAG_LINUX_ABI;
+  linux_ns_slot_reset(p1);
+  linux_ns_slot_reset(p2);
+  set_current_process_pid(0, pid1);
+
+  uint64_t frames_before = frame_free_count();
+  (void)tmpfs_mkdir("/tmp/.sb_fifo_test", 0755);
+  EXPECT_EQ(vfs_mknod("/tmp/.sb_fifo_test/steam.pipe", L_S_IFIFO | 0600), 0);
+  EXPECT_EQ(vfs_mknod("/tmp/.sb_fifo_test/steam.pipe", L_S_IFIFO | 0600),
+            -EEXIST);
+
+  struct k_stat st;
+  int err = 0;
+  EXPECT_EQ(file_stat_path(p1, "/tmp/.sb_fifo_test/steam.pipe", &st, &err), 0);
+  EXPECT_EQ((int)(st.st_mode & 0170000), (int)K_S_IFIFO);
+
+  /* O_PATH + O_DIRECTORY -> -ENOTDIR; O_PATH succeeds for fstat/bwrap bind. */
+  EXPECT_EQ(file_open(p1, "/tmp/.sb_fifo_test/steam.pipe", L_O_PATH | 0x10000),
+            -ENOTDIR);
+  int opfd = file_open(p1, "/tmp/.sb_fifo_test/steam.pipe", L_O_PATH);
+  ASSERT(opfd >= 0);
+  EXPECT_EQ(file_stat_fd(p1, opfd, &st, &err), 0);
+  EXPECT_EQ((int)(st.st_mode & 0170000), (int)K_S_IFIFO);
+
+  /* Steam handshake: O_WRONLY|O_NONBLOCK before any reader -> -ENXIO. */
+  EXPECT_EQ(file_open(p2, "/tmp/.sb_fifo_test/steam.pipe",
+                      1 | K_O_NONBLOCK),
+            -ENXIO);
+  EXPECT_EQ(file_reopen_fd(p1, opfd, 1 | K_O_NONBLOCK, 0), -ENXIO);
+
+  /* Reader opens O_RDONLY|O_NONBLOCK: no POLLHUP yet before any writer, EOF=0 on read. */
+  int rfd = file_open(p1, "/tmp/.sb_fifo_test/steam.pipe", 0 | K_O_NONBLOCK);
+  ASSERT(rfd >= 0);
+  EXPECT_EQ(file_fd_type(p1, rfd), (int)FILE_TYPE_FIFO);
+  EXPECT_EQ(file_stat_fd(p1, rfd, &st, &err), 0);
+  EXPECT_EQ((int)(st.st_mode & 0170000), (int)K_S_IFIFO);
+  int serr = 0;
+  EXPECT_EQ(file_seek(p1, rfd, 0, 1, &serr), (int64_t)-1);
+  EXPECT_EQ(serr, ESPIPE);
+
+  struct k_pollfd pfd = {rfd, K_POLLIN, 0};
+  EXPECT_EQ(file_poll(p1, &pfd, 1, 0), 0);
+  EXPECT_EQ(pfd.revents, 0);
+  char buf[64];
+  EXPECT_EQ(file_read(p1, rfd, buf, sizeof(buf), 0), 0);
+
+  /* Second process opens O_WRONLY|O_NONBLOCK -> succeeds and sends cmdline. */
+  int wfd = file_reopen_fd(p1, opfd, 1 | K_O_NONBLOCK, 0);
+  ASSERT(wfd >= 0);
+  EXPECT_EQ(file_read(p1, rfd, buf, sizeof(buf), 0), -EAGAIN);
+  const char msg[] = "'steamrt64/steam' '-noreactlogin'\n";
+  EXPECT_EQ(file_write(p1, wfd, msg, (int)(sizeof(msg) - 1), 0),
+            (int)(sizeof(msg) - 1));
+  pfd.revents = 0;
+  EXPECT_EQ(file_poll(p1, &pfd, 1, 0), 1);
+  EXPECT_EQ((int)pfd.revents, K_POLLIN);
+  for (int i = 0; i < (int)sizeof(buf); i++) buf[i] = 0;
+  EXPECT_EQ(file_read(p1, rfd, buf, sizeof(buf), 0), (int)(sizeof(msg) - 1));
+  for (int i = 0; i < (int)(sizeof(msg) - 1); i++) EXPECT_EQ(buf[i], msg[i]);
+
+  /* dup keeps writer open; closing last writer yields POLLHUP + EOF=0. */
+  int wdup = file_dup(p1, wfd);
+  ASSERT(wdup >= 0);
+  file_close(p1, wfd);
+  EXPECT_EQ(file_read(p1, rfd, buf, sizeof(buf), 0), -EAGAIN);
+  file_close(p1, wdup);
+  pfd.revents = 0;
+  EXPECT_EQ(file_poll(p1, &pfd, 1, 0), 1);
+  EXPECT_EQ((pfd.revents & K_POLLHUP) != 0, 1);
+  EXPECT_EQ(file_read(p1, rfd, buf, sizeof(buf), 0), 0);
+
+  /* Closing last reader makes O_WRONLY|O_NONBLOCK return -ENXIO again. */
+  file_close(p1, rfd);
+  file_close(p1, opfd);
+  EXPECT_EQ(file_open(p2, "/tmp/.sb_fifo_test/steam.pipe",
+                      1 | K_O_NONBLOCK),
+            -ENXIO);
+
+  /* O_RDWR opens immediately, supports both write and read, and unlink-while-open survives. */
+  int rwfd = file_open(p1, "/tmp/.sb_fifo_test/steam.pipe", 2 | K_O_NONBLOCK);
+  ASSERT(rwfd >= 0);
+  EXPECT_EQ(file_write(p1, rwfd, "ABCD", 4, 0), 4);
+  EXPECT_EQ(vfs_unlink("/tmp/.sb_fifo_test/steam.pipe"), 0);
+  int rfd2 = file_reopen_fd(p1, rwfd, 0 | K_O_NONBLOCK, 0);
+  ASSERT(rfd2 >= 0);
+  EXPECT_EQ(file_read(p1, rfd2, buf, 4, 0), 4);
+  EXPECT_EQ(buf[0], 'A');
+  EXPECT_EQ(buf[3], 'D');
+  file_close(p1, rfd2);
+  file_close(p1, rwfd);
+
+  /* Recreating same path yields a fresh FIFO instance. */
+  EXPECT_EQ(vfs_mknod("/tmp/.sb_fifo_test/steam.pipe", L_S_IFIFO | 0600), 0);
+  EXPECT_EQ(file_open(p2, "/tmp/.sb_fifo_test/steam.pipe",
+                      1 | K_O_NONBLOCK),
+            -ENXIO);
+  EXPECT_EQ(vfs_unlink("/tmp/.sb_fifo_test/steam.pipe"), 0);
+  (void)tmpfs_rmdir("/tmp/.sb_fifo_test");
+
+  EXPECT_EQ(frame_free_count(), frames_before);
+  set_current_process_pid(0, old_pid);
+  linux_ns_on_exit(p1);
+  linux_ns_on_exit(p2);
+  linux_ns_slot_reset(p1);
+  linux_ns_slot_reset(p2);
+  p1->state = PROC_STATE_FREE;
+  p2->state = PROC_STATE_FREE;
+  tests_run++;
+}
+
 void linux_compat_sandbox_test_suite(void) {
   uart_puts("[UNIT] linux_compat_sandbox_test_suite\n");
   test_sandbox_cred_kernel();
   test_sandbox_ns_and_procfs_kernel();
   test_sandbox_seccomp_kernel_and_frame_leak();
   test_sandbox_mnt_ns_kernel();
+  test_sandbox_fifo_kernel();
 }
 
 #endif /* KERNEL_MODE_UNIT_TEST */

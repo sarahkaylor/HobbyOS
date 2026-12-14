@@ -129,7 +129,9 @@ typedef enum {
   FILE_TYPE_BLKDEV,
   /* Linux PTY endpoints (/dev/ptmx master, /dev/pts/<N> slave) & /dev/pts dir. */
   FILE_TYPE_PTY,
-  FILE_TYPE_PTSDIR
+  FILE_TYPE_PTSDIR,
+  /* Linux-ABI named pipe (S_IFIFO) open description. */
+  FILE_TYPE_FIFO
 } file_type_t;
 
 struct vm_object;
@@ -270,6 +272,11 @@ struct file {
     struct {
       uint32_t cursor;             /**< /dev/pts directory getdents64 cursor */
     } ptsdir;
+    struct {
+      int slot;                    /**< Linux named-pipe (FIFO) slot index */
+      uint32_t acc;                /**< 0=RDONLY, 1=WRONLY, 2=RDWR, 3=O_PATH */
+      uint32_t seen_w;             /**< Writer-open counter snapshot for POLLHUP */
+    } fifo;
   };
   int gidx;                        /**< C1-k5: this slot's global index (the
                                         table is chunked, fs.c gfile) */
@@ -292,6 +299,9 @@ struct file {
 #define GFT_STATIC 512
 
 void fs_init(void);
+/* Park sentinel returned by file_open_mode / file_reopen_fd for blocking
+ * operations (must be < -4095 so it never aliases -ENOENT == -2). */
+#define FS_OPEN_PARKED (-100003)
 struct trap_frame;
 int file_open(struct process *p, const char *filename, int flags);
 /* cp/ext2: open(2) with its mode argument (stored only by the ext2 volume;

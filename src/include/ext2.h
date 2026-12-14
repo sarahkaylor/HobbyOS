@@ -371,6 +371,8 @@ int ext2_lookup(struct ext2_fs *fs, uint32_t dir, const char *name, int len,
                 uint32_t *ino);
 int ext2_create(struct ext2_fs *fs, uint32_t dir, const char *name, int len,
                 uint16_t perm, uint32_t *ino);
+int ext2_mknod(struct ext2_fs *fs, uint32_t dir, const char *name, int len,
+               uint16_t mode, uint32_t *ino);
 int ext2_mkdir(struct ext2_fs *fs, uint32_t dir, const char *name, int len,
                uint16_t perm, uint32_t *ino);
 int ext2_symlink(struct ext2_fs *fs, uint32_t dir, const char *name, int len,
