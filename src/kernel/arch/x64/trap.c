@@ -3206,6 +3206,26 @@ void sync_lower_handler_c(struct trap_frame *tf) {
   uint64_t syscall_num = tf->regs[0]; // rax
   uint32_t sc_cpu = get_cpuid();
   if (sc_cpu < MAX_CPUS) core_in_syscall_pc[sc_cpu].v = (int)syscall_num;
+  if (tf->vector == 0x85u) {
+    struct process *sc_ia32 = current_process();
+    if (sc_ia32 && (sc_ia32->abi_flags & PROC_FLAG_LINUX_IA32)) {
+      sc_ia32->in_sys = 1;
+      sc_ia32->last_syscall = (int64_t)(uint32_t)syscall_num;
+      sc_ia32->sc_rip = tf->elr;
+      extern void linux_compat_ia32_dispatch(struct process *cur,
+                                               struct trap_frame *tf)
+          __attribute__((weak));
+      if (linux_compat_ia32_dispatch)
+        linux_compat_ia32_dispatch(sc_ia32, tf);
+      else
+        tf->regs[0] = (uint64_t)(int64_t)-38;
+      process_signal_trap_exit(tf);
+    } else {
+      tf->regs[0] = (uint64_t)(int64_t)-38;
+    }
+    if (sc_cpu < MAX_CPUS) core_in_syscall_pc[sc_cpu].v = 0;
+    return;
+  }
   /* Fast-path Linux clock_gettime(228) for monotonic/realtime clocks: avoids
    * sc_arg/sys_ring bookkeeping, linux_compat_dispatch (fat16 flush hooks),
    * and double page-table walk; falls through on slow/unmapped buffers or
@@ -4078,7 +4098,7 @@ static void watchdog_tick(uint32_t cpu, struct trap_frame *tf) {
   /* Fast-path high-rate syscalls (vector 0x80): avoid copying the 296-byte
    * trap_frame on every single syscall when we already stamped this CPU in
    * the current millisecond and no stall report is due. */
-  if (tf->vector == 0x80 && wd_pc[cpu].seen_ms == now && now < wd_next_report_ms) {
+  if ((tf->vector == 0x80 || tf->vector == 0x85) && wd_pc[cpu].seen_ms == now && now < wd_next_report_ms) {
     wd_pc[cpu].ticks++;
     return;
   }
@@ -4851,7 +4871,7 @@ static void compat_fault_dump(struct process *cur, struct trap_frame *tf,
     if (vm_user_read(cur, lo, q, (int)sizeof q) == 0) {
       n = (int)(sizeof q / 8);
       for (int i = 0; i + 3 < n; i++) {
-        if (q[i] == 0x1B && q[i + 3] == 0x23) {
+        if ((q[i] == 0x1B || q[i] == 0x12B) && q[i + 3] == 0x23) {
           if (!hits)
             first = (int)((lo + (uint64_t)i * 8) - rsp);
           hits++;
@@ -5232,13 +5252,13 @@ void general_interrupt_handler(struct trap_frame *tf) {
   if (tcpu < MAX_CPUS) {
     prev_vec = cp_fast_cpu[tcpu].last_vec;
     cp_fast_cpu[tcpu].last_vec = (uint32_t)tf->vector;
-    if (sched_tpc[tcpu].trap_depth++ == 0) sched_tpc[tcpu].trap_sys = from_user && tf->vector == 0x80;
+    if (sched_tpc[tcpu].trap_depth++ == 0) sched_tpc[tcpu].trap_sys = from_user && (tf->vector == 0x80 || tf->vector == 0x85);
   }
   /* Always-on lock audit: an IRQ handler must never try to park on a ylock_t,
    * and rank rules do not govern acquisitions from hardware-IRQ context (see
-   * lock.h).  Syscalls (0x80) and CPU exceptions (0..31, e.g. #PF) run in
+   * lock.h).  Syscalls (0x80 / 0x85) and CPU exceptions (0..31, e.g. #PF) run in
    * process/trap context, not hardware IRQ context (matching ARM64). */
-  int is_irq = (tf->vector >= 32 && tf->vector != 0x80);
+  int is_irq = (tf->vector >= 32 && tf->vector != 0x80 && tf->vector != 0x85);
   if (is_irq) {
     lock_audit_irq_enter();
 #ifdef KERNEL_MODE_UNIT_TEST
@@ -5263,11 +5283,11 @@ void general_interrupt_handler(struct trap_frame *tf) {
     }
   }
   TP_MARK(TP_UNWIND);
-  if (from_user && pf_vec != 0x80 && pf_cur0 && current_process() == pf_cur0)
+  if (from_user && pf_vec != 0x80 && pf_vec != 0x85 && pf_cur0 && current_process() == pf_cur0)
     pfstat_trap(pf_vec, pf_tsc() - pf_t0);
   if (from_user) {
     ru_trap_exit();
-    if (tf->vector == 0x80) {
+    if (tf->vector == 0x80 || tf->vector == 0x85) {
       struct process *xc = current_process();
       if (xc) xc->in_sys = 0;
     }
@@ -5349,7 +5369,7 @@ static void general_interrupt_inner(struct trap_frame *tf) {
     extern void cpu_halt_record(uint32_t cpu);
     uint64_t frame_cs = tf->cs;
     int bad_vec = ((uint64_t)tf->vector > 0xFFu);
-    int bad_cs  = (frame_cs != 0x08u && frame_cs != 0x1Bu);
+    int bad_cs  = (frame_cs != 0x08u && frame_cs != 0x1Bu && frame_cs != 0x12Bu);
     if (bad_vec || bad_cs) {
       panic_puts("[TORNFRAME] FAIL - interrupt/fault handler read a torn frame: vector=");
       print_int_raw((int)(uint64_t)tf->vector);
@@ -5420,6 +5440,20 @@ static void general_interrupt_inner(struct trap_frame *tf) {
       if (spinlock_release_if_held_by_me(&proc_lock))
         panic_puts("[KERNEL] released proc_lock before halting (GB-060)\n");
       while (1);
+    }
+  }
+  /* Wave 2 IA-32e: capture user %gs/%fs selectors and IA32_KERNEL_GS_BASE on
+   * ring-3 entry (trap_gs_fixup already swapped user GS base into KERNEL_GS_BASE). */
+  if ((tf->cs & 3u) == 3u) {
+    struct process *p_seg = current_process();
+    if (p_seg && (p_seg->abi_flags & PROC_FLAG_LINUX_IA32)) {
+      uint16_t cur_gs = 0, cur_fs = 0;
+      __asm__ volatile("mov %%gs, %0; mov %%fs, %1" : "=r"(cur_gs), "=r"(cur_fs));
+      p_seg->ia32_gs = cur_gs;
+      p_seg->ia32_fs = cur_fs;
+      uint32_t gslo = 0, gshi = 0;
+      __asm__ volatile("rdmsr" : "=a"(gslo), "=d"(gshi) : "c"(0xC0000102u));
+      p_seg->ia32_gs_base = ((uint64_t)gshi << 32) | gslo;
     }
   }
   /* GB-146-A: our DR0 write watchpoint on a user-space frame's vector slot
@@ -5669,8 +5703,8 @@ static void general_interrupt_inner(struct trap_frame *tf) {
   } else if (tf->vector >= 32 && tf->vector <= 47) {
     uint32_t intid = gic_acknowledge_interrupt();
     gic_end_interrupt(intid);
-  } else if (tf->vector == 0x80) {
-    // Syscall software interrupt / instruction trap
+  } else if (tf->vector == 0x80 || tf->vector == 0x85) {
+    // Syscall software interrupt / instruction trap (64-bit syscall or IA-32 int 0x80)
     sync_lower_handler_c(tf);
   } else if (tf->vector == 0x81) {
     // Reschedule/yield IPI. Release the LAPIC first: this vector is
@@ -7014,7 +7048,13 @@ struct tss_entry {
 } __attribute__((packed));
 
 struct tss_entry tss_entries[MAX_CPUS];
+uint64_t cpu_gdt[MAX_CPUS][X64_GDT_ENTRIES] __attribute__((aligned(16)));
 extern uint64_t gdt_start[];
+
+struct __attribute__((packed)) gdt_ptr_desc {
+  uint16_t limit;
+  uint64_t base;
+};
 
 void tss_init_core_with_id(uint32_t cpu) {
   if (cpu >= MAX_CPUS) return;
@@ -7054,6 +7094,16 @@ void tss_init_core_with_id(uint32_t cpu) {
 
   gdt_start[gdt_idx] = desc_low;
   gdt_start[gdt_idx + 1] = desc_high;
+
+  /* Populate this CPU's private GDT copy (with per-CPU TLS slots 38..40) and
+   * load GDTR before ltr so busy-bit and TLS updates stay per-CPU isolated. */
+  for (int i = 0; i < X64_GDT_ENTRIES; i++) {
+    cpu_gdt[cpu][i] = gdt_start[i];
+  }
+  struct gdt_ptr_desc gdtr;
+  gdtr.limit = (uint16_t)(sizeof(cpu_gdt[cpu]) - 1u);
+  gdtr.base = (uint64_t)&cpu_gdt[cpu][0];
+  __asm__ volatile("lgdt %0" : : "m"(gdtr));
 
   // Load TSS selector (selector is gdt_idx * 8)
   uint16_t selector = gdt_idx * 8;
@@ -7151,12 +7201,17 @@ void syscall_init(void) {
   uint32_t star_high = (0x08ULL << 0) | (0x18ULL << 16);
   __asm__ volatile("wrmsr" : : "a"(star_low), "d"(star_high), "c"(0xC0000081));
 
-  // 3. Set LSTAR MSR (0xC0000082)
+  // 3. Set LSTAR MSR (0xC0000082) and safe CSTAR MSR (0xC0000083)
   extern void syscall_entry(void);
   uint64_t handler_addr = (uint64_t)syscall_entry;
   uint32_t lstar_low = (uint32_t)handler_addr;
   uint32_t lstar_high = (uint32_t)(handler_addr >> 32);
   __asm__ volatile("wrmsr" : : "a"(lstar_low), "d"(lstar_high), "c"(0xC0000082));
+
+  extern void cstar_entry(void);
+  uint64_t cstar_addr = (uint64_t)cstar_entry;
+  __asm__ volatile("wrmsr" : : "a"((uint32_t)cstar_addr),
+                   "d"((uint32_t)(cstar_addr >> 32)), "c"(0xC0000083));
 
   // 4. Set SFMASK MSR (0xC0000084).  cp P1: Linux's mask, not just IF:
   //    TF 0x100 | IF 0x200 | DF 0x400 | IOPL 0x3000 | NT 0x4000 | AC 0x40000.
@@ -7273,6 +7328,39 @@ EXCEPTION_NO_ERR(132); // 0x84
 #ifdef PANIC_IPI_TEST
 EXCEPTION_NO_ERR(131); // 0x83 (GB-207 two-CPU panic-injection vehicle)
 #endif
+
+/* Wave 2 IA-32e: int $0x80 software interrupt (IDT vector 128) pushes
+ * synthetic trap vector 0x85 so common_trap_wrapper / general_interrupt_handler
+ * distinguishes it from 64-bit syscall_entry's vector 0x80 without clobbering regs. */
+extern void exception_128(void);
+__asm__(
+    ".intel_syntax noprefix\n"
+    ".global exception_128\n"
+    "exception_128:\n"
+    "    push 0\n"
+    "    push 0x85\n"
+    "    call trap_gs_fixup\n"
+    "    jmp common_trap_wrapper\n"
+    ".att_syntax prefix\n"
+);
+
+__asm__(
+    ".intel_syntax noprefix\n"
+    ".global cstar_entry\n"
+    "cstar_entry:\n"
+    "    swapgs\n"
+    "    mov gs:[8], rsp\n"
+    "    mov rsp, gs:[0]\n"
+    "    push 0x23\n"
+    "    push qword ptr gs:[8]\n"
+    "    push r11\n"
+    "    push 0x12B\n"
+    "    push rcx\n"
+    "    push 0\n"
+    "    push 0x85\n"
+    "    jmp common_trap_wrapper\n"
+    ".att_syntax prefix\n"
+);
 
 __asm__(
 ".intel_syntax noprefix\n"
@@ -7648,11 +7736,16 @@ __asm__(
 "    lea rsp, [rdi - 296]\n"
 "    mov rax, [r12 + 240]\n"
 "    mov [rsp + 304], rax\n"
-"    /* User iretq is USER by definition: stamp CS=0x1B and SS=0x23 into\n"
-"       the frame slots so a frame saved carrying a stale kernel CS can\n"
-"       never resume into user pages at CPL0 (the 0x440XXXXX/CS=0x08\n"
-"       runaway).  The 3: tail copies [rsp+288]->SS and [rsp+280]->CS. */\n"
+"    /* Preserve USER32_CS (0x12B) for IA-32e 32-bit compat frames; otherwise\n"
+"       stamp 0x1B so a frame saved carrying a stale kernel CS can never resume\n"
+"       into user pages at CPL0. The 3: tail copies [rsp+288]->SS and [rsp+280]->CS. */\n"
+"    cmp qword ptr [r12 + 280], 0x12B\n"
+"    je 6f\n"
 "    mov qword ptr [rsp + 280], 0x1B\n"
+"    jmp 61f\n"
+"6:\n"
+"    mov qword ptr [rsp + 280], 0x12B\n"
+"61:\n"
 "    mov qword ptr [rsp + 288], 0x23\n"
 "9:\n"
 "    /* Inline copy of the common_trap_exit tail (the assembler resolves\n"
@@ -7826,6 +7919,8 @@ void trap_init(void) {
 
   // Register software yield interrupt on vector 0x81 (with Ring 3 permissions 0xEE)
   idt_set_gate(129, (uint64_t)exception_129, 0x08, 0xEE);
+  // Wave 2 IA-32e: register Linux int $0x80 gate (vector 128, DPL=3 0xEE)
+  idt_set_gate(128, (uint64_t)exception_128, 0x08, 0xEE);
   // P2.2 (S2): TLB shootdown IPI on vector 0x82 (kernel-only gate, 0x8E).
   idt_set_gate(130, (uint64_t)exception_130, 0x08, 0x8E);
   // C1-k6: the one-shot timer on vector 0x84 (kernel-only gate).

@@ -42,6 +42,7 @@
 #include "sig_trace.h"
 #include "kline.h"
 #include "linux_sigframe.h"
+#include "linux_ia32.h"
 #include "linux_syscall.h"
 #include "lock.h"
 #include "process.h"
@@ -1955,6 +1956,11 @@ static struct {
 #define L_CLONE_INTO_CGROUP   0x200000000ULL
 
 void linux_compat_fork_child(struct process *parent, struct process *child);
+extern int linux_compat_ia32_clone_settls(struct process *caller,
+                                          struct process *child,
+                                          uint64_t udesc_va);
+extern void linux_compat_ia32_sig_copy(struct process *parent,
+                                       struct process *child);
 void linux_compat_fork_child(struct process *parent, struct process *child) {
   extern void linux_compat_sig_fork(struct process *parent,
                                     struct process *child);
@@ -1962,6 +1968,7 @@ void linux_compat_fork_child(struct process *parent, struct process *child) {
   struct process *grp = process_group(parent);
   for (int i = 0; i < HO_SIG_MAX; i++) child->sig_handler[i] = grp->sig_handler[i];
   child->sig_restorer = grp->sig_restorer;
+  linux_compat_ia32_sig_copy(grp, child);
   linux_compat_sig_fork(parent, child);
   uint64_t fl = 0;
   uint64_t ctid = 0;
@@ -1994,7 +2001,12 @@ void linux_compat_fork_child(struct process *parent, struct process *child) {
     (void)vm_kwrite(child, ctid, &tid, 4);
   }
   if (fl & CLONE_CHILD_CLEARTID) child->clear_child_tid = ctid;
-  if (fl & CLONE_SETTLS) child->tls_base = tls;
+  if (fl & CLONE_SETTLS) {
+    if (parent->abi_flags & PROC_FLAG_LINUX_IA32)
+      (void)linux_compat_ia32_clone_settls(parent, child, tls);
+    else
+      child->tls_base = tls;
+  }
 }
 
 #define L_SIGCHLD 17
@@ -2757,7 +2769,9 @@ static int l_thr_futex(struct process *p, struct trap_frame *tf) {
         kl_emit(&kp);
       }
     }
-    p->sig_park_nr = L_SYS_futex; /* restart-on-SA_RESTART identity */
+    p->sig_park_nr = (p->abi_flags & PROC_FLAG_LINUX_IA32)
+                         ? (uint16_t)(uint32_t)tf->regs[0]
+                         : (uint16_t)L_SYS_futex; /* restart-on-SA_RESTART identity */
 #ifdef RW_FUTXW
     futxw_wait(p, uaddr, val, (timeout_ms < 0) ? -1 : timeout_ms);
 #endif
@@ -3903,10 +3917,15 @@ static void l_sf_fail(struct process *p, int sig, struct trap_frame *tf,
   kl_emit(&kl);
 }
 
+static int l_sf_plant_ia32(struct process *p, struct process *cur,
+                           struct process *grp, struct trap_frame *tf, int sig,
+                           int code, uint64_t fault_addr);
 /* Plant the frame for `sig` on the current thread.  Returns 1 on success. */
 static int l_sf_plant(struct process *p, struct process *cur,
                       struct process *grp, struct trap_frame *tf, int sig,
                       int code, uint64_t fault_addr) {
+  if (p && (p->abi_flags & PROC_FLAG_LINUX_IA32))
+    return l_sf_plant_ia32(p, cur, grp, tf, sig, code, fault_addr);
   uint64_t handler = grp->sig_handler[sig];
   uint64_t restorer = grp->sig_restorer;
   uint64_t sp = tf->lr;
@@ -4195,10 +4214,19 @@ static void l_sig_drop(struct process *cur, struct process *grp, int sig) {
    uc_sigmask back. */
 #define L_SA_NODEFER 0x40000000
 extern uint64_t linux_compat_samask_get(struct process *p, int sig);
+static uint32_t l_ia32_sigflags_get_fn(struct process *grp, int sig);
+static uint64_t l_ia32_samask_get_fn(struct process *grp, int sig);
+
 static void l_sig_enter_mask(struct process *cur, int sig) {
-  uint64_t m = linux_compat_sigmask_get(cur) |
-               linux_compat_samask_get(process_group(cur), sig);
-  if (!(linux_compat_sigflags_get(process_group(cur), sig) & L_SA_NODEFER))
+  struct process *grp = process_group(cur);
+  uint64_t sm = (cur->abi_flags & PROC_FLAG_LINUX_IA32)
+                    ? l_ia32_samask_get_fn(grp, sig)
+                    : linux_compat_samask_get(grp, sig);
+  uint32_t fl = (cur->abi_flags & PROC_FLAG_LINUX_IA32)
+                    ? l_ia32_sigflags_get_fn(grp, sig)
+                    : (uint32_t)linux_compat_sigflags_get(grp, sig);
+  uint64_t m = linux_compat_sigmask_get(cur) | sm;
+  if (!(fl & L_SA_NODEFER))
     m |= 1ull << (sig - 1);
   linux_compat_sigmask_set(cur, m);
 }
@@ -4847,7 +4875,10 @@ static void l_sig_wake_row(struct process *t, int sig, const char *why,
 static int l_sig_restart_park(struct process *t, int sig) {
   if (!t->sig_park_nr || !t->context[31] || t->context[31] < 4)
     return 0;
-  if (!(linux_compat_sigflags_get(process_group(t), sig) & L_SA_RESTART))
+  uint32_t sf = (t->abi_flags & PROC_FLAG_LINUX_IA32)
+                    ? l_ia32_sigflags_get_fn(process_group(t), sig)
+                    : (uint32_t)linux_compat_sigflags_get(process_group(t), sig);
+  if (!(sf & L_SA_RESTART))
     return 0;
   t->context[0] = (uint64_t)t->sig_park_nr;
 #ifdef __x86_64__
@@ -4903,6 +4934,26 @@ static int l_park_is_rewound(struct process *t) {
 static int l_rewound_restartable(struct process *t) {
   /* C2-ntsync: a parked ntsync wait answers -EINTR to a handled signal
      (its queue entries go before the handler runs; ntsync.h). */
+  if ((t->abi_flags & PROC_FLAG_LINUX_IA32)) {
+    switch ((int)(uint32_t)t->context[0]) {
+    case L_IA32_SYS_select:
+    case L_IA32_SYS__newselect:
+    case L_IA32_SYS_pause:
+    case L_IA32_SYS_poll:
+    case L_IA32_SYS_epoll_wait:
+    case L_IA32_SYS_clock_nanosleep:
+    case L_IA32_SYS_clock_nanosleep_time64:
+    case L_IA32_SYS_pselect6:
+    case L_IA32_SYS_pselect6_time64:
+    case L_IA32_SYS_ppoll:
+    case L_IA32_SYS_ppoll_time64:
+    case L_IA32_SYS_epoll_pwait:
+    case L_IA32_SYS_epoll_pwait2:
+      return 0;
+    default:
+      return 1;
+    }
+  }
   if ((int)t->context[0] == 16 && ntsync_thread_waiting(t))
     return 0;
   switch ((int)t->context[0]) {
@@ -5032,8 +5083,10 @@ void linux_compat_signal_interrupt(struct process *t) {
          the flags.  Restart = plant the frame at resume with the `syscall`
          as the interrupted PC (kind 3, no further rewind); otherwise the
          re-executed syscall's own entry check answers -EINTR. */
-      if (l_rewound_restartable(t) &&
-          (linux_compat_sigflags_get(process_group(t), sig) & L_SA_RESTART)) {
+      uint32_t sf2 = (t->abi_flags & PROC_FLAG_LINUX_IA32)
+                         ? l_ia32_sigflags_get_fn(process_group(t), sig)
+                         : (uint32_t)linux_compat_sigflags_get(process_group(t), sig);
+      if (l_rewound_restartable(t) && (sf2 & L_SA_RESTART)) {
         t->sig_park_kind = 3;
         l_sig_wake_row(t, sig, "restart-sa-restart", 0);
       } else {
@@ -5309,6 +5362,628 @@ out:
   return rc;
 }
 #endif
+
+/* =========================================================================
+ * Wave 2 IA-32e Section: set_thread_area / get_thread_area, IA-32 clone,
+ * and 32-bit sigframe / rt_sigframe / sigreturn / rt_sigreturn.
+ * ========================================================================= */
+static uint32_t l_ia32_restorer[MAX_PROCESSES][HO_SIG_MAX];
+static uint32_t l_ia32_sigflags[MAX_PROCESSES][HO_SIG_MAX];
+static uint64_t l_ia32_samask[MAX_PROCESSES][HO_SIG_MAX];
+static struct l_ia32_stack32 l_ia32_altstack[MAX_PROCESSES];
+
+static uint32_t l_ia32_sigflags_get_fn(struct process *grp, int sig) {
+  if (!grp || grp->pid < 0 || grp->pid >= MAX_PROCESSES ||
+      sig <= 0 || sig >= HO_SIG_MAX)
+    return 0;
+  return l_ia32_sigflags[grp->pid][sig];
+}
+
+static uint64_t l_ia32_samask_get_fn(struct process *grp, int sig) {
+  if (!grp || grp->pid < 0 || grp->pid >= MAX_PROCESSES ||
+      sig <= 0 || sig >= HO_SIG_MAX)
+    return 0;
+  return l_ia32_samask[grp->pid][sig];
+}
+
+void linux_compat_ia32_restorer_set(struct process *grp, int sig, uint32_t r) {
+  if (!grp || grp->pid < 0 || grp->pid >= MAX_PROCESSES ||
+      sig <= 0 || sig >= HO_SIG_MAX)
+    return;
+  l_ia32_restorer[grp->pid][sig] = r;
+}
+
+uint32_t linux_compat_ia32_restorer_get(struct process *grp, int sig) {
+  if (!grp || grp->pid < 0 || grp->pid >= MAX_PROCESSES ||
+      sig <= 0 || sig >= HO_SIG_MAX)
+    return 0;
+  return l_ia32_restorer[grp->pid][sig];
+}
+
+void linux_compat_ia32_sig_copy(struct process *parent, struct process *child) {
+  if (!parent || !child || parent->pid < 0 || parent->pid >= MAX_PROCESSES ||
+      child->pid < 0 || child->pid >= MAX_PROCESSES)
+    return;
+  for (int i = 0; i < HO_SIG_MAX; i++) {
+    l_ia32_restorer[child->pid][i] = l_ia32_restorer[parent->pid][i];
+    l_ia32_sigflags[child->pid][i] = l_ia32_sigflags[parent->pid][i];
+    l_ia32_samask[child->pid][i] = l_ia32_samask[parent->pid][i];
+  }
+}
+
+void linux_compat_ia32_sig_clear(struct process *grp) {
+  if (!grp || grp->pid < 0 || grp->pid >= MAX_PROCESSES) return;
+  for (int i = 0; i < HO_SIG_MAX; i++) {
+    l_ia32_restorer[grp->pid][i] = 0;
+    l_ia32_sigflags[grp->pid][i] = 0;
+    l_ia32_samask[grp->pid][i] = 0;
+  }
+  l_ia32_altstack[grp->pid].ss_sp = 0;
+  l_ia32_altstack[grp->pid].ss_flags = 2; /* SS_DISABLE */
+  l_ia32_altstack[grp->pid].ss_size = 0;
+}
+
+int linux_compat_ia32_sigaltstack(struct process *p, struct trap_frame *tf) {
+  if (!p || p->pid < 0 || p->pid >= MAX_PROCESSES) {
+    tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
+    return 1;
+  }
+  uint64_t uss = l_arg(tf, 0);
+  uint64_t uold = l_arg(tf, 1);
+  struct l_ia32_stack32 oldst = l_ia32_altstack[p->pid];
+  if (oldst.ss_sp == 0 && oldst.ss_size == 0) oldst.ss_flags = 2;
+  if (uss) {
+    struct l_ia32_stack32 st;
+    if (l_copy_from_user(p, &st, uss, sizeof st) != 0) {
+      tf->regs[0] = (uint64_t)(int64_t)-EFAULT;
+      return 1;
+    }
+    if ((uint32_t)st.ss_flags & ~(uint32_t)(1 | 2 | 0x80000000u)) {
+      tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
+      return 1;
+    }
+    if (st.ss_flags & 1) {
+      tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
+      return 1;
+    }
+    if (st.ss_flags & 2) {
+      l_ia32_altstack[p->pid].ss_sp = 0;
+      l_ia32_altstack[p->pid].ss_flags = 2;
+      l_ia32_altstack[p->pid].ss_size = 0;
+    } else {
+      if (st.ss_size < 2048u) {
+        tf->regs[0] = (uint64_t)(int64_t)-ENOMEM;
+        return 1;
+      }
+      l_ia32_altstack[p->pid].ss_sp = st.ss_sp;
+      l_ia32_altstack[p->pid].ss_flags = 0;
+      l_ia32_altstack[p->pid].ss_size = st.ss_size;
+    }
+  }
+  if (uold && l_copy_to_user(p, uold, &oldst, sizeof oldst) != 0) {
+    tf->regs[0] = (uint64_t)(int64_t)-EFAULT;
+    return 1;
+  }
+  tf->regs[0] = 0;
+  return 1;
+}
+
+int linux_compat_ia32_sigaction(struct process *p, struct trap_frame *tf,
+                                  int is_rt) {
+  int sig = (int)(int32_t)l_arg(tf, 0);
+  uint64_t uact = l_arg(tf, 1);
+  uint64_t uold = l_arg(tf, 2);
+  if (is_rt) {
+    uint64_t setsize = l_arg(tf, 3);
+    if (setsize != 8) {
+      tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
+      return 1;
+    }
+  }
+  struct process *grp = process_group(p);
+  if (!grp || grp->pid < 0 || grp->pid >= MAX_PROCESSES) {
+    tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
+    return 1;
+  }
+  struct ho_sigaction ha, ho;
+  uint8_t *zh = (uint8_t *)&ha;
+  for (unsigned i = 0; i < sizeof ha; i++) zh[i] = 0;
+  zh = (uint8_t *)&ho;
+  for (unsigned i = 0; i < sizeof ho; i++) zh[i] = 0;
+  int have_act = 0;
+  uint32_t new_flags = 0, new_restorer = 0;
+  uint64_t new_mask = 0;
+  if (uact) {
+    have_act = 1;
+    if (is_rt) {
+      struct l_ia32_rt_sigaction ka;
+      if (l_copy_from_user(p, &ka, uact, sizeof ka) != 0) {
+        tf->regs[0] = (uint64_t)(int64_t)-EFAULT;
+        return 1;
+      }
+      ha.sa_handler = (ka.l_sa_handler == 0xffffffffu) ? (uint64_t)-1 : (uint64_t)ka.l_sa_handler;
+      new_flags = ka.l_sa_flags;
+      new_restorer = ka.l_sa_restorer;
+      new_mask = ((uint64_t)ka.l_sa_mask[1] << 32) | (uint64_t)ka.l_sa_mask[0];
+    } else {
+      struct l_ia32_sigaction ka;
+      if (l_copy_from_user(p, &ka, uact, sizeof ka) != 0) {
+        tf->regs[0] = (uint64_t)(int64_t)-EFAULT;
+        return 1;
+      }
+      ha.sa_handler = (ka.l_sa_handler == 0xffffffffu) ? (uint64_t)-1 : (uint64_t)ka.l_sa_handler;
+      new_flags = ka.l_sa_flags;
+      new_restorer = ka.l_sa_restorer;
+      new_mask = (uint64_t)ka.l_sa_mask;
+    }
+    ha.sa_mask[0] = new_mask;
+    ha.sa_flags = (int)new_flags;
+    ha.sa_restorer = new_restorer;
+    if (ha.sa_handler > 1 && (!(new_flags & L_SA_RESTORER) || ha.sa_restorer == 0)) {
+      ha.sa_restorer = L_IA32_VDSO_VA +
+                       ((new_flags & L_SA_SIGINFO) ? L_IA32_VDSO_RTSIGRET_OFF
+                                                   : L_IA32_VDSO_SIGRET_OFF);
+    }
+  }
+  int rc = process_sigaction(sig, have_act ? &ha : 0, uold ? &ho : 0);
+  if (rc < 0) {
+    tf->regs[0] = (uint64_t)(int64_t)rc;
+    return 1;
+  }
+  uint32_t old_flags = 0, old_rest = 0;
+  uint64_t old_mask = 0;
+  if (sig > 0 && sig < HO_SIG_MAX) {
+    old_flags = l_ia32_sigflags[grp->pid][sig];
+    old_rest = l_ia32_restorer[grp->pid][sig];
+    old_mask = l_ia32_samask[grp->pid][sig];
+    if (have_act) {
+      l_ia32_sigflags[grp->pid][sig] = new_flags;
+      l_ia32_restorer[grp->pid][sig] = new_restorer;
+      l_ia32_samask[grp->pid][sig] =
+          new_mask & ~((1ull << (L_SIGKILL - 1)) | (1ull << (L_SIGSTOP - 1)));
+    }
+  }
+  if (uold) {
+    if (is_rt) {
+      struct l_ia32_rt_sigaction ko;
+      ko.l_sa_handler = (uint32_t)ho.sa_handler;
+      ko.l_sa_flags = old_flags;
+      ko.l_sa_restorer = old_rest ? old_rest : (uint32_t)ho.sa_restorer;
+      ko.l_sa_mask[0] = (uint32_t)old_mask;
+      ko.l_sa_mask[1] = (uint32_t)(old_mask >> 32);
+      if (l_copy_to_user(p, uold, &ko, sizeof ko) != 0) {
+        tf->regs[0] = (uint64_t)(int64_t)-EFAULT;
+        return 1;
+      }
+    } else {
+      struct l_ia32_sigaction ko;
+      ko.l_sa_handler = (uint32_t)ho.sa_handler;
+      ko.l_sa_mask = (uint32_t)old_mask;
+      ko.l_sa_flags = old_flags;
+      ko.l_sa_restorer = old_rest ? old_rest : (uint32_t)ho.sa_restorer;
+      if (l_copy_to_user(p, uold, &ko, sizeof ko) != 0) {
+        tf->regs[0] = (uint64_t)(int64_t)-EFAULT;
+        return 1;
+      }
+    }
+  }
+  tf->regs[0] = 0;
+  return 1;
+}
+
+static uint16_t l_ia32_sanitize_seg(uint32_t cpu, uint16_t sel,
+                                    const uint64_t tls_desc[3]) {
+  if (sel == 0 || sel == X64_USER_DS) return sel;
+  uint16_t idx = sel >> 3;
+  if ((sel & 3u) != 3u || idx < X64_TLS_GDT_BASE_IDX ||
+      idx >= X64_TLS_GDT_BASE_IDX + 3 || cpu >= MAX_CPUS)
+    return 0;
+  uint64_t d = tls_desc[idx - X64_TLS_GDT_BASE_IDX];
+  return (d & (1ULL << 47)) ? sel : 0;
+}
+
+static void l_ia32_apply_tls_slot(struct process *p, int slot, uint64_t desc,
+                                  uint32_t base_addr) {
+  p->ia32_tls_desc[slot] = desc;
+  p->ia32_tls_base[slot] = desc ? base_addr : 0u;
+  uint64_t rfl = 0;
+  __asm__ volatile("pushfq; pop %0; cli" : "=r"(rfl));
+  uint32_t cpu = get_cpuid();
+  if (cpu < MAX_CPUS)
+    cpu_gdt[cpu][X64_TLS_GDT_BASE_IDX + slot] = desc;
+  uint16_t sel = (uint16_t)(((X64_TLS_GDT_BASE_IDX + slot) << 3) | 3u);
+  if (p->ia32_gs == sel) {
+    p->ia32_gs_base = (uint64_t)p->ia32_tls_base[slot];
+    uint16_t load_sel = desc ? sel : 0;
+    __asm__ volatile("mov %0, %%gs" : : "r"(load_sel));
+    uint64_t ugs = p->ia32_gs_base;
+    __asm__ volatile("wrmsr" : : "a"((uint32_t)ugs),
+                     "d"((uint32_t)(ugs >> 32)), "c"(0xC0000102u));
+    if (cpu < MAX_CPUS) {
+      uint64_t kgs = (uint64_t)(uintptr_t)&cpu_locals[cpu];
+      __asm__ volatile("wrmsr" : : "a"((uint32_t)kgs),
+                       "d"((uint32_t)(kgs >> 32)), "c"(0xC0000101u));
+    }
+  }
+  if (rfl & 0x200ULL) __asm__ volatile("sti");
+}
+
+int linux_compat_ia32_set_thread_area(struct process *p, struct trap_frame *tf) {
+  uint64_t udesc = l_arg(tf, 0);
+  struct l_ia32_user_desc d;
+  if (!p || !udesc || l_copy_from_user(p, &d, udesc, sizeof d) != 0) {
+    tf->regs[0] = (uint64_t)(int64_t)-EFAULT;
+    return 1;
+  }
+  int slot = -1;
+  if (d.entry_number == -1) {
+    for (int i = 0; i < 3; i++) {
+      if (p->ia32_tls_desc[i] == 0) { slot = i; break; }
+    }
+    if (slot < 0) {
+      tf->regs[0] = (uint64_t)(int64_t)-ESRCH;
+      return 1;
+    }
+    d.entry_number = X64_TLS_GDT_BASE_IDX + slot;
+    if (l_copy_to_user(p, udesc, &d.entry_number, sizeof(int32_t)) != 0) {
+      tf->regs[0] = (uint64_t)(int64_t)-EFAULT;
+      return 1;
+    }
+  } else {
+    slot = d.entry_number - X64_TLS_GDT_BASE_IDX;
+    if (slot < 0 || slot >= 3) {
+      tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
+      return 1;
+    }
+  }
+  uint64_t desc = l_ia32_encode_user_desc(&d);
+  l_ia32_apply_tls_slot(p, slot, desc, d.base_addr);
+  tf->regs[0] = 0;
+  return 1;
+}
+
+int linux_compat_ia32_get_thread_area(struct process *p, struct trap_frame *tf) {
+  uint64_t udesc = l_arg(tf, 0);
+  struct l_ia32_user_desc d;
+  if (!p || !udesc || l_copy_from_user(p, &d, udesc, sizeof d) != 0) {
+    tf->regs[0] = (uint64_t)(int64_t)-EFAULT;
+    return 1;
+  }
+  int slot = d.entry_number - X64_TLS_GDT_BASE_IDX;
+  if (slot < 0 || slot >= 3) {
+    tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
+    return 1;
+  }
+  uint64_t desc = p->ia32_tls_desc[slot];
+  if (desc == 0) {
+    d.base_addr = 0;
+    d.limit = 0;
+    d.flags = L_UD_SEG_NOT_PRESENT | L_UD_READ_EXEC_ONLY;
+  } else {
+    d.base_addr = p->ia32_tls_base[slot];
+    d.limit = (uint32_t)((desc & 0xFFFFu) | ((desc >> 32) & 0xF0000u));
+    uint32_t fl = 0;
+    uint8_t access = (uint8_t)(desc >> 40);
+    uint8_t gran = (uint8_t)(desc >> 48);
+    if (gran & 0x40u) fl |= L_UD_SEG_32BIT;
+    if (gran & 0x80u) fl |= L_UD_LIMIT_IN_PAGES;
+    if (gran & 0x10u) fl |= L_UD_USEABLE;
+    if (!(access & 0x80u)) fl |= L_UD_SEG_NOT_PRESENT;
+    if (access & 0x08u) {
+      fl |= (2u << L_UD_CONTENTS_SHIFT);
+      if (!(access & 0x02u)) fl |= L_UD_READ_EXEC_ONLY;
+    } else {
+      if (access & 0x04u) fl |= (1u << L_UD_CONTENTS_SHIFT);
+      if (!(access & 0x02u)) fl |= L_UD_READ_EXEC_ONLY;
+    }
+    d.flags = fl;
+  }
+  tf->regs[0] = (l_copy_to_user(p, udesc, &d, sizeof d) == 0)
+                    ? 0
+                    : (uint64_t)(int64_t)-EFAULT;
+  return 1;
+}
+
+int linux_compat_ia32_clone_settls(struct process *caller, struct process *child,
+                                   uint64_t udesc_va) {
+  if (!caller || !child || !udesc_va) return -EINVAL;
+  struct l_ia32_user_desc d;
+  if (l_copy_from_user(caller, &d, udesc_va, sizeof d) != 0)
+    return -EFAULT;
+  int slot = -1;
+  if (d.entry_number == -1) {
+    for (int i = 0; i < 3; i++) {
+      if (child->ia32_tls_desc[i] == 0) { slot = i; break; }
+    }
+    if (slot < 0) slot = 0;
+    d.entry_number = X64_TLS_GDT_BASE_IDX + slot;
+  } else {
+    slot = d.entry_number - X64_TLS_GDT_BASE_IDX;
+    if (slot < 0 || slot >= 3) return -EINVAL;
+  }
+  uint64_t desc = l_ia32_encode_user_desc(&d);
+  child->ia32_tls_desc[slot] = desc;
+  child->ia32_tls_base[slot] = desc ? d.base_addr : 0u;
+  uint16_t sel = (uint16_t)(((X64_TLS_GDT_BASE_IDX + slot) << 3) | 3u);
+  if (child->ia32_gs == sel || child->ia32_gs == 0) {
+    child->ia32_gs = desc ? sel : 0;
+    child->ia32_gs_base = (uint64_t)child->ia32_tls_base[slot];
+  }
+  return 0;
+}
+
+int linux_compat_ia32_clone(struct process *p, struct trap_frame *tf) {
+  /* i386 clone(120): ebx=flags, ecx=stack, edx=ptid, esi=tls, edi=ctid */
+  uint64_t flags = l_arg(tf, 0) & 0xffffffffULL;
+  uint64_t stack = l_arg(tf, 1);
+  uint64_t ptid = l_arg(tf, 2);
+  uint64_t tls = l_arg(tf, 3);
+  uint64_t ctid = l_arg(tf, 4);
+  if ((flags & CLONE_SETTLS) && tls) {
+    struct l_ia32_user_desc probe;
+    if (l_copy_from_user(p, &probe, tls, sizeof probe) != 0) {
+      tf->regs[0] = (uint64_t)(int64_t)-EFAULT;
+      return 1;
+    }
+    if (probe.entry_number != -1 &&
+        (probe.entry_number < X64_TLS_GDT_BASE_IDX ||
+         probe.entry_number >= X64_TLS_GDT_BASE_IDX + 3)) {
+      tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
+      return 1;
+    }
+  }
+  uint64_t pidfd_uptr = (flags & L_CLONE_PIDFD) ? ptid : 0;
+  return l_thr_clone_common(p, tf, flags, flags & L_CLONE_CSIGNAL, stack, ptid,
+                            ctid, tls, pidfd_uptr, 0);
+}
+
+int linux_compat_ia32_clone3(struct process *p, struct trap_frame *tf) {
+  return l_thr_clone3(p, tf);
+}
+
+int linux_compat_ia32_set_tid_address(struct process *p, struct trap_frame *tf) {
+  if (!p) { tf->regs[0] = (uint64_t)(int64_t)-EINVAL; return 1; }
+  p->clear_child_tid = l_arg(tf, 0);
+  tf->regs[0] = (uint64_t)(int64_t)linux_ns_gettid(p);
+  return 1;
+}
+
+int linux_compat_ia32_set_robust_list(struct process *p, struct trap_frame *tf) {
+  /* 32-bit robust_list_head is 12 bytes (3 x u32). Accept len == 12 cleanly. */
+  if ((uint32_t)l_arg(tf, 1) != 12u) {
+    tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
+    return 1;
+  }
+  uint64_t head = l_arg(tf, 0);
+  if (head && vm_touch(p, head, 12, 0) != 0) {
+    tf->regs[0] = (uint64_t)(int64_t)-EFAULT;
+    return 1;
+  }
+  tf->regs[0] = 0;
+  return 1;
+}
+
+int linux_compat_ia32_get_robust_list(struct process *p, struct trap_frame *tf) {
+  (void)p;
+  tf->regs[0] = (uint64_t)(int64_t)-ENOSYS;
+  return 1;
+}
+
+int linux_compat_ia32_futex(struct process *p, struct trap_frame *tf) {
+  return l_thr_futex(p, tf);
+}
+
+static void l_ia32_fill_sc(struct l_ia32_sigcontext *sc, struct process *p,
+                           struct trap_frame *tf, uint64_t mask,
+                           uint64_t fault_addr) {
+  sc->gs = p->ia32_gs;
+  sc->fs = p->ia32_fs;
+  sc->es = X64_USER_DS;
+  sc->ds = X64_USER_DS;
+  sc->di = (uint32_t)tf->regs[5];
+  sc->si = (uint32_t)tf->regs[4];
+  sc->bp = (uint32_t)tf->regs[6];
+  sc->sp = (uint32_t)tf->lr;
+  sc->bx = (uint32_t)tf->regs[1];
+  sc->dx = (uint32_t)tf->regs[3];
+  sc->cx = (uint32_t)tf->regs[2];
+  sc->ax = (uint32_t)tf->regs[0];
+  sc->trapno = (uint32_t)tf->vector;
+  sc->err = (uint32_t)tf->error_code;
+  sc->ip = (uint32_t)tf->elr;
+  sc->cs = (uint16_t)tf->cs;
+  sc->flags = (uint32_t)tf->spsr;
+  sc->sp_at_signal = (uint32_t)tf->lr;
+  sc->ss = (uint16_t)tf->ss;
+  sc->fpstate = 0;
+  sc->oldmask = (uint32_t)mask;
+  sc->cr2 = (uint32_t)fault_addr;
+}
+
+static int l_sf_plant_ia32(struct process *p, struct process *cur,
+                           struct process *grp, struct trap_frame *tf, int sig,
+                           int code, uint64_t fault_addr) {
+  (void)cur;
+  uint64_t handler = grp->sig_handler[sig];
+  int flags = l_ia32_sigflags_get_fn(grp, sig);
+  int is_rt = (flags & L_SA_SIGINFO) != 0;
+  uint32_t restorer = linux_compat_ia32_restorer_get(grp, sig);
+  if (!restorer && (flags & L_SA_RESTORER))
+    restorer = (uint32_t)grp->sig_restorer;
+  if (!restorer)
+    restorer = (uint32_t)(L_IA32_VDSO_VA +
+                          (is_rt ? L_IA32_VDSO_RTSIGRET_OFF : L_IA32_VDSO_SIGRET_OFF));
+  if (!l_user_ok(p, restorer, 4, 0)) {
+    l_sf_fail(p, sig, tf, "ia32-restorer", restorer);
+    return 0;
+  }
+
+  uint64_t sp = (uint32_t)tf->lr;
+  uint64_t asp = 0, asize = 0;
+  int astate = 2;
+  int on_altstack = 0;
+  if (p->pid >= 0 && p->pid < MAX_PROCESSES &&
+      l_ia32_altstack[p->pid].ss_sp != 0 &&
+      l_ia32_altstack[p->pid].ss_flags == 0) {
+    asp = l_ia32_altstack[p->pid].ss_sp;
+    asize = l_ia32_altstack[p->pid].ss_size;
+    astate = 0;
+  }
+  if ((flags & L_SA_ONSTACK) != 0 && astate == 0 && asp && asize >= 2048u &&
+      (sp < asp || sp > asp + asize)) {
+    sp = (uint32_t)(asp + asize);
+    on_altstack = 1;
+  }
+
+  uint64_t mask = linux_compat_sigmask_get(p);
+  uint32_t fsz = is_rt ? (uint32_t)sizeof(struct l_ia32_rt_sigframe)
+                       : (uint32_t)sizeof(struct l_ia32_sigframe);
+  if (sp < (uint64_t)fsz + 64u) {
+    l_sf_fail(p, sig, tf, "ia32-sp-tight", sp);
+    return 0;
+  }
+  uint32_t base = (uint32_t)(((sp - fsz) & ~0xFu) - 4u);
+  if (vm_touch(p, base, fsz, 1) != 0 || vm_touch(p, (uint64_t)base - 320u, fsz + 320u, 1) != 0) {
+    l_sf_fail(p, sig, tf, "ia32-touch", base);
+    return 0;
+  }
+
+  if (is_rt) {
+    struct l_ia32_rt_sigframe sf;
+    uint8_t *zb = (uint8_t *)&sf;
+    for (unsigned i = 0; i < sizeof sf; i++) zb[i] = 0;
+    sf.pretcode = restorer;
+    sf.sig = sig;
+    sf.pinfo = base + (uint32_t)__builtin_offsetof(struct l_ia32_rt_sigframe, info);
+    sf.puc = base + (uint32_t)__builtin_offsetof(struct l_ia32_rt_sigframe, uc);
+    sf.info.si_signo = sig;
+    sf.info.si_code = code;
+    if (sig == HO_SIGSEGV || sig == HO_SIGBUS || sig == HO_SIGFPE ||
+        sig == HO_SIGILL || sig == 5 /* SIGTRAP */) {
+      sf.info._fields[0] = (uint32_t)fault_addr;
+    } else {
+      sf.info._fields[0] = (uint32_t)grp->pid;
+      sf.info._fields[1] = 0u;
+    }
+    sf.uc.uc_flags = 0;
+    sf.uc.uc_link = 0;
+    if (asp && asize) {
+      sf.uc.uc_stack.ss_sp = (uint32_t)asp;
+      sf.uc.uc_stack.ss_flags = on_altstack ? 1 : astate;
+      sf.uc.uc_stack.ss_size = (uint32_t)asize;
+    } else {
+      sf.uc.uc_stack.ss_flags = 2; /* SS_DISABLE */
+    }
+    l_ia32_fill_sc(&sf.uc.uc_mcontext, p, tf, mask, fault_addr);
+    sf.uc.uc_sigmask[0] = (uint32_t)mask;
+    sf.uc.uc_sigmask[1] = (uint32_t)(mask >> 32);
+    if (vm_kwrite(p, base, &sf, (int)sizeof sf) != 0) return 0;
+    tf->regs[3] = sf.pinfo;
+    tf->regs[2] = sf.puc;
+  } else {
+    struct l_ia32_sigframe sf;
+    uint8_t *zb = (uint8_t *)&sf;
+    for (unsigned i = 0; i < sizeof sf; i++) zb[i] = 0;
+    sf.pretcode = restorer;
+    sf.sig = sig;
+    l_ia32_fill_sc(&sf.sc, p, tf, mask, fault_addr);
+    sf.extramask = (uint32_t)(mask >> 32);
+    if (vm_kwrite(p, base, &sf, (int)sizeof sf) != 0) return 0;
+  }
+
+  tf->regs[0] = (uint64_t)(uint32_t)sig;
+  tf->elr = handler;
+  tf->lr = base;
+  tf->cs = X64_USER32_CS;
+  tf->ss = X64_USER_DS;
+  tf->spsr &= ~(uint64_t)0x400ULL;
+  arch_set_user_sp(base);
+  return 1;
+}
+
+int linux_compat_ia32_sigreturn(struct process *p, struct trap_frame *tf,
+                                  int is_rt) {
+  struct process *cur = current_process();
+  uint32_t sp = (uint32_t)tf->lr;
+  if (!cur || !p || sp < 16u) {
+    tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
+    return 1;
+  }
+  struct l_ia32_sigcontext sc;
+  uint64_t mask = 0;
+  if (is_rt) {
+    uint32_t base = sp - 4u;
+    struct l_ia32_ucontext uc;
+    if (l_copy_from_user(p, &uc,
+                         (uint64_t)base +
+                             __builtin_offsetof(struct l_ia32_rt_sigframe, uc),
+                         sizeof uc) != 0) {
+      tf->regs[0] = (uint64_t)(int64_t)-EFAULT;
+      return 1;
+    }
+    sc = uc.uc_mcontext;
+    mask = ((uint64_t)uc.uc_sigmask[1] << 32) | (uint64_t)uc.uc_sigmask[0];
+  } else {
+    uint32_t base = sp - 8u;
+    uint32_t extramask = 0;
+    if (l_copy_from_user(p, &sc,
+                         (uint64_t)base +
+                             __builtin_offsetof(struct l_ia32_sigframe, sc),
+                         sizeof sc) != 0 ||
+        l_copy_from_user(p, &extramask,
+                         (uint64_t)base +
+                             __builtin_offsetof(struct l_ia32_sigframe, extramask),
+                         sizeof extramask) != 0) {
+      tf->regs[0] = (uint64_t)(int64_t)-EFAULT;
+      return 1;
+    }
+    mask = ((uint64_t)extramask << 32) | (uint64_t)sc.oldmask;
+  }
+
+  tf->regs[5] = sc.di;
+  tf->regs[4] = sc.si;
+  tf->regs[6] = sc.bp;
+  tf->regs[1] = sc.bx;
+  tf->regs[3] = sc.dx;
+  tf->regs[2] = sc.cx;
+  tf->regs[0] = sc.ax;
+  tf->elr = sc.ip;
+  tf->lr = sc.sp;
+  tf->cs = X64_USER32_CS;
+  tf->ss = X64_USER_DS;
+  tf->spsr = (tf->spsr & ~0xCD5ULL) | ((uint64_t)sc.flags & 0xCD5ULL) | 0x200ULL;
+  arch_set_user_sp(sc.sp);
+
+  {
+    uint64_t rfl = 0;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(rfl));
+    uint32_t cpu = get_cpuid();
+    uint16_t ngs = l_ia32_sanitize_seg(cpu, sc.gs, p->ia32_tls_desc);
+    uint16_t nfs = l_ia32_sanitize_seg(cpu, sc.fs, p->ia32_tls_desc);
+    p->ia32_gs = ngs;
+    p->ia32_fs = nfs;
+    if (ngs >= (X64_TLS_GDT_BASE_IDX << 3)) {
+      int slot = (ngs >> 3) - X64_TLS_GDT_BASE_IDX;
+      p->ia32_gs_base = (uint64_t)p->ia32_tls_base[slot];
+    } else if (ngs == 0) {
+      p->ia32_gs_base = 0;
+    }
+    __asm__ volatile("mov %0, %%fs; mov %1, %%gs" : : "r"(nfs), "r"(ngs));
+    uint64_t ugs = p->ia32_gs_base;
+    __asm__ volatile("wrmsr" : : "a"((uint32_t)ugs),
+                     "d"((uint32_t)(ugs >> 32)), "c"(0xC0000102u));
+    if (cpu < MAX_CPUS) {
+      uint64_t kgs = (uint64_t)(uintptr_t)&cpu_locals[cpu];
+      __asm__ volatile("wrmsr" : : "a"((uint32_t)kgs),
+                       "d"((uint32_t)(kgs >> 32)), "c"(0xC0000101u));
+    }
+    if (rfl & 0x200ULL) __asm__ volatile("sti");
+  }
+
+  linux_compat_sigmask_set(p, mask);
+  if (cur->sig_in_handler > 0) cur->sig_in_handler--;
+  return 1;
+}
 #else /* !__x86_64__ */
 /*
  * aarch64: no Linux ABI, so no signal frames and no futex queue.  Shared code

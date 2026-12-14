@@ -22,13 +22,15 @@ struct elf_load_info {
                            when `entry` is the interpreter's: the compat auxv's
                            AT_ENTRY is this value, never the interpreter's      */
   uint64_t base;        /* runtime base of the executable image                */
+  uint64_t exe_end;     /* runtime end of the executable image (brk start)     */
   uint64_t phdr;        /* runtime VA of the executable's program headers      */
   uint32_t phnum;       /* number of program headers                           */
-  uint32_t phent;       /* sizeof(Elf64_Phdr) == 56                            */
+  uint32_t phent;       /* sizeof(Elf64_Phdr)==56 or sizeof(Elf32_Phdr)==32    */
   uint64_t interp_base; /* runtime base of the interpreter (0 if none)         */
   uint64_t sp;          /* user stack pointer the process should start with    */
   int interpreted;      /* 1 when a PT_INTERP interpreter was mapped           */
   int native;           /* 1 = native track (no PROC_FLAG_LINUX_ABI), 0 = compat */
+  int is_32;            /* 1 = ELFCLASS32 (EM_386) IA-32e image                */
   int parse_rc;         /* ELF_OK, or the ELF_ERR_* that ended the load        */
 };
 
@@ -46,6 +48,7 @@ struct elf_load_info {
  * existing caller changes behaviour by accident. */
 #define ELF_LOAD_NATIVE 0x1u
 #define ELF_LOAD_COMPAT_INTERP 0x2u
+#define ELF_LOAD_ALLOW_32 0x4u
 
 int elf_loader_load(struct addr_space *as, uint16_t cluster, uint32_t fsize,
                     uint32_t flags, struct elf_load_info *info);

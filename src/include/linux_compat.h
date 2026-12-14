@@ -52,10 +52,17 @@ struct process;
 #ifdef __x86_64__
 /* x86_64 Linux argument register order as the x64 trap frame stores it:
    rax=[0], and (rdi,rsi,rdx,r10,r8,r9) = regs[5],regs[4],regs[3],regs[9],
-   regs[7],regs[8] -- the same scatter sys_mmap6 and compat_clone already use. */
+   regs[7],regs[8] -- the same scatter sys_mmap6 and compat_clone already use.
+   For IA-32 int $0x80 (tf->vector == 0x85u), Linux passes zero-extended
+   32-bit (ebx,ecx,edx,esi,edi,ebp) = regs[1,2,3,4,5,6]. */
 static inline uint64_t l_arg(struct trap_frame *tf, int i) {
+  if (!tf || i < 0 || i >= 6) return 0;
+  if (tf->vector == 0x85u) {
+    static const unsigned char idx32[6] = {1, 2, 3, 4, 5, 6};
+    return (uint64_t)(uint32_t)tf->regs[idx32[i]];
+  }
   static const unsigned char idx[6] = {5, 4, 3, 9, 7, 8};
-  return (i >= 0 && i < 6) ? tf->regs[idx[i]] : 0;
+  return tf->regs[idx[i]];
 }
 
 static inline uint64_t l_user_sp(struct trap_frame *tf) {

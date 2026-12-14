@@ -797,6 +797,13 @@ struct process {
   int16_t oom_score_adj; /* [-1000, +1000]; -1000 = OOM-immune, 0 = default */
   uint8_t oom_killed;    /* 1 once selected by OOM killer for termination */
   uint8_t is_subreaper;  /* prctl(PR_SET_CHILD_SUBREAPER): adopt orphaned descendants */
+  /* Wave 2 IA-32e (i386) compat per-thread TLS/segment & brk state. */
+  uint64_t ia32_tls_desc[3];
+  uint32_t ia32_tls_base[3];
+  uint16_t ia32_gs;
+  uint16_t ia32_fs;
+  uint64_t ia32_gs_base;
+  uint64_t ia32_brk_base;
 };
 
 #define SCHED_PRIO_LEVELS 8
@@ -900,7 +907,17 @@ static inline void process_k5_reset(struct process *p) {
 
 /* Linux-compat process flag (GB-013): route syscalls through the Linux
  * translation table (GB-014).  See linux-abi.md §2. */
-#define PROC_FLAG_LINUX_ABI 0x1u
+#define PROC_FLAG_LINUX_ABI  0x1u
+/* Wave 2 IA-32e (i386) 32-bit Linux compatibility flag & x64 GDT selectors. */
+#define PROC_FLAG_LINUX_IA32 0x2u
+#define X64_USER32_CS        0x12Bu
+#define X64_USER_DS          0x23u
+#define X64_TLS_GDT_BASE_IDX 38
+#define X64_GDT_ENTRIES      48
+
+#ifdef __x86_64__
+extern uint64_t cpu_gdt[MAX_CPUS][X64_GDT_ENTRIES];
+#endif
 
 // Initialize the process subsystem and zero out the process table.
 void process_init(void);

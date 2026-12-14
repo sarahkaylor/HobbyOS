@@ -924,6 +924,137 @@ static void test_map_demand_large_pie(void) {
   EXPECT_EQ(frame_free_count(), free0);
 }
 
+#ifdef __x86_64__
+static void fx32_phdr(uint8_t *ph, uint32_t type, uint32_t flags, uint32_t off,
+                      uint32_t vaddr, uint32_t filesz, uint32_t memsz,
+                      uint32_t align) {
+  w32(ph + 0, type);
+  w32(ph + 4, off);
+  w32(ph + 8, vaddr);
+  w32(ph + 12, vaddr);
+  w32(ph + 16, filesz);
+  w32(ph + 20, memsz);
+  w32(ph + 24, flags);
+  w32(ph + 28, align);
+}
+
+static void fx32_build(uint8_t *buf, uint16_t etype, uint32_t bias,
+                       const char *interp, uint32_t rel_addend) {
+  for (uint32_t i = 0; i < FX_SIZE; i++) buf[i] = 0;
+  uint16_t nph = (uint16_t)(2 + (interp ? 1 : 0) + (rel_addend ? 1 : 0));
+  buf[0] = 0x7F; buf[1] = 'E'; buf[2] = 'L'; buf[3] = 'F';
+  buf[4] = 1; /* ELFCLASS32 */
+  buf[5] = 1; /* ELFDATA2LSB */
+  buf[6] = 1; /* EV_CURRENT */
+  w16(buf + 16, etype);
+  w16(buf + 18, ELF_EM_386);
+  w32(buf + 20, 1);
+  w32(buf + 24, bias + FX_ENTRY_OFF); /* e_entry */
+  w32(buf + 28, 52u);                 /* e_phoff */
+  w16(buf + 40, 52u);                 /* e_ehsize */
+  w16(buf + 42, 32u);                 /* e_phentsize */
+  w16(buf + 44, nph);
+
+  uint8_t *ph = buf + 52;
+  fx32_phdr(ph, 1 /* PT_LOAD */, ELF_PF_R | ELF_PF_X, 0u, bias, 0x1000u, 0x1000u, 0x1000u);
+  ph += 32;
+  fx32_phdr(ph, 1 /* PT_LOAD */, ELF_PF_R | ELF_PF_W, FX_DYN, bias + FX_DYN, 0x400u, 0x1000u, 0x1000u);
+  ph += 32;
+  if (interp) {
+    uint32_t ilen = (uint32_t)fx_strlen(interp) + 1u;
+    for (uint32_t k = 0; k < ilen; k++) buf[FX_INTERP + k] = (uint8_t)interp[k];
+    fx32_phdr(ph, 3 /* PT_INTERP */, ELF_PF_R, FX_INTERP, bias + FX_INTERP, ilen, ilen, 1u);
+    ph += 32;
+  }
+  if (rel_addend) {
+    /* Place Elf32_Rel (8B) at FX_RELA and Elf32_Dyn at FX_DYN */
+    w32(buf + FX_DYN + 0u, 17u); w32(buf + FX_DYN + 4u, bias + FX_RELA);  /* DT_REL */
+    w32(buf + FX_DYN + 8u, 18u); w32(buf + FX_DYN + 12u, 8u);             /* DT_RELSZ */
+    w32(buf + FX_DYN + 16u, 19u); w32(buf + FX_DYN + 20u, 8u);            /* DT_RELENT */
+    w32(buf + FX_DYN + 24u, 0u);  w32(buf + FX_DYN + 28u, 0u);            /* DT_NULL */
+    w32(buf + FX_RELA + 0u, bias + FX_SLOT);                              /* r_offset */
+    w32(buf + FX_RELA + 4u, 8u);                                          /* R_386_RELATIVE */
+    w32(buf + FX_SLOT, rel_addend);
+    fx32_phdr(ph, 2 /* PT_DYNAMIC */, ELF_PF_R | ELF_PF_W, FX_DYN, bias + FX_DYN, 32u, 32u, 4u);
+  }
+  buf[FX_ENTRY_OFF] = 0xC3u; /* ret */
+}
+
+static void test_elf32_ia32(void) {
+  uint64_t free0 = frame_free_count();
+  static uint8_t exe[FX_SIZE];
+  static uint8_t ld32[FX_SIZE];
+  fx32_build(exe, 2 /* ET_EXEC */, 0x08048000u, "/lib/ld-linux.so.2", 0u);
+  fx32_build(ld32, 3 /* ET_DYN */, 0u, 0, 0u);
+
+  struct elf_image img;
+  EXPECT_EQ(elf_parse(exe, sizeof exe, &img), ELF_ERR_CLASS);
+  EXPECT_EQ(elf_parse_ex(exe, sizeof exe, &img,
+                         ELF_PARSE_ALLOW_32 | ELF_PARSE_ALLOW_INTERP),
+            ELF_OK);
+  EXPECT_EQ(img.is_32, 1u);
+  EXPECT_EQ(img.machine, (uint32_t)ELF_EM_386);
+  EXPECT_EQ(img.phent, 32u);
+  EXPECT_EQ(img.has_interp, 1u);
+
+  /* Wrong e_machine under ELFCLASS32 must be refused */
+  w16(exe + 18, ELF_EM_X86_64);
+  EXPECT_EQ(elf_parse_ex(exe, sizeof exe, &img,
+                         ELF_PARSE_ALLOW_32 | ELF_PARSE_ALLOW_INTERP),
+            ELF_ERR_MACHINE);
+  w16(exe + 18, ELF_EM_386);
+
+  /* Dynamic ET_EXEC + ld32 mapped into <4 GiB compat address space */
+  struct addr_space *as = vm_as_create(ELF_TEST_TAG);
+  ASSERT(as != 0);
+  EXPECT_EQ(vm_as_set_layout(as, VM_LAYOUT_COMPAT), 0);
+
+  struct elf_load_info info;
+  EXPECT_EQ(elf_loader_map_buffers(as, exe, sizeof exe, ld32, sizeof ld32,
+                                   0u, &info),
+            -ENOEXEC);
+  EXPECT_EQ(elf_loader_map_buffers(as, exe, sizeof exe, ld32, sizeof ld32,
+                                   ELF_LOAD_NATIVE, &info),
+            -ENOEXEC);
+  EXPECT_EQ(elf_loader_map_buffers(as, exe, sizeof exe, ld32, sizeof ld32,
+                                   ELF_LOAD_COMPAT_INTERP, &info),
+            0);
+  EXPECT_EQ(info.is_32, 1);
+  EXPECT_EQ(info.phent, 32u);
+  EXPECT_EQ(info.base == 0x08048000ULL, 1);
+  EXPECT_EQ(info.exe_end >= 0x0804A000ULL, 1);
+  EXPECT_EQ(info.interp_base >= 0xF7000000ULL && info.interp_base < 0xFF000000ULL, 1);
+  EXPECT_EQ(info.entry == info.interp_base + FX_ENTRY_OFF, 1);
+  EXPECT_EQ(as->va_lo == 0x10000ULL && as->va_hi == 0xFFFF0000ULL, 1);
+
+  vm_as_teardown(as);
+  EXPECT_EQ(frame_free_count(), free0);
+
+  /* Static-PIE ELF32 with R_386_RELATIVE relocation */
+  fx32_build(exe, 3 /* ET_DYN */, 0u, 0, 0x1234u);
+  as = vm_as_create(ELF_TEST_TAG);
+  ASSERT(as != 0);
+  EXPECT_EQ(vm_as_set_layout(as, VM_LAYOUT_COMPAT), 0);
+  EXPECT_EQ(elf_loader_map_buffers(as, exe, sizeof exe, 0, 0,
+                                   ELF_LOAD_COMPAT_INTERP | ELF_LOAD_ALLOW_32,
+                                   &info),
+            0);
+  EXPECT_EQ(info.is_32, 1);
+  EXPECT_EQ(info.base == 0x08000000ULL, 1);
+  uint64_t leaf = 0;
+  EXPECT_EQ(vm_arch_walk(as, info.base + FX_DYN, &leaf), 0);
+  if (leaf) {
+    const uint8_t *mp = (const uint8_t *)phys_to_virt(vm_arch_leaf_phys(leaf));
+    uint32_t off = FX_SLOT - FX_DYN;
+    uint32_t patched = (uint32_t)mp[off] | ((uint32_t)mp[off + 1] << 8) |
+                       ((uint32_t)mp[off + 2] << 16) | ((uint32_t)mp[off + 3] << 24);
+    EXPECT_EQ(patched == (uint32_t)(info.base + 0x1234u), 1);
+  }
+  vm_as_teardown(as);
+  EXPECT_EQ(frame_free_count(), free0);
+}
+#endif
+
 void elf_loader_test_suite(void) {
   uart_puts("\n--- ELF loader (lane B: arch-neutral mapper, PT_INTERP, startup block) ---\n");
   uart_puts("  machine=");
@@ -941,6 +1072,9 @@ void elf_loader_test_suite(void) {
   test_fs_end_to_end();
   test_dispatch_track();
   test_map_demand_large_pie();
+#ifdef __x86_64__
+  test_elf32_ia32();
+#endif
 }
 
 #endif /* KERNEL_MODE_UNIT_TEST */

@@ -79,6 +79,10 @@ static uint64_t rd64(const uint8_t *p) {
   return (uint64_t)rd32(p) | ((uint64_t)rd32(p + 4) << 32);
 }
 
+static void wr32(uint8_t *p, uint32_t v) {
+  for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i));
+}
+
 static void wr64(uint8_t *p, uint64_t v) {
   for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (8 * i));
 }
@@ -321,11 +325,22 @@ static int el_map_stage(struct addr_space *as, uint64_t base,
  * interpreter, whose contract is the same: the kernel relocates it). */
 static void el_clear_reloc_counts(const struct elf_image *img, uint8_t *stage,
                                   uint64_t span) {
-  if (img->dyn_vaddr == 0 || img->dyn_size < 16) return;
+  if (img->dyn_vaddr == 0) return;
   if (img->dyn_vaddr < img->vaddr_base) return;
   uint64_t off = img->dyn_vaddr - img->vaddr_base;
   if (off > span || img->dyn_size > span - off) return;
   uint8_t *d = stage + off;
+  if (img->is_32) {
+    if (img->dyn_size < 8) return;
+    for (uint64_t o = 0; o + 8 <= img->dyn_size; o += 8) {
+      uint32_t tag = rd32(d + o);
+      if (tag == 0) break;
+      if (tag == 18 || tag == 0x6ffffffau) /* DT_RELSZ / DT_RELCOUNT */
+        wr32(d + o + 4, 0);
+    }
+    return;
+  }
+  if (img->dyn_size < 16) return;
   for (uint64_t o = 0; o + 16 <= img->dyn_size; o += 16) {
     uint64_t tag = rd64(d + o);
     if (tag == 0) break;                       /* DT_NULL */
@@ -420,6 +435,62 @@ static uint64_t el_choose_base(const struct elf_image *img) {
   return USER_IMG_BASE + (img->vaddr_base & (EL_IMG_ALIGN - 1));
 }
 
+/* Wave 2 IA-32e: choose < 4 GiB base for a 32-bit ELF avoiding kernel hole
+ * [KIMG_BASE, CP_KHOLE_HI) and leaving [0xF7000000, 0xFFFF0000) for ld.so + stack. */
+#ifdef __x86_64__
+static uint64_t el_choose_base_32(const struct elf_image *img, uint64_t span) {
+  if (!img->is_pie) {
+    uint64_t b = img->vaddr_base;
+    if (b < 0x10000ULL || b + span < b || b + span > 0xFF000000ULL)
+      return 0;
+    if (b < CP_KHOLE_HI && b + span > KIMG_BASE)
+      return 0;
+    return b;
+  }
+  uint64_t align_off = img->vaddr_base & (EL_IMG_ALIGN - 1);
+  uint64_t lo = 0x08000000ULL + align_off;
+  if (span > 0 && lo + span <= KIMG_BASE)
+    return lo;
+  uint64_t hi = CP_KHOLE_HI + align_off;
+  if (span > 0 && hi + span <= 0xF7000000ULL)
+    return hi;
+  return 0;
+}
+
+static uint64_t el_lib_slot_find_32(struct addr_space *as, uint64_t span) {
+  if (span == 0 || span > (0xFF000000ULL - 0xF7000000ULL))
+    return 0;
+  uint64_t aspan = (span + 0xFFFFULL) & ~0xFFFFULL;
+  for (uint64_t cand = 0xFF000000ULL - aspan; cand >= 0xF7000000ULL;
+       cand -= 0x10000ULL) {
+    int free_slot = 1;
+    for (int i = 0; i < as->nr; i++) {
+      uint64_t rb = as->regions[i].base;
+      uint64_t re = rb + as->regions[i].len;
+      if (rb < cand + span && cand < re) {
+        free_slot = 0;
+        break;
+      }
+    }
+    if (free_slot) return cand;
+    if (cand == 0xF7000000ULL) break;
+  }
+  return 0;
+}
+#else
+static uint64_t el_choose_base_32(const struct elf_image *img, uint64_t span) {
+  (void)img;
+  (void)span;
+  return 0;
+}
+
+static uint64_t el_lib_slot_find_32(struct addr_space *as, uint64_t span) {
+  (void)as;
+  (void)span;
+  return 0;
+}
+#endif
+
 /* First-fit USER_LIB slot for a `span`-byte image (docs/shared-libs.md §2:
  * USER_LIB_MAX slots of USER_LIB_SLOT_SIZE from USER_LIB_BASE).  Returns the
  * slot base, or 0 when the library band is full.  Reads the region list
@@ -501,6 +572,12 @@ static int el_admit_exe(const struct addr_space *as, const uint8_t *exe,
   uint32_t pflags = (flags & (ELF_LOAD_NATIVE | ELF_LOAD_COMPAT_INTERP))
                         ? ELF_PARSE_ALLOW_INTERP
                         : 0;
+#ifdef __x86_64__
+  if (((flags & ELF_LOAD_COMPAT_INTERP) && as && as->layout == VM_LAYOUT_COMPAT) ||
+      (flags & ELF_LOAD_ALLOW_32)) {
+    pflags |= ELF_PARSE_ALLOW_32;
+  }
+#endif
   int prc = elf_parse_ex((const void *)exe, exe_len, eimg, pflags);
   info->parse_rc = prc;
   if (prc != ELF_OK) {
@@ -509,6 +586,20 @@ static int el_admit_exe(const struct addr_space *as, const uint8_t *exe,
     uart_puts("\n");
     return -ENOEXEC;
   }
+#ifdef __x86_64__
+  if (eimg->is_32) {
+    if (!as || as->layout != VM_LAYOUT_COMPAT || (flags & ELF_LOAD_NATIVE)) {
+      uart_puts("elf loader: ELF32 requires x86_64 compat layout\n");
+      return -ENOEXEC;
+    }
+    if (!eimg->is_pie &&
+        (eimg->vaddr_base < 0x10000ULL || eimg->vaddr_end > 0xFF000000ULL ||
+         (eimg->vaddr_base < CP_KHOLE_HI && eimg->vaddr_end > KIMG_BASE))) {
+      uart_puts("elf loader: ELF32 ET_EXEC outside valid <4 GiB user window\n");
+      return -ENOEXEC;
+    }
+  }
+#endif
   /* Decisive refusals per docs/elf-loader.md §1: a fixed-address ET_EXEC cannot
      be mapped under the v2 window.  Message unchanged from GB-013. */
   /* P1 (D12): a compat address space maps a fixed-address ET_EXEC at its
@@ -548,14 +639,19 @@ static int el_admit_exe(const struct addr_space *as, const uint8_t *exe,
 
 /* Parse the interpreter image: it may not itself carry an interpreter (no
  * nested dynamic linking in v1), and it must not be a fixed-address ET_EXEC. */
-static int el_admit_interp(const uint8_t *ib, uint64_t ilen,
+static int el_admit_interp(const uint8_t *ib, uint64_t ilen, int allow32,
                            struct elf_image *iimg, struct elf_load_info *info) {
-  int irc = elf_parse((const void *)ib, ilen, iimg);
+  int irc = elf_parse_ex((const void *)ib, ilen, iimg,
+                         allow32 ? ELF_PARSE_ALLOW_32 : 0u);
   info->parse_rc = irc;
   if (irc != ELF_OK) {
     uart_puts("elf loader: interpreter: ");
     uart_puts(elf_strerror(irc));
     uart_puts("\n");
+    return -ENOEXEC;
+  }
+  if ((int)iimg->is_32 != allow32) {
+    uart_puts("elf loader: interpreter ABI class mismatch\n");
     return -ENOEXEC;
   }
   if (iimg->needs_low_window) {
@@ -586,24 +682,37 @@ static int el_map_pair(struct addr_space *as, const uint8_t *exe, uint64_t exe_l
     if (plc != ELF_OK) info->parse_rc = plc;
     return -ENOEXEC;
   }
-  uint64_t base = el_choose_base(eimg);
-  /* P1 (D12): an ET_EXEC in a compat AS runs at its link address. */
-  int at_link = !eimg->is_pie && as->layout == VM_LAYOUT_COMPAT &&
-                vm_range_is_user(as, eimg->vaddr_base, eplan.span);
-  if (at_link)
-    base = eimg->vaddr_base;
-  if (!at_link &&
-      (eplan.span > USER_IMG_SIZE || base + eplan.span > USER_HEAP_BASE_V2)) {
-    uart_puts("elf loader: image span overlaps the heap slot\n");
-    return -ENOSPC;
-  }
-  /* An INTERPRETED image must stay out of the DSO band as well: the
-     interpreter is placed there, and so is every DSO a real ld.so maps for
-     the program.  Without this an image between 128 MiB and 1 GiB would be
-     accepted and then collide with the library slots. */
-  if (iimg && !at_link && base + eplan.span > ELF_USER_LIB_BASE) {
-    uart_puts("elf loader: image span overlaps the DSO band\n");
-    return -ENOSPC;
+  uint64_t base = 0;
+  int at_link = 0;
+  if (eimg->is_32) {
+    as->va_lo = 0x10000ULL;
+    as->va_hi = 0xFFFF0000ULL;
+    base = el_choose_base_32(eimg, eplan.span);
+    if (!base) {
+      uart_puts("elf loader: ELF32 image does not fit <4 GiB user window\n");
+      return -ENOSPC;
+    }
+    at_link = !eimg->is_pie;
+  } else {
+    base = el_choose_base(eimg);
+    /* P1 (D12): an ET_EXEC in a compat AS runs at its link address. */
+    at_link = !eimg->is_pie && as->layout == VM_LAYOUT_COMPAT &&
+              vm_range_is_user(as, eimg->vaddr_base, eplan.span);
+    if (at_link)
+      base = eimg->vaddr_base;
+    if (!at_link &&
+        (eplan.span > USER_IMG_SIZE || base + eplan.span > USER_HEAP_BASE_V2)) {
+      uart_puts("elf loader: image span overlaps the heap slot\n");
+      return -ENOSPC;
+    }
+    /* An INTERPRETED image must stay out of the DSO band as well: the
+       interpreter is placed there, and so is every DSO a real ld.so maps for
+       the program.  Without this an image between 128 MiB and 1 GiB would be
+       accepted and then collide with the library slots. */
+    if (iimg && !at_link && base + eplan.span > ELF_USER_LIB_BASE) {
+      uart_puts("elf loader: image span overlaps the DSO band\n");
+      return -ENOSPC;
+    }
   }
   rc = el_stage_build(eimg, &eplan, exe, exe_len, base, "elf loader",
                       iimg ? 0 : ((flags & ELF_LOAD_COMPAT_INTERP) && !native ? 2 : 1),
@@ -628,7 +737,8 @@ static int el_map_pair(struct addr_space *as, const uint8_t *exe, uint64_t exe_l
       rc = -ENOSPC;
       goto done;
     }
-    interp_base = el_lib_slot_find(as, iplan.span);
+    interp_base = eimg->is_32 ? el_lib_slot_find_32(as, iplan.span)
+                              : el_lib_slot_find(as, iplan.span);
     if (!interp_base) {
       uart_puts("elf loader: no free USER_LIB slot for the interpreter\n");
       rc = -ENOSPC;
@@ -672,6 +782,7 @@ static int el_map_pair(struct addr_space *as, const uint8_t *exe, uint64_t exe_l
   }
 
   info->base = base;
+  info->exe_end = base + eplan.span;
   info->entry = entry;
   info->exe_entry = exe_entry;
   info->phdr = el_phdr_va(eimg, base);
@@ -680,6 +791,7 @@ static int el_map_pair(struct addr_space *as, const uint8_t *exe, uint64_t exe_l
   info->interp_base = interp_base;
   info->interpreted = iimg ? 1 : 0;
   info->native = native;
+  info->is_32 = eimg->is_32 ? 1 : 0;
   info->sp = el_native_sp();
   rc = 0;
 
@@ -712,7 +824,7 @@ int elf_loader_map_buffers(struct addr_space *as, const uint8_t *exe,
       uart_puts("elf loader: image needs its interpreter image\n");
       return -ENOEXEC;
     }
-    rc = el_admit_interp(interp, interp_len, &iimg, info);
+    rc = el_admit_interp(interp, interp_len, eimg.is_32 ? 1 : 0, &iimg, info);
     if (rc != 0) return rc;
     return el_map_pair(as, exe, exe_len, &eimg, interp, interp_len, &iimg,
                        flags, info);
@@ -771,8 +883,13 @@ int elf_loader_map_object(struct addr_space *as, struct vm_object *exe_obj,
     if (s->offset > exe_len || s->filesz > exe_len - s->offset) return -ENOEXEC;
   }
 
+  if (eimg->is_32) {
+    as->va_lo = 0x10000ULL;
+    as->va_hi = 0xFFFF0000ULL;
+  }
+
   struct elf_image iimg;
-  int rc = el_admit_interp(interp, interp_len, &iimg, info);
+  int rc = el_admit_interp(interp, interp_len, eimg->is_32 ? 1 : 0, &iimg, info);
   if (rc != 0) return rc;
 
   struct elf_plan eplan;
@@ -783,23 +900,28 @@ int elf_loader_map_object(struct addr_space *as, struct vm_object *exe_obj,
   }
 
   uint64_t base = 0;
-  int at_link = !eimg->is_pie &&
-                vm_range_is_user(as, eimg->vaddr_base, eplan.span);
-  if (at_link) {
-    base = eimg->vaddr_base;
-  } else if (eimg->is_pie) {
-    uint64_t cand = el_choose_base(eimg);
-    if (eplan.span <= USER_IMG_SIZE && cand + eplan.span <= ELF_USER_LIB_BASE) {
-      base = cand;
-    } else if (eplan.span <= CP_LARGE_PIE_MAX) {
-      base = CP_LARGE_PIE_BASE + (eimg->vaddr_base & (EL_IMG_ALIGN - 1));
-      if (!vm_range_is_user(as, base, eplan.span)) return -ENOSPC;
-    } else {
-      uart_puts("elf loader: PIE span exceeds CP_LARGE_PIE_MAX\n");
-      return -ENOSPC;
-    }
+  if (eimg->is_32) {
+    base = el_choose_base_32(eimg, eplan.span);
+    if (!base) return -ENOSPC;
   } else {
-    return -ENOEXEC;
+    int at_link = !eimg->is_pie &&
+                  vm_range_is_user(as, eimg->vaddr_base, eplan.span);
+    if (at_link) {
+      base = eimg->vaddr_base;
+    } else if (eimg->is_pie) {
+      uint64_t cand = el_choose_base(eimg);
+      if (eplan.span <= USER_IMG_SIZE && cand + eplan.span <= ELF_USER_LIB_BASE) {
+        base = cand;
+      } else if (eplan.span <= CP_LARGE_PIE_MAX) {
+        base = CP_LARGE_PIE_BASE + (eimg->vaddr_base & (EL_IMG_ALIGN - 1));
+        if (!vm_range_is_user(as, base, eplan.span)) return -ENOSPC;
+      } else {
+        uart_puts("elf loader: PIE span exceeds CP_LARGE_PIE_MAX\n");
+        return -ENOSPC;
+      }
+    } else {
+      return -ENOEXEC;
+    }
   }
 
   /* Map each PT_LOAD demand-paged against exe_obj, splitting any partial
@@ -872,7 +994,8 @@ int elf_loader_map_object(struct addr_space *as, struct vm_object *exe_obj,
     uart_puts("elf loader: interpreter does not fit one USER_LIB slot\n");
     return -ENOSPC;
   }
-  uint64_t interp_base = el_lib_slot_find(as, iplan.span);
+  uint64_t interp_base = eimg->is_32 ? el_lib_slot_find_32(as, iplan.span)
+                                   : el_lib_slot_find(as, iplan.span);
   if (!interp_base) {
     uart_puts("elf loader: no free USER_LIB slot for the interpreter\n");
     return -ENOSPC;
@@ -888,6 +1011,7 @@ int elf_loader_map_object(struct addr_space *as, struct vm_object *exe_obj,
 
   uint64_t exe_entry = base + (eimg->entry - eimg->vaddr_base);
   info->base = base;
+  info->exe_end = base + eplan.span;
   info->entry = interp_base + (iimg.entry - iimg.vaddr_base);
   info->exe_entry = exe_entry;
   info->phdr = el_phdr_va(eimg, base);
@@ -896,6 +1020,7 @@ int elf_loader_map_object(struct addr_space *as, struct vm_object *exe_obj,
   info->interp_base = interp_base;
   info->interpreted = 1;
   info->native = 0;
+  info->is_32 = eimg->is_32 ? 1 : 0;
   info->sp = el_native_sp();
   return 0;
 }
@@ -963,11 +1088,27 @@ int elf_loader_read_interp(const char *interp, uint8_t **buf, uint64_t *len,
             if (vr == 0) el_copy_name(chosen, sizeof chosen, bpath);
           }
 #else
-          bpath[0] = '/';
-          el_copy_name(bpath + 1, (int)sizeof bpath - 1, base);
-          vr = vfs_read_image(bpath, &vb, &vsz, &vpg,
-                              (uint32_t)USER_LIB_SLOT_SIZE);
-          if (vr == 0) el_copy_name(chosen, sizeof chosen, base);
+          /* Debian 13 (Trixie) multiarch/usr-merge paths for x86_64 and i386
+           * interpreters (/lib/ld-linux.so.2 -> /lib32/ or /lib/i386-linux-gnu/). */
+          static const char *const x64_pfx[] = {
+            "/lib/i386-linux-gnu/",
+            "/usr/lib/i386-linux-gnu/",
+            "/lib32/",
+            "/usr/lib32/",
+            "/lib/x86_64-linux-gnu/",
+            "/usr/lib/x86_64-linux-gnu/",
+            "/lib64/",
+            "/",
+          };
+          for (unsigned pi = 0; vr != 0 && pi < 8; pi++) {
+            int k = 0;
+            const char *s = x64_pfx[pi];
+            while (*s && k < (int)sizeof(bpath) - 1) bpath[k++] = *s++;
+            el_copy_name(bpath + k, (int)sizeof(bpath) - k, base);
+            vr = vfs_read_image(bpath, &vb, &vsz, &vpg,
+                                (uint32_t)USER_LIB_SLOT_SIZE);
+            if (vr == 0) el_copy_name(chosen, sizeof chosen, bpath);
+          }
 #endif
         }
         if (vr != 0) {
@@ -1073,7 +1214,8 @@ int elf_loader_load_image(struct addr_space *as, const uint8_t *exe,
     ibuf = virt_to_phys(ib);
   }
   if (eimg.has_interp) {
-    rc = el_admit_interp((const uint8_t *)phys_to_virt(ibuf), ilen, &iimg, info);
+    rc = el_admit_interp((const uint8_t *)phys_to_virt(ibuf), ilen,
+                         eimg.is_32 ? 1 : 0, &iimg, info);
     if (rc != 0) {
       el_free_contig(ibuf, ipages);
       return rc;
