@@ -805,6 +805,14 @@ static uint16_t nvme_wait_cid(struct nvme_cmd *cmd, uint16_t slot) {
          stress thread's comment describes.  The tick still preempts a
          kernel task here; a user syscall's continuation never moves. */
     }
+#if defined(__x86_64__) && !defined(HOST_TEST)
+    /* NVMe completion polling can run with IF=0 (after blk_irq_restore); keep
+       peer TLB shootdowns moving so waiters never trip [TLBTIMEOUT]. */
+    if ((spins & 63u) == 63u) {
+      extern void vm_arch_tlb_poll(void);
+      vm_arch_tlb_poll();
+    }
+#endif
 
     /* Drain every VALID completion at the head.  Validity is the phase tag,
        not a cid marker: a CQE the device wrote for an abandoned request is

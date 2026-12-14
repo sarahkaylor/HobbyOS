@@ -1132,6 +1132,77 @@ static int l_ia32_nanosleep(struct process *p, struct trap_frame *tf,
   return 1;
 }
 
+static int l_ia32_utimensat(struct process *p, struct trap_frame *tf, int is64) {
+  int dirfd = (int)(int32_t)l_arg(tf, 0);
+  uint64_t upath = l_arg(tf, 1);
+  uint64_t utimes = l_arg(tf, 2);
+  int64_t flags = (int64_t)(int32_t)l_arg(tf, 3);
+  struct vfs_setattr sa;
+  for (unsigned i = 0; i < sizeof sa; i++) ((uint8_t *)&sa)[i] = 0;
+  if (!utimes) {
+    sa.valid = VFS_SA_ATIME_NOW | VFS_SA_MTIME_NOW;
+  } else {
+    int64_t sec[2], nsec[2];
+    if (is64) {
+      struct l_ia32_timespec64 ts[2];
+      if (l_copy_from_user(p, ts, utimes, sizeof ts) != 0)
+        return l_ia32_ret(tf, -EFAULT);
+      sec[0] = ts[0].tv_sec;
+      nsec[0] = ts[0].tv_nsec;
+      sec[1] = ts[1].tv_sec;
+      nsec[1] = ts[1].tv_nsec;
+    } else {
+      struct l_ia32_timespec32 ts[2];
+      if (l_copy_from_user(p, ts, utimes, sizeof ts) != 0)
+        return l_ia32_ret(tf, -EFAULT);
+      sec[0] = (int64_t)ts[0].tv_sec;
+      nsec[0] = (int64_t)ts[0].tv_nsec;
+      sec[1] = (int64_t)ts[1].tv_sec;
+      nsec[1] = (int64_t)ts[1].tv_nsec;
+    }
+    if (nsec[0] == L_IA32_UTIME_OMIT && nsec[1] == L_IA32_UTIME_OMIT)
+      return l_ia32_ret(tf, 0);
+    for (int i = 0; i < 2; i++) {
+      uint32_t setb = (i == 0) ? VFS_SA_ATIME : VFS_SA_MTIME;
+      uint32_t nowb = (i == 0) ? VFS_SA_ATIME_NOW : VFS_SA_MTIME_NOW;
+      if (nsec[i] == L_IA32_UTIME_OMIT) continue;
+      if (nsec[i] == L_IA32_UTIME_NOW) {
+        sa.valid |= nowb;
+        continue;
+      }
+      if (nsec[i] < 0 || nsec[i] >= 1000000000LL)
+        return l_ia32_ret(tf, -EINVAL);
+      sa.valid |= setb;
+      if (i == 0) {
+        sa.atime_sec = sec[0];
+        sa.atime_nsec = (uint32_t)nsec[0];
+      } else {
+        sa.mtime_sec = sec[1];
+        sa.mtime_nsec = (uint32_t)nsec[1];
+      }
+    }
+  }
+  if (flags & ~(int64_t)(L_AT_SYMLINK_NOFOLLOW | L_AT_EMPTY_PATH))
+    return l_ia32_ret(tf, -EINVAL);
+  if (!upath) {
+    if (dirfd == L_AT_FDCWD) return l_ia32_ret(tf, -EFAULT);
+    if (flags) return l_ia32_ret(tf, -EINVAL);
+    return l_ia32_ret(tf, file_setattr_fd(p, dirfd, &sa));
+  }
+  char kp[VFS_PATH_MAX];
+  int r = l_copy_cstr(p, kp, upath, sizeof kp);
+  if (r != 0) return l_ia32_ret(tf, r);
+  if (kp[0] == '\0') {
+    if (!(flags & L_AT_EMPTY_PATH)) return l_ia32_ret(tf, -ENOENT);
+    return l_ia32_ret(tf, file_setattr_fd(p, dirfd, &sa));
+  }
+  char abs[VFS_PATH_MAX];
+  r = l_resolve_at_path(p, dirfd, upath, abs, sizeof abs);
+  if (r != 0) return l_ia32_ret(tf, r);
+  return l_ia32_ret(tf,
+                    vfs_setattr_path(abs, !(flags & L_AT_SYMLINK_NOFOLLOW), &sa));
+}
+
 static int l_ia32_readv_writev(struct process *p, struct trap_frame *tf,
                                int is_write) {
   int fd = (int)(int32_t)l_arg(tf, 0);
@@ -1607,6 +1678,9 @@ void linux_compat_ia32_dispatch(struct process *cur, struct trap_frame *tf) {
   case L_IA32_SYS_munlock: direct_nr64 = L_SYS_munlock; break;
   case L_IA32_SYS_mlockall: direct_nr64 = L_SYS_mlockall; break;
   case L_IA32_SYS_munlockall: direct_nr64 = L_SYS_munlockall; break;
+  case L_IA32_SYS_sched_getparam: direct_nr64 = L_SYS_sched_getparam; break;
+  case L_IA32_SYS_sched_setscheduler: direct_nr64 = L_SYS_sched_setscheduler; break;
+  case L_IA32_SYS_sched_getscheduler: direct_nr64 = L_SYS_sched_getscheduler; break;
   case L_IA32_SYS_sched_yield: direct_nr64 = L_SYS_sched_yield; break;
   case L_IA32_SYS_sched_get_priority_max: direct_nr64 = L_SYS_sched_get_priority_max; break;
   case L_IA32_SYS_sched_get_priority_min: direct_nr64 = L_SYS_sched_get_priority_min; break;
@@ -2105,6 +2179,12 @@ void linux_compat_ia32_dispatch(struct process *cur, struct trap_frame *tf) {
   case L_IA32_SYS_clock_nanosleep_time64:
     l_ia32_nanosleep(cur, tf, (int)(int32_t)l_arg(tf, 0),
                      (int)(int32_t)l_arg(tf, 1), l_arg(tf, 2), 1);
+    return;
+  case L_IA32_SYS_utimensat:
+    l_ia32_utimensat(cur, tf, 0);
+    return;
+  case L_IA32_SYS_utimensat_time64:
+    l_ia32_utimensat(cur, tf, 1);
     return;
   case L_IA32_SYS_select:
   case L_IA32_SYS__newselect:

@@ -1747,13 +1747,32 @@ void vm_arch_shootdown(struct addr_space *as) {
       if (x64_tlb_timeouts++ < 8) {
         /* No spinlock is held here (the caller's contract), so the normal
            console path is safe (the panic sink is for paths that stop). */
-        extern void uart_puts(const char *s);
-        extern void uart_print_hex(uint64_t v);
-        uart_puts("[TLBTIMEOUT] shootdown root=");
-        uart_print_hex(root);
-        uart_puts(" unacked cpus=");
-        uart_print_hex(left);
-        uart_puts("\n");
+        extern uint32_t trap_cpu_last_vec(uint32_t cpu);
+        struct kline kl;
+        kl_init(&kl);
+        kl_s(&kl, "[TLBTIMEOUT] shootdown root=");
+        kl_hex(&kl, root);
+        kl_s(&kl, " unacked=");
+        kl_hex(&kl, left);
+        for (uint32_t c = 0; c < ncpu; c++) {
+          if (!(left & (1u << c))) continue;
+          struct process *cp = cpu_locals[c].current_proc;
+          kl_s(&kl, " cpu");
+          kl_i(&kl, (long)c);
+          kl_s(&kl, "(pid=");
+          kl_i(&kl, cp ? (long)cp->pid : -1);
+          kl_s(&kl, ",sys=");
+          kl_i(&kl, cp ? (long)cp->last_syscall : -1);
+          kl_s(&kl, ",vec=");
+          kl_hex(&kl, trap_cpu_last_vec(c));
+          kl_s(&kl, ",cons=");
+          kl_i(&kl, (long)__atomic_load_n(&x64_in_console[c].in, __ATOMIC_RELAXED));
+          kl_s(&kl, ",cr3=");
+          kl_hex(&kl, x64_aspc[c].cr3);
+          kl_s(&kl, ")");
+        }
+        kl_s(&kl, "\n");
+        kl_emit(&kl);
       }
       break;
     }
@@ -2175,3 +2194,16 @@ void vm_arch_teardown(uint64_t root_phys, uint16_t asid) {
   (void)first_cls;
 #endif
 }
+
+#ifdef KERNEL_MODE_UNIT_TEST
+void x64_test_arm_tlb_pending(uint32_t cpu, uint32_t val) {
+  if (cpu < MAX_CPUS)
+    __atomic_store_n(&x64_aspc[cpu].tlb_pending, val, __ATOMIC_SEQ_CST);
+}
+
+uint32_t x64_test_tlb_pending(uint32_t cpu) {
+  return cpu < MAX_CPUS
+             ? __atomic_load_n(&x64_aspc[cpu].tlb_pending, __ATOMIC_ACQUIRE)
+             : 0;
+}
+#endif

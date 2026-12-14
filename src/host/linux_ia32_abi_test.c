@@ -126,13 +126,17 @@ int main(void) {
   CHECK(L_IA32_SYS_fstatfs64 == 269);
   CHECK(L_IA32_SYS_openat == 295);
   CHECK(L_IA32_SYS_fstatat64 == 300);
+  CHECK(L_IA32_SYS_utimensat == 320);
   CHECK(L_IA32_SYS_pipe2 == 331);
   CHECK(L_IA32_SYS_prlimit64 == 340);
   CHECK(L_IA32_SYS_statx == 383);
   CHECK(L_IA32_SYS_clock_gettime64 == 403);
   CHECK(L_IA32_SYS_clock_getres_time64 == 406);
+  CHECK(L_IA32_SYS_utimensat_time64 == 412);
   CHECK(L_IA32_SYS_futex_time64 == 422);
   CHECK(L_IA32_SYS_clone3 == 435);
+  CHECK(L_IA32_UTIME_NOW == 0x3FFFFFFFLL);
+  CHECK(L_IA32_UTIME_OMIT == 0x3FFFFFFELL);
 
   /* GDT user_desc encoding: flat 4 GiB 32-bit RW data at base 0xF7800123 */
   struct l_ia32_user_desc ud = {

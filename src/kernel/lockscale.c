@@ -949,6 +949,13 @@ void ylock_acquire(ylock_t *lock) {
     if (ylock_tryacquire(lock))
       break;
     spin_pause();
+#if defined(__x86_64__) && !defined(HOST_TEST)
+    /* Syscall paths run with IF=0; service TLB shootdowns while waiting. */
+    if ((spins & 63u) == 63u) {
+      extern void vm_arch_tlb_poll(void);
+      vm_arch_tlb_poll();
+    }
+#endif
     /* A dead owner is the wedge this lock cannot survive: nothing will ever
      * release it.  Checked after real spinning (spins > 0) so an uncontended
      * handover never enters the reclaim path unnecessarily, and reclaimed

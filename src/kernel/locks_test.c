@@ -287,6 +287,49 @@ static void test_ylock_live_owner_is_never_reclaimed(void) {
   EXPECT_EQ(y.state == 0, 1);
 }
 
+#ifdef __x86_64__
+/* Regression for run7 [TLBTIMEOUT]: syscall paths run with IF=0 and wait in
+ * ylock_acquire(); verify vm_arch_tlb_poll() clears a pending shootdown even
+ * when interrupts are masked. */
+static void test_ylock_services_tlb_poll_irqoff(void) {
+  uart_puts("  Running test_ylock_services_tlb_poll_irqoff...\n");
+  tests_run++;
+
+  extern uint32_t get_cpuid(void);
+  extern void x64_test_arm_tlb_pending(uint32_t cpu, uint32_t val);
+  extern uint32_t x64_test_tlb_pending(uint32_t cpu);
+
+  static ylock_t y;
+  ylock_init(&y);
+  lock_register(&y, "test_ylock_tlb", 905, LOCK_CLASS_PROCESS);
+
+  int dead_pid = -1;
+  for (int pid = 1; pid < MAX_PROCESSES; pid++) {
+    struct process *p = process_get_pcb(pid);
+    if (p && p->state == PROC_STATE_FREE) { dead_pid = pid; break; }
+  }
+  EXPECT_EQ(dead_pid > 0, 1);
+  struct process *owner = process_get_pcb(dead_pid);
+  int saved_state = owner->state;
+  owner->state = PROC_STATE_EXITED;
+  (void)ylock_seed_owner_for_test(&y, 99, dead_pid);
+
+  uint32_t cpu = get_cpuid();
+  uint64_t rflags = 0;
+  __asm__ volatile("pushfq; popq %0; cli" : "=r"(rflags) :: "memory");
+  x64_test_arm_tlb_pending(cpu, 1u);
+  ylock_acquire(&y);
+  uint32_t rem = x64_test_tlb_pending(cpu);
+  x64_test_arm_tlb_pending(cpu, 0u);
+  if (rflags & 0x200ULL)
+    __asm__ volatile("sti" ::: "memory");
+
+  EXPECT_EQ((int)rem, 0);
+  ylock_release(&y);
+  owner->state = saved_state;
+}
+#endif
+
 void locks_test_suite(void) {
   uart_puts("locks_test_suite:\n");
   test_spinlock_init();
@@ -297,6 +340,9 @@ void locks_test_suite(void) {
   test_ylock_does_not_mask_interrupts_and_excludes();
   test_ylock_dead_owner_is_reclaimed();
   test_ylock_live_owner_is_never_reclaimed();
+#ifdef __x86_64__
+  test_ylock_services_tlb_poll_irqoff();
+#endif
 }
 
 #endif // KERNEL_MODE_UNIT_TEST

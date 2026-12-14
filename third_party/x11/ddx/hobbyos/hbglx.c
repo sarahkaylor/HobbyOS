@@ -200,6 +200,7 @@ typedef struct {
     int    screenNum;
     CARD32 fbconfigID;
     CARD32 renderType;
+    Bool   isDirect;
 } HbGlxContextRec;
 
 static int            hbGlxErrorBase;
@@ -1011,7 +1012,7 @@ hbGlxChangeDrawableAttributesCommon(ClientPtr client, XID drawId,
 
 static int
 hbGlxCreateContextCommon(ClientPtr client, XID ctxId, unsigned int screenNum,
-                         CARD32 fbconfigID, CARD32 renderType)
+                         CARD32 fbconfigID, CARD32 renderType, Bool isDirect)
 {
     HbGlxScreenRec *gs = hbGlxGetScreen(screenNum);
     HbGlxContextRec *ctx;
@@ -1028,6 +1029,7 @@ hbGlxCreateContextCommon(ClientPtr client, XID ctxId, unsigned int screenNum,
     ctx->fbconfigID = fbconfigID ? fbconfigID
                                  : (gs->numFBConfigs > 0 ? gs->fbconfigs[0].fbconfigID : 0);
     ctx->renderType = renderType ? renderType : GLX_RGBA_TYPE;
+    ctx->isDirect = isDirect ? xTrue : xFalse;
 
     if (!AddResource(ctxId, hbGlxContextRes, ctx))
         return BadAlloc;
@@ -1153,19 +1155,21 @@ hbGlxDispatch(ClientPtr client)
         REQUEST(xGLXCreateContextReq);
         REQUEST_SIZE_MATCH(xGLXCreateContextReq);
         return hbGlxCreateContextCommon(client, stuff->context, stuff->screen,
-                                        0, GLX_RGBA_TYPE);
+                                        0, GLX_RGBA_TYPE, stuff->isDirect != 0);
     }
     case X_GLXCreateNewContext: {
         REQUEST(xGLXCreateNewContextReq);
         REQUEST_SIZE_MATCH(xGLXCreateNewContextReq);
         return hbGlxCreateContextCommon(client, stuff->context, stuff->screen,
-                                        stuff->fbconfig, stuff->renderType);
+                                        stuff->fbconfig, stuff->renderType,
+                                        stuff->isDirect != 0);
     }
     case X_GLXCreateContextAttribsARB: {
         REQUEST(xGLXCreateContextAttribsARBReq);
         REQUEST_AT_LEAST_SIZE(xGLXCreateContextAttribsARBReq);
         return hbGlxCreateContextCommon(client, stuff->context, stuff->screen,
-                                        stuff->fbconfig, GLX_RGBA_TYPE);
+                                        stuff->fbconfig, GLX_RGBA_TYPE,
+                                        stuff->isDirect != 0);
     }
     case X_GLXDestroyContext: {
         REQUEST(xGLXDestroyContextReq);
@@ -1180,12 +1184,19 @@ hbGlxDispatch(ClientPtr client)
         return Success;
     }
     case X_GLXIsDirect: {
+        REQUEST(xGLXIsDirectReq);
+        HbGlxContextRec *ctx = NULL;
         xGLXIsDirectReply rep;
+        int rc;
         REQUEST_SIZE_MATCH(xGLXIsDirectReq);
+        rc = dixLookupResourceByType((void **)&ctx, stuff->context,
+                                     hbGlxContextRes, client, DixGetAttrAccess);
+        if (rc != Success || !ctx)
+            return hbGlxErr(GLXBadContext);
         memset(&rep, 0, sizeof(rep));
         rep.type = X_Reply;
         rep.sequenceNumber = client->sequence;
-        rep.isDirect = xFalse;
+        rep.isDirect = ctx->isDirect ? xTrue : xFalse;
         WriteToClient(client, sz_xGLXIsDirectReply, &rep);
         return Success;
     }

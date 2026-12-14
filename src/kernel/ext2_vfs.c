@@ -186,8 +186,15 @@ static __attribute__((noinline)) void ctx_lock(struct ext2_mount_ctx *ctx) {
   if (!ctx->hold_reported &&
       __atomic_load_n(&ctx->lock.locked, __ATOMIC_ACQUIRE)) {
     uint64_t t0 = timer_get_ms();
+    uint64_t spins = 0;
     while (__atomic_load_n(&ctx->lock.locked, __ATOMIC_ACQUIRE) &&
            !ctx->hold_reported) {
+      if ((spins++ & 63u) == 63u) {
+#if defined(__x86_64__) && !defined(HOST_TEST)
+        extern void vm_arch_tlb_poll(void);
+        vm_arch_tlb_poll();
+#endif
+      }
       if (timer_get_ms() - t0 >= EXT2W_HOLD_REPORT_MS) {
         ctx->hold_reported = 1;
         struct kline kl;

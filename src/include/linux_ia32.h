@@ -531,6 +531,9 @@ struct l_ia32_timespec64 {
   int64_t tv_nsec;
 } __attribute__((packed, aligned(4)));
 
+#define L_IA32_UTIME_NOW  ((1LL << 30) - 1LL)
+#define L_IA32_UTIME_OMIT ((1LL << 30) - 2LL)
+
 struct l_ia32_timeval32 {
   int32_t tv_sec;
   int32_t tv_usec;
