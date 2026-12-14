@@ -1052,6 +1052,41 @@ static void test_elf32_ia32(void) {
   }
   vm_as_teardown(as);
   EXPECT_EQ(frame_free_count(), free0);
+
+  /* Self-relocating ld.so / glibc-style ELF32 with R_386_IRELATIVE + DT_RELR:
+   * compat loader must defer without mutating REL slots or clearing DT_RELSZ. */
+  fx32_build(exe, 3 /* ET_DYN */, 0u, 0, 0x1234u);
+  w32(exe + FX_DYN + 24u, 36u); w32(exe + FX_DYN + 28u, FX_RELA + 16u); /* DT_RELR */
+  w32(exe + FX_DYN + 32u, 35u); w32(exe + FX_DYN + 36u, 8u);            /* DT_RELRSZ */
+  w32(exe + FX_DYN + 40u, 37u); w32(exe + FX_DYN + 44u, 4u);            /* DT_RELRENT */
+  w32(exe + FX_DYN + 48u, 0u);  w32(exe + FX_DYN + 52u, 0u);            /* DT_NULL */
+  w32(exe + 52u + 32u * 2u + 16u, 64u); /* PT_DYNAMIC p_filesz */
+  w32(exe + 52u + 32u * 2u + 20u, 64u); /* PT_DYNAMIC p_memsz */
+  w32(exe + FX_DYN + 12u, 16u);         /* DT_RELSZ = 2 entries */
+  w32(exe + FX_RELA + 8u, FX_SLOT + 4u);
+  w32(exe + FX_RELA + 12u, 42u);        /* R_386_IRELATIVE */
+  w32(exe + FX_SLOT + 4u, FX_ENTRY_OFF);
+  as = vm_as_create(ELF_TEST_TAG);
+  ASSERT(as != 0);
+  EXPECT_EQ(vm_as_set_layout(as, VM_LAYOUT_COMPAT), 0);
+  EXPECT_EQ(elf_loader_map_buffers(as, exe, sizeof exe, 0, 0,
+                                   ELF_LOAD_COMPAT_INTERP | ELF_LOAD_ALLOW_32,
+                                   &info),
+            0);
+  leaf = 0;
+  EXPECT_EQ(vm_arch_walk(as, info.base + FX_DYN, &leaf), 0);
+  if (leaf) {
+    const uint8_t *mp = (const uint8_t *)phys_to_virt(vm_arch_leaf_phys(leaf));
+    uint32_t relsz_kept = (uint32_t)mp[12] | ((uint32_t)mp[13] << 8) |
+                          ((uint32_t)mp[14] << 16) | ((uint32_t)mp[15] << 24);
+    uint32_t off = FX_SLOT - FX_DYN;
+    uint32_t slot0 = (uint32_t)mp[off] | ((uint32_t)mp[off + 1] << 8) |
+                     ((uint32_t)mp[off + 2] << 16) | ((uint32_t)mp[off + 3] << 24);
+    EXPECT_EQ(relsz_kept == 16u, 1);
+    EXPECT_EQ(slot0 == 0x1234u, 1);
+  }
+  vm_as_teardown(as);
+  EXPECT_EQ(frame_free_count(), free0);
 }
 #endif
 

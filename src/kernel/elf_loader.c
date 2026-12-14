@@ -408,7 +408,9 @@ static int el_stage_build(const struct elf_image *img, const struct elf_plan *pl
       static int ndefer_rows;
       if (ndefer_rows < 8) {
         ndefer_rows++;
-        el_msg2(what, ": R_X86_64_IRELATIVE left to the image's own startup; DT_RELA kept");
+        el_msg2(what, img->is_32
+                          ? ": R_386_IRELATIVE/DT_RELR left to user startup; DT_REL kept"
+                          : ": R_X86_64_IRELATIVE left to the image's own startup; DT_RELA kept");
       }
     }
   }
