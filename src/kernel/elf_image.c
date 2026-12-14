@@ -468,30 +468,72 @@ int elf_apply_relocations_ex(const struct elf_image *img, uint8_t *stage,
 
   if (img->is_32) {
     uint32_t rel = 0, relsz = 0, relent = 8;
+    uint32_t relr = 0, relrsz = 0, relrent = 4;
     for (uint64_t o = 0; o + 8 <= img->dyn_size; o += 8) {
       const int32_t tag = (int32_t)rd32(dyn + o);
       const uint32_t val = rd32(dyn + o + 4);
       if (tag == 0) break;
-      if (tag == 17) rel = val;       /* DT_REL */
-      else if (tag == 18) relsz = val;/* DT_RELSZ */
-      else if (tag == 19) relent = val;/* DT_RELENT */
+      if (tag == 17) rel = val;          /* DT_REL */
+      else if (tag == 18) relsz = val;   /* DT_RELSZ */
+      else if (tag == 19) relent = val;  /* DT_RELENT */
+      else if (tag == 36) relr = val;    /* DT_RELR */
+      else if (tag == 35) relrsz = val;  /* DT_RELRSZ */
+      else if (tag == 37) relrent = val; /* DT_RELRENT */
     }
-    if (rel == 0 || relsz == 0) return ELF_OK;
+    const int has_relr = (relr != 0 && relrsz != 0);
+    if (has_relr) {
+      if (relrent != 4 || (relrsz % 4u) != 0 || (uint64_t)relr < vb)
+        return ELF_ERR_RELOC;
+      const uint64_t rlroff = (uint64_t)relr - vb;
+      if (rlroff >= span || (uint64_t)relrsz > span - rlroff)
+        return ELF_ERR_RELOC;
+      if (img->machine != ELF_EM_386 || !(flags & ELF_RELOC_DEFER_IRELATIVE))
+        return ELF_ERR_RELOC;
+    }
+    const uint32_t relr_cnt = has_relr ? (relrsz / 4u) : 0u;
+    if (rel == 0 || relsz == 0) {
+      if (relr_cnt > 0 && deferred) *deferred = relr_cnt;
+      return ELF_OK;
+    }
     if (relent != 8) return ELF_ERR_RELOC;
     if ((uint64_t)rel < vb) return ELF_ERR_RELOC;
     const uint64_t roff = (uint64_t)rel - vb;
     if (roff >= span || (uint64_t)relsz > span - roff) return ELF_ERR_RELOC;
     const uint64_t n = (uint64_t)relsz / 8;
+    uint32_t irel_cnt = 0;
     for (uint64_t i = 0; i < n; i++) {
       const uint8_t *e = stage + roff + i * 8;
       const uint32_t r_offset = rd32(e);
       const uint32_t r_info = rd32(e + 4);
       const uint32_t type = r_info & 0xFFu;
       if (type == 0) continue; /* R_386_NONE */
-      if (type != 8) return ELF_ERR_RELOC; /* R_386_RELATIVE = 8 */
+      const int irel = (type == 42 /* R_386_IRELATIVE */ &&
+                        img->machine == ELF_EM_386 &&
+                        (flags & ELF_RELOC_DEFER_IRELATIVE));
+      if (type != 8 && !irel) return ELF_ERR_RELOC; /* R_386_RELATIVE = 8 */
       if ((uint64_t)r_offset < vb) return ELF_ERR_RELOC;
       const uint64_t dst = (uint64_t)r_offset - vb;
       if (dst > span || span - dst < 4) return ELF_ERR_RELOC;
+      if (irel) {
+        const uint32_t resolver = rd32(stage + dst);
+        if ((uint64_t)resolver < vb || (uint64_t)resolver - vb >= span)
+          return ELF_ERR_RELOC;
+        irel_cnt++;
+      }
+    }
+    if (irel_cnt > 0 || relr_cnt > 0) {
+      /* REL addends live in-place in *dst, so leaving DT_REL/DT_RELR intact
+         for user-space self-relocation requires leaving stage untouched too. */
+      if (deferred) *deferred = irel_cnt + relr_cnt;
+      return ELF_OK;
+    }
+    for (uint64_t i = 0; i < n; i++) {
+      const uint8_t *e = stage + roff + i * 8;
+      const uint32_t r_offset = rd32(e);
+      const uint32_t r_info = rd32(e + 4);
+      const uint32_t type = r_info & 0xFFu;
+      if (type != 8) continue;
+      const uint64_t dst = (uint64_t)r_offset - vb;
       wr32(stage + dst, (uint32_t)base + rd32(stage + dst));
     }
     return ELF_OK;

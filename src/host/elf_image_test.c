@@ -87,6 +87,15 @@ static void w64(uint8_t *p, uint64_t v) {
   for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (8 * i));
 }
 
+static void w32(uint8_t *p, uint32_t v) {
+  for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i));
+}
+
+static uint32_t r32(const uint8_t *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+         ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
 /* stage layout, vaddr_base = 0x1000:
  *   +0x0080  the slot to be relocated
  *   +0x1000  dynamic array
@@ -233,6 +242,79 @@ static void test_relocations(void) {
   CHECK_EQ(elf_apply_relocations_ex(&img, stage, R_SPAN, R_BASE,
                                     ELF_RELOC_DEFER_IRELATIVE, &ndef), ELF_ERR_RELOC,
            "type 37 on an aarch64 image: ELF_ERR_RELOC");
+}
+
+static void test_relocations_ia32(void) {
+  uint8_t stage[R_SPAN];
+  struct elf_image img;
+  uint32_t ndef = 0;
+  const uint32_t base32 = 0x08000000u;
+
+  /* 1. R_386_IRELATIVE (42) refused without DEFER */
+  memset(stage, 0, sizeof stage);
+  memset(&img, 0, sizeof img);
+  img.is_32 = 1;
+  img.machine = ELF_EM_386;
+  img.vaddr_base = R_VB;
+  img.vaddr_end = R_VB + R_SPAN;
+  img.dyn_vaddr = R_VB + R_DYN;
+  img.dyn_size = 64;
+  w32(stage + R_DYN + 0, 17);  w32(stage + R_DYN + 4, R_VB + R_RELA);
+  w32(stage + R_DYN + 8, 18);  w32(stage + R_DYN + 12, 8);
+  w32(stage + R_DYN + 16, 19); w32(stage + R_DYN + 20, 8);
+  w32(stage + R_RELA + 0, R_VB + R_SLOT);
+  w32(stage + R_RELA + 4, 42); /* R_386_IRELATIVE */
+  w32(stage + R_SLOT, R_VB + 0x40);
+  CHECK_EQ(elf_apply_relocations(&img, stage, R_SPAN, base32), ELF_ERR_RELOC,
+           "IA32 R_386_IRELATIVE without DEFER: ELF_ERR_RELOC");
+
+  /* 2. R_386_IRELATIVE + R_386_RELATIVE WITH DEFER: deferred > 0 AND stage
+        bytes left untouched (in-place REL addends cannot be applied twice) */
+  w32(stage + R_DYN + 12, 16);
+  w32(stage + R_RELA + 8, R_VB + R_SLOT + 4);
+  w32(stage + R_RELA + 12, 8); /* R_386_RELATIVE */
+  w32(stage + R_SLOT + 4, 0x1234u);
+  CHECK_EQ(elf_apply_relocations_ex(&img, stage, R_SPAN, base32,
+                                    ELF_RELOC_DEFER_IRELATIVE, &ndef),
+           ELF_OK, "IA32 R_386_IRELATIVE + RELATIVE with DEFER: ELF_OK");
+  CHECK_EQ(ndef, 1, "IA32 R_386_IRELATIVE with DEFER: one deferred");
+  CHECK_EQ(r32(stage + R_SLOT), R_VB + 0x40,
+           "IA32 IRELATIVE slot left untouched");
+  CHECK_EQ(r32(stage + R_SLOT + 4), 0x1234u,
+           "IA32 RELATIVE beside IRELATIVE left untouched (no double addend)");
+
+  /* 3. Out-of-span resolver for R_386_IRELATIVE refused */
+  w32(stage + R_SLOT, R_VB + R_SPAN + 0x10);
+  CHECK_EQ(elf_apply_relocations_ex(&img, stage, R_SPAN, base32,
+                                    ELF_RELOC_DEFER_IRELATIVE, &ndef),
+           ELF_ERR_RELOC, "IA32 IRELATIVE resolver outside span: ELF_ERR_RELOC");
+
+  /* 4. DT_RELR (36/35/37) without DEFER refused; with DEFER passes & defers */
+  memset(stage, 0, sizeof stage);
+  w32(stage + R_DYN + 0, 36);  w32(stage + R_DYN + 4, R_VB + R_RELA);
+  w32(stage + R_DYN + 8, 35);  w32(stage + R_DYN + 12, 12);
+  w32(stage + R_DYN + 16, 37); w32(stage + R_DYN + 20, 4);
+  CHECK_EQ(elf_apply_relocations(&img, stage, R_SPAN, base32), ELF_ERR_RELOC,
+           "IA32 DT_RELR without DEFER: ELF_ERR_RELOC");
+  CHECK_EQ(elf_apply_relocations_ex(&img, stage, R_SPAN, base32,
+                                    ELF_RELOC_DEFER_IRELATIVE, &ndef),
+           ELF_OK, "IA32 DT_RELR with DEFER: ELF_OK");
+  CHECK_EQ(ndef, 3, "IA32 DT_RELR with DEFER: counts 3 relr entries");
+
+  /* 5. Pure R_386_RELATIVE (no IRELATIVE/RELR) WITH DEFER applies base & ndef=0 */
+  memset(stage, 0, sizeof stage);
+  w32(stage + R_DYN + 0, 17);  w32(stage + R_DYN + 4, R_VB + R_RELA);
+  w32(stage + R_DYN + 8, 18);  w32(stage + R_DYN + 12, 8);
+  w32(stage + R_DYN + 16, 19); w32(stage + R_DYN + 20, 8);
+  w32(stage + R_RELA + 0, R_VB + R_SLOT);
+  w32(stage + R_RELA + 4, 8); /* R_386_RELATIVE */
+  w32(stage + R_SLOT, 0x55u);
+  CHECK_EQ(elf_apply_relocations_ex(&img, stage, R_SPAN, base32,
+                                    ELF_RELOC_DEFER_IRELATIVE, &ndef),
+           ELF_OK, "IA32 pure RELATIVE with DEFER: ELF_OK");
+  CHECK_EQ(ndef, 0, "IA32 pure RELATIVE: zero deferred");
+  CHECK_EQ(r32(stage + R_SLOT), base32 + 0x55u,
+           "IA32 pure RELATIVE: slot relocated by base32");
 }
 
 static void test_parse_prefix_large_pie(void) {
@@ -586,6 +668,7 @@ int main(void) {
   }
 
   test_relocations();
+  test_relocations_ia32();
 
   printf("=== %d checks, %d failed ===\n", checks, failures);
   if (failures == 0) {
