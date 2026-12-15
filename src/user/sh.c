@@ -2177,6 +2177,34 @@ static int pick_binary(const char *cmd, char *resolved, size_t cap) {
       return 1;
     }
   }
+  /* Linux-ABI tools installed by the Debian apt/dpkg userland live in the
+     standard FHS directories (/usr/bin/apt, /usr/bin/dpkg, ...).  A bare
+     command name falls back to those directories under the name as typed
+     (no .BIN suffix), so `apt update`, `apt upgrade` and `dpkg -l` resolve
+     from the HobbyOS shell exactly as they do on a Debian-derived system. */
+  {
+    static const char *const dirs[] = {
+        "/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/", 0
+    };
+    for (int di = 0; dirs[di]; di++) {
+      char p[80];
+      int pi = 0;
+      for (int k = 0; dirs[di][k] && pi < (int)sizeof p - 1; k++)
+        p[pi++] = dirs[di][k];
+      for (int k = 0; cmd[k] && pi < (int)sizeof p - 1; k++)
+        p[pi++] = cmd[k];
+      p[pi] = 0;
+      int lfd = open(p, O_RDONLY);
+      if (lfd >= 0) {
+        close(lfd);
+        int l = s_len(p);
+        if (l >= (int)cap) l = (int)cap - 1;
+        for (int k = 0; k < l; k++) resolved[k] = p[k];
+        resolved[l] = 0;
+        return 1;
+      }
+    }
+  }
   return 0;
 }
 

@@ -43,6 +43,7 @@ static void print_usage(const char *prog) {
       "  --source <dir>        Source rootfs directory\n"
       "  --boot-assets <dir>   Boot assets directory\n"
       "  --arch <arch>         Target arch (aarch64 | x86_64)\n"
+      "  --apt-url <url>       HobbyOS apt repository URL\n"
       "  --dry-run             Validate & simulate without disk writes\n"
       "  --mock-disks          Use synthetic disks for host UI testing\n"
       "  --no-poweroff         Do not power off after unattended install\n"
@@ -117,6 +118,12 @@ static int parse_arg_list(int argc, char **argv, int start_idx,
       snprintf(cfg->boot_assets_dir, sizeof(cfg->boot_assets_dir), "%s", argv[++i]);
     } else if (strcmp(a, "--arch") == 0 && i + 1 < argc) {
       snprintf(cfg->arch, sizeof(cfg->arch), "%s", argv[++i]);
+    } else if (strcmp(a, "--apt-url") == 0 && i + 1 < argc) {
+      snprintf(cfg->apt_url, sizeof(cfg->apt_url), "%s", argv[++i]);
+    } else if (strncmp(a, "apt_url=", 8) == 0) {
+      snprintf(cfg->apt_url, sizeof(cfg->apt_url), "%s", a + 8);
+    } else if (strncmp(a, "apt-url=", 8) == 0) {
+      snprintf(cfg->apt_url, sizeof(cfg->apt_url), "%s", a + 8);
     } else if (strict) {
       fprintf(stderr, "Unknown option: %s\n", a);
       return -1;

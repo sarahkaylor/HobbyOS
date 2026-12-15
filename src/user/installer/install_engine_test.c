@@ -16,6 +16,7 @@
 #include "part.h"
 #include "ext2.h"
 #include "ext4_fsck.h"
+#include "hobbyos_archive_key.h"
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -167,6 +168,8 @@ static void test_validation(const char *img_path) {
   install_config_defaults(&cfg);
   snprintf(cfg.target_dev, sizeof(cfg.target_dev), "%s", img_path);
   cfg.swap_mb = 32u;
+  CHECK(strcmp(cfg.apt_url, "http://192.168.0.30/hobbyos") == 0,
+        "default apt_url='%s'", cfg.apt_url);
 
   char err[256];
   CHECK(install_validate_config(&cfg, &disk, err, sizeof(err)) == 0,
@@ -307,6 +310,7 @@ static void run_full_install_test(const char *tmp_dir,
   snprintf(cfg.fullname, sizeof(cfg.fullname), "Alice Tester");
   snprintf(cfg.user_password, sizeof(cfg.user_password), "secret");
   snprintf(cfg.desktop, sizeof(cfg.desktop), "icewm");
+  snprintf(cfg.apt_url, sizeof(cfg.apt_url), "http://10.0.2.9/hobbyos");
   cfg.esp_mb = 64u;
   cfg.root_mb = 0u;
   cfg.swap_mb = 16u;
@@ -450,6 +454,46 @@ static void run_full_install_test(const char *tmp_dir,
   CHECK(read_ext2_text(fs, "/etc/users.conf", txt, sizeof(txt)) == 0 &&
         strstr(txt, "alice:1000:1000:Alice Tester:/home/alice") != NULL,
         "/etc/users.conf");
+
+  /* HobbyOS apt repository configuration */
+  char apt[1024];
+  CHECK(read_ext2_text(fs, "/etc/apt/sources.list.d/hobbyos.sources", apt, sizeof(apt)) == 0 &&
+        strstr(apt, "Types: deb") != NULL &&
+        strstr(apt, "URIs: http://10.0.2.9/hobbyos") != NULL &&
+        strstr(apt, "Suites: stable") != NULL &&
+        strstr(apt, "Components: main hobbyos") != NULL &&
+        strstr(apt, "Architectures: amd64") != NULL &&
+        strstr(apt, "Signed-By: /usr/share/keyrings/hobbyos-archive.gpg") != NULL,
+        "/etc/apt/sources.list.d/hobbyos.sources='%s'", apt);
+  CHECK(read_ext2_text(fs, "/etc/apt/apt.conf.d/99hobbyos", apt, sizeof(apt)) == 0 &&
+        strstr(apt, "Acquire::AllowInsecureRepositories \"false\";") != NULL &&
+        strstr(apt, "APT::Get::AllowUnauthenticated \"false\";") != NULL &&
+        strstr(apt, "APT::Install-Recommends \"false\";") != NULL &&
+        strstr(apt, "APT::Sandbox::User \"root\";") != NULL,
+        "/etc/apt/apt.conf.d/99hobbyos='%s'", apt);
+  CHECK(read_ext2_text(fs, "/etc/apt/preferences.d/10hobbyos", apt, sizeof(apt)) == 0 &&
+        strstr(apt, "Package: *") != NULL &&
+        strstr(apt, "Pin: release o=HobbyOS") != NULL &&
+        strstr(apt, "Pin-Priority: 900") != NULL,
+        "/etc/apt/preferences.d/10hobbyos='%s'", apt);
+
+  CHECK(ext2_resolve(fs, "", "/usr/share/keyrings/hobbyos-archive.gpg", 0, &res) == 0,
+        "/usr/share/keyrings/hobbyos-archive.gpg exists");
+  {
+    uint64_t ksz = 0;
+    CHECK(ext2_file_size(fs, res.ino, &ksz) == 0 && ksz == HOBBYOS_ARCHIVE_KEY_LEN,
+          "archive key length=%llu expected=%u",
+          (unsigned long long)ksz, (unsigned)HOBBYOS_ARCHIVE_KEY_LEN);
+    CHECK(ext2_stat(fs, res.ino, &est) == 0 && (est.mode & 0777u) == 0644u,
+          "archive key mode=0%o", est.mode);
+    uint8_t kbuf[2048];
+    int64_t kr = ext2_read(fs, res.ino, 0, kbuf, sizeof(kbuf));
+    CHECK(kr == (int64_t)HOBBYOS_ARCHIVE_KEY_LEN &&
+          memcmp(kbuf, hobbyos_archive_key, HOBBYOS_ARCHIVE_KEY_LEN) == 0,
+          "archive key bytes match generated keyring (read=%lld)", (long long)kr);
+    CHECK(kr > 0 && (kbuf[0] == 0x99 || kbuf[0] == 0x98),
+          "archive key OpenPGP first byte=0x%02x", kr > 0 ? kbuf[0] : 0);
+  }
 
   ext2_umount(fs);
   free_ext2(fs);

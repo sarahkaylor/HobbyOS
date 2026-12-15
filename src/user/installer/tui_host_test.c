@@ -45,6 +45,7 @@ void install_config_defaults(install_config_t *cfg) {
   snprintf(cfg->user_password, sizeof(cfg->user_password), "hobby");
   snprintf(cfg->root_password, sizeof(cfg->root_password), "root");
   snprintf(cfg->desktop, sizeof(cfg->desktop), "icewm");
+  snprintf(cfg->apt_url, sizeof(cfg->apt_url), "http://192.168.0.30/hobbyos");
   cfg->esp_mb = 64;
   cfg->root_mb = 0;
   cfg->swap_mb = 64;

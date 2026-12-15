@@ -1,5 +1,6 @@
-# hobbyos-desktop-apps - native GUI apps from src/user/*, staged under /APPS.
+# hobbyos-desktop-apps - native GUI apps from src/user/*, staged at the disk root.
 # Plan: docs/pkg-repo-plan.md section 7 (native GUI, per-arch).
+# Payload matches what the OS disk staging installs at / (flat .BIN images).
 name = "hobbyos-desktop-apps"
 version = "1.0.0-1"
 arch = ["arm64", "amd64"]
@@ -10,18 +11,20 @@ depends = ["hobbyos-base (>= 1.0)", "hobbyos-gui (>= 1.0)"]
 description = """HobbyOS desktop applications
  The graphical user-space programs that ship with a full HobbyOS desktop:
  calculator, notes, clock, system monitor, hex editor, task manager, file
- finder, diff viewer, unit converter and the text editor. Payloads are the
- flat .BIN images built by the OS makefile and installed under /APPS.
+ finder, file manager, diff viewer, unit converter and the text editor.
+ Payloads are the flat .BIN images built by the OS makefile and installed at
+ the root of the HobbyOS disk.
 """
 files = [
-  { src = "$OBJ_DIR/calc.bin", dest = "/APPS/CALC.BIN", mode = "0755" },
-  { src = "$OBJ_DIR/clock.bin", dest = "/APPS/CLOCK.BIN", mode = "0755" },
-  { src = "$OBJ_DIR/diff.bin", dest = "/APPS/DIFF.BIN", mode = "0755" },
-  { src = "$OBJ_DIR/editor.bin", dest = "/APPS/EDITOR.BIN", mode = "0755" },
-  { src = "$OBJ_DIR/find.bin", dest = "/APPS/FIND.BIN", mode = "0755" },
-  { src = "$OBJ_DIR/hex.bin", dest = "/APPS/HEX.BIN", mode = "0755" },
-  { src = "$OBJ_DIR/notes.bin", dest = "/APPS/NOTES.BIN", mode = "0755" },
-  { src = "$OBJ_DIR/sysmon.bin", dest = "/APPS/SYSMON.BIN", mode = "0755" },
-  { src = "$OBJ_DIR/tasks.bin", dest = "/APPS/TASKS.BIN", mode = "0755" },
-  { src = "$OBJ_DIR/unit.bin", dest = "/APPS/UNIT.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/CALC.BIN", dest = "/CALC.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/CLOCK.BIN", dest = "/CLOCK.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/DIFF.BIN", dest = "/DIFF.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/EDITOR.BIN", dest = "/EDITOR.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/FILES.BIN", dest = "/FILES.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/FIND.BIN", dest = "/FIND.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/HEX.BIN", dest = "/HEX.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/NOTES.BIN", dest = "/NOTES.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/SYSMON.BIN", dest = "/SYSMON.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/TASKS.BIN", dest = "/TASKS.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/UNIT.BIN", dest = "/UNIT.BIN", mode = "0755" },
 ]

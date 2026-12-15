@@ -44,10 +44,24 @@ def make_fixtures(manifests: list[dict], fixtures_root: str) -> None:
     os.makedirs(os.path.join(fixtures_root, "keys"), exist_ok=True)
     for index, manifest in enumerate(manifests):
         for entry in manifest["files"]:
+            tree = entry.get("tree_src")
+            if tree:
+                # A tree_src entry packages a whole directory; synthesize a
+                # small deterministic tree for every target arch so build.py's
+                # preflight finds it.
+                for arch in ("arm64", "amd64", "all"):
+                    troot = fixture_path(tree, arch, fixtures_root)
+                    sub = os.path.join(troot, "sub")
+                    os.makedirs(sub, exist_ok=True)
+                    with open(os.path.join(troot, "TREE.TXT"), "w", encoding="utf-8") as f:
+                        f.write(f"HBYOS-TEST-TREE\npackage={manifest['name']}\narch={arch}\n")
+                    with open(os.path.join(sub, "NESTED.TXT"), "w", encoding="utf-8") as f:
+                        f.write("nested fixture payload\n")
+                continue
             src = entry.get("src")
             if not src:
                 continue
-            arches = ["arm64", "amd64"] if "$OBJ_DIR" in src else ["shared"]
+            arches = ["arm64", "amd64", "all"] if "$OBJ_DIR" in src else ["shared"]
             for arch in arches:
                 path = fixture_path(src, arch, fixtures_root)
                 os.makedirs(os.path.dirname(path), exist_ok=True)

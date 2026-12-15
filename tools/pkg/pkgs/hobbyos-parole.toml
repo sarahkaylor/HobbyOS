@@ -1,0 +1,17 @@
+# hobbyos-parole - the Parole media player port for HobbyOS.
+# Plan: docs/pkg-repo-plan.md section 7 (native GUI, per-arch).
+name = "hobbyos-parole"
+version = "1.0.0-1"
+arch = ["arm64", "amd64"]
+component = "main"
+section = "video"
+priority = "optional"
+depends = ["hobbyos-base (>= 1.0)", "hobbyos-x11 (>= 1.0)", "hobbyos-gtk (>= 1.0)"]
+description = """Parole media player for HobbyOS
+ The Parole media player as a flat .BIN image installed at /PAROLE.BIN.
+ Requires the HobbyOS X server (hobbyos-x11) and the GTK runtime
+ (hobbyos-gtk).
+"""
+files = [
+  { src = "$OBJ_DIR/rootfs_stage/PAROLE.BIN", dest = "/PAROLE.BIN", mode = "0755" },
+]

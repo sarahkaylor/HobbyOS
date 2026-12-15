@@ -153,7 +153,43 @@ def require_fail(harness: Harness, name: str, proc: subprocess.CompletedProcess,
 # --------------------------------------------------------------------------------------
 
 sys.path.insert(0, HERE)
-from pkg_fixtures import load_raw_manifests as load_manifests, make_fixtures  # noqa: E402
+from pkg_fixtures import (  # noqa: E402
+    fixture_path,
+    load_raw_manifests as load_manifests,
+    make_fixtures,
+)
+
+
+def make_tree_fixtures(manifests: list[dict], fixtures_root: str) -> None:
+    """Synthesize deterministic trees for ``tree_src`` entries.
+
+    ``pkg_fixtures.make_fixtures`` covers ``src`` entries only; tree entries need
+    nested directories, preserved file modes (0644/0600/0755) and a symlink so
+    the tree-staging path is exercised by the regular build-all test.
+    """
+    for index, manifest in enumerate(manifests):
+        for entry in manifest["files"]:
+            tree = entry.get("tree_src")
+            if not tree:
+                continue
+            arches = ["arm64", "amd64"] if "$OBJ_DIR" in tree else ["shared"]
+            for arch in arches:
+                root = fixture_path(tree, arch, fixtures_root)
+                os.makedirs(os.path.join(root, "nested"), exist_ok=True)
+                for rel, mode in (("entry.txt", 0o644), ("nested/data.bin", 0o600),
+                                  ("nested/run.sh", 0o755)):
+                    path = os.path.join(root, *rel.split("/"))
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    body = (
+                        f"HBYOS-TEST-TREE\npackage={manifest['name']}\n"
+                        f"dest={entry['dest']}\narch={arch}\nrel={rel}\nindex={index}\n"
+                    ).encode()
+                    with open(path, "wb") as f:
+                        f.write(body)
+                    os.chmod(path, mode)
+                link = os.path.join(root, "nested", "link.txt")
+                if not os.path.lexists(link):
+                    os.symlink("data.bin", link)
 
 
 def selected_units(manifests: list[dict], arches: list[str]) -> list[tuple[str, str]]:
@@ -394,8 +430,10 @@ def test_build(harness: Harness, manifests: list[dict]) -> None:
     proc = run(["dpkg-deb", "-c", games])
     listing = proc.stdout
     checks = {
-        "./GAMES/PONG.BIN": "-rwxr-xr-x root/root",
-        "./GAMES/STARDUST.BIN": "-rwxr-xr-x root/root",
+        "./PONG.BIN": "-rwxr-xr-x root/root",
+        "./STARDUST.BIN": "-rwxr-xr-x root/root",
+        "./XNIBBLER.BIN": "-rwxr-xr-x root/root",
+        "./GAMES/XNIBBLER.BIN": "-rwxr-xr-x root/root",
     }
     problems = [f"{path} missing from dpkg-deb -c" for path in checks if path not in listing]
     problems += [f"{path} not {mode}" for path, mode in checks.items()
@@ -406,7 +444,7 @@ def test_build(harness: Harness, manifests: list[dict]) -> None:
     xcompat_listing = run(["dpkg-deb", "-c", os.path.join(OUT, "hobbyos-xcompat_1.0.0-1_amd64.deb")]).stdout
     if "./usr/lib/x86_64-linux-gnu/libX11.so.6" not in xcompat_listing:
         problems.append("libX11.so.6 missing from hobbyos-xcompat")
-    harness.check("build-payloads: /APPS, /GAMES, / and multiarch paths, root:root 0755", not problems,
+    harness.check("build-payloads: /, /GAMES and multiarch paths, root:root 0755", not problems,
                   "\n".join(problems))
 
     # --- Reproducibility -------------------------------------------------------------
@@ -453,7 +491,10 @@ def test_build(harness: Harness, manifests: list[dict]) -> None:
         "build-missing: --allow-missing skips with WARNING and still builds arch:all",
         proc.returncode == 0
         and "WARNING: skipping" in proc.stderr
-        and produced_missing == sorted(n for n in expected_names if n.endswith("_all.deb")),
+        and produced_missing == sorted(
+            n for n in expected_names
+            if n.endswith("_all.deb") and not n.startswith("freedoom-wad_")
+        ),
         f"exit {proc.returncode}\nstderr:\n{tail(proc.stderr)}\nproduced: {produced_missing}",
     )
 
@@ -480,6 +521,142 @@ def test_build(harness: Harness, manifests: list[dict]) -> None:
     harness.check(
         "manifest-strict: dest escaping the staging root is rejected",
         proc.returncode == 2 and "must be normalized" in (proc.stderr + proc.stdout),
+        f"exit {proc.returncode}\nstderr:\n{tail(proc.stderr)}",
+    )
+
+    # --- Per-file arch selector -------------------------------------------------------
+    arch_dir = os.path.join(WORK, "arch-manifests")
+    shutil.rmtree(arch_dir, ignore_errors=True)
+    os.makedirs(arch_dir)
+    with open(os.path.join(arch_dir, "archsel.toml"), "w", encoding="utf-8") as f:
+        f.write(
+            'name = "hobbyos-archsel"\nversion = "1.0.0-1"\n'
+            'arch = ["arm64", "amd64"]\n'
+            'description = """Per-file arch selection test\n'
+            ' Uses one dest for arm64 and amd64 payloads.\n"""\n'
+            'files = [\n'
+            '  { dest = "/KERNEL.BIN", mode = "0755", text = "arm-kernel\\n", arch = "arm64" },\n'
+            '  { dest = "/KERNEL.BIN", mode = "0755", text = "amd-kernel\\n", arch = "amd64" },\n'
+            '  { dest = "/COMMON.TXT", text = "common\\n" },\n'
+            ']\n'
+        )
+    arm_out = os.path.join(WORK, "arch-out")
+    shutil.rmtree(arm_out, ignore_errors=True)
+    contents = {}
+    problems = []
+    for arch in ("arm64", "amd64"):
+        proc = run(build_cmd("--manifests", arch_dir, "--arch", arch, "--out-dir", arm_out))
+        if proc.returncode != 0:
+            problems.append(f"{arch}: build failed: {tail(proc.stderr)}")
+            continue
+        deb = os.path.join(arm_out, f"hobbyos-archsel_1.0.0-1_{arch}.deb")
+        listing = run(["dpkg-deb", "-c", deb]).stdout
+        if "./KERNEL.BIN" not in listing or "./COMMON.TXT" not in listing:
+            problems.append(f"{arch}: payload paths missing in dpkg-deb -c")
+        extract = os.path.join(WORK, f"arch-extract-{arch}")
+        shutil.rmtree(extract, ignore_errors=True)
+        run(["dpkg-deb", "-x", deb, extract])
+        try:
+            contents[arch] = open(os.path.join(extract, "KERNEL.BIN"), encoding="utf-8").read()
+        except OSError as exc:
+            problems.append(f"{arch}: extract failed: {exc}")
+    if contents.get("arm64") != "arm-kernel\n":
+        problems.append(f"arm64 KERNEL.BIN = {contents.get('arm64')!r}")
+    if contents.get("amd64") != "amd-kernel\n":
+        problems.append(f"amd64 KERNEL.BIN = {contents.get('amd64')!r}")
+    harness.check(
+        "build-file-arch: per-file arch selector ships the matching payload (same dest per arch)",
+        not problems,
+        "\n".join(problems),
+    )
+
+    with open(os.path.join(arch_dir, "archsel.toml"), "w", encoding="utf-8") as f:
+        f.write(
+            'name = "hobbyos-badarch"\nversion = "1.0.0-1"\narch = "all"\n'
+            'description = """Bad file arch\n\n"""\n'
+            'files = [{ dest = "/x", text = "x", arch = "riscv64" }]\n'
+        )
+    proc = run(build_cmd("--manifests", arch_dir, "--arch", "all",
+                         "--out-dir", os.path.join(WORK, "bad-out")))
+    harness.check(
+        "manifest-strict: invalid per-file arch is rejected",
+        proc.returncode == 2 and "invalid arch" in (proc.stderr + proc.stdout),
+        f"exit {proc.returncode}\nstderr:\n{tail(proc.stderr)}",
+    )
+
+    # --- tree_src directory entries ---------------------------------------------------
+    tree_src = os.path.join(FIXTURES, "obj", "all", "tree-src")
+    shutil.rmtree(tree_src, ignore_errors=True)
+    os.makedirs(os.path.join(tree_src, "nested"))
+    with open(os.path.join(tree_src, "entry.txt"), "wb") as f:
+        f.write(b"tree entry\n")
+    os.chmod(os.path.join(tree_src, "entry.txt"), 0o644)
+    with open(os.path.join(tree_src, "nested", "data.bin"), "wb") as f:
+        f.write(b"nested data\n")
+    os.chmod(os.path.join(tree_src, "nested", "data.bin"), 0o600)
+    with open(os.path.join(tree_src, "nested", "run.sh"), "wb") as f:
+        f.write(b"#!/bin/sh\n")
+    os.chmod(os.path.join(tree_src, "nested", "run.sh"), 0o755)
+    os.symlink("data.bin", os.path.join(tree_src, "nested", "link.txt"))
+
+    tree_dir = os.path.join(WORK, "tree-manifests")
+    shutil.rmtree(tree_dir, ignore_errors=True)
+    os.makedirs(tree_dir)
+    with open(os.path.join(tree_dir, "treetest.toml"), "w", encoding="utf-8") as f:
+        f.write(
+            'name = "hobbyos-treetest"\nversion = "1.0.0-1"\narch = "all"\n'
+            'description = """Directory tree staging test\n'
+            ' Ships $OBJ_DIR/tree-src at /TREE.\n"""\n'
+            'files = [{ tree_src = "$OBJ_DIR/tree-src", dest = "/TREE" }]\n'
+        )
+    tree_out = os.path.join(WORK, "tree-out")
+    shutil.rmtree(tree_out, ignore_errors=True)
+    proc = run(build_cmd("--manifests", tree_dir, "--arch", "all", "--out-dir", tree_out))
+    problems = []
+    if proc.returncode != 0:
+        problems.append(f"build failed: {tail(proc.stderr)}")
+    else:
+        deb = os.path.join(tree_out, "hobbyos-treetest_1.0.0-1_all.deb")
+        listing = run(["dpkg-deb", "-c", deb]).stdout
+        if "./TREE/nested/run.sh" not in listing:
+            problems.append("nested/run.sh missing from dpkg-deb -c")
+        run_sh_line = next((ln for ln in listing.splitlines() if ln.endswith("./TREE/nested/run.sh")), "")
+        data_line = next((ln for ln in listing.splitlines() if ln.endswith("./TREE/nested/data.bin")), "")
+        link_line = next((ln for ln in listing.splitlines() if "./TREE/nested/link.txt" in ln), "")
+        if "-rwxr-xr-x" not in run_sh_line:
+            problems.append(f"run.sh mode not preserved 0755: {run_sh_line!r}")
+        if "-rw-------" not in data_line:
+            problems.append(f"data.bin mode not preserved 0600: {data_line!r}")
+        if "-> data.bin" not in link_line:
+            problems.append(f"symlink missing or wrong target: {link_line!r}")
+        extract = os.path.join(WORK, "tree-extract")
+        shutil.rmtree(extract, ignore_errors=True)
+        run(["dpkg-deb", "-x", deb, extract])
+        if not os.path.isfile(os.path.join(extract, "TREE", "nested", "run.sh")):
+            problems.append("extracted run.sh missing")
+        if open(os.path.join(extract, "TREE", "entry.txt"), "rb").read() != b"tree entry\n":
+            problems.append("entry.txt content mismatch")
+        link_path = os.path.join(extract, "TREE", "nested", "link.txt")
+        if not os.path.islink(link_path) or os.readlink(link_path) != "data.bin":
+            problems.append("extracted link.txt is not a symlink to data.bin")
+    harness.check(
+        "build-tree: tree_src stages nested files, dirs, symlinks and preserves modes",
+        not problems,
+        "\n".join(problems),
+    )
+
+    with open(os.path.join(tree_dir, "treetest.toml"), "w", encoding="utf-8") as f:
+        f.write(
+            'name = "hobbyos-treetest"\nversion = "1.0.0-1"\narch = "all"\n'
+            'description = """Missing tree source\n"""\n'
+            'files = [{ tree_src = "$OBJ_DIR/no-such-tree", dest = "/TREE" }]\n'
+        )
+    proc = run(build_cmd("--manifests", tree_dir, "--arch", "all",
+                         "--out-dir", os.path.join(WORK, "tree-missing")))
+    harness.check(
+        "build-tree: missing tree_src is reported as missing payload",
+        proc.returncode == 2 and "missing payload files" in (proc.stderr + proc.stdout)
+        and "no-such-tree" in (proc.stderr + proc.stdout),
         f"exit {proc.returncode}\nstderr:\n{tail(proc.stderr)}",
     )
 
@@ -781,6 +958,7 @@ def main(argv: list[str] | None = None) -> int:
     shutil.rmtree(WORK, ignore_errors=True)
     os.makedirs(WORK, exist_ok=True)
     make_fixtures(manifests, FIXTURES)
+    make_tree_fixtures(manifests, FIXTURES)
 
     harness = Harness()
     test_build(harness, manifests)

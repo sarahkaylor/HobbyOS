@@ -1,0 +1,23 @@
+# hobbyos-toolchain-llvm - native LLVM 21 toolchain staged under /TOOLS.
+# Large optional payload: kept in the 'hobbyos' component so a minimal system
+# can live on 'main' alone.
+name = "hobbyos-toolchain-llvm"
+version = "1.0.0-1"
+arch = ["arm64", "amd64"]
+component = "hobbyos"
+section = "devel"
+priority = "optional"
+depends = ["hobbyos-base (>= 1.0)"]
+description = """Native LLVM/Clang toolchain for HobbyOS self-hosting
+ Clang, LLD, llvm-ar and llvm-objcopy as flat native .BIN images under /TOOLS,
+ together with the /TOOLS/RESDIR resource directory (Clang headers and
+ compiler runtime support files). Large optional component used by the
+ on-device self-host build; not required to boot to a shell or desktop.
+"""
+files = [
+  { src = "$OBJ_DIR/rootfs_stage/TOOLS/CLANG.BIN", dest = "/TOOLS/CLANG.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/TOOLS/LLD.BIN", dest = "/TOOLS/LLD.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/TOOLS/LLVMAR.BIN", dest = "/TOOLS/LLVMAR.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/TOOLS/OBJCOPY.BIN", dest = "/TOOLS/OBJCOPY.BIN", mode = "0755" },
+  { tree_src = "$OBJ_DIR/rootfs_stage/TOOLS/RESDIR", dest = "/TOOLS/RESDIR" },
+]

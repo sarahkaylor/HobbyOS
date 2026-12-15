@@ -1,11 +1,9 @@
 # freedoom-wad - freely redistributable Doom game data (Freedoom Phase 1).
 # Plan: docs/pkg-repo-plan.md section 7 (split app + data).
 #
-# The IWAD is fetched, not authored: `bash tools/fetch_doom_wad.sh` writes the
-# Freedoom Phase 1 IWAD to the repo root as `doom1.wad` (the name the engine
-# looks for on disk), which is what this package ships as /DOOM1.WAD.  A
-# hand-placed `freedoom1.wad` is also accepted.  Pass --allow-missing to skip
-# this package on a tree that has not fetched it yet.
+# The IWAD is staged by the OS build/disk staging as obj/arm/rootfs_stage/DOOM1.WAD
+# (the name the engine looks for on disk), which is what this package ships as
+# /DOOM1.WAD.
 name = "freedoom-wad"
 version = "0.13.0-1"
 arch = "all"
@@ -19,7 +17,7 @@ description = """Freedoom Phase 1 IWAD for the HobbyOS Doom engine
  architecture-independent package so the engine package stays small.
 """
 files = [
-  { src = "$REPO_ROOT/doom1.wad", dest = "/DOOM1.WAD", mode = "0644" },
+  { src = "$OBJ_DIR/rootfs_stage/DOOM1.WAD", dest = "/DOOM1.WAD", mode = "0644" },
   { dest = "/usr/share/doc/freedoom-wad/copyright", mode = "0644", text = """Freedoom
 ========
 

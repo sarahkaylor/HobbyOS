@@ -1,0 +1,32 @@
+# hobbyos-x11 - X.Org-derived X server, IceWM window manager and X session.
+# Payload matches what src/user/x11sess/stage-disk.sh puts in the rootfs
+# stage: the X/IceWM/host/session binaries at / plus /X11, /ICEWM, /TERMINFO.
+name = "hobbyos-x11"
+version = "1.0.0-1"
+arch = ["arm64", "amd64"]
+component = "main"
+section = "x11"
+priority = "required"
+depends = ["hobbyos-base (>= 1.0)"]
+provides = ["hobbyos-icewm (= 1.0)", "x-window-manager"]
+description = """X.Org-derived X server, IceWM window manager and X session
+ Ships XHOBBY.BIN (the X.Org-derived X server), the IceWM window manager and
+ its helpers (ICEWM.BIN, ICEWMBG.BIN, ICESH.BIN, ICEWMHNT.BIN), HBHOST.BIN,
+ the real-libX11 demo clients XCALCR.BIN/XEYESR.BIN and XSESSION.BIN, the
+ display-manager/session supervisor, together with the /X11, /ICEWM and
+ /TERMINFO data trees.
+"""
+files = [
+  { src = "$OBJ_DIR/rootfs_stage/XHOBBY.BIN", dest = "/XHOBBY.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/ICEWM.BIN", dest = "/ICEWM.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/ICEWMBG.BIN", dest = "/ICEWMBG.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/ICESH.BIN", dest = "/ICESH.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/ICEWMHNT.BIN", dest = "/ICEWMHNT.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/HBHOST.BIN", dest = "/HBHOST.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/XCALCR.BIN", dest = "/XCALCR.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/XEYESR.BIN", dest = "/XEYESR.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/XSESSION.BIN", dest = "/XSESSION.BIN", mode = "0755" },
+  { tree_src = "$OBJ_DIR/rootfs_stage/X11", dest = "/X11" },
+  { tree_src = "$OBJ_DIR/rootfs_stage/ICEWM", dest = "/ICEWM" },
+  { tree_src = "$OBJ_DIR/rootfs_stage/TERMINFO", dest = "/TERMINFO" },
+]

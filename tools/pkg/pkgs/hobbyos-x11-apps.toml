@@ -1,0 +1,21 @@
+# hobbyos-x11-apps - classic X11 client demos staged at the disk root.
+# Plan: docs/pkg-repo-plan.md section 7 (native GUI, per-arch).
+# XCALCR/XEYESR live in hobbyos-x11 and XNIBBLER in hobbyos-games.
+name = "hobbyos-x11-apps"
+version = "1.0.0-1"
+arch = ["arm64", "amd64"]
+component = "main"
+section = "x11"
+priority = "optional"
+depends = ["hobbyos-base (>= 1.0)", "hobbyos-x11 (>= 1.0)", "hobbyos-gui (>= 1.0)"]
+description = """HobbyOS X11 client applications
+ Classic X11 demo clients as flat .BIN images installed at the root of the
+ HobbyOS disk: XCALC (calculator), XEYES (eyes that follow the pointer) and
+ ANTFARM (ant colony simulation). Requires the HobbyOS X server and IceWM
+ session (hobbyos-x11).
+"""
+files = [
+  { src = "$OBJ_DIR/rootfs_stage/XCALC.BIN", dest = "/XCALC.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/XEYES.BIN", dest = "/XEYES.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/ANTFARM.BIN", dest = "/ANTFARM.BIN", mode = "0755" },
+]

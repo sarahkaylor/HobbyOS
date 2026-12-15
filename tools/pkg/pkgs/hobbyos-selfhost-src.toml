@@ -1,0 +1,18 @@
+# hobbyos-selfhost-src - source archive and staged /src tree for self-hosting.
+# Large optional payload kept in the 'hobbyos' component.
+name = "hobbyos-selfhost-src"
+version = "1.0.0-1"
+arch = ["arm64", "amd64"]
+component = "hobbyos"
+section = "devel"
+priority = "optional"
+depends = ["hobbyos-base (>= 1.0)", "hobbyos-selfhost (>= 1.0)", "hobbyos-toolchain-llvm (>= 1.0)"]
+description = """HobbyOS source archive for on-device self-hosting
+ SRC.TAR at the root (~47 MiB) together with the staged /src source tree
+ (Makefile.hobbyos, linker script, limine.conf and the example C file) used by
+ SELFHOST.BIN and BUILD_KERNEL.SH to rebuild HobbyOS on the device.
+"""
+files = [
+  { src = "$OBJ_DIR/rootfs_stage/SRC.TAR", dest = "/SRC.TAR", mode = "0644" },
+  { tree_src = "$OBJ_DIR/rootfs_stage/src", dest = "/src" },
+]

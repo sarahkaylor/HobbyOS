@@ -221,6 +221,13 @@ SLIM_SKIP_FILES = {
 }
 
 SLIM_KEEP_FILES = {
+    "NES.BIN",
+    "TEST.BIN",
+    "CATDYN.BIN",
+    "HDYN.BIN",
+    "LSDYN.BIN",
+    "BUILD_KERNEL.SH",
+    "SELFHOST.BIN",
     "INSTALL.BIN",
     "FBCON.BIN",
     "DESKTOP.BIN",
@@ -269,6 +276,20 @@ SLIM_KEEP_FILES = {
 }
 
 
+# Files inside directories normally excluded by --slim that are owned by the
+# seeded dpkg database (hobbyos-build-tools, hobbyos-games) and must survive so
+# dpkg --verify stays clean on an installed system.
+SLIM_KEEP_REL = {
+    "TOOLS/MAKE.BIN",
+    "TOOLS/MCOPY.BIN",
+    "TOOLS/MDEL.BIN",
+    "TOOLS/MMD.BIN",
+    "TOOLS/MKFSFAT.BIN",
+    "TOOLS/TAR.BIN",
+    "GAMES/XNIBBLER.BIN",
+}
+
+
 def is_slim_excluded(rel_f: str) -> bool:
     name = os.path.basename(rel_f)
     upper = name.upper()
@@ -313,6 +334,16 @@ def copy_tree_clean(src: str, dst: str, slim: bool = False) -> None:
                     os.unlink(dp)
                 os.symlink(os.readlink(sp), dp)
             else:
+                shutil.copy2(sp, dp)
+
+    if slim:
+        for rel in sorted(SLIM_KEEP_REL):
+            sp = os.path.join(src, *rel.split("/"))
+            dp = os.path.join(dst, *rel.split("/"))
+            if os.path.isfile(sp):
+                os.makedirs(os.path.dirname(dp), exist_ok=True)
+                if os.path.lexists(dp):
+                    os.unlink(dp)
                 shutil.copy2(sp, dp)
 
 

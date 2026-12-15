@@ -1,0 +1,14 @@
+# hobbyos-fbcon - framebuffer console helper.
+name = "hobbyos-fbcon"
+version = "1.0.0-1"
+arch = ["arm64", "amd64"]
+component = "main"
+section = "utils"
+priority = "optional"
+depends = ["hobbyos-base (>= 1.0)", "hobbyos-console (>= 1.0)"]
+description = """HobbyOS framebuffer console utility
+ FBCON.BIN, the native framebuffer console program installed at the root.
+"""
+files = [
+  { src = "$OBJ_DIR/rootfs_stage/FBCON.BIN", dest = "/FBCON.BIN", mode = "0755" },
+]

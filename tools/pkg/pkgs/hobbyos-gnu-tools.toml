@@ -1,5 +1,6 @@
-# hobbyos-gnu-tools - native CLI bundle for the HobbyOS shell, installed at /.
+# hobbyos-gnu-tools - native GNU CLI bundle for the HobbyOS shell, installed at /.
 # Plan: docs/pkg-repo-plan.md section 7 (native CLI bundle).
+# /GREP.BIN and /SED.BIN are owned by hobbyos-core and intentionally absent here.
 name = "hobbyos-gnu-tools"
 version = "1.0.0-1"
 arch = ["arm64", "amd64"]
@@ -8,19 +9,29 @@ section = "utils"
 priority = "optional"
 depends = ["hobbyos-base (>= 1.0)"]
 description = """GNU text utilities built natively for HobbyOS
- wc, head, tail, cut, tr, paste, fold, nl, comm and tsort as flat .BIN
- images installed at the HobbyOS root, where the shell's PATH looks for
- them. These are the native implementations, not Linux-ABI binaries.
+ wc, head, tail, hedgnu, tailgn, cut, tr, paste, fold, nl, comm, tsort,
+ expand, unexpand, cksum, md5sum, tac and cmp as flat .BIN images installed
+ at the HobbyOS root, where the shell's PATH looks for them. These are the
+ native implementations, not Linux-ABI binaries. GREP.BIN and SED.BIN are
+ shipped by hobbyos-core.
 """
 files = [
-  { src = "$OBJ_DIR/comm.bin", dest = "/COMM.BIN", mode = "0755" },
-  { src = "$OBJ_DIR/cut.bin", dest = "/CUT.BIN", mode = "0755" },
-  { src = "$OBJ_DIR/fold.bin", dest = "/FOLD.BIN", mode = "0755" },
-  { src = "$OBJ_DIR/head.bin", dest = "/HEAD.BIN", mode = "0755" },
-  { src = "$OBJ_DIR/nl.bin", dest = "/NL.BIN", mode = "0755" },
-  { src = "$OBJ_DIR/paste.bin", dest = "/PASTE.BIN", mode = "0755" },
-  { src = "$OBJ_DIR/tail.bin", dest = "/TAIL.BIN", mode = "0755" },
-  { src = "$OBJ_DIR/tr.bin", dest = "/TR.BIN", mode = "0755" },
-  { src = "$OBJ_DIR/tsort.bin", dest = "/TSORT.BIN", mode = "0755" },
-  { src = "$OBJ_DIR/wc.bin", dest = "/WC.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/HEAD.BIN", dest = "/HEAD.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/TAIL.BIN", dest = "/TAIL.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/WC.BIN", dest = "/WC.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/HEDGNU.BIN", dest = "/HEDGNU.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/TAILGN.BIN", dest = "/TAILGN.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/CUT.BIN", dest = "/CUT.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/TR.BIN", dest = "/TR.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/PASTE.BIN", dest = "/PASTE.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/FOLD.BIN", dest = "/FOLD.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/NL.BIN", dest = "/NL.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/COMM.BIN", dest = "/COMM.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/TSORT.BIN", dest = "/TSORT.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/EXPAND.BIN", dest = "/EXPAND.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/UNEXPAND.BIN", dest = "/UNEXPAND.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/CKSUM.BIN", dest = "/CKSUM.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/MD5SUM.BIN", dest = "/MD5SUM.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/TAC.BIN", dest = "/TAC.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/CMP.BIN", dest = "/CMP.BIN", mode = "0755" },
 ]

@@ -7,10 +7,21 @@
  */
 #include "linux_uname.h"
 
+#ifndef HB_UNAME_MACHINE
 #ifdef __x86_64__
 #define HB_UNAME_MACHINE "x86_64"
 #else
 #define HB_UNAME_MACHINE "aarch64"
+#endif
+#endif
+/* Overridable at build time (Makefile KERNEL_RELEASE=...) so a rebuilt kernel
+   package identifies itself in uname(2) and upgrade gates can observe which
+   kernel image actually booted. */
+#ifndef HB_UNAME_RELEASE
+#define HB_UNAME_RELEASE "6.1-hobbyos"
+#endif
+#ifndef HB_UNAME_VERSION
+#define HB_UNAME_VERSION "#1 HobbyOS"
 #endif
 
 /* Byte-wise copy (kernel is freestanding; no libc strcpy). */
@@ -24,8 +35,8 @@ int linux_fill_utsname(linux_utsname_t *u) {
   if (!u) return -1;
   kcopy(u->sysname,    "Linux",      sizeof u->sysname);
   kcopy(u->nodename,   "hobbyos",    sizeof u->nodename);
-  kcopy(u->release,    "6.1-hobbyos", sizeof u->release);
-  kcopy(u->version,    "#1 HobbyOS", sizeof u->version);
+  kcopy(u->release,    HB_UNAME_RELEASE, sizeof u->release);
+  kcopy(u->version,    HB_UNAME_VERSION, sizeof u->version);
   kcopy(u->machine,    HB_UNAME_MACHINE, sizeof u->machine);
   kcopy(u->domainname, "(none)",     sizeof u->domainname);
   return 0;

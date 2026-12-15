@@ -1,0 +1,16 @@
+# hobbyos-gtk - the HobbyOS GTK runtime demo/toolkit tool.
+# Plan: docs/pkg-repo-plan.md section 7 (native GUI, per-arch).
+name = "hobbyos-gtk"
+version = "1.0.0-1"
+arch = ["arm64", "amd64"]
+component = "main"
+section = "x11"
+priority = "optional"
+depends = ["hobbyos-base (>= 1.0)", "hobbyos-x11 (>= 1.0)"]
+description = """HobbyOS GTK runtime payload
+ The GTK-based HobbyOS application/toolkit binary as a flat .BIN image
+ installed at /GTK.BIN. Runs on the HobbyOS X server (hobbyos-x11).
+"""
+files = [
+  { src = "$OBJ_DIR/rootfs_stage/GTK.BIN", dest = "/GTK.BIN", mode = "0755" },
+]

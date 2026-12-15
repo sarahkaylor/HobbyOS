@@ -1,0 +1,20 @@
+# hobbyos-proc-tools - native process and system monitoring utilities.
+name = "hobbyos-proc-tools"
+version = "1.0.0-1"
+arch = ["arm64", "amd64"]
+component = "main"
+section = "utils"
+priority = "optional"
+depends = ["hobbyos-base (>= 1.0)"]
+description = """Native process and system monitoring tools for HobbyOS
+ PS.BIN, FREE.BIN, UPTIME.BIN, KILL.BIN and MONITOR.BIN installed at the
+ root, reporting processes, memory use and uptime and providing kill and the
+ interactive monitor utility.
+"""
+files = [
+  { src = "$OBJ_DIR/rootfs_stage/PS.BIN", dest = "/PS.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/FREE.BIN", dest = "/FREE.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/UPTIME.BIN", dest = "/UPTIME.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/KILL.BIN", dest = "/KILL.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/MONITOR.BIN", dest = "/MONITOR.BIN", mode = "0755" },
+]

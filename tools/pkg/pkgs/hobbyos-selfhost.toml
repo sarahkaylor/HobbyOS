@@ -1,0 +1,16 @@
+# hobbyos-selfhost - on-device self-host driver and kernel build script.
+name = "hobbyos-selfhost"
+version = "1.0.0-1"
+arch = ["arm64", "amd64"]
+component = "main"
+section = "devel"
+priority = "optional"
+depends = ["hobbyos-base (>= 1.0)", "hobbyos-build-tools (>= 1.0)"]
+description = """HobbyOS on-device self-host build driver
+ SELFHOST.BIN and the BUILD_KERNEL.SH script at the root, which drive an
+ on-device rebuild of the kernel and userland using the native build tools.
+"""
+files = [
+  { src = "$OBJ_DIR/rootfs_stage/SELFHOST.BIN", dest = "/SELFHOST.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/BUILD_KERNEL.SH", dest = "/BUILD_KERNEL.SH", mode = "0755" },
+]

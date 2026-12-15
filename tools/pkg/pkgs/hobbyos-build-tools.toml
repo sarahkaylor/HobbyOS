@@ -1,0 +1,24 @@
+# hobbyos-build-tools - native make, mkfs.fat and mtools/tar helpers.
+# Payloads are staged both at the root and under /TOOLS (the shell's tool dir).
+name = "hobbyos-build-tools"
+version = "1.0.0-1"
+arch = ["arm64", "amd64"]
+component = "main"
+section = "devel"
+priority = "optional"
+depends = ["hobbyos-base (>= 1.0)"]
+description = """Native build and filesystem tooling for HobbyOS
+ GNU make and mkfs.fat at the root, plus the /TOOLS copies of make, mkfs.fat,
+ mcopy, mdel, mmd and tar used by the native shell and self-host build
+ scripts. These are flat native .BIN images, not Linux-ABI binaries.
+"""
+files = [
+  { src = "$OBJ_DIR/rootfs_stage/MAKE.BIN", dest = "/MAKE.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/MKFSFAT.BIN", dest = "/MKFSFAT.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/TOOLS/MAKE.BIN", dest = "/TOOLS/MAKE.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/TOOLS/MKFSFAT.BIN", dest = "/TOOLS/MKFSFAT.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/TOOLS/MCOPY.BIN", dest = "/TOOLS/MCOPY.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/TOOLS/MDEL.BIN", dest = "/TOOLS/MDEL.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/TOOLS/MMD.BIN", dest = "/TOOLS/MMD.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/TOOLS/TAR.BIN", dest = "/TOOLS/TAR.BIN", mode = "0755" },
+]

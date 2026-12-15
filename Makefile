@@ -150,6 +150,27 @@ endif
 DESKTOP_FILE = $(OBJ_DIR)/.desktop
 X11_BUILD_DIR ?= third_party/x11/build/$(ARCH)
 
+# --- APT package-management layer in the installed rootfs -------------------
+# Every non-FAT rootfs image carries the Debian 13 apt/dpkg userland overlaid
+# by tools/pkg/stage_apt_stack.py (stage_apt_stack.py --if-available skips with
+# a warning on a host without a Debian 13 rootfs image; APT_STACK=1 makes a
+# missing image a hard error, APT_STACK=0 disables the overlay entirely).
+# Core packages (kernel, core apps, IceWM/X11) are then built from the staged
+# rootfs and registered in /var/lib/dpkg/status so `apt update && apt upgrade`
+# upgrades them in place.
+APT_STACK ?= auto
+APT_REPO_URL ?= http://192.168.0.30/hobbyos
+PKG_DEB_ARCH = $(if $(filter intel,$(ARCH)),amd64,arm64)
+# Packages built from the staged rootfs and registered as installed in the
+# image's dpkg database.  The large optional packages (browser, libreoffice,
+# gtk, parole, LLVM toolchain, selfhost source, freedoom data) live in the
+# signed archive and can be installed with apt; these core/common programs are
+# seeded so apt upgrade updates them in place too.
+PKG_INSTALLED ?= hobbyos-base hobbyos-archive-keyring hobbyos-kernel hobbyos-core hobbyos-x11 \
+  hobbyos-desktop-apps hobbyos-games hobbyos-gnu-tools hobbyos-build-tools hobbyos-ldso \
+  hobbyos-installer hobbyos-fbcon hobbyos-fsck hobbyos-nano hobbyos-net-tools \
+  hobbyos-proc-tools hobbyos-x11-apps hobbyos-curses hobbyos-selfhost
+
 
 # Flat WebProcess binary (WK-5 windowed browser shell).  The browser SOURCE is
 # vendored in this repo since 2026-10-07 — third_party/webkit-hobbyos/
@@ -578,6 +599,16 @@ endif
 ifeq ($(GB207_PREFIX_NO_CLAIM),1)
   CFLAGS += -DGB207_PREFIX_NO_CLAIM
 endif
+
+# Kernel release string reported by uname(2) (see src/kernel/linux_uname.c).
+# A rebuilt kernel package passes KERNEL_RELEASE=... so an upgrade gate can
+# prove which /boot image actually booted; the stamp dependency recompiles
+# linux_uname.o whenever the string changes (make does not track CFLAGS).
+KERNEL_RELEASE ?= 6.1-hobbyos
+CFLAGS += -DHB_UNAME_RELEASE=\"$(KERNEL_RELEASE)\"
+KERNEL_RELEASE_STAMP = $(OBJ_DIR)/.kernel_release
+$(shell mkdir -p $(OBJ_DIR); printf '%s\n' '$(KERNEL_RELEASE)' > '$(KERNEL_RELEASE_STAMP).tmp'; cmp -s '$(KERNEL_RELEASE_STAMP).tmp' '$(KERNEL_RELEASE_STAMP)' 2>/dev/null || mv -f '$(KERNEL_RELEASE_STAMP).tmp' '$(KERNEL_RELEASE_STAMP)'; rm -f '$(KERNEL_RELEASE_STAMP).tmp')
+$(OBJ_DIR)/linux_uname.o: $(KERNEL_RELEASE_STAMP)
 
 ifneq ($(MODE),desktop)
   QEMU_ARGS += -display none
@@ -3220,6 +3251,7 @@ ifeq ($(ARCH),arm)
 	# keeps at /boot/hobbyos.old.
 	$(MCOPY) -i disk.img bootloader/limine-arm.conf ::/boot/limine.conf
 	$(OBJCOPY) -O binary $(TARGET) hobbyos.bin
+	cp -f hobbyos.bin $(OBJ_DIR)/hobbyos.bin
 	$(MCOPY) -i disk.img hobbyos.bin ::/boot/hobbyos.bin
 else
 	@echo "timeout: 0" > obj/$(ARCH)/limine.conf
@@ -3248,6 +3280,7 @@ ifeq ($(ARCH),arm)
 	# keeps at /boot/hobbyos.old.
 	cp bootloader/limine-arm.conf $(ESP_STAGE)/boot/limine.conf
 	$(OBJCOPY) -O binary $(TARGET) hobbyos.bin
+	cp -f hobbyos.bin $(OBJ_DIR)/hobbyos.bin
 	cp hobbyos.bin $(ESP_STAGE)/boot/hobbyos.bin
 else
 	@echo "timeout: 0" > obj/$(ARCH)/limine.conf
@@ -3563,6 +3596,18 @@ ifeq ($(MODE),lo_test)
 endif
 	rm -f SHTEST.TXT TEST.TXT TEST1.TXT TEST2.TXT TEST3.TXT TEST4.TXT SORT.TXT STAGE4K.BIN
 ifneq ($(ROOT_FS),fat16)
+	# --- apt/dpkg package-management layer + seeded package database ---
+	@if [ "$(APT_STACK)" = "1" ]; then \
+	  python3 tools/pkg/stage_apt_stack.py --root $(ROOT_STAGE) --arch $(ARCH) --repo-url "$(APT_REPO_URL)" || exit 1; \
+	elif [ "$(APT_STACK)" = "auto" ]; then \
+	  python3 tools/pkg/stage_apt_stack.py --root $(ROOT_STAGE) --arch $(ARCH) --repo-url "$(APT_REPO_URL)" --if-available; \
+	fi
+	@mkdir -p $(OBJ_DIR)/pkg-debs
+	@set -e; pkgs=""; for p in $(PKG_INSTALLED); do pkgs="$$pkgs --pkg $$p"; done; \
+	  python3 tools/pkg/build.py --arch $(PKG_DEB_ARCH) --build-dir $(OBJ_DIR) --out-dir $(OBJ_DIR)/pkg-debs $$pkgs --allow-missing > $(OBJ_DIR)/pkg-debs/build.log 2>&1 || echo "[pkg] WARN: core package build failed (see $(OBJ_DIR)/pkg-debs/build.log)"
+	@if ls $(OBJ_DIR)/pkg-debs/hobbyos-core_*.deb >/dev/null 2>&1; then \
+	  python3 tools/pkg/seed_rootfs_dpkg.py --root $(ROOT_STAGE) --deb-dir $(OBJ_DIR)/pkg-debs --arch $(PKG_DEB_ARCH) --packages $(PKG_INSTALLED) || echo "[pkg] WARN: dpkg DB seeding failed"; \
+	else echo "[pkg] WARN: hobbyos-core .deb not built; dpkg DB not seeded"; fi
 	python3 tools/mkdisk_ext2.py --fs $(ROOT_FS) --out disk.img --esp-dir $(ESP_STAGE) --root-dir $(ROOT_STAGE) --disk-mb $(DISK_MB) --swapfile-mb $(SWAPFILE_MB)
 endif
 

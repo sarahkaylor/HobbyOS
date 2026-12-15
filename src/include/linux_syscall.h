@@ -171,6 +171,10 @@
 #define L_SYS_getegid 177
 #define L_SYS_gettid 178
 #define L_SYS_sysinfo 179
+#define L_SYS_semget 190
+#define L_SYS_semctl 191
+#define L_SYS_semtimedop 192
+#define L_SYS_semop 193
 #define L_SYS_shmget 194
 #define L_SYS_shmctl 195
 #define L_SYS_shmat 196

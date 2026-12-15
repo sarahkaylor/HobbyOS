@@ -4,6 +4,7 @@
 #include "part.h"
 #include "ext2.h"
 #include "ext4_fsck.h"
+#include "hobbyos_archive_key.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -256,6 +257,7 @@ void install_config_defaults(install_config_t *cfg) {
   copy_str(cfg->username, sizeof(cfg->username), "hobby");
   copy_str(cfg->fullname, sizeof(cfg->fullname), "HobbyOS User");
   copy_str(cfg->desktop, sizeof(cfg->desktop), "icewm");
+  copy_str(cfg->apt_url, sizeof(cfg->apt_url), "http://192.168.0.30/hobbyos");
   cfg->esp_mb = 64u;
   cfg->root_mb = 0u;
   cfg->swap_mb = 256u;
@@ -1001,7 +1003,10 @@ static int write_target_configs(struct ext2_fs *fs,
                                 size_t err_sz) {
   static const char *const base_dirs[] = {
     "/boot", "/dev", "/proc", "/sys", "/tmp",
-    "/etc", "/etc/network", "/home", "/root", "/var", "/var/log", NULL
+    "/etc", "/etc/network", "/etc/apt", "/etc/apt/sources.list.d",
+    "/etc/apt/apt.conf.d", "/etc/apt/preferences.d",
+    "/usr/share/keyrings",
+    "/home", "/root", "/var", "/var/log", NULL
   };
   for (int i = 0; base_dirs[i]; i++) {
     if (ext2_mkdir_p(fs, base_dirs[i],
@@ -1016,7 +1021,7 @@ static int write_target_configs(struct ext2_fs *fs,
   snprintf(home_dir, sizeof(home_dir), "/home/%s", cfg->username);
   (void)ext2_mkdir_p(fs, home_dir, 0755u, NULL);
 
-  char buf[1024];
+  char buf[2048];
 
   /* /etc/hostname */
   snprintf(buf, sizeof(buf), "%s\n", cfg->hostname);
@@ -1122,6 +1127,45 @@ static int write_target_configs(struct ext2_fs *fs,
            cfg->username,
            cfg->user_password[0] ? "*" : "!");
   if (ext2_write_text_file(fs, "/etc/users.conf", buf, 0600u) != 0) goto wr_err;
+
+  /* HobbyOS apt repository: archive keyring (binary), DEB822 source, policy, pin */
+  if (ext2_write_whole_file(fs, "/usr/share/keyrings/hobbyos-archive.gpg",
+                            hobbyos_archive_key, HOBBYOS_ARCHIVE_KEY_LEN,
+                            0644u) != 0) goto wr_err;
+
+  int is_arm = (strncmp(cfg->arch, "aarch64", 7) == 0 ||
+                strncmp(cfg->arch, "arm", 3) == 0);
+  const char *apt_arch = is_arm ? "arm64" : "amd64";
+
+  snprintf(buf, sizeof(buf),
+           "Types: deb\n"
+           "URIs: %s\n"
+           "Suites: stable\n"
+           "Components: main hobbyos\n"
+           "Architectures: %s\n"
+           "Signed-By: /usr/share/keyrings/hobbyos-archive.gpg\n",
+           cfg->apt_url[0] ? cfg->apt_url : "http://192.168.0.30/hobbyos",
+           apt_arch);
+  if (ext2_write_text_file(fs, "/etc/apt/sources.list.d/hobbyos.sources",
+                           buf, 0644u) != 0) goto wr_err;
+
+  snprintf(buf, sizeof(buf),
+           "Acquire::Languages \"none\";\n"
+           "APT::Install-Recommends \"false\";\n"
+           "APT::Install-Suggests \"false\";\n"
+           "Acquire::AllowInsecureRepositories \"false\";\n"
+           "Acquire::AllowDowngradeToInsecureRepositories \"false\";\n"
+           "APT::Get::AllowUnauthenticated \"false\";\n"
+           "APT::Sandbox::User \"root\";\n");
+  if (ext2_write_text_file(fs, "/etc/apt/apt.conf.d/99hobbyos",
+                           buf, 0644u) != 0) goto wr_err;
+
+  snprintf(buf, sizeof(buf),
+           "Package: *\n"
+           "Pin: release o=HobbyOS\n"
+           "Pin-Priority: 900\n");
+  if (ext2_write_text_file(fs, "/etc/apt/preferences.d/10hobbyos",
+                           buf, 0644u) != 0) goto wr_err;
 
   return 0;
 

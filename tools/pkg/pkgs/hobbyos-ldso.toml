@@ -1,0 +1,21 @@
+# hobbyos-ldso - dynamic linker and libc runtime for dynamically linked BINs.
+name = "hobbyos-ldso"
+version = "1.0.0-1"
+arch = ["arm64", "amd64"]
+component = "main"
+section = "libs"
+priority = "optional"
+depends = ["hobbyos-base (>= 1.0)"]
+description = """HobbyOS dynamic linker and libc runtime
+ LDHOBBY.SO (the dynamic linker), LIBC.SO (the shared C library) and the
+ dynamically linked helper binaries HDYN.BIN, LSDYN.BIN and CATDYN.BIN.
+ These provide the runtime support for ELF binaries built with PT_INTERP
+ /LDHOBBY.SO and DT_NEEDED LIBC.SO.
+"""
+files = [
+  { src = "$OBJ_DIR/rootfs_stage/LDHOBBY.SO", dest = "/LDHOBBY.SO", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/LIBC.SO", dest = "/LIBC.SO", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/HDYN.BIN", dest = "/HDYN.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/LSDYN.BIN", dest = "/LSDYN.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/CATDYN.BIN", dest = "/CATDYN.BIN", mode = "0755" },
+]

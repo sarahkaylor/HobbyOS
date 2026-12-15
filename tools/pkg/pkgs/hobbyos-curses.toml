@@ -1,0 +1,17 @@
+# hobbyos-curses - the HobbyOS curses demo/toolkit program.
+# Plan: docs/pkg-repo-plan.md section 7 (native console, per-arch).
+name = "hobbyos-curses"
+version = "1.0.0-1"
+arch = ["arm64", "amd64"]
+component = "main"
+section = "misc"
+priority = "optional"
+depends = ["hobbyos-base (>= 1.0)", "hobbyos-console (>= 1.0)"]
+description = """HobbyOS curses application
+ The curses-based HobbyOS program as a flat .BIN image installed at
+ /CURSES.BIN. Requires the HobbyOS console runtime (hobbyos-console,
+ provided by hobbyos-core).
+"""
+files = [
+  { src = "$OBJ_DIR/rootfs_stage/CURSES.BIN", dest = "/CURSES.BIN", mode = "0755" },
+]

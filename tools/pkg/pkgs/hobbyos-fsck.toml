@@ -1,0 +1,17 @@
+# hobbyos-fsck - ext4 filesystem checker with /sbin and /bin entry points.
+name = "hobbyos-fsck"
+version = "1.0.0-1"
+arch = ["arm64", "amd64"]
+component = "main"
+section = "admin"
+priority = "optional"
+depends = ["hobbyos-base (>= 1.0)"]
+description = """Native ext4 filesystem checker for HobbyOS
+ FSCKEXT4.BIN installed at the root, with fsck.ext4 entry points in /sbin and
+ /bin so boot and install scripts can find it on the standard paths.
+"""
+files = [
+  { src = "$OBJ_DIR/rootfs_stage/FSCKEXT4.BIN", dest = "/FSCKEXT4.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/FSCKEXT4.BIN", dest = "/sbin/fsck.ext4", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/FSCKEXT4.BIN", dest = "/bin/fsck.ext4", mode = "0755" },
+]

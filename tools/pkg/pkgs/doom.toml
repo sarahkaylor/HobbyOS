@@ -8,10 +8,11 @@ section = "games"
 priority = "optional"
 depends = ["hobbyos-base (>= 1.0)", "freedoom-wad | doom-wad"]
 description = """Doom engine for HobbyOS
- The native Doom engine as a flat .BIN image. The game data (IWAD) is not
- included: install freedoom-wad for the freely redistributable game data, or
- doom-wad if you own a commercial IWAD package.
+ The native Doom engine as a flat .BIN image installed at /DOOM.BIN. The game
+ data (IWAD) is not included: install freedoom-wad for the freely
+ redistributable game data, or doom-wad if you own a commercial IWAD package.
 """
 files = [
-  { src = "$OBJ_DIR/doom.bin", dest = "/DOOM.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/DOOML.BIN", dest = "/DOOML.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/DOOM.BIN", dest = "/DOOM.BIN", mode = "0755" },
 ]

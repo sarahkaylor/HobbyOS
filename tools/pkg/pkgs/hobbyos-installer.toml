@@ -1,0 +1,17 @@
+# hobbyos-installer - on-device HobbyOS installer.
+name = "hobbyos-installer"
+version = "1.0.0-1"
+arch = ["arm64", "amd64"]
+component = "main"
+section = "admin"
+priority = "optional"
+depends = ["hobbyos-base (>= 1.0)", "hobbyos-fsck (>= 1.0)"]
+description = """HobbyOS system installer
+ INSTALL.BIN at the root and /sbin/hobbyos-install, the native installer that
+ writes a HobbyOS system image to a disk and sets up the boot ESP. The fsck
+ package is pulled in so the installer can create and check ext4 filesystems.
+"""
+files = [
+  { src = "$OBJ_DIR/rootfs_stage/INSTALL.BIN", dest = "/INSTALL.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/INSTALL.BIN", dest = "/sbin/hobbyos-install", mode = "0755" },
+]

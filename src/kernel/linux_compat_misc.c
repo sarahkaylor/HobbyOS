@@ -538,6 +538,51 @@ static int l_misc_symlinkat(struct process *p, struct trap_frame *tf) {
                                l_arg(tf, 2));
 }
 
+/* FAT16/ESP volumes have no hard-link operation, so vfs_link() answers -EPERM.
+ * dpkg still needs link(2) for its "make a backup link of <file> before
+ * installing new version" step when upgrading a file on the ESP (the kernel
+ * image under /boot).  When the filesystem cannot hard-link a regular file,
+ * emulate link() by making a byte-identical copy at the destination; that is
+ * exactly the rollback semantics dpkg relies on.  Existing destinations still
+ * fail with -EEXIST as link(2) requires. */
+static int l_misc_link_emulate(struct process *p, const char *src,
+                               const char *dst) {
+  struct k_stat st, dt;
+  int r = vfs_stat(src, 1, &st);
+  if (r != 0) return r;
+  if ((st.st_mode & K_S_IFMT) != K_S_IFREG) return -EPERM;
+  if (vfs_stat(dst, 0, &dt) == 0) return -EEXIST;
+  int in = file_open(p, src, 0);
+  if (in < 0) return in;
+  int out = file_open_mode(p, dst, 1 | 0x40 | 0x80, 0644);
+  if (out < 0) {
+    file_close(p, in);
+    return out;
+  }
+  uint8_t buf[4096];
+  int rc = 0;
+  for (;;) {
+    int n = file_read_kbuf(p, in, buf, sizeof buf, 0, 0);
+    if (n < 0) { rc = n; break; }
+    if (n == 0) break;
+    int off = 0;
+    while (off < n) {
+      int w = file_write_kbuf(p, out, buf + off, n - off, 0, 0);
+      if (w < 0) { rc = w; break; }
+      if (w == 0) { rc = -EIO; break; }
+      off += w;
+    }
+    if (rc != 0) break;
+  }
+  file_close(p, out);
+  file_close(p, in);
+  if (rc != 0) {
+    (void)vfs_unlink(dst);
+    return rc;
+  }
+  return 0;
+}
+
 static int l_misc_link_common(struct process *p, struct trap_frame *tf,
                               int ofd, uint64_t uold, int nfd, uint64_t unew) {
   char a[VFS_PATH_MAX], b[VFS_PATH_MAX];
@@ -545,7 +590,9 @@ static int l_misc_link_common(struct process *p, struct trap_frame *tf,
   if (r != 0) return l_misc_ret(tf, r);
   r = l_misc_resolve_at(p, nfd, unew, b, sizeof b);
   if (r != 0) return l_misc_ret(tf, r);
-  return l_misc_ret(tf, vfs_link(a, b));
+  int rc = vfs_link(a, b);
+  if (rc == -EPERM) rc = l_misc_link_emulate(p, a, b);
+  return l_misc_ret(tf, rc);
 }
 
 static int l_misc_link(struct process *p, struct trap_frame *tf) {

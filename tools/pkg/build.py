@@ -19,6 +19,14 @@ Manifest schema (one file per package under ``tools/pkg/pkgs/*.toml``), matching
 ``$PKG_DIR`` (this directory) or ``$KEYS_DIR``; a ``text = "..."`` key may be used
 instead of ``src`` to ship a small generated file (release notes, apt config, ...).
 
+A file entry may carry ``arch = "arm64"`` (or a list of arches) to make it active
+only when building that target architecture, so one manifest can ship different
+payloads per arch (e.g. ``hobbyos.bin`` on arm64 vs ``hobbyos.boot.elf`` on amd64).
+Instead of ``src``/``text``, an entry may use ``tree_src = "$OBJ_DIR/.../X11"`` with
+``dest = "/X11"`` to install a directory tree: regular files and symlinks are
+staged relative to the tree root, directories are recreated, and ``mode`` defaults
+to preserving each file's mode (or 0644) rather than forcing one mode on the tree.
+
 The tool stages each package into a temporary root and calls::
 
     dpkg-deb --root-owner-group -Zxz -b <root> <out>/<name>_<version>_<arch>.deb
@@ -90,7 +98,7 @@ MANIFEST_KEYS = {
     "description",
     "files",
 }
-FILE_KEYS = {"src", "text", "dest", "mode"}
+FILE_KEYS = {"src", "text", "tree_src", "dest", "mode", "arch"}
 
 #: Control fields rendered from list-valued manifest keys, in Debian order.
 LIST_FIELDS = (
@@ -142,6 +150,36 @@ def _check_arch(value, path: str) -> list[str]:
     if len(set(arches)) != len(arches):
         raise ManifestError(f"{path}: duplicate arch entries in {arches}")
     return arches
+
+
+def _check_file_arch(value, where: str) -> list[str]:
+    """Validate an optional per-file ``arch`` selector (string or list)."""
+    if value is None:
+        return []
+    arches = _as_list(value, "arch", where)
+    if not arches:
+        raise ManifestError(f"{where}: 'arch' must not be empty")
+    bad = [a for a in arches if a not in VALID_ARCHES]
+    if bad:
+        raise ManifestError(
+            f"{where}: invalid arch {bad[0]!r} (expected one of {', '.join(VALID_ARCHES)})"
+        )
+    if len(set(arches)) != len(arches):
+        raise ManifestError(f"{where}: duplicate arch entries in {arches}")
+    return arches
+
+
+def entry_applies_to_arch(entry: dict, arch: str) -> bool:
+    """True if a file entry is included when building target ``arch``."""
+    arches = entry.get("arches") or []
+    return not arches or "all" in arches or arch in arches
+
+
+def _effective_entry_arches(arches: list[str]) -> set[str]:
+    """Target arches an entry can be staged for (used for duplicate dest checks)."""
+    if not arches or "all" in arches:
+        return set(VALID_ARCHES)
+    return set(arches)
 
 
 def load_manifest(path: str) -> dict:
@@ -205,8 +243,8 @@ def load_manifest(path: str) -> dict:
     files_raw = raw["files"]
     if not isinstance(files_raw, list) or not files_raw:
         raise ManifestError(f"{path}: 'files' must be a non-empty list of tables")
-    files = []
-    seen_dests: set[str] = set()
+    files: list[dict] = []
+    seen_dests: dict[str, set[str]] = {}
     for index, entry in enumerate(files_raw):
         where = f"{path}: files[{index}]"
         if not isinstance(entry, dict):
@@ -220,28 +258,40 @@ def load_manifest(path: str) -> dict:
         norm = os.path.normpath(dest)
         if ".." in norm.split("/") or norm != dest or dest.endswith("/"):
             raise ManifestError(f"{where}: 'dest' must be normalized (got {dest!r})")
-        if dest in seen_dests:
+        entry_arches = _check_file_arch(entry.get("arch"), where)
+        effective = _effective_entry_arches(entry_arches)
+        if dest in seen_dests and seen_dests[dest] & effective:
             raise ManifestError(f"{where}: duplicate dest {dest!r}")
-        seen_dests.add(dest)
+        seen_dests[dest] = seen_dests.get(dest, set()) | effective
         has_src = "src" in entry
         has_text = "text" in entry
-        if has_src == has_text:
-            raise ManifestError(f"{where}: exactly one of 'src' or 'text' is required")
-        mode = entry.get("mode", "0644")
-        if not isinstance(mode, str) or not re.match(r"^0?[0-7]{3}$", mode):
-            raise ManifestError(f"{where}: mode {mode!r} is not octal (e.g. \"0755\")")
-        mode_int = int(mode, 8)
-        if mode_int > 0o7777 or mode_int & 0o7000:
-            raise ManifestError(f"{where}: mode {mode!r} is not a valid file mode")
-        item = {"dest": dest, "mode": mode_int}
+        has_tree = "tree_src" in entry
+        if sum((has_src, has_text, has_tree)) != 1:
+            raise ManifestError(
+                f"{where}: exactly one of 'src', 'text' or 'tree_src' is required"
+            )
+        if has_tree and "mode" not in entry:
+            mode_int = None  # preserve each staged file's own mode (or 0644)
+        else:
+            mode = entry.get("mode", "0644")
+            if not isinstance(mode, str) or not re.match(r"^0?[0-7]{3}$", mode):
+                raise ManifestError(f"{where}: mode {mode!r} is not octal (e.g. \"0755\")")
+            mode_int = int(mode, 8)
+            if mode_int > 0o7777 or mode_int & 0o7000:
+                raise ManifestError(f"{where}: mode {mode!r} is not a valid file mode")
+        item = {"dest": dest, "mode": mode_int, "arches": entry_arches}
         if has_src:
             if not isinstance(entry["src"], str) or not entry["src"].strip():
                 raise ManifestError(f"{where}: 'src' must be a non-empty string")
             item["src"] = entry["src"].strip()
-        else:
+        elif has_text:
             if not isinstance(entry["text"], str):
                 raise ManifestError(f"{where}: 'text' must be a string")
             item["text"] = entry["text"]
+        else:
+            if not isinstance(entry["tree_src"], str) or not entry["tree_src"].strip():
+                raise ManifestError(f"{where}: 'tree_src' must be a non-empty string")
+            item["tree_src"] = entry["tree_src"].strip()
         files.append(item)
 
     files.sort(key=lambda f: f["dest"])
@@ -362,6 +412,52 @@ def resolve_src(src: str, variables: dict[str, str], repo_root: str) -> str:
 # --------------------------------------------------------------------------------------
 
 
+def _stage_tree(entry: dict, dest_rel: str, target: str, variables: dict[str, str],
+                repo_root: str, staged: list[tuple[str, int, bool]],
+                seen_payload: set[str]) -> int:
+    """Stage a directory tree (regular files + symlinks, dirs recreated)."""
+    src_root = resolve_src(entry["tree_src"], variables, repo_root)
+    if not os.path.isdir(src_root):
+        raise PkgError(f"missing source tree: {entry['tree_src']} -> {src_root}")
+    total = 0
+
+    def walk(rel_dir: str) -> None:
+        nonlocal total
+        src_dir = os.path.join(src_root, *rel_dir.split("/")) if rel_dir else src_root
+        dest_dir = os.path.join(target, *rel_dir.split("/")) if rel_dir else target
+        os.makedirs(dest_dir, mode=0o755, exist_ok=True)
+        for name in sorted(os.listdir(src_dir)):
+            src_path = os.path.join(src_dir, name)
+            rel = f"{rel_dir}/{name}" if rel_dir else name
+            rel_dest = f"{dest_rel}/{rel}"
+            dest_path = os.path.join(dest_dir, name)
+            if rel_dest in seen_payload:
+                raise PkgError(f"duplicate payload path {rel_dest!r}")
+            if os.path.islink(src_path):
+                seen_payload.add(rel_dest)
+                os.symlink(os.readlink(src_path), dest_path)
+                staged.append((rel_dest, 0, False))
+            elif os.path.isdir(src_path):
+                walk(rel)
+            elif os.path.isfile(src_path):
+                seen_payload.add(rel_dest)
+                shutil.copyfile(src_path, dest_path)
+                mode = entry["mode"]
+                if mode is None:
+                    mode = os.stat(src_path).st_mode & 0o777
+                    if not mode:
+                        mode = 0o644
+                os.chmod(dest_path, mode)
+                size = os.path.getsize(dest_path)
+                staged.append((rel_dest, size, True))
+                total += size
+            else:
+                raise PkgError(f"unsupported file type in source tree: {src_path}")
+
+    walk("")
+    return total
+
+
 def build_unit(manifest: dict, arch: str, repo_root: str, build_dir: str, keys_dir: str,
                source_date_epoch: int, staging_root: str) -> dict:
     """Stage one (package, arch) pair and return the staged root + metadata."""
@@ -375,9 +471,12 @@ def build_unit(manifest: dict, arch: str, repo_root: str, build_dir: str, keys_d
     root = staging_root
     os.makedirs(os.path.join(root, "DEBIAN"), mode=0o755)
     total_bytes = 0
-    staged: list[tuple[str, int]] = []
+    staged: list[tuple[str, int, bool]] = []
+    seen_payload: set[str] = set()
 
     for entry in manifest["files"]:
+        if not entry_applies_to_arch(entry, arch):
+            continue
         dest_rel = entry["dest"].lstrip("/")
         target = os.path.join(root, dest_rel)
         norm_root = os.path.normpath(root)
@@ -386,6 +485,14 @@ def build_unit(manifest: dict, arch: str, repo_root: str, build_dir: str, keys_d
         ):
             raise ManifestError(f"dest escapes staging root: {entry['dest']!r}")
         os.makedirs(os.path.dirname(target), mode=0o755, exist_ok=True)
+        if "tree_src" in entry:
+            total_bytes += _stage_tree(
+                entry, dest_rel, target, variables, repo_root, staged, seen_payload
+            )
+            continue
+        if dest_rel in seen_payload:
+            raise PkgError(f"duplicate payload path {dest_rel!r}")
+        seen_payload.add(dest_rel)
         if "text" in entry:
             data = entry["text"].encode("utf-8")
             with open(target, "wb") as f:
@@ -398,18 +505,20 @@ def build_unit(manifest: dict, arch: str, repo_root: str, build_dir: str, keys_d
             shutil.copyfile(src, target)
             size = os.path.getsize(target)
         os.chmod(target, entry["mode"])
-        staged.append((dest_rel, size))
+        staged.append((dest_rel, size, True))
         total_bytes += size
 
-    installed_kib = sum((size + 1023) // 1024 for _p, size in staged)
+    installed_kib = sum((size + 1023) // 1024 for _p, size, _r in staged)
     control = render_control_for(manifest, arch, installed_kib)
     with open(os.path.join(root, "DEBIAN", "control"), "w", encoding="utf-8") as f:
         f.write(control)
     os.chmod(os.path.join(root, "DEBIAN", "control"), 0o644)
 
-    # dpkg --verify support: md5sums over the shipped payload, sorted by path.
+    # dpkg --verify support: md5sums over the shipped regular files, sorted by path.
     md5_lines = []
-    for dest_rel, _size in sorted(staged):
+    for dest_rel, _size, is_regular in sorted(staged):
+        if not is_regular:
+            continue
         md5 = file_hashes(os.path.join(root, dest_rel))[1]
         md5_lines.append(f"{md5}  {dest_rel}")
     with open(os.path.join(root, "DEBIAN", "md5sums"), "w", encoding="utf-8") as f:
@@ -417,11 +526,18 @@ def build_unit(manifest: dict, arch: str, repo_root: str, build_dir: str, keys_d
     os.chmod(os.path.join(root, "DEBIAN", "md5sums"), 0o644)
 
     # Fixed mtimes: reproducible archives, never a build-host timestamp.
-    for dirpath, _dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root):
         os.utime(dirpath, (source_date_epoch, source_date_epoch))
+        for dirname in dirnames:
+            path = os.path.join(dirpath, dirname)
+            if os.path.islink(path):
+                os.utime(path, (source_date_epoch, source_date_epoch), follow_symlinks=False)
         for filename in filenames:
+            path = os.path.join(dirpath, filename)
             os.utime(
-                os.path.join(dirpath, filename), (source_date_epoch, source_date_epoch)
+                path,
+                (source_date_epoch, source_date_epoch),
+                follow_symlinks=not os.path.islink(path),
             )
 
     return {
@@ -619,15 +735,22 @@ def main(argv: list[str] | None = None) -> int:
         }
         absent = []
         for entry in manifest["files"]:
+            if not entry_applies_to_arch(entry, arch):
+                continue
             if "text" in entry:
                 continue
             try:
-                src = resolve_src(entry["src"], variables, args.repo_root)
+                if "tree_src" in entry:
+                    src = resolve_src(entry["tree_src"], variables, args.repo_root)
+                    if not os.path.isdir(src):
+                        absent.append(f"{entry['tree_src']} (looked for {src})")
+                else:
+                    src = resolve_src(entry["src"], variables, args.repo_root)
+                    if not os.path.isfile(src):
+                        absent.append(f"{entry['src']} (looked for {src})")
             except PkgError as exc:
                 print(f"build.py: ERROR: {manifest['path']}: {exc}", file=sys.stderr)
                 return 2
-            if not os.path.isfile(src):
-                absent.append(f"{entry['src']} (looked for {src})")
         if absent:
             missing[(manifest["name"], arch)] = absent
 
@@ -655,9 +778,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.list:
         for manifest, arch in units:
             status = "SKIP" if (manifest["name"], arch) in missing else "build"
+            active = sum(
+                1 for entry in manifest["files"] if entry_applies_to_arch(entry, arch)
+            )
             print(
                 f"{status:5s} {manifest['name']:28s} {manifest['version']:12s} "
-                f"{arch:5s} {manifest['component']:7s} {len(manifest['files'])} file(s)"
+                f"{arch:5s} {manifest['component']:7s} {active} file(s)"
             )
         return 0
 

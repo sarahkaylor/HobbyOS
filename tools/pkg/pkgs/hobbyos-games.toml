@@ -1,4 +1,4 @@
-# hobbyos-games - classic native games, staged under /GAMES.
+# hobbyos-games - classic native games, staged at the disk root (XNIBBLER in /GAMES).
 # Plan: docs/pkg-repo-plan.md section 7 (native, per-arch).
 name = "hobbyos-games"
 version = "1.0.0-1"
@@ -6,17 +6,19 @@ arch = ["arm64", "amd64"]
 component = "main"
 section = "games"
 priority = "optional"
-depends = ["hobbyos-base (>= 1.0)"]
+depends = ["hobbyos-base (>= 1.0)", "hobbyos-gui (>= 1.0)"]
 description = """Classic HobbyOS games
  Pong, Millipede, Stardust, XNibbler and the NES emulator front-end as flat
- .BIN images installed under /GAMES, where the desktop game menu scans for
- them. Doom is packaged separately (doom + freedoom-wad) because its IWAD is
- optional and much larger.
+ .BIN images installed where the desktop game menu scans for them (root for
+ PONG/MILLIPED/STARDUST/NES and /GAMES for XNIBBLER). Doom is packaged
+ separately (doom + freedoom-wad) because its IWAD is optional and much
+ larger.
 """
 files = [
-  { src = "$OBJ_DIR/millipede.bin", dest = "/GAMES/MILLIPED.BIN", mode = "0755" },
-  { src = "$OBJ_DIR/nes.bin", dest = "/GAMES/NES.BIN", mode = "0755" },
-  { src = "$OBJ_DIR/pong.bin", dest = "/GAMES/PONG.BIN", mode = "0755" },
-  { src = "$OBJ_DIR/stardust.bin", dest = "/GAMES/STARDUST.BIN", mode = "0755" },
-  { src = "$OBJ_DIR/xnibbler.bin", dest = "/GAMES/XNIBBLER.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/XNIBBLER.BIN", dest = "/XNIBBLER.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/MILLIPED.BIN", dest = "/MILLIPED.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/NES.BIN", dest = "/NES.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/PONG.BIN", dest = "/PONG.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/STARDUST.BIN", dest = "/STARDUST.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/GAMES/XNIBBLER.BIN", dest = "/GAMES/XNIBBLER.BIN", mode = "0755" },
 ]

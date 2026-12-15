@@ -1,0 +1,23 @@
+# hobbyos-libreoffice - LibreOffice port payloads staged at the disk root.
+# Plan: docs/pkg-repo-plan.md section 7 (native GUI, per-arch).
+name = "hobbyos-libreoffice"
+version = "1.0.0-1"
+arch = ["arm64", "amd64"]
+component = "main"
+section = "editors"
+priority = "optional"
+depends = ["hobbyos-base (>= 1.0)", "hobbyos-x11 (>= 1.0)"]
+description = """LibreOffice for HobbyOS
+ The LibreOffice office suite binaries as flat .BIN images installed at the
+ root of the HobbyOS disk: the start center (SOFFICE) plus Writer, Calc,
+ Impress, Draw, Math and Base. Runs on the HobbyOS X server (hobbyos-x11).
+"""
+files = [
+  { src = "$OBJ_DIR/rootfs_stage/SOFFICE.BIN", dest = "/SOFFICE.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/SWRITER.BIN", dest = "/SWRITER.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/SCALC.BIN", dest = "/SCALC.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/SIMPRESS.BIN", dest = "/SIMPRESS.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/SDRAW.BIN", dest = "/SDRAW.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/SMATH.BIN", dest = "/SMATH.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/SBASE.BIN", dest = "/SBASE.BIN", mode = "0755" },
+]

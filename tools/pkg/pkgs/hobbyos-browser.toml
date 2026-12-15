@@ -13,16 +13,24 @@ section = "web"
 priority = "optional"
 depends = ["hobbyos-base (>= 1.0)", "hobbyos-gui (>= 1.0)"]
 description = """HobbyOS native web browser
- The WebKit-based HobbyOS browser as a flat .BIN image installed under
- /APPS. Kept in the optional 'hobbyos' component because it is the largest
- single payload in the archive; a minimal system can live on 'main' alone.
+ The WebKit-based HobbyOS browser as a flat .BIN image installed at /BROWSER.BIN,
+ together with the runtime font (/DEJAVU.TTF) and certificate bundle
+ (/CERTS/CA.PEM) the browser loads at startup. Kept in the optional 'hobbyos'
+ component because it is the largest single payload in the archive; a minimal
+ system can live on 'main' alone.
 """
 files = [
-  { src = "$OBJ_DIR/browser.bin", dest = "/APPS/BROWSER.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/HOME.HTM", dest = "/HOME.HTM", mode = "0644" },
+  { src = "$OBJ_DIR/rootfs_stage/TALL.HTM", dest = "/TALL.HTM", mode = "0644" },
+  { src = "$OBJ_DIR/rootfs_stage/BROWSER.BIN", dest = "/BROWSER.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/DEJAVU.TTF", dest = "/DEJAVU.TTF", mode = "0644" },
+  { src = "$OBJ_DIR/rootfs_stage/CERTS/CA.PEM", dest = "/CERTS/CA.PEM", mode = "0644" },
   { dest = "/usr/share/doc/hobbyos-browser/README", mode = "0644", text = """hobbyos-browser
 ===============
 
-Installs /APPS/BROWSER.BIN, the native HobbyOS browser (WebKit payload).
+Installs /BROWSER.BIN, the native HobbyOS browser (WebKit payload), plus the
+runtime assets it reads: /DEJAVU.TTF (default UI font) and /CERTS/CA.PEM
+(TLS trust bundle).
 
 The browser needs the HobbyOS window runtime (`hobbyos-gui`, provided by the
 OS image) and the base runtime marker (`hobbyos-base`). Networking is supplied

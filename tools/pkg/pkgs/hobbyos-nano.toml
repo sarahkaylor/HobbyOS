@@ -1,0 +1,15 @@
+# hobbyos-nano - GNU nano text editor for the HobbyOS console.
+name = "hobbyos-nano"
+version = "1.0.0-1"
+arch = ["arm64", "amd64"]
+component = "main"
+section = "editors"
+priority = "optional"
+depends = ["hobbyos-base (>= 1.0)", "hobbyos-console (>= 1.0)"]
+description = """Native GNU nano text editor for HobbyOS
+ NANO.BIN installed at the root, providing a full-screen terminal editor for
+ the HobbyOS console.
+"""
+files = [
+  { src = "$OBJ_DIR/rootfs_stage/NANO.BIN", dest = "/NANO.BIN", mode = "0755" },
+]

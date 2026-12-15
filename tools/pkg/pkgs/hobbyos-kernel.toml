@@ -1,0 +1,25 @@
+# hobbyos-kernel - the kernel image staged on the boot ESP so apt can update it.
+# On a running HobbyOS the FAT ESP is mounted at /boot, so the file the
+# bootloader loads as ESP:/boot/hobbyos.bin is guest path /boot/boot/hobbyos.bin
+# (and /boot/boot/hobbyos.elf for amd64).  Shipping that path keeps Limine's
+# boot():/boot/hobbyos.* entry and the apt-managed kernel in sync.
+# One manifest, two payloads: the per-file `arch` selector ships hobbyos.bin
+# on arm64 and hobbyos.boot.elf on amd64.
+name = "hobbyos-kernel"
+version = "1.0.0-1"
+arch = ["arm64", "amd64"]
+component = "main"
+section = "kernel"
+priority = "required"
+essential = true
+depends = ["hobbyos-base (>= 1.0)"]
+description = """HobbyOS kernel image installed to the ESP /boot directory so apt can update it
+ Ships the native arm64 kernel image as /boot/boot/hobbyos.bin (or the amd64
+ image as /boot/boot/hobbyos.elf).  HobbyOS mounts the FAT ESP at /boot, so
+ this is the exact file the bootloader reads as ESP:/boot/hobbyos.* and an
+ installed system can upgrade its kernel with apt.
+"""
+files = [
+  { src = "$OBJ_DIR/hobbyos.bin", dest = "/boot/boot/hobbyos.bin", mode = "0755", arch = "arm64" },
+  { src = "$OBJ_DIR/hobbyos.boot.elf", dest = "/boot/boot/hobbyos.elf", mode = "0755", arch = "amd64" },
+]

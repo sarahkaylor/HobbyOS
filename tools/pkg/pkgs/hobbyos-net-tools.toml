@@ -1,0 +1,18 @@
+# hobbyos-net-tools - native network diagnostic/transfer utilities.
+name = "hobbyos-net-tools"
+version = "1.0.0-1"
+arch = ["arm64", "amd64"]
+component = "main"
+section = "net"
+priority = "optional"
+depends = ["hobbyos-base (>= 1.0)"]
+description = """Native network tools for HobbyOS
+ PING.BIN, NC.BIN and IFCONFIG.BIN installed at the root: ICMP echo, a
+ netcat-style TCP/UDP client and interface configuration, built against the
+ native HobbyOS network stack.
+"""
+files = [
+  { src = "$OBJ_DIR/rootfs_stage/PING.BIN", dest = "/PING.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/NC.BIN", dest = "/NC.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/IFCONFIG.BIN", dest = "/IFCONFIG.BIN", mode = "0755" },
+]

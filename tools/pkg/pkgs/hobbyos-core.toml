@@ -1,0 +1,39 @@
+# hobbyos-core - the core HobbyOS userland staged at the root of the disk.
+# Provides the GUI and console virtuals now that DESKTOP.BIN and CONSOLE.BIN
+# are shipped by a package rather than only pre-staged in the OS image.
+name = "hobbyos-core"
+version = "1.0.0-1"
+arch = ["arm64", "amd64"]
+component = "main"
+section = "admin"
+priority = "required"
+essential = true
+depends = ["hobbyos-base (>= 1.0)"]
+provides = ["hobbyos-gui (= 1.0)", "hobbyos-console (= 1.0)"]
+description = """Core HobbyOS applications and shell utilities
+ Ships the core OS userland staged at /: the shell and desktop/console
+ applications, the file and text utilities, process and network tools, and
+ the fsck/fbcon/installer/nano helpers.
+"""
+files = [
+  { src = "$OBJ_DIR/rootfs_stage/SH.BIN", dest = "/SH.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/DESKTOP.BIN", dest = "/DESKTOP.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/CONSOLE.BIN", dest = "/CONSOLE.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/LS.BIN", dest = "/LS.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/CAT.BIN", dest = "/CAT.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/LESS.BIN", dest = "/LESS.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/CP.BIN", dest = "/CP.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/RM.BIN", dest = "/RM.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/MV.BIN", dest = "/MV.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/MKDIR.BIN", dest = "/MKDIR.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/TOUCH.BIN", dest = "/TOUCH.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/GREP.BIN", dest = "/GREP.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/SED.BIN", dest = "/SED.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/SORT.BIN", dest = "/SORT.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/UNIQ.BIN", dest = "/UNIQ.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/SEQ.BIN", dest = "/SEQ.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/EXPR.BIN", dest = "/EXPR.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/TEST.BIN", dest = "/TEST.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/BASENAME.BIN", dest = "/BASENAME.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/DIRNAME.BIN", dest = "/DIRNAME.BIN", mode = "0755" },
+]
