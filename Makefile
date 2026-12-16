@@ -1795,7 +1795,7 @@ $(OBJ_DIR)/sh_aux.o: src/user/sh_aux.c $(USER_LIBC) $(USER_HDRS)
 	@mkdir -p $(OBJ_DIR)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
-$(SH_BIN): $(OBJ_DIR)/sh.o $(OBJ_DIR)/sh_aux.o $(OBJ_DIR)/crt0.o $(OBJ_DIR)/user_libc.o $(OBJ_DIR)/user_malloc.o $(OBJ_DIR)/libc_string.o
+$(SH_BIN): $(OBJ_DIR)/sh.o $(OBJ_DIR)/sh_aux.o $(OBJ_DIR)/crt0.o $(OBJ_DIR)/user_libc.o $(OBJ_DIR)/user_malloc.o $(OBJ_DIR)/libc_string.o $(OBJ_DIR)/libc_stdlib.o
 	$(LD) -T src/user/linker.ld -o $(OBJ_DIR)/sh.elf $^
 	$(OBJCOPY) -O binary $(OBJ_DIR)/sh.elf $(SH_BIN)
 

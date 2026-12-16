@@ -146,6 +146,26 @@ static struct shell_var *var_find(const char *name) {
 
 static void var_set_val(const char *name, int namelen, const char *val,
                         int exported);
+/* Exported shell variables must reach child processes through the process
+ * environment: execv() forwards environ, so without this sync a child
+ * bash/dash/apt never sees the shell's PATH or other `export`ed values. */
+static void sh_env_set(const char *name, const char *val) {
+#ifndef HOST_TEST
+  if (name && name[0]) setenv(name, val ? val : "", 1);
+#else
+  (void)name;
+  (void)val;
+#endif
+}
+
+static void sh_env_unset(const char *name) {
+#ifndef HOST_TEST
+  if (name && name[0]) unsetenv(name);
+#else
+  (void)name;
+#endif
+}
+
 static void var_set(const char *name, const char *val, int exported) {
   var_set_val(name, s_len(name), val, exported);
 }
@@ -169,6 +189,7 @@ static void var_set_val(const char *name, int namelen, const char *val,
   if (v->val) free(v->val);
   v->val = s_dup(val ? val : "");
   if (exported) v->exported = 1;
+  if (v->exported) sh_env_set(nbuf, v->val);
 }
 
 static const char *var_get(const char *name) {
@@ -180,6 +201,7 @@ static const char *var_get(const char *name) {
 static void var_unset(const char *name) {
   for (int i = 0; i < g_nvars; i++) {
     if (s_eq(g_vars[i].name, name)) {
+      if (g_vars[i].exported) sh_env_unset(g_vars[i].name);
       if (g_vars[i].val) free(g_vars[i].val);
       if (g_vars[i].name) free(g_vars[i].name);
       for (int j = i; j < g_nvars - 1; j++) g_vars[j] = g_vars[j + 1];
@@ -3036,7 +3058,10 @@ static int do_export(int argc, char **argv) {
     } else {
       /* mark existing variable as exported */
       struct shell_var *v = var_find(a);
-      if (v) v->exported = 1;
+      if (v) {
+        v->exported = 1;
+        sh_env_set(v->name, v->val);
+      }
     }
   }
   return 0;

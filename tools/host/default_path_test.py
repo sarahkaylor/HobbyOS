@@ -83,6 +83,21 @@ def main() -> int:
         "sh.c exports HOBBYOS_DEFAULT_PATH as PATH",
         'var_set("PATH", HOBBYOS_DEFAULT_PATH, 1);' in sh,
     )
+    check(
+        "sh.c syncs exported variables into the process environment",
+        'setenv(name, val ? val : "", 1);' in sh
+        and "unsetenv(name);" in sh
+        and "if (v->exported) sh_env_set(nbuf, v->val);" in sh,
+    )
+    makefile = read("Makefile")
+    sh_bin_rule = next(
+        (ln for ln in makefile.splitlines() if ln.startswith("$(SH_BIN):")), ""
+    )
+    check(
+        "Makefile links libc_stdlib.o into SH.BIN (setenv/unsetenv)",
+        "$(OBJ_DIR)/libc_stdlib.o" in sh_bin_rule,
+        sh_bin_rule,
+    )
     check("sh.c searches /APPS and /TOOLS", '"/APPS/"' in sh and '"/TOOLS/"' in sh)
     check(
         "sh.c searches the /usr/local FHS dirs",
