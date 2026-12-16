@@ -1249,7 +1249,10 @@ int linux_procfs_procfd_getdents64(struct process *cur, struct file *f,
 
   /* 3. /proc -> static virtual entries + live PIDs in caller PID ns */
   if (pf_streq(path, "/proc")) {
-    static const char *const root_names[] = {
+    /* Inline char rows, not an array of pointers: the flat ARM64 image
+       runs at a runtime slide without relocations, so a .rodata pointer
+       table holds stale absolute addresses (empty names on ARM). */
+    static const char root_names[][16] = {
       ".", "..", "self", "net", "locks", "mounts", "filesystems", "meminfo",
       "cpuinfo", "stat", "version", "swaps", "disks", "sys"
     };
@@ -1304,7 +1307,7 @@ int linux_procfs_procfd_getdents64(struct process *cur, struct file *f,
                  (pf_parse_proc_pid(cur, path, &pt, &rest) &&
                   pf_streq(rest, "/net"));
     if (is_net) {
-      static const char *const net_names[] = {
+      static const char net_names[][16] = {
         ".", "..", "tcp", "tcp6", "udp", "udp6", "udplite", "udplite6",
         "raw", "raw6", "unix", "sockstat", "sockstat6"
       };
@@ -1321,7 +1324,7 @@ int linux_procfs_procfd_getdents64(struct process *cur, struct file *f,
       return used;
     }
     if (pf_parse_proc_pid(cur, path, &pt, &rest) && rest[0] == '\0') {
-      static const char *const pid_names[] = {
+      static const char pid_names[][16] = {
         ".", "..", "fd", "fdinfo", "task", "maps", "mounts", "stat", "status",
         "statm", "cmdline", "comm", "exe", "cwd", "root", "net", "attr", "ns"
       };
@@ -1341,7 +1344,7 @@ int linux_procfs_procfd_getdents64(struct process *cur, struct file *f,
       return used;
     }
     if (pf_parse_proc_pid(cur, path, &pt, &rest) && pf_streq(rest, "/attr")) {
-      static const char *const attr_names[] = { ".", "..", "current" };
+      static const char attr_names[][16] = {".", "..", "current"};
       while (idx < 3u && used < bufsize) {
         uint8_t dt = (idx < 2u) ? 4 : 8;
         int r = pf_emit_dirent(ubuf, used, bufsize, 450u + idx,

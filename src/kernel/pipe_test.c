@@ -136,15 +136,22 @@ static void test_pipe_direct_packets(void) {
   struct pipe *p = f0->pipe.ptr;
 
   /* 0-byte direct write is a no-op (no empty packet, no pkt_ring leak). */
-  struct pipe_seg zsg = {(const uint8_t *)"x", 0};
+  char zx[2] = {'x', 0};
+  struct pipe_seg zsg = {(const uint8_t *)zx, 0};
   EXPECT_EQ(pipe_writev_ex(p, &zsg, 1, PIPE_RW_NONBLOCK | PIPE_RW_DIRECT, 0, 0), 0);
   EXPECT_EQ(pipe_available(p), 0);
   char buf[32];
   EXPECT_EQ(pipe_read_ex(p, buf, sizeof(buf), PIPE_RW_NONBLOCK), -EAGAIN);
 
-  /* Two discrete packets: short read discards remainder of first packet. */
-  struct pipe_seg s1 = {(const uint8_t *)"HELLO", 5};
-  struct pipe_seg s2 = {(const uint8_t *)"WORLD!!", 7};
+  /* Two discrete packets: short read discards remainder of first packet.
+     The payloads are local char arrays, not pointer-initialised string
+     literals: on the flat ARM64 image the kernel runs at a Limine slide
+     without relocations, so a const struct in .rodata holds a stale
+     absolute pointer (reads as zero). */
+  char hello[6] = {'H', 'E', 'L', 'L', 'O', 0};
+  char world[8] = {'W', 'O', 'R', 'L', 'D', '!', '!', 0};
+  struct pipe_seg s1 = {(const uint8_t *)hello, 5};
+  struct pipe_seg s2 = {(const uint8_t *)world, 7};
   EXPECT_EQ(pipe_writev_ex(p, &s1, 1, PIPE_RW_NONBLOCK | PIPE_RW_DIRECT, 0, 0), 5);
   EXPECT_EQ(pipe_writev_ex(p, &s2, 1, PIPE_RW_NONBLOCK | PIPE_RW_DIRECT, 0, 0), 7);
   EXPECT_EQ(pipe_available(p), 12);
@@ -163,9 +170,12 @@ static void test_pipe_direct_packets(void) {
   EXPECT_EQ(pipe_read_ex(p, buf, sizeof(buf), PIPE_RW_NONBLOCK), -EAGAIN);
 
   /* Mixed stream + packet transitions never coalesce across packet boundaries. */
-  struct pipe_seg m1 = {(const uint8_t *)"AB", 2};
-  struct pipe_seg m2 = {(const uint8_t *)"CD", 2};
-  struct pipe_seg m3 = {(const uint8_t *)"EF", 2};
+  char ab[3] = {'A', 'B', 0};
+  char cd[3] = {'C', 'D', 0};
+  char ef[3] = {'E', 'F', 0};
+  struct pipe_seg m1 = {(const uint8_t *)ab, 2};
+  struct pipe_seg m2 = {(const uint8_t *)cd, 2};
+  struct pipe_seg m3 = {(const uint8_t *)ef, 2};
   EXPECT_EQ(pipe_writev_ex(p, &m1, 1, PIPE_RW_NONBLOCK, 0, 0), 2);
   EXPECT_EQ(pipe_writev_ex(p, &m2, 1, PIPE_RW_NONBLOCK | PIPE_RW_DIRECT, 0, 0), 2);
   EXPECT_EQ(pipe_writev_ex(p, &m3, 1, PIPE_RW_NONBLOCK, 0, 0), 2);

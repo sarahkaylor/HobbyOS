@@ -183,13 +183,14 @@ static void test_recursive_mutex(void) {
 
 static pthread_mutex_t turn_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t turn_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t turn_ready_cv = PTHREAD_COND_INITIALIZER;
 static volatile int turn_ready, turn_go;
 
 static void *turn_fn(void *arg) {
   (void)arg;
   pthread_mutex_lock(&turn_mu);
   turn_ready++;
-  pthread_cond_signal(&turn_cv);
+  pthread_cond_signal(&turn_ready_cv);
   while (!turn_go)
     pthread_cond_wait(&turn_cv, &turn_mu);
   pthread_mutex_unlock(&turn_mu);
@@ -199,16 +200,22 @@ static void *turn_fn(void *arg) {
 static void test_cond_turnstile(void) {
   pthread_t th[3];
   int ok = 1;
+  int made = 0;
   turn_ready = 0;
   turn_go = 0;
-  for (int i = 0; i < 3; i++)
+  for (int i = 0; i < 3; i++) {
     if (create_retry(&th[i], turn_fn, 0) != 0)
       ok = 0;
-  /* Let all three park on the cond: bounded wait for the counter (a fixed
-     sleep races under load; the join below still proves the wakeup path). */
-  for (int spin = 0; spin < 4000 && turn_ready < 3; spin++)
-    sched_yield();
+    else
+      made++;
+  }
+  /* Wait for the created threads to arm under the mutex.  A fixed yield
+     budget raced the wave here (4000 yields expires before three fresh
+     threads get scheduled on a loaded 8-vCPU guest); wait on the condvar
+     predicate instead, bounded by the number of threads created. */
   pthread_mutex_lock(&turn_mu);
+  while (turn_ready < made)
+    pthread_cond_wait(&turn_ready_cv, &turn_mu);
   ok = ok && turn_ready == 3;
   turn_go = 1;
   pthread_cond_broadcast(&turn_cv);

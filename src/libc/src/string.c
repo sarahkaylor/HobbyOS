@@ -16,8 +16,10 @@
 #else
 /* strerror_r returns ERANGE/EINVAL; those constants come from the host's
    errno.h in the HOST_TEST flavour (the device build includes the sysroot
-   one above). */
+   one above).  <locale.h> supplies locale_t for strerror_l; on the device
+   build it arrives through "string.h". */
 #include <errno.h>
+#include <locale.h>
 #endif
 
 /* Recursion guard for our own use below (non-host only). */

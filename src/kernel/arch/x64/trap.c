@@ -1065,7 +1065,9 @@ static void sys_getrandom(struct trap_frame *tf) {
   uint32_t len = (uint32_t)tf->regs[4]; // rsi
   unsigned int flags = (unsigned int)tf->regs[3]; // rdx
 
-  if (flags != 0 || len > (1u << 20)) { // GRND_* unsupported / v1 cap
+  if ((flags & ~7u) || (flags & 6u) == 6u || len > (1u << 20)) {
+    /* allow GRND_NONBLOCK|RANDOM|INSECURE; reject unknown bits, the
+       RANDOM|INSECURE combination and the v1 transfer cap */
     tf->regs[0] = -EINVAL;
     return;
   }

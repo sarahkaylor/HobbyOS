@@ -371,6 +371,29 @@ int gui_decode(const char *buf, int len, struct gui_event *ev) {
 }
 
 /* Internal read loop. block_ms < 0 = block forever; 0 = poll only. */
+#ifdef HOST_TEST
+#include <time.h>
+static void gui_esc_grace_wait(void) {
+  /* Wall-clock 40 ms: host usleep(1000) is timer-coalesced on macOS (~7 ms
+     per call), so a 40-iteration loop stretched the grace to ~260 ms and
+     exceeded the apps-suite quiet-drain window. */
+  struct timespec t0, t1;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  while (available(0) <= 0) {
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000L +
+                      (t1.tv_nsec - t0.tv_nsec) / 1000000L;
+    if (elapsed_ms >= 40) break;
+    usleep(1000);
+  }
+}
+#else
+static void gui_esc_grace_wait(void) {
+  int grace = 0;
+  while (available(0) <= 0 && grace < 40) { usleep(1000); grace++; }
+}
+#endif
+
 static int gui_read_internal(struct gui_event *ev, int block_ms) {
   static char rxbuf[48];
   static int rxlen = 0;
@@ -413,8 +436,7 @@ static int gui_read_internal(struct gui_event *ev, int block_ms) {
     if (rxlen == 1 && (unsigned char)rxbuf[0] == 27) {
       /* A lone ESC: give the desktop a grace period in case the rest
        * of a sequence is still in flight. */
-      int grace = 0;
-      while (available(0) <= 0 && grace < 40) { usleep(1000); grace++; }
+      gui_esc_grace_wait();
       if (available(0) <= 0) {
         rxlen = 0;
         ev->type = GUI_EV_ESC;
@@ -424,8 +446,7 @@ static int gui_read_internal(struct gui_event *ev, int block_ms) {
     }
     if (rxlen > 0 && (unsigned char)rxbuf[0] == 27) {
       /* Partial CSI still short: wait a little longer for the rest. */
-      int grace = 0;
-      while (available(0) <= 0 && grace < 40) { usleep(1000); grace++; }
+      gui_esc_grace_wait();
       if (available(0) <= 0) { rxlen = 0; continue; }
       continue;
     }

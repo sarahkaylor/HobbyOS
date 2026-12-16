@@ -9,7 +9,9 @@
  *   - byte-value diversity: a sound stream over 4096 bytes should use well
  *     over 100 distinct byte values (an all-one-value or low-entropy
  *     collapse trips this).
- *   - flags != 0 -> -1/EINVAL; len 0 -> 0; a small partial-fill check.
+ *   - Linux getrandom flag contract: GRND_NONBLOCK(1) succeeds, unknown
+ *     flag bits and RANDOM|INSECURE(6) -> -1/EINVAL; len 0 -> 0; a small
+ *     partial-fill check.
  *
  * Regression value: this is what would catch a constant/degenerate entropy
  * source after a refactor (the pool is mixed from the arch cycle counter,
@@ -103,8 +105,17 @@ static void test_page_entropy(void) {
 static void test_api_edges(void) {
   errno = 0;
   uint64_t v = 0;
-  int r = getrandom(&v, sizeof(v), 1 /* unknown flags */);
-  check("getrandom(flags != 0) -> -1/EINVAL", r == -1 && errno == EINVAL);
+  int r = getrandom(&v, sizeof(v), 8 /* unknown flag bit */);
+  check("getrandom(unknown flag) -> -1/EINVAL", r == -1 && errno == EINVAL);
+
+  errno = 0;
+  r = getrandom(&v, sizeof(v), 1 /* GRND_NONBLOCK */);
+  check("getrandom(GRND_NONBLOCK) returns bytes", r == (int)sizeof(v));
+
+  errno = 0;
+  r = getrandom(&v, sizeof(v), 6 /* GRND_RANDOM|GRND_INSECURE */);
+  check("getrandom(GRND_RANDOM|GRND_INSECURE) -> -1/EINVAL",
+        r == -1 && errno == EINVAL);
 
   r = getrandom(&v, 0, 0);
   check("getrandom(len 0) -> 0", r == 0);

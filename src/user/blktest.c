@@ -309,9 +309,21 @@ static void phase2_accounting(unsigned char *buf) {
 
   struct sys_blkcache_stats before, after;
   stats_snapshot(&before);
-  uint64_t t0 = now_ms();
-  int ms = verify_read(BLKT_FILE1, buf, 8192);
-  uint64_t warm_ms = now_ms() - t0;
+  /* Take the best of three warm passes: the wave shares the CPUs, so a
+     single pass can be preempted into a 100+ ms wall-time spike while the
+     cache is healthy (measured: cold 1 ms, one pass 128 ms).  A genuinely
+     pathological warm path is slow on all three. */
+  int ms = -1;
+  uint64_t warm_ms = (uint64_t)-1;
+  for (int attempt = 0; attempt < 3; attempt++) {
+    uint64_t t0 = now_ms();
+    ms = verify_read(BLKT_FILE1, buf, 8192);
+    uint64_t dt = now_ms() - t0;
+    if (ms < 0)
+      break;
+    if (dt < warm_ms)
+      warm_ms = dt;
+  }
   stats_snapshot(&after);
 
   if (ms < 0) {

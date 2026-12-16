@@ -73,7 +73,7 @@ static void on_destroy(GtkWidget *w, gpointer data) {
 }
 
 static void write_ok(void) {
-  int fd = open("/GTK.OK", O_CREAT | O_WRONLY | O_TRUNC);
+  int fd = open("/GTK.OK", O_CREAT | O_WRONLY | O_TRUNC, 0644);
   if (fd >= 0) {
     const char *msg = "gtk_demo: init/draw/main/quit ok\n";
     write(fd, msg, strlen(msg));

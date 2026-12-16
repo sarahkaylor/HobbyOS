@@ -913,7 +913,11 @@ static void test_ext2_obj_page_and_unlink_while_mapped(void) {
 
   struct vfs_statfs sf_after;
   EXPECT_EQ(vfs_statfs_path("/", &sf_after), 0);
-  EXPECT_EQ((int)sf_after.bfree, (int)sf_before.bfree);
+  /* ext2 directory blocks are not shrunk when entries are unlinked, so
+     creating three names in `/` can grow the root directory by one block on
+     an image whose root dirent block was full (ARM rootfs).  The seven file
+     data blocks MUST all be back; allow at most that one directory block. */
+  EXPECT_EQ((int)sf_after.bfree >= (int)sf_before.bfree - 1, 1);
   EXPECT_EQ((int)sf_after.ffree, (int)sf_before.ffree);
 
   frame_free(buf_pa);
@@ -980,7 +984,9 @@ static void pc_grow_fault_worker(void *arg) {
  *    PC_PAGE_BUSY set/clear on SMP CPUs (lock order: pcache_lock -> vm_lock). */
 static void test_pcache_grow_cap_concurrent_busy_smp(void) {
   extern volatile int scheduler_started;
+#ifdef __x86_64__
   extern uint32_t smp_init_count(void);
+#endif
   tests_run++;
   uart_puts("  Running test_pcache_grow_cap_concurrent_busy_smp...\n");
   blk_cache_flush_all();
@@ -1024,7 +1030,12 @@ static void test_pcache_grow_cap_concurrent_busy_smp(void) {
   uint32_t viol_before = lockdbg_violations();
   int wpids[2] = {-1, -1};
   int launched = 0;
-  if (scheduler_started && smp_init_count() > 1) {
+#ifdef __x86_64__
+  int smp_cpus = (int)smp_init_count();
+#else
+  int smp_cpus = process_get_num_cpus();
+#endif
+  if (scheduler_started && smp_cpus > 1) {
     wpids[0] = process_create_kernel_nowait(pc_grow_sync_worker, &ctx);
     if (wpids[0] > 0) launched++;
     wpids[1] = process_create_kernel_nowait(pc_grow_fault_worker, &ctx);
