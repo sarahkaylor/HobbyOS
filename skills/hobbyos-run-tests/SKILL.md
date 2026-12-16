@@ -307,36 +307,14 @@ log, and confirm every unmatched name is a `!= 0` guard.
   (~200-400k files each) exhaust it. Symptoms: `rsync: mkstemp ... No space
   left on device` and `make` dying mid-suite when shell redirections fail.
   Fix: prune stale `/tmp/*-os-scratch`, `/tmp/*-wt` trees — but FIRST check
-  `git worktree list` in both `~/Documents/GitHub/HobbyOS` and
-  `~/webkit-hobbyos/HobbyOS`; some /tmp dirs are registered worktrees.
+  `git worktree list` in `~/Documents/GitHub/HobbyOS`; some /tmp dirs are
+  registered worktrees.
   (Per-run disks and temps inside the scratch dirs are now cleaned by the
   runners themselves — Oct 2026; only the trees remain manual.) Also:
   never write a *guard* file (via `tee`) in the same command that then reads
   it — under ENOSPC the tee fails, an empty guard silently disables the
   check, and a registered worktree can get deleted; `git worktree prune`
   cleans the stale registration.
-- **Fork browser-lane runners** (`~/webkit-hobbyos/HobbyOS/continuation/`):
-  `wk3/scripts/run_wk3.sh <run> <os_scratch>` (headless 86 MB WebProcess;
-  needs `FW=~/.local/share/AAVMF/AAVMF_CODE.fd` and
-  `LLVM_OBJCOPY=/usr/bin/llvm-objcopy`; 300 s stability window ⇒ full run
-  ≈6 min, budget TIMEOUT_QEMU≥600) and `wk5/scripts/run_wk5.sh` (windowed
-  acceptance via QMP; self-resolves FW; ~1 min session + build). Both BUILD
-  the kernel from `<os_scratch>` themselves. Grep markers: WK-3 `WK3 JS-OK`,
-  `WK3 FPC ... checksum=`, `WK3 ALL-DONE`, `[IMGPRF] done:`; WK-5
-  `[WIN] exit rc=0`, `[WIN] load-ok ms=`.  All runners now remove their
-  per-run artifacts at exit (the `disk-*-<run>.img`, 128 MiB each, plus
-  fixed-path temps and the WK-5 QMP socket); `KEEP_DISK=1` retains the
-  disk when a follow-up run (e.g. the timed `wk3_timed2.sh` harness)
-  needs to re-boot it.  Scratch trees and fork-dir evidence are never
-  touched.  Kernel-mode detection:
-  `grep -qa -e 'Mode: WEBPROC' <elf>` directly — never `strings <elf> | grep
-  -q` under `set -o pipefail` (SIGPIPE 141 false-negatives); a repo-root
-  `hobbyos.elf` can be MODE=desktop.
-- **Timed A/B pattern:** boot the assembled disk directly under
-  `qemu-system-aarch64` and poll the serial file from QEMU start, printing
-  wall-clock at marker hits (script: `~/.hermes/cache/scratch/l9-prefetch/`
-  `wk3_timed2.sh`). `WK3_STABLE` env is not honored — the stability window
-  is the driver default (~300 s); for timing, kill QEMU at the marker.
 - **Wave FAIL attribution:** before blaming a change, run `test-arm` on a
   PRISTINE main copy in the same window. Same failure FORMS + same forensics
   (`no free`×6, `thread_create: no free`×3) on both trees = tip-ambient

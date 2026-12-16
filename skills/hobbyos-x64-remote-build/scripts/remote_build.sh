@@ -42,7 +42,6 @@ REUSE=0
 BOOT_CHECK=1
 BOOT_SECONDS=75
 PULL_OBJ=0
-FULL_BROWSER=0
 WITH_TOOLS=0
 DRY_RUN=0
 CHECK_ONLY=0
@@ -68,12 +67,10 @@ Options:
   --arch A           make ARCH (default "intel"; the skill is x64-specific)
   --jobs N           parallel make jobs (default: remote nproc, capped at 32)
   --out DIR          local artifact root (default <repo>/build/x64-remote)
-  --extra "ARGS"     extra make arguments, e.g. --extra "MODE=test BROWSER_SKIP=1"
+  --extra "ARGS"     extra make arguments, e.g. --extra "MODE=test TOOLS_SKIP=1"
   --with-tools       ship the in-OS LLVM (/TOOLS) staging; default omits it
                      (TOOLS_SKIP=1) because dist-staging is a 227 MB gitignored
                      tree and building it cold takes hours
-  --full-browser     include the vendored WebKit source parts in the tarball
-                     (needed only to rebuild the browser; +660 MB)
   --reuse            rebuild in the most recent remote workspace (incremental)
   --keep             keep the remote workspace after a successful run
   --pull-obj         also pull obj/<arch> (objects + bins; large)
@@ -96,7 +93,6 @@ while [ $# -gt 0 ]; do
     --out) OUT_ROOT="$2"; shift 2;;
     --extra) EXTRA_ARGS="$2"; shift 2;;
     --with-tools) WITH_TOOLS=1; shift;;
-    --full-browser) FULL_BROWSER=1; shift;;
     --reuse) REUSE=1; shift;;
     --keep) KEEP=1; shift;;
     --pull-obj) PULL_OBJ=1; shift;;
@@ -204,21 +200,9 @@ fi
 # --reuse workspace they fail for a missing file, not for a bad tree.  Ship
 # docs/ (rsync -a docs/ <ws>/src/docs/) before quoting a host-test verdict
 # from the remote tree, or run those gates on a real checkout.
-EXCLUDES="--exclude=third_party/webkit-hobbyos/src/*
---exclude=third_party/webkit-hobbyos/src-wk2/*
---exclude=third_party/webkit-hobbyos/build/*
---exclude=third_party/wpewebkit-2.54.0.tar.xz
---exclude=evidence/*
+EXCLUDES="--exclude=evidence/*
 --exclude=docs/*
 --exclude=_shot.ppm"
-if [ "$FULL_BROWSER" = 1 ]; then
-  EXCLUDES="--exclude=third_party/wpewebkit-2.54.0.tar.xz --exclude=evidence/* --exclude=docs/* --exclude=_shot.ppm"
-else
-  # The vendored WebKit snapshot is 660 MB of split tarball parts; a kernel/disk
-  # build only needs cache/browser-x64.bin.xz (20 MB), which we DO ship.
-  EXCLUDES="$EXCLUDES
---exclude=third_party/webkit-hobbyos/*.part-*"
-fi
 
 # Extra paths that are GITIGNORED locally but are required to build offline:
 #   third_party/x11/dl/                    30 pinned X11/xorg tarballs (25 MB).

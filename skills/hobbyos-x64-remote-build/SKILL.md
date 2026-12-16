@@ -147,16 +147,13 @@ fails the run if the ELF is not `ELF32 / Intel 80386`. **The x64 kernel is
 deliberately ELF32/80386 (multiboot1, entry `0x70000030`) — an "ELF64 / x86-64"
 answer here is a bug, not a fix.**
 
-**`disk.img` needs a browser and an in-OS LLVM toolchain.** `disk.img` depends on
-`browser-staged` and `tools-staged`. Browser: satisfied from
-`third_party/webkit-hobbyos/cache/browser-x64.bin.xz` (20 MB, committed) — that is
-why the default tarball ships `cache/` but not the 660 MB of `*.part-*` WebKit
-snapshot sources (`--full-browser` re-adds them for `make browser`). Tools: the LLVM
-`dist-staging` tree is gitignored (227 MB) and **cold-builds LLVM in hours**, so the
-default is `TOOLS_SKIP=1` — the image simply ships without `/TOOLS`. Opt in with
-`--with-tools`, which rsyncs `third_party/llvm-21.1.8/dist-staging/` once into
-`$HOME/hobbyos-x64-builds/cache/` and links it per build. Never let a "missing
-tools" build run unattended expecting it to finish.
+**`disk.img` needs an in-OS LLVM toolchain.** `disk.img` depends on
+`tools-staged`. The LLVM `dist-staging` tree is gitignored (227 MB) and
+**cold-builds LLVM in hours**, so the default is `TOOLS_SKIP=1` — the image simply
+ships without `/TOOLS`. Opt in with `--with-tools`, which rsyncs
+`third_party/llvm-21.1.8/dist-staging/` once into `$HOME/hobbyos-x64-builds/cache/`
+and links it per build. Never let a "missing tools" build run unattended expecting
+it to finish.
 
 **`libc.a` truncated under parallel make (a real repo race, fixed here).** Cold
 parallel builds used to die with

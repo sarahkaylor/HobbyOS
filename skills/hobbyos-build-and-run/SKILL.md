@@ -166,23 +166,7 @@ These are hard rules from the project design doc — treat violations as defects
 7. **Every chained tier target recompiles the kernel end-to-end — that is the designed behavior, not staleness.** Top-level make parse applies default `MODE=desktop` (Makefile:42) and rewrites `obj/<arch>/.mode` when it differs; the sub-make for the tier rewrites it again — every kernel object depends on `$(MODE_FILE)`, so all rebuild. `hobbyos.elf` relinks on *every* invocation (`FORCE_ARCH` via `.EXTRA_PREREQS`) and `disk.img` depends on the ELF, so the (now 1 GiB) disk rebuilds too. Budget ~1-3 min per tier on a fast box. Consequence: do not "dry-run" these targets — recipe lines containing `$(MAKE)` execute even under `-n`, so `make -n test` runs the tier for real.
 8. **1 GiB startup disk (2026-10 tip).** `disk.img` is 1024 MiB (was 64 MB); anything asserting disk geometry must use bounds covering it (`time_test.c`'s `< 256 MiB` bound went stale with this bump — a deterministic unit-tier red).
 
-## Cross-lane shared-artifact protection (2026-10-06)
-
-**The shared ARM cross-prefix is PROTECTED.** `/home/sarah/webkit-hobbyos-wk2/arm/prefix`
-(and the intel prefix, 16 libs) hold every link-line `.a` for the WebKit/WebProcess
-service build — all 14 libs. They are shared by every lane and are NEVER removed,
-cleaned, or rearranged by a lane. Never `rm`/prune anything under them; never run a
-broad `make clean` or `/tmp` sweep that could reach them. Rebuilds happen only via
-the canonical scripts (`rebuild-prefix.sh`, `wk4b-libs-cross.sh`) and only when a
-lane owns that task. If the prefix is missing, STOP — do not rebuild ad hoc; report
-and follow the canonical recovery. Deleting it costs every concurrent WebKit lane a
-multi-hour rebuild (2026-10-06 incident).
-
-**WebKit service rebuilds re-link against that prefix.** After a kernel or service-lib
-change, the ARM `WebProcess` binary in the tenant tree is rebuilt and the prefix
-provides the link-line libs; relinking does NOT touch the prefix itself. Verify the
-linked binary's presence + sha256 after a rebuild rather than re-deriving libs.
-
+## Shared-artifact and desktop-health notes
 
 **A healthy desktop can log [IDLESTUCK] storms.** At `-smp >= 2` the ARM
 desktop (DESKTOP.BIN) periodically appears "stale-claimed" to idle peers

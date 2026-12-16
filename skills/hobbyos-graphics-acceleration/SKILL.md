@@ -57,11 +57,9 @@ scope for now; the gl-capable devices are chosen so it can light up later.
 - **Headless tiers keep the plain 2D device** (`MODE` ≠ desktop, CI waves): the
   guest-side command protocol is identical, so GL and non-GL runs do not drift.
 - **Every launcher moves together** — Makefile `QEMU_CMD` (both arches),
-  `tools/run_waves.sh`, the `run_*.py` harnesses (flags ride in `QEMU_ARGS`),
-  `continuation/*/run_*.sh`, and the fork-side
-  `~/webkit-hobbyos/HobbyOS/continuation/{smoke,wk3,wk4,wk5}/run_*.sh`. The VM CI
-  tier is make-driven and inherits Makefile edits — re-verify one tier after
-  touching it. (Runner `~/bin/hobbyos-ci.sh` + `~/ci` were ABSENT at last
+  `tools/run_waves.sh`, the `run_*.py` harnesses (flags ride in `QEMU_ARGS`), and
+  `continuation/*/run_*.sh`. The VM CI tier is make-driven and inherits Makefile
+  edits — re-verify one tier after touching it. (Runner `~/bin/hobbyos-ci.sh` + `~/ci` were ABSENT at last
   check; recreate against hobytest if the clean-machine battery is needed.)
 
 ## The guest pipe and the named wins
