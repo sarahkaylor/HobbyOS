@@ -194,8 +194,6 @@ Nine manifests, fourteen `.deb`s for both native arches. Sizes below are from th
 | `freedoom-wad` | all | 1400 | 6 KiB | — |
 | `hobbyos-archive-keyring` | all | 1932 | 5 KiB | — |
 | `hobbyos-base` | all | 1540 | 3 KiB | — |
-| `hobbyos-browser` | amd64 | 1408 | 6 KiB | `hobbyos-base (>= 1.0), hobbyos-gui (>= 1.0)` |
-| `hobbyos-browser` | arm64 | 1408 | 6 KiB | `hobbyos-base (>= 1.0), hobbyos-gui (>= 1.0)` |
 | `hobbyos-desktop-apps` | amd64 | 1580 | 50 KiB | `hobbyos-base (>= 1.0), hobbyos-gui (>= 1.0)` |
 | `hobbyos-desktop-apps` | arm64 | 1580 | 50 KiB | `hobbyos-base (>= 1.0), hobbyos-gui (>= 1.0)` |
 | `hobbyos-games` | amd64 | 1324 | 25 KiB | `hobbyos-base (>= 1.0)` |
@@ -206,10 +204,9 @@ Nine manifests, fourteen `.deb`s for both native arches. Sizes below are from th
 
 Payload sources: `$OBJ_DIR/{pong,millipede,stardust,xnibbler,nes,calc,...,wc,...}.bin`
 for native packages, `$OBJ_DIR/xcompat/libX*.so*` + `libGL/libGLX` for xcompat
-(staged by the X11/xcompat lanes), `$OBJ_DIR/browser.bin` for the browser
-(WebKit lane), `$REPO_ROOT/freedoom1.wad` for the IWAD, and the exported
-`$KEYS_DIR/hobbyos-archive.gpg` for the keyring package. `hobbyos-browser` lives
-in the `hobbyos` component, the rest in `main`.
+(staged by the X11/xcompat lanes), `$REPO_ROOT/freedoom1.wad` for the IWAD, and
+the exported `$KEYS_DIR/hobbyos-archive.gpg` for the keyring package. These live
+in the `main` component.
 
 ## 6. Tests
 
@@ -508,11 +505,10 @@ old key after guests have the new keyring.
    byte-reproducible, which the test suite asserts.
 7. **`repo.py --gen-key` bootstrap without `.deb` inputs** — first-time key
    creation would otherwise be a chicken-and-egg problem.
-8. **`hobbyos-browser` payload** is `$OBJ_DIR/browser.bin`, produced by the
-   WebKit/browser lane rather than the default OS makefile: package it with
-   `--allow-missing` until that payload lands. `freedoom-wad` likewise needs
-   `freedoom1.wad` placed at the repo root (Freedoom Phase 1 is redistributable;
-   the shareware `doom1.wad` is deliberately not used).
+8. **`freedoom-wad` payload** needs `freedoom1.wad` placed at the repo root
+   (Freedoom Phase 1 is redistributable; the shareware `doom1.wad` is
+   deliberately not used); package it with `--allow-missing` until that payload
+   lands.
 9. **`xcompat` payloads** are read from `$OBJ_DIR/xcompat/`; the X11/xcompat
    lane keeps its stage outside `obj/` today (`$HOME/cp/x11-build/...`), so it
    must copy/stage into `obj/<arch>/xcompat/` before packaging.

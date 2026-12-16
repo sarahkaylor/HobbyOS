@@ -17,8 +17,7 @@
 # `zig cc -target x86_64-linux-musl` emits PT_TLS + R_X86_64_TPOFF64, which the
 # loader refuses by name.  On such a host this script stages the committed
 # cache -- the musl static-PIE built on Linux by this same recipe -- the same
-# pattern as third_party/webkit-hobbyos/cache/browser-*.bin.xz (a host-limited
-# artifact resolved by browser-staged).
+# pattern as a host-limited cached artifact resolved at disk-staging time.
 #
 # Usage:
 #   build_sdl_pie.sh <out> <musl-cc-or-empty>     # build, or stage the cache

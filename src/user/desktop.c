@@ -938,7 +938,7 @@ void wm_handle_app_escape(int win_id, char* seq) {
  * and move ahead of everything else, which keeps its own order. Editing
  * these lists is the only change needed to alter what gets pinned. */
 static const char *const pinned_apps[] = {
-  "BROWSER.BIN", "CONSOLE.BIN", "FILES.BIN", "CALC.BIN", "XCALC.BIN", "ANTFARM.BIN", "XEYES.BIN", "CLOCK.BIN", "SYSMON.BIN",
+  "CONSOLE.BIN", "FILES.BIN", "CALC.BIN", "XCALC.BIN", "ANTFARM.BIN", "XEYES.BIN", "CLOCK.BIN", "SYSMON.BIN",
   "HEX.BIN", "TASKS.BIN", "FIND.BIN", "DIFF.BIN", "NOTES.BIN",
   "NANO.BIN", "CURSES.BIN", "UNIT.BIN",
 };
@@ -1005,8 +1005,8 @@ void menu_apps_first(void) {
 
 /* Display label for a menu entry: the file name minus a trailing ".BIN"
  * (launcher entries read "FILES", not "FILES.BIN"); other names unchanged.
- * The strip is case-insensitive so the browser ships as 8.3 lowercase
- * "browser.bin" and reads exactly "browser".  Non-static: exercised directly
+ * The strip is case-insensitive, so an 8.3 lowercase name like
+ * "console.bin" reads exactly "console".  Non-static: exercised directly
  * by the host test. */
 void menu_display_name(const char *raw, char *out, int max) {
   copy_name(out, raw, max);

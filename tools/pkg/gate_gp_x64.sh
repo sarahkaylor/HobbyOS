@@ -160,9 +160,8 @@ done
 
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 8)}"
 TOOLS_SKIP="${TOOLS_SKIP:-1}"
-BROWSER_SKIP="${BROWSER_SKIP:-1}"
 MEDIA_SKIP="${MEDIA_SKIP:-1}"
-BUILD_ARGS="ARCH=intel TOOLS_SKIP=$TOOLS_SKIP BROWSER_SKIP=$BROWSER_SKIP MEDIA_SKIP=$MEDIA_SKIP"
+BUILD_ARGS="ARCH=intel TOOLS_SKIP=$TOOLS_SKIP MEDIA_SKIP=$MEDIA_SKIP"
 
 if [ "$HOST_OS" != "Linux" ]; then
   say "WARNING: host is $HOST_OS; this gate is meant for the Linux x64 builder"

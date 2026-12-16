@@ -1,5 +1,5 @@
 /*
- * HobbyOS WebKit fork — mbedTLS user config (WK-4b / D-7).
+ * HobbyOS mbedTLS user config (WK-4b / D-7).
  *
  * Included at the end of mbedtls_config.h via -DMBEDTLS_USER_CONFIG_FILE,
  * so the trims/additions below adjust the defaults for the bare-metal

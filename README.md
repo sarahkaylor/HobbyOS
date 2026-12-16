@@ -1,13 +1,13 @@
 # HobbyOS
 
-A from-scratch 64-bit hobby operating system in C — ARM64 primary, x86_64 secondary — booting bare-metal in QEMU to an **X11 desktop**: an X.Org-derived X server (`XHOBBY.BIN`) with a HobbyOS DDX driving the framebuffer, **[IceWM](https://github.com/bbidulock/icewm)** as the window manager, and the desktop applications, arcade games and WebKit browser each running in a real managed window (`HBHOST.BIN` hosts the native pixel-window apps; `XCALC` and `XEYES` are true Xlib clients). Under the hood: a preemptive SMP kernel, a POSIX-flavoured libc and shell, a read-only NFSv3 client, and an in-OS LLVM toolchain.
+A from-scratch 64-bit hobby operating system in C — ARM64 primary, x86_64 secondary — booting bare-metal in QEMU to an **X11 desktop**: an X.Org-derived X server (`XHOBBY.BIN`) with a HobbyOS DDX driving the framebuffer, **[IceWM](https://github.com/bbidulock/icewm)** as the window manager, and the desktop applications and arcade games each running in a real managed window (`HBHOST.BIN` hosts the native pixel-window apps; `XCALC` and `XEYES` are true Xlib clients). Under the hood: a preemptive SMP kernel, a POSIX-flavoured libc and shell, a read-only NFSv3 client, and an in-OS LLVM toolchain.
 
 ## Screenshots
 
 | | |
 |---|---|
-| ![The IceWM desktop running Files, Console, SysMon and Clock](docs/screenshots/icewm-desktop.png) | ![The WebKit browser showing a Wikipedia article](docs/screenshots/icewm-browser.png) |
-| **The desktop** — IceWM managing FILES, CONSOLE (`ls /home`, `free`, `ps`), SYSMON and CLOCK, each a real window with a title bar, and the taskbar below | **The browser** — the WebKit port rendering a live Wikipedia article, fetched over TLS from inside the guest |
+| ![The IceWM desktop running Files, Console, SysMon and Clock](docs/screenshots/icewm-desktop.png) | |
+| **The desktop** — IceWM managing FILES, CONSOLE (`ls /home`, `free`, `ps`), SYSMON and CLOCK, each a real window with a title bar, and the taskbar below | |
 | ![PONG, STARDUST and XNIBBLER in IceWM windows](docs/screenshots/icewm-games.png) | ![The start menu with the Apps submenu open](docs/screenshots/icewm-apps-menu.png) |
 | **Games** — PONG, STARDUST and XNIBBLER as user-space programs, each scaled into its own IceWM window | **The start menu** — Apps, Games and All programs, generated from the desktop's pinned lists at disk-build time |
 | ![The Games submenu](docs/screenshots/icewm-games-menu.png) | ![XCALC, ANTFARM and XEYES](docs/screenshots/icewm-x11.png) |
@@ -165,9 +165,9 @@ A full build:
 - compiles the kernel from `src/kernel/` with Clang and links it with `ld.lld`,
 - compiles every user-space program in `src/user/` — the desktop apps, the shell
   and the GNU-style tools, the arcade games, the test programs,
-- assembles the FAT-16 `disk.img` that carries the kernel, all the `.BIN`s, the
-  WebKit browser, and — for the IceWM desktop — the X server, IceWM, the
-  `HBHOST.BIN` window host and the `/X11`, `/ICEWM` data trees.
+- assembles the FAT-16 `disk.img` that carries the kernel, all the `.BIN`s,
+  and — for the IceWM desktop — the X server, IceWM, the `HBHOST.BIN` window
+  host and the `/X11`, `/ICEWM` data trees.
 
 The first IceWM build also downloads the pinned X.Org / IceWM / fontconfig
 tarballs into `third_party/x11/dl/`, checks them against
@@ -269,7 +269,7 @@ With `DESKTOP=icewm`:
 What you get: the X.Org-based server `XHOBBY.BIN` (hw/hobbyos DDX), IceWM 4.1.0 with its
 taskbar, start menu, toolbar and workspaces, and two real-Xlib demo clients (XEyes,
 XCalc). The start menu mirrors the HobbyOS desktop's Apps menu: **Apps** (the desktop's
-pinned apps — BROWSER, CONSOLE, FILES, CALC, XCALC, ANTFARM, XEYES, CLOCK, SYSMON, HEX,
+pinned apps — CONSOLE, FILES, CALC, XCALC, ANTFARM, XEYES, CLOCK, SYSMON, HEX,
 TASKS, FIND, DIFF, NOTES, NANO, UNIT), **Games** (PONG, MILLIPED, DOOM, STARDUST,
 XNIBBLER, NES and anything in `/GAMES`) and **All programs** (every other `.BIN`
 on the disk). These native programs run in normal IceWM windows through `HBHOST.BIN`
@@ -440,15 +440,13 @@ HobbyOS/
 │   │   ├── files.c console.c calc.c sysmon.c clock.c hex.c tasks.c …  # desktop apps
 │   │   ├── desktop.c      # the native DESKTOP.BIN (DESKTOP=hobby) and its pinned lists
 │   │   ├── sh.c ls.c grep/ sed/ nano/ …   # the shell and the GNU-style tools
-│   │   ├── browser/       # the WebKit port's HobbyOS toolchain glue
 │   │   └── *_test.c       # in-OS integration tests (MODE=test)
 │   ├── host/              # host-side golden tests (make host_tests)
 │   └── user_include/      # headers shared by userland apps (libc.h, gui.h, files.h …)
 ├── third_party/
 │   ├── x11/               # cross-build of X.Org + IceWM + client libs (build.sh)
-│   ├── llvm-21.1.8/       # in-OS clang/lld staging for /TOOLS
-│   └── webkit-hobbyos/    # the WebKit port that becomes /BROWSER.BIN
-├── docs/                  # design docs: browser, desktop, fs, selfhost, graphics
+│   └── llvm-21.1.8/       # in-OS clang/lld staging for /TOOLS
+├── docs/                  # design docs: desktop, fs, selfhost, graphics
 ├── tools/                 # harnesses: QMP drivers, screenshot tools, CI helpers
 ├── capture_screenshots.py # regenerates the screenshots on this page
 ├── run_icewm_test.py      # headless IceWM gate (taskbar, menu, HBHOST clients)

@@ -120,7 +120,6 @@ hobbyos-desktop-apps
 hobbyos-games
 hobbyos-gnu-tools
 hobbyos-xcompat
-hobbyos-browser
 doom
 freedoom-wad
 EOF

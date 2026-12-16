@@ -81,7 +81,6 @@ staged in the HobbyOS rootfs (verified by `tools/pkg/gate_repo_complete_arm64.sh
 | `hobbyos-x11-apps` | arm64 / amd64 | `/XCALC.BIN`, `/XEYES.BIN`, `/ANTFARM.BIN` |
 | `hobbyos-gtk` / `hobbyos-parole` | arm64 / amd64 | `/GTK.BIN`; `/PAROLE.BIN` |
 | `hobbyos-libreoffice` | arm64 / amd64 | `/SOFFICE.BIN`, `/SWRITER.BIN`, `/SCALC.BIN`, `/SIMPRESS.BIN`, `/SDRAW.BIN`, `/SMATH.BIN`, `/SBASE.BIN` |
-| `hobbyos-browser` | arm64 / amd64 | `/BROWSER.BIN`, `/DEJAVU.TTF`, `/CERTS/CA.PEM`, `/HOME.HTM`, `/TALL.HTM` |
 | `hobbyos-selfhost` / `hobbyos-selfhost-src` | arm64 / amd64 | `/SELFHOST.BIN`, `/BUILD_KERNEL.SH`; `/SRC.TAR`, tree `/src` |
 | `hobbyos-xcompat` | amd64 | Linux-ABI x86_64 X11/GL DSOs under `/usr/lib/x86_64-linux-gnu` |
 

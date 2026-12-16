@@ -254,7 +254,7 @@ do_stage_glibc() {
 do_build_launcher() {
   require_nfs_ip
   mkdir -p "$OUT"
-  make ARCH=intel BROWSER_SKIP=1 TOOLS_SKIP=1 hobbyos.elf disk.img obj/intel/libc.a
+  make ARCH=intel TOOLS_SKIP=1 hobbyos.elf disk.img obj/intel/libc.a
   local RESINC
   RESINC="$(clang -print-resource-dir)/include"
   local UCFLAGS=(

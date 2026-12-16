@@ -38,9 +38,7 @@ evidence/
 
 # Vendored upstream source trees extracted from pinned tarballs.  The pinned
 # tarball + .sums (+ patches/ + README once ports land) are committed; the
-# extraction is rebuilt from the tarball — WebKit is ~525 MiB extracted and
-# tracks in its own fork repo (browser.md AD-11/Appendix C).
-third_party/wpewebkit-2.54.0/
+# extraction is rebuilt from the tarball.
 # L5 font stack (browser.md §2/Appendix C): tarball + .sha256 + README
 # committed per pin; extractions rebuilt from the tarballs, build trees under
 # the already-ignored obj/third_party/.
@@ -87,16 +85,6 @@ disk-intel-test.img
 third_party/mbedtls-3.6.7/
 third_party/curl-8.22.0/
 third_party/sqlite-amalgamation-3490200/
-
-# L6 Skia host spike (browser/l6-skia; browser.md §2 Skia pin): committed =
-# fetch script + pinned revision + checksums + WebKit recipe files + build &
-# smoke sources; the 80 MB archive (googlesource container sha is NOT
-# reproducible), the extracted upstream tree and the host build tree are
-# rebuilt by fetch.sh / build.sh.
-third_party/skia-588b550/skia-*.tar.gz
-third_party/skia-588b550/src/
-third_party/skia-588b550/build-host/
-third_party/skia-588b550/.fetched-ok
 
 # L6 ICU host-first vendoring (browser/l6-icu; browser.md §2 ICU pin): the
 # committed set = fetch.sh + digest records (.sha256/.md5/SHASUM512.txt) +
@@ -163,14 +151,6 @@ third_party/libcxx-21.1.8/src
 third_party/llvm-21.1.8/src
 third_party/llvm-21.1.8/dist-staging
 third_party/sqlite-amalgamation-3490200
-
-# WebKit fork vendoring (browser.md §11, 2026-10-07): committed = the snapshot
-# parts + SHA256SUMS + extract.sh + build.sh + the optional binary cache
-# (third_party/webkit-hobbyos/cache/); the extracted source tree and the
-# from-source build output are rebuilt from the parts (extract.sh / build.sh).
-third_party/webkit-hobbyos/src/
-third_party/webkit-hobbyos/src-wk2/
-third_party/webkit-hobbyos/build/
 
 # Self-hosting program vendor (selfhost.md §2/AD-3; lane L1): committed =
 # fetch.sh + README.md + container.sha256 + anchors.sha256; the container

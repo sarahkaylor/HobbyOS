@@ -12,7 +12,6 @@ Produces the Debian archive layout from ``docs/pkg-repo-plan.md`` section 2.2::
       ...
     pool/
       main/h/hobbyos-base/hobbyos-base_1.0.0-1_all.deb
-      hobbyos/h/hobbyos-browser/hobbyos-browser_1.0.0-1_arm64.deb
 
 The output is deterministic for a fixed set of inputs and a fixed ``--date``:
 packages are sorted by (name, version), hash lists are sorted by path, and

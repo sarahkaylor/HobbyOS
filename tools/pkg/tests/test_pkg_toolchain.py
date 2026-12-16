@@ -698,7 +698,6 @@ def test_repo_and_verify(harness: Harness) -> None:
         "dists/stable/main/binary-arm64/Packages.gz",
         "dists/stable/main/binary-arm64/Packages.xz",
         "pool/main/h/hobbyos-base/hobbyos-base_1.0.0-1_all.deb",
-        "pool/hobbyos/h/hobbyos-browser/hobbyos-browser_1.0.0-1_arm64.deb",
         "pool/main/d/doom/doom_1.0.0-1_amd64.deb",
     ]
     missing = [rel for rel in expected_layout if not os.path.exists(os.path.join(ARCHIVE, rel))]

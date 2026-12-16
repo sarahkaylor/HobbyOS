@@ -838,12 +838,11 @@ static void test_wave_loader(void *arg) {
      runs late, next to the other churn suites. */
   load_and_run_program_in_scheduler("SIG_T.BIN", -1, -1, -1, -1);
 
-  /* L8 WK-1 (browser.md §6 / docs/browser/wk1-feasibility.md OQ-9): libc/OS
-     prerequisites for the WebKit JSC shell — clock_gettime (MONOTONIC +
+  /* L8 WK-1: libc/OS prerequisite acceptance — clock_gettime (MONOTONIC +
      REALTIME via the SYS_GETTIME row 87 boot-anchored clock), gettimeofday,
      getentropy (SYS_GETRANDOM), sched_yield, sched_get_priority_min/max,
      isatty, and the pthread stack-bounds exposure (pthread_getattr_np over
-     SYS_GETSTACK row 88) WebKit's ThreadingPOSIX/StackBounds need.  It
+     SYS_GETSTACK row 88).  It
      creates a few threads (each thread consumes a process-table slot), so
      per the 'a launch-hungry test is loaded LAST' rule it sits at the END
      of the churn group, right before the wave's terminal TORTURE, so the
@@ -1284,31 +1283,12 @@ void main(void) {
 #elif defined(KERNEL_MODE_FILEDIALOG_TEST)
   uart_puts("Mode: FILEDIALOG_TEST - Launching file dialog arrow key test...\n");
   load_and_run_program_in_scheduler("FILEDIAL.BIN", -1, -1, -1, -1);
-#elif defined(KERNEL_MODE_JSC)
-  /* WK-1 M3: single-program jsc smoke.  Boots ONLY JSC.BIN
-     (the statically linked WebKit jsc shell, fork-built) with the smoke
-     script SMOKE.JS as argv[1]; both files must be on the boot disk (the
-     fork-side minimal-disk recipe assembles kernel + JSC.BIN + SMOKE.JS
-     only).  fd 1/2 are unset -> the console-fd fallback (0002) relays
-     jsc's stdout/stderr to the serial console. */
-  uart_puts("Mode: JSC - Running WebKit jsc smoke (WK-1 M3)...\n");
-  load_and_run_program_in_scheduler_args("JSC.BIN", -1, -1, -1, -1, "SMOKE.JS");
 #elif defined(KERNEL_MODE_BIGLOAD)
   /* L8 x64-loadfix lane (repro): single ~30 MB v2 load before the
-     scheduler — mirrors MODE=jsc's first load without the WebKit assets.
-     The image never runs; the load itself is what must not fault. */
+     scheduler — mirrors the single-program v2 load path without any extra
+     assets.  The image never runs; the load itself is what must not fault. */
   uart_puts("Mode: BIGLOAD - single 30MB v2 load repro...\n");
   load_and_run_program_in_scheduler_args("BIG.BIN", -1, -1, -1, -1, 0);
-#elif defined(KERNEL_MODE_WEBPROC)
-  /* WK-3 (draft 0003): single-program headless WebProcess boot.  Boots ONLY
-     WEBPROC.BIN (the statically linked WebKit WebProcess, fork-built, with
-     the fork-side --wk3-driver headless driver) and passes "--wk3-driver";
-     the driver needs the FIX01.HTM fixture + probe files on the boot disk.
-     fd 1/2 are unset -> the console-fd fallback relays stdout/stderr to
-     the serial console. */
-  uart_puts("Mode: WEBPROC - Running headless WebProcess (WK-3)...\n");
-  load_and_run_program_in_scheduler_args("WEBPROC.BIN", -1, -1, -1, -1,
-                                         "--wk3-driver");
 #elif defined(KERNEL_MODE_SELFHOST)
   /* Self-hosting (docs/selfhost/acceptance.md §5.2/5.3, primary drive):
      single-program boot that launches ONLY SELFHOST.BIN — the in-OS

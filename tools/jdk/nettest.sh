@@ -5,7 +5,7 @@
 # (fs.c answers that in-kernel).  This runs tools/jdk/tests/TcpProbe under the
 # pinned JDK against an echo server on the HOST, reached the way the other lanes
 # reach it: 10.0.2.2 is QEMU slirp's alias for the host loopback
-# (tools/run_browser_accept.sh, tools/rw/nfs-export.sh use the same address).
+# (tools/rw/nfs-export.sh use the same address).
 #
 # Nothing depends on the internet or on DNS: the peer is a literal address and
 # the server is a python process started and stopped by this script.  So a green
@@ -112,7 +112,7 @@ echo "   host echo server ready on 127.0.0.1:$PORT (guest sees 10.0.2.2:$PORT)"
 # --- build (same invocation as sdktest) ------------------------------------
 if [ "$BUILD" = 1 ]; then
   say "build (ARCH=intel MODE=test)"
-  if ! TOOLS_SKIP=1 BROWSER_SKIP=1 make -j8 ARCH=intel MODE=test \
+  if ! TOOLS_SKIP=1 make -j8 ARCH=intel MODE=test \
         hobbyos.elf disk.img > "$OUT/build-nettest.log" 2>&1; then
     echo "BUILD FAILED -- tail of $OUT/build-nettest.log:"; tail -25 "$OUT/build-nettest.log"; exit 2
   fi

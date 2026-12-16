@@ -40,7 +40,7 @@ Notes:
   ```sh
   PATH="/opt/homebrew/opt/e2fsprogs/sbin:$PATH" make -j8 ARCH=intel usb-image
   ```
-- `make usb-image` sets `DESKTOP=icewm` (the only permitted desktop in the installer) and `USB_SLIM=1` by default, keeping the full IceWM desktop stack while omitting bulky optional payloads (`TOOLS`, `BROWSER.BIN`, `SRC.TAR`, `DOOM1.WAD`, `tests`). Pass `USB_SLIM=0` to build a full-payload USB image.
+- `make usb-image` sets `DESKTOP=icewm` (the only permitted desktop in the installer) and `USB_SLIM=1` by default, keeping the full IceWM desktop stack while omitting bulky optional payloads (`TOOLS`, `SRC.TAR`, `DOOM1.WAD`, `tests`). Pass `USB_SLIM=0` to build a full-payload USB image.
 - If you switch between `ARCH=intel` and `ARCH=arm` in the same checkout, remove stale root kernel images first so the wrong architecture is not staged:
   ```sh
   rm -f hobbyos.elf hobbyos.bin
@@ -62,7 +62,7 @@ Useful `tools/mkusb.py` options:
 - `--arch {arm,intel,both}` — target architecture or `both` for a dual-arch USB (default: `intel`).
 - `--esp-mb <64..128>` — Partition 1 (FAT16 ESP) size in MiB (default: `64`).
 - `--disk-mb <N>` — total image size in MiB (`0` = auto-sized with headroom).
-- `--slim` — exclude bulky non-boot payloads (`TOOLS`, `BROWSER.BIN`, `SRC.TAR`, `DOOM1.WAD`, tests) while keeping IceWM and the installer.
+- `--slim` — exclude bulky non-boot payloads (`TOOLS`, `SRC.TAR`, `DOOM1.WAD`, tests) while keeping IceWM and the installer.
 - `--bios` / `--no-bios` — enable or disable Limine legacy BIOS stage installation (enabled automatically when an x86_64 kernel is staged).
 - `--timeout <sec>` — Limine boot menu timeout in seconds (default: `5`).
 - `--auto-installer [CMDLINE]` — write `/boot/INSTALL.MODE` and set `timeout: 0` for direct/unattended installer booting.

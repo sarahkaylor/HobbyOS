@@ -30,7 +30,7 @@
 #                  are graded, network probes print SKIP rows
 #
 # Environment knobs: JOBS, QEMU_SMP (guest vCPUs, default 4), TOOLS_SKIP,
-# BROWSER_SKIP, MEDIA_SKIP, KEEP_DISK=1,
+# MEDIA_SKIP, KEEP_DISK=1,
 # VERIFY_ALL=1 (also run the whole-database `dpkg --verify`; see docs/pkg-gate-x64.md B1).
 #
 # Discipline (the same rules as tools/jdk/boot.sh and
@@ -119,9 +119,8 @@ JOBS="${JOBS:-$(nproc 2>/dev/null || echo 8)}"
 # 4 — see docs/pkg-gate-x64.md B1/B2).
 QEMU_SMP="${QEMU_SMP:-4}"
 TOOLS_SKIP="${TOOLS_SKIP:-1}"
-BROWSER_SKIP="${BROWSER_SKIP:-1}"
 MEDIA_SKIP="${MEDIA_SKIP:-1}"
-BUILD_ARGS="ARCH=intel TOOLS_SKIP=$TOOLS_SKIP BROWSER_SKIP=$BROWSER_SKIP MEDIA_SKIP=$MEDIA_SKIP"
+BUILD_ARGS="ARCH=intel TOOLS_SKIP=$TOOLS_SKIP MEDIA_SKIP=$MEDIA_SKIP"
 
 if [ "$HOST_OS" != "Linux" ]; then
   say "WARNING: host is $HOST_OS; this gate is meant for the Linux x64 builder"

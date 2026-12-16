@@ -74,13 +74,12 @@ endif
 MODE ?= desktop
 ifneq ($(filter usb-image installer_e2e_test,$(MAKECMDGOALS)),)
   DESKTOP := icewm
-  BROWSER_SKIP ?= 1
   TOOLS_SKIP ?= 1
   STAGE_TOOLS ?= 0
   MEDIA_SKIP ?= 1
 endif
 ROOT_FS ?= ext4
-# Default core count for `make run` (browser-capable desktop; 4-8 cores is
+# Default core count for `make run` (desktop-capable; 4-8 cores is
 # the standing requirement — never ship -smp 1 as the default).
 # The GUEST side caps at MAX_CPUS 8 (src/include/process.h); higher test
 # throughput comes from running several VMs in parallel (this host has 64
@@ -162,8 +161,8 @@ APT_STACK ?= auto
 APT_REPO_URL ?= http://192.168.0.30/hobbyos
 PKG_DEB_ARCH = $(if $(filter intel,$(ARCH)),amd64,arm64)
 # Packages built from the staged rootfs and registered as installed in the
-# image's dpkg database.  The large optional packages (browser, libreoffice,
-# gtk, parole, LLVM toolchain, selfhost source, freedoom data) live in the
+# image's dpkg database.  The large optional packages (libreoffice, gtk,
+# parole, LLVM toolchain, selfhost source, freedoom data) live in the
 # signed archive and can be installed with apt; these core/common programs are
 # seeded so apt upgrade updates them in place too.
 PKG_INSTALLED ?= hobbyos-base hobbyos-archive-keyring hobbyos-kernel hobbyos-core hobbyos-x11 \
@@ -172,86 +171,15 @@ PKG_INSTALLED ?= hobbyos-base hobbyos-archive-keyring hobbyos-kernel hobbyos-cor
   hobbyos-proc-tools hobbyos-x11-apps hobbyos-curses hobbyos-selfhost
 
 
-# Flat WebProcess binary (WK-5 windowed browser shell).  The browser SOURCE is
-# vendored in this repo since 2026-10-07 — third_party/webkit-hobbyos/
-# (sha-verified snapshot parts + extract.sh + build.sh; see its README.md).
-# Build from source with:   make browser
-#   (or:  bash third_party/webkit-hobbyos/build.sh --arch intel --build-deps)
-# Source order used by the browser-staged rule (a disk.img prerequisite, so
-# `make run` always boots a complete OS): (1) BROWSER_BIN if present
-# (explicit override or a local fork/worktree build; defaults below),
-# (2) the vendored-source build output
-# (third_party/webkit-hobbyos/build/<arch>/browser.bin), (3) the binary
-# cache (third_party/webkit-hobbyos/cache/), (4) BUILD it from the vendored
-# source — `make browser --build-deps` (cold = hours, warm = minutes; the
-# result lands in $(BROWSER_BUILT) and is reused from then on).  Escape
-# hatch: BROWSER_SKIP=1 restores the old best-effort behavior (ship
-# without the browser).  Defaults point at known-good WINDOWED WebProcess
-# builds per arch (the canonical ARM one is the pre-WK-4b renderer verified
-# green by WN3; the intel one is WF1B's fresh merged-tree build — the
-# canonical intel dir is stale/pre-windowed).  Override on the command
-# line with:  make disk.img BROWSER_BIN=/path/to/WebProcess
-ifeq ($(ARCH),arm)
-BROWSER_BIN ?= $(HOME)/webkit-hobbyos/WebKitBuild/HobbyOS-arm-wk5/bin/WebProcess
-else
-BROWSER_BIN ?= $(HOME)/webkit-lanes/wf1b/WebKitBuild/HobbyOS-intel/bin/WebProcess
-endif
-# Vendored-source build output + optional binary cache (browser.md §11, 2026-10-07).
-BROWSER_BUILT ?= third_party/webkit-hobbyos/build/$(ARCH)/browser.bin
-# Cache files use the flat-image arch naming (browser-arm / browser-x64);
-# $(ARCH) is arm|intel, so intel maps to the x64 cache name.
-BROWSER_CACHE_ARCH := $(if $(filter intel,$(ARCH)),x64,$(ARCH))
-BROWSER_CACHE ?= third_party/webkit-hobbyos/cache/browser-$(BROWSER_CACHE_ARCH).bin.xz
-XZ ?= xz
-
-# Build WebProcess from the vendored WebKit fork source (source-first path).
-# BUILD_ARGS forwards flags:  make browser BUILD_ARGS='--arch intel --build-deps'
-.PHONY: browser
-browser:
-	bash third_party/webkit-hobbyos/build.sh --arch $(ARCH) $(BUILD_ARGS)
-
-# Build-if-missing command for browser-staged (runs only when NONE of the
-# three sources exist).  --build-deps makes an otherwise-bare machine
-# self-sufficient (cross-deps are built too; warm re-runs are minutes).
-BROWSER_BUILD_CMD ?= $(MAKE) --no-print-directory browser BUILD_ARGS='--build-deps'
-BROWSER_SKIP ?= 0
-
 # ---------------------------------------------------------------------------
-# `make run` completeness (2026-10-15): disk.img depends on browser-staged
-# and tools-staged, so a boot ALWAYS carries a browser and the in-OS build
-# toolchain (/TOOLS/{CLANG,LLD,LLVMAR,OBJCOPY}.BIN + RESDIR).  Cached copies
-# are reused silently; genuinely-missing ones are BUILT once and cached.
-# Escape hatches for special flows: BROWSER_SKIP=1 / TOOLS_SKIP=1 (skip;
-# old warn/ship-without behavior), TOOLS_BUILD_CMD=<cmd> to override the
-# LLVM dist-staging build (see docs/selfhost/llvm-bootstrap.md §6 for what
-# the default script does and its cold-build cost).
+# `make run` completeness: disk.img depends on tools-staged, so a boot ALWAYS
+# carries the in-OS build toolchain (/TOOLS/{CLANG,LLD,LLVMAR,OBJCOPY}.BIN +
+# RESDIR).  Cached copies are reused silently; genuinely-missing ones are
+# BUILT once and cached.  Escape hatch: TOOLS_SKIP=1 (skip; old warn/ship-
+# without behavior), TOOLS_BUILD_CMD=<cmd> to override the LLVM dist-staging
+# build (see docs/selfhost/llvm-bootstrap.md §6 for what the default script
+# does and its cold-build cost).
 # ---------------------------------------------------------------------------
-
-# Resolve the WebProcess source chain into obj/$(ARCH)/browser.bin, building
-# the browser first when there is nothing to resolve from.
-.PHONY: browser-staged
-browser-staged:
-	@if [ ! -f "$(BROWSER_BIN)" ] && [ ! -f "$(BROWSER_BUILT)" ] && [ ! -f "$(BROWSER_CACHE)" ]; then \
-	  if [ "$(BROWSER_SKIP)" = "1" ]; then \
-	    echo "[browser] none of $(BROWSER_BIN) | $(BROWSER_BUILT) | $(BROWSER_CACHE) present; BROWSER_SKIP=1 - disk ships without the browser"; \
-	  else \
-	    echo "[browser] no cached WebProcess binary; building from the vendored source (cold = hours, warm = minutes; result cached in $(BROWSER_BUILT))..."; \
-	    $(BROWSER_BUILD_CMD); \
-	  fi; \
-	fi; \
-	if [ -f "$(BROWSER_BIN)" ]; then \
-	  $(OBJCOPY) -O binary "$(BROWSER_BIN)" obj/$(ARCH)/browser.bin && echo "[browser] $(BROWSER_BIN) -> obj/$(ARCH)/browser.bin"; \
-	elif [ -f "$(BROWSER_BUILT)" ]; then \
-	  mkdir -p obj/$(ARCH) && cp "$(BROWSER_BUILT)" obj/$(ARCH)/browser.bin && echo "[browser] $(BROWSER_BUILT) (vendored-source build) -> obj/$(ARCH)/browser.bin"; \
-	elif [ -f "$(BROWSER_CACHE)" ]; then \
-	  mkdir -p obj/$(ARCH) && $(XZ) -dc "$(BROWSER_CACHE)" > obj/$(ARCH)/browser.bin && echo "[browser] $(BROWSER_CACHE) (cache) -> obj/$(ARCH)/browser.bin"; \
-	elif [ "$(BROWSER_SKIP)" = "1" ]; then \
-	  rm -f obj/$(ARCH)/browser.bin; \
-	  echo "[browser] BROWSER_SKIP=1 - no browser staged"; \
-	else \
-	  echo "[browser] ERROR: still no WebProcess binary after the build - the disk would lack the browser"; \
-	  exit 1; \
-	fi
 
 # Ensure the in-OS LLVM toolchain staging exists (obj/selfhost/dist-staging
 # or the persistent third_party/llvm-21.1.8/dist-staging), building it when
@@ -278,25 +206,8 @@ tools-staged:
 	  echo "[tools] LLVM dist staging present"; \
 	fi
 
-# The browser rule above is the first rule in the file; without an explicit
-# default-goal it would make `make` (no args) run the WebKit build.  The
-# documented default target is `all` (kernel ELF), as it was before the
-# vendored-browser block moved above it (0cc0783).
+# The documented default target is `all` (kernel ELF).
 .DEFAULT_GOAL := all
-
-# Bundled browser font (DejaVu Sans).  The windowed HobbyOSFontManager text
-# backend is DEFAULT ON since FS-R2 (retired /USE-FONT; an empty ::/NO-FONT
-# marker opts out deterministically) and reads the face as /DEJAVU.TTF on the
-# guest disk.  Extraction is rebuildable from the committed, sha-pinned zip
-# (see third_party/fonts/README.md).
-BROWSER_FONT := third_party/fonts/dejavu-2.37/ttf/DejaVuSans.ttf
-$(BROWSER_FONT): third_party/fonts/dejavu-fonts-ttf-2.37.zip third_party/fonts/dejavu-2.37.sha256
-	@cd third_party/fonts && tmp=$$(mktemp -d) \
-	  && unzip -q dejavu-fonts-ttf-2.37.zip -d $$tmp \
-	  && rm -rf dejavu-2.37 \
-	  && mv $$tmp/dejavu-fonts-ttf-2.37 dejavu-2.37 \
-	  && rmdir $$tmp \
-	  && sha256sum -c dejavu-2.37.sha256
 
 # Include path for the X11 support library headers (src/user/x11/include),
 # added only to the rules that need it: the library and X11 apps.  Defined
@@ -508,25 +419,11 @@ else ifeq ($(MODE),pong_test)
 else ifeq ($(MODE),filedialog_test)
   CFLAGS += -DKERNEL_MODE_FILEDIALOG_TEST
   USER_CFLAGS += -DDESKTOP_TEST_AUTO_LAUNCH
-else ifeq ($(MODE),jsc)
-  # WK-1 M3 (draft 0003): WebKit jsc smoke — single-program boot.  The fork
-  # side assembles a minimal boot disk (kernel + JSC.BIN + SMOKE.JS only)
-  # and boots it; see the fork's HobbyOS/continuation/README.md for the
-  # runner (this tree stays self-contained — nothing here references the
-  # fork's build outputs).
-  CFLAGS += -DKERNEL_MODE_JSC
 else ifeq ($(MODE),bigload)
   # L8 x64-loadfix lane: single-v2-load repro for the 30 MB image kernel
   # page fault under KVM.  Boots ONLY BIG.BIN (a synthetic ~30 MB image)
   # through the v2 loader before the scheduler; used for the KVM repro.
   CFLAGS += -DKERNEL_MODE_BIGLOAD
-else ifeq ($(MODE),webproc)
-  # WK-3 (draft 0003): headless WebProcess single-program boot.  The fork
-  # side assembles the boot disk (kernel + WEBPROC.BIN + FIX01.HTM + probe
-  # files) and boots it; see the fork's HobbyOS/continuation/README.md
-  # WK-3 section (this tree stays self-contained -- nothing here
-  # references the fork's build outputs).
-  CFLAGS += -DKERNEL_MODE_WEBPROC
 else ifeq ($(MODE),selfhost)
   # Self-hosting (docs/selfhost/acceptance.md §5.2/5.3): single-program
   # boot that launches the in-OS acceptance build driver SELFHOST.BIN
@@ -845,8 +742,7 @@ SCHED_TEST_BIN = $(OBJ_DIR)/sched_test.bin
 PIPETEST_BIN = $(OBJ_DIR)/pipetest.bin
 NETTEST_BIN = $(OBJ_DIR)/nettest.bin
 # l8-netfix: on-device TX/console + RX-NUL repro and regression app
-# (src/user/netfix_test.c).  Booted in MODE=webproc as WEBPROC.BIN by the
-# lane harness; stays on disk.img for the wave as NETFIX.BIN (inert unless
+# (src/user/netfix_test.c).  Stays on disk.img as NETFIX.BIN (inert unless
 # a loader entry selects it).
 NETFIX_BIN = $(OBJ_DIR)/netfix.bin
 TIMEOUT_BIN = $(OBJ_DIR)/timeout.bin
@@ -3128,14 +3024,13 @@ disk.img: $(MAKE_BIN)
 $(TAR_BIN): .EXTRA_PREREQS += src/user/linker.ld
 disk.img: $(TAR_BIN)
 
-# [inos-build-kernel] `make run` completeness (2026-10-15): every disk
-# ships a browser and the in-OS build toolchain; each is built here when no
-# cached copy exists (rules above; see the completeness block near the
-# browser rules).
-disk.img: browser-staged tools-staged
+# [inos-build-kernel] `make run` completeness: every disk ships the in-OS
+# build toolchain; it is built here when no cached copy exists (rule above;
+# see the completeness block near the tools rules).
+disk.img: tools-staged
 
-# The browser's TLS trust store is a disk input, not a build artefact: if the
-# bundle is missing the disk must not be built silently-https-broken.
+# CA trust store for the guest TLS stack (curl/steam): a disk input, not a
+# build artefact; a missing bundle would leave https broken silently.
 disk.img: certs/cacert.pem
 
 # LibreOffice suite (`make run` completeness): build and stage all 7 apps into
@@ -3204,10 +3099,9 @@ else
 	mkdir -p $(ESP_STAGE)/EFI/BOOT $(ESP_STAGE)/boot $(ROOT_STAGE)/boot $(ROOT_STAGE)/_e2r_tmp
 endif
 	$(call STG_MKDIR,/home)
-	# CA roots for the browser's TLS stack (libcurl/mbedTLS): the driver pins
-	# /CERTS/CA.PEM (WebKit/WebProcess/hobbyos/WK5WindowDriver.cpp).  Without
-	# this every https:// navigation fails at certificate verification and the
-	# user sees the previous page with no explanation.
+	# CA roots for the guest TLS stack (libcurl/mbedTLS): consumers address
+	# /CERTS/CA.PEM (e.g. SSL_CERT_FILE in steamlaunch).  Without this bundle
+	# https fails at certificate verification.
 	$(call STG_MKDIR,/CERTS)
 	$(call STG_PUT,certs/cacert.pem,/CERTS/CA.PEM)
 	$(call STG_MKDIR,/nfs)
@@ -3313,16 +3207,6 @@ endif
 	$(call STG_PUT,$(TIMEOUT_BIN),/TIMEOUT.BIN)
 	$(call STG_PUT,$(NFSTEST_BIN),/NFSTEST.BIN)
 	$(call STG_PUT,$(DESKTOP_BIN),/DESKTOP.BIN)
-	@if [ -f obj/$(ARCH)/browser.bin ]; then \
-	  echo "browser: obj/$(ARCH)/browser.bin (resolved by the browser-staged completeness rule; installed as ::/BROWSER.BIN)"; \
-	  $(call STG_PUT,obj/$(ARCH)/browser.bin,/BROWSER.BIN); \
-	  $(call STG_PUT,tests/fixtures/browser/HOME.HTM,/HOME.HTM); \
-	  $(call STG_PUT,tests/fixtures/browser/TALL.HTM,/TALL.HTM); \
-	  [ -f "$(BROWSER_FONT)" ] || $(MAKE) --no-print-directory $(BROWSER_FONT); \
-	  $(call STG_PUT,$(BROWSER_FONT),/DEJAVU.TTF); \
-	else \
-	  echo "browser: no browser.bin resolved (BROWSER_SKIP) - Apps menu ships without browser"; \
-	fi
 	$(call STG_PUT,$(EDITOR_BIN),/EDITOR.BIN)
 	$(call STG_PUT,$(EDITOR_T_BIN),/EDITOR_T.BIN)
 	$(call STG_PUT,$(APPS_T_BIN),/APPS_T.BIN)
@@ -3798,18 +3682,6 @@ pong_test_run:
 
 filedialog_test_run:
 	$(MAKE) MODE=filedialog_test run
-
-# WK-1 M3 (draft 0003): build the kernel in jsc (single-program) mode.
-# Booting needs the fork-side minimal disk; see the fork's
-# HobbyOS/continuation/README.md for the full runner.
-jsc_run:
-	$(MAKE) MODE=jsc run
-
-# WK-3 (draft 0003): build the kernel in webproc (single-program) mode.
-# Booting needs the fork-side minimal disk; see the fork's
-# HobbyOS/continuation/README.md for the full runner.
-webproc_run:
-	$(MAKE) MODE=webproc run
 
 # Self-hosting (docs/selfhost/acceptance.md §5.2): MODE=selfhost boots the
 # in-OS acceptance build driver SELFHOST.BIN (no desktop) with stdout/stderr

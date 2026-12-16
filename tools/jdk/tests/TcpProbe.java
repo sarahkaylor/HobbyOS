@@ -5,7 +5,7 @@
  * 127.0.0.1 pair.  This probe goes out the virtio-net device, through QEMU's
  * slirp user-mode network, to an echo server the harness runs on the HOST at
  * 10.0.2.2 (the slirp alias for the host's loopback, the same address
- * tools/run_browser_accept.sh and tools/rw/nfs-export.sh use).  Nothing here
+ * tools/rw/nfs-export.sh use).  Nothing here
  * touches DNS or the internet: the address is a literal, the server is local,
  * so a green run says "TCP works" and not "the network happened to be up".
  *

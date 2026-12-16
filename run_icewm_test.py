@@ -224,8 +224,8 @@ class Serial:
 # ------------------------------------------------------- HBHOST (§9) ---
 # The generated /ICEWM/menu (src/user/x11sess/gen-icewm-menu.sh) puts
 # "Apps" first; on the 1920x1080 screen with the default theme its
-# submenu rows are 21 px apart starting at y=750 (BROWSER, CONSOLE, FILES,
-# CALC, XCALC, ...), the same order as desktop.c's pinned_apps[].
+# submenu rows are 21 px apart starting at y=750 (CONSOLE, FILES, CALC,
+# XCALC, ...), the same order as desktop.c's pinned_apps[].
 START_BTN = (25, H - 13)
 APPS_ROW = (60, 835)
 def apps_item_y(i):

@@ -1,7 +1,6 @@
 /*
  * NETFIX.BIN — on-device repro + regression app for the l8-netfix kernel
- * lane (browser.md §11, WK-4 entry).  Booted in MODE=webproc as WEBPROC.BIN
- * (single-program mode; the WebKit driver is NOT involved).
+ * lane (WK-4 entry).  Runs as a single program on the wave disk.
  *
  * The two kernel bugs this exercises:
  *

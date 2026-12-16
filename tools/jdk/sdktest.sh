@@ -46,7 +46,7 @@ record() { RESULT+=("$1|$2"); printf '   %-8s %-6s %s\n' "$1" "$2" "$3"; }
 # --- build -----------------------------------------------------------------
 if [ "$BUILD" = 1 ]; then
   say "build (ARCH=intel MODE=test)"
-  if ! TOOLS_SKIP=1 BROWSER_SKIP=1 make -j"$JOBS" ARCH=intel MODE=test \
+  if ! TOOLS_SKIP=1 make -j"$JOBS" ARCH=intel MODE=test \
         hobbyos.elf disk.img > obj/jdk/build.log 2>&1; then
     echo "BUILD FAILED -- tail of obj/jdk/build.log:"; tail -25 obj/jdk/build.log; exit 2
   fi

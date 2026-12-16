@@ -36,7 +36,7 @@ host. The amd64 half of the pool is the remaining build step.
 3. **`hobbyos-ldso` is a packaging trap on `ARCH=intel`**: `Makefile:3551-3555`
    overwrites 44 static binaries with `DYN/*.BIN` (`PT_INTERP /LDHOBBY.SO`,
    `DT_NEEDED [LIBC.SO]`). Measured on the arm64 build: `WC.BIN`, `PONG.BIN`,
-   `browser.bin`, `doom.bin` are flat/static (no `PT_INTERP`), so the arm64
+   `doom.bin` are flat/static (no `PT_INTERP`), so the arm64
    manifests are correct as built — the amd64 set must either ship `hobbyos-ldso`
    as a dependency or be built from the non-DYN targets. `docs/pkg-inventory.md` §edges.
 4. **Desktop `/APPS` entries are untested on a framebuffer** — the scan
@@ -258,7 +258,6 @@ Representative, dependency-bearing, and each one exercises a different packaging
 | `doom` / `freedoom-wad` | split app+data | `DOOM.BIN` / `DOOM1.WAD` | `doom: freedoom-wad \| doom-wad` |
 | `hobbyos-gnu-tools` | native CLI bundle | `WC/HEAD/TAIL/CUT/TR/PASTE/FOLD/NL/COMM/TSORT.BIN` → `/` | `hobbyos-base` |
 | `hobbyos-xcompat` | Linux-ABI libs, `amd64` | `libX11.so.6`, `libGL.so.1`, six X-ext stubs | `libc6 (>= 2.31)` |
-| `hobbyos-browser` | native, large | `BROWSER.BIN` (+ optional WebKit payload pkg) | `hobbyos-base`, `hobbyos-gui` |
 
 Inventory lane expands this to *every* optional program/library in the tree
 (`docs/pkg-inventory.md` + `tools/pkg/pkgs/*.toml`), with the rule: a package exists

@@ -93,7 +93,7 @@ log "  work: $WORK"
 # ---------------------------------------------------------------- 1. build ---
 if [ "$DO_BUILD" = 1 ]; then
   log "=== 1. build installed HobbyOS disk (MODE=test, DESKTOP=icewm, apt stack) ==="
-  if ! make -j8 ARCH=arm MODE=test DESKTOP=icewm TOOLS_SKIP=1 BROWSER_SKIP=1 X11_JOBS=1 \
+  if ! make -j8 ARCH=arm MODE=test DESKTOP=icewm TOOLS_SKIP=1 X11_JOBS=1 \
         APT_STACK=1 APT_REPO_URL="$ARCHIVE" KERNEL_RELEASE=6.1-hobbyos-1 disk.img \
         > "$WORK/build-v1.log" 2>&1; then
     tail -30 "$WORK/build-v1.log" | tee -a "$GATELOG"
@@ -109,7 +109,7 @@ if [ "$DO_BUILD" = 1 ]; then
   rm -rf "$WORK/esp"; cp -R "$ROOT/obj/arm/esp_stage" "$WORK/esp"
 
   log "=== 2. rebuild v2 kernel (KERNEL_RELEASE=6.1-hobbyos-2) ==="
-  if ! make -j8 ARCH=arm MODE=test DESKTOP=icewm TOOLS_SKIP=1 BROWSER_SKIP=1 X11_JOBS=1 \
+  if ! make -j8 ARCH=arm MODE=test DESKTOP=icewm TOOLS_SKIP=1 X11_JOBS=1 \
         KERNEL_RELEASE=6.1-hobbyos-2 hobbyos.elf > "$WORK/build-v2-kernel.log" 2>&1; then
     tail -30 "$WORK/build-v2-kernel.log" | tee -a "$GATELOG"
     die "v2 kernel build failed"

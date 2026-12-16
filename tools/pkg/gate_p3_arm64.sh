@@ -84,7 +84,7 @@ ZSTD="$(command -v zstd || echo /opt/homebrew/bin/zstd)"
 
 log "=== 1. build ==="
 if [ "$DO_BUILD" = 1 ]; then
-  if ! make -j8 ARCH=arm MODE=test TOOLS_SKIP=1 BROWSER_SKIP=1 X11_JOBS=1 \
+  if ! make -j8 ARCH=arm MODE=test TOOLS_SKIP=1 X11_JOBS=1 \
         hobbyos.elf > "$WORK/build.log" 2>&1; then
     tail -20 "$WORK/build.log" | tee -a "$GATELOG"
     die "build failed"

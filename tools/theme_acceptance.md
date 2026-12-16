@@ -106,17 +106,6 @@ PATH="/home/sarah/.hermes/cache/scratch/fs-shims/verify:$PATH" \
 #   broad-pkill internally; the shim above is mandatory on the shared host.
 ```
 
-## (e) Browser receipt (Lane B) — x64-KVM path
-
-- Lane B owns the browser chrome: `HobbyOS/docs/browser/ui-chrome.md`
-  (WK5Chrome.h mirrors this palette), and its on-device receipt:
-  - runner `wd_x64_runner.py` (boots KVM q35, F1-menu-launches the browser,
-    waits for `[WIN] frame`):
-    `python3 wd_x64_runner.py --disk ... --outdir /home/sarah/hobbyos-theme/evidence/browser-light --tag theme-light`
-  - report: `HobbyOS/continuation/ui-theme/REPORT.md`
-- The browser path is x64-KVM on this host; it is a **separate lane** — the
-  light-mode receipt above only proves the ARM desktop/editor surface.
-
 ## Evidence & git policy
 
 - PPMs and logs stay OUT of git under `/home/sarah/hobbyos-theme/evidence/`

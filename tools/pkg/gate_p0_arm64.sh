@@ -128,7 +128,7 @@ fi
 if [ "$DO_BUILD" = "1" ]; then
   JOBS="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
   say "=== 1. building HobbyOS ARCH=arm MODE=test (-j$JOBS) ==="
-  if ! make -j"$JOBS" ARCH=arm MODE=test TOOLS_SKIP=1 BROWSER_SKIP=1 hobbyos.elf \
+  if ! make -j"$JOBS" ARCH=arm MODE=test TOOLS_SKIP=1 hobbyos.elf \
         > "$WORK/build.log" 2>&1; then
     tail -25 "$WORK/build.log" >&2
     die "kernel build failed (see $WORK/build.log)"

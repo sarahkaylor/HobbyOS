@@ -58,7 +58,7 @@ percent between arches; none of the size classes change.
 | … optional programs (in a package) | 87 |
 | … core programs (not packaged) | 3 |
 | … tests / probes / smoke binaries (excluded) | 83 |
-| Further optional payload artefacts that are not `*_BIN` (X stack, toolchain, DSOs, browser, SRC.TAR) | 21 |
+| Further optional payload artefacts that are not `*_BIN` (X stack, toolchain, DSOs, SRC.TAR) | 20 |
 | Program/artefact rows in table A | 111 (3 core + 108 optional) |
 | Proposed packages | 38 |
 | File entries across those packages | 154 |
@@ -72,13 +72,11 @@ Two numbers worth reading twice:
 * The optional payload adds up to **3.77 GiB**, but four items — Steam (2.2 GB
   installed), RimWorld (806 MB), Chrome (286 MiB), Proton (202 MiB) — are external payloads that no
   HobbyOS package builds or owns. Excluding those, the *shipped-in-tree* optional set is
-  **507.4 MiB**, of which the WebKit browser (100.3 MiB) and the LLVM toolchain
-  (167.4 MiB) are more than half.
+  **407.1 MiB**, of which the LLVM toolchain (167.4 MiB) is more than a third.
 * The **1 MiB flat-loader ceiling** (`MAX_PROGRAM_SIZE 0x100000`, `src/include/process.h:126`) is
   the single most important packaging constraint. 83 of the 87 optional `.BIN`
   programs are built here; 76 fit under the cap and the 7 exceptions are exactly
-  the LibreOffice apps (2.2–3.0 MiB). The browser (99.4 MiB) is far over it too. Anything above
-  the cap only loads
+  the LibreOffice apps (2.2–3.0 MiB). Anything above the cap only loads
   through the address-space path (`USER_IMG_SIZE` = 128 MiB, `src/include/vm.h:45`).
 
 ---
@@ -103,7 +101,6 @@ two differ for `/APPS` and `/GAMES` (see §8).
 |---|---|---|---|---|---|---|
 | `DOOM.BIN` | GUI | `src/user/doom/doom.c` | `/DOOM.BIN` | doom | 918 KiB | Makefile:1035,3442 |
 | `DOOML.BIN` | CLI | `src/user/doomlaunch.c` | `/DOOML.BIN` | doom-linux | 68 KiB | Makefile:899,3443 |
-| `BROWSER.BIN` | GUI | `third_party/webkit-hobbyos (WebProcess)` | `/BROWSER.BIN` | hobbyos-browser | 99.4 MiB | Makefile:154-172,3283-3285 |
 | `MAKE.BIN` | CLI | `src/user/make/main.c (+ ~40 TUs)` | `/MAKE.BIN` | hobbyos-build-tools | 321 KiB | Makefile:954,3362 |
 | `MCOPY.BIN` | CLI | `src/user/mtools/mtools_port.c (+ engine)` | `/TOOLS/MCOPY.BIN` | hobbyos-build-tools | 197 KiB | Makefile:964,3478 |
 | `MDEL.BIN` | CLI | `src/user/mtools/mtools_port.c (+ engine)` | `/TOOLS/MDEL.BIN` | hobbyos-build-tools | 197 KiB | Makefile:965,3479 |
@@ -231,7 +228,7 @@ Notes on individual rows:
 ## 4. Table B — package decomposition
 
 Grouping rules applied (plan §2.2/§2.4 plus §7): bundle the GNU textutils; bundle small desktop
-apps that share the GUI toolkit; split game engines from large data; keep the browser and the LLVM
+apps that share the GUI toolkit; split game engines from large data; keep the LLVM
 toolchain in the `hobbyos` component because of size; put runtime/platform pieces in `main` so a
 minimal system can live on `main` alone.
 
@@ -267,7 +264,6 @@ Size classes: **S** < 1 MiB, **M** 1–10 MiB, **L** 10–100 MiB, **XL** ≥ 10
 | **sqlite** | (no payload) | both | — | main | ? | unbuilt | — | static only — nothing to install |
 | **debian13-rootfs** | a whole Debian 13 userland (432 dpkg packages) built by tools/chrome/mk_debian13_rootfs.sh | both | — | hobbyos | ? | unbuilt | — | not ours; 432 packages, own dpkg DB |
 | **google-chrome** | chrome, chrome-sandbox, google-chrome | both | debian13-rootfs, hobbyos-x11 | hobbyos | XL | 286.0 MiB | documented | not ours; chrome-sandbox 04755 needs ext2 |
-| **hobbyos-browser** | BROWSER.BIN, DEJAVU.TTF, CA.PEM | both | hobbyos-base, hobbyos-gui | hobbyos | XL | 100.3 MiB | measured | 100 MB → AS path; CA bundle otherwise https fails |
 | **hobbyos-jdk** | JDK, modules | intel | hobbyos-glibc231 | hobbyos | ? | unbuilt | — | 140 MiB jimage needs VM_OBJ_MAX_BYTES raised |
 | **hobbyos-libreoffice** | SOFFICE.BIN, SWRITER.BIN, SCALC.BIN, SIMPRESS.BIN, SDRAW.BIN, SMATH.BIN, +1 more | both | hobbyos-base, hobbyos-x11 | hobbyos | L | 17.4 MiB | measured | >1 MiB flat cap → AS path; LO_ON_DISK gate |
 | **hobbyos-parole** | PAROLE.BIN | both | hobbyos-base, hobbyos-x11, hobbyos-gtk | hobbyos | L | 42.7 MiB | measured | obj copy never made; 42.7 MB static |
@@ -304,26 +300,25 @@ payload of their own):
 | 3 | **google-chrome** | 286.0 MiB | XL | hobbyos | documented |
 | 4 | **steam-proton** | 202.0 MiB | XL | hobbyos | documented |
 | 5 | **hobbyos-toolchain-llvm** | 167.4 MiB | XL | hobbyos | measured |
-| 6 | **hobbyos-browser** | 100.3 MiB | XL | hobbyos | measured |
-| 7 | **hobbyos-selfhost-src** | 57.0 MiB | L | hobbyos | measured |
-| 8 | **hobbyos-parole** | 42.7 MiB | L | hobbyos | measured |
-| 9 | **hobbyos-mesa** | 38.1 MiB | L | main | documented |
-| 10 | **freedoom-wad** | 27.5 MiB | L | main | measured |
-| 11 | **hobbyos-x11** | 23.3 MiB | L | main | partial |
-| 12 | **hobbyos-vlc** | 22.5 MiB | L | hobbyos | measured |
-| 13 | **hobbyos-libreoffice** | 17.4 MiB | L | hobbyos | measured |
-| 14 | **hobbyos-gnu-tools** | 2.2 MiB | M | main | measured |
-| 15 | **hobbyos-build-tools** | 1.4 MiB | M | main | measured |
-| 16 | **hobbyos-shell-utils** | 1.2 MiB | M | main | measured |
-| 17 | **hobbyos-desktop-apps** | 1.2 MiB | M | main | measured |
-| 18 | **hobbyos-installer** | 1020 KiB | S | main | measured |
-| 19 | **doom** | 918 KiB | S | main | measured |
-| 20 | **hobbyos-fsck** | 654 KiB | S | main | measured |
+| 6 | **hobbyos-selfhost-src** | 57.0 MiB | L | hobbyos | measured |
+| 7 | **hobbyos-parole** | 42.7 MiB | L | hobbyos | measured |
+| 8 | **hobbyos-mesa** | 38.1 MiB | L | main | documented |
+| 9 | **freedoom-wad** | 27.5 MiB | L | main | measured |
+| 10 | **hobbyos-x11** | 23.3 MiB | L | main | partial |
+| 11 | **hobbyos-vlc** | 22.5 MiB | L | hobbyos | measured |
+| 12 | **hobbyos-libreoffice** | 17.4 MiB | L | hobbyos | measured |
+| 13 | **hobbyos-gnu-tools** | 2.2 MiB | M | main | measured |
+| 14 | **hobbyos-build-tools** | 1.4 MiB | M | main | measured |
+| 15 | **hobbyos-shell-utils** | 1.2 MiB | M | main | measured |
+| 16 | **hobbyos-desktop-apps** | 1.2 MiB | M | main | measured |
+| 17 | **hobbyos-installer** | 1020 KiB | S | main | measured |
+| 18 | **doom** | 918 KiB | S | main | measured |
+| 19 | **hobbyos-fsck** | 654 KiB | S | main | measured |
 
 The shape of this list is the whole argument for the two-component split: four of the top five are
 external payloads no HobbyOS package builds (Steam, RimWorld, Chrome, Proton), the fifth is the
 LLVM toolchain, and the first `main` entry is Mesa at 38.1 MiB. Everything above the 2 MiB line
-is an external payload, a developer toolchain, an office/media suite, the browser, or the X11
+is an external payload, a developer toolchain, an office/media suite, or the X11
 desktop stack — the packages a minimal `DESKTOP=hobby` shell+desktop needs are all under 2 MiB.
 
 ---
@@ -340,7 +335,7 @@ must come from `DT_NEEDED` (or, when unbuilt, from the stage script that supplie
 | edge | why it is real | evidence |
 |---|---|---|
 | everything → `hobbyos-base` | the runtime marker; plan §2.4 makes it mandatory | `docs/pkg-repo-plan.md:105-112` |
-| GUI apps/games/browser → `hobbyos-gui` | they create windows via `wm_create`/`wm_*` and link `user_graphics.o` + `user_window.o` | `Makefile:1818,1839,2077`; `src/user/graphics/window.c` |
+| GUI apps/games → `hobbyos-gui` | they create windows via `wm_create`/`wm_*` and link `user_graphics.o` + `user_window.o` | `Makefile:1818,1839,2077`; `src/user/graphics/window.c` |
 | `hobbyos-x11-apps` → `hobbyos-x11` | they are X clients: they need a server to `XOpenDisplay` | `src/user/x11/xlib_display.c`; `Makefile:2647-2688` |
 | `hobbyos-gtk`/`parole`/`vlc`/`libreoffice` → `hobbyos-x11` | same: static X11 clients, launched under the IceWM session | `Makefile:2057-2080,2116-2130,2132-2148,2870-2945` |
 | `hobbyos-parole` → `hobbyos-gtk` | Parole links the GTK3 stage (`GTK_STAMP` is a prerequisite) | `Makefile:2120-2126` |
@@ -493,7 +488,7 @@ These are the places where a technically-correct `.deb` still produces a broken 
 | `SH.BIN`, `DESKTOP.BIN`, `CONSOLE.BIN` | required to reach a shell/desktop — the plan's own rule | `src/kernel/main.c:687,1343,1353`; `src/user/desktop.c:936` |
 | `libc.a`, `libcxx.a`, `crt0.o` | static link inputs, compiled into every `.BIN`; shipping them as a package would imply a dev sysroot this tree does not stage | `Makefile:1554`; every `$(LD) … $(OBJ_DIR)/libc.a` rule |
 | `/TERMINFO/h/hbterm` | staged by the base recipe for **every** disk when the X11 stage exists, so it is base-image content, not a package's | `Makefile:3413-3419` |
-| `/CERTS/CA.PEM` | packaged with the browser (it is *its* TLS trust store), but it is staged unconditionally today | `Makefile:3176-3181` |
+| `/CERTS/CA.PEM` | TLS trust store staged on every disk (curl/steam) | `Makefile:3176-3181` |
 | 83 test / probe / smoke binaries | they exist to prove the OS, not to be used; the task excludes `*_test`/`*_T`/`*_t`. Includes `BIG.BIN` (28.8 MiB of test payload), `CXX_T.BIN` (627 KiB), `SQLTEST.BIN` (757 KiB), `TORTURE.BIN`, `STRESS.BIN` and every `*TEST.BIN` | table A's excluded set; `Makefile:3269-3431` |
 | `MONITOR_TEST.BIN`, `APPS_T.BIN`, `EDITOR_T.BIN`, `PONG_T.BIN`, `DIALOG_T.BIN`, `FILEDIAL.BIN` | GUI acceptance harnesses that are also staged on every disk. They are tests even though they look like apps | `Makefile:3295-3298,3513` |
 | Debian 13 rootfs (432 packages) | it *is* the Linux-ABI base, built by `tools/chrome/mk_debian13_rootfs.sh`; re-packaging it would duplicate `dpkg`'s own database. Recorded in the JSON as the `debian13-rootfs` node so Chrome's edge is not dangling | `docs/pkg-repo-plan.md:24-26`; `docs/chrome-plan.md:22` |

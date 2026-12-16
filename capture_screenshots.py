@@ -7,7 +7,6 @@ desktop:
 
   icewm-desktop     FILES + CONSOLE (with real command output) + SYSMON +
                     CLOCK + the X11 xeyes arranged on the IceWM desktop
-  icewm-browser     the WebKit browser on a live Wikipedia article (HTTPS)
   icewm-games       PONG, STARDUST and XNIBBLER running in IceWM windows
   icewm-apps-menu   the start menu with the Apps submenu open
   icewm-games-menu  the start menu with the Games submenu open
@@ -20,7 +19,6 @@ dragged into place by its title bar, so the layout does not depend on IceWM's
 placement policy. Nothing is asserted: the operator picks the frames.
 
     python3 capture_screenshots.py                  # all scenes -> docs/screenshots
-    python3 capture_screenshots.py --only browser    # one scene
     python3 capture_screenshots.py --out /tmp/shots  # somewhere else
 
 Requires a built `disk.img` with the IceWM desktop:
@@ -55,7 +53,7 @@ APPS_ROW = (60, 836)
 GAMES_ROW = (60, 857)
 APPS_Y0, GAMES_Y0, ROW_H = 750, 857, 21
 
-APPS = ["BROWSER", "CONSOLE", "FILES", "CALC", "XCALC", "ANTFARM", "XEYES",
+APPS = ["CONSOLE", "FILES", "CALC", "XCALC", "ANTFARM", "XEYES",
         "CLOCK", "SYSMON", "HEX", "TASKS", "FIND", "DIFF", "NOTES", "NANO", "UNIT"]
 GAMES = ["PONG", "MILLIPED", "DOOM", "STARDUST", "XNIBBLER", "NES"]
 
@@ -405,7 +403,7 @@ class Session:
         mark = f"[HBHOST] {name}.BIN pid="
         if self.wait_serial(mark, wait_s, start) < 0 and mark not in self.serial():
             raise RuntimeError(f"{name} did not start from the start menu")
-        time.sleep(10 if name == "BROWSER" else 6)
+        time.sleep(6)
         self.qmp.move(*NEUTRAL)
         time.sleep(0.6)
         after = os.path.join(self.work, "after-launch.ppm")
@@ -491,25 +489,6 @@ def scene_desktop(s, png_dir):
     return s.shot("icewm-desktop", png_dir)[1]
 
 
-def scene_browser(s, png_dir):
-    """The WebKit browser on a live Wikipedia article."""
-    rect = s.launch("BROWSER", wait_s=120)
-    s.place(rect, 0, 0)
-    time.sleep(2)
-    s.qmp.click(900, 82)          # address bar
-    time.sleep(1)
-    s.qmp.key("ctrl+a")
-    type_text(s.qmp, "https://en.wikipedia.org/wiki/Hobbyist_operating_system")
-    s.qmp.key("ret")
-    start = len(s.serial())
-    if s.wait_serial("[WIN] load-ok", 180, start) < 0:
-        raise RuntimeError("Wikipedia did not load (see serial.log)")
-    time.sleep(15)                # CSS + subresources
-    s.qmp.move(*NEUTRAL)
-    time.sleep(0.5)
-    return s.shot("icewm-browser", png_dir)[1]
-
-
 def scene_games(s, png_dir):
     """PONG, STARDUST and XNIBBLER side by side."""
     pong = s.launch("PONG")
@@ -577,7 +556,6 @@ def scene_x11(s, png_dir):
 
 SCENES = {
     "desktop": scene_desktop,
-    "browser": scene_browser,
     "games": scene_games,
     "apps-menu": scene_apps_menu,
     "games-menu": scene_games_menu,

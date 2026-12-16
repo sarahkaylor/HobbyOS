@@ -1085,38 +1085,6 @@
     "notes": "Seven LibreOffice-class apps sharing one engine + the X11 client libs (src/user/libreoffice/*/*_main.c, LO_CORE_OBJS; Makefile:2870-2945). Sizes obj/arm/*.bin, total 18,258,088 B. Staged as /SOFFICE.BIN ... /SBASE.BIN only when LO_ON_DISK is non-empty (Makefile:3117-3120,3340-3348), i.e. when an X client prefix exists. Each binary is 2.3-3.1 MB, above the 1 MiB flat cap, so they already ride the address-space path (USER_IMG_SIZE, src/include/vm.h:45)."
   },
   {
-    "package": "hobbyos-browser",
-    "kind": "native-flat",
-    "arch": "both",
-    "component": "hobbyos",
-    "depends": [
-      "hobbyos-base",
-      "hobbyos-gui"
-    ],
-    "files": [
-      {
-        "src": "$OBJ_DIR/browser.bin",
-        "dest": "/BROWSER.BIN",
-        "mode": "0755",
-        "bytes": 104250192
-      },
-      {
-        "src": "third_party/fonts/dejavu-2.37/ttf/DejaVuSans.ttf",
-        "dest": "/DEJAVU.TTF",
-        "mode": "0644",
-        "bytes": 757076
-      },
-      {
-        "src": "certs/cacert.pem",
-        "dest": "/CERTS/CA.PEM",
-        "mode": "0644",
-        "bytes": 214409
-      }
-    ],
-    "approx_bytes": 105221677,
-    "notes": "WebKit WebProcess flat image from the vendored fork (third_party/webkit-hobbyos; Makefile:154-172). 104,250,192 B measured at obj/arm/browser.bin \u2014 >100 MiB, which is exactly why plan \u00a72.2 keeps it in the hobbyos component (docs/pkg-repo-plan.md:75-76,219). Staged with its font and CA bundle at Makefile:3283-3292; without /CERTS/CA.PEM every https navigation fails silently (Makefile:3176-3180). It can only load through the address-space path (128 MiB USER_IMG_SIZE, src/include/vm.h:45), never the 1 MiB legacy loader."
-  },
-  {
     "package": "hobbyos-xcompat",
     "kind": "library",
     "arch": "intel",

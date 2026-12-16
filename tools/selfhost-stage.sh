@@ -85,7 +85,7 @@
 set -u
 
 # GNU stat -c%s vs BSD/macOS stat -f%z (same helper as third_party/icu-78.3
-# build-host.sh and third_party/webkit-hobbyos/build.sh).
+# build-host.sh).
 size_of() { if [ "$(uname -s)" = "Darwin" ]; then stat -f%z "$1"; else stat -c%s "$1"; fi; }
 
 # The Makefile hardcodes the Homebrew LLVM bin dir on macOS (CC/OBJCOPY/AR
@@ -135,8 +135,8 @@ LIBCXX_INC="${LIBCXX_INC_DIR:-third_party/libcxx-21.1.8/src/llvm-project-21.1.8.
 # every TU the S0..S3 in-OS path compiles is C — check/kernel are C+asm, and
 # the acceptance user set (HELLO SH LS CAT) plus DESKTOP (C, src/user/
 # desktop.c, built with USER_CFLAGS) never touch the libcxx include tree;
-# only CXX_LIBCXX_USER_FLAGS programs outside the acceptance set (browser/
-# ICU/libcxx tiers) would.  Re-enable with STAGE_LIBCXX=1 when a C++ TU
+# only CXX_LIBCXX_USER_FLAGS programs outside the acceptance set (ICU/
+# libcxx tiers) would.  Re-enable with STAGE_LIBCXX=1 when a C++ TU
 # enters the in-OS user set (then both modes stage the subset below).
 STAGE_LIBCXX="${STAGE_LIBCXX:-0}"
 # [v3] Sources for the /TOOLS toolchain staging (--tools): the wave-2 LLVM
@@ -569,7 +569,7 @@ stage_src() {
 
   # User set — the 5 acceptance TUs + user linker script + the driver dir
   # (SELFHOST.RUN/selfhost.c/SELFHOST.SH).  Explicit files, NOT the whole
-  # 10.5 MiB src/user (browser/python tiers are not build-required).
+  # 10.5 MiB src/user (other tiers are not build-required).
   mmkdir_p "::/SRC/src/user" || fail "mmkdir_p ::/SRC/src/user"
   for f in hello.c sh.c sh_aux.c ls.c cat.c linker.ld; do
     mcopy -o -i "$IMAGE" "src/user/$f" "::/SRC/src/user/$f" || fail "mcopy src/user/$f"
