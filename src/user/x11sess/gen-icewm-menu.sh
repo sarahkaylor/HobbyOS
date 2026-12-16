@@ -74,6 +74,27 @@ has_rtx_cp() {
   return 1
 }
 
+# Linux-ABI app installers/launchers: the Chrome and Steam installer scripts
+# and their IceWM launchers are staged under /usr/local/bin on non-FAT rootfs
+# trees (Makefile disk.img, mkusb.py, Debian 13 rootfs builders).  Emit the
+# Start-menu entries whenever the script/launcher exists on THIS rootfs.
+emit_linux_app_entries() {
+  [ -d "$DISK" ] || return 0
+  if [ -f "$DISK/usr/local/bin/hobbyos-launch-chrome" ] || [ -f "$DISK/usr/bin/google-chrome-stable" ]; then
+    echo 'prog "Google Chrome" app /usr/local/bin/hobbyos-launch-chrome'
+  fi
+  if [ -f "$DISK/usr/local/bin/hobbyos-install-chrome" ]; then
+    echo 'prog "Install Google Chrome" app /usr/local/bin/hobbyos-install-chrome'
+  fi
+  if [ -f "$DISK/usr/local/bin/hobbyos-launch-steam" ] || [ -f "$DISK/usr/bin/steam" ]; then
+    echo 'prog "Steam" app /usr/local/bin/hobbyos-launch-steam'
+  fi
+  if [ -f "$DISK/usr/local/bin/hobbyos-install-steam" ]; then
+    echo 'prog "Install Steam" app /usr/local/bin/hobbyos-install-steam'
+  fi
+  return 0
+}
+
 M="$OUT/menu"
 {
   echo "# /ICEWM/menu -- GENERATED at disk-build time by src/user/x11sess/gen-icewm-menu.sh"
@@ -148,9 +169,7 @@ M="$OUT/menu"
   echo 'separator'
   on_disk XEYESR.BIN && echo 'prog "XEyes (X11)" xload XEYESR.BIN'
   on_disk XCALCR.BIN && echo 'prog "XCalc (X11)" app XCALCR.BIN'
-  if [ -d "$DISK" ] && { [ -x "$DISK/usr/local/bin/hobbyos-launch-chrome" ] || [ -x "$DISK/usr/bin/google-chrome-stable" ]; }; then
-    echo 'prog "Google Chrome" app /usr/local/bin/hobbyos-launch-chrome'
-  fi
+  emit_linux_app_entries
   echo 'separator'
   echo 'menufile "Tool bar" folder toolbar'
 } > "$M"
@@ -176,9 +195,7 @@ T="$OUT/toolbar"
   done
   on_disk XFILES.BIN && echo 'prog "Files (X11)" folder XFILES.BIN'
   on_disk SOFFICE.BIN && echo 'prog "LibreOffice" libreoffice SOFFICE.BIN'
-  if [ -d "$DISK" ] && { [ -x "$DISK/usr/local/bin/hobbyos-launch-chrome" ] || [ -x "$DISK/usr/bin/google-chrome-stable" ]; }; then
-    echo 'prog "Google Chrome" app /usr/local/bin/hobbyos-launch-chrome'
-  fi
+  emit_linux_app_entries
   on_disk XEYESR.BIN && echo 'prog "XEyes" xload XEYESR.BIN'
   on_disk XCALCR.BIN && echo 'prog "XCalc" app XCALCR.BIN'
 } > "$T"

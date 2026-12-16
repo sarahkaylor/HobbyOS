@@ -103,6 +103,8 @@ DESKTOP_SERVICE_PKGS=(
   pulseaudio pulseaudio-utils alsa-utils libasound2-plugins
   dunst libnotify-bin
   cups cups-client
+  # terminal + dialog used by the Start-menu app installers (Chrome/Steam)
+  xterm zenity
 )
 
 CHROME_RUNTIME_PKGS=(
@@ -508,6 +510,15 @@ CHROME_BIN="/usr/bin/google-chrome-stable"
 exec /usr/local/bin/hobbyos-run-as-hobby "$CHROME_BIN" "$@"
 EOF
   chmod 0755 "$root/usr/local/bin/hobbyos-launch-chrome"
+
+  # 10c-bis. App installer scripts: IceWM Start-menu launchers
+  # ("Install Google Chrome" / "Install Steam") shipped on the USB image.
+  cp -f "$REPO_ROOT/src/user/installers/hobbyos-install-chrome" "$root/usr/local/bin/hobbyos-install-chrome"
+  chmod 0755 "$root/usr/local/bin/hobbyos-install-chrome"
+  cp -f "$REPO_ROOT/src/user/installers/hobbyos-install-steam" "$root/usr/local/bin/hobbyos-install-steam"
+  chmod 0755 "$root/usr/local/bin/hobbyos-install-steam"
+  cp -f "$REPO_ROOT/src/user/installers/hobbyos-launch-steam" "$root/usr/local/bin/hobbyos-launch-steam"
+  chmod 0755 "$root/usr/local/bin/hobbyos-launch-steam"
 
   # 10d. Stage HobbyOS Remote Desktop (hbrdpd) into /opt/hbrdp when provided or auto-detected
   local hbrdp_bin_src="" hbrdp_www_src="" hbrdp_certs_src="" hbrdp_auth_src="" hbrdp_explicit=0
@@ -951,7 +962,7 @@ verify_ext2_image() {
     echo "mk_debian13_rootfs: FATAL /dev/fd is not a symlink in ext2 image" >&2
     exit 1
   fi
-  for must in /etc/apt/apt.conf.d/50unattended-upgrades /usr/local/sbin/hobbyos-chrome-autoupdate /usr/local/libexec/hobbyos-session-services.sh /usr/local/bin/hobbyos-run-as-hobby /usr/local/bin/hobbyos-launch-chrome /etc/fonts/local.conf /dev/shm /etc/sudoers.d/hobby; do
+  for must in /etc/apt/apt.conf.d/50unattended-upgrades /usr/local/sbin/hobbyos-chrome-autoupdate /usr/local/libexec/hobbyos-session-services.sh /usr/local/bin/hobbyos-run-as-hobby /usr/local/bin/hobbyos-launch-chrome /usr/local/bin/hobbyos-launch-steam /usr/local/bin/hobbyos-install-chrome /usr/local/bin/hobbyos-install-steam /usr/bin/xterm /etc/fonts/local.conf /dev/shm /etc/sudoers.d/hobby; do
     debugfs -R "stat $must" "$img" 2>&1 | grep -q 'Inode:' || {
       echo "mk_debian13_rootfs: FATAL missing $must in ext2 image" >&2
       exit 1

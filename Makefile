@@ -3008,7 +3008,14 @@ endif
 # The DESKTOP knob's disk/kernel wiring.  The stamp prerequisites change no
 # file on the hobby disk; the icewm ones only exist under DESKTOP=icewm.
 $(OBJ_DIR)/main.o: $(DESKTOP_FILE)
-disk.img: $(DESKTOP_FILE)
+# Linux-ABI Chrome/Steam installer scripts + IceWM launchers.  The disk.img
+# recipe stages them into $(ROOT_STAGE)/usr/local/bin BEFORE stage-disk.sh so
+# gen-icewm-menu.sh emits their IceWM Start-menu entries on this rootfs.
+APP_INSTALLER_SCRIPTS = src/user/installers/hobbyos-install-chrome \
+                        src/user/installers/hobbyos-install-steam \
+                        src/user/installers/hobbyos-launch-chrome \
+                        src/user/installers/hobbyos-launch-steam
+disk.img: $(DESKTOP_FILE) $(APP_INSTALLER_SCRIPTS)
 ifeq ($(DESKTOP),icewm)
 disk.img: $(XSESSION_BIN) x11-staged
 endif
@@ -3470,6 +3477,18 @@ endif
 	  b=$$(basename "$$f" | tr 'a-z' 'A-Z'); \
 	  $(call STG_PUT_O,"$$f",/$$b); \
 	done
+ifneq ($(ROOT_FS),fat16)
+	# Linux-ABI app installer scripts + IceWM launchers (Chrome/Steam).
+	# Staged BEFORE stage-disk.sh so gen-icewm-menu.sh sees them on this
+	# rootfs tree and emits the "Install Google Chrome" / "Install Steam"
+	# Start-menu entries (menu + toolbar).  Also carried by usb-image via
+	# --root-dir $(ROOT_STAGE) and re-injected by tools/mkusb.py.
+	@mkdir -p $(ROOT_STAGE)/usr/local/bin
+	@for s in $(APP_INSTALLER_SCRIPTS); do \
+	  cp -f "$$s" "$(ROOT_STAGE)/usr/local/bin/$$(basename "$$s")" && \
+	  chmod 0755 "$(ROOT_STAGE)/usr/local/bin/$$(basename "$$s")" || exit 1; \
+	done
+endif
 ifeq ($(DESKTOP),icewm)
 	# icewm.md §4.3/§4.4: X binaries + data tree + XSESSION.BIN (DESKTOP=icewm only).
 	sh src/user/x11sess/stage-disk.sh $(STG_ROOT_TARGET) "$(X11_BUILD_DIR)" $(XSESSION_BIN) "$(MCOPY)" "$(MMD)"
@@ -4035,6 +4054,7 @@ installer_host_test: $(BLKDEV_TEST) $(INSTALL_ENGINE_TEST) $(TUI_HOST_TEST)
 	./$(BLKDEV_TEST)
 	PATH="/opt/homebrew/opt/e2fsprogs/sbin:/opt/homebrew/sbin:$(PATH)" ./$(INSTALL_ENGINE_TEST)
 	./$(TUI_HOST_TEST)
+	python3 tools/test_app_installers.py
 
 USB_SLIM ?= 1
 USB_SLIM_ARG := $(if $(filter 1,$(USB_SLIM)),--slim,)

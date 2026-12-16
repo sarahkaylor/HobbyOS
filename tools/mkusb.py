@@ -32,6 +32,15 @@ import tempfile
 import uuid
 import zlib
 
+_TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+from app_installer_stage import (  # noqa: E402
+    APP_INSTALLER_FILES,
+    INSTALLER_SCRIPT_NAMES,
+    stage_app_scripts_and_menu,
+)
+
 SECTOR_SIZE = 512
 P1_START_LBA = 2048  # 1 MiB aligned
 GPT_ENTRIES = 128
@@ -965,6 +974,12 @@ def main(argv: list[str] | None = None) -> int:
             copy_tree_clean(args.root_dir, root_dir, slim=args.slim, preserve=args.preserve_rootfs)
         for d in ("bin", "sbin", "etc", "boot", "dev", "proc", "tmp", "mnt", "home", "TERMINFO/h"):
             os.makedirs(os.path.join(root_dir, d), exist_ok=True)
+
+        # Chrome/Steam installer scripts + IceWM Start-menu launchers are part
+        # of the USB installer rootfs (and therefore of every installed system).
+        staged_apps = stage_app_scripts_and_menu(root_dir)
+        if not args.quiet:
+            print(f"[mkusb] staged Chrome/Steam installer scripts + IceWM entries ({staged_apps} files)")
 
         if install_bin:
             shutil.copy2(install_bin, os.path.join(root_dir, "INSTALL.BIN"))

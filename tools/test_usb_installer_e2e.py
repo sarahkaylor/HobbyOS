@@ -468,7 +468,31 @@ def verify_target_host(target_img: str, tmpdir: str, expected_hostname: str) -> 
         for req_bin in ("XSESSION.BIN", "ICEWM.BIN", "XHOBBY.BIN"):
             if req_bin not in root_ls:
                 raise RuntimeError(f"Phase 2: missing {req_bin} on installed ext4 rootfs")
-        print(f"[Phase 2] Verified /etc/hostname={hostname_val!r}, DESKTOP=icewm, and IceWM binaries via debugfs: PASS")
+        # Chrome/Steam installer scripts + their IceWM Start-menu entries must
+        # survive the USB install (they are part of the USB installer rootfs).
+        for app_script in (
+            "/usr/local/bin/hobbyos-install-chrome",
+            "/usr/local/bin/hobbyos-install-steam",
+            "/usr/local/bin/hobbyos-launch-chrome",
+            "/usr/local/bin/hobbyos-launch-steam",
+        ):
+            st = subprocess.run(
+                [debugfs, "-R", f"stat {app_script}", p2_raw],
+                capture_output=True,
+                text=True,
+            )
+            if st.returncode != 0 or "Inode:" not in st.stdout:
+                raise RuntimeError(f"Phase 2: missing {app_script} on installed ext4 rootfs")
+        menu_txt = cat_file("/ICEWM/menu")
+        for entry in (
+            'prog "Google Chrome" app /usr/local/bin/hobbyos-launch-chrome',
+            'prog "Install Google Chrome" app /usr/local/bin/hobbyos-install-chrome',
+            'prog "Steam" app /usr/local/bin/hobbyos-launch-steam',
+            'prog "Install Steam" app /usr/local/bin/hobbyos-install-steam',
+        ):
+            if entry not in menu_txt:
+                raise RuntimeError(f"Phase 2: installed /ICEWM/menu lacks entry: {entry}")
+        print(f"[Phase 2] Verified /etc/hostname={hostname_val!r}, DESKTOP=icewm, IceWM binaries + Chrome/Steam installer menu entries via debugfs: PASS")
 
 
 def main(argv: list[str] | None = None) -> int:

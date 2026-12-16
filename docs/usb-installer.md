@@ -13,7 +13,7 @@ HobbyOS ships a complete, offline-capable USB installer (`hobbyos-usb.img`) that
 | Partition | GPT Type GUID | Format & Label | Contents |
 |---|---|---|---|
 | **Partition 1** | `C12A7328-F81F-11D2-BA4B-00A0C93EC93B` (ESP) | FAT16 (`HOBBYUSB`), 64–128 MiB | `/EFI/BOOT/BOOTX64.EFI`, `/EFI/BOOT/BOOTAA64.EFI`, `/boot/hobbyos.elf`, `/boot/hobbyos.bin`, `/boot/limine.conf`, `/boot/limine-bios.sys`, optional `/boot/INSTALL.MODE` |
-| **Partition 2** | `0FC63DAF-8483-4772-8E79-3D69D8477DE4` (Linux FS) | ext4 (`HOBBYUSB_ROOT`), 4 KiB blocks | Full live HobbyOS rootfs, `/INSTALL.BIN`, `/sbin/hobbyos-install`, `/FBCON.BIN`, `/TERMINFO/h/hbterm`, `/boot-assets/` |
+| **Partition 2** | `0FC63DAF-8483-4772-8E79-3D69D8477DE4` (Linux FS) | ext4 (`HOBBYUSB_ROOT`), 4 KiB blocks | Full live HobbyOS rootfs, `/INSTALL.BIN`, `/sbin/hobbyos-install`, `/FBCON.BIN`, `/TERMINFO/h/hbterm`, `/boot-assets/`, `/usr/local/bin/hobbyos-{install,launch}-{chrome,steam}` |
 | **Partition 3** *(optional)* | `21686148-6449-6E6F-744E-656564454649` (BIOS Boot) | Raw 1 MiB | Limine BIOS stage 2 (`limine bios-install`) for non-UEFI x86_64 PCs |
 
 ### Limine Boot Menu (`/boot/limine.conf`)
@@ -27,6 +27,17 @@ The USB ESP ships with a 5-second menu (`timeout: 5`, `default_entry: 1`):
 ### `/boot-assets/` Offline Payload
 
 Partition 2 stores clean copies of the kernel, EFI loaders (`BOOTX64.EFI`, `BOOTAA64.EFI`), `limine-bios.sys`, and clean installed `limine.conf` templates (`timeout: 0`, without installer cmdline flags) inside `/boot-assets/` so installation works 100% offline without mounting or modifying the USB ESP.
+
+### App installers on the USB rootfs (IceWM Start menu)
+
+Every USB image also carries the Google Chrome and Steam installer scripts in
+`/usr/local/bin/` (`hobbyos-install-chrome`, `hobbyos-install-steam`) together
+with their IceWM launchers (`hobbyos-launch-chrome`, `hobbyos-launch-steam`).
+`gen-icewm-menu.sh` / `tools/mkusb.py` add **Install Google Chrome**,
+**Install Steam**, **Google Chrome** and **Steam** to `/ICEWM/menu` and
+`/ICEWM/toolbar`, so both installers are launchable from the desktop Start
+menu on the live USB and on the installed system. See
+[app-installers.md](app-installers.md) for details.
 
 ---
 

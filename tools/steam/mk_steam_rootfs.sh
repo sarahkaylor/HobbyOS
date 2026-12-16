@@ -29,6 +29,9 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+
 OUT_DIR="/var/tmp/steam-x64-rootfs"
 MIRROR="http://deb.debian.org/debian"
 MIN_SIZE_MB=14336
@@ -282,6 +285,15 @@ exec /usr/local/bin/hobbyos-run-as-hobby /usr/bin/steam "$@"
 EOF
   chmod 0755 "$root/usr/local/bin/hobbyos-launch-steam"
 
+  # App installer scripts: IceWM Start-menu launchers ("Install Google
+  # Chrome" / "Install Steam") shipped on the USB installer image.
+  cp -f "$REPO_ROOT/src/user/installers/hobbyos-install-chrome" "$root/usr/local/bin/hobbyos-install-chrome"
+  chmod 0755 "$root/usr/local/bin/hobbyos-install-chrome"
+  cp -f "$REPO_ROOT/src/user/installers/hobbyos-install-steam" "$root/usr/local/bin/hobbyos-install-steam"
+  chmod 0755 "$root/usr/local/bin/hobbyos-install-steam"
+  cp -f "$REPO_ROOT/src/user/installers/hobbyos-launch-chrome" "$root/usr/local/bin/hobbyos-launch-chrome"
+  chmod 0755 "$root/usr/local/bin/hobbyos-launch-chrome"
+
   cat > "$root/etc/pulse/hobbyos-default.pa" <<'EOF'
 #!/usr/bin/pulseaudio -nF
 .fail
@@ -492,6 +504,8 @@ verify_ext2_image() {
 
   for must in /usr/bin/bwrap /usr/bin/xterm /usr/bin/zenity /usr/bin/curl \
               /usr/local/bin/hobbyos-run-as-hobby /usr/local/bin/hobbyos-launch-steam \
+              /usr/local/bin/hobbyos-launch-chrome \
+              /usr/local/bin/hobbyos-install-chrome /usr/local/bin/hobbyos-install-steam \
               /usr/local/libexec/hobbyos-session-services.sh /etc/sudoers.d/hobby /dev/shm; do
     debugfs -R "stat $must" "$img" 2>&1 | grep -q 'Inode:' || {
       echo "mk_steam_rootfs: FATAL missing $must in ext2 image" >&2

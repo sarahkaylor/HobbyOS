@@ -1,0 +1,31 @@
+#!/usr/bin/bash
+# HobbyOS IceWM launcher for Steam (runs the client as uid=1000 hobby).
+# Staged at /usr/local/bin/hobbyos-launch-steam; the IceWM Start menu calls it.
+set -uo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-/}"
+if [ -r /run/user/1000/hobbyos-session.env ]; then
+  set -a
+  # shellcheck disable=SC1091
+  . /run/user/1000/hobbyos-session.env 2>/dev/null || true
+  set +a
+fi
+export DISPLAY="${DISPLAY:-:0}"
+if [ -r /etc/fonts/fonts.conf ] && { [ -z "${FONTCONFIG_FILE:-}" ] || [ "${FONTCONFIG_FILE}" = "/X11/FONTS.CNF" ]; }; then
+  export FONTCONFIG_FILE=/etc/fonts/fonts.conf
+fi
+if [ ! -x /usr/bin/steam ]; then
+  if [ -x /usr/local/bin/hobbyos-install-steam ]; then
+    exec /usr/local/bin/hobbyos-install-steam "$@"
+  fi
+  echo "[hobbyos-launch-steam] /usr/bin/steam not installed yet (run hobbyos-install-steam)" >&2
+  exit 1
+fi
+if [ -x /usr/local/bin/hobbyos-run-as-hobby ]; then
+  exec /usr/local/bin/hobbyos-run-as-hobby /usr/bin/steam "$@"
+fi
+if [ "$(id -u)" -eq 0 ] && command -v setpriv >/dev/null 2>&1; then
+  if setpriv --reuid=1000 --regid=1000 --init-groups true 2>/dev/null; then
+    exec setpriv --reuid=1000 --regid=1000 --init-groups /usr/bin/steam "$@"
+  fi
+fi
+exec /usr/bin/steam "$@"

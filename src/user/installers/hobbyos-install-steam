@@ -1,0 +1,328 @@
+#!/usr/bin/bash
+# hobbyos-install-steam -- install the official Steam client .deb on HobbyOS.
+#
+# Guest-side installer launched from the IceWM Start menu ("Install Steam")
+# or from a terminal.  It is shipped on the HobbyOS USB installer image
+# (rootfs /usr/local/bin/hobbyos-install-steam) and therefore also in every
+# system installed from it.
+#
+# Steam runs on HobbyOS's x86_64 Linux-ABI rootfs (ARCH=intel / amd64, with
+# i386 multiarch for the 32-bit Steam runtime libraries).  The script:
+#   1. verifies x86_64 + apt/dpkg,
+#   2. enables the i386 architecture (dpkg --add-architecture i386),
+#   3. downloads Valve's official steam.deb (or uses --deb / a staged copy),
+#   4. apt-get update && apt-get install -y <deb>,
+#   5. apt-get installs the 32-bit Steam runtime link libraries
+#      (steam-libs-amd64/i386, libEGL/libGL/libgbm i386),
+#   6. verifies steam-launcher / /usr/bin/steam and makes sure the IceWM
+#      launcher /usr/local/bin/hobbyos-launch-steam exists.
+#
+# Options:
+#   --deb PATH_OR_URL   use a local .deb (or alternate URL) instead of Valve's CDN
+#   --tty               internal: already running inside the xterm window
+#   -h, --help          show this help
+#
+# Exit codes: 0 installed/verified, 1 install failed, 2 unsupported rootfs.
+set -uo pipefail
+
+SELF="${BASH_SOURCE[0]:-$0}"
+case "$SELF" in
+  /*) ;;
+  *) SELF="$(cd "$(dirname "$SELF")" 2>/dev/null && pwd)/$(basename "$SELF")" ;;
+esac
+
+IN_TERM=0
+if [ "${1:-}" = "--tty" ]; then
+  IN_TERM=1
+  shift
+fi
+
+DEB_ARG=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --deb) DEB_ARG="${2:-}"; shift 2 ;;
+    --tty) IN_TERM=1; shift ;;
+    -h|--help)
+      sed -n '2,29p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *) echo "hobbyos-install-steam: unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-/}"
+export DEBIAN_FRONTEND=noninteractive
+if [ -r /run/user/1000/hobbyos-session.env ]; then
+  set -a
+  . /run/user/1000/hobbyos-session.env 2>/dev/null || true
+  set +a
+fi
+export DISPLAY="${DISPLAY:-:0}"
+
+SHOW=0
+if [ -t 1 ] || [ "$IN_TERM" = 1 ]; then SHOW=1; fi
+
+TITLE="Install Steam"
+
+# The IceWM Start menu launches programs without a terminal.  Re-run the
+# installer inside xterm when one is available so the user sees progress.
+if [ "$SHOW" = 0 ] && [ "$IN_TERM" = 0 ] && [ -n "${DISPLAY:-}" ] && command -v xterm >/dev/null 2>&1; then
+  if [ -n "$DEB_ARG" ]; then
+    exec xterm -T "$TITLE" -e "$SELF" --tty --deb "$DEB_ARG"
+  else
+    exec xterm -T "$TITLE" -e "$SELF" --tty
+  fi
+fi
+
+if [ "$(id -u)" -eq 0 ]; then
+  LOG="${HOBBYOS_INSTALL_STEAM_LOG:-/var/log/hobbyos-install-steam.log}"
+else
+  LOG="${HOBBYOS_INSTALL_STEAM_LOG:-/tmp/hobbyos-install-steam.log}"
+fi
+if ! ( : >> "$LOG" ) 2>/dev/null; then
+  LOG="/tmp/hobbyos-install-steam.log"
+  : >> "$LOG" 2>/dev/null || LOG="/dev/null"
+fi
+
+log() {
+  printf '[hobbyos-install-steam] %s\n' "$*"
+  if [ "$LOG" != "/dev/null" ]; then
+    printf '[hobbyos-install-steam] %s\n' "$*" >> "$LOG" 2>/dev/null || true
+  fi
+}
+
+run() {
+  if [ "$SHOW" = 1 ] && [ "$LOG" != "/dev/null" ] && command -v tee >/dev/null 2>&1; then
+    "$@" 2>&1 | tee -a "$LOG"
+    return "${PIPESTATUS[0]}"
+  elif [ "$SHOW" = 1 ]; then
+    "$@"
+    return $?
+  else
+    "$@" >> "$LOG" 2>&1
+    return $?
+  fi
+}
+
+asroot() {
+  if [ "$(id -u)" -eq 0 ]; then
+    run "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    run sudo -n env DEBIAN_FRONTEND=noninteractive "$@"
+  else
+    log "ERROR: root privileges are required and sudo is not available"
+    return 1
+  fi
+}
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+finish() {
+  local rc=$1
+  if [ "$rc" -eq 0 ]; then
+    log "SUCCESS: Steam is installed. Start it from the IceWM menu (Steam)."
+  else
+    log "ERROR: installation failed (exit $rc). Log: $LOG"
+  fi
+  if [ "$IN_TERM" = 1 ] && [ -t 0 ]; then
+    printf '\nPress Enter to close this window... '
+    read -r _ 2>/dev/null || true
+  elif [ "$SHOW" = 0 ] && [ -n "${DISPLAY:-}" ] && command -v zenity >/dev/null 2>&1; then
+    if [ "$rc" -eq 0 ]; then
+      zenity --info --title="$TITLE" --text="Steam is installed." --width=420 >/dev/null 2>&1 || true
+    else
+      zenity --error --title="$TITLE" --text="Steam installation failed (see $LOG)." --width=460 >/dev/null 2>&1 || true
+    fi
+  fi
+  exit "$rc"
+}
+
+UNAME_M="$(uname -m 2>/dev/null || echo unknown)"
+case "$UNAME_M" in
+  x86_64|amd64) STEAM_ARCH="x86_64" ;;
+  *)
+    log "ERROR: Steam requires the HobbyOS x86_64 (ARCH=intel) Linux-ABI rootfs; got '$UNAME_M'"
+    log "       (the ARM64 build has no x86 compat track)."
+    finish 2
+    ;;
+esac
+
+log "HobbyOS Steam installer (arch=$STEAM_ARCH)"
+
+if ! have apt-get || ! have dpkg; then
+  log "ERROR: this rootfs has no apt-get/dpkg."
+  log "       Steam installs on the HobbyOS x86_64 Debian 13 rootfs desktop image (Linux-ABI)."
+  finish 2
+fi
+
+DPKG_ARCH="$(dpkg --print-architecture 2>/dev/null || echo '')"
+if [ "$DPKG_ARCH" != "amd64" ]; then
+  log "ERROR: dpkg architecture is '${DPKG_ARCH:-unknown}' (Steam needs amd64)"
+  finish 2
+fi
+
+DEB_URL="https://cdn.fastly.steamstatic.com/client/installer/steam.deb"
+LOCAL_DEB=""
+if [ -n "$DEB_ARG" ]; then
+  case "$DEB_ARG" in
+    http://*|https://*) DEB_URL="$DEB_ARG" ;;
+    *)
+      if [ -f "$DEB_ARG" ]; then
+        LOCAL_DEB="$DEB_ARG"
+      else
+        log "ERROR: --deb file not found: $DEB_ARG"
+        finish 1
+      fi
+      ;;
+  esac
+fi
+
+if ! dpkg-query -W -f='${Status}' steam-launcher 2>/dev/null | grep -q 'install ok installed'; then
+  if [ -z "$LOCAL_DEB" ] && ! have curl && ! have wget; then
+    log "ERROR: neither curl nor wget is available to download the official .deb."
+    log "       Install one (apt-get install curl ca-certificates) or pass --deb PATH."
+    finish 2
+  fi
+
+  if ! dpkg --print-foreign-architectures 2>/dev/null | grep -qx 'i386'; then
+    log "enabling i386 multiarch (dpkg --add-architecture i386)"
+    asroot dpkg --add-architecture i386 || { log "ERROR: dpkg --add-architecture i386 failed"; finish 1; }
+  fi
+
+  WORKDIR="/tmp/hobbyos-install-steam"
+  DEB_FILE="$WORKDIR/steam_latest.deb"
+  mkdir -p "$WORKDIR" || { log "ERROR: cannot create $WORKDIR"; finish 1; }
+
+  USED_LOCAL=0
+  if [ -n "$LOCAL_DEB" ]; then
+    log "using local package: $LOCAL_DEB"
+    cp -f "$LOCAL_DEB" "$DEB_FILE" || { log "ERROR: cannot copy $LOCAL_DEB"; finish 1; }
+    USED_LOCAL=1
+  else
+    for cand in "${HOBBYOS_STEAM_DEB:-}" \
+                "/opt/hobbyos/debs/steam_latest.deb" \
+                "/home/hobby/Downloads/steam_latest.deb"; do
+      if [ -n "$cand" ] && [ -f "$cand" ]; then
+        log "using staged package: $cand"
+        cp -f "$cand" "$DEB_FILE" || { log "ERROR: cannot copy $cand"; finish 1; }
+        USED_LOCAL=1
+        break
+      fi
+    done
+  fi
+
+  if [ "$USED_LOCAL" = 0 ]; then
+    log "downloading official Steam package: $DEB_URL"
+    rm -f "$DEB_FILE"
+    if have curl; then
+      if ! run curl -fSL --retry 3 --retry-delay 2 "$DEB_URL" -o "$DEB_FILE"; then
+        log "ERROR: download failed: $DEB_URL"
+        rm -f "$DEB_FILE"
+        finish 1
+      fi
+    else
+      if ! run wget -O "$DEB_FILE" "$DEB_URL"; then
+        log "ERROR: download failed: $DEB_URL"
+        rm -f "$DEB_FILE"
+        finish 1
+      fi
+    fi
+  fi
+
+  if [ ! -s "$DEB_FILE" ]; then
+    log "ERROR: package file is missing or empty: $DEB_FILE"
+    finish 1
+  fi
+  DEB_SZ="$(stat -c '%s' "$DEB_FILE" 2>/dev/null || echo '?')"
+  DEB_SHA="$(sha256sum "$DEB_FILE" 2>/dev/null | cut -d' ' -f1)"
+  log "package: $DEB_FILE bytes=$DEB_SZ sha256=${DEB_SHA:-unknown}"
+
+  log "running apt-get update"
+  if ! asroot apt-get update -o Acquire::AllowInsecureRepositories=false; then
+    log "WARN: apt-get update failed; continuing with existing package lists"
+  fi
+
+  log "running apt-get install -y $DEB_FILE"
+  if ! asroot apt-get install -y "$DEB_FILE"; then
+    log "ERROR: apt-get could not install the Steam package"
+    log "       (a Debian 13 amd64 rootfs with network access is required for any missing dependencies)"
+    finish 1
+  fi
+  rm -f "$DEB_FILE"
+else
+  log "steam-launcher is already installed ($(dpkg-query -W -f='${Version}' steam-launcher 2>/dev/null || echo unknown))"
+fi
+
+# 32-bit Steam runtime link libraries (the client's ubuntu12_32 / steamrt32
+# binaries need i386 libGL/libEGL/libgbm; steam-libs pulls libc6-i386 etc.).
+log "installing Steam 32-bit runtime libraries"
+if ! asroot apt-get install -y --no-install-recommends \
+      steam-libs-amd64 steam-libs-i386 \
+      libegl1:i386 libgbm1:i386 libgl1:i386 libgl1-mesa-dri:i386; then
+  log "WARN: steam-libs-amd64/i386 package names unavailable; trying multiarch steam-libs names"
+  if ! asroot apt-get install -y --no-install-recommends \
+        steam-libs:amd64 steam-libs:i386 \
+        libegl1:i386 libgbm1:i386 libgl1:i386 libgl1-mesa-dri:i386; then
+    log "WARN: could not install all 32-bit Steam runtime libraries (see $LOG)"
+  fi
+fi
+
+if ! dpkg-query -W -f='${Status}' steam-launcher 2>/dev/null | grep -q 'install ok installed'; then
+  log "ERROR: steam-launcher is not registered as installed"
+  finish 1
+fi
+[ -x /usr/bin/steam ] || { log "ERROR: /usr/bin/steam is missing after installation"; finish 1; }
+[ -s /usr/lib/steam/bootstraplinux_ubuntu12_32.tar.xz ] || log "WARN: /usr/lib/steam/bootstraplinux_ubuntu12_32.tar.xz is missing"
+STEAM_VER="$(dpkg-query -W -f='${Version}' steam-launcher 2>/dev/null || echo unknown)"
+log "verified: steam-launcher $STEAM_VER"
+
+if run dpkg --verify steam-launcher; then
+  log "dpkg --verify steam-launcher: clean"
+else
+  log "WARN: dpkg --verify steam-launcher reported differences (see $LOG)"
+fi
+
+# Keep the IceWM launcher available even on a rootfs that did not ship one.
+LAUNCHER="/usr/local/bin/hobbyos-launch-steam"
+if [ ! -x "$LAUNCHER" ]; then
+  log "creating launcher $LAUNCHER"
+  TMPL="$(mktemp /tmp/hobbyos-launch-steam.XXXXXX 2>/dev/null || echo /tmp/hobbyos-launch-steam.tmp)"
+  cat > "$TMPL" <<'LAUNCHER_EOF'
+#!/usr/bin/bash
+# HobbyOS IceWM launcher for Steam (runs the client as uid=1000 hobby).
+set -uo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-/}"
+if [ -r /run/user/1000/hobbyos-session.env ]; then
+  set -a
+  # shellcheck disable=SC1091
+  . /run/user/1000/hobbyos-session.env 2>/dev/null || true
+  set +a
+fi
+export DISPLAY="${DISPLAY:-:0}"
+if [ -r /etc/fonts/fonts.conf ] && { [ -z "${FONTCONFIG_FILE:-}" ] || [ "${FONTCONFIG_FILE}" = "/X11/FONTS.CNF" ]; }; then
+  export FONTCONFIG_FILE=/etc/fonts/fonts.conf
+fi
+if [ ! -x /usr/bin/steam ]; then
+  if [ -x /usr/local/bin/hobbyos-install-steam ]; then
+    exec /usr/local/bin/hobbyos-install-steam "$@"
+  fi
+  echo "[hobbyos-launch-steam] /usr/bin/steam not installed yet (run hobbyos-install-steam)" >&2
+  exit 1
+fi
+if [ -x /usr/local/bin/hobbyos-run-as-hobby ]; then
+  exec /usr/local/bin/hobbyos-run-as-hobby /usr/bin/steam "$@"
+fi
+if [ "$(id -u)" -eq 0 ] && command -v setpriv >/dev/null 2>&1; then
+  if setpriv --reuid=1000 --regid=1000 --init-groups true 2>/dev/null; then
+    exec setpriv --reuid=1000 --regid=1000 --init-groups /usr/bin/steam "$@"
+  fi
+fi
+exec /usr/bin/steam "$@"
+LAUNCHER_EOF
+  asroot cp -f "$TMPL" "$LAUNCHER" && asroot chmod 0755 "$LAUNCHER" || log "WARN: could not create $LAUNCHER"
+  rm -f "$TMPL"
+else
+  log "launcher present: $LAUNCHER"
+fi
+
+finish 0

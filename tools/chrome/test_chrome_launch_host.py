@@ -195,7 +195,9 @@ def test_mk_chrome_disk_injects_chrome_menu() -> list[str]:
         if want not in toolbar:
             failures.append(f"/ICEWM/toolbar missing Chrome entry ({want!r}); got:\n{toolbar}")
 
-        # 6. Verify that if Chrome is NOT present in the ext2 image, we do NOT add a dead entry.
+        # 6. Every HobbyOS disk now carries the canonical Chrome/Steam installer
+        #    scripts + Start-menu entries even when the Debian rootfs has no
+        #    Chrome launcher or binary yet (guaranteed by app_installer_stage).
         deb_nochrome_dir = os.path.join(td, "deb_nochrome")
         os.makedirs(os.path.join(deb_nochrome_dir, "usr", "bin"), exist_ok=True)
         deb_nochrome = os.path.join(td, "nochrome.ext2")
@@ -244,8 +246,25 @@ def test_mk_chrome_disk_injects_chrome_menu() -> list[str]:
             sf.seek(P2_START_LBA * SECTOR_SIZE)
             df.write(sf.read(8 * 1024 * 1024))
         menu2 = debugfs_cat(debugfs, p2_img2, "/ICEWM/menu")
-        if want in menu2:
-            failures.append("/ICEWM/menu unexpectedly added Chrome when neither launcher nor binary exists")
+        toolbar2 = debugfs_cat(debugfs, p2_img2, "/ICEWM/toolbar")
+        for name in (
+            "hobbyos-install-chrome",
+            "hobbyos-install-steam",
+            "hobbyos-launch-chrome",
+            "hobbyos-launch-steam",
+        ):
+            if "Inode:" not in debugfs_stat(debugfs, p2_img2, f"/usr/local/bin/{name}"):
+                failures.append(f"bare-rootfs disk missing /usr/local/bin/{name}")
+        for entry in (
+            want,
+            'prog "Install Google Chrome" app /usr/local/bin/hobbyos-install-chrome',
+            'prog "Steam" app /usr/local/bin/hobbyos-launch-steam',
+            'prog "Install Steam" app /usr/local/bin/hobbyos-install-steam',
+        ):
+            if entry not in menu2:
+                failures.append(f"bare-rootfs /ICEWM/menu missing {entry!r}; got:\n{menu2}")
+            if entry not in toolbar2:
+                failures.append(f"bare-rootfs /ICEWM/toolbar missing {entry!r}; got:\n{toolbar2}")
 
     return failures
 

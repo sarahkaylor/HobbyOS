@@ -25,6 +25,17 @@ import tempfile
 import uuid
 import zlib
 
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_TOOLS_DIR = os.path.join(_REPO_ROOT, "tools")
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+from icewm_app_entries import (  # noqa: E402
+    ENTRY_TRIGGERS,
+    STEAM_LAUNCH_ENTRY,
+    patch_icewm_menu_text as _patch_entries,
+)
+from app_installer_stage import repo_installer_files  # noqa: E402
+
 SECTOR_SIZE = 512
 P1_START_LBA = 2048
 P1_SECTORS = 131072  # 64 MiB
@@ -38,7 +49,7 @@ GPT_HEADER_SZ = 92
 GUID_ESP = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").bytes_le
 GUID_LINUX_FS = uuid.UUID("0FC63DAF-8483-4772-8E79-3D69D8477DE4").bytes_le
 
-STEAM_ICEWM_ENTRY = 'prog "Steam" app /usr/local/bin/hobbyos-launch-steam'
+STEAM_ICEWM_ENTRY = STEAM_LAUNCH_ENTRY
 
 
 def find_tool(names: list[str]) -> str | None:
@@ -388,24 +399,12 @@ def ext2_cat_text(ext2_img: str, path: str, debugfs: str) -> str | None:
 
 
 def patch_icewm_menu_text(text: str, is_toolbar: bool) -> str | None:
-    if "hobbyos-launch-steam" in text or "/usr/bin/steam" in text:
-        return None
-    lines = text.splitlines()
-    if is_toolbar:
-        ins = len(lines)
-        for i, line in enumerate(lines):
-            if "XEYESR.BIN" in line:
-                ins = i
-                break
-        lines.insert(ins, STEAM_ICEWM_ENTRY)
-    else:
-        ins = len(lines)
-        for i, line in enumerate(lines):
-            if line.strip().startswith('menufile "Tool bar"'):
-                ins = i - 1 if (i > 0 and lines[i - 1].strip() == "separator") else i
-                break
-        lines.insert(ins, STEAM_ICEWM_ENTRY)
-    return "\n".join(lines) + "\n"
+    """Insert the Chrome/Steam Start-menu entries that are missing."""
+    return _patch_entries(
+        text,
+        [entry for entry, _ in ENTRY_TRIGGERS],
+        is_toolbar=is_toolbar,
+    )
 
 
 def collect_icewm_steam_menu_files(
@@ -414,12 +413,17 @@ def collect_icewm_steam_menu_files(
     debugfs: str | None,
     tmp_dir: str,
 ) -> list[tuple[str, str, int]]:
+    """Ensure /ICEWM/{menu,toolbar} carry the Steam/Chrome entries.
+
+    main() always injects the four canonical installer/launcher scripts into
+    /usr/local/bin, so every entry ("Steam", "Install Steam", "Google Chrome",
+    "Install Google Chrome") is always required.
+    """
     if not debugfs:
         return []
-    has_steam = ext2_has_path(ext2_img, "/usr/local/bin/hobbyos-launch-steam", debugfs) or ext2_has_path(
-        ext2_img, "/usr/bin/steam", debugfs
-    )
-    if not has_steam:
+
+    entries = [entry for entry, _ in ENTRY_TRIGGERS]
+    if not entries:
         return []
 
     out: list[tuple[str, str, int]] = []
@@ -435,7 +439,7 @@ def collect_icewm_steam_menu_files(
                     src_text = f.read()
         if src_text is None:
             continue
-        patched = patch_icewm_menu_text(src_text, is_toolbar=is_toolbar)
+        patched = _patch_entries(src_text, entries, is_toolbar=is_toolbar)
         if patched is not None:
             tmp_path = os.path.join(tmp_dir, f"icewm_{name}")
             with open(tmp_path, "w", encoding="utf-8") as f:
@@ -513,7 +517,7 @@ def main() -> int:
 
     debugfs = find_tool(["debugfs"])
     e2fsck = find_tool(["e2fsck", "fsck.ext2"])
-    if (args.hobbyos_root_dir or args.xstart or args.xenv or args.inject) and not debugfs:
+    if not debugfs:
         print("mk_steam_disk: debugfs not found (install e2fsprogs)", file=sys.stderr)
         return 1
 
@@ -531,6 +535,11 @@ def main() -> int:
         if mode < 0o100000:
             mode |= 0o100000
         extra_files.append((parts[0], parts[1], mode))
+    try:
+        extra_files.extend(repo_installer_files())
+    except RuntimeError as exc:
+        print(f"mk_steam_disk: {exc}", file=sys.stderr)
+        return 1
 
     with tempfile.TemporaryDirectory(prefix="hb_steam_disk_") as td:
         esp_img = os.path.join(td, "esp.img")
@@ -545,7 +554,7 @@ def main() -> int:
         steam_menu_files = collect_icewm_steam_menu_files(p2_img, args.hobbyos_root_dir, debugfs, td)
         if steam_menu_files:
             extra_files.extend(steam_menu_files)
-            print(f"[mk_steam_disk] added Steam entry to {len(steam_menu_files)} IceWM file(s)")
+            print(f"[mk_steam_disk] added Chrome/Steam installer entries to {len(steam_menu_files)} IceWM file(s)")
         injected = 0
         if debugfs and (args.hobbyos_root_dir or extra_files):
             injected = inject_tree_debugfs(p2_img, args.hobbyos_root_dir or "", extra_files, debugfs)

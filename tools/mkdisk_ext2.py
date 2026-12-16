@@ -19,6 +19,11 @@ import tempfile
 import uuid
 import zlib
 
+_TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+from app_installer_stage import stage_app_scripts_and_menu  # noqa: E402
+
 SECTOR_SIZE = 512
 P1_START_LBA = 2048
 P1_SECTORS = 131072  # 64 MiB
@@ -390,6 +395,14 @@ def main(argv: list[str] | None = None) -> int:
     if missing:
         print(f"mkdisk_ext2.py: missing required host tools: {', '.join(missing)}", file=sys.stderr)
         return 1
+    if not os.path.isdir(args.root_dir):
+        print(f"mkdisk_ext2.py: --root-dir is not a directory: {args.root_dir}", file=sys.stderr)
+        return 1
+
+    # Every HobbyOS disk image ships the Chrome/Steam installer scripts and
+    # their IceWM Start-menu entries -- stage them even when this builder is
+    # invoked directly on a rootfs tree that predates them.
+    stage_app_scripts_and_menu(args.root_dir)
 
     # Calculate disk size: respect --disk-mb, and ensure at least root_bytes * 1.35 + 160 MiB
     content_bytes = dir_tree_bytes(args.root_dir)
