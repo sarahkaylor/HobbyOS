@@ -32,6 +32,7 @@
 #include <unistd.h>
 
 #include "libc.h"
+#include "hobbyos_path.h"
 #include "syscall.h"
 #include "xsess_probe.h"
 #include "xsess_services.h"
@@ -110,7 +111,7 @@ static const char *const kBaseEnv[] = {
   "USER=hobby",
   "LOGNAME=hobby",
   "SHELL=/SH.BIN",
-  "PATH=/",
+  "PATH=" HOBBYOS_DEFAULT_PATH,
   "TMPDIR=/tmp",
   "TERM=hbterm",
   "FONTCONFIG_FILE=/X11/FONTS.CNF",

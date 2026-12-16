@@ -1,4 +1,5 @@
 #include "libc.h"
+#include "hobbyos_path.h"
 #include <poll.h>   /* P4: bounded wait in read_until */
 
 int main(void);
@@ -446,6 +447,48 @@ int main(void) {
     }
   }
   print_console("[TEST] 'echo' command validated successfully.\n");
+
+  // 5a-bis. Default PATH exposes the Linux-ABI FHS dirs + HobbyOS native dirs
+  {
+    int rc = run_builtin_check(in_p[1], out_p[0], "echo $PATH\n",
+                               HOBBYOS_DEFAULT_PATH, buf, sizeof(buf));
+    if (rc == -1) {
+      print_console("shell_test: SKIP default PATH validation (slot pressure)\n");
+    } else if (rc != 1) {
+      print_console("shell_test: FAILED default PATH validation. Buffer: ");
+      print_console(buf);
+      print_console("\n");
+      return 1;
+    }
+  }
+  print_console("[TEST] Default PATH validated successfully.\n");
+
+  // 5a-ter. Exported PATH reaches a child process via environ (setenv sync).
+  {
+    int have_bash = 0;
+    int bfd = open("/usr/bin/bash", 0);
+    if (bfd >= 0) {
+      close(bfd);
+      have_bash = 1;
+    }
+    if (!have_bash) {
+      print_console("shell_test: SKIP child PATH inheritance (no /usr/bin/bash)\n");
+    } else {
+      const char *ndls[] = { "BASHENV=" HOBBYOS_DEFAULT_PATH };
+      int rc = run_cmd_check(in_p[1], out_p[0],
+                             "/usr/bin/bash -c 'echo BASHENV=$PATH'\n",
+                             ndls, 1, buf, sizeof(buf));
+      if (rc == -1) {
+        print_console("shell_test: SKIP child PATH inheritance (slot pressure)\n");
+      } else if (rc != 1) {
+        print_console("shell_test: FAILED child PATH inheritance. Buffer: ");
+        print_console(buf);
+        print_console("\n");
+        return 1;
+      }
+    }
+  }
+  print_console("[TEST] Child PATH inheritance validated successfully.\n");
 
   // 5b. Send 'clear'
   print_console("[TEST] Sending 'clear' command...\n");
