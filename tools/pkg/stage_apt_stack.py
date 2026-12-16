@@ -26,6 +26,39 @@ from pathlib import Path
 
 DEFAULT_REPO_URL = "http://192.168.0.30/hobbyos"
 
+# Canonical HobbyOS default PATH.  Keep in sync with
+# src/user_include/hobbyos_path.h; tools/host/default_path_test.py asserts it.
+HOBBYOS_DEFAULT_PATH = (
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/APPS:/TOOLS:/"
+)
+
+PROFILE_D_TEXT = f"""# HobbyOS default PATH for login shells (sourced by /etc/profile).
+# Keep in sync with src/user_include/hobbyos_path.h.
+export PATH="{HOBBYOS_DEFAULT_PATH}"
+"""
+
+PROFILE_TEXT = """# /etc/profile: system-wide defaults for login shells on the HobbyOS
+# Linux-ABI rootfs.  Sources /etc/profile.d/*.sh (including the HobbyOS
+# default PATH).
+if [ -d /etc/profile.d ]; then
+  for _hb_profile in /etc/profile.d/*.sh; do
+    [ -r "$_hb_profile" ] && . "$_hb_profile"
+  done
+  unset _hb_profile
+fi
+"""
+
+BASH_BASHRC_TEXT = f"""# /etc/bash.bashrc: interactive bash defaults for HobbyOS.
+# Bash fills in a compiled-in PATH when the caller passed none; give
+# interactive shells the canonical HobbyOS default unless the caller
+# already has the HobbyOS native directories on PATH.
+case ":${{PATH:-}}:" in
+  *:/APPS:/TOOLS:/:*) ;;
+  *) PATH="{HOBBYOS_DEFAULT_PATH}" ;;
+esac
+export PATH
+"""
+
 # HobbyOS arch names -> (Debian architecture, multiarch triple).
 ARCH_INFO = {
     "arm": ("arm64", "aarch64-linux-gnu"),
@@ -556,6 +589,13 @@ def write_text_file(path: Path, text: str, mode: int = 0o644) -> None:
         pass
 
 
+def write_shell_defaults(root: Path) -> None:
+    """Install the HobbyOS default PATH for sh/bash login + interactive bash."""
+    write_text_file(root / "etc/profile.d/hobbyos-path.sh", PROFILE_D_TEXT)
+    write_text_file(root / "etc/profile", PROFILE_TEXT)
+    write_text_file(root / "etc/bash.bashrc", BASH_BASHRC_TEXT)
+
+
 def stage_stack(
     args: argparse.Namespace,
     image_path: Path,
@@ -744,6 +784,7 @@ def stage_stack(
         "etc/apt/apt.conf.d",
         "etc/apt/preferences.d",
         "etc/dpkg",
+        "etc/profile.d",
         "usr/share/keyrings",
         "var/lib/dpkg/updates",
         "var/lib/dpkg/info",
@@ -804,6 +845,7 @@ def stage_stack(
     write_text_file(root / "etc/passwd", PASSWD_TEXT)
     write_text_file(root / "etc/group", GROUP_TEXT)
     write_text_file(root / "etc/nsswitch.conf", NSSWITCH_TEXT)
+    write_shell_defaults(root)
 
     ld_conf_dst = root / ld_conf_rel.lstrip("/")
     if not ld_conf_dst.is_file():

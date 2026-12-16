@@ -9,6 +9,7 @@
  */
 #include <stddef.h>
 #include <limits.h>
+#include "hobbyos_path.h"
 
 #ifdef HOST_TEST
 #include <stdlib.h>   /* glibc malloc/free for the env table + qsort */
@@ -468,10 +469,11 @@ static int hb_name_has_eq(const char *name) {
  * Search rules: a name containing '/' is exec'd as-is; otherwise every
  * colon-separated PATH element is tried in order with the file appended,
  * and the walk continues while candidates fail with ENOENT/ENOTDIR.
- * HobbyOS adjustment: when PATH is unset the search defaults to "/" (the
- * flat namespace has no /bin), so execvp("TOOL.BIN", ...) matches
- * spawn2("/TOOL.BIN", ...).  There is no shebang handling: `file` must be
- * a loadable image. */
+ * HobbyOS adjustment: when PATH is unset the search uses the canonical
+ * HobbyOS default (hobbyos_path.h): the Linux-ABI FHS dirs plus /APPS,
+ * /TOOLS and the flat root "/", so execvp("TOOL.BIN", ...) matches
+ * spawn2("/TOOL.BIN", ...) while execvp("bash", ...) still finds /usr/bin.
+ * There is no shebang handling: `file` must be a loadable image. */
 #ifndef HOST_TEST
 int execvpe(const char *file, char *const argv[], char *const envp[]) {
   static char cand[96];
@@ -489,7 +491,7 @@ int execvpe(const char *file, char *const argv[], char *const envp[]) {
 
   path = getenv("PATH");
   if (!path || !path[0])
-    path = "/";
+    path = HOBBYOS_DEFAULT_PATH;
   p = path;
   for (;;) {
     const char *end = p;

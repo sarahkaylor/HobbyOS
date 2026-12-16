@@ -35,6 +35,7 @@
 #include <ctype.h>
 #include <fcntl.h>
 #include "libc.h"
+#include "hobbyos_path.h"
 #ifdef HOST_TEST
 #include <unistd.h>
 #include <sys/syscall.h>
@@ -2141,40 +2142,45 @@ static int pick_binary(const char *cmd, char *resolved, size_t cap) {
     resolved[l] = 0;
     return 1;
   }
-  /* Package-managed applications live under /APPS (tools/pkg installs every
-   * native .deb there, and the desktop menu scans the same directory).  Try
-   * both spellings the two scans above accept: the 8.3 NAME.BIN form and the
-   * name as typed (uppercased). */
+  /* Package-managed applications live under /APPS and the in-OS build
+   * toolchain under /TOOLS (both are on the default PATH).  Try both
+   * spellings the scans above accept: the 8.3 NAME.BIN form and the name
+   * as typed (uppercased). */
   {
-    char ap[48];
-    ap[0] = '/'; ap[1] = 'A'; ap[2] = 'P'; ap[3] = 'P'; ap[4] = 'S'; ap[5] = '/';
-    int ai = 6;
-    for (int k = 0; base[k] && ai < (int)sizeof ap - 1; k++) ap[ai++] = base[k];
-    ap[ai] = 0;
-    fd = open(ap, O_RDONLY);
-    if (fd >= 0) {
-      close(fd);
-      int l = s_len(ap);
-      if (l >= (int)cap) l = (int)cap - 1;
-      for (int k = 0; k < l; k++) resolved[k] = ap[k];
-      resolved[l] = 0;
-      return 1;
-    }
-    ai = 6;
-    for (int k = 0; cmd[k] && ai < (int)sizeof ap - 1; k++) {
-      char c = cmd[k];
-      if (c >= 'a' && c <= 'z') c -= 32;
-      ap[ai++] = c;
-    }
-    ap[ai] = 0;
-    fd = open(ap, O_RDONLY);
-    if (fd >= 0) {
-      close(fd);
-      int l = s_len(ap);
-      if (l >= (int)cap) l = (int)cap - 1;
-      for (int k = 0; k < l; k++) resolved[k] = ap[k];
-      resolved[l] = 0;
-      return 1;
+    static const char *const natdirs[] = { "/APPS/", "/TOOLS/", 0 };
+    for (int di = 0; natdirs[di]; di++) {
+      char ap[64];
+      int al = 0;
+      for (int k = 0; natdirs[di][k] && al < (int)sizeof ap - 1; k++)
+        ap[al++] = natdirs[di][k];
+      int ai = al;
+      for (int k = 0; base[k] && ai < (int)sizeof ap - 1; k++) ap[ai++] = base[k];
+      ap[ai] = 0;
+      fd = open(ap, O_RDONLY);
+      if (fd >= 0) {
+        close(fd);
+        int l = s_len(ap);
+        if (l >= (int)cap) l = (int)cap - 1;
+        for (int k = 0; k < l; k++) resolved[k] = ap[k];
+        resolved[l] = 0;
+        return 1;
+      }
+      ai = al;
+      for (int k = 0; cmd[k] && ai < (int)sizeof ap - 1; k++) {
+        char c = cmd[k];
+        if (c >= 'a' && c <= 'z') c -= 32;
+        ap[ai++] = c;
+      }
+      ap[ai] = 0;
+      fd = open(ap, O_RDONLY);
+      if (fd >= 0) {
+        close(fd);
+        int l = s_len(ap);
+        if (l >= (int)cap) l = (int)cap - 1;
+        for (int k = 0; k < l; k++) resolved[k] = ap[k];
+        resolved[l] = 0;
+        return 1;
+      }
     }
   }
   /* Linux-ABI tools installed by the Debian apt/dpkg userland live in the
@@ -2184,10 +2190,11 @@ static int pick_binary(const char *cmd, char *resolved, size_t cap) {
      from the HobbyOS shell exactly as they do on a Debian-derived system. */
   {
     static const char *const dirs[] = {
-        "/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/", 0
+      "/usr/local/sbin/", "/usr/local/bin/", "/usr/sbin/", "/usr/bin/",
+      "/sbin/", "/bin/", 0
     };
     for (int di = 0; dirs[di]; di++) {
-      char p[80];
+      char p[128];
       int pi = 0;
       for (int k = 0; dirs[di][k] && pi < (int)sizeof p - 1; k++)
         p[pi++] = dirs[di][k];
@@ -2425,7 +2432,7 @@ static int eval_simple(struct node *n, int in_fd, int out_fd, int err_fd) {
     if (fst >= 0) {
       st = fst;
     } else {
-      char path[64];
+      char path[128];
       if (!pick_binary(arg0, path, sizeof path)) {
         out2("sh: command not found: ");
         out2(arg0);
@@ -2454,7 +2461,7 @@ static int eval_simple(struct node *n, int in_fd, int out_fd, int err_fd) {
             /* Script file (e.g. `./build_kernel.sh args`): re-exec this
                shell on it -- the shebang equivalent, so $1.. and the exit
                status behave exactly like `sh file args...`. */
-            char self[64];
+            char self[128];
             if (pick_binary(g_argv0_buf, self, sizeof self)) {
               char **sav =
                   (char **)malloc((size_t)(cmdargc + 2) * sizeof(char *));
@@ -3470,9 +3477,10 @@ int main(int argc, char **argv) {
     g_argv0_buf[i] = 0;
     g_argv0_set = 1;
   }
-  /* default environment variables */
+  /* default environment variables (PATH covers the Linux-ABI FHS dirs,
+     packaged apps /APPS, the build toolchain /TOOLS and native root .BIN) */
   var_set("IFS", " \t\n", 0);
-  var_set("PATH", "/", 1);
+  var_set("PATH", HOBBYOS_DEFAULT_PATH, 1);
   var_set("HOME", "/", 1);
   var_set("USER", "user", 1);
 #ifdef HOST_TEST

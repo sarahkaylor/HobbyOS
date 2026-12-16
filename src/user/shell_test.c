@@ -1,4 +1,5 @@
 #include "libc.h"
+#include "hobbyos_path.h"
 #include <poll.h>   /* P4: bounded wait in read_until */
 
 int main(void);
@@ -446,6 +447,21 @@ int main(void) {
     }
   }
   print_console("[TEST] 'echo' command validated successfully.\n");
+
+  // 5a-bis. Default PATH exposes the Linux-ABI FHS dirs + HobbyOS native dirs
+  {
+    int rc = run_builtin_check(in_p[1], out_p[0], "echo $PATH\n",
+                               HOBBYOS_DEFAULT_PATH, buf, sizeof(buf));
+    if (rc == -1) {
+      print_console("shell_test: SKIP default PATH validation (slot pressure)\n");
+    } else if (rc != 1) {
+      print_console("shell_test: FAILED default PATH validation. Buffer: ");
+      print_console(buf);
+      print_console("\n");
+      return 1;
+    }
+  }
+  print_console("[TEST] Default PATH validated successfully.\n");
 
   // 5b. Send 'clear'
   print_console("[TEST] Sending 'clear' command...\n");

@@ -355,7 +355,7 @@ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/1000}"
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/1000/bus}"
 export PULSE_SERVER="${PULSE_SERVER:-unix:/run/user/1000/pulse/native}"
 export PULSE_RUNTIME_PATH="${PULSE_RUNTIME_PATH:-/run/user/1000/pulse}"
-export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/"
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/APPS:/TOOLS:/"
 
 if [ "$(id -u)" -eq 1000 ]; then
   exec "$@"
@@ -468,6 +468,30 @@ if [ -d /usr/local/share/vulkan/icd.d ]; then
 fi
 EOF
   chmod 0644 "$root/etc/profile.d/hobbyos-vulkan.sh"
+
+  # 10a. HobbyOS default PATH for login (sh/bash) and interactive bash shells.
+  # Mirrors src/user_include/hobbyos_path.h; tools/host/default_path_test.py
+  # asserts the literal stays in sync.
+  cat > "$root/etc/profile.d/hobbyos-path.sh" <<'EOF'
+# HobbyOS default PATH for login shells (sourced by /etc/profile after the
+# Debian default PATH).  Keep in sync with src/user_include/hobbyos_path.h.
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/APPS:/TOOLS:/"
+EOF
+  chmod 0644 "$root/etc/profile.d/hobbyos-path.sh"
+  if [ -f "$root/etc/bash.bashrc" ] && ! grep -q "HobbyOS default PATH" "$root/etc/bash.bashrc"; then
+    cat >> "$root/etc/bash.bashrc" <<'EOF'
+
+# HobbyOS default PATH for interactive bash (see /etc/profile.d/hobbyos-path.sh).
+# Bash fills in a compiled-in PATH when the caller passed none; give
+# interactive shells the canonical HobbyOS default unless the caller
+# already has the HobbyOS native directories on PATH.
+case ":${PATH:-}:" in
+  *:/APPS:/TOOLS:/:*) ;;
+  *) PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/APPS:/TOOLS:/" ;;
+esac
+export PATH
+EOF
+  fi
 
   if [ "$arch" = "amd64" ] && [ -n "$NVK_ICD_DIR" ] && [ -d "$NVK_ICD_DIR" ]; then
     log "staging HobbyOS NVK Vulkan ICD from $NVK_ICD_DIR"
@@ -592,7 +616,7 @@ PY
 #   hobbyos-session-services.sh [--oneshot] [--no-stay]
 set -u
 
-export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/"
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/APPS:/TOOLS:/"
 DISPLAY="${DISPLAY:-:0}"
 export DISPLAY
 
@@ -841,7 +865,7 @@ fi
   printf 'USER=hobby\n'
   printf 'LOGNAME=hobby\n'
   printf 'SHELL=/bin/bash\n'
-  printf 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/\n'
+  printf 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/APPS:/TOOLS:/\n'
   printf 'XDG_RUNTIME_DIR=%s\n' "$RUNTIME_DIR"
   printf 'XDG_DATA_DIRS=/usr/local/share:/usr/share\n'
   printf 'XDG_CONFIG_DIRS=/etc/xdg\n'
@@ -951,7 +975,7 @@ verify_ext2_image() {
     echo "mk_debian13_rootfs: FATAL /dev/fd is not a symlink in ext2 image" >&2
     exit 1
   fi
-  for must in /etc/apt/apt.conf.d/50unattended-upgrades /usr/local/sbin/hobbyos-chrome-autoupdate /usr/local/libexec/hobbyos-session-services.sh /usr/local/bin/hobbyos-run-as-hobby /usr/local/bin/hobbyos-launch-chrome /etc/fonts/local.conf /dev/shm /etc/sudoers.d/hobby; do
+  for must in /etc/apt/apt.conf.d/50unattended-upgrades /usr/local/sbin/hobbyos-chrome-autoupdate /usr/local/libexec/hobbyos-session-services.sh /usr/local/bin/hobbyos-run-as-hobby /usr/local/bin/hobbyos-launch-chrome /etc/fonts/local.conf /etc/profile.d/hobbyos-path.sh /dev/shm /etc/sudoers.d/hobby; do
     debugfs -R "stat $must" "$img" 2>&1 | grep -q 'Inode:' || {
       echo "mk_debian13_rootfs: FATAL missing $must in ext2 image" >&2
       exit 1
