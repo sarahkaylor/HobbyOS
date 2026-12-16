@@ -325,7 +325,7 @@ def load_manifests(manifests_dirs) -> list[dict]:
         paths.extend(
             os.path.join(manifests_dir, name)
             for name in sorted(os.listdir(manifests_dir))
-            if name.endswith(".toml")
+            if name.endswith(".toml") and not name.startswith("._")
         )
     if not paths:
         raise ManifestError(f"no *.toml manifests in {', '.join(manifests_dirs)}")

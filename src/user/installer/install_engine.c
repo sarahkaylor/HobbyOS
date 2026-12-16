@@ -451,25 +451,119 @@ static int is_valid_ipv4(const char *s) {
 
 static int should_skip_top_entry(const char *name);
 
+/* ---- directory enumeration ---------------------------------------------
+ * libc readdir() goes through SYS_READ_DIR, whose on-wire entry caps names
+ * at 31 characters (the FAT16-era AD-13 limit).  A Debian rootfs is full of
+ * longer names ("libatk-bridge2.0-0t64:amd64.list", long /usr/share paths),
+ * so readdir() hands back a truncated name, lstat() fails on it, and the
+ * installer silently skipped those files (127 files lost from
+ * /var/lib/dpkg/info alone).  On x86_64 enumerate with getdents64
+ * (SYS_GETDENTS64, native 95) over an O_DIRECTORY fd, which returns full
+ * names; other targets (and the host test build) keep the libc iterator. */
+#if defined(__x86_64__) && !defined(HOST_TEST)
+#define INSTALL_USE_GETDENTS64 1
+#endif
+
+#ifdef INSTALL_USE_GETDENTS64
+#define SYS_GETDENTS64_NATIVE 95
+struct hb_dirent64 {
+  uint64_t d_ino;
+  int64_t d_off;
+  uint16_t d_reclen;
+  uint8_t d_type;
+  char d_name[];
+};
+static long install_getdents64(int fd, void *buf, long n) {
+  long ret;
+  register long rdi __asm__("rdi") = fd;
+  register long rsi __asm__("rsi") = (long)buf;
+  register long rdx __asm__("rdx") = n;
+  register long rax __asm__("rax") = SYS_GETDENTS64_NATIVE;
+  __asm__ volatile("syscall"
+                   : "=a"(ret)
+                   : "r"(rdi), "r"(rsi), "r"(rdx), "r"(rax)
+                   : "rcx", "r11", "memory");
+  return ret;
+}
+struct dir_listing {
+  int fd;
+  unsigned char *buf;
+  long len;
+  long pos;
+  char name[300];
+};
+static int dir_listing_open(struct dir_listing *dl, const char *path) {
+  memset(dl, 0, sizeof *dl);
+  dl->fd = -1;
+  dl->buf = (unsigned char *)malloc(65536);
+  if (!dl->buf) return -1;
+  dl->fd = open(path, O_RDONLY | O_DIRECTORY);
+  if (dl->fd < 0) {
+    free(dl->buf);
+    dl->buf = NULL;
+    return -1;
+  }
+  return 0;
+}
+static const char *dir_listing_next(struct dir_listing *dl) {
+  for (;;) {
+    if (dl->pos < dl->len) {
+      struct hb_dirent64 *e = (struct hb_dirent64 *)(dl->buf + dl->pos);
+      if (e->d_reclen < 20) {
+        dl->pos = dl->len;
+        return NULL;
+      }
+      dl->pos += e->d_reclen;
+      if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+      snprintf(dl->name, sizeof dl->name, "%s", e->d_name);
+      return dl->name;
+    }
+    long n = install_getdents64(dl->fd, dl->buf, 65536);
+    if (n <= 0) return NULL;
+    dl->len = n;
+    dl->pos = 0;
+  }
+}
+static void dir_listing_close(struct dir_listing *dl) {
+  if (dl->fd >= 0) close(dl->fd);
+  free(dl->buf);
+  dl->buf = NULL;
+}
+#else
+struct dir_listing {
+  DIR *d;
+};
+static int dir_listing_open(struct dir_listing *dl, const char *path) {
+  dl->d = opendir(path);
+  return dl->d ? 0 : -1;
+}
+static const char *dir_listing_next(struct dir_listing *dl) {
+  for (;;) {
+    struct dirent *de = readdir(dl->d);
+    if (!de) return NULL;
+    if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+    return de->d_name;
+  }
+}
+static void dir_listing_close(struct dir_listing *dl) { closedir(dl->d); }
+#endif
+
 static void measure_tree_bytes(const char *dir, int is_top_level, int depth,
                                uint64_t *bytes_out) {
   if (depth > 16) return;
-  DIR *d = opendir(dir);
-  if (!d) return;
-  struct dirent *de;
-  while ((de = readdir(d)) != NULL) {
-    if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
-      continue;
-    }
-    if (is_top_level && should_skip_top_entry(de->d_name)) {
+  struct dir_listing dl;
+  if (dir_listing_open(&dl, dir) != 0) return;
+  const char *dname;
+  while ((dname = dir_listing_next(&dl)) != NULL) {
+    if (is_top_level && should_skip_top_entry(dname)) {
       continue;
     }
     char path[1024];
     size_t slen = strlen(dir);
     if (slen > 0 && dir[slen - 1] == '/') {
-      snprintf(path, sizeof(path), "%s%s", dir, de->d_name);
+      snprintf(path, sizeof(path), "%s%s", dir, dname);
     } else {
-      snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+      snprintf(path, sizeof(path), "%s/%s", dir, dname);
     }
     struct stat st;
     if (lstat(path, &st) != 0) continue;
@@ -481,7 +575,7 @@ static void measure_tree_bytes(const char *dir, int is_top_level, int depth,
       *bytes_out += ((sz + 4095ULL) & ~4095ULL);
     }
   }
-  closedir(d);
+  dir_listing_close(&dl);
 }
 
 int install_validate_config(const install_config_t *cfg,
@@ -698,6 +792,17 @@ static int ext2_write_whole_file(struct ext2_fs *fs, const char *abs_path,
   uint32_t ino = 0;
   int rc = ext2_lookup(fs, dir_ino, name, nlen, &ino);
   if (rc == 0) {
+    /* A pre-existing non-regular entry (a Debian rootfs ships
+       /etc/vconsole.conf as a symlink) cannot be truncated into a file: drop
+       the link first and create a regular file in its place. */
+    struct ext2_stat est;
+    if (ext2_stat(fs, ino, &est) == 0 && (est.mode & 0170000u) != 0100000u) {
+      int urc = ext2_unlink(fs, dir_ino, name, nlen);
+      if (urc != 0) return urc;
+      rc = -ENOENT;
+    }
+  }
+  if (rc == 0) {
     rc = ext2_truncate(fs, ino, 0ULL);
     if (rc != 0) return rc;
   } else if (rc == -ENOENT) {
@@ -765,6 +870,24 @@ static int has_exec_suffix_or_dir(const char *rel_path, const char *name) {
   return 0;
 }
 
+/* Apply ownership first and mode second: ext2_setattr() clears setuid/setgid
+ * bits when uid/gid change, so a combined owner+mode call would strip the
+ * setuid bits a Debian rootfs relies on (sudo, chrome-sandbox, pkexec). */
+static void apply_owner_then_mode(struct ext2_fs *fs, uint32_t ino,
+                                  const struct stat *st, uint16_t perm) {
+  struct ext2_attr oa;
+  memset(&oa, 0, sizeof(oa));
+  oa.valid = EXT2_ATTR_UID | EXT2_ATTR_GID;
+  oa.uid = (uint32_t)st->st_uid;
+  oa.gid = (uint32_t)st->st_gid;
+  (void)ext2_setattr(fs, ino, &oa);
+  struct ext2_attr ma;
+  memset(&ma, 0, sizeof(ma));
+  ma.valid = EXT2_ATTR_MODE;
+  ma.mode = perm;
+  (void)ext2_setattr(fs, ino, &ma);
+}
+
 static int copy_tree_recursive(struct ext2_fs *fs,
                                const char *src_dir,
                                const char *dst_rel,
@@ -775,36 +898,33 @@ static int copy_tree_recursive(struct ext2_fs *fs,
                                uint64_t *files_copied,
                                char *err_buf,
                                size_t err_sz) {
-  DIR *d = opendir(src_dir);
-  if (!d) {
+  struct dir_listing dl;
+  if (dir_listing_open(&dl, src_dir) != 0) {
     if (err_buf && err_sz > 0) {
       snprintf(err_buf, err_sz, "Failed opening source directory '%s'", src_dir);
     }
     return -1;
   }
 
-  struct dirent *de;
-  while ((de = readdir(d)) != NULL) {
-    if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
-      continue;
-    }
-    if (is_top_level && should_skip_top_entry(de->d_name)) {
+  const char *dname;
+  while ((dname = dir_listing_next(&dl)) != NULL) {
+    if (is_top_level && should_skip_top_entry(dname)) {
       continue;
     }
 
     char src_path[1024];
     size_t slen = strlen(src_dir);
     if (slen > 0 && src_dir[slen - 1] == '/') {
-      snprintf(src_path, sizeof(src_path), "%s%s", src_dir, de->d_name);
+      snprintf(src_path, sizeof(src_path), "%s%s", src_dir, dname);
     } else {
-      snprintf(src_path, sizeof(src_path), "%s/%s", src_dir, de->d_name);
+      snprintf(src_path, sizeof(src_path), "%s/%s", src_dir, dname);
     }
 
     char child_rel[EXT2_PATH_MAX];
     if (strcmp(dst_rel, "/") == 0) {
-      snprintf(child_rel, sizeof(child_rel), "/%s", de->d_name);
+      snprintf(child_rel, sizeof(child_rel), "/%s", dname);
     } else {
-      snprintf(child_rel, sizeof(child_rel), "%s/%s", dst_rel, de->d_name);
+      snprintf(child_rel, sizeof(child_rel), "%s/%s", dst_rel, dname);
     }
 
     struct stat st;
@@ -812,28 +932,29 @@ static int copy_tree_recursive(struct ext2_fs *fs,
       continue;
     }
 
-    int nlen = (int)strlen(de->d_name);
+    int nlen = (int)strlen(dname);
     if (nlen <= 0 || nlen > EXT2_NAME_MAX) continue;
 
     if (S_ISDIR(st.st_mode)) {
       uint16_t perm = (uint16_t)(st.st_mode & 07777u);
       if (perm == 0) perm = 0755u;
       uint32_t sub_ino = 0;
-      int rc = ext2_lookup(fs, dst_dir_ino, de->d_name, nlen, &sub_ino);
+      int rc = ext2_lookup(fs, dst_dir_ino, dname, nlen, &sub_ino);
       if (rc == -ENOENT) {
-        rc = ext2_mkdir(fs, dst_dir_ino, de->d_name, nlen, perm, &sub_ino);
+        rc = ext2_mkdir(fs, dst_dir_ino, dname, nlen, perm, &sub_ino);
       }
       if (rc != 0) {
-        closedir(d);
+        dir_listing_close(&dl);
         if (err_buf && err_sz > 0) {
           snprintf(err_buf, err_sz, "Failed creating dir '%s' (err=%d)", child_rel, rc);
         }
         return -1;
       }
+      apply_owner_then_mode(fs, sub_ino, &st, perm);
       if (copy_tree_recursive(fs, src_path, child_rel, sub_ino, 0,
                               copy_buf, copy_buf_sz,
                               files_copied, err_buf, err_sz) != 0) {
-        closedir(d);
+        dir_listing_close(&dl);
         return -1;
       }
     } else if (S_ISLNK(st.st_mode)) {
@@ -842,13 +963,13 @@ static int copy_tree_recursive(struct ext2_fs *fs,
       if (rlen > 0 && rlen < (long)sizeof(target)) {
         target[rlen] = '\0';
         uint32_t lino = 0;
-        int rc = ext2_lookup(fs, dst_dir_ino, de->d_name, nlen, &lino);
+        int rc = ext2_lookup(fs, dst_dir_ino, dname, nlen, &lino);
         if (rc == 0) {
-          (void)ext2_unlink(fs, dst_dir_ino, de->d_name, nlen);
+          (void)ext2_unlink(fs, dst_dir_ino, dname, nlen);
         }
-        rc = ext2_symlink(fs, dst_dir_ino, de->d_name, nlen, target, (int)rlen, &lino);
+        rc = ext2_symlink(fs, dst_dir_ino, dname, nlen, target, (int)rlen, &lino);
         if (rc != 0) {
-          closedir(d);
+          dir_listing_close(&dl);
           if (err_buf && err_sz > 0) {
             snprintf(err_buf, err_sz, "Failed creating symlink '%s' (err=%d)", child_rel, rc);
           }
@@ -864,15 +985,15 @@ static int copy_tree_recursive(struct ext2_fs *fs,
       if (perm == 0) perm = 0644u;
 
       uint32_t fino = 0;
-      int rc = ext2_lookup(fs, dst_dir_ino, de->d_name, nlen, &fino);
+      int rc = ext2_lookup(fs, dst_dir_ino, dname, nlen, &fino);
       if (rc == 0) {
         rc = ext2_truncate(fs, fino, 0ULL);
       } else if (rc == -ENOENT) {
-        rc = ext2_create(fs, dst_dir_ino, de->d_name, nlen, perm, &fino);
+        rc = ext2_create(fs, dst_dir_ino, dname, nlen, perm, &fino);
       }
       if (rc != 0) {
         close(sfd);
-        closedir(d);
+        dir_listing_close(&dl);
         if (err_buf && err_sz > 0) {
           snprintf(err_buf, err_sz, "Failed creating file '%s' (err=%d)", child_rel, rc);
         }
@@ -895,7 +1016,7 @@ static int copy_tree_recursive(struct ext2_fs *fs,
         int64_t wr = ext2_write(fs, fino, off, copy_buf, (uint64_t)rn);
         if (wr != rn) {
           close(sfd);
-          closedir(d);
+          dir_listing_close(&dl);
           if (err_buf && err_sz > 0) {
             snprintf(err_buf, err_sz, "Write failed on '%s' (err=%lld)",
                      child_rel, (long long)wr);
@@ -907,15 +1028,14 @@ static int copy_tree_recursive(struct ext2_fs *fs,
       close(sfd);
 
       if ((perm & 0111u) == 0 &&
-          (is_magic_exec || has_exec_suffix_or_dir(child_rel, de->d_name))) {
+          (is_magic_exec || has_exec_suffix_or_dir(child_rel, dname))) {
         perm = 0755u;
       }
 
+      apply_owner_then_mode(fs, fino, &st, perm);
       struct ext2_attr attr;
       memset(&attr, 0, sizeof(attr));
-      attr.valid = EXT2_ATTR_MODE | EXT2_ATTR_UID | EXT2_ATTR_GID |
-                   EXT2_ATTR_ATIME | EXT2_ATTR_MTIME;
-      attr.mode = perm;
+      attr.valid = EXT2_ATTR_ATIME | EXT2_ATTR_MTIME;
       attr.atime = (st.st_mtime > 0) ? (int64_t)st.st_mtime : (int64_t)engine_now();
       attr.mtime = attr.atime;
       (void)ext2_setattr(fs, fino, &attr);
@@ -923,7 +1043,7 @@ static int copy_tree_recursive(struct ext2_fs *fs,
     }
   }
 
-  closedir(d);
+  dir_listing_close(&dl);
   return 0;
 }
 
@@ -1022,21 +1142,26 @@ static int write_target_configs(struct ext2_fs *fs,
   (void)ext2_mkdir_p(fs, home_dir, 0755u, NULL);
 
   char buf[2048];
+  const char *fail_path = "target configuration";
 
   /* /etc/hostname */
   snprintf(buf, sizeof(buf), "%s\n", cfg->hostname);
+  fail_path = "/etc/hostname";
   if (ext2_write_text_file(fs, "/etc/hostname", buf, 0644u) != 0) goto wr_err;
 
   /* /etc/timezone */
   snprintf(buf, sizeof(buf), "%s\n", cfg->timezone);
+  fail_path = "/etc/timezone";
   if (ext2_write_text_file(fs, "/etc/timezone", buf, 0644u) != 0) goto wr_err;
 
   /* /etc/locale.conf */
   snprintf(buf, sizeof(buf), "LANG=%s\n", cfg->locale);
+  fail_path = "/etc/locale.conf";
   if (ext2_write_text_file(fs, "/etc/locale.conf", buf, 0644u) != 0) goto wr_err;
 
   /* /etc/vconsole.conf */
   snprintf(buf, sizeof(buf), "KEYMAP=%s\n", cfg->keymap);
+  fail_path = "/etc/vconsole.conf";
   if (ext2_write_text_file(fs, "/etc/vconsole.conf", buf, 0644u) != 0) goto wr_err;
 
   /* /etc/fstab */
@@ -1065,6 +1190,7 @@ static int write_target_configs(struct ext2_fs *fs,
              "PARTUUID=%s  /boot  vfat  defaults  0  2\n",
              p2_uuid, p1_uuid);
   }
+  fail_path = "/etc/fstab";
   if (ext2_write_text_file(fs, "/etc/fstab", buf, 0644u) != 0) goto wr_err;
 
   /* /etc/network/interfaces */
@@ -1089,11 +1215,13 @@ static int write_target_configs(struct ext2_fs *fs,
              cfg->net_dns[0] ? cfg->net_dns : "",
              cfg->net_dns[0] ? "\n" : "");
   }
+  fail_path = "/etc/network/interfaces";
   if (ext2_write_text_file(fs, "/etc/network/interfaces", buf, 0644u) != 0) goto wr_err;
 
   if (!cfg->net_dhcp && cfg->net_dns[0]) {
     snprintf(buf, sizeof(buf), "nameserver %s\n", cfg->net_dns);
-    if (ext2_write_text_file(fs, "/etc/resolv.conf", buf, 0644u) != 0) goto wr_err;
+    fail_path = "/etc/resolv.conf";
+  if (ext2_write_text_file(fs, "/etc/resolv.conf", buf, 0644u) != 0) goto wr_err;
   }
 
   /* /etc/hobbyos-install.conf */
@@ -1115,6 +1243,7 @@ static int write_target_configs(struct ext2_fs *fs,
            (unsigned)cfg->esp_mb, (unsigned)cfg->swap_mb,
            (cfg->swap_mb == 0) ? "none"
                                : (cfg->use_swap_partition ? "partition" : "file"));
+  fail_path = "/etc/hobbyos-install.conf";
   if (ext2_write_text_file(fs, "/etc/hobbyos-install.conf", buf, 0644u) != 0) goto wr_err;
 
   /* /etc/users.conf */
@@ -1126,9 +1255,11 @@ static int write_target_configs(struct ext2_fs *fs,
            cfg->fullname[0] ? cfg->fullname : cfg->username,
            cfg->username,
            cfg->user_password[0] ? "*" : "!");
+  fail_path = "/etc/users.conf";
   if (ext2_write_text_file(fs, "/etc/users.conf", buf, 0600u) != 0) goto wr_err;
 
   /* HobbyOS apt repository: archive keyring (binary), DEB822 source, policy, pin */
+  fail_path = "/usr/share/keyrings/hobbyos-archive.gpg";
   if (ext2_write_whole_file(fs, "/usr/share/keyrings/hobbyos-archive.gpg",
                             hobbyos_archive_key, HOBBYOS_ARCHIVE_KEY_LEN,
                             0644u) != 0) goto wr_err;
@@ -1146,6 +1277,7 @@ static int write_target_configs(struct ext2_fs *fs,
            "Signed-By: /usr/share/keyrings/hobbyos-archive.gpg\n",
            cfg->apt_url[0] ? cfg->apt_url : "http://192.168.0.30/hobbyos",
            apt_arch);
+  fail_path = "/etc/apt/sources.list.d/hobbyos.sources";
   if (ext2_write_text_file(fs, "/etc/apt/sources.list.d/hobbyos.sources",
                            buf, 0644u) != 0) goto wr_err;
 
@@ -1157,6 +1289,7 @@ static int write_target_configs(struct ext2_fs *fs,
            "Acquire::AllowDowngradeToInsecureRepositories \"false\";\n"
            "APT::Get::AllowUnauthenticated \"false\";\n"
            "APT::Sandbox::User \"root\";\n");
+  fail_path = "/etc/apt/apt.conf.d/99hobbyos";
   if (ext2_write_text_file(fs, "/etc/apt/apt.conf.d/99hobbyos",
                            buf, 0644u) != 0) goto wr_err;
 
@@ -1164,13 +1297,14 @@ static int write_target_configs(struct ext2_fs *fs,
            "Package: *\n"
            "Pin: release o=HobbyOS\n"
            "Pin-Priority: 900\n");
+  fail_path = "/etc/apt/preferences.d/10hobbyos";
   if (ext2_write_text_file(fs, "/etc/apt/preferences.d/10hobbyos",
                            buf, 0644u) != 0) goto wr_err;
 
   return 0;
 
 wr_err:
-  set_err(err_buf, err_sz, "Failed writing /etc configuration files");
+  snprintf(err_buf, err_sz, "Failed writing %s", fail_path);
   return -1;
 }
 

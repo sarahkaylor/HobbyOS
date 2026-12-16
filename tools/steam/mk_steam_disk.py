@@ -424,14 +424,15 @@ def collect_icewm_steam_menu_files(
 
     out: list[tuple[str, str, int]] = []
     for name, is_toolbar in (("menu", False), ("toolbar", True)):
-        src_text: str | None = None
-        if overlay_dir:
+        # Prefer the menu/toolbar already in the image: a customized rootfs can
+        # carry extra entries (Terminal, Chrome, ...).  Only fall back to the
+        # overlay's generated copy when the image has none at all.
+        src_text: str | None = ext2_cat_text(ext2_img, f"/ICEWM/{name}", debugfs)
+        if src_text is None and overlay_dir:
             cand = os.path.join(overlay_dir, "ICEWM", name)
             if os.path.isfile(cand):
                 with open(cand, "r", encoding="utf-8", errors="replace") as f:
                     src_text = f.read()
-        if src_text is None:
-            src_text = ext2_cat_text(ext2_img, f"/ICEWM/{name}", debugfs)
         if src_text is None:
             continue
         patched = patch_icewm_menu_text(src_text, is_toolbar=is_toolbar)

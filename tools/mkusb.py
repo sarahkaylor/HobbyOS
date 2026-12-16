@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -302,8 +303,30 @@ def is_slim_excluded(rel_f: str) -> bool:
     return False
 
 
-def copy_tree_clean(src: str, dst: str, slim: bool = False) -> None:
-    """Copy a rootfs directory tree into dst, skipping transient/boot-marker paths."""
+def _preserve_owner_mode(sp: str, dp: str, st: os.stat_result) -> None:
+    """Copy ownership + full mode bits (setuid/setgid/sticky) as root.
+
+    chown() clears setuid/setgid, so apply the owner first and the mode last.
+    No-op for non-root callers (mkusb has always produced root-owned trees)."""
+    if os.geteuid() != 0:
+        return
+    try:
+        os.chown(dp, st.st_uid, st.st_gid, follow_symlinks=False)
+    except OSError:
+        return
+    if not os.path.islink(dp):
+        try:
+            os.chmod(dp, stat.S_IMODE(st.st_mode))
+        except OSError:
+            pass
+
+
+def copy_tree_clean(src: str, dst: str, slim: bool = False, preserve: bool = False) -> None:
+    """Copy a rootfs directory tree into dst, skipping transient/boot-marker paths.
+
+    preserve=True keeps ownership and mode bits (needed for a Debian userspace
+    rootfs with setuid helpers and uid-1000 home directories) instead of the
+    flatten-to-root-0755/0644 behaviour used for the native HobbyOS rootfs."""
     skip_top = {"_e2r_tmp"} | (SLIM_SKIP_DIRS if slim else set())
     skip_rel = {"boot/INSTALL.MODE", "INSTALL.MODE"}
     for cur, dirs, files in os.walk(src, followlinks=False):
@@ -314,6 +337,11 @@ def copy_tree_clean(src: str, dst: str, slim: bool = False) -> None:
         else:
             dst_cur = os.path.join(dst, rel_cur)
         os.makedirs(dst_cur, exist_ok=True)
+        if preserve and rel_cur != ".":
+            try:
+                _preserve_owner_mode(cur, dst_cur, os.lstat(cur))
+            except OSError:
+                pass
         for d in dirs:
             sp = os.path.join(cur, d)
             dp = os.path.join(dst_cur, d)
@@ -321,6 +349,8 @@ def copy_tree_clean(src: str, dst: str, slim: bool = False) -> None:
                 if os.path.lexists(dp):
                     os.unlink(dp)
                 os.symlink(os.readlink(sp), dp)
+                if preserve:
+                    _preserve_owner_mode(sp, dp, os.lstat(sp))
         for fn in files:
             rel_f = fn if rel_cur == "." else f"{rel_cur}/{fn}".replace("\\", "/")
             if rel_f in skip_rel:
@@ -333,8 +363,12 @@ def copy_tree_clean(src: str, dst: str, slim: bool = False) -> None:
                 if os.path.lexists(dp):
                     os.unlink(dp)
                 os.symlink(os.readlink(sp), dp)
+                if preserve:
+                    _preserve_owner_mode(sp, dp, os.lstat(sp))
             else:
                 shutil.copy2(sp, dp)
+                if preserve:
+                    _preserve_owner_mode(sp, dp, os.lstat(sp))
 
     if slim:
         for rel in sorted(SLIM_KEEP_REL):
@@ -489,12 +523,14 @@ def populate_ext4_root(
     root_dir: str,
     mke2fs: str,
     e2fsck: str | None,
+    preserve: bool = False,
 ) -> None:
     p2_blocks = p2_sectors // 8  # 4096-byte blocks
     with open(p2_img, "wb") as f:
         f.truncate(p2_blocks * 4096)
 
-    ensure_stage_permissions(root_dir)
+    if not preserve:
+        ensure_stage_permissions(root_dir)
 
     cmd = [
         mke2fs,
@@ -711,6 +747,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Exclude bulky non-boot payloads (TOOLS, BROWSER.BIN, SRC.TAR, DOOM1.WAD, tests) for fast USB/E2E images",
     )
+    ap.add_argument(
+        "--preserve-rootfs",
+        action="store_true",
+        help="Keep file ownership and full mode bits (setuid/setgid/sticky) from --root-dir (for a Debian userspace rootfs)",
+    )
     ap.add_argument("--dry-run", action="store_true", help="Validate inputs and print planned layout without writing")
     ap.add_argument("--quiet", action="store_true", help="Suppress summary output")
     return ap.parse_args(argv)
@@ -921,7 +962,7 @@ def main(argv: list[str] | None = None) -> int:
 
         # Populate live rootfs staging directory
         if args.root_dir:
-            copy_tree_clean(args.root_dir, root_dir, slim=args.slim)
+            copy_tree_clean(args.root_dir, root_dir, slim=args.slim, preserve=args.preserve_rootfs)
         for d in ("bin", "sbin", "etc", "boot", "dev", "proc", "tmp", "mnt", "home", "TERMINFO/h"):
             os.makedirs(os.path.join(root_dir, d), exist_ok=True)
 
@@ -1027,7 +1068,7 @@ def main(argv: list[str] | None = None) -> int:
         esp_img = os.path.join(tmpdir, "esp.img")
         p2_img = os.path.join(tmpdir, "root.ext4")
         populate_fat16_esp(esp_img, p1_sectors, esp_dir, mkfs_fat, mmd, mcopy, fsck_fat)
-        populate_ext4_root(p2_img, p2_sectors, root_dir, mke2fs, e2fsck)
+        populate_ext4_root(p2_img, p2_sectors, root_dir, mke2fs, e2fsck, preserve=args.preserve_rootfs)
 
         ents = make_gpt_entries(p1_end_lba, p2_start_lba, p2_end_lba, p3_range)
         array_crc = zlib.crc32(ents) & 0xFFFFFFFF

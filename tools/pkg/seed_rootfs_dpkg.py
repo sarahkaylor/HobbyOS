@@ -238,6 +238,7 @@ def main(argv: list[str] | None = None) -> int:
 
     selected = list(dict.fromkeys(args.packages))
     new_stanzas: dict[str, str] = {}
+    new_keys: dict[tuple[str, str], str] = {}
     seeded = []
     missing = []
     for pkg in selected:
@@ -248,6 +249,7 @@ def main(argv: list[str] | None = None) -> int:
         ctl, stanza, file_list, md5_lines = deb_info(deb, arch, root)
         name = ctl["Package"]
         new_stanzas[name] = stanza
+        new_keys[(name, ctl.get("Architecture", ""))] = stanza
         with open(os.path.join(info_dir, f"{name}.list"), "w", encoding="utf-8") as f:
             f.write("/.\n")
             for p in file_list:
@@ -258,17 +260,43 @@ def main(argv: list[str] | None = None) -> int:
         seeded.append(f"{name} {ctl.get('Version', '?')} {ctl.get('Architecture', '?')}")
 
     # Preserve foreign stanzas, replace/insert ours, deterministic order.
-    final: dict[str, str] = {}
-    for st in old_stanzas:
+    # Stanzas are keyed by (package, architecture): a multiarch rootfs holds
+    # e.g. libc6:amd64 and libc6:i386 as two stanzas with the same Package
+    # name, and keying on the name alone silently drops one of them.
+    def stanza_key(st: str) -> tuple[str, str] | None:
         p = stanza_package(st)
-        if p and p not in new_stanzas:
-            final[p] = st
-    final.update(new_stanzas)
+        if not p:
+            return None
+        a = ""
+        for line in st.splitlines():
+            if line.startswith("Architecture:"):
+                a = line.split(":", 1)[1].strip()
+                break
+        return (p, a)
+
+    final: dict[tuple[str, str], str] = {}
+    for st in old_stanzas:
+        k = stanza_key(st)
+        if k and k not in new_keys:
+            final[k] = st
+    final.update(new_keys)
     with open(status_path, "w", encoding="utf-8") as f:
-        for p in sorted(final):
-            f.write(final[p].strip("\n") + "\n\n")
-    with open(os.path.join(dpkg_dir, "arch"), "w", encoding="utf-8") as f:
-        f.write(arch + "\n")
+        for k in sorted(final):
+            f.write(final[k].strip("\n") + "\n\n")
+    # Merge into the existing dpkg architecture list (dpkg --add-architecture
+    # i386 keeps i386 in this file; overwriting it would drop foreign arches).
+    arch_path = os.path.join(dpkg_dir, "arch")
+    existing_arches: list[str] = []
+    if os.path.isfile(arch_path):
+        try:
+            existing_arches = [ln.strip() for ln in open(arch_path, encoding="utf-8") if ln.strip()]
+        except OSError:
+            existing_arches = []
+    if arch not in existing_arches:
+        existing_arches.append(arch)
+    with open(arch_path, "w", encoding="utf-8") as f:
+        for a in existing_arches:
+            f.write(a + "\n")
     for extra in ("diversions", "statoverride"):
         p = os.path.join(dpkg_dir, extra)
         if not os.path.exists(p):
