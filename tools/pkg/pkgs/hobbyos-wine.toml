@@ -1,0 +1,25 @@
+# hobbyos-wine - default Wine 11.0 runtime for HobbyOS (x86_64 Linux ABI).
+# The same tree is staged into every x86_64 rootfs by
+# tools/wine/stage-wine-rootfs.sh and carried by the USB installer; this
+# package makes it part of the signed apt archive so `apt upgrade` updates it.
+name = "hobbyos-wine"
+version = "11.0-1"
+arch = ["amd64"]
+component = "main"
+section = "misc"
+priority = "required"
+depends = ["hobbyos-base (>= 1.0)", "libc6 (>= 2.31)"]
+description = """Default Wine 11.0 runtime for HobbyOS
+ The HobbyOS x86_64 Linux-ABI Wine runtime at /CP/WINE (bin, x86_64-unix
+ drivers, x86_64-windows DLLs, NLS/font data, winealsa and patched ntdll),
+ plus /usr/local/bin launchers for wine, wineserver, wineboot and winecfg.
+ Built from upstream Wine 11.0 against the glibc 2.31 sysroot with the
+ tracked HobbyOS patches, X11, ntsync and ALSA support.
+"""
+files = [
+  { tree_src = "$OBJ_DIR/rootfs_stage/CP/WINE", dest = "/CP/WINE" },
+  { src = "$REPO_ROOT/tools/wine/bin/wine", dest = "/usr/local/bin/wine", mode = "0755" },
+  { src = "$REPO_ROOT/tools/wine/bin/wineserver", dest = "/usr/local/bin/wineserver", mode = "0755" },
+  { src = "$REPO_ROOT/tools/wine/bin/wineboot", dest = "/usr/local/bin/wineboot", mode = "0755" },
+  { src = "$REPO_ROOT/tools/wine/bin/winecfg", dest = "/usr/local/bin/winecfg", mode = "0755" },
+]

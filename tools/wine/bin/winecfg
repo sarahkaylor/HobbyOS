@@ -1,0 +1,3 @@
+#!/bin/sh
+# HobbyOS default winecfg launcher (see /CP/WINE).
+exec /CP/WINE/bin/winecfg "$@"

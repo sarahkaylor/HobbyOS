@@ -1313,24 +1313,40 @@
     "notes": "[size is partial: 0 of 3 files measured; the rest are unbuilt or live outside this tree] Unity/Mono game payload, 806 MB apparent (Makefile:3156-3164), staged by tools/rw/mkdisk-rimworld.sh (DEST ::/GAMES/RIMWORLD, line 41). The script refuses a payload that lives inside the repo (mkdisk-rimworld.sh:236-240), so this can only ever be a fetch-and-stage package. Three non-obvious files: UnityPlayer.so is dlopen()ed from /RWDSO (31 MB, :127-133); the shipped RimWorldLinux stub is ET_EXEC linked at 0x200000 and is REFUSED by the kernel (spawn_ex ENOEXEC), so an in-tree AD-9 launcher replaces it and the original is kept as RimWorldLinux.orig (:135-158); libz.so.1 and libstdc++.so.6 must come from a glibc-2.31-era distro or Mono will not load (:160-190). DT_NEEDED of the real binary is not measurable here (payload absent); its documented needs are glibc 2.31, libX11, libGL, libz, libstdc++ (mkdisk-rimworld.sh:96-101)."
   },
   {
-    "package": "steam-proton",
-    "kind": "linux-elf",
-    "arch": "intel",
-    "component": "hobbyos",
-    "depends": [
-      "hobbyos-glibc231",
-      "hobbyos-mesa",
-      "hobbyos-xcompat"
-    ],
+    "package": "hobbyos-wine",
+    "kind": "data",
+    "arch": "amd64",
+    "component": "main",
+    "depends": ["hobbyos-base", "libc6 (>= 2.31)"],
     "files": [
       {
-        "src": "Proton/Wine runtime ('Proton - Experimental' from the Steam library)",
+        "tree_src": "$OBJ_DIR/rootfs_stage/CP/WINE",
         "dest": "/CP/WINE",
+        "mode": "0755"
+      },
+      {
+        "src": "tools/wine/bin/wine",
+        "dest": "/usr/local/bin/wine",
+        "mode": "0755"
+      },
+      {
+        "src": "tools/wine/bin/wineserver",
+        "dest": "/usr/local/bin/wineserver",
+        "mode": "0755"
+      },
+      {
+        "src": "tools/wine/bin/wineboot",
+        "dest": "/usr/local/bin/wineboot",
+        "mode": "0755"
+      },
+      {
+        "src": "tools/wine/bin/winecfg",
+        "dest": "/usr/local/bin/winecfg",
         "mode": "0755"
       }
     ],
-    "approx_bytes": 211812352,
-    "notes": "[size is partial: 0 of 1 files measured; the rest are unbuilt or live outside this tree] Steam's Proton (Wine) runtime used by the Cyberpunk 2077 lane: 202 MiB at /CP/WINE (docs/cyberpunk.md:214) -> 211,812,352 B. Research infrastructure, not a shipped package: no recipe in this tree installs /CP, and the Steam client itself is deliberately absent (only Proton's steam.exe bridge and lsteamclient are in the process tree, docs/cyberpunk.md:58-72). Every ELF in the closure audits <= GLIBC_2.31 (docs/cp-audio.md:202)."
+    "approx_bytes": 215000000,
+    "notes": "Default required Wine 11.0 runtime for HobbyOS x86_64 (docs/wine.md). Packed from strix wine-cp2/stage/CP/WINE (X11 + ntsync + winealsa + winevulkan, tracked patches in tools/cp/wine-patches): 205 MiB / 1,013 files at /CP/WINE, 34 MiB xz in third_party/wine/hobbyos-wine-11.0-amd64.tar.xz. Staged into every ARCH=intel rootfs by tools/wine/stage-wine-rootfs.sh, inherited by the USB installer, and seeded as a required apt package via tools/pkg/pkgs/hobbyos-wine.toml."
   },
   {
     "package": "steam",

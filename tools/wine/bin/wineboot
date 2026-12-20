@@ -1,0 +1,3 @@
+#!/bin/sh
+# HobbyOS default wineboot launcher (see /CP/WINE).
+exec /CP/WINE/bin/wineboot "$@"

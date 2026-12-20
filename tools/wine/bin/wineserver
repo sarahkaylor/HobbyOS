@@ -1,0 +1,3 @@
+#!/bin/sh
+# HobbyOS default Wine server launcher (see /CP/WINE).
+exec /CP/WINE/bin/wineserver "$@"

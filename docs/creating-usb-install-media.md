@@ -40,7 +40,7 @@ Notes:
   ```sh
   PATH="/opt/homebrew/opt/e2fsprogs/sbin:$PATH" make -j8 ARCH=intel usb-image
   ```
-- `make usb-image` sets `DESKTOP=icewm` (the only permitted desktop in the installer) and `USB_SLIM=1` by default, keeping the full IceWM desktop stack while omitting bulky optional payloads (`TOOLS`, `SRC.TAR`, `DOOM1.WAD`, `tests`). Pass `USB_SLIM=0` to build a full-payload USB image.
+- `make usb-image` sets `DESKTOP=icewm` (the only permitted desktop in the installer) and `USB_SLIM=1` by default, keeping the full IceWM desktop stack while omitting bulky optional payloads (`TOOLS`, `SRC.TAR`, `DOOM1.WAD`, `tests`). Pass `USB_SLIM=0` to build a full-payload USB image.  x86_64 USB images always include the required Wine 11.0 runtime at `/CP/WINE` and its launchers (see [wine.md](wine.md)).
 - If you switch between `ARCH=intel` and `ARCH=arm` in the same checkout, remove stale root kernel images first so the wrong architecture is not staged:
   ```sh
   rm -f hobbyos.elf hobbyos.bin

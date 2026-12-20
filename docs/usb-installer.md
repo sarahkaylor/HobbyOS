@@ -39,6 +39,15 @@ with their IceWM launchers (`hobbyos-launch-chrome`, `hobbyos-launch-steam`).
 menu on the live USB and on the installed system. See
 [app-installers.md](app-installers.md) for details.
 
+### Default Wine runtime on x86_64 images
+
+Every x86_64 (`ARCH=intel`) USB image also carries the default Wine 11.0
+runtime at `/CP/WINE` with `/usr/local/bin/{wine,wineserver,wineboot,winecfg}`
+wrappers, inherited from the staged rootfs; the same tree is registered in the
+image's dpkg database as the required `hobbyos-wine` package so it survives
+installation and is updated by apt.  See [wine.md](wine.md).  ARM64 images do
+not include the x86_64 Wine payload (the runtime is x86_64 Linux-ABI only).
+
 ---
 
 ## 2. Building the USB Image

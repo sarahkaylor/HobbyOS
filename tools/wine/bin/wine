@@ -1,0 +1,4 @@
+#!/bin/sh
+# HobbyOS default Wine launcher.  The runtime is part of the base rootfs at
+# /CP/WINE and is updated by the hobbyos-wine package.
+exec /CP/WINE/bin/wine "$@"
