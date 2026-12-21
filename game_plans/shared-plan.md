@@ -27,6 +27,23 @@ Per-game status/evidence lives in [`README.md`](README.md); verdicts are owned b
 - Keep ARM64 builds/tests and the existing `tools/games/tests/run_tests.sh`
   green.
 
+## Per-game VM policy
+
+Each game plan owns a dedicated HobbyOS VM for the duration of its work, named
+after the game (the slug in its plan filename, e.g. `tomb-raider`,
+`satisfactory`, `starfield`). Do not share VM 214 between parallel game
+workers. Clone the VM 214 baseline configuration/disk into a new VMID with its
+own writable ext4 game data volume, snapshot it before changes, and stop/remove
+it when the work/evidence is complete.
+
+Use a **software GPU only** in these per-game VMs: no hostpci/hardware GPU
+passthrough and no NVK/nouveau hardware ICD. Use a virtual display device with
+Mesa software rendering (`LIBGL_ALWAYS_SOFTWARE=1`, `GALLIUM_DRIVER=llvmpipe`,
+`MESA_LOADER_DRIVER_OVERRIDE=llvmpipe`,
+`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json`). Keep game libraries on
+the VM's writable ext4 volume, never on boot p1/FAT16. VM 214 remains the
+real-GPU reference/validation machine.
+
 ## Shared enablers (execution order by leverage)
 
 ### E2 — Wine 11 platform rebuild (first; unblocks TLS/media/PE32)

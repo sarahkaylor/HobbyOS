@@ -28,6 +28,14 @@ Generated from the current `evidence/games/acceptance.json` snapshot. Each file 
 | 1983260 | Dungeons of Hinterberg | PARTIAL | PASS | PASS | PASS | NOT_RUN | [`1983260-dungeons-of-hinterberg.md`](1983260-dungeons-of-hinterberg.md) | [`evidence/games/1983260/20261220T2025Z`](../evidence/games/1983260/20261220T2025Z) |
 | 2457220 | Avowed | PARTIAL | PASS | FAIL | FAIL | NOT_RUN | [`2457220-avowed.md`](2457220-avowed.md) | [`evidence/games/2457220/20261221T0440Z`](../evidence/games/2457220/20261221T0440Z) |
 | 2623190 | The Elder Scrolls IV: Oblivion Remastered | PARTIAL | PASS | FAIL | FAIL | NOT_RUN | [`2623190-oblivion-remastered.md`](2623190-oblivion-remastered.md) | [`evidence/games/2623190/20261221T1804Z`](../evidence/games/2623190/20261221T1804Z) |
+| 2899050 | Desert Stalker | PASS | PASS | PASS | PASS | PASS | [`2899050-desert-stalker.md`](2899050-desert-stalker.md) | [`evidence/games/2899050/20261220T0023Z`](../evidence/games/2899050/20261220T0023Z) |
+
+## Per-game VM and software GPU policy
+
+Each per-game plan instructs its worker to create a dedicated HobbyOS VM named
+after that game for the duration of the work, cloned from the VM 214 baseline,
+and to use **only a software GPU** (`llvmpipe`/`lavapipe`, no hardware GPU
+passthrough or NVK). Do not share VM 214 between parallel workers.
 
 ## Shared plan
 
