@@ -102,6 +102,11 @@ STEAM_AMD64_PKGS=(
   libx11-6 libx11-xcb1 libxcb1 libxcb-dri3-0 libxcb-present0 libxcb-sync1
   libxcomposite1 libxdamage1 libxext6 libxfixes3 libxi6 libxrandr2
   libxrender1 libxtst6 libxshmfence1 libxkbcommon0
+  libsdl2-2.0-0 libcurl3-gnutls libatk-bridge2.0-0 libatspi2.0-0 libcups2
+  libxss1 libxcursor1 libxinerama1 libxxf86vm1 libxcb-randr0 libxcb-shape0
+  libxcb-xfixes0 libxcb-xkb1 libxcb-screensaver0 libxcb-damage0
+  libwayland-client0 libwayland-cursor0 libwayland-egl1 libdecor-0-0
+  libopengl0 libgles2
   adwaita-icon-theme hicolor-icon-theme shared-mime-info desktop-file-utils
   fontconfig fonts-dejavu fonts-liberation fonts-noto-color-emoji
 )
@@ -297,6 +302,10 @@ if [ -r /run/user/1000/hobbyos-session.env ]; then
   set +a
 fi
 export DISPLAY="${DISPLAY:-:0}"
+# HobbyOS X11 DRI3: use Mesa Zink on NVK (the stock nouveau DRI path is
+# unsupported and its GEM_PUSHBUF ioctl is rejected by nv_drm).
+export GALLIUM_DRIVER="${GALLIUM_DRIVER:-zink}"
+export MESA_LOADER_DRIVER_OVERRIDE="${MESA_LOADER_DRIVER_OVERRIDE:-zink}"
 if [ -r /etc/fonts/fonts.conf ] && { [ -z "${FONTCONFIG_FILE:-}" ] || [ "${FONTCONFIG_FILE}" = "/X11/FONTS.CNF" ]; }; then
   export FONTCONFIG_FILE="/etc/fonts/fonts.conf"
 fi
@@ -365,6 +374,11 @@ set -u
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/APPS:/TOOLS:/"
 DISPLAY="${DISPLAY:-:0}"
 export DISPLAY
+# dbus-activated clients (xdg-desktop-portal-gtk etc.) inherit the session
+# dbus-daemon environment; without this they open classic nouveau GL and hit
+# HobbyOS's rejected GEM_PUSHBUF (-EINVAL) then segfault.
+export GALLIUM_DRIVER="${GALLIUM_DRIVER:-zink}"
+export MESA_LOADER_DRIVER_OVERRIDE="${MESA_LOADER_DRIVER_OVERRIDE:-zink}"
 
 STAY_ALIVE=1
 for arg in "$@"; do
@@ -480,6 +494,8 @@ fi
   printf 'DBUS_SESSION_BUS_ADDRESS=%s\n' "$SESSION_BUS_ADDR"
   printf 'PULSE_SERVER=unix:%s\n' "$PULSE_SOCK"
   printf 'PULSE_RUNTIME_PATH=%s\n' "$PULSE_DIR"
+  printf 'GALLIUM_DRIVER=zink\n'
+  printf 'MESA_LOADER_DRIVER_OVERRIDE=zink\n'
 } > "$ENV_TMP"
 chmod 0644 "$ENV_TMP"
 chown 1000:1000 "$ENV_TMP" 2>/dev/null || true

@@ -357,7 +357,15 @@ static int64_t shm_at(struct process *p, int id, uint64_t addr, int flg) {
     if (rc == -ENOMEM)
       rc = -EINVAL; /* occupied (SHM_REMAP is not modelled) */
   } else {
-    rc = vm_region_alloc_hole(as, USER_MMAP_BASE_V2, USER_MMAP_LIMIT_V2, len,
+    /* Native processes map in the 18 GiB USER_MMAP slot; compat processes
+       (Wine/Cyberpunk reserve ~141 GiB of PROT_NONE VA) use the full compat
+       high band so an XShm attach still finds a hole after Wine's probes. */
+    uint64_t hole_lo = USER_MMAP_BASE_V2, hole_hi = USER_MMAP_LIMIT_V2;
+    if (as->layout == VM_LAYOUT_COMPAT) {
+      hole_lo = 0x4000000000ULL; /* 256 GiB, comfortably inside CP high band */
+      hole_hi = CP_VA_HI;
+    }
+    rc = vm_region_alloc_hole(as, hole_lo, hole_hi, len,
                               prot, VMK_SHARED, VM_MAP_SHARED, obj, 0, &base);
   }
   vm_object_unref(obj); /* the region record holds its own reference */

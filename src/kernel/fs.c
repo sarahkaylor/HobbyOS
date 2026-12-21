@@ -6595,6 +6595,227 @@ static int f1_copy_iovs(const struct k_msghdr *msg, struct k_iovec *iov,
   return 0;
 }
 
+/* IA-32 AF_UNIX sendmsg/recvmsg bridge: the i386 msghdr uses a 12-byte
+ * cmsghdr (32-bit cmsg_len/level/type) and 4-byte alignment, while the
+ * 64-bit fs code uses 16-byte LP64 cmsghdr helpers.  Keep the 32-bit codec
+ * local so LP64 paths stay untouched. */
+static uint32_t ipc32_rd32(const uint8_t *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+         ((uint32_t)p[3] << 24);
+}
+static void ipc32_wr32(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)(v & 0xff); p[1] = (uint8_t)((v >> 8) & 0xff);
+  p[2] = (uint8_t)((v >> 16) & 0xff); p[3] = (uint8_t)((v >> 24) & 0xff);
+}
+static uint32_t ipc32_align(uint32_t len) { return (len + 3u) & ~3u; }
+static uint32_t ipc32_space(uint32_t nfds) { return ipc32_align(12u + 4u * nfds); }
+static int ipc32_parse(const uint8_t *ctrl, uint32_t len, struct ipc_cmsg_fds *out) {
+  out->nfds = 0; out->has_cred = 0; out->cred.pid = 0; out->cred.uid = 0; out->cred.gid = 0;
+  if (!ctrl || len == 0) return -EINVAL;
+  uint32_t off = 0;
+  while (len - off >= 12) {
+    uint32_t clen = ipc32_rd32(ctrl + off);
+    int32_t level = (int32_t)ipc32_rd32(ctrl + off + 4);
+    int32_t type = (int32_t)ipc32_rd32(ctrl + off + 8);
+    if (clen < 12u || clen > len - off) return -EINVAL;
+    if ((clen & 3u) != 0 || ((clen - 12u) & 3u) != 0) return -EINVAL;
+    if (level != K_SOL_SOCKET) return -EINVAL;
+    if (type == K_SCM_RIGHTS) {
+      uint32_t n = (clen - 12u) / 4u;
+      if (n == 0) return -EINVAL;
+      if (out->nfds + (int)n > K_IPC_MAX_FDS) return -EMSGSIZE;
+      for (uint32_t i = 0; i < n; i++)
+        out->fds[out->nfds++] = (int)ipc32_rd32(ctrl + off + 12 + i * 4);
+    } else if (type == K_SCM_CREDENTIALS) {
+      if (clen != 24u) return -EINVAL;
+      out->cred.pid = (int32_t)ipc32_rd32(ctrl + off + 12);
+      out->cred.uid = ipc32_rd32(ctrl + off + 16);
+      out->cred.gid = ipc32_rd32(ctrl + off + 20);
+      out->has_cred = 1;
+    } else {
+      return -EINVAL;
+    }
+    off += clen;
+    uint32_t nxt = ipc32_align(off);
+    if (nxt <= len) off = nxt; else break;
+  }
+  if (out->nfds == 0 && !out->has_cred) return -EINVAL;
+  return 0;
+}
+static uint32_t ipc32_emit_fds(uint8_t *buf, const int *fds, int nfds) {
+  uint32_t clen = 12u + 4u * (uint32_t)nfds;
+  ipc32_wr32(buf + 0, clen);
+  ipc32_wr32(buf + 4, (uint32_t)K_SOL_SOCKET);
+  ipc32_wr32(buf + 8, (uint32_t)K_SCM_RIGHTS);
+  for (int i = 0; i < nfds; i++) ipc32_wr32(buf + 12 + i * 4, (uint32_t)fds[i]);
+  return clen;
+}
+static uint32_t ipc32_emit_cred(uint8_t *buf, const struct k_ucred *cred) {
+  ipc32_wr32(buf + 0, 24u);
+  ipc32_wr32(buf + 4, (uint32_t)K_SOL_SOCKET);
+  ipc32_wr32(buf + 8, (uint32_t)K_SCM_CREDENTIALS);
+  ipc32_wr32(buf + 12, cred ? (uint32_t)cred->pid : 0u);
+  ipc32_wr32(buf + 16, cred ? cred->uid : 0u);
+  ipc32_wr32(buf + 20, cred ? cred->gid : 0u);
+  return 24u;
+}
+
+int file_is_unix_socket(struct process *p, int fd) {
+  int err = 0;
+  struct file *f = f1_msg_socket(process_group(p), fd, &err);
+  return f != 0;
+}
+
+int file_sendmsg32_unix(struct process *p, int fd, const struct k_iovec *iov,
+                        int iovlen, const uint8_t *ctrl, uint32_t ctrllen,
+                        int flags) {
+  struct process *pg = process_group(p);
+  int err = 0;
+  struct file *f = f1_msg_socket(pg, fd, &err);
+  if (!f) return err;
+  int ferr = ipc_msg_flags_ok(flags, 0);
+  if (ferr != 0) return ferr;
+  if (iovlen < 1 || iovlen > K_IPC_MAX_IOV) return -EINVAL;
+  uint64_t total = 0;
+  for (int i = 0; i < iovlen; i++) {
+    if (iov[i].len > 0 && !sys_user_range_ok(iov[i].base, iov[i].len)) return -EFAULT;
+    total += iov[i].len;
+    if (total > 0x7fffffffULL) return -EMSGSIZE;
+  }
+  int is_stream = usock_type(f->usock.ptr) == K_UNIX_STREAM;
+  int nfds = 0, fds_user[K_IPC_MAX_FDS];
+  int has_cred = 0;
+  struct k_ucred send_cred = {0, 0, 0};
+  if (ctrllen > 0) {
+    if (!ctrl) return -EINVAL;
+    if (ctrllen > K_IPC_CTRL_MAX) return -EINVAL;
+    struct ipc_cmsg_fds parsed;
+    int cr = ipc32_parse(ctrl, ctrllen, &parsed);
+    if (cr != 0) return cr;
+    nfds = parsed.nfds;
+    for (int i = 0; i < nfds; i++) fds_user[i] = parsed.fds[i];
+    if (parsed.has_cred) {
+      extern int linux_ns_getpid(struct process *p) __attribute__((weak));
+      extern int linux_ns_resolve_pid(struct process *caller, int vpid) __attribute__((weak));
+      extern int linux_ns_to_kuid(struct process *p, uint32_t uid, uint32_t *kuid_out) __attribute__((weak));
+      extern int linux_ns_to_kgid(struct process *p, uint32_t gid, uint32_t *kgid_out) __attribute__((weak));
+      extern int linux_ns_in_init_userns(struct process *p) __attribute__((weak));
+      extern int linux_cred_capable(struct process *p, int cap) __attribute__((weak));
+      struct k_ucred real;
+      usock_capture_current_cred(&real);
+      if (parsed.cred.pid < 0) return -EINVAL;
+      int in_init_u = !linux_ns_in_init_userns || linux_ns_in_init_userns(p);
+      int cap_admin = in_init_u && linux_cred_capable && linux_cred_capable(p, 21);
+      int cap_setuid = in_init_u && linux_cred_capable && linux_cred_capable(p, 7);
+      int cap_setgid = in_init_u && linux_cred_capable && linux_cred_capable(p, 6);
+      int my_vpid = linux_ns_getpid ? linux_ns_getpid(p) : real.pid;
+      int32_t host_pid = real.pid;
+      if (parsed.cred.pid != my_vpid) {
+        if (!cap_admin) return -EPERM;
+        if (linux_ns_resolve_pid) {
+          int rp = linux_ns_resolve_pid(p, parsed.cred.pid);
+          host_pid = (rp > 0) ? (int32_t)rp : parsed.cred.pid;
+        } else host_pid = parsed.cred.pid;
+      }
+      uint32_t host_uid = parsed.cred.uid;
+      if (linux_ns_to_kuid && linux_ns_to_kuid(p, parsed.cred.uid, &host_uid) != 0) return -EPERM;
+      if (host_uid != real.uid && !cap_setuid && !cap_admin) return -EPERM;
+      uint32_t host_gid = parsed.cred.gid;
+      if (linux_ns_to_kgid && linux_ns_to_kgid(p, parsed.cred.gid, &host_gid) != 0) return -EPERM;
+      if (host_gid != real.gid && !cap_setgid && !cap_admin) return -EPERM;
+      send_cred.pid = host_pid; send_cred.uid = host_uid; send_cred.gid = host_gid;
+      has_cred = 1;
+    }
+  }
+  if (!is_stream && total > K_UNIX_MSG_MAX) return -EMSGSIZE;
+  if (is_stream && total == 0) return 0;
+  int gfds[K_IPC_MAX_FDS];
+  int taken = 0;
+  for (int i = 0; i < nfds; i++) {
+    int ufd = fds_user[i], g2 = -1;
+    if (ufd >= 0 && ufd < MAX_OPEN_FDS) g2 = pg->open_fds[ufd];
+    if (g2 < 0 || g2 >= MAX_GLOBAL_FILES || fs_msg_ref_gfd(g2) != 0) {
+      err = -EBADF;
+      goto release32;
+    }
+    gfds[taken++] = g2;
+  }
+  {
+    int nonblock = (flags & K_MSG_DONTWAIT) != 0;
+    int r = usock_send_msg_ex(f->usock.ptr, f->usock.end, iov, iovlen,
+                              (int)total, gfds, nfds, has_cred ? &send_cred : 0,
+                              has_cred, nonblock);
+    if (r < 0) { err = r; goto release32; }
+    return r;
+  }
+release32:
+  for (int i = 0; i < taken; i++) fs_close_global(gfds[i]);
+  return err;
+}
+
+int file_recvmsg32_unix(struct process *p, int fd, const struct k_iovec *iov,
+                        int iovlen, uint8_t *out_ctrl, uint32_t *out_ctrllen,
+                        uint32_t ctrl_cap, int32_t *out_flags, int flags) {
+  struct process *pg = process_group(p);
+  int err = 0;
+  struct file *f = f1_msg_socket(pg, fd, &err);
+  if (!f) return err;
+  int ferr = ipc_msg_flags_ok(flags, 1);
+  if (ferr != 0) return ferr;
+  if (iovlen < 0 || iovlen > K_IPC_MAX_IOV) return -EINVAL;
+  int cap = 0;
+  for (int i = 0; i < iovlen; i++) {
+    if (iov[i].len > 0 && !sys_user_range_ok(iov[i].base, iov[i].len)) return -EFAULT;
+    if (iov[i].len > 0x7fffffffULL || (uint64_t)cap + iov[i].len > 0x7fffffffULL) return -EMSGSIZE;
+    cap += (int)iov[i].len;
+  }
+  int peek = (flags & K_MSG_PEEK) != 0;
+  int rpeek_flags = (peek ? 1 : 0) | ((flags & K_MSG_TRUNC) ? 2 : 0);
+  int want_cred = usock_get_passcred(f->usock.ptr, f->usock.end);
+  uint32_t maxfds = 0;
+  if (out_ctrl && ctrl_cap > 0) {
+    uint32_t avail = ctrl_cap > K_IPC_CTRL_MAX ? K_IPC_CTRL_MAX : ctrl_cap;
+    if (want_cred) avail = avail >= 24u ? avail - 24u : 0u;
+    while (maxfds < K_IPC_MAX_FDS && ipc32_space(maxfds + 1) <= avail) maxfds++;
+  }
+  int nonblock = (flags & K_MSG_DONTWAIT) != 0;
+  int cmsg_cloexec = (flags & K_MSG_CMSG_CLOEXEC) != 0;
+  int got = 0, trunc = 0, nfds = 0, ctrunc = 0, got_cred = 0;
+  int fds_user[K_IPC_MAX_FDS];
+  struct k_ucred recv_cred = {0, 0, 0};
+  int r = usock_recv_msg_ex(f->usock.ptr, f->usock.end, iov, iovlen, cap,
+                            &got, &trunc, fds_user, (int)maxfds, &nfds,
+                            &recv_cred, &got_cred, &ctrunc, nonblock,
+                            cmsg_cloexec, rpeek_flags);
+  if (r < 0) return r;
+  uint32_t out_len = 0;
+  uint8_t cbuf[K_IPC_CTRL_MAX];
+  if (want_cred && got_cred) {
+    fs_translate_ucred_for_receiver(p, &recv_cred);
+    if (out_ctrl && ctrl_cap >= 24u) {
+      ipc32_emit_cred(cbuf, &recv_cred);
+      out_len = 24u;
+    } else ctrunc = 1;
+  }
+  if (nfds > 0) {
+    uint32_t flen = ipc32_emit_fds(cbuf + out_len, fds_user, nfds);
+    uint32_t fspace = ipc32_space((uint32_t)nfds);
+    if (ctrl_cap >= out_len + fspace) {
+      for (uint32_t z = flen; z < fspace; z++) cbuf[out_len + z] = 0;
+      out_len += fspace;
+    } else {
+      out_len += flen;
+    }
+  }
+  if (out_ctrl && out_len > 0) {
+    if (out_len > ctrl_cap) out_len = ctrl_cap;
+    for (uint32_t i = 0; i < out_len; i++) out_ctrl[i] = cbuf[i];
+  }
+  if (out_ctrllen) *out_ctrllen = out_len;
+  if (out_flags) *out_flags = (int32_t)((trunc ? K_MSG_TRUNC : 0) | (ctrunc ? K_MSG_CTRUNC : 0));
+  return got;
+}
+
 /* SYS_SENDMSG (78).  One-shot: nothing is enqueued unless every fd validates
  * and the queue accepts the whole message (streams may write partially). */
 int file_sendmsg(struct process *p, int fd, uint64_t umsg, int flags) {

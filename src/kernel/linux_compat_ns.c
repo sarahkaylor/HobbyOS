@@ -1043,6 +1043,8 @@ static int lns_mnt_resolve_rel(const char *ns_cwd, const char *in, char *out,
                             out, cap);
 }
 
+static spinlock_t g_ns_lock;
+
 int lns_mnt_mount(struct lns_mnt_ns *ns, int nsid, const char *ns_cwd,
                   const char *ns_src_in, const char *ns_dst_in,
                   const char *fstype, uint64_t flags, int src_is_file,
@@ -1219,6 +1221,38 @@ int lns_mnt_mount(struct lns_mnt_ns *ns, int nsid, const char *ns_cwd,
     ne.parent_id = parent_id;
     ns_strcpy(ne.dst, sizeof(ne.dst), ns_dst);
     ns_strcpy(ne.src, sizeof(ne.src), "/proc");
+    rc = lns_mnt_push_ent(ns, &ne);
+    if (rc != 0) return rc;
+    lns_mnt_recompute_ro(ns);
+    ns->modified = 1;
+    return 0;
+  }
+
+  if (ns_streq(fstype, "nfs")) {
+    /* HobbyOS has a native read-only NFSv3 client (src/kernel/nfs.c); expose
+     * it through the Linux mount(2) ABI so stock mount -t nfs works.  The
+     * NFS mount does network RPC and VFS work, so drop g_ns_lock across it
+     * (the namespace caller holds the spinlock). */
+    if (!ns_src_in || !ns_src_in[0]) return -EINVAL;
+    char host_tgt[VFS_PATH_MAX];
+    rc = lns_mnt_resolve(ns, ns_dst, host_tgt, sizeof(host_tgt), 0);
+    if (rc != 0) return rc;
+    extern int vfs_mount(const char *source, const char *target);
+    spinlock_release(&g_ns_lock);
+    int vr = vfs_mount(ns_src_in, host_tgt);
+    spinlock_acquire(&g_ns_lock);
+    if (vr != 0) return -EINVAL;
+    struct lns_mnt_ent ne;
+    uint8_t *z = (uint8_t *)&ne;
+    for (unsigned i = 0; i < sizeof(ne); i++) z[i] = 0;
+    ne.active = 1;
+    ne.rdonly = 1;
+    ne.prop = parent_prop;
+    ne.mnt_flags = (uint32_t)(flags & 0xFFFFFFFFu);
+    ne.mnt_id = ns->next_mnt_id++;
+    ne.parent_id = parent_id;
+    ns_strcpy(ne.dst, sizeof(ne.dst), ns_dst);
+    ns_strcpy(ne.src, sizeof(ne.src), host_tgt);
     rc = lns_mnt_push_ent(ns, &ne);
     if (rc != 0) return rc;
     lns_mnt_recompute_ro(ns);
@@ -1559,7 +1593,6 @@ static uint32_t g_active_user_namespaces = 1;
 static uint32_t g_next_fs_group = 1;
 static uint32_t g_mntns_gen = 1;
 
-static spinlock_t g_ns_lock;
 static volatile int g_ns_ready;
 
 static void ns_init_once(void) {

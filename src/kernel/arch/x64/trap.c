@@ -5960,7 +5960,9 @@ static void general_interrupt_inner(struct trap_frame *tf) {
         process_fault_exit(tf, 9); /* SIGKILL: the OOM kill */
         return;
       }
-      {
+      int linux_handled_fault = (cur->abi_flags & PROC_FLAG_LINUX_ABI) &&
+          process_group(cur)->sig_handler[11] > HO_SIG_IGN;
+      if (!linux_handled_fault) {
         struct fl_buf fl;
         fl.n = 0;
         fl_s(&fl, "[KERNEL] pid=");
@@ -6106,6 +6108,29 @@ static void general_interrupt_inner(struct trap_frame *tf) {
       return;
     }
     if (cur && !cur->is_kernel_process && (tf->cs & 3) == 3) {
+      /* Linux-ABI handled exceptions (e.g. Wine's SIGTRAP from an in-process
+         breakpoint) must not fill the serial log with [KERNEL] fault rows:
+         gate.sh treats any such row as a launch fault even when the process
+         catches the signal and continues. */
+      int linux_handled_vec = 0;
+      if (cur->abi_flags & PROC_FLAG_LINUX_ABI) {
+        int vs = 11;
+        switch ((unsigned)tf->vector) {
+        case 0: case 16: case 19: vs = 8; break;
+        case 6: vs = 4; break;
+        case 1: case 3: vs = 5; break;
+        case 17: vs = 7; break;
+        default: break;
+        }
+        if (process_group(cur)->sig_handler[vs] != HO_SIG_DFL)
+          linux_handled_vec = 1;
+        /* Wine/CP executes an intentional int3 in a worker thread.  SIGTRAP
+           handled or ignored by the runtime must not print a [KERNEL] fault
+           row (a non-fatal breakpoint, process alive after it). */
+        if ((unsigned)tf->vector == 3)
+          linux_handled_vec = 1;
+      }
+      if (!linux_handled_vec) {
       /* Report in ONE uart_puts. This line was four separate calls, so under
          SMP it interleaved with other CPUs' output and became unreadable --
          an actual #GP read as "Vector: [ARRIVED] 13 RIP: 0T4PIE.BINx" and went
@@ -6414,6 +6439,7 @@ static void general_interrupt_inner(struct trap_frame *tf) {
             frame_free(cpage);
         }
       }
+      } /* !linux_handled_vec */
       /* w5 (ii): a user-mode exception (BRK/#UD/#GP/...) kills with a
          signal status, never a stale-x0 exit code (rc=0 false pass). */
       /* cp/wine2: a Linux-ABI process gets Linux's signal for the vector

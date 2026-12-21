@@ -1327,6 +1327,54 @@ static int l_ia32_sendmsg_recvmsg(struct process *p, struct trap_frame *tf,
       l_copy_from_user(p, iov, mh.msg_iov, (uint64_t)mh.msg_iovlen * sizeof iov[0]) != 0)
     return l_ia32_ret(tf, -EFAULT);
 
+  /* AF_UNIX sockets need real SCM_RIGHTS/SCM_CREDENTIALS handling in the
+   * i386 cmsg layout (PulseAudio memfd passing); route these through the
+   * 32-bit bridge in fs.c instead of the byte-stream fallback below. */
+  extern int file_is_unix_socket(struct process *p, int fd);
+  extern int file_sendmsg32_unix(struct process *p, int fd, const struct k_iovec *iov,
+                                 int iovlen, const uint8_t *ctrl, uint32_t ctrllen,
+                                 int flags);
+  extern int file_recvmsg32_unix(struct process *p, int fd, const struct k_iovec *iov,
+                                 int iovlen, uint8_t *out_ctrl, uint32_t *out_ctrllen,
+                                 uint32_t ctrl_cap, int32_t *out_flags, int flags);
+  if (file_is_unix_socket(p, fd)) {
+    if (mh.msg_iovlen > K_IPC_MAX_IOV) return l_ia32_ret(tf, -EINVAL);
+    struct k_iovec kiov[K_IPC_MAX_IOV];
+    for (uint32_t i = 0; i < mh.msg_iovlen; i++) {
+      kiov[i].base = (uint64_t)iov[i].iov_base;
+      kiov[i].len = (uint64_t)iov[i].iov_len;
+    }
+    if (!is_recv) {
+      uint8_t ctrl[K_IPC_CTRL_MAX];
+      uint32_t clen = mh.msg_controllen;
+      if (clen > 0) {
+        if (clen > K_IPC_CTRL_MAX || !mh.msg_control) return l_ia32_ret(tf, -EINVAL);
+        if (l_copy_from_user(p, ctrl, mh.msg_control, clen) != 0)
+          return l_ia32_ret(tf, -EFAULT);
+      }
+      int r = file_sendmsg32_unix(p, fd, kiov, (int)mh.msg_iovlen, clen ? ctrl : 0,
+                                  clen, flags);
+      return l_ia32_ret(tf, r);
+    }
+    uint8_t ctrl[K_IPC_CTRL_MAX];
+    uint32_t ctrl_cap = mh.msg_controllen;
+    if (ctrl_cap > K_IPC_CTRL_MAX) ctrl_cap = K_IPC_CTRL_MAX;
+    uint32_t olen = 0;
+    int32_t mflags = 0;
+    int r = file_recvmsg32_unix(p, fd, kiov, (int)mh.msg_iovlen, ctrl, &olen,
+                                ctrl_cap, &mflags, flags);
+    if (r >= 0) {
+      if (olen > 0 && mh.msg_control) {
+        if (l_copy_to_user(p, mh.msg_control, ctrl, olen) != 0)
+          return l_ia32_ret(tf, -EFAULT);
+      }
+      uint32_t cl = olen;
+      (void)l_copy_to_user(p, umsg + 20, &cl, 4);
+      (void)l_copy_to_user(p, umsg + 24, &mflags, 4);
+    }
+    return l_ia32_ret(tf, r);
+  }
+
   extern int linux_netlink_is(struct process *p, int fd);
   extern int linux_netlink_send(struct process *p, int fd, const uint8_t *req, int len);
   extern int linux_netlink_name(struct process *p, int fd, int peer, uint8_t *out12);

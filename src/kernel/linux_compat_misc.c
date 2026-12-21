@@ -216,6 +216,67 @@ static int l_misc_pwrite64(struct process *p, struct trap_frame *tf) {
   return l_misc_ret(tf, r);
 }
 
+/* preadv/pwritev: scatter/gather positioned I/O.  .NET's RandomAccess.Write
+   (used by the Waylith texture cache zip writer) calls pwritev(); HobbyOS had
+   only pwrite64, so the zip store failed with ENOSYS.  Positioned segments use
+   file_pread_user/file_pwrite_user (offset-preserving) and advance `off` by
+   the bytes transferred; a parked first segment rewinds/restarts the syscall
+   like pwrite64, while a mid-way park returns the bytes already transferred. */
+static int l_misc_preadv_common(struct process *p, struct trap_frame *tf,
+                                int fd, uint64_t iov, int64_t cnt,
+                                int64_t off, int is_write) {
+  if (off < 0) return l_misc_ret(tf, -EINVAL);
+  if (cnt < 0 || cnt > L_MISC_MAX_IOV) return l_misc_ret(tf, -EINVAL);
+  if (cnt == 0) return l_misc_ret(tf, 0);
+  if (!l_user_ok(p, iov, (uint64_t)cnt * 16, 0)) return l_misc_ret(tf, -EFAULT);
+  int64_t total = 0;
+  for (int64_t i = 0; i < cnt; i++) {
+    uint64_t base = 0, len = 0;
+    if (l_copy_from_user(p, &base, iov + (uint64_t)i * 16, 8) != 0 ||
+        l_copy_from_user(p, &len, iov + (uint64_t)i * 16 + 8, 8) != 0)
+      return l_misc_ret(tf, -EFAULT);
+    if (len == 0) continue;
+    while (len > 0) {
+      int chunk = len > 0x10000000ULL ? 0x10000000 : (int)len;
+      int r = is_write
+                  ? file_pwrite_user(p, fd, base, chunk, off + total, tf)
+                  : file_pread_user(p, fd, base, chunk, off + total, tf);
+      if (r == -2) {
+        if (total > 0) {
+          process_cancel_park(p);
+          return l_misc_ret(tf, total);
+        }
+#ifdef __x86_64__
+        if ((tf->cs & 3) == 3) tf->elr -= 2;
+#else
+        tf->elr -= 4;
+#endif
+        save_context(p, tf);
+        schedule(tf, 0);
+        return 1;
+      }
+      if (r == -1) r = is_write ? -file_fail_errno(p, fd) : -EBADF;
+      if (r < 0) return l_misc_ret(tf, total > 0 ? total : r);
+      total += r;
+      base += (uint64_t)r;
+      len -= (uint64_t)r;
+      if (r == 0) break;
+      if (r < chunk) break;
+    }
+  }
+  return l_misc_ret(tf, total);
+}
+
+static int l_misc_preadv(struct process *p, struct trap_frame *tf) {
+  return l_misc_preadv_common(p, tf, (int)l_argi(tf, 0), l_arg(tf, 1),
+                              l_argi(tf, 2), l_argi(tf, 3), 0);
+}
+
+static int l_misc_pwritev(struct process *p, struct trap_frame *tf) {
+  return l_misc_preadv_common(p, tf, (int)l_argi(tf, 0), l_arg(tf, 1),
+                              l_argi(tf, 2), l_argi(tf, 3), 1);
+}
+
 /* ---- path operations ----------------------------------------------------- */
 
 /* Copy a guest path into a kernel buffer.  FAT16 paths here are 8.3 and the VFS
@@ -841,6 +902,8 @@ static int l_misc_sched_setattr(struct process *p, struct trap_frame *tf) {
 const struct l_sysent l_tab_misc[] = {
   {L_SYS_lseek, l_misc_lseek, "lseek"},
   {L_SYS_readv, l_misc_readv, "readv"},
+  {L_SYS_preadv, l_misc_preadv, "preadv"},
+  {L_SYS_pwritev, l_misc_pwritev, "pwritev"},
   {L_SYS_pread64, l_misc_pread64, "pread64"},
   {L_SYS_pwrite64, l_misc_pwrite64, "pwrite64"},
   {L_SYS_unlink, l_misc_unlink, "unlink"},

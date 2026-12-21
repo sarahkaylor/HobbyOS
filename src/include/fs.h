@@ -664,6 +664,16 @@ int file_socketpair(struct process *p, int domain, int type, int proto,
  * -ENOTSOCK for pipes/files, -ENOTCONN for an unconnected unix endpoint). */
 int file_sendmsg(struct process *p, int fd, uint64_t umsg, int flags);
 int file_recvmsg(struct process *p, int fd, uint64_t umsg, int flags);
+/* IA-32 syscall bridge for AF_UNIX SCM_RIGHTS / SCM_CREDENTIALS.  The
+ * iov array is already copied from the 32-bit process; ctrl is the raw
+ * i386 control block (12-byte cmsghdr layout). */
+int file_is_unix_socket(struct process *p, int fd);
+int file_sendmsg32_unix(struct process *p, int fd, const struct k_iovec *iov,
+                        int iovlen, const uint8_t *ctrl, uint32_t ctrllen,
+                        int flags);
+int file_recvmsg32_unix(struct process *p, int fd, const struct k_iovec *iov,
+                        int iovlen, uint8_t *out_ctrl, uint32_t *out_ctrllen,
+                        uint32_t ctrl_cap, int32_t *out_flags, int flags);
 int file_unix_recv_peek(struct process *p, int fd, uint64_t ubuf, int len,
                         int nonblock);
 #ifdef KERNEL_MODE_UNIT_TEST
