@@ -1,0 +1,72 @@
+#!/bin/bash
+# HobbyOS OpenSSH sshd launcher.
+# Generates the Ed25519 / ECDSA / RSA host keys on first start, prepares the
+# privilege-separation directory and the hobby user's ~/.ssh permissions,
+# validates /etc/ssh/sshd_config and runs sshd in the foreground (-D) with
+# logs on stderr (-e, the service supervisor redirects to a log file).
+# Idempotent: exits 0 when sshd is already running.
+set -u
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+SSHD=/usr/sbin/sshd
+KEYDIR=/etc/ssh
+PIDFILE=/run/sshd.pid
+PRIVSEP=/run/sshd
+
+[ -x "$SSHD" ] || exit 0
+
+if [ -r "$PIDFILE" ]; then
+  pid="$(cat "$PIDFILE" 2>/dev/null || true)"
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    exit 0
+  fi
+  rm -f "$PIDFILE"
+fi
+
+mkdir -p "$KEYDIR" "$PRIVSEP" /run /var/empty 2>/dev/null || true
+chmod 0755 "$PRIVSEP" /var/empty 2>/dev/null || true
+chown 0:0 "$PRIVSEP" /var/empty 2>/dev/null || true
+# /etc/ssh and host keys must never be writable by the unprivileged login
+# user (defence in depth; image builders also root-own the system tree).
+chown 0:0 "$KEYDIR" 2>/dev/null || true
+chmod 0755 "$KEYDIR" 2>/dev/null || true
+[ -f "$KEYDIR/sshd_config" ] && chown 0:0 "$KEYDIR/sshd_config" 2>/dev/null || true
+[ -f "$KEYDIR/ssh_config" ] && chown 0:0 "$KEYDIR/ssh_config" 2>/dev/null || true
+
+gen_hostkey() {
+  type="$1"; bits="$2"; key="$3"
+  if [ ! -s "$key" ]; then
+    if [ -n "$bits" ]; then
+      ssh-keygen -q -t "$type" -b "$bits" -N '' -C "hobbyos-sshd-hostkey" -f "$key" || return 1
+    else
+      ssh-keygen -q -t "$type" -N '' -C "hobbyos-sshd-hostkey" -f "$key" || return 1
+    fi
+  fi
+  chmod 600 "$key"
+  chmod 644 "$key.pub"
+  chown 0:0 "$key" "$key.pub" 2>/dev/null || true
+}
+
+# RSA 4096 + ECC (ECDSA P-384, Ed25519) host keys.
+gen_hostkey ed25519 "" "$KEYDIR/ssh_host_ed25519_key" || exit 1
+gen_hostkey ecdsa 384 "$KEYDIR/ssh_host_ecdsa_key" || exit 1
+gen_hostkey rsa 4096 "$KEYDIR/ssh_host_rsa_key" || exit 1
+
+# Keep the hobby user's SSH directory StrictModes-safe (uid 1000:1000).
+if [ -d /home/hobby ]; then
+  chown 1000:1000 /home/hobby 2>/dev/null || true
+  if [ -d /home/hobby/.ssh ]; then
+    chmod 700 /home/hobby/.ssh
+    chown 1000:1000 /home/hobby/.ssh 2>/dev/null || true
+    if [ -f /home/hobby/.ssh/authorized_keys ]; then
+      chmod 600 /home/hobby/.ssh/authorized_keys
+      chown 1000:1000 /home/hobby/.ssh/authorized_keys 2>/dev/null || true
+    fi
+  fi
+fi
+
+"$SSHD" -t -f "$KEYDIR/sshd_config" || {
+  echo "[hobbyos-sshd] sshd -t failed for $KEYDIR/sshd_config" >&2
+  exit 1
+}
+exec "$SSHD" -D -e -f "$KEYDIR/sshd_config"

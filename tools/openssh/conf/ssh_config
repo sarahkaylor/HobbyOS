@@ -1,0 +1,23 @@
+# HobbyOS OpenSSH client configuration -- OpenSSH 10.6p2.
+#
+# The HobbyOS server is key-only; the client itself may connect to other
+# computers and may authenticate there with a key (preferred) or with
+# whatever method the remote host offers (password / keyboard-interactive),
+# which is what ssh-copy-id needs on a fresh remote machine.
+
+Host *
+    PubkeyAuthentication yes
+    PasswordAuthentication yes
+    KbdInteractiveAuthentication yes
+    HostKeyAlgorithms ssh-ed25519,ssh-mldsa44-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256
+    PubkeyAcceptedAlgorithms ssh-ed25519,ssh-mldsa44-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256
+    KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521
+    Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr
+    MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,umac-128-etm@openssh.com
+    Compression no
+    ForwardAgent no
+    ForwardX11 no
+    StrictHostKeyChecking ask
+    HashKnownHosts yes
+    UpdateHostKeys yes
+    SendEnv LANG LC_*

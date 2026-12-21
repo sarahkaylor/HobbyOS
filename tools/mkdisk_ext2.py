@@ -103,18 +103,38 @@ def is_exec_candidate(rel_path: str, st_mode: int) -> bool:
     return False
 
 
+def protected_mode(rel_path: str, is_dir: bool = False) -> int | None:
+    """Restrictive mode to enforce for secret/SSH paths (None = ordinary)."""
+    rel = rel_path.replace(os.sep, "/")
+    if rel in ("etc/shadow", "etc/gshadow"):
+        return 0o640
+    if rel.startswith("etc/ssh/") and os.path.basename(rel).endswith("_key"):
+        return 0o600
+    if rel == "home/hobby/.ssh":
+        return 0o700
+    if rel.startswith("home/hobby/.ssh/"):
+        return 0o700 if is_dir else 0o600
+    return None
+
+
 def ensure_stage_permissions(root_dir: str) -> None:
     """ext2_vfs_read_image requires execute permission (mode & 0111) to exec images."""
     for cur, dirs, files in os.walk(root_dir, followlinks=False):
         for d in dirs:
             dp = os.path.join(cur, d)
             if not os.path.islink(dp):
-                os.chmod(dp, 0o755)
+                rel_d = os.path.relpath(dp, root_dir).replace(os.sep, "/")
+                pm = protected_mode(rel_d, True)
+                os.chmod(dp, pm if pm is not None else 0o755)
         for fn in files:
             fp = os.path.join(cur, fn)
             if os.path.islink(fp):
                 continue
-            rel = os.path.relpath(fp, root_dir)
+            rel = os.path.relpath(fp, root_dir).replace(os.sep, "/")
+            pm = protected_mode(rel)
+            if pm is not None:
+                os.chmod(fp, pm)
+                continue
             st = os.lstat(fp)
             exec_bit = is_exec_candidate(rel, st.st_mode)
             if not exec_bit:
@@ -126,6 +146,51 @@ def ensure_stage_permissions(root_dir: str) -> None:
                 except OSError:
                     pass
             os.chmod(fp, 0o755 if exec_bit else 0o644)
+
+
+def _dbg_quote(path: str) -> str:
+    return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def normalize_image_ownership(image_path: str, root_dir: str) -> None:
+    """Force standard root:root ownership inside a native ext image.
+
+    The rootfs tree is staged by the build user (e.g. uid 1000), and mke2fs -d
+    copies that ownership.  On HobbyOS Linux-ABI, DAC lets the owner write
+    root-executed files, so a root:root-normalized image is required: only
+    /home/hobby (the SSH login user), /tmp and /var/tmp stay 1000:1000.
+    Runs as a debugfs batch after mke2fs (no root/loop mounts needed).
+    """
+    debugfs = find_tool(["debugfs"], [])
+    if not debugfs:
+        raise RuntimeError("mkdisk_ext2: debugfs (e2fsprogs) is required for ownership normalization")
+    lines = ["sif / uid 0", "sif / gid 0"]
+    for cur, dirs, files in os.walk(root_dir, followlinks=False):
+        rel_cur = os.path.relpath(cur, root_dir).replace(os.sep, "/")
+        for name in list(dirs) + list(files):
+            rel = name if rel_cur == "." else f"{rel_cur}/{name}"
+            keep_user = (
+                rel == "home/hobby" or rel.startswith("home/hobby/") or
+                rel == "tmp" or rel.startswith("tmp/") or
+                rel == "var/tmp" or rel.startswith("var/tmp/")
+            )
+            uid = 1000 if keep_user else 0
+            q = _dbg_quote("/" + rel)
+            lines.append(f"sif {q} uid {uid}")
+            lines.append(f"sif {q} gid {uid}")
+    cmd_path = image_path + ".own.cmd"
+    with open(cmd_path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    try:
+        res = subprocess.run([debugfs, "-w", "-f", cmd_path, image_path],
+                             capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"mkdisk_ext2: debugfs ownership normalization failed: {res.stderr[-800:]}")
+    finally:
+        try:
+            os.unlink(cmd_path)
+        except OSError:
+            pass
 
 
 def populate_fat16_esp(
@@ -262,6 +327,8 @@ def populate_ext_root(
             str(p2_blocks),
         ]
         subprocess.run(cmd, check=True)
+
+    normalize_image_ownership(p2_img, root_dir)
 
     if e2fsck:
         subprocess.run([e2fsck, "-fn", p2_img], check=True, stdout=subprocess.DEVNULL)

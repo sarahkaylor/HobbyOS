@@ -177,6 +177,12 @@ ifeq ($(ARCH),intel)
 PKG_INSTALLED += hobbyos-wine
 endif
 
+# OpenSSH 10.6p2 is the default, required SSH server + client on every rootfs
+# (docs/ssh.md): /usr/sbin/sshd, /usr/lib/openssh helpers, client tools,
+# /etc/ssh configs, ssh-copy-id and the boot-time launcher, seeded as
+# hobbyos-openssh so apt updates it in place.
+PKG_INSTALLED += hobbyos-openssh
+
 
 # ---------------------------------------------------------------------------
 # `make run` completeness: disk.img depends on tools-staged, so a boot ALWAYS
@@ -3513,12 +3519,14 @@ ifneq ($(ROOT_FS),fat16)
 	  python3 tools/pkg/stage_apt_stack.py --root $(ROOT_STAGE) --arch $(ARCH) --repo-url "$(APT_REPO_URL)" --if-available; \
 	fi
 	@bash tools/wine/stage-wine-rootfs.sh --root $(ROOT_STAGE) --arch $(ARCH)
+	@bash tools/openssh/stage-openssh-rootfs.sh --root $(ROOT_STAGE) --arch $(ARCH)
 	@mkdir -p $(OBJ_DIR)/pkg-debs
 	@set -e; pkgs=""; for p in $(PKG_INSTALLED); do pkgs="$$pkgs --pkg $$p"; done; \
 	  python3 tools/pkg/build.py --arch $(PKG_DEB_ARCH) --build-dir $(OBJ_DIR) --out-dir $(OBJ_DIR)/pkg-debs $$pkgs --allow-missing > $(OBJ_DIR)/pkg-debs/build.log 2>&1 || echo "[pkg] WARN: core package build failed (see $(OBJ_DIR)/pkg-debs/build.log)"
 	@if [ "$(ARCH)" = "intel" ]; then \
 	  ls $(OBJ_DIR)/pkg-debs/hobbyos-wine_*.deb >/dev/null 2>&1 || { echo "[pkg] ERROR: hobbyos-wine .deb was not built (see $(OBJ_DIR)/pkg-debs/build.log)"; exit 1; }; \
 	fi
+	@ls $(OBJ_DIR)/pkg-debs/hobbyos-openssh_*.deb >/dev/null 2>&1 || { echo "[pkg] ERROR: hobbyos-openssh .deb was not built (see $(OBJ_DIR)/pkg-debs/build.log)"; exit 1; }
 	@if ls $(OBJ_DIR)/pkg-debs/hobbyos-core_*.deb >/dev/null 2>&1; then \
 	  python3 tools/pkg/seed_rootfs_dpkg.py --root $(ROOT_STAGE) --deb-dir $(OBJ_DIR)/pkg-debs --arch $(PKG_DEB_ARCH) --packages $(PKG_INSTALLED) || echo "[pkg] WARN: dpkg DB seeding failed"; \
 	else echo "[pkg] WARN: hobbyos-core .deb not built; dpkg DB not seeded"; fi

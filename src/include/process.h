@@ -614,6 +614,13 @@ struct process {
   int sig_park_kind;
   int sig_suspended;
   uint64_t sig_saved_mask;
+  /* ppoll/pselect6 temporary signal-mask swap (Linux semantics): while the
+   * syscall is parked, the argument mask is installed so a signal it unblocks
+   * (e.g. OpenSSH serverloop's SIGCHLD between sigprocmask(SIG_BLOCK) and
+   * ppoll) interrupts the wait; the pre-call mask is saved here and restored
+   * before the handler frame runs / when the wait returns normally. */
+  int sig_poll_mask_active;
+  uint64_t sig_poll_saved_mask;
   /* The syscall number of the current park, used to restart it when the
      interrupting handler carries SA_RESTART (Linux's -ERESTARTSYS). */
   int sig_park_nr;

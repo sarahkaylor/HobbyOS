@@ -40,6 +40,7 @@ from app_installer_stage import (  # noqa: E402
     INSTALLER_SCRIPT_NAMES,
     stage_app_scripts_and_menu,
 )
+from mkdisk_ext2 import normalize_image_ownership, protected_mode  # noqa: E402
 
 SECTOR_SIZE = 512
 P1_START_LBA = 2048  # 1 MiB aligned
@@ -135,12 +136,18 @@ def ensure_stage_permissions(root_dir: str) -> None:
         for d in dirs:
             dp = os.path.join(cur, d)
             if not os.path.islink(dp):
-                os.chmod(dp, 0o755)
+                rel_d = os.path.relpath(dp, root_dir).replace(os.sep, "/")
+                pm = protected_mode(rel_d, True)
+                os.chmod(dp, pm if pm is not None else 0o755)
         for fn in files:
             fp = os.path.join(cur, fn)
             if os.path.islink(fp):
                 continue
-            rel = os.path.relpath(fp, root_dir)
+            rel = os.path.relpath(fp, root_dir).replace(os.sep, "/")
+            pm = protected_mode(rel)
+            if pm is not None:
+                os.chmod(fp, pm)
+                continue
             st = os.lstat(fp)
             exec_bit = is_exec_candidate(rel, st.st_mode)
             if not exec_bit:
@@ -573,6 +580,9 @@ def populate_ext4_root(
             if res.stderr:
                 sys.stderr.write(res.stderr)
             raise subprocess.CalledProcessError(res.returncode, cmd)
+
+    if not preserve:
+        normalize_image_ownership(p2_img, root_dir)
 
     if e2fsck:
         subprocess.run([e2fsck, "-fn", p2_img], check=True, stdout=subprocess.DEVNULL)

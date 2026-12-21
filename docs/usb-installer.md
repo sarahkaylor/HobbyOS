@@ -48,6 +48,19 @@ image's dpkg database as the required `hobbyos-wine` package so it survives
 installation and is updated by apt.  See [wine.md](wine.md).  ARM64 images do
 not include the x86_64 Wine payload (the runtime is x86_64 Linux-ABI only).
 
+### Default OpenSSH server + client on every image
+
+Every HobbyOS USB image (x86_64 and ARM64) also carries OpenSSH 10.6p2 as the
+required `hobbyos-openssh` package: `/usr/sbin/sshd` with its
+`/usr/lib/openssh` privilege-separation helpers, the client tools,
+`ssh-copy-id`, `/etc/ssh` configs and the boot-time
+`/usr/local/sbin/hobbyos-sshd-start` launcher.  `sshd` starts automatically
+from the desktop session (`/XSTART.TXT` on the native/USB rootfs;
+`/usr/local/libexec/hobbyos-session-services.sh` on the Debian Chrome/Steam
+rootfs) and accepts **public-key logins only** as `hobby` (uid 1000, Bash);
+host keys (RSA 4096, ECDSA P-384, Ed25519) are generated on first start.
+See [ssh.md](ssh.md).
+
 ---
 
 ## 2. Building the USB Image

@@ -306,6 +306,15 @@ def inject_tree_debugfs(
     cmds: list[str] = []
     # Skip directories that belong to Debian FHS and might be empty placeholders in HobbyOS rootfs_stage
     skip_top = {"_e2r_tmp"}
+    # Never overlay the native rootfs's identity databases or boot autostart on
+    # a Debian 13 rootfs: Debian owns its passwd/group/shadow (many system
+    # users) and its desktop-services supervisor starts sshd; an overlay copy
+    # from rootfs_stage would clobber root/system users or execute a native
+    # XSTART line.  Explicit --xstart/--inject still override.
+    skip_files = {
+        "etc/passwd", "etc/group", "etc/shadow", "etc/gshadow",
+        "XSTART.TXT",
+    }
     file_count = 0
     resolver = Ext2SymlinkResolver(ext2_img, debugfs)
     made_dirs: set[str] = set()
@@ -353,6 +362,8 @@ def inject_tree_debugfs(
                 if os.path.islink(fp):
                     continue
                 rel_f = fn if rel_cur == "." else f"{rel_cur}/{fn}".replace("\\", "/")
+                if rel_f in skip_files:
+                    continue
                 dst_f = resolver.resolve_path(rel_f, is_dir=False)
                 if not dst_f or dst_f in override_paths or dst_f in written_files:
                     continue

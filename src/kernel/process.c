@@ -915,6 +915,8 @@ void process_init(void) {
     proc_table[i].sig_park_kind = 0;
     proc_table[i].sig_suspended = 0;
     proc_table[i].sig_saved_mask = 0;
+    proc_table[i].sig_poll_mask_active = 0;
+    proc_table[i].sig_poll_saved_mask = 0;
     proc_table[i].sig_park_nr = 0;
     for (int j = 0; j < HO_SIG_MAX; j++) {
       proc_table[i].sig_handler[j] = 0;
@@ -5556,6 +5558,9 @@ struct process *process_exec_become_leader(struct process *grp,
   grp->sig_in_handler = 0;
   grp->sig_frame = 0;
   grp->sig_suspended = 0;
+  grp->sig_saved_mask = 0;
+  grp->sig_poll_mask_active = 0;
+  grp->sig_poll_saved_mask = 0;
   grp->sig_park_kind = 0;
   grp->sig_park_nr = 0;
   grp->sys_entry_pc = cur->sys_entry_pc;
@@ -10438,6 +10443,8 @@ int process_clone(struct process *caller, struct trap_frame *tf, uint64_t flags,
      the pid slot's previous occupant's.  Before READY. */
   t->sig_suspended = 0;
   t->sig_saved_mask = 0;
+  t->sig_poll_mask_active = 0;
+  t->sig_poll_saved_mask = 0;
   {
     extern void linux_compat_sig_clone(struct process *, struct process *)
         __attribute__((weak));
