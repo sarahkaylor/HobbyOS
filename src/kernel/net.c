@@ -113,8 +113,12 @@ static volatile uint16_t ping6_reply_id = 0;
 static volatile uint16_t ping6_reply_seq = 0;
 static uint8_t ping6_reply_src[16];
 
-static uint64_t entropy_state = 0;
-static uint32_t entropy_draws = 0;
+/* CSPRNG state (ChaCha20 DRBG, see net_get_random_bytes below). */
+static uint32_t rng_key[8];
+static uint32_t rng_ctr[4];
+static uint64_t rng_blocks;
+static int rng_ready;
+static spinlock_t rng_lock;
 
 volatile uint32_t rdma_ring_dbg = 0;
 static spinlock_t net_lock;
@@ -941,41 +945,179 @@ static uint64_t entropy_jitter(void) {
   return acc;
 }
 
+/* Hardware random source: RDRAND (x86_64, CPUID.1:ECX[30]) and, when
+ * available, RDSEED (CPUID.7:EBX[18]); returns 1 and *out on success. */
+static int entropy_hw_u64(uint64_t *out) {
+#if defined(__x86_64__) && !defined(NET_HOST_TEST)
+  static int have_feature = -1; /* 0 none, 1 rdrand, 3 rdrand+rdseed */
+  if (have_feature < 0) {
+    uint32_t a = 1, b = 0, c = 0, d = 0;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    int f = 0;
+    if (c & (1u << 30)) f |= 1; /* RDRAND */
+    a = 7; b = 0; c = 0; d = 0;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    if ((f & 1) && (b & (1u << 18))) f |= 2; /* RDSEED */
+    have_feature = f;
+  }
+  if (have_feature & 1) {
+    uint64_t v = 0;
+    unsigned char ok = 0;
+    if (have_feature & 2) {
+      __asm__ volatile("rdseed %0; setc %1" : "=r"(v), "=qm"(ok));
+    }
+    if (!ok) {
+      __asm__ volatile("rdrand %0; setc %1" : "=r"(v), "=qm"(ok));
+    }
+    if (ok) { *out = v; return 1; }
+  }
+#elif defined(__aarch64__) && !defined(NET_HOST_TEST)
+  /* ARMv8.5 RNDR (optional): ID_AA64ISAR0_EL1.RNDR field [63:60] >= 1. */
+  static int have_rndr = -1;
+  if (have_rndr < 0) {
+    uint64_t isar0;
+    __asm__ volatile("mrs %0, id_aa64isar0_el1" : "=r"(isar0));
+    have_rndr = ((isar0 >> 60) & 0xf) >= 1;
+  }
+  if (have_rndr) {
+    uint64_t v;
+    __asm__ volatile("mrs %0, s3_3_c2_c4_0" : "=r"(v)); /* RNDR */
+    *out = v;
+    return 1;
+  }
+#endif
+  (void)out;
+  return 0;
+}
+
+static uint32_t rng_rotl(uint32_t v, int n) {
+  return (v << n) | (v >> (32 - n));
+}
+
+static void rng_qr(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) {
+  *a += *b; *d ^= *a; *d = rng_rotl(*d, 16);
+  *c += *d; *b ^= *c; *b = rng_rotl(*b, 12);
+  *a += *b; *d ^= *a; *d = rng_rotl(*d, 8);
+  *c += *d; *b ^= *c; *b = rng_rotl(*b, 7);
+}
+
+/* ChaCha20 block: constants | rng_key[8] | rng_ctr[4] -> 64-byte block. */
+static void rng_chacha_block(uint8_t out[64]) {
+  uint32_t st[16], x[16];
+  st[0] = 0x61707865u; st[1] = 0x3320646eu;
+  st[2] = 0x79622d32u; st[3] = 0x6b206574u;
+  for (int i = 0; i < 8; i++) st[4 + i] = rng_key[i];
+  for (int i = 0; i < 4; i++) st[12 + i] = rng_ctr[i];
+  for (int i = 0; i < 16; i++) x[i] = st[i];
+  for (int r = 0; r < 10; r++) {
+    rng_qr(&x[0], &x[4], &x[8],  &x[12]);
+    rng_qr(&x[1], &x[5], &x[9],  &x[13]);
+    rng_qr(&x[2], &x[6], &x[10], &x[14]);
+    rng_qr(&x[3], &x[7], &x[11], &x[15]);
+    rng_qr(&x[0], &x[5], &x[10], &x[15]);
+    rng_qr(&x[1], &x[6], &x[11], &x[12]);
+    rng_qr(&x[2], &x[7], &x[8],  &x[13]);
+    rng_qr(&x[3], &x[4], &x[9],  &x[14]);
+  }
+  for (int i = 0; i < 16; i++) {
+    uint32_t v = x[i] + st[i];
+    out[i * 4 + 0] = (uint8_t)(v);
+    out[i * 4 + 1] = (uint8_t)(v >> 8);
+    out[i * 4 + 2] = (uint8_t)(v >> 16);
+    out[i * 4 + 3] = (uint8_t)(v >> 24);
+  }
+}
+
+static void rng_ctr_add(uint64_t add) {
+  uint64_t lo = (uint64_t)rng_ctr[0] | ((uint64_t)rng_ctr[1] << 32);
+  uint64_t hi = (uint64_t)rng_ctr[2] | ((uint64_t)rng_ctr[3] << 32);
+  lo += add;
+  if (lo < add) hi++;
+  rng_ctr[0] = (uint32_t)lo; rng_ctr[1] = (uint32_t)(lo >> 32);
+  rng_ctr[2] = (uint32_t)hi; rng_ctr[3] = (uint32_t)(hi >> 32);
+}
+
+static uint64_t rng_splitmix(uint64_t *s) {
+  uint64_t z = (*s += 0x9E3779B97F4A7C15ULL);
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+  return z ^ (z >> 31);
+}
+
+/* Seed/rekey the ChaCha20 DRBG from hardware RNG (when present) plus boot
+ * timing/jitter/identity material.  Called under rng_lock. */
 static void entropy_seed(void) {
-  uint64_t seed = 0x9E3779B97F4A7C15ULL;
-  seed ^= timer_get_ms() * 0x2545F4914F6CDD1DULL;
-  seed ^= entropy_hw_counter();
-  seed ^= entropy_jitter();
-  for (int i = 0; i < 6; i++) seed = seed * 131 + local_mac[i];
-  seed ^= (uint64_t)local_ip << 32;
-  seed ^= (uint64_t)get_cpuid() << 24;
+  uint64_t s = 0x9E3779B97F4A7C15ULL;
+  uint64_t hw = 0;
+  int hw_n = 0;
+  for (int i = 0; i < 12; i++) {
+    uint64_t v;
+    if (entropy_hw_u64(&v)) { hw ^= (v << (i & 7)) | (v >> ((8 - (i & 7)) & 7)); hw_n++; }
+  }
+  s ^= hw + 0x243F6A8885A308D3ULL * (uint64_t)(hw_n + 1);
+  s ^= timer_get_ms() * 0x2545F4914F6CDD1DULL;
+  s ^= entropy_hw_counter();
+  s ^= entropy_jitter();
+  for (int i = 0; i < 6; i++) s = s * 131 + local_mac[i];
+  s ^= (uint64_t)local_ip << 32;
+  s ^= (uint64_t)get_cpuid() << 24;
   extern uint64_t rtc_read_epoch(void);
-  seed ^= rtc_read_epoch() << 17;
-  entropy_state = seed ? seed : 0x853C49E6748FEA9BULL;
-  entropy_draws = 0;
+  s ^= rtc_read_epoch() << 17;
+  if (s == 0) s = 0x853C49E6748FEA9BULL;
+  for (int i = 0; i < 8; i++) {
+    uint64_t w = rng_splitmix(&s);
+    rng_key[i] = (uint32_t)(w ^ (w >> 32));
+  }
+  for (int i = 0; i < 4; i++) rng_ctr[i] = (uint32_t)rng_splitmix(&s);
+  rng_blocks = 0;
+  rng_ready = 1;
 }
 
 void net_set_dns(uint32_t dns) { dns_server = dns; }
 uint32_t net_get_dns(void) { return dns_server; }
 
+/* Cryptographically strong kernel random bytes: ChaCha20 DRBG (RFC 8439
+ * quarter-round/core) seeded from RDRAND/RDSEED (x86_64) or RNDR (arm64)
+ * when the CPU exposes it, mixed with timer/jitter/RTC/MAC/CPUID material.
+ * Rekeys from fresh hardware randomness every 64 blocks (4 KiB).  Linux
+ * getrandom(2), /dev/urandom and OpenSSH key/session generation all use
+ * this path. */
 int net_get_random_bytes(void* buf, uint32_t len) {
+  if (!buf || len == 0) return (int)len;
   uint8_t* out = (uint8_t*)buf;
-  uint64_t x = entropy_state ^ entropy_hw_counter() ^ entropy_jitter();
-  x ^= timer_get_ms() * 0x2545F4914F6CDD1DULL;
-  x ^= (uint64_t)get_cpuid() << 56;
-  x += 0x9E3779B97F4A7C15ULL * (uint64_t)(++entropy_draws);
-  if (x == 0) x = 0x9E3779B97F4A7C15ULL;
-
-  uint32_t i = 0;
-  while (i < len) {
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    uint64_t v = x * 2685821657736338717ULL;
-    v += entropy_hw_counter() + (uint64_t)i;
-    for (int b = 0; b < 8 && i < len; b++) out[i++] = (uint8_t)(v >> (8 * b));
+  uint64_t fl = spinlock_acquire_irqsave(&rng_lock);
+  if (!rng_ready) entropy_seed();
+  uint32_t done = 0;
+  while (done < len) {
+    if (rng_blocks && (rng_blocks & 63u) == 0) {
+      /* Forward-secret rekey: new key = next ChaCha block. */
+      uint8_t kb[64];
+      rng_ctr_add(1);
+      rng_chacha_block(kb);
+      for (int i = 0; i < 8; i++) {
+        uint32_t w = (uint32_t)kb[i * 4] | ((uint32_t)kb[i * 4 + 1] << 8) |
+                     ((uint32_t)kb[i * 4 + 2] << 16) | ((uint32_t)kb[i * 4 + 3] << 24);
+        rng_key[i] ^= w;
+      }
+      for (int i = 0; i < 4; i++) rng_ctr[i] ^= (uint32_t)(kb[32 + i * 4]) |
+        ((uint32_t)kb[33 + i * 4] << 8) | ((uint32_t)kb[34 + i * 4] << 16) |
+        ((uint32_t)kb[35 + i * 4] << 24);
+      uint64_t hv;
+      if (entropy_hw_u64(&hv)) {
+        for (int i = 0; i < 4; i++) rng_key[(int)(hv % 8)] ^= (uint32_t)(hv >> (i * 8));
+        rng_key[0] ^= (uint32_t)(hv >> 32);
+      }
+    }
+    uint8_t block[64];
+    rng_ctr_add(1);
+    rng_chacha_block(block);
+    rng_blocks++;
+    uint32_t chunk = len - done;
+    if (chunk > sizeof block) chunk = sizeof block;
+    for (uint32_t i = 0; i < chunk; i++) out[done + i] = block[i];
+    done += chunk;
   }
-  entropy_state = x;
+  spinlock_release_irqrestore(&rng_lock, fl);
   return (int)len;
 }
 

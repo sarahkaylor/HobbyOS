@@ -1,0 +1,63 @@
+# HobbyOS OpenSSH sshd_config -- OpenSSH 10.6p2, built --without-pam.
+#
+# HobbyOS has no user password database: the only login user is "hobby"
+# (uid 1000, shell /bin/bash, home /home/hobby) and authentication is
+# public-key only.  Host keys are generated on first start by
+# /usr/local/sbin/hobbyos-sshd-start (Ed25519, ECDSA P-384, RSA 4096).
+
+Port 22
+AddressFamily any
+ListenAddress 0.0.0.0
+ListenAddress ::
+
+HostKey /etc/ssh/ssh_host_ed25519_key
+HostKey /etc/ssh/ssh_host_ecdsa_key
+HostKey /etc/ssh/ssh_host_rsa_key
+
+# Modern algorithms: post-quantum hybrid KEX, ECC (Ed25519 / ECDSA
+# nistp256/384/521) and RSA with SHA-2 signatures.  ssh-rsa (SHA-1) is not
+# allowed; legacy DH group1/group14-sha1/gex-sha1 are not allowed.
+HostKeyAlgorithms ssh-ed25519,ssh-mldsa44-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256
+PubkeyAcceptedAlgorithms ssh-ed25519,ssh-mldsa44-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256
+CASignatureAlgorithms ssh-ed25519,ssh-mldsa44-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256
+KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521
+Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr
+MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,umac-128-etm@openssh.com
+RequiredRSASize 3072
+
+# Public-key authentication only.  No password, keyboard-interactive, PAM
+# (not compiled in) or root login.
+PubkeyAuthentication yes
+AuthenticationMethods publickey
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+PermitRootLogin no
+AllowUsers hobby
+AuthorizedKeysFile .ssh/authorized_keys
+StrictModes yes
+PermitUserEnvironment no
+
+# Minimal attack surface; no forwarding / X11 / tunnels / compression.
+DisableForwarding yes
+X11Forwarding no
+AllowAgentForwarding no
+AllowTcpForwarding no
+GatewayPorts no
+PermitTunnel no
+PermitTTY yes
+Compression no
+TCPKeepAlive yes
+LoginGraceTime 30
+MaxAuthTries 3
+MaxSessions 4
+UseDNS no
+WarnWeakCrypto yes
+PerSourcePenalties yes
+PrintMotd no
+PidFile /run/sshd.pid
+SyslogFacility AUTH
+LogLevel VERBOSE
+
+# Built-in SFTP subsystem (no external helper required).
+Subsystem sftp internal-sftp

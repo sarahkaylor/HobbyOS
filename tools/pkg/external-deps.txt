@@ -23,6 +23,9 @@ libc6
 libstdc++6
 libgcc-s1
 zlib1g
+libzstd1
+libssl3t64
+libcrypt1
 libx11-6
 libxext6
 libxrender1

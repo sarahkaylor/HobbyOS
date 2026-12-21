@@ -287,6 +287,13 @@ def inject_tree_debugfs(
 ) -> int:
     cmds: list[str] = []
     skip_top = {"_e2r_tmp"}
+    # Never overlay the native rootfs's identity databases or boot autostart on
+    # a Debian 13 rootfs (Debian owns passwd/group/shadow and its session
+    # services supervisor starts sshd).  Explicit --xstart/--inject still win.
+    skip_files = {
+        "etc/passwd", "etc/group", "etc/shadow", "etc/gshadow",
+        "XSTART.TXT",
+    }
     file_count = 0
     resolver = Ext2SymlinkResolver(ext2_img, debugfs)
     made_dirs: set[str] = set()
@@ -333,6 +340,8 @@ def inject_tree_debugfs(
                 if os.path.islink(fp):
                     continue
                 rel_f = fn if rel_cur == "." else f"{rel_cur}/{fn}".replace("\\", "/")
+                if rel_f in skip_files:
+                    continue
                 dst_f = resolver.resolve_path(rel_f, is_dir=False)
                 if not dst_f or dst_f in override_paths or dst_f in written_files:
                     continue

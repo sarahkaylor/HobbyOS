@@ -59,6 +59,20 @@ extern void process_nap_ms(uint32_t ms);
 #define FG_WORDS 32
 #define EXT2V_BOUNCE_MAX (64u * 1024u)
 
+/* Linux-ABI callers pass open(2)/mkdir(2) modes that must be masked by the
+ * process umask(2) (e.g. ssh-keygen umask(077) around a 0600 private key).
+ * Native HobbyOS callers keep the historical fixed 022 mask. */
+extern uint32_t linux_compat_umask(void) __attribute__((weak));
+extern struct process *current_process(void);
+static uint32_t ext2v_umask(void) {
+  if (linux_compat_umask) {
+    struct process *p = current_process();
+    if (p && (p->abi_flags & PROC_FLAG_LINUX_ABI))
+      return linux_compat_umask();
+  }
+  return EXT2V_UMASK;
+}
+
 #define EXT2V_UNLINKED_MAX 512
 
 struct ext2_mount_ctx {
@@ -803,7 +817,7 @@ static int ext2_vfs_open(struct vfs_mount *mnt, const char *rel, int flags,
       return -EROFS;
     }
     rc = ext2_create(&ctx->fs, r.parent, r.name, r.name_len,
-                     (uint16_t)(mode & ~EXT2V_UMASK & 07777), &ino);
+                     (uint16_t)(mode & ~ext2v_umask() & 07777), &ino);
     if (rc == 0) ext2v_stamp_owner_locked(&ctx->fs, ino);
     mutated = 1;
     imode = EXT2_S_IFREG;
@@ -1214,7 +1228,7 @@ static int ext2_vfs_mkdir(struct vfs_mount *mnt, const char *rel, int mode,
   } else if (rc == -ENOENT && r.parent) {
     uint32_t ino;
     rc = ext2_mkdir(&ctx->fs, r.parent, r.name, r.name_len,
-                    (uint16_t)(mode & ~EXT2V_UMASK & 07777), &ino);
+                    (uint16_t)(mode & ~ext2v_umask() & 07777), &ino);
     if (rc == 0) ext2v_stamp_owner_locked(&ctx->fs, ino);
     mutated = 1;
   }
@@ -1239,7 +1253,7 @@ static int ext2_vfs_mknod(struct vfs_mount *mnt, const char *rel, int mode,
   } else if (rc == -ENOENT && r.parent) {
     uint32_t ino = 0;
     rc = ext2_mknod(&ctx->fs, r.parent, r.name, r.name_len,
-                    (uint16_t)(EXT2_S_IFIFO | (mode & ~EXT2V_UMASK & 07777)),
+                    (uint16_t)(EXT2_S_IFIFO | (mode & ~ext2v_umask() & 07777)),
                     &ino);
     if (rc == 0) {
       ext2v_stamp_owner_locked(&ctx->fs, ino);

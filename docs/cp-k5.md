@@ -89,7 +89,10 @@ because 16384 would not fit.
   it). The fs.c engine has no fixed array, so its own cap is now
   `MAX_OPEN_FDS`.
 - `ppoll` (271) was ENOSYS and is now implemented. The timespec timeout is
-  honoured. The signal mask is not applied, the same limitation pselect6 has.
+  honoured. The temporary signal mask is applied for the duration of the wait
+  (restored before the interrupting signal's handler frame is built, and on
+  normal return) — required by OpenSSH's `server_loop2()` SIGCHLD pattern;
+  see docs/ssh.md.
 - `select` / `pselect6`: Linux semantics for any nfds. nfds is clamped to the
   table, as Linux clamps to `max_fds`. The kernel copies `FDS_BYTES(nfds)` =
   ceil(nfds/64) longs, so a 1024-bit glibc/musl `fd_set` works as before and

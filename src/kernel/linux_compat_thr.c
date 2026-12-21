@@ -4350,6 +4350,13 @@ int linux_compat_signal_deliver(struct process *grp, struct trap_frame *tf) {
     linux_compat_sigmask_set(cur, cur->sig_saved_mask);
     cur->sig_saved_mask = 0;
   }
+  /* ppoll/pselect6 temporary mask: Linux restores the pre-call mask before
+   * running the handler (the signal was selected under the temporary mask). */
+  if (cur->sig_poll_mask_active) {
+    cur->sig_poll_mask_active = 0;
+    linux_compat_sigmask_set(cur, cur->sig_poll_saved_mask);
+    cur->sig_poll_saved_mask = 0;
+  }
 
   if (sig == 6) { /* SIGABRT: Mono's assertion path.  One dump per boot. */
     static int aborted;

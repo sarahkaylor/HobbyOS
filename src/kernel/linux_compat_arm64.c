@@ -578,6 +578,15 @@ int linux_compat_signal_deliver(struct process *grp, struct trap_frame *tf) {
       return 1;
     }
 
+    /* ppoll/pselect6 temporary mask: restore the pre-call mask before the
+     * handler frame/sigmask are built (Linux restores it before running). */
+    if (cur->sig_poll_mask_active) {
+      cur->sig_poll_mask_active = 0;
+      old_mask = cur->sig_poll_saved_mask;
+      linux_compat_sigmask_set(cur, cur->sig_poll_saved_mask);
+      cur->sig_poll_saved_mask = 0;
+    }
+
     /* Choose target stack (altstack if SA_ONSTACK and not already on it). */
     uint64_t orig_sp = arch_get_user_sp();
     uint64_t stack_top = orig_sp;

@@ -1,0 +1,65 @@
+#!/bin/bash
+# HobbyOS ssh-copy-id wrapper.
+# Installs the public key on a remote computer with the upstream OpenSSH
+# ssh-copy-id script.  If the HobbyOS user has no SSH key yet, create a modern
+# Ed25519 keypair in ~/.ssh first, so running `ssh-copy-id user@host` is enough
+# to create a key on HobbyOS and copy it to another computer.
+set -u
+
+UPSTREAM="${SSH_COPY_ID_UPSTREAM:-/usr/share/openssh/ssh-copy-id}"
+SELF_OPT=0
+for arg in "$@"; do
+  case "$arg" in
+    -h|-\?|--help)
+      exec "$UPSTREAM" -h
+      ;;
+    -i|-i*)
+      SELF_OPT=1
+      ;;
+  esac
+done
+
+HOME="${HOME:-/home/hobby}"
+if [ "$SELF_OPT" -eq 0 ] && ! ls "$HOME"/.ssh/id*.pub >/dev/null 2>&1; then
+  mkdir -p "$HOME/.ssh"
+  chmod 700 "$HOME/.ssh"
+
+  # Existing private key without its .pub?  Derive the public half instead of
+  # prompting ssh-keygen to overwrite it (unattended ssh-copy-id must not hang).
+  found_pub=0
+  for key in "$HOME"/.ssh/id_*; do
+    [ -f "$key" ] || continue
+    case "$key" in *.pub) continue ;; esac
+    if [ ! -f "$key.pub" ]; then
+      if ssh-keygen -y -f "$key" </dev/null > "$key.pub" 2>/dev/null; then
+        chmod 644 "$key.pub"
+        echo "ssh-copy-id: derived public key $key.pub from existing $key" >&2
+        found_pub=1
+        break
+      fi
+      rm -f "$key.pub"
+      echo "ssh-copy-id: cannot derive public key from $key (encrypted?);" >&2
+      echo "            unlock it or pass -i <key>" >&2
+      exit 1
+    fi
+  done
+
+  if [ "$found_pub" -eq 0 ]; then
+    # A private key may exist with a non-default name; do not overwrite the
+    # default id_ed25519 path if anything is already there.
+    if [ -e "$HOME/.ssh/id_ed25519" ] || [ -e "$HOME/.ssh/id_ecdsa" ] ||
+       [ -e "$HOME/.ssh/id_rsa" ]; then
+      echo "ssh-copy-id: existing SSH key has no .pub; not creating a second key" >&2
+      exit 1
+    fi
+    if ! ssh-keygen -q -t ed25519 -N '' -C "${USER:-hobby}@hobbyos" \
+        -f "$HOME/.ssh/id_ed25519"; then
+      echo "ssh-copy-id: failed to create $HOME/.ssh/id_ed25519 (ssh-keygen missing?)" >&2
+      exit 1
+    fi
+    chmod 600 "$HOME/.ssh/id_ed25519"
+    echo "ssh-copy-id: created new Ed25519 key $HOME/.ssh/id_ed25519" >&2
+  fi
+fi
+
+exec "$UPSTREAM" "$@"

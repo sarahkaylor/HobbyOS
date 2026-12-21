@@ -83,6 +83,11 @@ SEED_PACKAGES = [
     "libc-bin",
     "sed",
     "grep",
+    # Runtime dependencies of the OpenSSH 10.6p2 payload shipped in the rootfs.
+    "libssl3t64",
+    "libcrypt1",
+    "zlib1g",
+    "libzstd1",
 ]
 
 # We write our own /etc config; these packages own files we must not import.
@@ -148,11 +153,23 @@ Pin-Priority: 900
 """
 
 PASSWD_TEXT = """root:x:0:0:root:/root:/bin/sh
+hobby:x:1000:1000:HobbyOS user:/home/hobby:/bin/bash
+sshd:x:105:105:sshd privilege separation:/run/sshd:/usr/sbin/nologin
 _apt:x:65534:65534::/nonexistent:/usr/sbin/nologin
 """
 
 GROUP_TEXT = """root:x:0:
+hobby:x:1000:
+sshd:x:105:
 _apt:x:65534:
+"""
+
+# HobbyOS has no passwords: all entries are locked (*).  The SSH server is
+# public-key only (see tools/openssh/conf/sshd_config).
+SHADOW_TEXT = """root:*:19000:0:99999:7:::
+hobby:*:19000:0:99999:7:::
+sshd:*:19000:0:99999:7:::
+_apt:*:19000:0:99999:7:::
 """
 
 NSSWITCH_TEXT = """passwd: files
@@ -823,6 +840,21 @@ def stage_stack(
                     file=sys.stderr,
                 )
 
+    # bin/bash -> ../usr/bin/bash: the staged Debian bash lives at usr/bin/bash
+    # (merged-/usr package path) while PASSWD_TEXT gives hobby /bin/bash and
+    # sshd's XSESSION launcher invokes /bin/bash; never disturb an existing one.
+    bin_bash = root / "bin/bash"
+    if (root / "usr/bin/bash").exists() and not os.path.lexists(bin_bash):
+        try:
+            os.makedirs(bin_bash.parent, exist_ok=True)
+            os.symlink("../usr/bin/bash", bin_bash)
+        except OSError as e:
+            if not quiet:
+                print(
+                    f"stage_apt_stack: warning: cannot create bin/bash symlink: {e}",
+                    file=sys.stderr,
+                )
+
     # ---- config files ------------------------------------------------------
     repo_url = args.repo_url.rstrip("/") or args.repo_url
     write_text_file(
@@ -844,6 +876,7 @@ def stage_stack(
 
     write_text_file(root / "etc/passwd", PASSWD_TEXT)
     write_text_file(root / "etc/group", GROUP_TEXT)
+    write_text_file(root / "etc/shadow", SHADOW_TEXT, 0o640)
     write_text_file(root / "etc/nsswitch.conf", NSSWITCH_TEXT)
     write_shell_defaults(root)
 

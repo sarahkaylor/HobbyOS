@@ -1347,6 +1347,18 @@ int vfs_setattr_path(const char *path, int follow, const struct vfs_setattr *sa)
   char cur_abs[VFS_PATH_MAX];
   if (vfs_abs_path(path, cur_abs, sizeof cur_abs) != 0) return -ENAMETOOLONG;
 
+  /* Virtual PTY slaves (/dev/pts/<N>) have no on-disk inode: sshd's
+   * pty_setowner() chown/chmods the slave pathname directly. */
+  {
+    extern int l_pty_setattr_path(const char *abs_path,
+                                  const struct vfs_setattr *sa)
+        __attribute__((weak));
+    if (l_pty_setattr_path) {
+      int pr = l_pty_setattr_path(cur_abs, sa);
+      if (pr != -ENOENT) return pr;
+    }
+  }
+
   for (int hop = 0; hop < VFS_MAX_SYMLINK_HOPS; hop++) {
     const char *rel = 0;
     struct vfs_mount *mnt = vfs_resolve_mount(cur_abs, &rel);
@@ -1397,6 +1409,13 @@ int vfs_setattr_path(const char *path, int follow, const struct vfs_setattr *sa)
 int vfs_setattr_file(struct file *f, const struct vfs_setattr *sa) {
   if (!f || !sa) return -EBADF;
   if (f->type == FILE_TYPE_EMPTY || f->type == FILE_TYPE_UNINIT) return -EBADF;
+  if (f->type == FILE_TYPE_PTY) {
+    extern int l_pty_setattr_file(struct process *p, struct file *f,
+                                  const struct vfs_setattr *sa)
+        __attribute__((weak));
+    if (l_pty_setattr_file)
+      return l_pty_setattr_file(current_process(), f, sa);
+  }
   if (f->type == FILE_TYPE_FIFO && f->path[0] == '/')
     return vfs_setattr_path(f->path, 0, sa);
   if (f->vfs_mnt && f->vfs_mnt->ops && f->vfs_mnt->ops->fsetattr) {

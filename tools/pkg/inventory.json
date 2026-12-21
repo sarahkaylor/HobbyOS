@@ -1317,7 +1317,10 @@
     "kind": "data",
     "arch": "amd64",
     "component": "main",
-    "depends": ["hobbyos-base", "libc6 (>= 2.31)"],
+    "depends": [
+      "hobbyos-base",
+      "libc6 (>= 2.31)"
+    ],
     "files": [
       {
         "tree_src": "$OBJ_DIR/rootfs_stage/CP/WINE",
@@ -1347,6 +1350,99 @@
     ],
     "approx_bytes": 215000000,
     "notes": "Default required Wine 11.0 runtime for HobbyOS x86_64 (docs/wine.md). Packed from strix wine-cp2/stage/CP/WINE (X11 + ntsync + winealsa + winevulkan, tracked patches in tools/cp/wine-patches): 205 MiB / 1,013 files at /CP/WINE, 34 MiB xz in third_party/wine/hobbyos-wine-11.0-amd64.tar.xz. Staged into every ARCH=intel rootfs by tools/wine/stage-wine-rootfs.sh, inherited by the USB installer, and seeded as a required apt package via tools/pkg/pkgs/hobbyos-wine.toml."
+  },
+  {
+    "package": "hobbyos-openssh",
+    "kind": "data",
+    "arch": "both",
+    "component": "main",
+    "depends": [
+      "hobbyos-base",
+      "libc6 (>= 2.41)",
+      "libssl3t64",
+      "libcrypt1",
+      "zlib1g",
+      "libzstd1"
+    ],
+    "files": [
+      {
+        "src": "$OBJ_DIR/rootfs_stage/usr/sbin/sshd",
+        "dest": "/usr/sbin/sshd",
+        "mode": "0755"
+      },
+      {
+        "tree_src": "$OBJ_DIR/rootfs_stage/usr/lib/openssh",
+        "dest": "/usr/lib/openssh",
+        "mode": "0755"
+      },
+      {
+        "src": "$OBJ_DIR/rootfs_stage/usr/bin/ssh",
+        "dest": "/usr/bin/ssh",
+        "mode": "0755"
+      },
+      {
+        "src": "$OBJ_DIR/rootfs_stage/usr/bin/ssh-keygen",
+        "dest": "/usr/bin/ssh-keygen",
+        "mode": "0755"
+      },
+      {
+        "src": "$OBJ_DIR/rootfs_stage/usr/bin/ssh-copy-id",
+        "dest": "/usr/bin/ssh-copy-id",
+        "mode": "0755"
+      },
+      {
+        "src": "$OBJ_DIR/rootfs_stage/usr/bin/scp",
+        "dest": "/usr/bin/scp",
+        "mode": "0755"
+      },
+      {
+        "src": "$OBJ_DIR/rootfs_stage/usr/bin/sftp",
+        "dest": "/usr/bin/sftp",
+        "mode": "0755"
+      },
+      {
+        "src": "$OBJ_DIR/rootfs_stage/usr/bin/ssh-add",
+        "dest": "/usr/bin/ssh-add",
+        "mode": "0755"
+      },
+      {
+        "src": "$OBJ_DIR/rootfs_stage/usr/bin/ssh-agent",
+        "dest": "/usr/bin/ssh-agent",
+        "mode": "0755"
+      },
+      {
+        "src": "$OBJ_DIR/rootfs_stage/usr/bin/ssh-keyscan",
+        "dest": "/usr/bin/ssh-keyscan",
+        "mode": "0755"
+      },
+      {
+        "src": "$OBJ_DIR/rootfs_stage/usr/share/openssh/ssh-copy-id",
+        "dest": "/usr/share/openssh/ssh-copy-id",
+        "mode": "0755"
+      },
+      {
+        "src": "$OBJ_DIR/rootfs_stage/usr/local/sbin/hobbyos-sshd-start",
+        "dest": "/usr/local/sbin/hobbyos-sshd-start",
+        "mode": "0755"
+      },
+      {
+        "src": "tools/openssh/conf/sshd_config",
+        "dest": "/etc/ssh/sshd_config",
+        "mode": "0644"
+      },
+      {
+        "src": "tools/openssh/conf/ssh_config",
+        "dest": "/etc/ssh/ssh_config",
+        "mode": "0644"
+      },
+      {
+        "src": "$OBJ_DIR/rootfs_stage/etc/ssh/moduli",
+        "dest": "/etc/ssh/moduli",
+        "mode": "0644"
+      }
+    ],
+    "approx_bytes": 7000000,
+    "notes": "Default OpenSSH 10.6p2 server + client (docs/ssh.md). Built from the pinned third_party/openssh source in Debian 13 (glibc 2.41, OpenSSL 3.5.10 LTS) with --without-pam --with-privsep-user=sshd --with-privsep-path=/run/sshd; payload third_party/openssh/hobbyos-openssh-10.6p2-{amd64,arm64}.tar.xz. Staged into every rootfs by tools/openssh/stage-openssh-rootfs.sh (Makefile disk.img after stage_apt_stack; both Debian 13 rootfs builders); started at boot by /usr/local/libexec/hobbyos-session-services.sh (Debian rootfs) or /XSTART.TXT '@root /bin/bash /usr/local/sbin/hobbyos-sshd-start' (native rootfs), seeded as hobbyos-openssh via PKG_INSTALLED. Host keys (RSA 4096, ECDSA P-384, Ed25519) generated on first start; key-only auth for user hobby (Bash)."
   },
   {
     "package": "steam",

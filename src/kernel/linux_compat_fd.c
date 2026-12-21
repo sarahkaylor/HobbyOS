@@ -1224,13 +1224,55 @@ static int l_fd_poll(struct process *p, struct trap_frame *tf) {
 }
 
 /* C1-k5: ppoll(fds, nfds, const struct timespec *tmo, sigmask, sigsetsize).
- * A NULL timeout waits forever; the signal mask is not applied (the same
- * limitation as pselect6 below). */
+ * A NULL timeout waits forever.  C1-k7 (OpenSSH serverloop): the temporary
+ * signal mask IS applied for the duration of the wait, and the pre-call mask
+ * is restored when the wait returns normally or before the interrupting
+ * signal's handler frame is built (see linux_compat_signal_deliver).  OpenSSH
+ * blocks SIGCHLD around collect_children() and passes the old (unblocked)
+ * mask to ppoll; without this swap SIGCHLD stayed blocked and sshd-session
+ * never saw its child exit (sessions hung after medium-length commands). */
+extern uint64_t linux_compat_sigmask_get(struct process *p);
+extern void linux_compat_sigmask_set(struct process *p, uint64_t mask);
+
+static int l_poll_mask_begin(struct process *p, uint64_t usigmask,
+                             uint64_t sigsetsize) {
+  if (!usigmask) return 0;
+  if (sigsetsize != 8) return -EINVAL;
+  uint64_t nm;
+  if (l_copy_from_user(p, &nm, usigmask, sizeof nm) != 0) return -EFAULT;
+  nm &= ~((1ull << (L_SIGKILL - 1)) | (1ull << (L_SIGSTOP - 1)));
+  if (!p->sig_poll_mask_active) {
+    p->sig_poll_saved_mask = linux_compat_sigmask_get(p);
+    p->sig_poll_mask_active = 1;
+  }
+  linux_compat_sigmask_set(p, nm);
+  return 0;
+}
+
+/* Restore the pre-call mask after a completed wait.  If the syscall was
+ * interrupted (-EINTR) by a deliverable signal, leave the temporary mask
+ * active: linux_compat_signal_deliver() restores the saved mask at the point
+ * the handler frame is built, matching Linux's order. */
+static void l_poll_mask_done(struct process *p, struct trap_frame *tf) {
+  if (!p->sig_poll_mask_active) return;
+  if ((int64_t)tf->regs[0] == -EINTR && linux_compat_sig_deliverable(p))
+    return;
+  linux_compat_sigmask_set(p, p->sig_poll_saved_mask);
+  p->sig_poll_mask_active = 0;
+  p->sig_poll_saved_mask = 0;
+}
+
 static int l_fd_ppoll(struct process *p, struct trap_frame *tf) {
   int64_t us = -1;
   int err = l_timeout_us(p, l_arg(tf, 2), 1, &us);
   if (err != 0) return l_ret(tf, err);
-  return l_poll_common(p, tf, l_arg(tf, 0), l_argi(tf, 1), us);
+  if (l_arg(tf, 3)) {
+    err = l_poll_mask_begin(p, l_arg(tf, 3), l_arg(tf, 4));
+    if (err != 0) return l_ret(tf, err);
+  }
+  int r = l_poll_common(p, tf, l_arg(tf, 0), l_argi(tf, 1), us);
+  l_poll_mask_done(p, tf);
+  return r;
 }
 
 /* select(23) / pselect6(270).  C1-k5: Linux semantics for any nfds: the sets
@@ -1298,10 +1340,22 @@ static int l_fd_select(struct process *p, struct trap_frame *tf) {
   return l_select_common(p, tf, 0);
 }
 
-/* pselect6's sixth argument ({sigmask, sigsetsize}) is not applied: the
- * compat surface has no signal-mask swap. */
+/* pselect6's sixth argument is {const sigset_t *ss; size_t ss_len;} in the
+ * kernel ABI (x86_64 psABI); apply ss as a temporary mask like ppoll. */
 static int l_fd_pselect6(struct process *p, struct trap_frame *tf) {
-  return l_select_common(p, tf, 1);
+  uint64_t sigarg = l_arg(tf, 5);
+  if (sigarg) {
+    uint64_t pair[2];
+    if (l_copy_from_user(p, pair, sigarg, sizeof pair) != 0)
+      return l_ret(tf, -EFAULT);
+    if (pair[0]) {
+      int err = l_poll_mask_begin(p, pair[0], pair[1]);
+      if (err != 0) return l_ret(tf, err);
+    }
+  }
+  int r = l_select_common(p, tf, 1);
+  l_poll_mask_done(p, tf);
+  return r;
 }
 
 /* C1-k5 (C8-game: the wineserver calls it once per boot): fadvise64(fd,
@@ -1456,6 +1510,7 @@ struct l_pty {
   int session_pid;
   uint32_t uid;
   uint32_t gid;
+  uint32_t mode;
   uint64_t pa;
   uint8_t *m2s_buf;
   uint8_t *s2m_buf;
@@ -1621,6 +1676,7 @@ int l_pty_open_ptmx(struct file *f, struct process *cur, uint32_t flags) {
       pt->session_pid = 0;
       pt->uid = uid;
       pt->gid = 5u; /* standard Linux tty gid */
+      pt->mode = 0620u;
       pt->pa = pa;
       uint8_t *base = (uint8_t *)phys_to_virt(pa);
       pt->m2s_buf = base;
@@ -1797,11 +1853,12 @@ int l_pty_stat_fd(struct file *f, struct k_stat *st, int *errp) {
   } else {
     struct l_pty *pt = &g_ptys[slot];
     spinlock_acquire(&pt->lock);
-    st->st_uid = pt->uid;
-    st->st_gid = pt->gid;
+    uint32_t pty_uid = pt->uid, pty_gid = pt->gid, pty_mode = pt->mode;
     spinlock_release(&pt->lock);
+    st->st_uid = pty_uid;
+    st->st_gid = pty_gid;
     st->st_ino = 401u + (unsigned long)slot;
-    st->st_mode = K_S_IFCHR | 0620u;
+    st->st_mode = K_S_IFCHR | (pty_mode & 07777u);
     st->st_rdev = (136u << 8) | (uint32_t)slot;
   }
   return 0;
@@ -1820,13 +1877,13 @@ int l_pty_stat_path(int pty_num, struct k_stat *st, int *errp) {
     if (errp) *errp = ENOENT;
     return -1;
   }
-  uint32_t uid = pt->uid, gid = pt->gid;
+  uint32_t uid = pt->uid, gid = pt->gid, mode = pt->mode;
   spinlock_release(&pt->lock);
 
   for (unsigned i = 0; i < sizeof(*st); i++) ((uint8_t *)st)[i] = 0;
   st->st_dev = 16u; /* K_DEV_DEVFS */
   st->st_ino = 401u + (unsigned long)pty_num;
-  st->st_mode = K_S_IFCHR | 0620u;
+  st->st_mode = K_S_IFCHR | (mode & 07777u);
   st->st_nlink = 1;
   st->st_uid = uid;
   st->st_gid = gid;
@@ -2336,24 +2393,85 @@ int l_pty_ioctl_file(struct process *p, struct file *f, uint32_t req,
   }
 }
 
-int l_pty_chown_file(struct process *p, struct file *f, uint32_t uid,
-                     uint32_t gid) {
+static int pty_setattr_common(struct process *p, struct l_pty *pt,
+                              const struct vfs_setattr *sa) {
+  if (!pt || !sa) return -EINVAL;
+  uint32_t euid = 0, egid = 0;
+  if (linux_cred_get_ids) linux_cred_get_ids(p, &euid, &egid);
+  spinlock_acquire(&pt->lock);
+  /* Linux tty ownership rules: root may chown/chmod anything; the owner may
+   * chmod its tty; an unprivileged process may only chown to itself (or the
+   * standard tty group 5, matching login/sshd pty_setowner). */
+  if ((sa->valid & VFS_SA_UID) && euid != 0 && sa->uid != euid) {
+    spinlock_release(&pt->lock);
+    return -EPERM;
+  }
+  if ((sa->valid & VFS_SA_GID) && euid != 0 &&
+      sa->gid != egid && sa->gid != 5u) {
+    spinlock_release(&pt->lock);
+    return -EPERM;
+  }
+  if ((sa->valid & VFS_SA_MODE) && euid != 0 && euid != pt->uid) {
+    spinlock_release(&pt->lock);
+    return -EPERM;
+  }
+  if (sa->valid & VFS_SA_UID) pt->uid = sa->uid;
+  if (sa->valid & VFS_SA_GID) pt->gid = sa->gid;
+  if (sa->valid & VFS_SA_MODE) pt->mode = sa->mode & 07777u;
+  spinlock_release(&pt->lock);
+  return 0;
+}
+
+int l_pty_setattr_file(struct process *p, struct file *f,
+                       const struct vfs_setattr *sa) {
   if (!f || f->type != FILE_TYPE_PTY ||
       f->pty.slot < 0 || f->pty.slot >= L_PTY_MAX)
     return -ENOTTY;
   pty_init_once();
-  uint32_t euid = 0, egid = 0;
-  if (linux_cred_get_ids) linux_cred_get_ids(p, &euid, &egid);
-  if (euid != 0 &&
-      ((uid != 0xFFFFFFFFu && uid != euid) ||
-       (gid != 0xFFFFFFFFu && gid != egid && gid != 5u)))
-    return -EPERM;
   struct l_pty *pt = &g_ptys[f->pty.slot];
-  spinlock_acquire(&pt->lock);
-  if (uid != 0xFFFFFFFFu) pt->uid = uid;
-  if (gid != 0xFFFFFFFFu) pt->gid = gid;
-  spinlock_release(&pt->lock);
-  return 0;
+  if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE)) return -ENOENT;
+  return pty_setattr_common(p, pt, sa);
+}
+
+/* Path form for /dev/pts/<N>: sshd's pty_setowner() calls chown(2) and
+ * chmod(2) on the slave pathname (not an fd), so the generic VFS setattr
+ * path needs this hook before giving up with ENOENT.  Returns -ENOENT for
+ * any path that is not a live pty slave so the normal lookup can continue. */
+int l_pty_setattr_path(const char *path, const struct vfs_setattr *sa) {
+  static const char pfx[] = "/dev/pts/";
+  if (!path || !sa) return -ENOENT;
+  int i = 0;
+  while (pfx[i]) {
+    if (path[i] != pfx[i]) return -ENOENT;
+    i++;
+  }
+  if (path[i] < '0' || path[i] > '9') return -ENOENT;
+  int num = 0;
+  while (path[i] >= '0' && path[i] <= '9') {
+    num = num * 10 + (path[i] - '0');
+    if (num >= L_PTY_MAX) return -ENOENT;
+    i++;
+  }
+  if (path[i] != '\0') return -ENOENT;
+  pty_init_once();
+  struct l_pty *pt = &g_ptys[num];
+  if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE)) return -ENOENT;
+  return pty_setattr_common(current_process(), pt, sa);
+}
+
+int l_pty_chown_file(struct process *p, struct file *f, uint32_t uid,
+                     uint32_t gid) {
+  struct vfs_setattr sa;
+  for (unsigned i = 0; i < sizeof(sa); i++) ((uint8_t *)&sa)[i] = 0;
+  if (uid != 0xFFFFFFFFu) {
+    sa.valid |= VFS_SA_UID;
+    sa.uid = uid;
+  }
+  if (gid != 0xFFFFFFFFu) {
+    sa.valid |= VFS_SA_GID;
+    sa.gid = gid;
+  }
+  return l_pty_setattr_file(p, f, &sa);
 }
 
 extern int file_pty_ioctl(struct process *p, int fd, uint32_t req,
@@ -4694,6 +4812,25 @@ void linux_compat_pty_test_suite(void) {
   EXPECT_EQ((unsigned int)st_s.st_rdev, ((136u << 8) | ptn));
   EXPECT_EQ(st_s.st_rdev, st_p.st_rdev);
   EXPECT_EQ(st_s.st_ino, st_p.st_ino);
+
+  /* sshd pty_setowner() path chown/chmod on /dev/pts/<N> (OpenSSH 10.x). */
+  {
+    struct vfs_setattr psa;
+    for (unsigned i = 0; i < sizeof(psa); i++) ((uint8_t *)&psa)[i] = 0;
+    psa.valid = VFS_SA_UID | VFS_SA_GID | VFS_SA_MODE;
+    psa.uid = 1000;
+    psa.gid = 1000;
+    psa.mode = 0600;
+    EXPECT_EQ(vfs_setattr_path(spath, 1, &psa), 0);
+    struct k_stat st_own;
+    EXPECT_EQ(file_stat_path(p, spath, &st_own, &err), 0);
+    EXPECT_EQ(st_own.st_uid, 1000u);
+    EXPECT_EQ(st_own.st_gid, 1000u);
+    EXPECT_EQ((st_own.st_mode & 07777u), 0600u);
+    EXPECT_EQ(file_stat_fd(p, sfd, &st_own, &err), 0);
+    EXPECT_EQ(st_own.st_uid, 1000u);
+    EXPECT_EQ((st_own.st_mode & 07777u), 0600u);
+  }
 
   int dfd = file_open_mode(p, "/dev/pts", 0, 0);
   ASSERT(dfd >= 0);

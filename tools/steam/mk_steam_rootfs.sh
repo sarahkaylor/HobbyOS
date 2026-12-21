@@ -426,6 +426,18 @@ if [ ! -S /run/dbus/system_bus_socket ] && command -v dbus-daemon >/dev/null 2>&
   wait_path /run/dbus/system_bus_socket 15 && log "system dbus ready" || log "WARN: system dbus timeout"
 fi
 
+# OpenSSH server (sshd, port 22, key-only).  hobbyos-sshd-start generates the
+# RSA/ECDSA/Ed25519 host keys on first start and runs sshd in the foreground.
+if [ -x /usr/local/sbin/hobbyos-sshd-start ]; then
+  if [ -r /run/sshd.pid ] && kill -0 "$(cat /run/sshd.pid 2>/dev/null)" 2>/dev/null; then
+    log "sshd already running (pid=$(cat /run/sshd.pid 2>/dev/null))"
+  else
+    /usr/local/sbin/hobbyos-sshd-start >>/var/log/hobbyos-sshd.log 2>&1 &
+    CHILD_PIDS+=($!)
+    log "sshd starting (log /var/log/hobbyos-sshd.log)"
+  fi
+fi
+
 if [ ! -S "$SESSION_BUS_SOCK" ] && command -v dbus-daemon >/dev/null 2>&1; then
   rm -f "$SESSION_BUS_SOCK"
   /usr/local/bin/hobbyos-run-as-hobby \
@@ -529,7 +541,9 @@ verify_ext2_image() {
               /usr/local/bin/hobbyos-run-as-hobby /usr/local/bin/hobbyos-launch-steam \
               /usr/local/bin/hobbyos-launch-chrome \
               /usr/local/bin/hobbyos-install-chrome /usr/local/bin/hobbyos-install-steam \
-              /usr/local/libexec/hobbyos-session-services.sh /etc/sudoers.d/hobby /dev/shm; do
+              /usr/local/libexec/hobbyos-session-services.sh /etc/sudoers.d/hobby /dev/shm \
+              /usr/sbin/sshd /usr/lib/openssh/sshd-session /usr/lib/openssh/sshd-auth \
+              /etc/ssh/sshd_config /usr/local/sbin/hobbyos-sshd-start /usr/bin/ssh-copy-id; do
     debugfs -R "stat $must" "$img" 2>&1 | grep -q 'Inode:' || {
       echo "mk_steam_rootfs: FATAL missing $must in ext2 image" >&2
       exit 1
@@ -590,6 +604,12 @@ chroot "$ROOTFS" /usr/bin/env -i \
       getent group hobby >/dev/null || groupadd -g 1000 hobby
       useradd -m -u 1000 -g 1000 -G sudo,audio,video,render -s /bin/bash hobby
     fi
+    # OpenSSH privilege-separation user (uid/gid 105) + runtime dir + ~/.ssh
+    getent group sshd >/dev/null || groupadd -r -g 105 sshd
+    id -u sshd >/dev/null 2>&1 || useradd -r -u 105 -g 105 -d /run/sshd -s /usr/sbin/nologin sshd
+    mkdir -p /run/sshd /home/hobby/.ssh
+    chown 0:0 /run/sshd && chmod 0755 /run/sshd
+    chown 1000:1000 /home/hobby/.ssh && chmod 0700 /home/hobby/.ssh
     echo 'hobby:hobby' | chpasswd
     echo 'root:hobbyos' | chpasswd
     mkdir -p /etc/sudoers.d
@@ -665,6 +685,12 @@ ln -sfn /proc/self/fd/1 "$ROOTFS/dev/stdout"
 ln -sfn /proc/self/fd/2 "$ROOTFS/dev/stderr"
 
 write_rootfs_configs "$ROOTFS"
+
+# OpenSSH 10.6p2 payload + /etc/ssh configs + sshd/user wiring (shared stager).
+bash "$REPO_ROOT/tools/openssh/stage-openssh-rootfs.sh" --root "$ROOTFS" --arch intel || {
+  echo "mk_steam_rootfs: FATAL OpenSSH staging failed" >&2
+  exit 1
+}
 
 USED_MB="$(du -sm "$ROOTFS" | awk '{print $1}')"
 NEEDED_MB=$(( (USED_MB * 135) / 100 + FREE_HEADROOM_MB ))

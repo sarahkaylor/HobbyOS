@@ -745,6 +745,19 @@ if command -v cron >/dev/null 2>&1; then
   fi
 fi
 
+# 3a. OpenSSH server (sshd, port 22, key-only).  hobbyos-sshd-start generates
+# the RSA/ECDSA/Ed25519 host keys on first start and runs sshd in the
+# foreground with logs on stderr.
+if [ -x /usr/local/sbin/hobbyos-sshd-start ]; then
+  if [ -r /run/sshd.pid ] && kill -0 "$(cat /run/sshd.pid 2>/dev/null)" 2>/dev/null; then
+    log "sshd already running (pid=$(cat /run/sshd.pid 2>/dev/null))"
+  else
+    /usr/local/sbin/hobbyos-sshd-start >>/var/log/hobbyos-sshd.log 2>&1 &
+    CHILD_PIDS+=($!)
+    log "sshd starting (log /var/log/hobbyos-sshd.log)"
+  fi
+fi
+
 # 3b. HobbyOS Remote Desktop daemon (hbrdpd on HTTP 8080 / HTTPS 8443)
 if [ "${XSESS_NO_HBRDP:-0}" != "1" ]; then
   hbrdp_running=0
@@ -986,7 +999,7 @@ verify_ext2_image() {
     echo "mk_debian13_rootfs: FATAL /dev/fd is not a symlink in ext2 image" >&2
     exit 1
   fi
-  for must in /etc/apt/apt.conf.d/50unattended-upgrades /usr/local/sbin/hobbyos-chrome-autoupdate /usr/local/libexec/hobbyos-session-services.sh /usr/local/bin/hobbyos-run-as-hobby /usr/local/bin/hobbyos-launch-chrome /usr/local/bin/hobbyos-launch-steam /usr/local/bin/hobbyos-install-chrome /usr/local/bin/hobbyos-install-steam /usr/bin/xterm /etc/fonts/local.conf /etc/profile.d/hobbyos-path.sh /dev/shm /etc/sudoers.d/hobby; do
+  for must in /etc/apt/apt.conf.d/50unattended-upgrades /usr/local/sbin/hobbyos-chrome-autoupdate /usr/local/libexec/hobbyos-session-services.sh /usr/local/bin/hobbyos-run-as-hobby /usr/local/bin/hobbyos-launch-chrome /usr/local/bin/hobbyos-launch-steam /usr/local/bin/hobbyos-install-chrome /usr/local/bin/hobbyos-install-steam /usr/bin/xterm /etc/fonts/local.conf /etc/profile.d/hobbyos-path.sh /dev/shm /etc/sudoers.d/hobby /usr/sbin/sshd /usr/lib/openssh/sshd-session /usr/lib/openssh/sshd-auth /etc/ssh/sshd_config /usr/local/sbin/hobbyos-sshd-start /usr/bin/ssh-copy-id; do
     debugfs -R "stat $must" "$img" 2>&1 | grep -q 'Inode:' || {
       echo "mk_debian13_rootfs: FATAL missing $must in ext2 image" >&2
       exit 1
@@ -1082,6 +1095,12 @@ EOF
         getent group hobby >/dev/null || groupadd -g 1000 hobby
         useradd -m -u 1000 -g 1000 -G sudo,audio,video,render -s /bin/bash hobby
       fi
+      # OpenSSH privilege-separation user (uid/gid 105) + runtime dir + ~/.ssh
+      getent group sshd >/dev/null || groupadd -r -g 105 sshd
+      id -u sshd >/dev/null 2>&1 || useradd -r -u 105 -g 105 -d /run/sshd -s /usr/sbin/nologin sshd
+      mkdir -p /run/sshd /home/hobby/.ssh
+      chown 0:0 /run/sshd && chmod 0755 /run/sshd
+      chown 1000:1000 /home/hobby/.ssh && chmod 0700 /home/hobby/.ssh
       echo 'hobby:hobby' | chpasswd
       echo 'root:hobbyos' | chpasswd
       mkdir -p /etc/sudoers.d
@@ -1100,6 +1119,13 @@ EOF
       # Clean downloaded .debs (keep apt lists optional? clean lists to keep image clean & reproducible)
       apt-get clean
     "
+
+  # OpenSSH 10.6p2 payload + /etc/ssh configs + sshd/user wiring (shared stager;
+  # also used by the native rootfs tree and the Steam rootfs builder).
+  bash "$REPO_ROOT/tools/openssh/stage-openssh-rootfs.sh" --root "$rootfs" --arch "$arch" || {
+    echo "mk_debian13_rootfs: FATAL OpenSSH staging failed" >&2
+    exit 1
+  }
 
   # Optional dry-run dependency verification against official Google Chrome .deb
   local deb_verify_status="skipped"
