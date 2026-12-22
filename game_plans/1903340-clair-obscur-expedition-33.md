@@ -8,8 +8,8 @@
 
 - **Verdict:** PARTIAL
 - **Track:** windows
-- **Evidence:** [`evidence/games/1903340/20261222T005129Z`](../evidence/games/1903340/20261222T005129Z) (dedicated VM 2903340 `clair-obscur-expedition-33`, lavapipe only)
-- Previous evidence: `evidence/games/1903340/20261221T0354Z`
+- **Evidence:** [`evidence/games/1903340/20261222T032627Z`](../evidence/games/1903340/20261222T032627Z) (dedicated VM 2903340 `clair-obscur-expedition-33`, lavapipe only; round 2)
+- Earlier: `evidence/games/1903340/20261222T005129Z` (round 1, same VMID), `evidence/games/1903340/20261221T0354Z`
 - **Phases:** install=PASS, launch=FAIL, play=NOT_RUN, save=NOT_RUN, audio=SILENT (PulseAudio running with null sink only; QEMU audiodev none), perf=MISSING
 
 ## Phase status
@@ -26,24 +26,36 @@
 
 ## Diagnosis and next steps
 
-- Evidence: `evidence/games/1903340/20261222T005129Z` (fresh dedicated VM 2903340
+- Evidence: `evidence/games/1903340/20261222T032627Z` (round 2; dedicated VM 2903340
   `clair-obscur-expedition-33`, COW overlay of VM 214's disk, no hostpci, lavapipe only;
-  see `diagnostics.md` in that directory). Prior evidence: `evidence/games/1903340/20261221T0354Z`.
-- State (2026-12-22): install PASS (16 checks) on the dedicated VM. launch FAIL:
+  see `diagnostics.md` there). Earlier: `evidence/games/1903340/20261222T005129Z` (round 1),
+  `evidence/games/1903340/20261221T0354Z`.
+- State (2026-12-22): install PASS (16 checks) on the dedicated VM; launch FAIL (no frame).
   - UE default D3D12 + vkd3d-proton on lavapipe: vkd3d-proton 3.2.0 detects UE 5.4.4,
     DXVK presenter 1280x720, black "Clair Obscur: Expedition 33" window, no frame; process
     crashes with **Sentry minidump: 0xC0000005 access violation, read at 0x0, at
     `SandFall-Win64-Shipping.exe+0x61ec5da`** (breadcrumb `PreLoadMap Map_Game_Bootstrap`,
-    GPU `llvmpipe (LLVM 19.1.7, 256 bits)`). Deterministic: gate-launch crashed 8 s after
-    launch with the same RIP.
-  - `-d3d11` (DXVK d3d11 on llvmpipe): DXVK device created (FL 11_1), three
-    `D3D11DXGIDevice::QueryInterface` unknown-interface warnings, then silent exit, no window.
+    GPU `llvmpipe (LLVM 19.1.7, 256 bits)`).
+  - Crash instruction: `mov rax,[r12+0x138]; mov rcx,[rax]` with `rax=0` (R12 valid) —
+    a null member in generic engine container/bookkeeping code.
+  - `-dx11` (DXVK d3d11 on llvmpipe): DXVK 3.2.1 device FL 11_1, 3 unknown
+    `D3D11DXGIDevice::QueryInterface` warnings, presenter 1280x720, then DXVK's 5 s
+    submission timeout (`DxvkSubmissionQueue: Timeout occured, GPU likely hung`).
+    With `DXVK_CONFIG="d3d11.reproducibleCommandStream = True"` (disables that timeout,
+    DXVK `d3d11_device.cpp:57`) the run proceeds (12 compiler threads, 97 threads) and
+    crashes with the **identical** minidump (same RIP/RSP/stack).
+  - `-nullrhi` (rendering disabled): **identical** crash minidump (same RIP/stack/breadcrumb)
+    => the crash is independent of D3D12/D3D11/DXVK/vkd3d/lavapipe/NVK; not a graphics defect.
   - `VKD3D_DEBUG=warn` + `WINEDEBUG=+seh` run: reached the same init; no
     `Unhandled sample count 0` seen (log captured in evidence dir).
-- Next: (a) retry D3D12 with Steam client up (`hobbyos-launch-steam`) — direct-launch logs show
-  `SteamAPI_IsSteamRunning() did not locate a running instance of Steam`; (b) resolve the null
-  deref at `+0x61ec5da` (PDB or comparison to a known-good Proton/vkd3d-proton 3.2 run);
-  (c) `-d3d11` with DXVK debug logging/state cache to understand the silent exit.
+  - Steam test: guest Steam client (`.wine-au2` has `lsteamclient.dll` + `steam.exe`) verified
+    install (~28 min) then crashed at UI start (`Waiting for compat manager in post-logon...
+    30.36s`, `std::bad_function_call`, `CCrossProcessPipe::BWrite: 32 (Broken pipe)`), also with
+    `-cef-disable-gpu -no-cef-sandbox`; direct-launch logs show
+    `SteamAPI_IsSteamRunning() did not locate a running instance of Steam`.
+- Next: (a) validate the SteamAPI-absent hypothesis with a stable Steam client (e.g. on VM 214
+  where Steam runs) and re-test; (b) compare with a known-good Proton/vkd3d-proton run / Wine
+  version; (c) symbolise `+0x61ec5da` (PDB) to name the engine object whose +0x138 member is null.
 - Not an external block (no anti-cheat/CDN denial).
-- Enablers: E3, E7.
+- Enablers: E3, E7 (now primarily E7/Wine-Linux-ABI + Steam rather than D3D12).
 
