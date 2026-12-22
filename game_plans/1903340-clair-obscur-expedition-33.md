@@ -8,8 +8,9 @@
 
 - **Verdict:** PARTIAL
 - **Track:** windows
-- **Evidence:** [`evidence/games/1903340/20261221T0354Z`](../evidence/games/1903340/20261221T0354Z)
-- **Phases:** install=PASS, launch=FAIL, play=FAIL/NOT_RUN, save=NOT_RUN, audio=SILENT (PulseAudio running with null sink only; QEMU audiodev none), perf=MISSING
+- **Evidence:** [`evidence/games/1903340/20261222T005129Z`](../evidence/games/1903340/20261222T005129Z) (dedicated VM 2903340 `clair-obscur-expedition-33`, lavapipe only)
+- Previous evidence: `evidence/games/1903340/20261221T0354Z`
+- **Phases:** install=PASS, launch=FAIL, play=NOT_RUN, save=NOT_RUN, audio=SILENT (PulseAudio running with null sink only; QEMU audiodev none), perf=MISSING
 
 ## Phase status
 
@@ -25,10 +26,24 @@
 
 ## Diagnosis and next steps
 
-- Evidence: `evidence/games/1903340/20261221T0354Z`
-- State: install PASS; launch FAIL after ~210-230 s PSO compile; vkd3d-proton
-  `Unhandled sample count 0`; possible null-deref SIGDUMP in serial.
-- Next: compare `-d3d11`; capture `VKD3D_DEBUG=warn` + `WINEDEBUG=+seh`;
-  check whether sample-count 0 is from MSAA resource creation before pipeline.
+- Evidence: `evidence/games/1903340/20261222T005129Z` (fresh dedicated VM 2903340
+  `clair-obscur-expedition-33`, COW overlay of VM 214's disk, no hostpci, lavapipe only;
+  see `diagnostics.md` in that directory). Prior evidence: `evidence/games/1903340/20261221T0354Z`.
+- State (2026-12-22): install PASS (16 checks) on the dedicated VM. launch FAIL:
+  - UE default D3D12 + vkd3d-proton on lavapipe: vkd3d-proton 3.2.0 detects UE 5.4.4,
+    DXVK presenter 1280x720, black "Clair Obscur: Expedition 33" window, no frame; process
+    crashes with **Sentry minidump: 0xC0000005 access violation, read at 0x0, at
+    `SandFall-Win64-Shipping.exe+0x61ec5da`** (breadcrumb `PreLoadMap Map_Game_Bootstrap`,
+    GPU `llvmpipe (LLVM 19.1.7, 256 bits)`). Deterministic: gate-launch crashed 8 s after
+    launch with the same RIP.
+  - `-d3d11` (DXVK d3d11 on llvmpipe): DXVK device created (FL 11_1), three
+    `D3D11DXGIDevice::QueryInterface` unknown-interface warnings, then silent exit, no window.
+  - `VKD3D_DEBUG=warn` + `WINEDEBUG=+seh` run: reached the same init; no
+    `Unhandled sample count 0` seen (log captured in evidence dir).
+- Next: (a) retry D3D12 with Steam client up (`hobbyos-launch-steam`) — direct-launch logs show
+  `SteamAPI_IsSteamRunning() did not locate a running instance of Steam`; (b) resolve the null
+  deref at `+0x61ec5da` (PDB or comparison to a known-good Proton/vkd3d-proton 3.2 run);
+  (c) `-d3d11` with DXVK debug logging/state cache to understand the silent exit.
+- Not an external block (no anti-cheat/CDN denial).
 - Enablers: E3, E7.
 
