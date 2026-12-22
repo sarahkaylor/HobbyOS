@@ -1036,43 +1036,53 @@ for i in $(seq 1 25); do
   sleep 1
 done
 echo "STOP_RC=$STOP_RC $(qm status "$VM" 2>/dev/null)"
-NBD_DEV=""
-case "$DISK" in
-  *.qcow2|*.qcow|*.raw.qcow2)
-    modprobe nbd max_part=16 >/dev/null 2>&1 || true
-    for dev in /dev/nbd0 /dev/nbd1 /dev/nbd2 /dev/nbd3 /dev/nbd4 /dev/nbd5 /dev/nbd6 /dev/nbd7 \
-               /dev/nbd8 /dev/nbd9 /dev/nbd10 /dev/nbd11 /dev/nbd12 /dev/nbd13 /dev/nbd14 /dev/nbd15; do
-      [ -b "$dev" ] || continue
-      if qemu-nbd --read-only --connect="$dev" --format=qcow2 "$DISK" 2>/dev/null; then
-        NBD_DEV="$dev"; break
-      fi
-    done
-    echo "STAGE qemu-nbd --read-only $DISK -> $NBD_DEV"
-    echo "NBD_DEV=$NBD_DEV"
-    if [ -n "$NBD_DEV" ]; then
-      sleep 1
-      LOOP="$NBD_DEV"
-    else
-      LOOP=""
+# Raw disks (or sparse raw copies) attach through losetup -P; a qcow2 CoW
+# overlay (per-game VM clones backed by VM 214's raw disk) cannot be
+# partition-scanned by losetup, so export it read-only through qemu-nbd.
+FMT=$(qemu-img info "$DISK" 2>/dev/null | awk -F': ' '/^file format:/{print $2; exit}')
+echo "DISK_FORMAT=${FMT:-unknown}"
+LOOP=""
+NBD=""
+PART=""
+DEV=""
+if [ "$FMT" = "qcow2" ]; then
+  modprobe nbd max_part=16 >/dev/null 2>&1
+  for d in /dev/nbd0 /dev/nbd1 /dev/nbd2 /dev/nbd3 /dev/nbd4 /dev/nbd5 /dev/nbd6 /dev/nbd7 /dev/nbd8 /dev/nbd9 /dev/nbd10 /dev/nbd11 /dev/nbd12 /dev/nbd13 /dev/nbd14 /dev/nbd15; do
+    n=${d#/dev/}
+    [ -e "/sys/block/$n/pid" ] && continue
+    echo "STAGE qemu-nbd --read-only --format=qcow2 --connect=$d $DISK"
+    if qemu-nbd --read-only --format=qcow2 --connect="$d" "$DISK" 2>/dev/null; then
+      NBD=$d
+      break
     fi
-    ;;
-  *)
-    echo "STAGE losetup -r $DISK"
-    LOOP=$(losetup --show -r -P -f "$DISK" 2>&1)
-    ;;
-esac
-echo "LOOP_DEV=$LOOP"
-if [ -b "$LOOP" ] && [ -b "${LOOP}p2" ]; then
-  echo "STAGE e2fsck -fn ${LOOP}p2"
-  e2fsck -fn "${LOOP}p2" 2>&1
+  done
+  if [ -n "$NBD" ]; then
+    for i in $(seq 1 30); do
+      [ -b "${NBD}p2" ] && break
+      blockdev --rereadpt "$NBD" >/dev/null 2>&1
+      sleep 1
+    done
+    PART="${NBD}p2"
+    DEV="$NBD"
+  fi
+else
+  echo "STAGE losetup -r $DISK"
+  LOOP=$(losetup --show -r -P -f "$DISK" 2>&1)
+  echo "LOOP_DEV=$LOOP"
+  PART="${LOOP}p2"
+  DEV="$LOOP"
+fi
+if [ -n "$DEV" ] && [ -b "$DEV" ] && [ -b "$PART" ]; then
+  echo "STAGE e2fsck -fn $PART"
+  e2fsck -fn "$PART" 2>&1
   FSCK_RC=$?
   echo "FSCK_RC=$FSCK_RC"
 else
   echo "FSCK_RC=unavailable (nbd/loop/partition not created)"
   FSCK_RC=254
 fi
-if [ -n "$NBD_DEV" ]; then qemu-nbd --disconnect "$NBD_DEV" 2>/dev/null
-elif [ -n "$LOOP" ] && [ -b "$LOOP" ]; then losetup -d "$LOOP" 2>/dev/null; fi
+if [ -n "$NBD" ] && [ -b "$NBD" ]; then qemu-nbd --disconnect "$NBD" >/dev/null 2>&1; fi
+if [ -n "$LOOP" ] && [ -b "$LOOP" ]; then losetup -d "$LOOP" 2>/dev/null; fi
 echo "STAGE start"
 qm start "$VM" >/tmp/hgos-qm-start.log 2>&1
 START_RC=$?
@@ -1085,7 +1095,7 @@ qm status "$VM" 2>/dev/null
 echo "STAGE done"
 ''' % {"vm": self.vm, "disk": disk}
         self.sync_guest()
-        log_command(evidence, "host-e2fsck vm=%s disk=%s (guest sync, qm stop, sparse cp, losetup --show, e2fsck -fn p2, qm start)" % (self.vm, disk))
+        log_command(evidence, "host-e2fsck vm=%s disk=%s (guest sync, qm stop, losetup/qemu-nbd read-only, e2fsck -fn p2, qm start)" % (self.vm, disk))
         try:
             p = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
                                 self.c2_host, "bash -s"], input=script.encode(),
@@ -2688,6 +2698,12 @@ def phase_save(args, platform, app, evidence, v):
         if not reboot.get("ping_up", {}).get("ok"):
             return phase_fail(evidence, v, name, "VM did not come back after reboot",
                               checks={"reboot": reboot})
+        # Let boot-time session writes finish before the VM is stopped for
+        # e2fsck; stopping a clone mid-boot leaves the ext4 image with false
+        # positive errors on a slow (qcow2/CIFS) disk.
+        settle = float(os.environ.get("HGOS_SAVE_SETTLE_S", "75"))
+        if settle > 0:
+            time.sleep(settle)
         # Do not block 180 s for an autostart that HobbyOS does not perform;
         # Steam-method save phases start the client via ensure_steam() below.
         steam_up = platform.wait_steam(timeout=8)
