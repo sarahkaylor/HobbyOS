@@ -564,7 +564,84 @@ class Platform:
     def drag(self, x1, y1, x2, y2):
         return self.qmp({"op": "drag", "x1": x1, "y1": y1, "x2": x2, "y2": y2})
 
+    def guest_shot(self, out_ppm, timeout=45):
+        """Capture the guest X11 root window via XGetImage and POST it back.
+
+        Opt-in with HOBBIOS_SHOT_MODE=guest.  Needed when a game's Vulkan/D3D
+        presentation makes the QEMU VGA scanout (QMP screendump) disagree with
+        the X server's actual framebuffer.
+        """
+        import http.server, socket, threading
+        host = urllib.parse.urlparse(self.guest.base_url).hostname or "192.168.0.142"
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect((host, 9999))
+            ws_ip = s.getsockname()[0]
+        finally:
+            s.close()
+        got = {"ok": False}
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                data = self.rfile.read(n)
+                if data.startswith(b"P6"):
+                    with open(out_ppm, "wb") as f:
+                        f.write(data)
+                    got["ok"] = True
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"OK")
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("0.0.0.0", 0), H)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.handle_request, daemon=True)
+        th.start()
+        script = r'''python3 - <<'PYEOF'
+import ctypes, urllib.request
+X=ctypes.CDLL('libX11.so.6')
+X.XOpenDisplay.argtypes=[ctypes.c_char_p]; X.XOpenDisplay.restype=ctypes.c_void_p
+X.XDefaultRootWindow.argtypes=[ctypes.c_void_p]; X.XDefaultRootWindow.restype=ctypes.c_ulong
+X.XGetImage.argtypes=[ctypes.c_void_p,ctypes.c_ulong,ctypes.c_int,ctypes.c_int,ctypes.c_uint,ctypes.c_uint,ctypes.c_ulong,ctypes.c_int]; X.XGetImage.restype=ctypes.c_void_p
+X.XDestroyImage.argtypes=[ctypes.c_void_p]
+class XImage(ctypes.Structure):
+    _fields_=[('width',ctypes.c_int),('height',ctypes.c_int),('xoffset',ctypes.c_int),('format',ctypes.c_int),('data',ctypes.c_void_p),('byte_order',ctypes.c_int),('bitmap_unit',ctypes.c_int),('bitmap_bit_order',ctypes.c_int),('bitmap_pad',ctypes.c_int),('depth',ctypes.c_int),('bytes_per_line',ctypes.c_int),('bits_per_pixel',ctypes.c_int),('red_mask',ctypes.c_ulong),('green_mask',ctypes.c_ulong),('blue_mask',ctypes.c_ulong)]
+d=X.XOpenDisplay(b':0'); root=X.XDefaultRootWindow(d)
+w,h=1920,1080
+img=X.XGetImage(d,root,0,0,w,h,0xffffffff,2)
+im=ctypes.cast(img,ctypes.POINTER(XImage)).contents
+buf=ctypes.string_at(im.data, im.bytes_per_line*im.height)
+bpp=im.bits_per_pixel//8; bpl=im.bytes_per_line
+out=bytearray(b'P6\n%d %d\n255\n'%(w,h))
+mv=memoryview(buf)
+# TrueColor BGRX little-endian (red_mask 0xff0000)
+row=bytearray(w*3)
+for y in range(h):
+    off=y*bpl
+    for x in range(w):
+        p=off+x*bpp
+        row[3*x]=buf[p+2]; row[3*x+1]=buf[p+1]; row[3*x+2]=buf[p]
+    out += row
+X.XDestroyImage(img)
+urllib.request.urlopen(urllib.request.Request('http://__WSIP__:__PORT__/shot.ppm', data=bytes(out)), timeout=30).read()
+print('posted')
+PYEOF'''.replace("__WSIP__", ws_ip).replace("__PORT__", str(port))
+        try:
+            r = self.guest.run(script, timeout=timeout)
+            if r.get("code") != 0:
+                raise PlatformError("guest_shot failed rc=%s: %s" % (r.get("code"), r.get("out", "")[-400:]))
+        finally:
+            th.join(timeout=5)
+            srv.server_close()
+        if not got["ok"]:
+            raise PlatformError("guest_shot: no PPM received from guest")
+        return out_ppm
+
     def shot(self, out_ppm, timeout=45):
+        if os.environ.get("HOBBIOS_SHOT_MODE", "").strip().lower() == "guest":
+            return self.guest_shot(out_ppm, timeout=timeout)
         remote = "/tmp/hgos-shot-%s.ppm" % uuid.uuid4().hex[:10]
         self.qmp({"op": "shot", "path": remote})
         time.sleep(0.25)
@@ -943,8 +1020,31 @@ for i in $(seq 1 25); do
   sleep 1
 done
 echo "STOP_RC=$STOP_RC $(qm status "$VM" 2>/dev/null)"
-echo "STAGE losetup -r $DISK"
-LOOP=$(losetup --show -r -P -f "$DISK" 2>&1)
+NBD_DEV=""
+case "$DISK" in
+  *.qcow2|*.qcow|*.raw.qcow2)
+    modprobe nbd max_part=16 >/dev/null 2>&1 || true
+    for dev in /dev/nbd0 /dev/nbd1 /dev/nbd2 /dev/nbd3 /dev/nbd4 /dev/nbd5 /dev/nbd6 /dev/nbd7 \
+               /dev/nbd8 /dev/nbd9 /dev/nbd10 /dev/nbd11 /dev/nbd12 /dev/nbd13 /dev/nbd14 /dev/nbd15; do
+      [ -b "$dev" ] || continue
+      if qemu-nbd --read-only --connect="$dev" --format=qcow2 "$DISK" 2>/dev/null; then
+        NBD_DEV="$dev"; break
+      fi
+    done
+    echo "STAGE qemu-nbd --read-only $DISK -> $NBD_DEV"
+    echo "NBD_DEV=$NBD_DEV"
+    if [ -n "$NBD_DEV" ]; then
+      sleep 1
+      LOOP="$NBD_DEV"
+    else
+      LOOP=""
+    fi
+    ;;
+  *)
+    echo "STAGE losetup -r $DISK"
+    LOOP=$(losetup --show -r -P -f "$DISK" 2>&1)
+    ;;
+esac
 echo "LOOP_DEV=$LOOP"
 if [ -b "$LOOP" ] && [ -b "${LOOP}p2" ]; then
   echo "STAGE e2fsck -fn ${LOOP}p2"
@@ -952,10 +1052,11 @@ if [ -b "$LOOP" ] && [ -b "${LOOP}p2" ]; then
   FSCK_RC=$?
   echo "FSCK_RC=$FSCK_RC"
 else
-  echo "FSCK_RC=unavailable (loop/partition not created)"
+  echo "FSCK_RC=unavailable (nbd/loop/partition not created)"
   FSCK_RC=254
 fi
-if [ -n "$LOOP" ] && [ -b "$LOOP" ]; then losetup -d "$LOOP" 2>/dev/null; fi
+if [ -n "$NBD_DEV" ]; then qemu-nbd --disconnect "$NBD_DEV" 2>/dev/null
+elif [ -n "$LOOP" ] && [ -b "$LOOP" ]; then losetup -d "$LOOP" 2>/dev/null; fi
 echo "STAGE start"
 qm start "$VM" >/tmp/hgos-qm-start.log 2>&1
 START_RC=$?
@@ -1147,13 +1248,10 @@ def ppm_to_png(ppm_path, png_path):
     w, h, data = p["width"], p["height"], p["data"]
     stride = w * 3
     out = bytearray()
-    prev = bytearray(stride)
     for y in range(h):
         row = data[y * stride:(y + 1) * stride]
-        out.append(0)
-        for x in range(stride):
-            out.append((row[x] - prev[x]) & 0xFF)
-        prev = row
+        out.append(0)          # PNG filter type 0 (None): raw bytes
+        out.extend(row)
 
     def chunk(typ, payload):
         c = struct.pack(">I", len(payload)) + typ + payload
