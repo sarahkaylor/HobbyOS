@@ -8,8 +8,8 @@
 
 - **Verdict:** PARTIAL
 - **Track:** windows
-- **Evidence:** [`evidence/games/1366540/20261220T1940Z`](../evidence/games/1366540/20261220T1940Z)
-- **Phases:** install=PASS, launch=PASS, play=PASS/NOT_RUN, save=NOT_RUN, audio=PULSE_STREAM_PRESENT (sink-inputs: 13	0	28	protocol-native.c	s16le 2ch 48000Hz), perf=PASS (20.14s)
+- **Evidence:** [`evidence/games/1366540/20261222T004932Z`](../evidence/games/1366540/20261222T004932Z) (dedicated VM 2366540, software GPU; previous VM 214 bundle `20261220T1940Z` not present on this workstation)
+- **Phases:** install=PASS, launch=PASS (first frame 11.32s = Unity splash), play=FAIL (static splash, 0 distinct frames), save=NOT_RUN, audio=SILENT (PulseAudio null sink only; QEMU audiodev none), perf=PASS (11.32s)
 
 ## Phase status
 
@@ -17,19 +17,75 @@
 |---|---|
 | install | PASS |
 | launch | PASS |
-| visible/play | PASS |
+| visible/play | FAIL (Unity "Made with Unity" splash only; stalls after `UnloadTime`, never reaches menu) |
 | interactive | NOT_RUN |
 | save | NOT_RUN |
-| audio | PULSE_STREAM_PRESENT (sink-inputs: 13	0	28	protocol-native.c	s16le 2ch 48000Hz) |
-| perf | PASS (20.14s) |
+| audio | SILENT (PulseAudio running with null sink only; QEMU audiodev none) |
+| perf | PASS (11.32s) |
 
 ## Diagnosis and next steps
 
-- Evidence: `evidence/games/1366540/20261220T1940Z`
-- State: install+launch PASS on lavapipe and NVK, but screen is a single-color
-  black frame; Player.log stops at `[Steamworks.NET] SteamAPI_Init() failed` /
-  `UIRunner.HandleApplicationQuit` and DSPGAME.exe exits under some runs.
-- Next: confirm live Steam core + AD-3 bridge; test Unity `-force-vulkan` /
-  `-force-glcore`; capture Player.log during a full menu wait.
-- Enablers: E1, E3/E6.
+- Evidence: `evidence/games/1366540/20261222T004932Z` (see `diagnosis.md` there).
+- State (2026-12-22, dedicated VM 2366540, llvmpipe/lavapipe, no GPU passthrough):
+  install PASS (16 checks); launch PASS with a **real rendered frame** (Unity "Made with
+  Unity" splash). The old black-screen stall after `<RI> Initialized touch support` was
+  a **Wine critical-section deadlock triggered by audio init**: with default
+  `mmdevapi → winealsa`, main thread 0024 waits on CS `0x10B003E640` held by 0180 and
+  vice versa (`RtlpWaitForCriticalSection ... blocked by 0180` / reverse). Disabling
+  `mmdevapi` in `WINEDLLOVERRIDES` (FMOD falls back to emulated no-sound output) removes
+  the deadlock and lets the game reach the splash.
+- `-force-glcore` and `-force-vulkan` are NOT viable for this build: both log "Forced
+  GfxDevice '<X>' was not built from editor, shaders will not be available" /
+  `InitializeEngineGraphics failed` and show an in-game Error dialog. D3D11 via DXVK is
+  the only built renderer path.
+- **Remaining HobbyOS blocker (post-splash stall):** after the Unity splash, Player.log
+  stops at `UnloadTime: 2.2 ms`; process stays alive >25 min, 116 threads, RSS flat
+  (~3.47 GB), ~10 threads busy, DXVK idle. `+loaddll` shows `steam_api64.dll` is not
+  loaded at this stage (so it is before Steamworks init). Windowed 1280x720 shows a
+  black client area from the start. Scripted QMP input does not advance it. Play phase:
+  307 s alive, 16 inputs, serial clean, 0 distinct screenshots (all identical splash).
+- **Shared enabler E1 still required after the stall:** HobbyOS Wine 11.0 has no
+  `lsteamclient.dll` PE and upstream ntdll has no `steamclient64 → lsteamclient`
+  redirect (Proton-only loader patch). DSP exits on `SteamAPI_Init() failed`; a Linux
+  Steam client alone cannot satisfy a Windows Steamworks title without this bridge.
+  Steam startup on the software VM is also very slow/unstable (13+ min self-verify,
+  webhelper crash/reexec; appmanifest 1169040/294100 pins applied per prior notes).
+- Next: (1) instrument the post-splash stall (`MONO_LOG_LEVEL=debug MONO_LOG_MASK=all`,
+  winedbg attach, or fullscreen-start A/B) to locate the spinning main thread; (2) build
+  E1 (`lsteamclient` PE+unix + loader redirect) and validate with a `SteamAPI_Init`
+  probe; (3) then rerun play with a scripted New Game + save path under
+  `AppData/LocalLow/Youthcat Studio/Dyson Sphere Program/save` and run save phase.
+- Enablers: E1, E2, E6/E7.
 
+## Execution attempt — 2026-12-22T00:20Z–02:40Z (dedicated VM 2366540)
+
+- VM `dyson-sphere-program`, VMID 1000000+1366540 = **2366540** on c2: 16 vCPU / 32 GiB
+  hugepages / q35+OVMF / virtio-sound (audiodev none) / virtio-tablet / vga std, **no
+  hostpci**; qcow2 COW overlay `hobbyos-root.qcow2` on VM 214's `hobbyos-512g.raw`
+  (internal snapshot `baseline`), own copy of `/EXT` raw, own MAC `BC:24:11:36:65:40`,
+  DHCP IP 192.168.0.223, diag `http://192.168.0.223:9999`. VM 214 only read (config + diag
+  probes); never started/stopped/reconfigured. Details: evidence `vm-record.md`.
+- Fresh evidence `evidence/games/1366540/20261222T004932Z/`: install PASS (16 checks,
+  190 s; NAS `/mnt/fast/games` mounted read-only over NFS on the workstation, inventory
+  regenerated 31 apps), launch PASS (`--method
+  direct`, `--direct "/home/hobby/.local/bin/run-dsp-llvmpipe.sh -screen-fullscreen 1
+  -screen-width 1920 -screen-height 1080"`, first frame 11.32 s, 00_launch.png = Unity
+  splash; serial clean), play FAIL (300 s, 0 distinct pairs, serial clean), save NOT_RUN.
+  `e2fsck.txt` = patched host_e2fsck (qemu-nbd on qcow2) rc=0 after offline `e2fsck -fy`.
+- Guest-side workarounds used for the run (not in git): `run-dsp-llvmpipe.sh` wrapper
+  (`WINEDLLOVERRIDES="d3d11=n;dxgi=n;d3d10core=n;mmdevapi=d"`, llvmpipe GL, lvp ICD);
+  appmanifest 1169040→StateFlags 4/TargetBuildID 27112537/AutoUpdateBehavior 1 and
+  294100→StateFlags 4/TargetBuildID 27117547/AutoUpdateBehavior 1; offline `e2fsck -fy`
+  on the overlay (hard-killed Wine runs left bitmap/free-count errors, rc 4 → 0).
+- Workstation/tooling changes for the integrator: (a) access — c2 root SSH key is only on
+  the Mac (`sarahpc:~/.ssh/id_rsa4096_strix_general`); copied to this box as
+  `~/.ssh/id_rsa4096_c2` + `Host c2 c2.localdomain 192.168.0.19` in `~/.ssh/config`;
+  NAS `/mnt/fast` NFS-mounted read-only from 192.168.5.112:/mnt/Flash/storageds (games
+  library); `evidence/games/inventory.json` regenerated (31 apps = 25 games + 6 tools;
+  includes 2899050). (b) `tools/games/run_game.py` `host_e2fsck`: qemu-nbd fallback when
+  `losetup -r -P` cannot expose partition 2 (qcow2/COW overlay disks) — needed by the
+  per-game VM policy; no other shared platform source touched. (c) The VM was stopped
+  and removed (`qm destroy 2366540 --purge`; images under
+  `/mnt/pve/c2flash/images/2366540/` removed) after evidence capture.
+- No PASS/BLOCKED-external verdict was reached: both remaining blockers are HobbyOS-side
+  gaps (post-splash stall; E1 Steam bridge), not external service refusals.

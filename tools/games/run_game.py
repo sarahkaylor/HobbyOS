@@ -946,16 +946,43 @@ echo "STOP_RC=$STOP_RC $(qm status "$VM" 2>/dev/null)"
 echo "STAGE losetup -r $DISK"
 LOOP=$(losetup --show -r -P -f "$DISK" 2>&1)
 echo "LOOP_DEV=$LOOP"
+DEV=""
 if [ -b "$LOOP" ] && [ -b "${LOOP}p2" ]; then
-  echo "STAGE e2fsck -fn ${LOOP}p2"
-  e2fsck -fn "${LOOP}p2" 2>&1
+  DEV="${LOOP}p2"
+fi
+NBD=""
+if [ -z "$DEV" ]; then
+  # qcow2 / linked overlay disks cannot be loop-mounted as raw images; expose
+  # the disk read-only through qemu-nbd and inspect its partition 2 instead.
+  if [ -b "$LOOP" ]; then losetup -d "$LOOP" 2>/dev/null; LOOP=""; fi
+  echo "STAGE qemu-nbd $DISK"
+  modprobe nbd max_part=8 >/dev/null 2>&1
+  for NB in /dev/nbd0 /dev/nbd1 /dev/nbd2 /dev/nbd3 /dev/nbd4 /dev/nbd5 /dev/nbd6 /dev/nbd7; do
+    [ -b "$NB" ] || continue
+    if qemu-nbd --read-only --connect="$NB" "$DISK" >/dev/null 2>&1; then
+      NBD="$NB"
+      break
+    fi
+  done
+  if [ -n "$NBD" ]; then
+    for i in $(seq 1 20); do [ -b "${NBD}p2" ] && break; sleep 0.5; done
+    [ -b "${NBD}p2" ] && DEV="${NBD}p2"
+    echo "NBD_DEV=$NBD PART2=${NBD}p2"
+  else
+    echo "NBD_DEV=unavailable"
+  fi
+fi
+if [ -n "$DEV" ]; then
+  echo "STAGE e2fsck -fn $DEV"
+  e2fsck -fn "$DEV" 2>&1
   FSCK_RC=$?
   echo "FSCK_RC=$FSCK_RC"
 else
-  echo "FSCK_RC=unavailable (loop/partition not created)"
+  echo "FSCK_RC=unavailable (loop/nbd partition not created)"
   FSCK_RC=254
 fi
 if [ -n "$LOOP" ] && [ -b "$LOOP" ]; then losetup -d "$LOOP" 2>/dev/null; fi
+if [ -n "$NBD" ]; then qemu-nbd --disconnect "$NBD" >/dev/null 2>&1; fi
 echo "STAGE start"
 qm start "$VM" >/tmp/hgos-qm-start.log 2>&1
 START_RC=$?
