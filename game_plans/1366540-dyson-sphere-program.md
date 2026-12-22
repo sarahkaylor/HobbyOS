@@ -103,7 +103,7 @@
 - No PASS/BLOCKED-external verdict was reached: the remaining blocker is the HobbyOS-side
   Steamworks bridge (E1), not an external service refusal.
 
-## Diagnosis run — 2026-12-22T04:00Z–05:00Z (VM 2366540 still up; no gate rerun)
+## Diagnosis run — 2026-12-22T04:00Z–05:00Z (VM 2366540; no gate rerun; VM stopped after capture, snapshot `baseline` kept)
 
 - `MONO_LOG_LEVEL=debug MONO_LOG_MASK=all` run: full startup trace in
   `evidence/games/1366540/20261222T0500Z/Player.mono-log.log`; the game goes splash scene
