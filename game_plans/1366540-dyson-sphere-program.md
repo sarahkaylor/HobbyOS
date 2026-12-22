@@ -120,6 +120,16 @@
 - Steam client: `/usr/local/bin/hobbyos-launch-steam` starts `steamrt64/steam` +
   `-child-update-ui`, but update UI stays on `Verifying installation...` (no webhelper
   log update); `loginusers.vdf` has joekaylor/AutoLogin=1/RememberPassword=1.
+- Steam client, 05:04Z boot (`evidence/games/1366540/20261222T0500Z/steam-client-attempt.md`):
+  session services took ~7 min on boot (slow `chown -R` over the Steam tree) and before
+  the session D-Bus/env existed the SteamRT re-exec died (`Can't find session bus`);
+  with the env sourced + llvmpipe overrides and `-noverifyfiles -skipsystemcheck` the
+  verify loop is skipped (`Verification skipped`) and the client comes up: Steam window
+  at 05:24:45, **auto-login OK** 05:27:13 (`[Logged On] RecvMsgClientLogOnResponse() :
+  'OK'`, U:1:63087596). It then hits the known software-GPU crash: CEF GPU process exit +
+  `Segmentation fault` (05:27:16), `std::bad_function_call` → `ReexecSteamLinux: exiting`
+  at 05:28:16 — i.e. the client lives ~1 min after logon. DSP was not launched in that
+  boot (page cache cold again, ~20–40 min load).
 - Guest files added: `/CP/WINE/lib/wine/x86_64-windows/lsteamclient.dll`,
   `~/.wine-au2/drive_c/windows/system32/{lsteamclient.dll,steam.exe}`,
   `~/.wine-au2/drive_c/Program Files (x86)/Steam/{lsteamclient.dll,steam.exe}` (from
