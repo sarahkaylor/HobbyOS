@@ -288,6 +288,7 @@ PHASE 2026-12-22T07:25:06Z 1062090 L6-integrator perf PASS (17.03s launch; 302s 
 UPDATE 2026-12-22T07:25:06Z 1062090 L6-integrator evidence=evidence/games/1062090/20261222T0637Z
 DONE 2026-12-22T07:25:06Z 1062090 L6-integrator verdict=PASS evidence/games/1062090/20261222T0637Z
 UPDATE 2026-12-22T07:25:27Z 1062090 L6-integrator evidence=evidence/games/1062090/20261222T0637Z
+EVENT 2026-12-22T00:11:08Z games-necesse-guard 1169040 Necesse regression guard: PASS retained at evidence/games/1169040/20261219T231017Z; tools/games/tests 29 OK; platform delta since evidence reviewed (4d3b56c9 wine-default, c2832086 Linux-ABI kernel/OpenSSH, 322c790f plans+kernel/steam-env); fresh gate phases NOT RUN — no c2 root SSH/Proxmox API credentials and no /mnt/fast/games on nv-hermes, so dedicated VM necesse (2169040) could not be created; VM 214 untouched; see game_plans/1169040-necesse.md Guard log
 ```
 
 ---
