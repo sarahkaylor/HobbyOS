@@ -280,6 +280,7 @@ NOTE 2026-12-21T18:31:52Z 1062090 L6-integrator 2026-12-21: launch PASS recorded
 BLOCK 2026-12-21T18:36:09Z 1689620 L6-integrator BLOCKED (external): EasyAntiCheat CDN HTTP 403 / null client result 506; skip per Sarah decision
 EVENT 2026-12-22T01:50:28Z L5-clair-33 1903340 Clair Obscur Expedition 33: dedicated lavapipe VM 2903340 clair-obscur-expedition-33; install PASS (16 checks); launch FAIL, Sentry minidump 0xC0000005 read null at SandFall-Win64-Shipping.exe+0x61ec5da after PreLoadMap Map_Game_Bootstrap; -d3d11 silent exit; evidence evidence/games/1903340/20261222T005129Z
 EVENT 2026-12-22T03:37:29Z L5-clair-33 1903340 round 2 on dedicated lavapipe VM 2903340: install PASS; launch FAIL. Crash is graphics-independent: -dx11, -dx11+DXVK reproducibleCommandStream, -nullrhi all crash at identical SandFall-Win64-Shipping.exe+0x61ec5da (mov rcx,[rax], rax=[r12+0x138]=0) after PreLoadMap Map_Game_Bootstrap; DX11 DXVK needed reproducibleCommandStream to avoid 5s submission timeout; Steam client unstable on software VM (post-logon crash). Evidence evidence/games/1903340/20261222T032627Z
+EVENT 2026-12-22T04:17:08Z L5-clair-33 1903340 round 3: SteamDeck=0 no effect (identical 0xc0000005 at exe+0x61ec5da); 42x bcrypt key_asymmetric_create 'no encryption support' before SteamAPI errors (/CP/WINE wine11 bcrypt lacks GnuTLS); Debian wine10 bcrypt swap hangs wine11 (ABI), reverted. Diag evidence evidence/games/1903340/20261222T0415Z; verdict stays PARTIAL (install PASS / launch FAIL)
 ```
 
 ---

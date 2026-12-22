@@ -53,6 +53,11 @@
     30.36s`, `std::bad_function_call`, `CCrossProcessPipe::BWrite: 32 (Broken pipe)`), also with
     `-cef-disable-gpu -no-cef-sandbox`; direct-launch logs show
     `SteamAPI_IsSteamRunning() did not locate a running instance of Steam`.
+  - Round 3 (04:00-04:15Z, diagnostics `evidence/games/1903340/20261222T0415Z`): baseline reproduced;
+    `SteamDeck=0` + `-dx11` + `d3d11.reproducibleCommandStream` -> same crash `exe+0x61ec5da`;
+    42x `err:bcrypt:key_asymmetric_create no encryption support` seen before SteamAPI messages
+    (`/CP/WINE` Wine 11 bcrypt.so has no GnuTLS; Debian Wine 10 bcrypt swap hangs Wine 11 at
+    startup -> ABI-incompatible, reverted). Links the crash candidate to E2 (Wine GnuTLS rebuild).
 - Next: (a) validate the SteamAPI-absent hypothesis with a stable Steam client (e.g. on VM 214
   where Steam runs) and re-test; (b) compare with a known-good Proton/vkd3d-proton run / Wine
   version; (c) symbolise `+0x61ec5da` (PDB) to name the engine object whose +0x138 member is null.
