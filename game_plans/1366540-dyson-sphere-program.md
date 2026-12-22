@@ -8,7 +8,7 @@
 
 - **Verdict:** PARTIAL
 - **Track:** windows
-- **Evidence:** [`evidence/games/1366540/20261222T004932Z`](../evidence/games/1366540/20261222T004932Z) (dedicated VM 2366540, software GPU; previous VM 214 bundle `20261220T1940Z` not present on this workstation)
+- **Evidence:** [`evidence/games/1366540/20261222T004932Z`](../evidence/games/1366540/20261222T004932Z) (dedicated VM 2366540, software GPU; previous VM 214 bundle `20261220T1940Z` not present on this workstation); diagnostics in `evidence/games/1366540/20261222T0500Z`
 - **Phases:** install=PASS, launch=PASS (first frame 11.32s = Unity splash), play=FAIL (static splash, 0 distinct frames), save=NOT_RUN, audio=SILENT (PulseAudio null sink only; QEMU audiodev none), perf=PASS (11.32s)
 
 ## Phase status
@@ -17,7 +17,7 @@
 |---|---|
 | install | PASS |
 | launch | PASS |
-| visible/play | FAIL (Unity "Made with Unity" splash only; stalls after `UnloadTime`, never reaches menu) |
+| visible/play | FAIL (stays on the Unity "Made with Unity" splash while loading on a cold page cache; once warm it reaches Steamworks init and self-quits on `SteamAPI_Init() failed` — no menu) |
 | interactive | NOT_RUN |
 | save | NOT_RUN |
 | audio | SILENT (PulseAudio running with null sink only; QEMU audiodev none) |
@@ -38,22 +38,35 @@
   GfxDevice '<X>' was not built from editor, shaders will not be available" /
   `InitializeEngineGraphics failed` and show an in-game Error dialog. D3D11 via DXVK is
   the only built renderer path.
-- **Remaining HobbyOS blocker (post-splash stall):** after the Unity splash, Player.log
-  stops at `UnloadTime: 2.2 ms`; process stays alive >25 min, 116 threads, RSS flat
-  (~3.47 GB), ~10 threads busy, DXVK idle. `+loaddll` shows `steam_api64.dll` is not
-  loaded at this stage (so it is before Steamworks init). Windowed 1280x720 shows a
-  black client area from the start. Scripted QMP input does not advance it. Play phase:
-  307 s alive, 16 inputs, serial clean, 0 distinct screenshots (all identical splash).
-- **Shared enabler E1 still required after the stall:** HobbyOS Wine 11.0 has no
-  `lsteamclient.dll` PE and upstream ntdll has no `steamclient64 → lsteamclient`
+- **Corrected (2026-12-22T04:50Z, Mono runtime trace): the post-splash "stall" is a
+  cold-load symptom, not a deadlock.** With a cold guest page cache the game shows the
+  Unity splash and takes 20–40+ min to pull its ~4.9 GB working set through the COW
+  qcow2 overlay (few MB/s; RSS 1.0 → 4.9 GB, splash bytes static). Once warm, launch →
+  `[Steamworks.NET] SteamAPI_Init() failed` → `UIRunner.HandleApplicationQuit()` → clean
+  exit takes ~50–70 s (5 consecutive warm launches). `MONO_LOG_LEVEL=debug
+  MONO_LOG_MASK=all` shows the full managed bootstrap (`GlobalObject::Initialize` in
+  Assembly-CSharp: PARTNER, GameConfig, HighStopwatch/DeepProfiler
+  `QueryPerformanceFrequency`, Localization, Resources.Load, ComputeBuffer,
+  ReadVersionList) and then `steam_api64.dll` load + `SteamAPI_Init`. Evidence:
+  `evidence/games/1366540/20261222T0500Z/` (`diagnosis.md`, `Player.mono-log.log`,
+  `dxvk-stdout.log`).
+- **Remaining HobbyOS blocker (Steamworks init):** `SteamAPI_Init() failed` with
+  `UIRunner.HandleApplicationQuit()`; the game does not show a menu without a reachable
+  Steam. `steam_api64.dll` (shipped in `DSPGAME_Data/Plugins/x86_64`) loads, but there
+  is no Steam client bridge. Play phase in the 004932Z gate run: 307 s alive, 16 inputs,
+  serial clean, 0 distinct screenshots (all identical splash).
+- **Shared enabler E1 still required:** HobbyOS Wine 11.0 has no `lsteamclient.dll` PE
+  builtin for `steamclient64` and upstream ntdll has no `steamclient64 → lsteamclient`
   redirect (Proton-only loader patch). DSP exits on `SteamAPI_Init() failed`; a Linux
   Steam client alone cannot satisfy a Windows Steamworks title without this bridge.
-  Steam startup on the software VM is also very slow/unstable (13+ min self-verify,
-  webhelper crash/reexec; appmanifest 1169040/294100 pins applied per prior notes).
-- Next: (1) instrument the post-splash stall (`MONO_LOG_LEVEL=debug MONO_LOG_MASK=all`,
-  winedbg attach, or fullscreen-start A/B) to locate the spinning main thread; (2) build
-  E1 (`lsteamclient` PE+unix + loader redirect) and validate with a `SteamAPI_Init`
-  probe; (3) then rerun play with a scripted New Game + save path under
+  Steam startup on the software VM is also very slow/unstable (`Verifying installation...`
+  loop, webhelper crash/reexec; appmanifest 1169040/294100 pins applied per prior notes).
+  On the guest, Proton's `lsteamclient.dll` + `steam.exe` from `/home/hobby/pbridge`
+  were installed as builtins + prefix files (not yet exercised with a logged-in client).
+- Next: (1) build E1 (`lsteamclient` PE+unix + loader redirect) and validate with a
+  `SteamAPI_Init` probe; (2) get the Linux Steam client past the update-UI verify loop
+  and logged in (AutoLogin=1 is set for joekaylor); (3) then rerun play with a scripted
+  New Game + save path under
   `AppData/LocalLow/Youthcat Studio/Dyson Sphere Program/save` and run save phase.
 - Enablers: E1, E2, E6/E7.
 
@@ -87,5 +100,27 @@
   per-game VM policy; no other shared platform source touched. (c) The VM was stopped
   and removed (`qm destroy 2366540 --purge`; images under
   `/mnt/pve/c2flash/images/2366540/` removed) after evidence capture.
-- No PASS/BLOCKED-external verdict was reached: both remaining blockers are HobbyOS-side
-  gaps (post-splash stall; E1 Steam bridge), not external service refusals.
+- No PASS/BLOCKED-external verdict was reached: the remaining blocker is the HobbyOS-side
+  Steamworks bridge (E1), not an external service refusal.
+
+## Diagnosis run — 2026-12-22T04:00Z–05:00Z (VM 2366540 still up; no gate rerun)
+
+- `MONO_LOG_LEVEL=debug MONO_LOG_MASK=all` run: full startup trace in
+  `evidence/games/1366540/20261222T0500Z/Player.mono-log.log`; the game goes splash scene
+  load → `GlobalObject::Initialize` (Assembly-CSharp; HighStopwatch + DeepProfiler
+  `QueryPerformanceFrequency`, Localization, Resources.Load, ComputeBuffer) →
+  `steam_api64.dll` load → `SteamAPI_Init() failed` → `UIRunner.HandleApplicationQuit()`
+  → normal shutdown (1658 mono-log lines). `dxvk-stdout.log` has the DXVK device/swapchain
+  lines (llvmpipe, 1920x1080, 4 images, 165 cached shaders).
+- Timing: cold page cache 20–40+ min to load ~4.9 GB (why earlier play-phase snapshots
+  were all the same splash); 5 warm launches each ~50–70 s from launch to self-quit.
+  DXVK cache removal did not change the warm timing. A SIGSEGV poke during the cold load
+  was followed by the run completing normally (not needed — cold boot without signal
+  behaves the same).
+- Steam client: `/usr/local/bin/hobbyos-launch-steam` starts `steamrt64/steam` +
+  `-child-update-ui`, but update UI stays on `Verifying installation...` (no webhelper
+  log update); `loginusers.vdf` has joekaylor/AutoLogin=1/RememberPassword=1.
+- Guest files added: `/CP/WINE/lib/wine/x86_64-windows/lsteamclient.dll`,
+  `~/.wine-au2/drive_c/windows/system32/{lsteamclient.dll,steam.exe}`,
+  `~/.wine-au2/drive_c/Program Files (x86)/Steam/{lsteamclient.dll,steam.exe}` (from
+  `/home/hobby/pbridge`); DXVK cache `.bak` backups in `.../AppData/Local/dxvk/`.
