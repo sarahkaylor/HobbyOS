@@ -1241,9 +1241,19 @@ hbScreenInit(ScreenPtr pScreen, int argc, char **argv)
                                       0, 0, 0))
             return FALSE;
     }
-    else if (!miSetVisualTypesAndMasks(24, (1 << TrueColor), 8, TrueColor,
-                                       0xff0000, 0x00ff00, 0x0000ff))
-        return FALSE;
+    else {
+        if (!miSetVisualTypesAndMasks(24, (1 << TrueColor), 8, TrueColor,
+                                      0xff0000, 0x00ff00, 0x0000ff))
+            return FALSE;
+        /* ARGB32 visual on the depth-24 desktop screen.  Without a depth-32
+         * visual here the Composite extension's compScreenInit() fails its
+         * PictureMatchFormat(32, a8r8g8b8) probe and the extension is never
+         * advertised; clients that need a 32bpp visual (Steam/CEF: "Failed to
+         * find a compatible 32bpp X11 visual", transparent windows) have none. */
+        if (!miSetVisualTypesAndMasks(32, (1 << TrueColor), 8, TrueColor,
+                                      0xff0000, 0x00ff00, 0x0000ff))
+            return FALSE;
+    }
     miSetPixmapDepths();
 
     /* fb's "width" is the frame buffer's pixel width; it derives devKind as
