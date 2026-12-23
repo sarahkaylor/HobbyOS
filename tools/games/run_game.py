@@ -714,15 +714,22 @@ PYEOF'''.replace("__WSIP__", ws_ip).replace("__PORT__", str(port))
         rc, data, _ = self.ssh("cat %s 2>/dev/null || true" % shlex.quote(p["log"]), timeout=60)
         rc, meta_b, _ = self.ssh("cat %s 2>/dev/null || true" % shlex.quote(p["meta"]), timeout=20)
         self.ssh("rm -f %s %s %s %s" % tuple(shlex.quote(p[k]) for k in ("log", "pid", "stop", "meta")), timeout=20)
+        offset = 0
         if evidence:
-            with open(os.path.join(evidence, "serial.log"), "ab") as f:
+            spath = os.path.join(evidence, "serial.log")
+            try:
+                offset = os.path.getsize(spath)   # where THIS capture's bytes start
+            except OSError:
+                offset = 0
+            with open(spath, "ab") as f:
                 if phase:
                     # Keep raw serial only; segment notes go to commands.log.
                     pass
                 f.write(data)
         meta = meta_b.decode("utf-8", "replace")
         connected_all = ("connected" in meta) or cap.get("connected", False)
-        res = {"bytes": len(data), "connected": connected_all, "meta": meta, "token": cap["token"]}
+        res = {"bytes": len(data), "connected": connected_all, "meta": meta,
+               "token": cap["token"], "offset": offset}
         if evidence:
             log_command(evidence, "serial-capture stop token=%s bytes=%d phase=%s" % (
                 cap["token"], len(data), phase),
@@ -730,10 +737,19 @@ PYEOF'''.replace("__WSIP__", ws_ip).replace("__PORT__", str(port))
         return res
 
     @staticmethod
-    def scan_serial(serial_path):
+    def scan_serial(serial_path, since=0):
+        """Scan a serial log for fault rows.
+
+        serial.log is appended across phases and repeated runs into the same
+        evidence directory, so a stale fault line from an earlier capture used
+        to fail every later phase.  `since` is the byte offset where THIS
+        capture's data begins (Platform.serial_stop returns it as "offset"):
+        only bytes from there on belong to the phase being judged."""
         data = b""
         if os.path.exists(serial_path):
             with open(serial_path, "rb") as f:
+                if since and since > 0:
+                    f.seek(since)
                 data = f.read()
         text = data.decode("utf-8", "replace")
         matches = []
@@ -1988,7 +2004,8 @@ def phase_launch(args, platform, app, evidence, v):
         # serial stop + scan
         serial = platform.serial_stop(serial_cap, evidence=evidence, phase=name)
         serial_cap = None
-        scan = platform.scan_serial(os.path.join(evidence, "serial.log"))
+        scan = platform.scan_serial(os.path.join(evidence, "serial.log"),
+                                          since=serial.get("offset", 0))
         # guest launch log
         if launch_log_guest:
             try:
@@ -2283,7 +2300,8 @@ def phase_play(args, platform, app, evidence, v):
                           "stats": st, "diff_vs_base": diff, "record": rec})
         serial = platform.serial_stop(serial_cap, evidence=evidence, phase=name)
         serial_cap = None
-        scan = platform.scan_serial(os.path.join(evidence, "serial.log"))
+        scan = platform.scan_serial(os.path.join(evidence, "serial.log"),
+                                          since=serial.get("offset", 0))
         audio = platform.audio_probe(evidence, app["appid"])
         v["audio"] = {"disposition": audio.get("disposition"), "measured_at": audio.get("measured_at")}
         # pairwise distinct frames among captured screenshots
@@ -2734,7 +2752,8 @@ def phase_save(args, platform, app, evidence, v):
         # 7. serial stop + scan
         serial = platform.serial_stop(serial_cap, evidence=evidence, phase=name)
         serial_cap = None
-        scan = platform.scan_serial(os.path.join(evidence, "serial.log"))
+        scan = platform.scan_serial(os.path.join(evidence, "serial.log"),
+                                          since=serial.get("offset", 0))
         audio = platform.audio_probe(evidence, app["appid"])
         v["audio"] = {"disposition": audio.get("disposition"), "measured_at": audio.get("measured_at")}
 
