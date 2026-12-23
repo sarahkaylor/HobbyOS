@@ -103,7 +103,13 @@
 - No PASS/BLOCKED-external verdict was reached: the remaining blocker is the HobbyOS-side
   Steamworks bridge (E1), not an external service refusal.
 
-## Diagnosis run — 2026-12-22T04:00Z–05:00Z (VM 2366540; no gate rerun; VM stopped after capture, snapshot `baseline` kept)
+## Diagnosis run — 2026-12-22T04:00Z–05:00Z (VM 2366540; no gate rerun; VM stopped then destroyed after evidence capture, 2026-12-23T05:00Z)
+
+- The dedicated VM 2366540 was stopped (snapshot `baseline` kept) after each probe round and
+  finally removed (`qm destroy 2366540 --purge --destroy-unreferenced-disks 1`) once no
+  further per-game step was possible. Recreate identically from the VM 214 baseline COW
+  clone + NAS install (~4 min); note the Steam client update to 1797911173 and the
+  `Software\Valve\Steam` registry and prefix edits lived only in that overlay.
 
 - `MONO_LOG_LEVEL=debug MONO_LOG_MASK=all` run: full startup trace in
   `evidence/games/1366540/20261222T0500Z/Player.mono-log.log`; the game goes splash scene
