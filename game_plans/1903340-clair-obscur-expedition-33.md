@@ -93,7 +93,9 @@
     InterchangeManagerTickHandle, FTaskImportObject_GameThread, GC-during-import error) =>
     crash is in UE5 Interchange import plumbing waiting on a pointer slot that stays NULL.
     Threads at stop include GameThread, workers, IOThreadPool 0-3, dxvk threads, RenderThread 0,
-    UnknownThreadPool #0-#4.
+    UnknownThreadPool #0-#4.  `bt all`: all other threads are in ordinary wait paths
+    (ntdll/kernelbase waits), RenderThread 0 in game code, one thread in winhttp->secur32 HTTPS;
+    none stuck in a Wine primitive.
 - Next: (a) validate the SteamAPI-absent hypothesis with a stable Steam client (e.g. on VM 214
   where Steam runs) and re-test; (b) compare with a known-good Proton/vkd3d-proton run / Wine
   version;  (c) symbolise `+0x61ec5da` (PDB) to name the engine object whose +0x138 member is null (still
