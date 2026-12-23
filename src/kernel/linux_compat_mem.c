@@ -486,21 +486,26 @@ static int l_mem_mremap(struct process *p, struct trap_frame *tf) {
     goto out;
   }
 
-  /* Grow: already inside the region (a merged neighbour), or extend into the
-     adjacent free span.  vm_region_insert refuses any overlap, so a failed
-     insert IS the "no room here" answer -- no separate probe needed. */
-  if (!fixed && old_addr + new_len <= covered_end) {
-    ret = (int64_t)old_addr;
-    goto out;
-  }
+  /* Grow.  Only a range that ends at the region's end may grow in place:
+     regions merge across adjacent mappings, so a region that extends past
+     old_addr + old_len holds OTHER mappings' pages.  Treating that tail as
+     free space (an earlier shortcut here returned old_addr when
+     old_addr + new_len <= covered_end) handed a thread a "grown" mapping
+     overlapping a neighbour's pages: vm_mt2's concurrent
+     mmap/mremap/munmap loop then had one thread's munmap take the other's
+     pages (mremap returned an address the region list no longer covered).
+     Linux's do_mremap has the same rule: old_len must equal
+     vma->vm_end - addr to expand in place; otherwise it moves (and splits)
+     the VMA. */
   uint64_t ext = old_addr + new_len;
-  uint64_t ins = (covered_end > old_addr + old_len) ? covered_end
-                                                    : old_addr + old_len;
-  int64_t ext_off = obj ? (int64_t)(obj_off + (ins - old_addr)) : 0;
-  if (!fixed && vm_region_insert(as, ins, ext - ins, prot, kind, rflags, obj,
-                                 (uint64_t)ext_off) == 0) {
-    ret = (int64_t)old_addr;
-    goto out;
+  if (!fixed && old_addr + old_len == covered_end) {
+    uint64_t ins = covered_end;
+    int64_t ext_off = obj ? (int64_t)(obj_off + (ins - old_addr)) : 0;
+    if (vm_region_insert(as, ins, ext - ins, prot, kind, rflags, obj,
+                         (uint64_t)ext_off) == 0) {
+      ret = (int64_t)old_addr;
+      goto out;
+    }
   }
 
   if (!(flags & L_MREMAP_MAYMOVE)) {
