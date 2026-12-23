@@ -962,6 +962,18 @@ void ylock_acquire(ylock_t *lock) {
      * strictly via 64-bit CAS on the exact observed (gen, seq, pid) token. */
     if (spins > 0 && (spins & 0x3FF) == 0 && ylock_reclaim_if_owner_dead(lock))
       continue;
+    /* Publish liveness while spinning.  A syscall runs with interrupts masked
+     * (SFMASK), so this wait is an IRQ-off poll exactly like nvme_wait_cid:
+     * without a heartbeat refresh, a legitimate long wait on a slow ylock
+     * holder (ext2_lock across an NVMe read) ages this CPU's heartbeat past
+     * LOSTWAKE_DEAD_OWNER_MS, and a peer's lock breaker then treats this live
+     * waiter as wedged and [STALLBREAK]-frees whatever spinlock it holds. */
+    if ((spins & 0x3FFu) == 0) {
+      extern volatile uint64_t cpu_heartbeat_ms[];
+      uint32_t hc = get_cpuid();
+      if (hc < MAX_CPUS)
+        cpu_heartbeat_ms[hc] = timer_get_ms();
+    }
     if ((++spins & 0xFFFFF) == 0) {
       /* ~1M iterations: report, but keep waiting -- the holder may be polling
        * a slow device.  Named, so a real wedge is actionable. */

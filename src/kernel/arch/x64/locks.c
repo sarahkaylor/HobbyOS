@@ -263,21 +263,24 @@ uint8_t lockdiag_stage(uint32_t cpu) {
 /* Raw lock-free deadlock scream: a core spinning with IRQs disabled may be
    stuck because the lock's holder died mid-print, possibly while holding
    uart_lock itself.  This path must therefore never touch uart_lock (or any
-   lock) — it talks straight to COM1 via panic_putc, the lock-free
-   diagnostic sink (uart_putc itself now serializes on uart_lock). */
-extern void panic_putc(char c);
+   lock) — it talks straight to COM1 via uart_putc_dbg, the lock-free NON-panic
+   diagnostic sink (GB-097: the panic_* raw sink is reserved for calls that
+   never return, and the scream/STALLBREAK/STOLEN/UNOWNED-FREED recovery plus
+   the [LOCKCNT] summary are returning paths — paging through the panic sink
+   there raised a false [PANIC-SINK-VIOLATION] record on every stall break). */
+extern void uart_putc_dbg(char c);
 static void scream_hex(const char *label, uint64_t v) {
   static const char hx[] = "0123456789abcdef";
-  for (const char *p = label; *p; p++) panic_putc(*p);
-  panic_putc('0'); panic_putc('x');
-  for (int i = 15; i >= 0; i--) panic_putc(hx[(v >> (i * 4)) & 0xF]);
+  for (const char *p = label; *p; p++) uart_putc_dbg(*p);
+  uart_putc_dbg('0'); uart_putc_dbg('x');
+  for (int i = 15; i >= 0; i--) uart_putc_dbg(hx[(v >> (i * 4)) & 0xF]);
 }
 static void scream_dec(const char *label, uint32_t v) {
-  for (const char *p = label; *p; p++) panic_putc(*p);
+  for (const char *p = label; *p; p++) uart_putc_dbg(*p);
   char t[12]; int m = 0;
   if (v == 0) t[m++] = '0';
   while (v) { t[m++] = (char)('0' + (v % 10)); v /= 10; }
-  while (m) panic_putc(t[--m]);
+  while (m) uart_putc_dbg(t[--m]);
 }
 
 void spinlock_init(spinlock_t *lock) {
@@ -351,7 +354,7 @@ static void spin_acquire_raw(spinlock_t *lock) {
         }
         scream_hex(" pc=", (uint64_t)__builtin_return_address(0));
         scream_hex(" pc2=", (uint64_t)__builtin_return_address(1));
-        panic_putc('\n');
+        uart_putc_dbg('\n');
         lock_cnt_lockforever++;
       }
       /* GB-060: break the strand when the holder is provably gone.  A CPU that
@@ -390,7 +393,7 @@ static void spin_acquire_raw(spinlock_t *lock) {
           scream_dec("\n[UNOWNED-FREED] cpu=", cpu);
           scream_hex(" lock=", (uint64_t)lock);
           scream_hex(" pc=", (uint64_t)__builtin_return_address(0));
-          panic_putc('\n');
+          uart_putc_dbg('\n');
           lock_cnt_unownedfreed++;
           __atomic_clear(&lock->locked, __ATOMIC_RELEASE);
         } else if (lock_steal_ok(own, cpu)) {
@@ -398,7 +401,7 @@ static void spin_acquire_raw(spinlock_t *lock) {
           scream_hex(" lock=", (uint64_t)lock);
           scream_dec(" from halted cpu=", own - 1);
           scream_hex(" pc=", (uint64_t)__builtin_return_address(0));
-          panic_putc('\n');
+          uart_putc_dbg('\n');
           lock_cnt_stolen++;
           lock->owner = LOCK_OWNER_FREEING;
           __atomic_clear(&lock->locked, __ATOMIC_RELEASE);
@@ -435,7 +438,7 @@ static void spin_acquire_raw(spinlock_t *lock) {
           scream_hex(" owner_pc2=", last_sb.owner_site2);
           scream_dec(" waiter_stage=", last_sb.wait_stage);
           scream_hex(" pc=", (uint64_t)__builtin_return_address(0));
-          panic_putc('\n');
+          uart_putc_dbg('\n');
           lock_cnt_stallbreak++;
           lock->owner = LOCK_OWNER_FREEING;
           __atomic_clear(&lock->locked, __ATOMIC_RELEASE);
@@ -592,7 +595,7 @@ void lock_print_counters(void) {
   scream_dec(" STOLEN=", lock_cnt_stolen);
   scream_dec(" LOCKFOREVER=", lock_cnt_lockforever);
   scream_dec(" UNOWNED-FREED=", lock_cnt_unownedfreed);
-  panic_putc('\n');
+  uart_putc_dbg('\n');
 }
 
 uint64_t spinlock_acquire_irqsave(spinlock_t *lock) {

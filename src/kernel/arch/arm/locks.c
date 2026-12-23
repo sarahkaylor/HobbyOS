@@ -2,8 +2,21 @@
 #include "arch/cpu.h"
 #include "process.h" /* MAX_CPUS + LOSTWAKE_DEAD_OWNER_MS: the shared definition of a dead owner (GB-060) */
 
-extern void panic_puts(const char *s);
-extern void panic_print_hex(uint64_t v);
+/* The deadlock diagnostics below are returning paths (a [STOLEN]/[STALLBREAK]
+   breaks the lock and the waiter continues), so they use the lock-free
+   non-panic sink uart_putc_dbg, never the panic_* raw sink reserved for
+   non-returning calls (GB-097). */
+extern void uart_putc_dbg(char c);
+static void scream_puts(const char *s) {
+  while (s && *s) uart_putc_dbg(*s++);
+}
+static void scream_hex(uint64_t v) {
+  static const char hex_chars[] = "0123456789ABCDEF";
+  uart_putc_dbg('0');
+  uart_putc_dbg('x');
+  for (int i = 60; i >= 0; i -= 4)
+    uart_putc_dbg(hex_chars[(v >> i) & 0xF]);
+}
 extern uint32_t get_cpuid(void);
 
 /* GB-060 gate counters (mirror of arch/x64/locks.c): the tier must be able to
@@ -134,15 +147,15 @@ __attribute__((noinline)) static void spin_slow(spinlock_t *lock, uint64_t ra) {
       uint64_t addr = (uint64_t)(uintptr_t)lock;
       if (cpu < 64 && ld_reported[cpu] != addr) {
         ld_reported[cpu] = addr;
-        panic_puts("[LOCKDIAG] cpu=");
-        panic_print_hex(cpu);
-        panic_puts(" lock=");
-        panic_print_hex(addr);
-        panic_puts(" val=");
-        panic_print_hex(lock->locked);
-        panic_puts(" caller=");
-        panic_print_hex(ra);
-        panic_puts("\n");
+        scream_puts("[LOCKDIAG] cpu=");
+        scream_hex(cpu);
+        scream_puts(" lock=");
+        scream_hex(addr);
+        scream_puts(" val=");
+        scream_hex(lock->locked);
+        scream_puts(" caller=");
+        scream_hex(ra);
+        scream_puts("\n");
       }
       /* GB-060: if the recorded owner is a CPU that has halted, free the lock and
          go back to contending for it normally.  Freeing-then-re-acquiring (rather
@@ -154,13 +167,13 @@ __attribute__((noinline)) static void spin_slow(spinlock_t *lock, uint64_t ra) {
         extern int cpu_is_halted(uint32_t cpu);
         uint32_t own = lock->owner;
         if (lock_steal_ok(own, cpu)) {
-          panic_puts("[STOLEN] cpu=");
-          panic_print_hex(cpu);
-          panic_puts(" lock=");
-          panic_print_hex((uint64_t)(uintptr_t)lock);
-          panic_puts(" from halted cpu=");
-          panic_print_hex(own - 1);
-          panic_puts("\n");
+          scream_puts("[STOLEN] cpu=");
+          scream_hex(cpu);
+          scream_puts(" lock=");
+          scream_hex((uint64_t)(uintptr_t)lock);
+          scream_puts(" from halted cpu=");
+          scream_hex(own - 1);
+          scream_puts("\n");
           lock_cnt_stolen++;
           lock->owner = 0;
           __asm__ volatile("stlr wzr, [%0]\n" ::"r"(&lock->locked) : "memory");
@@ -169,15 +182,15 @@ __attribute__((noinline)) static void spin_slow(spinlock_t *lock, uint64_t ra) {
           extern volatile uint64_t cpu_heartbeat_ms[];
           uint64_t now = timer_get_ms();
           if (lock_stallbreak_ok(own, cpu, now)) {
-            panic_puts("[STALLBREAK] cpu=");
-            panic_print_hex(cpu);
-            panic_puts(" lock=");
-            panic_print_hex((uint64_t)(uintptr_t)lock);
-            panic_puts(" owner_cpu=");
-            panic_print_hex(own - 1);
-            panic_puts(" stale_ms=");
-            panic_print_hex(now - cpu_heartbeat_ms[own - 1]);
-            panic_puts("\n");
+            scream_puts("[STALLBREAK] cpu=");
+            scream_hex(cpu);
+            scream_puts(" lock=");
+            scream_hex((uint64_t)(uintptr_t)lock);
+            scream_puts(" owner_cpu=");
+            scream_hex(own - 1);
+            scream_puts(" stale_ms=");
+            scream_hex(now - cpu_heartbeat_ms[own - 1]);
+            scream_puts("\n");
             lock_cnt_stallbreak++;
             lock->owner = 0;
             __asm__ volatile("stlr wzr, [%0]\n" ::"r"(&lock->locked) : "memory");
@@ -351,13 +364,13 @@ void spinlock_release_irqrestore(spinlock_t *lock, uint64_t flags) {
 /* GB-060 gate: print the end-of-run lock-strand counter summary (mirror of the
    x64 version; same [LOCKCNT] line both arches). */
 void lock_print_counters(void) {
-  panic_puts("\n[LOCKCNT] STALLBREAK=");
-  panic_print_hex(lock_cnt_stallbreak);
-  panic_puts(" STOLEN=");
-  panic_print_hex(lock_cnt_stolen);
-  panic_puts(" LOCKFOREVER=");
-  panic_print_hex(lock_cnt_lockforever);
-  panic_puts(" UNOWNED-FREED=");
-  panic_print_hex(lock_cnt_unownedfreed);
-  panic_puts("\n");
+  scream_puts("\n[LOCKCNT] STALLBREAK=");
+  scream_hex(lock_cnt_stallbreak);
+  scream_puts(" STOLEN=");
+  scream_hex(lock_cnt_stolen);
+  scream_puts(" LOCKFOREVER=");
+  scream_hex(lock_cnt_lockforever);
+  scream_puts(" UNOWNED-FREED=");
+  scream_hex(lock_cnt_unownedfreed);
+  scream_puts("\n");
 }
