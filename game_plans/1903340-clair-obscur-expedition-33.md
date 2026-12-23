@@ -61,9 +61,9 @@
   - Round 4 (2026-12-23 ~05:00-06:05Z, diagnostics `evidence/games/1903340/20261223T0605Z`): **E2
     GnuTLS Wine 11 built** (`CP_WINE_GNUTLS=1` in tools/cp/build-wine.sh + tools/cp/gnutls/
     fetch-gnutls.sh; SONAME_LIBGNUTLS + HAVE_GNUTLS_CIPHER_INIT, closure audit OK) and tested from
-    `/CP/WINE.gnutls` in the dedicated VM: bcrypt errors 0 (was 42); the 0xC0000005 crash at
-    `exe+0x61ec5da` did NOT recur, but the game now stalls at the same post-wbemprox stage
-    (syscall-heavy spin, no window/frame, no Sentry dump in 12+ min). Verdict still PARTIAL.
+    `/CP/WINE.gnutls` in the dedicated VM: bcrypt errors 0 (was 42); the game appeared to stall at
+    the post-wbemprox stage (syscall-heavy spin, no frame, no Sentry dump in 12+ min) — **corrected
+    by round 6: the crash still occurs**; these runs were sitting in the WMI path. Verdict PARTIAL.
   - Round 5 (2026-12-23 06:05-06:40Z, `evidence/games/1903340/20261223T063802Z`): GnuTLS Wine with
     `WINEDEBUG=+seh`: no fatal exception; reaches SteamAPI-failure messages and wbemprox, then stalls.
     winedbg attach on GameThread 0x24: backtrace `game+0x11a4ad3 -> wbemprox+0x10791 -> +0xfe3b ->
@@ -73,10 +73,20 @@
     GetLogicalDrives/NtQueryDirectoryObject** (kernelbase/servern `find_object_index` logic checked:
     terminates, so the game is repeating the query); 25 UE threads alive; winedbg works in HobbyOS
     (wineserver attach, no ptrace).
+  - Round 6 (2026-12-23 20:16-20:28Z, `evidence/games/1903340/20261223T202738Z`): GnuTLS Wine with
+    `WINEDEBUG=+wbemprox`: WMI trace shows `ROOT\microsoft\windows\storage`: `SELECT * FROM
+    MSFT_DiskToPartition`, `SELECT * FROM MSFT_PhysicalDisk` (`fill_msft_phys_disk created 2 rows`,
+    reads SerialNumber/MediaType/BusType/SpindleSpeed); WMI completes, presenter 1280x720 created,
+    `secur32:get_cipher_algid unknown algorithm 23` (GnuTLS/schannel path active), then
+    `DXVK: Using 12 compiler threads` -> **Sentry crash again: 0xC0000005 eaddr 0x1461ec5da
+    (exe+0x61ec5da), rsp 0x7ffffec7ea70, breadcrumb PreLoadMap Map_Game_Bootstrap** (same as rounds
+    1-3). So GnuTLS fixes the bcrypt errors but does NOT fix the crash; the round 4/5 "stall" was
+    the slow WMI/GetLogicalDrives path, not a new end state.
 - Next: (a) validate the SteamAPI-absent hypothesis with a stable Steam client (e.g. on VM 214
   where Steam runs) and re-test; (b) compare with a known-good Proton/vkd3d-proton run / Wine
-  version; (c) symbolise `+0x61ec5da` (PDB) to name the engine object whose +0x138 member is null;
-  (d) diagnose the new post-wbemprox stall with the GnuTLS Wine (`+seh`, thread/syscall profile).
+  version;  (c) symbolise `+0x61ec5da` (PDB) to name the engine object whose +0x138 member is null (still
+  the key blocker: happens right after `DXVK: Using 12 compiler threads` / PreLoadMap
+  Map_Game_Bootstrap with both shipped and GnuTLS Wine).
 - Not an external block (no anti-cheat/CDN denial).
 - Enablers: E3, E7 (now primarily E7/Wine-Linux-ABI + Steam rather than D3D12).
 
