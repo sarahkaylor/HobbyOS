@@ -82,6 +82,13 @@
 #                       tarball + exactly this set.  The set is staged as
 #                       share/wine/cp-wine-patches.txt, so it is in
 #                       stage-manifest.sha256 and travels with the stage.
+#         CP_WINE_GNUTLS (opt-in, E2): path to a GnuTLS prefix assembled from the
+#                       pinned focal dev/lib debs (tools/cp/gnutls/fetch-gnutls.sh
+#                       -> DESTDIR/usr/{include/gnutls,lib/x86_64-linux-gnu}).
+#                       Drops --without-gnutls, passes GNUTLS_CFLAGS/GNUTLS_LIBS,
+#                       requires SONAME_LIBGNUTLS + gnutls_cipher_init (bcrypt
+#                       asymmetric keys) in config.h, and stages libgnutls.so.30
+#                       + its closure into $STAGE/CP/WINE/lib (like ALSA's lib).
 #         CP_RUNTIME    (default <repo>/third_party/cp-runtime)
 #         JOBS          (default 12)
 # Exit:   0 ok, 1 build/audit failure, 2 tooling error.
@@ -257,6 +264,16 @@ do_configure() {
     ldflags="${ldflags:+$ldflags }-L$CP_WINE_ALSA/lib" # configure's link test keeps only -lasound
     say "configure: alsa ON from $CP_WINE_ALSA"
   fi
+  local gnutlsenv=()
+  if [ -n "${CP_WINE_GNUTLS:-}" ]; then # E2: GnuTLS from the pinned focal prefix
+    [ -f "$CP_WINE_GNUTLS/usr/include/gnutls/gnutls.h" ] && [ -e "$CP_WINE_GNUTLS/usr/lib/x86_64-linux-gnu/libgnutls.so" ] ||
+      die "CP_WINE_GNUTLS=$CP_WINE_GNUTLS has no usr/include/gnutls/gnutls.h + usr/lib/x86_64-linux-gnu/libgnutls.so" 2
+    local w3=(); for p in "${without[@]}"; do [ "$p" = gnutls ] || w3+=("$p"); done; without=("${w3[@]}")
+    gnutlsenv=("GNUTLS_CFLAGS=-I$CP_WINE_GNUTLS/usr/include"
+               "GNUTLS_LIBS=-L$CP_WINE_GNUTLS/usr/lib/x86_64-linux-gnu -lgnutls")
+    ldflags="${ldflags:+$ldflags }-L$CP_WINE_GNUTLS/usr/lib/x86_64-linux-gnu -Wl,-rpath-link,$CP_WINE_GNUTLS/usr/lib/x86_64-linux-gnu"
+    say "configure: gnutls ON from $CP_WINE_GNUTLS"
+  fi
   local cppflags=""
   if [ -n "${CP_WINE_NTSYNC:-}" ]; then # C2-ntsync: Wine's own ntsync client/server
     grep -q NTSYNC_IOC_EVENT_READ "$CP_WINE_NTSYNC" 2>/dev/null ||
@@ -277,7 +294,7 @@ do_configure() {
     CC="clang --sysroot=$SYS" \
     CFLAGS="-O2 -g" \
     x86_64_CC=clang \
-    env ${ldflags:+"LDFLAGS=$ldflags"} ${cppflags:+"CPPFLAGS=$cppflags"} "${alsaenv[@]}" \
+    env ${ldflags:+"LDFLAGS=$ldflags"} ${cppflags:+"CPPFLAGS=$cppflags"} "${alsaenv[@]}" "${gnutlsenv[@]}" \
     "$SRC/configure" --prefix="$PREFIX" --enable-archs=x86_64 --disable-tests \
       "${xargs[@]}" "${wo[@]}" "${pre[@]}" ) > "$WORK/configure.log" 2>&1 || {
     tail -30 "$WORK/configure.log"; die "configure failed (see $WORK/configure.log)"; }
@@ -291,6 +308,14 @@ do_configure() {
     grep -q '^#define HAVE_LINUX_NTSYNC_H 1' "$BLD/include/config.h" ||
       die "CP_WINE_NTSYNC set but config.h has no HAVE_LINUX_NTSYNC_H (see $WORK/configure.log)"
     say "configure: HAVE_LINUX_NTSYNC_H 1"
+  fi
+  if [ -n "${CP_WINE_GNUTLS:-}" ]; then
+    local gline
+    gline=$(grep -E '^#define SONAME_LIBGNUTLS ' "$BLD/include/config.h" | head -1 || true)
+    [ -n "$gline" ] || die "CP_WINE_GNUTLS set but config.h has no SONAME_LIBGNUTLS (see $WORK/configure.log)"
+    grep -q '^#define HAVE_GNUTLS_CIPHER_INIT 1' "$BLD/include/config.h" ||
+      die "CP_WINE_GNUTLS set but gnutls_cipher_init not found (bcrypt encryption would stay off; see $WORK/configure.log)"
+    say "configure: $gline"
   fi
   grep -E '^configure: (WARNING|error)|x86_64_CC|CROSSCC' "$WORK/configure.log" | head -40 || true
   say "configure: PE compiler = $(grep -E '^x86_64_CC=' "$BLD/config.log" | head -1)"
@@ -345,6 +370,15 @@ do_install() {
     cp -a "$CP_WINE_ALSA"/lib/libasound.so.2* "$STAGE$PREFIX/lib/"
     cp -a "$CP_WINE_ALSA/share/alsa" "$STAGE$PREFIX/share/"
     [ -f "$STAGE$PREFIX/lib/wine/x86_64-unix/winealsa.so" ] || die "CP_WINE_ALSA set but no winealsa.so was installed"
+  fi
+  if [ -n "${CP_WINE_GNUTLS:-}" ]; then # E2: libgnutls.so.30 + closure ride in the Wine stage (/CP/WINE/lib is on LD_LIBRARY_PATH)
+    local gd="$CP_WINE_GNUTLS/usr/lib/x86_64-linux-gnu" so
+    for so in libgnutls.so.30 libp11-kit.so.0 libidn2.so.0 libunistring.so.2 libtasn1.so.6 \
+              libnettle.so.7 libhogweed.so.5 libgmp.so.10 libffi.so.7; do
+      cp -a "$gd/$so"* "$STAGE$PREFIX/lib/" || die "CP_WINE_GNUTLS: missing $so in $gd"
+    done
+    [ -f "$STAGE$PREFIX/lib/wine/x86_64-unix/secur32.so" ] || die "CP_WINE_GNUTLS set but no secur32.so was installed"
+    say "install: gnutls staged: $(ls "$STAGE$PREFIX/lib" | grep -E 'gnutls|p11-kit|idn2|unistring|tasn1|nettle|hogweed|gmp|ffi' | tr '\n' ' ')"
   fi
   if [ "${CP_WINE_STRIP:-1}" = 1 ]; then
     # Debug info stays in $BLD (unstripped objects); the staged tree is what
@@ -407,6 +441,8 @@ audit_x_closure() {
     # configure defines SONAME_LIBODBC even with no unixODBC; odbc32 only
     # reports "no driver manager" when it is absent.
     if [ "$so" = libodbc.so ]; then say "audit: dlopen $m=$so -> absent on purpose (odbc32 fails soft)"; continue; fi
+    if [ -n "${CP_WINE_GNUTLS:-}" ] && [ -f "$STAGE$PREFIX/lib/$so" ]; then
+      say "audit: dlopen $m=$so -> Wine stage lib/ (CP_WINE_GNUTLS)"; continue; fi
     if [ -f "$X11STAGE/lib/$so" ]; then say "audit: dlopen $m=$so -> /CP/X11/lib/$so"
     else say "AUDIT FAIL: Wine dlopens $so ($m) and /CP/X11 lacks it"; bad=1; fi
   done < <(grep -E '^#define SONAME_' "$BLD/include/config.h" | awk '{print $2, $3}')

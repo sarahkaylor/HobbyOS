@@ -58,9 +58,16 @@
     42x `err:bcrypt:key_asymmetric_create no encryption support` seen before SteamAPI messages
     (`/CP/WINE` Wine 11 bcrypt.so has no GnuTLS; Debian Wine 10 bcrypt swap hangs Wine 11 at
     startup -> ABI-incompatible, reverted). Links the crash candidate to E2 (Wine GnuTLS rebuild).
+  - Round 4 (2026-12-23 ~05:00-06:05Z, diagnostics `evidence/games/1903340/20261223T0605Z`): **E2
+    GnuTLS Wine 11 built** (`CP_WINE_GNUTLS=1` in tools/cp/build-wine.sh + tools/cp/gnutls/
+    fetch-gnutls.sh; SONAME_LIBGNUTLS + HAVE_GNUTLS_CIPHER_INIT, closure audit OK) and tested from
+    `/CP/WINE.gnutls` in the dedicated VM: bcrypt errors 0 (was 42); the 0xC0000005 crash at
+    `exe+0x61ec5da` did NOT recur, but the game now stalls at the same post-wbemprox stage
+    (syscall-heavy spin, no window/frame, no Sentry dump in 12+ min). Verdict still PARTIAL.
 - Next: (a) validate the SteamAPI-absent hypothesis with a stable Steam client (e.g. on VM 214
   where Steam runs) and re-test; (b) compare with a known-good Proton/vkd3d-proton run / Wine
-  version; (c) symbolise `+0x61ec5da` (PDB) to name the engine object whose +0x138 member is null.
+  version; (c) symbolise `+0x61ec5da` (PDB) to name the engine object whose +0x138 member is null;
+  (d) diagnose the new post-wbemprox stall with the GnuTLS Wine (`+seh`, thread/syscall profile).
 - Not an external block (no anti-cheat/CDN denial).
 - Enablers: E3, E7 (now primarily E7/Wine-Linux-ABI + Steam rather than D3D12).
 
