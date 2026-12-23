@@ -1598,6 +1598,26 @@ def ensure_steam(platform, evidence, timeout=150):
         return {"ok": False, "error": "cannot list guest processes: %s" % e}
     if any("steamrt64/steam" in p["cmd"] or "/steam.sh" in p["cmd"] for p in procs):
         return {"ok": True, "already_running": True}
+    # A freshly restarted guest answers ping before the X/DBus user session
+    # exists; starting Steam earlier makes steam-runtime-launcher-service fail
+    # ("Can't find session bus" -> srt-client-container code 69).  Wait for
+    # the session bus socket + env file (up to 120 s) before launching.
+    ready = False
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        try:
+            r = platform.guest.run(
+                "if [ -S /run/user/1000/bus ] && "
+                "[ -r /run/user/1000/hobbyos-session.env ]; "
+                "then echo READY; else echo WAIT; fi", timeout=15)
+            if "READY" in ((r or {}).get("out") or ""):
+                ready = True
+                break
+        except Exception:
+            pass
+        time.sleep(2)
+    if not ready:
+        return {"ok": False, "error": "guest user session not ready (no /run/user/1000/bus after 120 s)"}
     log_command(evidence, "start Steam: guest nohup /usr/local/bin/hobbyos-launch-steam")
     try:
         platform.guest.run(
