@@ -64,6 +64,11 @@
     `/CP/WINE.gnutls` in the dedicated VM: bcrypt errors 0 (was 42); the 0xC0000005 crash at
     `exe+0x61ec5da` did NOT recur, but the game now stalls at the same post-wbemprox stage
     (syscall-heavy spin, no window/frame, no Sentry dump in 12+ min). Verdict still PARTIAL.
+  - Round 5 (2026-12-23 06:05-06:40Z, `evidence/games/1903340/20261223T063802Z`): GnuTLS Wine with
+    `WINEDEBUG=+seh`: no fatal exception; reaches SteamAPI-failure messages and wbemprox, then stalls.
+    winedbg attach on GameThread 0x24: backtrace `game+0x11a4ad3 -> wbemprox+0x10791 -> +0xfe3b ->
+    +0xa37e -> kernelbase -> ntdll` (rax=0x40010006 DBG_PRINTEXCEPTION_C) => **GameThread loops inside
+    Wine's `wbemprox` (WMI)**; 25 UE threads alive; winedbg works in HobbyOS (wineserver attach, no ptrace).
 - Next: (a) validate the SteamAPI-absent hypothesis with a stable Steam client (e.g. on VM 214
   where Steam runs) and re-test; (b) compare with a known-good Proton/vkd3d-proton run / Wine
   version; (c) symbolise `+0x61ec5da` (PDB) to name the engine object whose +0x138 member is null;
