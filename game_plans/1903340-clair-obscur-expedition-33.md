@@ -67,8 +67,12 @@
   - Round 5 (2026-12-23 06:05-06:40Z, `evidence/games/1903340/20261223T063802Z`): GnuTLS Wine with
     `WINEDEBUG=+seh`: no fatal exception; reaches SteamAPI-failure messages and wbemprox, then stalls.
     winedbg attach on GameThread 0x24: backtrace `game+0x11a4ad3 -> wbemprox+0x10791 -> +0xfe3b ->
-    +0xa37e -> kernelbase -> ntdll` (rax=0x40010006 DBG_PRINTEXCEPTION_C) => **GameThread loops inside
-    Wine's `wbemprox` (WMI)**; 25 UE threads alive; winedbg works in HobbyOS (wineserver attach, no ptrace).
+    +0xa37e -> kernelbase+0x71cb3 -> ntdll+0x56484`; resolved from the unstripped build DLLs:
+    `exec_query+0x61 -> execute_view+0x19b -> fill_msft_phys_disk+0x2e -> GetLogicalDrives+0xe3 ->
+    NtQueryDirectoryObject stub` => **GameThread is in wbemprox's MSFT_PhysicalDisk WMI query ->
+    GetLogicalDrives/NtQueryDirectoryObject** (kernelbase/servern `find_object_index` logic checked:
+    terminates, so the game is repeating the query); 25 UE threads alive; winedbg works in HobbyOS
+    (wineserver attach, no ptrace).
 - Next: (a) validate the SteamAPI-absent hypothesis with a stable Steam client (e.g. on VM 214
   where Steam runs) and re-test; (b) compare with a known-good Proton/vkd3d-proton run / Wine
   version; (c) symbolise `+0x61ec5da` (PDB) to name the engine object whose +0x138 member is null;
