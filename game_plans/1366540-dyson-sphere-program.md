@@ -142,6 +142,14 @@
   `+loaddll` trace shows the game never loads `steamclient64.dll` — the copies of
   `lsteamclient.dll` as `steamclient64.dll`/`steamclient.dll` (+ `.so` in
   `x86_64-unix`) do not by themselves wire the bridge.
+- Wiring probe 2026-12-23T03:44Z (`evidence/games/1366540/20261223T0326Z/wiring-probe.md`):
+  with `HKCU`/`HKLM Software\Valve\Steam` set to `SteamClientDll64` = the system32
+  `steamclient64.dll` etc., a `+reg,+loaddll` warm run shows the SDK *reads* those
+  values and `ActiveProcess\pid` (written by the bridge) but then returns false
+  without ever `LoadLibrary`-ing `steamclient64.dll`. A `rundll32` probe proves Wine
+  loads our `steamclient64.dll` builtin fine and `CreateInterface` executes (the
+  `Steam_*` legacy exports are stubs). So manual registry is not enough — E1 still
+  needs the loader redirect / live-client `steamclient_init_registry` setup.
 - Guest files added: `/CP/WINE/lib/wine/x86_64-windows/lsteamclient.dll`,
   `~/.wine-au2/drive_c/windows/system32/{lsteamclient.dll,steam.exe}`,
   `~/.wine-au2/drive_c/Program Files (x86)/Steam/{lsteamclient.dll,steam.exe}` (from
