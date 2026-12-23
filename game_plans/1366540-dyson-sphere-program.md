@@ -150,6 +150,10 @@
   loads our `steamclient64.dll` builtin fine and `CreateInterface` executes (the
   `Steam_*` legacy exports are stubs). So manual registry is not enough — E1 still
   needs the loader redirect / live-client `steamclient_init_registry` setup.
+- Flags test 2026-12-23T04:53Z (`evidence/games/1366540/20261223T0326Z/steam-flags-0453Z.md`):
+  `-cef-disable-gpu -cef-disable-gpu-compositing` removes the `viz_main_impl` GPU
+  process exit lines but not the crash — logon 3.5 min after launch, then
+  `std::bad_function_call` → `ReexecSteamLinux: exiting` ~18 s after `[Logged On]`.
 - Guest files added: `/CP/WINE/lib/wine/x86_64-windows/lsteamclient.dll`,
   `~/.wine-au2/drive_c/windows/system32/{lsteamclient.dll,steam.exe}`,
   `~/.wine-au2/drive_c/Program Files (x86)/Steam/{lsteamclient.dll,steam.exe}` (from
