@@ -130,6 +130,18 @@
   `Segmentation fault` (05:27:16), `std::bad_function_call` → `ReexecSteamLinux: exiting`
   at 05:28:16 — i.e. the client lives ~1 min after logon. DSP was not launched in that
   boot (page cache cold again, ~20–40 min load).
+- Race test 2026-12-23T03:26Z (`evidence/games/1366540/20261223T0326Z/race-attempt.md`):
+  Steam installed a pending update (client 1797451042 → 1797911173, ~11 min
+  `Extracting package...`), logged on 03:40:21; a guest watcher fired the `steam.exe`
+  bridge DSP launch at `[Logged On]` (03:40:25, warm page cache → `UnloadTime` in
+  seconds). The Steam client died **11–20 s after logon** this time
+  (`stalled cross-thread pipe` → `clientdll/steamclient.cpp (892)` → CEF
+  `frame_impl.cc(819) BROWSER_FRAME_DISCONNECT` → `ReexecSteamLinux: exiting` 03:40:41),
+  so DSP still ended on `SteamAPI_Init() failed`. `user.reg` still has no Valve Steam
+  keys (bridge `steamclient_init_registry` fails without a live connection), and the
+  `+loaddll` trace shows the game never loads `steamclient64.dll` — the copies of
+  `lsteamclient.dll` as `steamclient64.dll`/`steamclient.dll` (+ `.so` in
+  `x86_64-unix`) do not by themselves wire the bridge.
 - Guest files added: `/CP/WINE/lib/wine/x86_64-windows/lsteamclient.dll`,
   `~/.wine-au2/drive_c/windows/system32/{lsteamclient.dll,steam.exe}`,
   `~/.wine-au2/drive_c/Program Files (x86)/Steam/{lsteamclient.dll,steam.exe}` (from
