@@ -96,6 +96,17 @@
     UnknownThreadPool #0-#4.  `bt all`: all other threads are in ordinary wait paths
     (ntdll/kernelbase waits), RenderThread 0 in game code, one thread in winhttp->secur32 HTTPS;
     none stuck in a Wine primitive.
+  - Round 8 (2026-12-23 21:19-21:48Z, `evidence/games/1903340/20261223T214827Z`): SteamAPI bridge
+    experiment — pbridge lsteamclient.dll/.so + steam.exe copied into /CP/WINE.gnutls builtin dirs,
+    HKCU\Software\Valve\Steam SteamExe/SteamPath/ActiveProcess SteamClientDll(64) set, launched via
+    `wine C:\windows\system32\steam.exe <game exe>`.  Bridge loads (`err:steamclient:
+    steamclient_init_registry Failed to connect to Steam` — no live Steam), game follows the same
+    DXGI/D3D11 init and the same **slow wbemprox path**; winedbg `bt 0x120` at 21:37Z gives round-5's
+    stack (`wbemprox+0x10791 -> game+0x11a4ad3 -> 0x3ecc4c8 -> 0x3ec6461 -> 0x3ec667a -> 0x3ec74a0
+    -> 0x3ecf764 -> 0x6c18dc2 -> kernel32 -> ntdll`).  28+ min later still in WMI path, no crash
+    dump yet; the bridge did not change the failure path.  The SteamAPI-absent hypothesis is still
+    not cleanly testable without a live Steam client (HZD-style LD_PRELOAD fix for the Steam client
+    on software-GL could be tried next).
 - Next: (a) validate the SteamAPI-absent hypothesis with a stable Steam client (e.g. on VM 214
   where Steam runs) and re-test; (b) compare with a known-good Proton/vkd3d-proton run / Wine
   version;  (c) symbolise `+0x61ec5da` (PDB) to name the engine object whose +0x138 member is null (still
