@@ -82,6 +82,18 @@
     (exe+0x61ec5da), rsp 0x7ffffec7ea70, breadcrumb PreLoadMap Map_Game_Bootstrap** (same as rounds
     1-3). So GnuTLS fixes the bcrypt errors but does NOT fix the crash; the round 4/5 "stall" was
     the slow WMI/GetLogicalDrives path, not a new end state.
+  - Round 7 (2026-12-23 20:50-21:00Z, `evidence/games/1903340/20261223T205956Z`): live `winedbg`
+    breakpoint at 0x1461ec5da. GameThread (0x24) stopped there: rax=0, r12=0x11a9506d00,
+    rcx=rsi=r13=r12+0xD8, rbx=r12+0xE8; bt all game exe (0x61ec5da -> 0x61e11f4 -> 0x1043809 ...
+    -> 0x6c18dc2 -> kernel32/ntdll) — no Wine frame above thread entry. Object dump at r12: +0x138 is
+    NULL (0x130 holds 0x1101311000); code = spin-wait `mov rax,[r12+0x138]; mov rcx,[rax]` with a
+    re-read loop at 0x61ec610-0x61ec616 (`mov (%rax),%r13; test; je 0x61ec5d2`) and a write
+    `mov %r13,0x138(%rax)` at 0x61ec66a. Nearby .rdata (0x81b1000-0x81b3000) is UE5 **Interchange**
+    names (FImportAsyncHelper, GeneratedTranslatorSettings, GeneratedPipeline,
+    InterchangeManagerTickHandle, FTaskImportObject_GameThread, GC-during-import error) =>
+    crash is in UE5 Interchange import plumbing waiting on a pointer slot that stays NULL.
+    Threads at stop include GameThread, workers, IOThreadPool 0-3, dxvk threads, RenderThread 0,
+    UnknownThreadPool #0-#4.
 - Next: (a) validate the SteamAPI-absent hypothesis with a stable Steam client (e.g. on VM 214
   where Steam runs) and re-test; (b) compare with a known-good Proton/vkd3d-proton run / Wine
   version;  (c) symbolise `+0x61ec5da` (PDB) to name the engine object whose +0x138 member is null (still
