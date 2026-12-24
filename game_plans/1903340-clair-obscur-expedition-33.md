@@ -202,6 +202,10 @@
     `ubuntu12_32/64/gldriverquery` helpers, re-ran save: `rebooted (qm-reset) + e2fsck rc=0 +
     relaunch 223.18s; 3 save paths persisted`, serial_clean True, content intact.  verdict.json:
     install/launch/play/save PASS → VERDICT PASS; board row DONE all PASS.
+  - Round 15 (teardown): after capturing evidence, `qm stop 2903340` → `qm destroy 2903340 --purge`
+    → `rm -rf /mnt/pve/c2flash/images/2903340` (images dir removed); VM 214 (`hobbyos-x64-steam-e2e`)
+    restarted — hostpci0 0000:21:00 (RTX 6000 Ada) returned to it (`qm status 214` → running).
+    Local HTTP servers used for the kernel/steamclient transfers stopped.
 - Next: (a) validate the SteamAPI-absent hypothesis with a stable Steam client (e.g. on VM 214
   where Steam runs) and re-test; (b) compare with a known-good Proton/vkd3d-proton run / Wine
   version;  (c) symbolise `+0x61ec5da` (PDB) to name the engine object whose +0x138 member is null (still

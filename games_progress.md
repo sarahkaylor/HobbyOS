@@ -318,6 +318,7 @@ PHASE 2026-12-24T19:49:07Z 1903340 L5-clair-33 interactive PASS
 PHASE 2026-12-24T19:49:07Z 1903340 L5-clair-33 audio PULSE_STREAM_PRESENT (null sink)
 PHASE 2026-12-24T19:49:07Z 1903340 L5-clair-33 perf PASS (76.9s launch)
 EVENT 2026-12-24T19:49:24Z L5-clair-33 1903340 VERDICT PASS (evidence 20261224T1911Z): install/launch/play/save PASS on VM 2903340 — NVK RTX 6000 Ada, old kernel 380478bc, GnuTLS wine, SteamAPI via live logged-in Steam (fix2.so steamclient patch + pbridge bridge); save phase: repaired fs (e2fsck -fy offline), chmod 000 gldriverquery helpers, then qm-reset reboot + e2fsck rc=0 + relaunch 223.18s + 3 save paths persisted, serial_clean. github/hobbyos: new merged kernel 876a363a regresses Steam client bootstrap (reported); old working kernel kept at /boot/boot/hobbyos.elf
+EVENT 2026-12-24T19:50:41Z L5-clair-33 1903340 teardown: dedicated VM 2903340 stopped+destroyed (--purge) and /mnt/pve/c2flash/images/2903340 removed; VM 214 restarted (hostpci0 0000:21:00 RTX 6000 Ada returned); evidence/games/1903340/20261224T1911Z verdict PASS retained
 ```
 
 ---
