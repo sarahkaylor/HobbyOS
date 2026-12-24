@@ -174,6 +174,18 @@
     (steamclient.so+0x14ff653 0x2f→0x20) no longer matches the new file (bytes there:
     steamrt64 `00 00 00 00 48 c7 44 24`, linux64 `1d 48 83 7c 24 10 00 74`) and fix.so logged
     nothing → preload patch must be re-derived for the updated client.
+  - Round 12 (18:30-19:07Z, `evidence/games/1903340/20261224T190736Z`): **BREAKTHROUGH** — Steam
+    logged in on the old kernel: re-derived the preload patch offset for updated client 1797911173
+    (`14ffe53`, old `14ff653`) + HZD's watcher-thread fix → built `/home/hobby/fix2.so`,
+    `LD_PRELOAD=fix2.so hobbyos-launch-steam` → `FIX2 … 0x2f->0x20` → `SetLoginState: Success - OK`
+    (18:44:26); pbridge re-setup (lsteamclient builtins + Valve reg + Program Files (x86)/Steam);
+    launched game via `wine 'C:\windows\system32\steam.exe' <SandFall exe>` with NVK →
+    `[S_API] SteamAPI_Init(): Loaded 'C:\windows\system32\lsteamclient.dll' OK.` → **no +0x61ec5da
+    crash** → vkd3d-proton pipelines → **Kepler splash → controls/autosave screen → title screen
+    "CLAIR OBSCUR: EXPEDITION 33 — PRESS ANY BUTTON" (19:07, build 68322)**.  So the +0x61ec5da
+    crash was caused by SteamAPI_Init failing without a live logged-in Steam; with SteamAPI OK the
+    game runs on NVK.  Next: run gate launch phase with a guest wrapper (fix2 preload + Steam login
+    wait + bridge launch), then play/save phases.
 - Next: (a) validate the SteamAPI-absent hypothesis with a stable Steam client (e.g. on VM 214
   where Steam runs) and re-test; (b) compare with a known-good Proton/vkd3d-proton run / Wine
   version;  (c) symbolise `+0x61ec5da` (PDB) to name the engine object whose +0x138 member is null (still
