@@ -107,6 +107,17 @@
     dump yet; the bridge did not change the failure path.  The SteamAPI-absent hypothesis is still
     not cleanly testable without a live Steam client (HZD-style LD_PRELOAD fix for the Steam client
     on software-GL could be tried next).
+  - Round 9 (2026-12-24 04:10-04:50Z): merged origin/main (d932efbf; kernel/ABI fixes incl. brk
+    shrink, mremap, clone(CLONE_FILES), sigsuspend wakeups, depth-32 ARGB visual, harness waits).
+    Per Sarah's direction (2026-12-24): stopped VM 214 (it held hostpci0 0000:21:00 = RTX 6000 Ada
+    10de:26b1) and gave VM 2903340 `hostpci0: 0000:21:00` — hardware GPU instead of software-only.
+    Guest sees the Ada at 0000:06:10.0 with /dev/dri/card0 + renderD128, `/usr/share/vulkan/icd.d/
+    nouveau_icd.json`; `vulkaninfo` → "NVIDIA RTX 6000 Ada Generation (NVK AD102)", Mesa 25.0.7,
+    Vulkan 1.4.305.  Game launched on NVK (`VK_ICD_FILENAMES=…/nouveau_icd.json`,
+    `GALLIUM_DRIVER=zink`, `/CP/WINE.gnutls`): vkd3d-proton initialises, then the GameThread lands in
+    the same slow wbemprox path (bt 0x24: wbemprox+0x10791 `get_properties` -> +0xfe3b `get_propval`
+    -> +0xa37e -> kernelbase -> ntdll -> game+0x11a4ad3 -> … -> 0x6c18dc2) for 20+ min.  Wine source
+    symbol map: wbemprox+0x10791 = get_properties+0x91, +0xfe3b = get_propval+0x32b.
 - Next: (a) validate the SteamAPI-absent hypothesis with a stable Steam client (e.g. on VM 214
   where Steam runs) and re-test; (b) compare with a known-good Proton/vkd3d-proton run / Wine
   version;  (c) symbolise `+0x61ec5da` (PDB) to name the engine object whose +0x138 member is null (still
