@@ -139,6 +139,7 @@ struct l_thr_slot {
   uint64_t uaddr;           /* futex key half 2 (0 when not queued) */
   uint32_t bitset;          /* FUTEX_WAIT_BITSET mask */
   uint64_t robust_head;     /* set_robust_list(head, 24) */
+  uint8_t robust32;         /* head is a 32-bit robust_list_head (ia32, 12 B) */
   uint32_t pi;              /* queued as a PI (LOCK_PI) waiter: hand off */
   uint32_t waits;           /* diagnostics: parks / wakes */
   uint32_t wakes;
@@ -236,6 +237,7 @@ static int l_thr_slot_of(struct process *p, int create) {
     s->owner = p;
     s->bitset = 0;
     s->robust_head = 0;
+    s->robust32 = 0;
     s->pi = 0;
     s->waits = 0;
     s->wakes = 0;
@@ -267,6 +269,7 @@ void linux_compat_thr_slot_reset(struct process *p) {
   l_fx_key_set(s, 0, 0);
   s->bitset = 0;
   s->robust_head = 0;
+  s->robust32 = 0;
   s->pi = 0;
   s->waits = 0;
   s->wakes = 0;
@@ -3084,6 +3087,7 @@ static int l_thr_set_robust_list(struct process *p, struct trap_frame *tf) {
     return 1;
   }
   l_thr[slot].robust_head = head;
+  l_thr[slot].robust32 = 0;
   tf->regs[0] = 0;
   return 1;
 }
@@ -3227,9 +3231,43 @@ void linux_compat_thread_exit(struct process *p) {
   }
 
   uint64_t head = l_thr[slot].robust_head;
+  int robust32 = l_thr[slot].robust32;
   l_thr[slot].robust_head = 0;
+  l_thr[slot].robust32 = 0;
   if (!head)
     return;
+
+  if (robust32) {
+    /* ia32: robust_list_head is 3 x u32 (next, futex_offset, list_op_pending). */
+    uint32_t l32 = 0, p32 = 0;
+    int32_t o32 = 0;
+    if (l_copy_from_user(p, &l32, head + 0, 4) != 0)
+      return;
+    if (l_copy_from_user(p, &o32, head + 4, 4) != 0)
+      return;
+    if (l_copy_from_user(p, &p32, head + 8, 4) != 0)
+      return;
+    uint64_t list = l32, pending = p32;
+    int64_t off = o32;
+    for (int n = 0; n < L_ROBUST_LIST_LIMIT && list; n++) {
+      uint32_t entry = (uint32_t)(list & ~(uint64_t)1);
+      if (!entry || entry == (uint32_t)head)
+        break;
+      uint32_t next = 0;
+      int have_next = l_copy_from_user(p, &next, (uint64_t)entry, 4) == 0;
+      if (entry != (uint32_t)(pending & ~(uint64_t)1))
+        l_robust_death(p, (uint64_t)entry + (uint64_t)off, (int)(list & 1), 0);
+      if (!have_next)
+        break;
+      if ((next & ~1u) == entry)
+        break;
+      list = next;
+    }
+    if (pending & ~(uint64_t)1)
+      l_robust_death(p, (pending & ~(uint64_t)1) + (uint64_t)off,
+                     (int)(pending & 1), 1);
+    return;
+  }
 
   uint64_t list = 0, pending = 0;
   int64_t off = 0;
@@ -5783,13 +5821,46 @@ int linux_compat_ia32_set_robust_list(struct process *p, struct trap_frame *tf) 
     tf->regs[0] = (uint64_t)(int64_t)-EFAULT;
     return 1;
   }
+  int slot = l_thr_slot_of(p, 1);
+  if (slot >= 0) {
+    l_thr[slot].robust_head = head;
+    l_thr[slot].robust32 = 1;
+  }
   tf->regs[0] = 0;
   return 1;
 }
 
 int linux_compat_ia32_get_robust_list(struct process *p, struct trap_frame *tf) {
-  (void)p;
-  tf->regs[0] = (uint64_t)(int64_t)-ENOSYS;
+  int32_t pid = (int32_t)l_arg(tf, 0);
+  uint64_t uhead = l_arg(tf, 1);
+  uint64_t ulen = l_arg(tf, 2);
+  struct process *t = 0;
+  if (pid == 0)
+    t = current_process();
+  else if (pid > 0 && pid < MAX_PROCESSES)
+    t = process_get_pcb(pid);
+  if (!t) {
+    tf->regs[0] = (uint64_t)(int64_t)-ESRCH;
+    return 1;
+  }
+  if (process_group(t)->pid != process_group(p)->pid) {
+    tf->regs[0] = (uint64_t)(int64_t)-EPERM;
+    return 1;
+  }
+  int slot = l_thr_slot_of(t, 0);
+  uint32_t head = (slot >= 0 && l_thr[slot].robust32)
+                      ? (uint32_t)l_thr[slot].robust_head
+                      : 0;
+  uint32_t len = 12;
+  if (uhead && l_copy_to_user(p, uhead, &head, 4) != 0) {
+    tf->regs[0] = (uint64_t)(int64_t)-EFAULT;
+    return 1;
+  }
+  if (ulen && l_copy_to_user(p, ulen, &len, 4) != 0) {
+    tf->regs[0] = (uint64_t)(int64_t)-EFAULT;
+    return 1;
+  }
+  tf->regs[0] = 0;
   return 1;
 }
 
