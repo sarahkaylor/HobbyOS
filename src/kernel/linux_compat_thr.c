@@ -2157,6 +2157,21 @@ static void l_clone_refuse_row(uint64_t flags, const char *why) {
   kl_emit(&kl);
 }
 
+/* One bounded row when a process clone's CLONE_FILES is approximated with a
+   fork-copied fd table (see l_thr_clone_common). */
+static void l_clone_forkcopy_row(uint64_t flags) {
+  static int rows;
+  if (rows >= 8)
+    return;
+  rows++;
+  struct kline kl;
+  kl_init(&kl);
+  kl_s(&kl, "[LCOMPAT] clone CLONE_FILES -> fork-copy flags=");
+  kl_hex(&kl, (unsigned long)flags);
+  kl_s(&kl, "\n");
+  kl_emit(&kl);
+}
+
 /* The parent half of CLONE_VFORK: park the CALLING thread until the child
  * execs or exits (process_vfork_release).  The park is a REWOUND syscall: the
  * thread re-executes its `syscall` with rax = this private number, so a
@@ -2361,13 +2376,15 @@ static int l_thr_clone_common(struct process *p, struct trap_frame *tf,
   }
   if (f & CLONE_FILES) {
     /* A separate process sharing its parent's fd table is not expressible
-       with group-owned fd tables.  CLONE_FS (shared fs_group_id) and
-       CLONE_SETTLS (independent child TLS base) are supported: Chrome's
-       Credentials::DropFileSystemAccess uses CLONE_VM|CLONE_VFORK|CLONE_FS|
-       CLONE_SETTLS|SIGCHLD so its chroot helper has an isolated %fs TLS. */
-    l_clone_refuse_row(flags, "process clone with CLONE_FILES");
-    tf->regs[0] = (uint64_t)(int64_t)-EINVAL;
-    return 1;
+       with group-owned fd tables.  Linux's CLONE_FILES on a non-VM process
+       clone (Chromium/CEF ForkWithFlags: CLONE_FS|CLONE_FILES|CLONE_UNTRACED)
+       still expects the child to inherit the current descriptors; process_fork
+       copies the fd table at clone time, so fall back to that copy.  The child
+       then has an independent fd table (later opens/closes are not shared) --
+       an acceptable divergence for a fork+exec helper, and far better than
+       EINVAL that makes Chromium retry its whole launch path. */
+    l_clone_forkcopy_row(flags);
+    f &= ~CLONE_FILES;
   }
   int ns_pre = linux_ns_clone_preflight(p, f);
   if (ns_pre != 0) {

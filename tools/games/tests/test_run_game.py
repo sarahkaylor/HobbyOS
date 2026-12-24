@@ -143,6 +143,30 @@ class TestRunGameHelpers(unittest.TestCase):
         self.assertEqual(st4, "4")
         self.assertEqual(out4, base.replace('"6"', '"4"'))
 
+    def test_scan_serial_since_ignores_stale_capture_faults(self):
+        # serial.log is appended across captures/runs.  A fault line left by an
+        # earlier capture must not fail a later phase whose own capture is clean:
+        # scan_serial(since=<this capture's offset>) judges only that capture.
+        p = os.path.join(self.tmp, "serial.log")
+        fault = "[KERNEL] User process fault! Vector: 13 RIP: 0x10801af1fa\n"
+        with open(p, "wb") as f:
+            f.write(fault.encode("utf-8") * 2)
+        whole = rg.Platform.scan_serial(p)
+        self.assertEqual(whole["match_count"], 2)          # stale rows still visible whole-file
+        offset = os.path.getsize(p)
+        with open(p, "ab") as f:
+            f.write(b"[THRW] pid=25 ticks=3000 run=0.01 python3\r\n")
+        fresh = rg.Platform.scan_serial(p, since=offset)
+        self.assertEqual(fresh["match_count"], 0)
+        self.assertEqual(fresh["lines"], [])
+        self.assertEqual(fresh["bytes"], len(b"[THRW] pid=25 ticks=3000 run=0.01 python3\r\n"))
+        # A new fault in THIS capture is still caught.
+        with open(p, "ab") as f:
+            f.write(b"[KERNEL] User process fault! Vector: 13 RIP: 0x412345\r\n")
+        again = rg.Platform.scan_serial(p, since=offset)
+        self.assertEqual(again["match_count"], 1)
+        self.assertTrue(any("0x412345" in ln for ln in again["lines"]))
+
 
 if __name__ == "__main__":
     unittest.main()

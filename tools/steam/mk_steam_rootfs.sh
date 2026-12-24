@@ -137,6 +137,7 @@ STEAM_I386_PKGS=(
   libdbus-1-3:i386
   libasound2t64:i386
   libpulse0:i386
+  librtmp1:i386
   libvulkan1:i386
   mesa-vulkan-drivers:i386
 )
@@ -642,6 +643,39 @@ chroot "$ROOTFS" /usr/bin/env -i \
     if [ -e /usr/lib/i386-linux-gnu/libGLX.so.0 ] && [ ! -e /usr/lib/i386-linux-gnu/libGLX.so ]; then
       ln -sf libGLX.so.0 /usr/lib/i386-linux-gnu/libGLX.so
     fi
+    # Legacy i386 sonames needed by older native 32-bit games (e.g. Tomb Raider
+    # 203160 links libidn.so.11, librtmp.so.0, liblber-2.4.so.2 and
+    # libldap_r-2.4.so.2, which trixie no longer ships). librtmp1:i386 is in the
+    # archive, so point librtmp.so.0 at its librtmp.so.1; the other three come
+    # from the last Ubuntu/Debian packages that shipped them.
+    if [ -e /usr/lib/i386-linux-gnu/librtmp.so.1 ] && [ ! -e /usr/lib/i386-linux-gnu/librtmp.so.0 ]; then
+      ln -sf librtmp.so.1 /usr/lib/i386-linux-gnu/librtmp.so.0
+    fi
+    compat_tmp=\$(mktemp -d)
+    for spec in \
+      "libidn.so.11 http://old-releases.ubuntu.com/ubuntu/pool/main/libi/libidn/libidn11_1.33-2.2ubuntu2_i386.deb http://archive.ubuntu.com/ubuntu/pool/main/libi/libidn/libidn11_1.33-2.2ubuntu2_i386.deb" \
+      "liblber-2.4.so.2 http://deb.debian.org/debian/pool/main/o/openldap/libldap-2.4-2_2.4.57+dfsg-3+deb11u1_i386.deb" \
+      "libldap_r-2.4.so.2 http://deb.debian.org/debian/pool/main/o/openldap/libldap-2.4-2_2.4.57+dfsg-3+deb11u1_i386.deb"; do
+      set -- \$spec
+      so=\$1
+      shift
+      if [ -e "/usr/lib/i386-linux-gnu/\$so" ]; then continue; fi
+      got=0
+      for u in "\$@"; do
+        if curl -fsSL --retry 2 -o "\$compat_tmp/p.deb" "\$u"; then
+          rm -rf "\$compat_tmp/x"; mkdir -p "\$compat_tmp/x"
+          dpkg-deb -x "\$compat_tmp/p.deb" "\$compat_tmp/x" || continue
+          for d in usr/lib/i386-linux-gnu lib/i386-linux-gnu; do
+            if [ -e "\$compat_tmp/x/\$d/\$so" ]; then
+              cp -aL "\$compat_tmp/x/\$d/\$so" /usr/lib/i386-linux-gnu/ && got=1 && break
+            fi
+          done
+          [ "\$got" = 1 ] && break
+        fi
+      done
+      [ "\$got" = 1 ] || echo "WARN: legacy i386 soname \$so not staged" >&2
+    done
+    rm -rf "\$compat_tmp"
     test -e /lib/ld-linux.so.2
     apt-get clean
   "

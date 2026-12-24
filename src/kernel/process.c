@@ -1658,6 +1658,44 @@ static void reap_deliver_locked(struct process *grp) {
       pgp->sig_child_pid = grp->pid;
       pgp->sig_child_status = grp->exit_status;
       sig_wake_leader_locked(pgp, HO_SIGCHLD);
+      /* A compat parent parked in rt_sigsuspend (or another blocking park)
+         must be woken just like process_signal_directed() wakes it: Linux
+         delivers SIGCHLD through complete_signal(), which interrupts the
+         park and kicks the CPU.  This path bypassed process_signal_directed,
+         so a handled SIGCHLD stayed pending on the parent group and a
+         sigsuspend (GNU timeout's wait loop) slept until its own alarm --
+         every `timeout N cmd` returned 124 although the child had exited
+         cleanly. */
+      if (pgp->abi_flags & PROC_FLAG_LINUX_ABI) {
+        extern void linux_compat_signal_interrupt(struct process *)
+            __attribute__((weak));
+        extern int linux_compat_sig_member_wants(struct process *, int)
+            __attribute__((weak));
+        if (linux_compat_signal_interrupt) {
+          linux_compat_signal_interrupt(pgp);
+          if (linux_compat_sig_member_wants &&
+              (pgp->state == PROC_STATE_THREAD_DONE ||
+               !linux_compat_sig_member_wants(pgp, HO_SIGCHLD))) {
+            for (int i = 1; i < MAX_PROCESSES; i++) {
+              struct process *m = &proc_table[i];
+              if (m == pgp || m->tgid != pgp->pid || !m->is_thread)
+                continue;
+              if (m->state == PROC_STATE_FREE ||
+                  m->state == PROC_STATE_EXITED ||
+                  m->state == PROC_STATE_THREAD_DONE)
+                continue;
+              if (!linux_compat_sig_member_wants(m, HO_SIGCHLD))
+                continue;
+              linux_compat_signal_interrupt(m);
+              sched_kick_pid_cpu(m->pid);
+              break;
+            }
+          } else {
+            sched_kick_pid_cpu(pgp->pid);
+          }
+          sched_wake_idle_cpu();
+        }
+      }
     }
   }
 }
@@ -9819,6 +9857,22 @@ int64_t sys_brk(uint64_t addr) {
       return -ENOMEM;
     }
     uint64_t old = cur->heap_brk;
+    if (addr < old) {
+      /* Linux unmaps the whole pages above the new break (do_munmap of
+         [PAGE_ALIGN(new), PAGE_ALIGN(old))), so a later grow faults fresh
+         zero pages.  This kernel only moved heap_brk: the old pages stayed
+         mapped with their previous contents.  glibc's calloc trusts
+         MORECORE_CLEARS (=1 on Linux): after malloc_trim shrinks the heap via
+         brk, a later calloc from regrown top space skips memset and hands out
+         stale bytes.  Measured: calltest.c calloc returns 0xAA after
+         malloc_trim; and in Steam-spawned gldriverquery ld.so's link_map
+         l_libname became stale heap garbage (0x1001E79) while dlopening
+         libelf.so.1. */
+      uint64_t rel_lo = (addr + 0xFFFULL) & ~0xFFFULL;
+      uint64_t rel_hi = (old + 0xFFFULL) & ~0xFFFULL;
+      if (rel_hi > rel_lo)
+        (void)vm_unmap_span(cur->as, rel_lo, rel_hi - rel_lo);
+    }
     if (addr > old) {
       uint64_t base = (old + 0xFFF) & ~0xFFFULL;
       uint64_t end = (addr + 0xFFF) & ~0xFFFULL;

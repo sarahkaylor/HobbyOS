@@ -29,6 +29,8 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include <pthread.h>
+#include <time.h>
 
 #include "lock.h"
 #include "process.h" /* LOSTWAKE_DEAD_OWNER_MS: the program's one definition of a dead owner */
@@ -81,10 +83,25 @@ static uint32_t host_cons_bytes;
 uint32_t cons_hw_bytes(uint32_t cpu) { (void)cpu; return host_cons_bytes; }
 
 
-/* Capture the console: the steal must be announced, never silent. */
+/* Capture the console: the steal must be announced, never silent.  The lock
+   screams are RETURNING diagnostics (a [STALLBREAK]/[STOLEN] recovers the lock
+   and the waiter continues), so they must use the non-panic uart_putc_dbg
+   sink.  panic_putc stands in for GB-097's fatal raw sink here: a call from
+   this returning path is a [PANIC-SINK-VIOLATION] in the real kernel (x64
+   uart.c: panic_putc with panic_depth == 0), so this shim counts and diverts
+   it instead of feeding the graded `con` buffer. */
 static char con[4096];
 static size_t con_n;
+static char vio[4096];
+static size_t vio_n;
+static int sink_violations;
 void panic_putc(char c) {
+  sink_violations++;
+  if (vio_n < sizeof vio - 1)
+    vio[vio_n++] = c;
+  vio[vio_n] = '\0';
+}
+void uart_putc_dbg(char c) {
   if (con_n < sizeof con - 1)
     con[con_n++] = c;
   con[con_n] = '\0';
@@ -148,6 +165,7 @@ static void test_end_to_end_steal(void) {
   memset(host_halted, 0, sizeof host_halted);
   memset(con, 0, sizeof con);
   con_n = 0;
+  sink_violations = 0;
 
   spinlock_t l;
   l.locked = 1; /* held by ... */
@@ -160,6 +178,8 @@ static void test_end_to_end_steal(void) {
   check(l.owner == (uint32_t)(host_cpu + 1),
         "after the steal the owner is the waiter");
   check(strstr(con, "[STOLEN]") != NULL, "the steal was announced on the console");
+  check(sink_violations == 0,
+        "the returning steal diagnostic did not call the panic sink");
 
   /* and the lock behaves normally from here: release clears the owner first */
   spinlock_release(&l);
@@ -211,6 +231,7 @@ static void test_end_to_end_stallbreak(void) {
   memset(host_halted, 0, sizeof host_halted);
   memset(con, 0, sizeof con);
   con_n = 0;
+  sink_violations = 0;
   host_now_ms = 500000;
   cpu_heartbeat_ms[1] = 500000 - (LOSTWAKE_DEAD_OWNER_MS * 3); /* wedged, not halted */
 
@@ -225,6 +246,8 @@ static void test_end_to_end_stallbreak(void) {
         "after the stall break the owner is the waiter");
   check(strstr(con, "[STALLBREAK]") != NULL,
         "the break was announced on the console");
+  check(sink_violations == 0,
+        "the returning stall-break diagnostic did not call the panic sink");
   spinlock_release(&l);
   check(l.locked == 0 && l.owner == 0, "and the lock behaves normally afterwards");
 }
@@ -237,6 +260,7 @@ static void test_lockcnt_summary(void) {
      what the markers counted is what lock_print_counters() prints. */
   memset(con, 0, sizeof con);
   con_n = 0;
+  sink_violations = 0;
   lock_print_counters();
   char needle[128];
   snprintf(needle, sizeof needle, "[LOCKCNT] STALLBREAK=%llu STOLEN=%llu LOCKFOREVER=%llu UNOWNED-FREED=%llu",
@@ -248,6 +272,7 @@ static void test_lockcnt_summary(void) {
         "end-of-run [LOCKCNT] summary is printed");
   check(strstr(con, needle) != NULL,
         "the summary prints the exact counter values (STALLBREAK/STOLEN counted by real events)");
+  check(sink_violations == 0, "the [LOCKCNT] summary did not call the panic sink");
   /* The wedged/stopped shapes provoked at least one STOLEN and one STALLBREAK,
      so the printed STOLEN and STALLBREAK counts must be nonzero. */
   check(lock_cnt_stolen > 0, "STOLEN counter incremented by a real steal");
@@ -455,6 +480,69 @@ static void test_ylock_atomic_reclaim_toctou(void) {
   host_cpu = 0;
 }
 
+/* A live CPU spinning on a ylock with interrupts off must publish liveness.
+ * Syscall entries mask interrupts (SFMASK), so a waiter in ylock_acquire is
+ * an IRQ-off poll exactly like nvme_wait_cid: without a heartbeat refresh, a
+ * legitimate >2 s wait on a slow ext2_lock I/O ages this CPU's clock past
+ * LOSTWAKE_DEAD_OWNER_MS and lets a peer's [STALLBREAK] free whatever lock
+ * this waiter holds.  Measured in the Starfield serial: [STALLBREAK] lock=...
+ * owner_cpu=11 stale_ms=9448 while CPU 11 was the [YLOCK-WEDGE] waiter on
+ * ext2_lock, followed by ELF-loader failures from the stolen lock. */
+static volatile int ylock_worker_acquired;
+static void *ylock_wait_worker(void *arg) {
+  ylock_acquire((ylock_t *)arg);
+  __atomic_store_n(&ylock_worker_acquired, 1, __ATOMIC_RELEASE);
+  return 0;
+}
+
+static void test_ylock_wait_publishes_heartbeat(void) {
+  memset(host_procs, 0, sizeof host_procs);
+  memset(host_slot_seq, 0, sizeof host_slot_seq);
+  memset(cpu_current_pids, 0, sizeof cpu_current_pids);
+  memset((void *)cpu_heartbeat_ms, 0, sizeof cpu_heartbeat_ms);
+  host_cpu = 0;                       /* the waiter's CPU */
+  host_now_ms = 100000;
+  cpu_heartbeat_ms[0] = host_now_ms;
+  cpu_current_pids[0] = 1;            /* waiter pid 1 */
+  host_procs[2].state = PROC_STATE_RUNNING; /* holder pid 2 is alive */
+  static ylock_t y;
+  ylock_init(&y);
+  lock_register(&y, "host_ext2_lock", 910, LOCK_CLASS_PROCESS);
+  (void)ylock_seed_owner_for_test(&y, 2, 2);
+
+  ylock_worker_acquired = 0;
+  pthread_t th;
+  check(pthread_create(&th, 0, ylock_wait_worker, &y) == 0,
+        "ylock waiter thread started");
+
+  /* The wait outlives the dead-owner grace period (as a slow NVMe read under
+     ext2_lock did in the field).  A healthy waiter's heartbeat must move. */
+  host_now_ms += LOSTWAKE_DEAD_OWNER_MS * 3;
+  int refreshed = 0;
+  for (int i = 0; i < 200 && !refreshed; i++) {
+    if (__atomic_load_n(&cpu_heartbeat_ms[0], __ATOMIC_RELAXED) >= host_now_ms)
+      refreshed = 1;
+    else {
+      struct timespec ts = {0, 1000000}; /* 1 ms */
+      nanosleep(&ts, 0);
+    }
+  }
+  check(refreshed,
+        "a ylock waiter refreshes its CPU heartbeat while spinning (IRQ-off liveness)");
+  check(lock_stallbreak_ok(1, 7, host_now_ms) == 0,
+        "a live CPU spinning on a ylock is not misread as wedged: its held locks are not STALLBREAK-stolen");
+
+  /* Let the waiter acquire and finish. */
+  __atomic_store_n(&y.owner, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&y.owner_pid, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&y.locked, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&y.state, 0ULL, __ATOMIC_RELEASE);
+  pthread_join(th, 0);
+  check(ylock_worker_acquired == 1, "the waiter acquires once the ylock is released");
+  ylock_release(&y);
+  cpu_current_pids[0] = 0;
+}
+
 int main(void) {
   printf("locksteal_test_host: GB-060 stale-owner steal + wedged-owner stall break\n");
   test_decision_table();
@@ -464,6 +552,7 @@ int main(void) {
   test_lockcnt_summary();
   test_irqoff_steal_correction();
   test_ylock_atomic_reclaim_toctou();
+  test_ylock_wait_publishes_heartbeat();
   printf("locksteal_test_host: %d checks, %d failed\n", checks_run,
          checks_failed);
   return checks_failed == 0 ? 0 : 1;

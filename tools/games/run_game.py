@@ -564,7 +564,84 @@ class Platform:
     def drag(self, x1, y1, x2, y2):
         return self.qmp({"op": "drag", "x1": x1, "y1": y1, "x2": x2, "y2": y2})
 
+    def guest_shot(self, out_ppm, timeout=45):
+        """Capture the guest X11 root window via XGetImage and POST it back.
+
+        Opt-in with HOBBIOS_SHOT_MODE=guest.  Needed when a game's Vulkan/D3D
+        presentation makes the QEMU VGA scanout (QMP screendump) disagree with
+        the X server's actual framebuffer.
+        """
+        import http.server, socket, threading
+        host = urllib.parse.urlparse(self.guest.base_url).hostname or "192.168.0.142"
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect((host, 9999))
+            ws_ip = s.getsockname()[0]
+        finally:
+            s.close()
+        got = {"ok": False}
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                data = self.rfile.read(n)
+                if data.startswith(b"P6"):
+                    with open(out_ppm, "wb") as f:
+                        f.write(data)
+                    got["ok"] = True
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"OK")
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("0.0.0.0", 0), H)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.handle_request, daemon=True)
+        th.start()
+        script = r'''python3 - <<'PYEOF'
+import ctypes, urllib.request
+X=ctypes.CDLL('libX11.so.6')
+X.XOpenDisplay.argtypes=[ctypes.c_char_p]; X.XOpenDisplay.restype=ctypes.c_void_p
+X.XDefaultRootWindow.argtypes=[ctypes.c_void_p]; X.XDefaultRootWindow.restype=ctypes.c_ulong
+X.XGetImage.argtypes=[ctypes.c_void_p,ctypes.c_ulong,ctypes.c_int,ctypes.c_int,ctypes.c_uint,ctypes.c_uint,ctypes.c_ulong,ctypes.c_int]; X.XGetImage.restype=ctypes.c_void_p
+X.XDestroyImage.argtypes=[ctypes.c_void_p]
+class XImage(ctypes.Structure):
+    _fields_=[('width',ctypes.c_int),('height',ctypes.c_int),('xoffset',ctypes.c_int),('format',ctypes.c_int),('data',ctypes.c_void_p),('byte_order',ctypes.c_int),('bitmap_unit',ctypes.c_int),('bitmap_bit_order',ctypes.c_int),('bitmap_pad',ctypes.c_int),('depth',ctypes.c_int),('bytes_per_line',ctypes.c_int),('bits_per_pixel',ctypes.c_int),('red_mask',ctypes.c_ulong),('green_mask',ctypes.c_ulong),('blue_mask',ctypes.c_ulong)]
+d=X.XOpenDisplay(b':0'); root=X.XDefaultRootWindow(d)
+w,h=1920,1080
+img=X.XGetImage(d,root,0,0,w,h,0xffffffff,2)
+im=ctypes.cast(img,ctypes.POINTER(XImage)).contents
+buf=ctypes.string_at(im.data, im.bytes_per_line*im.height)
+bpp=im.bits_per_pixel//8; bpl=im.bytes_per_line
+out=bytearray(b'P6\n%d %d\n255\n'%(w,h))
+mv=memoryview(buf)
+# TrueColor BGRX little-endian (red_mask 0xff0000)
+row=bytearray(w*3)
+for y in range(h):
+    off=y*bpl
+    for x in range(w):
+        p=off+x*bpp
+        row[3*x]=buf[p+2]; row[3*x+1]=buf[p+1]; row[3*x+2]=buf[p]
+    out += row
+X.XDestroyImage(img)
+urllib.request.urlopen(urllib.request.Request('http://__WSIP__:__PORT__/shot.ppm', data=bytes(out)), timeout=30).read()
+print('posted')
+PYEOF'''.replace("__WSIP__", ws_ip).replace("__PORT__", str(port))
+        try:
+            r = self.guest.run(script, timeout=timeout)
+            if r.get("code") != 0:
+                raise PlatformError("guest_shot failed rc=%s: %s" % (r.get("code"), r.get("out", "")[-400:]))
+        finally:
+            th.join(timeout=5)
+            srv.server_close()
+        if not got["ok"]:
+            raise PlatformError("guest_shot: no PPM received from guest")
+        return out_ppm
+
     def shot(self, out_ppm, timeout=45):
+        if os.environ.get("HOBBIOS_SHOT_MODE", "").strip().lower() == "guest":
+            return self.guest_shot(out_ppm, timeout=timeout)
         remote = "/tmp/hgos-shot-%s.ppm" % uuid.uuid4().hex[:10]
         self.qmp({"op": "shot", "path": remote})
         time.sleep(0.25)
@@ -637,15 +714,22 @@ class Platform:
         rc, data, _ = self.ssh("cat %s 2>/dev/null || true" % shlex.quote(p["log"]), timeout=60)
         rc, meta_b, _ = self.ssh("cat %s 2>/dev/null || true" % shlex.quote(p["meta"]), timeout=20)
         self.ssh("rm -f %s %s %s %s" % tuple(shlex.quote(p[k]) for k in ("log", "pid", "stop", "meta")), timeout=20)
+        offset = 0
         if evidence:
-            with open(os.path.join(evidence, "serial.log"), "ab") as f:
+            spath = os.path.join(evidence, "serial.log")
+            try:
+                offset = os.path.getsize(spath)   # where THIS capture's bytes start
+            except OSError:
+                offset = 0
+            with open(spath, "ab") as f:
                 if phase:
                     # Keep raw serial only; segment notes go to commands.log.
                     pass
                 f.write(data)
         meta = meta_b.decode("utf-8", "replace")
         connected_all = ("connected" in meta) or cap.get("connected", False)
-        res = {"bytes": len(data), "connected": connected_all, "meta": meta, "token": cap["token"]}
+        res = {"bytes": len(data), "connected": connected_all, "meta": meta,
+               "token": cap["token"], "offset": offset}
         if evidence:
             log_command(evidence, "serial-capture stop token=%s bytes=%d phase=%s" % (
                 cap["token"], len(data), phase),
@@ -653,10 +737,19 @@ class Platform:
         return res
 
     @staticmethod
-    def scan_serial(serial_path):
+    def scan_serial(serial_path, since=0):
+        """Scan a serial log for fault rows.
+
+        serial.log is appended across phases and repeated runs into the same
+        evidence directory, so a stale fault line from an earlier capture used
+        to fail every later phase.  `since` is the byte offset where THIS
+        capture's data begins (Platform.serial_stop returns it as "offset"):
+        only bytes from there on belong to the phase being judged."""
         data = b""
         if os.path.exists(serial_path):
             with open(serial_path, "rb") as f:
+                if since and since > 0:
+                    f.seek(since)
                 data = f.read()
         text = data.decode("utf-8", "replace")
         matches = []
@@ -943,18 +1036,52 @@ for i in $(seq 1 25); do
   sleep 1
 done
 echo "STOP_RC=$STOP_RC $(qm status "$VM" 2>/dev/null)"
-echo "STAGE losetup -r $DISK"
-LOOP=$(losetup --show -r -P -f "$DISK" 2>&1)
-echo "LOOP_DEV=$LOOP"
-if [ -b "$LOOP" ] && [ -b "${LOOP}p2" ]; then
-  echo "STAGE e2fsck -fn ${LOOP}p2"
-  e2fsck -fn "${LOOP}p2" 2>&1
+# Raw disks (or sparse raw copies) attach through losetup -P; a qcow2 CoW
+# overlay (per-game VM clones backed by VM 214's raw disk) cannot be
+# partition-scanned by losetup, so export it read-only through qemu-nbd.
+FMT=$(qemu-img info "$DISK" 2>/dev/null | awk -F': ' '/^file format:/{print $2; exit}')
+echo "DISK_FORMAT=${FMT:-unknown}"
+LOOP=""
+NBD=""
+PART=""
+DEV=""
+if [ "$FMT" = "qcow2" ]; then
+  modprobe nbd max_part=16 >/dev/null 2>&1
+  for d in /dev/nbd0 /dev/nbd1 /dev/nbd2 /dev/nbd3 /dev/nbd4 /dev/nbd5 /dev/nbd6 /dev/nbd7 /dev/nbd8 /dev/nbd9 /dev/nbd10 /dev/nbd11 /dev/nbd12 /dev/nbd13 /dev/nbd14 /dev/nbd15; do
+    n=${d#/dev/}
+    [ -e "/sys/block/$n/pid" ] && continue
+    echo "STAGE qemu-nbd --read-only --format=qcow2 --connect=$d $DISK"
+    if qemu-nbd --read-only --format=qcow2 --connect="$d" "$DISK" 2>/dev/null; then
+      NBD=$d
+      break
+    fi
+  done
+  if [ -n "$NBD" ]; then
+    for i in $(seq 1 30); do
+      [ -b "${NBD}p2" ] && break
+      blockdev --rereadpt "$NBD" >/dev/null 2>&1
+      sleep 1
+    done
+    PART="${NBD}p2"
+    DEV="$NBD"
+  fi
+else
+  echo "STAGE losetup -r $DISK"
+  LOOP=$(losetup --show -r -P -f "$DISK" 2>&1)
+  echo "LOOP_DEV=$LOOP"
+  PART="${LOOP}p2"
+  DEV="$LOOP"
+fi
+if [ -n "$DEV" ] && [ -b "$DEV" ] && [ -b "$PART" ]; then
+  echo "STAGE e2fsck -fn $PART"
+  e2fsck -fn "$PART" 2>&1
   FSCK_RC=$?
   echo "FSCK_RC=$FSCK_RC"
 else
-  echo "FSCK_RC=unavailable (loop/partition not created)"
+  echo "FSCK_RC=unavailable (nbd/loop/partition not created)"
   FSCK_RC=254
 fi
+if [ -n "$NBD" ] && [ -b "$NBD" ]; then qemu-nbd --disconnect "$NBD" >/dev/null 2>&1; fi
 if [ -n "$LOOP" ] && [ -b "$LOOP" ]; then losetup -d "$LOOP" 2>/dev/null; fi
 echo "STAGE start"
 qm start "$VM" >/tmp/hgos-qm-start.log 2>&1
@@ -968,7 +1095,7 @@ qm status "$VM" 2>/dev/null
 echo "STAGE done"
 ''' % {"vm": self.vm, "disk": disk}
         self.sync_guest()
-        log_command(evidence, "host-e2fsck vm=%s disk=%s (guest sync, qm stop, sparse cp, losetup --show, e2fsck -fn p2, qm start)" % (self.vm, disk))
+        log_command(evidence, "host-e2fsck vm=%s disk=%s (guest sync, qm stop, losetup/qemu-nbd read-only, e2fsck -fn p2, qm start)" % (self.vm, disk))
         try:
             p = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
                                 self.c2_host, "bash -s"], input=script.encode(),
@@ -1147,13 +1274,10 @@ def ppm_to_png(ppm_path, png_path):
     w, h, data = p["width"], p["height"], p["data"]
     stride = w * 3
     out = bytearray()
-    prev = bytearray(stride)
     for y in range(h):
         row = data[y * stride:(y + 1) * stride]
-        out.append(0)
-        for x in range(stride):
-            out.append((row[x] - prev[x]) & 0xFF)
-        prev = row
+        out.append(0)          # PNG filter type 0 (None): raw bytes
+        out.extend(row)
 
     def chunk(typ, payload):
         c = struct.pack(">I", len(payload)) + typ + payload
@@ -1474,6 +1598,26 @@ def ensure_steam(platform, evidence, timeout=150):
         return {"ok": False, "error": "cannot list guest processes: %s" % e}
     if any("steamrt64/steam" in p["cmd"] or "/steam.sh" in p["cmd"] for p in procs):
         return {"ok": True, "already_running": True}
+    # A freshly restarted guest answers ping before the X/DBus user session
+    # exists; starting Steam earlier makes steam-runtime-launcher-service fail
+    # ("Can't find session bus" -> srt-client-container code 69).  Wait for
+    # the session bus socket + env file (up to 120 s) before launching.
+    ready = False
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        try:
+            r = platform.guest.run(
+                "if [ -S /run/user/1000/bus ] && "
+                "[ -r /run/user/1000/hobbyos-session.env ]; "
+                "then echo READY; else echo WAIT; fi", timeout=15)
+            if "READY" in ((r or {}).get("out") or ""):
+                ready = True
+                break
+        except Exception:
+            pass
+        time.sleep(2)
+    if not ready:
+        return {"ok": False, "error": "guest user session not ready (no /run/user/1000/bus after 120 s)"}
     log_command(evidence, "start Steam: guest nohup /usr/local/bin/hobbyos-launch-steam")
     try:
         platform.guest.run(
@@ -1890,7 +2034,8 @@ def phase_launch(args, platform, app, evidence, v):
         # serial stop + scan
         serial = platform.serial_stop(serial_cap, evidence=evidence, phase=name)
         serial_cap = None
-        scan = platform.scan_serial(os.path.join(evidence, "serial.log"))
+        scan = platform.scan_serial(os.path.join(evidence, "serial.log"),
+                                          since=serial.get("offset", 0))
         # guest launch log
         if launch_log_guest:
             try:
@@ -2185,7 +2330,8 @@ def phase_play(args, platform, app, evidence, v):
                           "stats": st, "diff_vs_base": diff, "record": rec})
         serial = platform.serial_stop(serial_cap, evidence=evidence, phase=name)
         serial_cap = None
-        scan = platform.scan_serial(os.path.join(evidence, "serial.log"))
+        scan = platform.scan_serial(os.path.join(evidence, "serial.log"),
+                                          since=serial.get("offset", 0))
         audio = platform.audio_probe(evidence, app["appid"])
         v["audio"] = {"disposition": audio.get("disposition"), "measured_at": audio.get("measured_at")}
         # pairwise distinct frames among captured screenshots
@@ -2572,6 +2718,12 @@ def phase_save(args, platform, app, evidence, v):
         if not reboot.get("ping_up", {}).get("ok"):
             return phase_fail(evidence, v, name, "VM did not come back after reboot",
                               checks={"reboot": reboot})
+        # Let boot-time session writes finish before the VM is stopped for
+        # e2fsck; stopping a clone mid-boot leaves the ext4 image with false
+        # positive errors on a slow (qcow2/CIFS) disk.
+        settle = float(os.environ.get("HGOS_SAVE_SETTLE_S", "75"))
+        if settle > 0:
+            time.sleep(settle)
         # Do not block 180 s for an autostart that HobbyOS does not perform;
         # Steam-method save phases start the client via ensure_steam() below.
         steam_up = platform.wait_steam(timeout=8)
@@ -2636,7 +2788,8 @@ def phase_save(args, platform, app, evidence, v):
         # 7. serial stop + scan
         serial = platform.serial_stop(serial_cap, evidence=evidence, phase=name)
         serial_cap = None
-        scan = platform.scan_serial(os.path.join(evidence, "serial.log"))
+        scan = platform.scan_serial(os.path.join(evidence, "serial.log"),
+                                          since=serial.get("offset", 0))
         audio = platform.audio_probe(evidence, app["appid"])
         v["audio"] = {"disposition": audio.get("disposition"), "measured_at": audio.get("measured_at")}
 

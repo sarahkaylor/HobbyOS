@@ -379,6 +379,37 @@ static void test_mremap(void) {
       munmap(ro, 64 * 1024);
     }
   }
+
+  /* Regression: two adjacent anonymous mappings share one merged region
+     record.  Growing the lower mapping must NOT reuse its address over the
+     neighbour's pages (the old shortcut returned old_addr whenever
+     old_addr + new_len <= region end, so the "grown" mapping overlapped the
+     upper mapping and its munmap took the neighbour's pages with it).  With
+     MREMAP_MAYMOVE the lower mapping has to move and leave the upper one
+     untouched. */
+  size_t half = 8 * 4096;
+  unsigned char *lo = mmap(0, half, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (lo != MAP_FAILED) {
+    unsigned char *hi = mmap(lo + half, half, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (hi == lo + half) {
+      memset(lo, 0xA1, half);
+      memset(hi, 0xB2, half);
+      unsigned char *mv = mremap(lo, half, half * 2, MREMAP_MAYMOVE);
+      int moved_ok = mv != MAP_FAILED && mv != lo;
+      int data_ok = moved_ok && mv[0] == 0xA1 && mv[half - 1] == 0xA1 &&
+                    mv[half] == 0 && hi[0] == 0xB2 && hi[half - 1] == 0xB2;
+      row("[LP] mremap merged-neighbour      %s\n",
+          (moved_ok && data_ok) ? "ok" : "FAIL");
+      if (!(moved_ok && data_ok)) fails++;
+      if (mv != MAP_FAILED) munmap(mv, half * 2);
+      munmap(hi, half);
+    } else {
+      if (hi != MAP_FAILED) munmap(hi, half);
+      munmap(lo, half);
+    }
+  }
 }
 
 /* --- 5. munmap of a partial interior range ------------------------------- */
@@ -456,6 +487,22 @@ static void test_brk(void) {
   long s = syscall(SYS_brk, b0);
   int shrank = (void *)s == b0;
   check(shrank, "brk shrink returns new break", s);
+  /* Shrink frees the pages: growing again must return fresh ZERO memory, as
+     on Linux (do_munmap above the new break; glibc's calloc assumes
+     MORECORE_CLEARS and skips memset on regrown sbrk space). */
+  long r2 = syscall(SYS_brk, (char *)b0 + 64 * 1024);
+  int regrow = (void *)r2 == (char *)b0 + 64 * 1024;
+  int zeroed = regrow;
+  if (regrow) {
+    for (int i = 0; i < 64 * 1024; i++)
+      if (((unsigned char *)b0)[i] != 0) {
+        zeroed = 0;
+        break;
+      }
+  }
+  check(regrow && zeroed, "brk shrink-regrow zero",
+        (long)((regrow << 1) | zeroed));
+  syscall(SYS_brk, b0);
   /* Asking for an address far outside the heap must NOT return -errno; Linux
      returns the unchanged break. */
   long bad = syscall(SYS_brk, (void *)0x10);
