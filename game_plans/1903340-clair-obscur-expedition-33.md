@@ -186,6 +186,15 @@
     crash was caused by SteamAPI_Init failing without a live logged-in Steam; with SteamAPI OK the
     game runs on NVK.  Next: run gate launch phase with a guest wrapper (fix2 preload + Steam login
     wait + bridge launch), then play/save phases.
+  - Round 13 (19:09-19:19Z, `evidence/games/1903340/20261224T1911Z`): gate phases on VM 2903340 via
+    `--direct /home/hobby/gate-bridge.sh` (wrapper: NVK env + ensure Steam via fix2 preload + bridge
+    launch).  **install PASS** (16 checks, 17 s), **launch PASS** (first frame 76.88 s; 00_launch.png
+    = game window ("Clair Obscur: Expedition 33", black client) — no dialog), **play PASS**
+    (alive 300.7 s, 16 inputs, 5 distinct pairs; 12_play_mid = controls/autosave screen,
+    13_play_end = main menu NEW GAME/SETTINGS/QUIT build 68322), audio PULSE_STREAM_PRESENT.
+    verdict PARTIAL (save NOT_RUN).  Save phase started with
+    `--save-path /home/hobby/.wine-au2/drive_c/users/hobby/AppData/Local/Sandfall/Saved/SaveGames`
+    (found: SavesContainer.sav, SharedGameUserSettings.sav, EnhancedInputUserSettings.sav).
 - Next: (a) validate the SteamAPI-absent hypothesis with a stable Steam client (e.g. on VM 214
   where Steam runs) and re-test; (b) compare with a known-good Proton/vkd3d-proton run / Wine
   version;  (c) symbolise `+0x61ec5da` (PDB) to name the engine object whose +0x138 member is null (still
