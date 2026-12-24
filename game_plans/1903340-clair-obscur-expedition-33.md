@@ -117,7 +117,15 @@
     `GALLIUM_DRIVER=zink`, `/CP/WINE.gnutls`): vkd3d-proton initialises, then the GameThread lands in
     the same slow wbemprox path (bt 0x24: wbemprox+0x10791 `get_properties` -> +0xfe3b `get_propval`
     -> +0xa37e -> kernelbase -> ntdll -> game+0x11a4ad3 -> … -> 0x6c18dc2) for 20+ min.  Wine source
-    symbol map: wbemprox+0x10791 = get_properties+0x91, +0xfe3b = get_propval+0x32b.
+    symbol map: wbemprox+0x10791 = get_properties+0x91, +0xfe3b = get_propval+0x32b.  VM was still on
+    the Dec-21 kernel (guest /boot/boot/hobbyos.elf sha 380478bc…), so built the merged kernel locally
+    (`make ARCH=intel -j48 hobbyos.elf`, 6 s), `objcopy --strip-debug` → 4,736,184 B sha 876a363a…,
+    installed to /boot/boot/hobbyos.elf (prev kept as .prev), `qm reset` → booted (diag up, same sha,
+    /dev/dri present).  Re-ran on NVK: vkd3d-proton init, same D3D11/wbemprox path, GameThread still
+    in wbemprox get_properties (GetNames) after 10+ min (CPU idle).  Also reverted round-8 bridge
+    leftovers (Valve reg keys, lsteamclient files) — no change.  Wine source: wbemprox `fill_volume`
+    (Win32_Volume) enumerates via FindFirstVolumeW/FindNextVolumeW → mountmgr QUERY_POINTS →
+    GetVolumePathNamesForVolumeNameW (get_volume_driveletter); the stall is in that WMI volume path.
 - Next: (a) validate the SteamAPI-absent hypothesis with a stable Steam client (e.g. on VM 214
   where Steam runs) and re-test; (b) compare with a known-good Proton/vkd3d-proton run / Wine
   version;  (c) symbolise `+0x61ec5da` (PDB) to name the engine object whose +0x138 member is null (still
