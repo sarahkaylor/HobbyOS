@@ -143,6 +143,14 @@
     steamui_login.txt lines.  Not yet at a Steam logon; next: proper verify/relaunch sequence
     (or HZD's LD_PRELOAD steamclient patch) and, if needed, a rebuilt XHOBBY.BIN with the
     depth-32 ARGB visual (3892c96d) since the guest rootfs (from the VM 214 image) predates it.
+  - Round 10c (17:00-17:08Z): built HZD's fix.so in guest (`gcc -shared -fPIC -O1 /home/hobby/fix.c`
+    → 15,600 B; dl_iterate_phdr, patches steamclient.so+0x14ff653 0x2f→0x20), compiled OK. Tried
+    `./steam.sh` with (a) NVK/zink env (no preload), (b) NVK/zink + LD_PRELOAD, (c) session
+    llvmpipe env + LD_PRELOAD + no-verify flags, (d) llvmpipe + LD_PRELOAD + no flags: every time the
+    bootstrapper starts `child-update-ui` (steamrt64/steam -child-update-ui …, holds
+    `~/.steam/steam.pipe` fd), that child never logs `Using update UI: sdl` (Dec-21 good runs do),
+    and the pressure-vessel re-exec instance exits `Steam is already running, exiting`.  X display is
+    healthy (xdpyinfo OK; XHOBBY.BIN + ICEWM.BIN running).  No Steam logon yet.
 - Next: (a) validate the SteamAPI-absent hypothesis with a stable Steam client (e.g. on VM 214
   where Steam runs) and re-test; (b) compare with a known-good Proton/vkd3d-proton run / Wine
   version;  (c) symbolise `+0x61ec5da` (PDB) to name the engine object whose +0x138 member is null (still
