@@ -1788,6 +1788,15 @@ static int l_pi_acquire_word(uint64_t uaddr, uint32_t pid, int trylock) {
  * when the word is non-zero.  Timeout (arg 3) is an ABSOLUTE timespec, as
  * for FUTEX_WAIT_BITSET; NULL means "wait forever" (what pthread_mutex_lock
  * passes). */
+int l_timespec32_to_us(struct process *p, uint64_t uts, int64_t *out_us);
+/* ia32 futex(240) carries an 8-byte (32-bit) timespec; futex_time64(422) a
+   16-byte one.  The dispatch sets p->l_futex_ts64 for the latter. */
+static int l_fx_ts_us(struct process *p, uint64_t uts, int64_t *us) {
+  if ((p->abi_flags & PROC_FLAG_LINUX_IA32) && !p->l_futex_ts64)
+    return l_timespec32_to_us(p, uts, us);
+  return l_timespec_to_us(p, uts, us);
+}
+
 static int l_futex_lock_pi(struct process *p, struct trap_frame *tf,
                            int trylock) {
   uint64_t uaddr = l_arg(tf, 0);
@@ -1798,7 +1807,7 @@ static int l_futex_lock_pi(struct process *p, struct trap_frame *tf,
 
   if (utime) {
     int64_t us = 0;
-    int r = l_timespec_to_us(p, utime, &us);
+    int r = l_fx_ts_us(p, utime, &us);
     if (r != 0)
       return r;
     /* C1-k6: FUTEX_LOCK_PI's timeout is ABSOLUTE CLOCK_REALTIME (Linux
@@ -2603,7 +2612,7 @@ static int l_thr_futex(struct process *p, struct trap_frame *tf) {
     if (utime) {
       int64_t ms = 0;
       int64_t us = 0;
-      int r = l_timespec_to_us(p, utime, &us);
+      int r = l_fx_ts_us(p, utime, &us);
       if (r != 0) {
         tf->regs[0] = (uint64_t)(int64_t)r;
         return 1;
