@@ -9819,6 +9819,22 @@ int64_t sys_brk(uint64_t addr) {
       return -ENOMEM;
     }
     uint64_t old = cur->heap_brk;
+    if (addr < old) {
+      /* Linux unmaps the whole pages above the new break (do_munmap of
+         [PAGE_ALIGN(new), PAGE_ALIGN(old))), so a later grow faults fresh
+         zero pages.  This kernel only moved heap_brk: the old pages stayed
+         mapped with their previous contents.  glibc's calloc trusts
+         MORECORE_CLEARS (=1 on Linux): after malloc_trim shrinks the heap via
+         brk, a later calloc from regrown top space skips memset and hands out
+         stale bytes.  Measured: calltest.c calloc returns 0xAA after
+         malloc_trim; and in Steam-spawned gldriverquery ld.so's link_map
+         l_libname became stale heap garbage (0x1001E79) while dlopening
+         libelf.so.1. */
+      uint64_t rel_lo = (addr + 0xFFFULL) & ~0xFFFULL;
+      uint64_t rel_hi = (old + 0xFFFULL) & ~0xFFFULL;
+      if (rel_hi > rel_lo)
+        (void)vm_unmap_span(cur->as, rel_lo, rel_hi - rel_lo);
+    }
     if (addr > old) {
       uint64_t base = (old + 0xFFF) & ~0xFFFULL;
       uint64_t end = (addr + 0xFFF) & ~0xFFFULL;

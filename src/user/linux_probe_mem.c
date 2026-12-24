@@ -487,6 +487,22 @@ static void test_brk(void) {
   long s = syscall(SYS_brk, b0);
   int shrank = (void *)s == b0;
   check(shrank, "brk shrink returns new break", s);
+  /* Shrink frees the pages: growing again must return fresh ZERO memory, as
+     on Linux (do_munmap above the new break; glibc's calloc assumes
+     MORECORE_CLEARS and skips memset on regrown sbrk space). */
+  long r2 = syscall(SYS_brk, (char *)b0 + 64 * 1024);
+  int regrow = (void *)r2 == (char *)b0 + 64 * 1024;
+  int zeroed = regrow;
+  if (regrow) {
+    for (int i = 0; i < 64 * 1024; i++)
+      if (((unsigned char *)b0)[i] != 0) {
+        zeroed = 0;
+        break;
+      }
+  }
+  check(regrow && zeroed, "brk shrink-regrow zero",
+        (long)((regrow << 1) | zeroed));
+  syscall(SYS_brk, b0);
   /* Asking for an address far outside the heap must NOT return -errno; Linux
      returns the unchanged break. */
   long bad = syscall(SYS_brk, (void *)0x10);
