@@ -1658,6 +1658,44 @@ static void reap_deliver_locked(struct process *grp) {
       pgp->sig_child_pid = grp->pid;
       pgp->sig_child_status = grp->exit_status;
       sig_wake_leader_locked(pgp, HO_SIGCHLD);
+      /* A compat parent parked in rt_sigsuspend (or another blocking park)
+         must be woken just like process_signal_directed() wakes it: Linux
+         delivers SIGCHLD through complete_signal(), which interrupts the
+         park and kicks the CPU.  This path bypassed process_signal_directed,
+         so a handled SIGCHLD stayed pending on the parent group and a
+         sigsuspend (GNU timeout's wait loop) slept until its own alarm --
+         every `timeout N cmd` returned 124 although the child had exited
+         cleanly. */
+      if (pgp->abi_flags & PROC_FLAG_LINUX_ABI) {
+        extern void linux_compat_signal_interrupt(struct process *)
+            __attribute__((weak));
+        extern int linux_compat_sig_member_wants(struct process *, int)
+            __attribute__((weak));
+        if (linux_compat_signal_interrupt) {
+          linux_compat_signal_interrupt(pgp);
+          if (linux_compat_sig_member_wants &&
+              (pgp->state == PROC_STATE_THREAD_DONE ||
+               !linux_compat_sig_member_wants(pgp, HO_SIGCHLD))) {
+            for (int i = 1; i < MAX_PROCESSES; i++) {
+              struct process *m = &proc_table[i];
+              if (m == pgp || m->tgid != pgp->pid || !m->is_thread)
+                continue;
+              if (m->state == PROC_STATE_FREE ||
+                  m->state == PROC_STATE_EXITED ||
+                  m->state == PROC_STATE_THREAD_DONE)
+                continue;
+              if (!linux_compat_sig_member_wants(m, HO_SIGCHLD))
+                continue;
+              linux_compat_signal_interrupt(m);
+              sched_kick_pid_cpu(m->pid);
+              break;
+            }
+          } else {
+            sched_kick_pid_cpu(pgp->pid);
+          }
+          sched_wake_idle_cpu();
+        }
+      }
     }
   }
 }
