@@ -126,6 +126,15 @@
     leftovers (Valve reg keys, lsteamclient files) — no change.  Wine source: wbemprox `fill_volume`
     (Win32_Volume) enumerates via FindFirstVolumeW/FindNextVolumeW → mountmgr QUERY_POINTS →
     GetVolumePathNamesForVolumeNameW (get_volume_driveletter); the stall is in that WMI volume path.
+  - Round 10 (2026-12-24 05:17-05:24Z, `evidence/games/1903340/20261224T052408Z`): same NVK +
+    new-kernel runner **with `WINEDEBUG=+wbemprox`** → WMI completes (MSFT_DiskToPartition +
+    MSFT_PhysicalDisk, 2 rows), game proceeds on NVK (vkd3d-proton pipelines, `vk_samples_from_dxgi_
+    sample_desc Unhandled sample count 0`, pipeline cache flushes, mmdevapi stub, …) then **crashes
+    with the identical signature**: Sentry minidump 78dc0703-…dmp (396,772,912 B) `rip 0x1461ec5da`,
+    `rax 0`, `r12 0x119c574a00`, `rcx/r13=r12+0xD8`, `rsp 0x7ffffec7ea70`, `rbp 0x7ffffec7eb70`.
+    => GPU (NVK on RTX 6000 Ada) + merged kernel fixes do not change the +0x61ec5da crash; the
+    round-9 WMI stall (GetNames/get_properties/fill_volume) is timing/ordering dependent (round-6/10
+    with +wbemprox complete) and not the crash cause.
 - Next: (a) validate the SteamAPI-absent hypothesis with a stable Steam client (e.g. on VM 214
   where Steam runs) and re-test; (b) compare with a known-good Proton/vkd3d-proton run / Wine
   version;  (c) symbolise `+0x61ec5da` (PDB) to name the engine object whose +0x138 member is null (still
