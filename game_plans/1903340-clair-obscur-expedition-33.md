@@ -135,6 +135,14 @@
     => GPU (NVK on RTX 6000 Ada) + merged kernel fixes do not change the +0x61ec5da crash; the
     round-9 WMI stall (GetNames/get_properties/fill_volume) is timing/ordering dependent (round-6/10
     with +wbemprox complete) and not the crash cause.
+  - Round 10b (05:25-05:29Z): tried bringing up the live Steam client on the GPU (NVK/zink,
+    `-skipinitialbootstrap -noverifyfiles -silent -cef-disable-gpu …`): webhelper bootstrap ran
+    (ReexecToLauncher steamrt3 → pressure-vessel; "X11 socket /tmp/.X11-unix/X0 does not exist …
+    abstract socket"; then `Steam is already running, exiting` from an orphan `child-update-ui`
+    holding the pipe).  Killed orphan, relaunched → new `child-update-ui` again, no new
+    steamui_login.txt lines.  Not yet at a Steam logon; next: proper verify/relaunch sequence
+    (or HZD's LD_PRELOAD steamclient patch) and, if needed, a rebuilt XHOBBY.BIN with the
+    depth-32 ARGB visual (3892c96d) since the guest rootfs (from the VM 214 image) predates it.
 - Next: (a) validate the SteamAPI-absent hypothesis with a stable Steam client (e.g. on VM 214
   where Steam runs) and re-test; (b) compare with a known-good Proton/vkd3d-proton run / Wine
   version;  (c) symbolise `+0x61ec5da` (PDB) to name the engine object whose +0x138 member is null (still
