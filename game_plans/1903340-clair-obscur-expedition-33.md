@@ -160,6 +160,20 @@
     killed `child-update-ui` did not catch the child (no kill matched; window too short).  No
     `Using update UI: sdl` from child-update-ui in any run today; `/proc/<pid>/syscall` and ptrace
     are not available in HobbyOS so the stuck child cannot be inspected further.
+  - Round 11 (17:15-17:30Z): kernel bisect by hand: restored the old kernel (/boot/boot/hobbyos.elf
+    ← .prev sha 380478bc, new saved .new876a) + reset → Steam `child-update-ui` works
+    (`Using update UI: sdl`, `Create window`, `Show window`, `Destroy window`, `Shutdown`) and the
+    bootstrap completes: `Verifying…` → `ReexecSteamLinux` → `SetLoginState: WaitingForNetwork` →
+    `WaitingForServerResponse` → `WaitingForLibraryReady`, then the known post-login crash
+    (`std::bad_function_call`, `CCrossProcessPipe::BWrite 32 (Broken pipe)`, `steamclient.cpp (892)`,
+    `ReexecSteamLinux: exiting`).  **So merged kernel 876a363a breaks the Steam client bootstrap**
+    (`child-update-ui` never reaches `Using update UI: sdl`; the pressure-vessel instance exits
+    `Steam is already running`), while old kernel 380478bc works — a kernel regression to report.
+    During this run Steam self-updated: client version now **1797911173** (was 1797451042),
+    `steamclient.so` rewritten 17:23-17:25; HZD's `fix.so` byte offset
+    (steamclient.so+0x14ff653 0x2f→0x20) no longer matches the new file (bytes there:
+    steamrt64 `00 00 00 00 48 c7 44 24`, linux64 `1d 48 83 7c 24 10 00 74`) and fix.so logged
+    nothing → preload patch must be re-derived for the updated client.
 - Next: (a) validate the SteamAPI-absent hypothesis with a stable Steam client (e.g. on VM 214
   where Steam runs) and re-test; (b) compare with a known-good Proton/vkd3d-proton run / Wine
   version;  (c) symbolise `+0x61ec5da` (PDB) to name the engine object whose +0x138 member is null (still
