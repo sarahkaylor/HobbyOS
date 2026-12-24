@@ -1354,6 +1354,7 @@ static int l_ia32_sendmsg_recvmsg(struct process *p, struct trap_frame *tf,
       }
       int r = file_sendmsg32_unix(p, fd, kiov, (int)mh.msg_iovlen, clen ? ctrl : 0,
                                   clen, flags);
+      if (r == -2) return l_ia32_park(p, tf);
       return l_ia32_ret(tf, r);
     }
     uint8_t ctrl[K_IPC_CTRL_MAX];
@@ -1363,6 +1364,7 @@ static int l_ia32_sendmsg_recvmsg(struct process *p, struct trap_frame *tf,
     int32_t mflags = 0;
     int r = file_recvmsg32_unix(p, fd, kiov, (int)mh.msg_iovlen, ctrl, &olen,
                                 ctrl_cap, &mflags, flags);
+    if (r == -2) return l_ia32_park(p, tf);
     if (r >= 0) {
       if (olen > 0 && mh.msg_control) {
         if (l_copy_to_user(p, mh.msg_control, ctrl, olen) != 0)
