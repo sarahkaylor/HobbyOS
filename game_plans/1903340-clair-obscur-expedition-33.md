@@ -151,6 +151,15 @@
     `~/.steam/steam.pipe` fd), that child never logs `Using update UI: sdl` (Dec-21 good runs do),
     and the pressure-vessel re-exec instance exits `Steam is already running, exiting`.  X display is
     healthy (xdpyinfo OK; XHOBBY.BIN + ICEWM.BIN running).  No Steam logon yet.
+  - Round 10d (17:08-17:12Z): also launched via `/usr/local/bin/hobbyos-launch-steam` (setpriv path)
+    — same result.  Console log shows the full healthy bootstrap: `Startup - updater built …`,
+    `Verifying installation… / Verifying file sizes only`, `Verification complete`,
+    `ReexecToLauncher`, `Shutdown`, `ReexecSteamLinux: re-launching steam in SteamRT runtime`, then
+    the pressure-vessel instance prints `Steam is already running, exiting` (the re-exec exits ~13 s
+    after start).  A race script that watched for the `ReexecSteamLinux: re-launching` line and
+    killed `child-update-ui` did not catch the child (no kill matched; window too short).  No
+    `Using update UI: sdl` from child-update-ui in any run today; `/proc/<pid>/syscall` and ptrace
+    are not available in HobbyOS so the stuck child cannot be inspected further.
 - Next: (a) validate the SteamAPI-absent hypothesis with a stable Steam client (e.g. on VM 214
   where Steam runs) and re-test; (b) compare with a known-good Proton/vkd3d-proton run / Wine
   version;  (c) symbolise `+0x61ec5da` (PDB) to name the engine object whose +0x138 member is null (still
