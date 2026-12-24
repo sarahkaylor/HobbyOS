@@ -55,8 +55,13 @@ extern uint64_t hb_clock_realtime_ms(void);
  * (kernel VA == PA); C1-mmu's phys_to_virt() replaces this one macro. */
 #define T_KVA(pa) ((uint8_t *)phys_to_virt(pa)) /* P1: the direct map (frames may be above 8 GiB) */
 
-#define TMPFS_MAX_NODES 8192
-#define TMPFS_HASH 2048
+/* 8192 nodes was too small for /tmp: Steam pressure-vessel leaves hundreds of
+ * files per run in /tmp/.mntns_*, and the shared /tmp,/dev/shm,/run pool hit
+ * ENOSPC after ~47 runs even with free RAM.  65536 nodes (~10 MiB, one
+ * contiguous frame run at first use) gives tmpfs a reasonable Linux-like
+ * inode budget without a dynamic allocator. */
+#define TMPFS_MAX_NODES 65536
+#define TMPFS_HASH 16384
 #define TNAME_INLINE 56
 #define TNAME_MAX 255
 #define TLINK_MAX (FRAME_SIZE - 1)
