@@ -8347,8 +8347,14 @@ static int vm_reclaim_pages_skip(uint64_t target_frames, int allow_io,
       vm_reclaim_unlock();
       if (sw > 0)
         reclaimed += (uint64_t)sw;
-    } else if (frame_bitmap_free_count() > 0) {
-      return 1; /* peer reclaimer already freed frames */
+    } else {
+      /* Another CPU owns vm_reclaim_busy and is actively reclaiming (possibly
+         swap-out while ageing a large address space).  Do NOT fall through to
+         the OOM killer here: a concurrent faulting process used to kill a
+         large unrelated process (e.g. a game compiling shaders) while swap-out
+         was still in flight.  Report progress so the fault path retries after
+         the peer finishes or frees frames. */
+      return 1;
     }
   }
   if (reclaimed > 0 || frame_bitmap_free_count() > 0)
