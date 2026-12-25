@@ -36,6 +36,7 @@
  * mapping named steamclient.so (it is loaded after the constructor runs) and
  * patches once.  Log: $STEAMCLIENT_PATCH_LOG (default /tmp/steamclient_patch.log).
  */
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
