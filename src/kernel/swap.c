@@ -3,8 +3,9 @@
  *
  * Contract: src/include/swap.h.
  * Freestanding, strictly byte-wise header parsing, zero FP/SIMD, tiny .bss
- * (< 4 KiB; slot/extent tables allocated from frame pool at swap_on and freed
- * at swap_off).  Compiles identically for ARM64, x86_64, and HOST_TEST.
+ * (page-pointer tables only; the slot/extent metadata pages themselves are
+ * allocated from the frame pool at swap_on and freed at swap_off).
+ * Compiles identically for ARM64, x86_64, and HOST_TEST.
  */
 
 #include "swap.h"
@@ -121,6 +122,20 @@ static void sw_log_line(const char *tag, uint32_t slots, uint32_t extents) {
 #define SWAP_MAX_EXTENTS       4096u
 #define SWAP_EXTENT_PAGES      ((SWAP_MAX_EXTENTS * 16u + SWAP_PAGE_SIZE - 1u) / SWAP_PAGE_SIZE)
 
+/* Metadata is paged (one 4 KiB frame per page, never a large contiguous
+ * allocation) so a 32 GiB swap area's ~17 MiB of bitmap + 16-bit refcounts
+ * still activates on a fragmented pool.  The page-pointer tables live in .bss
+ * (~34 KiB at SWAP_MAX_SLOTS). */
+#define SW_REF_SLOTS_PER_PAGE  (SWAP_PAGE_SIZE / 2u)
+#define SW_BMP_WORDS_PER_PAGE  (SWAP_PAGE_SIZE / 8u)
+#define SW_REF_MAX_PAGES \
+  ((SWAP_MAX_SLOTS + 1u + SW_REF_SLOTS_PER_PAGE - 1u) / SW_REF_SLOTS_PER_PAGE)
+#define SW_BMP_MAX_WORDS   (((SWAP_MAX_SLOTS + 1u) + 63u) / 64u)
+#define SW_BMP_MAX_PAGES \
+  ((SW_BMP_MAX_WORDS + SW_BMP_WORDS_PER_PAGE - 1u) / SW_BMP_WORDS_PER_PAGE)
+static uint64_t sw_ref_page_pa[SW_REF_MAX_PAGES];
+static uint64_t sw_bmp_page_pa[SW_BMP_MAX_PAGES];
+
 struct swap_extent {
   uint32_t first_slot; /* 1-based first slot covered by this extent */
   uint32_t num_slots;  /* number of contiguous 4 KiB pages in this extent */
@@ -155,10 +170,8 @@ static struct {
   int      extents_pages;
   struct swap_extent *extents;
 
-  uint64_t meta_pa;
-  int      meta_pages;
-  uint16_t *refcnt;  /* [total_slots + 1], indexed by 1..total_slots */
-  uint64_t *bitmap;  /* [bitmap_words], 1 = allocated/reserved, 0 = free */
+  uint32_t ref_pages_n;
+  uint32_t bmp_pages_n;
 
 #ifndef HOST_TEST
   struct vfs_mount *pinned_mnt;
@@ -190,6 +203,61 @@ static void sw_wr32(uint8_t *p, uint32_t v) {
 static void sw_zero(void *dst, size_t n) {
   volatile uint8_t *p = (volatile uint8_t *)dst;
   for (size_t i = 0; i < n; i++) p[i] = 0;
+}
+
+/* Paged metadata accessors (callers hold meta_lock or the ctl_lock during
+ * activation).  Bitmap words are stored 512 per 4 KiB page; refcounts 2048
+ * uint16_t per page. */
+static inline uint64_t *sw_bmp_word_ptr(uint32_t wi) {
+  uint64_t *base = (uint64_t *)sw_phys_to_virt(
+      sw_bmp_page_pa[wi / SW_BMP_WORDS_PER_PAGE]);
+  return &base[wi % SW_BMP_WORDS_PER_PAGE];
+}
+static inline uint16_t *sw_ref_slot_ptr(uint32_t slot) {
+  uint16_t *base = (uint16_t *)sw_phys_to_virt(
+      sw_ref_page_pa[slot / SW_REF_SLOTS_PER_PAGE]);
+  return &base[slot % SW_REF_SLOTS_PER_PAGE];
+}
+
+static void swap_meta_free_pages(uint32_t ref_pages, uint32_t bmp_pages) {
+  for (uint32_t i = 0; i < ref_pages; i++) {
+    if (sw_ref_page_pa[i]) sw_free_pages(sw_ref_page_pa[i], 1);
+    sw_ref_page_pa[i] = 0;
+  }
+  for (uint32_t i = 0; i < bmp_pages; i++) {
+    if (sw_bmp_page_pa[i]) sw_free_pages(sw_bmp_page_pa[i], 1);
+    sw_bmp_page_pa[i] = 0;
+  }
+}
+
+static int swap_meta_alloc_pages(uint32_t total_slots, uint32_t bitmap_words,
+                                 uint32_t *ref_pages_out,
+                                 uint32_t *bmp_pages_out) {
+  uint32_t ref_pages =
+      (total_slots + 1u + SW_REF_SLOTS_PER_PAGE - 1u) / SW_REF_SLOTS_PER_PAGE;
+  uint32_t bmp_pages =
+      (bitmap_words + SW_BMP_WORDS_PER_PAGE - 1u) / SW_BMP_WORDS_PER_PAGE;
+  if (ref_pages > SW_REF_MAX_PAGES || bmp_pages > SW_BMP_MAX_PAGES)
+    return -EFBIG;
+  for (uint32_t i = 0; i < ref_pages; i++) {
+    uint64_t pa = sw_alloc_pages(1);
+    if (!pa) {
+      swap_meta_free_pages(i, 0);
+      return -ENOMEM;
+    }
+    sw_ref_page_pa[i] = pa;
+  }
+  for (uint32_t i = 0; i < bmp_pages; i++) {
+    uint64_t pa = sw_alloc_pages(1);
+    if (!pa) {
+      swap_meta_free_pages(ref_pages, i);
+      return -ENOMEM;
+    }
+    sw_bmp_page_pa[i] = pa;
+  }
+  *ref_pages_out = ref_pages;
+  *bmp_pages_out = bmp_pages;
+  return 0;
 }
 
 static void swap_format_header_page(uint8_t *page, uint32_t total_slots) {
@@ -368,6 +436,7 @@ static int swap_activate_common(int dev_id, int has_custom,
                                 ) {
   if (avail_slots == 0 || num_extents == 0) return -EINVAL;
   if (avail_slots > SWAP_MAX_SLOTS) avail_slots = SWAP_MAX_SLOTS;
+  if (swap_is_active()) return -EBUSY;
 
   /* Allocate one temporary 4 KiB scratch page for header verify/format. */
   uint64_t hdr_pa = sw_alloc_pages(1);
@@ -394,25 +463,20 @@ static int swap_activate_common(int dev_id, int has_custom,
   sw_free_pages(hdr_pa, 1);
   if (rc != 0) return rc;
 
-  /* Allocate refcount array + free bitmap together in one contiguous block. */
+  /* Allocate the slot bitmap and 16-bit refcounts as individual 4 KiB pages. */
   uint32_t bitmap_words = (total_slots + 1u + 63u) / 64u;
-  uint64_t ref_bytes = ((uint64_t)(total_slots + 1u) * sizeof(uint16_t) + 7u) & ~7ull;
-  uint64_t bmp_bytes = (uint64_t)bitmap_words * sizeof(uint64_t);
-  uint64_t meta_bytes = ref_bytes + bmp_bytes;
-  int meta_pages = (int)((meta_bytes + SWAP_PAGE_SIZE - 1u) / SWAP_PAGE_SIZE);
-  uint64_t meta_pa = sw_alloc_pages(meta_pages);
-  if (!meta_pa) return -ENOMEM;
-
-  uint8_t *meta_base = (uint8_t *)sw_phys_to_virt(meta_pa);
-  uint16_t *refcnt = (uint16_t *)meta_base;
-  uint64_t *bitmap = (uint64_t *)(meta_base + ref_bytes);
+  uint32_t ref_pages = 0, bmp_pages = 0;
+  int mrc = swap_meta_alloc_pages(total_slots, bitmap_words,
+                                  &ref_pages, &bmp_pages);
+  if (mrc != 0) return mrc;
 
   /* Bit 0 is reserved (SWAP_SLOT_INVALID); trailing bits past total_slots
    * are marked 1 so word scan (~bitmap[w] != 0) never yields out-of-range. */
-  bitmap[0] |= 1ull;
+  *sw_bmp_word_ptr(0) |= 1ull;
   uint32_t rem = (total_slots + 1u) & 63u;
   if (rem != 0) {
-    bitmap[bitmap_words - 1u] |= (~0ull << rem);
+    uint32_t last_w = bitmap_words - 1u;
+    *sw_bmp_word_ptr(last_w) |= (~0ull << rem);
   }
 
 #ifndef HOST_TEST
@@ -439,7 +503,7 @@ static int swap_activate_common(int dev_id, int has_custom,
   uint64_t f = sw_spin_lock(&g_swap.meta_lock);
   if (g_swap.active) {
     sw_spin_unlock(&g_swap.meta_lock, f);
-    sw_free_pages(meta_pa, meta_pages);
+    swap_meta_free_pages(ref_pages, bmp_pages);
     return -EBUSY;
   }
   g_swap.dev_id = dev_id;
@@ -456,10 +520,8 @@ static int swap_activate_common(int dev_id, int has_custom,
   g_swap.extents_pages = extents_pages;
   g_swap.extents = extents;
   g_swap.num_extents = num_extents;
-  g_swap.meta_pa = meta_pa;
-  g_swap.meta_pages = meta_pages;
-  g_swap.refcnt = refcnt;
-  g_swap.bitmap = bitmap;
+  g_swap.ref_pages_n = ref_pages;
+  g_swap.bmp_pages_n = bmp_pages;
   g_swap.bitmap_words = bitmap_words;
   g_swap.total_slots = total_slots;
   g_swap.used_slots = 0;
@@ -637,8 +699,8 @@ int swap_off(void) {
   g_swap.draining = 1;
   uint64_t ext_pa = g_swap.extents_pa;
   int ext_pages = g_swap.extents_pages;
-  uint64_t meta_pa = g_swap.meta_pa;
-  int meta_pages = g_swap.meta_pages;
+  uint32_t ref_pages = g_swap.ref_pages_n;
+  uint32_t bmp_pages = g_swap.bmp_pages_n;
   uint32_t old_slots = g_swap.total_slots;
   uint32_t old_extents = g_swap.num_extents;
 #ifndef HOST_TEST
@@ -650,10 +712,8 @@ int swap_off(void) {
   g_swap.extents_pa = 0;
   g_swap.extents_pages = 0;
   g_swap.extents = 0;
-  g_swap.meta_pa = 0;
-  g_swap.meta_pages = 0;
-  g_swap.refcnt = 0;
-  g_swap.bitmap = 0;
+  g_swap.ref_pages_n = 0;
+  g_swap.bmp_pages_n = 0;
   g_swap.total_slots = 0;
   g_swap.used_slots = 0;
   g_swap.num_extents = 0;
@@ -665,8 +725,8 @@ int swap_off(void) {
   if (pmnt && pino)
     ext2v_unpin_file(pmnt, pino);
 #endif
-  sw_free_pages(meta_pa, meta_pages);
   sw_free_pages(ext_pa, ext_pages);
+  swap_meta_free_pages(ref_pages, bmp_pages);
 
   sw_log_line("deactivated", old_slots, old_extents);
   sw_ctl_unlock(&g_swap.ctl_lock);
@@ -845,13 +905,14 @@ uint32_t swap_alloc_slot(void) {
   for (uint32_t step = 0; step < nw; step++) {
     uint32_t wi = start + step;
     if (wi >= nw) wi -= nw;
-    uint64_t w = g_swap.bitmap[wi];
+    uint64_t *wp = sw_bmp_word_ptr(wi);
+    uint64_t w = *wp;
     if (w != ~0ull) {
       uint32_t bit = (uint32_t)__builtin_ctzll(~w);
       uint32_t slot = (wi << 6) + bit;
       if (slot >= 1u && slot <= g_swap.total_slots) {
-        g_swap.bitmap[wi] = w | (1ull << bit);
-        g_swap.refcnt[slot] = 1u;
+        *wp = w | (1ull << bit);
+        *sw_ref_slot_ptr(slot) = 1u;
         g_swap.used_slots++;
         g_swap.alloc_cursor = wi;
         chosen = slot;
@@ -872,15 +933,20 @@ int swap_slot_dup(uint32_t slot) {
       slot == SWAP_SLOT_INVALID)
     return -EINVAL;
   uint64_t f = sw_spin_lock(&g_swap.meta_lock);
-  if (!g_swap.active || slot > g_swap.total_slots || g_swap.refcnt[slot] == 0) {
+  if (!g_swap.active || slot > g_swap.total_slots) {
     sw_spin_unlock(&g_swap.meta_lock, f);
     return -EINVAL;
   }
-  if (g_swap.refcnt[slot] == 0xFFFFu) {
+  uint16_t *rc = sw_ref_slot_ptr(slot);
+  if (*rc == 0) {
+    sw_spin_unlock(&g_swap.meta_lock, f);
+    return -EINVAL;
+  }
+  if (*rc == 0xFFFFu) {
     sw_spin_unlock(&g_swap.meta_lock, f);
     return -ERANGE;
   }
-  g_swap.refcnt[slot]++;
+  (*rc)++;
   sw_spin_unlock(&g_swap.meta_lock, f);
   return 0;
 }
@@ -890,14 +956,17 @@ void swap_free_slot(uint32_t slot) {
       slot == SWAP_SLOT_INVALID)
     return;
   uint64_t f = sw_spin_lock(&g_swap.meta_lock);
-  if (g_swap.active && slot <= g_swap.total_slots && g_swap.refcnt[slot] > 0) {
-    g_swap.refcnt[slot]--;
-    if (g_swap.refcnt[slot] == 0) {
-      uint32_t wi = slot >> 6;
-      uint32_t bit = slot & 63u;
-      g_swap.bitmap[wi] &= ~(1ull << bit);
-      if (g_swap.used_slots > 0) g_swap.used_slots--;
-      if (wi < g_swap.alloc_cursor) g_swap.alloc_cursor = wi;
+  if (g_swap.active && slot <= g_swap.total_slots) {
+    uint16_t *rc = sw_ref_slot_ptr(slot);
+    if (*rc > 0) {
+      (*rc)--;
+      if (*rc == 0) {
+        uint32_t wi = slot >> 6;
+        uint32_t bit = slot & 63u;
+        *sw_bmp_word_ptr(wi) &= ~(1ull << bit);
+        if (g_swap.used_slots > 0) g_swap.used_slots--;
+        if (wi < g_swap.alloc_cursor) g_swap.alloc_cursor = wi;
+      }
     }
   }
   sw_spin_unlock(&g_swap.meta_lock, f);
@@ -914,7 +983,7 @@ uint32_t swap_slot_refcount(uint32_t slot) {
     return 0;
   uint64_t f = sw_spin_lock(&g_swap.meta_lock);
   uint32_t rc = (g_swap.active && slot <= g_swap.total_slots)
-                    ? (uint32_t)g_swap.refcnt[slot]
+                    ? (uint32_t)*sw_ref_slot_ptr(slot)
                     : 0u;
   sw_spin_unlock(&g_swap.meta_lock, f);
   return rc;
@@ -939,7 +1008,7 @@ static int swap_io_page(uint32_t slot, uint64_t phys_addr, int is_write) {
     sw_spin_unlock(&g_swap.meta_lock, f);
     return -ENODEV;
   }
-  if (slot > g_swap.total_slots || g_swap.refcnt[slot] == 0) {
+  if (slot > g_swap.total_slots || *sw_ref_slot_ptr(slot) == 0) {
     sw_spin_unlock(&g_swap.meta_lock, f);
     return -EINVAL;
   }

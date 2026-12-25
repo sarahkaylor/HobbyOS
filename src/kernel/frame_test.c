@@ -5,6 +5,7 @@
 
 extern void uart_puts(const char *s);
 extern void uart_print_hex(uint64_t val);
+extern uint64_t frame_ram_probe(uint64_t phys);
 
 /* Expected pool sizes (design section 2.1).  ARM: [0x70000000,
    0x240000000); x64: [0x20000000, 0x70000000) + [0x100000000,
@@ -54,8 +55,12 @@ static void test_frame_alloc_free_delta(void) {
   EXPECT_EQ((f != 0), 1);
   EXPECT_EQ((f & (FRAME_SIZE - 1)), 0);
   /* In-pool: between the lowest possible base (0x20000000 x64) and the
-     highest possible top (0x240000000 ARM). */
+     direct-map ceiling on both arches. */
+#ifdef __x86_64__
+  EXPECT_EQ((f >= 0x20000000ULL && f < DMAP_RAM_MAX), 1);
+#else
   EXPECT_EQ((f >= 0x20000000ULL && f < 0x240000000ULL), 1);
+#endif
   EXPECT_EQ(frame_free_count(), free0 - 1);
   EXPECT_EQ(frame_used_count() >= 1, 1);
 
@@ -266,7 +271,11 @@ static void test_frame_image_reserved(void) {
   int wrapped = 0;
   int inside = 0;
   int iters = 0;
-  while (iters++ < 12000) {
+  /* Enough steps to walk the whole pool and wrap once: on a 128 GiB guest
+   * the pool is ~133 GiB, >12000 runs of 8 MiB. */
+  int max_iters = frame_total_count() / RUN + 4096;
+  if (max_iters < 12000) max_iters = 12000;
+  while (iters++ < max_iters) {
     uint64_t b = frame_alloc_contig(RUN);
     if (!b)
       break;
@@ -288,6 +297,15 @@ static void test_frame_image_reserved(void) {
     for (int j = 0; j < RUN; j++)
       frame_free(last + (uint64_t)j * FRAME_SIZE);
   }
+  /* Above 64 GiB the frame really was handed out by the allocator and must
+   * be reachable through the direct map (write/read-back probe). */
+#ifdef __x86_64__
+  int hi_probe = 1;
+  if (seen_high >= 0x1000000000ULL)
+    hi_probe = (int)frame_ram_probe(seen_high);
+#else
+  int hi_probe = 1;
+#endif
 
   /* The single-frame path shares the bitmap scan; singles after the
      walk (post-wrap hint, so they land low) must not land inside the
@@ -331,6 +349,10 @@ static void test_frame_image_reserved(void) {
   EXPECT_EQ((seen_high + 2 * (uint64_t)RUN * FRAME_SIZE > frontier), 1);
   EXPECT_EQ(wrapped, 1);
   EXPECT_EQ(singles_ok, 1);
+#ifdef __x86_64__
+  if (seen_high >= 0x1000000000ULL)
+    EXPECT_EQ(hi_probe, 1);
+#endif
   EXPECT_EQ(frame_free_count(), frame_total_count() - used0);
 }
 
@@ -368,6 +390,36 @@ static void test_frame_pool_is_ram_only(void) {
   EXPECT_EQ(frame_is_alloced(0x81000000ULL), 0);
 #endif
   EXPECT_EQ(frame_hole_allocs(), 0);
+}
+
+/* The direct map must cover a 128 GiB machine's RAM: DMAP_RAM_MAX has room
+ * for the >128 GiB physical top, and on a guest actually booted with that
+ * much RAM the last in-pool frame reads/writes through phys_to_virt. */
+static void test_frame_high_ram_direct_map(void) {
+  tests_run++;
+  uart_puts("  Running test_frame_high_ram_direct_map...\n");
+#ifdef __x86_64__
+  EXPECT_EQ((DMAP_RAM_MAX >= 0x2000000000ULL), 1);
+  uint64_t top = 0;
+  for (int e = 0; ; e++) {
+    uint64_t lo, hi;
+    if (frame_extent_bounds(e, &lo, &hi) != 0) break;
+    if (hi > top) top = hi;
+  }
+  if (top > 0x1000000000ULL) {
+    uint64_t pa = top - FRAME_SIZE;
+    uart_puts("  [hiram] top=");
+    uart_print_hex(top);
+    uart_puts(" probe=");
+    print_int((int)frame_ram_probe(pa));
+    uart_puts("\n");
+    EXPECT_EQ(frame_phys_in_pool(pa), 1);
+    if (!frame_is_alloced(pa))
+      EXPECT_EQ((int)frame_ram_probe(pa), 1);
+  }
+#else
+  (void)0;
+#endif
 }
 
 static void test_frame_soft_limit(void) {
@@ -492,6 +544,7 @@ void frame_test_suite(void) {
   test_frame_parked_bitmap_and_unpark();
   test_frame_image_reserved();
   test_frame_pool_is_ram_only();
+  test_frame_high_ram_direct_map();
 }
 
 #endif // KERNEL_MODE_UNIT_TEST

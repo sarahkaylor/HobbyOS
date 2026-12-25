@@ -839,10 +839,12 @@ int tui_partition_editor(int step, int total, const char *step_title,
 
   for (;;) {
     uint32_t esp_mb = guided ? (disk_mb >= 512 ? 64u : 32u) : parse_u32(esp_buf, 64u);
-    uint32_t swap_mb = cfg->use_swap_partition
-                           ? (guided ? (disk_mb >= 1024 ? 128u : 64u)
-                                     : parse_u32(swap_buf, 64u))
-                           : 0u;
+    uint32_t swap_mb = guided
+                           ? (cfg->use_swap_partition
+                                  ? (disk_mb >= 1024 ? 128u : 64u)
+                                  : 256u)
+                           : parse_u32(swap_buf,
+                                       cfg->use_swap_partition ? 64u : 256u);
     uint32_t avail_root = (disk_mb > (uint64_t)esp_mb + (uint64_t)swap_mb + 4u)
                               ? (uint32_t)(disk_mb - esp_mb - swap_mb - 2u)
                               : 0u;
@@ -898,14 +900,14 @@ int tui_partition_editor(int step, int total, const char *step_title,
     print_clipped(py + 4, px + 4, pw - 8,
                   pair_attr(TUI_PAIR_TITLE, A_BOLD, A_BOLD), bar);
     char legend[128];
-    if (swap_mb > 0) {
+    if (cfg->use_swap_partition && swap_mb > 0) {
       snprintf(legend, sizeof(legend),
                "Layout: [E] ESP %u MiB (FAT) | [R] Root %u MiB (ext4) | [S] Swap %u MiB",
                esp_mb, eff_root, swap_mb);
     } else {
       snprintf(legend, sizeof(legend),
-               "Layout: [E] ESP %u MiB (FAT) | [R] Root %u MiB (ext4) | Swapfile on root",
-               esp_mb, eff_root);
+               "Layout: [E] ESP %u MiB (FAT) | [R] Root %u MiB (ext4) | Swapfile %u MiB on root",
+               esp_mb, eff_root, swap_mb);
     }
     print_clipped(py + 5, px + 4, pw - 8, pa, legend);
 
@@ -964,7 +966,7 @@ int tui_partition_editor(int step, int total, const char *step_title,
     }
 
     /* Row 4: Swap */
-    int swp_dis = guided || !cfg->use_swap_partition;
+    int swp_dis = guided;
     print_clipped(fy + 8, lx, 24,
                   swp_dis ? pair_attr(TUI_PAIR_MUTED, A_DIM, A_DIM)
                           : (focus == 4 ? pair_attr(TUI_PAIR_TITLE, A_BOLD, A_BOLD) : pa),
@@ -1018,7 +1020,7 @@ int tui_partition_editor(int step, int total, const char *step_title,
       }
     } else if (focus >= 2 && focus <= 4) {
       char *target = (focus == 2) ? esp_buf : (focus == 3 ? root_buf : swap_buf);
-      int disabled = guided || (focus == 4 && !cfg->use_swap_partition);
+      int disabled = guided;
       if (ch == '\n' || ch == '\r' || ch == KEY_ENTER) {
         focus++;
       } else if (!disabled) {
@@ -1041,6 +1043,11 @@ int tui_partition_editor(int step, int total, const char *step_title,
         if (esp_mb < 16) {
           tui_message_modal("Invalid ESP Size",
                             "EFI System Partition must be at least 16 MiB.", 1);
+          continue;
+        }
+        if (swap_mb > INSTALL_SWAP_MAX_MB) {
+          tui_message_modal("Invalid Swap Size",
+                            "Swap size cannot exceed 32768 MiB (32 GiB).", 1);
           continue;
         }
         if ((uint64_t)esp_mb + (uint64_t)swap_mb + 16ULL > disk_mb) {

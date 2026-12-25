@@ -26,6 +26,9 @@ SECTOR_SIZE = 512
 SWAP_VERSION = 1
 SWAP_MAGIC = b"SWAPSPACE2"
 GPT_ENTRY_SZ = 128
+# HobbyOS supports up to 32 GiB swap areas (8,388,608 4 KiB usable slots).
+MAX_SWAP_MB = 32768
+MAX_SWAP_BYTES = MAX_SWAP_MB * 1024 * 1024
 
 
 def make_swap_header(total_pages: int, label: str = "") -> bytes:
@@ -51,6 +54,10 @@ def write_swap_image(out_path: str, size_bytes: int, label: str = "") -> int:
     """
     if size_bytes < 2 * PAGE_SIZE or (size_bytes % PAGE_SIZE) != 0:
         raise ValueError("size must be a multiple of 4096 bytes and >= 8192")
+    if size_bytes > MAX_SWAP_BYTES:
+        raise ValueError(
+            f"swap area exceeds HobbyOS's {MAX_SWAP_MB} MiB (32 GiB) maximum"
+        )
     total_pages = size_bytes // PAGE_SIZE
     hdr = make_swap_header(total_pages, label=label)
 
@@ -228,9 +235,23 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     if args.size_mb is not None:
+        if args.size_mb > MAX_SWAP_MB:
+            print(
+                f"mkswapfile: --size-mb exceeds the {MAX_SWAP_MB} MiB "
+                "(32 GiB) HobbyOS swap maximum",
+                file=sys.stderr,
+            )
+            return 2
         size_bytes = args.size_mb * 1024 * 1024
     else:
         size_bytes = args.size_kb * 1024
+    if size_bytes > MAX_SWAP_BYTES:
+        print(
+            f"mkswapfile: swap size exceeds the {MAX_SWAP_MB} MiB "
+            "(32 GiB) HobbyOS swap maximum",
+            file=sys.stderr,
+        )
+        return 2
 
     if args.out:
         slots = write_swap_image(args.out, size_bytes, label=args.label)

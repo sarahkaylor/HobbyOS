@@ -41,8 +41,11 @@
 #define IOREMAP_BASE 0xffff808000000000ULL
 #define IOREMAP_SIZE 0x0000008000000000ULL
 #define IOREMAP_PML4_IDX 257
-/* RAM the direct map can cover (static PDs; 64 GiB of pool at most). */
-#define DMAP_RAM_MAX 0x1000000000ULL
+/* RAM the direct map can cover (static PDs).  144 GiB: a 128 GiB machine
+ * puts its top RAM above 128 GiB (QEMU q35 starts high RAM at 4 GiB and
+ * leaves the 2-4 GiB PCI hole below it), so leave 16 GiB of headroom for
+ * that hole + reserved ranges. */
+#define DMAP_RAM_MAX 0x2400000000ULL
 
 /* K0 (docs/cp-address-space.md section 3.1): the kernel image keeps its
  * 1:1 low address; F1's compat layout leaves [KIMG_BASE, CP_KHOLE_HI) as a

@@ -609,6 +609,10 @@ int install_validate_config(const install_config_t *cfg,
     set_err(err_buf, err_sz, "ESP size must be between 32 and 1024 MiB");
     return -1;
   }
+  if (cfg->swap_mb > INSTALL_SWAP_MAX_MB) {
+    set_err(err_buf, err_sz, "Swap size cannot exceed 32768 MiB (32 GiB)");
+    return -1;
+  }
   if (strcmp(cfg->arch, "x86_64") != 0 && strcmp(cfg->arch, "aarch64") != 0) {
     set_err(err_buf, err_sz, "Architecture must be 'x86_64' or 'aarch64'");
     return -1;
@@ -1052,7 +1056,8 @@ static int create_ext2_swapfile(struct ext2_fs *fs, uint32_t swap_mb,
   if (swap_mb == 0) return 0;
   uint64_t total_pages = (uint64_t)swap_mb * 256ULL; /* 256 * 4KiB = 1 MiB */
   if (total_pages < 2ULL) return 0;
-  if (total_pages > 65537ULL) total_pages = 65537ULL;
+  uint64_t max_pages = (uint64_t)INSTALL_SWAP_MAX_MB * 256ULL;
+  if (total_pages > max_pages) total_pages = max_pages;
 
   struct ext2_statfs sfs;
   if (ext2_statfs(fs, &sfs) == 0) {

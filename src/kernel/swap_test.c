@@ -382,11 +382,100 @@ static void test_swap_partition_probe(void) {
     frame_free(pa + (uint64_t)i * SWAP_PAGE_SIZE);
 }
 
+struct sw_big_dev {
+  uint64_t base_lba;
+  uint64_t data_lba;
+  uint8_t *hdr;
+  uint8_t *page;
+};
+
+static int sw_big_read(void *ctx, uint64_t lba, void *buf) {
+  struct sw_big_dev *d = (struct sw_big_dev *)ctx;
+  uint8_t *dst = (uint8_t *)buf;
+  const uint8_t *src = 0;
+  if (lba == d->base_lba) src = d->hdr;
+  else if (lba == d->data_lba) src = d->page;
+  if (!src) {
+    for (uint32_t i = 0; i < SWAP_PAGE_SIZE; i++) dst[i] = 0;
+    return 0;
+  }
+  for (uint32_t i = 0; i < SWAP_PAGE_SIZE; i++) dst[i] = src[i];
+  return 0;
+}
+
+static int sw_big_write(void *ctx, uint64_t lba, const void *buf) {
+  struct sw_big_dev *d = (struct sw_big_dev *)ctx;
+  uint8_t *dst = 0;
+  const uint8_t *src = (const uint8_t *)buf;
+  if (lba == d->base_lba) dst = d->hdr;
+  else if (lba == d->data_lba) dst = d->page;
+  if (!dst) return 0;
+  for (uint32_t i = 0; i < SWAP_PAGE_SIZE; i++) dst[i] = src[i];
+  return 0;
+}
+
+/* Activate the full 32 GiB slot range (8,388,608 slots) against a sparse
+ * mock device: proves the paged metadata allocation/free at max size works
+ * on the kernel frame pool and leaves no frames behind. */
+static void test_swap_max_area_sparse(void) {
+  tests_run++;
+  if (swap_is_active()) (void)swap_off();
+  uint64_t hdr_fr = frame_alloc();
+  uint64_t data_fr = frame_alloc();
+  uint64_t store_fr = frame_alloc();
+  ASSERT(hdr_fr != 0 && data_fr != 0 && store_fr != 0);
+  uint8_t *hdr = (uint8_t *)phys_to_virt(hdr_fr);
+  uint8_t *store = (uint8_t *)phys_to_virt(store_fr);
+  uint8_t *data = (uint8_t *)phys_to_virt(data_fr);
+  for (uint32_t i = 0; i < SWAP_PAGE_SIZE; i++) {
+    hdr[i] = 0;
+    store[i] = 0;
+    data[i] = 0;
+  }
+  struct sw_big_dev dev = {2048u, 0u, hdr, store};
+  struct swap_blk_ops ops = {&dev, sw_big_read, sw_big_write};
+  int free0 = frame_free_count();
+
+  EXPECT_EQ(swap_on_raw(SWAP_DEV_BOOT, dev.base_lba, SWAP_MAX_SLOTS + 1u,
+                        SWAP_ON_FORMAT, &ops), 0);
+  ASSERT(swap_is_active());
+  EXPECT_EQ((int)swap_total_slots(), (int)SWAP_MAX_SLOTS);
+  EXPECT_EQ((int)swap_free_slots(), (int)SWAP_MAX_SLOTS);
+
+  uint32_t s = swap_alloc_slot();
+  EXPECT_EQ((int)s, 1);
+  dev.data_lba = dev.base_lba + (uint64_t)s * SWAP_SECTORS_PER_PAGE;
+  for (uint32_t i = 0; i < SWAP_PAGE_SIZE; i++)
+    data[i] = (uint8_t)((i * 13u + 0x5Au) & 0xFFu);
+  EXPECT_EQ(swap_write_page(s, data_fr), 0);
+  {
+    int ok = 1;
+    for (uint32_t i = 0; i < SWAP_PAGE_SIZE; i++)
+      if (store[i] != (uint8_t)((i * 13u + 0x5Au) & 0xFFu)) ok = 0;
+    EXPECT_EQ(ok, 1);
+  }
+  for (uint32_t i = 0; i < SWAP_PAGE_SIZE; i++) data[i] = 0;
+  EXPECT_EQ(swap_read_page(s, data_fr), 0);
+  {
+    int ok = 1;
+    for (uint32_t i = 0; i < SWAP_PAGE_SIZE; i++)
+      if (data[i] != (uint8_t)((i * 13u + 0x5Au) & 0xFFu)) ok = 0;
+    EXPECT_EQ(ok, 1);
+  }
+  swap_free_slot(s);
+  EXPECT_EQ(swap_off(), 0);
+  EXPECT_EQ(frame_free_count(), free0);
+  frame_free(store_fr);
+  frame_free(hdr_fr);
+  frame_free(data_fr);
+}
+
 void swap_test_suite(void) {
   uart_puts("\n--- Running Swap Subsystem Tests ---\n");
   test_swap_inactive_and_mock();
   test_swap_disk_file_backing();
   test_swap_partition_probe();
+  test_swap_max_area_sparse();
 }
 
 #else

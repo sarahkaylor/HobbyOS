@@ -54,7 +54,7 @@ extern uint64_t timer_tsc_per_ms(void);
 #define PF_SETS 400
 #define PF_REP_US 10000
 #define PF_CHUNK_SHIFT 21                 /* 2 MiB */
-#define PF_CHUNK_WORDS 512                /* 64 GiB of guest physical */
+#define PF_CHUNK_WORDS 1152               /* 144 GiB of guest physical (DMAP_RAM_MAX) */
 
 enum { PFT_PF = 0, PFT_TMR, PFT_IPI, PFT_OTH, PFT_N };
 

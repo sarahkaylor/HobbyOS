@@ -33,7 +33,11 @@
  */
 
 #define SWAP_SLOT_INVALID      0u
-#define SWAP_MAX_SLOTS         65536u /* up to 256 MiB per swap area */
+/* Up to 32 GiB per swap area (8,388,608 4 KiB usable slots; a 32 GiB swap
+ * file/partition has one 4 KiB header page plus 8,388,607 usable slots).
+ * Slot IDs and the Linux v1 last_page field are 32-bit; the per-slot 16-bit
+ * refcounts and bitmap are held in frame-pool pages (about 17 MiB at max). */
+#define SWAP_MAX_SLOTS         8388608u
 #define SWAP_PAGE_SIZE         4096u
 #define SWAP_SECTORS_PER_PAGE  8u
 

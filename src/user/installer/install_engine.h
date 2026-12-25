@@ -4,6 +4,8 @@
 #include <stdint.h>
 
 #define INSTALL_MAX_DISKS 16
+/* Largest swap area HobbyOS can activate: 32 GiB (see SWAP_MAX_SLOTS). */
+#define INSTALL_SWAP_MAX_MB 32768u
 
 typedef struct install_disk_info {
   char dev_path[64];        /* e.g. "/dev/disk1" or host file path */
@@ -41,7 +43,7 @@ typedef struct install_config {
   char apt_url[128];        /* HobbyOS apt repository URL */
   uint32_t esp_mb;          /* default 64 (min 32, max 1024) */
   uint32_t root_mb;         /* 0 = use all remaining space after ESP + swap */
-  uint32_t swap_mb;         /* 0 = none, default 256 (or swapfile) */
+  uint32_t swap_mb;         /* 0 = none, default 256; max 32768 (32 GiB) */
   int  use_swap_partition;  /* 1 = dedicated GPT swap partition, 0 = swapfile */
   int  install_bios_limine; /* 1 = write Limine BIOS stages if present */
   int  dry_run;             /* 1 = simulate without modifying target_dev */

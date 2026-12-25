@@ -217,6 +217,21 @@ static void test_validation(const char *img_path) {
     }
   }
 
+  /* ---- Installer host tests: swap size limit & default ------------- */
+  {
+    install_config_t big = cfg;
+    big.swap_mb = 32769u;
+    CHECK(install_validate_config(&big, &disk, err, sizeof(err)) != 0,
+          "swap > 32768 MiB must be rejected");
+    install_config_t maxok = cfg;
+    maxok.swap_mb = 32768u;
+    maxok.use_swap_partition = 1;
+    install_disk_info_t huge = disk;
+    huge.sectors = 40000ULL * 2048ULL; /* enough for ESP + root + 32 GiB swap */
+    CHECK(install_validate_config(&maxok, &huge, err, sizeof(err)) == 0,
+          "32 GiB swap partition config rejected: %s", err);
+  }
+
   /* Invalid hostname */
   install_config_t bad = cfg;
   snprintf(bad.hostname, sizeof(bad.hostname), "-bad_host-");

@@ -240,7 +240,7 @@ uint64_t kmem_bad_va(uint64_t va, void *caller) {
  * phys_to_virt() into a hole faults.  frame.c builds its extents above 8 GiB
  * from kmem_ram_hi_range() -- exactly what was mapped here.
  * ------------------------------------------------------------------- */
-#define DMAP_HI_PDS ((int)((DMAP_RAM_MAX - 0x200000000ULL) >> 30)) /* 56 */
+#define DMAP_HI_PDS ((int)((DMAP_RAM_MAX - 0x200000000ULL) >> 30)) /* one 2 MiB-leaf PD per GiB above 8 */
 static uint64_t dmap_hi_pds[DMAP_HI_PDS][512] __attribute__((aligned(4096)));
 
 #define KMEM_MAP_MAX 64

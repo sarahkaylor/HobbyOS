@@ -444,6 +444,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--quiet", action="store_true", help="Suppress summary output")
     args = ap.parse_args(argv)
 
+    if args.swapfile_mb < 0 or args.swap_part_mb < 0:
+        print("mkdisk_ext2.py: swap sizes cannot be negative", file=sys.stderr)
+        return 1
+    if args.swapfile_mb > 32768 or args.swap_part_mb > 32768:
+        print(
+            "mkdisk_ext2.py: swap size exceeds HobbyOS's 32768 MiB (32 GiB) maximum",
+            file=sys.stderr,
+        )
+        return 1
     mkfs_fat = find_tool(["mkfs.fat", "mkdosfs"], [])
     mmd = find_tool(["mmd"], [])
     mcopy = find_tool(["mcopy"], [])
