@@ -642,6 +642,10 @@ struct process {
    * (GB-014) instead of the native chain.  Group anchor state (the leader
    * marks it; threads inherit from the anchor).  PROC_FLAG_LINUX_ABI = 1. */
   uint32_t abi_flags;
+  /* ia32 futex(2): 0 = 32-bit timespec (8 B, futex 240), 1 = 64-bit
+     timespec (16 B, futex_time64 422).  Set per call by the ia32 dispatch
+     so the shared futex path reads the right timeout layout. */
+  uint8_t l_futex_ts64;
   /* GB-014: the last user PC observed on a trap into the kernel. A PCB's saved
    * context is only written on a preemption/resume, so at exit it can still
    * read as the entry point even when the program ran thousands of

@@ -195,6 +195,22 @@ int l_timespec_to_us(struct process *p, uint64_t uts, int64_t *out_us) {
   return 0;
 }
 
+/* ia32 timespec: tv_sec and tv_nsec are 32-bit (8 bytes total).  Reading it
+   with the 64-bit l_timespec_to_us above takes tv_nsec<<32 as tv_sec and two
+   adjacent words as tv_nsec, so a 100 ms futex/sem timeout became a multi-day
+   wait (or EINVAL) on every 32-bit process. */
+int l_timespec32_to_us(struct process *p, uint64_t uts, int64_t *out_us) {
+  struct { int32_t s; int32_t ns; } ts32;
+  if (l_copy_from_user(p, &ts32, uts, sizeof ts32) != 0) return -EFAULT;
+  if (ts32.s < 0 || ts32.ns < 0 || ts32.ns >= 1000000000) return -EINVAL;
+  if (ts32.s > 9000000000) {
+    *out_us = 9000000000000000000LL;
+    return 0;
+  }
+  *out_us = (int64_t)ts32.s * 1000000LL + ((int64_t)ts32.ns + 999) / 1000;
+  return 0;
+}
+
 /* ---- l_tab_core --------------------------------------------------------- */
 
 /* Linux getpid() is the TGID, not the calling thread's tid.  In this kernel a
@@ -1354,6 +1370,7 @@ static int l_ia32_sendmsg_recvmsg(struct process *p, struct trap_frame *tf,
       }
       int r = file_sendmsg32_unix(p, fd, kiov, (int)mh.msg_iovlen, clen ? ctrl : 0,
                                   clen, flags);
+      if (r == -2) return l_ia32_park(p, tf);
       return l_ia32_ret(tf, r);
     }
     uint8_t ctrl[K_IPC_CTRL_MAX];
@@ -1363,6 +1380,7 @@ static int l_ia32_sendmsg_recvmsg(struct process *p, struct trap_frame *tf,
     int32_t mflags = 0;
     int r = file_recvmsg32_unix(p, fd, kiov, (int)mh.msg_iovlen, ctrl, &olen,
                                 ctrl_cap, &mflags, flags);
+    if (r == -2) return l_ia32_park(p, tf);
     if (r >= 0) {
       if (olen > 0 && mh.msg_control) {
         if (l_copy_to_user(p, mh.msg_control, ctrl, olen) != 0)
@@ -1864,7 +1882,11 @@ void linux_compat_ia32_dispatch(struct process *cur, struct trap_frame *tf) {
     linux_compat_ia32_get_robust_list(cur, tf);
     return;
   case L_IA32_SYS_futex:
+    cur->l_futex_ts64 = 0;
+    linux_compat_ia32_futex(cur, tf);
+    return;
   case L_IA32_SYS_futex_time64:
+    cur->l_futex_ts64 = 1;
     linux_compat_ia32_futex(cur, tf);
     return;
   case L_IA32_SYS_rt_sigaction:
