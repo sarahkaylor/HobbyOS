@@ -1,0 +1,25 @@
+# hobbyos-dxvk - DXGI / Direct3D 9-11 to Vulkan translation DLLs (x86_64 PE)
+# for HobbyOS Wine prefixes and the hobbyos-wine Steam compatibility tool.
+#
+# Stage upstream DLLs before running build.py (binaries are not committed to git):
+#   bash tools/steam/stage-dx-runtime.sh --from-cp-runtime third_party/cp-runtime/dl
+#   # or: bash tools/steam/stage-dx-runtime.sh --dxvk-dir /path/to/dxvk/x64
+#   python3 tools/pkg/build.py --arch amd64 --pkg hobbyos-dxvk --out-dir obj/pkg
+name = "hobbyos-dxvk"
+version = "3.2.1-1"
+arch = ["amd64"]
+component = "main"
+section = "libs"
+priority = "optional"
+depends = ["hobbyos-base (>= 1.0)", "hobbyos-wine (>= 11.0)"]
+description = """DXGI and Direct3D 9/10/11 to Vulkan translation layer (DXVK) for HobbyOS Wine
+ Installs x86_64 Windows PE dxgi.dll, d3d11.dll, d3d10core.dll, and d3d9.dll
+ under /usr/local/share/hobbyos-dxvk/x64/ for automatic staging into Wine
+ prefixes by the hobbyos-wine Steam compatibility tool.
+"""
+files = [
+  { src = "$OBJ_DIR/dxvk/x64/dxgi.dll", dest = "/usr/local/share/hobbyos-dxvk/x64/dxgi.dll", mode = "0644" },
+  { src = "$OBJ_DIR/dxvk/x64/d3d11.dll", dest = "/usr/local/share/hobbyos-dxvk/x64/d3d11.dll", mode = "0644" },
+  { src = "$OBJ_DIR/dxvk/x64/d3d10core.dll", dest = "/usr/local/share/hobbyos-dxvk/x64/d3d10core.dll", mode = "0644" },
+  { src = "$OBJ_DIR/dxvk/x64/d3d9.dll", dest = "/usr/local/share/hobbyos-dxvk/x64/d3d9.dll", mode = "0644" },
+]

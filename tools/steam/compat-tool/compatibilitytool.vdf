@@ -1,0 +1,13 @@
+"compatibilitytools"
+{
+  "compat_tools"
+  {
+    "hobbyos-wine"
+    {
+      "install_path" "."
+      "display_name" "HobbyOS Wine 11"
+      "from_oslist"  "windows"
+      "to_oslist"    "linux"
+    }
+  }
+}

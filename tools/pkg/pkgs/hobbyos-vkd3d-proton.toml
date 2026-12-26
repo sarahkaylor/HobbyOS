@@ -1,0 +1,23 @@
+# hobbyos-vkd3d-proton - Direct3D 12 to Vulkan translation DLLs (x86_64 PE)
+# for HobbyOS Wine prefixes and the hobbyos-wine Steam compatibility tool.
+#
+# Stage upstream DLLs before running build.py (binaries are not committed to git):
+#   bash tools/steam/stage-dx-runtime.sh --from-cp-runtime third_party/cp-runtime/dl
+#   # or: bash tools/steam/stage-dx-runtime.sh --vkd3d-dir /path/to/vkd3d-proton/x64
+#   python3 tools/pkg/build.py --arch amd64 --pkg hobbyos-vkd3d-proton --out-dir obj/pkg
+name = "hobbyos-vkd3d-proton"
+version = "3.2.0-1"
+arch = ["amd64"]
+component = "main"
+section = "libs"
+priority = "optional"
+depends = ["hobbyos-base (>= 1.0)", "hobbyos-wine (>= 11.0)"]
+description = """Direct3D 12 to Vulkan translation layer (vkd3d-proton) for HobbyOS Wine
+ Installs x86_64 Windows PE d3d12.dll and d3d12core.dll under
+ /usr/local/share/hobbyos-vkd3d-proton/x64/ for automatic staging into
+ Wine prefixes by the hobbyos-wine Steam compatibility tool.
+"""
+files = [
+  { src = "$OBJ_DIR/vkd3d-proton/x64/d3d12.dll", dest = "/usr/local/share/hobbyos-vkd3d-proton/x64/d3d12.dll", mode = "0644" },
+  { src = "$OBJ_DIR/vkd3d-proton/x64/d3d12core.dll", dest = "/usr/local/share/hobbyos-vkd3d-proton/x64/d3d12core.dll", mode = "0644" },
+]

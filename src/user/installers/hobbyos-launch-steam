@@ -15,6 +15,28 @@ export MESA_LOADER_DRIVER_OVERRIDE="${MESA_LOADER_DRIVER_OVERRIDE:-zink}"
 if [ -r /etc/fonts/fonts.conf ] && { [ -z "${FONTCONFIG_FILE:-}" ] || [ "${FONTCONFIG_FILE}" = "/X11/FONTS.CNF" ]; }; then
   export FONTCONFIG_FILE=/etc/fonts/fonts.conf
 fi
+# Auto-preload the HobbyOS steamclient.so login stability patch if installed
+# (tools/steam/steamclient_login_patch.c). Set HOBBYOS_DISABLE_STEAM_PATCH=1
+# to opt out.
+if [ "${HOBBYOS_DISABLE_STEAM_PATCH:-0}" != "1" ]; then
+  _hobbyos_patch_so=""
+  for _cand in \
+    "${HOBBYOS_STEAM_PATCH_SO:-}" \
+    "/usr/local/lib/hobbyos/steamclient_login_patch.so" \
+    "/home/hobby/.local/lib/hobbyos/steamclient_login_patch.so" \
+    "/home/hobby/steamclient_login_patch.so"; do
+    if [ -n "$_cand" ] && [ -r "$_cand" ]; then
+      _hobbyos_patch_so="$_cand"
+      break
+    fi
+  done
+  if [ -n "$_hobbyos_patch_so" ]; then
+    case ":${LD_PRELOAD:-}:" in
+      *":$_hobbyos_patch_so:"*) ;;
+      *) export LD_PRELOAD="${_hobbyos_patch_so}${LD_PRELOAD:+:${LD_PRELOAD}}" ;;
+    esac
+  fi
+fi
 if [ ! -x /usr/bin/steam ]; then
   if [ -x /usr/local/bin/hobbyos-install-steam ]; then
     exec /usr/local/bin/hobbyos-install-steam "$@"

@@ -1,0 +1,378 @@
+#!/usr/bin/bash
+# HobbyOS Wine 11 Steam Compatibility Tool (AD-3).
+#
+# Generic Steam compatibility tool for running Windows x86_64 Steam games
+# directly from the Steam Linux client (Play button / steam -applaunch) on
+# HobbyOS without pressure-vessel/bwrap container wrapping.
+#
+# Invoked by Steam per toolmanifest.vdf:
+#   hobbyos-wine <verb> <target_exe> [args...]
+# Supported verbs:
+#   waitforexitandrun, run, runinprefix, getcompatpath, getnativepath
+set -uo pipefail
+
+TOOL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+VERB="${1:-}"
+if [ -z "$VERB" ] || [ "$VERB" = "-h" ] || [ "$VERB" = "--help" ]; then
+  cat <<'EOF'
+Usage: hobbyos-wine <verb> <target> [args...]
+Verbs: waitforexitandrun | run | runinprefix | getcompatpath | getnativepath
+EOF
+  exit 0
+fi
+shift
+
+# Preserve caller-provided graphics/debug overrides before sourcing session env.
+_CALLER_VK_ICD="${VK_ICD_FILENAMES:-}"
+_CALLER_GALLIUM="${GALLIUM_DRIVER:-}"
+_CALLER_MESA_OVR="${MESA_LOADER_DRIVER_OVERRIDE:-}"
+_CALLER_WINEDLL="${WINEDLLOVERRIDES:-}"
+_CALLER_WINEDEBUG="${WINEDEBUG:-}"
+
+if [ -r /run/user/1000/hobbyos-session.env ]; then
+  set -a
+  # shellcheck disable=SC1091
+  . /run/user/1000/hobbyos-session.env 2>/dev/null || true
+  set +a
+fi
+
+[ -n "$_CALLER_VK_ICD" ] && export VK_ICD_FILENAMES="$_CALLER_VK_ICD"
+[ -n "$_CALLER_GALLIUM" ] && export GALLIUM_DRIVER="$_CALLER_GALLIUM"
+[ -n "$_CALLER_MESA_OVR" ] && export MESA_LOADER_DRIVER_OVERRIDE="$_CALLER_MESA_OVR"
+
+export HOME="${HOME:-/home/hobby}"
+export DISPLAY="${DISPLAY:-:0}"
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-/}"
+if [ -r /etc/fonts/fonts.conf ] && { [ -z "${FONTCONFIG_FILE:-}" ] || [ "${FONTCONFIG_FILE}" = "/X11/FONTS.CNF" ]; }; then
+  export FONTCONFIG_FILE=/etc/fonts/fonts.conf
+fi
+
+WINE_ROOT="${HOBBYOS_WINE_ROOT:-/CP/WINE}"
+WINE="$WINE_ROOT/bin/wine"
+WINESERVER="$WINE_ROOT/bin/wineserver"
+
+APPID="${SteamAppId:-${STEAM_COMPAT_APP_ID:-${SteamGameId:-0}}}"
+STEAM_ROOT="${STEAM_COMPAT_CLIENT_INSTALL_PATH:-$HOME/.local/share/Steam}"
+DATA_PATH="${STEAM_COMPAT_DATA_PATH:-$STEAM_ROOT/steamapps/compatdata/$APPID}"
+export STEAM_COMPAT_CLIENT_INSTALL_PATH="$STEAM_ROOT"
+export STEAM_COMPAT_DATA_PATH="$DATA_PATH"
+export WINEPREFIX="${WINEPREFIX:-$DATA_PATH/pfx}"
+export WINEARCH=win64
+
+to_win_path() {
+  local p="$1"
+  case "$p" in
+    [A-Za-z]:\\*|[A-Za-z]:/*)
+      printf '%s\n' "${p//\//\\}"
+      ;;
+    /*)
+      printf 'Z:%s\n' "${p//\//\\}"
+      ;;
+    *)
+      printf '%s\n' "$p"
+      ;;
+  esac
+}
+
+to_unix_path() {
+  local p="${1//\\//}"
+  case "$p" in
+    [Zz]:/*) printf '%s\n' "${p#?:}" ;;
+    [Cc]:/*) printf '%s/drive_c/%s\n' "$WINEPREFIX" "${p#?:/}" ;;
+    *) printf '%s\n' "$p" ;;
+  esac
+}
+
+case "$VERB" in
+  getcompatpath)
+    to_win_path "${1:-}"
+    exit 0
+    ;;
+  getnativepath)
+    to_unix_path "${1:-}"
+    exit 0
+    ;;
+  waitforexitandrun|run|runinprefix)
+    ;;
+  *)
+    echo "[hobbyos-wine] unsupported verb: $VERB" >&2
+    exit 2
+    ;;
+esac
+
+if [ ! -x "$WINE" ]; then
+  echo "[hobbyos-wine] Wine runtime not found at $WINE" >&2
+  exit 1
+fi
+
+# Never leak steamclient_login_patch.so (and its .init_array watcher thread)
+# into wine/wineserver/game processes unless explicitly requested.
+if [ "${HOBBYOS_WINE_KEEP_STEAM_PATCH:-0}" != "1" ]; then
+  export STEAMCLIENT_PATCH_DISABLE=1
+  if [ -n "${LD_PRELOAD:-}" ]; then
+    _clean_preload=""
+    _old_ifs="$IFS"
+    set -f
+    IFS=$': \t\n'
+    for _entry in $LD_PRELOAD; do
+      case "${_entry##*/}" in
+        ""|steamclient_login_patch.so) continue ;;
+      esac
+      _clean_preload="${_clean_preload:+${_clean_preload}:}${_entry}"
+    done
+    IFS="$_old_ifs"
+    set +f
+    if [ -n "$_clean_preload" ]; then
+      export LD_PRELOAD="$_clean_preload"
+    else
+      unset LD_PRELOAD
+    fi
+  fi
+fi
+
+# GPU / Vulkan ICD selection: prefer hardware NVK + Zink when /dev/dri/renderD128
+# exists, otherwise fall back cleanly to lavapipe + llvmpipe.
+if [ -z "${VK_ICD_FILENAMES:-}" ]; then
+  if [ -e /dev/dri/renderD128 ]; then
+    if [ -r /usr/local/share/vulkan/icd.d/nouveau_icd.json ]; then
+      export VK_ICD_FILENAMES=/usr/local/share/vulkan/icd.d/nouveau_icd.json
+    elif [ -r /usr/share/vulkan/icd.d/nouveau_icd.json ]; then
+      export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nouveau_icd.json
+    fi
+    export GALLIUM_DRIVER="${GALLIUM_DRIVER:-zink}"
+    export MESA_LOADER_DRIVER_OVERRIDE="${MESA_LOADER_DRIVER_OVERRIDE:-zink}"
+  else
+    if [ -r /usr/share/vulkan/icd.d/lvp_icd.json ]; then
+      export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json
+    fi
+    export LIBGL_ALWAYS_SOFTWARE="${LIBGL_ALWAYS_SOFTWARE:-1}"
+    export GALLIUM_DRIVER="${GALLIUM_DRIVER:-llvmpipe}"
+    export MESA_LOADER_DRIVER_OVERRIDE="${MESA_LOADER_DRIVER_OVERRIDE:-llvmpipe}"
+  fi
+fi
+
+# Keep shader/state caches outside game install directories so game tree
+# integrity checks remain clean across runs and reboots.
+export VKD3D_SHADER_CACHE_PATH="${VKD3D_SHADER_CACHE_PATH:-$HOME/.cache/vkd3d/$APPID}"
+export DXVK_STATE_CACHE_PATH="${DXVK_STATE_CACHE_PATH:-$HOME/.cache/dxvk/$APPID}"
+export VKD3D_FEATURE_LEVEL="${VKD3D_FEATURE_LEVEL:-12_0}"
+export VKD3D_SHADER_MODEL="${VKD3D_SHADER_MODEL:-6_6}"
+export WINEDEBUG="${_CALLER_WINEDEBUG:--all}"
+mkdir -p "$WINEPREFIX" "$VKD3D_SHADER_CACHE_PATH" "$DXVK_STATE_CACHE_PATH"
+
+find_dir_with_file() {
+  local needle="$1"
+  shift
+  local d
+  for d in "$@"; do
+    if [ -n "$d" ] && [ -f "$d/$needle" ]; then
+      printf '%s\n' "$d"
+      return 0
+    fi
+  done
+  return 1
+}
+
+find_dir_with_all() {
+  local f1="$1" f2="$2"
+  shift 2
+  local d
+  for d in "$@"; do
+    if [ -n "$d" ] && [ -f "$d/$f1" ] && [ -f "$d/$f2" ]; then
+      printf '%s\n' "$d"
+      return 0
+    fi
+  done
+  return 1
+}
+
+copy_if_missing() {
+  local src="$1" dst="$2"
+  if [ -f "$src" ] && [ ! -f "$dst" ]; then
+    mkdir -p "$(dirname "$dst")"
+    cp -f "$src" "$dst"
+  fi
+}
+
+stage_prefix() {
+  local sys32="$WINEPREFIX/drive_c/windows/system32"
+  local steam_win="$WINEPREFIX/drive_c/Program Files (x86)/Steam"
+  local proton_wine="$STEAM_ROOT/steamapps/common/Proton - Experimental/files/lib/wine"
+
+  if [ ! -f "$WINEPREFIX/system.reg" ]; then
+    WINEDLLOVERRIDES="mscoree,mshtml=;winemenubuilder.exe=d" \
+      "$WINE" wineboot --init >/dev/null 2>&1 || true
+    "$WINESERVER" -w >/dev/null 2>&1 || true
+  fi
+
+  mkdir -p "$sys32" "$steam_win"
+
+  # 1. vkd3d-proton (D3D12 -> Vulkan)
+  local vkd3d_dir
+  if vkd3d_dir="$(find_dir_with_file d3d12core.dll \
+      "${HOBBYOS_VKD3D_DIR:-}" \
+      "/usr/local/share/hobbyos-vkd3d-proton/x64" \
+      "$HOME/vkd3d" \
+      "$proton_wine/vkd3d-proton/x86_64-windows")"; then
+    for dll in d3d12.dll d3d12core.dll; do
+      [ -f "$vkd3d_dir/$dll" ] && cp -f "$vkd3d_dir/$dll" "$sys32/$dll"
+    done
+  fi
+
+  # 2. DXVK (DXGI/D3D11/D3D10/D3D9 -> Vulkan)
+  local dxvk_dir
+  if dxvk_dir="$(find_dir_with_file dxgi.dll \
+      "${HOBBYOS_DXVK_DIR:-}" \
+      "/usr/local/share/hobbyos-dxvk/x64" \
+      "$HOME/dxvk" \
+      "$proton_wine/dxvk/x86_64-windows")"; then
+    for dll in dxgi.dll d3d11.dll d3d10core.dll d3d9.dll; do
+      [ -f "$dxvk_dir/$dll" ] && cp -f "$dxvk_dir/$dll" "$sys32/$dll"
+    done
+  fi
+
+  # 3. Optional VC++ runtime DLLs if staged on the system.
+  local vc_dir
+  if vc_dir="$(find_dir_with_file msvcp140.dll \
+      "${HOBBYOS_VC_DIR:-}" \
+      "/usr/local/share/hobbyos-vc/x64" \
+      "$HOME/vc")"; then
+    for dll in "$vc_dir"/*.dll; do
+      [ -f "$dll" ] && copy_if_missing "$dll" "$sys32/$(basename "$dll")"
+    done
+  fi
+
+  # 4. Steamworks / Proton bridge (lsteamclient builtins + steam.exe + Valve reg).
+  local bridge_win="" bridge_unix=""
+  bridge_win="$(find_dir_with_all steam.exe lsteamclient.dll \
+      "${HOBBYOS_STEAM_BRIDGE_DIR:-}" \
+      "/usr/local/share/hobbyos-steam-bridge" \
+      "$HOME/pbridge" \
+      "$proton_wine/x86_64-windows" || true)"
+  bridge_unix="$(find_dir_with_file lsteamclient.so \
+      "${HOBBYOS_STEAM_BRIDGE_DIR:-}" \
+      "/usr/local/share/hobbyos-steam-bridge" \
+      "$HOME/pbridge" \
+      "$proton_wine/x86_64-unix" || true)"
+
+  if [ -n "$bridge_win" ]; then
+    bridge_win="$(readlink -f "$bridge_win")"
+    copy_if_missing "$bridge_win/steam.exe" "$sys32/steam.exe"
+    copy_if_missing "$bridge_win/steam.exe" "$steam_win/steam.exe"
+    # Install Wine builtins if /CP/WINE is writable and missing them.
+    if [ -f "$bridge_win/lsteamclient.dll" ] && \
+       [ ! -f "$WINE_ROOT/lib/wine/x86_64-windows/lsteamclient.dll" ] && \
+       [ -w "$WINE_ROOT/lib/wine/x86_64-windows" ]; then
+      cp -f "$bridge_win/lsteamclient.dll" "$WINE_ROOT/lib/wine/x86_64-windows/lsteamclient.dll"
+    fi
+    if [ -f "$bridge_win/steam.exe" ] && \
+       [ ! -f "$WINE_ROOT/lib/wine/x86_64-windows/steam.exe" ] && \
+       [ -w "$WINE_ROOT/lib/wine/x86_64-windows" ]; then
+      cp -f "$bridge_win/steam.exe" "$WINE_ROOT/lib/wine/x86_64-windows/steam.exe"
+    fi
+  fi
+  if [ -n "$bridge_unix" ]; then
+    bridge_unix="$(readlink -f "$bridge_unix")"
+    if [ ! -f "$WINE_ROOT/lib/wine/x86_64-unix/lsteamclient.so" ] && \
+       [ -w "$WINE_ROOT/lib/wine/x86_64-unix" ]; then
+      cp -f "$bridge_unix/lsteamclient.so" "$WINE_ROOT/lib/wine/x86_64-unix/lsteamclient.so"
+    fi
+  fi
+
+  # Fallback when /CP/WINE is root-owned/read-only: stage ONLY the 3 Steam
+  # bridge builtins into a private WINEDLLPATH dir so non-root Steam launches
+  # work out of the box without mixing other Proton DLLs into HobbyOS Wine 11.
+  BRIDGE_READY=0
+  if [ -f "$WINE_ROOT/lib/wine/x86_64-windows/lsteamclient.dll" ] && \
+     [ -f "$WINE_ROOT/lib/wine/x86_64-unix/lsteamclient.so" ]; then
+    BRIDGE_READY=1
+  elif [ -n "$bridge_win" ] && [ -n "$bridge_unix" ] && \
+       [ -f "$bridge_win/lsteamclient.dll" ] && \
+       [ -f "$bridge_unix/lsteamclient.so" ]; then
+    local priv_bridge="$DATA_PATH/hobbyos-bridge"
+    mkdir -p "$priv_bridge/x86_64-windows" "$priv_bridge/x86_64-unix"
+    ln -sfn "$bridge_win/lsteamclient.dll" "$priv_bridge/x86_64-windows/lsteamclient.dll"
+    [ -f "$bridge_win/steam.exe" ] && \
+      ln -sfn "$bridge_win/steam.exe" "$priv_bridge/x86_64-windows/steam.exe"
+    ln -sfn "$bridge_unix/lsteamclient.so" "$priv_bridge/x86_64-unix/lsteamclient.so"
+    export WINEDLLPATH="${priv_bridge}${WINEDLLPATH:+:${WINEDLLPATH}}"
+    BRIDGE_READY=1
+  fi
+  if [ -d "$STEAM_ROOT/appcache" ] && [ ! -e "$steam_win/appcache" ]; then
+    ln -s "$STEAM_ROOT/appcache" "$steam_win/appcache" 2>/dev/null || true
+  fi
+
+  if [ -f "$TOOL_DIR/steam-bridge.reg" ] && [ ! -f "$WINEPREFIX/.hobbyos-steam-reg-v1" ]; then
+    if WINEDLLOVERRIDES="mscoree,mshtml=;winemenubuilder.exe=d" \
+       "$WINE" regedit "$TOOL_DIR/steam-bridge.reg" >/dev/null 2>&1; then
+      touch "$WINEPREFIX/.hobbyos-steam-reg-v1"
+    fi
+  fi
+}
+
+stage_prefix
+
+# Base DLL overrides: lsteamclient MUST be builtin (native crashes at 0xBEEF);
+# d3d12/d3d12core/dxgi/d3d11/d3d10core/d3d9 native first (vkd3d-proton + DXVK,
+# overriding game-bundled Agility SDK D3D12Core); disable proprietary nvcuda,
+# nvapi64, and atiadlxx on open-source NVK/lavapipe unless caller overrides.
+BASE_OVERRIDES="lsteamclient=b;d3d12,d3d12core,dxgi,d3d11,d3d10core,d3d9=n,b;nvcuda,nvapi64,atiadlxx=d;mscoree,mshtml=;winemenubuilder.exe=d"
+if [ -n "$_CALLER_WINEDLL" ]; then
+  export WINEDLLOVERRIDES="${BASE_OVERRIDES};${_CALLER_WINEDLL}"
+else
+  export WINEDLLOVERRIDES="$BASE_OVERRIDES"
+fi
+
+# Warm up wineserver/services to prevent post-boot MountMgr/Winedevice1 (1053)
+# service startup timeouts under Steam CEF CPU load.
+if [ "${HOBBYOS_WINE_NO_WARMUP:-0}" != "1" ]; then
+  "$WINE" cmd /c exit >/dev/null 2>&1 || true
+fi
+
+TARGET="${1:-}"
+if [ -z "$TARGET" ]; then
+  echo "[hobbyos-wine] missing target executable for verb $VERB" >&2
+  exit 2
+fi
+shift
+
+# Resolve relative existing TARGET to an absolute path before changing cwd.
+case "$TARGET" in
+  /*|[A-Za-z]:\\*|[A-Za-z]:/*) ;;
+  *)
+    if [ -e "$TARGET" ]; then
+      TARGET="$(cd "$(dirname "$TARGET")" && pwd)/$(basename "$TARGET")"
+    fi
+    ;;
+esac
+
+if [ -n "${STEAM_COMPAT_INSTALL_PATH:-}" ] && [ -d "$STEAM_COMPAT_INSTALL_PATH" ]; then
+  cd "$STEAM_COMPAT_INSTALL_PATH" || true
+elif [ -f "$TARGET" ]; then
+  cd "$(dirname "$TARGET")" || true
+fi
+
+WIN_TARGET="$(to_win_path "$TARGET")"
+
+USE_BRIDGE=0
+if [ "${HOBBYOS_WINE_NO_BRIDGE:-0}" != "1" ] && \
+   [ "$VERB" != "runinprefix" ] && \
+   [ "$BRIDGE_READY" = "1" ] && \
+   [ -f "$WINEPREFIX/drive_c/windows/system32/steam.exe" ]; then
+  USE_BRIDGE=1
+fi
+
+if [ "$USE_BRIDGE" = "1" ]; then
+  export SteamPath='C:\Program Files (x86)\Steam'
+  "$WINE" 'C:\windows\system32\steam.exe' "$WIN_TARGET" "$@"
+  RC=$?
+else
+  "$WINE" "$WIN_TARGET" "$@"
+  RC=$?
+fi
+
+if [ "$VERB" = "waitforexitandrun" ]; then
+  "$WINESERVER" -w >/dev/null 2>&1 || true
+fi
+exit "$RC"
