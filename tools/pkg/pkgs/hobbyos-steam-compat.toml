@@ -10,7 +10,7 @@ arch = ["amd64"]
 component = "main"
 section = "games"
 priority = "optional"
-depends = ["hobbyos-base (>= 1.0)", "hobbyos-wine (>= 11.0)", "libc6 (>= 2.31)"]
+depends = ["hobbyos-base (>= 1.0)", "hobbyos-wine (>= 11.0-2)", "libc6 (>= 2.31)"]
 recommends = ["hobbyos-vkd3d-proton", "hobbyos-dxvk"]
 description = """HobbyOS Steam compatibility tool and login stability patch
  Ships the signature-scanning steamclient_login_patch.so LD_PRELOAD helper,
