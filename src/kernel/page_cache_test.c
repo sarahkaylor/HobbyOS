@@ -1123,6 +1123,188 @@ static void test_pcache_grow_cap_concurrent_busy_smp(void) {
   mock_fs_free();
 }
 
+static void pc_expect_not_cached(uint32_t mid, uint32_t ino) {
+  struct vm_object *o = pcache_lookup(mid, (uint64_t)ino);
+  int absent = (o == 0);
+  if (o)
+    vm_object_unref(o);
+  EXPECT_EQ(absent, 1);
+}
+
+static void test_pcache_ext2_over_4gib_bypass(void) {
+  uart_puts("  Running test_pcache_ext2_over_4gib_bypass...\n");
+  tests_run++;
+
+  struct vfs_mount *rm = ext2v_root_mount();
+  if (!rm)
+    return;
+  uint32_t root_mid = pcache_mount_id(rm);
+
+  static struct process p;
+  pc_proc_init(&p, 0, 78);
+  p.cwd[0] = '/';
+  p.cwd[1] = '\0';
+
+  const char *p_wr = "/pc_over4g_w.bin";
+  const char *p_tr = "/pc_over4g_t.bin";
+  const char *p_pin = "/pc_over4g_p.bin";
+  const char *p_bnd = "/pc_over4g_b.bin";
+  (void)vfs_unlink(p_wr);
+  (void)vfs_unlink(p_tr);
+  (void)vfs_unlink(p_pin);
+  (void)vfs_unlink(p_bnd);
+
+  /* 1. Start at 0 bytes, cache dirty offset-0 page in pcache, then write past
+   *    VM_OBJ_MAX_BYTES (4 GiB) via seek+write AND positioned pread/pwrite:
+   *    must flush + evict pcache and succeed via 64-bit ext4 without -EFBIG. */
+  int fd = file_open_mode(&p, p_wr, 0x40 | 0x2 | 0x200, 0644);
+  ASSERT(fd >= 0);
+  uint8_t lo_w[32], hi_w[32], pr_w[32], rd[32];
+  for (int i = 0; i < 32; i++) {
+    lo_w[i] = (uint8_t)(0x5A ^ i);
+    hi_w[i] = (uint8_t)(0xA5 ^ i);
+    pr_w[i] = (uint8_t)(0xC3 ^ i);
+  }
+  EXPECT_EQ(file_write(&p, fd, lo_w, 32, 0), 32);
+
+  struct k_stat st;
+  int serr = 0;
+  EXPECT_EQ(file_stat_fd(&p, fd, &st, &serr), 0);
+  uint32_t ino_wr = (uint32_t)st.st_ino;
+  struct vm_object *cached = pcache_lookup(root_mid, (uint64_t)ino_wr);
+  ASSERT(cached != 0);
+  /* pcache_drop_key(..., force_drop_dirty=0) must NOT discard dirty pages. */
+  vm_object_unref(cached);
+  pcache_drop_key(root_mid, (uint64_t)ino_wr, 0);
+  cached = pcache_lookup(root_mid, (uint64_t)ino_wr);
+  ASSERT(cached != 0);
+  vm_object_unref(cached);
+
+  int seek_err = 0;
+  int64_t hi_off = (int64_t)(VM_OBJ_MAX_BYTES + 4096ULL);
+  EXPECT_EQ((file_seek(&p, fd, hi_off, 0 /* SEEK_SET */, &seek_err) == hi_off),
+            1);
+  EXPECT_EQ(file_write(&p, fd, hi_w, 32, 0), 32);
+
+  pc_expect_not_cached(root_mid, ino_wr);
+  EXPECT_EQ(file_stat_fd(&p, fd, &st, &serr), 0);
+  EXPECT_EQ(((uint64_t)st.st_size == VM_OBJ_MAX_BYTES + 4096ULL + 32ULL), 1);
+
+  EXPECT_EQ((file_seek(&p, fd, 0, 0 /* SEEK_SET */, &seek_err) == 0), 1);
+  EXPECT_EQ(file_read(&p, fd, rd, 32, 0), 32);
+  for (int i = 0; i < 32; i++)
+    EXPECT_EQ(rd[i], lo_w[i]);
+
+  EXPECT_EQ((file_seek(&p, fd, hi_off, 0 /* SEEK_SET */, &seek_err) == hi_off),
+            1);
+  EXPECT_EQ(file_read(&p, fd, rd, 32, 0), 32);
+  for (int i = 0; i < 32; i++)
+    EXPECT_EQ(rd[i], hi_w[i]);
+
+  /* Positioned pread/pwrite (pos != NULL) past 4 GiB. */
+  int64_t pr_off = (int64_t)(VM_OBJ_MAX_BYTES + 8192ULL);
+  EXPECT_EQ(file_pwrite_user(&p, fd, (uint64_t)(uintptr_t)pr_w, 32, pr_off, 0),
+            32);
+  pc_expect_not_cached(root_mid, ino_wr);
+  EXPECT_EQ(file_pread_user(&p, fd, (uint64_t)(uintptr_t)rd, 32, pr_off, 0),
+            32);
+  for (int i = 0; i < 32; i++)
+    EXPECT_EQ(rd[i], pr_w[i]);
+
+  file_close(&p, fd);
+  EXPECT_EQ(vfs_unlink(p_wr), 0);
+
+  /* 2. Boundary-crossing write straddling VM_OBJ_MAX_BYTES (4 GiB - 16 .. +16). */
+  int fdb = file_open_mode(&p, p_bnd, 0x40 | 0x2 | 0x200, 0644);
+  ASSERT(fdb >= 0);
+  EXPECT_EQ(file_write(&p, fdb, lo_w, 16, 0), 16);
+  EXPECT_EQ(file_stat_fd(&p, fdb, &st, &serr), 0);
+  uint32_t ino_bnd = (uint32_t)st.st_ino;
+  int64_t bnd_off = (int64_t)(VM_OBJ_MAX_BYTES - 16ULL);
+  EXPECT_EQ(file_pwrite_user(&p, fdb, (uint64_t)(uintptr_t)hi_w, 32, bnd_off,
+                             0),
+            32);
+  pc_expect_not_cached(root_mid, ino_bnd);
+  EXPECT_EQ(file_stat_fd(&p, fdb, &st, &serr), 0);
+  EXPECT_EQ(((uint64_t)st.st_size == VM_OBJ_MAX_BYTES + 16ULL), 1);
+  EXPECT_EQ(file_pread_user(&p, fdb, (uint64_t)(uintptr_t)rd, 32, bnd_off, 0),
+            32);
+  for (int i = 0; i < 32; i++)
+    EXPECT_EQ(rd[i], hi_w[i]);
+  EXPECT_EQ((file_seek(&p, fdb, 0, 0 /* SEEK_SET */, &seek_err) == 0), 1);
+  EXPECT_EQ(file_read(&p, fdb, rd, 16, 0), 16);
+  for (int i = 0; i < 16; i++)
+    EXPECT_EQ(rd[i], lo_w[i]);
+  file_close(&p, fdb);
+  EXPECT_EQ(vfs_unlink(p_bnd), 0);
+
+  /* 3. ftruncate and path truncate past VM_OBJ_MAX_BYTES while dirty in
+   *    pcache: must flush + evict so on-disk size and pcache never diverge. */
+  int fd2 = file_open_mode(&p, p_tr, 0x40 | 0x2 | 0x200, 0644);
+  ASSERT(fd2 >= 0);
+  EXPECT_EQ(file_write(&p, fd2, lo_w, 16, 0), 16);
+  EXPECT_EQ(file_stat_fd(&p, fd2, &st, &serr), 0);
+  uint32_t ino_tr = (uint32_t)st.st_ino;
+  cached = pcache_lookup(root_mid, (uint64_t)ino_tr);
+  ASSERT(cached != 0);
+  vm_object_unref(cached);
+
+  uint64_t tr_sz1 = VM_OBJ_MAX_BYTES + 8192ULL;
+  EXPECT_EQ(file_ftruncate(&p, fd2, (int64_t)tr_sz1), 0);
+  pc_expect_not_cached(root_mid, ino_tr);
+  EXPECT_EQ(file_stat_fd(&p, fd2, &st, &serr), 0);
+  EXPECT_EQ(((uint64_t)st.st_size == tr_sz1), 1);
+  EXPECT_EQ((file_seek(&p, fd2, 0, 0 /* SEEK_SET */, &seek_err) == 0), 1);
+  EXPECT_EQ(file_read(&p, fd2, rd, 16, 0), 16);
+  for (int i = 0; i < 16; i++)
+    EXPECT_EQ(rd[i], lo_w[i]);
+
+  /* Shrink back <= 4 GiB, re-populate pcache with dirty data, then grow past
+   * 4 GiB via path-based vfs_truncate(). */
+  EXPECT_EQ(file_ftruncate(&p, fd2, 4096), 0);
+  EXPECT_EQ((file_seek(&p, fd2, 0, 0 /* SEEK_SET */, &seek_err) == 0), 1);
+  EXPECT_EQ(file_write(&p, fd2, hi_w, 16, 0), 16);
+  cached = pcache_lookup(root_mid, (uint64_t)ino_tr);
+  ASSERT(cached != 0);
+  vm_object_unref(cached);
+
+  uint64_t tr_sz2 = VM_OBJ_MAX_BYTES + 16384ULL;
+  EXPECT_EQ(vfs_truncate(p_tr, (int64_t)tr_sz2), 0);
+  pc_expect_not_cached(root_mid, ino_tr);
+  EXPECT_EQ(file_stat_path(&p, p_tr, &st, &serr), 0);
+  EXPECT_EQ(((uint64_t)st.st_size == tr_sz2), 1);
+  EXPECT_EQ((file_seek(&p, fd2, 0, 0 /* SEEK_SET */, &seek_err) == 0), 1);
+  EXPECT_EQ(file_read(&p, fd2, rd, 16, 0), 16);
+  for (int i = 0; i < 16; i++)
+    EXPECT_EQ(rd[i], hi_w[i]);
+
+  file_close(&p, fd2);
+  EXPECT_EQ(vfs_unlink(p_tr), 0);
+
+  /* 4. Pinned/mmapped object (refs > 1): growing past 4 GiB must fail -EFBIG
+   *    and leave pcache intact until the pin is released. */
+  int fdp = file_open_mode(&p, p_pin, 0x40 | 0x2 | 0x200, 0644);
+  ASSERT(fdp >= 0);
+  EXPECT_EQ(file_write(&p, fdp, lo_w, 16, 0), 16);
+  EXPECT_EQ(file_stat_fd(&p, fdp, &st, &serr), 0);
+  uint32_t ino_pin = (uint32_t)st.st_ino;
+  struct vm_object *pin = pcache_lookup(root_mid, (uint64_t)ino_pin);
+  ASSERT(pin != 0); /* holds extra ref (refs == 2) */
+
+  EXPECT_EQ(file_ftruncate(&p, fdp, (int64_t)(VM_OBJ_MAX_BYTES + 4096ULL)),
+            -EFBIG);
+  EXPECT_EQ(vfs_truncate(p_pin, (int64_t)(VM_OBJ_MAX_BYTES + 4096ULL)), -EFBIG);
+  EXPECT_EQ(file_pwrite_user(&p, fdp, (uint64_t)(uintptr_t)hi_w, 16, hi_off, 0),
+            -EFBIG);
+  EXPECT_EQ(pcache_key_in_use(root_mid, (uint64_t)ino_pin), 1);
+
+  vm_object_unref(pin);
+  EXPECT_EQ(file_ftruncate(&p, fdp, (int64_t)(VM_OBJ_MAX_BYTES + 4096ULL)), 0);
+  pc_expect_not_cached(root_mid, ino_pin);
+  file_close(&p, fdp);
+  EXPECT_EQ(vfs_unlink(p_pin), 0);
+}
+
 void page_cache_test_suite(void) {
   uart_puts("--- Running Unified Page Cache Unit Tests ---\n");
   EXPECT_EQ(pcache_is_ready(), 1);
@@ -1135,6 +1317,7 @@ void page_cache_test_suite(void) {
   test_linux_execve_try_compat_enomem();
   test_ext2_obj_page_and_unlink_while_mapped();
   test_pcache_grow_cap_concurrent_busy_smp();
+  test_pcache_ext2_over_4gib_bypass();
 }
 
 #endif /* KERNEL_MODE_UNIT_TEST */

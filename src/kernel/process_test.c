@@ -2652,6 +2652,80 @@ static void test_sched_enq_seq_prevents_unpickable_spin(void) {
   EXPECT_EQ(process_free_slots(), free0);
 }
 
+static void test_shm_ia32_and_compat_va_bounds(void) {
+  tests_run++;
+  uart_puts("  Running test_shm_ia32_and_compat_va_bounds...\n");
+
+  extern int64_t hb_shm_native(struct process *p, int op, uint64_t a1,
+                               uint64_t a2, uint64_t a3);
+  int free0 = frame_free_count();
+  int pid64 = process_create_v2();
+  ASSERT(pid64 > 0);
+  struct process *p64 = process_get_pcb(pid64);
+  ASSERT(p64 != 0 && p64->as != 0);
+  p64->state = PROC_STATE_READY;
+  p64->abi_flags = PROC_FLAG_LINUX_ABI;
+
+  if (vm_as_set_layout(p64->as, VM_LAYOUT_COMPAT) == 0) {
+    uint64_t len = 4ULL * FRAME_SIZE;
+    int shmid = (int)hb_shm_native(p64, 0 /* shmget */, 0 /* IPC_PRIVATE */,
+                                   len, 0600);
+    EXPECT_EQ((shmid >= 0), 1);
+    int64_t va64 = hb_shm_native(p64, 1 /* shmat */, (uint64_t)shmid, 0, 0);
+    EXPECT_EQ((va64 >= (int64_t)0x4000000000ULL), 1);
+    EXPECT_EQ(((uint64_t)va64 + len <= CP_VA_HI), 1);
+    EXPECT_EQ(vm_touch(p64, (uint64_t)va64, len, 1), 0);
+    EXPECT_EQ(hb_shm_native(p64, 2 /* shmdt */, (uint64_t)va64, 0, 0), 0);
+    EXPECT_EQ(hb_shm_native(p64, 3 /* shmctl */, (uint64_t)shmid,
+                            0 /* IPC_RMID */, 0), 0);
+  }
+  EXPECT_EQ(process_signal(pid64, HO_SIGKILL), 0);
+  (void)process_reap_parked_now();
+  EXPECT_EQ(frame_free_count(), free0);
+
+#ifdef __x86_64__
+  int pid32 = process_create_v2();
+  ASSERT(pid32 > 0);
+  struct process *p32 = process_get_pcb(pid32);
+  ASSERT(p32 != 0 && p32->as != 0);
+  p32->state = PROC_STATE_READY;
+  p32->abi_flags = PROC_FLAG_LINUX_ABI | PROC_FLAG_LINUX_IA32;
+  EXPECT_EQ(vm_as_set_layout(p32->as, VM_LAYOUT_COMPAT), 0);
+  p32->as->va_lo = 0x10000ULL;
+  p32->as->va_hi = 0xFFFF0000ULL;
+
+  uint64_t len32 = 4ULL * FRAME_SIZE;
+  int shmid32 = (int)hb_shm_native(p32, 0 /* shmget */, 0 /* IPC_PRIVATE */,
+                                   len32, 0600);
+  EXPECT_EQ((shmid32 >= 0), 1);
+  int64_t va32 = hb_shm_native(p32, 1 /* shmat */, (uint64_t)shmid32, 0, 0);
+  EXPECT_EQ((va32 > 0), 1);
+  EXPECT_EQ(((uint64_t)va32 >= 0x10000ULL), 1);
+  EXPECT_EQ(((uint64_t)va32 + len32 <= 0xFFFF0000ULL), 1);
+  EXPECT_EQ(((uint64_t)(uint32_t)(uint64_t)va32 == (uint64_t)va32), 1);
+  EXPECT_EQ(vm_range_hits_hole(p32->as, (uint64_t)va32, len32), 0);
+  EXPECT_EQ(vm_touch(p32, (uint64_t)va32, len32, 1), 0);
+  EXPECT_EQ(hb_shm_native(p32, 2 /* shmdt */, (uint64_t)va32, 0, 0), 0);
+
+  /* Hinted IA-32 rejects: crossing 0xFFFF0000, kernel hole, and <4K SHM_RND. */
+  EXPECT_EQ(hb_shm_native(p32, 1 /* shmat */, (uint64_t)shmid32,
+                          0xFFFF0000ULL - FRAME_SIZE, 0),
+            -EINVAL);
+  EXPECT_EQ(hb_shm_native(p32, 1 /* shmat */, (uint64_t)shmid32, KIMG_BASE, 0),
+            -EINVAL);
+  EXPECT_EQ(hb_shm_native(p32, 1 /* shmat */, (uint64_t)shmid32, 0x100ULL,
+                          020000 /* SHM_RND */),
+            -EINVAL);
+  EXPECT_EQ(hb_shm_native(p32, 3 /* shmctl */, (uint64_t)shmid32,
+                          0 /* IPC_RMID */, 0),
+            0);
+
+  EXPECT_EQ(process_signal(pid32, HO_SIGKILL), 0);
+  (void)process_reap_parked_now();
+  EXPECT_EQ(frame_free_count(), free0);
+#endif
+}
+
 void process_test_suite(void) {
   uart_puts("process_test_suite:\n");
   vm_arch_restore_kernel(); /* P1 (S5): v1-context tests run on the kernel table */
@@ -2697,6 +2771,7 @@ void process_test_suite(void) {
   test_sched_dead_ghost_dequeued_on_pick();
   test_sched_enqueue_refuses_dead_resurrection();
   test_sched_enq_seq_prevents_unpickable_spin();
+  test_shm_ia32_and_compat_va_bounds();
 }
 
 #endif // KERNEL_MODE_UNIT_TEST
