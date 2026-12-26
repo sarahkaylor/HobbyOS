@@ -12,6 +12,8 @@
 #include "vdisplay.h"
 #include "blk_cache.h"
 #include "display_mode.h"
+#include "arch/trap.h"
+#include "linux_syscall.h"
 
 extern void uart_puts(const char* s);
 
@@ -2726,6 +2728,171 @@ static void test_shm_ia32_and_compat_va_bounds(void) {
 #endif
 }
 
+static int64_t pt_mremap_call(struct process *p, int ia32_trap,
+                              uint64_t old_addr, uint64_t old_len,
+                              uint64_t new_len, uint64_t flags,
+                              uint64_t new_addr) {
+  extern int linux_compat_dispatch(struct process *p, struct trap_frame *tf,
+                                   uint64_t nr);
+  struct trap_frame tf;
+  uint8_t *z = (uint8_t *)&tf;
+  for (unsigned i = 0; i < sizeof(tf); i++)
+    z[i] = 0;
+#ifdef __x86_64__
+  if (ia32_trap) {
+    tf.vector = 0x85u;
+    tf.regs[1] = old_addr;
+    tf.regs[2] = old_len;
+    tf.regs[3] = new_len;
+    tf.regs[4] = flags;
+    tf.regs[5] = new_addr;
+  } else {
+    tf.regs[5] = old_addr;
+    tf.regs[4] = old_len;
+    tf.regs[3] = new_len;
+    tf.regs[9] = flags;
+    tf.regs[7] = new_addr;
+  }
+#else
+  (void)ia32_trap;
+  tf.regs[0] = old_addr;
+  tf.regs[1] = old_len;
+  tf.regs[2] = new_len;
+  tf.regs[3] = flags;
+  tf.regs[4] = new_addr;
+#endif
+  int hit = linux_compat_dispatch(p, &tf, L_SYS_mremap);
+  if (hit != 1)
+    return -ENOSYS;
+  return (int64_t)tf.regs[0];
+}
+
+static void test_mremap_ia32_and_compat_va_bounds(void) {
+  tests_run++;
+  uart_puts("  Running test_mremap_ia32_and_compat_va_bounds...\n");
+
+  int free0 = frame_free_count();
+  static uint8_t pat[FRAME_SIZE];
+  static uint8_t rd[FRAME_SIZE];
+  for (unsigned i = 0; i < FRAME_SIZE; i++)
+    pat[i] = (uint8_t)(0x5Au ^ (i & 0xFFu));
+
+  /* 1. 64-bit compat: MREMAP_MAYMOVE falls back to [khole_hi, CP_MMAP_TOP)
+        when the native [USER_MMAP_BASE_V2, USER_MMAP_LIMIT_V2) window is full. */
+  int pid64 = process_create_v2();
+  ASSERT(pid64 > 0);
+  struct process *p64 = process_get_pcb(pid64);
+  ASSERT(p64 != 0 && p64->as != 0);
+  p64->state = PROC_STATE_READY;
+  p64->abi_flags = PROC_FLAG_LINUX_ABI;
+  EXPECT_EQ(vm_as_set_layout(p64->as, VM_LAYOUT_COMPAT), 0);
+
+  uint64_t src64 = USER_MMAP_BASE_V2;
+  EXPECT_EQ(vm_region_insert(p64->as, src64, FRAME_SIZE,
+                             VM_PROT_READ | VM_PROT_WRITE, VMK_ANON,
+                             VM_MAP_PRIVATE | VM_MAP_ANONYMOUS, 0, 0),
+            0);
+  EXPECT_EQ(vm_kwrite(p64, src64, pat, FRAME_SIZE), 0);
+  /* Fill the rest of [USER_MMAP_BASE_V2, USER_MMAP_LIMIT_V2) to block both
+     in-place growth and native-window placement. */
+  EXPECT_EQ(vm_region_insert(p64->as, USER_MMAP_BASE_V2 + FRAME_SIZE,
+                             USER_MMAP_LIMIT_V2 - USER_MMAP_BASE_V2 -
+                                 FRAME_SIZE,
+                             0, VMK_ANON, VM_MAP_PRIVATE, 0, 0),
+            0);
+
+  int64_t dst64 = pt_mremap_call(p64, 0, src64, FRAME_SIZE, 2ULL * FRAME_SIZE,
+                                 L_MREMAP_MAYMOVE, 0);
+  EXPECT_EQ((dst64 > 0), 1);
+  EXPECT_EQ(((uint64_t)dst64 != src64), 1);
+#ifdef __x86_64__
+  EXPECT_EQ(((uint64_t)dst64 >= CP_KHOLE_HI &&
+             (uint64_t)dst64 + 2ULL * FRAME_SIZE <= CP_MMAP_TOP),
+            1);
+#else
+  EXPECT_EQ(((uint64_t)dst64 >= ARM_COMPAT_KHOLE_HI &&
+             (uint64_t)dst64 + 2ULL * FRAME_SIZE <= CP_MMAP_TOP),
+            1);
+#endif
+  EXPECT_EQ(vm_range_hits_hole(p64->as, (uint64_t)dst64, 2ULL * FRAME_SIZE), 0);
+  EXPECT_EQ((vm_region_find(p64->as, src64) == 0), 1);
+  for (unsigned i = 0; i < FRAME_SIZE; i++)
+    rd[i] = 0;
+  EXPECT_EQ(vm_user_read(p64, (uint64_t)dst64, rd, FRAME_SIZE), 0);
+  int diff64 = 0;
+  for (unsigned i = 0; i < FRAME_SIZE; i++) {
+    if (rd[i] != pat[i])
+      diff64++;
+  }
+  EXPECT_EQ(diff64, 0);
+
+  EXPECT_EQ(process_signal(pid64, HO_SIGKILL), 0);
+  (void)process_reap_parked_now();
+  EXPECT_EQ(frame_free_count(), free0);
+
+#ifdef __x86_64__
+  /* 2. IA-32 compat: MREMAP_MAYMOVE stays strictly < 0xFFFF0000 without
+        truncation or -ENOMEM, and MREMAP_FIXED rejects > 0xFFFF0000 / hole. */
+  int pid32 = process_create_v2();
+  ASSERT(pid32 > 0);
+  struct process *p32 = process_get_pcb(pid32);
+  ASSERT(p32 != 0 && p32->as != 0);
+  p32->state = PROC_STATE_READY;
+  p32->abi_flags = PROC_FLAG_LINUX_ABI | PROC_FLAG_LINUX_IA32;
+  EXPECT_EQ(vm_as_set_layout(p32->as, VM_LAYOUT_COMPAT), 0);
+  p32->as->va_lo = 0x10000ULL;
+  p32->as->va_hi = 0xFFFF0000ULL;
+
+  uint64_t src32_va = 0x80000000ULL;
+  EXPECT_EQ(vm_region_insert(p32->as, src32_va, FRAME_SIZE,
+                             VM_PROT_READ | VM_PROT_WRITE, VMK_ANON,
+                             VM_MAP_PRIVATE | VM_MAP_ANONYMOUS, 0, 0),
+            0);
+  EXPECT_EQ(vm_kwrite(p32, src32_va, pat, FRAME_SIZE), 0);
+  /* Place blocker immediately after src32 so in-place grow must move. */
+  EXPECT_EQ(vm_region_insert(p32->as, src32_va + FRAME_SIZE, FRAME_SIZE, 0,
+                             VMK_ANON, VM_MAP_PRIVATE, 0, 0),
+            0);
+
+  int64_t dst32 = pt_mremap_call(p32, 1, src32_va, FRAME_SIZE,
+                                 2ULL * FRAME_SIZE, L_MREMAP_MAYMOVE, 0);
+  EXPECT_EQ((dst32 > 0), 1);
+  EXPECT_EQ(((uint64_t)dst32 != src32_va), 1);
+  EXPECT_EQ(((uint64_t)dst32 >= 0x10000ULL &&
+             (uint64_t)dst32 + 2ULL * FRAME_SIZE <= 0xFFFF0000ULL),
+            1);
+  EXPECT_EQ(((uint64_t)(uint32_t)(uint64_t)dst32 == (uint64_t)dst32), 1);
+  EXPECT_EQ(vm_range_hits_hole(p32->as, (uint64_t)dst32, 2ULL * FRAME_SIZE), 0);
+  EXPECT_EQ((vm_region_find(p32->as, src32_va) == 0), 1);
+  for (unsigned i = 0; i < FRAME_SIZE; i++)
+    rd[i] = 0;
+  EXPECT_EQ(vm_user_read(p32, (uint64_t)dst32, rd, FRAME_SIZE), 0);
+  int diff32 = 0;
+  for (unsigned i = 0; i < FRAME_SIZE; i++) {
+    if (rd[i] != pat[i])
+      diff32++;
+  }
+  EXPECT_EQ(diff32, 0);
+
+  /* MREMAP_FIXED crossing 0xFFFF0000 or targeting KIMG_BASE must fail -EINVAL
+     without disturbing the live mapping at dst32. */
+  EXPECT_EQ(pt_mremap_call(p32, 1, (uint64_t)dst32, 2ULL * FRAME_SIZE,
+                           2ULL * FRAME_SIZE,
+                           L_MREMAP_MAYMOVE | L_MREMAP_FIXED,
+                           0xFFFF0000ULL - FRAME_SIZE),
+            -EINVAL);
+  EXPECT_EQ(pt_mremap_call(p32, 1, (uint64_t)dst32, 2ULL * FRAME_SIZE,
+                           2ULL * FRAME_SIZE,
+                           L_MREMAP_MAYMOVE | L_MREMAP_FIXED, KIMG_BASE),
+            -EINVAL);
+  EXPECT_EQ((vm_region_find(p32->as, (uint64_t)dst32) != 0), 1);
+
+  EXPECT_EQ(process_signal(pid32, HO_SIGKILL), 0);
+  (void)process_reap_parked_now();
+  EXPECT_EQ(frame_free_count(), free0);
+#endif
+}
+
 void process_test_suite(void) {
   uart_puts("process_test_suite:\n");
   vm_arch_restore_kernel(); /* P1 (S5): v1-context tests run on the kernel table */
@@ -2772,6 +2939,7 @@ void process_test_suite(void) {
   test_sched_enqueue_refuses_dead_resurrection();
   test_sched_enq_seq_prevents_unpickable_spin();
   test_shm_ia32_and_compat_va_bounds();
+  test_mremap_ia32_and_compat_va_bounds();
 }
 
 #endif // KERNEL_MODE_UNIT_TEST

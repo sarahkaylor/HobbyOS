@@ -2585,7 +2585,7 @@ static int64_t nv_drm_mmap_inner(struct process *grp, int fd, uint64_t addr,
 
   struct nv_gem_bo *bo = &g_bos[bo_idx];
   uint64_t rlen = (len + NV_DRM_PAGE_4K_MASK) & ~NV_DRM_PAGE_4K_MASK;
-  if (sub_off > bo->size || rlen > bo->size - sub_off) {
+  if (rlen < len || sub_off > bo->size || rlen > bo->size - sub_off) {
     bo_put_unlocked(bo_idx);
     return -EINVAL;
   }
@@ -2639,9 +2639,14 @@ static int64_t nv_drm_mmap_inner(struct process *grp, int fd, uint64_t addr,
     if (fkind == NV_DRM_FD_PRIME)
       __atomic_add_fetch(&g_stat_prime_gart_mmap, 1ULL, __ATOMIC_RELAXED);
     struct addr_space *as = grp->as;
+    int ia32 = ((grp->abi_flags & PROC_FLAG_LINUX_IA32) != 0) ||
+               (as->layout == VM_LAYOUT_COMPAT && as->va_hi &&
+                as->va_hi <= 0x100000000ULL);
     uint64_t base = 0;
     if (flags & VM_MAP_FIXED) {
-      if (!addr || (addr & NV_DRM_PAGE_4K_MASK) || !vm_range_is_user(as, addr, rlen)) {
+      if (!addr || (addr & NV_DRM_PAGE_4K_MASK) || addr + rlen < addr ||
+          !vm_range_is_user(as, addr, rlen) ||
+          (ia32 && addr + rlen > 0xFFFF0000ULL)) {
         bo_put_unlocked(bo_idx);
         return -EINVAL;
       }
@@ -2653,13 +2658,10 @@ static int64_t nv_drm_mmap_inner(struct process *grp, int fd, uint64_t addr,
       }
       base = addr;
     } else {
-      uint64_t lo = USER_MMAP_BASE_V2, hi = USER_MMAP_LIMIT_V2;
-      if (as->layout == VM_LAYOUT_COMPAT) {
-        lo = NV_DRM_COMPAT_MMAP_BASE;
-        hi = NV_DRM_COMPAT_MMAP_LIMIT;
-      }
-      if (vm_region_alloc_hole(as, lo, hi, rlen, VM_PROT_READ | VM_PROT_WRITE,
-                               VMK_FB, VM_MAP_SHARED, 0, 0, &base) != 0) {
+      if (vm_region_alloc_user_hole(as, ia32, NV_DRM_COMPAT_MMAP_BASE,
+                                    NV_DRM_COMPAT_MMAP_LIMIT, rlen,
+                                    VM_PROT_READ | VM_PROT_WRITE, VMK_FB,
+                                    VM_MAP_SHARED, 0, 0, &base) != 0) {
         bo_put_unlocked(bo_idx);
         return -ENOMEM;
       }
@@ -2989,6 +2991,194 @@ int nv_drm_test_prime_roundtrip(void) {
   if (f_after != f_before)
     return -12;
   return 0;
+}
+
+/*
+ * Verify both nv_drm_mmap (GART BO) and nv_bar1_user_map (BAR1 window) keep
+ * IA-32 compat mappings strictly below 0xFFFF0000 (avoiding the kernel hole),
+ * reject IA-32 MAP_FIXED targets crossing 0xFFFF0000 or hitting KIMG_BASE, and
+ * keep 64-bit compat mappings in the dedicated high DRM/BAR1 compat band.
+ */
+int nv_drm_test_ia32_mmap_bounds(void) {
+  (void)process_reap_parked_now();
+  int f_before = frame_free_count();
+  int rc = 0;
+  int pid32 = -1, pid64 = -1;
+  struct process *p32 = 0, *p64 = 0;
+  int pfd32 = -1, pfd64 = -1;
+  uint32_t bo_idx = 0;
+  uint64_t bar_fr = 0;
+  struct nv_prime_priv *pp32 = 0, *pp64 = 0;
+
+  pid32 = process_create_v2();
+  pid64 = process_create_v2();
+  if (pid32 <= 0 || pid64 <= 0) {
+    rc = -1;
+    goto out;
+  }
+  p32 = process_get_pcb(pid32);
+  p64 = process_get_pcb(pid64);
+  if (!p32 || !p32->as || !p64 || !p64->as) {
+    rc = -2;
+    goto out;
+  }
+  p32->state = PROC_STATE_READY;
+  p32->abi_flags = PROC_FLAG_LINUX_ABI | PROC_FLAG_LINUX_IA32;
+  if (vm_as_set_layout(p32->as, VM_LAYOUT_COMPAT) != 0) {
+    rc = -3;
+    goto out;
+  }
+  p32->as->va_lo = 0x10000ULL;
+  p32->as->va_hi = 0xFFFF0000ULL;
+
+  p64->state = PROC_STATE_READY;
+  p64->abi_flags = PROC_FLAG_LINUX_ABI;
+  if (vm_as_set_layout(p64->as, VM_LAYOUT_COMPAT) != 0) {
+    rc = -4;
+    goto out;
+  }
+
+  struct nv_gart_bo gart;
+  drm_zero(&gart, sizeof(gart));
+  if (nv_gart_alloc(NV_PAGE_64K, 0, &gart) != 0) {
+    rc = -5;
+    goto out;
+  }
+  uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+  for (uint32_t i = 1; i < NV_DRM_BO_POOL_MAX; i++) {
+    if (!g_bos[i].in_use) {
+      drm_zero(&g_bos[i], sizeof(g_bos[i]));
+      g_bos[i].in_use = 1;
+      g_bos[i].gen = g_bo_gen++;
+      g_bos[i].refs = 1;
+      g_bos[i].domain = NV_NOUVEAU_GEM_DOMAIN_GART;
+      g_bos[i].size = NV_PAGE_64K;
+      g_bos[i].map_handle = (uint64_t)i << NV_DRM_MAP_HANDLE_BO_SHIFT;
+      g_bos[i].gart = gart;
+      bo_idx = i;
+      break;
+    }
+  }
+  if (bo_idx) {
+    for (uint32_t i = 0; i < NV_DRM_PRIME_MAX && (!pp32 || !pp64); i++) {
+      if (!g_primes[i].in_use) {
+        g_primes[i].in_use = 1;
+        g_primes[i].bo_idx = bo_idx;
+        bo_get_locked(bo_idx);
+        if (!pp32)
+          pp32 = &g_primes[i];
+        else
+          pp64 = &g_primes[i];
+      }
+    }
+  }
+  spinlock_release_irqrestore(&g_drm_lock, fl);
+  if (!bo_idx) {
+    nv_gart_free(&gart);
+    rc = -6;
+    goto out;
+  }
+  bo_put_unlocked(bo_idx);
+  if (!pp32 || !pp64) {
+    rc = -7;
+    goto out;
+  }
+
+  pfd32 = file_drm_install(p32, NV_DRM_FD_PRIME, pp32);
+  if (pfd32 >= 0)
+    pp32 = 0; /* owned by fd */
+  pfd64 = file_drm_install(p64, NV_DRM_FD_PRIME, pp64);
+  if (pfd64 >= 0)
+    pp64 = 0; /* owned by fd */
+  if (pfd32 < 0 || pfd64 < 0) {
+    rc = -8;
+    goto out;
+  }
+
+  /* 1. IA-32 GART BO mmap must land strictly < 0xFFFF0000 and avoid hole. */
+  int64_t gva32 = nv_drm_mmap(p32, pfd32, 0, NV_PAGE_64K,
+                              VM_PROT_READ | VM_PROT_WRITE, VM_MAP_SHARED, 0);
+  if (gva32 <= 0 || (uint64_t)gva32 < 0x10000ULL ||
+      (uint64_t)gva32 + NV_PAGE_64K > 0xFFFF0000ULL ||
+      (uint64_t)(uint32_t)(uint64_t)gva32 != (uint64_t)gva32 ||
+      vm_range_hits_hole(p32->as, (uint64_t)gva32, NV_PAGE_64K)) {
+    rc = -9;
+    goto out;
+  }
+  (void)vm_munmap_range(p32, (uint64_t)gva32, NV_PAGE_64K);
+
+  /* IA-32 MAP_FIXED crossing 0xFFFF0000 or hitting KIMG_BASE -> -EINVAL. */
+  if (nv_drm_mmap(p32, pfd32, 0xFFFF0000ULL - NV_PAGE_4K, NV_PAGE_64K,
+                  VM_PROT_READ | VM_PROT_WRITE, VM_MAP_SHARED | VM_MAP_FIXED,
+                  0) != -EINVAL ||
+      nv_drm_mmap(p32, pfd32, KIMG_BASE, NV_PAGE_64K,
+                  VM_PROT_READ | VM_PROT_WRITE, VM_MAP_SHARED | VM_MAP_FIXED,
+                  0) != -EINVAL) {
+    rc = -10;
+    goto out;
+  }
+
+  /* 2. 64-bit compat GART BO mmap stays in [NV_DRM_COMPAT_MMAP_BASE, LIMIT). */
+  int64_t gva64 = nv_drm_mmap(p64, pfd64, 0, NV_PAGE_64K,
+                              VM_PROT_READ | VM_PROT_WRITE, VM_MAP_SHARED, 0);
+  if (gva64 <= 0 || (uint64_t)gva64 < NV_DRM_COMPAT_MMAP_BASE ||
+      (uint64_t)gva64 + NV_PAGE_64K > NV_DRM_COMPAT_MMAP_LIMIT) {
+    rc = -11;
+    goto out;
+  }
+  (void)vm_munmap_range(p64, (uint64_t)gva64, NV_PAGE_64K);
+
+  /* 3. BAR1 user map: IA-32 stays < 0xFFFF0000, rejects bad FIXED, 64-bit high. */
+  bar_fr = frame_alloc();
+  if (!bar_fr) {
+    rc = -12;
+    goto out;
+  }
+  uint64_t bva32 = 0, bva64 = 0;
+  if (nv_bar1_user_map(p32, bar_fr, NV_PAGE_4K, 0, 0, VM_MAP_SHARED, &bva32) !=
+          0 ||
+      bva32 < 0x10000ULL || bva32 + NV_PAGE_4K > 0xFFFF0000ULL ||
+      (uint64_t)(uint32_t)bva32 != bva32 ||
+      vm_range_hits_hole(p32->as, bva32, NV_PAGE_4K)) {
+    rc = -13;
+    goto out;
+  }
+  (void)vm_munmap_range(p32, bva32, NV_PAGE_4K);
+  if (nv_bar1_user_map(p32, bar_fr, NV_PAGE_4K, 0, 0xFFFF0000ULL,
+                       VM_MAP_SHARED | VM_MAP_FIXED, &bva32) != -EINVAL ||
+      nv_bar1_user_map(p32, bar_fr, NV_PAGE_4K, 0, KIMG_BASE,
+                       VM_MAP_SHARED | VM_MAP_FIXED, &bva32) != -EINVAL) {
+    rc = -14;
+    goto out;
+  }
+  if (nv_bar1_user_map(p64, bar_fr, NV_PAGE_4K, 0, 0, VM_MAP_SHARED, &bva64) !=
+          0 ||
+      bva64 < NV_DRM_COMPAT_MMAP_BASE ||
+      bva64 + NV_PAGE_4K > NV_DRM_COMPAT_MMAP_LIMIT) {
+    rc = -15;
+    goto out;
+  }
+  (void)vm_munmap_range(p64, bva64, NV_PAGE_4K);
+
+out:
+  if (pfd32 >= 0)
+    (void)file_close(p32, pfd32);
+  if (pfd64 >= 0)
+    (void)file_close(p64, pfd64);
+  if (pp32)
+    nv_drm_release_priv(NV_DRM_FD_PRIME, pp32);
+  if (pp64)
+    nv_drm_release_priv(NV_DRM_FD_PRIME, pp64);
+  if (bar_fr)
+    frame_free(bar_fr);
+  if (pid32 > 0)
+    (void)process_signal(pid32, HO_SIGKILL);
+  if (pid64 > 0)
+    (void)process_signal(pid64, HO_SIGKILL);
+  (void)process_reap_parked_now();
+  if (rc == 0 && frame_free_count() != f_before)
+    return -16;
+  return rc;
 }
 #endif
 

@@ -533,6 +533,22 @@ int vm_region_alloc_hole(struct addr_space *as, uint64_t start, uint64_t limit,
                          uint32_t flags, struct vm_object *obj,
                          uint64_t obj_off, uint64_t *out_base);
 
+/* Choose a free VA hole and atomically reserve a region under vm_lock,
+ * honouring native, 64-bit compat, and IA-32 (<4 GiB) address-space bounds
+ * while avoiding the compat kernel hole.
+ * - Native AS: bottom-up in [USER_MMAP_BASE_V2, USER_MMAP_LIMIT_V2).
+ * - IA-32 compat AS (x86_64: ia32 != 0 or va_hi <= 4 GiB): strictly below
+ *   min(va_hi, 0xFFFF0000), trying [max(lo, CP_KHOLE_HI), min(hi, 0xF7000000)),
+ *   then [max(lo, 0xF7000000), hi), then [lo, min(hi, KIMG_BASE)).
+ * - 64-bit compat AS: bottom-up in [compat_lo, compat_hi) when specified; when
+ *   compat_lo == 0 && compat_hi == 0, native window first then top-down compat
+ *   fallback matching vm_mmap(). */
+int vm_region_alloc_user_hole(struct addr_space *as, int ia32,
+                              uint64_t compat_lo, uint64_t compat_hi,
+                              uint64_t len, uint16_t prot, uint16_t kind,
+                              uint32_t flags, struct vm_object *obj,
+                              uint64_t obj_off, uint64_t *out_base);
+
 /* L56: remove-then-insert of a caller-named range as one critical section
  * (MAP_FIXED / MREMAP_FIXED).  Returns 0, -EINVAL or -ENOMEM. */
 int vm_region_install_fixed(struct addr_space *as, uint64_t base,

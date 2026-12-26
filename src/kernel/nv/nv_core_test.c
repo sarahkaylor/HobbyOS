@@ -456,6 +456,7 @@ TEST(test_nv_kernel_mmu_ver3) {
 }
 
 extern int nv_drm_test_prime_roundtrip(void);
+extern int nv_drm_test_ia32_mmap_bounds(void);
 
 TEST(test_nv_rtx6000_ada_and_prime) {
   /* RTX 6000 Ada (10de:26b1) 48 GiB non-ECC and ECC LOCAL_MEM_RANGE decoding.
@@ -472,6 +473,8 @@ TEST(test_nv_rtx6000_ada_and_prime) {
 
   /* PRIME/DMA-BUF export, cross-client import, lseek size & refcount lifecycle. */
   EXPECT_EQ(nv_drm_test_prime_roundtrip(), 0);
+  /* IA-32 & 64-bit compat VA bounds for DRM GART BO and BAR1 VRAM mmap. */
+  EXPECT_EQ(nv_drm_test_ia32_mmap_bounds(), 0);
   tests_run++;
 }
 

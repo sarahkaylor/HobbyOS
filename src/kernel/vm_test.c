@@ -3129,6 +3129,174 @@ static void test_vm_alloc_hole_atomic(void) {
   EXPECT_EQ(frame_free_count(), free0);
 }
 
+static void test_vm_alloc_user_hole_bounds(void) {
+  tests_run++;
+  uart_puts("  Running test_vm_alloc_user_hole_bounds...\n");
+
+  int free0 = frame_free_count();
+  uint64_t b = 0;
+
+  /* Argument validation. */
+  EXPECT_EQ(vm_region_alloc_user_hole(0, 0, 0, 0, FRAME_SIZE, VM_PROT_READ,
+                                      VMK_ANON, VM_MAP_PRIVATE, 0, 0, &b),
+            -EINVAL);
+
+  /* 1. Native AS stays strictly inside [USER_MMAP_BASE_V2, USER_MMAP_LIMIT_V2). */
+  struct addr_space *as_nat = vm_as_create(VM_TEST_TAG);
+  ASSERT(as_nat != 0);
+  EXPECT_EQ(vm_region_alloc_user_hole(as_nat, 0, 0, 0, 0, VM_PROT_READ,
+                                      VMK_ANON, VM_MAP_PRIVATE, 0, 0, &b),
+            -EINVAL);
+  EXPECT_EQ(vm_region_alloc_user_hole(as_nat, 0, 0, 0, 123, VM_PROT_READ,
+                                      VMK_ANON, VM_MAP_PRIVATE, 0, 0, &b),
+            -EINVAL);
+  EXPECT_EQ(vm_region_alloc_user_hole(as_nat, 0, 0x200000ULL, 0x100000ULL,
+                                      FRAME_SIZE, VM_PROT_READ, VMK_ANON,
+                                      VM_MAP_PRIVATE, 0, 0, &b),
+            -EINVAL);
+  EXPECT_EQ(vm_region_alloc_user_hole(as_nat, 0, 0x700000000000ULL,
+                                      0x7F0000000000ULL, 2ULL * FRAME_SIZE,
+                                      VM_PROT_READ | VM_PROT_WRITE, VMK_FB,
+                                      VM_MAP_SHARED, 0, 0, &b),
+            0);
+  EXPECT_EQ((b >= USER_MMAP_BASE_V2 &&
+             b + 2ULL * FRAME_SIZE <= USER_MMAP_LIMIT_V2),
+            1);
+  vm_as_teardown(as_nat);
+
+  /* 2. 64-bit compat AS: dedicated high band + default window->compat fallback. */
+  struct addr_space *as64 = vm_as_create(VM_TEST_TAG);
+  ASSERT(as64 != 0);
+  EXPECT_EQ(vm_as_set_layout(as64, VM_LAYOUT_COMPAT), 0);
+
+  uint64_t b_hi = 0;
+  EXPECT_EQ(vm_region_alloc_user_hole(as64, 0, 0x700000000000ULL,
+                                      0x7F0000000000ULL, 4ULL * FRAME_SIZE,
+                                      VM_PROT_READ | VM_PROT_WRITE, VMK_FB,
+                                      VM_MAP_SHARED, 0, 0, &b_hi),
+            0);
+  EXPECT_EQ((b_hi >= 0x700000000000ULL &&
+             b_hi + 4ULL * FRAME_SIZE <= 0x7F0000000000ULL),
+            1);
+
+  /* Default (0, 0) uses native MMAP window first, then falls back top-down to
+     [khole_hi, CP_MMAP_TOP) once the native window is full. */
+  uint64_t b_def1 = 0;
+  EXPECT_EQ(vm_region_alloc_user_hole(as64, 0, 0, 0, 2ULL * FRAME_SIZE,
+                                      VM_PROT_READ | VM_PROT_WRITE, VMK_ANON,
+                                      VM_MAP_PRIVATE, 0, 0, &b_def1),
+            0);
+  EXPECT_EQ((b_def1 >= USER_MMAP_BASE_V2 &&
+             b_def1 + 2ULL * FRAME_SIZE <= USER_MMAP_LIMIT_V2),
+            1);
+  EXPECT_EQ(vm_region_remove(as64, b_def1, 2ULL * FRAME_SIZE), 0);
+  EXPECT_EQ(vm_region_insert(as64, USER_MMAP_BASE_V2,
+                             USER_MMAP_LIMIT_V2 - USER_MMAP_BASE_V2, 0,
+                             VMK_ANON, VM_MAP_PRIVATE, 0, 0),
+            0);
+  uint64_t b_fb = 0;
+  EXPECT_EQ(vm_region_alloc_user_hole(as64, 0, 0, 0, 2ULL * FRAME_SIZE,
+                                      VM_PROT_READ | VM_PROT_WRITE, VMK_ANON,
+                                      VM_MAP_PRIVATE, 0, 0, &b_fb),
+            0);
+#ifdef __x86_64__
+  EXPECT_EQ((b_fb >= CP_KHOLE_HI && b_fb + 2ULL * FRAME_SIZE <= CP_MMAP_TOP),
+            1);
+#else
+  EXPECT_EQ(
+      (b_fb >= ARM_COMPAT_KHOLE_HI && b_fb + 2ULL * FRAME_SIZE <= CP_MMAP_TOP),
+      1);
+#endif
+  EXPECT_EQ(vm_range_hits_hole(as64, b_fb, 2ULL * FRAME_SIZE), 0);
+  vm_as_teardown(as64);
+
+#ifdef __x86_64__
+  /* 3. IA-32 compat AS: all bands stay < 0xFFFF0000 and avoid kernel hole. */
+  struct addr_space *as32 = vm_as_create(VM_TEST_TAG);
+  ASSERT(as32 != 0);
+  EXPECT_EQ(vm_as_set_layout(as32, VM_LAYOUT_COMPAT), 0);
+  as32->va_lo = 0x10000ULL;
+  as32->va_hi = 0xFFFF0000ULL;
+
+  /* Even when caller passes 64-bit DRM/BAR1/Venus compat bounds, IA-32 stays
+     strictly in Band 1 [CP_KHOLE_HI, 0xF7000000). */
+  uint64_t b1 = 0;
+  EXPECT_EQ(vm_region_alloc_user_hole(as32, 1, 0x700000000000ULL,
+                                      0x7F0000000000ULL, 4ULL * FRAME_SIZE,
+                                      VM_PROT_READ | VM_PROT_WRITE, VMK_FB,
+                                      VM_MAP_SHARED, 0, 0, &b1),
+            0);
+  EXPECT_EQ((b1 >= CP_KHOLE_HI && b1 + 4ULL * FRAME_SIZE <= 0xF7000000ULL), 1);
+  EXPECT_EQ(((uint64_t)(uint32_t)b1 == b1), 1);
+  EXPECT_EQ(vm_range_hits_hole(as32, b1, 4ULL * FRAME_SIZE), 0);
+
+  /* Auto-detection via as->va_hi <= 4 GiB with ia32=0 also stays < 4 GiB. */
+  uint64_t b1_auto = 0;
+  EXPECT_EQ(vm_region_alloc_user_hole(as32, 0, 0, 0, 2ULL * FRAME_SIZE,
+                                      VM_PROT_READ | VM_PROT_WRITE, VMK_ANON,
+                                      VM_MAP_PRIVATE, 0, 0, &b1_auto),
+            0);
+  EXPECT_EQ((b1_auto >= CP_KHOLE_HI &&
+             b1_auto + 2ULL * FRAME_SIZE <= 0xF7000000ULL),
+            1);
+  EXPECT_EQ(vm_region_remove(as32, b1, 4ULL * FRAME_SIZE), 0);
+  EXPECT_EQ(vm_region_remove(as32, b1_auto, 2ULL * FRAME_SIZE), 0);
+
+  /* Fill Band 1 -> must fall back to Band 2 [0xF7000000, 0xFFFF0000). */
+  EXPECT_EQ(vm_region_insert(as32, CP_KHOLE_HI, 0xF7000000ULL - CP_KHOLE_HI, 0,
+                             VMK_ANON, VM_MAP_PRIVATE, 0, 0),
+            0);
+  uint64_t b2 = 0;
+  EXPECT_EQ(vm_region_alloc_user_hole(as32, 1, 0, 0, 2ULL * FRAME_SIZE,
+                                      VM_PROT_READ | VM_PROT_WRITE, VMK_ANON,
+                                      VM_MAP_PRIVATE, 0, 0, &b2),
+            0);
+  EXPECT_EQ((b2 >= 0xF7000000ULL && b2 + 2ULL * FRAME_SIZE <= 0xFFFF0000ULL),
+            1);
+  EXPECT_EQ(vm_region_remove(as32, b2, 2ULL * FRAME_SIZE), 0);
+
+  /* Fill Band 2 -> must fall back to Band 3 [0x10000, KIMG_BASE). */
+  EXPECT_EQ(vm_region_insert(as32, 0xF7000000ULL, 0xFFFF0000ULL - 0xF7000000ULL,
+                             0, VMK_ANON, VM_MAP_PRIVATE, 0, 0),
+            0);
+  uint64_t b3 = 0;
+  EXPECT_EQ(vm_region_alloc_user_hole(as32, 1, 0, 0, 2ULL * FRAME_SIZE,
+                                      VM_PROT_READ | VM_PROT_WRITE, VMK_ANON,
+                                      VM_MAP_PRIVATE, 0, 0, &b3),
+            0);
+  EXPECT_EQ((b3 >= 0x10000ULL && b3 + 2ULL * FRAME_SIZE <= KIMG_BASE), 1);
+  EXPECT_EQ(vm_range_hits_hole(as32, b3, 2ULL * FRAME_SIZE), 0);
+  EXPECT_EQ(vm_region_remove(as32, b3, 2ULL * FRAME_SIZE), 0);
+
+  /* Fill Band 3 -> must fail -ENOMEM (never enter kernel hole or >= 4 GiB). */
+  EXPECT_EQ(vm_region_insert(as32, 0x10000ULL, KIMG_BASE - 0x10000ULL, 0,
+                             VMK_ANON, VM_MAP_PRIVATE, 0, 0),
+            0);
+  uint64_t b_full = 0;
+  EXPECT_EQ(vm_region_alloc_user_hole(as32, 1, 0, 0, FRAME_SIZE, VM_PROT_READ,
+                                      VMK_ANON, VM_MAP_PRIVATE, 0, 0, &b_full),
+            -ENOMEM);
+  vm_as_teardown(as32);
+
+  /* Explicit ia32=1 with 64-bit va_hi still stays strictly < 0xFFFF0000. */
+  struct addr_space *as32_flag = vm_as_create(VM_TEST_TAG);
+  ASSERT(as32_flag != 0);
+  EXPECT_EQ(vm_as_set_layout(as32_flag, VM_LAYOUT_COMPAT), 0);
+  uint64_t b_flag = 0;
+  EXPECT_EQ(vm_region_alloc_user_hole(as32_flag, 1, 0x700000000000ULL,
+                                      0x7F0000000000ULL, 2ULL * FRAME_SIZE,
+                                      VM_PROT_READ | VM_PROT_WRITE, VMK_FB,
+                                      VM_MAP_SHARED, 0, 0, &b_flag),
+            0);
+  EXPECT_EQ((b_flag >= CP_KHOLE_HI &&
+             b_flag + 2ULL * FRAME_SIZE <= 0xFFFF0000ULL),
+            1);
+  vm_as_teardown(as32_flag);
+#endif
+
+  EXPECT_EQ(frame_free_count(), free0);
+}
+
 /* M6/L77: verify(buf) == publish(buf), asserted on the publish path.
  *
  * L76 ended with an executable page PUBLISHED as verified (`[PUB] … zero=4096
@@ -3537,6 +3705,7 @@ void vm_test_suite(void) {
   test_vm_jit_arena(); /* M6/L38: exec mappings cluster in one +-2 GiB span */
   test_vm_jit_arena_gap_end(); /* M6/L38: the arena stops at the gap's end */
   test_vm_alloc_hole_atomic(); /* L56: find+reserve is one critical section */
+  test_vm_alloc_user_hole_bounds();
   test_vm_dso_bases_distinct();
   test_fs_dso_identity_pair();
   vm_test_cleanup_big_bin();
