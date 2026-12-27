@@ -365,7 +365,8 @@ int  nv_sync_get_wait_sems_batch(struct nv_syncobj_table *t,
                                  const uint32_t *handles,
                                  const uint64_t *points, uint32_t count,
                                  uint64_t *out_vas, uint64_t *out_vals,
-                                 uint32_t *out_cnt, int *all_hw_out);
+                                 uint32_t max_out, uint32_t *out_cnt,
+                                 int *all_hw_out);
 int  nv_sync_ioctl_create(struct nv_syncobj_table *t, uint32_t flags, uint32_t *handle);
 int  nv_sync_ioctl_destroy(struct nv_syncobj_table *t, uint32_t handle);
 int  nv_sync_ioctl_reset(struct nv_syncobj_table *t, const uint32_t *handles, uint32_t count);

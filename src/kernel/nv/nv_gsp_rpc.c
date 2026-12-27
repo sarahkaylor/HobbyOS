@@ -162,8 +162,8 @@ static constexpr uint8_t  GSP_NVCD_GROUP_RM         = 1U;
 static constexpr uint8_t  GSP_RMCD_TYPE_RCDIAG      = 147U; /* 0x93 RmRcDiagReport */
 static constexpr uint32_t GSP_RCDIAG_MAX_ENTRIES    = 200U;
 static constexpr uint32_t GSP_RCDIAG_REPORT_BYTES   = 3272U;
-static constexpr uint32_t GSP_RCDIAG_LOG_MAX_RECS   = 4U;
-static constexpr uint32_t GSP_RCDIAG_LOG_MAX_FIELDS = 24U;
+static constexpr uint32_t GSP_RCDIAG_LOG_MAX_RECS   = 8U;
+static constexpr uint32_t GSP_RCDIAG_LOG_MAX_FIELDS = 48U;
 
 /* OpenRM 570.144 rpc_rc_triggered_v17_02 header (48B) + RmRcDiagReport (3272B). */
 struct gsp_rc_triggered_hdr {
@@ -567,9 +567,12 @@ static int msgq_recv_one(uint8_t *dst, uint32_t expected, int continuation,
  * `CONTINUATION_RECORD` elements into a single contiguous `rpc_alloc()` buffer.
  * A response larger than `GSP_MAX_SINGLE_RPC_SIZE` fills the first element to
  * capacity and streams remaining payload in subsequent continuation elements;
- * callers may also pass `min_expected_len` to force waiting for continuations.
+ * callers may also pass `(expected_fn, min_expected_len)` so `min_expected_len`
+ * only enforces continuation reads for a matching reply and never misreads an
+ * intervening shorter async event (e.g. `POST_NOCAT_RECORD`) as fragmented.
  */
-static struct nv_gsp_rpc_hdr *msgq_recv_full(uint32_t min_expected_len,
+static struct nv_gsp_rpc_hdr *msgq_recv_full(uint32_t expected_fn,
+                                             uint32_t min_expected_len,
                                              uint32_t timeout_ms,
                                              int *err_out) {
   int rc = msgq_wait_pages(GSP_RPC_HDR_SIZE, timeout_ms);
@@ -586,8 +589,11 @@ static struct nv_gsp_rpc_hdr *msgq_recv_full(uint32_t min_expected_len,
     return 0;
   }
 
-  uint32_t alloc_sz =
-      (first_len > min_expected_len) ? first_len : min_expected_len;
+  uint32_t want_min =
+      (expected_fn != 0U && peek->function == expected_fn)
+          ? min_expected_len
+          : 0U;
+  uint32_t alloc_sz = (first_len > want_min) ? first_len : want_min;
   uint8_t *buf = (uint8_t *)rpc_alloc(alloc_sz);
   if (!buf) {
     *err_out = -ENOMEM;
@@ -602,8 +608,7 @@ static struct nv_gsp_rpc_hdr *msgq_recv_full(uint32_t min_expected_len,
   }
 
   uint32_t got = first_len;
-  uint32_t remain =
-      (min_expected_len > got) ? (min_expected_len - got) : 0U;
+  uint32_t remain = (want_min > got) ? (want_min - got) : 0U;
 
   while (remain ||
          (first_len == GSP_MAX_SINGLE_RPC_SIZE && msgq_used_pages() >= 1U)) {
@@ -884,11 +889,17 @@ static void gsp_dump_rc_journal(const uint8_t *buf, uint32_t len) {
         print_int((int)dh.process_id);
         uint32_t data_off = diag_off + (uint32_t)sizeof(struct gsp_rc_diag_hdr);
         uint32_t printed = 0;
+        uint32_t skipped_zero = 0;
+        int filter_zero = (cnt > GSP_RCDIAG_LOG_MAX_FIELDS) ? 1 : 0;
         for (uint32_t k = 0; k < cnt && printed < GSP_RCDIAG_LOG_MAX_FIELDS; k++) {
           struct gsp_rc_diag_entry ent;
           memcpy(&ent, buf + data_off + k * (uint32_t)sizeof(ent), sizeof(ent));
           if (ent.offset == 0U && ent.value == 0U && ent.tag == 0U)
             continue;
+          if (filter_zero && ent.value == 0U) {
+            skipped_zero++;
+            continue;
+          }
           uart_puts(" [");
           uart_print_hex(ent.offset);
           if (ent.tag != 0U) {
@@ -898,6 +909,11 @@ static void gsp_dump_rc_journal(const uint8_t *buf, uint32_t len) {
           uart_puts("]=");
           uart_print_hex(ent.value);
           printed++;
+        }
+        if (skipped_zero > 0U) {
+          uart_puts(" (z=");
+          print_int((int)skipped_zero);
+          uart_puts(")");
         }
         uart_puts("\n");
       }
@@ -1130,7 +1146,7 @@ static struct nv_gsp_rpc_hdr *msg_recv_match(uint32_t fn,
   for (;;) {
     int err = 0;
     struct nv_gsp_rpc_hdr *rpc =
-        msgq_recv_full(min_expected_len, timeout_ms, &err);
+        msgq_recv_full(fn, min_expected_len, timeout_ms, &err);
     if (!rpc) {
       *err_out = err ? err : -EIO;
       return 0;
@@ -1144,7 +1160,7 @@ static struct nv_gsp_rpc_hdr *msg_recv_match(uint32_t fn,
       while (g_msgq_rptr && g_msgq_wptr && *g_msgq_rptr != *g_msgq_wptr) {
         int derr = 0;
         struct nv_gsp_rpc_hdr *er =
-            msgq_recv_full(0, GSP_DRAIN_TIMEOUT_MS, &derr);
+            msgq_recv_full(0U, 0, GSP_DRAIN_TIMEOUT_MS, &derr);
         if (!er)
           break;
         if (er->rpc_result) {
@@ -1420,7 +1436,7 @@ void nv_gsp_drain_events(void) {
   for (int i = 0; i < GSP_DRAIN_MAX_EVENTS && *g_msgq_rptr != *g_msgq_wptr;
        i++) {
     int err = 0;
-    struct nv_gsp_rpc_hdr *er = msgq_recv_full(0, GSP_DRAIN_TIMEOUT_MS, &err);
+    struct nv_gsp_rpc_hdr *er = msgq_recv_full(0U, 0, GSP_DRAIN_TIMEOUT_MS, &err);
     if (!er)
       break;
     if (er->rpc_result)

@@ -1532,6 +1532,7 @@ static int handle_exec(struct process *p, struct nv_drm_client *c, uint64_t arg)
       }
       if (nv_sync_get_wait_sems_batch(c->syncobjs, wh, wp, ex.wait_count,
                                       hw_wait_vas, hw_wait_vals,
+                                      NV_CHAN_MAX_HW_WAITS,
                                       &hw_wait_cnt, &all_hw) != 0)
         all_hw = 0;
     }

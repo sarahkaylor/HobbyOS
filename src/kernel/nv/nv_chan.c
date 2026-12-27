@@ -214,6 +214,7 @@ _Static_assert(NVC36F_SEM_ADDR_HI    == NVC36F_SEM_ADDR_LO + 4U &&
 
 static constexpr uint32_t NVC36F_SEM_OP_RELEASE              = 0x00000001U;
 static constexpr uint32_t NVC36F_SEM_OP_ACQ_STRICT_GEQ       = 0x00000002U;
+static constexpr uint32_t NVC36F_SEM_ACQ_SWITCH_TSG_EN       = (1U << 12);
 static constexpr uint32_t NVC36F_SEM_RELEASE_WFI_EN          = (1U << 20);
 static constexpr uint32_t NVC36F_SEM_PAYLOAD_64BIT           = (1U << 24);
 
@@ -591,8 +592,10 @@ static constexpr uint32_t NV_DIAG_SENTINEL_NO_USERD  = 0xDEAD0000U;
 static constexpr uint32_t NV_DIAG_SENTINEL_NO_PRAMIN = 0xDEAD0001U;
 static constexpr uint32_t NV_DIAG_SEM_DUMP_COUNT     = 12U;
 static constexpr uint32_t NV_DIAG_GP_TAIL_COUNT      = 8U;
-static constexpr uint32_t NV_DIAG_GP_ACTIVE_COUNT    = 12U;
-static constexpr uint32_t NV_DIAG_GP_PEEK_ENTRIES    = 3U;
+static constexpr uint32_t NV_DIAG_GP_ACTIVE_COUNT    = 16U;
+static constexpr uint32_t NV_DIAG_GP_LOOKBACK_MAX    = 6U;
+static constexpr uint32_t NV_DIAG_GP_LOOKBACK_MIN    = 2U;
+static constexpr uint32_t NV_DIAG_GP_PEEK_ENTRIES    = 8U;
 static constexpr uint32_t NV_DIAG_GP_PEEK_DWORDS     = 12U;
 static constexpr uint32_t NV_DIAG_PB_DUMP_DWORDS     = 24U;
 static constexpr uint32_t NV_DIAG_KPUSH_TAIL_DWORDS  = 16U;
@@ -2196,7 +2199,8 @@ int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
         w[nw++] = (uint32_t)(va >> NV_HI32_SHIFT);
         w[nw++] = (uint32_t)(val & NV_U32_MASK);
         w[nw++] = (uint32_t)(val >> NV_HI32_SHIFT);
-        w[nw++] = NVC36F_SEM_OP_ACQ_STRICT_GEQ | NVC36F_SEM_PAYLOAD_64BIT;
+        w[nw++] = NVC36F_SEM_OP_ACQ_STRICT_GEQ | NVC36F_SEM_ACQ_SWITCH_TSG_EN |
+                  NVC36F_SEM_PAYLOAD_64BIT;
       }
     }
     if (l2g) {
@@ -2231,7 +2235,7 @@ int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
     uint32_t bytes = raw_len & ~NV_CHAN_PUSH_NO_PREFETCH;
     if (bytes > 0U) {
       int sync_wait = ((raw_len & NV_CHAN_PUSH_NO_PREFETCH) != 0U) ||
-                      (l2g && !first_pb_synced);
+                      ((l2g || has_hw_waits) && !first_pb_synced);
       first_pb_synced = 1;
       ch->last_pb_va = push_vas[i];
       ch->last_pb_bytes = bytes;
@@ -2911,7 +2915,12 @@ void nv_chan_query_mmu_fault_info(uint32_t target_chid) {
   }
 }
 
+static volatile uint32_t g_chan_diag_busy = 0U;
+
 void nv_chan_dump_active_debug(void) {
+  if (__atomic_exchange_n(&g_chan_diag_busy, 1U, __ATOMIC_ACQ_REL) != 0U)
+    return;
+
   uart_puts("[NV DIAG] sems[1..12]:");
   for (uint32_t s = 1; s <= NV_DIAG_SEM_DUMP_COUNT; s++) {
     uart_puts(" "); print_int((int)s);
@@ -2926,6 +2935,7 @@ void nv_chan_dump_active_debug(void) {
     volatile uint32_t *u = (volatile uint32_t *)cs->userd_va;
     uint32_t bget = u ? u[NV_USERD_GP_GET >> NV_DWORD_SHIFT] : NV_DIAG_SENTINEL_NO_USERD;
     uint32_t bput = u ? u[NV_USERD_GP_PUT >> NV_DWORD_SHIFT] : NV_DIAG_SENTINEL_NO_USERD;
+    uint32_t sget = chan_read_gp_get(cs);
     uint32_t pget = NV_DIAG_SENTINEL_NO_PRAMIN;
     uint32_t pput = NV_DIAG_SENTINEL_NO_PRAMIN;
     if (!cs->userd_sys_bo.contig_phys && ch->userd_phys) {
@@ -2936,7 +2946,7 @@ void nv_chan_dump_active_debug(void) {
     uart_puts(" eng=0x"); uart_print_hex(ch->engine_type);
     uart_puts(" tok=0x"); uart_print_hex(ch->doorbell_token);
     uart_puts(" sw_put="); print_int((int)ch->gpfifo_put);
-    uart_puts(" sem_get="); print_int((int)chan_read_gp_get(cs));
+    uart_puts(" sem_get="); print_int((int)sget);
     uart_puts(" gp_get=0x"); uart_print_hex(bget);
     uart_puts(" gp_put=0x"); uart_print_hex(bput);
     if (!cs->userd_sys_bo.contig_phys) {
@@ -2948,21 +2958,33 @@ void nv_chan_dump_active_debug(void) {
     uart_puts("\n");
 
     volatile uint32_t *gp = (volatile uint32_t *)phys_to_virt(ch->gpfifo_phys);
-    uint32_t gstart = (bget < NV_CHAN_GPFIFO_NUM && bget != bput)
-                          ? bget
-                          : ((ch->gpfifo_put > NV_DIAG_GP_TAIL_COUNT)
-                                 ? (ch->gpfifo_put - NV_DIAG_GP_TAIL_COUNT) : 0U);
-    uint32_t ngp = (bget < NV_CHAN_GPFIFO_NUM && bget != bput)
-                       ? NV_DIAG_GP_ACTIVE_COUNT : NV_DIAG_GP_TAIL_COUNT;
+    int active = (bget < NV_CHAN_GPFIFO_NUM && bget != bput);
+    uint32_t lookback = 0U;
+    uint32_t gstart = 0U;
+    uint32_t ngp = NV_DIAG_GP_TAIL_COUNT;
+    if (active) {
+      uint32_t delta = (bget - sget) & (NV_CHAN_GPFIFO_NUM - 1U);
+      lookback = (delta >= NV_DIAG_GP_LOOKBACK_MIN) ? delta : NV_DIAG_GP_LOOKBACK_MIN;
+      if (lookback > NV_DIAG_GP_LOOKBACK_MAX)
+        lookback = NV_DIAG_GP_LOOKBACK_MAX;
+      if (cs->gp_put_total < (uint64_t)lookback)
+        lookback = (uint32_t)cs->gp_put_total;
+      gstart = (bget - lookback) & (NV_CHAN_GPFIFO_NUM - 1U);
+      ngp = NV_DIAG_GP_ACTIVE_COUNT;
+    } else {
+      gstart = (ch->gpfifo_put > NV_DIAG_GP_TAIL_COUNT)
+                   ? (ch->gpfifo_put - NV_DIAG_GP_TAIL_COUNT) : 0U;
+    }
     for (uint32_t k = 0; k < ngp; k++) {
       uint32_t g = (gstart + k) & (NV_CHAN_GPFIFO_NUM - 1U);
-      if (bget != bput && g == (bput & (NV_CHAN_GPFIFO_NUM - 1U)))
+      if (active && k >= lookback && g == (bput & (NV_CHAN_GPFIFO_NUM - 1U)))
         break;
       uint32_t w0 = gp[g * NV_GP_ENTRY_WORDS + 0U];
       uint32_t w1 = gp[g * NV_GP_ENTRY_WORDS + 1U];
       uint64_t gva = ((uint64_t)(w1 & NV_GP_ENTRY1_HI_VA_MASK) << NV_HI32_SHIFT) | (uint64_t)w0;
       uint32_t gbytes = ((w1 >> NV_GP_ENTRY1_LEN_SHIFT) & NV_GP_ENTRY1_LEN_MASK) << NV_DWORD_SHIFT;
-      uart_puts("  gp["); uart_print_hex(g);
+      uart_puts((active && g == bget) ? " *gp[" : "  gp[");
+      uart_print_hex(g);
       uart_puts("] va="); uart_print_hex(gva);
       uart_puts(" len="); print_int((int)gbytes);
       uart_puts(" sync="); print_int((w1 & NV_GP_ENTRY1_SYNC_WAIT) ? 1 : 0);
@@ -3053,6 +3075,7 @@ void nv_chan_dump_active_debug(void) {
   nv_chan_diag_lookup_fault(0ULL, 0ULL);
   nv_chan_query_mmu_fault_info(0U);
   nv_gsp_dump_logs();
+  __atomic_store_n(&g_chan_diag_busy, 0U, __ATOMIC_RELEASE);
 }
 
 #endif /* __x86_64__ */

@@ -282,17 +282,16 @@ TEST(test_nv_kernel_mmu_and_sync) {
 
     uint32_t wh[3] = {hsig, hb, ht};
     uint64_t wp[3] = {0ULL, 0ULL, TEST_BATCH_PT};
-    uint64_t ovas[3] = {0}, ovals[3] = {0};
+    uint64_t ovas[4] = {0}, ovals[4] = {0};
     uint32_t ocnt = 0;
     int all_hw = 0;
-    ASSERT(nv_sync_get_wait_sems_batch(bt, wh, wp, 3U, ovas, ovals, &ocnt, &all_hw) == 0);
-    ASSERT(all_hw == 1 && ocnt == 2U);
+    ASSERT(nv_sync_get_wait_sems_batch(bt, wh, wp, 3U, ovas, ovals, 4U, &ocnt, &all_hw) == 0);
+    ASSERT(all_hw == 1 && ocnt == 1U);
     ASSERT(ovas[0] == bva && ovals[0] == btgt);
-    ASSERT(ovas[1] == bva && ovals[1] == btgt);
 
     uint32_t swh[2] = {hb, hemp};
     uint64_t swp[2] = {0ULL, 0ULL};
-    ASSERT(nv_sync_get_wait_sems_batch(bt, swh, swp, 2U, ovas, ovals, &ocnt, &all_hw) == 0);
+    ASSERT(nv_sync_get_wait_sems_batch(bt, swh, swp, 2U, ovas, ovals, 4U, &ocnt, &all_hw) == 0);
     ASSERT(all_hw == 0 && ocnt == 0U);
 
     nv_sync_write_sem(bslot, btgt);
@@ -300,6 +299,32 @@ TEST(test_nv_kernel_mmu_and_sync) {
     uint64_t qpt = 0;
     ASSERT(nv_sync_ioctl_query(bt, &ht, &qpt, 1, 0) == 0);
     ASSERT(qpt == TEST_BATCH_PT);
+
+    /* Multi-queue out-of-order timeline wait & SW signal ordering check. */
+    uint32_t hmq = 0, hmb = 0;
+    ASSERT(nv_sync_ioctl_create(bt, 0, &hmq) == 0);
+    ASSERT(nv_sync_ioctl_create(bt, 0, &hmb) == 0);
+    uint64_t mva1 = 0, mtgt1 = 0, mva2 = 0, mtgt2 = 0;
+    uint32_t msl1 = 0, msl2 = 0;
+    ASSERT(nv_sync_alloc_sem_seq(&mva1, &msl1, &mtgt1) == 0);
+    ASSERT(nv_sync_alloc_sem_seq(&mva2, &msl2, &mtgt2) == 0);
+    uint64_t p1 = 10ULL, p2 = 11ULL, p3 = 12ULL;
+    ASSERT(nv_sync_attach_fences_batch(bt, &hmq, &p1, 1U, msl1, mtgt1, 1) == 0);
+    ASSERT(nv_sync_attach_fences_batch(bt, &hmq, &p2, 1U, msl2, mtgt2, 1) == 0);
+    ASSERT(nv_sync_ioctl_signal(bt, &hmq, &p3, 1) == 0);
+    nv_sync_write_sem(msl2, mtgt2);
+    ASSERT(nv_sync_ioctl_query(bt, &hmq, &qpt, 1, 0) == 0);
+    ASSERT(qpt == 0ULL);
+    EXPECT_EQ(nv_sync_ioctl_wait(0, bt, &hmq, &p3, 1, 0, 0, 1, 0), -ETIME);
+    ASSERT(nv_sync_get_wait_sems_batch(bt, &hmq, &p3, 1U, ovas, ovals, 4U, &ocnt, &all_hw) == 0);
+    ASSERT(all_hw == 1 && ocnt == 1U && ovas[0] == mva1 && ovals[0] == mtgt1);
+    ASSERT(nv_sync_ioctl_transfer(bt, hmq, p3, hmb, 0, 0) == 0);
+    EXPECT_EQ(nv_sync_ioctl_wait(0, bt, &hmb, 0, 1, 0, 0, 0, 0), -ETIME);
+    nv_sync_write_sem(msl1, mtgt1);
+    EXPECT_EQ(nv_sync_ioctl_wait(0, bt, &hmb, 0, 1, 0, 0, 0, 0), 0);
+    ASSERT(nv_sync_ioctl_query(bt, &hmq, &qpt, 1, 0) == 0);
+    ASSERT(qpt == p3);
+
     nv_syncobj_table_destroy(bt);
 
     uint64_t bva2 = 0, btgt2 = 0;

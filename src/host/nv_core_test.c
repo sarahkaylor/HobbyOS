@@ -904,7 +904,8 @@ static void test_sync_and_syncobj(void) {
     assert(nv_sync_attach_fences_batch(tbl, out_hs, out_pts, 2U,
                                        bslot, btgt, 1) == 0);
 
-    /* Mix of already-signaled (h_sig) + pending binary (hb) + pending timeline (ht). */
+    /* Mix of already-signaled (h_sig) + pending binary (hb) + pending timeline (ht).
+     * Duplicate waits on the same HW semaphore VA coalesce into one ACQ entry. */
     uint32_t w_hs[3] = {h_sig, hb, ht};
     uint64_t w_pts[3] = {0ULL, 0ULL, BATCH_TL_PT};
     uint64_t out_vas[3] = {0};
@@ -912,16 +913,17 @@ static void test_sync_and_syncobj(void) {
     uint32_t out_cnt = 0;
     int all_hw = 0;
     assert(nv_sync_get_wait_sems_batch(tbl, w_hs, w_pts, 3U,
-                                       out_vas, out_vals, &out_cnt, &all_hw) == 0);
-    assert(all_hw == 1 && out_cnt == 2U);
+                                       out_vas, out_vals, 3U,
+                                       &out_cnt, &all_hw) == 0);
+    assert(all_hw == 1 && out_cnt == 1U);
     assert(out_vas[0] == bva && out_vals[0] == btgt);
-    assert(out_vas[1] == bva && out_vals[1] == btgt);
 
     /* Unsubmitted binary in batch forces SW fallback (all_hw == 0). */
     uint32_t w_sw_hs[2] = {hb, hemp};
     uint64_t w_sw_pts[2] = {0ULL, 0ULL};
     assert(nv_sync_get_wait_sems_batch(tbl, w_sw_hs, w_sw_pts, 2U,
-                                       out_vas, out_vals, &out_cnt, &all_hw) == 0);
+                                       out_vas, out_vals, 3U,
+                                       &out_cnt, &all_hw) == 0);
     assert(all_hw == 0 && out_cnt == 0U);
 
     /* Signal GPU sem -> both outputs resolve as already-signaled and release bslot. */
@@ -936,6 +938,118 @@ static void test_sync_and_syncobj(void) {
     assert(nv_sync_alloc_sem_seq(&bva2, &bslot2, &btgt2) == 0);
     assert(bslot2 == bslot && btgt2 > btgt);
     nv_sync_free_sem_slot(bslot2);
+  }
+
+  /* Multi-queue out-of-order timeline chain ordering (dma_fence_chain semantics):
+   *   1. Earlier unsignaled point (10) MUST block waiting/transfer/export/HW-batch
+   *      on later already-signaled point (11).
+   *   2. SW timeline signal (21) above pending HW point (20) MUST NOT overwrite
+   *      max_signaled_pt or discard point 20's in-flight HW fence.
+   *   3. Multiple concurrent unsignaled points (30 on slot A, 31 on slot B) MUST
+   *      all appear in batched HW waits, respect max_out SW fallback, and snapshot
+   *      as a chained multi-fence binary syncobj on TRANSFER. */
+  {
+    uint32_t h_mq = 0, h_b1 = 0, h_b2 = 0;
+    assert(nv_sync_ioctl_create(tbl, 0, &h_mq) == 0);
+    assert(nv_sync_ioctl_create(tbl, 0, &h_b1) == 0);
+    assert(nv_sync_ioctl_create(tbl, 0, &h_b2) == 0);
+
+    uint64_t va_a = 0, tgt_a = 0, va_b = 0, tgt_b = 0;
+    uint32_t sl_a = 0, sl_b = 0;
+    assert(nv_sync_alloc_sem_seq(&va_a, &sl_a, &tgt_a) == 0);
+    assert(nv_sync_alloc_sem_seq(&va_b, &sl_b, &tgt_b) == 0);
+    assert(sl_a != sl_b);
+
+    uint64_t pt10 = 10ULL, pt11 = 11ULL;
+    assert(nv_sync_attach_fences_batch(tbl, &h_mq, &pt10, 1U, sl_a, tgt_a, 1) == 0);
+    assert(nv_sync_attach_fences_batch(tbl, &h_mq, &pt11, 1U, sl_b, tgt_b, 1) == 0);
+
+    /* Q2 (pt=11) finishes before Q1 (pt=10). */
+    nv_sync_write_sem(sl_b, tgt_b);
+
+    uint64_t q = 99ULL;
+    assert(nv_sync_ioctl_query(tbl, &h_mq, &q, 1, 0) == 0);
+    assert(q == 0ULL);
+    assert(nv_sync_ioctl_wait(0, tbl, &h_mq, &pt11, 1, 0, 0, 1, 0) == -ETIME);
+    assert(nv_sync_ioctl_wait(0, tbl, &h_mq, &pt11, 1, 0,
+                              NV_DRM_SYNCOBJ_WAIT_AVAILABLE, 1, 0) == 0);
+
+    uint64_t ovas[4] = {0}, ovals[4] = {0};
+    uint32_t ocnt = 0;
+    int all_hw = 0;
+    assert(nv_sync_get_wait_sems_batch(tbl, &h_mq, &pt11, 1U,
+                                       ovas, ovals, 4U, &ocnt, &all_hw) == 0);
+    assert(all_hw == 1 && ocnt == 1U && ovas[0] == va_a && ovals[0] == tgt_a);
+
+    assert(nv_sync_ioctl_transfer(tbl, h_mq, pt11, h_b1, 0, 0) == 0);
+    assert(nv_sync_ioctl_wait(0, tbl, &h_b1, 0, 1, 0, 0, 0, 0) == -ETIME);
+
+    int mq_sfd = -1;
+    assert(nv_sync_ioctl_handle_to_fd(0, tbl, h_mq,
+                                      NV_DRM_SYNCOBJ_HANDLE_TO_FD_EXPORT_SYNC_FILE,
+                                      pt11, &mq_sfd) == 0);
+    int pr = 0, pw = 0, pe = 0;
+    nv_sync_host_poll_fd(mq_sfd, &pr, &pw, &pe);
+    assert(pr == 0);
+
+    /* Now Q1 (pt=10) completes -> pt=11, h_b1, and mq_sfd all become signaled. */
+    nv_sync_write_sem(sl_a, tgt_a);
+    assert(nv_sync_ioctl_query(tbl, &h_mq, &q, 1, 0) == 0);
+    assert(q == pt11);
+    assert(nv_sync_ioctl_wait(0, tbl, &h_mq, &pt11, 1, 0, 0, 1, 0) == 0);
+    assert(nv_sync_ioctl_wait(0, tbl, &h_b1, 0, 1, 0, 0, 0, 0) == 0);
+    nv_sync_host_poll_fd(mq_sfd, &pr, &pw, &pe);
+    assert(pr == 1);
+    nv_sync_host_close_fd(mq_sfd);
+
+    /* SW timeline signal (21) while HW pt=20 is still pending. */
+    uint64_t va_c = 0, tgt_c = 0;
+    uint32_t sl_c = 0;
+    uint64_t pt20 = 20ULL, pt21 = 21ULL;
+    assert(nv_sync_alloc_sem_seq(&va_c, &sl_c, &tgt_c) == 0);
+    assert(nv_sync_attach_fences_batch(tbl, &h_mq, &pt20, 1U, sl_c, tgt_c, 1) == 0);
+    assert(nv_sync_ioctl_signal(tbl, &h_mq, &pt21, 1) == 0);
+    assert(nv_sync_ioctl_query(tbl, &h_mq, &q, 1, 0) == 0);
+    assert(q == pt11);
+    assert(nv_sync_ioctl_wait(0, tbl, &h_mq, &pt21, 1, 0, 0, 1, 0) == -ETIME);
+    assert(nv_sync_get_wait_sems_batch(tbl, &h_mq, &pt21, 1U,
+                                       ovas, ovals, 4U, &ocnt, &all_hw) == 0);
+    assert(all_hw == 1 && ocnt == 1U && ovas[0] == va_c && ovals[0] == tgt_c);
+    nv_sync_write_sem(sl_c, tgt_c);
+    assert(nv_sync_ioctl_query(tbl, &h_mq, &q, 1, 0) == 0);
+    assert(q == pt21);
+
+    /* Two concurrent unsignaled queues (pt=30 on sl_d, pt=31 on sl_e). */
+    uint64_t va_d = 0, tgt_d = 0, va_e = 0, tgt_e = 0;
+    uint32_t sl_d = 0, sl_e = 0;
+    uint64_t pt30 = 30ULL, pt31 = 31ULL;
+    assert(nv_sync_alloc_sem_seq(&va_d, &sl_d, &tgt_d) == 0);
+    assert(nv_sync_alloc_sem_seq(&va_e, &sl_e, &tgt_e) == 0);
+    assert(nv_sync_attach_fences_batch(tbl, &h_mq, &pt30, 1U, sl_d, tgt_d, 1) == 0);
+    assert(nv_sync_attach_fences_batch(tbl, &h_mq, &pt31, 1U, sl_e, tgt_e, 1) == 0);
+
+    assert(nv_sync_get_wait_sems_batch(tbl, &h_mq, &pt31, 1U,
+                                       ovas, ovals, 4U, &ocnt, &all_hw) == 0);
+    assert(all_hw == 1 && ocnt == 2U);
+    assert((ovas[0] == va_d && ovals[0] == tgt_d && ovas[1] == va_e && ovals[1] == tgt_e) ||
+           (ovas[0] == va_e && ovals[0] == tgt_e && ovas[1] == va_d && ovals[1] == tgt_d));
+
+    /* Tight max_out=1 must safely fall back to SW wait without overflowing. */
+    assert(nv_sync_get_wait_sems_batch(tbl, &h_mq, &pt31, 1U,
+                                       ovas, ovals, 1U, &ocnt, &all_hw) == 0);
+    assert(all_hw == 0 && ocnt == 0U);
+
+    /* Transfer multi-queue timeline point -> chained binary syncobj h_b2. */
+    assert(nv_sync_ioctl_transfer(tbl, h_mq, pt31, h_b2, 0, 0) == 0);
+    assert(nv_sync_get_wait_sems_batch(tbl, &h_b2, 0, 1U,
+                                       ovas, ovals, 4U, &ocnt, &all_hw) == 0);
+    assert(all_hw == 1 && ocnt == 2U);
+    nv_sync_write_sem(sl_d, tgt_d);
+    assert(nv_sync_ioctl_wait(0, tbl, &h_b2, 0, 1, 0, 0, 0, 0) == -ETIME);
+    nv_sync_write_sem(sl_e, tgt_e);
+    assert(nv_sync_ioctl_wait(0, tbl, &h_b2, 0, 1, 0, 0, 0, 0) == 0);
+    assert(nv_sync_ioctl_query(tbl, &h_mq, &q, 1, 0) == 0);
+    assert(q == pt31);
   }
 
   nv_syncobj_table_destroy(tbl);
