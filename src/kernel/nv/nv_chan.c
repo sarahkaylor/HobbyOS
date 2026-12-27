@@ -154,7 +154,7 @@ static constexpr uint32_t NV_GP_ENTRY1_HI_VA_MASK            = 0xFFU;
 static constexpr uint32_t NV_GP_ENTRY1_LEN_SHIFT             = 10U;
 static constexpr uint32_t NV_GP_ENTRY1_LEN_MASK              = 0x1FFFFFU;
 static constexpr uint32_t NV_GP_ENTRY1_SYNC_WAIT             = (1U << 31);
-static constexpr uint64_t NV_GPFIFO_SPACE_TIMEOUT_US         = 100000ULL; /* 100 ms unlocked wait cap */
+static constexpr uint64_t NV_GPFIFO_SPACE_TIMEOUT_US         = 2000000ULL; /* 2 s unlocked wait cap */
 static constexpr int      NV_GPFIFO_POLL_PAUSE_ITERS         = 32;
 static constexpr uint32_t NV_GP_HI_VA_WARN_LIMIT             = 16U;
 
@@ -499,6 +499,10 @@ static constexpr uint64_t NV_CHAN_GPFIFO_BYTES       =
  *                      clca6f.h) and eliminating BAR2 MMIO reads on Ada too.
  */
 static constexpr uint64_t NV_CHAN_KPUSH_BYTES        = 0xD000ULL; /* 52 KiB */
+static constexpr uint32_t NV_CHAN_KPUSH_WORDS        =
+    (uint32_t)(NV_CHAN_KPUSH_BYTES / (uint64_t)NV_DWORD_BYTES);   /* 13,312 dwords */
+static constexpr uint32_t NV_CHAN_KPUSH_HALF_WORDS   = NV_CHAN_KPUSH_WORDS / 2U; /* 6,656 dwords */
+static constexpr uint32_t NV_CHAN_KPUSH_HALVES       = 2U;
 static constexpr uint64_t NV_CHAN_GPGET_SEM_BYTES    = 0x1000ULL; /* 4 KiB */
 static constexpr uint64_t NV_CHAN_RING_BYTES         =
     NV_CHAN_GPFIFO_BYTES + NV_CHAN_KPUSH_BYTES + NV_CHAN_GPGET_SEM_BYTES;
@@ -589,6 +593,10 @@ struct chan_slot {
   uint64_t       gpget_sem_gpu_va;
   volatile uint32_t *gpget_sem_cpu; /* coherent sysmem PBDMA GPGet tracker */
   uint32_t       gpfifo_get_cached; /* conservative cached GPGet */
+  uint64_t       gp_put_total;      /* monotonic GPFIFO entries appended */
+  uint64_t       gp_get_total;      /* monotonic GPFIFO entries consumed by PBDMA */
+  uint64_t       kpush_half_gp[NV_CHAN_KPUSH_HALVES];
+  uint8_t        kpush_half_busy[NV_CHAN_KPUSH_HALVES];
   uint32_t       rm_extra_objs[NV_CHAN_EXTRA_OBJS];
   uint32_t       rm_extra_cnt;
   int            gr_promoted;
@@ -1913,6 +1921,18 @@ static inline uint32_t chan_read_gp_get(const struct chan_slot *cs) {
          (NV_CHAN_GPFIFO_NUM - 1U);
 }
 
+static inline void chan_refresh_gp_get_locked(struct chan_slot *cs) {
+  uint32_t raw = chan_read_gp_get(cs);
+  uint32_t prev = (uint32_t)(cs->gp_get_total & (NV_CHAN_GPFIFO_NUM - 1U));
+  uint32_t delta = (raw - prev) & (NV_CHAN_GPFIFO_NUM - 1U);
+  cs->gp_get_total += (uint64_t)delta;
+  cs->gpfifo_get_cached = raw;
+  for (uint32_t h = 0; h < NV_CHAN_KPUSH_HALVES; h++) {
+    if (cs->kpush_half_busy[h] && cs->gp_get_total >= cs->kpush_half_gp[h])
+      cs->kpush_half_busy[h] = 0U;
+  }
+}
+
 static inline uint32_t chan_gpfifo_free(const struct nv_channel *ch,
                                         uint32_t gp_get) {
   return (gp_get - ch->gpfifo_put - 1U) & (NV_CHAN_GPFIFO_NUM - 1U);
@@ -1940,6 +1960,7 @@ static void gpfifo_append(struct chan_slot *cs, uint64_t pb_va, uint32_t bytes,
   gp[idx * NV_GP_ENTRY_WORDS + 0U] = w0;
   gp[idx * NV_GP_ENTRY_WORDS + 1U] = w1;
   ch->gpfifo_put = (ch->gpfifo_put + 1U) & (NV_CHAN_GPFIFO_NUM - 1U);
+  cs->gp_put_total++;
 }
 
 void nv_chan_unbind_vmm(struct nv_vmm *vmm) {
@@ -1989,15 +2010,30 @@ static void chan_doorbell_kick(struct chan_slot *cs) {
 static uint64_t kpush_emit_words(struct chan_slot *cs, const uint32_t *words,
                                  uint32_t nwords) {
   struct nv_channel *ch = &cs->ch;
-  uint32_t max_words = (uint32_t)(NV_CHAN_KPUSH_BYTES / (uint64_t)NV_DWORD_BYTES);
-  if (ch->kpush_cur + nwords > max_words)
-    ch->kpush_cur = 0;
+  if (ch->kpush_cur + nwords > NV_CHAN_KPUSH_WORDS)
+    ch->kpush_cur = 0U;
   uint32_t start = ch->kpush_cur;
   volatile uint32_t *dst = (volatile uint32_t *)phys_to_virt(ch->kpush_phys);
   for (uint32_t i = 0; i < nwords; i++)
     dst[start + i] = words[i];
   ch->kpush_cur += nwords;
   return ch->kpush_gpu_va + (uint64_t)start * (uint64_t)NV_DWORD_BYTES;
+}
+
+static inline int chan_space_ready_locked(const struct chan_slot *cs,
+                                          uint32_t need_gp,
+                                          uint32_t need_kwords) {
+  if (chan_gpfifo_free(&cs->ch, cs->gpfifo_get_cached) < need_gp)
+    return 0;
+  uint32_t cur_half = (cs->ch.kpush_cur >= NV_CHAN_KPUSH_HALF_WORDS) ? 1U : 0U;
+  uint32_t half_end = cur_half ? NV_CHAN_KPUSH_WORDS : NV_CHAN_KPUSH_HALF_WORDS;
+  if (cs->ch.kpush_cur + need_kwords > half_end) {
+    uint32_t next_half = cur_half ^ 1U;
+    if (cs->kpush_half_busy[next_half] &&
+        cs->gp_get_total < cs->kpush_half_gp[next_half])
+      return 0;
+  }
+  return 1;
 }
 
 /*
@@ -2051,20 +2087,28 @@ int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
   if (need >= NV_CHAN_GPFIFO_NUM)
     return -EINVAL;
 
+  uint32_t need_kwords = NVC36F_SIG_MSI_MAX_WORDS;
+  if (has_hw_waits)
+    need_kwords += wait_count * NVC36F_SEM_PKT_WORDS;
+  if (l2g)
+    need_kwords += NVC36F_MEM_OP_PKT_WORDS;
+
   uint64_t fl = spinlock_acquire_irqsave(&g_chan_lock);
   if (!ch->used) {
     spinlock_release_irqrestore(&g_chan_lock, fl);
     return -EINVAL;
   }
 
-  /* Ensure `need` free GPFIFO slots; refresh from coherent RAM (~2 ns) first,
-   * and release g_chan_lock (IF=1) if PBDMA genuinely needs time to drain. */
-  if (chan_gpfifo_free(ch, cs->gpfifo_get_cached) < need) {
-    cs->gpfifo_get_cached = chan_read_gp_get(cs);
-    if (chan_gpfifo_free(ch, cs->gpfifo_get_cached) < need) {
+  /* Ensure `need` free GPFIFO slots AND kpush half availability; refresh from
+   * coherent RAM (~2 ns) first, and drop g_chan_lock (IF=1) if PBDMA needs
+   * time to drain. Never break out and clobber live GPFIFO/kpush entries. */
+  if (!chan_space_ready_locked(cs, need, need_kwords)) {
+    chan_refresh_gp_get_locked(cs);
+    if (!chan_space_ready_locked(cs, need, need_kwords)) {
       extern void vm_arch_tlb_poll(void);
       uint64_t wt0 = timer_get_ns();
       uint64_t deadline_us = timer_get_us() + NV_GPFIFO_SPACE_TIMEOUT_US;
+      int timed_out = 0;
       for (;;) {
         spinlock_release_irqrestore(&g_chan_lock, fl);
         vm_arch_tlb_poll();
@@ -2075,16 +2119,49 @@ int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
           spinlock_release_irqrestore(&g_chan_lock, fl);
           return -EINVAL;
         }
-        cs->gpfifo_get_cached = chan_read_gp_get(cs);
-        if (chan_gpfifo_free(ch, cs->gpfifo_get_cached) >= need)
+        chan_refresh_gp_get_locked(cs);
+        if (chan_space_ready_locked(cs, need, need_kwords))
           break;
-        if (timer_get_us() >= deadline_us)
+        if (timer_get_us() >= deadline_us) {
+          timed_out = 1;
           break;
+        }
       }
       uint64_t wt1 = timer_get_ns();
       __atomic_add_fetch(&g_chan_gpfifo_waits, 1ULL, __ATOMIC_RELAXED);
       if (wt1 > wt0)
         __atomic_add_fetch(&g_chan_gpfifo_wait_ns, wt1 - wt0, __ATOMIC_RELAXED);
+      if (timed_out) {
+        uint32_t chid = ch->chid;
+        uint32_t gp_get = cs->gpfifo_get_cached;
+        uint32_t gp_put = ch->gpfifo_put;
+        uint32_t kcur = ch->kpush_cur;
+        spinlock_release_irqrestore(&g_chan_lock, fl);
+        static uint32_t gpf_to_warns = 0;
+        if (gpf_to_warns++ < NV_CHAN_ERR_LOG_LIMIT) {
+          uart_puts("[NV CHAN] GPFIFO/kpush full timeout ch="); print_int((int)chid);
+          uart_puts(" gp="); print_int((int)gp_get);
+          uart_puts("/"); print_int((int)gp_put);
+          uart_puts(" need="); print_int((int)need);
+          uart_puts(" kcur="); print_int((int)kcur);
+          uart_puts("\n");
+        }
+        return -EBUSY;
+      }
+    }
+  }
+
+  /* Switch kpush half cleanly before emitting Step 1 & Step 3 so neither packet
+   * ever wraps into a half still referenced by unconsumed GPFIFO entries. */
+  {
+    uint32_t cur_half = (ch->kpush_cur >= NV_CHAN_KPUSH_HALF_WORDS) ? 1U : 0U;
+    uint32_t half_end = cur_half ? NV_CHAN_KPUSH_WORDS : NV_CHAN_KPUSH_HALF_WORDS;
+    if (ch->kpush_cur + need_kwords > half_end) {
+      uint32_t next_half = cur_half ^ 1U;
+      cs->kpush_half_gp[cur_half] = cs->gp_put_total + 1ULL;
+      cs->kpush_half_busy[cur_half] = 1U;
+      cs->kpush_half_busy[next_half] = 0U;
+      ch->kpush_cur = next_half ? NV_CHAN_KPUSH_HALF_WORDS : 0U;
     }
   }
 
@@ -2687,6 +2764,119 @@ out_vmm:
   return rc;
 }
 
+void nv_chan_diag_lookup_fault(uint64_t inst_pa, uint64_t fault_va) {
+  static constexpr uint64_t FAULT_PAGE_MASK   = ~0xFFFULL;
+  static constexpr uint32_t FAULT_AT_MASK     = 0x7U;
+  static constexpr uint32_t FAULT_AP_MASK     = 0x3U;
+  static constexpr uint32_t FAULT_TYPE_MASK   = 0x1FU;
+  static constexpr uint32_t FAULT_CLI_SHIFT   = 8U;
+  static constexpr uint32_t FAULT_CLI_MASK    = 0x7FU;
+  static constexpr uint32_t FAULT_ACC_SHIFT   = 16U;
+  static constexpr uint32_t FAULT_ACC_MASK    = 0xFU;
+  static constexpr uint32_t FAULT_GPC_SHIFT   = 24U;
+  static constexpr uint32_t FAULT_GPC_MASK    = 0x1FU;
+  static constexpr uint32_t FAULT_VALID_SHIFT = 31U;
+  static constexpr uint32_t MAX_UNIQUE_VMMS   = 8U;
+
+  const struct nv_hw_info *hw = nv_get_hw_info();
+  if (hw && hw->ready && hw->bar0) {
+    uint32_t fstat = nv_rd32(NV_VFN_MMU_FAULT_STATUS);
+    uint32_t flo   = nv_rd32(NV_VFN_MMU_FAULT_ADDR_LO);
+    uint32_t fhi   = nv_rd32(NV_VFN_MMU_FAULT_ADDR_HI);
+    uint32_t ilo   = nv_rd32(NV_VFN_MMU_FAULT_INST_LO);
+    uint32_t ihi   = nv_rd32(NV_VFN_MMU_FAULT_INST_HI);
+    uint32_t finfo = nv_rd32(NV_VFN_MMU_FAULT_INFO);
+
+    uint64_t hw_va = ((uint64_t)fhi << NV_HI32_SHIFT) | ((uint64_t)flo & FAULT_PAGE_MASK);
+    uint64_t hw_inst = ((uint64_t)ihi << NV_HI32_SHIFT) | ((uint64_t)ilo & FAULT_PAGE_MASK);
+    if (!fault_va) fault_va = hw_va;
+    if (!inst_pa) inst_pa = hw_inst;
+
+    uart_puts("[NV FAULT] st=0x"); uart_print_hex(fstat);
+    uart_puts(" va=0x"); uart_print_hex(hw_va);
+    uart_puts("(at="); print_int((int)(flo & FAULT_AT_MASK));
+    uart_puts(") inst=0x"); uart_print_hex(hw_inst);
+    uart_puts("(ap="); print_int((int)(ilo & FAULT_AP_MASK));
+    uart_puts(") info=0x"); uart_print_hex(finfo);
+    uart_puts("(t="); print_int((int)(finfo & FAULT_TYPE_MASK));
+    uart_puts(" c=0x"); uart_print_hex((finfo >> FAULT_CLI_SHIFT) & FAULT_CLI_MASK);
+    uart_puts(" a="); print_int((int)((finfo >> FAULT_ACC_SHIFT) & FAULT_ACC_MASK));
+    uart_puts(" g="); print_int((int)((finfo >> FAULT_GPC_SHIFT) & FAULT_GPC_MASK));
+    uart_puts(" v="); print_int((int)(finfo >> FAULT_VALID_SHIFT));
+    uart_puts(")\n");
+  }
+
+  if (!fault_va || !g_chan_subsys_init)
+    return;
+
+  struct fault_walk_rec {
+    uint32_t chid;
+    int      matched_inst;
+    int      rc;
+    int      sparse;
+    int      sys;
+    uint32_t pg;
+    uint64_t pte;
+    uint64_t pa;
+  };
+  struct fault_walk_rec recs[MAX_UNIQUE_VMMS];
+  uint32_t nrecs = 0;
+
+  uint64_t fl = spinlock_acquire_irqsave(&g_chan_lock);
+  struct nv_vmm *seen[MAX_UNIQUE_VMMS] = {0};
+  uint32_t nseen = 0;
+  int matched = 0;
+  for (uint32_t pass = 0; pass < 2U; pass++) {
+    for (uint32_t i = 0; i < NV_CHAN_MAX; i++) {
+      if (!g_chans[i].ch.used || !g_chans[i].ch.vmm)
+        continue;
+      struct nv_channel *ch = &g_chans[i].ch;
+      if (pass == 0U) {
+        if (!inst_pa || ch->inst_phys != inst_pa)
+          continue;
+        matched = 1;
+      } else {
+        if (matched)
+          break;
+        int dup = 0;
+        for (uint32_t s = 0; s < nseen; s++) {
+          if (seen[s] == ch->vmm) { dup = 1; break; }
+        }
+        if (dup || nseen >= MAX_UNIQUE_VMMS)
+          continue;
+        seen[nseen++] = ch->vmm;
+      }
+      if (nrecs >= MAX_UNIQUE_VMMS)
+        break;
+      struct fault_walk_rec *r = &recs[nrecs++];
+      r->chid = ch->chid;
+      r->matched_inst = (pass == 0U) ? 1 : 0;
+      r->pte = 0;
+      r->pa = 0;
+      r->pg = 0;
+      r->sys = 0;
+      r->sparse = 0;
+      r->rc = nv_mmu_inspect_va(ch->vmm, fault_va, &r->pte, &r->pa,
+                                &r->pg, &r->sys, &r->sparse);
+    }
+  }
+  spinlock_release_irqrestore(&g_chan_lock, fl);
+
+  for (uint32_t i = 0; i < nrecs; i++) {
+    const struct fault_walk_rec *r = &recs[i];
+    uart_puts("[NV FAULT] pte_walk ch="); print_int((int)r->chid);
+    uart_puts(r->matched_inst ? "(inst_match)" : "(scan)");
+    uart_puts(" va=0x"); uart_print_hex(fault_va);
+    uart_puts(" rc="); print_int(r->rc);
+    uart_puts(" sparse="); print_int(r->sparse);
+    uart_puts(" pte=0x"); uart_print_hex(r->pte);
+    uart_puts(" pa=0x"); uart_print_hex(r->pa);
+    uart_puts(" pg=0x"); uart_print_hex(r->pg);
+    uart_puts(" sys="); print_int(r->sys);
+    uart_puts("\n");
+  }
+}
+
 void nv_chan_dump_active_debug(void) {
   uart_puts("[NV DIAG] sems[1..12]:");
   for (uint32_t s = 1; s <= NV_DIAG_SEM_DUMP_COUNT; s++) {
@@ -2817,11 +3007,8 @@ void nv_chan_dump_active_debug(void) {
   uart_puts("[NV DIAG] PFIFO_INTR=0x"); uart_print_hex(nv_rd32(NV_PFIFO_INTR_0));
   uart_puts(" PGRAPH_INTR=0x"); uart_print_hex(nv_rd32(NV_PGRAPH_INTR));
   uart_puts(" PGRAPH_STATUS=0x"); uart_print_hex(nv_rd32(NV_PGRAPH_STATUS));
-  uart_puts(" MMU fault status=0x"); uart_print_hex(nv_rd32(NV_VFN_MMU_FAULT_STATUS));
-  uart_puts(" lo=0x"); uart_print_hex(nv_rd32(NV_VFN_MMU_FAULT_ADDR_LO));
-  uart_puts(" hi=0x"); uart_print_hex(nv_rd32(NV_VFN_MMU_FAULT_ADDR_HI));
-  uart_puts(" info=0x"); uart_print_hex(nv_rd32(NV_VFN_MMU_FAULT_INFO));
   uart_puts("\n");
+  nv_chan_diag_lookup_fault(0ULL, 0ULL);
   nv_gsp_dump_logs();
 }
 

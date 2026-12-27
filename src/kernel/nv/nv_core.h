@@ -163,6 +163,9 @@ int  nv_mmu_unmap_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size);
 void nv_mmu_flush_tlb(struct nv_vmm *vmm);
 int  nv_mmu_lookup_pte(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t *pte_out,
                        uint64_t *phys_out, uint32_t *page_size_out, int *is_sysmem_out);
+int  nv_mmu_inspect_va(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t *pte_out,
+                       uint64_t *phys_out, uint32_t *page_size_out,
+                       int *is_sysmem_out, int *is_sparse_out);
 uint64_t nv_mmu_encode_pde(uint64_t pt_phys, int is_sysmem);
 uint64_t nv_mmu_encode_pte(uint64_t phys, int target, uint8_t kind, int ro, int priv);
 uint64_t nv_mmu_encode_pde_ver(int mmu_ver, uint64_t pt_phys, int is_sysmem);
@@ -283,6 +286,7 @@ int  nv_chan_selftest_ce(void);
 uint32_t nv_chan_nvenc_count(void);
 void nv_drm_register_hbrdp(void);
 void nv_chan_dump_active_debug(void);
+void nv_chan_diag_lookup_fault(uint64_t inst_pa, uint64_t fault_va);
 int  nv_gart_l2_cached_enabled(void);
 void nv_gart_l2_cached_set(int enable);
 

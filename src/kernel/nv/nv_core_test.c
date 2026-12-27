@@ -483,12 +483,76 @@ TEST(test_nv_rtx6000_ada_and_prime) {
   tests_run++;
 }
 
+/*
+ * Invariant 5 (Mixed-page-size & sparse splitting on VER2 Ada + VER3 Blackwell):
+ *   - 2 MiB sparse -> 64 KiB tile bind -> 4 KiB bind inside a sparse LPT slot
+ *     preserves all 15 sibling 4 KiB sparse PTEs (never downgrades to 0ULL).
+ *   - 2 MiB valid leaf split by 64 KiB/4 KiB binds and partial unmaps preserves
+ *     exact sibling physical addresses and returns every kernel frame on destroy.
+ */
+TEST(test_nv_kernel_mmu_mixed_splits) {
+  static constexpr uint64_t VA_MIX_BASE = 0x3FFDC00000ULL;
+  static constexpr uint64_t PA_BASE_A   = 0x100000000ULL;
+  static constexpr uint64_t PA_BASE_B   = 0x200000000ULL;
+  const int vers[2] = { NV_MMU_VER2, NV_MMU_VER3 };
+
+  int f_before = frame_free_count();
+  for (int vi = 0; vi < 2; vi++) {
+    struct nv_vmm vmm;
+    ASSERT(nv_mmu_create_vmm_ver(&vmm, 0, 1, 0, 1, vers[vi], 0, 0) == 0);
+
+    uint64_t pte = 0, pa = 0;
+    uint32_t pg = 0;
+    int sys = -1, sp = -1;
+
+    /* 2M sparse -> 64K valid slot 0 -> 4K valid inside sparse slot 1 (+0x1E000) */
+    ASSERT(nv_mmu_map_sparse(&vmm, VA_MIX_BASE, NV_PAGE_2M) == 0);
+    ASSERT(nv_mmu_map_range(&vmm, VA_MIX_BASE, NV_PAGE_64K, NV_PAGE_64K,
+                            NV_MEM_TARGET_VRAM, PA_BASE_A, 0, 0,
+                            TEST_MMU_KIND_GENERIC, 0, 0) == 0);
+    ASSERT(nv_mmu_map_range(&vmm, VA_MIX_BASE + 0x1E000ULL, NV_PAGE_4K,
+                            NV_PAGE_4K, NV_MEM_TARGET_VRAM, PA_BASE_B,
+                            0, 0, TEST_MMU_KIND_GENERIC, 0, 0) == 0);
+    EXPECT_EQ(nv_mmu_inspect_va(&vmm, VA_MIX_BASE + 0x1E000ULL,
+                                &pte, &pa, &pg, &sys, &sp), 0);
+    ASSERT(pg == (uint32_t)NV_PAGE_4K && pa == PA_BASE_B && sp == 0);
+    EXPECT_EQ(nv_mmu_inspect_va(&vmm, VA_MIX_BASE + 0x10000ULL,
+                                &pte, &pa, &pg, &sys, &sp), -ENOENT);
+    ASSERT(pg == (uint32_t)NV_PAGE_4K && sp == 1);
+    EXPECT_EQ(nv_mmu_inspect_va(&vmm, VA_MIX_BASE + 0x20000ULL,
+                                &pte, &pa, &pg, &sys, &sp), -ENOENT);
+    ASSERT(pg == (uint32_t)NV_PAGE_64K && sp == 1);
+
+    /* 2M valid leaf -> partial 64K unmap -> partial 4K unmap preserves siblings */
+    uint64_t va2 = VA_MIX_BASE + NV_PAGE_2M;
+    ASSERT(nv_mmu_map_range(&vmm, va2, NV_PAGE_2M, NV_PAGE_2M,
+                            NV_MEM_TARGET_VRAM, PA_BASE_A, 0, 0,
+                            TEST_MMU_KIND_GENERIC, 1, 0) == 0);
+    ASSERT(nv_mmu_unmap_range(&vmm, va2 + 0x20000ULL, NV_PAGE_64K) == 0);
+    EXPECT_EQ(nv_mmu_inspect_va(&vmm, va2 + 0x20000ULL,
+                                &pte, &pa, &pg, &sys, &sp), -ENOENT);
+    ASSERT(sp == 0);
+    ASSERT(nv_mmu_unmap_range(&vmm, va2 + 0x12000ULL, NV_PAGE_4K) == 0);
+    EXPECT_EQ(nv_mmu_inspect_va(&vmm, va2 + 0x12000ULL,
+                                &pte, &pa, &pg, &sys, &sp), -ENOENT);
+    ASSERT(sp == 0);
+    EXPECT_EQ(nv_mmu_inspect_va(&vmm, va2 + 0x11000ULL,
+                                &pte, &pa, &pg, &sys, &sp), 0);
+    ASSERT(pg == (uint32_t)NV_PAGE_4K && pa == PA_BASE_A + 0x11000ULL);
+
+    nv_mmu_destroy_vmm(&vmm);
+  }
+  ASSERT(frame_free_count() == f_before);
+  tests_run++;
+}
+
 void nv_core_test_suite(void) {
   uart_puts("\n--- Running NVIDIA M3/M4 Core Unit Tests ---\n");
   test_nv_kernel_vram_and_gart();
   test_nv_kernel_mmu_and_sync();
   test_nv_kernel_mmu_ver3();
   test_nv_rtx6000_ada_and_prime();
+  test_nv_kernel_mmu_mixed_splits();
 }
 
 #endif /* KERNEL_MODE_UNIT_TEST */

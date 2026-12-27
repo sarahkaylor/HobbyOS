@@ -1443,6 +1443,11 @@ static void drm_log_telemetry_window(void) {
   uart_puts("/"); print_int((int)__atomic_load_n(&g_stat_prime_gart_mmap, __ATOMIC_RELAXED));
   uart_puts(" sgart="); print_int((int)__atomic_load_n(&g_stat_share_gart, __ATOMIC_RELAXED));
   uart_puts("\n");
+
+  /* Drain pending GSP async events (MMU fault / RC / NOCAT / RUSD) so msgq
+   * never stalls and fault diagnostics surface promptly without polling locks. */
+  if (nv_gsp_has_pending_events())
+    nv_gsp_drain_events();
 }
 
 /*

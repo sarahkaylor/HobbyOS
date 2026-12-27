@@ -1568,6 +1568,240 @@ static void test_large_4g_vram_gart_and_mmu(void) {
   printf("[PASS] test_large_4g_vram_gart_and_mmu\n");
 }
 
+/*
+ * Verify a PTE preserves exact RO/PRIV/KIND attributes on both VER2 (Ada)
+ * and VER3 (Blackwell) after splitting a 2 MiB leaf or 64 KiB LPT entry.
+ */
+static void assert_pte_attrs(int ver, uint64_t pte, uint8_t kind, int ro, int priv) {
+  assert((pte & NV_MMU_PTE_VALID) != 0ULL);
+  if (ver == NV_MMU_VER3) {
+    uint64_t pcf = (pte >> NV_MMU_VER3_PTE_PCF_SHIFT) & MMU_VER3_PTE_PCF_MASK;
+    uint64_t exp = NV_MMU_VER3_PTE_PCF_ACD |
+                   (ro ? NV_MMU_VER3_PTE_PCF_RO : 0ULL) |
+                   (priv ? NV_MMU_VER3_PTE_PCF_PRIV : 0ULL);
+    assert(pcf == exp);
+    assert(((pte >> NV_MMU_VER3_PTE_KIND_SHIFT) & NV_MMU_VER3_PTE_KIND_MASK) ==
+           (uint64_t)kind);
+  } else {
+    assert(((pte & NV_MMU_PTE_RO) != 0ULL) == (ro != 0));
+    assert(((pte & NV_MMU_PTE_PRIV) != 0ULL) == (priv != 0));
+    assert(((pte >> 56U) & 0xFFULL) == (uint64_t)kind);
+  }
+}
+
+/*
+ * ---- Test 8: Mixed-Page-Size / Sparse / Partial-Unmap Splitting ---------
+ * Exercises both VER2 (Ada 5-level) and VER3 (Blackwell 6-level), across both
+ * single-write and batched write64_batch backends, for all mixed-page-size
+ * transitions that caused GPU MMU faults on D3D12 tiled/sparse workloads:
+ *   1. 2M sparse -> 64K tile map (LPT of sparse) -> 4K map inside sparse LPT
+ *      slot preserves sibling 4K sparse PTEs (never downgrades to 0ULL).
+ *   2. 64K valid LPT slot split by 4K map, 4K sparse map, and cross-64K
+ *      non-aligned partial unmap preserves untouched sibling 4K PAs + attrs.
+ *   3. 2M valid leaf split by 64K map, 4K map, 4K sparse map, 64K partial
+ *      unmap, and 4K partial unmap preserves all untouched sibling PAs + attrs.
+ *   4. 2M sparse partial unmap (64K and 4K slices) preserves sibling sparse.
+ *   5. 2M sparse overwrite over mixed LPT+SPT flushes TLB and frees both
+ *      displaced subtables with zero leaked frames on VMM teardown.
+ */
+static void test_mmu_mixed_split_and_sparse(void) {
+  constexpr uint64_t VA_BASE     = 0x3FFDC00000ULL; /* mirrors Starfield 0x3ffdd3e000 */
+  constexpr uint64_t PA_MAIN     = 0x100000000ULL;
+  constexpr uint64_t PA_ALT      = 0x200000000ULL;
+  constexpr uint64_t PA_PATCH    = 0x300000000ULL;
+  const int vers[2] = { NV_MMU_VER2, NV_MMU_VER3 };
+
+  for (int vi = 0; vi < 2; vi++) {
+    int ver = vers[vi];
+    for (int use_batch = 0; use_batch < 2; use_batch++) {
+      int start_frames = host_live_frames;
+      host_tlb_flushes = 0;
+      struct batch_pt_ctx b = {0};
+      struct nv_vmm_pt_ops bops = {
+        .alloc_pt = batch_alloc_pt,
+        .free_pt = batch_free_pt,
+        .write64 = batch_write64,
+        .write64_batch = batch_write64_batch,
+        .read64 = batch_read64,
+        .zero_pt = batch_zero_pt,
+        .flush_tlb = batch_flush_tlb,
+      };
+      struct nv_vmm vmm;
+      assert(nv_mmu_create_vmm_ver(&vmm, 0, 1, 0, 1, ver,
+                                   use_batch ? &bops : 0,
+                                   use_batch ? &b : 0) == 0);
+
+      uint64_t pte = 0, pa = 0;
+      uint32_t pg = 0;
+      int sys = -1, sp = -1;
+
+      /* 1. 2M sparse -> 64K tile map -> 4K map inside a sparse LPT slot */
+      uint64_t va1 = VA_BASE;
+      assert(nv_mmu_map_sparse(&vmm, va1, NV_PAGE_2M) == 0);
+      assert(nv_mmu_inspect_va(&vmm, va1 + 0x12000ULL, &pte, &pa, &pg, &sys, &sp) == -ENOENT);
+      assert(sp == 1 && pg == (uint32_t)NV_PAGE_2M);
+
+      assert(nv_mmu_map_range(&vmm, va1, NV_PAGE_64K, NV_PAGE_64K,
+                              NV_MEM_TARGET_VRAM, PA_MAIN, 0, 0,
+                              MMU_KIND_GENERIC_VRAM, 0, 0) == 0);
+      assert(nv_mmu_inspect_va(&vmm, va1 + 0x1000ULL, &pte, &pa, &pg, &sys, &sp) == 0);
+      assert(sp == 0 && pg == (uint32_t)NV_PAGE_64K && pa == PA_MAIN + 0x1000ULL);
+      assert(nv_mmu_inspect_va(&vmm, va1 + 0x10000ULL, &pte, &pa, &pg, &sys, &sp) == -ENOENT);
+      assert(sp == 1 && pg == (uint32_t)NV_PAGE_64K);
+
+      /* Map 4K at +0x1E000 inside sparse LPT slot 1 (same alignment pattern as 0x3ffdd3e000). */
+      assert(nv_mmu_map_range(&vmm, va1 + 0x1E000ULL, NV_PAGE_4K, NV_PAGE_4K,
+                              NV_MEM_TARGET_VRAM, PA_PATCH, 0, 0,
+                              MMU_KIND_GENERIC_VRAM, 0, 0) == 0);
+      assert(nv_mmu_inspect_va(&vmm, va1 + 0x1E000ULL, &pte, &pa, &pg, &sys, &sp) == 0);
+      assert(sp == 0 && pg == (uint32_t)NV_PAGE_4K && pa == PA_PATCH);
+      /* All other 15 x 4K pages in slot 1 MUST remain sparse (sp==1), NEVER 0ULL! */
+      for (uint32_t k = 0; k < 16U; k++) {
+        if (k == 14U) continue;
+        assert(nv_mmu_inspect_va(&vmm, va1 + 0x10000ULL + ((uint64_t)k << 12),
+                                 &pte, &pa, &pg, &sys, &sp) == -ENOENT);
+        assert(sp == 1 && pg == (uint32_t)NV_PAGE_4K);
+      }
+      /* Slot 0 stays 64K valid; slot 2 stays 64K sparse. */
+      assert(nv_mmu_inspect_va(&vmm, va1 + 0x5000ULL, &pte, &pa, &pg, &sys, &sp) == 0);
+      assert(pg == (uint32_t)NV_PAGE_64K && pa == PA_MAIN + 0x5000ULL);
+      assert(nv_mmu_inspect_va(&vmm, va1 + 0x20000ULL, &pte, &pa, &pg, &sys, &sp) == -ENOENT);
+      assert(sp == 1 && pg == (uint32_t)NV_PAGE_64K);
+
+      /* Overwrite this mixed LPT+SPT 2M slot with 2M sparse -> frees both tables. */
+      int frames_before_rep = host_live_frames;
+      int flushes_before_rep = host_tlb_flushes;
+      assert(nv_mmu_map_sparse(&vmm, va1, NV_PAGE_2M) == 0);
+      assert(host_live_frames == frames_before_rep - 2);
+      if (!use_batch)
+        assert(host_tlb_flushes == flushes_before_rep + 1);
+      assert(nv_mmu_inspect_va(&vmm, va1 + 0x1E000ULL, &pte, &pa, &pg, &sys, &sp) == -ENOENT);
+      assert(sp == 1 && pg == (uint32_t)NV_PAGE_2M);
+
+      /* 2. 64K valid LPT split by 4K map, 4K sparse map, and cross-64K unmap */
+      uint64_t va2 = VA_BASE + NV_PAGE_2M;
+      assert(nv_mmu_map_range(&vmm, va2, 3ULL * NV_PAGE_64K, NV_PAGE_64K,
+                              NV_MEM_TARGET_VRAM, PA_MAIN, 0, 0,
+                              MMU_KIND_GENERIC_VRAM, 1, 1) == 0);
+      /* 4K map at slot 0 + 0x3000 */
+      assert(nv_mmu_map_range(&vmm, va2 + 0x3000ULL, NV_PAGE_4K, NV_PAGE_4K,
+                              NV_MEM_TARGET_VRAM, PA_PATCH, 0, 0, 0, 0, 0) == 0);
+      assert(nv_mmu_inspect_va(&vmm, va2 + 0x3000ULL, &pte, &pa, &pg, &sys, &sp) == 0);
+      assert(pg == (uint32_t)NV_PAGE_4K && pa == PA_PATCH);
+      for (uint32_t k = 0; k < 16U; k++) {
+        if (k == 3U) continue;
+        assert(nv_mmu_inspect_va(&vmm, va2 + ((uint64_t)k << 12),
+                                 &pte, &pa, &pg, &sys, &sp) == 0);
+        assert(pg == (uint32_t)NV_PAGE_4K && pa == PA_MAIN + ((uint64_t)k << 12));
+        assert_pte_attrs(ver, pte, MMU_KIND_GENERIC_VRAM, 1, 1);
+      }
+      /* 4K sparse inside valid slot 1 at +0x15000 */
+      assert(nv_mmu_map_sparse(&vmm, va2 + 0x15000ULL, NV_PAGE_4K) == 0);
+      assert(nv_mmu_inspect_va(&vmm, va2 + 0x15000ULL, &pte, &pa, &pg, &sys, &sp) == -ENOENT);
+      assert(sp == 1 && pg == (uint32_t)NV_PAGE_4K);
+      assert(nv_mmu_inspect_va(&vmm, va2 + 0x14000ULL, &pte, &pa, &pg, &sys, &sp) == 0);
+      assert(pg == (uint32_t)NV_PAGE_4K && pa == PA_MAIN + 0x14000ULL);
+      assert_pte_attrs(ver, pte, MMU_KIND_GENERIC_VRAM, 1, 1);
+      /* Cross-64K unaligned unmap: 0x10000 bytes from +0x1C000 to +0x2C000 */
+      assert(nv_mmu_unmap_range(&vmm, va2 + 0x1C000ULL, NV_PAGE_64K) == 0);
+      assert(nv_mmu_inspect_va(&vmm, va2 + 0x1B000ULL, &pte, &pa, &pg, &sys, &sp) == 0);
+      assert(pa == PA_MAIN + 0x1B000ULL);
+      assert(nv_mmu_inspect_va(&vmm, va2 + 0x1C000ULL, &pte, &pa, &pg, &sys, &sp) == -ENOENT);
+      assert(sp == 0);
+      assert(nv_mmu_inspect_va(&vmm, va2 + 0x20000ULL, &pte, &pa, &pg, &sys, &sp) == -ENOENT);
+      assert(sp == 0);
+      assert(nv_mmu_inspect_va(&vmm, va2 + 0x2B000ULL, &pte, &pa, &pg, &sys, &sp) == -ENOENT);
+      assert(sp == 0);
+      assert(nv_mmu_inspect_va(&vmm, va2 + 0x2C000ULL, &pte, &pa, &pg, &sys, &sp) == 0);
+      assert(pg == (uint32_t)NV_PAGE_4K && pa == PA_MAIN + 0x2C000ULL);
+      assert_pte_attrs(ver, pte, MMU_KIND_GENERIC_VRAM, 1, 1);
+
+      /* 3a. 2M valid leaf split by 64K map */
+      uint64_t va3 = VA_BASE + 2ULL * NV_PAGE_2M;
+      assert(nv_mmu_map_range(&vmm, va3, NV_PAGE_2M, NV_PAGE_2M,
+                              NV_MEM_TARGET_VRAM, PA_MAIN, 0, 0,
+                              MMU_KIND_GENERIC_VRAM, 1, 1) == 0);
+      assert(nv_mmu_map_range(&vmm, va3 + 0x20000ULL, NV_PAGE_64K, NV_PAGE_64K,
+                              NV_MEM_TARGET_VRAM, PA_ALT, 0, 0, 0, 0, 0) == 0);
+      assert(nv_mmu_inspect_va(&vmm, va3 + 0x20000ULL, &pte, &pa, &pg, &sys, &sp) == 0);
+      assert(pg == (uint32_t)NV_PAGE_64K && pa == PA_ALT);
+      assert(nv_mmu_inspect_va(&vmm, va3 + 0x10000ULL, &pte, &pa, &pg, &sys, &sp) == 0);
+      assert(pg == (uint32_t)NV_PAGE_64K && pa == PA_MAIN + 0x10000ULL);
+      assert_pte_attrs(ver, pte, MMU_KIND_GENERIC_VRAM, 1, 1);
+      assert(nv_mmu_inspect_va(&vmm, va3 + 0x1F0000ULL, &pte, &pa, &pg, &sys, &sp) == 0);
+      assert(pg == (uint32_t)NV_PAGE_64K && pa == PA_MAIN + 0x1F0000ULL);
+      assert_pte_attrs(ver, pte, MMU_KIND_GENERIC_VRAM, 1, 1);
+
+      /* 3b. 2M valid leaf split by 4K map + 4K sparse + 4K unmap */
+      uint64_t va4 = VA_BASE + 3ULL * NV_PAGE_2M;
+      assert(nv_mmu_map_range(&vmm, va4, NV_PAGE_2M, NV_PAGE_2M,
+                              NV_MEM_TARGET_VRAM, PA_MAIN, 0, 0,
+                              MMU_KIND_GENERIC_VRAM, 1, 0) == 0);
+      assert(nv_mmu_map_range(&vmm, va4 + 0x1000ULL, NV_PAGE_4K, NV_PAGE_4K,
+                              NV_MEM_TARGET_VRAM, PA_PATCH, 0, 0, 0, 0, 0) == 0);
+      assert(nv_mmu_inspect_va(&vmm, va4 + 0x1000ULL, &pte, &pa, &pg, &sys, &sp) == 0);
+      assert(pg == (uint32_t)NV_PAGE_4K && pa == PA_PATCH);
+      assert(nv_mmu_inspect_va(&vmm, va4, &pte, &pa, &pg, &sys, &sp) == 0);
+      assert(pg == (uint32_t)NV_PAGE_4K && pa == PA_MAIN);
+      assert_pte_attrs(ver, pte, MMU_KIND_GENERIC_VRAM, 1, 0);
+      assert(nv_mmu_inspect_va(&vmm, va4 + 0x1FF000ULL, &pte, &pa, &pg, &sys, &sp) == 0);
+      assert(pg == (uint32_t)NV_PAGE_4K && pa == PA_MAIN + 0x1FF000ULL);
+      assert_pte_attrs(ver, pte, MMU_KIND_GENERIC_VRAM, 1, 0);
+
+      /* 3c. 2M valid leaf split by 4K sparse and by partial 64K / 4K unmap */
+      uint64_t va5 = VA_BASE + 4ULL * NV_PAGE_2M;
+      assert(nv_mmu_map_range(&vmm, va5, NV_PAGE_2M, NV_PAGE_2M,
+                              NV_MEM_TARGET_VRAM, PA_MAIN, 0, 0,
+                              MMU_KIND_GENERIC_VRAM, 0, 1) == 0);
+      assert(nv_mmu_map_sparse(&vmm, va5 + 0x4000ULL, NV_PAGE_4K) == 0);
+      assert(nv_mmu_inspect_va(&vmm, va5 + 0x4000ULL, &pte, &pa, &pg, &sys, &sp) == -ENOENT);
+      assert(sp == 1 && pg == (uint32_t)NV_PAGE_4K);
+      assert(nv_mmu_inspect_va(&vmm, va5 + 0x5000ULL, &pte, &pa, &pg, &sys, &sp) == 0);
+      assert(pg == (uint32_t)NV_PAGE_4K && pa == PA_MAIN + 0x5000ULL);
+      assert_pte_attrs(ver, pte, MMU_KIND_GENERIC_VRAM, 0, 1);
+
+      uint64_t va6 = VA_BASE + 5ULL * NV_PAGE_2M;
+      assert(nv_mmu_map_range(&vmm, va6, NV_PAGE_2M, NV_PAGE_2M,
+                              NV_MEM_TARGET_VRAM, PA_MAIN, 0, 0,
+                              MMU_KIND_GENERIC_VRAM, 1, 1) == 0);
+      assert(nv_mmu_unmap_range(&vmm, va6 + 0x40000ULL, NV_PAGE_64K) == 0);
+      assert(nv_mmu_inspect_va(&vmm, va6 + 0x40000ULL, &pte, &pa, &pg, &sys, &sp) == -ENOENT);
+      assert(sp == 0);
+      assert(nv_mmu_inspect_va(&vmm, va6 + 0x30000ULL, &pte, &pa, &pg, &sys, &sp) == 0);
+      assert(pg == (uint32_t)NV_PAGE_64K && pa == PA_MAIN + 0x30000ULL);
+      assert_pte_attrs(ver, pte, MMU_KIND_GENERIC_VRAM, 1, 1);
+      assert(nv_mmu_unmap_range(&vmm, va6 + 0x32000ULL, NV_PAGE_4K) == 0);
+      assert(nv_mmu_inspect_va(&vmm, va6 + 0x32000ULL, &pte, &pa, &pg, &sys, &sp) == -ENOENT);
+      assert(sp == 0);
+      assert(nv_mmu_inspect_va(&vmm, va6 + 0x31000ULL, &pte, &pa, &pg, &sys, &sp) == 0);
+      assert(pg == (uint32_t)NV_PAGE_4K && pa == PA_MAIN + 0x31000ULL);
+      assert_pte_attrs(ver, pte, MMU_KIND_GENERIC_VRAM, 1, 1);
+
+      /* 4. Partial unmap of 2M sparse PDE (64K slice then 4K slice) */
+      uint64_t va7 = VA_BASE + 6ULL * NV_PAGE_2M;
+      assert(nv_mmu_map_sparse(&vmm, va7, NV_PAGE_2M) == 0);
+      assert(nv_mmu_unmap_range(&vmm, va7 + 0x20000ULL, NV_PAGE_64K) == 0);
+      assert(nv_mmu_inspect_va(&vmm, va7 + 0x20000ULL, &pte, &pa, &pg, &sys, &sp) == -ENOENT);
+      assert(sp == 0);
+      assert(nv_mmu_inspect_va(&vmm, va7 + 0x30000ULL, &pte, &pa, &pg, &sys, &sp) == -ENOENT);
+      assert(sp == 1 && pg == (uint32_t)NV_PAGE_64K);
+      assert(nv_mmu_unmap_range(&vmm, va7 + 0x31000ULL, NV_PAGE_4K) == 0);
+      assert(nv_mmu_inspect_va(&vmm, va7 + 0x31000ULL, &pte, &pa, &pg, &sys, &sp) == -ENOENT);
+      assert(sp == 0);
+      assert(nv_mmu_inspect_va(&vmm, va7 + 0x30000ULL, &pte, &pa, &pg, &sys, &sp) == -ENOENT);
+      assert(sp == 1 && pg == (uint32_t)NV_PAGE_4K);
+      assert(nv_mmu_inspect_va(&vmm, va7 + 0x32000ULL, &pte, &pa, &pg, &sys, &sp) == -ENOENT);
+      assert(sp == 1 && pg == (uint32_t)NV_PAGE_4K);
+
+      nv_mmu_destroy_vmm(&vmm);
+      if (use_batch)
+        assert(b.frees == b.allocs);
+      assert(host_live_frames == start_frames);
+    }
+  }
+  printf("[PASS] test_mmu_mixed_split_and_sparse\n");
+}
+
 int main(void) {
   test_vram_buddy_48g();
   test_vram_buddy_4090_5090();
@@ -1581,6 +1815,7 @@ int main(void) {
   test_present_hbrdp_capture_mode_no_live_zc();
   test_dmabuf_sync_fence_tear_free();
   test_large_4g_vram_gart_and_mmu();
+  test_mmu_mixed_split_and_sparse();
   printf("ALL nv_core_test PASSED!\n");
   return 0;
 }
