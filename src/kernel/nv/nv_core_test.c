@@ -486,6 +486,7 @@ extern int nv_drm_test_prime_roundtrip(void);
 extern int nv_drm_test_ia32_mmap_bounds(void);
 extern int nv_drm_test_large_bo_vm_bind(void);
 extern int nv_drm_test_client_pool(void);
+extern int nv_drm_test_vmb_hist_and_drain(void);
 
 TEST(test_nv_rtx6000_ada_and_prime) {
   /* RTX 6000 Ada (10de:26b1) 48 GiB non-ECC and ECC LOCAL_MEM_RANGE decoding.
@@ -637,6 +638,58 @@ TEST(test_nv_kernel_sparse_unmap_and_kind) {
   tests_run++;
 }
 
+/*
+ * Invariant 7 (Synchronous VM_BIND OP_UNMAP drain & MMU fault telemetry):
+ *   - nv_sync_free_sem_slot_seq() preserves monotonic target ceilings across
+ *     multi-release channel semaphores even if the GPU never reached last_seq.
+ *   - nv_mmu_query_sparse_near() returns sorted bracketing sparse intervals
+ *     on both VER2 (Ada) and VER3 (Blackwell) with zero frame leaks.
+ *   - VM_BIND history ring buffer wraps cleanly and nv_sync_wait_sems_parked()
+ *     latches initial targets across NV_DRM_PARKED restarts (starvation-free).
+ */
+TEST(test_nv_kernel_drain_and_fault_diag) {
+  ASSERT(nv_sync_init() == 0);
+
+  /* Monotonic slot teardown ceiling (unreached last_seq). */
+  uint64_t va1 = 0, t1 = 0, va2 = 0, t2 = 0;
+  uint32_t s1 = 0, s2 = 0;
+  ASSERT(nv_sync_alloc_sem_seq(&va1, &s1, &t1) == 0);
+  nv_sync_write_sem(s1, t1 + 1ULL);
+  nv_sync_free_sem_slot_seq(s1, t1 + 7ULL);
+  ASSERT(nv_sync_alloc_sem_seq(&va2, &s2, &t2) == 0);
+  ASSERT(s2 == s1 && t2 == t1 + 8ULL);
+  nv_sync_free_sem_slot(s2);
+
+  /* Sparse-interval bracketing query on VER2 & VER3. */
+  static constexpr uint64_t VA_DIAG = 0x3E12000000ULL;
+  static constexpr uint64_t STRIDE  = 2ULL * NV_PAGE_2M;
+  static constexpr uint32_t N_INT   = 8U;
+  static constexpr uint32_t Q_MAX   = 5U;
+  const int vers[2] = { NV_MMU_VER2, NV_MMU_VER3 };
+  int f_before = frame_free_count();
+  for (int vi = 0; vi < 2; vi++) {
+    struct nv_vmm vmm;
+    ASSERT(nv_mmu_create_vmm_ver(&vmm, 0, 1, 0, 1, vers[vi], 0, 0) == 0);
+    uint64_t starts[Q_MAX] = {0}, ends[Q_MAX] = {0};
+    uint32_t total = 99U;
+    ASSERT(nv_mmu_query_sparse_near(&vmm, VA_DIAG, starts, ends, Q_MAX, &total) == 0U);
+    ASSERT(total == 0U);
+    for (uint32_t i = 0; i < N_INT; i++)
+      ASSERT(nv_mmu_sparse_region_map(&vmm, VA_DIAG + (uint64_t)i * STRIDE, NV_PAGE_2M) == 0);
+    uint64_t probe = VA_DIAG + 4ULL * STRIDE + NV_PAGE_4K;
+    ASSERT(nv_mmu_query_sparse_near(&vmm, probe, starts, ends, Q_MAX, &total) == Q_MAX);
+    ASSERT(total == N_INT && starts[0] == VA_DIAG + 2ULL * STRIDE &&
+           starts[2] <= probe && probe < ends[2] &&
+           starts[4] == VA_DIAG + 6ULL * STRIDE);
+    nv_mmu_destroy_vmm(&vmm);
+  }
+  ASSERT(frame_free_count() == f_before);
+
+  /* Ring buffer wraparound + starvation-free parked drain restart test. */
+  EXPECT_EQ(nv_drm_test_vmb_hist_and_drain(), 0);
+  tests_run++;
+}
+
 void nv_core_test_suite(void) {
   uart_puts("\n--- Running NVIDIA M3/M4 Core Unit Tests ---\n");
   test_nv_kernel_vram_and_gart();
@@ -645,6 +698,7 @@ void nv_core_test_suite(void) {
   test_nv_rtx6000_ada_and_prime();
   test_nv_kernel_mmu_mixed_splits();
   test_nv_kernel_sparse_unmap_and_kind();
+  test_nv_kernel_drain_and_fault_diag();
 }
 
 #endif /* KERNEL_MODE_UNIT_TEST */

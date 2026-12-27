@@ -173,6 +173,9 @@ int  nv_mmu_lookup_pte(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t *pte_out,
 int  nv_mmu_inspect_va(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t *pte_out,
                        uint64_t *phys_out, uint32_t *page_size_out,
                        int *is_sysmem_out, int *is_sparse_out);
+uint32_t nv_mmu_query_sparse_near(struct nv_vmm *vmm, uint64_t fault_va,
+                                  uint64_t *starts_out, uint64_t *ends_out,
+                                  uint32_t max_out, uint32_t *total_out);
 uint64_t nv_mmu_encode_pde(uint64_t pt_phys, int is_sysmem);
 uint64_t nv_mmu_encode_pte(uint64_t phys, int target, uint8_t kind, int ro, int priv);
 uint64_t nv_mmu_encode_pde_ver(int mmu_ver, uint64_t pt_phys, int is_sysmem);
@@ -299,6 +302,8 @@ struct nv_chan_stats {
 int  nv_chan_init_subsystem(void);
 int  nv_chan_get_zcull_info(struct nv_zcull_info *out);
 void nv_chan_get_stats(struct nv_chan_stats *out);
+int  nv_chan_get_done_sem(struct nv_channel *ch, uint32_t *slot_out,
+                          uint64_t *seq_out);
 int  nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint, struct nv_channel **out);
 void nv_chan_destroy(struct nv_channel *ch);
 void nv_chan_unbind_vmm(struct nv_vmm *vmm);
@@ -321,6 +326,7 @@ void nv_drm_register_hbrdp(void);
 void nv_chan_dump_active_debug(void);
 void nv_chan_diag_lookup_fault(uint64_t inst_pa, uint64_t fault_va);
 void nv_chan_query_mmu_fault_info(uint32_t target_chid);
+void nv_drm_dump_vmb_history(const struct nv_vmm *vmm, uint64_t fault_va);
 int  nv_gart_l2_cached_enabled(void);
 void nv_gart_l2_cached_set(int enable);
 
@@ -328,6 +334,7 @@ static constexpr uint32_t NV_CHAN_PUSH_NO_PREFETCH = (1U << 31);
 
 /* ---- Hardware Semaphores & Syncobj (nv_sync.c) --------------------------- */
 static constexpr uint32_t NV_SYNC_SEM_SLOTS  = 4096U;
+static constexpr uint32_t NV_SYNC_DRAIN_MAX  = 16U;
 /*
  * Kernel-reserved GPU virtual address for the 64-bit hardware semaphore page
  * table mapping. Placed below 4 GiB so 40-bit channel GP_ENTRY / semaphore
@@ -341,11 +348,15 @@ int      nv_sync_alloc_sem_slot(uint64_t *gpu_va_out, uint32_t *slot_out);
 int      nv_sync_alloc_sem_seq(uint64_t *gpu_va_out, uint32_t *slot_out,
                                uint64_t *target_out);
 void     nv_sync_free_sem_slot(uint32_t slot);
+void     nv_sync_free_sem_slot_seq(uint32_t slot, uint64_t last_seq);
 uint64_t nv_sync_read_sem(uint32_t slot);
 void     nv_sync_write_sem(uint32_t slot, uint64_t val);
 void     nv_sync_on_msi_irq(void);
 uint64_t nv_sync_irq_count(void);
 int      nv_sync_wait_sem_slot(uint32_t slot, uint64_t target, uint64_t timeout_us);
+int      nv_sync_wait_sems_parked(struct process *p, const uint32_t *slots,
+                                  const uint64_t *targets, uint32_t count,
+                                  uint64_t timeout_us);
 
 /* Syncobj / sync_file table per DRM client & global */
 struct nv_syncobj_table;
@@ -406,6 +417,7 @@ int      nv_sync_fence_slot_wait(struct process *p, int16_t *write_slot,
                                  uint64_t timeout_us);
 void     nv_sync_fence_slot_clear(int16_t *fence_slot);
 uint32_t nv_sync_bo_fence_live_count(void);
+uint32_t nv_sync_waiter_live_count(void);
 #ifdef NV_HOST_TEST
 void     nv_sync_host_close_fd(int fd);
 void     nv_sync_host_poll_fd(int fd, int *r, int *w, int *e);

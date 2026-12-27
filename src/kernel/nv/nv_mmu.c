@@ -1811,4 +1811,39 @@ int nv_mmu_lookup_pte(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t *pte_out,
                            is_sysmem_out, 0);
 }
 
+/*
+ * Snapshot up to `max_out` sorted sparse VA intervals bracketing `fault_va`
+ * (centered around the first interval with end > fault_va) plus the total
+ * sparse interval count under vmm_pt_lock. Performs no I/O so callers can
+ * invoke it safely during MMU fault diagnosis and host/kernel unit tests.
+ */
+uint32_t nv_mmu_query_sparse_near(struct nv_vmm *vmm, uint64_t fault_va,
+                                  uint64_t *starts_out, uint64_t *ends_out,
+                                  uint32_t max_out, uint32_t *total_out) {
+  if (total_out) *total_out = 0U;
+  if (!vmm || !vmm->used)
+    return 0U;
+
+  vmm_pt_lock(vmm);
+  uint32_t cnt = vmm->sparse_cnt;
+  if (total_out) *total_out = cnt;
+  uint32_t copied = 0U;
+  if (cnt > 0U && max_out > 0U && starts_out && ends_out && vmm->sparse_dir_phys) {
+    uint32_t pivot = sparse_lower_bound_gt(vmm, fault_va);
+    uint32_t want = (cnt < max_out) ? cnt : max_out;
+    uint32_t half = want >> 1;
+    uint32_t start_idx = (pivot > half) ? (pivot - half) : 0U;
+    if (start_idx + want > cnt)
+      start_idx = cnt - want;
+    for (uint32_t i = 0; i < want; i++) {
+      const struct nv_sparse_range *r = sparse_at(vmm, start_idx + i);
+      starts_out[i] = r->start;
+      ends_out[i] = r->end;
+    }
+    copied = want;
+  }
+  vmm_pt_unlock(vmm);
+  return copied;
+}
+
 #endif /* __x86_64__ || NV_HOST_TEST */

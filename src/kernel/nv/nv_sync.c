@@ -548,10 +548,12 @@ static void sem_slot_ref(uint32_t slot) {
   spinlock_release_irqrestore(&g_sem_lock, fl);
 }
 
-void nv_sync_free_sem_slot(uint32_t slot) {
+void nv_sync_free_sem_slot_seq(uint32_t slot, uint64_t last_seq) {
   if (slot == 0 || slot >= NV_SYNC_SEM_SLOTS)
     return;
   uint64_t fl = spinlock_acquire_irqsave(&g_sem_lock);
+  if (last_seq > g_sem_seq[slot])
+    g_sem_seq[slot] = last_seq;
   if (g_sem_refs[slot] > 1U) {
     g_sem_refs[slot]--;
   } else {
@@ -560,6 +562,10 @@ void nv_sync_free_sem_slot(uint32_t slot) {
         ~(1ULL << (slot % SEM_BITMAP_BITS_PER_WORD));
   }
   spinlock_release_irqrestore(&g_sem_lock, fl);
+}
+
+void nv_sync_free_sem_slot(uint32_t slot) {
+  nv_sync_free_sem_slot_seq(slot, 0ULL);
 }
 
 uint64_t nv_sync_read_sem(uint32_t slot) {
@@ -2469,6 +2475,265 @@ void nv_sync_fence_slot_clear(int16_t *fence_slot) {
       __atomic_sub_fetch(&g_bo_fence_live, 1U, __ATOMIC_RELAXED);
   }
   spinlock_release_irqrestore(&g_obj_lock, fl);
+}
+
+/* ---- Parkable Multi-Semaphore Channel Drain (Synchronous VM_BIND UNMAP) -- */
+
+static uint32_t drain_first_pending(const uint32_t *slots,
+                                    const uint64_t *targets,
+                                    uint32_t count) {
+  for (uint32_t i = 0; i < count; i++) {
+    uint32_t s = slots[i];
+    uint64_t t = targets[i];
+    if (s != 0U && s < NV_SYNC_SEM_SLOTS && t != 0ULL &&
+        nv_sync_read_sem(s) < t)
+      return i;
+  }
+  return count;
+}
+
+#ifndef NV_HOST_TEST
+static constexpr int MAX_SYNC_DRAINERS = 16;
+
+struct sync_drain_state {
+  int      pid;
+  uint64_t start_us;
+  uint64_t last_seen_us;
+  uint32_t count;
+  uint32_t slots[NV_SYNC_DRAIN_MAX];
+  uint64_t targets[NV_SYNC_DRAIN_MAX];
+};
+
+static struct sync_drain_state g_drain_states[MAX_SYNC_DRAINERS];
+static uint32_t g_drain_state_active = 0;
+
+static void drain_state_clear(int pid) {
+  if (pid <= 0 || __atomic_load_n(&g_drain_state_active, __ATOMIC_RELAXED) == 0U)
+    return;
+  uint64_t fl = spinlock_acquire_irqsave(&g_waiter_lock);
+  for (int i = 0; i < MAX_SYNC_DRAINERS; i++) {
+    if (g_drain_states[i].pid == pid) {
+      sync_zero(&g_drain_states[i], sizeof(g_drain_states[i]));
+      if (g_drain_state_active > 0U)
+        __atomic_sub_fetch(&g_drain_state_active, 1U, __ATOMIC_RELAXED);
+    }
+  }
+  /* Always purge any parked waiter entry for `pid` on drain completion or
+   * timeout (e.g. timer-driven wakeup on sig_count == 0 or 2 s -ETIME). */
+  if (__atomic_load_n(&g_waiter_count, __ATOMIC_ACQUIRE) > 0U) {
+    for (int i = 0; i < MAX_SYNC_WAITERS; i++) {
+      if (g_waiters[i].pid == pid) {
+        sync_zero(&g_waiters[i], sizeof(g_waiters[i]));
+        if (g_waiter_count > 0U)
+          __atomic_sub_fetch(&g_waiter_count, 1U, __ATOMIC_RELEASE);
+      }
+    }
+  }
+  spinlock_release_irqrestore(&g_waiter_lock, fl);
+}
+
+/*
+ * Latch the caller's initial (slot, target) snapshot across NV_DRM_PARKED
+ * restarts so continuous multi-threaded submission on the client's channels
+ * cannot starve a synchronous VM_BIND(OP_UNMAP) drain.
+ */
+static void drain_state_enter(int pid, uint64_t now_us,
+                              const uint32_t *in_slots,
+                              const uint64_t *in_targets, uint32_t in_cnt,
+                              int *is_restart_out, uint64_t *elapsed_us_out,
+                              uint32_t *out_slots, uint64_t *out_targets,
+                              uint32_t *out_cnt) {
+  *is_restart_out = 0;
+  *elapsed_us_out = 0;
+  *out_cnt = in_cnt;
+  for (uint32_t i = 0; i < in_cnt; i++) {
+    out_slots[i] = in_slots[i];
+    out_targets[i] = in_targets[i];
+  }
+  if (pid <= 0)
+    return;
+
+  uint64_t fl = spinlock_acquire_irqsave(&g_waiter_lock);
+  int match = -1, free_i = -1, oldest = 0;
+  for (int i = 0; i < MAX_SYNC_DRAINERS; i++) {
+    if (g_drain_states[i].pid == pid) {
+      match = i;
+      break;
+    }
+    if (g_drain_states[i].pid == 0 && free_i < 0)
+      free_i = i;
+    if (g_drain_states[i].last_seen_us < g_drain_states[oldest].last_seen_us)
+      oldest = i;
+  }
+
+  if (match >= 0) {
+    struct sync_drain_state *st = &g_drain_states[match];
+    if (now_us >= st->last_seen_us &&
+        (now_us - st->last_seen_us) < SYNC_WAIT_RESTART_WINDOW_US) {
+      st->last_seen_us = now_us;
+      *is_restart_out = 1;
+      *elapsed_us_out = now_us - st->start_us;
+      *out_cnt = st->count;
+      for (uint32_t i = 0; i < st->count; i++) {
+        out_slots[i] = st->slots[i];
+        out_targets[i] = st->targets[i];
+      }
+      spinlock_release_irqrestore(&g_waiter_lock, fl);
+      return;
+    }
+    free_i = match;
+  }
+
+  if (free_i < 0)
+    free_i = oldest;
+  if (g_drain_states[free_i].pid == 0)
+    __atomic_add_fetch(&g_drain_state_active, 1U, __ATOMIC_RELAXED);
+  struct sync_drain_state *dst = &g_drain_states[free_i];
+  dst->pid = pid;
+  dst->start_us = now_us;
+  dst->last_seen_us = now_us;
+  dst->count = in_cnt;
+  for (uint32_t i = 0; i < in_cnt; i++) {
+    dst->slots[i] = in_slots[i];
+    dst->targets[i] = in_targets[i];
+  }
+  spinlock_release_irqrestore(&g_waiter_lock, fl);
+}
+#endif
+
+/*
+ * Wait until every (slots[i], targets[i]) hardware semaphore reaches its
+ * target using HobbyOS's NV_DRM_PARKED restartable-syscall mechanism. Passing
+ * count == 0 clears any leftover drain state for `p` and returns 0.
+ */
+int nv_sync_wait_sems_parked(struct process *p, const uint32_t *slots,
+                             const uint64_t *targets, uint32_t count,
+                             uint64_t timeout_us) {
+  if (count > NV_SYNC_DRAIN_MAX)
+    return -EINVAL;
+  if (count > 0U && (!slots || !targets))
+    return -EINVAL;
+
+#ifdef NV_HOST_TEST
+  (void)p;
+  if (count == 0U || drain_first_pending(slots, targets, count) == count)
+    return 0;
+  if (timeout_us == 0ULL)
+    return -ETIME;
+  uint64_t start_ns = host_now_ns();
+  uint64_t limit_ns = timeout_us * NV_SYNC_NS_PER_US;
+  while (host_now_ns() - start_ns < limit_ns) {
+    if (drain_first_pending(slots, targets, count) == count)
+      return 0;
+  }
+  return -ETIME;
+#else
+  int pid = p ? p->pid : 0;
+  if (count == 0U) {
+    drain_state_clear(pid);
+    return 0;
+  }
+  if ((pid <= 0 || __atomic_load_n(&g_drain_state_active, __ATOMIC_RELAXED) == 0U) &&
+      drain_first_pending(slots, targets, count) == count)
+    return 0;
+
+  uint64_t now_us = timer_get_us();
+  if (timeout_us == 0ULL) {
+    drain_state_clear(pid);
+    return (drain_first_pending(slots, targets, count) == count) ? 0 : -ETIME;
+  }
+
+  uint32_t snap_slots[NV_SYNC_DRAIN_MAX];
+  uint64_t snap_targets[NV_SYNC_DRAIN_MAX];
+  uint32_t snap_cnt = 0;
+  int is_restart = 0;
+  uint64_t elapsed_us = 0;
+  drain_state_enter(pid, now_us, slots, targets, count, &is_restart,
+                    &elapsed_us, snap_slots, snap_targets, &snap_cnt);
+
+  uint32_t first = drain_first_pending(snap_slots, snap_targets, snap_cnt);
+  if (first == snap_cnt) {
+    drain_state_clear(pid);
+    return 0;
+  }
+  if (elapsed_us >= timeout_us) {
+    drain_state_clear(pid);
+    return -ETIME;
+  }
+  uint64_t dl_us = now_us + (timeout_us - elapsed_us);
+
+  if (!is_restart) {
+    uint64_t spin_until = now_us + SYNC_WAIT_KICK_POLL_US;
+    if (dl_us < spin_until)
+      spin_until = dl_us;
+    while (timer_get_us() < spin_until) {
+      if (nv_sync_read_sem(snap_slots[first]) >= snap_targets[first]) {
+        first = drain_first_pending(snap_slots, snap_targets, snap_cnt);
+        if (first == snap_cnt) {
+          drain_state_clear(pid);
+          return 0;
+        }
+      }
+      for (int k = 0; k < SYNC_POLL_PAUSE_ITERS; k++)
+        __asm__ volatile("pause");
+      {
+        extern void vm_arch_tlb_poll(void);
+        vm_arch_tlb_poll();
+      }
+    }
+    now_us = timer_get_us();
+    if (now_us >= dl_us) {
+      drain_state_clear(pid);
+      return -ETIME;
+    }
+  }
+
+  /* Sentinel syncobj_idx == NV_SYNCOBJ_POOL_MAX suppresses unrelated syncobj
+   * wakeups while letting MSI wakeups match on (sem_slot, sem_target). */
+  struct sync_wait_hint hint = {
+    .syncobj_idx = NV_SYNCOBJ_POOL_MAX,
+    .sem_slot = snap_slots[first],
+    .sem_target = snap_targets[first],
+    .wake_on_attach = 0U,
+  };
+  waiter_add(pid, &hint);
+
+  uint32_t first2 = drain_first_pending(snap_slots, snap_targets, snap_cnt);
+  if (first2 == snap_cnt) {
+    drain_state_clear(pid);
+    return 0;
+  }
+  if (first2 != first) {
+    hint.sem_slot = snap_slots[first2];
+    hint.sem_target = snap_targets[first2];
+    waiter_add(pid, &hint);
+    if (drain_first_pending(snap_slots, snap_targets, snap_cnt) == snap_cnt) {
+      drain_state_clear(pid);
+      return 0;
+    }
+  }
+
+  if (p) {
+    uint64_t wake_us = timer_get_us() + SYNC_WAIT_PARK_WAKE_US;
+    if (dl_us < wake_us)
+      wake_us = dl_us;
+    uint64_t pfl = spinlock_acquire_irqsave(&proc_lock);
+    if (process_park_ok_locked(p)) {
+      proc_set_deadline_us(p, wake_us);
+      p->state = PROC_STATE_BLOCKED;
+    }
+    spinlock_release_irqrestore(&proc_lock, pfl);
+  }
+  return NV_DRM_PARKED;
+#endif
+}
+
+uint32_t nv_sync_waiter_live_count(void) {
+#ifdef NV_HOST_TEST
+  return 0U;
+#else
+  return __atomic_load_n(&g_waiter_count, __ATOMIC_ACQUIRE);
+#endif
 }
 
 #ifdef NV_HOST_TEST

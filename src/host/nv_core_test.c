@@ -2054,6 +2054,87 @@ static void test_sparse_region_unmap_and_kind_sanitize(void) {
   printf("[PASS] test_sparse_region_unmap_and_kind_sanitize\n");
 }
 
+static void test_sync_drain_and_sparse_near(void) {
+  assert(nv_sync_init() == 0);
+
+  /* 1. nv_sync_free_sem_slot_seq preserves monotonicity even when GPU never
+   *    reached last_seq before channel teardown. */
+  uint64_t va1 = 0, t1 = 0, va2 = 0, t2 = 0;
+  uint32_t s1 = 0, s2 = 0;
+  assert(nv_sync_alloc_sem_seq(&va1, &s1, &t1) == 0);
+  nv_sync_write_sem(s1, t1 + 1ULL);
+  nv_sync_free_sem_slot_seq(s1, t1 + 5ULL);
+  assert(nv_sync_alloc_sem_seq(&va2, &s2, &t2) == 0);
+  assert(s2 == s1 && t2 == t1 + 6ULL);
+  nv_sync_free_sem_slot(s2);
+
+  /* 2. nv_sync_wait_sems_parked validation and multi-channel drain completion. */
+  uint32_t sa = 0, sb = 0;
+  uint64_t vaa = 0, ta = 0, vab = 0, tb = 0;
+  assert(nv_sync_alloc_sem_seq(&vaa, &sa, &ta) == 0);
+  assert(nv_sync_alloc_sem_seq(&vab, &sb, &tb) == 0);
+  uint32_t slots[2] = { sa, sb };
+  uint64_t tgts[2]  = { ta, tb };
+  assert(nv_sync_wait_sems_parked(0, 0, 0, NV_SYNC_DRAIN_MAX + 1U, 0ULL) == -EINVAL);
+  assert(nv_sync_wait_sems_parked(0, 0, tgts, 1U, 0ULL) == -EINVAL);
+  assert(nv_sync_wait_sems_parked(0, 0, 0, 0U, 0ULL) == 0);
+  assert(nv_sync_wait_sems_parked(0, slots, tgts, 2U, 0ULL) == -ETIME);
+  assert(nv_sync_wait_sems_parked(0, slots, tgts, 2U, 50ULL) == -ETIME);
+  nv_sync_write_sem(sa, ta);
+  assert(nv_sync_wait_sems_parked(0, slots, tgts, 2U, 0ULL) == -ETIME);
+  nv_sync_write_sem(sb, tb);
+  assert(nv_sync_wait_sems_parked(0, slots, tgts, 2U, 0ULL) == 0);
+  nv_sync_free_sem_slot_seq(sa, ta);
+  nv_sync_free_sem_slot_seq(sb, tb);
+
+  /* 3. nv_mmu_query_sparse_near bracketing queries on VER2 & VER3. */
+  const int vers[2] = { NV_MMU_VER2, NV_MMU_VER3 };
+  constexpr uint64_t BASE   = 0x3E10000000ULL;
+  constexpr uint64_t STRIDE = 2ULL * NV_PAGE_2M;
+  constexpr uint32_t N_INT  = 10U;
+  constexpr uint32_t Q_MAX  = 5U;
+
+  for (int vi = 0; vi < 2; vi++) {
+    int start_frames = host_live_frames;
+    struct nv_vmm vmm;
+    assert(nv_mmu_create_vmm_ver(&vmm, 0, 1, 0, 1, vers[vi], 0, 0) == 0);
+
+    uint64_t starts[Q_MAX] = {0}, ends[Q_MAX] = {0};
+    uint32_t total = 99U;
+    assert(nv_mmu_query_sparse_near(&vmm, BASE, starts, ends, Q_MAX, &total) == 0U);
+    assert(total == 0U);
+
+    for (uint32_t i = 0; i < N_INT; i++)
+      assert(nv_mmu_sparse_region_map(&vmm, BASE + (uint64_t)i * STRIDE, NV_PAGE_2M) == 0);
+
+    /* Query before first interval -> [0..4]. */
+    assert(nv_mmu_query_sparse_near(&vmm, BASE - NV_PAGE_4K, starts, ends, Q_MAX, &total) == Q_MAX);
+    assert(total == N_INT && starts[0] == BASE && starts[4] == BASE + 4ULL * STRIDE);
+
+    /* Query inside interval 5 -> centered [3..7] with starts[2] <= va < ends[2]. */
+    uint64_t va_mid = BASE + 5ULL * STRIDE + NV_PAGE_64K;
+    assert(nv_mmu_query_sparse_near(&vmm, va_mid, starts, ends, Q_MAX, &total) == Q_MAX);
+    assert(total == N_INT && starts[0] == BASE + 3ULL * STRIDE &&
+           starts[2] <= va_mid && va_mid < ends[2] &&
+           starts[4] == BASE + 7ULL * STRIDE);
+
+    /* Query in gap between interval 5 and 6 -> [4..8]. */
+    uint64_t va_gap = BASE + 5ULL * STRIDE + NV_PAGE_2M + NV_PAGE_64K;
+    assert(nv_mmu_query_sparse_near(&vmm, va_gap, starts, ends, Q_MAX, &total) == Q_MAX);
+    assert(total == N_INT && starts[0] == BASE + 4ULL * STRIDE &&
+           starts[4] == BASE + 8ULL * STRIDE);
+
+    /* Query past last interval -> trailing [5..9]. */
+    assert(nv_mmu_query_sparse_near(&vmm, BASE + 20ULL * STRIDE, starts, ends, Q_MAX, &total) == Q_MAX);
+    assert(total == N_INT && starts[0] == BASE + 5ULL * STRIDE &&
+           ends[4] == BASE + 9ULL * STRIDE + NV_PAGE_2M);
+
+    nv_mmu_destroy_vmm(&vmm);
+    assert(host_live_frames == start_frames);
+  }
+  printf("[PASS] test_sync_drain_and_sparse_near\n");
+}
+
 int main(void) {
   test_vram_buddy_48g();
   test_vram_buddy_4090_5090();
@@ -2069,6 +2150,7 @@ int main(void) {
   test_large_4g_vram_gart_and_mmu();
   test_mmu_mixed_split_and_sparse();
   test_sparse_region_unmap_and_kind_sanitize();
+  test_sync_drain_and_sparse_near();
   printf("ALL nv_core_test PASSED!\n");
   return 0;
 }

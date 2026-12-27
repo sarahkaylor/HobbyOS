@@ -120,6 +120,8 @@ _Static_assert(NV_DRM_GEM_PER_PAGE * sizeof(uint16_t) == NV_PAGE_4K &&
                NV_DRM_GEM_DIR_PAGES * NV_DRM_GEM_PER_PAGE == NV_DRM_GEM_MAX,
                "GEM handle pages must partition NV_DRM_GEM_MAX cleanly into 4 KiB frames");
 static constexpr uint32_t NV_DRM_CHAN_MAX          = 16u;
+_Static_assert(NV_DRM_CHAN_MAX <= NV_SYNC_DRAIN_MAX,
+               "NV_SYNC_DRAIN_MAX must cover every per-client DRM channel");
 static constexpr uint32_t NV_DRM_NVIF_MAX          = 64u;
 static constexpr uint32_t NV_DRM_PRIME_MAX         = 1024u;
 static constexpr uint32_t NV_DRM_MAX_IOCTL_SYNCS   = 64u;
@@ -233,10 +235,18 @@ static constexpr uint32_t NV_DRM_NVIF_RM_HANDLE_BASE   = 0xC1E00000u;
 static constexpr uint32_t NV_DRM_NVIF_RM_HANDLE_WRAP   = 0xC1E00001u;
 static constexpr uint32_t NV_DRM_NVIF_SCLASS_COUNT     = 5u;
 
-/* Sync wait timeout and periodic 3D telemetry cadence. */
-static constexpr int64_t  NV_DRM_WAIT_INFINITE_NS       = 0x7FFFFFFFFFFFFFFFLL;
-static constexpr uint64_t NV_DRM_DMABUF_SYNC_TIMEOUT_US = 2000000ULL;    /* 2 s */
-static constexpr uint64_t NV_DRM_TELEMETRY_INTERVAL_US  = 5000000ULL;    /* 5 s */
+/* Sync wait timeout, sync-UNMAP drain cap, and periodic 3D telemetry cadence. */
+static constexpr int64_t  NV_DRM_WAIT_INFINITE_NS        = 0x7FFFFFFFFFFFFFFFLL;
+static constexpr uint64_t NV_DRM_DMABUF_SYNC_TIMEOUT_US  = 2000000ULL;    /* 2 s */
+static constexpr uint64_t NV_DRM_SYNC_UNMAP_DRAIN_US     = 2000000ULL;    /* 2 s bounded cap */
+static constexpr uint64_t NV_DRM_TELEMETRY_INTERVAL_US   = 5000000ULL;    /* 5 s */
+
+/* Lock-free VM_BIND fault-history ring buffer (24 KiB .bss, 0 hot-path locks). */
+static constexpr uint32_t NV_DRM_VMB_HIST_SIZE           = 512u;          /* power of 2 */
+static constexpr uint32_t NV_DRM_VMB_HIST_MASK           = NV_DRM_VMB_HIST_SIZE - 1u;
+static constexpr uint64_t NV_DRM_VMB_FAULT_WIN           = NV_PAGE_2M;    /* +-2 MiB match window */
+static constexpr uint32_t NV_DRM_VMB_DUMP_HITS           = 16u;
+static constexpr uint32_t NV_DRM_VMB_DUMP_TAIL           = 12u;
 
 /* AD102 ZCULL geometry returned by NV_DRM_NOUVEAU_NR_GET_ZCULL_INFO. */
 static constexpr uint32_t NV_DRM_ZCULL_WIDTH_ALIGN        = 64u;
@@ -357,6 +367,8 @@ static volatile uint64_t g_stat_mw_sw = 0;
 static volatile uint64_t g_stat_vmb_2m = 0;
 static volatile uint64_t g_stat_vmb_64k = 0;
 static volatile uint64_t g_stat_vmb_4k = 0;
+static volatile uint64_t g_stat_vmb_sync_drains = 0;
+static volatile uint64_t g_stat_vmb_sync_drain_to = 0;
 static volatile uint64_t g_stat_exec_bigp = 0;
 static volatile uint32_t g_stat_exec_maxp = 0;
 static volatile uint64_t g_stat_l2g_bytes = 0;
@@ -366,6 +378,147 @@ static volatile uint64_t g_stat_prime_gart_mmap = 0;
 static volatile uint32_t g_gart_contig_skip = 0;
 static volatile uint64_t g_ioctl_cnt[NV_DRM_STAT_CATS];
 static volatile uint64_t g_ioctl_ns[NV_DRM_STAT_CATS];
+
+struct nv_vmb_hist_entry {
+  uint64_t seq;
+  uint64_t exec_seq;
+  uint64_t addr;
+  uint64_t range;
+  uint32_t handle;
+  uint32_t op_flags;
+  uint16_t client_idx; /* 1-based slot index into g_clients[] */
+  uint8_t  op;
+  uint8_t  vmb_flags;
+  uint8_t  wait_cnt;
+  uint8_t  sig_cnt;
+  int16_t  rc;
+};
+
+static struct nv_vmb_hist_entry g_vmb_hist[NV_DRM_VMB_HIST_SIZE];
+static volatile uint64_t g_vmb_hist_seq = 0;
+
+static inline uint16_t drm_client_slot_id(const struct nv_drm_client *c) {
+  if (!c || c < g_clients || c >= g_clients + NV_DRM_CLIENT_MAX)
+    return 0U;
+  return (uint16_t)((uint32_t)(c - g_clients) + 1U);
+}
+
+static inline uint16_t drm_vmm_to_client_id(const struct nv_vmm *vmm) {
+  if (!vmm)
+    return 0U;
+  for (uint32_t i = 0; i < NV_DRM_CLIENT_MAX; i++) {
+    if (&g_clients[i].vmm == vmm)
+      return (uint16_t)(i + 1U);
+  }
+  return 0U;
+}
+
+static void vmb_hist_record(uint16_t client_idx,
+                            const struct nv_drm_nouveau_vm_bind *vb,
+                            const struct nv_drm_nouveau_vm_bind_op *op,
+                            int rc) {
+  uint64_t seq = __atomic_add_fetch(&g_vmb_hist_seq, 1ULL, __ATOMIC_RELAXED);
+  struct nv_vmb_hist_entry *e =
+      &g_vmb_hist[(seq - 1ULL) & NV_DRM_VMB_HIST_MASK];
+  e->exec_seq = __atomic_load_n(&g_stat_exec, __ATOMIC_RELAXED);
+  e->addr = op->addr;
+  e->range = op->range;
+  e->handle = op->handle;
+  e->op_flags = op->flags;
+  e->client_idx = client_idx;
+  e->op = (uint8_t)op->op;
+  e->vmb_flags = (uint8_t)(vb->flags & 0xFFU);
+  e->wait_cnt = (uint8_t)(vb->wait_count > 0xFFU ? 0xFFU : vb->wait_count);
+  e->sig_cnt = (uint8_t)(vb->sig_count > 0xFFU ? 0xFFU : vb->sig_count);
+  e->rc = (int16_t)rc;
+  __atomic_store_n(&e->seq, seq, __ATOMIC_RELEASE);
+}
+
+static int vmb_hist_overlaps(const struct nv_vmb_hist_entry *e,
+                             uint64_t win_lo, uint64_t win_hi) {
+  if (e->range == 0ULL)
+    return 0;
+  uint64_t end = e->addr + e->range;
+  if (end < e->addr)
+    return 0;
+  return (e->addr < win_hi && end > win_lo) ? 1 : 0;
+}
+
+static void vmb_hist_print_entry(const char *tag,
+                                 const struct nv_vmb_hist_entry *e,
+                                 uint64_t fault_va) {
+  int exact = (e->range > 0ULL && fault_va >= e->addr &&
+               fault_va < e->addr + e->range);
+  uart_puts("[NV VMB] "); uart_puts(tag);
+  if (exact) uart_puts(" [HIT]");
+  uart_puts(" #"); uart_print_hex(e->seq);
+  uart_puts(" ex="); uart_print_hex(e->exec_seq);
+  uart_puts(" c="); print_int((int)e->client_idx);
+  uart_puts(e->op == NV_DRM_NOUVEAU_VM_BIND_OP_UNMAP ? " UNMAP" : " MAP");
+  if (e->op_flags & NV_DRM_NOUVEAU_VM_BIND_SPARSE)
+    uart_puts("|SP");
+  uart_puts(" va="); uart_print_hex(e->addr);
+  uart_puts(" len="); uart_print_hex(e->range);
+  uart_puts(" h="); print_int((int)e->handle);
+  uart_puts(" vf="); uart_print_hex(e->vmb_flags);
+  uart_puts(" w/s="); print_int((int)e->wait_cnt);
+  uart_puts("/"); print_int((int)e->sig_cnt);
+  uart_puts(" rc="); print_int((int)e->rc);
+  uart_puts("\n");
+}
+
+/*
+ * Dump recent VM_BIND operations for the client VMM identified by pointer
+ * equality (never dereferencing `vmm`) around `fault_va` (+-2 MiB) plus the
+ * most recent client operations. Safe to call outside all locks on MMU fault.
+ */
+void nv_drm_dump_vmb_history(const struct nv_vmm *vmm, uint64_t fault_va) {
+  uint16_t cid = drm_vmm_to_client_id(vmm);
+  uint64_t head = __atomic_load_n(&g_vmb_hist_seq, __ATOMIC_ACQUIRE);
+  uart_puts("[NV VMB] hist head="); uart_print_hex(head);
+  uart_puts(" c="); print_int((int)cid);
+  uart_puts(" drains="); print_int((int)__atomic_load_n(&g_stat_vmb_sync_drains, __ATOMIC_RELAXED));
+  uart_puts(" to="); print_int((int)__atomic_load_n(&g_stat_vmb_sync_drain_to, __ATOMIC_RELAXED));
+  uart_puts("\n");
+  if (head == 0ULL)
+    return;
+
+  uint64_t win_lo = (fault_va > NV_DRM_VMB_FAULT_WIN)
+                        ? (fault_va - NV_DRM_VMB_FAULT_WIN) : 0ULL;
+  uint64_t win_hi = (fault_va <= ~0ULL - NV_DRM_VMB_FAULT_WIN)
+                        ? (fault_va + NV_DRM_VMB_FAULT_WIN) : ~0ULL;
+  uint64_t start = (head > NV_DRM_VMB_HIST_SIZE)
+                       ? (head - NV_DRM_VMB_HIST_SIZE + 1ULL) : 1ULL;
+
+  struct nv_vmb_hist_entry hits[NV_DRM_VMB_DUMP_HITS];
+  uint32_t nhits = 0U;
+  struct nv_vmb_hist_entry tail[NV_DRM_VMB_DUMP_TAIL];
+  uint32_t ntail = 0U;
+
+  for (uint64_t s = head; s >= start; s--) {
+    const struct nv_vmb_hist_entry *src =
+        &g_vmb_hist[(s - 1ULL) & NV_DRM_VMB_HIST_MASK];
+    uint64_t got = __atomic_load_n(&src->seq, __ATOMIC_ACQUIRE);
+    if (got != s)
+      continue;
+    struct nv_vmb_hist_entry snap = *src;
+    if (cid != 0U && snap.client_idx != cid)
+      continue;
+    if (nhits < NV_DRM_VMB_DUMP_HITS && vmb_hist_overlaps(&snap, win_lo, win_hi))
+      hits[nhits++] = snap;
+    if (ntail < NV_DRM_VMB_DUMP_TAIL)
+      tail[ntail++] = snap;
+    if (nhits >= NV_DRM_VMB_DUMP_HITS && ntail >= NV_DRM_VMB_DUMP_TAIL)
+      break;
+    if (s == 1ULL)
+      break;
+  }
+
+  for (uint32_t i = nhits; i > 0U; i--)
+    vmb_hist_print_entry("near", &hits[i - 1U], fault_va);
+  for (uint32_t i = ntail; i > 0U; i--)
+    vmb_hist_print_entry("last", &tail[i - 1U], fault_va);
+}
 
 static void bo_get_locked(uint32_t bo_idx) {
   if (bo_idx > 0 && bo_idx < NV_DRM_BO_POOL_MAX && g_bos[bo_idx].in_use)
@@ -1300,6 +1453,86 @@ static int vm_bind_map_bo_chunked(struct nv_drm_client *c, uint64_t va,
   return 0;
 }
 
+/*
+ * Drain all busy GPU channels on client `c` before executing a synchronous
+ * VM_BIND(OP_UNMAP) (RUN_ASYNC == 0, wait_count == 0, sig_count == 0).
+ *
+ * Deadlock-free invariant:
+ *   - handle_exec() never emits GPU HW waits for unsubmitted/future work.
+ *   - sig_count == 0 ensures no GPU channel awaits this VM_BIND.
+ *   - vkQueueBindSparse always sets RUN_ASYNC and bypasses this path.
+ *   - Synchronous OP_MAP (no OP_UNMAP in vb->op_ptr) returns immediately.
+ *   - Bounded NV_DRM_SYNC_UNMAP_DRAIN_US (2 s) guarantees teardown after an
+ *     Xid 31 fault proceeds cleanly rather than hanging indefinitely.
+ */
+static int vm_bind_drain_sync_unmap(struct process *p, struct nv_drm_client *c,
+                                    const struct nv_drm_nouveau_vm_bind *vb) {
+  uint32_t slots[NV_DRM_CHAN_MAX];
+  uint64_t seqs[NV_DRM_CHAN_MAX];
+  uint32_t n = 0U;
+  for (uint32_t i = 0; i < NV_DRM_CHAN_MAX; i++) {
+    struct nv_channel *ch = __atomic_load_n(&c->chans[i], __ATOMIC_ACQUIRE);
+    if (!ch)
+      continue;
+    uint32_t sl = 0U;
+    uint64_t sq = 0ULL;
+    if (nv_chan_get_done_sem(ch, &sl, &sq) == 0 && sl != 0U && sq != 0ULL &&
+        nv_sync_read_sem(sl) < sq) {
+      slots[n] = sl;
+      seqs[n] = sq;
+      n++;
+    }
+  }
+  if (n == 0U) {
+    (void)nv_sync_wait_sems_parked(p, 0, 0, 0U, 0ULL);
+    return 0;
+  }
+
+  int has_unmap = 0;
+  uint32_t scanned = 0U;
+  while (scanned < vb->op_count && !has_unmap) {
+    uint32_t batch = vb->op_count - scanned;
+    if (batch > NV_DRM_MAX_VM_BIND_OPS)
+      batch = NV_DRM_MAX_VM_BIND_OPS;
+    struct nv_drm_nouveau_vm_bind_op ops[NV_DRM_MAX_VM_BIND_OPS];
+    if (vm_user_read(p, vb->op_ptr + (uint64_t)scanned * sizeof(ops[0]),
+                     ops, (int)(batch * sizeof(ops[0]))) != 0)
+      return -EFAULT;
+    for (uint32_t i = 0; i < batch; i++) {
+      if (ops[i].op == NV_DRM_NOUVEAU_VM_BIND_OP_UNMAP) {
+        has_unmap = 1;
+        break;
+      }
+    }
+    scanned += batch;
+  }
+  if (!has_unmap)
+    return 0;
+
+  int wrc = nv_sync_wait_sems_parked(p, slots, seqs, n, NV_DRM_SYNC_UNMAP_DRAIN_US);
+  if (wrc == NV_DRM_PARKED)
+    return NV_DRM_PARKED;
+  if (wrc == 0) {
+    __atomic_add_fetch(&g_stat_vmb_sync_drains, 1ULL, __ATOMIC_RELAXED);
+    return 0;
+  }
+  if (wrc == -ETIME) {
+    __atomic_add_fetch(&g_stat_vmb_sync_drain_to, 1ULL, __ATOMIC_RELAXED);
+    static uint32_t drain_to_warns = 0U;
+    if (drain_to_warns++ < NV_DRM_LOG_LIMIT_BRIEF) {
+      int pid = p ? process_group(p)->pid : 0;
+      uart_puts("[NV DRM] sync UNMAP drain timeout pid="); print_int(pid);
+      uart_puts(" nch="); print_int((int)n);
+      uart_puts(" slot0="); print_int((int)slots[0]);
+      uart_puts(" cur=0x"); uart_print_hex(nv_sync_read_sem(slots[0]));
+      uart_puts(" tgt=0x"); uart_print_hex(seqs[0]);
+      uart_puts("\n");
+    }
+    return 0;
+  }
+  return wrc;
+}
+
 static int handle_vm_bind(struct process *p, struct nv_drm_client *c, uint64_t arg) {
   struct nv_drm_nouveau_vm_bind vb;
   if (vm_user_read(p, arg, &vb, sizeof(vb)) != 0)
@@ -1313,6 +1546,15 @@ static int handle_vm_bind(struct process *p, struct nv_drm_client *c, uint64_t a
   int rc = wait_sync_array(p, c, vb.wait_ptr, vb.wait_count);
   if (rc != 0) return rc;
 
+  /* Serialize synchronous OP_UNMAP against active GPU channels before clearing PTEs. */
+  if (!(vb.flags & NV_DRM_NOUVEAU_VM_BIND_RUN_ASYNC) &&
+      vb.wait_count == 0U && vb.sig_count == 0U && vb.op_count > 0U) {
+    int drc = vm_bind_drain_sync_unmap(p, c, &vb);
+    if (drc != 0)
+      return drc;
+  }
+
+  uint16_t cid = drm_client_slot_id(c);
   uint32_t done = 0;
   int touched = 0;
   while (done < vb.op_count) {
@@ -1326,8 +1568,10 @@ static int handle_vm_bind(struct process *p, struct nv_drm_client *c, uint64_t a
     for (uint32_t i = 0; i < batch; i++) {
       const struct nv_drm_nouveau_vm_bind_op *op = &ops[i];
       if ((op->addr & NV_DRM_PAGE_4K_MASK) || (op->range & NV_DRM_PAGE_4K_MASK) ||
-          op->range == 0 || op->addr + op->range < op->addr)
+          op->range == 0 || op->addr + op->range < op->addr) {
+        vmb_hist_record(cid, &vb, op, -EINVAL);
         return -EINVAL;
+      }
       if (op->op == NV_DRM_NOUVEAU_VM_BIND_OP_MAP &&
           (op->addr >> NV_DRM_GPU_VA_BITS) != 0) {
         static uint32_t vb_hi_warn = 0;
@@ -1357,36 +1601,45 @@ static int handle_vm_bind(struct process *p, struct nv_drm_client *c, uint64_t a
           rc = nv_mmu_sparse_region_unmap(&c->vmm, op->addr, op->range);
         else
           rc = nv_mmu_unmap_preserve_sparse(&c->vmm, op->addr, op->range);
+        vmb_hist_record(cid, &vb, op, rc);
         if (rc != 0) return rc;
         touched = 1;
       } else if (op->op == NV_DRM_NOUVEAU_VM_BIND_OP_MAP) {
         if (op->flags & NV_DRM_NOUVEAU_VM_BIND_SPARSE) {
           rc = nv_mmu_sparse_region_map(&c->vmm, op->addr, op->range);
+          vmb_hist_record(cid, &vb, op, rc);
           if (rc != 0) return rc;
           touched = 1;
           continue;
         }
         if (op->handle == 0) {
           rc = nv_mmu_map_sparse(&c->vmm, op->addr, op->range);
+          vmb_hist_record(cid, &vb, op, rc);
           if (rc != 0) return rc;
           touched = 1;
           continue;
         }
         uint32_t bo_idx = client_lookup_bo(c, op->handle);
-        if (!bo_idx) return -ENOENT;
+        if (!bo_idx) {
+          vmb_hist_record(cid, &vb, op, -ENOENT);
+          return -ENOENT;
+        }
         struct nv_gem_bo *bo = &g_bos[bo_idx];
         if ((op->bo_offset & NV_DRM_PAGE_4K_MASK) || op->bo_offset > bo->size ||
             op->range > bo->size - op->bo_offset) {
           bo_put_unlocked(bo_idx);
+          vmb_hist_record(cid, &vb, op, -EINVAL);
           return -EINVAL;
         }
         uint8_t raw_kind = (uint8_t)(op->flags & NV_DRM_VM_BIND_KIND_MASK);
         uint8_t kind = nv_mmu_sanitize_kind(raw_kind, bo->vram_phys != 0);
         rc = vm_bind_map_bo_chunked(c, op->addr, op->bo_offset, op->range, bo, kind);
         bo_put_unlocked(bo_idx);
+        vmb_hist_record(cid, &vb, op, rc);
         if (rc != 0) return rc;
         touched = 1;
       } else {
+        vmb_hist_record(cid, &vb, op, -EINVAL);
         return -EINVAL;
       }
     }
@@ -1439,7 +1692,7 @@ static int handle_channel_alloc(struct process *p, struct nv_drm_client *c,
     return rc;
   }
 
-  c->chans[cslot] = ch;
+  __atomic_store_n(&c->chans[cslot], ch, __ATOMIC_RELEASE);
   req.channel = cslot + 1;
   req.pushbuf_domains = NV_NOUVEAU_GEM_DOMAIN_VRAM | NV_NOUVEAU_GEM_DOMAIN_GART;
   const struct nv_hw_info *hw = nv_get_hw_info();
@@ -1466,7 +1719,8 @@ static int handle_channel_free(struct process *p, struct nv_drm_client *c,
     if (c->nvif[i].in_use && c->nvif[i].chan_slot == (req.channel - 1))
       c->nvif[i].chan_slot = -1;
   }
-  c->chans[req.channel - 1] = 0;
+  __atomic_store_n(&c->chans[req.channel - 1], (struct nv_channel *)0,
+                   __ATOMIC_RELEASE);
   nv_chan_destroy(ch);
   return 0;
 }
@@ -1522,6 +1776,8 @@ static void drm_log_telemetry_window(void) {
   uart_puts(" vmb_2m="); print_int((int)__atomic_load_n(&g_stat_vmb_2m, __ATOMIC_RELAXED));
   uart_puts(" vmb_64k="); print_int((int)__atomic_load_n(&g_stat_vmb_64k, __ATOMIC_RELAXED));
   uart_puts(" vmb_4k="); print_int((int)__atomic_load_n(&g_stat_vmb_4k, __ATOMIC_RELAXED));
+  uart_puts(" vmb_dr="); print_int((int)__atomic_load_n(&g_stat_vmb_sync_drains, __ATOMIC_RELAXED));
+  uart_puts("/"); print_int((int)__atomic_load_n(&g_stat_vmb_sync_drain_to, __ATOMIC_RELAXED));
   uart_puts(" msi="); print_int((int)nv_sync_irq_count());
   uart_puts(" maxp="); print_int((int)maxp);
   uart_puts(" bigp="); print_int((int)__atomic_load_n(&g_stat_exec_bigp, __ATOMIC_RELAXED));
@@ -3629,6 +3885,136 @@ out:
     nv_drm_release_priv(NV_DRM_FD_RENDER, opened[i]);
   if (rc == 0 && frame_free_count() != f_before)
     return -8;
+  return rc;
+}
+
+/*
+ * Verify lock-free VM_BIND fault-history ring buffer wraparound + overlap
+ * matching, pointer-safe VMM-to-client ID lookup, and starvation-free
+ * NV_DRM_PARKED restart latching in nv_sync_wait_sems_parked().
+ */
+int nv_drm_test_vmb_hist_and_drain(void) {
+  extern int process_kill(int pid);
+  (void)process_reap_parked_now();
+  if (nv_sync_init() != 0)
+    return -1;
+  int f_before = frame_free_count();
+
+  /* 1. Verify pointer-identity VMM lookup without dereferencing foreign VMMs. */
+  struct nv_vmm foreign_vmm;
+  drm_zero(&foreign_vmm, sizeof(foreign_vmm));
+  if (drm_vmm_to_client_id(&g_clients[0].vmm) != 1U ||
+      drm_vmm_to_client_id(&g_clients[NV_DRM_CLIENT_MAX - 1U].vmm) !=
+          (uint16_t)NV_DRM_CLIENT_MAX ||
+      drm_vmm_to_client_id(&foreign_vmm) != 0U)
+    return -2;
+
+  /* 2. Record NV_DRM_VMB_HIST_SIZE + 17 entries to exercise full ring wrap. */
+  static constexpr uint32_t WRAP_OVER = 17U;
+  static constexpr uint64_t VA_BASE   = 0x3E12400000ULL;
+  uint64_t seq_before = __atomic_load_n(&g_vmb_hist_seq, __ATOMIC_ACQUIRE);
+  struct nv_drm_nouveau_vm_bind vb;
+  drm_zero(&vb, sizeof(vb));
+  struct nv_drm_nouveau_vm_bind_op op;
+  drm_zero(&op, sizeof(op));
+  for (uint32_t i = 0; i < NV_DRM_VMB_HIST_SIZE + WRAP_OVER; i++) {
+    op.op = (i & 1U) ? NV_DRM_NOUVEAU_VM_BIND_OP_UNMAP
+                     : NV_DRM_NOUVEAU_VM_BIND_OP_MAP;
+    op.addr = VA_BASE + (uint64_t)i * NV_PAGE_2M;
+    op.range = NV_PAGE_2M;
+    op.handle = i;
+    vmb_hist_record(1U, &vb, &op, (i == NV_DRM_VMB_HIST_SIZE) ? -ENOENT : 0);
+  }
+  uint64_t seq_after = __atomic_load_n(&g_vmb_hist_seq, __ATOMIC_ACQUIRE);
+  if (seq_after != seq_before + NV_DRM_VMB_HIST_SIZE + WRAP_OVER)
+    return -3;
+
+  /* Verify newest slot matches last record and overwritten slot has new seq. */
+  const struct nv_vmb_hist_entry *newest =
+      &g_vmb_hist[(seq_after - 1ULL) & NV_DRM_VMB_HIST_MASK];
+  uint32_t last_i = NV_DRM_VMB_HIST_SIZE + WRAP_OVER - 1U;
+  if (newest->seq != seq_after ||
+      newest->addr != VA_BASE + (uint64_t)last_i * NV_PAGE_2M ||
+      newest->range != NV_PAGE_2M || newest->handle != last_i ||
+      newest->client_idx != 1U)
+    return -4;
+  uint64_t err_seq = seq_before + NV_DRM_VMB_HIST_SIZE + 1ULL;
+  const struct nv_vmb_hist_entry *err_e =
+      &g_vmb_hist[(err_seq - 1ULL) & NV_DRM_VMB_HIST_MASK];
+  if (err_e->seq != err_seq || err_e->rc != -ENOENT)
+    return -5;
+
+  /* Verify +-2 MiB overlap matching predicate. */
+  uint64_t probe = newest->addr;
+  if (!vmb_hist_overlaps(newest, probe - NV_PAGE_2M, probe + NV_PAGE_2M) ||
+      !vmb_hist_overlaps(newest, probe + NV_PAGE_4K, probe + NV_PAGE_2M) ||
+      vmb_hist_overlaps(newest, probe - 2ULL * NV_PAGE_2M, probe) ||
+      vmb_hist_overlaps(newest, probe + NV_PAGE_2M, probe + 2ULL * NV_PAGE_2M))
+    return -6;
+
+  /* 3. Verify starvation-free NV_DRM_PARKED restart latching in
+   *    nv_sync_wait_sems_parked() using an inert non-runnable PCB. */
+  int test_pid = process_create();
+  if (test_pid < 0)
+    return -7;
+  struct process *tp = process_get_pcb(test_pid);
+  uint64_t pfl = spinlock_acquire_irqsave(&proc_lock);
+  int saved_state = tp->state;
+  tp->state = PROC_STATE_EXITED; /* prevent scheduler/timer-wheel activation */
+  spinlock_release_irqrestore(&proc_lock, pfl);
+
+  int rc = 0;
+  uint64_t sva = 0, t_init = 0;
+  uint32_t sl = 0;
+  if (nv_sync_alloc_sem_seq(&sva, &sl, &t_init) != 0) {
+    rc = -8;
+    goto out;
+  }
+  uint64_t t_snap = t_init + 3ULL;
+  uint64_t t_newer = t_init + 9ULL;
+  uint32_t waiters_before = nv_sync_waiter_live_count();
+  /* Park without MSI and exit via timeout: must remove pid from g_waiters[]. */
+  if (nv_sync_wait_sems_parked(tp, &sl, &t_snap, 1U, 500000ULL) != NV_DRM_PARKED ||
+      nv_sync_waiter_live_count() != waiters_before + 1U) {
+    rc = -9;
+    goto out_sem;
+  }
+  if (nv_sync_wait_sems_parked(tp, &sl, &t_snap, 1U, 0ULL) != -ETIME ||
+      nv_sync_waiter_live_count() != waiters_before) {
+    rc = -13;
+    goto out_sem;
+  }
+  /* First entry parks and latches t_snap. */
+  if (nv_sync_wait_sems_parked(tp, &sl, &t_snap, 1U, 500000ULL) != NV_DRM_PARKED ||
+      nv_sync_waiter_live_count() != waiters_before + 1U) {
+    rc = -14;
+    goto out_sem;
+  }
+  /* GPU finishes t_snap while concurrent submitter pushes channel to t_newer. */
+  nv_sync_write_sem(sl, t_snap);
+  /* Restart MUST honor latched t_snap (return 0) and clear drain + waiter state. */
+  if (nv_sync_wait_sems_parked(tp, &sl, &t_newer, 1U, 500000ULL) != 0 ||
+      nv_sync_waiter_live_count() != waiters_before) {
+    rc = -10;
+    goto out_sem;
+  }
+  /* A fresh non-blocking call with t_newer must now see -ETIME (state cleared). */
+  if (nv_sync_wait_sems_parked(tp, &sl, &t_newer, 1U, 0ULL) != -ETIME ||
+      nv_sync_waiter_live_count() != waiters_before) {
+    rc = -11;
+    goto out_sem;
+  }
+
+out_sem:
+  nv_sync_free_sem_slot_seq(sl, t_newer);
+out:
+  pfl = spinlock_acquire_irqsave(&proc_lock);
+  tp->state = saved_state;
+  spinlock_release_irqrestore(&proc_lock, pfl);
+  process_kill(test_pid);
+  (void)process_reap_parked_now();
+  if (rc == 0 && frame_free_count() != f_before)
+    return -12;
   return rc;
 }
 #endif
