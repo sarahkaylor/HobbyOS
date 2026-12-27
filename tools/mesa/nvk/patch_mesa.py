@@ -839,6 +839,55 @@ def patch_nvk_dgc_qmd_cb0_mask(src):
     )
 
 
+def patch_nvk_slm_sync(src):
+    """Sync queue->exec_ctx before unreffing a replaced qs->slm.mem BO.
+
+    When a newly recorded shader grows dev->slm (nvk_slm_area_ensure), the
+    queue's qs->slm.mem holds the last reference to the previous SLM BO. On the
+    next vkQueueSubmit(), nvk_queue_state_update() unreffed qs->slm.mem
+    immediately — issuing synchronous DRM_NOUVEAU_VM_BIND(OP_UNMAP,
+    wait_count=0) + GEM_CLOSE — before prior in-flight pushes on
+    queue->exec_ctx had finished executing with the old SET_SHADER_LOCAL_MEMORY
+    base address. On HobbyOS (where handle_vm_bind unmaps PTEs and flushes GPU
+    TLBs immediately without Linux nouveau's VM dma_resv wait), this caused a
+    2 MiB-aligned FAULT_PDE / SM MMU_NACK (Xid 31).
+
+    Drain queue->exec_ctx via nvkmd_ctx_sync() before dropping the old SLM ref;
+    SLM size only grows monotonically (~3-8 times per device lifetime), and
+    nvk_queue_state_update() runs before the new submit's waits are queued so
+    syncing prior work is deadlock-free and zero-cost in steady state.
+    """
+    p = os.path.join(src, "src/nouveau/vulkan/nvk_queue.c")
+    replace_once(
+        p,
+        """   mem = nvk_slm_area_get_mem_ref(&dev->slm, &bytes_per_warp, &bytes_per_tpc);
+   if (qs->slm.mem != mem || qs->slm.bytes_per_warp != bytes_per_warp ||
+       qs->slm.bytes_per_tpc != bytes_per_tpc) {
+      if (qs->slm.mem)
+         nvkmd_mem_unref(qs->slm.mem);
+      qs->slm.mem = mem;""",
+        """   mem = nvk_slm_area_get_mem_ref(&dev->slm, &bytes_per_warp, &bytes_per_tpc);
+   if (qs->slm.mem != mem || qs->slm.bytes_per_warp != bytes_per_warp ||
+       qs->slm.bytes_per_tpc != bytes_per_tpc) {
+      if (qs->slm.mem) {
+         /* HB_NVK_SLM_SYNC: drain prior in-flight GPU work on this queue
+          * before dropping our ref on the previous SLM BO (which issues a
+          * synchronous VM_BIND OP_UNMAP + GEM_CLOSE once refcnt hits 0). */
+         if (qs->slm.mem != mem && queue->exec_ctx != NULL) {
+            VkResult sync_res = nvkmd_ctx_sync(queue->exec_ctx, &queue->vk.base);
+            if (sync_res != VK_SUCCESS) {
+               if (mem)
+                  nvkmd_mem_unref(mem);
+               return sync_res;
+            }
+         }
+         nvkmd_mem_unref(qs->slm.mem);
+      }
+      qs->slm.mem = mem;""",
+        "nvk_queue.c sync exec_ctx before unreffing old SLM BO",
+    )
+
+
 def patch_nvk_wsi(src):
     p = os.path.join(src, "src/nouveau/vulkan/nvk_wsi.c")
     with open(p, "r", encoding="utf-8") as f:
@@ -1972,6 +2021,7 @@ def main():
     patch_nvk_large_pages(src)
     patch_nvk_memory_limits(src)
     patch_nvk_dgc_qmd_cb0_mask(src)
+    patch_nvk_slm_sync(src)
     patch_vk_log(src)
     patch_glx_client_only(src)
     patch_libdrm_if_present(src)
