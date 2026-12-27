@@ -1135,14 +1135,15 @@ static int gpu_m2_map_user(struct process* p, uint64_t phys, uint64_t size,
   struct process* g = process_group(p);
   struct addr_space* as = g ? g->as : p->as;
   if (!as || as->ver != AS_V2) return -EFAULT;
-  uint64_t lo = USER_MMAP_BASE_V2, hi = USER_MMAP_LIMIT_V2;
-  if (as->layout == VM_LAYOUT_COMPAT) {
-    lo = 0x700000000000ull;
-    hi = 0x7f0000000000ull;
-  }
+  int ia32 = 0;
+#ifdef __x86_64__
+  ia32 = (((p->abi_flags | (g ? g->abi_flags : 0)) & PROC_FLAG_LINUX_IA32) !=
+          0);
+#endif
   uint64_t base = 0;
-  if (vm_region_alloc_hole(as, lo, hi, size, VM_PROT_READ | VM_PROT_WRITE, VMK_FB,
-                           VM_MAP_SHARED, 0, 0, &base) != 0)
+  if (vm_region_alloc_user_hole(as, ia32, 0x700000000000ull, 0x7f0000000000ull,
+                                size, VM_PROT_READ | VM_PROT_WRITE, VMK_FB,
+                                VM_MAP_SHARED, 0, 0, &base) != 0)
     return -ENOMEM;
   int mode = gpu_abi_map_cache_mode(map_info);
   for (uint64_t off = 0; off < size; off += 4096) {

@@ -1,0 +1,25 @@
+# hobbyos-mesa-nvk - Patched Mesa 26.2.6 NVK Vulkan ICD for HobbyOS (amd64).
+# Built from upstream Mesa 26.2.6 via tools/mesa/nvk/build.sh against the
+# pinned glibc 2.31 sysroot (static libdrm, static libc++, static libelf/zlib,
+# zero Debian mesa-vulkan-drivers conflicts) and staged into $OBJ_DIR/mesa-nvk/
+# by tools/mesa/nvk/stage-nvk-pkg.sh.
+name = "hobbyos-mesa-nvk"
+version = "26.2.6-1"
+arch = ["amd64"]
+component = "main"
+section = "libs"
+priority = "optional"
+depends = ["hobbyos-base (>= 1.0)", "libc6 (>= 2.31)"]
+description = """Patched Mesa 26.2.6 NVK Vulkan 1.4 ICD for HobbyOS
+ Open-source Mesa 26.2.6 NVK (Nouveau Vulkan 1.4 + Rust NAK) driver built
+ against glibc 2.31 with HobbyOS patches: 4 GiB maxBufferSize and
+ maxMemoryAllocationSize, 2 MiB / 64 KiB large-page VRAM BO and GPU VA
+ alignment, cached sysinfo() memory budget fallback, and shader cache
+ posix_fallocate ENOSYS fallback. Installed alongside system Mesa under
+ /usr/local/lib/hobbyos-vulkan and /usr/local/share/vulkan/icd.d with zero
+ file conflicts against Debian mesa-vulkan-drivers.
+"""
+files = [
+  { src = "$OBJ_DIR/mesa-nvk/libvulkan_nouveau.so", dest = "/usr/local/lib/hobbyos-vulkan/libvulkan_nouveau.so", mode = "0755" },
+  { src = "$OBJ_DIR/mesa-nvk/hobbyos_nouveau_icd.json", dest = "/usr/local/share/vulkan/icd.d/hobbyos_nouveau_icd.json", mode = "0644" },
+]

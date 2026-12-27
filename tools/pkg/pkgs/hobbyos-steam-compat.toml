@@ -1,0 +1,30 @@
+# hobbyos-steam-compat - Steam client login stability patch + generic
+# HobbyOS Wine 11 Steam compatibility tool (AD-3).
+#
+# Build payload before running build.py:
+#   bash tools/steam/stage-steam-compat.sh
+#   python3 tools/pkg/build.py --arch amd64 --pkg hobbyos-steam-compat --out-dir obj/pkg
+name = "hobbyos-steam-compat"
+version = "1.0.0-1"
+arch = ["amd64"]
+component = "main"
+section = "games"
+priority = "optional"
+depends = ["hobbyos-base (>= 1.0)", "hobbyos-wine (>= 11.0-2)", "libc6 (>= 2.31)"]
+recommends = ["hobbyos-mesa-nvk", "hobbyos-vkd3d-proton", "hobbyos-dxvk"]
+description = """HobbyOS Steam compatibility tool and login stability patch
+ Ships the signature-scanning steamclient_login_patch.so LD_PRELOAD helper,
+ the updated hobbyos-launch-steam wrapper, and the generic hobbyos-wine
+ Steam compatibility tool (/usr/local/share/steam/compatibilitytools.d/hobbyos-wine)
+ plus hobbyos-setup-steam-compat to run Windows x86_64 games directly from
+ the Steam Linux client on HobbyOS.
+"""
+files = [
+  { src = "$OBJ_DIR/steam-compat/steamclient_login_patch.so", dest = "/usr/local/lib/hobbyos/steamclient_login_patch.so", mode = "0755" },
+  { src = "$REPO_ROOT/src/user/installers/hobbyos-launch-steam", dest = "/usr/local/bin/hobbyos-launch-steam", mode = "0755" },
+  { src = "$REPO_ROOT/src/user/installers/hobbyos-setup-steam-compat", dest = "/usr/local/bin/hobbyos-setup-steam-compat", mode = "0755" },
+  { src = "$REPO_ROOT/tools/steam/compat-tool/compatibilitytool.vdf", dest = "/usr/local/share/steam/compatibilitytools.d/hobbyos-wine/compatibilitytool.vdf", mode = "0644" },
+  { src = "$REPO_ROOT/tools/steam/compat-tool/toolmanifest.vdf", dest = "/usr/local/share/steam/compatibilitytools.d/hobbyos-wine/toolmanifest.vdf", mode = "0644" },
+  { src = "$REPO_ROOT/tools/steam/compat-tool/hobbyos-wine", dest = "/usr/local/share/steam/compatibilitytools.d/hobbyos-wine/hobbyos-wine", mode = "0755" },
+  { src = "$REPO_ROOT/tools/steam/compat-tool/steam-bridge.reg", dest = "/usr/local/share/steam/compatibilitytools.d/hobbyos-wine/steam-bridge.reg", mode = "0644" },
+]

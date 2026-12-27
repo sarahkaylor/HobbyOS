@@ -22,6 +22,7 @@
 
 #include "nv_priv.h"
 #include "nv_internal.h"
+#include "nv_core.h"
 #include "errno.h"
 #include "frame.h"
 #include "kmem.h"
@@ -137,12 +138,103 @@ static constexpr uint32_t GSP_DRAIN_TIMEOUT_MS      = 50U;
 static constexpr int      GSP_DRAIN_MAX_EVENTS      = 32;
 static constexpr uint32_t GSP_BUF_GROWTH_FACTOR     = 2U;
 static constexpr uint32_t GSP_OS_ERROR_LOG_STR_OFF  = 12U;
+static constexpr uint32_t GSP_OS_ERROR_LOG_MAX_STR  = 255U;
 static constexpr uint32_t GSP_ERR_DUMP_MAX_BYTES    = 64U;
 static constexpr uint32_t GSP_HEX_NIBBLE_SHIFT      = 4U;
 static constexpr uint8_t  GSP_HEX_NIBBLE_MASK       = 0x0FU;
 static constexpr int      GSP_ALLOC_ERR_LOG_LIMIT   = 8;
 static constexpr int      GSP_ALLOC_ERR_DUMP_LIMIT  = 2;
 static constexpr int      GSP_CTRL_ERR_LOG_LIMIT    = 16;
+static constexpr int      GSP_FAULT_LOG_LIMIT       = 16;
+static constexpr int      GSP_RC_LOG_LIMIT          = 16;
+static constexpr int      GSP_NOCAT_LOG_LIMIT       = 16;
+static constexpr int      GSP_UNKNOWN_EVT_LOG_LIMIT = 16;
+static constexpr uint32_t GSP_RC_HDR_BYTES          = 48U;
+static constexpr uint32_t GSP_RC_DUMP_DWORDS        = 16U;
+static constexpr uint32_t GSP_NOCAT_DUMP_DWORDS     = 12U;
+static constexpr uint32_t GSP_FAULT_DUMP_DWORDS     = 8U;
+static constexpr uint32_t GSP_RC_ASCII_MAX          = 256U;
+static constexpr uint32_t GSP_NOCAT_ASCII_MAX       = 192U;
+static constexpr uint32_t GSP_ASCII_MIN_RUN         = 6U;
+static constexpr uint8_t  GSP_ASCII_PRINT_LO        = 0x20U;
+static constexpr uint8_t  GSP_ASCII_PRINT_HI        = 0x7EU;
+static constexpr uint8_t  GSP_NVCD_GROUP_RM         = 1U;
+static constexpr uint8_t  GSP_RMCD_TYPE_RCDIAG      = 147U; /* 0x93 RmRcDiagReport */
+static constexpr uint32_t GSP_RCDIAG_MAX_ENTRIES    = 200U;
+static constexpr uint32_t GSP_RCDIAG_REPORT_BYTES   = 3272U;
+static constexpr uint32_t GSP_RCDIAG_LOG_MAX_RECS   = 8U;
+static constexpr uint32_t GSP_RCDIAG_LOG_MAX_FIELDS = 48U;
+
+/* OpenRM 570.144 rpc_rc_triggered_v17_02 header (48B) + RmRcDiagReport (3272B). */
+struct gsp_rc_triggered_hdr {
+  uint32_t engine_type;
+  uint32_t chid;
+  uint32_t gfid;
+  uint32_t except_level;
+  uint32_t except_type;
+  uint32_t scope;
+  uint16_t partition_attr_id;
+  uint16_t _pad0;
+  uint32_t mmu_fault_addr_lo;
+  uint32_t mmu_fault_addr_hi;
+  uint32_t mmu_fault_type;
+  uint8_t  callback_needed;
+  uint8_t  _pad1[3];
+  uint32_t journal_buf_size;
+};
+_Static_assert(sizeof(struct gsp_rc_triggered_hdr) == GSP_RC_HDR_BYTES,
+               "rpc_rc_triggered_v17_02 header must be 48 bytes");
+
+struct gsp_nvcd_hdr {
+  uint8_t  record_group;
+  uint8_t  record_type;
+  uint16_t record_size;
+};
+
+struct gsp_rc_journal_common {
+  struct gsp_nvcd_hdr hdr;
+  uint32_t gpu_tag;
+  uint64_t cpu_tag;
+  uint64_t timestamp;
+  uint64_t state_mask;
+  uint64_t p_next;
+};
+_Static_assert(sizeof(struct gsp_rc_journal_common) == 40U,
+               "RmRCCommonJournal_RECORD must be 40 bytes");
+
+struct gsp_rc_diag_entry {
+  uint32_t offset;
+  uint32_t tag;
+  uint32_t value;
+  uint32_t attribute;
+};
+
+struct gsp_rc_diag_hdr {
+  uint16_t idx;
+  uint16_t _pad0;
+  uint32_t timestamp;
+  uint16_t type;
+  uint16_t _pad1;
+  uint32_t flags;
+  uint16_t count;
+  uint16_t _pad2;
+  uint32_t owner;
+  uint32_t process_id;
+};
+_Static_assert(sizeof(struct gsp_rc_diag_hdr) == 28U,
+               "RmRcDiag_RECORD header must be 28 bytes");
+
+struct gsp_rc_diag_record {
+  struct gsp_rc_diag_hdr   hdr;
+  struct gsp_rc_diag_entry data[GSP_RCDIAG_MAX_ENTRIES];
+};
+
+struct gsp_rc_diag_report {
+  struct gsp_rc_journal_common common;
+  struct gsp_rc_diag_record    diag;
+};
+_Static_assert(sizeof(struct gsp_rc_diag_report) == GSP_RCDIAG_REPORT_BYTES,
+               "RmRcDiagReport must be 3272 bytes (0x0CC8)");
 
 /*
  * `wait_reply == GSP_RPC_PUSH_INIT_NOSEQ` marks pre-boot bootstrap RPCs
@@ -235,6 +327,8 @@ static volatile uint32_t g_gsp_irq_seq;
 static volatile int32_t  g_gsp_waiter_pid;
 static volatile int32_t  g_gsp_waiter_cpu = GSP_NO_WAITER_CPU;
 static volatile int      g_init_done;
+static volatile uint32_t g_rc_fault_pending;
+static volatile uint32_t g_rc_fault_chid;
 
 static void *rpc_alloc(uint32_t size) {
   uint32_t pages = (size + FRAME_SIZE - 1U) / FRAME_SIZE;
@@ -473,9 +567,12 @@ static int msgq_recv_one(uint8_t *dst, uint32_t expected, int continuation,
  * `CONTINUATION_RECORD` elements into a single contiguous `rpc_alloc()` buffer.
  * A response larger than `GSP_MAX_SINGLE_RPC_SIZE` fills the first element to
  * capacity and streams remaining payload in subsequent continuation elements;
- * callers may also pass `min_expected_len` to force waiting for continuations.
+ * callers may also pass `(expected_fn, min_expected_len)` so `min_expected_len`
+ * only enforces continuation reads for a matching reply and never misreads an
+ * intervening shorter async event (e.g. `POST_NOCAT_RECORD`) as fragmented.
  */
-static struct nv_gsp_rpc_hdr *msgq_recv_full(uint32_t min_expected_len,
+static struct nv_gsp_rpc_hdr *msgq_recv_full(uint32_t expected_fn,
+                                             uint32_t min_expected_len,
                                              uint32_t timeout_ms,
                                              int *err_out) {
   int rc = msgq_wait_pages(GSP_RPC_HDR_SIZE, timeout_ms);
@@ -492,8 +589,11 @@ static struct nv_gsp_rpc_hdr *msgq_recv_full(uint32_t min_expected_len,
     return 0;
   }
 
-  uint32_t alloc_sz =
-      (first_len > min_expected_len) ? first_len : min_expected_len;
+  uint32_t want_min =
+      (expected_fn != 0U && peek->function == expected_fn)
+          ? min_expected_len
+          : 0U;
+  uint32_t alloc_sz = (first_len > want_min) ? first_len : want_min;
   uint8_t *buf = (uint8_t *)rpc_alloc(alloc_sz);
   if (!buf) {
     *err_out = -ENOMEM;
@@ -508,8 +608,7 @@ static struct nv_gsp_rpc_hdr *msgq_recv_full(uint32_t min_expected_len,
   }
 
   uint32_t got = first_len;
-  uint32_t remain =
-      (min_expected_len > got) ? (min_expected_len - got) : 0U;
+  uint32_t remain = (want_min > got) ? (want_min - got) : 0U;
 
   while (remain ||
          (first_len == GSP_MAX_SINGLE_RPC_SIZE && msgq_used_pages() >= 1U)) {
@@ -673,10 +772,178 @@ static int run_cpu_sequencer(const uint8_t *data, uint32_t len) {
 }
 
 /*
+ * Bounded hex dword dump of an async GSP event payload using memcpy so Clang
+ * -O2 strict-aliasing optimization never miscompiles byte-buffer loads.
+ */
+static void gsp_dump_payload_dwords(const char *tag, const uint8_t *data,
+                                    uint32_t len, uint32_t max_dwords) {
+  uint32_t ndw = len / (uint32_t)sizeof(uint32_t);
+  if (ndw == 0U)
+    return;
+  if (ndw > max_dwords)
+    ndw = max_dwords;
+  uart_puts("[NV] ");
+  uart_puts(tag);
+  uart_puts(" dw[0..");
+  print_int((int)(ndw - 1U));
+  uart_puts("]:");
+  for (uint32_t i = 0; i < ndw; i++) {
+    uint32_t dw = 0;
+    memcpy(&dw, data + i * (uint32_t)sizeof(uint32_t), sizeof(dw));
+    uart_puts(" ");
+    uart_print_hex(dw);
+  }
+  uart_puts("\n");
+}
+
+/*
+ * Scan an async GSP payload (such as RC_TRIGGERED or POST_NOCAT_RECORD) for
+ * embedded printable ASCII diagnostic runs (>= GSP_ASCII_MIN_RUN chars) and
+ * log them within a strict character budget so serial output stays bounded.
+ */
+static void gsp_dump_payload_ascii(const char *tag, const uint8_t *data,
+                                   uint32_t len, uint32_t max_chars) {
+  uint32_t printed = 0;
+  uint32_t i = 0;
+  while (i < len && printed < max_chars) {
+    while (i < len &&
+           (data[i] < GSP_ASCII_PRINT_LO || data[i] > GSP_ASCII_PRINT_HI))
+      i++;
+    uint32_t start = i;
+    while (i < len &&
+           data[i] >= GSP_ASCII_PRINT_LO && data[i] <= GSP_ASCII_PRINT_HI)
+      i++;
+    uint32_t run = i - start;
+    if (run < GSP_ASCII_MIN_RUN)
+      continue;
+    if (printed == 0U) {
+      uart_puts("[NV] ");
+      uart_puts(tag);
+      uart_puts(" str: ");
+    } else {
+      uart_puts(" | ");
+    }
+    uint32_t avail = max_chars - printed;
+    if (run > avail)
+      run = avail;
+    char buf[65];
+    uint32_t off = 0;
+    while (off < run) {
+      uint32_t chunk = run - off;
+      if (chunk > 64U)
+        chunk = 64U;
+      memcpy(buf, data + start + off, chunk);
+      buf[chunk] = '\0';
+      uart_puts(buf);
+      off += chunk;
+    }
+    printed += run;
+  }
+  if (printed > 0U)
+    uart_puts("\n");
+}
+
+/*
+ * Parse OpenRM 570.144 `rcJournalBuffer[]` trailing `rpc_rc_triggered_v17_02`.
+ * Walks contiguous NVCD records (`RmRcDiagReport`, 3272 bytes each) directly
+ * from `buf` via memcpy without allocating a 3 KiB record on the kernel stack,
+ * dumping bounded hardware register snapshots `(offset, tag, value)`.
+ */
+static void gsp_dump_rc_journal(const uint8_t *buf, uint32_t len) {
+  if (!buf || len < (uint32_t)sizeof(struct gsp_rc_journal_common))
+    return;
+  uint32_t pos = 0;
+  uint32_t total_recs = 0;
+  uint32_t logged_recs = 0;
+  while (pos + (uint32_t)sizeof(struct gsp_nvcd_hdr) <= len) {
+    struct gsp_nvcd_hdr nh;
+    memcpy(&nh, buf + pos, sizeof(nh));
+    if (nh.record_size < (uint32_t)sizeof(struct gsp_rc_journal_common) ||
+        pos + (uint32_t)nh.record_size > len)
+      break;
+    total_recs++;
+    if (nh.record_group == GSP_NVCD_GROUP_RM &&
+        nh.record_type == GSP_RMCD_TYPE_RCDIAG &&
+        nh.record_size >= GSP_RCDIAG_REPORT_BYTES) {
+      uint32_t diag_off =
+          pos + (uint32_t)__builtin_offsetof(struct gsp_rc_diag_report, diag);
+      struct gsp_rc_diag_hdr dh;
+      memcpy(&dh, buf + diag_off, sizeof(dh));
+      uint32_t cnt = dh.count;
+      if (cnt > GSP_RCDIAG_MAX_ENTRIES)
+        cnt = GSP_RCDIAG_MAX_ENTRIES;
+      if ((cnt > 0U || dh.type != 0U || dh.flags != 0U) &&
+          logged_recs < GSP_RCDIAG_LOG_MAX_RECS) {
+        logged_recs++;
+        uart_puts("[NV] RC diag#");
+        print_int((int)total_recs);
+        uart_puts(" idx=");
+        print_int((int)dh.idx);
+        uart_puts(" type=");
+        print_int((int)dh.type);
+        uart_puts(" fl=");
+        uart_print_hex(dh.flags);
+        uart_puts(" cnt=");
+        print_int((int)cnt);
+        uart_puts(" pid=");
+        print_int((int)dh.process_id);
+        uint32_t data_off = diag_off + (uint32_t)sizeof(struct gsp_rc_diag_hdr);
+        uint32_t printed = 0;
+        uint32_t skipped_zero = 0;
+        int filter_zero = (cnt > GSP_RCDIAG_LOG_MAX_FIELDS) ? 1 : 0;
+        for (uint32_t k = 0; k < cnt && printed < GSP_RCDIAG_LOG_MAX_FIELDS; k++) {
+          struct gsp_rc_diag_entry ent;
+          memcpy(&ent, buf + data_off + k * (uint32_t)sizeof(ent), sizeof(ent));
+          if (ent.offset == 0U && ent.value == 0U && ent.tag == 0U)
+            continue;
+          if (filter_zero && ent.value == 0U) {
+            skipped_zero++;
+            continue;
+          }
+          uart_puts(" [");
+          uart_print_hex(ent.offset);
+          if (ent.tag != 0U) {
+            uart_puts(" t=");
+            uart_print_hex(ent.tag);
+          }
+          uart_puts("]=");
+          uart_print_hex(ent.value);
+          printed++;
+        }
+        if (skipped_zero > 0U) {
+          uart_puts(" (z=");
+          print_int((int)skipped_zero);
+          uart_puts(")");
+        }
+        uart_puts("\n");
+      }
+    } else if (logged_recs < GSP_RCDIAG_LOG_MAX_RECS) {
+      logged_recs++;
+      uart_puts("[NV] RC jrec#");
+      print_int((int)total_recs);
+      uart_puts(" grp=");
+      print_int((int)nh.record_group);
+      uart_puts(" type=");
+      print_int((int)nh.record_type);
+      uart_puts(" sz=");
+      print_int((int)nh.record_size);
+      uart_puts("\n");
+    }
+    pos += (uint32_t)nh.record_size;
+  }
+  if (total_recs > 0U && logged_recs == 0U) {
+    uart_puts("[NV] RC journal: ");
+    print_int((int)total_recs);
+    uart_puts(" recs (0 populated)\n");
+  }
+}
+
+/*
  * Dispatch an unsolicited GSP->CPU event popped from `msgq` while waiting for
- * a synchronous RPC reply or during explicit event draining. Unrecognized or
- * informational telemetry events (e.g. POST_NOCAT, POST_EVENT, RUSD updates)
- * are drained and discarded so they never stall or fill the ring.
+ * a synchronous RPC reply or during explicit event draining. Fault, RC, Xid,
+ * and NOCAT diagnostics are decoded with bounded serial output, while routine
+ * telemetry events (RUSD/POST_EVENT/PERF) are drained silently so `msgq`
+ * never stalls or overflows.
  */
 static void handle_async_event(struct nv_gsp_rpc_hdr *rpc) {
   uint32_t payload_len =
@@ -690,33 +957,148 @@ static void handle_async_event(struct nv_gsp_rpc_hdr *rpc) {
     (void)run_cpu_sequencer(rpc->data, payload_len);
     break;
   case NV_VGPU_MSG_EVENT_OS_ERROR_LOG: {
-    if (payload_len >= GSP_OS_ERROR_LOG_STR_OFF) {
-      uint32_t xid = *(const uint32_t *)rpc->data;
-      const char *s = (const char *)(rpc->data + GSP_OS_ERROR_LOG_STR_OFF);
+    if (payload_len >= (uint32_t)sizeof(uint32_t)) {
+      uint32_t xid = 0;
+      memcpy(&xid, rpc->data, sizeof(xid));
+      char sbuf[GSP_OS_ERROR_LOG_MAX_STR + 1U];
+      uint32_t slen = 0;
+      if (payload_len > GSP_OS_ERROR_LOG_STR_OFF) {
+        slen = payload_len - GSP_OS_ERROR_LOG_STR_OFF;
+        if (slen > GSP_OS_ERROR_LOG_MAX_STR)
+          slen = GSP_OS_ERROR_LOG_MAX_STR;
+        memcpy(sbuf, rpc->data + GSP_OS_ERROR_LOG_STR_OFF, slen);
+      }
+      sbuf[slen] = '\0';
+      for (uint32_t k = 0; k < slen; k++) {
+        if (sbuf[k] == '\0') {
+          slen = k;
+          break;
+        }
+      }
+      while (slen > 0U &&
+             (sbuf[slen - 1U] == '\n' || sbuf[slen - 1U] == '\r'))
+        sbuf[--slen] = '\0';
       uart_puts("[NV] GSP Xid=");
       print_int((int)xid);
-      uart_puts(" ");
-      uart_puts(s);
+      if (slen > 0U) {
+        uart_puts(" ");
+        uart_puts(sbuf);
+      }
       uart_puts("\n");
     }
     break;
   }
-  case NV_VGPU_MSG_EVENT_MMU_FAULT_QUEUED:
-    uart_puts("[NV] GSP MMU fault queued\n");
+  case NV_VGPU_MSG_EVENT_MMU_FAULT_QUEUED: {
+    static int fault_cnt;
+    fault_cnt++;
+    if (fault_cnt <= GSP_FAULT_LOG_LIMIT) {
+      uart_puts("[NV] GSP MMU_FAULT_QUEUED #");
+      print_int(fault_cnt);
+      uart_puts(" plen=");
+      print_int((int)payload_len);
+      uart_puts("\n");
+      if (payload_len >= (uint32_t)sizeof(uint32_t))
+        gsp_dump_payload_dwords("MMU_FAULT", rpc->data, payload_len,
+                                GSP_FAULT_DUMP_DWORDS);
+      nv_chan_diag_lookup_fault(0ULL, 0ULL);
+    }
+    __atomic_store_n(&g_rc_fault_pending, 1U, __ATOMIC_RELEASE);
     break;
+  }
+  case NV_VGPU_MSG_EVENT_RC_TRIGGERED: {
+    static int rc_cnt;
+    rc_cnt++;
+    uint32_t rc_chid = 0;
+    uint64_t rc_fault_va = 0;
+    if (rc_cnt <= GSP_RC_LOG_LIMIT) {
+      uart_puts("[NV] GSP RC_TRIGGERED #");
+      print_int(rc_cnt);
+      uart_puts(" plen=");
+      print_int((int)payload_len);
+      if (payload_len >= (uint32_t)sizeof(struct gsp_rc_triggered_hdr)) {
+        struct gsp_rc_triggered_hdr hdr;
+        memcpy(&hdr, rpc->data, sizeof(hdr));
+        rc_chid = hdr.chid;
+        rc_fault_va = ((uint64_t)hdr.mmu_fault_addr_hi << GSP_CSUM_FOLD_SHIFT) |
+                      (uint64_t)hdr.mmu_fault_addr_lo;
+        uart_puts(" eng=");
+        uart_print_hex(hdr.engine_type);
+        uart_puts(" chid=");
+        print_int((int)hdr.chid);
+        uart_puts(" lvl=");
+        print_int((int)hdr.except_level);
+        uart_puts(" xid=");
+        print_int((int)hdr.except_type);
+        uart_puts(" scope=");
+        print_int((int)hdr.scope);
+        uart_puts(" part=");
+        print_int((int)hdr.partition_attr_id);
+        uart_puts(" fva=");
+        uart_print_hex(rc_fault_va);
+        uart_puts(" ftype=");
+        print_int((int)hdr.mmu_fault_type);
+        uart_puts(" jsz=");
+        print_int((int)hdr.journal_buf_size);
+        uart_puts("\n");
+        gsp_dump_payload_dwords("RC", rpc->data, payload_len, GSP_RC_DUMP_DWORDS);
+        uint32_t avail = payload_len - (uint32_t)sizeof(hdr);
+        uint32_t jsz = (hdr.journal_buf_size < avail) ? hdr.journal_buf_size : avail;
+        if (jsz > 0U)
+          gsp_dump_rc_journal(rpc->data + sizeof(hdr), jsz);
+      } else {
+        uart_puts("\n");
+        gsp_dump_payload_dwords("RC", rpc->data, payload_len, GSP_RC_DUMP_DWORDS);
+      }
+      gsp_dump_payload_ascii("RC", rpc->data, payload_len, GSP_RC_ASCII_MAX);
+      nv_chan_diag_lookup_fault(0ULL, rc_fault_va);
+    } else if (payload_len >= (uint32_t)sizeof(struct gsp_rc_triggered_hdr)) {
+      struct gsp_rc_triggered_hdr hdr;
+      memcpy(&hdr, rpc->data, sizeof(hdr));
+      rc_chid = hdr.chid;
+    }
+    /* Defer NV906F_CTRL_CMD_GET_MMU_FAULT_INFO until outside g_rpc_lock. */
+    __atomic_store_n(&g_rc_fault_chid, rc_chid, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_rc_fault_pending, 1U, __ATOMIC_RELEASE);
+    break;
+  }
+  case NV_VGPU_MSG_EVENT_GSP_POST_NOCAT_RECORD: {
+    static int nocat_cnt;
+    nocat_cnt++;
+    if (nocat_cnt <= GSP_NOCAT_LOG_LIMIT) {
+      uart_puts("[NV] GSP NOCAT #");
+      print_int(nocat_cnt);
+      uart_puts(" plen=");
+      print_int((int)payload_len);
+      uart_puts("\n");
+      gsp_dump_payload_dwords("NOCAT", rpc->data, payload_len,
+                              GSP_NOCAT_DUMP_DWORDS);
+      gsp_dump_payload_ascii("NOCAT", rpc->data, payload_len,
+                             GSP_NOCAT_ASCII_MAX);
+    }
+    break;
+  }
   case NV_VGPU_MSG_EVENT_UCODE_LIBOS_PRINT:
     uart_puts("[NV] GSP LIBOS_PRINT len=");
     print_int((int)payload_len);
     uart_puts("\n");
     break;
   case NV_VGPU_MSG_EVENT_POST_EVENT:
-  case NV_VGPU_MSG_EVENT_RC_TRIGGERED:
   case NV_VGPU_MSG_EVENT_PERF_BRIDGELESS_INFO_UPDATE:
   case NV_VGPU_MSG_EVENT_GSP_SEND_USER_SHARED_DATA:
   case NV_VGPU_MSG_EVENT_GSP_LOCKDOWN_NOTICE:
-  case NV_VGPU_MSG_EVENT_GSP_POST_NOCAT_RECORD:
-  default:
     break;
+  default: {
+    static int unk_cnt;
+    if (unk_cnt < GSP_UNKNOWN_EVT_LOG_LIMIT) {
+      unk_cnt++;
+      uart_puts("[NV] GSP async event fn=");
+      print_int((int)rpc->function);
+      uart_puts(" len=");
+      print_int((int)rpc->length);
+      uart_puts("\n");
+    }
+    break;
+  }
   }
 }
 
@@ -764,7 +1146,7 @@ static struct nv_gsp_rpc_hdr *msg_recv_match(uint32_t fn,
   for (;;) {
     int err = 0;
     struct nv_gsp_rpc_hdr *rpc =
-        msgq_recv_full(min_expected_len, timeout_ms, &err);
+        msgq_recv_full(fn, min_expected_len, timeout_ms, &err);
     if (!rpc) {
       *err_out = err ? err : -EIO;
       return 0;
@@ -778,7 +1160,7 @@ static struct nv_gsp_rpc_hdr *msg_recv_match(uint32_t fn,
       while (g_msgq_rptr && g_msgq_wptr && *g_msgq_rptr != *g_msgq_wptr) {
         int derr = 0;
         struct nv_gsp_rpc_hdr *er =
-            msgq_recv_full(0, GSP_DRAIN_TIMEOUT_MS, &derr);
+            msgq_recv_full(0U, 0, GSP_DRAIN_TIMEOUT_MS, &derr);
         if (!er)
           break;
         if (er->rpc_result) {
@@ -1041,6 +1423,12 @@ int nv_gsp_poll_msg(uint32_t fn, uint32_t timeout_ms) {
   return err;
 }
 
+int nv_gsp_has_pending_events(void) {
+  if (!g_msgq_rptr || !g_msgq_wptr)
+    return 0;
+  return (*g_msgq_rptr != *g_msgq_wptr) ? 1 : 0;
+}
+
 void nv_gsp_drain_events(void) {
   if (!g_msgq_rptr || !g_msgq_wptr)
     return;
@@ -1048,16 +1436,9 @@ void nv_gsp_drain_events(void) {
   for (int i = 0; i < GSP_DRAIN_MAX_EVENTS && *g_msgq_rptr != *g_msgq_wptr;
        i++) {
     int err = 0;
-    struct nv_gsp_rpc_hdr *er = msgq_recv_full(0, GSP_DRAIN_TIMEOUT_MS, &err);
+    struct nv_gsp_rpc_hdr *er = msgq_recv_full(0U, 0, GSP_DRAIN_TIMEOUT_MS, &err);
     if (!er)
       break;
-    uart_puts("[NV] GSP async event fn=");
-    print_int((int)er->function);
-    uart_puts(" len=");
-    print_int((int)er->length);
-    uart_puts(" res=0x");
-    uart_print_hex(er->rpc_result);
-    uart_puts("\n");
     if (er->rpc_result)
       dump_rpc_error_and_drain(er);
     else
@@ -1065,6 +1446,10 @@ void nv_gsp_drain_events(void) {
     rpc_free(er);
   }
   ylock_release(&g_rpc_lock);
+  if (__atomic_exchange_n(&g_rc_fault_pending, 0U, __ATOMIC_ACQ_REL) != 0U) {
+    uint32_t chid = __atomic_load_n(&g_rc_fault_chid, __ATOMIC_ACQUIRE);
+    nv_chan_query_mmu_fault_info(chid);
+  }
 }
 
 void nv_gsp_rpc_dump_queues(void) {

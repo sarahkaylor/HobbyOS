@@ -38,7 +38,7 @@ struct nv_gart_bo {
   uint64_t npages;
   int      contig;
   uint64_t contig_phys;    /* valid when contig != 0 */
-  uint64_t dir_phys;       /* 2-level page directory if npages > NV_GART_INLINE_PAGES && !contig */
+  uint64_t dir_phys;       /* 2-level (<= 1 GiB) or 3-level (> 1 GiB) dir if !contig */
   uint64_t inline_pages[NV_GART_INLINE_PAGES];
 };
 
@@ -139,6 +139,10 @@ struct nv_vmm {
   void    *ops_ctx;
   /* Opaque root node index in nv_mmu's internal table pool */
   int32_t  root_node;
+  /* Lazy CPU-RAM sparse VA region set (256 sorted disjoint ranges per 4K leaf). */
+  uint64_t sparse_dir_phys;
+  uint32_t sparse_cnt;
+  uint32_t sparse_pages;
 #ifndef NV_HOST_TEST
   spinlock_t lock;
 #endif
@@ -160,15 +164,46 @@ int  nv_mmu_map_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size,
                       uint8_t kind, int ro, int priv);
 int  nv_mmu_map_sparse(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size);
 int  nv_mmu_unmap_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size);
+int  nv_mmu_sparse_region_map(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size);
+int  nv_mmu_sparse_region_unmap(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size);
+int  nv_mmu_unmap_preserve_sparse(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size);
 void nv_mmu_flush_tlb(struct nv_vmm *vmm);
 int  nv_mmu_lookup_pte(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t *pte_out,
                        uint64_t *phys_out, uint32_t *page_size_out, int *is_sysmem_out);
+int  nv_mmu_inspect_va(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t *pte_out,
+                       uint64_t *phys_out, uint32_t *page_size_out,
+                       int *is_sysmem_out, int *is_sparse_out);
+uint32_t nv_mmu_query_sparse_near(struct nv_vmm *vmm, uint64_t fault_va,
+                                  uint64_t *starts_out, uint64_t *ends_out,
+                                  uint32_t max_out, uint32_t *total_out);
 uint64_t nv_mmu_encode_pde(uint64_t pt_phys, int is_sysmem);
 uint64_t nv_mmu_encode_pte(uint64_t phys, int target, uint8_t kind, int ro, int priv);
 uint64_t nv_mmu_encode_pde_ver(int mmu_ver, uint64_t pt_phys, int is_sysmem);
 uint64_t nv_mmu_encode_pte_ver(int mmu_ver, uint64_t phys, int target,
                                uint8_t kind, int ro, int priv);
 void nv_mmu_hw_flush_pdb(uint64_t pdb_phys, int is_sysmem, int is_bar);
+
+/*
+ * Sanitize Turing/Ampere/Ada/Blackwell PTE kind (matches Linux tu102_mmu_kind).
+ * VRAM permits compressed kinds 0x08..0x0E (GSP-RM zero-comptagline compression
+ * on AD102); sysmem GART BOs cannot use compressed kinds and must map through
+ * tu102_mmu_kind to their uncompressed equivalents. Invalid kind 0x07 or >= 16
+ * falls back to 0 (pitch/linear).
+ */
+static inline uint8_t nv_mmu_sanitize_kind(uint8_t kind, int is_vram) {
+  static constexpr uint8_t k_tu102_kind_count = 16U;
+  static constexpr uint8_t k_tu102_uncompressed[k_tu102_kind_count] = {
+    0x00U, 0x01U, 0x02U, 0x03U, 0x04U, 0x05U, 0x06U, 0x07U,
+    0x06U, 0x06U, 0x02U, 0x01U, 0x03U, 0x04U, 0x05U, 0x07U,
+  };
+  static constexpr uint8_t k_tu102_invalid = 0x07U;
+  if (kind >= k_tu102_kind_count)
+    return 0U;
+  uint8_t uncomp = k_tu102_uncompressed[kind];
+  if (uncomp == k_tu102_invalid)
+    return 0U;
+  return is_vram ? kind : uncomp;
+}
 
 /* ---- BAR1/BAR2 Mapping Manager (nv_bar.c) -------------------------------- */
 int            nv_bar_init(void);
@@ -196,6 +231,10 @@ static constexpr uint32_t NV_SUBCH_CE   = 4U;
 static constexpr uint32_t NV_CHAN_MAX          = 64U;
 static constexpr uint32_t NV_CHAN_GPFIFO_NUM   = 1024U; /* 1024 x 8B = 8 KiB ring */
 static constexpr uint32_t NV_CHAN_MAX_HW_WAITS = 16U;   /* Max batched HW SEM_ACQ waits per submit */
+static constexpr uint64_t NV_CHAN_RESERVE_VA   = 0x0000000020000000ULL;
+static constexpr uint64_t NV_CHAN_VA_STRIDE    = 0x10000ULL; /* 64 KiB per channel */
+static constexpr uint64_t NV_CHAN_RESERVE_BYTES =
+    (uint64_t)NV_CHAN_MAX * NV_CHAN_VA_STRIDE; /* 4 MiB total */
 
 struct nv_channel {
   int      used;
@@ -263,6 +302,8 @@ struct nv_chan_stats {
 int  nv_chan_init_subsystem(void);
 int  nv_chan_get_zcull_info(struct nv_zcull_info *out);
 void nv_chan_get_stats(struct nv_chan_stats *out);
+int  nv_chan_get_done_sem(struct nv_channel *ch, uint32_t *slot_out,
+                          uint64_t *seq_out);
 int  nv_chan_create(struct nv_vmm *vmm, uint32_t engine_hint, struct nv_channel **out);
 void nv_chan_destroy(struct nv_channel *ch);
 void nv_chan_unbind_vmm(struct nv_vmm *vmm);
@@ -283,6 +324,9 @@ int  nv_chan_selftest_ce(void);
 uint32_t nv_chan_nvenc_count(void);
 void nv_drm_register_hbrdp(void);
 void nv_chan_dump_active_debug(void);
+void nv_chan_diag_lookup_fault(uint64_t inst_pa, uint64_t fault_va);
+void nv_chan_query_mmu_fault_info(uint32_t target_chid);
+void nv_drm_dump_vmb_history(const struct nv_vmm *vmm, uint64_t fault_va);
 int  nv_gart_l2_cached_enabled(void);
 void nv_gart_l2_cached_set(int enable);
 
@@ -290,6 +334,7 @@ static constexpr uint32_t NV_CHAN_PUSH_NO_PREFETCH = (1U << 31);
 
 /* ---- Hardware Semaphores & Syncobj (nv_sync.c) --------------------------- */
 static constexpr uint32_t NV_SYNC_SEM_SLOTS  = 4096U;
+static constexpr uint32_t NV_SYNC_DRAIN_MAX  = 16U;
 /*
  * Kernel-reserved GPU virtual address for the 64-bit hardware semaphore page
  * table mapping. Placed below 4 GiB so 40-bit channel GP_ENTRY / semaphore
@@ -303,11 +348,15 @@ int      nv_sync_alloc_sem_slot(uint64_t *gpu_va_out, uint32_t *slot_out);
 int      nv_sync_alloc_sem_seq(uint64_t *gpu_va_out, uint32_t *slot_out,
                                uint64_t *target_out);
 void     nv_sync_free_sem_slot(uint32_t slot);
+void     nv_sync_free_sem_slot_seq(uint32_t slot, uint64_t last_seq);
 uint64_t nv_sync_read_sem(uint32_t slot);
 void     nv_sync_write_sem(uint32_t slot, uint64_t val);
 void     nv_sync_on_msi_irq(void);
 uint64_t nv_sync_irq_count(void);
 int      nv_sync_wait_sem_slot(uint32_t slot, uint64_t target, uint64_t timeout_us);
+int      nv_sync_wait_sems_parked(struct process *p, const uint32_t *slots,
+                                  const uint64_t *targets, uint32_t count,
+                                  uint64_t timeout_us);
 
 /* Syncobj / sync_file table per DRM client & global */
 struct nv_syncobj_table;
@@ -327,7 +376,8 @@ int  nv_sync_get_wait_sems_batch(struct nv_syncobj_table *t,
                                  const uint32_t *handles,
                                  const uint64_t *points, uint32_t count,
                                  uint64_t *out_vas, uint64_t *out_vals,
-                                 uint32_t *out_cnt, int *all_hw_out);
+                                 uint32_t max_out, uint32_t *out_cnt,
+                                 int *all_hw_out);
 int  nv_sync_ioctl_create(struct nv_syncobj_table *t, uint32_t flags, uint32_t *handle);
 int  nv_sync_ioctl_destroy(struct nv_syncobj_table *t, uint32_t handle);
 int  nv_sync_ioctl_reset(struct nv_syncobj_table *t, const uint32_t *handles, uint32_t count);
@@ -367,6 +417,7 @@ int      nv_sync_fence_slot_wait(struct process *p, int16_t *write_slot,
                                  uint64_t timeout_us);
 void     nv_sync_fence_slot_clear(int16_t *fence_slot);
 uint32_t nv_sync_bo_fence_live_count(void);
+uint32_t nv_sync_waiter_live_count(void);
 #ifdef NV_HOST_TEST
 void     nv_sync_host_close_fd(int fd);
 void     nv_sync_host_poll_fd(int fd, int *r, int *w, int *e);

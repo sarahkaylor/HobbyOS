@@ -1620,6 +1620,9 @@ int vm_region_insert(struct addr_space *as, uint64_t base, uint64_t len,
  * `IOException: Could not map file` and the failing set was disjoint run to
  * run.  A chosen base is in the region list before the lock is dropped here,
  * so no second caller can choose it.  Returns 0 / -ENOMEM. */
+static uint64_t vm_hole_find_topdown(struct addr_space *as, uint64_t lo,
+                                     uint64_t hi, uint64_t len);
+
 int vm_region_alloc_hole(struct addr_space *as, uint64_t start, uint64_t limit,
                          uint64_t len, uint16_t prot, uint16_t kind,
                          uint32_t flags, struct vm_object *obj,
@@ -1628,6 +1631,101 @@ int vm_region_alloc_hole(struct addr_space *as, uint64_t start, uint64_t limit,
     return -EINVAL;
   uint64_t fl = vm_lock_acq(__LINE__);
   uint64_t base = vm_hole_find(as, start, limit, len);
+  int rc = 0;
+  if (!base)
+    rc = -ENOMEM;
+  else if (vm_region_insert_locked(as, base, len, prot, kind, flags, obj,
+                                   obj_off) != 0)
+    rc = -ENOMEM;
+  else
+    *out_base = base;
+  vm_lock_rel(fl);
+  return rc;
+}
+
+int vm_region_alloc_user_hole(struct addr_space *as, int ia32,
+                              uint64_t compat_lo, uint64_t compat_hi,
+                              uint64_t len, uint16_t prot, uint16_t kind,
+                              uint32_t flags, struct vm_object *obj,
+                              uint64_t obj_off, uint64_t *out_base) {
+  if (!as || as->ver != AS_V2 || !out_base || len == 0 || (len & 0xFFFULL))
+    return -EINVAL;
+  if ((compat_lo != 0 || compat_hi != 0) && compat_lo >= compat_hi)
+    return -EINVAL;
+
+#ifdef __x86_64__
+  const uint64_t khole_lo = KIMG_BASE;
+  const uint64_t khole_hi = CP_KHOLE_HI;
+#else
+  (void)ia32;
+  const uint64_t khole_lo = ARM_COMPAT_KHOLE_LO;
+  const uint64_t khole_hi = ARM_COMPAT_KHOLE_HI;
+#endif
+
+  uint64_t fl = vm_lock_acq(__LINE__);
+  uint64_t base = 0;
+
+  if (as->layout != VM_LAYOUT_COMPAT) {
+    if (USER_MMAP_LIMIT_V2 > USER_MMAP_BASE_V2 &&
+        USER_MMAP_LIMIT_V2 - USER_MMAP_BASE_V2 >= len)
+      base = vm_hole_find(as, USER_MMAP_BASE_V2, USER_MMAP_LIMIT_V2, len);
+  }
+#ifdef __x86_64__
+  else if (ia32 || (as->va_hi && as->va_hi <= 0x100000000ULL)) {
+    uint64_t hi = (as->va_hi && as->va_hi <= 0xFFFF0000ULL) ? as->va_hi
+                                                            : 0xFFFF0000ULL;
+    uint64_t lo =
+        (as->va_lo && as->va_lo >= CP_VA_LO) ? as->va_lo : CP_VA_LO;
+    uint64_t pref_hi = hi < 0xF7000000ULL ? hi : 0xF7000000ULL;
+    uint64_t b1_lo = lo > khole_hi ? lo : khole_hi;
+    uint64_t b2_lo = lo > 0xF7000000ULL ? lo : 0xF7000000ULL;
+    if (pref_hi > b1_lo && pref_hi - b1_lo >= len)
+      base = vm_hole_find(as, b1_lo, pref_hi, len);
+    if (!base && hi > b2_lo && hi - b2_lo >= len)
+      base = vm_hole_find(as, b2_lo, hi, len);
+    if (!base && lo < khole_lo) {
+      uint64_t lo_hi = hi < khole_lo ? hi : khole_lo;
+      if (lo_hi > lo && lo_hi - lo >= len)
+        base = vm_hole_find(as, lo, lo_hi, len);
+    }
+  }
+#endif
+  else if (compat_lo < compat_hi) {
+    uint64_t c_lo =
+        (as->va_lo && compat_lo < as->va_lo) ? as->va_lo : compat_lo;
+    uint64_t c_hi =
+        (as->va_hi && compat_hi > as->va_hi) ? as->va_hi : compat_hi;
+    if (c_lo < khole_hi && c_hi > khole_lo) {
+      if (c_hi > khole_hi && c_hi - khole_hi >= len)
+        base = vm_hole_find(as, khole_hi, c_hi, len);
+      if (!base && khole_lo > c_lo && khole_lo - c_lo >= len)
+        base = vm_hole_find(as, c_lo, khole_lo, len);
+    } else if (c_hi > c_lo && c_hi - c_lo >= len) {
+      base = vm_hole_find(as, c_lo, c_hi, len);
+    }
+  } else {
+    uint64_t lo =
+        (as->va_lo && as->va_lo >= CP_VA_LO) ? as->va_lo : CP_VA_LO;
+    uint64_t u_lo = lo > USER_MMAP_BASE_V2 ? lo : USER_MMAP_BASE_V2;
+    uint64_t u_hi = (as->va_hi && as->va_hi < USER_MMAP_LIMIT_V2)
+                        ? as->va_hi
+                        : USER_MMAP_LIMIT_V2;
+    if (u_hi > u_lo && u_hi - u_lo >= len)
+      base = vm_hole_find(as, u_lo, u_hi, len);
+    if (!base) {
+      uint64_t top =
+          (as->va_hi && as->va_hi < CP_MMAP_TOP) ? as->va_hi : CP_MMAP_TOP;
+      uint64_t hi_lo = lo > khole_hi ? lo : khole_hi;
+      if (top > hi_lo && top - hi_lo >= len)
+        base = vm_hole_find_topdown(as, hi_lo, top, len);
+      if (!base && lo < khole_lo) {
+        uint64_t lo_top = top < khole_lo ? top : khole_lo;
+        if (lo_top > lo && lo_top - lo >= len)
+          base = vm_hole_find_topdown(as, lo, lo_top, len);
+      }
+    }
+  }
+
   int rc = 0;
   if (!base)
     rc = -ENOMEM;

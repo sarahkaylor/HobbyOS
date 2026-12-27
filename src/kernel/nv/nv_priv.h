@@ -258,8 +258,10 @@ int nv_intr_enable_nonstall(void);
 void nv_msi_register_sync_cb(nv_msi_sync_cb_t cb);
 void nv_msi_irq_handler(void);
 
-/* Diagnostic LibOS log dump (LOGINIT/LOGINTR/LOGRM put + tail qwords). */
+/* Diagnostic LibOS log dump and async msgq event draining. */
 void nv_gsp_dump_logs(void);
+int  nv_gsp_has_pending_events(void);
+void nv_gsp_drain_events(void);
 
 #else /* !__x86_64__ */
 
@@ -277,6 +279,8 @@ static inline void nv_wr64(uint32_t reg, uint64_t val) { (void)reg; (void)val; }
 static inline int nv_gsp_get_clocks(struct nv_clock_info *out) { (void)out; return NV_PRIV_STUB_ENODEV; }
 static inline void nv_gsp_log_clocks(const char *tag) { (void)tag; }
 static inline void nv_gsp_dump_logs(void) {}
+static inline int  nv_gsp_has_pending_events(void) { return 0; }
+static inline void nv_gsp_drain_events(void) {}
 
 #endif /* __x86_64__ */
 

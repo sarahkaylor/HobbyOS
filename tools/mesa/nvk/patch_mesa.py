@@ -667,10 +667,27 @@ def patch_wsi_async_present(src):
 
 HB_LARGE_PAGE_HELPER = """
 /* HB_LARGE_PAGE_ALIGN: align VRAM BOs and GPU VAs to 2 MiB / 64 KiB so the
- * kernel can map them with large PTEs (default on when /sys/class/drm is
- * absent, i.e. HobbyOS; HB_NVK_LARGE_PAGES=0/1 overrides). */
+ * kernel can map them with large PTEs (default on on HobbyOS, detected via
+ * uname() release/version or absent /sys/class/drm; HB_NVK_LARGE_PAGES=0/1
+ * overrides). */
 #include <stdlib.h>
+#include <string.h>
+#include <sys/utsname.h>
 #include <unistd.h>
+static inline bool
+hb_is_hobbyos_kernel(void)
+{
+   struct utsname u;
+   if (uname(&u) == 0) {
+      if (strstr(u.release, "hobbyos") != NULL ||
+          strstr(u.release, "HobbyOS") != NULL ||
+          strstr(u.version, "HobbyOS") != NULL ||
+          strstr(u.version, "hobbyos") != NULL)
+         return true;
+   }
+   return access("/sys/class/drm", F_OK) != 0;
+}
+
 static inline bool
 hb_nvk_large_pages(void)
 {
@@ -681,7 +698,7 @@ hb_nvk_large_pages(void)
       if (e && *e)
          v = (e[0] != '0');
       else
-         v = (access("/sys/class/drm", F_OK) != 0);
+         v = hb_is_hobbyos_kernel() ? 1 : 0;
       __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
    }
    return v != 0;
@@ -699,15 +716,16 @@ hb_nvk_bo_large_align(uint64_t size_B)
    return 0;
 }
 
-/* VA alignment costs nothing but address space. */
+/* VA alignment costs nothing but address space. Enforce at least 64 KiB on
+ * every non-fixed VA (even < 64 KiB allocations like OpenExistingHeap fallback)
+ * so D3D12/vkd3d-proton 64 KiB heap alignment is satisfied and distinct VAs
+ * never share a 64 KiB LPT slot. */
 static inline uint64_t
 hb_nvk_va_large_align(uint64_t size_B)
 {
    if (size_B >= (2ull << 20))
       return 2ull << 20;
-   if (size_B >= (64ull << 10))
-      return 64ull << 10;
-   return 0;
+   return 64ull << 10;
 }
 """
 
@@ -740,6 +758,133 @@ def patch_nvk_large_pages(src):
    result = alloc_heap_addr(dev, log_obj, flags, size_B, hb_addr_align_B,
                             fixed_addr, &va->base.addr);""",
         "nvkmd_nouveau_va.c 2M/64K VA alignment",
+    )
+
+
+def patch_nvk_memory_limits(src):
+    """Raise NVK maxMemoryAllocationSize from 2 GiB to NVK_MAX_BUFFER_SIZE (4 GiB).
+
+    Mesa 26.2.6 already exposes maxBufferSize = NVK_MAX_BUFFER_SIZE (4 GiB),
+    and both NVK (nouveau_ws_bo_new / nvkmd) and HobbyOS nv_drm use 64-bit BO
+    sizes, but maxMemoryAllocationSize remained hardcoded at (1u << 31).
+    AAA DX12 titles via vkd3d-proton allocate single >2 GiB buffers/heaps
+    (e.g. 0xFF000000 = 3.984 GiB) and check both maxBufferSize and
+    maxMemoryAllocationSize.
+    """
+    p = os.path.join(src, "src/nouveau/vulkan/nvk_physical_device.c")
+    replace_once(
+        p,
+        "      .maxMemoryAllocationSize = (1u << 31),\n",
+        "      /* HB_NVK_MAX_ALLOC_4G: match NVK_MAX_BUFFER_SIZE (4 GiB) */\n"
+        "      .maxMemoryAllocationSize = NVK_MAX_BUFFER_SIZE,\n",
+        "nvk_physical_device.c 4 GiB maxMemoryAllocationSize",
+    )
+
+
+def patch_nvk_dgc_qmd_cb0_mask(src):
+    """Mask out previous CB0 ADDR_UPPER bits before ORing root_addr in DGC CS.
+
+    In Mesa 26.2.6 nvk_cmd_indirect.c:build_process_cs_cmd_seq(), patching the
+    DGC compute QMD's CB0 root-descriptor address ORed root_addr's upper bits
+    directly onto the template QMD's cb0_addr_hi_dw without clearing the old
+    CONSTANT_BUFFER_ADDR_UPPER(0) bitfield first. When the template QMD came
+    from nvk_cmd_flush_cs_qmd() (root_desc_addr in GART upload heap, e.g.
+    0x3FD6xxxxxx) or an Indirect Execution Set (0xc0ffee000) and the DGC
+    preprocess buffer landed in a different 4 GiB VA slab (e.g. VRAM
+    0x3DCBB00xxx), old_hi | new_hi (0x3F | 0x3D = 0x3F) corrupted CB0 to the
+    wrong VA, causing the dispatched compute shader to read NULL descriptors
+    and fault with FAULT_PDE va=0x0 / SM MMU_NACK (Xid 31).
+    """
+    p = os.path.join(src, "src/nouveau/vulkan/nvk_cmd_indirect.c")
+    replace_once(
+        p,
+        """            struct nak_qmd_cbuf_desc_layout cb0_layout =
+               nak_get_qmd_cbuf_desc_layout(&pdev->info, 0);
+            assert(cb0_layout.addr_lo_start % 32 == 0);
+            assert(cb0_layout.addr_hi_start == cb0_layout.addr_lo_start + 32);
+            const uint32_t cb0_addr_lo_dw = cb0_layout.addr_lo_start / 32;
+            const uint32_t cb0_addr_hi_dw = cb0_layout.addr_hi_start / 32;
+            nir_def *root_addr_shifted =
+               nir_ushr_imm(b, root_addr, cb0_layout.addr_shift);
+            qmd_repl[cb0_addr_lo_dw] =
+               nir_unpack_64_2x32_split_x(b, root_addr_shifted);
+            qmd_repl[cb0_addr_hi_dw] =
+               nir_ior(b, load_global_dw(b, shader_qmd_addr, cb0_addr_hi_dw),
+                          nir_unpack_64_2x32_split_y(b, root_addr_shifted));""",
+        """            struct nak_qmd_cbuf_desc_layout cb0_layout =
+               nak_get_qmd_cbuf_desc_layout(&pdev->info, 0);
+            assert(cb0_layout.addr_lo_start % 32 == 0);
+            assert(cb0_layout.addr_hi_start == cb0_layout.addr_lo_start + 32);
+            assert(cb0_layout.addr_hi_end > cb0_layout.addr_hi_start);
+            assert(cb0_layout.addr_hi_end - cb0_layout.addr_hi_start < 32);
+            const uint32_t cb0_addr_lo_dw = cb0_layout.addr_lo_start / 32;
+            const uint32_t cb0_addr_hi_dw = cb0_layout.addr_hi_start / 32;
+            const uint32_t cb0_addr_hi_mask =
+               BITFIELD_MASK(cb0_layout.addr_hi_end - cb0_layout.addr_hi_start);
+            nir_def *root_addr_shifted =
+               nir_ushr_imm(b, root_addr, cb0_layout.addr_shift);
+            qmd_repl[cb0_addr_lo_dw] =
+               nir_unpack_64_2x32_split_x(b, root_addr_shifted);
+            /* HB_NVK_DGC_CB0_HI_MASK: clear template QMD's previous CB0
+             * ADDR_UPPER bits before ORing in root_addr's upper bits so
+             * cross-4GiB DGC preprocess buffers never inherit stale bits. */
+            nir_def *old_cb0_hi =
+               nir_iand_imm(b, load_global_dw(b, shader_qmd_addr, cb0_addr_hi_dw),
+                            ~cb0_addr_hi_mask);
+            qmd_repl[cb0_addr_hi_dw] =
+               nir_ior(b, old_cb0_hi,
+                          nir_iand_imm(b, nir_unpack_64_2x32_split_y(b, root_addr_shifted),
+                                       cb0_addr_hi_mask));""",
+        "nvk_cmd_indirect.c mask CB0 ADDR_UPPER before OR",
+    )
+
+
+def patch_nvk_slm_sync(src):
+    """Sync queue->exec_ctx before unreffing a replaced qs->slm.mem BO.
+
+    When a newly recorded shader grows dev->slm (nvk_slm_area_ensure), the
+    queue's qs->slm.mem holds the last reference to the previous SLM BO. On the
+    next vkQueueSubmit(), nvk_queue_state_update() unreffed qs->slm.mem
+    immediately — issuing synchronous DRM_NOUVEAU_VM_BIND(OP_UNMAP,
+    wait_count=0) + GEM_CLOSE — before prior in-flight pushes on
+    queue->exec_ctx had finished executing with the old SET_SHADER_LOCAL_MEMORY
+    base address. On HobbyOS (where handle_vm_bind unmaps PTEs and flushes GPU
+    TLBs immediately without Linux nouveau's VM dma_resv wait), this caused a
+    2 MiB-aligned FAULT_PDE / SM MMU_NACK (Xid 31).
+
+    Drain queue->exec_ctx via nvkmd_ctx_sync() before dropping the old SLM ref;
+    SLM size only grows monotonically (~3-8 times per device lifetime), and
+    nvk_queue_state_update() runs before the new submit's waits are queued so
+    syncing prior work is deadlock-free and zero-cost in steady state.
+    """
+    p = os.path.join(src, "src/nouveau/vulkan/nvk_queue.c")
+    replace_once(
+        p,
+        """   mem = nvk_slm_area_get_mem_ref(&dev->slm, &bytes_per_warp, &bytes_per_tpc);
+   if (qs->slm.mem != mem || qs->slm.bytes_per_warp != bytes_per_warp ||
+       qs->slm.bytes_per_tpc != bytes_per_tpc) {
+      if (qs->slm.mem)
+         nvkmd_mem_unref(qs->slm.mem);
+      qs->slm.mem = mem;""",
+        """   mem = nvk_slm_area_get_mem_ref(&dev->slm, &bytes_per_warp, &bytes_per_tpc);
+   if (qs->slm.mem != mem || qs->slm.bytes_per_warp != bytes_per_warp ||
+       qs->slm.bytes_per_tpc != bytes_per_tpc) {
+      if (qs->slm.mem) {
+         /* HB_NVK_SLM_SYNC: drain prior in-flight GPU work on this queue
+          * before dropping our ref on the previous SLM BO (which issues a
+          * synchronous VM_BIND OP_UNMAP + GEM_CLOSE once refcnt hits 0). */
+         if (qs->slm.mem != mem && queue->exec_ctx != NULL) {
+            VkResult sync_res = nvkmd_ctx_sync(queue->exec_ctx, &queue->vk.base);
+            if (sync_res != VK_SUCCESS) {
+               if (mem)
+                  nvkmd_mem_unref(mem);
+               return sync_res;
+            }
+         }
+         nvkmd_mem_unref(qs->slm.mem);
+      }
+      qs->slm.mem = mem;""",
+        "nvk_queue.c sync exec_ctx before unreffing old SLM BO",
     )
 
 
@@ -1874,6 +2019,9 @@ def main():
     patch_wsi(src)
     patch_nvk_wsi(src)
     patch_nvk_large_pages(src)
+    patch_nvk_memory_limits(src)
+    patch_nvk_dgc_qmd_cb0_mask(src)
+    patch_nvk_slm_sync(src)
     patch_vk_log(src)
     patch_glx_client_only(src)
     patch_libdrm_if_present(src)

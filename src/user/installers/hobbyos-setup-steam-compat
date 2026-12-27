@@ -1,0 +1,275 @@
+#!/usr/bin/bash
+# hobbyos-setup-steam-compat -- register the HobbyOS Wine 11 Steam
+# compatibility tool for the current user's Steam installation.
+#
+# Usage:
+#   hobbyos-setup-steam-compat [--steam-root DIR] [--appid ID] [--default]
+#                              [--install-bridge] [--force]
+#
+# Options:
+#   --steam-root DIR   Steam root (default: $HOME/.local/share/Steam)
+#   --appid ID         Map Steam AppID to "hobbyos-wine" in config/config.vdf
+#   --default          Map default fallback ("0") to "hobbyos-wine" in config.vdf
+#   --install-bridge   Copy Proton lsteamclient/steam.exe Wine builtins into
+#                      /CP/WINE if present (requires write permission / sudo)
+#   --force            Edit config/config.vdf even if a live Steam client is
+#                      detected (Steam may overwrite config.vdf on flush/exit)
+#   -h, --help         Show this help
+set -euo pipefail
+
+STEAM_ROOT="${HOME:-/home/hobby}/.local/share/Steam"
+STEAM_ROOT_EXPLICIT=0
+TOOL_SRC="${HOBBYOS_COMPAT_TOOL_SRC:-/usr/local/share/steam/compatibilitytools.d/hobbyos-wine}"
+APPID=""
+SET_DEFAULT=0
+INSTALL_BRIDGE=0
+FORCE=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --steam-root)
+      if [ $# -lt 2 ] || [ -z "$2" ]; then
+        echo "[hobbyos-setup-steam-compat] --steam-root requires a directory" >&2
+        exit 2
+      fi
+      STEAM_ROOT="$2"; STEAM_ROOT_EXPLICIT=1; shift 2 ;;
+    --appid)
+      if [ $# -lt 2 ]; then
+        echo "[hobbyos-setup-steam-compat] --appid requires a numeric AppID" >&2
+        exit 2
+      fi
+      case "$2" in
+        ""|*[!0-9]*)
+          echo "[hobbyos-setup-steam-compat] invalid --appid (expected digits): $2" >&2
+          exit 2
+          ;;
+      esac
+      APPID="$2"; shift 2 ;;
+    --default) SET_DEFAULT=1; shift ;;
+    --install-bridge) INSTALL_BRIDGE=1; shift ;;
+    --force) FORCE=1; shift ;;
+    -h|--help)
+      sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      echo "[hobbyos-setup-steam-compat] unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ ! -d "$TOOL_SRC" ] || [ ! -x "$TOOL_SRC/hobbyos-wine" ]; then
+  echo "[hobbyos-setup-steam-compat] compatibility tool not found at $TOOL_SRC" >&2
+  exit 1
+fi
+
+COMPAT_DIR="$STEAM_ROOT/compatibilitytools.d"
+mkdir -p "$COMPAT_DIR"
+ln -sfn "$TOOL_SRC" "$COMPAT_DIR/hobbyos-wine"
+echo "[hobbyos-setup-steam-compat] linked $COMPAT_DIR/hobbyos-wine -> $TOOL_SRC"
+
+# Also link under ~/.steam/root/compatibilitytools.d if it is a separate dir
+# and the caller did not specify an explicit --steam-root.
+if [ "$STEAM_ROOT_EXPLICIT" = "0" ]; then
+  ALT_ROOT="${HOME:-/home/hobby}/.steam/root"
+  if [ -d "$ALT_ROOT" ] && [ "$(readlink -f "$ALT_ROOT")" != "$(readlink -f "$STEAM_ROOT")" ]; then
+    mkdir -p "$ALT_ROOT/compatibilitytools.d"
+    ln -sfn "$TOOL_SRC" "$ALT_ROOT/compatibilitytools.d/hobbyos-wine"
+    echo "[hobbyos-setup-steam-compat] linked $ALT_ROOT/compatibilitytools.d/hobbyos-wine -> $TOOL_SRC"
+  fi
+fi
+
+if [ "$INSTALL_BRIDGE" = "1" ]; then
+  WINE_ROOT="${HOBBYOS_WINE_ROOT:-/CP/WINE}"
+  PROTON_WINE="$STEAM_ROOT/steamapps/common/Proton - Experimental/files/lib/wine"
+  SRC_WIN=""
+  SRC_UNIX=""
+  for d in "${HOBBYOS_STEAM_BRIDGE_DIR:-}" "/usr/local/share/hobbyos-steam-bridge" "${HOME:-/home/hobby}/pbridge" "$PROTON_WINE/x86_64-windows"; do
+    if [ -n "$d" ] && [ -f "$d/lsteamclient.dll" ] && [ -f "$d/steam.exe" ]; then
+      SRC_WIN="$d"
+      break
+    fi
+  done
+  for d in "${HOBBYOS_STEAM_BRIDGE_DIR:-}" "/usr/local/share/hobbyos-steam-bridge" "${HOME:-/home/hobby}/pbridge" "$PROTON_WINE/x86_64-unix"; do
+    if [ -n "$d" ] && [ -f "$d/lsteamclient.so" ]; then
+      SRC_UNIX="$d"
+      break
+    fi
+  done
+  if [ -n "$SRC_WIN" ] && [ -n "$SRC_UNIX" ]; then
+    CP_CMD=(cp)
+    if { [ ! -w "$WINE_ROOT/lib/wine/x86_64-windows" ] || [ ! -w "$WINE_ROOT/lib/wine/x86_64-unix" ]; } && \
+       command -v sudo >/dev/null 2>&1; then
+      CP_CMD=(sudo -n cp)
+    fi
+    "${CP_CMD[@]}" -f "$SRC_WIN/lsteamclient.dll" "$WINE_ROOT/lib/wine/x86_64-windows/lsteamclient.dll"
+    "${CP_CMD[@]}" -f "$SRC_WIN/steam.exe" "$WINE_ROOT/lib/wine/x86_64-windows/steam.exe"
+    "${CP_CMD[@]}" -f "$SRC_UNIX/lsteamclient.so" "$WINE_ROOT/lib/wine/x86_64-unix/lsteamclient.so"
+    echo "[hobbyos-setup-steam-compat] installed Wine builtins into $WINE_ROOT"
+  else
+    echo "[hobbyos-setup-steam-compat] WARN: Steam bridge DLLs not found; skipped --install-bridge" >&2
+  fi
+fi
+
+if [ -n "$APPID" ] || [ "$SET_DEFAULT" = "1" ]; then
+  CFG="$STEAM_ROOT/config/config.vdf"
+  if [ ! -f "$CFG" ]; then
+    echo "[hobbyos-setup-steam-compat] WARN: $CFG not found; launch Steam once first" >&2
+    exit 0
+  fi
+  LIVE_STEAM_PIDS="$(python3 - "${HOBBYOS_STEAM_PROC_DIR:-/proc}" "$$" <<'PY'
+import os, sys
+
+proc_dir = sys.argv[1]
+skip_pids = {str(os.getpid()), str(os.getppid()), sys.argv[2]}
+found = []
+
+try:
+    entries = os.listdir(proc_dir)
+except OSError:
+    entries = []
+
+for name in sorted(entries, key=lambda s: (len(s), s)):
+    if not name.isdigit() or name in skip_pids:
+        continue
+    pdir = os.path.join(proc_dir, name)
+    comm = ""
+    argv = []
+    try:
+        with open(os.path.join(pdir, "comm"), "r", encoding="utf-8", errors="replace") as f:
+            comm = f.read().strip()
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(pdir, "cmdline"), "rb") as f:
+            raw = f.read()
+        if raw:
+            argv = [a.decode("utf-8", errors="replace") for a in raw.split(b"\0") if a]
+    except OSError:
+        pass
+    argv0_base = os.path.basename(argv[0]) if argv else ""
+    joined_low = " ".join(argv).lower()
+    if argv0_base.lower().endswith(".exe") or "steam.exe" in joined_low:
+        continue
+    if comm in ("steam", "steamwebhelper") or argv0_base in ("steam", "steamwebhelper"):
+        found.append(f"{name}({comm or argv0_base})")
+
+if found:
+    print(" ".join(found))
+PY
+)"
+  if [ -n "$LIVE_STEAM_PIDS" ]; then
+    echo "[hobbyos-setup-steam-compat] WARN: live Steam client detected ($LIVE_STEAM_PIDS); Steam overwrites config/config.vdf on flush/exit." >&2
+    if [ "$FORCE" != "1" ]; then
+      echo "[hobbyos-setup-steam-compat] Refusing to edit $CFG while Steam is running. Close Steam first (e.g. 'steam -shutdown') and re-run, or pass --force to write anyway." >&2
+      exit 1
+    fi
+    echo "[hobbyos-setup-steam-compat] WARN: continuing because --force was specified; verify $CFG after Steam exits." >&2
+  fi
+  python3 - "$CFG" "$APPID" "$SET_DEFAULT" <<'PY'
+import os, re, stat, sys, tempfile
+
+cfg_path, appid, set_default = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+txt = open(cfg_path, "r", encoding="utf-8", errors="replace").read()
+
+keys = []
+if set_default:
+    keys.append("0")
+if appid:
+    keys.append(appid)
+
+def find_matching_brace(s, open_idx):
+    """Return index of '}' matching s[open_idx] == '{', ignoring quoted strings."""
+    depth = 1
+    in_quote = False
+    esc = False
+    i = open_idx + 1
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if in_quote:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_quote = False
+        else:
+            if ch == '"':
+                in_quote = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    return -1
+
+def remove_key_blocks(inner, key):
+    """Remove all '"<key>" { ... }' sub-blocks from inner, respecting quoted braces."""
+    pat = re.compile(r'[ \t\r\n]*"' + re.escape(key) + r'"\s*\{', re.IGNORECASE)
+    while True:
+        m = pat.search(inner)
+        if not m:
+            return inner
+        close_idx = find_matching_brace(inner, m.end() - 1)
+        if close_idx < 0:
+            sys.stderr.write(f"[hobbyos-setup-steam-compat] ERROR: unclosed brace for key {key!r} in {cfg_path}\n")
+            sys.exit(1)
+        inner = inner[:m.start()] + inner[close_idx + 1:]
+
+def make_entry(k):
+    return (
+        f'\t\t\t\t\t"{k}"\n'
+        f'\t\t\t\t\t{{\n'
+        f'\t\t\t\t\t\t"name"\t\t"hobbyos-wine"\n'
+        f'\t\t\t\t\t\t"config"\t\t""\n'
+        f'\t\t\t\t\t\t"priority"\t\t"250"\n'
+        f'\t\t\t\t\t}}\n'
+    )
+
+m = re.search(r'"CompatToolMapping"\s*\{', txt, re.IGNORECASE)
+if not m:
+    # Insert CompatToolMapping right inside "Steam" { ... }
+    sm = re.search(r'"Steam"\s*\{', txt, re.IGNORECASE)
+    if not sm:
+        sys.stderr.write(f"[hobbyos-setup-steam-compat] WARN: no Steam block in {cfg_path}\n")
+        sys.exit(0)
+    if find_matching_brace(txt, sm.end() - 1) < 0:
+        sys.stderr.write(f"[hobbyos-setup-steam-compat] ERROR: unclosed Steam block in {cfg_path}\n")
+        sys.exit(1)
+    block = '\n\t\t\t\t"CompatToolMapping"\n\t\t\t\t{\n' + "".join(make_entry(k) for k in keys) + '\t\t\t\t}\n'
+    txt = txt[:sm.end()] + block + txt[sm.end():]
+else:
+    close_idx = find_matching_brace(txt, m.end() - 1)
+    if close_idx < 0:
+        sys.stderr.write(f"[hobbyos-setup-steam-compat] ERROR: unclosed CompatToolMapping block in {cfg_path}\n")
+        sys.exit(1)
+    inner = txt[m.end():close_idx]
+    for k in keys:
+        inner = remove_key_blocks(inner, k)
+        inner = inner.rstrip() + "\n" + make_entry(k)
+    txt = txt[:m.end()] + inner + "\t\t\t\t" + txt[close_idx:]
+
+cfg_abs = os.path.abspath(cfg_path)
+cfg_dir = os.path.dirname(cfg_abs)
+orig_mode = stat.S_IMODE(os.stat(cfg_abs).st_mode)
+tmp_path = None
+try:
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=cfg_dir,
+                                     prefix=".config.vdf.tmp.", delete=False) as tf:
+        tmp_path = tf.name
+        tf.write(txt)
+        tf.flush()
+        os.fsync(tf.fileno())
+    os.chmod(tmp_path, orig_mode)
+    os.replace(tmp_path, cfg_abs)
+    tmp_path = None
+finally:
+    if tmp_path and os.path.exists(tmp_path):
+        os.unlink(tmp_path)
+print(f"[hobbyos-setup-steam-compat] updated CompatToolMapping for {keys} in {cfg_path}")
+PY
+fi

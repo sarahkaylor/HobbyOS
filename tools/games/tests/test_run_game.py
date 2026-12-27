@@ -167,6 +167,353 @@ class TestRunGameHelpers(unittest.TestCase):
         self.assertEqual(again["match_count"], 1)
         self.assertTrue(any("0x412345" in ln for ln in again["lines"]))
 
+    def test_click_steam_ui_play_library_title_and_pre_ppm(self):
+        from unittest import mock
+
+        ev = os.path.join(self.tmp, "ev")
+        scratch = os.path.join(self.tmp, "scratch")
+        os.makedirs(ev)
+        os.makedirs(scratch)
+        pre_ppm = os.path.join(scratch, "pre.ppm")
+        write_ppm(pre_ppm, 16, 12, (1, 1, 1))
+
+        # Sequence: shot 1 shows LIBRARY tab; shot 2 shows title "Starfield";
+        # shot 3 (after clicking title) shows PLAY button.
+        shot_rgb = [(10, 10, 10), (20, 20, 20), (30, 40, 50)]
+        clicks = []
+        shot_n = [0]
+
+        class StubPlatform:
+            def shot(self, out_path):
+                idx = min(shot_n[0], len(shot_rgb) - 1)
+                write_ppm(out_path, 16, 12, shot_rgb[idx])
+                shot_n[0] += 1
+
+            def click(self, x, y, settle=0.35):
+                clicks.append((x, y))
+
+        def fake_ocr(_png, patterns):
+            step = shot_n[0]
+            joined = " ".join(patterns)
+            if step == 1 and "library" in joined:
+                return {"word": "LIBRARY", "x": 120, "y": 40, "conf": 95.0}
+            if step == 2 and "Starfield" in joined:
+                return {"word": "Starfield", "x": 90, "y": 300, "conf": 92.0}
+            if step >= 3 and "play" in joined:
+                return {"word": "PLAY", "x": 420, "y": 510, "conf": 98.0}
+            return None
+
+        app = {"appid": 1716740, "name": "Starfield", "installdir": "Starfield"}
+        with mock.patch.object(rg, "ocr_find_word", side_effect=fake_ocr), \
+             mock.patch.object(rg.time, "sleep", return_value=None):
+            hit = rg.click_steam_ui_play(
+                StubPlatform(), app, ev, scratch, "save",
+                wait_s=0.0, poll_s=0.0, pre_ppm_out=pre_ppm)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["word"], "PLAY")
+        self.assertEqual(clicks, [(120, 40), (90, 300), (420, 510)])
+        # pre_ppm was refreshed to the painted Steam UI frame (shot 3)
+        self.assertEqual(rg.parse_ppm(pre_ppm)["data"][:3], bytes((30, 40, 50)))
+
+        # Failure path returns None cleanly when nothing matches.
+        with mock.patch.object(rg, "ocr_find_word", return_value=None), \
+             mock.patch.object(rg.time, "sleep", return_value=None):
+            miss = rg.click_steam_ui_play(
+                StubPlatform(), app, ev, scratch, "save", wait_s=0.0, poll_s=0.0)
+        self.assertIsNone(miss)
+
+    def test_find_steam_play_button_and_badge_filter(self):
+        from unittest import mock
+
+        ev = os.path.join(self.tmp, "ev-green")
+        scratch = os.path.join(self.tmp, "scratch-green")
+        os.makedirs(ev)
+        os.makedirs(scratch)
+        w, h = 1280, 720
+        buf = bytearray((30, 35, 45)) * (w * h)
+
+        def fill_rect(x0, y0, x1, y1, rgb):
+            r, g, b = rgb
+            for yy in range(y0, y1):
+                base = yy * w * 3
+                for xx in range(x0, x1):
+                    idx = base + xx * 3
+                    buf[idx] = r
+                    buf[idx + 1] = g
+                    buf[idx + 2] = b
+
+        # Distractor 1: small green notification bell in top bar (y < 200, small).
+        fill_rect(1050, 80, 1094, 104, (60, 195, 55))
+        # Distractor 2: huge solid green banner without white text (> 320 wide).
+        fill_rect(600, 220, 1020, 340, (55, 190, 60))
+        # Distractor 3: wide green artwork on the exact same row band as Play.
+        fill_rect(800, 420, 1220, 466, (55, 190, 60))
+        # True Steam green PLAY button at (500..664, 420..466) with white glyph strokes.
+        fill_rect(500, 420, 664, 466, (50, 190, 60))
+        for gx in (540, 562, 584, 606):
+            fill_rect(gx, 434, gx + 10, 452, (245, 245, 245))
+
+        ppm_path = os.path.join(scratch, "steam_ui.ppm")
+        with open(ppm_path, "wb") as f:
+            f.write(("P6\n%d %d\n255\n" % (w, h)).encode("ascii") + bytes(buf))
+
+        hit = rg.find_steam_play_button(ppm_path)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["method"], "green-button")
+        self.assertAlmostEqual(hit["x"], 582, delta=2)
+        self.assertAlmostEqual(hit["y"], 443, delta=2)
+
+        # click_steam_ui_play prefers the green button over a bogus 9 px
+        # "READY TO PLAY" OCR badge in the top-right header.
+        clicks = []
+
+        class GreenPlatform:
+            def shot(self, out_path):
+                with open(ppm_path, "rb") as src, open(out_path, "wb") as dst:
+                    dst.write(src.read())
+
+            def click(self, x, y, settle=0.35):
+                clicks.append((x, y))
+
+        bogus_badge = {"word": "PLAY", "x": 1200, "y": 185,
+                       "box": [1188, 181, 25, 9], "conf": 93.6}
+        badge_only_ocr = lambda _png, pats: (
+            bogus_badge if any("play" in p for p in pats) else None
+        )
+        app = {"appid": 1716740, "name": "Starfield", "installdir": "Starfield"}
+        with mock.patch.object(rg, "ocr_find_word", side_effect=badge_only_ocr), \
+             mock.patch.object(rg.time, "sleep", return_value=None):
+            res = rg.click_steam_ui_play(
+                GreenPlatform(), app, ev, scratch, "launch", wait_s=0.0, poll_s=0.0)
+        self.assertIsNotNone(res)
+        self.assertEqual(res["method"], "green-button")
+        self.assertEqual(clicks, [(res["x"], res["y"])])
+
+        # Without a green button, the tiny 9 px "READY TO PLAY" header badge
+        # must be rejected rather than falsely clicked.
+        class BlankPlatform:
+            def shot(self, out_path):
+                write_ppm(out_path, 16, 12, (20, 20, 20))
+
+            def click(self, x, y, settle=0.35):
+                clicks.append((x, y))
+
+        clicks.clear()
+        with mock.patch.object(rg, "ocr_find_word", side_effect=badge_only_ocr), \
+             mock.patch.object(rg.time, "sleep", return_value=None):
+            miss = rg.click_steam_ui_play(
+                BlankPlatform(), app, ev, scratch, "launch", wait_s=0.0, poll_s=0.0)
+        self.assertIsNone(miss)
+        self.assertEqual(clicks, [])
+
+        # On Steam Library Home (no green button yet), "Play Next" shelf OCR
+        # must be rejected AND the game title in the sidebar clicked first.
+        play_next_words = [
+            {"text": "Play", "conf": 56.0, "left": 942, "top": 506, "width": 28, "height": 29, "line": "1"},
+            {"text": "Next", "conf": 96.9, "left": 977, "top": 506, "width": 33, "height": 25, "line": "1"},
+        ]
+        play_next_hit = {"word": "Play", "x": 956, "y": 520,
+                         "box": [942, 506, 28, 29], "conf": 56.0}
+        self.assertTrue(rg._is_false_play_ocr_phrase(play_next_words, play_next_hit["box"]))
+        self.assertTrue(rg._is_false_play_ocr_phrase(
+            [{"text": "Ready", "conf": 96.0, "left": 944, "top": 607, "width": 36, "height": 13},
+             {"text": "to", "conf": 96.0, "left": 985, "top": 608, "width": 11, "height": 9}],
+            [1002, 607, 24, 15],
+        ))
+        self.assertFalse(rg._is_false_play_ocr_phrase(
+            [{"text": "PLAY", "conf": 95.0, "left": 980, "top": 505, "width": 52, "height": 22}],
+            [980, 505, 52, 22],
+        ))
+
+        clicks.clear()
+        shot_idx = [0]
+
+        class LibHomeToGamePlatform:
+            def shot(self, out_path):
+                if shot_idx[0] == 0:
+                    write_ppm(out_path, 16, 12, (20, 20, 20))
+                else:
+                    with open(ppm_path, "rb") as src, open(out_path, "wb") as dst:
+                        dst.write(src.read())
+                shot_idx[0] += 1
+
+            def click(self, x, y, settle=0.35):
+                clicks.append((x, y))
+
+        def libhome_ocr(_png, pats):
+            joined = " ".join(pats)
+            if "play" in joined:
+                return play_next_hit
+            if "Starfield" in joined:
+                return {"word": "Starfield", "x": 716, "y": 457,
+                        "box": [692, 452, 49, 10], "conf": 88.7}
+            return None
+
+        with mock.patch.object(rg, "ocr_find_word", side_effect=libhome_ocr), \
+             mock.patch.object(rg, "ocr_words", return_value=play_next_words), \
+             mock.patch.object(rg.time, "sleep", return_value=None):
+            res2 = rg.click_steam_ui_play(
+                LibHomeToGamePlatform(), app, ev, scratch, "launch", wait_s=0.0, poll_s=0.0)
+        self.assertIsNotNone(res2)
+        self.assertEqual(res2["method"], "green-button")
+        self.assertEqual(clicks, [(716, 457), (res2["x"], res2["y"])])
+
+        # Even if title is absent on Library Home, "Play Next" is rejected.
+        clicks.clear()
+        with mock.patch.object(rg, "ocr_find_word", side_effect=lambda _p, pats: (
+                play_next_hit if any("play" in p for p in pats) else None)), \
+             mock.patch.object(rg, "ocr_words", return_value=play_next_words), \
+             mock.patch.object(rg.time, "sleep", return_value=None):
+            miss2 = rg.click_steam_ui_play(
+                BlankPlatform(), app, ev, scratch, "launch", wait_s=0.0, poll_s=0.0)
+        self.assertIsNone(miss2)
+        self.assertEqual(clicks, [])
+
+    def test_phase_save_supports_steam_ui_relaunch(self):
+        from unittest import mock
+
+        ev = os.path.join(self.tmp, "ev-save")
+        os.makedirs(ev)
+        open(os.path.join(ev, "serial.log"), "wb").close()
+        app = {"appid": 1716740, "name": "Starfield", "installdir": "Starfield", "exes": []}
+
+        class StubPlatform:
+            vm = "2716741"
+            cfg = {"clone_dir": None}
+
+            def __init__(self):
+                self.serial_stopped = 0
+
+            def serial_start(self, tag, evidence=None):
+                return {"connected": True, "offset": 0}
+
+            def serial_stop(self, cap, evidence=None, phase=None):
+                self.serial_stopped += 1
+                return {"connected": True, "bytes": 42, "offset": 0}
+
+            def scan_serial(self, path, since=0):
+                return {"match_count": 0, "lines": [], "bytes": 42}
+
+            def reboot_guest(self, timeout=300, evidence=None):
+                return {"method": "qm-reset", "ping_up": {"ok": True},
+                        "ping_down_after_s": 1.0, "ping_up_after_s": 5.0, "total_s": 5.0}
+
+            def wait_steam(self, timeout=8):
+                return {"ok": False, "after_s": 0.1}
+
+            def host_e2fsck(self, evidence, timeout=1800):
+                return {"ok": True, "rc": 0, "disk": "/tmp/fake.qcow2",
+                        "method": "host-e2fsck-copy", "ping_up": {"ok": True},
+                        "steam_up": {"ok": False}, "duration_s": 2.0}
+
+            def shot(self, out_path):
+                write_ppm(out_path, 16, 12, (60, 80, 100))
+
+            def audio_probe(self, evidence, appid):
+                return {"disposition": "SILENT", "measured_at": "2026-12-26T00:00:00Z"}
+
+        def make_verdict():
+            return {
+                "schema": rg.SCHEMA_VERDICT,
+                "appid": 1716740,
+                "title": "Starfield",
+                "track": "windows",
+                "phases": {
+                    "install": {"status": "PASS"},
+                    "launch": {"status": "PASS", "checks": {"method": "steam-ui"}},
+                    "play": {"status": "PASS"},
+                    "save": {"status": "NOT_RUN"},
+                },
+                "blockers": [],
+            }
+
+        save_snap = {"ok": True, "found": True, "paths": [
+            {"path": "/home/hobby/Saves", "reason": "explicit", "exists": True,
+             "files": 1, "bytes": 128, "digest": "abc123"}]}
+        intact_ok = {k: True for k in (
+            "content_digest_match", "content_files_match", "content_bytes_match",
+            "acf_stateflags_installed", "acf_buildid_match", "launch_exes_sha256_match")}
+        win_ok = {"ok": True, "elapsed_s": 14.5,
+                  "stats": {"width": 16, "height": 12, "mean_luma": 80.0,
+                            "nonblack_fraction": 1.0, "is_black": False},
+                  "diff_vs_pre": {"distinct": True, "changed_fraction": 0.5, "mean_abs_diff": 40.0},
+                  "screenshot": {"file": "20_save_relaunch.png"}}
+        args = type("A", (), {
+            "method": "", "direct": "", "save_path": "/home/hobby/Saves",
+            "reboot_timeout": 60, "launch_timeout": 180})()
+
+        # 1) Inherited method="steam-ui" from launch phase succeeds cleanly.
+        pl = StubPlatform()
+        v = make_verdict()
+        ui_hit = {"word": "PLAY", "x": 400, "y": 500, "conf": 99.0}
+        with mock.patch.dict(os.environ, {"HGOS_SAVE_SETTLE_S": "0"}), \
+             mock.patch.object(rg, "locate_saves", return_value=save_snap), \
+             mock.patch.object(rg, "ensure_steam", return_value={"ok": True, "already_running": False}), \
+             mock.patch.object(rg, "click_steam_ui_play", return_value=ui_hit) as m_click, \
+             mock.patch.object(rg, "wait_for_game_window", return_value=win_ok), \
+             mock.patch.object(rg, "find_game_procs", return_value=[{"pid": 77, "cmd": "Starfield.exe"}]), \
+             mock.patch.object(rg, "check_install_intact", return_value=intact_ok), \
+             mock.patch.object(rg, "ocr_text", return_value=""), \
+             mock.patch.object(rg.time, "sleep", return_value=None):
+            rc = rg.phase_save(args, pl, app, ev, v)
+        self.assertEqual(rc, 0)
+        self.assertEqual(v["phases"]["save"]["status"], "PASS")
+        self.assertEqual(v["verdict"], "PASS")
+        self.assertEqual(v["phases"]["save"]["checks"]["relaunch_method"], "steam-ui")
+        self.assertEqual(v["phases"]["save"]["checks"]["relaunch_steam_ui_click"], ui_hit)
+        self.assertEqual(m_click.call_count, 1)
+        self.assertEqual(m_click.call_args.kwargs["wait_s"], 180.0)
+        self.assertTrue(m_click.call_args.kwargs["pre_ppm_out"])
+        self.assertEqual(pl.serial_stopped, 1)
+
+        # 2) OCR miss in steam-ui fails cleanly and still stops serial capture.
+        pl2 = StubPlatform()
+        v2 = make_verdict()
+        with mock.patch.dict(os.environ, {"HGOS_SAVE_SETTLE_S": "0"}), \
+             mock.patch.object(rg, "locate_saves", return_value=save_snap), \
+             mock.patch.object(rg, "ensure_steam", return_value={"ok": True, "already_running": True}), \
+             mock.patch.object(rg, "click_steam_ui_play", return_value=None) as m_click2, \
+             mock.patch.object(rg, "ocr_text", return_value=""), \
+             mock.patch.object(rg.time, "sleep", return_value=None):
+            rc2 = rg.phase_save(args, pl2, app, ev, v2)
+        self.assertEqual(rc2, 1)
+        self.assertEqual(v2["phases"]["save"]["status"], "FAIL")
+        self.assertIn("could not locate a Play button", v2["phases"]["save"]["detail"])
+        self.assertEqual(m_click2.call_args.kwargs["wait_s"], 15.0)
+        self.assertEqual(pl2.serial_stopped, 1)
+
+    def test_ensure_steam_clears_stale_locks_and_skips_bootstrap(self):
+        ev = os.path.join(self.tmp, "ev-ensure")
+        os.makedirs(ev)
+        cmds = []
+
+        class StubGuest:
+            def run(self, script, timeout=60):
+                cmds.append(script)
+                if "hobbyos-session.env" in script:
+                    return {"code": 0, "out": "READY\n"}
+                return {"code": 0, "out": "started\n"}
+
+        class StubPlatform:
+            guest = StubGuest()
+
+            def procs(self):
+                return []
+
+            def wait_steam(self, timeout=150):
+                return {"ok": True, "after_s": 4.2}
+
+        res = rg.ensure_steam(StubPlatform(), ev, timeout=150)
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["already_running"])
+        start_cmds = [c for c in cmds if "hobbyos-launch-steam" in c]
+        self.assertEqual(len(start_cmds), 1)
+        cmd = start_cmds[0]
+        for tok in ("/home/hobby/.steam/steam.pid", "/home/hobby/.steam/steam.pipe",
+                    "/home/hobby/.steam/steam.token", "/home/hobby/.steampid",
+                    "-skipinitialbootstrap", "-noverifyfiles"):
+            self.assertIn(tok, cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1245,12 +1245,31 @@ void pcache_drop_key(uint32_t mount_id, uint64_t file_key, int force_drop_dirty)
       pc_busy_pause(spin++);
       continue;
     }
-    if (pc_slots[s].obj && pc_slots[s].obj->used &&
-        __atomic_load_n(&pc_slots[s].obj->refs, __ATOMIC_ACQUIRE) > 1) {
-      /* Live mmap/execve mapping still holds this object: keep pc_slot intact
-         so subsequent page faults stay on the page-cache path. */
-      spinlock_release(&pcache_lock);
-      return;
+    if (pc_slots[s].obj && pc_slots[s].obj->used) {
+      struct vm_object *obj = pc_slots[s].obj;
+      if (__atomic_load_n(&obj->refs, __ATOMIC_ACQUIRE) > 1) {
+        /* Live mmap/execve mapping still holds this object: keep pc_slot intact
+           so subsequent page faults stay on the page-cache path. */
+        spinlock_release(&pcache_lock);
+        return;
+      }
+      if (!force_drop_dirty) {
+        int busy = (obj->pc_dirty_pages != 0);
+        if (!busy && obj->pc_meta) {
+          for (int i = 0; i < obj->nr_frames; i++) {
+            uint32_t m = obj->pc_meta[i];
+            if ((m & PC_PAGE_BUSY) || (m & PC_PIN_MASK) != 0 ||
+                (m & PC_PAGE_DIRTY)) {
+              busy = 1;
+              break;
+            }
+          }
+        }
+        if (busy) {
+          spinlock_release(&pcache_lock);
+          return;
+        }
+      }
     }
     if (prev == PCACHE_NIL)
       pc_buckets[b] = pc_slots[s].next;

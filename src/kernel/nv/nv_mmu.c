@@ -300,6 +300,20 @@ static inline uint64_t pte_to_phys_ver(uint64_t pte, int mmu_ver) {
   return (pte & NV_MMU_PTE_ADDR_MASK) << NV_MMU_ADDR_SHIFT;
 }
 
+static inline uint64_t mmu_pte_with_phys(int mmu_ver, uint64_t pte,
+                                         uint64_t new_phys) {
+  if (mmu_ver == NV_MMU_VER3)
+    return (pte & ~NV_MMU_VER3_ADDR_MASK) | (new_phys & NV_MMU_VER3_ADDR_MASK);
+  return (pte & ~NV_MMU_PTE_ADDR_MASK) |
+         ((new_phys >> NV_MMU_ADDR_SHIFT) & NV_MMU_PTE_ADDR_MASK);
+}
+
+static inline void mmu_sfence(void) {
+#ifndef NV_HOST_TEST
+  __asm__ volatile("sfence" ::: "memory");
+#endif
+}
+
 static inline uint64_t mmu_sparse_pd0_entry(int mmu_ver) {
   return (mmu_ver == NV_MMU_VER3) ? NV_MMU_VER3_PDE_PCF_SPARSE : NV_MMU_PTE_VOL;
 }
@@ -336,9 +350,11 @@ static constexpr uint32_t NV_VFN_MMU_INVALIDATE_PDB_LO  = 0xB830A0U;
 static constexpr uint32_t NV_VFN_MMU_INVALIDATE_PDB_HI  = 0xB830A4U;
 static constexpr uint32_t NV_VFN_MMU_INVALIDATE         = 0xB830B0U;
 static constexpr uint32_t NV_VFN_MMU_INV_TRIGGER        = 0x80000000U;
-static constexpr uint32_t NV_VFN_MMU_INV_PAGE_ALL       = 0x00000001U;
-static constexpr uint32_t NV_VFN_MMU_INV_HUB_ONLY       = 0x00000002U;
-static constexpr uint32_t NV_VFN_MMU_INV_ALL_PDB        = 0x00000004U;
+static constexpr uint32_t NV_VFN_MMU_INV_ALL_VA         = 0x00000001U; /* bit 0: ALL_VA */
+static constexpr uint32_t NV_VFN_MMU_INV_ALL_PDB        = 0x00000002U; /* bit 1: ALL_PDB */
+static constexpr uint32_t NV_VFN_MMU_INV_HUB_ONLY       = 0x00000004U; /* bit 2: HUBTLB_ONLY */
+static constexpr uint32_t NV_VFN_MMU_INV_SYS_MEMBAR     = 0x00000040U; /* bit 6: SYS_MEMBAR */
+static constexpr uint32_t NV_VFN_MMU_INV_ACK_GLOBALLY   = 0x00000080U; /* bits 8:7 = 1: ACK_GLOBALLY */
 static constexpr uint32_t NV_VFN_MMU_INV_PDB_SHIFT      = 8U;
 static constexpr uint64_t NV_VFN_MMU_INV_PDB_SYS_COH    = 2ULL;
 static constexpr uint64_t NV_VFN_MMU_INV_PDB_LO32_MASK  = 0xFFFFFFFFULL;
@@ -390,9 +406,18 @@ void nv_mmu_hw_flush_pdb(uint64_t pdb_phys, int is_sysmem, int is_bar) {
   if (is_bar)
     nv_fb_flush_wait();
 
-  uint32_t type = NV_VFN_MMU_INV_PAGE_ALL;
-  if (is_bar)
-    type |= NV_VFN_MMU_INV_HUB_ONLY | NV_VFN_MMU_INV_ALL_PDB;
+  uint32_t type = NV_VFN_MMU_INV_ALL_VA;
+  if (is_bar) {
+    type |= NV_VFN_MMU_INV_ALL_PDB | NV_VFN_MMU_INV_HUB_ONLY;
+  } else {
+    /*
+     * OpenRM kgmmuSetTlbInvalidateMembarWarParameters_TU102 (TU102..GB202):
+     * user VMM TLB invalidations must set SYS_MEMBAR + ACK_GLOBALLY so TRIGGER
+     * stays asserted until every GPC/TPC TLB acknowledges invalidation and
+     * in-flight memory accesses drain.
+     */
+    type |= NV_VFN_MMU_INV_SYS_MEMBAR | NV_VFN_MMU_INV_ACK_GLOBALLY;
+  }
 
   uint64_t pdb_lo = (pdb_phys >> NV_VFN_MMU_INV_PDB_SHIFT);
   if (is_sysmem)
@@ -496,6 +521,9 @@ int nv_mmu_create_vmm_ver(struct nv_vmm *vmm, uint64_t external_pdb_phys,
   vmm->gr_va_next = 0;
   vmm->ops_ctx = ops_ctx;
   vmm->root_node = 0;
+  vmm->sparse_dir_phys = 0;
+  vmm->sparse_cnt = 0;
+  vmm->sparse_pages = 0;
   mmu_fill_default_ops(&vmm->ops, ops);
 
   if (external_pdb_phys) {
@@ -596,6 +624,22 @@ static void mmu_free_level(struct nv_vmm *vmm, uint64_t pt_phys, int pt_sm, int 
   vmm->ops.free_pt(vmm->ops_ctx, pt_phys, pt_sm);
 }
 
+static void mmu_sparse_free_all(struct nv_vmm *vmm) {
+  if (vmm->sparse_dir_phys) {
+    uint64_t *dir = (uint64_t *)phys_to_virt(vmm->sparse_dir_phys);
+    for (uint32_t i = 0; i < vmm->sparse_pages; i++) {
+      if (dir[i]) {
+        frame_free(dir[i]);
+        dir[i] = 0;
+      }
+    }
+    frame_free(vmm->sparse_dir_phys);
+    vmm->sparse_dir_phys = 0;
+  }
+  vmm->sparse_cnt = 0;
+  vmm->sparse_pages = 0;
+}
+
 void nv_mmu_destroy_vmm(struct nv_vmm *vmm) {
   if (!vmm)
     return;
@@ -604,6 +648,7 @@ void nv_mmu_destroy_vmm(struct nv_vmm *vmm) {
     vmm_pt_unlock(vmm);
     return;
   }
+  mmu_sparse_free_all(vmm);
   if (vmm->pdb_phys) {
     int root_lvl = (vmm->mmu_ver == NV_MMU_VER3) ? NV_MMU_LVL_PD4 : NV_MMU_LVL_PD3;
     mmu_free_level(vmm, vmm->pdb_phys, vmm->pdb_sysmem, root_lvl);
@@ -699,77 +744,204 @@ static int mmu_walk_to_pd0(struct nv_vmm *vmm, uint64_t va, int create,
 }
 
 /*
- * Split a 2 MiB sparse PD0 slot (w0 == sparse_pd0) into an LPT (for_lpt=1) or
- * SPT (for_lpt=0) pre-populated with sparse PTEs so unmapped sibling slots
- * preserve sparse semantics instead of defaulting to 0 (faulting).
+ * Flush GPU TLBs and free any LPT/SPT subtables displaced when replacing an
+ * entire 2 MiB PD0 entry (2M leaf map, 2M sparse map, or 2M unmap). Skip for
+ * BAR VMMs because GSP-RM owns the pre-existing BAR page-table hierarchy.
  */
-static int mmu_split_sparse_pd0(struct nv_vmm *vmm, uint64_t pd0_phys,
-                                int pd0_sm, uint32_t pd0_off, int for_lpt,
-                                uint64_t *pt_phys_out, int *pt_sm_out) {
+static void mmu_free_replaced_pd0(struct nv_vmm *vmm, uint64_t old0,
+                                  uint64_t old1) {
+  if (vmm->is_bar)
+    return;
+  int free0 = pde_is_valid_dir(old0);
+  int free1 = pde_is_valid_dir(old1);
+  if (!free0 && !free1)
+    return;
+  mmu_sfence();
+  nv_mmu_flush_tlb(vmm);
+  if (free0) {
+    uint64_t t = pde_to_phys_ver(old0, vmm->mmu_ver, 1);
+    if (t) vmm->ops.free_pt(vmm->ops_ctx, t, pde_is_sysmem(old0));
+  }
+  if (free1) {
+    uint64_t t = pde_to_phys_ver(old1, vmm->mmu_ver, 0);
+    if (t) vmm->ops.free_pt(vmm->ops_ctx, t, pde_is_sysmem(old1));
+  }
+}
+
+/*
+ * Ensure PD0 word0 points to a 64 KiB LPT directory, splitting any existing
+ * 2 MiB sparse PDE or 2 MiB valid leaf PTE into 32 identical 64 KiB LPT
+ * entries so untouched sibling 64 KiB slots preserve their exact translation
+ * (or sparse semantics) without any transient fault window.
+ */
+static int mmu_split_pd0_to_lpt(struct nv_vmm *vmm, uint64_t pd0_phys,
+                                int pd0_sm, uint32_t pd0_off,
+                                uint64_t *lpt_phys_out, int *lpt_sm_out) {
   uint64_t sparse_pd0 = mmu_sparse_pd0_entry(vmm->mmu_ver);
   uint64_t sparse_pte = mmu_sparse_pte_entry(vmm->mmu_ver);
   uint64_t w0 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
                                 pd0_off + NV_MMU_PD0_WORD0_OFF);
-  if (w0 != sparse_pd0)
+  if (w0 != sparse_pd0 && !(w0 & NV_MMU_PTE_VALID))
     return mmu_ensure_child(vmm, pd0_phys, pd0_sm,
-                            pd0_off + (for_lpt ? NV_MMU_PD0_WORD0_OFF
-                                               : NV_MMU_PD0_WORD1_OFF),
-                            for_lpt, pt_phys_out, pt_sm_out);
+                            pd0_off + NV_MMU_PD0_WORD0_OFF,
+                            1, lpt_phys_out, lpt_sm_out);
 
-  if (for_lpt) {
-    int sm = vmm->sysmem_pts;
-    uint64_t lpt = vmm->ops.alloc_pt(vmm->ops_ctx, &sm);
-    if (!lpt)
-      return -ENOMEM;
-    vmm->ops.zero_pt(vmm->ops_ctx, lpt, sm);
+  int sm = vmm->sysmem_pts;
+  uint64_t lpt = vmm->ops.alloc_pt(vmm->ops_ctx, &sm);
+  if (!lpt)
+    return -ENOMEM;
+  vmm->ops.zero_pt(vmm->ops_ctx, lpt, sm);
+  if (w0 == sparse_pd0) {
     for (uint32_t i = 0; i < NV_MMU_LPT_ENTRIES; i++)
       vmm->ops.write64(vmm->ops_ctx, lpt, sm, i * NV_MMU_ENTRY_BYTES, sparse_pte);
-#ifndef NV_HOST_TEST
-    __asm__ volatile("sfence" ::: "memory");
-#endif
-    vmm->ops.write64(vmm->ops_ctx, pd0_phys, pd0_sm,
-                     pd0_off + NV_MMU_PD0_WORD0_OFF,
-                     nv_mmu_encode_pde_ver(vmm->mmu_ver, lpt, sm));
-    *pt_phys_out = lpt;
-    *pt_sm_out = sm;
-    return 0;
+  } else {
+    uint64_t base_pa = pte_to_phys_ver(w0, vmm->mmu_ver) & ~(NV_PAGE_2M - 1ULL);
+    for (uint32_t i = 0; i < NV_MMU_LPT_ENTRIES; i++) {
+      uint64_t e = mmu_pte_with_phys(vmm->mmu_ver, w0,
+                                     base_pa + ((uint64_t)i << NV_MMU_LPT_SHIFT));
+      vmm->ops.write64(vmm->ops_ctx, lpt, sm, i * NV_MMU_ENTRY_BYTES, e);
+    }
   }
+  mmu_sfence();
+  vmm->ops.write64(vmm->ops_ctx, pd0_phys, pd0_sm,
+                   pd0_off + NV_MMU_PD0_WORD0_OFF,
+                   nv_mmu_encode_pde_ver(vmm->mmu_ver, lpt, sm));
+  *lpt_phys_out = lpt;
+  *lpt_sm_out = sm;
+  return 0;
+}
+
+/*
+ * Ensure PD0 word1 points to a 4 KiB SPT directory, splitting any existing
+ * 2 MiB sparse PDE or 2 MiB valid leaf PTE in PD0 word0 into 512 identical
+ * 4 KiB SPT entries and publishing word1 before clearing word0.
+ */
+static int mmu_split_pd0_to_spt(struct nv_vmm *vmm, uint64_t pd0_phys,
+                                int pd0_sm, uint32_t pd0_off,
+                                uint64_t *spt_phys_out, int *spt_sm_out) {
+  uint64_t sparse_pd0 = mmu_sparse_pd0_entry(vmm->mmu_ver);
+  uint64_t sparse_pte = mmu_sparse_pte_entry(vmm->mmu_ver);
+  uint64_t w0 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
+                                pd0_off + NV_MMU_PD0_WORD0_OFF);
+  if (w0 != sparse_pd0 && !(w0 & NV_MMU_PTE_VALID))
+    return mmu_ensure_child(vmm, pd0_phys, pd0_sm,
+                            pd0_off + NV_MMU_PD0_WORD1_OFF,
+                            0, spt_phys_out, spt_sm_out);
 
   uint64_t w1 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
                                 pd0_off + NV_MMU_PD0_WORD1_OFF);
   uint64_t spt = 0;
   int sm = 0;
+  int is_new = 0;
   if (pde_is_valid_dir(w1)) {
     spt = pde_to_phys_ver(w1, vmm->mmu_ver, 0);
     sm = pde_is_sysmem(w1);
-    for (uint32_t i = 0; i < NV_MMU_PT_ENTRIES; i++) {
-      uint32_t off = i * NV_MMU_ENTRY_BYTES;
-      if (vmm->ops.read64(vmm->ops_ctx, spt, sm, off) == 0ULL)
-        vmm->ops.write64(vmm->ops_ctx, spt, sm, off, sparse_pte);
-    }
-#ifndef NV_HOST_TEST
-    __asm__ volatile("sfence" ::: "memory");
-#endif
   } else {
     sm = vmm->sysmem_pts;
     spt = vmm->ops.alloc_pt(vmm->ops_ctx, &sm);
     if (!spt)
       return -ENOMEM;
     vmm->ops.zero_pt(vmm->ops_ctx, spt, sm);
-    for (uint32_t i = 0; i < NV_MMU_PT_ENTRIES; i++)
-      vmm->ops.write64(vmm->ops_ctx, spt, sm, i * NV_MMU_ENTRY_BYTES, sparse_pte);
-#ifndef NV_HOST_TEST
-    __asm__ volatile("sfence" ::: "memory");
-#endif
+    is_new = 1;
+  }
+
+  if (w0 == sparse_pd0) {
+    if (is_new) {
+      if (vmm->ops.write64_batch) {
+        uint64_t buf[NV_MMU_BATCH_PTES];
+        for (uint32_t b = 0; b < NV_MMU_BATCH_PTES; b++) buf[b] = sparse_pte;
+        for (uint32_t i = 0; i < NV_MMU_PT_ENTRIES; i += NV_MMU_BATCH_PTES)
+          vmm->ops.write64_batch(vmm->ops_ctx, spt, sm,
+                                 i * NV_MMU_ENTRY_BYTES, buf, NV_MMU_BATCH_PTES);
+      } else {
+        for (uint32_t i = 0; i < NV_MMU_PT_ENTRIES; i++)
+          vmm->ops.write64(vmm->ops_ctx, spt, sm,
+                           i * NV_MMU_ENTRY_BYTES, sparse_pte);
+      }
+    } else {
+      for (uint32_t i = 0; i < NV_MMU_PT_ENTRIES; i++) {
+        uint32_t off = i * NV_MMU_ENTRY_BYTES;
+        if (vmm->ops.read64(vmm->ops_ctx, spt, sm, off) == 0ULL)
+          vmm->ops.write64(vmm->ops_ctx, spt, sm, off, sparse_pte);
+      }
+    }
+  } else {
+    uint64_t base_pa = pte_to_phys_ver(w0, vmm->mmu_ver) & ~(NV_PAGE_2M - 1ULL);
+    if (vmm->ops.write64_batch) {
+      uint64_t buf[NV_MMU_BATCH_PTES];
+      for (uint32_t i = 0; i < NV_MMU_PT_ENTRIES; i += NV_MMU_BATCH_PTES) {
+        for (uint32_t b = 0; b < NV_MMU_BATCH_PTES; b++) {
+          buf[b] = mmu_pte_with_phys(
+              vmm->mmu_ver, w0,
+              base_pa + ((uint64_t)(i + b) << NV_MMU_PAGE_4K_SHIFT));
+        }
+        vmm->ops.write64_batch(vmm->ops_ctx, spt, sm,
+                               i * NV_MMU_ENTRY_BYTES, buf, NV_MMU_BATCH_PTES);
+      }
+    } else {
+      for (uint32_t i = 0; i < NV_MMU_PT_ENTRIES; i++) {
+        uint64_t e = mmu_pte_with_phys(
+            vmm->mmu_ver, w0, base_pa + ((uint64_t)i << NV_MMU_PAGE_4K_SHIFT));
+        vmm->ops.write64(vmm->ops_ctx, spt, sm, i * NV_MMU_ENTRY_BYTES, e);
+      }
+    }
+  }
+
+  mmu_sfence();
+  if (is_new) {
     vmm->ops.write64(vmm->ops_ctx, pd0_phys, pd0_sm,
                      pd0_off + NV_MMU_PD0_WORD1_OFF,
                      nv_mmu_encode_pde_ver(vmm->mmu_ver, spt, sm));
+    mmu_sfence();
   }
   vmm->ops.write64(vmm->ops_ctx, pd0_phys, pd0_sm,
                    pd0_off + NV_MMU_PD0_WORD0_OFF, 0ULL);
-  *pt_phys_out = spt;
-  *pt_sm_out = sm;
+  *spt_phys_out = spt;
+  *spt_sm_out = sm;
   return 0;
+}
+
+/*
+ * Split a single non-zero 64 KiB LPT entry (either a valid 64 KiB PTE or a
+ * 64 KiB sparse PTE) down into its 16 corresponding 4 KiB SPT slots before
+ * clearing the LPT entry. Guarantees that subsequent 4 KiB maps, sparse maps,
+ * or partial unmaps inside that 64 KiB span never destroy untouched sibling
+ * 4 KiB translations or downgrade sparse siblings into faulting zero PTEs.
+ */
+static void mmu_split_lpt_slot_to_spt(struct nv_vmm *vmm, uint64_t lpt_phys,
+                                      int lpt_sm, uint32_t lpti,
+                                      uint64_t spt_phys, int spt_sm) {
+  uint32_t loff = lpti * NV_MMU_ENTRY_BYTES;
+  uint64_t old_lpt = vmm->ops.read64(vmm->ops_ctx, lpt_phys, lpt_sm, loff);
+  if (old_lpt == 0ULL)
+    return;
+
+  uint64_t sparse_pte = mmu_sparse_pte_entry(vmm->mmu_ver);
+  uint32_t spti0 = lpti * NV_MMU_SPT_PER_LPT;
+  uint64_t fill[NV_MMU_SPT_PER_LPT];
+  if (old_lpt == sparse_pte) {
+    for (uint32_t s = 0; s < NV_MMU_SPT_PER_LPT; s++)
+      fill[s] = sparse_pte;
+  } else if (old_lpt & NV_MMU_PTE_VALID) {
+    uint64_t base_pa = pte_to_phys_ver(old_lpt, vmm->mmu_ver) & ~(NV_PAGE_64K - 1ULL);
+    for (uint32_t s = 0; s < NV_MMU_SPT_PER_LPT; s++)
+      fill[s] = mmu_pte_with_phys(vmm->mmu_ver, old_lpt,
+                                  base_pa + ((uint64_t)s << NV_MMU_PAGE_4K_SHIFT));
+  } else {
+    vmm->ops.write64(vmm->ops_ctx, lpt_phys, lpt_sm, loff, 0ULL);
+    return;
+  }
+
+  if (vmm->ops.write64_batch) {
+    vmm->ops.write64_batch(vmm->ops_ctx, spt_phys, spt_sm,
+                           spti0 * NV_MMU_ENTRY_BYTES, fill, NV_MMU_SPT_PER_LPT);
+  } else {
+    for (uint32_t s = 0; s < NV_MMU_SPT_PER_LPT; s++)
+      vmm->ops.write64(vmm->ops_ctx, spt_phys, spt_sm,
+                       (spti0 + s) * NV_MMU_ENTRY_BYTES, fill[s]);
+  }
+  mmu_sfence();
+  vmm->ops.write64(vmm->ops_ctx, lpt_phys, lpt_sm, loff, 0ULL);
 }
 
 /* ---- Mapping ------------------------------------------------------------- */
@@ -784,6 +956,12 @@ static int nv_mmu_map_range_locked(struct nv_vmm *vmm, uint64_t gpu_va,
   if (page_size != NV_PAGE_4K && page_size != NV_PAGE_64K && page_size != NV_PAGE_2M)
     return -EINVAL;
   if ((gpu_va & (page_size - 1ULL)) || (size & (page_size - 1ULL)))
+    return -EINVAL;
+  if (gpu_va + size < gpu_va)
+    return -EINVAL;
+  if (gart_bo &&
+      ((bo_offset & (NV_PAGE_4K - 1ULL)) || bo_offset > gart_bo->size ||
+       size > gart_bo->size - bo_offset))
     return -EINVAL;
   if ((target == NV_MEM_TARGET_SYSMEM || target == NV_MEM_TARGET_SYSMEM_CACHED) &&
       !gart_bo && !phys_contig)
@@ -867,24 +1045,7 @@ static int nv_mmu_map_range_locked(struct nv_vmm *vmm, uint64_t gpu_va,
                        pd0_off + NV_MMU_PD0_WORD0_OFF, pte);
       vmm->ops.write64(vmm->ops_ctx, pd0_phys, pd0_sm,
                        pd0_off + NV_MMU_PD0_WORD1_OFF, 0ULL);
-      /*
-       * A 2 MiB leaf PTE in PD0 word0 replaces the entire 2 MiB PDE span:
-       * flush GPU TLBs before freeing replaced LPT/SPT subtables so the PDC
-       * never walks recycled frames. Skip for BAR VMMs because GSP-RM owns
-       * the pre-existing BAR page-table hierarchy.
-       */
-      if (!vmm->is_bar) {
-        if (pde_is_valid_dir(old0) || pde_is_valid_dir(old1))
-          nv_mmu_flush_tlb(vmm);
-        if (pde_is_valid_dir(old0)) {
-          uint64_t t = pde_to_phys_ver(old0, vmm->mmu_ver, 1);
-          if (t) vmm->ops.free_pt(vmm->ops_ctx, t, pde_is_sysmem(old0));
-        }
-        if (pde_is_valid_dir(old1)) {
-          uint64_t t = pde_to_phys_ver(old1, vmm->mmu_ver, 0);
-          if (t) vmm->ops.free_pt(vmm->ops_ctx, t, pde_is_sysmem(old1));
-        }
-      }
+      mmu_free_replaced_pd0(vmm, old0, old1);
       off += NV_PAGE_2M;
       continue;
     }
@@ -901,7 +1062,7 @@ static int nv_mmu_map_range_locked(struct nv_vmm *vmm, uint64_t gpu_va,
       }
       uint64_t lpt_phys = 0;
       int lpt_sm = 0;
-      if (mmu_split_sparse_pd0(vmm, pd0_phys, pd0_sm, pd0_off, 1,
+      if (mmu_split_pd0_to_lpt(vmm, pd0_phys, pd0_sm, pd0_off,
                                &lpt_phys, &lpt_sm) != 0)
         return -ENOMEM;
       uint32_t lpti = (uint32_t)((va >> NV_MMU_LPT_SHIFT) & NV_MMU_LPT_MASK);
@@ -926,14 +1087,14 @@ static int nv_mmu_map_range_locked(struct nv_vmm *vmm, uint64_t gpu_va,
 
     /* NV_PAGE_4K (SPT): reuse cached SPT/LPT handles across the same 2 MiB span. */
     if (pd0_tag != cached_spt_va) {
-      if (mmu_split_sparse_pd0(vmm, pd0_phys, pd0_sm, pd0_off, 0,
+      if (mmu_split_pd0_to_spt(vmm, pd0_phys, pd0_sm, pd0_off,
                                &cached_spt_phys, &cached_spt_sm) != 0)
         return -ENOMEM;
       /*
        * On VER2/VER3 dual-table PD0, hardware checks LPT (word0) before SPT
-       * (word1). Cache any valid LPT pointer for per-64K clearing below, and
-       * clear any non-directory word0 (2 MiB sparse PDE or stale 2 MiB leaf)
-       * so hardware falls through and walks SPT word1.
+       * (word1). Cache any valid LPT pointer for per-64K splitting below; any
+       * 2 MiB leaf or 2 MiB sparse PDE in word0 was already split into SPT and
+       * cleared by mmu_split_pd0_to_spt().
        */
       uint64_t w0 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
                                     pd0_off + NV_MMU_PD0_WORD0_OFF);
@@ -952,9 +1113,9 @@ static int nv_mmu_map_range_locked(struct nv_vmm *vmm, uint64_t gpu_va,
     }
     if (vmm->ops.write64_batch) {
       uint32_t spti = (uint32_t)((va >> NV_MMU_SPT_SHIFT) & NV_MMU_SPT_MASK);
-      uint32_t rem_pages = (uint32_t)((size - off) >> NV_MMU_PAGE_4K_SHIFT);
+      uint64_t rem_pages = (size - off) >> NV_MMU_PAGE_4K_SHIFT;
       uint32_t spt_avail = NV_MMU_PT_ENTRIES - spti;
-      uint32_t batch = rem_pages < spt_avail ? rem_pages : spt_avail;
+      uint32_t batch = (uint32_t)(rem_pages < spt_avail ? rem_pages : spt_avail);
       if (batch > NV_MMU_BATCH_PTES) batch = NV_MMU_BATCH_PTES;
 
       uint64_t ptes[NV_MMU_BATCH_PTES];
@@ -980,9 +1141,8 @@ static int nv_mmu_map_range_locked(struct nv_vmm *vmm, uint64_t gpu_va,
                        NV_MMU_LPT_MASK);
         for (uint32_t lpti = lpti_first; lpti <= lpti_last; lpti++) {
           if (lpti != cached_lpti) {
-            uint32_t loff = lpti * NV_MMU_ENTRY_BYTES;
-            if (vmm->ops.read64(vmm->ops_ctx, cached_lpt_phys, cached_lpt_sm, loff) != 0ULL)
-              vmm->ops.write64(vmm->ops_ctx, cached_lpt_phys, cached_lpt_sm, loff, 0ULL);
+            mmu_split_lpt_slot_to_spt(vmm, cached_lpt_phys, cached_lpt_sm,
+                                      lpti, cached_spt_phys, cached_spt_sm);
             cached_lpti = lpti;
           }
         }
@@ -998,9 +1158,8 @@ static int nv_mmu_map_range_locked(struct nv_vmm *vmm, uint64_t gpu_va,
     if (cached_lpt_phys) {
       uint32_t lpti = (uint32_t)((va >> NV_MMU_LPT_SHIFT) & NV_MMU_LPT_MASK);
       if (lpti != cached_lpti) {
-        uint32_t loff = lpti * NV_MMU_ENTRY_BYTES;
-        if (vmm->ops.read64(vmm->ops_ctx, cached_lpt_phys, cached_lpt_sm, loff) != 0ULL)
-          vmm->ops.write64(vmm->ops_ctx, cached_lpt_phys, cached_lpt_sm, loff, 0ULL);
+        mmu_split_lpt_slot_to_spt(vmm, cached_lpt_phys, cached_lpt_sm,
+                                  lpti, cached_spt_phys, cached_spt_sm);
         cached_lpti = lpti;
       }
     }
@@ -1034,9 +1193,22 @@ static int nv_mmu_map_sparse_locked(struct nv_vmm *vmm, uint64_t gpu_va,
     return -EINVAL;
   if ((gpu_va & (NV_PAGE_4K - 1ULL)) || (size & (NV_PAGE_4K - 1ULL)))
     return -EINVAL;
+  if (gpu_va + size < gpu_va)
+    return -EINVAL;
 
   uint64_t sparse_pd0 = mmu_sparse_pd0_entry(vmm->mmu_ver);
   uint64_t sparse_pte = mmu_sparse_pte_entry(vmm->mmu_ver);
+
+  uint64_t cached_pd0_va = NV_MMU_VA_TAG_INVALID;
+  uint64_t pd0_phys = 0;
+  int pd0_sm = 0;
+  uint32_t pd0_off = 0;
+  uint64_t cached_spt_va = NV_MMU_VA_TAG_INVALID;
+  uint64_t cached_spt_phys = 0;
+  int cached_spt_sm = 0;
+  uint64_t cached_lpt_phys = 0;
+  int cached_lpt_sm = 0;
+  uint32_t cached_lpti = NV_MMU_LPTI_INVALID;
 
   uint64_t off = 0;
   uint32_t iters = 0;
@@ -1045,47 +1217,71 @@ static int nv_mmu_map_sparse_locked(struct nv_vmm *vmm, uint64_t gpu_va,
       mmu_tlb_poll();
     uint64_t va = gpu_va + off;
     uint64_t rem = size - off;
-    uint64_t pd0_phys = 0;
-    int pd0_sm = 0;
-    if (mmu_walk_to_pd0(vmm, va, 1, &pd0_phys, &pd0_sm) != 0)
-      return -ENOMEM;
+    uint64_t pd0_tag = va & ~(NV_PAGE_2M - 1ULL);
+    if (pd0_tag != cached_pd0_va) {
+      if (mmu_walk_to_pd0(vmm, va, 1, &pd0_phys, &pd0_sm) != 0)
+        return -ENOMEM;
+      uint32_t i0 = (uint32_t)((va >> NV_MMU_PD0_SHIFT) & NV_MMU_PD0_MASK);
+      pd0_off = i0 * NV_MMU_PD0_ENTRY_BYTES;
+      cached_pd0_va = pd0_tag;
+      cached_spt_va = NV_MMU_VA_TAG_INVALID;
+    }
 
-    uint32_t i0 = (uint32_t)((va >> NV_MMU_PD0_SHIFT) & NV_MMU_PD0_MASK);
-    uint32_t pd0_off = i0 * NV_MMU_PD0_ENTRY_BYTES;
-
-    /* 2 MiB sparse PD0 entry when aligned and no existing subtables. */
+    /* Full 2 MiB sparse PD0 entry replaces any existing leaf or subtables. */
     if ((va & (NV_PAGE_2M - 1ULL)) == 0 && rem >= NV_PAGE_2M) {
-      uint64_t w0 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
-                                    pd0_off + NV_MMU_PD0_WORD0_OFF);
-      uint64_t w1 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
-                                    pd0_off + NV_MMU_PD0_WORD1_OFF);
-      if (w0 == 0 && w1 == 0) {
+      uint64_t old0 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
+                                      pd0_off + NV_MMU_PD0_WORD0_OFF);
+      uint64_t old1 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
+                                      pd0_off + NV_MMU_PD0_WORD1_OFF);
+      if (old0 != sparse_pd0 || old1 != 0ULL) {
         vmm->ops.write64(vmm->ops_ctx, pd0_phys, pd0_sm,
                          pd0_off + NV_MMU_PD0_WORD0_OFF, sparse_pd0);
         vmm->ops.write64(vmm->ops_ctx, pd0_phys, pd0_sm,
                          pd0_off + NV_MMU_PD0_WORD1_OFF, 0ULL);
-        off += NV_PAGE_2M;
-        continue;
+        mmu_free_replaced_pd0(vmm, old0, old1);
       }
+      cached_spt_va = NV_MMU_VA_TAG_INVALID;
+      off += NV_PAGE_2M;
+      continue;
     }
 
-    uint64_t spt_phys = 0;
-    int spt_sm = 0;
-    if (mmu_ensure_child(vmm, pd0_phys, pd0_sm, pd0_off + NV_MMU_PD0_WORD1_OFF,
-                         0, &spt_phys, &spt_sm) != 0)
-      return -ENOMEM;
-    uint64_t w0 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
-                                  pd0_off + NV_MMU_PD0_WORD0_OFF);
-    if (pde_is_valid_dir(w0)) {
-      uint64_t lpt_phys = pde_to_phys_ver(w0, vmm->mmu_ver, 1);
-      int lpt_sm = pde_is_sysmem(w0);
+    if (pd0_tag != cached_spt_va) {
+      uint64_t w0 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
+                                    pd0_off + NV_MMU_PD0_WORD0_OFF);
+      uint64_t w1 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
+                                    pd0_off + NV_MMU_PD0_WORD1_OFF);
+      /* Already covered by a clean 2 MiB sparse PD0: skip to next 2 MiB. */
+      if (w0 == sparse_pd0 && w1 == 0ULL) {
+        uint64_t step = NV_PAGE_2M - (va & (NV_PAGE_2M - 1ULL));
+        off += (step < rem) ? step : rem;
+        continue;
+      }
+      if (mmu_split_pd0_to_spt(vmm, pd0_phys, pd0_sm, pd0_off,
+                               &cached_spt_phys, &cached_spt_sm) != 0)
+        return -ENOMEM;
+      w0 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
+                           pd0_off + NV_MMU_PD0_WORD0_OFF);
+      if (pde_is_valid_dir(w0)) {
+        cached_lpt_phys = pde_to_phys_ver(w0, vmm->mmu_ver, 1);
+        cached_lpt_sm = pde_is_sysmem(w0);
+      } else {
+        cached_lpt_phys = 0;
+        cached_lpt_sm = 0;
+      }
+      cached_spt_va = pd0_tag;
+      cached_lpti = NV_MMU_LPTI_INVALID;
+    }
+
+    if (cached_lpt_phys) {
       uint32_t lpti = (uint32_t)((va >> NV_MMU_LPT_SHIFT) & NV_MMU_LPT_MASK);
-      uint32_t loff = lpti * NV_MMU_ENTRY_BYTES;
-      if (vmm->ops.read64(vmm->ops_ctx, lpt_phys, lpt_sm, loff) != 0ULL)
-        vmm->ops.write64(vmm->ops_ctx, lpt_phys, lpt_sm, loff, 0ULL);
+      if (lpti != cached_lpti) {
+        mmu_split_lpt_slot_to_spt(vmm, cached_lpt_phys, cached_lpt_sm,
+                                  lpti, cached_spt_phys, cached_spt_sm);
+        cached_lpti = lpti;
+      }
     }
     uint32_t spti = (uint32_t)((va >> NV_MMU_SPT_SHIFT) & NV_MMU_SPT_MASK);
-    vmm->ops.write64(vmm->ops_ctx, spt_phys, spt_sm,
+    vmm->ops.write64(vmm->ops_ctx, cached_spt_phys, cached_spt_sm,
                      spti * NV_MMU_ENTRY_BYTES, sparse_pte);
     off += NV_PAGE_4K;
   }
@@ -1106,6 +1302,8 @@ static int nv_mmu_unmap_range_locked(struct nv_vmm *vmm, uint64_t gpu_va,
   if (!vmm || !vmm->used || size == 0)
     return -EINVAL;
   if ((gpu_va & (NV_PAGE_4K - 1ULL)) || (size & (NV_PAGE_4K - 1ULL)))
+    return -EINVAL;
+  if (gpu_va + size < gpu_va)
     return -EINVAL;
 
   uint64_t sparse_pd0 = mmu_sparse_pd0_entry(vmm->mmu_ver);
@@ -1147,15 +1345,32 @@ static int nv_mmu_unmap_range_locked(struct nv_vmm *vmm, uint64_t gpu_va,
     }
 
     /* Case 1: 2 MiB large PTE or 2 MiB sparse PDE */
-    if (((w0 & NV_MMU_PTE_VALID) || (w0 == sparse_pd0)) &&
-        (va & (NV_PAGE_2M - 1ULL)) == 0 && rem >= NV_PAGE_2M) {
-      vmm->ops.write64(vmm->ops_ctx, pd0_phys, pd0_sm,
-                       pd0_off + NV_MMU_PD0_WORD0_OFF, 0ULL);
-      vmm->ops.write64(vmm->ops_ctx, pd0_phys, pd0_sm,
-                       pd0_off + NV_MMU_PD0_WORD1_OFF, 0ULL);
-      cached_pd0_va = NV_MMU_VA_TAG_INVALID;
-      off += NV_PAGE_2M;
-      continue;
+    if ((w0 & NV_MMU_PTE_VALID) || (w0 == sparse_pd0)) {
+      if ((va & (NV_PAGE_2M - 1ULL)) == 0 && rem >= NV_PAGE_2M) {
+        uint64_t old1 = w1;
+        vmm->ops.write64(vmm->ops_ctx, pd0_phys, pd0_sm,
+                         pd0_off + NV_MMU_PD0_WORD0_OFF, 0ULL);
+        vmm->ops.write64(vmm->ops_ctx, pd0_phys, pd0_sm,
+                         pd0_off + NV_MMU_PD0_WORD1_OFF, 0ULL);
+        mmu_free_replaced_pd0(vmm, 0ULL, old1);
+        cached_pd0_va = NV_MMU_VA_TAG_INVALID;
+        off += NV_PAGE_2M;
+        continue;
+      }
+      /* Partial unmap of a 2 MiB entry: split down to LPT (64K) or SPT (4K). */
+      uint64_t pt = 0;
+      int pt_sm = 0;
+      int rc = ((va & (NV_PAGE_64K - 1ULL)) == 0 && rem >= NV_PAGE_64K)
+                   ? mmu_split_pd0_to_lpt(vmm, pd0_phys, pd0_sm, pd0_off,
+                                          &pt, &pt_sm)
+                   : mmu_split_pd0_to_spt(vmm, pd0_phys, pd0_sm, pd0_off,
+                                          &pt, &pt_sm);
+      if (rc != 0)
+        return rc;
+      w0 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
+                           pd0_off + NV_MMU_PD0_WORD0_OFF);
+      w1 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
+                           pd0_off + NV_MMU_PD0_WORD1_OFF);
     }
 
     int has_lpt = pde_is_valid_dir(w0);
@@ -1173,6 +1388,28 @@ static int nv_mmu_unmap_range_locked(struct nv_vmm *vmm, uint64_t gpu_va,
           off += NV_PAGE_64K; /* no SPT behind it: whole 64K slot done */
           continue;
         }
+      } else {
+        uint64_t old_lpt = vmm->ops.read64(vmm->ops_ctx, lpt_phys, lpt_sm,
+                                           lpti * NV_MMU_ENTRY_BYTES);
+        if (old_lpt != 0ULL) {
+          /* Partial 4 KiB unmap inside a 64 KiB LPT entry: split to SPT first. */
+          uint64_t spt_phys = 0;
+          int spt_sm = 0;
+          if (!has_spt) {
+            if (mmu_ensure_child(vmm, pd0_phys, pd0_sm,
+                                 pd0_off + NV_MMU_PD0_WORD1_OFF, 0,
+                                 &spt_phys, &spt_sm) != 0)
+              return -ENOMEM;
+            w1 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
+                                 pd0_off + NV_MMU_PD0_WORD1_OFF);
+            has_spt = 1;
+          } else {
+            spt_phys = pde_to_phys_ver(w1, vmm->mmu_ver, 0);
+            spt_sm = pde_is_sysmem(w1);
+          }
+          mmu_split_lpt_slot_to_spt(vmm, lpt_phys, lpt_sm, lpti,
+                                    spt_phys, spt_sm);
+        }
       }
     }
 
@@ -1182,14 +1419,14 @@ static int nv_mmu_unmap_range_locked(struct nv_vmm *vmm, uint64_t gpu_va,
       int spt_sm = pde_is_sysmem(w1);
       uint32_t spti = (uint32_t)((va >> NV_MMU_SPT_SHIFT) & NV_MMU_SPT_MASK);
       if (vmm->ops.write64_batch) {
-        uint32_t rem_pages = (uint32_t)(rem >> NV_MMU_PAGE_4K_SHIFT);
+        uint64_t rem_pages = rem >> NV_MMU_PAGE_4K_SHIFT;
         uint32_t spt_avail = NV_MMU_PT_ENTRIES - spti;
         if (has_lpt) {
-          /* Stop at the next 64 KiB boundary so Case 2 still clears each LPT slot. */
+          /* Stop at the next 64 KiB boundary so Case 2 still clears/splits each LPT slot. */
           uint32_t to_64k = NV_MMU_SPT_PER_LPT - (spti & (NV_MMU_SPT_PER_LPT - 1U));
           if (to_64k < spt_avail) spt_avail = to_64k;
         }
-        uint32_t batch = rem_pages < spt_avail ? rem_pages : spt_avail;
+        uint32_t batch = (uint32_t)(rem_pages < spt_avail ? rem_pages : spt_avail);
         if (batch > NV_MMU_BATCH_PTES) batch = NV_MMU_BATCH_PTES;
         static const uint64_t k_zero_ptes[NV_MMU_BATCH_PTES] = {0};
         vmm->ops.write64_batch(vmm->ops_ctx, spt_phys, spt_sm,
@@ -1218,10 +1455,268 @@ int nv_mmu_unmap_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size) {
   return rc;
 }
 
+/* ---- Sparse VA Region Interval Table (Linux nouveau_uvmm.c semantics) ---- */
+
+struct nv_sparse_range {
+  uint64_t start;
+  uint64_t end;
+};
+_Static_assert(sizeof(struct nv_sparse_range) == 16U,
+               "nv_sparse_range must be 16 bytes (256 entries per 4 KiB page)");
+
+static constexpr uint32_t NV_MMU_SPARSE_DIR_MAX   = 512U; /* 512 leaf pages/dir */
+static constexpr uint32_t NV_MMU_SPARSE_PER_PAGE  = 256U; /* 4096 / 16 */
+static constexpr uint32_t NV_MMU_SPARSE_PAGE_SHIFT = 8U;
+static constexpr uint32_t NV_MMU_SPARSE_PAGE_MASK  = NV_MMU_SPARSE_PER_PAGE - 1U;
+
+static inline struct nv_sparse_range *sparse_at(const struct nv_vmm *vmm,
+                                                uint32_t idx) {
+  const uint64_t *dir = (const uint64_t *)phys_to_virt(vmm->sparse_dir_phys);
+  struct nv_sparse_range *leaf =
+      (struct nv_sparse_range *)phys_to_virt(dir[idx >> NV_MMU_SPARSE_PAGE_SHIFT]);
+  return &leaf[idx & NV_MMU_SPARSE_PAGE_MASK];
+}
+
+static void sparse_shrink(struct nv_vmm *vmm) {
+  if (!vmm->sparse_dir_phys)
+    return;
+  uint32_t need_pages =
+      (vmm->sparse_cnt + NV_MMU_SPARSE_PER_PAGE - 1U) >> NV_MMU_SPARSE_PAGE_SHIFT;
+  uint64_t *dir = (uint64_t *)phys_to_virt(vmm->sparse_dir_phys);
+  while (vmm->sparse_pages > need_pages) {
+    uint32_t idx = --vmm->sparse_pages;
+    if (dir[idx]) {
+      frame_free(dir[idx]);
+      dir[idx] = 0;
+    }
+  }
+  if (vmm->sparse_cnt == 0U) {
+    frame_free(vmm->sparse_dir_phys);
+    vmm->sparse_dir_phys = 0;
+    vmm->sparse_pages = 0;
+  }
+}
+
+static int sparse_ensure_cap(struct nv_vmm *vmm, uint32_t cap) {
+  uint32_t need_pages =
+      (cap + NV_MMU_SPARSE_PER_PAGE - 1U) >> NV_MMU_SPARSE_PAGE_SHIFT;
+  if (need_pages == 0U)
+    return 0;
+  if (need_pages > NV_MMU_SPARSE_DIR_MAX)
+    return -ENOSPC;
+  if (!vmm->sparse_dir_phys) {
+    uint64_t dp = frame_alloc_zeroed();
+    if (!dp)
+      return -ENOMEM;
+    vmm->sparse_dir_phys = dp;
+    vmm->sparse_pages = 0;
+  }
+  uint64_t *dir = (uint64_t *)phys_to_virt(vmm->sparse_dir_phys);
+  while (vmm->sparse_pages < need_pages) {
+    uint64_t lp = frame_alloc_zeroed();
+    if (!lp) {
+      sparse_shrink(vmm);
+      return -ENOMEM;
+    }
+    dir[vmm->sparse_pages++] = lp;
+  }
+  return 0;
+}
+
+/* First index whose range.end >= addr (inclusive touch, for insert/coalesce). */
+static uint32_t sparse_lower_bound_ge(const struct nv_vmm *vmm, uint64_t addr) {
+  uint32_t lo = 0;
+  uint32_t hi = vmm->sparse_cnt;
+  while (lo < hi) {
+    uint32_t mid = lo + ((hi - lo) >> 1);
+    if (sparse_at(vmm, mid)->end < addr)
+      lo = mid + 1U;
+    else
+      hi = mid;
+  }
+  return lo;
+}
+
+/* First index whose range.end > addr (strict overlap, for query/subtract). */
+static uint32_t sparse_lower_bound_gt(const struct nv_vmm *vmm, uint64_t addr) {
+  uint32_t lo = 0;
+  uint32_t hi = vmm->sparse_cnt;
+  while (lo < hi) {
+    uint32_t mid = lo + ((hi - lo) >> 1);
+    if (sparse_at(vmm, mid)->end <= addr)
+      lo = mid + 1U;
+    else
+      hi = mid;
+  }
+  return lo;
+}
+
+static int sparse_insert_locked(struct nv_vmm *vmm, uint64_t start, uint64_t end) {
+  uint32_t cnt = vmm->sparse_cnt;
+  uint32_t lo = sparse_lower_bound_ge(vmm, start);
+  uint32_t hi = lo;
+  if (lo < cnt && sparse_at(vmm, lo)->start < start)
+    start = sparse_at(vmm, lo)->start;
+  while (hi < cnt && sparse_at(vmm, hi)->start <= end) {
+    if (sparse_at(vmm, hi)->end > end)
+      end = sparse_at(vmm, hi)->end;
+    hi++;
+  }
+  if (hi == lo) {
+    int rc = sparse_ensure_cap(vmm, cnt + 1U);
+    if (rc != 0)
+      return rc;
+    for (uint32_t i = cnt; i > lo; i--)
+      *sparse_at(vmm, i) = *sparse_at(vmm, i - 1U);
+    struct nv_sparse_range *dst = sparse_at(vmm, lo);
+    dst->start = start;
+    dst->end = end;
+    vmm->sparse_cnt = cnt + 1U;
+    return 0;
+  }
+  struct nv_sparse_range *dst = sparse_at(vmm, lo);
+  dst->start = start;
+  dst->end = end;
+  uint32_t drop = (hi - lo) - 1U;
+  if (drop > 0U) {
+    for (uint32_t i = hi; i < cnt; i++)
+      *sparse_at(vmm, i - drop) = *sparse_at(vmm, i);
+    vmm->sparse_cnt = cnt - drop;
+  }
+  sparse_shrink(vmm);
+  return 0;
+}
+
+static int sparse_remove_locked(struct nv_vmm *vmm, uint64_t start, uint64_t end) {
+  uint32_t cnt = vmm->sparse_cnt;
+  if (cnt == 0U)
+    return 0;
+  uint32_t lo = sparse_lower_bound_gt(vmm, start);
+  if (lo >= cnt || sparse_at(vmm, lo)->start >= end)
+    return 0;
+
+  /* Strictly interior removal splits one interval into two. */
+  if (sparse_at(vmm, lo)->start < start && sparse_at(vmm, lo)->end > end) {
+    int rc = sparse_ensure_cap(vmm, cnt + 1U);
+    if (rc != 0)
+      return rc;
+    for (uint32_t i = cnt; i > lo + 1U; i--)
+      *sparse_at(vmm, i) = *sparse_at(vmm, i - 1U);
+    uint64_t orig_end = sparse_at(vmm, lo)->end;
+    sparse_at(vmm, lo)->end = start;
+    struct nv_sparse_range *rhs = sparse_at(vmm, lo + 1U);
+    rhs->start = end;
+    rhs->end = orig_end;
+    vmm->sparse_cnt = cnt + 1U;
+    return 0;
+  }
+
+  if (sparse_at(vmm, lo)->start < start) {
+    sparse_at(vmm, lo)->end = start;
+    lo++;
+  }
+  uint32_t hi = lo;
+  while (hi < cnt && sparse_at(vmm, hi)->end <= end)
+    hi++;
+  if (hi < cnt && sparse_at(vmm, hi)->start < end)
+    sparse_at(vmm, hi)->start = end;
+  uint32_t drop = hi - lo;
+  if (drop > 0U) {
+    for (uint32_t i = hi; i < cnt; i++)
+      *sparse_at(vmm, i - drop) = *sparse_at(vmm, i);
+    vmm->sparse_cnt = cnt - drop;
+    sparse_shrink(vmm);
+  }
+  return 0;
+}
+
+int nv_mmu_sparse_region_map(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size) {
+  if (!vmm || !vmm->used || size == 0)
+    return -EINVAL;
+  if ((gpu_va & (NV_PAGE_4K - 1ULL)) || (size & (NV_PAGE_4K - 1ULL)) ||
+      gpu_va + size < gpu_va)
+    return -EINVAL;
+  vmm_pt_lock(vmm);
+  int rc = sparse_ensure_cap(vmm, vmm->sparse_cnt + 1U);
+  if (rc == 0) {
+    rc = nv_mmu_map_sparse_locked(vmm, gpu_va, size);
+    if (rc == 0)
+      rc = sparse_insert_locked(vmm, gpu_va, gpu_va + size);
+    else
+      sparse_shrink(vmm);
+  }
+  vmm_pt_unlock(vmm);
+  return rc;
+}
+
+int nv_mmu_sparse_region_unmap(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size) {
+  if (!vmm || !vmm->used || size == 0)
+    return -EINVAL;
+  if ((gpu_va & (NV_PAGE_4K - 1ULL)) || (size & (NV_PAGE_4K - 1ULL)) ||
+      gpu_va + size < gpu_va)
+    return -EINVAL;
+  vmm_pt_lock(vmm);
+  int rc = sparse_remove_locked(vmm, gpu_va, gpu_va + size);
+  if (rc == 0)
+    rc = nv_mmu_unmap_range_locked(vmm, gpu_va, size);
+  vmm_pt_unlock(vmm);
+  return rc;
+}
+
+/*
+ * Unmap a BO binding while honoring Linux nouveau_uvmm.c sparse-VA semantics:
+ * subranges inside an active sparse region restore non-faulting sparse PTEs
+ * (VER2 VOL=1/VALID=0; VER3 PCF=SPARSE), while subranges outside any sparse
+ * region clear PTEs to 0ULL.
+ */
+int nv_mmu_unmap_preserve_sparse(struct nv_vmm *vmm, uint64_t gpu_va,
+                                 uint64_t size) {
+  if (!vmm || !vmm->used || size == 0)
+    return -EINVAL;
+  if ((gpu_va & (NV_PAGE_4K - 1ULL)) || (size & (NV_PAGE_4K - 1ULL)) ||
+      gpu_va + size < gpu_va)
+    return -EINVAL;
+  vmm_pt_lock(vmm);
+  int rc = 0;
+  if (vmm->sparse_cnt == 0U) {
+    rc = nv_mmu_unmap_range_locked(vmm, gpu_va, size);
+  } else {
+    uint64_t cur = gpu_va;
+    uint64_t end = gpu_va + size;
+    uint32_t idx = sparse_lower_bound_gt(vmm, cur);
+    while (cur < end && rc == 0) {
+      if (idx >= vmm->sparse_cnt) {
+        rc = nv_mmu_unmap_range_locked(vmm, cur, end - cur);
+        break;
+      }
+      struct nv_sparse_range r = *sparse_at(vmm, idx);
+      if (r.start >= end) {
+        rc = nv_mmu_unmap_range_locked(vmm, cur, end - cur);
+        break;
+      }
+      if (cur < r.start) {
+        rc = nv_mmu_unmap_range_locked(vmm, cur, r.start - cur);
+        if (rc != 0)
+          break;
+        cur = r.start;
+      }
+      uint64_t sp_end = (end < r.end) ? end : r.end;
+      if (sp_end > cur) {
+        rc = nv_mmu_map_sparse_locked(vmm, cur, sp_end - cur);
+        cur = sp_end;
+      }
+      idx++;
+    }
+  }
+  vmm_pt_unlock(vmm);
+  return rc;
+}
+
 static int nv_mmu_lookup_pte_locked(struct nv_vmm *vmm, uint64_t gpu_va,
                                     uint64_t *pte_out, uint64_t *phys_out,
                                     uint32_t *page_size_out,
-                                    int *is_sysmem_out) {
+                                    int *is_sysmem_out, int *is_sparse_out) {
+  if (is_sparse_out) *is_sparse_out = 0;
   if (!vmm || !vmm->used)
     return -EINVAL;
 
@@ -1237,24 +1732,20 @@ static int nv_mmu_lookup_pte_locked(struct nv_vmm *vmm, uint64_t gpu_va,
   uint64_t w1 = vmm->ops.read64(vmm->ops_ctx, pd0_phys, pd0_sm,
                                 pd0_off + NV_MMU_PD0_WORD1_OFF);
 
+  uint64_t sparse_pd0 = mmu_sparse_pd0_entry(vmm->mmu_ver);
+  uint64_t sparse_pte = mmu_sparse_pte_entry(vmm->mmu_ver);
   uint64_t pte = 0;
   uint64_t pg_sz = 0;
   if (w0 & NV_MMU_PTE_VALID) {
     pte = w0;
     pg_sz = NV_PAGE_2M;
+  } else if (w0 == sparse_pd0) {
+    if (is_sparse_out) *is_sparse_out = 1;
+    if (page_size_out) *page_size_out = (uint32_t)NV_PAGE_2M;
+    return -ENOENT;
   } else {
-    if (pde_is_valid_dir(w1)) {
-      uint64_t spt_phys = pde_to_phys_ver(w1, vmm->mmu_ver, 0);
-      int spt_sm = pde_is_sysmem(w1);
-      uint32_t spti = (uint32_t)((gpu_va >> NV_MMU_SPT_SHIFT) & NV_MMU_SPT_MASK);
-      uint64_t sp = vmm->ops.read64(vmm->ops_ctx, spt_phys, spt_sm,
-                                    spti * NV_MMU_ENTRY_BYTES);
-      if (sp & NV_MMU_PTE_VALID) {
-        pte = sp;
-        pg_sz = NV_PAGE_4K;
-      }
-    }
-    if (!pte && pde_is_valid_dir(w0)) {
+    /* Match hardware VER2/VER3 dual-PDE order: check LPT (word0) before SPT (word1). */
+    if (pde_is_valid_dir(w0)) {
       uint64_t lpt_phys = pde_to_phys_ver(w0, vmm->mmu_ver, 1);
       int lpt_sm = pde_is_sysmem(w0);
       uint32_t lpti = (uint32_t)((gpu_va >> NV_MMU_LPT_SHIFT) & NV_MMU_LPT_MASK);
@@ -1263,6 +1754,25 @@ static int nv_mmu_lookup_pte_locked(struct nv_vmm *vmm, uint64_t gpu_va,
       if (lp & NV_MMU_PTE_VALID) {
         pte = lp;
         pg_sz = NV_PAGE_64K;
+      } else if (lp == sparse_pte) {
+        if (is_sparse_out) *is_sparse_out = 1;
+        if (page_size_out) *page_size_out = (uint32_t)NV_PAGE_64K;
+        return -ENOENT;
+      }
+    }
+    if (!pte && pde_is_valid_dir(w1)) {
+      uint64_t spt_phys = pde_to_phys_ver(w1, vmm->mmu_ver, 0);
+      int spt_sm = pde_is_sysmem(w1);
+      uint32_t spti = (uint32_t)((gpu_va >> NV_MMU_SPT_SHIFT) & NV_MMU_SPT_MASK);
+      uint64_t sp = vmm->ops.read64(vmm->ops_ctx, spt_phys, spt_sm,
+                                    spti * NV_MMU_ENTRY_BYTES);
+      if (sp & NV_MMU_PTE_VALID) {
+        pte = sp;
+        pg_sz = NV_PAGE_4K;
+      } else if (sp == sparse_pte) {
+        if (is_sparse_out) *is_sparse_out = 1;
+        if (page_size_out) *page_size_out = (uint32_t)NV_PAGE_4K;
+        return -ENOENT;
       }
     }
   }
@@ -1280,16 +1790,60 @@ static int nv_mmu_lookup_pte_locked(struct nv_vmm *vmm, uint64_t gpu_va,
   return 0;
 }
 
+int nv_mmu_inspect_va(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t *pte_out,
+                      uint64_t *phys_out, uint32_t *page_size_out,
+                      int *is_sysmem_out, int *is_sparse_out) {
+  if (!vmm) {
+    if (is_sparse_out) *is_sparse_out = 0;
+    return -EINVAL;
+  }
+  vmm_pt_lock(vmm);
+  int rc = nv_mmu_lookup_pte_locked(vmm, gpu_va, pte_out, phys_out,
+                                    page_size_out, is_sysmem_out, is_sparse_out);
+  vmm_pt_unlock(vmm);
+  return rc;
+}
+
 int nv_mmu_lookup_pte(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t *pte_out,
                       uint64_t *phys_out, uint32_t *page_size_out,
                       int *is_sysmem_out) {
-  if (!vmm)
-    return -EINVAL;
+  return nv_mmu_inspect_va(vmm, gpu_va, pte_out, phys_out, page_size_out,
+                           is_sysmem_out, 0);
+}
+
+/*
+ * Snapshot up to `max_out` sorted sparse VA intervals bracketing `fault_va`
+ * (centered around the first interval with end > fault_va) plus the total
+ * sparse interval count under vmm_pt_lock. Performs no I/O so callers can
+ * invoke it safely during MMU fault diagnosis and host/kernel unit tests.
+ */
+uint32_t nv_mmu_query_sparse_near(struct nv_vmm *vmm, uint64_t fault_va,
+                                  uint64_t *starts_out, uint64_t *ends_out,
+                                  uint32_t max_out, uint32_t *total_out) {
+  if (total_out) *total_out = 0U;
+  if (!vmm || !vmm->used)
+    return 0U;
+
   vmm_pt_lock(vmm);
-  int rc = nv_mmu_lookup_pte_locked(vmm, gpu_va, pte_out, phys_out,
-                                    page_size_out, is_sysmem_out);
+  uint32_t cnt = vmm->sparse_cnt;
+  if (total_out) *total_out = cnt;
+  uint32_t copied = 0U;
+  if (cnt > 0U && max_out > 0U && starts_out && ends_out && vmm->sparse_dir_phys) {
+    uint32_t pivot = sparse_lower_bound_gt(vmm, fault_va);
+    uint32_t want = (cnt < max_out) ? cnt : max_out;
+    uint32_t half = want >> 1;
+    uint32_t start_idx = (pivot > half) ? (pivot - half) : 0U;
+    if (start_idx + want > cnt)
+      start_idx = cnt - want;
+    for (uint32_t i = 0; i < want; i++) {
+      const struct nv_sparse_range *r = sparse_at(vmm, start_idx + i);
+      starts_out[i] = r->start;
+      ends_out[i] = r->end;
+    }
+    copied = want;
+  }
   vmm_pt_unlock(vmm);
-  return rc;
+  return copied;
 }
 
 #endif /* __x86_64__ || NV_HOST_TEST */

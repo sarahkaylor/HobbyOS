@@ -318,8 +318,11 @@ static int64_t shm_at(struct process *p, int id, uint64_t addr, int flg) {
   if (!as)
     return -EINVAL; /* a v1 (legacy) address space has no region list */
   if (addr) {
-    if (flg & SHM_RND)
+    if (flg & SHM_RND) {
+      if (addr < SHM_LBA)
+        return -EINVAL;
       addr &= ~(SHM_LBA - 1);
+    }
     if (addr & (SHM_LBA - 1))
       return -EINVAL;
   }
@@ -345,7 +348,13 @@ static int64_t shm_at(struct process *p, int id, uint64_t addr, int flg) {
   uint64_t base = 0;
   int rc;
   if (addr) {
-    if (!vm_range_is_user(as, addr, len))
+    int bad_hint = !vm_range_is_user(as, addr, len);
+#ifdef __x86_64__
+    if (!bad_hint && ((p->abi_flags | g->abi_flags) & PROC_FLAG_LINUX_IA32) &&
+        (addr + len < addr || addr + len > 0xFFFF0000ULL))
+      bad_hint = 1;
+#endif
+    if (bad_hint)
       rc = -EINVAL;
     else
       rc = vm_region_alloc_hole(as, addr, addr + len, len, prot, VMK_SHARED,
@@ -357,16 +366,50 @@ static int64_t shm_at(struct process *p, int id, uint64_t addr, int flg) {
     if (rc == -ENOMEM)
       rc = -EINVAL; /* occupied (SHM_REMAP is not modelled) */
   } else {
-    /* Native processes map in the 18 GiB USER_MMAP slot; compat processes
-       (Wine/Cyberpunk reserve ~141 GiB of PROT_NONE VA) use the full compat
-       high band so an XShm attach still finds a hole after Wine's probes. */
-    uint64_t hole_lo = USER_MMAP_BASE_V2, hole_hi = USER_MMAP_LIMIT_V2;
+    /* Native processes map in the 18 GiB USER_MMAP slot; 64-bit compat
+       processes (Wine/Cyberpunk reserve ~141 GiB of PROT_NONE VA) use the
+       full compat high band so an XShm attach still finds a hole after
+       Wine's probes; IA-32 compat processes must stay strictly below 4 GiB
+       (matching vm_mmap's <4 GiB AS bounds and avoiding the kernel hole
+       [KIMG_BASE, CP_KHOLE_HI)) so 32-bit shmat/ipc(SHMAT) never fails
+       with -ENOMEM or truncates to 0/low VA. */
     if (as->layout == VM_LAYOUT_COMPAT) {
-      hole_lo = 0x4000000000ULL; /* 256 GiB, comfortably inside CP high band */
-      hole_hi = CP_VA_HI;
+#ifdef __x86_64__
+      if (((p->abi_flags | g->abi_flags) & PROC_FLAG_LINUX_IA32) ||
+          (as->va_hi && as->va_hi <= 0x100000000ULL)) {
+        uint64_t hi = (as->va_hi && as->va_hi <= 0xFFFF0000ULL) ? as->va_hi
+                                                                : 0xFFFF0000ULL;
+        uint64_t lo = (as->va_lo && as->va_lo >= CP_VA_LO) ? as->va_lo
+                                                           : CP_VA_LO;
+        uint64_t pref_hi = hi < 0xF7000000ULL ? hi : 0xF7000000ULL;
+        uint64_t b1_lo = lo > CP_KHOLE_HI ? lo : CP_KHOLE_HI;
+        uint64_t b2_lo = lo > 0xF7000000ULL ? lo : 0xF7000000ULL;
+        rc = -ENOMEM;
+        if (pref_hi > b1_lo)
+          rc = vm_region_alloc_hole(as, b1_lo, pref_hi, len, prot, VMK_SHARED,
+                                    VM_MAP_SHARED, obj, 0, &base);
+        if (rc != 0 && hi > b2_lo)
+          rc = vm_region_alloc_hole(as, b2_lo, hi, len, prot, VMK_SHARED,
+                                    VM_MAP_SHARED, obj, 0, &base);
+        if (rc != 0 && lo < KIMG_BASE) {
+          uint64_t lo_hi = hi < KIMG_BASE ? hi : KIMG_BASE;
+          if (lo_hi > lo)
+            rc = vm_region_alloc_hole(as, lo, lo_hi, len, prot, VMK_SHARED,
+                                      VM_MAP_SHARED, obj, 0, &base);
+        }
+      } else {
+        rc = vm_region_alloc_hole(as, 0x4000000000ULL, CP_VA_HI, len, prot,
+                                  VMK_SHARED, VM_MAP_SHARED, obj, 0, &base);
+      }
+#else
+      rc = vm_region_alloc_hole(as, 0x4000000000ULL, CP_VA_HI, len, prot,
+                                VMK_SHARED, VM_MAP_SHARED, obj, 0, &base);
+#endif
+    } else {
+      rc = vm_region_alloc_hole(as, USER_MMAP_BASE_V2, USER_MMAP_LIMIT_V2, len,
+                                prot, VMK_SHARED, VM_MAP_SHARED, obj, 0,
+                                &base);
     }
-    rc = vm_region_alloc_hole(as, hole_lo, hole_hi, len,
-                              prot, VMK_SHARED, VM_MAP_SHARED, obj, 0, &base);
   }
   vm_object_unref(obj); /* the region record holds its own reference */
   if (rc != 0) {

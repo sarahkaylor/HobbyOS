@@ -857,7 +857,7 @@ uint64_t nv_bar1_managed_bytes(void) {
 }
 
 void nv_bar1_free_unmap(uint64_t bar1_off, uint64_t size) {
-  if (size == 0) return;
+  if (size == 0 || size > NV_BAR1_MAX_MANAGED_BYTES) return;
   uint64_t total_sz = (size + NV_PAGE_64K_MASK) & ~NV_PAGE_64K_MASK;
   uint32_t start_chunk = (uint32_t)(bar1_off >> NV_PAGE_64K_SHIFT);
   uint32_t nchunks = (uint32_t)(total_sz >> NV_PAGE_64K_SHIFT);
@@ -889,11 +889,17 @@ int nv_bar1_user_map(struct process *grp, uint64_t cpu_phys, uint64_t size,
 
   struct addr_space *as = grp->as;
   uint64_t rlen = (size + NV_PAGE_4K_MASK) & ~NV_PAGE_4K_MASK;
+  if (rlen < size)
+    return -EINVAL;
+  int ia32 = ((grp->abi_flags & PROC_FLAG_LINUX_IA32) != 0) ||
+             (as->layout == VM_LAYOUT_COMPAT && as->va_hi &&
+              as->va_hi <= 0x100000000ULL);
   uint64_t base = 0;
 
   if (map_flags & VM_MAP_FIXED) {
-    if (!hint_va || (hint_va & NV_PAGE_4K_MASK) ||
-        !vm_range_is_user(as, hint_va, rlen))
+    if (!hint_va || (hint_va & NV_PAGE_4K_MASK) || hint_va + rlen < hint_va ||
+        !vm_range_is_user(as, hint_va, rlen) ||
+        (ia32 && hint_va + rlen > 0xFFFF0000ULL))
       return -EINVAL;
     (void)vm_munmap_range(grp, hint_va, rlen);
     if (vm_region_insert(as, hint_va, rlen, VM_PROT_READ | VM_PROT_WRITE,
@@ -901,13 +907,10 @@ int nv_bar1_user_map(struct process *grp, uint64_t cpu_phys, uint64_t size,
       return -ENOMEM;
     base = hint_va;
   } else {
-    uint64_t lo = USER_MMAP_BASE_V2, hi = USER_MMAP_LIMIT_V2;
-    if (as->layout == VM_LAYOUT_COMPAT) {
-      lo = NV_BAR1_COMPAT_MMAP_LO;
-      hi = NV_BAR1_COMPAT_MMAP_HI;
-    }
-    if (vm_region_alloc_hole(as, lo, hi, rlen, VM_PROT_READ | VM_PROT_WRITE,
-                             VMK_FB, VM_MAP_SHARED, 0, 0, &base) != 0)
+    if (vm_region_alloc_user_hole(as, ia32, NV_BAR1_COMPAT_MMAP_LO,
+                                  NV_BAR1_COMPAT_MMAP_HI, rlen,
+                                  VM_PROT_READ | VM_PROT_WRITE, VMK_FB,
+                                  VM_MAP_SHARED, 0, 0, &base) != 0)
       return -ENOMEM;
   }
 

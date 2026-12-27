@@ -958,6 +958,43 @@ static int ext2_vfs_close(struct vfs_mount *mnt, struct file *f) {
   return 0;
 }
 
+/* Flush and drop a cached file object when an operation extends beyond the
+ * 4 GiB per-object page-cache ceiling (VM_OBJ_MAX_BYTES) so 64-bit ext4 I/O
+ * proceeds coherently without -EFBIG or stale cache state. Consumes the
+ * caller's reference on `po`. Returns 0 when the slot is clear, -EFBIG if a
+ * live mapping still pins the object, or the sync error. */
+static int ext2_pcache_evict_over_cap(struct vfs_mount *mnt, uint32_t ino,
+                                      struct vm_object *po) {
+  uint32_t mid = pcache_mount_id(mnt);
+  for (int tries = 0; tries < 4; tries++) {
+    int sret = pcache_sync(po);
+    vm_object_unref(po);
+    if (sret != 0)
+      return sret;
+    pcache_drop_key(mid, (uint64_t)ino, 0);
+    struct vm_object *still = pcache_lookup(mid, (uint64_t)ino);
+    if (!still)
+      return 0;
+    if (tries + 1 < 4 && pcache_dirty_count(still) > 0) {
+      po = still;
+      continue;
+    }
+    vm_object_unref(still);
+    return -EFBIG;
+  }
+  return -EFBIG;
+}
+
+/* Re-check after on-disk size has crossed VM_OBJ_MAX_BYTES and flush/drop any
+ * <= 4 GiB object that raced into pcache before the on-disk size updated. */
+static void ext2_pcache_drain_over_cap(struct vfs_mount *mnt, uint32_t ino) {
+  if (!pcache_is_ready() || !mnt)
+    return;
+  struct vm_object *po = pcache_lookup(pcache_mount_id(mnt), (uint64_t)ino);
+  if (po)
+    (void)ext2_pcache_evict_over_cap(mnt, ino, po);
+}
+
 static struct vm_object *ext2_pcache_get_obj(struct ext2_mount_ctx *ctx,
                                              struct vfs_mount *mnt,
                                              uint32_t ino) {
@@ -969,7 +1006,7 @@ static struct vm_object *ext2_pcache_get_obj(struct ext2_mount_ctx *ctx,
   ctx_lock(ctx);
   int rc = ext2_file_size(&ctx->fs, ino, &fsz);
   ctx_unlock(ctx);
-  if (rc != 0)
+  if (rc != 0 || fsz > VM_OBJ_MAX_BYTES)
     return 0;
   return pcache_get(mid, (uint64_t)ino, mnt, fsz, VM_OBJ_EXT2, 1);
 }
@@ -980,9 +1017,14 @@ static int ext2_vfs_read_at(struct ext2_mount_ctx *ctx, struct file *f,
   if (f->type == FILE_TYPE_EXT2DIR) return -EISDIR;
   if (size <= 0) return 0;
   if (pcache_is_ready() && ctx->mnt) {
-    struct vm_object *po = ext2_pcache_get_obj(ctx, ctx->mnt, f->ext2.ino);
+    uint64_t at = pos ? (uint64_t)*pos : f->ext2.cursor;
+    int over_cap =
+        (at > VM_OBJ_MAX_BYTES || (uint64_t)size > VM_OBJ_MAX_BYTES - at);
+    struct vm_object *po =
+        over_cap
+            ? pcache_lookup(pcache_mount_id(ctx->mnt), (uint64_t)f->ext2.ino)
+            : ext2_pcache_get_obj(ctx, ctx->mnt, f->ext2.ino);
     if (po) {
-      uint64_t at = pos ? (uint64_t)*pos : f->ext2.cursor;
       int64_t r = pcache_read(po, at, buf, (uint64_t)size);
       if (r > 0) {
         if (pos) *pos += r;
@@ -1039,26 +1081,43 @@ static int ext2_vfs_write_at(struct ext2_mount_ctx *ctx, struct file *f,
   if (ctx->fs.ro) return -EROFS;
   if (size <= 0) return 0;
   if (pcache_is_ready() && ctx->mnt) {
-    struct vm_object *po = ext2_pcache_get_obj(ctx, ctx->mnt, f->ext2.ino);
+    int is_append = (f->open_flags & O_APPEND_) != 0;
+    uint64_t off = pos ? (uint64_t)*pos : f->ext2.cursor;
+    int over_cap = !is_append &&
+                   (off > VM_OBJ_MAX_BYTES ||
+                    (uint64_t)size > VM_OBJ_MAX_BYTES - off);
+    struct vm_object *po =
+        over_cap
+            ? pcache_lookup(pcache_mount_id(ctx->mnt), (uint64_t)f->ext2.ino)
+            : ext2_pcache_get_obj(ctx, ctx->mnt, f->ext2.ino);
     if (po) {
-      uint64_t off = pos ? (uint64_t)*pos : f->ext2.cursor;
-      if (f->open_flags & O_APPEND_)
+      if (is_append) {
         off = pcache_obj_size(po);
-      int64_t w = pcache_write(po, off, buf, (uint64_t)size);
-      if (w > 0) {
-        if (pos) *pos = (int64_t)(off + (uint64_t)w);
-        else f->ext2.cursor = off + (uint64_t)w;
+        over_cap = (off > VM_OBJ_MAX_BYTES ||
+                    (uint64_t)size > VM_OBJ_MAX_BYTES - off);
       }
-      vm_object_unref(po);
-      if (w > 0 && f->path[0] == '/')
-        vfs_notify_event(f->path, VFS_EV_MODIFY, 0);
-      return io_ret(w);
+      if (over_cap) {
+        int er = ext2_pcache_evict_over_cap(ctx->mnt, f->ext2.ino, po);
+        if (er != 0)
+          return er;
+      } else {
+        int64_t w = pcache_write(po, off, buf, (uint64_t)size);
+        if (w > 0) {
+          if (pos) *pos = (int64_t)(off + (uint64_t)w);
+          else f->ext2.cursor = off + (uint64_t)w;
+        }
+        vm_object_unref(po);
+        if (w > 0 && f->path[0] == '/')
+          vfs_notify_event(f->path, VFS_EV_MODIFY, 0);
+        return io_ret(w);
+      }
     }
   }
   struct kbounce kb;
   kb_get(&kb, (uint32_t)size);
   const uint8_t *src = (const uint8_t *)buf;
   int64_t done = 0, w = 0;
+  uint64_t max_end = 0;
   while (done < size) {
     uint32_t n = (uint32_t)(size - done) < kb.cap ? (uint32_t)(size - done) : kb.cap;
     uint64_t t0 = e2w_tsc();
@@ -1073,8 +1132,10 @@ static int ext2_vfs_write_at(struct ext2_mount_ctx *ctx, struct file *f,
     w = ext2_write(&ctx->fs, f->ext2.ino, off, kb.p, (uint64_t)n);
     uint64_t t3 = e2w_tsc();
     if (w > 0) {
-      if (pos) *pos = (int64_t)(off + (uint64_t)w);
-      else f->ext2.cursor = off + (uint64_t)w;
+      uint64_t end = off + (uint64_t)w;
+      if (end > max_end) max_end = end;
+      if (pos) *pos = (int64_t)end;
+      else f->ext2.cursor = end;
       if (ctx->is_ext_obj)
         ext2_obj_note_write_locked(f->ext2.ino, off, (uint64_t)w, sz);
     }
@@ -1093,6 +1154,8 @@ static int ext2_vfs_write_at(struct ext2_mount_ctx *ctx, struct file *f,
   }
   kb_put(&kb);
   if (done > 0) {
+    if (max_end > VM_OBJ_MAX_BYTES)
+      ext2_pcache_drain_over_cap(ctx->mnt, f->ext2.ino);
     if (f->path[0] == '/') vfs_notify_event(f->path, VFS_EV_MODIFY, 0);
     return io_ret(done);
   }
@@ -1480,14 +1543,52 @@ static int ext2_vfs_truncate(struct vfs_mount *mnt, const char *rel,
   if (!mnt || !mnt->fs_data) return -ENODEV;
   if (len < 0) return -EINVAL;
   struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  if (ctx->fs.ro) return -EROFS;
   struct ext2_res r;
   ctx_lock(ctx);
   int rc = ctx_resolve(ctx, rel, 1, &r, redir, redir_cap);
+  uint32_t tino = (rc == 0) ? r.ino : 0;
+  if (rc == 0) {
+    uint32_t ft = r.mode & EXT2_S_IFMT;
+    if (ft == EXT2_S_IFDIR)
+      rc = -EISDIR;
+    else if (ft != EXT2_S_IFREG)
+      rc = -EINVAL;
+  }
+  if (rc == 0 && (uint64_t)len > VM_OBJ_MAX_BYTES && tino &&
+      pcache_is_ready()) {
+    int grc = ext2_iget(&ctx->fs, tino);
+    if (grc != 0) {
+      ctx_unlock(ctx);
+      return grc;
+    }
+    ctx_unlock(ctx);
+    struct vm_object *po =
+        pcache_lookup(pcache_mount_id(mnt), (uint64_t)tino);
+    int er = 0;
+    if (po)
+      er = ext2_pcache_evict_over_cap(mnt, tino, po);
+    ctx_lock(ctx);
+    if (er == 0) {
+      uint64_t osz = 0;
+      (void)ext2_file_size(&ctx->fs, tino, &osz);
+      rc = ext2_truncate(&ctx->fs, tino, (uint64_t)len);
+      if (rc == 0 && ctx->is_ext_obj && !pcache_is_ready())
+        ext2_obj_note_truncate_locked(tino, osz, (uint64_t)len);
+    } else {
+      rc = er;
+    }
+    (void)ext2_iput(&ctx->fs, tino);
+    ctx_unlock_flush(ctx, rc == 0);
+    if (rc == 0)
+      ext2_pcache_drain_over_cap(mnt, tino);
+    if (rc == 0 && r.path[0] == '/')
+      vfs_notify_event(r.path, VFS_EV_MODIFY, 0);
+    return rc;
+  }
   int mutated = 0;
   uint64_t osz = 0;
-  uint32_t tino = 0;
   if (rc == 0) {
-    tino = r.ino;
     (void)ext2_file_size(&ctx->fs, r.ino, &osz);
     rc = ext2_truncate(&ctx->fs, r.ino, (uint64_t)len);
     if (rc == 0 && ctx->is_ext_obj && !pcache_is_ready())
@@ -1495,7 +1596,8 @@ static int ext2_vfs_truncate(struct vfs_mount *mnt, const char *rel,
     mutated = 1;
   }
   ctx_unlock_flush(ctx, mutated);
-  if (rc == 0 && tino && pcache_is_ready()) {
+  if (rc == 0 && tino && pcache_is_ready() &&
+      (uint64_t)len <= VM_OBJ_MAX_BYTES) {
     struct vm_object *po = pcache_lookup(pcache_mount_id(mnt), (uint64_t)tino);
     if (po) {
       (void)pcache_truncate(po, (uint64_t)len);
@@ -1514,12 +1616,19 @@ static int ext2_vfs_ftruncate(struct vfs_mount *mnt, struct file *f,
   if (acc != O_WRONLY_ && acc != O_RDWR_) return -EINVAL;
   if (len < 0) return -EINVAL;
   struct ext2_mount_ctx *ctx = (struct ext2_mount_ctx *)mnt->fs_data;
+  if (ctx->fs.ro) return -EROFS;
   if (pcache_is_ready()) {
     struct vm_object *po =
         pcache_lookup(pcache_mount_id(mnt), (uint64_t)f->ext2.ino);
     if (po) {
-      (void)pcache_truncate(po, (uint64_t)len);
-      vm_object_unref(po);
+      if ((uint64_t)len > VM_OBJ_MAX_BYTES) {
+        int er = ext2_pcache_evict_over_cap(mnt, f->ext2.ino, po);
+        if (er != 0)
+          return er;
+      } else {
+        (void)pcache_truncate(po, (uint64_t)len);
+        vm_object_unref(po);
+      }
     }
   }
   ctx_lock(ctx);
@@ -1529,6 +1638,8 @@ static int ext2_vfs_ftruncate(struct vfs_mount *mnt, struct file *f,
   if (rc == 0 && ctx->is_ext_obj && !pcache_is_ready())
     ext2_obj_note_truncate_locked(f->ext2.ino, osz, (uint64_t)len);
   ctx_unlock_flush(ctx, 1);
+  if (rc == 0 && (uint64_t)len > VM_OBJ_MAX_BYTES)
+    ext2_pcache_drain_over_cap(mnt, f->ext2.ino);
   if (rc == 0 && f->path[0] == '/') vfs_notify_event(f->path, VFS_EV_MODIFY, 0);
   return rc;
 }

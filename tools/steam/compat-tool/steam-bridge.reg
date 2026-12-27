@@ -1,0 +1,17 @@
+REGEDIT4
+
+[HKEY_CURRENT_USER\Software\Valve\Steam]
+"SteamPath"="C:\\Program Files (x86)\\Steam"
+"InstallPath"="C:\\Program Files (x86)\\Steam"
+
+[HKEY_CURRENT_USER\Software\Valve\Steam\ActiveProcess]
+"SteamClientDll"="C:\\Program Files (x86)\\Steam\\steamclient.dll"
+"SteamClientDll64"="C:\\Program Files (x86)\\Steam\\steamclient64.dll"
+"SteamExe"="C:\\windows\\system32\\steam.exe"
+"SteamPath"="C:\\Program Files (x86)\\Steam"
+
+[HKEY_LOCAL_MACHINE\Software\Wow6432Node\Valve\Steam]
+"InstallPath"="C:\\Program Files (x86)\\Steam"
+
+[HKEY_LOCAL_MACHINE\Software\Valve\Steam]
+"InstallPath"="C:\\Program Files (x86)\\Steam"

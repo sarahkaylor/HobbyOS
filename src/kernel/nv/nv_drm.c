@@ -108,10 +108,20 @@ static int copy_str_to_user(struct process *p, uint64_t uptr, uint64_t *ulen_io,
 /* ---- Global GEM BO Pool, Limits & Driver Constants ----------------------- */
 
 /* Pool capacities & per-ioctl batch ceilings. */
-static constexpr uint32_t NV_DRM_BO_POOL_MAX       = 32768u; /* fits in uint16_t gem_handles[]; slot 0 unused */
-static constexpr uint32_t NV_DRM_CLIENT_MAX        = 32u;
+static constexpr uint32_t NV_DRM_BO_POOL_MAX       = 32768u; /* fits in uint16_t gem handle slots; slot 0 unused */
+static constexpr uint32_t NV_DRM_CLIENT_MAX        = 128u;
 static constexpr uint32_t NV_DRM_GEM_MAX           = 16384u;
+static constexpr uint32_t NV_DRM_GEM_PAGE_SHIFT    = 11u; /* 2048 x uint16_t = 4 KiB */
+static constexpr uint32_t NV_DRM_GEM_PER_PAGE      = (1u << NV_DRM_GEM_PAGE_SHIFT);
+static constexpr uint32_t NV_DRM_GEM_PAGE_MASK     = NV_DRM_GEM_PER_PAGE - 1u;
+static constexpr uint32_t NV_DRM_GEM_DIR_PAGES     = NV_DRM_GEM_MAX / NV_DRM_GEM_PER_PAGE;
+static constexpr uint32_t NV_DRM_CLIENT_MAX_BYTES  = 4096u;
+_Static_assert(NV_DRM_GEM_PER_PAGE * sizeof(uint16_t) == NV_PAGE_4K &&
+               NV_DRM_GEM_DIR_PAGES * NV_DRM_GEM_PER_PAGE == NV_DRM_GEM_MAX,
+               "GEM handle pages must partition NV_DRM_GEM_MAX cleanly into 4 KiB frames");
 static constexpr uint32_t NV_DRM_CHAN_MAX          = 16u;
+_Static_assert(NV_DRM_CHAN_MAX <= NV_SYNC_DRAIN_MAX,
+               "NV_SYNC_DRAIN_MAX must cover every per-client DRM channel");
 static constexpr uint32_t NV_DRM_NVIF_MAX          = 64u;
 static constexpr uint32_t NV_DRM_PRIME_MAX         = 1024u;
 static constexpr uint32_t NV_DRM_MAX_IOCTL_SYNCS   = 64u;
@@ -225,10 +235,18 @@ static constexpr uint32_t NV_DRM_NVIF_RM_HANDLE_BASE   = 0xC1E00000u;
 static constexpr uint32_t NV_DRM_NVIF_RM_HANDLE_WRAP   = 0xC1E00001u;
 static constexpr uint32_t NV_DRM_NVIF_SCLASS_COUNT     = 5u;
 
-/* Sync wait timeout and periodic 3D telemetry cadence. */
-static constexpr int64_t  NV_DRM_WAIT_INFINITE_NS       = 0x7FFFFFFFFFFFFFFFLL;
-static constexpr uint64_t NV_DRM_DMABUF_SYNC_TIMEOUT_US = 2000000ULL;    /* 2 s */
-static constexpr uint64_t NV_DRM_TELEMETRY_INTERVAL_US  = 5000000ULL;    /* 5 s */
+/* Sync wait timeout, sync-UNMAP drain cap, and periodic 3D telemetry cadence. */
+static constexpr int64_t  NV_DRM_WAIT_INFINITE_NS        = 0x7FFFFFFFFFFFFFFFLL;
+static constexpr uint64_t NV_DRM_DMABUF_SYNC_TIMEOUT_US  = 2000000ULL;    /* 2 s */
+static constexpr uint64_t NV_DRM_SYNC_UNMAP_DRAIN_US     = 2000000ULL;    /* 2 s bounded cap */
+static constexpr uint64_t NV_DRM_TELEMETRY_INTERVAL_US   = 5000000ULL;    /* 5 s */
+
+/* Lock-free VM_BIND fault-history ring buffer (24 KiB .bss, 0 hot-path locks). */
+static constexpr uint32_t NV_DRM_VMB_HIST_SIZE           = 512u;          /* power of 2 */
+static constexpr uint32_t NV_DRM_VMB_HIST_MASK           = NV_DRM_VMB_HIST_SIZE - 1u;
+static constexpr uint64_t NV_DRM_VMB_FAULT_WIN           = NV_PAGE_2M;    /* +-2 MiB match window */
+static constexpr uint32_t NV_DRM_VMB_DUMP_HITS           = 16u;
+static constexpr uint32_t NV_DRM_VMB_DUMP_TAIL           = 12u;
 
 /* AD102 ZCULL geometry returned by NV_DRM_NOUVEAU_NR_GET_ZCULL_INFO. */
 static constexpr uint32_t NV_DRM_ZCULL_WIDTH_ALIGN        = 64u;
@@ -315,13 +333,15 @@ struct nv_drm_client {
   spinlock_t vmm_init_lock;
   struct nv_vmm vmm;
   struct nv_syncobj_table *syncobjs;
-  uint16_t gem_handles[NV_DRM_GEM_MAX]; /* 1-based bo_idx into g_bos, 0=free */
+  uint64_t gem_pages[NV_DRM_GEM_DIR_PAGES]; /* lazy 4 KiB frames of uint16_t 1-based bo_idx */
   uint32_t gem_hint;
   uint32_t gem_max_used; /* 1-based high-water mark: active indices are < gem_max_used */
   struct nv_channel *chans[NV_DRM_CHAN_MAX];
   struct nv_nvif_obj nvif[NV_DRM_NVIF_MAX];
   uint64_t next_nvif_token;
 };
+_Static_assert(sizeof(struct nv_drm_client) <= NV_DRM_CLIENT_MAX_BYTES,
+               "nv_drm_client must remain <= 4 KiB so 128 clients shrink .bss under Limine");
 
 struct nv_prime_priv {
   uint32_t in_use;
@@ -347,6 +367,8 @@ static volatile uint64_t g_stat_mw_sw = 0;
 static volatile uint64_t g_stat_vmb_2m = 0;
 static volatile uint64_t g_stat_vmb_64k = 0;
 static volatile uint64_t g_stat_vmb_4k = 0;
+static volatile uint64_t g_stat_vmb_sync_drains = 0;
+static volatile uint64_t g_stat_vmb_sync_drain_to = 0;
 static volatile uint64_t g_stat_exec_bigp = 0;
 static volatile uint32_t g_stat_exec_maxp = 0;
 static volatile uint64_t g_stat_l2g_bytes = 0;
@@ -356,6 +378,147 @@ static volatile uint64_t g_stat_prime_gart_mmap = 0;
 static volatile uint32_t g_gart_contig_skip = 0;
 static volatile uint64_t g_ioctl_cnt[NV_DRM_STAT_CATS];
 static volatile uint64_t g_ioctl_ns[NV_DRM_STAT_CATS];
+
+struct nv_vmb_hist_entry {
+  uint64_t seq;
+  uint64_t exec_seq;
+  uint64_t addr;
+  uint64_t range;
+  uint32_t handle;
+  uint32_t op_flags;
+  uint16_t client_idx; /* 1-based slot index into g_clients[] */
+  uint8_t  op;
+  uint8_t  vmb_flags;
+  uint8_t  wait_cnt;
+  uint8_t  sig_cnt;
+  int16_t  rc;
+};
+
+static struct nv_vmb_hist_entry g_vmb_hist[NV_DRM_VMB_HIST_SIZE];
+static volatile uint64_t g_vmb_hist_seq = 0;
+
+static inline uint16_t drm_client_slot_id(const struct nv_drm_client *c) {
+  if (!c || c < g_clients || c >= g_clients + NV_DRM_CLIENT_MAX)
+    return 0U;
+  return (uint16_t)((uint32_t)(c - g_clients) + 1U);
+}
+
+static inline uint16_t drm_vmm_to_client_id(const struct nv_vmm *vmm) {
+  if (!vmm)
+    return 0U;
+  for (uint32_t i = 0; i < NV_DRM_CLIENT_MAX; i++) {
+    if (&g_clients[i].vmm == vmm)
+      return (uint16_t)(i + 1U);
+  }
+  return 0U;
+}
+
+static void vmb_hist_record(uint16_t client_idx,
+                            const struct nv_drm_nouveau_vm_bind *vb,
+                            const struct nv_drm_nouveau_vm_bind_op *op,
+                            int rc) {
+  uint64_t seq = __atomic_add_fetch(&g_vmb_hist_seq, 1ULL, __ATOMIC_RELAXED);
+  struct nv_vmb_hist_entry *e =
+      &g_vmb_hist[(seq - 1ULL) & NV_DRM_VMB_HIST_MASK];
+  e->exec_seq = __atomic_load_n(&g_stat_exec, __ATOMIC_RELAXED);
+  e->addr = op->addr;
+  e->range = op->range;
+  e->handle = op->handle;
+  e->op_flags = op->flags;
+  e->client_idx = client_idx;
+  e->op = (uint8_t)op->op;
+  e->vmb_flags = (uint8_t)(vb->flags & 0xFFU);
+  e->wait_cnt = (uint8_t)(vb->wait_count > 0xFFU ? 0xFFU : vb->wait_count);
+  e->sig_cnt = (uint8_t)(vb->sig_count > 0xFFU ? 0xFFU : vb->sig_count);
+  e->rc = (int16_t)rc;
+  __atomic_store_n(&e->seq, seq, __ATOMIC_RELEASE);
+}
+
+static int vmb_hist_overlaps(const struct nv_vmb_hist_entry *e,
+                             uint64_t win_lo, uint64_t win_hi) {
+  if (e->range == 0ULL)
+    return 0;
+  uint64_t end = e->addr + e->range;
+  if (end < e->addr)
+    return 0;
+  return (e->addr < win_hi && end > win_lo) ? 1 : 0;
+}
+
+static void vmb_hist_print_entry(const char *tag,
+                                 const struct nv_vmb_hist_entry *e,
+                                 uint64_t fault_va) {
+  int exact = (e->range > 0ULL && fault_va >= e->addr &&
+               fault_va < e->addr + e->range);
+  uart_puts("[NV VMB] "); uart_puts(tag);
+  if (exact) uart_puts(" [HIT]");
+  uart_puts(" #"); uart_print_hex(e->seq);
+  uart_puts(" ex="); uart_print_hex(e->exec_seq);
+  uart_puts(" c="); print_int((int)e->client_idx);
+  uart_puts(e->op == NV_DRM_NOUVEAU_VM_BIND_OP_UNMAP ? " UNMAP" : " MAP");
+  if (e->op_flags & NV_DRM_NOUVEAU_VM_BIND_SPARSE)
+    uart_puts("|SP");
+  uart_puts(" va="); uart_print_hex(e->addr);
+  uart_puts(" len="); uart_print_hex(e->range);
+  uart_puts(" h="); print_int((int)e->handle);
+  uart_puts(" vf="); uart_print_hex(e->vmb_flags);
+  uart_puts(" w/s="); print_int((int)e->wait_cnt);
+  uart_puts("/"); print_int((int)e->sig_cnt);
+  uart_puts(" rc="); print_int((int)e->rc);
+  uart_puts("\n");
+}
+
+/*
+ * Dump recent VM_BIND operations for the client VMM identified by pointer
+ * equality (never dereferencing `vmm`) around `fault_va` (+-2 MiB) plus the
+ * most recent client operations. Safe to call outside all locks on MMU fault.
+ */
+void nv_drm_dump_vmb_history(const struct nv_vmm *vmm, uint64_t fault_va) {
+  uint16_t cid = drm_vmm_to_client_id(vmm);
+  uint64_t head = __atomic_load_n(&g_vmb_hist_seq, __ATOMIC_ACQUIRE);
+  uart_puts("[NV VMB] hist head="); uart_print_hex(head);
+  uart_puts(" c="); print_int((int)cid);
+  uart_puts(" drains="); print_int((int)__atomic_load_n(&g_stat_vmb_sync_drains, __ATOMIC_RELAXED));
+  uart_puts(" to="); print_int((int)__atomic_load_n(&g_stat_vmb_sync_drain_to, __ATOMIC_RELAXED));
+  uart_puts("\n");
+  if (head == 0ULL)
+    return;
+
+  uint64_t win_lo = (fault_va > NV_DRM_VMB_FAULT_WIN)
+                        ? (fault_va - NV_DRM_VMB_FAULT_WIN) : 0ULL;
+  uint64_t win_hi = (fault_va <= ~0ULL - NV_DRM_VMB_FAULT_WIN)
+                        ? (fault_va + NV_DRM_VMB_FAULT_WIN) : ~0ULL;
+  uint64_t start = (head > NV_DRM_VMB_HIST_SIZE)
+                       ? (head - NV_DRM_VMB_HIST_SIZE + 1ULL) : 1ULL;
+
+  struct nv_vmb_hist_entry hits[NV_DRM_VMB_DUMP_HITS];
+  uint32_t nhits = 0U;
+  struct nv_vmb_hist_entry tail[NV_DRM_VMB_DUMP_TAIL];
+  uint32_t ntail = 0U;
+
+  for (uint64_t s = head; s >= start; s--) {
+    const struct nv_vmb_hist_entry *src =
+        &g_vmb_hist[(s - 1ULL) & NV_DRM_VMB_HIST_MASK];
+    uint64_t got = __atomic_load_n(&src->seq, __ATOMIC_ACQUIRE);
+    if (got != s)
+      continue;
+    struct nv_vmb_hist_entry snap = *src;
+    if (cid != 0U && snap.client_idx != cid)
+      continue;
+    if (nhits < NV_DRM_VMB_DUMP_HITS && vmb_hist_overlaps(&snap, win_lo, win_hi))
+      hits[nhits++] = snap;
+    if (ntail < NV_DRM_VMB_DUMP_TAIL)
+      tail[ntail++] = snap;
+    if (nhits >= NV_DRM_VMB_DUMP_HITS && ntail >= NV_DRM_VMB_DUMP_TAIL)
+      break;
+    if (s == 1ULL)
+      break;
+  }
+
+  for (uint32_t i = nhits; i > 0U; i--)
+    vmb_hist_print_entry("near", &hits[i - 1U], fault_va);
+  for (uint32_t i = ntail; i > 0U; i--)
+    vmb_hist_print_entry("last", &tail[i - 1U], fault_va);
+}
 
 static void bo_get_locked(uint32_t bo_idx) {
   if (bo_idx > 0 && bo_idx < NV_DRM_BO_POOL_MAX && g_bos[bo_idx].in_use)
@@ -394,11 +557,24 @@ static void bo_put_unlocked(uint32_t bo_idx) {
   }
 }
 
+static inline uint16_t *client_gem_page_ptr_locked(const struct nv_drm_client *c,
+                                                   uint32_t page) {
+  if (!c || page >= NV_DRM_GEM_DIR_PAGES || !c->gem_pages[page])
+    return 0;
+  return (uint16_t *)phys_to_virt(c->gem_pages[page]);
+}
+
+static inline uint16_t client_gem_get_locked(const struct nv_drm_client *c,
+                                             uint32_t idx) {
+  uint16_t *pg = client_gem_page_ptr_locked(c, idx >> NV_DRM_GEM_PAGE_SHIFT);
+  return pg ? pg[idx & NV_DRM_GEM_PAGE_MASK] : 0u;
+}
+
 static uint32_t client_lookup_bo(struct nv_drm_client *c, uint32_t handle) {
   if (!c || handle == 0 || handle > NV_DRM_GEM_MAX)
     return 0;
   uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
-  uint32_t idx = c->gem_handles[handle - 1];
+  uint32_t idx = client_gem_get_locked(c, handle - 1u);
   if (idx && idx < NV_DRM_BO_POOL_MAX && g_bos[idx].in_use)
     bo_get_locked(idx);
   else
@@ -409,22 +585,69 @@ static uint32_t client_lookup_bo(struct nv_drm_client *c, uint32_t handle) {
 
 static int client_install_bo(struct nv_drm_client *c, uint32_t bo_idx,
                              uint32_t *handle_out) {
-  uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
-  uint32_t start = c->gem_hint % NV_DRM_GEM_MAX;
-  for (uint32_t n = 0; n < NV_DRM_GEM_MAX; n++) {
-    uint32_t i = (start + n) % NV_DRM_GEM_MAX;
-    if (c->gem_handles[i] == 0) {
-      c->gem_handles[i] = (uint16_t)bo_idx;
+  for (uint32_t attempt = 0; attempt <= NV_DRM_GEM_DIR_PAGES; attempt++) {
+    uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+    if (!c->in_use) {
+      spinlock_release_irqrestore(&g_drm_lock, fl);
+      return -EBADF;
+    }
+    uint32_t start = c->gem_hint % NV_DRM_GEM_MAX;
+    int need_page = -1;
+    for (uint32_t n = 0; n < NV_DRM_GEM_MAX; ) {
+      uint32_t i = (start + n) % NV_DRM_GEM_MAX;
+      uint32_t p = i >> NV_DRM_GEM_PAGE_SHIFT;
+      uint32_t off = i & NV_DRM_GEM_PAGE_MASK;
+      uint16_t *pg = client_gem_page_ptr_locked(c, p);
+      if (!pg) {
+        if (need_page < 0)
+          need_page = (int)p;
+        n += NV_DRM_GEM_PER_PAGE - off;
+        continue;
+      }
+      if (pg[off] == 0u) {
+        pg[off] = (uint16_t)bo_idx;
+        c->gem_hint = (i + 1u) % NV_DRM_GEM_MAX;
+        if (i + 1u > c->gem_max_used)
+          c->gem_max_used = i + 1u;
+        bo_get_locked(bo_idx);
+        *handle_out = i + 1u;
+        spinlock_release_irqrestore(&g_drm_lock, fl);
+        return 0;
+      }
+      n++;
+    }
+    spinlock_release_irqrestore(&g_drm_lock, fl);
+
+    if (need_page < 0)
+      break;
+
+    /* Allocate the new 4 KiB GEM handle page outside g_drm_lock. */
+    uint64_t new_pa = frame_alloc_zeroed();
+    if (!new_pa)
+      return -ENOMEM;
+
+    fl = spinlock_acquire_irqsave(&g_drm_lock);
+    if (!c->in_use) {
+      spinlock_release_irqrestore(&g_drm_lock, fl);
+      frame_free(new_pa);
+      return -EBADF;
+    }
+    if (c->gem_pages[need_page] == 0ULL) {
+      c->gem_pages[need_page] = new_pa;
+      uint32_t i = (uint32_t)need_page << NV_DRM_GEM_PAGE_SHIFT;
+      uint16_t *pg = (uint16_t *)phys_to_virt(new_pa);
+      pg[0] = (uint16_t)bo_idx;
       c->gem_hint = (i + 1u) % NV_DRM_GEM_MAX;
       if (i + 1u > c->gem_max_used)
         c->gem_max_used = i + 1u;
       bo_get_locked(bo_idx);
-      *handle_out = i + 1;
+      *handle_out = i + 1u;
       spinlock_release_irqrestore(&g_drm_lock, fl);
       return 0;
     }
+    spinlock_release_irqrestore(&g_drm_lock, fl);
+    frame_free(new_pa);
   }
-  spinlock_release_irqrestore(&g_drm_lock, fl);
   {
     static uint32_t gem_full_cnt = 0;
     if (gem_full_cnt++ < NV_DRM_LOG_LIMIT_BRIEF) {
@@ -549,8 +772,11 @@ int nv_drm_open_node(struct file *f, int kind, uint32_t open_flags) {
   spinlock_release_irqrestore(&g_drm_lock, fl);
   if (slot < 0) {
     static uint32_t cli_oom = 0;
-    if (cli_oom++ < NV_DRM_LOG_LIMIT_BRIEF)
-      uart_puts("[NV DRM] open_node FAIL: g_clients full (-ENOSPC)\n");
+    if (cli_oom++ < NV_DRM_LOG_LIMIT_BRIEF) {
+      uart_puts("[NV DRM] open_node FAIL: g_clients full (max=");
+      print_int((int)NV_DRM_CLIENT_MAX);
+      uart_puts(", -ENOSPC)\n");
+    }
     return -ENOSPC;
   }
 
@@ -599,12 +825,25 @@ void nv_drm_release_priv(int kind, void *priv) {
   }
   uint32_t gem_lim = c->gem_max_used;
   if (gem_lim > NV_DRM_GEM_MAX) gem_lim = NV_DRM_GEM_MAX;
-  for (uint32_t i = 0; i < gem_lim; i++) {
-    if (c->gem_handles[i]) {
-      uint32_t bo_idx = c->gem_handles[i];
-      c->gem_handles[i] = 0;
-      bo_put_unlocked(bo_idx);
+  for (uint32_t p = 0; p < NV_DRM_GEM_DIR_PAGES; p++) {
+    uint64_t pa = c->gem_pages[p];
+    if (!pa)
+      continue;
+    uint32_t base = p << NV_DRM_GEM_PAGE_SHIFT;
+    if (base < gem_lim) {
+      uint32_t end = gem_lim - base;
+      if (end > NV_DRM_GEM_PER_PAGE) end = NV_DRM_GEM_PER_PAGE;
+      uint16_t *pg = (uint16_t *)phys_to_virt(pa);
+      for (uint32_t j = 0; j < end; j++) {
+        if (pg[j]) {
+          uint32_t bo_idx = pg[j];
+          pg[j] = 0;
+          bo_put_unlocked(bo_idx);
+        }
+      }
     }
+    c->gem_pages[p] = 0;
+    frame_free(pa);
   }
   if (c->vm_initialized) {
     nv_chan_unbind_vmm(&c->vmm);
@@ -824,21 +1063,21 @@ static int handle_nouveau_getparam(struct process *p, uint64_t arg) {
   case NV_NOUVEAU_GETPARAM_CHIPSET_ID:    gp.value = hw->chipset ? hw->chipset : (uint64_t)NV_DRM_DEFAULT_CHIPSET_ID; break;
   case NV_NOUVEAU_GETPARAM_VM_VRAM_BASE:  gp.value = 0ULL; break;
   case NV_NOUVEAU_GETPARAM_GRAPH_UNITS: {
-    uint64_t gpc = hw->gpc_count ? hw->gpc_count : NV_DRM_DEFAULT_GPC_COUNT;
-    uint64_t tpc = hw->tpc_count ? hw->tpc_count : NV_DRM_DEFAULT_TPC_COUNT;
-    gp.value = (tpc << NV_DRM_GRAPH_UNITS_TPC_SHIFT) | (gpc & NV_DRM_GRAPH_UNITS_GPC_MASK);
-    break;
-  }
+      uint64_t gpc = hw->gpc_count ? hw->gpc_count : NV_DRM_DEFAULT_GPC_COUNT;
+      uint64_t tpc = hw->tpc_count ? hw->tpc_count : NV_DRM_DEFAULT_TPC_COUNT;
+      gp.value = (tpc << NV_DRM_GRAPH_UNITS_TPC_SHIFT) | (gpc & NV_DRM_GRAPH_UNITS_GPC_MASK);
+      break;
+    }
   case NV_NOUVEAU_GETPARAM_PTIMER_TIME:   gp.value = nv_ptimer_read(); break;
   case NV_NOUVEAU_GETPARAM_HAS_BO_USAGE:  gp.value = 1ULL; break;
   case NV_NOUVEAU_GETPARAM_HAS_PAGEFLIP:  gp.value = 1ULL; break;
   case NV_NOUVEAU_GETPARAM_EXEC_PUSH_MAX: gp.value = (uint64_t)NV_DRM_MAX_EXEC_PUSHES; break;
   case NV_NOUVEAU_GETPARAM_VRAM_BAR_SIZE: gp.value = nv_bar1_managed_bytes(); break;
   case NV_NOUVEAU_GETPARAM_VRAM_USED: {
-    uint64_t u = nv_vram_used_bytes();
-    gp.value = u ? u : NV_DRM_MIN_VRAM_USED_REPORT;
-    break;
-  }
+      uint64_t u = nv_vram_used_bytes();
+      gp.value = u ? u : NV_DRM_MIN_VRAM_USED_REPORT;
+      break;
+    }
   case NV_NOUVEAU_GETPARAM_HAS_VMA_TILEMODE: gp.value = 1ULL; break;
   default: return -EINVAL;
   }
@@ -903,6 +1142,9 @@ static int handle_gem_new(struct process *p, struct nv_drm_client *c, uint64_t a
   }
   uint64_t size = (req.info.size + align - 1ULL) & ~(align - 1ULL);
   uint64_t gart_size = (req.info.size + base_align - 1ULL) & ~(base_align - 1ULL);
+  if (size < req.info.size || gart_size < req.info.size ||
+      (vram_fb_align && vram_fb_size < req.info.size))
+    return -EINVAL;
 
   uint32_t bo_idx = 0;
   uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
@@ -1037,11 +1279,25 @@ static int handle_gem_close(struct process *p, struct nv_drm_client *c, uint64_t
   if (gc.handle == 0 || gc.handle > NV_DRM_GEM_MAX)
     return -EINVAL;
   uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
-  uint32_t bo_idx = c->gem_handles[gc.handle - 1];
-  c->gem_handles[gc.handle - 1] = 0;
+  uint32_t bo_idx = 0;
+  uint32_t idx = gc.handle - 1u;
+  uint16_t *pg = client_gem_page_ptr_locked(c, idx >> NV_DRM_GEM_PAGE_SHIFT);
+  if (pg) {
+    bo_idx = pg[idx & NV_DRM_GEM_PAGE_MASK];
+    pg[idx & NV_DRM_GEM_PAGE_MASK] = 0;
+  }
   if (gc.handle == c->gem_max_used) {
-    while (c->gem_max_used > 0u && c->gem_handles[c->gem_max_used - 1u] == 0u)
+    while (c->gem_max_used > 0u) {
+      uint32_t last = c->gem_max_used - 1u;
+      uint32_t p = last >> NV_DRM_GEM_PAGE_SHIFT;
+      if (!c->gem_pages[p]) {
+        c->gem_max_used = p << NV_DRM_GEM_PAGE_SHIFT;
+        continue;
+      }
+      if (client_gem_get_locked(c, last) != 0u)
+        break;
       c->gem_max_used--;
+    }
   }
   spinlock_release_irqrestore(&g_drm_lock, fl);
   if (!bo_idx) return -ENOENT;
@@ -1197,6 +1453,86 @@ static int vm_bind_map_bo_chunked(struct nv_drm_client *c, uint64_t va,
   return 0;
 }
 
+/*
+ * Drain all busy GPU channels on client `c` before executing a synchronous
+ * VM_BIND(OP_UNMAP) (RUN_ASYNC == 0, wait_count == 0, sig_count == 0).
+ *
+ * Deadlock-free invariant:
+ *   - handle_exec() never emits GPU HW waits for unsubmitted/future work.
+ *   - sig_count == 0 ensures no GPU channel awaits this VM_BIND.
+ *   - vkQueueBindSparse always sets RUN_ASYNC and bypasses this path.
+ *   - Synchronous OP_MAP (no OP_UNMAP in vb->op_ptr) returns immediately.
+ *   - Bounded NV_DRM_SYNC_UNMAP_DRAIN_US (2 s) guarantees teardown after an
+ *     Xid 31 fault proceeds cleanly rather than hanging indefinitely.
+ */
+static int vm_bind_drain_sync_unmap(struct process *p, struct nv_drm_client *c,
+                                    const struct nv_drm_nouveau_vm_bind *vb) {
+  uint32_t slots[NV_DRM_CHAN_MAX];
+  uint64_t seqs[NV_DRM_CHAN_MAX];
+  uint32_t n = 0U;
+  for (uint32_t i = 0; i < NV_DRM_CHAN_MAX; i++) {
+    struct nv_channel *ch = __atomic_load_n(&c->chans[i], __ATOMIC_ACQUIRE);
+    if (!ch)
+      continue;
+    uint32_t sl = 0U;
+    uint64_t sq = 0ULL;
+    if (nv_chan_get_done_sem(ch, &sl, &sq) == 0 && sl != 0U && sq != 0ULL &&
+        nv_sync_read_sem(sl) < sq) {
+      slots[n] = sl;
+      seqs[n] = sq;
+      n++;
+    }
+  }
+  if (n == 0U) {
+    (void)nv_sync_wait_sems_parked(p, 0, 0, 0U, 0ULL);
+    return 0;
+  }
+
+  int has_unmap = 0;
+  uint32_t scanned = 0U;
+  while (scanned < vb->op_count && !has_unmap) {
+    uint32_t batch = vb->op_count - scanned;
+    if (batch > NV_DRM_MAX_VM_BIND_OPS)
+      batch = NV_DRM_MAX_VM_BIND_OPS;
+    struct nv_drm_nouveau_vm_bind_op ops[NV_DRM_MAX_VM_BIND_OPS];
+    if (vm_user_read(p, vb->op_ptr + (uint64_t)scanned * sizeof(ops[0]),
+                     ops, (int)(batch * sizeof(ops[0]))) != 0)
+      return -EFAULT;
+    for (uint32_t i = 0; i < batch; i++) {
+      if (ops[i].op == NV_DRM_NOUVEAU_VM_BIND_OP_UNMAP) {
+        has_unmap = 1;
+        break;
+      }
+    }
+    scanned += batch;
+  }
+  if (!has_unmap)
+    return 0;
+
+  int wrc = nv_sync_wait_sems_parked(p, slots, seqs, n, NV_DRM_SYNC_UNMAP_DRAIN_US);
+  if (wrc == NV_DRM_PARKED)
+    return NV_DRM_PARKED;
+  if (wrc == 0) {
+    __atomic_add_fetch(&g_stat_vmb_sync_drains, 1ULL, __ATOMIC_RELAXED);
+    return 0;
+  }
+  if (wrc == -ETIME) {
+    __atomic_add_fetch(&g_stat_vmb_sync_drain_to, 1ULL, __ATOMIC_RELAXED);
+    static uint32_t drain_to_warns = 0U;
+    if (drain_to_warns++ < NV_DRM_LOG_LIMIT_BRIEF) {
+      int pid = p ? process_group(p)->pid : 0;
+      uart_puts("[NV DRM] sync UNMAP drain timeout pid="); print_int(pid);
+      uart_puts(" nch="); print_int((int)n);
+      uart_puts(" slot0="); print_int((int)slots[0]);
+      uart_puts(" cur=0x"); uart_print_hex(nv_sync_read_sem(slots[0]));
+      uart_puts(" tgt=0x"); uart_print_hex(seqs[0]);
+      uart_puts("\n");
+    }
+    return 0;
+  }
+  return wrc;
+}
+
 static int handle_vm_bind(struct process *p, struct nv_drm_client *c, uint64_t arg) {
   struct nv_drm_nouveau_vm_bind vb;
   if (vm_user_read(p, arg, &vb, sizeof(vb)) != 0)
@@ -1210,6 +1546,15 @@ static int handle_vm_bind(struct process *p, struct nv_drm_client *c, uint64_t a
   int rc = wait_sync_array(p, c, vb.wait_ptr, vb.wait_count);
   if (rc != 0) return rc;
 
+  /* Serialize synchronous OP_UNMAP against active GPU channels before clearing PTEs. */
+  if (!(vb.flags & NV_DRM_NOUVEAU_VM_BIND_RUN_ASYNC) &&
+      vb.wait_count == 0U && vb.sig_count == 0U && vb.op_count > 0U) {
+    int drc = vm_bind_drain_sync_unmap(p, c, &vb);
+    if (drc != 0)
+      return drc;
+  }
+
+  uint16_t cid = drm_client_slot_id(c);
   uint32_t done = 0;
   int touched = 0;
   while (done < vb.op_count) {
@@ -1222,8 +1567,11 @@ static int handle_vm_bind(struct process *p, struct nv_drm_client *c, uint64_t a
 
     for (uint32_t i = 0; i < batch; i++) {
       const struct nv_drm_nouveau_vm_bind_op *op = &ops[i];
-      if ((op->addr & NV_DRM_PAGE_4K_MASK) || (op->range & NV_DRM_PAGE_4K_MASK) || op->range == 0)
+      if ((op->addr & NV_DRM_PAGE_4K_MASK) || (op->range & NV_DRM_PAGE_4K_MASK) ||
+          op->range == 0 || op->addr + op->range < op->addr) {
+        vmb_hist_record(cid, &vb, op, -EINVAL);
         return -EINVAL;
+      }
       if (op->op == NV_DRM_NOUVEAU_VM_BIND_OP_MAP &&
           (op->addr >> NV_DRM_GPU_VA_BITS) != 0) {
         static uint32_t vb_hi_warn = 0;
@@ -1233,30 +1581,65 @@ static int handle_vm_bind(struct process *p, struct nv_drm_client *c, uint64_t a
           uart_puts("\n");
         }
       }
+      uint64_t op_end = op->addr + op->range;
+      uint64_t sem_va_end =
+          NV_SYNC_SEM_GPU_VA + (uint64_t)NV_SYNC_SEM_SLOTS * sizeof(uint64_t);
+      if ((op->addr < NV_CHAN_RESERVE_VA + NV_CHAN_RESERVE_BYTES &&
+           op_end > NV_CHAN_RESERVE_VA) ||
+          (op->addr < sem_va_end && op_end > NV_SYNC_SEM_GPU_VA)) {
+        static uint32_t vb_rsvd_warn = 0;
+        if (vb_rsvd_warn++ < NV_DRM_LOG_LIMIT_BRIEF) {
+          uart_puts("[NV DRM] WARN VM_BIND overlaps kernel VA! op=");
+          print_int((int)op->op);
+          uart_puts(" va=0x"); uart_print_hex(op->addr);
+          uart_puts(" len=0x"); uart_print_hex(op->range);
+          uart_puts("\n");
+        }
+      }
       if (op->op == NV_DRM_NOUVEAU_VM_BIND_OP_UNMAP) {
-        rc = nv_mmu_unmap_range(&c->vmm, op->addr, op->range);
+        if (op->flags & NV_DRM_NOUVEAU_VM_BIND_SPARSE)
+          rc = nv_mmu_sparse_region_unmap(&c->vmm, op->addr, op->range);
+        else
+          rc = nv_mmu_unmap_preserve_sparse(&c->vmm, op->addr, op->range);
+        vmb_hist_record(cid, &vb, op, rc);
         if (rc != 0) return rc;
         touched = 1;
       } else if (op->op == NV_DRM_NOUVEAU_VM_BIND_OP_MAP) {
-        if ((op->flags & NV_DRM_NOUVEAU_VM_BIND_SPARSE) || op->handle == 0) {
+        if (op->flags & NV_DRM_NOUVEAU_VM_BIND_SPARSE) {
+          rc = nv_mmu_sparse_region_map(&c->vmm, op->addr, op->range);
+          vmb_hist_record(cid, &vb, op, rc);
+          if (rc != 0) return rc;
+          touched = 1;
+          continue;
+        }
+        if (op->handle == 0) {
           rc = nv_mmu_map_sparse(&c->vmm, op->addr, op->range);
+          vmb_hist_record(cid, &vb, op, rc);
           if (rc != 0) return rc;
           touched = 1;
           continue;
         }
         uint32_t bo_idx = client_lookup_bo(c, op->handle);
-        if (!bo_idx) return -ENOENT;
+        if (!bo_idx) {
+          vmb_hist_record(cid, &vb, op, -ENOENT);
+          return -ENOENT;
+        }
         struct nv_gem_bo *bo = &g_bos[bo_idx];
-        if (op->bo_offset > bo->size || op->range > bo->size - op->bo_offset) {
+        if ((op->bo_offset & NV_DRM_PAGE_4K_MASK) || op->bo_offset > bo->size ||
+            op->range > bo->size - op->bo_offset) {
           bo_put_unlocked(bo_idx);
+          vmb_hist_record(cid, &vb, op, -EINVAL);
           return -EINVAL;
         }
-        uint8_t kind = (uint8_t)(op->flags & NV_DRM_VM_BIND_KIND_MASK);
+        uint8_t raw_kind = (uint8_t)(op->flags & NV_DRM_VM_BIND_KIND_MASK);
+        uint8_t kind = nv_mmu_sanitize_kind(raw_kind, bo->vram_phys != 0);
         rc = vm_bind_map_bo_chunked(c, op->addr, op->bo_offset, op->range, bo, kind);
         bo_put_unlocked(bo_idx);
+        vmb_hist_record(cid, &vb, op, rc);
         if (rc != 0) return rc;
         touched = 1;
       } else {
+        vmb_hist_record(cid, &vb, op, -EINVAL);
         return -EINVAL;
       }
     }
@@ -1309,7 +1692,7 @@ static int handle_channel_alloc(struct process *p, struct nv_drm_client *c,
     return rc;
   }
 
-  c->chans[cslot] = ch;
+  __atomic_store_n(&c->chans[cslot], ch, __ATOMIC_RELEASE);
   req.channel = cslot + 1;
   req.pushbuf_domains = NV_NOUVEAU_GEM_DOMAIN_VRAM | NV_NOUVEAU_GEM_DOMAIN_GART;
   const struct nv_hw_info *hw = nv_get_hw_info();
@@ -1336,7 +1719,8 @@ static int handle_channel_free(struct process *p, struct nv_drm_client *c,
     if (c->nvif[i].in_use && c->nvif[i].chan_slot == (req.channel - 1))
       c->nvif[i].chan_slot = -1;
   }
-  c->chans[req.channel - 1] = 0;
+  __atomic_store_n(&c->chans[req.channel - 1], (struct nv_channel *)0,
+                   __ATOMIC_RELEASE);
   nv_chan_destroy(ch);
   return 0;
 }
@@ -1392,6 +1776,8 @@ static void drm_log_telemetry_window(void) {
   uart_puts(" vmb_2m="); print_int((int)__atomic_load_n(&g_stat_vmb_2m, __ATOMIC_RELAXED));
   uart_puts(" vmb_64k="); print_int((int)__atomic_load_n(&g_stat_vmb_64k, __ATOMIC_RELAXED));
   uart_puts(" vmb_4k="); print_int((int)__atomic_load_n(&g_stat_vmb_4k, __ATOMIC_RELAXED));
+  uart_puts(" vmb_dr="); print_int((int)__atomic_load_n(&g_stat_vmb_sync_drains, __ATOMIC_RELAXED));
+  uart_puts("/"); print_int((int)__atomic_load_n(&g_stat_vmb_sync_drain_to, __ATOMIC_RELAXED));
   uart_puts(" msi="); print_int((int)nv_sync_irq_count());
   uart_puts(" maxp="); print_int((int)maxp);
   uart_puts(" bigp="); print_int((int)__atomic_load_n(&g_stat_exec_bigp, __ATOMIC_RELAXED));
@@ -1438,6 +1824,11 @@ static void drm_log_telemetry_window(void) {
   uart_puts("/"); print_int((int)__atomic_load_n(&g_stat_prime_gart_mmap, __ATOMIC_RELAXED));
   uart_puts(" sgart="); print_int((int)__atomic_load_n(&g_stat_share_gart, __ATOMIC_RELAXED));
   uart_puts("\n");
+
+  /* Drain pending GSP async events (MMU fault / RC / NOCAT / RUSD) so msgq
+   * never stalls and fault diagnostics surface promptly without polling locks. */
+  if (nv_gsp_has_pending_events())
+    nv_gsp_drain_events();
 }
 
 /*
@@ -1497,6 +1888,7 @@ static int handle_exec(struct process *p, struct nv_drm_client *c, uint64_t arg)
       }
       if (nv_sync_get_wait_sems_batch(c->syncobjs, wh, wp, ex.wait_count,
                                       hw_wait_vas, hw_wait_vals,
+                                      NV_CHAN_MAX_HW_WAITS,
                                       &hw_wait_cnt, &all_hw) != 0)
         all_hw = 0;
     }
@@ -2021,117 +2413,117 @@ static int handle_syncobj_dispatch(struct process *p, struct nv_drm_client *c,
                                    uint32_t nr, uint32_t ioc_sz, uint64_t arg) {
   switch (nr) {
   case NV_DRM_NR_SYNCOBJ_CREATE: {
-    struct nv_drm_syncobj_create sc = {0};
-    uint32_t cp = ioc_sz < sizeof(sc) ? ioc_sz : (uint32_t)sizeof(sc);
-    if (vm_user_read(p, arg, &sc, (int)cp) != 0) return -EFAULT;
-    int rc = nv_sync_ioctl_create(c->syncobjs, sc.flags, &sc.handle);
-    if (rc != 0) return rc;
-    return vm_kwrite(p, arg, &sc, (int)cp) == 0 ? 0 : -EFAULT;
-  }
-  case NV_DRM_NR_SYNCOBJ_DESTROY: {
-    struct nv_drm_syncobj_destroy sd = {0};
-    uint32_t cp = ioc_sz < sizeof(sd) ? ioc_sz : (uint32_t)sizeof(sd);
-    if (vm_user_read(p, arg, &sd, (int)cp) != 0) return -EFAULT;
-    return nv_sync_ioctl_destroy(c->syncobjs, sd.handle);
-  }
-  case NV_DRM_NR_SYNCOBJ_HANDLE_TO_FD: {
-    struct nv_drm_syncobj_handle sh = {0};
-    uint32_t cp = ioc_sz < sizeof(sh) ? ioc_sz : (uint32_t)sizeof(sh);
-    if (vm_user_read(p, arg, &sh, (int)cp) != 0) return -EFAULT;
-    int rc = nv_sync_ioctl_handle_to_fd(p, c->syncobjs, sh.handle, sh.flags,
-                                        sh.point, &sh.fd);
-    if (rc != 0) return rc;
-    return vm_kwrite(p, arg, &sh, (int)cp) == 0 ? 0 : -EFAULT;
-  }
-  case NV_DRM_NR_SYNCOBJ_FD_TO_HANDLE: {
-    struct nv_drm_syncobj_handle sh = {0};
-    uint32_t cp = ioc_sz < sizeof(sh) ? ioc_sz : (uint32_t)sizeof(sh);
-    if (vm_user_read(p, arg, &sh, (int)cp) != 0) return -EFAULT;
-    int rc = nv_sync_ioctl_fd_to_handle(p, c->syncobjs, sh.fd, sh.flags,
-                                        sh.point, &sh.handle);
-    if (rc != 0) return rc;
-    return vm_kwrite(p, arg, &sh, (int)cp) == 0 ? 0 : -EFAULT;
-  }
-  case NV_DRM_NR_SYNCOBJ_WAIT: {
-    struct nv_drm_syncobj_wait sw = {0};
-    uint32_t cp = ioc_sz < sizeof(sw) ? ioc_sz : (uint32_t)sizeof(sw);
-    if (vm_user_read(p, arg, &sw, (int)cp) != 0) return -EFAULT;
-    if (sw.count_handles > NV_DRM_MAX_IOCTL_SYNCS) return -EINVAL;
-    uint32_t hs[NV_DRM_MAX_IOCTL_SYNCS];
-    if (sw.count_handles &&
-        vm_user_read(p, sw.handles, hs, (int)(sw.count_handles * sizeof(hs[0]))) != 0)
-      return -EFAULT;
-    int rc = nv_sync_ioctl_wait(p, c->syncobjs, hs, 0, sw.count_handles,
-                                sw.timeout_nsec, sw.flags, 0, &sw.first_signaled);
-    if (rc != 0) return rc;
-    return vm_kwrite(p, arg, &sw, (int)cp) == 0 ? 0 : -EFAULT;
-  }
-  case NV_DRM_NR_SYNCOBJ_TIMELINE_WAIT: {
-    struct nv_drm_syncobj_timeline_wait sw = {0};
-    uint32_t cp = ioc_sz < sizeof(sw) ? ioc_sz : (uint32_t)sizeof(sw);
-    if (vm_user_read(p, arg, &sw, (int)cp) != 0) return -EFAULT;
-    if (sw.count_handles > NV_DRM_MAX_IOCTL_SYNCS) return -EINVAL;
-    uint32_t hs[NV_DRM_MAX_IOCTL_SYNCS];
-    uint64_t pts[NV_DRM_MAX_IOCTL_SYNCS];
-    if (sw.count_handles) {
-      if (vm_user_read(p, sw.handles, hs, (int)(sw.count_handles * sizeof(hs[0]))) != 0)
-        return -EFAULT;
-      if (sw.points &&
-          vm_user_read(p, sw.points, pts, (int)(sw.count_handles * sizeof(pts[0]))) != 0)
-        return -EFAULT;
-      if (!sw.points) drm_zero(pts, sw.count_handles * sizeof(pts[0]));
+      struct nv_drm_syncobj_create sc = {0};
+      uint32_t cp = ioc_sz < sizeof(sc) ? ioc_sz : (uint32_t)sizeof(sc);
+      if (vm_user_read(p, arg, &sc, (int)cp) != 0) return -EFAULT;
+      int rc = nv_sync_ioctl_create(c->syncobjs, sc.flags, &sc.handle);
+      if (rc != 0) return rc;
+      return vm_kwrite(p, arg, &sc, (int)cp) == 0 ? 0 : -EFAULT;
     }
-    int rc = nv_sync_ioctl_wait(p, c->syncobjs, hs, pts, sw.count_handles,
-                                sw.timeout_nsec, sw.flags, 1, &sw.first_signaled);
-    if (rc != 0) return rc;
-    return vm_kwrite(p, arg, &sw, (int)cp) == 0 ? 0 : -EFAULT;
-  }
+  case NV_DRM_NR_SYNCOBJ_DESTROY: {
+      struct nv_drm_syncobj_destroy sd = {0};
+      uint32_t cp = ioc_sz < sizeof(sd) ? ioc_sz : (uint32_t)sizeof(sd);
+      if (vm_user_read(p, arg, &sd, (int)cp) != 0) return -EFAULT;
+      return nv_sync_ioctl_destroy(c->syncobjs, sd.handle);
+    }
+  case NV_DRM_NR_SYNCOBJ_HANDLE_TO_FD: {
+      struct nv_drm_syncobj_handle sh = {0};
+      uint32_t cp = ioc_sz < sizeof(sh) ? ioc_sz : (uint32_t)sizeof(sh);
+      if (vm_user_read(p, arg, &sh, (int)cp) != 0) return -EFAULT;
+      int rc = nv_sync_ioctl_handle_to_fd(p, c->syncobjs, sh.handle, sh.flags,
+                                          sh.point, &sh.fd);
+      if (rc != 0) return rc;
+      return vm_kwrite(p, arg, &sh, (int)cp) == 0 ? 0 : -EFAULT;
+    }
+  case NV_DRM_NR_SYNCOBJ_FD_TO_HANDLE: {
+      struct nv_drm_syncobj_handle sh = {0};
+      uint32_t cp = ioc_sz < sizeof(sh) ? ioc_sz : (uint32_t)sizeof(sh);
+      if (vm_user_read(p, arg, &sh, (int)cp) != 0) return -EFAULT;
+      int rc = nv_sync_ioctl_fd_to_handle(p, c->syncobjs, sh.fd, sh.flags,
+                                          sh.point, &sh.handle);
+      if (rc != 0) return rc;
+      return vm_kwrite(p, arg, &sh, (int)cp) == 0 ? 0 : -EFAULT;
+    }
+  case NV_DRM_NR_SYNCOBJ_WAIT: {
+      struct nv_drm_syncobj_wait sw = {0};
+      uint32_t cp = ioc_sz < sizeof(sw) ? ioc_sz : (uint32_t)sizeof(sw);
+      if (vm_user_read(p, arg, &sw, (int)cp) != 0) return -EFAULT;
+      if (sw.count_handles > NV_DRM_MAX_IOCTL_SYNCS) return -EINVAL;
+      uint32_t hs[NV_DRM_MAX_IOCTL_SYNCS];
+      if (sw.count_handles &&
+          vm_user_read(p, sw.handles, hs, (int)(sw.count_handles * sizeof(hs[0]))) != 0)
+        return -EFAULT;
+      int rc = nv_sync_ioctl_wait(p, c->syncobjs, hs, 0, sw.count_handles,
+                                  sw.timeout_nsec, sw.flags, 0, &sw.first_signaled);
+      if (rc != 0) return rc;
+      return vm_kwrite(p, arg, &sw, (int)cp) == 0 ? 0 : -EFAULT;
+    }
+  case NV_DRM_NR_SYNCOBJ_TIMELINE_WAIT: {
+      struct nv_drm_syncobj_timeline_wait sw = {0};
+      uint32_t cp = ioc_sz < sizeof(sw) ? ioc_sz : (uint32_t)sizeof(sw);
+      if (vm_user_read(p, arg, &sw, (int)cp) != 0) return -EFAULT;
+      if (sw.count_handles > NV_DRM_MAX_IOCTL_SYNCS) return -EINVAL;
+      uint32_t hs[NV_DRM_MAX_IOCTL_SYNCS];
+      uint64_t pts[NV_DRM_MAX_IOCTL_SYNCS];
+      if (sw.count_handles) {
+        if (vm_user_read(p, sw.handles, hs, (int)(sw.count_handles * sizeof(hs[0]))) != 0)
+          return -EFAULT;
+        if (sw.points &&
+            vm_user_read(p, sw.points, pts, (int)(sw.count_handles * sizeof(pts[0]))) != 0)
+          return -EFAULT;
+        if (!sw.points) drm_zero(pts, sw.count_handles * sizeof(pts[0]));
+      }
+      int rc = nv_sync_ioctl_wait(p, c->syncobjs, hs, pts, sw.count_handles,
+                                  sw.timeout_nsec, sw.flags, 1, &sw.first_signaled);
+      if (rc != 0) return rc;
+      return vm_kwrite(p, arg, &sw, (int)cp) == 0 ? 0 : -EFAULT;
+    }
   case NV_DRM_NR_SYNCOBJ_RESET:
   case NV_DRM_NR_SYNCOBJ_SIGNAL: {
-    struct nv_drm_syncobj_array sa = {0};
-    uint32_t cp = ioc_sz < sizeof(sa) ? ioc_sz : (uint32_t)sizeof(sa);
-    if (vm_user_read(p, arg, &sa, (int)cp) != 0) return -EFAULT;
-    if (sa.count_handles > NV_DRM_MAX_IOCTL_SYNCS) return -EINVAL;
-    uint32_t hs[NV_DRM_MAX_IOCTL_SYNCS];
-    if (sa.count_handles &&
-        vm_user_read(p, sa.handles, hs, (int)(sa.count_handles * sizeof(hs[0]))) != 0)
-      return -EFAULT;
-    return (nr == NV_DRM_NR_SYNCOBJ_RESET)
-               ? nv_sync_ioctl_reset(c->syncobjs, hs, sa.count_handles)
-               : nv_sync_ioctl_signal(c->syncobjs, hs, 0, sa.count_handles);
-  }
+      struct nv_drm_syncobj_array sa = {0};
+      uint32_t cp = ioc_sz < sizeof(sa) ? ioc_sz : (uint32_t)sizeof(sa);
+      if (vm_user_read(p, arg, &sa, (int)cp) != 0) return -EFAULT;
+      if (sa.count_handles > NV_DRM_MAX_IOCTL_SYNCS) return -EINVAL;
+      uint32_t hs[NV_DRM_MAX_IOCTL_SYNCS];
+      if (sa.count_handles &&
+          vm_user_read(p, sa.handles, hs, (int)(sa.count_handles * sizeof(hs[0]))) != 0)
+        return -EFAULT;
+      return (nr == NV_DRM_NR_SYNCOBJ_RESET)
+                 ? nv_sync_ioctl_reset(c->syncobjs, hs, sa.count_handles)
+                 : nv_sync_ioctl_signal(c->syncobjs, hs, 0, sa.count_handles);
+    }
   case NV_DRM_NR_SYNCOBJ_TIMELINE_SIGNAL:
   case NV_DRM_NR_SYNCOBJ_QUERY: {
-    struct nv_drm_syncobj_timeline_array ta = {0};
-    uint32_t cp = ioc_sz < sizeof(ta) ? ioc_sz : (uint32_t)sizeof(ta);
-    if (vm_user_read(p, arg, &ta, (int)cp) != 0) return -EFAULT;
-    if (ta.count_handles > NV_DRM_MAX_IOCTL_SYNCS) return -EINVAL;
-    uint32_t hs[NV_DRM_MAX_IOCTL_SYNCS];
-    uint64_t pts[NV_DRM_MAX_IOCTL_SYNCS];
-    if (ta.count_handles) {
-      if (vm_user_read(p, ta.handles, hs, (int)(ta.count_handles * sizeof(hs[0]))) != 0)
+      struct nv_drm_syncobj_timeline_array ta = {0};
+      uint32_t cp = ioc_sz < sizeof(ta) ? ioc_sz : (uint32_t)sizeof(ta);
+      if (vm_user_read(p, arg, &ta, (int)cp) != 0) return -EFAULT;
+      if (ta.count_handles > NV_DRM_MAX_IOCTL_SYNCS) return -EINVAL;
+      uint32_t hs[NV_DRM_MAX_IOCTL_SYNCS];
+      uint64_t pts[NV_DRM_MAX_IOCTL_SYNCS];
+      if (ta.count_handles) {
+        if (vm_user_read(p, ta.handles, hs, (int)(ta.count_handles * sizeof(hs[0]))) != 0)
+          return -EFAULT;
+        if (ta.points &&
+            vm_user_read(p, ta.points, pts, (int)(ta.count_handles * sizeof(pts[0]))) != 0)
+          return -EFAULT;
+        if (!ta.points) drm_zero(pts, ta.count_handles * sizeof(pts[0]));
+      }
+      if (nr == NV_DRM_NR_SYNCOBJ_TIMELINE_SIGNAL)
+        return nv_sync_ioctl_signal(c->syncobjs, hs, pts, ta.count_handles);
+      int rc = nv_sync_ioctl_query(c->syncobjs, hs, pts, ta.count_handles, ta.flags);
+      if (rc != 0) return rc;
+      if (ta.count_handles && ta.points &&
+          vm_kwrite(p, ta.points, pts, (int)(ta.count_handles * sizeof(pts[0]))) != 0)
         return -EFAULT;
-      if (ta.points &&
-          vm_user_read(p, ta.points, pts, (int)(ta.count_handles * sizeof(pts[0]))) != 0)
-        return -EFAULT;
-      if (!ta.points) drm_zero(pts, ta.count_handles * sizeof(pts[0]));
+      return 0;
     }
-    if (nr == NV_DRM_NR_SYNCOBJ_TIMELINE_SIGNAL)
-      return nv_sync_ioctl_signal(c->syncobjs, hs, pts, ta.count_handles);
-    int rc = nv_sync_ioctl_query(c->syncobjs, hs, pts, ta.count_handles, ta.flags);
-    if (rc != 0) return rc;
-    if (ta.count_handles && ta.points &&
-        vm_kwrite(p, ta.points, pts, (int)(ta.count_handles * sizeof(pts[0]))) != 0)
-      return -EFAULT;
-    return 0;
-  }
   case NV_DRM_NR_SYNCOBJ_TRANSFER: {
-    struct nv_drm_syncobj_transfer tr = {0};
-    uint32_t cp = ioc_sz < sizeof(tr) ? ioc_sz : (uint32_t)sizeof(tr);
-    if (vm_user_read(p, arg, &tr, (int)cp) != 0) return -EFAULT;
-    return nv_sync_ioctl_transfer(c->syncobjs, tr.src_handle, tr.src_point,
-                                  tr.dst_handle, tr.dst_point, tr.flags);
-  }
+      struct nv_drm_syncobj_transfer tr = {0};
+      uint32_t cp = ioc_sz < sizeof(tr) ? ioc_sz : (uint32_t)sizeof(tr);
+      if (vm_user_read(p, arg, &tr, (int)cp) != 0) return -EFAULT;
+      return nv_sync_ioctl_transfer(c->syncobjs, tr.src_handle, tr.src_point,
+                                    tr.dst_handle, tr.dst_point, tr.flags);
+    }
   default:
     return -ENOTTY;
   }
@@ -2189,11 +2581,22 @@ static int handle_prime(struct process *p, struct nv_drm_client *c,
      * handle if this DRM client already holds a handle for the same BO. */
     uint32_t gem_lim = c->gem_max_used;
     if (gem_lim > NV_DRM_GEM_MAX) gem_lim = NV_DRM_GEM_MAX;
-    for (uint32_t i = 0; i < gem_lim; i++) {
-      if (c->gem_handles[i] == (uint16_t)bo_idx) {
-        existing = i + 1u;
-        break;
+    for (uint32_t i = 0; i < gem_lim; ) {
+      uint16_t *pg = client_gem_page_ptr_locked(c, i >> NV_DRM_GEM_PAGE_SHIFT);
+      if (!pg) {
+        i = (i + NV_DRM_GEM_PER_PAGE) & ~NV_DRM_GEM_PAGE_MASK;
+        continue;
       }
+      uint32_t end = (i & ~NV_DRM_GEM_PAGE_MASK) + NV_DRM_GEM_PER_PAGE;
+      if (end > gem_lim) end = gem_lim;
+      for (; i < end; i++) {
+        if (pg[i & NV_DRM_GEM_PAGE_MASK] == (uint16_t)bo_idx) {
+          existing = i + 1u;
+          break;
+        }
+      }
+      if (existing)
+        break;
     }
   }
   spinlock_release_irqrestore(&g_drm_lock, fl);
@@ -2349,44 +2752,44 @@ static int nv_drm_ioctl_inner(struct process *p, int fd, unsigned long req,
     case NV_DRM_NOUVEAU_NR_VM_BIND:       return handle_vm_bind(p, c, arg);
     case NV_DRM_NOUVEAU_NR_EXEC:          return handle_exec(p, c, arg);
     case NV_DRM_NOUVEAU_NR_GET_ZCULL_INFO: {
-      struct nv_drm_nouveau_get_zcull_info zi = {
-        .width_align_pixels = NV_DRM_ZCULL_WIDTH_ALIGN,
-        .height_align_pixels = NV_DRM_ZCULL_HEIGHT_ALIGN,
-        .pixel_squares_by_aliquots = NV_DRM_ZCULL_PIXELS_PER_ALIQUOT,
-        .aliquot_total = NV_DRM_ZCULL_ALIQUOT_TOTAL,
-        .zcull_region_byte_multiplier = NV_DRM_ZCULL_REGION_BYTE_MULT,
-        .zcull_region_header_size = NV_DRM_ZCULL_REGION_HDR_SIZE,
-        .zcull_subregion_header_size = NV_DRM_ZCULL_SUBREGION_HDR_SIZE,
-        .subregion_count = NV_DRM_ZCULL_SUBREGION_COUNT,
-        .subregion_width_align_pixels = NV_DRM_ZCULL_SUBREGION_W_ALIGN,
-        .subregion_height_align_pixels = NV_DRM_ZCULL_SUBREGION_H_ALIGN,
-        .ctxsw_size = NV_DRM_ZCULL_CTXSW_SIZE,
-        .ctxsw_align = NV_DRM_ZCULL_CTXSW_ALIGN,
-      };
-      struct nv_zcull_info live;
-      if (nv_chan_get_zcull_info(&live) == 0) {
-        zi.width_align_pixels = live.width_align_pixels;
-        zi.height_align_pixels = live.height_align_pixels;
-        zi.pixel_squares_by_aliquots = live.pixel_squares_by_aliquots;
-        zi.aliquot_total = live.aliquot_total;
-        zi.zcull_region_byte_multiplier = live.zcull_region_byte_multiplier;
-        zi.zcull_region_header_size = live.zcull_region_header_size;
-        zi.zcull_subregion_header_size = live.zcull_subregion_header_size;
-        zi.subregion_count = live.subregion_count;
-        zi.subregion_width_align_pixels = live.subregion_width_align_pixels;
-        zi.subregion_height_align_pixels = live.subregion_height_align_pixels;
-        if (live.ctxsw_size) zi.ctxsw_size = live.ctxsw_size;
-        if (live.ctxsw_align) zi.ctxsw_align = live.ctxsw_align;
+        struct nv_drm_nouveau_get_zcull_info zi = {
+          .width_align_pixels = NV_DRM_ZCULL_WIDTH_ALIGN,
+          .height_align_pixels = NV_DRM_ZCULL_HEIGHT_ALIGN,
+          .pixel_squares_by_aliquots = NV_DRM_ZCULL_PIXELS_PER_ALIQUOT,
+          .aliquot_total = NV_DRM_ZCULL_ALIQUOT_TOTAL,
+          .zcull_region_byte_multiplier = NV_DRM_ZCULL_REGION_BYTE_MULT,
+          .zcull_region_header_size = NV_DRM_ZCULL_REGION_HDR_SIZE,
+          .zcull_subregion_header_size = NV_DRM_ZCULL_SUBREGION_HDR_SIZE,
+          .subregion_count = NV_DRM_ZCULL_SUBREGION_COUNT,
+          .subregion_width_align_pixels = NV_DRM_ZCULL_SUBREGION_W_ALIGN,
+          .subregion_height_align_pixels = NV_DRM_ZCULL_SUBREGION_H_ALIGN,
+          .ctxsw_size = NV_DRM_ZCULL_CTXSW_SIZE,
+          .ctxsw_align = NV_DRM_ZCULL_CTXSW_ALIGN,
+        };
+        struct nv_zcull_info live;
+        if (nv_chan_get_zcull_info(&live) == 0) {
+          zi.width_align_pixels = live.width_align_pixels;
+          zi.height_align_pixels = live.height_align_pixels;
+          zi.pixel_squares_by_aliquots = live.pixel_squares_by_aliquots;
+          zi.aliquot_total = live.aliquot_total;
+          zi.zcull_region_byte_multiplier = live.zcull_region_byte_multiplier;
+          zi.zcull_region_header_size = live.zcull_region_header_size;
+          zi.zcull_subregion_header_size = live.zcull_subregion_header_size;
+          zi.subregion_count = live.subregion_count;
+          zi.subregion_width_align_pixels = live.subregion_width_align_pixels;
+          zi.subregion_height_align_pixels = live.subregion_height_align_pixels;
+          if (live.ctxsw_size) zi.ctxsw_size = live.ctxsw_size;
+          if (live.ctxsw_align) zi.ctxsw_align = live.ctxsw_align;
+        }
+        return vm_kwrite(p, arg, &zi, sizeof(zi)) == 0 ? 0 : -EFAULT;
       }
-      return vm_kwrite(p, arg, &zi, sizeof(zi)) == 0 ? 0 : -EFAULT;
-    }
     case NV_DRM_NOUVEAU_NR_GEM_NEW:       return handle_gem_new(p, c, arg);
     case NV_DRM_NOUVEAU_NR_GEM_PUSHBUF: {
-      struct nv_drm_nouveau_gem_pushbuf pb;
-      if (vm_user_read(p, arg, &pb, sizeof(pb)) != 0) return -EFAULT;
-      if (pb.nr_push == 0) return 0; /* NVK nouveau_ws_context_killed probe */
-      return -EINVAL;
-    }
+        struct nv_drm_nouveau_gem_pushbuf pb;
+        if (vm_user_read(p, arg, &pb, sizeof(pb)) != 0) return -EFAULT;
+        if (pb.nr_push == 0) return 0; /* NVK nouveau_ws_context_killed probe */
+        return -EINVAL;
+      }
     case NV_DRM_NOUVEAU_NR_GEM_CPU_PREP:
     case NV_DRM_NOUVEAU_NR_GEM_CPU_FINI:  return 0;
     case NV_DRM_NOUVEAU_NR_GEM_INFO:      return handle_gem_info(p, c, arg);
@@ -2406,44 +2809,44 @@ static int nv_drm_ioctl_inner(struct process *p, int fd, unsigned long req,
   case NV_DRM_NR_SET_MASTER:
   case NV_DRM_NR_DROP_MASTER:    return 0;
   case NV_DRM_NR_GET_STATS: {
-    struct nv_drm_stats st;
-    drm_zero(&st, sizeof(st));
-    return vm_kwrite(p, arg, &st, sizeof(st)) == 0 ? 0 : -EFAULT;
-  }
+      struct nv_drm_stats st;
+      drm_zero(&st, sizeof(st));
+      return vm_kwrite(p, arg, &st, sizeof(st)) == 0 ? 0 : -EFAULT;
+    }
   case NV_DRM_NR_GET_CAP:        return handle_drm_get_cap(p, arg);
   case NV_DRM_NR_GEM_CLOSE:      return handle_gem_close(p, c, arg);
   case NV_DRM_NR_GEM_FLINK: {
-    struct nv_drm_gem_flink gf;
-    if (vm_user_read(p, arg, &gf, sizeof(gf)) != 0) return -EFAULT;
-    uint32_t bo_idx = client_lookup_bo(c, gf.handle);
-    if (!bo_idx) return -ENOENT;
-    uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
-    if (!g_bos[bo_idx].flink_name) g_bos[bo_idx].flink_name = g_next_flink++;
-    gf.name = g_bos[bo_idx].flink_name;
-    spinlock_release_irqrestore(&g_drm_lock, fl);
-    bo_put_unlocked(bo_idx);
-    return vm_kwrite(p, arg, &gf, sizeof(gf)) == 0 ? 0 : -EFAULT;
-  }
-  case NV_DRM_NR_GEM_OPEN: {
-    struct nv_drm_gem_open go;
-    if (vm_user_read(p, arg, &go, sizeof(go)) != 0) return -EFAULT;
-    uint32_t found = 0;
-    uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
-    for (uint32_t i = 1; i < NV_DRM_BO_POOL_MAX; i++) {
-      if (g_bos[i].in_use && g_bos[i].flink_name == go.name) {
-        found = i;
-        bo_get_locked(i);
-        break;
-      }
+      struct nv_drm_gem_flink gf;
+      if (vm_user_read(p, arg, &gf, sizeof(gf)) != 0) return -EFAULT;
+      uint32_t bo_idx = client_lookup_bo(c, gf.handle);
+      if (!bo_idx) return -ENOENT;
+      uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+      if (!g_bos[bo_idx].flink_name) g_bos[bo_idx].flink_name = g_next_flink++;
+      gf.name = g_bos[bo_idx].flink_name;
+      spinlock_release_irqrestore(&g_drm_lock, fl);
+      bo_put_unlocked(bo_idx);
+      return vm_kwrite(p, arg, &gf, sizeof(gf)) == 0 ? 0 : -EFAULT;
     }
-    spinlock_release_irqrestore(&g_drm_lock, fl);
-    if (!found) return -ENOENT;
-    int rc = client_install_bo(c, found, &go.handle);
-    go.size = g_bos[found].size;
-    bo_put_unlocked(found);
-    if (rc != 0) return rc;
-    return vm_kwrite(p, arg, &go, sizeof(go)) == 0 ? 0 : -EFAULT;
-  }
+  case NV_DRM_NR_GEM_OPEN: {
+      struct nv_drm_gem_open go;
+      if (vm_user_read(p, arg, &go, sizeof(go)) != 0) return -EFAULT;
+      uint32_t found = 0;
+      uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+      for (uint32_t i = 1; i < NV_DRM_BO_POOL_MAX; i++) {
+        if (g_bos[i].in_use && g_bos[i].flink_name == go.name) {
+          found = i;
+          bo_get_locked(i);
+          break;
+        }
+      }
+      spinlock_release_irqrestore(&g_drm_lock, fl);
+      if (!found) return -ENOENT;
+      int rc = client_install_bo(c, found, &go.handle);
+      go.size = g_bos[found].size;
+      bo_put_unlocked(found);
+      if (rc != 0) return rc;
+      return vm_kwrite(p, arg, &go, sizeof(go)) == 0 ? 0 : -EFAULT;
+    }
   case NV_DRM_NR_PRIME_HANDLE_TO_FD:
   case NV_DRM_NR_PRIME_FD_TO_HANDLE:
     return handle_prime(p, c, nr, arg);
@@ -2454,30 +2857,30 @@ static int nv_drm_ioctl_inner(struct process *p, int fd, unsigned long req,
    * FBs/planes with valid virtual bounds so enumeration succeeds cleanly.
    */
   case NV_DRM_NR_MODE_GETRESOURCES: {
-    struct nv_drm_mode_card_res res;
-    drm_zero(&res, sizeof(res));
-    uint32_t cp = sz < sizeof(res) ? sz : (uint32_t)sizeof(res);
-    if (cp && vm_user_read(p, arg, &res, (int)cp) != 0)
-      return -EFAULT;
-    res.count_fbs = 0;
-    res.count_crtcs = 0;
-    res.count_connectors = 0;
-    res.count_encoders = 0;
-    res.min_width = 0;
-    res.max_width = NV_DRM_KMS_MAX_DIM;
-    res.min_height = 0;
-    res.max_height = NV_DRM_KMS_MAX_DIM;
-    return vm_kwrite(p, arg, &res, (int)cp) == 0 ? 0 : -EFAULT;
-  }
+      struct nv_drm_mode_card_res res;
+      drm_zero(&res, sizeof(res));
+      uint32_t cp = sz < sizeof(res) ? sz : (uint32_t)sizeof(res);
+      if (cp && vm_user_read(p, arg, &res, (int)cp) != 0)
+        return -EFAULT;
+      res.count_fbs = 0;
+      res.count_crtcs = 0;
+      res.count_connectors = 0;
+      res.count_encoders = 0;
+      res.min_width = 0;
+      res.max_width = NV_DRM_KMS_MAX_DIM;
+      res.min_height = 0;
+      res.max_height = NV_DRM_KMS_MAX_DIM;
+      return vm_kwrite(p, arg, &res, (int)cp) == 0 ? 0 : -EFAULT;
+    }
   case NV_DRM_NR_MODE_GETPLANERESOURCES: {
-    struct nv_drm_mode_get_plane_res pres;
-    drm_zero(&pres, sizeof(pres));
-    uint32_t cp = sz < sizeof(pres) ? sz : (uint32_t)sizeof(pres);
-    if (cp && vm_user_read(p, arg, &pres, (int)cp) != 0)
-      return -EFAULT;
-    pres.count_planes = 0;
-    return vm_kwrite(p, arg, &pres, (int)cp) == 0 ? 0 : -EFAULT;
-  }
+      struct nv_drm_mode_get_plane_res pres;
+      drm_zero(&pres, sizeof(pres));
+      uint32_t cp = sz < sizeof(pres) ? sz : (uint32_t)sizeof(pres);
+      if (cp && vm_user_read(p, arg, &pres, (int)cp) != 0)
+        return -EFAULT;
+      pres.count_planes = 0;
+      return vm_kwrite(p, arg, &pres, (int)cp) == 0 ? 0 : -EFAULT;
+    }
   default:
     return -ENOTTY;
   }
@@ -2585,7 +2988,8 @@ static int64_t nv_drm_mmap_inner(struct process *grp, int fd, uint64_t addr,
 
   struct nv_gem_bo *bo = &g_bos[bo_idx];
   uint64_t rlen = (len + NV_DRM_PAGE_4K_MASK) & ~NV_DRM_PAGE_4K_MASK;
-  if (sub_off > bo->size || rlen > bo->size - sub_off) {
+  if (rlen < len || (sub_off & NV_DRM_PAGE_4K_MASK) || sub_off > bo->size ||
+      rlen > bo->size - sub_off) {
     bo_put_unlocked(bo_idx);
     return -EINVAL;
   }
@@ -2639,9 +3043,14 @@ static int64_t nv_drm_mmap_inner(struct process *grp, int fd, uint64_t addr,
     if (fkind == NV_DRM_FD_PRIME)
       __atomic_add_fetch(&g_stat_prime_gart_mmap, 1ULL, __ATOMIC_RELAXED);
     struct addr_space *as = grp->as;
+    int ia32 = ((grp->abi_flags & PROC_FLAG_LINUX_IA32) != 0) ||
+               (as->layout == VM_LAYOUT_COMPAT && as->va_hi &&
+                as->va_hi <= 0x100000000ULL);
     uint64_t base = 0;
     if (flags & VM_MAP_FIXED) {
-      if (!addr || (addr & NV_DRM_PAGE_4K_MASK) || !vm_range_is_user(as, addr, rlen)) {
+      if (!addr || (addr & NV_DRM_PAGE_4K_MASK) || addr + rlen < addr ||
+          !vm_range_is_user(as, addr, rlen) ||
+          (ia32 && addr + rlen > 0xFFFF0000ULL)) {
         bo_put_unlocked(bo_idx);
         return -EINVAL;
       }
@@ -2653,13 +3062,10 @@ static int64_t nv_drm_mmap_inner(struct process *grp, int fd, uint64_t addr,
       }
       base = addr;
     } else {
-      uint64_t lo = USER_MMAP_BASE_V2, hi = USER_MMAP_LIMIT_V2;
-      if (as->layout == VM_LAYOUT_COMPAT) {
-        lo = NV_DRM_COMPAT_MMAP_BASE;
-        hi = NV_DRM_COMPAT_MMAP_LIMIT;
-      }
-      if (vm_region_alloc_hole(as, lo, hi, rlen, VM_PROT_READ | VM_PROT_WRITE,
-                               VMK_FB, VM_MAP_SHARED, 0, 0, &base) != 0) {
+      if (vm_region_alloc_user_hole(as, ia32, NV_DRM_COMPAT_MMAP_BASE,
+                                    NV_DRM_COMPAT_MMAP_LIMIT, rlen,
+                                    VM_PROT_READ | VM_PROT_WRITE, VMK_FB,
+                                    VM_MAP_SHARED, 0, 0, &base) != 0) {
         bo_put_unlocked(bo_idx);
         return -ENOMEM;
       }
@@ -2933,7 +3339,7 @@ int nv_drm_test_prime_roundtrip(void) {
   uint32_t dup_h = 0;
   fl = spinlock_acquire_irqsave(&g_drm_lock);
   for (uint32_t i = 0; i < NV_DRM_GEM_MAX; i++) {
-    if (c1->gem_handles[i] == (uint16_t)bo_idx) {
+    if (client_gem_get_locked(c1, i) == (uint16_t)bo_idx) {
       dup_h = i + 1u;
       break;
     }
@@ -2989,6 +3395,627 @@ int nv_drm_test_prime_roundtrip(void) {
   if (f_after != f_before)
     return -12;
   return 0;
+}
+
+/*
+ * Verify both nv_drm_mmap (GART BO) and nv_bar1_user_map (BAR1 window) keep
+ * IA-32 compat mappings strictly below 0xFFFF0000 (avoiding the kernel hole),
+ * reject IA-32 MAP_FIXED targets crossing 0xFFFF0000 or hitting KIMG_BASE, and
+ * keep 64-bit compat mappings in the dedicated high DRM/BAR1 compat band.
+ */
+int nv_drm_test_ia32_mmap_bounds(void) {
+  (void)process_reap_parked_now();
+  int f_before = frame_free_count();
+  int rc = 0;
+  int pid32 = -1, pid64 = -1;
+  struct process *p32 = 0, *p64 = 0;
+  int pfd32 = -1, pfd64 = -1;
+  uint32_t bo_idx = 0;
+  uint64_t bar_fr = 0;
+  struct nv_prime_priv *pp32 = 0, *pp64 = 0;
+
+  pid32 = process_create_v2();
+  pid64 = process_create_v2();
+  if (pid32 <= 0 || pid64 <= 0) {
+    rc = -1;
+    goto out;
+  }
+  p32 = process_get_pcb(pid32);
+  p64 = process_get_pcb(pid64);
+  if (!p32 || !p32->as || !p64 || !p64->as) {
+    rc = -2;
+    goto out;
+  }
+  p32->state = PROC_STATE_READY;
+  p32->abi_flags = PROC_FLAG_LINUX_ABI | PROC_FLAG_LINUX_IA32;
+  if (vm_as_set_layout(p32->as, VM_LAYOUT_COMPAT) != 0) {
+    rc = -3;
+    goto out;
+  }
+  p32->as->va_lo = 0x10000ULL;
+  p32->as->va_hi = 0xFFFF0000ULL;
+
+  p64->state = PROC_STATE_READY;
+  p64->abi_flags = PROC_FLAG_LINUX_ABI;
+  if (vm_as_set_layout(p64->as, VM_LAYOUT_COMPAT) != 0) {
+    rc = -4;
+    goto out;
+  }
+
+  struct nv_gart_bo gart;
+  drm_zero(&gart, sizeof(gart));
+  if (nv_gart_alloc(NV_PAGE_64K, 0, &gart) != 0) {
+    rc = -5;
+    goto out;
+  }
+  uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+  for (uint32_t i = 1; i < NV_DRM_BO_POOL_MAX; i++) {
+    if (!g_bos[i].in_use) {
+      drm_zero(&g_bos[i], sizeof(g_bos[i]));
+      g_bos[i].in_use = 1;
+      g_bos[i].gen = g_bo_gen++;
+      g_bos[i].refs = 1;
+      g_bos[i].domain = NV_NOUVEAU_GEM_DOMAIN_GART;
+      g_bos[i].size = NV_PAGE_64K;
+      g_bos[i].map_handle = (uint64_t)i << NV_DRM_MAP_HANDLE_BO_SHIFT;
+      g_bos[i].gart = gart;
+      bo_idx = i;
+      break;
+    }
+  }
+  if (bo_idx) {
+    for (uint32_t i = 0; i < NV_DRM_PRIME_MAX && (!pp32 || !pp64); i++) {
+      if (!g_primes[i].in_use) {
+        g_primes[i].in_use = 1;
+        g_primes[i].bo_idx = bo_idx;
+        bo_get_locked(bo_idx);
+        if (!pp32)
+          pp32 = &g_primes[i];
+        else
+          pp64 = &g_primes[i];
+      }
+    }
+  }
+  spinlock_release_irqrestore(&g_drm_lock, fl);
+  if (!bo_idx) {
+    nv_gart_free(&gart);
+    rc = -6;
+    goto out;
+  }
+  bo_put_unlocked(bo_idx);
+  if (!pp32 || !pp64) {
+    rc = -7;
+    goto out;
+  }
+
+  pfd32 = file_drm_install(p32, NV_DRM_FD_PRIME, pp32);
+  if (pfd32 >= 0)
+    pp32 = 0; /* owned by fd */
+  pfd64 = file_drm_install(p64, NV_DRM_FD_PRIME, pp64);
+  if (pfd64 >= 0)
+    pp64 = 0; /* owned by fd */
+  if (pfd32 < 0 || pfd64 < 0) {
+    rc = -8;
+    goto out;
+  }
+
+  /* 1. IA-32 GART BO mmap must land strictly < 0xFFFF0000 and avoid hole. */
+  int64_t gva32 = nv_drm_mmap(p32, pfd32, 0, NV_PAGE_64K,
+                              VM_PROT_READ | VM_PROT_WRITE, VM_MAP_SHARED, 0);
+  if (gva32 <= 0 || (uint64_t)gva32 < 0x10000ULL ||
+      (uint64_t)gva32 + NV_PAGE_64K > 0xFFFF0000ULL ||
+      (uint64_t)(uint32_t)(uint64_t)gva32 != (uint64_t)gva32 ||
+      vm_range_hits_hole(p32->as, (uint64_t)gva32, NV_PAGE_64K)) {
+    rc = -9;
+    goto out;
+  }
+  (void)vm_munmap_range(p32, (uint64_t)gva32, NV_PAGE_64K);
+
+  /* IA-32 MAP_FIXED crossing 0xFFFF0000 or hitting KIMG_BASE -> -EINVAL. */
+  if (nv_drm_mmap(p32, pfd32, 0xFFFF0000ULL - NV_PAGE_4K, NV_PAGE_64K,
+                  VM_PROT_READ | VM_PROT_WRITE, VM_MAP_SHARED | VM_MAP_FIXED,
+                  0) != -EINVAL ||
+      nv_drm_mmap(p32, pfd32, KIMG_BASE, NV_PAGE_64K,
+                  VM_PROT_READ | VM_PROT_WRITE, VM_MAP_SHARED | VM_MAP_FIXED,
+                  0) != -EINVAL) {
+    rc = -10;
+    goto out;
+  }
+
+  /* 2. 64-bit compat GART BO mmap stays in [NV_DRM_COMPAT_MMAP_BASE, LIMIT). */
+  int64_t gva64 = nv_drm_mmap(p64, pfd64, 0, NV_PAGE_64K,
+                              VM_PROT_READ | VM_PROT_WRITE, VM_MAP_SHARED, 0);
+  if (gva64 <= 0 || (uint64_t)gva64 < NV_DRM_COMPAT_MMAP_BASE ||
+      (uint64_t)gva64 + NV_PAGE_64K > NV_DRM_COMPAT_MMAP_LIMIT) {
+    rc = -11;
+    goto out;
+  }
+  (void)vm_munmap_range(p64, (uint64_t)gva64, NV_PAGE_64K);
+
+  /* 3. BAR1 user map: IA-32 stays < 0xFFFF0000, rejects bad FIXED, 64-bit high. */
+  bar_fr = frame_alloc();
+  if (!bar_fr) {
+    rc = -12;
+    goto out;
+  }
+  uint64_t bva32 = 0, bva64 = 0;
+  if (nv_bar1_user_map(p32, bar_fr, NV_PAGE_4K, 0, 0, VM_MAP_SHARED, &bva32) !=
+          0 ||
+      bva32 < 0x10000ULL || bva32 + NV_PAGE_4K > 0xFFFF0000ULL ||
+      (uint64_t)(uint32_t)bva32 != bva32 ||
+      vm_range_hits_hole(p32->as, bva32, NV_PAGE_4K)) {
+    rc = -13;
+    goto out;
+  }
+  (void)vm_munmap_range(p32, bva32, NV_PAGE_4K);
+  if (nv_bar1_user_map(p32, bar_fr, NV_PAGE_4K, 0, 0xFFFF0000ULL,
+                       VM_MAP_SHARED | VM_MAP_FIXED, &bva32) != -EINVAL ||
+      nv_bar1_user_map(p32, bar_fr, NV_PAGE_4K, 0, KIMG_BASE,
+                       VM_MAP_SHARED | VM_MAP_FIXED, &bva32) != -EINVAL) {
+    rc = -14;
+    goto out;
+  }
+  if (nv_bar1_user_map(p64, bar_fr, NV_PAGE_4K, 0, 0, VM_MAP_SHARED, &bva64) !=
+          0 ||
+      bva64 < NV_DRM_COMPAT_MMAP_BASE ||
+      bva64 + NV_PAGE_4K > NV_DRM_COMPAT_MMAP_LIMIT) {
+    rc = -15;
+    goto out;
+  }
+  (void)vm_munmap_range(p64, bva64, NV_PAGE_4K);
+
+out:
+  if (pfd32 >= 0)
+    (void)file_close(p32, pfd32);
+  if (pfd64 >= 0)
+    (void)file_close(p64, pfd64);
+  if (pp32)
+    nv_drm_release_priv(NV_DRM_FD_PRIME, pp32);
+  if (pp64)
+    nv_drm_release_priv(NV_DRM_FD_PRIME, pp64);
+  if (bar_fr)
+    frame_free(bar_fr);
+  if (pid32 > 0)
+    (void)process_signal(pid32, HO_SIGKILL);
+  if (pid64 > 0)
+    (void)process_signal(pid64, HO_SIGKILL);
+  (void)process_reap_parked_now();
+  if (rc == 0 && frame_free_count() != f_before)
+    return -16;
+  return rc;
+}
+
+/*
+ * Verify 3.984 GiB (0xFF000000, Starfield's D3D12 buffer) and 4 GiB
+ * (0x100000000) VRAM BO allocation, chunked 2M/64K VM_BIND mapping, PTE
+ * lookup across start/mid/end, unmap, and leak-free teardown on 48 GiB VRAM.
+ */
+int nv_drm_test_large_bo_vm_bind(void) {
+  static constexpr uint64_t VRAM_BASE   = 0x10000000ULL;
+  static constexpr uint64_t VRAM_48G    = 48ULL << 30;
+  static constexpr uint64_t SZ_SF       = 0xFF000000ULL;  /* 3.984 GiB */
+  static constexpr uint64_t SZ_4G       = 0x100000000ULL; /* 4.000 GiB */
+  static constexpr uint64_t VA_SF       = 0x400000000ULL; /* 16 GiB GPU VA */
+  static constexpr uint64_t VA_4G       = 0x800000000ULL; /* 32 GiB GPU VA */
+  static constexpr uint64_t VA_SUB64K   = 0xC00010000ULL; /* 64K-aligned, non-2M */
+  static constexpr uint64_t SUB_OFF     = 0x7FF00000ULL;  /* crosses 2 GiB */
+
+  (void)process_reap_parked_now();
+  int f_before = frame_free_count();
+  int rc = 0;
+  struct nv_drm_client *c = 0;
+  uint32_t bo_sf = 0, bo_4g = 0;
+  int vram_inited = 0;
+
+  if (nv_vram_init(VRAM_BASE, VRAM_48G) != 0)
+    return -1;
+  vram_inited = 1;
+
+  uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+  for (uint32_t i = 0; i < NV_DRM_CLIENT_MAX; i++) {
+    if (!g_clients[i].in_use) {
+      drm_zero(&g_clients[i], sizeof(g_clients[i]));
+      g_clients[i].in_use = 1;
+      c = &g_clients[i];
+      break;
+    }
+  }
+  spinlock_release_irqrestore(&g_drm_lock, fl);
+  if (!c) {
+    rc = -2;
+    goto out;
+  }
+  if (nv_mmu_create_vmm(&c->vmm, 0, 1, 0, 0) != 0) {
+    rc = -3;
+    goto out;
+  }
+
+  /* Allocate two large VRAM BOs (0xFF000000 and 0x100000000), 2 MiB aligned. */
+  uint64_t pa_sf = 0, pa_4g = 0;
+  if (nv_vram_alloc(SZ_SF, NV_PAGE_2M, &pa_sf) != 0 ||
+      (pa_sf & NV_DRM_PAGE_2M_MASK) != 0 || nv_vram_used_bytes() != SZ_SF) {
+    if (pa_sf) nv_vram_free(pa_sf, SZ_SF);
+    rc = -4;
+    goto out;
+  }
+  if (nv_vram_alloc(SZ_4G, NV_PAGE_2M, &pa_4g) != 0 ||
+      (pa_4g & NV_DRM_PAGE_2M_MASK) != 0 ||
+      nv_vram_used_bytes() != SZ_SF + SZ_4G) {
+    if (pa_4g) nv_vram_free(pa_4g, SZ_4G);
+    nv_vram_free(pa_sf, SZ_SF);
+    rc = -5;
+    goto out;
+  }
+
+  fl = spinlock_acquire_irqsave(&g_drm_lock);
+  for (uint32_t i = 1; i < NV_DRM_BO_POOL_MAX && (!bo_sf || !bo_4g); i++) {
+    if (!g_bos[i].in_use) {
+      drm_zero(&g_bos[i], sizeof(g_bos[i]));
+      g_bos[i].in_use = 1;
+      g_bos[i].gen = g_bo_gen++;
+      g_bos[i].refs = 1;
+      g_bos[i].domain = NV_NOUVEAU_GEM_DOMAIN_VRAM;
+      g_bos[i].map_handle = (uint64_t)i << NV_DRM_MAP_HANDLE_BO_SHIFT;
+      if (!bo_sf) {
+        g_bos[i].size = SZ_SF;
+        g_bos[i].vram_phys = pa_sf;
+        bo_sf = i;
+      } else {
+        g_bos[i].size = SZ_4G;
+        g_bos[i].vram_phys = pa_4g;
+        bo_4g = i;
+      }
+    }
+  }
+  spinlock_release_irqrestore(&g_drm_lock, fl);
+  if (!bo_sf || !bo_4g) {
+    if (!bo_sf) nv_vram_free(pa_sf, SZ_SF);
+    if (!bo_4g) nv_vram_free(pa_4g, SZ_4G);
+    rc = -6;
+    goto out;
+  }
+
+  /* Bind both full BOs via vm_bind_map_bo_chunked (2 MiB GPU PTEs). */
+  if (vm_bind_map_bo_chunked(c, VA_SF, 0ULL, SZ_SF, &g_bos[bo_sf], 0U) != 0 ||
+      vm_bind_map_bo_chunked(c, VA_4G, 0ULL, SZ_4G, &g_bos[bo_4g], 0U) != 0) {
+    rc = -7;
+    goto out;
+  }
+
+  /* Probe start, mid, and end offsets of both BOs via nv_mmu_lookup_pte. */
+  const uint64_t sf_offs[3] = { 0ULL, 0x80000000ULL, SZ_SF - NV_PAGE_2M };
+  const uint64_t g4_offs[3] = { 0ULL, 0x80000000ULL, SZ_4G - NV_PAGE_2M };
+  for (int k = 0; k < 3; k++) {
+    uint64_t lpte = 0, lpa = 0;
+    uint32_t lpg = 0;
+    int lsys = -1;
+    if (nv_mmu_lookup_pte(&c->vmm, VA_SF + sf_offs[k], &lpte, &lpa, &lpg,
+                          &lsys) != 0 ||
+        lpg != (uint32_t)NV_PAGE_2M || lpa != pa_sf + sf_offs[k] || lsys != 0) {
+      rc = -8;
+      goto out;
+    }
+    if (nv_mmu_lookup_pte(&c->vmm, VA_4G + g4_offs[k], &lpte, &lpa, &lpg,
+                          &lsys) != 0 ||
+        lpg != (uint32_t)NV_PAGE_2M || lpa != pa_4g + g4_offs[k] || lsys != 0) {
+      rc = -9;
+      goto out;
+    }
+  }
+
+  /* Sub-bind 2 MiB slice crossing 2 GiB at a non-2M, 64K-aligned GPU VA. */
+  if (vm_bind_map_bo_chunked(c, VA_SUB64K, SUB_OFF, NV_PAGE_2M, &g_bos[bo_4g],
+                             0U) != 0) {
+    rc = -10;
+    goto out;
+  }
+  {
+    uint64_t lpte = 0, lpa = 0;
+    uint32_t lpg = 0;
+    int lsys = -1;
+    if (nv_mmu_lookup_pte(&c->vmm, VA_SUB64K + NV_PAGE_64K, &lpte, &lpa, &lpg,
+                          &lsys) != 0 ||
+        lpg != (uint32_t)NV_PAGE_64K ||
+        lpa != pa_4g + SUB_OFF + NV_PAGE_64K || lsys != 0) {
+      rc = -11;
+      goto out;
+    }
+  }
+
+  /* Unmap all ranges and verify lookups return -ENOENT. */
+  if (nv_mmu_unmap_range(&c->vmm, VA_SF, SZ_SF) != 0 ||
+      nv_mmu_unmap_range(&c->vmm, VA_4G, SZ_4G) != 0 ||
+      nv_mmu_unmap_range(&c->vmm, VA_SUB64K, NV_PAGE_2M) != 0) {
+    rc = -12;
+    goto out;
+  }
+  {
+    uint64_t lpte = 0, lpa = 0;
+    uint32_t lpg = 0;
+    int lsys = -1;
+    if (nv_mmu_lookup_pte(&c->vmm, VA_SF + SZ_SF - NV_PAGE_2M, &lpte, &lpa,
+                          &lpg, &lsys) != -ENOENT ||
+        nv_mmu_lookup_pte(&c->vmm, VA_4G + SZ_4G - NV_PAGE_2M, &lpte, &lpa,
+                          &lpg, &lsys) != -ENOENT) {
+      rc = -13;
+      goto out;
+    }
+  }
+
+out:
+  if (bo_sf) bo_put_unlocked(bo_sf);
+  if (bo_4g) bo_put_unlocked(bo_4g);
+  if (c) {
+    nv_mmu_destroy_vmm(&c->vmm);
+    fl = spinlock_acquire_irqsave(&g_drm_lock);
+    drm_zero(c, sizeof(*c));
+    spinlock_release_irqrestore(&g_drm_lock, fl);
+  }
+  if (vram_inited) {
+    if (rc == 0 && nv_vram_used_bytes() != 0)
+      rc = -14;
+    nv_vram_reset();
+  }
+  if (rc == 0 && frame_free_count() != f_before)
+    return -15;
+  return rc;
+}
+
+/*
+ * Verify 128-client DRM pool capacity (4x Steam/Proton headroom) with lazy
+ * 4 KiB GEM handle page allocation, cross-page install/lookup (>2048 handles),
+ * hole reuse in allocated pages before expanding, and zero-leak teardown.
+ */
+int nv_drm_test_client_pool(void) {
+  (void)process_reap_parked_now();
+  int f_before = frame_free_count();
+  int rc = 0;
+  struct nv_drm_client *opened[NV_DRM_CLIENT_MAX];
+  uint32_t opened_cnt = 0;
+  uint32_t bo_idx = 0;
+
+  /* 1. Claim every client slot (128 > legacy 32 ceiling) with 0 GEM frames. */
+  uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+  for (uint32_t i = 0; i < NV_DRM_CLIENT_MAX; i++) {
+    if (!g_clients[i].in_use) {
+      drm_zero(&g_clients[i], sizeof(g_clients[i]));
+      spinlock_init(&g_clients[i].vmm_init_lock);
+      g_clients[i].in_use = 1;
+      g_clients[i].kind = NV_DRM_FD_RENDER;
+      opened[opened_cnt++] = &g_clients[i];
+    }
+  }
+  int any_free = 0;
+  for (uint32_t i = 0; i < NV_DRM_CLIENT_MAX; i++) {
+    if (!g_clients[i].in_use) {
+      any_free = 1;
+      break;
+    }
+  }
+  spinlock_release_irqrestore(&g_drm_lock, fl);
+
+  if (opened_cnt < 64u || any_free != 0 || frame_free_count() != f_before) {
+    rc = -1;
+    goto out;
+  }
+
+  /* 2. Allocate one 4 KiB GART BO and install NV_DRM_GEM_PER_PAGE + 1 handles
+   *    on client 0 to exercise lazy page 0 -> page 1 growth and lookup. */
+  struct nv_gart_bo gart;
+  drm_zero(&gart, sizeof(gart));
+  if (nv_gart_alloc(NV_PAGE_4K, 0, &gart) != 0) {
+    rc = -2;
+    goto out;
+  }
+  fl = spinlock_acquire_irqsave(&g_drm_lock);
+  for (uint32_t i = 1; i < NV_DRM_BO_POOL_MAX; i++) {
+    if (!g_bos[i].in_use) {
+      drm_zero(&g_bos[i], sizeof(g_bos[i]));
+      g_bos[i].in_use = 1;
+      g_bos[i].gen = g_bo_gen++;
+      g_bos[i].refs = 1;
+      g_bos[i].domain = NV_NOUVEAU_GEM_DOMAIN_GART;
+      g_bos[i].size = NV_PAGE_4K;
+      g_bos[i].map_handle = (uint64_t)i << NV_DRM_MAP_HANDLE_BO_SHIFT;
+      g_bos[i].gart = gart;
+      bo_idx = i;
+      break;
+    }
+  }
+  spinlock_release_irqrestore(&g_drm_lock, fl);
+  if (!bo_idx) {
+    nv_gart_free(&gart);
+    rc = -3;
+    goto out;
+  }
+
+  struct nv_drm_client *c0 = opened[0];
+  uint32_t h_first = 0, h_cross = 0;
+  for (uint32_t k = 0; k <= NV_DRM_GEM_PER_PAGE; k++) {
+    uint32_t h = 0;
+    if (client_install_bo(c0, bo_idx, &h) != 0 || h == 0) {
+      rc = -4;
+      goto out;
+    }
+    if (k == 0) h_first = h;
+    if (k == NV_DRM_GEM_PER_PAGE) h_cross = h;
+  }
+  bo_put_unlocked(bo_idx); /* handles now own every ref */
+  bo_idx = 0;
+
+  if (h_first != 1u || h_cross != NV_DRM_GEM_PER_PAGE + 1u ||
+      !c0->gem_pages[0] || !c0->gem_pages[1] || c0->gem_pages[2]) {
+    rc = -5;
+    goto out;
+  }
+  uint32_t lu0 = client_lookup_bo(c0, h_first);
+  uint32_t lu1 = client_lookup_bo(c0, h_cross);
+  if (!lu0 || lu0 != lu1) {
+    if (lu0) bo_put_unlocked(lu0);
+    if (lu1) bo_put_unlocked(lu1);
+    rc = -6;
+    goto out;
+  }
+
+  /* 3. Free one handle in page 0 and install again: must reuse an allocated
+   *    page (no page 2 allocation) and preserve exact BO refcounting. */
+  fl = spinlock_acquire_irqsave(&g_drm_lock);
+  uint16_t *p0 = client_gem_page_ptr_locked(c0, 0u);
+  uint32_t drop_bo = p0 ? p0[0] : 0u;
+  if (p0) p0[0] = 0u;
+  spinlock_release_irqrestore(&g_drm_lock, fl);
+  if (drop_bo) bo_put_unlocked(drop_bo);
+
+  uint32_t h_reuse = 0;
+  int f_before_reuse = frame_free_count();
+  if (client_install_bo(c0, lu0, &h_reuse) != 0 || h_reuse == 0 ||
+      c0->gem_pages[2] != 0ULL || frame_free_count() != f_before_reuse) {
+    bo_put_unlocked(lu0);
+    bo_put_unlocked(lu1);
+    rc = -7;
+    goto out;
+  }
+  bo_put_unlocked(lu0);
+  bo_put_unlocked(lu1);
+
+out:
+  if (bo_idx)
+    bo_put_unlocked(bo_idx);
+  for (uint32_t i = 0; i < opened_cnt; i++)
+    nv_drm_release_priv(NV_DRM_FD_RENDER, opened[i]);
+  if (rc == 0 && frame_free_count() != f_before)
+    return -8;
+  return rc;
+}
+
+/*
+ * Verify lock-free VM_BIND fault-history ring buffer wraparound + overlap
+ * matching, pointer-safe VMM-to-client ID lookup, and starvation-free
+ * NV_DRM_PARKED restart latching in nv_sync_wait_sems_parked().
+ */
+int nv_drm_test_vmb_hist_and_drain(void) {
+  extern int process_kill(int pid);
+  (void)process_reap_parked_now();
+  if (nv_sync_init() != 0)
+    return -1;
+  int f_before = frame_free_count();
+
+  /* 1. Verify pointer-identity VMM lookup without dereferencing foreign VMMs. */
+  struct nv_vmm foreign_vmm;
+  drm_zero(&foreign_vmm, sizeof(foreign_vmm));
+  if (drm_vmm_to_client_id(&g_clients[0].vmm) != 1U ||
+      drm_vmm_to_client_id(&g_clients[NV_DRM_CLIENT_MAX - 1U].vmm) !=
+          (uint16_t)NV_DRM_CLIENT_MAX ||
+      drm_vmm_to_client_id(&foreign_vmm) != 0U)
+    return -2;
+
+  /* 2. Record NV_DRM_VMB_HIST_SIZE + 17 entries to exercise full ring wrap. */
+  static constexpr uint32_t WRAP_OVER = 17U;
+  static constexpr uint64_t VA_BASE   = 0x3E12400000ULL;
+  uint64_t seq_before = __atomic_load_n(&g_vmb_hist_seq, __ATOMIC_ACQUIRE);
+  struct nv_drm_nouveau_vm_bind vb;
+  drm_zero(&vb, sizeof(vb));
+  struct nv_drm_nouveau_vm_bind_op op;
+  drm_zero(&op, sizeof(op));
+  for (uint32_t i = 0; i < NV_DRM_VMB_HIST_SIZE + WRAP_OVER; i++) {
+    op.op = (i & 1U) ? NV_DRM_NOUVEAU_VM_BIND_OP_UNMAP
+                     : NV_DRM_NOUVEAU_VM_BIND_OP_MAP;
+    op.addr = VA_BASE + (uint64_t)i * NV_PAGE_2M;
+    op.range = NV_PAGE_2M;
+    op.handle = i;
+    vmb_hist_record(1U, &vb, &op, (i == NV_DRM_VMB_HIST_SIZE) ? -ENOENT : 0);
+  }
+  uint64_t seq_after = __atomic_load_n(&g_vmb_hist_seq, __ATOMIC_ACQUIRE);
+  if (seq_after != seq_before + NV_DRM_VMB_HIST_SIZE + WRAP_OVER)
+    return -3;
+
+  /* Verify newest slot matches last record and overwritten slot has new seq. */
+  const struct nv_vmb_hist_entry *newest =
+      &g_vmb_hist[(seq_after - 1ULL) & NV_DRM_VMB_HIST_MASK];
+  uint32_t last_i = NV_DRM_VMB_HIST_SIZE + WRAP_OVER - 1U;
+  if (newest->seq != seq_after ||
+      newest->addr != VA_BASE + (uint64_t)last_i * NV_PAGE_2M ||
+      newest->range != NV_PAGE_2M || newest->handle != last_i ||
+      newest->client_idx != 1U)
+    return -4;
+  uint64_t err_seq = seq_before + NV_DRM_VMB_HIST_SIZE + 1ULL;
+  const struct nv_vmb_hist_entry *err_e =
+      &g_vmb_hist[(err_seq - 1ULL) & NV_DRM_VMB_HIST_MASK];
+  if (err_e->seq != err_seq || err_e->rc != -ENOENT)
+    return -5;
+
+  /* Verify +-2 MiB overlap matching predicate. */
+  uint64_t probe = newest->addr;
+  if (!vmb_hist_overlaps(newest, probe - NV_PAGE_2M, probe + NV_PAGE_2M) ||
+      !vmb_hist_overlaps(newest, probe + NV_PAGE_4K, probe + NV_PAGE_2M) ||
+      vmb_hist_overlaps(newest, probe - 2ULL * NV_PAGE_2M, probe) ||
+      vmb_hist_overlaps(newest, probe + NV_PAGE_2M, probe + 2ULL * NV_PAGE_2M))
+    return -6;
+
+  /* 3. Verify starvation-free NV_DRM_PARKED restart latching in
+   *    nv_sync_wait_sems_parked() using an inert non-runnable PCB. */
+  int test_pid = process_create();
+  if (test_pid < 0)
+    return -7;
+  struct process *tp = process_get_pcb(test_pid);
+  uint64_t pfl = spinlock_acquire_irqsave(&proc_lock);
+  int saved_state = tp->state;
+  tp->state = PROC_STATE_EXITED; /* prevent scheduler/timer-wheel activation */
+  spinlock_release_irqrestore(&proc_lock, pfl);
+
+  int rc = 0;
+  uint64_t sva = 0, t_init = 0;
+  uint32_t sl = 0;
+  if (nv_sync_alloc_sem_seq(&sva, &sl, &t_init) != 0) {
+    rc = -8;
+    goto out;
+  }
+  uint64_t t_snap = t_init + 3ULL;
+  uint64_t t_newer = t_init + 9ULL;
+  uint32_t waiters_before = nv_sync_waiter_live_count();
+  /* Park without MSI and exit via timeout: must remove pid from g_waiters[]. */
+  if (nv_sync_wait_sems_parked(tp, &sl, &t_snap, 1U, 500000ULL) != NV_DRM_PARKED ||
+      nv_sync_waiter_live_count() != waiters_before + 1U) {
+    rc = -9;
+    goto out_sem;
+  }
+  if (nv_sync_wait_sems_parked(tp, &sl, &t_snap, 1U, 0ULL) != -ETIME ||
+      nv_sync_waiter_live_count() != waiters_before) {
+    rc = -13;
+    goto out_sem;
+  }
+  /* First entry parks and latches t_snap. */
+  if (nv_sync_wait_sems_parked(tp, &sl, &t_snap, 1U, 500000ULL) != NV_DRM_PARKED ||
+      nv_sync_waiter_live_count() != waiters_before + 1U) {
+    rc = -14;
+    goto out_sem;
+  }
+  /* GPU finishes t_snap while concurrent submitter pushes channel to t_newer. */
+  nv_sync_write_sem(sl, t_snap);
+  /* Restart MUST honor latched t_snap (return 0) and clear drain + waiter state. */
+  if (nv_sync_wait_sems_parked(tp, &sl, &t_newer, 1U, 500000ULL) != 0 ||
+      nv_sync_waiter_live_count() != waiters_before) {
+    rc = -10;
+    goto out_sem;
+  }
+  /* A fresh non-blocking call with t_newer must now see -ETIME (state cleared). */
+  if (nv_sync_wait_sems_parked(tp, &sl, &t_newer, 1U, 0ULL) != -ETIME ||
+      nv_sync_waiter_live_count() != waiters_before) {
+    rc = -11;
+    goto out_sem;
+  }
+
+out_sem:
+  nv_sync_free_sem_slot_seq(sl, t_newer);
+out:
+  pfl = spinlock_acquire_irqsave(&proc_lock);
+  tp->state = saved_state;
+  spinlock_release_irqrestore(&proc_lock, pfl);
+  process_kill(test_pid);
+  (void)process_reap_parked_now();
+  if (rc == 0 && frame_free_count() != f_before)
+    return -12;
+  return rc;
 }
 #endif
 

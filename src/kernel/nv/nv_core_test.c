@@ -95,6 +95,8 @@ TEST(test_nv_kernel_vram_and_gart) {
   ASSERT(nv_gart_page_phys(&sg, 0) != 0);
   ASSERT(nv_gart_page_phys(&sg, TEST_GART_SG_PAGES - 1ULL) != 0);
   nv_gart_free(&sg);
+  ASSERT(nv_gart_alloc(~0ULL, 0, &sg) == -ENOMEM);
+  ASSERT(nv_gart_alloc((16ULL << 30) + NV_PAGE_4K, 0, &sg) == -ENOMEM);
   ASSERT(frame_free_count() == f_before);
 
   tests_run++;
@@ -280,17 +282,16 @@ TEST(test_nv_kernel_mmu_and_sync) {
 
     uint32_t wh[3] = {hsig, hb, ht};
     uint64_t wp[3] = {0ULL, 0ULL, TEST_BATCH_PT};
-    uint64_t ovas[3] = {0}, ovals[3] = {0};
+    uint64_t ovas[4] = {0}, ovals[4] = {0};
     uint32_t ocnt = 0;
     int all_hw = 0;
-    ASSERT(nv_sync_get_wait_sems_batch(bt, wh, wp, 3U, ovas, ovals, &ocnt, &all_hw) == 0);
-    ASSERT(all_hw == 1 && ocnt == 2U);
+    ASSERT(nv_sync_get_wait_sems_batch(bt, wh, wp, 3U, ovas, ovals, 4U, &ocnt, &all_hw) == 0);
+    ASSERT(all_hw == 1 && ocnt == 1U);
     ASSERT(ovas[0] == bva && ovals[0] == btgt);
-    ASSERT(ovas[1] == bva && ovals[1] == btgt);
 
     uint32_t swh[2] = {hb, hemp};
     uint64_t swp[2] = {0ULL, 0ULL};
-    ASSERT(nv_sync_get_wait_sems_batch(bt, swh, swp, 2U, ovas, ovals, &ocnt, &all_hw) == 0);
+    ASSERT(nv_sync_get_wait_sems_batch(bt, swh, swp, 2U, ovas, ovals, 4U, &ocnt, &all_hw) == 0);
     ASSERT(all_hw == 0 && ocnt == 0U);
 
     nv_sync_write_sem(bslot, btgt);
@@ -298,6 +299,32 @@ TEST(test_nv_kernel_mmu_and_sync) {
     uint64_t qpt = 0;
     ASSERT(nv_sync_ioctl_query(bt, &ht, &qpt, 1, 0) == 0);
     ASSERT(qpt == TEST_BATCH_PT);
+
+    /* Multi-queue out-of-order timeline wait & SW signal ordering check. */
+    uint32_t hmq = 0, hmb = 0;
+    ASSERT(nv_sync_ioctl_create(bt, 0, &hmq) == 0);
+    ASSERT(nv_sync_ioctl_create(bt, 0, &hmb) == 0);
+    uint64_t mva1 = 0, mtgt1 = 0, mva2 = 0, mtgt2 = 0;
+    uint32_t msl1 = 0, msl2 = 0;
+    ASSERT(nv_sync_alloc_sem_seq(&mva1, &msl1, &mtgt1) == 0);
+    ASSERT(nv_sync_alloc_sem_seq(&mva2, &msl2, &mtgt2) == 0);
+    uint64_t p1 = 10ULL, p2 = 11ULL, p3 = 12ULL;
+    ASSERT(nv_sync_attach_fences_batch(bt, &hmq, &p1, 1U, msl1, mtgt1, 1) == 0);
+    ASSERT(nv_sync_attach_fences_batch(bt, &hmq, &p2, 1U, msl2, mtgt2, 1) == 0);
+    ASSERT(nv_sync_ioctl_signal(bt, &hmq, &p3, 1) == 0);
+    nv_sync_write_sem(msl2, mtgt2);
+    ASSERT(nv_sync_ioctl_query(bt, &hmq, &qpt, 1, 0) == 0);
+    ASSERT(qpt == 0ULL);
+    EXPECT_EQ(nv_sync_ioctl_wait(0, bt, &hmq, &p3, 1, 0, 0, 1, 0), -ETIME);
+    ASSERT(nv_sync_get_wait_sems_batch(bt, &hmq, &p3, 1U, ovas, ovals, 4U, &ocnt, &all_hw) == 0);
+    ASSERT(all_hw == 1 && ocnt == 1U && ovas[0] == mva1 && ovals[0] == mtgt1);
+    ASSERT(nv_sync_ioctl_transfer(bt, hmq, p3, hmb, 0, 0) == 0);
+    EXPECT_EQ(nv_sync_ioctl_wait(0, bt, &hmb, 0, 1, 0, 0, 0, 0), -ETIME);
+    nv_sync_write_sem(msl1, mtgt1);
+    EXPECT_EQ(nv_sync_ioctl_wait(0, bt, &hmb, 0, 1, 0, 0, 0, 0), 0);
+    ASSERT(nv_sync_ioctl_query(bt, &hmq, &qpt, 1, 0) == 0);
+    ASSERT(qpt == p3);
+
     nv_syncobj_table_destroy(bt);
 
     uint64_t bva2 = 0, btgt2 = 0;
@@ -456,6 +483,10 @@ TEST(test_nv_kernel_mmu_ver3) {
 }
 
 extern int nv_drm_test_prime_roundtrip(void);
+extern int nv_drm_test_ia32_mmap_bounds(void);
+extern int nv_drm_test_large_bo_vm_bind(void);
+extern int nv_drm_test_client_pool(void);
+extern int nv_drm_test_vmb_hist_and_drain(void);
 
 TEST(test_nv_rtx6000_ada_and_prime) {
   /* RTX 6000 Ada (10de:26b1) 48 GiB non-ECC and ECC LOCAL_MEM_RANGE decoding.
@@ -472,6 +503,190 @@ TEST(test_nv_rtx6000_ada_and_prime) {
 
   /* PRIME/DMA-BUF export, cross-client import, lseek size & refcount lifecycle. */
   EXPECT_EQ(nv_drm_test_prime_roundtrip(), 0);
+  /* IA-32 & 64-bit compat VA bounds for DRM GART BO and BAR1 VRAM mmap. */
+  EXPECT_EQ(nv_drm_test_ia32_mmap_bounds(), 0);
+  /* 3.984 GiB (0xFF000000) & 4 GiB VRAM BO alloc + VM_BIND + unmap lifecycle. */
+  EXPECT_EQ(nv_drm_test_large_bo_vm_bind(), 0);
+  /* 128-client DRM pool + lazy 4 KiB GEM handle page lifecycle. */
+  EXPECT_EQ(nv_drm_test_client_pool(), 0);
+  tests_run++;
+}
+
+/*
+ * Invariant 5 (Mixed-page-size & sparse splitting on VER2 Ada + VER3 Blackwell):
+ *   - 2 MiB sparse -> 64 KiB tile bind -> 4 KiB bind inside a sparse LPT slot
+ *     preserves all 15 sibling 4 KiB sparse PTEs (never downgrades to 0ULL).
+ *   - 2 MiB valid leaf split by 64 KiB/4 KiB binds and partial unmaps preserves
+ *     exact sibling physical addresses and returns every kernel frame on destroy.
+ */
+TEST(test_nv_kernel_mmu_mixed_splits) {
+  static constexpr uint64_t VA_MIX_BASE = 0x3FFDC00000ULL;
+  static constexpr uint64_t PA_BASE_A   = 0x100000000ULL;
+  static constexpr uint64_t PA_BASE_B   = 0x200000000ULL;
+  const int vers[2] = { NV_MMU_VER2, NV_MMU_VER3 };
+
+  int f_before = frame_free_count();
+  for (int vi = 0; vi < 2; vi++) {
+    struct nv_vmm vmm;
+    ASSERT(nv_mmu_create_vmm_ver(&vmm, 0, 1, 0, 1, vers[vi], 0, 0) == 0);
+
+    uint64_t pte = 0, pa = 0;
+    uint32_t pg = 0;
+    int sys = -1, sp = -1;
+
+    /* 2M sparse -> 64K valid slot 0 -> 4K valid inside sparse slot 1 (+0x1E000) */
+    ASSERT(nv_mmu_map_sparse(&vmm, VA_MIX_BASE, NV_PAGE_2M) == 0);
+    ASSERT(nv_mmu_map_range(&vmm, VA_MIX_BASE, NV_PAGE_64K, NV_PAGE_64K,
+                            NV_MEM_TARGET_VRAM, PA_BASE_A, 0, 0,
+                            TEST_MMU_KIND_GENERIC, 0, 0) == 0);
+    ASSERT(nv_mmu_map_range(&vmm, VA_MIX_BASE + 0x1E000ULL, NV_PAGE_4K,
+                            NV_PAGE_4K, NV_MEM_TARGET_VRAM, PA_BASE_B,
+                            0, 0, TEST_MMU_KIND_GENERIC, 0, 0) == 0);
+    EXPECT_EQ(nv_mmu_inspect_va(&vmm, VA_MIX_BASE + 0x1E000ULL,
+                                &pte, &pa, &pg, &sys, &sp), 0);
+    ASSERT(pg == (uint32_t)NV_PAGE_4K && pa == PA_BASE_B && sp == 0);
+    EXPECT_EQ(nv_mmu_inspect_va(&vmm, VA_MIX_BASE + 0x10000ULL,
+                                &pte, &pa, &pg, &sys, &sp), -ENOENT);
+    ASSERT(pg == (uint32_t)NV_PAGE_4K && sp == 1);
+    EXPECT_EQ(nv_mmu_inspect_va(&vmm, VA_MIX_BASE + 0x20000ULL,
+                                &pte, &pa, &pg, &sys, &sp), -ENOENT);
+    ASSERT(pg == (uint32_t)NV_PAGE_64K && sp == 1);
+
+    /* 2M valid leaf -> partial 64K unmap -> partial 4K unmap preserves siblings */
+    uint64_t va2 = VA_MIX_BASE + NV_PAGE_2M;
+    ASSERT(nv_mmu_map_range(&vmm, va2, NV_PAGE_2M, NV_PAGE_2M,
+                            NV_MEM_TARGET_VRAM, PA_BASE_A, 0, 0,
+                            TEST_MMU_KIND_GENERIC, 1, 0) == 0);
+    ASSERT(nv_mmu_unmap_range(&vmm, va2 + 0x20000ULL, NV_PAGE_64K) == 0);
+    EXPECT_EQ(nv_mmu_inspect_va(&vmm, va2 + 0x20000ULL,
+                                &pte, &pa, &pg, &sys, &sp), -ENOENT);
+    ASSERT(sp == 0);
+    ASSERT(nv_mmu_unmap_range(&vmm, va2 + 0x12000ULL, NV_PAGE_4K) == 0);
+    EXPECT_EQ(nv_mmu_inspect_va(&vmm, va2 + 0x12000ULL,
+                                &pte, &pa, &pg, &sys, &sp), -ENOENT);
+    ASSERT(sp == 0);
+    EXPECT_EQ(nv_mmu_inspect_va(&vmm, va2 + 0x11000ULL,
+                                &pte, &pa, &pg, &sys, &sp), 0);
+    ASSERT(pg == (uint32_t)NV_PAGE_4K && pa == PA_BASE_A + 0x11000ULL);
+
+    nv_mmu_destroy_vmm(&vmm);
+  }
+  ASSERT(frame_free_count() == f_before);
+  tests_run++;
+}
+
+/*
+ * Invariant 6 (Sparse VA OP_UNMAP restoration, sysmem kind sanitization, and
+ * coherent GART default):
+ *   - Non-sparse OP_UNMAP inside an active OP_MAP|SPARSE region restores
+ *     non-faulting sparse PTEs (never faulting 0ULL) while zeroing adjacent
+ *     non-sparse subranges; OP_UNMAP|SPARSE clears PTEs and frees metadata.
+ *   - Compressed PTE kinds (0x08..0x0E) map to uncompressed on sysmem GART
+ *     and invalid kind 0x07 clamps to 0.
+ *   - GART sysmem defaults to VOL=1 coherent (nv_gart_l2_cached_enabled()==0).
+ */
+TEST(test_nv_kernel_sparse_unmap_and_kind) {
+  static constexpr uint64_t VA_SP_BASE = 0x3FE0000000ULL;
+  static constexpr uint64_t PA_SP_TILE = 0x120000000ULL;
+  static constexpr uint64_t SPAN_4M    = 2ULL * NV_PAGE_2M;
+  const int vers[2] = { NV_MMU_VER2, NV_MMU_VER3 };
+
+  EXPECT_EQ(nv_gart_l2_cached_enabled(), 0);
+  EXPECT_EQ((int)nv_mmu_sanitize_kind(0x08U, 1), 0x08);
+  EXPECT_EQ((int)nv_mmu_sanitize_kind(0x08U, 0), 0x06);
+  EXPECT_EQ((int)nv_mmu_sanitize_kind(0x0AU, 0), 0x02);
+  EXPECT_EQ((int)nv_mmu_sanitize_kind(0x07U, 1), 0x00);
+  EXPECT_EQ((int)nv_mmu_sanitize_kind(0x0FU, 0), 0x00);
+
+  int f_before = frame_free_count();
+  for (int vi = 0; vi < 2; vi++) {
+    struct nv_vmm vmm;
+    ASSERT(nv_mmu_create_vmm_ver(&vmm, 0, 1, 0, 1, vers[vi], 0, 0) == 0);
+
+    uint64_t pte = 0, pa = 0;
+    uint32_t pg = 0;
+    int sys = -1, sp = -1;
+
+    ASSERT(nv_mmu_sparse_region_map(&vmm, VA_SP_BASE, SPAN_4M) == 0);
+    ASSERT(nv_mmu_map_range(&vmm, VA_SP_BASE + NV_PAGE_64K, NV_PAGE_64K,
+                            NV_PAGE_64K, NV_MEM_TARGET_VRAM, PA_SP_TILE, 0, 0,
+                            TEST_MMU_KIND_GENERIC, 0, 0) == 0);
+    ASSERT(nv_mmu_map_range(&vmm, VA_SP_BASE - NV_PAGE_64K, NV_PAGE_64K,
+                            NV_PAGE_64K, NV_MEM_TARGET_VRAM,
+                            PA_SP_TILE + NV_PAGE_64K, 0, 0, 0, 0, 0) == 0);
+
+    /* Straddling non-sparse unmap: zero outside sparse region, sparse inside. */
+    ASSERT(nv_mmu_unmap_preserve_sparse(&vmm, VA_SP_BASE - NV_PAGE_64K,
+                                        3ULL * NV_PAGE_64K) == 0);
+    EXPECT_EQ(nv_mmu_inspect_va(&vmm, VA_SP_BASE - NV_PAGE_64K,
+                                &pte, &pa, &pg, &sys, &sp), -ENOENT);
+    EXPECT_EQ(sp, 0);
+    EXPECT_EQ(nv_mmu_inspect_va(&vmm, VA_SP_BASE + NV_PAGE_64K,
+                                &pte, &pa, &pg, &sys, &sp), -ENOENT);
+    EXPECT_EQ(sp, 1);
+
+    /* Explicit OP_UNMAP|SPARSE removes sparse region and zeroes PTEs. */
+    ASSERT(nv_mmu_sparse_region_unmap(&vmm, VA_SP_BASE, SPAN_4M) == 0);
+    ASSERT(vmm.sparse_cnt == 0U && vmm.sparse_dir_phys == 0ULL);
+    EXPECT_EQ(nv_mmu_inspect_va(&vmm, VA_SP_BASE + NV_PAGE_64K,
+                                &pte, &pa, &pg, &sys, &sp), -ENOENT);
+    EXPECT_EQ(sp, 0);
+
+    nv_mmu_destroy_vmm(&vmm);
+  }
+  ASSERT(frame_free_count() == f_before);
+  tests_run++;
+}
+
+/*
+ * Invariant 7 (Synchronous VM_BIND OP_UNMAP drain & MMU fault telemetry):
+ *   - nv_sync_free_sem_slot_seq() preserves monotonic target ceilings across
+ *     multi-release channel semaphores even if the GPU never reached last_seq.
+ *   - nv_mmu_query_sparse_near() returns sorted bracketing sparse intervals
+ *     on both VER2 (Ada) and VER3 (Blackwell) with zero frame leaks.
+ *   - VM_BIND history ring buffer wraps cleanly and nv_sync_wait_sems_parked()
+ *     latches initial targets across NV_DRM_PARKED restarts (starvation-free).
+ */
+TEST(test_nv_kernel_drain_and_fault_diag) {
+  ASSERT(nv_sync_init() == 0);
+
+  /* Monotonic slot teardown ceiling (unreached last_seq). */
+  uint64_t va1 = 0, t1 = 0, va2 = 0, t2 = 0;
+  uint32_t s1 = 0, s2 = 0;
+  ASSERT(nv_sync_alloc_sem_seq(&va1, &s1, &t1) == 0);
+  nv_sync_write_sem(s1, t1 + 1ULL);
+  nv_sync_free_sem_slot_seq(s1, t1 + 7ULL);
+  ASSERT(nv_sync_alloc_sem_seq(&va2, &s2, &t2) == 0);
+  ASSERT(s2 == s1 && t2 == t1 + 8ULL);
+  nv_sync_free_sem_slot(s2);
+
+  /* Sparse-interval bracketing query on VER2 & VER3. */
+  static constexpr uint64_t VA_DIAG = 0x3E12000000ULL;
+  static constexpr uint64_t STRIDE  = 2ULL * NV_PAGE_2M;
+  static constexpr uint32_t N_INT   = 8U;
+  static constexpr uint32_t Q_MAX   = 5U;
+  const int vers[2] = { NV_MMU_VER2, NV_MMU_VER3 };
+  int f_before = frame_free_count();
+  for (int vi = 0; vi < 2; vi++) {
+    struct nv_vmm vmm;
+    ASSERT(nv_mmu_create_vmm_ver(&vmm, 0, 1, 0, 1, vers[vi], 0, 0) == 0);
+    uint64_t starts[Q_MAX] = {0}, ends[Q_MAX] = {0};
+    uint32_t total = 99U;
+    ASSERT(nv_mmu_query_sparse_near(&vmm, VA_DIAG, starts, ends, Q_MAX, &total) == 0U);
+    ASSERT(total == 0U);
+    for (uint32_t i = 0; i < N_INT; i++)
+      ASSERT(nv_mmu_sparse_region_map(&vmm, VA_DIAG + (uint64_t)i * STRIDE, NV_PAGE_2M) == 0);
+    uint64_t probe = VA_DIAG + 4ULL * STRIDE + NV_PAGE_4K;
+    ASSERT(nv_mmu_query_sparse_near(&vmm, probe, starts, ends, Q_MAX, &total) == Q_MAX);
+    ASSERT(total == N_INT && starts[0] == VA_DIAG + 2ULL * STRIDE &&
+           starts[2] <= probe && probe < ends[2] &&
+           starts[4] == VA_DIAG + 6ULL * STRIDE);
+    nv_mmu_destroy_vmm(&vmm);
+  }
+  ASSERT(frame_free_count() == f_before);
+
+  /* Ring buffer wraparound + starvation-free parked drain restart test. */
+  EXPECT_EQ(nv_drm_test_vmb_hist_and_drain(), 0);
   tests_run++;
 }
 
@@ -481,6 +696,9 @@ void nv_core_test_suite(void) {
   test_nv_kernel_mmu_and_sync();
   test_nv_kernel_mmu_ver3();
   test_nv_rtx6000_ada_and_prime();
+  test_nv_kernel_mmu_mixed_splits();
+  test_nv_kernel_sparse_unmap_and_kind();
+  test_nv_kernel_drain_and_fault_diag();
 }
 
 #endif /* KERNEL_MODE_UNIT_TEST */

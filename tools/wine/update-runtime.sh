@@ -23,9 +23,10 @@ mkdir -p "$ROOT/third_party/wine"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/CP"
-ln -s "$STAGE" "$TMP/CP/WINE"
+cp -a "$STAGE" "$TMP/CP/WINE"
 tar -C "$TMP" -I 'xz -T0 -6' -cf "$OUT.tmp" CP/WINE
+tar -tJf "$OUT.tmp" CP/WINE/bin/wine >/dev/null
 mv "$OUT.tmp" "$OUT"
-sha256sum "$OUT" > "$ROOT/third_party/wine/SHA256SUMS"
+(cd "$ROOT/third_party/wine" && sha256sum "$(basename "$OUT")") > "$ROOT/third_party/wine/SHA256SUMS"
 echo "packed $OUT ($(du -h "$OUT" | awk '{print $1}'))"
 cat "$ROOT/third_party/wine/SHA256SUMS"

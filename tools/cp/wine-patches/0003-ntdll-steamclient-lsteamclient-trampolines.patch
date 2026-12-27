@@ -1,0 +1,451 @@
+From: ValveSoftware/wine experimental_11.0 (ported to HobbyOS Wine 11.0)
+Subject: [PATCH] ntdll: Setup steamclient trampolines to lsteamclient.
+
+Backport Valve Proton's LGPL-2.1-or-later ntdll steamclient/lsteamclient
+trampoline support from ValveSoftware/wine (experimental_11.0 commits
+c177a34d78, adba6db13e, 1788b23502, 0ec337a475, bb6514f45f, b1cce9c420)
+to upstream Wine 11.0:
+
+- Append C:\Program Files (x86)\Steam to ntdll's system search path so
+  real Valve-signed steamclient{,64}.dll and companions resolve cleanly.
+- When loading native steamclient{,64}.dll or gameoverlayrenderer{,64}.dll
+  (unless PROTON_DISABLE_LSTEAMCLIENT is set to a non-zero value), load
+  builtin lsteamclient.dll and trampoline all matching exports and the
+  entry point from the real mapped PE image into lsteamclient.dll.
+  Supports both direct jump trampolines (default) and exec-fault
+  trampolines (WINESTEAMNOEXEC=1) via steamclient_handle_fault().
+- For 64-bit native steamclient64.dll / gameoverlayrenderer64.dll, redirect
+  tier0_s64.dll and vstdlib_s64.dll imports to ntdll.dll and resolve
+  remaining dependencies (e.g. secur32.dll) while skipping DllMain() via
+  LDR_DONT_CALL_DLLMAIN.  For 32-bit steamclient.dll, skip import
+  resolution and restore OptionalHeader.ImageBase from the on-disk file.
+
+This allows SteamStub v3.1 (.bind) games (e.g. Starfield) to verify the
+real on-disk Valve-signed steamclient64.dll against the in-memory PE image
+while routing Steamworks API calls through Wine's builtin lsteamclient.
+
+Applies to wine-11.0 after 0001 and 0002.
+---
+diff -ruN a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+--- a/dlls/ntdll/loader.c	2026-01-13 09:56:07.000000000 -0600
++++ b/dlls/ntdll/loader.c	2026-12-26 17:44:30.876692268 -0600
+@@ -86,7 +86,7 @@
+ static const WCHAR system_dir[] = L"C:\\windows\\system32\\";
+ 
+ /* system search path */
+-static const WCHAR system_path[] = L"C:\\windows\\system32;C:\\windows\\system;C:\\windows";
++static const WCHAR system_path[] = L"C:\\windows\\system32;C:\\windows\\system;C:\\windows;C:\\Program Files (x86)\\Steam";
+ 
+ static BOOL is_prefix_bootstrap;  /* are we bootstrapping the prefix? */
+ static BOOL imports_fixup_done = FALSE;  /* set once the imports have been fixed up, before attaching them */
+@@ -1133,6 +1133,35 @@
+ }
+ 
+ 
++static BOOL get_env( const WCHAR *var, WCHAR *val, unsigned int len )
++{
++    UNICODE_STRING name, value;
++
++    name.Length = wcslen( var ) * sizeof(WCHAR);
++    name.MaximumLength = name.Length + sizeof(WCHAR);
++    name.Buffer = (WCHAR *)var;
++
++    value.Length = 0;
++    value.MaximumLength = len;
++    value.Buffer = val;
++    if (len >= sizeof(WCHAR)) val[0] = 0;
++
++    return !RtlQueryEnvironmentVariable_U( NULL, &name, &value );
++}
++
++static int use_lsteamclient(void)
++{
++    WCHAR env[32];
++    static int use = -1;
++
++    if (use != -1) return use;
++
++    use = !get_env( L"PROTON_DISABLE_LSTEAMCLIENT", env, sizeof(env) ) || !env[0] || env[0] == '0';
++    if (!use)
++        ERR( "lsteamclient disabled.\n" );
++    return use;
++}
++
+ /*************************************************************************
+  *		import_dll
+  *
+@@ -1170,6 +1199,19 @@
+         return TRUE;
+     }
+ 
++    if (use_lsteamclient())
++    {
++        if ((!strcmp( name, "tier0_s64.dll" ) || !strcmp( name, "vstdlib_s64.dll" )) &&
++            wm->ldr.BaseDllName.Buffer &&
++            (!wcsicmp( wm->ldr.BaseDllName.Buffer, L"steamclient64.dll" ) ||
++             !wcsicmp( wm->ldr.BaseDllName.Buffer, L"gameoverlayrenderer64.dll" )))
++        {
++            TRACE( "%s -> ntdll.\n", name );
++            name = "ntdll.dll";
++            len = strlen( name );
++        }
++    }
++
+     status = build_import_name( wm, buffer, name, len );
+     if (!status) status = load_dll( load_path, buffer, 0, &wmImp, system );
+ 
+@@ -1687,7 +1729,7 @@
+ 
+     /* Skip calls for modules loaded with special load flags */
+ 
+-    if (wm->ldr.Flags & LDR_DONT_RESOLVE_REFS) return STATUS_SUCCESS;
++    if (wm->ldr.Flags & (LDR_DONT_RESOLVE_REFS | LDR_DONT_CALL_DLLMAIN)) return STATUS_SUCCESS;
+     if (wm->ldr.TlsIndex == -1) call_tls_callbacks( wm->ldr.DllBase, reason );
+     if (!entry) return STATUS_SUCCESS;
+ 
+@@ -2254,12 +2296,17 @@
+                               DWORD flags, BOOL system, BOOL redirected, WINE_MODREF **pwm )
+ {
+     static const char builtin_signature[] = "Wine builtin DLL";
++    static HMODULE lsteamclient = NULL;
+     char *signature = (char *)((IMAGE_DOS_HEADER *)*module + 1);
++    UNICODE_STRING lsteamclient_us;
+     BOOL is_builtin;
+     IMAGE_NT_HEADERS *nt;
+     WINE_MODREF *wm;
+     NTSTATUS status;
+     SIZE_T map_size;
++    WCHAR *basename, *tmp;
++    ULONG basename_len;
++    BOOL is_steamclient32 = FALSE;
+ 
+     if (!(nt = RtlImageNtHeader( *module ))) return STATUS_INVALID_IMAGE_FORMAT;
+ 
+@@ -2281,6 +2328,63 @@
+ 
+     update_load_config( *module );
+ 
++    basename = nt_name->Buffer;
++    if ((tmp = wcsrchr( basename, '\\' ))) basename = tmp + 1;
++    if ((tmp = wcsrchr( basename, '/' ))) basename = tmp + 1;
++    basename_len = wcslen( basename );
++    if (basename_len >= 4 && !RtlCompareUnicodeStrings( basename + basename_len - 4, 4, L".dll", 4, TRUE ))
++        basename_len -= 4;
++
++    if (use_lsteamclient() &&
++        ((is_steamclient32 = !RtlCompareUnicodeStrings( basename, basename_len, L"steamclient", 11, TRUE )) ||
++         !RtlCompareUnicodeStrings( basename, basename_len, L"steamclient64", 13, TRUE ) ||
++         !RtlCompareUnicodeStrings( basename, basename_len, L"gameoverlayrenderer", 19, TRUE ) ||
++         !RtlCompareUnicodeStrings( basename, basename_len, L"gameoverlayrenderer64", 21, TRUE )) &&
++        RtlCreateUnicodeStringFromAsciiz( &lsteamclient_us, "lsteamclient.dll" ))
++    {
++        if (lsteamclient || LdrLoadDll( load_path, 0, &lsteamclient_us, &lsteamclient ) == STATUS_SUCCESS)
++        {
++            struct steamclient_setup_trampolines_params params = { .src_mod = *module, .tgt_mod = lsteamclient };
++            WINE_UNIX_CALL( unix_steamclient_setup_trampolines, &params );
++            NtFlushInstructionCache( NtCurrentProcess(), *module, map_size );
++            if (is_steamclient32)
++            {
++                OBJECT_ATTRIBUTES attr;
++                void *addr = *module;
++                SIZE_T size = 0x1000;
++                LARGE_INTEGER offset;
++                IO_STATUS_BLOCK io;
++                DWORD protect_old;
++                HANDLE file = 0;
++
++                wm->ldr.Flags |= LDR_DONT_RESOLVE_REFS;
++                flags |= DONT_RESOLVE_DLL_REFERENCES;
++
++                NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, PAGE_READWRITE, &protect_old );
++                memset( &attr, 0, sizeof(attr) );
++                attr.Length = sizeof(attr);
++                attr.Attributes = OBJ_CASE_INSENSITIVE;
++                attr.ObjectName = (UNICODE_STRING *)nt_name;
++                if (NtOpenFile( &file, GENERIC_READ | SYNCHRONIZE, &attr, &io,
++                                FILE_SHARE_READ | FILE_SHARE_DELETE,
++                                FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE ) == STATUS_SUCCESS)
++                {
++                    offset.QuadPart = (ULONG_PTR)&nt->OptionalHeader.ImageBase - (ULONG_PTR)addr;
++                    NtReadFile( file, 0, NULL, NULL, &io, &nt->OptionalHeader.ImageBase,
++                                sizeof(nt->OptionalHeader.ImageBase), &offset, NULL );
++                    NtClose( file );
++                }
++                TRACE( "steamclient ImageBase %#Ix.\n", nt->OptionalHeader.ImageBase );
++                NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, protect_old, &protect_old );
++            }
++            else
++            {
++                wm->ldr.Flags |= LDR_DONT_CALL_DLLMAIN;
++            }
++        }
++        RtlFreeUnicodeString( &lsteamclient_us );
++    }
++
+     /* fixup imports */
+ 
+     if (!(flags & DONT_RESOLVE_DLL_REFERENCES) &&
+diff -ruN a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+--- a/dlls/ntdll/unix/loader.c	2026-01-13 09:56:07.000000000 -0600
++++ b/dlls/ntdll/unix/loader.c	2026-12-26 17:44:30.877013843 -0600
+@@ -1129,6 +1129,129 @@
+ #endif /* SO_DLLS_SUPPORTED */
+ 
+ 
++static ULONG_PTR find_named_export( HMODULE module, const IMAGE_EXPORT_DIRECTORY *exports, const char *name );
++static inline void *get_rva( void *module, ULONG_PTR addr );
++static const void *get_module_data_dir( HMODULE module, ULONG dir, ULONG *size );
++
++static void *steamclient_srcs[256];
++static void *steamclient_tgts[256];
++static int steamclient_count;
++
++void *steamclient_handle_fault( LPCVOID addr, DWORD err )
++{
++    int i;
++
++    if (!(err & EXCEPTION_EXECUTE_FAULT)) return NULL;
++
++    for (i = 0; i < steamclient_count; ++i)
++    {
++        if (addr == steamclient_srcs[i])
++            return steamclient_tgts[i];
++    }
++
++    return NULL;
++}
++
++static void steamclient_write_jump_x64( void *src_addr, ULONGLONG tgt_addr )
++{
++    static const char mov[] = { 0x48, 0xb8 };
++    static const char jmp[] = { 0xff, 0xe0 };
++    memcpy( src_addr, mov, sizeof(mov) );
++    memcpy( (char *)src_addr + sizeof(mov), &tgt_addr, sizeof(tgt_addr) );
++    memcpy( (char *)src_addr + sizeof(mov) + sizeof(tgt_addr), jmp, sizeof(jmp) );
++}
++
++static void steamclient_write_jump_x86( void *src_addr, ULONG tgt_addr )
++{
++    static const char mov[] = { 0xb8 };
++    static const char jmp[] = { 0xff, 0xe0 };
++    memcpy( src_addr, mov, sizeof(mov) );
++    memcpy( (char *)src_addr + sizeof(mov), &tgt_addr, sizeof(tgt_addr) );
++    memcpy( (char *)src_addr + sizeof(mov) + sizeof(tgt_addr), jmp, sizeof(jmp) );
++}
++
++static NTSTATUS steamclient_setup_trampolines( void *args )
++{
++    static int noexec_cached = -1;
++
++    struct steamclient_setup_trampolines_params *params = args;
++    HMODULE src_mod = params->src_mod, tgt_mod = params->tgt_mod;
++    SYSTEM_BASIC_INFORMATION info;
++    IMAGE_NT_HEADERS *src_nt = get_rva( src_mod, ((IMAGE_DOS_HEADER *)src_mod)->e_lfanew );
++    IMAGE_NT_HEADERS *tgt_nt = get_rva( tgt_mod, ((IMAGE_DOS_HEADER *)tgt_mod)->e_lfanew );
++    IMAGE_SECTION_HEADER *src_sec = IMAGE_FIRST_SECTION( src_nt );
++    BOOL x64 = src_nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC;
++    const IMAGE_EXPORT_DIRECTORY *src_exp, *tgt_exp;
++    const DWORD *names;
++    SIZE_T size;
++    void *addr, *src_addr, *tgt_addr;
++    char *name, *wsne;
++    UINT_PTR page_mask;
++    DWORD i;
++
++    if (noexec_cached == -1)
++        noexec_cached = (wsne = getenv( "WINESTEAMNOEXEC" )) && atoi( wsne );
++
++    virtual_get_system_info( &info, !!NtCurrentTeb()->WowTebOffset );
++    page_mask = info.PageSize - 1;
++
++    for (i = 0; i < src_nt->FileHeader.NumberOfSections; ++i)
++    {
++        if (memcmp( src_sec[i].Name, ".text", 5 )) continue;
++        addr = (void *)(((UINT_PTR)src_mod + src_sec[i].VirtualAddress) & ~page_mask);
++        size = (src_sec[i].Misc.VirtualSize + page_mask) & ~page_mask;
++        if (noexec_cached) mprotect( addr, size, PROT_READ );
++        else mprotect( addr, size, PROT_READ | PROT_WRITE | PROT_EXEC );
++    }
++
++    src_exp = get_module_data_dir( src_mod, IMAGE_FILE_EXPORT_DIRECTORY, NULL );
++    tgt_exp = get_module_data_dir( tgt_mod, IMAGE_FILE_EXPORT_DIRECTORY, NULL );
++    if (src_exp && tgt_exp && src_exp->AddressOfNames)
++    {
++        names = (const DWORD *)((UINT_PTR)src_mod + src_exp->AddressOfNames);
++        for (i = 0; i < src_exp->NumberOfNames; ++i)
++        {
++            if (!names[i] || !(name = (char *)((UINT_PTR)src_mod + names[i]))) continue;
++            if (!(src_addr = (void *)find_named_export( src_mod, src_exp, name ))) continue;
++            if (!(tgt_addr = (void *)find_named_export( tgt_mod, tgt_exp, name ))) continue;
++            assert( steamclient_count < ARRAY_SIZE(steamclient_srcs) );
++            steamclient_srcs[steamclient_count] = src_addr;
++            steamclient_tgts[steamclient_count] = tgt_addr;
++            if (!noexec_cached)
++            {
++                if (x64) steamclient_write_jump_x64( src_addr, (ULONG_PTR)tgt_addr );
++                else steamclient_write_jump_x86( src_addr, PtrToUlong(tgt_addr) );
++            }
++            else steamclient_count++;
++        }
++    }
++
++    if (x64)
++    {
++        IMAGE_NT_HEADERS64 *src_nt64 = (IMAGE_NT_HEADERS64 *)src_nt, *tgt_nt64 = (IMAGE_NT_HEADERS64 *)tgt_nt;
++        src_addr = (void *)((UINT_PTR)src_mod + src_nt64->OptionalHeader.AddressOfEntryPoint);
++        tgt_addr = (void *)((UINT_PTR)tgt_mod + tgt_nt64->OptionalHeader.AddressOfEntryPoint);
++    }
++    else
++    {
++        IMAGE_NT_HEADERS32 *src_nt32 = (IMAGE_NT_HEADERS32 *)src_nt, *tgt_nt32 = (IMAGE_NT_HEADERS32 *)tgt_nt;
++        src_addr = (void *)((UINT_PTR)src_mod + src_nt32->OptionalHeader.AddressOfEntryPoint);
++        tgt_addr = (void *)((UINT_PTR)tgt_mod + tgt_nt32->OptionalHeader.AddressOfEntryPoint);
++    }
++
++    assert( steamclient_count < ARRAY_SIZE(steamclient_srcs) );
++    steamclient_srcs[steamclient_count] = src_addr;
++    steamclient_tgts[steamclient_count] = tgt_addr;
++    if (!noexec_cached)
++    {
++        if (x64) steamclient_write_jump_x64( src_addr, (ULONG_PTR)tgt_addr );
++        else steamclient_write_jump_x86( src_addr, PtrToUlong(tgt_addr) );
++    }
++    else steamclient_count++;
++
++    return STATUS_SUCCESS;
++}
++
+ static const unixlib_entry_t unix_call_funcs[] =
+ {
+     load_so_dll,
+@@ -1139,6 +1262,7 @@
+     unixcall_wine_server_handle_to_fd,
+     unixcall_wine_spawnvp,
+     system_time_precise,
++    steamclient_setup_trampolines,
+ };
+ 
+ 
+@@ -1147,6 +1271,19 @@
+ static NTSTATUS wow64_load_so_dll( void *args ) { return STATUS_INVALID_IMAGE_FORMAT; }
+ static NTSTATUS wow64_unwind_builtin_dll( void *args ) { return STATUS_UNSUCCESSFUL; }
+ 
++static NTSTATUS wow64_steamclient_setup_trampolines( void *args )
++{
++    struct
++    {
++        ULONG src_mod;
++        ULONG tgt_mod;
++    } const *params32 = args;
++    struct steamclient_setup_trampolines_params params;
++    params.src_mod = (HMODULE)(UINT_PTR)params32->src_mod;
++    params.tgt_mod = (HMODULE)(UINT_PTR)params32->tgt_mod;
++    return steamclient_setup_trampolines( &params );
++}
++
+ const unixlib_entry_t unix_call_wow64_funcs[] =
+ {
+     wow64_load_so_dll,
+@@ -1157,6 +1294,7 @@
+     wow64_wine_server_handle_to_fd,
+     wow64_wine_spawnvp,
+     system_time_precise,
++    wow64_steamclient_setup_trampolines,
+ };
+ 
+ #endif  /* _WIN64 */
+diff -ruN a/dlls/ntdll/unix/signal_i386.c b/dlls/ntdll/unix/signal_i386.c
+--- a/dlls/ntdll/unix/signal_i386.c	2026-01-13 09:56:07.000000000 -0600
++++ b/dlls/ntdll/unix/signal_i386.c	2026-12-26 17:44:30.877233866 -0600
+@@ -1952,6 +1952,7 @@
+     struct xcontext xcontext;
+     ucontext_t *ucontext = sigcontext;
+     void *stack = setup_exception_record( sigcontext, &rec, &xcontext );
++    void *steamclient_addr = NULL;
+ 
+     switch (TRAP_sig(ucontext))
+     {
+@@ -1986,6 +1987,12 @@
+         }
+         break;
+     case TRAP_x86_PAGEFLT:  /* Page fault */
++        if ((steamclient_addr = steamclient_handle_fault( siginfo->si_addr, (ERROR_sig(ucontext) >> 1) & 0x09 )))
++        {
++            EIP_sig(ucontext) = (intptr_t)steamclient_addr;
++            return;
++        }
++
+         rec.NumberParameters = 2;
+         rec.ExceptionInformation[0] = (ERROR_sig(ucontext) >> 1) & 0x09;
+         rec.ExceptionInformation[1] = (ULONG_PTR)siginfo->si_addr;
+diff -ruN a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+--- a/dlls/ntdll/unix/signal_x86_64.c	2026-12-26 17:44:30.868221291 -0600
++++ b/dlls/ntdll/unix/signal_x86_64.c	2026-12-26 17:44:30.877537880 -0600
+@@ -2396,6 +2396,7 @@
+     ucontext_t *ucontext = init_handler( sigcontext );
+     EXCEPTION_RECORD rec = { 0 };
+     struct xcontext context;
++    void *steamclient_addr = NULL;
+ 
+     rec.ExceptionAddress = (void *)RIP_sig(ucontext);
+     save_context( &context, ucontext );
+@@ -2429,6 +2430,13 @@
+         }
+         break;
+     case TRAP_x86_PAGEFLT:  /* Page fault */
++        if ((steamclient_addr = steamclient_handle_fault( siginfo->si_addr, (ERROR_sig(ucontext) >> 1) & 0x09 )))
++        {
++            RIP_sig(ucontext) = (intptr_t)steamclient_addr;
++            leave_handler( ucontext );
++            return;
++        }
++
+         rec.NumberParameters = 2;
+         rec.ExceptionInformation[0] = (ERROR_sig(ucontext) >> 1) & 0x09;
+         rec.ExceptionInformation[1] = (ULONG_PTR)siginfo->si_addr;
+diff -ruN a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+--- a/dlls/ntdll/unix/unix_private.h	2026-01-13 09:56:07.000000000 -0600
++++ b/dlls/ntdll/unix/unix_private.h	2026-12-26 17:44:30.875654284 -0600
+@@ -272,6 +272,7 @@
+                                              data_size_t *ret_len );
+ extern NTSTATUS system_time_precise( void *args );
+ 
++extern void *steamclient_handle_fault( LPCVOID addr, DWORD err );
+ extern void *anon_mmap_fixed( void *start, size_t size, int prot, int flags );
+ extern void *anon_mmap_alloc( size_t size, int prot );
+ extern void virtual_init(void);
+diff -ruN a/dlls/ntdll/unixlib.h b/dlls/ntdll/unixlib.h
+--- a/dlls/ntdll/unixlib.h	2026-01-13 09:56:07.000000000 -0600
++++ b/dlls/ntdll/unixlib.h	2026-12-26 17:44:30.875614654 -0600
+@@ -66,6 +66,12 @@
+     CONTEXT                    *context;
+ };
+ 
++struct steamclient_setup_trampolines_params
++{
++    HMODULE src_mod;
++    HMODULE tgt_mod;
++};
++
+ enum ntdll_unix_funcs
+ {
+     unix_load_so_dll,
+@@ -76,6 +82,7 @@
+     unix_wine_server_handle_to_fd,
+     unix_wine_spawnvp,
+     unix_system_time_precise,
++    unix_steamclient_setup_trampolines,
+ };
+ 
+ extern unixlib_handle_t __wine_unixlib_handle;
+diff -ruN a/include/winternl.h b/include/winternl.h
+--- a/include/winternl.h	2026-01-13 09:56:07.000000000 -0600
++++ b/include/winternl.h	2026-12-26 17:44:30.875445731 -0600
+@@ -4005,6 +4005,7 @@
+ /* these ones is Wine specific */
+ #define LDR_DONT_RESOLVE_REFS           0x40000000
+ #define LDR_WINE_INTERNAL               0x80000000
++#define LDR_DONT_CALL_DLLMAIN           0x20000000
+ 
+ /* flag for LdrAddRefDll */
+ #define LDR_ADDREF_DLL_PIN              0x00000001

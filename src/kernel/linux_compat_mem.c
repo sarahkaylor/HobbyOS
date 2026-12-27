@@ -486,6 +486,17 @@ static int l_mem_mremap(struct process *p, struct trap_frame *tf) {
     goto out;
   }
 
+  struct process *g = process_group(p);
+  int ia32 = 0;
+#ifdef __x86_64__
+  ia32 = (((p->abi_flags | (g ? g->abi_flags : 0)) & PROC_FLAG_LINUX_IA32) !=
+          0) ||
+         (as->layout == VM_LAYOUT_COMPAT && as->va_hi &&
+          as->va_hi <= 0x100000000ULL);
+#else
+  (void)g;
+#endif
+
   /* Grow.  Only a range that ends at the region's end may grow in place:
      regions merge across adjacent mappings, so a region that extends past
      old_addr + old_len holds OTHER mappings' pages.  Treating that tail as
@@ -498,7 +509,8 @@ static int l_mem_mremap(struct process *p, struct trap_frame *tf) {
      vma->vm_end - addr to expand in place; otherwise it moves (and splits)
      the VMA. */
   uint64_t ext = old_addr + new_len;
-  if (!fixed && old_addr + old_len == covered_end) {
+  if (!fixed && ext >= old_addr && old_addr + old_len == covered_end &&
+      !(ia32 && ext > 0xFFFF0000ULL)) {
     uint64_t ins = covered_end;
     int64_t ext_off = obj ? (int64_t)(obj_off + (ins - old_addr)) : 0;
     if (vm_region_insert(as, ins, ext - ins, prot, kind, rflags, obj,
@@ -533,6 +545,7 @@ static int l_mem_mremap(struct process *p, struct trap_frame *tf) {
   if (flags & L_MREMAP_FIXED) {
     if (!new_addr || (new_addr & (LPG - 1))) { ret = -EINVAL; goto out; }
     if (new_addr + new_len < new_addr) { ret = -EINVAL; goto out; }
+    if (ia32 && new_addr + new_len > 0xFFFF0000ULL) { ret = -EINVAL; goto out; }
     if (new_addr < old_addr + old_len && old_addr < new_addr + new_len) {
       ret = -EINVAL; /* overlapping move: Linux refuses */
       goto out;
@@ -544,9 +557,8 @@ static int l_mem_mremap(struct process *p, struct trap_frame *tf) {
     if (frc != 0) { ret = frc; goto out; }
     dst = new_addr;
   } else {
-    int hrc = vm_region_alloc_hole(as, USER_MMAP_BASE_V2, USER_MMAP_LIMIT_V2,
-                                   new_len, ins_prot, kind, rflags, obj,
-                                   obj_off, &dst);
+    int hrc = vm_region_alloc_user_hole(as, ia32, 0, 0, new_len, ins_prot, kind,
+                                        rflags, obj, obj_off, &dst);
     if (hrc != 0) { ret = hrc; goto out; }
   }
 
