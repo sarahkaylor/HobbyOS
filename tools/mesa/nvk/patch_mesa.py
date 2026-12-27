@@ -781,6 +781,64 @@ def patch_nvk_memory_limits(src):
     )
 
 
+def patch_nvk_dgc_qmd_cb0_mask(src):
+    """Mask out previous CB0 ADDR_UPPER bits before ORing root_addr in DGC CS.
+
+    In Mesa 26.2.6 nvk_cmd_indirect.c:build_process_cs_cmd_seq(), patching the
+    DGC compute QMD's CB0 root-descriptor address ORed root_addr's upper bits
+    directly onto the template QMD's cb0_addr_hi_dw without clearing the old
+    CONSTANT_BUFFER_ADDR_UPPER(0) bitfield first. When the template QMD came
+    from nvk_cmd_flush_cs_qmd() (root_desc_addr in GART upload heap, e.g.
+    0x3FD6xxxxxx) or an Indirect Execution Set (0xc0ffee000) and the DGC
+    preprocess buffer landed in a different 4 GiB VA slab (e.g. VRAM
+    0x3DCBB00xxx), old_hi | new_hi (0x3F | 0x3D = 0x3F) corrupted CB0 to the
+    wrong VA, causing the dispatched compute shader to read NULL descriptors
+    and fault with FAULT_PDE va=0x0 / SM MMU_NACK (Xid 31).
+    """
+    p = os.path.join(src, "src/nouveau/vulkan/nvk_cmd_indirect.c")
+    replace_once(
+        p,
+        """            struct nak_qmd_cbuf_desc_layout cb0_layout =
+               nak_get_qmd_cbuf_desc_layout(&pdev->info, 0);
+            assert(cb0_layout.addr_lo_start % 32 == 0);
+            assert(cb0_layout.addr_hi_start == cb0_layout.addr_lo_start + 32);
+            const uint32_t cb0_addr_lo_dw = cb0_layout.addr_lo_start / 32;
+            const uint32_t cb0_addr_hi_dw = cb0_layout.addr_hi_start / 32;
+            nir_def *root_addr_shifted =
+               nir_ushr_imm(b, root_addr, cb0_layout.addr_shift);
+            qmd_repl[cb0_addr_lo_dw] =
+               nir_unpack_64_2x32_split_x(b, root_addr_shifted);
+            qmd_repl[cb0_addr_hi_dw] =
+               nir_ior(b, load_global_dw(b, shader_qmd_addr, cb0_addr_hi_dw),
+                          nir_unpack_64_2x32_split_y(b, root_addr_shifted));""",
+        """            struct nak_qmd_cbuf_desc_layout cb0_layout =
+               nak_get_qmd_cbuf_desc_layout(&pdev->info, 0);
+            assert(cb0_layout.addr_lo_start % 32 == 0);
+            assert(cb0_layout.addr_hi_start == cb0_layout.addr_lo_start + 32);
+            assert(cb0_layout.addr_hi_end > cb0_layout.addr_hi_start);
+            assert(cb0_layout.addr_hi_end - cb0_layout.addr_hi_start < 32);
+            const uint32_t cb0_addr_lo_dw = cb0_layout.addr_lo_start / 32;
+            const uint32_t cb0_addr_hi_dw = cb0_layout.addr_hi_start / 32;
+            const uint32_t cb0_addr_hi_mask =
+               BITFIELD_MASK(cb0_layout.addr_hi_end - cb0_layout.addr_hi_start);
+            nir_def *root_addr_shifted =
+               nir_ushr_imm(b, root_addr, cb0_layout.addr_shift);
+            qmd_repl[cb0_addr_lo_dw] =
+               nir_unpack_64_2x32_split_x(b, root_addr_shifted);
+            /* HB_NVK_DGC_CB0_HI_MASK: clear template QMD's previous CB0
+             * ADDR_UPPER bits before ORing in root_addr's upper bits so
+             * cross-4GiB DGC preprocess buffers never inherit stale bits. */
+            nir_def *old_cb0_hi =
+               nir_iand_imm(b, load_global_dw(b, shader_qmd_addr, cb0_addr_hi_dw),
+                            ~cb0_addr_hi_mask);
+            qmd_repl[cb0_addr_hi_dw] =
+               nir_ior(b, old_cb0_hi,
+                          nir_iand_imm(b, nir_unpack_64_2x32_split_y(b, root_addr_shifted),
+                                       cb0_addr_hi_mask));""",
+        "nvk_cmd_indirect.c mask CB0 ADDR_UPPER before OR",
+    )
+
+
 def patch_nvk_wsi(src):
     p = os.path.join(src, "src/nouveau/vulkan/nvk_wsi.c")
     with open(p, "r", encoding="utf-8") as f:
@@ -1913,6 +1971,7 @@ def main():
     patch_nvk_wsi(src)
     patch_nvk_large_pages(src)
     patch_nvk_memory_limits(src)
+    patch_nvk_dgc_qmd_cb0_mask(src)
     patch_vk_log(src)
     patch_glx_client_only(src)
     patch_libdrm_if_present(src)
