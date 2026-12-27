@@ -1394,6 +1394,180 @@ static void test_dmabuf_sync_fence_tear_free(void) {
   printf("[PASS] test_dmabuf_sync_fence_tear_free (150 frames, 0 torn, 10k leak-free)\n");
 }
 
+/*
+ * ---- Test 7: >= 4 GiB Single BOs (0xFF000000 Starfield + 4 GiB + 5 GiB) --
+ * Verifies:
+ *   - 48 GiB VRAM buddy allocates 0xFF000000 (3.984 GiB), 0x100000000 (4 GiB),
+ *     and 0x140000000 (5 GiB) with 2 MiB alignment and exact tail-trimming, and
+ *     rejects uint64_t overflow sizes cleanly.
+ *   - Both VER2 (Ada 5-level) and VER3 (Blackwell 6-level) GPU MMUs map, look
+ *     up (start/mid/end), sparse-map, and unmap 0xFF000000 and 4 GiB spans
+ *     with zero frame leaks.
+ *   - 3-level GART directory (> 1 GiB up to 16 GiB): rejects > 16 GiB &
+ *     uint64_t overflow, rolls back partial 4 GiB OOM cleanly without leaking
+ *     frames or corrupting nv_gart_used_bytes(), resolves 64-bit page indices
+ *     across all 4 GiB quadrants, maps a page at bo_offset = 0xFFFFF000 into
+ *     the GPU MMU, and tears down cleanly with zero leaked frames.
+ */
+static void test_large_4g_vram_gart_and_mmu(void) {
+  constexpr uint64_t VRAM_BASE   = 0x10000000ULL;
+  constexpr uint64_t VRAM_48G    = 48ULL * TEST_GIB;
+  constexpr uint64_t SZ_SF       = 0xFF000000ULL;  /* 3.984 GiB Starfield BO */
+  constexpr uint64_t SZ_4G       = 0x100000000ULL; /* 4.000 GiB BO */
+  constexpr uint64_t SZ_5G       = 0x140000000ULL; /* 5.000 GiB non-pow2 BO */
+  constexpr uint64_t VA_SF       = 0x400000000ULL;
+  constexpr uint64_t VA_4G       = 0x800000000ULL;
+  constexpr uint64_t VA_SPARSE   = 0xC00000000ULL;
+
+  int start_frames = host_live_frames;
+  assert(nv_vram_init(VRAM_BASE, VRAM_48G) == 0);
+
+  /* Overflow guards must never wrap nchunks to 0. */
+  uint64_t bad_pa = 0;
+  assert(nv_vram_alloc(~0ULL, NV_PAGE_2M, &bad_pa) == -ENOMEM);
+  assert(nv_vram_alloc(~0ULL - 0x100ULL, NV_PAGE_64K, &bad_pa) == -ENOMEM);
+
+  uint64_t pa_sf = 0, pa_4g = 0, pa_5g = 0;
+  assert(nv_vram_alloc(SZ_SF, NV_PAGE_2M, &pa_sf) == 0);
+  assert((pa_sf & (NV_PAGE_2M - 1ULL)) == 0);
+  assert(nv_vram_used_bytes() == SZ_SF);
+
+  assert(nv_vram_alloc(SZ_4G, NV_PAGE_2M, &pa_4g) == 0);
+  assert((pa_4g & (NV_PAGE_2M - 1ULL)) == 0);
+  assert(nv_vram_used_bytes() == SZ_SF + SZ_4G);
+
+  assert(nv_vram_alloc(SZ_5G, NV_PAGE_2M, &pa_5g) == 0);
+  assert((pa_5g & (NV_PAGE_2M - 1ULL)) == 0);
+  assert(nv_vram_used_bytes() == SZ_SF + SZ_4G + SZ_5G);
+
+  /* Test full 2M map + lookup + sparse + unmap on both VER2 (Ada) & VER3 (Blackwell). */
+  const int vers[2] = { NV_MMU_VER2, NV_MMU_VER3 };
+  for (int vi = 0; vi < 2; vi++) {
+    struct nv_vmm vmm;
+    assert(nv_mmu_create_vmm_ver(&vmm, 0, 1, 0, 1, vers[vi], 0, 0) == 0);
+    assert(nv_mmu_map_range(&vmm, VA_SF, SZ_SF, NV_PAGE_2M, NV_MEM_TARGET_VRAM,
+                            pa_sf, 0, 0, MMU_KIND_GENERIC_VRAM, 0, 0) == 0);
+    assert(nv_mmu_map_range(&vmm, VA_4G, SZ_4G, NV_PAGE_2M, NV_MEM_TARGET_VRAM,
+                            pa_4g, 0, 0, MMU_KIND_GENERIC_VRAM, 0, 0) == 0);
+    assert(nv_mmu_map_sparse(&vmm, VA_SPARSE, SZ_SF) == 0);
+
+    /* Wraparound VA guards. */
+    assert(nv_mmu_map_range(&vmm, ~0ULL - NV_PAGE_2M + 1ULL, 2ULL * NV_PAGE_2M,
+                            NV_PAGE_2M, NV_MEM_TARGET_VRAM, pa_4g, 0, 0, 0, 0,
+                            0) == -EINVAL);
+    assert(nv_mmu_map_sparse(&vmm, ~0ULL - NV_PAGE_4K + 1ULL, 2ULL * NV_PAGE_4K) ==
+           -EINVAL);
+    assert(nv_mmu_unmap_range(&vmm, ~0ULL - NV_PAGE_4K + 1ULL, 2ULL * NV_PAGE_4K) ==
+           -EINVAL);
+
+    const uint64_t sf_probes[3] = { 0ULL, 0x80000000ULL, SZ_SF - NV_PAGE_2M };
+    const uint64_t g4_probes[3] = { 0ULL, 0x80000000ULL, SZ_4G - NV_PAGE_2M };
+    for (int k = 0; k < 3; k++) {
+      uint64_t lpte = 0, lpa = 0;
+      uint32_t lpg = 0;
+      int lsys = -1;
+      assert(nv_mmu_lookup_pte(&vmm, VA_SF + sf_probes[k], &lpte, &lpa, &lpg,
+                               &lsys) == 0);
+      assert(lpg == (uint32_t)NV_PAGE_2M && lpa == pa_sf + sf_probes[k] && lsys == 0);
+      assert(nv_mmu_lookup_pte(&vmm, VA_4G + g4_probes[k], &lpte, &lpa, &lpg,
+                               &lsys) == 0);
+      assert(lpg == (uint32_t)NV_PAGE_2M && lpa == pa_4g + g4_probes[k] && lsys == 0);
+    }
+
+    assert(nv_mmu_unmap_range(&vmm, VA_SF, SZ_SF) == 0);
+    assert(nv_mmu_unmap_range(&vmm, VA_4G, SZ_4G) == 0);
+    assert(nv_mmu_unmap_range(&vmm, VA_SPARSE, SZ_SF) == 0);
+    uint64_t lpte = 0, lpa = 0;
+    uint32_t lpg = 0;
+    int lsys = -1;
+    assert(nv_mmu_lookup_pte(&vmm, VA_SF + SZ_SF - NV_PAGE_2M, &lpte, &lpa, &lpg,
+                             &lsys) == -ENOENT);
+    assert(nv_mmu_lookup_pte(&vmm, VA_4G + SZ_4G - NV_PAGE_2M, &lpte, &lpa, &lpg,
+                             &lsys) == -ENOENT);
+    nv_mmu_destroy_vmm(&vmm);
+  }
+
+  nv_vram_free(pa_4g, SZ_4G);
+  nv_vram_free(pa_sf, SZ_SF);
+  nv_vram_free(pa_5g, SZ_5G);
+  assert(nv_vram_used_bytes() == 0);
+  assert(nv_vram_free_bytes() == VRAM_48G);
+  nv_vram_reset();
+
+  /* 3-level GART BO (> 1 GiB up to 16 GiB): overflow, OOM rollback, and lookup. */
+  uint64_t gart_used0 = nv_gart_used_bytes();
+  struct nv_gart_bo gbo;
+  memset(&gbo, 0, sizeof(gbo));
+  assert(nv_gart_alloc(~0ULL, 0, &gbo) == -ENOMEM);
+  assert(nv_gart_alloc((16ULL * TEST_GIB) + NV_PAGE_4K, 0, &gbo) == -ENOMEM);
+  assert(nv_gart_used_bytes() == gart_used0);
+
+  /* Hold a live 64 KiB GART BO so partial OOM on 4 GiB proves g_gart_used_bytes
+   * is NEVER decremented by a failed allocation! */
+  struct nv_gart_bo live_bo;
+  assert(nv_gart_alloc(NV_PAGE_64K, 0, &live_bo) == 0);
+  assert(nv_gart_used_bytes() == gart_used0 + NV_PAGE_64K);
+  int frames_with_live = host_live_frames;
+
+  /* 4 GiB enters 3-level allocator, exhausts 512 mock frames, rolls back 100%. */
+  assert(nv_gart_alloc(SZ_4G, 0, &gbo) == -ENOMEM);
+  assert(host_live_frames == frames_with_live);
+  assert(nv_gart_used_bytes() == gart_used0 + NV_PAGE_64K);
+  nv_gart_free(&live_bo);
+  assert(nv_gart_used_bytes() == gart_used0);
+  assert(host_live_frames == start_frames);
+
+  /* Sparse synthetic 3-level 4 GiB GART BO: verify lookup across all 4 GiB
+   * quadrants, GPU MMU map at bo_offset = 4 GiB - 4 KiB, and clean teardown. */
+  struct nv_gart_bo g4;
+  memset(&g4, 0, sizeof(g4));
+  g4.size = SZ_4G;
+  g4.npages = SZ_4G >> HOST_PAGE_SHIFT; /* 1,048,576 pages (> 262,144 => 3-level) */
+  g4.contig = 0;
+  g4.dir_phys = nv_host_frame_alloc_zeroed();
+  assert(g4.dir_phys != 0);
+  uint64_t *root = (uint64_t *)nv_host_phys_to_virt(g4.dir_phys);
+  const uint64_t test_idxs[4] = { 0ULL, 0x40000ULL, 0x80000ULL, 0xFFFFFULL };
+  uint64_t test_pas[4] = { 0, 0, 0, 0 };
+  for (int i = 0; i < 4; i++) {
+    uint64_t mid_pa = nv_host_frame_alloc_zeroed();
+    uint64_t leaf_pa = nv_host_frame_alloc_zeroed();
+    uint64_t data_pa = nv_host_frame_alloc_zeroed();
+    assert(mid_pa && leaf_pa && data_pa);
+    uint64_t idx = test_idxs[i];
+    root[idx >> 18] = mid_pa;
+    uint64_t *mid = (uint64_t *)nv_host_phys_to_virt(mid_pa);
+    mid[(idx >> 9) & 0x1FFULL] = leaf_pa;
+    uint64_t *leaf = (uint64_t *)nv_host_phys_to_virt(leaf_pa);
+    leaf[idx & 0x1FFULL] = data_pa;
+    test_pas[i] = data_pa;
+  }
+  for (int i = 0; i < 4; i++)
+    assert(nv_gart_page_phys(&g4, test_idxs[i]) == test_pas[i]);
+  assert(nv_gart_page_phys(&g4, g4.npages) == 0);
+
+  struct nv_vmm gvmm;
+  assert(nv_mmu_create_vmm(&gvmm, 0, 1, 0, 0) == 0);
+  assert(nv_mmu_map_range(&gvmm, VA_4G, NV_PAGE_4K, NV_PAGE_4K,
+                          NV_MEM_TARGET_SYSMEM, 0, &g4, SZ_4G - NV_PAGE_4K, 0,
+                          0, 0) == 0);
+  {
+    uint64_t lpte = 0, lpa = 0;
+    uint32_t lpg = 0;
+    int lsys = -1;
+    assert(nv_mmu_lookup_pte(&gvmm, VA_4G, &lpte, &lpa, &lpg, &lsys) == 0);
+    assert(lpg == (uint32_t)NV_PAGE_4K && lpa == test_pas[3] && lsys == 1);
+  }
+  /* Out-of-bounds bo_offset must be rejected upfront. */
+  assert(nv_mmu_map_range(&gvmm, VA_4G, NV_PAGE_4K, NV_PAGE_4K,
+                          NV_MEM_TARGET_SYSMEM, 0, &g4, SZ_4G, 0, 0, 0) ==
+         -EINVAL);
+  nv_mmu_destroy_vmm(&gvmm);
+  nv_gart_free(&g4);
+  assert(host_live_frames == start_frames);
+  printf("[PASS] test_large_4g_vram_gart_and_mmu\n");
+}
+
 int main(void) {
   test_vram_buddy_48g();
   test_vram_buddy_4090_5090();
@@ -1406,6 +1580,7 @@ int main(void) {
   test_rtx6000_ada_ecc_and_dmabuf_abi();
   test_present_hbrdp_capture_mode_no_live_zc();
   test_dmabuf_sync_fence_tear_free();
+  test_large_4g_vram_gart_and_mmu();
   printf("ALL nv_core_test PASSED!\n");
   return 0;
 }

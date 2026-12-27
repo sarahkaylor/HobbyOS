@@ -95,6 +95,8 @@ TEST(test_nv_kernel_vram_and_gart) {
   ASSERT(nv_gart_page_phys(&sg, 0) != 0);
   ASSERT(nv_gart_page_phys(&sg, TEST_GART_SG_PAGES - 1ULL) != 0);
   nv_gart_free(&sg);
+  ASSERT(nv_gart_alloc(~0ULL, 0, &sg) == -ENOMEM);
+  ASSERT(nv_gart_alloc((16ULL << 30) + NV_PAGE_4K, 0, &sg) == -ENOMEM);
   ASSERT(frame_free_count() == f_before);
 
   tests_run++;
@@ -457,6 +459,7 @@ TEST(test_nv_kernel_mmu_ver3) {
 
 extern int nv_drm_test_prime_roundtrip(void);
 extern int nv_drm_test_ia32_mmap_bounds(void);
+extern int nv_drm_test_large_bo_vm_bind(void);
 
 TEST(test_nv_rtx6000_ada_and_prime) {
   /* RTX 6000 Ada (10de:26b1) 48 GiB non-ECC and ECC LOCAL_MEM_RANGE decoding.
@@ -475,6 +478,8 @@ TEST(test_nv_rtx6000_ada_and_prime) {
   EXPECT_EQ(nv_drm_test_prime_roundtrip(), 0);
   /* IA-32 & 64-bit compat VA bounds for DRM GART BO and BAR1 VRAM mmap. */
   EXPECT_EQ(nv_drm_test_ia32_mmap_bounds(), 0);
+  /* 3.984 GiB (0xFF000000) & 4 GiB VRAM BO alloc + VM_BIND + unmap lifecycle. */
+  EXPECT_EQ(nv_drm_test_large_bo_vm_bind(), 0);
   tests_run++;
 }
 

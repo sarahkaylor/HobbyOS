@@ -38,7 +38,7 @@ struct nv_gart_bo {
   uint64_t npages;
   int      contig;
   uint64_t contig_phys;    /* valid when contig != 0 */
-  uint64_t dir_phys;       /* 2-level page directory if npages > NV_GART_INLINE_PAGES && !contig */
+  uint64_t dir_phys;       /* 2-level (<= 1 GiB) or 3-level (> 1 GiB) dir if !contig */
   uint64_t inline_pages[NV_GART_INLINE_PAGES];
 };
 

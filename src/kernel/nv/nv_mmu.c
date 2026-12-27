@@ -785,6 +785,12 @@ static int nv_mmu_map_range_locked(struct nv_vmm *vmm, uint64_t gpu_va,
     return -EINVAL;
   if ((gpu_va & (page_size - 1ULL)) || (size & (page_size - 1ULL)))
     return -EINVAL;
+  if (gpu_va + size < gpu_va)
+    return -EINVAL;
+  if (gart_bo &&
+      ((bo_offset & (NV_PAGE_4K - 1ULL)) || bo_offset > gart_bo->size ||
+       size > gart_bo->size - bo_offset))
+    return -EINVAL;
   if ((target == NV_MEM_TARGET_SYSMEM || target == NV_MEM_TARGET_SYSMEM_CACHED) &&
       !gart_bo && !phys_contig)
     return -EINVAL;
@@ -952,9 +958,9 @@ static int nv_mmu_map_range_locked(struct nv_vmm *vmm, uint64_t gpu_va,
     }
     if (vmm->ops.write64_batch) {
       uint32_t spti = (uint32_t)((va >> NV_MMU_SPT_SHIFT) & NV_MMU_SPT_MASK);
-      uint32_t rem_pages = (uint32_t)((size - off) >> NV_MMU_PAGE_4K_SHIFT);
+      uint64_t rem_pages = (size - off) >> NV_MMU_PAGE_4K_SHIFT;
       uint32_t spt_avail = NV_MMU_PT_ENTRIES - spti;
-      uint32_t batch = rem_pages < spt_avail ? rem_pages : spt_avail;
+      uint32_t batch = (uint32_t)(rem_pages < spt_avail ? rem_pages : spt_avail);
       if (batch > NV_MMU_BATCH_PTES) batch = NV_MMU_BATCH_PTES;
 
       uint64_t ptes[NV_MMU_BATCH_PTES];
@@ -1034,6 +1040,8 @@ static int nv_mmu_map_sparse_locked(struct nv_vmm *vmm, uint64_t gpu_va,
     return -EINVAL;
   if ((gpu_va & (NV_PAGE_4K - 1ULL)) || (size & (NV_PAGE_4K - 1ULL)))
     return -EINVAL;
+  if (gpu_va + size < gpu_va)
+    return -EINVAL;
 
   uint64_t sparse_pd0 = mmu_sparse_pd0_entry(vmm->mmu_ver);
   uint64_t sparse_pte = mmu_sparse_pte_entry(vmm->mmu_ver);
@@ -1106,6 +1114,8 @@ static int nv_mmu_unmap_range_locked(struct nv_vmm *vmm, uint64_t gpu_va,
   if (!vmm || !vmm->used || size == 0)
     return -EINVAL;
   if ((gpu_va & (NV_PAGE_4K - 1ULL)) || (size & (NV_PAGE_4K - 1ULL)))
+    return -EINVAL;
+  if (gpu_va + size < gpu_va)
     return -EINVAL;
 
   uint64_t sparse_pd0 = mmu_sparse_pd0_entry(vmm->mmu_ver);
@@ -1182,14 +1192,14 @@ static int nv_mmu_unmap_range_locked(struct nv_vmm *vmm, uint64_t gpu_va,
       int spt_sm = pde_is_sysmem(w1);
       uint32_t spti = (uint32_t)((va >> NV_MMU_SPT_SHIFT) & NV_MMU_SPT_MASK);
       if (vmm->ops.write64_batch) {
-        uint32_t rem_pages = (uint32_t)(rem >> NV_MMU_PAGE_4K_SHIFT);
+        uint64_t rem_pages = rem >> NV_MMU_PAGE_4K_SHIFT;
         uint32_t spt_avail = NV_MMU_PT_ENTRIES - spti;
         if (has_lpt) {
           /* Stop at the next 64 KiB boundary so Case 2 still clears each LPT slot. */
           uint32_t to_64k = NV_MMU_SPT_PER_LPT - (spti & (NV_MMU_SPT_PER_LPT - 1U));
           if (to_64k < spt_avail) spt_avail = to_64k;
         }
-        uint32_t batch = rem_pages < spt_avail ? rem_pages : spt_avail;
+        uint32_t batch = (uint32_t)(rem_pages < spt_avail ? rem_pages : spt_avail);
         if (batch > NV_MMU_BATCH_PTES) batch = NV_MMU_BATCH_PTES;
         static const uint64_t k_zero_ptes[NV_MMU_BATCH_PTES] = {0};
         vmm->ops.write64_batch(vmm->ops_ctx, spt_phys, spt_sm,

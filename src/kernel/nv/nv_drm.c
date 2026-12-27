@@ -903,6 +903,9 @@ static int handle_gem_new(struct process *p, struct nv_drm_client *c, uint64_t a
   }
   uint64_t size = (req.info.size + align - 1ULL) & ~(align - 1ULL);
   uint64_t gart_size = (req.info.size + base_align - 1ULL) & ~(base_align - 1ULL);
+  if (size < req.info.size || gart_size < req.info.size ||
+      (vram_fb_align && vram_fb_size < req.info.size))
+    return -EINVAL;
 
   uint32_t bo_idx = 0;
   uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
@@ -1222,7 +1225,8 @@ static int handle_vm_bind(struct process *p, struct nv_drm_client *c, uint64_t a
 
     for (uint32_t i = 0; i < batch; i++) {
       const struct nv_drm_nouveau_vm_bind_op *op = &ops[i];
-      if ((op->addr & NV_DRM_PAGE_4K_MASK) || (op->range & NV_DRM_PAGE_4K_MASK) || op->range == 0)
+      if ((op->addr & NV_DRM_PAGE_4K_MASK) || (op->range & NV_DRM_PAGE_4K_MASK) ||
+          op->range == 0 || op->addr + op->range < op->addr)
         return -EINVAL;
       if (op->op == NV_DRM_NOUVEAU_VM_BIND_OP_MAP &&
           (op->addr >> NV_DRM_GPU_VA_BITS) != 0) {
@@ -1247,7 +1251,8 @@ static int handle_vm_bind(struct process *p, struct nv_drm_client *c, uint64_t a
         uint32_t bo_idx = client_lookup_bo(c, op->handle);
         if (!bo_idx) return -ENOENT;
         struct nv_gem_bo *bo = &g_bos[bo_idx];
-        if (op->bo_offset > bo->size || op->range > bo->size - op->bo_offset) {
+        if ((op->bo_offset & NV_DRM_PAGE_4K_MASK) || op->bo_offset > bo->size ||
+            op->range > bo->size - op->bo_offset) {
           bo_put_unlocked(bo_idx);
           return -EINVAL;
         }
@@ -2585,7 +2590,8 @@ static int64_t nv_drm_mmap_inner(struct process *grp, int fd, uint64_t addr,
 
   struct nv_gem_bo *bo = &g_bos[bo_idx];
   uint64_t rlen = (len + NV_DRM_PAGE_4K_MASK) & ~NV_DRM_PAGE_4K_MASK;
-  if (rlen < len || sub_off > bo->size || rlen > bo->size - sub_off) {
+  if (rlen < len || (sub_off & NV_DRM_PAGE_4K_MASK) || sub_off > bo->size ||
+      rlen > bo->size - sub_off) {
     bo_put_unlocked(bo_idx);
     return -EINVAL;
   }
@@ -3178,6 +3184,182 @@ out:
   (void)process_reap_parked_now();
   if (rc == 0 && frame_free_count() != f_before)
     return -16;
+  return rc;
+}
+
+/*
+ * Verify 3.984 GiB (0xFF000000, Starfield's D3D12 buffer) and 4 GiB
+ * (0x100000000) VRAM BO allocation, chunked 2M/64K VM_BIND mapping, PTE
+ * lookup across start/mid/end, unmap, and leak-free teardown on 48 GiB VRAM.
+ */
+int nv_drm_test_large_bo_vm_bind(void) {
+  static constexpr uint64_t VRAM_BASE   = 0x10000000ULL;
+  static constexpr uint64_t VRAM_48G    = 48ULL << 30;
+  static constexpr uint64_t SZ_SF       = 0xFF000000ULL;  /* 3.984 GiB */
+  static constexpr uint64_t SZ_4G       = 0x100000000ULL; /* 4.000 GiB */
+  static constexpr uint64_t VA_SF       = 0x400000000ULL; /* 16 GiB GPU VA */
+  static constexpr uint64_t VA_4G       = 0x800000000ULL; /* 32 GiB GPU VA */
+  static constexpr uint64_t VA_SUB64K   = 0xC00010000ULL; /* 64K-aligned, non-2M */
+  static constexpr uint64_t SUB_OFF     = 0x7FF00000ULL;  /* crosses 2 GiB */
+
+  (void)process_reap_parked_now();
+  int f_before = frame_free_count();
+  int rc = 0;
+  struct nv_drm_client *c = 0;
+  uint32_t bo_sf = 0, bo_4g = 0;
+  int vram_inited = 0;
+
+  if (nv_vram_init(VRAM_BASE, VRAM_48G) != 0)
+    return -1;
+  vram_inited = 1;
+
+  uint64_t fl = spinlock_acquire_irqsave(&g_drm_lock);
+  for (uint32_t i = 0; i < NV_DRM_CLIENT_MAX; i++) {
+    if (!g_clients[i].in_use) {
+      drm_zero(&g_clients[i], sizeof(g_clients[i]));
+      g_clients[i].in_use = 1;
+      c = &g_clients[i];
+      break;
+    }
+  }
+  spinlock_release_irqrestore(&g_drm_lock, fl);
+  if (!c) {
+    rc = -2;
+    goto out;
+  }
+  if (nv_mmu_create_vmm(&c->vmm, 0, 1, 0, 0) != 0) {
+    rc = -3;
+    goto out;
+  }
+
+  /* Allocate two large VRAM BOs (0xFF000000 and 0x100000000), 2 MiB aligned. */
+  uint64_t pa_sf = 0, pa_4g = 0;
+  if (nv_vram_alloc(SZ_SF, NV_PAGE_2M, &pa_sf) != 0 ||
+      (pa_sf & NV_DRM_PAGE_2M_MASK) != 0 || nv_vram_used_bytes() != SZ_SF) {
+    if (pa_sf) nv_vram_free(pa_sf, SZ_SF);
+    rc = -4;
+    goto out;
+  }
+  if (nv_vram_alloc(SZ_4G, NV_PAGE_2M, &pa_4g) != 0 ||
+      (pa_4g & NV_DRM_PAGE_2M_MASK) != 0 ||
+      nv_vram_used_bytes() != SZ_SF + SZ_4G) {
+    if (pa_4g) nv_vram_free(pa_4g, SZ_4G);
+    nv_vram_free(pa_sf, SZ_SF);
+    rc = -5;
+    goto out;
+  }
+
+  fl = spinlock_acquire_irqsave(&g_drm_lock);
+  for (uint32_t i = 1; i < NV_DRM_BO_POOL_MAX && (!bo_sf || !bo_4g); i++) {
+    if (!g_bos[i].in_use) {
+      drm_zero(&g_bos[i], sizeof(g_bos[i]));
+      g_bos[i].in_use = 1;
+      g_bos[i].gen = g_bo_gen++;
+      g_bos[i].refs = 1;
+      g_bos[i].domain = NV_NOUVEAU_GEM_DOMAIN_VRAM;
+      g_bos[i].map_handle = (uint64_t)i << NV_DRM_MAP_HANDLE_BO_SHIFT;
+      if (!bo_sf) {
+        g_bos[i].size = SZ_SF;
+        g_bos[i].vram_phys = pa_sf;
+        bo_sf = i;
+      } else {
+        g_bos[i].size = SZ_4G;
+        g_bos[i].vram_phys = pa_4g;
+        bo_4g = i;
+      }
+    }
+  }
+  spinlock_release_irqrestore(&g_drm_lock, fl);
+  if (!bo_sf || !bo_4g) {
+    if (!bo_sf) nv_vram_free(pa_sf, SZ_SF);
+    if (!bo_4g) nv_vram_free(pa_4g, SZ_4G);
+    rc = -6;
+    goto out;
+  }
+
+  /* Bind both full BOs via vm_bind_map_bo_chunked (2 MiB GPU PTEs). */
+  if (vm_bind_map_bo_chunked(c, VA_SF, 0ULL, SZ_SF, &g_bos[bo_sf], 0U) != 0 ||
+      vm_bind_map_bo_chunked(c, VA_4G, 0ULL, SZ_4G, &g_bos[bo_4g], 0U) != 0) {
+    rc = -7;
+    goto out;
+  }
+
+  /* Probe start, mid, and end offsets of both BOs via nv_mmu_lookup_pte. */
+  const uint64_t sf_offs[3] = { 0ULL, 0x80000000ULL, SZ_SF - NV_PAGE_2M };
+  const uint64_t g4_offs[3] = { 0ULL, 0x80000000ULL, SZ_4G - NV_PAGE_2M };
+  for (int k = 0; k < 3; k++) {
+    uint64_t lpte = 0, lpa = 0;
+    uint32_t lpg = 0;
+    int lsys = -1;
+    if (nv_mmu_lookup_pte(&c->vmm, VA_SF + sf_offs[k], &lpte, &lpa, &lpg,
+                          &lsys) != 0 ||
+        lpg != (uint32_t)NV_PAGE_2M || lpa != pa_sf + sf_offs[k] || lsys != 0) {
+      rc = -8;
+      goto out;
+    }
+    if (nv_mmu_lookup_pte(&c->vmm, VA_4G + g4_offs[k], &lpte, &lpa, &lpg,
+                          &lsys) != 0 ||
+        lpg != (uint32_t)NV_PAGE_2M || lpa != pa_4g + g4_offs[k] || lsys != 0) {
+      rc = -9;
+      goto out;
+    }
+  }
+
+  /* Sub-bind 2 MiB slice crossing 2 GiB at a non-2M, 64K-aligned GPU VA. */
+  if (vm_bind_map_bo_chunked(c, VA_SUB64K, SUB_OFF, NV_PAGE_2M, &g_bos[bo_4g],
+                             0U) != 0) {
+    rc = -10;
+    goto out;
+  }
+  {
+    uint64_t lpte = 0, lpa = 0;
+    uint32_t lpg = 0;
+    int lsys = -1;
+    if (nv_mmu_lookup_pte(&c->vmm, VA_SUB64K + NV_PAGE_64K, &lpte, &lpa, &lpg,
+                          &lsys) != 0 ||
+        lpg != (uint32_t)NV_PAGE_64K ||
+        lpa != pa_4g + SUB_OFF + NV_PAGE_64K || lsys != 0) {
+      rc = -11;
+      goto out;
+    }
+  }
+
+  /* Unmap all ranges and verify lookups return -ENOENT. */
+  if (nv_mmu_unmap_range(&c->vmm, VA_SF, SZ_SF) != 0 ||
+      nv_mmu_unmap_range(&c->vmm, VA_4G, SZ_4G) != 0 ||
+      nv_mmu_unmap_range(&c->vmm, VA_SUB64K, NV_PAGE_2M) != 0) {
+    rc = -12;
+    goto out;
+  }
+  {
+    uint64_t lpte = 0, lpa = 0;
+    uint32_t lpg = 0;
+    int lsys = -1;
+    if (nv_mmu_lookup_pte(&c->vmm, VA_SF + SZ_SF - NV_PAGE_2M, &lpte, &lpa,
+                          &lpg, &lsys) != -ENOENT ||
+        nv_mmu_lookup_pte(&c->vmm, VA_4G + SZ_4G - NV_PAGE_2M, &lpte, &lpa,
+                          &lpg, &lsys) != -ENOENT) {
+      rc = -13;
+      goto out;
+    }
+  }
+
+out:
+  if (bo_sf) bo_put_unlocked(bo_sf);
+  if (bo_4g) bo_put_unlocked(bo_4g);
+  if (c) {
+    nv_mmu_destroy_vmm(&c->vmm);
+    fl = spinlock_acquire_irqsave(&g_drm_lock);
+    drm_zero(c, sizeof(*c));
+    spinlock_release_irqrestore(&g_drm_lock, fl);
+  }
+  if (vram_inited) {
+    if (rc == 0 && nv_vram_used_bytes() != 0)
+      rc = -14;
+    nv_vram_reset();
+  }
+  if (rc == 0 && frame_free_count() != f_before)
+    return -15;
   return rc;
 }
 #endif

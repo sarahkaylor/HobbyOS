@@ -857,7 +857,7 @@ uint64_t nv_bar1_managed_bytes(void) {
 }
 
 void nv_bar1_free_unmap(uint64_t bar1_off, uint64_t size) {
-  if (size == 0) return;
+  if (size == 0 || size > NV_BAR1_MAX_MANAGED_BYTES) return;
   uint64_t total_sz = (size + NV_PAGE_64K_MASK) & ~NV_PAGE_64K_MASK;
   uint32_t start_chunk = (uint32_t)(bar1_off >> NV_PAGE_64K_SHIFT);
   uint32_t nchunks = (uint32_t)(total_sz >> NV_PAGE_64K_SHIFT);

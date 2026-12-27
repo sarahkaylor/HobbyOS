@@ -22,7 +22,8 @@
  *         and tail frames to guarantee 64 KiB alignment for 64 KiB GPU PTEs.
  *       * Scatter-gather BOs store up to `NV_GART_INLINE_PAGES` (16 = 64 KiB)
  *         page physical addresses inline inside `struct nv_gart_bo`, switching
- *         to a 2-level 512x512 directory (up to 1 GiB per BO) above 64 KiB.
+ *         to a 2-level 512x512 directory (<= 1 GiB) and a 3-level
+ *         root->mid->leaf directory (> 1 GiB, up to 16 GiB per BO).
  */
 
 #if defined(__x86_64__) || defined(NV_HOST_TEST)
@@ -90,12 +91,15 @@ static constexpr uint32_t NV_VRAM_SUB_PAGES_PER_CHUNK =
     (uint32_t)(NV_VRAM_CHUNK_SIZE / NV_PAGE_4K); /* 16 x 4 KiB pages */
 static constexpr uint16_t NV_VRAM_SUB_ALL_FREE_MASK   = 0xFFFFU;
 
-/* ---- Coherent GART 2-Level Page Directory Constants ---------------------- */
-static constexpr uint32_t NV_GART_LEAF_SHIFT   = 9U; /* 512 uint64_t entries per 4 KiB leaf */
+/* ---- Coherent GART 2-Level / 3-Level Page Directory Constants ------------ */
+static constexpr uint32_t NV_GART_LEAF_SHIFT   = 9U; /* 512 uint64_t entries per 4 KiB page */
 static constexpr uint64_t NV_GART_LEAF_ENTRIES = (1ULL << NV_GART_LEAF_SHIFT);
 static constexpr uint64_t NV_GART_LEAF_MASK    = NV_GART_LEAF_ENTRIES - 1ULL;
-static constexpr uint64_t NV_GART_MAX_PAGES    =
+static constexpr uint32_t NV_GART_L2_SHIFT     = NV_GART_LEAF_SHIFT * 2U; /* 18: 262,144 pages = 1 GiB */
+static constexpr uint64_t NV_GART_L2_MAX_PAGES =
     NV_GART_LEAF_ENTRIES * NV_GART_LEAF_ENTRIES; /* 512 x 512 = 262,144 pages = 1 GiB */
+static constexpr uint64_t NV_GART_MAX_PAGES    =
+    16ULL * NV_GART_L2_MAX_PAGES; /* 4,194,304 pages = 16 GiB (matches 16 GiB VRAM max order) */
 
 #ifndef NV_HOST_TEST
 /* Contiguous GART runs in [64 KiB, 2 MiB] are over-allocated by 15 frames and
@@ -442,6 +446,8 @@ int nv_vram_init(uint64_t usable_base, uint64_t usable_size) {
 int nv_vram_alloc(uint64_t size, uint64_t align, uint64_t *phys_out) {
   if (!phys_out || size == 0)
     return -EINVAL;
+  if (size > NV_VRAM_MAX_CHUNKS * NV_VRAM_CHUNK_SIZE)
+    return -ENOMEM;
   if (align == 0)
     align = NV_PAGE_4K;
   /* Power-of-2 check on align */
@@ -570,6 +576,103 @@ static void zero_phys_pages(uint64_t phys, uint64_t npages) {
   }
 }
 
+static void gart_free_l2_dir(uint64_t dir_phys, uint64_t npages) {
+  if (!dir_phys)
+    return;
+  uint64_t *dir_va = (uint64_t *)phys_to_virt(dir_phys);
+  uint64_t nleaves = (npages + NV_GART_LEAF_MASK) >> NV_GART_LEAF_SHIFT;
+  if (nleaves > NV_GART_LEAF_ENTRIES)
+    nleaves = NV_GART_LEAF_ENTRIES;
+  for (uint64_t l = 0; l < nleaves; l++) {
+    if (!dir_va[l])
+      continue;
+    uint64_t *leaf_va = (uint64_t *)phys_to_virt(dir_va[l]);
+    for (uint64_t j = 0; j < NV_GART_LEAF_ENTRIES; j++) {
+      if ((j & NV_GART_TLB_POLL_MASK) == 0ULL)
+        nv_vram_tlb_poll();
+      if (leaf_va[j])
+        frame_free(leaf_va[j]);
+    }
+    frame_free(dir_va[l]);
+  }
+  frame_free(dir_phys);
+}
+
+static int gart_alloc_l2_dir(uint64_t npages, uint64_t *dir_out) {
+  uint64_t dir = frame_alloc_zeroed();
+  if (!dir)
+    return -ENOMEM;
+  uint64_t *dir_va = (uint64_t *)phys_to_virt(dir);
+  uint64_t nleaves = (npages + NV_GART_LEAF_MASK) >> NV_GART_LEAF_SHIFT;
+  for (uint64_t l = 0; l < nleaves; l++) {
+    uint64_t leaf = frame_alloc_zeroed();
+    if (!leaf) {
+      gart_free_l2_dir(dir, npages);
+      return -ENOMEM;
+    }
+    dir_va[l] = leaf;
+    uint64_t *leaf_va = (uint64_t *)phys_to_virt(leaf);
+    uint64_t rem = npages - (l << NV_GART_LEAF_SHIFT);
+    uint64_t cnt = rem > NV_GART_LEAF_ENTRIES ? NV_GART_LEAF_ENTRIES : rem;
+    for (uint64_t j = 0; j < cnt; j++) {
+      if ((j & NV_GART_TLB_POLL_MASK) == 0ULL)
+        nv_vram_tlb_poll();
+      uint64_t p = frame_alloc_zeroed();
+      if (!p) {
+        gart_free_l2_dir(dir, npages);
+        return -ENOMEM;
+      }
+      leaf_va[j] = p;
+    }
+  }
+  *dir_out = dir;
+  return 0;
+}
+
+static void gart_free_backing(struct nv_gart_bo *bo) {
+  if (!bo || bo->npages == 0)
+    return;
+
+  if (bo->contig) {
+    if (bo->contig_phys) {
+      for (uint64_t i = 0; i < bo->npages; i++) {
+        if ((i & NV_GART_TLB_POLL_MASK) == 0ULL && i != 0ULL)
+          nv_vram_tlb_poll();
+        frame_free(bo->contig_phys + (i << NV_PAGE_4K_SHIFT));
+      }
+    }
+  } else if (bo->npages <= NV_GART_INLINE_PAGES) {
+    for (uint64_t i = 0; i < bo->npages; i++) {
+      if (bo->inline_pages[i])
+        frame_free(bo->inline_pages[i]);
+      bo->inline_pages[i] = 0;
+    }
+  } else if (bo->dir_phys) {
+    if (bo->npages <= NV_GART_L2_MAX_PAGES) {
+      gart_free_l2_dir(bo->dir_phys, bo->npages);
+    } else {
+      uint64_t *root_va = (uint64_t *)phys_to_virt(bo->dir_phys);
+      uint64_t nmids = (bo->npages + (NV_GART_L2_MAX_PAGES - 1ULL)) >>
+                       NV_GART_L2_SHIFT;
+      if (nmids > NV_GART_LEAF_ENTRIES)
+        nmids = NV_GART_LEAF_ENTRIES;
+      for (uint64_t m = 0; m < nmids; m++) {
+        if (!root_va[m])
+          continue;
+        uint64_t rem = bo->npages - (m << NV_GART_L2_SHIFT);
+        uint64_t cnt = rem > NV_GART_L2_MAX_PAGES ? NV_GART_L2_MAX_PAGES : rem;
+        gart_free_l2_dir(root_va[m], cnt);
+      }
+      frame_free(bo->dir_phys);
+    }
+  }
+
+  bo->dir_phys = 0;
+  bo->contig_phys = 0;
+  bo->npages = 0;
+  bo->size = 0;
+}
+
 /*
  * Allocate a zeroed coherent system-memory BO backed by 4 KiB physical frames:
  *   1. `contig != 0`: single physically contiguous span; for runs in
@@ -578,12 +681,16 @@ static void zero_phys_pages(uint64_t phys, uint64_t npages) {
  *      64 KiB GPU PTEs (falling back to plain 4 KiB alignment if fragmented).
  *   2. `!contig && npages <= 16`: stores frame addresses inline in `bo` with
  *      zero metadata overhead.
- *   3. `!contig && npages > 16`: allocates a 2-level 512x512 page directory
- *      (`dir_phys -> leaf[512] -> page_phys`) supporting BOs up to 1 GiB.
+ *   3. `!contig && npages <= 262,144`: allocates a 2-level 512x512 page
+ *      directory (`dir_phys -> leaf[512] -> page_phys`, <= 1 GiB).
+ *   4. `!contig && npages > 262,144`: allocates a 3-level page directory
+ *      (`dir_phys -> mid[512] -> leaf[512] -> page_phys`, up to 16 GiB).
  */
 int nv_gart_alloc(uint64_t size, int contig, struct nv_gart_bo *bo) {
   if (!bo || size == 0)
     return -EINVAL;
+  if (size > NV_GART_MAX_PAGES * NV_PAGE_4K)
+    return -ENOMEM;
   uint64_t aligned = (size + NV_PAGE_4K_MASK) & ~NV_PAGE_4K_MASK;
   uint64_t npages = aligned >> NV_PAGE_4K_SHIFT;
   if (npages > NV_GART_MAX_PAGES)
@@ -645,36 +752,34 @@ int nv_gart_alloc(uint64_t size, int contig, struct nv_gart_bo *bo) {
       }
       bo->inline_pages[i] = p;
     }
-  } else {
-    uint64_t dir = frame_alloc_zeroed();
-    if (!dir) {
+  } else if (npages <= NV_GART_L2_MAX_PAGES) {
+    uint64_t dir = 0;
+    if (gart_alloc_l2_dir(npages, &dir) != 0) {
       bo->npages = 0;
       bo->size = 0;
       return -ENOMEM;
     }
     bo->dir_phys = dir;
-    uint64_t *dir_va = (uint64_t *)phys_to_virt(dir);
-    uint64_t nleaves = (npages + NV_GART_LEAF_MASK) >> NV_GART_LEAF_SHIFT;
-    for (uint64_t l = 0; l < nleaves; l++) {
-      uint64_t leaf = frame_alloc_zeroed();
-      if (!leaf) {
-        nv_gart_free(bo);
+  } else {
+    uint64_t root = frame_alloc_zeroed();
+    if (!root) {
+      bo->npages = 0;
+      bo->size = 0;
+      return -ENOMEM;
+    }
+    bo->dir_phys = root;
+    uint64_t *root_va = (uint64_t *)phys_to_virt(root);
+    uint64_t nmids = (npages + (NV_GART_L2_MAX_PAGES - 1ULL)) >>
+                     NV_GART_L2_SHIFT;
+    for (uint64_t m = 0; m < nmids; m++) {
+      uint64_t rem = npages - (m << NV_GART_L2_SHIFT);
+      uint64_t cnt = rem > NV_GART_L2_MAX_PAGES ? NV_GART_L2_MAX_PAGES : rem;
+      uint64_t mid = 0;
+      if (gart_alloc_l2_dir(cnt, &mid) != 0) {
+        gart_free_backing(bo);
         return -ENOMEM;
       }
-      dir_va[l] = leaf;
-      uint64_t *leaf_va = (uint64_t *)phys_to_virt(leaf);
-      uint64_t rem = npages - (l << NV_GART_LEAF_SHIFT);
-      uint64_t cnt = rem > NV_GART_LEAF_ENTRIES ? NV_GART_LEAF_ENTRIES : rem;
-      for (uint64_t j = 0; j < cnt; j++) {
-        if ((j & NV_GART_TLB_POLL_MASK) == 0ULL)
-          nv_vram_tlb_poll();
-        uint64_t p = frame_alloc_zeroed();
-        if (!p) {
-          nv_gart_free(bo);
-          return -ENOMEM;
-        }
-        leaf_va[j] = p;
-      }
+      root_va[m] = mid;
     }
   }
 
@@ -689,42 +794,7 @@ void nv_gart_free(struct nv_gart_bo *bo) {
     return;
 
   uint64_t freed_bytes = bo->size;
-  if (bo->contig) {
-    if (bo->contig_phys) {
-      for (uint64_t i = 0; i < bo->npages; i++) {
-        if ((i & NV_GART_TLB_POLL_MASK) == 0ULL && i != 0ULL)
-          nv_vram_tlb_poll();
-        frame_free(bo->contig_phys + (i << NV_PAGE_4K_SHIFT));
-      }
-    }
-  } else if (bo->npages <= NV_GART_INLINE_PAGES) {
-    for (uint64_t i = 0; i < bo->npages; i++) {
-      if (bo->inline_pages[i])
-        frame_free(bo->inline_pages[i]);
-      bo->inline_pages[i] = 0;
-    }
-  } else if (bo->dir_phys) {
-    uint64_t *dir_va = (uint64_t *)phys_to_virt(bo->dir_phys);
-    uint64_t nleaves = (bo->npages + NV_GART_LEAF_MASK) >> NV_GART_LEAF_SHIFT;
-    for (uint64_t l = 0; l < nleaves; l++) {
-      if (!dir_va[l])
-        continue;
-      uint64_t *leaf_va = (uint64_t *)phys_to_virt(dir_va[l]);
-      for (uint64_t j = 0; j < NV_GART_LEAF_ENTRIES; j++) {
-        if ((j & NV_GART_TLB_POLL_MASK) == 0ULL)
-          nv_vram_tlb_poll();
-        if (leaf_va[j])
-          frame_free(leaf_va[j]);
-      }
-      frame_free(dir_va[l]);
-    }
-    frame_free(bo->dir_phys);
-  }
-
-  bo->dir_phys = 0;
-  bo->contig_phys = 0;
-  bo->npages = 0;
-  bo->size = 0;
+  gart_free_backing(bo);
 
   uint64_t fl = spinlock_acquire_irqsave(&g_gart_lock);
   if (g_gart_used_bytes >= freed_bytes)
@@ -743,8 +813,20 @@ uint64_t nv_gart_page_phys(const struct nv_gart_bo *bo, uint64_t page_idx) {
     return bo->inline_pages[page_idx];
   if (!bo->dir_phys)
     return 0;
-  const uint64_t *dir_va = (const uint64_t *)phys_to_virt(bo->dir_phys);
-  uint64_t leaf = dir_va[page_idx >> NV_GART_LEAF_SHIFT];
+  if (bo->npages <= NV_GART_L2_MAX_PAGES) {
+    const uint64_t *dir_va = (const uint64_t *)phys_to_virt(bo->dir_phys);
+    uint64_t leaf = dir_va[page_idx >> NV_GART_LEAF_SHIFT];
+    if (!leaf)
+      return 0;
+    const uint64_t *leaf_va = (const uint64_t *)phys_to_virt(leaf);
+    return leaf_va[page_idx & NV_GART_LEAF_MASK];
+  }
+  const uint64_t *root_va = (const uint64_t *)phys_to_virt(bo->dir_phys);
+  uint64_t mid = root_va[page_idx >> NV_GART_L2_SHIFT];
+  if (!mid)
+    return 0;
+  const uint64_t *mid_va = (const uint64_t *)phys_to_virt(mid);
+  uint64_t leaf = mid_va[(page_idx >> NV_GART_LEAF_SHIFT) & NV_GART_LEAF_MASK];
   if (!leaf)
     return 0;
   const uint64_t *leaf_va = (const uint64_t *)phys_to_virt(leaf);
