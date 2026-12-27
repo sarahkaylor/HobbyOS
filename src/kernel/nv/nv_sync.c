@@ -624,8 +624,8 @@ _Static_assert(NV_FENCE_POOL_MAX <= INT16_MAX,
                "NV_FENCE_POOL_MAX must fit in int16_t BO fence slots");
 static constexpr int32_t  NV_TL_POOL_MAX           = 8192;
 static constexpr uint32_t NV_SYNCOBJ_MAX           = 1024U; /* per client DRM fd; fits in 1x 4K page */
-static constexpr uint32_t NV_SYNCOBJ_POOL_MAX      = 2048U;
-static constexpr int      NV_SYNC_FD_MAX           = 256;
+static constexpr uint32_t NV_SYNCOBJ_POOL_MAX      = 4096U;
+static constexpr int      NV_SYNC_FD_MAX           = 512;
 static constexpr int      NV_SYNC_FD_KIND_SYNCOBJ  = 1;
 static constexpr int      NV_SYNC_FD_KIND_SYNCFILE = 2;
 

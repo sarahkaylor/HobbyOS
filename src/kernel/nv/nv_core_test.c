@@ -485,6 +485,7 @@ TEST(test_nv_kernel_mmu_ver3) {
 extern int nv_drm_test_prime_roundtrip(void);
 extern int nv_drm_test_ia32_mmap_bounds(void);
 extern int nv_drm_test_large_bo_vm_bind(void);
+extern int nv_drm_test_client_pool(void);
 
 TEST(test_nv_rtx6000_ada_and_prime) {
   /* RTX 6000 Ada (10de:26b1) 48 GiB non-ECC and ECC LOCAL_MEM_RANGE decoding.
@@ -505,6 +506,8 @@ TEST(test_nv_rtx6000_ada_and_prime) {
   EXPECT_EQ(nv_drm_test_ia32_mmap_bounds(), 0);
   /* 3.984 GiB (0xFF000000) & 4 GiB VRAM BO alloc + VM_BIND + unmap lifecycle. */
   EXPECT_EQ(nv_drm_test_large_bo_vm_bind(), 0);
+  /* 128-client DRM pool + lazy 4 KiB GEM handle page lifecycle. */
+  EXPECT_EQ(nv_drm_test_client_pool(), 0);
   tests_run++;
 }
 
