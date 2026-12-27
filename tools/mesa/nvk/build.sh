@@ -369,17 +369,17 @@ audit_one() {
   fi
 
   # Check non-GLIBC versioned symbols (e.g., GLIBCXX_, GCC_ > compatible)
-  if llvm-readelf --dyn-syms "$so" | grep -qE 'GLIBCXX_|CXXABI_'; then
+  if llvm-readelf --dyn-syms "$so" | grep -E 'GLIBCXX_|CXXABI_' >/dev/null; then
     say "FAIL $base: libstdc++ C++ ABI symbol dependency leaked"
     bad=1
   fi
 
   # 2. Forbidden DT_NEEDED
-  if readelf -dW "$so" | grep -qE 'NEEDED.*(libdrm|libelf|libstdc\+\+|libc\+\+|libXxf86vm|libLLVM)'; then
+  if readelf -dW "$so" | grep -E 'NEEDED.*(libdrm|libelf|libstdc\+\+|libc\+\+|libXxf86vm|libLLVM)' >/dev/null; then
     say "FAIL $base: forbidden DT_NEEDED leaked"
     bad=1
   fi
-  if readelf -dW "$so" | grep -q 'RPATH.*/home/'; then
+  if readelf -dW "$so" | grep 'RPATH.*/home/' >/dev/null; then
     say "FAIL $base: build-host RPATH leaked"
     bad=1
   fi
@@ -399,7 +399,7 @@ audit_one() {
   fi
 
   # 4. -z nodelete (FLAGS_1 NODELETE)
-  if ! readelf -dW "$so" | grep -q 'NODELETE'; then
+  if ! readelf -dW "$so" | grep 'NODELETE' >/dev/null; then
     say "FAIL $base: missing DF_1_NODELETE (-z nodelete)"
     bad=1
   fi
@@ -422,7 +422,7 @@ do_audit() {
   done
   [ -f "$LIBDIR/libvulkan_nouveau.so" ] || die "libvulkan_nouveau.so missing"
   [ -f "$LIBDIR/libGL.so.1" ] || die "libGL.so.1 missing"
-  if ! nm -D --defined-only "$LIBDIR/libvulkan_nouveau.so" | grep -q vk_icdGetInstanceProcAddr; then
+  if ! nm -D --defined-only "$LIBDIR/libvulkan_nouveau.so" | grep 'vk_icdGetInstanceProcAddr' >/dev/null; then
     say "FAIL: libvulkan_nouveau.so missing vk_icdGetInstanceProcAddr export"
     bad=1
   fi

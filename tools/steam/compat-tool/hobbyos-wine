@@ -25,6 +25,8 @@ shift
 
 # Preserve caller-provided graphics/debug overrides before sourcing session env.
 _CALLER_VK_ICD="${VK_ICD_FILENAMES:-}"
+_CALLER_VK_DRIVER_FILES="${VK_DRIVER_FILES:-}"
+_CALLER_VK_ADD_DRIVER_FILES="${VK_ADD_DRIVER_FILES:-}"
 _CALLER_GALLIUM="${GALLIUM_DRIVER:-}"
 _CALLER_MESA_OVR="${MESA_LOADER_DRIVER_OVERRIDE:-}"
 _CALLER_WINEDLL="${WINEDLLOVERRIDES:-}"
@@ -37,7 +39,15 @@ if [ -r /run/user/1000/hobbyos-session.env ]; then
   set +a
 fi
 
-[ -n "$_CALLER_VK_ICD" ] && export VK_ICD_FILENAMES="$_CALLER_VK_ICD"
+if [ -n "$_CALLER_VK_ICD" ] || [ -n "$_CALLER_VK_DRIVER_FILES" ]; then
+  [ -n "$_CALLER_VK_ICD" ] && export VK_ICD_FILENAMES="$_CALLER_VK_ICD"
+  [ -n "$_CALLER_VK_DRIVER_FILES" ] && export VK_DRIVER_FILES="$_CALLER_VK_DRIVER_FILES"
+  if [ -n "$_CALLER_VK_ADD_DRIVER_FILES" ]; then
+    export VK_ADD_DRIVER_FILES="$_CALLER_VK_ADD_DRIVER_FILES"
+  else
+    unset VK_ADD_DRIVER_FILES
+  fi
+fi
 [ -n "$_CALLER_GALLIUM" ] && export GALLIUM_DRIVER="$_CALLER_GALLIUM"
 [ -n "$_CALLER_MESA_OVR" ] && export MESA_LOADER_DRIVER_OVERRIDE="$_CALLER_MESA_OVR"
 
@@ -141,20 +151,36 @@ if [ "${HOBBYOS_WINE_KEEP_STEAM_PATCH:-0}" != "1" ]; then
 fi
 
 # GPU / Vulkan ICD selection: prefer hardware NVK + Zink when /dev/dri/renderD128
-# exists, otherwise fall back cleanly to lavapipe + llvmpipe.
-if [ -z "${VK_ICD_FILENAMES:-}" ]; then
+# exists (preferring HobbyOS's patched Mesa 26.2.6 NVK ICD when installed),
+# otherwise fall back cleanly to lavapipe + llvmpipe.
+if [ -z "${VK_ICD_FILENAMES:-}" ] && [ -z "${VK_DRIVER_FILES:-}" ]; then
   if [ -e /dev/dri/renderD128 ]; then
-    if [ -r /usr/local/share/vulkan/icd.d/nouveau_icd.json ]; then
-      export VK_ICD_FILENAMES=/usr/local/share/vulkan/icd.d/nouveau_icd.json
-    elif [ -r /usr/share/vulkan/icd.d/nouveau_icd.json ]; then
-      export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nouveau_icd.json
-    fi
+    for _icd in \
+        /usr/local/share/vulkan/icd.d/hobbyos_nouveau_icd.json \
+        /usr/local/share/vulkan/icd.d/nouveau_icd.x86_64.json \
+        /usr/local/share/vulkan/icd.d/nouveau_icd.json \
+        /usr/share/vulkan/icd.d/nouveau_icd.x86_64.json \
+        /usr/share/vulkan/icd.d/nouveau_icd.json; do
+      if [ -r "$_icd" ]; then
+        export VK_ICD_FILENAMES="$_icd"
+        export VK_DRIVER_FILES="$_icd"
+        unset VK_ADD_DRIVER_FILES
+        break
+      fi
+    done
     export GALLIUM_DRIVER="${GALLIUM_DRIVER:-zink}"
     export MESA_LOADER_DRIVER_OVERRIDE="${MESA_LOADER_DRIVER_OVERRIDE:-zink}"
   else
-    if [ -r /usr/share/vulkan/icd.d/lvp_icd.json ]; then
-      export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json
-    fi
+    for _icd in \
+        /usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
+        /usr/share/vulkan/icd.d/lvp_icd.json; do
+      if [ -r "$_icd" ]; then
+        export VK_ICD_FILENAMES="$_icd"
+        export VK_DRIVER_FILES="$_icd"
+        unset VK_ADD_DRIVER_FILES
+        break
+      fi
+    done
     export LIBGL_ALWAYS_SOFTWARE="${LIBGL_ALWAYS_SOFTWARE:-1}"
     export GALLIUM_DRIVER="${GALLIUM_DRIVER:-llvmpipe}"
     export MESA_LOADER_DRIVER_OVERRIDE="${MESA_LOADER_DRIVER_OVERRIDE:-llvmpipe}"
@@ -165,7 +191,7 @@ fi
 # integrity checks remain clean across runs and reboots.
 export VKD3D_SHADER_CACHE_PATH="${VKD3D_SHADER_CACHE_PATH:-$HOME/.cache/vkd3d/$APPID}"
 export DXVK_STATE_CACHE_PATH="${DXVK_STATE_CACHE_PATH:-$HOME/.cache/dxvk/$APPID}"
-export VKD3D_FEATURE_LEVEL="${VKD3D_FEATURE_LEVEL:-12_0}"
+export VKD3D_FEATURE_LEVEL="${VKD3D_FEATURE_LEVEL:-12_2}"
 export VKD3D_SHADER_MODEL="${VKD3D_SHADER_MODEL:-6_6}"
 export WINEDEBUG="${_CALLER_WINEDEBUG:--all}"
 mkdir -p "$WINEPREFIX" "$VKD3D_SHADER_CACHE_PATH" "$DXVK_STATE_CACHE_PATH"

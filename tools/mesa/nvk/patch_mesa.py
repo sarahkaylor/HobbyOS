@@ -667,10 +667,27 @@ def patch_wsi_async_present(src):
 
 HB_LARGE_PAGE_HELPER = """
 /* HB_LARGE_PAGE_ALIGN: align VRAM BOs and GPU VAs to 2 MiB / 64 KiB so the
- * kernel can map them with large PTEs (default on when /sys/class/drm is
- * absent, i.e. HobbyOS; HB_NVK_LARGE_PAGES=0/1 overrides). */
+ * kernel can map them with large PTEs (default on on HobbyOS, detected via
+ * uname() release/version or absent /sys/class/drm; HB_NVK_LARGE_PAGES=0/1
+ * overrides). */
 #include <stdlib.h>
+#include <string.h>
+#include <sys/utsname.h>
 #include <unistd.h>
+static inline bool
+hb_is_hobbyos_kernel(void)
+{
+   struct utsname u;
+   if (uname(&u) == 0) {
+      if (strstr(u.release, "hobbyos") != NULL ||
+          strstr(u.release, "HobbyOS") != NULL ||
+          strstr(u.version, "HobbyOS") != NULL ||
+          strstr(u.version, "hobbyos") != NULL)
+         return true;
+   }
+   return access("/sys/class/drm", F_OK) != 0;
+}
+
 static inline bool
 hb_nvk_large_pages(void)
 {
@@ -681,7 +698,7 @@ hb_nvk_large_pages(void)
       if (e && *e)
          v = (e[0] != '0');
       else
-         v = (access("/sys/class/drm", F_OK) != 0);
+         v = hb_is_hobbyos_kernel() ? 1 : 0;
       __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
    }
    return v != 0;
@@ -740,6 +757,26 @@ def patch_nvk_large_pages(src):
    result = alloc_heap_addr(dev, log_obj, flags, size_B, hb_addr_align_B,
                             fixed_addr, &va->base.addr);""",
         "nvkmd_nouveau_va.c 2M/64K VA alignment",
+    )
+
+
+def patch_nvk_memory_limits(src):
+    """Raise NVK maxMemoryAllocationSize from 2 GiB to NVK_MAX_BUFFER_SIZE (4 GiB).
+
+    Mesa 26.2.6 already exposes maxBufferSize = NVK_MAX_BUFFER_SIZE (4 GiB),
+    and both NVK (nouveau_ws_bo_new / nvkmd) and HobbyOS nv_drm use 64-bit BO
+    sizes, but maxMemoryAllocationSize remained hardcoded at (1u << 31).
+    AAA DX12 titles via vkd3d-proton allocate single >2 GiB buffers/heaps
+    (e.g. 0xFF000000 = 3.984 GiB) and check both maxBufferSize and
+    maxMemoryAllocationSize.
+    """
+    p = os.path.join(src, "src/nouveau/vulkan/nvk_physical_device.c")
+    replace_once(
+        p,
+        "      .maxMemoryAllocationSize = (1u << 31),\n",
+        "      /* HB_NVK_MAX_ALLOC_4G: match NVK_MAX_BUFFER_SIZE (4 GiB) */\n"
+        "      .maxMemoryAllocationSize = NVK_MAX_BUFFER_SIZE,\n",
+        "nvk_physical_device.c 4 GiB maxMemoryAllocationSize",
     )
 
 
@@ -1874,6 +1911,7 @@ def main():
     patch_wsi(src)
     patch_nvk_wsi(src)
     patch_nvk_large_pages(src)
+    patch_nvk_memory_limits(src)
     patch_vk_log(src)
     patch_glx_client_only(src)
     patch_libdrm_if_present(src)
