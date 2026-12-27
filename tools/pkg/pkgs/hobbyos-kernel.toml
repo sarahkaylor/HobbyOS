@@ -6,7 +6,7 @@
 # One manifest, two payloads: the per-file `arch` selector ships hobbyos.bin
 # on arm64 and hobbyos.boot.elf on amd64.
 name = "hobbyos-kernel"
-version = "1.0.0-1"
+version = "1.0.0-3"
 arch = ["arm64", "amd64"]
 component = "main"
 section = "kernel"
