@@ -41,6 +41,11 @@
  *   Compile with -DSTEAMCLIENT_PATCH_OFF=0x... or set runtime environment
  *   variable STEAMCLIENT_PATCH_OFF=0x... to target a specific offset instead
  *   of scanning.  Set STEAMCLIENT_PATCH_DISABLE=1 to disable.
+ *   By default the constructor only activates when /proc/self/exe has
+ *   basename "steam" (so child processes such as Chromium/CEF steamwebhelper
+ *   zygote/gpu-process never get an extra watcher thread in .init_array and
+ *   pass sandbox::ThreadHelpers::IsSingleThreaded()); set
+ *   STEAMCLIENT_PATCH_FORCE=1 to activate in non-"steam" test harnesses.
  *
  * Build (x86_64, glibc 2.34-compatible on Debian 13+):
  *   gcc -std=gnu11 -shared -fPIC -O1 -Wall -Wextra -Werror \
@@ -54,6 +59,7 @@
  */
 #define _GNU_SOURCE
 #include <elf.h>
+#include <errno.h>
 #include <link.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -129,6 +135,21 @@ static int is_steamclient_soname(const char *path)
     base = strrchr(path, '/');
     base = base ? (base + 1) : path;
     return strcmp(base, "steamclient.so") == 0;
+}
+
+static int is_steam_client_exe_path(const char *path)
+{
+    const char *base;
+    size_t len;
+
+    if (!path || !path[0])
+        return 0;
+    base = strrchr(path, '/');
+    base = base ? (base + 1) : path;
+    len = strlen(base);
+    if (len > 10 && strcmp(base + len - 10, " (deleted)") == 0)
+        len -= 10;
+    return len == 5 && memcmp(base, "steam", 5) == 0;
 }
 
 /*
@@ -481,13 +502,45 @@ int main(void)
         }
     }
 
-    printf("steamclient_login_patch selftest: PASS (7/7)\n");
+    /* 8. Executable basename filter: only native "steam" client activates. */
+    if (!is_steam_client_exe_path("/home/hobby/.local/share/Steam/steamrt64/steam") ||
+        !is_steam_client_exe_path("/usr/bin/steam (deleted)") ||
+        !is_steam_client_exe_path("steam") ||
+        is_steam_client_exe_path("/home/hobby/.local/share/Steam/steamrt64/steamwebhelper") ||
+        is_steam_client_exe_path("steamwebhelper") ||
+        is_steam_client_exe_path("/CP/WINE/bin/wine") ||
+        is_steam_client_exe_path("steam.exe") ||
+        is_steam_client_exe_path("steam (deleted)x") ||
+        is_steam_client_exe_path("")) {
+        fprintf(stderr, "FAIL test8: exe path filter\n");
+        return 1;
+    }
+
+    printf("steamclient_login_patch selftest: PASS (8/8)\n");
     return 0;
 }
 
 #endif /* !STEAMCLIENT_PATCH_SELFTEST */
 
 #ifndef STEAMCLIENT_PATCH_SELFTEST
+
+static int should_activate_for_current_exe(void)
+{
+    const char *force = getenv("STEAMCLIENT_PATCH_FORCE");
+    char exe_buf[4096];
+    ssize_t n;
+
+    if (force && strcmp(force, "1") == 0)
+        return 1;
+
+    n = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (n > 0) {
+        exe_buf[n] = '\0';
+        return is_steam_client_exe_path(exe_buf);
+    }
+
+    return is_steam_client_exe_path(program_invocation_short_name);
+}
 
 __attribute__((constructor)) static void patch_init(void)
 {
@@ -496,6 +549,16 @@ __attribute__((constructor)) static void patch_init(void)
     pthread_t th;
 
     if (disable && strcmp(disable, "1") == 0)
+        return;
+
+    /*
+     * Only activate in the Steam client executable ("steam"). Child processes
+     * that inherit LD_PRELOAD — notably Chromium/CEF's steamwebhelper zygote
+     * and gpu-process — assert single-threadedness via
+     * sandbox::ThreadHelpers::IsSingleThreaded() before main() spawns threads,
+     * and trap with SIGTRAP if .init_array creates a watcher thread.
+     */
+    if (!should_activate_for_current_exe())
         return;
 
     dl_iterate_phdr(phdr_cb, &done);

@@ -43,6 +43,16 @@ Verified single-hit matches across Steam client builds:
 | build `1797911173` | `steamrt64/steamclient.so` | `0x14ffe53` |
 | 32-bit clients | `{linux32,steamrt32,ubuntu12_32}/steamclient.so` | 0 hits (untouched) |
 
+## Process scoping (CEF / `steamwebhelper` safety)
+
+`patch_init()` checks `readlink("/proc/self/exe", ...)` (stripping any
+`" (deleted)"` suffix, with `program_invocation_short_name` fallback) and
+activates **only** when the executable basename is `"steam"`. Child processes
+that inherit `LD_PRELOAD` — notably `steamwebhelper` (Chromium/CEF zygote and
+gpu-process, which assert `sandbox::ThreadHelpers::IsSingleThreaded()` before
+`main()` spawns threads), `srt-bwrap`, `pv-adverb`, `wine`, and games — return
+immediately from `.init_array` with zero threads spawned.
+
 ## Manual override / environment variables
 
 - `STEAMCLIENT_PATCH_OFF=0x...` (env or `-DSTEAMCLIENT_PATCH_OFF=0x...`):
@@ -50,6 +60,8 @@ Verified single-hit matches across Steam client builds:
 - `STEAMCLIENT_PATCH_LOG=/path/to/log`: override the log path
   (default `/tmp/steamclient_patch.log`).
 - `STEAMCLIENT_PATCH_DISABLE=1`: disable the constructor entirely.
+- `STEAMCLIENT_PATCH_FORCE=1`: activate even in non-`"steam"` binaries (used by
+  synthetic unit/integration test harnesses).
 
 ## Build, test and use
 

@@ -99,11 +99,82 @@ EOF
 
 "$CC" -shared -fPIC -O1 -o "$TMP/steamclient.so" "$TMP/fake_steamclient.c"
 "$CC" -O1 -o "$TMP/driver" "$TMP/driver.c" -ldl
+cp "$TMP/driver" "$TMP/steam"
+cp "$TMP/driver" "$TMP/steamwebhelper"
+
+# Single-threadedness regression test (Chromium/CEF IsSingleThreaded() check):
+# non-"steam" executables such as steamwebhelper MUST NOT spawn a watcher thread.
+cat > "$TMP/check_single_thread.c" <<'EOF'
+#include <dirent.h>
+#include <stdio.h>
+#include <unistd.h>
+
+static int count_threads(void)
+{
+    DIR *d = opendir("/proc/self/task");
+    struct dirent *de;
+    int n = 0;
+    if (!d) return -1;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] >= '0' && de->d_name[0] <= '9')
+            n++;
+    }
+    closedir(d);
+    return n;
+}
+
+int main(void)
+{
+    int n;
+    usleep(50000);
+    n = count_threads();
+    if (n != 1) {
+        fprintf(stderr, "FAIL: expected 1 thread in non-steam exe, got %d\n", n);
+        return 1;
+    }
+    printf("SINGLE_THREAD_OK threads=%d\n", n);
+    return 0;
+}
+EOF
+"$CC" -O1 -o "$TMP/steamwebhelper_st" "$TMP/check_single_thread.c"
+
+STEAMCLIENT_PATCH_LOG="$TMP/webhelper.log" \
+  LD_PRELOAD="$TMP/steamclient_login_patch.so" \
+  "$TMP/steamwebhelper_st"
+if [ -s "$TMP/webhelper.log" ]; then
+  echo "FAIL: non-steam steamwebhelper should not activate patcher:" >&2
+  cat "$TMP/webhelper.log" >&2
+  exit 1
+fi
+
+# Non-"steam" binary (steamwebhelper) must also leave steamclient.so untouched
+# unless STEAMCLIENT_PATCH_FORCE=1 is explicitly set.
+STEAMCLIENT_PATCH_LOG="$TMP/webhelper_dl.log" \
+  LD_PRELOAD="$TMP/steamclient_login_patch.so" \
+  "$TMP/steamwebhelper" "$TMP/steamclient.so" u
+if [ -s "$TMP/webhelper_dl.log" ]; then
+  echo "FAIL: steamwebhelper without FORCE should not write patch log:" >&2
+  cat "$TMP/webhelper_dl.log" >&2
+  exit 1
+fi
 
 # Also ensure lsteamclient.so is NOT touched, and DISABLE=1 leaves steamclient.so untouched.
 cp "$TMP/steamclient.so" "$TMP/lsteamclient.so"
 
-STEAMCLIENT_PATCH_LOG="$TMP/patch.log" \
+# Native "steam" executable activates automatically without STEAMCLIENT_PATCH_FORCE.
+STEAMCLIENT_PATCH_LOG="$TMP/steam_patch.log" \
+  LD_PRELOAD="$TMP/steamclient_login_patch.so" \
+  "$TMP/steam" "$TMP/steamclient.so"
+
+grep -q 'STEAM_PATCH patched 0x2f->0x20' "$TMP/steam_patch.log" || {
+  echo "FAIL: expected patch log line missing for steam exe:" >&2
+  cat "$TMP/steam_patch.log" >&2
+  exit 1
+}
+
+# Non-"steam" driver with STEAMCLIENT_PATCH_FORCE=1 also activates.
+STEAMCLIENT_PATCH_FORCE=1 \
+  STEAMCLIENT_PATCH_LOG="$TMP/patch.log" \
   LD_PRELOAD="$TMP/steamclient_login_patch.so" \
   "$TMP/driver" "$TMP/steamclient.so"
 
@@ -115,7 +186,7 @@ grep -q 'STEAM_PATCH patched 0x2f->0x20' "$TMP/patch.log" || {
 
 STEAMCLIENT_PATCH_LOG="$TMP/lsteam.log" \
   LD_PRELOAD="$TMP/steamclient_login_patch.so" \
-  "$TMP/driver" "$TMP/lsteamclient.so" u
+  "$TMP/steam" "$TMP/lsteamclient.so" u
 if [ -s "$TMP/lsteam.log" ]; then
   echo "FAIL: lsteamclient.so should not trigger patch log:" >&2
   cat "$TMP/lsteam.log" >&2
@@ -125,7 +196,7 @@ fi
 STEAMCLIENT_PATCH_DISABLE=1 \
   STEAMCLIENT_PATCH_LOG="$TMP/disabled.log" \
   LD_PRELOAD="$TMP/steamclient_login_patch.so" \
-  "$TMP/driver" "$TMP/steamclient.so" u
+  "$TMP/steam" "$TMP/steamclient.so" u
 if [ -s "$TMP/disabled.log" ]; then
   echo "FAIL: STEAMCLIENT_PATCH_DISABLE=1 should not write log" >&2
   exit 1
@@ -142,7 +213,7 @@ manual_off="$(printf '0x%x' $((0x$sym_hex + 6)))"
 STEAMCLIENT_PATCH_OFF="$manual_off" \
   STEAMCLIENT_PATCH_LOG="$TMP/manual_ok.log" \
   LD_PRELOAD="$TMP/steamclient_login_patch.so" \
-  "$TMP/driver" "$TMP/steamclient.so"
+  "$TMP/steam" "$TMP/steamclient.so"
 grep -q 'mode=manual' "$TMP/manual_ok.log" && grep -q 'STEAM_PATCH patched 0x2f->0x20' "$TMP/manual_ok.log" || {
   echo "FAIL: expected manual mode patch log:" >&2
   cat "$TMP/manual_ok.log" >&2
@@ -152,7 +223,7 @@ grep -q 'mode=manual' "$TMP/manual_ok.log" && grep -q 'STEAM_PATCH patched 0x2f-
 STEAMCLIENT_PATCH_OFF=0xdeadbeef \
   STEAMCLIENT_PATCH_LOG="$TMP/manual_oob.log" \
   LD_PRELOAD="$TMP/steamclient_login_patch.so" \
-  "$TMP/driver" "$TMP/steamclient.so" u
+  "$TMP/steam" "$TMP/steamclient.so" u
 grep -q 'outside_exec_segment' "$TMP/manual_oob.log" || {
   echo "FAIL: expected outside_exec_segment log:" >&2
   cat "$TMP/manual_oob.log" >&2
@@ -162,7 +233,7 @@ grep -q 'outside_exec_segment' "$TMP/manual_oob.log" || {
 STEAMCLIENT_PATCH_OFF=nothex \
   STEAMCLIENT_PATCH_LOG="$TMP/manual_bad.log" \
   LD_PRELOAD="$TMP/steamclient_login_patch.so" \
-  "$TMP/driver" "$TMP/steamclient.so" u
+  "$TMP/steam" "$TMP/steamclient.so" u
 grep -q 'invalid_offset' "$TMP/manual_bad.log" || {
   echo "FAIL: expected invalid_offset log (must not fall back to autoscan):" >&2
   cat "$TMP/manual_bad.log" >&2
