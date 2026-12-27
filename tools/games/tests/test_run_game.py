@@ -462,7 +462,7 @@ class TestRunGameHelpers(unittest.TestCase):
         self.assertEqual(v["phases"]["save"]["checks"]["relaunch_method"], "steam-ui")
         self.assertEqual(v["phases"]["save"]["checks"]["relaunch_steam_ui_click"], ui_hit)
         self.assertEqual(m_click.call_count, 1)
-        self.assertEqual(m_click.call_args.kwargs["wait_s"], 90.0)
+        self.assertEqual(m_click.call_args.kwargs["wait_s"], 180.0)
         self.assertTrue(m_click.call_args.kwargs["pre_ppm_out"])
         self.assertEqual(pl.serial_stopped, 1)
 
@@ -481,6 +481,38 @@ class TestRunGameHelpers(unittest.TestCase):
         self.assertIn("could not locate a Play button", v2["phases"]["save"]["detail"])
         self.assertEqual(m_click2.call_args.kwargs["wait_s"], 15.0)
         self.assertEqual(pl2.serial_stopped, 1)
+
+    def test_ensure_steam_clears_stale_locks_and_skips_bootstrap(self):
+        ev = os.path.join(self.tmp, "ev-ensure")
+        os.makedirs(ev)
+        cmds = []
+
+        class StubGuest:
+            def run(self, script, timeout=60):
+                cmds.append(script)
+                if "hobbyos-session.env" in script:
+                    return {"code": 0, "out": "READY\n"}
+                return {"code": 0, "out": "started\n"}
+
+        class StubPlatform:
+            guest = StubGuest()
+
+            def procs(self):
+                return []
+
+            def wait_steam(self, timeout=150):
+                return {"ok": True, "after_s": 4.2}
+
+        res = rg.ensure_steam(StubPlatform(), ev, timeout=150)
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["already_running"])
+        start_cmds = [c for c in cmds if "hobbyos-launch-steam" in c]
+        self.assertEqual(len(start_cmds), 1)
+        cmd = start_cmds[0]
+        for tok in ("/home/hobby/.steam/steam.pid", "/home/hobby/.steam/steam.pipe",
+                    "/home/hobby/.steam/steam.token", "/home/hobby/.steampid",
+                    "-skipinitialbootstrap", "-noverifyfiles"):
+            self.assertIn(tok, cmd)
 
 
 if __name__ == "__main__":

@@ -1633,10 +1633,13 @@ def ensure_steam(platform, evidence, timeout=150):
         time.sleep(2)
     if not ready:
         return {"ok": False, "error": "guest user session not ready (no /run/user/1000/bus after 120 s)"}
-    log_command(evidence, "start Steam: guest nohup /usr/local/bin/hobbyos-launch-steam")
+    log_command(evidence, "start Steam: guest nohup /usr/local/bin/hobbyos-launch-steam -skipinitialbootstrap -noverifyfiles")
     try:
         platform.guest.run(
-            "nohup /usr/local/bin/hobbyos-launch-steam > /tmp/hgos-steam-start.log 2>&1 < /dev/null & echo started",
+            "rm -f /home/hobby/.steam/steam.pid /home/hobby/.steam/steam.pipe "
+            "/home/hobby/.steam/steam.token /home/hobby/.steampid; "
+            "nohup /usr/local/bin/hobbyos-launch-steam -skipinitialbootstrap -noverifyfiles "
+            "> /tmp/hgos-steam-start.log 2>&1 < /dev/null & echo started",
             timeout=15)
     except Exception as e:
         return {"ok": False, "error": "cannot start Steam: %s" % e}
@@ -2222,7 +2225,7 @@ def phase_launch(args, platform, app, evidence, v):
             if method == "steam-ui":
                 time.sleep(2.5)  # let the Steam window paint before OCR
         if method == "steam-ui":
-            ui_wait = 15.0 if (steam_prep or {}).get("already_running") else 90.0
+            ui_wait = 15.0 if (steam_prep or {}).get("already_running") else 180.0
             ui_click = click_steam_ui_play(platform, app, evidence, scratch, name,
                                            wait_s=ui_wait, pre_ppm_out=pre_ppm)
             if ui_click is None:
@@ -2987,7 +2990,7 @@ def phase_save(args, platform, app, evidence, v):
         if method in ("steam", "direct"):
             platform.guest.start_job(launch_tag, launch_script(app, method, direct_cmd), interpreter="bash")
         elif method == "steam-ui":
-            ui_wait = 15.0 if (steam_prep or {}).get("already_running") else 90.0
+            ui_wait = 15.0 if (steam_prep or {}).get("already_running") else 180.0
             ui_click = click_steam_ui_play(platform, app, evidence, scratch, name,
                                            wait_s=ui_wait, pre_ppm_out=pre_ppm)
             if ui_click is None:
