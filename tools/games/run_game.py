@@ -1946,12 +1946,122 @@ def _prereq_check(v, required):
     return missing
 
 
+def find_steam_play_button(ppm_path):
+    """Locate Steam's bright green ``▶ PLAY`` button directly in a PPM frame.
+
+    Default tesseract OCR on full-resolution Steam Library screenshots misses
+    white text over the bright green gradient button while matching the tiny
+    9 px grey ``READY TO PLAY`` badge in the top-right header. Detect the
+    compact green Play button rectangle directly (width 100..320, height
+    28..90, aspect >= 1.8, y >= 200, with bright white lettering inside) so
+    ``--method steam-ui`` clicks the true Play button reliably.
+    """
+    try:
+        ppm = parse_ppm(ppm_path)
+    except Exception:
+        return None
+    w, h, data = ppm["width"], ppm["height"], ppm["data"]
+    if w < 100 or h < 230:
+        return None
+
+    row_spans = []
+    for y in range(200, h, 2):
+        row_off = y * w * 3
+        cur_x0 = cur_x1 = -1
+        cur_green = 0
+        for x in range(0, w, 2):
+            i = row_off + x * 3
+            r, g, b = data[i], data[i + 1], data[i + 2]
+            if g >= 140 and (g - r) >= 45 and (g - b) >= 45:
+                if cur_x0 < 0:
+                    cur_x0 = x
+                    cur_green = 1
+                elif x - cur_x1 <= 40:
+                    cur_green += 1
+                else:
+                    span_w = cur_x1 - cur_x0 + 2
+                    if 100 <= span_w <= 320 and cur_green * 2 >= span_w * 0.55:
+                        row_spans.append((y, cur_x0, cur_x1))
+                    cur_x0 = x
+                    cur_green = 1
+                cur_x1 = x
+        if cur_x0 >= 0:
+            span_w = cur_x1 - cur_x0 + 2
+            if 100 <= span_w <= 320 and cur_green * 2 >= span_w * 0.55:
+                row_spans.append((y, cur_x0, cur_x1))
+
+    groups = []
+    for item in row_spans:
+        y, x0, x1 = item
+        placed = False
+        for grp in reversed(groups):
+            last_y, last_x0, last_x1 = grp[-1]
+            if y - last_y > 4:
+                continue
+            if y > last_y and abs(x0 - last_x0) <= 20 and abs(x1 - last_x1) <= 20:
+                grp.append(item)
+                placed = True
+                break
+        if not placed:
+            groups.append([item])
+
+    best = None
+    for grp in groups:
+        y0, y1 = grp[0][0], min(h, grp[-1][0] + 2)
+        x0 = min(r[1] for r in grp)
+        x1 = min(w, max(r[2] for r in grp) + 2)
+        gw, gh = x1 - x0, y1 - y0
+        if not (100 <= gw <= 320 and 28 <= gh <= 90 and gw >= gh * 1.8):
+            continue
+        if len(grp) * 2 < gh * 0.80:
+            continue
+        tot = green = bright = 0
+        for yy in range(y0, y1, 2):
+            row_off = yy * w * 3
+            for xx in range(x0, x1, 2):
+                i = row_off + xx * 3
+                r, g, b = data[i], data[i + 1], data[i + 2]
+                tot += 1
+                if g >= 140 and (g - r) >= 45 and (g - b) >= 45:
+                    green += 1
+                if r >= 180 and g >= 180 and b >= 180:
+                    bright += 1
+        if tot == 0 or (green / tot) < 0.65 or (bright / tot) < 0.004:
+            continue
+        area = gw * gh
+        if best is None or area > best[0]:
+            best = (area, {
+                "word": "PLAY",
+                "x": (x0 + x1) // 2,
+                "y": (y0 + y1) // 2,
+                "box": [x0, y0, gw, gh],
+                "conf": 100.0,
+                "method": "green-button",
+            })
+    return best[1] if best else None
+
+
+def _find_steam_play_hit(ppm_path, png_path):
+    """Find Steam's Play button via green-button geometry first, then filtered OCR."""
+    hit = find_steam_play_button(ppm_path)
+    if hit is not None:
+        return hit
+    hit = ocr_find_word(png_path, [r"^play$", r"^resume$", r"^continue$"])
+    if hit is not None:
+        box = hit.get("box")
+        # Ignore tiny header badges such as Steam's 9 px "READY TO PLAY" pill.
+        if box and (box[3] < 14 or box[1] < 200):
+            return None
+    return hit
+
+
 def click_steam_ui_play(platform, app, evidence, scratch, phase,
                         wait_s=0.0, poll_s=3.0, pre_ppm_out=None):
-    """Capture the Steam UI and click the Play button via OCR (selecting the
-    game title or Library tab first if needed). When ``wait_s > 0``, polls
-    until Steam finishes painting after a cold start. If ``pre_ppm_out`` is
-    given, copies the Steam UI frame captured right before clicking Play so
+    """Capture the Steam UI and click the Play button (preferring direct green
+    button detection with filtered OCR fallback, selecting the game title or
+    Library tab first if needed). When ``wait_s > 0``, polls until Steam
+    finishes painting after a cold start. If ``pre_ppm_out`` is given, copies
+    the Steam UI frame captured right before clicking Play so
     ``wait_for_game_window`` diffs against the painted Steam UI rather than an
     earlier pre-Steam desktop."""
     png_tmp = os.path.join(scratch, "ui.ppm")
@@ -1969,7 +2079,7 @@ def click_steam_ui_play(platform, app, evidence, scratch, phase,
                 return None
             time.sleep(poll_s)
             continue
-        hit = ocr_find_word(ui_png, [r"^play$", r"^resume$", r"^continue$"])
+        hit = _find_steam_play_hit(png_tmp, ui_png)
         if hit is None and title_words:
             hit_t = ocr_find_word(ui_png, ["^%s$" % re.escape(w) for w in title_words])
             if hit_t:
@@ -1985,15 +2095,16 @@ def click_steam_ui_play(platform, app, evidence, scratch, phase,
                         return None
                     time.sleep(poll_s)
                     continue
-                hit = ocr_find_word(ui_png, [r"^play$", r"^resume$", r"^continue$"])
+                hit = _find_steam_play_hit(png_tmp, ui_png)
         if hit is not None:
             if pre_ppm_out and os.path.abspath(png_tmp) != os.path.abspath(pre_ppm_out):
                 shutil.copyfile(png_tmp, pre_ppm_out)
+            how = hit.get("method", "ocr")
             replay_event(evidence, phase, "click", x=hit["x"], y=hit["y"],
-                         why="click Steam Play button (OCR)", ocr_word=hit["word"])
+                         why="click Steam Play button (%s)" % how, ocr_word=hit["word"])
             platform.click(hit["x"], hit["y"])
-            log_command(evidence, "steam-ui OCR click Play (%d,%d) word=%r" % (
-                hit["x"], hit["y"], hit["word"]))
+            log_command(evidence, "steam-ui %s click Play (%d,%d) word=%r" % (
+                how, hit["x"], hit["y"], hit["word"]))
             return hit
         if not clicked_library:
             hit_lib = ocr_find_word(ui_png, [r"^library$"])

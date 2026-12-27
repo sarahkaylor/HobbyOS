@@ -222,6 +222,90 @@ class TestRunGameHelpers(unittest.TestCase):
                 StubPlatform(), app, ev, scratch, "save", wait_s=0.0, poll_s=0.0)
         self.assertIsNone(miss)
 
+    def test_find_steam_play_button_and_badge_filter(self):
+        from unittest import mock
+
+        ev = os.path.join(self.tmp, "ev-green")
+        scratch = os.path.join(self.tmp, "scratch-green")
+        os.makedirs(ev)
+        os.makedirs(scratch)
+        w, h = 1280, 720
+        buf = bytearray((30, 35, 45)) * (w * h)
+
+        def fill_rect(x0, y0, x1, y1, rgb):
+            r, g, b = rgb
+            for yy in range(y0, y1):
+                base = yy * w * 3
+                for xx in range(x0, x1):
+                    idx = base + xx * 3
+                    buf[idx] = r
+                    buf[idx + 1] = g
+                    buf[idx + 2] = b
+
+        # Distractor 1: small green notification bell in top bar (y < 200, small).
+        fill_rect(1050, 80, 1094, 104, (60, 195, 55))
+        # Distractor 2: huge solid green banner without white text (> 320 wide).
+        fill_rect(600, 220, 1020, 340, (55, 190, 60))
+        # Distractor 3: wide green artwork on the exact same row band as Play.
+        fill_rect(800, 420, 1220, 466, (55, 190, 60))
+        # True Steam green PLAY button at (500..664, 420..466) with white glyph strokes.
+        fill_rect(500, 420, 664, 466, (50, 190, 60))
+        for gx in (540, 562, 584, 606):
+            fill_rect(gx, 434, gx + 10, 452, (245, 245, 245))
+
+        ppm_path = os.path.join(scratch, "steam_ui.ppm")
+        with open(ppm_path, "wb") as f:
+            f.write(("P6\n%d %d\n255\n" % (w, h)).encode("ascii") + bytes(buf))
+
+        hit = rg.find_steam_play_button(ppm_path)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["method"], "green-button")
+        self.assertAlmostEqual(hit["x"], 582, delta=2)
+        self.assertAlmostEqual(hit["y"], 443, delta=2)
+
+        # click_steam_ui_play prefers the green button over a bogus 9 px
+        # "READY TO PLAY" OCR badge in the top-right header.
+        clicks = []
+
+        class GreenPlatform:
+            def shot(self, out_path):
+                with open(ppm_path, "rb") as src, open(out_path, "wb") as dst:
+                    dst.write(src.read())
+
+            def click(self, x, y, settle=0.35):
+                clicks.append((x, y))
+
+        bogus_badge = {"word": "PLAY", "x": 1200, "y": 185,
+                       "box": [1188, 181, 25, 9], "conf": 93.6}
+        badge_only_ocr = lambda _png, pats: (
+            bogus_badge if any("play" in p for p in pats) else None
+        )
+        app = {"appid": 1716740, "name": "Starfield", "installdir": "Starfield"}
+        with mock.patch.object(rg, "ocr_find_word", side_effect=badge_only_ocr), \
+             mock.patch.object(rg.time, "sleep", return_value=None):
+            res = rg.click_steam_ui_play(
+                GreenPlatform(), app, ev, scratch, "launch", wait_s=0.0, poll_s=0.0)
+        self.assertIsNotNone(res)
+        self.assertEqual(res["method"], "green-button")
+        self.assertEqual(clicks, [(res["x"], res["y"])])
+
+        # Without a green button, the tiny 9 px "READY TO PLAY" header badge
+        # must be rejected rather than falsely clicked.
+        class BlankPlatform:
+            def shot(self, out_path):
+                write_ppm(out_path, 16, 12, (20, 20, 20))
+
+            def click(self, x, y, settle=0.35):
+                clicks.append((x, y))
+
+        clicks.clear()
+        with mock.patch.object(rg, "ocr_find_word", side_effect=badge_only_ocr), \
+             mock.patch.object(rg.time, "sleep", return_value=None):
+            miss = rg.click_steam_ui_play(
+                BlankPlatform(), app, ev, scratch, "launch", wait_s=0.0, poll_s=0.0)
+        self.assertIsNone(miss)
+        self.assertEqual(clicks, [])
+
     def test_phase_save_supports_steam_ui_relaunch(self):
         from unittest import mock
 
