@@ -1291,13 +1291,16 @@ def ppm_to_png(ppm_path, png_path):
         f.write(png)
 
 
-def ocr_words(image_path):
+def ocr_words(image_path, psm=None):
     """Run tesseract TSV; return list of word boxes with confidence >= 30."""
     if not shutil.which("tesseract"):
         return []
+    cmd = ["tesseract", image_path, "stdout"]
+    if psm is not None:
+        cmd.extend(["--psm", str(psm)])
+    cmd.append("tsv")
     try:
-        p = subprocess.run(["tesseract", image_path, "stdout", "tsv"],
-                           capture_output=True, text=True, timeout=45)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
     except Exception:
         return []
     words = []
@@ -1324,23 +1327,35 @@ def ocr_text(image_path, limit=600):
     return txt[:limit]
 
 
-def ocr_find_word(image_path, patterns):
-    """Find the best OCR word matching any regex in patterns; returns center."""
-    words = ocr_words(image_path)
+def _pick_ocr_word(words, patterns, prefer_left=False):
     best = None
     for w in words:
         for pat in patterns:
             if re.search(pat, w["text"], re.I):
-                area = w["width"] * w["height"]
-                score = area * (w["conf"] / 100.0)
-                if best is None or score > best[0]:
-                    best = (score, w)
+                if prefer_left:
+                    # Prefer leftmost entry (Steam Library sidebar over right-pane cards).
+                    key = (-w["left"], w["conf"])
+                else:
+                    area = w["width"] * w["height"]
+                    key = (area * (w["conf"] / 100.0), w["conf"])
+                if best is None or key > best[0]:
+                    best = (key, w)
     if not best:
         return None
     w = best[1]
     return {"word": w["text"], "x": w["left"] + w["width"] // 2,
             "y": w["top"] + w["height"] // 2, "box": [w["left"], w["top"], w["width"], w["height"]],
             "conf": w["conf"]}
+
+
+def ocr_find_word(image_path, patterns):
+    """Find the best OCR word matching any regex in patterns; returns center."""
+    hit = _pick_ocr_word(ocr_words(image_path), patterns)
+    if hit is None:
+        # Sparse-text mode catches dark-mode UI labels (e.g. Steam sidebar game
+        # titles) where default PSM 3 drops confidence below threshold.
+        hit = _pick_ocr_word(ocr_words(image_path, psm=11), patterns)
+    return hit
 
 
 def record_screenshot(evidence, phase, filename, png_rel, stats, ppm_bytes_or_path,
@@ -2041,17 +2056,67 @@ def find_steam_play_button(ppm_path):
     return best[1] if best else None
 
 
+def _is_false_play_ocr_phrase(words, box):
+    """Reject non-button Steam UI phrases such as 'Play Next', 'Ready to play',
+    and 'PLAY TIME' when matched via OCR."""
+    hx, hy, hw, hh = box
+    hy_mid = hy + hh / 2.0
+    for w in words:
+        wy_mid = w["top"] + w["height"] / 2.0
+        if abs(wy_mid - hy_mid) > max(hh, w["height"], 16):
+            continue
+        tok = re.sub(r"[^a-z]", "", w["text"].lower())
+        if not tok:
+            continue
+        gap_after = w["left"] - (hx + hw)
+        if 0 <= gap_after <= 45 and tok in ("next", "time", "now"):
+            return True
+        gap_before = hx - (w["left"] + w["width"])
+        if 0 <= gap_before <= 45 and tok in ("to", "ready", "free"):
+            return True
+    return False
+
+
+def _find_steam_play_ocr(png_path):
+    """Filtered OCR fallback for Steam's Play button (rejects badges/phrases)."""
+    hit = ocr_find_word(png_path, [r"^play$", r"^resume$", r"^continue$"])
+    if hit is None:
+        return None
+    box = hit.get("box")
+    if box:
+        # Ignore tiny header/sidebar labels such as 9 px "READY TO PLAY" or
+        # 10 px "PLAY TIME" / 13 px shelf dropdown entries.
+        if box[3] < 14 or box[1] < 200:
+            return None
+        if hit.get("word", "").lower() == "play":
+            words = ocr_words(png_path)
+            if not any(w["left"] == box[0] and w["top"] == box[1] for w in words):
+                words = ocr_words(png_path, psm=11)
+            if _is_false_play_ocr_phrase(words, box):
+                return None
+    return hit
+
+
 def _find_steam_play_hit(ppm_path, png_path):
     """Find Steam's Play button via green-button geometry first, then filtered OCR."""
     hit = find_steam_play_button(ppm_path)
     if hit is not None:
         return hit
-    hit = ocr_find_word(png_path, [r"^play$", r"^resume$", r"^continue$"])
-    if hit is not None:
-        box = hit.get("box")
-        # Ignore tiny header badges such as Steam's 9 px "READY TO PLAY" pill.
-        if box and (box[3] < 14 or box[1] < 200):
-            return None
+    return _find_steam_play_ocr(png_path)
+
+
+def _find_steam_title_hit(png_path, title_words):
+    """Locate the game title in Steam's UI, preferring the left Library sidebar."""
+    pats = ["^%s$" % re.escape(w) for w in title_words]
+    hit = ocr_find_word(png_path, pats)
+    if hit is not None and hit.get("box") and hit["box"][0] > 900:
+        # If OCR picked a larger right-pane card (What's New / achievement),
+        # prefer a sidebar match further left so clicking opens the game page.
+        sidebar = [w for w in ocr_words(png_path, psm=11)
+                   if w["left"] + 150 < hit["box"][0] and 150 <= w["top"] <= 950]
+        left_hit = _pick_ocr_word(sidebar, pats, prefer_left=True)
+        if left_hit is not None:
+            return left_hit
     return hit
 
 
@@ -2079,9 +2144,12 @@ def click_steam_ui_play(platform, app, evidence, scratch, phase,
                 return None
             time.sleep(poll_s)
             continue
-        hit = _find_steam_play_hit(png_tmp, ui_png)
+        # Check direct green Play button first (immune to Library Home labels
+        # such as "Play Next"), then select the game title before falling back
+        # to OCR Play matching.
+        hit = find_steam_play_button(png_tmp)
         if hit is None and title_words:
-            hit_t = ocr_find_word(ui_png, ["^%s$" % re.escape(w) for w in title_words])
+            hit_t = _find_steam_title_hit(ui_png, title_words)
             if hit_t:
                 replay_event(evidence, phase, "click", x=hit_t["x"], y=hit_t["y"],
                              why="select game title in Steam UI", ocr_word=hit_t["word"])
@@ -2096,6 +2164,8 @@ def click_steam_ui_play(platform, app, evidence, scratch, phase,
                     time.sleep(poll_s)
                     continue
                 hit = _find_steam_play_hit(png_tmp, ui_png)
+        if hit is None:
+            hit = _find_steam_play_ocr(ui_png)
         if hit is not None:
             if pre_ppm_out and os.path.abspath(png_tmp) != os.path.abspath(pre_ppm_out):
                 shutil.copyfile(png_tmp, pre_ppm_out)

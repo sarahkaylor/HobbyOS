@@ -306,6 +306,69 @@ class TestRunGameHelpers(unittest.TestCase):
         self.assertIsNone(miss)
         self.assertEqual(clicks, [])
 
+        # On Steam Library Home (no green button yet), "Play Next" shelf OCR
+        # must be rejected AND the game title in the sidebar clicked first.
+        play_next_words = [
+            {"text": "Play", "conf": 56.0, "left": 942, "top": 506, "width": 28, "height": 29, "line": "1"},
+            {"text": "Next", "conf": 96.9, "left": 977, "top": 506, "width": 33, "height": 25, "line": "1"},
+        ]
+        play_next_hit = {"word": "Play", "x": 956, "y": 520,
+                         "box": [942, 506, 28, 29], "conf": 56.0}
+        self.assertTrue(rg._is_false_play_ocr_phrase(play_next_words, play_next_hit["box"]))
+        self.assertTrue(rg._is_false_play_ocr_phrase(
+            [{"text": "Ready", "conf": 96.0, "left": 944, "top": 607, "width": 36, "height": 13},
+             {"text": "to", "conf": 96.0, "left": 985, "top": 608, "width": 11, "height": 9}],
+            [1002, 607, 24, 15],
+        ))
+        self.assertFalse(rg._is_false_play_ocr_phrase(
+            [{"text": "PLAY", "conf": 95.0, "left": 980, "top": 505, "width": 52, "height": 22}],
+            [980, 505, 52, 22],
+        ))
+
+        clicks.clear()
+        shot_idx = [0]
+
+        class LibHomeToGamePlatform:
+            def shot(self, out_path):
+                if shot_idx[0] == 0:
+                    write_ppm(out_path, 16, 12, (20, 20, 20))
+                else:
+                    with open(ppm_path, "rb") as src, open(out_path, "wb") as dst:
+                        dst.write(src.read())
+                shot_idx[0] += 1
+
+            def click(self, x, y, settle=0.35):
+                clicks.append((x, y))
+
+        def libhome_ocr(_png, pats):
+            joined = " ".join(pats)
+            if "play" in joined:
+                return play_next_hit
+            if "Starfield" in joined:
+                return {"word": "Starfield", "x": 716, "y": 457,
+                        "box": [692, 452, 49, 10], "conf": 88.7}
+            return None
+
+        with mock.patch.object(rg, "ocr_find_word", side_effect=libhome_ocr), \
+             mock.patch.object(rg, "ocr_words", return_value=play_next_words), \
+             mock.patch.object(rg.time, "sleep", return_value=None):
+            res2 = rg.click_steam_ui_play(
+                LibHomeToGamePlatform(), app, ev, scratch, "launch", wait_s=0.0, poll_s=0.0)
+        self.assertIsNotNone(res2)
+        self.assertEqual(res2["method"], "green-button")
+        self.assertEqual(clicks, [(716, 457), (res2["x"], res2["y"])])
+
+        # Even if title is absent on Library Home, "Play Next" is rejected.
+        clicks.clear()
+        with mock.patch.object(rg, "ocr_find_word", side_effect=lambda _p, pats: (
+                play_next_hit if any("play" in p for p in pats) else None)), \
+             mock.patch.object(rg, "ocr_words", return_value=play_next_words), \
+             mock.patch.object(rg.time, "sleep", return_value=None):
+            miss2 = rg.click_steam_ui_play(
+                BlankPlatform(), app, ev, scratch, "launch", wait_s=0.0, poll_s=0.0)
+        self.assertIsNone(miss2)
+        self.assertEqual(clicks, [])
+
     def test_phase_save_supports_steam_ui_relaunch(self):
         from unittest import mock
 
