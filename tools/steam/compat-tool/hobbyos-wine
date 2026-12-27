@@ -151,10 +151,10 @@ if [ "${HOBBYOS_WINE_KEEP_STEAM_PATCH:-0}" != "1" ]; then
 fi
 
 # GPU / Vulkan ICD selection: prefer hardware NVK + Zink when /dev/dri/renderD128
-# exists (preferring HobbyOS's patched Mesa 26.2.6 NVK ICD when installed),
-# otherwise fall back cleanly to lavapipe + llvmpipe.
-if [ -z "${VK_ICD_FILENAMES:-}" ] && [ -z "${VK_DRIVER_FILES:-}" ]; then
-  if [ -e /dev/dri/renderD128 ]; then
+# exists (unless HOBBYOS_WINE_FORCE_SW=1), explicitly clearing any software GL
+# env (LIBGL_ALWAYS_SOFTWARE / llvmpipe) inherited from the Steam UI client.
+if [ "${HOBBYOS_WINE_FORCE_SW:-0}" != "1" ] && [ -e /dev/dri/renderD128 ]; then
+  if [ -z "${VK_ICD_FILENAMES:-}" ] && [ -z "${VK_DRIVER_FILES:-}" ]; then
     for _icd in \
         /usr/local/share/vulkan/icd.d/hobbyos_nouveau_icd.json \
         /usr/local/share/vulkan/icd.d/nouveau_icd.x86_64.json \
@@ -168,9 +168,12 @@ if [ -z "${VK_ICD_FILENAMES:-}" ] && [ -z "${VK_DRIVER_FILES:-}" ]; then
         break
       fi
     done
-    export GALLIUM_DRIVER="${GALLIUM_DRIVER:-zink}"
-    export MESA_LOADER_DRIVER_OVERRIDE="${MESA_LOADER_DRIVER_OVERRIDE:-zink}"
-  else
+  fi
+  unset LIBGL_ALWAYS_SOFTWARE
+  export GALLIUM_DRIVER=zink
+  export MESA_LOADER_DRIVER_OVERRIDE=zink
+else
+  if [ -z "${VK_ICD_FILENAMES:-}" ] && [ -z "${VK_DRIVER_FILES:-}" ]; then
     for _icd in \
         /usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
         /usr/share/vulkan/icd.d/lvp_icd.json; do
@@ -181,18 +184,19 @@ if [ -z "${VK_ICD_FILENAMES:-}" ] && [ -z "${VK_DRIVER_FILES:-}" ]; then
         break
       fi
     done
-    export LIBGL_ALWAYS_SOFTWARE="${LIBGL_ALWAYS_SOFTWARE:-1}"
-    export GALLIUM_DRIVER="${GALLIUM_DRIVER:-llvmpipe}"
-    export MESA_LOADER_DRIVER_OVERRIDE="${MESA_LOADER_DRIVER_OVERRIDE:-llvmpipe}"
   fi
+  export LIBGL_ALWAYS_SOFTWARE="${LIBGL_ALWAYS_SOFTWARE:-1}"
+  export GALLIUM_DRIVER="${GALLIUM_DRIVER:-llvmpipe}"
+  export MESA_LOADER_DRIVER_OVERRIDE="${MESA_LOADER_DRIVER_OVERRIDE:-llvmpipe}"
 fi
 
 # Keep shader/state caches outside game install directories so game tree
 # integrity checks remain clean across runs and reboots.
+# Let vkd3d-proton auto-detect the driver's real capabilities (e.g. FL 12_1 +
+# SM 6.8 on Mesa 26.2.6 NVK without forcing FL 12_2 / unsupported ray query);
+# explicit caller VKD3D_FEATURE_LEVEL / VKD3D_SHADER_MODEL remain honored.
 export VKD3D_SHADER_CACHE_PATH="${VKD3D_SHADER_CACHE_PATH:-$HOME/.cache/vkd3d/$APPID}"
 export DXVK_STATE_CACHE_PATH="${DXVK_STATE_CACHE_PATH:-$HOME/.cache/dxvk/$APPID}"
-export VKD3D_FEATURE_LEVEL="${VKD3D_FEATURE_LEVEL:-12_2}"
-export VKD3D_SHADER_MODEL="${VKD3D_SHADER_MODEL:-6_6}"
 export WINEDEBUG="${_CALLER_WINEDEBUG:--all}"
 mkdir -p "$WINEPREFIX" "$VKD3D_SHADER_CACHE_PATH" "$DXVK_STATE_CACHE_PATH"
 

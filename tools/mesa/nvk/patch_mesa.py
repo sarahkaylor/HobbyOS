@@ -716,15 +716,16 @@ hb_nvk_bo_large_align(uint64_t size_B)
    return 0;
 }
 
-/* VA alignment costs nothing but address space. */
+/* VA alignment costs nothing but address space. Enforce at least 64 KiB on
+ * every non-fixed VA (even < 64 KiB allocations like OpenExistingHeap fallback)
+ * so D3D12/vkd3d-proton 64 KiB heap alignment is satisfied and distinct VAs
+ * never share a 64 KiB LPT slot. */
 static inline uint64_t
 hb_nvk_va_large_align(uint64_t size_B)
 {
    if (size_B >= (2ull << 20))
       return 2ull << 20;
-   if (size_B >= (64ull << 10))
-      return 64ull << 10;
-   return 0;
+   return 64ull << 10;
 }
 """
 
