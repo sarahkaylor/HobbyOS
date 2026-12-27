@@ -4,7 +4,7 @@
 #
 # Usage:
 #   hobbyos-setup-steam-compat [--steam-root DIR] [--appid ID] [--default]
-#                              [--install-bridge]
+#                              [--install-bridge] [--force]
 #
 # Options:
 #   --steam-root DIR   Steam root (default: $HOME/.local/share/Steam)
@@ -12,6 +12,8 @@
 #   --default          Map default fallback ("0") to "hobbyos-wine" in config.vdf
 #   --install-bridge   Copy Proton lsteamclient/steam.exe Wine builtins into
 #                      /CP/WINE if present (requires write permission / sudo)
+#   --force            Edit config/config.vdf even if a live Steam client is
+#                      detected (Steam may overwrite config.vdf on flush/exit)
 #   -h, --help         Show this help
 set -euo pipefail
 
@@ -21,6 +23,7 @@ TOOL_SRC="${HOBBYOS_COMPAT_TOOL_SRC:-/usr/local/share/steam/compatibilitytools.d
 APPID=""
 SET_DEFAULT=0
 INSTALL_BRIDGE=0
+FORCE=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -44,8 +47,9 @@ while [ $# -gt 0 ]; do
       APPID="$2"; shift 2 ;;
     --default) SET_DEFAULT=1; shift ;;
     --install-bridge) INSTALL_BRIDGE=1; shift ;;
+    --force) FORCE=1; shift ;;
     -h|--help)
-      sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -113,6 +117,55 @@ if [ -n "$APPID" ] || [ "$SET_DEFAULT" = "1" ]; then
   if [ ! -f "$CFG" ]; then
     echo "[hobbyos-setup-steam-compat] WARN: $CFG not found; launch Steam once first" >&2
     exit 0
+  fi
+  LIVE_STEAM_PIDS="$(python3 - "${HOBBYOS_STEAM_PROC_DIR:-/proc}" "$$" <<'PY'
+import os, sys
+
+proc_dir = sys.argv[1]
+skip_pids = {str(os.getpid()), str(os.getppid()), sys.argv[2]}
+found = []
+
+try:
+    entries = os.listdir(proc_dir)
+except OSError:
+    entries = []
+
+for name in sorted(entries, key=lambda s: (len(s), s)):
+    if not name.isdigit() or name in skip_pids:
+        continue
+    pdir = os.path.join(proc_dir, name)
+    comm = ""
+    argv = []
+    try:
+        with open(os.path.join(pdir, "comm"), "r", encoding="utf-8", errors="replace") as f:
+            comm = f.read().strip()
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(pdir, "cmdline"), "rb") as f:
+            raw = f.read()
+        if raw:
+            argv = [a.decode("utf-8", errors="replace") for a in raw.split(b"\0") if a]
+    except OSError:
+        pass
+    argv0_base = os.path.basename(argv[0]) if argv else ""
+    joined_low = " ".join(argv).lower()
+    if argv0_base.lower().endswith(".exe") or "steam.exe" in joined_low:
+        continue
+    if comm in ("steam", "steamwebhelper") or argv0_base in ("steam", "steamwebhelper"):
+        found.append(f"{name}({comm or argv0_base})")
+
+if found:
+    print(" ".join(found))
+PY
+)"
+  if [ -n "$LIVE_STEAM_PIDS" ]; then
+    echo "[hobbyos-setup-steam-compat] WARN: live Steam client detected ($LIVE_STEAM_PIDS); Steam overwrites config/config.vdf on flush/exit." >&2
+    if [ "$FORCE" != "1" ]; then
+      echo "[hobbyos-setup-steam-compat] Refusing to edit $CFG while Steam is running. Close Steam first (e.g. 'steam -shutdown') and re-run, or pass --force to write anyway." >&2
+      exit 1
+    fi
+    echo "[hobbyos-setup-steam-compat] WARN: continuing because --force was specified; verify $CFG after Steam exits." >&2
   fi
   python3 - "$CFG" "$APPID" "$SET_DEFAULT" <<'PY'
 import os, re, stat, sys, tempfile
