@@ -1237,12 +1237,36 @@ static int handle_vm_bind(struct process *p, struct nv_drm_client *c, uint64_t a
           uart_puts("\n");
         }
       }
+      uint64_t op_end = op->addr + op->range;
+      uint64_t sem_va_end =
+          NV_SYNC_SEM_GPU_VA + (uint64_t)NV_SYNC_SEM_SLOTS * sizeof(uint64_t);
+      if ((op->addr < NV_CHAN_RESERVE_VA + NV_CHAN_RESERVE_BYTES &&
+           op_end > NV_CHAN_RESERVE_VA) ||
+          (op->addr < sem_va_end && op_end > NV_SYNC_SEM_GPU_VA)) {
+        static uint32_t vb_rsvd_warn = 0;
+        if (vb_rsvd_warn++ < NV_DRM_LOG_LIMIT_BRIEF) {
+          uart_puts("[NV DRM] WARN VM_BIND overlaps kernel VA! op=");
+          print_int((int)op->op);
+          uart_puts(" va=0x"); uart_print_hex(op->addr);
+          uart_puts(" len=0x"); uart_print_hex(op->range);
+          uart_puts("\n");
+        }
+      }
       if (op->op == NV_DRM_NOUVEAU_VM_BIND_OP_UNMAP) {
-        rc = nv_mmu_unmap_range(&c->vmm, op->addr, op->range);
+        if (op->flags & NV_DRM_NOUVEAU_VM_BIND_SPARSE)
+          rc = nv_mmu_sparse_region_unmap(&c->vmm, op->addr, op->range);
+        else
+          rc = nv_mmu_unmap_preserve_sparse(&c->vmm, op->addr, op->range);
         if (rc != 0) return rc;
         touched = 1;
       } else if (op->op == NV_DRM_NOUVEAU_VM_BIND_OP_MAP) {
-        if ((op->flags & NV_DRM_NOUVEAU_VM_BIND_SPARSE) || op->handle == 0) {
+        if (op->flags & NV_DRM_NOUVEAU_VM_BIND_SPARSE) {
+          rc = nv_mmu_sparse_region_map(&c->vmm, op->addr, op->range);
+          if (rc != 0) return rc;
+          touched = 1;
+          continue;
+        }
+        if (op->handle == 0) {
           rc = nv_mmu_map_sparse(&c->vmm, op->addr, op->range);
           if (rc != 0) return rc;
           touched = 1;
@@ -1256,7 +1280,8 @@ static int handle_vm_bind(struct process *p, struct nv_drm_client *c, uint64_t a
           bo_put_unlocked(bo_idx);
           return -EINVAL;
         }
-        uint8_t kind = (uint8_t)(op->flags & NV_DRM_VM_BIND_KIND_MASK);
+        uint8_t raw_kind = (uint8_t)(op->flags & NV_DRM_VM_BIND_KIND_MASK);
+        uint8_t kind = nv_mmu_sanitize_kind(raw_kind, bo->vram_phys != 0);
         rc = vm_bind_map_bo_chunked(c, op->addr, op->bo_offset, op->range, bo, kind);
         bo_put_unlocked(bo_idx);
         if (rc != 0) return rc;

@@ -1802,6 +1802,144 @@ static void test_mmu_mixed_split_and_sparse(void) {
   printf("[PASS] test_mmu_mixed_split_and_sparse\n");
 }
 
+/*
+ * ---- Test 9: Sparse VA Region OP_UNMAP Restoration & Kind Sanitization ---
+ * Verifies Linux nouveau_uvmm.c / Mesa 26.2.6 NVK sparse VA semantics:
+ *   1. OP_MAP|SPARSE registers an active sparse region; binding a BO tile
+ *      and then unbinding it via non-sparse OP_UNMAP restores sparse PTEs
+ *      (never faulting 0ULL PTEs).
+ *   2. Straddling non-sparse OP_UNMAP across sparse + non-sparse boundaries
+ *      restores sparse inside the region and zeroes PTEs outside.
+ *   3. Adjacent sparse regions coalesce; interior OP_UNMAP|SPARSE splits into
+ *      two regions and zeroes the interior; full OP_UNMAP|SPARSE reclaims
+ *      all sparse directory/leaf pages.
+ *   4. Multi-leaf sparse tables (> 256 disjoint regions) allocate/shrink with
+ *      zero leaked frames on both VER2 (Ada) and VER3 (Blackwell).
+ *   5. tu102_mmu_kind sanitization preserves compressed kinds on VRAM, maps
+ *      compressed kinds to uncompressed on sysmem GART, and clamps invalid.
+ */
+static void test_sparse_region_unmap_and_kind_sanitize(void) {
+  constexpr uint64_t VA_BASE     = 0x3FE0000000ULL;
+  constexpr uint64_t PA_TILE     = 0x120000000ULL;
+  constexpr uint64_t PA_ADJ      = 0x130000000ULL;
+  constexpr uint64_t SPAN_4M     = 2ULL * NV_PAGE_2M;
+  constexpr uint64_t SPAN_6M     = 3ULL * NV_PAGE_2M;
+  constexpr uint32_t MULTI_N     = 300U; /* > 256 entries/page -> 2 leaf pages */
+  constexpr uint64_t MULTI_BASE  = 0x3FF0000000ULL;
+  constexpr uint64_t MULTI_STEP  = 2ULL * NV_PAGE_64K;
+
+  /* Kind sanitization (Linux tu102_mmu_kind). */
+  const uint8_t exp_sys[16] = {
+    0x00U, 0x01U, 0x02U, 0x03U, 0x04U, 0x05U, 0x06U, 0x00U,
+    0x06U, 0x06U, 0x02U, 0x01U, 0x03U, 0x04U, 0x05U, 0x00U,
+  };
+  for (uint8_t k = 0; k < 16U; k++) {
+    assert(nv_mmu_sanitize_kind(k, 0) == exp_sys[k]);
+    uint8_t exp_vram = (k == 0x07U || k == 0x0FU) ? 0x00U : k;
+    assert(nv_mmu_sanitize_kind(k, 1) == exp_vram);
+  }
+  assert(nv_mmu_sanitize_kind(0x10U, 1) == 0U);
+  assert(nv_mmu_sanitize_kind(0xFFU, 0) == 0U);
+
+  const int vers[2] = { NV_MMU_VER2, NV_MMU_VER3 };
+  for (int vi = 0; vi < 2; vi++) {
+    int start_frames = host_live_frames;
+    struct nv_vmm vmm;
+    assert(nv_mmu_create_vmm_ver(&vmm, 0, 1, 0, 1, vers[vi], 0, 0) == 0);
+
+    uint64_t pte = 0, pa = 0;
+    uint32_t pg = 0;
+    int sys = -1, sp = -1;
+
+    /* 1. OP_MAP|SPARSE over [VA_BASE, VA_BASE + 4 MiB) */
+    assert(nv_mmu_sparse_region_map(&vmm, VA_BASE, SPAN_4M) == 0);
+    assert(vmm.sparse_cnt == 1U);
+    assert(nv_mmu_inspect_va(&vmm, VA_BASE + NV_PAGE_64K, &pte, &pa, &pg, &sys,
+                             &sp) == -ENOENT);
+    assert(sp == 1);
+
+    /* Bind 64K tile + 4K tile inside sparse region, plus adjacent non-sparse BOs. */
+    assert(nv_mmu_map_range(&vmm, VA_BASE + NV_PAGE_64K, NV_PAGE_64K, NV_PAGE_64K,
+                            NV_MEM_TARGET_VRAM, PA_TILE, 0, 0,
+                            MMU_KIND_GENERIC_VRAM, 0, 0) == 0);
+    assert(nv_mmu_map_range(&vmm, VA_BASE + 0x41000ULL, NV_PAGE_4K, NV_PAGE_4K,
+                            NV_MEM_TARGET_VRAM, PA_TILE + 0x41000ULL, 0, 0,
+                            MMU_KIND_GENERIC_VRAM, 0, 0) == 0);
+    assert(nv_mmu_map_range(&vmm, VA_BASE - NV_PAGE_64K, NV_PAGE_64K, NV_PAGE_64K,
+                            NV_MEM_TARGET_VRAM, PA_ADJ, 0, 0, 0, 0, 0) == 0);
+    assert(nv_mmu_map_range(&vmm, VA_BASE + SPAN_4M, NV_PAGE_64K, NV_PAGE_64K,
+                            NV_MEM_TARGET_VRAM, PA_ADJ + NV_PAGE_64K, 0, 0,
+                            0, 0, 0) == 0);
+
+    /* Non-sparse OP_UNMAP of tiles MUST restore sparse PTEs (sp == 1). */
+    assert(nv_mmu_unmap_preserve_sparse(&vmm, VA_BASE + NV_PAGE_64K, NV_PAGE_64K) == 0);
+    assert(nv_mmu_inspect_va(&vmm, VA_BASE + NV_PAGE_64K, &pte, &pa, &pg, &sys,
+                             &sp) == -ENOENT);
+    assert(sp == 1);
+    assert(nv_mmu_unmap_preserve_sparse(&vmm, VA_BASE + 0x41000ULL, NV_PAGE_4K) == 0);
+    assert(nv_mmu_inspect_va(&vmm, VA_BASE + 0x41000ULL, &pte, &pa, &pg, &sys,
+                             &sp) == -ENOENT);
+    assert(sp == 1);
+
+    /* 2. Straddling non-sparse OP_UNMAP across non-sparse + sparse + non-sparse. */
+    assert(nv_mmu_unmap_preserve_sparse(&vmm, VA_BASE - NV_PAGE_64K,
+                                        SPAN_4M + (2ULL * NV_PAGE_64K)) == 0);
+    assert(nv_mmu_inspect_va(&vmm, VA_BASE - NV_PAGE_64K, &pte, &pa, &pg, &sys,
+                             &sp) == -ENOENT);
+    assert(sp == 0);
+    assert(nv_mmu_inspect_va(&vmm, VA_BASE, &pte, &pa, &pg, &sys, &sp) == -ENOENT);
+    assert(sp == 1);
+    assert(nv_mmu_inspect_va(&vmm, VA_BASE + SPAN_4M - NV_PAGE_4K, &pte, &pa, &pg,
+                             &sys, &sp) == -ENOENT);
+    assert(sp == 1);
+    assert(nv_mmu_inspect_va(&vmm, VA_BASE + SPAN_4M, &pte, &pa, &pg, &sys,
+                             &sp) == -ENOENT);
+    assert(sp == 0);
+
+    /* 3. Coalesce adjacent sparse region, interior split, and full teardown. */
+    assert(nv_mmu_sparse_region_map(&vmm, VA_BASE + SPAN_4M, NV_PAGE_2M) == 0);
+    assert(vmm.sparse_cnt == 1U);
+    assert(nv_mmu_sparse_region_unmap(&vmm, VA_BASE + NV_PAGE_2M, NV_PAGE_2M) == 0);
+    assert(vmm.sparse_cnt == 2U);
+    assert(nv_mmu_inspect_va(&vmm, VA_BASE + NV_PAGE_2M, &pte, &pa, &pg, &sys,
+                             &sp) == -ENOENT);
+    assert(sp == 0);
+    assert(nv_mmu_inspect_va(&vmm, VA_BASE + 0x1000ULL, &pte, &pa, &pg, &sys,
+                             &sp) == -ENOENT);
+    assert(sp == 1);
+    assert(nv_mmu_inspect_va(&vmm, VA_BASE + SPAN_4M + 0x1000ULL, &pte, &pa, &pg,
+                             &sys, &sp) == -ENOENT);
+    assert(sp == 1);
+    assert(nv_mmu_sparse_region_unmap(&vmm, VA_BASE, SPAN_6M) == 0);
+    assert(vmm.sparse_cnt == 0U && vmm.sparse_pages == 0U &&
+           vmm.sparse_dir_phys == 0ULL);
+
+    /* 4. Multi-page sparse table (> 256 disjoint intervals -> 2 leaf pages). */
+    for (uint32_t i = 0; i < MULTI_N; i++) {
+      uint64_t va = MULTI_BASE + (uint64_t)i * MULTI_STEP;
+      assert(nv_mmu_sparse_region_map(&vmm, va, NV_PAGE_64K) == 0);
+    }
+    assert(vmm.sparse_cnt == MULTI_N && vmm.sparse_pages == 2U);
+    uint64_t last_va = MULTI_BASE + (uint64_t)(MULTI_N - 1U) * MULTI_STEP;
+    assert(nv_mmu_map_range(&vmm, last_va, NV_PAGE_64K, NV_PAGE_64K,
+                            NV_MEM_TARGET_VRAM, PA_TILE, 0, 0, 0, 0, 0) == 0);
+    assert(nv_mmu_unmap_preserve_sparse(&vmm, last_va, MULTI_STEP) == 0);
+    assert(nv_mmu_inspect_va(&vmm, last_va, &pte, &pa, &pg, &sys, &sp) == -ENOENT);
+    assert(sp == 1);
+    assert(nv_mmu_inspect_va(&vmm, last_va + NV_PAGE_64K, &pte, &pa, &pg, &sys,
+                             &sp) == -ENOENT);
+    assert(sp == 0);
+    assert(nv_mmu_sparse_region_unmap(&vmm, MULTI_BASE,
+                                      (uint64_t)MULTI_N * MULTI_STEP) == 0);
+    assert(vmm.sparse_cnt == 0U && vmm.sparse_pages == 0U &&
+           vmm.sparse_dir_phys == 0ULL);
+
+    nv_mmu_destroy_vmm(&vmm);
+    assert(host_live_frames == start_frames);
+  }
+  printf("[PASS] test_sparse_region_unmap_and_kind_sanitize\n");
+}
+
 int main(void) {
   test_vram_buddy_48g();
   test_vram_buddy_4090_5090();
@@ -1816,6 +1954,7 @@ int main(void) {
   test_dmabuf_sync_fence_tear_free();
   test_large_4g_vram_gart_and_mmu();
   test_mmu_mixed_split_and_sparse();
+  test_sparse_region_unmap_and_kind_sanitize();
   printf("ALL nv_core_test PASSED!\n");
   return 0;
 }

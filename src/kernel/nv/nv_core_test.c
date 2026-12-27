@@ -546,6 +546,69 @@ TEST(test_nv_kernel_mmu_mixed_splits) {
   tests_run++;
 }
 
+/*
+ * Invariant 6 (Sparse VA OP_UNMAP restoration, sysmem kind sanitization, and
+ * coherent GART default):
+ *   - Non-sparse OP_UNMAP inside an active OP_MAP|SPARSE region restores
+ *     non-faulting sparse PTEs (never faulting 0ULL) while zeroing adjacent
+ *     non-sparse subranges; OP_UNMAP|SPARSE clears PTEs and frees metadata.
+ *   - Compressed PTE kinds (0x08..0x0E) map to uncompressed on sysmem GART
+ *     and invalid kind 0x07 clamps to 0.
+ *   - GART sysmem defaults to VOL=1 coherent (nv_gart_l2_cached_enabled()==0).
+ */
+TEST(test_nv_kernel_sparse_unmap_and_kind) {
+  static constexpr uint64_t VA_SP_BASE = 0x3FE0000000ULL;
+  static constexpr uint64_t PA_SP_TILE = 0x120000000ULL;
+  static constexpr uint64_t SPAN_4M    = 2ULL * NV_PAGE_2M;
+  const int vers[2] = { NV_MMU_VER2, NV_MMU_VER3 };
+
+  EXPECT_EQ(nv_gart_l2_cached_enabled(), 0);
+  EXPECT_EQ((int)nv_mmu_sanitize_kind(0x08U, 1), 0x08);
+  EXPECT_EQ((int)nv_mmu_sanitize_kind(0x08U, 0), 0x06);
+  EXPECT_EQ((int)nv_mmu_sanitize_kind(0x0AU, 0), 0x02);
+  EXPECT_EQ((int)nv_mmu_sanitize_kind(0x07U, 1), 0x00);
+  EXPECT_EQ((int)nv_mmu_sanitize_kind(0x0FU, 0), 0x00);
+
+  int f_before = frame_free_count();
+  for (int vi = 0; vi < 2; vi++) {
+    struct nv_vmm vmm;
+    ASSERT(nv_mmu_create_vmm_ver(&vmm, 0, 1, 0, 1, vers[vi], 0, 0) == 0);
+
+    uint64_t pte = 0, pa = 0;
+    uint32_t pg = 0;
+    int sys = -1, sp = -1;
+
+    ASSERT(nv_mmu_sparse_region_map(&vmm, VA_SP_BASE, SPAN_4M) == 0);
+    ASSERT(nv_mmu_map_range(&vmm, VA_SP_BASE + NV_PAGE_64K, NV_PAGE_64K,
+                            NV_PAGE_64K, NV_MEM_TARGET_VRAM, PA_SP_TILE, 0, 0,
+                            TEST_MMU_KIND_GENERIC, 0, 0) == 0);
+    ASSERT(nv_mmu_map_range(&vmm, VA_SP_BASE - NV_PAGE_64K, NV_PAGE_64K,
+                            NV_PAGE_64K, NV_MEM_TARGET_VRAM,
+                            PA_SP_TILE + NV_PAGE_64K, 0, 0, 0, 0, 0) == 0);
+
+    /* Straddling non-sparse unmap: zero outside sparse region, sparse inside. */
+    ASSERT(nv_mmu_unmap_preserve_sparse(&vmm, VA_SP_BASE - NV_PAGE_64K,
+                                        3ULL * NV_PAGE_64K) == 0);
+    EXPECT_EQ(nv_mmu_inspect_va(&vmm, VA_SP_BASE - NV_PAGE_64K,
+                                &pte, &pa, &pg, &sys, &sp), -ENOENT);
+    EXPECT_EQ(sp, 0);
+    EXPECT_EQ(nv_mmu_inspect_va(&vmm, VA_SP_BASE + NV_PAGE_64K,
+                                &pte, &pa, &pg, &sys, &sp), -ENOENT);
+    EXPECT_EQ(sp, 1);
+
+    /* Explicit OP_UNMAP|SPARSE removes sparse region and zeroes PTEs. */
+    ASSERT(nv_mmu_sparse_region_unmap(&vmm, VA_SP_BASE, SPAN_4M) == 0);
+    ASSERT(vmm.sparse_cnt == 0U && vmm.sparse_dir_phys == 0ULL);
+    EXPECT_EQ(nv_mmu_inspect_va(&vmm, VA_SP_BASE + NV_PAGE_64K,
+                                &pte, &pa, &pg, &sys, &sp), -ENOENT);
+    EXPECT_EQ(sp, 0);
+
+    nv_mmu_destroy_vmm(&vmm);
+  }
+  ASSERT(frame_free_count() == f_before);
+  tests_run++;
+}
+
 void nv_core_test_suite(void) {
   uart_puts("\n--- Running NVIDIA M3/M4 Core Unit Tests ---\n");
   test_nv_kernel_vram_and_gart();
@@ -553,6 +616,7 @@ void nv_core_test_suite(void) {
   test_nv_kernel_mmu_ver3();
   test_nv_rtx6000_ada_and_prime();
   test_nv_kernel_mmu_mixed_splits();
+  test_nv_kernel_sparse_unmap_and_kind();
 }
 
 #endif /* KERNEL_MODE_UNIT_TEST */

@@ -53,6 +53,7 @@ static constexpr uint32_t NV2080_CTRL_CMD_GR_GET_ZCULL_INFO                     
 static constexpr uint32_t NV2080_CTRL_CMD_CE_GET_FAULT_METHOD_BUFFER_SIZE             = 0x20802A08U;
 static constexpr uint32_t NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO = 0x20800A32U;
 static constexpr uint32_t NV2080_CTRL_CMD_GPU_PROMOTE_CTX                             = 0x2080012BU;
+static constexpr uint32_t NV906F_CTRL_CMD_GET_MMU_FAULT_INFO                          = 0x906F0106U;
 static constexpr uint32_t NVA06F_CTRL_CMD_GPFIFO_SCHEDULE                             = 0xA06F0103U;
 static constexpr uint32_t NVA06F_CTRL_CMD_BIND                                        = 0xA06F0104U;
 static constexpr uint32_t NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN                = 0xC36F0108U;
@@ -147,10 +148,11 @@ static constexpr uint32_t NV_PUSH_SUBCH_MASK                 = 0x7U;
 static constexpr uint32_t NV_PUSH_SUBCH_SHIFT                = 13U;
 static constexpr uint32_t NV_PUSH_METHOD_MASK                = 0xFFFU;
 
-/* 64-bit GPFIFO entry encoding: w0=VA[31:0], w1=VA[39:32] | (dwords << 10). */
+/* 64-bit GPFIFO entry encoding: w0=VA[31:0], w1=VA[39:32] | LEVEL[9] | (dwords << 10) | SYNC[31]. */
 static constexpr uint32_t NV_GP_ENTRY_WORDS                  = 2U;
 static constexpr uint32_t NV_GP_ENTRY_VA_BITS                = 40U;
 static constexpr uint32_t NV_GP_ENTRY1_HI_VA_MASK            = 0xFFU;
+static constexpr uint32_t NV_GP_ENTRY1_LEVEL_SUBROUTINE      = (1U << 9);
 static constexpr uint32_t NV_GP_ENTRY1_LEN_SHIFT             = 10U;
 static constexpr uint32_t NV_GP_ENTRY1_LEN_MASK              = 0x1FFFFFU;
 static constexpr uint32_t NV_GP_ENTRY1_SYNC_WAIT             = (1U << 31);
@@ -412,6 +414,22 @@ typedef struct {
   uint8_t bSkipSubmit;
 } rm_schedule_params_t;
 
+static constexpr uint32_t RM_MMU_FAULT_STRING_LEN         = 32U;
+static constexpr uint32_t RM_MMU_FAULT_SHADER_VAS         = 7U;
+static constexpr uint32_t RM_MMU_FAULT_INFO_PARAMS_SIZE   = 104U;
+
+typedef struct {
+  uint32_t addrHi;
+  uint32_t addrLo;
+  uint32_t faultType;
+  char     faultString[RM_MMU_FAULT_STRING_LEN];
+  uint32_t _pad0;
+  uint64_t shaderProgramVA[RM_MMU_FAULT_SHADER_VAS];
+} rm_get_mmu_fault_info_params_t;
+
+_Static_assert(sizeof(rm_get_mmu_fault_info_params_t) == RM_MMU_FAULT_INFO_PARAMS_SIZE,
+               "NV906F_CTRL_CMD_GET_MMU_FAULT_INFO_PARAMS size mismatch");
+
 typedef struct {
   uint32_t workSubmitToken;
 } rm_work_submit_token_params_t;
@@ -506,8 +524,6 @@ static constexpr uint32_t NV_CHAN_KPUSH_HALVES       = 2U;
 static constexpr uint64_t NV_CHAN_GPGET_SEM_BYTES    = 0x1000ULL; /* 4 KiB */
 static constexpr uint64_t NV_CHAN_RING_BYTES         =
     NV_CHAN_GPFIFO_BYTES + NV_CHAN_KPUSH_BYTES + NV_CHAN_GPGET_SEM_BYTES;
-static constexpr uint64_t NV_CHAN_RESERVE_VA         = 0x0000000020000000ULL;
-static constexpr uint64_t NV_CHAN_VA_STRIDE          = 0x10000ULL; /* 64 KiB per channel */
 _Static_assert(NV_CHAN_RING_BYTES <= NV_CHAN_VA_STRIDE,
                "Channel ring BO must fit within NV_CHAN_VA_STRIDE");
 static constexpr uint32_t NV_CHAN_EXTRA_OBJS         = 8U;
@@ -638,7 +654,6 @@ static rm_fifo_dev_info_table_params_t g_fifo_dev_info;
 static struct fifo_dev_cache_entry g_fifo_devs[NV_FIFO_DEV_CACHE_MAX];
 static uint32_t g_fifo_dev_nr = 0;
 static int g_nv_gart_l2_cached = 0;
-static int g_nv_gart_l2_flush_dirty = 0;
 
 int nv_gart_l2_cached_enabled(void) {
   return __atomic_load_n(&g_nv_gart_l2_cached, __ATOMIC_ACQUIRE);
@@ -1939,7 +1954,7 @@ static inline uint32_t chan_gpfifo_free(const struct nv_channel *ch,
 }
 
 static void gpfifo_append(struct chan_slot *cs, uint64_t pb_va, uint32_t bytes,
-                          int sync_wait) {
+                          int sync_wait, int is_subroutine) {
   struct nv_channel *ch = &cs->ch;
   if ((pb_va >> NV_GP_ENTRY_VA_BITS) != 0) {
     static uint32_t hi_va_warns = 0;
@@ -1952,9 +1967,10 @@ static void gpfifo_append(struct chan_slot *cs, uint64_t pb_va, uint32_t bytes,
   }
   uint32_t idx = ch->gpfifo_put & (NV_CHAN_GPFIFO_NUM - 1U);
   volatile uint32_t *gp = (volatile uint32_t *)phys_to_virt(ch->gpfifo_phys);
-  /* GP_ENTRY0: VA[31:0]. GP_ENTRY1: VA[39:32] in [7:0], dword len in [30:10], SYNC_WAIT in [31]. */
+  /* GP_ENTRY0: VA[31:0]. GP_ENTRY1: VA[39:32] in [7:0], LEVEL in [9], dword len in [30:10], SYNC_WAIT in [31]. */
   uint32_t w0 = (uint32_t)(pb_va & NV_U32_MASK);
   uint32_t w1 = ((uint32_t)(pb_va >> NV_HI32_SHIFT) & NV_GP_ENTRY1_HI_VA_MASK) |
+                (is_subroutine ? NV_GP_ENTRY1_LEVEL_SUBROUTINE : 0U) |
                 ((bytes >> NV_DWORD_SHIFT) << NV_GP_ENTRY1_LEN_SHIFT) |
                 (sync_wait ? NV_GP_ENTRY1_SYNC_WAIT : 0U);
   gp[idx * NV_GP_ENTRY_WORDS + 0U] = w0;
@@ -2091,7 +2107,7 @@ int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
   if (has_hw_waits)
     need_kwords += wait_count * NVC36F_SEM_PKT_WORDS;
   if (l2g)
-    need_kwords += NVC36F_MEM_OP_PKT_WORDS;
+    need_kwords += 3U * NVC36F_MEM_OP_PKT_WORDS;
 
   uint64_t fl = spinlock_acquire_irqsave(&g_chan_lock);
   if (!ch->used) {
@@ -2167,7 +2183,8 @@ int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
 
   /* 1. Optional batched 64-bit hardware semaphore acquires + L2 sysmem invalidate. */
   if (has_hw_waits || l2g) {
-    uint32_t w[(NV_CHAN_MAX_HW_WAITS * NVC36F_SEM_PKT_WORDS) + NVC36F_MEM_OP_PKT_WORDS];
+    uint32_t w[(NV_CHAN_MAX_HW_WAITS * NVC36F_SEM_PKT_WORDS) +
+               (3U * NVC36F_MEM_OP_PKT_WORDS)];
     uint32_t nw = 0;
     if (has_hw_waits) {
       for (uint32_t i = 0; i < wait_count; i++) {
@@ -2183,19 +2200,30 @@ int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
       }
     }
     if (l2g) {
+      /* Bracket L2_SYSMEM_INVALIDATE with SYS_MEMBAR (OpenRM uvm_ampere_host.c). */
+      w[nw++] = push_hdr_inc(NV_SUBCH_HOST, NVC36F_MEM_OP_A, NVC36F_MEM_OP_INC_COUNT);
+      w[nw++] = 0U;
+      w[nw++] = 0U;
+      w[nw++] = NVC36F_MEM_OP_C_SYS_MEMBAR;
+      w[nw++] = NVC36F_MEM_OP_D_OP_MEMBAR;
       w[nw++] = push_hdr_inc(NV_SUBCH_HOST, NVC36F_MEM_OP_A, NVC36F_MEM_OP_INC_COUNT);
       w[nw++] = 0U;
       w[nw++] = 0U;
       w[nw++] = 0U;
       w[nw++] = NVC36F_MEM_OP_D_OP_L2_SYSMEM_INVALIDATE;
+      w[nw++] = push_hdr_inc(NV_SUBCH_HOST, NVC36F_MEM_OP_A, NVC36F_MEM_OP_INC_COUNT);
+      w[nw++] = 0U;
+      w[nw++] = 0U;
+      w[nw++] = NVC36F_MEM_OP_C_SYS_MEMBAR;
+      w[nw++] = NVC36F_MEM_OP_D_OP_MEMBAR;
     }
     if (nw > 0) {
       uint64_t pb = kpush_emit_words(cs, w, nw);
-      gpfifo_append(cs, pb, nw * NV_DWORD_BYTES, 0);
+      gpfifo_append(cs, pb, nw * NV_DWORD_BYTES, 0, 0);
     }
   }
 
-  /* 2. User command pushbuffers. */
+  /* 2. User command pushbuffers (LEVEL_SUBROUTINE matches Linux nvif_chan506f). */
   int first_pb_synced = 0;
   for (uint32_t i = 0; i < push_count; i++) {
     if (!push_lens) break;
@@ -2207,7 +2235,7 @@ int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
       first_pb_synced = 1;
       ch->last_pb_va = push_vas[i];
       ch->last_pb_bytes = bytes;
-      gpfifo_append(cs, push_vas[i], bytes, sync_wait);
+      gpfifo_append(cs, push_vas[i], bytes, sync_wait, 1);
     }
   }
 
@@ -2224,16 +2252,20 @@ int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
       w[nw++] = 0U;
       w[nw++] = NVC36F_SEM_OP_RELEASE; /* 32-bit, WFI=DIS (nvif_chanc36f_sem_release) */
     }
-    if (l2g && sig_sem_va != 0) {
+    if (l2g) {
+      /*
+       * Always flush dirty L2 lines when VOL=0 GART caching is enabled, even
+       * when sig_sem_va == 0: L2_SYSMEM_INVALIDATE (0x0E) only drops clean
+       * lines, so leaving 3D/Compute writes dirty in L2 corrupts subsequent
+       * CPU-written descriptors/pushbuffers in the same GART BO.
+       */
       w[nw++] = push_hdr_inc(NV_SUBCH_HOST, NVC36F_WFI, 1U);
       w[nw++] = NVC36F_WFI_SCOPE_ALL;
-      if (__atomic_load_n(&g_nv_gart_l2_flush_dirty, __ATOMIC_ACQUIRE)) {
-        w[nw++] = push_hdr_inc(NV_SUBCH_HOST, NVC36F_MEM_OP_A, NVC36F_MEM_OP_INC_COUNT);
-        w[nw++] = 0U;
-        w[nw++] = 0U;
-        w[nw++] = 0U;
-        w[nw++] = NVC36F_MEM_OP_D_OP_L2_FLUSH_DIRTY;
-      }
+      w[nw++] = push_hdr_inc(NV_SUBCH_HOST, NVC36F_MEM_OP_A, NVC36F_MEM_OP_INC_COUNT);
+      w[nw++] = 0U;
+      w[nw++] = 0U;
+      w[nw++] = 0U;
+      w[nw++] = NVC36F_MEM_OP_D_OP_L2_FLUSH_DIRTY;
       w[nw++] = push_hdr_inc(NV_SUBCH_HOST, NVC36F_MEM_OP_A, NVC36F_MEM_OP_INC_COUNT);
       w[nw++] = 0U;
       w[nw++] = 0U;
@@ -2267,7 +2299,7 @@ int nv_chan_submit_multi(struct nv_channel *ch, const uint64_t *push_vas,
     }
     if (nw > 0) {
       uint64_t pb = kpush_emit_words(cs, w, nw);
-      gpfifo_append(cs, pb, nw * NV_DWORD_BYTES, 0);
+      gpfifo_append(cs, pb, nw * NV_DWORD_BYTES, 0, 0);
     }
   }
 
@@ -2353,123 +2385,6 @@ static uint64_t chan_wait_msi_or_diag(const struct nv_hw_info *hw,
     uart_puts("\n");
   }
   return cur;
-}
-
-static void chan_probe_gart_l2_cached(struct nv_vmm *vmm, struct nv_channel *ch,
-                                      uint32_t ce_cls, uint64_t pb_va,
-                                      uint32_t *pb, uint64_t sem_va,
-                                      uint32_t sem_slot, uint64_t base_sem,
-                                      const struct nv_gart_bo *src_bo,
-                                      const struct nv_gart_bo *dst_bo,
-                                      uint64_t vrm_va, uint32_t dwords,
-                                      uint32_t pat_base, uint32_t pat_stride,
-                                      uint64_t timeout_us) {
-  constexpr uint64_t SRC_VA_C = 0x10500000ULL;
-  constexpr uint64_t DST_VA_C = 0x10600000ULL;
-
-  if (nv_mmu_map_range(vmm, SRC_VA_C, NV_PAGE_4K, NV_PAGE_4K,
-                       NV_MEM_TARGET_SYSMEM_CACHED, src_bo->contig_phys,
-                       src_bo, 0, 0, 0, 0) != 0) {
-    uart_puts("[NV M3] GART L2-cached map SRC_VA_C failed (auto-fallback=0)\n");
-    return;
-  }
-  if (nv_mmu_map_range(vmm, DST_VA_C, NV_PAGE_4K, NV_PAGE_4K,
-                       NV_MEM_TARGET_SYSMEM_CACHED, dst_bo->contig_phys,
-                       dst_bo, 0, 0, 0, 0) != 0) {
-    nv_mmu_unmap_range(vmm, SRC_VA_C, NV_PAGE_4K);
-    uart_puts("[NV M3] GART L2-cached map DST_VA_C failed (auto-fallback=0)\n");
-    return;
-  }
-
-  uint32_t nw = 0;
-  pb[nw++] = push_hdr_inc(NV_SUBCH_CE, NVC56F_SET_OBJECT, 1U);
-  pb[nw++] = ce_cls;
-  nw += ce_emit_copy(&pb[nw], SRC_VA_C, vrm_va, (uint32_t)NV_PAGE_4K);
-  nw += ce_emit_copy(&pb[nw], vrm_va, DST_VA_C, (uint32_t)NV_PAGE_4K);
-  uint32_t pb_bytes = nw * NV_DWORD_BYTES;
-  nv_mmu_flush_tlb(vmm);
-
-  volatile uint32_t *src = (volatile uint32_t *)phys_to_virt(src_bo->contig_phys);
-  volatile uint32_t *dst = (volatile uint32_t *)phys_to_virt(dst_bo->contig_phys);
-  uint64_t csem = base_sem;
-  int ok = 0;
-
-  for (int mode = 0; mode < 2 && !ok; mode++) {
-    __atomic_store_n(&g_nv_gart_l2_flush_dirty, mode, __ATOMIC_RELEASE);
-    nv_gart_l2_cached_set(1);
-
-    uint32_t bad_cnt[2] = {0, 0};
-    uint32_t first_idx[2] = {0, 0};
-    uint32_t first_got[2] = {0, 0};
-    uint32_t first_exp[2] = {0, 0};
-    int sub_err = 0;
-
-    for (int pass = 0; pass < 2; pass++) {
-      for (uint32_t i = 0; i < dwords; i++) {
-        uint32_t pat = pat_base ^ (i * pat_stride);
-        src[i] = pass ? ~pat : pat;
-        dst[i] = 0U;
-      }
-      uint64_t tgt = ++csem;
-      int rc = nv_chan_submit(ch, &pb_va, &pb_bytes, 1U, 0ULL, 0ULL,
-                              sem_va, tgt, 1, 0);
-      if (rc == 0)
-        rc = nv_sync_wait_sem_slot(sem_slot, tgt, timeout_us);
-      if (rc != 0) {
-        sub_err = rc;
-        break;
-      }
-      for (uint32_t i = 0; i < dwords; i++) {
-        uint32_t pat = pat_base ^ (i * pat_stride);
-        uint32_t exp = pass ? ~pat : pat;
-        uint32_t got = dst[i];
-        if (got != exp) {
-          if (bad_cnt[pass] == 0U) {
-            first_idx[pass] = i;
-            first_got[pass] = got;
-            first_exp[pass] = exp;
-          }
-          bad_cnt[pass]++;
-        }
-      }
-    }
-
-    if (sub_err == 0 && bad_cnt[0] == 0U && bad_cnt[1] == 0U) {
-      uart_puts("[NV M3] GART L2-cached (VOL=0) coherency probe PASS (mode=");
-      uart_puts(mode ? "L2_FLUSH_DIRTY" : "SYS_MEMBAR");
-      uart_puts(")\n");
-      ok = 1;
-    } else {
-      uart_puts("[NV M3] GART L2-cached (VOL=0) probe FAIL mode=");
-      uart_puts(mode ? "L2_FLUSH_DIRTY" : "SYS_MEMBAR");
-      uart_puts(" rc="); print_int(sub_err);
-      uart_puts(" p1_bad="); print_int((int)bad_cnt[0]);
-      if (bad_cnt[0]) {
-        uart_puts("(@"); print_int((int)first_idx[0]);
-        uart_puts(" got=0x"); uart_print_hex(first_got[0]);
-        uart_puts(" exp=0x"); uart_print_hex(first_exp[0]);
-        uart_puts(")");
-      }
-      uart_puts(" p2_bad="); print_int((int)bad_cnt[1]);
-      if (bad_cnt[1]) {
-        uart_puts("(@"); print_int((int)first_idx[1]);
-        uart_puts(" got=0x"); uart_print_hex(first_got[1]);
-        uart_puts(" exp=0x"); uart_print_hex(first_exp[1]);
-        uart_puts(")");
-      }
-      uart_puts("\n");
-    }
-  }
-
-  if (!ok) {
-    nv_gart_l2_cached_set(0);
-    __atomic_store_n(&g_nv_gart_l2_flush_dirty, 0, __ATOMIC_RELEASE);
-    uart_puts("[NV M3] GART L2-cached auto-fallback -> VOL=1 UNCACHED\n");
-  }
-
-  nv_mmu_unmap_range(vmm, DST_VA_C, NV_PAGE_4K);
-  nv_mmu_unmap_range(vmm, SRC_VA_C, NV_PAGE_4K);
-  nv_mmu_flush_tlb(vmm);
 }
 
 int nv_chan_selftest_ce(void) {
@@ -2678,13 +2593,14 @@ int nv_chan_selftest_ce(void) {
   print_int((int)ch->gpfifo_put);
   uart_puts(")\n");
 
-  if (hw->mmu_ver == NV_MMU_VER_2 || !nv_arch_is_hopper_plus(hw->arch)) {
-    chan_probe_gart_l2_cached(&vmm, ch, actual_ce_cls, PB_VA, pb,
-                              sem_va, sem_slot, CE_SEM_TARGET,
-                              &src_bo, &dst_bo, VRM_VA, TEST_DWORDS,
-                              TEST_PATTERN_BASE, TEST_PATTERN_STRIDE,
-                              SELFTEST_TIMEOUT_US);
-  }
+  /*
+   * Keep GART sysmem mappings VOL=1 coherent (L2-bypass, matching Linux Nouveau
+   * gp100_vmm_valid and Blackwell): multi-queue Vulkan HOST_COHERENT slabs
+   * share host-visible staging/descriptor memory across concurrent CE/GR queues
+   * and CPU writes, where VOL=0 L2 caching causes stale dirty-line hazards.
+   */
+  nv_gart_l2_cached_set(0);
+  uart_puts("[NV M3] GART sysmem: VOL=1 coherent (L2-bypass, Linux Nouveau)\n");
 
   /* M4: Verify GR golden context + channel PROMOTE_CTX + 3D class + sem + MSI. */
   struct nv_gart_bo gr_pb_bo = {0};
@@ -2866,14 +2782,132 @@ void nv_chan_diag_lookup_fault(uint64_t inst_pa, uint64_t fault_va) {
     const struct fault_walk_rec *r = &recs[i];
     uart_puts("[NV FAULT] pte_walk ch="); print_int((int)r->chid);
     uart_puts(r->matched_inst ? "(inst_match)" : "(scan)");
-    uart_puts(" va=0x"); uart_print_hex(fault_va);
+    uart_puts(" va="); uart_print_hex(fault_va);
     uart_puts(" rc="); print_int(r->rc);
     uart_puts(" sparse="); print_int(r->sparse);
-    uart_puts(" pte=0x"); uart_print_hex(r->pte);
-    uart_puts(" pa=0x"); uart_print_hex(r->pa);
-    uart_puts(" pg=0x"); uart_print_hex(r->pg);
+    uart_puts(" pte="); uart_print_hex(r->pte);
+    uart_puts(" pa="); uart_print_hex(r->pa);
+    uart_puts(" pg="); uart_print_hex(r->pg);
     uart_puts(" sys="); print_int(r->sys);
     uart_puts("\n");
+  }
+}
+
+/*
+ * Query GSP-RM's cached per-channel MMU fault descriptor via
+ * NV906F_CTRL_CMD_GET_MMU_FAULT_INFO (0x906F0106) and inspect the reported
+ * fault VA (and first non-zero shaderProgramVA) in the channel's GPU VMM.
+ *
+ * LOCK CONTRACT: MUST ONLY be called outside g_rpc_lock and g_chan_lock.
+ */
+void nv_chan_query_mmu_fault_info(uint32_t target_chid) {
+  static constexpr uint32_t MAX_QUERY_CHANS = 8U;
+  if (!g_chan_subsys_init)
+    return;
+  const struct nv_hw_info *hw = nv_get_hw_info();
+  if (!hw || !hw->ready || !hw->gsp_ready)
+    return;
+
+  struct chan_query_snap {
+    uint32_t slot;
+    uint32_t chid;
+    uint32_t engine_type;
+    uint32_t rm_client;
+    uint32_t rm_chan;
+  };
+  struct chan_query_snap snaps[MAX_QUERY_CHANS];
+  uint32_t nsnaps = 0;
+
+  uint64_t fl = spinlock_acquire_irqsave(&g_chan_lock);
+  for (uint32_t pass = 0; pass < 2U && nsnaps < MAX_QUERY_CHANS; pass++) {
+    for (uint32_t i = 0; i < NV_CHAN_MAX && nsnaps < MAX_QUERY_CHANS; i++) {
+      const struct nv_channel *ch = &g_chans[i].ch;
+      if (!ch->used || !ch->rm_client || !ch->rm_chan)
+        continue;
+      int priority = (target_chid != 0U && ch->chid == target_chid) ||
+                     (ch->engine_type == NV2080_ENGINE_TYPE_GRAPHICS);
+      if ((pass == 0U) != (priority != 0))
+        continue;
+      snaps[nsnaps].slot = i;
+      snaps[nsnaps].chid = ch->chid;
+      snaps[nsnaps].engine_type = ch->engine_type;
+      snaps[nsnaps].rm_client = ch->rm_client;
+      snaps[nsnaps].rm_chan = ch->rm_chan;
+      nsnaps++;
+    }
+  }
+  spinlock_release_irqrestore(&g_chan_lock, fl);
+
+  uint32_t found = 0;
+  for (uint32_t i = 0; i < nsnaps; i++) {
+    rm_get_mmu_fault_info_params_t fi;
+    chan_zero(&fi, sizeof(fi));
+    int rc = nv_gsp_rm_ctrl(snaps[i].rm_client, snaps[i].rm_chan,
+                            NV906F_CTRL_CMD_GET_MMU_FAULT_INFO,
+                            &fi, (uint32_t)sizeof(fi));
+    if (rc != 0)
+      continue;
+    uint64_t fva = ((uint64_t)fi.addrHi << NV_HI32_SHIFT) | (uint64_t)fi.addrLo;
+    fi.faultString[RM_MMU_FAULT_STRING_LEN - 1U] = '\0';
+    uint64_t first_shader = 0;
+    for (uint32_t s = 0; s < RM_MMU_FAULT_SHADER_VAS; s++) {
+      if (fi.shaderProgramVA[s] != 0ULL) {
+        first_shader = fi.shaderProgramVA[s];
+        break;
+      }
+    }
+    if (fva == 0ULL && fi.faultType == 0U && fi.faultString[0] == '\0' &&
+        first_shader == 0ULL)
+      continue;
+
+    found++;
+    uart_puts("[NV FAULT] NV906F ch="); print_int((int)snaps[i].chid);
+    uart_puts(" eng="); uart_print_hex(snaps[i].engine_type);
+    uart_puts(" va="); uart_print_hex(fva);
+    uart_puts(" type="); print_int((int)fi.faultType);
+    if (fi.faultString[0] != '\0') {
+      uart_puts(" str="); uart_puts(fi.faultString);
+    }
+    for (uint32_t s = 0; s < RM_MMU_FAULT_SHADER_VAS; s++) {
+      if (fi.shaderProgramVA[s] != 0ULL) {
+        uart_puts(" sh["); print_int((int)s);
+        uart_puts("]="); uart_print_hex(fi.shaderProgramVA[s]);
+      }
+    }
+    uart_puts("\n");
+
+    const uint64_t inspect_vas[2] = { fva, first_shader };
+    const char *inspect_tags[2] = { "fault_va", "shader_va" };
+    for (uint32_t k = 0; k < 2U; k++) {
+      if (inspect_vas[k] == 0ULL)
+        continue;
+      uint64_t pte = 0, pa = 0;
+      uint32_t pg = 0;
+      int sys = 0, sp = 0;
+      int wrc = -ENOENT;
+      fl = spinlock_acquire_irqsave(&g_chan_lock);
+      struct nv_channel *cur = &g_chans[snaps[i].slot].ch;
+      if (cur->used && cur->rm_chan == snaps[i].rm_chan && cur->vmm) {
+        wrc = nv_mmu_inspect_va(cur->vmm, inspect_vas[k], &pte, &pa, &pg,
+                                &sys, &sp);
+      }
+      spinlock_release_irqrestore(&g_chan_lock, fl);
+      uart_puts("[NV FAULT] NV906F "); uart_puts(inspect_tags[k]);
+      uart_puts(" ch="); print_int((int)snaps[i].chid);
+      uart_puts(" va="); uart_print_hex(inspect_vas[k]);
+      uart_puts(" rc="); print_int(wrc);
+      uart_puts(" sp="); print_int(sp);
+      uart_puts(" pte="); uart_print_hex(pte);
+      uart_puts(" pa="); uart_print_hex(pa);
+      uart_puts(" pg="); uart_print_hex(pg);
+      uart_puts(" sys="); print_int(sys);
+      uart_puts("\n");
+    }
+  }
+  if (found == 0U && nsnaps > 0U) {
+    uart_puts("[NV FAULT] NV906F queried "); print_int((int)nsnaps);
+    uart_puts(" chs (target="); print_int((int)target_chid);
+    uart_puts("): no latched MMU fault info\n");
   }
 }
 
@@ -2929,13 +2963,18 @@ void nv_chan_dump_active_debug(void) {
       uint64_t gva = ((uint64_t)(w1 & NV_GP_ENTRY1_HI_VA_MASK) << NV_HI32_SHIFT) | (uint64_t)w0;
       uint32_t gbytes = ((w1 >> NV_GP_ENTRY1_LEN_SHIFT) & NV_GP_ENTRY1_LEN_MASK) << NV_DWORD_SHIFT;
       uart_puts("  gp["); uart_print_hex(g);
-      uart_puts("] va=0x"); uart_print_hex(gva);
+      uart_puts("] va="); uart_print_hex(gva);
       uart_puts(" len="); print_int((int)gbytes);
+      uart_puts(" sync="); print_int((w1 & NV_GP_ENTRY1_SYNC_WAIT) ? 1 : 0);
+      uart_puts(" sub="); print_int((w1 & NV_GP_ENTRY1_LEVEL_SUBROUTINE) ? 1 : 0);
       if (ch->vmm && k < NV_DIAG_GP_PEEK_ENTRIES && gva && gbytes >= NV_DWORD_BYTES) {
         uint64_t epte = 0, epa = 0;
         uint32_t epg = 0;
-        int esys = 0;
-        if (nv_mmu_lookup_pte(ch->vmm, gva, &epte, &epa, &epg, &esys) == 0) {
+        int esys = 0, esp = 0;
+        int erc = nv_mmu_inspect_va(ch->vmm, gva, &epte, &epa, &epg, &esys, &esp);
+        if (erc == 0) {
+          uart_puts(" pte="); uart_print_hex(epte);
+          uart_puts(" sys="); print_int(esys);
           uint32_t ndw = gbytes >> NV_DWORD_SHIFT;
           if (ndw > NV_DIAG_GP_PEEK_DWORDS) ndw = NV_DIAG_GP_PEEK_DWORDS;
           uint32_t dw[NV_DIAG_GP_PEEK_DWORDS] = {0};
@@ -2949,6 +2988,9 @@ void nv_chan_dump_active_debug(void) {
           for (uint32_t d = 0; d < ndw; d++) {
             uart_puts(" "); uart_print_hex(dw[d]);
           }
+        } else {
+          uart_puts(" pte_rc="); print_int(erc);
+          uart_puts(" sp="); print_int(esp);
         }
       }
       uart_puts("\n");
@@ -3009,6 +3051,7 @@ void nv_chan_dump_active_debug(void) {
   uart_puts(" PGRAPH_STATUS=0x"); uart_print_hex(nv_rd32(NV_PGRAPH_STATUS));
   uart_puts("\n");
   nv_chan_diag_lookup_fault(0ULL, 0ULL);
+  nv_chan_query_mmu_fault_info(0U);
   nv_gsp_dump_logs();
 }
 

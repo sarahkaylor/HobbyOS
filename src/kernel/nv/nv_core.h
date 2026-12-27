@@ -139,6 +139,10 @@ struct nv_vmm {
   void    *ops_ctx;
   /* Opaque root node index in nv_mmu's internal table pool */
   int32_t  root_node;
+  /* Lazy CPU-RAM sparse VA region set (256 sorted disjoint ranges per 4K leaf). */
+  uint64_t sparse_dir_phys;
+  uint32_t sparse_cnt;
+  uint32_t sparse_pages;
 #ifndef NV_HOST_TEST
   spinlock_t lock;
 #endif
@@ -160,6 +164,9 @@ int  nv_mmu_map_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size,
                       uint8_t kind, int ro, int priv);
 int  nv_mmu_map_sparse(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size);
 int  nv_mmu_unmap_range(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size);
+int  nv_mmu_sparse_region_map(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size);
+int  nv_mmu_sparse_region_unmap(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size);
+int  nv_mmu_unmap_preserve_sparse(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t size);
 void nv_mmu_flush_tlb(struct nv_vmm *vmm);
 int  nv_mmu_lookup_pte(struct nv_vmm *vmm, uint64_t gpu_va, uint64_t *pte_out,
                        uint64_t *phys_out, uint32_t *page_size_out, int *is_sysmem_out);
@@ -172,6 +179,28 @@ uint64_t nv_mmu_encode_pde_ver(int mmu_ver, uint64_t pt_phys, int is_sysmem);
 uint64_t nv_mmu_encode_pte_ver(int mmu_ver, uint64_t phys, int target,
                                uint8_t kind, int ro, int priv);
 void nv_mmu_hw_flush_pdb(uint64_t pdb_phys, int is_sysmem, int is_bar);
+
+/*
+ * Sanitize Turing/Ampere/Ada/Blackwell PTE kind (matches Linux tu102_mmu_kind).
+ * VRAM permits compressed kinds 0x08..0x0E (GSP-RM zero-comptagline compression
+ * on AD102); sysmem GART BOs cannot use compressed kinds and must map through
+ * tu102_mmu_kind to their uncompressed equivalents. Invalid kind 0x07 or >= 16
+ * falls back to 0 (pitch/linear).
+ */
+static inline uint8_t nv_mmu_sanitize_kind(uint8_t kind, int is_vram) {
+  static constexpr uint8_t k_tu102_kind_count = 16U;
+  static constexpr uint8_t k_tu102_uncompressed[k_tu102_kind_count] = {
+    0x00U, 0x01U, 0x02U, 0x03U, 0x04U, 0x05U, 0x06U, 0x07U,
+    0x06U, 0x06U, 0x02U, 0x01U, 0x03U, 0x04U, 0x05U, 0x07U,
+  };
+  static constexpr uint8_t k_tu102_invalid = 0x07U;
+  if (kind >= k_tu102_kind_count)
+    return 0U;
+  uint8_t uncomp = k_tu102_uncompressed[kind];
+  if (uncomp == k_tu102_invalid)
+    return 0U;
+  return is_vram ? kind : uncomp;
+}
 
 /* ---- BAR1/BAR2 Mapping Manager (nv_bar.c) -------------------------------- */
 int            nv_bar_init(void);
@@ -199,6 +228,10 @@ static constexpr uint32_t NV_SUBCH_CE   = 4U;
 static constexpr uint32_t NV_CHAN_MAX          = 64U;
 static constexpr uint32_t NV_CHAN_GPFIFO_NUM   = 1024U; /* 1024 x 8B = 8 KiB ring */
 static constexpr uint32_t NV_CHAN_MAX_HW_WAITS = 16U;   /* Max batched HW SEM_ACQ waits per submit */
+static constexpr uint64_t NV_CHAN_RESERVE_VA   = 0x0000000020000000ULL;
+static constexpr uint64_t NV_CHAN_VA_STRIDE    = 0x10000ULL; /* 64 KiB per channel */
+static constexpr uint64_t NV_CHAN_RESERVE_BYTES =
+    (uint64_t)NV_CHAN_MAX * NV_CHAN_VA_STRIDE; /* 4 MiB total */
 
 struct nv_channel {
   int      used;
@@ -287,6 +320,7 @@ uint32_t nv_chan_nvenc_count(void);
 void nv_drm_register_hbrdp(void);
 void nv_chan_dump_active_debug(void);
 void nv_chan_diag_lookup_fault(uint64_t inst_pa, uint64_t fault_va);
+void nv_chan_query_mmu_fault_info(uint32_t target_chid);
 int  nv_gart_l2_cached_enabled(void);
 void nv_gart_l2_cached_set(int enable);
 
