@@ -27,6 +27,7 @@
 #include "linux_compat_sysfs_drm.h" /* Gate C7: /sys/dev/char/226:* DRM PCI discovery */
 #include "nv_drm.h"    /* AD102 DRM /dev/dri/{renderD128,card0} */
 #include "virtio_snd.h"
+#include "virtio_serial.h"
 #include "hbrdp.h"
 #include "linux_compat_procfs.h"
 #include "blkdev.h"
@@ -1282,6 +1283,7 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
     int isconsole = fs_streq(rest, "/console") || fs_streq(rest, "/tty");
     int isgpu = fs_streq(rest, "/gpu");
     int isntsync = fs_streq(rest, "/ntsync");
+    int isvport = fs_has_prefix(rest, "/virtio-ports/");
     int isptmx = fs_streq(rest, "/ptmx");
     int isptsdir = fs_streq(rest, "/pts") || fs_streq(rest, "/pts/");
     int pts_num = fs_has_prefix(rest, "/pts/") ? fs_parse_pts_num(rest + 5) : -1;
@@ -1436,6 +1438,22 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
         f->ref_count = 0;
         return pr;
       }
+    } else if (isvport) {
+      const char *vname = rest + 14; /* skip "/virtio-ports/" */
+      if (*vname == '\0') {
+        f->type = FILE_TYPE_EMPTY;
+        f->ref_count = 0;
+        return -ENOENT;
+      }
+      int vid = virtio_serial_port_open(vname);
+      if (vid < 0) {
+        f->type = FILE_TYPE_EMPTY;
+        f->ref_count = 0;
+        return vid;
+      }
+      f->type = FILE_TYPE_VPORT;
+      f->vport.port_id = vid;
+      f->open_flags = (uint32_t)flags;
     } else if (blkdev_find_by_path(f->path[0] ? f->path : filename) >= 0) {
       int bid = blkdev_find_by_path(f->path[0] ? f->path : filename);
       const struct blkdev_info *bd = blkdev_get(bid);
@@ -1468,6 +1486,8 @@ int file_open_mode(struct process *cur, const char *filename, int flags,
           f->drm.priv = 0;
         } else if (f->type == FILE_TYPE_PTY) {
           l_pty_release(f->pty.slot, f->pty.is_master);
+        } else if (f->type == FILE_TYPE_VPORT) {
+          (void)virtio_serial_port_release(f->vport.port_id);
         }
         f->type = FILE_TYPE_EMPTY;
         f->ref_count = 0;
@@ -2291,6 +2311,7 @@ int file_poll_keybit(struct process *p, int fd) {
     const void *pk = l_pty_poll_key(f);
     return pk ? poll_key_bit(pk) : 64;
   }
+  if (f->type == FILE_TYPE_VPORT) return 64;
   return 65;
 }
 void fs_poll_cap_note(uint64_t us) {
@@ -2487,6 +2508,11 @@ static int f1_probe_fd_ex(struct process *p, int fd, int *r, int *w, int *e,
     if (pk) fs_poll_bloom_note(1ull << poll_key_bit(pk));
     else fs_poll_bloom_note(POLL_KEYLESS_BIT);
     l_pty_poll_probe(f, r, w, e, hup, rx_gen, tx_gen);
+    return 0;
+  }
+  if (f->type == FILE_TYPE_VPORT) {
+    fs_poll_bloom_note(POLL_KEYLESS_BIT);
+    virtio_serial_port_poll(f->vport.port_id, r, w, e);
     return 0;
   }
   if (f->type == FILE_TYPE_SIGNALFD) {
@@ -3081,7 +3107,8 @@ int64_t file_seek(struct process *p, int fd, int64_t offset, int whence,
              f->type == FILE_TYPE_CONSOLE || f->type == FILE_TYPE_DEVNULL ||
              f->type == FILE_TYPE_DEVFB || f->type == FILE_TYPE_DEVGPU ||
              f->type == FILE_TYPE_DEVSND || f->type == FILE_TYPE_DRM ||
-             f->type == FILE_TYPE_HBRDP || f->type == FILE_TYPE_PTY)
+             f->type == FILE_TYPE_HBRDP || f->type == FILE_TYPE_PTY ||
+             f->type == FILE_TYPE_VPORT)
                 ? ESPIPE : EINVAL;
     return -1;
   }
@@ -3371,6 +3398,11 @@ int file_stat_fd(struct process *p, int fd, struct k_stat *st, int *errp) {
     return 0;
   case FILE_TYPE_PTY:
     return l_pty_stat_fd(f, st, errp);
+  case FILE_TYPE_VPORT:
+    k_stat_fill(st, K_DEV_DEVFS, 411u + (unsigned long)f->vport.port_id,
+                K_S_IFCHR | 0666, 0);
+    st->st_rdev = (241u << 8) | (uint32_t)f->vport.port_id;
+    return 0;
   case FILE_TYPE_MEMFD:
     /* cp/sys: Linux reports a memfd as a 0777 regular file of its size. */
     k_stat_fill(st, K_DEV_TMPFS, (unsigned long)g_fd + 0x100000,
@@ -3879,6 +3911,21 @@ int file_stat_path_ex(struct process *p, const char *path, int follow,
     k_stat_fill(st, K_DEV_DEVFS, 400, K_S_IFDIR | 0755, 0);
     return 0;
   }
+  if (fs_streq(path, "/dev/virtio-ports") ||
+      fs_streq(path, "/dev/virtio-ports/")) {
+    k_stat_fill(st, K_DEV_DEVFS, 410, K_S_IFDIR | 0755, 0);
+    return 0;
+  }
+  if (fs_has_prefix(path, "/dev/virtio-ports/")) {
+    const char *vn = path + 18;
+    if (*vn && virtio_serial_has_port(vn)) {
+      k_stat_fill(st, K_DEV_DEVFS, 411, K_S_IFCHR | 0666, 0);
+      st->st_rdev = (241u << 8) | 1u;
+      return 0;
+    }
+    *errp = ENOENT;
+    return -1;
+  }
   if (fs_has_prefix(path, "/dev/pts/")) {
     int pn = fs_parse_pts_num(path + 9);
     if (pn >= 0) return l_pty_stat_path(pn, st, errp);
@@ -4111,6 +4158,7 @@ int file_close(struct process *cur, int fd) {
   int inotify_last = -1; /* Gate C2: inotify slot released outside f->lock */
   int pty_last = -1;     /* Linux PTY slot released outside f->lock */
   int pty_master = 0;
+  int vport_last = -1;   /* virtio-serial port released outside f->lock */
   int fifo_slot = -1;
   uint32_t fifo_acc = 0;
   char close_write_path[384];
@@ -4188,6 +4236,9 @@ int file_close(struct process *cur, int fd) {
     } else if (f->type == FILE_TYPE_PTY) {
       pty_last = f->pty.slot;
       pty_master = f->pty.is_master;
+    } else if (f->type == FILE_TYPE_VPORT) {
+      vport_last = f->vport.port_id;
+      f->vport.port_id = -1;
     } else if (f->type == FILE_TYPE_FIFO) {
       fifo_slot = f->fifo.slot;
       fifo_acc = f->fifo.acc;
@@ -4203,6 +4254,9 @@ int file_close(struct process *cur, int fd) {
   }
   if (pty_last >= 0) {
     l_pty_release(pty_last, pty_master);
+  }
+  if (vport_last >= 0) {
+    (void)virtio_serial_port_release(vport_last);
   }
   if (close_write_path[0] == '/')
     vfs_notify_event(close_write_path, VFS_EV_CLOSE_WRITE, 0);
@@ -4539,6 +4593,7 @@ void fs_close_global(int g_fd) {
   int inotify_last = -1;
   int pty_last = -1;
   int pty_master = 0;
+  int vport_last = -1;
   int fifo_slot = -1;
   uint32_t fifo_acc = 0;
   char close_write_path[384];
@@ -4611,6 +4666,9 @@ void fs_close_global(int g_fd) {
     } else if (f->type == FILE_TYPE_PTY) {
       pty_last = f->pty.slot;
       pty_master = f->pty.is_master;
+    } else if (f->type == FILE_TYPE_VPORT) {
+      vport_last = f->vport.port_id;
+      f->vport.port_id = -1;
     } else if (f->type == FILE_TYPE_FIFO) {
       fifo_slot = f->fifo.slot;
       fifo_acc = f->fifo.acc;
@@ -4624,6 +4682,9 @@ void fs_close_global(int g_fd) {
   }
   if (pty_last >= 0) {
     l_pty_release(pty_last, pty_master);
+  }
+  if (vport_last >= 0) {
+    (void)virtio_serial_port_release(vport_last);
   }
   if (close_write_path[0] == '/')
     vfs_notify_event(close_write_path, VFS_EV_CLOSE_WRITE, 0);
@@ -4929,6 +4990,19 @@ int file_read(struct process *cur, int fd, void *buf, int size, struct trap_fram
     return -EINVAL;
   } else if (f->type == FILE_TYPE_PTY) {
     return l_pty_read(f, buf, size);
+  } else if (f->type == FILE_TYPE_VPORT) {
+    if ((f->open_flags & 3u) == 1u) return -EBADF;
+    int vr = virtio_serial_port_read(f->vport.port_id, buf, size);
+    if (vr == -EAGAIN && !(f->open_flags & 0x800u /* O_NONBLOCK */)) {
+      uint64_t fl = spinlock_acquire_irqsave(&proc_lock);
+      if (process_park_ok_locked(cur)) {
+        proc_set_deadline_us(cur, timer_get_us() + 10000ull);
+        cur->state = PROC_STATE_BLOCKED;
+      }
+      spinlock_release_irqrestore(&proc_lock, fl);
+      return -2;
+    }
+    return vr;
   } else if (f->type == FILE_TYPE_BLKDEV) {
     if ((f->open_flags & 3u) == 1u) return -EBADF;
     const struct blkdev_info *bd = blkdev_get(f->blkdev.dev_id);
@@ -5063,6 +5137,8 @@ int file_available(struct process *cur, int fd) {
     return l_inotify_avail(f->inotify.slot);
   } else if (f->type == FILE_TYPE_PTY) {
     return l_pty_avail(f);
+  } else if (f->type == FILE_TYPE_VPORT) {
+    return virtio_serial_port_readable(f->vport.port_id) ? 1 : 0;
   } else if (f->type == FILE_TYPE_CONSOLE || f->type == FILE_TYPE_DEVNULL) {
     return 0; /* no input source: always at EOF */
   }
@@ -5236,6 +5312,9 @@ int file_write(struct process *cur, int fd, const void *buf, int size, struct tr
     return -EINVAL;
   } else if (f->type == FILE_TYPE_PTY) {
     return l_pty_write(f, buf, size);
+  } else if (f->type == FILE_TYPE_VPORT) {
+    if ((f->open_flags & 3u) == 0u) return -EBADF;
+    return virtio_serial_port_write(f->vport.port_id, buf, size);
   } else if (f->type == FILE_TYPE_BLKDEV) {
     if ((f->open_flags & 3u) == 0u) return -EBADF;
     const struct blkdev_info *bd = blkdev_get(f->blkdev.dev_id);

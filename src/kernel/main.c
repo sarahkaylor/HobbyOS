@@ -11,6 +11,7 @@
 #include "virtio_blk.h"
 #include "virtio_gpu.h"
 #include "virtio_input.h"
+#include "virtio_serial.h"
 #include <stdint.h>
 #include "net.h"
 #include "virtio_net.h"
@@ -1161,6 +1162,10 @@ void main(void) {
     linux_snd_init();
   }
 
+  /* virtio-serial (QEMU/Proxmox guest agent channel): bring up the control
+     queues and enumerate /dev/virtio-ports/<name>.  Silent without a device. */
+  if (virtio_serial_init() == 0) virtio_serial_handshake();
+
 #if defined(__x86_64__) && !defined(KERNEL_MODE_UNIT_TEST)
   /* AD102 GPU + GSP-RM + VRAM/MMU/BAR/Channels/Sync/DRM subsystem.
    * Safe no-op when no NVIDIA PCIe GPU is attached. */
@@ -1203,6 +1208,24 @@ void main(void) {
   // pick these up as soon as they are marked READY.
   // -----------------------------------------------------------------------
   uart_puts("\n--- Parallel Program Loading ---\n");
+
+#ifdef KERNEL_MODE_DESKTOP
+  /* Hypervisor guest agent: when QEMU/Proxmox exposes a named virtio-serial
+     port and the agent binary is on the image, start it beside the desktop.
+     XSTART also carries a line for images whose kernel predates this hook;
+     the driver allows one opener, so a duplicate exits quietly (EBUSY). */
+  if (virtio_serial_present()) {
+    struct file gaf;
+    volatile uint8_t *zga = (volatile uint8_t *)&gaf;
+    for (unsigned i = 0; i < sizeof gaf; i++) zga[i] = 0;
+    if (vfs_open("/GUESTAGT.BIN", 0, 0, &gaf) == 0) {
+      if (gaf.vfs_mnt && gaf.vfs_mnt->ops && gaf.vfs_mnt->ops->close)
+        gaf.vfs_mnt->ops->close(gaf.vfs_mnt, &gaf);
+      uart_puts("[VSER] starting guest agent /GUESTAGT.BIN\n");
+      (void)load_and_run_program_in_scheduler("GUESTAGT.BIN", -1, -1, -1, -1);
+    }
+  }
+#endif
 
 #ifdef KERNEL_MODE_UNIT_TEST
   uart_puts("Mode: UNIT_TEST - Running Kernel Unit Tests...\n");

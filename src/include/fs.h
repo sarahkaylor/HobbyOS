@@ -131,7 +131,9 @@ typedef enum {
   FILE_TYPE_PTY,
   FILE_TYPE_PTSDIR,
   /* Linux-ABI named pipe (S_IFIFO) open description. */
-  FILE_TYPE_FIFO
+  FILE_TYPE_FIFO,
+  /* virtio-serial port (/dev/virtio-ports/<name>), vport.port_id names it. */
+  FILE_TYPE_VPORT
 } file_type_t;
 
 struct vm_object;
@@ -281,6 +283,9 @@ struct file {
       uint32_t acc;                /**< 0=RDONLY, 1=WRONLY, 2=RDWR, 3=O_PATH */
       uint32_t seen_w;             /**< Writer-open counter snapshot for POLLHUP */
     } fifo;
+    struct {
+      int port_id;                 /**< virtio-serial host port id */
+    } vport;
   };
   int gidx;                        /**< C1-k5: this slot's global index (the
                                         table is chunked, fs.c gfile) */

@@ -1,0 +1,51 @@
+# hobbyos-qemu-guest-agent - native QEMU/Proxmox guest agent.
+# Ships the native GUESTAGT.BIN plus its /usr/local/sbin launcher path and a
+# short README.  The agent speaks the QEMU Guest Agent protocol over the
+# virtio-serial port org.qemu.guest_agent.0 exported by the kernel's
+# virtio_serial driver as /dev/virtio-ports/org.qemu.guest_agent.0.
+name = "hobbyos-qemu-guest-agent"
+version = "1.0.0-1"
+arch = ["amd64", "arm64"]
+component = "main"
+section = "admin"
+priority = "optional"
+depends = ["hobbyos-base (>= 1.0)"]
+description = """Native QEMU/Proxmox guest agent for HobbyOS
+ GUESTAGT.BIN speaks the QEMU Guest Agent protocol over the virtio-serial
+ port org.qemu.guest_agent.0 (kernel driver virtio_serial.c).  It answers
+ ping/info/osinfo/host-name/time/vcpus/network-get-interfaces/fsinfo,
+ fsfreeze status/freeze/thaw, guest-exec + guest-exec-status, guest-file-*,
+ guest-get-timezone and guest-shutdown, so Proxmox's qm agent and
+ qm guest exec work against a HobbyOS VM.
+"""
+files = [
+  { src = "$OBJ_DIR/rootfs_stage/GUESTAGT.BIN", dest = "/GUESTAGT.BIN", mode = "0755" },
+  { src = "$OBJ_DIR/rootfs_stage/GUESTAGT.BIN", dest = "/usr/local/sbin/hobbyos-guest-agent", mode = "0755" },
+  { dest = "/usr/share/doc/hobbyos-qemu-guest-agent/README", mode = "0644", text = """hobbyos-qemu-guest-agent
+========================
+
+Native QEMU/Proxmox guest agent for HobbyOS.
+
+Installed files:
+
+  /GUESTAGT.BIN                              native agent binary
+  /usr/local/sbin/hobbyos-guest-agent        same binary, PATH-friendly name
+
+Device: /dev/virtio-ports/org.qemu.guest_agent.0 (virtio-serial port supplied
+by QEMU/Proxmox when the VM has a virtio-serial device with a
+virtserialport named org.qemu.guest_agent.0).  The kernel driver
+(src/kernel/virtio_serial.c) enumerates the port; the agent starts beside
+the desktop when the port is present (or from /XSTART.TXT:
+"@root /GUESTAGT.BIN").
+
+Proxmox: enable the agent on the VM (agent: 1) and use
+
+  qm agent <vmid> ping
+  qm agent <vmid> get-osinfo
+  qm agent <vmid> network-get-interfaces
+  qm guest exec <vmid> -- /bin/sh -c 'uname -a'
+
+Limitations: fsfreeze is a protocol-level freeze (HobbyOS has no VFS freeze);
+guest-exec captures up to 8 KiB each of stdout/stderr per process.
+""" },
+]
