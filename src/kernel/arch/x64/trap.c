@@ -124,6 +124,40 @@ static void dbg_resume(const char *tag, uint64_t v) {
   dbg_putc('0'); dbg_putc('x'); dbg_hex(v, 16); dbg_putc('\n');
 }
 
+/* Trigger a full platform reset on x86_64 (ICH9/Q35 0xCF9, 8042 0x64, or
+ * null-IDTR triple-fault fallback) after caller unloads GPU & flushes disks. */
+static void __attribute__((noreturn)) x64_machine_reset(void) {
+  static const uint16_t PORT_ICH9_RCR      = 0x0CF9U;
+  static const uint16_t PORT_I8042_CMD     = 0x0064U;
+  static const uint8_t  ICH9_RCR_SYS_RST   = 0x02U;
+  static const uint8_t  ICH9_RCR_RST_MASK  = 0x06U; /* SYS_RST (0x02) | RST_CPU (0x04) */
+  static const uint8_t  I8042_CMD_CPU_RST  = 0xFEU;
+  static const int      RESET_SETTLE_ITERS = 10000;
+
+  __asm__ volatile("cli" ::: "memory");
+  uint8_t cf9 = 0;
+  __asm__ volatile("inb %1, %0" : "=a"(cf9) : "Nd"(PORT_ICH9_RCR));
+  cf9 = (uint8_t)(cf9 & (uint8_t)(~ICH9_RCR_RST_MASK));
+  __asm__ volatile("outb %0, %1"
+                   :
+                   : "a"((uint8_t)(cf9 | ICH9_RCR_SYS_RST)), "Nd"(PORT_ICH9_RCR)
+                   : "memory");
+  for (int i = 0; i < RESET_SETTLE_ITERS; i++) __asm__ volatile("pause");
+  __asm__ volatile("outb %0, %1"
+                   :
+                   : "a"((uint8_t)(cf9 | ICH9_RCR_RST_MASK)), "Nd"(PORT_ICH9_RCR)
+                   : "memory");
+  for (int i = 0; i < RESET_SETTLE_ITERS; i++) __asm__ volatile("pause");
+  __asm__ volatile("outb %0, %1" : : "a"(I8042_CMD_CPU_RST), "Nd"(PORT_I8042_CMD) : "memory");
+  for (int i = 0; i < RESET_SETTLE_ITERS; i++) __asm__ volatile("pause");
+  struct {
+    uint16_t limit;
+    uint64_t base;
+  } __attribute__((packed)) null_idtr = { 0U, 0ULL };
+  __asm__ volatile("lidt %0; int3" : : "m"(null_idtr) : "memory");
+  for (;;) __asm__ volatile("hlt");
+}
+
 /* GB-057: called from common_trap_exit immediately before the iretq, with a
    pointer to the hardware frame the iretq is about to consume ([0] = RIP,
    [1] = CS).
@@ -3574,20 +3608,27 @@ void sync_lower_handler_c(struct trap_frame *tf) {
         case 12:  syscall_num = SYS_BRK;        break;  /* brk(addr)        */
         case 169: {
           /* Linux reboot(magic1, magic2, cmd, arg): cleanly unload NVIDIA
-           * GSP-RM before QEMU ACPI S5 poweroff so Blackwell GPUs do not wedge
-           * on hypervisor teardown. */
+           * GSP-RM and flush ext4 before poweroff or warm reset so GPUs never
+           * wedge and rootfs stays e2fsck-clean across reboots. */
           static const uint32_t L_REBOOT_MAGIC1   = 0xFEE1DEADU;
-          static const uint32_t L_REBOOT_POWEROFF = 0x4321FEDCU;
+          static const uint32_t L_REBOOT_RESTART  = 0x01234567U;
           static const uint32_t L_REBOOT_HALT     = 0xCDEF0123U;
+          static const uint32_t L_REBOOT_POWEROFF = 0x4321FEDCU;
+          static const uint32_t L_REBOOT_RESTART2 = 0xA1B2C3D4U;
           uint32_t magic1 = (uint32_t)tf->regs[5]; /* rdi */
           uint32_t cmd    = (uint32_t)tf->regs[3]; /* rdx */
           if (magic1 == L_REBOOT_MAGIC1 &&
-              (cmd == L_REBOOT_POWEROFF || cmd == L_REBOOT_HALT)) {
+              (cmd == L_REBOOT_POWEROFF || cmd == L_REBOOT_HALT ||
+               cmd == L_REBOOT_RESTART || cmd == L_REBOOT_RESTART2)) {
             extern int nv_gsp_unload(void);
             extern void ext2v_shutdown_all(void);
             extern void halt(void);
             (void)nv_gsp_unload();
             ext2v_shutdown_all();
+            if (cmd == L_REBOOT_RESTART || cmd == L_REBOOT_RESTART2) {
+              uart_puts("[SYS] Linux reboot(RESTART) -> resetting machine\n");
+              x64_machine_reset();
+            }
             uart_puts("[SYS] Linux reboot(POWER_OFF) -> halting VM\n");
             halt();
           }

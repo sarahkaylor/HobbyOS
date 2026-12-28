@@ -197,6 +197,14 @@ static constexpr uint32_t NVFW_HS_META_UCODE_ID_IDX  = 2U;
 
 /* GSP-RM ABI sizes, offsets, and table limits. */
 static constexpr uint32_t GSP_WPR_META_ABI_SIZE               = 256U;
+static constexpr uint32_t GSP_ARGS_R535_ABI_SIZE              = 80U;
+static constexpr uint32_t GSP_SYSINFO_R535_ABI_SIZE           = 664U;
+static constexpr uint32_t GSP_SYSINFO_R535_PASSTHRU_OFF       = 608U;
+static constexpr uint32_t GSP_STATIC_INFO_R535_ABI_SIZE       = 2168U;
+static constexpr uint32_t GSP_STATIC_INFO_R535_NAME_OFF       = 1820U;
+static constexpr uint32_t GSP_STATIC_INFO_R535_BAR1_PDE_OFF   = 2088U;
+static constexpr uint32_t GSP_STATIC_INFO_R535_BAR2_PDE_OFF   = 2096U;
+static constexpr uint32_t GSP_STATIC_INFO_R535_CLIENT_OFF     = 2152U;
 static constexpr uint32_t GSP_SYSINFO_R570_ABI_SIZE           = 928U;
 static constexpr uint32_t GSP_STATIC_INFO_R570_ABI_SIZE       = 1656U;
 static constexpr uint32_t GSP_STATIC_INFO_R570_BAR1_PDE_OFF   = 1536U;
@@ -433,6 +441,8 @@ struct gsp_args_r535 {
     uint64_t size;
   } profilerArgs;
 };
+_Static_assert(sizeof(struct gsp_args_r535) == GSP_ARGS_R535_ABI_SIZE,
+               "GSP_ARGUMENTS_CACHED r535 must be 80 bytes");
 
 struct gsp_args_r570 {
   struct {
@@ -452,6 +462,30 @@ struct gsp_args_r570 {
     uint64_t pa;
     uint64_t size;
   } profilerArgs;
+};
+
+struct nv_acpi_method_data_r535 {
+  uint8_t bValid;
+  struct {
+    uint32_t status;
+    uint32_t acpiIdListLen;
+    uint32_t acpiIdList[16];
+  } dod;
+  struct {
+    uint32_t status;
+    uint32_t jtCaps;
+    uint16_t jtRevId;
+    uint8_t  bSBIOSCaps;
+  } jt;
+  struct {
+    uint32_t tableLen;
+    struct { uint32_t a, b, c; } mode[16];
+    struct { uint32_t a, b, c; } part[16];
+  } mux;
+  struct {
+    uint32_t status;
+    uint32_t optimusCaps;
+  } caps;
 };
 
 struct nv_acpi_method_data {
@@ -521,12 +555,17 @@ struct gsp_system_info_r535 {
   uint8_t  upstreamAddressValid;
   struct nv_businfo FHBBusInfo;
   struct nv_businfo chipsetIDInfo;
-  struct nv_acpi_method_data acpiMethodData;
+  struct nv_acpi_method_data_r535 acpiMethodData;
   uint32_t hypervisorType;
   uint8_t  bIsPassthru;
   uint64_t sysTimerOffsetNs;
   struct nv_vf_info gspVFInfo;
 };
+_Static_assert(sizeof(struct gsp_system_info_r535) == GSP_SYSINFO_R535_ABI_SIZE,
+               "GspSystemInfo r535 must be 664 bytes");
+_Static_assert(__builtin_offsetof(struct gsp_system_info_r535, bIsPassthru) ==
+                   GSP_SYSINFO_R535_PASSTHRU_OFF,
+               "GspSystemInfo r535 bIsPassthru offset must be 608");
 
 /*
  * OpenRM 570.144 GspSystemInfo RPC payload (exact 928-byte wire ABI).
@@ -635,7 +674,7 @@ struct gsp_static_info_r535 {
     uint8_t  bClientRmAllocatedCtxBuffer;
   } sriovCaps;
   uint32_t sriovMaxGfid;
-  uint32_t engineCaps[3];
+  uint32_t engineCaps[2];
   uint32_t SM_info[9];
   uint8_t  poisonFuseEnabled;
   uint64_t fb_length;
@@ -644,8 +683,8 @@ struct gsp_static_info_r535 {
   uint32_t fb_ram_type;
   uint32_t fbp_mask;
   uint32_t l2_cache_size;
-  uint32_t gfxpBufferSize[8];
-  uint32_t gfxpBufferAlignment[8];
+  uint32_t gfxpBufferSize[5];
+  uint32_t gfxpBufferAlignment[5];
   char     gpuNameString[64];
   char     gpuShortNameString[64];
   uint16_t gpuNameString_Unicode[64];
@@ -670,6 +709,20 @@ struct gsp_static_info_r535 {
   uint8_t  bAtsSupported;
   uint8_t  bIsGpuUefi;
 };
+_Static_assert(sizeof(struct gsp_static_info_r535) == GSP_STATIC_INFO_R535_ABI_SIZE,
+               "GspStaticConfigInfo r535 must be 2168 bytes");
+_Static_assert(__builtin_offsetof(struct gsp_static_info_r535, gpuNameString) ==
+                   GSP_STATIC_INFO_R535_NAME_OFF,
+               "r535 gpuNameString offset must be 1820");
+_Static_assert(__builtin_offsetof(struct gsp_static_info_r535, bar1PdeBase) ==
+                   GSP_STATIC_INFO_R535_BAR1_PDE_OFF,
+               "r535 bar1PdeBase offset must be 2088");
+_Static_assert(__builtin_offsetof(struct gsp_static_info_r535, bar2PdeBase) ==
+                   GSP_STATIC_INFO_R535_BAR2_PDE_OFF,
+               "r535 bar2PdeBase offset must be 2096");
+_Static_assert(__builtin_offsetof(struct gsp_static_info_r535, hInternalClient) ==
+                   GSP_STATIC_INFO_R535_CLIENT_OFF,
+               "r535 hInternalClient offset must be 2152");
 
 struct gsp_static_info_r570 {
   uint8_t  grCapsBits[23];
