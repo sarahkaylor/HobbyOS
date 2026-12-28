@@ -206,7 +206,7 @@ EOF
   printf '%s\n' "$mid" > "$root/var/lib/dbus/machine-id"
 
   rm -f "$root/etc/apt/sources.list"
-  mkdir -p "$root/etc/apt/sources.list.d" "$root/etc/apt/apt.conf.d"
+  mkdir -p "$root/etc/apt/sources.list.d" "$root/etc/apt/apt.conf.d" "$root/etc/apt/preferences.d"
   cat > "$root/etc/apt/sources.list.d/debian.sources" <<EOF
 Types: deb
 URIs: $MIRROR
@@ -219,7 +219,21 @@ URIs: http://security.debian.org/debian-security
 Suites: trixie-security
 Components: main contrib non-free non-free-firmware
 Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+
+Types: deb
+URIs: $MIRROR
+Suites: trixie-backports
+Components: main contrib non-free non-free-firmware
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
 EOF
+
+  cat > "$root/etc/apt/preferences.d/20hobbyos-nvidia-fw" <<'EOF'
+Explanation: Prefer Debian trixie-backports firmware-nvidia-graphics (r570 GSP + Blackwell)
+Package: firmware-nvidia-graphics
+Pin: release n=trixie-backports
+Pin-Priority: 500
+EOF
+  chmod 0644 "$root/etc/apt/preferences.d/20hobbyos-nvidia-fw"
 
   cat > "$root/etc/apt/apt.conf.d/99hobbyos" <<'EOF'
 Acquire::Languages "none";
@@ -631,79 +645,80 @@ write_rootfs_configs "$ROOTFS"
 mount_chroot_fs "$ROOTFS"
 
 log "enabling i386 multiarch and installing Steam amd64 + i386 dependency closure"
+IFS= read -r -d '' CHROOT_INSTALL_SCRIPT <<'CHROOT_EOF' || true
+  dpkg --add-architecture i386
+  apt-get update
+  apt-get install -y --no-install-recommends "$@"
+  sed -i 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen
+  locale-gen en_US.UTF-8
+  update-locale LANG=en_US.UTF-8
+  for g in audio video render sudo; do getent group "$g" >/dev/null || groupadd -r "$g"; done
+  if ! id -u hobby >/dev/null 2>&1; then
+    getent group hobby >/dev/null || groupadd -g 1000 hobby
+    useradd -m -u 1000 -g 1000 -G sudo,audio,video,render -s /bin/bash hobby
+  fi
+  # OpenSSH privilege-separation user (uid/gid 105) + runtime dir + ~/.ssh
+  getent group sshd >/dev/null || groupadd -r -g 105 sshd
+  id -u sshd >/dev/null 2>&1 || useradd -r -u 105 -g 105 -d /run/sshd -s /usr/sbin/nologin sshd
+  mkdir -p /run/sshd /home/hobby/.ssh
+  chown 0:0 /run/sshd && chmod 0755 /run/sshd
+  chown 1000:1000 /home/hobby/.ssh && chmod 0700 /home/hobby/.ssh
+  echo 'hobby:hobby' | chpasswd
+  echo 'root:hobbyos' | chpasswd
+  mkdir -p /etc/sudoers.d
+  printf 'Defaults !use_pty\nhobby ALL=(ALL:ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/hobby
+  chmod 0440 /etc/sudoers.d/hobby
+  visudo -cf /etc/sudoers.d/hobby
+  mkdir -p /var/cache/apt/archives/partial
+  chown _apt:root /var/cache/apt/archives/partial 2>/dev/null || true
+  chmod 0700 /var/cache/apt/archives/partial
+  mkdir -p /home/hobby/.config /home/hobby/.cache /home/hobby/.local/share/keyrings /home/hobby/.icewm /run/user/1000
+  chown -R 1000:1000 /home/hobby /run/user/1000
+  chmod 0700 /run/user/1000
+  fc-cache -f
+  if [ -e /usr/lib/i386-linux-gnu/libGLX.so.0 ] && [ ! -e /usr/lib/i386-linux-gnu/libGLX.so ]; then
+    ln -sf libGLX.so.0 /usr/lib/i386-linux-gnu/libGLX.so
+  fi
+  # Legacy i386 sonames needed by older native 32-bit games (e.g. Tomb Raider
+  # 203160 links libidn.so.11, librtmp.so.0, liblber-2.4.so.2 and
+  # libldap_r-2.4.so.2, which trixie no longer ships). librtmp1:i386 is in the
+  # archive, so point librtmp.so.0 at its librtmp.so.1; the other three come
+  # from the last Ubuntu/Debian packages that shipped them.
+  if [ -e /usr/lib/i386-linux-gnu/librtmp.so.1 ] && [ ! -e /usr/lib/i386-linux-gnu/librtmp.so.0 ]; then
+    ln -sf librtmp.so.1 /usr/lib/i386-linux-gnu/librtmp.so.0
+  fi
+  compat_tmp=$(mktemp -d)
+  for spec in \
+    "libidn.so.11 http://old-releases.ubuntu.com/ubuntu/pool/main/libi/libidn/libidn11_1.33-2.2ubuntu2_i386.deb http://archive.ubuntu.com/ubuntu/pool/main/libi/libidn/libidn11_1.33-2.2ubuntu2_i386.deb" \
+    "liblber-2.4.so.2 http://deb.debian.org/debian/pool/main/o/openldap/libldap-2.4-2_2.4.57+dfsg-3+deb11u1_i386.deb" \
+    "libldap_r-2.4.so.2 http://deb.debian.org/debian/pool/main/o/openldap/libldap-2.4-2_2.4.57+dfsg-3+deb11u1_i386.deb"; do
+    set -- $spec
+    so=$1
+    shift
+    if [ -e "/usr/lib/i386-linux-gnu/$so" ]; then continue; fi
+    got=0
+    for u in "$@"; do
+      if curl -fsSL --retry 2 -o "$compat_tmp/p.deb" "$u"; then
+        rm -rf "$compat_tmp/x"; mkdir -p "$compat_tmp/x"
+        dpkg-deb -x "$compat_tmp/p.deb" "$compat_tmp/x" || continue
+        for d in usr/lib/i386-linux-gnu lib/i386-linux-gnu; do
+          if [ -e "$compat_tmp/x/$d/$so" ]; then
+            cp -aL "$compat_tmp/x/$d/$so" /usr/lib/i386-linux-gnu/ && got=1 && break
+          fi
+        done
+        [ "$got" = 1 ] && break
+      fi
+    done
+    [ "$got" = 1 ] || echo "WARN: legacy i386 soname $so not staged" >&2
+  done
+  rm -rf "$compat_tmp"
+  test -e /lib/ld-linux.so.2
+  apt-get clean
+CHROOT_EOF
 chroot "$ROOTFS" /usr/bin/env -i \
   HOME=/root TERM=xterm PATH=/usr/sbin:/usr/bin:/sbin:/bin \
   DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 \
-  /bin/bash -euo pipefail -c "
-    dpkg --add-architecture i386
-    apt-get update
-    apt-get install -y --no-install-recommends ${ALL_PKGS[*]}
-    sed -i 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen
-    locale-gen en_US.UTF-8
-    update-locale LANG=en_US.UTF-8
-    for g in audio video render sudo; do getent group \"\$g\" >/dev/null || groupadd -r \"\$g\"; done
-    if ! id -u hobby >/dev/null 2>&1; then
-      getent group hobby >/dev/null || groupadd -g 1000 hobby
-      useradd -m -u 1000 -g 1000 -G sudo,audio,video,render -s /bin/bash hobby
-    fi
-    # OpenSSH privilege-separation user (uid/gid 105) + runtime dir + ~/.ssh
-    getent group sshd >/dev/null || groupadd -r -g 105 sshd
-    id -u sshd >/dev/null 2>&1 || useradd -r -u 105 -g 105 -d /run/sshd -s /usr/sbin/nologin sshd
-    mkdir -p /run/sshd /home/hobby/.ssh
-    chown 0:0 /run/sshd && chmod 0755 /run/sshd
-    chown 1000:1000 /home/hobby/.ssh && chmod 0700 /home/hobby/.ssh
-    echo 'hobby:hobby' | chpasswd
-    echo 'root:hobbyos' | chpasswd
-    mkdir -p /etc/sudoers.d
-    printf 'Defaults !use_pty\nhobby ALL=(ALL:ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/hobby
-    chmod 0440 /etc/sudoers.d/hobby
-    visudo -cf /etc/sudoers.d/hobby
-    mkdir -p /var/cache/apt/archives/partial
-    chown _apt:root /var/cache/apt/archives/partial 2>/dev/null || true
-    chmod 0700 /var/cache/apt/archives/partial
-    mkdir -p /home/hobby/.config /home/hobby/.cache /home/hobby/.local/share/keyrings /home/hobby/.icewm /run/user/1000
-    chown -R 1000:1000 /home/hobby /run/user/1000
-    chmod 0700 /run/user/1000
-    fc-cache -f
-    if [ -e /usr/lib/i386-linux-gnu/libGLX.so.0 ] && [ ! -e /usr/lib/i386-linux-gnu/libGLX.so ]; then
-      ln -sf libGLX.so.0 /usr/lib/i386-linux-gnu/libGLX.so
-    fi
-    # Legacy i386 sonames needed by older native 32-bit games (e.g. Tomb Raider
-    # 203160 links libidn.so.11, librtmp.so.0, liblber-2.4.so.2 and
-    # libldap_r-2.4.so.2, which trixie no longer ships). librtmp1:i386 is in the
-    # archive, so point librtmp.so.0 at its librtmp.so.1; the other three come
-    # from the last Ubuntu/Debian packages that shipped them.
-    if [ -e /usr/lib/i386-linux-gnu/librtmp.so.1 ] && [ ! -e /usr/lib/i386-linux-gnu/librtmp.so.0 ]; then
-      ln -sf librtmp.so.1 /usr/lib/i386-linux-gnu/librtmp.so.0
-    fi
-    compat_tmp=\$(mktemp -d)
-    for spec in \
-      "libidn.so.11 http://old-releases.ubuntu.com/ubuntu/pool/main/libi/libidn/libidn11_1.33-2.2ubuntu2_i386.deb http://archive.ubuntu.com/ubuntu/pool/main/libi/libidn/libidn11_1.33-2.2ubuntu2_i386.deb" \
-      "liblber-2.4.so.2 http://deb.debian.org/debian/pool/main/o/openldap/libldap-2.4-2_2.4.57+dfsg-3+deb11u1_i386.deb" \
-      "libldap_r-2.4.so.2 http://deb.debian.org/debian/pool/main/o/openldap/libldap-2.4-2_2.4.57+dfsg-3+deb11u1_i386.deb"; do
-      set -- \$spec
-      so=\$1
-      shift
-      if [ -e "/usr/lib/i386-linux-gnu/\$so" ]; then continue; fi
-      got=0
-      for u in "\$@"; do
-        if curl -fsSL --retry 2 -o "\$compat_tmp/p.deb" "\$u"; then
-          rm -rf "\$compat_tmp/x"; mkdir -p "\$compat_tmp/x"
-          dpkg-deb -x "\$compat_tmp/p.deb" "\$compat_tmp/x" || continue
-          for d in usr/lib/i386-linux-gnu lib/i386-linux-gnu; do
-            if [ -e "\$compat_tmp/x/\$d/\$so" ]; then
-              cp -aL "\$compat_tmp/x/\$d/\$so" /usr/lib/i386-linux-gnu/ && got=1 && break
-            fi
-          done
-          [ "\$got" = 1 ] && break
-        fi
-      done
-      [ "\$got" = 1 ] || echo "WARN: legacy i386 soname \$so not staged" >&2
-    done
-    rm -rf "\$compat_tmp"
-    test -e /lib/ld-linux.so.2
-    apt-get clean
-  "
+  /bin/bash -euo pipefail -c "$CHROOT_INSTALL_SCRIPT" _ "${ALL_PKGS[@]}"
 
 # Assert steam_latest.deb is NOT pre-installed
 if chroot "$ROOTFS" dpkg-query -W steam-launcher >/dev/null 2>&1; then

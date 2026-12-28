@@ -197,6 +197,14 @@ static constexpr uint32_t NVFW_HS_META_UCODE_ID_IDX  = 2U;
 
 /* GSP-RM ABI sizes, offsets, and table limits. */
 static constexpr uint32_t GSP_WPR_META_ABI_SIZE               = 256U;
+static constexpr uint32_t GSP_ARGS_R535_ABI_SIZE              = 80U;
+static constexpr uint32_t GSP_SYSINFO_R535_ABI_SIZE           = 664U;
+static constexpr uint32_t GSP_SYSINFO_R535_PASSTHRU_OFF       = 608U;
+static constexpr uint32_t GSP_STATIC_INFO_R535_ABI_SIZE       = 2168U;
+static constexpr uint32_t GSP_STATIC_INFO_R535_NAME_OFF       = 1820U;
+static constexpr uint32_t GSP_STATIC_INFO_R535_BAR1_PDE_OFF   = 2088U;
+static constexpr uint32_t GSP_STATIC_INFO_R535_BAR2_PDE_OFF   = 2096U;
+static constexpr uint32_t GSP_STATIC_INFO_R535_CLIENT_OFF     = 2152U;
 static constexpr uint32_t GSP_SYSINFO_R570_ABI_SIZE           = 928U;
 static constexpr uint32_t GSP_STATIC_INFO_R570_ABI_SIZE       = 1656U;
 static constexpr uint32_t GSP_STATIC_INFO_R570_BAR1_PDE_OFF   = 1536U;
@@ -433,6 +441,8 @@ struct gsp_args_r535 {
     uint64_t size;
   } profilerArgs;
 };
+_Static_assert(sizeof(struct gsp_args_r535) == GSP_ARGS_R535_ABI_SIZE,
+               "GSP_ARGUMENTS_CACHED r535 must be 80 bytes");
 
 struct gsp_args_r570 {
   struct {
@@ -452,6 +462,30 @@ struct gsp_args_r570 {
     uint64_t pa;
     uint64_t size;
   } profilerArgs;
+};
+
+struct nv_acpi_method_data_r535 {
+  uint8_t bValid;
+  struct {
+    uint32_t status;
+    uint32_t acpiIdListLen;
+    uint32_t acpiIdList[16];
+  } dod;
+  struct {
+    uint32_t status;
+    uint32_t jtCaps;
+    uint16_t jtRevId;
+    uint8_t  bSBIOSCaps;
+  } jt;
+  struct {
+    uint32_t tableLen;
+    struct { uint32_t a, b, c; } mode[16];
+    struct { uint32_t a, b, c; } part[16];
+  } mux;
+  struct {
+    uint32_t status;
+    uint32_t optimusCaps;
+  } caps;
 };
 
 struct nv_acpi_method_data {
@@ -521,12 +555,17 @@ struct gsp_system_info_r535 {
   uint8_t  upstreamAddressValid;
   struct nv_businfo FHBBusInfo;
   struct nv_businfo chipsetIDInfo;
-  struct nv_acpi_method_data acpiMethodData;
+  struct nv_acpi_method_data_r535 acpiMethodData;
   uint32_t hypervisorType;
   uint8_t  bIsPassthru;
   uint64_t sysTimerOffsetNs;
   struct nv_vf_info gspVFInfo;
 };
+_Static_assert(sizeof(struct gsp_system_info_r535) == GSP_SYSINFO_R535_ABI_SIZE,
+               "GspSystemInfo r535 must be 664 bytes");
+_Static_assert(__builtin_offsetof(struct gsp_system_info_r535, bIsPassthru) ==
+                   GSP_SYSINFO_R535_PASSTHRU_OFF,
+               "GspSystemInfo r535 bIsPassthru offset must be 608");
 
 /*
  * OpenRM 570.144 GspSystemInfo RPC payload (exact 928-byte wire ABI).
@@ -635,7 +674,7 @@ struct gsp_static_info_r535 {
     uint8_t  bClientRmAllocatedCtxBuffer;
   } sriovCaps;
   uint32_t sriovMaxGfid;
-  uint32_t engineCaps[3];
+  uint32_t engineCaps[2];
   uint32_t SM_info[9];
   uint8_t  poisonFuseEnabled;
   uint64_t fb_length;
@@ -644,8 +683,8 @@ struct gsp_static_info_r535 {
   uint32_t fb_ram_type;
   uint32_t fbp_mask;
   uint32_t l2_cache_size;
-  uint32_t gfxpBufferSize[8];
-  uint32_t gfxpBufferAlignment[8];
+  uint32_t gfxpBufferSize[5];
+  uint32_t gfxpBufferAlignment[5];
   char     gpuNameString[64];
   char     gpuShortNameString[64];
   uint16_t gpuNameString_Unicode[64];
@@ -670,6 +709,20 @@ struct gsp_static_info_r535 {
   uint8_t  bAtsSupported;
   uint8_t  bIsGpuUefi;
 };
+_Static_assert(sizeof(struct gsp_static_info_r535) == GSP_STATIC_INFO_R535_ABI_SIZE,
+               "GspStaticConfigInfo r535 must be 2168 bytes");
+_Static_assert(__builtin_offsetof(struct gsp_static_info_r535, gpuNameString) ==
+                   GSP_STATIC_INFO_R535_NAME_OFF,
+               "r535 gpuNameString offset must be 1820");
+_Static_assert(__builtin_offsetof(struct gsp_static_info_r535, bar1PdeBase) ==
+                   GSP_STATIC_INFO_R535_BAR1_PDE_OFF,
+               "r535 bar1PdeBase offset must be 2088");
+_Static_assert(__builtin_offsetof(struct gsp_static_info_r535, bar2PdeBase) ==
+                   GSP_STATIC_INFO_R535_BAR2_PDE_OFF,
+               "r535 bar2PdeBase offset must be 2096");
+_Static_assert(__builtin_offsetof(struct gsp_static_info_r535, hInternalClient) ==
+                   GSP_STATIC_INFO_R535_CLIENT_OFF,
+               "r535 hInternalClient offset must be 2152");
 
 struct gsp_static_info_r570 {
   uint8_t  grCapsBits[23];
@@ -1004,10 +1057,45 @@ static uint32_t path_append(char *dst, uint32_t pos, uint32_t cap, const char *s
   return pos;
 }
 
+static constexpr uint32_t NV_FW_S_IFMT  = 0170000U;
+static constexpr uint32_t NV_FW_S_IFREG = 0100000U;
+
+static int64_t fw_file_size(struct file *f) {
+  struct vfs_mount *m = f ? f->vfs_mnt : 0;
+  if (!m || !m->ops || !m->ops->fstat)
+    return NV_ERR_NODEV;
+  struct k_stat st;
+  memset(&st, 0, sizeof(st));
+  int rc = m->ops->fstat(m, f, &st);
+  if (rc < 0)
+    return rc;
+  if ((st.st_mode & NV_FW_S_IFMT) != NV_FW_S_IFREG || st.st_size <= 0)
+    return NV_ERR_INVAL;
+  return (int64_t)st.st_size;
+}
+
+static int fw_file_pread(struct file *f, void *buf, int size, int64_t off) {
+  struct vfs_mount *m = f ? f->vfs_mnt : 0;
+  if (!m || !m->ops || !m->ops->pread)
+    return NV_ERR_NODEV;
+  return m->ops->pread(m, f, buf, size, off);
+}
+
+static void fw_file_close(struct file *f) {
+  struct vfs_mount *m = f ? f->vfs_mnt : 0;
+  if (m && m->ops && m->ops->close)
+    (void)m->ops->close(m, f);
+}
+
+/*
+ * Open an NVIDIA GSP firmware blob via unified VFS so both dual-disk /EXT
+ * setups and single-disk ext4 root installs work transparently (including
+ * Debian 13 usrmerge /lib -> usr/lib and relative ../../ga102/gsp symlinks).
+ */
 static int open_fw_file(const char *stem, const char *ver, struct file *f_out,
                         uint64_t *size_out) {
   const char *chip = nv_fw_chip_dir();
-  static constexpr int PREFIX_COUNT = 3;
+  static constexpr int PREFIX_COUNT = 5;
   char path[VFS_PATH_MAX];
   for (int p = 0; p < PREFIX_COUNT; p++) {
     memset(f_out, 0, sizeof(*f_out));
@@ -1020,8 +1108,16 @@ static int open_fw_file(const char *stem, const char *ver, struct file *f_out,
       n = path_append(path, n, sizeof(path), "/EXT/fw/");
       n = path_append(path, n, sizeof(path), chip);
       n = path_append(path, n, sizeof(path), "/gsp/");
-    } else {
+    } else if (p == 2) {
       n = path_append(path, n, sizeof(path), "/EXT/fw/");
+    } else if (p == 3) {
+      n = path_append(path, n, sizeof(path), "/usr/lib/firmware/nvidia/");
+      n = path_append(path, n, sizeof(path), chip);
+      n = path_append(path, n, sizeof(path), "/gsp/");
+    } else {
+      n = path_append(path, n, sizeof(path), "/lib/firmware/nvidia/");
+      n = path_append(path, n, sizeof(path), chip);
+      n = path_append(path, n, sizeof(path), "/gsp/");
     }
     n = path_append(path, n, sizeof(path), stem);
     if (ver && *ver) {
@@ -1031,13 +1127,16 @@ static int open_fw_file(const char *stem, const char *ver, struct file *f_out,
     n = path_append(path, n, sizeof(path), ".bin");
     path[n] = '\0';
 
-    if (ext2v_open(path, 0, 0, f_out) == 0) {
-      int64_t sz = ext2v_size(f_out);
-      if (sz > 0) {
-        *size_out = (uint64_t)sz;
-        return 0;
+    if (vfs_open(path, 0, 0, f_out) == 0) {
+      struct vfs_mount *m = f_out->vfs_mnt;
+      if (m && m->ops && m->ops->pread) {
+        int64_t sz = fw_file_size(f_out);
+        if (sz > 0) {
+          *size_out = (uint64_t)sz;
+          return 0;
+        }
       }
-      ext2v_close(f_out);
+      fw_file_close(f_out);
     }
   }
   return NV_ERR_NOENT;
@@ -1051,12 +1150,12 @@ static int load_fw_dma_file(const char *stem, const char *ver,
   if (rc < 0)
     return rc;
   if (sz == 0 || sz > NV_FW_MAX_FILE_SIZE) {
-    ext2v_close(&f);
+    fw_file_close(&f);
     return NV_ERR_INVAL;
   }
   rc = nv_dma_alloc(out, (uint32_t)sz);
   if (rc < 0) {
-    ext2v_close(&f);
+    fw_file_close(&f);
     return rc;
   }
   uint64_t off = 0;
@@ -1064,21 +1163,22 @@ static int load_fw_dma_file(const char *stem, const char *ver,
     uint32_t want = (sz - off > (uint64_t)NV_FW_READ_CHUNK_SIZE)
                         ? NV_FW_READ_CHUNK_SIZE
                         : (uint32_t)(sz - off);
-    int r = ext2v_pread(&f, out->virt + off, (int)want, (int64_t)off);
+    int r = fw_file_pread(&f, out->virt + off, (int)want, (int64_t)off);
     if (r <= 0) {
       nv_dma_free(out);
-      ext2v_close(&f);
+      fw_file_close(&f);
       return NV_ERR_IO;
     }
     off += (uint64_t)r;
   }
-  ext2v_close(&f);
+  fw_file_close(&f);
   return 0;
 }
 
 /*
- * Stream the GSP firmware ELF directly from /EXT into a 3-level radix3 page tree
- * expected by SEC2 booter_load (GspFwWprMeta.sysmemAddrOfRadix3Elf):
+ * Stream the GSP firmware ELF directly from VFS (/EXT or rootfs /usr/lib/firmware)
+ * into a 3-level radix3 page tree expected by SEC2 booter_load
+ * (GspFwWprMeta.sysmemAddrOfRadix3Elf):
  *   g_rx3_lvl0 (1 page) -> single 64-bit PA pointing to g_rx3_lvl1
  *   g_rx3_lvl1 (1 page) -> up to 512 64-bit PAs pointing to g_rx3_lvl2 pages
  *   g_rx3_lvl2 (N pages) -> 64-bit PAs of scattered 4 KiB frames holding .fwimage
@@ -1093,9 +1193,13 @@ static int load_gsp_elf_radix3(const char *ver, uint64_t *fw_size_out) {
   if (rc < 0)
     return rc;
 
+  uart_puts("[NV] GSP fw: ");
+  uart_puts(f.path);
+  uart_puts("\n");
+
   struct elf64_ehdr_nv ehdr;
-  if (ext2v_pread(&f, &ehdr, sizeof(ehdr), 0) != (int)sizeof(ehdr)) {
-    ext2v_close(&f);
+  if (fw_file_pread(&f, &ehdr, sizeof(ehdr), 0) != (int)sizeof(ehdr)) {
+    fw_file_close(&f);
     return NV_ERR_IO;
   }
   if (ehdr.e_ident[NV_ELF_EI_MAG0] != NV_ELF_MAG0 ||
@@ -1104,20 +1208,20 @@ static int load_gsp_elf_radix3(const char *ver, uint64_t *fw_size_out) {
       ehdr.e_ident[NV_ELF_EI_MAG3] != NV_ELF_MAG3 ||
       ehdr.e_ident[NV_ELF_EI_CLASS] != NV_ELF_CLASS_64 ||
       ehdr.e_shnum == 0 || ehdr.e_shstrndx >= ehdr.e_shnum) {
-    ext2v_close(&f);
+    fw_file_close(&f);
     return NV_ERR_INVAL;
   }
 
   uint32_t shtab_sz = (uint32_t)ehdr.e_shnum * (uint32_t)sizeof(struct elf64_shdr_nv);
   struct nv_dma_buf sh_buf;
   if (nv_dma_alloc(&sh_buf, shtab_sz) < 0) {
-    ext2v_close(&f);
+    fw_file_close(&f);
     return NV_ERR_NOMEM;
   }
-  if (ext2v_pread(&f, sh_buf.virt, (int)shtab_sz, (int64_t)ehdr.e_shoff) !=
+  if (fw_file_pread(&f, sh_buf.virt, (int)shtab_sz, (int64_t)ehdr.e_shoff) !=
       (int)shtab_sz) {
     nv_dma_free(&sh_buf);
-    ext2v_close(&f);
+    fw_file_close(&f);
     return NV_ERR_IO;
   }
 
@@ -1125,21 +1229,21 @@ static int load_gsp_elf_radix3(const char *ver, uint64_t *fw_size_out) {
   const struct elf64_shdr_nv *str_sh = &shdrs[ehdr.e_shstrndx];
   if (str_sh->sh_size == 0 || str_sh->sh_size > NV_ELF_SHSTRTAB_MAX_SIZE) {
     nv_dma_free(&sh_buf);
-    ext2v_close(&f);
+    fw_file_close(&f);
     return NV_ERR_INVAL;
   }
 
   struct nv_dma_buf str_buf;
   if (nv_dma_alloc(&str_buf, (uint32_t)str_sh->sh_size + 1U) < 0) {
     nv_dma_free(&sh_buf);
-    ext2v_close(&f);
+    fw_file_close(&f);
     return NV_ERR_NOMEM;
   }
-  if (ext2v_pread(&f, str_buf.virt, (int)str_sh->sh_size,
-                  (int64_t)str_sh->sh_offset) != (int)str_sh->sh_size) {
+  if (fw_file_pread(&f, str_buf.virt, (int)str_sh->sh_size,
+                    (int64_t)str_sh->sh_offset) != (int)str_sh->sh_size) {
     nv_dma_free(&str_buf);
     nv_dma_free(&sh_buf);
-    ext2v_close(&f);
+    fw_file_close(&f);
     return NV_ERR_IO;
   }
 
@@ -1172,19 +1276,19 @@ static int load_gsp_elf_radix3(const char *ver, uint64_t *fw_size_out) {
     uart_puts("[NV] FAIL: ELF missing .fwimage or ");
     uart_puts(want_sig);
     uart_puts("\n");
-    ext2v_close(&f);
+    fw_file_close(&f);
     return NV_ERR_INVAL;
   }
 
   /* Read .fwsignature_ad10x into a 256 B-aligned DMA buffer. */
   uint32_t sig_alloc = ((uint32_t)sig_sz + NV_DMA_256B_MASK) & ~NV_DMA_256B_MASK;
   if (nv_dma_alloc(&g_sig_buf, sig_alloc) < 0) {
-    ext2v_close(&f);
+    fw_file_close(&f);
     return NV_ERR_NOMEM;
   }
-  if (ext2v_pread(&f, g_sig_buf.virt, (int)sig_sz, (int64_t)sig_off) !=
+  if (fw_file_pread(&f, g_sig_buf.virt, (int)sig_sz, (int64_t)sig_off) !=
       (int)sig_sz) {
-    ext2v_close(&f);
+    fw_file_close(&f);
     return NV_ERR_IO;
   }
   g_sig_buf.size = sig_alloc;
@@ -1192,7 +1296,7 @@ static int load_gsp_elf_radix3(const char *ver, uint64_t *fw_size_out) {
   /* Stream .fwimage page by page into individual 4 KiB frames + radix3 lvl2/1/0. */
   uint32_t npages = (uint32_t)((img_sz + (uint64_t)NV_PAGE_MASK) / (uint64_t)NV_PAGE_SIZE);
   if (npages > RADIX3_MAX_LEAF_PAGES) {
-    ext2v_close(&f);
+    fw_file_close(&f);
     return NV_ERR_INVAL;
   }
 
@@ -1200,14 +1304,14 @@ static int load_gsp_elf_radix3(const char *ver, uint64_t *fw_size_out) {
   if (nv_dma_alloc(&g_rx3_lvl0, NV_PAGE_SIZE) < 0 ||
       nv_dma_alloc(&g_rx3_lvl1, NV_PAGE_SIZE) < 0 ||
       nv_dma_alloc(&g_rx3_lvl2, lvl2_sz) < 0) {
-    ext2v_close(&f);
+    fw_file_close(&f);
     return NV_ERR_NOMEM;
   }
 
   g_fw_page_tbl_pages = (npages * NV_PTE_SIZE + NV_PAGE_MASK) / NV_PAGE_SIZE;
   uint64_t pa_tbl_phys = frame_alloc_contig((int)g_fw_page_tbl_pages);
   if (!pa_tbl_phys) {
-    ext2v_close(&f);
+    fw_file_close(&f);
     return NV_ERR_NOMEM;
   }
   g_fw_page_phys = (uint64_t *)phys_to_virt(pa_tbl_phys);
@@ -1223,7 +1327,7 @@ static int load_gsp_elf_radix3(const char *ver, uint64_t *fw_size_out) {
   for (uint32_t i = 0; i < npages; i++) {
     uint64_t pa = frame_alloc();
     if (!pa) {
-      ext2v_close(&f);
+      fw_file_close(&f);
       return NV_ERR_NOMEM;
     }
     g_fw_page_phys[g_fw_page_cnt++] = pa;
@@ -1233,14 +1337,14 @@ static int load_gsp_elf_radix3(const char *ver, uint64_t *fw_size_out) {
     uint32_t want = (rem > (uint64_t)NV_PAGE_SIZE) ? NV_PAGE_SIZE : (uint32_t)rem;
     if (want < NV_PAGE_SIZE)
       memset(dst, 0, NV_PAGE_SIZE);
-    if (ext2v_pread(&f, dst, (int)want, (int64_t)foff) != (int)want) {
-      ext2v_close(&f);
+    if (fw_file_pread(&f, dst, (int)want, (int64_t)foff) != (int)want) {
+      fw_file_close(&f);
       return NV_ERR_IO;
     }
     lvl2_ptes[i] = pa;
   }
 
-  ext2v_close(&f);
+  fw_file_close(&f);
   *fw_size_out = img_sz;
   return 0;
 }
@@ -2432,8 +2536,8 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
   memset(&fmc_auth, 0, sizeof(fmc_auth));
   __atomic_store_n(&g_gsp_unloaded, 0, __ATOMIC_RELEASE);
 
-  if (!ext2v_mounted()) {
-    uart_puts("[NV] FAIL: /EXT not mounted, cannot load GSP firmware\n");
+  if (!ext2v_mounted() && !ext2v_root_mount()) {
+    uart_puts("[NV] FAIL: neither /EXT nor root ext4 mounted, cannot load GSP firmware\n");
     return NV_ERR_NODEV;
   }
 
@@ -2470,7 +2574,7 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
       }
     }
     if (!chosen_ver) {
-      uart_puts("[NV] FAIL: missing fmc firmware under /EXT/fw/nvidia/");
+      uart_puts("[NV] FAIL: missing fmc firmware under /EXT/fw/ or /usr/lib/firmware/nvidia/");
       uart_puts(nv_fw_chip_dir());
       uart_puts("/gsp/\n");
       return NV_ERR_NOENT;
@@ -2488,7 +2592,9 @@ int nv_gsp_init(struct nv_vbios_info *vbios) {
       }
     }
     if (!chosen_ver) {
-      uart_puts("[NV] FAIL: missing booter_load firmware under /EXT/fw/\n");
+      uart_puts("[NV] FAIL: missing booter_load firmware under /EXT/fw/ or /usr/lib/firmware/nvidia/");
+      uart_puts(nv_fw_chip_dir());
+      uart_puts("/gsp/\n");
       return NV_ERR_NOENT;
     }
   }

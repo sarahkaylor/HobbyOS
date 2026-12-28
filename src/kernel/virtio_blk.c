@@ -189,6 +189,15 @@ static void blk_test_abort_apply(int armed, const uint8_t *pre) {
   if (blk_test_abort_mode == 1)
     blk_test_abort_left--;
 }
+
+static int blk_test_abort_overlaps(uint64_t sector, uint32_t count) {
+  if (!blk_test_abort_mode)
+    return 0;
+  if (blk_test_abort_mode != 2 && blk_test_abort_left <= 0)
+    return 0;
+  return blk_test_abort_sector >= sector &&
+         blk_test_abort_sector < sector + (uint64_t)count;
+}
 #endif
 
 /* L67: defined below; the health hook above the wait path uses them. */
@@ -408,6 +417,7 @@ static uint8_t id_ns[4096] __attribute__((aligned(4096)));
 static uint32_t nvme_mdts = 0xFF; /* Identify Controller MDTS (0xFF: not read) */
 static uint32_t nvme_ctrl_nn = 1; /* Identify Controller NN */
 static char nvme_ctrl_model[48] = "QEMU_NVMe_Ctrl";
+static uint32_t nvme_big_max_pages = 0; /* 0: not configured yet */
 
 static uint16_t nvme_identify_ns(uint32_t nsid, uint8_t *buf) {
   for (int i = 0; i < 4096; i++)
@@ -680,6 +690,7 @@ static int nvme_reinit(void) {
      them before the caller's transfer is re-issued. */
   if (nvme_ns_validate(blk_resets <= 8) != 0)
     continue;
+  nvme_big_max_pages = 0;
 
   /* (2) settle check: the host reset can complete just after our enable and
      free the queues we have only now created.  Give it a few ms and confirm
@@ -2312,70 +2323,157 @@ static int blk_token_try_acquire(uint32_t timeout_ms) {
   return 1;
 }
 
-static int nvme_ns1_read_internal(uint64_t sector, void* buf, uint32_t count) {
-  if (count == 0) count = 1;
-  blk_token_acquire();
-  int res = 0;
-  for (uint32_t i = 0; i < count; i++) {
+/* Primary-controller multi-block NVMe engine (shared by namespace 1 and
+ * namespace 2 under the single blk_token). Transfers > 8 sectors use a
+ * physically contiguous static .bss bounce region (512 KiB) and PRP list
+ * (4 KiB), bounded by the controller's MDTS and CAP.MPSMIN. Keeping the
+ * bounce region in .bss avoids frame_alloc() side effects during early boot,
+ * OOM swap-out, and unit-test pool invariants. Transfers <= 8 sectors stay
+ * in bounce_buf[4096] (PRP1 only). */
+#define NVME_BIG_MAX_PAGES 128u /* 512 KiB: QEMU default MDTS (7) at 4 KiB */
+static uint8_t nvme_big_bounce[NVME_BIG_MAX_PAGES * 4096u] __attribute__((aligned(4096)));
+static uint64_t nvme_big_prpl[512] __attribute__((aligned(4096)));
+static int nvme_big_logged = 0;
+static uint64_t ns1_cmds, ns1_secs;
+static uint32_t ns1_max_secs;
+static uint64_t ns2_cmds, ns2_secs;
+static uint32_t ns2_max_secs;
+
+static void nvme_big_setup_locked(void) {
+  if (nvme_big_max_pages) return;
+  uint32_t lim = NVME_BIG_MAX_PAGES;
+  if (nvme_id.mpsmin != 0) {
+    /* PRP-list entries advance by 4 KiB; fall back to 1 page if MPS > 4 KiB. */
+    lim = 1u;
+  } else if (nvme_mdts != 0xFF && nvme_mdts != 0) {
+    uint32_t m = nvme_mdts > 16u ? 0x10000u : (1u << nvme_mdts);
+    if (m < lim) lim = m;
+  }
+  if (lim < 1u) lim = 1u;
+  if (lim > 1u) {
+    uint64_t base_pa = kimg_pa(&nvme_big_bounce[0]);
+    for (uint32_t i = 1u; i < lim; i++)
+      nvme_big_prpl[i - 1u] = base_pa + (uint64_t)i * 4096u;
+  }
+  nvme_big_max_pages = lim;
+  if (!nvme_big_logged) {
+    nvme_big_logged = 1;
+    uart_puts("[BLKD] nvme multi-block commands: up to ");
+    print_int((int)(lim * 8u));
+    uart_puts(" sectors (mdts=");
+    print_int((int)nvme_mdts);
+    uart_puts(")\n");
+  }
+}
+
+/* One NVMe I/O command on `nsid`: `nsec` sectors at `lba`, data in either
+ * bounce_buf (use_big == 0, nsec <= 8) or nvme_big_bounce (use_big == 1,
+ * nsec <= nvme_big_max_pages * 8). Caller holds blk_token. Enforces M6/L69
+ * epoch discipline: a completion overlapping a controller reset is re-issued
+ * once; a second epoch move fails the transfer instead of returning stale
+ * bytes or a silent write hole. */
+static int nvme_cmd_locked(uint32_t nsid, uint64_t lba, uint32_t nsec, int wr,
+                           int use_big) {
+  struct nvme_cmd cmd = {0};
+  cmd.opcode = wr ? 0x01 : 0x02;
+  cmd.nsid = nsid;
+  cmd.cid = next_io_cid();
+  if (use_big) {
+    uint32_t pages = (nsec * 512u + 4095u) / 4096u;
+    uint64_t base_pa = kimg_pa(&nvme_big_bounce[0]);
+    cmd.prp1 = base_pa;
+    if (pages == 2u)
+      cmd.prp2 = base_pa + 4096u;
+    else if (pages > 2u)
+      cmd.prp2 = kimg_pa(&nvme_big_prpl[0]);
+  } else {
+    cmd.prp1 = kimg_pa(&bounce_buf[0]);
+  }
+  cmd.cdw10 = (uint32_t)lba;
+  cmd.cdw11 = (uint32_t)(lba >> 32);
+  cmd.cdw12 = nsec - 1u;
+
+  uint64_t ep0 = blk_dev_epoch;
+  if (!nvme_ready_now()) {
+    nvme_reinit();
+    ep0 = blk_dev_epoch;
+    blk_prerepair++;
+  }
+  uint16_t status = submit_io_cmd(&cmd);
+  if (status == 0 && !nvme_ready_now())
+    __atomic_add_fetch(&blk_dev_epoch, 1, __ATOMIC_SEQ_CST);
+  if (status == 0 && blk_dev_epoch != ep0) {
+    /* Payload is still in the bounce region: re-issue once under a fresh cid. */
+    ep0 = blk_dev_epoch;
+    cmd.cid = next_io_cid();
+    status = submit_io_cmd(&cmd);
+    blk_untrusted++;
+    if (nsid == 1u && !wr &&
+        (blk_untrusted_rows < 12u || (blk_untrusted & 0x3Fu) == 0)) {
+      blk_untrusted_rows++;
+      uart_puts("[BLKQ] untrusted completion re-read lba=");
+      uart_print_hex(lba);
+      uart_puts(" n=");
+      print_int((int)blk_untrusted);
+      uart_puts(" status=");
+      uart_print_hex(status);
+      uart_puts("\n");
+    }
+    if (status == 0 && blk_dev_epoch != ep0)
+      status = 0x7FFF;
+  }
+  if (nsid == 2u) {
+    ns2_cmds++;
+    ns2_secs += nsec;
+    if (nsec > ns2_max_secs) ns2_max_secs = nsec;
+  } else if (nsid == 1u) {
+    ns1_cmds++;
+    ns1_secs += nsec;
+    if (nsec > ns1_max_secs) ns1_max_secs = nsec;
+  }
+  return status == 0 ? 0 : -1;
+}
+
+#ifdef KERNEL_MODE_UNIT_TEST
+/* M6/L69 unit-test abort-seam fallback for ns1 reads: executes `n` sectors
+ * one 512-byte command at a time in bounce_buf[0..511] so virtio_blk_test_abort
+ * snapshots/restores the exact pre-command bounce sector. Caller holds token. */
+static int nvme_ns1_read_abort_locked(uint64_t sector, void *const *bufs,
+                                      uint32_t each, uint32_t *bi_io,
+                                      uint32_t *boff_io, uint32_t n) {
+  uint32_t bi = *bi_io;
+  uint32_t boff = *boff_io;
+  for (uint32_t i = 0; i < n; i++) {
     struct nvme_cmd cmd = {0};
-    cmd.opcode = 0x02; // Read
-    cmd.nsid = 1;      // Namespace 1
+    cmd.opcode = 0x02;
+    cmd.nsid = 1u;
     cmd.cid = next_io_cid();
     cmd.prp1 = kimg_pa(&bounce_buf[0]);
     cmd.cdw10 = (uint32_t)(sector + i);
     cmd.cdw11 = (uint32_t)((sector + i) >> 32);
-    cmd.cdw12 = 0; // 1 block (0)
+    cmd.cdw12 = 0;
 
-#ifdef KERNEL_MODE_UNIT_TEST
-    /* M6/L69 test seam: reproduce QEMU's aborted transfer exactly — the
-       command completes with SUCCESS and no DMA, so the bounce buffer still
-       holds the previous command's sector, and the device generation moves
-       (that is how a reset announces itself).  `mode` 1 aborts `times` reads
-       of `sector`; mode 2 aborts every read of it (the driver must then fail
-       the read instead of returning stale bytes). */
     uint8_t pre_bounce[512];
     int abort_this = blk_test_abort_armed(sector + i, pre_bounce);
-#endif
 
-    /* M6/L69: NEVER HAND OUT BYTES FROM A TRANSFER THAT OVERLAPPED A DEVICE
-     * EVENT.  An aborted AIO can complete with status 0 and no DMA at all, so
-     * `status == 0` is not proof that `bounce_buf` was written: the buffer
-     * then holds the previous command's sector (often zeros, because a fresh
-     * frame from the allocator is virgin memory).  The epoch is bumped by
-     * every detection and every repair; a change across this submit means the
-     * completion is not evidence, so re-issue the sector once against the
-     * repaired device and only then copy out.  A second change is a hard I/O
-     * error — never stale data. */
     uint64_t ep0 = blk_dev_epoch;
-    /* Pre-submit: a reset that landed between two commands leaves the
-       controller disabled; repair with NOTHING in flight before submitting. */
     if (!nvme_ready_now()) {
       nvme_reinit();
       ep0 = blk_dev_epoch;
       blk_prerepair++;
     }
     uint16_t status = submit_io_cmd(&cmd);
-    /* Post-completion: a reset that landed DURING the command makes even a
-       SUCCESS status meaningless (aborted AIO, no DMA, previous sector's
-       bytes).  Learn about it now rather than at the next command's 20 ms
-       poll, and let the re-issue path below discard this completion. */
     if (status == 0 && !nvme_ready_now())
       __atomic_add_fetch(&blk_dev_epoch, 1, __ATOMIC_SEQ_CST);
-#ifdef KERNEL_MODE_UNIT_TEST
     blk_test_abort_apply(abort_this, pre_bounce);
-#endif
     if (status == 0 && blk_dev_epoch != ep0) {
       ep0 = blk_dev_epoch;
       cmd.cid = next_io_cid();
-#ifdef KERNEL_MODE_UNIT_TEST
       abort_this = blk_test_abort_armed(sector + i, pre_bounce);
-#endif
       status = submit_io_cmd(&cmd);
-#ifdef KERNEL_MODE_UNIT_TEST
       blk_test_abort_apply(abort_this, pre_bounce);
-#endif
       blk_untrusted++;
-      if (blk_untrusted_rows < 12 || (blk_untrusted & 0x3F) == 0) {
+      if (blk_untrusted_rows < 12u || (blk_untrusted & 0x3Fu) == 0) {
         blk_untrusted_rows++;
         uart_puts("[BLKQ] untrusted completion re-read lba=");
         uart_print_hex(sector + i);
@@ -2386,22 +2484,119 @@ static int nvme_ns1_read_internal(uint64_t sector, void* buf, uint32_t count) {
         uart_puts("\n");
       }
       if (status == 0 && blk_dev_epoch != ep0)
-        status = 0x7FFF; /* the device moved again: do not trust the bytes */
+        status = 0x7FFF;
     }
-    if (status != 0) {
+    if (status != 0)
+      return -1;
+    memcpy((uint8_t *)bufs[bi] + (uint64_t)boff * 512u,
+           (const void *)&bounce_buf[0], 512u);
+    boff++;
+    if (boff == each) {
+      boff = 0;
+      bi++;
+    }
+  }
+  *bi_io = bi;
+  *boff_io = boff;
+  return 0;
+}
+#endif
+
+/* Vectored primary-controller NVMe transfer on namespace `nsid`: `nbuf`
+ * buffers of `each` sectors each, starting at `sector`. */
+static int nvme_rw_vec_ns(uint32_t nsid, uint64_t nsze, uint64_t sector,
+                          void *const *bufs, uint32_t nbuf, uint32_t each,
+                          int wr) {
+  if (!nsze || !bufs || nbuf == 0 || each == 0) return -1;
+  uint64_t total = (uint64_t)nbuf * (uint64_t)each;
+  if (total / (uint64_t)each != (uint64_t)nbuf) return -1;
+  if (sector >= nsze || total > nsze - sector) return -1;
+  for (uint32_t i = 0; i < nbuf; i++) {
+    if (!bufs[i]) return -1;
+  }
+
+  blk_token_acquire();
+  int res = 0;
+  uint32_t bi = 0, boff = 0;
+  while (total > 0) {
+    /* Re-check every iteration: nvme_reinit() inside nvme_cmd_locked() or
+     * submit_io_cmd() resets nvme_big_max_pages to 0, so cap/n/use_big/bb
+     * must always be derived from a freshly configured nvme_big_max_pages. */
+    nvme_big_setup_locked();
+    uint32_t cap = (nvme_big_max_pages > 1u) ? (nvme_big_max_pages * 8u) : 8u;
+    uint32_t n = total > (uint64_t)cap ? cap : (uint32_t)total;
+#ifdef KERNEL_MODE_UNIT_TEST
+    if (nsid == 1u && !wr && blk_test_abort_overlaps(sector, n)) {
+      if (nvme_ns1_read_abort_locked(sector, bufs, each, &bi, &boff, n) != 0) {
+        res = -1;
+        break;
+      }
+      sector += n;
+      total -= n;
+      {
+        extern volatile uint64_t cpu_heartbeat_ms[];
+        cpu_heartbeat_ms[get_cpuid()] = timer_get_ms();
+      }
+      continue;
+    }
+#endif
+    int use_big = (n > 8u && nvme_big_max_pages > 1u);
+    uint8_t *bb = use_big ? &nvme_big_bounce[0] : (uint8_t *)&bounce_buf[0];
+    uint32_t sbi = bi, sboff = boff;
+    if (wr) {
+      for (uint32_t done = 0; done < n;) {
+        uint32_t take = each - sboff;
+        if (take > n - done) take = n - done;
+        memcpy(bb + (uint64_t)done * 512u,
+               (const uint8_t *)bufs[sbi] + (uint64_t)sboff * 512u,
+               (size_t)take * 512u);
+        done += take;
+        sboff += take;
+        if (sboff == each) {
+          sboff = 0;
+          sbi++;
+        }
+      }
+    }
+    if (nvme_cmd_locked(nsid, sector, n, wr, use_big) != 0) {
       res = -1;
       break;
     }
-    memcpy((uint8_t*)buf + (i * 512), (const void*)&bounce_buf[0], 512);
-  }
-  /* L9 liveness: bound the IRQ-off refresh gap to ONE device request; this
-     core is provably alive right after a completed transfer. */
-  {
-    extern volatile uint64_t cpu_heartbeat_ms[];
-    cpu_heartbeat_ms[get_cpuid()] = timer_get_ms();
+    if (!wr) {
+      sbi = bi;
+      sboff = boff;
+      for (uint32_t done = 0; done < n;) {
+        uint32_t take = each - sboff;
+        if (take > n - done) take = n - done;
+        memcpy((uint8_t *)bufs[sbi] + (uint64_t)sboff * 512u,
+               bb + (uint64_t)done * 512u, (size_t)take * 512u);
+        done += take;
+        sboff += take;
+        if (sboff == each) {
+          sboff = 0;
+          sbi++;
+        }
+      }
+    }
+    bi = sbi;
+    boff = sboff;
+    sector += n;
+    total -= n;
+    /* L9 liveness: this core is provably alive after a completed command. */
+    {
+      extern volatile uint64_t cpu_heartbeat_ms[];
+      cpu_heartbeat_ms[get_cpuid()] = timer_get_ms();
+    }
   }
   blk_token_release();
   return res;
+}
+
+static int nvme_ns1_read_internal(uint64_t sector, void* buf, uint32_t count) {
+  if (count == 0) count = 1;
+  void *b[1] = {buf};
+  return nvme_rw_vec_ns(1u, nvme_id.valid ? nvme_id.nsze : 0u, sector, b, 1u,
+                        count, 0);
 }
 
 int virtio_blk_read_raw(uint64_t sector, void* buf, uint32_t count) {
@@ -2418,48 +2613,10 @@ int x64_nvme_blk_read_ns1(void *ctx, uint64_t sector, void *buf, uint32_t count)
 
 static int nvme_ns1_write_internal(uint64_t sector, const void* buf, uint32_t count) {
   if (count == 0) count = 1;
-  blk_token_acquire();
-  int res = 0;
-  for (uint32_t i = 0; i < count; i++) {
-    memcpy((void*)&bounce_buf[0], (const uint8_t*)buf + (i * 512), 512);
-    struct nvme_cmd cmd = {0};
-    cmd.opcode = 0x01; // Write
-    cmd.nsid = 1;      // Namespace 1
-    cmd.cid = next_io_cid();
-    cmd.prp1 = kimg_pa(&bounce_buf[0]);
-    cmd.cdw10 = (uint32_t)(sector + i);
-    cmd.cdw11 = (uint32_t)((sector + i) >> 32);
-    cmd.cdw12 = 0; // 1 block (0)
-
-    /* M6/L69: same rule as reads (see nvme_ready_now).  A write that was
-       aborted by a reset is counted as landed, which is how Player.log grew
-       NUL holes whose sector read back all zeros (`[FATW] ZERORD`). */
-    uint64_t ep0 = blk_dev_epoch;
-    if (!nvme_ready_now()) {
-      nvme_reinit();
-      ep0 = blk_dev_epoch;
-      blk_prerepair++;
-    }
-    uint16_t status = submit_io_cmd(&cmd);
-    if (status == 0 && !nvme_ready_now())
-      __atomic_add_fetch(&blk_dev_epoch, 1, __ATOMIC_SEQ_CST);
-    if (status == 0 && blk_dev_epoch != ep0) {
-      /* The write may not have landed (aborted AIO).  Re-issue it once; a
-         second event is a hard error, never a silent hole. */
-      ep0 = blk_dev_epoch;
-      cmd.cid = next_io_cid();
-      status = submit_io_cmd(&cmd);
-      blk_untrusted++;
-      if (status == 0 && blk_dev_epoch != ep0)
-        status = 0x7FFF;
-    }
-    if (status != 0) {
-      res = -1;
-      break;
-    }
-  }
-  blk_token_release();
-  return res;
+  void *b[1];
+  memcpy(&b[0], &buf, sizeof b); /* drop const: a write only reads it */
+  return nvme_rw_vec_ns(1u, nvme_id.valid ? nvme_id.nsze : 0u, sector, b, 1u,
+                        count, 1);
 }
 
 int virtio_blk_write_raw(uint64_t sector, const void* buf, uint32_t count) {
@@ -2553,165 +2710,11 @@ static void nvme_ns2_probe(void) {
 int blk_data_present(void) { return ns2_nsze != 0; }
 uint64_t blk_data_sectors(void) { return ns2_nsze; }
 
-/* cp/ext2w: multi-block commands.  A transfer of up to NS2_MAX_PAGES pages
- * goes through one physically contiguous bounce region (allocated at the
- * first data-disk transfer) with a PRP list, so a run of blocks is one NVMe
- * command instead of one per 4 KiB.  The bounce copy keeps the namespace-1
- * discipline (the device only ever DMAs into driver-owned memory, and the
- * M6/L69 re-issue rule needs the caller's bytes intact for a second try).
- * Bounded by the controller's MDTS; without the region the old 8-sector
- * path through bounce_buf is used. */
-#define NS2_MAX_PAGES 128u /* 512 KiB: QEMU's default MDTS (7) with 4 KiB pages */
-static uint64_t ns2_bounce_pa;   /* physically contiguous, NS2_MAX_PAGES pages */
-static uint8_t *ns2_bounce;
-static uint64_t ns2_prpl_pa;     /* one page of PRP entries */
-static uint64_t *ns2_prpl;
-static uint32_t ns2_max_pages = 0; /* 0: not set up yet; 1: fallback */
-static uint64_t ns2_cmds, ns2_secs;
-static uint32_t ns2_max_secs;
-
-static void ns2_setup_locked(void) {
-  if (ns2_max_pages) return;
-  ns2_max_pages = 1;
-  uint32_t lim = NS2_MAX_PAGES;
-  if (nvme_mdts != 0xFF && nvme_mdts != 0) {
-    uint32_t m = nvme_mdts > 16 ? 0x10000u : (1u << nvme_mdts);
-    /* MDTS counts CAP.MPSMIN pages; this driver programs MPS = MPSMIN = 4 KiB */
-    if (nvme_id.mpsmin == 0 && m < lim) lim = m;
-  }
-  if (lim < 2) return;
-  uint64_t pl = frame_alloc();
-  uint64_t b = frame_alloc_contig((int)lim);
-  if (!pl || !b) {
-    if (pl) frame_free(pl);
-    if (b)
-      for (uint32_t i = 0; i < lim; i++) frame_free(b + (uint64_t)i * 4096u);
-    uart_puts("[BLKD] ns2 multi-block bounce unavailable: 8-sector commands\n");
-    return;
-  }
-  ns2_prpl_pa = pl;
-  ns2_prpl = (uint64_t *)phys_to_virt(pl);
-  ns2_bounce_pa = b;
-  ns2_bounce = (uint8_t *)phys_to_virt(b);
-  for (uint32_t i = 1; i < lim; i++) ns2_prpl[i - 1] = b + (uint64_t)i * 4096u;
-  ns2_max_pages = lim;
-  uart_puts("[BLKD] ns2 multi-block commands: up to ");
-  print_int((int)(lim * 8));
-  uart_puts(" sectors (mdts=");
-  print_int((int)nvme_mdts);
-  uart_puts(")\n");
-}
-
-/* One command: `nsec` sectors at `lba`, data in `dbuf` (bounce_buf: <= 8
-   sectors, or the ns2 bounce region: <= ns2_max_pages * 8).  The caller has
-   copied the payload in (write) and copies it out (read).  Caller holds the
-   token.  Same epoch discipline as namespace 1: a completion that overlapped
-   a device event is re-issued once; a second event is an error. */
-static int ns2_cmd_locked(uint64_t lba, uint32_t nsec, int wr, int big) {
-  struct nvme_cmd cmd = {0};
-  cmd.opcode = wr ? 0x01 : 0x02;
-  cmd.nsid = 2;
-  cmd.cid = next_io_cid();
-  uint32_t pages = (nsec * 512u + 4095u) / 4096u;
-  if (big) {
-    cmd.prp1 = ns2_bounce_pa;
-    if (pages == 2)
-      cmd.prp2 = ns2_bounce_pa + 4096u;
-    else if (pages > 2)
-      cmd.prp2 = ns2_prpl_pa;
-  } else {
-    cmd.prp1 = kimg_pa(&bounce_buf[0]);
-  }
-  cmd.cdw10 = (uint32_t)lba;
-  cmd.cdw11 = (uint32_t)(lba >> 32);
-  cmd.cdw12 = nsec - 1;
-  uint64_t ep0 = blk_dev_epoch;
-  if (!nvme_ready_now()) {
-    nvme_reinit();
-    ep0 = blk_dev_epoch;
-    blk_prerepair++;
-  }
-  uint16_t status = submit_io_cmd(&cmd);
-  if (status == 0 && !nvme_ready_now())
-    __atomic_add_fetch(&blk_dev_epoch, 1, __ATOMIC_SEQ_CST);
-  if (status == 0 && blk_dev_epoch != ep0) {
-    /* the payload is still in the bounce memory: re-issue as is */
-    ep0 = blk_dev_epoch;
-    cmd.cid = next_io_cid();
-    status = submit_io_cmd(&cmd);
-    blk_untrusted++;
-    if (status == 0 && blk_dev_epoch != ep0)
-      status = 0x7FFF;
-  }
-  ns2_cmds++;
-  ns2_secs += nsec;
-  if (nsec > ns2_max_secs) ns2_max_secs = nsec;
-  return status == 0 ? 0 : -1;
-}
-
-/* Vectored transfer: buffer i holds `each` sectors (each * 512 bytes). */
+/* Vectored transfer on namespace 2: shares the primary-controller multi-block
+ * PRP-list engine (nvme_rw_vec_ns) with namespace 1. */
 static int ns2_rw_vec(uint64_t sector, void *const *bufs, uint32_t nbuf,
                       uint32_t each, int wr) {
-  if (!ns2_nsze || nbuf == 0 || each == 0) return -1;
-  uint64_t total = (uint64_t)nbuf * each;
-  if (sector >= ns2_nsze || total > ns2_nsze - sector) return -1;
-  blk_token_acquire();
-  ns2_setup_locked();
-  int big = ns2_max_pages > 1;
-  uint32_t cap = big ? ns2_max_pages * 8u : 8u; /* sectors per command */
-  uint8_t *bb = big ? ns2_bounce : (uint8_t *)&bounce_buf[0];
-  int res = 0;
-  uint32_t bi = 0, boff = 0; /* position: buffer index, sector within it */
-  while (total > 0) {
-    uint32_t n = total > cap ? cap : (uint32_t)total;
-    /* walk the buffers for this command's n sectors */
-    uint32_t sbi = bi, sboff = boff;
-    if (wr) {
-      for (uint32_t done = 0; done < n;) {
-        uint32_t take = each - sboff;
-        if (take > n - done) take = n - done;
-        memcpy(bb + (uint64_t)done * 512u,
-               (const uint8_t *)bufs[sbi] + (uint64_t)sboff * 512u, take * 512u);
-        done += take;
-        sboff += take;
-        if (sboff == each) {
-          sboff = 0;
-          sbi++;
-        }
-      }
-    }
-    if (ns2_cmd_locked(sector, n, wr, big) != 0) {
-      res = -1;
-      break;
-    }
-    if (!wr) {
-      sbi = bi;
-      sboff = boff;
-      for (uint32_t done = 0; done < n;) {
-        uint32_t take = each - sboff;
-        if (take > n - done) take = n - done;
-        memcpy((uint8_t *)bufs[sbi] + (uint64_t)sboff * 512u,
-               bb + (uint64_t)done * 512u, take * 512u);
-        done += take;
-        sboff += take;
-        if (sboff == each) {
-          sboff = 0;
-          sbi++;
-        }
-      }
-    }
-    bi = sbi;
-    boff = sboff;
-    sector += n;
-    total -= n;
-    /* L9 liveness: this core is provably alive after a completed command */
-    {
-      extern volatile uint64_t cpu_heartbeat_ms[];
-      cpu_heartbeat_ms[get_cpuid()] = timer_get_ms();
-    }
-  }
-  blk_token_release();
-  return res;
+  return nvme_rw_vec_ns(2u, ns2_nsze, sector, bufs, nbuf, each, wr);
 }
 
 int blk_data_read(uint64_t sector, void *buf, uint32_t count) {
@@ -3533,6 +3536,57 @@ int virtio_blk_write_part(uint64_t part_lba, uint64_t part_sectors,
       (sector >= part_sectors || (uint64_t)count > part_sectors - sector))
     return -1;
   return virtio_blk_write_sector(part_lba + sector, buf, count);
+}
+
+int virtio_blk_rw_part_vec(uint64_t part_lba, uint64_t part_sectors,
+                           uint64_t sector, void *const *bufs, uint32_t nbuf,
+                           uint32_t nsec_each, int wr) {
+  if (!bufs || nbuf == 0 || nsec_each == 0) return -1;
+  uint64_t total = (uint64_t)nbuf * (uint64_t)nsec_each;
+  if (total / (uint64_t)nsec_each != (uint64_t)nbuf) return -1;
+  if (part_sectors > 0 &&
+      (sector >= part_sectors || total > part_sectors - sector))
+    return -1;
+  if (part_lba > UINT64_MAX - sector) return -1;
+  uint64_t lba = part_lba + sector;
+  if (lba > UINT64_MAX - total) return -1;
+  for (uint32_t i = 0; i < nbuf; i++) {
+    if (!bufs[i]) return -1;
+  }
+  if (wr && lba == 0) {
+    static int guard_once;
+    if (guard_once++ < 4) {
+      uart_puts("[BLK-GUARD] refused vectored write to sector 0, caller LR=");
+      uart_print_hex((uint64_t)__builtin_return_address(0));
+      uart_puts("\n");
+    }
+    return -1;
+  }
+#ifdef __x86_64__
+  if (g_boot_blkdev_id < 0 || g_boot_blkdev_id == g_primary_blkdev_id) {
+    int rc = nvme_rw_vec_ns(1u, nvme_id.valid ? nvme_id.nsze : 0u, lba, bufs,
+                            nbuf, nsec_each, wr);
+    if (wr) {
+      uint64_t inv_lba = lba;
+      uint64_t inv_rem = total;
+      while (inv_rem > 0) {
+        uint32_t chunk =
+            inv_rem > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)inv_rem;
+        blk_cache_invalidate(inv_lba, chunk);
+        inv_lba += chunk;
+        inv_rem -= chunk;
+      }
+    }
+    return rc;
+  }
+#endif
+  for (uint32_t i = 0; i < nbuf; i++) {
+    uint64_t off = (uint64_t)i * (uint64_t)nsec_each;
+    int rc = wr ? virtio_blk_write_sector(lba + off, bufs[i], nsec_each)
+                : virtio_blk_read_raw(lba + off, bufs[i], nsec_each);
+    if (rc != 0) return -1;
+  }
+  return 0;
 }
 
 #ifndef __x86_64__

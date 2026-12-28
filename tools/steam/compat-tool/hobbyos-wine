@@ -31,6 +31,7 @@ _CALLER_GALLIUM="${GALLIUM_DRIVER:-}"
 _CALLER_MESA_OVR="${MESA_LOADER_DRIVER_OVERRIDE:-}"
 _CALLER_WINEDLL="${WINEDLLOVERRIDES:-}"
 _CALLER_WINEDEBUG="${WINEDEBUG:-}"
+_CALLER_ALSA_PLUGIN_DIR="${ALSA_PLUGIN_DIR:-}"
 
 if [ -r /run/user/1000/hobbyos-session.env ]; then
   set -a
@@ -50,6 +51,7 @@ if [ -n "$_CALLER_VK_ICD" ] || [ -n "$_CALLER_VK_DRIVER_FILES" ]; then
 fi
 [ -n "$_CALLER_GALLIUM" ] && export GALLIUM_DRIVER="$_CALLER_GALLIUM"
 [ -n "$_CALLER_MESA_OVR" ] && export MESA_LOADER_DRIVER_OVERRIDE="$_CALLER_MESA_OVR"
+[ -n "$_CALLER_ALSA_PLUGIN_DIR" ] && export ALSA_PLUGIN_DIR="$_CALLER_ALSA_PLUGIN_DIR"
 
 export HOME="${HOME:-/home/hobby}"
 export DISPLAY="${DISPLAY:-:0}"
@@ -123,6 +125,19 @@ if [ -d "$WINE_ROOT/lib" ]; then
     *":$WINE_ROOT/lib:"*) ;;
     *) export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}$WINE_ROOT/lib" ;;
   esac
+fi
+
+# /CP/WINE/lib/libasound.so.2 is built with --prefix=/CP/WINE, so its default
+# plugin directory (/CP/WINE/lib/alsa-lib) lacks Debian's PulseAudio ALSA
+# plugins. Point ALSA_PLUGIN_DIR at the system plugin directory when unset so
+# winealsa.so loads libasound_module_{conf,pcm,ctl}_pulse.so cleanly.
+if [ -z "${ALSA_PLUGIN_DIR:-}" ]; then
+  for _alsa_dir in /usr/lib/x86_64-linux-gnu/alsa-lib /usr/lib64/alsa-lib /usr/lib/alsa-lib; do
+    if [ -d "$_alsa_dir" ]; then
+      export ALSA_PLUGIN_DIR="$_alsa_dir"
+      break
+    fi
+  done
 fi
 
 # Never leak steamclient_login_patch.so (and its .init_array watcher thread)
