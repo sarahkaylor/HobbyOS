@@ -129,7 +129,8 @@ int uname(struct utsname *buf) {
   /* sysname/release/machine matter most; fill them, nodename/version blank. */
   memset(buf, 0, sizeof(*buf));
   strcpy(buf->sysname, "HobbyOS");            /* sysname  */
-  strcpy(buf->release, "21.1.8");             /* release  */
+  strcpy(buf->release, "6.1-hobbyos");         /* release  */
+  strcpy(buf->version, "#1 HobbyOS");          /* version  */
   strcpy(buf->machine, "aarch64");            /* machine  */
   return 0;
 }

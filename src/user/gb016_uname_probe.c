@@ -12,7 +12,7 @@
  * Rows are single-line and greppable.  The falsifiers:
  *   - a dispatch that did nothing returns -ENOSYS (38), not 0;
  *   - a dispatch that copied nothing leaves the buffer zeroed, so sysname is
- *     empty rather than "Linux";
+ *     empty rather than "HobbyOS";
  *   - a wrong machine string fails the per-arch row;
  *   - a missing user-range check SEGFAULTS instead of returning -EFAULT, and a
  *     present one returns exactly -1/EFAULT on a bad pointer.

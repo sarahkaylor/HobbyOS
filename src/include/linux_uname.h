@@ -3,14 +3,12 @@
 
 #include "linux_layout.h"
 
-/* GB-016: Linux-ish uname identity for the compat surface.
+/* GB-016: HobbyOS uname identity for the compat surface.
  *
- * SDL and the games sniff uname (sysname==Linux, machine per arch) to pick
- * paths + codepaths, so a HobbyOS-compat process's uname() must not present a
- * foreign identity.  This fills the Linux `struct utsname` layout with a
- * Linux-ABI identity: sysname "Linux", machine "x86_64" on x86_64 and
- * "aarch64" on arm, plus a HobbyOS-marked release/version so the identity is
- * honest (not a forged Linux kernel string).
+ * This fills the Linux `struct utsname` layout with the OS's real identity:
+ * sysname "HobbyOS", machine "x86_64" on x86_64 and "aarch64" on arm, plus a
+ * HobbyOS-marked release/version so every compat uname() (and the `uname`
+ * command built on it) reports HobbyOS consistently, not Linux.
  *
  * Pure function, no syscall wiring here (that rides GB-014's dispatch):
  * host-buildable and T2-testable.  Returns 0. */

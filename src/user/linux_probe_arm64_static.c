@@ -109,14 +109,17 @@ void _start(void) {
   int64_t uid = sc6(NR_getuid, 0, 0, 0, 0, 0, 0);
   check(pid > 0 && tid == pid && uid == 0, "getpid/gettid/getuid");
 
-  /* 2. uname(160) reports machine == "aarch64" */
+  /* 2. uname(160) reports sysname HobbyOS and machine == "aarch64" */
   struct a64_utsname u;
   for (unsigned i = 0; i < sizeof(u); i++) ((uint8_t *)&u)[i] = 0;
   int64_t ur = sc6(NR_uname, (int64_t)(uintptr_t)&u, 0, 0, 0, 0, 0);
-  check(ur == 0 && u.machine[0] == 'a' && u.machine[1] == 'a' &&
+  check(ur == 0 && u.sysname[0] == 'H' && u.sysname[1] == 'o' &&
+        u.sysname[2] == 'b' && u.sysname[3] == 'b' && u.sysname[4] == 'y' &&
+        u.sysname[5] == 'O' && u.sysname[6] == 'S' && u.sysname[7] == 0 &&
+        u.machine[0] == 'a' && u.machine[1] == 'a' &&
         u.machine[2] == 'r' && u.machine[3] == 'c' && u.machine[4] == 'h' &&
         u.machine[5] == '6' && u.machine[6] == '4' && u.machine[7] == 0,
-        "uname_aarch64");
+        "uname_hobbyos_aarch64");
 
   /* 3. clock_gettime(113) MONOTONIC + getrandom(278) */
   int64_t ts[2] = { -1, -1 };

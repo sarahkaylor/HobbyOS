@@ -30,6 +30,7 @@
 #include "unix.h"
 #include "pipe.h"
 #include "linux_compat_cred.h"
+#include "linux_uname.h"
 #include "page_cache.h"
 #include "process.h"
 #include "swap.h"
@@ -607,6 +608,9 @@ int linux_procfs_is_file(struct process *cur, const char *path, int open_flags) 
       pf_streq(path, "/proc/locks") ||
       pf_streq(path, "/proc/mounts") ||
       pf_streq(path, "/proc/version") ||
+      pf_streq(path, "/proc/sys/kernel/ostype") ||
+      pf_streq(path, "/proc/sys/kernel/osrelease") ||
+      pf_streq(path, "/proc/sys/kernel/version") ||
       pf_streq(path, "/proc/sys/fs/mount-max") ||
       pf_streq(path, "/proc/sys/fs/inotify/max_user_watches") ||
       pf_streq(path, "/proc/sys/fs/inotify/max_user_instances") ||
@@ -697,6 +701,7 @@ int linux_procfs_is_pid_maps(struct process *cur, const char *path) {
 int linux_procfs_is_dir(struct process *cur, const char *path) {
   if (!path || path[0] != '/') return 0;
   if (pf_streq(path, "/proc/net") || pf_streq(path, "/proc/net/") ||
+      pf_streq(path, "/proc/sys/kernel") ||
       pf_streq(path, "/proc/sys/fs") || pf_streq(path, "/proc/sys/fs/inotify"))
     return 1;
   struct process *t = 0;
@@ -996,10 +1001,36 @@ int linux_procfs_read(struct process *cur, struct file *f, char *ubuf,
   } else if (pf_net_leaf(cur, path) && pf_is_net_file(pf_net_leaf(cur, path))) {
     return pf_stream_net(f, pf_net_leaf(cur, path), ubuf, size);
   } else if (pf_streq(path, "/proc/version")) {
+    linux_utsname_t u;
+    linux_fill_utsname(&u);
     len = 0;
-    pf_s(tmp, &len, (int)sizeof tmp,
-         "Linux version 6.12.0-hobbyos (gcc version 14.2.0) #1 SMP "
-         "PREEMPT_DYNAMIC\n");
+    pf_s(tmp, &len, (int)sizeof tmp, u.sysname);
+    pf_s(tmp, &len, (int)sizeof tmp, " version ");
+    pf_s(tmp, &len, (int)sizeof tmp, u.release);
+    pf_s(tmp, &len, (int)sizeof tmp, " (gcc version 14.2.0) ");
+    pf_s(tmp, &len, (int)sizeof tmp, u.version);
+    pf_s(tmp, &len, (int)sizeof tmp, " SMP PREEMPT_DYNAMIC\n");
+  } else if (pf_streq(path, "/proc/sys/kernel/ostype")) {
+    linux_utsname_t u;
+    linux_fill_utsname(&u);
+    len = 0;
+    pf_s(tmp, &len, (int)sizeof tmp, u.sysname);
+    pf_c(tmp, &len, (int)sizeof tmp, '\n');
+    tmp[len] = '\0';
+  } else if (pf_streq(path, "/proc/sys/kernel/osrelease")) {
+    linux_utsname_t u;
+    linux_fill_utsname(&u);
+    len = 0;
+    pf_s(tmp, &len, (int)sizeof tmp, u.release);
+    pf_c(tmp, &len, (int)sizeof tmp, '\n');
+    tmp[len] = '\0';
+  } else if (pf_streq(path, "/proc/sys/kernel/version")) {
+    linux_utsname_t u;
+    linux_fill_utsname(&u);
+    len = 0;
+    pf_s(tmp, &len, (int)sizeof tmp, u.version);
+    pf_c(tmp, &len, (int)sizeof tmp, '\n');
+    tmp[len] = '\0';
   } else if (pf_streq(path, "/proc/sys/fs/mount-max")) {
     len = 0;
     pf_s(tmp, &len, (int)sizeof tmp, "100000\n");
@@ -1684,16 +1715,29 @@ void linux_procfs_test_suite(void) {
   for (int i = 0; i < 8; i++) EXPECT_EQ(zbuf[i], 0);
   file_close(cur, zfd);
 
-  /* 8. /proc/version, /proc/self/cgroup, /proc/self/clear_refs. */
+  /* 8. /proc/version, /proc/sys/kernel identity, /proc/self/cgroup,
+         /proc/self/clear_refs. */
   EXPECT_EQ(linux_procfs_is_file(cur, "/proc/version", 0), 1);
   int vfd = file_open(cur, "/proc/version", 0);
   ASSERT(vfd >= 0);
-  char vbuf[128] = {0};
+  char vbuf[160] = {0};
   int vn = file_read(cur, vfd, vbuf, (int)sizeof(vbuf) - 1, 0);
   ASSERT(vn > 0);
   vbuf[vn] = '\0';
-  ASSERT(pf_prefix(vbuf, "Linux version 6.12", 0));
+  ASSERT(pf_prefix(vbuf, "HobbyOS version 6.1-hobbyos", 0));
   file_close(cur, vfd);
+
+  EXPECT_EQ(linux_procfs_is_file(cur, "/proc/sys/kernel/ostype", 0), 1);
+  int ofd = file_open(cur, "/proc/sys/kernel/ostype", 0);
+  ASSERT(ofd >= 0);
+  char obuf[64] = {0};
+  int on = file_read(cur, ofd, obuf, (int)sizeof(obuf) - 1, 0);
+  ASSERT(on > 0);
+  obuf[on] = '\0';
+  EXPECT_EQ(pf_streq(obuf, "HobbyOS\n"), 1);
+  file_close(cur, ofd);
+  EXPECT_EQ(linux_procfs_is_file(cur, "/proc/sys/kernel/osrelease", 0), 1);
+  EXPECT_EQ(linux_procfs_is_file(cur, "/proc/sys/kernel/version", 0), 1);
 
   EXPECT_EQ(linux_procfs_is_file(cur, "/proc/self/cgroup", 0), 1);
   int cgfd = file_open(cur, "/proc/self/cgroup", 0);

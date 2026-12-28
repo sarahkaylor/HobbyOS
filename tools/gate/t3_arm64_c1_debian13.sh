@@ -165,7 +165,7 @@ def fail(msg):
     sys.exit(1)
 
 required = [
-    (r"\[C1\] uname: Linux .* aarch64 GNU/Linux", "uname aarch64"),
+    (r"\[C1\] uname: HobbyOS .* aarch64(?: HobbyOS| GNU/Linux)", "uname aarch64"),
     (r"\[C1\] id: uid=0\(root\) gid=0\(root\)", "id uid=0"),
     (r"\[C1\] pipe: HELLO-ARM64", "pipe tr"),
     (r"\[C1\] readlink-py3: python3\.13", "readlink on ext2 root"),

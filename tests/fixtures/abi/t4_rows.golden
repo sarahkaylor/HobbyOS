@@ -12,7 +12,7 @@
 # tools/gate/t4_device.sh --check.
 write3
 uname_rc
-uname_sysname_linux
+uname_sysname_hobbyos
 uname_machine_x86_64
 getrandom_16
 urandom_open

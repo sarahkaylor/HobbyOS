@@ -1,17 +1,12 @@
 /* src/host/linux_uname_parity.c — GB-016 host T4 differential on the uname VALUES.
  *
- * The kernel shim (linux_fill_utsname, merged PR #61) produces the Linux-ABI
- * identity a compat process must see (sysname "Linux", machine per arch) — but
- * nothing yet verifies those VALUES equal what a real Linux uname() reports.
- * The existing host probe's `uname sysname=Linux` line is real-musl (leg A) vs
- * real-glibc (leg B) on the SAME host — both are Linux, so it cannot catch a
- * kernel shim that returns the wrong identity.
- *
- * This differential runs the actual kernel shim (src/kernel/linux_uname.c)
- * against the host's real uname() and asserts byte-equality where the ABI
- * requires it:
- *   - sysname  == "Linux"          (the value SDL/games sniff)
- *   - machine  == the host's uname machine (the shim uses the same per-arch)
+ * The kernel shim (linux_fill_utsname, merged PR #61) produces the identity a
+ * Linux-ABI compat process sees.  Since the OS now identifies itself as
+ * HobbyOS, this host differential verifies the shim's VALUES are the HobbyOS
+ * identity, not a forged Linux one:
+ *   - sysname  == "HobbyOS"        (the OS name, consistently)
+ *   - release/version contain the HobbyOS marker
+ *   - machine  == the host's uname machine (same per-arch split)
  *   - the struct is NUL-padded at 390 bytes and no field overflows its 65-byte
  *     cell (the linux_utsname_t layout, already golden in linux_layouts.golden).
  *
@@ -25,6 +20,7 @@
 #include "linux_uname.h"
 
 static int eq(const char *a, const char *b) { return strcmp(a, b) == 0; }
+static int has(const char *hay, const char *needle) { return strstr(hay, needle) != 0; }
 
 int main(void) {
   struct utsname real;
@@ -37,9 +33,18 @@ int main(void) {
   /* 390-byte Linux utsname layout (golden) */
   if (sizeof(shim) != 390ul) { printf("FAIL size=%lu\n", (unsigned long)sizeof(shim)); fails++; }
 
-  /* sysname must be exactly "Linux" — the value SDL/games sniff.  The kernel
-   * reports the compat identity, not the toolchain's "HobbyOS" triple. */
-  if (!eq(shim.sysname, "Linux")) { printf("FAIL sysname='%s'\n", shim.sysname); fails++; }
+  /* sysname must be exactly "HobbyOS" — the OS name every uname surface
+   * reports, not the host's Linux. */
+  if (!eq(shim.sysname, "HobbyOS")) { printf("FAIL sysname='%s'\n", shim.sysname); fails++; }
+
+  /* release/version must carry the HobbyOS marker so they never claim a
+   * generic Linux kernel. */
+  if (!has(shim.release, "hobbyos") && !has(shim.release, "HobbyOS")) {
+    printf("FAIL release='%s'\n", shim.release); fails++;
+  }
+  if (!has(shim.version, "HobbyOS") && !has(shim.version, "hobbyos")) {
+    printf("FAIL version='%s'\n", shim.version); fails++;
+  }
 
   /* machine must equal the real Linux uname machine for this arch.  The shim
    * uses the same __x86_64__/else split as the sysroot, so on x86_64 it is
@@ -54,10 +59,10 @@ int main(void) {
   }
 
   if (fails == 0) {
-    printf("uname-parity: PASS sysname=%s machine=%s (matches real Linux)\n",
-           shim.sysname, shim.machine);
+    printf("uname-identity: PASS sysname=%s release=%s machine=%s\n",
+           shim.sysname, shim.release, shim.machine);
     return 0;
   }
-  printf("uname-parity: FAIL (%d)\n", fails);
+  printf("uname-identity: FAIL (%d)\n", fails);
   return 1;
 }

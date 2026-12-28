@@ -558,9 +558,13 @@ var/fix struct into `arg` for `FBIOGET_VSCREENINFO`/`FBIOGET_FSCREENINFO` (via G
 Device-free, so the same route helper is locked by the host differential suite
 (`src/host/fb_mmap_test.c`) and the kernel unit suite (`src/kernel/fb_mmap_test.c`).
 
-`uname` for compat processes reports a Linux-shaped identity (§2.2 #4, GB-016): `sysname` =
-`Linux`, `release` = a fixed string baked into `linux_compat.c` (SDL's version gates parse it),
-`machine` = `x86_64`, `nodename` = the HobbyOS hostname. **Frozen at the M1 gate.**
+`uname` for compat processes reports the HobbyOS identity (§2.2 #4, GB-016): `sysname` =
+`HobbyOS`, `release` = the build's `KERNEL_RELEASE` string (default `6.1-hobbyos`), `version` =
+`#1 HobbyOS`, `machine` = `x86_64`/`aarch64`, `nodename` = the HobbyOS hostname, `domainname` =
+`(none)`. The native libc `uname()` and the native `uname` command report the same identity; the
+Linux-ABI `uname` command wrapper normalizes GNU coreutils' hardcoded `GNU/Linux` field to
+`HobbyOS`. `/proc/version` and `/proc/sys/kernel/{ostype,osrelease,version}` are built from the
+same utsname values. **Frozen at the M1 gate.**
 
 ## 10. What is deliberately NOT promised
 

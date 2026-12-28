@@ -365,6 +365,10 @@ EOF
   chmod 0755 "$root/usr/local/bin/hobbyos-install-steam"
   cp -f "$REPO_ROOT/src/user/installers/hobbyos-launch-chrome" "$root/usr/local/bin/hobbyos-launch-chrome"
   chmod 0755 "$root/usr/local/bin/hobbyos-launch-chrome"
+  # HobbyOS uname wrapper: normalize GNU coreutils' hardcoded GNU/Linux
+  # operating-system field to HobbyOS in Linux-ABI shells.
+  cp -f "$REPO_ROOT/src/user/uname.sh" "$root/usr/local/bin/uname"
+  chmod 0755 "$root/usr/local/bin/uname"
 
   cat > "$root/etc/pulse/hobbyos-default.pa" <<'EOF'
 #!/usr/bin/pulseaudio -nF
@@ -597,6 +601,7 @@ verify_ext2_image() {
               /usr/local/bin/hobbyos-run-as-hobby /usr/local/bin/hobbyos-launch-steam \
               /usr/local/bin/hobbyos-launch-chrome \
               /usr/local/bin/hobbyos-install-chrome /usr/local/bin/hobbyos-install-steam \
+              /usr/local/bin/uname \
               /usr/local/libexec/hobbyos-session-services.sh /etc/sudoers.d/hobby /dev/shm \
               /usr/sbin/sshd /usr/lib/openssh/sshd-session /usr/lib/openssh/sshd-auth \
               /etc/ssh/sshd_config /usr/local/sbin/hobbyos-sshd-start /usr/bin/ssh-copy-id; do

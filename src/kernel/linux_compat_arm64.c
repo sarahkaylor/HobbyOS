@@ -140,7 +140,7 @@ static int l_a64_writev(struct process *p, struct trap_frame *tf) {
   return l_a64_ret(tf, total);
 }
 
-/* uname(struct utsname *buf) — returns "aarch64" via linux_fill_utsname() */
+/* uname(struct utsname *buf) — reports HobbyOS + "aarch64" via linux_fill_utsname() */
 static int l_a64_uname(struct process *p, struct trap_frame *tf) {
   uint64_t uptr = l_arg(tf, 0);
   if (!uptr) return l_a64_ret(tf, -EFAULT);
@@ -1306,13 +1306,17 @@ void linux_compat_arm64_test_suite(void) {
   EXPECT_EQ(linux_compat_dispatch(p0, &tf, 999), 0);
   EXPECT_EQ(linux_compat_dispatch(p0, &tf, 0), 0);
 
-  /* 4. uname reports "aarch64" */
+  /* 4. uname reports aarch64 + the HobbyOS OS name */
   tests_run++;
   linux_utsname_t u;
   EXPECT_EQ(linux_fill_utsname(&u), 0);
   EXPECT_EQ(u.machine[0] == 'a' && u.machine[1] == 'a' && u.machine[2] == 'r' &&
             u.machine[3] == 'c' && u.machine[4] == 'h' && u.machine[5] == '6' &&
             u.machine[6] == '4' && u.machine[7] == '\0', 1);
+  EXPECT_EQ(u.sysname[0] == 'H' && u.sysname[1] == 'o' &&
+            u.sysname[2] == 'b' && u.sysname[3] == 'b' &&
+            u.sysname[4] == 'y' && u.sysname[5] == 'O' &&
+            u.sysname[6] == 'S' && u.sysname[7] == '\0', 1);
 
   /* 5. 48-bit VA compat AS: high L0 mapping, vm_arch_skip_absent, zero frame leak */
   tests_run++;

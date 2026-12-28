@@ -549,6 +549,13 @@ def main() -> int:
     except RuntimeError as exc:
         print(f"mk_steam_disk: {exc}", file=sys.stderr)
         return 1
+    # HobbyOS uname wrapper: normalize GNU coreutils' hardcoded GNU/Linux
+    # operating-system field to HobbyOS in Linux-ABI shells.
+    uname_wrapper = os.path.join(_REPO_ROOT, "src", "user", "uname.sh")
+    if not os.path.isfile(uname_wrapper):
+        print(f"mk_steam_disk: missing uname wrapper {uname_wrapper}", file=sys.stderr)
+        return 1
+    extra_files.append((uname_wrapper, "/usr/local/bin/uname", 0o100755))
 
     with tempfile.TemporaryDirectory(prefix="hb_steam_disk_") as td:
         esp_img = os.path.join(td, "esp.img")

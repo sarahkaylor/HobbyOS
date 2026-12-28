@@ -77,7 +77,7 @@ staged in the HobbyOS rootfs (verified by `tools/pkg/gate_repo_complete_arm64.sh
 | `hobbyos-installer` | arm64 / amd64 | `/INSTALL.BIN`, `/sbin/hobbyos-install` |
 | `hobbyos-fbcon` / `hobbyos-fsck` | arm64 / amd64 | `/FBCON.BIN`; `/FSCKEXT4.BIN`, `/sbin/fsck.ext4`, `/bin/fsck.ext4` |
 | `hobbyos-nano` / `hobbyos-curses` | arm64 / amd64 | `/NANO.BIN`; `/CURSES.BIN` |
-| `hobbyos-net-tools` / `hobbyos-proc-tools` | arm64 / amd64 | `/PING.BIN`, `/NC.BIN`, `/IFCONFIG.BIN`; `/PS.BIN`, `/FREE.BIN`, `/UPTIME.BIN`, `/KILL.BIN`, `/MONITOR.BIN` |
+| `hobbyos-net-tools` / `hobbyos-proc-tools` | arm64 / amd64 | `/PING.BIN`, `/NC.BIN`, `/IFCONFIG.BIN`; `/PS.BIN`, `/FREE.BIN`, `/UNAME.BIN`, `/UPTIME.BIN`, `/KILL.BIN`, `/MONITOR.BIN` |
 | `hobbyos-x11-apps` | arm64 / amd64 | `/XCALC.BIN`, `/XEYES.BIN`, `/ANTFARM.BIN` |
 | `hobbyos-gtk` / `hobbyos-parole` | arm64 / amd64 | `/GTK.BIN`; `/PAROLE.BIN` |
 | `hobbyos-libreoffice` | arm64 / amd64 | `/SOFFICE.BIN`, `/SWRITER.BIN`, `/SCALC.BIN`, `/SIMPRESS.BIN`, `/SDRAW.BIN`, `/SMATH.BIN`, `/SBASE.BIN` |

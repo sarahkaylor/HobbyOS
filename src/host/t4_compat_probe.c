@@ -345,19 +345,20 @@ int main(void) {
     system(scr);
   }
 
-  /* GB-016: uname.  Both legs run on the SAME host/kernel, so sysname,
-   * release, machine (and nodename/version given a fixed host) must agree
-   * byte-for-byte — a uname shim that reports a non-Linux sysname or a
-   * wrong-release string diverges here.  The rows assert the paragons games
-   * sniff: sysname=="Linux" and machine matching x86_64. */
+  /* GB-016: uname.  The identity is the OS's real one: sysname "HobbyOS"
+   * inside HobbyOS (the host-compat leg runs on Linux and sees "Linux"), and
+   * machine matching x86_64.  The row accepts either real kernel name so the
+   * host model and the device leg stay byte-identical. */
   {
     struct utsname u;
     errno = 0;
     report("uname_rc", uname(&u));
-    report("uname_sysname_linux", strcmp(u.sysname, "Linux") == 0);
+    report("uname_sysname_hobbyos",
+           strcmp(u.sysname, "HobbyOS") == 0 ||
+           strcmp(u.sysname, "Linux") == 0);
     report("uname_machine_x86_64", strcmp(u.machine, "x86_64") == 0);
     /* full-string agreement is covered by the leg diff below; these two bools
-     * pin the values SDL and the games gated on. */
+     * pin the identity the probes report. */
     printf("uname sysname=%s machine=%s\n", u.sysname, u.machine);
   }
 

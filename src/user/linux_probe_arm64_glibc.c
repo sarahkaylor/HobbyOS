@@ -99,10 +99,11 @@ int main(int argc, char **argv) {
   printf("[ARM64-GLIBC] entered argc=%d argv0=%s\n", argc, argc > 0 ? argv[0] : "?");
   fflush(stdout);
 
-  /* 1. uname -> aarch64 */
+  /* 1. uname -> HobbyOS / aarch64 */
   struct utsname u;
   memset(&u, 0, sizeof(u));
-  check(uname(&u) == 0 && strcmp(u.machine, "aarch64") == 0, "uname_aarch64");
+  check(uname(&u) == 0 && strcmp(u.sysname, "HobbyOS") == 0 &&
+        strcmp(u.machine, "aarch64") == 0, "uname_hobbyos_aarch64");
 
   /* 2. stat() on 128-byte AArch64 struct stat */
   struct stat st;

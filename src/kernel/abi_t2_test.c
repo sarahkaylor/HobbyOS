@@ -61,20 +61,22 @@ static void test_joystick_axes(void) {
   EXPECT_EQ(HB_JP_ABS_HAT0Y, 0x11);
 }
 
-/* GB-016: the uname identity a compat process must see.  sysname=="Linux" and
- * machine==per-arch so SDL/games sniff the right codepath; the layout is the
- * golden 390-byte struct (validated in linux_layout_test).  A wrong sysname or
- * machine breaks the *-V uname rows; a wrong size breaks the layout lock. */
+/* GB-016: the uname identity a compat process must see.  sysname=="HobbyOS"
+ * and machine==per-arch so the OS identifies itself consistently; the layout
+ * is the golden 390-byte struct (validated in linux_layout_test).  A wrong
+ * sysname or machine breaks the *-V uname rows; a wrong size breaks the
+ * layout lock. */
 static void test_uname_identity(void) {
   uart_puts("  Running test_uname_identity...\n");
   tests_run++;
   linux_utsname_t u;
   EXPECT_EQ(linux_fill_utsname(&u), 0);
   EXPECT_EQ(sizeof u, 390u);
-  /* sysname == "Linux"  (the shim SDL sniffs) */
-  EXPECT_EQ((u.sysname[0] == 'L' && u.sysname[1] == 'i' &&
-             u.sysname[2] == 'n' && u.sysname[3] == 'u' &&
-             u.sysname[4] == 'x' && u.sysname[5] == '\0'), 1);
+  /* sysname == "HobbyOS" (the OS name reported to compat processes) */
+  EXPECT_EQ((u.sysname[0] == 'H' && u.sysname[1] == 'o' &&
+             u.sysname[2] == 'b' && u.sysname[3] == 'b' &&
+             u.sysname[4] == 'y' && u.sysname[5] == 'O' &&
+             u.sysname[6] == 'S' && u.sysname[7] == '\0'), 1);
   /* NUL-padded, not overflowing the 65-byte arrays */
   EXPECT_EQ((u.sysname[64] == '\0'), 1);
   /* machine matches the arch (x86_64 or aarch64) */

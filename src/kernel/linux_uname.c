@@ -1,9 +1,10 @@
-/* src/kernel/linux_uname.c — GB-016 Linux-ish uname identity.
+/* src/kernel/linux_uname.c — GB-016 uname identity.
  *
- * SDL and the games sniff uname (sysname=="Linux", machine per arch) to pick
- * paths + codepaths, so a compat process's uname() must not present a foreign
- * identity.  See linux_uname.h.  Pure function, no syscall wiring here (that
- * rides GB-014's dispatch); host-buildable and T2-testable.
+ * The Linux-ABI uname syscall reports the real OS identity, not a foreign
+ * Linux string: sysname (and therefore the `uname` command's operating-system
+ * name) is "HobbyOS", with per-arch machine and a HobbyOS-marked
+ * release/version.  See linux_uname.h.  Pure function, no syscall wiring here
+ * (that rides GB-014's dispatch); host-buildable and T2-testable.
  */
 #include "linux_uname.h"
 
@@ -33,7 +34,7 @@ static void kcopy(char *dst, const char *src, int cap) {
 
 int linux_fill_utsname(linux_utsname_t *u) {
   if (!u) return -1;
-  kcopy(u->sysname,    "Linux",      sizeof u->sysname);
+  kcopy(u->sysname,    "HobbyOS",    sizeof u->sysname);
   kcopy(u->nodename,   "hobbyos",    sizeof u->nodename);
   kcopy(u->release,    HB_UNAME_RELEASE, sizeof u->release);
   kcopy(u->version,    HB_UNAME_VERSION, sizeof u->version);

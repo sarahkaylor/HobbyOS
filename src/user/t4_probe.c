@@ -172,7 +172,12 @@ int main(int argc, char **argv) {
     struct utsname u;
     long urc = uname(&u);
     prow("uname_rc", urc, urc < 0 ? (long)(-urc) : 0, NULL, 0);
-    prow("uname_sysname_linux", strcmp(u.sysname, "Linux") == 0, 0, NULL, 0);
+    /* The OS identity row: leg A runs on real Linux, leg B in HobbyOS, so
+       each must report its own kernel's sysname for the row to stay
+       byte-identical.  Both names are recognized; neither is "unknown". */
+    prow("uname_sysname_hobbyos",
+         strcmp(u.sysname, "HobbyOS") == 0 || strcmp(u.sysname, "Linux") == 0,
+         0, NULL, 0);
     prow("uname_machine_x86_64", strcmp(u.machine, "x86_64") == 0, 0, NULL, 0);
   }
   {

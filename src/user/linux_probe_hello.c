@@ -13,7 +13,7 @@
  *   clock_gettime       - monotonic clock, monotonicity across a sleep
  *   nanosleep           - blocking without spinning (scheduler path)
  *   mmap/munmap         - anonymous memory at Linux alignment (musl malloc)
- *   uname               - the Linux-shaped identity
+ *   uname               - the HobbyOS OS identity
  */
 #include <errno.h>
 #include <stdarg.h>
