@@ -59,6 +59,14 @@ int virtio_blk_read_part(uint64_t part_lba, uint64_t part_sectors,
                          uint64_t sector, void *buf, uint32_t count);
 int virtio_blk_write_part(uint64_t part_lba, uint64_t part_sectors,
                           uint64_t sector, const void *buf, uint32_t count);
+/* Partition-scoped vectored I/O: transfers `nbuf` buffers of `nsec_each`
+ * 512-byte sectors starting at `part_lba + sector`, bounded by
+ * `[part_lba, part_lba + part_sectors)`. Uses multi-block NVMe PRP-list
+ * commands on x86_64 primary NVMe, enforces the sector-0 write guard, and
+ * invalidates blk_cache on writes. Returns 0 on success, -1 on error. */
+int virtio_blk_rw_part_vec(uint64_t part_lba, uint64_t part_sectors,
+                           uint64_t sector, void *const *bufs, uint32_t nbuf,
+                           uint32_t nsec_each, int wr);
 
 /**
  * L67: periodic (5 s) controller-state row.

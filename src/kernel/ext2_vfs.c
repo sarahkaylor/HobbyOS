@@ -132,6 +132,13 @@ static int root_part_write(void *ctx, uint64_t sector, const void *buf, uint32_t
   return virtio_blk_write_part(g_root_part.lba, g_root_part.nsecs, sector, buf, n);
 }
 
+static int root_part_rwv(void *ctx, uint64_t sector, void *const *bufs,
+                         uint32_t nbuf, uint32_t nsec_each, int wr) {
+  (void)ctx;
+  return virtio_blk_rw_part_vec(g_root_part.lba, g_root_part.nsecs, sector,
+                                bufs, nbuf, nsec_each, wr);
+}
+
 /* ---- host services for the core --------------------------------------- */
 
 static int dd_read(void *ctx, uint64_t sector, void *buf, uint32_t n) {
@@ -2253,7 +2260,7 @@ static struct vfs_mount *ext2v_init_root_opts(uint64_t part_lba,
   dev.ctx = 0;
   dev.read = root_part_read;
   dev.write = root_part_write;
-  dev.rwv = 0;
+  dev.rwv = root_part_rwv;
   dev.nsectors = part_nsecs;
 #ifdef KERNEL_MODE_UNIT_TEST
   int flusher = 0;
