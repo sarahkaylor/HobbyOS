@@ -224,7 +224,7 @@ EOF
 
   # 3. APT DEB822 Debian 13 (Trixie) sources & lean defaults (keeps real _apt sandbox!)
   rm -f "$root/etc/apt/sources.list"
-  mkdir -p "$root/etc/apt/sources.list.d" "$root/etc/apt/apt.conf.d"
+  mkdir -p "$root/etc/apt/sources.list.d" "$root/etc/apt/apt.conf.d" "$root/etc/apt/preferences.d"
   cat > "$root/etc/apt/sources.list.d/debian.sources" <<EOF
 Types: deb
 URIs: $MIRROR
@@ -237,7 +237,21 @@ URIs: http://security.debian.org/debian-security
 Suites: trixie-security
 Components: main contrib non-free non-free-firmware
 Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+
+Types: deb
+URIs: $MIRROR
+Suites: trixie-backports
+Components: main contrib non-free non-free-firmware
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
 EOF
+
+  cat > "$root/etc/apt/preferences.d/20hobbyos-nvidia-fw" <<'EOF'
+Explanation: Prefer Debian trixie-backports firmware-nvidia-graphics (r570 GSP + Blackwell)
+Package: firmware-nvidia-graphics
+Pin: release n=trixie-backports
+Pin-Priority: 500
+EOF
+  chmod 0644 "$root/etc/apt/preferences.d/20hobbyos-nvidia-fw"
 
   cat > "$root/etc/apt/apt.conf.d/99hobbyos" <<'EOF'
 Acquire::Languages "none";

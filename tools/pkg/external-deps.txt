@@ -32,3 +32,8 @@ libxrender1
 libgl1
 libglvnd0
 libglx0
+
+# --- GPU firmware (Debian non-free-firmware) -----------------------------------------
+# Uncompressed NVIDIA GSP firmware (/usr/lib/firmware/nvidia/<chip>/gsp/) loaded
+# directly by the HobbyOS kernel on single-disk rootfs installs.
+firmware-nvidia-graphics
