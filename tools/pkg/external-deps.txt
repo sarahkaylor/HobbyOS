@@ -32,6 +32,7 @@ libxrender1
 libgl1
 libglvnd0
 libglx0
+libasound2-plugins
 
 # --- GPU firmware (Debian non-free-firmware) -----------------------------------------
 # Uncompressed NVIDIA GSP firmware (/usr/lib/firmware/nvidia/<chip>/gsp/) loaded

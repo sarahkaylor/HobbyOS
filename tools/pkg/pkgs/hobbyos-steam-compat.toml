@@ -5,7 +5,7 @@
 #   bash tools/steam/stage-steam-compat.sh
 #   python3 tools/pkg/build.py --arch amd64 --pkg hobbyos-steam-compat --out-dir obj/pkg
 name = "hobbyos-steam-compat"
-version = "1.0.0-3"
+version = "1.0.0-4"
 arch = ["amd64"]
 component = "main"
 section = "games"
@@ -17,6 +17,7 @@ depends = [
   "hobbyos-vkd3d-proton (>= 3.2.0)",
   "hobbyos-dxvk (>= 3.2.1)",
   "firmware-nvidia-graphics",
+  "libasound2-plugins",
   "libc6 (>= 2.31)",
 ]
 description = """HobbyOS Steam compatibility tool and login stability patch
