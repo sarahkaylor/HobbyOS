@@ -375,16 +375,21 @@ def copy_tree_clean(src: str, dst: str, slim: bool = False, preserve: bool = Fal
                 continue
             sp = os.path.join(cur, fn)
             dp = os.path.join(dst_cur, fn)
-            if os.path.islink(sp):
+            st = os.lstat(sp)
+            if stat.S_ISLNK(st.st_mode):
                 if os.path.lexists(dp):
                     os.unlink(dp)
                 os.symlink(os.readlink(sp), dp)
                 if preserve:
-                    _preserve_owner_mode(sp, dp, os.lstat(sp))
-            else:
+                    _preserve_owner_mode(sp, dp, st)
+            elif stat.S_ISREG(st.st_mode):
                 shutil.copy2(sp, dp)
                 if preserve:
-                    _preserve_owner_mode(sp, dp, os.lstat(sp))
+                    _preserve_owner_mode(sp, dp, st)
+            else:
+                # Skip device nodes, FIFOs, and sockets (e.g. /dev/ptmx in a
+                # Debian chroot) rather than failing shutil.copy2 with ENODEV.
+                continue
 
     if slim:
         for rel in sorted(SLIM_KEEP_REL):

@@ -5,13 +5,19 @@
 #   bash tools/steam/stage-steam-compat.sh
 #   python3 tools/pkg/build.py --arch amd64 --pkg hobbyos-steam-compat --out-dir obj/pkg
 name = "hobbyos-steam-compat"
-version = "1.0.0-1"
+version = "1.0.0-2"
 arch = ["amd64"]
 component = "main"
 section = "games"
 priority = "optional"
-depends = ["hobbyos-base (>= 1.0)", "hobbyos-wine (>= 11.0-2)", "libc6 (>= 2.31)"]
-recommends = ["hobbyos-mesa-nvk", "hobbyos-vkd3d-proton", "hobbyos-dxvk"]
+depends = [
+  "hobbyos-base (>= 1.0)",
+  "hobbyos-wine (>= 11.0-2)",
+  "hobbyos-mesa-nvk (>= 26.2.6)",
+  "hobbyos-vkd3d-proton (>= 3.2.0)",
+  "hobbyos-dxvk (>= 3.2.1)",
+  "libc6 (>= 2.31)",
+]
 description = """HobbyOS Steam compatibility tool and login stability patch
  Ships the signature-scanning steamclient_login_patch.so LD_PRELOAD helper,
  the updated hobbyos-launch-steam wrapper, and the generic hobbyos-wine
