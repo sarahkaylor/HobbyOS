@@ -1,7 +1,7 @@
 /*
  * nano_term_test.c - integration test between the two halves of the nano
  * port: the curses shim (src/user/nano/hb_curses.c) and the desktop's
- * terminal surface (desktop.c's byte dispatch + window.c's character grid).
+ * terminal surface (wmcore.c's byte dispatch + window.c's character grid).
  *
  * Both real implementations run in one process, wired through the shim's
  * injectable transport (hb_set_io):
@@ -15,7 +15,7 @@
  * the key byte stream (Ctrl bytes, arrows, Delete, F1).  The QEMU runs
  * then exercise the same two halves on the real desktop.
  *
- * Env: the desktop (desktop.c) is included directly, the shim is a
+ * Env: the protocol core (wmcore.c) is included directly, the shim is a
  * separate host object (obj/nano_hb_curses_host.o).
  */
 
@@ -28,16 +28,13 @@
 #include "../user_include/libc.h"
 #include "../user_include/graphics/graphics.h"
 #include "../user_include/graphics/window.h"
-#include "../user_include/graphics/desktop_damage.h"
 #include "../user/nano/hb_curses.h"
 
 extern void wm_init(void);
 extern void wm_remove_window(int id);
 extern int wm_create_window(uint32_t bg_color, int pid, int stdout_fd, int stdin_fd);
 
-#define main desktop_main
-#include "../user/desktop.c"
-#undef main
+#include "../user/wmcore.c"
 
 static int fails = 0, checks = 0;
 

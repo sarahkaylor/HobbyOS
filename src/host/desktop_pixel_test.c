@@ -9,20 +9,17 @@
  *   2. Repair requests: the WM queues ESC [ E ... ~ when it paints over
  *      the content, coalesces the queue (contained / covering / overflow)
  *      and delivers it via wm_pixel_flush_exposes.
- *   3. The WM never paints over content pixels: the scene painter skips
- *      the content area of a pixel window, and the wallpaper carves
- *      around it with the exact row colours of the full gradient.
- *   4. ESC ] F ~ ("frame flushed") re-stamps the pointer over the content.
- *   5. Pixel input: presses/motion/releases arrive in content-relative
+ *   3. The scene painter skips pixel content but repaints text content.
+ *   4. Pixel input: presses/motion/releases arrive in content-relative
  *      pixels and clamp to the content rectangle; text windows keep cells.
- *   6. A reflow (another window appearing) re-sends the geometry and asks
+ *   5. A reflow (another window appearing) re-sends the geometry and asks
  *      for a full repair.
- *   7. Pointer tracking (hover): opted-in pixel windows receive throttled
+ *   6. Pointer tracking (hover): opted-in pixel windows receive throttled
  *      ESC [ T <x_root>;<y_root> ~ reports (SCREEN coordinates) while the
  *      pointer moves without a button; text and non-opted windows receive
  *      none, and the window holding a drag session is skipped.
  *
- * desktop.c is included directly (desktop_term_test-style) so the byte
+ * wmcore.c is included directly (desktop_term_test-style) so the byte
  * dispatch and file-scope state under test are reachable; the test binary
  * links the graphics/window/compat objects like the other desktop tests.
  */
@@ -35,14 +32,8 @@
 #include "../user_include/libc.h"
 #include "../user_include/graphics/graphics.h"
 #include "../user_include/graphics/window.h"
-#include "../user_include/graphics/theme.h"
 
-#define main desktop_main
-#include "../user/desktop.c"
-#undef main
-
-/* compat.c's frame hook (shared with the other GUI host tests). */
-extern void set_flush_callback(void (*cb)(void));
+#include "../user/wmcore.c"
 
 #define C(r, g, b) ((uint32_t)COLOR(r, g, b))
 #define MARKER C(255, 0, 255)
@@ -295,139 +286,6 @@ static void test_scene_skips_pixel_content(void) {
   wm_remove_window(idB);
 }
 
-/* 3b. The wallpaper carves around pixel content with the exact colours. */
-static void test_wallpaper_carve(void) {
-  static const int cols[] = { 1, 256, 511, 768, 1023 };
-  static const int rows[] = { 0, 33, 34, 100, 368, 369, 400, 741 };
-  uint32_t ref[5][8];
-  int ncols = 5, nrows = 8;
-  int span_h = SCREEN_HEIGHT - TASKBAR_H;
-
-  if (graphics_init() != 0) { check(0, "graphics_init"); return; }
-
-  /* Two pixel windows side by side; reference colours from the original
-   * full-span wallpaper call, sampled before it is carved up. */
-  graphics_reset_base_clip();
-  wm_init();
-  num_windows = 0;
-  wm_create_window(C(16, 18, 30), 1, -1, -1);
-  wm_create_window(C(16, 18, 30), 1, -1, -1);
-  windows[0].pixel_mode = 1;
-  windows[1].pixel_mode = 1;
-
-  graphics_fill_gradient_v(0, 0, SCREEN_WIDTH, span_h,
-                           COLOR(16, 20, 38), COLOR(44, 56, 96));
-  for (int c = 0; c < ncols; c++)
-    for (int r = 0; r < nrows; r++)
-      ref[c][r] = graphics_get_pixel(cols[c], rows[r]);
-
-  /* Mark the sampled columns; the carve must preserve the parts that lie
-   * inside a content rectangle and repaint the rest. */
-  for (int c = 0; c < ncols; c++)
-    for (int r = 0; r < span_h; r++)
-      graphics_draw_pixel(cols[c], r, MARKER);
-
-  paint_wallpaper();
-
-  int bad_survive = 0, bad_color = 0;
-  for (int c = 0; c < ncols; c++) {
-    for (int r = 0; r < nrows; r++) {
-      int col = cols[c], row = rows[r];
-      int in_content = 0;
-      for (int wi = 0; wi < 2; wi++) {
-        int x, y, cw, ch;
-        wm_pixel_content_rect(&windows[wi], &x, &y, &cw, &ch);
-        if (col >= x && col < x + cw && row >= y && row < y + ch) in_content = 1;
-      }
-      if (in_content) {
-        if (graphics_get_pixel(col, row) != MARKER) bad_survive++;
-      } else {
-        if (graphics_get_pixel(col, row) != ref[c][r]) bad_color++;
-      }
-    }
-  }
-  check(bad_survive == 0, "carve leaves every sampled content pixel untouched");
-  check(bad_color == 0, "carve repaints the wallpaper with the exact row colours");
-
-  /* Single-window boundaries: content is (2,34,SCREEN_WIDTH-4,span_h-36). */
-  graphics_reset_base_clip();
-  wm_init();
-  num_windows = 0;
-  wm_create_window(C(16, 18, 30), 1, -1, -1);
-  windows[0].pixel_mode = 1;
-  graphics_fill_gradient_v(0, 0, SCREEN_WIDTH, span_h,
-                           COLOR(16, 20, 38), COLOR(44, 56, 96));
-  int cw = SCREEN_WIDTH - 4, ch = span_h - 36;   /* single-window content */
-  uint32_t ref_above = graphics_get_pixel(500, 33);
-  uint32_t ref_below = graphics_get_pixel(500, 34 + ch);
-  uint32_t ref_left = graphics_get_pixel(1, 400);
-  uint32_t ref_right = graphics_get_pixel(SCREEN_WIDTH - 2, 400);
-  for (int r = 0; r < span_h; r++) {
-    graphics_draw_pixel(1, r, MARKER);
-    graphics_draw_pixel(500, r, MARKER);
-    graphics_draw_pixel(SCREEN_WIDTH - 2, r, MARKER);
-  }
-  paint_wallpaper();
-  check(graphics_get_pixel(500, 33) == ref_above, "last wallpaper row above content exact");
-  check(graphics_get_pixel(500, 34) == MARKER, "first content row untouched");
-  check(graphics_get_pixel(500, 400) == MARKER, "middle of the content untouched");
-  check(graphics_get_pixel(500, 34 + ch - 1) == MARKER, "last content row untouched");
-  check(graphics_get_pixel(500, 34 + ch) == ref_below, "first wallpaper row below content exact");
-  check(graphics_get_pixel(1, 400) == ref_left, "left sliver repainted");
-  check(graphics_get_pixel(SCREEN_WIDTH - 2, 400) == ref_right, "right sliver repainted");
-
-  wm_init();
-  num_windows = 0;
-}
-
-/* 4. ESC ] F re-stamps the pointer when it sits over the content. */
-static int restamp_flushes = 0;
-static void count_flush(void) { restamp_flushes++; }
-
-static void test_restamp(void) {
-  if (graphics_init() != 0) { check(0, "graphics_init"); return; }
-  graphics_reset_base_clip();
-  set_flush_callback(count_flush);
-
-  wm_init();
-  num_windows = 0;
-  int id = wm_create_window(C(16, 18, 30), 1, -1, -1);
-  struct window *w = win_by_id(id);
-  w->pixel_mode = 1;
-
-  /* Cursor over the content: the app painted, so the sprite re-stamps. */
-  mouse_x = 500; mouse_y = 300;
-  graphics_draw_pixel(mouse_x, mouse_y, MARKER);
-  w->pix_restamp = 1;
-  restamp_flushes = 0;
-  wm_pixel_service_frame();
-  check(w->pix_restamp == 0, "]F flag consumed");
-  check(graphics_get_pixel(mouse_x, mouse_y) == (uint32_t)THEME_TEXT,
-        "pointer sprite re-stamped over the content");
-  check(restamp_flushes >= 1, "re-stamp pushes a flush");
-
-  /* Cursor outside the content: nothing to re-stamp. */
-  mouse_x = SCREEN_WIDTH - 1; mouse_y = SCREEN_HEIGHT - 2;
-  graphics_draw_pixel(mouse_x, mouse_y, MARKER);
-  w->pix_restamp = 1;
-  restamp_flushes = 0;
-  wm_pixel_service_frame();
-  check(restamp_flushes == 0 && graphics_get_pixel(mouse_x, mouse_y) == MARKER,
-        "no re-stamp while the pointer is outside the content");
-
-  /* A text window is not serviced this way. */
-  w->pixel_mode = 0;
-  w->pix_restamp = 1;
-  restamp_flushes = 0;
-  wm_pixel_service_frame();
-  check(restamp_flushes == 0, "text windows are not serviced");
-  w->pixel_mode = 1;
-  w->pix_restamp = 0;
-
-  set_flush_callback(0);
-  wm_remove_window(id);
-}
-
 /* 5. Pixel input: clamping, cells vs pixels, sequence bytes, drag flow. */
 static void test_pixel_input(void) {
   wm_init();
@@ -565,108 +423,6 @@ static void test_reflow_renotify(void) {
   num_windows = 0;
 }
 
-/* 8. Open menus are opaque: repair requests never reach under a menu, an
- * app flush (ESC ] F) re-stamps the menu over the app's pixels, and
- * pointer tracking pauses while a menu is open.  These are the rules
- * that stop a repainting X11 app (XEYES) from erasing the Apps menu. */
-static void test_menu_overlay_protection(void) {
-  char buf[512];
-  int rd, id = make_window_with_pipe(&rd);
-  struct window *w = win_by_id(id);
-  feed(w, "\033]X 0;0~");
-  feed(w, "\033]P 1~");
-  wm_pixel_flush_exposes(w);
-  drain(rd, buf, sizeof buf);
-
-  /* A three-item Apps menu: the overlay rect is the same padded
-   * rectangle chrome_capture() diffs -- (4, TASKBAR_Y-80, 220, 92). */
-  num_menu_items = 3;
-  for (int i = 0; i < 3; i++)
-    snprintf(menu_items[i], sizeof menu_items[i], "ITEM%d.BIN", i + 1);
-  start_menu_open = 1;
-  int mv_top = TASKBAR_Y - (3 * 20 + 8) - 12;
-  int mv_left = 4, mv_right = 224;
-
-  /* A repair fully under the menu is held back. */
-  wm_pixel_queue_expose(w, mv_left + 6, mv_top + 10, 100, 60);
-  wm_pixel_service_frame();
-  drain(rd, buf, sizeof buf);
-  check(buf[0] == '\0', "repair under an open menu is held back");
-  check(w->pix_expose_n == 0, "held-back repair leaves the queue");
-
-  /* A repair straddling the menu's right edge keeps only the visible
-   * part (screen 200..300 -> content 198..298; the menu ends at 222). */
-  wm_pixel_queue_expose(w, mv_right - 24, mv_top + 10, 100, 40);
-  wm_pixel_service_frame();
-  drain(rd, buf, sizeof buf);
-  /* Content coords: y = mv_top+10-34, x visible from 222 (menu right edge). */
-  {
-    char want[96];
-    snprintf(want, sizeof want, "\033[E 222;%d;76;40~", mv_top + 10 - 34);
-    check(strcmp(buf, want) == 0, "repair is clipped to the part outside the menu");
-  }
-
-  /* A full repair while the menu is open splits around it.  Content is
-   * (2,34,SCREEN_WIDTH-4,SCREEN_HEIGHT-TASKBAR_H-36); the menu covers
-   * content x 2..222, and from y = mv_top-34 to the content bottom. */
-  {
-    int cw = SCREEN_WIDTH - 4;
-    int ch = (SCREEN_HEIGHT - TASKBAR_H) - 36;
-    int my = mv_top - 34;                    /* menu top in content coords */
-    int bh = (34 + ch) - (34 + my);          /* height below the menu top */
-    char want[192];
-    snprintf(want, sizeof want,
-             "\033[E 0;0;%d;%d~\033[E 0;%d;2;%d~\033[E 222;%d;%d;%d~",
-             cw, my, my, bh, my, cw - 222, bh);
-    wm_pixel_queue_expose_all(w);
-    wm_pixel_service_frame();
-    drain(rd, buf, sizeof buf);
-    check(strcmp(buf, want) == 0, "full repair splits around the open menu");
-  }
-
-  /* An app flush re-stamps the menu over the app's pixels, while the
-   * pointer (above everything) still re-stamps over the content. */
-  if (graphics_init() != 0) { check(0, "graphics_init"); return; }
-  graphics_reset_base_clip();
-  set_flush_callback(count_flush);
-  restamp_flushes = 0;
-  graphics_draw_rect(mv_left, mv_top, 220, 92, MARKER);  /* "the app painted" */
-  graphics_draw_pixel(10, 300, MARKER);                  /* outside the menu */
-  mouse_x = 500; mouse_y = 300;                          /* inside the content */
-  w->pix_restamp = 1;
-  wm_pixel_service_frame();
-  check(restamp_flushes >= 1, "an app flush pushes a re-stamp flush");
-  check(graphics_get_pixel(200, mv_top + 60) == (uint32_t)THEME_SURFACE,
-        "the menu is re-stamped over the app's pixels");
-  check(graphics_get_pixel(10, 300) == MARKER,
-        "the re-stamp is clipped to the menu rectangle");
-  check(graphics_get_pixel(mouse_x, mouse_y) == (uint32_t)THEME_TEXT,
-        "the pointer still re-stamps over the content");
-
-  /* Pointer tracking: silent while a menu is open, and the live position
-   * is reported once the menu closes. */
-  desktop_send_hook = cap_hook;
-  cap_reset();
-  wm_hover_service(100, 200, 7000);
-  check(cap_calls == 0, "no tracking while a menu is open");
-  cap_reset();
-  wm_hover_service(140, 260, 7100);
-  check(cap_calls == 0, "the pointer moving under a menu stays silent");
-  start_menu_open = 0;
-  cap_reset();
-  wm_hover_service(140, 260, 7200);
-  check(cap_calls == 1 && cap_is("\033[T140;260~"),
-        "closing the menu reports the live position");
-  cap_reset();
-  wm_hover_service(140, 260, 7300);
-  check(cap_calls == 0, "then a still pointer stays silent again");
-  desktop_send_hook = 0;
-
-  set_flush_callback(0);
-  wm_init();
-  num_windows = 0;
-}
-
 int main(void) {
   printf("[TEST] desktop pixel-mode surface (X11 support)\n");
 
@@ -675,12 +431,9 @@ int main(void) {
   test_pointer_opt_in();
   test_repair_queue();
   test_scene_skips_pixel_content();
-  test_wallpaper_carve();
-  test_restamp();
   test_pixel_input();
   test_hover_tracking();
   test_reflow_renotify();
-  test_menu_overlay_protection();
 
   printf("[TEST] %d checks, %d failed\n", checks, fails);
   if (fails) {

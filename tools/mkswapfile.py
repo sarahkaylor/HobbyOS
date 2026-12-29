@@ -78,11 +78,15 @@ def write_swap_image(out_path: str, size_bytes: int, label: str = "") -> int:
 
 
 def find_tool(names: list[str]) -> str | None:
+    # Homebrew's keg-only e2fsprogs FIRST: the Android SDK's e2fsprogs
+    # (1.42) cannot read metadata_csum images and fails e2fsck -fn with
+    # "Get a newer version of e2fsck!" when it shadows the Homebrew one
+    # on PATH (mirrors tools/mkdisk_ext2.py find_tool).
     search_path = os.pathsep.join(
         [
-            os.environ.get("PATH", ""),
             "/opt/homebrew/opt/e2fsprogs/sbin",
             "/opt/homebrew/opt/e2fsprogs/bin",
+            os.environ.get("PATH", ""),
             "/opt/homebrew/sbin",
             "/opt/homebrew/bin",
             "/usr/local/sbin",

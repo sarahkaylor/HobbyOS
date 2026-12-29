@@ -44,7 +44,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, REPO)
 from run_icewm_test import Qmp, ppm_pixels, screen_stats  # noqa: E402  (repo helpers)
 
-MK = ["make", "-C", REPO, "ARCH=intel", "DESKTOP=icewm"]
+MK = ["make", "-C", REPO, "ARCH=intel"]
 
 
 def log(msg):
@@ -195,7 +195,7 @@ def main():
         return 2
 
     if not args.no_build:
-        log("building DESKTOP=icewm disk (make ... disk.img)")
+        log("building desktop disk (make ... disk.img)")
         env = dict(os.environ, TOOLS_SKIP=os.environ.get("TOOLS_SKIP", "1"))
         r = subprocess.run(MK + ["disk.img"], cwd=REPO, capture_output=True,
                            text=True, env=env)

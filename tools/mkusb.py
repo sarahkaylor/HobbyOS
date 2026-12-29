@@ -247,7 +247,6 @@ SLIM_KEEP_FILES = {
     "SELFHOST.BIN",
     "INSTALL.BIN",
     "FBCON.BIN",
-    "DESKTOP.BIN",
     "CONSOLE.BIN",
     "SH.BIN",
     "SHELL.BIN",

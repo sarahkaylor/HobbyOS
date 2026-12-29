@@ -8,9 +8,9 @@
  *      first repeat, the repeat period, arrows as ESC sequences, printable
  *      bytes, release-followed-by-nothing, and silence while a menu is open.
  *
- * desktop.c is included directly (pong_test-style) so the file-scope
- * helpers and state under test are reachable; the test binary links the
- * graphics/window/compat objects like the other desktop host tests.
+ * wmcore.c is included directly so the file-scope helpers and state under
+ * test are reachable; the test binary links the graphics/window/compat
+ * objects like the other window-protocol host tests.
  */
 
 #include <stdio.h>
@@ -21,15 +21,12 @@
 #include "../user_include/libc.h"
 #include "../user_include/graphics/graphics.h"
 #include "../user_include/graphics/window.h"
-#include "../user_include/graphics/desktop_damage.h"
 
 extern void wm_init(void);
 extern void wm_remove_window(int id);
 extern int wm_create_window(uint32_t bg_color, int pid, int stdout_fd, int stdin_fd);
 
-#define main desktop_main
-#include "../user/desktop.c"
-#undef main
+#include "../user/wmcore.c"
 
 static int fails = 0, checks = 0;
 
@@ -144,7 +141,6 @@ static void test_key_may_repeat(void) {
 static void test_repeat_delay_and_period(void) {
   int rd, id = make_window_with_pipe(&rd);
   (void)id;
-  start_menu_open = menu_open = app_menu_open = 0;
 
   arm(106, 0, 0);                       /* Right arrow */
   key_repeat_tick(150);
@@ -169,7 +165,6 @@ static void test_repeat_delay_and_period(void) {
 static void test_repeat_letter_and_up_arrow(void) {
   int rd, id = make_window_with_pipe(&rd);
   (void)id;
-  start_menu_open = menu_open = app_menu_open = 0;
 
   arm(31, 0, 0);                        /* 's' */
   key_repeat_tick(500);
@@ -186,19 +181,7 @@ static void test_repeat_letter_and_up_arrow(void) {
 
 static void test_repeat_quiet_contexts(void) {
   int rd, id = make_window_with_pipe(&rd);
-  (void)id;
   char buf[32];
-
-  start_menu_open = 1; menu_open = 0; app_menu_open = 0;
-  arm(106, 0, 0);
-  key_repeat_tick(900);
-  check(drain(rd, buf, sizeof buf) == 0, "no repeat while the Apps menu is open");
-  start_menu_open = 0;
-
-  menu_open = 1;
-  key_repeat_tick(900);
-  check(drain(rd, buf, sizeof buf) == 0, "no repeat while the right-click menu is open");
-  menu_open = 0;
 
   focused_window = -1;
   arm(106, 0, 0);
@@ -356,7 +339,6 @@ static void test_mods_stamp_keys(void) {
 
 static void test_mods_stamp_repeat(void) {
   int rd, id = make_pixel_window(&rd);
-  start_menu_open = menu_open = app_menu_open = 0;
   set_mods(0, 0, 0);
   cap_reset();
 
@@ -576,7 +558,6 @@ static void test_nonwindowed_owner(void) {
   wm_init();
   num_windows = 0;
   focused_window = -1;
-  start_menu_open = menu_open = app_menu_open = 0;
   set_nonwindowed_key_owner(42, gp[1]);
 
   char buf[32];

@@ -15,7 +15,7 @@
  *      tail, \f clears, \b backspaces) -- the terminal path must not have
  *      disturbed them.
  *
- * desktop.c is included directly (desktop_input_test-style) so the byte
+ * wmcore.c is included directly (desktop_input_test-style) so the byte
  * dispatch and file-scope state under test are reachable; the test binary
  * links the graphics/window/compat objects like the other desktop tests.
  */
@@ -28,15 +28,12 @@
 #include "../user_include/libc.h"
 #include "../user_include/graphics/graphics.h"
 #include "../user_include/graphics/window.h"
-#include "../user_include/graphics/desktop_damage.h"
 
 extern void wm_init(void);
 extern void wm_remove_window(int id);
 extern int wm_create_window(uint32_t bg_color, int pid, int stdout_fd, int stdin_fd);
 
-#define main desktop_main
-#include "../user/desktop.c"
-#undef main
+#include "../user/wmcore.c"
 
 static int fails = 0, checks = 0;
 

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-Headless boot test for the IceWM secondary desktop (icewm.md §4.5, M5/M6).
+Headless boot test for the IceWM desktop (icewm.md §4.5, M5/M6).
 
-Builds a DESKTOP=icewm disk, boots it in QEMU (intel: KVM when /dev/kvm
+Builds a desktop disk (IceWM is HobbyOS's only desktop), boots it in QEMU
+(intel: KVM when /dev/kvm
 exists), follows the XSESSION.BIN serial log ("[XSESS] ..." lines) and takes
 QMP screenshots.  Every wait is bounded; only the QEMU this script started is
 ever killed (never pkill — other VMs may be running).
@@ -10,15 +11,16 @@ ever killed (never pkill — other VMs may be running).
 Scenarios:
   --stubs  (M5) X binaries are the stub programs from `make icewm-stubs`
            (src/user/x11sess/xstub.c): the stub "server" lives 4 s and exits
-           3, so the run must show the whole session path AND the fallback:
+           3, so the run must show the whole session path AND the clean end:
              kernel launches XSESSION.BIN -> env + /tmp/.X11-unix -> spawns
              XHOBBY.BIN (args/env visible in the stub's log) -> spawns
              ICEWMBG.BIN + ICEWM.BIN -> server dies -> WM stopped ->
-             "[XSESS] FALLBACK" -> DESKTOP.BIN draws the HobbyOS desktop.
+             "[XSESS] session over" + no fallback desktop (DESKTOP.BIN is
+             retired, so nothing else draws the screen).
   default  (M6) the real X stack from X11_BUILD_DIR (default
            third_party/x11/build/<arch>): the server must become ready, the
-           session must stay up (no FALLBACK) for --settle seconds and the
-           screen must not be black; IceWM's taskbar shows and the start
+           session must stay up (no "session over") for --settle seconds and
+           the screen must not be black; IceWM's taskbar shows and the start
            menu opens; then (icewm.md §9, skip with --no-apps) CONSOLE (a
            text app) and XCALC (a pixel app) are launched from the start
            menu's Apps submenu through HBHOST.BIN: typed input must render
@@ -146,10 +148,10 @@ def build(args):
         subprocess.run(mk + ["icewm-stubs"], cwd=REPO, check=True)
     extra = [f"X11_BUILD_DIR={args.x11_build_dir}"] if args.x11_build_dir else []
     extra += args.make_arg
-    log(f"[TEST] building DESKTOP=icewm disk.img {' '.join(extra)}")
-    r = subprocess.run(mk + ["DESKTOP=icewm"] + extra + ["disk.img"], cwd=REPO)
+    log(f"[TEST] building desktop disk.img {' '.join(extra)}")
+    r = subprocess.run(mk + extra + ["disk.img"], cwd=REPO)
     if r.returncode != 0:
-        log("[TEST] FAIL: DESKTOP=icewm disk.img build failed")
+        log("[TEST] FAIL: desktop disk.img build failed")
         sys.exit(2)
 
 
@@ -222,14 +224,18 @@ class Serial:
 
 
 # ------------------------------------------------------- HBHOST (§9) ---
-# The generated /ICEWM/menu (src/user/x11sess/gen-icewm-menu.sh) puts
-# "Apps" first; on the 1920x1080 screen with the default theme its
-# submenu rows are 21 px apart starting at y=750 (CONSOLE, FILES, CALC,
-# XCALC, ...), the same order as desktop.c's pinned_apps[].
+# The generated /ICEWM/menu (src/user/x11sess/gen-icewm-menu.sh) opens its
+# main panel at the lower left: Files (X11), Office, Apps, Games, All
+# programs ... (measured on the 1920x1080 default theme: the Apps row centre
+# is y=752).  The Apps submenu opens to the right (x ~240..350) with its first
+# row (CONSOLE) at the same y=752 and 21 px pitch: CONSOLE, FILES, CALC,
+# XCALC, ... -- the generator's PINNED_APPS order (index 0 = CONSOLE).
 START_BTN = (25, H - 13)
-APPS_ROW = (60, 835)
+APPS_ROW = (60, 752)
+SUBMENU_X = 300
+APPS_FIRST_Y = 752
 def apps_item_y(i):
-    return 750 + 21 * i
+    return APPS_FIRST_Y + 21 * i
 
 
 def region_changed(a_ppm, b_ppm, x0, y0, x1, y1, step=3):
@@ -263,7 +269,7 @@ def hbhost_checks(args, qmp, ser, proc, shot, absmove, button, failures, deadlin
         time.sleep(3 * deadline_scale)
         absmove(*APPS_ROW)
         time.sleep(2 * deadline_scale)
-        click(200, apps_item_y(i))
+        click(SUBMENU_X, apps_item_y(i))
         start = len(ser.text())
         dl = time.time() + 60 * deadline_scale
         i = ser.wait(f"[HBHOST] {name} pid=", dl, proc, start)
@@ -287,7 +293,7 @@ def hbhost_checks(args, qmp, ser, proc, shot, absmove, button, failures, deadlin
     time.sleep(1 * deadline_scale)
 
     # Text app: CONSOLE -> the shell; typed command output must render.
-    if launch(1, "CONSOLE.BIN"):
+    if launch(0, "CONSOLE.BIN"):
         time.sleep(5 * deadline_scale)
         shot("4-console")
         before = os.path.join(args.out_dir, "4-console.ppm")
@@ -307,7 +313,7 @@ def hbhost_checks(args, qmp, ser, proc, shot, absmove, button, failures, deadlin
         time.sleep(2 * deadline_scale)
 
     # Pixel app: XCALC (ESC ] X) -> clicks reach it, the display changes.
-    if launch(4, "XCALC.BIN"):
+    if launch(3, "XCALC.BIN"):
         time.sleep(6 * deadline_scale)
         shot("6-xcalc")
         before = os.path.join(args.out_dir, "6-xcalc.ppm")
@@ -402,7 +408,7 @@ def main():
             failures.append(f"screendump {name} failed")
             return 0.0, 0, False
 
-        pos = expect("Mode: DESKTOP (icewm)", "kernel built with DESKTOP=icewm")
+        pos = expect("Mode: DESKTOP (icewm)", "kernel launches the IceWM X session")
         pos = expect("[XSESS] IceWM session launcher starting", "XSESSION.BIN started", pos)
         pos = expect("[XSESS] spawned /XHOBBY.BIN", "X server spawned", pos)
         if args.stubs:
@@ -415,26 +421,22 @@ def main():
             shot("1-session")
             pos = expect("[XSESS] X server pid=", "server exit reaped", pos)
             expect("exited status=3", "server exit status 3 reported", pos)
-            pos = expect("[XSESS] FALLBACK", "fallback to DESKTOP.BIN", pos)
-            pos = expect("Desktop starting...", "HobbyOS desktop started", pos)
-            # Let the desktop paint, then check the screen is the desktop.
-            time.sleep(5 if args.arch == "intel" else 30)
-            frac, ncol, strip = shot("2-fallback-desktop")
-            if frac < 0.5 or ncol < 3 or not strip:
-                failures.append("fallback desktop screenshot does not look like the "
-                                "HobbyOS desktop (black/flat screen or no taskbar)")
+            pos = expect("[XSESS] session over", "session ends when the server dies", pos)
+            pos = expect("no fallback desktop", "no fallback desktop (DESKTOP.BIN retired)", pos)
+            if "Desktop starting..." in ser.text():
+                failures.append("the retired native desktop started (DESKTOP.BIN must be gone)")
             if "role=wm" in ser.text() and "window manager pid=" not in ser.text():
-                failures.append("wm stub was not stopped/reaped before the fallback")
+                failures.append("wm stub was not stopped/reaped before the session ended")
         else:
             pos = expect("[XSESS] server ready", "X server accepted on /tmp/.X11-unix/X0", pos)
             pos = expect("[XSESS] session running", "IceWM session running", pos)
             end = time.time() + args.settle
             while time.time() < end and proc.poll() is None:
-                if "[XSESS] FALLBACK" in ser.text():
+                if "[XSESS] session over" in ser.text():
                     break
                 time.sleep(0.5)
-            if "[XSESS] FALLBACK" in ser.text():
-                failures.append("session fell back to DESKTOP.BIN (see serial log)")
+            if "[XSESS] session over" in ser.text():
+                failures.append("IceWM session ended during settle (see serial log)")
             frac, ncol, strip = shot("1-icewm")
             if frac < 0.05 or ncol < 2:
                 failures.append("IceWM session screenshot is black/flat")

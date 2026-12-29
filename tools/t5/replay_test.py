@@ -21,20 +21,22 @@ replays = sorted(glob.glob(os.path.join(rep_dir, "*.jsonl")))
 check(len(replays) >= 5, f"{len(replays)} per-game replay scripts present (>=5 games)")
 
 # GB-213: the corpus must cover every title the launcher pins, and the pinned
-# list lives in src/user/desktop.c -- restating it here is how the launcher (7),
-# the generator (5) and the tree (6) drifted apart in the first place.  STARDUST
-# had a hand-rolled harness until b1dbe01b deleted it citing a
-# tools/t5/run-stardust.sh that never existed; nothing noticed for 12 days.
+# list lives in the IceWM start-menu generator (src/user/x11sess/gen-icewm-menu.sh)
+# -- restating it here is how the launcher (7), the generator (5) and the tree
+# (6) drifted apart in the first place.  STARDUST had a hand-rolled harness
+# until b1dbe01b deleted it citing a tools/t5/run-stardust.sh that never
+# existed; nothing noticed for 12 days.
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+GEN_MENU = os.path.join(ROOT, "src", "user", "x11sess", "gen-icewm-menu.sh")
 def pinned_games(path):
     txt = open(path).read()
-    m = re.search(r"pinned_games\[\]\s*=\s*\{(.*?)\};", txt, re.S)
+    m = re.search(r'^PINNED_GAMES="([^"]*)"', txt, re.M)
     if not m:
-        raise ValueError(f"{path}: no pinned_games[] initializer")
-    return re.findall(r'"([A-Za-z0-9_.]+)"', m.group(1))
+        raise ValueError(f"{path}: no PINNED_GAMES= line")
+    return m.group(1).split()
 
-pinned = pinned_games(os.path.join(ROOT, "src", "user", "desktop.c"))
-check(len(pinned) >= 5, f"{len(pinned)} titles pinned in desktop.c: {', '.join(pinned)}")
+pinned = pinned_games(GEN_MENU)
+check(len(pinned) >= 5, f"{len(pinned)} titles pinned in gen-icewm-menu.sh: {', '.join(pinned)}")
 have = {os.path.basename(r)[:-len('.jsonl')].upper() + '.BIN' for r in replays}
 missing = [g for g in pinned if g not in have]
 check(not missing,

@@ -73,7 +73,6 @@
 #include "dialog.h"
 #include "filedialog.h"
 #include "resolv.h"
-#include "graphics/desktop_damage.h"
 #include "graphics/font.h"
 #include "graphics/graphics.h"
 #include "graphics/icons.h"

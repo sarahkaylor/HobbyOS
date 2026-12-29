@@ -49,7 +49,6 @@ sys.path.insert(0, REPO)
 MK_CHROME_DISK = os.path.join(REPO, "tools", "chrome", "mk_chrome_disk.py")
 MK_DEBIAN_ROOTFS = os.path.join(REPO, "tools", "chrome", "mk_debian13_rootfs.sh")
 GEN_ICEWM_MENU = os.path.join(REPO, "src", "user", "x11sess", "gen-icewm-menu.sh")
-DESKTOP_C = os.path.join(REPO, "src", "user", "desktop.c")
 
 
 def find_tool(names: list[str]) -> str | None:
@@ -786,7 +785,7 @@ def build_kernel_and_libc(arch: str) -> str:
         if os.path.exists(elf):
             os.unlink(elf)
     cmd = [
-        "make", f"ARCH={arch}", "MODE=desktop", "DESKTOP=icewm",
+        "make", f"ARCH={arch}", "MODE=desktop",
         "LIBC_BUILTIN_OBJS=", "LIBC_X11EXT_BUILTIN_OBJS=",
         "-j8", "hobbyos.elf", f"obj/{arch}/libc.a", f"obj/{arch}/LDHOBBY.SO",
     ]
@@ -871,7 +870,7 @@ def run_self_contained(arch: str, timeout_s: int, keep_log: str | None) -> int:
         shutil.copyfile(os.path.join(REPO, "obj", arch, "LDHOBBY.SO"), os.path.join(hb_root, "LDHOBBY.SO"))
         compile_native_dyn_elf(arch, NATIVE_DYN_ELF_C, os.path.join(hb_root, "NATDYN.BIN"), td, "natdyn")
         subprocess.run(
-            ["sh", GEN_ICEWM_MENU, hb_root, DESKTOP_C, os.path.join(hb_root, "ICEWM")],
+            ["sh", GEN_ICEWM_MENU, hb_root, os.path.join(hb_root, "ICEWM")],
             check=True,
             stdout=subprocess.DEVNULL,
         )

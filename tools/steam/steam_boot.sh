@@ -153,13 +153,12 @@ fi
 
 if [ "$NO_BUILD" = 0 ]; then
   say "=== steam: build kernel + MODE=test disk (ARCH=$ARCH) ==="
-  # MEDIA_SKIP=1 is unnecessary here: MODE=test selects DESKTOP=hobby, which
-  # keeps the GTK3/Parole stages (and their download) out of the build.
+  # MODE=test builds no desktop (and no X stack), which keeps the GTK3/Parole
+  # stages (and their download) out of the build.
   if [ "$DESKTOP_MODE" = 1 ]; then
-    # IceWM only: DESKTOP=icewm + MEDIA_SKIP=1 is exactly the desktop the user
-    # runs, and it keeps the GTK3/Parole media apps (and their ffmpeg build) out
-    # of the image entirely — see docs/steam.md §7.
-    B_MODE="MODE=desktop DESKTOP=icewm MEDIA_SKIP=1"
+    # IceWM is the only desktop; MEDIA_SKIP=1 keeps the GTK3/Parole media apps
+    # (and their ffmpeg build) out of the image entirely — see docs/steam.md §7.
+    B_MODE="MODE=desktop MEDIA_SKIP=1"
   else
     B_MODE="MODE=test"
   fi

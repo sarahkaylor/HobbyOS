@@ -1,8 +1,8 @@
 /*
  * XSESSION.BIN — the IceWM session launcher (icewm.md §2, §4.3, §4.5; M5).
  *
- * Launched by the kernel INSTEAD of DESKTOP.BIN when the kernel is built
- * with DESKTOP=icewm (-DKERNEL_DESKTOP_ICEWM, src/kernel/main.c).  It:
+ * IceWM is HobbyOS's only desktop environment: the kernel's MODE=desktop
+ * branch always launches XSESSION.BIN (src/kernel/main.c).  It:
  *
  *   1. builds the session environment (DISPLAY=:0, HOME, FONTCONFIG_FILE,
  *      PATH, ...; optional extra KEY=VALUE lines from /X11/XSESSION.ENV),
@@ -15,8 +15,8 @@
  *   5. spawns ICEWMBG.BIN (optional), ICEWM.BIN (required) and an optional
  *      demo client,
  *   6. reaps children; when the server or the window manager goes away the
- *      session ends: the rest is terminated and XSESSION execs DESKTOP.BIN,
- *      so a broken X stack never strands the user on a black screen.
+ *      session ends: the rest is terminated and XSESSION exits.  There is
+ *      no fallback desktop — the native DESKTOP.BIN manager is retired.
  *
  * Every serial line is prefixed "[XSESS]" (run_icewm_test.py greps them).
  * Nothing here blocks unboundedly except the final reap wait, which is the
@@ -102,8 +102,6 @@ static char *const kDemoArgs[] = {"XEYESR.BIN", NULL};
  * under IceWM (the binary self-quits after a few seconds). */
 static const char *const kGtkDemoPath = "/GTK.BIN";
 static char *const kGtkDemoArgs[] = {"GTK.BIN", NULL};
-
-static const char *const kFallbackPath = "/DESKTOP.BIN";
 
 static const char *const kBaseEnv[] = {
   "DISPLAY=" XSESS_DISPLAY,
@@ -683,30 +681,13 @@ static int wait_server(int server, int *status) {
   return -1;
 }
 
-static void fallback(const char *why) {
+/* The session is over.  IceWM is HobbyOS's only desktop environment: there
+   is no fallback desktop to hand the framebuffer to, so terminate the rest
+   of the session and exit. */
+static void session_end(const char *why) {
   log_ss("session over: ", why);
-  log_s("FALLBACK: launching " "/DESKTOP.BIN");
-  char *const argv[] = {"DESKTOP.BIN", NULL};
-  /* Give the desktop the kernel's start state: no fds (unset 1/2 = the
-     console).  An inherited log pipe nobody drains would block its writes. */
-  relay_pump(0);
-  for (int fd = 0; fd <= 2; fd++) close(fd);
-  if (g_relay_fd >= 0) close(g_relay_fd);
-  g_relay_fd = -1;
-  /* Replace this process: the HobbyOS desktop takes over the framebuffer
-     exactly as when the kernel launches it directly.  The desktop gets the
-     kernel's (empty) environment, not the X session's. */
-  execve(kFallbackPath, argv, NULL);
-  log_sd("ERROR execve(/DESKTOP.BIN) failed errno=", errno,
-         "; trying spawn");
-  int pid = spawn_ex(kFallbackPath, argv, NULL, 0, 0);
-  if (pid < 0) {
-    log_s("ERROR cannot start /DESKTOP.BIN either; giving up");
-    exit(1);
-  }
-  int status;
-  xs_waitpid(pid, &status, 0);
-  exit(0);
+  log_s("no fallback desktop (IceWM is the only desktop); exiting");
+  exit(1);
 }
 
 int main(void) {
@@ -717,25 +698,25 @@ int main(void) {
   ensure_dir("/tmp/.X11-unix");
 
   int server = start(kServerPath, kServerArgs, 1);
-  if (server < 0) fallback("X server could not be started");
+  if (server < 0) session_end("X server could not be started");
 
   int status = 0;
   int ready = wait_server(server, &status);
   if (ready == 0) {
     describe_exit("X server died during startup:", server, status);
-    fallback("X server died before it was ready");
+    session_end("X server died before it was ready");
   }
   if (ready < 0) {
     log_sd("ERROR server not accepting on " XSESS_SOCKET " after ",
            XSESS_READY_MS, " ms");
     stop_child("X server", server);
-    fallback("X server never became ready");
+    session_end("X server never became ready");
   }
 
   int services = start_desktop_services(server, &status);
   if (services == -2) {
     describe_exit("X server died during services startup:", server, status);
-    fallback("X server died while starting desktop services");
+    session_end("X server died while starting desktop services");
   }
 
   int hbrdp = start_hbrdp_fallback();
@@ -762,7 +743,7 @@ int main(void) {
       }
       stop_child("desktop services", services);
       stop_child("X server", server);
-      fallback("window manager could not be started");
+      session_end("window manager could not be started");
     }
     demo = start(kDemoPath, kDemoArgs, 0);
     (void)start(kGtkDemoPath, kGtkDemoArgs, 0);
@@ -848,6 +829,6 @@ int main(void) {
   }
   stop_child("desktop services", services);
   stop_child("X server", server);
-  fallback(why);
+  session_end(why);
   return 0;
 }

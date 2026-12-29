@@ -167,9 +167,9 @@ _iw_clients() {
 
 # "hbhost" sub-step (icewm.md §9, lane apps): HBHOST.BIN, the native-app
 # host -- one native HobbyOS app in a real X window over a virtual display.
-# Compiles the default desktop's own window-protocol code unchanged
-# (src/user/desktop.c via hbhost_desk.c, src/user/graphics/{graphics,window}.c,
-# src/user/games_scan.c) with this stage's CC, plus the libX11 side.
+# Compiles this tree's window-protocol core (src/user/wmcore.c via
+# hbhost_desk.c, src/user/graphics/{graphics,window}.c) with this stage's
+# CC, plus the libX11 side.
 # Runs with "clients" (or alone: --only hbhost).
 _iw_hbhost() {
   { hb_want hbhost || hb_want clients; } || { hb_log "hbhost: skipped (--only)"; return 0; }
@@ -177,7 +177,7 @@ _iw_hbhost() {
   : > "$HB_LOG_DIR/hbhost.log"
   local inc="-I$HB_REPO/src/user_include/graphics -I$HB_REPO/src/user/hbhost"
   local f objs=""
-  for f in hbhost/hbhost.c hbhost/hbhost_desk.c graphics/graphics.c graphics/window.c games_scan.c; do
+  for f in hbhost/hbhost.c hbhost/hbhost_desk.c graphics/graphics.c graphics/window.c; do
     local n; n=$(basename "$f" .c)
     # shellcheck disable=SC2046,SC2086
     hb_run hbhost "$CC" $CFLAGS $inc $("$PKG_CONFIG" --cflags x11) -c "$HB_REPO/src/user/$f" -o "$o/$n.o"

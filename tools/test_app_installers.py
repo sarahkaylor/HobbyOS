@@ -50,7 +50,6 @@ INSTALLERS = [
 ]
 SRC_DIR = os.path.join(REPO, "src", "user", "installers")
 GEN_MENU = os.path.join(REPO, "src", "user", "x11sess", "gen-icewm-menu.sh")
-DESKTOP_C = os.path.join(REPO, "src", "user", "desktop.c")
 
 failures: list[str] = []
 
@@ -112,7 +111,7 @@ def test_scripts() -> None:
 
 def run_gen_menu(disk: str, out: str) -> tuple[str, str]:
     r = subprocess.run(
-        ["sh", GEN_MENU, disk, DESKTOP_C, out],
+        ["sh", GEN_MENU, disk, out],
         capture_output=True,
         text=True,
     )

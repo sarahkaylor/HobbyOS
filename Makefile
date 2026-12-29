@@ -73,7 +73,6 @@ ifneq ($(filter lo_test_run lo_test_build,$(MAKECMDGOALS)),)
 endif
 MODE ?= desktop
 ifneq ($(filter usb-image installer_e2e_test,$(MAKECMDGOALS)),)
-  DESKTOP := icewm
   TOOLS_SKIP ?= 1
   STAGE_TOOLS ?= 0
   MEDIA_SKIP ?= 1
@@ -98,7 +97,7 @@ QEMU_SMP ?= 8
 #     llvmpipe counts as "accelerated") — only when a real interactive
 #     display is in play: MODE=desktop AND DISPLAY set AND QEMU_ARGS does
 #     not force `-display none` AND QEMU_GPU != soft.  Everything else
-#     resolves to soft, so every headless tier (test/unit_tests/desktop_test
+#     resolves to soft, so every headless tier (test/unit_tests/pong_test
 #     modes, the run_*.py E2E overrides, CI) keeps its exact current
 #     behavior: plain 2D device + `-display none`.
 #     ARCH=intel: auto picks GL only when the patched QEMU from
@@ -123,30 +122,16 @@ QEMU_GLFIX_X64 := $(wildcard $(QEMU_GLFIX_DIR)/qemu-system-x86_64)
 OBJ_DIR = obj/$(ARCH)
 MODE_FILE = $(OBJ_DIR)/.mode
 
-# Desktop selection (icewm.md §4.5, §10).  DESKTOP selects what the kernel
-# launches in the default (MODE=desktop) branch:
-#   icewm (default for MODE=desktop, i.e. `make run`): XSESSION.BIN
-#                    (src/user/x11sess/), which starts the X server
-#                    XHOBBY.BIN + IceWM and falls back to DESKTOP.BIN if the
-#                    X session dies.  The disk additionally gets the X
-#                    binaries (icewm.md §4.3) and data tree (§4.4) from
-#                    $(X11_BUILD_DIR), built by third_party/x11/build.sh
-#                    when missing.
-#   hobby:           DESKTOP.BIN, the original native HobbyOS desktop.
-#                    `make run DESKTOP=hobby [ARCH=arm]`.
-# Every other MODE (test, unit_tests, desktop_test, apps_test, ...) defaults
-# to hobby: those tiers boot DESKTOP.BIN or no desktop at all, so they never
-# need the X stack (and CI never builds it).  The native-desktop QMP
-# harnesses (run_*_test.py) pass DESKTOP=hobby explicitly.
-# DESKTOP_FILE is the knob's stamp (like MODE_FILE): switching DESKTOP
-# rebuilds main.o and disk.img.  DESKTOP=hobby adds no compiler flag and no
-# disk file (verified by diffing kernel build lines + mdir listings, M5).
-ifeq ($(MODE),desktop)
-DESKTOP ?= icewm
-else
-DESKTOP ?= hobby
-endif
-DESKTOP_FILE = $(OBJ_DIR)/.desktop
+# IceWM is HobbyOS's only desktop environment (icewm.md §10; the native
+# DESKTOP.BIN desktop manager is retired).  The interactive boot (MODE=desktop)
+# launches XSESSION.BIN (src/user/x11sess/), which starts the X server
+# XHOBBY.BIN + IceWM.  That disk additionally gets the X binaries (icewm.md
+# §4.3), the data tree (§4.4) and HBHOST.BIN from $(X11_BUILD_DIR), built by
+# third_party/x11/build.sh when missing.
+# Every other MODE (test, unit_tests, soak, selfhost, pong_test, ...) boots no
+# desktop and never needs the X stack (CI never builds it).  MODE=lo_test
+# stages the X assets too because its in-guest GUI tests need them.
+WITH_ICEWM ?= $(if $(filter desktop lo_test,$(MODE)),1,)
 X11_BUILD_DIR ?= third_party/x11/build/$(ARCH)
 
 # --- APT package-management layer in the installed rootfs -------------------
@@ -235,15 +220,6 @@ MODE_STAMP := $(MODE)$(if $(FUTEX_TRACE),+futex-trace)$(if $(SIG_TRACE),+sig-tra
 CURRENT_MODE := $(shell [ -f $(MODE_FILE) ] && cat $(MODE_FILE) || echo none)
 ifneq ($(CURRENT_MODE),$(MODE_STAMP))
 $(shell mkdir -p $(OBJ_DIR) && echo $(MODE_STAMP) > $(MODE_FILE))
-endif
-
-# Same tracker for the DESKTOP knob (icewm.md §4.5).
-ifeq ($(filter hobby icewm,$(DESKTOP)),)
-$(error DESKTOP must be 'icewm' (default for make run) or 'hobby', got '$(DESKTOP)')
-endif
-CURRENT_DESKTOP := $(shell [ -f $(DESKTOP_FILE) ] && cat $(DESKTOP_FILE) || echo none)
-ifneq ($(CURRENT_DESKTOP),$(DESKTOP))
-$(shell mkdir -p $(OBJ_DIR) && echo $(DESKTOP) > $(DESKTOP_FILE))
 endif
 
 ifeq ($(ARCH),intel)
@@ -422,17 +398,8 @@ else ifeq ($(MODE),so_test)
   # (ET_DYN + PT_INTERP /LDHOBBY.SO -> the interpreter -> LIBC.SO).
   CFLAGS += -DKERNEL_MODE_SO_TEST
   USER_CFLAGS += -DKERNEL_MODE_SO_TEST
-else ifeq ($(MODE),desktop_test)
-  CFLAGS += -DKERNEL_MODE_DESKTOP_TEST
-  USER_CFLAGS += -DDESKTOP_TEST_AUTO_LAUNCH
-else ifeq ($(MODE),apps_test)
-  CFLAGS += -DKERNEL_MODE_APPS_TEST
 else ifeq ($(MODE),pong_test)
   CFLAGS += -DKERNEL_MODE_PONG_TEST
-  USER_CFLAGS += -DDESKTOP_TEST_AUTO_LAUNCH
-else ifeq ($(MODE),filedialog_test)
-  CFLAGS += -DKERNEL_MODE_FILEDIALOG_TEST
-  USER_CFLAGS += -DDESKTOP_TEST_AUTO_LAUNCH
 else ifeq ($(MODE),bigload)
   # L8 x64-loadfix lane: single-v2-load repro for the 30 MB image kernel
   # page fault under KVM.  Boots ONLY BIG.BIN (a synthetic ~30 MB image)
@@ -475,13 +442,6 @@ endif
 # controller registers back; see virtio_blk_init.
 ifeq ($(RW_ALIAS_PROBE),1)
   CFLAGS += -DRW_ALIAS_PROBE=1
-endif
-
-# DESKTOP=icewm (icewm.md §4.5): main.c's default desktop branch launches
-# XSESSION.BIN.  Only src/kernel/main.c reads this macro, so only main.o
-# carries the stamp dependency (see the DESKTOP_FILE rule by XSESSION_BIN).
-ifeq ($(DESKTOP),icewm)
-  CFLAGS += -DKERNEL_DESKTOP_ICEWM
 endif
 
 # W4-kernel (selfhost): in-OS MKFSFAT TCG-timing probe (Mission B).  Set
@@ -598,7 +558,7 @@ endif
 
 # x64 accelerated-path device (see the x64 QEMU_CMD comment): additive and
 # GL-only, paired with `-vga none`.  Empty in every non-GL invocation, so
-# test/unit/soak/desktop_test waves keep their exact historical qemu lines.
+# test/unit/soak/pong_test waves keep their exact historical qemu lines.
 ifeq ($(GX_GPU_GL),1)
   GX_X64_GPU_DEV := -device virtio-gpu-gl-pci -vga none
   ifeq ($(ARCH),intel)
@@ -763,10 +723,7 @@ NETTEST_BIN = $(OBJ_DIR)/nettest.bin
 NETFIX_BIN = $(OBJ_DIR)/netfix.bin
 TIMEOUT_BIN = $(OBJ_DIR)/timeout.bin
 NFSTEST_BIN = $(OBJ_DIR)/nfstest.bin
-DESKTOP_BIN = $(OBJ_DIR)/desktop.bin
 EDITOR_BIN = $(OBJ_DIR)/editor.bin
-EDITOR_T_BIN = $(OBJ_DIR)/EDITOR_T.BIN
-APPS_T_BIN = $(OBJ_DIR)/APPS_T.BIN
 PONG_T_BIN = $(OBJ_DIR)/PONG_T.BIN
 STRESS_TEST_BIN = $(OBJ_DIR)/stress.bin
 # F1.5 (browser.md): floating-point bring-up test.  FPU_T.BIN is 8.3-safe
@@ -1204,14 +1161,6 @@ $(OBJ_DIR)/x11_%.o: src/user/x11/%.c src/user/x11/*.h src/user/x11/include/X11/*
 	@mkdir -p $(OBJ_DIR)
 	$(CC) $(USER_CFLAGS) $(X11_INC) -c $< -o $@
 
-$(OBJ_DIR)/desktop.o: src/user/desktop.c $(USER_LIBC) src/user_include/*.h src/user_include/graphics/*.h
-	@mkdir -p $(OBJ_DIR)
-	$(CC) $(USER_CFLAGS) -c $< -o $@
-
-$(OBJ_DIR)/games_scan.o: src/user/games_scan.c $(USER_LIBC) src/user_include/*.h
-	@mkdir -p $(OBJ_DIR)
-	$(CC) $(USER_CFLAGS) -c $< -o $@
-
 $(OBJ_DIR)/editor.o: src/user/editor.c $(USER_LIBC) $(USER_HDRS)
 	@mkdir -p $(OBJ_DIR)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
@@ -1221,10 +1170,6 @@ $(OBJ_DIR)/user_dialog.o: src/user/dialog.c $(USER_LIBC) $(USER_HDRS)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
 $(OBJ_DIR)/user_filedialog.o: src/user/filedialog.c $(USER_LIBC) $(USER_HDRS)
-	@mkdir -p $(OBJ_DIR)
-	$(CC) $(USER_CFLAGS) -c $< -o $@
-
-$(OBJ_DIR)/user_editor_test.o: src/user/editor_test.c $(USER_LIBC) $(USER_HDRS)
 	@mkdir -p $(OBJ_DIR)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
@@ -1243,10 +1188,6 @@ $(OBJ_DIR)/user_resolv.o: src/user/resolv.c $(USER_LIBC) $(USER_HDRS)
 $(OBJ_DIR)/user_dns_test.o: src/user/dns_test.c $(USER_LIBC) $(USER_HDRS)
 	@mkdir -p $(OBJ_DIR)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
-
-$(OBJ_DIR)/user_desktop_test_wrapper.o: src/user/desktop.c $(USER_LIBC) $(USER_HDRS)
-	@mkdir -p $(OBJ_DIR)
-	$(CC) $(USER_CFLAGS) -Dmain=desktop_main -DDESKTOP_TEST_WRAPPER -c $< -o $@
 
 $(MEM_TEST_BIN): $(OBJ_DIR)/mem_test.o $(OBJ_DIR)/user_libc.o $(OBJ_DIR)/user_malloc.o $(OBJ_DIR)/libc_string.o
 	$(LD) -T src/user/linker.ld -o $(OBJ_DIR)/memtest.elf $^
@@ -1740,39 +1681,9 @@ $(NFSTEST_BIN): $(OBJ_DIR)/user_nfs_test.o $(OBJ_DIR)/user_libc.o $(OBJ_DIR)/use
 	$(LD) -T src/user/linker.ld -o $(OBJ_DIR)/nfs_test.elf $^
 	$(OBJCOPY) -O binary $(OBJ_DIR)/nfs_test.elf $(NFSTEST_BIN)
 
-$(DESKTOP_BIN): $(OBJ_DIR)/desktop.o $(OBJ_DIR)/games_scan.o $(OBJ_DIR)/user_libc.o $(OBJ_DIR)/user_malloc.o $(OBJ_DIR)/libc_string.o $(OBJ_DIR)/user_graphics.o $(OBJ_DIR)/user_window.o
-	$(LD) -T src/user/linker.ld -o $(OBJ_DIR)/desktop_test.elf $^
-	$(OBJCOPY) -O binary $(OBJ_DIR)/desktop_test.elf $(DESKTOP_BIN)
-
 $(EDITOR_BIN): $(OBJ_DIR)/editor.o $(OBJ_DIR)/user_libc.o $(OBJ_DIR)/user_malloc.o $(OBJ_DIR)/libc_string.o $(OBJ_DIR)/user_dialog.o $(OBJ_DIR)/user_filedialog.o
 	$(LD) -T src/user/linker.ld -o $(OBJ_DIR)/editor.elf $^
 	$(OBJCOPY) -O binary $(OBJ_DIR)/editor.elf $(EDITOR_BIN)
-
-$(EDITOR_T_BIN): $(OBJ_DIR)/user_editor_test.o $(OBJ_DIR)/user_desktop_test_wrapper.o $(OBJ_DIR)/games_scan.o $(OBJ_DIR)/user_libc.o $(OBJ_DIR)/user_malloc.o $(OBJ_DIR)/libc_string.o $(OBJ_DIR)/user_graphics.o $(OBJ_DIR)/user_window.o
-	$(LD) -T src/user/linker.ld -o $(OBJ_DIR)/editor_test.elf $^
-	$(OBJCOPY) -O binary $(OBJ_DIR)/editor_test.elf $(EDITOR_T_BIN)
-
-$(OBJ_DIR)/user_apps_test.o: src/user/apps_test.c $(USER_HDRS) $(USER_LIBC)
-	@mkdir -p $(OBJ_DIR)
-	$(CC) $(USER_CFLAGS) -DPAINT_STATS -c $< -o $@
-
-# Same graphics library, built with the test-only paint counter the APPS_T
-# harness reads (see graphics.c).  Production binaries link user_graphics.o.
-$(OBJ_DIR)/user_graphics_stats.o: src/user/graphics/graphics.c $(USER_HDRS)
-	@mkdir -p $(OBJ_DIR)
-	$(CC) $(USER_CFLAGS) -DPAINT_STATS -c $< -o $@
-
-$(APPS_T_BIN): $(OBJ_DIR)/user_apps_test.o $(OBJ_DIR)/user_desktop_test_wrapper.o $(OBJ_DIR)/games_scan.o $(OBJ_DIR)/user_libc.o $(OBJ_DIR)/user_malloc.o $(OBJ_DIR)/libc_string.o $(OBJ_DIR)/user_graphics_stats.o $(OBJ_DIR)/user_window.o
-	$(LD) -T src/user/linker.ld -o $(OBJ_DIR)/apps_test.elf $^
-	$(OBJCOPY) -O binary $(OBJ_DIR)/apps_test.elf $(APPS_T_BIN)
-
-FILEDIALOG_ARROW_T_BIN = $(OBJ_DIR)/FILEDIAL.BIN
-$(OBJ_DIR)/user_filedialog_arrow_test.o: src/user/filedialog_arrow_test.c $(USER_LIBC) $(USER_HDRS)
-	@mkdir -p $(OBJ_DIR)
-	$(CC) $(USER_CFLAGS) -c $< -o $@
-$(FILEDIALOG_ARROW_T_BIN): $(OBJ_DIR)/user_filedialog_arrow_test.o $(OBJ_DIR)/user_desktop_test_wrapper.o $(OBJ_DIR)/games_scan.o $(OBJ_DIR)/user_libc.o $(OBJ_DIR)/user_malloc.o $(OBJ_DIR)/libc_string.o $(OBJ_DIR)/user_graphics.o $(OBJ_DIR)/user_window.o
-	$(LD) -T src/user/linker.ld -o $(OBJ_DIR)/filedialog_arrow_test.elf $^
-	$(OBJCOPY) -O binary $(OBJ_DIR)/filedialog_arrow_test.elf $(FILEDIALOG_ARROW_T_BIN)
 
 DIALOG_TEST_BIN = $(OBJ_DIR)/DIALOG_T.BIN
 $(DIALOG_TEST_BIN): $(OBJ_DIR)/user_dialog_test.o $(OBJ_DIR)/user_libc.o $(OBJ_DIR)/user_malloc.o $(OBJ_DIR)/libc_string.o $(OBJ_DIR)/user_dialog.o $(OBJ_DIR)/user_filedialog.o
@@ -1783,7 +1694,7 @@ $(OBJ_DIR)/user_pong_test.o: src/user/pong_test.c $(USER_LIBC) $(USER_HDRS)
 	@mkdir -p $(OBJ_DIR)
 	$(CC) $(USER_CFLAGS) -DPONG_TEST_WRAPPER -c $< -o $@
 
-$(PONG_T_BIN): $(OBJ_DIR)/user_pong_test.o $(OBJ_DIR)/user_desktop_test_wrapper.o $(OBJ_DIR)/games_scan.o $(OBJ_DIR)/user_libc.o $(OBJ_DIR)/user_malloc.o $(OBJ_DIR)/libc_string.o $(OBJ_DIR)/user_graphics.o $(OBJ_DIR)/user_window.o
+$(PONG_T_BIN): $(OBJ_DIR)/user_pong_test.o $(OBJ_DIR)/user_libc.o $(OBJ_DIR)/user_malloc.o $(OBJ_DIR)/libc_string.o $(OBJ_DIR)/user_graphics.o $(OBJ_DIR)/user_window.o
 	$(LD) -T src/user/linker.ld -o $(OBJ_DIR)/pong_test.elf $^
 	$(OBJCOPY) -O binary $(OBJ_DIR)/pong_test.elf $(PONG_T_BIN)
 
@@ -1997,7 +1908,7 @@ $(eval $(call TU21_PORT_RULE,cmp,$(CMP_BIN)))
 # (third_party/x11/build-curses.sh): static libncursesw/libtinfow for the
 # HobbyOS sysroot plus the compiled hbterm terminfo entry in the stage's
 # disk tree.  The demo is the port's acceptance program; it is staged on
-# DESKTOP=icewm disks, where the X11 stack (and therefore the stage) lives.
+# desktop disks, where the X11 stack (and therefore the stage) lives.
 CURSES_PREFIX ?= $(X11_BUILD_DIR)/prefix
 CURSES_BIN = $(OBJ_DIR)/curses.bin
 CURSES_STAMP = $(CURSES_PREFIX)/.stamps/curses-stage
@@ -2671,8 +2582,8 @@ SQLTEST_BIN = $(OBJ_DIR)/sqltest.bin
 # prerequisite would be passed to ld.lld AS AN INPUT FILE by the
 # recipes' $^.  Names undefined in this config expand to nothing.
 $(FSCKEXT4_BIN) $(INSTALL_BIN) $(FBCON_BIN): .EXTRA_PREREQS += src/user/linker.ld
-$(MEM_TEST_BIN) $(FILE_IO_BIN) $(CONSOLE_BIN) $(SPAWN_TEST_BIN) $(FORK_TEST_BIN) $(HEAP_TEST_BIN) $(GRAPHICS_TEST_BIN) $(WSRF_T_BIN) $(SMP_TEST_BIN) $(SCHED_TEST_BIN) $(PIPETEST_BIN) $(NETTEST_BIN) $(NETFIX_BIN) $(TIMEOUT_BIN) $(NFSTEST_BIN) $(DESKTOP_BIN) $(EDITOR_BIN) $(EDITOR_T_BIN) $(APPS_T_BIN) $(PONG_T_BIN) $(STRESS_TEST_BIN) $(FPU_T_BIN) $(GFXBENCH_BIN) $(MATH_T_BIN) $(THRD_T_BIN) $(TLS_T_BIN) $(DNSTST_BIN) $(CXXSMOKE_BIN) $(CXX_T_BIN) $(CXX_RTTI_T_BIN) $(IPC_T_BIN) $(MMTEST_T_BIN) $(TORTURE_T_BIN) $(BIG_BIN) $(ICU_SMOKE_BIN) $(ERRNO_TEST_BIN) $(SOCK2TST_BIN) $(POLLTST_BIN) $(POLLTSTBRK_BIN) $(BLKTEST_BIN) $(RANDTST_BIN) $(HELLO_BIN) $(SH_BIN) $(LS_BIN) $(CAT_BIN) $(GREP_BIN) $(LESS_BIN) $(TAIL_BIN) $(HEAD_BIN) $(SHELL_TEST_BIN) $(PS_BIN) $(FREE_BIN) $(UPTIME_BIN) $(UNAME_BIN) $(KILL_BIN) $(BASENAME_BIN) $(DIRNAME_BIN) $(SEQ_BIN) $(EXPR_BIN) $(TESTGNU_BIN) $(CP_BIN) $(RM_BIN) $(MV_BIN) $(TOUCH_BIN) $(WC_BIN) $(SED_BIN) $(NANO_BIN) $(HEDGNU_BIN) $(WCTEST_BIN) $(REGTEST_BIN) $(SEDTEST_BIN) $(GREPTEST_BIN) $(PIPEPROBE_BIN) $(SUBPRB_BIN) $(HEDTEST_BIN) $(TAILGN_BIN) $(CUT_BIN) $(CUTTEST_BIN) $(TR_BIN) $(TRTEST_BIN) $(PASTE_BIN) $(PASTE_T_BIN) $(FOLD_BIN) $(FOLDTEST_BIN) $(NL_BIN) $(NLTEST_BIN) $(COMM_BIN) $(COMMTEST_BIN) $(TSORT_BIN) $(TSORT_T_BIN) $(EXPAND_BIN) $(EXPAND_T_BIN) $(UNEXPAND_BIN) $(UNEXPAND_T_BIN) $(CKSUM_BIN) $(CKSUM_T_BIN) $(FATBIG_T_BIN) $(STAGE4K_T_BIN) $(LFN_T_BIN) $(EXT2ROOT_BIN) $(MD5SUM_BIN) $(MD5SUM_T_BIN) $(TAC_BIN) $(TACTEST_BIN) $(CMP_BIN) $(CMPTEST_BIN) $(TAILTEST_BIN) $(PROCCHLD_BIN) $(PROCTEST_BIN) $(SIGTEST_BIN) $(SPAWNEXCHILD_BIN) $(LKSTEST_BIN) $(SORT_BIN) $(UNIQ_BIN) $(PING_BIN) $(NC_BIN) $(IFCONFIG_BIN) $(MONITOR_BIN) $(MONITOR_TEST_BIN) $(SHELL_TEST2_BIN) $(MKDIR_BIN) $(SHELL_TEST3_BIN) $(PONG_BIN) $(MILLIPEDE_BIN) $(DOOM_BIN) $(FILES_BIN) $(CALC_BIN) $(XCALC_BIN) $(ANTFARM_BIN) $(XEYES_BIN) $(XNIBBLER_BIN) $(CLOCK_BIN) $(SYSMON_BIN) $(HEX_BIN) $(TASKS_BIN) $(FIND_BIN) $(DIFF_BIN) $(NOTES_BIN) $(UNIT_BIN) $(WK1C_T_BIN) $(FILEDIALOG_ARROW_T_BIN) $(DIALOG_TEST_BIN) $(SQLTEST_BIN): .EXTRA_PREREQS += src/user/linker.ld
-$(MEM_TEST_BIN) $(FILE_IO_BIN) $(CONSOLE_BIN) $(SPAWN_TEST_BIN) $(FORK_TEST_BIN) $(HEAP_TEST_BIN) $(GRAPHICS_TEST_BIN) $(WSRF_T_BIN) $(SMP_TEST_BIN) $(SCHED_TEST_BIN) $(PIPETEST_BIN) $(NETTEST_BIN) $(NETFIX_BIN) $(TIMEOUT_BIN) $(NFSTEST_BIN) $(DESKTOP_BIN) $(EDITOR_BIN) $(EDITOR_T_BIN) $(APPS_T_BIN) $(PONG_T_BIN) $(STRESS_TEST_BIN) $(FPU_T_BIN) $(GFXBENCH_BIN) $(MATH_T_BIN) $(THRD_T_BIN) $(TLS_T_BIN) $(DNSTST_BIN) $(CXXSMOKE_BIN) $(CXX_T_BIN) $(CXX_RTTI_T_BIN) $(IPC_T_BIN) $(MMTEST_T_BIN) $(TORTURE_T_BIN) $(BIG_BIN) $(ICU_SMOKE_BIN) $(ERRNO_TEST_BIN) $(SOCK2TST_BIN) $(POLLTST_BIN) $(POLLTSTBRK_BIN) $(BLKTEST_BIN) $(RANDTST_BIN) $(HELLO_BIN) $(SH_BIN) $(LS_BIN) $(CAT_BIN) $(GREP_BIN) $(LESS_BIN) $(TAIL_BIN) $(HEAD_BIN) $(SHELL_TEST_BIN) $(PS_BIN) $(FREE_BIN) $(UPTIME_BIN) $(UNAME_BIN) $(KILL_BIN) $(BASENAME_BIN) $(DIRNAME_BIN) $(SEQ_BIN) $(EXPR_BIN) $(TESTGNU_BIN) $(CP_BIN) $(RM_BIN) $(MV_BIN) $(TOUCH_BIN) $(WC_BIN) $(SED_BIN) $(NANO_BIN) $(HEDGNU_BIN) $(WCTEST_BIN) $(REGTEST_BIN) $(SEDTEST_BIN) $(GREPTEST_BIN) $(PIPEPROBE_BIN) $(SUBPRB_BIN) $(HEDTEST_BIN) $(TAILGN_BIN) $(CUT_BIN) $(CUTTEST_BIN) $(TR_BIN) $(TRTEST_BIN) $(PASTE_BIN) $(PASTE_T_BIN) $(FOLD_BIN) $(FOLDTEST_BIN) $(NL_BIN) $(NLTEST_BIN) $(COMM_BIN) $(COMMTEST_BIN) $(TSORT_BIN) $(TSORT_T_BIN) $(EXPAND_BIN) $(EXPAND_T_BIN) $(UNEXPAND_BIN) $(UNEXPAND_T_BIN) $(CKSUM_BIN) $(CKSUM_T_BIN) $(FATBIG_T_BIN) $(STAGE4K_T_BIN) $(LFN_T_BIN) $(EXT2ROOT_BIN) $(MD5SUM_BIN) $(MD5SUM_T_BIN) $(TAC_BIN) $(TACTEST_BIN) $(CMP_BIN) $(CMPTEST_BIN) $(TAILTEST_BIN) $(PROCCHLD_BIN) $(PROCTEST_BIN) $(SIGTEST_BIN) $(SPAWNEXCHILD_BIN) $(LKSTEST_BIN) $(SORT_BIN) $(UNIQ_BIN) $(PING_BIN) $(NC_BIN) $(IFCONFIG_BIN) $(MONITOR_BIN) $(MONITOR_TEST_BIN) $(SHELL_TEST2_BIN) $(MKDIR_BIN) $(SHELL_TEST3_BIN) $(PONG_BIN) $(MILLIPEDE_BIN) $(STARDUST_BIN) $(FILES_BIN) $(CALC_BIN) $(XCALC_BIN) $(ANTFARM_BIN) $(XEYES_BIN) $(XNIBBLER_BIN) $(CLOCK_BIN) $(SYSMON_BIN) $(HEX_BIN) $(TASKS_BIN) $(FIND_BIN) $(DIFF_BIN) $(NOTES_BIN) $(UNIT_BIN) $(WK1C_T_BIN) $(FILEDIALOG_ARROW_T_BIN) $(DIALOG_TEST_BIN) $(SQLTEST_BIN): .EXTRA_PREREQS += src/user/linker.ld
+$(MEM_TEST_BIN) $(FILE_IO_BIN) $(CONSOLE_BIN) $(SPAWN_TEST_BIN) $(FORK_TEST_BIN) $(HEAP_TEST_BIN) $(GRAPHICS_TEST_BIN) $(WSRF_T_BIN) $(SMP_TEST_BIN) $(SCHED_TEST_BIN) $(PIPETEST_BIN) $(NETTEST_BIN) $(NETFIX_BIN) $(TIMEOUT_BIN) $(NFSTEST_BIN) $(EDITOR_BIN) $(PONG_T_BIN) $(STRESS_TEST_BIN) $(FPU_T_BIN) $(GFXBENCH_BIN) $(MATH_T_BIN) $(THRD_T_BIN) $(TLS_T_BIN) $(DNSTST_BIN) $(CXXSMOKE_BIN) $(CXX_T_BIN) $(CXX_RTTI_T_BIN) $(IPC_T_BIN) $(MMTEST_T_BIN) $(TORTURE_T_BIN) $(BIG_BIN) $(ICU_SMOKE_BIN) $(ERRNO_TEST_BIN) $(SOCK2TST_BIN) $(POLLTST_BIN) $(POLLTSTBRK_BIN) $(BLKTEST_BIN) $(RANDTST_BIN) $(HELLO_BIN) $(SH_BIN) $(LS_BIN) $(CAT_BIN) $(GREP_BIN) $(LESS_BIN) $(TAIL_BIN) $(HEAD_BIN) $(SHELL_TEST_BIN) $(PS_BIN) $(FREE_BIN) $(UPTIME_BIN) $(UNAME_BIN) $(KILL_BIN) $(BASENAME_BIN) $(DIRNAME_BIN) $(SEQ_BIN) $(EXPR_BIN) $(TESTGNU_BIN) $(CP_BIN) $(RM_BIN) $(MV_BIN) $(TOUCH_BIN) $(WC_BIN) $(SED_BIN) $(NANO_BIN) $(HEDGNU_BIN) $(WCTEST_BIN) $(REGTEST_BIN) $(SEDTEST_BIN) $(GREPTEST_BIN) $(PIPEPROBE_BIN) $(SUBPRB_BIN) $(HEDTEST_BIN) $(TAILGN_BIN) $(CUT_BIN) $(CUTTEST_BIN) $(TR_BIN) $(TRTEST_BIN) $(PASTE_BIN) $(PASTE_T_BIN) $(FOLD_BIN) $(FOLDTEST_BIN) $(NL_BIN) $(NLTEST_BIN) $(COMM_BIN) $(COMMTEST_BIN) $(TSORT_BIN) $(TSORT_T_BIN) $(EXPAND_BIN) $(EXPAND_T_BIN) $(UNEXPAND_BIN) $(UNEXPAND_T_BIN) $(CKSUM_BIN) $(CKSUM_T_BIN) $(FATBIG_T_BIN) $(STAGE4K_T_BIN) $(LFN_T_BIN) $(EXT2ROOT_BIN) $(MD5SUM_BIN) $(MD5SUM_T_BIN) $(TAC_BIN) $(TACTEST_BIN) $(CMP_BIN) $(CMPTEST_BIN) $(TAILTEST_BIN) $(PROCCHLD_BIN) $(PROCTEST_BIN) $(SIGTEST_BIN) $(SPAWNEXCHILD_BIN) $(LKSTEST_BIN) $(SORT_BIN) $(UNIQ_BIN) $(PING_BIN) $(NC_BIN) $(IFCONFIG_BIN) $(MONITOR_BIN) $(MONITOR_TEST_BIN) $(SHELL_TEST2_BIN) $(MKDIR_BIN) $(SHELL_TEST3_BIN) $(PONG_BIN) $(MILLIPEDE_BIN) $(DOOM_BIN) $(FILES_BIN) $(CALC_BIN) $(XCALC_BIN) $(ANTFARM_BIN) $(XEYES_BIN) $(XNIBBLER_BIN) $(CLOCK_BIN) $(SYSMON_BIN) $(HEX_BIN) $(TASKS_BIN) $(FIND_BIN) $(DIFF_BIN) $(NOTES_BIN) $(UNIT_BIN) $(WK1C_T_BIN) $(DIALOG_TEST_BIN) $(SQLTEST_BIN): .EXTRA_PREREQS += src/user/linker.ld
+$(MEM_TEST_BIN) $(FILE_IO_BIN) $(CONSOLE_BIN) $(SPAWN_TEST_BIN) $(FORK_TEST_BIN) $(HEAP_TEST_BIN) $(GRAPHICS_TEST_BIN) $(WSRF_T_BIN) $(SMP_TEST_BIN) $(SCHED_TEST_BIN) $(PIPETEST_BIN) $(NETTEST_BIN) $(NETFIX_BIN) $(TIMEOUT_BIN) $(NFSTEST_BIN) $(EDITOR_BIN) $(PONG_T_BIN) $(STRESS_TEST_BIN) $(FPU_T_BIN) $(GFXBENCH_BIN) $(MATH_T_BIN) $(THRD_T_BIN) $(TLS_T_BIN) $(DNSTST_BIN) $(CXXSMOKE_BIN) $(CXX_T_BIN) $(CXX_RTTI_T_BIN) $(IPC_T_BIN) $(MMTEST_T_BIN) $(TORTURE_T_BIN) $(BIG_BIN) $(ICU_SMOKE_BIN) $(ERRNO_TEST_BIN) $(SOCK2TST_BIN) $(POLLTST_BIN) $(POLLTSTBRK_BIN) $(BLKTEST_BIN) $(RANDTST_BIN) $(HELLO_BIN) $(SH_BIN) $(LS_BIN) $(CAT_BIN) $(GREP_BIN) $(LESS_BIN) $(TAIL_BIN) $(HEAD_BIN) $(SHELL_TEST_BIN) $(PS_BIN) $(FREE_BIN) $(UPTIME_BIN) $(UNAME_BIN) $(KILL_BIN) $(BASENAME_BIN) $(DIRNAME_BIN) $(SEQ_BIN) $(EXPR_BIN) $(TESTGNU_BIN) $(CP_BIN) $(RM_BIN) $(MV_BIN) $(TOUCH_BIN) $(WC_BIN) $(SED_BIN) $(NANO_BIN) $(HEDGNU_BIN) $(WCTEST_BIN) $(REGTEST_BIN) $(SEDTEST_BIN) $(GREPTEST_BIN) $(PIPEPROBE_BIN) $(SUBPRB_BIN) $(HEDTEST_BIN) $(TAILGN_BIN) $(CUT_BIN) $(CUTTEST_BIN) $(TR_BIN) $(TRTEST_BIN) $(PASTE_BIN) $(PASTE_T_BIN) $(FOLD_BIN) $(FOLDTEST_BIN) $(NL_BIN) $(NLTEST_BIN) $(COMM_BIN) $(COMMTEST_BIN) $(TSORT_BIN) $(TSORT_T_BIN) $(EXPAND_BIN) $(EXPAND_T_BIN) $(UNEXPAND_BIN) $(UNEXPAND_T_BIN) $(CKSUM_BIN) $(CKSUM_T_BIN) $(FATBIG_T_BIN) $(STAGE4K_T_BIN) $(LFN_T_BIN) $(EXT2ROOT_BIN) $(MD5SUM_BIN) $(MD5SUM_T_BIN) $(TAC_BIN) $(TACTEST_BIN) $(CMP_BIN) $(CMPTEST_BIN) $(TAILTEST_BIN) $(PROCCHLD_BIN) $(PROCTEST_BIN) $(SIGTEST_BIN) $(SPAWNEXCHILD_BIN) $(LKSTEST_BIN) $(SORT_BIN) $(UNIQ_BIN) $(PING_BIN) $(NC_BIN) $(IFCONFIG_BIN) $(MONITOR_BIN) $(MONITOR_TEST_BIN) $(SHELL_TEST2_BIN) $(MKDIR_BIN) $(SHELL_TEST3_BIN) $(PONG_BIN) $(MILLIPEDE_BIN) $(STARDUST_BIN) $(FILES_BIN) $(CALC_BIN) $(XCALC_BIN) $(ANTFARM_BIN) $(XEYES_BIN) $(XNIBBLER_BIN) $(CLOCK_BIN) $(SYSMON_BIN) $(HEX_BIN) $(TASKS_BIN) $(FIND_BIN) $(DIFF_BIN) $(NOTES_BIN) $(UNIT_BIN) $(WK1C_T_BIN) $(DIALOG_TEST_BIN) $(SQLTEST_BIN): .EXTRA_PREREQS += src/user/linker.ld
 
 
 $(SQLITE_DIR)/sqlite3.c:
@@ -2754,7 +2665,7 @@ LO_LIBS = $(LO_OBJ_DEPS) $(LO_X11_LIBS)
 .PHONY: lo-x11-libs
 lo-x11-libs: $(OBJ_DIR)/libc.a $(OBJ_DIR)/crt0.o $(OBJ_DIR)/libcxx.a
 ifeq ($(X11_BUILD_DIR),$(LO_X11_DIR))
-ifneq ($(filter icewm,$(DESKTOP))$(filter lo_test,$(MODE)),)
+ifneq ($(WITH_ICEWM),)
 lo-x11-libs: x11-staged
 endif
 endif
@@ -2948,9 +2859,9 @@ xsession: $(XSESSION_BIN)
 
 # Stub X binaries (src/user/x11sess/xstub.c) laid out like a real
 # $(X11_BUILD_DIR) (bin/ + disk/), for exercising XSESSION.BIN before the
-# X stack exists:  make icewm-stubs && make DESKTOP=icewm X11_BUILD_DIR=obj/<arch>/x11stub disk.img
-# The server stub "crashes" after 4 s, so the session must fall back to
-# DESKTOP.BIN (run_icewm_test.py --stubs checks exactly that).
+# X stack exists:  make icewm-stubs && make X11_BUILD_DIR=obj/<arch>/x11stub disk.img
+# The server stub "crashes" after 4 s, so the session ends with no fallback
+# (run_icewm_test.py --stubs checks exactly that).
 X11STUB_DIR = $(OBJ_DIR)/x11stub
 X11STUB_BINS = $(X11STUB_DIR)/bin/XHOBBY.BIN $(X11STUB_DIR)/bin/ICEWM.BIN $(X11STUB_DIR)/bin/ICEWMBG.BIN
 $(OBJ_DIR)/x11stub_role%.o: src/user/x11sess/xstub.c $(USER_HDRS)
@@ -2975,7 +2886,7 @@ icewm-stubs: $(X11STUB_BINS)
 	@printf 'Look="flat"\n' > $(X11STUB_DIR)/disk/ICEWM/themes/default/default.theme
 	@echo "[icewm-stubs] stub X11 build dir: $(X11STUB_DIR)"
 
-# Resolve the X stack for a DESKTOP=icewm disk (icewm.md §4.5): use
+# Resolve the X stack for a desktop disk (icewm.md §4.5): use
 # $(X11_BUILD_DIR) when it carries the required binaries, else build it from
 # source with third_party/x11/build.sh (default build dir only — an explicit
 # X11_BUILD_DIR that lacks them is an error, never a silent rebuild).
@@ -3012,24 +2923,24 @@ x11-staged: $(OBJ_DIR)/libc.a $(OBJ_DIR)/crt0.o $(OBJ_DIR)/libcxx.a
 	if [ "$(X11_BUILD_DIR)" != "third_party/x11/build/$(ARCH)" ]; then \
 	  echo "[x11] ERROR: X11_BUILD_DIR=$(X11_BUILD_DIR) lacks:$$missing (expected in $(X11_BUILD_DIR)/bin/)"; exit 1; fi; \
 	if [ ! -f third_party/x11/build.sh ]; then \
-	  echo "[x11] ERROR: DESKTOP=icewm needs the X11 stack (missing:$$missing in $(X11_BUILD_DIR)/bin/)"; \
+	  echo "[x11] ERROR: the desktop (IceWM) needs the X11 stack (missing:$$missing in $(X11_BUILD_DIR)/bin/)"; \
 	  echo "[x11]        and third_party/x11/build.sh is not in this tree yet (icewm.md §4.2)."; \
 	  echo "[x11]        Point X11_BUILD_DIR at a prebuilt tree, or try the launcher with stubs:"; \
-	  echo "[x11]          make ARCH=$(ARCH) icewm-stubs && make ARCH=$(ARCH) DESKTOP=icewm X11_BUILD_DIR=$(X11STUB_DIR) run"; \
-	  echo "[x11]        Or boot the original native desktop:  make ARCH=$(ARCH) DESKTOP=hobby run"; \
+	  echo "[x11]          make ARCH=$(ARCH) icewm-stubs && make ARCH=$(ARCH) X11_BUILD_DIR=$(X11STUB_DIR) run"; \
 	  exit 1; fi; \
 	echo "[x11] missing:$$missing - building the X11 stack from source (third_party/x11/build.sh --arch $(ARCH) --stage all)"; \
 	bash third_party/x11/build.sh --arch $(ARCH) --stage all -j $(or $(X11_JOBS),8); \
 	for b in $(X11_REQUIRED_BINS); do [ -f "$(X11_BUILD_DIR)/bin/$$b" ] || { echo "[x11] ERROR: build.sh did not produce $(X11_BUILD_DIR)/bin/$$b"; exit 1; }; done
 
 # icewm.md §9 (lane apps): HBHOST.BIN, the native-app host IceWM's menu
-# launches every HobbyOS program through.  It compiles this tree's desktop
-# code (desktop.c, window.c, graphics.c) so it is rebuilt here whenever
-# those change -- via build.sh's "hbhost" sub-step, against the X client
-# libraries in X11_PREFIX (default: the build dir's own prefix).
+# launches every HobbyOS program through.  It compiles this tree's window
+# protocol core (wmcore.c via hbhost_desk.c, window.c, graphics.c) so it is
+# rebuilt here whenever those change -- via build.sh's "hbhost" sub-step,
+# against the X client libraries in X11_PREFIX (default: the build dir's own
+# prefix).
 X11_PREFIX ?= $(X11_BUILD_DIR)/prefix
 HBHOST_SRCS = src/user/hbhost/hbhost.c src/user/hbhost/hbhost_desk.c src/user/hbhost/hbhost.h \
-  src/user/desktop.c src/user/graphics/graphics.c src/user/graphics/window.c src/user/games_scan.c \
+  src/user/wmcore.c src/user/graphics/graphics.c src/user/graphics/window.c \
   src/include/vdisplay.h src/include/syscall.h src/user_include/graphics/window.h
 $(X11_BUILD_DIR)/bin/HBHOST.BIN: $(HBHOST_SRCS) $(OBJ_DIR)/libc.a $(OBJ_DIR)/crt0.o | x11-staged
 	@if [ -f "$(X11_PREFIX)/lib/libX11.a" ]; then \
@@ -3037,13 +2948,10 @@ $(X11_BUILD_DIR)/bin/HBHOST.BIN: $(HBHOST_SRCS) $(OBJ_DIR)/libc.a $(OBJ_DIR)/crt
 	    --prefix $(abspath $(X11_PREFIX)) --stage icewm --only hbhost -j $(or $(X11_JOBS),8); \
 	elif [ -f "$@" ]; then echo "[hbhost] WARN: no libX11 under X11_PREFIX=$(X11_PREFIX); keeping $@"; touch "$@"; \
 	else echo "[hbhost] ERROR: building HBHOST.BIN needs the X client libs: set X11_PREFIX (no $(X11_PREFIX)/lib/libX11.a)"; exit 1; fi
-ifeq ($(DESKTOP),icewm)
+ifneq ($(WITH_ICEWM),)
 disk.img: $(X11_BUILD_DIR)/bin/HBHOST.BIN
 endif
 
-# The DESKTOP knob's disk/kernel wiring.  The stamp prerequisites change no
-# file on the hobby disk; the icewm ones only exist under DESKTOP=icewm.
-$(OBJ_DIR)/main.o: $(DESKTOP_FILE)
 # Linux-ABI Chrome/Steam installer scripts + IceWM launchers.  The disk.img
 # recipe stages them into $(ROOT_STAGE)/usr/local/bin BEFORE stage-disk.sh so
 # gen-icewm-menu.sh emits their IceWM Start-menu entries on this rootfs.
@@ -3055,8 +2963,8 @@ APP_INSTALLER_SCRIPTS = src/user/installers/hobbyos-install-chrome \
 # coreutils' hardcoded "GNU/Linux" -o/-a field to HobbyOS.  Native shells
 # resolve /UNAME.BIN first.
 UNAME_WRAPPER = src/user/uname.sh
-disk.img: $(DESKTOP_FILE) $(APP_INSTALLER_SCRIPTS) $(UNAME_WRAPPER)
-ifeq ($(DESKTOP),icewm)
+disk.img: $(APP_INSTALLER_SCRIPTS) $(UNAME_WRAPPER)
+ifneq ($(WITH_ICEWM),)
 disk.img: $(XSESSION_BIN) x11-staged
 endif
 
@@ -3098,7 +3006,7 @@ endif
 # ncurses port: the acceptance program + the hbterm terminfo tree live on
 # IceWM disks (the curses stage runs with the X stack they are built from;
 # stage-disk.sh copies the stage's disk/TERMINFO tree).
-ifeq ($(DESKTOP),icewm)
+ifneq ($(WITH_ICEWM),)
 disk.img: $(CURSES_BIN)
 ifneq ($(MEDIA_SKIP),1)
 disk.img: $(GTK_BIN) $(PAROLE_BIN)
@@ -3106,7 +3014,7 @@ endif
 endif
 
 disk.img: $(FSCKEXT4_BIN) $(OOMSWAP_BIN) $(INSTALL_BIN) $(FBCON_BIN)
-disk.img: $(TARGET) $(MEM_TEST_BIN) $(FILE_IO_BIN) $(CONSOLE_BIN) $(FORK_TEST_BIN) $(HEAP_TEST_BIN) $(SPAWN_TEST_BIN) $(GRAPHICS_TEST_BIN) $(WSRF_T_BIN) $(SMP_TEST_BIN) $(SCHED_TEST_BIN) $(PIPETEST_BIN) $(NETTEST_BIN) $(TIMEOUT_BIN) $(NFSTEST_BIN) $(DESKTOP_BIN) $(EDITOR_BIN) $(EDITOR_T_BIN) $(DIALOG_TEST_BIN) $(PONG_T_BIN) $(STRESS_TEST_BIN) $(FPU_T_BIN) $(GFXBENCH_BIN) $(MATH_T_BIN) $(ERRNO_TEST_BIN) $(SOCK2TST_BIN) $(POLLTST_BIN) $(POLLTSTBRK_BIN) $(BLKTEST_BIN) $(RANDTST_BIN) $(DNSTST_BIN) $(NETFIX_BIN) $(CXXSMOKE_BIN) $(HELLO_BIN) $(SH_BIN) $(GUESTAGT_BIN) $(LS_BIN) $(CAT_BIN) $(GREP_BIN) $(LESS_BIN) $(TAIL_BIN) $(HEAD_BIN) $(SHELL_TEST_BIN) $(PS_BIN) $(FREE_BIN) $(UPTIME_BIN) $(UNAME_BIN) $(KILL_BIN) $(BASENAME_BIN) $(DIRNAME_BIN) $(SEQ_BIN) $(EXPR_BIN) $(TESTGNU_BIN) $(CP_BIN) $(RM_BIN) $(MV_BIN) $(TOUCH_BIN) $(WC_BIN) $(SED_BIN) $(HEDGNU_BIN) $(WCTEST_BIN) $(CUTTEST_BIN) $(TR_BIN) $(TRTEST_BIN) $(PASTE_BIN) $(PASTE_T_BIN) $(FOLD_BIN) $(FOLDTEST_BIN) $(NL_BIN) $(NLTEST_BIN) $(COMM_BIN) $(COMMTEST_BIN) $(TSORT_BIN) $(TSORT_T_BIN) $(EXPAND_BIN) $(EXPAND_T_BIN) $(UNEXPAND_BIN) $(UNEXPAND_T_BIN) $(CKSUM_BIN) $(CKSUM_T_BIN) $(FATBIG_T_BIN) $(STAGE4K_T_BIN) $(LFN_T_BIN) $(EXT2ROOT_BIN) $(MD5SUM_BIN) $(MD5SUM_T_BIN) $(TAC_BIN) $(TACTEST_BIN) $(CMP_BIN) $(CMPTEST_BIN) $(REGTEST_BIN) $(SEDTEST_BIN) $(GREPTEST_BIN) $(SUBPRB_BIN) $(PIPEPROBE_BIN) $(HEDTEST_BIN) $(TAILGN_BIN) $(CUT_BIN) $(TAILTEST_BIN) $(PROCCHLD_BIN) $(PROCTEST_BIN) $(LKSTEST_BIN) $(SORT_BIN) $(UNIQ_BIN) $(PING_BIN) $(NC_BIN) $(IFCONFIG_BIN) $(SHELL_TEST2_BIN) $(MKDIR_BIN) $(SHELL_TEST3_BIN) $(PONG_BIN) $(MILLIPEDE_BIN) $(STARDUST_BIN) $(FILEDIALOG_ARROW_T_BIN) $(MONITOR_BIN) $(MONITOR_TEST_BIN) $(DESKTOP_APP_BINS) $(XCALC_BIN) $(ANTFARM_BIN) $(XEYES_BIN) $(XNIBBLER_BIN) $(NANO_BIN) $(APPS_T_BIN) $(THRD_T_BIN) $(TLS_T_BIN) $(WK1C_T_BIN) $(CXX_T_BIN) $(CXX_RTTI_T_BIN) $(MMTEST_T_BIN) $(OOMSWAP_BIN) $(IPC_T_BIN) $(ICU_SMOKE_BIN) $(SQLTEST_BIN) $(SIGTEST_BIN) $(SPAWNEXCHILD_BIN) $(TORTURE_T_BIN) $(BIG_BIN) $(SELFHOST_BIN) $(MODE_FILE) $(NES_BIN) $(DOOM_BIN) $(DOOML_BIN) $(SDL_APP_PIE)
+disk.img: $(TARGET) $(MEM_TEST_BIN) $(FILE_IO_BIN) $(CONSOLE_BIN) $(FORK_TEST_BIN) $(HEAP_TEST_BIN) $(SPAWN_TEST_BIN) $(GRAPHICS_TEST_BIN) $(WSRF_T_BIN) $(SMP_TEST_BIN) $(SCHED_TEST_BIN) $(PIPETEST_BIN) $(NETTEST_BIN) $(TIMEOUT_BIN) $(NFSTEST_BIN) $(EDITOR_BIN) $(DIALOG_TEST_BIN) $(PONG_T_BIN) $(STRESS_TEST_BIN) $(FPU_T_BIN) $(GFXBENCH_BIN) $(MATH_T_BIN) $(ERRNO_TEST_BIN) $(SOCK2TST_BIN) $(POLLTST_BIN) $(POLLTSTBRK_BIN) $(BLKTEST_BIN) $(RANDTST_BIN) $(DNSTST_BIN) $(NETFIX_BIN) $(CXXSMOKE_BIN) $(HELLO_BIN) $(SH_BIN) $(GUESTAGT_BIN) $(LS_BIN) $(CAT_BIN) $(GREP_BIN) $(LESS_BIN) $(TAIL_BIN) $(HEAD_BIN) $(SHELL_TEST_BIN) $(PS_BIN) $(FREE_BIN) $(UPTIME_BIN) $(UNAME_BIN) $(KILL_BIN) $(BASENAME_BIN) $(DIRNAME_BIN) $(SEQ_BIN) $(EXPR_BIN) $(TESTGNU_BIN) $(CP_BIN) $(RM_BIN) $(MV_BIN) $(TOUCH_BIN) $(WC_BIN) $(SED_BIN) $(HEDGNU_BIN) $(WCTEST_BIN) $(CUTTEST_BIN) $(TR_BIN) $(TRTEST_BIN) $(PASTE_BIN) $(PASTE_T_BIN) $(FOLD_BIN) $(FOLDTEST_BIN) $(NL_BIN) $(NLTEST_BIN) $(COMM_BIN) $(COMMTEST_BIN) $(TSORT_BIN) $(TSORT_T_BIN) $(EXPAND_BIN) $(EXPAND_T_BIN) $(UNEXPAND_BIN) $(UNEXPAND_T_BIN) $(CKSUM_BIN) $(CKSUM_T_BIN) $(FATBIG_T_BIN) $(STAGE4K_T_BIN) $(LFN_T_BIN) $(EXT2ROOT_BIN) $(MD5SUM_BIN) $(MD5SUM_T_BIN) $(TAC_BIN) $(TACTEST_BIN) $(CMP_BIN) $(CMPTEST_BIN) $(REGTEST_BIN) $(SEDTEST_BIN) $(GREPTEST_BIN) $(SUBPRB_BIN) $(PIPEPROBE_BIN) $(HEDTEST_BIN) $(TAILGN_BIN) $(CUT_BIN) $(TAILTEST_BIN) $(PROCCHLD_BIN) $(PROCTEST_BIN) $(LKSTEST_BIN) $(SORT_BIN) $(UNIQ_BIN) $(PING_BIN) $(NC_BIN) $(IFCONFIG_BIN) $(SHELL_TEST2_BIN) $(MKDIR_BIN) $(SHELL_TEST3_BIN) $(PONG_BIN) $(MILLIPEDE_BIN) $(STARDUST_BIN) $(MONITOR_BIN) $(MONITOR_TEST_BIN) $(DESKTOP_APP_BINS) $(XCALC_BIN) $(ANTFARM_BIN) $(XEYES_BIN) $(XNIBBLER_BIN) $(NANO_BIN) $(THRD_T_BIN) $(TLS_T_BIN) $(WK1C_T_BIN) $(CXX_T_BIN) $(CXX_RTTI_T_BIN) $(MMTEST_T_BIN) $(OOMSWAP_BIN) $(IPC_T_BIN) $(ICU_SMOKE_BIN) $(SQLTEST_BIN) $(SIGTEST_BIN) $(SPAWNEXCHILD_BIN) $(TORTURE_T_BIN) $(BIG_BIN) $(SELFHOST_BIN) $(MODE_FILE) $(NES_BIN) $(DOOM_BIN) $(DOOML_BIN) $(SDL_APP_PIE)
 
 ifeq ($(ROOT_FS),fat16)
   STG_ROOT_TARGET = disk.img
@@ -3123,8 +3031,8 @@ else
 endif
 
 # w2-mtools disk
-disk.img: $(TARGET) $(MEM_TEST_BIN) $(FILE_IO_BIN) $(CONSOLE_BIN) $(FORK_TEST_BIN) $(HEAP_TEST_BIN) $(SPAWN_TEST_BIN) $(GRAPHICS_TEST_BIN) $(WSRF_T_BIN) $(SMP_TEST_BIN) $(SCHED_TEST_BIN) $(PIPETEST_BIN) $(NETTEST_BIN) $(TIMEOUT_BIN) $(NFSTEST_BIN) $(DESKTOP_BIN) $(EDITOR_BIN) $(EDITOR_T_BIN) $(DIALOG_TEST_BIN) $(PONG_T_BIN) $(STRESS_TEST_BIN) $(FPU_T_BIN) $(GFXBENCH_BIN) $(MATH_T_BIN) $(ERRNO_TEST_BIN) $(SOCK2TST_BIN) $(POLLTST_BIN) $(POLLTSTBRK_BIN) $(BLKTEST_BIN) $(RANDTST_BIN) $(DNSTST_BIN) $(NETFIX_BIN) $(CXXSMOKE_BIN) $(HELLO_BIN) $(SH_BIN) $(LS_BIN) $(CAT_BIN) $(GREP_BIN) $(LESS_BIN) $(TAIL_BIN) $(HEAD_BIN) $(SHELL_TEST_BIN) $(PS_BIN) $(FREE_BIN) $(UPTIME_BIN) $(UNAME_BIN) $(KILL_BIN) $(BASENAME_BIN) $(DIRNAME_BIN) $(SEQ_BIN) $(EXPR_BIN) $(TESTGNU_BIN) $(CP_BIN) $(RM_BIN) $(MV_BIN) $(TOUCH_BIN) $(WC_BIN) $(SED_BIN) $(HEDGNU_BIN) $(WCTEST_BIN) $(CUTTEST_BIN) $(TR_BIN) $(TRTEST_BIN) $(PASTE_BIN) $(PASTE_T_BIN) $(FOLD_BIN) $(FOLDTEST_BIN) $(NL_BIN) $(NLTEST_BIN) $(COMM_BIN) $(COMMTEST_BIN) $(TSORT_BIN) $(TSORT_T_BIN) $(EXPAND_BIN) $(EXPAND_T_BIN) $(UNEXPAND_BIN) $(UNEXPAND_T_BIN) $(CKSUM_BIN) $(CKSUM_T_BIN) $(FATBIG_T_BIN) $(STAGE4K_T_BIN) $(LFN_T_BIN) $(EXT2ROOT_BIN) $(MD5SUM_BIN) $(MD5SUM_T_BIN) $(TAC_BIN) $(TACTEST_BIN) $(CMP_BIN) $(CMPTEST_BIN) $(REGTEST_BIN) $(SEDTEST_BIN) $(GREPTEST_BIN) $(SUBPRB_BIN) $(PIPEPROBE_BIN) $(HEDTEST_BIN) $(TAILGN_BIN) $(CUT_BIN) $(TAILTEST_BIN) $(PROCCHLD_BIN) $(PROCTEST_BIN) $(LKSTEST_BIN) $(SORT_BIN) $(UNIQ_BIN) $(PING_BIN) $(NC_BIN) $(IFCONFIG_BIN) $(SHELL_TEST2_BIN) $(MKDIR_BIN) $(SHELL_TEST3_BIN) $(PONG_BIN) $(MILLIPEDE_BIN) $(STARDUST_BIN) $(FILEDIALOG_ARROW_T_BIN) $(MONITOR_BIN) $(MONITOR_TEST_BIN) $(DESKTOP_APP_BINS) $(XCALC_BIN) $(ANTFARM_BIN) $(XEYES_BIN) $(XNIBBLER_BIN) $(NANO_BIN) $(APPS_T_BIN) $(THRD_T_BIN) $(TLS_T_BIN) $(WK1C_T_BIN) $(CXX_T_BIN) $(CXX_RTTI_T_BIN) $(MMTEST_T_BIN) $(OOMSWAP_BIN) $(IPC_T_BIN) $(ICU_SMOKE_BIN) $(SQLTEST_BIN) $(SIGTEST_BIN) $(SPAWNEXCHILD_BIN) $(TORTURE_T_BIN) $(BIG_BIN) $(MCOPY_BIN) $(MDEL_BIN) $(MMD_BIN) $(MODE_FILE) # w2-mtools deps (union: MAKE_BIN + SELFHOST_BIN ride their own lines above)
-disk.img: $(TARGET) $(MEM_TEST_BIN) $(FILE_IO_BIN) $(CONSOLE_BIN) $(FORK_TEST_BIN) $(HEAP_TEST_BIN) $(SPAWN_TEST_BIN) $(GRAPHICS_TEST_BIN) $(WSRF_T_BIN) $(SMP_TEST_BIN) $(SCHED_TEST_BIN) $(PIPETEST_BIN) $(NETTEST_BIN) $(TIMEOUT_BIN) $(NFSTEST_BIN) $(DESKTOP_BIN) $(EDITOR_BIN) $(EDITOR_T_BIN) $(DIALOG_TEST_BIN) $(PONG_T_BIN) $(STRESS_TEST_BIN) $(FPU_T_BIN) $(GFXBENCH_BIN) $(MATH_T_BIN) $(ERRNO_TEST_BIN) $(SOCK2TST_BIN) $(POLLTST_BIN) $(POLLTSTBRK_BIN) $(BLKTEST_BIN) $(RANDTST_BIN) $(DNSTST_BIN) $(NETFIX_BIN) $(CXXSMOKE_BIN) $(HELLO_BIN) $(SH_BIN) $(LS_BIN) $(CAT_BIN) $(GREP_BIN) $(LESS_BIN) $(TAIL_BIN) $(HEAD_BIN) $(SHELL_TEST_BIN) $(PS_BIN) $(FREE_BIN) $(UPTIME_BIN) $(UNAME_BIN) $(KILL_BIN) $(BASENAME_BIN) $(DIRNAME_BIN) $(SEQ_BIN) $(EXPR_BIN) $(TESTGNU_BIN) $(CP_BIN) $(RM_BIN) $(MV_BIN) $(TOUCH_BIN) $(WC_BIN) $(SED_BIN) $(HEDGNU_BIN) $(WCTEST_BIN) $(CUTTEST_BIN) $(TR_BIN) $(TRTEST_BIN) $(PASTE_BIN) $(PASTE_T_BIN) $(FOLD_BIN) $(FOLDTEST_BIN) $(NL_BIN) $(NLTEST_BIN) $(COMM_BIN) $(COMMTEST_BIN) $(TSORT_BIN) $(TSORT_T_BIN) $(EXPAND_BIN) $(EXPAND_T_BIN) $(UNEXPAND_BIN) $(UNEXPAND_T_BIN) $(CKSUM_BIN) $(CKSUM_T_BIN) $(FATBIG_T_BIN) $(STAGE4K_T_BIN) $(LFN_T_BIN) $(EXT2ROOT_BIN) $(MD5SUM_BIN) $(MD5SUM_T_BIN) $(TAC_BIN) $(TACTEST_BIN) $(CMP_BIN) $(CMPTEST_BIN) $(REGTEST_BIN) $(SEDTEST_BIN) $(GREPTEST_BIN) $(SUBPRB_BIN) $(PIPEPROBE_BIN) $(HEDTEST_BIN) $(TAILGN_BIN) $(CUT_BIN) $(TAILTEST_BIN) $(PROCCHLD_BIN) $(PROCTEST_BIN) $(LKSTEST_BIN) $(SORT_BIN) $(UNIQ_BIN) $(PING_BIN) $(NC_BIN) $(IFCONFIG_BIN) $(SHELL_TEST2_BIN) $(MKDIR_BIN) $(SHELL_TEST3_BIN) $(PONG_BIN) $(MILLIPEDE_BIN) $(STARDUST_BIN) $(FILEDIALOG_ARROW_T_BIN) $(MONITOR_BIN) $(MONITOR_TEST_BIN) $(DESKTOP_APP_BINS) $(XCALC_BIN) $(ANTFARM_BIN) $(XEYES_BIN) $(XNIBBLER_BIN) $(NANO_BIN) $(MKFSFAT_BIN) $(APPS_T_BIN) $(THRD_T_BIN) $(TLS_T_BIN) $(WK1C_T_BIN) $(CXX_T_BIN) $(CXX_RTTI_T_BIN) $(MMTEST_T_BIN) $(OOMSWAP_BIN) $(IPC_T_BIN) $(ICU_SMOKE_BIN) $(SQLTEST_BIN) $(SIGTEST_BIN) $(SPAWNEXCHILD_BIN) $(TORTURE_T_BIN) $(BIG_BIN) $(MODE_FILE) # w2-mkfs deps
+disk.img: $(TARGET) $(MEM_TEST_BIN) $(FILE_IO_BIN) $(CONSOLE_BIN) $(FORK_TEST_BIN) $(HEAP_TEST_BIN) $(SPAWN_TEST_BIN) $(GRAPHICS_TEST_BIN) $(WSRF_T_BIN) $(SMP_TEST_BIN) $(SCHED_TEST_BIN) $(PIPETEST_BIN) $(NETTEST_BIN) $(TIMEOUT_BIN) $(NFSTEST_BIN) $(EDITOR_BIN) $(DIALOG_TEST_BIN) $(PONG_T_BIN) $(STRESS_TEST_BIN) $(FPU_T_BIN) $(GFXBENCH_BIN) $(MATH_T_BIN) $(ERRNO_TEST_BIN) $(SOCK2TST_BIN) $(POLLTST_BIN) $(POLLTSTBRK_BIN) $(BLKTEST_BIN) $(RANDTST_BIN) $(DNSTST_BIN) $(NETFIX_BIN) $(CXXSMOKE_BIN) $(HELLO_BIN) $(SH_BIN) $(LS_BIN) $(CAT_BIN) $(GREP_BIN) $(LESS_BIN) $(TAIL_BIN) $(HEAD_BIN) $(SHELL_TEST_BIN) $(PS_BIN) $(FREE_BIN) $(UPTIME_BIN) $(UNAME_BIN) $(KILL_BIN) $(BASENAME_BIN) $(DIRNAME_BIN) $(SEQ_BIN) $(EXPR_BIN) $(TESTGNU_BIN) $(CP_BIN) $(RM_BIN) $(MV_BIN) $(TOUCH_BIN) $(WC_BIN) $(SED_BIN) $(HEDGNU_BIN) $(WCTEST_BIN) $(CUTTEST_BIN) $(TR_BIN) $(TRTEST_BIN) $(PASTE_BIN) $(PASTE_T_BIN) $(FOLD_BIN) $(FOLDTEST_BIN) $(NL_BIN) $(NLTEST_BIN) $(COMM_BIN) $(COMMTEST_BIN) $(TSORT_BIN) $(TSORT_T_BIN) $(EXPAND_BIN) $(EXPAND_T_BIN) $(UNEXPAND_BIN) $(UNEXPAND_T_BIN) $(CKSUM_BIN) $(CKSUM_T_BIN) $(FATBIG_T_BIN) $(STAGE4K_T_BIN) $(LFN_T_BIN) $(EXT2ROOT_BIN) $(MD5SUM_BIN) $(MD5SUM_T_BIN) $(TAC_BIN) $(TACTEST_BIN) $(CMP_BIN) $(CMPTEST_BIN) $(REGTEST_BIN) $(SEDTEST_BIN) $(GREPTEST_BIN) $(SUBPRB_BIN) $(PIPEPROBE_BIN) $(HEDTEST_BIN) $(TAILGN_BIN) $(CUT_BIN) $(TAILTEST_BIN) $(PROCCHLD_BIN) $(PROCTEST_BIN) $(LKSTEST_BIN) $(SORT_BIN) $(UNIQ_BIN) $(PING_BIN) $(NC_BIN) $(IFCONFIG_BIN) $(SHELL_TEST2_BIN) $(MKDIR_BIN) $(SHELL_TEST3_BIN) $(PONG_BIN) $(MILLIPEDE_BIN) $(STARDUST_BIN) $(MONITOR_BIN) $(MONITOR_TEST_BIN) $(DESKTOP_APP_BINS) $(XCALC_BIN) $(ANTFARM_BIN) $(XEYES_BIN) $(XNIBBLER_BIN) $(NANO_BIN) $(THRD_T_BIN) $(TLS_T_BIN) $(WK1C_T_BIN) $(CXX_T_BIN) $(CXX_RTTI_T_BIN) $(MMTEST_T_BIN) $(OOMSWAP_BIN) $(IPC_T_BIN) $(ICU_SMOKE_BIN) $(SQLTEST_BIN) $(SIGTEST_BIN) $(SPAWNEXCHILD_BIN) $(TORTURE_T_BIN) $(BIG_BIN) $(MCOPY_BIN) $(MDEL_BIN) $(MMD_BIN) $(MODE_FILE) # w2-mtools deps (union: MAKE_BIN + SELFHOST_BIN ride their own lines above)
+disk.img: $(TARGET) $(MEM_TEST_BIN) $(FILE_IO_BIN) $(CONSOLE_BIN) $(FORK_TEST_BIN) $(HEAP_TEST_BIN) $(SPAWN_TEST_BIN) $(GRAPHICS_TEST_BIN) $(WSRF_T_BIN) $(SMP_TEST_BIN) $(SCHED_TEST_BIN) $(PIPETEST_BIN) $(NETTEST_BIN) $(TIMEOUT_BIN) $(NFSTEST_BIN) $(EDITOR_BIN) $(DIALOG_TEST_BIN) $(PONG_T_BIN) $(STRESS_TEST_BIN) $(FPU_T_BIN) $(GFXBENCH_BIN) $(MATH_T_BIN) $(ERRNO_TEST_BIN) $(SOCK2TST_BIN) $(POLLTST_BIN) $(POLLTSTBRK_BIN) $(BLKTEST_BIN) $(RANDTST_BIN) $(DNSTST_BIN) $(NETFIX_BIN) $(CXXSMOKE_BIN) $(HELLO_BIN) $(SH_BIN) $(LS_BIN) $(CAT_BIN) $(GREP_BIN) $(LESS_BIN) $(TAIL_BIN) $(HEAD_BIN) $(SHELL_TEST_BIN) $(PS_BIN) $(FREE_BIN) $(UPTIME_BIN) $(UNAME_BIN) $(KILL_BIN) $(BASENAME_BIN) $(DIRNAME_BIN) $(SEQ_BIN) $(EXPR_BIN) $(TESTGNU_BIN) $(CP_BIN) $(RM_BIN) $(MV_BIN) $(TOUCH_BIN) $(WC_BIN) $(SED_BIN) $(HEDGNU_BIN) $(WCTEST_BIN) $(CUTTEST_BIN) $(TR_BIN) $(TRTEST_BIN) $(PASTE_BIN) $(PASTE_T_BIN) $(FOLD_BIN) $(FOLDTEST_BIN) $(NL_BIN) $(NLTEST_BIN) $(COMM_BIN) $(COMMTEST_BIN) $(TSORT_BIN) $(TSORT_T_BIN) $(EXPAND_BIN) $(EXPAND_T_BIN) $(UNEXPAND_BIN) $(UNEXPAND_T_BIN) $(CKSUM_BIN) $(CKSUM_T_BIN) $(FATBIG_T_BIN) $(STAGE4K_T_BIN) $(LFN_T_BIN) $(EXT2ROOT_BIN) $(MD5SUM_BIN) $(MD5SUM_T_BIN) $(TAC_BIN) $(TACTEST_BIN) $(CMP_BIN) $(CMPTEST_BIN) $(REGTEST_BIN) $(SEDTEST_BIN) $(GREPTEST_BIN) $(SUBPRB_BIN) $(PIPEPROBE_BIN) $(HEDTEST_BIN) $(TAILGN_BIN) $(CUT_BIN) $(TAILTEST_BIN) $(PROCCHLD_BIN) $(PROCTEST_BIN) $(LKSTEST_BIN) $(SORT_BIN) $(UNIQ_BIN) $(PING_BIN) $(NC_BIN) $(IFCONFIG_BIN) $(SHELL_TEST2_BIN) $(MKDIR_BIN) $(SHELL_TEST3_BIN) $(PONG_BIN) $(MILLIPEDE_BIN) $(STARDUST_BIN) $(MONITOR_BIN) $(MONITOR_TEST_BIN) $(DESKTOP_APP_BINS) $(XCALC_BIN) $(ANTFARM_BIN) $(XEYES_BIN) $(XNIBBLER_BIN) $(NANO_BIN) $(MKFSFAT_BIN) $(THRD_T_BIN) $(TLS_T_BIN) $(WK1C_T_BIN) $(CXX_T_BIN) $(CXX_RTTI_T_BIN) $(MMTEST_T_BIN) $(OOMSWAP_BIN) $(IPC_T_BIN) $(ICU_SMOKE_BIN) $(SQLTEST_BIN) $(SIGTEST_BIN) $(SPAWNEXCHILD_BIN) $(TORTURE_T_BIN) $(BIG_BIN) $(MODE_FILE) # w2-mkfs deps
 
 	# Startup disk: 1 GiB by default (user-requested floor; FAT16 tops out near
 	# 2 GiB).  DISK_MB allows a bigger image without editing this recipe -- the
@@ -3156,7 +3064,8 @@ endif
 	$(call STG_MKDIR,/TESTDIR)
 	$(call STG_MKDIR,/tmp)
 	# GB-059: the S2 launcher scans /GAMES for titles (.BIN native ports and
-	# extension-less/.elf compat ELFs) — games_scan.c / desktop.c:915.  The
+	# extension-less/.elf compat ELFs) — scanned by the IceWM start-menu
+	# generator (src/user/x11sess/gen-icewm-menu.sh).  The
 	# directory must exist on the image or the scan is a documented no-op and
 	# no compat title can ever be launched by name.  Stage one of each kind
 	# here so "both a native port and a compat title through the one rig" is
@@ -3253,11 +3162,7 @@ endif
 	$(call STG_PUT,$(NETTEST_BIN),/NETTEST.BIN)
 	$(call STG_PUT,$(TIMEOUT_BIN),/TIMEOUT.BIN)
 	$(call STG_PUT,$(NFSTEST_BIN),/NFSTEST.BIN)
-	$(call STG_PUT,$(DESKTOP_BIN),/DESKTOP.BIN)
 	$(call STG_PUT,$(EDITOR_BIN),/EDITOR.BIN)
-	$(call STG_PUT,$(EDITOR_T_BIN),/EDITOR_T.BIN)
-	$(call STG_PUT,$(APPS_T_BIN),/APPS_T.BIN)
-	$(call STG_PUT,$(FILEDIALOG_ARROW_T_BIN),/FILEDIAL.BIN)
 	$(call STG_PUT,$(DIALOG_TEST_BIN),/DIALOG_T.BIN)
 	$(call STG_PUT,$(PONG_T_BIN),/PONG_T.BIN)
 	$(call STG_PUT,$(STRESS_TEST_BIN),/STRESS.BIN)
@@ -3376,7 +3281,7 @@ endif
 	$(call STG_PUT,$(INSTALL_BIN),/INSTALL.BIN)
 	$(call STG_PUT,$(INSTALL_BIN),/sbin/hobbyos-install)
 	$(call STG_PUT,$(FBCON_BIN),/FBCON.BIN)
-ifneq ($(DESKTOP),icewm)
+ifeq ($(WITH_ICEWM),)
 	@if [ -f "$(X11_BUILD_DIR)/disk/TERMINFO/h/hbterm" ]; then \
 	  $(call STG_MKDIR,/TERMINFO); \
 	  $(call STG_MKDIR,/TERMINFO/h); \
@@ -3431,7 +3336,7 @@ endif
 	$(call STG_PUT,$(NOTES_BIN),/NOTES.BIN)
 	$(call STG_PUT,$(UNIT_BIN),/UNIT.BIN)
 	$(call STG_PUT,$(NANO_BIN),/NANO.BIN)
-ifeq ($(DESKTOP),icewm)
+ifneq ($(WITH_ICEWM),)
 	$(call STG_PUT,$(CURSES_BIN),/CURSES.BIN)
 ifneq ($(MEDIA_SKIP),1)
 	$(call STG_PUT,$(GTK_BIN),/GTK.BIN)
@@ -3533,12 +3438,8 @@ ifneq ($(ROOT_FS),fat16)
 	@cp -f $(UNAME_WRAPPER) "$(ROOT_STAGE)/usr/local/bin/uname" && \
 	  chmod 0755 "$(ROOT_STAGE)/usr/local/bin/uname"
 endif
-ifeq ($(DESKTOP),icewm)
-	# icewm.md §4.3/§4.4: X binaries + data tree + XSESSION.BIN (DESKTOP=icewm only).
-	sh src/user/x11sess/stage-disk.sh $(STG_ROOT_TARGET) "$(X11_BUILD_DIR)" $(XSESSION_BIN) "$(MCOPY)" "$(MMD)"
-endif
-ifeq ($(MODE),lo_test)
-	# Stage full X11 assets (/X11/US.XKM, fonts, XHOBBY.BIN) for in-guest GUI tests
+ifneq ($(WITH_ICEWM),)
+	# icewm.md §4.3/§4.4: X binaries + data tree + XSESSION.BIN + HBHOST.
 	sh src/user/x11sess/stage-disk.sh $(STG_ROOT_TARGET) "$(X11_BUILD_DIR)" $(XSESSION_BIN) "$(MCOPY)" "$(MMD)"
 endif
 	rm -f SHTEST.TXT TEST.TXT TEST1.TXT TEST2.TXT TEST3.TXT TEST4.TXT SORT.TXT STAGE4K.BIN
@@ -3744,14 +3645,8 @@ soak:
 unit_tests:
 	$(MAKE) MODE=unit_tests run
 
-desktop_test_run:
-	$(MAKE) MODE=desktop_test run
-
 pong_test_run:
 	$(MAKE) MODE=pong_test run
-
-filedialog_test_run:
-	$(MAKE) MODE=filedialog_test run
 
 # Self-hosting (docs/selfhost/acceptance.md §5.2): MODE=selfhost boots the
 # in-OS acceptance build driver SELFHOST.BIN (no desktop) with stdout/stderr
@@ -3760,46 +3655,10 @@ filedialog_test_run:
 selfhost_run:
 	$(MAKE) MODE=selfhost run
 
-filedialog_test:
-	python3 ./run_filedialog_test.py
-
-desktop_test:
-	python3 ./run_desktop_test.py
-
-# Build everything `desktop_test` boots (kernel, userland apps, disk.img) without
-# starting QEMU.  run_desktop_test.py runs this first so DESKTOP_TEST_TIMEOUT
-# measures GUEST time only: the timeout is anchored at the harness start, and on
-# a cold copy the build alone can exceed it -- the tier then reports "Timeout
-# waiting for SCREENSHOT_READY" for a guest that never booted (linuxci,
-# 2026-10-26: 120 s budget, still compiling ICU when it expired).
-desktop_test_build:
-	$(MAKE) MODE=desktop_test disk.img
-
-desktop_apps_test:
-	python3 ./run_desktop_apps_test.py
-
-xcalc_test:
-	python3 ./run_xcalc_test.py
-
-antfarm_test:
-	python3 ./run_antfarm_test.py
-
-xeyes_test:
-	python3 ./run_xeyes_test.py
-
-# IceWM desktop (icewm.md §4.5): headless DESKTOP=icewm boot with
-# QMP screenshots.  M5 stub scenario: make icewm_test ICEWM_TEST_ARGS=--stubs
+# IceWM desktop (icewm.md §4.5): headless boot with QMP screenshots.
+# M5 stub scenario: make icewm_test ICEWM_TEST_ARGS=--stubs
 icewm_test:
 	python3 ./run_icewm_test.py --arch $(ARCH) $(ICEWM_TEST_ARGS)
-
-files_nav_test:
-	python3 ./run_files_nav_test.py
-
-apps_test_run:
-	$(MAKE) MODE=apps_test run
-
-apps_test:
-	python3 ./run_apps_test.py
 
 # Image size in MiB (see the disk.img recipe).  1024 is the historical default.
 DISK_MB ?= 1024
@@ -3820,10 +3679,6 @@ HOST_TEST_COMMON_DEPS = src/host/compat.c src/host/ho_scratch.h
 obj/host_%.o: src/host/%.c src/user_include/*.h src/user_include/graphics/*.h $(HOST_TEST_COMMON_DEPS)
 	@mkdir -p obj
 	$(HOST_CC) $(HOST_CFLAGS) -c $< -o $@
-
-obj/host_user_desktop.o: src/user/desktop.c src/user_include/*.h src/user_include/graphics/*.h
-	@mkdir -p obj
-	$(HOST_CC) $(HOST_CFLAGS) -Dmain=desktop_main -c $< -o $@
 
 obj/host_user_%.o: src/user/%.c src/user_include/*.h src/user_include/graphics/*.h
 	@mkdir -p obj
@@ -3891,24 +3746,9 @@ EDITOR_HOST = EDITOR.BIN_host
 $(EDITOR_HOST): obj/host_user_editor.o obj/host_compat.o obj/host_user_dialog.o obj/host_user_filedialog.o
 	$(HOST_CC) -o $@ $^
 
-EDITOR_TEST_BIN = editor_test_host
-$(EDITOR_TEST_BIN): obj/host_editor_test.o obj/host_user_desktop.o obj/host_user_graphics_graphics.o obj/host_user_graphics_window.o obj/host_compat.o obj/host_user_dialog.o obj/host_user_filedialog.o
-	$(HOST_CC) -o $@ $^
-
-# Menu ordering + display-label unit tests (link desktop.c like editor_test).
-DESKTOP_MENU_TEST = desktop_menu_test_host
-$(DESKTOP_MENU_TEST): obj/host_desktop_menu_test.o obj/host_user_desktop.o obj/host_user_graphics_graphics.o obj/host_user_graphics_window.o obj/host_compat.o obj/host_user_dialog.o obj/host_user_filedialog.o
-	$(HOST_CC) -o $@ $^
-
-# Desktop drag & drop plumbing + ESC ] R run-in-window helpers (desktop.c).
+# Window-protocol drag & drop plumbing + ESC ] R run-request parser (wmcore.c).
 DESKTOP_DRAG_TEST = desktop_drag_test_host
-$(DESKTOP_DRAG_TEST): obj/host_desktop_drag_test.o obj/host_user_desktop.o obj/host_user_graphics_graphics.o obj/host_user_graphics_window.o obj/host_compat.o obj/host_user_dialog.o obj/host_user_filedialog.o
-	$(HOST_CC) -o $@ $^
-
-# S2 game-launcher /GAMES scan + menu ordering (games_scan.c, GB-039): pure
-# classify/order host test; links host_compat for libc stubs only.
-GAMES_SCAN_TEST = games_scan_test_host
-$(GAMES_SCAN_TEST): obj/host_games_scan_test.o obj/host_user_games_scan.o obj/host_compat.o
+$(DESKTOP_DRAG_TEST): obj/host_desktop_drag_test.o obj/host_user_wmcore.o obj/host_user_graphics_graphics.o obj/host_user_graphics_window.o obj/host_compat.o obj/host_user_dialog.o obj/host_user_filedialog.o
 	$(HOST_CC) -o $@ $^
 
 # GB-045: GFXBENCH burst-per-flush stats host golden (gfx_stats.c is pure).
@@ -3916,24 +3756,24 @@ GFX_STATS_TEST = gfx_stats_test_host
 $(GFX_STATS_TEST): obj/host_gfx_stats_test.o obj/host_user_gfx_stats.o
 	$(HOST_CC) -o $@ $^
 
-# Desktop keyboard input: Ctrl+letter control bytes and the software key
-# auto-repeat (map_key_char/key_may_repeat/key_repeat_tick in desktop.c).
-# The test includes src/user/desktop.c directly (file-scope state), so it
-# must NOT link host_user_desktop.o (that would duplicate every symbol).
+# Window-protocol keyboard input: Ctrl+letter control bytes and the software
+# key auto-repeat (map_key_char/key_may_repeat/key_repeat_tick in wmcore.c).
+# The test includes src/user/wmcore.c directly (file-scope state), so it
+# must NOT also link host_user_wmcore.o (that would duplicate every symbol).
 DESKTOP_INPUT_TEST = desktop_input_test_host
 $(DESKTOP_INPUT_TEST): obj/host_desktop_input_test.o obj/host_user_graphics_graphics.o obj/host_user_graphics_window.o obj/host_compat.o obj/host_user_dialog.o obj/host_user_filedialog.o
 	$(HOST_CC) -o $@ $^
 
-# Desktop terminal surface: the ESC ] V / ] S handshake and the character
+# Terminal surface: the ESC ] V / ] S handshake and the character
 # grid a curses program (nano) draws on (window.c wm_term_* + the CSI
-# dispatch in desktop.c).  Also includes desktop.c directly, same reason.
+# dispatch in wmcore.c).  Also includes wmcore.c directly, same reason.
 DESKTOP_TERM_TEST = desktop_term_test_host
 $(DESKTOP_TERM_TEST): obj/host_desktop_term_test.o obj/host_user_graphics_graphics.o obj/host_user_graphics_window.o obj/host_compat.o obj/host_user_dialog.o obj/host_user_filedialog.o
 	$(HOST_CC) -o $@ $^
 
-# Desktop pixel-mode surface: the ESC ] X / ] G handshake, repair requests
-# (ESC [ E), the wallpaper carve and pixel input -- what the X11 support
-# library (src/user/x11/) rides on.  Includes desktop.c directly, same
+# Pixel-mode surface: the ESC ] X / ] G handshake, repair requests
+# (ESC [ E), the scene-paint skip and pixel input -- what the X11 support
+# library (src/user/x11/) rides on.  Includes wmcore.c directly, same
 # reason as the term test.
 DESKTOP_PIXEL_TEST = desktop_pixel_test_host
 $(DESKTOP_PIXEL_TEST): obj/host_desktop_pixel_test.o obj/host_user_graphics_graphics.o obj/host_user_graphics_window.o obj/host_compat.o obj/host_user_dialog.o obj/host_user_filedialog.o
@@ -3951,9 +3791,9 @@ obj/nano_hb_curses_host.o: src/user/nano/hb_curses.c src/user/nano/hb_curses.h
 	@mkdir -p obj
 	$(HOST_CC) $(HOST_CFLAGS) -Isrc/user/nano -c $< -o $@
 
-# The two desktop tests that #include src/user/desktop.c directly must
-# rebuild when it (or the window layer) changes.
-obj/host_desktop_input_test.o obj/host_desktop_term_test.o obj/host_nano_term_test.o obj/host_desktop_pixel_test.o: src/user/desktop.c src/user/graphics/window.c
+# The tests that #include src/user/wmcore.c directly must rebuild when it
+# (or the window layer) changes.
+obj/host_desktop_input_test.o obj/host_desktop_term_test.o obj/host_nano_term_test.o obj/host_desktop_pixel_test.o: src/user/wmcore.c src/user/graphics/window.c
 
 # Cross-application host suite: every desktop app in one binary, in-process
 # checks plus forked end-to-end runs on pipes. Single TU (includes the app
@@ -4926,12 +4766,6 @@ $(WINDOW_TEXT_TEST): obj/host_window_text_test.o obj/host_compat.o
 obj/host_window_damage_test.o: src/user/graphics/window.c src/user/graphics/graphics.c
 obj/host_window_text_test.o: src/user/graphics/window.c src/user/graphics/graphics.c
 
-# The desktop's chrome diff (desktop_damage()), linked against the real
-# desktop.c like desktop_menu_test/desktop_drag_test.
-DESKTOP_DAMAGE_TEST = desktop_damage_test_host
-$(DESKTOP_DAMAGE_TEST): obj/host_desktop_damage_test.o obj/host_user_desktop.o obj/host_user_graphics_graphics.o obj/host_user_graphics_window.o obj/host_compat.o obj/host_user_dialog.o obj/host_user_filedialog.o
-	$(HOST_CC) -o $@ $^
-
 GRAPHICS_LIB_TEST = graphics_lib_test_host
 $(GRAPHICS_LIB_TEST): obj/host_graphics_lib_test.o obj/host_compat.o
 	$(HOST_CC) -o $@ $^
@@ -5230,7 +5064,7 @@ test_pr_sync:
 
 # The suite as one list, so a host-portable subset can be derived from it
 # without maintaining a second copy (see host_tests_portable).
-HOST_TESTS_TARGETS = $(EDITOR_HOST) $(EDITOR_TEST_BIN) test_cache test_diff_harness test_pr_sync $(GAMES_SCAN_TEST) $(GFX_STATS_TEST) $(DESKTOP_MENU_TEST) $(DESKTOP_DRAG_TEST) $(DESKTOP_DAMAGE_TEST) $(DESKTOP_INPUT_TEST) $(DESKTOP_TERM_TEST) $(DESKTOP_PIXEL_TEST) $(X11_LIB_TEST) $(XCALC_TEST) $(ANTFARM_TEST) $(XEYES_TEST) $(XNIBBLER_TEST) $(NANO_TERM_TEST) $(APPS_SUITE_TEST) $(NFS_PROTO_TEST) $(RESOLV_TEST) $(NET_TCP_TEST_HOST) $(TIME_MATH_TEST) $(CONSOLE_APP_TEST) $(PONG_TEST_BIN) $(STARDUST_TEST) $(DIALOG_ARROW_TEST) $(GUI_TEST) $(ERRNO_TEST) $(ELF_IMAGE_TEST) $(LINUX_ABI_TEST) $(LINUX_ARM64_ABI_TEST) $(THRD_TEST_HOST) $(TLS_TEST_HOST) $(WK1C_TEST_HOST) $(IPC_PROTO_TEST) $(IPC_TEST_HOST) $(TORTURE_TEST_HOST) $(WSURF_TEST_HOST) $(GRAPHICS_LIB_TEST) $(WINDOW_DAMAGE_TEST) $(WINDOW_TEXT_TEST) $(STRING_TEST) $(CTYPE_TEST) $(STDLIB_TEST) $(SETJMP_TEST) $(REALLOC_TEST) $(PRINTF_TEST) $(HEADERS_TEST) $(CXXRT_TEST) $(CXX_HEADERS_TEST) $(RTTI_TEST) $(GETOPT_TEST) $(REGEX_TEST) $(LANGINFO_TEST) $(SCANFW_PARITY) $(NUM_PARITY) $(MATH_TX) $(WIDE_PARITY) $(WIDE_PARITY_PORTABLE) $(WC_PARITY) $(HEAD_PARITY) $(TAIL_PARITY) $(CUT_PARITY) $(TR_PARITY) $(PASTE_PARITY) $(FOLD_PARITY) $(NL_PARITY) $(COMM_PARITY) $(TSORT_PARITY) $(EXPAND_PARITY) $(UNEXPAND_PARITY) $(CKSUM_PARITY) $(MD5SUM_PARITY) $(TAC_PARITY) $(CMP_PARITY_STRICT) $(TAR_TEST) $(HOST_APP_TEST_BINS) $(FB_IOCTL_TEST) $(FB_PIXEL_TEST) $(T4_COMPAT_PARITY) $(EVDEV_TEST) $(JOYPAD_TEST) $(CLOCKABI_TEST) $(MEMFD_TEST) $(NES_TEST) $(LINUX_LAYOUT_TEST) $(LINUX_SIGFRAME_TEST) $(LINUX_IA32_ABI_TEST) $(LINUX_INPUT_TEST) $(INPUT_NODE_TEST) $(FB_MMAP_TEST) $(LINUX_ABI_CONSTANTS_TEST) $(LOCKSTEAL_TEST) $(VFS_BIND_TEST) $(M2_CONTRACT_TEST) $(T4_DEVICE_SELFTEST) $(T4_DEVICE_CHECK) $(T4_W0_SELFTEST) $(T4_WAVE_SELFTEST) $(T4_GLUED_SELFTEST) $(T4_COMPAT_SELFTEST) $(OPEN_MODE_SCAN) $(NFS_RSIZE_SCAN) $(VECTOR_SHAPE_SCAN) $(SDL_TEST_APP_HOST) $(UNAME_PARITY) $(AUDIO_STUB_TEST) $(LINUX_SND_PARAMS_TEST) $(SSP_REPORT_TEST) $(KCONSOLE_TEST) $(KCONSOLE_MT_TEST) $(WD_SILENCE_TEST) $(NV_CORE_TEST) $(LINUX_SYSFS_DRM_TEST) $(LINUX_PROC_NET_TEST) $(DRI3_XSHMFENCE_TEST) $(TMPFS_TEST) $(HBRDP_TEST) $(HBRDP_AUDIO_TEST) $(XSESS_SERVICES_TEST) $(LINUX_CRED_NS_TEST) $(SECCOMP_BPF_TEST) $(INOTIFY_TEST) $(EPOLL_ET_TEST) $(QEMUGA_HOST_TEST)
+HOST_TESTS_TARGETS = $(EDITOR_HOST) test_cache test_diff_harness test_pr_sync $(GFX_STATS_TEST) $(DESKTOP_DRAG_TEST) $(DESKTOP_INPUT_TEST) $(DESKTOP_TERM_TEST) $(DESKTOP_PIXEL_TEST) $(X11_LIB_TEST) $(XCALC_TEST) $(ANTFARM_TEST) $(XEYES_TEST) $(XNIBBLER_TEST) $(NANO_TERM_TEST) $(APPS_SUITE_TEST) $(NFS_PROTO_TEST) $(RESOLV_TEST) $(NET_TCP_TEST_HOST) $(TIME_MATH_TEST) $(CONSOLE_APP_TEST) $(PONG_TEST_BIN) $(STARDUST_TEST) $(DIALOG_ARROW_TEST) $(GUI_TEST) $(ERRNO_TEST) $(ELF_IMAGE_TEST) $(LINUX_ABI_TEST) $(LINUX_ARM64_ABI_TEST) $(THRD_TEST_HOST) $(TLS_TEST_HOST) $(WK1C_TEST_HOST) $(IPC_PROTO_TEST) $(IPC_TEST_HOST) $(TORTURE_TEST_HOST) $(WSURF_TEST_HOST) $(GRAPHICS_LIB_TEST) $(WINDOW_DAMAGE_TEST) $(WINDOW_TEXT_TEST) $(STRING_TEST) $(CTYPE_TEST) $(STDLIB_TEST) $(SETJMP_TEST) $(REALLOC_TEST) $(PRINTF_TEST) $(HEADERS_TEST) $(CXXRT_TEST) $(CXX_HEADERS_TEST) $(RTTI_TEST) $(GETOPT_TEST) $(REGEX_TEST) $(LANGINFO_TEST) $(SCANFW_PARITY) $(NUM_PARITY) $(MATH_TX) $(WIDE_PARITY) $(WIDE_PARITY_PORTABLE) $(WC_PARITY) $(HEAD_PARITY) $(TAIL_PARITY) $(CUT_PARITY) $(TR_PARITY) $(PASTE_PARITY) $(FOLD_PARITY) $(NL_PARITY) $(COMM_PARITY) $(TSORT_PARITY) $(EXPAND_PARITY) $(UNEXPAND_PARITY) $(CKSUM_PARITY) $(MD5SUM_PARITY) $(TAC_PARITY) $(CMP_PARITY_STRICT) $(TAR_TEST) $(HOST_APP_TEST_BINS) $(FB_IOCTL_TEST) $(FB_PIXEL_TEST) $(T4_COMPAT_PARITY) $(EVDEV_TEST) $(JOYPAD_TEST) $(CLOCKABI_TEST) $(MEMFD_TEST) $(NES_TEST) $(LINUX_LAYOUT_TEST) $(LINUX_SIGFRAME_TEST) $(LINUX_IA32_ABI_TEST) $(LINUX_INPUT_TEST) $(INPUT_NODE_TEST) $(FB_MMAP_TEST) $(LINUX_ABI_CONSTANTS_TEST) $(LOCKSTEAL_TEST) $(VFS_BIND_TEST) $(M2_CONTRACT_TEST) $(T4_DEVICE_SELFTEST) $(T4_DEVICE_CHECK) $(T4_W0_SELFTEST) $(T4_WAVE_SELFTEST) $(T4_GLUED_SELFTEST) $(T4_COMPAT_SELFTEST) $(OPEN_MODE_SCAN) $(NFS_RSIZE_SCAN) $(VECTOR_SHAPE_SCAN) $(SDL_TEST_APP_HOST) $(UNAME_PARITY) $(AUDIO_STUB_TEST) $(LINUX_SND_PARAMS_TEST) $(SSP_REPORT_TEST) $(KCONSOLE_TEST) $(KCONSOLE_MT_TEST) $(WD_SILENCE_TEST) $(NV_CORE_TEST) $(LINUX_SYSFS_DRM_TEST) $(LINUX_PROC_NET_TEST) $(DRI3_XSHMFENCE_TEST) $(TMPFS_TEST) $(HBRDP_TEST) $(HBRDP_AUDIO_TEST) $(XSESS_SERVICES_TEST) $(LINUX_CRED_NS_TEST) $(SECCOMP_BPF_TEST) $(INOTIFY_TEST) $(EPOLL_ET_TEST) $(QEMUGA_HOST_TEST)
 # H4-kglitch: every step of the recipe runs and a red one is recorded, not
 # fatal (tools/host/host_try.sh); the last line lists every failure and exits 1.
 # Before, the first red line (the known-red python suite) ended the recipe and
@@ -5270,12 +5104,8 @@ endif
 
 host_tests_linux: $(HOST_TESTS_TARGETS)
 	@rm -f $(HOST_TESTS_FAILS)
-	$(HOST_TRY) ./$(EDITOR_TEST_BIN)
-	$(HOST_TRY) ./$(GAMES_SCAN_TEST)
 	$(HOST_TRY) ./$(GFX_STATS_TEST)
-	$(HOST_TRY) ./$(DESKTOP_MENU_TEST)
 	$(HOST_TRY) ./$(DESKTOP_DRAG_TEST)
-	$(HOST_TRY) ./$(DESKTOP_DAMAGE_TEST)
 	$(HOST_TRY) ./$(DESKTOP_INPUT_TEST)
 	$(HOST_TRY) ./$(DESKTOP_TERM_TEST)
 	$(HOST_TRY) ./$(DESKTOP_PIXEL_TEST)
@@ -5413,12 +5243,6 @@ unit_tests_intel:
 bigload_intel:
 	$(MAKE) ARCH=intel MODE=bigload run
 
-desktop_test_arm:
-	ARCH=arm python3 ./run_desktop_test.py
-
-desktop_test_intel:
-	ARCH=intel python3 ./run_desktop_test.py
-
 deploy_intel:
 	$(MAKE) ARCH=intel disk.img
 	@echo "Copying disk image to Proxmox server..."
@@ -5491,7 +5315,7 @@ test_parity_ci:
 	bash tools/gate/parity_ci_test.sh
 
 .PHONY: icewm_test
-.PHONY: all clean run memtest fileio_test fork_test tests test test_run_raw unit_tests desktop_test desktop_test_build host_tests run_arm run_intel test_arm test_intel unit_tests_arm unit_tests_intel desktop_test_arm desktop_test_intel files_nav_test deploy_intel deploy_run_intel format check-format style-diff style-test merge_gate merge_gate_ci test_merge_gate parity_ci test_parity_ci cache_setup cold_vs_cached test_cache test_diff_harness test_pr_sync bigload_intel t4_compat_parity t4_device_gate t4_device_selftest t4_device_check t4_w0_gate t4_w0_selftest t4_wave_gate t4_wave_selftest t4_glued_selftest t4_compat_selftest open_mode_scan nfs_rsize_scan uname_parity_host t3_pollbrk t3_nullentry t3_resume_page_selftest
+.PHONY: all clean run memtest fileio_test fork_test tests test test_run_raw unit_tests host_tests run_arm run_intel test_arm test_intel unit_tests_arm unit_tests_intel deploy_intel deploy_run_intel format check-format style-diff style-test merge_gate merge_gate_ci test_merge_gate parity_ci test_parity_ci cache_setup cold_vs_cached test_cache test_diff_harness test_pr_sync bigload_intel t4_compat_parity t4_device_gate t4_device_selftest t4_device_check t4_w0_gate t4_w0_selftest t4_wave_gate t4_wave_selftest t4_glued_selftest t4_compat_selftest open_mode_scan nfs_rsize_scan uname_parity_host t3_pollbrk t3_nullentry t3_resume_page_selftest
 
 # icewm.md §9 (lane apps): virtual-display core host golden test
 # (src/kernel/vdisplay.c with the kernel glue compiled out).
@@ -5595,14 +5419,12 @@ doom_elf_test_gen:
 #
 # EDITOR.BIN_host is listed here even though it is an app binary and not a test:
 # `host_tests_portable` builds it as an ORDER-ONLY prerequisite (see the target)
-# because editor_test_host -- which IS portable -- spawns "./EDITOR.BIN_host"
-# from its mock desktop (src/host/compat.c spawn2).  Being on this list keeps it
-# out of the run list (the gate's loop runs $^, and the editor binary would just
-# sit in its event loop until the 40 s timeout); being order-only keeps it out
-# of $^ while still building before the gate runs.  Without that, the test ran
-# against a file nothing built -- measured on mac-ci 2026-11-25: "  FAIL
-# editor_test_host / [LAUNCH] EDITOR.BIN / execv failed: No such file".
-# A target and its payload are one entry.
+# so the host build of EDITOR.BIN stays available to tools (tools/host tests,
+# spawn_reap helpers).  Being on this list keeps it out of the run list (the
+# gate's loop runs $^, and the editor binary would just sit in its event loop
+# until the 40 s timeout); being order-only keeps it out of $^ while still
+# building before the gate runs.  (The old desktop-menu-driven editor_test_host
+# was removed with the native DESKTOP.BIN desktop.)
 # %parity% is the whole family by construction: every one of them compares
 # HobbyOS's implementation against the HOST's glibc or GNU coreutils bytes
 # (head/tail/cut/tr/.../wc, uname, scanf/printf, math transcendentals, the wide

@@ -33,7 +33,7 @@ llvm-objcopy -O binary obj/rwwalk.elf obj/rwwalk.bin || exit 2
 
 if [ "${WALK_FULL_BUILD:-0}" = 1 ] || [ ! -f "$IMG" ]; then
   echo "== build kernel + disk (this re-creates disk.img)"
-  TOOLS_SKIP=1 make -j8 ARCH=intel MODE=desktop DESKTOP=hobby \
+  TOOLS_SKIP=1 make -j8 ARCH=intel MODE=desktop \
       hobbyos.elf disk.img >"$OUT/walk-build.log" 2>&1 || {
     echo "build failed — see $OUT/walk-build.log"; exit 2; }
 fi

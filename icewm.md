@@ -330,3 +330,35 @@ After hands-on testing, IceWM replaced the native desktop as the default for `ma
     fork/exec (before the stdio fix; whether libxcb marks its fd close-on-exec here is unverified); the HobbyOS Apps menu lists the X binaries after a fallback;
     xtrans warns that /tmp/.X11-unix is not mode 1777 (FAT has no modes).
 - 2026-10-30 v1: plan written; swarm started.
+
+## 11. The native desktop is retired (2026-12-29)
+
+`DESKTOP.BIN` and its source, `src/user/desktop.c`, are gone; IceWM is
+HobbyOS's only desktop environment.
+
+- `MODE=desktop` always launches `XSESSION.BIN`; the `DESKTOP` make knob and
+  the `-DKERNEL_DESKTOP_ICEWM` macro are removed. The Makefile's `WITH_ICEWM`
+  is set for `MODE=desktop` (and `lo_test`), so the test tiers (`test`,
+  `unit_tests`, `soak`, `selfhost`, `pong_test`, ...) keep their X-free disks.
+- `XSESSION.BIN` no longer falls back to `DESKTOP.BIN`: when the X server or
+  IceWM exits, or never starts, the session ends (`[XSESS] session over`
+  followed by `no fallback desktop ... exiting`).
+- The per-window protocol core that HBHOST compiled out of `desktop.c` now
+  lives in `src/user/wmcore.c`: the output escape state machine (CSI/OSC
+  dispatch), terminal-mode grid driver, key/mouse/wheel/close message builders
+  and the drag/hover helpers. `hbhost_desk.c` includes it; the host tests
+  (`desktop_input_test`, `desktop_term_test`, `desktop_pixel_test`,
+  `nano_term_test`, `desktop_drag_test`) include or link it. The desktop shell
+  (taskbar, menus, wallpaper, damage compositor, launcher, event loop) and its
+  tests went with `desktop.c`.
+- The pinned Apps/Games lists live in `src/user/x11sess/gen-icewm-menu.sh`
+  (`PINNED_APPS` / `PINNED_GAMES`); the generator takes `DISK OUT_DIR` and no
+  longer parses a `desktop.c`.
+- Removed with the desktop: `games_scan.c/h`, `desktop_damage.h`,
+  `MODE=desktop_test|apps_test|filedialog_test` and the in-guest
+  `EDITOR_T`/`APPS_T`/`FILEDIAL` harnesses, `run_desktop_test.py` and the other
+  native-desktop QMP harnesses (`run_*_test.py`), and the `make desktop_test`
+  CI tier. `PONG_T.BIN` / `MODE=pong_test` stays (it draws with `graphics.c`
+  only, no desktop).
+- `tools/pkg/pkgs/hobbyos-core.toml`, `tools/mkusb.py`, the selfhost staging
+  scripts and `Makefile.hobbyos` no longer ship or expect `/DESKTOP.BIN`.

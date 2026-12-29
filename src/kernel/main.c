@@ -1294,18 +1294,9 @@ void main(void) {
 #elif defined(KERNEL_MODE_LO_TEST)
   uart_puts("Mode: LO_TEST - Running LibreOffice E2E automated test suite...\n");
   load_and_run_program_in_scheduler("LO_TEST.BIN", -1, -1, -1, -1);
-#elif defined(KERNEL_MODE_DESKTOP_TEST)
-  uart_puts("Mode: DESKTOP_TEST - Launching desktop in test mode...\n");
-  load_and_run_program_in_scheduler("EDITOR_T.BIN", -1, -1, -1, -1);
-#elif defined(KERNEL_MODE_APPS_TEST)
-  uart_puts("Mode: APPS_TEST - Launching desktop app harness...\n");
-  load_and_run_program_in_scheduler("APPS_T.BIN", -1, -1, -1, -1);
 #elif defined(KERNEL_MODE_PONG_TEST)
   uart_puts("Mode: PONG_TEST - Launching Pong test wrapper...\n");
   load_and_run_program_in_scheduler("PONG_T.BIN", -1, -1, -1, -1);
-#elif defined(KERNEL_MODE_FILEDIALOG_TEST)
-  uart_puts("Mode: FILEDIALOG_TEST - Launching file dialog arrow key test...\n");
-  load_and_run_program_in_scheduler("FILEDIAL.BIN", -1, -1, -1, -1);
 #elif defined(KERNEL_MODE_BIGLOAD)
   /* L8 x64-loadfix lane (repro): single ~30 MB v2 load before the
      scheduler — mirrors the single-program v2 load path without any extra
@@ -1328,32 +1319,20 @@ void main(void) {
   uart_puts("Mode: SELFHOST - Running in-OS acceptance build driver...\n");
   load_and_run_program_in_scheduler_args("SELFHOST.BIN", -1, -1, -1, -1,
                                          "/SRC/SELFHOST.RUN");
-#elif defined(KERNEL_DESKTOP_ICEWM)
+#else
+  /* MODE=desktop: IceWM is HobbyOS's only desktop environment.  The kernel
+     launches XSESSION.BIN, which starts XHOBBY.BIN + IceWM (the native
+     DESKTOP.BIN desktop manager is retired).  A disk built without the
+     session payload is a broken image: report it rather than starting
+     nothing. */
   if (g_installer_mode) {
     launch_installer_mode(gpu_ok);
   } else {
-    /* icewm.md §4.5 (DESKTOP=icewm): the X11 session launcher replaces the
-       native desktop.  XSESSION.BIN starts XHOBBY.BIN + IceWM and itself
-       falls back to DESKTOP.BIN when the X session dies; if XSESSION.BIN
-       cannot even be loaded (disk built without the icewm payload) the
-       kernel launches the native desktop directly, so the user is never
-       left on a black screen. */
     uart_puts("Mode: DESKTOP (icewm) - Launching X session...\n");
     int init_pid = load_and_run_program_in_scheduler("XSESSION.BIN", -1, -1, -1, -1);
-    if (init_pid < 0) {
-      uart_puts("[XSESS] kernel: XSESSION.BIN failed to load; "
-                "launching DESKTOP.BIN\n");
-      init_pid = load_and_run_program_in_scheduler("DESKTOP.BIN", -1, -1, -1, -1);
-    }
-    if (init_pid > 0)
-      process_set_protected_init(init_pid);
-  }
-#else
-  if (g_installer_mode) {
-    launch_installer_mode(gpu_ok);
-  } else {
-    uart_puts("Mode: DESKTOP - Launching desktop...\n");
-    int init_pid = load_and_run_program_in_scheduler("DESKTOP.BIN", -1, -1, -1, -1);
+    if (init_pid < 0)
+      uart_puts("[XSESS] ERROR: XSESSION.BIN failed to load "
+                "(disk built without the IceWM payload)\n");
     if (init_pid > 0)
       process_set_protected_init(init_pid);
   }

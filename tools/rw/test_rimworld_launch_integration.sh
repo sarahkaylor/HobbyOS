@@ -88,7 +88,7 @@ mkdir -p "$D_RTX/ICEWM" "$O_RTX"
 touch "$D_RTX/RTXLAUNCH.BIN" "$D_RTX/CONSOLE.BIN" "$D_RTX/FILES.BIN"
 printf '/srv/nfs/rimworld\n' > "$D_RTX/RTXRW"
 printf '/srv/nfs/cp-game\n' > "$D_RTX/RTXGAME"
-sh "$ROOT/src/user/x11sess/gen-icewm-menu.sh" "$D_RTX" "$ROOT/src/user/desktop.c" "$O_RTX" >/dev/null
+sh "$ROOT/src/user/x11sess/gen-icewm-menu.sh" "$D_RTX" "$O_RTX" >/dev/null
 
 check "grep -qE '^ *prog \"RimWorld\" app /RTXLAUNCH\.BIN rimworld-app$' '$O_RTX/menu'" \
   "gen-icewm-menu.sh emits /RTXLAUNCH.BIN rimworld-app in menu on RTX disk"
@@ -103,7 +103,7 @@ O_HYB="$TMP/out-hybrid"
 mkdir -p "$D_HYB/ICEWM" "$O_HYB"
 touch "$D_HYB/RTXLAUNCH.BIN" "$D_HYB/RWLAUNCH.BIN" "$D_HYB/CONSOLE.BIN"
 printf '/srv/nfs/rimworld\n' > "$D_HYB/RTXRW"
-sh "$ROOT/src/user/x11sess/gen-icewm-menu.sh" "$D_HYB" "$ROOT/src/user/desktop.c" "$O_HYB" >/dev/null
+sh "$ROOT/src/user/x11sess/gen-icewm-menu.sh" "$D_HYB" "$O_HYB" >/dev/null
 
 check "grep -qE '^ *prog \"RimWorld\" app /RTXLAUNCH\.BIN rimworld-app$' '$O_HYB/menu'" \
   "gen-icewm-menu.sh prefers /RTXLAUNCH.BIN rimworld-app over RWLAUNCH.BIN on hybrid RTX disk (menu)"
@@ -117,7 +117,7 @@ D_LEG="$TMP/disk-legacy"
 O_LEG="$TMP/out-legacy"
 mkdir -p "$D_LEG/ICEWM" "$O_LEG"
 touch "$D_LEG/RWLAUNCH.BIN" "$D_LEG/CONSOLE.BIN"
-sh "$ROOT/src/user/x11sess/gen-icewm-menu.sh" "$D_LEG" "$ROOT/src/user/desktop.c" "$O_LEG" >/dev/null
+sh "$ROOT/src/user/x11sess/gen-icewm-menu.sh" "$D_LEG" "$O_LEG" >/dev/null
 
 check "grep -qE '^ *prog \"RimWorld\" app HBHOST\.BIN RWLAUNCH\.BIN$' '$O_LEG/menu'" \
   "gen-icewm-menu.sh preserves legacy HBHOST.BIN RWLAUNCH.BIN on non-RTX disk (menu)"

@@ -1,6 +1,6 @@
 #!/bin/sh
 # assemble_w2_disk.sh — build a minimal bootable ARM disk for the W2-MKFS
-# in-OS smoke (kernel + bootloader + console/desktop + MKFSFAT.BIN only).
+# in-OS smoke (kernel + bootloader + console + MKFSFAT.BIN only).
 #
 # Uses the port's OWN host build (obj/mkfs_host/mkfsfat_host) to create the
 # 1 GiB FAT16 image via ftruncate (no dd/zero-fill needed — the formatter
@@ -17,7 +17,7 @@ OBJ="$ROOT/obj/arm"
 
 [ -x "$HOSTFAT" ] || { echo "missing host mkfsfat: run tools/build_mkfs_host.sh"; exit 1; }
 [ -f "$ROOT/hobbyos.elf" ] || { echo "missing hobbyos.elf"; exit 1; }
-for b in desktop.bin console.bin sh.bin mkfsfat.bin hello.bin ls.bin cat.bin; do
+for b in console.bin sh.bin mkfsfat.bin hello.bin ls.bin cat.bin; do
   [ -f "$OBJ/$b" ] || { echo "missing obj/arm/$b"; exit 1; }
 done
 
@@ -52,7 +52,6 @@ mcopy -i "$IMG" "$ROOT/hobbyos.bin" "::/boot/hobbyos.bin"
 mcopy -i "$IMG" "$ROOT/obj/arm/limine.conf" "::/boot/limine.conf"
 mcopy -i "$IMG" "$ROOT/bootloader/BOOTAA64.EFI" "::/EFI/BOOT/BOOTAA64.EFI"
 # Uppercase 8.3 names, matching the Makefile disk recipe (::/MKFSFAT.BIN ...)
-mcopy -i "$IMG" "$OBJ/desktop.bin" "::/DESKTOP.BIN"
 mcopy -i "$IMG" "$OBJ/console.bin" "::/CONSOLE.BIN"
 mcopy -i "$IMG" "$OBJ/sh.bin" "::/SH.BIN"
 mcopy -i "$IMG" "$OBJ/mkfsfat.bin" "::/MKFSFAT.BIN"

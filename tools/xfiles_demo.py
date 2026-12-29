@@ -240,7 +240,7 @@ def main():
     frames = os.path.join(work, "frames")
 
     if not os.path.exists(args.disk):
-        log(f"missing {args.disk}; run: make ARCH=intel DESKTOP=icewm disk.img")
+        log(f"missing {args.disk}; run: make ARCH=intel disk.img")
         return 2
 
     cmd, qmp_path, serial = build_qemu(work, args.disk)

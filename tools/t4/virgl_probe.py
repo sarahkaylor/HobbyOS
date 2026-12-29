@@ -69,14 +69,14 @@ def control_boot(root, outdir, timeout_s):
 
     `make run` supplies the graded QEMU line (UEFI, NVMe, -serial stdio).  We
     force `-display none` because this is a headless measurement; the probe
-    stops as soon as the kernel's GPU line and the desktop menu are in.
+    stops as soon as the kernel's GPU line and the IceWM session are in.
     """
     serial = os.path.join(outdir, "control-serial.log")
     # The dot-on `QEMU_ARGS` so the device really is the plain 2D virtio-gpu:
     # the Makefile's soft x64 line has NO GPU device ("std VGA", BGA) whenever
     # `-display none` is present, so it must be added explicitly to exercise
     # the control the card names.
-    qemu_make = ["make", "run", "DESKTOP=hobby", "ARCH=intel",
+    qemu_make = ["make", "run", "ARCH=intel",
                  "QEMU_ARGS=-display none -device %s -vga none" % CONTROL_DEVICE]
     with open(serial, "w") as f:
         proc = subprocess.Popen(qemu_make, cwd=root, stdout=f,
@@ -90,7 +90,7 @@ def control_boot(root, outdir, timeout_s):
                 text = open(serial, errors="ignore").read()
             except OSError:
                 text = ""
-            if "VirtIO GPU:" in text and ("[MENU]" in text or "Desktop starting" in text):
+            if "VirtIO GPU:" in text and ("[XSESS]" in text or "Mode: DESKTOP" in text):
                 break
     finally:
         try:

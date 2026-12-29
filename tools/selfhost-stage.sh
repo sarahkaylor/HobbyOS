@@ -609,7 +609,6 @@ stage_src() {
   # when not built yet; they are disk.img prerequisites, so by recipe time
   # every one below exists).
   for spec in "obj/arm/libc.a ::/SRC/obj/arm/libc.a" \
-              "obj/arm/desktop.bin ::/SRC/bin/DESKTOP.BIN" \
               "obj/arm/console.bin ::/SRC/bin/CONSOLE.BIN" \
               "obj/arm/sh.bin ::/SRC/bin/SH.BIN"; do
     src="${spec%% *}"; dst="${spec#* }"
@@ -727,7 +726,6 @@ fi
 mmkdir_p "::/SRC/obj/arm" || warn "could not ensure ::/SRC/obj/arm"
 mmkdir_p "::/SRC/bin" || warn "could not ensure ::/SRC/bin"
 for spec in "obj/arm/libc.a ::/SRC/obj/arm/libc.a" \
-            "obj/arm/desktop.bin ::/SRC/bin/DESKTOP.BIN" \
             "obj/arm/console.bin ::/SRC/bin/CONSOLE.BIN" \
             "obj/arm/sh.bin ::/SRC/bin/SH.BIN"; do
   src_spec="${spec%% *}"; dst_spec="${spec#* }"

@@ -24,7 +24,7 @@
 # source staging.  Evidence: every TU in the S0..S3 in-OS path is C
 # (check=kernel main.c; user=HELLO/SH/LS/CAT which link the carried libc.a;
 # kernel=59 C/asm TUs; DESKTOP for the S5 path is C, built with USER_CFLAGS,
-# src/user/desktop.c).  No recipe line references the libcxx include tree
+# src/user/wmcore.c).  No recipe line references the libcxx include tree
 # (only CXX_LIBCXX_USER_FLAGS programs outside the acceptance set do).  Any
 # future C++ TU in the in-OS user set re-enables STAGE_LIBCXX=1 at staging.
 #
@@ -445,7 +445,6 @@ disk: kernel user
 	$(MCOPY) -i $(OUTIMG) $(OBJDIR)/arm/SH.BIN ::/SH.BIN
 	$(MCOPY) -i $(OUTIMG) $(OBJDIR)/arm/LS.BIN ::/LS.BIN
 	$(MCOPY) -i $(OUTIMG) $(OBJDIR)/arm/CAT.BIN ::/CAT.BIN
-	$(MCOPY) -i $(OUTIMG) bin/DESKTOP.BIN ::/DESKTOP.BIN
 	$(MCOPY) -i $(OUTIMG) bin/CONSOLE.BIN ::/CONSOLE.BIN
 	$(MCOPY) -i $(OUTIMG) bin/SH.BIN ::/bin/SH.BIN
 	$(MCOPY) -i $(OUTIMG) $(OBJDIR)/arm/HELLO.BIN ::/OUTPROG.BIN

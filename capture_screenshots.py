@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Capture the README screenshots from a live HobbyOS IceWM desktop.
 
-`make run` boots HobbyOS into an X11 session (XHOBBY.BIN + IceWM) by default;
-this script reproduces the screenshots in `docs/screenshots/` from that
+`make run` boots HobbyOS into the IceWM X11 session (XHOBBY.BIN + IceWM) — the
+only desktop environment; this script reproduces the screenshots in `docs/screenshots/` from that
 desktop:
 
   icewm-desktop     FILES + CONSOLE (with real command output) + SYSMON +
@@ -23,10 +23,7 @@ placement policy. Nothing is asserted: the operator picks the frames.
 
 Requires a built `disk.img` with the IceWM desktop:
 
-    make DESKTOP=icewm disk.img
-
-For the older native HobbyOS desktop (`make run DESKTOP=hobby`), use
-`capture_screenshots_hobby.py`.
+    make disk.img
 """
 import argparse
 import json

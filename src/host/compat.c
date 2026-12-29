@@ -793,9 +793,9 @@ int sysstat(struct sys_stat *out, size_t size) {
   return 0;
 }
 
-/* GB-173: the host desktop tests link desktop.c without libc.c, so the weak
+/* GB-173: the host window-protocol tests link wmcore.c without libc.c, so the weak
    evdev_push() defined there is absent and the link fails at
-   src/user/desktop.c:2043. The host build has no kernel to push into, so a
+   src/user/wmcore.c. The host build has no kernel to push into, so a
    no-op stub is the honest definition here. */
 int evdev_push(int code, int value) {
   (void)code;

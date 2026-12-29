@@ -422,7 +422,7 @@ REQUIRED_CORE = [
 REQUIRED_CORE_PAYLOADS = {
     "hobbyos-x11": ["/ICEWM.BIN", "/XSESSION.BIN", "/XHOBBY.BIN", "/X11", "/ICEWM"],
     "hobbyos-kernel": ["/boot/boot/hobbyos.bin"],
-    "hobbyos-core": ["/SH.BIN", "/DESKTOP.BIN"],
+    "hobbyos-core": ["/SH.BIN", "/CONSOLE.BIN"],
 }
 
 
@@ -567,7 +567,7 @@ dup_failures = manifest_dup_failures + deb_dup_failures
 # --------------------------------------------------------------------------------------
 
 EXPECTED_MAJOR_PROGRAMS = """
-SH.BIN DESKTOP.BIN CONSOLE.BIN LS.BIN CAT.BIN GREP.BIN SED.BIN CALC.BIN
+SH.BIN CONSOLE.BIN LS.BIN CAT.BIN GREP.BIN SED.BIN CALC.BIN
 CLOCK.BIN DIFF.BIN EDITOR.BIN FILES.BIN FIND.BIN HEX.BIN NOTES.BIN SYSMON.BIN
 TASKS.BIN UNIT.BIN PONG.BIN MILLIPED.BIN STARDUST.BIN NES.BIN XNIBBLER.BIN
 XHOBBY.BIN ICEWM.BIN XSESSION.BIN XCALC.BIN XEYES.BIN ANTFARM.BIN

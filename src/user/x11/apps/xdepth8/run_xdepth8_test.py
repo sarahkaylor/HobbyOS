@@ -61,10 +61,10 @@ def log(msg):
 def build(args):
     env = dict(os.environ)
     env.setdefault("TOOLS_SKIP", "1")   # never build self-host LLVM here
-    mk = ["make", f"ARCH={args.arch}", f"-j{args.jobs}", "DESKTOP=icewm",
+    mk = ["make", f"ARCH={args.arch}", f"-j{args.jobs}",
           f"X11_BUILD_DIR={args.x11_build_dir}",
           f"X11_PREFIX={args.x11_prefix}", "TOOLS_SKIP=1"]
-    log("building DESKTOP=icewm disk.img")
+    log("building desktop disk.img")
     r = subprocess.run(mk + ["disk.img"], cwd=REPO, env=env)
     if r.returncode != 0:
         log("FAIL: disk.img build failed")

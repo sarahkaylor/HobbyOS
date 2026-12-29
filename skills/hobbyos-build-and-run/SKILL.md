@@ -29,7 +29,7 @@ Don't use for: interpreting test *results* (→ [[hobbyos-run-tests]]), taking s
 
 ## The Build Matrix
 
-`ARCH` defaults to `arm`; `MODE` defaults to `desktop`. `DESKTOP` defaults to `icewm` for `MODE=desktop` (`make run` boots IceWM; `DESKTOP=hobby` boots the original native desktop) and to `hobby` for every test mode. Override on the command line: `make run ARCH=intel MODE=test`.
+`ARCH` defaults to `arm`; `MODE` defaults to `desktop`. IceWM is the only desktop (`MODE=desktop` launches `XSESSION.BIN`; the native `DESKTOP.BIN` manager and the `DESKTOP=` knob are retired — there is no `DESKTOP=hobby`). Override on the command line: `make run ARCH=intel MODE=test`.
 
 | ARCH | CPU / QEMU | Notes |
 |------|-----------|-------|
@@ -38,10 +38,9 @@ Don't use for: interpreting test *results* (→ [[hobbyos-run-tests]]), taking s
 
 | MODE | `-D` define | What the kernel does after boot |
 |------|-------------|--------------------------------|
-| `desktop` (default) | `KERNEL_MODE_DESKTOP` | Boots the window manager / desktop. Runs forever — interactive. |
+| `desktop` (default) | `KERNEL_MODE_DESKTOP` | Launches `XSESSION.BIN` → `XHOBBY.BIN` + IceWM (only desktop). Runs forever — interactive. |
 | `test` | `KERNEL_MODE_TEST` | Scheduler auto-spawns userland integration tests (fork, smp, pipe…) then halts. |
 | `unit_tests` | `KERNEL_MODE_UNIT_TEST` | Tests kernel subsystems in EL1 before the scheduler starts, then force-halts QEMU. |
-| `desktop_test` | `KERNEL_MODE_DESKTOP_TEST` | Boots desktop, auto-launches a UI app to exercise the framebuffer, self-shuts down. |
 
 Non-`desktop` modes automatically append `-display none`. `desktop` uses `-display cocoa` (a window opens on your Mac).
 
@@ -105,8 +104,8 @@ make test_intel
 make unit_tests           # or: ./run_unit_tests.sh  (wraps with a 20s timeout + pass/fail grep)
 make unit_tests_intel     # or: ./run_unit_tests_intel.sh
 
-# Automated desktop/framebuffer test (Python-driven screendump validation)
-make desktop_test         # runs ./run_desktop_test.py
+# IceWM session boot test (headless QMP: taskbar, start menu, HBHOST clients)
+make icewm_test           # runs ./run_icewm_test.py  (ICEVM_TEST_ARGS=--stubs for the stub session)
 
 # Host "golden" tests — compile userland logic natively on macOS, no QEMU (seconds)
 make host_tests
@@ -122,7 +121,7 @@ Toolchain (already wired in the Makefile): `clang`/`ld.lld` from `/opt/homebrew/
 These are hard rules from the project design doc — treat violations as defects, not flakes:
 
 1. **The 30-second rule.** If a build+boot+test run exceeds ~30 s without a clear pass/fail, **stop it and treat the slowness itself as the symptom** — almost always a deadlock, a trap/fault, or a hung driver. Do not just re-run; investigate. A hang often produces *no* clean failure log.
-2. **Tests must self-terminate.** `test`/`unit_tests`/`desktop_test` modes end by halting QEMU (`-action shutdown=poweroff`, ARM also uses `-semihosting`). If you add a test that leaves QEMU running, it's incomplete — a passing test that never exits will read as a 30 s "deadlock."
+2. **Tests must self-terminate.** `test`/`unit_tests` modes end by halting QEMU (`-action shutdown=poweroff`, ARM also uses `-semihosting`). If you add a test that leaves QEMU running, it's incomplete — a passing test that never exits will read as a 30 s "deadlock."
 3. **The desktop runs forever by design.** `make run` won't return; that's correct. Quit the Cocoa window or `pkill -f qemu-system` when done.
 4. **`make clean` also kills QEMU** (`pkill -f qemu-system`) and removes `obj/`, `disk.img`, `*.elf/*.bin/*.log`. Use it when a stale build or a zombie QEMU is suspected. A `MODE` switch is auto-detected and forces a rebuild via `obj/$(ARCH)/.mode`, so you rarely need a full clean just to change modes.
 
@@ -162,14 +161,14 @@ These are hard rules from the project design doc — treat violations as defects
    Recon that finds this: `make -d <target> 2>&1 | grep <target>` shows which
    rules make tried and why each was rejected.
 5. **Zombie QEMU holding the disk/socket.** If a run refuses to start or the display is stale, `fuser -k -9 disk.img` (kills exactly the processes holding the image). **Never** run `pkill -f qemu-system-aarch64` from a scripted shell whose own command line contains that pattern — `pkill -f` matches the invoking bash too (only pkill itself is excluded), silently killing your own background job before make even starts. `fuser -k disk.img` cannot self-match. On a shared workstation never use `make clean` to reset (Makefile:1962-1965 runs `pkill -f qemu-system` = kills every lane's VMs globally).
-6. **Most root `run_*.py` runners kill ALL QEMUs on the machine.** `run_desktop_test.py`, `run_desktop_apps_test.py`, `run_antfarm_test.py`, `run_apps_test.py`, `run_console_test.py`, `run_filedialog_test.py`, `run_files_nav_test.py`, `run_games_test.py`, `run_nano_test.py` (plain `qemu-system`), `run_pong_test.py`, `run_xcalc_test.py`, `run_xeyes_test.py` and `capture_screenshots.py` each run `pkill -9 -f qemu-system*` internally (some with the `[-]` self-match trick — still global). Only `run_unit_tests*.sh` kill scoped (`pkill -P`). On a shared host run the python tiers only with a **cwd-scoped `pkill` shim** first on PATH (signals only processes whose `/proc/<pid>/cwd` is inside the tree). Proven pattern: PATH-prepend the shim in the SAME command as any kill; current fleet shims live at `~/.hermes/cache/scratch/fs-shims/<lane>/pkill` (set `WT=<your tree>`; the shim rewrites `pkill` to owner-cwd-filtered signals). Path-less fallback for a pattern kill: `for p in $(pgrep -f <pat>); do case "$(readlink /proc/$p/cwd)" in */<my-tree>*) kill -9 $p;; esac; done`. Never use broad `/tmp/*` (or `/tmp`-filtered) kills — a concurrent lane's scratch can match — and never `fuser -k` without an exact file argument.
+6. **Most root `run_*.py` runners kill ALL QEMUs on the machine.** `run_pong_test.py`, `run_icewm_test.py` and `capture_screenshots.py` each run `pkill -9 -f qemu-system*` internally (some with the `[-]` self-match trick — still global). Only `run_unit_tests*.sh` kill scoped (`pkill -P`). On a shared host run the python tiers only with a **cwd-scoped `pkill` shim** first on PATH (signals only processes whose `/proc/<pid>/cwd` is inside the tree). Proven pattern: PATH-prepend the shim in the SAME command as any kill; current fleet shims live at `~/.hermes/cache/scratch/fs-shims/<lane>/pkill` (set `WT=<your tree>`; the shim rewrites `pkill` to owner-cwd-filtered signals). Path-less fallback for a pattern kill: `for p in $(pgrep -f <pat>); do case "$(readlink /proc/$p/cwd)" in */<my-tree>*) kill -9 $p;; esac; done`. Never use broad `/tmp/*` (or `/tmp`-filtered) kills — a concurrent lane's scratch can match — and never `fuser -k` without an exact file argument.
 7. **Every chained tier target recompiles the kernel end-to-end — that is the designed behavior, not staleness.** Top-level make parse applies default `MODE=desktop` (Makefile:42) and rewrites `obj/<arch>/.mode` when it differs; the sub-make for the tier rewrites it again — every kernel object depends on `$(MODE_FILE)`, so all rebuild. `hobbyos.elf` relinks on *every* invocation (`FORCE_ARCH` via `.EXTRA_PREREQS`) and `disk.img` depends on the ELF, so the (now 1 GiB) disk rebuilds too. Budget ~1-3 min per tier on a fast box. Consequence: do not "dry-run" these targets — recipe lines containing `$(MAKE)` execute even under `-n`, so `make -n test` runs the tier for real.
 8. **1 GiB startup disk (2026-10 tip).** `disk.img` is 1024 MiB (was 64 MB); anything asserting disk geometry must use bounds covering it (`time_test.c`'s `< 256 MiB` bound went stale with this bump — a deterministic unit-tier red).
 
 ## Shared-artifact and desktop-health notes
 
 **A healthy desktop can log [IDLESTUCK] storms.** At `-smp >= 2` the ARM
-desktop (DESKTOP.BIN) periodically appears "stale-claimed" to idle peers
+desktop periodically appears "stale-claimed" to idle peers
 under MTTCG: per-vCPU clock skew makes `cpu_heartbeat_ms[claimer]` look
 >2 s old at single-sample instants (the owner's vCPU clock froze while a
 peer idled, then refreshes). The L9 arm-and-confirm gates the DISPOSE, but
@@ -179,8 +178,7 @@ gating the [IDLESTUCK] dump on `anomaly_confirmed` (claimless reclaim, or
 2nd consecutive stale claim) — the inline "[LOSTWAKE] reclaiming/disposing"
 lines are untouched. Before calling a desktop "wedged": inject input and
 watch it paint, or read `proc_table[1].state` live (state 2↔3 oscillation =
-alive). `desktop_test` cannot discriminate this: it halts before the
-desktop's first idle/flush.
+alive). A single screenshot cannot discriminate this: inject input and watch it paint.
 
 **Runtime addresses ≠ ELF addresses.** Limine loads the ARM kernel at a
 runtime slide (code executes around `0x43a6...`, not the ELF's `0x4008...`

@@ -1,14 +1,15 @@
 /*
  * Stub X binaries for testing XSESSION.BIN before the real X stack exists
- * (icewm.md M5, lane session).  NEVER shipped by a normal DESKTOP=icewm
- * build: `make icewm-stubs` builds them into obj/<arch>/x11stub/ laid out
- * like third_party/x11/build/<arch>/ (bin/ + disk/), and run_icewm_test.py
- * points X11_BUILD_DIR there.
+ * (icewm.md M5, lane session).  NEVER shipped by a normal desktop build:
+ * `make icewm-stubs` builds them into obj/<arch>/x11stub/ laid out like
+ * third_party/x11/build/<arch>/ (bin/ + disk/), and run_icewm_test.py points
+ * X11_BUILD_DIR there.
  *
  * Role (compile-time, -DXSTUB_ROLE=...):
  *   1 server  (XHOBBY.BIN)  logs argv/env, stays up XSTUB_SERVER_MS, then
  *                           exits 3 — simulates an X server crash, so the
- *                           session must fall back to DESKTOP.BIN.
+ *                           session ends (no fallback desktop: IceWM is the
+ *                           only desktop environment).
  *   2 wm      (ICEWM.BIN)   logs, then idles (bounded) until killed.
  *   3 bg      (ICEWMBG.BIN) logs and exits 0 at once.
  * All lines are prefixed "[XSTUB]".

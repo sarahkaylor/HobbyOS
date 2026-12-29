@@ -1,8 +1,8 @@
 /*
  * hbhost.h - the seam between HBHOST.BIN's X11 side (hbhost.c, real libX11)
- * and its HobbyOS-desktop side (hbhost_desk.c, which compiles the default
- * desktop's own src/user/desktop.c + window.c/graphics.c so the window
- * protocol is decoded and painted by exactly the code DESKTOP.BIN runs).
+ * and its HobbyOS-window side (hbhost_desk.c, which compiles the window
+ * protocol core src/user/wmcore.c + window.c/graphics.c so the window
+ * protocol is decoded and painted by the same code native apps speak).
  * No X or desktop headers here: both TUs include it.  icewm.md §9.
  *
  * Coordinates: the X window's (0,0) is surface pixel (0,0) of the private

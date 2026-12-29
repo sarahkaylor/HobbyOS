@@ -38,7 +38,6 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 MK_CHROME_DISK = os.path.join(REPO, "tools", "chrome", "mk_chrome_disk.py")
 MK_DEBIAN_ROOTFS = os.path.join(REPO, "tools", "chrome", "mk_debian13_rootfs.sh")
 GEN_ICEWM_MENU = os.path.join(REPO, "src", "user", "x11sess", "gen-icewm-menu.sh")
-DESKTOP_C = os.path.join(REPO, "src", "user", "desktop.c")
 
 P2_START_LBA = 133120
 SECTOR_SIZE = 512
@@ -148,7 +147,7 @@ def test_mk_chrome_disk_injects_chrome_menu() -> list[str]:
         for name in ("XSESSION.BIN", "XHOBBY.BIN", "ICEWM.BIN", "CONSOLE.BIN", "XEYESR.BIN", "XCALCR.BIN"):
             open(os.path.join(hb_root, name), "wb").write(b"\x90" * 16)
         subprocess.run(
-            ["sh", GEN_ICEWM_MENU, hb_root, DESKTOP_C, os.path.join(hb_root, "ICEWM")],
+            ["sh", GEN_ICEWM_MENU, hb_root, os.path.join(hb_root, "ICEWM")],
             check=True,
             stdout=subprocess.DEVNULL,
         )

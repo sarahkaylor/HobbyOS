@@ -4,7 +4,7 @@ tools/rw/run-rimworld-desktop.sh started, launch RWLAUNCH.BIN from the Apps
 menu with real key events, and record what the game does.
 
 Two desktops (RW_DESKTOP in the harness):
-  hobby  the native DESKTOP.BIN session: [MENU] index map, then
+  (the native DESKTOP.BIN session -- [MENU] index map -- is retired)
          F1/End/Up*N/Enter through the PS/2 -> evdev path.
   icewm  XSESSION.BIN + ICEWM.BIN: no [MENU] dump and no F1 menu.  The
          driver waits for the session, then opens IceWM's own Start menu and
@@ -486,11 +486,12 @@ def main():
     ap.add_argument("--qmp", required=True)
     ap.add_argument("--shot-dir", required=True)
     ap.add_argument("--app", default="RWLAUNCH.BIN")
-    ap.add_argument("--desktop", default="hobby", choices=("hobby", "icewm"))
+    # IceWM is HobbyOS's only desktop; the native DESKTOP.BIN manager (and
+    # its [MENU]/F1 launch walk) is retired.
+    ap.add_argument("--desktop", default="icewm", choices=("icewm",))
     ap.add_argument("--launch-via", default="",
-                    choices=("", "icewm-menu", "hobby-menu", "none"),
-                    help="how the app is started: icewm Start menu, the "
-                         "DESKTOP.BIN [MENU]/F1 menu, or not at all")
+                    choices=("", "icewm-menu", "none"),
+                    help="how the app is started: icewm Start menu or not at all")
     ap.add_argument("--icewm-launch", default="RimWorld",
                     help="icewm: Start-menu entry label to start")
     ap.add_argument("--menu-file", default="",
@@ -532,18 +533,10 @@ def main():
         return png
 
     ok, _ = (False, 0)
-    # RV: the launch step is a flag.  icewm-menu is the supported path (and the
-    # default for an icewm disk); hobby-menu is the DESKTOP.BIN [MENU]/F1 walk
-    # kept for reproducing old evidence; none leaves it to the operator.
-    launch_via = args.launch_via or ("icewm-menu" if args.desktop == "icewm"
-                                     else "hobby-menu")
+    # RV: the launch step is a flag.  icewm-menu (Start -> Apps -> <label>)
+    # is the only scripted path; none leaves it to the operator.
+    launch_via = args.launch_via or "icewm-menu"
     print(f"[drive] launch via {launch_via}", flush=True)
-    if launch_via.startswith("icewm") and args.desktop != "icewm":
-        print("[drive] FAIL: icewm-menu needs --desktop icewm", flush=True)
-        return 2
-    if launch_via.startswith("hobby") and args.desktop != "hobby":
-        print("[drive] FAIL: hobby-menu needs --desktop hobby", flush=True)
-        return 2
     if args.desktop == "icewm":
         # XSESSION.BIN prints one row per spawned X client; ICEWM.BIN's row is
         # the point where the taskbar (and its Start button) is up.

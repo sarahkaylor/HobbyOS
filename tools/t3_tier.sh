@@ -65,7 +65,12 @@ case ":$PATH:" in
   *:/usr/sbin:*|*:/sbin:*) ;;
   *) PATH="/usr/sbin:/sbin:$PATH"; export PATH ;;
 esac
-for _extra_dir in /opt/homebrew/sbin /opt/homebrew/bin /opt/homebrew/opt/e2fsprogs/sbin "$HOME/Library/Android/sdk/platform-tools" "$HOME/Library/Android/sdk/emulator/bin64"; do
+# Prepend in REVERSE priority: each iteration prepends, so the LAST entry
+# here ends up FIRST on PATH.  Homebrew's keg-only e2fsprogs (1.47) must
+# outrank the Android SDK's (1.42) -- the old e2fsck cannot read the
+# metadata_csum root image and fails the disk build ("Get a newer version
+# of e2fsck!").
+for _extra_dir in "$HOME/Library/Android/sdk/emulator/bin64" "$HOME/Library/Android/sdk/platform-tools" /opt/homebrew/sbin /opt/homebrew/bin /opt/homebrew/opt/e2fsprogs/sbin; do
   [ -d "$_extra_dir" ] && case ":$PATH:" in *:"$_extra_dir":*) ;; *) PATH="$_extra_dir:$PATH" ;; esac
 done
 export PATH

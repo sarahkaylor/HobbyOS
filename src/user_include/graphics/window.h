@@ -233,7 +233,7 @@ extern "C" {
     /* Screen rect the last wm_draw_window_rows() pass painted (w == 0
      * when it painted nothing).  Row repairs live outside the desktop's
      * chrome damage rects, so the frame loop folds this rect into its
-     * damage-rect present (see desktop.c) -- GX D1 pixel equality. */
+     * damage-rect present -- GX D1 pixel equality. */
     struct wm_rect row_damage;
   };
 

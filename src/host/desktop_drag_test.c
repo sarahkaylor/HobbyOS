@@ -1,8 +1,8 @@
 /*
  * desktop_drag_test.c - Host unit tests for the desktop's drag & drop
- * plumbing and the ESC ] R run-in-new-window request (src/user/desktop.c).
+ * plumbing and the ESC ] R run-in-new-window request (src/user/wmcore.c).
  *
- * Links obj/host_user_desktop.o (desktop.c compiled with -Dmain=desktop_main)
+ * Links obj/host_user_wmcore.o (wmcore.c compiled for the host)
  * plus window.c and compat.c, and drives the non-static helpers the desktop
  * exposes for exactly this purpose:
  *

@@ -1,6 +1,6 @@
 ---
 name: hobbyos-gui-test
-description: "Use when testing HobbyOS's desktop/GUI: inject synthetic mouse and keyboard over QMP to click menus and type, then validate the framebuffer. Covers the auto-launch desktop_test path and manual QMP input driving."
+description: "Use when testing HobbyOS's IceWM desktop/GUI: inject synthetic mouse and keyboard over QMP to click menus and type, then validate the framebuffer with run_icewm_test.py or manual QMP driving."
 version: 1.0.0
 author: Sarah Kaylor
 license: GPL-2.0
@@ -15,7 +15,7 @@ metadata:
 
 ## Overview
 
-HobbyOS's desktop has no test hooks you can call directly — you exercise it the way a user would, by injecting **synthetic mouse and keyboard events over QMP** and then observing the framebuffer with a screenshot. Two paths exist: the automated **`desktop_test`** mode (boots the desktop, auto-launches a UI app, self-shuts down) for pass/fail CI-style checks, and **manual QMP input driving** (`input-send-event` / `send-key`) when you need to click a specific menu item or type into an app. Pair every input sequence with [[hobbyos-screenshot]] — injecting clicks proves nothing without seeing the result.
+HobbyOS's desktop is **IceWM** (the native `DESKTOP.BIN` desktop was retired 2026-12-29: no `DESKTOP=` knob, no `desktop_test` mode, no `run_desktop_test.py`). The desktop has no test hooks you call directly — you exercise it the way a user would, by injecting **synthetic mouse and keyboard events over QMP** and observing the framebuffer with a screenshot. The scripted gate is `make icewm_test` (`run_icewm_test.py`: builds a MODE=desktop disk, boots QMP headless, checks the taskbar/start menu and launches CONSOLE + XCALC via `HBHOST.BIN`), plus **manual QMP input driving** (`input-send-event` / `send-key`) for a specific click. Pair every input sequence with [[hobbyos-screenshot]] — injecting clicks proves nothing without seeing the result.
 
 ## When to Use
 
@@ -25,22 +25,23 @@ HobbyOS's desktop has no test hooks you can call directly — you exercise it th
 
 Don't use for: pure logic testing of a GUI app (→ host golden tests in [[hobbyos-run-tests]], far faster) or headless kernel/syscall tests.
 
-## Path 1 — Automated framebuffer test (preferred for pass/fail)
+## Path 1 — Automated IceWM session test (preferred for pass/fail)
 
 ```bash
-make desktop_test          # ARM;  runs ./run_desktop_test.py
-make desktop_test_intel    # x86_64
+make icewm_test                                   # real X stack: taskbar, start menu, CONSOLE + XCALC via HBHOST
+make icewm_test ICEWM_TEST_ARGS=--stubs           # XSTUB binaries: session path + clean end (no fallback desktop)
+python3 run_icewm_test.py --arch intel --no-build # reuse a built disk.img
 ```
 
-`run_desktop_test.py` boots `MODE=desktop_test` headless with a QMP socket, waits (≤30 s) for the kernel to print `SCREENSHOT_READY`, takes a `screendump` to `src/user/actual_qemu.ppm`, kills QEMU, and **fails if the image is all black**. Use this as the quick "does the desktop still render + auto-launch work?" gate. `DESKTOP_TEST_AUTO_LAUNCH` in the build makes the desktop launch a UI app without manual input.
+`run_icewm_test.py` builds a `MODE=desktop` disk (IceWM is the only desktop; the X stack comes from `X11_BUILD_DIR` / `third_party/x11/build/<arch>`), boots it headless with a QMP socket, follows the `[XSESS]` serial lines, and checks the taskbar + start menu + hosted native apps. `MODE=desktop_test` / `make desktop_test` / `run_desktop_test.py` are gone with the native desktop.
 
 ## Path 2 — Manual QMP input driving
 
 Boot with a QMP socket, then script the interaction. Coordinates are **absolute** (the VM uses `virtio-tablet`), origin top-left, in screen pixels.
 
 ```bash
-make run DESKTOP=hobby QEMU_ARGS="-display none -serial file:serial.log -qmp unix:./qmp-sock,server,nowait"
-# DESKTOP=hobby: the native desktop these click recipes target (plain `make run` boots IceWM)
+make run QEMU_ARGS="-display none -serial file:serial.log -qmp unix:./qmp-sock,server,nowait"
+# MODE=desktop: XSESSION.BIN -> XHOBBY.BIN + IceWM (the only desktop)
 ```
 
 Event vocabulary (send as one JSON object per line after `qmp_capabilities`):

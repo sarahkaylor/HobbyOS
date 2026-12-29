@@ -1493,7 +1493,7 @@ static int input_available(void) {
   return r > 0 && (p.revents & XPOLLIN);
 }
 
-/* The desktop's graceful close is the in-band ESC [ D ~ (see desktop.c:
+/* The window protocol's graceful close is the in-band ESC [ D ~ (see wmcore.c:
  * desktop_request_close).  A real X server would instead deliver
  *   ClientMessage { message_type = WM_PROTOCOLS, format = 32,
  *                    data.l[0] = WM_DELETE_WINDOW }
@@ -2215,7 +2215,7 @@ static int input_wait(int ms) {
 /* L39: make the surface ready BEFORE XMapWindow returns.
  *
  * The desktop answers ESC ] X with ESC ] G <x>;<y>;<w>;<h> in the same escape
- * handler that receives it (src/user/desktop.c, wm_handle_app_escape ->
+ * handler that receives it (src/user/wmcore.c, wm_handle_app_escape ->
  * wm_pixel_send_geometry + wm_pixel_queue_expose_all).  Until this shim read
  * that reply, content_ready stayed 0 and Mesa's XGetGeometry answered the
  * window's created size -- 0x0 -- so the client's FIRST swap produced an empty

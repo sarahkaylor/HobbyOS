@@ -52,18 +52,15 @@ mcopy -i "$W/OUT.IMG-hand-min.img" "$OBJ/hello.bin" ::/OUTPROG.BIN
 mcopy -i "$W/OUT.IMG-hand-min.img" "$W/OUTMARK.TXT" ::/OUTMARK.TXT
 
 # 3) bootable OUT.IMG (S4 boot + S5 launch shape).  IMPORTANT (w3-accept
-#    finding): a standalone boot of a bare FAT16 needs DESKTOP.BIN + SH.BIN +
-#    CONSOLE.BIN on the image — the kernel's DESKTOP mode loads DESKTOP.BIN
-#    from the boot disk (main.c "Parallel Program Loading"), and without it
-#    no desktop / Apps menu ever comes up for S5's keystroke path.  This is
-#    part of the exact S5 OUT.IMG layout requirement (see acceptance.md).
+#    finding): a bootable OUT.IMG carries SH.BIN + CONSOLE.BIN; the desktop
+#    is IceWM (XSESSION.BIN + the X stack), staged only on desktop disks
+#    (MODE=desktop), so a bare hand-built FAT16 has no desktop session.
 truncate -s 134217728 "$W/OUT.IMG-hand-boot.img"
 mformat -i "$W/OUT.IMG-hand-boot.img" ::
 mmd -i "$W/OUT.IMG-hand-boot.img" ::/boot ::/EFI ::/EFI/BOOT
 mcopy -i "$W/OUT.IMG-hand-boot.img" "$W/hobbyos.bin" ::/boot/hobbyos.bin
 mcopy -i "$W/OUT.IMG-hand-boot.img" "$W/limine.conf" ::/boot/limine.conf
 mcopy -i "$W/OUT.IMG-hand-boot.img" "$ROOT/bootloader/BOOTAA64.EFI" ::/EFI/BOOT/BOOTAA64.EFI
-mcopy -i "$W/OUT.IMG-hand-boot.img" "$OBJ/desktop.bin" ::/DESKTOP.BIN
 mcopy -i "$W/OUT.IMG-hand-boot.img" "$OBJ/console.bin" ::/CONSOLE.BIN
 mcopy -i "$W/OUT.IMG-hand-boot.img" "$OBJ/sh.bin" ::/SH.BIN
 mcopy -i "$W/OUT.IMG-hand-boot.img" "$OBJ/hello.bin" ::/OUTPROG.BIN
@@ -76,7 +73,6 @@ mmd -i "$W/bootdisk.img" ::/EFI ::/EFI/BOOT ::/boot ::/SRC
 mcopy -i "$W/bootdisk.img" "$ROOT/bootloader/BOOTAA64.EFI" ::/EFI/BOOT/BOOTAA64.EFI
 mcopy -i "$W/bootdisk.img" "$W/limine.conf" ::/boot/limine.conf
 mcopy -i "$W/bootdisk.img" "$W/hobbyos.bin" ::/boot/hobbyos.bin
-mcopy -i "$W/bootdisk.img" "$OBJ/desktop.bin" ::/DESKTOP.BIN
 mcopy -i "$W/bootdisk.img" "$OBJ/console.bin" ::/CONSOLE.BIN
 mcopy -i "$W/bootdisk.img" "$OBJ/sh.bin" ::/SH.BIN
 mcopy -i "$W/bootdisk.img" "$OBJ/hello.bin" ::/HELLO.BIN

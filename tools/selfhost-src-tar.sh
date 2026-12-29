@@ -76,7 +76,6 @@ cp src/user/selfhost/build_kernel.sh "$TREE/build_kernel.sh" || fail "cp build_k
 # WARNING+skip before the tree is built — the disk recipe builds them
 # first, so by recipe time every one below exists).
 for spec in "obj/arm/libc.a obj/arm/libc.a" \
-            "obj/arm/desktop.bin bin/DESKTOP.BIN" \
             "obj/arm/console.bin bin/CONSOLE.BIN" \
             "obj/arm/sh.bin bin/SH.BIN"; do
   src_file="${spec%% *}"; dst_file="${spec#* }"
@@ -122,9 +121,6 @@ check_member limine.conf bootloader/limine-arm.conf
 check_member build_kernel.sh src/user/selfhost/build_kernel.sh
 if [ -f obj/arm/libc.a ]; then
   check_member obj/arm/libc.a obj/arm/libc.a
-fi
-if [ -f obj/arm/desktop.bin ]; then
-  check_member bin/DESKTOP.BIN obj/arm/desktop.bin
 fi
 
 size=$(size_of "$OUT")

@@ -1,9 +1,9 @@
 #!/bin/sh
 # stage-disk.sh DISK X11_BUILD_DIR XSESSION_BIN [MCOPY] [MMD]
 #
-# Puts the DESKTOP=icewm payload on a freshly built HobbyOS disk image
-# (icewm.md §4.3/§4.4).  Called from the Makefile disk.img recipe only when
-# DESKTOP=icewm, after every DESKTOP=hobby file is already on the disk.
+# Puts the IceWM desktop payload on a freshly built HobbyOS disk image
+# (icewm.md §4.3/§4.4).  Called from the Makefile disk.img recipe for
+# desktop disks (WITH_ICEWM), after every other file is already on the disk.
 #
 #   X11_BUILD_DIR/bin/*.BIN  -> ::/<NAME>.BIN   (8.3 uppercase names)
 #   X11_BUILD_DIR/disk/<tree> -> ::/<tree>      (e.g. /X11, /ICEWM; VFAT long
@@ -71,7 +71,7 @@ if [ -d "$DISK" ]; then
   fi
 
   gen=$(mktemp -d)
-  sh "$HERE/gen-icewm-menu.sh" "$DISK" "$REPO/src/user/desktop.c" "$gen"
+  sh "$HERE/gen-icewm-menu.sh" "$DISK" "$gen"
   mkdir -p "$DISK/ICEWM"
   cp -f "$gen/menu" "$DISK/ICEWM/menu"
   cp -f "$gen/toolbar" "$DISK/ICEWM/toolbar"
@@ -118,7 +118,7 @@ else
 fi
 
 # icewm.md §9: IceWM's start menu + toolbar mirror the default desktop's
-# Apps menu (pinned lists read from desktop.c; files from THIS disk).
+# Apps menu (pinned lists live in the generator; files from THIS disk).
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../../.." && pwd)
 
@@ -133,7 +133,7 @@ if [ -d "$HERE/icons" ]; then
 fi
 
 gen=$(mktemp -d)
-sh "$HERE/gen-icewm-menu.sh" "$DISK" "$REPO/src/user/desktop.c" "$gen"
+sh "$HERE/gen-icewm-menu.sh" "$DISK" "$gen"
 mdir -i "$DISK" ::/ICEWM >/dev/null 2>&1 || "$MMD" -i "$DISK" ::/ICEWM
 "$MCOPY" -o -i "$DISK" "$gen/menu" ::/ICEWM/menu
 "$MCOPY" -o -i "$DISK" "$gen/toolbar" ::/ICEWM/toolbar

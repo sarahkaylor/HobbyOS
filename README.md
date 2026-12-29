@@ -156,7 +156,7 @@ make host_tests
 ## Build
 
 ```bash
-make                  # kernel + userland + disk.img (ARCH=intel, DESKTOP=icewm)
+make                  # kernel + userland + disk.img (ARCH=intel, IceWM desktop)
 make ARCH=arm         # the ARM64 image instead
 ```
 
@@ -177,7 +177,7 @@ it). `X11_BUILD_DIR=<dir>` points the build at a prebuilt tree instead.
 
 | target | what it does |
 |---|---|
-| `make` | everything, default `ARCH=intel` + `DESKTOP=icewm` |
+| `make` | everything, default `ARCH=intel`, IceWM desktop |
 | `make ARCH=arm` | the same for ARM64 |
 | `make hobbyos.elf` | just the kernel |
 | `make disk.img` | just the FAT-16 disk image (needs the userland) |
@@ -227,60 +227,51 @@ make run QEMU_ARGS="-display none -qmp unix:./qmp-sock,server,nowait" | tee seri
 - Close the QEMU window (or `pkill -f qemu-system`) to stop the OS.
 - In a `-nographic` session, press `Ctrl+A` then `X` to exit QEMU.
 
-### Desktop: IceWM (default) or the original HobbyOS desktop (`DESKTOP=hobby`)
+### Desktop: IceWM
 
 `make run` boots into an X11 session managed by
-[IceWM](https://github.com/bbidulock/icewm). The original native HobbyOS
-desktop is still available with `DESKTOP=hobby`. The plan and status are in
-`icewm.md`.
+[IceWM](https://github.com/bbidulock/icewm) — HobbyOS's only desktop
+environment. The original native `DESKTOP.BIN` desktop manager is retired; the
+plan and status of the IceWM port are in `icewm.md`.
 
 ```bash
 make run                            # IceWM, intel (default ARCH)
 make run ARCH=arm                   # IceWM, ARM64 (TCG, slow)
-make run DESKTOP=hobby              # the original HobbyOS desktop
-make run DESKTOP=hobby ARCH=arm
 ```
 
-`DESKTOP` only matters for the interactive desktop boot (`MODE=desktop`, the
-default). The test tiers (`make test`, `unit_tests`, `desktop_test`,
-`apps_test`, ...) default to `DESKTOP=hobby`, and the native-desktop QMP
-harnesses (`run_*_test.py`) pass `DESKTOP=hobby` themselves, so none of them
-needs the X stack.
+The interactive boot (`MODE=desktop`, the default) builds the kernel to launch
+`XSESSION.BIN` (`src/user/x11sess/`) and puts the X server `XHOBBY.BIN`,
+`ICEWM.BIN`, `ICEWMBG.BIN`, the `/X11`, `/ICEWM` data trees and `HBHOST.BIN`
+on the disk from `X11_BUILD_DIR` (default `third_party/x11/build/<arch>`). If
+those binaries are missing, the build runs
+`third_party/x11/build.sh --arch <arch> --stage all` (this takes a while the
+first time). `X11_BUILD_DIR=<dir>` uses a prebuilt tree instead. The test
+tiers (`make test`, `unit_tests`, `soak`, `selfhost`, `pong_test`, ...) boot no
+desktop and never build the X stack.
 
-| |
-|---|
-| ![The original HobbyOS desktop running four tiled apps](docs/screenshots/tiling-windows.png) |
-| **`DESKTOP=hobby`** — the original native desktop: its own window manager, tiling, and the Apps menu, with no X server involved |
-
-With `DESKTOP=icewm`:
-- the kernel is built with `-DKERNEL_DESKTOP_ICEWM` and launches `XSESSION.BIN`
-  (`src/user/x11sess/`) instead of `DESKTOP.BIN`;
-- the disk also gets the X server `XHOBBY.BIN`, `ICEWM.BIN`, `ICEWMBG.BIN` and
-  the `/X11`, `/ICEWM` data trees from `X11_BUILD_DIR` (default
-  `third_party/x11/build/<arch>`). If those binaries are missing, the build runs
-  `third_party/x11/build.sh --arch <arch> --stage all` (this takes a while the
-  first time). `X11_BUILD_DIR=<dir>` uses a prebuilt tree instead.
-- `XSESSION.BIN` sets `DISPLAY=:0`, `HOME`, `FONTCONFIG_FILE=/X11/FONTS.CNF` and
-  `PATH`, plus any `KEY=VALUE` lines in `/X11/XSESSION.ENV`. It starts the X
-  server, waits for it (with a time limit), and then starts IceWM. If the X
-  server or IceWM exits, or never starts, it falls back to the normal HobbyOS
-  desktop. The serial log shows each step on lines starting with `[XSESS]`.
+`XSESSION.BIN` sets `DISPLAY=:0`, `HOME`, `FONTCONFIG_FILE=/X11/FONTS.CNF` and
+`PATH`, plus any `KEY=VALUE` lines in `/X11/XSESSION.ENV`. It starts the X
+server, waits for it (with a time limit), and then starts IceWM. If the X
+server or IceWM exits, or never starts, the session ends — there is no
+fallback desktop. The serial log shows each step on lines starting with
+`[XSESS]`.
 
 What you get: the X.Org-based server `XHOBBY.BIN` (hw/hobbyos DDX), IceWM 4.1.0 with its
 taskbar, start menu, toolbar and workspaces, and two real-Xlib demo clients (XEyes,
-XCalc). The start menu mirrors the HobbyOS desktop's Apps menu: **Apps** (the desktop's
-pinned apps — CONSOLE, FILES, CALC, XCALC, ANTFARM, XEYES, CLOCK, SYSMON, HEX,
-TASKS, FIND, DIFF, NOTES, NANO, UNIT), **Games** (PONG, MILLIPED, DOOM, STARDUST,
-XNIBBLER, NES and anything in `/GAMES`) and **All programs** (every other `.BIN`
-on the disk). These native programs run in normal IceWM windows through `HBHOST.BIN`
-(`src/user/hbhost/`), which gives each one a private framebuffer and input queue (the
-kernel's virtual display) and draws its window exactly as the HobbyOS desktop would; the
-games show their whole screen scaled into the window. The toolbar has CONSOLE, FILES,
-XEyes and XCalc. Close a window with IceWM's X button or F4. The menu is generated when
-`disk.img` is built (`src/user/x11sess/gen-icewm-menu.sh`), from `desktop.c`'s pinned
-lists and the files on that disk. Details: `icewm.md` §9.
+XCalc). The start menu lists **Apps** (CONSOLE, FILES, CALC, XCALC, ANTFARM, XEYES,
+CLOCK, SYSMON, HEX, TASKS, FIND, DIFF, NOTES, NANO, UNIT), **Games** (PONG, MILLIPED,
+DOOM, STARDUST, XNIBBLER, NES and anything in `/GAMES`) and **All programs** (every
+other `.BIN` on the disk). These native programs run in normal IceWM windows through
+`HBHOST.BIN` (`src/user/hbhost/`), which gives each one a private framebuffer and
+input queue (the kernel's virtual display) and decodes its window with the shared
+window-protocol core `src/user/wmcore.c`; the games show their whole screen scaled
+into the window. The toolbar has CONSOLE, FILES, XEyes and XCalc. Close a window with
+IceWM's X button or F4. The menu is generated when `disk.img` is built
+(`src/user/x11sess/gen-icewm-menu.sh`), from the pinned lists in that script and the
+files on that disk. Details: `icewm.md` §9.
 The children's stdout/stderr appear on the serial console as `[X] ...` lines.
-IceWM's Logout ends the session and drops you to the HobbyOS desktop.
+IceWM's Logout ends the session (XSESSION exits; the kernel does not restart a
+desktop).
 
 First build: `third_party/x11/build.sh` downloads the pinned X.Org/IceWM/fontconfig
 tarballs into `third_party/x11/dl/` and checks each sha256 (`third_party/x11/sums/`).
@@ -288,12 +279,10 @@ This is the only extra network access the IceWM desktop needs (the build already
 fetches the llvm-project and ICU sources the same way on a fresh checkout). Host tools:
 meson, ninja, cmake, xkbcomp and xkb-data.
 
-`HBHOST.BIN` is rebuilt by `make` whenever the desktop/window code it shares changes; it
-links the X client libraries from `X11_PREFIX` (default `$(X11_BUILD_DIR)/prefix`; point
-it at a shared prefix when the build dir has none).
-
-Switching `DESKTOP` rebuilds the kernel's `main.o` and `disk.img`
-(stamp file `obj/<arch>/.desktop`).
+`HBHOST.BIN` is rebuilt by `make` whenever the window-protocol code it compiles
+changes (`src/user/wmcore.c`, `window.c`, `graphics.c`); it links the X client
+libraries from `X11_PREFIX` (default `$(X11_BUILD_DIR)/prefix`; point it at a
+shared prefix when the build dir has none).
 
 Headless test (QMP screenshots in `/tmp/hobbyos_icewm_<arch>/`):
 ```bash
@@ -427,7 +416,7 @@ Tests:
 HobbyOS/
 ├── src/
 │   ├── kernel/            # kernel: mm, scheduler, VFS, FAT16/NFS, net, POSIX layer
-│   │   ├── main.c         # entry point; KERNEL_DESKTOP_ICEWM selects the session
+│   │   ├── main.c         # entry point; MODE=desktop launches the IceWM session
 │   │   ├── arch/{arm,x64}/ # boot, traps, MMU, per-arch syscall entry
 │   │   └── vdisplay.c     # per-process virtual framebuffer + input queues
 │   ├── include/           # kernel headers (syscall ABI, fs, process, vdisplay)
@@ -438,7 +427,7 @@ HobbyOS/
 │   │   ├── doom/ nes/ …                   # game ports (PONG, MILLIPED, STARDUST,
 │   │   │                                  #  XNIBBLER are single files)
 │   │   ├── files.c console.c calc.c sysmon.c clock.c hex.c tasks.c …  # desktop apps
-│   │   ├── desktop.c      # the native DESKTOP.BIN (DESKTOP=hobby) and its pinned lists
+│   │   ├── wmcore.c       # window-protocol core shared by HBHOST and the host tests
 │   │   ├── sh.c ls.c grep/ sed/ nano/ …   # the shell and the GNU-style tools
 │   │   └── *_test.c       # in-OS integration tests (MODE=test)
 │   ├── host/              # host-side golden tests (make host_tests)

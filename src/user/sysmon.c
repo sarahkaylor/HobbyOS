@@ -4,7 +4,7 @@
  * A Windows Task Manager-inspired graphical system monitor that runs cleanly
  * in BOTH HobbyOS desktop environments:
  *   - Default IceWM desktop (via HBHOST.BIN virtual display + X11 window)
- *   - Native HobbyOS tiling desktop (DESKTOP=hobby)
+ *   - Native HobbyOS apps hosted under IceWM (HBHOST.BIN)
  *
  * Graphics & window protocol (window.h + wsurf.h):
  *   - Opts into pixel mode via ESC ] X 880;560 ~, sets title "SysMon" via

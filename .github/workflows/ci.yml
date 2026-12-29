@@ -28,8 +28,6 @@ env:
   # and none of the test tiers use /TOOLS. Skip it when absent; a persisted
   # staging (third_party/llvm-21.1.8/dist-staging) is still used when present.
   TOOLS_SKIP: "1"
-  # TCG (no KVM on Apple Silicon) boots slower than the 30 s default.
-  DESKTOP_TEST_TIMEOUT: "120"
 
 jobs:
   # Host golden tests: this tier carries the remaining macOS porting debt
@@ -60,15 +58,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: ARM kernel unit tests (20s-bounded)
         run: ./run_unit_tests.sh
-      - name: Automated desktop/framebuffer test (guest hangs at current tip — non-blocking)
-        continue-on-error: true
-        run: make desktop_test
-      - name: Reap stale QEMU before the integration tier
+      - name: Reap any stale QEMU before the integration tier
         if: always()
         run: |
-          # The quarantined desktop_test can leave a frozen guest holding
-          # disk.img; the T3 harness then refuses to start ("in use by another
-          # QEMU") and reports an environment failure instead of a tier result.
+          # A leftover guest holding disk.img makes the T3 harness refuse to
+          # start ("in use by another QEMU") and report an environment failure
+          # instead of a tier result.
           pkill -f 'qemu-system-aarch64' 2>/dev/null || true
           pkill -f 'qemu-system-x86_64' 2>/dev/null || true
           sleep 2
@@ -90,7 +85,6 @@ jobs:
             *.log
             obj/t3_arm.log
             obj/t3_arm.log.build
-            desktop_test*.png
           if-no-files-found: ignore
 
   intel:

@@ -428,7 +428,7 @@ mcopy -o -i "$IMG" "$CACHE/gamedir" ::/GAMEDIR || die "could not stage /GAMEDIR"
 note "/GAMEDIR = ${DEST#::}"
 
 GEN=$(mktemp -d)
-sh "$ROOT/src/user/x11sess/gen-icewm-menu.sh" "$IMG" "$ROOT/src/user/desktop.c" "$GEN" \
+sh "$ROOT/src/user/x11sess/gen-icewm-menu.sh" "$IMG" "$GEN" \
   || die "menu generation failed"
 mcopy -o -i "$IMG" "$GEN/menu" ::/ICEWM/menu || die "could not install /ICEWM/menu"
 [ -f "$GEN/toolbar" ] && mcopy -o -i "$IMG" "$GEN/toolbar" ::/ICEWM/toolbar || true

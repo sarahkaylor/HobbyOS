@@ -1,17 +1,17 @@
 #!/bin/sh
-# gen-icewm-menu.sh DISK DESKTOP_C OUT_DIR [MDIR]
+# gen-icewm-menu.sh DISK OUT_DIR [MDIR]
 #
 # Generates IceWM's start menu (/ICEWM/menu) and toolbar (/ICEWM/toolbar)
-# for a DESKTOP=icewm disk so they mirror the default HobbyOS desktop's
-# Apps menu (icewm.md §9):
+# for a HobbyOS disk (icewm.md §9).  IceWM is the only desktop environment:
+# there is no native desktop manager whose Apps menu this mirrors, so the
+# pinned lists below are the single source of truth for both the menu and
+# the toolbar.
 #
 #   Apps          RimWorld (when RWLAUNCH.BIN is on the disk) first, then the
-#                 desktop's pinned_apps[], in order (read out of
-#                 src/user/desktop.c itself -- the single source of truth,
-#                 so the two menus cannot drift)
-#   Games         pinned_games[] (in order) + every .BIN/ELF in /GAMES
+#                 pinned apps, in order
+#   Games         pinned games (in order) + every .BIN/ELF in /GAMES
 #   All programs  every other root .BIN on THIS disk (sorted, in submenus of
-#                 at most 24), i.e. what the desktop's menu lists
+#                 at most 24)
 #   XEyes / XCalc the real-Xlib clients, as before
 #
 # Native entries run through the host:  HBHOST.BIN <NAME.BIN>.  Only files
@@ -19,22 +19,17 @@
 # OUT_DIR/toolbar.
 set -eu
 DISK=$1
-DESK=$2
-OUT=$3
-MDIR=${4:-mdir}
+OUT=$2
+MDIR=${3:-mdir}
 
-[ -f "$DESK" ] || { echo "[icewm-menu] ERROR: $DESK missing"; exit 1; }
+# Pinned launcher entries, in display order (mirrors the old desktop's
+# pinned lists; the host tests read these two lines).
+PINNED_APPS="CONSOLE.BIN FILES.BIN CALC.BIN XCALC.BIN ANTFARM.BIN XEYES.BIN CLOCK.BIN SYSMON.BIN HEX.BIN TASKS.BIN FIND.BIN DIFF.BIN NOTES.BIN NANO.BIN CURSES.BIN UNIT.BIN"
+PINNED_GAMES="PONG.BIN MILLIPED.BIN DOOM.BIN STARDUST.BIN XNIBBLER.BIN NES.BIN"
+
 mkdir -p "$OUT"
-
-pinned() { # pinned_apps | pinned_games -> one NAME.BIN per line, in order
-  awk -v arr="$1" '
-    index($0, "const pinned_" arr "[]") || index($0, arr "[] = {") { on = 1 }
-    on { print }
-    on && /};/ { exit }' "$DESK" | grep -o '"[^"]*"' | tr -d '"'
-}
-APPS=$(pinned apps)
-GAMES=$(pinned games)
-[ -n "$APPS" ] || { echo "[icewm-menu] ERROR: no pinned_apps in $DESK"; exit 1; }
+APPS=$PINNED_APPS
+GAMES=$PINNED_GAMES
 
 # Root and /GAMES listings (upper-case 8.3 names, as the kernel reports them).
 if [ -d "$DISK" ]; then
@@ -98,7 +93,7 @@ emit_linux_app_entries() {
 M="$OUT/menu"
 {
   echo "# /ICEWM/menu -- GENERATED at disk-build time by src/user/x11sess/gen-icewm-menu.sh"
-  echo "# from src/user/desktop.c (pinned_apps/pinned_games) and this disk's files."
+  echo "# with the pinned app/game lists in this script and this disk's files."
   echo "# Native HobbyOS programs run in an X window through HBHOST.BIN (icewm.md §9)."
   on_disk XFILES.BIN && echo 'prog "Files (X11)" folder /XFILES.BIN'
   echo 'menu "Office" folder {'

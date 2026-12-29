@@ -24,8 +24,6 @@ env:
   # /srv/ci/llvm-dist-staging and installs it below, so this is the fallback
   # for a missing/stale cache rather than the normal path.
   TOOLS_SKIP: "1"
-  # TCG (ARM guest) boots slower than the 30 s default.
-  DESKTOP_TEST_TIMEOUT: "120"
 
 jobs:
   arm:
@@ -66,8 +64,6 @@ jobs:
         run: make host_tests
       - name: 'ARM tier 2: kernel unit tests (20 s-bounded PASS/FAIL marker)'
         run: ./run_unit_tests.sh
-      - name: 'ARM tier 3: automated desktop/framebuffer test (QMP screendump)'
-        run: make desktop_test
       - name: 'ARM tier 3: userland integration wave (t3_tier.sh gate) — NON-BLOCKING at this tip'
         # Evidence (2026-10-26): at tip 3294a73 the ARM wave is RED on both CI
         # boxes — hobytest (64 vCPU) fails with 'SHELLTEST WATCHDOG: protocol

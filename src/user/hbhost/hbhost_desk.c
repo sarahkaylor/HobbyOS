@@ -1,28 +1,20 @@
 /*
- * hbhost_desk.c - HBHOST.BIN's desktop side (icewm.md §9).
+ * hbhost_desk.c - HBHOST.BIN's HobbyOS-window side (icewm.md §9).
  *
- * This TU compiles the default desktop's own source (src/user/desktop.c,
- * unchanged; its main() renamed away and _start compiled out by
- * DESKTOP_TEST_WRAPPER, the same switch the desktop test wrapper uses) so
- * that one HobbyOS app window is decoded, painted and fed input by exactly
- * the code DESKTOP.BIN runs: the escape state machine, the terminal-mode
- * CSI dispatch, the ESC ] M/T/P/V/X/F handlers, the key payload mapping
- * (keymap/shift_keymap, Ctrl folding, Caps Lock, ESC [ K mods for pixel
- * windows), the mouse/drag/hover/wheel/close message builders.  The window
- * paints into the virtual display's surface through window.c/graphics.c;
- * hbhost.c blits that surface into the X window.
+ * This TU compiles the window-protocol core (src/user/wmcore.c) directly so
+ * that one HobbyOS app window is decoded, painted and fed input by the same
+ * code native apps have always spoken: the escape state machine, the
+ * terminal-mode CSI dispatch, the ESC ] M/T/P/V/X/F handlers, the key
+ * payload mapping (keymap/shift_keymap, Ctrl folding, Caps Lock, ESC [ K
+ * mods for pixel windows), the mouse/drag/hover/wheel/close message
+ * builders.  The window paints into the virtual display's surface through
+ * window.c/graphics.c; hbhost.c blits that surface into the X window.
  *
- * The one thing the desktop does that HBHOST must not is open a new
- * desktop window for ESC ] R (run request): a byte pre-filter below routes
+ * ESC ] R (run request) is a host decision: a byte pre-filter below routes
  * complete ESC ] R ... ~ sequences to hbhost_run_request() (a new HBHOST
- * window) and passes every other byte to the desktop parser verbatim.
+ * window) and passes every other byte to the protocol parser verbatim.
  */
-#define main hbhost_desktop_main_unused
-#ifndef DESKTOP_TEST_WRAPPER
-#define DESKTOP_TEST_WRAPPER 1
-#endif
-#include "../desktop.c"
-#undef main
+#include "../wmcore.c"
 
 #include "vdisplay.h"
 #include "hbhost.h"
